@@ -11,9 +11,9 @@
 
 use super::stack::{self, ECHO, HOLD, PDO, PEND, PENDED_OFFSET, Stack};
 use crate::io::{build, device, irp, mdl};
-use crate::ke::{irql, wait};
-use crate::mm::pool;
-use crate::ob::object::{self, ObRef};
+use crate::kcore::{irql, wait};
+use crate::memory::pool;
+use crate::object::object::{self, ObRef};
 use crate::test::{Group, Report};
 use core::ffi::c_void;
 use core::sync::atomic::Ordering;
@@ -70,7 +70,7 @@ impl Sender {
         unsafe {
             wait::init_event_raw(
                 &raw mut self.event,
-                crate::ke::EventKind::Notification,
+                crate::kcore::EventKind::Notification,
                 false,
             )
         };
@@ -663,7 +663,7 @@ fn power() -> Result<u32, &'static str> {
         (*location).MajorFunction = IRP_MJ_POWER;
         (*location).MinorFunction = IRP_MN_SET_POWER;
         (*location).Parameters = parameters;
-        (*location).CompletionRoutine = crate::ke::seh::DriverFn::some(keep);
+        (*location).CompletionRoutine = crate::kcore::seh::DriverFn::some(keep);
         (*location).Control = SL_INVOKE_ON_SUCCESS | SL_INVOKE_ON_ERROR | SL_INVOKE_ON_CANCEL;
         stack::clear_log();
         let status = irp::PoCallDriver(top.device(), request);
@@ -710,7 +710,7 @@ fn partial_mdl_test() -> Result<u32, &'static str> {
             }
             mdl::probe_and_lock(
                 source,
-                crate::svc::capture::PreviousMode::Kernel,
+                crate::syscall::capture::PreviousMode::Kernel,
                 IO_WRITE_ACCESS,
             )
             .map_err(|_| "a pool buffer could not be locked")?;
@@ -811,7 +811,7 @@ fn partial_mdl_test() -> Result<u32, &'static str> {
             let empty = (|| {
                 mdl::probe_and_lock(
                     short,
-                    crate::svc::capture::PreviousMode::Kernel,
+                    crate::syscall::capture::PreviousMode::Kernel,
                     IO_WRITE_ACCESS,
                 )
                 .map_err(|_| "a pool buffer could not be locked")?;

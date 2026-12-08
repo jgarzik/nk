@@ -3,6 +3,6 @@
 # not for this one.
 scenario: aarch64-neg-seh-service
 fails: scenario
-file: kernel/ke/seh.rs
+file: kernel/kcore/seh.rs
 replace:         Unhandled::SystemService => (0x3Bu32, "SYSTEM_SERVICE_EXCEPTION", u64::from(code)),
 with:         Unhandled::SystemService => (0x3Bu32, "SYSTEM_SERVICE_EXCEPTION", extended),

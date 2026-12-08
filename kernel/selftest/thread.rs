@@ -110,7 +110,7 @@ fn run(r: &mut Report, _: &BootInfo) {
 /// 2. Pin a priority-2 thread behind a priority-6 busy spinner on the same CPU
 ///    and verify the aging boost lets the priority-2 thread run within 2 s.
 fn starvation_test() -> Result<(), &'static str> {
-    use crate::ex::resource::{
+    use crate::executive::resource::{
         ExAcquireResourceExclusiveLite, ExDeleteResourceLite, ExInitializeResourceLite,
         ExReleaseResourceLite,
     };
@@ -166,9 +166,9 @@ fn starvation_test() -> Result<(), &'static str> {
     create(spinner, 0, 7, mask)?;
     create(waiter, res_ptr as usize, 11, mask)?;
 
-    let deadline = crate::ke::time::interrupt_time() + 20_000_000; // 2 s
+    let deadline = crate::kcore::time::interrupt_time() + 20_000_000; // 2 s
     while !RES_DONE.load(Ordering::Acquire) {
-        if crate::ke::time::interrupt_time() > deadline {
+        if crate::kcore::time::interrupt_time() > deadline {
             STOP_SPIN.store(true, Ordering::Release);
             settle(before);
             // SAFETY: all threads have exited.
@@ -176,7 +176,7 @@ fn starvation_test() -> Result<(), &'static str> {
             return Err("ERESOURCE priority inversion: boosted owner did not release within 2 s");
         }
         // SAFETY: `wait(None, Some(...))` sleeps the current thread for 5 ms.
-        unsafe { crate::ke::wait::wait(None, Some(-50_000)) };
+        unsafe { crate::kcore::wait::wait(None, Some(-50_000)) };
     }
     STOP_SPIN.store(true, Ordering::Release);
     settle(before);
@@ -195,15 +195,15 @@ fn starvation_test() -> Result<(), &'static str> {
     create(spinner, 0, 6, mask)?;
     create(starved, 0, 2, mask)?;
 
-    let deadline2 = crate::ke::time::interrupt_time() + 20_000_000; // 2 s
+    let deadline2 = crate::kcore::time::interrupt_time() + 20_000_000; // 2 s
     while !STARVED_RAN.load(Ordering::Acquire) {
-        if crate::ke::time::interrupt_time() > deadline2 {
+        if crate::kcore::time::interrupt_time() > deadline2 {
             STOP_SPIN.store(true, Ordering::Release);
             settle(before);
             return Err("anti-starvation aging did not run priority-2 thread within 2 s");
         }
         // SAFETY: `wait(None, Some(...))` sleeps the current thread for 5 ms.
-        unsafe { crate::ke::wait::wait(None, Some(-50_000)) };
+        unsafe { crate::kcore::wait::wait(None, Some(-50_000)) };
     }
     STOP_SPIN.store(true, Ordering::Release);
     settle(before);
@@ -214,15 +214,15 @@ fn starvation_test() -> Result<(), &'static str> {
 pub(super) static GROUPS: &[&Group] = &[&GROUP];
 
 use crate::arch;
-use crate::ke::thread::{
+use crate::kcore::thread::{
     ANYWHERE, CurrentThread, KeRevertToUserGroupAffinityThread, KeSetPriorityThread,
     KeSetSystemGroupAffinityThread, NORMAL_PRIORITY, Thread, active_stack_bounds, count, create,
     create_referenced, create_unstarted, current, current_quantum, queued_on_processor,
     raise_ready_selftest, reconsider_selftest, settle, settle_within, switches_here, yield_now,
 };
-use crate::ke::{irql, pcr};
-use crate::mm;
-use crate::ob;
+use crate::kcore::{irql, pcr};
+use crate::memory;
+use crate::object;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use nk_ntabi::interrupt::GROUP_AFFINITY;
 use nk_ntabi::thread as layout;
@@ -254,7 +254,7 @@ pub(super) fn lifecycle_test() -> Result<u32, &'static str> {
     }
     const ROUNDS: u32 = 200;
     let before = count();
-    let frames = mm::free_frame_count();
+    let frames = memory::free_frame_count();
     RAN.store(0, Ordering::Relaxed);
     WRONG.store(0, Ordering::Relaxed);
     let me = pcr::current_processor() as usize;
@@ -269,7 +269,7 @@ pub(super) fn lifecycle_test() -> Result<u32, &'static str> {
     if WRONG.load(Ordering::Relaxed) != 0 {
         return Err("a thread ran at the wrong IRQL, off its stack, or without its argument");
     }
-    if mm::free_frame_count() < frames {
+    if memory::free_frame_count() < frames {
         return Err("threads leaked memory");
     }
     Ok(ROUNDS)
@@ -283,25 +283,29 @@ pub(super) fn buried_test() -> Result<u32, &'static str> {
     fn body(_: usize) {}
     const ROUNDS: u32 = 600;
     let me = pcr::current_processor() as usize;
-    let processors = crate::ke::smp::online_count();
+    let processors = crate::kcore::smp::online_count();
     for round in 0..ROUNDS {
         // On another processor when there is one, so that its end and
         // this thread's look at it can happen at the same moment.
         let step = 1 + round as usize % processors.saturating_sub(1).max(1);
         let there = (me + step) % processors;
-        let (threads, blocks, frames) = (count(), mm::pool::usage().blocks, mm::free_frame_count());
+        let (threads, blocks, frames) = (
+            count(),
+            memory::pool::usage().blocks,
+            memory::free_frame_count(),
+        );
         let thread = create_referenced(body, 0, NORMAL_PRIORITY, 1 << there)?;
         let counted = match round % 3 {
             // Asleep until it ends.
             0 => {
                 // SAFETY: a thread this test holds a reference to.
-                unsafe { crate::ke::wait::wait(Some(thread.cast()), None) };
+                unsafe { crate::kcore::wait::wait(Some(thread.cast()), None) };
                 count()
             }
             // Asking again and again, to catch it just ended.
             1 => {
                 // SAFETY: a thread this test holds a reference to.
-                while unsafe { crate::ke::wait::wait(Some(thread.cast()), Some(0)) } != 0 {
+                while unsafe { crate::kcore::wait::wait(Some(thread.cast()), Some(0)) } != 0 {
                     if there == me {
                         yield_now();
                     }
@@ -315,7 +319,7 @@ pub(super) fn buried_test() -> Result<u32, &'static str> {
                 let seen = {
                     // SAFETY: a thread this test holds a reference to.
                     let ended = unsafe {
-                        let lock = crate::ke::object::ObjectLock::take(thread.cast());
+                        let lock = crate::kcore::object::ObjectLock::take(thread.cast());
                         lock.signal_state()
                     };
                     (ended > 0).then(count)
@@ -329,10 +333,10 @@ pub(super) fn buried_test() -> Result<u32, &'static str> {
                 core::hint::spin_loop();
             },
         };
-        let stack_back = mm::free_frame_count() >= frames;
+        let stack_back = memory::free_frame_count() >= frames;
         // SAFETY: this test gives up its reference to `thread`.
-        unsafe { ob::object::dereference(thread.cast()) };
-        let freed = stack_back && mm::pool::usage().blocks == blocks;
+        unsafe { object::object::dereference(thread.cast()) };
+        let freed = stack_back && memory::pool::usage().blocks == blocks;
         if counted != threads {
             return Err("a thread whose end was seen was still counted");
         }
@@ -451,7 +455,7 @@ static OTHER: crate::test::Slot<nk_ntabi::ke::KEVENT> = crate::test::Slot::new()
 /// it waits, while it is ready, while it runs on another processor, and
 /// while it moves between all three. Returns the changes made.
 pub(super) fn set_other_priority_test() -> Result<u32, &'static str> {
-    use crate::ke::wait;
+    use crate::kcore::wait;
     fn waits(tag: usize) {
         // SAFETY: a static, initialised event.
         unsafe { wait::wait(Some(OTHER.ptr().cast()), None) };
@@ -483,7 +487,7 @@ pub(super) fn set_other_priority_test() -> Result<u32, &'static str> {
     let mut changes = 0;
     TRACE.store(0, Ordering::Relaxed);
     // SAFETY: static storage nothing waits on.
-    unsafe { wait::init_event_raw(OTHER.ptr(), crate::ke::EventKind::Notification, false) };
+    unsafe { wait::init_event_raw(OTHER.ptr(), crate::kcore::EventKind::Notification, false) };
 
     // Waiting: the new priority is the one it wakes with, here above
     // this thread's, so it runs before the setting of the event
@@ -544,7 +548,7 @@ pub(super) fn set_other_priority_test() -> Result<u32, &'static str> {
     }
     QUANTUM_AFTER.store(0, Ordering::Release);
     // SAFETY: static storage nothing waits on (SynchronizationEvent = 1).
-    unsafe { wait::init_event_raw(OTHER.ptr(), crate::ke::EventKind::Synchronization, false) };
+    unsafe { wait::init_event_raw(OTHER.ptr(), crate::kcore::EventKind::Synchronization, false) };
     let saved_prio = set(current(), NORMAL_PRIORITY + 2);
     let refilled = create_referenced(spend_then_signal, 0, NORMAL_PRIORITY + 1, 1 << me)?;
     for _ in 0..8 {
@@ -560,7 +564,7 @@ pub(super) fn set_other_priority_test() -> Result<u32, &'static str> {
 
     // Running on another processor with a lesser thread ready behind
     // it: lowered below that one, it gives way there.
-    let processors = crate::ke::smp::online_count();
+    let processors = crate::kcore::smp::online_count();
     let mut gave_way = true;
     STOP.store(false, Ordering::Release);
     if processors > 1 {
@@ -581,8 +585,8 @@ pub(super) fn set_other_priority_test() -> Result<u32, &'static str> {
         // up here.
         unsafe {
             wait::wait(Some(spinner.cast()), None);
-            ob::object::dereference(spinner.cast());
-            ob::object::dereference(behind.cast());
+            object::object::dereference(spinner.cast());
+            object::object::dereference(behind.cast());
         }
         changes += 1;
     }
@@ -597,9 +601,9 @@ pub(super) fn set_other_priority_test() -> Result<u32, &'static str> {
     for mover in &mut movers {
         *mover = create_referenced(churns, 0, NORMAL_PRIORITY, ANYWHERE)?;
     }
-    let until = crate::ke::time::interrupt_time() + 5_000_000;
+    let until = crate::kcore::time::interrupt_time() + 5_000_000;
     let mut round = 0u32;
-    while crate::ke::time::interrupt_time() < until {
+    while crate::kcore::time::interrupt_time() < until {
         for (n, &mover) in movers.iter().enumerate() {
             set(mover, NORMAL_PRIORITY - 2 + ((round + n as u32) % 5) as u8);
             changes += 1;
@@ -620,7 +624,7 @@ pub(super) fn set_other_priority_test() -> Result<u32, &'static str> {
     unsafe {
         for thread in movers.into_iter().chain([waiting, ready, parked, refilled]) {
             wait::wait(Some(thread.cast()), None);
-            ob::object::dereference(thread.cast());
+            object::object::dereference(thread.cast());
         }
     }
     settle(before);
@@ -635,7 +639,7 @@ pub(super) fn set_other_priority_test() -> Result<u32, &'static str> {
     if steps != [n - 2, n - 1, low, 1] || parked_ran != 0x12 {
         return Err("a ready thread moved below the running one ran, or lost its priority");
     }
-    if QUANTUM_AFTER.load(Ordering::Acquire) != u32::from(nk_ke::QUANTUM_TICKS) {
+    if QUANTUM_AFTER.load(Ordering::Acquire) != u32::from(nk_kcore::QUANTUM_TICKS) {
         return Err("changing another thread's priority did not refill its quantum");
     }
     if !gave_way {
@@ -659,7 +663,7 @@ pub(super) fn raise_ready_test() -> Result<u32, &'static str> {
     const ROUNDS: u32 = 3000;
     let before = count();
     let me = pcr::current_processor() as usize;
-    let processors = crate::ke::smp::online_count();
+    let processors = crate::kcore::smp::online_count();
     RAN.store(0, Ordering::Release);
     let mut late = 0;
     for round in 0..ROUNDS {
@@ -687,8 +691,8 @@ pub(super) fn raise_ready_test() -> Result<u32, &'static str> {
             if (waiting, ran) != (round, round + 1) {
                 late += 1;
             }
-            crate::ke::wait::wait(Some(thread.cast()), None);
-            ob::object::dereference(thread.cast());
+            crate::kcore::wait::wait(Some(thread.cast()), None);
+            object::object::dereference(thread.cast());
         }
     }
     if count() != before {
@@ -717,7 +721,7 @@ static RAISED: AtomicBool = AtomicBool::new(false);
 /// thread raises the runner above the pusher at that moment; the pusher
 /// counts how long it runs while outranked. Returns the rounds.
 pub(super) fn raise_preempted_test() -> Result<u32, &'static str> {
-    use crate::ke::wait;
+    use crate::kcore::wait;
     const ROUNDS: u32 = 3000;
     const PUSHER: u8 = NORMAL_PRIORITY + 2;
     const TOP: u8 = NORMAL_PRIORITY + 4;
@@ -756,7 +760,7 @@ pub(super) fn raise_preempted_test() -> Result<u32, &'static str> {
             }
         }
     }
-    let processors = crate::ke::smp::online_count();
+    let processors = crate::kcore::smp::online_count();
     if processors < 2 {
         // Nothing can raise a thread while its processor is busy
         // putting it aside.
@@ -771,7 +775,7 @@ pub(super) fn raise_preempted_test() -> Result<u32, &'static str> {
     PARKED.store(0, Ordering::Release);
     AWAKE.store(0, Ordering::Release);
     // SAFETY: static storage nothing waits on; a synchronization event.
-    unsafe { wait::init_event_raw(OTHER.ptr(), crate::ke::EventKind::Synchronization, false) };
+    unsafe { wait::init_event_raw(OTHER.ptr(), crate::kcore::EventKind::Synchronization, false) };
     let running = create_referenced(runner, 0, NORMAL_PRIORITY, 1 << there)?;
     let pushing = create_referenced(pusher, running as usize, PUSHER, 1 << there)?;
     let set = |new: u8| {
@@ -823,7 +827,7 @@ pub(super) fn raise_preempted_test() -> Result<u32, &'static str> {
         wait::set_event_raw(OTHER.ptr(), 0);
         for thread in [pushing, running] {
             wait::wait(Some(thread.cast()), None);
-            ob::object::dereference(thread.cast());
+            object::object::dereference(thread.cast());
         }
     }
     settle(before);
@@ -842,7 +846,7 @@ pub(super) fn other_cpu_test() -> Result<u32, &'static str> {
         note(u64::from(pcr::current_processor()) + 1);
     }
     let before = count();
-    let target = crate::ke::smp::online_count() - 1;
+    let target = crate::kcore::smp::online_count() - 1;
     TRACE.store(0, Ordering::Relaxed);
     create(body, 0, NORMAL_PRIORITY, 1 << target)?;
     settle(before);
@@ -940,7 +944,7 @@ pub(super) fn quantum_test() -> Result<u64, &'static str> {
     }
     let switches = switches_here();
     // This thread spins too, as the fourth: about half a second each.
-    crate::ke::time::stall(2_000_000);
+    crate::kcore::time::stall(2_000_000);
     STOP.store(true, Ordering::Release);
     let switches = switches_here() - switches;
     settle(before);
@@ -968,8 +972,8 @@ pub(super) fn quantum_test() -> Result<u64, &'static str> {
 /// Returns the checks made.
 pub(super) fn preempt_registers_test() -> Result<u64, &'static str> {
     fn body(seed: usize) {
-        let until = crate::ke::time::interrupt_time() + 2_500_000;
-        while crate::ke::time::interrupt_time() < until {
+        let until = crate::kcore::time::interrupt_time() + 2_500_000;
+        while crate::kcore::time::interrupt_time() < until {
             if !arch::all_registers_survive(seed as u64 * 0x1_0000, 2000) {
                 WRONG.fetch_add(1, Ordering::Relaxed);
             }
@@ -1023,11 +1027,11 @@ pub(super) fn migrate_test() -> Result<u64, &'static str> {
     }
     fn blocker(_: usize) {
         // Long enough for the runner to be taken elsewhere.
-        crate::ke::time::stall(30_000);
+        crate::kcore::time::stall(30_000);
     }
     const CHASES: u64 = 8;
     let before = count();
-    let processors = crate::ke::smp::online_count();
+    let processors = crate::kcore::smp::online_count();
     WRONG.store(0, Ordering::Relaxed);
     SPINS[0].store(0, Ordering::Relaxed);
     STOP.store(false, Ordering::Release);
@@ -1035,10 +1039,10 @@ pub(super) fn migrate_test() -> Result<u64, &'static str> {
     create(runner, 0x5EED, NORMAL_PRIORITY, ANYWHERE)?;
     // Keep at it until the runner has moved often enough. A chase can
     // miss: where the runner says it is may be a moment out of date.
-    let deadline = crate::ke::time::interrupt_time() + 30_000_000;
+    let deadline = crate::kcore::time::interrupt_time() + 30_000_000;
     while processors >= 3
         && SPINS[0].load(Ordering::Relaxed) < CHASES
-        && crate::ke::time::interrupt_time() < deadline
+        && crate::kcore::time::interrupt_time() < deadline
     {
         let on = RUNNER_ON.load(Ordering::Acquire);
         if on == u32::MAX {
@@ -1049,9 +1053,9 @@ pub(super) fn migrate_test() -> Result<u64, &'static str> {
         // next yields it waits there, and an idle processor takes it.
         let moves = SPINS[0].load(Ordering::Relaxed);
         create(blocker, 0, NORMAL_PRIORITY, 1 << on)?;
-        let patience = crate::ke::time::interrupt_time() + 1_000_000;
+        let patience = crate::kcore::time::interrupt_time() + 1_000_000;
         while SPINS[0].load(Ordering::Relaxed) == moves
-            && crate::ke::time::interrupt_time() < patience
+            && crate::kcore::time::interrupt_time() < patience
         {
             yield_now();
         }
@@ -1083,12 +1087,12 @@ pub(super) fn affinity_test() -> Result<u64, &'static str> {
         }
     }
     let before = count();
-    let processors = crate::ke::smp::online_count();
+    let processors = crate::kcore::smp::online_count();
     WRONG.store(0, Ordering::Relaxed);
     SPINS[0].store(0, Ordering::Relaxed);
     // Two threads per processor, each allowed only there, and two
     // allowed on the last pair only.
-    let pair = 0b11u64 << processors.saturating_sub(2) & crate::ke::smp::online();
+    let pair = 0b11u64 << processors.saturating_sub(2) & crate::kcore::smp::online();
     for n in 0..processors {
         create(body, 1 << n, NORMAL_PRIORITY, 1 << n)?;
         create(body, 1 << n, NORMAL_PRIORITY, 1 << n)?;
@@ -1143,8 +1147,8 @@ pub(super) fn system_affinity_test() -> Result<u32, &'static str> {
     };
     let active =
         || cur.misc_flags().load(Ordering::Acquire) & layout::MISC_FLAG_SYSTEM_AFFINITY_ACTIVE != 0;
-    let processors = crate::ke::smp::online_count() as u32;
-    let online = crate::ke::smp::online();
+    let processors = crate::kcore::smp::online_count() as u32;
+    let online = crate::kcore::smp::online();
     let own = affinity();
     if active() {
         return Err("the thread is in system affinity before it set one");
@@ -1242,7 +1246,7 @@ pub(super) fn system_affinity_test() -> Result<u32, &'static str> {
 /// must run here, at once: nothing else would ever give it a processor.
 /// Returns the processor it ran on.
 pub(super) fn steal_behind_test() -> Result<u32, &'static str> {
-    use crate::ke::wait;
+    use crate::kcore::wait;
     fn spinner(_: usize) {
         RUNNER_ON.store(pcr::current_processor(), Ordering::Release);
         while !STOP.load(Ordering::Acquire) {
@@ -1253,7 +1257,7 @@ pub(super) fn steal_behind_test() -> Result<u32, &'static str> {
     fn free(_: usize) {
         RAN.store(pcr::current_processor() + 1, Ordering::Release);
     }
-    let processors = crate::ke::smp::online_count();
+    let processors = crate::kcore::smp::online_count();
     if processors < 2 {
         // No other processor to take from.
         return Ok(0);
@@ -1342,8 +1346,8 @@ pub(super) fn identity_test() -> Result<u64, &'static str> {
     fn spinner(_: usize) {
         let me = current();
         let mut checks = 0u64;
-        let until = crate::ke::time::interrupt_time() + 6_000_000;
-        while crate::ke::time::interrupt_time() < until {
+        let until = crate::kcore::time::interrupt_time() + 6_000_000;
+        while crate::kcore::time::interrupt_time() < until {
             for _ in 0..500 {
                 check(me);
                 checks += 1;
@@ -1353,17 +1357,17 @@ pub(super) fn identity_test() -> Result<u64, &'static str> {
     }
     fn sleeper(_: usize) {
         let me = current();
-        let until = crate::ke::time::interrupt_time() + 6_000_000;
-        while crate::ke::time::interrupt_time() < until {
+        let until = crate::kcore::time::interrupt_time() + 6_000_000;
+        while crate::kcore::time::interrupt_time() < until {
             // SAFETY: no object is involved.
-            unsafe { crate::ke::wait::wait(None, Some(-10_000)) };
+            unsafe { crate::kcore::wait::wait(None, Some(-10_000)) };
             for _ in 0..2000 {
                 check(me);
             }
         }
     }
     let before = count();
-    let processors = crate::ke::smp::online_count();
+    let processors = crate::kcore::smp::online_count();
     WRONG.store(0, Ordering::Relaxed);
     SPINS[0].store(0, Ordering::Relaxed);
     for _ in 0..processors + 1 {
@@ -1374,7 +1378,7 @@ pub(super) fn identity_test() -> Result<u64, &'static str> {
     // processor, and this one would take a turn from them.
     while count() != before {
         // SAFETY: no object is involved.
-        unsafe { crate::ke::wait::wait(None, Some(-100_000)) };
+        unsafe { crate::kcore::wait::wait(None, Some(-100_000)) };
     }
     if WRONG.load(Ordering::Relaxed) != 0 {
         return Err("a thread saw another's identity, a wrong IRQL, or another processor's state");

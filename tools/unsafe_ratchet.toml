@@ -5,9 +5,9 @@ s1_allowlist = [
 ]
 
 transmute_allowlist = [
-    "kernel/ke/interrupt.rs::dispatch",
-    "kernel/ke/ipi.rs::interrupt",
-    "kernel/svc/shadow.rs::call_win32_service",
+    "kernel/kcore/interrupt.rs::dispatch",
+    "kernel/kcore/ipi.rs::interrupt",
+    "kernel/syscall/shadow.rs::call_win32_service",
 ]
 
 io_raw_deref_allowlist = [
@@ -64,7 +64,7 @@ ignored_user_params = 0
 atomics = 9
 seq_cst = 2
 
-[subsystems.cc]
+[subsystems.cache]
 interior_unsafe_fn = 39
 unsafe_stmts = 539
 safe_fn_raw_ptr = 7
@@ -79,37 +79,22 @@ ignored_user_params = 0
 atomics = 3
 seq_cst = 0
 
-[subsystems.cm]
-interior_unsafe_fn = 15
-unsafe_stmts = 85
-safe_fn_raw_ptr = 1
+[subsystems.debug]
+interior_unsafe_fn = 2
+unsafe_stmts = 22
+safe_fn_raw_ptr = 2
 unsafe_impl_send_sync = 0
 missing_invariants = 0
 per_the_contract_safe = 0
-per_the_contract_interior = 11
+per_the_contract_interior = 0
 mode_lowering = 0
 dot_body = 0
-provenance = 2
+provenance = 1
 ignored_user_params = 0
-atomics = 2
+atomics = 17
 seq_cst = 0
 
-[subsystems.etw]
-interior_unsafe_fn = 1
-unsafe_stmts = 23
-safe_fn_raw_ptr = 5
-unsafe_impl_send_sync = 0
-missing_invariants = 0
-per_the_contract_safe = 0
-per_the_contract_interior = 1
-mode_lowering = 0
-dot_body = 0
-provenance = 3
-ignored_user_params = 0
-atomics = 3
-seq_cst = 0
-
-[subsystems.ex]
+[subsystems.executive]
 interior_unsafe_fn = 50
 unsafe_stmts = 667
 safe_fn_raw_ptr = 20
@@ -169,6 +154,21 @@ ignored_user_params = 0
 atomics = 3
 seq_cst = 0
 
+[subsystems.hwerror]
+interior_unsafe_fn = 3
+unsafe_stmts = 32
+safe_fn_raw_ptr = 2
+unsafe_impl_send_sync = 0
+missing_invariants = 0
+per_the_contract_safe = 0
+per_the_contract_interior = 2
+mode_lowering = 0
+dot_body = 0
+provenance = 7
+ignored_user_params = 0
+atomics = 1
+seq_cst = 0
+
 [subsystems.io]
 interior_unsafe_fn = 192
 unsafe_stmts = 2654
@@ -184,22 +184,7 @@ ignored_user_params = 0
 atomics = 9
 seq_cst = 20
 
-[subsystems.kd]
-interior_unsafe_fn = 2
-unsafe_stmts = 22
-safe_fn_raw_ptr = 2
-unsafe_impl_send_sync = 0
-missing_invariants = 0
-per_the_contract_safe = 0
-per_the_contract_interior = 0
-mode_lowering = 0
-dot_body = 0
-provenance = 1
-ignored_user_params = 0
-atomics = 17
-seq_cst = 0
-
-[subsystems.ke]
+[subsystems.kcore]
 interior_unsafe_fn = 151
 unsafe_stmts = 1474
 safe_fn_raw_ptr = 19
@@ -214,7 +199,7 @@ ignored_user_params = 0
 atomics = 35
 seq_cst = 20
 
-[subsystems.ldr]
+[subsystems.loader]
 interior_unsafe_fn = 3
 unsafe_stmts = 28
 safe_fn_raw_ptr = 0
@@ -229,7 +214,7 @@ ignored_user_params = 0
 atomics = 0
 seq_cst = 0
 
-[subsystems.mm]
+[subsystems.memory]
 interior_unsafe_fn = 40
 unsafe_stmts = 439
 safe_fn_raw_ptr = 11
@@ -244,7 +229,7 @@ ignored_user_params = 0
 atomics = 13
 seq_cst = 0
 
-[subsystems.ob]
+[subsystems.object]
 interior_unsafe_fn = 79
 unsafe_stmts = 539
 safe_fn_raw_ptr = 16
@@ -274,7 +259,7 @@ ignored_user_params = 0
 atomics = 3
 seq_cst = 0
 
-[subsystems.po]
+[subsystems.power]
 interior_unsafe_fn = 12
 unsafe_stmts = 140
 safe_fn_raw_ptr = 13
@@ -289,7 +274,7 @@ ignored_user_params = 0
 atomics = 3
 seq_cst = 0
 
-[subsystems.ps]
+[subsystems.process]
 interior_unsafe_fn = 22
 unsafe_stmts = 475
 safe_fn_raw_ptr = 34
@@ -303,6 +288,21 @@ provenance = 48
 ignored_user_params = 0
 atomics = 12
 seq_cst = 3
+
+[subsystems.registry]
+interior_unsafe_fn = 15
+unsafe_stmts = 85
+safe_fn_raw_ptr = 1
+unsafe_impl_send_sync = 0
+missing_invariants = 0
+per_the_contract_safe = 0
+per_the_contract_interior = 11
+mode_lowering = 0
+dot_body = 0
+provenance = 2
+ignored_user_params = 0
+atomics = 2
+seq_cst = 0
 
 [subsystems.root]
 interior_unsafe_fn = 4
@@ -334,7 +334,7 @@ ignored_user_params = 0
 atomics = 4
 seq_cst = 6
 
-[subsystems.se]
+[subsystems.security]
 interior_unsafe_fn = 40
 unsafe_stmts = 542
 safe_fn_raw_ptr = 13
@@ -349,7 +349,7 @@ ignored_user_params = 0
 atomics = 3
 seq_cst = 0
 
-[subsystems.svc]
+[subsystems.syscall]
 interior_unsafe_fn = 50
 unsafe_stmts = 87
 safe_fn_raw_ptr = 0
@@ -364,7 +364,22 @@ ignored_user_params = 0
 atomics = 1
 seq_cst = 0
 
-[subsystems.tm]
+[subsystems.tracing]
+interior_unsafe_fn = 1
+unsafe_stmts = 23
+safe_fn_raw_ptr = 5
+unsafe_impl_send_sync = 0
+missing_invariants = 0
+per_the_contract_safe = 0
+per_the_contract_interior = 1
+mode_lowering = 0
+dot_body = 0
+provenance = 3
+ignored_user_params = 0
+atomics = 3
+seq_cst = 0
+
+[subsystems.transaction]
 interior_unsafe_fn = 1
 unsafe_stmts = 61
 safe_fn_raw_ptr = 1
@@ -377,19 +392,4 @@ dot_body = 0
 provenance = 3
 ignored_user_params = 0
 atomics = 5
-seq_cst = 0
-
-[subsystems.whea]
-interior_unsafe_fn = 3
-unsafe_stmts = 32
-safe_fn_raw_ptr = 2
-unsafe_impl_send_sync = 0
-missing_invariants = 0
-per_the_contract_safe = 0
-per_the_contract_interior = 2
-mode_lowering = 0
-dot_body = 0
-provenance = 7
-ignored_user_params = 0
-atomics = 1
 seq_cst = 0

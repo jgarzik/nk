@@ -2,7 +2,7 @@
 //! `RtlQueryRegistryValues` and what its `RelativeTo` argument means.
 //!
 //! The information structures of `ZwQueryKey` and its relatives are not
-//! here: they are variable-length byte layouts, which `nk_cm` writes.
+//! here: they are variable-length byte layouts, which `nk_registry` writes.
 
 use crate::DriverFn;
 use crate::status::NTSTATUS;

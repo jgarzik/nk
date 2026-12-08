@@ -6,8 +6,8 @@
 //! naturally when they match.
 
 use crate::hal::platform::MAX_CPUS;
-use crate::ke::percpu::PerCpu;
-use crate::mm;
+use crate::kcore::percpu::PerCpu;
+use crate::memory;
 use core::cell::UnsafeCell;
 use core::mem::offset_of;
 use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
@@ -148,11 +148,11 @@ static AREAS: [AtomicPtr<CpuArea>; MAX_CPUS] =
 /// Allocate and record the area of processor `number`, which is about to
 /// be started. `false` if memory ran out.
 pub(crate) fn prepare(number: usize) -> bool {
-    let pages = size_of::<CpuArea>().div_ceil(mm::PAGE_SIZE);
-    let Some(frames) = mm::alloc_frames(pages) else {
+    let pages = size_of::<CpuArea>().div_ceil(memory::PAGE_SIZE);
+    let Some(frames) = memory::alloc_frames(pages) else {
         return false;
     };
-    let area = mm::phys_to_virt(frames).cast::<CpuArea>();
+    let area = memory::phys_to_virt(frames).cast::<CpuArea>();
     // SAFETY: fresh, zeroed, page-aligned memory of the right size that
     // nothing else references. Zero is a valid value for every field but
     // the two written here.
@@ -315,7 +315,7 @@ pub(super) fn init(number: u32) {
         super::apic::wrmsr(MSR_SYSENTER_CS, 0);
     }
     if pat_edx & (1 << 16) != 0 {
-        super::apic::wrmsr(MSR_PAT, nk_mm::pt::IA32_PAT_VALUE);
+        super::apic::wrmsr(MSR_PAT, nk_memory::pt::IA32_PAT_VALUE);
         // Flush all TLB entries (including global entries) after modifying
         // `IA32_PAT`, per Intel SDM Vol. 3A §11.12.4.
         // SAFETY: toggling CR4.PGE flushes all TLB entries during early CPU init.
@@ -373,7 +373,7 @@ fn private() -> &'static Private {
 /// # Safety
 /// `bounds` must describe a mapped, 16-byte-aligned kernel stack exclusively
 /// owned by the running thread on this processor.
-pub(crate) unsafe fn set_kernel_stack(bounds: crate::mm::stack::StackBounds) {
+pub(crate) unsafe fn set_kernel_stack(bounds: crate::memory::stack::StackBounds) {
     let priv_ = private();
     priv_.stack_base.store(bounds.base, Ordering::Relaxed);
     priv_.kernel_rsp0.store(bounds.top, Ordering::Relaxed);

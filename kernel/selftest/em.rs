@@ -1,7 +1,7 @@
 //! The errata manager, through the routines drivers import.
 
-use crate::ex::em;
-use crate::ob::object;
+use crate::executive::em;
+use crate::object::object;
 use crate::test::{Group, Report};
 use core::ffi::c_void;
 use nk_bootinfo::BootInfo;
@@ -39,7 +39,7 @@ extern "C" fn other_callback() -> u32 {
 
 fn providers() -> Result<(), &'static str> {
     // Any object stands for the driver: it is only referenced.
-    let driver = crate::ke::pcr::current_thread().cast::<nk_ntabi::io::DRIVER_OBJECT>();
+    let driver = crate::kcore::pcr::current_thread().cast::<nk_ntabi::io::DRIVER_OBJECT>();
     let no_entries = core::ptr::null();
     let no_callbacks = core::ptr::null();
     let entries = [EM_ENTRY_REGISTRATION {

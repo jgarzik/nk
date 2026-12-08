@@ -2,6 +2,6 @@
 # `\Registry`: every absolute name opens the root key.
 scenario: aarch64
 fails: cm.namespace
-file: kernel/cm/mod.rs
+file: kernel/registry/mod.rs
 replace:         let key = hive.open(start_key, remaining).map_err(status)?;
 with:         let key = hive.open(start_key, &[]).map_err(status)?;

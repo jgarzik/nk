@@ -6,18 +6,18 @@ use super::{
     MAX_PORT_SEC_CTXS, MAX_PORT_SECTIONS, OwnedTransfer, PAGE_READWRITE, SECTION_MAP_WRITE, STATE,
     SecCtx, alpc_object_type_code, attach_delivered_handles, capture_current_sender, ref_port,
 };
-use crate::mm::view;
-use crate::ob::handle;
-use crate::ob::object::ObRef;
-use crate::svc::capture::{self, Requestor, UserIn, UserInOut, UserOut, UserVa};
-use crate::svc::pod::FromBytes;
+use crate::memory::view;
+use crate::object::handle;
+use crate::object::object::ObRef;
+use crate::syscall::capture::{self, Requestor, UserIn, UserInOut, UserOut, UserVa};
+use crate::syscall::pod::FromBytes;
 use alloc::vec::Vec;
 use core::ffi::c_void;
 use nk_alpc::{PortId, ViewTransfer};
 use nk_ntabi::alpc::*;
 use nk_ntabi::ob::Handle;
 use nk_ntabi::status::*;
-use nk_ob::handles::Attributes;
+use nk_object::handles::Attributes;
 
 pub(super) struct CapturedSendAttrs {
     pub(super) view: Option<ViewTransfer>,
@@ -414,10 +414,10 @@ pub(super) fn map_alpc_section_into_current(
     let protect = if writable {
         PAGE_READWRITE
     } else {
-        nk_mm::protect::PAGE_READONLY
+        nk_memory::protect::PAGE_READONLY
     };
     let sec_typed = sec_ref
-        .downcast::<crate::mm::section::Section>()
+        .downcast::<crate::memory::section::Section>()
         .map_err(|_| STATUS_OBJECT_TYPE_MISMATCH)?;
     let pending_view =
         view::map_view_in_current_pending(&sec_typed, sec_offset, map_size as u64, protect)?;
@@ -464,10 +464,10 @@ pub(crate) fn alpc_create_port_section(
         return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     };
     let (sec_ref, writable) = if !section_handle.is_null() {
-        let r = handle::lookup::<crate::mm::section::Section, crate::mm::section::SectionMapRead>(
-            section_handle,
-            rq,
-        )?;
+        let r = handle::lookup::<
+            crate::memory::section::Section,
+            crate::memory::section::SectionMapRead,
+        >(section_handle, rq)?;
         let writable = (r.granted_access() & SECTION_MAP_WRITE) != 0;
         (r.into_inner(), writable)
     } else {
@@ -575,7 +575,7 @@ pub(crate) fn alpc_delete_section_view(
     if view_base.is_null() {
         return Ok(NtSuccess::SUCCESS);
     }
-    crate::mm::view::unmap_view_of_section(rq, nk_ntabi::ob::Handle::CURRENT_PROCESS, view_base)
+    crate::memory::view::unmap_view_of_section(rq, nk_ntabi::ob::Handle::CURRENT_PROCESS, view_base)
 }
 
 /// `NtAlpcCreateResourceReserve`: reserve a message resource slot on `port_handle`.

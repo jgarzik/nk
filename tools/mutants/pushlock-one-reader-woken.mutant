@@ -3,6 +3,6 @@
 # in one at a time, each when the one before lets go.
 scenario: x86_64
 fails: ex.pushlock.readers
-file: kernel/ex/pushlock.rs
+file: kernel/executive/pushlock.rs
 replace:                         Wake::All => true,
 with:                         Wake::All => taken.is_null(),

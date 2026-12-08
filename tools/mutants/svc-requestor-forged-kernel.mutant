@@ -3,6 +3,6 @@
 # pointer checks on every system service.
 scenario: x86_64-user-hardening
 fails: scenario
-file: kernel/svc/capture.rs
+file: kernel/syscall/capture.rs
 replace:             mode: thread::previous_mode(),
 with:             mode: PreviousMode::Kernel,

@@ -6,8 +6,8 @@
 //! it once per CPU is enough: nothing NK compiles will disturb it.
 
 use crate::hal::platform::MAX_CPUS;
-use crate::ke::percpu::PerCpu;
-use crate::mm;
+use crate::kcore::percpu::PerCpu;
+use crate::memory;
 use core::cell::UnsafeCell;
 use core::mem::offset_of;
 use core::sync::atomic::{AtomicPtr, AtomicU8, Ordering};
@@ -103,11 +103,11 @@ static AREAS: [AtomicPtr<CpuArea>; MAX_CPUS] =
 /// Allocate and record the area of processor `number`, which is about to
 /// be started. `false` if memory ran out.
 pub(crate) fn prepare(number: usize) -> bool {
-    let pages = size_of::<CpuArea>().div_ceil(mm::PAGE_SIZE);
-    let Some(frames) = mm::alloc_frames(pages) else {
+    let pages = size_of::<CpuArea>().div_ceil(memory::PAGE_SIZE);
+    let Some(frames) = memory::alloc_frames(pages) else {
         return false;
     };
-    let area = mm::phys_to_virt(frames).cast::<CpuArea>();
+    let area = memory::phys_to_virt(frames).cast::<CpuArea>();
     // SAFETY: fresh, zeroed, page-aligned memory of the right size that
     // nothing else references. Zero is a valid value for every other
     // field.

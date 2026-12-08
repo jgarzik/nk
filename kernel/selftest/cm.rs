@@ -1,10 +1,10 @@
 //! Tests of the registry, through the routines drivers call.
 
 use super::{except, resources};
-use crate::cm::{RtlQueryRegistryValues, RtlQueryRegistryValuesEx};
-use crate::ke::thread;
-use crate::svc::zw::ZwClose;
-use crate::svc::zw::{
+use crate::kcore::thread;
+use crate::registry::{RtlQueryRegistryValues, RtlQueryRegistryValuesEx};
+use crate::syscall::zw::ZwClose;
+use crate::syscall::zw::{
     ZwCreateKey, ZwDeleteKey, ZwDeleteValueKey, ZwEnumerateKey, ZwEnumerateValueKey, ZwOpenKey,
     ZwQueryKey, ZwQueryValueKey, ZwSetValueKey,
 };
@@ -135,7 +135,7 @@ fn keys() -> Result<(), &'static str> {
         key("NkTest", 0x1234 as *mut c_void, false).0,
     ];
     if refused != [0xC000_003B, 0xC000_003B, 0xC000_0024, 0xC000_0008] {
-        crate::kd::print(format_args!("cm.keys refused: {refused:x?}\n"));
+        crate::debug::print(format_args!("cm.keys refused: {refused:x?}\n"));
         return Err("a name that should be refused was not, or with the wrong status");
     }
     for handle in [made, again, other_case, services, by_root, child, by_path] {
@@ -271,8 +271,8 @@ fn values() -> Result<(), &'static str> {
         // SAFETY: the running thread is an object; the handle is closed
         // below.
         unsafe {
-            crate::ob::handle::ObOpenObjectByPointer(
-                crate::ke::thread::current().cast(),
+            crate::object::handle::ObOpenObjectByPointer(
+                crate::kcore::thread::current().cast(),
                 0x200,
                 core::ptr::null_mut(),
                 0,
@@ -362,7 +362,7 @@ static RACE_DATA: [u8; 1 << 20] = [0; 1 << 20];
 
 /// Set a value through each round's handle.
 fn set_stray(_: usize) {
-    let alone = crate::ke::smp::online_count() == 1;
+    let alone = crate::kcore::smp::online_count() == 1;
     let mut done = 0;
     loop {
         let round = RACE_ROUND.load(Ordering::Acquire);
@@ -402,8 +402,8 @@ fn closed_in_call() -> Result<(), &'static str> {
     RACE_DONE.store(0, Ordering::Release);
     thread::create(set_stray, 0, thread::NORMAL_PRIORITY, thread::ANYWHERE)?;
     let wait = |ready: &dyn Fn() -> bool| {
-        let deadline = crate::ke::time::interrupt_time() + 100_000_000;
-        while !ready() && crate::ke::time::interrupt_time() < deadline {
+        let deadline = crate::kcore::time::interrupt_time() + 100_000_000;
+        while !ready() && crate::kcore::time::interrupt_time() < deadline {
             thread::yield_now();
         }
         ready()
@@ -423,14 +423,14 @@ fn closed_in_call() -> Result<(), &'static str> {
         // A little later each round, from at once to about the time
         // the data take to copy: the deletion meets the call at every
         // point of it.
-        crate::ke::time::stall(u64::from(round % 64) * 2);
+        crate::kcore::time::stall(u64::from(round % 64) * 2);
         let deleted = ZwDeleteKey(nk_ntabi::ob::Handle::from_raw(handle));
         ZwClose(nk_ntabi::ob::Handle::from_raw(handle));
         // The second key is made without a handle: the next handle
         // opened would have the closed one's number, and the other
         // thread, if it has not looked its handle up yet, would be
         // right to find the second key by it.
-        let made = crate::cm::write(SECOND_FROM_ROOT, &[]);
+        let made = crate::registry::write(SECOND_FROM_ROOT, &[]);
         let answered = wait(&|| RACE_DONE.load(Ordering::Acquire) == round);
         let (opened, other, _) = key(&second, null, false);
         let stray = query(other, "stray", 2, 28).0 != NOT_FOUND;
@@ -923,7 +923,7 @@ fn enumerate_values(key: *mut c_void) -> Result<(), &'static str> {
         }
         let ask = |room| enumerate_value(key, index, class, room);
         if !at_every_room(&whole, fixed, 0, ask) {
-            crate::kd::print(format_args!(
+            crate::debug::print(format_args!(
                 "cm.enumerate.values: value {index}, class {class}\n"
             ));
             return Err("a value was not described as Windows describes it");
@@ -1029,7 +1029,7 @@ fn query_key(key: *mut c_void) -> Result<(), &'static str> {
     ];
     for (class, fixed, skip, whole) in forms {
         if !at_every_room(&whole, fixed, skip, |room| query_key_info(key, class, room)) {
-            crate::kd::print(format_args!("cm.query.key: class {class}\n"));
+            crate::debug::print(format_args!("cm.query.key: class {class}\n"));
             return Err("an open key was not described as Windows describes it");
         }
     }
@@ -1092,7 +1092,7 @@ fn query_value(key: *mut c_void) -> Result<(), &'static str> {
         let name = names[index as usize];
         let ask = |room| query_value_info(key, name, class, room);
         if !at_every_room(&whole, fixed, 0, ask) {
-            crate::kd::print(format_args!("cm.query.value: {name}, class {class}\n"));
+            crate::debug::print(format_args!("cm.query.value: {name}, class {class}\n"));
             return Err("a value was not described by name as Windows describes it");
         }
     }
@@ -1127,7 +1127,7 @@ fn last_write(key: *mut c_void) -> u64 {
 /// deleting a subkey. Reading and opening change nothing.
 fn times() -> Result<(), &'static str> {
     let null = core::ptr::null_mut();
-    let clock = crate::ke::time::system_time;
+    let clock = crate::kcore::time::system_time;
     // Whether `change` was made, and stamped `key` with a time between
     // the one before it and the one after.
     let stamps = |key: *mut c_void, change: &dyn Fn() -> bool| {
@@ -1227,7 +1227,7 @@ fn z(text: &str) -> Vec<u16> {
 
 /// The entry that ends a table.
 const END: RTL_QUERY_REGISTRY_TABLE = RTL_QUERY_REGISTRY_TABLE {
-    QueryRoutine: crate::ke::seh::DriverFn::NULL,
+    QueryRoutine: crate::kcore::seh::DriverFn::NULL,
     Flags: 0,
     Name: core::ptr::null_mut(),
     EntryContext: core::ptr::null_mut(),
@@ -1252,7 +1252,7 @@ fn direct<T>(flags: u32, name: &[u16], target: *mut T, expect: u32) -> RTL_QUERY
 /// if there is none), with `tag` as the entry's context.
 fn calling(flags: u32, name: Option<&[u16]>, tag: usize) -> RTL_QUERY_REGISTRY_TABLE {
     RTL_QUERY_REGISTRY_TABLE {
-        QueryRoutine: crate::ke::seh::DriverFn::some(routine),
+        QueryRoutine: crate::kcore::seh::DriverFn::some(routine),
         Flags: flags,
         Name: name.map_or(core::ptr::null_mut(), |name| name.as_ptr().cast_mut()),
         EntryContext: core::ptr::without_provenance_mut(tag),
@@ -1318,7 +1318,7 @@ fn stored(string: &mut UNICODE_STRING, allocated: bool) -> Option<(u16, u16, Vec
         .collect();
     if allocated {
         // SAFETY: the query's own block, which nothing else names.
-        unsafe { crate::mm::pool::ExFreePoolWithTag(string.Buffer.cast(), 0) };
+        unsafe { crate::memory::pool::ExFreePoolWithTag(string.Buffer.cast(), 0) };
     }
     let found = (string.Length, string.MaximumLength, text);
     *string = NO_STRING;
@@ -1439,7 +1439,7 @@ fn table_direct(key: *mut c_void, export: Export) -> Result<(), &'static str> {
             (0, 0x5566_7788),
         ]
     {
-        crate::kd::print(format_args!("cm.table.direct: {small:x?}\n"));
+        crate::debug::print(format_args!("cm.table.direct: {small:x?}\n"));
         return Err("a value of up to four bytes was not stored, or refused, as on Windows");
     }
 
@@ -1777,7 +1777,7 @@ fn table_routine(key: *mut c_void, export: Export) -> Result<(), &'static str> {
     ];
     for (entry, status, calls) in named {
         if calls_of(export, &[entry]) != (status, calls.to_vec()) {
-            crate::kd::print(format_args!(
+            crate::debug::print(format_args!(
                 "cm.table.routine: {:x?}\n",
                 calls_of(export, &[entry])
             ));
@@ -1908,7 +1908,7 @@ fn table_roots(key: *mut c_void, export: Export) -> Result<(), &'static str> {
             (0xC000_0008, 0xEEEE_EEEE),
         ]
     {
-        crate::kd::print(format_args!("cm.table.roots: {roots:x?}\n"));
+        crate::debug::print(format_args!("cm.table.roots: {roots:x?}\n"));
         return Err("a path was not taken from the top, from Services or from a handle");
     }
     // The other roots: each is a key the test makes for the purpose,
@@ -1941,7 +1941,7 @@ fn table_roots(key: *mut c_void, export: Export) -> Result<(), &'static str> {
             return Err("a key to query from could not be written, or deleted again");
         }
         if (before, found) != (NONE, (0, relative_to)) {
-            crate::kd::print(format_args!(
+            crate::debug::print(format_args!(
                 "cm.table.roots: root {relative_to}: {before:x?} {found:x?}\n"
             ));
             return Err("a root Windows names by number is not the key Windows means");
@@ -2006,13 +2006,13 @@ extern "C" fn query_and_raise(_: usize) {
             ..END
         },
         RTL_QUERY_REGISTRY_TABLE {
-            QueryRoutine: crate::ke::seh::DriverFn::some(raising),
+            QueryRoutine: crate::kcore::seh::DriverFn::some(raising),
             Flags: TOPKEY,
             Name: MULTI.as_ptr().cast_mut(),
             ..END
         },
         RTL_QUERY_REGISTRY_TABLE {
-            QueryRoutine: crate::ke::seh::DriverFn::some(raising),
+            QueryRoutine: crate::kcore::seh::DriverFn::some(raising),
             Name: ABSENT.as_ptr().cast_mut(),
             DefaultType: REG_SZ,
             DefaultData: DEFAULT_TEXT.as_ptr().cast_mut().cast(),
@@ -2044,7 +2044,10 @@ fn table_raise(_: *mut c_void, export: Export) -> Result<(), &'static str> {
     // test's own handle is the one open of the key.
     let quiet = [calling(0, None, ANSWER_OK)];
     let _ = calls_of(export, &quiet);
-    let before = (resources(), crate::cm::open_count(TABLE_KEY_FROM_ROOT));
+    let before = (
+        resources(),
+        crate::registry::open_count(TABLE_KEY_FROM_ROOT),
+    );
     RAISE_CALLS.store(0, Ordering::Relaxed);
     RAISE_RETURNED.store(0, Ordering::Relaxed);
     RAISE_EXPORT.store(export as *const () as usize, Ordering::Relaxed);
@@ -2057,9 +2060,12 @@ fn table_raise(_: *mut c_void, export: Export) -> Result<(), &'static str> {
     if ran != (2, 0) {
         return Err("the routine did not raise in its second call, or the query returned");
     }
-    let after = (resources(), crate::cm::open_count(TABLE_KEY_FROM_ROOT));
+    let after = (
+        resources(),
+        crate::registry::open_count(TABLE_KEY_FROM_ROOT),
+    );
     if after.0 != before.0 {
-        crate::kd::print(format_args!(
+        crate::debug::print(format_args!(
             "cm.table.raise: {:?}\n  then {:?}\n",
             before.0, after.0
         ));
@@ -2081,12 +2087,12 @@ fn table_raise(_: *mut c_void, export: Export) -> Result<(), &'static str> {
 /// and must lead to the registry's root key, which walks the rest.
 fn namespace() -> Result<(), &'static str> {
     use crate::io::file::{self, OpenRequest};
-    use crate::ob::{self, handle, object};
+    use crate::object::{handle, object};
     let wide = |text: &str| text.encode_utf16().collect::<Vec<u16>>();
     let null = core::ptr::null_mut();
     // The root key is an object called `\Registry`; a path below it
     // stops there with the rest left over.
-    let (root, rest) = ob::lookup(None, &wide("\\REGISTRY\\Machine\\System"))
+    let (root, rest) = crate::object::lookup(None, &wide("\\REGISTRY\\Machine\\System"))
         .map_err(|_| "\\Registry is not in the namespace")?;
     let is_key = root.is(&object::KEY_TYPE);
     drop(root);
@@ -2094,9 +2100,10 @@ fn namespace() -> Result<(), &'static str> {
         return Err("\\Registry is not a key object that is handed the rest of the path");
     }
     // A handle to the namespace's root directory, to start from.
-    let (directory, _) = ob::lookup(None, &wide("\\")).map_err(|_| "no root directory")?;
+    let (directory, _) =
+        crate::object::lookup(None, &wide("\\")).map_err(|_| "no root directory")?;
     let directory = handle::open_ref(&directory, 0).unwrap_or(0) as *mut c_void;
-    let made = ob::insert_link(&wide("\\??\\NkRegistry"), &wide("\\Registry\\Machine"));
+    let made = crate::object::insert_link(&wide("\\??\\NkRegistry"), &wide("\\Registry\\Machine"));
     let result = (|| {
         if made != 0 {
             return Err("a symbolic link to a key could not be made");
@@ -2143,7 +2150,7 @@ fn namespace() -> Result<(), &'static str> {
         }
         Ok(())
     })();
-    ob::remove_link(&wide("\\??\\NkRegistry"));
+    crate::object::remove_link(&wide("\\??\\NkRegistry"));
     ZwClose(nk_ntabi::ob::Handle::from_raw(directory));
     result
 }
@@ -2265,7 +2272,7 @@ fn hive_values() -> Result<(), &'static str> {
     ];
     for (below, name, kind, data) in expected {
         if value_of(&alloc::format!("{NK_TEST}\\{below}"), name) != Ok((kind, data)) {
-            crate::kd::print(format_args!("cm.hive.values: {below} {name}\n"));
+            crate::debug::print(format_args!("cm.hive.values: {below} {name}\n"));
             return Err("a value of the hive is not in the registry as the hive has it");
         }
     }
@@ -2338,7 +2345,7 @@ fn overlay() -> Result<(), &'static str> {
     if value_of(&types, "EmptyString") != Ok((1, utf16("\0"))) {
         return Err("a value of the hive is gone from a key the overlay names");
     }
-    crate::cm::overlay_test()
+    crate::registry::overlay_test()
 }
 
 fn run(r: &mut Report, _: &BootInfo) {
@@ -2367,13 +2374,13 @@ fn run(r: &mut Report, _: &BootInfo) {
     r.check("cm.table.raise", || both(table_raise));
     r.check("cm.namespace", namespace);
     r.check("cm.control-set", control_set);
-    let Some(hive) = crate::ldr::boot_file(nk_bootinfo::HIVE_MODULE) else {
+    let Some(hive) = crate::loader::boot_file(nk_bootinfo::HIVE_MODULE) else {
         return r.skip_rest(format_args!("no SYSTEM hive provided"));
     };
     r.check("cm.hive.values", hive_values);
     r.check("cm.hive.names", hive_names);
-    r.check("cm.hive.refused", || crate::cm::refused_test(hive));
-    if crate::ldr::boot_file(nk_bootinfo::OVERLAY_MODULE).is_none() {
+    r.check("cm.hive.refused", || crate::registry::refused_test(hive));
+    if crate::loader::boot_file(nk_bootinfo::OVERLAY_MODULE).is_none() {
         return r.skip_rest(format_args!("no registry overlay provided"));
     }
     r.check("cm.overlay", overlay);

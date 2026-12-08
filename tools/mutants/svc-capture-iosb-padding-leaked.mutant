@@ -2,7 +2,7 @@
 # non-zero instead of deterministically zeroing it before copy-out.
 scenario: x86_64
 fails: mm.answers
-file: kernel/svc/capture.rs
+file: kernel/syscall/capture.rs
 occurrence: 1
 replace:     let mut buf = [0u8; 16];
 with:     let mut buf = [0xAAu8; 16];

@@ -2,6 +2,6 @@
 # finds: a descriptor whose owner is no SID is called valid.
 scenario: aarch64
 fails: rtl.owner-group
-file: kernel/se/mod.rs
-replace:             nk_se::sid::valid_header(rev, sub_count)
+file: kernel/security/mod.rs
+replace:             nk_security::sid::valid_header(rev, sub_count)
 with:             true

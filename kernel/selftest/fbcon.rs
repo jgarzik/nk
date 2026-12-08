@@ -7,8 +7,8 @@
 
 #![deny(unsafe_code)]
 
-use crate::ex::bootgfx;
-use crate::kd;
+use crate::debug;
+use crate::executive::bootgfx;
 use crate::test::{Group, Report};
 use crate::testhooks;
 use nk_bootinfo::BootInfo;
@@ -45,7 +45,7 @@ fn run(r: &mut Report, _info: &BootInfo) {
             format_args!("GOP framebuffer console sink was not attached"),
         );
     } else {
-        let (writes, _) = kd::fb_stats().unwrap_or((0, 0));
+        let (writes, _) = debug::fb_stats().unwrap_or((0, 0));
         let (fg_px, bg_px) =
             testhooks::fbcon_count_two_pixels(fb.height as usize, fg, bg).unwrap_or((0, 0));
         if writes == 0 || fg_px == 0 || bg_px == 0 {
@@ -67,17 +67,17 @@ fn run(r: &mut Report, _info: &BootInfo) {
     // 2. Verify InbvNotifyDisplayOwnershipChange pauses output during driver
     //    ownership and cleanly clears stale driver pixels on resume.
     let sentinel: u32 = 0x00A5_5A3C;
-    let (w0, s0) = kd::fb_stats().unwrap_or((0, 0));
+    let (w0, s0) = debug::fb_stats().unwrap_or((0, 0));
     let st_claim = bootgfx::InbvNotifyDisplayOwnershipChange(1, core::ptr::null_mut());
     let sentinel_written = testhooks::fbcon_write_corner_sentinel(sentinel);
     kprintln!("fbcon: probe while display owned by driver");
     let corner_during = testhooks::fbcon_read_corner_pixel();
-    let (w1, s1) = kd::fb_stats().unwrap_or((0, 0));
+    let (w1, s1) = debug::fb_stats().unwrap_or((0, 0));
     let owned_during = bootgfx::is_owned_by_driver();
     let st_release = bootgfx::InbvNotifyDisplayOwnershipChange(0, core::ptr::null_mut());
     kprintln!("fbcon: probe after display ownership released");
     let corner_after = testhooks::fbcon_read_corner_pixel();
-    let (w2, _s2) = kd::fb_stats().unwrap_or((0, 0));
+    let (w2, _s2) = debug::fb_stats().unwrap_or((0, 0));
     let owned_after = bootgfx::is_owned_by_driver();
 
     if st_claim != STATUS_SUCCESS
@@ -112,11 +112,11 @@ fn run(r: &mut Report, _info: &BootInfo) {
     //    the top text row in VRAM actually changed.
     let rows = (fb.height as usize / GLYPH_HEIGHT).clamp(1, MAX_ROWS);
     let top_before = testhooks::fbcon_top_row_checksum();
-    let (before_scroll, _) = kd::fb_stats().unwrap_or((0, 0));
+    let (before_scroll, _) = debug::fb_stats().unwrap_or((0, 0));
     for i in 0..(rows + 6) {
         kprintln!("fbcon: scroll line {i}");
     }
-    let (after_scroll, _) = kd::fb_stats().unwrap_or((0, 0));
+    let (after_scroll, _) = debug::fb_stats().unwrap_or((0, 0));
     let top_after = testhooks::fbcon_top_row_checksum();
     if after_scroll <= before_scroll || top_before.is_none() || top_before == top_after {
         r.fail(

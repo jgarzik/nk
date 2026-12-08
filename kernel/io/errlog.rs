@@ -15,8 +15,8 @@
 
 #![allow(non_snake_case)]
 
-use crate::mm::pool;
-use crate::{kd, ke, ob};
+use crate::memory::pool;
+use crate::{debug, kcore, object};
 use alloc::string::String;
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicU32, Ordering};
@@ -73,10 +73,10 @@ pub(crate) unsafe extern "C" fn IoAllocateErrorLogEntry(
     // live, and stay until the packet is written.
     unsafe {
         if !device.is_null() {
-            ob::object::reference(device.cast());
+            object::object::reference(device.cast());
         }
         if !driver.is_null() {
-            ob::object::reference(driver.cast());
+            object::object::reference(driver.cast());
         }
         (*entry).Type = IO_TYPE_ERROR_LOG;
         (*entry).Size = total as i16;
@@ -121,12 +121,12 @@ pub(crate) unsafe extern "C" fn IoWriteErrorLogEntry(packet: *mut c_void) {
     unsafe {
         let entry = packet.cast::<ERROR_LOG_ENTRY>().sub(1);
         if (*entry).Type != IO_TYPE_ERROR_LOG {
-            kd::bugcheck(format_args!(
+            debug::bugcheck(format_args!(
                 "IoWriteErrorLogEntry: {packet:p} is not an error-log packet"
             ));
         }
         // Stamped as Windows stamps it, though nothing reads it later.
-        (*entry).TimeStamp = ke::time::system_time() as i64;
+        (*entry).TimeStamp = kcore::time::system_time() as i64;
         let (device, driver) = ((*entry).DeviceObject, (*entry).DriverObject);
         let packet = packet.cast::<IO_ERROR_LOG_PACKET>();
         let driver_name = if driver.is_null() {
@@ -137,7 +137,7 @@ pub(crate) unsafe extern "C" fn IoWriteErrorLogEntry(packet: *mut c_void) {
         let info = if device.is_null() {
             core::ptr::null_mut()
         } else {
-            ob::object::name_info(device.cast())
+            object::object::name_info(device.cast())
         };
         // A device with no name is known by its address.
         let device_name = if info.is_null() {
@@ -162,13 +162,13 @@ pub(crate) unsafe extern "C" fn IoWriteErrorLogEntry(packet: *mut c_void) {
         let total = (*entry).Size as u32;
         (*entry).Type = 0;
         if !device.is_null() {
-            ob::object::dereference(device.cast());
+            object::object::dereference(device.cast());
         }
         if !driver.is_null() {
-            ob::object::dereference(driver.cast());
+            object::object::dereference(driver.cast());
         }
         if let Err(e) = pool::free(entry.cast()) {
-            kd::bugcheck(format_args!("freeing error-log packet {packet:p}: {e:?}"));
+            debug::bugcheck(format_args!("freeing error-log packet {packet:p}: {e:?}"));
         }
         OUTSTANDING.fetch_sub(total, Ordering::AcqRel);
     }
@@ -189,7 +189,7 @@ pub(crate) unsafe extern "C" fn IoFreeErrorLogEntry(packet: *mut c_void) {
     unsafe {
         let entry = packet.cast::<ERROR_LOG_ENTRY>().sub(1);
         if (*entry).Type != IO_TYPE_ERROR_LOG {
-            kd::bugcheck(format_args!(
+            debug::bugcheck(format_args!(
                 "IoFreeErrorLogEntry: {packet:p} is not an error-log packet"
             ));
         }
@@ -197,13 +197,13 @@ pub(crate) unsafe extern "C" fn IoFreeErrorLogEntry(packet: *mut c_void) {
         let total = (*entry).Size as u32;
         (*entry).Type = 0;
         if !device.is_null() {
-            ob::object::dereference(device.cast());
+            object::object::dereference(device.cast());
         }
         if !driver.is_null() {
-            ob::object::dereference(driver.cast());
+            object::object::dereference(driver.cast());
         }
         if let Err(e) = pool::free(entry.cast()) {
-            kd::bugcheck(format_args!("freeing error-log packet {packet:p}: {e:?}"));
+            debug::bugcheck(format_args!("freeing error-log packet {packet:p}: {e:?}"));
         }
         OUTSTANDING.fetch_sub(total, Ordering::AcqRel);
     }

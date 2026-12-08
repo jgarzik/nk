@@ -3,7 +3,7 @@
 
 use super::resources;
 use crate::io::{driver, file, service};
-use crate::ldr::{self, LoadError};
+use crate::loader::{self, LoadError};
 use crate::test::{Group, Report};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
@@ -19,11 +19,11 @@ fn expect_refusal(
     module_name: &str,
     expected: impl FnOnce(&LoadError) -> bool,
 ) {
-    let Some(file) = ldr::boot_file(module_name) else {
+    let Some(file) = loader::boot_file(module_name) else {
         return r.skip(name, format_args!("module {module_name} not provided"));
     };
     let before = resources();
-    let verdict = match ldr::load(module_name, file) {
+    let verdict = match loader::load(module_name, file) {
         Err(ref e) if expected(e) => Ok(()),
         Err(ref e) => {
             kprintln!("ldr: {module_name}: {e:?}");
@@ -31,7 +31,7 @@ fn expect_refusal(
         }
         Ok(img) => {
             // SAFETY: image was unexpectedly loaded and never executed.
-            unsafe { ldr::unload(img) };
+            unsafe { loader::unload(img) };
             Err("the image was loaded")
         }
     };
@@ -64,14 +64,14 @@ pub(super) static GROUP: Group = Group {
 /// with the function table its frames are walked by.
 fn kernel_module() -> Result<(), &'static str> {
     let here = kernel_module as *const () as u64;
-    let module = ldr::module_containing(here).ok_or("the kernel's code is in no image")?;
+    let module = loader::module_containing(here).ok_or("the kernel's code is in no image")?;
     if module.name() != b"ntoskrnl.exe" {
         return Err("the kernel's image is not called ntoskrnl.exe");
     }
     if module.base != nk_bootinfo::KERNEL_BASE {
         return Err("the kernel's image is not at the kernel's base");
     }
-    if ldr::module_containing(module.base + module.size).is_some_and(|m| m.base == module.base) {
+    if loader::module_containing(module.base + module.size).is_some_and(|m| m.base == module.base) {
         return Err("the kernel's image reaches past its end");
     }
     // The kernel's own frames are walked by its function table.
@@ -97,7 +97,7 @@ fn driver_module() -> Result<(), &'static str> {
             u64::from((&raw const (*object).DriverSize).read()),
         )
     };
-    let verdict = match ldr::module_containing(start + size - 1) {
+    let verdict = match loader::module_containing(start + size - 1) {
         Some(m) if m.name() != b"sioctl.sys" => Err("the image has another name"),
         Some(m) if (m.base, m.size) != (start, size) => Err("the image has another range"),
         Some(_) => Ok(()),
@@ -105,7 +105,7 @@ fn driver_module() -> Result<(), &'static str> {
     };
     service::stop("SIoctl")?;
     verdict?;
-    if ldr::module_containing(start).is_some() {
+    if loader::module_containing(start).is_some() {
         return Err("the image is still listed after its driver was unloaded");
     }
     Ok(())
@@ -155,7 +155,8 @@ fn unload_reentered() -> Result<(), &'static str> {
             return Err("the driver has no unload routine");
         };
         ITS_UNLOAD.store(unload as *mut (), Ordering::Release);
-        (&raw mut (*second).DriverUnload).write(crate::ke::seh::DriverFn::some(unload_meanwhile));
+        (&raw mut (*second).DriverUnload)
+            .write(crate::kcore::seh::DriverFn::some(unload_meanwhile));
     }
     let stopped = service::stop("cancel");
     if !RESTARTED.load(Ordering::Acquire) {
@@ -286,11 +287,11 @@ fn minimal_subpage_pe() -> Vec<u8> {
 fn reject_hardened_pe() -> Result<(), &'static str> {
     let before = resources();
     let subpage = minimal_subpage_pe();
-    let r_sub = ldr::load("nk-align128-test.sys", &subpage);
+    let r_sub = loader::load("nk-align128-test.sys", &subpage);
     let ok_sub = match r_sub {
         Ok(img) => {
             // SAFETY: test image was never entered.
-            unsafe { ldr::unload(img) };
+            unsafe { loader::unload(img) };
             true
         }
         Err(_) => false,
@@ -302,11 +303,11 @@ fn reject_hardened_pe() -> Result<(), &'static str> {
         0x2000,
         SCN_MEM_READ | SCN_MEM_WRITE | SCN_MEM_EXECUTE,
     );
-    let r_wx = ldr::load("nk-wx-test.sys", &wx);
+    let r_wx = loader::load("nk-wx-test.sys", &wx);
     let ok_wx = match r_wx {
         Ok(img) => {
             // SAFETY: test image was never entered.
-            unsafe { ldr::unload(img) };
+            unsafe { loader::unload(img) };
             true
         }
         Err(_) => false,
@@ -315,16 +316,16 @@ fn reject_hardened_pe() -> Result<(), &'static str> {
 
     let big = minimal_native_pe(
         0x1000,
-        (ldr::MAX_IMAGE_SIZE as u32) + 0x1000,
+        (loader::MAX_IMAGE_SIZE as u32) + 0x1000,
         SCN_MEM_READ | SCN_MEM_EXECUTE,
     );
-    let r_big = ldr::load("nk-big-test.sys", &big);
+    let r_big = loader::load("nk-big-test.sys", &big);
     let ok_big = matches!(r_big, Err(LoadError::ImageTooLarge));
     drop(r_big);
     drop(big);
 
     let unaligned = minimal_native_pe(0x1001, 0x2000, SCN_MEM_READ | SCN_MEM_EXECUTE);
-    let r_unaligned = ldr::load("nk-unaligned-test.sys", &unaligned);
+    let r_unaligned = loader::load("nk-unaligned-test.sys", &unaligned);
     let ok_unaligned = matches!(r_unaligned, Err(LoadError::Unaligned));
     drop(r_unaligned);
     drop(unaligned);
@@ -379,12 +380,12 @@ fn unload_with_open_file() -> Result<(), &'static str> {
     // `IoDeleteDevice`, leaving the device pending-delete. Its OB reference on
     // `DRIVER_OBJECT` must keep `sioctl.sys` mapped.
     service::stop("SIoctl")?;
-    let still_mapped_while_open = ldr::module_named("sioctl.sys").is_some();
+    let still_mapped_while_open = loader::module_named("sioctl.sys").is_some();
 
     // Closing the file delivers `IRP_MJ_CLEANUP` + `IRP_MJ_CLOSE` into the
     // still-mapped `sioctl.sys`, then destroys the device and unmaps the image.
     file::close(handle);
-    let unmapped_after_close = ldr::module_named("sioctl.sys").is_none();
+    let unmapped_after_close = loader::module_named("sioctl.sys").is_none();
 
     // Running reinitialization now must not invoke the drained routine.
     driver::reinitialize_drivers();
@@ -408,7 +409,7 @@ fn unload_with_open_file() -> Result<(), &'static str> {
 fn run(r: &mut Report, _: &BootInfo) {
     r.check("ldr.module.kernel", kernel_module);
     r.check("ldr.import.kernel-names", kernel_names);
-    if ldr::boot_file("sioctl.sys").is_some() && ldr::boot_file("cancel.sys").is_some() {
+    if loader::boot_file("sioctl.sys").is_some() && loader::boot_file("cancel.sys").is_some() {
         r.check("io.driver.unload-reentered", unload_reentered);
     } else {
         r.skip(
@@ -416,7 +417,7 @@ fn run(r: &mut Report, _: &BootInfo) {
             format_args!("modules sioctl.sys and cancel.sys not provided"),
         );
     }
-    if ldr::boot_file("sioctl.sys").is_some() {
+    if loader::boot_file("sioctl.sys").is_some() {
         r.check("ldr.module.driver", driver_module);
         r.check("io.driver.unload-open-file", unload_with_open_file);
     } else {

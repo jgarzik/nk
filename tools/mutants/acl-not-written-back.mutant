@@ -3,5 +3,5 @@
 # unchanged.
 scenario: x86_64
 fails: se.descriptor
-file: kernel/se/mod.rs
+file: kernel/security/mod.rs
 remove:             unsafe { core::ptr::copy_nonoverlapping(list.as_ptr(), acl, list.len()) };

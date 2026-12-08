@@ -12,9 +12,9 @@
 
 use super::node::{self, Pdo, State};
 use super::notify;
-use crate::cm;
-use crate::ex::pushlock::{PassiveRank, PushLock};
-use crate::mm::pool;
+use crate::executive::pushlock::{PassiveRank, PushLock};
+use crate::memory::pool;
+use crate::registry;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -104,18 +104,18 @@ pub(crate) unsafe extern "C" fn IoRegisterDeviceInterface(
                 return STATUS_INSUFFICIENT_RESOURCES;
             }
             let (device_key, instance_key) = keys(&class, &link);
-            let written = cm::write_path(
+            let written = registry::write_path(
                 &device_key,
                 &[("DeviceInstance", REG_SZ, &ids::sz(&found.instance))],
             )
             .and_then(|()| {
-                cm::write_path(
+                registry::write_path(
                     &instance_key,
                     &[("SymbolicLink", REG_SZ, &ids::sz(&names::user_name(&link)))],
                 )
             });
             if written.is_err() {
-                cm::delete_tree(&device_key).ok();
+                registry::delete_tree(&device_key).ok();
                 return STATUS_INSUFFICIENT_RESOURCES;
             }
             interfaces.push(Interface {
@@ -166,17 +166,17 @@ fn switch_link(link: &str, class: &[u8; 16], pdo: &Pdo, on: bool) -> NTSTATUS {
             return STATUS_INVALID_DEVICE_REQUEST;
         };
         let target: Vec<u16> = target.encode_utf16().collect();
-        let status = crate::ob::insert_link(&wide, &target);
+        let status = crate::object::insert_link(&wide, &target);
         if !nt_success(status) {
             return status;
         }
-        cm::write_path(&control, &[("Linked", REG_DWORD, &1u32.to_le_bytes())]).ok();
+        registry::write_path(&control, &[("Linked", REG_DWORD, &1u32.to_le_bytes())]).ok();
     } else {
-        let status = crate::ob::remove_link(&wide);
+        let status = crate::object::remove_link(&wide);
         if !nt_success(status) {
             return status;
         }
-        cm::write_path(&control, &[("Linked", REG_DWORD, &0u32.to_le_bytes())]).ok();
+        registry::write_path(&control, &[("Linked", REG_DWORD, &0u32.to_le_bytes())]).ok();
     }
     STATUS_SUCCESS
 }
@@ -212,7 +212,7 @@ pub(crate) unsafe extern "C" fn IoSetDeviceInterfaceState(
 /// # Safety
 /// `link_name` points to a counted string.
 unsafe fn set_state(link_name: *const UNICODE_STRING, on: bool) -> NTSTATUS {
-    crate::ke::irql::expect_passive("IoSetDeviceInterfaceState");
+    crate::kcore::irql::expect_passive("IoSetDeviceInterfaceState");
     // SAFETY: per the contract.
     let link = String::from_utf16_lossy(&unsafe { crate::rtl::copy_unicode(link_name) });
     let notify_item = {
@@ -303,7 +303,7 @@ pub(crate) fn device_stopped(pdo: &Pdo, forgotten: bool) {
             if forgotten {
                 let gone = interfaces.swap_remove(i);
                 let (device_key, _) = keys(&gone.class, &gone.link);
-                cm::delete_tree(&device_key).ok();
+                registry::delete_tree(&device_key).ok();
             } else {
                 i += 1;
             }
@@ -382,10 +382,10 @@ pub(crate) unsafe extern "C" fn IoSetDeviceInterfacePropertyData(
         ids::guid_text(&fmtid)
     );
     let done = if kind == 0 {
-        cm::delete_tree(&path)
+        registry::delete_tree(&path)
     } else {
         let stored = super::registry::DEVPROP_REGISTRY_TYPE | (kind & 0xFFFF);
-        cm::write_path(&path, &[("", stored, &value)])
+        registry::write_path(&path, &[("", stored, &value)])
     };
     match done {
         Ok(()) => STATUS_SUCCESS,
@@ -488,8 +488,8 @@ pub(crate) unsafe extern "C" fn IoOpenDeviceInterfaceRegistryKey(
     let full = format!("\\Registry\\{instance_key}\\Device Parameters");
     let wide: Vec<u16> = full.encode_utf16().collect();
     // SAFETY: `IoOpenDeviceInterfaceRegistryKey` is a kernel-mode driver export.
-    let rq = unsafe { crate::svc::capture::Requestor::kernel() };
-    match cm::open_or_create_key_for(true, &wide, desired_access, &rq) {
+    let rq = unsafe { crate::syscall::capture::Requestor::kernel() };
+    match registry::open_or_create_key_for(true, &wide, desired_access, &rq) {
         Ok(h) => {
             // SAFETY: `device_interface_key` is the caller's writable output pointer.
             unsafe { device_interface_key.write(h) };

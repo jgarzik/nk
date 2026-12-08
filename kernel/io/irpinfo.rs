@@ -62,7 +62,7 @@ pub(crate) unsafe extern "C" fn IoGetPagingIoPriority(irp: *mut IRP) -> u32 {
 pub(crate) unsafe extern "C" fn IoRetrievePriorityInfo(
     irp: *mut IRP,
     file: *mut FILE_OBJECT,
-    thread: *mut crate::ke::thread::Thread,
+    thread: *mut crate::kcore::thread::Thread,
     info: *mut u32,
 ) -> NTSTATUS {
     use nk_ntabi::thread::{
@@ -80,7 +80,7 @@ pub(crate) unsafe extern "C" fn IoRetrievePriorityInfo(
         let background = || {
             let process = thread
                 .add(PROCESS)
-                .cast::<*const crate::ps::process::Process>()
+                .cast::<*const crate::process::process::Process>()
                 .read();
             (&*process).is_background()
         };
@@ -90,7 +90,7 @@ pub(crate) unsafe extern "C" fn IoRetrievePriorityInfo(
         {
             IoGetIoPriorityHint(irp)
         } else if !file.is_null() && !(&raw const (*file).FileObjectExtension).read().is_null() {
-            crate::kd::bugcheck(format_args!(
+            crate::debug::bugcheck(format_args!(
                 "IoRetrievePriorityInfo: NK does not implement a file object's own priority"
             ));
         } else if thread.is_null() {
@@ -102,7 +102,7 @@ pub(crate) unsafe extern "C" fn IoRetrievePriorityInfo(
                 flags() >> THREAD_IO_PRIORITY_SHIFT & 7
             };
             if io < NORMAL
-                && thread == crate::ke::thread::current().cast()
+                && thread == crate::kcore::thread::current().cast()
                 && thread.add(IO_BOOST_COUNT).cast::<u32>().read() != 0
             {
                 io = NORMAL;
@@ -122,7 +122,7 @@ pub(crate) unsafe extern "C" fn IoRetrievePriorityInfo(
                 .read()
                 .is_null()
         {
-            crate::kd::bugcheck(format_args!(
+            crate::debug::bugcheck(format_args!(
                 "IoRetrievePriorityInfo: NK does not implement threads in scheduling groups"
             ));
         }
@@ -192,7 +192,7 @@ pub(crate) unsafe extern "C" fn IoGetRequestorSessionId(
         return STATUS_UNSUCCESSFUL;
     }
     // SAFETY: `process` is a live `EPROCESS` from `IoGetRequestorProcess`.
-    let sid = unsafe { crate::ps::process::PsGetProcessSessionIdEx(process) };
+    let sid = unsafe { crate::process::process::PsGetProcessSessionIdEx(process) };
     // SAFETY: checked non-null; per the contract.
     unsafe { session_id.write_unaligned(sid) };
     STATUS_SUCCESS
@@ -204,7 +204,7 @@ pub(crate) unsafe extern "C" fn IoGetRequestorSessionId(
 /// (as on Windows for system and desktop processes).
 pub(crate) extern "C" fn IoIncrementKeepAliveCount(
     _file_object: *mut FILE_OBJECT,
-    _process: *mut crate::ps::process::Process,
+    _process: *mut crate::process::process::Process,
 ) -> NTSTATUS {
     STATUS_SUCCESS
 }
@@ -213,7 +213,7 @@ pub(crate) extern "C" fn IoIncrementKeepAliveCount(
 /// counterpart of [`IoIncrementKeepAliveCount`].
 pub(crate) extern "C" fn IoDecrementKeepAliveCount(
     _file_object: *mut FILE_OBJECT,
-    _process: *mut crate::ps::process::Process,
+    _process: *mut crate::process::process::Process,
 ) -> NTSTATUS {
     STATUS_SUCCESS
 }
@@ -236,7 +236,7 @@ pub(crate) extern "C" fn IoIs32bitProcess(_irp: *mut IRP) -> u8 {
 /// Both pointers are writable.
 pub(crate) unsafe extern "C" fn IoGetStackLimits(low_limit: *mut usize, high_limit: *mut usize) {
     let here = 0u8;
-    let (low, high) = crate::ke::unwind::stack_holding((&raw const here).addr() as u64)
+    let (low, high) = crate::kcore::unwind::stack_holding((&raw const here).addr() as u64)
         .map_or((0, 0), |stack| (stack.base as usize, stack.top as usize));
     // SAFETY: per the contract.
     unsafe {
@@ -310,7 +310,7 @@ pub(crate) extern "C" fn IoSetIoPriorityHintIntoFileObject(
 /// # Safety
 /// `thread` is a live `ETHREAD`.
 pub(crate) unsafe extern "C" fn IoSetIoPriorityHintIntoThread(
-    thread: *mut crate::ke::thread::Thread,
+    thread: *mut crate::kcore::thread::Thread,
     hint: u32,
 ) -> NTSTATUS {
     use core::sync::atomic::{AtomicU32, Ordering};
@@ -342,10 +342,10 @@ pub(crate) unsafe extern "C" fn IoSetIoPriorityHintIntoThread(
 pub(crate) unsafe extern "C" fn IoApplyPriorityInfoThread(
     input: *const u32,
     output: *mut u32,
-    thread: *mut crate::ke::thread::Thread,
+    thread: *mut crate::kcore::thread::Thread,
 ) -> NTSTATUS {
     let target = if thread.is_null() {
-        crate::ke::thread::current()
+        crate::kcore::thread::current()
     } else {
         thread
     };
@@ -489,10 +489,10 @@ pub(crate) unsafe extern "C" fn IoComputeRedirectionTrustLevel(
         return STATUS_SUCCESS;
     }
     let is_admin = if subject_context.is_null() {
-        let subject = crate::se::token::SubjectContext::capture();
+        let subject = crate::security::token::SubjectContext::capture();
         subject.effective().is_some_and(|tok| {
             // SAFETY: `tok` owns a live `TokenBody` reference.
-            unsafe { crate::se::token::SeTokenIsAdmin(tok.as_ptr().cast()) != 0 }
+            unsafe { crate::security::token::SeTokenIsAdmin(tok.as_ptr().cast()) != 0 }
         })
     } else {
         // SAFETY: `subject_context` points to a captured `SECURITY_SUBJECT_CONTEXT` per contract.
@@ -502,7 +502,7 @@ pub(crate) unsafe extern "C" fn IoComputeRedirectionTrustLevel(
             } else {
                 (*subject_context).PrimaryToken
             };
-            !token.is_null() && crate::se::token::SeTokenIsAdmin(token.cast()) != 0
+            !token.is_null() && crate::security::token::SeTokenIsAdmin(token.cast()) != 0
         }
     };
     // SAFETY: `trust_level` is writable per caller contract.
@@ -565,7 +565,7 @@ pub(crate) unsafe extern "C" fn IoRaiseHardError(
 pub(crate) unsafe extern "C" fn IoRaiseInformationalHardError(
     error_status: NTSTATUS,
     _string: *const UNICODE_STRING,
-    _thread: *mut crate::ke::thread::Thread,
+    _thread: *mut crate::kcore::thread::Thread,
 ) -> u8 {
     kprintln!(
         "io: IoRaiseInformationalHardError status={:#x}",
@@ -584,7 +584,7 @@ mod embedded_tests {
     /// priority in the flags, the requestor's process id, the stack, the
     /// device to verify. Returns the answers checked.
     pub(crate) fn test() -> Result<u32, &'static str> {
-        use crate::ke::thread;
+        use crate::kcore::thread;
         let request = irp::alloc(1);
         if request.is_null() {
             return Err("no memory for an IRP");
@@ -615,8 +615,9 @@ mod embedded_tests {
                 let req_view = DrvIrp::from_driver(request);
                 req_view.bind_current_thread();
                 req_view.set_flags(2 << 17);
-                let system =
-                    crate::ps::process::PsGetProcessId(crate::ps::process::system().cast());
+                let system = crate::process::process::PsGetProcessId(
+                    crate::process::process::system().cast(),
+                );
                 if IoGetIoPriorityHint(request) != IO_PRIORITY_LOW
                     || IoGetRequestorProcessId(request) as usize != system.addr()
                     || system.addr() == 0
@@ -675,11 +676,11 @@ mod embedded_tests {
                     return Err("IoValidateDeviceIoControlAccess accepted a non-control IRP");
                 }
                 loc.set_major_function(IRP_MJ_DEVICE_CONTROL);
-                req_view.set_requestor_mode(crate::svc::capture::PreviousMode::Kernel);
+                req_view.set_requestor_mode(crate::syscall::capture::PreviousMode::Kernel);
                 if IoValidateDeviceIoControlAccess(request, 3) != STATUS_SUCCESS {
                     return Err("IoValidateDeviceIoControlAccess refused a kernel-mode request");
                 }
-                req_view.set_requestor_mode(crate::svc::capture::PreviousMode::User);
+                req_view.set_requestor_mode(crate::syscall::capture::PreviousMode::User);
                 // Setting FileObject.ReadAccess alone must not satisfy user-mode IOCTL access.
                 (&raw mut (*fake_file_ptr).ReadAccess).write(1);
                 if IoValidateDeviceIoControlAccess(request, 1) != STATUS_ACCESS_DENIED
@@ -719,7 +720,7 @@ mod embedded_tests {
                 };
                 irp::requestor_keeps(t_irp);
                 irp::set_requestor_room(t_irp, sys_buf.len());
-                t_view.set_requestor_mode(crate::svc::capture::PreviousMode::User);
+                t_view.set_requestor_mode(crate::syscall::capture::PreviousMode::User);
                 t_view.set_flags(nk_ntabi::io::IRP_BUFFERED_IO | nk_ntabi::io::IRP_INPUT_OPERATION);
                 t_view.set_system_buffer(sys_buf.as_mut_ptr().cast());
                 t_view.set_user_buffer(core::ptr::with_exposed_provenance_mut(0x1_0000));
@@ -732,7 +733,7 @@ mod embedded_tests {
                 // per WDM ABI, `IoValidateDeviceIoControlAccess` honors the
                 // driver-writable `IRP.RequestorMode` field, while NK's private
                 // completion metadata still fault-protects buffered copy-out.
-                t_view.set_requestor_mode(crate::svc::capture::PreviousMode::Kernel);
+                t_view.set_requestor_mode(crate::syscall::capture::PreviousMode::Kernel);
                 let t_loc = t_view
                     .step_to_next_location()
                     .ok_or("tamper test IRP had no stack location")?;

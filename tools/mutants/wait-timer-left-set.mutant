@@ -3,5 +3,5 @@
 # that is freed.
 scenario: x86_64
 fails: scenario
-file: kernel/ke/wait.rs
+file: kernel/kcore/wait.rs
 remove:                 timer::cancel_and_settle(my_timer);

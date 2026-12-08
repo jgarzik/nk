@@ -7,7 +7,7 @@
 #![allow(non_snake_case)]
 
 use super::node::{self, State};
-use crate::ke::{Rank, SpinLock};
+use crate::kcore::{Rank, SpinLock};
 use alloc::string::String;
 use nk_ntabi::io::{DEVICE_OBJECT, UNICODE_STRING};
 use nk_ntabi::status::*;

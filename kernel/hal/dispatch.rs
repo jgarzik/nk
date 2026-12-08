@@ -86,7 +86,7 @@ macro_rules! table {
         mod $traps {
             $(
                 pub(super) extern "C" fn $slot(a: usize, b: usize, c: usize, d: usize) -> ! {
-                    crate::kd::bugcheck(format_args!(
+                    crate::debug::bugcheck(format_args!(
                         concat!(
                             stringify!($table),
                             ".",

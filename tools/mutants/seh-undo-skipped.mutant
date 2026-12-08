@@ -2,5 +2,5 @@
 # the critical region it entered is never left.
 scenario: aarch64
 fails: seh.cross.region
-file: kernel/ke/seh.rs
+file: kernel/kcore/seh.rs
 remove:             unsafe { undo(*context) };

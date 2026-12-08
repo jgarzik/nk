@@ -12,7 +12,7 @@
 
 use super::counted::{Narrow, from_narrow};
 use super::string::{Wide, buffer};
-use crate::mm::pool;
+use crate::memory::pool;
 use core::ffi::c_void;
 use nk_ntabi::io::UNICODE_STRING;
 use nk_ntabi::rtl::STRING;

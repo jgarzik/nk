@@ -2,5 +2,5 @@
 # the routine returns: every call but a query's last leaves one behind.
 scenario: aarch64
 fails: cm.table.routine
-file: kernel/cm/table.rs
+file: kernel/registry/table.rs
 remove:                 run.0.borrow_mut().free_lent();

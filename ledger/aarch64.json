@@ -3349,7 +3349,7 @@
   }
  ],
  "services": {
-  "note": "NT system service dispatch table (SSDT) entries registered in kernel/svc/mod.rs",
+  "note": "NT system service dispatch table (SSDT) entries registered in kernel/syscall/mod.rs",
   "total": 471,
   "implemented": 255,
   "partial": 89,

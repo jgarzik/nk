@@ -5,5 +5,5 @@ scenario: x86_64
 # run them, the DPCs that timers expire through never run, and the first
 # test that waits with a time limit waits for ever.
 fails: scenario
-file: kernel/ke/dpc.rs
+file: kernel/kcore/dpc.rs
 remove:             arch::self_interrupt(arch::DPC.0);

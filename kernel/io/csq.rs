@@ -14,7 +14,7 @@
 #![allow(non_snake_case)]
 
 use super::irp::{DrvIrp, IoReleaseCancelSpinLock};
-use crate::ke::seh::{self, DriverCall, DriverFn, Guard};
+use crate::kcore::seh::{self, DriverCall, DriverFn, Guard};
 use core::ffi::c_void;
 use nk_ntabi::io::*;
 use nk_ntabi::status::*;
@@ -183,7 +183,7 @@ unsafe fn callbacks(csq: *mut IO_CSQ) -> Callbacks {
         || queue.CsqReleaseLock.is_none()
         || queue.CsqCompleteCanceledIrp.is_none()
     {
-        crate::kd::bugcheck(format_args!(
+        crate::debug::bugcheck(format_args!(
             "IoCsq: {csq:p} is not an initialized cancel-safe queue"
         ));
     }

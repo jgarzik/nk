@@ -3,6 +3,6 @@
 # having run (a timer being freed) goes on while they still run.
 scenario: x86_64
 fails: dpc.flush
-file: kernel/ke/dpc.rs
+file: kernel/kcore/dpc.rs
 replace:     while barrier.left.load(Ordering::Acquire) != 0 {
 with:     while barrier.left.load(Ordering::Acquire) == u32::MAX {

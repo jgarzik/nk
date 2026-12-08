@@ -2,6 +2,6 @@
 # call that can unwind past an uncovered Rust RAII guard without stopping.
 scenario: x86_64-neg-seh-live-guard
 fails: scenario
-file: kernel/ke/seh.rs
+file: kernel/kcore/seh.rs
 replace:     if live != covered {
 with:     if false && live != covered {

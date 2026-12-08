@@ -9,8 +9,8 @@
 
 #![allow(non_snake_case)]
 
-use crate::ke::seh::{self, Guard};
-use crate::ke::{Rank, SpinLock, thread};
+use crate::kcore::seh::{self, Guard};
+use crate::kcore::{Rank, SpinLock, thread};
 use alloc::collections::VecDeque;
 use core::ffi::c_void;
 use nk_ntabi::ke::KEVENT;
@@ -31,21 +31,21 @@ unsafe impl Send for OverflowItem {}
 
 struct OverflowQueue {
     items: SpinLock<VecDeque<OverflowItem>>,
-    event: crate::ke::StaticEvent,
+    event: crate::kcore::StaticEvent,
 }
 
 impl OverflowQueue {
     const fn new() -> Self {
         Self {
             items: SpinLock::new(Rank::TableLeaf, VecDeque::new()),
-            event: crate::ke::StaticEvent::new(),
+            event: crate::kcore::StaticEvent::new(),
         }
     }
 
     fn init_event(&'static self) {
         let _ = self
             .event
-            .init(crate::ke::EventKind::Synchronization, false);
+            .init(crate::kcore::EventKind::Synchronization, false);
     }
 
     fn post(&'static self, item: OverflowItem) {
@@ -60,7 +60,7 @@ impl OverflowQueue {
 
 static NORMAL_QUEUE: OverflowQueue = OverflowQueue::new();
 static PAGING_QUEUE: OverflowQueue = OverflowQueue::new();
-static STARTED: nk_ke::BootOnce<()> = nk_ke::BootOnce::new();
+static STARTED: nk_kcore::BootOnce<()> = nk_kcore::BootOnce::new();
 
 fn worker_loop(queue_idx: usize) {
     let queue = if queue_idx == 0 {

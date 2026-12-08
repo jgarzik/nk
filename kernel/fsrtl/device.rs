@@ -6,8 +6,8 @@
 
 #![allow(non_snake_case)]
 
-use crate::kd;
-use crate::mm::pool;
+use crate::debug;
+use crate::memory::pool;
 use alloc::vec::Vec;
 use nk_ntabi::io::{DEVICE_OBJECT, IO_STATUS_BLOCK, IRP, KEVENT};
 use nk_ntabi::status::*;
@@ -53,7 +53,7 @@ pub(crate) unsafe fn io_control(
     unsafe {
         let waiting = block.cast::<Waiting>();
         let done = &raw mut (*waiting).done;
-        crate::ke::wait::init_event_raw(done, crate::ke::EventKind::Notification, false);
+        crate::kcore::wait::init_event_raw(done, crate::kcore::EventKind::Notification, false);
         (&raw mut (*waiting).status_block).write(IO_STATUS_BLOCK {
             Status: STATUS_PENDING,
             Information: 0,
@@ -79,15 +79,15 @@ pub(crate) unsafe fn io_control(
         let next = (*request).CurrentStackLocation.sub(1);
         (*next).Flags |= stack_flags;
         let returned = crate::io::irp::IofCallDriver(device, request);
-        if returned != STATUS_PENDING && crate::ke::wait::read_state_event_raw(done) == 0 {
-            kd::verify(format_args!(
+        if returned != STATUS_PENDING && crate::kcore::wait::read_state_event_raw(done) == 0 {
+            debug::verify(format_args!(
                 "a driver returned {:#010x} for control code {code:#x} without completing \
                  the request",
                 returned as u32
             ));
             return (returned, Vec::new());
         }
-        crate::ke::wait::wait(Some(done.cast()), None);
+        crate::kcore::wait::wait(Some(done.cast()), None);
         let IO_STATUS_BLOCK {
             Status: status,
             Information: information,

@@ -76,7 +76,7 @@ extern "C" fn peek(_: *mut IO_CSQ, irp: *mut IRP, wanted: *mut c_void) -> *mut I
 }
 
 extern "C" fn acquire(_: *mut IO_CSQ, irql: *mut u8) {
-    let old = crate::ke::kspin::KfRaiseIrql(crate::ke::irql::DISPATCH_LEVEL);
+    let old = crate::kcore::kspin::KfRaiseIrql(crate::kcore::irql::DISPATCH_LEVEL);
     while LOCKED.swap(true, Ordering::AcqRel) {
         core::hint::spin_loop();
     }
@@ -86,7 +86,7 @@ extern "C" fn acquire(_: *mut IO_CSQ, irql: *mut u8) {
 
 extern "C" fn release(_: *mut IO_CSQ, irql: u8) {
     LOCKED.store(false, Ordering::Release);
-    crate::ke::kspin::KeLowerIrql(irql);
+    crate::kcore::kspin::KeLowerIrql(irql);
 }
 
 extern "C" fn complete(_: *mut IO_CSQ, irp: *mut IRP) {
@@ -236,7 +236,7 @@ fn cancel() -> Result<(), &'static str> {
             {
                 return Err("a cancelled request is still on the driver's queue");
             }
-            if crate::ke::irql::current() != 0 {
+            if crate::kcore::irql::current() != 0 {
                 return Err("cancelling left the IRQL raised");
             }
             if irp::IoCancelIrp(requests[0]) != 0 || CANCELLED.load(Ordering::Acquire) != 1 {
@@ -299,7 +299,7 @@ const RACE_ROUNDS: u32 = 20_000;
 fn canceller(_: usize) {
     for round in 1..=RACE_ROUNDS {
         while ROUND.load(Ordering::Acquire) != round {
-            crate::ke::thread::yield_now();
+            crate::kcore::thread::yield_now();
         }
         for _ in 0..(round / 8) % 8 {
             core::hint::spin_loop();
@@ -316,13 +316,13 @@ fn canceller(_: usize) {
 /// comes first, a cancelled request must not stay queued: it is
 /// completed as cancelled, exactly once.
 fn race() -> Result<u32, &'static str> {
-    use crate::ke::{smp, thread};
+    use crate::kcore::{smp, thread};
     let mut csq = queue();
     let csq = &raw mut csq;
     let irp = request(0)?;
     let threads = thread::count();
     // Another processor if there is one.
-    let me = crate::ke::pcr::current_processor() as usize;
+    let me = crate::kcore::pcr::current_processor() as usize;
     let other = (0..64)
         .find(|&cpu| cpu != me && smp::is_online(cpu))
         .unwrap_or(me);

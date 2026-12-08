@@ -19,7 +19,7 @@ NK's core rule is **no fake success**: anything NK does not implement either ret
 | Code Integrity, Secure Boot & MAC | Deferred to Phase 14 (`SeAccessCheck` runs on UserMode and `OBJ_FORCE_ACCESS_CHECK` opens) | [security.md](security.md) |
 | 32-bit / WoW64 & arm64 MS binaries | 64-bit only; Microsoft publishes no arm64 Windows 10 binaries NK may use | [processes.md](processes.md) |
 | Secondary filesystems | FAT32, NTFS 3.1, RAW, `npfs`, `msfs`, `ramdisk`, `wimmount`, `wimfsf`, `fbwf` run; `exfat`/`udfs`/`cdfs`/network redirectors unexercised | [io.md](io.md) |
-| CLFS-native KTM logs | Log-backed TMs recover from NK's own compact WAL; KTM records interleaved in `clfs.sys` BLF logs are Phase 13 | [tm.md](tm.md) |
+| CLFS-native KTM logs | Log-backed TMs recover from NK's own compact WAL; KTM records interleaved in `clfs.sys` BLF logs are Phase 13 | [transactions.md](transactions.md) |
 | Dynamic clock tick & multi-group CPUs | Fixed 64 Hz tick; single processor group (`<= 64` CPUs) | [processors.md](processors.md) |
 | PnP eject, stop & rebalance | Surprise removal, orderly query-remove (`PiCMQueryRemove`), `\Device\DeviceApi` (`CMApi` + `Dev\Query`), and live `DrvInst`/`NetSetupSvc` INF installation work; eject/stop/rebalance are Phase 13 | [pnp.md](pnp.md) |
 
@@ -32,24 +32,24 @@ Where Windows itself has a defined answer for a service that is absent, disabled
 | Absent Service | NK's Contract Answer | Source |
 | --- | --- | --- |
 | **Feature configuration** | Every feature reports unconfigured; change notifications register and never fire. | `kernel/rtl/feature.rs` |
-| **Product policy / licensing** | Every license value reports unknown; each queried name is logged once. | `kernel/ex/license.rs` |
-| **Application shim engine** | Registration fails as when Windows' shim engine is stopped. | `kernel/ex/shim.rs` |
-| **Errata manager (`errata.inf`)** | Accepts provider registrations (`pci.sys`), logs each queried rule once, and answers `STATUS_SUCCESS` / rule-does-not-apply (`false`); callbacks never run. | `kernel/ex/em.rs` |
-| **Driver Verifier** | Reports nothing verifying (`MmIsDriverVerifying = false`); verifier reports are no-ops. | `kernel/ex/absent.rs` |
-| **Headless terminal** | Cannot be enabled; queries return zeros; output succeeds silently. | `kernel/ex/absent.rs` |
-| **Secure Kernel / VSL** | `SkIsSecureKernel` returns `STATUS_NOT_IMPLEMENTED`; other `Sk*` bugcheck `0x123`; `VslExchangeEntropy` returns `STATUS_DEVICE_NOT_CONNECTED`. | `kernel/ex/vsl.rs` |
-| **Kernel-owned PCW counter sets** | `pcw.sys` hosts driver counter sets; NK registers none of the kernel's own counter sets with it. | `kernel/ex/pcw.rs` |
-| **Hypervisor** | Reports only what CPUID advertises (`HviIsAnyHypervisorPresent`; always none on arm64). | `kernel/ex/sysinfo.rs` |
-| **Quiescent WNF states** | Permanent states listed in `Control\Notifications` exist as empty quiescent states (`sleepstudyhelper.sys`); unlisted states return `STATUS_OBJECT_NAME_NOT_FOUND`. | `kernel/ex/wnf.rs` |
+| **Product policy / licensing** | Every license value reports unknown; each queried name is logged once. | `kernel/executive/license.rs` |
+| **Application shim engine** | Registration fails as when Windows' shim engine is stopped. | `kernel/executive/shim.rs` |
+| **Errata manager (`errata.inf`)** | Accepts provider registrations (`pci.sys`), logs each queried rule once, and answers `STATUS_SUCCESS` / rule-does-not-apply (`false`); callbacks never run. | `kernel/executive/em.rs` |
+| **Driver Verifier** | Reports nothing verifying (`MmIsDriverVerifying = false`); verifier reports are no-ops. | `kernel/executive/absent.rs` |
+| **Headless terminal** | Cannot be enabled; queries return zeros; output succeeds silently. | `kernel/executive/absent.rs` |
+| **Secure Kernel / VSL** | `SkIsSecureKernel` returns `STATUS_NOT_IMPLEMENTED`; other `Sk*` bugcheck `0x123`; `VslExchangeEntropy` returns `STATUS_DEVICE_NOT_CONNECTED`. | `kernel/executive/vsl.rs` |
+| **Kernel-owned PCW counter sets** | `pcw.sys` hosts driver counter sets; NK registers none of the kernel's own counter sets with it. | `kernel/executive/pcw.rs` |
+| **Hypervisor** | Reports only what CPUID advertises (`HviIsAnyHypervisorPresent`; always none on arm64). | `kernel/executive/sysinfo.rs` |
+| **Quiescent WNF states** | Permanent states listed in `Control\Notifications` exist as empty quiescent states (`sleepstudyhelper.sys`); unlisted states return `STATUS_OBJECT_NAME_NOT_FOUND`. | `kernel/executive/wnf.rs` |
 | **TPM & arm64 HW RNG** | Reported absent/unsupported in `BootInfo::entropy` per `winload` status codes. | [BOOT.md](../BOOT.md) |
 | **ARC disk names** | `IoCreateArcName` returns `STATUS_NOT_SUPPORTED` (UEFI provides no ARC table). | `kernel/io/` |
 | **Missing PnP filter images** | Filters without a boot image (`EhStorClass`, `volsnap`) are logged and omitted from the device stack rather than failing device start. | [pnp.md](pnp.md) |
 | **I/O priority callbacks (`IoRegisterPriorityCallback`)** | Claims a slot and sets `DRVO_PRIORITY_CALLBACK` (matching duplicate-registration errors); NK does not adjust I/O priorities, so callbacks never fire. | `kernel/io/priority.rs` |
-| **Boot video virtual framebuffer (`InbvSetVirtualFrameBuffer`)** | Accepts and ignores; `bootgfx` uses the permanent GOP mapping directly. | `kernel/ex/bootgfx.rs` |
+| **Boot video virtual framebuffer (`InbvSetVirtualFrameBuffer`)** | Accepts and ignores; `bootgfx` uses the permanent GOP mapping directly. | `kernel/executive/bootgfx.rs` |
 | **Filter Manager / MUP kernel-internal callback tables (`FsRtlRegisterFltMgrCalls`, `FsRtlRegisterMupCalls`)** | Accepts registration (`fltmgr.sys`, `mup.sys`); NK does not invoke undocumented internal callbacks from those tables. | `kernel/fsrtl/context.rs`, `kernel/fsrtl/mod.rs` |
 | **ACPI HAL power-management dispatch (`HalInitPowerManagement`)** | Accepts `acpi.sys`'s table; NK stays in S0/D0 (`power.md`), so sleep/idle power-management hooks are never invoked. | `kernel/hal/acpi.rs` |
-| **Parallel cache flush hint (`CcSetParallelFlushFile`)** | Accepts and ignores; NK flushes files sequentially. | `kernel/cc/mod.rs` |
-| **Token session reference (`TokenSessionReference`) & session notification state/seq (`NtNotifyChangeSession`)** | Validates caller privilege, buffers, and handles and updates `active_console_id` on `IO_SESSION_EVENT_CONNECTED`; unqueried state/sequence values are not stored. | `kernel/se/zwtoken.rs`, `kernel/ps/session.rs` |
+| **Parallel cache flush hint (`CcSetParallelFlushFile`)** | Accepts and ignores; NK flushes files sequentially. | `kernel/cache/mod.rs` |
+| **Token session reference (`TokenSessionReference`) & session notification state/seq (`NtNotifyChangeSession`)** | Validates caller privilege, buffers, and handles and updates `active_console_id` on `IO_SESSION_EVENT_CONNECTED`; unqueried state/sequence values are not stored. | `kernel/security/zwtoken.rs`, `kernel/process/session.rs` |
 
 ---
 

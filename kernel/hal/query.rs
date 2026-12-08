@@ -8,7 +8,7 @@
 
 use super::platform;
 use crate::arch::InterruptVectors;
-use crate::ke::smp;
+use crate::kcore::smp;
 use nk_hal::interrupt::message_routable;
 use nk_ntabi::interrupt::{
     HAL_MESSAGE_KIND_MESSAGE, HAL_MESSAGE_ROUTING, HAL_MESSAGE_ROUTING_REQUEST,
@@ -34,7 +34,7 @@ pub(crate) unsafe extern "C" fn HalGetProcessorIdByNtNumber(number: u32, id: *mu
         return STATUS_INVALID_PARAMETER;
     };
     let Ok(short) = u32::try_from(cpu.hw_id) else {
-        crate::kd::bugcheck(format_args!(
+        crate::debug::bugcheck(format_args!(
             "HalGetProcessorIdByNtNumber: processor {number}'s identifier {:#x} is over 32 bits",
             cpu.hw_id
         ));

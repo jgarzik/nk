@@ -8,10 +8,10 @@ use super::{
     record_delivered_sender, ref_port, release_delivered_reply, remove_delivered_sender,
     remove_delivered_sender_if_owned,
 };
-use crate::ob::handle;
-use crate::ob::object::ObRef;
-use crate::ps;
-use crate::svc::capture::{
+use crate::object::handle;
+use crate::object::object::ObRef;
+use crate::process;
+use crate::syscall::capture::{
     Requestor, UserIn, UserInOut, UserInOutBuf, UserMsgOut, UserOut, UserVa,
 };
 use alloc::sync::Arc;
@@ -22,7 +22,7 @@ use nk_ntabi::alpc::*;
 use nk_ntabi::ob::{Handle, OBJECT_ATTRIBUTES};
 use nk_ntabi::status::*;
 use nk_ntabi::user::CLIENT_ID;
-use nk_ob::handles::Attributes;
+use nk_object::handles::Attributes;
 
 /// Validate `PORT_MESSAGE` header lengths after single-fetch capture.
 fn validate_port_message_header(hdr: &PORT_MESSAGE) -> Result<(), NTSTATUS> {
@@ -194,7 +194,7 @@ pub(super) fn wait_for_inbox_message(
         if due == 0 {
             0
         } else {
-            nk_ke::wait::deadline(due, crate::ke::time::system_time())
+            nk_kcore::wait::deadline(due, crate::kcore::time::system_time())
         }
     });
     loop {
@@ -678,7 +678,7 @@ pub(crate) fn alpc_query_information_message(
             let Some(tok_ref) = sender.sender_token else {
                 return Err(nk_ntabi::nt_err!(STATUS_NO_TOKEN));
             };
-            let Ok(tok_ref) = tok_ref.downcast::<crate::se::token::TokenBody>() else {
+            let Ok(tok_ref) = tok_ref.downcast::<crate::security::token::TokenBody>() else {
                 return Err(nk_ntabi::nt_err!(STATUS_OBJECT_TYPE_MISMATCH));
             };
             let sid = tok_ref.token().user.sid.clone();
@@ -734,7 +734,7 @@ pub(crate) fn alpc_impersonate_client_of_port(
     if sender.impersonation_level == 0 {
         // `SecurityAnonymous`: impersonate the anonymous token while honoring
         // caller `PreviousMode` (refusing restricted user-mode processes).
-        return crate::se::impersonate::impersonate_anonymous_token(
+        return crate::security::impersonate::impersonate_anonymous_token(
             rq,
             nk_ntabi::ob::Handle::CURRENT_THREAD,
         );
@@ -742,14 +742,14 @@ pub(crate) fn alpc_impersonate_client_of_port(
     let Some(tok_ref) = sender.sender_token else {
         return Err(nk_ntabi::nt_err!(STATUS_NO_TOKEN));
     };
-    let Ok(tok_ref) = tok_ref.downcast::<crate::se::token::TokenBody>() else {
+    let Ok(tok_ref) = tok_ref.downcast::<crate::security::token::TokenBody>() else {
         return Err(nk_ntabi::nt_err!(STATUS_OBJECT_TYPE_MISMATCH));
     };
     let requested = sender
         .impersonation_level
         .min(nk_alpc::SECURITY_IMPERSONATION);
-    let cur_thread = crate::ke::thread::CurrentThread::get().ok_or(STATUS_NO_TOKEN)?;
-    let level = crate::se::impersonate::cap_impersonation_level(
+    let cur_thread = crate::kcore::thread::CurrentThread::get().ok_or(STATUS_NO_TOKEN)?;
+    let level = crate::security::impersonate::cap_impersonation_level(
         cur_thread.thread(),
         &tok_ref,
         requested,
@@ -760,9 +760,9 @@ pub(crate) fn alpc_impersonate_client_of_port(
     // `copy_on_open = true` so `NtOpenThreadToken` duplicates a captured primary
     // token into a `TokenType::Impersonation` token (required by `NtAccessCheck`).
     unsafe {
-        crate::se::impersonate::set(
+        crate::security::impersonate::set(
             cur_thread.ptr(),
-            Some(crate::se::impersonate::Worn {
+            Some(crate::security::impersonate::Worn {
                 token: tok_ref,
                 level,
                 effective_only: false,
@@ -809,7 +809,7 @@ pub(crate) fn alpc_open_sender_process(
     let Some(held) = sender.sender_process else {
         return Err(nk_ntabi::nt_err!(STATUS_INVALID_CID));
     };
-    let granted = ps::check_process_or_thread_access(&held, desired_access, rq)?;
+    let granted = process::check_process_or_thread_access(&held, desired_access, rq)?;
     let kernel_handle = !rq.is_user();
     let pending = handle::PendingHandle::reserve_untyped(
         &held,
@@ -849,7 +849,7 @@ pub(crate) fn alpc_open_sender_thread(
     let Some(held) = sender.sender_thread else {
         return Err(nk_ntabi::nt_err!(STATUS_INVALID_CID));
     };
-    let granted = ps::check_process_or_thread_access(&held, desired_access, rq)?;
+    let granted = process::check_process_or_thread_access(&held, desired_access, rq)?;
     let kernel_handle = !rq.is_user();
     let pending = handle::PendingHandle::reserve_untyped(
         &held,

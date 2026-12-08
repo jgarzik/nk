@@ -3,6 +3,6 @@
 # question stops the system.
 scenario: x86_64
 fails: scenario
-file: kernel/ldr/mod.rs
+file: kernel/loader/mod.rs
 replace:         list.try_reserve_exact(count).ok()?;
 with:         list.reserve_exact(count);

@@ -6,7 +6,7 @@
 
 use super::device::{self, DevPtr};
 use super::irp::{FreshIrp, SyncSendOpts};
-use crate::ke::irql;
+use crate::kcore::irql;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use nk_ntabi::io::*;

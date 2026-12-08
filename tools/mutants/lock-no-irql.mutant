@@ -4,6 +4,6 @@ scenario: x86_64
 # Whichever comes first stops the boot: the test, or an interrupt that
 # arrives while such a lock is held and takes a lock ranked below it.
 fails: scenario
-file: kernel/ke/spinlock.rs
+file: kernel/kcore/spinlock.rs
 replace:     let old_irql = irql::raise(rank.level());
 with:     let old_irql = irql::current();

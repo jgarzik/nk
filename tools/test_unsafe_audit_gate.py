@@ -263,8 +263,8 @@ class UnsafeAuditGateTests(unittest.TestCase):
                 {
                     "kernel/arch/mod.rs": '#[cfg(target_arch = "x86_64")]\nmod x;\n',
                     "kernel/selftest/x.rs": '#[cfg(target_arch = "aarch64")]\nfn t() {}\n',
-                    "kernel/ke/ok.rs": '// #[cfg(target_arch = "x86_64")] comment only\n',
-                    "kernel/ke/bad.rs": (
+                    "kernel/kcore/ok.rs": '// #[cfg(target_arch = "x86_64")] comment only\n',
+                    "kernel/kcore/bad.rs": (
                         '#[cfg(\n    target_arch = "x86_64"\n)]\nfn bad1() {}\n'
                         'fn bad2() { let _ = cfg!(target_arch = "aarch64"); }\n'
                     ),
@@ -272,8 +272,8 @@ class UnsafeAuditGateTests(unittest.TestCase):
             )
             errors = gate.check_cfg_target_arch(repo)
             self.assertEqual(len(errors), 2)
-            self.assertTrue(any("kernel/ke/bad.rs:1" in e for e in errors))
-            self.assertTrue(any("kernel/ke/bad.rs:5" in e for e in errors))
+            self.assertTrue(any("kernel/kcore/bad.rs:1" in e for e in errors))
+            self.assertTrue(any("kernel/kcore/bad.rs:5" in e for e in errors))
 
     def test_review_id_tags_forbidden(self) -> None:
         with scratch_dir() as tmp:
@@ -281,13 +281,13 @@ class UnsafeAuditGateTests(unittest.TestCase):
             repo = make_repo(
                 pathlib.Path(tmp),
                 {
-                    "kernel/ke/ok.rs": "// Enforce invariant on UTF-16 buffers.\n",
-                    "kernel/ke/bad.rs": f"// Fix ({bad_tag}).\n",
+                    "kernel/kcore/ok.rs": "// Enforce invariant on UTF-16 buffers.\n",
+                    "kernel/kcore/bad.rs": f"// Fix ({bad_tag}).\n",
                 },
             )
             errors = gate.check_review_id_tags(repo)
             self.assertEqual(len(errors), 1)
-            self.assertIn("kernel/ke/bad.rs:1", errors[0])
+            self.assertIn("kernel/kcore/bad.rs:1", errors[0])
 
     def test_tcb_manifest_detects_missing_and_stale_entries(self) -> None:
         with scratch_dir() as tmp:
@@ -313,7 +313,7 @@ class UnsafeAuditGateTests(unittest.TestCase):
             repo = make_repo(
                 pathlib.Path(tmp),
                 {
-                    "kernel/ke/seh.rs": 'fn ok() { let f: extern "C" fn() = core::mem::transmute(p); }\n',
+                    "kernel/kcore/seh.rs": 'fn ok() { let f: extern "C" fn() = core::mem::transmute(p); }\n',
                     "kernel/hal/ok.rs": '#[cfg(feature = "selftest")]\nfn t() {\n    let f: extern "C" fn() = core::mem::transmute(p);\n}\n',
                     "kernel/io/bad.rs": (
                         "fn multiline() {\n"
@@ -367,50 +367,50 @@ class UnsafeAuditGateTests(unittest.TestCase):
             repo = make_repo(
                 pathlib.Path(tmp),
                 {
-                    "kernel/ps/bad.rs": (
-                        "fn prod() { let _ = crate::svc::zw::ZwClose; }\n"
-                        "use crate::svc::zw;\n"
-                        "use crate::svc::{capture, nt};\n"
-                        "use crate::svc::{capture::{Requestor}, zw};\n"
-                        "use crate::svc::{zw_export, nt_export};\n"
+                    "kernel/process/bad.rs": (
+                        "fn prod() { let _ = crate::syscall::zw::ZwClose; }\n"
+                        "use crate::syscall::zw;\n"
+                        "use crate::syscall::{capture, nt};\n"
+                        "use crate::syscall::{capture::{Requestor}, zw};\n"
+                        "use crate::syscall::{zw_export, nt_export};\n"
                         "#[cfg(feature = \"selftest\")]\n"
-                        "pub use crate::svc::zw::ZwClose;\n"
+                        "pub use crate::syscall::zw::ZwClose;\n"
                     ),
-                    "kernel/export/list/ps.rs": (
-                        "const E: *const () = crate::svc::zw_export::ZwClose;\n"
+                    "kernel/export/shims.rs": (
+                        "const E: *const () = crate::syscall::zw_export::ZwClose;\n"
                     ),
                     "kernel/selftest/t.rs": (
-                        "fn t() { let _ = crate::svc::zw::ZwClose; }\n"
+                        "fn t() { let _ = crate::syscall::zw::ZwClose; }\n"
                     ),
                 },
             )
             errors = gate.check_no_interior_svc_thunks(repo)
             self.assertEqual(len(errors), 5)
-            self.assertTrue(all("kernel/ps/bad.rs:" in e for e in errors))
+            self.assertTrue(all("kernel/process/bad.rs:" in e for e in errors))
 
     def test_no_mode_escape_hatches(self) -> None:
         with scratch_dir() as tmp:
             repo = make_repo(
                 pathlib.Path(tmp),
                 {
-                    "kernel/ps/bad.rs": (
+                    "kernel/process/bad.rs": (
                         "fn a(rq: &R) { let _ = rq.raw_mode(); }\n"
                         "fn b(rq: &R) { let _ = rq.handle_mode(); }\n"
                         "fn c() { let _ = capture::mode(); }\n"
                         "fn d(m: i8) { let _ = capture::is_user(m); }\n"
-                        "fn e() { let _ = nk_ob::handles::Mode::Kernel; }\n"
+                        "fn e() { let _ = nk_object::handles::Mode::Kernel; }\n"
                         "fn f() { let _ = Mode::User; }\n"
-                        "use nk_ob::handles::{Attributes, Mode as HMode};\n"
+                        "use nk_object::handles::{Attributes, Mode as HMode};\n"
                     ),
-                    "kernel/ob/handle.rs": (
-                        "use nk_ob::handles::Mode;\n"
+                    "kernel/object/handle.rs": (
+                        "use nk_object::handles::Mode;\n"
                         "fn ok() -> Mode { Mode::Kernel }\n"
                     ),
                 },
             )
             errors = gate.check_no_mode_escape_hatches(repo)
             self.assertEqual(len(errors), 7)
-            self.assertTrue(all("kernel/ps/bad.rs" in e for e in errors))
+            self.assertTrue(all("kernel/process/bad.rs" in e for e in errors))
 
     def test_atomics_tags_protocol_abi_write_only_and_seqcst(self) -> None:
         with scratch_dir() as tmp:
@@ -597,8 +597,8 @@ class UnsafeAuditGateTests(unittest.TestCase):
             repo = make_repo(
                 pathlib.Path(tmp),
                 {
-                    "kernel/ke/irql.rs": "pub fn ok() { unsafe { arch::set_irql(2) }; }\n",
-                    "kernel/kd/mod.rs": "pub fn bugcheck() { unsafe { arch::set_irql(15) }; }\n",
+                    "kernel/kcore/irql.rs": "pub fn ok() { unsafe { arch::set_irql(2) }; }\n",
+                    "kernel/debug/mod.rs": "pub fn bugcheck() { unsafe { arch::set_irql(15) }; }\n",
                     "kernel/hal/bad.rs": "pub fn bad() { unsafe { crate::arch::set_irql(2) }; }\n",
                 },
             )
@@ -612,7 +612,7 @@ class UnsafeAuditGateTests(unittest.TestCase):
                 pathlib.Path(tmp),
                 {
                     "kernel/foo/svc.rs": (
-                        "pub fn a(_x: UserOut<'_, u32>, _y: crate::svc::capture::Unsupported) {}\n"
+                        "pub fn a(_x: UserOut<'_, u32>, _y: crate::syscall::capture::Unsupported) {}\n"
                         "pub fn b(_z: capture::UserVa, ok: capture::Unsupported) {}\n"
                     ),
                 },

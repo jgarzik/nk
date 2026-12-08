@@ -2,6 +2,6 @@
 # alone it could ever learn that a session wants it.
 scenario: x86_64
 fails: etw.classic
-file: kernel/etw/mod.rs
+file: kernel/tracing/mod.rs
 replace:     if callback.is_none() {
 with:     if callback.is_none() && false {

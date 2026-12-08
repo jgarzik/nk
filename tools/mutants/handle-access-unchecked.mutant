@@ -2,6 +2,6 @@
 # granted: a handle opened to query can be used to modify.
 scenario: x86_64
 fails: ob.handle-access
-file: kernel/ob/handle.rs
+file: kernel/object/handle.rs
 replace:     if mode == Mode::User && (desired & !open.granted) != 0 {
 with:     if false && (desired & !open.granted) != 0 {

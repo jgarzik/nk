@@ -3,14 +3,14 @@
 //! `IoCreateController`/`IoAllocateController`/`IoFreeController`/`IoDeleteController`
 //! and `KdChangeOption`.
 
+use crate::debug::debugger::KdChangeOption;
 use crate::io::controller::{
     IoAllocateController, IoCreateController, IoDeleteController, IoFreeController,
 };
 use crate::io::file::{self, OpenRequest};
-use crate::kd::debugger::KdChangeOption;
-use crate::ke::{thread, time};
-use crate::ldr;
-use crate::ob::handle;
+use crate::kcore::{thread, time};
+use crate::loader;
+use crate::object::handle;
 use crate::pnp::interface;
 use crate::pnp::node::{self, State};
 use crate::test::{Group, Report};
@@ -241,7 +241,7 @@ fn ps2_kbd_live() -> Result<(), &'static str> {
 fn run(r: &mut Report, _: &BootInfo) {
     crate::test::keeps_what_it_started();
     for drv in ["i8042prt.sys", "kbdclass.sys", "msisadrv.sys"] {
-        if ldr::boot_file(drv).is_none() {
+        if loader::boot_file(drv).is_none() {
             r.skip("ps2.kbd", format_args!("module {drv} not provided"));
             return;
         }

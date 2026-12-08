@@ -93,9 +93,9 @@ const NT: &str = "ntoskrnl.exe";
 /// Verify a driver export's WDK maximum-IRQL contract during test boots.
 #[cfg(feature = "selftest")]
 pub(crate) fn check_irql(name: &str, max_irql: u8) {
-    let cur = crate::ke::irql::current();
+    let cur = crate::kcore::irql::current();
     if cur > max_irql {
-        crate::kd::verify(format_args!(
+        crate::debug::verify(format_args!(
             "{name}: called at IRQL {cur} (contract requires <= {max_irql})"
         ));
     }
@@ -216,7 +216,7 @@ pub(crate) fn absent_lookups() -> usize {
 /// plus any kernel exports bound by ordinal (`#<ordinal>`).
 pub(crate) fn print_all() {
     for e in all() {
-        crate::kd::print_serial(format_args!(
+        crate::debug::print_serial(format_args!(
             "NK-EXPORT {} {} {}\n",
             e.module,
             e.name,
@@ -225,7 +225,7 @@ pub(crate) fn print_all() {
     }
     for &(ordinal, target) in BY_ORDINAL {
         if let Some(e) = all().find(|e| e.name == target) {
-            crate::kd::print_serial(format_args!(
+            crate::debug::print_serial(format_args!(
                 "NK-EXPORT {} #{} {}\n",
                 e.module,
                 ordinal,

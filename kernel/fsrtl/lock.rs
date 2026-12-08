@@ -12,9 +12,9 @@
 #![allow(non_snake_case)]
 
 use crate::io::irp;
-use crate::ke::seh::{self, Guard};
-use crate::ke::{Rank, SpinLock};
-use crate::mm::pool::PoolBox;
+use crate::kcore::seh::{self, Guard};
+use crate::kcore::{Rank, SpinLock};
+use crate::memory::pool::PoolBox;
 use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -624,8 +624,8 @@ pub(crate) unsafe extern "C" fn FsRtlAllocateFileLock(
     complete: *mut c_void,
     unlock: *mut c_void,
 ) -> *mut FILE_LOCK {
-    let lock =
-        crate::mm::pool::alloc_zeroed(size_of::<FILE_LOCK>(), TAG_FILE_LOCK).cast::<FILE_LOCK>();
+    let lock = crate::memory::pool::alloc_zeroed(size_of::<FILE_LOCK>(), TAG_FILE_LOCK)
+        .cast::<FILE_LOCK>();
     if !lock.is_null() {
         // SAFETY: freshly allocated `FILE_LOCK`.
         unsafe { FsRtlInitializeFileLock(lock, complete, unlock) };
@@ -645,7 +645,7 @@ pub(crate) unsafe extern "C" fn FsRtlFreeFileLock(lock: *mut FILE_LOCK) {
     impl Drop for FileLockPoolGuard {
         fn drop(&mut self) {
             // SAFETY: pool block is uniquely owned and no longer referenced.
-            unsafe { crate::mm::pool::free(self.0.cast()) }.ok();
+            unsafe { crate::memory::pool::free(self.0.cast()) }.ok();
         }
     }
     seh::drop_on_unwind(FileLockPoolGuard(lock), |_| {
@@ -667,7 +667,7 @@ pub(crate) unsafe extern "C" fn FsRtlPrivateLock(
     file_object: *mut nk_ntabi::io::FILE_OBJECT,
     file_offset: *const i64,
     length: *const i64,
-    process_id: *mut crate::ps::process::Process,
+    process_id: *mut crate::process::process::Process,
     key: u32,
     fail_immediately: u8,
     exclusive_lock: u8,
@@ -903,7 +903,7 @@ unsafe fn check_access_range(
     start: u64,
     length: u64,
     key: u32,
-    process: *mut crate::ps::process::Process,
+    process: *mut crate::process::process::Process,
     is_write: bool,
 ) -> bool {
     // SAFETY: per the contract.
@@ -1012,7 +1012,7 @@ pub(crate) unsafe extern "C" fn FsRtlFastCheckLockForRead(
     length: *mut i64,
     key: u32,
     _file: *mut nk_ntabi::io::FILE_OBJECT,
-    process: *mut crate::ps::process::Process,
+    process: *mut crate::process::process::Process,
 ) -> u8 {
     if lock.is_null() || start.is_null() || length.is_null() {
         return 1;
@@ -1038,7 +1038,7 @@ pub(crate) unsafe extern "C" fn FsRtlFastCheckLockForWrite(
     length: *mut i64,
     key: u32,
     _file: *mut nk_ntabi::io::FILE_OBJECT,
-    process: *mut crate::ps::process::Process,
+    process: *mut crate::process::process::Process,
 ) -> u8 {
     if lock.is_null() || start.is_null() || length.is_null() {
         return 1;
@@ -1107,7 +1107,7 @@ pub(crate) unsafe extern "C" fn FsRtlFastUnlockSingle(
     file: *mut nk_ntabi::io::FILE_OBJECT,
     start: *mut i64,
     length: *mut i64,
-    process: *mut crate::ps::process::Process,
+    process: *mut crate::process::process::Process,
     key: u32,
     context: *mut c_void,
     _already_synchronized: u8,
@@ -1150,7 +1150,7 @@ pub(crate) unsafe extern "C" fn FsRtlFastUnlockSingle(
 pub(crate) unsafe extern "C" fn FsRtlFastUnlockAll(
     lock: *mut FILE_LOCK,
     file: *mut nk_ntabi::io::FILE_OBJECT,
-    process: *mut crate::ps::process::Process,
+    process: *mut crate::process::process::Process,
     context: *mut c_void,
 ) -> NTSTATUS {
     if lock.is_null() {
@@ -1195,7 +1195,7 @@ pub(crate) unsafe extern "C" fn FsRtlFastUnlockAll(
 pub(crate) unsafe extern "C" fn FsRtlFastUnlockAllByKey(
     lock: *mut FILE_LOCK,
     file: *mut nk_ntabi::io::FILE_OBJECT,
-    process: *mut crate::ps::process::Process,
+    process: *mut crate::process::process::Process,
     key: u32,
     context: *mut c_void,
 ) -> NTSTATUS {

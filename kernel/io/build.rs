@@ -23,9 +23,9 @@
 use super::device::{DevPtr, IoMethod};
 use super::irp::{DrvIrp, FreshIrp};
 use super::{TAG_IO_BUFFER, irp, mdl};
-use crate::ke::{self, seh::Guard};
-use crate::mm::pool::{self, PoolBox};
-use crate::ob::object::Opaque;
+use crate::kcore::{self, seh::Guard};
+use crate::memory::pool::{self, PoolBox};
+use crate::object::object::Opaque;
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicI32, Ordering};
 use nk_ntabi::io::*;
@@ -77,7 +77,7 @@ unsafe fn direct(request: &DrvIrp<'_>, buffer: *mut c_void, len: u32, operation:
         !described.is_null()
             && mdl::probe_and_lock(
                 described,
-                crate::svc::capture::PreviousMode::Kernel,
+                crate::syscall::capture::PreviousMode::Kernel,
                 operation,
             )
             .is_ok()
@@ -313,7 +313,7 @@ pub(crate) unsafe extern "C" fn IoBuildDeviceIoControlRequest(
 unsafe extern "C" fn sent(_: *mut DEVICE_OBJECT, _: *mut IRP, event: *mut c_void) -> NTSTATUS {
     // SAFETY: per the contract; the sender waits for the event before
     // it lets go of it.
-    unsafe { ke::wait::set_event_raw(event.cast(), 0) };
+    unsafe { kcore::wait::set_event_raw(event.cast(), 0) };
     STATUS_MORE_PROCESSING_REQUIRED
 }
 
@@ -333,9 +333,9 @@ pub(super) fn synchronous_call(device: &DevPtr<'_>, req: &DrvIrp<'_>) -> NTSTATU
     // SAFETY: `done` stays pinned at a fixed pool address until completion is
     // observed (or remains leaked if `call_driver` unwinds via SEH).
     let status = unsafe {
-        ke::wait::init_event_raw(done, crate::ke::EventKind::Notification, false);
+        kcore::wait::init_event_raw(done, crate::kcore::EventKind::Notification, false);
         location.set_completion_routine(
-            crate::ke::seh::DriverFn::some(sent),
+            crate::kcore::seh::DriverFn::some(sent),
             done.cast(),
             SL_INVOKE_ON_SUCCESS | SL_INVOKE_ON_ERROR | SL_INVOKE_ON_CANCEL,
         );
@@ -346,8 +346,8 @@ pub(super) fn synchronous_call(device: &DevPtr<'_>, req: &DrvIrp<'_>) -> NTSTATU
     // `sent` may still fire.
     // SAFETY: `done` stays live in pool until this wait finishes.
     unsafe {
-        if status == STATUS_PENDING || ke::wait::read_state_event_raw(done) == 0 {
-            ke::wait::wait(Some(done.cast()), None);
+        if status == STATUS_PENDING || kcore::wait::read_state_event_raw(done) == 0 {
+            kcore::wait::wait(Some(done.cast()), None);
         }
         drop(PoolBox::from_raw(ev_raw));
     }

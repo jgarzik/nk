@@ -5,9 +5,9 @@
 
 use super::resources;
 use crate::io::{device, driver, irp, service};
-use crate::ke::{thread, time};
+use crate::kcore::{thread, time};
 use crate::test::{Group, Report};
-use crate::{cm, ldr};
+use crate::{loader, registry};
 use alloc::string::String;
 use core::ffi::c_void;
 use core::fmt::Write;
@@ -37,14 +37,14 @@ const FIXTURE_ORDER: [&str; 3] = ["Null", "Msfs", "Npfs"];
 /// running, and each whose image is not was passed over. Returns what
 /// became of each, in order.
 fn boot_start() -> Result<String, &'static str> {
-    let services = cm::boot_start()?;
+    let services = registry::boot_start()?;
     if !services.iter().map(|(name, _)| &name[..]).eq(FIXTURE_ORDER) {
         return Err("the hive's boot-start services are not Null, then the file systems");
     }
     let mut seen = String::new();
     for (name, _) in &services {
         let file = service::image(name).map_err(|_| "a boot-start service names no image")?;
-        let present = ldr::boot_file(&file).is_some();
+        let present = loader::boot_file(&file).is_some();
         if present != service::running(name) {
             return Err(if present {
                 "a boot-start driver whose image is a boot file is not running"
@@ -76,7 +76,7 @@ fn default_image() -> Result<(), &'static str> {
         ("Start", 4, &3u32.to_le_bytes()),
     ];
     let key = alloc::format!("Machine\\System\\CurrentControlSet\\Services\\{PLAIN}");
-    cm::write(&key, &values).map_err(|_| "the key could not be made")?;
+    registry::write(&key, &values).map_err(|_| "the key could not be made")?;
     if service::image(PLAIN).ok().as_deref() != Some("nkc-irql.sys") {
         return Err("a key without ImagePath does not mean <name>.sys");
     }
@@ -102,7 +102,7 @@ fn zw_load(path: &str) -> NTSTATUS {
         Buffer: text.as_mut_ptr(),
     };
     // SAFETY: a counted string over a local.
-    unsafe { crate::svc::zw::ZwLoadDriver(&raw const name) }
+    unsafe { crate::syscall::zw::ZwLoadDriver(&raw const name) }
 }
 
 /// A service key that is not there, as `acpi.sys` asks for `acpiex`:
@@ -165,12 +165,12 @@ fn zw_load_starts() -> Result<(), &'static str> {
                 driver::IoOpenDriverRegistryKey(drv, 0, 0x000F_003F, 0, &raw mut key_handle)
             };
             if st == STATUS_SUCCESS && !key_handle.is_null() {
-                let _ = crate::ob::handle::close(key_handle.as_u64());
+                let _ = crate::object::handle::close(key_handle.as_u64());
             }
             not_ready && st == STATUS_SUCCESS && !key_handle.is_null()
         })
         .map_err(|_| "could not create initializing driver for IoOpenDriverRegistryKey test")?;
-        cm::delete_tree(&alloc::format!(
+        registry::delete_tree(&alloc::format!(
             "Machine\\System\\CurrentControlSet\\Services\\{PLAIN}\\Parameters"
         ))
         .ok();
@@ -220,7 +220,7 @@ fn zw_load_starts() -> Result<(), &'static str> {
                 Buffer: text.as_mut_ptr(),
             };
             // SAFETY: counted string over local buffer.
-            let st = unsafe { crate::svc::zw::ZwUnloadDriver(&raw const name) };
+            let st = unsafe { crate::syscall::zw::ZwUnloadDriver(&raw const name) };
             FIRST_STATUS.store(st, Ordering::Release);
             FIRST_DONE.store(true, Ordering::Release);
         }
@@ -241,7 +241,7 @@ fn zw_load_starts() -> Result<(), &'static str> {
         FIRST_DONE.store(false, Ordering::Release);
         FIRST_STATUS.store(-1, Ordering::Release);
         // SAFETY: temporarily wrap `DriverUnload` to hold the unload window open.
-        unsafe { (*drv).DriverUnload = crate::ke::seh::DriverFn::some(paused_unload) };
+        unsafe { (*drv).DriverUnload = crate::kcore::seh::DriverFn::some(paused_unload) };
 
         let threads_before = thread::count();
         thread::create(unload_worker, 0, thread::NORMAL_PRIORITY, thread::ANYWHERE)
@@ -258,11 +258,11 @@ fn zw_load_starts() -> Result<(), &'static str> {
                 Buffer: text.as_mut_ptr(),
             };
             // SAFETY: counted string over local buffer.
-            unsafe { crate::svc::zw::ZwUnloadDriver(&raw const name) }
+            unsafe { crate::syscall::zw::ZwUnloadDriver(&raw const name) }
         };
         // Concurrent importer binding must be refused while unloading is claimed.
-        let bind_refused = ldr::TestImporter::of("nkc-irql.sys").is_err();
-        let marked_unloading = ldr::module_named("nkc-irql.sys").is_some_and(|m| m.unloading);
+        let bind_refused = loader::TestImporter::of("nkc-irql.sys").is_err();
+        let marked_unloading = loader::module_named("nkc-irql.sys").is_some_and(|m| m.unloading);
 
         RELEASE_UNLOAD.store(true, Ordering::Release);
         while !FIRST_DONE.load(Ordering::Acquire) {
@@ -316,7 +316,7 @@ fn zw_load_starts() -> Result<(), &'static str> {
             _: *mut c_void,
         ) -> NTSTATUS {
             EX_IMAGE_LIVE_IN_CB.store(
-                ldr::module_named("nkc-irql.sys").is_some(),
+                loader::module_named("nkc-irql.sys").is_some(),
                 Ordering::Release,
             );
             EX_CB_INVOKED.fetch_add(1, Ordering::AcqRel);
@@ -355,7 +355,7 @@ fn zw_load_starts() -> Result<(), &'static str> {
         EX_CB_SUPPRESSED.store(0, Ordering::Release);
         EX_IMAGE_LIVE_IN_CB.store(false, Ordering::Release);
         // SAFETY: wrap `DriverUnload` to observe when it returns.
-        unsafe { (*drv).DriverUnload = crate::ke::seh::DriverFn::some(track_unload) };
+        unsafe { (*drv).DriverUnload = crate::kcore::seh::DriverFn::some(track_unload) };
 
         let mut dev: *mut DEVICE_OBJECT = core::ptr::null_mut();
         // SAFETY: live driver object, output pointer writable.
@@ -452,7 +452,7 @@ fn zw_load_starts() -> Result<(), &'static str> {
         }
         time::stall(20_000);
         let pinned_after_unload =
-            !EX_STOP_DONE.load(Ordering::Acquire) && ldr::module_named("nkc-irql.sys").is_some();
+            !EX_STOP_DONE.load(Ordering::Acquire) && loader::module_named("nkc-irql.sys").is_some();
 
         // Complete IRP A (invokes callback while image is still mapped).
         // SAFETY: `irp_a` is owned by this test; step down one location as a lower driver sees it.
@@ -464,7 +464,7 @@ fn zw_load_starts() -> Result<(), &'static str> {
         }
         time::stall(10_000);
         let still_pinned_by_suppressed =
-            !EX_STOP_DONE.load(Ordering::Acquire) && ldr::module_named("nkc-irql.sys").is_some();
+            !EX_STOP_DONE.load(Ordering::Acquire) && loader::module_named("nkc-irql.sys").is_some();
 
         // Complete IRP B (status suppresses callback, trampoline still unpins).
         // SAFETY: `irp_b` is owned by this test.
@@ -484,7 +484,7 @@ fn zw_load_starts() -> Result<(), &'static str> {
             || EX_CB_INVOKED.load(Ordering::Acquire) != 1
             || EX_CB_SUPPRESSED.load(Ordering::Acquire) != 0
             || !EX_STOP_OK.load(Ordering::Acquire)
-            || ldr::module_named("nkc-irql.sys").is_some()
+            || loader::module_named("nkc-irql.sys").is_some()
         {
             return Err("IoSetCompletionRoutineEx did not pin driver image through unload");
         }
@@ -499,7 +499,7 @@ fn zw_load_starts() -> Result<(), &'static str> {
 
 fn run(r: &mut Report, _: &BootInfo) {
     r.check("io.service.zw-load-missing", zw_load_missing);
-    if ldr::boot_file("nkc-irql.sys").is_some() {
+    if loader::boot_file("nkc-irql.sys").is_some() {
         r.check("io.service.default-image", default_image);
         r.check("io.service.zw-load", zw_load_starts);
     } else {
@@ -512,7 +512,7 @@ fn run(r: &mut Report, _: &BootInfo) {
             format_args!("module nkc-irql.sys not provided"),
         );
     }
-    if ldr::boot_file(nk_bootinfo::HIVE_MODULE).is_none() {
+    if loader::boot_file(nk_bootinfo::HIVE_MODULE).is_none() {
         return r.skip(
             "io.service.boot-start",
             format_args!("no SYSTEM hive provided"),

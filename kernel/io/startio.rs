@@ -22,9 +22,9 @@
 
 use super::device::DevPtr;
 use super::irp::{self, DrvIrp};
-use crate::kd;
-use crate::ke::seh::{self, Guard};
-use crate::ke::{irql, kspin};
+use crate::debug;
+use crate::kcore::seh::{self, Guard};
+use crate::kcore::{irql, kspin};
 use core::sync::atomic::{AtomicU32, Ordering};
 use nk_ntabi::io::*;
 
@@ -122,7 +122,7 @@ unsafe fn start(dev: &DevPtr<'_>, request: *mut IRP, guard: &Guard) {
     unsafe {
         let routine = (*dev.driver_object()).DriverStartIo;
         if routine.is_null() {
-            kd::bugcheck(format_args!(
+            debug::bugcheck(format_args!(
                 "IoStartPacket: the driver of device {:p} has no StartIo routine",
                 dev.as_ptr()
             ));

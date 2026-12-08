@@ -2,5 +2,5 @@
 # the addresses go on reaching memory that is no longer theirs.
 scenario: x86_64
 fails: mm.user.map
-file: kernel/mm/user.rs
+file: kernel/memory/user.rs
 remove:             unsafe { map::unmap(at, 1) };

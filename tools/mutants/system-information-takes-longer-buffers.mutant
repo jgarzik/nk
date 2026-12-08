@@ -2,6 +2,6 @@
 # buffer at least that long.
 scenario: x86_64
 fails: ex.sysinfo.basic
-file: lib/ex/sysinfo.rs
+file: lib/executive/sysinfo.rs
 replace:             Fixed::Exactly(size) => (given == size, size),
 with:             Fixed::Exactly(size) => (given >= size, size),

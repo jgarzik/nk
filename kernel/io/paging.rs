@@ -80,7 +80,7 @@ unsafe fn send(
     if major == IRP_MJ_READ && mdl_flags & MDL_IO_PAGE_READ != 0 {
         view.or_allocation_flags(IRP_ALLOCATION_PAGE_READ);
     }
-    view.set_requestor_mode(crate::svc::capture::PreviousMode::Kernel);
+    view.set_requestor_mode(crate::syscall::capture::PreviousMode::Kernel);
     view.bind_current_thread();
     let next = view
         .next_location()
@@ -99,7 +99,7 @@ unsafe fn send(
         irp::call_driver(
             device.as_ptr(),
             view.as_ptr(),
-            &crate::ke::seh::Guard::Nothing,
+            &crate::kcore::seh::Guard::Nothing,
         )
     }
 }

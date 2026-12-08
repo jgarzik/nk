@@ -2,6 +2,6 @@
 # user mode reaches whatever the kernel has open by guessing a number.
 scenario: x86_64
 fails: ob.handle-access
-file: kernel/ob/handle.rs
+file: kernel/object/handle.rs
 replace:     let index = handle_index(handle, rq.is_kernel()).ok_or(STATUS_INVALID_HANDLE)?;
 with:     let index = handle_index(handle, true).ok_or(STATUS_INVALID_HANDLE)?;

@@ -4,5 +4,5 @@
 # quantum ends.
 scenario: x86_64
 fails: thread.raise-preempted
-file: kernel/ke/thread.rs
+file: kernel/kcore/thread.rs
 remove:                         reconsider(here);

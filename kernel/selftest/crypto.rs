@@ -8,7 +8,7 @@
 #![deny(unsafe_code)]
 
 use crate::io::service;
-use crate::ldr;
+use crate::loader;
 use crate::test::{Group, Report};
 use nk_bootinfo::BootInfo;
 
@@ -22,13 +22,13 @@ pub(super) static GROUPS: &[&Group] = &[&GROUP];
 
 fn exists(name: &str) -> bool {
     let wide: alloc::vec::Vec<u16> = name.encode_utf16().collect();
-    crate::ob::lookup(None, &wide).is_ok_and(|(_, rest)| rest.is_empty())
+    crate::object::lookup(None, &wide).is_ok_and(|(_, rest)| rest.is_empty())
 }
 
 fn run(r: &mut Report, _: &BootInfo) {
     if ["pcw.sys", "cng.sys", "ksecdd.sys"]
         .iter()
-        .any(|file| ldr::boot_file(file).is_none())
+        .any(|file| loader::boot_file(file).is_none())
     {
         r.skip_rest(format_args!("pcw.sys, cng.sys or ksecdd.sys not provided"));
         return;

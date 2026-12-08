@@ -2,6 +2,6 @@
 # non-System user token can bypass the event's DACL; se.acl must catch this.
 scenario: x86_64-se-acl
 fails: se.acl
-file: kernel/ob/event.rs
+file: kernel/object/event.rs
 replace:                     attributes & OBJ_FORCE_ACCESS_CHECK != 0,
 with:                     false,

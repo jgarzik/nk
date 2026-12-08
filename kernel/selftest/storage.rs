@@ -11,8 +11,8 @@
 
 use super::diskio;
 use crate::io::service;
-use crate::ldr;
-use crate::ob;
+use crate::loader;
+use crate::object;
 use crate::pnp::node::{self, State};
 use crate::pnp::registry;
 use crate::test::{Group, Report};
@@ -48,7 +48,10 @@ fn load() -> Result<(), &'static str> {
         kprintln!("stor: service {stopped} is not running");
         return Err("a driver of the stack was not started at boot");
     }
-    if let Some(absent) = IMAGES.iter().find(|file| ldr::module_named(file).is_none()) {
+    if let Some(absent) = IMAGES
+        .iter()
+        .find(|file| loader::module_named(file).is_none())
+    {
         kprintln!("stor: image {absent} is not loaded");
         return Err("an image of the stack is not loaded");
     }
@@ -177,7 +180,7 @@ fn enumerate() -> Result<(), &'static str> {
     // the requirements and the boot configuration the reference
     // machine recorded are 13032 and 8140 bytes, 406 interrupts each.
     let configuration = format!("{}\\LogConf", registry::enum_key(ACPI));
-    let size = |name: &str| crate::cm::read(&configuration, name).map(|(_, data)| data.len());
+    let size = |name: &str| crate::registry::read(&configuration, name).map(|(_, data)| data.len());
     if size("BasicConfigVector") != Ok(13032) || size("BootConfig") != Ok(8140) {
         return Err("the ACPI device's LogConf is not the size Windows recorded");
     }
@@ -260,7 +263,7 @@ pub(super) const DISK: &str = "\\Device\\Harddisk0\\DR0";
 /// Whether an object called `name` is in the namespace.
 pub(super) fn exists(name: &str) -> bool {
     let wide: alloc::vec::Vec<u16> = name.encode_utf16().collect();
-    match ob::lookup(None, &wide) {
+    match object::lookup(None, &wide) {
         Ok((_, rest)) => rest.is_empty(),
         Err(_) => false,
     }
@@ -268,7 +271,7 @@ pub(super) fn exists(name: &str) -> bool {
 
 fn run(r: &mut Report, _: &BootInfo) {
     crate::test::keeps_what_it_started();
-    if let Some(absent) = IMAGES.iter().find(|file| ldr::boot_file(file).is_none()) {
+    if let Some(absent) = IMAGES.iter().find(|file| loader::boot_file(file).is_none()) {
         r.skip_rest(format_args!("module {absent} not provided"));
         return;
     }

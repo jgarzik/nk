@@ -1,0 +1,69 @@
+# Exports implemented in `kernel/memory`.
+
+impl safe MmAllocateContiguousMemorySpecifyCache(usize, i64, i64, i64, u32) -> *mut core::ffi::c_void => memory::contig::MmAllocateContiguousMemorySpecifyCache
+impl safe MmAllocateContiguousNodeMemory(usize, i64, i64, i64, u32, u32) -> *mut core::ffi::c_void => memory::contig::MmAllocateContiguousNodeMemory
+impl unsafe MmFreeContiguousMemory(*mut core::ffi::c_void) => memory::contig::MmFreeContiguousMemory
+impl unsafe MmFreeContiguousMemorySpecifyCache(*mut core::ffi::c_void, usize, u32) => memory::contig::MmFreeContiguousMemorySpecifyCache
+impl safe MmAllocateNonCachedMemory(usize) -> *mut core::ffi::c_void => memory::contig::MmAllocateNonCachedMemory
+impl unsafe MmFreeNonCachedMemory(*mut core::ffi::c_void, usize) => memory::contig::MmFreeNonCachedMemory
+impl unsafe MmCanFileBeTruncated(*mut nk_ntabi::io::SECTION_OBJECT_POINTERS, *const i64) -> u8 => memory::flush::MmCanFileBeTruncated
+impl unsafe MmDoesFileHaveUserWritableReferences(*mut nk_ntabi::io::SECTION_OBJECT_POINTERS) -> u32 => memory::flush::MmDoesFileHaveUserWritableReferences
+impl unsafe MmFlushImageSection(*mut nk_ntabi::io::SECTION_OBJECT_POINTERS, u32) -> u8 => memory::flush::MmFlushImageSection
+impl unsafe MmForceSectionClosed(*mut nk_ntabi::io::SECTION_OBJECT_POINTERS, u8) -> u8 => memory::flush::MmForceSectionClosed
+impl unsafe MmMdlPageContentsState(*mut nk_ntabi::io::MDL, u32) -> u32 => memory::flush::MmMdlPageContentsState
+impl safe MmQuerySystemSize() -> u32 => memory::flush::MmQuerySystemSize
+impl safe_key MmSetAddressRangeModified(*mut core::ffi::c_void, usize) -> u8 => memory::cache::MmSetAddressRangeModified
+impl unsafe MmCopyVirtualMemory(*mut crate::process::process::Process, *const core::ffi::c_void, *mut crate::process::process::Process, *mut core::ffi::c_void, usize, i8, *mut usize) -> nk_ntabi::status::NTSTATUS => memory::vm::MmCopyVirtualMemory
+impl safe_key MmGetPhysicalAddress(*mut core::ffi::c_void) -> i64 => memory::io::MmGetPhysicalAddress
+impl safe MmGetVirtualForPhysical(i64) -> *mut core::ffi::c_void => memory::io::MmGetVirtualForPhysical
+impl <=DISPATCH safe MmMapIoSpaceEx(i64, usize, u32) -> *mut core::ffi::c_void => memory::io::MmMapIoSpaceEx
+impl <=DISPATCH unsafe MmUnmapIoSpace(*mut core::ffi::c_void, usize) => memory::io::MmUnmapIoSpace
+partial <=DISPATCH safe ExAllocatePool2(u64, usize, u32) -> *mut core::ffi::c_void => memory::pool::ExAllocatePool2
+impl safe ExAllocatePoolWithQuotaTag(u32, usize, u32) -> *mut core::ffi::c_void => memory::pool::ExAllocatePoolWithQuotaTag
+impl <=DISPATCH safe ExAllocatePoolWithTag(u32, usize, u32) -> *mut core::ffi::c_void => memory::pool::ExAllocatePoolWithTag
+impl safe ExAllocatePoolWithTagPriority(u32, usize, u32, u32) -> *mut core::ffi::c_void => memory::pool::ExAllocatePoolWithTagPriority
+impl <=DISPATCH unsafe ExFreePool(*mut core::ffi::c_void) => memory::pool::ExFreePool
+impl <=DISPATCH unsafe ExFreePoolWithTag(*mut core::ffi::c_void, u32) => memory::pool::ExFreePoolWithTag
+impl var MmUserProbeAddress => memory::user::MmUserProbeAddress
+impl var MmHighestUserAddress => memory::user::MmHighestUserAddress
+impl var MmBadPointer => memory::user::MmBadPointer
+impl var MmSystemRangeStart => memory::user::MmSystemRangeStart
+impl safe ExAllocatePool(u32, usize) -> *mut core::ffi::c_void => memory::pool::ExAllocatePool
+impl unsafe MmPrefetchPages(u32, *const *const u8) -> nk_ntabi::status::NTSTATUS => memory::cache::MmPrefetchPages
+impl svc NtFreeVirtualMemory => syscall::nt_export::NtFreeVirtualMemory
+impl svc ZwAllocateVirtualMemory => syscall::zw_export::ZwAllocateVirtualMemory
+impl svc ZwFreeVirtualMemory => syscall::zw_export::ZwFreeVirtualMemory
+partial svc ZwQueryVirtualMemory => syscall::zw_export::ZwQueryVirtualMemory
+impl unsafe MmCreateSection(*mut *mut crate::memory::section::Section, u32, *const nk_ntabi::ob::OBJECT_ATTRIBUTES, *const i64, u32, u32, nk_ntabi::ob::Handle, *mut nk_ntabi::io::FILE_OBJECT) -> nk_ntabi::status::NTSTATUS => memory::view::MmCreateSection
+impl unsafe MmMapViewOfSection(*mut crate::memory::section::Section, *mut crate::process::process::Process, *mut *mut core::ffi::c_void, usize, usize, *mut i64, *mut usize, u32, u32, u32) -> nk_ntabi::status::NTSTATUS => memory::view::MmMapViewOfSection
+impl unsafe MmUnmapViewOfSection(*mut crate::process::process::Process, *mut core::ffi::c_void) -> nk_ntabi::status::NTSTATUS => memory::view::MmUnmapViewOfSection
+impl unsafe MmMapViewInSessionSpace(*mut crate::memory::section::Section, *mut *mut core::ffi::c_void, *mut usize) -> nk_ntabi::status::NTSTATUS => memory::session::MmMapViewInSessionSpace
+impl unsafe MmMapViewInSessionSpaceEx(*mut crate::memory::section::Section, *mut *mut core::ffi::c_void, *mut usize, *mut i64, u64) -> nk_ntabi::status::NTSTATUS => memory::session::MmMapViewInSessionSpaceEx
+impl safe_key MmUnmapViewInSessionSpace(*mut core::ffi::c_void) -> nk_ntabi::status::NTSTATUS => memory::session::MmUnmapViewInSessionSpace
+impl safe_key MmCommitSessionMappedView(*mut core::ffi::c_void, usize) -> nk_ntabi::status::NTSTATUS => memory::session::MmCommitSessionMappedView
+impl <=PASSIVE unsafe MmMapViewInSystemSpace(*mut crate::memory::section::Section, *mut *mut core::ffi::c_void, *mut usize) -> nk_ntabi::status::NTSTATUS => memory::session::MmMapViewInSystemSpace
+impl <=PASSIVE safe_key MmUnmapViewInSystemSpace(*mut core::ffi::c_void) -> nk_ntabi::status::NTSTATUS => memory::session::MmUnmapViewInSystemSpace
+partial svc ZwCreateSection => syscall::zw_export::ZwCreateSection
+impl svc ZwOpenSection => syscall::zw_export::ZwOpenSection
+impl svc ZwQuerySection => syscall::zw_export::ZwQuerySection
+partial svc ZwMapViewOfSection => syscall::zw_export::ZwMapViewOfSection
+impl svc ZwUnmapViewOfSection => syscall::zw_export::ZwUnmapViewOfSection
+impl svc ZwFlushVirtualMemory => syscall::zw_export::ZwFlushVirtualMemory
+impl safe MmGetPhysicalMemoryRanges() -> *mut crate::memory::PhysicalMemoryRange => memory::MmGetPhysicalMemoryRanges
+partial unsafe MmMapViewInSystemSpaceEx(*mut crate::memory::section::Section, *mut *mut core::ffi::c_void, *mut usize, *mut i64, u64) -> nk_ntabi::status::NTSTATUS => memory::session::MmMapViewInSystemSpaceEx
+impl safe_key MmSecureVirtualMemory(*mut core::ffi::c_void, usize, u32) -> *mut core::ffi::c_void => memory::vm::MmSecureVirtualMemory
+impl unsafe MmUnsecureVirtualMemory(*mut core::ffi::c_void) => memory::vm::MmUnsecureVirtualMemory
+partial safe_key MmRotatePhysicalView(*mut core::ffi::c_void, *mut usize, *mut core::ffi::c_void, u32, *mut core::ffi::c_void, *mut core::ffi::c_void) -> nk_ntabi::status::NTSTATUS => memory::vm::MmRotatePhysicalView
+impl unsafe MmLoadSystemImage(*const nk_ntabi::io::UNICODE_STRING, *const nk_ntabi::io::UNICODE_STRING, *const nk_ntabi::io::UNICODE_STRING, u32, *mut *mut core::ffi::c_void, *mut *mut core::ffi::c_void) -> nk_ntabi::status::NTSTATUS => memory::MmLoadSystemImage
+impl unsafe MmUnloadSystemImage(*mut core::ffi::c_void) -> nk_ntabi::status::NTSTATUS => memory::MmUnloadSystemImage
+impl safe_key MmPrefetchVirtualAddresses(usize, *const core::ffi::c_void, u32) -> nk_ntabi::status::NTSTATUS => memory::MmPrefetchVirtualAddresses
+partial svc ZwSetInformationVirtualMemory => syscall::zw_export::ZwSetInformationVirtualMemory
+impl safe MmGetPhysicalMemoryRangesEx(u32) -> *mut crate::memory::PhysicalMemoryRange => memory::MmGetPhysicalMemoryRangesEx
+impl safe MmIsIoSpaceActive(i64, usize) -> u8 => memory::MmIsIoSpaceActive
+impl svc ZwUnlockVirtualMemory => syscall::zw_export::ZwUnlockVirtualMemory
+partial svc ZwAllocateVirtualMemoryEx => syscall::zw_export::ZwAllocateVirtualMemoryEx
+partial svc ZwOpenPartition => syscall::zw_export::ZwOpenPartition
+partial svc ZwManagePartition => syscall::zw_export::ZwManagePartition
+impl <=DISPATCH safe MmMapIoSpace(i64, usize, u32) -> *mut core::ffi::c_void => memory::io::MmMapIoSpace
+impl safe MmSetPermanentCacheAttribute(i64, usize, u32) -> nk_ntabi::status::NTSTATUS => memory::io::MmSetPermanentCacheAttribute
+impl unsafe MmForceSectionClosedEx(*mut nk_ntabi::io::SECTION_OBJECT_POINTERS, u32) -> u8 => memory::flush::MmForceSectionClosedEx

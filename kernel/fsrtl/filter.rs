@@ -10,7 +10,7 @@
 //! replacing any earlier one without freeing it; the block goes when
 //! the driver object does (`io::driver::deleted`).
 
-use crate::mm::pool;
+use crate::memory::pool;
 use nk_ntabi::io::DRIVER_OBJECT;
 use nk_ntabi::status::*;
 

@@ -13,8 +13,8 @@
 
 use crate::io::file::{self, OpenRequest};
 use crate::io::{device, irp, mdl};
-use crate::mm::pool;
-use crate::ob::{handle, object};
+use crate::memory::pool;
+use crate::object::{handle, object};
 use core::cell::UnsafeCell;
 use core::ffi::c_void;
 use core::mem::MaybeUninit;
@@ -129,14 +129,14 @@ pub(super) fn arm_write_pause(offset: u64) {
     // SAFETY: static notification events initialised before arming
     // `PAUSE_WRITE_AT`.
     unsafe {
-        crate::ke::wait::init_event_raw(
+        crate::kcore::wait::init_event_raw(
             PAUSE_EVENTS.paused.get().cast(),
-            crate::ke::EventKind::Notification,
+            crate::kcore::EventKind::Notification,
             false,
         );
-        crate::ke::wait::init_event_raw(
+        crate::kcore::wait::init_event_raw(
             PAUSE_EVENTS.release.get().cast(),
-            crate::ke::EventKind::Notification,
+            crate::kcore::EventKind::Notification,
             false,
         );
     }
@@ -148,7 +148,7 @@ pub(super) fn arm_write_pause(offset: u64) {
 pub(super) fn wait_write_paused() {
     // SAFETY: initialised by `arm_write_pause`.
     unsafe {
-        crate::ke::wait::wait(Some(PAUSE_EVENTS.paused.get().cast()), None);
+        crate::kcore::wait::wait(Some(PAUSE_EVENTS.paused.get().cast()), None);
     }
 }
 
@@ -158,7 +158,7 @@ pub(super) fn release_write_pause(status: NTSTATUS) {
     WRITE_STATUS.store(status, Ordering::Release);
     // SAFETY: initialised by `arm_write_pause`.
     unsafe {
-        crate::ke::wait::set_event_raw(PAUSE_EVENTS.release.get().cast(), 0);
+        crate::kcore::wait::set_event_raw(PAUSE_EVENTS.release.get().cast(), 0);
     }
 }
 
@@ -272,8 +272,8 @@ impl Drop for ExtraFile {
             // SAFETY: `self.fcb` and its data buffer belong exclusively to
             // this `ExtraFile` once closed and uninitialized.
             unsafe {
-                crate::ex::resource::ExDeleteResourceLite(&raw mut (*self.fcb).fcb.resource);
-                crate::ex::resource::ExDeleteResourceLite(
+                crate::executive::resource::ExDeleteResourceLite(&raw mut (*self.fcb).fcb.resource);
+                crate::executive::resource::ExDeleteResourceLite(
                     &raw mut (*self.fcb).fcb.paging_io_resource,
                 );
                 let data = (*self.fcb).data;
@@ -367,7 +367,7 @@ unsafe fn transfer(irp: *mut IRP, location: *mut IO_STACK_LOCATION) -> (NTSTATUS
             );
         }
         if flags & IRP_PAGING_IO != 0 {
-            let thread = crate::ke::pcr::current_thread();
+            let thread = crate::kcore::pcr::current_thread();
             let active = thread.add(CACHE_MANAGER_ACTIVE).read();
             let top = thread.add(TOP_LEVEL_IRP).cast::<usize>().read();
             let at = LOGGED.fetch_add(1, Ordering::AcqRel);
@@ -386,10 +386,11 @@ unsafe fn transfer(irp: *mut IRP, location: *mut IO_STACK_LOCATION) -> (NTSTATUS
         if major == IRP_MJ_WRITE && flags & IRP_PAGING_IO != 0 {
             let fcb = FCB.load(Ordering::Acquire);
             let held = u32::from(
-                crate::ex::resource::ExIsResourceAcquiredExclusiveLite(&raw mut (*fcb).resource)
-                    != 0,
+                crate::executive::resource::ExIsResourceAcquiredExclusiveLite(
+                    &raw mut (*fcb).resource,
+                ) != 0,
             ) | u32::from(
-                crate::ex::resource::ExIsResourceAcquiredSharedLite(
+                crate::executive::resource::ExIsResourceAcquiredSharedLite(
                     &raw mut (*fcb).paging_io_resource,
                 ) != 0,
             ) << 1;
@@ -400,8 +401,8 @@ unsafe fn transfer(irp: *mut IRP, location: *mut IO_STACK_LOCATION) -> (NTSTATUS
         }
         if major == IRP_MJ_WRITE && flags & IRP_PAGING_IO != 0 {
             if PAUSE_WRITE_AT.load(Ordering::Acquire) == offset + 1 {
-                crate::ke::wait::set_event_raw(PAUSE_EVENTS.paused.get().cast(), 0);
-                crate::ke::wait::wait(Some(PAUSE_EVENTS.release.get().cast()), None);
+                crate::kcore::wait::set_event_raw(PAUSE_EVENTS.paused.get().cast(), 0);
+                crate::kcore::wait::wait(Some(PAUSE_EVENTS.release.get().cast()), None);
                 let st = WRITE_STATUS.load(Ordering::Acquire);
                 if nt_error(st) {
                     return (st, 0);
@@ -550,8 +551,10 @@ impl Volume {
             (*header).AllocationSize = FILE_BYTES as i64;
             (*header).FileSize = FILE_BYTES as i64;
             (*header).ValidDataLength = FILE_BYTES as i64;
-            crate::ex::resource::ExInitializeResourceLite(&raw mut (*fcb).resource);
-            crate::ex::resource::ExInitializeResourceLite(&raw mut (*fcb).paging_io_resource);
+            crate::executive::resource::ExInitializeResourceLite(&raw mut (*fcb).resource);
+            crate::executive::resource::ExInitializeResourceLite(
+                &raw mut (*fcb).paging_io_resource,
+            );
             (*header).Resource = &raw mut (*fcb).resource;
             (*header).PagingIoResource = &raw mut (*fcb).paging_io_resource;
         }
@@ -569,8 +572,9 @@ impl Volume {
         unsafe {
             (*driver).DriverExtension = driver.add(1).cast();
             (*(*driver).DriverExtension).DriverObject = driver;
-            (*driver).MajorFunction = [crate::ke::seh::DriverFn::some(irp::invalid_device_request);
-                IRP_MJ_MAXIMUM_FUNCTION + 1];
+            (*driver).MajorFunction =
+                [crate::kcore::seh::DriverFn::some(irp::invalid_device_request);
+                    IRP_MJ_MAXIMUM_FUNCTION + 1];
             for major in [
                 IRP_MJ_CREATE,
                 IRP_MJ_CLEANUP,
@@ -580,7 +584,7 @@ impl Volume {
                 IRP_MJ_QUERY_INFORMATION,
             ] {
                 (*driver).MajorFunction[usize::from(major)] =
-                    crate::ke::seh::DriverFn::some(dispatch);
+                    crate::kcore::seh::DriverFn::some(dispatch);
             }
             if device::IoCreateDevice(
                 driver,
@@ -682,8 +686,10 @@ impl Volume {
             (*header).AllocationSize = size as i64;
             (*header).FileSize = size as i64;
             (*header).ValidDataLength = size as i64;
-            crate::ex::resource::ExInitializeResourceLite(&raw mut (*extra).fcb.resource);
-            crate::ex::resource::ExInitializeResourceLite(&raw mut (*extra).fcb.paging_io_resource);
+            crate::executive::resource::ExInitializeResourceLite(&raw mut (*extra).fcb.resource);
+            crate::executive::resource::ExInitializeResourceLite(
+                &raw mut (*extra).fcb.paging_io_resource,
+            );
             (*header).Resource = &raw mut (*extra).fcb.resource;
             (*header).PagingIoResource = &raw mut (*extra).fcb.paging_io_resource;
             (*extra).data = data;
@@ -696,8 +702,10 @@ impl Volume {
             if !leftover.is_null() {
                 // SAFETY: never attached to any file object.
                 unsafe {
-                    crate::ex::resource::ExDeleteResourceLite(&raw mut (*extra).fcb.resource);
-                    crate::ex::resource::ExDeleteResourceLite(
+                    crate::executive::resource::ExDeleteResourceLite(
+                        &raw mut (*extra).fcb.resource,
+                    );
+                    crate::executive::resource::ExDeleteResourceLite(
                         &raw mut (*extra).fcb.paging_io_resource,
                     );
                 }
@@ -724,8 +732,10 @@ impl Volume {
             file::close(handle);
             // SAFETY: handle closed; nothing else references `extra`.
             unsafe {
-                crate::ex::resource::ExDeleteResourceLite(&raw mut (*extra).fcb.resource);
-                crate::ex::resource::ExDeleteResourceLite(&raw mut (*extra).fcb.paging_io_resource);
+                crate::executive::resource::ExDeleteResourceLite(&raw mut (*extra).fcb.resource);
+                crate::executive::resource::ExDeleteResourceLite(
+                    &raw mut (*extra).fcb.paging_io_resource,
+                );
             }
             // SAFETY: pool block is uniquely owned and no longer referenced.
             unsafe { pool::free(data) }.ok();
@@ -757,10 +767,10 @@ impl Volume {
     }
 
     /// The file's section object pointers.
-    pub(super) fn sop(&self) -> crate::mm::section::Sop {
+    pub(super) fn sop(&self) -> crate::memory::section::Sop {
         // SAFETY: the file is open; nkfs set a live non-null pointer at create.
         unsafe {
-            crate::mm::section::Sop::from_driver((*self.file).SectionObjectPointer.cast())
+            crate::memory::section::Sop::from_driver((*self.file).SectionObjectPointer.cast())
                 .expect("nkfs volume has SectionObjectPointer")
         }
     }
@@ -787,8 +797,8 @@ impl Drop for Volume {
         // SAFETY: the FCB's resources, initialised by `new`, held by
         // nobody now.
         unsafe {
-            crate::ex::resource::ExDeleteResourceLite(&raw mut (*fcb).resource);
-            crate::ex::resource::ExDeleteResourceLite(&raw mut (*fcb).paging_io_resource);
+            crate::executive::resource::ExDeleteResourceLite(&raw mut (*fcb).resource);
+            crate::executive::resource::ExDeleteResourceLite(&raw mut (*fcb).paging_io_resource);
         }
         for block in [
             self.driver.cast(),
@@ -811,7 +821,7 @@ pub(super) const LARGE_DEVICE: &str = "\\Device\\NkFsLarge";
 #[allow(dead_code)]
 pub(super) const LARGE_PAGES: usize = 20 * 1024;
 #[allow(dead_code)]
-pub(super) const LARGE_BYTES: usize = LARGE_PAGES * crate::mm::PAGE_SIZE;
+pub(super) const LARGE_BYTES: usize = LARGE_PAGES * crate::memory::PAGE_SIZE;
 
 #[allow(dead_code)]
 struct LargeState {
@@ -877,7 +887,7 @@ unsafe extern "C" fn large_dispatch(_: *mut DEVICE_OBJECT, irp: *mut IRP) -> NTS
                     let flags = (*irp).Flags;
                     if (flags & IRP_NOCACHE) == 0
                         || offset >= LARGE_BYTES
-                        || !offset.is_multiple_of(crate::mm::PAGE_SIZE)
+                        || !offset.is_multiple_of(crate::memory::PAGE_SIZE)
                     {
                         (STATUS_INVALID_DEVICE_REQUEST, 0)
                     } else {
@@ -894,8 +904,8 @@ unsafe extern "C" fn large_dispatch(_: *mut DEVICE_OBJECT, irp: *mut IRP) -> NTS
                             (STATUS_INSUFFICIENT_RESOURCES, 0)
                         } else {
                             let st = &*state;
-                            let npages = count / crate::mm::PAGE_SIZE;
-                            let first_page = offset / crate::mm::PAGE_SIZE;
+                            let npages = count / crate::memory::PAGE_SIZE;
+                            let first_page = offset / crate::memory::PAGE_SIZE;
                             if major == IRP_MJ_READ {
                                 st.paging_reads.fetch_add(1, Ordering::Relaxed);
                                 for p in 0..npages {
@@ -903,7 +913,7 @@ unsafe extern "C" fn large_dispatch(_: *mut DEVICE_OBJECT, irp: *mut IRP) -> NTS
                                     let tag = st.tags[page_idx].load(Ordering::Acquire);
                                     let words = system
                                         .cast::<u8>()
-                                        .add(p * crate::mm::PAGE_SIZE)
+                                        .add(p * crate::memory::PAGE_SIZE)
                                         .cast::<u64>();
                                     for w in 0..512 {
                                         words.add(w).write(large_word(page_idx, w, tag));
@@ -916,7 +926,7 @@ unsafe extern "C" fn large_dispatch(_: *mut DEVICE_OBJECT, irp: *mut IRP) -> NTS
                                     let page_idx = first_page + p;
                                     let words = system
                                         .cast::<u8>()
-                                        .add(p * crate::mm::PAGE_SIZE)
+                                        .add(p * crate::memory::PAGE_SIZE)
                                         .cast::<u64>();
                                     let w0 = words.read();
                                     let tag = (w0 >> 32) as u32;
@@ -971,7 +981,7 @@ impl LargeVolume {
             (*(*driver).DriverExtension).DriverObject = driver;
             (*driver)
                 .MajorFunction
-                .fill(crate::ke::seh::DriverFn::some(large_dispatch));
+                .fill(crate::kcore::seh::DriverFn::some(large_dispatch));
         }
         let mut tags = alloc::vec::Vec::with_capacity(LARGE_PAGES);
         for _ in 0..LARGE_PAGES {
@@ -994,8 +1004,10 @@ impl LargeVolume {
             (*header).AllocationSize = LARGE_BYTES as i64;
             (*header).FileSize = LARGE_BYTES as i64;
             (*header).ValidDataLength = LARGE_BYTES as i64;
-            crate::ex::resource::ExInitializeResourceLite(&raw mut state.fcb.resource);
-            crate::ex::resource::ExInitializeResourceLite(&raw mut state.fcb.paging_io_resource);
+            crate::executive::resource::ExInitializeResourceLite(&raw mut state.fcb.resource);
+            crate::executive::resource::ExInitializeResourceLite(
+                &raw mut state.fcb.paging_io_resource,
+            );
             (*header).Resource = &raw mut state.fcb.resource;
             (*header).PagingIoResource = &raw mut state.fcb.paging_io_resource;
         }
@@ -1016,8 +1028,10 @@ impl LargeVolume {
             LARGE_STATE.store(core::ptr::null_mut(), Ordering::Release);
             // SAFETY: reclaiming `state_ptr` on failure.
             unsafe {
-                crate::ex::resource::ExDeleteResourceLite(&raw mut (*state_ptr).fcb.resource);
-                crate::ex::resource::ExDeleteResourceLite(
+                crate::executive::resource::ExDeleteResourceLite(
+                    &raw mut (*state_ptr).fcb.resource,
+                );
+                crate::executive::resource::ExDeleteResourceLite(
                     &raw mut (*state_ptr).fcb.paging_io_resource,
                 );
                 drop(alloc::boxed::Box::from_raw(state_ptr));
@@ -1040,10 +1054,10 @@ impl LargeVolume {
     }
 
     /// Section object pointers for `\Device\NkFsLarge`.
-    pub(super) fn sop(&self) -> crate::mm::section::Sop {
+    pub(super) fn sop(&self) -> crate::memory::section::Sop {
         // SAFETY: `self.state` is live until `Drop`.
         unsafe {
-            crate::mm::section::Sop::from_driver(&raw mut (*self.state).fcb.sop)
+            crate::memory::section::Sop::from_driver(&raw mut (*self.state).fcb.sop)
                 .expect("LargeVolume has live SectionObjectPointers")
         }
     }
@@ -1070,8 +1084,8 @@ impl Drop for LargeVolume {
         unsafe { device::IoDeleteDevice(self.device) };
         // SAFETY: `self.state` belongs exclusively to this `LargeVolume`.
         unsafe {
-            crate::ex::resource::ExDeleteResourceLite(&raw mut (*self.state).fcb.resource);
-            crate::ex::resource::ExDeleteResourceLite(
+            crate::executive::resource::ExDeleteResourceLite(&raw mut (*self.state).fcb.resource);
+            crate::executive::resource::ExDeleteResourceLite(
                 &raw mut (*self.state).fcb.paging_io_resource,
             );
             drop(alloc::boxed::Box::from_raw(self.state));

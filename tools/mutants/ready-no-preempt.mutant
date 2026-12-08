@@ -3,5 +3,5 @@
 # for the next clock tick.
 scenario: x86_64
 fails: thread.preempt
-file: kernel/ke/thread.rs
+file: kernel/kcore/thread.rs
 remove:         arch::self_interrupt(arch::DPC.0);

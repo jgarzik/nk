@@ -21,12 +21,12 @@
 
 use super::node::{self, Event, Node, Pdo, State};
 use super::{query, registry};
-use crate::ex::pushlock::{PassiveRank, RankedMutex};
+use crate::executive::pushlock::{PassiveRank, RankedMutex};
 use crate::io::{self, device, service};
-use crate::ke::seh::{self, Guard, Unhandled};
-use crate::ke::{Rank, SpinLock};
+use crate::kcore::seh::{self, Guard, Unhandled};
+use crate::kcore::{Rank, SpinLock};
 #[cfg(feature = "selftest")]
-use crate::ob::object::ObRef;
+use crate::object::object::ObRef;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
@@ -73,7 +73,7 @@ impl ClaimsCell {
             .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
             .is_err()
         {
-            crate::kd::bugcheck(format_args!(
+            crate::debug::bugcheck(format_args!(
                 "pnp: concurrent or re-entrant borrow of ENGINE.claims"
             ));
         }
@@ -99,19 +99,19 @@ struct EngineHeld(PhantomData<*mut ()>);
 struct Engine {
     mutex: RankedMutex,
     /// Set when a request has been queued: a synchronisation event.
-    wake: crate::ke::StaticEvent,
+    wake: crate::kcore::StaticEvent,
     claims: ClaimsCell,
 }
 
 static ENGINE: Engine = Engine {
     mutex: RankedMutex::new_uninit(PassiveRank::PnpEngine),
-    wake: crate::ke::StaticEvent::new(),
+    wake: crate::kcore::StaticEvent::new(),
     claims: ClaimsCell::new(),
 };
 
 /// Set once every boot-start driver has had its turn: from then on a
 /// device's driver is loaded when the device needs it.
-static BOOT_DRIVERS_LOADED: nk_ke::BootOnce<()> = nk_ke::BootOnce::new();
+static BOOT_DRIVERS_LOADED: nk_kcore::BootOnce<()> = nk_kcore::BootOnce::new();
 
 /// Called by `io::device::dereference` when a device's `ReferenceCount` drops
 /// to zero: if any deferred-removal device is awaiting final removal, wake the
@@ -176,9 +176,9 @@ pub(crate) fn init() -> Result<(), &'static str> {
     }
     let _ = ENGINE
         .wake
-        .init(crate::ke::EventKind::Synchronization, false);
+        .init(crate::kcore::EventKind::Synchronization, false);
     serialised(seed_system_claims);
-    crate::ke::thread::create(thread, 0, PRIORITY, crate::ke::thread::ANYWHERE).map(|_| ())
+    crate::kcore::thread::create(thread, 0, PRIORITY, crate::kcore::thread::ANYWHERE).map(|_| ())
 }
 
 /// Seed `ENGINE.claims` with UEFI RAM (hard-claimed) and platform firmware/ECAM/
@@ -223,7 +223,7 @@ fn thread(_: usize) {
 /// Run `f` as the one piece of Plug and Play work in progress. The
 /// mutex may be taken again by the thread that holds it.
 fn serialised<R>(f: impl FnOnce(&EngineHeld) -> R) -> R {
-    crate::ke::irql::expect_passive("Plug and Play work");
+    crate::kcore::irql::expect_passive("Plug and Play work");
     let held = EngineHeld(PhantomData);
     seh::drop_on_unwind(ENGINE.mutex.lock(), |_| f(&held))
 }
@@ -443,7 +443,7 @@ fn query_remove_subtree_locked(eng: &EngineHeld, pdo: usize) -> Result<(), (NTST
             query::pnp_simple(target, IRP_MN_REMOVE_DEVICE);
         }
         // SAFETY: `target` owns a live OB reference to the PDO.
-        unsafe { crate::po::fx::abandon_device(target.as_ptr()) };
+        unsafe { crate::power::fx::abandon_device(target.as_ptr()) };
         take_back(eng, target);
         for svc in &found.drivers {
             registry::service_stopped_serving(svc, &found.instance);
@@ -602,11 +602,11 @@ pub(crate) fn settle() {
         let Some((pdo, callback, eject_status, context)) = pending_callback else {
             break;
         };
-        crate::ke::seh::drop_on_unwind(pdo, |_| {
+        crate::kcore::seh::drop_on_unwind(pdo, |_| {
             // SAFETY: caller-supplied `PIO_DEVICE_EJECT_CALLBACK(NTSTATUS, PVOID)`
             // invoked outside `ENGINE.mutex` with `pdo` covered by `drop_on_unwind`.
             unsafe {
-                crate::ke::seh::call(
+                crate::kcore::seh::call(
                     callback,
                     [eject_status as u32 as usize, context, 0, 0],
                     &Guard::Nothing,
@@ -769,7 +769,7 @@ fn identify(eng: &EngineHeld, pdo: &Pdo) {
         // made before those queries.
         let named = (found.instance.clone(), found.device_id.clone());
         node::with(pdo_addr, |node| (node.instance, node.device_id) = named);
-        if crate::cm::write_path(&registry::enum_key(&found.instance), &[]).is_err() {
+        if crate::registry::write_path(&registry::enum_key(&found.instance), &[]).is_err() {
             return fail(
                 pdo_addr,
                 node::CM_PROB_OUT_OF_MEMORY,
@@ -967,9 +967,9 @@ fn add_drivers(_eng: &EngineHeld, pdo: &Pdo) -> bool {
             }
             None => match service::image(&name) {
                 Ok(file)
-                    if crate::ldr::boot_file(&file).is_some()
+                    if crate::loader::boot_file(&file).is_some()
                         || (BOOT_DRIVERS_LOADED.is_initialized()
-                            && crate::ldr::read_driver_image_bytes(&file).is_some()) =>
+                            && crate::loader::read_driver_image_bytes(&file).is_some()) =>
                 {
                     if !BOOT_DRIVERS_LOADED.is_initialized() {
                         // Its turn among the boot-start drivers has
@@ -1100,7 +1100,7 @@ impl Handed {
         if list.is_empty() {
             return Some(Self(core::ptr::null_mut()));
         }
-        let block = crate::mm::pool::alloc(list.len(), super::TAG);
+        let block = crate::memory::pool::alloc(list.len(), super::TAG);
         if block.is_null() {
             return None;
         }
@@ -1114,7 +1114,7 @@ impl Drop for Handed {
     fn drop(&mut self) {
         if !self.0.is_null() {
             // SAFETY: pool block is uniquely owned and no longer referenced.
-            unsafe { crate::mm::pool::free(self.0) }.ok();
+            unsafe { crate::memory::pool::free(self.0) }.ok();
         }
     }
 }
@@ -1553,7 +1553,7 @@ fn start(eng: &EngineHeld, pdo: &Pdo) {
     // From here the device's drivers may register it with the runtime
     // power framework, as on Windows (`PnpStartDevice`).
     // SAFETY: `pdo` owns a live OB reference to the PDO.
-    unsafe { crate::po::fx::prepare_device(pdo.as_ptr()) };
+    unsafe { crate::power::fx::prepare_device(pdo.as_ptr()) };
     // SAFETY: `pdo` owns a live OB reference to the PDO; `raw` and `translated`
     // stay alive until `query::pnp` completes.
     let (status, _) = unsafe { query::pnp(pdo, IRP_MN_START_DEVICE, parameters) };
@@ -1610,7 +1610,7 @@ fn give_up(eng: &EngineHeld, pdo: &Pdo, problem: u32, why: core::fmt::Arguments<
     super::interface::device_stopped(pdo, false);
     query::pnp_simple(pdo, IRP_MN_REMOVE_DEVICE);
     // SAFETY: `pdo` owns a live OB reference to the PDO.
-    unsafe { crate::po::fx::abandon_device(pdo.as_ptr()) };
+    unsafe { crate::power::fx::abandon_device(pdo.as_ptr()) };
     take_back(eng, pdo);
     if let Some(found) = node::get(pdo_addr) {
         registry::clear_allocation(&found.instance);
@@ -1643,7 +1643,7 @@ fn enumerate(eng: &EngineHeld, pdo: &Pdo) {
     let reported_addrs: Vec<usize> = reported.iter().map(Pdo::addr).collect();
     let change = relations::change(&known, &reported_addrs);
     if !change.repeated.is_empty() {
-        crate::kd::verify(format_args!(
+        crate::debug::verify(format_args!(
             "the bus driver of {instance} reported a child more than once"
         ));
     }
@@ -1801,7 +1801,7 @@ fn finish_remove_subtree(eng: &EngineHeld, pdo: &Pdo) -> bool {
     // What its drivers left with the power framework goes, as
     // Windows' `IopRemoveDevice` sees to.
     // SAFETY: `pdo` owns a live OB reference to the PDO.
-    unsafe { crate::po::fx::abandon_device(device) };
+    unsafe { crate::power::fx::abandon_device(device) };
     take_back(eng, pdo);
     if let Some(service) = &found.service {
         registry::service_stopped_serving(service, &found.instance);

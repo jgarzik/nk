@@ -6,9 +6,9 @@
 
 #![allow(non_snake_case)]
 
-use crate::ex::lookaside;
-use crate::ke::seh::{self, Guard};
-use crate::mm::pool;
+use crate::executive::lookaside;
+use crate::kcore::seh::{self, Guard};
+use crate::memory::pool;
 use core::ffi::c_void;
 use core::mem::offset_of;
 use nk_ntabi::ex::GUID;
@@ -74,7 +74,7 @@ unsafe fn header_of(ctx: *const c_void) -> *mut EcpHeader {
     // SAFETY: per caller contract, `hdr` points at the preceding `EcpHeader`.
     let sig = unsafe { (&raw const (*hdr).signature).read() };
     if sig != ECP_HEADER_SIGNATURE {
-        crate::kd::bugcheck(format_args!(
+        crate::debug::bugcheck(format_args!(
             "fsrtl::ecp: invalid EcpHeader signature {sig:#x} for context {ctx:p}"
         ));
     }
@@ -89,7 +89,7 @@ unsafe fn validate_ecp_list(ecp_list: *const ECP_LIST) {
     // SAFETY: per caller contract.
     let sig = unsafe { (&raw const (*ecp_list).Signature).read() };
     if sig != ECP_LIST_SIGNATURE {
-        crate::kd::bugcheck(format_args!(
+        crate::debug::bugcheck(format_args!(
             "fsrtl::ecp: invalid ECP_LIST signature {sig:#x} at {ecp_list:p}"
         ));
     }

@@ -3,6 +3,6 @@
 # mapped concurrently at the same VA.
 scenario: x86_64
 fails: user.section
-file: kernel/mm/view.rs
+file: kernel/memory/view.rs
 replace:     unmap_view_in_space_checked(space, base_va, Some(expected_gen))
 with:     unmap_view_in_space_checked(space, base_va, None)

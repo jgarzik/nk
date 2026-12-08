@@ -209,7 +209,7 @@ unsafe fn debug_message(prefix: *const u8, format_string: *const u8, arguments: 
         format(&mut characters(format_string), false, &mut passed, &mut put);
     }
     let text = core::str::from_utf8(&line[..len]).unwrap_or("?");
-    crate::kd::print(format_args!("DbgPrint: {}\n", text.trim_end_matches('\n')));
+    crate::debug::print(format_args!("DbgPrint: {}\n", text.trim_end_matches('\n')));
 }
 
 /// `DbgPrint`, entered from its stub: `args[0]` is the format.
@@ -961,7 +961,7 @@ pub(crate) unsafe extern "C" fn RtlFreeUnicodeString(string: *mut nk_ntabi::io::
     unsafe {
         let buffer = (&raw const (*string).Buffer).read_unaligned();
         if !buffer.is_null() {
-            crate::mm::pool::ExFreePoolWithTag(buffer.cast::<c_void>(), 0);
+            crate::memory::pool::ExFreePoolWithTag(buffer.cast::<c_void>(), 0);
         }
         string.write_unaligned(nk_ntabi::io::UNICODE_STRING {
             Length: 0,

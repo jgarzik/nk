@@ -1,0 +1,5 @@
+# Mechanical formatting / repo-wide rename commits ignored by `git blame`.
+# Enable locally with: git config blame.ignoreRevsFile .git-blame-ignore-revs
+
+# Rename 15 abbreviated subsystem Rust modules and nk-* crates
+0f8456574cc246e26ee7a126f6a77f7daf34de8a

@@ -3,6 +3,6 @@
 # after it, which Windows leaves alone, are overwritten.
 scenario: x86_64
 fails: cm.enumerate.values
-file: kernel/cm/mod.rs
+file: kernel/registry/mod.rs
 replace:             let (bytes, writer) = buf.capture_for_write(room)?;
 with:             let (bytes, writer) = (alloc::vec![0u8; room], buf.into_out());

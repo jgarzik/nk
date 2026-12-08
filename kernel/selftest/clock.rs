@@ -3,7 +3,7 @@
 
 #![deny(unsafe_code)]
 
-use crate::ke::time;
+use crate::kcore::time;
 use crate::test::{Group, Report};
 use nk_bootinfo::BootInfo;
 

@@ -3,5 +3,6 @@
 # the driver never hears the close and the file object is never freed.
 scenario: x86_64
 fails: io.close.deferred
-file: kernel/ob/object.rs
-remove:         unsafe { crate::ex::work::ExQueueWorkItem(DEFERRED_WORK.0.get(), CRITICAL_WORK_QUEUE) };
+file: kernel/object/object.rs
+replace:     } else if !DEFERRED_QUEUED.swap(true, Ordering::SeqCst) {
+with:     } else if false {

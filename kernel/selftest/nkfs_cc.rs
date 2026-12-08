@@ -4,8 +4,8 @@
 use super::except;
 use super::nkfs::{self, Record, Volume};
 use crate::arch::seh as entry;
-use crate::cc;
-use crate::mm::flush;
+use crate::cache;
+use crate::memory::flush;
 use crate::test::{Group, Report};
 use alloc::vec::Vec;
 use core::ffi::c_void;
@@ -123,10 +123,10 @@ unsafe extern "C" fn posted(context: *mut c_void, _: *mut c_void) {
 }
 
 static CALLBACKS: CACHE_MANAGER_CALLBACKS = CACHE_MANAGER_CALLBACKS {
-    AcquireForLazyWrite: crate::ke::seh::DriverFn::some(acquire_lazy),
-    ReleaseFromLazyWrite: crate::ke::seh::DriverFn::some(release),
-    AcquireForReadAhead: crate::ke::seh::DriverFn::some(acquire),
-    ReleaseFromReadAhead: crate::ke::seh::DriverFn::some(release),
+    AcquireForLazyWrite: crate::kcore::seh::DriverFn::some(acquire_lazy),
+    ReleaseFromLazyWrite: crate::kcore::seh::DriverFn::some(release),
+    AcquireForReadAhead: crate::kcore::seh::DriverFn::some(acquire),
+    ReleaseFromReadAhead: crate::kcore::seh::DriverFn::some(release),
 };
 
 /// `CcInitializeCacheMap` on `file`.
@@ -179,7 +179,7 @@ fn pin(file: *mut FILE_OBJECT, offset: i64, length: u32, flags: u32) -> (u8, usi
 
 fn unpin(handle: usize) {
     // SAFETY: a handle a map or pin gave.
-    unsafe { cc::pin::CcUnpinData(handle as *mut c_void) };
+    unsafe { cache::pin::CcUnpinData(handle as *mut c_void) };
 }
 
 /// Whether the bytes at `va` hold the file's original bytes at `offset`.
@@ -324,7 +324,7 @@ fn run(verdicts: &mut Verdicts) -> Result<(), &'static str> {
             unpin(again);
         }
         // SAFETY: a pinned BCB.
-        let owner = unsafe { cc::pin::CcGetFileObjectFromBcb(bcb as *mut c_void) };
+        let owner = unsafe { cache::pin::CcGetFileObjectFromBcb(bcb as *mut c_void) };
         let good = holds_pattern(buffer, 0x3010, 0x100);
         unpin(bcb);
         nkfs::take_log();
@@ -353,23 +353,23 @@ fn run(verdicts: &mut Verdicts) -> Result<(), &'static str> {
         unsafe { core::ptr::write_bytes(buffer as *mut u8, 0xC5, 0x20) };
         // SAFETY: a pinned BCB.
         unsafe {
-            cc::pin::CcSetDirtyPinnedData(bcb as *mut c_void, core::ptr::null());
-            cc::pin::CcRepinBcb(bcb as *mut c_void);
+            cache::pin::CcSetDirtyPinnedData(bcb as *mut c_void, core::ptr::null());
+            cache::pin::CcRepinBcb(bcb as *mut c_void);
         }
         unpin(bcb);
         // SAFETY: nkfs's map, live while cached.
-        let dirty = unsafe { (*cc::scm_of(file)).dirty_pages.peek_acquire() };
+        let dirty = unsafe { (*cache::scm_of(file)).dirty_pages.peek_acquire() };
         nkfs::take_log();
         let mut iosb = IO_STATUS_BLOCK {
             Status: STATUS_PENDING,
             Information: 0,
         };
         // SAFETY: the repinned BCB; a status block on this stack.
-        unsafe { cc::pin::CcUnpinRepinnedBcb(bcb as *mut c_void, 1, &raw mut iosb) };
+        unsafe { cache::pin::CcUnpinRepinnedBcb(bcb as *mut c_void, 1, &raw mut iosb) };
         let log = nkfs::take_log();
         let held = nkfs::held_at_write();
         // SAFETY: as above.
-        let after = unsafe { (*cc::scm_of(file)).dirty_pages.peek_acquire() };
+        let after = unsafe { (*cache::scm_of(file)).dirty_pages.peek_acquire() };
         let written = log
             .iter()
             .any(|r| r.major == IRP_MJ_WRITE && r.offset == 0x6000 && r.cache_manager_active);
@@ -414,7 +414,7 @@ fn run(verdicts: &mut Verdicts) -> Result<(), &'static str> {
             let log_handle = core::ptr::without_provenance_mut::<c_void>(0x1010);
             // SAFETY: cached file object and valid callback.
             unsafe {
-                cc::CcSetLogHandleForFileEx(file, log_handle, Some(flush_to_lsn_cb), 0, 0);
+                cache::CcSetLogHandleForFileEx(file, log_handle, Some(flush_to_lsn_cb), 0, 0);
             }
             // Pin 8 KiB crossing the 1.5 MiB view boundary (0x17F000..0x181000) -> Obcb.
             let (ok2, obcb, obuf) = pin(file, 0x17F000, 0x2000, PIN_WAIT);
@@ -433,18 +433,18 @@ fn run(verdicts: &mut Verdicts) -> Result<(), &'static str> {
                 *obuf_ptr.add(0x0FF0) = 0x5A;
                 *obuf_ptr.add(0x1010) = 0xA5;
                 let lsn: i64 = 0x4242;
-                cc::pin::CcSetDirtyPinnedData(obcb as *mut c_void, &raw const lsn);
-                cc::pin::CcRepinBcb(obcb as *mut c_void);
+                cache::pin::CcSetDirtyPinnedData(obcb as *mut c_void, &raw const lsn);
+                cache::pin::CcRepinBcb(obcb as *mut c_void);
             }
             let mut logged_dirty = 0u32;
             // SAFETY: valid out pointer.
             let is_dirty =
-                unsafe { cc::CcIsThereDirtyLoggedPages(log_handle, &raw mut logged_dirty) };
+                unsafe { cache::CcIsThereDirtyLoggedPages(log_handle, &raw mut logged_dirty) };
             // SAFETY: live `sop`.
-            let dirty_cnt = unsafe { cc::CcGetCachedDirtyPageCountForFile(sop) };
+            let dirty_cnt = unsafe { cache::CcGetCachedDirtyPageCountForFile(sop) };
             // SAFETY: valid callback.
             let oldest = unsafe {
-                cc::CcGetDirtyPages(
+                cache::CcGetDirtyPages(
                     log_handle,
                     Some(dirty_page_cb),
                     core::ptr::null_mut(),
@@ -457,11 +457,11 @@ fn run(verdicts: &mut Verdicts) -> Result<(), &'static str> {
                 Information: 0,
             };
             // SAFETY: repinned Obcb; write-through must flush log to LSN 0x4242 and both views.
-            unsafe { cc::pin::CcUnpinRepinnedBcb(obcb as *mut c_void, 1, &raw mut ob_iosb) };
+            unsafe { cache::pin::CcUnpinRepinnedBcb(obcb as *mut c_void, 1, &raw mut ob_iosb) };
             // Clear log handle so subsequent tests are unaffected.
             // SAFETY: cached file object.
             unsafe {
-                cc::CcSetLogHandleForFileEx(file, core::ptr::null_mut(), None, 0, 0);
+                cache::CcSetLogHandleForFileEx(file, core::ptr::null_mut(), None, 0, 0);
             }
             nkfs::take_log();
             if is_dirty == 0 || logged_dirty == 0 || dirty_cnt == 0 || dirty_cnt == u32::MAX {
@@ -476,8 +476,8 @@ fn run(verdicts: &mut Verdicts) -> Result<(), &'static str> {
                 Err("CcUnpinRepinnedBcb on Obcb did not flush log to LSN or failed write-through")
             } else if nkfs::data()[0x17FFF0] != 0x5A || nkfs::data()[0x180010] != 0xA5 {
                 Err("cross-view Obcb write-through did not reach both halves on disk")
-            } else if cc::CcIsCacheManagerCallbackNeeded(0xC000_A008_u32 as NTSTATUS) != 1
-                || cc::CcIsCacheManagerCallbackNeeded(STATUS_SUCCESS) != 0
+            } else if cache::CcIsCacheManagerCallbackNeeded(0xC000_A008_u32 as NTSTATUS) != 1
+                || cache::CcIsCacheManagerCallbackNeeded(STATUS_SUCCESS) != 0
             {
                 Err("CcIsCacheManagerCallbackNeeded returned wrong verdict")
             } else {
@@ -512,9 +512,9 @@ fn run(verdicts: &mut Verdicts) -> Result<(), &'static str> {
                         let p = core::ptr::with_exposed_provenance_mut::<u8>(ebuf);
                         *p.add(0x0010) = 0x11;
                         *p.add(0x1010) = 0x22;
-                        cc::pin::CcSetDirtyPinnedData(ebcb as *mut c_void, core::ptr::null());
-                        cc::pin::CcRepinBcb(ebcb as *mut c_void);
-                        cc::pin::CcUnpinData(ebcb as *mut c_void);
+                        cache::pin::CcSetDirtyPinnedData(ebcb as *mut c_void, core::ptr::null());
+                        cache::pin::CcRepinBcb(ebcb as *mut c_void);
+                        cache::pin::CcUnpinData(ebcb as *mut c_void);
                     }
                     ef.set_write_fail(1, nk_ntabi::status::STATUS_MEDIA_WRITE_PROTECTED, 0);
                     let mut err_iosb = IO_STATUS_BLOCK {
@@ -523,7 +523,7 @@ fn run(verdicts: &mut Verdicts) -> Result<(), &'static str> {
                     };
                     // SAFETY: repinned `Obcb`; child 0 fails, child 1 succeeds.
                     unsafe {
-                        cc::pin::CcUnpinRepinnedBcb(ebcb as *mut c_void, 1, &raw mut err_iosb);
+                        cache::pin::CcUnpinRepinnedBcb(ebcb as *mut c_void, 1, &raw mut err_iosb);
                     }
                     ef.set_write_fail(0, STATUS_SUCCESS, 0);
                     if err_iosb.Status != nk_ntabi::status::STATUS_MEDIA_WRITE_PROTECTED {
@@ -562,11 +562,11 @@ fn run(verdicts: &mut Verdicts) -> Result<(), &'static str> {
                                     let p = core::ptr::with_exposed_provenance_mut::<u8>(mbuf);
                                     *p.add(0x0020) = 0x77;
                                     *p.add(0x1020) = 0x88;
-                                    cc::pin::CcSetDirtyPinnedData(
+                                    cache::pin::CcSetDirtyPinnedData(
                                         mbcb as *mut c_void,
                                         core::ptr::null(),
                                     );
-                                    cc::pin::CcUnpinData(mbcb as *mut c_void);
+                                    cache::pin::CcUnpinData(mbcb as *mut c_void);
                                 }
                                 // SAFETY: `ef.file` is live for this test block.
                                 let ef_sop = unsafe { (*ef.file).SectionObjectPointer.cast() };
@@ -613,8 +613,8 @@ fn run(verdicts: &mut Verdicts) -> Result<(), &'static str> {
         }
         // SAFETY: a pinned BCB.
         unsafe {
-            cc::pin::CcSetDirtyPinnedData(bcb as *mut c_void, core::ptr::null());
-            cc::pin::CcRepinBcb(bcb as *mut c_void);
+            cache::pin::CcSetDirtyPinnedData(bcb as *mut c_void, core::ptr::null());
+            cache::pin::CcRepinBcb(bcb as *mut c_void);
         }
         unpin(bcb);
         let mut iosb = IO_STATUS_BLOCK {
@@ -622,7 +622,7 @@ fn run(verdicts: &mut Verdicts) -> Result<(), &'static str> {
             Information: 0,
         };
         // SAFETY: the repinned BCB; a status block on this stack.
-        unsafe { cc::pin::CcUnpinRepinnedBcb(bcb as *mut c_void, 1, &raw mut iosb) };
+        unsafe { cache::pin::CcUnpinRepinnedBcb(bcb as *mut c_void, 1, &raw mut iosb) };
         volume.set_fast_io(core::ptr::null_mut());
         nkfs::take_log();
         let held = nkfs::held_at_write();
@@ -657,16 +657,16 @@ fn run(verdicts: &mut Verdicts) -> Result<(), &'static str> {
         // SAFETY: the pinned page.
         let zeroed = (0..0x1000).all(|i| unsafe { ((buffer + i) as *const u8).read() } == 0);
         // SAFETY: nkfs's map.
-        let dirty = unsafe { (*cc::scm_of(file)).dirty_pages.peek_acquire() };
+        let dirty = unsafe { (*cache::scm_of(file)).dirty_pages.peek_acquire() };
         // SAFETY: a pinned BCB; write it out to leave the map clean.
-        unsafe { cc::pin::CcRepinBcb(bcb as *mut c_void) };
+        unsafe { cache::pin::CcRepinBcb(bcb as *mut c_void) };
         unpin(bcb);
         let mut iosb = IO_STATUS_BLOCK {
             Status: STATUS_PENDING,
             Information: 0,
         };
         // SAFETY: as above.
-        unsafe { cc::pin::CcUnpinRepinnedBcb(bcb as *mut c_void, 1, &raw mut iosb) };
+        unsafe { cache::pin::CcUnpinRepinnedBcb(bcb as *mut c_void, 1, &raw mut iosb) };
         nkfs::take_log();
         if read {
             Err("CcPreparePinWrite of a whole page read it")
@@ -686,13 +686,13 @@ fn run(verdicts: &mut Verdicts) -> Result<(), &'static str> {
     // the map, the second deletes it and signals both events, once.
     // A cache map that cannot be extended for a second caller raises,
     // and gives back every block the call took.
-    let before = crate::mm::pool::usage();
+    let before = crate::memory::pool::usage();
     let raised = except::raises(
         initialize_huge,
         file.addr(),
         STATUS_INSUFFICIENT_RESOURCES as u32,
     );
-    let after = crate::mm::pool::usage();
+    let after = crate::memory::pool::usage();
     verdicts.push((
         "cc.initialize-extend-fails",
         raised.and(if after.blocks == before.blocks {
@@ -710,25 +710,26 @@ fn run(verdicts: &mut Verdicts) -> Result<(), &'static str> {
         for e in &mut events {
             // SAFETY: the event on this stack.
             unsafe {
-                crate::ke::wait::init_event_raw(
+                crate::kcore::wait::init_event_raw(
                     &raw mut e.Event,
-                    crate::ke::EventKind::Notification,
+                    crate::kcore::EventKind::Notification,
                     false,
                 )
             };
         }
         let state = |e: &mut CACHE_UNINITIALIZE_EVENT| {
             // SAFETY: the event on this stack.
-            unsafe { crate::ke::wait::read_state_event_raw(&raw mut e.Event) }
+            unsafe { crate::kcore::wait::read_state_event_raw(&raw mut e.Event) }
         };
         // SAFETY: cached file objects; events on this stack, signalled
         // before it ends (the map is deleted below).
-        let first =
-            unsafe { cc::map::CcUninitializeCacheMap(file, core::ptr::null(), &raw mut events[0]) };
+        let first = unsafe {
+            cache::map::CcUninitializeCacheMap(file, core::ptr::null(), &raw mut events[0])
+        };
         let kept = state(&mut events[0]) == 0;
         // SAFETY: as above.
         let last = unsafe {
-            cc::map::CcUninitializeCacheMap(second, core::ptr::null(), &raw mut events[1])
+            cache::map::CcUninitializeCacheMap(second, core::ptr::null(), &raw mut events[1])
         };
         let both = state(&mut events[0]) != 0 && state(&mut events[1]) != 0;
         // SAFETY: nkfs's pointers.
@@ -810,7 +811,7 @@ fn flush_range(
         core::ptr::null()
     };
     // SAFETY: nkfs's pointers; a block on this stack.
-    unsafe { cc::flush::CcFlushCache(sop, off_ptr, len, &raw mut iosb) };
+    unsafe { cache::flush::CcFlushCache(sop, off_ptr, len, &raw mut iosb) };
     iosb
 }
 
@@ -821,7 +822,7 @@ fn flush_all(sop: *mut SECTION_OBJECT_POINTERS) -> IO_STATUS_BLOCK {
 
 fn dirty_pages(file: *mut FILE_OBJECT) -> u64 {
     // SAFETY: nkfs's cached file's map.
-    unsafe { (*cc::scm_of(file)).dirty_pages.peek_acquire() }
+    unsafe { (*cache::scm_of(file)).dirty_pages.peek_acquire() }
 }
 
 /// The copy, flush, size and MDL interfaces on a file cached for copying.
@@ -863,11 +864,11 @@ fn copies(volume: &Volume, verdicts: &mut Verdicts) -> Result<(), &'static str> 
         let read = reads(&nkfs::take_log()).any(|r| r.offset == 0x30000);
         let dirty = dirty_pages(file);
         // SAFETY: nkfs's file has no volume parameter block.
-        let any = unsafe { cc::flush::CcIsThereDirtyData(core::ptr::null_mut()) };
+        let any = unsafe { cache::flush::CcIsThereDirtyData(core::ptr::null_mut()) };
         let iosb = flush_all(sop);
         let log = nkfs::take_log();
         // SAFETY: as above.
-        let after = unsafe { cc::flush::CcIsThereDirtyData(core::ptr::null_mut()) };
+        let after = unsafe { cache::flush::CcIsThereDirtyData(core::ptr::null_mut()) };
         let written = log
             .iter()
             .any(|r| r.major == IRP_MJ_WRITE && r.offset == 0x30000);
@@ -944,7 +945,7 @@ fn copies(volume: &Volume, verdicts: &mut Verdicts) -> Result<(), &'static str> 
             if !va.is_null() {
                 crate::io::mdl::MmUnmapLockedPages(va, chain);
             }
-            cc::mdl::CcMdlReadComplete(file, chain);
+            cache::mdl::CcMdlReadComplete(file, chain);
         }
         if !good {
             return Err("an MDL read's pages do not hold the file's bytes");
@@ -964,9 +965,9 @@ fn copies(volume: &Volume, verdicts: &mut Verdicts) -> Result<(), &'static str> 
         };
         let read = reads(&nkfs::take_log()).next().is_some();
         let open = {
-            let m = cc::MASTER.lock();
+            let m = cache::MASTER.lock();
             // SAFETY: nkfs's map.
-            unsafe { (*cc::scm_of(file)).open_count.read(&m) }
+            unsafe { (*cache::scm_of(file)).open_count.read(&m) }
         };
         // SAFETY: the locked MDL; written through a system mapping.
         unsafe {
@@ -988,9 +989,9 @@ fn copies(volume: &Volume, verdicts: &mut Verdicts) -> Result<(), &'static str> 
         flush_all(sop);
         nkfs::take_log();
         let after = {
-            let m = cc::MASTER.lock();
+            let m = cache::MASTER.lock();
             // SAFETY: as above.
-            unsafe { (*cc::scm_of(file)).open_count.read(&m) }
+            unsafe { (*cache::scm_of(file)).open_count.read(&m) }
         };
         if read {
             Err("CcPrepareMdlWrite of a whole page read it")
@@ -1060,12 +1061,12 @@ fn copies(volume: &Volume, verdicts: &mut Verdicts) -> Result<(), &'static str> 
         let (ok, handle, _) = map(file, 0xA0000, 0x10, MAP_WAIT);
         copy_write(file, 0xA1000, &[1; 0x10]);
         // SAFETY: nkfs's pointers.
-        let busy = unsafe { cc::size::CcPurgeCacheSection(sop, core::ptr::null(), 0, 0) };
+        let busy = unsafe { cache::size::CcPurgeCacheSection(sop, core::ptr::null(), 0, 0) };
         if ok == 1 {
             unpin(handle);
         }
         // SAFETY: as above.
-        let purged = unsafe { cc::size::CcPurgeCacheSection(sop, core::ptr::null(), 0, 0) };
+        let purged = unsafe { cache::size::CcPurgeCacheSection(sop, core::ptr::null(), 0, 0) };
         nkfs::take_log();
         let dirty = dirty_pages(file);
         let gone = matches!(
@@ -1099,21 +1100,21 @@ fn copies(volume: &Volume, verdicts: &mut Verdicts) -> Result<(), &'static str> 
         // verify CcSetFileSizesEx fails without losing dirty state.
         let (mapped, pinned_bcb, pinned_va) = map(file, 0x2F0000, 0x10, 1);
         let locked_frame = if mapped != 0 {
-            let f = crate::mm::cache::lock_page(pinned_va as u64).ok();
+            let f = crate::memory::cache::lock_page(pinned_va as u64).ok();
             // SAFETY: unpin the BCB returned by `map`.
-            unsafe { cc::pin::CcUnpinData(pinned_bcb as *mut core::ffi::c_void) };
+            unsafe { cache::pin::CcUnpinData(pinned_bcb as *mut core::ffi::c_void) };
             f
         } else {
             None
         };
         let shrink_blocked = if let Some(frame) = locked_frame {
             // SAFETY: cached nkfs file; sizes on stack.
-            let st = unsafe { cc::size::CcSetFileSizesEx(file, &raw const small) };
+            let st = unsafe { cache::size::CcSetFileSizesEx(file, &raw const small) };
             let dirty_still = dirty_pages(file);
             // SAFETY: nkfs's map is live.
-            let size_still = unsafe { (*cc::scm_of(file)).file_size.peek_acquire() };
+            let size_still = unsafe { (*cache::scm_of(file)).file_size.peek_acquire() };
             // SAFETY: `frame` was locked by `cache::lock_page` above.
-            let unlocked = unsafe { crate::mm::cache::unlock_page(frame) };
+            let unlocked = unsafe { crate::memory::cache::unlock_page(frame) };
             st == STATUS_USER_MAPPED_FILE
                 && dirty_still > 0
                 && size_still == nkfs::FILE_BYTES as i64
@@ -1130,10 +1131,10 @@ fn copies(volume: &Volume, verdicts: &mut Verdicts) -> Result<(), &'static str> 
             ValidDataLength: 0x200000,
         };
         // SAFETY: as above.
-        let status = unsafe { cc::size::CcSetFileSizesEx(file, &raw const big) };
+        let status = unsafe { cache::size::CcSetFileSizesEx(file, &raw const big) };
         // SAFETY: nkfs's map.
         let (section, size) = unsafe {
-            let scm = &*cc::scm_of(file);
+            let scm = &*cache::scm_of(file);
             (
                 scm.section_size.peek_acquire(),
                 scm.file_size.peek_acquire(),
@@ -1153,13 +1154,13 @@ fn copies(volume: &Volume, verdicts: &mut Verdicts) -> Result<(), &'static str> 
 
     let attributes = {
         // SAFETY: a cached nkfs file.
-        unsafe { cc::size::CcSetAdditionalCacheAttributes(file, 1, 1) };
+        unsafe { cache::size::CcSetAdditionalCacheAttributes(file, 1, 1) };
         // SAFETY: nkfs's map.
-        let flags = unsafe { (*cc::scm_of(file)).flags() };
+        let flags = unsafe { (*cache::scm_of(file)).flags() };
         // SAFETY: as above.
-        unsafe { cc::size::CcSetAdditionalCacheAttributes(file, 0, 0) };
+        unsafe { cache::size::CcSetAdditionalCacheAttributes(file, 0, 0) };
         // SAFETY: as above.
-        let after = unsafe { (*cc::scm_of(file)).flags() };
+        let after = unsafe { (*cache::scm_of(file)).flags() };
         if flags & 0x203 != 0x203 || after & 0x3 != 0 || after & 0x200 == 0 {
             Err("disabling write-behind did not also disable modified writing, kept after")
         } else {
@@ -1176,7 +1177,7 @@ fn copies(volume: &Volume, verdicts: &mut Verdicts) -> Result<(), &'static str> 
         let ok = copy_write(file, 0xB0010, &[0x99; 0x20]);
         let interval: i64 = -45_000_000;
         // SAFETY: a due time on this stack.
-        unsafe { crate::ke::wait::KeDelayExecutionThread(0, 0, &raw const interval) };
+        unsafe { crate::kcore::wait::KeDelayExecutionThread(0, 0, &raw const interval) };
         let log = nkfs::take_log();
         let written = log
             .iter()
@@ -1198,10 +1199,10 @@ fn copies(volume: &Volume, verdicts: &mut Verdicts) -> Result<(), &'static str> 
     let deferred = {
         POSTED.store(0, Ordering::Relaxed);
         // SAFETY: a cached file; the post routine takes any contexts.
-        let can = unsafe { cc::throttle::CcCanIWrite(file, 0x1000, 0, 0) };
+        let can = unsafe { cache::throttle::CcCanIWrite(file, 0x1000, 0, 0) };
         // SAFETY: as above.
         unsafe {
-            cc::throttle::CcDeferWrite(
+            cache::throttle::CcDeferWrite(
                 file,
                 posted as *const () as usize,
                 7 as *mut c_void,
@@ -1224,8 +1225,8 @@ fn copies(volume: &Volume, verdicts: &mut Verdicts) -> Result<(), &'static str> 
     // waiting and no-wait lookups on another CPU while `file` is still cached.
     let evict_race = {
         // SAFETY: `file` is cached right now.
-        let scm = unsafe { cc::cached(file, "cc.vacb-evict-race") };
-        cc::vacb::evict_race_test(scm)
+        let scm = unsafe { cache::cached(file, "cc.vacb-evict-race") };
+        cache::vacb::evict_race_test(scm)
     };
     verdicts.push(("cc.vacb-evict-race", evict_race));
 
@@ -1237,28 +1238,28 @@ fn copies(volume: &Volume, verdicts: &mut Verdicts) -> Result<(), &'static str> 
         let mut event: CACHE_UNINITIALIZE_EVENT = unsafe { core::mem::zeroed() };
         // SAFETY: the event on this stack.
         unsafe {
-            crate::ke::wait::init_event_raw(
+            crate::kcore::wait::init_event_raw(
                 &raw mut event.Event,
-                crate::ke::EventKind::Notification,
+                crate::kcore::EventKind::Notification,
                 false,
             )
         };
         // SAFETY: a cached nkfs file; the event lives until signalled
         // (waited for below).
         let kept =
-            unsafe { cc::map::CcUninitializeCacheMap(file, core::ptr::null(), &raw mut event) };
+            unsafe { cache::map::CcUninitializeCacheMap(file, core::ptr::null(), &raw mut event) };
         // SAFETY: as above.
-        let early = unsafe { crate::ke::wait::read_state_event_raw(&raw mut event.Event) };
-        let waited = cc::lazy::CcWaitForCurrentLazyWriterActivity();
+        let early = unsafe { crate::kcore::wait::read_state_event_raw(&raw mut event.Event) };
+        let waited = cache::lazy::CcWaitForCurrentLazyWriterActivity();
         // SAFETY: as above.
-        let late = unsafe { crate::ke::wait::read_state_event_raw(&raw mut event.Event) };
+        let late = unsafe { crate::kcore::wait::read_state_event_raw(&raw mut event.Event) };
         // SAFETY: nkfs's pointers.
         let scm = unsafe { (*sop).SharedCacheMap };
         if late == 0 {
             // The map holds the event: wait for it rather than leave it
             // on this stack.
             // SAFETY: as above.
-            unsafe { crate::ke::wait::wait(Some((&raw mut event.Event).cast()), None) };
+            unsafe { crate::kcore::wait::wait(Some((&raw mut event.Event).cast()), None) };
         }
         if kept != 0 || early != 0 {
             Err("closing a file cached for copying deleted its map at once")
@@ -1319,7 +1320,7 @@ fn copy_write_nowait_mixed_test(
     let cold = 0x81000i64;
     // SAFETY: live `sop` and stack offsets.
     unsafe {
-        cc::size::CcPurgeCacheSection(sop, &raw const base, 0x2000, 0);
+        cache::size::CcPurgeCacheSection(sop, &raw const base, 0x2000, 0);
     }
     let mut probe = [0u8; 0x10];
     let mut iosb = IO_STATUS_BLOCK {
@@ -1339,12 +1340,12 @@ fn copy_write_nowait_mixed_test(
         )
     };
     // SAFETY: live `sop` and stack offset.
-    let purged_cold = unsafe { cc::size::CcPurgeCacheSection(sop, &raw const cold, 0x1000, 0) };
+    let purged_cold = unsafe { cache::size::CcPurgeCacheSection(sop, &raw const cold, 0x1000, 0) };
     if read_ok != 1 || purged_cold != 1 {
         let zero = 0i64;
         // SAFETY: cached file.
-        unsafe { cc::map::CcUninitializeCacheMap(file, &raw const zero, core::ptr::null_mut()) };
-        cc::lazy::CcWaitForCurrentLazyWriterActivity();
+        unsafe { cache::map::CcUninitializeCacheMap(file, &raw const zero, core::ptr::null_mut()) };
+        cache::lazy::CcWaitForCurrentLazyWriterActivity();
         return Err("could not prepare mixed resident/cold pages");
     }
 
@@ -1394,7 +1395,7 @@ fn copy_write_nowait_mixed_test(
         Ok(())
     };
     if verdict.is_ok() {
-        if crate::mm::user::map_pages(user_va, 1).is_err() {
+        if crate::memory::user::map_pages(user_va, 1).is_err() {
             verdict = Err("could not map user page for source-fault write test");
         } else {
             // SAFETY: freshly mapped writable user page.
@@ -1404,9 +1405,9 @@ fn copy_write_nowait_mixed_test(
             let raised = except::raises(
                 copy_write_faulting_source,
                 base as usize,
-                cc::STATUS_INVALID_USER_BUFFER as u32,
+                cache::STATUS_INVALID_USER_BUFFER as u32,
             );
-            crate::mm::user::unmap_pages(user_va, 1);
+            crate::memory::user::unmap_pages(user_va, 1);
             let dirty_after_fault = dirty_pages(file);
             flush_all(sop);
             if let Err(why) = raised {
@@ -1423,8 +1424,8 @@ fn copy_write_nowait_mixed_test(
     nkfs::take_log();
     let zero = 0i64;
     // SAFETY: cached file.
-    unsafe { cc::map::CcUninitializeCacheMap(file, &raw const zero, core::ptr::null_mut()) };
-    cc::lazy::CcWaitForCurrentLazyWriterActivity();
+    unsafe { cache::map::CcUninitializeCacheMap(file, &raw const zero, core::ptr::null_mut()) };
+    cache::lazy::CcWaitForCurrentLazyWriterActivity();
     verdict
 }
 
@@ -1435,13 +1436,13 @@ fn copy_write_nowait_mixed_test(
 #[inline(never)]
 fn flush_inflight_test(
     file: *mut FILE_OBJECT,
-    sop: crate::mm::section::Sop,
+    sop: crate::memory::section::Sop,
 ) -> Result<(), &'static str> {
-    use crate::ke::thread;
+    use crate::kcore::thread;
     use core::sync::atomic::{AtomicBool, AtomicI32};
 
     struct FlushTask {
-        sop: crate::mm::section::Sop,
+        sop: crate::memory::section::Sop,
         offset: Option<i64>,
         length: u32,
         direct_mm: bool,
@@ -1467,7 +1468,7 @@ fn flush_inflight_test(
                 core::ptr::null()
             };
             // SAFETY: live `sop`, stack `off_val` and `iosb`.
-            unsafe { cc::flush::CcFlushCache(t.sop.as_ptr(), off_ptr, t.length, &raw mut iosb) };
+            unsafe { cache::flush::CcFlushCache(t.sop.as_ptr(), off_ptr, t.length, &raw mut iosb) };
             iosb.Status
         };
         t.status.store(status, Ordering::Release);
@@ -1542,8 +1543,8 @@ fn flush_inflight_test(
         for t in [t_bg, t_sync] {
             // SAFETY: referenced thread objects.
             unsafe {
-                crate::ke::wait::wait(Some(t.cast()), None);
-                crate::ob::object::dereference(t.cast());
+                crate::kcore::wait::wait(Some(t.cast()), None);
+                crate::object::object::dereference(t.cast());
             }
         }
         thread::settle(before);
@@ -1596,8 +1597,8 @@ fn flush_inflight_test(
     nkfs::take_log();
     let zero = 0i64;
     // SAFETY: cached file.
-    unsafe { cc::map::CcUninitializeCacheMap(file, &raw const zero, core::ptr::null_mut()) };
-    cc::lazy::CcWaitForCurrentLazyWriterActivity();
+    unsafe { cache::map::CcUninitializeCacheMap(file, &raw const zero, core::ptr::null_mut()) };
+    cache::lazy::CcWaitForCurrentLazyWriterActivity();
     verdict
 }
 
@@ -1615,12 +1616,12 @@ fn pin_attribute_race(
     if ok1 != 1 || bcb1 == 0 || buf1 == 0 {
         let zero = 0i64;
         // SAFETY: cached file.
-        unsafe { cc::map::CcUninitializeCacheMap(file, &raw const zero, core::ptr::null_mut()) };
+        unsafe { cache::map::CcUninitializeCacheMap(file, &raw const zero, core::ptr::null_mut()) };
         return Err("initial pin before attribute change failed");
     }
     // Turn MODIFIED_WRITE_DISABLED on while `bcb1` is still pinned.
     // SAFETY: cached file object.
-    unsafe { cc::size::CcSetAdditionalCacheAttributes(file, 0, 1) };
+    unsafe { cache::size::CcSetAdditionalCacheAttributes(file, 0, 1) };
     // Unpinning must NOT attempt to release an unowned resource.
     unpin(bcb1);
 
@@ -1630,18 +1631,18 @@ fn pin_attribute_race(
     if ok2 != 1 || bcb2 == 0 || buf2 == 0 {
         let zero = 0i64;
         // SAFETY: cached file.
-        unsafe { cc::map::CcUninitializeCacheMap(file, &raw const zero, core::ptr::null_mut()) };
+        unsafe { cache::map::CcUninitializeCacheMap(file, &raw const zero, core::ptr::null_mut()) };
         return Err("second pin after attribute change failed");
     }
     // SAFETY: pinned BCB handle.
-    unsafe { cc::pin::CcSetDirtyPinnedData(bcb2 as *mut c_void, core::ptr::null()) };
+    unsafe { cache::pin::CcSetDirtyPinnedData(bcb2 as *mut c_void, core::ptr::null()) };
     unpin(bcb2);
     flush_all(sop);
     nkfs::take_log();
     let zero = 0i64;
     // SAFETY: cached file.
-    unsafe { cc::map::CcUninitializeCacheMap(file, &raw const zero, core::ptr::null_mut()) };
-    cc::lazy::CcWaitForCurrentLazyWriterActivity();
+    unsafe { cache::map::CcUninitializeCacheMap(file, &raw const zero, core::ptr::null_mut()) };
+    cache::lazy::CcWaitForCurrentLazyWriterActivity();
     Ok(())
 }
 
@@ -1653,7 +1654,7 @@ fn lifecycle_race(
     file: *mut FILE_OBJECT,
     sop: *mut SECTION_OBJECT_POINTERS,
 ) -> Result<(), &'static str> {
-    use crate::ke::thread;
+    use crate::kcore::thread;
     use core::sync::atomic::{AtomicBool, AtomicU32};
 
     struct Shared {
@@ -1670,7 +1671,7 @@ fn lifecycle_race(
         while !s.stop.load(Ordering::Acquire) {
             // SAFETY: `sop` belongs to the live nkfs volume for the whole test.
             unsafe {
-                let _ = cc::size::CcPurgeCacheSection(s.sop, core::ptr::null(), 0, 0);
+                let _ = cache::size::CcPurgeCacheSection(s.sop, core::ptr::null(), 0, 0);
             }
             s.purges.fetch_add(1, Ordering::Relaxed);
             thread::yield_now();
@@ -1687,7 +1688,7 @@ fn lifecycle_race(
         while !s.stop.load(Ordering::Acquire) {
             // SAFETY: as above.
             unsafe {
-                cc::flush::CcFlushCache(s.sop, core::ptr::null(), 0, &raw mut iosb);
+                cache::flush::CcFlushCache(s.sop, core::ptr::null(), 0, &raw mut iosb);
             }
             if nt_error(iosb.Status) {
                 s.bad.store(true, Ordering::Release);
@@ -1729,9 +1730,9 @@ fn lifecycle_race(
         thread::yield_now();
         // SAFETY: `file` is cached; `zero` lives on this stack.
         unsafe {
-            cc::map::CcUninitializeCacheMap(file, &raw const zero, core::ptr::null_mut());
+            cache::map::CcUninitializeCacheMap(file, &raw const zero, core::ptr::null_mut());
         }
-        cc::lazy::CcWaitForCurrentLazyWriterActivity();
+        cache::lazy::CcWaitForCurrentLazyWriterActivity();
     }
 
     while shared.purges.load(Ordering::Acquire) == 0 || shared.flushes.load(Ordering::Acquire) == 0
@@ -1742,12 +1743,12 @@ fn lifecycle_race(
     for t in [t_purge, t_flush] {
         // SAFETY: referenced thread objects.
         unsafe {
-            crate::ke::wait::wait(Some(t.cast()), None);
-            crate::ob::object::dereference(t.cast());
+            crate::kcore::wait::wait(Some(t.cast()), None);
+            crate::object::object::dereference(t.cast());
         }
     }
     thread::settle(before);
-    cc::lazy::CcWaitForCurrentLazyWriterActivity();
+    cache::lazy::CcWaitForCurrentLazyWriterActivity();
 
     if let Some(why) = failed {
         return Err(why);
@@ -1782,10 +1783,10 @@ fn lifecycle_race(
     };
     // SAFETY: cached file, live `sop`, stack `iosb`.
     unsafe {
-        cc::map::CcUninitializeCacheMap(file, core::ptr::null(), core::ptr::null_mut());
-        cc::flush::CcFlushCache(sop, core::ptr::null(), 0, &raw mut iosb);
+        cache::map::CcUninitializeCacheMap(file, core::ptr::null(), core::ptr::null_mut());
+        cache::flush::CcFlushCache(sop, core::ptr::null(), 0, &raw mut iosb);
     }
-    cc::lazy::CcWaitForCurrentLazyWriterActivity();
+    cache::lazy::CcWaitForCurrentLazyWriterActivity();
     nkfs::take_log();
     // SAFETY: live `sop`.
     let leftover = unsafe { !(*sop).SharedCacheMap.is_null() };
@@ -1803,30 +1804,30 @@ fn lifecycle_race(
 
 /// A thread's call of `CcWaitForCurrentLazyWriterActivity`.
 fn wait_on_a_thread(_: usize) {
-    cc::lazy::CcWaitForCurrentLazyWriterActivity();
+    cache::lazy::CcWaitForCurrentLazyWriterActivity();
 }
 
 /// Two threads waiting for the lazy writer at once both return.
 fn wait_twice() -> Result<(), &'static str> {
-    let before = crate::ke::thread::count();
-    let thread = crate::ke::thread::create_referenced(
+    let before = crate::kcore::thread::count();
+    let thread = crate::kcore::thread::create_referenced(
         wait_on_a_thread,
         0,
-        crate::ke::thread::NORMAL_PRIORITY,
-        crate::ke::thread::ANYWHERE,
+        crate::kcore::thread::NORMAL_PRIORITY,
+        crate::kcore::thread::ANYWHERE,
     )
     .map_err(|_| "no memory for a thread")?;
-    cc::lazy::CcWaitForCurrentLazyWriterActivity();
+    cache::lazy::CcWaitForCurrentLazyWriterActivity();
     let timeout: i64 = -50_000_000;
     // SAFETY: the thread, referenced until here; the wait is for its end.
-    let ended = unsafe { crate::ke::wait::wait(Some(thread.cast()), Some(timeout)) };
+    let ended = unsafe { crate::kcore::wait::wait(Some(thread.cast()), Some(timeout)) };
     if ended != STATUS_SUCCESS as u32 {
         return Err("a second waiter for the lazy writer did not return within 5 s");
     }
     // SAFETY: as above.
-    unsafe { crate::ob::object::dereference(thread.cast()) };
-    while crate::ke::thread::count() != before {
-        crate::ke::thread::yield_now();
+    unsafe { crate::object::object::dereference(thread.cast()) };
+    while crate::kcore::thread::count() != before {
+        crate::kcore::thread::yield_now();
     }
     Ok(())
 }
@@ -2083,10 +2084,10 @@ fn teardown_extras(files: &[nkfs::ExtraFile]) -> Result<(), &'static str> {
         flush_all(f.sop());
         // SAFETY: live extra file.
         unsafe {
-            cc::map::CcUninitializeCacheMap(f.file, &raw const zero, core::ptr::null_mut());
+            cache::map::CcUninitializeCacheMap(f.file, &raw const zero, core::ptr::null_mut());
         }
     }
-    let _ = cc::lazy::drain_dirty_for_shutdown();
+    let _ = cache::lazy::drain_dirty_for_shutdown();
     for f in files {
         // SAFETY: live extra file SOP.
         if unsafe { !(*f.sop()).SharedCacheMap.is_null() } {
@@ -2115,7 +2116,7 @@ fn shutdown_drain_test(volume: &Volume) -> Result<(), &'static str> {
                 return Err("CcCopyWriteEx failed while dirtying 70 maps");
             }
         }
-        let summary = cc::lazy::drain_dirty_for_shutdown();
+        let summary = cache::lazy::drain_dirty_for_shutdown();
         let all_on_disk = files.iter().enumerate().all(|(i, f)| {
             let expected = (i as u8).wrapping_add(1);
             dirty_pages(f.file) == 0 && f.data()[..0x100].iter().all(|&b| b == expected)
@@ -2144,7 +2145,7 @@ fn shutdown_drain_test(volume: &Volume) -> Result<(), &'static str> {
             teardown_extras(&[f]).ok();
             return Err("could not dirty transient-error test file");
         }
-        let summary = cc::lazy::drain_dirty_for_shutdown();
+        let summary = cache::lazy::drain_dirty_for_shutdown();
         let attempts = f.write_attempts();
         let successes = f.write_successes();
         let dirty = dirty_pages(f.file);
@@ -2189,7 +2190,7 @@ fn shutdown_drain_test(volume: &Volume) -> Result<(), &'static str> {
                 return Err("could not dirty failing map");
             }
         }
-        let summary = cc::lazy::drain_dirty_for_shutdown();
+        let summary = cache::lazy::drain_dirty_for_shutdown();
         let healthy_flushed = healthy.iter().enumerate().all(|(i, f)| {
             dirty_pages(f.file) == 0 && f.data()[..0x100].iter().all(|&b| b == 0xC0 + i as u8)
         });
@@ -2226,7 +2227,7 @@ fn shutdown_drain_test(volume: &Volume) -> Result<(), &'static str> {
             teardown_extras(&[f]).ok();
             return Err("could not dirty fatal-error file");
         }
-        let summary = cc::lazy::drain_dirty_for_shutdown();
+        let summary = cache::lazy::drain_dirty_for_shutdown();
         let attempts = f.write_attempts();
         teardown_extras(&[f])?;
         if attempts != 1 || summary.failed_maps != 1 {
@@ -2245,7 +2246,7 @@ fn shutdown_drain_test(volume: &Volume) -> Result<(), &'static str> {
             teardown_extras(&[f]).ok();
             return Err("could not dirty partial-progress file");
         }
-        let summary = cc::lazy::drain_dirty_for_shutdown();
+        let summary = cache::lazy::drain_dirty_for_shutdown();
         let page0_ok = f.data()[..0x100].iter().all(|&b| b == 0x31);
         let page2_attempts = f.failed_range_attempts();
         let dirty = dirty_pages(f.file);
@@ -2269,7 +2270,7 @@ fn shutdown_drain_test(volume: &Volume) -> Result<(), &'static str> {
 /// newly dirtied data from unrelated writers is drained.
 #[inline(never)]
 fn wait_lazy_barrier_test(volume: &Volume) -> Result<(), &'static str> {
-    use crate::ke::thread;
+    use crate::kcore::thread;
     use core::sync::atomic::AtomicBool;
 
     let file = volume.file;
@@ -2298,7 +2299,7 @@ fn wait_lazy_barrier_test(volume: &Volume) -> Result<(), &'static str> {
     static BARRIER_DONE: AtomicBool = AtomicBool::new(false);
     BARRIER_DONE.store(false, Ordering::Release);
     fn run_barrier(_: usize) {
-        cc::lazy::CcWaitForCurrentLazyWriterActivity();
+        cache::lazy::CcWaitForCurrentLazyWriterActivity();
         BARRIER_DONE.store(true, Ordering::Release);
     }
 
@@ -2314,9 +2315,9 @@ fn wait_lazy_barrier_test(volume: &Volume) -> Result<(), &'static str> {
 
     let timeout: i64 = -50_000_000;
     // SAFETY: referenced thread, waited on before dereference.
-    let waited = unsafe { crate::ke::wait::wait(Some(t.cast()), Some(timeout)) };
+    let waited = unsafe { crate::kcore::wait::wait(Some(t.cast()), Some(timeout)) };
     // SAFETY: as above.
-    unsafe { crate::ob::object::dereference(t.cast()) };
+    unsafe { crate::object::object::dereference(t.cast()) };
     while thread::count() != before {
         thread::yield_now();
     }
@@ -2326,8 +2327,8 @@ fn wait_lazy_barrier_test(volume: &Volume) -> Result<(), &'static str> {
     let teardown_res = teardown_extras(&[extra]);
     let zero = 0i64;
     // SAFETY: cached file.
-    unsafe { cc::map::CcUninitializeCacheMap(file, &raw const zero, core::ptr::null_mut()) };
-    cc::lazy::CcWaitForCurrentLazyWriterActivity();
+    unsafe { cache::map::CcUninitializeCacheMap(file, &raw const zero, core::ptr::null_mut()) };
+    cache::lazy::CcWaitForCurrentLazyWriterActivity();
     nkfs::take_log();
     teardown_res?;
 

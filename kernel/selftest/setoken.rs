@@ -2,16 +2,16 @@
 //! drivers call: each test makes the calls a driver makes, with the
 //! driver's own structures, and reads back what a driver would read.
 
-use crate::ke::mutex::KeAreApcsDisabled;
-use crate::mm::pool;
-use crate::ob::object;
-use crate::ps::process;
-use crate::se::access::*;
-use crate::se::audit::*;
-use crate::se::descriptor::*;
-use crate::se::impersonate::*;
-use crate::se::token::*;
-use crate::svc::zw::{
+use crate::kcore::mutex::KeAreApcsDisabled;
+use crate::memory::pool;
+use crate::object::object;
+use crate::process::process;
+use crate::security::access::*;
+use crate::security::audit::*;
+use crate::security::descriptor::*;
+use crate::security::impersonate::*;
+use crate::security::token::*;
+use crate::syscall::zw::{
     ZwDuplicateToken, ZwImpersonateAnonymousToken, ZwOpenProcessTokenEx, ZwOpenThreadTokenEx,
     ZwQueryInformationToken,
 };
@@ -222,7 +222,7 @@ fn access_state() -> Result<(), &'static str> {
 struct Sid([u8; 16]);
 
 const fn sid(authority: u8, sub_authorities: &[u32]) -> Sid {
-    let (bytes, _) = nk_se::sid(authority, sub_authorities);
+    let (bytes, _) = nk_security::sid(authority, sub_authorities);
     let mut out = [0; 16];
     let mut i = 0;
     while i < 16 {
@@ -241,7 +241,7 @@ static OWNER_RIGHTS: Sid = sid(3, &[4]);
 
 impl Sid {
     fn bytes(&self) -> &[u8] {
-        &self.0[..nk_se::sid_length(usize::from(self.0[1]))]
+        &self.0[..nk_security::sid_length(usize::from(self.0[1]))]
     }
 }
 
@@ -253,7 +253,16 @@ type Ace = (u8, u8, u32, &'static Sid);
 
 /// An access list of these entries, exactly as long as they are.
 fn acl(aces: &[Ace]) -> Vec<u8> {
-    let mut list = alloc::vec![nk_se::ACL_REVISION, 0, 0, 0, aces.len() as u8, 0, 0, 0];
+    let mut list = alloc::vec![
+        nk_security::ACL_REVISION,
+        0,
+        0,
+        0,
+        aces.len() as u8,
+        0,
+        0,
+        0
+    ];
     for &(kind, flags, mask, sid) in aces {
         let sid = sid.bytes();
         list.extend([kind, flags, 8 + sid.len() as u8, 0]);
@@ -302,12 +311,12 @@ impl Absolute {
             })
         };
         let sd = SECURITY_DESCRIPTOR {
-            Revision: nk_se::SECURITY_DESCRIPTOR_REVISION,
+            Revision: nk_security::SECURITY_DESCRIPTOR_REVISION,
             Sbz1: 0,
             Control: control
                 | match dacl {
                     Dacl::Absent => 0,
-                    _ => nk_se::SE_DACL_PRESENT,
+                    _ => nk_security::SE_DACL_PRESENT,
                 },
             Owner: pointer(owner),
             Group: pointer(group),
@@ -665,7 +674,7 @@ fn access_check() -> Result<(), &'static str> {
             if (answer.status, answer.granted, answer.allowed) != expected
                 || !answer.privileges.is_null()
             {
-                crate::kd::print(format_args!(
+                crate::debug::print(format_args!(
                     "se.access-check: question {i}: {:#x} {:#x} {}, not {expected:#x?}\n",
                     answer.status, answer.granted, answer.allowed
                 ));
@@ -728,7 +737,7 @@ impl Drop for Subject {
 /// A token like the System process's with `SeSecurityPrivilege` and
 /// `SeTakeOwnershipPrivilege` enabled, as an object.
 fn privileged_token() -> Result<*mut u8, &'static str> {
-    use nk_se::token::{
+    use nk_security::token::{
         SE_PRIVILEGE_ENABLED, SE_SECURITY_PRIVILEGE, SE_TAKE_OWNERSHIP_PRIVILEGE, Token,
     };
     let mut token = Token::system();
@@ -864,14 +873,14 @@ fn privileges() -> Result<(), &'static str> {
     let held = (0..64).fold(0u64, |held, number| {
         held | u64::from(single_privilege_check(
             luid(number),
-            crate::svc::capture::PreviousMode::User,
+            crate::syscall::capture::PreviousMode::User,
         )) << number
     });
     if held != 0x1E_60B1_E890 {
         return Err("the privileges the System token holds enabled are not Windows'");
     }
-    if !single_privilege_check(luid(8), crate::svc::capture::PreviousMode::Kernel)
-        || !single_privilege_check(luid(63), crate::svc::capture::PreviousMode::Kernel)
+    if !single_privilege_check(luid(8), crate::syscall::capture::PreviousMode::Kernel)
+        || !single_privilege_check(luid(63), crate::syscall::capture::PreviousMode::Kernel)
     {
         return Err("kernel mode does not hold every privilege");
     }
@@ -904,7 +913,7 @@ fn privileges() -> Result<(), &'static str> {
             let mut set = Set::of(control, set);
             let got = SePrivilegeCheck(set.pointer(), subject, i8::from(!kernel));
             if got != answer || privileges_of(set.pointer()) != after {
-                crate::kd::print(format_args!("se.privileges: set {i}: {got}\n"));
+                crate::debug::print(format_args!("se.privileges: set {i}: {got}\n"));
                 wrong += 1;
             }
         }
@@ -1005,12 +1014,12 @@ type Dump = (u16, Vec<u8>, Vec<u8>, Option<Vec<(u8, u8, u32, Vec<u8>)>>);
 unsafe fn dump(descriptor: *mut c_void) -> Option<Dump> {
     // SAFETY: per the contract; its length is what its parts say.
     let block = unsafe {
-        let length = crate::se::RtlLengthSecurityDescriptor(descriptor) as usize;
+        let length = crate::security::RtlLengthSecurityDescriptor(descriptor) as usize;
         core::slice::from_raw_parts(descriptor.cast::<u8>(), length)
     };
-    let parts = nk_se::parse_relative(block)?;
+    let parts = nk_security::parse_relative(block)?;
     let entries = parts.dacl().map(|dacl| {
-        nk_se::acl::aces(dacl)
+        nk_security::acl::aces(dacl)
             .filter_map(|ace| {
                 let (mask, sid) = ace.basic()?;
                 Some((ace.kind, ace.flags, mask, sid.to_vec()))
@@ -1151,7 +1160,7 @@ fn assign_security() -> Result<(), &'static str> {
                 right && freed == 0 && new.is_null()
             };
         if !right {
-            crate::kd::print(format_args!("se.assign: case {i}: status {status:#x}\n"));
+            crate::debug::print(format_args!("se.assign: case {i}: status {status:#x}\n"));
             wrong += 1;
         }
     }
@@ -1214,7 +1223,7 @@ fn descriptor_info() -> Result<(), &'static str> {
         if changed {
             // The one the object had is the caller's to free.
             // SAFETY: a pool block from this module.
-            unsafe { crate::mm::pool::ExFreePoolWithTag(old, 0) };
+            unsafe { crate::memory::pool::ExFreePoolWithTag(old, 0) };
         }
         (status, changed)
     };
@@ -1346,7 +1355,7 @@ unsafe fn sid_at(address: u64) -> Vec<u8> {
     // SAFETY: per the contract.
     unsafe {
         let sid = address as *const u8;
-        core::slice::from_raw_parts(sid, crate::se::RtlLengthSid(sid) as usize).to_vec()
+        core::slice::from_raw_parts(sid, crate::security::RtlLengthSid(sid) as usize).to_vec()
     }
 }
 
@@ -1614,7 +1623,7 @@ fn token_handles() -> Result<(), &'static str> {
             if level == 1 {
                 identifying = copy;
             } else {
-                crate::svc::zw::ZwClose(nk_ntabi::ob::Handle::from_raw(copy));
+                crate::syscall::zw::ZwClose(nk_ntabi::ob::Handle::from_raw(copy));
             }
         }
         let (unsaid, again, neither) = (
@@ -1631,7 +1640,7 @@ fn token_handles() -> Result<(), &'static str> {
         );
         let lower_brief = brief(lower.1);
         for handle in [unsaid.1, again.1, lower.1, identifying] {
-            crate::svc::zw::ZwClose(nk_ntabi::ob::Handle::from_raw(handle));
+            crate::syscall::zw::ZwClose(nk_ntabi::ob::Handle::from_raw(handle));
         }
         if (unsaid.0, again.0) != (0, 0) || briefs != ((2, 0), (1, INVALID_INFO_CLASS)) {
             return Err("a copy with no level said, or a primary copy, is not as on Windows");
@@ -1647,7 +1656,7 @@ fn token_handles() -> Result<(), &'static str> {
         }
         Ok(())
     })();
-    if crate::svc::zw::ZwClose(nk_ntabi::ob::Handle::from_raw(primary)) != 0 {
+    if crate::syscall::zw::ZwClose(nk_ntabi::ob::Handle::from_raw(primary)) != 0 {
         return Err("the token's handle was not closed");
     }
     verdict
@@ -1669,7 +1678,7 @@ fn wearing() -> (*mut c_void, u8, u8, u32) {
     // SAFETY: the running thread; the results are locals.
     unsafe {
         let token = PsReferenceImpersonationToken(
-            crate::ke::thread::current().cast(),
+            crate::kcore::thread::current().cast(),
             &raw mut copy_on_open,
             &raw mut effective_only,
             &raw mut level,
@@ -1684,7 +1693,7 @@ fn wearing() -> (*mut c_void, u8, u8, u32) {
 fn wear(token: *mut c_void, length: u32) -> i32 {
     // SAFETY: a local that outlives the call.
     unsafe {
-        crate::svc::zw::ZwSetInformationThread(
+        crate::syscall::zw::ZwSetInformationThread(
             nk_ntabi::ob::Handle::from_raw(CURRENT_THREAD),
             THREAD_IMPERSONATION_TOKEN,
             (&raw const token).cast(),
@@ -1713,7 +1722,7 @@ fn open_thread_token() -> (i32, *mut c_void) {
 /// The object a token handle names; the reference taken to find it is
 /// given up again, the handle keeps the object.
 fn token_of(handle: *mut c_void) -> *mut c_void {
-    crate::ob::handle::reference(handle as u64, None)
+    crate::object::handle::reference(handle as u64, None)
         .map_or(core::ptr::null_mut(), |body| body.cast())
 }
 
@@ -1760,8 +1769,8 @@ fn impersonating() -> Result<(), &'static str> {
             SeCaptureSubjectContext(subject);
             let captured = subject.read();
             SeLockSubjectContext(subject);
-            let regions = crate::ke::thread::object_field::<i16>(
-                crate::ke::thread::current(),
+            let regions = crate::kcore::thread::object_field::<i16>(
+                crate::kcore::thread::current(),
                 nk_ntabi::thread::KERNEL_APC_DISABLE,
             )
             .read();
@@ -1784,14 +1793,14 @@ fn impersonating() -> Result<(), &'static str> {
         // Opened, the thread's token is that token itself.
         let (status, opened) = open_thread_token();
         let same = token_of(opened) == token && brief(opened) == (2, 2);
-        crate::svc::zw::ZwClose(nk_ntabi::ob::Handle::from_raw(opened));
+        crate::syscall::zw::ZwClose(nk_ntabi::ob::Handle::from_raw(opened));
         if status != 0 || !same {
             return Err("the thread's token, opened, is not the token it wears");
         }
         // Another token in its place; then nobody, twice.
         let (made, other) = duplicate(primary, 2, Some(1));
         let replaced = made == 0 && wear(other, 8) == 0 && wearing() == (token_of(other), 0, 0, 1);
-        crate::svc::zw::ZwClose(nk_ntabi::ob::Handle::from_raw(other));
+        crate::syscall::zw::ZwClose(nk_ntabi::ob::Handle::from_raw(other));
         if !replaced {
             return Err("a second token did not take the first one's place");
         }
@@ -1807,8 +1816,8 @@ fn impersonating() -> Result<(), &'static str> {
         }
         Ok(())
     })();
-    crate::svc::zw::ZwClose(nk_ntabi::ob::Handle::from_raw(worn));
-    crate::svc::zw::ZwClose(nk_ntabi::ob::Handle::from_raw(primary));
+    crate::syscall::zw::ZwClose(nk_ntabi::ob::Handle::from_raw(worn));
+    crate::syscall::zw::ZwClose(nk_ntabi::ob::Handle::from_raw(primary));
     verdict
 }
 
@@ -1829,24 +1838,24 @@ fn on_a_thread(test: fn() -> Result<(), &'static str>) -> Result<(), &'static st
         test,
         verdict: Err("the thread did not run"),
     };
-    let before = crate::ke::thread::count();
-    let thread = crate::ke::thread::create_referenced(
+    let before = crate::kcore::thread::count();
+    let thread = crate::kcore::thread::create_referenced(
         run,
         (&raw mut job).addr(),
-        crate::ke::thread::NORMAL_PRIORITY,
-        crate::ke::thread::ANYWHERE,
+        crate::kcore::thread::NORMAL_PRIORITY,
+        crate::kcore::thread::ANYWHERE,
     )
     .map_err(|_| "no memory for a thread")?;
     // SAFETY: the thread, referenced until here; the wait is for its
     // end.
     unsafe {
-        crate::ke::wait::wait(Some(thread.cast()), None);
+        crate::kcore::wait::wait(Some(thread.cast()), None);
         object::dereference(thread.cast());
     }
     // Its last reference, the one it held on itself, goes when the
     // processor it ran on has left its stack.
-    while crate::ke::thread::count() != before {
-        crate::ke::thread::yield_now();
+    while crate::kcore::thread::count() != before {
+        crate::kcore::thread::yield_now();
     }
     job.verdict
 }
@@ -1872,7 +1881,7 @@ fn client_of(level: u32, dynamic: bool) -> (i32, SECURITY_CLIENT_CONTEXT) {
     // SAFETY: the running thread and locals.
     let status = unsafe {
         SeCreateClientSecurity(
-            crate::ke::thread::current().cast(),
+            crate::kcore::thread::current().cast(),
             &raw const qos,
             0,
             &raw mut context,
@@ -1948,7 +1957,7 @@ fn client_security_on_thread() -> Result<(), &'static str> {
         let (opened_status, opened) = open_thread_token();
         let copied =
             opened_status == 0 && token_of(opened) != client.ClientToken && brief(opened) == (2, 2);
-        crate::svc::zw::ZwClose(nk_ntabi::ob::Handle::from_raw(opened));
+        crate::syscall::zw::ZwClose(nk_ntabi::ob::Handle::from_raw(opened));
         let as_system = check_now(&ALLOW_R, 1);
         // A client of a thread that impersonates is what it wears.
         let (nested_status, nested) = client_of(2, true);
@@ -1996,7 +2005,7 @@ fn client_security_on_thread() -> Result<(), &'static str> {
         // SAFETY: the running thread and locals.
         let status = unsafe {
             SeCreateClientSecurity(
-                crate::ke::thread::current().cast(),
+                crate::kcore::thread::current().cast(),
                 &raw const qos,
                 0,
                 &raw mut context,
@@ -2052,7 +2061,7 @@ fn anonymous_on_thread() -> Result<(), &'static str> {
     // As anonymous a list for the system gives nothing, one for
     // anonymous does; and nobody holds no privilege.
     let (as_system, as_anonymous) = (check_now(&ALLOW_R, 1), check_now(&FOR_ANONYMOUS, 1));
-    let privileged = single_privilege_check(luid(23), crate::svc::capture::PreviousMode::User);
+    let privileged = single_privilege_check(luid(23), crate::syscall::capture::PreviousMode::User);
     // The thread's token, opened: a copy, an impersonation token.
     let (status, opened) = open_thread_token();
     let user = ask(opened, 1, 64);
@@ -2062,7 +2071,7 @@ fn anonymous_on_thread() -> Result<(), &'static str> {
         && (user.0, user.1) == (0, 28)
         && user.2[2] == 0x0500_0000_0000_0101
         && user.2[3] as u32 == 7;
-    crate::svc::zw::ZwClose(nk_ntabi::ob::Handle::from_raw(opened));
+    crate::syscall::zw::ZwClose(nk_ntabi::ob::Handle::from_raw(opened));
     let put_off = wear(core::ptr::null_mut(), 8);
     if worn != (nobody.cast(), 1, 0, 2) {
         return Err("the thread does not wear the anonymous token at the impersonation level");
@@ -2189,23 +2198,24 @@ static DEVICE_DACL: [Ace; 2] = [
 ];
 
 fn make_non_system_token() -> Result<*mut u8, &'static str> {
-    use nk_se::token::{
+    use nk_security::token::{
         DYNAMIC_CHARGE, SE_GROUP_ENABLED, SE_GROUP_ENABLED_BY_DEFAULT, SE_GROUP_MANDATORY,
         SECURITY_IMPERSONATION, SYSTEM_TOKEN_EXPIRATION, SidAndAttributes, Token, TokenType,
     };
     let group_attrs = SE_GROUP_MANDATORY | SE_GROUP_ENABLED | SE_GROUP_ENABLED_BY_DEFAULT;
     let tok = Token {
         user: SidAndAttributes {
-            sid: nk_se::Sid::from_slice(TEST_USER.bytes()).expect("valid test SID"),
+            sid: nk_security::Sid::from_slice(TEST_USER.bytes()).expect("valid test SID"),
             attributes: 0,
         },
         groups: alloc::vec![
             SidAndAttributes {
-                sid: nk_se::Sid::from_slice(WORLD.bytes()).expect("valid well-known SID"),
+                sid: nk_security::Sid::from_slice(WORLD.bytes()).expect("valid well-known SID"),
                 attributes: group_attrs,
             },
             SidAndAttributes {
-                sid: nk_se::Sid::from_slice(AUTHENTICATED.bytes()).expect("valid well-known SID"),
+                sid: nk_security::Sid::from_slice(AUTHENTICATED.bytes())
+                    .expect("valid well-known SID"),
                 attributes: group_attrs,
             },
         ],
@@ -2220,8 +2230,8 @@ fn make_non_system_token() -> Result<*mut u8, &'static str> {
         is_appcontainer: false,
         package_sid: None,
         privileges: Vec::new(),
-        owner: nk_se::Sid::from_slice(TEST_USER.bytes()).expect("valid test SID"),
-        primary_group: nk_se::Sid::from_slice(TEST_USER.bytes()).expect("valid test SID"),
+        owner: nk_security::Sid::from_slice(TEST_USER.bytes()).expect("valid test SID"),
+        primary_group: nk_security::Sid::from_slice(TEST_USER.bytes()).expect("valid test SID"),
         default_dacl: None,
         token_type: TokenType::Impersonation,
         impersonation_level: SECURITY_IMPERSONATION,
@@ -2233,7 +2243,7 @@ fn make_non_system_token() -> Result<*mut u8, &'static str> {
         dynamic_charged: DYNAMIC_CHARGE,
         dynamic_available: 0,
     };
-    crate::se::token::create(tok)
+    crate::security::token::create(tok)
         .map(|p| p.into_typed_raw().cast())
         .ok_or("failed to create non-System user token")
 }
@@ -2255,19 +2265,19 @@ unsafe extern "C" fn acl_dev_ok(
 
 fn acl_enforcement_on_thread() -> Result<(), &'static str> {
     use crate::io::{device, irp};
-    use crate::ke::thread;
-    use crate::se::ObSetSecurityObjectByPointer;
-    use crate::svc::nt::{NtCreateSection, NtOpenSection};
-    use crate::svc::zw::ZwClose;
-    use crate::svc::zw::ZwSetSecurityObject;
-    use crate::svc::zw::{ZwCreateEvent, ZwOpenEvent};
-    use crate::svc::zw::{ZwCreateKey, ZwDeleteKey, ZwOpenKey};
+    use crate::kcore::thread;
+    use crate::security::ObSetSecurityObjectByPointer;
+    use crate::syscall::nt::{NtCreateSection, NtOpenSection};
+    use crate::syscall::zw::ZwClose;
+    use crate::syscall::zw::ZwSetSecurityObject;
+    use crate::syscall::zw::{ZwCreateEvent, ZwOpenEvent};
+    use crate::syscall::zw::{ZwCreateKey, ZwDeleteKey, ZwOpenKey};
     use nk_ntabi::io::{
         DO_DEVICE_INITIALIZING, DRIVER_OBJECT, IO_STATUS_BLOCK, IRP_MJ_CLEANUP, IRP_MJ_CLOSE,
         IRP_MJ_CREATE, IRP_MJ_MAXIMUM_FUNCTION, UNICODE_STRING,
     };
     use nk_ntabi::status::*;
-    use nk_se::token::SECURITY_IMPERSONATION;
+    use nk_security::token::SECURITY_IMPERSONATION;
 
     const OBJ_CASE_INSENSITIVE: u32 = 0x40;
     const OBJ_OPENIF: u32 = 0x80;
@@ -2294,11 +2304,11 @@ fn acl_enforcement_on_thread() -> Result<(), &'static str> {
     let impersonate_user = || {
         // SAFETY: `cur_thread` is current thread; `user_tok` is live & referenced.
         unsafe {
-            crate::ob::object::reference(user_tok);
-            let tok_ref = crate::ob::object::ObRef::adopt_typed(user_tok.cast());
-            crate::se::impersonate::set(
+            crate::object::object::reference(user_tok);
+            let tok_ref = crate::object::object::ObRef::adopt_typed(user_tok.cast());
+            crate::security::impersonate::set(
                 cur_thread,
-                Some(crate::se::impersonate::Worn {
+                Some(crate::security::impersonate::Worn {
                     token: tok_ref,
                     level: SECURITY_IMPERSONATION,
                     effective_only: false,
@@ -2309,7 +2319,7 @@ fn acl_enforcement_on_thread() -> Result<(), &'static str> {
     };
     let revert_system = || {
         // SAFETY: `cur_thread` is current thread.
-        unsafe { crate::se::impersonate::set(cur_thread, None) };
+        unsafe { crate::security::impersonate::set(cur_thread, None) };
     };
 
     let verdict = (|| -> Result<(), &'static str> {
@@ -2757,7 +2767,7 @@ fn acl_enforcement_on_thread() -> Result<(), &'static str> {
             return Err("se.acl: recreated key inherited stale DACL from deleted slot");
         }
 
-        if crate::svc::nt::NtShutdownSystem(99) != STATUS_INVALID_PARAMETER {
+        if crate::syscall::nt::NtShutdownSystem(99) != STATUS_INVALID_PARAMETER {
             return Err("se.acl: NtShutdownSystem accepted invalid action");
         }
 
@@ -2792,14 +2802,14 @@ fn acl_enforcement_on_thread() -> Result<(), &'static str> {
         let mut dev_obj = core::ptr::null_mut();
         // SAFETY: fresh driver object and valid local UNICODE_STRING.
         let dev_res = unsafe {
-            (*drv).MajorFunction = [crate::ke::seh::DriverFn::some(irp::invalid_device_request);
+            (*drv).MajorFunction = [crate::kcore::seh::DriverFn::some(irp::invalid_device_request);
                 IRP_MJ_MAXIMUM_FUNCTION + 1];
             (*drv).MajorFunction[usize::from(IRP_MJ_CREATE)] =
-                crate::ke::seh::DriverFn::some(acl_dev_ok);
+                crate::kcore::seh::DriverFn::some(acl_dev_ok);
             (*drv).MajorFunction[usize::from(IRP_MJ_CLEANUP)] =
-                crate::ke::seh::DriverFn::some(acl_dev_ok);
+                crate::kcore::seh::DriverFn::some(acl_dev_ok);
             (*drv).MajorFunction[usize::from(IRP_MJ_CLOSE)] =
-                crate::ke::seh::DriverFn::some(acl_dev_ok);
+                crate::kcore::seh::DriverFn::some(acl_dev_ok);
             let st_dev = device::IoCreateDevice(
                 drv,
                 0,
@@ -2849,7 +2859,7 @@ fn acl_enforcement_on_thread() -> Result<(), &'static str> {
                     };
                     impersonate_user();
                     let mut fh_r = nk_ntabi::ob::Handle::NULL;
-                    let st_dr = crate::svc::zw::ZwCreateFile(
+                    let st_dr = crate::syscall::zw::ZwCreateFile(
                         &raw mut fh_r,
                         FILE_READ_DATA,
                         &raw const dev_oa,
@@ -2866,7 +2876,7 @@ fn acl_enforcement_on_thread() -> Result<(), &'static str> {
                         ZwClose(fh_r);
                     }
                     let mut fh_w = nk_ntabi::ob::Handle::NULL;
-                    let st_dw = crate::svc::zw::ZwCreateFile(
+                    let st_dw = crate::syscall::zw::ZwCreateFile(
                         &raw mut fh_w,
                         FILE_WRITE_DATA,
                         &raw const dev_oa,
@@ -2885,7 +2895,7 @@ fn acl_enforcement_on_thread() -> Result<(), &'static str> {
                     revert_system();
 
                     let mut fh_sys = nk_ntabi::ob::Handle::NULL;
-                    let st_dsys = crate::svc::zw::ZwCreateFile(
+                    let st_dsys = crate::syscall::zw::ZwCreateFile(
                         &raw mut fh_sys,
                         FILE_WRITE_DATA,
                         &raw const dev_oa,
@@ -2926,13 +2936,13 @@ fn acl_enforcement_on_thread() -> Result<(), &'static str> {
         {
             const PROCESS_ALL_ACCESS: u32 = 0x001F_FFFF;
             const TOKEN_ALL_ACCESS: u32 = 0x000F_01FF;
-            let sys_proc = crate::ps::process::system();
+            let sys_proc = crate::process::process::system();
             let mut proc_h = nk_ntabi::ob::Handle::NULL;
             let mut tok_h = nk_ntabi::ob::Handle::NULL;
             impersonate_user();
             // SAFETY: `sys_proc` is live forever; `OBJ_FORCE_ACCESS_CHECK` forces `SeAccessCheck`.
             let st_proc = unsafe {
-                crate::ob::handle::ObOpenObjectByPointer(
+                crate::object::handle::ObOpenObjectByPointer(
                     sys_proc.cast(),
                     OBJ_KERNEL_HANDLE | OBJ_FORCE_ACCESS_CHECK,
                     core::ptr::null_mut(),
@@ -2946,10 +2956,11 @@ fn acl_enforcement_on_thread() -> Result<(), &'static str> {
                 ZwClose(proc_h);
             }
             // SAFETY: `sys_proc` is live; open its primary token directly with `OBJ_FORCE_ACCESS_CHECK`.
-            let sys_tok = unsafe { crate::ps::process::PsReferencePrimaryToken(sys_proc.cast()) };
+            let sys_tok =
+                unsafe { crate::process::process::PsReferencePrimaryToken(sys_proc.cast()) };
             // SAFETY: `sys_tok` is referenced above.
             let st_tok = unsafe {
-                crate::ob::handle::ObOpenObjectByPointer(
+                crate::object::handle::ObOpenObjectByPointer(
                     sys_tok.cast(),
                     OBJ_KERNEL_HANDLE | OBJ_FORCE_ACCESS_CHECK,
                     core::ptr::null_mut(),
@@ -3001,7 +3012,7 @@ fn acl_enforcement_on_thread() -> Result<(), &'static str> {
             let mut srv_port = nk_ntabi::ob::Handle::NULL;
             // SAFETY: valid kernel pointers.
             let st_srv = unsafe {
-                crate::svc::nt::NtAlpcCreatePort(
+                crate::syscall::nt::NtAlpcCreatePort(
                     &raw mut srv_port,
                     &raw const port_oa,
                     core::ptr::null(),
@@ -3023,7 +3034,7 @@ fn acl_enforcement_on_thread() -> Result<(), &'static str> {
             impersonate_user();
             // SAFETY: valid kernel pointers; `OBJ_FORCE_ACCESS_CHECK` forces `PORT_CONNECT` check.
             let st_conn = unsafe {
-                crate::svc::nt::NtAlpcConnectPort(
+                crate::syscall::nt::NtAlpcConnectPort(
                     &raw mut cli_port,
                     &raw const port_us,
                     &raw const conn_oa,
@@ -3070,7 +3081,7 @@ fn acl_enforcement_on_thread() -> Result<(), &'static str> {
             let mut dir_h = nk_ntabi::ob::Handle::NULL;
             // SAFETY: valid kernel pointers.
             let st_dir = unsafe {
-                crate::svc::nt::NtCreateDirectoryObject(
+                crate::syscall::nt::NtCreateDirectoryObject(
                     &raw mut dir_h,
                     0x000F_000F,
                     &raw const dir_oa,

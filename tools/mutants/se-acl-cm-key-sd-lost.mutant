@@ -2,6 +2,6 @@
 # on QUERY_SECURITY_DESCRIPTOR before ob::check_access runs, se.acl must fail.
 scenario: x86_64-se-acl
 fails: se.acl
-file: kernel/cm/mod.rs
+file: kernel/registry/mod.rs
 replace:                 if sd_slice.is_empty() {
 with:                 if true || sd_slice.is_empty() {

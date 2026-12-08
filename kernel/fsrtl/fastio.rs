@@ -20,9 +20,9 @@
 //! a driver passes. Either way the caller falls back to an IRP when told
 //! FALSE.
 
-use crate::cc;
+use crate::cache;
 use crate::io::fs::{IoGetTopLevelIrp, IoSetTopLevelIrp};
-use crate::ke::seh;
+use crate::kcore::seh;
 use core::ffi::c_void;
 use nk_ntabi::cc::*;
 use nk_ntabi::ex::ERESOURCE;
@@ -90,16 +90,16 @@ unsafe fn take(
     exclusive: bool,
     wait: bool,
 ) -> Option<(
-    crate::ex::resource::ResourceGuard,
-    crate::ke::mutex::CriticalRegionGuard,
+    crate::executive::resource::ResourceGuard,
+    crate::kcore::mutex::CriticalRegionGuard,
 )> {
-    let crit = crate::ke::mutex::CriticalRegionGuard::enter();
+    let crit = crate::kcore::mutex::CriticalRegionGuard::enter();
     // SAFETY: per the contract.
     let res = unsafe {
         if exclusive {
-            crate::ex::resource::ResourceGuard::acquire_exclusive(resource, wait)
+            crate::executive::resource::ResourceGuard::acquire_exclusive(resource, wait)
         } else {
-            crate::ex::resource::ResourceGuard::acquire_shared(resource, wait)
+            crate::executive::resource::ResourceGuard::acquire_shared(resource, wait)
         }
     }?;
     Some((res, crit))
@@ -196,7 +196,7 @@ pub(crate) unsafe extern "C" fn FsRtlCopyRead(
     // SAFETY: per the contract.
     unsafe {
         read_path(file, offset, length, wait != 0, iosb, |at, len| {
-            cc::copy::copy_read(file, at, len, wait != 0, buffer.cast())
+            cache::copy::copy_read(file, at, len, wait != 0, buffer.cast())
         })
     }
 }
@@ -258,7 +258,7 @@ pub(crate) unsafe extern "C" fn FsRtlMdlReadDev(
     // SAFETY: per the contract.
     unsafe {
         read_path(file, offset, length, true, iosb, |at, len| {
-            cc::mdl::mdl_read(file, at, len, chain).map(|()| true)
+            cache::mdl::mdl_read(file, at, len, chain).map(|()| true)
         })
     }
 }
@@ -274,7 +274,7 @@ pub(crate) unsafe extern "C" fn FsRtlMdlReadCompleteDev(
     _device: *mut nk_ntabi::io::DEVICE_OBJECT,
 ) -> u8 {
     // SAFETY: per the contract.
-    unsafe { cc::mdl::mdl_read_complete2(chain) };
+    unsafe { cache::mdl::mdl_read_complete2(chain) };
     1
 }
 
@@ -299,7 +299,7 @@ unsafe fn write_path(
     }
     // SAFETY: per the contract.
     unsafe {
-        if cc::throttle::CcCanIWrite(file, length, u8::from(wait), 0) == 0
+        if cache::throttle::CcCanIWrite(file, length, u8::from(wait), 0) == 0
             || (*file).Flags.load(core::sync::atomic::Ordering::Acquire) & FO_WRITE_THROUGH != 0
             || length >= WONT_FLUSH_LIMIT
         {
@@ -338,8 +338,9 @@ unsafe fn write_path(
             };
             let grows = end > size;
             let set = |field: *mut i64, value: i64| {
-                let _pg = (!paging.is_null())
-                    .then(|| crate::ex::resource::ResourceGuard::acquire_exclusive(paging, true));
+                let _pg = (!paging.is_null()).then(|| {
+                    crate::executive::resource::ResourceGuard::acquire_exclusive(paging, true)
+                });
                 field.write(value);
             };
             struct FileSizeGuard {
@@ -353,7 +354,7 @@ unsafe fn write_path(
                         // SAFETY: FCB header and paging resource remain live under `held`.
                         unsafe {
                             let _pg = (!self.paging.is_null()).then(|| {
-                                crate::ex::resource::ResourceGuard::acquire_exclusive(
+                                crate::executive::resource::ResourceGuard::acquire_exclusive(
                                     self.paging,
                                     true,
                                 )
@@ -376,7 +377,7 @@ unsafe fn write_path(
                     let r = as_fast_io(|| {
                         if start > valid {
                             let (from, to) = (valid, start);
-                            if !cc::size::zero_data(file, from as u64, to as u64, wait)? {
+                            if !cache::size::zero_data(file, from as u64, to as u64, wait)? {
                                 return Ok(false);
                             }
                         }
@@ -396,8 +397,8 @@ unsafe fn write_path(
             }
             crate::io::file::set_file_flags(file, FO_FILE_MODIFIED);
             if grows {
-                if let Some(scm) = cc::scm_of(file).as_ref() {
-                    let mut m = cc::MASTER.lock();
+                if let Some(scm) = cache::scm_of(file).as_ref() {
+                    let mut m = cache::MASTER.lock();
                     scm.file_size.set_release(&mut m, end);
                 }
                 crate::io::file::set_file_flags(file, FO_FILE_SIZE_CHANGED);
@@ -428,7 +429,7 @@ pub(crate) unsafe extern "C" fn FsRtlCopyWrite(
     // SAFETY: per the contract.
     unsafe {
         write_path(file, offset, length, wait != 0, iosb, |at, len| {
-            cc::copy::copy_write(file, at, len, wait != 0, buffer.cast_const().cast())
+            cache::copy::copy_write(file, at, len, wait != 0, buffer.cast_const().cast())
         })
     }
 }
@@ -450,7 +451,7 @@ pub(crate) unsafe extern "C" fn FsRtlPrepareMdlWriteDev(
     // SAFETY: per the contract.
     unsafe {
         write_path(file, offset, length, true, iosb, |at, len| {
-            cc::mdl::prepare_mdl_write(file, at, len, chain).map(|()| true)
+            cache::mdl::prepare_mdl_write(file, at, len, chain).map(|()| true)
         })
     }
 }
@@ -470,8 +471,8 @@ unsafe extern "C" fn nk_fsrtl_mdl_write_complete_dev(
 ) -> u8 {
     // SAFETY: per the contract.
     unsafe {
-        let r = cc::mdl::mdl_write_complete2(file, offset.read_unaligned() as u64, chain);
-        cc::or_raise(context, r);
+        let r = cache::mdl::mdl_write_complete2(file, offset.read_unaligned() as u64, chain);
+        cache::or_raise(context, r);
     }
     1
 }

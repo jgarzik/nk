@@ -2,6 +2,6 @@
 # place: every unloaded driver's providers stay for good.
 scenario: x86_64
 fails: etw.register
-file: lib/etw/provider.rs
+file: lib/tracing/provider.rs
 replace:                 .compare_exchange(word, 0, Ordering::AcqRel, Ordering::Relaxed)
 with:                 .compare_exchange(word, word, Ordering::AcqRel, Ordering::Relaxed)

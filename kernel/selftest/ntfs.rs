@@ -125,7 +125,7 @@ fn load_check() -> Result<(), &'static str> {
         return Err("ntfs.sys was not started");
     }
     let wide: Vec<u16> = "\\Ntfs".encode_utf16().collect();
-    if !crate::ob::lookup(None, &wide).is_ok_and(|(_, rest)| rest.is_empty()) {
+    if !crate::object::lookup(None, &wide).is_ok_and(|(_, rest)| rest.is_empty()) {
         return Err("\\Ntfs control device is missing");
     }
     Ok(())
@@ -277,7 +277,7 @@ fn lock_and_dismount_c() -> Result<(), &'static str> {
                 let retry_delay = LOCK_RETRY_DELAY_100NS;
                 // SAFETY: relative delay at PASSIVE_LEVEL with no dispatcher object.
                 unsafe {
-                    crate::ke::wait::KeDelayExecutionThread(0, 0, &raw const retry_delay);
+                    crate::kcore::wait::KeDelayExecutionThread(0, 0, &raw const retry_delay);
                 }
             }
         }
@@ -384,7 +384,7 @@ fn write_proof() -> Result<(), &'static str> {
     ea_in.extend_from_slice(&2u16.to_le_bytes()); // EaValueLength ("ok")
     ea_in.extend_from_slice(b"NKTAG\0ok");
     // SAFETY: kernel-mode selftest exercising EA set/query on an NTFS handle.
-    let krq = unsafe { crate::svc::capture::Requestor::kernel() };
+    let krq = unsafe { crate::syscall::capture::Requestor::kernel() };
     let ea_set = file::set_ea_captured(wh, &ea_in, &krq).map_err(|_| "set_ea on NTFS failed")?;
     if ea_set.status != STATUS_SUCCESS {
         kprintln!("ntfs: set_ea status {:#x}", ea_set.status);
@@ -394,7 +394,7 @@ fn write_proof() -> Result<(), &'static str> {
     let mut ea_out = vec![0u8; 128];
     let ea_get = file::query_ea_as(
         wh,
-        crate::svc::capture::UserOutBuf::from_mut_slice(&mut ea_out, &krq),
+        crate::syscall::capture::UserOutBuf::from_mut_slice(&mut ea_out, &krq),
         true,
         None,
         None,
@@ -542,10 +542,10 @@ fn recovery_proof() -> Result<(), &'static str> {
         let ctx = unsafe { &mut *param.cast::<CloseCtx>() };
         let delay: i64 = -(40 * 10_000);
         // SAFETY: passive-level relative delay with no dispatcher object.
-        unsafe { crate::ke::wait::KeDelayExecutionThread(0, 0, &raw const delay) };
+        unsafe { crate::kcore::wait::KeDelayExecutionThread(0, 0, &raw const delay) };
         file::close(ctx.handle);
         // SAFETY: `done` is an initialized notification event owned by caller.
-        unsafe { crate::ke::wait::set_event_raw(&raw mut ctx.done, 0) };
+        unsafe { crate::kcore::wait::set_event_raw(&raw mut ctx.done, 0) };
     }
     let mut ctx = CloseCtx {
         // SAFETY: `WORK_QUEUE_ITEM` is an all-zero-valid C struct initialized below.
@@ -556,36 +556,39 @@ fn recovery_proof() -> Result<(), &'static str> {
     };
     // SAFETY: `ctx.done` is valid stack storage until waited on below.
     unsafe {
-        crate::ke::wait::init_event_raw(
+        crate::kcore::wait::init_event_raw(
             &raw mut ctx.done,
-            crate::ke::EventKind::Notification,
+            crate::kcore::EventKind::Notification,
             false,
         )
     };
-    ctx.item.WorkerRoutine = crate::ke::seh::DriverFn::some(close_later);
+    ctx.item.WorkerRoutine = crate::kcore::seh::DriverFn::some(close_later);
     ctx.item.Parameter = (&raw mut ctx).cast();
     // SAFETY: `ctx` remains pinned on stack until `ctx.done` is signaled.
     unsafe {
-        crate::ex::work::ExQueueWorkItem(&raw mut ctx.item, nk_ntabi::ex::DELAYED_WORK_QUEUE);
+        crate::executive::work::ExQueueWorkItem(
+            &raw mut ctx.item,
+            nk_ntabi::ex::DELAYED_WORK_QUEUE,
+        );
     }
     let dismount_res = lock_and_dismount_c();
     // SAFETY: always wait for the worker before `ctx` leaves scope.
-    unsafe { crate::ke::wait::wait(Some((&raw mut ctx.done).cast()), None) };
+    unsafe { crate::kcore::wait::wait(Some((&raw mut ctx.done).cast()), None) };
     dismount_res?;
     Ok(())
 }
 
 fn pagefile_proof() -> Result<(), &'static str> {
-    use crate::mm;
-    use crate::ps::process;
-    use crate::svc::zw;
+    use crate::memory;
+    use crate::process::process;
+    use crate::syscall::zw;
     use core::ffi::c_void;
-    use nk_mm::protect::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE};
+    use nk_memory::protect::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE};
     use nk_ntabi::io::UNICODE_STRING;
 
     const PF_SIZE: i64 = 16 * 1024 * 1024;
     const TEST_PAGES: usize = 512; // 2 MiB
-    const TEST_BYTES: usize = TEST_PAGES * mm::PAGE_SIZE;
+    const TEST_BYTES: usize = TEST_PAGES * memory::PAGE_SIZE;
 
     let mut path_u16: Vec<u16> = "\\??\\C:\\pagefile.sys".encode_utf16().collect();
     let ustr = UNICODE_STRING {
@@ -602,7 +605,7 @@ fn pagefile_proof() -> Result<(), &'static str> {
         kprintln!("ntfs.pagefile: ZwCreatePagingFile failed: {st:#x}");
         return Err("ZwCreatePagingFile(\\??\\C:\\pagefile.sys) failed on NTFS");
     }
-    if !mm::pagefile::has_pagefile() || !mm::pagefile::verify_fsrtl_recognized() {
+    if !memory::pagefile::has_pagefile() || !memory::pagefile::verify_fsrtl_recognized() {
         return Err("NTFS paging file not recognized by pagefile manager / FsRtl");
     }
 
@@ -631,12 +634,12 @@ fn pagefile_proof() -> Result<(), &'static str> {
         if st != STATUS_SUCCESS || base.is_null() || size < TEST_BYTES {
             return Err("ZwAllocateVirtualMemory failed");
         }
-        let mut page_buf = vec![0u64; mm::PAGE_SIZE / 8];
+        let mut page_buf = vec![0u64; memory::PAGE_SIZE / 8];
         for p in 0..TEST_PAGES {
             for (w, slot) in page_buf.iter_mut().enumerate() {
                 *slot = ((p as u64) << 32) ^ (w as u64) ^ 0x55AA_4E54_4653_0000;
             }
-            let dst = base.wrapping_byte_add(p * mm::PAGE_SIZE);
+            let dst = base.wrapping_byte_add(p * memory::PAGE_SIZE);
             let mut written = 0usize;
             // SAFETY: valid kernel buffer and user VA.
             let st_w = unsafe {
@@ -644,27 +647,27 @@ fn pagefile_proof() -> Result<(), &'static str> {
                     nk_ntabi::ob::Handle::from_raw(cur),
                     dst,
                     page_buf.as_ptr().cast(),
-                    mm::PAGE_SIZE,
+                    memory::PAGE_SIZE,
                     &raw mut written,
                 )
             };
-            if st_w != STATUS_SUCCESS || written != mm::PAGE_SIZE {
+            if st_w != STATUS_SUCCESS || written != memory::PAGE_SIZE {
                 return Err("ZwWriteVirtualMemory fill failed");
             }
         }
         let space = proc_ref
             .space()
             .ok_or("user process has no address space")?;
-        let free_before = mm::free_frame_count();
-        let swapped = mm::trim::swap_out_space(space, TEST_PAGES, true);
-        let free_after = mm::free_frame_count();
+        let free_before = memory::free_frame_count();
+        let swapped = memory::trim::swap_out_space(space, TEST_PAGES, true);
+        let free_after = memory::free_frame_count();
         if swapped != TEST_PAGES || free_after < free_before + (TEST_PAGES as u64 / 2) {
             return Err("swap_out_space did not swap and reclaim frames on NTFS pagefile");
         }
 
-        let mut read_buf = vec![0u64; mm::PAGE_SIZE / 8];
+        let mut read_buf = vec![0u64; memory::PAGE_SIZE / 8];
         for p in 0..TEST_PAGES {
-            let src = base.wrapping_byte_add(p * mm::PAGE_SIZE);
+            let src = base.wrapping_byte_add(p * memory::PAGE_SIZE);
             let mut nread = 0usize;
             // SAFETY: valid kernel buffer and user VA.
             let st_r = unsafe {
@@ -672,11 +675,11 @@ fn pagefile_proof() -> Result<(), &'static str> {
                     nk_ntabi::ob::Handle::from_raw(cur),
                     src,
                     read_buf.as_mut_ptr().cast(),
-                    mm::PAGE_SIZE,
+                    memory::PAGE_SIZE,
                     &raw mut nread,
                 )
             };
-            if st_r != STATUS_SUCCESS || nread != mm::PAGE_SIZE {
+            if st_r != STATUS_SUCCESS || nread != memory::PAGE_SIZE {
                 return Err("ZwReadVirtualMemory swap-in failed on NTFS pagefile");
             }
             for (w, &got) in read_buf.iter().enumerate() {
@@ -703,14 +706,14 @@ fn pagefile_proof() -> Result<(), &'static str> {
     unsafe { process::KeUnstackDetachProcess(apc_state.as_mut_ptr()) };
     drop(proc_ref);
     res?;
-    crate::mm::pagefile::close_idle_pagefiles();
+    crate::memory::pagefile::close_idle_pagefiles();
     lock_and_dismount_c()?;
     Ok(())
 }
 
 fn run_read(r: &mut Report, _: &BootInfo) {
     crate::test::keeps_what_it_started();
-    if crate::ldr::boot_file("ntfs.sys").is_none() {
+    if crate::loader::boot_file("ntfs.sys").is_none() {
         r.skip_rest(format_args!("module ntfs.sys not provided"));
         return;
     }
@@ -729,7 +732,7 @@ fn run_read(r: &mut Report, _: &BootInfo) {
 
 fn run_write(r: &mut Report, _: &BootInfo) {
     crate::test::keeps_what_it_started();
-    if crate::ldr::boot_file("ntfs.sys").is_none() {
+    if crate::loader::boot_file("ntfs.sys").is_none() {
         r.skip_rest(format_args!("module ntfs.sys not provided"));
         return;
     }
@@ -746,7 +749,7 @@ fn run_write(r: &mut Report, _: &BootInfo) {
 
 fn run_recovery(r: &mut Report, _: &BootInfo) {
     crate::test::keeps_what_it_started();
-    if crate::ldr::boot_file("ntfs.sys").is_none() {
+    if crate::loader::boot_file("ntfs.sys").is_none() {
         r.skip_rest(format_args!("module ntfs.sys not provided"));
         return;
     }
@@ -763,7 +766,7 @@ fn run_recovery(r: &mut Report, _: &BootInfo) {
 
 fn run_pagefile(r: &mut Report, _: &BootInfo) {
     crate::test::keeps_what_it_started();
-    if crate::ldr::boot_file("ntfs.sys").is_none() {
+    if crate::loader::boot_file("ntfs.sys").is_none() {
         r.skip_rest(format_args!("module ntfs.sys not provided"));
         return;
     }
@@ -893,7 +896,7 @@ fn crash_replay_proof() -> Result<(), &'static str> {
 
 fn run_crash_seed(r: &mut Report, _: &BootInfo) {
     crate::test::keeps_what_it_started();
-    if crate::ldr::boot_file("ntfs.sys").is_none() {
+    if crate::loader::boot_file("ntfs.sys").is_none() {
         r.skip_rest(format_args!("module ntfs.sys not provided"));
         return;
     }
@@ -910,7 +913,7 @@ fn run_crash_seed(r: &mut Report, _: &BootInfo) {
 
 fn run_crash_replay(r: &mut Report, _: &BootInfo) {
     crate::test::keeps_what_it_started();
-    if crate::ldr::boot_file("ntfs.sys").is_none() {
+    if crate::loader::boot_file("ntfs.sys").is_none() {
         r.skip_rest(format_args!("module ntfs.sys not provided"));
         return;
     }

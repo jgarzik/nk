@@ -3,7 +3,7 @@
 # stack slot instead of stopping.
 scenario: x86_64-neg-seh-no-entry
 fails: scenario
-file: kernel/ke/seh.rs
+file: kernel/kcore/seh.rs
 occurrence: 2
 replace:         if !interrupted {
 with:         if false {

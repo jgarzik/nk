@@ -10,7 +10,7 @@
 use super::stack;
 use crate::io::file::{self, Pending};
 use crate::io::{device, irp, startio};
-use crate::ke::{dpc, irql, kspin};
+use crate::kcore::{dpc, irql, kspin};
 use crate::test::{Group, Report, Slot};
 use alloc::vec::Vec;
 use core::ffi::c_void;
@@ -404,7 +404,11 @@ fn cancel_test() -> Result<u32, &'static str> {
     // SAFETY: the event, the status block and the buffer outlive the
     // request, which is waited for here.
     let early = unsafe {
-        crate::ke::wait::init_event_raw(&raw mut event, crate::ke::EventKind::Notification, false);
+        crate::kcore::wait::init_event_raw(
+            &raw mut event,
+            crate::kcore::EventKind::Notification,
+            false,
+        );
         let request = crate::io::build::IoBuildDeviceIoControlRequest(
             code(HELD),
             driver.device,
@@ -421,7 +425,7 @@ fn cancel_test() -> Result<u32, &'static str> {
         }
         (*request).Cancel.store(1, Ordering::Release);
         let returned = irp::IofCallDriver(driver.device, request);
-        crate::ke::wait::wait(Some((&raw mut event).cast()), None);
+        crate::kcore::wait::wait(Some((&raw mut event).cast()), None);
         (returned, (&raw const block).read_volatile().Status)
     };
     if early != (STATUS_PENDING, STATUS_CANCELLED) || CANCELLED.load(Ordering::Acquire) != 2 {

@@ -5,7 +5,7 @@
 //! direct map and the kernel image.
 
 use nk_bootinfo::{BootInfo, Serial};
-use nk_mm::pt;
+use nk_memory::pt;
 
 pub(crate) const NAME: &str = "x86_64";
 pub(crate) const MACHINE: u16 = nk_pe::MACHINE_AMD64;

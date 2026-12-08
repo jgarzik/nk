@@ -5,6 +5,6 @@ scenario: x86_64
 # runs, so a contended registry race (cm.delete.closed-in-call) deadlocks
 # the boot on timeout before ex.pushlock.hand-over can report FAIL.
 fails: scenario
-file: kernel/ex/pushlock.rs
+file: kernel/executive/pushlock.rs
 replace:     if then == Release::Wake {
 with:     if then == Release::Wake && lock.is_null() {

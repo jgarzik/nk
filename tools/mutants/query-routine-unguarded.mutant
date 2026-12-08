@@ -4,6 +4,6 @@
 # never given back.
 scenario: x86_64
 fails: cm.table.raise
-file: kernel/cm/table.rs
-replace:     crate::ke::seh::drop_on_unwind(run, call_work)
+file: kernel/registry/table.rs
+replace:     crate::kcore::seh::drop_on_unwind(run, call_work)
 with:     call_work(&run)

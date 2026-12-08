@@ -46,9 +46,9 @@ pub(crate) fn init() -> Result<(), &'static str> {
 /// `STATUS_NOT_IMPLEMENTED` because PnP control classes are not yet implemented
 /// (never faking `STATUS_SUCCESS`).
 pub(crate) fn plug_play_control(
-    rq: &crate::svc::capture::Requestor<'_>,
+    rq: &crate::syscall::capture::Requestor<'_>,
     pnp_control_class: u32,
-    pnp_control_data: crate::svc::capture::UserInOutBuf<'_>,
+    pnp_control_data: crate::syscall::capture::UserInOutBuf<'_>,
     pnp_control_data_length: u32,
 ) -> nk_ntabi::status::NtResult {
     const MAX_PLUGPLAY_CONTROL_CLASS: u32 = 0x1C;
@@ -63,7 +63,7 @@ pub(crate) fn plug_play_control(
         ));
     }
     if !pnp_control_data.is_null() && pnp_control_data_length > 0 && rq.is_user() {
-        if crate::mm::user::UserRange::new(
+        if crate::memory::user::UserRange::new(
             pnp_control_data.addr(),
             pnp_control_data_length as usize,
         )

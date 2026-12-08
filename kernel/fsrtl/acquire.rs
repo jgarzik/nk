@@ -18,9 +18,9 @@
 //! mounted file, else the file's device); NK attaches no filter to a
 //! file system, so no other device's callbacks lie between.
 
-use crate::ke::mutex::{enter_critical_region, leave_critical_region};
-use crate::ke::seh::{self, Guard};
-use crate::mm::flush::FlushAcquire;
+use crate::kcore::mutex::{enter_critical_region, leave_critical_region};
+use crate::kcore::seh::{self, Guard};
+use crate::memory::flush::FlushAcquire;
 use core::ffi::c_void;
 use nk_ntabi::fsrtl::*;
 use nk_ntabi::io::{DEVICE_OBJECT, FAST_IO_DISPATCH, FILE_OBJECT};
@@ -189,7 +189,7 @@ unsafe fn run(file: *mut FILE_OBJECT, op: &Operation, parameters: [u64; 5]) -> N
 /// # Safety
 /// `header` is null or a file's FCB header.
 unsafe fn take_for_flush(header: *mut FSRTL_COMMON_FCB_HEADER) {
-    use crate::ex::resource::*;
+    use crate::executive::resource::*;
     if header.is_null() {
         return;
     }
@@ -215,7 +215,7 @@ unsafe fn take_for_flush(header: *mut FSRTL_COMMON_FCB_HEADER) {
 /// # Safety
 /// The thread took them as [`take_for_flush`] does.
 unsafe fn give_for_flush(header: *mut FSRTL_COMMON_FCB_HEADER) {
-    use crate::ex::resource::ExReleaseResourceLite;
+    use crate::executive::resource::ExReleaseResourceLite;
     if header.is_null() {
         return;
     }
@@ -244,7 +244,7 @@ unsafe fn take_exclusive(header: *mut FSRTL_COMMON_FCB_HEADER) {
     unsafe {
         let resource = (&raw const (*header).Resource).read();
         if !resource.is_null() {
-            crate::ex::resource::ExAcquireResourceExclusiveLite(resource, 1);
+            crate::executive::resource::ExAcquireResourceExclusiveLite(resource, 1);
         }
     }
 }
@@ -261,7 +261,7 @@ unsafe fn give_exclusive(header: *mut FSRTL_COMMON_FCB_HEADER) {
     unsafe {
         let resource = (&raw const (*header).Resource).read();
         if !resource.is_null() {
-            crate::ex::resource::ExReleaseResourceLite(resource);
+            crate::executive::resource::ExReleaseResourceLite(resource);
         }
     }
 }
@@ -379,7 +379,7 @@ pub(crate) unsafe fn acquire_for_mod_write(
     file: *mut FILE_OBJECT,
     ending_offset: i64,
 ) -> Result<*mut nk_ntabi::ex::ERESOURCE, NTSTATUS> {
-    use crate::ex::resource::ExAcquireResourceSharedLite;
+    use crate::executive::resource::ExAcquireResourceSharedLite;
     // SAFETY: `file` is a live open file object at <= APC_LEVEL.
     unsafe {
         enter_critical_region();
@@ -500,7 +500,7 @@ pub(crate) unsafe fn release_for_mod_write(
     file: *mut FILE_OBJECT,
     resource: *mut nk_ntabi::ex::ERESOURCE,
 ) {
-    use crate::ex::resource::ExReleaseResourceLite;
+    use crate::executive::resource::ExReleaseResourceLite;
     // SAFETY: `file` is live and matches the preceding `acquire_for_mod_write`.
     unsafe {
         let base = target_device(file);

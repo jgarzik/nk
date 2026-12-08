@@ -12,12 +12,12 @@
 
 use super::{apic, cpu, trap};
 use crate::hal::platform;
-use crate::ke::{Rank, SpinLock, smp, time};
-use crate::mm;
+use crate::kcore::{Rank, SpinLock, smp, time};
+use crate::memory;
 use core::arch::global_asm;
 use core::sync::atomic::{AtomicU64, Ordering};
 use nk_bootinfo::{BootInfo, EFI_BOOT_CODE, EFI_BOOT_DATA, EFI_CONVENTIONAL};
-use nk_mm::pt::Prot;
+use nk_memory::pt::Prot;
 
 /// Preferred physical address for the start-up trampoline; if unavailable in
 /// the UEFI memory map, `find_trampoline_page` selects any free page below 1 MiB.
@@ -151,7 +151,7 @@ fn find_trampoline_page(info: &BootInfo) -> Option<u64> {
     // direct map covers.
     let map = unsafe {
         crate::foreign::ForeignSlice::from_raw(
-            mm::phys_to_virt(info.mmap_phys),
+            memory::phys_to_virt(info.mmap_phys),
             info.mmap_len as usize,
         )
     }?;
@@ -183,7 +183,7 @@ unsafe fn patch_u32(trampoline: u64, field: *const u8, value: u32) {
     // SAFETY: per caller contract.
     unsafe {
         let offset = field.offset_from(&raw const nk_ap_trampoline) as usize;
-        mm::phys_to_virt(trampoline + offset as u64)
+        memory::phys_to_virt(trampoline + offset as u64)
             .cast::<u32>()
             .write_unaligned(value);
     }
@@ -200,7 +200,7 @@ pub(crate) fn prepare(info: &BootInfo) -> Result<(), &'static str> {
     }
     // The trampoline turns paging on while running at its physical
     // address, so that address must be mapped to itself.
-    mm::map::map(trampoline, trampoline, 1, Prot::RWX)
+    memory::map::map(trampoline, trampoline, 1, Prot::RWX)
         .map_err(|_| "cannot map the start-up trampoline")?;
     *TRAMPOLINE_PA.lock() = Some(trampoline);
     // SAFETY: the page is free low memory in the direct map, and the
@@ -209,7 +209,7 @@ pub(crate) fn prepare(info: &BootInfo) -> Result<(), &'static str> {
         let start = &raw const nk_ap_trampoline;
         let len = (&raw const nk_ap_trampoline_end).offset_from(start) as usize;
         assert!(len <= 4096);
-        core::ptr::copy_nonoverlapping(start, mm::phys_to_virt(trampoline), len);
+        core::ptr::copy_nonoverlapping(start, memory::phys_to_virt(trampoline), len);
         let base32 = trampoline as u32;
         let off = |sym: *const u8| sym.offset_from(start) as u32;
         patch_u32(trampoline, &raw const nk_ap_base32, base32);
@@ -237,7 +237,7 @@ pub(crate) fn finish() {
     let trampoline = TRAMPOLINE_PA.lock().take();
     if let Some(trampoline) = trampoline {
         // SAFETY: every processor has left the trampoline for good.
-        unsafe { mm::map::unmap(trampoline, 1) };
+        unsafe { memory::map::unmap(trampoline, 1) };
     }
 }
 
@@ -250,7 +250,7 @@ unsafe fn patch(trampoline: u64, field: *const u8, value: u64) {
     // page, at the same offset there.
     unsafe {
         let offset = field.offset_from(&raw const nk_ap_trampoline) as usize;
-        mm::phys_to_virt(trampoline + offset as u64)
+        memory::phys_to_virt(trampoline + offset as u64)
             .cast::<u64>()
             .write_unaligned(value);
     }

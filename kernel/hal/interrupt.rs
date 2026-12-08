@@ -22,7 +22,7 @@
 //! different interrupts go to different processors.
 
 use crate::arch::{self, InterruptVectors};
-use crate::ke::{self, Rank, SpinLock};
+use crate::kcore::{self, Rank, SpinLock};
 pub(crate) use nk_hal::interrupt::{Line, Polarity, Trigger};
 use nk_ntabi::interrupt::{INTERRUPT_CONNECTION_CONTROLLER_INPUT, INTERRUPT_VECTOR_DATA};
 use nk_ntabi::status::{
@@ -140,7 +140,7 @@ fn spread(vector: u32) -> u32 {
 /// - `STATUS_NOT_SUPPORTED`: messages, where NK cannot deliver them.
 /// - `STATUS_INSUFFICIENT_RESOURCES`: no vector is free.
 pub(crate) fn translate(raw: Raw, affinity: u64) -> Result<Translated, NTSTATUS> {
-    let allowed = affinity & ke::smp::online();
+    let allowed = affinity & kcore::smp::online();
     let mut state = STATE.lock();
     let translated = |vector: u32, info: Info| Translated {
         level: info.level,
@@ -355,7 +355,7 @@ pub(crate) fn assign_line(
     level: u8,
     affinity: u64,
 ) -> Result<(), NTSTATUS> {
-    let allowed = affinity & ke::smp::online();
+    let allowed = affinity & kcore::smp::online();
     let Some(processor) = nk_hal::interrupt::target(allowed, spread(vector)) else {
         return Err(STATUS_INVALID_PARAMETER);
     };
@@ -452,7 +452,7 @@ pub(crate) unsafe extern "C" fn HalAddInterruptRemapping(
             entry.read_unaligned()
         };
         if data.Type != INTERRUPT_CONNECTION_CONTROLLER_INPUT {
-            crate::kd::bugcheck(format_args!(
+            crate::debug::bugcheck(format_args!(
                 "HalAddInterruptRemapping: NK does not implement the arbiter's placing of an \
                  interrupt of type {} (vector {:#x})",
                 data.Type, data.Vector

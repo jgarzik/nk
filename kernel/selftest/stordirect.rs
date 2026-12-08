@@ -12,7 +12,7 @@
 
 use super::ahcibus::{self, Bus};
 use super::{diskio, storage};
-use crate::ldr;
+use crate::loader;
 use crate::pnp::node::{self, Node, State};
 use crate::pnp::{self, registry};
 use crate::test::{Group, Report};
@@ -93,8 +93,8 @@ fn at_rest() -> super::Resources {
     let mut held = super::resources();
     for _ in 0..200 {
         for _ in 0..20 {
-            crate::ke::thread::yield_now();
-            crate::ke::time::stall(1_000);
+            crate::kcore::thread::yield_now();
+            crate::kcore::time::stall(1_000);
         }
         let now = super::resources();
         if now == held {
@@ -225,7 +225,7 @@ fn controller(bus: &Bus) -> Result<String, &'static str> {
         .find(|partial| partial.kind == TYPE_INTERRUPT)
         .and_then(|partial| partial.as_interrupt())
         .ok_or("the controller's interrupt is untranslated")?;
-    let (connected, calls) = crate::ke::kinterrupt::served(vector);
+    let (connected, calls) = crate::kcore::kinterrupt::served(vector);
     if connected != 1 {
         return Err("storahci's is not the one service routine connected to the vector");
     }
@@ -296,10 +296,10 @@ fn disk(bus: &Bus) -> Result<String, &'static str> {
     // unit, as the reference machine's registry has it.
     let port = "Machine\\Hardware\\DeviceMap\\Scsi\\Scsi Port 0";
     let unit = format!("{port}\\Scsi Bus 0\\Target Id 0\\Logical Unit Id 0");
-    let inquiry = crate::cm::read(&unit, "InquiryData").map(|(_, data)| data);
+    let inquiry = crate::registry::read(&unit, "InquiryData").map(|(_, data)| data);
     if registry::string(port, "Driver").as_deref() != Some("storahci")
         || registry::dword(port, "Dma64BitAddresses") != Some(1)
-        || !crate::cm::exists(&format!("{port}\\Scsi Bus 0\\Initiator Id 255"))
+        || !crate::registry::exists(&format!("{port}\\Scsi Bus 0\\Initiator Id 255"))
         || registry::string(&unit, "Identifier").as_deref() != Some("QEMU    HARDDISK")
         || registry::string(&unit, "DeviceType").as_deref() != Some("DiskPeripheral")
         || inquiry.as_deref() != Ok(&INQUIRY[..])
@@ -319,7 +319,7 @@ fn run(r: &mut Report, _: &BootInfo) {
         r.skip_rest(format_args!("no AHCI controller on this machine"));
         return;
     };
-    if let Some(absent) = IMAGES.iter().find(|file| ldr::boot_file(file).is_none()) {
+    if let Some(absent) = IMAGES.iter().find(|file| loader::boot_file(file).is_none()) {
         r.skip_rest(format_args!("module {absent} not provided"));
         return;
     }
@@ -383,9 +383,9 @@ fn run(r: &mut Report, _: &BootInfo) {
         Err(why) => r.fail("stor.direct.disk", format_args!("{why}")),
     }
     if storage::exists(storage::DISK) {
-        let began = crate::ke::time::interrupt_time();
+        let began = crate::kcore::time::interrupt_time();
         let proof = diskio::disk_io(storage::DISK, diskio::Beyond::Skip);
-        let took = (crate::ke::time::interrupt_time() - began) / 10_000;
+        let took = (crate::kcore::time::interrupt_time() - began) / 10_000;
         match proof {
             // The disk's own answers are the reference machine's.
             Ok(counts) if counts.bus_type != BUS_TYPE_SATA || counts.adapter != Some(ADAPTER) => {

@@ -2,6 +2,6 @@
 # own, so an interrupt of the same priority could preempt it.
 scenario: aarch64
 fails: ke.interrupts
-file: kernel/ke/interrupt.rs
+file: kernel/kcore/interrupt.rs
 occurrence: 1
 remove:         arch::set_irql(level);

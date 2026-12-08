@@ -169,7 +169,7 @@ unwind-check-arm: build-arm build-os-arm
 
 # Analysis-only build compiling `nkkernel` with `-C panic=unwind` into an
 # isolated target directory (never booted or shipped) to audit direct
-# `ke::seh::call` callers for live Rust destructors via LLVM FuncInfo tables.
+# `kcore::seh::call` callers for live Rust destructors via LLVM FuncInfo tables.
 unwind-audit:
 	RUSTC_WRAPPER=$(CURDIR)/tools/unwind_rustc_wrapper.sh $(CARGO) build --release --target $(X86) -p nkkrnl --no-default-features --features unwind_audit --target-dir target/unwind-audit
 	@tools/unwind_audit.py target/unwind-audit/$(X86)/release/nkkrnl.efi target/unwind-audit/$(X86)/release/nkkrnl.map

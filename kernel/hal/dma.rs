@@ -31,14 +31,14 @@
 
 #![allow(non_snake_case)]
 
-use crate::ke::{Rank, SpinLock, irql, seh};
-use crate::mm::{self, PAGE_SIZE, contig, pool};
+use crate::kcore::{Rank, SpinLock, irql, seh};
+use crate::memory::{self, PAGE_SIZE, contig, pool};
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicU64, Ordering};
 use nk_hal::dma::{
     self, AllocFailDisposition, ChannelLease, ChannelQueue, Description, Limits, Runs,
 };
-use nk_mm::frames::Within;
+use nk_memory::frames::Within;
 use nk_ntabi::dma::*;
 use nk_ntabi::io::{DEVICE_OBJECT, MDL, MDL_PARTIAL};
 use nk_ntabi::status::{
@@ -101,7 +101,7 @@ impl Drop for ContigBuffer {
 /// declaration order, so `mapping` unmaps and frees the VA alias BEFORE
 /// `_backing` frees the physical contiguous buffer.
 struct UncachedCommon {
-    mapping: mm::map::KernelMapping,
+    mapping: memory::map::KernelMapping,
     _backing: ContigBuffer,
 }
 
@@ -145,7 +145,7 @@ unsafe fn own<'a>(adapter: *mut DMA_ADAPTER) -> &'a Own {
             .cast::<Own>()
     };
     if own.magic != ADAPTER_MAGIC {
-        crate::kd::bugcheck(format_args!("{adapter:p} is not a DMA adapter"));
+        crate::debug::bugcheck(format_args!("{adapter:p} is not a DMA adapter"));
     }
     own
 }
@@ -165,7 +165,7 @@ fn reach(limits: &Limits) -> Within {
 /// Whether some memory is beyond a device of these limits, so that its
 /// transfers may need bounce pages.
 fn may_bounce(limits: &Limits) -> bool {
-    mm::direct_map_bytes() - 1 > limits.highest()
+    memory::direct_map_bytes() - 1 > limits.highest()
 }
 
 /// Make an adapter for the device a description describes, and say how
@@ -265,7 +265,7 @@ unsafe extern "C" fn PutDmaAdapter(adapter: *mut DMA_ADAPTER) {
         (*block.cast::<Own>()).magic = 0;
         core::ptr::drop_in_place(block.cast::<Block>());
         if pool::free(block.cast()).is_err() {
-            crate::kd::bugcheck(format_args!(
+            crate::debug::bugcheck(format_args!(
                 "PutDmaAdapter: {adapter:p} is not a DMA adapter"
             ));
         }
@@ -293,18 +293,18 @@ unsafe fn common_buffer(
     if buffer.is_null() {
         return core::ptr::null_mut();
     }
-    let pa = mm::direct_to_phys(buffer);
+    let pa = memory::direct_to_phys(buffer);
     if crate::arch::DMA_NEEDS_UNCACHED_COMMON && !cache_enabled {
         let pages = (length as usize).div_ceil(PAGE_SIZE).max(1);
         dma_cache_sync(pa, (pages * PAGE_SIZE) as u32, false);
-        let prot = nk_mm::pt::Prot {
+        let prot = nk_memory::pt::Prot {
             write: true,
             exec: false,
             user: false,
             // On aarch64, `Cache::WriteCombine` maps to MAIR Normal Non-Cacheable (0x44).
-            cache: nk_mm::pt::Cache::WriteCombine,
+            cache: nk_memory::pt::Cache::WriteCombine,
         };
-        if let Some(mapping) = mm::map::KernelMapping::map_contiguous(pa, pages, prot) {
+        if let Some(mapping) = memory::map::KernelMapping::map_contiguous(pa, pages, prot) {
             let va = mapping.va();
             let alias = UncachedCommon {
                 mapping,
@@ -643,7 +643,7 @@ unsafe fn pages_of_offset(mdl: *mut MDL, offset: u64, length: u32) -> Option<u32
 /// # Safety
 /// Both are RAM NK may touch: a locked buffer's page, a bounce frame.
 unsafe fn copy(pa: u64, bounce: u64, length: u32, to_bounce: bool) {
-    let (memory, page) = (mm::phys_to_virt(pa), mm::phys_to_virt(bounce));
+    let (memory, page) = (memory::phys_to_virt(pa), memory::phys_to_virt(bounce));
     // SAFETY: per the contract; the two never overlap.
     unsafe {
         if to_bounce {
@@ -715,7 +715,7 @@ unsafe fn unbounce(record: *mut Record, count: u32, copy_back: bool) {
             if copy_back {
                 copy(b.memory, b.bounce, b.length, false);
             }
-            mm::free_frames(b.bounce & !(PAGE - 1), 1);
+            memory::free_frames(b.bounce & !(PAGE - 1), 1);
         }
     }
 }
@@ -806,7 +806,7 @@ unsafe fn build_offset(
                 runs.add(pa, len, false).map(&mut emit);
                 return true;
             }
-            let Some(page) = mm::alloc_frames_within(1, &within) else {
+            let Some(page) = memory::alloc_frames_within(1, &within) else {
                 return false;
             };
             let bounce = page + pa % PAGE;
@@ -1029,7 +1029,7 @@ unsafe fn record_of(list: *mut SCATTER_GATHER_LIST) -> *mut Record {
     let record = unsafe { (&raw const (*list).Reserved).read() } as *mut Record;
     // SAFETY: a record NK wrote, in NK's or the driver's buffer.
     if record.is_null() || unsafe { (&raw const (*record).magic).read() } != RECORD_MAGIC {
-        crate::kd::bugcheck(format_args!(
+        crate::debug::bugcheck(format_args!(
             "{list:p} is not a scatter/gather list of NK's"
         ));
     }
@@ -1065,7 +1065,7 @@ unsafe extern "C" fn PutScatterGatherList(
         unbounce(record, bounces, write_to_device == 0);
         (*record).magic = 0;
         if !allocated.is_null() && pool::free(allocated).is_err() {
-            crate::kd::bugcheck(format_args!(
+            crate::debug::bugcheck(format_args!(
                 "PutScatterGatherList: {list:p} was freed already"
             ));
         }
@@ -1130,7 +1130,7 @@ unsafe extern "C" fn BuildMdlFromScatterGatherList(
             let first_pa = elements.read().Address as u64;
             (
                 (first_pa & (PAGE - 1)) as u32,
-                mm::phys_to_virt(first_pa & !(PAGE - 1)).cast::<c_void>(),
+                memory::phys_to_virt(first_pa & !(PAGE - 1)).cast::<c_void>(),
             )
         } else {
             (0, core::ptr::null_mut())
@@ -1176,7 +1176,7 @@ unsafe extern "C" fn BuildMdlFromScatterGatherList(
 /// transfer-relative `MapTransfer`/`FlushAdapterBuffers` on offset or chained
 /// MDLs).
 struct RegSlot {
-    bounce: mm::OwnedFrame,
+    bounce: memory::OwnedFrame,
     mapped_pa: u64,
 }
 
@@ -1222,7 +1222,7 @@ impl MapRegisters {
         if bounce {
             let within = reach(limits);
             for _ in 0..count as usize {
-                let frame = mm::OwnedFrame::alloc_within(&within)?;
+                let frame = memory::OwnedFrame::alloc_within(&within)?;
                 slots
                     .try_push(RegSlot {
                         bounce: frame,
@@ -1264,7 +1264,7 @@ impl MapRegisters {
         let block = base.cast::<Registers>();
         // SAFETY: per caller contract, `base` is a live `Registers` allocation.
         if block.is_null() || unsafe { (*block).magic } != REGISTERS_MAGIC {
-            crate::kd::bugcheck(format_args!("{base:p} is not a map register base"));
+            crate::debug::bugcheck(format_args!("{base:p} is not a map register base"));
         }
         // SAFETY: verified live `PoolBox<Registers>` returned by `into_raw`.
         Self(unsafe { pool::PoolBox::from_raw(block) })
@@ -1281,13 +1281,13 @@ unsafe fn register(base: *mut c_void, page: usize) -> u64 {
     // SAFETY: per the contract, `base` is an opaque NK-private `Registers` block.
     unsafe {
         if block.is_null() {
-            crate::kd::bugcheck(format_args!(
+            crate::debug::bugcheck(format_args!(
                 "a transfer needs map register {page}, which {base:p} does not have"
             ));
         }
         let regs = &*block;
         if regs.magic != REGISTERS_MAGIC || !regs.bounce || page >= regs.slots.len() {
-            crate::kd::bugcheck(format_args!(
+            crate::debug::bugcheck(format_args!(
                 "a transfer needs map register {page}, which {base:p} does not have"
             ));
         }
@@ -1306,13 +1306,13 @@ unsafe fn register_for_pa(base: *mut c_void, pa_page: u64) -> u64 {
     // exclusively owned by the current transfer.
     unsafe {
         if block.is_null() {
-            crate::kd::bugcheck(format_args!(
+            crate::debug::bugcheck(format_args!(
                 "MapTransfer: {base:p} has no bounce map registers"
             ));
         }
         let regs = &mut *block;
         if regs.magic != REGISTERS_MAGIC || !regs.bounce {
-            crate::kd::bugcheck(format_args!(
+            crate::debug::bugcheck(format_args!(
                 "MapTransfer: {base:p} has no bounce map registers"
             ));
         }
@@ -1327,7 +1327,7 @@ unsafe fn register_for_pa(base: *mut c_void, pa_page: u64) -> u64 {
         }
         let Some(i) = free_idx else {
             let count = regs.slots.len();
-            crate::kd::bugcheck(format_args!(
+            crate::debug::bugcheck(format_args!(
                 "MapTransfer: exhausted {count} map registers in {base:p}"
             ));
         };
@@ -2124,7 +2124,7 @@ mod absent {
         ($($name:ident),* $(,)?) => {
             $(
                 pub(super) extern "C" fn $name() -> ! {
-                    crate::kd::bugcheck(format_args!(concat!(
+                    crate::debug::bugcheck(format_args!(concat!(
                         "DMA_OPERATIONS.",
                         stringify!($name),
                         ": NK does not implement this routine"

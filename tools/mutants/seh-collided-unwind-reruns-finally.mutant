@@ -3,5 +3,5 @@
 # first one over and runs the block again.
 scenario: aarch64
 fails: scenario
-file: kernel/ke/seh.rs
+file: kernel/kcore/seh.rs
 remove:                     (&raw mut (*dispatcher).ScopeIndex).write(index);

@@ -1,6 +1,6 @@
 //! Link `nkt` as a Windows native (`/subsystem:native`) x86-64 PE executable
 //! whose entry point is `NtProcessStartup`, and generate the NT service table
-//! from `kernel/svc/services.tsv` for `--syscall-storm`.
+//! from `kernel/syscall/services.tsv` for `--syscall-storm`.
 
 use std::env;
 use std::fmt::Write as _;
@@ -12,10 +12,10 @@ fn main() {
     println!("cargo:rustc-link-arg-bins=/subsystem:native");
 
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
-    let tsv_path = manifest_dir.join("../../kernel/svc/services.tsv");
+    let tsv_path = manifest_dir.join("../../kernel/syscall/services.tsv");
     println!("cargo:rerun-if-changed={}", tsv_path.display());
 
-    let tsv = fs::read_to_string(&tsv_path).expect("read kernel/svc/services.tsv");
+    let tsv = fs::read_to_string(&tsv_path).expect("read kernel/syscall/services.tsv");
     let mut out = String::new();
     out.push_str("struct StormSvc {\n");
     out.push_str("    nr: u32,\n");

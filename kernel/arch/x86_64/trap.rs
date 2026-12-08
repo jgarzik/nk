@@ -419,11 +419,11 @@ pub(crate) fn fp_trap_test() -> Result<(), &'static str> {
         mxcsr: 0,
     };
     crate::testhooks::set_fp_clobber(true);
-    crate::kd::expect_breakpoint(true);
+    crate::debug::expect_breakpoint(true);
     // SAFETY: both blocks are live and of the size the probe reads and
     // writes; it restores the caller's MXCSR, and XMM0-XMM5 are volatile.
     unsafe { nk_fp_trap_probe(&raw const load, &raw mut store) };
-    crate::kd::expect_breakpoint(false);
+    crate::debug::expect_breakpoint(false);
     crate::testhooks::set_fp_clobber(false);
     if crate::testhooks::handler_fp_state() != u64::from(KERNEL_MXCSR) {
         return Err("the handler ran with the interrupted code's MXCSR");
@@ -511,7 +511,7 @@ fn deliver(frame: &mut Frame, code: u32, parameters: &[u64]) -> u8 {
     // SAFETY: the context is the interrupted code's, whose frames lie
     // beneath this one; this function and its callers hold nothing a
     // destructor would have to give back.
-    unsafe { crate::ke::seh::fault(&raw mut context, code, parameters) };
+    unsafe { crate::kcore::seh::fault(&raw mut context, code, parameters) };
     if enabled {
         super::disable_interrupts();
     }
@@ -588,7 +588,7 @@ pub(crate) const fn simd_exception_code(mxcsr: u32) -> u32 {
 }
 
 extern "C" fn trap_handler(frame: &mut Frame) -> u8 {
-    use crate::ke::seh::{
+    use crate::kcore::seh::{
         ACCESS_EXECUTE, ACCESS_READ, ACCESS_WRITE, STATUS_ACCESS_VIOLATION, STATUS_BREAKPOINT,
         STATUS_ILLEGAL_INSTRUCTION, STATUS_IN_PAGE_ERROR, STATUS_INTEGER_DIVIDE_BY_ZERO,
     };
@@ -607,7 +607,7 @@ extern "C" fn trap_handler(frame: &mut Frame) -> u8 {
             return super::user::handle_user_exception(frame, STATUS_BREAKPOINT, &[0]);
         } else {
             // `int3` is a trap: rip already points past it.
-            if crate::kd::breakpoint(frame.rip - 1) {
+            if crate::debug::breakpoint(frame.rip - 1) {
                 if crate::testhooks::on_resumed_breakpoint() {
                     let mut mxcsr = 0;
                     // SAFETY: the routine writes one `u32` and volatile registers.
@@ -630,8 +630,8 @@ extern "C" fn trap_handler(frame: &mut Frame) -> u8 {
         // (`0xCC`) padding instruction; skip it when present.
         let mut next = [0u8; 1];
         let next_ok = if from_user {
-            crate::mm::user::UserRange::new(frame.rip as usize, 1)
-                .and_then(|r| crate::mm::user::copy_from_user(&mut next, r).ok())
+            crate::memory::user::UserRange::new(frame.rip as usize, 1)
+                .and_then(|r| crate::memory::user::copy_from_user(&mut next, r).ok())
                 .is_some()
         } else {
             // SAFETY: kernel `rip` points to executable code.
@@ -647,13 +647,13 @@ extern "C" fn trap_handler(frame: &mut Frame) -> u8 {
             let len = (frame.rdx as usize).min(512);
             let comp = frame.r8 as u32;
             let level = frame.r9 as u32;
-            let allow = (from_user && crate::kd::dbgprint_user())
+            let allow = (from_user && crate::debug::dbgprint_user())
                 || crate::rtl::print::debug_filter_passes(comp, level);
             if len > 0 && allow {
                 let mut buf = [0u8; 512];
                 let copied = if from_user {
-                    crate::mm::user::UserRange::new(ptr, len)
-                        .and_then(|r| crate::mm::user::copy_from_user(&mut buf[..len], r).ok())
+                    crate::memory::user::UserRange::new(ptr, len)
+                        .and_then(|r| crate::memory::user::copy_from_user(&mut buf[..len], r).ok())
                         .is_some()
                 } else if ptr != 0 {
                     // SAFETY: non-null kernel `BREAKPOINT_PRINT` caller buffer.
@@ -669,8 +669,8 @@ extern "C" fn trap_handler(frame: &mut Frame) -> u8 {
                         .unwrap_or("?")
                         .trim_end_matches(['\r', '\n', '\0']);
                     if !text.is_empty() {
-                        let pid = crate::ps::process::PsGetCurrentProcessId().addr();
-                        crate::kd::print(format_args!("DbgPrint[pid={pid}]: {text}\n"));
+                        let pid = crate::process::process::PsGetCurrentProcessId().addr();
+                        crate::debug::print(format_args!("DbgPrint[pid={pid}]: {text}\n"));
                     }
                 }
             }
@@ -681,9 +681,9 @@ extern "C" fn trap_handler(frame: &mut Frame) -> u8 {
         }
         return 0;
     }
-    if vector == NMI && crate::kd::stopping() {
+    if vector == NMI && crate::debug::stopping() {
         // Another processor is stopping the system and said so.
-        crate::kd::note_stopped();
+        crate::debug::note_stopped();
         super::halt();
     }
     // Hardware NMI (vector 2) and Machine Check (#MC, vector 18) enter on
@@ -696,8 +696,8 @@ extern "C" fn trap_handler(frame: &mut Frame) -> u8 {
         } else {
             "0x0000009C MACHINE_CHECK_EXCEPTION"
         };
-        let image = crate::ldr::FatalLocation::new(frame.rip);
-        crate::kd::bugcheck(format_args!(
+        let image = crate::loader::FatalLocation::new(frame.rip);
+        crate::debug::bugcheck(format_args!(
             "{label} (vector {vector}, error {:#x}) at rip={:#018x} in {image}\n\
              rsp={:#018x} rflags={:#x} cs={:#x}",
             frame.error, frame.rip, frame.rsp, frame.rflags, frame.cs,
@@ -709,11 +709,11 @@ extern "C" fn trap_handler(frame: &mut Frame) -> u8 {
     if (vector >= 32 && vector != FAST_FAIL) || vector == u64::from(super::APC.0) {
         super::apic::interrupt(vector as u32);
         if from_user {
-            let me = crate::ke::thread::CurrentThread::current();
+            let me = crate::kcore::thread::CurrentThread::current();
             if me.is_terminating() {
                 return super::user::finish_user_trap_exit(frame);
             }
-            if crate::ke::apc::user_pending() {
+            if crate::kcore::apc::user_pending() {
                 // SAFETY: returning to Ring 3 at PASSIVE_LEVEL to push user APC frame.
                 unsafe { super::enable_interrupts() };
                 let _ = super::user::deliver_user_apc_from_trap(frame);
@@ -740,7 +740,7 @@ extern "C" fn trap_handler(frame: &mut Frame) -> u8 {
         && matches!(vector, DOUBLE_FAULT | PAGE_FAULT)
         && stacks
             .iter()
-            .any(|&base| crate::mm::stack::is_overflow(base, cr2));
+            .any(|&base| crate::memory::stack::is_overflow(base, cr2));
     let memory = matches!(vector, GENERAL_PROTECTION | PAGE_FAULT) && !overflow;
     // What a general protection fault reports: no address is known
     // (Windows says a read of -1), and it is always an exception.
@@ -753,7 +753,7 @@ extern "C" fn trap_handler(frame: &mut Frame) -> u8 {
         (
             cr2,
             access,
-            crate::ke::seh::memory_fault(cr2, access, frame.rip),
+            crate::kcore::seh::memory_fault(cr2, access, frame.rip),
         )
     } else {
         (u64::MAX, ACCESS_READ, None)
@@ -767,12 +767,12 @@ extern "C" fn trap_handler(frame: &mut Frame) -> u8 {
         && !from_user
         && (frame.error & PF_PRESENT) != 0
         && (frame.error & PF_FETCH) == 0
-        && cr2 < crate::mm::user::USER_PROBE_ADDRESS
+        && cr2 < crate::memory::user::USER_PROBE_ADDRESS
         && (frame.rflags & FLAG_AC) == 0
         && super::xstate::has_smap()
         && seh::fixup(frame.rip).is_none()
     {
-        crate::kd::bugcheck(format_args!(
+        crate::debug::bugcheck(format_args!(
             "SMAP violation: kernel access to user address {cr2:#018x} at rip={:#018x} (error={:#x})",
             frame.rip, frame.error
         ));
@@ -780,7 +780,7 @@ extern "C" fn trap_handler(frame: &mut Frame) -> u8 {
     // A page of a file the memory manager can bring in.
     let mut in_page = None;
     if vector == PAGE_FAULT && !overflow {
-        match crate::mm::fault::page_fault(
+        match crate::memory::fault::page_fault(
             cr2,
             access,
             frame.error & PF_USER != 0,
@@ -822,8 +822,8 @@ extern "C" fn trap_handler(frame: &mut Frame) -> u8 {
             // The kernel's own access to user memory that may not be there:
             // return an error for a user VA, and bugcheck on a kernel VA.
             if let Some(resume) = seh::fixup(frame.rip) {
-                if address >= crate::mm::user::USER_PROBE_ADDRESS {
-                    crate::kd::bugcheck(format_args!(
+                if address >= crate::memory::user::USER_PROBE_ADDRESS {
+                    crate::debug::bugcheck(format_args!(
                         "user-copy fixup faulted on kernel address {address:#018x} at rip={:#018x}",
                         frame.rip
                     ));
@@ -885,9 +885,9 @@ extern "C" fn trap_handler(frame: &mut Frame) -> u8 {
         FAST_FAIL => "driver fast-fail (reason code in rcx)",
         _ => "exception",
     };
-    let image = crate::ldr::FatalLocation::new(frame.rip);
-    let stop = crate::ke::seh::StopLine(stop);
-    crate::kd::bugcheck(format_args!(
+    let image = crate::loader::FatalLocation::new(frame.rip);
+    let stop = crate::kcore::seh::StopLine(stop);
+    crate::debug::bugcheck(format_args!(
         "{stop}{what} (vector {}, error {:#x}) at rip={:#018x} in {image}\n\
          cr2={cr2:#018x} rsp={:#018x} rflags={:#x} cs={:#x}\n\
          rax={:#018x} rbx={:#018x} rcx={:#018x} rdx={:#018x}\n\
@@ -1010,10 +1010,10 @@ pub(super) fn load() {
 #[cfg(feature = "selftest")]
 /// Execute a breakpoint instruction: the kernel's own, for its tests.
 pub(crate) fn breakpoint() {
-    crate::kd::expect_breakpoint(true);
+    crate::debug::expect_breakpoint(true);
     // SAFETY: `int3` traps to the handler above, which resumes after it.
     unsafe { core::arch::asm!("int3", options(nomem, nostack)) };
-    crate::kd::expect_breakpoint(false);
+    crate::debug::expect_breakpoint(false);
 }
 
 /// Execute a breakpoint instruction the way a driver's `DbgBreakPoint`

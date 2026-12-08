@@ -11,8 +11,8 @@
 
 use super::device::DevPtr;
 use super::stack;
-use crate::mm::pool;
-use crate::ob::object;
+use crate::memory::pool;
+use crate::object::object;
 use crate::rtl;
 use alloc::vec::Vec;
 use core::ffi::c_void;

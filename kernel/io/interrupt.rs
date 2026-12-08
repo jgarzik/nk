@@ -22,10 +22,10 @@
 #![allow(non_snake_case)]
 
 use crate::hal::interrupt::{self as routing, Polarity, Translated, Trigger};
-use crate::ke::kinterrupt::{self, Connection, Routine};
-use crate::ke::seh::DriverFn;
-use crate::ke::{Rank, SpinLock, irql};
-use crate::mm::pool;
+use crate::kcore::kinterrupt::{self, Connection, Routine};
+use crate::kcore::seh::DriverFn;
+use crate::kcore::{Rank, SpinLock, irql};
+use crate::memory::pool;
 use alloc::vec::Vec;
 use core::ffi::c_void;
 use nk_ntabi::interrupt::*;
@@ -245,7 +245,7 @@ unsafe fn disconnect_messages(table: *mut IO_INTERRUPT_MESSAGE_INFO) {
             kinterrupt::disconnect(interrupt);
         }
         if pool::free(table.cast()).is_err() {
-            crate::kd::bugcheck(format_args!(
+            crate::debug::bugcheck(format_args!(
                 "IoDisconnectInterruptEx: {table:p} is not a message table"
             ));
         }
@@ -572,7 +572,7 @@ pub(crate) unsafe extern "C" fn IoDisconnectInterruptEx(
                     kinterrupt::disconnect(interrupt);
                 }
             }
-            None => crate::kd::bugcheck(format_args!(
+            None => crate::debug::bugcheck(format_args!(
                 "IoDisconnectInterruptEx: version {} names no connection",
                 (*parameters).Version
             )),

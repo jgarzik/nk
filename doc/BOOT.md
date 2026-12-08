@@ -40,7 +40,7 @@ Built by `tools/mkesp.py`:
 ### Flat-Boot & Untouched `boot.wim` Auto-Detection (Windows / WinPE Volumes)
 
 When `\NK\drivers` and `\NK\SYSTEM` are absent on the boot volume:
-- **Flat boot (`BOOT_FLAG_FLAT`):** if `\Windows\System32\config\SYSTEM` exists, `nkload` reads it as `HIVE_MODULE`, enumerates `Start=0` boot-start drivers from `Select\Current` via `nk_cm::regf::Regf`, adds `fastfat.sys` / `ntfs.sys`, and loads their transitive PE import closure from `\Windows\...`.
+- **Flat boot (`BOOT_FLAG_FLAT`):** if `\Windows\System32\config\SYSTEM` exists, `nkload` reads it as `HIVE_MODULE`, enumerates `Start=0` boot-start drivers from `Select\Current` via `nk_registry::regf::Regf`, adds `fastfat.sys` / `ntfs.sys`, and loads their transitive PE import closure from `\Windows\...`.
 - **Untouched `boot.wim` RAM-disk boot (`BOOT_FLAG_RAMDISK | BOOT_FLAG_FLAT | BOOT_FLAG_WINPE`, `BootInfo` v11):** if `\sources\boot.wim` and `\boot\boot.sdi` exist, `nkload` allocates one contiguous `EfiLoaderData` buffer holding `boot.sdi` + `boot.wim`, patches the `$SDI0001` `WIM` TOC size, records the physical layout in `BootInfo::ramdisk`, and uses `nk-wim` to extract `\Windows\System32\config\SYSTEM` and the `Start=0` boot-start driver closure (plus `ramdisk.sys`, `ntfs.sys`, `fltmgr.sys`, `wimfsf.sys`, `fbwf.sys`, `wimmount.sys`) directly from the untouched WIM.
 - Sets `BOOT_FLAG_WINPE` when `\NK\cmdline.txt` carries `winpe=1` or `MININT`, or automatically in WIM RAM-disk mode.
 
@@ -59,7 +59,7 @@ Legacy `\NK\drivers` + `\NK\SYSTEM` + `\NK\OVERLAY` staging remains unchanged fo
 | Processor | `RDSEED` (128 B) or `RDRAND` (24 KiB), hashed (x86-64 only; absent on arm64) |
 | UEFI | `EFI_RNG_PROTOCOL` (32 B) if offered by firmware |
 
-**Design decision:** `winload` expands the SHA-512 seed digest through an AES CTR_DRBG; `nkload` expands it via SHA-512 with a block counter — an internal choice no binary can observe. The kernel copies the entropy block out once to the first class-`0x75` caller and immediately wipes it (or wipes it once boot/system drivers finish starting, `kernel/ex/entropy.rs`).
+**Design decision:** `winload` expands the SHA-512 seed digest through an AES CTR_DRBG; `nkload` expands it via SHA-512 with a block counter — an internal choice no binary can observe. The kernel copies the entropy block out once to the first class-`0x75` caller and immediately wipes it (or wipes it once boot/system drivers finish starting, `kernel/executive/entropy.rs`).
 
 ## Entry State & Low-Half Page Tables
 
@@ -76,7 +76,7 @@ Every UEFI runtime call (including `ResetSystem` for power-off and `GetVariable`
 
 ## `\SystemRoot` Volume Discovery
 
-`ps::sysdll::ensure_system_root` discovers volume devices dynamically via enabled PnP `GUID_DEVINTERFACE_VOLUME` interfaces and `\Device` enumeration (`HarddiskVolume*`, `Ramdisk*`), preferring the volume matching `BootInfo::system_partition` and falling back to the first volume containing `\Windows\System32\ntdll.dll`, then links `\Device\BootDevice` and `\SystemRoot -> \Device\BootDevice\Windows`.
+`process::sysdll::ensure_system_root` discovers volume devices dynamically via enabled PnP `GUID_DEVINTERFACE_VOLUME` interfaces and `\Device` enumeration (`HarddiskVolume*`, `Ramdisk*`), preferring the volume matching `BootInfo::system_partition` and falling back to the first volume containing `\Windows\System32\ntdll.dll`, then links `\Device\BootDevice` and `\SystemRoot -> \Device\BootDevice\Windows`.
 
 ## Known Limits
 

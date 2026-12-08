@@ -69,7 +69,7 @@ class LinkMap(unittest.TestCase):
 
     def test_an_object_names_its_library_or_crate(self):
         self.assertEqual(uc.origin("nkkrnl.nkkrnl.6f0b-cgu.13.rcgu.o"), "nkkrnl")
-        self.assertEqual(uc.origin("libnk_mm-0123abcd.rlib:nk_mm-0123.nk_mm.1-cgu.0.rcgu.o"), "nk_mm")
+        self.assertEqual(uc.origin("libnk_memory-0123abcd.rlib:nk_memory-0123.nk_memory.1-cgu.0.rcgu.o"), "nk_memory")
         self.assertEqual(uc.origin("/x/y/liballoc-0123abcd.rlib:alloc-0123.o"), "alloc")
 
 

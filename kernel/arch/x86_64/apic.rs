@@ -12,10 +12,10 @@
 
 use super::{inb, outb};
 use crate::hal::platform;
-use crate::ke::interrupt;
-use crate::mm::{self, io::Mmio};
+use crate::kcore::interrupt;
+use crate::memory::{self, io::Mmio};
 use nk_hal::x86::{irql_of_vector, timer_counts, x2apic_msr};
-use nk_ke::BootOnce;
+use nk_kcore::BootOnce;
 
 /// `(vector, IRQL)` pairs the interrupt self-test uses. The IRQL of a
 /// vector is its upper four bits.
@@ -141,7 +141,7 @@ pub(crate) fn init() -> Result<(), &'static str> {
     outb(0xA1, 0xFF);
     crate::hal::interrupt::init_line_controller();
 
-    let lapic_va = mm::phys_to_virt(platform.controllers.local_apic);
+    let lapic_va = memory::phys_to_virt(platform.controllers.local_apic);
     let leaf1 = core::arch::x86_64::__cpuid_count(1, 0);
     let has_x2apic = leaf1.ecx & (1 << 21) != 0;
     let hypervisor = leaf1.ecx & (1 << 31) != 0;
@@ -155,7 +155,7 @@ pub(crate) fn init() -> Result<(), &'static str> {
     } else {
         // SAFETY: `local_apic` is the MADT local APIC 4 KiB MMIO page in the
         // permanent direct map.
-        let mmio = unsafe { Mmio::new(lapic_va, mm::PAGE_SIZE) }
+        let mmio = unsafe { Mmio::new(lapic_va, memory::PAGE_SIZE) }
             .ok_or("invalid local APIC MMIO address")?;
         Mode::XApic(mmio)
     });

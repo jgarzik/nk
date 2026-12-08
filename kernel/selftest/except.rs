@@ -18,9 +18,9 @@ use crate::arch::seh_test::{
     nk_seh_finally, nk_seh_local, nk_seh_no_unwind, nk_seh_read, nk_seh_resume, nk_seh_try,
     nk_seh_write,
 };
-use crate::ke::dpc::{KeInitializeDpc, KeInsertQueueDpc};
-use crate::ke::seh::{self, Guard, system_service};
-use crate::ke::{irql, mutex};
+use crate::kcore::dpc::{KeInitializeDpc, KeInsertQueueDpc};
+use crate::kcore::seh::{self, Guard, system_service};
+use crate::kcore::{irql, mutex};
 use crate::test::{Group, Report, Slot};
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -433,7 +433,7 @@ fn restored() -> Result<(), &'static str> {
     }
     if irql::current() != irql::PASSIVE_LEVEL {
         // Not left raised for the tests after this one.
-        crate::ke::kspin::KeLowerIrql(irql::PASSIVE_LEVEL);
+        crate::kcore::kspin::KeLowerIrql(irql::PASSIVE_LEVEL);
         return Err("the IRQL the kernel frame raised was not put back");
     }
     if REFERENCES.swap(0, Ordering::Relaxed) != 0 {
@@ -473,10 +473,10 @@ fn cross_test(kind: usize) -> Result<(), &'static str> {
         // `irql == PASSIVE_LEVEL`.
         let covered_inside = {
             let irq = crate::arch::InterruptsOff::new();
-            crate::ke::percpu::PerCpu::spin_guard_enter_masked(&irq);
+            crate::kcore::percpu::PerCpu::spin_guard_enter_masked(&irq);
             let seen =
-                seh::drop_on_unwind((), |()| crate::ke::percpu::PerCpu::spin_guard_covered());
-            crate::ke::percpu::PerCpu::spin_guard_leave_masked(&irq);
+                seh::drop_on_unwind((), |()| crate::kcore::percpu::PerCpu::spin_guard_covered());
+            crate::kcore::percpu::PerCpu::spin_guard_leave_masked(&irq);
             seen
         };
         if covered_inside != 0 {
@@ -491,25 +491,25 @@ fn cross_test(kind: usize) -> Result<(), &'static str> {
         impl Drop for TestSpinGuard {
             fn drop(&mut self) {
                 let irq = crate::arch::InterruptsOff::new();
-                crate::ke::percpu::PerCpu::spin_guard_leave_masked(&irq);
+                crate::kcore::percpu::PerCpu::spin_guard_leave_masked(&irq);
             }
         }
-        let old = crate::ke::kspin::KfRaiseIrql(irql::DISPATCH_LEVEL);
+        let old = crate::kcore::kspin::KfRaiseIrql(irql::DISPATCH_LEVEL);
         {
             let irq = crate::arch::InterruptsOff::new();
-            crate::ke::percpu::PerCpu::spin_guard_enter_masked(&irq);
+            crate::kcore::percpu::PerCpu::spin_guard_enter_masked(&irq);
         }
         let outer = TestSpinGuard;
         let covered_after = seh::drop_on_unwind(outer, |_| {
             {
                 let irq = crate::arch::InterruptsOff::new();
-                crate::ke::percpu::PerCpu::spin_guard_enter_masked(&irq);
+                crate::kcore::percpu::PerCpu::spin_guard_enter_masked(&irq);
             }
             let inner = TestSpinGuard;
             seh::drop_on_unwind(inner, |_| {});
-            crate::ke::percpu::PerCpu::spin_guard_covered()
+            crate::kcore::percpu::PerCpu::spin_guard_covered()
         });
-        crate::ke::kspin::KeLowerIrql(old);
+        crate::kcore::kspin::KeLowerIrql(old);
         if covered_after > 1 {
             return Err(
                 "seh::drop_on_unwind restored unclamped nk_spin_covered > spin_guard_depth",
@@ -625,7 +625,7 @@ struct Probe {
 const KERNEL: u64 = 0xFFFF_F800_0000_1000;
 const LOW: u64 = UNMAPPED as u64;
 const ODD: u64 = LOW + 1;
-const LIMIT: u64 = crate::mm::user::USER_PROBE_ADDRESS;
+const LIMIT: u64 = crate::memory::user::USER_PROBE_ADDRESS;
 const MAPPED: u64 = 0x4E4D_0000_0000;
 
 const MISALIGNED: u32 = seh::STATUS_DATATYPE_MISALIGNMENT;
@@ -692,7 +692,7 @@ extern "C" fn probe_body(index: usize) {
 /// `ProbeForRead` and `ProbeForWrite` return or raise as on Windows.
 /// Returns how many probes were made.
 fn probe_test() -> Result<usize, &'static str> {
-    crate::mm::user::map_pages(MAPPED, 2).map_err(|_| "cannot map user pages")?;
+    crate::memory::user::map_pages(MAPPED, 2).map_err(|_| "cannot map user pages")?;
     let mut verdict = Ok(PROBES.len());
     for (index, p) in PROBES.iter().enumerate() {
         arm([ACCEPT, DECLINE]);
@@ -713,7 +713,7 @@ fn probe_test() -> Result<usize, &'static str> {
             break;
         }
     }
-    crate::mm::user::unmap_pages(MAPPED, 2);
+    crate::memory::user::unmap_pages(MAPPED, 2);
     let cases = verdict?;
     raises(
         mdl_nonpaged_user_map,
@@ -767,10 +767,10 @@ fn user_access_enabled() -> bool {
 /// observes user access disabled (`AC=0` / `PAN=1`), the callback resumes with
 /// user access still enabled, and NK observes it disabled after return.
 fn smap_context_switch_test() -> Result<(), &'static str> {
-    use crate::ke::thread;
+    use crate::kcore::thread;
     use core::sync::atomic::AtomicBool;
 
-    const VA: u64 = crate::mm::user::USER_PROBE_ADDRESS - 4 * crate::mm::PAGE_SIZE as u64;
+    const VA: u64 = crate::memory::user::USER_PROBE_ADDRESS - 4 * crate::memory::PAGE_SIZE as u64;
     const MAGIC: u64 = 0x1122_3344_5566_7788;
     static ENTERED: AtomicBool = AtomicBool::new(false);
     static RESUME: AtomicBool = AtomicBool::new(false);
@@ -802,16 +802,16 @@ fn smap_context_switch_test() -> Result<(), &'static str> {
         }
         // Re-entering NK thunks from driver context (AC=1 / PAN=0) must re-arm
         // SMAP/PAN for the NK thunk and restore driver AC/PAN on return.
-        let nested_svc = crate::ke::seh::system_service(user_access_enabled);
+        let nested_svc = crate::kcore::seh::system_service(user_access_enabled);
         let after_svc_still_open = !has_smap_or_pan() || user_access_enabled();
-        let nested_drop = crate::ke::seh::drop_on_unwind((), |()| user_access_enabled());
+        let nested_drop = crate::kcore::seh::drop_on_unwind((), |()| user_access_enabled());
         let after_drop_still_open = !has_smap_or_pan() || user_access_enabled();
         // SAFETY: `builtin_check_uaccess` is an internal NK function.
         let nested_builtin = unsafe {
-            crate::ke::seh::call(
+            crate::kcore::seh::call(
                 builtin_check_uaccess as *const () as usize,
                 [0; 4],
-                &crate::ke::seh::Guard::Builtin,
+                &crate::kcore::seh::Guard::Builtin,
             ) != 0
         };
         let after_builtin_still_open = !has_smap_or_pan() || user_access_enabled();
@@ -824,18 +824,18 @@ fn smap_context_switch_test() -> Result<(), &'static str> {
         let after_export_open = !has_smap_or_pan() || user_access_enabled();
 
         let saved_raise = crate::arch::smap_enter();
-        let prev_irql = crate::ke::kspin::KfRaiseIrql(irql::DISPATCH_LEVEL);
+        let prev_irql = crate::kcore::kspin::KfRaiseIrql(irql::DISPATCH_LEVEL);
         crate::arch::smap_exit(saved_raise);
         let at_dispatch_armed = !user_access_enabled();
 
         let saved_lower = crate::arch::smap_enter();
-        crate::ke::kspin::KeLowerIrql(prev_irql);
+        crate::kcore::kspin::KeLowerIrql(prev_irql);
         crate::arch::smap_exit(saved_lower);
         let after_lower_open = !has_smap_or_pan() || user_access_enabled();
 
         // Armed `Zw*` and `nk_with_caller_context` (`ProbeForRead`) exports
         // restore driver user access on return.
-        let _ = crate::svc::zw::ZwYieldExecution();
+        let _ = crate::syscall::zw::ZwYieldExecution();
         let after_zw_open = !has_smap_or_pan() || user_access_enabled();
         // SAFETY: `va` is a mapped user page with 8-byte alignment.
         unsafe { crate::arch::seh::nk_entry_ProbeForRead(p.cast(), 8, 8) };
@@ -871,18 +871,18 @@ fn smap_context_switch_test() -> Result<(), &'static str> {
     if user_access_enabled() {
         return Err("NK kernel code ran with SMAP/PAN user access enabled");
     }
-    let Some(frame) = crate::mm::alloc_frames(1) else {
+    let Some(frame) = crate::memory::alloc_frames(1) else {
         return Err("smap_context_switch_test: alloc_frames failed");
     };
-    if crate::mm::map::map(VA, frame, 1, nk_mm::pt::Prot::USER_RW).is_err() {
+    if crate::memory::map::map(VA, frame, 1, nk_memory::pt::Prot::USER_RW).is_err() {
         // SAFETY: unmapped frame.
-        unsafe { crate::mm::free_frames(frame, 1) };
+        unsafe { crate::memory::free_frames(frame, 1) };
         return Err("smap_context_switch_test: map USER_RW failed");
     }
     let res = (|| -> Result<(), &'static str> {
         let ptr =
-            crate::mm::user::UserPtr::<u64>::from_u64(VA).ok_or("smap test UserPtr invalid")?;
-        crate::mm::user::write_pod_user(ptr, &MAGIC)
+            crate::memory::user::UserPtr::<u64>::from_u64(VA).ok_or("smap test UserPtr invalid")?;
+        crate::memory::user::write_pod_user(ptr, &MAGIC)
             .map_err(|_| "smap test write_pod_user failed")?;
         ENTERED.store(false, Ordering::Release);
         RESUME.store(false, Ordering::Release);
@@ -890,14 +890,14 @@ fn smap_context_switch_test() -> Result<(), &'static str> {
         let threads = thread::count();
         // Pin peer to the same CPU so `thread::yield_now()` guarantees a
         // same-CPU `nk_context_switch` between the driver callback and peer.
-        let cur_cpu_mask = 1u64 << crate::ke::pcr::current_processor();
+        let cur_cpu_mask = 1u64 << crate::kcore::pcr::current_processor();
         thread::create(peer, 0, thread::NORMAL_PRIORITY, cur_cpu_mask)?;
         // SAFETY: `driver_cb` is a valid `extern "C"` test callback; no guards held.
         let ok = unsafe {
-            crate::ke::seh::call(
+            crate::kcore::seh::call(
                 driver_cb as *const () as usize,
                 [VA as usize, 0, 0, 0],
-                &crate::ke::seh::Guard::Nothing,
+                &crate::kcore::seh::Guard::Nothing,
             )
         };
         thread::settle(threads);
@@ -911,10 +911,10 @@ fn smap_context_switch_test() -> Result<(), &'static str> {
         let (dispatch_ok, after_dispatch_uaccess) = seh::drop_on_unwind(raised, |_| {
             // SAFETY: `driver_dispatch_cb` reads resident `VA` at `DISPATCH_LEVEL`.
             let ok = unsafe {
-                crate::ke::seh::call(
+                crate::kcore::seh::call(
                     driver_dispatch_cb as *const () as usize,
                     [VA as usize, 0, 0, 0],
-                    &crate::ke::seh::Guard::Nothing,
+                    &crate::kcore::seh::Guard::Nothing,
                 )
             };
             (ok, user_access_enabled())
@@ -928,10 +928,10 @@ fn smap_context_switch_test() -> Result<(), &'static str> {
         if user_access_enabled() {
             return Err("SMAP/PAN user access stayed enabled after seh::call returned");
         }
-        if crate::ke::seh::system_service(user_access_enabled) {
+        if crate::kcore::seh::system_service(user_access_enabled) {
             return Err("seh::system_service ran with SMAP/PAN user access enabled");
         }
-        if crate::ke::seh::drop_on_unwind((), |()| user_access_enabled()) {
+        if crate::kcore::seh::drop_on_unwind((), |()| user_access_enabled()) {
             return Err("seh::drop_on_unwind ran with SMAP/PAN user access enabled");
         }
         /// # Safety
@@ -939,7 +939,7 @@ fn smap_context_switch_test() -> Result<(), &'static str> {
         unsafe fn noop_undo(_: *mut core::ffi::c_void) {}
         // SAFETY: `noop_undo` is a valid no-op unwind callback.
         if unsafe {
-            crate::ke::seh::with_undo(noop_undo, core::ptr::null_mut(), user_access_enabled)
+            crate::kcore::seh::with_undo(noop_undo, core::ptr::null_mut(), user_access_enabled)
         } {
             return Err("seh::with_undo ran with SMAP/PAN user access enabled");
         }
@@ -947,8 +947,8 @@ fn smap_context_switch_test() -> Result<(), &'static str> {
     })();
     // SAFETY: test page is no longer accessed.
     unsafe {
-        crate::mm::map::unmap(VA, 1);
-        crate::mm::free_frames(frame, 1);
+        crate::memory::map::unmap(VA, 1);
+        crate::memory::free_frames(frame, 1);
     }
     res
 }
@@ -992,7 +992,7 @@ pub(super) fn raise_test_code() {
 /// both x86-64 and aarch64), `MmMapMdl` SEH-guarded unwind cleanup, and
 /// driver-created `ObjectType` procedure dispatch through `seh::call`.
 fn driver_fn_and_edge_test() -> Result<(), &'static str> {
-    use crate::ke::seh::{DriverCall, DriverFn, Guard};
+    use crate::kcore::seh::{DriverCall, DriverFn, Guard};
     use core::ffi::c_void;
     use nk_ntabi::io::UNICODE_STRING;
     use nk_ntabi::status::STATUS_SUCCESS;
@@ -1100,14 +1100,14 @@ fn driver_fn_and_edge_test() -> Result<(), &'static str> {
         clobber_and_raise(CODE as usize);
         STATUS_SUCCESS
     }
-    crate::ob::object::with_test_parse_type(raising_parse, |drv_ty| {
+    crate::object::object::with_test_parse_type(raising_parse, |drv_ty| {
         if !drv_ty.is_driver_type() {
             return Err("with_test_parse_type did not assign a driver type index");
         }
-        let body = crate::ob::object::create(drv_ty, 16)
+        let body = crate::object::object::create(drv_ty, 16)
             .ok_or("object::create failed for driver-created type")?;
         // SAFETY: balances `object::create` above via `ObRef` RAII.
-        let _body_ref = unsafe { crate::ob::object::ObRef::adopt(body) };
+        let _body_ref = unsafe { crate::object::object::ObRef::adopt(body) };
         let proc = drv_ty.parse_procedure();
         let guard = drv_ty.procedure_guard(proc, &Guard::Nothing);
         if matches!(guard, Guard::Builtin) {
@@ -1115,7 +1115,7 @@ fn driver_fn_and_edge_test() -> Result<(), &'static str> {
         }
         extern "C" fn run_ob_parse(ty_addr: usize) {
             // SAFETY: `ty_addr` is the live static `TEST_TYPE` from `with_test_parse_type`.
-            let ty = unsafe { &*(ty_addr as *const crate::ob::object::ObjectType) };
+            let ty = unsafe { &*(ty_addr as *const crate::object::object::ObjectType) };
             let proc = ty.parse_procedure();
             let mut out = core::ptr::null_mut();
             let args = (
@@ -1196,18 +1196,19 @@ fn driver_fn_and_edge_test() -> Result<(), &'static str> {
     extern "C" fn run_delete_thermal(_: usize) {
         let treq = THERMAL_REQ.swap(core::ptr::null_mut(), Ordering::AcqRel);
         // SAFETY: `treq` came from `PoCreateThermalRequest` above.
-        unsafe { crate::po::thermal::PoDeleteThermalRequest(treq) };
+        unsafe { crate::power::thermal::PoDeleteThermalRequest(treq) };
     }
     let tdrv = super::stack::make_driver(thermal_pnp_dispatch)?;
     // SAFETY: balances `make_driver` via `ObRef` RAII.
-    let _tdrv_ref = unsafe { crate::ob::object::ObRef::adopt(tdrv.cast()) };
+    let _tdrv_ref = unsafe { crate::object::object::ObRef::adopt(tdrv.cast()) };
     let tdev = super::stack::make_device(tdrv, super::stack::PDO, None)?;
     let mut treq = core::ptr::null_mut();
     let (null_dev, null_ctx, req_out) =
         (core::ptr::null_mut(), core::ptr::null_mut(), &raw mut treq);
     // SAFETY: `tdev` is live; `treq` is writable.
-    let tr_st =
-        unsafe { crate::po::thermal::PoCreateThermalRequest(req_out, tdev, null_dev, null_ctx, 0) };
+    let tr_st = unsafe {
+        crate::power::thermal::PoCreateThermalRequest(req_out, tdev, null_dev, null_ctx, 0)
+    };
     let unwind_res = if nk_ntabi::status::nt_success(tr_st) && !treq.is_null() {
         THERMAL_REQ.store(treq, Ordering::Release);
         raises(run_delete_thermal, 0, CODE)
@@ -1238,18 +1239,19 @@ fn driver_fn_and_edge_test() -> Result<(), &'static str> {
         LowPart: 0x4E4B_524D,
         HighPart: 0,
     };
-    let _ = crate::se::rm::create_logon_session(luid);
+    let _ = crate::security::rm::create_logon_session(luid);
     // SAFETY: `rm_noop` is a valid callback; unregistered immediately below.
     let reg_ok = unsafe {
-        crate::se::rm::SeRegisterLogonSessionTerminatedRoutineEx(cb_ptr, ctx1) == STATUS_SUCCESS
-            && crate::se::rm::SeRegisterLogonSessionTerminatedRoutineEx(cb_ptr, ctx2)
+        crate::security::rm::SeRegisterLogonSessionTerminatedRoutineEx(cb_ptr, ctx1)
+            == STATUS_SUCCESS
+            && crate::security::rm::SeRegisterLogonSessionTerminatedRoutineEx(cb_ptr, ctx2)
                 == STATUS_SUCCESS
-            && crate::se::rm::SeMarkLogonSessionForTerminationNotification(&raw const luid)
+            && crate::security::rm::SeMarkLogonSessionForTerminationNotification(&raw const luid)
                 == STATUS_SUCCESS
     };
-    let del_st = crate::se::rm::delete_logon_session(luid);
-    let _ = crate::se::rm::SeUnregisterLogonSessionTerminatedRoutineEx(cb_ptr, ctx1);
-    let _ = crate::se::rm::SeUnregisterLogonSessionTerminatedRoutineEx(cb_ptr, ctx2);
+    let del_st = crate::security::rm::delete_logon_session(luid);
+    let _ = crate::security::rm::SeUnregisterLogonSessionTerminatedRoutineEx(cb_ptr, ctx1);
+    let _ = crate::security::rm::SeUnregisterLogonSessionTerminatedRoutineEx(cb_ptr, ctx2);
     if !reg_ok || del_st != STATUS_SUCCESS || RM_HITS.load(Ordering::Relaxed) != 2 {
         return Err("delete_logon_session with 2 callbacks did not invoke both cleanly");
     }
@@ -1397,7 +1399,7 @@ pub(crate) static KERNEL_FAULT: Group = Group {
 
 fn kernel_fault(r: &mut Report, _: &BootInfo) {
     // Address space that is reserved but has nothing mapped in it.
-    let Some(va) = crate::mm::map::alloc_va(1) else {
+    let Some(va) = crate::memory::map::alloc_va(1) else {
         return r.fail(
             "neg.seh-kernel-fault",
             format_args!("no kernel address space"),

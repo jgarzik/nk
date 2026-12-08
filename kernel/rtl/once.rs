@@ -9,8 +9,8 @@
 
 #![allow(non_snake_case)]
 
-use crate::ke::seh::{self, Guard};
-use crate::ke::wait;
+use crate::kcore::seh::{self, Guard};
+use crate::kcore::wait;
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use nk_ntabi::rtl::RTL_RUN_ONCE;

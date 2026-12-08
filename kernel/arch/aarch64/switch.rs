@@ -840,7 +840,7 @@ pub(crate) unsafe fn context_switch(save: *mut u64, load: u64) {
 /// Prepare the freshly allocated kernel `stack` so that switching to the
 /// returned stack pointer calls `entry` on it.
 pub(crate) fn new_context(
-    stack: &mut crate::mm::stack::KernelStack,
+    stack: &mut crate::memory::stack::KernelStack,
     entry: extern "C" fn() -> !,
 ) -> u64 {
     // Above the switch's frame, the zero frame record that ends a walk of

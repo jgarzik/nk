@@ -2,17 +2,17 @@
 //! The platform-specific hardware error driver (`pshed.dll`) and its
 //! plug-ins call it with the error's source and record. Undocumented;
 //! what it looks for in the record and how it stops are the pinned
-//! kernel's (`nk_whea::fatal_stop`).
+//! kernel's (`nk_hwerror::fatal_stop`).
 
 #![allow(non_snake_case)]
 
-use crate::ke::bugcheck::KeBugCheckEx;
+use crate::kcore::bugcheck::KeBugCheckEx;
+use nk_hwerror::FatalSection;
 use nk_ntabi::whea::{
     NMI_SECTION_GUID, WHEA_ERROR_RECORD_HEADER, WHEA_ERROR_RECORD_SECTION_DESCRIPTOR,
     WHEA_ERROR_SOURCE_DESCRIPTOR, WHEA_NMI_ERROR_SECTION_FLAGS, WHEA_XPF_MCA_SECTION_STATUS,
     XPF_MCA_SECTION_GUID,
 };
-use nk_whea::FatalSection;
 
 /// The routine drivers import. It does not return.
 ///
@@ -61,7 +61,7 @@ pub(crate) unsafe extern "C" fn HalBugCheckSystem(
             }
         }
     });
-    let (code, parameters) = nk_whea::fatal_stop(kind, record.addr(), sections);
+    let (code, parameters) = nk_hwerror::fatal_stop(kind, record.addr(), sections);
     KeBugCheckEx(
         code,
         parameters[0],

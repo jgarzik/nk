@@ -15,9 +15,9 @@
 
 use crate::io::mdl::MmMapLockedPagesSpecifyCache;
 use crate::io::service;
-use crate::ke::wait::{init_event_raw, reset_event_raw, set_event_raw, wait};
-use crate::ldr;
-use crate::mm::pool;
+use crate::kcore::wait::{init_event_raw, reset_event_raw, set_event_raw, wait};
+use crate::loader;
+use crate::memory::pool;
 use crate::test::{Group, Report};
 use alloc::vec::Vec;
 use core::ffi::c_void;
@@ -220,7 +220,7 @@ impl NdisApi {
         unsafe {
             macro_rules! sym {
                 ($name:literal, $ty:ty) => {
-                    core::mem::transmute::<u64, $ty>(ldr::module_export("ndis.sys", $name)?)
+                    core::mem::transmute::<u64, $ty>(loader::module_export("ndis.sys", $name)?)
                 };
             }
             Some(Self {
@@ -680,32 +680,32 @@ fn test_txrx() -> Result<alloc::string::String, alloc::string::String> {
     unsafe {
         init_event_raw(
             &raw mut state.open_event,
-            crate::ke::EventKind::Notification,
+            crate::kcore::EventKind::Notification,
             false,
         );
         init_event_raw(
             &raw mut state.bound_event,
-            crate::ke::EventKind::Notification,
+            crate::kcore::EventKind::Notification,
             false,
         );
         init_event_raw(
             &raw mut state.close_event,
-            crate::ke::EventKind::Notification,
+            crate::kcore::EventKind::Notification,
             false,
         );
         init_event_raw(
             &raw mut state.oid_event,
-            crate::ke::EventKind::Notification,
+            crate::kcore::EventKind::Notification,
             false,
         );
         init_event_raw(
             &raw mut state.send_event,
-            crate::ke::EventKind::Notification,
+            crate::kcore::EventKind::Notification,
             false,
         );
         init_event_raw(
             &raw mut state.recv_event,
-            crate::ke::EventKind::Notification,
+            crate::kcore::EventKind::Notification,
             false,
         );
     }
@@ -937,13 +937,13 @@ fn test_txrx() -> Result<alloc::string::String, alloc::string::String> {
 
 fn exists(name: &str) -> bool {
     let wide: Vec<u16> = name.encode_utf16().collect();
-    crate::ob::lookup(None, &wide).is_ok_and(|(_, rest)| rest.is_empty())
+    crate::object::lookup(None, &wide).is_ok_and(|(_, rest)| rest.is_empty())
 }
 
 fn run(r: &mut Report, _: &BootInfo) {
     if ["ndis.sys", "netio.sys", "e1g6032e.sys"]
         .iter()
-        .any(|file| ldr::boot_file(file).is_none())
+        .any(|file| loader::boot_file(file).is_none())
     {
         r.skip_rest(format_args!(
             "ndis.sys, netio.sys or e1g6032e.sys not provided"
@@ -959,7 +959,7 @@ fn run(r: &mut Report, _: &BootInfo) {
 
     let ndis_ok = service::running("NDIS");
     let e1g60_ok = service::running("E1G60");
-    let netio_ok = ldr::module_named("netio.sys").is_some();
+    let netio_ok = loader::module_named("netio.sys").is_some();
     let dev_ok = exists(ADAPTER_DEVICE);
     let ndis_dev_ok = exists("\\Device\\NDIS");
 

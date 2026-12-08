@@ -3,6 +3,6 @@
 # that waits again does not wait.
 scenario: aarch64
 fails: ex.timer.wait
-file: kernel/ex/timer.rs
+file: kernel/executive/timer.rs
 replace:         if !kind.notification {
 with:         if false {

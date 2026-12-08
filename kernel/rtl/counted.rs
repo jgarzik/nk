@@ -724,8 +724,8 @@ pub(crate) unsafe extern "C" fn RtlCreateUnicodeString(
         len += 1;
     }
     let (byte_len, max_len) = nk_rtl::init_unicode_lengths(len);
-    let buf =
-        crate::mm::pool::alloc(usize::from(max_len), u32::from_le_bytes(*b"Strg")).cast::<u16>();
+    let buf = crate::memory::pool::alloc(usize::from(max_len), u32::from_le_bytes(*b"Strg"))
+        .cast::<u16>();
     if buf.is_null() {
         return 0;
     }
@@ -846,7 +846,8 @@ pub(crate) unsafe extern "C" fn RtlIsNameLegalDOS8Dot3(
         unsafe {
             let mut dest = oem_name.read_unaligned();
             if dest.Buffer.is_null() {
-                let buf = crate::mm::pool::alloc(oem_bytes.len() + 1, u32::from_le_bytes(*b"Oem8"));
+                let buf =
+                    crate::memory::pool::alloc(oem_bytes.len() + 1, u32::from_le_bytes(*b"Oem8"));
                 if buf.is_null() {
                     return 0;
                 }

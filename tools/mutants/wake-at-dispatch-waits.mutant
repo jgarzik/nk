@@ -4,5 +4,5 @@
 # happens along, up to a clock tick.
 scenario: x86_64
 fails: thread.wake-at-dispatch
-file: kernel/ke/interrupt.rs
+file: kernel/kcore/interrupt.rs
 remove:         arch::self_interrupt(arch::DPC.0);

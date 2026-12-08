@@ -2,8 +2,8 @@
 //! yet, so these are NK's own: the order of delivery, what holds it
 //! back, and the wait it interrupts.
 
-use crate::ex::pushlock::{PassiveRank, PushLock};
-use crate::ke::{apc, thread};
+use crate::executive::pushlock::{PassiveRank, PushLock};
+use crate::kcore::{apc, thread};
 use crate::test::{Group, Report};
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicU32, Ordering};
@@ -33,7 +33,7 @@ static RANK_APC_RAN: AtomicU32 = AtomicU32::new(0);
 /// Invoked by NK's APC dispatcher with valid KAPC and argument pointers.
 unsafe extern "C" fn rank_apc_kernel(
     _apc: *mut KAPC,
-    _normal_routine: *mut crate::ke::seh::DriverFn<PKNORMAL_ROUTINE>,
+    _normal_routine: *mut crate::kcore::seh::DriverFn<PKNORMAL_ROUTINE>,
     _normal_context: *mut *mut c_void,
     _arg1: *mut *mut c_void,
     _arg2: *mut *mut c_void,
@@ -61,7 +61,7 @@ unsafe extern "C" fn rank_apc_normal(
 /// Invoked by NK's APC dispatcher with valid KAPC and argument pointers.
 unsafe extern "C" fn rank_special_apc_kernel(
     _apc: *mut KAPC,
-    _normal_routine: *mut crate::ke::seh::DriverFn<PKNORMAL_ROUTINE>,
+    _normal_routine: *mut crate::kcore::seh::DriverFn<PKNORMAL_ROUTINE>,
     _normal_context: *mut *mut c_void,
     _arg1: *mut *mut c_void,
     _arg2: *mut *mut c_void,

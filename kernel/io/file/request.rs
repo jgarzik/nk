@@ -7,12 +7,12 @@ use super::{
     Buffer, IoError, IoResult, Needs, control_needs, copy_in, file_for, probe_read, probe_write,
     reference_file_for_io, related_device, transfer_needs,
 };
-use crate::ke;
-use crate::ke::seh::Guard;
-use crate::mm::pool::{self, PoolBox};
-use crate::ob::object::{ObRef, Opaque};
-use crate::ob::{handle, object};
-use crate::svc::capture::{PreviousMode, Requestor};
+use crate::kcore;
+use crate::kcore::seh::Guard;
+use crate::memory::pool::{self, PoolBox};
+use crate::object::object::{ObRef, Opaque};
+use crate::object::{handle, object};
+use crate::syscall::capture::{PreviousMode, Requestor};
 use core::ffi::c_void;
 use nk_ntabi::io::*;
 use nk_ntabi::status::*;
@@ -287,7 +287,7 @@ pub(crate) struct AsyncCompletion {
     pub event_handle: Option<u64>,
     pub apc_routine: usize,
     pub apc_context: usize,
-    pub iosb: crate::svc::capture::DeferredIosb,
+    pub iosb: crate::syscall::capture::DeferredIosb,
 }
 
 /// Core asynchronous IRP builder/dispatcher consuming one caller-held reference
@@ -350,7 +350,7 @@ unsafe fn send_async_referenced_ex(
         let held_event = match event_ref {
             Some(ev) => {
                 let ptr = ev.into_raw();
-                ke::wait::reset_event_raw(ptr.cast());
+                kcore::wait::reset_event_raw(ptr.cast());
                 view.set_user_event(ptr.cast());
                 if sync_wait {
                     object::reference(ptr);
@@ -358,7 +358,7 @@ unsafe fn send_async_referenced_ex(
                 ptr
             }
             None => {
-                ke::wait::reset_event_raw(&raw mut (*file).Event);
+                kcore::wait::reset_event_raw(&raw mut (*file).Event);
                 view.set_user_event(&raw mut (*file).Event);
                 core::ptr::null_mut()
             }
@@ -368,7 +368,7 @@ unsafe fn send_async_referenced_ex(
         }
         view.set_user_iosb(iosb_raw);
         view.set_requestor_mode(mode);
-        let cur_thread = ke::pcr::current_thread();
+        let cur_thread = kcore::pcr::current_thread();
         view.bind_current_thread();
         view.set_original_file_object(file);
         let next = view
@@ -387,7 +387,7 @@ unsafe fn send_async_referenced_ex(
             event_raw,
         );
         let device_object = next.device_object();
-        let status = ke::seh::drop_on_unwind(ke::mutex::CriticalRegionGuard::enter(), |_| {
+        let status = kcore::seh::drop_on_unwind(kcore::mutex::CriticalRegionGuard::enter(), |_| {
             irp::call_driver(device_object, irp, &Guard::Nothing)
         });
         if sync_wait {
@@ -397,13 +397,13 @@ unsafe fn send_async_referenced_ex(
                 } else {
                     (&raw mut (*file).Event).cast()
                 };
-                if ke::wait::wait_as(Some(ev_ptr), None, mode, false) != 0 {
+                if kcore::wait::wait_as(Some(ev_ptr), None, mode, false) != 0 {
                     let _ = irp::cancel_async_irps(
                         file,
                         Some(cur_thread.addr()),
                         Some(iosb_raw.addr()),
                     );
-                    ke::wait::wait(Some(ev_ptr), None);
+                    kcore::wait::wait(Some(ev_ptr), None);
                 }
             }
             object::dereference(if !held_event.is_null() {
@@ -413,7 +413,7 @@ unsafe fn send_async_referenced_ex(
             });
             if status == STATUS_PENDING {
                 return NtSuccess::from_status(
-                    crate::svc::capture::UserIn::new(iosb_raw, rq)
+                    crate::syscall::capture::UserIn::new(iosb_raw, rq)
                         .read()?
                         .Status,
                 );
@@ -780,11 +780,11 @@ pub(crate) unsafe fn transfer_async(
 ) -> NtResult {
     let (file_ref, granted) = reference_file_for_io(handle, rq, transfer_needs(major))?;
     let deferred_iosb = if rq.is_user() {
-        let cp = crate::ps::process::CurrentProcess::get()
+        let cp = crate::process::process::CurrentProcess::get()
             .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER))?;
-        crate::svc::capture::DeferredIosb::from_user_raw(iosb, &cp)
+        crate::syscall::capture::DeferredIosb::from_user_raw(iosb, &cp)
     } else {
-        crate::svc::capture::DeferredIosb::from_kernel(iosb)
+        crate::syscall::capture::DeferredIosb::from_kernel(iosb)
     };
     // SAFETY: per the contract.
     unsafe {
@@ -819,7 +819,7 @@ pub(crate) unsafe fn transfer_scatter_gather_async(
     event_handle: Option<u64>,
     apc_routine: usize,
     apc_context: usize,
-    iosb: crate::svc::capture::DeferredIosb,
+    iosb: crate::syscall::capture::DeferredIosb,
     segs: &[usize],
     total_len: usize,
     offset: Option<i64>,
@@ -1104,11 +1104,11 @@ pub(crate) unsafe fn control_async(
 ) -> NtResult {
     let (file_ref, granted) = reference_file_for_io(handle, rq, control_needs(code))?;
     let deferred_iosb = if rq.is_user() {
-        let cp = crate::ps::process::CurrentProcess::get()
+        let cp = crate::process::process::CurrentProcess::get()
             .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER))?;
-        crate::svc::capture::DeferredIosb::from_user_raw(iosb, &cp)
+        crate::syscall::capture::DeferredIosb::from_user_raw(iosb, &cp)
     } else {
-        crate::svc::capture::DeferredIosb::from_kernel(iosb)
+        crate::syscall::capture::DeferredIosb::from_kernel(iosb)
     };
     // SAFETY: per the contract.
     unsafe {
@@ -1205,7 +1205,7 @@ pub(crate) unsafe fn notify_directory_async(
     event_handle: Option<u64>,
     apc_routine: usize,
     apc_context: usize,
-    iosb: crate::svc::capture::DeferredIosb,
+    iosb: crate::syscall::capture::DeferredIosb,
     out_buf: Buffer,
     completion_filter: u32,
     watch_tree: bool,
@@ -1576,7 +1576,7 @@ pub(crate) unsafe fn try_fast_device_control(
             )?
             .into_inner();
             // SAFETY: `ev` is a live `KEVENT`.
-            unsafe { ke::wait::reset_event_raw(ev.as_ptr()) };
+            unsafe { kcore::wait::reset_event_raw(ev.as_ptr()) };
             Some(ev)
         }
         None => None,
@@ -1585,14 +1585,14 @@ pub(crate) unsafe fn try_fast_device_control(
         Status: STATUS_SUCCESS,
         Information: 0,
     };
-    let (handled, remaining_file) = ke::seh::drop_on_unwind(
+    let (handled, remaining_file) = kcore::seh::drop_on_unwind(
         (event_ref, core::cell::Cell::new(Some(file_ref))),
         |(ev_ref, file_slot)| {
             // SAFETY: `ke::seh::call` establishes the SEH guard frame around the
             // driver's 9-argument `FastIoDeviceControl` callback; `drop_on_unwind`
             // releases both `ev_ref` and `file_ref` if the driver unwinds.
             let handled = unsafe {
-                ke::seh::call(
+                kcore::seh::call(
                     raw.addr(),
                     [
                         file.addr(),
@@ -1613,7 +1613,7 @@ pub(crate) unsafe fn try_fast_device_control(
             }
             if let Some(ev) = ev_ref.as_ref() {
                 // SAFETY: `ev` is a live `KEVENT`.
-                unsafe { ke::wait::set_event_raw(ev.as_ptr(), 0) };
+                unsafe { kcore::wait::set_event_raw(ev.as_ptr(), 0) };
             }
             if apc_routine == 0 && apc_context != 0 && (user_event_raw & 1) == 0 {
                 // SAFETY: `file_slot` keeps `file` live here; check associated IOCP.
@@ -1629,7 +1629,7 @@ pub(crate) unsafe fn try_fast_device_control(
                     // SAFETY: `port` is referenced by `CompletionContext`; `borrow_verified`
                     // validates `IO_COMPLETION_TYPE`.
                     if let Some(iocp) = unsafe {
-                        crate::ob::object::ObRef::<completion::IoCompletion>::borrow_verified(
+                        crate::object::object::ObRef::<completion::IoCompletion>::borrow_verified(
                             port.cast(),
                         )
                     } {
@@ -1684,7 +1684,7 @@ unsafe fn control(
 #[cfg(feature = "selftest")]
 mod selftest_ops {
     use super::*;
-    use crate::svc::capture::UserOutBuf;
+    use crate::syscall::capture::UserOutBuf;
 
     /// Open `request` under `KernelMode` for selftests.
     pub(crate) fn open(request: &super::super::OpenRequest<'_>) -> Result<(u64, usize), NTSTATUS> {

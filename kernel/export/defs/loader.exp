@@ -1,0 +1,9 @@
+# Exports implemented in `kernel/loader`.
+
+use core::ffi::c_void;
+
+impl <=APC unsafe MmLockPagableDataSection(*mut c_void) -> *mut c_void => loader::MmLockPagableDataSection
+impl <=DISPATCH unsafe MmLockPagableSectionByHandle(*mut c_void) => loader::MmLockPagableSectionByHandle
+impl <=APC unsafe MmPageEntireDriver(*mut c_void) -> *mut c_void => loader::MmPageEntireDriver
+impl <=APC unsafe MmResetDriverPaging(*mut c_void) => loader::MmResetDriverPaging
+impl <=DISPATCH unsafe MmUnlockPagableImageSection(*mut c_void) => loader::MmUnlockPagableImageSection

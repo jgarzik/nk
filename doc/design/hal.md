@@ -7,7 +7,7 @@ Part of NK's design ([DESIGN.md](../DESIGN.md)): the principles there apply.
 In Windows 10 19045, `hal.dll` is a forwarder shell into `ntoskrnl.exe`; NK serves both names from one image (`nkkrnl.exe`). `hal` mediates platform firmware, ACPI tables and fixed hardware registers, AML I/O port sandboxing, HAL dispatch tables (`HalDispatchTable`, `HalPrivateDispatchTable`, and the HAL ACPI table), interrupt-target queries, and UEFI runtime services (`GetVariable`/`SetVariable`, `ResetSystem`).
 
 - **Pure logic (`lib/acpi/`, `lib/hal/`):** ACPI table lookup (`lookup.rs`), FADT PM register-block decoding (`pm_registers.rs`), x86 ACPI device interrupt rules (`nk_hal::x86`).
-- **Kernel glue (`kernel/hal/`, `kernel/ex/firmware.rs`):** `dispatch.rs`, `acpi.rs`, `pm.rs`, `bus.rs`, `sysinfo.rs`, `target.rs`, `query.rs`, `platform.rs`, `firmware.rs`.
+- **Kernel glue (`kernel/hal/`, `kernel/executive/firmware.rs`):** `dispatch.rs`, `acpi.rs`, `pm.rs`, `bus.rs`, `sysinfo.rs`, `target.rs`, `query.rs`, `platform.rs`, `firmware.rs`.
 
 ---
 
@@ -43,11 +43,11 @@ sequenceDiagram
   - `HalGetInterruptTargetInformation`, `HalGetProcessorIdByNtNumber`, `HalConvertDeviceIdtToIrql`, and `HalGetMessageRoutingInfo` expose physical-destination APIC IDs (x86-64) or 32-bit `MPIDR` affinities (arm64) and direct unremapped MSI routing.
   - Secondary interrupt controllers (e.g., GPIO behind another IRQ) are absent: `HalIsInterruptTypeSecondary` returns false and secondary-interrupt queries return Windows' absent failure status.
   - `HalGetMemoryCachingRequirements` reports an empty firmware caching table.
-- **UEFI runtime & firmware variables (`kernel/hal/variables.rs`, `kernel/ex/firmware.rs`):**
+- **UEFI runtime & firmware variables (`kernel/hal/variables.rs`, `kernel/executive/firmware.rs`):**
   - All UEFI runtime calls (`ResetSystem`, `GetTime`, `GetVariable`, `SetVariable`, `QueryVariableInfo`) run through `arch::firmware_call`, saving/restoring FPU/SIMD state via aligned `arch::XSaveArea` (x86-64; `q0..q31` + `FPCR`/`FPSR` on arm64) and switching to the System `arch::PageTableRoot` where UEFI runtime regions are identity-mapped ([BOOT.md](../BOOT.md)).
   - DMA adapter channels and uncached common-buffer aliases (`kernel/hal/dma.rs`) use RAII owners (`MapRegisters(PoolBox<Registers>)` holding `OwnedFrame` bounce slots and `UncachedCommon`), and read optional driver-supplied address/cache bounds by value via `read_unaligned()` without forming references into driver memory.
   - Variable services serialize under a `PASSIVE_LEVEL` `PushLock` (never a `DISPATCH_LEVEL` spinlock), pin the caller to CPU 0 (BSP) for the duration of the firmware call, reject `UserMode` callers on the kernel-only `Nt{Get,Query}EnvironmentVariable*Ex` exports with `STATUS_PRIVILEGE_NOT_HELD`, and stage caller buffers into non-paged kernel memory before switching CR3. `ZwSetSystemInformation(75)` records ACPI firmware-table providers (`acpi.sys`).
-- **Boot-visible HAL/KD variables (`kernel/kd/variables.rs`):** `Mm64BitPhysicalAddress = true`, `InitSafeBootMode = 0`, `KdDebuggerEnabled = false`, `KdDebuggerNotPresent = true`, and `KdComPortInUse` publishes NK's serial console port so `acpi.sys` and `serial.sys` never claim COM1.
+- **Boot-visible HAL/KD variables (`kernel/debug/variables.rs`):** `Mm64BitPhysicalAddress = true`, `InitSafeBootMode = 0`, `KdDebuggerEnabled = false`, `KdDebuggerNotPresent = true`, and `KdComPortInUse` publishes NK's serial console port so `acpi.sys` and `serial.sys` never claim COM1.
 
 ---
 
@@ -66,4 +66,4 @@ sequenceDiagram
 ## Pointers
 
 - Pure logic: `lib/acpi/`, `lib/hal/`, `lib/ntabi/hal.rs`
-- Kernel implementation: `kernel/hal/` (`dispatch.rs`, `acpi.rs`, `pm.rs`, `bus.rs`, `sysinfo.rs`, `target.rs`, `query.rs`, `platform.rs`), `kernel/ex/firmware.rs`
+- Kernel implementation: `kernel/hal/` (`dispatch.rs`, `acpi.rs`, `pm.rs`, `bus.rs`, `sysinfo.rs`, `target.rs`, `query.rs`, `platform.rs`), `kernel/executive/firmware.rs`

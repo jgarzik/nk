@@ -10,8 +10,8 @@ use super::{
     send, send_referenced, set_file_info_access, set_volume_info_access, setup_device_buffer,
     submit, system_buffer_as,
 };
-use crate::ob::object::{self, ObRef};
-use crate::svc::capture::{PreviousMode, Requestor, UserInBuf, UserOutBuf};
+use crate::object::object::{self, ObRef};
+use crate::syscall::capture::{PreviousMode, Requestor, UserInBuf, UserOutBuf};
 use alloc::vec::Vec;
 use core::ffi::c_void;
 use nk_ntabi::io::*;
@@ -129,7 +129,8 @@ pub(crate) unsafe fn set_information_as(
         }
         // SAFETY: fault-protected capture of `FILE_RENAME_INFORMATION`.
         let cap = unsafe {
-            crate::svc::capture::UserInBuf::new_result(input.ptr(), Ok(input.len), rq).capture_all()
+            crate::syscall::capture::UserInBuf::new_result(input.ptr(), Ok(input.len), rq)
+                .capture_all()
         }
         .map_err(IoError::Refused)?;
         let replace = if matches!(class, 10 | 11) {

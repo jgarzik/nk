@@ -3,9 +3,9 @@
 //! `-vga std` `PCI\CC_0300`), and `BasicRender.sys` (`ROOT\BasicRender`).
 
 use crate::io::driver;
-use crate::ldr;
+use crate::loader;
 use crate::pnp::node::{self, State};
-use crate::svc::zw::{ZwQuerySystemInformation, ZwSetSystemInformation};
+use crate::syscall::zw::{ZwQuerySystemInformation, ZwSetSystemInformation};
 use crate::test::{Group, Report};
 use alloc::vec::Vec;
 use nk_bootinfo::BootInfo;
@@ -88,7 +88,7 @@ fn run(r: &mut Report, info: &BootInfo) {
     ];
     let mut missing = Vec::new();
     for name in needed {
-        if ldr::module_named(name).is_none() {
+        if loader::module_named(name).is_none() {
             missing.push(name);
         }
     }
@@ -142,7 +142,7 @@ fn run(r: &mut Report, info: &BootInfo) {
     // 3. Demand-load `condrv.sys` via `NtSetSystemInformation(132 /* SystemConsoleInformation */)`.
     // SAFETY: class 132 accepts null/0 to demand-load `condrv.sys`.
     let st_con = unsafe { ZwSetSystemInformation(132, core::ptr::null_mut(), 0) };
-    let con_loaded = ldr::module_named("condrv.sys").is_some();
+    let con_loaded = loader::module_named("condrv.sys").is_some();
     let con_running = driver::running("ConDrv").is_some();
     if st_con != STATUS_SUCCESS || !con_loaded || !con_running {
         r.fail(
@@ -160,7 +160,7 @@ fn run(r: &mut Report, info: &BootInfo) {
     // `NtSetSystemInformation(38 /* SystemExtendServiceTableInformation */)` while
     // attached to a Session-0 user process (whose PEB carries `ApiSetMap` at +0x68,
     // matching how `smss.exe` invokes class 38).
-    let host_proc = match crate::ps::user::create_suspended_process(
+    let host_proc = match crate::process::user::create_suspended_process(
         info,
         "\\SystemRoot\\System32\\nkt.exe",
         "\\SystemRoot\\System32\\nkt.exe",
@@ -185,15 +185,15 @@ fn run(r: &mut Report, info: &BootInfo) {
     let mut apc_state = core::mem::MaybeUninit::<nk_ntabi::ke::KAPC_STATE>::zeroed();
     // SAFETY: `host_proc` is a live user `EPROCESS` with mapped `PEB.ApiSetMap`.
     let st_w32 = unsafe {
-        crate::ps::process::KeStackAttachProcess(host_proc.as_ptr(), apc_state.as_mut_ptr());
+        crate::process::process::KeStackAttachProcess(host_proc.as_ptr(), apc_state.as_mut_ptr());
         let st =
             ZwSetSystemInformation(38, (&raw mut us).cast(), size_of::<UNICODE_STRING>() as u32);
-        crate::ps::process::KeUnstackDetachProcess(apc_state.as_mut_ptr());
+        crate::process::process::KeUnstackDetachProcess(apc_state.as_mut_ptr());
         st
     };
-    let w32k = ldr::module_named("win32k.sys").is_some();
-    let w32kbase = ldr::module_named("win32kbase.sys").is_some();
-    let w32kfull = ldr::module_named("win32kfull.sys").is_some();
+    let w32k = loader::module_named("win32k.sys").is_some();
+    let w32kbase = loader::module_named("win32kbase.sys").is_some();
+    let w32kfull = loader::module_named("win32kfull.sys").is_some();
     if st_w32 != STATUS_SUCCESS || !w32k || !w32kbase || !w32kfull {
         r.fail(
             "display.win32k",

@@ -2,6 +2,6 @@
 # alone, the same byte for every object of the type.
 scenario: x86_64
 fails: ob.types
-file: lib/ob/header.rs
+file: lib/object/header.rs
 replace:     index ^ cookie ^ (header >> 8) as u8
 with:     index ^ cookie ^ (header >> 63 >> 1) as u8

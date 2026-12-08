@@ -4,5 +4,5 @@
 # whatever touches the freed token first, not in a verdict.
 scenario: x86_64
 fails: scenario
-file: kernel/se/impersonate.rs
+file: kernel/security/impersonate.rs
 remove:                 bits.fetch_and(!ACTIVE_IMPERSONATION_INFO, Ordering::AcqRel);

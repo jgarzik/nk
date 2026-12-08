@@ -23,10 +23,10 @@
 
 #![allow(non_snake_case)]
 
-use crate::ke::seh::{self, Guard};
-use crate::ke::{Rank, SpinLock};
-use crate::mm::pool;
-use crate::ob::object;
+use crate::kcore::seh::{self, Guard};
+use crate::kcore::{Rank, SpinLock};
+use crate::memory::pool;
+use crate::object::object;
 use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -67,7 +67,7 @@ fn finish_call(id: u64, me: usize) {
         // SAFETY: `refs` are the removed registration's own OB references.
         unsafe { release_refs(refs) };
         if let Some(ev) = waiter {
-            crate::ob::event::signal_event_ref(&ev);
+            crate::object::event::signal_event_ref(&ev);
         }
     }
 }
@@ -86,7 +86,7 @@ unsafe fn undo_call(context: *mut c_void) {
 /// Call `callback(structure, context)` for the registration `id` of `category`,
 /// if it is still registered.
 fn call(id: u64, category: u32, structure: *mut c_void) {
-    let me = crate::ke::pcr::current_thread() as usize;
+    let me = crate::kcore::pcr::current_thread() as usize;
     let Some(active) = REGISTRATIONS.lock().begin_call(id, category, me) else {
         return;
     };
@@ -114,7 +114,7 @@ fn tell(ids: &[u64], class: &[u8; 16], link: &str, arrived: bool) {
     if ids.is_empty() {
         return;
     }
-    crate::ke::irql::expect_passive("a Plug and Play notification");
+    crate::kcore::irql::expect_passive("a Plug and Play notification");
     // The structure and the name are the callbacks' to read during the
     // call: in the pool, reached by pointer only.
     let mut name: Vec<u16> = link.encode_utf16().chain([0]).collect();
@@ -210,7 +210,7 @@ unsafe extern "C" fn drain_queue(parameter: *mut c_void) {
         };
         if !wake_waiters.is_empty() {
             for ev in wake_waiters {
-                crate::ob::event::signal_event_ref(&ev);
+                crate::object::event::signal_event_ref(&ev);
             }
         }
         let Some(event) = next else {
@@ -271,12 +271,12 @@ fn enqueue_event(event: NotifyEvent) {
         // SAFETY: plain C struct initialised immediately below.
         let mut work =
             alloc::boxed::Box::new(unsafe { core::mem::zeroed::<nk_ntabi::ex::WORK_QUEUE_ITEM>() });
-        work.WorkerRoutine = crate::ke::seh::DriverFn::some(drain_queue);
+        work.WorkerRoutine = crate::kcore::seh::DriverFn::some(drain_queue);
         let item = alloc::boxed::Box::into_raw(work);
         // SAFETY: `item` is uniquely owned before queueing to the work queue.
         unsafe { (*item).Parameter = item.cast() };
         // SAFETY: `item` stays allocated until `drain_queue` frees it.
-        unsafe { crate::ex::work::ExQueueWorkItem(item, nk_ntabi::ex::DELAYED_WORK_QUEUE) };
+        unsafe { crate::executive::work::ExQueueWorkItem(item, nk_ntabi::ex::DELAYED_WORK_QUEUE) };
     }
 }
 
@@ -290,9 +290,9 @@ pub(crate) fn wait_idle() {
                 return;
             }
         }
-        let Some(ev) = crate::ob::create_notification_event_ref() else {
+        let Some(ev) = crate::object::create_notification_event_ref() else {
             // SAFETY: relative fallback delay if event allocation fails.
-            unsafe { crate::ke::wait::wait(None, Some(-10_000)) };
+            unsafe { crate::kcore::wait::wait(None, Some(-10_000)) };
             continue;
         };
         let parked = {
@@ -307,7 +307,7 @@ pub(crate) fn wait_idle() {
         if !parked {
             return;
         }
-        crate::ob::event::wait_event_ref(&ev);
+        crate::object::event::wait_event_ref(&ev);
     }
 }
 
@@ -368,7 +368,7 @@ pub(crate) unsafe extern "C" fn IoRegisterPlugPlayNotification(
     context: usize,
     handle: *mut *mut c_void,
 ) -> NTSTATUS {
-    crate::ke::irql::expect_passive("IoRegisterPlugPlayNotification");
+    crate::kcore::irql::expect_passive("IoRegisterPlugPlayNotification");
     let class = match category {
         EVENT_CATEGORY_DEVICE_INTERFACE_CHANGE => {
             if data.is_null() {
@@ -444,12 +444,12 @@ pub(crate) unsafe extern "C" fn IoUnregisterPlugPlayNotificationEx(
     handle: *mut c_void,
 ) -> NTSTATUS {
     let id = handle.addr() as u64;
-    let me = crate::ke::pcr::current_thread() as usize;
+    let me = crate::kcore::pcr::current_thread() as usize;
     // Pre-allocate the notification event outside `REGISTRATIONS` (a spinlock
     // at DISPATCH) only when we can wait at `PASSIVE_LEVEL`. Keep `waiter_ev`
     // in an outer binding so it drops strictly after `REGISTRATIONS` unlocks.
-    let mut waiter_ev = (crate::ke::irql::current() == crate::ke::irql::PASSIVE_LEVEL)
-        .then(crate::ob::create_notification_event_ref)
+    let mut waiter_ev = (crate::kcore::irql::current() == crate::kcore::irql::PASSIVE_LEVEL)
+        .then(crate::object::create_notification_event_ref)
         .flatten();
     let mut parked_ev: Option<object::ObRef<KEVENT>> = None;
     let outcome = {
@@ -466,20 +466,20 @@ pub(crate) unsafe extern "C" fn IoUnregisterPlugPlayNotificationEx(
         Unregistered::WhenItReturns => None,
         Unregistered::Gone(refs) => Some(refs),
         Unregistered::Wait => {
-            crate::ke::irql::expect_passive("IoUnregisterPlugPlayNotificationEx");
+            crate::kcore::irql::expect_passive("IoUnregisterPlugPlayNotificationEx");
             if let Some(ev) = parked_ev {
-                crate::ob::event::wait_event_ref(&ev);
+                crate::object::event::wait_event_ref(&ev);
             }
             None
         }
         Unregistered::WaitFallback => {
-            crate::ke::irql::expect_passive("IoUnregisterPlugPlayNotificationEx");
+            crate::kcore::irql::expect_passive("IoUnregisterPlugPlayNotificationEx");
             loop {
                 if let Some(refs) = REGISTRATIONS.lock().try_finalize_fallback(id) {
                     break Some(refs);
                 }
                 // SAFETY: relative fallback delay if event allocation failed.
-                unsafe { crate::ke::wait::wait(None, Some(-10_000)) };
+                unsafe { crate::kcore::wait::wait(None, Some(-10_000)) };
             }
         }
     };
@@ -596,7 +596,7 @@ unsafe fn report(
     )]
     // SAFETY: plain C struct initialized immediately below.
     let mut item: nk_ntabi::ex::WORK_QUEUE_ITEM = unsafe { core::mem::zeroed() };
-    item.WorkerRoutine = crate::ke::seh::DriverFn::some(deliver);
+    item.WorkerRoutine = crate::kcore::seh::DriverFn::some(deliver);
     item.Parameter = block.cast();
     // SAFETY: `device` is a live PDO referenced until `ReportGuard::drop`.
     unsafe { object::reference(device.cast()) };
@@ -646,7 +646,7 @@ pub(crate) unsafe extern "C" fn IoReportTargetDeviceChangeAsynchronous(
                 .cast::<nk_ntabi::ex::WORK_QUEUE_ITEM>();
             // SAFETY: `block` holds an initialized `Report` whose work item stays alive until `deliver`.
             unsafe {
-                crate::ex::work::ExQueueWorkItem(item, nk_ntabi::ex::DELAYED_WORK_QUEUE);
+                crate::executive::work::ExQueueWorkItem(item, nk_ntabi::ex::DELAYED_WORK_QUEUE);
             }
             STATUS_PENDING
         }

@@ -369,10 +369,10 @@ nk_seh_no_unwind:
     add rsp, 0x28
     ret
 "#,
-    c_handler = sym crate::ke::seh::__C_specific_handler,
+    c_handler = sym crate::kcore::seh::__C_specific_handler,
     filter = sym crate::selftest::except::filter,
     finally = sym crate::selftest::except::finally,
-    local_unwind = sym crate::ke::seh::_local_unwind,
+    local_unwind = sym crate::kcore::seh::_local_unwind,
     registers_lost = const REGISTERS_LOST,
 );
 

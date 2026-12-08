@@ -9,7 +9,7 @@
 
 #![allow(non_snake_case)]
 
-use crate::ke::seh::{self, DriverCall, DriverFn, Guard};
+use crate::kcore::seh::{self, DriverCall, DriverFn, Guard};
 use core::cmp::Ordering;
 use core::ffi::c_void;
 use core::mem::size_of;
@@ -26,7 +26,7 @@ mod adapter {
     use core::ffi::c_void;
     use core::ptr::addr_of_mut;
 
-    use crate::ke::seh::{DriverCall, Guard};
+    use crate::kcore::seh::{DriverCall, Guard};
     use nk_ntabi::rtl::{
         GENERIC_GREATER_THAN, GENERIC_LESS_THAN, RTL_AVL_TABLE, RTL_AVL_TREE, RTL_BALANCED_LINKS,
         RTL_BALANCED_NODE, RTL_RB_TREE,

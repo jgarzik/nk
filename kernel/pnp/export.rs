@@ -103,7 +103,7 @@ pub(super) fn property(found: &Node, which: u32) -> Option<Vec<u8>> {
             wide_bytes(plain)
         })
     };
-    let raw = |name: &str| crate::cm::read(&key, name).ok().map(|(_, data)| data);
+    let raw = |name: &str| crate::registry::read(&key, name).ok().map(|(_, data)| data);
     let filled = |bytes: &Vec<u8>| (!bytes.is_empty()).then(|| bytes.clone());
     match which {
         DEVICE_DESCRIPTION => string("DeviceDesc"),
@@ -255,7 +255,7 @@ pub(crate) unsafe extern "C" fn IoOpenDeviceRegistryKey(
                 None => return STATUS_OBJECT_NAME_NOT_FOUND,
             }
         }
-        _ if key_type & REGKEY_CURRENT_HWPROFILE != 0 => crate::kd::bugcheck(format_args!(
+        _ if key_type & REGKEY_CURRENT_HWPROFILE != 0 => crate::debug::bugcheck(format_args!(
             "IoOpenDeviceRegistryKey: NK has no hardware profiles (key type {key_type:#x} for {})",
             found.instance
         )),
@@ -263,8 +263,13 @@ pub(crate) unsafe extern "C" fn IoOpenDeviceRegistryKey(
     };
     let name: Vec<u16> = path.encode_utf16().collect();
     // SAFETY: `IoOpenDeviceRegistryKey` is a kernel-mode driver export.
-    let rq = unsafe { crate::svc::capture::Requestor::kernel() };
-    match crate::cm::open_or_create_key_for(key_type == REGKEY_DEVICE, &name, desired_access, &rq) {
+    let rq = unsafe { crate::syscall::capture::Requestor::kernel() };
+    match crate::registry::open_or_create_key_for(
+        key_type == REGKEY_DEVICE,
+        &name,
+        desired_access,
+        &rq,
+    ) {
         Ok(h) => {
             // SAFETY: `handle` is the caller's writable output pointer.
             unsafe { handle.write(h) };
@@ -294,14 +299,14 @@ pub(crate) unsafe extern "C" fn IoInvalidateDeviceState(device: *mut DEVICE_OBJE
     // SAFETY: per the contract.
     unsafe { crate::io::device::check(device, "IoInvalidateDeviceState") };
     if node::get(device as usize).is_none() {
-        crate::kd::bugcheck(format_args!(
+        crate::debug::bugcheck(format_args!(
             "0x000000CA PNP_DETECTED_FATAL_ERROR: IoInvalidateDeviceState for {device:p}, \
              which is not a physical device object"
         ));
     }
-    if crate::kd::trace_miss() {
+    if crate::debug::trace_miss() {
         kprintln!("pnp-miss: IoInvalidateDeviceState({device:p})");
-        crate::kd::dump_stack_trace("pnp-miss");
+        crate::debug::dump_stack_trace("pnp-miss");
     }
     // SAFETY: `device` is a live physical device object validated above.
     unsafe { engine::requery_later(device) };
@@ -322,7 +327,7 @@ pub(crate) unsafe extern "C" fn IoGetDeviceNumaNode(
     if device.is_null() || node::get(device as usize).is_none() {
         return STATUS_INVALID_PARAMETER;
     }
-    if crate::ke::smp::KeQueryHighestNodeNumber() != 0 {
+    if crate::kcore::smp::KeQueryHighestNodeNumber() != 0 {
         return STATUS_NOT_FOUND;
     }
     // SAFETY: per the contract.
@@ -383,7 +388,7 @@ pub(crate) unsafe extern "C" fn IoSetDevicePropertyData(
     let key = unsafe { key.read_unaligned() };
     let path = property_key(&found, &key);
     if kind == DEVPROP_TYPE_EMPTY {
-        return match crate::cm::delete_tree(&path) {
+        return match crate::registry::delete_tree(&path) {
             Ok(()) => STATUS_SUCCESS,
             Err(status) => status,
         };
@@ -393,7 +398,7 @@ pub(crate) unsafe extern "C" fn IoSetDevicePropertyData(
         // SAFETY: `data` is readable for `size` bytes per caller contract.
         unsafe { data.copy_to_nonoverlapping(value.as_mut_ptr(), value.len()) };
     }
-    match crate::cm::write_path(
+    match crate::registry::write_path(
         &path,
         &[("", DEVPROP_REGISTRY_TYPE | (kind & 0xFFFF), &value)],
     ) {
@@ -454,7 +459,7 @@ pub(crate) unsafe extern "C" fn IoGetDevicePropertyData(
     }
     // SAFETY: `key` is a non-null caller-supplied `DEVPROPKEY` (may be unaligned).
     let key = unsafe { key.read_unaligned() };
-    let (stored, value) = match crate::cm::read(&property_key(&found, &key), "") {
+    let (stored, value) = match crate::registry::read(&property_key(&found, &key), "") {
         Ok(set) => set,
         Err(_) => match computed(&found, &key) {
             Some(derived) => derived,
@@ -527,7 +532,7 @@ pub(super) fn computed(found: &Node, key: &DEVPROPKEY) -> Option<(u32, Vec<u8>)>
 /// `device` is a live device object.
 pub(crate) unsafe fn device_name(device: *mut DEVICE_OBJECT) -> Option<String> {
     // SAFETY: `device` is a live `DEVICE_OBJECT` whose object header precedes its body.
-    let info = unsafe { crate::ob::object::name_info(device.cast()) };
+    let info = unsafe { crate::object::object::name_info(device.cast()) };
     if info.is_null() {
         return None;
     }

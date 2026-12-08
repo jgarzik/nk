@@ -8,7 +8,7 @@
 
 #![allow(non_snake_case)]
 
-use crate::ke::wait;
+use crate::kcore::wait;
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicI32, AtomicU8, Ordering};
 use nk_ntabi::io::IO_REMOVE_LOCK;
@@ -50,7 +50,7 @@ pub(crate) unsafe extern "C" fn IoInitializeRemoveLockEx(
         (*lock).IoCount.store(1, Ordering::Relaxed);
         wait::init_event_raw(
             &raw mut (*lock).RemoveEvent,
-            crate::ke::EventKind::Synchronization,
+            crate::kcore::EventKind::Synchronization,
             false,
         );
     }

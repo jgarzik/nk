@@ -2,7 +2,7 @@
 //! `fastfat.sys`) verification.
 
 use crate::io::file::{self, OpenRequest};
-use crate::ob::handle;
+use crate::object::handle;
 use crate::rtl::crt::_wcsupr;
 use crate::test::{Group, Report};
 use alloc::vec::Vec;
@@ -18,7 +18,7 @@ pub(super) static GROUP: Group = Group {
 
 fn exists(name: &str) -> bool {
     let wide: Vec<u16> = name.encode_utf16().collect();
-    crate::ob::lookup(None, &wide).is_ok_and(|(_, rest)| rest.is_empty())
+    crate::object::lookup(None, &wide).is_ok_and(|(_, rest)| rest.is_empty())
 }
 
 fn ramdisk_and_wim() -> Result<(), &'static str> {
@@ -100,11 +100,11 @@ fn ramdisk_and_wim() -> Result<(), &'static str> {
     // PDO and exposes `\GLOBAL??\Ramdisk287454020` (where `287454020 == 0x11223344`).
     crate::pnp::settle();
     let ram_dev = "\\GLOBAL??\\Ramdisk287454020";
-    let deadline = crate::ke::time::interrupt_time() + 50_000_000;
-    while !exists(ram_dev) && crate::ke::time::interrupt_time() < deadline {
+    let deadline = crate::kcore::time::interrupt_time() + 50_000_000;
+    while !exists(ram_dev) && crate::kcore::time::interrupt_time() < deadline {
         crate::pnp::settle();
-        crate::ke::thread::yield_now();
-        crate::ke::time::stall(20_000);
+        crate::kcore::thread::yield_now();
+        crate::kcore::time::stall(20_000);
     }
     if !exists(ram_dev) {
         return Err("ramdisk.sys did not expose \\GLOBAL??\\Ramdisk287454020");
@@ -290,7 +290,7 @@ fn ramdisk_and_wim() -> Result<(), &'static str> {
 fn run(r: &mut Report, _boot: &BootInfo) {
     crate::test::keeps_what_it_started();
     for drv in ["ramdisk.sys", "fltmgr.sys", "wimmount.sys", "fastfat.sys"] {
-        if crate::ldr::boot_file(drv).is_none() {
+        if crate::loader::boot_file(drv).is_none() {
             r.skip_rest(format_args!("module {drv} not provided"));
             return;
         }

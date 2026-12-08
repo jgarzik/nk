@@ -10,12 +10,12 @@ use crate::io::interrupt::{
     self as device, IoConnectInterruptEx, IoDisconnectInterruptEx, IoReportInterruptActive,
     IoReportInterruptInactive, Resource,
 };
-use crate::ke::kinterrupt::{
+use crate::kcore::kinterrupt::{
     self, IoGetAffinityInterrupt, KeAcquireInterruptSpinLock, KeReleaseInterruptSpinLock,
     KeSynchronizeExecution,
 };
-use crate::ke::kspin::KeGetCurrentIrql;
-use crate::ke::{self, irql};
+use crate::kcore::kspin::KeGetCurrentIrql;
+use crate::kcore::{self, irql};
 use crate::test::{Group, Report};
 use core::ffi::c_void;
 use core::mem::MaybeUninit;
@@ -102,7 +102,7 @@ impl<'a> Served<'a> {
             self.unlocked.fetch_add(1, Ordering::Relaxed);
         }
         self.processor
-            .store(ke::pcr::current_processor() as usize, Ordering::Relaxed);
+            .store(kcore::pcr::current_processor() as usize, Ordering::Relaxed);
     }
 }
 
@@ -157,14 +157,14 @@ fn wait_for(done: impl Fn() -> bool) -> bool {
         if done() {
             return true;
         }
-        ke::time::stall(100);
+        kcore::time::stall(100);
     }
     done()
 }
 
 /// Long enough for an interrupt that is going to arrive to arrive.
 fn settle() {
-    ke::time::stall(20_000);
+    kcore::time::stall(20_000);
 }
 
 /// Stands for a physical device object: `io::interrupt` knows devices
@@ -208,7 +208,7 @@ fn connect_fully(
         IO_CONNECT_INTERRUPT_FULLY_SPECIFIED_PARAMETERS {
             PhysicalDeviceObject: device_object(&DEVICE_A),
             InterruptObject: &raw mut interrupt,
-            ServiceRoutine: crate::ke::seh::DriverFn::some(serve),
+            ServiceRoutine: crate::kcore::seh::DriverFn::some(serve),
             ServiceContext: served.context(),
             SpinLock: lock,
             SynchronizeIrql: synchronize_irql,
@@ -248,7 +248,7 @@ fn translate(line: Line) -> Result<(u32, u8), &'static str> {
         if !(3..=11).contains(&first.level) {
             return Err("the IRQL is not a device IRQL");
         }
-        if first.affinity.count_ones() != 1 || first.affinity & ke::smp::online() == 0 {
+        if first.affinity.count_ones() != 1 || first.affinity & kcore::smp::online() == 0 {
             return Err("the affinity is not one running processor");
         }
         let info = routing::info(first.vector).ok_or("the vector is not known")?;
@@ -312,7 +312,7 @@ fn line(source: &InterruptTestSource) -> Result<(u32, u8, usize), &'static str> 
             IO_CONNECT_INTERRUPT_LINE_BASED_PARAMETERS {
                 PhysicalDeviceObject: pdo,
                 InterruptObject: &raw mut interrupt,
-                ServiceRoutine: crate::ke::seh::DriverFn::some(serve),
+                ServiceRoutine: crate::kcore::seh::DriverFn::some(serve),
                 ServiceContext: served.context(),
                 SpinLock: core::ptr::null_mut(),
                 SynchronizeIrql: 0,
@@ -411,7 +411,7 @@ unsafe extern "C" fn synchronized(context: *mut c_void) -> u8 {
     );
     let before = s.served.calls();
     s.source.fire();
-    ke::time::stall(5_000);
+    kcore::time::stall(5_000);
     s.served_during
         .store(s.served.calls() - before, Ordering::Relaxed);
     0x5A
@@ -474,7 +474,7 @@ fn synchronize(source: &InterruptTestSource) -> Result<u8, &'static str> {
                 let old = KeAcquireInterruptSpinLock(interrupt);
                 let held_irql = KeGetCurrentIrql();
                 source.fire();
-                ke::time::stall(5_000);
+                kcore::time::stall(5_000);
                 let during = served.calls();
                 KeReleaseInterruptSpinLock(interrupt, old);
                 (held_irql, during)
@@ -614,12 +614,12 @@ fn message(source: Option<&InterruptTestSource>) -> Result<Messages, &'static st
             IO_CONNECT_INTERRUPT_MESSAGE_BASED_PARAMETERS {
                 PhysicalDeviceObject: pdo,
                 ConnectionContext: core::ptr::from_mut(context),
-                MessageServiceRoutine: crate::ke::seh::DriverFn::some(serve_message),
+                MessageServiceRoutine: crate::kcore::seh::DriverFn::some(serve_message),
                 ServiceContext: served.context(),
                 SpinLock: core::ptr::null_mut(),
                 SynchronizeIrql: 0,
                 FloatingSave: 0,
-                FallBackServiceRoutine: crate::ke::seh::DriverFn::some(serve),
+                FallBackServiceRoutine: crate::kcore::seh::DriverFn::some(serve),
             },
         );
         // SAFETY: the parameters are whole and their pointers live.
@@ -764,7 +764,7 @@ fn refused() -> Result<(), &'static str> {
         IO_CONNECT_INTERRUPT_LINE_BASED_PARAMETERS {
             PhysicalDeviceObject: device_object(&DEVICE_B),
             InterruptObject: &raw mut interrupt,
-            ServiceRoutine: crate::ke::seh::DriverFn::some(serve),
+            ServiceRoutine: crate::kcore::seh::DriverFn::some(serve),
             ServiceContext: served.context(),
             SpinLock: core::ptr::null_mut(),
             SynchronizeIrql: 0,

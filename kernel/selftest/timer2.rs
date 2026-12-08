@@ -13,7 +13,7 @@ static GROUP: Group = Group {
 };
 
 fn run(r: &mut Report, _: &BootInfo) {
-    match crate::ke::timer2::self_test() {
+    match crate::kcore::timer2::self_test() {
         Ok(calls) => r.ok_with("timer.timer2", format_args!("{calls} callbacks")),
         Err(why) => r.fail("timer.timer2", format_args!("{why}")),
     }

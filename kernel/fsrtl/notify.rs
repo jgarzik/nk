@@ -14,13 +14,13 @@
 #![allow(non_snake_case)]
 
 use crate::io::irp;
-use crate::ke::mutex::{
+use crate::kcore::mutex::{
     ExAcquireFastMutexUnsafe, ExReleaseFastMutexUnsafe, KeInitializeGuardedMutex,
 };
-use crate::ke::seh::{self, Guard};
-use crate::ke::thread;
-use crate::ke::{Rank, SpinLock, thread::Thread};
-use crate::mm::pool;
+use crate::kcore::seh::{self, Guard};
+use crate::kcore::thread;
+use crate::kcore::{Rank, SpinLock, thread::Thread};
+use crate::memory::pool;
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
@@ -127,7 +127,7 @@ unsafe fn acquire_sync(sync: *mut c_void) {
     unsafe {
         let owner = AtomicPtr::from_ptr(&raw mut (*s).owner);
         if owner.load(Ordering::Acquire) != me {
-            crate::ke::mutex::enter_critical_region();
+            crate::kcore::mutex::enter_critical_region();
             ExAcquireFastMutexUnsafe(&raw mut (*s).mutex);
             owner.store(me, Ordering::Release);
         }
@@ -149,7 +149,7 @@ unsafe fn release_sync(sync: *mut c_void) {
             AtomicPtr::from_ptr(&raw mut (*s).owner)
                 .store(core::ptr::null_mut(), Ordering::Release);
             ExReleaseFastMutexUnsafe(&raw mut (*s).mutex);
-            crate::ke::mutex::leave_critical_region();
+            crate::kcore::mutex::leave_critical_region();
         }
     }
 }

@@ -8,8 +8,8 @@
 
 use super::testdisk::{self, Fault, TestDisk};
 use crate::io::file::{self, IoError, IoResult, OpenRequest};
-use crate::ke::thread;
-use crate::mm::PAGE_SIZE;
+use crate::kcore::thread;
+use crate::memory::PAGE_SIZE;
 use crate::test::{Group, Report};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -717,7 +717,7 @@ pub(super) fn disk_io(name: &str, beyond: Beyond) -> Result<Counts, &'static str
 fn requestor() -> Result<u32, &'static str> {
     let _disk = TestDisk::new()?;
     let disk = Disk::open(testdisk::NAME)?;
-    let passive = crate::ke::irql::PASSIVE_LEVEL;
+    let passive = crate::kcore::irql::PASSIVE_LEVEL;
     let sector = SECTOR as u64;
     // A read of sixteen sectors into a buffer that starts 0x234 bytes
     // into a page: three pages.
@@ -809,7 +809,7 @@ fn requestor() -> Result<u32, &'static str> {
         share_access: 0x3,
         ..OpenRequest::new(testdisk::NAME)
     };
-    let (user, _) = file::open_for(&user_req, &crate::svc::capture::Requestor::user())
+    let (user, _) = file::open_for(&user_req, &crate::syscall::capture::Requestor::user())
         .map_err(|_| "user mode could not open the disk")?;
     let outcome = (|| {
         let memory = super::UserMemory::new(super::USER_OUTPUT, &[0; 2 * PAGE_SIZE])?;

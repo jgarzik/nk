@@ -12,7 +12,7 @@
 use super::resources;
 use crate::io::file::{self, IoResult};
 use crate::io::service;
-use crate::ldr;
+use crate::loader;
 use crate::test::{Group, Report};
 use nk_bootinfo::BootInfo;
 use nk_ntabi::status::*;
@@ -49,7 +49,7 @@ fn cancelled(opened: u64) -> Result<u32, &'static str> {
         if seen != 0 {
             break;
         }
-        crate::ke::time::stall(16_000);
+        crate::kcore::time::stall(16_000);
         let mut buffers = [[0xEEu8; 4]; READS];
         let mut pending = alloc::vec::Vec::new();
         for buffer in &mut buffers {
@@ -125,7 +125,7 @@ fn cycle(whole_read: bool) -> Result<(), &'static str> {
 }
 
 fn run(r: &mut Report, _: &BootInfo) {
-    if ldr::boot_file("cancel.sys").is_none() {
+    if loader::boot_file("cancel.sys").is_none() {
         return r.skip_rest(format_args!("module cancel.sys not provided"));
     }
     let before = resources();

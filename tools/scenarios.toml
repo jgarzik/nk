@@ -69,7 +69,7 @@ canonical = true
 [x86_64-smp1]
 arch = "x86_64"
 tier = "gate"
-paths = ["kernel/ke/", "kernel/arch/x86_64/", "kernel/hal/", "lib/ke/"]
+paths = ["kernel/kcore/", "kernel/arch/x86_64/", "kernel/hal/", "lib/kcore/"]
 smp = 1
 golden = "x86_64"
 
@@ -86,13 +86,13 @@ golden = "aarch64"
 [x86_64-ke-apc]
 arch = "x86_64"
 tier = "gate"
-paths = ["kernel/ke/apc.rs", "kernel/ke/wait.rs", "kernel/ke/interrupt.rs", "lib/ke/apc.rs"]
+paths = ["kernel/kcore/apc.rs", "kernel/kcore/wait.rs", "kernel/kcore/interrupt.rs", "lib/kcore/apc.rs"]
 cmdline = "test=ke.apc.*"
 
 [x86_64-ke-apc-smp1]
 arch = "x86_64"
 tier = "gate"
-paths = ["kernel/ke/apc.rs", "kernel/ke/wait.rs", "kernel/ke/interrupt.rs", "lib/ke/apc.rs"]
+paths = ["kernel/kcore/apc.rs", "kernel/kcore/wait.rs", "kernel/kcore/interrupt.rs", "lib/kcore/apc.rs"]
 smp = 1
 cmdline = "test=ke.apc.*"
 
@@ -115,7 +115,7 @@ cmdline = "test=ke.apc.*"
 [x86_64-io-mount]
 arch = "x86_64"
 tier = "gate"
-paths = ["kernel/io/", "lib/io/", "kernel/ke/expand.rs", "kernel/selftest/nkfs_mount.rs"]
+paths = ["kernel/io/", "lib/io/", "kernel/kcore/expand.rs", "kernel/selftest/nkfs_mount.rs"]
 cmdline = "test=io.mount.* trace=mount"
 
 [aarch64-io-mount]
@@ -228,9 +228,9 @@ golden = "x86_64"
 arch = "x86_64"
 tier = "gate"
 paths = [
-    "kernel/kd/",
-    "kernel/ke/bugcheck.rs",
-    "lib/ke/bugcheck.rs",
+    "kernel/debug/",
+    "kernel/kcore/bugcheck.rs",
+    "lib/kcore/bugcheck.rs",
     "kernel/selftest/neg.rs",
     "tools/",
 ]
@@ -250,9 +250,9 @@ arch = "x86_64"
 tier = "gate"
 paths = [
     "kernel/arch/x86_64/",
-    "kernel/mm/",
-    "kernel/ke/bugcheck.rs",
-    "lib/ke/bugcheck.rs",
+    "kernel/memory/",
+    "kernel/kcore/bugcheck.rs",
+    "lib/kcore/bugcheck.rs",
     "kernel/selftest/neg.rs",
 ]
 cmdline = "test=neg.fault"
@@ -275,8 +275,8 @@ match = "BUGCHECK: 0x00000050 PAGE_FAULT_IN_NONPAGED_AREA"
 arch = "x86_64"
 tier = "gate"
 paths = [
-    "kernel/mm/",
-    "lib/mm/",
+    "kernel/memory/",
+    "lib/memory/",
     "kernel/io/paging.rs",
     "kernel/io/irp.rs",
     "kernel/io/mdl.rs",
@@ -299,8 +299,8 @@ golden = "aarch64-mm-section"
 arch = "x86_64"
 tier = "gate"
 paths = [
-    "kernel/cc/",
-    "lib/cc/",
+    "kernel/cache/",
+    "lib/cache/",
     "kernel/fsrtl/acquire.rs",
     "kernel/fsrtl/fastio.rs",
     "kernel/io/shutdown.rs",
@@ -322,7 +322,7 @@ golden = "aarch64-cc"
 [x86_64-neg-unmap-io-space]
 arch = "x86_64"
 tier = "gate"
-paths = ["kernel/mm/", "lib/mm/", "kernel/selftest/neg.rs"]
+paths = ["kernel/memory/", "lib/memory/", "kernel/selftest/neg.rs"]
 cmdline = "test=neg.unmap-io-space"
 expect = "bugcheck"
 match = "BUGCHECK: 0x000000DA SYSTEM_PTE_MISUSE"
@@ -342,9 +342,9 @@ match = "BUGCHECK: 0x000000DA SYSTEM_PTE_MISUSE"
 arch = "x86_64"
 tier = "gate"
 paths = [
-    "kernel/whea/",
+    "kernel/hwerror/",
     "kernel/hal/",
-    "lib/whea/",
+    "lib/hwerror/",
     "kernel/selftest/neg.rs",
 ]
 cmdline = "test=neg.hardware-error"
@@ -369,8 +369,8 @@ arch = "x86_64"
 tier = "gate"
 paths = [
     "kernel/arch/x86_64/",
-    "kernel/mm/",
-    "kernel/ke/seh.rs",
+    "kernel/memory/",
+    "kernel/kcore/seh.rs",
     "kernel/selftest/neg.rs",
 ]
 smp = 1
@@ -391,8 +391,8 @@ arch = "x86_64"
 tier = "gate"
 paths = [
     "kernel/arch/x86_64/",
-    "kernel/mm/",
-    "kernel/ke/seh.rs",
+    "kernel/memory/",
+    "kernel/kcore/seh.rs",
     "kernel/selftest/neg.rs",
 ]
 cmdline = "test=neg.null"
@@ -413,8 +413,8 @@ arch = "x86_64"
 tier = "gate"
 paths = [
     "kernel/arch/x86_64/",
-    "kernel/mm/stack.rs",
-    "kernel/ke/thread.rs",
+    "kernel/memory/stack.rs",
+    "kernel/kcore/thread.rs",
     "kernel/selftest/neg.rs",
 ]
 cmdline = "test=neg.stack-overflow"
@@ -435,8 +435,8 @@ arch = "x86_64"
 tier = "gate"
 paths = [
     "kernel/arch/x86_64/",
-    "kernel/mm/stack.rs",
-    "kernel/ke/dpc.rs",
+    "kernel/memory/stack.rs",
+    "kernel/kcore/dpc.rs",
     "kernel/selftest/neg.rs",
 ]
 cmdline = "test=neg.dpc-stack-overflow"
@@ -457,9 +457,9 @@ match = "BUGCHECK: kernel stack overflow"
 arch = "x86_64"
 tier = "gate"
 paths = [
-    "kernel/ke/spinlock.rs",
-    "kernel/ke/kspin.rs",
-    "lib/ke/",
+    "kernel/kcore/spinlock.rs",
+    "kernel/kcore/kspin.rs",
+    "lib/kcore/",
     "kernel/selftest/neg.rs",
 ]
 cmdline = "test=neg.lock-order"
@@ -470,9 +470,9 @@ match = "BUGCHECK: lock order violation"
 arch = "x86_64"
 tier = "gate"
 paths = [
-    "kernel/ke/spinlock.rs",
-    "kernel/ke/kspin.rs",
-    "lib/ke/",
+    "kernel/kcore/spinlock.rs",
+    "kernel/kcore/kspin.rs",
+    "lib/kcore/",
     "kernel/selftest/neg.rs",
 ]
 cmdline = "test=neg.lock-twice"
@@ -483,7 +483,7 @@ match = "BUGCHECK: 0x0000000F SPIN_LOCK_ALREADY_OWNED"
 arch = "x86_64"
 tier = "gate"
 paths = [
-    "kernel/ke/irql.rs",
+    "kernel/kcore/irql.rs",
     "kernel/arch/x86_64/",
     "kernel/selftest/neg.rs",
 ]
@@ -495,8 +495,8 @@ match = "BUGCHECK: 0x0000000A IRQL_NOT_LESS_OR_EQUAL"
 arch = "x86_64"
 tier = "gate"
 paths = [
-    "kernel/ke/irql.rs",
-    "lib/ke/",
+    "kernel/kcore/irql.rs",
+    "lib/kcore/",
     "kernel/selftest/neg.rs",
 ]
 cmdline = "test=neg.irql-lifo"
@@ -507,8 +507,8 @@ match = "BUGCHECK: lock order violation: NotInnermost"
 arch = "x86_64"
 tier = "gate"
 paths = [
-    "kernel/ke/seh.rs",
-    "kernel/ke/irql.rs",
+    "kernel/kcore/seh.rs",
+    "kernel/kcore/irql.rs",
     "kernel/selftest/neg.rs",
     "kernel/selftest/except.rs",
 ]
@@ -581,9 +581,9 @@ arch = "x86_64"
 tier = "gate"
 paths = [
     "kernel/hal/",
-    "kernel/ke/smp.rs",
+    "kernel/kcore/smp.rs",
     "lib/hal/",
-    "lib/ke/topology.rs",
+    "lib/kcore/topology.rs",
     "tools/",
 ]
 smp = 4
@@ -603,9 +603,9 @@ must_fail = ["hal.cpus"]
 arch = "x86_64"
 tier = "gate"
 paths = [
-    "kernel/ke/smp.rs",
-    "kernel/ke/ipi.rs",
-    "kernel/ke/time.rs",
+    "kernel/kcore/smp.rs",
+    "kernel/kcore/ipi.rs",
+    "kernel/kcore/time.rs",
     "kernel/arch/x86_64/",
 ]
 cmdline = "test=neg.cpu-stuck"
@@ -622,7 +622,7 @@ match = "BUGCHECK: processor 1 did not answer an interprocessor interrupt"
 [x86_64-neg-dpc-watchdog]
 arch = "x86_64"
 tier = "gate"
-paths = ["kernel/ke/dpc.rs", "kernel/ke/time.rs"]
+paths = ["kernel/kcore/dpc.rs", "kernel/kcore/time.rs"]
 cmdline = "test=neg.dpc-watchdog dpc-limit=32"
 expect = "bugcheck"
 match = "BUGCHECK: 0x00000133 DPC_WATCHDOG_VIOLATION"
@@ -638,10 +638,10 @@ match = "BUGCHECK: 0x00000133 DPC_WATCHDOG_VIOLATION"
 arch = "x86_64"
 tier = "gate"
 paths = [
-    "kernel/ke/wait.rs",
-    "kernel/ke/thread.rs",
-    "kernel/ke/dpc.rs",
-    "lib/ke/",
+    "kernel/kcore/wait.rs",
+    "kernel/kcore/thread.rs",
+    "kernel/kcore/dpc.rs",
+    "lib/kcore/",
 ]
 cmdline = "test=neg.wait-at-dispatch"
 expect = "bugcheck"
@@ -651,10 +651,10 @@ match = "BUGCHECK: 0x0000000A IRQL_NOT_LESS_OR_EQUAL: a wait that must block at 
 arch = "x86_64"
 tier = "gate"
 paths = [
-    "kernel/ke/wait.rs",
-    "kernel/ke/thread.rs",
-    "kernel/ke/dpc.rs",
-    "lib/ke/",
+    "kernel/kcore/wait.rs",
+    "kernel/kcore/thread.rs",
+    "kernel/kcore/dpc.rs",
+    "lib/kcore/",
 ]
 cmdline = "test=neg.wait-in-dpc"
 expect = "bugcheck"
@@ -681,10 +681,10 @@ match = "BUGCHECK: 0x000000B8 ATTEMPTED_SWITCH_FROM_DPC: a DPC routine waited"
 arch = "x86_64"
 tier = "gate"
 paths = [
-    "kernel/ke/wait.rs",
-    "kernel/ke/thread.rs",
-    "kernel/ke/dpc.rs",
-    "lib/ke/",
+    "kernel/kcore/wait.rs",
+    "kernel/kcore/thread.rs",
+    "kernel/kcore/dpc.rs",
+    "lib/kcore/",
 ]
 cmdline = "test=neg.switch-in-dpc"
 expect = "bugcheck"
@@ -700,7 +700,7 @@ match = "BUGCHECK: 0x000000B8 ATTEMPTED_SWITCH_FROM_DPC: a thread switch"
 [x86_64-neg-mutex-held-at-exit]
 arch = "x86_64"
 tier = "gate"
-paths = ["kernel/ke/mutex.rs", "kernel/ke/thread.rs", "kernel/ps/"]
+paths = ["kernel/kcore/mutex.rs", "kernel/kcore/thread.rs", "kernel/process/"]
 cmdline = "test=neg.mutex-held-at-exit"
 expect = "bugcheck"
 match = "BUGCHECK: 0x0000004E THREAD_TERMINATE_HELD_MUTEX"
@@ -715,7 +715,7 @@ match = "BUGCHECK: 0x0000004E THREAD_TERMINATE_HELD_MUTEX"
 [x86_64-neg-work-bad-irql]
 arch = "x86_64"
 tier = "gate"
-paths = ["kernel/ex/work.rs"]
+paths = ["kernel/executive/work.rs"]
 cmdline = "test=neg.work-bad-irql"
 expect = "bugcheck"
 match = "BUGCHECK: 0x000000E1 WORKER_THREAD_RETURNED_AT_BAD_IRQL"
@@ -763,7 +763,7 @@ match = "BUGCHECK: a driver's dispatch routine at ntoskrnl.exe\\+0x[0-9a-f]+ ret
 [x86_64-neg-smap-violation]
 arch = "x86_64"
 tier = "gate"
-paths = ["kernel/arch/x86_64/", "kernel/mm/user.rs", "kernel/selftest/neg.rs"]
+paths = ["kernel/arch/x86_64/", "kernel/memory/user.rs", "kernel/selftest/neg.rs"]
 cmdline = "test=neg.smap-violation"
 expect = "bugcheck"
 match = "BUGCHECK: SMAP violation: kernel access to user address 0x00007ffffffec000"
@@ -778,7 +778,7 @@ match = "BUGCHECK: PAN violation: kernel access to user address 0x00007ffffffec0
 [x86_64-neg-seh-undo-blessing]
 arch = "x86_64"
 tier = "gate"
-paths = ["kernel/ke/seh.rs", "kernel/selftest/neg.rs"]
+paths = ["kernel/kcore/seh.rs", "kernel/selftest/neg.rs"]
 cmdline = "test=neg.seh-undo-blessing"
 expect = "bugcheck"
 match = "BUGCHECK: seh::drop_on_unwind"
@@ -786,7 +786,7 @@ match = "BUGCHECK: seh::drop_on_unwind"
 [x86_64-neg-seh-raise-guard]
 arch = "x86_64"
 tier = "gate"
-paths = ["kernel/ke/seh.rs", "kernel/selftest/neg.rs"]
+paths = ["kernel/kcore/seh.rs", "kernel/selftest/neg.rs"]
 cmdline = "test=neg.seh-raise-guard"
 expect = "bugcheck"
 match = "BUGCHECK: seh::raise"
@@ -795,8 +795,8 @@ match = "BUGCHECK: seh::raise"
 arch = "x86_64"
 tier = "gate"
 paths = [
-    "kernel/kd/",
-    "kernel/ke/seh.rs",
+    "kernel/debug/",
+    "kernel/kcore/seh.rs",
     "kernel/arch/x86_64/",
     "kernel/selftest/neg.rs",
 ]
@@ -808,8 +808,8 @@ match = "BUGCHECK: 0x0000007E SYSTEM_THREAD_EXCEPTION_NOT_HANDLED: 0x80000003"
 arch = "x86_64"
 tier = "gate"
 paths = [
-    "kernel/kd/",
-    "kernel/ke/seh.rs",
+    "kernel/debug/",
+    "kernel/kcore/seh.rs",
     "kernel/arch/x86_64/",
     "kernel/selftest/neg.rs",
 ]
@@ -835,8 +835,8 @@ cmdline = "test=neg.breakpoint debug=on"
 arch = "x86_64"
 tier = "gate"
 paths = [
-    "kernel/kd/",
-    "kernel/ke/seh.rs",
+    "kernel/debug/",
+    "kernel/kcore/seh.rs",
     "kernel/arch/x86_64/",
     "lib/oracle/",
     "oracle/",
@@ -859,8 +859,8 @@ match = "BUGCHECK: 0x0000007E SYSTEM_THREAD_EXCEPTION_NOT_HANDLED: 0x80000003"
 arch = "x86_64"
 tier = "gate"
 paths = [
-    "kernel/kd/",
-    "kernel/ke/seh.rs",
+    "kernel/debug/",
+    "kernel/kcore/seh.rs",
     "kernel/arch/x86_64/",
     "lib/oracle/",
     "oracle/",
@@ -878,7 +878,7 @@ cmdline = "test=oracle.event-debug debug=on"
 [x86_64-neg-protected-close]
 arch = "x86_64"
 tier = "gate"
-paths = ["kernel/ob/", "lib/ob/", "kernel/selftest/neg.rs"]
+paths = ["kernel/object/", "lib/object/", "kernel/selftest/neg.rs"]
 cmdline = "test=neg.protected-close"
 expect = "bugcheck"
 match = "BUGCHECK: 0x00000093 INVALID_KERNEL_HANDLE"
@@ -933,7 +933,7 @@ match = "BUGCHECK: 0x00000139 KERNEL_SECURITY_CHECK_FAILURE: the stream contexts
 [x86_64-neg-bugcheck-ex]
 arch = "x86_64"
 tier = "gate"
-paths = ["kernel/ke/bugcheck.rs", "lib/ke/bugcheck.rs"]
+paths = ["kernel/kcore/bugcheck.rs", "lib/kcore/bugcheck.rs"]
 cmdline = "test=neg.bugcheck-ex"
 expect = "bugcheck"
 match = "BUGCHECK: 0x000000E2 MANUALLY_INITIATED_CRASH: KeBugCheckEx \\(parameter 1 0x0000000000000011, parameter 2 0x0000000000000022, parameter 3 0x0000000000000033, parameter 4 0xfffff88000000044\\)"
@@ -948,7 +948,7 @@ match = "BUGCHECK: 0x000000E2 MANUALLY_INITIATED_CRASH: KeBugCheckEx \\(paramete
 [x86_64-neg-bugcheck-callback]
 arch = "x86_64"
 tier = "gate"
-paths = ["kernel/ke/bugcheck.rs", "lib/ke/bugcheck.rs"]
+paths = ["kernel/kcore/bugcheck.rs", "lib/kcore/bugcheck.rs"]
 cmdline = "test=neg.bugcheck-callback"
 expect = "bugcheck"
 match = "BUGCHECK: 0x000000E2 MANUALLY_INITIATED_CRASH: KeBugCheckEx \\(parameter 1 0x0000000000001001,"
@@ -968,7 +968,7 @@ then = "^NK-STOP-CALLBACK reserved1=2 order=21 triage=1 finished=3 wrong=0 other
 [x86_64-neg-etw-unregister-twice]
 arch = "x86_64"
 tier = "gate"
-paths = ["kernel/etw/", "lib/etw/"]
+paths = ["kernel/tracing/", "lib/tracing/"]
 cmdline = "test=neg.etw-unregister-twice"
 expect = "bugcheck"
 match = "BUGCHECK: 0x0000011D EVENT_TRACING_FATAL_ERROR: KeBugCheckEx \\(parameter 1 0x0000000000000004,"
@@ -990,8 +990,8 @@ match = "BUGCHECK: 0x0000011D EVENT_TRACING_FATAL_ERROR: KeBugCheckEx \\(paramet
 arch = "x86_64"
 tier = "gate"
 paths = [
-    "kernel/ke/seh.rs",
-    "kernel/ke/unwind.rs",
+    "kernel/kcore/seh.rs",
+    "kernel/kcore/unwind.rs",
     "kernel/arch/x86_64/",
     "lib/unwind/",
 ]
@@ -1003,8 +1003,8 @@ match = "BUGCHECK: 0x0000007E SYSTEM_THREAD_EXCEPTION_NOT_HANDLED: 0xE04E4B21 \\
 arch = "x86_64"
 tier = "gate"
 paths = [
-    "kernel/ke/seh.rs",
-    "kernel/ke/unwind.rs",
+    "kernel/kcore/seh.rs",
+    "kernel/kcore/unwind.rs",
     "kernel/arch/x86_64/",
     "lib/unwind/",
 ]
@@ -1016,8 +1016,8 @@ match = "BUGCHECK: 0x0000003B SYSTEM_SERVICE_EXCEPTION: 0xE04E4B22 \\(parameter 
 arch = "x86_64"
 tier = "gate"
 paths = [
-    "kernel/ke/seh.rs",
-    "kernel/ke/unwind.rs",
+    "kernel/kcore/seh.rs",
+    "kernel/kcore/unwind.rs",
     "kernel/arch/x86_64/",
     "lib/unwind/",
 ]
@@ -1053,8 +1053,8 @@ match = "BUGCHECK: 0x0000001E KMODE_EXCEPTION_NOT_HANDLED: 0xE04E4B23 \\(paramet
 arch = "x86_64"
 tier = "gate"
 paths = [
-    "kernel/ke/seh.rs",
-    "kernel/ke/unwind.rs",
+    "kernel/kcore/seh.rs",
+    "kernel/kcore/unwind.rs",
     "kernel/arch/x86_64/",
     "lib/unwind/",
 ]
@@ -1076,8 +1076,8 @@ match = "BUGCHECK: 0x0000001E KMODE_EXCEPTION_NOT_HANDLED: 0xE04E4B24 .*the stac
 arch = "x86_64"
 tier = "gate"
 paths = [
-    "kernel/ke/seh.rs",
-    "kernel/ke/unwind.rs",
+    "kernel/kcore/seh.rs",
+    "kernel/kcore/unwind.rs",
     "kernel/arch/x86_64/",
     "lib/unwind/",
 ]
@@ -1089,8 +1089,8 @@ match = "BUGCHECK: 0x00000050 PAGE_FAULT_IN_NONPAGED_AREA: 0x[0-9A-F]{8} \\(para
 arch = "x86_64"
 tier = "gate"
 paths = [
-    "kernel/ke/seh.rs",
-    "kernel/ke/unwind.rs",
+    "kernel/kcore/seh.rs",
+    "kernel/kcore/unwind.rs",
     "kernel/arch/x86_64/",
     "lib/unwind/",
 ]
@@ -1121,8 +1121,8 @@ match = "BUGCHECK: 0x0000000A IRQL_NOT_LESS_OR_EQUAL: 0x00008000 .*at IRQL 2"
 arch = "x86_64"
 tier = "gate"
 paths = [
-    "kernel/ke/seh.rs",
-    "kernel/ke/unwind.rs",
+    "kernel/kcore/seh.rs",
+    "kernel/kcore/unwind.rs",
     "kernel/arch/x86_64/",
     "lib/unwind/",
     "oracle/",
@@ -1142,8 +1142,8 @@ match = "BUGCHECK: 0x0000003B SYSTEM_SERVICE_EXCEPTION: 0xE04E4B11 \\(parameter 
 arch = "x86_64"
 tier = "gate"
 paths = [
-    "kernel/ke/seh.rs",
-    "kernel/ke/unwind.rs",
+    "kernel/kcore/seh.rs",
+    "kernel/kcore/unwind.rs",
     "kernel/arch/x86_64/",
     "lib/unwind/",
     "oracle/",
@@ -1163,8 +1163,8 @@ match = "BUGCHECK: 0x0000007E SYSTEM_THREAD_EXCEPTION_NOT_HANDLED: 0xE04E4B12 \\
 arch = "x86_64"
 tier = "gate"
 paths = [
-    "kernel/ke/seh.rs",
-    "kernel/ke/unwind.rs",
+    "kernel/kcore/seh.rs",
+    "kernel/kcore/unwind.rs",
     "kernel/arch/x86_64/",
     "lib/unwind/",
     "oracle/",
@@ -1184,8 +1184,8 @@ match = "BUGCHECK: 0x0000001E KMODE_EXCEPTION_NOT_HANDLED: 0xE04E4B13 \\(paramet
 arch = "x86_64"
 tier = "gate"
 paths = [
-    "kernel/ke/seh.rs",
-    "kernel/ke/unwind.rs",
+    "kernel/kcore/seh.rs",
+    "kernel/kcore/unwind.rs",
     "kernel/arch/x86_64/",
     "lib/unwind/",
     "oracle/",
@@ -1205,8 +1205,8 @@ match = "BUGCHECK: 0x00000050 PAGE_FAULT_IN_NONPAGED_AREA: 0x4E4B0000 \\(paramet
 arch = "x86_64"
 tier = "gate"
 paths = [
-    "kernel/ke/seh.rs",
-    "kernel/ke/unwind.rs",
+    "kernel/kcore/seh.rs",
+    "kernel/kcore/unwind.rs",
     "kernel/arch/x86_64/",
     "lib/unwind/",
     "oracle/",
@@ -1230,11 +1230,11 @@ match = "BUGCHECK: 0x0000007E SYSTEM_THREAD_EXCEPTION_NOT_HANDLED: 0xE04E4B15 \\
 arch = "x86_64"
 tier = "gate"
 paths = [
-    "kernel/ke/seh.rs",
-    "kernel/ke/unwind.rs",
+    "kernel/kcore/seh.rs",
+    "kernel/kcore/unwind.rs",
     "kernel/arch/x86_64/",
     "lib/unwind/",
-    "kernel/ke/dpc.rs",
+    "kernel/kcore/dpc.rs",
     "oracle/",
 ]
 cmdline = "test=oracle.nkc-cross-dpc"
@@ -1395,7 +1395,7 @@ disk_expect = "fat-lazy"
 [x86_64-mm-pagefile]
 arch = "x86_64"
 tier = "gate"
-paths = ["kernel/mm/", "lib/mm/", "kernel/fsrtl/", "kernel/io/", "kernel/cc/", "kernel/selftest/fat.rs", "tools/fatdisk.py"]
+paths = ["kernel/memory/", "lib/memory/", "kernel/fsrtl/", "kernel/io/", "kernel/cache/", "kernel/selftest/fat.rs", "tools/fatdisk.py"]
 cmdline = "test=fat.pagefile"
 registry = ["storage", "volumes", "mount", "fat"]
 disk = "ahci"
@@ -1410,7 +1410,7 @@ disk_expect = "fat-pagefile"
 [x86_64-fat-fsrtl]
 arch = "x86_64"
 tier = "gate"
-paths = ["kernel/fsrtl/", "lib/fsrtl/", "kernel/ke/expand.rs", "kernel/mm/stack.rs", "kernel/io/", "kernel/selftest/fat.rs"]
+paths = ["kernel/fsrtl/", "lib/fsrtl/", "kernel/kcore/expand.rs", "kernel/memory/stack.rs", "kernel/io/", "kernel/selftest/fat.rs"]
 cmdline = "test=fat.fsrtl"
 registry = ["storage", "volumes", "mount", "fat"]
 disk = "ahci"
@@ -1437,7 +1437,7 @@ disk_expect = "fat-unchanged"
 [x86_64-clfs-ktm]
 arch = "x86_64"
 tier = "gate"
-paths = ["kernel/tm/", "lib/tm/", "kernel/ke/queue.rs", "kernel/rtl/avl.rs", "fixtures/registry-clfs.txt", "kernel/selftest/fat.rs", "tools/fatdisk.py"]
+paths = ["kernel/transaction/", "lib/transaction/", "kernel/kcore/queue.rs", "kernel/rtl/avl.rs", "fixtures/registry-clfs.txt", "kernel/selftest/fat.rs", "tools/fatdisk.py"]
 cmdline = "test=fat.clfs_ktm"
 registry = ["storage", "volumes", "mount", "fat", "clfs"]
 disk = "ahci"
@@ -1549,7 +1549,7 @@ serial2 = true
 arch = "x86_64"
 tier = "gate"
 tcg_no_smap = true
-paths = ["kernel/arch/x86_64/", "kernel/mm/", "kernel/ps/", "kernel/ke/", "kernel/ex/tp.rs", "kernel/io/completion.rs", "kernel/svc/", "kernel/selftest/user.rs", "user/"]
+paths = ["kernel/arch/x86_64/", "kernel/memory/", "kernel/process/", "kernel/kcore/", "kernel/executive/tp.rs", "kernel/io/completion.rs", "kernel/syscall/", "kernel/selftest/user.rs", "user/"]
 cmdline = "test=user.nkt"
 registry = ["storage", "volumes", "mount", "fat"]
 disk = "ahci"
@@ -1564,18 +1564,18 @@ arch = "x86_64"
 tier = "gate"
 paths = [
     "kernel/arch/x86_64/",
-    "kernel/svc/",
-    "kernel/mm/",
-    "kernel/ob/",
-    "kernel/ps/",
-    "kernel/se/",
-    "kernel/cm/",
+    "kernel/syscall/",
+    "kernel/memory/",
+    "kernel/object/",
+    "kernel/process/",
+    "kernel/security/",
+    "kernel/registry/",
     "kernel/io/",
-    "kernel/ex/",
+    "kernel/executive/",
     "kernel/alpc/",
-    "kernel/etw/",
-    "kernel/po/",
-    "kernel/tm/",
+    "kernel/tracing/",
+    "kernel/power/",
+    "kernel/transaction/",
     "kernel/pnp/",
     "kernel/selftest/user.rs",
     "user/nkt/",
@@ -1592,7 +1592,7 @@ disk_expect = "sys-clean"
 [x86_64-autochk-clean]
 arch = "x86_64"
 tier = "gate"
-paths = ["kernel/arch/x86_64/", "kernel/mm/", "kernel/ps/", "kernel/ke/", "kernel/ex/tp.rs", "kernel/io/", "kernel/ob/", "kernel/svc/", "kernel/selftest/user.rs"]
+paths = ["kernel/arch/x86_64/", "kernel/memory/", "kernel/process/", "kernel/kcore/", "kernel/executive/tp.rs", "kernel/io/", "kernel/object/", "kernel/syscall/", "kernel/selftest/user.rs"]
 cmdline = "test=user.autochk.clean"
 registry = ["storage", "volumes", "mount", "fat"]
 disk = "ahci"
@@ -1606,7 +1606,7 @@ disk_expect = "sys-clean"
 [x86_64-autochk-dirty]
 arch = "x86_64"
 tier = "gate"
-paths = ["kernel/arch/x86_64/", "kernel/mm/", "kernel/ps/", "kernel/ke/", "kernel/ex/tp.rs", "kernel/io/", "kernel/ob/", "kernel/svc/", "kernel/selftest/user.rs"]
+paths = ["kernel/arch/x86_64/", "kernel/memory/", "kernel/process/", "kernel/kcore/", "kernel/executive/tp.rs", "kernel/io/", "kernel/object/", "kernel/syscall/", "kernel/selftest/user.rs"]
 cmdline = "test=user.autochk.dirty"
 registry = ["storage", "volumes", "mount", "fat"]
 disk = "ahci"
@@ -1620,7 +1620,7 @@ disk_expect = "autochk-dirty"
 [x86_64-neg-svc-trap]
 arch = "x86_64"
 tier = "gate"
-paths = ["kernel/arch/x86_64/user.rs", "kernel/svc/", "kernel/selftest/user.rs"]
+paths = ["kernel/arch/x86_64/user.rs", "kernel/syscall/", "kernel/selftest/user.rs"]
 cmdline = "test=user.svc_trap"
 
 [aarch64-neg-svc-trap]
@@ -1636,7 +1636,7 @@ cmdline = "test=user.svc_trap"
 [x86_64-user-lowmem]
 arch = "x86_64"
 tier = "gate"
-paths = ["kernel/mm/writer.rs", "kernel/mm/trim.rs", "kernel/mm/view.rs", "kernel/mm/pfn.rs", "kernel/selftest/nkfs.rs", "kernel/selftest/user.rs"]
+paths = ["kernel/memory/writer.rs", "kernel/memory/trim.rs", "kernel/memory/view.rs", "kernel/memory/pfn.rs", "kernel/selftest/nkfs.rs", "kernel/selftest/user.rs"]
 memory = "96M"
 cmdline = "test=user.lowmem"
 
@@ -1653,16 +1653,16 @@ tier = "gate"
 paths = [
     "kernel/alpc/",
     "kernel/arch/x86_64/",
-    "kernel/cm/",
+    "kernel/registry/",
     "kernel/io/",
-    "kernel/mm/",
-    "kernel/ob/",
-    "kernel/ps/",
-    "kernel/se/",
+    "kernel/memory/",
+    "kernel/object/",
+    "kernel/process/",
+    "kernel/security/",
     "kernel/selftest/hardening.rs",
     "lib/alpc/",
-    "lib/mm/pfn.rs",
-    "lib/ob/handles.rs",
+    "lib/memory/pfn.rs",
+    "lib/object/handles.rs",
 ]
 cmdline = "test=user.hardening"
 
@@ -1712,14 +1712,14 @@ arch = "x86_64"
 tier = "gate"
 paths = [
     "kernel/alpc/",
-    "kernel/cm/",
-    "kernel/ps/",
-    "kernel/ob/",
-    "kernel/se/",
-    "kernel/svc/",
+    "kernel/registry/",
+    "kernel/process/",
+    "kernel/object/",
+    "kernel/security/",
+    "kernel/syscall/",
     "kernel/selftest/user.rs",
     "lib/alpc/",
-    "lib/cm/",
+    "lib/registry/",
     "lib/ntabi/alpc.rs",
     "user/nkt/",
     "fixtures/registry-smss.txt",
@@ -1746,7 +1746,7 @@ expect = "os-boot"
 paths = [
     "kernel/main.rs",
     "kernel/Cargo.toml",
-    "kernel/ps/",
+    "kernel/process/",
     "user/nkt/",
     "tools/mkesp.py",
     "tools/judge.py",
@@ -1768,12 +1768,12 @@ tcg_no_smap = true
 expect = "os-boot"
 paths = [
     "kernel/main.rs",
-    "kernel/ps/",
-    "kernel/mm/",
-    "kernel/ob/",
+    "kernel/process/",
+    "kernel/memory/",
+    "kernel/object/",
     "kernel/io/",
-    "kernel/cm/",
-    "kernel/svc/",
+    "kernel/registry/",
+    "kernel/syscall/",
     "user/nkt/",
 ]
 cmdline = "init=\\SystemRoot\\System32\\nkt.exe"
@@ -1882,9 +1882,9 @@ tier = "gate"
 paths = [
     "boot/",
     "lib/bootinfo/",
-    "kernel/ex/bootgfx.rs",
+    "kernel/executive/bootgfx.rs",
     "kernel/hal/x86bios.rs",
-    "kernel/mm/session.rs",
+    "kernel/memory/session.rs",
     "kernel/pnp/",
     "kernel/selftest/display.rs",
     "fixtures/registry-display.txt",
@@ -1975,13 +1975,13 @@ memory = "1536M"
 arch = "x86_64"
 tier = "gate"
 paths = [
-    "kernel/cc/",
+    "kernel/cache/",
     "kernel/fsrtl/",
     "kernel/io/",
-    "kernel/mm/",
+    "kernel/memory/",
     "kernel/rtl/",
-    "kernel/se/",
-    "kernel/tm/",
+    "kernel/security/",
+    "kernel/transaction/",
     "kernel/selftest/ntfs.rs",
     "fixtures/registry-ntfs.txt",
     "tools/ntfsdisk.py",
@@ -1996,13 +1996,13 @@ disk_expect = "ntfs-unchanged"
 arch = "x86_64"
 tier = "gate"
 paths = [
-    "kernel/cc/",
+    "kernel/cache/",
     "kernel/fsrtl/",
     "kernel/io/",
-    "kernel/mm/",
+    "kernel/memory/",
     "kernel/rtl/",
-    "kernel/se/",
-    "kernel/tm/",
+    "kernel/security/",
+    "kernel/transaction/",
     "kernel/selftest/ntfs.rs",
     "fixtures/registry-ntfs.txt",
     "tools/ntfsdisk.py",
@@ -2017,10 +2017,10 @@ disk_expect = "ntfs-written"
 arch = "x86_64"
 tier = "gate"
 paths = [
-    "kernel/cc/",
+    "kernel/cache/",
     "kernel/fsrtl/",
     "kernel/io/",
-    "kernel/tm/",
+    "kernel/transaction/",
     "kernel/selftest/ntfs.rs",
     "fixtures/registry-ntfs.txt",
     "tools/ntfsdisk.py",
@@ -2040,10 +2040,10 @@ disk_expect = "ntfs-recovery"
 arch = "x86_64"
 tier = "gate"
 paths = [
-    "kernel/cc/",
+    "kernel/cache/",
     "kernel/fsrtl/",
     "kernel/io/",
-    "kernel/tm/",
+    "kernel/transaction/",
     "kernel/selftest/ntfs.rs",
     "fixtures/registry-ntfs.txt",
     "tools/ntfsdisk.py",
@@ -2060,8 +2060,8 @@ disk_expect = "ntfs-crash-replay"
 arch = "x86_64"
 tier = "gate"
 paths = [
-    "kernel/mm/",
-    "kernel/cc/",
+    "kernel/memory/",
+    "kernel/cache/",
     "kernel/fsrtl/",
     "kernel/io/",
     "kernel/selftest/ntfs.rs",
@@ -2084,7 +2084,7 @@ tier = "gate"
 paths = [
     "kernel/rtl/crt.rs",
     "kernel/io/",
-    "kernel/mm/",
+    "kernel/memory/",
     "kernel/selftest/ramdisk.rs",
     "fixtures/registry-ramdisk.txt",
 ]
@@ -2115,7 +2115,7 @@ arch = "x86_64"
 tier = "gate"
 paths = [
     "kernel/io/controller.rs",
-    "kernel/kd/debugger.rs",
+    "kernel/debug/debugger.rs",
     "kernel/selftest/ps2_kbd.rs",
     "fixtures/registry-i8042.txt",
     "fixtures/manifest.toml",
@@ -2131,9 +2131,9 @@ hotplug = true
 arch = "x86_64"
 tier = "gate"
 paths = [
-    "kernel/ex/pushlock.rs",
+    "kernel/executive/pushlock.rs",
     "kernel/fsrtl/mod.rs",
-    "kernel/ps/silo.rs",
+    "kernel/process/silo.rs",
     "kernel/rtl/ip.rs",
     "kernel/rtl/prefix.rs",
     "kernel/rtl/mod.rs",
@@ -2151,12 +2151,12 @@ registry = ["mup"]
 arch = "x86_64"
 tier = "gate"
 paths = [
-    "kernel/se/",
-    "kernel/ob/",
-    "kernel/cm/",
-    "kernel/mm/view.rs",
+    "kernel/security/",
+    "kernel/object/",
+    "kernel/registry/",
+    "kernel/memory/view.rs",
     "kernel/io/file/",
-    "kernel/svc/capture.rs",
+    "kernel/syscall/capture.rs",
     "kernel/selftest/setoken.rs",
 ]
 cmdline = "test=se.acl"
@@ -2178,7 +2178,7 @@ paths = [
     "lib/pnp/assign.rs",
     "kernel/hal/interrupt.rs",
     "kernel/hal/pci.rs",
-    "kernel/ke/kinterrupt.rs",
+    "kernel/kcore/kinterrupt.rs",
     "kernel/io/interrupt.rs",
     "kernel/pnp/engine.rs",
     "kernel/selftest/nvme.rs",
@@ -2216,8 +2216,8 @@ paths = [
     "boot/",
     "kernel/pnp/devapi.rs",
     "kernel/pnp/devquery.rs",
-    "kernel/etw/trace.rs",
-    "kernel/ps/create.rs",
+    "kernel/tracing/trace.rs",
+    "kernel/process/create.rs",
     "tools/winpe.py",
 ]
 
@@ -2248,12 +2248,12 @@ paths = [
     "boot/",
     "lib/wim/",
     "lib/bootinfo/lib.rs",
-    "kernel/cm/mod.rs",
+    "kernel/registry/mod.rs",
     "kernel/hal/description.rs",
     "kernel/io/service.rs",
     "kernel/io/irp.rs",
-    "kernel/etw/trace.rs",
-    "kernel/ex/tp.rs",
+    "kernel/tracing/trace.rs",
+    "kernel/executive/tp.rs",
     "tools/winpe.py",
 ]
 
@@ -2270,9 +2270,9 @@ cmdline = "test=fbcon.render fbcon=on"
 paths = [
     "lib/bootinfo/fbcon.rs",
     "lib/bootinfo/font8x16.rs",
-    "kernel/kd/console.rs",
-    "kernel/kd/fbcon.rs",
-    "kernel/kd/mod.rs",
-    "kernel/ex/bootgfx.rs",
+    "kernel/debug/console.rs",
+    "kernel/debug/fbcon.rs",
+    "kernel/debug/mod.rs",
+    "kernel/executive/bootgfx.rs",
     "kernel/selftest/fbcon.rs",
 ]

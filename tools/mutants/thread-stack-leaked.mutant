@@ -1,6 +1,6 @@
 # A thread that exits keeps its stack for ever.
 scenario: aarch64
 fails: thread.lifecycle
-file: kernel/ke/thread.rs
+file: kernel/kcore/thread.rs
 replace:             if let Some(stack) = (*(*previous).stack.get()).take() {
 with:             if let Some(stack) = None::<KernelStack> {

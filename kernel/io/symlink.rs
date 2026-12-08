@@ -4,7 +4,7 @@
 
 #![allow(non_snake_case)]
 
-use crate::{ob, rtl};
+use crate::{object, rtl};
 use nk_ntabi::io::UNICODE_STRING;
 use nk_ntabi::status::*;
 
@@ -22,7 +22,7 @@ pub(crate) unsafe extern "C" fn IoCreateSymbolicLink(
     if !nk_rtl::is_valid_object_name(&target) {
         return STATUS_OBJECT_NAME_INVALID;
     }
-    ob::insert_link(&link, &target)
+    object::insert_link(&link, &target)
 }
 
 /// `IoDeleteSymbolicLink`.
@@ -31,7 +31,7 @@ pub(crate) unsafe extern "C" fn IoCreateSymbolicLink(
 /// `link_name` must point to a valid counted string.
 pub(crate) unsafe extern "C" fn IoDeleteSymbolicLink(link_name: *const UNICODE_STRING) -> NTSTATUS {
     // SAFETY: per the contract.
-    ob::remove_link(&unsafe { rtl::copy_unicode(link_name) })
+    object::remove_link(&unsafe { rtl::copy_unicode(link_name) })
 }
 
 /// [`IoCreateUnprotectedSymbolicLink`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iocreateunprotectedsymboliclink):

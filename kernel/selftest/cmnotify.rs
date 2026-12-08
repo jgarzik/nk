@@ -2,10 +2,10 @@
 //! and the routines that reach a key by `RelativeTo` and path, whose
 //! writes a watcher is told of.
 
-use crate::cm::{self, notify};
-use crate::ke::wait;
-use crate::mm::pool;
-use crate::ob::handle;
+use crate::kcore::wait;
+use crate::memory::pool;
+use crate::object::handle;
+use crate::registry::{self, notify};
 use crate::test::{Group, Report};
 use alloc::vec::Vec;
 use core::ffi::c_void;
@@ -67,7 +67,7 @@ fn key(path: &str, root: *mut c_void) -> Result<*mut c_void, &'static str> {
     let mut made = nk_ntabi::ob::Handle::NULL;
     // SAFETY: locals that outlive the call.
     let status = unsafe {
-        crate::svc::zw::ZwCreateKey(
+        crate::syscall::zw::ZwCreateKey(
             &raw mut made,
             0xF003F,
             &raw const attributes,
@@ -94,7 +94,7 @@ fn set(key: *mut c_void, data: u32) -> bool {
     };
     // SAFETY: locals that outlive the call.
     let status = unsafe {
-        crate::svc::zw::ZwSetValueKey(
+        crate::syscall::zw::ZwSetValueKey(
             nk_ntabi::ob::Handle::from_raw(key),
             &raw const name,
             0,
@@ -132,17 +132,17 @@ impl Watcher {
         // SAFETY: the watcher's own blocks, which live until it is
         // dropped, after it was told or its watch ended.
         unsafe {
-            wait::init_event_raw(self.event, crate::ke::EventKind::Notification, false);
+            wait::init_event_raw(self.event, crate::kcore::EventKind::Notification, false);
             self.item.write(WORK_QUEUE_ITEM {
                 List: core::mem::zeroed(),
-                WorkerRoutine: crate::ke::seh::DriverFn::some(told),
+                WorkerRoutine: crate::kcore::seh::DriverFn::some(told),
                 Parameter: self.event.cast(),
             });
             self.status.write(IO_STATUS_BLOCK {
                 Status: 0x7777,
                 Information: 0x7777,
             });
-            crate::svc::zw::ZwNotifyChangeKey(
+            crate::syscall::zw::ZwNotifyChangeKey(
                 nk_ntabi::ob::Handle::from_raw(key),
                 nk_ntabi::ob::Handle::NULL,
                 self.item.cast(),
@@ -231,7 +231,7 @@ fn watching(key: *mut c_void, sub: *mut c_void) -> Result<(), &'static str> {
     }
     // Deleting it is a change of name too.
     if watcher.watch(key, NAME, false) != STATUS_PENDING
-        || crate::svc::zw::ZwDeleteKey(nk_ntabi::ob::Handle::from_raw(made)) != STATUS_SUCCESS
+        || crate::syscall::zw::ZwDeleteKey(nk_ntabi::ob::Handle::from_raw(made)) != STATUS_SUCCESS
         || !watcher.told()
     {
         return Err("a watcher of names was not told of a deleted subkey");
@@ -254,22 +254,22 @@ fn watching(key: *mut c_void, sub: *mut c_void) -> Result<(), &'static str> {
 
     // Kernel-internal `cm::delete_value` and `cm::delete_tree` notify watches.
     const SUB_REL: &str = "Machine\\System\\CurrentControlSet\\Services\\NkWatched\\DelTree";
-    cm::write(SUB_REL, &[("Tmp", 4, &7u32.to_le_bytes())])
+    registry::write(SUB_REL, &[("Tmp", 4, &7u32.to_le_bytes())])
         .map_err(|_| "could not create key for cm::delete_value/delete_tree watch test")?;
     if watcher.watch(key, LAST_SET, true) != STATUS_PENDING {
-        cm::delete_tree(SUB_REL).ok();
+        registry::delete_tree(SUB_REL).ok();
         return Err("could not arm watch for cm::delete_value");
     }
-    cm::delete_value(SUB_REL, "Tmp");
+    registry::delete_value(SUB_REL, "Tmp");
     if !watcher.told() {
-        cm::delete_tree(SUB_REL).ok();
+        registry::delete_tree(SUB_REL).ok();
         return Err("cm::delete_value did not trigger registry watch");
     }
     if watcher.watch(key, NAME, false) != STATUS_PENDING {
-        cm::delete_tree(SUB_REL).ok();
+        registry::delete_tree(SUB_REL).ok();
         return Err("could not arm watch for cm::delete_tree");
     }
-    if cm::delete_tree(SUB_REL).is_err() || !watcher.told() {
+    if registry::delete_tree(SUB_REL).is_err() || !watcher.told() {
         return Err("cm::delete_tree did not trigger registry watch");
     }
 
@@ -278,15 +278,15 @@ fn watching(key: *mut c_void, sub: *mut c_void) -> Result<(), &'static str> {
     fn writer(handle_addr: usize) {
         let h = core::ptr::with_exposed_provenance_mut::<c_void>(handle_addr);
         // SAFETY: small delay so the synchronous caller enters its wait first.
-        unsafe { crate::ke::wait::wait(None, Some(-200_000)) };
+        unsafe { crate::kcore::wait::wait(None, Some(-200_000)) };
         let _ = set(h, 99);
     }
-    let before_threads = crate::ke::thread::count();
-    let _ = crate::ke::thread::create(
+    let before_threads = crate::kcore::thread::count();
+    let _ = crate::kcore::thread::create(
         writer,
         key.expose_provenance(),
-        crate::ke::thread::NORMAL_PRIORITY,
-        crate::ke::thread::ANYWHERE,
+        crate::kcore::thread::NORMAL_PRIORITY,
+        crate::kcore::thread::ANYWHERE,
     )
     .map_err(|_| "no thread for synchronous ZwNotifyChangeKey test")?;
     let mut sync_iosb = IO_STATUS_BLOCK {
@@ -295,7 +295,7 @@ fn watching(key: *mut c_void, sub: *mut c_void) -> Result<(), &'static str> {
     };
     // SAFETY: `key` is a valid key handle and `sync_iosb` is a live local.
     let sync_st = unsafe {
-        crate::svc::zw::ZwNotifyChangeKey(
+        crate::syscall::zw::ZwNotifyChangeKey(
             nk_ntabi::ob::Handle::from_raw(key),
             nk_ntabi::ob::Handle::NULL,
             core::ptr::null_mut(),
@@ -308,7 +308,7 @@ fn watching(key: *mut c_void, sub: *mut c_void) -> Result<(), &'static str> {
             0,
         )
     };
-    crate::ke::thread::settle(before_threads);
+    crate::kcore::thread::settle(before_threads);
     if sync_st != STATUS_NOTIFY_ENUM_DIR || sync_iosb.Status != STATUS_NOTIFY_ENUM_DIR {
         return Err("synchronous ZwNotifyChangeKey did not wake with STATUS_NOTIFY_ENUM_DIR");
     }
@@ -325,13 +325,13 @@ fn notify_test() -> Result<(), &'static str> {
     let result = match sub {
         Ok(sub) => {
             let result = watching(watched, sub);
-            crate::svc::zw::ZwDeleteKey(nk_ntabi::ob::Handle::from_raw(sub));
+            crate::syscall::zw::ZwDeleteKey(nk_ntabi::ob::Handle::from_raw(sub));
             handle::close(sub as u64);
             result
         }
         Err(why) => Err(why),
     };
-    crate::svc::zw::ZwDeleteKey(nk_ntabi::ob::Handle::from_raw(watched));
+    crate::syscall::zw::ZwDeleteKey(nk_ntabi::ob::Handle::from_raw(watched));
     handle::close(watched as u64);
     result
 }
@@ -354,17 +354,17 @@ fn rtl_keys() -> Result<(), &'static str> {
     // the call, or a handle where `relative_to` says so.
     let check = |relative_to: u32, path: *const u16| {
         // SAFETY: as said above.
-        unsafe { cm::RtlCheckRegistryKey(relative_to, path) }
+        unsafe { registry::RtlCheckRegistryKey(relative_to, path) }
     };
     let create = |relative_to: u32, path: &[u16]| {
         // SAFETY: as said above.
-        unsafe { cm::RtlCreateRegistryKey(relative_to, path.as_ptr()) }
+        unsafe { registry::RtlCreateRegistryKey(relative_to, path.as_ptr()) }
     };
     let write = |relative_to: u32, path: *const u16, name: &str, kind: u32, data: u32| {
         let name = z(name);
         // SAFETY: as said above; the name and the value are locals.
         unsafe {
-            cm::RtlWriteRegistryValue(
+            registry::RtlWriteRegistryValue(
                 relative_to,
                 path,
                 name.as_ptr(),
@@ -377,9 +377,9 @@ fn rtl_keys() -> Result<(), &'static str> {
     let delete = |relative_to: u32, path: *const u16, name: &str| {
         let name = z(name);
         // SAFETY: as said above; the name is a local.
-        unsafe { cm::RtlDeleteRegistryValue(relative_to, path, name.as_ptr()) }
+        unsafe { registry::RtlDeleteRegistryValue(relative_to, path, name.as_ptr()) }
     };
-    let value = |key: &str, name: &str| cm::read(key, name).ok();
+    let value = |key: &str, name: &str| registry::read(key, name).ok();
     let dword = |data: u32| Some((4, data.to_le_bytes().to_vec()));
     let no_handle = core::ptr::without_provenance::<u16>(0x7FFC);
 
@@ -401,7 +401,7 @@ fn rtl_keys() -> Result<(), &'static str> {
                 RTL_REGISTRY_ABSOLUTE,
                 z("\\REGISTRY\\machine\\system\\currentcontrolset\\services\\nkrtlkeys").as_ptr(),
             ) != STATUS_SUCCESS
-            || cm::exists("Machine\\System\\CurrentControlSet\\Services\\NkRtlKeys\\Sub")
+            || registry::exists("Machine\\System\\CurrentControlSet\\Services\\NkRtlKeys\\Sub")
         {
             return Err("a key was not made where its parent is, and only there");
         }
@@ -457,7 +457,9 @@ fn rtl_keys() -> Result<(), &'static str> {
                 ) != dword(1)
                 || delete(RTL_REGISTRY_SERVICES, emptied.as_ptr(), "None")
                     != STATUS_OBJECT_NAME_NOT_FOUND
-                || !cm::exists("Machine\\System\\CurrentControlSet\\Services\\NkRtlKeys\\Emptied")
+                || !registry::exists(
+                    "Machine\\System\\CurrentControlSet\\Services\\NkRtlKeys\\Emptied",
+                )
             {
                 return Err("writing or deleting a value did not make its key");
             }
@@ -466,7 +468,7 @@ fn rtl_keys() -> Result<(), &'static str> {
         handle::close(watched as u64);
         told
     })();
-    cm::delete_tree(HELPER).ok();
+    registry::delete_tree(HELPER).ok();
     verdict
 }
 
@@ -494,7 +496,7 @@ fn volatile_keys() -> Result<(), &'static str> {
         let (mut made, mut disposition) = (nk_ntabi::ob::Handle::NULL, 0u32);
         // SAFETY: locals that outlive the call.
         let status = unsafe {
-            crate::svc::zw::ZwCreateKey(
+            crate::syscall::zw::ZwCreateKey(
                 &raw mut made,
                 0xF003F,
                 &raw const attributes,
@@ -532,8 +534,8 @@ fn volatile_keys() -> Result<(), &'static str> {
         }
         const PORT: &str = "Machine\\Hardware\\DeviceMap\\Scsi\\Scsi Port 0";
         if !stored
-            || cm::read(PORT, "Watched").ok() != Some((4, 11u32.to_le_bytes().to_vec()))
-            || !cm::exists(
+            || registry::read(PORT, "Watched").ok() != Some((4, 11u32.to_le_bytes().to_vec()))
+            || !registry::exists(
                 "Machine\\Hardware\\DeviceMap\\Scsi\\Scsi Port 0\\Scsi Bus 0\\Initiator Id 7",
             )
         {
@@ -542,7 +544,7 @@ fn volatile_keys() -> Result<(), &'static str> {
         Ok(())
     })();
     handle::close(scsi as u64);
-    cm::delete_tree("Machine\\Hardware\\DeviceMap\\Scsi").ok();
+    registry::delete_tree("Machine\\Hardware\\DeviceMap\\Scsi").ok();
     verdict
 }
 

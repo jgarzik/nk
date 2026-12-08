@@ -2,5 +2,5 @@
 # can never be queued again.
 scenario: x86_64
 fails: scenario
-file: kernel/ex/work.rs
+file: kernel/executive/work.rs
 remove:                 (&raw mut (*entry).Flink).write(core::ptr::null_mut());

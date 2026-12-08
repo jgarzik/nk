@@ -7,7 +7,7 @@
 //! register and looks up which indices mean "normal" and "device" memory.
 
 use nk_bootinfo::{BootInfo, Serial};
-use nk_mm::pt::{self, MairError};
+use nk_memory::pt::{self, MairError};
 
 pub(crate) const NAME: &str = "aarch64";
 pub(crate) const MACHINE: u16 = nk_pe::MACHINE_ARM64;

@@ -46,13 +46,13 @@ pub(crate) use port::{
     set_default_hard_error_port,
 };
 
-use crate::ex::pushlock::PushLock;
+use crate::executive::pushlock::PushLock;
 use crate::io::completion;
-use crate::ke::wait;
-use crate::ob::object::ObRef;
-use crate::ob::{handle, object};
-use crate::ps;
-use crate::svc::capture::Requestor;
+use crate::kcore::wait;
+use crate::object::object::ObRef;
+use crate::object::{handle, object};
+use crate::process;
+use crate::syscall::capture::Requestor;
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -61,7 +61,7 @@ use nk_alpc::{AlpcError, Engine, PortId, RemovedPort, Wake};
 use nk_ntabi::ke::{DISPATCHER_HEADER, KEVENT};
 use nk_ntabi::ob::{Handle, OBJ_INHERIT};
 use nk_ntabi::status::*;
-use nk_ob::handles::Attributes;
+use nk_object::handles::Attributes;
 
 pub(super) const PAGE_READWRITE: u32 = 0x04;
 pub(super) const SECTION_MAP_WRITE: u32 = 0x0002;
@@ -92,7 +92,7 @@ pub(super) struct OwnedTransfer {
 }
 
 pub(super) type IocpTarget = (ObRef<completion::IoCompletion>, usize);
-pub(super) type CallbackTarget = (ObRef<crate::ex::callback::Callback>, usize);
+pub(super) type CallbackTarget = (ObRef<crate::executive::callback::Callback>, usize);
 
 /// Kernel ALPC engine carrying typed per-port metadata, in-band send-time
 /// sender captures, refcounted synchronous waiter events, owned handle
@@ -120,13 +120,13 @@ pub(super) type KernelRemovedPort = RemovedPort<
 /// Heap-allocated pinned [`ke::Event`] owned via [`Arc`] so synchronous
 /// reply/connect waiters can never suffer a use-after-free on timeout races.
 pub(super) struct WaiterEvent {
-    ev: core::pin::Pin<alloc::boxed::Box<crate::ke::Event>>,
+    ev: core::pin::Pin<alloc::boxed::Box<crate::kcore::Event>>,
 }
 
 impl WaiterEvent {
     pub(super) fn new() -> Arc<Self> {
         Arc::new(Self {
-            ev: crate::ke::Event::boxed(crate::ke::EventKind::Notification, false),
+            ev: crate::kcore::Event::boxed(crate::kcore::EventKind::Notification, false),
         })
     }
 
@@ -138,13 +138,13 @@ impl WaiterEvent {
         &self,
         timeout: Option<i64>,
         alertable: bool,
-        mode: crate::svc::capture::PreviousMode,
+        mode: crate::syscall::capture::PreviousMode,
     ) -> NTSTATUS {
         let deadline = timeout.map(|due| {
             if due == 0 {
                 0
             } else {
-                nk_ke::wait::deadline(due, crate::ke::time::system_time())
+                nk_kcore::wait::deadline(due, crate::kcore::time::system_time())
             }
         });
         self.ev.as_ref().wait_as(deadline, mode, alertable) as NTSTATUS
@@ -160,10 +160,10 @@ pub(crate) struct AlpcPort {
     pub(super) id: PortId,
     pub(super) owner_pid: usize,
     owner_sid_len: u8,
-    owner_sid: [u8; nk_se::SID_MAX_SIZE],
+    owner_sid: [u8; nk_security::SID_MAX_SIZE],
     /// Creator's effective token captured at port creation for evaluating
     /// `NtAlpcConnectPortEx`'s `ServerSecurityRequirements` DACL.
-    creator_token: Option<ObRef<crate::se::token::TokenBody>>,
+    creator_token: Option<ObRef<crate::security::token::TokenBody>>,
 }
 
 impl AlpcPort {
@@ -175,19 +175,19 @@ impl AlpcPort {
     /// Evaluate a client's `ServerSecurityRequirements` security descriptor
     /// against this server port's creator token (`PORT_CONNECT` access check),
     /// matching Windows `NtAlpcConnectPortEx`.
-    pub(super) fn satisfies_security_requirements(&self, sd: &crate::se::Copies) -> bool {
+    pub(super) fn satisfies_security_requirements(&self, sd: &crate::security::Copies) -> bool {
         let snap = self
             .creator_token
             .as_ref()
             .map(|t| t.snapshot())
-            .unwrap_or_else(nk_se::token::Token::system);
-        let outcome = nk_se::access::access_check(&nk_se::access::Request {
+            .unwrap_or_else(nk_security::token::Token::system);
+        let outcome = nk_security::access::access_check(&nk_security::access::Request {
             token: &snap,
             impersonation_level: None,
             descriptor: &sd.parts(),
             desired: PORT_CONNECT,
             previously_granted: 0,
-            mapping: nk_se::access::GenericMapping {
+            mapping: nk_security::access::GenericMapping {
                 read: 0x0002_0001,
                 write: 0x0001_0001,
                 execute: 0x0002_0000,
@@ -195,7 +195,7 @@ impl AlpcPort {
             },
             kernel_mode: false,
         });
-        outcome.status == nk_se::access::Status::Success
+        outcome.status == nk_security::access::Status::Success
     }
 }
 
@@ -235,7 +235,7 @@ impl AlpcPort {
         &self,
         deadline: Option<i64>,
         alertable: bool,
-        mode: crate::svc::capture::PreviousMode,
+        mode: crate::syscall::capture::PreviousMode,
     ) -> NTSTATUS {
         // SAFETY: `self.ready` is an initialized `KEVENT` inside `self`.
         unsafe {
@@ -298,17 +298,17 @@ pub(super) struct CapturedSender {
 /// level, `EPROCESS`, and `ETHREAD` right when a message is sent (outside
 /// `STATE` and `DELIVERED_SENDERS`).
 pub(super) fn capture_current_sender() -> CapturedSender {
-    let cur_thread = crate::ke::thread::current();
-    let cur_proc = ps::process::current_ptr();
+    let cur_thread = crate::kcore::thread::current();
+    let cur_proc = process::process::current_ptr();
     let (token, effective_level) = if !cur_thread.is_null() && !cur_proc.is_null() {
-        let subject = crate::se::token::SubjectContext::capture();
+        let subject = crate::security::token::SubjectContext::capture();
         let level = subject.impersonation_level().map_or(3u32, |lvl| lvl.min(3));
         let held = subject.effective().map(|tok| tok.clone().into_untyped());
         (held, level)
     } else {
         (None, 0)
     };
-    let process = ps::process::CurrentProcess::get().map(|p| p.reference().into_untyped());
+    let process = process::process::CurrentProcess::get().map(|p| p.reference().into_untyped());
     let thread = (!cur_thread.is_null())
         // SAFETY: current thread is live for the duration of this call.
         .then(|| unsafe { ObRef::new(cur_thread.cast()) });
@@ -407,7 +407,7 @@ impl DeliveredSenderTable {
 /// Per-message authenticated sender table, stored outside [`STATE`] so sender
 /// metadata queries and token captures do not contend with message routing.
 static DELIVERED_SENDERS: PushLock<DeliveredSenderTable> = PushLock::ranked(
-    crate::ex::pushlock::PassiveRank::AlpcDelivered,
+    crate::executive::pushlock::PassiveRank::AlpcDelivered,
     DeliveredSenderTable::new(),
 );
 
@@ -752,7 +752,7 @@ impl AlpcState {
 /// `io::completion::post`, `ob::insert_named`, `mm::view`, or `SendRef`/`ObRef`
 /// drops (see `doc/LOCKING.md`).
 pub(super) static STATE: PushLock<AlpcState> = PushLock::ranked(
-    crate::ex::pushlock::PassiveRank::AlpcState,
+    crate::executive::pushlock::PassiveRank::AlpcState,
     AlpcState::new(),
 );
 
@@ -772,13 +772,13 @@ pub(super) fn alpc_err(e: AlpcError) -> NTSTATUS {
 pub(super) struct ReadyWake {
     port: Option<ObRef<AlpcPort>>,
     iocp: Option<(ObRef<completion::IoCompletion>, usize)>,
-    callback: Option<(ObRef<crate::ex::callback::Callback>, usize)>,
+    callback: Option<(ObRef<crate::executive::callback::Callback>, usize)>,
     waiter: Option<Arc<WaiterEvent>>,
 }
 
 impl ReadyWake {
     pub(super) fn prepare(
-        st: &crate::ex::pushlock::WriteGuard<'_, AlpcState>,
+        st: &crate::executive::pushlock::WriteGuard<'_, AlpcState>,
         wake: KernelWake,
     ) -> Self {
         let witness = st.witness();
@@ -806,7 +806,7 @@ impl ReadyWake {
         if let Some((cb, ctx)) = self.callback {
             // SAFETY: `cb` keeps the `CALLBACK_TYPE` object alive; `STATE` is dropped.
             unsafe {
-                crate::ex::callback::ExNotifyCallback(
+                crate::executive::callback::ExNotifyCallback(
                     cb.as_ptr(),
                     core::ptr::with_exposed_provenance_mut(ctx),
                     core::ptr::null_mut(),
@@ -859,17 +859,17 @@ pub(super) fn alloc_port_object(
     port_id: PortId,
     leaf_name: Option<&[u16]>,
 ) -> Result<ObRef<AlpcPort>, NTSTATUS> {
-    let pid = ps::process::PsGetCurrentProcessId() as usize;
-    let mut owner_sid = [0u8; nk_se::SID_MAX_SIZE];
+    let pid = process::process::PsGetCurrentProcessId() as usize;
+    let mut owner_sid = [0u8; nk_security::SID_MAX_SIZE];
     // Use the server process's primary token rather than any thread
     // impersonation token so an unprivileged server impersonating a client at
     // `SecurityIdentification` / `SecurityAnonymous` cannot spoof its identity.
-    let creator_token = ps::process::CurrentProcess::get().and_then(|p| p.primary_token());
+    let creator_token = process::process::CurrentProcess::get().and_then(|p| p.primary_token());
     let sid_src = creator_token
         .as_ref()
         .map(|tok| tok.token().user.sid.clone())
-        .unwrap_or_else(|| nk_se::token::Token::system().user.sid);
-    let sid_len = sid_src.len().min(nk_se::SID_MAX_SIZE);
+        .unwrap_or_else(|| nk_security::token::Token::system().user.sid);
+    let sid_len = sid_src.len().min(nk_security::SID_MAX_SIZE);
     owner_sid[..sid_len].copy_from_slice(&sid_src[..sid_len]);
     let init = object::InitPinned::infallible(
         AlpcPort {
@@ -893,7 +893,7 @@ pub(super) fn alloc_port_object(
     // SAFETY: `held` is a live `AlpcPort`.
     unsafe {
         // Assign default SD from the creator's effective token.
-        let _ = crate::se::assign_default_sd(held.as_ptr().cast(), false);
+        let _ = crate::security::assign_default_sd(held.as_ptr().cast(), false);
     }
     Ok(held)
 }
@@ -956,8 +956,8 @@ pub(crate) unsafe extern "C" fn deleted(body: *mut c_void) {
 
 pub(super) fn current_ids() -> (usize, usize) {
     (
-        ps::process::PsGetCurrentProcessId() as usize,
-        ps::process::PsGetCurrentThreadId() as usize,
+        process::process::PsGetCurrentProcessId() as usize,
+        process::process::PsGetCurrentThreadId() as usize,
     )
 }
 

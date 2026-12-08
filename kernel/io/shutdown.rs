@@ -13,8 +13,8 @@
 //! registered device's stack, one request at a time and waited for.
 
 use super::stack;
-use crate::ke::spinlock::{Rank, SpinLock};
-use crate::ob::object;
+use crate::kcore::spinlock::{Rank, SpinLock};
+use crate::object::object;
 use alloc::vec::Vec;
 use nk_ntabi::io::{DEVICE_OBJECT, IRP_MJ_SHUTDOWN};
 use nk_ntabi::status::*;
@@ -128,7 +128,7 @@ fn shutdown_file_systems() {
     }
     // What the file systems left dirty is written now, as Windows waits
     // for the lazy writer here.
-    crate::cc::lazy::shutdown_flush();
+    crate::cache::lazy::shutdown_flush();
 }
 
 /// Send every registered device its shutdown request: the first queue,

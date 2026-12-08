@@ -12,7 +12,7 @@
 #
 # The format is that of `hive/system.hive.txt`, defined in the comment
 # at its top: `key`, `keys` and `value` lines, paths relative to the
-# root of the hive. lib/cm/manifest.rs reads it. A line the kernel
+# root of the hive. lib/registry/manifest.rs reads it. A line the kernel
 # cannot read stops the boot, naming the line.
 #
 # Everything below belongs in the Windows-written hive: at the next

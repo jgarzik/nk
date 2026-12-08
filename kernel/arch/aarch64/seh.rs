@@ -316,9 +316,9 @@ nk_restore_context:
 "#,
     flags_low = const (CONTEXT_FULL | CONTEXT_UNWOUND_TO_CALL) & 0xFFFF,
     flags_high = const (CONTEXT_FULL | CONTEXT_UNWOUND_TO_CALL) >> 16,
-    guard_handler = sym crate::ke::seh::guard_handler,
-    nested_handler = sym crate::ke::seh::nested_handler,
-    collided_handler = sym crate::ke::seh::collided_handler,
+    guard_handler = sym crate::kcore::seh::guard_handler,
+    nested_handler = sym crate::kcore::seh::nested_handler,
+    collided_handler = sym crate::kcore::seh::collided_handler,
 );
 
 #[cfg(not(feature = "unwind_audit"))]

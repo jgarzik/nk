@@ -3,6 +3,6 @@
 # the system for.
 scenario: x86_64-neg-seh-dpc
 fails: scenario
-file: kernel/ke/dpc.rs
+file: kernel/kcore/dpc.rs
 replace:                 &Guard::Base(Unhandled::KernelMode),
 with:                 &Guard::Nothing,

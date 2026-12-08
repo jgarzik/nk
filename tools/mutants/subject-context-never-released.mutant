@@ -2,5 +2,5 @@
 # the primary token: every open leaks one, and nothing else notices.
 scenario: aarch64
 fails: se.subject-context
-file: kernel/se/token.rs
+file: kernel/security/token.rs
 remove:         unsafe { object::dereference(primary.cast()) };

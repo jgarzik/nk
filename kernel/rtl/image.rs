@@ -5,7 +5,7 @@
 
 #![allow(non_snake_case)]
 
-use crate::ldr;
+use crate::loader;
 use core::ffi::c_void;
 use nk_ntabi::io::UNICODE_STRING;
 use nk_ntabi::status::*;
@@ -49,7 +49,7 @@ pub(crate) unsafe extern "C" fn RtlFindMessage(
     message_entry: *mut *mut c_void,
 ) -> NTSTATUS {
     let base = dll_handle as u64;
-    let found = ldr::with_module_view(base, |module, image| {
+    let found = loader::with_module_view(base, |module, image| {
         if module.base != base {
             return Err(STATUS_RESOURCE_DATA_NOT_FOUND);
         }
@@ -120,7 +120,7 @@ pub(crate) unsafe extern "C" fn RtlFindExportedRoutineByName(
     }
     let name = &name_buf[..len];
     let base = dll_base.addr() as u64;
-    let found = ldr::with_module_view(base, |module, image| {
+    let found = loader::with_module_view(base, |module, image| {
         if module.base != base {
             return None;
         }
@@ -161,7 +161,7 @@ pub(crate) unsafe extern "C" fn LdrResFindResource(
     if type_ >= 0x10000 || name >= 0x10000 {
         return STATUS_RESOURCE_NAME_NOT_FOUND;
     }
-    let found = ldr::with_module_view(base, |module, image| {
+    let found = loader::with_module_view(base, |module, image| {
         if module.base != base {
             return Err(STATUS_RESOURCE_DATA_NOT_FOUND);
         }
@@ -230,7 +230,7 @@ pub(crate) unsafe extern "C" fn LdrResFindResourceDirectory(
     }
     let type_id = (type_ != 0).then_some(type_ as u32);
     let name_id = (type_ != 0 && name != 0).then_some(name as u32);
-    let found = ldr::with_module_view(base, |module, image| {
+    let found = loader::with_module_view(base, |module, image| {
         if module.base != base {
             return Err(STATUS_RESOURCE_DATA_NOT_FOUND);
         }
@@ -376,7 +376,7 @@ pub(crate) unsafe extern "C" fn RtlPcToFileName(
     pc_value: *const c_void,
     file_name: *mut UNICODE_STRING,
 ) -> NTSTATUS {
-    let Some(module) = ldr::module_containing(pc_value as u64) else {
+    let Some(module) = loader::module_containing(pc_value as u64) else {
         return STATUS_NOT_FOUND;
     };
     // Image names are ASCII, and no longer than this.
@@ -467,9 +467,9 @@ mod embedded_tests {
     /// table of loaded images as a driver's is; and on what is no image.
     /// Returns the messages asked for.
     pub(crate) fn find_message_test() -> Result<u32, &'static str> {
-        use crate::mm::map;
+        use crate::memory::map;
         let (image, [one, two, eins]) = message_image();
-        let pages = image.len().div_ceil(crate::mm::PAGE_SIZE);
+        let pages = image.len().div_ceil(crate::memory::PAGE_SIZE);
         let base = map::alloc_va(pages).ok_or("no address space")?;
         let find = |handle: u64, ty: u32, language: u32, id: u32| {
             let mut entry = 0x5A5A as *mut c_void;
@@ -484,7 +484,7 @@ mod embedded_tests {
         let before = find(base, 11, 0, 0x100);
         // SAFETY: address space reserved above for nothing else.
         let asked = unsafe {
-            ldr::with_image_for_test("nkt-messages.sys", base, &image, || {
+            loader::with_image_for_test("nkt-messages.sys", base, &image, || {
                 [
                     // No language asked for: the system's, not the first.
                     (find(base, 11, 0, 0x100), at(one)),

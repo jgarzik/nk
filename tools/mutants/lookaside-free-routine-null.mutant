@@ -3,6 +3,6 @@
 # time the list is full.
 scenario: x86_64
 fails: ex.lookaside.fields
-file: kernel/ex/lookaside.rs
+file: kernel/executive/lookaside.rs
 replace:         (&raw mut (*list).Free).write(DriverFn::some(free.unwrap_or(pool::ExFreePool)));
 with:         (&raw mut (*list).Free).write(DriverFn::new(free));

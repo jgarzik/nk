@@ -87,7 +87,7 @@ pub(crate) unsafe extern "system" fn RtlGetPersistedStateLocation(
         return STATUS_INVALID_PARAMETER_3;
     };
     if !NO_MAP.load(Ordering::Relaxed) {
-        if crate::cm::exists(map) {
+        if crate::registry::exists(map) {
             // SAFETY: per the contract.
             let source = match unsafe { wide(source_id) } {
                 Ok(v) => v,
@@ -127,7 +127,7 @@ pub(crate) unsafe extern "system" fn RtlGetPersistedStateLocation(
             entry.push_str(map);
             entry.push('\\');
             entry.push_str(&source_str);
-            match crate::cm::read(&entry, &value) {
+            match crate::registry::read(&entry, &value) {
                 Ok((REG_SZ, data)) => {
                     let chunks = data.as_chunks::<2>().0;
                     let Ok(mut units) = crate::rt::try_vec_with_capacity::<u16>(chunks.len())
@@ -147,7 +147,7 @@ pub(crate) unsafe extern "system" fn RtlGetPersistedStateLocation(
                 }
                 Ok(_) => return STATUS_OBJECT_TYPE_MISMATCH,
                 // No entry for the component: its default.
-                Err(STATUS_OBJECT_NAME_NOT_FOUND) if !crate::cm::exists(&entry) => {}
+                Err(STATUS_OBJECT_NAME_NOT_FOUND) if !crate::registry::exists(&entry) => {}
                 Err(status) => return status,
             }
         } else {

@@ -10,8 +10,8 @@
 #![forbid(unsafe_code)]
 #![allow(non_snake_case)]
 
-use crate::ke::{mutex, thread};
-use crate::ps::process::{self, Process};
+use crate::kcore::{mutex, thread};
+use crate::process::process::{self, Process};
 
 /// [`KeEnterCriticalRegion`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-keentercriticalregion).
 pub(super) extern "C" fn KeEnterCriticalRegion() {

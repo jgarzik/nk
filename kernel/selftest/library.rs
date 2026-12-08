@@ -9,8 +9,8 @@
 use super::resources;
 use crate::io::file;
 use crate::io::service::{self, ServiceError};
-use crate::ldr::{self, LoadError, TestImporter};
-use crate::mm::map;
+use crate::loader::{self, LoadError, TestImporter};
+use crate::memory::map;
 use crate::test::{Group, Report};
 use alloc::vec::Vec;
 use nk_bootinfo::BootInfo;
@@ -77,7 +77,7 @@ fn values() -> Result<Vec<u32>, &'static str> {
 
 /// How many importers the library has, if it is loaded as a library.
 fn importers() -> Option<u32> {
-    ldr::module_named(LIBRARY)
+    loader::module_named(LIBRARY)
         .filter(|module| module.library)
         .map(|module| module.references)
 }
@@ -86,11 +86,11 @@ fn importers() -> Option<u32> {
 /// exports, and takes the library with it when it goes.
 fn bind() -> Result<(), &'static str> {
     let before = resources();
-    if ldr::module_named(LIBRARY).is_some() {
+    if loader::module_named(LIBRARY).is_some() {
         return Err("the library is loaded before anything imports from it");
     }
     start(USER).map_err(|_| "the importer did not load")?;
-    let loaded = ldr::module_named(LIBRARY);
+    let loaded = loader::module_named(LIBRARY);
     let logged = values();
     service::stop(USER)?;
     let Some(library) = loaded else {
@@ -102,7 +102,7 @@ fn bind() -> Result<(), &'static str> {
     if logged? != VALUES {
         return Err("the importer did not get from the library what it gets on Windows");
     }
-    if ldr::module_named(LIBRARY).is_some() {
+    if loader::module_named(LIBRARY).is_some() {
         return Err("the library outlived its only importer");
     }
     if resources() != before {
@@ -208,7 +208,7 @@ fn as_service() -> Result<(), &'static str> {
     // The library is loaded now, for its importer: not as a driver too.
     let both = start("nkc-lib").map_err(|error| error.status());
     service::stop(USER)?;
-    if library != Err(STATUS_NOT_SUPPORTED) || ldr::module_named(LIBRARY).is_some() {
+    if library != Err(STATUS_NOT_SUPPORTED) || loader::module_named(LIBRARY).is_some() {
         return Err("a library started as a service did not fail with its entry point's status");
     }
     if twice != Err(STATUS_IMAGE_ALREADY_LOADED) || both != Err(STATUS_IMAGE_ALREADY_LOADED) {
@@ -248,7 +248,7 @@ fn no_memory() -> Result<(), &'static str> {
     let importer = TestImporter::of(LIBRARY);
     let granted = crate::rt::unwatch();
     drop(importer.map_err(|_| "the library could not be imported from")?);
-    if granted == 0 || ldr::module_named(LIBRARY).is_some() {
+    if granted == 0 || loader::module_named(LIBRARY).is_some() {
         return Err("an import allocated nothing, or its library outlived it");
     }
     // The last first: the one made once the library is loaded.
@@ -256,7 +256,7 @@ fn no_memory() -> Result<(), &'static str> {
         crate::rt::watch(refuse);
         let importer = TestImporter::of(LIBRARY);
         crate::rt::unwatch();
-        let left = ldr::module_named(LIBRARY).is_some();
+        let left = loader::module_named(LIBRARY).is_some();
         match importer {
             Err(LoadError::NoMemory) => {}
             Err(_) => return Err("an import refused memory failed for another reason"),
@@ -351,7 +351,7 @@ fn forwarder() -> Result<(), &'static str> {
             (7, "ntoskrnl.NoSuchRoutineInAnyKernel"),
         ],
     );
-    let pages = image.len().div_ceil(crate::mm::PAGE_SIZE);
+    let pages = image.len().div_ceil(crate::memory::PAGE_SIZE);
     let base = map::alloc_va(pages).ok_or("no address space")?;
     let symbols = [
         Symbol::Name(b"Alpha"),
@@ -370,7 +370,8 @@ fn forwarder() -> Result<(), &'static str> {
         Symbol::Name(b"NoSuchName"),
     ];
     // SAFETY: address space reserved above for nothing else.
-    let bound = unsafe { ldr::bind_for_test("nkt-forward.sys", base, &image, exports, &symbols) };
+    let bound =
+        unsafe { loader::bind_for_test("nkt-forward.sys", base, &image, exports, &symbols) };
     // SAFETY: as above; never mapped.
     unsafe { map::free_va(base, pages) };
     let bound = bound.ok_or("the test's image could not be entered")?;
@@ -400,7 +401,7 @@ fn run(r: &mut Report, _: &BootInfo) {
     r.check("ldr.lib.forwarder", forwarder);
     if [LIBRARY, "nkc-libuser.sys", "nkc-libbad.sys"]
         .iter()
-        .any(|file| ldr::boot_file(file).is_none())
+        .any(|file| loader::boot_file(file).is_none())
     {
         return r.skip_rest(format_args!("modules nkc-lib*.sys not provided"));
     }

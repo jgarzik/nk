@@ -1,6 +1,6 @@
 //! Tests of reference-counted objects and kernel handles.
 
-use crate::ob::{handle, object};
+use crate::object::{handle, object};
 use crate::test::{Group, Report};
 use nk_bootinfo::BootInfo;
 
@@ -58,78 +58,78 @@ fn run(r: &mut Report, _: &BootInfo) {
     );
     counted(r, "ob.handles", "look-ups:", handle::handle_test());
     counted(r, "ob.thread", "waits:", handle::thread_test());
-    r.check("ps.system", crate::ps::process::self_test);
+    r.check("ps.system", crate::process::process::self_test);
     counted(
         r,
         "ps.identity",
         "questions:",
-        crate::ps::process::identity_test(),
+        crate::process::process::identity_test(),
     );
-    r.check("ps.attach", crate::ps::process::attach_test);
+    r.check("ps.attach", crate::process::process::attach_test);
     counted(
         r,
         "ps.thread-information",
         "calls:",
-        crate::ps::thread_information_test(),
+        crate::process::thread_information_test(),
     );
-    r.check("ps.quota", crate::ps::process::quota_test);
+    r.check("ps.quota", crate::process::process::quota_test);
     counted(
         r,
         "ps.token",
         "references taken:",
-        crate::ps::process::token_test(),
+        crate::process::process::token_test(),
     );
-    counted(r, "ps.silo", "calls:", crate::ps::silo::self_test());
+    counted(r, "ps.silo", "calls:", crate::process::silo::self_test());
     counted(
         r,
         "ps.silo-monitor",
         "calls:",
-        crate::ps::silo::monitor_test(),
+        crate::process::silo::monitor_test(),
     );
     counted(
         r,
         "ps.silo-smp",
         "monitors on several processors:",
-        crate::ps::silo::smp_test(),
+        crate::process::silo::smp_test(),
     );
     counted(
         r,
         "ob.namespace.paths",
         "look-ups:",
-        crate::ob::paths_test(),
+        crate::object::paths_test(),
     );
     counted(
         r,
         "ob.namespace.links",
         "look-ups:",
-        crate::ob::links_test(),
+        crate::object::links_test(),
     );
-    r.check("ob.namespace.name-info", crate::ob::name_info_test);
+    r.check("ob.namespace.name-info", crate::object::name_info_test);
     counted(r, "ob.handle-access", "look-ups:", handle::access_test());
     counted(
         r,
         "ob.event-handle",
         "waits by handle:",
-        crate::ob::event::self_test(),
+        crate::object::event::self_test(),
     );
     counted(
         r,
         "ob.directory-handle",
         "directories:",
-        crate::ob::directory::directory_test(),
+        crate::object::directory::directory_test(),
     );
-    r.check("ob.security", crate::ob::security::self_test);
+    r.check("ob.security", crate::object::security::self_test);
     counted(
         r,
         "ob.security-store",
         "descriptors logged:",
-        crate::ob::security::store_test(),
+        crate::object::security::store_test(),
     );
     counted(
         r,
         "ob.security-store-smp",
         "descriptors logged on several processors:",
-        crate::ob::security::store_smp_test(),
+        crate::object::security::store_smp_test(),
     );
     r.check("ob.file-ext", file_ext_test);
 }
@@ -246,8 +246,10 @@ fn file_ext_test() -> Result<(), &'static str> {
     // SAFETY: local driver objects and device pointers live for the entire test.
     unsafe {
         for m in [IRP_MJ_CREATE, IRP_MJ_CLEANUP, IRP_MJ_CLOSE] {
-            (*lower_drv).MajorFunction[m as usize] = crate::ke::seh::DriverFn::some(lower_dispatch);
-            (*upper_drv).MajorFunction[m as usize] = crate::ke::seh::DriverFn::some(upper_dispatch);
+            (*lower_drv).MajorFunction[m as usize] =
+                crate::kcore::seh::DriverFn::some(lower_dispatch);
+            (*upper_drv).MajorFunction[m as usize] =
+                crate::kcore::seh::DriverFn::some(upper_dispatch);
         }
 
         if device::IoCreateDevice(
@@ -315,7 +317,7 @@ fn file_ext_test() -> Result<(), &'static str> {
             ..Default::default()
         };
         // SAFETY: kernel-mode test request.
-        let krq = unsafe { crate::svc::capture::Requestor::kernel() };
+        let krq = unsafe { crate::syscall::capture::Requestor::kernel() };
         let bad = file::open_pending_as(&req, &name_u16, &bad_extra, &krq)
             .and_then(|(p, r)| p.publish().map(|(h, _)| (h, r)));
 
@@ -402,17 +404,17 @@ fn open_proc_failure_does_not_call_close() -> Result<(), &'static str> {
     // SAFETY: `raw` is a newly created `WINDOW_STATION_TYPE` object with 1 ref
     // and `test_win32_callout` is a static `Win32CalloutFn` cleared below.
     let obj = unsafe {
-        crate::ps::win32::PsEstablishWin32Callouts(test_win32_callout as *const c_void);
+        crate::process::win32::PsEstablishWin32Callouts(test_win32_callout as *const c_void);
         object::ObRef::adopt(raw)
     };
     let res = handle::PendingHandle::reserve_untyped(
         &obj,
         0,
-        nk_ob::handles::Attributes::default(),
+        nk_object::handles::Attributes::default(),
         true,
     );
     drop(obj);
-    crate::ps::win32::clear_for_test();
+    crate::process::win32::clear_for_test();
     if !matches!(res, Err(STATUS_ACCESS_DENIED)) {
         return Err("PendingHandle::reserve_untyped did not propagate OpenProcedure error");
     }

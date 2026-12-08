@@ -3,6 +3,6 @@
 # runs fast. Only an outside clock can tell.
 scenario: x86_64
 fails: scenario
-file: kernel/ke/time.rs
+file: kernel/kcore/time.rs
 replace:         frequency,
 with:         frequency: frequency / 2,

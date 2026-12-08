@@ -12,7 +12,7 @@
 use super::dispatch::{HalAcpiDispatchTable, HalDispatchTable, acpi_slot, public_slot};
 use super::platform;
 use core::ffi::c_void;
-use nk_ke::BootOncePtr;
+use nk_kcore::BootOncePtr;
 use nk_ntabi::status::{NTSTATUS, STATUS_INVALID_PARAMETER, STATUS_SUCCESS};
 
 /// `HalDispatchTable.HalInitPowerManagement`: take the ACPI driver's
@@ -63,7 +63,7 @@ pub(crate) unsafe extern "C" fn HalAcpiGetTable(
         oem_table_id.as_ref(),
     )
     .map_or(core::ptr::null_mut(), |span| {
-        crate::mm::phys_to_virt(span.addr).cast()
+        crate::memory::phys_to_virt(span.addr).cast()
     })
 }
 
@@ -85,7 +85,7 @@ pub(crate) extern "C" fn HalAcpiGetAllTables() -> *mut c_void {
         return made;
     }
     let count = platform::acpi_table_spans().count();
-    let list = crate::mm::pool::alloc_zeroed(8 + count * 8, TAG).cast::<u64>();
+    let list = crate::memory::pool::alloc_zeroed(8 + count * 8, TAG).cast::<u64>();
     if list.is_null() {
         return core::ptr::null_mut();
     }
@@ -94,7 +94,7 @@ pub(crate) extern "C" fn HalAcpiGetAllTables() -> *mut c_void {
         list.cast::<u32>().write(count as u32);
         for (n, span) in platform::acpi_table_spans().enumerate() {
             list.add(1 + n)
-                .write(crate::mm::phys_to_virt(span.addr) as u64);
+                .write(crate::memory::phys_to_virt(span.addr) as u64);
         }
     }
     match ALL_TABLES.try_init(list.cast()) {
@@ -102,7 +102,7 @@ pub(crate) extern "C" fn HalAcpiGetAllTables() -> *mut c_void {
         Err(first) => {
             // Another caller made it meanwhile: theirs is the list.
             // SAFETY: pool block is uniquely owned and no longer referenced.
-            unsafe { crate::mm::pool::free(list.cast()) }.ok();
+            unsafe { crate::memory::pool::free(list.cast()) }.ok();
             first
         }
     }

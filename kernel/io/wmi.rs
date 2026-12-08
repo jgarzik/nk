@@ -2,7 +2,7 @@
 //! for their registration as Windows asks, and after that nothing ever
 //! asks them anything. Events they fire are taken and dropped.
 //!
-//! The bookkeeping is `nk_etw::wmi::Registry`, under one lock. The
+//! The bookkeeping is `nk_tracing::wmi::Registry`, under one lock. The
 //! registration request is sent from a system worker thread through the
 //! ordinary IRP path. What is and is not done is in
 //! `doc/design/tracing.md`.
@@ -10,19 +10,19 @@
 #![allow(non_snake_case)]
 
 use super::{device, irp};
-use crate::ex::work::ExQueueWorkItem;
-use crate::ke::{Rank, SpinLock, wait};
-use crate::mm::pool::{self, PoolBox};
-use crate::ob::object::{ObRef, Opaque};
-use crate::{kd, ob};
+use crate::executive::work::ExQueueWorkItem;
+use crate::kcore::{Rank, SpinLock, wait};
+use crate::memory::pool::{self, PoolBox};
+use crate::object::object::{ObRef, Opaque};
+use crate::{debug, object};
 use alloc::vec::Vec;
 use core::ffi::c_void;
-use nk_etw::wmi::{self as rules, Deregistered, Registered, Registry};
 use nk_ntabi::etw::*;
 use nk_ntabi::ex::{DELAYED_WORK_QUEUE, WORK_QUEUE_ITEM};
 use nk_ntabi::io::*;
 use nk_ntabi::ke::LIST_ENTRY;
 use nk_ntabi::status::*;
+use nk_tracing::wmi::{self as rules, Deregistered, Registered, Registry};
 
 /// Registered WMI devices and their owned OB references, kept under [`WMI`].
 struct WmiState {
@@ -46,7 +46,7 @@ static WORKER: Opaque<WORK_QUEUE_ITEM> = Opaque::new(WORK_QUEUE_ITEM {
         Flink: core::ptr::null_mut(),
         Blink: core::ptr::null_mut(),
     },
-    WorkerRoutine: crate::ke::seh::DriverFn::some(send_registrations),
+    WorkerRoutine: crate::kcore::seh::DriverFn::some(send_registrations),
     Parameter: core::ptr::null_mut(),
 });
 
@@ -155,7 +155,7 @@ fn ask(device: &ObRef<DEVICE_OBJECT>, update: bool) {
             for pdo in pdos {
                 // SAFETY: an object the driver referenced on WMI's
                 // behalf.
-                unsafe { ob::object::dereference(pdo as *mut u8) };
+                unsafe { object::object::dereference(pdo as *mut u8) };
             }
             if let Some(guids) = rules::registration_guids(&reply) {
                 WMI.lock().registry.set_guids(device.as_ptr().addr(), guids);
@@ -387,12 +387,12 @@ impl WmiGuidBlock {
 }
 
 // SAFETY: `WMI_GUID_TYPE` bodies are `WmiGuidBlock` initialized before publication.
-unsafe impl ob::object::TypedBody for WmiGuidBlock {
-    const TYPE: &'static ob::object::ObjectType = &ob::object::WMI_GUID_TYPE;
+unsafe impl object::object::TypedBody for WmiGuidBlock {
+    const TYPE: &'static object::object::ObjectType = &object::object::WMI_GUID_TYPE;
 }
 
 // SAFETY: `WmiGuidBlock` holds only an immutable `[u8; 16]` written once at creation.
-unsafe impl ob::object::SafeBody for WmiGuidBlock {}
+unsafe impl object::object::SafeBody for WmiGuidBlock {}
 
 /// [`IoWMIOpenBlock`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iowmiopenblock):
 /// open a WMI data block, by its GUID, to query it, set it or run its
@@ -418,7 +418,7 @@ pub(crate) unsafe extern "C" fn IoWMIOpenBlock(
     // SAFETY: per the contract: a GUID is sixteen bytes.
     let name = unsafe { guid.cast::<[u8; 16]>().read_unaligned() };
     if desired_access & TRACELOG_REGISTER_GUIDS != 0 {
-        kd::bugcheck(format_args!(
+        debug::bugcheck(format_args!(
             "IoWMIOpenBlock: opening the WMI block {name:02x?} for tracelog registration \
              (access {desired_access:#x}) is not implemented"
         ));
@@ -429,7 +429,8 @@ pub(crate) unsafe extern "C" fn IoWMIOpenBlock(
     if desired_access & WMIGUID_NOTIFICATION == 0 && !WMI.lock().registry.registers(&name) {
         return STATUS_WMI_GUID_NOT_FOUND;
     }
-    let Some(obj) = ob::object::create_in_place(ob::object::InitValue(WmiGuidBlock::new(name)))
+    let Some(obj) =
+        object::object::create_in_place(object::object::InitValue(WmiGuidBlock::new(name)))
     else {
         return STATUS_INSUFFICIENT_RESOURCES;
     };
@@ -543,8 +544,8 @@ unsafe fn block_guid(data_block_object: *mut WmiGuidBlock) -> Option<[u8; 16]> {
         return None;
     }
     // SAFETY: per the contract.
-    let ty = unsafe { ob::object::type_of(data_block_object.cast()) };
-    if !core::ptr::eq(ty, &raw const ob::object::WMI_GUID_TYPE) {
+    let ty = unsafe { object::object::type_of(data_block_object.cast()) };
+    if !core::ptr::eq(ty, &raw const object::object::WMI_GUID_TYPE) {
         return None;
     }
     // SAFETY: `data_block_object` is a live `WmiGuidBlock`.
@@ -570,12 +571,12 @@ pub(crate) unsafe extern "C" fn IoWMIHandleToInstanceName(
     let (Some(guid), rq) = (unsafe {
         (
             block_guid(data_block_object),
-            crate::svc::capture::Requestor::kernel(),
+            crate::syscall::capture::Requestor::kernel(),
         )
     }) else {
         return STATUS_INVALID_PARAMETER;
     };
-    let file_ref = match ob::handle::lookup::<FILE_OBJECT, ob::handle::NoAccess>(
+    let file_ref = match object::handle::lookup::<FILE_OBJECT, object::handle::NoAccess>(
         nk_ntabi::ob::Handle::from_u64(device_handle as u64),
         &rq,
     ) {
@@ -603,7 +604,7 @@ pub(crate) unsafe extern "C" fn IoWMIHandleToInstanceName(
         let same = prov_pdo == pdo;
         if !prov_pdo.is_null() {
             // SAFETY: balances `IoGetDeviceAttachmentBaseRef`.
-            unsafe { ob::object::dereference(prov_pdo.cast()) };
+            unsafe { object::object::dereference(prov_pdo.cast()) };
         }
         if same {
             stack_matches = true;
@@ -616,7 +617,7 @@ pub(crate) unsafe extern "C" fn IoWMIHandleToInstanceName(
         None
     };
     // SAFETY: balances `IoGetDeviceAttachmentBaseRef(dev)`.
-    unsafe { ob::object::dereference(pdo.cast()) };
+    unsafe { object::object::dereference(pdo.cast()) };
     let Some(node) = node_opt else {
         return STATUS_WMI_INSTANCE_NOT_FOUND;
     };
@@ -897,15 +898,15 @@ pub(crate) unsafe extern "C" fn IoWMIWriteEvent(event: *mut c_void) -> NTSTATUS 
 pub(crate) extern "C" fn WmiGetClock(clock_type: u32, _context: *mut c_void) -> u64 {
     match clock_type {
         // WmiSystemTime / WmiClockSystemTime
-        0 | 1 => crate::ke::time::system_time(),
+        0 | 1 => crate::kcore::time::system_time(),
         // WmiClockPerformanceCounter
         2 => {
             // SAFETY: null frequency pointer is permitted.
-            unsafe { crate::ke::time::KeQueryPerformanceCounter(core::ptr::null_mut()) as u64 }
+            unsafe { crate::kcore::time::KeQueryPerformanceCounter(core::ptr::null_mut()) as u64 }
         }
         // WmiClockCpuCycleCounter
         5 => crate::arch::counter(),
-        _ => crate::ke::time::system_time(),
+        _ => crate::kcore::time::system_time(),
     }
 }
 

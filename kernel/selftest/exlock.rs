@@ -1,10 +1,10 @@
 //! Run-down protection, the reader/writer spin lock and the lists a
 //! spin lock guards, through the routines drivers call. The words'
-//! rules are tested on the host (`nk_ex::rundown`, `nk_ex::spinlock`).
+//! rules are tested on the host (`nk_executive::rundown`, `nk_executive::spinlock`).
 
 #![deny(unsafe_code)]
 
-use crate::ex::{rundown, spinlock};
+use crate::executive::{rundown, spinlock};
 use crate::test::{Group, Report};
 use nk_bootinfo::BootInfo;
 

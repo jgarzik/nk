@@ -1,5 +1,5 @@
 # A thread is not told which process it belongs to.
 scenario: aarch64
 fails: ps.system
-file: kernel/ke/thread.rs
+file: kernel/kcore/thread.rs
 remove:                 process_field.write(AtomicPtr::new(process.cast()));

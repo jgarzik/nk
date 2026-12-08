@@ -1,8 +1,8 @@
 //! Tests of security descriptors, access lists and the well-known SIDs,
 //! through the routines drivers call.
 
-use crate::mm::pool;
-use crate::se::*;
+use crate::memory::pool;
+use crate::security::*;
 use crate::test::{Group, Report};
 use alloc::vec::Vec;
 use core::ffi::c_void;
@@ -27,7 +27,7 @@ const ACL_ROOM: usize = 64;
 /// An empty access list in `room` bytes.
 fn empty_acl(room: usize) -> Vec<u8> {
     let mut acl = alloc::vec![0u8; room];
-    acl[0] = nk_se::ACL_REVISION;
+    acl[0] = nk_security::ACL_REVISION;
     acl[2..4].copy_from_slice(&(room as u16).to_le_bytes());
     acl
 }
@@ -138,12 +138,12 @@ fn well_known() -> Result<(), &'static str> {
         let mut trust_acl = empty_acl(ACL_ROOM);
         if RtlAddProcessTrustLabelAce(
             trust_acl.as_mut_ptr(),
-            u32::from(nk_se::ACL_REVISION),
+            u32::from(nk_security::ACL_REVISION),
             0,
             sys_sid,
             0x0002_0000,
         ) != 0
-            || trust_acl[8] != nk_se::SYSTEM_PROCESS_TRUST_LABEL_ACE
+            || trust_acl[8] != nk_security::SYSTEM_PROCESS_TRUST_LABEL_ACE
         {
             return Err("RtlAddProcessTrustLabelAce did not append trust label ACE");
         }
@@ -156,8 +156,10 @@ fn well_known() -> Result<(), &'static str> {
         {
             return Err("RtlCreateSystemVolumeInformationFolder accepted null path");
         }
-        if !crate::ps::process::PsGetProcessSecurityPort(crate::ps::process::system().cast())
-            .is_null()
+        if !crate::process::process::PsGetProcessSecurityPort(
+            crate::process::process::system().cast(),
+        )
+        .is_null()
         {
             return Err("PsGetProcessSecurityPort was non-null for System process");
         }
@@ -212,7 +214,7 @@ fn descriptor() -> Result<(), &'static str> {
         log.push(RtlAddAccessAllowedAce(acl.as_mut_ptr(), 2, GENERIC_ALL, system) as u32);
         log.push(RtlAddAccessAllowedAce(acl.as_mut_ptr(), 2, GENERIC_ALL, admins) as u32);
         log.push(u32::from(u16::from_le_bytes([acl[4], acl[5]])));
-        log.push(nk_se::acl_used(&acl).ok_or("the access list is damaged")? as u32);
+        log.push(nk_security::acl_used(&acl).ok_or("the access list is damaged")? as u32);
 
         let mut small = empty_acl(16);
         log.push(RtlAddAccessAllowedAce(small.as_mut_ptr(), 2, GENERIC_ALL, admins) as u32);
@@ -317,7 +319,7 @@ fn descriptor() -> Result<(), &'static str> {
         1, // captured unforced: the caller's own
     ];
     if log != *EXPECTED {
-        crate::kd::print(format_args!("se.descriptor observed: {log:x?}\n"));
+        crate::debug::print(format_args!("se.descriptor observed: {log:x?}\n"));
         return Err("building a security descriptor did not give the expected values");
     }
     Ok(())
@@ -350,8 +352,8 @@ fn capture() -> Result<(), &'static str> {
             return Err("the captured copy has the wrong length");
         }
         let copy = core::slice::from_raw_parts(captured.cast::<u8>(), 100);
-        let parts =
-            nk_se::parse_relative(copy).ok_or("the captured copy is not a sound descriptor")?;
+        let parts = nk_security::parse_relative(copy)
+            .ok_or("the captured copy is not a sound descriptor")?;
         if parts.dacl() != Some(&acl[..])
             || parts.owner().map(<[u8]>::len) != Some(16)
             || parts.group().is_some()
@@ -401,15 +403,15 @@ fn capture() -> Result<(), &'static str> {
 /// lives as long as the device's memory does.
 fn device() -> Result<(), &'static str> {
     use crate::io::device::{IoCreateDevice, IoDeleteDevice};
-    use crate::ob::handle::{ObOpenObjectByPointer, ObReferenceObjectByHandle};
-    use crate::ob::object::{ExEventObjectType, IoDeviceObjectType, ObfDereferenceObject};
-    use crate::svc::zw::{ZwClose, ZwSetSecurityObject};
+    use crate::object::handle::{ObOpenObjectByPointer, ObReferenceObjectByHandle};
+    use crate::object::object::{ExEventObjectType, IoDeviceObjectType, ObfDereferenceObject};
+    use crate::syscall::zw::{ZwClose, ZwSetSecurityObject};
     use nk_ntabi::io::{DEVICE_OBJECT, DRIVER_EXTENSION, DRIVER_OBJECT};
 
     // Pool blocks in use, the handle table's own storage aside.
-    let blocks = || pool::usage().blocks - crate::ob::handle::storage().0;
-    const DACL: u32 = nk_se::DACL_SECURITY_INFORMATION;
-    const OWNER: u32 = nk_se::OWNER_SECURITY_INFORMATION;
+    let blocks = || pool::usage().blocks - crate::object::handle::storage().0;
+    const DACL: u32 = nk_security::DACL_SECURITY_INFORMATION;
+    const OWNER: u32 = nk_security::OWNER_SECURITY_INFORMATION;
     let size = size_of::<DRIVER_OBJECT>() + size_of::<DRIVER_EXTENSION>();
     let driver = pool::alloc_zeroed(size, u32::from_le_bytes(*b"Test")).cast::<DRIVER_OBJECT>();
     if driver.is_null() {
@@ -487,7 +489,7 @@ fn device() -> Result<(), &'static str> {
                 initial.cast::<u8>(),
                 RtlLengthSecurityDescriptor(initial) as usize,
             );
-            let initial_parts = nk_se::parse_relative(initial_copy)
+            let initial_parts = nk_security::parse_relative(initial_copy)
                 .ok_or("a new device's default descriptor is damaged")?;
             if initial_parts.owner().map(<[u8]>::len) != Some(12)
                 || initial_parts.group().map(<[u8]>::len) != Some(12)
@@ -512,11 +514,12 @@ fn device() -> Result<(), &'static str> {
                 second.cast::<u8>(),
                 RtlLengthSecurityDescriptor(second) as usize,
             );
-            let parts = nk_se::parse_relative(copy).ok_or("the device's descriptor is damaged")?;
-            let dev_map = *crate::ob::object::DEVICE_TYPE.generic_mapping();
-            let expected_dacl = nk_se::acl::applied(
+            let parts =
+                nk_security::parse_relative(copy).ok_or("the device's descriptor is damaged")?;
+            let dev_map = *crate::object::object::DEVICE_TYPE.generic_mapping();
+            let expected_dacl = nk_security::acl::applied(
                 &acl,
-                &nk_se::access::GenericMapping {
+                &nk_security::access::GenericMapping {
                     read: dev_map.GenericRead,
                     write: dev_map.GenericWrite,
                     execute: dev_map.GenericExecute,
@@ -562,7 +565,8 @@ fn device() -> Result<(), &'static str> {
             // (e.g. `ndis.sys` sets a DACL on its directory/section handles)
             // and free it when the object goes.
             let mut ev = nk_ntabi::ob::Handle::NULL;
-            if crate::svc::zw::ZwCreateEvent(&raw mut ev, 0x001F_0003, core::ptr::null(), 0, 0) != 0
+            if crate::syscall::zw::ZwCreateEvent(&raw mut ev, 0x001F_0003, core::ptr::null(), 0, 0)
+                != 0
             {
                 return Err("a temporary event for security testing could not be created");
             }
@@ -579,7 +583,7 @@ fn device() -> Result<(), &'static str> {
             let mut ev_sd = core::ptr::null_mut();
             let mut ev_alloc = 0u8;
             let got_sd = if got_ev == 0 {
-                let st = crate::ob::security::ObGetObjectSecurity(
+                let st = crate::object::security::ObGetObjectSecurity(
                     ev_obj,
                     &raw mut ev_sd,
                     &raw mut ev_alloc,
@@ -591,7 +595,7 @@ fn device() -> Result<(), &'static str> {
             };
             let ev_len = if got_sd == 0 && !ev_sd.is_null() {
                 let n = RtlLengthSecurityDescriptor(ev_sd);
-                crate::ob::security::ObReleaseObjectSecurity(ev_sd, ev_alloc);
+                crate::object::security::ObReleaseObjectSecurity(ev_sd, ev_alloc);
                 n
             } else {
                 0

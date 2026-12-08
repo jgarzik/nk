@@ -2,8 +2,8 @@
 //! I/O, driven as the cache manager drives them, over nkfs.
 
 use super::nkfs::{self, Record, Volume};
-use crate::mm::cache::{self, CacheSlot, Resident};
-use crate::mm::{PAGE_SIZE, flush, pfn, section};
+use crate::memory::cache::{self, CacheSlot, Resident};
+use crate::memory::{PAGE_SIZE, flush, pfn, section};
 use crate::test::{Group, Report};
 use alloc::vec::Vec;
 use nk_bootinfo::BootInfo;
@@ -86,8 +86,8 @@ impl Drop for SlotLease {
     }
 }
 
-static SLOTS: crate::ke::SpinLock<Option<[CacheSlot; 2]>> =
-    crate::ke::SpinLock::new(crate::ke::Rank::TableLeaf, None);
+static SLOTS: crate::kcore::SpinLock<Option<[CacheSlot; 2]>> =
+    crate::kcore::SpinLock::new(crate::kcore::Rank::TableLeaf, None);
 
 fn data_section(sop: section::Sop) -> *mut core::ffi::c_void {
     // SAFETY: nkfs's file's block, live while the volume is.
@@ -222,7 +222,7 @@ fn run(verdicts: &mut Vec<(&'static str, Result<(), &'static str>)>) -> Result<(
         // Guard-page and non-canonical addresses below kernel space must be
         // rejected with `STATUS_ACCESS_VIOLATION`, not passed to kernel copy.
         for bad in [
-            crate::mm::user::USER_PROBE_ADDRESS as usize,
+            crate::memory::user::USER_PROBE_ADDRESS as usize,
             0x0000_8000_0000_0000usize,
         ] {
             // SAFETY: negative test with non-user/non-kernel source address.
@@ -262,7 +262,7 @@ fn run(verdicts: &mut Vec<(&'static str, Result<(), &'static str>)>) -> Result<(
     })();
     verdicts.push(("mm.section-overwrite", overwrite));
     let hw_dirty = {
-        use nk_mm::pt::{Arch, Prot};
+        use nk_memory::pt::{Arch, Prot};
         let a = crate::arch::pt_arch();
         !a.dirty(a.leaf(0, 0, Prot::RW))
     };
@@ -322,7 +322,7 @@ fn run(verdicts: &mut Vec<(&'static str, Result<(), &'static str>)>) -> Result<(
         let failed = super::except::raises(
             crate::arch::seh_test::nk_seh_read,
             v2 + 0x30000,
-            crate::ke::seh::STATUS_IN_PAGE_ERROR,
+            crate::kcore::seh::STATUS_IN_PAGE_ERROR,
         );
         nkfs::fail_read_at(None);
         if failed.is_err() || nkfs::take_log().len() != 1 {
@@ -336,8 +336,11 @@ fn run(verdicts: &mut Vec<(&'static str, Result<(), &'static str>)>) -> Result<(
             if mdl.is_null() {
                 return Err("no MDL");
             }
-            let locked =
-                crate::io::mdl::probe_and_lock(mdl, crate::svc::capture::PreviousMode::Kernel, 0);
+            let locked = crate::io::mdl::probe_and_lock(
+                mdl,
+                crate::syscall::capture::PreviousMode::Kernel,
+                0,
+            );
             let held = flush::page_of_file(sop, (VIEW + 0x5000) as u64);
             let purge = flush::purge_section(sop, None, false);
             if locked.is_ok() {

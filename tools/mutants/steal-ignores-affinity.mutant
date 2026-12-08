@@ -2,6 +2,6 @@
 # thread may run there.
 scenario: x86_64
 fails: scenario
-file: kernel/ke/thread.rs
+file: kernel/kcore/thread.rs
 replace:                 field::<u64>(thread_of(link), layout::AFFINITY).read() & 1 << me != 0
 with:                 !link.is_null()

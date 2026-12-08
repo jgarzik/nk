@@ -9,10 +9,10 @@
 use super::dispatch::{HalAcpiDispatchTable, acpi_slot};
 use super::platform;
 use crate::arch;
-use crate::mm::io::IoMapping;
+use crate::memory::io::IoMapping;
 use core::ffi::c_void;
 use nk_acpi::{PM_REGISTERS, RegisterSpace};
-use nk_ke::BootOnce;
+use nk_kcore::BootOnce;
 use nk_ntabi::status::{
     NTSTATUS, STATUS_BUFFER_TOO_SMALL, STATUS_INVALID_PARAMETER, STATUS_NOT_SUPPORTED,
     STATUS_SUCCESS,
@@ -45,11 +45,11 @@ pub(crate) fn init() {
             let target = match register.space {
                 RegisterSpace::Port(port) => Target::Port(port),
                 RegisterSpace::Memory(at) => {
-                    let protection = nk_mm::protect::Protection {
+                    let protection = nk_memory::protect::Protection {
                         access: true,
                         write: true,
                         exec: false,
-                        cache: nk_mm::pt::Cache::Uncached,
+                        cache: nk_memory::pt::Cache::Uncached,
                     };
                     // SAFETY: ACPI FADT describes this fixed-hardware MMIO block.
                     match unsafe { IoMapping::map_device(at, mapped_len as usize, protection) } {
@@ -173,9 +173,9 @@ pub(super) fn write_s5_control(
             }
         }
         RegisterSpace::Memory(pa) => {
-            if let Some(base) = crate::mm::try_phys_to_virt(pa)
+            if let Some(base) = crate::memory::try_phys_to_virt(pa)
                 // SAFETY: firmware-described ACPI PM1 control MMIO in direct map.
-                && let Some(mmio) = unsafe { crate::mm::io::Mmio::new(base, 2) }
+                && let Some(mmio) = unsafe { crate::memory::io::Mmio::new(base, 2) }
             {
                 let cur = mmio.read16(0);
                 mmio.write16(0, (cur & !slp_typ_mask) | sleep_bits);

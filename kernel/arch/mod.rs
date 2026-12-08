@@ -141,7 +141,7 @@ impl PageTableRoot {
     /// Mint a root capability from a freshly allocated, zeroed page-table
     /// frame owned by `kernel/mm::space`.
     #[inline]
-    pub(crate) fn from_owned_frame(frame: &crate::mm::OwnedFrame) -> Self {
+    pub(crate) fn from_owned_frame(frame: &crate::memory::OwnedFrame) -> Self {
         Self(frame.pa())
     }
 

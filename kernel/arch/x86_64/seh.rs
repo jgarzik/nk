@@ -328,9 +328,9 @@ nk_restore_context:
     .seh_endproc
 "#,
     flags = const CONTEXT_FULL | CONTEXT_SEGMENTS,
-    guard_handler = sym crate::ke::seh::guard_handler,
-    nested_handler = sym crate::ke::seh::nested_handler,
-    collided_handler = sym crate::ke::seh::collided_handler,
+    guard_handler = sym crate::kcore::seh::guard_handler,
+    nested_handler = sym crate::kcore::seh::nested_handler,
+    collided_handler = sym crate::kcore::seh::collided_handler,
 );
 
 #[cfg(not(feature = "unwind_audit"))]

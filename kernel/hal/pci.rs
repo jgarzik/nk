@@ -20,8 +20,8 @@
 
 use super::platform::{self, MAX_ECAM};
 use crate::arch;
-use crate::ke::{Rank, SpinLock};
-use crate::mm::{self, io::Mmio};
+use crate::kcore::{Rank, SpinLock};
+use crate::memory::{self, io::Mmio};
 use core::ffi::c_void;
 pub(crate) use nk_hal::pci::Function;
 use nk_hal::pci::{self, Piece};
@@ -217,7 +217,7 @@ static CONFIG: SpinLock<ConfigState> = SpinLock::new(Rank::PciConfig, ConfigStat
 pub(crate) fn init() {
     for (index, entry) in platform::get().ecam() {
         let (base, bytes) = entry.span();
-        match mm::map::map_device_for_good(base, bytes).and_then(|va| {
+        match memory::map::map_device_for_good(base, bytes).and_then(|va| {
             // SAFETY: `va` is a permanent device-memory ECAM mapping of `bytes`
             // bytes described by ACPI MCFG.
             unsafe { Mmio::new(va as *mut u8, usize::try_from(bytes).ok()?) }

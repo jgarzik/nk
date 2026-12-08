@@ -255,7 +255,7 @@ pub(crate) fn mm_init(_info: &BootInfo) {}
 /// Physical address of the System process's PML4: holds firmware's runtime
 /// regions in the low half and pre-allocated kernel PDPTs in every high-half
 /// slot (`256..512`).
-static SYSTEM_CR3: nk_ke::BootOnce<u64> = nk_ke::BootOnce::new();
+static SYSTEM_CR3: nk_kcore::BootOnce<u64> = nk_kcore::BootOnce::new();
 
 /// Record the System PML4, rebuild its low half (`0..256`) from the final
 /// post-`ExitBootServices` firmware runtime regions (removing the loader's
@@ -268,9 +268,9 @@ static SYSTEM_CR3: nk_ke::BootOnce<u64> = nk_ke::BootOnce::new();
 /// Must be called once during single-threaded boot on the System PML4 after
 /// the kernel is running in the high half on its own stack.
 pub(crate) unsafe fn low_half_init() -> Result<(), &'static str> {
-    use crate::mm::map::Tables;
+    use crate::memory::map::Tables;
     use nk_bootinfo::FirmwareUse;
-    use nk_mm::pt::{self, Arch, Prot, TableMem};
+    use nk_memory::pt::{self, Arch, Prot, TableMem};
 
     let root = pt_root();
     SYSTEM_CR3.init(root);
@@ -279,7 +279,7 @@ pub(crate) unsafe fn low_half_init() -> Result<(), &'static str> {
     for slot in 0..256 {
         tables.write(root, slot, 0);
     }
-    for (region, used_as) in crate::mm::firmware_regions() {
+    for (region, used_as) in crate::memory::firmware_regions() {
         let prot = match used_as {
             FirmwareUse::RuntimeCode => Prot::RWX,
             FirmwareUse::RuntimeMmio => Prot::DEVICE,
@@ -362,10 +362,10 @@ pub(crate) unsafe fn copy_kernel_half(dst_root: super::PageTableRoot) {
     // reachable through the direct map; entries 256..512 of `src_root` are
     // immutable once `low_half_init` has populated them.
     unsafe {
-        let src = crate::mm::phys_to_virt(src_root.pa())
+        let src = crate::memory::phys_to_virt(src_root.pa())
             .cast::<u64>()
             .add(256);
-        let dst = crate::mm::phys_to_virt(dst_root.pa())
+        let dst = crate::memory::phys_to_virt(dst_root.pa())
             .cast::<u64>()
             .add(256);
         core::ptr::copy_nonoverlapping(src, dst, 256);
@@ -391,20 +391,20 @@ pub(crate) const SESSION_PML4_SLOT: usize = 498;
 /// `root` must name a live process PML4, and `pdpt` must be `0` or a live PDPT
 /// physical address that remains valid until detached.
 pub(crate) unsafe fn set_session_pdpt(root: super::PageTableRoot, pdpt: u64) {
-    use nk_mm::pt::Arch;
+    use nk_memory::pt::Arch;
     let pa = root.pa();
     assert!(pa != 0, "set_session_pdpt with null root");
     let entry = if pdpt == 0 { 0 } else { pt_arch().table(pdpt) };
     // SAFETY: `root` is a live process PML4 reachable through the direct map;
     // slot 498 is reserved exclusively for per-session mappings.
     unsafe {
-        let slot = crate::mm::phys_to_virt(pa)
+        let slot = crate::memory::phys_to_virt(pa)
             .cast::<u64>()
             .add(SESSION_PML4_SLOT);
         core::sync::atomic::AtomicU64::from_ptr(slot)
             .store(entry, core::sync::atomic::Ordering::Release);
     }
-    crate::ke::ipi::call_all(flush_if_cr3_local, pa as usize);
+    crate::kcore::ipi::call_all(flush_if_cr3_local, pa as usize);
 }
 
 fn flush_if_cr3_local(target_root: usize) {
@@ -425,7 +425,7 @@ fn flush_tlb_all_local() {
 /// Unmapped pages are skipped so safe callers cannot trigger a fault.
 pub(crate) fn invalidate_cache_range(base: usize, length: usize) {
     const LINE: usize = 64;
-    const PAGE: usize = crate::mm::PAGE_SIZE;
+    const PAGE: usize = crate::memory::PAGE_SIZE;
     if length == 0 {
         return;
     }
@@ -436,7 +436,7 @@ pub(crate) fn invalidate_cache_range(base: usize, length: usize) {
         let page_va = cur & !(PAGE - 1);
         let page_end = page_va.saturating_add(PAGE);
         let seg_end = page_end.min(end);
-        if crate::mm::map::physical(page_va as u64).is_some() {
+        if crate::memory::map::physical(page_va as u64).is_some() {
             let mut addr = cur & !(LINE - 1);
             while addr < seg_end {
                 // SAFETY: `page_va` is verified mapped above; `clflush`
@@ -458,7 +458,7 @@ pub(crate) fn invalidate_cache_range(base: usize, length: usize) {
 
 /// Write back and invalidate all processor caches on every CPU (`WBINVD` IPI).
 pub(crate) fn invalidate_all_caches() {
-    crate::ke::ipi::call_all(wbinvd_local, 0);
+    crate::kcore::ipi::call_all(wbinvd_local, 0);
 }
 
 fn wbinvd_local(_: usize) {
@@ -529,8 +529,8 @@ nk_sqrtf:
 );
 
 /// Page-table entry encoding for this CPU.
-pub(crate) fn pt_arch() -> nk_mm::pt::X86_64 {
-    nk_mm::pt::X86_64
+pub(crate) fn pt_arch() -> nk_memory::pt::X86_64 {
+    nk_memory::pt::X86_64
 }
 
 /// Physical address of the root page table.
@@ -544,7 +544,7 @@ pub(crate) fn pt_root() -> u64 {
 /// Drop any cached translation for the page at `va`, on every processor:
 /// each has to be asked.
 pub(crate) fn flush_tlb_page(va: u64) {
-    crate::ke::ipi::call_all(flush_local, va as usize);
+    crate::kcore::ipi::call_all(flush_local, va as usize);
 }
 
 /// Above this many pages, a full TLB shootdown is faster than looping `invlpg`
@@ -558,7 +558,7 @@ pub(crate) fn flush_tlb_range(va: u64, pages: usize) {
         return;
     }
     let range = [va, pages as u64];
-    crate::ke::ipi::call_ref(u64::MAX, &range, flush_range_local);
+    crate::kcore::ipi::call_ref(u64::MAX, &range, flush_range_local);
 }
 
 fn flush_range_local(&[va, pages]: &[u64; 2]) {
@@ -623,7 +623,7 @@ pub(crate) use clock::{CLOCK, calibrate as clock_calibrate, next as clock_next};
 
 /// Start the clock interrupt, every `period` counter ticks.
 pub(crate) fn clock_start(period: u64) {
-    clock::start(period, crate::ke::time::frequency());
+    clock::start(period, crate::kcore::time::frequency());
 }
 
 /// The time counter: the processor's time-stamp counter.
@@ -708,7 +708,7 @@ pub(crate) fn cpu_description() -> (alloc::string::String, alloc::string::String
         "Intel64"
     };
     let ident = alloc::format!("{arch_prefix} Family {family} Model {model} Stepping {stepping}");
-    let mhz = (crate::ke::time::frequency() / 1_000_000).clamp(1, u64::from(u32::MAX)) as u32;
+    let mhz = (crate::kcore::time::frequency() / 1_000_000).clamp(1, u64::from(u32::MAX)) as u32;
     (ident, alloc::string::String::from(vendor), mhz)
 }
 

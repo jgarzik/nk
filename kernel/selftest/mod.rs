@@ -96,7 +96,7 @@ mod without;
 mod work;
 
 use crate::io::file::{self, OpenRequest};
-use crate::mm;
+use crate::memory;
 use crate::test::Group;
 use nk_ntabi::status::NTSTATUS;
 
@@ -109,15 +109,15 @@ fn open(name: &str) -> Result<u64, NTSTATUS> {
 /// Open `name` as [`open`] does, on behalf of user mode: the handle is
 /// one that requests made as user mode may go by.
 /// Run a selftest closure with a `KernelMode` [`Requestor`].
-pub(super) fn with_kernel_rq<R>(f: impl FnOnce(&crate::svc::capture::Requestor<'_>) -> R) -> R {
+pub(super) fn with_kernel_rq<R>(f: impl FnOnce(&crate::syscall::capture::Requestor<'_>) -> R) -> R {
     // SAFETY: selftest harness running in kernel mode.
-    let rq = unsafe { crate::svc::capture::Requestor::kernel() };
+    let rq = unsafe { crate::syscall::capture::Requestor::kernel() };
     f(&rq)
 }
 
 fn open_as_user(name: &str) -> Result<u64, NTSTATUS> {
     let request = OpenRequest::new(name);
-    file::open_for(&request, &crate::svc::capture::Requestor::user()).map(|(handle, _)| handle)
+    file::open_for(&request, &crate::syscall::capture::Requestor::user()).map(|(handle, _)| handle)
 }
 
 /// Where the tests that make requests as user mode keep the two
@@ -141,7 +141,7 @@ impl UserMemory {
             len: bytes.len(),
         };
         if !bytes.is_empty() {
-            mm::user::map_pages(va, memory.pages()).map_err(|_| "cannot map user pages")?;
+            memory::user::map_pages(va, memory.pages()).map_err(|_| "cannot map user pages")?;
             // SAFETY: the pages just mapped, which hold the bytes.
             unsafe { (va as *mut u8).copy_from_nonoverlapping(bytes.as_ptr(), bytes.len()) };
         }
@@ -149,7 +149,7 @@ impl UserMemory {
     }
 
     fn pages(&self) -> usize {
-        self.len.div_ceil(mm::PAGE_SIZE)
+        self.len.div_ceil(memory::PAGE_SIZE)
     }
 
     /// The buffer, as a request names it.
@@ -181,7 +181,7 @@ impl UserMemory {
 impl Drop for UserMemory {
     fn drop(&mut self) {
         if self.len != 0 {
-            mm::user::unmap_pages(self.va, self.pages());
+            memory::user::unmap_pages(self.va, self.pages());
         }
     }
 }
@@ -306,28 +306,29 @@ pub(crate) struct Resources {
 
 pub(crate) fn resources() -> Resources {
     loop {
-        let (gen_before, in_flight_before) = crate::ke::thread::uncounted_state();
+        let (gen_before, in_flight_before) = crate::kcore::thread::uncounted_state();
         if in_flight_before != 0 {
-            if crate::ke::irql::current() == crate::ke::irql::PASSIVE_LEVEL {
-                crate::ke::thread::yield_now();
+            if crate::kcore::irql::current() == crate::kcore::irql::PASSIVE_LEVEL {
+                crate::kcore::thread::yield_now();
             } else {
                 core::hint::spin_loop();
             }
             continue;
         }
-        let pool = mm::pool::usage();
+        let pool = memory::pool::usage();
         // The handle table keeps its own storage once it has grown.
-        let (table_blocks, table_bytes) = crate::ob::handle::storage();
+        let (table_blocks, table_bytes) = crate::object::handle::storage();
         // The registry keeps what is written to it.
-        let (registry_blocks, registry_bytes) = crate::cm::storage();
+        let (registry_blocks, registry_bytes) = crate::registry::storage();
         // Hardware error sources keep their table and what they removed.
-        let (whea_blocks, whea_bytes) = crate::whea::storage();
+        let (whea_blocks, whea_bytes) = crate::hwerror::storage();
         // The HAL keeps the list of firmware tables it once made.
         let (hal_blocks, hal_bytes) = crate::hal::acpi::storage();
         // Permanent session records and view-table arrays live for the boot.
-        let (session_blocks, session_bytes) = crate::ps::session::storage();
+        let (session_blocks, session_bytes) = crate::process::session::storage();
         // Executive worker threads come and go as work waits for them.
-        let (worker_blocks, worker_bytes, worker_frames) = crate::ke::thread::uncounted_storage();
+        let (worker_blocks, worker_bytes, worker_frames) =
+            crate::kcore::thread::uncounted_storage();
         let snapshot = Resources {
             pool_blocks: pool.blocks
                 - table_blocks
@@ -343,17 +344,17 @@ pub(crate) fn resources() -> Resources {
                 - hal_bytes
                 - session_bytes
                 - worker_bytes,
-            irql: crate::ke::irql::current(),
-            spare_frames: mm::free_frame_count()
-                + mm::pool::frames()
-                + mm::map::table_frames()
+            irql: crate::kcore::irql::current(),
+            spare_frames: memory::free_frame_count()
+                + memory::pool::frames()
+                + memory::map::table_frames()
                 + worker_frames,
-            names: crate::ob::count(),
-            threads: crate::ke::thread::count(),
-            handles: crate::ob::handle::count(),
-            providers: crate::etw::registered(),
+            names: crate::object::count(),
+            threads: crate::kcore::thread::count(),
+            handles: crate::object::handle::count(),
+            providers: crate::tracing::registered(),
         };
-        let (gen_after, in_flight_after) = crate::ke::thread::uncounted_state();
+        let (gen_after, in_flight_after) = crate::kcore::thread::uncounted_state();
         if in_flight_after == 0 && gen_after == gen_before {
             return snapshot;
         }

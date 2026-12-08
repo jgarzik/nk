@@ -112,7 +112,7 @@ def _manifest_token(line: str, pos: int) -> tuple[str, int]:
 def merge_overlays(paths) -> bytes:
     """Merge multiple registry overlay text files into one valid manifest.
 
-    `lib/cm/manifest.rs` strictly rejects duplicate `key` sections and duplicate
+    `lib/registry/manifest.rs` strictly rejects duplicate `key` sections and duplicate
     `value` names within a key so single files stay canonical. When a scenario
     stacks multiple overlays (e.g. `kmdf` + `win32-gui` both populating WNF
     descriptors under `ControlSet001\\Control\\Notifications`, or

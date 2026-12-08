@@ -3,6 +3,6 @@
 # nothing, and the grant itself looks right.
 scenario: aarch64
 fails: se.access-check.privileges
-file: kernel/se/access.rs
+file: kernel/security/access.rs
 replace:     if !privileges.is_null() && !used.is_empty() {
 with:     if !privileges.is_null() && used.len() > 1 {

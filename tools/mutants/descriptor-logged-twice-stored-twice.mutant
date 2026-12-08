@@ -3,6 +3,6 @@
 # (the same descriptor, the same pointer) sees strangers.
 scenario: x86_64
 fails: ob.security-store
-file: lib/ob/descriptors.rs
+file: lib/object/descriptors.rs
 replace:                 if (*entry).hash == hash && Entry::bytes(entry) == bytes {
 with:                 if false {

@@ -16,7 +16,7 @@ Enforces mechanical invariants in `make gate-fast`:
   5. Zero transient review/audit ID tags in `kernel/`, `lib/`, and `tools/`.
   6. Statement-scoped `transmute` check: `transmute` / `transmute_copy` into
      function pointers (including multi-line rustfmt breaks and type aliases)
-     is forbidden outside `kernel/ke/seh.rs`, selftest, and the shrinking
+     is forbidden outside `kernel/kcore/seh.rs`, selftest, and the shrinking
      `transmute_allowlist`.
   7. Widened S1-shape check: non-`unsafe` functions of any visibility (including
      safe `extern "C"` functions) taking raw-pointer parameters used inside
@@ -103,10 +103,10 @@ CFG_TARGET_ARCH_RE = re.compile(
     re.DOTALL,
 )
 ARCH_SET_IRQL_RE = re.compile(r"\bset_irql\s*\(")
-ARCH_SET_IRQL_ALLOWED_FILES = frozenset({"kernel/kd/mod.rs"})
+ARCH_SET_IRQL_ALLOWED_FILES = frozenset({"kernel/debug/mod.rs"})
 INTERIOR_SVC_THUNK_RE = re.compile(
-    r"(?:\bsvc::(?:zw|nt|zw_export|nt_export)\b"
-    r"|\bsvc::\{(?:\{[^{}]*\}|[^{}])*\b(?:zw|nt|zw_export|nt_export)\b)"
+    r"(?:\bsyscall::(?:zw|nt|zw_export|nt_export)\b"
+    r"|\bsyscall::\{(?:\{[^{}]*\}|[^{}])*\b(?:zw|nt|zw_export|nt_export)\b)"
 )
 MODE_ESCAPE_RE = re.compile(
     r"(?:\.(?:raw_mode|handle_mode)\s*\("
@@ -114,7 +114,7 @@ MODE_ESCAPE_RE = re.compile(
     r"|\bcapture::(?:mode|is_user|handle_mode)\s*\()"
 )
 HANDLE_MODE_TYPE_RE = re.compile(
-    r"(?:\bnk_ob::handles::(?:Mode\b|\{(?:\{[^{}]*\}|[^{}])*\bMode\b)"
+    r"(?:\bnk_object::handles::(?:Mode\b|\{(?:\{[^{}]*\}|[^{}])*\bMode\b)"
     r"|\bMode::(?:Kernel|User)\b)"
 )
 TRANSMUTE_RE = re.compile(r"\btransmute(?:_copy)?\b")
@@ -164,8 +164,8 @@ ATOMIC_TAG_RE = re.compile(
 ATOMIC_ABI_ALLOWED_FILES = frozenset(
     {
         "kernel/hal/dispatch.rs",
-        "kernel/kd/variables.rs",
-        "kernel/po/mod.rs",
+        "kernel/debug/variables.rs",
+        "kernel/power/mod.rs",
     }
 )
 USE_STMT_RE = re.compile(r"(?m)^[ \t]*(?:pub(?:\([^)]*\))?\s+)?use\b[^;]*;")
@@ -1017,8 +1017,8 @@ def check_review_id_tags(repo: pathlib.Path) -> list[str]:
 
 
 def check_no_interior_svc_thunks(repo: pathlib.Path) -> list[str]:
-    """Forbid production kernel code outside `kernel/svc/` and `kernel/export/`
-    from referencing `svc::zw::`, `svc::nt::`, `svc::zw_export::`, or `svc::nt_export::`."""
+    """Forbid production kernel code outside `kernel/syscall/` and `kernel/export/`
+    from referencing `syscall::zw::`, `syscall::nt::`, `syscall::zw_export::`, or `syscall::nt_export::`."""
     errors: list[str] = []
     kernel_dir = repo / "kernel"
     if not kernel_dir.exists():
@@ -1028,7 +1028,7 @@ def check_no_interior_svc_thunks(repo: pathlib.Path) -> list[str]:
         rel_str = rel.as_posix()
         if is_selftest_file(rel_str):
             continue
-        if len(rel.parts) >= 2 and rel.parts[1] in ("svc", "export"):
+        if len(rel.parts) >= 2 and rel.parts[1] in ("syscall", "export"):
             continue
         raw = path.read_text(encoding="utf-8")
         code = mask_cfg_test_items(raw, strip_comments_and_strings(raw))
@@ -1042,7 +1042,7 @@ def check_no_interior_svc_thunks(repo: pathlib.Path) -> list[str]:
 
 
 def check_no_mode_escape_hatches(repo: pathlib.Path) -> list[str]:
-    """Forbid deleted mode-lowering escape hatches and `nk_ob::handles::Mode` outside `ob/handle.rs`."""
+    """Forbid deleted mode-lowering escape hatches and `nk_object::handles::Mode` outside `object/handle.rs`."""
     errors: list[str] = []
     kernel_dir = repo / "kernel"
     if not kernel_dir.exists():
@@ -1056,12 +1056,12 @@ def check_no_mode_escape_hatches(repo: pathlib.Path) -> list[str]:
                 f"mode-escape: `{rel_str}:{lineno}` uses forbidden mode escape `{m.group(0)}` "
                 "(pass `&Requestor<'_>` or `PreviousMode` directly)"
             )
-        if rel_str != "kernel/ob/handle.rs":
+        if rel_str != "kernel/object/handle.rs":
             for m in HANDLE_MODE_TYPE_RE.finditer(code):
                 lineno = code[: m.start()].count("\n") + 1
                 errors.append(
                     f"mode-escape: `{rel_str}:{lineno}` references `{m.group(0)}` outside "
-                    "`kernel/ob/handle.rs` (pass `&Requestor<'_>` instead)"
+                    "`kernel/object/handle.rs` (pass `&Requestor<'_>` instead)"
                 )
     return errors
 
@@ -1087,7 +1087,7 @@ def check_cfg_target_arch(repo: pathlib.Path) -> list[str]:
 
 
 def check_arch_set_irql_confinement(repo: pathlib.Path) -> list[str]:
-    """Confine raw `arch::set_irql` calls to `kernel/arch/`, `kernel/ke/`, and fatal bugcheck (`kernel/kd/mod.rs`)."""
+    """Confine raw `arch::set_irql` calls to `kernel/arch/`, `kernel/kcore/`, and fatal bugcheck (`kernel/debug/mod.rs`)."""
     errors: list[str] = []
     kernel_dir = repo / "kernel"
     if not kernel_dir.exists():
@@ -1097,7 +1097,7 @@ def check_arch_set_irql_confinement(repo: pathlib.Path) -> list[str]:
         rel_str = rel.as_posix()
         if is_selftest_file(rel_str):
             continue
-        if len(rel.parts) >= 2 and rel.parts[1] in ("arch", "ke"):
+        if len(rel.parts) >= 2 and rel.parts[1] in ("arch", "kcore"):
             continue
         if rel_str in ARCH_SET_IRQL_ALLOWED_FILES:
             continue
@@ -1107,7 +1107,7 @@ def check_arch_set_irql_confinement(repo: pathlib.Path) -> list[str]:
             lineno = code[: m.start()].count("\n") + 1
             errors.append(
                 f"set-irql-confinement: `{rel_str}:{lineno}` calls `set_irql(...)` "
-                "outside `kernel/ke/` (use `ke::irql::raise_to` or `ke::irql::at` instead)"
+                "outside `kernel/kcore/` (use `kcore::irql::raise_to` or `kcore::irql::at` instead)"
             )
     return errors
 
@@ -1121,7 +1121,7 @@ def find_transmute_fn_sites(repo: pathlib.Path) -> set[str]:
     for path in sorted(kernel_dir.rglob("*.rs")):
         rel = path.relative_to(repo)
         rel_str = rel.as_posix()
-        if rel_str == "kernel/ke/seh.rs" or is_selftest_file(rel_str):
+        if rel_str == "kernel/kcore/seh.rs" or is_selftest_file(rel_str):
             continue
         raw = path.read_text(encoding="utf-8")
         code = mask_cfg_test_items(raw, strip_comments_and_strings(raw))
@@ -1208,7 +1208,7 @@ def check_transmute_extern_fn(repo: pathlib.Path, ratchet: dict) -> list[str]:
     found = find_transmute_fn_sites(repo)
     for item in sorted(found - allow):
         errors.append(
-            f"driver-fn: `{item}` uses `transmute` outside `kernel/ke/seh.rs` "
+            f"driver-fn: `{item}` uses `transmute` outside `kernel/kcore/seh.rs` "
             "(use `DriverFn` / `seh::call`)"
         )
     for stale in sorted(allow - found):

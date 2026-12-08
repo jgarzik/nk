@@ -8,7 +8,7 @@
 
 #![allow(non_snake_case)]
 
-use crate::ke::{Rank, SpinLock};
+use crate::kcore::{Rank, SpinLock};
 use core::sync::atomic::Ordering;
 use nk_ntabi::io::DRIVER_OBJECT;
 use nk_ntabi::status::{NTSTATUS, STATUS_INVALID_PARAMETER, STATUS_SUCCESS};
@@ -80,7 +80,7 @@ pub(crate) unsafe extern "C" fn IoUnregisterPriorityCallback(driver: *mut DRIVER
 /// Parameters are unused while NK schedules all I/O uniformly.
 #[allow(non_snake_case)]
 pub(crate) extern "C" fn IoBoostThreadIo(
-    _thread: *mut crate::ke::thread::Thread,
+    _thread: *mut crate::kcore::thread::Thread,
     _flags: u32,
 ) -> NTSTATUS {
     STATUS_SUCCESS
@@ -162,7 +162,7 @@ pub(crate) unsafe extern "C" fn IoAllocateSfioStreamIdentifier(
         set_status(STATUS_SUCCESS);
         return core::ptr::with_exposed_provenance_mut(data);
     }
-    let raw = crate::mm::pool::alloc_zeroed(length as usize, TAG_SFIO);
+    let raw = crate::memory::pool::alloc_zeroed(length as usize, TAG_SFIO);
     if raw.is_null() {
         set_status(nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES);
         return core::ptr::null_mut();
@@ -173,14 +173,14 @@ pub(crate) unsafe extern "C" fn IoAllocateSfioStreamIdentifier(
         let ptr = core::ptr::with_exposed_provenance_mut(data);
         drop(table);
         // SAFETY: pool block is uniquely owned and no longer referenced.
-        unsafe { crate::mm::pool::free(raw) }.ok();
+        unsafe { crate::memory::pool::free(raw) }.ok();
         set_status(STATUS_SUCCESS);
         return ptr;
     }
     if table.try_reserve(1).is_err() {
         drop(table);
         // SAFETY: pool block is uniquely owned and no longer referenced.
-        unsafe { crate::mm::pool::free(raw) }.ok();
+        unsafe { crate::memory::pool::free(raw) }.ok();
         set_status(nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES);
         return core::ptr::null_mut();
     }
@@ -245,7 +245,7 @@ pub(crate) unsafe extern "C" fn IoFreeSfioStreamIdentifier(
     match removed {
         Some((_, data)) => {
             // SAFETY: pool block is uniquely owned and no longer referenced.
-            unsafe { crate::mm::pool::free(core::ptr::with_exposed_provenance_mut(data)) }.ok();
+            unsafe { crate::memory::pool::free(core::ptr::with_exposed_provenance_mut(data)) }.ok();
             STATUS_SUCCESS
         }
         None => nk_ntabi::status::STATUS_NOT_FOUND,

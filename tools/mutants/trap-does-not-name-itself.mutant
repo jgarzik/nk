@@ -3,5 +3,5 @@
 scenario: x86_64-neg-trap
 fails: scenario
 file: lib/export/lib.rs
-replace:                 "        crate::kd::bugcheck(format_args!(\"{name}: NK does not implement this routine (called with {{a:#x}}, {{b:#x}}, {{c:#x}}, {{d:#x}})\"))"
-with:                 "        crate::kd::bugcheck(format_args!(\"a routine: NK does not implement this routine (called with {{a:#x}}, {{b:#x}}, {{c:#x}}, {{d:#x}})\"))"
+replace:                 "        crate::debug::bugcheck(format_args!(\"{name}: NK does not implement this routine (called with {{a:#x}}, {{b:#x}}, {{c:#x}}, {{d:#x}})\"))"
+with:                 "        crate::debug::bugcheck(format_args!(\"a routine: NK does not implement this routine (called with {{a:#x}}, {{b:#x}}, {{c:#x}}, {{d:#x}})\"))"

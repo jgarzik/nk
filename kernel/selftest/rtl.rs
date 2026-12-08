@@ -574,7 +574,7 @@ fn multibyte() -> Result<(), &'static str> {
 
 /// `RtlUnicodeStringToAnsiString` and `RtlFreeAnsiString`.
 fn ansi_string() -> Result<(), &'static str> {
-    use crate::mm::pool;
+    use crate::memory::pool;
     use crate::rtl::string::{RtlFreeAnsiString, RtlUnicodeStringToAnsiString};
     let (mut abc, mut han, mut nothing) = ([0x61u16, 0x62, 0x63], [0x61u16, 0x4E00, 0x62], []);
     let (abc, han, nothing) = (counted(&mut abc), counted(&mut han), counted(&mut nothing));
@@ -677,13 +677,13 @@ fn guid() -> Result<(), &'static str> {
 
 /// Room for the largest SID, aligned as one is.
 #[repr(C, align(4))]
-struct SidRoom([u8; nk_se::SID_MAX_SIZE]);
+struct SidRoom([u8; nk_security::SID_MAX_SIZE]);
 
 impl SidRoom {
     /// S-1-`authority`-`subs`, built the way a driver builds one.
     fn new(authority: u8, subs: &[u32]) -> Self {
-        use crate::se::sid::{RtlInitializeSid, RtlSubAuthoritySid};
-        let mut room = Self([0xEE; nk_se::SID_MAX_SIZE]);
+        use crate::security::sid::{RtlInitializeSid, RtlSubAuthoritySid};
+        let mut room = Self([0xEE; nk_security::SID_MAX_SIZE]);
         let value = [0, 0, 0, 0, 0, authority];
         // SAFETY: the room holds the largest SID; no caller passes more
         // than fifteen sub-authorities.
@@ -703,12 +703,12 @@ impl SidRoom {
 
 /// SIDs built, measured, compared, judged and copied.
 fn sid() -> Result<(), &'static str> {
-    use crate::se::sid::*;
-    use crate::se::{RtlLengthSid, SeExports};
+    use crate::security::sid::*;
+    use crate::security::{RtlLengthSid, SeExports};
     // SAFETY: every SID is in room for the largest one, or is one of
     // the kernel's own.
     unsafe {
-        let mut room = SidRoom([0xEE; nk_se::SID_MAX_SIZE]);
+        let mut room = SidRoom([0xEE; nk_security::SID_MAX_SIZE]);
         let nt = [0u8, 0, 0, 0, 0, 5];
         let one = room.0.as_mut_ptr();
         if RtlLengthRequiredSid(2) != 16 || RtlInitializeSid(one, nt.as_ptr(), 2) != 0 {
@@ -755,7 +755,7 @@ fn sid() -> Result<(), &'static str> {
         if valid != [1, 0, 0, 1, 0] {
             return Err("RtlValidSid judged a SID wrongly");
         }
-        let mut copy = SidRoom([0xEE; nk_se::SID_MAX_SIZE]);
+        let mut copy = SidRoom([0xEE; nk_security::SID_MAX_SIZE]);
         if RtlCopySid(16, copy.0.as_mut_ptr(), one) != 0
             || RtlEqualSid(copy.at(), one) != 1
             || copy.0[16] != 0xEE
@@ -773,7 +773,7 @@ fn sid() -> Result<(), &'static str> {
 /// `RtlConvertSidToUnicodeString`.
 fn sid_text() -> Result<(), &'static str> {
     use crate::rtl::print::RtlFreeUnicodeString;
-    use crate::se::sid::RtlConvertSidToUnicodeString;
+    use crate::security::sid::RtlConvertSidToUnicodeString;
     /// The status, and whether the allocated string is `expected` with
     /// room for its terminator.
     fn text(sid: &SidRoom, expected: &str) -> (u32, bool) {
@@ -851,8 +851,8 @@ fn sid_text() -> Result<(), &'static str> {
 
 /// `RtlGetAppContainerSidType` and `RtlGetAppContainerParent`.
 fn app_container() -> Result<(), &'static str> {
-    use crate::mm::pool;
-    use crate::se::sid::{RtlEqualSid, RtlGetAppContainerParent, RtlGetAppContainerSidType};
+    use crate::memory::pool;
+    use crate::security::sid::{RtlEqualSid, RtlGetAppContainerParent, RtlGetAppContainerSidType};
     const PACKAGE: [u32; 12] = [2, 11, 22, 33, 44, 55, 66, 77, 1001, 1002, 1003, 1004];
     /// The first routine's status and the type it stored; the second's
     /// status and whether it gave the SID's first eight sub-authorities.
@@ -897,7 +897,7 @@ fn app_container() -> Result<(), &'static str> {
 
 /// `RtlCreateAcl`.
 fn acl() -> Result<(), &'static str> {
-    use crate::se::sid::RtlCreateAcl;
+    use crate::security::sid::RtlCreateAcl;
     let mut room = [0xEEEE_EEEEu32; 32];
     let acl = room.as_mut_ptr().cast::<core::ffi::c_void>();
     let create = |length: u32, revision: u32| {
@@ -929,8 +929,8 @@ fn acl() -> Result<(), &'static str> {
 
 /// Owner and group of a descriptor, and `RtlValidSecurityDescriptor`.
 fn owner_group() -> Result<(), &'static str> {
-    use crate::se::sid::RtlCreateAcl;
-    use crate::se::*;
+    use crate::security::sid::RtlCreateAcl;
+    use crate::security::*;
     use nk_ntabi::se::SECURITY_DESCRIPTOR;
     let admins = SidRoom::new(5, &[32, 544]);
     let mut revised = SidRoom::new(5, &[32, 544]);
@@ -1027,7 +1027,7 @@ struct Prefixes {
 
 /// The prefix table over driver-style memory: the calls of `nkc-rtl`.
 fn prefix_table() -> Result<(), &'static str> {
-    use crate::mm::pool;
+    use crate::memory::pool;
     use crate::rtl::RtlInitUnicodeString;
     use crate::rtl::prefix::*;
     let block = pool::alloc(size_of::<Prefixes>(), u32::from_le_bytes(*b"Test")).cast::<Prefixes>();
@@ -1168,7 +1168,7 @@ fn prefix_table() -> Result<(), &'static str> {
 /// `FsRtlIsNameInExpression`, with the system's table of capitals and
 /// with the caller's.
 fn wildcards() -> Result<(), &'static str> {
-    use crate::mm::pool;
+    use crate::memory::pool;
     use crate::rtl::name::FsRtlIsNameInExpression;
     use crate::rtl::string::RtlUpcaseUnicodeChar;
     let matches = |expression: &str, name: &str, ignore_case: u8, table: *const u16| {
