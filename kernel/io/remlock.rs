@@ -10,26 +10,12 @@
 
 use crate::kcore::wait;
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicI32, AtomicU8, Ordering};
+use core::sync::atomic::Ordering;
 use nk_ntabi::io::IO_REMOVE_LOCK;
 use nk_ntabi::status::*;
 
 /// The device is being removed.
 pub(crate) const STATUS_DELETE_PENDING: NTSTATUS = 0xC000_0056u32 as NTSTATUS;
-
-/// # Safety
-/// `lock` points to a live `IO_REMOVE_LOCK`.
-unsafe fn count<'a>(lock: *mut IO_REMOVE_LOCK) -> &'a AtomicI32 {
-    // SAFETY: per the contract; `IO_REMOVE_LOCK.IoCount` is `AtomicI32`.
-    unsafe { &(*lock).IoCount }
-}
-
-/// # Safety
-/// `lock` points to a live `IO_REMOVE_LOCK`.
-unsafe fn removed<'a>(lock: *mut IO_REMOVE_LOCK) -> &'a AtomicU8 {
-    // SAFETY: per the contract; `IO_REMOVE_LOCK.Removed` is `AtomicU8`.
-    unsafe { &(*lock).Removed }
-}
 
 /// [`IoInitializeRemoveLockEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-ioinitializeremovelock).
 /// The tag and limits are for checked builds; only the common part of
@@ -71,14 +57,14 @@ pub(crate) unsafe extern "C" fn IoAcquireRemoveLockEx(
     // SAFETY: per the contract. SeqCst prevents store-load reordering between
     // `IoCount` and `Removed` (Dekker race with `IoReleaseRemoveLockAndWaitEx`).
     unsafe {
-        count(lock).fetch_add(1, Ordering::SeqCst);
-        if removed(lock).load(Ordering::SeqCst) == 0 {
+        (*lock).IoCount.fetch_add(1, Ordering::SeqCst);
+        if (*lock).Removed.load(Ordering::SeqCst) == 0 {
             return STATUS_SUCCESS;
         }
         // Too late: count it back out, and wake the remover if that was
         // the last.
         // SeqCst: pairs with `IoReleaseRemoveLockAndWaitEx`'s store(Removed)/fetch_sub(IoCount) Dekker.
-        if count(lock).fetch_sub(1, Ordering::SeqCst) == 1 {
+        if (*lock).IoCount.fetch_sub(1, Ordering::SeqCst) == 1 {
             wait::set_event_raw(&raw mut (*lock).RemoveEvent, 0);
         }
         STATUS_DELETE_PENDING
@@ -97,7 +83,7 @@ pub(crate) unsafe extern "C" fn IoReleaseRemoveLockEx(
 ) {
     // SAFETY: per the contract.
     unsafe {
-        if count(lock).fetch_sub(1, Ordering::AcqRel) == 1 {
+        if (*lock).IoCount.fetch_sub(1, Ordering::AcqRel) == 1 {
             wait::set_event_raw(&raw mut (*lock).RemoveEvent, 0);
         }
     }
@@ -119,9 +105,9 @@ pub(crate) unsafe extern "C" fn IoReleaseRemoveLockAndWaitEx(
     // SAFETY: per the contract.
     unsafe {
         // SeqCst: pairs with `IoAcquireRemoveLockEx`'s fetch_add(IoCount)/load(Removed) Dekker.
-        removed(lock).store(1, Ordering::SeqCst);
-        count(lock).fetch_sub(1, Ordering::SeqCst);
-        if count(lock).fetch_sub(1, Ordering::SeqCst) > 1 {
+        (*lock).Removed.store(1, Ordering::SeqCst);
+        (*lock).IoCount.fetch_sub(1, Ordering::SeqCst);
+        if (*lock).IoCount.fetch_sub(1, Ordering::SeqCst) > 1 {
             wait::wait(Some((&raw mut (*lock).RemoveEvent).cast()), None);
         }
     }

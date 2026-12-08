@@ -98,40 +98,23 @@ pub(crate) fn init() -> Result<(), &'static str> {
         ("\\Device\\RawCdRom", FILE_DEVICE_CD_ROM_FILE_SYSTEM),
         ("\\Device\\RawTape", FILE_DEVICE_TAPE_FILE_SYSTEM),
     ]) {
-        let mut wide: alloc::vec::Vec<u16> = name.encode_utf16().collect();
-        let name = UNICODE_STRING {
-            Length: (wide.len() * 2) as u16,
-            MaximumLength: (wide.len() * 2) as u16,
-            Buffer: wide.as_mut_ptr(),
+        let wide: alloc::vec::Vec<u16> = name.encode_utf16().collect();
+        // SAFETY: RAW's driver object is live.
+        let Ok(control) = (unsafe { device::create_device(made, 0, &wide, device_type, 0, false) })
+        else {
+            return Err("a RAW control device could not be made");
         };
-        let mut control = core::ptr::null_mut();
-        // SAFETY: RAW's driver object; the name is copied by the call.
-        unsafe {
-            if !nt_success(device::IoCreateDevice(
-                made,
-                0,
-                &raw const name,
-                device_type,
-                0,
-                0,
-                &raw mut control,
-            )) {
-                return Err("a RAW control device could not be made");
-            }
-            slot.init(control);
-            super::fs::IoRegisterFileSystem(control);
-        }
+        slot.init(control);
+        // SAFETY: `control` was just created above.
+        let ctrl_dev = unsafe { DevPtr::from_raw(control) };
+        super::fs::register_file_system(&ctrl_dev);
     }
     Ok(())
 }
 
 /// Whether `volume` is a device of RAW's.
-///
-/// # Safety
-/// `volume` is a live device.
-pub(crate) unsafe fn owns(volume: *mut DEVICE_OBJECT) -> bool {
-    // SAFETY: per the contract.
-    unsafe { DevPtr::from_raw(volume) }.driver_object() == DRIVER.get_or_null()
+pub(crate) fn owns(volume: &DevPtr<'_>) -> bool {
+    volume.driver_object() == DRIVER.get_or_null()
 }
 
 /// `IRP_MJ_FILE_SYSTEM_CONTROL`. To a control device: `IRP_MN_MOUNT_VOLUME`,
@@ -247,22 +230,17 @@ pub(crate) unsafe fn mount(
         0x1F => FILE_DEVICE_TAPE_FILE_SYSTEM,
         _ => FILE_DEVICE_DISK_FILE_SYSTEM,
     };
-    let mut volume = core::ptr::null_mut();
     // SAFETY: RAW's driver object is live.
-    let status = unsafe {
-        device::IoCreateDevice(
+    let volume = unsafe {
+        device::create_device(
             DRIVER.get_or_null(),
             size_of::<Vcb>() as u32,
-            core::ptr::null(),
+            &[],
             device_type,
             0,
-            0,
-            &raw mut volume,
+            false,
         )
-    };
-    if !nt_success(status) {
-        return Err(status);
-    }
+    }?;
     // SAFETY: `volume` was just created and `real` is a live storage device.
     let (vol_dev, target_ref) = unsafe {
         let real_dev = DevPtr::from_raw(real);
@@ -317,7 +295,7 @@ pub(crate) unsafe fn discard(volume: *mut DEVICE_OBJECT) {
     unsafe {
         let dev = DevPtr::from_raw(volume);
         object::dereference((*vcb(&dev)).target.cast());
-        device::IoDeleteDevice(volume);
+        device::delete_device(&dev);
     }
 }
 
@@ -331,7 +309,7 @@ fn complete(request: &DrvIrp<'_>, status: NTSTATUS, information: usize) -> NTSTA
     request.set_status(status);
     request.set_information(information);
     // SAFETY: `request` is owned by RAW's dispatch routine to complete.
-    unsafe { irp::IofCompleteRequest(request.as_ptr(), 0) };
+    unsafe { irp::complete(request.as_ptr(), 0) };
     status
 }
 
@@ -383,13 +361,14 @@ unsafe extern "C" fn create(volume: *mut DEVICE_OBJECT, request: *mut IRP) -> NT
             return complete(&req, STATUS_ACCESS_DENIED, 0);
         }
         if state.open_count > 0 {
-            let st = share::IoCheckShareAccess(desired, share_mode, file, &raw mut state.share, 1);
+            let st =
+                share::check_share_access(desired, share_mode, &mut *file, &mut state.share, true);
             if !nt_success(st) {
                 drop(state);
                 return complete(&req, st, 0);
             }
         } else {
-            share::IoSetShareAccess(desired, share_mode, file, &raw mut state.share);
+            share::set_share_access(desired, share_mode, &mut *file, &mut state.share);
         }
         state.open_count += 1;
         drop(state);
@@ -420,7 +399,7 @@ unsafe extern "C" fn cleanup(volume: *mut DEVICE_OBJECT, request: *mut IRP) -> N
     unsafe {
         let mut state = (*vcb).state.lock();
         if state.open_count > 0 {
-            share::IoRemoveShareAccess(file, &raw mut state.share);
+            share::remove_share_access(&*file, &mut state.share);
             state.open_count -= 1;
         }
         if state.locked_by == file {
@@ -650,10 +629,9 @@ unsafe extern "C" fn shutdown(_device: *mut DEVICE_OBJECT, request: *mut IRP) ->
         for control in &CONTROL {
             if let Some(control) = control.try_get() {
                 // SAFETY: `control` is RAW's own live control device.
-                unsafe {
-                    super::fs::IoUnregisterFileSystem(control);
-                    device::IoDeleteDevice(control);
-                }
+                let ctrl_dev = unsafe { DevPtr::from_raw(control) };
+                super::fs::unregister_file_system(&ctrl_dev);
+                device::delete_device(&ctrl_dev);
             }
         }
     }

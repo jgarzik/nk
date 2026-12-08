@@ -250,7 +250,7 @@ impl<const N: usize> PagingMdl<N> {
         if self.abi.mdl.MdlFlags & MDL_MAPPED_TO_SYSTEM_VA != 0 {
             let va = self.abi.mdl.MappedSystemVa;
             // SAFETY: `self.abi.mdl` is live and no driver holds it anymore.
-            unsafe { crate::io::mdl::MmUnmapLockedPages(va, mdl) };
+            unsafe { crate::io::mdl::unmap_locked_pages(Some(va), mdl) };
         }
     }
 }

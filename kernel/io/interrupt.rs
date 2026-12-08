@@ -284,26 +284,16 @@ unsafe fn stated_line(device: *mut DEVICE_OBJECT) -> Option<(u32, KIRQL)> {
         fmtid: CONNECTION_DATA_CATEGORY,
         pid: CONNECTION_DATA_NUMBER,
     };
-    let mut data = [0u8; HEADER + ENTRIES * size_of::<INTERRUPT_VECTOR_DATA>()];
-    let mut length = 0u32;
-    // SAFETY: per the contract; locals for the key, the value and its
-    // length.
-    let status = unsafe {
-        crate::pnp::export::IoGetDevicePropertyData(
-            device,
-            &raw const key,
-            0,
-            0,
-            data.len() as u32,
-            data.as_mut_ptr(),
-            &raw mut length,
-            core::ptr::null_mut(),
-        )
+    let max_len = HEADER + ENTRIES * size_of::<INTERRUPT_VECTOR_DATA>();
+    // SAFETY: per the contract; `device` was verified to be a `DEVICE_OBJECT` above.
+    let dev = unsafe { super::device::DevPtr::from_raw(device) };
+    let Ok((_, value)) = crate::pnp::export::read_device_property_data(&dev, &key) else {
+        return None;
     };
-    if status != STATUS_SUCCESS {
+    if value.len() > max_len {
         return None;
     }
-    stated_line_in(&data[..length.min(data.len() as u32) as usize])
+    stated_line_in(&value)
 }
 
 /// The first line an interrupt connection data value names that is

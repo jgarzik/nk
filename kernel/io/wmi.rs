@@ -591,22 +591,15 @@ pub(crate) unsafe extern "C" fn IoWMIHandleToInstanceName(
     // Find the stack's base PDO and verify at least one device in the stack
     // registered `guid`.
     // SAFETY: `dev` is live while `file_ref` is held.
-    let pdo = unsafe { device::IoGetDeviceAttachmentBaseRef(dev) };
-    if pdo.is_null() {
-        return STATUS_WMI_INSTANCE_NOT_FOUND;
-    }
+    let dev_ptr = unsafe { device::DevPtr::from_raw(dev) };
+    let pdo_ref = device::attachment_base_ref(&dev_ptr);
+    let pdo = pdo_ref.as_ptr();
     let providers = referenced_providers(&guid);
     let mut stack_matches = false;
     for (prov_ref, _) in &providers {
-        let prov_dev = prov_ref.as_ptr();
-        // SAFETY: `prov_dev` is held by `prov_ref`.
-        let prov_pdo = unsafe { device::IoGetDeviceAttachmentBaseRef(prov_dev) };
-        let same = prov_pdo == pdo;
-        if !prov_pdo.is_null() {
-            // SAFETY: balances `IoGetDeviceAttachmentBaseRef`.
-            unsafe { object::object::dereference(prov_pdo.cast()) };
-        }
-        if same {
+        let prov_dev = device::DevPtr::from_ref(prov_ref);
+        let prov_pdo = device::attachment_base_ref(&prov_dev);
+        if prov_pdo.as_ptr() == pdo {
             stack_matches = true;
             break;
         }
@@ -616,8 +609,7 @@ pub(crate) unsafe extern "C" fn IoWMIHandleToInstanceName(
     } else {
         None
     };
-    // SAFETY: balances `IoGetDeviceAttachmentBaseRef(dev)`.
-    unsafe { object::object::dereference(pdo.cast()) };
+    drop(pdo_ref);
     let Some(node) = node_opt else {
         return STATUS_WMI_INSTANCE_NOT_FOUND;
     };

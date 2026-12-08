@@ -14,7 +14,6 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 use nk_ntabi::io::{
     DEVICE_OBJECT, IRP, IRP_MJ_CLEANUP, IRP_MJ_CLOSE, IRP_MJ_CREATE, IRP_MJ_DEVICE_CONTROL,
-    UNICODE_STRING,
 };
 use nk_ntabi::pnp::DEVPROPKEY;
 use nk_ntabi::status::{
@@ -1487,28 +1486,12 @@ pub(crate) fn init() -> Result<(), &'static str> {
     })
     .map_err(|_| "DeviceApi driver object could not be made")?;
 
-    let mut wide: Vec<u16> = "\\Device\\DeviceApi".encode_utf16().collect();
-    let name = UNICODE_STRING {
-        Length: (wide.len() * 2) as u16,
-        MaximumLength: (wide.len() * 2) as u16,
-        Buffer: wide.as_mut_ptr(),
-    };
-    let mut dev = core::ptr::null_mut();
-    // SAFETY: `drv` is a live driver object; `name` is valid for the call.
-    let st = unsafe {
-        device::IoCreateDevice(
-            drv,
-            0,
-            &raw const name,
-            FILE_DEVICE_UNKNOWN,
-            0,
-            0,
-            &raw mut dev,
-        )
-    };
-    if !nt_success(st) || dev.is_null() {
+    let wide: Vec<u16> = "\\Device\\DeviceApi".encode_utf16().collect();
+    // SAFETY: `drv` is a live driver object.
+    let Ok(dev) = (unsafe { device::create_device(drv, 0, &wide, FILE_DEVICE_UNKNOWN, 0, false) })
+    else {
         return Err("\\Device\\DeviceApi could not be created");
-    }
+    };
     // Clear `DO_DEVICE_INITIALIZING` so user-mode opens succeed immediately.
     // SAFETY: `dev` was just created by `IoCreateDevice`.
     unsafe {

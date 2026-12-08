@@ -307,21 +307,27 @@ pub(crate) unsafe extern "C" fn vDbgPrintExWithPrefix(
     0
 }
 
-/// [`DbgSetDebugFilterState`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-dbgsetdebugfilterstate):
-/// turn `level` on or off in a component's filter mask. A component
-/// number of -1 names the mask that applies to every component; any
-/// other number past the table names the default component's.
-pub(crate) extern "C" fn DbgSetDebugFilterState(component: u32, level: u32, state: u8) -> NTSTATUS {
+/// Update the `DbgPrintEx` filter mask for `(component, level)`.
+pub(crate) fn set_debug_filter_state(component: u32, level: u32, state: bool) -> NTSTATUS {
     let mask = match dbgfilter::slot(component) {
         dbgfilter::Slot::Component(index) => &COMPONENT_MASKS[index],
         dbgfilter::Slot::Win2000 => &WIN2000_MASK,
     };
-    if state != 0 {
+    if state {
         mask.fetch_or(dbgfilter::mask(level), Ordering::Relaxed);
     } else {
         mask.fetch_and(!dbgfilter::mask(level), Ordering::Relaxed);
     }
     STATUS_SUCCESS
+}
+
+/// [`DbgSetDebugFilterState`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-dbgsetdebugfilterstate):
+/// turn `level` on or off in a component's filter mask. A component
+/// number of -1 names the mask that applies to every component; any
+/// other number past the table names the default component's.
+#[deprecated(note = "NT export shim; interior code must call `rtl::print::set_debug_filter_state`")]
+pub(crate) extern "C" fn DbgSetDebugFilterState(component: u32, level: u32, state: u8) -> NTSTATUS {
+    set_debug_filter_state(component, level, state != 0)
 }
 
 /// [`DbgPrompt`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-dbgprompt):

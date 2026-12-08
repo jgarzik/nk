@@ -169,14 +169,7 @@ pub(crate) fn purge(sop: Sop, range: Option<(u64, u32)>, uninitialize: bool) -> 
                 };
                 let Some(file_ref) = file_ref else { break };
                 seh::drop_on_unwind(file_ref, |file_ref| {
-                    // SAFETY: `file_ref` pins the `FILE_OBJECT` across uninitialize.
-                    unsafe {
-                        super::map::CcUninitializeCacheMap(
-                            file_ref.as_ptr(),
-                            core::ptr::null(),
-                            core::ptr::null_mut(),
-                        );
-                    }
+                    let _ = super::map::uninitialize_cache_map_ref(file_ref);
                 });
             }
         }
@@ -354,15 +347,12 @@ unsafe fn paging_io_sync(
     len: usize,
     write: bool,
 ) -> NTSTATUS {
-    // SAFETY: `buf` is non-paged pool memory of at least `len` bytes.
-    let mdl = unsafe {
-        crate::io::mdl::IoAllocateMdl(buf.cast(), len as u32, 0, 0, core::ptr::null_mut())
-    };
+    let mdl = crate::io::mdl::allocate_mdl(buf.addr(), len as u32, false, None);
     if mdl.is_null() {
         return STATUS_INSUFFICIENT_RESOURCES;
     }
     // SAFETY: `mdl` was allocated above for non-paged pool buffer `buf`.
-    unsafe { crate::io::mdl::MmBuildMdlForNonPagedPool(mdl) };
+    unsafe { crate::io::mdl::build_mdl_for_non_paged_pool(mdl) };
     let mut event = core::mem::MaybeUninit::<nk_ntabi::ke::KEVENT>::zeroed();
     // SAFETY: `event` lives on our stack for the duration of this synchronous I/O.
     unsafe {
@@ -406,7 +396,7 @@ unsafe fn paging_io_sync(
         st = iosb.Status;
     }
     // SAFETY: `mdl` was allocated above and I/O has completed.
-    unsafe { crate::io::mdl::IoFreeMdl(mdl) };
+    unsafe { crate::io::mdl::free_mdl(mdl) };
     st
 }
 
@@ -566,6 +556,12 @@ pub(crate) unsafe fn zero_data(
     Ok(true)
 }
 
+/// Set `pcm`'s read-ahead granularity mask (unchecked, matching Windows).
+fn set_read_ahead_granularity(pcm: &super::Pcm, granularity: u32) {
+    let mut m = MASTER.lock();
+    pcm.read_ahead_mask.set(&mut m, granularity.wrapping_sub(1));
+}
+
 /// [`CcSetReadAheadGranularity`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ccsetreadaheadgranularity):
 /// the file object's read-ahead granularity, unchecked, as Windows takes
 /// it.
@@ -578,8 +574,7 @@ pub(crate) unsafe extern "C" fn CcSetReadAheadGranularity(
 ) {
     // SAFETY: per the contract.
     if let Some(pcm) = unsafe { pcm_of(file) } {
-        let mut m = MASTER.lock();
-        pcm.read_ahead_mask.set(&mut m, granularity.wrapping_sub(1));
+        set_read_ahead_granularity(pcm, granularity);
     }
 }
 
@@ -613,7 +608,9 @@ pub(crate) unsafe extern "C" fn CcSetReadAheadGranularityEx(
     // SAFETY: `parameters` is a non-null readable `ReadAheadParameters` pointer.
     let granularity = unsafe { gran_ptr.read_unaligned() };
     // SAFETY: `file` is a cached `FILE_OBJECT` from `CcSetReadAheadGranularityEx`.
-    unsafe { CcSetReadAheadGranularity(file, granularity) };
+    if let Some(pcm) = unsafe { pcm_of(file) } {
+        set_read_ahead_granularity(pcm, granularity);
+    }
 }
 
 /// Verify `scm` has at least one open file object caching it while `MASTER` is held.
@@ -621,6 +618,26 @@ fn check_open_locked(m: &super::MasterGuard, scm: &Scm, routine: &str) {
     if scm.open_count.read(m) == 0 {
         cache_manager_bugcheck(format_args!("{routine} on a map no file object has open"));
     }
+}
+
+fn apply_basic_cache_attributes(
+    m: &mut super::MasterGuard,
+    scm: &Scm,
+    disable_read_ahead: bool,
+    disable_write_behind: bool,
+) -> u32 {
+    let mut f = scm.flags.get(m);
+    f = if disable_read_ahead {
+        f | flag::DISABLE_READ_AHEAD
+    } else {
+        f & !flag::DISABLE_READ_AHEAD
+    };
+    f = if disable_write_behind {
+        f | flag::DISABLE_WRITE_BEHIND | flag::MODIFIED_WRITE_DISABLED
+    } else {
+        f & !flag::DISABLE_WRITE_BEHIND
+    };
+    f
 }
 
 /// [`CcSetAdditionalCacheAttributes`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ccsetadditionalcacheattributes):
@@ -639,17 +656,12 @@ pub(crate) unsafe extern "C" fn CcSetAdditionalCacheAttributes(
     let scm = unsafe { cached(file, "CcSetAdditionalCacheAttributes") };
     let mut m = MASTER.lock();
     check_open_locked(&m, scm, "CcSetAdditionalCacheAttributes");
-    let mut f = scm.flags.get(&m);
-    f = if disable_read_ahead != 0 {
-        f | flag::DISABLE_READ_AHEAD
-    } else {
-        f & !flag::DISABLE_READ_AHEAD
-    };
-    f = if disable_write_behind != 0 {
-        f | flag::DISABLE_WRITE_BEHIND | flag::MODIFIED_WRITE_DISABLED
-    } else {
-        f & !flag::DISABLE_WRITE_BEHIND
-    };
+    let f = apply_basic_cache_attributes(
+        &mut m,
+        scm,
+        disable_read_ahead != 0,
+        disable_write_behind != 0,
+    );
     scm.set_flags(&mut m, f);
 }
 
@@ -667,13 +679,9 @@ pub(crate) unsafe extern "C" fn CcSetAdditionalCacheAttributesEx(
 ) {
     // SAFETY: per the contract.
     let scm = unsafe { cached(file, "CcSetAdditionalCacheAttributesEx") };
-    // SAFETY: as above.
-    unsafe {
-        CcSetAdditionalCacheAttributes(file, u8::from(flags & 2 != 0), u8::from(flags & 4 != 0))
-    };
     let mut m = MASTER.lock();
     check_open_locked(&m, scm, "CcSetAdditionalCacheAttributesEx");
-    let mut f = scm.flags.get(&m);
+    let mut f = apply_basic_cache_attributes(&mut m, scm, flags & 2 != 0, flags & 4 != 0);
     let set = |f: u32, bit: u32, on: bool| if on { f | 1 << bit } else { f & !(1 << bit) };
     f = set(f, 23, flags & 0x1 != 0);
     if flags & 0x8 == 0 && f & 1 << 26 != 0 {

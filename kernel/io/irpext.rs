@@ -200,6 +200,35 @@ fn thread_activity() -> *mut *const GUID {
         .cast()
 }
 
+/// Read the activity id attached to `view`, if any.
+fn get_activity_id(view: &DrvIrp<'_>) -> Option<GUID> {
+    if !has(view, IRP_EXTENSION_ACTIVITY_ID) {
+        return None;
+    }
+    // SAFETY: `block(view)` is non-null because `has` succeeded.
+    Some(unsafe { (&raw const (*block(view)).ActivityId).read() })
+}
+
+fn set_activity_id(view: &DrvIrp<'_>, guid: Option<GUID>) -> NTSTATUS {
+    let Some(Place::Block(block)) = allocate(view, IRP_EXTENSION_ACTIVITY_ID) else {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    };
+    if let Some(g) = guid {
+        // SAFETY: `block` is live and exclusively allocated/attached to `view`.
+        unsafe { (&raw mut (*block).ActivityId).write(g) };
+        return STATUS_SUCCESS;
+    }
+    let status = if view.thread() == thread::current().cast() {
+        nk_tracing::activity::without_teb(nk_tracing::activity::GET_ID)
+    } else {
+        STATUS_NOT_SUPPORTED
+    };
+    if !nt_success(status) {
+        release(view, Some(IRP_EXTENSION_ACTIVITY_ID), true);
+    }
+    status
+}
+
 /// [`IoGetActivityIdIrp`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iogetactivityidirp):
 /// the activity id the IRP was given; `STATUS_NOT_FOUND` if it has
 /// none. NK's I/O manager gives none of its own: Windows gives one to
@@ -211,11 +240,11 @@ fn thread_activity() -> *mut *const GUID {
 pub(crate) unsafe extern "C" fn IoGetActivityIdIrp(irp: *mut IRP, guid: *mut GUID) -> NTSTATUS {
     // SAFETY: per the contract.
     let view = unsafe { DrvIrp::from_driver(irp) };
-    if !has(&view, IRP_EXTENSION_ACTIVITY_ID) {
+    let Some(id) = get_activity_id(&view) else {
         return STATUS_NOT_FOUND;
-    }
-    // SAFETY: `block(&view)` is non-null because `has` succeeded; `guid` is writable.
-    unsafe { guid.write_unaligned((&raw const (*block(&view)).ActivityId).read()) };
+    };
+    // SAFETY: `guid` is writable per the contract.
+    unsafe { guid.write_unaligned(id) };
     STATUS_SUCCESS
 }
 
@@ -231,26 +260,9 @@ pub(crate) unsafe extern "C" fn IoGetActivityIdIrp(irp: *mut IRP, guid: *mut GUI
 pub(crate) unsafe extern "C" fn IoSetActivityIdIrp(irp: *mut IRP, guid: *const GUID) -> NTSTATUS {
     // SAFETY: per the contract.
     let view = unsafe { DrvIrp::from_driver(irp) };
-    let Some(Place::Block(block)) = allocate(&view, IRP_EXTENSION_ACTIVITY_ID) else {
-        return STATUS_INSUFFICIENT_RESOURCES;
-    };
-    // SAFETY: `block` is live; `guid` is null or readable.
-    let status = unsafe {
-        let id = &raw mut (*block).ActivityId;
-        if !guid.is_null() {
-            id.write(guid.read_unaligned());
-            return STATUS_SUCCESS;
-        }
-        if view.thread() == thread::current().cast() {
-            crate::tracing::EtwActivityIdControl(nk_tracing::activity::GET_ID, id)
-        } else {
-            STATUS_NOT_SUPPORTED
-        }
-    };
-    if !nt_success(status) {
-        release(&view, Some(IRP_EXTENSION_ACTIVITY_ID), true);
-    }
-    status
+    // SAFETY: `guid` is null or readable per the contract.
+    let id = (!guid.is_null()).then(|| unsafe { guid.read_unaligned() });
+    set_activity_id(&view, id)
 }
 
 /// [`IoGetActivityIdThread`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iogetactivityidthread):
@@ -299,12 +311,12 @@ pub(crate) unsafe extern "C" fn IoPropagateActivityIdToThread(
 ) -> NTSTATUS {
     // SAFETY: per the contract.
     let view = unsafe { DrvIrp::from_driver(irp) };
-    if !has(&view, IRP_EXTENSION_ACTIVITY_ID) {
+    let Some(id) = get_activity_id(&view) else {
         return STATUS_NOT_FOUND;
-    }
+    };
     // SAFETY: per the contract.
     unsafe {
-        IoGetActivityIdIrp(irp, propagated_id);
+        propagated_id.write_unaligned(id);
         let slot = thread_activity();
         let before = slot.read();
         slot.write(propagated_id);
@@ -318,6 +330,44 @@ pub(crate) unsafe extern "C" fn IoPropagateActivityIdToThread(
 /// manager's own provider; NK has no session.
 pub(crate) extern "C" fn IoIsActivityTracingEnabled() -> u8 {
     0
+}
+
+/// Read the 4-byte generic extension attached to `view`, if any.
+fn get_generic_extension(view: &DrvIrp<'_>) -> Option<[u8; IRP_GENERIC_EXTENSION_SIZE]> {
+    if !has(view, IRP_EXTENSION_GENERIC) {
+        return None;
+    }
+    if inline(view) {
+        Some(view.inline_generic_extension())
+    } else {
+        // SAFETY: `block(view)` is non-null because `has` succeeded.
+        Some(unsafe { (&raw const (*block(view)).GenericExtension).read() })
+    }
+}
+
+fn set_generic_extension(view: &DrvIrp<'_>, data: &[u8], overwrite: bool) -> NTSTATUS {
+    if data.len() > IRP_GENERIC_EXTENSION_SIZE {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if !overwrite && has(view, IRP_EXTENSION_GENERIC) {
+        return STATUS_ALREADY_COMMITTED;
+    }
+    match allocate(view, IRP_EXTENSION_GENERIC) {
+        Some(Place::Field) => {
+            let mut cur = view.inline_generic_extension();
+            cur[..data.len()].copy_from_slice(data);
+            view.set_inline_generic_extension(cur);
+        }
+        Some(Place::Block(block)) => {
+            // SAFETY: `block` is live and `data.len() <= IRP_GENERIC_EXTENSION_SIZE`.
+            unsafe {
+                let to = (&raw mut (*block).GenericExtension).cast::<u8>();
+                core::ptr::copy_nonoverlapping(data.as_ptr(), to, data.len());
+            }
+        }
+        None => return STATUS_INSUFFICIENT_RESOURCES,
+    }
+    STATUS_SUCCESS
 }
 
 /// [`IoGetGenericIrpExtension`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iogetgenericirpextension):
@@ -337,14 +387,8 @@ pub(crate) unsafe extern "C" fn IoGetGenericIrpExtension(
     }
     // SAFETY: per the contract.
     let view = unsafe { DrvIrp::from_driver(irp) };
-    if !has(&view, IRP_EXTENSION_GENERIC) {
+    let Some(bytes) = get_generic_extension(&view) else {
         return STATUS_NOT_FOUND;
-    }
-    let bytes = if inline(&view) {
-        view.inline_generic_extension()
-    } else {
-        // SAFETY: `block(&view)` is non-null because `has` succeeded.
-        unsafe { (&raw const (*block(&view)).GenericExtension).read() }
     };
     // SAFETY: per the contract; `data` is writable for `size` bytes.
     unsafe { core::ptr::copy(bytes.as_ptr(), data, usize::from(size)) };
@@ -365,31 +409,18 @@ pub(crate) unsafe extern "C" fn IoSetGenericIrpExtension(
     size: u16,
     overwrite: u8,
 ) -> NTSTATUS {
-    if usize::from(size) > IRP_GENERIC_EXTENSION_SIZE {
+    let n = usize::from(size);
+    if n > IRP_GENERIC_EXTENSION_SIZE {
         return STATUS_INVALID_PARAMETER;
     }
     // SAFETY: per the contract.
     let view = unsafe { DrvIrp::from_driver(irp) };
-    if overwrite == 0 && has(&view, IRP_EXTENSION_GENERIC) {
-        return STATUS_ALREADY_COMMITTED;
+    let mut buf = [0u8; IRP_GENERIC_EXTENSION_SIZE];
+    if n > 0 {
+        // SAFETY: per the contract; `data` is readable for `n` bytes.
+        unsafe { core::ptr::copy_nonoverlapping(data, buf.as_mut_ptr(), n) };
     }
-    match allocate(&view, IRP_EXTENSION_GENERIC) {
-        Some(Place::Field) => {
-            let mut cur = view.inline_generic_extension();
-            // SAFETY: per the contract; `data` is readable for `size` bytes.
-            unsafe { core::ptr::copy(data, cur.as_mut_ptr(), usize::from(size)) };
-            view.set_inline_generic_extension(cur);
-        }
-        Some(Place::Block(block)) => {
-            // SAFETY: `block` is live and `data` is readable for `size` bytes.
-            unsafe {
-                let to = (&raw mut (*block).GenericExtension).cast::<u8>();
-                core::ptr::copy(data, to, usize::from(size));
-            }
-        }
-        None => return STATUS_INSUFFICIENT_RESOURCES,
-    }
-    STATUS_SUCCESS
+    set_generic_extension(&view, &buf[..n], overwrite != 0)
 }
 
 /// The system stops: an IRP has an extension of a kind only Windows'
@@ -408,54 +439,31 @@ fn foreign_kind(what: &str) -> ! {
 /// with no extension is done at once. `STATUS_INSUFFICIENT_RESOURCES`
 /// without memory for the target's block.
 ///
-/// A tracked offset, a disk I/O attribution handle and crypto
-/// parameters are put in an IRP by components NK does not have. Asked
-/// to copy one that is there, which cannot be, the system stops by
-/// name: the ledger's "partial".
-///
-/// # Safety
-/// Both are live IRPs; the caller owns `target`.
-pub(crate) unsafe extern "C" fn IoPropagateIrpExtensionEx(
-    source: *mut IRP,
-    target: *mut IRP,
-    _tracked_offset: i64,
-    flags: u32,
-) -> NTSTATUS {
-    // SAFETY: per the contract.
-    let src = unsafe { DrvIrp::from_driver(source) };
-    // SAFETY: per the contract.
-    let dst = unsafe { DrvIrp::from_driver(target) };
-    if inline(&src) {
+/// Propagate selected extension fields from `src` to `dst`.
+fn propagate_extension(src: &DrvIrp<'_>, dst: &DrvIrp<'_>, flags: u32) -> NTSTATUS {
+    if inline(src) {
         if flags & IRP_PROPAGATE_GENERIC != 0 {
-            let mut bytes = [0u8; IRP_GENERIC_EXTENSION_SIZE];
-            // SAFETY: per the contract.
-            unsafe {
-                IoGetGenericIrpExtension(source, bytes.as_mut_ptr(), bytes.len() as u16);
-                return IoSetGenericIrpExtension(target, bytes.as_ptr(), bytes.len() as u16, 1);
-            }
+            let bytes = get_generic_extension(src).unwrap_or([0u8; IRP_GENERIC_EXTENSION_SIZE]);
+            return set_generic_extension(dst, &bytes, true);
         }
         return STATUS_SUCCESS;
     }
-    let from = block(&src);
+    let from = block(src);
     if from.is_null() {
         return STATUS_SUCCESS;
     }
-    if flags & IRP_PROPAGATE_ACTIVITY_ID != 0 && has(&src, IRP_EXTENSION_ACTIVITY_ID) {
-        // SAFETY: `from` is live and `target` is live per contract.
-        let status = unsafe {
-            let id = (&raw const (*from).ActivityId).read();
-            IoSetActivityIdIrp(target, &raw const id)
-        };
+    if flags & IRP_PROPAGATE_ACTIVITY_ID != 0 && has(src, IRP_EXTENSION_ACTIVITY_ID) {
+        // SAFETY: `from` is live because `has` succeeded.
+        let id = unsafe { (&raw const (*from).ActivityId).read() };
+        let status = set_activity_id(dst, Some(id));
         if !nt_success(status) {
             return status;
         }
     }
-    if flags & IRP_PROPAGATE_GENERIC != 0 && has(&src, IRP_EXTENSION_GENERIC) {
-        // SAFETY: `from` is live and `target` is live per contract.
-        let status = unsafe {
-            let bytes = (&raw const (*from).GenericExtension).read();
-            IoSetGenericIrpExtension(target, bytes.as_ptr(), bytes.len() as u16, 1)
-        };
+    if flags & IRP_PROPAGATE_GENERIC != 0 && has(src, IRP_EXTENSION_GENERIC) {
+        // SAFETY: `from` is live because `has` succeeded.
+        let bytes = unsafe { (&raw const (*from).GenericExtension).read() };
+        let status = set_generic_extension(dst, &bytes, true);
         if !nt_success(status) {
             return status;
         }
@@ -477,18 +485,35 @@ pub(crate) unsafe extern "C" fn IoPropagateIrpExtensionEx(
             "an adapter's crypto parameters",
         ),
     ] {
-        if flags & flag != 0 && has(&src, kind) {
+        if flags & flag != 0 && has(src, kind) {
             foreign_kind(what);
         }
     }
-    if flags & IRP_PROPAGATE_DRIVER_FLAGS != 0 && has(&src, IRP_EXTENSION_DRIVER_FLAGS) {
-        let Some(Place::Block(to)) = allocate(&dst, IRP_EXTENSION_DRIVER_FLAGS) else {
+    if flags & IRP_PROPAGATE_DRIVER_FLAGS != 0 && has(src, IRP_EXTENSION_DRIVER_FLAGS) {
+        let Some(Place::Block(to)) = allocate(dst, IRP_EXTENSION_DRIVER_FLAGS) else {
             return STATUS_INSUFFICIENT_RESOURCES;
         };
         // SAFETY: `from` and `to` are live extension blocks.
         unsafe { (&raw mut (*to).DriverFlags).write((&raw const (*from).DriverFlags).read()) };
     }
     STATUS_SUCCESS
+}
+
+/// Propagate selected IRP extension fields from `source` to `target`.
+///
+/// # Safety
+/// Both are live IRPs; the caller owns `target`.
+pub(crate) unsafe extern "C" fn IoPropagateIrpExtensionEx(
+    source: *mut IRP,
+    target: *mut IRP,
+    _tracked_offset: i64,
+    flags: u32,
+) -> NTSTATUS {
+    // SAFETY: per the contract.
+    let src = unsafe { DrvIrp::from_driver(source) };
+    // SAFETY: per the contract.
+    let dst = unsafe { DrvIrp::from_driver(target) };
+    propagate_extension(&src, &dst, flags)
 }
 
 /// [`IoPropagateIrpExtension`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iopropagateirpextension):
@@ -502,7 +527,10 @@ pub(crate) unsafe extern "C" fn IoPropagateIrpExtension(
     flags: u32,
 ) -> NTSTATUS {
     // SAFETY: per the contract.
-    unsafe { IoPropagateIrpExtensionEx(source, target, 0, flags) }
+    let src = unsafe { DrvIrp::from_driver(source) };
+    // SAFETY: per the contract.
+    let dst = unsafe { DrvIrp::from_driver(target) };
+    propagate_extension(&src, &dst, flags)
 }
 
 /// [`IoGetIoAttributionHandle`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iogetioattributionhandle):

@@ -1810,7 +1810,8 @@ fn finish_remove_subtree(eng: &EngineHeld, pdo: &Pdo) -> bool {
     let _removed = node::remove(pdo_addr);
     if found.reported && found.delete_reported {
         // SAFETY: `pdo` is a live reported device object now out of the tree.
-        unsafe { device::IoDeleteDevice(device) };
+        let dev = unsafe { device::DevPtr::from_raw(device) };
+        device::delete_device(&dev);
     }
     kprintln!("pnp: {}: removed", found.instance);
     // `_removed` drops here, releasing the tree's `Pdo` reference.

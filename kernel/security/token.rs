@@ -1754,12 +1754,22 @@ pub(crate) unsafe extern "C" fn SeSetSessionIdTokenWithLinked(
     STATUS_SUCCESS
 }
 
+/// Whether `tok` carries an enabled, non-deny-only `BUILTIN\Administrators` group SID.
+pub(crate) fn is_token_admin(tok: &nk_security::token::Token) -> bool {
+    tok.groups.iter().any(|g| {
+        g.sid.as_slice() == ADMINISTRATORS
+            && (g.attributes & SE_GROUP_ENABLED) != 0
+            && (g.attributes & SE_GROUP_USE_FOR_DENY_ONLY) == 0
+    })
+}
+
 /// [`SeTokenIsAdmin`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-setokenisadmin):
 /// whether `token` carries an enabled `BUILTIN\Administrators` group SID.
 ///
 /// # Safety
 /// `token` is a live token object.
 #[allow(non_snake_case)]
+#[deprecated(note = "NT export shim; interior code must call `security::token::is_token_admin`")]
 pub(crate) unsafe extern "C" fn SeTokenIsAdmin(token: *mut DriverToken) -> u8 {
     if token.is_null() {
         return 0;
@@ -1768,12 +1778,7 @@ pub(crate) unsafe extern "C" fn SeTokenIsAdmin(token: *mut DriverToken) -> u8 {
     let Some((tok, _)) = (unsafe { resolve(token) }) else {
         return 0;
     };
-    let is_admin = tok.groups.iter().any(|g| {
-        g.sid.as_slice() == ADMINISTRATORS
-            && (g.attributes & SE_GROUP_ENABLED) != 0
-            && (g.attributes & SE_GROUP_USE_FOR_DENY_ONLY) == 0
-    });
-    u8::from(is_admin)
+    u8::from(is_token_admin(&tok))
 }
 
 /// [`SeTokenImpersonationLevel`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-setokenimpersonationlevel):

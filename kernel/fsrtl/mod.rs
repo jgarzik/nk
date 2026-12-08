@@ -132,13 +132,13 @@ impl ContextLockGuard {
                 .wrapping_add(core::mem::offset_of!(FSRTL_ADVANCED_FCB_HEADER, PushLock))
                 .cast::<nk_ntabi::ex::EX_PUSH_LOCK>();
             // SAFETY: `pl` is `header.PushLock`, acquired inside a critical region at `<= APC_LEVEL`.
-            unsafe { pushlock::ExAcquirePushLockExclusiveEx(pl, 0) };
+            pushlock::acquire_exclusive(unsafe { &*pl });
             Self(ContextLock::PushLock(pl))
         } else {
             // SAFETY: `header` is an initialized V0 advanced FCB header with a live `FastMutex`.
             let fm = unsafe { (*header).FastMutex };
             // SAFETY: `fm` is the initialized `FAST_MUTEX` of `header` at `<= APC_LEVEL`.
-            unsafe { mutex::ExAcquireFastMutex(fm) };
+            unsafe { mutex::acquire_fast_mutex(fm, mutex::FastMutexMode::RaiseIrql) };
             Self(ContextLock::FastMutex(fm))
         }
     }
@@ -149,12 +149,12 @@ impl Drop for ContextLockGuard {
         match self.0 {
             ContextLock::PushLock(pl) => {
                 // SAFETY: `pl` was acquired exclusively inside a critical region by `acquire`.
-                unsafe { pushlock::ExReleasePushLockEx(pl, 0) };
+                pushlock::release_any(unsafe { &*pl });
                 mutex::leave_critical_region();
             }
             ContextLock::FastMutex(fm) => {
                 // SAFETY: `fm` was acquired by `acquire`.
-                unsafe { mutex::ExReleaseFastMutex(fm) };
+                unsafe { mutex::release_fast_mutex(fm, true) };
             }
         }
     }
@@ -335,23 +335,23 @@ pub(crate) unsafe extern "C" fn FsRtlGetVirtualDiskNestingLevel(
         })
     };
     // SAFETY: `device` is a live `DEVICE_OBJECT`; returns a referenced attached device.
-    let attached = unsafe { crate::io::device::IoGetAttachedDeviceReference(device) };
-    // SAFETY: `attached` holds a fresh object reference from `IoGetAttachedDeviceReference`.
-    let held = unsafe { ObRef::adopt(attached.cast()) };
-    let top = held.cast::<nk_ntabi::io::DEVICE_OBJECT>();
+    let dev = unsafe { crate::io::device::DevPtr::from_raw(device) };
+    let held = crate::io::device::attached_device_ref(&dev);
+    let top_dev = crate::io::device::DevPtr::from_ref(&held);
+    let top = top_dev.as_ptr();
     let answer_ptr = wbase
         .wrapping_add(core::mem::offset_of!(Waiting, answer))
         .cast::<[u8; 0x14]>();
     // SAFETY: `top` is a referenced device and `answer_ptr`/`done`/`status_block` live in `waiting`.
     let request = unsafe {
-        crate::io::build::IoBuildDeviceIoControlRequest(
+        crate::io::build::build_device_ioctl_request(
             IOCTL_STORAGE_GET_NESTING,
-            top,
+            &top_dev,
             core::ptr::null_mut(),
             0,
             answer_ptr.cast(),
             0x14,
-            0,
+            false,
             done,
             status_block,
         )
@@ -363,7 +363,8 @@ pub(crate) unsafe extern "C" fn FsRtlGetVirtualDiskNestingLevel(
     }
     let was_enabled = crate::process::set_thread_hard_error_mode(false);
     // SAFETY: `top` is a referenced device and `request` is a freshly built `IRP`.
-    let returned = unsafe { crate::io::irp::IofCallDriver(top, request) };
+    let returned =
+        unsafe { crate::io::irp::call_driver(top, request, &crate::kcore::seh::Guard::Nothing) };
     let _ = crate::process::set_thread_hard_error_mode(was_enabled);
     if returned != STATUS_PENDING {
         // SAFETY: `done` is an initialized `KEVENT` in `waiting`.
@@ -377,7 +378,7 @@ pub(crate) unsafe extern "C" fn FsRtlGetVirtualDiskNestingLevel(
                  the request",
                 returned as u32
             ));
-            held.into_raw();
+            let _ = held.into_typed_raw();
             return returned;
         }
     }
@@ -516,6 +517,7 @@ pub(crate) extern "C" fn FsRtlSetDriverBacking(
 
 /// [`FsRtlCreateSectionForDataScan`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtlcreatesectionfordatascan):
 /// create a file-backed section object and kernel handle for antivirus/filter data scanning.
+/// `_object_attributes` and `_flags` are ignored.
 ///
 /// # Safety
 /// Pointer parameters must be valid per WDK contract.
@@ -526,7 +528,7 @@ pub(crate) unsafe extern "C" fn FsRtlCreateSectionForDataScan(
     section_file_size: *mut i64,
     file_object: *mut nk_ntabi::io::FILE_OBJECT,
     desired_access: u32,
-    object_attributes: *const nk_ntabi::ob::OBJECT_ATTRIBUTES,
+    _object_attributes: *const nk_ntabi::ob::OBJECT_ATTRIBUTES,
     maximum_size: *const i64,
     section_page_protection: u32,
     allocation_attributes: u32,
@@ -536,41 +538,43 @@ pub(crate) unsafe extern "C" fn FsRtlCreateSectionForDataScan(
     if section_handle.is_null() || section_object.is_null() || file_object.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    let mut sec_obj: *mut crate::memory::section::Section = core::ptr::null_mut();
-    // SAFETY: per caller contract.
-    let st = unsafe {
-        crate::memory::view::MmCreateSection(
-            &raw mut sec_obj,
-            desired_access,
-            object_attributes,
-            maximum_size,
-            section_page_protection,
-            allocation_attributes,
-            nk_ntabi::ob::Handle::NULL,
-            file_object,
-        )
+    let max_size_opt = if maximum_size.is_null() {
+        None
+    } else {
+        // SAFETY: kernel-mode call per contract.
+        let v = unsafe { maximum_size.read_unaligned() };
+        if v < 0 {
+            return STATUS_INVALID_PARAMETER_4;
+        }
+        Some(v as u64)
     };
-    if nt_error(st) {
-        return st;
-    }
-    let mut handle_out = nk_ntabi::ob::Handle::NULL;
-    // SAFETY: `sec_obj` is a referenced kernel section object.
-    let st_h = unsafe {
-        crate::object::handle::ObOpenObjectByPointer(
-            sec_obj.cast(),
-            0x200, // OBJ_KERNEL_HANDLE
-            core::ptr::null_mut(),
-            desired_access,
-            core::ptr::null_mut(),
-            nk_ntabi::io::KERNEL_MODE,
-            &raw mut handle_out,
-        )
+    let is_image = (allocation_attributes & nk_ntabi::mm::SEC_IMAGE) != 0
+        || (allocation_attributes & nk_ntabi::mm::SEC_IMAGE_NO_EXECUTE)
+            == nk_ntabi::mm::SEC_IMAGE_NO_EXECUTE;
+    // SAFETY: `file_object` is a live kernel `FILE_OBJECT` per caller contract.
+    let file_ref = unsafe { ObRef::<nk_ntabi::io::FILE_OBJECT>::new_typed(file_object) };
+    // SAFETY: kernel-mode export; switch `PreviousMode` to `KernelMode` so
+    // filesystem/filter acquire callbacks observe `KernelMode`.
+    let sec_ref = match unsafe {
+        crate::kcore::thread::with_kernel_previous_mode(|| {
+            crate::memory::view::create_file_section_from_object(
+                &file_ref,
+                max_size_opt,
+                section_page_protection,
+                allocation_attributes,
+                is_image,
+                None,
+            )
+        })
+    } {
+        Ok(r) => r,
+        Err(st) => return st,
     };
-    if nt_error(st_h) {
-        // SAFETY: release section object on handle-creation failure.
-        unsafe { crate::object::object::dereference(sec_obj.cast()) };
-        return st_h;
-    }
+    let handle_out = match crate::object::handle::open_kernel_handle(&sec_ref, desired_access) {
+        Ok(h) => h,
+        Err(st_h) => return st_h,
+    };
+    let sec_obj = sec_ref.into_typed_raw();
     if !section_file_size.is_null() {
         // SAFETY: `file_object` is a non-null live `FILE_OBJECT`.
         let fsc =

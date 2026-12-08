@@ -1028,7 +1028,7 @@ impl SyncWait {
     /// Request cancellation of this in-flight IRP (`IoCancelIrp`).
     pub(crate) fn cancel(&self) -> bool {
         // SAFETY: `self` owns this IRP until `wait_outcome` frees it.
-        unsafe { IoCancelIrp(self.irp.as_ptr()) != 0 }
+        unsafe { cancel_irp(self.irp.as_ptr()) }
     }
 
     /// Attach a referenced `FILE_OBJECT` to keep alive until completion finishes.
@@ -1412,11 +1412,40 @@ fn private_from_file_link(entry: *mut LIST_ENTRY) -> *mut Private {
 /// it.
 ///
 /// # Safety
+/// Initialize `irp`'s header and stack locations (`packet_size` bytes for
+/// `locations` stack locations). When `reset_private` is `true`, validates
+/// `packet_size` and `locations` (as `IoInitializeIrp` does), untracks any
+/// NK-allocated IRP, and clears its trailing `Private` metadata block.
+///
+/// # Safety
 /// `irp` is writable for `packet_size` bytes, which hold an IRP and
 /// that many locations, and nothing else uses them.
-unsafe fn init(irp: *mut IRP, packet_size: u16, locations: i8) {
-    // SAFETY: per the contract.
+unsafe fn init(irp: *mut IRP, packet_size: u16, locations: i8, reset_private: bool) {
+    let own_expected = if reset_private {
+        let (_, needed) = irp_size(locations);
+        if !(1..i8::MAX).contains(&locations) || usize::from(packet_size) < needed {
+            debug::bugcheck(format_args!(
+                "IoInitializeIrp: {packet_size:#x} bytes do not hold an IRP with {locations} \
+                 stack locations"
+            ));
+        }
+        match pool::info(irp.cast()) {
+            Some((block, TAG_IRP))
+                if block >= size_of::<IRP>() + size_of::<Private>()
+                    && usize::from(packet_size) <= block - size_of::<Private>() =>
+            {
+                Some(block - size_of::<Private>())
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+    // SAFETY: `irp` is writable for `packet_size` bytes and exclusively owned by caller.
     unsafe {
+        if own_expected.is_some() {
+            untrack_irp(irp);
+        }
         core::ptr::write_bytes(irp.cast::<u8>(), 0, usize::from(packet_size));
         (*irp).Type = IO_TYPE_IRP;
         (*irp).Size = packet_size;
@@ -1430,6 +1459,25 @@ unsafe fn init(irp: *mut IRP, packet_size: u16, locations: i8) {
         let head = &raw mut (*irp).ThreadListEntry;
         (*head).Flink = head;
         (*head).Blink = head;
+        if let Some(expected) = own_expected {
+            let priv_block = irp.cast::<u8>().add(expected).cast::<Private>();
+            // Zero every `Private` field EXCEPT `live_refs` so a concurrent
+            // `CancelBatch` releasing its pin cannot race with a non-atomic
+            // zero-then-restore of `live_refs`.
+            priv_block
+                .cast::<u8>()
+                .write_bytes(0, core::mem::offset_of!(Private, live_refs));
+            (*priv_block).priority_boost = 0;
+            (*priv_block).clear_targets();
+            (*priv_block).irp_self = irp;
+            let fl = &raw mut (*priv_block).file_link;
+            (*fl).Flink = fl;
+            (*fl).Blink = fl;
+            (*priv_block)
+                .live_refs
+                .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+                .ok();
+        }
     }
 }
 
@@ -1450,7 +1498,7 @@ pub(crate) fn alloc(stack_size: i8) -> *mut IRP {
     // SAFETY: `irp` is a fresh zeroed block large enough for the IRP and
     // its stack locations, which follow it directly.
     unsafe {
-        init(irp, size as u16, locations as i8);
+        init(irp, size as u16, locations as i8, false);
         let priv_block = irp.cast::<u8>().add(size).cast::<Private>();
         (*priv_block).irp_self = irp;
         let fl = &raw mut (*priv_block).file_link;
@@ -1896,18 +1944,18 @@ impl CancelBatch {
     fn cancel_all(self) -> usize {
         let mut cancelled = 0usize;
         for &irp in &self.inline[..self.inline_len] {
-            // SAFETY: `live_refs` pin keeps `irp` alive across `IoCancelIrp`.
+            // SAFETY: `live_refs` pin keeps `irp` alive across `cancel_irp`.
             unsafe {
-                if IoCancelIrp(irp) != 0 {
+                if cancel_irp(irp) {
                     cancelled += 1;
                 }
                 release_irp_ref(irp);
             }
         }
         for irp in self.overflow {
-            // SAFETY: `live_refs` pin keeps `irp` alive across `IoCancelIrp`.
+            // SAFETY: `live_refs` pin keeps `irp` alive across `cancel_irp`.
             unsafe {
-                if IoCancelIrp(irp) != 0 {
+                if cancel_irp(irp) {
                     cancelled += 1;
                 }
                 release_irp_ref(irp);
@@ -2045,7 +2093,7 @@ pub(crate) unsafe extern "C" fn invalid_device_request(
     // SAFETY: per the contract.
     unsafe {
         (*irp).IoStatus.Status = STATUS_INVALID_DEVICE_REQUEST;
-        IofCompleteRequest(irp, 0);
+        complete(irp, 0);
     }
     STATUS_INVALID_DEVICE_REQUEST
 }
@@ -2053,14 +2101,14 @@ pub(crate) unsafe extern "C" fn invalid_device_request(
 /// [`IoAllocateIrpEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-ioallocateirpex):
 /// allocate an IRP with `stack_size` locations for `device_object`, adding an
 /// extra stack location when `DO_DEVICE_IRP_REQUIRES_EXTENSION` (`0x0800_0000`)
-/// is set.
+/// is set. `_charge_quota` is ignored (NK does not enforce pool quota).
 ///
 /// # Safety
 /// `device_object` is null or a live `DEVICE_OBJECT`.
 pub(crate) unsafe extern "C" fn IoAllocateIrpEx(
     device_object: *mut DEVICE_OBJECT,
     stack_size: i8,
-    charge_quota: u8,
+    _charge_quota: u8,
 ) -> *mut IRP {
     if !(1..i8::MAX).contains(&stack_size) {
         return core::ptr::null_mut();
@@ -2082,7 +2130,7 @@ pub(crate) unsafe extern "C" fn IoAllocateIrpEx(
         };
         needed = inc;
     }
-    IoAllocateIrp(needed, charge_quota)
+    alloc(needed)
 }
 
 /// Context for a completion routine installed by [`IoSetCompletionRoutineEx`].
@@ -2271,9 +2319,14 @@ pub(crate) unsafe extern "C" fn IoSetCompletionRoutineEx(
 ///
 /// # Safety
 /// `irp` must be a live IRP that the caller owns and has not completed.
-pub(crate) unsafe extern "C" fn IofCompleteRequest(irp: *mut IRP, priority_boost: i8) {
-    // SAFETY: per the contract; each check below turns a broken contract
-    // into a named bugcheck instead of memory corruption.
+/// Complete `irp`, unwinding completion routines above the current stack
+/// location and finishing/freeing the IRP.
+///
+/// # Safety
+/// `irp` must be a live IRP that the caller owns and has not completed.
+pub(crate) unsafe fn complete(irp: *mut IRP, priority_boost: i8) {
+    // SAFETY: caller guarantees `irp` is a live uncompleted IRP; each check
+    // below turns a broken contract into a named bugcheck instead of corruption.
     unsafe {
         if irp.is_null() || (*irp).Type != IO_TYPE_IRP {
             debug::bugcheck(format_args!("IoCompleteRequest: {irp:p} is not an IRP"));
@@ -2341,6 +2394,18 @@ pub(crate) unsafe extern "C" fn IofCompleteRequest(irp: *mut IRP, priority_boost
         }
         finish(CompletingIrp::from_raw(irp), priority_boost);
     }
+}
+
+/// `IofCompleteRequest` (`IoCompleteRequest`): the driver is done with
+/// the IRP. Runs completion routines of the drivers above it, then
+/// finishes the request and frees the IRP.
+///
+/// # Safety
+/// `irp` must be a live IRP that the caller owns and has not completed.
+#[deprecated(note = "NT export shim; interior code must call `io::irp::complete`")]
+pub(crate) unsafe extern "C" fn IofCompleteRequest(irp: *mut IRP, priority_boost: i8) {
+    // SAFETY: per the contract.
+    unsafe { complete(irp, priority_boost) };
 }
 
 /// Special kernel APC routine (`IopCompleteRequest`): finishes `irp` in the
@@ -2942,7 +3007,7 @@ fn complete_associated(irp: CompletingIrp) -> Result<(), CompletingIrp> {
     unsafe {
         irp.free();
         if irp_count(master).fetch_sub(1, Ordering::AcqRel) == 1 {
-            IofCompleteRequest(master, 0);
+            complete(master, 0);
         }
     }
     Ok(())
@@ -2959,6 +3024,30 @@ unsafe fn irp_count<'a>(master: *mut IRP) -> &'a core::sync::atomic::AtomicI32 {
     unsafe { core::sync::atomic::AtomicI32::from_ptr((&raw mut (*master).SystemBuffer).cast()) }
 }
 
+fn make_associated_irp(master: &DrvIrp<'_>, stack_size: i8) -> *mut IRP {
+    if stack_size <= 0 {
+        return core::ptr::null_mut();
+    }
+    let irp = alloc(stack_size);
+    if irp.is_null() {
+        return irp;
+    }
+    let master_raw = master.as_ptr();
+    // SAFETY: `irp` is a fresh IRP and `master` is a live `DrvIrp`.
+    unsafe {
+        let view = DrvIrp::from_driver(irp);
+        view.set_flags(IRP_ASSOCIATED_IRP);
+        view.set_system_buffer(master_raw.cast());
+        (*irp).Thread = (*master_raw).Thread;
+        (*irp).ApcEnvironment = (*master_raw).ApcEnvironment;
+        (*irp).RequestorMode = (*master_raw).RequestorMode;
+        if let (Some(mp), Some(ap)) = (private(master_raw), private(irp)) {
+            (*ap).flags |= (*mp).flags & (REQUESTOR_MODE_SET | REQUESTOR_IS_USER);
+        }
+    }
+    irp
+}
+
 /// [`IoMakeAssociatedIrp`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-iomakeassociatedirp):
 /// a request of `stack_size` locations associated with `master`, for
 /// the same thread. The caller sets the master's `IrpCount`; the master
@@ -2967,26 +3056,9 @@ unsafe fn irp_count<'a>(master: *mut IRP) -> &'a core::sync::atomic::AtomicI32 {
 /// # Safety
 /// `master` is a live IRP.
 pub(crate) unsafe extern "C" fn IoMakeAssociatedIrp(master: *mut IRP, stack_size: i8) -> *mut IRP {
-    if stack_size <= 0 {
-        return core::ptr::null_mut();
-    }
-    let irp = alloc(stack_size);
-    if irp.is_null() {
-        return irp;
-    }
-    // SAFETY: a fresh IRP, and the caller's live master.
-    unsafe {
-        let view = DrvIrp::from_driver(irp);
-        view.set_flags(IRP_ASSOCIATED_IRP);
-        view.set_system_buffer(master.cast());
-        (*irp).Thread = (*master).Thread;
-        (*irp).ApcEnvironment = (*master).ApcEnvironment;
-        (*irp).RequestorMode = (*master).RequestorMode;
-        if let (Some(mp), Some(ap)) = (private(master), private(irp)) {
-            (*ap).flags |= (*mp).flags & (REQUESTOR_MODE_SET | REQUESTOR_IS_USER);
-        }
-    }
-    irp
+    // SAFETY: per the contract.
+    let master_view = unsafe { DrvIrp::from_driver(master) };
+    make_associated_irp(&master_view, stack_size)
 }
 
 /// `IoMakeAssociatedIrpEx`: allocate an associated IRP like
@@ -3009,7 +3081,8 @@ pub(crate) unsafe extern "C" fn IoMakeAssociatedIrpEx(
         needed = needed.saturating_add(1);
     }
     // SAFETY: per the contract.
-    unsafe { IoMakeAssociatedIrp(master, needed) }
+    let master_view = unsafe { DrvIrp::from_driver(master) };
+    make_associated_irp(&master_view, needed)
 }
 
 /// Free an IRP (`IoFreeIrp`).
@@ -3094,50 +3167,8 @@ pub(crate) unsafe extern "C" fn IoFreeIrp(irp: *mut IRP) {
 /// # Safety
 /// `irp` is writable for `packet_size` bytes, which no request uses.
 pub(crate) unsafe extern "C" fn IoInitializeIrp(irp: *mut IRP, packet_size: u16, stack_size: i8) {
-    let (_, needed) = irp_size(stack_size);
-    if !(1..i8::MAX).contains(&stack_size) || usize::from(packet_size) < needed {
-        debug::bugcheck(format_args!(
-            "IoInitializeIrp: {packet_size:#x} bytes do not hold an IRP with {stack_size} \
-             stack locations"
-        ));
-    }
-    // SAFETY: per the contract. An IRP NK allocated has NK's block
-    // behind it (even when re-initialized with a smaller `packet_size`),
-    // which is cleared with the request it described.
-    unsafe {
-        let own_expected = match pool::info(irp.cast()) {
-            Some((block, TAG_IRP))
-                if block >= size_of::<IRP>() + size_of::<Private>()
-                    && usize::from(packet_size) <= block - size_of::<Private>() =>
-            {
-                Some(block - size_of::<Private>())
-            }
-            _ => None,
-        };
-        if own_expected.is_some() {
-            untrack_irp(irp);
-        }
-        init(irp, packet_size, stack_size);
-        if let Some(expected) = own_expected {
-            let priv_block = irp.cast::<u8>().add(expected).cast::<Private>();
-            // Zero every `Private` field EXCEPT `live_refs` so a concurrent
-            // `CancelBatch` releasing its pin cannot race with a non-atomic
-            // zero-then-restore of `live_refs`.
-            priv_block
-                .cast::<u8>()
-                .write_bytes(0, core::mem::offset_of!(Private, live_refs));
-            (*priv_block).priority_boost = 0;
-            (*priv_block).clear_targets();
-            (*priv_block).irp_self = irp;
-            let fl = &raw mut (*priv_block).file_link;
-            (*fl).Flink = fl;
-            (*fl).Blink = fl;
-            (*priv_block)
-                .live_refs
-                .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
-                .ok();
-        }
-    }
+    // SAFETY: per the contract.
+    unsafe { init(irp, packet_size, stack_size, true) };
 }
 
 /// [`IoReuseIrp`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-ioreuseirp):
@@ -3163,7 +3194,7 @@ pub(crate) unsafe extern "C" fn IoReuseIrp(irp: *mut IRP, status: NTSTATUS) {
     release_all_completion_ex(&view);
     let extension = super::irpext::before_reuse(&view);
     // SAFETY: per the contract; `irp` is owned by caller for reuse.
-    unsafe { IoInitializeIrp(irp, (*irp).Size, view.stack_count()) };
+    unsafe { init(irp, (*irp).Size, view.stack_count(), true) };
     view.set_allocation_flags(kept);
     super::irpext::after_reuse(&view, extension);
     view.set_status(status);
@@ -3204,6 +3235,31 @@ pub(crate) unsafe extern "C" fn IoCleanupIrp(irp: *mut IRP) {
 /// extension block.
 const REUSE_KEEPS: u8 = 0x6D;
 
+/// Return the requesting process of `view` (without taking a reference).
+pub(crate) fn requestor_process(view: &DrvIrp<'_>) -> *mut crate::process::process::Process {
+    use nk_ntabi::thread as thread_layout;
+    let irp = view.as_ptr();
+    // SAFETY: `view` guarantees `irp` is a live IRP; its `Thread` (when non-null) is live.
+    unsafe {
+        if (*irp).Flags & IRP_ISSUING_PROCESS_IN_OVERLAY != 0 {
+            return ((*irp).Overlay[0] as usize & !7) as *mut crate::process::process::Process;
+        }
+        let thread = (*irp).Thread.cast::<u8>();
+        if thread.is_null() {
+            return core::ptr::null_mut();
+        }
+        let process = match (*irp).ApcEnvironment {
+            ORIGINAL_APC_ENVIRONMENT => thread_layout::PROCESS,
+            ATTACHED_APC_ENVIRONMENT => thread_layout::APC_STATE_PROCESS,
+            _ => return core::ptr::null_mut(),
+        };
+        thread
+            .add(process)
+            .cast::<*mut crate::process::process::Process>()
+            .read()
+    }
+}
+
 /// [`IoGetRequestorProcess`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-iogetrequestorprocess):
 /// the process of the thread that made the request, or null for a
 /// request no thread made (`Tail.Overlay.Thread` null: an IRP a driver
@@ -3223,29 +3279,13 @@ const REUSE_KEEPS: u8 = 0x6D;
 ///
 /// # Safety
 /// `irp` is a live IRP, and its thread, if it names one, a live thread.
+#[deprecated(note = "NT export shim; interior code must call `io::irp::requestor_process`")]
 pub(crate) unsafe extern "C" fn IoGetRequestorProcess(
     irp: *mut IRP,
 ) -> *mut crate::process::process::Process {
-    use nk_ntabi::thread as thread_layout;
-    // SAFETY: per the contract; both are read field by field.
-    unsafe {
-        if (*irp).Flags & IRP_ISSUING_PROCESS_IN_OVERLAY != 0 {
-            return ((*irp).Overlay[0] as usize & !7) as *mut crate::process::process::Process;
-        }
-        let thread = (*irp).Thread.cast::<u8>();
-        if thread.is_null() {
-            return core::ptr::null_mut();
-        }
-        let process = match (*irp).ApcEnvironment {
-            ORIGINAL_APC_ENVIRONMENT => thread_layout::PROCESS,
-            ATTACHED_APC_ENVIRONMENT => thread_layout::APC_STATE_PROCESS,
-            _ => return core::ptr::null_mut(),
-        };
-        thread
-            .add(process)
-            .cast::<*mut crate::process::process::Process>()
-            .read()
-    }
+    // SAFETY: per the contract.
+    let view = unsafe { DrvIrp::from_driver(irp) };
+    requestor_process(&view)
 }
 
 /// [`IofCallDriver`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iofcalldriver):
@@ -3457,15 +3497,15 @@ pub(crate) unsafe fn clear_cancel_routine(irp: *mut IRP) -> bool {
 
 /// [`IoCancelIrp`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iocancelirp):
 /// mark the IRP cancelled and, if its driver left a cancel routine,
-/// call it, with the cancel lock held, for the routine to release.
-/// Returns whether a routine was called.
+/// Cancel `irp`, invoking its cancel routine (with the cancel lock held) if one
+/// is installed. Returns `true` if a cancel routine was called.
 ///
 /// # Safety
 /// `irp` is a live IRP that will not be freed during the call.
-pub(crate) unsafe extern "C" fn IoCancelIrp(irp: *mut IRP) -> u8 {
+pub(crate) unsafe fn cancel_irp(irp: *mut IRP) -> bool {
     let call_target = {
         let lock = CancelLock::acquire();
-        // SAFETY: per the contract.
+        // SAFETY: caller guarantees `irp` is live for the duration of the call.
         unsafe {
             // The flag, then the routine; whoever makes a request
             // cancellable installs the routine, then reads the flag. Both
@@ -3480,7 +3520,7 @@ pub(crate) unsafe extern "C" fn IoCancelIrp(irp: *mut IRP) -> u8 {
                 .swap(core::ptr::null_mut(), Ordering::SeqCst);
             if routine.is_null() {
                 drop(lock);
-                return 0;
+                return false;
             }
             if (*irp).CurrentLocation > (*irp).StackCount + 1 {
                 debug::bugcheck(format_args!(
@@ -3500,7 +3540,7 @@ pub(crate) unsafe extern "C" fn IoCancelIrp(irp: *mut IRP) -> u8 {
             (routine.addr(), device.addr())
         }
     };
-    // SAFETY: per the contract; `CancelLock` was transferred via `CancelIrql` above.
+    // SAFETY: `CancelLock` was transferred via `CancelIrql` above.
     unsafe {
         seh::call(
             call_target.0,
@@ -3508,5 +3548,18 @@ pub(crate) unsafe extern "C" fn IoCancelIrp(irp: *mut IRP) -> u8 {
             &Guard::Nothing,
         );
     }
-    1
+    true
+}
+
+/// [`IoCancelIrp`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iocancelirp):
+/// mark `irp` cancelled and, if it has a cancel routine, take it out and
+/// call it, with the cancel lock held, for the routine to release.
+/// Returns whether a routine was called.
+///
+/// # Safety
+/// `irp` is a live IRP that will not be freed during the call.
+#[deprecated(note = "NT export shim; interior code must call `io::irp::cancel_irp`")]
+pub(crate) unsafe extern "C" fn IoCancelIrp(irp: *mut IRP) -> u8 {
+    // SAFETY: per the contract.
+    u8::from(unsafe { cancel_irp(irp) })
 }

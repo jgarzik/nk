@@ -582,7 +582,7 @@ impl<T> PushLock<T> {
         self.enter_region();
         self.enter_rank();
         // SAFETY: `self.lock` is a live `EX_PUSH_LOCK` and IRQL <= APC_LEVEL.
-        unsafe { acquire(self.lock_ptr(), Access::Exclusive) };
+        acquire(unsafe { &*self.lock_ptr() }, Access::Exclusive);
         crate::kcore::thread::guard_enter();
         WriteGuard {
             lock: self,
@@ -599,7 +599,7 @@ impl<T> PushLock<T> {
         self.enter_region();
         self.enter_rank();
         // SAFETY: `self.lock` is a live `EX_PUSH_LOCK` and IRQL <= APC_LEVEL.
-        unsafe { acquire(self.lock_ptr(), Access::Shared) };
+        acquire(unsafe { &*self.lock_ptr() }, Access::Shared);
         crate::kcore::thread::guard_enter();
         ReadGuard {
             lock: self,
@@ -658,7 +658,7 @@ impl<T> Drop for ReadGuard<'_, T> {
     fn drop(&mut self) {
         crate::kcore::thread::guard_leave();
         // SAFETY: matching shared acquire in `PushLock::read`.
-        unsafe { release(self.lock.lock_ptr(), pushlock::release_shared) };
+        release(unsafe { &*self.lock.lock_ptr() }, pushlock::release_shared);
         self.lock.leave_rank();
         self.lock.leave_region();
     }
@@ -682,7 +682,10 @@ impl<T> Drop for WriteGuard<'_, T> {
     fn drop(&mut self) {
         crate::kcore::thread::guard_leave();
         // SAFETY: matching exclusive acquire in `PushLock::lock`.
-        unsafe { release(self.lock.lock_ptr(), pushlock::release_exclusive) };
+        release(
+            unsafe { &*self.lock.lock_ptr() },
+            pushlock::release_exclusive,
+        );
         self.lock.leave_rank();
         self.lock.leave_region();
     }
@@ -815,16 +818,13 @@ fn enter(word: &AtomicU64, step: fn(u64) -> (u64, Acquire)) -> bool {
 
 /// Take the lock, sleeping until it can be had.
 ///
-/// # Safety
-/// `lock` points to a live push lock, which stays live until this
-/// returns.
-unsafe fn acquire(lock: *mut EX_PUSH_LOCK, access: Access) {
+/// Take `word` for the requested access mode, sleeping until granted.
+fn acquire(word: &EX_PUSH_LOCK, access: Access) {
+    let lock = core::ptr::from_ref(word).cast_mut();
     let step = match access {
         Access::Exclusive => pushlock::acquire_exclusive,
         Access::Shared => pushlock::acquire_shared,
     };
-    // SAFETY: per the contract.
-    let word = unsafe { &*lock };
     while !enter(word, step) {
         let mut storage = MaybeUninit::<Waiter>::uninit();
         let me = storage.as_mut_ptr();
@@ -851,12 +851,8 @@ unsafe fn acquire(lock: *mut EX_PUSH_LOCK, access: Access) {
 }
 
 /// Give up a hold, and wake waiters if that falls to this releaser.
-///
-/// # Safety
-/// `lock` points to a live push lock.
-unsafe fn release(lock: *mut EX_PUSH_LOCK, step: fn(u64) -> Result<(u64, Release), NotHeld>) {
-    // SAFETY: per the contract.
-    let word = unsafe { &*lock };
+fn release(word: &EX_PUSH_LOCK, step: fn(u64) -> Result<(u64, Release), NotHeld>) {
+    let lock = core::ptr::from_ref(word).cast_mut();
     let mut old = word.load(Ordering::Relaxed);
     let then = loop {
         let Ok((new, then)) = step(old) else {
@@ -892,6 +888,16 @@ unsafe fn release(lock: *mut EX_PUSH_LOCK, step: fn(u64) -> Result<(u64, Release
     }
 }
 
+/// Acquire `lock` exclusively, sleeping until every other holder releases it.
+pub(crate) fn acquire_exclusive(lock: &EX_PUSH_LOCK) {
+    acquire(lock, Access::Exclusive);
+}
+
+/// Release the current thread's hold on `lock`, whether exclusive or shared.
+pub(crate) fn release_any(lock: &EX_PUSH_LOCK) {
+    release(lock, pushlock::release);
+}
+
 /// `ExAcquirePushLockExclusiveEx`: take the lock for the caller alone,
 /// waiting for every holder to let go. The caller is in a critical
 /// region, at or below `APC_LEVEL`.
@@ -899,9 +905,12 @@ unsafe fn release(lock: *mut EX_PUSH_LOCK, step: fn(u64) -> Result<(u64, Release
 /// # Safety
 /// `lock` points to a push lock, zero when it was new, that stays valid
 /// until this returns.
+#[deprecated(
+    note = "NT export shim; interior code must call `executive::pushlock::acquire_exclusive`"
+)]
 pub(crate) unsafe extern "C" fn ExAcquirePushLockExclusiveEx(lock: *mut EX_PUSH_LOCK, _flags: u32) {
     // SAFETY: per the contract.
-    unsafe { acquire(lock, Access::Exclusive) }
+    acquire(unsafe { &*lock }, Access::Exclusive);
 }
 
 /// `ExAcquirePushLockSharedEx`: take the lock together with any other
@@ -911,7 +920,7 @@ pub(crate) unsafe extern "C" fn ExAcquirePushLockExclusiveEx(lock: *mut EX_PUSH_
 /// As `ExAcquirePushLockExclusiveEx`.
 pub(crate) unsafe extern "C" fn ExAcquirePushLockSharedEx(lock: *mut EX_PUSH_LOCK, _flags: u32) {
     // SAFETY: per the contract.
-    unsafe { acquire(lock, Access::Shared) }
+    acquire(unsafe { &*lock }, Access::Shared);
 }
 
 /// `ExTryAcquirePushLockExclusiveEx`: take the lock for the caller
@@ -970,7 +979,7 @@ pub(crate) unsafe extern "C" fn ExTryConvertPushLockSharedToExclusiveEx(
 /// `lock` points to a live push lock the caller holds exclusively.
 pub(crate) unsafe extern "C" fn ExReleasePushLockExclusiveEx(lock: *mut EX_PUSH_LOCK, _flags: u32) {
     // SAFETY: per the contract.
-    unsafe { release(lock, pushlock::release_exclusive) }
+    release(unsafe { &*lock }, pushlock::release_exclusive);
 }
 
 /// `ExReleasePushLockSharedEx`.
@@ -979,7 +988,7 @@ pub(crate) unsafe extern "C" fn ExReleasePushLockExclusiveEx(lock: *mut EX_PUSH_
 /// `lock` points to a live push lock the caller holds shared.
 pub(crate) unsafe extern "C" fn ExReleasePushLockSharedEx(lock: *mut EX_PUSH_LOCK, _flags: u32) {
     // SAFETY: per the contract.
-    unsafe { release(lock, pushlock::release_shared) }
+    release(unsafe { &*lock }, pushlock::release_shared);
 }
 
 /// `ExInitializePushLock`: initialize a push lock to the unlocked state (`0`).
@@ -1000,7 +1009,7 @@ pub(crate) unsafe extern "C" fn ExInitializePushLock(lock: *mut EX_PUSH_LOCK) {
 /// `lock` points to a live push lock.
 pub(crate) unsafe extern "C" fn ExfAcquirePushLockExclusive(lock: *mut EX_PUSH_LOCK) {
     // SAFETY: per the contract.
-    unsafe { acquire(lock, Access::Exclusive) }
+    acquire(unsafe { &*lock }, Access::Exclusive);
 }
 
 /// `ExfReleasePushLockExclusive`: fastcall/register entry for exclusive push-lock
@@ -1010,7 +1019,7 @@ pub(crate) unsafe extern "C" fn ExfAcquirePushLockExclusive(lock: *mut EX_PUSH_L
 /// `lock` points to a live push lock the caller holds exclusively.
 pub(crate) unsafe extern "C" fn ExfReleasePushLockExclusive(lock: *mut EX_PUSH_LOCK) {
     // SAFETY: per the contract.
-    unsafe { release(lock, pushlock::release_exclusive) }
+    release(unsafe { &*lock }, pushlock::release_exclusive);
 }
 
 /// `ExfReleasePushLockShared`: fastcall/register entry for shared push-lock
@@ -1020,7 +1029,7 @@ pub(crate) unsafe extern "C" fn ExfReleasePushLockExclusive(lock: *mut EX_PUSH_L
 /// `lock` points to a live push lock the caller holds shared.
 pub(crate) unsafe extern "C" fn ExfReleasePushLockShared(lock: *mut EX_PUSH_LOCK) {
     // SAFETY: per the contract.
-    unsafe { release(lock, pushlock::release_shared) }
+    release(unsafe { &*lock }, pushlock::release_shared)
 }
 
 /// `ExfAcquirePushLockShared`: fastcall/register entry for shared push-lock
@@ -1030,7 +1039,7 @@ pub(crate) unsafe extern "C" fn ExfReleasePushLockShared(lock: *mut EX_PUSH_LOCK
 /// `lock` points to a live push lock.
 pub(crate) unsafe extern "C" fn ExfAcquirePushLockShared(lock: *mut EX_PUSH_LOCK) {
     // SAFETY: per the contract.
-    unsafe { acquire(lock, Access::Shared) }
+    acquire(unsafe { &*lock }, Access::Shared)
 }
 
 /// `ExfReleasePushLock`: release a push lock held either exclusively or shared.
@@ -1039,7 +1048,7 @@ pub(crate) unsafe extern "C" fn ExfAcquirePushLockShared(lock: *mut EX_PUSH_LOCK
 /// `lock` points to a live push lock held by the caller.
 pub(crate) unsafe extern "C" fn ExfReleasePushLock(lock: *mut EX_PUSH_LOCK) {
     // SAFETY: per the contract.
-    unsafe { release(lock, pushlock::release) }
+    release(unsafe { &*lock }, pushlock::release)
 }
 
 /// `ExReleasePushLockEx`: give up the caller's hold, whichever kind the
@@ -1047,9 +1056,10 @@ pub(crate) unsafe extern "C" fn ExfReleasePushLock(lock: *mut EX_PUSH_LOCK) {
 ///
 /// # Safety
 /// `lock` points to a live push lock the caller holds.
+#[deprecated(note = "NT export shim; interior code must call `executive::pushlock::release_any`")]
 pub(crate) unsafe extern "C" fn ExReleasePushLockEx(lock: *mut EX_PUSH_LOCK, _flags: u32) {
     // SAFETY: per the contract.
-    unsafe { release(lock, pushlock::release) }
+    release(unsafe { &*lock }, pushlock::release);
 }
 
 // ---- cache-aware push locks ---------------------------------------------
@@ -1119,7 +1129,7 @@ pub(crate) unsafe extern "C" fn ExAcquireCacheAwarePushLockExclusive(lock: *mut 
     unsafe {
         for i in 0..CACHE_AWARE_SLOTS {
             let slot = (&raw const (*ca).locks[i]).read();
-            acquire(slot, Access::Exclusive);
+            acquire(&*slot, Access::Exclusive);
         }
     }
 }
@@ -1135,7 +1145,7 @@ pub(crate) unsafe extern "C" fn ExReleaseCacheAwarePushLockExclusive(lock: *mut 
     unsafe {
         for i in 0..CACHE_AWARE_SLOTS {
             let slot = (&raw const (*ca).locks[i]).read();
-            release(slot, pushlock::release_exclusive);
+            release(&*slot, pushlock::release_exclusive);
         }
     }
 }
@@ -1155,7 +1165,7 @@ pub(crate) unsafe extern "C" fn ExAcquireCacheAwarePushLockSharedEx(
     // SAFETY: per the contract.
     unsafe {
         let slot = (&raw const (*ca).locks[idx]).read();
-        acquire(slot, Access::Shared);
+        acquire(&*slot, Access::Shared);
         slot
     }
 }
@@ -1171,7 +1181,7 @@ pub(crate) unsafe extern "C" fn ExReleaseCacheAwarePushLockSharedEx(
     _flags: u32,
 ) {
     // SAFETY: per the contract.
-    unsafe { release(slot, pushlock::release_shared) };
+    release(unsafe { &*slot }, pushlock::release_shared);
 }
 
 /// `ExInitializeAutoExpandPushLock`: initialise a 16-byte
@@ -1214,7 +1224,7 @@ pub(crate) unsafe extern "C" fn ExAcquireAutoExpandPushLockExclusive(
     _flags: u32,
 ) {
     // SAFETY: the first field of `EX_AUTO_EXPAND_PUSH_LOCK` is an `EX_PUSH_LOCK`.
-    unsafe { acquire(lock.cast::<EX_PUSH_LOCK>(), Access::Exclusive) };
+    acquire(unsafe { &*lock.cast::<EX_PUSH_LOCK>() }, Access::Exclusive);
 }
 
 /// `ExReleaseAutoExpandPushLockExclusive`: release `lock` from exclusive ownership.
@@ -1226,7 +1236,10 @@ pub(crate) unsafe extern "C" fn ExReleaseAutoExpandPushLockExclusive(
     _flags: u32,
 ) {
     // SAFETY: the first field of `EX_AUTO_EXPAND_PUSH_LOCK` is an `EX_PUSH_LOCK`.
-    unsafe { release(lock.cast::<EX_PUSH_LOCK>(), pushlock::release_exclusive) };
+    release(
+        unsafe { &*lock.cast::<EX_PUSH_LOCK>() },
+        pushlock::release_exclusive,
+    );
 }
 
 /// `ExAcquireAutoExpandPushLockShared`: acquire `lock` shared and return an
@@ -1239,7 +1252,7 @@ pub(crate) unsafe extern "C" fn ExAcquireAutoExpandPushLockShared(
     _flags: u32,
 ) -> usize {
     // SAFETY: the first field of `EX_AUTO_EXPAND_PUSH_LOCK` is an `EX_PUSH_LOCK`.
-    unsafe { acquire(lock.cast::<EX_PUSH_LOCK>(), Access::Shared) };
+    acquire(unsafe { &*lock.cast::<EX_PUSH_LOCK>() }, Access::Shared);
     (lock as usize) | 1
 }
 
@@ -1251,7 +1264,7 @@ pub(crate) unsafe extern "C" fn ExAcquireAutoExpandPushLockShared(
 pub(crate) unsafe extern "C" fn ExReleaseAutoExpandPushLockShared(token: usize, _flags: u32) {
     let lock = (token & !3) as *mut EX_PUSH_LOCK;
     // SAFETY: stripping the two low tag bits recovers the `EX_PUSH_LOCK` pointer.
-    unsafe { release(lock, pushlock::release_shared) };
+    release(unsafe { &*lock }, pushlock::release_shared);
 }
 
 /// Waiter entry for `ExBlockOnAddressPushLock` / `ExUnblockOnAddressPushLockEx`.
@@ -1514,6 +1527,7 @@ pub(crate) unsafe extern "C" fn ExUnblockOnAddressPushLockEx(lock: *mut EX_PUSH_
 // ---- tests --------------------------------------------------------------
 
 #[cfg(feature = "selftest")]
+#[allow(deprecated)]
 mod embedded_tests {
     use super::*;
 

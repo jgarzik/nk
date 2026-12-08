@@ -34,20 +34,6 @@ pub(crate) unsafe extern "C" fn IoDeleteSymbolicLink(link_name: *const UNICODE_S
     object::remove_link(&unsafe { rtl::copy_unicode(link_name) })
 }
 
-/// [`IoCreateUnprotectedSymbolicLink`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iocreateunprotectedsymboliclink):
-/// create a symbolic link from `link_name` to `device_name` without an
-/// administrator-only DACL.
-///
-/// # Safety
-/// Both arguments must point to valid counted strings.
-pub(crate) unsafe extern "C" fn IoCreateUnprotectedSymbolicLink(
-    link_name: *const UNICODE_STRING,
-    device_name: *const UNICODE_STRING,
-) -> NTSTATUS {
-    // SAFETY: per caller contract.
-    unsafe { IoCreateSymbolicLink(link_name, device_name) }
-}
-
 /// `IoGetSymlinkSupportInformation`: return the 4-byte symbolic-link evaluation
 /// policy bitmask (`rdbss.sys`, `L2L | L2R | R2R | R2L = 0x0F`).
 ///

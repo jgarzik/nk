@@ -11,7 +11,7 @@
 
 #![allow(non_snake_case)]
 
-use crate::kcore::mutex::{ExAcquireFastMutex, ExReleaseFastMutex, ExTryToAcquireFastMutex};
+use crate::kcore::mutex::{FastMutexMode, acquire_fast_mutex, release_fast_mutex};
 use crate::kcore::thread;
 use crate::kcore::thread::Thread;
 use crate::kcore::wait;
@@ -54,13 +54,9 @@ unsafe fn inc_optional(counter: *mut i32) {
 }
 
 /// Return the owning FCB header's `FastMutex` pointer (or null).
-///
-/// # Safety
-/// `eof` is a valid initialized `FsRtlEofLock`.
 #[inline]
-unsafe fn header_mutex(eof: *const FsRtlEofLock) -> *mut FAST_MUTEX {
-    // SAFETY: `eof` was initialized by `FsRtlInitializeEofLock` with a live FCB header.
-    let hdr = unsafe { (*eof).header };
+fn header_mutex(eof: &FsRtlEofLock) -> *mut FAST_MUTEX {
+    let hdr = eof.header;
     if hdr.is_null() {
         core::ptr::null_mut()
     } else {
@@ -111,10 +107,10 @@ pub(crate) unsafe extern "C" fn FsRtlAcquireHeaderMutex(eof: *mut FsRtlEofLock, 
         return;
     }
     // SAFETY: per caller contract.
-    let fm = unsafe { header_mutex(eof) };
+    let fm = header_mutex(unsafe { &*eof });
     if !fm.is_null() {
         // SAFETY: valid `FAST_MUTEX`.
-        unsafe { ExAcquireFastMutex(fm) };
+        unsafe { acquire_fast_mutex(fm, FastMutexMode::RaiseIrql) };
         // SAFETY: optional counter.
         unsafe { inc_optional(counter) };
     }
@@ -133,12 +129,12 @@ pub(crate) unsafe extern "C" fn FsRtlTryToAcquireHeaderMutex(
         return 0;
     }
     // SAFETY: per caller contract.
-    let fm = unsafe { header_mutex(eof) };
+    let fm = header_mutex(unsafe { &*eof });
     if fm.is_null() {
         return 0;
     }
     // SAFETY: valid `FAST_MUTEX`.
-    let got = unsafe { ExTryToAcquireFastMutex(fm) };
+    let got = u8::from(unsafe { acquire_fast_mutex(fm, FastMutexMode::TryRaiseIrql) });
     if got != 0 {
         // SAFETY: optional counter.
         unsafe { inc_optional(counter) };
@@ -158,10 +154,10 @@ pub(crate) unsafe extern "C" fn FsRtlReleaseHeaderMutex(eof: *mut FsRtlEofLock, 
     // SAFETY: optional counter.
     unsafe { inc_optional(counter) };
     // SAFETY: per caller contract.
-    let fm = unsafe { header_mutex(eof) };
+    let fm = header_mutex(unsafe { &*eof });
     if !fm.is_null() {
         // SAFETY: current thread holds `fm`.
-        unsafe { ExReleaseFastMutex(fm) };
+        unsafe { release_fast_mutex(fm, true) };
     }
 }
 
@@ -235,7 +231,7 @@ pub(crate) unsafe extern "C" fn FsRtlAcquireEofLock(eof: *mut FsRtlEofLock, coun
         return;
     }
     // SAFETY: `eof` is an initialized `FsRtlEofLock`.
-    let fm = unsafe { header_mutex(eof) };
+    let fm = header_mutex(unsafe { &*eof });
     if fm.is_null() {
         return;
     }
@@ -264,7 +260,7 @@ pub(crate) unsafe extern "C" fn FsRtlReleaseEofLock(eof: *mut FsRtlEofLock, coun
         return;
     }
     // SAFETY: per caller contract.
-    let fm = unsafe { header_mutex(eof) };
+    let fm = header_mutex(unsafe { &*eof });
     if fm.is_null() {
         return;
     }
@@ -372,15 +368,15 @@ pub(crate) unsafe extern "C" fn FsRtlGetIoAtEof(
         return STATUS_SUCCESS;
     }
     // SAFETY: `eof` is an initialized `FsRtlEofLock`.
-    let fm = unsafe { header_mutex(eof) };
+    let fm = header_mutex(unsafe { &*eof });
     if !fm.is_null() {
         let wait_cb = |event: *mut KEVENT| {
             // SAFETY: caller holds `fm` upon entering `FsRtlGetIoAtEof`.
-            unsafe { ExReleaseFastMutex(fm) };
+            unsafe { release_fast_mutex(fm, true) };
             // SAFETY: `event` is the initialized stack `KEVENT` from `acquire_eof_under_mutex`.
             unsafe { wait::wait(Some(event.cast()), None) };
             // SAFETY: `fm` is the live `FAST_MUTEX` of `eof->header` at `<= APC_LEVEL`.
-            unsafe { ExAcquireFastMutex(fm) };
+            unsafe { acquire_fast_mutex(fm, FastMutexMode::RaiseIrql) };
         };
         // SAFETY: `eof` is initialized and caller holds `eof->header->FastMutex`.
         unsafe { acquire_eof_under_mutex(eof, wait_cb) };

@@ -162,8 +162,7 @@ pub(crate) unsafe extern "C" fn CcCopyWriteWontFlush(
     if (flags & FO_WRITE_THROUGH) != 0 {
         return 0;
     }
-    // SAFETY: non-blocking dirty-page threshold check.
-    unsafe { super::throttle::CcCanIWrite(file, length, 0, 0) }
+    u8::from(super::throttle::can_i_write(length, false, false))
 }
 
 /// Validated caller buffer for a cache copy operation: either a full

@@ -346,9 +346,8 @@ fn event_serialized_len(ev: &QueryEvent) -> usize {
 /// Called by `IoCancelIrp` with the global cancel spin lock held.
 unsafe extern "C" fn cancel_wait_irp(_dev: *mut DEVICE_OBJECT, req: *mut IRP) {
     // SAFETY: `IoCancelIrp` holds the cancel spin lock on entry.
-    unsafe {
-        irp::IoReleaseCancelSpinLock((*req).CancelIrql);
-    }
+    let irql = unsafe { (*req).CancelIrql };
+    irp::release_cancel_lock(irql);
     {
         let mut sessions = SESSIONS.lock();
         for s in sessions.iter_mut() {

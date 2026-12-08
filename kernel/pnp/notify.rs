@@ -490,16 +490,6 @@ pub(crate) unsafe extern "C" fn IoUnregisterPlugPlayNotificationEx(
     STATUS_SUCCESS
 }
 
-/// [`IoUnregisterPlugPlayNotification`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iounregisterplugplaynotification):
-/// as `IoUnregisterPlugPlayNotificationEx`.
-///
-/// # Safety
-/// As `IoUnregisterPlugPlayNotificationEx`.
-pub(crate) unsafe extern "C" fn IoUnregisterPlugPlayNotification(handle: *mut c_void) -> NTSTATUS {
-    // SAFETY: per the contract.
-    unsafe { IoUnregisterPlugPlayNotificationEx(handle) }
-}
-
 /// A custom event on its way to a worker: the work item, the device,
 /// the reporter's callback and its context, then the event's copy.
 #[repr(C)]
@@ -629,9 +619,46 @@ unsafe fn report(
 /// predefined removal events, or a structure too short for its header
 /// or its name, is `STATUS_INVALID_DEVICE_REQUEST`, as Windows answers.
 ///
+/// Deliver a custom target-device change notification either synchronously
+/// (in the caller's thread at `PASSIVE_LEVEL`) or asynchronously via a delayed
+/// work item.
+///
+/// # Safety
+/// `device` is a physical device object; `notification` is readable for its
+/// `Size`; `callback` is null (`0`) or a valid caller completion routine.
+pub(crate) unsafe fn report_target_change(
+    device: *mut nk_ntabi::io::DEVICE_OBJECT,
+    notification: *const TARGET_DEVICE_CUSTOM_NOTIFICATION,
+    synchronous: bool,
+    callback: usize,
+    context: usize,
+) -> NTSTATUS {
+    // SAFETY: caller guarantees `device` and `notification` are valid.
+    match unsafe { report(device, notification, callback, context) } {
+        Ok(block) => {
+            if synchronous {
+                // SAFETY: the block `report` made; `deliver` frees it.
+                unsafe { deliver(block.cast()) };
+                STATUS_SUCCESS
+            } else {
+                let item = block
+                    .wrapping_add(core::mem::offset_of!(Report, item))
+                    .cast::<nk_ntabi::ex::WORK_QUEUE_ITEM>();
+                // SAFETY: `block` holds an initialized `Report` whose work item stays alive until `deliver`.
+                unsafe {
+                    crate::executive::work::queue_raw(item, nk_ntabi::ex::DELAYED_WORK_QUEUE);
+                }
+                STATUS_PENDING
+            }
+        }
+        Err(status) => status,
+    }
+}
+
 /// # Safety
 /// `device` is a physical device object; `notification` is readable for
 /// its `Size`; `callback` is null or a routine of the caller's.
+#[deprecated(note = "NT export shim; interior code must call `pnp::notify::report_target_change`")]
 pub(crate) unsafe extern "C" fn IoReportTargetDeviceChangeAsynchronous(
     device: *mut nk_ntabi::io::DEVICE_OBJECT,
     notification: *const TARGET_DEVICE_CUSTOM_NOTIFICATION,
@@ -639,40 +666,7 @@ pub(crate) unsafe extern "C" fn IoReportTargetDeviceChangeAsynchronous(
     context: usize,
 ) -> NTSTATUS {
     // SAFETY: per the contract.
-    match unsafe { report(device, notification, callback, context) } {
-        Ok(block) => {
-            let item = block
-                .wrapping_add(core::mem::offset_of!(Report, item))
-                .cast::<nk_ntabi::ex::WORK_QUEUE_ITEM>();
-            // SAFETY: `block` holds an initialized `Report` whose work item stays alive until `deliver`.
-            unsafe {
-                crate::executive::work::queue_raw(item, nk_ntabi::ex::DELAYED_WORK_QUEUE);
-            }
-            STATUS_PENDING
-        }
-        Err(status) => status,
-    }
-}
-
-/// What Windows' `IoReportTargetDeviceChange` does for a custom event:
-/// tell the registrations for `device` before returning, in the
-/// caller's thread.
-///
-/// # Safety
-/// As [`IoReportTargetDeviceChangeAsynchronous`], at `PASSIVE_LEVEL`.
-pub(crate) unsafe fn report_target_change(
-    device: *mut nk_ntabi::io::DEVICE_OBJECT,
-    notification: *const TARGET_DEVICE_CUSTOM_NOTIFICATION,
-) -> NTSTATUS {
-    // SAFETY: per the contract.
-    match unsafe { report(device, notification, 0, 0) } {
-        Ok(block) => {
-            // SAFETY: the block `report` made; `deliver` frees it.
-            unsafe { deliver(block.cast()) };
-            STATUS_SUCCESS
-        }
-        Err(status) => status,
-    }
+    unsafe { report_target_change(device, notification, false, callback, context) }
 }
 
 /// [`IoReportTargetDeviceChange`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-ioreporttargetdevicechange):
@@ -685,7 +679,7 @@ pub(crate) unsafe extern "C" fn IoReportTargetDeviceChange(
     notification_structure: *const TARGET_DEVICE_CUSTOM_NOTIFICATION,
 ) -> NTSTATUS {
     // SAFETY: per caller contract.
-    unsafe { report_target_change(physical_device_object, notification_structure) }
+    unsafe { report_target_change(physical_device_object, notification_structure, true, 0, 0) }
 }
 
 /// RAII owner for a `Report` pool block and its referenced PDO across

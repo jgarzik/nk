@@ -12,24 +12,25 @@ use nk_ntabi::thread::{DEVICE_TO_VERIFY, IO_BOOST_COUNT};
 
 /// [`IoGetIoPriorityHint`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iogetiopriorityhint):
 /// the request's I/O priority, read out of the IRP's flags as the
-/// pinned kernel reads it (`nk_ntabi::io::io_priority_hint`). The
-/// requests NK builds carry the normal hint; an IRP with none is
-/// normal too. No thread of NK's has its I/O priority boosted, and
-/// the count Windows keeps of that in the thread is read all the
-/// same.
+/// Compute the I/O priority hint of `view`.
+fn io_priority_hint_of(view: &DrvIrp<'_>) -> u32 {
+    let thread = view.thread().cast::<u8>();
+    // SAFETY: `view` guarantees any non-null `Thread` is a live `ETHREAD`.
+    let boosted =
+        !thread.is_null() && unsafe { thread.add(IO_BOOST_COUNT).cast::<u32>().read() } != 0;
+    io_priority_hint(view.flags(), boosted)
+}
+
+/// [`IoGetIoPriorityHint`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iogetiopriorityhint):
+/// the I/O priority hint carried by `irp` or its owning thread.
 ///
 /// # Safety
 /// `irp` is a live IRP whose thread, if it names one, is a live
 /// thread.
 pub(crate) unsafe extern "C" fn IoGetIoPriorityHint(irp: *mut IRP) -> u32 {
-    // SAFETY: per the contract; the thread's field is read through its
-    // pointer.
-    unsafe {
-        let view = DrvIrp::from_driver(irp);
-        let thread = view.thread().cast::<u8>();
-        let boosted = !thread.is_null() && thread.add(IO_BOOST_COUNT).cast::<u32>().read() != 0;
-        io_priority_hint(view.flags(), boosted)
-    }
+    // SAFETY: per the contract.
+    let view = unsafe { DrvIrp::from_driver(irp) };
+    io_priority_hint_of(&view)
 }
 
 /// [`IoGetPagingIoPriority`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iogetpagingiopriority):
@@ -44,17 +45,82 @@ pub(crate) unsafe extern "C" fn IoGetPagingIoPriority(irp: *mut IRP) -> u32 {
     paging_io_priority(unsafe { DrvIrp::from_driver(irp) }.flags())
 }
 
+/// Compute `[base_prio, page, io]` priority info for `(view, file, thread)`.
+fn retrieve_priority_info(
+    view: Option<&DrvIrp<'_>>,
+    file: Option<&FILE_OBJECT>,
+    thread: Option<&crate::kcore::thread::Thread>,
+) -> [u32; 3] {
+    use nk_ntabi::thread::{
+        BASE_PRIORITY, CROSS_THREAD_FLAGS, PRIORITY, PROCESS, SCHEDULING_GROUP,
+        THREAD_IO_PRIORITY_SHIFT, THREAD_PAGE_PRIORITY_SHIFT,
+    };
+    /// `IRP_IO_PRIORITY_MASK` in an IRP's flags.
+    const IRP_PRIORITY: u32 = 0xE_0000;
+    const NORMAL: u32 = 2;
+    let thread_raw = thread.map_or(core::ptr::null::<u8>(), |t| {
+        core::ptr::from_ref(t).cast::<u8>()
+    });
+    // SAFETY: `thread_raw` (when non-null) points to a live `SafeBody` `Thread`
+    // whose owning `Process` is live for the duration of the call.
+    unsafe {
+        let background = || {
+            let process = thread_raw
+                .add(PROCESS)
+                .cast::<*const crate::process::process::Process>()
+                .read();
+            (&*process).is_background()
+        };
+        let flags = || thread_raw.add(CROSS_THREAD_FLAGS).cast::<u32>().read();
+        let io = if let Some(view) = view
+            && view.flags() & IRP_PRIORITY != 0
+        {
+            io_priority_hint_of(view)
+        } else if file.is_some_and(|f| !f.FileObjectExtension.is_null()) {
+            crate::debug::bugcheck(format_args!(
+                "IoRetrievePriorityInfo: NK does not implement a file object's own priority"
+            ));
+        } else if thread_raw.is_null() {
+            NORMAL
+        } else {
+            let mut io = if background() {
+                0
+            } else {
+                flags() >> THREAD_IO_PRIORITY_SHIFT & 7
+            };
+            if io < NORMAL
+                && thread_raw == crate::kcore::thread::current().cast()
+                && thread_raw.add(IO_BOOST_COUNT).cast::<u32>().read() != 0
+            {
+                io = NORMAL;
+            }
+            io
+        };
+        if thread_raw.is_null() {
+            return [u32::MAX, u32::MAX, NORMAL];
+        }
+        if thread_raw.add(PRIORITY).cast::<i8>().read() < 16
+            && !thread_raw
+                .add(SCHEDULING_GROUP)
+                .cast::<*const u8>()
+                .read()
+                .is_null()
+        {
+            crate::debug::bugcheck(format_args!(
+                "IoRetrievePriorityInfo: NK does not implement threads in scheduling groups"
+            ));
+        }
+        let base_prio = i32::from(thread_raw.add(BASE_PRIORITY).cast::<i8>().read()) as u32;
+        let mut page = flags() >> THREAD_PAGE_PRIORITY_SHIFT & 7;
+        if background() {
+            page = page.min(NORMAL);
+        }
+        [base_prio, page, io]
+    }
+}
+
 /// [`IoRetrievePriorityInfo`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ioretrievepriorityinfo):
-/// the priorities a file system should give a request, as the pinned
-/// kernel decides them: the I/O priority from the request's flags if it
-/// carries one, else from the thread (normal at least for a thread whose
-/// priority was boosted), the thread's base priority and its page
-/// priority; with no thread, normal I/O priority and the other two -1.
-/// A process in background mode caps both at low.
-///
-/// Partial: a file object's own priority (in its extension) and a
-/// thread in a scheduling group were not read, and NK makes neither;
-/// meeting one stops the system by name.
+/// the priorities a file system should give a request.
 ///
 /// # Safety
 /// `irp` and `file` are null or live; `thread` is null or a thread
@@ -65,74 +131,18 @@ pub(crate) unsafe extern "C" fn IoRetrievePriorityInfo(
     thread: *mut crate::kcore::thread::Thread,
     info: *mut u32,
 ) -> NTSTATUS {
-    use nk_ntabi::thread::{
-        BASE_PRIORITY, CROSS_THREAD_FLAGS, PRIORITY, PROCESS, SCHEDULING_GROUP,
-        THREAD_IO_PRIORITY_SHIFT, THREAD_PAGE_PRIORITY_SHIFT,
-    };
-    /// `IRP_IO_PRIORITY_MASK` in an IRP's flags.
-    const IRP_PRIORITY: u32 = 0xE_0000;
-    const NORMAL: u32 = 2;
-    // SAFETY: per the contract; the thread and its process are read
-    // field by field, the info written field by field.
+    // SAFETY: per the contract.
+    let view = unsafe { DrvIrp::try_from_driver(irp) };
+    // SAFETY: per the contract.
+    let file_ref = (!file.is_null()).then(|| unsafe { &*file });
+    // SAFETY: per the contract.
+    let thread_ref = (!thread.is_null()).then(|| unsafe { &*thread });
+    let [base_prio, page, io] = retrieve_priority_info(view.as_ref(), file_ref, thread_ref);
+    // SAFETY: per the contract; `info` is a writable `IO_PRIORITY_INFO`.
     unsafe {
-        info.add(3).write_unaligned(NORMAL);
-        let thread = thread.cast::<u8>();
-        let background = || {
-            let process = thread
-                .add(PROCESS)
-                .cast::<*const crate::process::process::Process>()
-                .read();
-            (&*process).is_background()
-        };
-        let flags = || thread.add(CROSS_THREAD_FLAGS).cast::<u32>().read();
-        let io = if let Some(view) = DrvIrp::try_from_driver(irp)
-            && view.flags() & IRP_PRIORITY != 0
-        {
-            IoGetIoPriorityHint(irp)
-        } else if !file.is_null() && !(&raw const (*file).FileObjectExtension).read().is_null() {
-            crate::debug::bugcheck(format_args!(
-                "IoRetrievePriorityInfo: NK does not implement a file object's own priority"
-            ));
-        } else if thread.is_null() {
-            NORMAL
-        } else {
-            let mut io = if background() {
-                0
-            } else {
-                flags() >> THREAD_IO_PRIORITY_SHIFT & 7
-            };
-            if io < NORMAL
-                && thread == crate::kcore::thread::current().cast()
-                && thread.add(IO_BOOST_COUNT).cast::<u32>().read() != 0
-            {
-                io = NORMAL;
-            }
-            io
-        };
-        if thread.is_null() {
-            info.add(1).write_unaligned(u32::MAX);
-            info.add(2).write_unaligned(u32::MAX);
-            return STATUS_SUCCESS;
-        }
-        info.add(3).write_unaligned(io);
-        if thread.add(PRIORITY).cast::<i8>().read() < 16
-            && !thread
-                .add(SCHEDULING_GROUP)
-                .cast::<*const u8>()
-                .read()
-                .is_null()
-        {
-            crate::debug::bugcheck(format_args!(
-                "IoRetrievePriorityInfo: NK does not implement threads in scheduling groups"
-            ));
-        }
-        info.add(1)
-            .write_unaligned(i32::from(thread.add(BASE_PRIORITY).cast::<i8>().read()) as u32);
-        let mut page = flags() >> THREAD_PAGE_PRIORITY_SHIFT & 7;
-        if background() {
-            page = page.min(NORMAL);
-        }
+        info.add(1).write_unaligned(base_prio);
         info.add(2).write_unaligned(page);
+        info.add(3).write_unaligned(io);
     }
     STATUS_SUCCESS
 }
@@ -145,13 +155,13 @@ pub(crate) unsafe extern "C" fn IoRetrievePriorityInfo(
 /// As [`irp::IoGetRequestorProcess`].
 pub(crate) unsafe extern "C" fn IoGetRequestorProcessId(irp: *mut IRP) -> u32 {
     // SAFETY: per the contract; `Process` is a `SafeBody`.
-    unsafe {
-        let process = irp::IoGetRequestorProcess(irp);
-        if process.is_null() {
-            return 0;
-        }
-        (&*process).pid() as u32
+    let view = unsafe { DrvIrp::from_driver(irp) };
+    let process = irp::requestor_process(&view);
+    if process.is_null() {
+        return 0;
     }
+    // SAFETY: `process` is a live `SafeBody` `Process`.
+    unsafe { &*process }.pid() as u32
 }
 
 /// [`IoGetInitiatorProcess`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-iogetinitiatorprocess):
@@ -185,14 +195,15 @@ pub(crate) unsafe extern "C" fn IoGetRequestorSessionId(
         return STATUS_INVALID_PARAMETER;
     }
     // SAFETY: per the contract.
-    let process = unsafe { irp::IoGetRequestorProcess(irp) };
+    let view = unsafe { DrvIrp::from_driver(irp) };
+    let process = irp::requestor_process(&view);
     if process.is_null() {
         // SAFETY: checked non-null; per the contract.
         unsafe { session_id.write_unaligned(u32::MAX) };
         return STATUS_UNSUCCESSFUL;
     }
-    // SAFETY: `process` is a live `EPROCESS` from `IoGetRequestorProcess`.
-    let sid = unsafe { crate::process::process::PsGetProcessSessionIdEx(process) };
+    // SAFETY: `process` is a live `EPROCESS` from `requestor_process`.
+    let sid = unsafe { &*process }.session_id_opt().unwrap_or(u32::MAX);
     // SAFETY: checked non-null; per the contract.
     unsafe { session_id.write_unaligned(sid) };
     STATUS_SUCCESS
@@ -227,17 +238,20 @@ pub(crate) extern "C" fn IoIs32bitProcess(_irp: *mut IRP) -> u8 {
     0
 }
 
+/// Bounds `(low, high)` of the current kernel stack, or `(0, 0)` if unknown.
+fn current_stack_limits() -> (usize, usize) {
+    let here = 0u8;
+    crate::kcore::unwind::stack_holding((&raw const here).addr() as u64)
+        .map_or((0, 0), |stack| (stack.base as usize, stack.top as usize))
+}
+
 /// [`IoGetStackLimits`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iogetstacklimits):
-/// the bounds of the stack the caller is running on: its thread's, or
-/// the processor's DPC stack. Both are zero if the caller is on
-/// neither, as the pinned kernel writes them when it cannot tell.
+/// write the bounds of the stack the caller is running on.
 ///
 /// # Safety
 /// Both pointers are writable.
 pub(crate) unsafe extern "C" fn IoGetStackLimits(low_limit: *mut usize, high_limit: *mut usize) {
-    let here = 0u8;
-    let (low, high) = crate::kcore::unwind::stack_holding((&raw const here).addr() as u64)
-        .map_or((0, 0), |stack| (stack.base as usize, stack.top as usize));
+    let (low, high) = current_stack_limits();
     // SAFETY: per the contract.
     unsafe {
         low_limit.write_unaligned(low);
@@ -249,10 +263,7 @@ pub(crate) unsafe extern "C" fn IoGetStackLimits(low_limit: *mut usize, high_lim
 /// whether `[region_start, region_start + region_size)` lies inside the
 /// current stack's bounds.
 pub(crate) extern "C" fn IoWithinStackLimits(region_start: usize, region_size: usize) -> u32 {
-    let mut low = 0usize;
-    let mut high = 0usize;
-    // SAFETY: local output slots.
-    unsafe { IoGetStackLimits(&raw mut low, &raw mut high) };
+    let (low, high) = current_stack_limits();
     let Some(end) = region_start.checked_add(region_size) else {
         return 0;
     };
@@ -305,23 +316,18 @@ pub(crate) extern "C" fn IoSetIoPriorityHintIntoFileObject(
     STATUS_SUCCESS
 }
 
-/// [`IoSetIoPriorityHintIntoThread`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iosetiopriorityhintintothread).
-///
-/// # Safety
-/// `thread` is a live `ETHREAD`.
-pub(crate) unsafe extern "C" fn IoSetIoPriorityHintIntoThread(
-    thread: *mut crate::kcore::thread::Thread,
-    hint: u32,
-) -> NTSTATUS {
+/// Record an I/O priority hint (`0..5`) in `thread`'s `CrossThreadFlags`.
+fn set_thread_io_priority_hint(thread: &crate::kcore::thread::Thread, hint: u32) -> NTSTATUS {
     use core::sync::atomic::{AtomicU32, Ordering};
     use nk_ntabi::thread::{CROSS_THREAD_FLAGS, THREAD_IO_PRIORITY_SHIFT};
-    if thread.is_null() || hint >= 5 {
+    if hint >= 5 {
         return STATUS_INVALID_PARAMETER;
     }
-    // SAFETY: per the contract; `CrossThreadFlags` is a 4-byte aligned `u32`
-    // updated atomically alongside `se::impersonate`.
+    let raw = core::ptr::from_ref(thread).cast::<u8>().cast_mut();
+    // SAFETY: `thread` is a live `SafeBody` `Thread`; `CrossThreadFlags` is a
+    // 4-byte aligned `u32` updated atomically alongside `se::impersonate`.
     unsafe {
-        let slot = thread.cast::<u8>().add(CROSS_THREAD_FLAGS).cast::<u32>();
+        let slot = raw.add(CROSS_THREAD_FLAGS).cast::<u32>();
         let mask = !(7u32 << THREAD_IO_PRIORITY_SHIFT);
         AtomicU32::from_ptr(slot)
             .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
@@ -330,6 +336,21 @@ pub(crate) unsafe extern "C" fn IoSetIoPriorityHintIntoThread(
             .ok();
     }
     STATUS_SUCCESS
+}
+
+/// [`IoSetIoPriorityHintIntoThread`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iosetiopriorityhintintothread).
+///
+/// # Safety
+/// `thread` is a live `ETHREAD`.
+pub(crate) unsafe extern "C" fn IoSetIoPriorityHintIntoThread(
+    thread: *mut crate::kcore::thread::Thread,
+    hint: u32,
+) -> NTSTATUS {
+    if thread.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    // SAFETY: per the contract.
+    set_thread_io_priority_hint(unsafe { &*thread }, hint)
 }
 
 /// [`IoApplyPriorityInfoThread`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ioapplypriorityinfothread):
@@ -349,26 +370,25 @@ pub(crate) unsafe extern "C" fn IoApplyPriorityInfoThread(
     } else {
         thread
     };
+    // SAFETY: `target` is null only before threading starts; otherwise a live `Thread`.
+    let target_ref = (!target.is_null()).then(|| unsafe { &*target });
     if !output.is_null() {
+        let [base_prio, page, io] = retrieve_priority_info(None, None, target_ref);
         // SAFETY: per the contract.
         unsafe {
             output.write_unaligned(16);
-            let _ = IoRetrievePriorityInfo(
-                core::ptr::null_mut(),
-                core::ptr::null_mut(),
-                target,
-                output,
-            );
+            output.add(1).write_unaligned(base_prio);
+            output.add(2).write_unaligned(page);
+            output.add(3).write_unaligned(io);
         }
     }
     if !input.is_null() {
         // SAFETY: per the contract; offset 12 is `IoPriority` (`IO_PRIORITY_INFO`).
         let io_prio = unsafe { input.add(3).read_unaligned() };
-        if io_prio < 5 {
-            // SAFETY: `target` is live.
-            unsafe {
-                let _ = IoSetIoPriorityHintIntoThread(target, io_prio);
-            }
+        if io_prio < 5
+            && let Some(t) = target_ref
+        {
+            let _ = set_thread_io_priority_hint(t, io_prio);
         }
     }
     STATUS_SUCCESS
@@ -490,20 +510,13 @@ pub(crate) unsafe extern "C" fn IoComputeRedirectionTrustLevel(
     }
     let is_admin = if subject_context.is_null() {
         let subject = crate::security::token::SubjectContext::capture();
-        subject.effective().is_some_and(|tok| {
-            // SAFETY: `tok` owns a live `TokenBody` reference.
-            unsafe { crate::security::token::SeTokenIsAdmin(tok.as_ptr().cast()) != 0 }
-        })
+        subject
+            .effective()
+            .is_some_and(|tok| crate::security::token::is_token_admin(tok.token()))
     } else {
         // SAFETY: `subject_context` points to a captured `SECURITY_SUBJECT_CONTEXT` per contract.
-        unsafe {
-            let token = if !(*subject_context).ClientToken.is_null() {
-                (*subject_context).ClientToken
-            } else {
-                (*subject_context).PrimaryToken
-            };
-            !token.is_null() && crate::security::token::SeTokenIsAdmin(token.cast()) != 0
-        }
+        unsafe { crate::security::token::effective_body(subject_context) }
+            .is_some_and(|tb| crate::security::token::is_token_admin(tb.token()))
     };
     // SAFETY: `trust_level` is writable per caller contract.
     unsafe { trust_level.write_unaligned(if is_admin { 2 } else { 1 }) };
@@ -553,7 +566,7 @@ pub(crate) unsafe extern "C" fn IoRaiseHardError(
         view.set_information(0);
     }
     // SAFETY: per caller contract.
-    unsafe { irp::IofCompleteRequest(irp, 1) };
+    unsafe { irp::complete(irp, 1) };
 }
 
 /// [`IoRaiseInformationalHardError`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-ioraiseinformationalharderror):
@@ -741,7 +754,7 @@ mod embedded_tests {
                     irp::free(t_irp);
                     return Err("IoValidateDeviceIoControlAccess ignored driver-set KernelMode");
                 }
-                irp::IofCompleteRequest(t_irp, 0);
+                irp::complete(t_irp, 0);
                 irp::free(t_irp);
                 if iosb.Status != STATUS_ACCESS_VIOLATION {
                     return Err(

@@ -608,19 +608,15 @@ pub(crate) fn guid_key(g: &GUID) -> [u8; 16] {
     k
 }
 
-/// Allocate a fresh deterministic-safe UUID via `ExUuidCreate`.
+/// Allocate a fresh monotonic local UUID.
 pub(crate) fn new_guid() -> GUID {
-    let mut g = GUID {
-        Data1: 0,
-        Data2: 0,
-        Data3: 0,
-        Data4: [0; 8],
-    };
-    // SAFETY: local writable `GUID`.
-    unsafe {
-        let _ = crate::executive::uuid::ExUuidCreate((&raw mut g).cast());
+    let g = crate::executive::uuid::create();
+    GUID {
+        Data1: g.Data1,
+        Data2: g.Data2,
+        Data3: g.Data3,
+        Data4: g.Data4,
     }
-    g
 }
 
 type GuidKey = [u8; 16];

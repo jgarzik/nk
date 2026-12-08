@@ -419,6 +419,24 @@ pub(crate) unsafe extern "C" fn IoSetDevicePropertyData(
 /// Microsoft's binaries ask (`computed`): class GUID, service, bus
 /// number, address and parent. Any other is not found.
 ///
+/// Read a device property identified by `key` for `dev`, returning
+/// `(prop_type, bytes)` or an NT error status.
+pub(crate) fn read_device_property_data(
+    dev: &crate::io::device::DevPtr<'_>,
+    key: &DEVPROPKEY,
+) -> Result<(u32, alloc::vec::Vec<u8>), NTSTATUS> {
+    let device = dev.as_ptr();
+    let found = node_of(device)?;
+    let (stored, value) = match crate::registry::read(&property_key(&found, key), "") {
+        Ok(set) => set,
+        Err(_) => match computed(&found, key) {
+            Some(derived) => derived,
+            None => return Err(STATUS_OBJECT_NAME_NOT_FOUND),
+        },
+    };
+    Ok((stored & 0xFFFF, value))
+}
+
 /// # Safety
 /// `device` is a live device object; `key` points to a `DEVPROPKEY`;
 /// `data` is writable for `size` bytes; `required_size` and `kind`
@@ -447,26 +465,24 @@ pub(crate) unsafe extern "C" fn IoGetDevicePropertyData(
         report(0, 0);
         return STATUS_INVALID_DEVICE_REQUEST;
     }
-    // SAFETY: `device` is a non-null `DEVICE_OBJECT` supplied by the driver.
-    unsafe { crate::io::device::check(device, "IoGetDevicePropertyData") };
     report(0, DEVPROP_TYPE_EMPTY);
-    let found = match node_of(device) {
-        Ok(found) => found,
-        Err(status) => return status,
-    };
+    // SAFETY: `device` is a non-null `DEVICE_OBJECT` supplied by the driver.
+    let dev = unsafe { crate::io::device::DevPtr::from_raw(device) };
+    // SAFETY: `dev` is live; validate device before parameter errors as before.
+    unsafe { crate::io::device::check(device, "IoGetDevicePropertyData") };
     if lcid != 0 || key.is_null() {
+        if let Err(status) = node_of(device) {
+            return status;
+        }
         return STATUS_INVALID_PARAMETER;
     }
     // SAFETY: `key` is a non-null caller-supplied `DEVPROPKEY` (may be unaligned).
     let key = unsafe { key.read_unaligned() };
-    let (stored, value) = match crate::registry::read(&property_key(&found, &key), "") {
-        Ok(set) => set,
-        Err(_) => match computed(&found, &key) {
-            Some(derived) => derived,
-            None => return STATUS_OBJECT_NAME_NOT_FOUND,
-        },
+    let (prop_type, value) = match read_device_property_data(&dev, &key) {
+        Ok(pair) => pair,
+        Err(status) => return status,
     };
-    report(value.len() as u32, stored & 0xFFFF);
+    report(value.len() as u32, prop_type);
     if value.len() > size as usize {
         return STATUS_BUFFER_TOO_SMALL;
     }

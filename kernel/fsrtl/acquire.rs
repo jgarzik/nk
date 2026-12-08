@@ -91,7 +91,12 @@ unsafe fn unwind_acquire(context: *mut c_void) {
         }
         if !undo.resource.is_null() {
             // SAFETY: `undo.resource` was acquired before the post-callback raised.
-            unsafe { crate::executive::resource::ExReleaseResourceLite(undo.resource) };
+            unsafe {
+                crate::executive::resource::release_for_thread(
+                    undo.resource,
+                    crate::kcore::thread::current() as usize,
+                );
+            }
         }
     }
     leave_critical_region();
@@ -103,9 +108,9 @@ unsafe fn unwind_acquire(context: *mut c_void) {
 /// # Safety
 /// `file` is an open file object.
 unsafe fn target_device(file: *mut FILE_OBJECT) -> *mut DEVICE_OBJECT {
-    // SAFETY: per the contract; `IoGetRelatedDeviceObject` walks `AttachedDevice`
+    // SAFETY: per the contract; `related_device` walks `AttachedDevice`
     // above the mounted volume's `VPB.DeviceObject` (or `file.DeviceObject`).
-    unsafe { crate::io::fs::IoGetRelatedDeviceObject(file) }
+    unsafe { crate::io::file::related_device(file) }
 }
 
 /// Run `op` on `file`. Returns the status.
@@ -243,28 +248,25 @@ unsafe fn run(file: *mut FILE_OBJECT, op: &Operation, parameters: [u64; 5]) -> N
 /// # Safety
 /// `header` is null or a file's FCB header.
 unsafe fn take_for_flush(header: *mut FSRTL_COMMON_FCB_HEADER) {
-    use crate::executive::resource::*;
+    use crate::executive::resource;
+    use nk_executive::resource::Shared;
     if header.is_null() {
         return;
     }
     // SAFETY: `header` is a non-null live `FSRTL_COMMON_FCB_HEADER`.
-    let resource = unsafe { (*header).Resource };
-    if !resource.is_null() {
-        // SAFETY: `resource` is the initialized main `ERESOURCE` of `header`.
-        let shared = unsafe { ExIsResourceAcquiredSharedLite(resource) } != 0;
-        if shared {
-            // SAFETY: `resource` is an initialized `ERESOURCE` at `<= APC_LEVEL`.
-            unsafe { ExAcquireResourceSharedLite(resource, 1) };
-        } else {
-            // SAFETY: `resource` is an initialized `ERESOURCE` at `<= APC_LEVEL`.
-            unsafe { ExAcquireResourceExclusiveLite(resource, 1) };
-        }
+    let res = unsafe { (*header).Resource };
+    if !res.is_null() {
+        // SAFETY: `res` is the initialized main `ERESOURCE` of `header`.
+        let shared = unsafe { resource::is_acquired_shared(res) } != 0;
+        let how = shared.then_some(Shared::Plain);
+        // SAFETY: `res` is an initialized `ERESOURCE` at `<= APC_LEVEL`.
+        unsafe { resource::acquire(res, true, how) };
     }
     // SAFETY: `header` is a non-null live `FSRTL_COMMON_FCB_HEADER`.
     let paging = unsafe { (*header).PagingIoResource };
     if !paging.is_null() {
         // SAFETY: `paging` is the initialized paging `ERESOURCE` of `header`.
-        unsafe { ExAcquireResourceSharedLite(paging, 1) };
+        unsafe { resource::acquire(paging, true, Some(Shared::Plain)) };
     }
 }
 
@@ -273,21 +275,21 @@ unsafe fn take_for_flush(header: *mut FSRTL_COMMON_FCB_HEADER) {
 /// # Safety
 /// The thread took them as [`take_for_flush`] does.
 unsafe fn give_for_flush(header: *mut FSRTL_COMMON_FCB_HEADER) {
-    use crate::executive::resource::ExReleaseResourceLite;
     if header.is_null() {
         return;
     }
+    let me = crate::kcore::thread::current() as usize;
     // SAFETY: `header` is a non-null live `FSRTL_COMMON_FCB_HEADER`.
     let paging = unsafe { (*header).PagingIoResource };
     if !paging.is_null() {
         // SAFETY: `paging` was acquired by `take_for_flush`.
-        unsafe { ExReleaseResourceLite(paging) };
+        unsafe { crate::executive::resource::release_for_thread(paging, me) };
     }
     // SAFETY: `header` is a non-null live `FSRTL_COMMON_FCB_HEADER`.
     let resource = unsafe { (*header).Resource };
     if !resource.is_null() {
         // SAFETY: `resource` was acquired by `take_for_flush`.
-        unsafe { ExReleaseResourceLite(resource) };
+        unsafe { crate::executive::resource::release_for_thread(resource, me) };
     }
 }
 
@@ -303,7 +305,7 @@ unsafe fn take_exclusive(header: *mut FSRTL_COMMON_FCB_HEADER) {
     let resource = unsafe { (*header).Resource };
     if !resource.is_null() {
         // SAFETY: `resource` is the initialized main `ERESOURCE` of `header`.
-        unsafe { crate::executive::resource::ExAcquireResourceExclusiveLite(resource, 1) };
+        unsafe { crate::executive::resource::acquire(resource, true, None) };
     }
 }
 
@@ -319,7 +321,12 @@ unsafe fn give_exclusive(header: *mut FSRTL_COMMON_FCB_HEADER) {
     let resource = unsafe { (*header).Resource };
     if !resource.is_null() {
         // SAFETY: `resource` was acquired by `take_exclusive`.
-        unsafe { crate::executive::resource::ExReleaseResourceLite(resource) };
+        unsafe {
+            crate::executive::resource::release_for_thread(
+                resource,
+                crate::kcore::thread::current() as usize,
+            );
+        }
     }
 }
 
@@ -457,7 +464,6 @@ impl ModWriteAcquired {
     /// writer up to `ending_offset`, keeping the thread in a critical region
     /// until this guard drops.
     pub(crate) fn acquire(file: &ObRef<FILE_OBJECT>, ending_offset: i64) -> Result<Self, NTSTATUS> {
-        use crate::executive::resource::ExAcquireResourceSharedLite;
         let file_ptr = file.as_ptr();
         enter_critical_region();
         let guard = Guard::Undo {
@@ -559,7 +565,13 @@ impl ModWriteAcquired {
                     };
                     if !res.is_null() {
                         // SAFETY: `res` is an initialized `ERESOURCE` belonging to `header`.
-                        unsafe { ExAcquireResourceSharedLite(res, 1) };
+                        unsafe {
+                            crate::executive::resource::acquire(
+                                res,
+                                true,
+                                Some(nk_executive::resource::Shared::Plain),
+                            );
+                        }
                         resource = res;
                     }
                 }
@@ -608,7 +620,6 @@ impl ModWriteAcquired {
 
 impl Drop for ModWriteAcquired {
     fn drop(&mut self) {
-        use crate::executive::resource::ExReleaseResourceLite;
         let file = self.file.as_ptr();
         let resource = self.resource;
         // SAFETY: `self.file` owns the live `FILE_OBJECT` acquired by `ModWriteAcquired::acquire`.
@@ -682,7 +693,12 @@ impl Drop for ModWriteAcquired {
             if status == STATUS_INVALID_DEVICE_REQUEST {
                 if !resource.is_null() {
                     // SAFETY: `resource` was acquired by `ModWriteAcquired::acquire`.
-                    unsafe { ExReleaseResourceLite(resource) };
+                    unsafe {
+                        crate::executive::resource::release_for_thread(
+                            resource,
+                            crate::kcore::thread::current() as usize,
+                        );
+                    }
                 }
                 status = STATUS_SUCCESS;
             }

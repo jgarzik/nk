@@ -801,7 +801,7 @@ pub(crate) unsafe extern "C" fn IoCreateFileSpecifyDeviceObjectHint(
     };
     // SAFETY: per caller contract.
     unsafe {
-        IoCreateFileEx(
+        io_create_file_impl(
             file_handle,
             desired_access,
             object_attributes,

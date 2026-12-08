@@ -81,14 +81,10 @@ pub(crate) unsafe extern "C" fn IoRegisterLastChanceShutdownNotification(
     unsafe { register(device, true) }
 }
 
-/// [`IoUnregisterShutdownNotification`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iounregistershutdownnotification):
-/// take `device` out of both queues. Also done when the device is
-/// deleted.
-///
-/// # Safety
-/// `device` is a live device object.
-#[allow(non_snake_case)]
-pub(crate) unsafe extern "C" fn IoUnregisterShutdownNotification(device: *mut DEVICE_OBJECT) {
+/// Remove `dev` from both shutdown notification queues and clear
+/// `DO_SHUTDOWN_REGISTERED`.
+pub(crate) fn unregister(dev: &super::device::DevPtr<'_>) {
+    let device = dev.as_ptr();
     let removed = {
         let mut queues = QUEUES.lock();
         let before = queues.0.len() + queues.1.len();
@@ -96,16 +92,30 @@ pub(crate) unsafe extern "C" fn IoUnregisterShutdownNotification(device: *mut DE
         queues.1.retain(|&d| d != Device(device));
         // Clear `DO_SHUTDOWN_REGISTERED` INSIDE `QUEUES` so a concurrent
         // `IoRegisterShutdownNotification` cannot have its flag wiped.
-        // SAFETY: per the contract.
+        // SAFETY: `dev` guarantees `device` is a live `DEVICE_OBJECT`.
         unsafe { super::device::clear_device_flags(device, DO_SHUTDOWN_REGISTERED) };
         before - queues.0.len() - queues.1.len()
     };
-    // SAFETY: per the contract; each entry held a reference.
+    // SAFETY: each removed queue entry held a reference to `device`.
     unsafe {
         for _ in 0..removed {
             object::dereference(device.cast());
         }
     }
+}
+
+/// [`IoUnregisterShutdownNotification`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iounregistershutdownnotification):
+/// take `device` out of both queues. Also done when the device is
+/// deleted.
+///
+/// # Safety
+/// `device` is a live device object.
+#[allow(non_snake_case)]
+#[deprecated(note = "NT export shim; interior code must call `io::shutdown::unregister`")]
+pub(crate) unsafe extern "C" fn IoUnregisterShutdownNotification(device: *mut DEVICE_OBJECT) {
+    // SAFETY: per the contract.
+    let dev = unsafe { super::device::DevPtr::from_raw(device) };
+    unregister(&dev);
 }
 
 /// Send each base file system's control device, at the top of its

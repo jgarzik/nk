@@ -13,7 +13,7 @@
 
 #![allow(non_snake_case)]
 
-use super::irp::{DrvIrp, IoReleaseCancelSpinLock};
+use super::irp::DrvIrp;
 use crate::kcore::seh::{self, DriverCall, DriverFn, Guard};
 use core::ffi::c_void;
 use nk_ntabi::io::*;
@@ -170,11 +170,7 @@ impl Callbacks {
     }
 }
 
-/// # Safety
-/// `csq` is a queue set up by `IoCsqInitialize`.
-unsafe fn callbacks(csq: *mut IO_CSQ) -> Callbacks {
-    // SAFETY: per the contract.
-    let queue = unsafe { csq.read_unaligned() };
+fn callbacks(queue: IO_CSQ, csq_addr: usize) -> Callbacks {
     let insert = queue.CsqInsertIrp.addr();
     if insert == 0
         || queue.CsqRemoveIrp.is_none()
@@ -184,7 +180,7 @@ unsafe fn callbacks(csq: *mut IO_CSQ) -> Callbacks {
         || queue.CsqCompleteCanceledIrp.is_none()
     {
         crate::debug::bugcheck(format_args!(
-            "IoCsq: {csq:p} is not an initialized cancel-safe queue"
+            "IoCsq: {csq_addr:#x} is not an initialized cancel-safe queue"
         ));
     }
     Callbacks {
@@ -209,7 +205,7 @@ unsafe extern "C" fn cancelled(_device: *mut DEVICE_OBJECT, irp: *mut IRP) {
     // that does. The queue's lock is what excludes the insert and the
     // removal; the cancel lock is not needed and is let go first.
     let view = unsafe { DrvIrp::from_driver(irp) };
-    IoReleaseCancelSpinLock(view.cancel_irql());
+    super::irp::release_cancel_lock(view.cancel_irql());
     let marked = view.driver_context(3);
     // SAFETY: `marked` points to a live `IO_CSQ` or `IO_CSQ_IRP_CONTEXT`.
     unsafe {
@@ -218,7 +214,7 @@ unsafe extern "C" fn cancelled(_device: *mut DEVICE_OBJECT, irp: *mut IRP) {
         } else {
             marked.cast::<IO_CSQ>()
         };
-        let queue = callbacks(csq);
+        let queue = callbacks(csq.read_unaligned(), csq.addr());
         let mut irql = 0;
         queue.acquire(csq, &raw mut irql);
         queue.remove(csq, irp);
@@ -228,42 +224,22 @@ unsafe extern "C" fn cancelled(_device: *mut DEVICE_OBJECT, irp: *mut IRP) {
     }
 }
 
-/// [`IoCsqInsertIrp`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iocsqinsertirp):
-/// queue a request, mark it pending and make it cancellable. A request
-/// already cancelled is taken straight off again and completed as
-/// cancelled.
+/// Queue `irp` into `csq`, marking it pending and cancellable.
 ///
 /// # Safety
-/// `csq` is an initialized queue; `irp` a request being dispatched to
-/// the caller; `context` null or writable for an `IO_CSQ_IRP_CONTEXT`.
-pub(crate) unsafe extern "C" fn IoCsqInsertIrp(
-    csq: *mut IO_CSQ,
-    irp: *mut IRP,
-    context: *mut IO_CSQ_IRP_CONTEXT,
-) {
-    // SAFETY: per the contract.
-    unsafe { IoCsqInsertIrpEx(csq, irp, context, core::ptr::null_mut()) };
-}
-
-/// [`IoCsqInsertIrpEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iocsqinsertirpex):
-/// as `IoCsqInsertIrp`, handing `insert_context` to an `Ex` queue's
-/// insert routine. If that routine fails, the request is not marked
-/// pending or made cancellable, and its status is returned; the
-/// request's mark of its queue is left as it is, as Windows leaves it.
-///
-/// # Safety
-/// As `IoCsqInsertIrp`; `insert_context` is what the queue's insert
-/// routine takes.
-pub(crate) unsafe extern "C" fn IoCsqInsertIrpEx(
+/// `csq` is an initialized queue; `irp` is being dispatched to the caller;
+/// `context` is null or writable for an `IO_CSQ_IRP_CONTEXT`; `insert_context`
+/// is what the queue's insert routine expects.
+unsafe fn insert_irp(
     csq: *mut IO_CSQ,
     irp: *mut IRP,
     context: *mut IO_CSQ_IRP_CONTEXT,
     insert_context: *mut c_void,
 ) -> NTSTATUS {
-    // SAFETY: per the contract.
+    // SAFETY: caller guarantees `csq`, `irp`, and optional `context` are live.
     unsafe {
         let view = DrvIrp::from_driver(irp);
-        let queue = callbacks(csq);
+        let queue = callbacks(csq.read_unaligned(), csq.addr());
         if context.is_null() {
             view.set_driver_context(3, csq.cast());
         } else {
@@ -299,6 +275,42 @@ pub(crate) unsafe extern "C" fn IoCsqInsertIrpEx(
     }
 }
 
+/// [`IoCsqInsertIrp`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iocsqinsertirp):
+/// queue a request, mark it pending and make it cancellable. A request
+/// already cancelled is taken straight off again and completed as
+/// cancelled.
+///
+/// # Safety
+/// `csq` is an initialized queue; `irp` a request being dispatched to
+/// the caller; `context` null or writable for an `IO_CSQ_IRP_CONTEXT`.
+pub(crate) unsafe extern "C" fn IoCsqInsertIrp(
+    csq: *mut IO_CSQ,
+    irp: *mut IRP,
+    context: *mut IO_CSQ_IRP_CONTEXT,
+) {
+    // SAFETY: per the contract.
+    unsafe { insert_irp(csq, irp, context, core::ptr::null_mut()) };
+}
+
+/// [`IoCsqInsertIrpEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iocsqinsertirpex):
+/// as `IoCsqInsertIrp`, handing `insert_context` to an `Ex` queue's
+/// insert routine. If that routine fails, the request is not marked
+/// pending or made cancellable, and its status is returned; the
+/// request's mark of its queue is left as it is, as Windows leaves it.
+///
+/// # Safety
+/// As `IoCsqInsertIrp`; `insert_context` is what the queue's insert
+/// routine takes.
+pub(crate) unsafe extern "C" fn IoCsqInsertIrpEx(
+    csq: *mut IO_CSQ,
+    irp: *mut IRP,
+    context: *mut IO_CSQ_IRP_CONTEXT,
+    insert_context: *mut c_void,
+) -> NTSTATUS {
+    // SAFETY: per the contract.
+    unsafe { insert_irp(csq, irp, context, insert_context) }
+}
+
 /// [`IoCsqRemoveIrp`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iocsqremoveirp):
 /// remove the specific request named by `context` from `csq`, returning it if
 /// it was still queued and not already being cancelled, or null otherwise.
@@ -315,7 +327,7 @@ pub(crate) unsafe extern "C" fn IoCsqRemoveIrp(
     }
     // SAFETY: per the contract; `context.Irp` is read under the queue's lock.
     unsafe {
-        let queue = callbacks(csq);
+        let queue = callbacks(csq.read_unaligned(), csq.addr());
         let mut irql = 0;
         queue.acquire(csq, &raw mut irql);
         let irp = (&raw const (*context).Irp).read_unaligned();
@@ -344,7 +356,7 @@ pub(crate) unsafe extern "C" fn IoCsqRemoveNextIrp(
     // SAFETY: per the contract; requests the queue's peek returns are
     // live while the queue's lock is held.
     unsafe {
-        let queue = callbacks(csq);
+        let queue = callbacks(csq.read_unaligned(), csq.addr());
         let mut irql = 0;
         queue.acquire(csq, &raw mut irql);
         let mut irp = core::ptr::null_mut();

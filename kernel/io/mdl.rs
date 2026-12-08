@@ -126,8 +126,7 @@ pub(crate) unsafe extern "C" fn MmCreateMdl(
         return core::ptr::null_mut();
     };
     if mdl.is_null() {
-        // SAFETY: null IRP is valid.
-        return unsafe { IoAllocateMdl(base, len32, 0, 0, core::ptr::null_mut()) };
+        return allocate_mdl(base as usize, len32, false, None);
     }
     let size = mdl_size(base as usize, length);
     if size > MAX_MDL_BYTES {
@@ -147,19 +146,15 @@ pub(crate) unsafe extern "C" fn MmCreateMdl(
     mdl
 }
 
-/// `IoAllocateMdl`: allocate an MDL describing `length` bytes at
-/// `virtual_address`, and optionally attach it to an IRP.
-///
-/// # Safety
-/// `irp` must be null or a live IRP.
-pub(crate) unsafe extern "C" fn IoAllocateMdl(
-    virtual_address: *mut c_void,
+/// Allocate an MDL describing `length` bytes at `virtual_address`, optionally
+/// attaching it to `irp`.
+pub(crate) fn allocate_mdl(
+    virtual_address: usize,
     length: u32,
-    secondary_buffer: u8,
-    _charge_quota: u8,
-    irp: *mut IRP,
+    secondary_buffer: bool,
+    irp: Option<&super::irp::DrvIrp<'_>>,
 ) -> *mut MDL {
-    let size = mdl_size(virtual_address as usize, length as usize);
+    let size = mdl_size(virtual_address, length as usize);
     if size > MAX_MDL_BYTES {
         return core::ptr::null_mut();
     }
@@ -173,18 +168,17 @@ pub(crate) unsafe extern "C" fn IoAllocateMdl(
     if mdl.is_null() {
         return mdl;
     }
-    // SAFETY: `mdl` is a fresh zeroed block of at least `size` bytes;
-    // `irp` is valid per the contract.
+    // SAFETY: `mdl` is a fresh zeroed block of at least `size` bytes.
     unsafe {
         if fixed {
             (*mdl).MdlFlags = MDL_ALLOCATED_FIXED_SIZE;
         }
         (*mdl).Size = size as i16;
-        (*mdl).StartVa = (virtual_address as usize & !(PAGE_SIZE - 1)) as PVOID;
-        (*mdl).ByteOffset = (virtual_address as usize & (PAGE_SIZE - 1)) as u32;
+        (*mdl).StartVa = (virtual_address & !(PAGE_SIZE - 1)) as PVOID;
+        (*mdl).ByteOffset = (virtual_address & (PAGE_SIZE - 1)) as u32;
         (*mdl).ByteCount = length;
-        if let Some(view) = super::irp::DrvIrp::try_from_driver(irp) {
-            if secondary_buffer == 0 {
+        if let Some(view) = irp {
+            if !secondary_buffer {
                 view.set_mdl_address(mdl);
             } else {
                 // A secondary buffer goes at the end of the IRP's chain.
@@ -203,13 +197,61 @@ pub(crate) unsafe extern "C" fn IoAllocateMdl(
     mdl
 }
 
-/// Take down the system mapping made of the MDL's pages.
+/// `IoAllocateMdl`: allocate an MDL describing `length` bytes at
+/// `virtual_address`, and optionally attach it to an IRP.
 ///
 /// # Safety
-/// `mdl` is a live MDL that `MmMapLockedPagesSpecifyCache` mapped.
-unsafe fn unmap(mdl: *mut MDL) {
+/// `irp` must be null or a live IRP.
+#[deprecated(note = "NT export shim; interior code must call `io::mdl::allocate_mdl`")]
+pub(crate) unsafe extern "C" fn IoAllocateMdl(
+    virtual_address: *mut c_void,
+    length: u32,
+    secondary_buffer: u8,
+    _charge_quota: u8,
+    irp: *mut IRP,
+) -> *mut MDL {
     // SAFETY: per the contract.
+    let view = unsafe { super::irp::DrvIrp::try_from_driver(irp) };
+    allocate_mdl(
+        virtual_address as usize,
+        length,
+        secondary_buffer != 0,
+        view.as_ref(),
+    )
+}
+
+/// Take down the system mapping made of the MDL's pages. When `base_address` is
+/// `Some(addr)`, validates `addr` against `MDL.MappedSystemVa` and clears
+/// `MDL_MAPPED_TO_SYSTEM_VA | MDL_PARTIAL_HAS_BEEN_MAPPED` (the
+/// `MmUnmapLockedPages` contract); when `None`, unconditionally tears down the
+/// mapping during unlock/free.
+///
+/// # Safety
+/// `mdl` is a live MDL.
+pub(crate) unsafe fn unmap_locked_pages(base_address: Option<*mut c_void>, mdl: *mut MDL) {
+    // SAFETY: caller guarantees `mdl` is a live MDL.
     unsafe {
+        if let Some(base) = base_address {
+            let flags = (*mdl).MdlFlags;
+            if flags & MDL_SOURCE_IS_NONPAGED_POOL != 0 {
+                return;
+            }
+            let shared = flags & (MDL_PARTIAL | MDL_PARTIAL_HAS_BEEN_MAPPED) == MDL_PARTIAL;
+            if flags & MDL_MAPPED_TO_SYSTEM_VA != 0 && (*mdl).MappedSystemVa == base && !shared {
+                let va = base as u64 & !(PAGE_SIZE as u64 - 1);
+                // Checked before anything is unmapped.
+                map::check_held(va, pages(mdl));
+                map::unmap(va, pages(mdl));
+                map::free_va(va, pages(mdl));
+                (*mdl).MappedSystemVa = core::ptr::null_mut();
+                (*mdl).MdlFlags &= !(MDL_MAPPED_TO_SYSTEM_VA | MDL_PARTIAL_HAS_BEEN_MAPPED);
+            } else {
+                debug::bugcheck(format_args!(
+                    "MmUnmapLockedPages: {base:p} is not where MDL {mdl:p} is mapped"
+                ));
+            }
+            return;
+        }
         let va = (*mdl).MappedSystemVa as u64 & !(PAGE_SIZE as u64 - 1);
         if map::is_reserved(va) {
             map::unmap(va, pages(mdl));
@@ -225,14 +267,13 @@ unsafe fn unmap(mdl: *mut MDL) {
     }
 }
 
-/// `IoFreeMdl`. The pages must have been unlocked first. A partial
-/// MDL's own system mapping goes with it, as Windows' `IoFreeMdl`
-/// prepares the MDL for reuse.
+/// Free an unlocked MDL previously allocated via [`allocate_mdl`], tearing down
+/// any partial system mapping first.
 ///
 /// # Safety
-/// `mdl` must be a live MDL from `IoAllocateMdl`.
-pub(crate) unsafe extern "C" fn IoFreeMdl(mdl: *mut MDL) {
-    // SAFETY: per the contract.
+/// `mdl` must be a live MDL from [`allocate_mdl`] with no locked pages.
+pub(crate) unsafe fn free_mdl(mdl: *mut MDL) {
+    // SAFETY: caller guarantees `mdl` is a live MDL.
     unsafe {
         if (*mdl).MdlFlags & MDL_PAGES_LOCKED != 0 {
             debug::bugcheck(format_args!(
@@ -240,13 +281,25 @@ pub(crate) unsafe extern "C" fn IoFreeMdl(mdl: *mut MDL) {
             ));
         }
         if (*mdl).MdlFlags & MDL_PARTIAL_HAS_BEEN_MAPPED != 0 {
-            unmap(mdl);
+            unmap_locked_pages(None, mdl);
         }
     }
     // SAFETY: pool block is uniquely owned and no longer referenced.
     if let Err(e) = unsafe { pool::free(mdl.cast()) } {
         debug::bugcheck(format_args!("IoFreeMdl: {mdl:p}: {e:?}"));
     }
+}
+
+/// `IoFreeMdl`. The pages must have been unlocked first. A partial
+/// MDL's own system mapping goes with it, as Windows' `IoFreeMdl`
+/// prepares the MDL for reuse.
+///
+/// # Safety
+/// `mdl` must be a live MDL from `IoAllocateMdl`.
+#[deprecated(note = "NT export shim; interior code must call `io::mdl::free_mdl`")]
+pub(crate) unsafe extern "C" fn IoFreeMdl(mdl: *mut MDL) {
+    // SAFETY: per the contract.
+    unsafe { free_mdl(mdl) };
 }
 
 /// RAII pin for a system-cache or kernel-prototype page locked via
@@ -342,7 +395,7 @@ impl Drop for FreshMdlGuard {
         // has not been exposed to any driver.
         unsafe {
             (*mdl).Process = core::ptr::null_mut();
-            IoFreeMdl(mdl);
+            free_mdl(mdl);
         }
     }
 }
@@ -381,8 +434,7 @@ impl IoLockedMdl {
         mode: PreviousMode,
         operation: u32,
     ) -> Result<Self, NTSTATUS> {
-        // SAFETY: null IRP is valid for `IoAllocateMdl`.
-        let raw = unsafe { IoAllocateMdl(va, len, 0, 0, core::ptr::null_mut()) };
+        let raw = allocate_mdl(va as usize, len, false, None);
         let Some(mdl_nn) = NonNull::new(raw) else {
             return Err(STATUS_INSUFFICIENT_RESOURCES);
         };
@@ -451,17 +503,7 @@ impl IoLockedMdl {
             return Err(STATUS_INVALID_PARAMETER);
         }
         let is_user_range = in_user_process && all_user && !segs.is_empty();
-        // SAFETY: null IRP is valid; `IoAllocateMdl` records `first_va` as
-        // address metadata without dereferencing it.
-        let raw = unsafe {
-            IoAllocateMdl(
-                first_va as *mut c_void,
-                total_len,
-                0,
-                0,
-                core::ptr::null_mut(),
-            )
-        };
+        let raw = allocate_mdl(first_va, total_len, false, None);
         let Some(mdl_nn) = NonNull::new(raw) else {
             return Err(STATUS_INSUFFICIENT_RESOURCES);
         };
@@ -498,16 +540,7 @@ impl IoLockedMdl {
     /// or null on VA exhaustion. The mapping is released automatically on `Drop`.
     pub(crate) fn map_system_cached(&self) -> *mut c_void {
         // SAFETY: `self.mdl` is a live locked MDL owned by `self`.
-        unsafe {
-            MmMapLockedPagesSpecifyCache(
-                self.mdl.as_ptr(),
-                KERNEL_MODE,
-                1, // MmCached
-                core::ptr::null_mut(),
-                0,
-                16, // NormalPagePriority
-            )
-        }
+        unsafe { map_locked_pages(self.mdl.as_ptr(), PreviousMode::Kernel, 1, false) }
     }
 }
 
@@ -539,7 +572,7 @@ impl Drop for IoLockedMdl {
         // Release every PFN pin from NK-private `self.pins` before freeing the MDL.
         self.pins.clear();
         // SAFETY: `MDL_PAGES_LOCKED` has been cleared and no system VA remains.
-        unsafe { IoFreeMdl(mdl) };
+        unsafe { free_mdl(mdl) };
     }
 }
 
@@ -654,23 +687,33 @@ unsafe extern "C" fn nk_probe_and_lock_pages(
     }
 }
 
-/// `MmUnlockPages`: undo `MmProbeAndLockPages`, removing any system
-/// mapping made from the MDL.
+/// Unlock pages locked in `mdl`, removing any system mapping first.
 ///
 /// # Safety
 /// `mdl` must be a live MDL with locked pages.
-pub(crate) unsafe extern "C" fn MmUnlockPages(mdl: *mut MDL) {
-    // SAFETY: per the contract.
+pub(crate) unsafe fn unlock_pages(mdl: *mut MDL) {
+    // SAFETY: caller guarantees `mdl` is a live MDL with locked pages.
     unsafe {
         if (*mdl).MdlFlags & MDL_PAGES_LOCKED == 0 {
             debug::bugcheck(format_args!("MmUnlockPages: MDL {mdl:p} is not locked"));
         }
         if (*mdl).MdlFlags & MDL_MAPPED_TO_SYSTEM_VA != 0 {
-            unmap(mdl);
+            unmap_locked_pages(None, mdl);
         }
         unlock_locked_pages(mdl, pages(mdl), true);
         (*mdl).MdlFlags &= !(MDL_PAGES_LOCKED | MDL_MAPPED_TO_SYSTEM_VA);
     }
+}
+
+/// `MmUnlockPages`: undo `MmProbeAndLockPages`, removing any system
+/// mapping made from the MDL.
+///
+/// # Safety
+/// `mdl` must be a live MDL with locked pages.
+#[deprecated(note = "NT export shim; interior code must call `io::mdl::unlock_pages`")]
+pub(crate) unsafe extern "C" fn MmUnlockPages(mdl: *mut MDL) {
+    // SAFETY: per the contract.
+    unsafe { unlock_pages(mdl) };
 }
 
 /// [`IoBuildPartialMdl`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iobuildpartialmdl):
@@ -746,25 +789,20 @@ fn raise_status(status: NTSTATUS) -> ! {
     debug::bugcheck(format_args!("ExRaiseStatus({status:#x}) returned"))
 }
 
-/// `MmMapLockedPagesSpecifyCache`: map the MDL's pages into system space
-/// and return the address of the buffer's first byte there, or null. An
-/// MDL built over non-paged memory (`MmBuildMdlForNonPagedPool`) is in
-/// system space already: the address it has there is returned.
+/// Map `mdl`'s locked/partial pages into system space with `cache_type`.
 ///
 /// # Safety
-/// `mdl` must be a live MDL with locked pages, a part of one
-/// (`IoBuildPartialMdl`), or one built over non-paged memory.
-pub(crate) unsafe extern "C" fn MmMapLockedPagesSpecifyCache(
+/// `mdl` must be a live MDL with locked pages, a partial MDL, or one built over
+/// non-paged memory.
+pub(crate) unsafe fn map_locked_pages(
     mdl: *mut MDL,
-    access_mode: i8,
+    mode: PreviousMode,
     cache_type: u32,
-    _requested_address: *mut c_void,
-    bug_check_on_failure: u32,
-    _priority: u32,
+    bug_check_on_failure: bool,
 ) -> *mut c_void {
-    // SAFETY: per the contract.
+    // SAFETY: caller guarantees `mdl` is a live MDL with valid PFNs.
     unsafe {
-        if access_mode != KERNEL_MODE {
+        if !mode.is_kernel() {
             raise_status(nk_ntabi::status::STATUS_NOT_SUPPORTED);
         }
         if (*mdl).MdlFlags & MDL_SOURCE_IS_NONPAGED_POOL != 0 {
@@ -797,7 +835,7 @@ pub(crate) unsafe extern "C" fn MmMapLockedPagesSpecifyCache(
             Some(mapping)
         });
         let Some(mapping) = mapped else {
-            if bug_check_on_failure != 0 {
+            if bug_check_on_failure {
                 debug::bugcheck(format_args!(
                     "MmMapLockedPagesSpecifyCache: out of system address space"
                 ));
@@ -828,6 +866,34 @@ pub(crate) unsafe extern "C" fn MmMapLockedPagesSpecifyCache(
     }
 }
 
+/// `MmMapLockedPagesSpecifyCache`: map the MDL's pages into system space
+/// and return the address of the buffer's first byte there, or null. An
+/// MDL built over non-paged memory (`MmBuildMdlForNonPagedPool`) is in
+/// system space already: the address it has there is returned.
+///
+/// # Safety
+/// `mdl` must be a live MDL with locked pages, a part of one
+/// (`IoBuildPartialMdl`), or one built over non-paged memory.
+#[deprecated(note = "NT export shim; interior code must call `io::mdl::map_locked_pages`")]
+pub(crate) unsafe extern "C" fn MmMapLockedPagesSpecifyCache(
+    mdl: *mut MDL,
+    access_mode: i8,
+    cache_type: u32,
+    _requested_address: *mut c_void,
+    bug_check_on_failure: u32,
+    _priority: u32,
+) -> *mut c_void {
+    // SAFETY: per the contract.
+    unsafe {
+        map_locked_pages(
+            mdl,
+            PreviousMode::from_raw(access_mode),
+            cache_type,
+            bug_check_on_failure != 0,
+        )
+    }
+}
+
 /// [`MmMapLockedPages`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-mmmaplockedpages):
 /// legacy wrapper over [`MmMapLockedPagesSpecifyCache`] with cached mapping
 /// and bugcheck-on-failure semantics.
@@ -836,18 +902,8 @@ pub(crate) unsafe extern "C" fn MmMapLockedPagesSpecifyCache(
 /// As [`MmMapLockedPagesSpecifyCache`].
 pub(crate) unsafe extern "C" fn MmMapLockedPages(mdl: *mut MDL, access_mode: i8) -> *mut c_void {
     const MM_CACHED: u32 = 1;
-    const NORMAL_PAGE_PRIORITY: u32 = 16;
     // SAFETY: per the contract.
-    unsafe {
-        MmMapLockedPagesSpecifyCache(
-            mdl,
-            access_mode,
-            MM_CACHED,
-            core::ptr::null_mut(),
-            1,
-            NORMAL_PAGE_PRIORITY,
-        )
-    }
+    unsafe { map_locked_pages(mdl, PreviousMode::from_raw(access_mode), MM_CACHED, true) }
 }
 
 /// [`MmUnmapLockedPages`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-mmunmaplockedpages):
@@ -861,41 +917,18 @@ pub(crate) unsafe extern "C" fn MmMapLockedPages(mdl: *mut MDL, access_mode: i8)
 ///
 /// # Safety
 /// `mdl` must be a live MDL.
+#[deprecated(note = "NT export shim; interior code must call `io::mdl::unmap_locked_pages`")]
 pub(crate) unsafe extern "C" fn MmUnmapLockedPages(base_address: *mut c_void, mdl: *mut MDL) {
     // SAFETY: per the contract.
-    unsafe {
-        let flags = (*mdl).MdlFlags;
-        if flags & MDL_SOURCE_IS_NONPAGED_POOL != 0 {
-            return;
-        }
-        let shared = flags & (MDL_PARTIAL | MDL_PARTIAL_HAS_BEEN_MAPPED) == MDL_PARTIAL;
-        if flags & MDL_MAPPED_TO_SYSTEM_VA != 0 && (*mdl).MappedSystemVa == base_address && !shared
-        {
-            let va = base_address as u64 & !(PAGE_SIZE as u64 - 1);
-            // Checked before anything is unmapped, as `unmap` checks.
-            map::check_held(va, pages(mdl));
-            map::unmap(va, pages(mdl));
-            map::free_va(va, pages(mdl));
-            (*mdl).MappedSystemVa = core::ptr::null_mut();
-            (*mdl).MdlFlags &= !(MDL_MAPPED_TO_SYSTEM_VA | MDL_PARTIAL_HAS_BEEN_MAPPED);
-        } else {
-            debug::bugcheck(format_args!(
-                "MmUnmapLockedPages: {base_address:p} is not where MDL {mdl:p} is mapped"
-            ));
-        }
-    }
+    unsafe { unmap_locked_pages(Some(base_address), mdl) };
 }
 
-/// [`MmBuildMdlForNonPagedPool`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-mmbuildmdlfornonpagedpool):
-/// fill in the pages of an MDL whose buffer is system memory that is
-/// never paged: pool, contiguous memory, a mapping of device memory.
-/// The buffer's own address is its system address. A buffer that is not
-/// all mapped stops the system.
+/// Populate `mdl`'s PFN array for a non-paged system buffer.
 ///
 /// # Safety
-/// `mdl` must be a live MDL from `IoAllocateMdl`, not locked or mapped.
-pub(crate) unsafe extern "C" fn MmBuildMdlForNonPagedPool(mdl: *mut MDL) {
-    // SAFETY: per the contract.
+/// `mdl` must be a live MDL from [`allocate_mdl`], not locked or mapped.
+pub(crate) unsafe fn build_mdl_for_non_paged_pool(mdl: *mut MDL) {
+    // SAFETY: caller guarantees `mdl` is a live MDL over non-paged memory.
     unsafe {
         let start = (*mdl).StartVa as u64;
         for i in 0..pages(mdl) {
@@ -912,39 +945,29 @@ pub(crate) unsafe extern "C" fn MmBuildMdlForNonPagedPool(mdl: *mut MDL) {
     }
 }
 
+/// [`MmBuildMdlForNonPagedPool`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-mmbuildmdlfornonpagedpool):
+/// fill in the pages of an MDL whose buffer is system memory that is
+/// never paged: pool, contiguous memory, a mapping of device memory.
+/// The buffer's own address is its system address. A buffer that is not
+/// all mapped stops the system.
+///
+/// # Safety
+/// `mdl` must be a live MDL from `IoAllocateMdl`, not locked or mapped.
+#[deprecated(
+    note = "NT export shim; interior code must call `io::mdl::build_mdl_for_non_paged_pool`"
+)]
+pub(crate) unsafe extern "C" fn MmBuildMdlForNonPagedPool(mdl: *mut MDL) {
+    // SAFETY: per the contract.
+    unsafe { build_mdl_for_non_paged_pool(mdl) };
+}
+
 /// `MM_ALLOCATE_REQUIRE_CONTIGUOUS_CHUNKS` and the flags NK has nothing
 /// to do for: memory is always zeroed, there is one node, nothing waits.
 const MM_ALLOCATE_REQUIRE_CONTIGUOUS_CHUNKS: u32 = 0x20;
 
-/// `MmAllocatePagesForMdl`: legacy wrapper around [`MmAllocatePagesForMdlEx`]
-/// with `MmCached` and `flags = 0` (imported by `dxgmms1.sys` / `dxgmms2.sys`).
-///
-/// # Safety
-/// As [`MmAllocatePagesForMdlEx`].
-pub(crate) unsafe extern "C" fn MmAllocatePagesForMdl(
-    low_address: i64,
-    high_address: i64,
-    skip_bytes: i64,
-    total_bytes: usize,
-) -> *mut MDL {
-    // SAFETY: per the contract.
-    unsafe { MmAllocatePagesForMdlEx(low_address, high_address, skip_bytes, total_bytes, 1, 0) }
-}
-
-/// [`MmAllocatePagesForMdlEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-mmallocatepagesformdlex):
-/// allocate zeroed physical pages in a range of physical addresses,
-/// mapped nowhere, and an MDL describing them. With a `skip_bytes`, the
-/// pages come in runs of that many bytes, each beginning at a multiple
-/// of it.
-///
-/// All of `total_bytes` or null: where Windows may return an MDL for
-/// fewer pages than asked, NK returns none. The caching type is checked
-/// and otherwise unused: it describes a mapping, and none is made here.
-///
-/// # Safety
-/// None beyond being called as a driver calls it; unsafe because it
-/// hands out memory the caller must give back with `MmFreePagesFromMdl`.
-pub(crate) unsafe extern "C" fn MmAllocatePagesForMdlEx(
+/// Allocate zeroed physical pages within `[low_address, high_address]` and
+/// return an MDL describing them, or null if the request cannot be satisfied.
+pub(crate) fn allocate_pages_for_mdl(
     low_address: i64,
     high_address: i64,
     skip_bytes: i64,
@@ -977,16 +1000,7 @@ pub(crate) unsafe extern "C" fn MmAllocatePagesForMdlEx(
     if flags & MM_ALLOCATE_REQUIRE_CONTIGUOUS_CHUNKS != 0 && !skip.is_power_of_two() {
         return core::ptr::null_mut();
     }
-    // SAFETY: an MDL for a buffer at no address, attached to no IRP.
-    let mdl = unsafe {
-        IoAllocateMdl(
-            core::ptr::null_mut(),
-            (total * PAGE_SIZE) as u32,
-            0,
-            0,
-            core::ptr::null_mut(),
-        )
-    };
+    let mdl = allocate_mdl(0, (total * PAGE_SIZE) as u32, false, None);
     if mdl.is_null() {
         return mdl;
     }
@@ -1005,7 +1019,7 @@ pub(crate) unsafe extern "C" fn MmAllocatePagesForMdlEx(
                 for i in 0..done {
                     memory::free_frames(memory::Pfn::new(pfns(mdl).add(i).read()).pa(), 1);
                 }
-                IoFreeMdl(mdl);
+                free_mdl(mdl);
             }
             return core::ptr::null_mut();
         };
@@ -1019,6 +1033,52 @@ pub(crate) unsafe extern "C" fn MmAllocatePagesForMdlEx(
     // SAFETY: the MDL just allocated.
     unsafe { (*mdl).MdlFlags |= MDL_PAGES_LOCKED };
     mdl
+}
+
+/// `MmAllocatePagesForMdl`: legacy wrapper around [`MmAllocatePagesForMdlEx`]
+/// with `MmCached` and `flags = 0` (imported by `dxgmms1.sys` / `dxgmms2.sys`).
+///
+/// # Safety
+/// As [`MmAllocatePagesForMdlEx`].
+pub(crate) unsafe extern "C" fn MmAllocatePagesForMdl(
+    low_address: i64,
+    high_address: i64,
+    skip_bytes: i64,
+    total_bytes: usize,
+) -> *mut MDL {
+    allocate_pages_for_mdl(low_address, high_address, skip_bytes, total_bytes, 1, 0)
+}
+
+/// [`MmAllocatePagesForMdlEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-mmallocatepagesformdlex):
+/// allocate zeroed physical pages in a range of physical addresses,
+/// mapped nowhere, and an MDL describing them. With a `skip_bytes`, the
+/// pages come in runs of that many bytes, each beginning at a multiple
+/// of it.
+///
+/// All of `total_bytes` or null: where Windows may return an MDL for
+/// fewer pages than asked, NK returns none. The caching type is checked
+/// and otherwise unused: it describes a mapping, and none is made here.
+///
+/// # Safety
+/// None beyond being called as a driver calls it; unsafe because it
+/// hands out memory the caller must give back with `MmFreePagesFromMdl`.
+#[deprecated(note = "NT export shim; interior code must call `io::mdl::allocate_pages_for_mdl`")]
+pub(crate) unsafe extern "C" fn MmAllocatePagesForMdlEx(
+    low_address: i64,
+    high_address: i64,
+    skip_bytes: i64,
+    total_bytes: usize,
+    cache_type: u32,
+    flags: u32,
+) -> *mut MDL {
+    allocate_pages_for_mdl(
+        low_address,
+        high_address,
+        skip_bytes,
+        total_bytes,
+        cache_type,
+        flags,
+    )
 }
 
 /// [`MmFreePagesFromMdl`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-mmfreepagesfrommdl):
@@ -1102,9 +1162,9 @@ pub(crate) fn release_chain(view: &super::irp::DrvIrp<'_>) {
                 drop(owned.take());
             } else {
                 if (*mdl).MdlFlags & MDL_PAGES_LOCKED != 0 {
-                    MmUnlockPages(mdl);
+                    unlock_pages(mdl);
                 }
-                IoFreeMdl(mdl);
+                free_mdl(mdl);
             }
             mdl = next;
         }
@@ -1127,17 +1187,14 @@ pub(crate) unsafe extern "C" fn MmAllocateNodePagesForMdlEx(
     _ideal_node: u32,
     flags: u32,
 ) -> *mut MDL {
-    // SAFETY: per the contract.
-    unsafe {
-        MmAllocatePagesForMdlEx(
-            low_address,
-            high_address,
-            skip_bytes,
-            total_bytes,
-            cache_type,
-            flags,
-        )
-    }
+    allocate_pages_for_mdl(
+        low_address,
+        high_address,
+        skip_bytes,
+        total_bytes,
+        cache_type,
+        flags,
+    )
 }
 
 /// [`MmAllocateMappingAddress`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-mmallocatemappingaddress):
@@ -1514,7 +1571,7 @@ pub(crate) unsafe extern "C" fn MmAdvanceMdl(mdl: *mut MDL, number_of_bytes: u32
             // mapping and unlock ALL previously locked pages — including tail
             // pages when `skip_pages < old_pages`.
             if mapped_dynamic {
-                unmap(mdl);
+                unmap_locked_pages(None, mdl);
                 (*mdl).MdlFlags &= !(MDL_MAPPED_TO_SYSTEM_VA | MDL_PARTIAL_HAS_BEEN_MAPPED);
                 (*mdl).MappedSystemVa = core::ptr::null_mut();
             } else if flags & (MDL_MAPPED_TO_SYSTEM_VA | MDL_SOURCE_IS_NONPAGED_POOL) != 0
@@ -1541,7 +1598,7 @@ pub(crate) unsafe extern "C" fn MmAdvanceMdl(mdl: *mut MDL, number_of_bytes: u32
             (*mdl).ByteCount = 0;
         } else if skip_pages > 0 {
             if mapped_dynamic {
-                unmap(mdl);
+                unmap_locked_pages(None, mdl);
                 (*mdl).MdlFlags &= !(MDL_MAPPED_TO_SYSTEM_VA | MDL_PARTIAL_HAS_BEEN_MAPPED);
             }
             if flags & MDL_PAGES_LOCKED != 0 {
@@ -1559,14 +1616,7 @@ pub(crate) unsafe extern "C" fn MmAdvanceMdl(mdl: *mut MDL, number_of_bytes: u32
             (*mdl).ByteOffset = rem_offset;
             (*mdl).ByteCount = new_count;
             if mapped_dynamic {
-                let mapped = MmMapLockedPagesSpecifyCache(
-                    mdl,
-                    KERNEL_MODE,
-                    1, // MmCached
-                    core::ptr::null_mut(),
-                    0,
-                    0,
-                );
+                let mapped = map_locked_pages(mdl, PreviousMode::Kernel, 1, false);
                 if mapped.is_null() {
                     return STATUS_INSUFFICIENT_RESOURCES;
                 }

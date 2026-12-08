@@ -274,7 +274,11 @@ unsafe fn pass_down(extension: *mut Extension, request: *mut IRP) -> NTSTATUS {
     unsafe {
         (*request).CurrentLocation += 1;
         (*request).CurrentStackLocation = (*request).CurrentStackLocation.add(1);
-        irp::IofCallDriver((*extension).lower, request)
+        irp::call_driver(
+            (*extension).lower,
+            request,
+            &crate::kcore::seh::Guard::Nothing,
+        )
     }
 }
 
@@ -284,7 +288,7 @@ unsafe fn pass_down(extension: *mut Extension, request: *mut IRP) -> NTSTATUS {
 /// # Safety
 /// Called as a dispatch routine.
 unsafe extern "C" fn dispatch_power(device: *mut DEVICE_OBJECT, request: *mut IRP) -> NTSTATUS {
-    irp::PoStartNextPowerIrp(request);
+    // `PoStartNextPowerIrp` is a no-op since Vista.
     // SAFETY: as in `dispatch_pnp`.
     unsafe {
         let extension = (*device).DeviceExtension.cast::<Extension>();
@@ -313,23 +317,19 @@ pub(crate) fn init() -> Result<(), &'static str> {
     let reported = crate::pnp::report_detected_device(SERVICE, Some("Internal"))
         .map_err(|_| "the HAL's device could not be reported")?;
     let make = |kind: Kind, characteristics: u32| -> Result<*mut DEVICE_OBJECT, &'static str> {
-        let mut made = core::ptr::null_mut();
-        // SAFETY: `driver` was created by `driver::builtin` above; no name of
-        // the HAL's choosing; `made` is writable.
-        let status = unsafe {
-            device::IoCreateDevice(
+        // SAFETY: `driver` was created by `driver::builtin` above.
+        let Ok(made) = (unsafe {
+            device::create_device(
                 driver,
                 size_of::<Extension>() as u32,
-                core::ptr::null(),
+                &[],
                 FILE_DEVICE_BUS_EXTENDER,
                 characteristics,
-                0,
-                &raw mut made,
+                false,
             )
-        };
-        if !nt_success(status) {
+        }) else {
             return Err("a device of the HAL's could not be made");
-        }
+        };
         // SAFETY: the device just made and its extension, which nothing
         // else knows yet.
         unsafe {
@@ -352,7 +352,10 @@ pub(crate) fn init() -> Result<(), &'static str> {
     // it is still initialising, as a driver's `AddDevice` does it, and
     // both are opened for requests after.
     unsafe {
-        let lower = device::IoAttachDeviceToDeviceStack(function, reported);
+        let lower = device::attach_to_stack(
+            &device::DevPtr::from_raw(function),
+            &device::DevPtr::from_raw(reported),
+        );
         if lower.is_null() {
             return Err("the HAL's device could not be attached");
         }

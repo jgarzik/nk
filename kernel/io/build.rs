@@ -71,16 +71,18 @@ unsafe fn buffered(request: &DrvIrp<'_>, len: usize, from: *const u8, copy: usiz
 /// # Safety
 /// `buffer` is valid kernel memory for `len` bytes until completion.
 unsafe fn direct(request: &DrvIrp<'_>, buffer: *mut c_void, len: u32, operation: u32) -> bool {
-    // SAFETY: per the contract; the MDL is the request's from here.
+    let described = mdl::allocate_mdl(buffer as usize, len, false, Some(request));
+    if described.is_null() {
+        return false;
+    }
+    // SAFETY: per the contract; `described` is a fresh MDL over `buffer..buffer + len`.
     unsafe {
-        let described = mdl::IoAllocateMdl(buffer, len, 0, 0, request.as_ptr());
-        !described.is_null()
-            && mdl::probe_and_lock(
-                described,
-                crate::syscall::capture::PreviousMode::Kernel,
-                operation,
-            )
-            .is_ok()
+        mdl::probe_and_lock(
+            described,
+            crate::syscall::capture::PreviousMode::Kernel,
+            operation,
+        )
+        .is_ok()
     }
 }
 
@@ -218,31 +220,31 @@ pub(crate) unsafe extern "C" fn IoBuildAsynchronousFsdRequest(
 /// Microsoft documents them. Null without memory, or if a direct
 /// method's buffer cannot be locked.
 ///
+/// Build an IOCTL or internal-IOCTL IRP for `dev`.
+///
 /// # Safety
-/// `device` is a live device object; the buffers are kernel memory
-/// valid for their lengths until the request completes, as are `event`
-/// and `status_block`.
-pub(crate) unsafe extern "C" fn IoBuildDeviceIoControlRequest(
+/// `input`, `output`, `event`, and `status_block` are valid kernel memory for
+/// their lengths until the request completes.
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn build_device_ioctl_request(
     code: u32,
-    device: *mut DEVICE_OBJECT,
+    dev: &DevPtr<'_>,
     input: *mut c_void,
     input_len: u32,
     output: *mut c_void,
     output_len: u32,
-    internal: u8,
+    internal: bool,
     event: *mut KEVENT,
     status_block: *mut IO_STATUS_BLOCK,
 ) -> *mut IRP {
-    // SAFETY: per the contract.
-    let dev = unsafe { DevPtr::from_raw(device) };
-    let Some(request) = new_request(&dev) else {
+    let Some(request) = new_request(dev) else {
         return core::ptr::null_mut();
     };
     let view = request.as_view();
     let location = view
         .next_location()
         .expect("fresh IOCTL IRP has a stack location");
-    location.set_major_function(if internal != 0 {
+    location.set_major_function(if internal {
         IRP_MJ_INTERNAL_DEVICE_CONTROL
     } else {
         IRP_MJ_DEVICE_CONTROL
@@ -260,14 +262,14 @@ pub(crate) unsafe extern "C" fn IoBuildDeviceIoControlRequest(
             } else {
                 // One system buffer serves both directions.
                 view.or_flags(IRP_BUFFERED_IO | IRP_DEALLOCATE_BUFFER);
-                // SAFETY: per the contract; `output` stays live until completion.
+                // SAFETY: caller guarantees `output` stays live until completion.
                 unsafe { view.set_user_buffer(output) };
                 if !output.is_null() {
                     view.or_flags(IRP_INPUT_OPERATION);
                     request.set_requestor_room(output_len as usize);
                 }
                 let len = input_len.max(output_len) as usize;
-                // SAFETY: per the contract.
+                // SAFETY: caller guarantees `input` is readable for `copied` bytes.
                 unsafe { buffered(&view, len, input.cast(), copied) }
             }
         }
@@ -279,16 +281,16 @@ pub(crate) unsafe extern "C" fn IoBuildDeviceIoControlRequest(
             };
             let input_ready = input.is_null() || {
                 view.or_flags(IRP_BUFFERED_IO | IRP_DEALLOCATE_BUFFER);
-                // SAFETY: per the contract.
+                // SAFETY: caller guarantees `input` is readable for `copied` bytes.
                 input_len == 0 || unsafe { buffered(&view, copied, input.cast(), copied) }
             };
-            // SAFETY: per the contract.
+            // SAFETY: caller guarantees `output` is valid for `output_len` bytes until completion.
             input_ready
                 && (output.is_null() || unsafe { direct(&view, output, output_len, operation) })
         }
         _ => {
             // METHOD_NEITHER: both addresses as they are.
-            // SAFETY: per the contract.
+            // SAFETY: caller guarantees `output` stays live until completion.
             unsafe { view.set_user_buffer(output) };
             location.set_param(3, input.addr() as u64);
             true
@@ -297,12 +299,48 @@ pub(crate) unsafe extern "C" fn IoBuildDeviceIoControlRequest(
     if !built {
         return core::ptr::null_mut();
     }
-    // SAFETY: per the contract; `status_block` and `event` stay live until completion.
+    // SAFETY: caller guarantees `status_block` and `event` stay live until completion.
     unsafe {
         view.set_user_iosb(status_block);
         view.set_user_event(event);
     }
     request.into_raw()
+}
+
+/// # Safety
+/// `device` is a live device object; the buffers are kernel memory
+/// valid for their lengths until the request completes, as are `event`
+/// and `status_block`.
+#[deprecated(
+    note = "NT export shim; interior code must call `io::build::build_device_ioctl_request`"
+)]
+pub(crate) unsafe extern "C" fn IoBuildDeviceIoControlRequest(
+    code: u32,
+    device: *mut DEVICE_OBJECT,
+    input: *mut c_void,
+    input_len: u32,
+    output: *mut c_void,
+    output_len: u32,
+    internal: u8,
+    event: *mut KEVENT,
+    status_block: *mut IO_STATUS_BLOCK,
+) -> *mut IRP {
+    // SAFETY: per the contract.
+    let dev = unsafe { DevPtr::from_raw(device) };
+    // SAFETY: per the contract.
+    unsafe {
+        build_device_ioctl_request(
+            code,
+            &dev,
+            input,
+            input_len,
+            output,
+            output_len,
+            internal != 0,
+            event,
+            status_block,
+        )
+    }
 }
 
 /// The completion routine of [`IoSynchronousCallDriver`]: tell the

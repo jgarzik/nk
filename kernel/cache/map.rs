@@ -464,19 +464,27 @@ pub(crate) fn extend_for(scm: &Scm, allocation: u64) -> Result<(), NTSTATUS> {
 /// once, when the shared cache map is deleted (at once if the file was
 /// not cached).
 ///
+/// Uninitialize the private cache map of a live `ObRef<FILE_OBJECT>` with no
+/// truncation size or completion event.
+pub(crate) fn uninitialize_cache_map_ref(
+    file_ref: &crate::object::object::ObRef<FILE_OBJECT>,
+) -> bool {
+    // SAFETY: `file_ref` holds a live reference to the `FILE_OBJECT`.
+    unsafe { uninitialize_cache_map(file_ref.as_ptr(), None, core::ptr::null_mut()) }
+}
+
+/// Uninitialize the cache map for `file`.
+///
 /// # Safety
-/// `file` is a live file object; `truncate` null or readable; `event`
-/// null or an initialised `CACHE_UNINITIALIZE_EVENT` that stays valid
-/// until signalled. At `PASSIVE_LEVEL`.
-pub(crate) unsafe extern "C" fn CcUninitializeCacheMap(
+/// `file` is a live file object; `event` is null or a live
+/// `CACHE_UNINITIALIZE_EVENT` valid until signalled. At `PASSIVE_LEVEL`.
+unsafe fn uninitialize_cache_map(
     file: *mut FILE_OBJECT,
-    truncate: *const i64,
+    truncate: Option<i64>,
     event: *mut CACHE_UNINITIALIZE_EVENT,
-) -> u8 {
+) -> bool {
     crate::kcore::irql::expect_passive("CcUninitializeCacheMap");
-    // SAFETY: per the contract.
-    let truncate = (!truncate.is_null()).then(|| unsafe { truncate.read_unaligned() });
-    // SAFETY: `file` is a live `FILE_OBJECT` from `CcUninitializeCacheMap`.
+    // SAFETY: `file` is a live `FILE_OBJECT`.
     let sop_ptr = unsafe { (*file).SectionObjectPointer.cast() };
     // SAFETY: `sop_ptr` is null or a live `SECTION_OBJECT_POINTERS` attached to `file`.
     let sop = unsafe { section::Sop::from_driver(sop_ptr) };
@@ -566,7 +574,7 @@ pub(crate) unsafe extern "C" fn CcUninitializeCacheMap(
             }
             if !event.is_null() {
                 // SAFETY: the caller's event.
-                unsafe { signal(event) };
+                signal(unsafe { &mut *event });
             }
             false
         }
@@ -575,8 +583,8 @@ pub(crate) unsafe extern "C" fn CcUninitializeCacheMap(
             // `&Scm` reference survives into `delete`.
             unsafe { delete(scm_ptr) };
             if !event.is_null() {
-                // SAFETY: as above.
-                unsafe { signal(event) };
+                // SAFETY: the caller's event.
+                signal(unsafe { &mut *event });
             }
             true
         }
@@ -590,18 +598,28 @@ pub(crate) unsafe extern "C" fn CcUninitializeCacheMap(
         "uninitialize {file:p}: {}",
         if deleted { "deleted" } else { "kept" }
     ));
-    u8::from(deleted)
+    deleted
+}
+
+/// # Safety
+/// `file` is a live file object; `truncate` null or readable; `event`
+/// null or an initialised `CACHE_UNINITIALIZE_EVENT` that stays valid
+/// until signalled. At `PASSIVE_LEVEL`.
+pub(crate) unsafe extern "C" fn CcUninitializeCacheMap(
+    file: *mut FILE_OBJECT,
+    truncate: *const i64,
+    event: *mut CACHE_UNINITIALIZE_EVENT,
+) -> u8 {
+    // SAFETY: per the contract.
+    let truncate = (!truncate.is_null()).then(|| unsafe { truncate.read_unaligned() });
+    // SAFETY: per the contract.
+    u8::from(unsafe { uninitialize_cache_map(file, truncate, event) })
 }
 
 /// Signal an uninitialize event.
-///
-/// # Safety
-/// `event` is a live `CACHE_UNINITIALIZE_EVENT`.
-unsafe fn signal(event: *mut CACHE_UNINITIALIZE_EVENT) {
-    let ev = event
-        .wrapping_byte_add(core::mem::offset_of!(CACHE_UNINITIALIZE_EVENT, Event))
-        .cast();
-    // SAFETY: `event` is a live `CACHE_UNINITIALIZE_EVENT` from the caller.
+fn signal(event: &mut CACHE_UNINITIALIZE_EVENT) {
+    let ev = (&raw mut event.Event).cast();
+    // SAFETY: `event` is a live exclusive `CACHE_UNINITIALIZE_EVENT`.
     unsafe { crate::kcore::wait::set_event_raw(ev, 0) };
 }
 
@@ -667,7 +685,8 @@ pub(crate) unsafe fn delete(scm_ptr: *mut Scm) {
             // SAFETY: `event` is a live `CACHE_UNINITIALIZE_EVENT` until signalled; read `Next` first.
             let next = unsafe { (*event).Next };
             // SAFETY: `event` is a live `CACHE_UNINITIALIZE_EVENT` detached from `scm.uninit_events`.
-            unsafe { signal(event) };
+            // SAFETY: caller's event is live until signalled.
+            signal(unsafe { &mut *event });
             event = next;
         }
         let file = scm.file_object.peek_acquire();

@@ -979,7 +979,7 @@ unsafe fn query_file_size_object(file_obj: *mut FILE_OBJECT) -> Result<u64, NTST
 /// Create a file-backed `SECTION_TYPE` object (data or `SEC_IMAGE`) directly
 /// from a live `FILE_OBJECT`, acquiring the file via
 /// `FsRtlAcquireFileForNtCreateSection` around section attachment.
-fn create_file_section_from_object(
+pub(crate) fn create_file_section_from_object(
     file: &object::ObRef<FILE_OBJECT>,
     max_size_opt: Option<u64>,
     section_page_protection: u32,

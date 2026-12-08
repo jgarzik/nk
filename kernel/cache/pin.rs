@@ -365,7 +365,12 @@ unsafe fn unpin_obcb(address: usize, release_resources: bool) {
                         // SAFETY: child BCBs stay live while `ob` is pinned.
                         let res = unsafe { (**b).resource() };
                         // SAFETY: `res` was acquired when `ob` pinned or promoted this child.
-                        unsafe { resource::ExReleaseResourceLite(res) };
+                        unsafe {
+                            resource::release_for_thread(
+                                res,
+                                crate::kcore::thread::current() as usize,
+                            )
+                        };
                     }
                 }
             } else if !ob.parent.is_null() {
@@ -376,7 +381,9 @@ unsafe fn unpin_obcb(address: usize, release_resources: bool) {
                     // SAFETY: root's child BCBs stay live while `ob` holds its parent ref.
                     let res = unsafe { (**b).resource() };
                     // SAFETY: `res` was acquired when `ob` was promoted.
-                    unsafe { resource::ExReleaseResourceLite(res) };
+                    unsafe {
+                        resource::release_for_thread(res, crate::kcore::thread::current() as usize)
+                    };
                 }
             }
         }
@@ -499,45 +506,80 @@ unsafe extern "C" fn nk_cc_map_data(
     let scm = unsafe { cached(file, "CcMapData") };
     // SAFETY: `offset` is a readable `LARGE_INTEGER` pointer from `CcMapData`.
     let off = unsafe { read_offset(offset) };
-    // SAFETY: `bcb_out` and `buffer_out` are writable output pointers from `CcMapData`.
-    let r = unsafe { map_data(scm, off, length, flags, bcb_out, buffer_out) };
+    if flags & MAP_WAIT == 0 {
+        // SAFETY: `buffer_out` is writable per contract (CcPinFileData clears it first).
+        unsafe { buffer_out.write(0) };
+    }
+    let r = map_data(scm, off, length, flags);
     // SAFETY: `context` is the live caller frame from `nk_with_caller_context`.
-    u8::from(unsafe { or_raise(context, r) })
+    match unsafe { or_raise(context, r) } {
+        Some((mapped, va)) => {
+            let handle = mapped.into_driver_handle();
+            // SAFETY: `bcb_out` and `buffer_out` are writable output pointers from `CcMapData`.
+            unsafe { bcb_out.write(handle) };
+            // SAFETY: `buffer_out` is a writable output pointer from `CcMapData`.
+            unsafe { buffer_out.write(va) };
+            1
+        }
+        None => 0,
+    }
 }
 
-/// `CcMapData`.
-///
-/// # Safety
-/// `bcb_out` and `buffer_out` are writable.
-unsafe fn map_data(
+/// RAII owner of a mapped cache range (`vacb::MappedView` or cross-view OBCB)
+/// that automatically unmaps/unpins on error or SEH unwind until handed to a
+/// driver via [`Self::into_driver_handle`].
+enum MappedInner {
+    View(vacb::MappedView),
+    Obcb(usize),
+}
+
+struct MappedHandle(Option<MappedInner>);
+
+impl MappedHandle {
+    fn view(v: vacb::MappedView) -> Self {
+        Self(Some(MappedInner::View(v)))
+    }
+
+    fn obcb(h: usize) -> Self {
+        Self(Some(MappedInner::Obcb(h)))
+    }
+
+    fn into_driver_handle(mut self) -> usize {
+        match self.0.take().expect("MappedHandle still owned") {
+            MappedInner::View(v) => v.into_driver_handle(),
+            MappedInner::Obcb(h) => h,
+        }
+    }
+}
+
+impl Drop for MappedHandle {
+    fn drop(&mut self) {
+        if let Some(MappedInner::Obcb(h)) = self.0.take() {
+            // SAFETY: `h` is an owned OBCB handle produced by `pin_multi_view`.
+            unsafe { unpin_obcb(h, true) };
+        }
+    }
+}
+
+/// `CcMapData` core: returns `Ok(Some((mapped, va)))` on success or `Ok(None)`
+/// when non-blocking wait is refused.
+fn map_data(
     scm: &Scm,
     offset: u64,
     length: u32,
     flags: u32,
-    bcb_out: *mut usize,
-    buffer_out: *mut usize,
-) -> Result<bool, NTSTATUS> {
+) -> Result<Option<(MappedHandle, usize)>, NTSTATUS> {
     let wait = flags & MAP_WAIT != 0;
-    if !wait {
-        // SAFETY: per the contract (CcPinFileData clears it first).
-        unsafe { buffer_out.write(0) };
-    }
     let Some(v) = vacb::get_va_wait(scm, offset, wait)? else {
-        return Ok(false);
+        return Ok(None);
     };
     if length > v.left() {
         // Cross-view map: release single VACB and return a contiguous `Obcb`.
         drop(v);
-        return match pin_multi_view(scm, offset, length, flags, Use::ReadOnly, "CcMapData")? {
-            Some((handle, va)) => {
-                // SAFETY: `bcb_out` is a writable output pointer from `CcMapData`.
-                unsafe { bcb_out.write(handle) };
-                // SAFETY: `buffer_out` is a writable output pointer from `CcMapData`.
-                unsafe { buffer_out.write(va) };
-                Ok(true)
-            }
-            None => Ok(false),
-        };
+        return Ok(
+            pin_multi_view(scm, offset, length, flags, Use::ReadOnly, "CcMapData")?
+                .map(|(h, va)| (MappedHandle::obcb(h), va)),
+        );
     }
     let va = v.va();
     seh::drop_on_unwind(Cell::new(Some(v)), |view_slot| {
@@ -555,17 +597,10 @@ unsafe fn map_data(
         };
         match resident {
             Ok(true) => {
-                let handle = view_slot
-                    .take()
-                    .expect("MappedView held")
-                    .into_driver_handle();
-                // SAFETY: `bcb_out` is a writable output pointer from `CcMapData`.
-                unsafe { bcb_out.write(handle) };
-                // SAFETY: `buffer_out` is a writable output pointer from `CcMapData`.
-                unsafe { buffer_out.write(va) };
-                Ok(true)
+                let view = view_slot.take().expect("MappedView held");
+                Ok(Some((MappedHandle::view(view), va)))
             }
-            Ok(false) => Ok(false),
+            Ok(false) => Ok(None),
             Err(status) => Err(status),
         }
     })
@@ -734,14 +769,14 @@ fn pin_file_data(
         // SAFETY: pinned by `pinned`, so live.
         let b = unsafe { bcb_nn.as_ref() };
         if takes_resource {
-            let got = if flags & PIN_EXCLUSIVE != 0 {
-                // SAFETY: `b.resource()` was initialized when `b` was created.
-                unsafe { resource::ExAcquireResourceExclusiveLite(b.resource(), u8::from(wait)) }
+            let how = if flags & PIN_EXCLUSIVE != 0 {
+                None
             } else {
-                // SAFETY: `b.resource()` was initialized when `b` was created.
-                unsafe { resource::ExAcquireSharedStarveExclusive(b.resource(), u8::from(wait)) }
+                Some(nk_executive::resource::Shared::StarveExclusive)
             };
-            if got == 0 {
+            // SAFETY: `b.resource()` was initialized when `b` was created.
+            let got = unsafe { resource::acquire(b.resource(), wait, how) };
+            if !got {
                 return Ok(None);
             }
             pinned.release_resource = true;
@@ -787,7 +822,9 @@ unsafe fn unpin(bcb: *mut Bcb, release_resource: bool) {
         let b = unsafe { &*bcb };
         if release_resource {
             // SAFETY: the pin took it on this thread.
-            unsafe { resource::ExReleaseResourceLite(b.resource()) };
+            unsafe {
+                resource::release_for_thread(b.resource(), crate::kcore::thread::current() as usize)
+            };
         }
         // SAFETY: a BCB names its live map.
         let scm = unsafe { &*b.scm };
@@ -954,19 +991,20 @@ unsafe extern "C" fn nk_cc_pin_mapped_data(
                 let child = targets[i].0;
                 // SAFETY: child BCBs stay live while `ob` is pinned.
                 let res = unsafe { (*child).resource() };
-                let got = if exclusive {
-                    // SAFETY: `res` is the initialized `ERESOURCE` of live child BCB `child`.
-                    unsafe { resource::ExAcquireResourceExclusiveLite(res, u8::from(wait)) }
+                let how = if exclusive {
+                    None
                 } else {
-                    // SAFETY: `res` is the initialized `ERESOURCE` of live child BCB `child`.
-                    unsafe { resource::ExAcquireSharedStarveExclusive(res, u8::from(wait)) }
+                    Some(nk_executive::resource::Shared::StarveExclusive)
                 };
-                if got == 0 {
+                // SAFETY: `res` is the initialized `ERESOURCE` of live child BCB `child`.
+                let got = unsafe { resource::acquire(res, wait, how) };
+                if !got {
+                    let me = crate::kcore::thread::current() as usize;
                     for item in targets.iter().take(i).rev() {
                         // SAFETY: child BCBs stay live while `ob` is pinned.
                         let res = unsafe { (*item.0).resource() };
                         // SAFETY: we acquired `res` in an earlier iteration of this loop.
-                        unsafe { resource::ExReleaseResourceLite(res) };
+                        unsafe { resource::release_for_thread(res, me) };
                     }
                     return 0;
                 }
@@ -975,11 +1013,12 @@ unsafe extern "C" fn nk_cc_pin_mapped_data(
                 // Another thread promoted this `Obcb` while we were
                 // acquiring child resources; release our duplicate holds
                 // so `CcUnpinData` never leaks a shared acquisition.
+                let me = crate::kcore::thread::current() as usize;
                 for item in targets.iter().rev() {
                     // SAFETY: child BCBs stay live while `ob` is pinned.
                     let res = unsafe { (*item.0).resource() };
                     // SAFETY: we acquired `res` above and lost the promotion race.
-                    unsafe { resource::ExReleaseResourceLite(res) };
+                    unsafe { resource::release_for_thread(res, me) };
                 }
             }
         }
@@ -1045,25 +1084,12 @@ unsafe extern "C" fn nk_cc_prepare_pin_write(
         // range without creating a BCB or acquiring a BCB resource so the
         // caller (e.g. NTFS LFS) tracks dirty state itself and may call
         // `CcUnpinData` from any thread.
-        let mut handle = 0usize;
-        let mut buffer = 0usize;
         let map_flags = (flags & MAP_WAIT) | MAP_NO_READ;
-        // SAFETY: `handle` and `buffer` are live stack outputs for `map_data`.
-        let map_res = unsafe {
-            map_data(
-                scm,
-                off,
-                length,
-                map_flags,
-                &raw mut handle,
-                &raw mut buffer,
-            )
-        };
+        let map_res = map_data(scm, off, length, map_flags);
         // SAFETY: `context` is the live caller frame from `nk_with_caller_context`.
-        let mapped = unsafe { or_raise(context, map_res) };
-        if !mapped {
+        let Some((mapped, buffer)) = (unsafe { or_raise(context, map_res) }) else {
             return 0;
-        }
+        };
         if flags & PIN_NO_READ == 0 {
             let mode = if flags & PIN_WAIT != 0 {
                 Resident::WillOverwrite
@@ -1072,14 +1098,9 @@ unsafe extern "C" fn nk_cc_prepare_pin_write(
             };
             match cache::make_resident(buffer, length as usize, mode) {
                 Ok(true) => {}
-                Ok(false) => {
-                    // SAFETY: `handle` was returned by `map_data` above.
-                    unsafe { CcUnpinData(handle as *mut c_void) };
-                    return 0;
-                }
+                Ok(false) => return 0,
                 Err(status) => {
-                    // SAFETY: `handle` was returned by `map_data` above.
-                    unsafe { CcUnpinData(handle as *mut c_void) };
+                    drop(mapped);
                     // SAFETY: `context` is the live caller frame from `nk_with_caller_context`.
                     unsafe { or_raise::<()>(context, Err(status)) };
                     return 0;
@@ -1090,6 +1111,7 @@ unsafe extern "C" fn nk_cc_prepare_pin_write(
             // SAFETY: `buffer` is a mapped cache view of at least `length` writable bytes.
             unsafe { core::ptr::write_bytes(buffer as *mut u8, 0, length as usize) };
         }
+        let handle = mapped.into_driver_handle();
         // SAFETY: `bcb_out` is a writable output pointer from `CcPreparePinWrite`.
         unsafe { bcb_out.write(handle) };
         // SAFETY: `buffer_out` is a writable output pointer from `CcPreparePinWrite`.
@@ -1105,7 +1127,7 @@ unsafe extern "C" fn nk_cc_prepare_pin_write(
                 unsafe { core::ptr::write_bytes(buffer as *mut u8, 0, length as usize) };
             }
             // SAFETY: `handle` was pinned above.
-            unsafe { CcSetDirtyPinnedData(handle as *mut c_void, core::ptr::null()) };
+            unsafe { set_dirty_pinned_data(handle, None) };
             // SAFETY: `bcb_out` is a writable output pointer from `CcPreparePinWrite`.
             unsafe { bcb_out.write(handle) };
             // SAFETY: `buffer_out` is a writable output pointer from `CcPreparePinWrite`.
@@ -1192,6 +1214,31 @@ pub(crate) fn set_clean(b: &Bcb) -> (bool, i64, i64) {
     (was_dirty, oldest, newest)
 }
 
+/// Mark a pinned BCB or OBCB handle dirty, optionally recording `lsn`.
+///
+/// # Safety
+/// `handle` is a live BCB or OBCB handle returned by pin routines.
+unsafe fn set_dirty_pinned_data(handle: usize, lsn: Option<i64>) {
+    // SAFETY: caller guarantees `handle` is a live BCB or OBCB handle.
+    match unsafe { kind(handle) } {
+        Handle::Bcb => {
+            // SAFETY: `handle` is a live BCB handle.
+            set_dirty(unsafe { bcb_of(handle, "CcSetDirtyPinnedData") }, lsn);
+        }
+        Handle::Obcb => {
+            // SAFETY: `handle` is a live OBCB handle.
+            let ob = obcb_root(unsafe { obcb_of(handle) });
+            for (child, _) in &ob.bcbs {
+                // SAFETY: child BCBs live while `ob` is pinned.
+                set_dirty(unsafe { &**child }, lsn);
+            }
+        }
+        other => cache_manager_bugcheck(format_args!(
+            "CcSetDirtyPinnedData was given {handle:#x} ({other:?})"
+        )),
+    }
+}
+
 /// [`CcSetDirtyPinnedData`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ccsetdirtypinneddata):
 /// the pinned range is dirty. Nothing reaches the memory manager until
 /// the range is written.
@@ -1202,23 +1249,7 @@ pub(crate) unsafe extern "C" fn CcSetDirtyPinnedData(bcb: *mut c_void, lsn: *con
     // SAFETY: per caller contract.
     let lsn = (!lsn.is_null()).then(|| unsafe { lsn.read_unaligned() });
     // SAFETY: per caller contract.
-    match unsafe { kind(bcb.addr()) } {
-        Handle::Bcb => {
-            // SAFETY: `bcb` is a live BCB handle.
-            set_dirty(unsafe { bcb_of(bcb.addr(), "CcSetDirtyPinnedData") }, lsn);
-        }
-        Handle::Obcb => {
-            // SAFETY: `bcb` is a live OBCB handle.
-            let ob = obcb_root(unsafe { obcb_of(bcb.addr()) });
-            for (child, _) in &ob.bcbs {
-                // SAFETY: child BCBs live while `ob` is pinned.
-                set_dirty(unsafe { &**child }, lsn);
-            }
-        }
-        other => cache_manager_bugcheck(format_args!(
-            "CcSetDirtyPinnedData was given {bcb:p} ({other:?})"
-        )),
-    }
+    unsafe { set_dirty_pinned_data(bcb.addr(), lsn) };
 }
 
 /// [`CcUnpinData`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ccunpindata):
@@ -1245,7 +1276,7 @@ pub(crate) unsafe extern "C" fn CcUnpinData(bcb: *mut c_void) {
                 scm.with_bcbs(|_, _| b.uses_resource.get())
             };
             // SAFETY: `bcb` is a live BCB handle owned by this unpin.
-            unsafe { unpin(bcb.cast::<Bcb>(), release_resource) };
+            unsafe { unpin(bcb.cast(), release_resource) };
         }
         Handle::Obcb => {
             // SAFETY: `bcb` is a live OBCB handle owned by this unpin.
@@ -1584,7 +1615,7 @@ pub(crate) fn take_dirty_run(
         let b = unsafe { &*ptr };
         if takes {
             // SAFETY: the BCB's resource.
-            unsafe { resource::ExAcquireResourceExclusiveLite(b.resource(), 1) };
+            unsafe { resource::acquire(b.resource(), true, None) };
         }
         if b.vacb.load(Ordering::Acquire) != NO_VACB {
             cache::set_range_modified(b.base(), b.byte_length() as usize);

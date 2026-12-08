@@ -14,7 +14,7 @@
 #![allow(non_snake_case)]
 
 use crate::io::irp;
-use crate::kcore::mutex::{acquire_fast_mutex_unsafe, init_fast_mutex, release_fast_mutex_unsafe};
+use crate::kcore::mutex::{FastMutexMode, acquire_fast_mutex, init_fast_mutex, release_fast_mutex};
 use crate::kcore::seh::{self, Guard};
 use crate::kcore::thread;
 use crate::kcore::{Rank, SpinLock, thread::Thread};
@@ -136,7 +136,7 @@ impl NotifySyncGuard {
                 .wrapping_byte_add(core::mem::offset_of!(Sync, mutex))
                 .cast::<FAST_MUTEX>();
             // SAFETY: `sync` is an initialized `REAL_NOTIFY_SYNC` at <= APC_LEVEL in a critical region.
-            unsafe { acquire_fast_mutex_unsafe(mutex_ptr) };
+            unsafe { acquire_fast_mutex(mutex_ptr, FastMutexMode::Unsafe) };
             owner.store(me, Ordering::Release);
         }
         // SAFETY: current thread owns `s.mutex`, giving exclusive access to `count`.
@@ -165,7 +165,7 @@ impl Drop for NotifySyncGuard {
                 .wrapping_byte_add(core::mem::offset_of!(Sync, mutex))
                 .cast::<FAST_MUTEX>();
             // SAFETY: current thread holds `s.mutex` and is releasing its final recursion level.
-            unsafe { release_fast_mutex_unsafe(mutex_ptr) };
+            unsafe { release_fast_mutex(mutex_ptr, false) };
             crate::kcore::mutex::leave_critical_region();
         }
     }
@@ -236,8 +236,8 @@ unsafe fn arm_notify_irp(watch_id: u64, irp_ptr: *mut IRP) -> bool {
 /// # Safety
 /// Invoked by `IoCancelIrp` with `IoCancelSpinLock` held and `irp_ptr` live.
 unsafe extern "C" fn cancel_notify_irp(_device: *mut DEVICE_OBJECT, irp_ptr: *mut IRP) {
-    // SAFETY: release `IoCancelSpinLock` before acquiring `ACTIVE_NOTIFY_IRPS`.
-    unsafe { irp::IoReleaseCancelSpinLock((*irp_ptr).CancelIrql) };
+    // SAFETY: `irp_ptr` is live; release `IoCancelSpinLock` before acquiring `ACTIVE_NOTIFY_IRPS`.
+    irp::release_cancel_lock(unsafe { (*irp_ptr).CancelIrql });
     let irp_addr = irp_ptr.addr();
     let owned = {
         let mut table = ACTIVE_NOTIFY_IRPS.lock();
@@ -257,7 +257,7 @@ unsafe extern "C" fn cancel_notify_irp(_device: *mut DEVICE_OBJECT, irp_ptr: *mu
             };
         }
         // SAFETY: we exclusively own `irp_ptr` for completion.
-        unsafe { irp::IofCompleteRequest(irp_ptr, 1) };
+        unsafe { irp::complete(irp_ptr, 1) };
     }
 }
 
@@ -291,13 +291,11 @@ unsafe fn irp_output_view<'a>(
     } else if !mdl.is_null() {
         // SAFETY: `mdl` is a non-null locked MDL attached to `irp_ptr`.
         unsafe {
-            crate::io::mdl::MmMapLockedPagesSpecifyCache(
+            crate::io::mdl::map_locked_pages(
                 mdl,
-                0, // KernelMode
+                crate::syscall::capture::PreviousMode::Kernel,
                 1, // MmCached
-                core::ptr::null_mut(),
-                0,
-                16, // NormalPagePriority
+                false,
             )
         }
         .cast::<u8>()
@@ -327,7 +325,7 @@ unsafe fn complete_all(items: Vec<NotifyCompletion>) {
             };
         }
         // SAFETY: caller exclusively owns `item.irp` for completion.
-        unsafe { irp::IofCompleteRequest(item.irp, 1) };
+        unsafe { irp::complete(item.irp, 1) };
     });
 }
 
@@ -507,7 +505,7 @@ pub(crate) unsafe extern "C" fn FsRtlNotifyFullChangeDirectory(
 ) {
     // SAFETY: per caller contract.
     unsafe {
-        FsRtlNotifyFilterChangeDirectory(
+        notify_filter_change_directory(
             notify_sync,
             notify_list,
             fs_context,
@@ -523,14 +521,13 @@ pub(crate) unsafe extern "C" fn FsRtlNotifyFullChangeDirectory(
     }
 }
 
-/// [`FsRtlNotifyFilterChangeDirectory`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtlnotifyfilterchangedirectory):
-/// register a directory watch on `notify_list`, complete immediately if buffered
-/// changes already exist, or pend `notify_irp` with a cancel routine.
+/// Core directory-watch registration/service implementation shared by the
+/// `FsRtlNotify*ChangeDirectory*` DDIs.
 ///
 /// # Safety
 /// Caller supplies valid `notify_sync`, `notify_list`, and optional `notify_irp`.
 #[allow(clippy::too_many_arguments)]
-pub(crate) unsafe extern "C" fn FsRtlNotifyFilterChangeDirectory(
+unsafe fn notify_filter_change_directory(
     notify_sync: *mut c_void,
     notify_list: *mut LIST_ENTRY,
     fs_context: *mut c_void,
@@ -553,7 +550,7 @@ pub(crate) unsafe extern "C" fn FsRtlNotifyFilterChangeDirectory(
                 };
             }
             // SAFETY: `notify_irp` is exclusively owned by caller for completion.
-            unsafe { irp::IofCompleteRequest(notify_irp, 1) };
+            unsafe { irp::complete(notify_irp, 1) };
         }
         return;
     }
@@ -691,6 +688,44 @@ pub(crate) unsafe extern "C" fn FsRtlNotifyFilterChangeDirectory(
     }
 }
 
+/// [`FsRtlNotifyFilterChangeDirectory`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtlnotifyfilterchangedirectory):
+/// register a directory watch on `notify_list`, complete immediately if buffered
+/// changes already exist, or pend `notify_irp` with a cancel routine.
+///
+/// # Safety
+/// Caller supplies valid `notify_sync`, `notify_list`, and optional `notify_irp`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe extern "C" fn FsRtlNotifyFilterChangeDirectory(
+    notify_sync: *mut c_void,
+    notify_list: *mut LIST_ENTRY,
+    fs_context: *mut c_void,
+    full_directory_name: *const UNICODE_STRING,
+    watch_tree: u8,
+    ignore_buffer: u8,
+    completion_filter: u32,
+    notify_irp: *mut IRP,
+    traverse_callback: *mut c_void,
+    subject_context: *mut c_void,
+    filter_callback: *mut c_void,
+) {
+    // SAFETY: per caller contract.
+    unsafe {
+        notify_filter_change_directory(
+            notify_sync,
+            notify_list,
+            fs_context,
+            full_directory_name,
+            watch_tree,
+            ignore_buffer,
+            completion_filter,
+            notify_irp,
+            traverse_callback,
+            subject_context,
+            filter_callback,
+        );
+    }
+}
+
 /// `FsRtlNotifyFilterChangeDirectoryLite` (9 args, used by Win10 `ntfs.sys` for
 /// lightweight / extended directory change notifications and dismount flush).
 ///
@@ -762,7 +797,7 @@ pub(crate) unsafe extern "C" fn FsRtlNotifyFilterChangeDirectoryLite(
     };
     // SAFETY: per caller contract.
     unsafe {
-        FsRtlNotifyFilterChangeDirectory(
+        notify_filter_change_directory(
             notify_sync,
             notify_list,
             fs_context,
@@ -796,7 +831,7 @@ pub(crate) unsafe extern "C" fn FsRtlNotifyFullReportChange(
 ) {
     // SAFETY: per caller contract.
     unsafe {
-        FsRtlNotifyFilterReportChange(
+        notify_filter_report_change(
             notify_sync,
             notify_list,
             full_target_name,
@@ -811,14 +846,13 @@ pub(crate) unsafe extern "C" fn FsRtlNotifyFullReportChange(
     }
 }
 
-/// [`FsRtlNotifyFilterReportChange`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtlnotifyfilterreportchange):
-/// match a reported file-system change against every watch on `notify_list`,
-/// completing waiting IRPs or buffering records when no IRP is waiting.
+/// Core directory-change report implementation shared by the
+/// `FsRtlNotify*ReportChange*` DDIs.
 ///
 /// # Safety
 /// Caller supplies valid `notify_sync`, `notify_list`, and `full_target_name`.
 #[allow(clippy::too_many_arguments)]
-pub(crate) unsafe extern "C" fn FsRtlNotifyFilterReportChange(
+unsafe fn notify_filter_report_change(
     notify_sync: *mut c_void,
     notify_list: *mut LIST_ENTRY,
     full_target_name: *const UNICODE_STRING,
@@ -1024,6 +1058,42 @@ pub(crate) unsafe extern "C" fn FsRtlNotifyFilterReportChange(
     unsafe { complete_all(completions) };
 }
 
+/// [`FsRtlNotifyFilterReportChange`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtlnotifyfilterreportchange):
+/// match a reported file-system change against every watch on `notify_list`,
+/// completing waiting IRPs or buffering records when no IRP is waiting.
+///
+/// # Safety
+/// Caller supplies valid `notify_sync`, `notify_list`, and `full_target_name`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe extern "C" fn FsRtlNotifyFilterReportChange(
+    notify_sync: *mut c_void,
+    notify_list: *mut LIST_ENTRY,
+    full_target_name: *const UNICODE_STRING,
+    target_name_offset: u16,
+    stream_name: *const UNICODE_STRING,
+    normalized_parent_name: *const UNICODE_STRING,
+    filter_match: u32,
+    action: u32,
+    target_context: *mut c_void,
+    filter_context: *mut c_void,
+) {
+    // SAFETY: per caller contract.
+    unsafe {
+        notify_filter_report_change(
+            notify_sync,
+            notify_list,
+            full_target_name,
+            target_name_offset,
+            stream_name,
+            normalized_parent_name,
+            filter_match,
+            action,
+            target_context,
+            filter_context,
+        );
+    }
+}
+
 /// `FsRtlNotifyFilterReportChangeLiteEx` (10 args, used by Win10 `ntfs.sys`).
 ///
 /// # Safety
@@ -1043,7 +1113,7 @@ pub(crate) unsafe extern "C" fn FsRtlNotifyFilterReportChangeLiteEx(
 ) {
     // SAFETY: per caller contract.
     unsafe {
-        FsRtlNotifyFilterReportChange(
+        notify_filter_report_change(
             notify_sync,
             notify_list,
             full_target_name,

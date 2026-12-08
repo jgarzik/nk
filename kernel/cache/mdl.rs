@@ -12,7 +12,7 @@ use super::flush::{flush_scm, set_dirty_in_mask};
 use super::vacb;
 use super::{MASTER, Scm, cached, io_status, or_raise, pcm_of};
 use crate::arch::seh::{Context, fourth_argument, stack_argument};
-use crate::io::mdl::{IoAllocateMdl, IoFreeMdl, MmUnlockPages, probe_and_lock};
+use crate::io::mdl::{allocate_mdl, free_mdl, probe_and_lock, unlock_pages};
 use crate::kcore::seh::{self, Guard};
 use crate::memory::cache::{self, Resident};
 use core::cell::Cell;
@@ -38,9 +38,9 @@ impl OwnedMdl {
 impl Drop for OwnedMdl {
     fn drop(&mut self) {
         // SAFETY: `self.0` is an exclusively owned locked MDL allocated by `lock_range`.
-        unsafe { MmUnlockPages(self.0) };
+        unsafe { unlock_pages(self.0) };
         // SAFETY: `self.0` was unlocked above and is exclusively owned.
-        unsafe { IoFreeMdl(self.0) };
+        unsafe { free_mdl(self.0) };
     }
 }
 
@@ -107,10 +107,7 @@ fn lock_range(
             let part = u64::from(v.left()).min(end - at);
             let mdl = seh::drop_on_unwind(v, |v| {
                 prepare(v.va(), part as usize)?;
-                // SAFETY: the view's pages, mapped while it is held.
-                let mdl = unsafe {
-                    IoAllocateMdl(v.va() as *mut _, part as u32, 0, 0, core::ptr::null_mut())
-                };
+                let mdl = allocate_mdl(v.va(), part as u32, false, None);
                 if mdl.is_null() {
                     return Err(STATUS_INSUFFICIENT_RESOURCES);
                 }
@@ -125,7 +122,7 @@ fn lock_range(
                     Ok(()) => Ok(OwnedMdl(mdl)),
                     Err(status) => {
                         // SAFETY: ours, not locked.
-                        unsafe { IoFreeMdl(mdl) };
+                        unsafe { free_mdl(mdl) };
                         Err(io_status(status))
                     }
                 }
@@ -146,9 +143,9 @@ unsafe fn release_chain(mut chain: *mut MDL) {
         // SAFETY: `chain` is a live locked MDL from this module; read `Next` before freeing.
         let next = unsafe { (*chain).Next };
         // SAFETY: `chain` is a locked MDL from this module.
-        unsafe { MmUnlockPages(chain) };
+        unsafe { unlock_pages(chain) };
         // SAFETY: `chain` was unlocked above and is owned by this release pass.
-        unsafe { IoFreeMdl(chain) };
+        unsafe { free_mdl(chain) };
         chain = next;
     }
 }
@@ -417,9 +414,9 @@ pub(crate) unsafe fn mdl_write_complete2(
         // SAFETY: `chain` is a locked MDL of the chain; read `Next` before freeing.
         let next = unsafe { (*chain).Next };
         // SAFETY: `chain` is a locked MDL of the chain.
-        unsafe { MmUnlockPages(chain) };
+        unsafe { unlock_pages(chain) };
         // SAFETY: `chain` was unlocked above.
-        unsafe { IoFreeMdl(chain) };
+        unsafe { free_mdl(chain) };
         if failed.is_none() {
             let r = if write_through {
                 let written = flush_scm(scm, Some((offset, count)), None);

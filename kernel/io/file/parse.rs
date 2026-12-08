@@ -1502,6 +1502,50 @@ pub(crate) unsafe extern "C" fn IoCancelFileOpen(
 /// sent a create and a cleanup now, and a close when the caller gives
 /// the file object's reference up.
 ///
+/// Open device `name` in kernel mode and return `(file_ref, related_device)`.
+pub(crate) fn get_device_object_pointer(
+    name: &str,
+    desired_access: u32,
+) -> Result<
+    (
+        crate::object::object::ObRef<FILE_OBJECT>,
+        *mut DEVICE_OBJECT,
+    ),
+    NTSTATUS,
+> {
+    let request = OpenRequest {
+        name,
+        root: None,
+        desired_access,
+        share_access: 0,
+        create_options: FILE_NON_DIRECTORY_FILE,
+        disposition: FILE_OPEN,
+        kind: Kind::File,
+    };
+    // SAFETY: kernel-mode open.
+    let rq = unsafe { Requestor::kernel() };
+    let kf = match KernelFile::open(&request, &rq) {
+        Ok((kf, _)) => kf,
+        Err(status) => {
+            if crate::debug::trace_miss() {
+                crate::debug::print(format_args!(
+                    "dev-miss: IoGetDeviceObjectPointer(\"{name}\") -> {status:#x}\n"
+                ));
+            }
+            return Err(status);
+        }
+    };
+    let Ok(ob) = kf.reference_file_object() else {
+        crate::debug::bugcheck(format_args!(
+            "IoGetDeviceObjectPointer: a handle just opened names no file"
+        ))
+    };
+    drop(kf);
+    // SAFETY: `ob` holds a live reference to the opened `FILE_OBJECT`.
+    let dev = unsafe { related_device(ob.as_ptr()) };
+    Ok((ob, dev))
+}
+
 /// # Safety
 /// `name` is a counted string and the two last arguments are writable.
 #[allow(non_snake_case)]
@@ -1513,42 +1557,18 @@ pub(crate) unsafe extern "C" fn IoGetDeviceObjectPointer(
 ) -> NTSTATUS {
     // SAFETY: per the contract.
     let name = alloc::string::String::from_utf16_lossy(&unsafe { crate::rtl::copy_unicode(name) });
-    let request = OpenRequest {
-        name: &name,
-        root: None,
-        desired_access,
-        share_access: 0,
-        create_options: FILE_NON_DIRECTORY_FILE,
-        disposition: FILE_OPEN,
-        kind: Kind::File,
-    };
-    // SAFETY: `IoGetDeviceObjectPointer` is a kernel-mode driver export.
-    let rq = unsafe { Requestor::kernel() };
-    let kf = match KernelFile::open(&request, &rq) {
-        Ok((kf, _)) => kf,
-        Err(status) => {
-            if crate::debug::trace_miss() {
-                crate::debug::print(format_args!(
-                    "dev-miss: IoGetDeviceObjectPointer(\"{name}\") -> {status:#x}\n"
-                ));
+    match get_device_object_pointer(&name, desired_access) {
+        Ok((ob, dev)) => {
+            let file = ob.into_typed_raw();
+            // SAFETY: per the contract.
+            unsafe {
+                file_object.write(file);
+                device_object.write(dev);
             }
-            return status;
+            STATUS_SUCCESS
         }
-    };
-    let Ok(ob) = kf.reference_file_object() else {
-        crate::debug::bugcheck(format_args!(
-            "IoGetDeviceObjectPointer: a handle just opened names no file"
-        ))
-    };
-    drop(kf);
-    let file = ob.into_typed_raw();
-    // SAFETY: per the contract; the reference just taken keeps the file
-    // object, whose device is set for as long as it is open.
-    unsafe {
-        file_object.write(file);
-        device_object.write(related_device(file));
+        Err(status) => status,
     }
-    STATUS_SUCCESS
 }
 
 /// [`IoGetIrpExtraCreateParameter`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-iogetirpextracreateparameter):

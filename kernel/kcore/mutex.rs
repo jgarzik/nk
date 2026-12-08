@@ -420,7 +420,7 @@ impl FastMutexGuard {
     pub(crate) unsafe fn acquire(mutex: *mut FAST_MUTEX) -> Self {
         let _irql = irql::raise_to(APC_LEVEL);
         // SAFETY: per the contract; IRQL is now `APC_LEVEL`.
-        unsafe { acquire_fast_mutex_unsafe(mutex) };
+        unsafe { acquire_fast_mutex(mutex, FastMutexMode::Unsafe) };
         Self {
             mutex,
             _irql,
@@ -434,7 +434,7 @@ impl Drop for FastMutexGuard {
     fn drop(&mut self) {
         // SAFETY: acquired in `Self::acquire` and outlives this guard;
         // releases mutex BEFORE `_irql` drops and restores prior IRQL.
-        unsafe { release_fast_mutex_unsafe(self.mutex) };
+        unsafe { release_fast_mutex(self.mutex, false) };
     }
 }
 
@@ -454,7 +454,7 @@ impl FastMutexUnsafeGuard {
     #[inline]
     pub(crate) unsafe fn acquire(mutex: *mut FAST_MUTEX) -> Self {
         // SAFETY: per the contract.
-        unsafe { acquire_fast_mutex_unsafe(mutex) };
+        unsafe { acquire_fast_mutex(mutex, FastMutexMode::Unsafe) };
         thread::guard_enter();
         Self {
             mutex,
@@ -468,7 +468,7 @@ impl Drop for FastMutexUnsafeGuard {
     fn drop(&mut self) {
         thread::guard_leave();
         // SAFETY: acquired in `Self::acquire` and outlives this guard.
-        unsafe { release_fast_mutex_unsafe(self.mutex) };
+        unsafe { release_fast_mutex(self.mutex, false) };
     }
 }
 
@@ -477,37 +477,93 @@ pub(crate) fn apcs_disabled() -> bool {
     thread::CurrentThread::get().is_some_and(|me| me.thread().combined_apc_disable() != 0)
 }
 
-/// Acquire `mutex` without changing IRQL (caller is at `APC_LEVEL` or inside a
-/// critical region).
+/// Acquisition mode for [`acquire_fast_mutex`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FastMutexMode {
+    /// Do not change IRQL (caller is already at `APC_LEVEL` or in a critical region).
+    Unsafe,
+    /// Raise IRQL to `APC_LEVEL` (saving prior IRQL in `OldIrql`) and wait if contended.
+    RaiseIrql,
+    /// Raise IRQL to `APC_LEVEL` and acquire only if immediately uncontended; restores IRQL on miss.
+    TryRaiseIrql,
+}
+
+/// Acquire `mutex` according to `mode`. Returns `true` if acquired (always `true`
+/// unless `mode == FastMutexMode::TryRaiseIrql`).
 ///
 /// # Safety
-/// `mutex` points to a live, initialized `FAST_MUTEX`.
-pub(crate) unsafe fn acquire_fast_mutex_unsafe(mutex: *mut FAST_MUTEX) {
-    // SAFETY: caller guarantees `mutex` is a live, initialized `FAST_MUTEX`.
-    unsafe {
-        if (*mutex).Count.fetch_sub(1, Ordering::AcqRel) != 1 {
+/// `mutex` points to a live, initialized `FAST_MUTEX`; when `mode != Unsafe`,
+/// the caller is at or below `APC_LEVEL`.
+pub(crate) unsafe fn acquire_fast_mutex(mutex: *mut FAST_MUTEX, mode: FastMutexMode) -> bool {
+    let old = if mode == FastMutexMode::Unsafe {
+        None
+    } else {
+        let prev = irql::current();
+        if mode == FastMutexMode::RaiseIrql && prev > APC_LEVEL {
+            crate::debug::verify(format_args!("a fast mutex acquired at IRQL {prev}"));
+        }
+        // SAFETY: driver-facing fast mutex raises to `APC_LEVEL` (or keeps higher).
+        unsafe { arch::set_irql(APC_LEVEL.max(prev)) };
+        Some(prev)
+    };
+    if mode == FastMutexMode::TryRaiseIrql {
+        let prev = old.expect("TryRaiseIrql raised IRQL");
+        // SAFETY: caller guarantees `mutex` is a live, initialized `FAST_MUTEX`.
+        let got = unsafe {
+            (*mutex)
+                .Count
+                .compare_exchange(1, 0, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+        };
+        if !got {
+            // SAFETY: restore IRQL saved before the failed try-acquire.
+            unsafe { arch::set_irql(prev) };
+            return false;
+        }
+    } else {
+        // SAFETY: caller guarantees `mutex` is a live, initialized `FAST_MUTEX`.
+        let prev_count = unsafe { (*mutex).Count.fetch_sub(1, Ordering::AcqRel) };
+        if prev_count != 1 {
             // Held: the count now says one more thread waits, and the
             // holder's release will hand the mutex over through the
             // event, to one waiter per release.
-            (*mutex).Contention.fetch_add(1, Ordering::Relaxed);
-            wait::wait(Some((&raw mut (*mutex).Event).cast()), None);
+            // SAFETY: `mutex` is live; increment contention counter and wait on its event.
+            unsafe {
+                (*mutex).Contention.fetch_add(1, Ordering::Relaxed);
+                wait::wait(Some((&raw mut (*mutex).Event).cast()), None);
+            }
         }
-        (&raw mut (*mutex).Owner).write(thread::current().cast());
     }
+    // SAFETY: this thread now owns `mutex` exclusively.
+    unsafe { (&raw mut (*mutex).Owner).write(thread::current().cast()) };
+    if let Some(prev) = old {
+        // SAFETY: `OldIrql` belongs to the current holder.
+        unsafe { (&raw mut (*mutex).OldIrql).write(u32::from(prev)) };
+    }
+    true
 }
 
-/// Release `mutex` without changing IRQL.
+/// Release `mutex`; when `restore_irql` is `true`, restores the IRQL saved in `OldIrql`.
 ///
 /// # Safety
 /// `mutex` points to a live `FAST_MUTEX` currently held by this thread.
-pub(crate) unsafe fn release_fast_mutex_unsafe(mutex: *mut FAST_MUTEX) {
+pub(crate) unsafe fn release_fast_mutex(mutex: *mut FAST_MUTEX, restore_irql: bool) {
+    // Read `OldIrql` before releasing: afterwards the field belongs to the next holder.
     // SAFETY: caller guarantees `mutex` is a live `FAST_MUTEX` held by this thread.
-    unsafe {
+    let old = restore_irql.then(|| unsafe { (&raw const (*mutex).OldIrql).read() } as u8);
+    // SAFETY: caller holds `mutex`; clear owner and release count.
+    let wake = unsafe {
         (&raw mut (*mutex).Owner).write(core::ptr::null_mut());
-        if (*mutex).Count.fetch_add(1, Ordering::AcqRel) != 0 {
-            // Someone waits: the mutex passes to one of them, held.
-            wait::set_event_raw(&raw mut (*mutex).Event, 0);
-        }
+        (*mutex).Count.fetch_add(1, Ordering::AcqRel) != 0
+    };
+    if wake {
+        // Someone waits: the mutex passes to one of them, held.
+        // SAFETY: `mutex.Event` is initialized and at least one waiter is blocked.
+        unsafe { wait::set_event_raw(&raw mut (*mutex).Event, 0) };
+    }
+    if let Some(irql_prev) = old {
+        // SAFETY: restore the IRQL saved when `mutex` was acquired.
+        unsafe { arch::set_irql(irql_prev) };
     }
 }
 
@@ -535,11 +591,11 @@ pub(crate) fn init_fast_mutex(mutex: &mut core::mem::MaybeUninit<FAST_MUTEX>) {
 /// # Safety
 /// `mutex` is a live `FAST_MUTEX` initialised by `ExInitializeFastMutex`.
 #[deprecated(
-    note = "NT export shim; interior code must call `FastMutexUnsafeGuard::acquire` or `acquire_fast_mutex_unsafe`"
+    note = "NT export shim; interior code must call `FastMutexUnsafeGuard::acquire` or `acquire_fast_mutex`"
 )]
 pub(crate) unsafe extern "C" fn ExAcquireFastMutexUnsafe(mutex: *mut FAST_MUTEX) {
     // SAFETY: per the contract.
-    unsafe { acquire_fast_mutex_unsafe(mutex) };
+    unsafe { acquire_fast_mutex(mutex, FastMutexMode::Unsafe) };
 }
 
 /// [`ExReleaseFastMutexUnsafe`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exreleasefastmutexunsafe).
@@ -547,11 +603,11 @@ pub(crate) unsafe extern "C" fn ExAcquireFastMutexUnsafe(mutex: *mut FAST_MUTEX)
 /// # Safety
 /// `mutex` is a live `FAST_MUTEX` the calling thread holds.
 #[deprecated(
-    note = "NT export shim; interior code must call `FastMutexUnsafeGuard` or `release_fast_mutex_unsafe`"
+    note = "NT export shim; interior code must call `FastMutexUnsafeGuard` or `release_fast_mutex`"
 )]
 pub(crate) unsafe extern "C" fn ExReleaseFastMutexUnsafe(mutex: *mut FAST_MUTEX) {
     // SAFETY: per the contract.
-    unsafe { release_fast_mutex_unsafe(mutex) };
+    unsafe { release_fast_mutex(mutex, false) };
 }
 
 /// `ExEnterCriticalRegionAndAcquireFastMutexUnsafe`: enter a kernel critical
@@ -564,7 +620,7 @@ pub(crate) unsafe extern "C" fn ExEnterCriticalRegionAndAcquireFastMutexUnsafe(
 ) {
     enter_critical_region();
     // SAFETY: per the contract.
-    unsafe { acquire_fast_mutex_unsafe(mutex) };
+    unsafe { acquire_fast_mutex(mutex, FastMutexMode::Unsafe) };
 }
 
 /// `ExReleaseFastMutexUnsafeAndLeaveCriticalRegion`: release `mutex` and leave
@@ -576,7 +632,7 @@ pub(crate) unsafe extern "C" fn ExReleaseFastMutexUnsafeAndLeaveCriticalRegion(
     mutex: *mut FAST_MUTEX,
 ) {
     // SAFETY: per the contract.
-    unsafe { release_fast_mutex_unsafe(mutex) };
+    unsafe { release_fast_mutex(mutex, false) };
     leave_critical_region();
 }
 
@@ -585,20 +641,12 @@ pub(crate) unsafe extern "C" fn ExReleaseFastMutexUnsafeAndLeaveCriticalRegion(
 ///
 /// # Safety
 /// As `ExAcquireFastMutexUnsafe`; the caller is at or below `APC_LEVEL`.
+#[deprecated(
+    note = "NT export shim; interior code must call `FastMutexGuard::acquire` or `acquire_fast_mutex`"
+)]
 pub(crate) unsafe extern "C" fn ExAcquireFastMutex(mutex: *mut FAST_MUTEX) {
-    let old = irql::current();
-    if old > APC_LEVEL {
-        crate::debug::verify(format_args!("a fast mutex acquired at IRQL {old}"));
-    }
-    // SAFETY: driver-facing `ExAcquireFastMutex`/`ExTryToAcquireFastMutex`
-    // raises to `APC_LEVEL` (or keeps higher).
-    unsafe { arch::set_irql(APC_LEVEL.max(old)) };
-    // SAFETY: per the contract. The old level is the holder's to keep:
-    // written only once the mutex is held.
-    unsafe {
-        acquire_fast_mutex_unsafe(mutex);
-        (&raw mut (*mutex).OldIrql).write(u32::from(old));
-    }
+    // SAFETY: per the contract.
+    unsafe { acquire_fast_mutex(mutex, FastMutexMode::RaiseIrql) };
 }
 
 /// [`ExTryToAcquireFastMutex`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-extrytoacquirefastmutex):
@@ -606,25 +654,10 @@ pub(crate) unsafe extern "C" fn ExAcquireFastMutex(mutex: *mut FAST_MUTEX) {
 ///
 /// # Safety
 /// As `ExAcquireFastMutex`.
+#[deprecated(note = "NT export shim; interior code must call `acquire_fast_mutex`")]
 pub(crate) unsafe extern "C" fn ExTryToAcquireFastMutex(mutex: *mut FAST_MUTEX) -> u8 {
-    let old = irql::current();
-    // SAFETY: driver-facing `ExAcquireFastMutex`/`ExTryToAcquireFastMutex`
-    // raises to `APC_LEVEL` (or keeps higher).
-    unsafe { arch::set_irql(APC_LEVEL.max(old)) };
     // SAFETY: per the contract.
-    unsafe {
-        let got = (*mutex)
-            .Count
-            .compare_exchange(1, 0, Ordering::AcqRel, Ordering::Relaxed)
-            .is_ok();
-        if got {
-            (&raw mut (*mutex).Owner).write(thread::current().cast());
-            (&raw mut (*mutex).OldIrql).write(u32::from(old));
-        } else {
-            arch::set_irql(old);
-        }
-        u8::from(got)
-    }
+    u8::from(unsafe { acquire_fast_mutex(mutex, FastMutexMode::TryRaiseIrql) })
 }
 
 /// [`ExReleaseFastMutex`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exreleasefastmutex):
@@ -633,14 +666,12 @@ pub(crate) unsafe extern "C" fn ExTryToAcquireFastMutex(mutex: *mut FAST_MUTEX) 
 /// # Safety
 /// `mutex` is a live `FAST_MUTEX` the calling thread holds, taken with
 /// `ExAcquireFastMutex` or `ExTryToAcquireFastMutex`.
+#[deprecated(
+    note = "NT export shim; interior code must call `FastMutexGuard` or `release_fast_mutex`"
+)]
 pub(crate) unsafe extern "C" fn ExReleaseFastMutex(mutex: *mut FAST_MUTEX) {
-    // SAFETY: per the contract. Read before releasing: afterwards the
-    // field is the next holder's.
-    unsafe {
-        let old = (&raw const (*mutex).OldIrql).read() as u8;
-        release_fast_mutex_unsafe(mutex);
-        arch::set_irql(old);
-    }
+    // SAFETY: per the contract.
+    unsafe { release_fast_mutex(mutex, true) };
 }
 
 /// [`KeInitializeGuardedMutex`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-keinitializeguardedmutex).

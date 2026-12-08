@@ -35,15 +35,8 @@ struct Identity {
 
 static IDENTITY: SpinLock<Option<Identity>> = SpinLock::new(Rank::Uuid, None);
 
-/// [`ExUuidCreate`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-exuuidcreate):
-/// a new version-1 UUID, later in time than every one before it.
-/// Always `RPC_NT_UUID_LOCAL_ONLY`: see the top of the file. Windows'
-/// `STATUS_RETRY`, for a caller faster than its clock, is never
-/// returned.
-///
-/// # Safety
-/// `uuid` points to writable storage for a `GUID`.
-pub(crate) unsafe extern "C" fn ExUuidCreate(uuid: *mut GUID) -> NTSTATUS {
+/// Generate a new version-1 local UUID, strictly monotonic within this boot.
+pub(crate) fn create() -> GUID {
     let now = uuid::timestamp(time::system_time());
     let (timestamp, sequence, node) = {
         let mut identity = IDENTITY.lock();
@@ -58,11 +51,30 @@ pub(crate) unsafe extern "C" fn ExUuidCreate(uuid: *mut GUID) -> NTSTATUS {
         let (timestamp, sequence) = identity.sequencer.next(now);
         (timestamp, sequence, identity.node)
     };
-    // SAFETY: per the contract; a `GUID` is these 16 bytes.
-    unsafe {
-        uuid.cast::<[u8; 16]>()
-            .write_unaligned(uuid::version1(timestamp, sequence, node));
+    let bytes = uuid::version1(timestamp, sequence, node);
+    GUID {
+        Data1: u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
+        Data2: u16::from_le_bytes([bytes[4], bytes[5]]),
+        Data3: u16::from_le_bytes([bytes[6], bytes[7]]),
+        Data4: [
+            bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15],
+        ],
     }
+}
+
+/// [`ExUuidCreate`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-exuuidcreate):
+/// a new version-1 UUID, later in time than every one before it.
+/// Always `RPC_NT_UUID_LOCAL_ONLY`: see the top of the file. Windows'
+/// `STATUS_RETRY`, for a caller faster than its clock, is never
+/// returned.
+///
+/// # Safety
+/// `uuid` points to writable storage for a `GUID`.
+#[deprecated(note = "NT export shim; interior code must call `executive::uuid::create`")]
+pub(crate) unsafe extern "C" fn ExUuidCreate(uuid: *mut GUID) -> NTSTATUS {
+    let g = create();
+    // SAFETY: per the contract.
+    unsafe { uuid.write_unaligned(g) };
     RPC_NT_UUID_LOCAL_ONLY as NTSTATUS
 }
 
@@ -133,6 +145,7 @@ pub(crate) fn set_uuid_seed(rq: &Requestor<'_>, seed: UserInBuf<'_>) -> NtResult
 // ---- tests --------------------------------------------------------------
 
 #[cfg(feature = "selftest")]
+#[allow(deprecated)]
 mod embedded_tests {
     use super::*;
 

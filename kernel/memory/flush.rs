@@ -635,23 +635,8 @@ pub(crate) unsafe extern "C" fn MmFlushImageSection(
 }
 
 /// [`MmForceSectionClosed`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-mmforcesectionclosed):
-/// attempt to close and discard idle data and image sections attached to `sop`
-/// (purging unmapped standby data pages if no sections or views remain).
-/// Returns `1` (`TRUE`) if neither `DataSectionObject` nor `ImageSectionObject`
-/// remains open, `0` (`FALSE`) if either section still has active references
-/// or mapped views.
-///
-/// # Safety
-/// `sop` is a file's section object pointers.
-#[allow(non_snake_case)]
-pub(crate) unsafe extern "C" fn MmForceSectionClosed(
-    sop: *mut SECTION_OBJECT_POINTERS,
-    _delay_close: u8,
-) -> u8 {
-    // SAFETY: per the contract.
-    let Some(sop) = (unsafe { Sop::from_driver(sop) }) else {
-        return 1;
-    };
+/// Attempt to close and discard idle data and image sections attached to `sop`.
+fn force_section_closed(sop: Sop) -> bool {
     // First attempt to purge clean standby pages from the data section if no
     // sections or views hold it open.
     let can_try_data_purge = {
@@ -685,7 +670,24 @@ pub(crate) unsafe extern "C" fn MmForceSectionClosed(
         data_gone && image_gone
     };
     section::reap();
-    u8::from(closed)
+    closed
+}
+
+/// [`MmForceSectionClosed`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-mmforcesectionclosed):
+/// attempt to close and discard idle data and image sections attached to `sop`.
+///
+/// # Safety
+/// `sop` is a file's section object pointers.
+#[allow(non_snake_case)]
+pub(crate) unsafe extern "C" fn MmForceSectionClosed(
+    sop: *mut SECTION_OBJECT_POINTERS,
+    _delay_close: u8,
+) -> u8 {
+    // SAFETY: per the contract.
+    let Some(sop) = (unsafe { Sop::from_driver(sop) }) else {
+        return 1;
+    };
+    u8::from(force_section_closed(sop))
 }
 
 /// [`MmForceSectionClosedEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-mmforcesectionclosedex):
@@ -701,7 +703,10 @@ pub(crate) unsafe extern "C" fn MmForceSectionClosedEx(
     _flags: u32,
 ) -> u8 {
     // SAFETY: per caller contract.
-    unsafe { MmForceSectionClosed(sop, 0) }
+    let Some(sop) = (unsafe { Sop::from_driver(sop) }) else {
+        return 1;
+    };
+    u8::from(force_section_closed(sop))
 }
 
 /// [`MmDoesFileHaveUserWritableReferences`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-mmdoesfilehaveuserwritablereferences):

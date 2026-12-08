@@ -75,15 +75,13 @@ fn index(queue: Queue) -> usize {
 /// put a file system's control device on the queue for its type. The
 /// device is counted while it is registered, and stops initialising.
 ///
-/// # Safety
-/// `device` is a live control device of a file system driver.
-pub(crate) unsafe extern "C" fn IoRegisterFileSystem(device: *mut DEVICE_OBJECT) {
+/// Register a file system's control device on the queue for its type.
+pub(crate) fn register_file_system(dev: &device::DevPtr<'_>) {
     kcore::irql::expect_passive("IoRegisterFileSystem");
-    // SAFETY: per the contract.
-    let dev = unsafe { device::DevPtr::from_raw(device) };
+    let device = dev.as_ptr();
     let queue = rules::registration_queue(dev.device_type());
     if matches!(queue, Some(Queue::Disk | Queue::CdRom | Queue::Tape)) {
-        // SAFETY: per the contract; `dev.driver_object()` is live.
+        // SAFETY: `dev.driver_object()` is live for a live `DevPtr`.
         unsafe {
             super::driver::set_driver_flags(dev.driver_object(), DRVO_BASE_FILESYSTEM_DRIVER)
         };
@@ -98,15 +96,24 @@ pub(crate) unsafe extern "C" fn IoRegisterFileSystem(device: *mut DEVICE_OBJECT)
             // Count the control device before publishing it on the
             // queue so concurrent mount walks or unregistrations
             // always see a referenced device (`IoDatabase` -> `ObjectHeader`).
-            // SAFETY: per the contract.
+            // SAFETY: `dev` is a live `DEVICE_OBJECT`.
             unsafe { device::reference(device) };
             list.insert(at, device.addr());
         }
         database.changes = database.changes.wrapping_add(1);
     }
-    // SAFETY: per the contract.
+    // SAFETY: `dev` is a live `DEVICE_OBJECT`.
     unsafe { notify_fs_change(device, 1) };
     trace(format_args!("registered {device:p}"));
+}
+
+/// # Safety
+/// `device` is a live control device of a file system driver.
+#[deprecated(note = "NT export shim; interior code must call `io::fs::register_file_system`")]
+pub(crate) unsafe extern "C" fn IoRegisterFileSystem(device: *mut DEVICE_OBJECT) {
+    // SAFETY: per the contract.
+    let dev = unsafe { device::DevPtr::from_raw(device) };
+    register_file_system(&dev);
 }
 
 /// RAII holder for snapshotted FS-change notification entries so every
@@ -347,14 +354,11 @@ pub(crate) unsafe extern "C" fn IoEnumerateRegisteredFiltersList(
     STATUS_SUCCESS
 }
 
-/// [`IoUnregisterFileSystem`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-iounregisterfilesystem):
-/// take a control device off its queue, notify registered filter callbacks
-/// with `FsActive == 0`, and give up its count.
-///
-/// # Safety
-/// `device` was registered with `IoRegisterFileSystem`.
-pub(crate) unsafe extern "C" fn IoUnregisterFileSystem(device: *mut DEVICE_OBJECT) {
+/// Unregister a file system's control device from its queue, notifying filter
+/// callbacks and dropping its registration reference.
+pub(crate) fn unregister_file_system(dev: &device::DevPtr<'_>) {
     kcore::irql::expect_passive("IoUnregisterFileSystem");
+    let device = dev.as_ptr();
     let removed = {
         let mut database = DATABASE.lock();
         let mut removed = false;
@@ -376,6 +380,19 @@ pub(crate) unsafe extern "C" fn IoUnregisterFileSystem(device: *mut DEVICE_OBJEC
         }
     }
     trace(format_args!("unregistered {device:p}"));
+}
+
+/// [`IoUnregisterFileSystem`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-iounregisterfilesystem):
+/// take a control device off its queue, notify registered filter callbacks
+/// with `FsActive == 0`, and give up its count.
+///
+/// # Safety
+/// `device` was registered with `IoRegisterFileSystem`.
+#[deprecated(note = "NT export shim; interior code must call `io::fs::unregister_file_system`")]
+pub(crate) unsafe extern "C" fn IoUnregisterFileSystem(device: *mut DEVICE_OBJECT) {
+    // SAFETY: per the contract.
+    let dev = unsafe { device::DevPtr::from_raw(device) };
+    unregister_file_system(&dev);
 }
 
 /// Report a step of the mount path under `trace=mount`.
@@ -679,18 +696,33 @@ unsafe fn load_file_system(cdo: *mut DEVICE_OBJECT) -> NTSTATUS {
     }
 }
 
-/// [`IoGetTopLevelIrp`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-iogettoplevelirp):
-/// the running thread's `ETHREAD.TopLevelIrp`.
-pub(crate) extern "C" fn IoGetTopLevelIrp() -> *mut IRP {
+/// Read the running thread's `ETHREAD.TopLevelIrp`.
+pub(crate) fn top_level_irp() -> *mut IRP {
     let slot = kcore::thread::object_field::<*mut IRP>(kcore::thread::current(), TOP_LEVEL_IRP);
     // SAFETY: a field of the running thread's block.
     unsafe { slot.read() }
+}
+
+/// Set the running thread's `ETHREAD.TopLevelIrp` slot to a sentinel value
+/// (`0` or a `FSRTL_*_TOP_LEVEL_IRP` constant).
+pub(crate) fn set_top_level_irp(sentinel: usize) {
+    let slot = kcore::thread::object_field::<usize>(kcore::thread::current(), TOP_LEVEL_IRP);
+    // SAFETY: a field of the running thread's block.
+    unsafe { slot.write(sentinel) };
+}
+
+/// [`IoGetTopLevelIrp`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-iogettoplevelirp):
+/// the running thread's `ETHREAD.TopLevelIrp`.
+#[deprecated(note = "NT export shim; interior code must call `io::fs::top_level_irp`")]
+pub(crate) extern "C" fn IoGetTopLevelIrp() -> *mut IRP {
+    top_level_irp()
 }
 
 /// [`IoSetTopLevelIrp`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-iosettoplevelirp).
 ///
 /// # Safety
 /// Any value: the slot is the file system's to interpret.
+#[deprecated(note = "NT export shim; interior code must call `io::fs::set_top_level_irp`")]
 pub(crate) unsafe extern "C" fn IoSetTopLevelIrp(value: *mut IRP) {
     let slot = kcore::thread::object_field::<*mut IRP>(kcore::thread::current(), TOP_LEVEL_IRP);
     // SAFETY: a field of the running thread's block.

@@ -168,16 +168,6 @@ impl OplockGlobal {
 /// lists, waiter queues, and per-file-object oplock keys.
 static OPLOCK_LOCK: SpinLock<OplockGlobal> = SpinLock::new(Rank::TableLeaf, OplockGlobal::new());
 
-/// Atomically clear an IRP's cancel routine; returns `true` if we claimed
-/// exclusive completion ownership (cancel routine will NOT run).
-///
-/// # Safety
-/// `irp` is a live IRP.
-unsafe fn claim_irp_for_completion(irp: *mut IRP) -> bool {
-    // SAFETY: `irp` is a live IRP.
-    unsafe { crate::io::irp::clear_cancel_routine(irp) }
-}
-
 /// Mark `irp` pending and install [`cancel_oplock_irp`]; returns `false` if the
 /// IRP was already cancelled before installation (caller must cancel it).
 ///
@@ -301,7 +291,7 @@ unsafe fn finish_one_break(irp_ptr: *mut IRP, bc: BreakCompletion) {
     // SAFETY: `irp_ptr` is exclusively owned by the caller.
     unsafe { (*irp_ptr).IoStatus = iosb };
     // SAFETY: `irp_ptr` is exclusively owned by the caller for completion.
-    unsafe { irp::IofCompleteRequest(irp_ptr, 1) };
+    unsafe { irp::complete(irp_ptr, 1) };
 }
 
 /// Wake one drained oplock break waiter outside `OPLOCK_LOCK`.
@@ -328,7 +318,7 @@ unsafe fn wake_one_waiter(w: Waiter) {
                 };
             }
             // SAFETY: `irp_ptr` is exclusively owned by the caller for completion.
-            unsafe { irp::IofCompleteRequest(irp_ptr, 1) };
+            unsafe { irp::complete(irp_ptr, 1) };
         }
         Waiter::Sync { event } => {
             // SAFETY: synchronous waiter keeps stack `KEVENT` live until signalled.
@@ -360,7 +350,7 @@ unsafe fn collect_break_irps(
         {
             let irp_ptr = obj.pending_irps[pos].irp;
             // SAFETY: live IRP on our pending list.
-            if unsafe { claim_irp_for_completion(irp_ptr) } {
+            if unsafe { crate::io::irp::clear_cancel_routine(irp_ptr) } {
                 obj.pending_irps.remove(pos);
                 out.push((irp_ptr, bc));
             }
@@ -384,7 +374,7 @@ unsafe fn drain_claimable_waiters(obj: &mut OplockObject) -> Vec<Waiter> {
         let can_claim = match &obj.waiters[i] {
             Waiter::Async { irp: p, .. } | Waiter::Notify { irp: p } => {
                 // SAFETY: live pending waiter IRP.
-                unsafe { claim_irp_for_completion(*p) }
+                unsafe { crate::io::irp::clear_cancel_routine(*p) }
             }
             Waiter::Sync { .. } => true,
         };
@@ -402,9 +392,9 @@ unsafe fn drain_claimable_waiters(obj: &mut OplockObject) -> Vec<Waiter> {
 /// # Safety
 /// Invoked by `IoCancelIrp` with `IoCancelSpinLock` held and `irp_ptr` live.
 unsafe extern "C" fn cancel_oplock_irp(_device: *mut DEVICE_OBJECT, irp_ptr: *mut IRP) {
-    // SAFETY: `IoCancelIrp` holds `IoCancelSpinLock` at `CancelIrql`; release it
-    // before acquiring `OPLOCK_LOCK` to preserve lock ordering.
-    unsafe { irp::IoReleaseCancelSpinLock((*irp_ptr).CancelIrql) };
+    // SAFETY: `irp_ptr` is live; `IoCancelIrp` holds `IoCancelSpinLock` at `CancelIrql` —
+    // release it before acquiring `OPLOCK_LOCK` to preserve lock ordering.
+    irp::release_cancel_lock(unsafe { (*irp_ptr).CancelIrql });
 
     let mut waiters_to_wake = Vec::new();
     let mut dropped_procs = Vec::new();
@@ -467,7 +457,7 @@ unsafe extern "C" fn cancel_oplock_irp(_device: *mut DEVICE_OBJECT, irp_ptr: *mu
                 let _ = unsafe { completion.call((context, irp_ptr.cast()), &Guard::Nothing) };
             } else {
                 // SAFETY: `irp_ptr` is exclusively owned by this cancel routine.
-                unsafe { irp::IofCompleteRequest(irp_ptr, 1) };
+                unsafe { irp::complete(irp_ptr, 1) };
             }
             loop {
                 let Some(w) = waiters.borrow_mut().next() else {
@@ -492,25 +482,22 @@ unsafe fn resolve_oplock_key(
     is_parent: bool,
 ) -> Option<OplockKey> {
     if !irp_ptr.is_null() {
-        let mut ecp_list: *mut c_void = core::ptr::null_mut();
-        // SAFETY: `FsRtlGetEcpListFromIrp` tolerates any live IRP.
-        let st = unsafe {
-            super::device::FsRtlGetEcpListFromIrp(irp_ptr.cast(), (&raw mut ecp_list).cast())
-        };
-        if st == STATUS_SUCCESS && !ecp_list.is_null() {
-            let mut ctx: *mut c_void = core::ptr::null_mut();
-            let mut ctx_sz: u32 = 0;
-            // Try `GUID_ECP_DUAL_OPLOCK_KEY` first.
-            // SAFETY: valid ECP list pointer.
-            let st_dual = unsafe {
-                super::ecp::FsRtlFindExtraCreateParameter(
-                    ecp_list.cast(),
-                    GUID_ECP_DUAL_OPLOCK_KEY.as_ptr().cast(),
-                    &raw mut ctx,
-                    &raw mut ctx_sz,
-                )
+        // SAFETY: `irp_ptr` is a non-null live IRP supplied by the caller.
+        let view = unsafe { irp::DrvIrp::from_driver(irp_ptr) };
+        if let Ok(ecp_raw) = super::device::ecp_list_from_irp(&view)
+            && !ecp_raw.is_null()
+        {
+            // SAFETY: `ecp_raw` is a non-null `ECP_LIST` attached to the create IRP.
+            let ecp_list = unsafe { &*ecp_raw.cast::<nk_ntabi::fsrtl::ECP_LIST>() };
+            // SAFETY: `GUID_ECP_DUAL_OPLOCK_KEY` is a 16-byte little-endian GUID.
+            let dual_guid = unsafe {
+                GUID_ECP_DUAL_OPLOCK_KEY
+                    .as_ptr()
+                    .cast::<nk_ntabi::ex::GUID>()
+                    .read_unaligned()
             };
-            if st_dual == STATUS_SUCCESS
+            // Try `GUID_ECP_DUAL_OPLOCK_KEY` first.
+            if let Some((ctx, ctx_sz)) = super::ecp::find_ecp(ecp_list, &dual_guid)
                 && !ctx.is_null()
                 && (ctx_sz as usize) >= size_of::<DualOplockKeyEcpContext>()
             {
@@ -533,18 +520,17 @@ unsafe fn resolve_oplock_key(
                 }
             }
             // Fallback to `GUID_ECP_OPLOCK_KEY`.
-            ctx = core::ptr::null_mut();
-            ctx_sz = 0;
-            // SAFETY: valid ECP list pointer.
-            let st_single = unsafe {
-                super::ecp::FsRtlFindExtraCreateParameter(
-                    ecp_list.cast(),
-                    GUID_ECP_OPLOCK_KEY.as_ptr().cast(),
-                    &raw mut ctx,
-                    &raw mut ctx_sz,
-                )
+            // SAFETY: `GUID_ECP_OPLOCK_KEY` is a 16-byte little-endian GUID.
+            let single_guid = unsafe {
+                GUID_ECP_OPLOCK_KEY
+                    .as_ptr()
+                    .cast::<nk_ntabi::ex::GUID>()
+                    .read_unaligned()
             };
-            if st_single == STATUS_SUCCESS && !ctx.is_null() && (ctx_sz as usize) >= 16 {
+            if let Some((ctx, ctx_sz)) = super::ecp::find_ecp(ecp_list, &single_guid)
+                && !ctx.is_null()
+                && (ctx_sz as usize) >= 16
+            {
                 // SAFETY: verified size >= 16.
                 let key = unsafe { ctx.cast::<OplockKey>().read_unaligned() };
                 // SAFETY: `file_obj` is null or a live `FILE_OBJECT`; `OPLOCK_LOCK` is held.
@@ -722,15 +708,15 @@ pub(crate) unsafe extern "C" fn FsRtlOplockFsctrl(
     open_count: u32,
 ) -> NTSTATUS {
     // SAFETY: per caller contract.
-    unsafe { FsRtlOplockFsctrlEx(oplock, irp_ptr, open_count, 0) }
+    unsafe { oplock_fsctrl(oplock, irp_ptr, open_count, 0) }
 }
 
-/// [`FsRtlOplockFsctrlEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtloplockfsctrlex):
-/// process oplock request and break-acknowledgement FSCTLs.
+/// Core oplock FSCTL handler shared by `FsRtlOplockFsctrl`,
+/// `FsRtlOplockFsctrlEx`, and `FsRtlUpperOplockFsctrl`.
 ///
 /// # Safety
-/// `oplock` points to the FCB's `OPLOCK` field; `irp` is a live FSCTL IRP.
-pub(crate) unsafe extern "C" fn FsRtlOplockFsctrlEx(
+/// `oplock` points to the FCB's `OPLOCK` field; `irp_ptr` is a live FSCTL IRP.
+unsafe fn oplock_fsctrl(
     oplock: *mut *mut c_void,
     irp_ptr: *mut IRP,
     open_count: u32,
@@ -768,7 +754,7 @@ pub(crate) unsafe extern "C" fn FsRtlOplockFsctrlEx(
             };
         }
         // SAFETY: `irp_ptr` is exclusively owned by caller for completion.
-        unsafe { irp::IofCompleteRequest(irp_ptr, 1) };
+        unsafe { irp::complete(irp_ptr, 1) };
         st
     };
 
@@ -1014,6 +1000,21 @@ pub(crate) unsafe extern "C" fn FsRtlOplockFsctrlEx(
             }
         }
     }
+}
+
+/// [`FsRtlOplockFsctrlEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtloplockfsctrlex):
+/// process oplock request and break-acknowledgement FSCTLs.
+///
+/// # Safety
+/// `oplock` points to the FCB's `OPLOCK` field; `irp` is a live FSCTL IRP.
+pub(crate) unsafe extern "C" fn FsRtlOplockFsctrlEx(
+    oplock: *mut *mut c_void,
+    irp_ptr: *mut IRP,
+    open_count: u32,
+    flags: u32,
+) -> NTSTATUS {
+    // SAFETY: per caller contract.
+    unsafe { oplock_fsctrl(oplock, irp_ptr, open_count, flags) }
 }
 
 /// Result of attempting to enqueue an async oplock-break waiter under `OPLOCK_LOCK`.
@@ -1465,12 +1466,25 @@ pub(crate) unsafe extern "C" fn FsRtlCheckUpperOplock(
     post: *mut c_void,
 ) -> NTSTATUS {
     // SAFETY: per caller contract.
-    unsafe { FsRtlCheckOplockEx(oplock, irp_ptr, flags, context, completion, post) }
+    unsafe {
+        check_or_break_impl(
+            oplock,
+            irp_ptr,
+            None,
+            flags,
+            context,
+            completion,
+            post,
+            0,
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+        )
+    }
 }
 
 /// [`FsRtlUpperOplockFsctrl`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtlupperoplockfsctrl):
 /// layered/redirector oplock FSCTL handler (`rdbss.sys`). Delegates to
-/// [`FsRtlOplockFsctrlEx`]; `_lower_oplock_state` is unused while no lower
+/// [`oplock_fsctrl`]; `_lower_oplock_state` is unused while no lower
 /// filesystem oplock is stacked beneath `rdbss`.
 ///
 /// # Safety
@@ -1483,7 +1497,7 @@ pub(crate) unsafe extern "C" fn FsRtlUpperOplockFsctrl(
     flags: u32,
 ) -> NTSTATUS {
     // SAFETY: per caller contract.
-    unsafe { FsRtlOplockFsctrlEx(oplock, irp_ptr, open_count, flags) }
+    unsafe { oplock_fsctrl(oplock, irp_ptr, open_count, flags) }
 }
 
 /// [`FsRtlOplockBreakH`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtloplockbreakh):

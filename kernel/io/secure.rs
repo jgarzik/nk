@@ -122,22 +122,22 @@ pub(crate) unsafe extern "C" fn IoCreateDeviceSecure(
             }
         }
     }
-    let mut device = core::ptr::null_mut();
+    // SAFETY: `name` is valid per the contract.
+    let wide = unsafe { crate::rtl::copy_unicode(name) };
     // SAFETY: per the contract.
-    let status = unsafe {
-        super::device::IoCreateDevice(
+    let device = match unsafe {
+        super::device::create_device(
             driver,
             extension_size,
-            name,
+            &wide,
             device_type,
             characteristics,
-            exclusive,
-            &raw mut device,
+            exclusive != 0,
         )
+    } {
+        Ok(d) => d,
+        Err(status) => return status,
     };
-    if status < 0 {
-        return status;
-    }
     let parts = nk_security::parse_relative(&descriptor);
     let information = parts.map_or(0, |p| {
         (if p.owner().is_some() {
@@ -165,7 +165,8 @@ pub(crate) unsafe extern "C" fn IoCreateDeviceSecure(
     };
     if status < 0 {
         // SAFETY: the device made above, which nothing else knows of.
-        unsafe { super::device::IoDeleteDevice(device) };
+        let dev = unsafe { super::device::DevPtr::from_raw(device) };
+        super::device::delete_device(&dev);
         return status;
     }
     // SAFETY: per the contract.

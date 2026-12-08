@@ -17,7 +17,6 @@ use core::ffi::c_void;
 use core::sync::atomic::{AtomicU64, Ordering};
 use nk_hwerror::{Configurations, Packet, Report, Retire, Routines, Table};
 use nk_ntabi::ex::GUID;
-use nk_ntabi::io::KERNEL_MODE;
 use nk_ntabi::status::{
     NTSTATUS, STATUS_INSUFFICIENT_RESOURCES, STATUS_INVALID_PARAMETER, STATUS_NOT_SUPPORTED,
     STATUS_SUCCESS, nt_success,
@@ -345,7 +344,7 @@ pub(crate) extern "C" fn WheaGetErrorSource(id: u32) -> *mut WHEA_ERROR_SOURCE_D
 /// source are freed and the descriptor names none; packets named by a
 /// descriptor a driver brought to `WheaAddErrorSource` are the
 /// driver's and are left alone, as Windows' routine leaves them.
-pub(crate) extern "C" fn WheaRemoveErrorSource(id: u32) {
+fn remove_error_source(id: u32) {
     let (source, block) = {
         let mut sources = SOURCES.lock();
         let Some(source) = sources.table.begin_remove(id) else {
@@ -364,9 +363,7 @@ pub(crate) extern "C" fn WheaRemoveErrorSource(id: u32) {
     };
     while SOURCES.lock().table.retire(id) == Retire::Busy {
         // Windows' interval: 100 microseconds.
-        let interval = -1000i64;
-        // SAFETY: a relative interval in a local.
-        unsafe { wait::KeDelayExecutionThread(KERNEL_MODE, 0, &raw const interval) };
+        wait::delay(-1000);
     }
     let configured = SOURCES.lock().configurations.routines(source.kind);
     if source.kind == WHEA_ERR_SRC_TYPE_DEVICE_DRIVER {
@@ -441,11 +438,18 @@ pub(crate) extern "C" fn WheaRemoveErrorSource(id: u32) {
     kprintln!("whea: error source {id} removed");
 }
 
+/// [`WheaRemoveErrorSource`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-whearemoveerrorsource):
+/// mark the source for removal, wait for every in-flight report to finish, run
+/// its `Uninitialize`, and leave it removed.
+pub(crate) extern "C" fn WheaRemoveErrorSource(id: u32) {
+    remove_error_source(id);
+}
+
 /// [`WheaRemoveErrorSourceDeviceDriver`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-whearemoveerrorsourcedevicedriver):
 /// remove a device-driver hardware error source registered with
 /// `WheaAddErrorSourceDeviceDriver*` (`scmbus.sys`).
 pub(crate) extern "C" fn WheaRemoveErrorSourceDeviceDriver(error_source_id: u32) -> NTSTATUS {
-    WheaRemoveErrorSource(error_source_id);
+    remove_error_source(error_source_id);
     STATUS_SUCCESS
 }
 

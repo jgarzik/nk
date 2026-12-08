@@ -547,6 +547,24 @@ pub(crate) unsafe extern "C" fn CcGetDirtyPages(
     )
 }
 
+fn dirty_logged_pages(log_handle: usize) -> u64 {
+    let m = MASTER.lock();
+    let d = DIRTY.lock();
+    let mut sum = 0u64;
+    let mut cur = m.head;
+    while !cur.is_null() {
+        // SAFETY: live under `MASTER`.
+        let scm = unsafe { &*cur };
+        if (scm.flags.get(&m) & flag::BEING_DELETED) == 0
+            && scm.log_handle.read(&m).addr() == log_handle
+        {
+            sum = sum.saturating_add(scm.dirty_pages.get(&d));
+        }
+        cur = scm.next.read(&m);
+    }
+    sum
+}
+
 /// [`CcIsThereDirtyLoggedPages`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ccistheredirtyloggedpages):
 /// report whether any cached stream bound to `log_handle` has dirty pages,
 /// optionally writing the total count to `*number_of_dirty_pages`.
@@ -557,23 +575,7 @@ pub(crate) unsafe extern "C" fn CcIsThereDirtyLoggedPages(
     log_handle: *mut core::ffi::c_void,
     number_of_dirty_pages: *mut u32,
 ) -> u8 {
-    let total: u64 = {
-        let m = MASTER.lock();
-        let d = DIRTY.lock();
-        let mut sum = 0u64;
-        let mut cur = m.head;
-        while !cur.is_null() {
-            // SAFETY: live under `MASTER`.
-            let scm = unsafe { &*cur };
-            if (scm.flags.get(&m) & flag::BEING_DELETED) == 0
-                && scm.log_handle.read(&m) == log_handle
-            {
-                sum = sum.saturating_add(scm.dirty_pages.get(&d));
-            }
-            cur = scm.next.read(&m);
-        }
-        sum
-    };
+    let total = dirty_logged_pages(log_handle.addr());
     if !number_of_dirty_pages.is_null() {
         // SAFETY: per caller contract.
         unsafe { number_of_dirty_pages.write_unaligned(total.min(u64::from(u32::MAX)) as u32) };
@@ -590,9 +592,7 @@ pub(crate) unsafe extern "C" fn CcSetLoggedDataThreshold(
     log_handle: *mut core::ffi::c_void,
     dirty_page_threshold: u32,
 ) {
-    let mut dirty_now = 0u32;
-    // SAFETY: local writable out pointer.
-    let _ = unsafe { CcIsThereDirtyLoggedPages(log_handle, &raw mut dirty_now) };
+    let dirty_now = dirty_logged_pages(log_handle.addr()).min(u64::from(u32::MAX)) as u32;
     if dirty_page_threshold != 0 && dirty_now >= dirty_page_threshold {
         lazy::schedule_scan();
     }

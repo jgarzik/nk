@@ -168,18 +168,16 @@ pub(crate) unsafe extern "C" fn IoAllocateController(
         let action = unsafe { run_control(device_object, routine_addr, context) };
         if action == DEALLOCATE_OBJECT {
             // SAFETY: balances the exclusive acquisition above.
-            unsafe { IoFreeController(controller) };
+            unsafe { free_controller(controller) };
         }
     }
 }
 
-/// [`IoFreeController`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-iofreecontroller):
-/// release `controller`, immediately dispatching the next queued waiter if any.
+/// Release `controller`, immediately dispatching the next queued waiter if any.
 ///
 /// # Safety
-/// `controller` came from `IoCreateController` and is currently owned by the
-/// caller.
-pub(crate) unsafe extern "C" fn IoFreeController(controller: *mut CONTROLLER_OBJECT) {
+/// `controller` came from `IoCreateController` and is currently owned by the caller.
+unsafe fn free_controller(controller: *mut CONTROLLER_OBJECT) {
     if controller.is_null() {
         return;
     }
@@ -219,4 +217,15 @@ pub(crate) unsafe extern "C" fn IoFreeController(controller: *mut CONTROLLER_OBJ
             return;
         }
     }
+}
+
+/// [`IoFreeController`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-iofreecontroller):
+/// release `controller`, immediately dispatching the next queued waiter if any.
+///
+/// # Safety
+/// `controller` came from `IoCreateController` and is currently owned by the
+/// caller.
+pub(crate) unsafe extern "C" fn IoFreeController(controller: *mut CONTROLLER_OBJECT) {
+    // SAFETY: per the contract.
+    unsafe { free_controller(controller) };
 }

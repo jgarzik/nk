@@ -461,12 +461,16 @@ pub(crate) fn power_information(
                         .unwrap_or(0),
                     );
                     let flags = u32::from_le_bytes([raw[16], raw[17], raw[18], raw[19]]);
-                    let st = if request == INTERNAL_DRIPS_SET_DEVICE_FLAGS {
-                        // SAFETY: kernel-mode caller's device pointer is null or live.
-                        unsafe { request::PoDirectedDripsSetDeviceFlags(device, flags) }
+                    let st = if device.is_null() {
+                        STATUS_INVALID_PARAMETER
                     } else {
-                        // SAFETY: kernel-mode caller's device pointer is null or live.
-                        unsafe { request::drips_clear_device_flags(device, flags) }
+                        // SAFETY: kernel-mode caller's non-null device pointer is live.
+                        let dev = unsafe { crate::io::device::DevPtr::from_raw(device) };
+                        if request == INTERNAL_DRIPS_SET_DEVICE_FLAGS {
+                            request::drips_set_device_flags(&dev, flags)
+                        } else {
+                            request::drips_clear_device_flags(&dev, flags)
+                        }
                     };
                     NtSuccess::from_status(st)
                 }

@@ -492,6 +492,12 @@ impl Drop for IoMapping {
     }
 }
 
+fn map_io_space(physical_address: i64, number_of_bytes: usize, protect: u32) -> *mut c_void {
+    protect::protection(protect)
+        .and_then(|p| map_physical(Pa::new(physical_address as u64), number_of_bytes, p))
+        .map_or(core::ptr::null_mut(), |va| va.cast())
+}
+
 /// [`MmMapIoSpaceEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-mmmapiospaceex):
 /// map a range of physical addresses into system space with the given
 /// page protection. Null if the protection is not one a system mapping
@@ -501,9 +507,7 @@ pub(crate) extern "C" fn MmMapIoSpaceEx(
     number_of_bytes: usize,
     protect: u32,
 ) -> *mut c_void {
-    protect::protection(protect)
-        .and_then(|p| map_physical(Pa::new(physical_address as u64), number_of_bytes, p))
-        .map_or(core::ptr::null_mut(), |va| va.cast())
+    map_io_space(physical_address, number_of_bytes, protect)
 }
 
 /// [`MmMapIoSpace`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-mmmapiospace):
@@ -523,7 +527,7 @@ pub(crate) extern "C" fn MmMapIoSpace(
         2 => PAGE_READWRITE | PAGE_WRITECOMBINE,
         _ => return core::ptr::null_mut(),
     };
-    MmMapIoSpaceEx(physical_address, number_of_bytes, protect)
+    map_io_space(physical_address, number_of_bytes, protect)
 }
 
 /// `MmSetPermanentCacheAttribute`: set a permanent caching attribute on a

@@ -247,11 +247,12 @@ unsafe fn take_if_free(vpb: *mut VPB) -> (*mut DEVICE_OBJECT, bool) {
         let real = (*vpb).RealDevice;
         let detached =
             flags & VPB_MOUNTED == 0 && (real.is_null() || (*real).Vpb.cast::<VPB>() != vpb);
-        if detached && (*vpb).ReferenceCount == 0 && (volume.is_null() || !raw::owns(volume)) {
+        let owned_by_raw = !volume.is_null() && raw::owns(&super::device::DevPtr::from_raw(volume));
+        if detached && (*vpb).ReferenceCount == 0 && !owned_by_raw {
             (*vpb).DeviceObject = core::ptr::null_mut();
             return (core::ptr::null_mut(), true);
         }
-        if (*vpb).ReferenceCount != 1 || volume.is_null() || !raw::owns(volume) {
+        if (*vpb).ReferenceCount != 1 || !owned_by_raw {
             return (core::ptr::null_mut(), false);
         }
         (*vpb).DeviceObject = core::ptr::null_mut();

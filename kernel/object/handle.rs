@@ -1793,6 +1793,25 @@ pub(crate) unsafe extern "C" fn ObOpenObjectByPointer(
     }
 }
 
+/// Open a kernel handle (`OBJ_KERNEL_HANDLE`, `KernelMode`) for a referenced
+/// `SafeBody` object.
+pub(crate) fn open_kernel_handle<T: object::SafeBody>(
+    obj: &ObRef<T>,
+    desired_access: u32,
+) -> Result<nk_ntabi::ob::Handle, NTSTATUS> {
+    let granted = T::TYPE.resolve_access(desired_access);
+    let opened = obj.open_handle_with_reason(
+        granted,
+        Attributes {
+            inherit: false,
+            protect_from_close: false,
+        },
+        true,
+        1, /* ObOpenHandle */
+    )?;
+    Ok(nk_ntabi::ob::Handle::from_u64(opened))
+}
+
 /// [`ObFindHandleForObject`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-obfindhandleforobject):
 /// search `process`'s handle table (or the kernel handle table for the System
 /// process) for a handle referring to `object` (and optional `object_type`).

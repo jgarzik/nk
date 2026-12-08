@@ -461,29 +461,7 @@ pub(crate) struct PhysicalMemoryRange {
 
 const TAG_PHYS_RANGES: u32 = u32::from_le_bytes(*b"MmPr");
 
-/// `MmGetPhysicalMemoryRangesEx`: extended wrapper over
-/// [`MmGetPhysicalMemoryRanges`] (imported by `dxgmms2.sys`).
-#[allow(non_snake_case)]
-pub(crate) extern "C" fn MmGetPhysicalMemoryRangesEx(_flags: u32) -> *mut PhysicalMemoryRange {
-    MmGetPhysicalMemoryRanges()
-}
-
-/// `MmIsIoSpaceActive`: return `1` if the physical I/O range `[start, start + count)`
-/// is actively mapped in system I/O space (imported by `dxgmms1.sys` / `dxgmms2.sys`).
-#[allow(non_snake_case)]
-pub(crate) extern "C" fn MmIsIoSpaceActive(start_address: i64, number_of_bytes: usize) -> u8 {
-    if start_address < 0 || number_of_bytes == 0 {
-        return 0;
-    }
-    let start = start_address as u64;
-    let Some(end) = start.checked_add(number_of_bytes as u64) else {
-        return 0;
-    };
-    u8::from(io::is_io_space_active(Pa::new(start), Pa::new(end)))
-}
-
-#[allow(non_snake_case)]
-pub(crate) extern "C" fn MmGetPhysicalMemoryRanges() -> *mut PhysicalMemoryRange {
+fn physical_memory_ranges() -> *mut PhysicalMemoryRange {
     let mut ranges: alloc::vec::Vec<PhysicalMemoryRange> = alloc::vec::Vec::new();
     for r in memory_map().filter(|r| r.is_ram() && r.pages > 0) {
         let base = r.phys as i64;
@@ -511,6 +489,32 @@ pub(crate) extern "C" fn MmGetPhysicalMemoryRanges() -> *mut PhysicalMemoryRange
     // SAFETY: `buf` is freshly allocated for `ranges.len()` entries.
     unsafe { buf.copy_from_nonoverlapping(ranges.as_ptr(), ranges.len()) };
     buf
+}
+
+/// `MmGetPhysicalMemoryRangesEx`: extended wrapper over
+/// [`MmGetPhysicalMemoryRanges`] (imported by `dxgmms2.sys`).
+#[allow(non_snake_case)]
+pub(crate) extern "C" fn MmGetPhysicalMemoryRangesEx(_flags: u32) -> *mut PhysicalMemoryRange {
+    physical_memory_ranges()
+}
+
+/// `MmIsIoSpaceActive`: return `1` if the physical I/O range `[start, start + count)`
+/// is actively mapped in system I/O space (imported by `dxgmms1.sys` / `dxgmms2.sys`).
+#[allow(non_snake_case)]
+pub(crate) extern "C" fn MmIsIoSpaceActive(start_address: i64, number_of_bytes: usize) -> u8 {
+    if start_address < 0 || number_of_bytes == 0 {
+        return 0;
+    }
+    let start = start_address as u64;
+    let Some(end) = start.checked_add(number_of_bytes as u64) else {
+        return 0;
+    };
+    u8::from(io::is_io_space_active(Pa::new(start), Pa::new(end)))
+}
+
+#[allow(non_snake_case)]
+pub(crate) extern "C" fn MmGetPhysicalMemoryRanges() -> *mut PhysicalMemoryRange {
+    physical_memory_ranges()
 }
 
 /// Load a kernel or session image by UTF-16 path and optional registration base
