@@ -126,8 +126,14 @@ points to the design document that holds the mechanism.
    `memory::pool::{PoolBox, PoolArc, PoolVec}`, `hal::dma::{MapRegisters, UncachedCommon}`,
    `security::impersonate::{Worn, SuspendedImpersonation}`, `security::token::SubjectContext`,
    `object::security::SdRef`, `object::ParseContext`,
+   `fsrtl::acquire::{FileAcquired, ModWriteAcquired}`, `fsrtl::ContextLockGuard`,
+   `fsrtl::NotifySyncGuard`, `cache::mdl::{MdlChain, OwnedMdl}`,
    `syscall::capture::{DeferredUserOut, DeferredIosb, DeferredUserRange}`), or
    typestates (`boot::efi::{Boot, Runtime}`) over manual acquire/release pairs.
+   Domain-specific scalar newtypes (`nk_memory::{Pa, Pfn, PageCount, Pte, ProtoPte}`,
+   `nk_cache::{FileOffset, FileRange}`, `nk_fsrtl::mcb::{Vbn, Lbn}`) and
+   zero-allocation index accessor traits (`nk_cache::bcblist::BcbList`,
+   `nk_fsrtl::mcb::McbPairs`) prevent unit confusion and hot-path copying.
    - *Enforcer:* workspace-wide `clippy::let_underscore_must_use = "deny"` and
      compiler `must_use` diagnostics, `arch::set_irql`
      confinement in `tools/unsafe_audit_gate.py`, and lock/IRQL rank checks;
@@ -143,7 +149,7 @@ points to the design document that holds the mechanism.
      the workspace, compiler totality lints (`clippy::unwrap_used`,
      `expect_used`, `panic`, `indexing_slicing`, `arithmetic_side_effects`)
      denied on untrusted-input parsers (`lib/pe`, `lib/registry/regf.rs`,
-     `lib/memory/{probe,vad,reloc}.rs`, `kernel/syscall/capture.rs`), deterministic
+     `lib/memory/{probe,vad,reloc,image}.rs`, `kernel/syscall/capture.rs`), deterministic
      host corruption sweeps in `make test`, hostile Ring 3 syscall storm in
      `make gate-full`, and boundary mutants in `tools/mutants/`;
      `doc/TESTING.md`.
@@ -161,8 +167,9 @@ points to the design document that holds the mechanism.
     inside a safe function, and ratcheted down on interior `unsafe fn`s.
     - *Enforcer:* clippy (`undocumented_unsafe_blocks`, `missing_safety_doc`
       with `check-private-items`, plus `#[deny(clippy::multiple_unsafe_ops_per_block)]`
-      on `alpc`, `cm`, `etw`, `export`, `foreign`, `kd`, `ldr`, `ob`, `pnp`,
-      `po`, `rt`, `se`, `svc`, `tm`, `whea`) and
+      on `alpc`, `cache`, `debug`, `export`, `foreign`, `fsrtl`, `hwerror`,
+      `loader`, `memory`, `object`, `pnp`, `power`, `registry`, `rt`,
+      `security`, `syscall`, `tracing`, `transaction`) and
       `tools/unsafe_audit_gate.py` (`per_the_contract_safe` locked at `0`).
 
 12. **`unsafe` lives in listed files.** Never use `static mut`. Hardware and
