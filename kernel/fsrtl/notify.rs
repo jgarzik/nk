@@ -14,7 +14,7 @@
 #![allow(non_snake_case)]
 
 use crate::io::irp;
-use crate::kcore::mutex::{FastMutexMode, acquire_fast_mutex, init_fast_mutex, release_fast_mutex};
+use crate::kcore::mutex::{CriticalRegionGuard, FastMutexUnsafeGuard, init_fast_mutex};
 use crate::kcore::seh::{self, Guard};
 use crate::kcore::thread;
 use crate::kcore::{Rank, SpinLock, thread::Thread};
@@ -114,7 +114,13 @@ struct NotifyCompletion {
 
 /// RAII guard for a `REAL_NOTIFY_SYNC` recursive lock.
 #[must_use]
-struct NotifySyncGuard(*mut c_void);
+struct NotifySyncGuard {
+    sync: *mut c_void,
+    // Dropped in declaration order after `Drop::drop` clears `owner`:
+    // release `FAST_MUTEX` first, then leave the critical region.
+    _mutex: Option<FastMutexUnsafeGuard>,
+    _crit: Option<CriticalRegionGuard>,
+}
 
 impl NotifySyncGuard {
     /// Acquire `REAL_NOTIFY_SYNC` recursively; one recursion level is released on drop.
@@ -130,24 +136,31 @@ impl NotifySyncGuard {
         // SAFETY: `sync` is an initialized `REAL_NOTIFY_SYNC`; `owner` is pointer-aligned
         // and accessed atomically so concurrent callers never race.
         let owner = unsafe { AtomicPtr::from_ptr(owner_ptr) };
-        if owner.load(Ordering::Acquire) != me {
-            crate::kcore::mutex::enter_critical_region();
+        let (mutex, crit) = if owner.load(Ordering::Acquire) != me {
+            let crit = CriticalRegionGuard::enter();
             let mutex_ptr = s
                 .wrapping_byte_add(core::mem::offset_of!(Sync, mutex))
                 .cast::<FAST_MUTEX>();
             // SAFETY: `sync` is an initialized `REAL_NOTIFY_SYNC` at <= APC_LEVEL in a critical region.
-            unsafe { acquire_fast_mutex(mutex_ptr, FastMutexMode::Unsafe) };
+            let mutex = unsafe { FastMutexUnsafeGuard::acquire(mutex_ptr) };
             owner.store(me, Ordering::Release);
-        }
+            (Some(mutex), Some(crit))
+        } else {
+            (None, None)
+        };
         // SAFETY: current thread owns `s.mutex`, giving exclusive access to `count`.
         unsafe { (*s).count += 1 };
-        Self(sync)
+        Self {
+            sync,
+            _mutex: mutex,
+            _crit: crit,
+        }
     }
 }
 
 impl Drop for NotifySyncGuard {
     fn drop(&mut self) {
-        let s = self.0.cast::<Sync>();
+        let s = self.sync.cast::<Sync>();
         let count = {
             // SAFETY: current thread owns `s.mutex`, giving exclusive access to `count`.
             let c = unsafe { &mut (*s).count };
@@ -161,12 +174,6 @@ impl Drop for NotifySyncGuard {
             // SAFETY: `s.owner` is pointer-aligned and accessed atomically.
             let owner = unsafe { AtomicPtr::from_ptr(owner_ptr) };
             owner.store(core::ptr::null_mut(), Ordering::Release);
-            let mutex_ptr = s
-                .wrapping_byte_add(core::mem::offset_of!(Sync, mutex))
-                .cast::<FAST_MUTEX>();
-            // SAFETY: current thread holds `s.mutex` and is releasing its final recursion level.
-            unsafe { release_fast_mutex(mutex_ptr, false) };
-            crate::kcore::mutex::leave_critical_region();
         }
     }
 }

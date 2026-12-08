@@ -650,6 +650,26 @@ class UnsafeAuditGateTests(unittest.TestCase):
             self.assertEqual(prod["foo"]["interior_export_calls"], 2)
             self.assertEqual(prod["export"]["interior_export_calls"], 0)
 
+    def test_region_guard_confinement_allows_extern_rejects_interior(self) -> None:
+        with scratch_dir() as tmp:
+            repo = make_repo(
+                pathlib.Path(tmp),
+                {
+                    "kernel/foo/region.rs": (
+                        "pub(crate) extern \"C\" fn KeEnterCriticalRegion() {\n"
+                        "    enter_critical_region();\n"
+                        "}\n"
+                        "fn interior_bad() {\n"
+                        "    enter_critical_region();\n"
+                        "    leave_guarded_region();\n"
+                        "}\n"
+                    ),
+                },
+            )
+            errs = gate.check_region_guard_confinement(repo)
+            self.assertEqual(len(errs), 2)
+            self.assertTrue(all("region-guard-confinement" in e for e in errs))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -107,8 +107,14 @@ pub(super) unsafe fn free_pool(block: *mut u8) {
 /// Which lock a stream header's `FilterContexts` uses, captured on acquisition
 /// so release always matches even if a driver mutates header fields.
 enum ContextLock {
-    PushLock(*mut nk_ntabi::ex::EX_PUSH_LOCK),
-    FastMutex(*mut nk_ntabi::ke::FAST_MUTEX),
+    PushLock {
+        lock: *mut nk_ntabi::ex::EX_PUSH_LOCK,
+        // Dropped after `ContextLockGuard::drop` releases `lock`.
+        _crit: mutex::CriticalRegionGuard,
+    },
+    FastMutex {
+        _guard: mutex::FastMutexGuard,
+    },
 }
 
 /// RAII guard for an `FSRTL_ADVANCED_FCB_HEADER`'s `FilterContexts` lock.
@@ -126,36 +132,32 @@ impl ContextLockGuard {
         // SAFETY: `header` is an initialized advanced FCB header at `<= APC_LEVEL`.
         let version = fcb_header_version(unsafe { (*header).Common.ReservedAndVersion });
         if version >= FSRTL_FCB_HEADER_V1 {
-            mutex::enter_critical_region();
+            let crit = mutex::CriticalRegionGuard::enter();
             let pl = header
                 .cast::<u8>()
                 .wrapping_add(core::mem::offset_of!(FSRTL_ADVANCED_FCB_HEADER, PushLock))
                 .cast::<nk_ntabi::ex::EX_PUSH_LOCK>();
             // SAFETY: `pl` is `header.PushLock`, acquired inside a critical region at `<= APC_LEVEL`.
             pushlock::acquire_exclusive(unsafe { &*pl });
-            Self(ContextLock::PushLock(pl))
+            Self(ContextLock::PushLock {
+                lock: pl,
+                _crit: crit,
+            })
         } else {
             // SAFETY: `header` is an initialized V0 advanced FCB header with a live `FastMutex`.
             let fm = unsafe { (*header).FastMutex };
             // SAFETY: `fm` is the initialized `FAST_MUTEX` of `header` at `<= APC_LEVEL`.
-            unsafe { mutex::acquire_fast_mutex(fm, mutex::FastMutexMode::RaiseIrql) };
-            Self(ContextLock::FastMutex(fm))
+            let guard = unsafe { mutex::FastMutexGuard::acquire(fm) };
+            Self(ContextLock::FastMutex { _guard: guard })
         }
     }
 }
 
 impl Drop for ContextLockGuard {
     fn drop(&mut self) {
-        match self.0 {
-            ContextLock::PushLock(pl) => {
-                // SAFETY: `pl` was acquired exclusively inside a critical region by `acquire`.
-                pushlock::release_any(unsafe { &*pl });
-                mutex::leave_critical_region();
-            }
-            ContextLock::FastMutex(fm) => {
-                // SAFETY: `fm` was acquired by `acquire`.
-                unsafe { mutex::release_fast_mutex(fm, true) };
-            }
+        if let ContextLock::PushLock { lock, .. } = self.0 {
+            // SAFETY: `lock` was acquired exclusively inside a critical region by `acquire`.
+            pushlock::release_any(unsafe { &*lock });
         }
     }
 }
