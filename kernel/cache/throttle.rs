@@ -16,7 +16,7 @@ use super::DIRTY;
 use super::lazy::{schedule_scan, threshold};
 use crate::kcore::seh::{self, Guard};
 use crate::kcore::wait;
-use crate::memory::{PAGE_SIZE, pool};
+use crate::memory::PAGE_SIZE;
 use core::ffi::c_void;
 use core::mem::MaybeUninit;
 use nk_ntabi::io::FILE_OBJECT;
@@ -25,6 +25,7 @@ use nk_ntabi::ke::KEVENT;
 const TAG_DEFERRED: u32 = u32::from_le_bytes(*b"CcDw");
 
 /// What a deferred write is waiting to do.
+#[derive(Clone, Copy)]
 enum Then {
     Signal(*mut KEVENT),
     Post {
@@ -62,20 +63,25 @@ impl Queue {
     /// or uniquely owned pool memory) that stays valid until popped by
     /// [`post_deferred`] or removed by [`Self::remove`].
     unsafe fn insert(&mut self, d: *mut Deferred, first: bool) {
-        // SAFETY: per caller contract, `d` and existing queued entries are live.
-        unsafe {
-            if first || self.head.is_null() {
-                (*d).next = self.head;
-                self.head = d;
-                return;
-            }
-            let mut at = self.head;
-            while !(*at).next.is_null() {
-                at = (*at).next;
-            }
-            (*d).next = core::ptr::null_mut();
-            (*at).next = d;
+        if first || self.head.is_null() {
+            // SAFETY: `d` is a live caller-owned `Deferred` being linked at head under `DIRTY`.
+            unsafe { (*d).next = self.head };
+            self.head = d;
+            return;
         }
+        let mut at = self.head;
+        loop {
+            // SAFETY: `at` is a live queued `Deferred` protected by `DIRTY`.
+            let next = unsafe { (*at).next };
+            if next.is_null() {
+                break;
+            }
+            at = next;
+        }
+        // SAFETY: `d` is a live caller-owned `Deferred` being linked at tail under `DIRTY`.
+        unsafe { (*d).next = core::ptr::null_mut() };
+        // SAFETY: `at` is the live tail `Deferred` on the queue under `DIRTY`.
+        unsafe { (*at).next = d };
     }
 
     fn remove(&mut self, target: *mut Deferred) -> bool {
@@ -142,23 +148,26 @@ pub(crate) fn post_deferred() {
                 _ => return,
             }
         };
-        // SAFETY: off the queue: the waiter's or ours.
-        unsafe {
-            match (*e).then {
-                Then::Signal(event) => {
-                    wait::set_event_raw(event, 0);
+        // SAFETY: `e` was detached exclusively from the deferred queue.
+        let then = unsafe { (*e).then };
+        match then {
+            Then::Signal(event) => {
+                // SAFETY: `event` is the live waiter event from the detached `Deferred`.
+                unsafe { wait::set_event_raw(event, 0) };
+            }
+            Then::Post {
+                routine,
+                context1,
+                context2,
+            } => {
+                // SAFETY: `e` was detached exclusively from the deferred queue.
+                let pooled = unsafe { (*e).pooled };
+                if pooled {
+                    // SAFETY: `e` was allocated from kernel pool (`pooled == true`).
+                    unsafe { super::free_in_pool(e) };
                 }
-                Then::Post {
-                    routine,
-                    context1,
-                    context2,
-                } => {
-                    let pooled = (*e).pooled;
-                    if pooled {
-                        pool::free(e.cast()).ok();
-                    }
-                    seh::call(routine, [context1, context2, 0, 0], &Guard::Nothing);
-                }
+                // SAFETY: `routine` and contexts come from the caller's `CcDeferWrite` registration.
+                unsafe { seh::call(routine, [context1, context2, 0, 0], &Guard::Nothing) };
             }
         }
     }

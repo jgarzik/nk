@@ -111,8 +111,11 @@ impl WorkEntry {
 
     fn into_work(self) -> Work {
         let ptr = ManuallyDrop::new(self).0.as_ptr();
-        // SAFETY: `ptr` is uniquely owned; move `work` out and free the backing block.
-        let work = unsafe { core::ptr::read(&raw const (*ptr).work) };
+        let work_ptr = ptr
+            .wrapping_byte_add(core::mem::offset_of!(Entry, work))
+            .cast::<Work>();
+        // SAFETY: `ptr` is uniquely owned; move `work` out before freeing the backing block.
+        let work = unsafe { core::ptr::read(work_ptr) };
         // SAFETY: pool block is uniquely owned and no longer referenced.
         if let Err(e) = unsafe { pool::free(ptr.cast()) } {
             crate::debug::bugcheck(format_args!("cc: freeing a work item: {e:?}"));
@@ -137,14 +140,13 @@ impl BarrierList {
     fn wake(self) {
         let mut node = self.0;
         while !node.is_null() {
-            // SAFETY: each node stays live on its waiter's stack until its
-            // event is signalled; read `next` before signalling.
-            unsafe {
-                let next = (*node).next;
-                let event = (*node).event;
-                wait::set_event_raw(event, 0);
-                node = next;
-            }
+            // SAFETY: `node` lives on its waiter's stack until signalled; read `next` first.
+            let next = unsafe { (*node).next };
+            // SAFETY: `node` remains live until its event is signalled.
+            let event = unsafe { (*node).event };
+            // SAFETY: `event` is the live waiter event belonging to `node`.
+            unsafe { wait::set_event_raw(event, 0) };
+            node = next;
         }
     }
 }
@@ -156,15 +158,15 @@ impl DrainWaiterList {
     fn wake(self, summary: DrainSummary) {
         let mut node = self.0;
         while !node.is_null() {
-            // SAFETY: each node stays live on its waiter's stack until its
-            // event is signalled; write summary and read `next` first.
-            unsafe {
-                let next = (*node).next;
-                (*node).summary.set(summary);
-                let event = (*node).event;
-                wait::set_event_raw(event, 0);
-                node = next;
-            }
+            // SAFETY: `node` lives on its waiter's stack until signalled; read `next` first.
+            let next = unsafe { (*node).next };
+            // SAFETY: `node` remains live until signalled; publish summary before waking.
+            unsafe { (*node).summary.set(summary) };
+            // SAFETY: `node` remains live until its event is signalled.
+            let event = unsafe { (*node).event };
+            // SAFETY: `event` is the live waiter event belonging to `node`.
+            unsafe { wait::set_event_raw(event, 0) };
+            node = next;
         }
     }
 }
@@ -317,19 +319,28 @@ pub(crate) fn init() -> Result<(), &'static str> {
     LIMITS.init(DirtyLimits { threshold, target });
     let limit = (2 + crate::kcore::smp::online_count() / 4).min(MAX_WORKERS);
     DIRTY.lock().queue.limit = limit;
-    // SAFETY: static storage nothing uses yet.
+    // SAFETY: `STATICS.timer` is initialized once during single-threaded cache init.
+    unsafe { crate::kcore::timer::KeInitializeTimer(STATICS.timer.as_ptr()) };
+    // SAFETY: `STATICS.dpc` is initialized once during single-threaded cache init.
     unsafe {
-        crate::kcore::timer::KeInitializeTimer(STATICS.timer.as_ptr());
         crate::kcore::dpc::KeInitializeDpc(
             STATICS.dpc.as_ptr(),
             Some(scan_dpc),
             core::ptr::null_mut(),
         );
-        for (slot, cell) in STATICS.items.iter().enumerate() {
-            let item = cell.as_ptr();
-            (&raw mut (*item).List.Flink).write(core::ptr::null_mut());
-            (&raw mut (*item).WorkerRoutine).write(DriverFn::some(worker_item));
-            (&raw mut (*item).Parameter).write(slot as *mut c_void);
+    }
+    for (slot, cell) in STATICS.items.iter().enumerate() {
+        let item = cell.as_ptr();
+        // SAFETY: `STATICS.items[slot]` is initialized once during single-threaded cache init.
+        unsafe {
+            item.write(WORK_QUEUE_ITEM {
+                List: nk_ntabi::ke::LIST_ENTRY {
+                    Flink: core::ptr::null_mut(),
+                    Blink: core::ptr::null_mut(),
+                },
+                WorkerRoutine: DriverFn::some(worker_item),
+                Parameter: slot as *mut c_void,
+            });
         }
     }
     Ok(())
@@ -749,16 +760,15 @@ fn record_drain_attempt(scm: &Scm, drain_gen: u32, attempt: Attempt, pages_writt
 fn log_lost_delayed_write(scm: &Scm, status: NTSTATUS, remaining_dirty: u64, attempts: u8) {
     let file = scm.file_object.peek_acquire();
     let (device, vpb, name_len, name_buf) = if !file.is_null() {
-        // SAFETY: `file` is referenced by `scm` until deletion and the
-        // caller holds a reference on `scm`.
-        unsafe {
-            (
-                (*file).DeviceObject,
-                (*file).Vpb,
-                usize::from((*file).FileName.Length / 2),
-                (*file).FileName.Buffer,
-            )
-        }
+        // SAFETY: `file` is referenced by `scm` until deletion and the caller holds `scm`.
+        let device = unsafe { (*file).DeviceObject };
+        // SAFETY: `file` is referenced by `scm` until deletion and the caller holds `scm`.
+        let vpb = unsafe { (*file).Vpb };
+        // SAFETY: `file` is referenced by `scm` until deletion and the caller holds `scm`.
+        let name_len = usize::from(unsafe { (*file).FileName.Length } / 2);
+        // SAFETY: `file` is referenced by `scm` until deletion and the caller holds `scm`.
+        let name_buf = unsafe { (*file).FileName.Buffer };
+        (device, vpb, name_len, name_buf)
     } else {
         (
             core::ptr::null_mut(),
@@ -864,14 +874,11 @@ fn write_behind(scm_ref: ScmRef) {
     let (acq_lazy, rel_lazy) = if cb_ptr.is_null() {
         (DriverFn::NULL, DriverFn::NULL)
     } else {
-        // SAFETY: `scm_ref` keeps the map and its callbacks table live;
-        // raw field reads avoid `&CACHE_MANAGER_CALLBACKS`.
-        unsafe {
-            (
-                (&raw const (*cb_ptr).AcquireForLazyWrite).read(),
-                (&raw const (*cb_ptr).ReleaseFromLazyWrite).read(),
-            )
-        }
+        // SAFETY: `scm_ref` keeps the map and its callbacks table live.
+        let acq = unsafe { (*cb_ptr).AcquireForLazyWrite };
+        // SAFETY: `scm_ref` keeps the map and its callbacks table live.
+        let rel = unsafe { (*cb_ptr).ReleaseFromLazyWrite };
+        (acq, rel)
     };
     let finished =
         crate::kcore::seh::drop_on_unwind(core::cell::Cell::new(Some(scm_ref)), |slot| {
@@ -977,28 +984,26 @@ fn lazy_close(scm_ref: ScmRef) {
     crate::kcore::seh::drop_on_unwind(
         (core::cell::Cell::new(Some(scm_ref)), file),
         |(scm_slot, file)| {
-            // SAFETY: `file` is pinned by our reference at PASSIVE_LEVEL.
-            let acq = unsafe { crate::fsrtl::acquire::acquire_file_exclusive(file.as_ptr()) };
-            if nt_error(acq) {
+            let Ok(acq) = crate::fsrtl::acquire::FileAcquired::acquire_exclusive(file) else {
                 return;
-            }
-            let (delete, scm_ptr) = {
-                let mut m = MASTER.lock();
-                let scm_ref = scm_slot.take().expect("ScmRef held");
-                let now = closing(&m, scm_ref.as_ref());
-                if now {
-                    map::begin_delete(&mut m, scm_ref.as_ref());
-                }
-                let ptr = scm_ref.release_locked(&mut m);
-                (now, ptr)
             };
-            if delete {
-                trace(format_args!("lazy close {scm_ptr:p}"));
-                // SAFETY: `begin_delete` detached `scm_ptr` and `scm_ref` was consumed above.
-                unsafe { map::delete(scm_ptr) };
-            }
-            // SAFETY: matches `acquire_file_exclusive` above.
-            unsafe { crate::fsrtl::acquire::release_file(file.as_ptr()) };
+            crate::kcore::seh::drop_on_unwind(acq, |_| {
+                let (delete, scm_ptr) = {
+                    let mut m = MASTER.lock();
+                    let scm_ref = scm_slot.take().expect("ScmRef held");
+                    let now = closing(&m, scm_ref.as_ref());
+                    if now {
+                        map::begin_delete(&mut m, scm_ref.as_ref());
+                    }
+                    let ptr = scm_ref.release_locked(&mut m);
+                    (now, ptr)
+                };
+                if delete {
+                    trace(format_args!("lazy close {scm_ptr:p}"));
+                    // SAFETY: `begin_delete` detached `scm_ptr` and `scm_ref` was consumed above.
+                    unsafe { map::delete(scm_ptr) };
+                }
+            });
         },
     );
 }
@@ -1009,13 +1014,11 @@ fn read_ahead(scm: &Scm, offset: u64, length: u32) {
     let (acq_ra, rel_ra) = if scm.callbacks.is_null() {
         (DriverFn::NULL, DriverFn::NULL)
     } else {
-        // SAFETY: as in `write_behind`; raw field reads avoid `&CACHE_MANAGER_CALLBACKS`.
-        unsafe {
-            (
-                (&raw const (*scm.callbacks).AcquireForReadAhead).read(),
-                (&raw const (*scm.callbacks).ReleaseFromReadAhead).read(),
-            )
-        }
+        // SAFETY: `scm` keeps its callbacks table live.
+        let acq = unsafe { (*scm.callbacks).AcquireForReadAhead };
+        // SAFETY: `scm` keeps its callbacks table live.
+        let rel = unsafe { (*scm.callbacks).ReleaseFromReadAhead };
+        (acq, rel)
     };
     if !acquire(scm, acq_ra) {
         return;

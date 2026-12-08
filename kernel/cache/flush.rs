@@ -18,6 +18,7 @@ use core::cell::Cell;
 use core::mem::{ManuallyDrop, MaybeUninit};
 use core::ptr::NonNull;
 use nk_cache::mbcb::Run;
+use nk_cache::{FileOffset, FileRange};
 use nk_ntabi::io::{IO_STATUS_BLOCK, SECTION_OBJECT_POINTERS};
 use nk_ntabi::ke::KEVENT;
 use nk_ntabi::status::*;
@@ -27,24 +28,18 @@ use nk_ntabi::status::*;
 /// so synchronous flushes wait for it instead of returning early.
 pub(crate) struct InFlight {
     next: *mut InFlight,
-    start: u64,
-    end: u64,
+    range: FileRange,
 }
 
 /// A synchronous flush waiting for an overlapping [`InFlight`] write to
 /// finish, linked on `scm.flush_waiters` under [`MASTER`].
 pub(crate) struct FlushWaiter {
     next: *mut FlushWaiter,
-    start: u64,
-    end: u64,
+    range: FileRange,
     /// Set if an overlapping in-flight write failed with a fatal error
     /// that was not redirtied, so the waiter does not report false success.
     fatal: Cell<NTSTATUS>,
     event: *mut KEVENT,
-}
-
-fn overlaps(a_start: u64, a_end: u64, b_start: u64, b_end: u64) -> bool {
-    a_start < b_end && b_start < a_end
 }
 
 /// Scoped handle for a stack-pinned [`InFlight`] node linked onto `scm.inflight`.
@@ -64,14 +59,14 @@ impl<'a> InFlightHold<'a> {
     /// `node` lives on the caller's stack until the returned `InFlightHold` is
     /// finished or dropped.
     unsafe fn register(scm: &'a Scm, node: *mut InFlight, start: u64, end: u64) -> Self {
+        let range =
+            FileRange::new(FileOffset::new(start), FileOffset::new(end.max(start))).unwrap();
         let mut m = MASTER.lock();
         let head = scm.inflight.read(&m);
-        // SAFETY: per the contract; guarded by `MASTER`.
-        unsafe {
-            (*node).start = start;
-            (*node).end = end;
-            (*node).next = head;
-        }
+        // SAFETY: `node` lives on the caller's stack until dropped; guarded by `MASTER`.
+        unsafe { (*node).range = range };
+        // SAFETY: `node` lives on the caller's stack until dropped; guarded by `MASTER`.
+        unsafe { (*node).next = head };
         scm.inflight.set(&mut m, node);
         Self {
             scm,
@@ -85,7 +80,7 @@ impl<'a> InFlightHold<'a> {
         let woken = {
             let mut m = MASTER.lock();
             // SAFETY: `node` is on `scm.inflight`, guarded by `MASTER`.
-            let (start, end) = unsafe { ((*node_ptr).start, (*node_ptr).end) };
+            let range = unsafe { (*node_ptr).range };
             let mut cursor = scm.inflight.read(&m);
             let mut prev: *mut InFlight = core::ptr::null_mut();
             while !cursor.is_null() {
@@ -107,40 +102,43 @@ impl<'a> InFlightHold<'a> {
             let mut w = scm.flush_waiters.read(&m);
             let mut w_prev: *mut FlushWaiter = core::ptr::null_mut();
             while !w.is_null() {
-                // SAFETY: waiters live on their sleepers' stacks until detached
-                // here and signalled.
-                unsafe {
-                    let next = (*w).next;
-                    if overlaps((*w).start, (*w).end, start, end) {
-                        if let Some(status) = fatal
-                            && !nt_error((*w).fatal.get())
-                        {
-                            (*w).fatal.set(status);
+                // SAFETY: `w` lives on its sleeper's stack under `MASTER` until detached.
+                let next = unsafe { (*w).next };
+                // SAFETY: `w` is live on `scm.flush_waiters` under `MASTER`.
+                let w_range = unsafe { (*w).range };
+                if w_range.overlaps(range) {
+                    if let Some(status) = fatal {
+                        // SAFETY: `w` is live on `scm.flush_waiters` under `MASTER`.
+                        let w_fatal = unsafe { &(*w).fatal };
+                        if !nt_error(w_fatal.get()) {
+                            w_fatal.set(status);
                         }
-                        if w_prev.is_null() {
-                            scm.flush_waiters.set(&mut m, next);
-                        } else {
-                            (*w_prev).next = next;
-                        }
-                        (*w).next = woken;
-                        woken = w;
-                    } else {
-                        w_prev = w;
                     }
-                    w = next;
+                    if w_prev.is_null() {
+                        scm.flush_waiters.set(&mut m, next);
+                    } else {
+                        // SAFETY: `w_prev` is a live predecessor on `scm.flush_waiters` under `MASTER`.
+                        unsafe { (*w_prev).next = next };
+                    }
+                    // SAFETY: `w` was detached and is being pushed onto `woken`.
+                    unsafe { (*w).next = woken };
+                    woken = w;
+                } else {
+                    w_prev = w;
                 }
+                w = next;
             }
             woken
         };
         let mut w = woken;
         while !w.is_null() {
-            // SAFETY: detached waiters live on their sleepers' stacks until
-            // signalled; read `next` before waking.
-            unsafe {
-                let next = (*w).next;
-                crate::kcore::wait::set_event_raw((*w).event, 0);
-                w = next;
-            }
+            // SAFETY: detached waiter `w` lives on its sleeper's stack until signalled; read `next` first.
+            let next = unsafe { (*w).next };
+            // SAFETY: `w` remains live until its event is signalled.
+            let event = unsafe { (*w).event };
+            // SAFETY: `event` is the live waiter event belonging to `w`.
+            unsafe { crate::kcore::wait::set_event_raw(event, 0) };
+            w = next;
         }
     }
 
@@ -162,11 +160,11 @@ impl Drop for InFlightHold<'_> {
 /// If so, link a stack waiter and wait for it to finish, returning any
 /// fatal error status propagated from it; else return `None`.
 pub(super) fn wait_overlapping_inflight(scm: &Scm, start: u64, end: u64) -> Option<NTSTATUS> {
+    let range = FileRange::new(FileOffset::new(start), FileOffset::new(end.max(start))).unwrap();
     let mut event = MaybeUninit::<KEVENT>::uninit();
     let mut waiter = FlushWaiter {
         next: core::ptr::null_mut(),
-        start,
-        end,
+        range,
         fatal: Cell::new(STATUS_SUCCESS),
         event: event.as_mut_ptr(),
     };
@@ -175,27 +173,26 @@ pub(super) fn wait_overlapping_inflight(scm: &Scm, start: u64, end: u64) -> Opti
         let mut at = scm.inflight.read(&m);
         let mut hit = false;
         while !at.is_null() {
-            // SAFETY: nodes on `scm.inflight` live on their writers' stacks
-            // under `MASTER`.
-            unsafe {
-                if overlaps((*at).start, (*at).end, start, end) {
-                    hit = true;
-                    break;
-                }
-                at = (*at).next;
+            // SAFETY: nodes on `scm.inflight` live on their writers' stacks under `MASTER`.
+            let at_range = unsafe { (*at).range };
+            if at_range.overlaps(range) {
+                hit = true;
+                break;
             }
+            // SAFETY: nodes on `scm.inflight` live on their writers' stacks under `MASTER`.
+            at = unsafe { (*at).next };
         }
         if hit {
             let next_waiter = scm.flush_waiters.read(&m);
-            // SAFETY: stack event and waiter, signalled before we return.
+            // SAFETY: `event` lives on our stack and is initialized before linking `waiter`.
             unsafe {
                 crate::kcore::wait::init_event_raw(
                     event.as_mut_ptr(),
                     crate::kcore::EventKind::Notification,
                     false,
                 );
-                waiter.next = next_waiter;
             }
+            waiter.next = next_waiter;
             scm.flush_waiters.set(&mut m, &raw mut waiter);
         }
         hit
@@ -317,8 +314,7 @@ pub(crate) fn flush_scm(
             while left != 0 {
                 let mut inflight = InFlight {
                     next: core::ptr::null_mut(),
-                    start: 0,
-                    end: 0,
+                    range: FileRange::new(FileOffset::ZERO, FileOffset::ZERO).unwrap(),
                 };
                 let mut hold = None;
                 let Some(run) =
@@ -376,8 +372,7 @@ pub(crate) fn flush_scm(
                 let most = RUN_PAGES.min(left);
                 let mut inflight = InFlight {
                     next: core::ptr::null_mut(),
-                    start: 0,
-                    end: 0,
+                    range: FileRange::new(FileOffset::ZERO, FileOffset::ZERO).unwrap(),
                 };
                 let Some((run, hold)) = scm.with_bcbs(|_, mbcb| {
                     let run = if budget.is_some() {
@@ -480,12 +475,13 @@ pub(crate) unsafe extern "C" fn CcFlushCache(
     length: u32,
     iosb: *mut IO_STATUS_BLOCK,
 ) {
-    // SAFETY: per the contract, `sop` is live for this call and `offset` is readable when non-null.
-    let (sop, range) = unsafe {
-        (
-            crate::memory::section::Sop::from_driver(sop),
-            (!offset.is_null()).then(|| (offset.read_unaligned() as u64, length)),
-        )
+    // SAFETY: `sop` is null or a live `SECTION_OBJECT_POINTERS` from `CcFlushCache`.
+    let sop = unsafe { crate::memory::section::Sop::from_driver(sop) };
+    let range = if offset.is_null() {
+        None
+    } else {
+        // SAFETY: `offset` is a non-null readable `LARGE_INTEGER` pointer from `CcFlushCache`.
+        Some((unsafe { offset.read_unaligned() as u64 }, length))
     };
     let result = match sop {
         Some(sop) => flush_sop(sop, range),
@@ -511,12 +507,13 @@ pub(crate) unsafe extern "C" fn CcFlushCacheToLsn(
     lsn: *const i64,
     iosb: *mut IO_STATUS_BLOCK,
 ) {
-    // SAFETY: per caller contract, `sop` is live and `lsn` is readable when non-null.
-    let (sop, target_lsn) = unsafe {
-        (
-            crate::memory::section::Sop::from_driver(sop),
-            (!lsn.is_null()).then(|| lsn.read_unaligned()),
-        )
+    // SAFETY: `sop` is null or a live `SECTION_OBJECT_POINTERS` from `CcFlushCacheToLsn`.
+    let sop = unsafe { crate::memory::section::Sop::from_driver(sop) };
+    let target_lsn = if lsn.is_null() {
+        None
+    } else {
+        // SAFETY: `lsn` is a non-null readable `LARGE_INTEGER` pointer from `CcFlushCacheToLsn`.
+        Some(unsafe { lsn.read_unaligned() })
     };
     let result = match sop {
         Some(sop) => {

@@ -26,26 +26,28 @@ pub(crate) unsafe extern "C" fn FsRtlDissectName(
         MaximumLength: 0,
         Buffer: core::ptr::null_mut(),
     };
-    // SAFETY: per the contract; the parts point into the path's buffer.
-    unsafe {
-        first.write_unaligned(empty);
-        remaining.write_unaligned(empty);
-        let units: Vec<u16> = Wide::of(&raw const path).units().collect();
-        let Some((head, rest)) = fatname::dissect(&units) else {
-            return;
-        };
-        let part = |range: core::ops::Range<usize>| {
-            let bytes = (range.len() * 2) as u16;
-            UNICODE_STRING {
-                Length: bytes,
-                MaximumLength: bytes,
-                Buffer: path.Buffer.add(range.start),
-            }
-        };
-        first.write_unaligned(part(head));
-        if let Some(rest) = rest {
-            remaining.write_unaligned(part(rest));
+    // SAFETY: `first` is a caller-supplied writable `UNICODE_STRING`.
+    unsafe { first.write_unaligned(empty) };
+    // SAFETY: `remaining` is a caller-supplied writable `UNICODE_STRING`.
+    unsafe { remaining.write_unaligned(empty) };
+    // SAFETY: `path` is a caller-supplied counted `UNICODE_STRING`.
+    let units: Vec<u16> = unsafe { Wide::of(&raw const path) }.units().collect();
+    let Some((head, rest)) = fatname::dissect(&units) else {
+        return;
+    };
+    let part = |range: core::ops::Range<usize>| {
+        let bytes = (range.len() * 2) as u16;
+        UNICODE_STRING {
+            Length: bytes,
+            MaximumLength: bytes,
+            Buffer: path.Buffer.wrapping_add(range.start),
         }
+    };
+    // SAFETY: `first` is a caller-supplied writable `UNICODE_STRING`.
+    unsafe { first.write_unaligned(part(head)) };
+    if let Some(rest) = rest {
+        // SAFETY: `remaining` is a caller-supplied writable `UNICODE_STRING`.
+        unsafe { remaining.write_unaligned(part(rest)) };
     }
 }
 
@@ -63,16 +65,18 @@ pub(crate) unsafe extern "C" fn FsRtlAreNamesEqual(
     ignore_case: u8,
     table: *const u16,
 ) -> u8 {
-    // SAFETY: per the contract.
-    let (a, b) = unsafe { (Wide::of(a), Wide::of(b)) };
+    // SAFETY: `a` is a caller-supplied counted `UNICODE_STRING`.
+    let a = unsafe { Wide::of(a) };
+    // SAFETY: `b` is a caller-supplied counted `UNICODE_STRING`.
+    let b = unsafe { Wide::of(b) };
     let fold = |c: u16| {
         if ignore_case == 0 {
             c
         } else if table.is_null() {
             nk_rtl::upcase_char(c)
         } else {
-            // SAFETY: per the contract: a unit for every value.
-            unsafe { table.add(usize::from(c)).read_unaligned() }
+            // SAFETY: `table` is a non-null 65536-entry upcase table covering every `u16`.
+            unsafe { table.wrapping_add(usize::from(c)).read_unaligned() }
         }
     };
     u8::from(a.len() == b.len() && a.units().zip(b.units()).all(|(x, y)| fold(x) == fold(y)))
@@ -101,38 +105,14 @@ pub(crate) unsafe extern "C" fn FsRtlIsFatDbcsLegal(
     path: u8,
     leading_backslash: u8,
 ) -> u8 {
-    // SAFETY: per the contract.
+    // SAFETY: `name` is a caller-supplied counted ANSI/OEM string.
     let bytes: Vec<u8> = unsafe { Narrow::of(&raw const name) }.bytes().collect();
-    if bytes.is_empty() {
-        return 0;
-    }
-    let mut slice = bytes.as_slice();
-    if slice.first() == Some(&b'\\') {
-        if leading_backslash == 0 {
-            return 0;
-        }
-        slice = &slice[1..];
-        if slice.is_empty() {
-            // Bare root `\` is legal when leading backslash is permitted.
-            return 1;
-        }
-    }
-    if path == 0 {
-        return u8::from(fatname::is_fat_legal(slice, wildcards != 0));
-    }
-    // Path mode: split on `\`; reject empty components (`\\` or trailing `\`);
-    // wildcards are only allowed in the final component.
-    let mut parts = slice.split(|&b| b == b'\\').peekable();
-    while let Some(part) = parts.next() {
-        if part.is_empty() {
-            return 0;
-        }
-        let is_last = parts.peek().is_none();
-        if !fatname::is_fat_legal(part, wildcards != 0 && is_last) {
-            return 0;
-        }
-    }
-    1
+    u8::from(nk_fsrtl::name::is_fat_dbcs_legal(
+        &bytes,
+        wildcards != 0,
+        path != 0,
+        leading_backslash != 0,
+    ))
 }
 
 /// [`FsRtlIsNameInUnUpcasedExpression`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtlisnameinunupcasedexpression):
@@ -150,21 +130,18 @@ pub(crate) unsafe extern "C" fn FsRtlIsNameInUnUpcasedExpression(
     if expression.is_null() || name.is_null() {
         return 0;
     }
-    // SAFETY: per caller contract.
-    let (expr_units, name_units): (Vec<u16>, Vec<u16>) = unsafe {
-        (
-            Wide::of(expression).units().collect(),
-            Wide::of(name).units().collect(),
-        )
-    };
+    // SAFETY: `expression` is a non-null caller-supplied counted `UNICODE_STRING`.
+    let expr_units: Vec<u16> = unsafe { Wide::of(expression) }.units().collect();
+    // SAFETY: `name` is a non-null caller-supplied counted `UNICODE_STRING`.
+    let name_units: Vec<u16> = unsafe { Wide::of(name) }.units().collect();
     let fold = |c: u16| {
         if ignore_case == 0 {
             c
         } else if table.is_null() {
             nk_rtl::upcase_char(c)
         } else {
-            // SAFETY: caller supplied a 65536-entry upcase table.
-            unsafe { table.add(usize::from(c)).read_unaligned() }
+            // SAFETY: `table` is a non-null 65536-entry upcase table covering every `u16`.
+            unsafe { table.wrapping_add(usize::from(c)).read_unaligned() }
         }
     };
     let up_expr: Vec<u16> = expr_units.into_iter().map(fold).collect();
@@ -184,13 +161,10 @@ pub(crate) unsafe extern "C" fn FsRtlIsDbcsInExpression(
     expression: *const STRING,
     name: *const STRING,
 ) -> u8 {
-    // SAFETY: per the contract.
-    let (expression, name): (Vec<u8>, Vec<u8>) = unsafe {
-        (
-            Narrow::of(expression).bytes().collect(),
-            Narrow::of(name).bytes().collect(),
-        )
-    };
+    // SAFETY: `expression` is a caller-supplied counted `STRING`.
+    let expression: Vec<u8> = unsafe { Narrow::of(expression) }.bytes().collect();
+    // SAFETY: `name` is a caller-supplied counted `STRING`.
+    let name: Vec<u8> = unsafe { Narrow::of(name) }.bytes().collect();
     u8::from(
         nk_rtl::wildcard::is_name_in_expression(&expression[..], &name[..], |c| c) == Some(true),
     )

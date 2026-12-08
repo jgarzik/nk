@@ -223,6 +223,26 @@ pub const STATUS_BUFFER_ALL_ZEROS: NTSTATUS = 0x0000_0117;
 pub const STATUS_BAD_COMPRESSION_BUFFER: NTSTATUS = err(0xC000_0242);
 /// The requested compression format or engine is not supported.
 pub const STATUS_UNSUPPORTED_COMPRESSION: NTSTATUS = err(0xC000_025F);
+/// A requested byte-range lock could not be granted immediately.
+pub const STATUS_LOCK_NOT_GRANTED: NTSTATUS = err(0xC000_0055);
+/// Reparse point data buffer is malformed.
+pub const STATUS_IO_REPARSE_DATA_INVALID: NTSTATUS = err(0xC000_0275);
+/// Reparse point tag does not match or is invalid.
+pub const STATUS_IO_REPARSE_TAG_INVALID: NTSTATUS = err(0xC000_0276);
+/// A user buffer faulted during cached I/O copy.
+pub const STATUS_INVALID_USER_BUFFER: NTSTATUS = err(0xC000_00E8);
+/// Unexpected I/O error surfaced by the cache manager.
+pub const STATUS_UNEXPECTED_IO_ERROR: NTSTATUS = err(0xC000_00E9);
+/// Unexpected memory-manager section creation failure in the cache manager.
+pub const STATUS_UNEXPECTED_MM_CREATE_ERR: NTSTATUS = err(0xC000_00EA);
+/// Unexpected memory-manager view mapping failure in the cache manager.
+pub const STATUS_UNEXPECTED_MM_MAP_ERROR: NTSTATUS = err(0xC000_00EB);
+/// Unexpected memory-manager section extension failure in the cache manager.
+pub const STATUS_UNEXPECTED_MM_EXTEND_ERR: NTSTATUS = err(0xC000_00EC);
+/// Cache manager requires a file-system callback to complete the request.
+pub const STATUS_CACHE_MANAGER_CALLBACK_NEEDED: NTSTATUS = err(0xC000_A008);
+/// Page in cache is locked and cannot be purged (informational success).
+pub const STATUS_CACHE_PAGE_LOCKED: NTSTATUS = 0x0000_0115;
 
 /// A non-negative `NTSTATUS` (`NT_SUCCESS(status)` — Success or Informational
 /// band, `0x0000_0000..=0x7FFF_FFFF`).

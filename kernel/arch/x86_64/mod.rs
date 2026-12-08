@@ -255,7 +255,7 @@ pub(crate) fn mm_init(_info: &BootInfo) {}
 /// Physical address of the System process's PML4: holds firmware's runtime
 /// regions in the low half and pre-allocated kernel PDPTs in every high-half
 /// slot (`256..512`).
-static SYSTEM_CR3: nk_kcore::BootOnce<u64> = nk_kcore::BootOnce::new();
+static SYSTEM_CR3: nk_kcore::BootOnce<nk_memory::Pa> = nk_kcore::BootOnce::new();
 
 /// Record the System PML4, rebuild its low half (`0..256`) from the final
 /// post-`ExitBootServices` firmware runtime regions (removing the loader's
@@ -295,7 +295,7 @@ pub(crate) unsafe fn low_half_init() -> Result<(), &'static str> {
             &arch_pt,
             root,
             region.phys,
-            region.phys,
+            nk_memory::Pa::new(region.phys),
             len,
             0,
             prot,
@@ -304,7 +304,7 @@ pub(crate) unsafe fn low_half_init() -> Result<(), &'static str> {
     }
     // Reload CR3 to flush any stale loader low-half TLB entries.
     // SAFETY: `root` is the active System PML4; high half is unchanged.
-    unsafe { core::arch::asm!("mov cr3, {}", in(reg) root, options(nostack)) };
+    unsafe { core::arch::asm!("mov cr3, {}", in(reg) root.raw(), options(nostack)) };
     for slot in 256..512 {
         let entry = tables.read(root, slot);
         if !arch_pt.present(entry) {
@@ -326,10 +326,10 @@ pub(crate) fn kernel_address_space() -> Option<super::PageTableRoot> {
         .map(super::PageTableRoot::from_arch_phys)
 }
 
-/// Physical address of the System process's root page table, or `0` before
-/// [`low_half_init`] (for raw ABI fields such as `KPROCESS.DirectoryTableBase`).
-pub(crate) fn kernel_address_space_pa() -> u64 {
-    kernel_address_space().map_or(0, super::PageTableRoot::pa)
+/// Physical address of the System process's root page table, or `Pa::ZERO`
+/// before [`low_half_init`].
+pub(crate) fn kernel_address_space_pa() -> nk_memory::Pa {
+    kernel_address_space().map_or(nk_memory::Pa::ZERO, super::PageTableRoot::pa)
 }
 
 /// Root page-table capability of the active address space (`CR3`).
@@ -347,7 +347,7 @@ pub(crate) unsafe fn switch_address_space(root: super::PageTableRoot) {
     let pa = root.pa();
     if pt_root() != pa {
         // SAFETY: per caller contract.
-        unsafe { core::arch::asm!("mov cr3, {}", in(reg) pa, options(nostack)) };
+        unsafe { core::arch::asm!("mov cr3, {}", in(reg) pa.raw(), options(nostack)) };
     }
 }
 
@@ -390,11 +390,11 @@ pub(crate) const SESSION_PML4_SLOT: usize = 498;
 /// # Safety
 /// `root` must name a live process PML4, and `pdpt` must be `0` or a live PDPT
 /// physical address that remains valid until detached.
-pub(crate) unsafe fn set_session_pdpt(root: super::PageTableRoot, pdpt: u64) {
+pub(crate) unsafe fn set_session_pdpt(root: super::PageTableRoot, pdpt: Option<nk_memory::Pa>) {
     use nk_memory::pt::Arch;
     let pa = root.pa();
-    assert!(pa != 0, "set_session_pdpt with null root");
-    let entry = if pdpt == 0 { 0 } else { pt_arch().table(pdpt) };
+    assert!(!pa.is_zero(), "set_session_pdpt with null root");
+    let entry = pdpt.map_or(0, |p| pt_arch().table(p));
     // SAFETY: `root` is a live process PML4 reachable through the direct map;
     // slot 498 is reserved exclusively for per-session mappings.
     unsafe {
@@ -404,11 +404,11 @@ pub(crate) unsafe fn set_session_pdpt(root: super::PageTableRoot, pdpt: u64) {
         core::sync::atomic::AtomicU64::from_ptr(slot)
             .store(entry, core::sync::atomic::Ordering::Release);
     }
-    crate::kcore::ipi::call_all(flush_if_cr3_local, pa as usize);
+    crate::kcore::ipi::call_all(flush_if_cr3_local, pa.raw() as usize);
 }
 
 fn flush_if_cr3_local(target_root: usize) {
-    if pt_root() == target_root as u64 {
+    if pt_root().raw() == target_root as u64 {
         flush_tlb_all_local();
     }
 }
@@ -417,7 +417,7 @@ fn flush_if_cr3_local(target_root: usize) {
 fn flush_tlb_all_local() {
     let root = pt_root();
     // SAFETY: reloading the current valid CR3 only invalidates non-global TLB entries.
-    unsafe { core::arch::asm!("mov cr3, {}", in(reg) root, options(nostack)) };
+    unsafe { core::arch::asm!("mov cr3, {}", in(reg) root.raw(), options(nostack)) };
 }
 
 /// Write back and invalidate all data cache lines covering mapped pages in
@@ -468,7 +468,7 @@ fn wbinvd_local(_: usize) {
 
 /// Physical address of the root of the table tree that translates `va`:
 /// one tree holds both halves.
-pub(crate) fn pt_root_of(_va: u64) -> u64 {
+pub(crate) fn pt_root_of(_va: u64) -> nk_memory::Pa {
     pt_root()
 }
 
@@ -487,7 +487,7 @@ pub(crate) fn firmware_call<R>(call: impl FnOnce() -> R) -> R {
         unsafe { switch_address_space(system) };
     }
     let result = call();
-    if saved.pa() != 0 && current_address_space() != saved {
+    if !saved.pa().is_zero() && current_address_space() != saved {
         // SAFETY: `saved` was the live PML4 active on entry to `firmware_call`.
         unsafe { switch_address_space(saved) };
     }
@@ -534,11 +534,11 @@ pub(crate) fn pt_arch() -> nk_memory::pt::X86_64 {
 }
 
 /// Physical address of the root page table.
-pub(crate) fn pt_root() -> u64 {
+pub(crate) fn pt_root() -> nk_memory::Pa {
     let cr3: u64;
     // SAFETY: reading CR3 has no side effects.
     unsafe { core::arch::asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack)) };
-    cr3 & 0x000F_FFFF_FFFF_F000
+    nk_memory::Pa::new(cr3 & 0x000F_FFFF_FFFF_F000)
 }
 
 /// Drop any cached translation for the page at `va`, on every processor:
@@ -725,7 +725,7 @@ pub(crate) fn dma_alignment() -> u32 {
 /// Architecture cache maintenance for DMA transfers over RAM (no-op on
 /// cache-coherent x86-64).
 #[inline]
-pub(crate) fn dma_cache_sync_ram(_pa: u64, _len: usize, _write_to_device: bool) {}
+pub(crate) fn dma_cache_sync_ram(_pa: nk_memory::Pa, _len: usize, _write_to_device: bool) {}
 
 /// Arm hardware SMAP (`clac`) on entry to an NK kernel export from a driver
 /// and return the caller's saved `AC` and entry-IRQL state.

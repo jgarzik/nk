@@ -471,8 +471,31 @@ pub const MAXIMUM_ATTACH_STACK_SIZE: i8 = 0x7D;
 pub const FAST_IO_ROUTINES: usize = 27;
 /// Which of them is `FastIoDeviceControl` (offset `0x50` in `FAST_IO_DISPATCH`).
 pub const FAST_IO_DEVICE_CONTROL: usize = 9;
-/// Which of them is `FastIoDetachDevice`.
+/// `AcquireFileForNtCreateSection` (offset `0x58`).
+pub const FAST_IO_ACQUIRE_FILE_FOR_NT_CREATE_SECTION: usize = 10;
+/// `ReleaseFileForNtCreateSection` (offset `0x60`).
+pub const FAST_IO_RELEASE_FILE_FOR_NT_CREATE_SECTION: usize = 11;
+/// Which of them is `FastIoDetachDevice` (offset `0x68`).
 pub const FAST_IO_DETACH_DEVICE: usize = 12;
+/// `AcquireForModWrite` (offset `0x78`).
+pub const FAST_IO_ACQUIRE_FOR_MOD_WRITE: usize = 14;
+/// `MdlReadComplete` (offset `0x88`).
+pub const FAST_IO_MDL_READ_COMPLETE: usize = 16;
+/// `MdlWriteComplete` (offset `0x98`).
+pub const FAST_IO_MDL_WRITE_COMPLETE: usize = 18;
+/// `ReleaseForModWrite` (offset `0xC8`).
+pub const FAST_IO_RELEASE_FOR_MOD_WRITE: usize = 24;
+/// `AcquireForCcFlush` (offset `0xD0`).
+pub const FAST_IO_ACQUIRE_FOR_CC_FLUSH: usize = 25;
+/// `ReleaseForCcFlush` (offset `0xD8`).
+pub const FAST_IO_RELEASE_FOR_CC_FLUSH: usize = 26;
+
+/// Byte offset of routine `index` inside [`FAST_IO_DISPATCH`].
+#[inline]
+pub const fn fast_io_offset(index: usize) -> usize {
+    assert!(index < FAST_IO_ROUTINES);
+    core::mem::offset_of!(FAST_IO_DISPATCH, Routines) + index * size_of::<PVOID>()
+}
 
 /// [`FAST_IO_DISPATCH`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/ns-wdm-_fast_io_dispatch):
 /// what `DRIVER_OBJECT.FastIoDispatch` points to. The driver says how

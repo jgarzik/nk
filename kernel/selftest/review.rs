@@ -1189,13 +1189,13 @@ fn mdl_advance_mapped() -> Result<(), &'static str> {
             } else {
                 // Pin both frames via the user PFN path (`pfn::pin_frame`) and
                 // record them in `umdl` with a non-null `Process`.
-                let p0 = f0 / PAGE as u64;
-                let p1 = f1 / PAGE as u64;
+                let p0 = f0.pfn();
+                let p1 = f1.pfn();
                 memory::pfn::pin_frame_for_test(p0, false).ok();
                 memory::pfn::pin_frame_for_test(p1, false).ok();
                 let pfns = umdl.add(1).cast::<u64>();
-                pfns.add(0).write(p0);
-                pfns.add(1).write(p1);
+                pfns.add(0).write(p0.raw());
+                pfns.add(1).write(p1.raw());
                 let proc_ptr = crate::process::process::current_ptr();
                 (*umdl).Process = proc_ptr.cast();
                 (*umdl).MdlFlags |= MDL_PAGES_LOCKED;
@@ -4857,7 +4857,7 @@ fn hal_audit() -> Result<(), &'static str> {
 
     struct TestIoMap(*mut u8, usize);
     impl TestIoMap {
-        fn new(pa: u64, bytes: usize, prot: nk_memory::protect::Protection) -> Option<Self> {
+        fn new(pa: memory::Pa, bytes: usize, prot: nk_memory::protect::Protection) -> Option<Self> {
             mm_io::map_physical(pa, bytes, prot).map(|va| Self(va, bytes))
         }
     }
@@ -4887,9 +4887,9 @@ fn hal_audit() -> Result<(), &'static str> {
     }
     // Unmap the first 256; entries 257..260 must still keep the PA active.
     maps.drain(..256);
-    let active_after_256 = mm_io::is_io_space_active(frame_pa, frame_pa + 4096);
+    let active_after_256 = mm_io::is_io_space_active(frame_pa, frame_pa.saturating_add(4096));
     drop(maps);
-    let active_after_all = mm_io::is_io_space_active(frame_pa, frame_pa + 4096);
+    let active_after_all = mm_io::is_io_space_active(frame_pa, frame_pa.saturating_add(4096));
     drop(frame);
     if !active_after_256 {
         return Err("hal.audit: >256th IO mapping was silently dropped");

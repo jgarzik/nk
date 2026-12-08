@@ -3,7 +3,7 @@
 //! pages purged, and how a failed write is treated. Each is the pinned
 //! Windows kernel's rule, read from its code.
 
-use crate::PAGE_SIZE;
+use crate::{PAGE_SIZE, Pfn};
 
 /// Bytes of a file one subsection covers: one system-cache view.
 pub const SUBSECTION_BYTES: u64 = 256 * 1024;
@@ -116,6 +116,103 @@ pub fn is_write_error_fatal(cache_manager: bool, remote: bool, status: i32) -> b
     }
 }
 
+/// The pages `range` (offset and length; `None`: all) covers of a section of
+/// `size` bytes, as `(subsection, first_page, end_page)` runs.
+pub fn subsection_runs(
+    range: Option<(u64, u32)>,
+    size: u64,
+) -> impl Iterator<Item = (usize, usize, usize)> {
+    let (start, end) = match range {
+        Some((offset, 0)) => (offset, size),
+        Some((offset, len)) => (offset, offset.saturating_add(u64::from(len)).min(size)),
+        None => (0, size),
+    };
+    let first = start / PAGE_SIZE;
+    let last = end.div_ceil(PAGE_SIZE);
+    let per = SUBSECTION_PAGES as u64;
+    let first_ss = first / per;
+    let last_ss = last.div_ceil(per);
+    (first_ss..last_ss).map(move |i| {
+        let base = i.saturating_mul(per);
+        let lo = first.max(base).saturating_sub(base);
+        let hi = last.min(base.saturating_add(per)).saturating_sub(base);
+        (i as usize, lo as usize, hi as usize)
+    })
+}
+
+/// Classification of one subsection slot during write-cluster gathering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GatherSlot {
+    /// Page is absent, clean, or currently being read in (`READ_IN_PROGRESS`).
+    Skip,
+    /// Another flush already has `WRITE_IN_PROGRESS` on this page.
+    WriteInProgress,
+    /// Page is modified and eligible for flushing (`!READ_IN_PROGRESS && !WRITE_IN_PROGRESS`).
+    Dirty(Pfn),
+}
+
+/// Pure result of [`select_write_cluster`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GatherResult<const N: usize> {
+    /// Contiguous run of `len` modified frames (`1..=N`) beginning at subsection
+    /// page index `start`.
+    Run {
+        start: usize,
+        frames: [Pfn; N],
+        len: usize,
+    },
+    /// First page encountered was already `WRITE_IN_PROGRESS`; caller must wait
+    /// on flush completion before retrying from this subsection page index.
+    Busy(usize),
+    /// No modified or in-flight pages remain in `lo..hi`.
+    Clean,
+}
+
+/// Select the first contiguous run of up to `most.min(N)` dirty pages in
+/// `lo..hi` for a single paging write cluster.
+///
+/// Stops immediately on the first non-dirty page after at least one dirty page
+/// has been collected; if a `WriteInProgress` page is reached before any dirty
+/// page has been collected, returns `GatherResult::Busy(index)` so the caller
+/// waits for the in-flight flush instead of skipping over it.
+pub fn select_write_cluster<const N: usize>(
+    lo: usize,
+    hi: usize,
+    most: usize,
+    mut inspect: impl FnMut(usize) -> GatherSlot,
+) -> GatherResult<N> {
+    let limit = most.min(N);
+    let mut frames = [Pfn::ZERO; N];
+    let mut len = 0usize;
+    let mut start = lo;
+    let mut j = lo;
+    while j < hi && len < limit {
+        match inspect(j) {
+            GatherSlot::WriteInProgress => {
+                if len == 0 {
+                    return GatherResult::Busy(j);
+                }
+                break;
+            }
+            GatherSlot::Dirty(frame) => {
+                if len == 0 {
+                    start = j;
+                }
+                frames[len] = frame;
+                len += 1;
+            }
+            GatherSlot::Skip if len == 0 => {}
+            GatherSlot::Skip => break,
+        }
+        j += 1;
+    }
+    if len == 0 {
+        GatherResult::Clean
+    } else {
+        GatherResult::Run { start, frames, len }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -196,5 +293,76 @@ mod tests {
         assert!(is_write_error_fatal(true, false, s(0xC000_00A2)));
         assert!(!is_write_error_fatal(false, false, s(0xC000_00A2)));
         assert!(is_write_error_fatal(false, true, s(0xC000_009D)));
+    }
+
+    #[test]
+    fn subsection_runs_splits_ranges_across_256k_boundaries() {
+        let all: alloc::vec::Vec<_> = subsection_runs(None, SUBSECTION_BYTES + PAGE_SIZE).collect();
+        assert_eq!(all, alloc::vec![(0, 0, SUBSECTION_PAGES), (1, 0, 1)]);
+
+        // Partial range straddling subsection 0 -> 1 boundary.
+        let straddle: alloc::vec::Vec<_> = subsection_runs(
+            Some((SUBSECTION_BYTES - PAGE_SIZE, (3 * PAGE_SIZE) as u32)),
+            2 * SUBSECTION_BYTES,
+        )
+        .collect();
+        assert_eq!(
+            straddle,
+            alloc::vec![(0, SUBSECTION_PAGES - 1, SUBSECTION_PAGES), (1, 0, 2)]
+        );
+
+        // Zero length means "to end of section".
+        let to_end: alloc::vec::Vec<_> = subsection_runs(
+            Some((SUBSECTION_BYTES, 0)),
+            SUBSECTION_BYTES + 2 * PAGE_SIZE,
+        )
+        .collect();
+        assert_eq!(to_end, alloc::vec![(1, 0, 2)]);
+
+        // Offset past section size yields empty iterator.
+        assert_eq!(
+            subsection_runs(Some((SUBSECTION_BYTES, 4096)), PAGE_SIZE).count(),
+            0
+        );
+    }
+
+    #[test]
+    fn write_cluster_selection_handles_dirty_runs_gaps_and_busy() {
+        let slots = [
+            GatherSlot::Skip,
+            GatherSlot::Dirty(Pfn::new(10)),
+            GatherSlot::Dirty(Pfn::new(11)),
+            GatherSlot::WriteInProgress,
+            GatherSlot::Dirty(Pfn::new(13)),
+        ];
+        // Leading skips ignored; run stops before WriteInProgress.
+        let r = select_write_cluster::<4>(0, slots.len(), 4, |i| slots[i]);
+        assert_eq!(
+            r,
+            GatherResult::Run {
+                start: 1,
+                frames: [Pfn::new(10), Pfn::new(11), Pfn::ZERO, Pfn::ZERO],
+                len: 2,
+            }
+        );
+
+        // Starting at WriteInProgress returns Busy(3).
+        let busy = select_write_cluster::<4>(3, slots.len(), 4, |i| slots[i]);
+        assert_eq!(busy, GatherResult::Busy(3));
+
+        // Respects `most` cap (single-page retry mode).
+        let capped = select_write_cluster::<4>(1, slots.len(), 1, |i| slots[i]);
+        assert_eq!(
+            capped,
+            GatherResult::Run {
+                start: 1,
+                frames: [Pfn::new(10), Pfn::ZERO, Pfn::ZERO, Pfn::ZERO],
+                len: 1,
+            }
+        );
+
+        // All clean returns Clean.
+        let clean = select_write_cluster::<4>(0, 3, 4, |_| GatherSlot::Skip);
+        assert_eq!(clean, GatherResult::Clean);
     }
 }

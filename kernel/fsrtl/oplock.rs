@@ -15,8 +15,9 @@ use crate::io::irp;
 use crate::kcore::seh::{self, Guard};
 use crate::kcore::wait;
 use crate::kcore::{Rank, SpinLock};
-use crate::object::object;
+use crate::object::object::ObRef;
 use crate::process::process;
+use crate::process::process::Process;
 use alloc::boxed::Box;
 use alloc::collections::BTreeSet;
 use alloc::vec::Vec;
@@ -28,9 +29,9 @@ use nk_fsrtl::oplock::{
     OplockKey, OplockKind, OplockMachine, RejectReason, RequestOutcome, RequestParams,
 };
 use nk_ntabi::io::{
-    DEVICE_OBJECT, FILE_OBJECT, IO_SECURITY_CONTEXT, IO_STACK_LOCATION, IRP, IRP_MJ_CLEANUP,
-    IRP_MJ_CLOSE, IRP_MJ_CREATE, IRP_MJ_FILE_SYSTEM_CONTROL, IRP_MJ_LOCK_CONTROL, IRP_MJ_READ,
-    IRP_MJ_SET_INFORMATION, IRP_MJ_WRITE, SL_PENDING_RETURNED,
+    DEVICE_OBJECT, FILE_OBJECT, IO_SECURITY_CONTEXT, IO_STACK_LOCATION, IO_STATUS_BLOCK, IRP,
+    IRP_MJ_CLEANUP, IRP_MJ_CLOSE, IRP_MJ_CREATE, IRP_MJ_FILE_SYSTEM_CONTROL, IRP_MJ_LOCK_CONTROL,
+    IRP_MJ_READ, IRP_MJ_SET_INFORMATION, IRP_MJ_WRITE, SL_PENDING_RETURNED,
 };
 use nk_ntabi::ke::KEVENT;
 use nk_ntabi::status::*;
@@ -122,39 +123,29 @@ struct OplockObject {
     pending_irps: Vec<PendingIrp>,
     /// Waiters blocked on an in-progress oplock break acknowledgement.
     waiters: Vec<Waiter>,
-    /// Referenced `EPROCESS` pointers for active/breaking holders so
-    /// [`FsRtlOplockGetAnyBreakOwnerProcess`] can safely take a reference
-    /// under `OPLOCK_LOCK` without UAF if the owning process exits.
-    holder_procs: Vec<*mut u8>,
+    /// Referenced `Process` handles for active/breaking holders so
+    /// [`FsRtlOplockGetAnyBreakOwnerProcess`] can clone a reference under
+    /// `OPLOCK_LOCK` without UAF if the owning process exits.
+    holder_procs: Vec<ObRef<Process>>,
 }
 
 /// Prune `obj.holder_procs` to only processes still referenced by active or
-/// breaking holders in `obj.machine`, returning the dropped `EPROCESS` pointers
-/// to be dereferenced after releasing `OPLOCK_LOCK`.
-fn prune_holder_procs(obj: &mut OplockObject) -> Vec<*mut u8> {
+/// breaking holders in `obj.machine`, returning the removed `ObRef<Process>`
+/// handles to be dropped after releasing `OPLOCK_LOCK`.
+fn prune_holder_procs(obj: &mut OplockObject) -> Vec<ObRef<Process>> {
     let mut dropped = Vec::new();
     let mut i = 0;
     while i < obj.holder_procs.len() {
-        let p = obj.holder_procs[i];
-        if obj.machine.has_process(p.addr() as u64) {
+        if obj
+            .machine
+            .has_process(obj.holder_procs[i].as_ptr().addr() as u64)
+        {
             i += 1;
         } else {
-            obj.holder_procs.swap_remove(i);
-            dropped.push(p);
+            dropped.push(obj.holder_procs.swap_remove(i));
         }
     }
     dropped
-}
-
-/// Drop `EPROCESS` references collected outside `OPLOCK_LOCK`.
-///
-/// # Safety
-/// Every pointer in `procs` holds one OB reference owned by the caller.
-unsafe fn deref_procs(procs: Vec<*mut u8>) {
-    for p in procs {
-        // SAFETY: per caller contract; `PROCESS_TYPE` uses `deletes_at_passive`.
-        unsafe { object::dereference(p) };
-    }
 }
 
 /// Global oplock subsystem state guarded by [`OPLOCK_LOCK`].
@@ -194,39 +185,21 @@ unsafe fn claim_irp_for_completion(irp: *mut IRP) -> bool {
 /// `irp` is a live IRP owned by the caller.
 unsafe fn mark_pending_and_arm_cancel(irp: *mut IRP) -> bool {
     // SAFETY: `irp` is a live IRP owned by the caller.
-    unsafe {
-        let loc = (*irp).CurrentStackLocation;
+    let loc = unsafe { (*irp).CurrentStackLocation };
+    if !loc.is_null() {
+        // SAFETY: `loc` is the non-null current `IO_STACK_LOCATION` of `irp`.
+        unsafe { (*loc).Control |= SL_PENDING_RETURNED };
+    }
+    // SAFETY: `irp` is a live IRP owned by the caller.
+    let installed = unsafe { crate::io::irp::install_cancel_routine(irp, cancel_oplock_irp) };
+    if installed == crate::io::irp::CancelInstall::AlreadyCancelled {
         if !loc.is_null() {
-            (*loc).Control |= SL_PENDING_RETURNED;
+            // SAFETY: `loc` is the non-null current `IO_STACK_LOCATION` of `irp`.
+            unsafe { (*loc).Control &= !SL_PENDING_RETURNED };
         }
-        if crate::io::irp::install_cancel_routine(irp, cancel_oplock_irp)
-            == crate::io::irp::CancelInstall::AlreadyCancelled
-        {
-            if !loc.is_null() {
-                (*loc).Control &= !SL_PENDING_RETURNED;
-            }
-            return false;
-        }
-        true
+        return false;
     }
-}
-
-/// Complete a list of broken oplock holder IRPs outside `OPLOCK_LOCK`.
-///
-/// # Safety
-/// Every IRP in `completions` has already had its cancel routine cleared and is
-/// exclusively owned by the caller.
-/// Dereferences pruned holder `EPROCESS` pointers on normal return or SEH unwind.
-struct ProcDerefGuard(Vec<*mut u8>);
-
-impl Drop for ProcDerefGuard {
-    fn drop(&mut self) {
-        let procs = core::mem::take(&mut self.0);
-        if !procs.is_empty() {
-            // SAFETY: pruned under `OPLOCK_LOCK`.
-            unsafe { deref_procs(procs) };
-        }
-    }
+    true
 }
 
 /// Unlinks a stack `Waiter::Sync` entry from `obj.waiters` (or waits if another
@@ -271,54 +244,64 @@ impl Drop for SyncWaiterGuard {
 /// # Safety
 /// `irp_ptr` is live and exclusively owned by the caller.
 unsafe fn finish_one_break(irp_ptr: *mut IRP, bc: BreakCompletion) {
-    // SAFETY: we own `irp_ptr` exclusively.
-    unsafe {
-        let loc = (*irp_ptr).CurrentStackLocation;
-        if bc.handle_closed {
-            (*irp_ptr).IoStatus.Status = STATUS_OPLOCK_HANDLE_CLOSED;
-            (*irp_ptr).IoStatus.Information = 0;
-        } else if bc.granular {
-            let out_len = if loc.is_null() {
-                0
-            } else {
-                (*loc).Parameters[0] as usize
+    // SAFETY: `irp_ptr` is live and exclusively owned by the caller.
+    let irp = unsafe { &*irp_ptr };
+    let (loc, sys_buf) = (irp.CurrentStackLocation, irp.SystemBuffer);
+    let iosb = if bc.handle_closed {
+        IO_STATUS_BLOCK {
+            Status: STATUS_OPLOCK_HANDLE_CLOSED,
+            Information: 0,
+        }
+    } else if bc.granular {
+        let out_len = if loc.is_null() {
+            0
+        } else {
+            // SAFETY: `loc` is the non-null current `IO_STACK_LOCATION` of `irp_ptr`.
+            unsafe { (*loc).Parameters[0] as usize }
+        };
+        let info = if !sys_buf.is_null() && out_len >= size_of::<RequestOplockOutputBuffer>() {
+            let out = RequestOplockOutputBuffer {
+                structure_version: REQUEST_OPLOCK_CURRENT_VERSION,
+                structure_length: size_of::<RequestOplockOutputBuffer>() as u16,
+                original_oplock_level: bc.original_level,
+                new_oplock_level: bc.new_level,
+                flags: if bc.ack_required {
+                    OUTPUT_FLAG_ACK_REQUIRED
+                } else {
+                    0
+                },
+                access_mode: 0,
+                share_mode: 0,
+                _pad: 0,
             };
-            if !(*irp_ptr).SystemBuffer.is_null()
-                && out_len >= size_of::<RequestOplockOutputBuffer>()
-            {
-                let out = RequestOplockOutputBuffer {
-                    structure_version: REQUEST_OPLOCK_CURRENT_VERSION,
-                    structure_length: size_of::<RequestOplockOutputBuffer>() as u16,
-                    original_oplock_level: bc.original_level,
-                    new_oplock_level: bc.new_level,
-                    flags: if bc.ack_required {
-                        OUTPUT_FLAG_ACK_REQUIRED
-                    } else {
-                        0
-                    },
-                    access_mode: 0,
-                    share_mode: 0,
-                    _pad: 0,
-                };
-                (*irp_ptr)
-                    .SystemBuffer
+            // SAFETY: `sys_buf` is non-null with at least `size_of::<RequestOplockOutputBuffer>()` bytes.
+            unsafe {
+                sys_buf
                     .cast::<RequestOplockOutputBuffer>()
                     .write_unaligned(out);
-                (*irp_ptr).IoStatus.Information = size_of::<RequestOplockOutputBuffer>();
-            } else {
-                (*irp_ptr).IoStatus.Information = 0;
             }
-            (*irp_ptr).IoStatus.Status = STATUS_SUCCESS;
+            size_of::<RequestOplockOutputBuffer>()
         } else {
-            (*irp_ptr).IoStatus.Status = STATUS_SUCCESS;
-            (*irp_ptr).IoStatus.Information = if (bc.new_level & LEVEL_R) != 0 {
+            0
+        };
+        IO_STATUS_BLOCK {
+            Status: STATUS_SUCCESS,
+            Information: info,
+        }
+    } else {
+        IO_STATUS_BLOCK {
+            Status: STATUS_SUCCESS,
+            Information: if (bc.new_level & LEVEL_R) != 0 {
                 FILE_OPLOCK_BROKEN_TO_LEVEL_2
             } else {
                 FILE_OPLOCK_BROKEN_TO_NONE
-            };
+            },
         }
-        irp::IofCompleteRequest(irp_ptr, 1);
-    }
+    };
+    // SAFETY: `irp_ptr` is exclusively owned by the caller.
+    unsafe { (*irp_ptr).IoStatus = iosb };
+    // SAFETY: `irp_ptr` is exclusively owned by the caller for completion.
+    unsafe { irp::IofCompleteRequest(irp_ptr, 1) };
 }
 
 /// Wake one drained oplock break waiter outside `OPLOCK_LOCK`.
@@ -337,12 +320,15 @@ unsafe fn wake_one_waiter(w: Waiter) {
             let _ = unsafe { completion.call((context, irp_ptr.cast()), &Guard::Nothing) };
         }
         Waiter::Notify { irp: irp_ptr } => {
-            // SAFETY: `irp_ptr` is exclusively owned.
+            // SAFETY: `irp_ptr` is exclusively owned by the caller.
             unsafe {
-                (*irp_ptr).IoStatus.Status = STATUS_SUCCESS;
-                (*irp_ptr).IoStatus.Information = 0;
-                irp::IofCompleteRequest(irp_ptr, 1);
+                (*irp_ptr).IoStatus = IO_STATUS_BLOCK {
+                    Status: STATUS_SUCCESS,
+                    Information: 0,
+                };
             }
+            // SAFETY: `irp_ptr` is exclusively owned by the caller for completion.
+            unsafe { irp::IofCompleteRequest(irp_ptr, 1) };
         }
         Waiter::Sync { event } => {
             // SAFETY: synchronous waiter keeps stack `KEVENT` live until signalled.
@@ -463,14 +449,16 @@ unsafe extern "C" fn cancel_oplock_irp(_device: *mut DEVICE_OBJECT, irp_ptr: *mu
     seh::drop_on_unwind(
         (
             core::cell::RefCell::new(waiters_to_wake.into_iter()),
-            ProcDerefGuard(dropped_procs),
+            dropped_procs,
         ),
         |(waiters, _procs)| {
             use seh::DriverCall;
             // SAFETY: cancel routine claimed exclusive ownership of `irp_ptr`.
             unsafe {
-                (*irp_ptr).IoStatus.Status = STATUS_CANCELLED;
-                (*irp_ptr).IoStatus.Information = 0;
+                (*irp_ptr).IoStatus = IO_STATUS_BLOCK {
+                    Status: STATUS_CANCELLED,
+                    Information: 0,
+                };
             }
             if let Some((context, completion)) = cancelled_async {
                 // Invoke the filesystem's `OplockWaitCompleteRoutine` so it cleans
@@ -529,10 +517,12 @@ unsafe fn resolve_oplock_key(
                 // SAFETY: verified size.
                 let dual = unsafe { ctx.cast::<DualOplockKeyEcpContext>().read_unaligned() };
                 if dual.target_key_set != 0 {
-                    // SAFETY: `file_obj` is null or live per caller contract; `OPLOCK_LOCK` is held.
+                    // SAFETY: `file_obj` is null or a live `FILE_OBJECT`; `OPLOCK_LOCK` is held.
                     if let Some(ext) = unsafe { crate::io::file::ext_raw(file_obj) } {
                         // SAFETY: `OPLOCK_LOCK` is held by caller.
-                        unsafe { *ext.oplock_key_slot() = Some(dual.target_key) };
+                        let slot = unsafe { ext.oplock_key_slot() };
+                        // SAFETY: `slot` points to `ext`'s live oplock key guarded by `OPLOCK_LOCK`.
+                        unsafe { *slot = Some(dual.target_key) };
                     }
                 }
                 if is_parent && dual.parent_key_set != 0 {
@@ -557,18 +547,24 @@ unsafe fn resolve_oplock_key(
             if st_single == STATUS_SUCCESS && !ctx.is_null() && (ctx_sz as usize) >= 16 {
                 // SAFETY: verified size >= 16.
                 let key = unsafe { ctx.cast::<OplockKey>().read_unaligned() };
-                // SAFETY: `file_obj` is null or live per caller contract; `OPLOCK_LOCK` is held.
+                // SAFETY: `file_obj` is null or a live `FILE_OBJECT`; `OPLOCK_LOCK` is held.
                 if let Some(ext) = unsafe { crate::io::file::ext_raw(file_obj) } {
                     // SAFETY: `OPLOCK_LOCK` is held by caller.
-                    unsafe { *ext.oplock_key_slot() = Some(key) };
+                    let slot = unsafe { ext.oplock_key_slot() };
+                    // SAFETY: `slot` points to `ext`'s live oplock key guarded by `OPLOCK_LOCK`.
+                    unsafe { *slot = Some(key) };
                 }
                 return Some(key);
             }
         }
     }
     let _ = g;
-    // SAFETY: `file_obj` is null or live per caller contract; `OPLOCK_LOCK` is held.
-    unsafe { crate::io::file::ext_raw(file_obj).and_then(|ext| *ext.oplock_key_slot()) }
+    // SAFETY: `file_obj` is null or a live `FILE_OBJECT`; `OPLOCK_LOCK` is held.
+    let ext = unsafe { crate::io::file::ext_raw(file_obj) }?;
+    // SAFETY: `OPLOCK_LOCK` is held by caller.
+    let slot = unsafe { ext.oplock_key_slot() };
+    // SAFETY: `slot` points to `ext`'s live oplock key guarded by `OPLOCK_LOCK`.
+    unsafe { *slot }
 }
 
 /// Ensure `*oplock` points to an allocated `OplockObject` under `OPLOCK_LOCK`.
@@ -694,7 +690,7 @@ pub(crate) unsafe extern "C" fn FsRtlUninitializeOplock(oplock: *mut *mut c_void
         (
             core::cell::RefCell::new(to_complete.into_iter()),
             core::cell::RefCell::new(to_wake.into_iter()),
-            ProcDerefGuard(to_deref),
+            to_deref,
             boxed,
         ),
         |(completions, waiters, _procs, _boxed)| {
@@ -744,31 +740,35 @@ pub(crate) unsafe extern "C" fn FsRtlOplockFsctrlEx(
         return STATUS_INVALID_PARAMETER;
     }
 
-    // SAFETY: caller contract for FSCTL IRP.
-    let (fsctl, in_len, out_len, sys_buf, file_obj) = unsafe {
-        let loc = (*irp_ptr).CurrentStackLocation;
-        if loc.is_null() {
-            return STATUS_INVALID_PARAMETER;
-        }
-        (
-            (*loc).Parameters[2] as u32,
-            (*loc).Parameters[1] as usize,
-            (*loc).Parameters[0] as usize,
-            (*irp_ptr).SystemBuffer,
-            (*loc).FileObject,
-        )
-    };
+    // SAFETY: `irp_ptr` is a non-null live FSCTL IRP owned by the caller.
+    let irp = unsafe { &*irp_ptr };
+    let loc_ptr = irp.CurrentStackLocation;
+    let sys_buf = irp.SystemBuffer;
+    if loc_ptr.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    // SAFETY: `loc_ptr` is the non-null current `IO_STACK_LOCATION` of `irp_ptr`.
+    let loc = unsafe { &*loc_ptr };
+    let (fsctl, in_len, out_len, file_obj) = (
+        loc.Parameters[2] as u32,
+        loc.Parameters[1] as usize,
+        loc.Parameters[0] as usize,
+        loc.FileObject,
+    );
     let file_id = file_obj as usize as u64;
     let proc_id = process::current_ptr() as usize as u64;
     let irp_id = irp_ptr as usize as u64;
 
     let complete_now = |st: NTSTATUS, info: usize| -> NTSTATUS {
-        // SAFETY: `irp_ptr` is not yet pended and is owned by caller.
+        // SAFETY: `irp_ptr` is not yet pended and is exclusively owned by caller.
         unsafe {
-            (*irp_ptr).IoStatus.Status = st;
-            (*irp_ptr).IoStatus.Information = info;
-            irp::IofCompleteRequest(irp_ptr, 1);
+            (*irp_ptr).IoStatus = IO_STATUS_BLOCK {
+                Status: st,
+                Information: info,
+            };
         }
+        // SAFETY: `irp_ptr` is exclusively owned by caller for completion.
+        unsafe { irp::IofCompleteRequest(irp_ptr, 1) };
         st
     };
 
@@ -892,16 +892,21 @@ pub(crate) unsafe extern "C" fn FsRtlOplockFsctrlEx(
                     }
                 }
             };
-            if !waiters_to_wake.is_empty() {
-                seh::for_each_drop_on_unwind(waiters_to_wake.into_iter(), |w| {
-                    // SAFETY: drained under `OPLOCK_LOCK`.
-                    unsafe { wake_one_waiter(w) };
-                });
-            }
-            if !dropped_procs.is_empty() {
-                // SAFETY: pruned under `OPLOCK_LOCK`.
-                unsafe { deref_procs(dropped_procs) };
-            }
+            seh::drop_on_unwind(
+                (
+                    core::cell::RefCell::new(waiters_to_wake.into_iter()),
+                    dropped_procs,
+                ),
+                |(waiters, _procs)| {
+                    loop {
+                        let Some(w) = waiters.borrow_mut().next() else {
+                            break;
+                        };
+                        // SAFETY: drained under `OPLOCK_LOCK`.
+                        unsafe { wake_one_waiter(w) };
+                    }
+                },
+            );
             if status == STATUS_PENDING {
                 STATUS_PENDING
             } else {
@@ -933,12 +938,13 @@ pub(crate) unsafe extern "C" fn FsRtlOplockFsctrlEx(
                         RequestOutcome::Granted => {
                             // SAFETY: `irp_ptr` is owned by us.
                             if unsafe { mark_pending_and_arm_cancel(irp_ptr) } {
-                                let proc_ptr = proc_id as usize as *mut u8;
-                                if !proc_ptr.is_null() && !obj.holder_procs.contains(&proc_ptr) {
-                                    // SAFETY: `PsGetCurrentProcess()` is live; retain an OB
-                                    // reference while this process holds an oplock on `obj`.
-                                    unsafe { object::reference(proc_ptr) };
-                                    obj.holder_procs.push(proc_ptr);
+                                let proc_ptr = proc_id as usize as *mut Process;
+                                if !proc_ptr.is_null()
+                                    && !obj.holder_procs.iter().any(|p| p.as_ptr() == proc_ptr)
+                                {
+                                    // SAFETY: `PsGetCurrentProcess()` is a live `Process`; retain an
+                                    // `ObRef<Process>` while this process holds an oplock on `obj`.
+                                    obj.holder_procs.push(unsafe { ObRef::new_typed(proc_ptr) });
                                 }
                                 obj.pending_irps.push(PendingIrp { irp: irp_ptr });
                                 (Ok(()), Vec::new(), false)
@@ -1076,66 +1082,66 @@ unsafe fn check_or_break_impl(
         let fo = if irp_ptr.is_null() {
             core::ptr::null_mut()
         } else {
-            // SAFETY: live IRP.
-            unsafe {
-                let loc = (*irp_ptr).CurrentStackLocation;
-                if loc.is_null() {
-                    core::ptr::null_mut()
-                } else {
-                    (*loc).FileObject
-                }
+            // SAFETY: `irp_ptr` is a non-null live IRP.
+            let loc = unsafe { (*irp_ptr).CurrentStackLocation };
+            if loc.is_null() {
+                core::ptr::null_mut()
+            } else {
+                // SAFETY: `loc` is the non-null current `IO_STACK_LOCATION` of `irp_ptr`.
+                unsafe { (*loc).FileObject }
             }
         };
         (op, fo)
     } else if irp_ptr.is_null() {
         return STATUS_SUCCESS;
     } else {
-        // SAFETY: live IRP at its current stack location.
-        unsafe {
-            let loc: *const IO_STACK_LOCATION = (*irp_ptr).CurrentStackLocation;
-            if loc.is_null() {
-                (CheckOp::Read, core::ptr::null_mut())
-            } else {
-                let fo = (*loc).FileObject;
-                let op = match (*loc).MajorFunction {
-                    IRP_MJ_CREATE => {
-                        let sec_ctx = (*loc).Parameters[0] as *const IO_SECURITY_CONTEXT;
-                        let desired = if sec_ctx.is_null() {
-                            0
-                        } else {
-                            (*sec_ctx).DesiredAccess
-                        };
-                        let options = (*loc).Parameters[1] as u32;
-                        let disp = options >> 24;
-                        let is_overwrite = matches!(disp, 0 | 4 | 5); // SUPERSEDE, OVERWRITE, OVERWRITE_IF
-                        let is_write = (desired & 0x4001_0006) != 0; // WRITE_DATA | APPEND | DELETE | GENERIC_WRITE
-                        CheckOp::Create {
-                            is_write_or_delete: is_write,
-                            is_overwrite_or_supersede: is_overwrite,
-                            is_share_conflict: false,
-                        }
+        // SAFETY: `irp_ptr` is a non-null live IRP at its current stack location.
+        let loc_ptr: *const IO_STACK_LOCATION = unsafe { (*irp_ptr).CurrentStackLocation };
+        if loc_ptr.is_null() {
+            (CheckOp::Read, core::ptr::null_mut())
+        } else {
+            // SAFETY: `loc_ptr` is the non-null current `IO_STACK_LOCATION` of `irp_ptr`.
+            let loc = unsafe { &*loc_ptr };
+            let fo = loc.FileObject;
+            let op = match loc.MajorFunction {
+                IRP_MJ_CREATE => {
+                    let sec_ctx = loc.Parameters[0] as *const IO_SECURITY_CONTEXT;
+                    let desired = if sec_ctx.is_null() {
+                        0
+                    } else {
+                        // SAFETY: `sec_ctx` is the non-null `IO_SECURITY_CONTEXT` for `IRP_MJ_CREATE`.
+                        unsafe { (*sec_ctx).DesiredAccess }
+                    };
+                    let options = loc.Parameters[1] as u32;
+                    let disp = options >> 24;
+                    let is_overwrite = matches!(disp, 0 | 4 | 5); // SUPERSEDE, OVERWRITE, OVERWRITE_IF
+                    let is_write = (desired & 0x4001_0006) != 0; // WRITE_DATA | APPEND | DELETE | GENERIC_WRITE
+                    CheckOp::Create {
+                        is_write_or_delete: is_write,
+                        is_overwrite_or_supersede: is_overwrite,
+                        is_share_conflict: false,
                     }
-                    IRP_MJ_READ => CheckOp::Read,
-                    IRP_MJ_WRITE => CheckOp::Write,
-                    IRP_MJ_SET_INFORMATION => {
-                        let info_class = (*loc).Parameters[1] as u32;
-                        // FileRenameInformation(10), FileLinkInformation(11), FileDispositionInformation(13),
-                        // FileDispositionInformationEx(64), FileRenameInformationEx(65)
-                        if matches!(info_class, 10 | 11 | 13 | 64 | 65) {
-                            CheckOp::RenameOrDelete
-                        } else if matches!(info_class, 19 | 20 | 39) {
-                            // Allocation / EndOfFile / ValidDataLength
-                            CheckOp::Write
-                        } else {
-                            CheckOp::Read
-                        }
+                }
+                IRP_MJ_READ => CheckOp::Read,
+                IRP_MJ_WRITE => CheckOp::Write,
+                IRP_MJ_SET_INFORMATION => {
+                    let info_class = loc.Parameters[1] as u32;
+                    // FileRenameInformation(10), FileLinkInformation(11), FileDispositionInformation(13),
+                    // FileDispositionInformationEx(64), FileRenameInformationEx(65)
+                    if matches!(info_class, 10 | 11 | 13 | 64 | 65) {
+                        CheckOp::RenameOrDelete
+                    } else if matches!(info_class, 19 | 20 | 39) {
+                        // Allocation / EndOfFile / ValidDataLength
+                        CheckOp::Write
+                    } else {
+                        CheckOp::Read
                     }
-                    IRP_MJ_LOCK_CONTROL => CheckOp::LockControl,
-                    IRP_MJ_CLEANUP | IRP_MJ_CLOSE => CheckOp::Cleanup,
-                    _ => CheckOp::Read,
-                };
-                (op, fo)
-            }
+                }
+                IRP_MJ_LOCK_CONTROL => CheckOp::LockControl,
+                IRP_MJ_CLEANUP | IRP_MJ_CLOSE => CheckOp::Cleanup,
+                _ => CheckOp::Read,
+            };
+            (op, fo)
         }
     };
 
@@ -1164,11 +1170,13 @@ unsafe fn check_or_break_impl(
         // SAFETY: holding `OPLOCK_LOCK`.
         let caller_key = unsafe { resolve_oplock_key(&mut g, irp_ptr, file_obj, is_parent) };
         if matches!(op, CheckOp::Cleanup)
-            // SAFETY: `file_obj` is null or live per caller contract; `OPLOCK_LOCK` is held.
+            // SAFETY: `file_obj` is null or a live `FILE_OBJECT`; `OPLOCK_LOCK` is held.
             && let Some(ext) = unsafe { crate::io::file::ext_raw(file_obj) }
         {
             // SAFETY: holding `OPLOCK_LOCK`.
-            unsafe { *ext.oplock_key_slot() = None };
+            let slot = unsafe { ext.oplock_key_slot() };
+            // SAFETY: `slot` points to `ext`'s live oplock key guarded by `OPLOCK_LOCK`.
+            unsafe { *slot = None };
         }
         // SAFETY: holding `OPLOCK_LOCK`.
         let Some(obj) = (unsafe { get_object(&g, oplock) }) else {
@@ -1237,7 +1245,7 @@ unsafe fn check_or_break_impl(
         (
             core::cell::RefCell::new(break_irps.into_iter()),
             core::cell::RefCell::new(waiters_to_wake.into_iter()),
-            ProcDerefGuard(dropped_procs),
+            dropped_procs,
             SyncWaiterGuard {
                 oplock,
                 event: sync_event_ptr,
@@ -1284,28 +1292,33 @@ unsafe fn check_or_break_impl(
                         AsyncEnqueue::Cancelled => {
                             // Already cancelled after `post_fn` ran; invoke `comp_fn`
                             // with `STATUS_CANCELLED` so the caller frees its context.
-                            // SAFETY: `irp_ptr` was cancelled before being armed; mark pending
-                            // and invoke `comp_fn` per WDK `STATUS_PENDING` contract.
-                            unsafe {
-                                let loc = (*irp_ptr).CurrentStackLocation;
-                                if !loc.is_null() {
-                                    (*loc).Control |= SL_PENDING_RETURNED;
-                                }
-                                (*irp_ptr).IoStatus.Status = STATUS_CANCELLED;
-                                (*irp_ptr).IoStatus.Information = 0;
-                                let _ = comp_fn.call((context, irp_ptr.cast()), &Guard::Nothing);
+                            // SAFETY: `irp_ptr` was cancelled before arming and is owned by caller.
+                            let loc = unsafe { (*irp_ptr).CurrentStackLocation };
+                            if !loc.is_null() {
+                                // SAFETY: `loc` is the non-null current `IO_STACK_LOCATION` of `irp_ptr`.
+                                unsafe { (*loc).Control |= SL_PENDING_RETURNED };
                             }
+                            // SAFETY: `irp_ptr` is owned by caller; set cancelled status before `comp_fn`.
+                            unsafe {
+                                (*irp_ptr).IoStatus = IO_STATUS_BLOCK {
+                                    Status: STATUS_CANCELLED,
+                                    Information: 0,
+                                };
+                            }
+                            // SAFETY: `comp_fn` is the caller's valid `POPLOCK_WAIT_COMPLETE_ROUTINE` invoked via SEH.
+                            let _ =
+                                unsafe { comp_fn.call((context, irp_ptr.cast()), &Guard::Nothing) };
                         }
                         AsyncEnqueue::Immediate => {
-                            // SAFETY: mark pending so caller's `STATUS_PENDING` contract holds,
-                            // then invoke `comp_fn` through SEH.
-                            unsafe {
-                                let loc = (*irp_ptr).CurrentStackLocation;
-                                if !loc.is_null() {
-                                    (*loc).Control |= SL_PENDING_RETURNED;
-                                }
-                                let _ = comp_fn.call((context, irp_ptr.cast()), &Guard::Nothing);
+                            // SAFETY: `irp_ptr` is owned by caller; mark pending before `comp_fn`.
+                            let loc = unsafe { (*irp_ptr).CurrentStackLocation };
+                            if !loc.is_null() {
+                                // SAFETY: `loc` is the non-null current `IO_STACK_LOCATION` of `irp_ptr`.
+                                unsafe { (*loc).Control |= SL_PENDING_RETURNED };
                             }
+                            // SAFETY: `comp_fn` is the caller's valid `POPLOCK_WAIT_COMPLETE_ROUTINE` invoked via SEH.
+                            let _ =
+                                unsafe { comp_fn.call((context, irp_ptr.cast()), &Guard::Nothing) };
                         }
                     }
                     STATUS_PENDING
@@ -1629,14 +1642,17 @@ pub(crate) unsafe extern "C" fn FsRtlOplockGetAnyBreakOwnerProcess(
     let Some(addr) = obj.machine.any_break_owner_process() else {
         return core::ptr::null_mut();
     };
-    let Some(&proc_ptr) = obj.holder_procs.iter().find(|p| p.addr() == addr as usize) else {
+    let Some(proc_ref) = obj
+        .holder_procs
+        .iter()
+        .find(|p| p.as_ptr().addr() == addr as usize)
+    else {
         return core::ptr::null_mut();
     };
-    // SAFETY: `obj.holder_procs` holds a live OB reference to `proc_ptr` while
-    // `OPLOCK_LOCK` is held; `object::reference` is a lock-free atomic increment.
-    // Caller must `ObDereferenceObject` the returned pointer per WDK contract.
-    unsafe { object::reference(proc_ptr) };
-    proc_ptr.cast()
+    // `obj.holder_procs` holds a live `ObRef<Process>` while `OPLOCK_LOCK` is
+    // held; `clone_ref` is a lock-free atomic increment and caller must
+    // `ObDereferenceObject` the returned pointer per WDK contract.
+    proc_ref.clone_ref().into_typed_raw().cast()
 }
 
 /// [`FsRtlOplockIsSharedRequest`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtloplockissharedrequest).
@@ -1647,24 +1663,31 @@ pub(crate) unsafe extern "C" fn FsRtlOplockIsSharedRequest(irp_ptr: *mut IRP) ->
     if irp_ptr.is_null() {
         return 0;
     }
-    // SAFETY: per caller contract.
-    unsafe {
-        let loc: *const IO_STACK_LOCATION = (*irp_ptr).CurrentStackLocation;
-        if loc.is_null() || (*loc).MajorFunction != IRP_MJ_FILE_SYSTEM_CONTROL {
-            return 0;
-        }
-        let code = (*loc).Parameters[2] as u32;
-        match code {
-            FSCTL_REQUEST_OPLOCK => {
-                if (*irp_ptr).SystemBuffer.is_null() || ((*loc).Parameters[1] as usize) < 8 {
-                    return 0;
-                }
-                let input = (*irp_ptr).SystemBuffer.cast::<u32>();
-                u8::from(input.add(1).read_unaligned() & 4 == 0)
+    // SAFETY: `irp_ptr` is a non-null live IRP.
+    let irp = unsafe { &*irp_ptr };
+    let loc_ptr: *const IO_STACK_LOCATION = irp.CurrentStackLocation;
+    let sys_buf = irp.SystemBuffer;
+    if loc_ptr.is_null() {
+        return 0;
+    }
+    // SAFETY: `loc_ptr` is the non-null current `IO_STACK_LOCATION` of `irp_ptr`.
+    let loc = unsafe { &*loc_ptr };
+    if loc.MajorFunction != IRP_MJ_FILE_SYSTEM_CONTROL {
+        return 0;
+    }
+    let code = loc.Parameters[2] as u32;
+    match code {
+        FSCTL_REQUEST_OPLOCK => {
+            if sys_buf.is_null() || (loc.Parameters[1] as usize) < 8 {
+                return 0;
             }
-            FSCTL_REQUEST_OPLOCK_LEVEL_2 => 1,
-            _ => 0,
+            let input = sys_buf.cast::<u32>();
+            // SAFETY: `sys_buf` is non-null and at least 8 bytes (`2 * size_of::<u32>()`).
+            let word = unsafe { input.wrapping_add(1).read_unaligned() };
+            u8::from(word & 4 == 0)
         }
+        FSCTL_REQUEST_OPLOCK_LEVEL_2 => 1,
+        _ => 0,
     }
 }
 
@@ -1681,11 +1704,23 @@ pub(crate) unsafe extern "C" fn FsRtlOplockKeysEqual(fo1: *mut c_void, fo2: *mut
         return 1;
     }
     let _g = OPLOCK_LOCK.lock();
-    // SAFETY: `fo1` and `fo2` are live `FILE_OBJECT`s per caller contract; `OPLOCK_LOCK` is held.
-    let (k1, k2) = unsafe {
-        let k1 = crate::io::file::ext_raw(fo1.cast()).and_then(|e| *e.oplock_key_slot());
-        let k2 = crate::io::file::ext_raw(fo2.cast()).and_then(|e| *e.oplock_key_slot());
-        (k1, k2)
+    // SAFETY: `fo1` is a non-null live `FILE_OBJECT`; `OPLOCK_LOCK` is held.
+    let k1 = if let Some(e) = unsafe { crate::io::file::ext_raw(fo1.cast()) } {
+        // SAFETY: `OPLOCK_LOCK` is held.
+        let slot = unsafe { e.oplock_key_slot() };
+        // SAFETY: `slot` points to `e`'s live oplock key guarded by `OPLOCK_LOCK`.
+        unsafe { *slot }
+    } else {
+        None
+    };
+    // SAFETY: `fo2` is a non-null live `FILE_OBJECT`; `OPLOCK_LOCK` is held.
+    let k2 = if let Some(e) = unsafe { crate::io::file::ext_raw(fo2.cast()) } {
+        // SAFETY: `OPLOCK_LOCK` is held.
+        let slot = unsafe { e.oplock_key_slot() };
+        // SAFETY: `slot` points to `e`'s live oplock key guarded by `OPLOCK_LOCK`.
+        unsafe { *slot }
+    } else {
+        None
     };
     match (k1, k2) {
         (Some(a), Some(b)) => u8::from(a == b),

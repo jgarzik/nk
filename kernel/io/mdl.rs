@@ -97,8 +97,8 @@ pub(crate) unsafe extern "C" fn MmMdlPagesAreZero(mdl: *const MDL) -> u8 {
         let mut idx = 0usize;
         while remaining > 0 {
             let chunk = remaining.min(PAGE_SIZE - off);
-            let pfn = pfn_arr.add(idx).read();
-            let ptr = memory::phys_to_virt(pfn * PAGE_SIZE as u64).add(off);
+            let pfn = memory::Pfn::new(pfn_arr.add(idx).read());
+            let ptr = memory::phys_to_virt(pfn.pa()).add(off);
             for i in 0..chunk {
                 if ptr.add(i).read() != 0 {
                     return 0;
@@ -251,10 +251,10 @@ pub(crate) unsafe extern "C" fn IoFreeMdl(mdl: *mut MDL) {
 
 /// RAII pin for a system-cache or kernel-prototype page locked via
 /// `mm::cache::lock_page` or `mm::cache::lock_if_prototype`.
-struct CacheProtoPin(u64);
+struct CacheProtoPin(memory::Pfn);
 
 impl CacheProtoPin {
-    fn into_raw(self) -> u64 {
+    fn into_raw(self) -> memory::Pfn {
         let frame = self.0;
         let _disarmed = core::mem::ManuallyDrop::new(self);
         frame
@@ -285,8 +285,8 @@ impl LockedPage {
     /// driver-facing `MmProbeAndLockPages` / `MmUnlockPages` transfers.
     fn into_raw_frame(self) -> u64 {
         match self {
-            Self::User(pin) => pin.into_raw(),
-            Self::CacheOrProto(pin) => pin.into_raw(),
+            Self::User(pin) => pin.into_raw().raw(),
+            Self::CacheOrProto(pin) => pin.into_raw().raw(),
         }
     }
 }
@@ -305,23 +305,23 @@ fn lock_one_page(
             return Err(STATUS_ACCESS_VIOLATION);
         }
         return memory::vm::probe_and_lock_user_pin(va, operation != IO_READ_ACCESS)
-            .map(|(pin, pa)| (LockedPage::User(pin), pa / PAGE_SIZE as u64));
+            .map(|(pin, pa)| (LockedPage::User(pin), pa.pfn().raw()));
     }
     if mode.is_user() && user::frame_of(va).is_none() {
         return Err(STATUS_ACCESS_VIOLATION);
     }
     if memory::cache::is_cache_va(va) {
         let frame = memory::cache::lock_page(va)?;
-        return Ok((LockedPage::CacheOrProto(CacheProtoPin(frame)), frame));
+        return Ok((LockedPage::CacheOrProto(CacheProtoPin(frame)), frame.raw()));
     }
     let Some((pa, _)) = map::lookup(va).filter(|(_, writable)| allowed(*writable)) else {
         return Err(STATUS_ACCESS_VIOLATION);
     };
-    let frame = pa / PAGE_SIZE as u64;
+    let frame = pa.pfn();
     // SAFETY: `va` is a resident kernel mapping whose prototype PFN pin is
     // paired with `mm::cache::unlock_page` in `CacheProtoPin::drop`.
     unsafe { memory::cache::lock_if_prototype(frame) };
-    Ok((LockedPage::CacheOrProto(CacheProtoPin(frame)), frame))
+    Ok((LockedPage::CacheOrProto(CacheProtoPin(frame)), frame.raw()))
 }
 
 /// RAII cleanup guard freeing a freshly allocated unlocked MDL if probing fails.
@@ -613,7 +613,7 @@ unsafe fn unlock_locked_pages(mdl: *mut MDL, count: usize, clear_process: bool) 
     let user_locked = unsafe { !(*mdl).Process.is_null() };
     for i in 0..count {
         // SAFETY: per the contract.
-        let frame = unsafe { pfns(mdl).add(i).read() };
+        let frame = memory::Pfn::new(unsafe { pfns(mdl).add(i).read() });
         if user_locked {
             // SAFETY: `frame` was pinned by `probe_and_lock` for this MDL entry.
             unsafe { memory::pfn::unpin_frame(frame) };
@@ -791,7 +791,7 @@ pub(crate) unsafe extern "C" fn MmMapLockedPagesSpecifyCache(
         };
         let mapped = map::KernelMapping::reserve(count).and_then(|mut mapping| {
             for i in 0..count {
-                let pa = pfns(mdl).add(i).read() * PAGE_SIZE as u64;
+                let pa = memory::Pfn::new(pfns(mdl).add(i).read()).pa();
                 mapping.map_page(i, pa, prot).ok()?;
             }
             Some(mapping)
@@ -904,7 +904,7 @@ pub(crate) unsafe extern "C" fn MmBuildMdlForNonPagedPool(mdl: *mut MDL) {
                     "MmBuildMdlForNonPagedPool: MDL {mdl:p} describes memory that is not mapped"
                 ));
             };
-            pfns(mdl).add(i).write(pa / PAGE_SIZE as u64);
+            pfns(mdl).add(i).write(pa.pfn().raw());
         }
         (*mdl).MappedSystemVa = (start + u64::from((*mdl).ByteOffset)) as PVOID;
         (*mdl).Process = core::ptr::null_mut();
@@ -961,7 +961,12 @@ pub(crate) unsafe extern "C" fn MmAllocatePagesForMdlEx(
         return core::ptr::null_mut();
     }
     let run = if skip == 0 { 1 } else { (skip / page) as usize };
-    let within = Within::bytes(low_address as u64, high_address as u64, 0, skip.max(page));
+    let within = Within::bytes(
+        memory::Pa::new(low_address as u64),
+        memory::Pa::new(high_address as u64),
+        0,
+        skip.max(page),
+    );
     let (Some(within), Some(_)) = (within, protect::cache_type(cache_type)) else {
         return core::ptr::null_mut();
     };
@@ -998,15 +1003,16 @@ pub(crate) unsafe extern "C" fn MmAllocatePagesForMdlEx(
             // the MDL is the one just allocated.
             unsafe {
                 for i in 0..done {
-                    memory::free_frames(pfns(mdl).add(i).read() * page, 1);
+                    memory::free_frames(memory::Pfn::new(pfns(mdl).add(i).read()).pa(), 1);
                 }
                 IoFreeMdl(mdl);
             }
             return core::ptr::null_mut();
         };
+        let base_pfn = pa.pfn().raw();
         for i in 0..count {
             // SAFETY: the MDL has room for `total` frame numbers.
-            unsafe { pfns(mdl).add(done + i).write(pa / page + i as u64) };
+            unsafe { pfns(mdl).add(done + i).write(base_pfn + i as u64) };
         }
         done += count;
     }
@@ -1032,7 +1038,7 @@ pub(crate) unsafe extern "C" fn MmFreePagesFromMdl(mdl: *mut MDL) {
             ));
         }
         for i in 0..pages(mdl) {
-            memory::free_frames(pfns(mdl).add(i).read() * PAGE_SIZE as u64, 1);
+            memory::free_frames(memory::Pfn::new(pfns(mdl).add(i).read()).pa(), 1);
         }
         (*mdl).MdlFlags &= !MDL_PAGES_LOCKED;
         (*mdl).ByteCount = 0;
@@ -1067,7 +1073,7 @@ pub(crate) unsafe extern "C" fn MmProtectMdlSystemAddress(
             cache: protection.cache,
         });
         let va = (*mdl).MappedSystemVa as u64 & !(PAGE_SIZE as u64 - 1);
-        let frame = |i: usize| pfns(mdl).add(i).read() * PAGE_SIZE as u64;
+        let frame = |i: usize| memory::Pfn::new(pfns(mdl).add(i).read()).pa();
         match map::remap(va, pages(mdl), frame, prot) {
             Ok(()) => STATUS_SUCCESS,
             Err(_) => STATUS_INSUFFICIENT_RESOURCES,
@@ -1199,7 +1205,7 @@ pub(crate) unsafe extern "C" fn MmMapLockedPagesWithReservedMapping(
             user: false,
             cache,
         };
-        let frame = |i: usize| pfns(mdl).add(i).read() * PAGE_SIZE as u64;
+        let frame = |i: usize| memory::Pfn::new(pfns(mdl).add(i).read()).pa();
         if map::remap(va, count, frame, Some(prot)).is_err() {
             return core::ptr::null_mut();
         }
@@ -1288,8 +1294,8 @@ pub(crate) unsafe extern "C" fn MmAreMdlPagesCached(mdl: *mut MDL) -> u8 {
         let count = pages(mdl);
         let pfn_ptr = pfns(mdl);
         for i in 0..count {
-            let pfn = pfn_ptr.add(i).read_unaligned();
-            if !crate::memory::is_ram(pfn << 12, PAGE_SIZE as u64) {
+            let pfn = memory::Pfn::new(pfn_ptr.add(i).read_unaligned());
+            if !crate::memory::is_ram(pfn.pa(), PAGE_SIZE as u64) {
                 return 0;
             }
         }
@@ -1449,7 +1455,7 @@ pub(crate) unsafe extern "C" fn MmMapMdl(
     };
     for i in 0..count {
         // SAFETY: `mdl` has `count` locked PFNs.
-        let pa = unsafe { pfns(mdl).add(i).read() * PAGE_SIZE as u64 };
+        let pa = memory::Pfn::new(unsafe { pfns(mdl).add(i).read() }).pa();
         if mapping.map_page(i, pa, prot).is_err() {
             return STATUS_INSUFFICIENT_RESOURCES;
         }

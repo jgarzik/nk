@@ -25,7 +25,7 @@
 use super::cache::valid_entry;
 use super::pfn::{self, Guard, PfnLock};
 use super::section::{self, Subsection, SubsectionHold};
-use super::{PAGE_SIZE, phys_to_virt, pool};
+use super::{PAGE_SIZE, PageCount, Pfn, ProtoPte, phys_to_virt, pool};
 use crate::io::paging;
 use crate::kcore::wait;
 use crate::object::object::Opaque;
@@ -154,7 +154,7 @@ const _: () = {
 #[repr(C)]
 pub(crate) struct PagingMdl<const N: usize> {
     abi: AbiMdl<N>,
-    owned_pfns: [u64; N],
+    owned_pfns: [Pfn; N],
     count: usize,
 }
 
@@ -177,36 +177,36 @@ impl<const N: usize> PagingMdl<N> {
                 },
                 pfns: [0; N],
             },
-            owned_pfns: [0; N],
+            owned_pfns: [Pfn::ZERO; N],
             count: 0,
         }
     }
 
     /// Build a paging-read MDL (`MDL_PAGES_LOCKED | MDL_IO_PAGE_READ`) for `pfns`.
-    pub(crate) fn new_read(start_va: u64, pfns: &[u64]) -> Self {
+    pub(crate) fn new_read(start_va: u64, pfns: &[Pfn]) -> Self {
         let mut mdl = Self::new_zeroed();
         mdl.prepare_read(start_va, pfns);
         mdl
     }
 
     /// Build a paging-write MDL (`MDL_PAGES_LOCKED`) for `pfns`.
-    pub(crate) fn new_write(start_va: u64, pfns: &[u64]) -> Self {
+    pub(crate) fn new_write(start_va: u64, pfns: &[Pfn]) -> Self {
         let mut mdl = Self::new_zeroed();
         mdl.prepare_write(start_va, pfns);
         mdl
     }
 
     /// Reinitialize this MDL for a paging read of `pfns` at `start_va`.
-    pub(crate) fn prepare_read(&mut self, start_va: u64, pfns: &[u64]) {
+    pub(crate) fn prepare_read(&mut self, start_va: u64, pfns: &[Pfn]) {
         self.prepare_inner(start_va, MDL_PAGES_LOCKED | MDL_IO_PAGE_READ, pfns);
     }
 
     /// Reinitialize this MDL for a paging write of `pfns` at `start_va`.
-    pub(crate) fn prepare_write(&mut self, start_va: u64, pfns: &[u64]) {
+    pub(crate) fn prepare_write(&mut self, start_va: u64, pfns: &[Pfn]) {
         self.prepare_inner(start_va, MDL_PAGES_LOCKED, pfns);
     }
 
-    fn prepare_inner(&mut self, start_va: u64, flags: i16, pfns: &[u64]) {
+    fn prepare_inner(&mut self, start_va: u64, flags: i16, pfns: &[Pfn]) {
         assert!(
             pfns.len() <= N,
             "PagingMdl<{N}>: {} frames exceeds capacity",
@@ -226,7 +226,9 @@ impl<const N: usize> PagingMdl<N> {
             ByteOffset: 0,
         };
         self.abi.pfns = [0; N];
-        self.abi.pfns[..pfns.len()].copy_from_slice(pfns);
+        for (dst, &pfn) in self.abi.pfns.iter_mut().zip(pfns.iter()) {
+            *dst = pfn.raw();
+        }
         self.owned_pfns[..pfns.len()].copy_from_slice(pfns);
         self.count = pfns.len();
     }
@@ -237,7 +239,7 @@ impl<const N: usize> PagingMdl<N> {
     }
 
     /// Authoritative NK-owned PFN list (immune to driver edits of the ABI array).
-    pub(crate) fn owned_pfns(&self) -> &[u64] {
+    pub(crate) fn owned_pfns(&self) -> &[Pfn] {
         &self.owned_pfns[..self.count]
     }
 
@@ -245,12 +247,10 @@ impl<const N: usize> PagingMdl<N> {
     /// `MmGetSystemAddressForMdlSafe`.
     pub(crate) fn unmap_system(&mut self) {
         let mdl = &raw mut self.abi.mdl;
-        // SAFETY: `self.abi.mdl` is live and no driver holds it anymore.
-        unsafe {
-            if (&raw const (*mdl).MdlFlags).read() & MDL_MAPPED_TO_SYSTEM_VA != 0 {
-                let va = (&raw const (*mdl).MappedSystemVa).read();
-                crate::io::mdl::MmUnmapLockedPages(va, mdl);
-            }
+        if self.abi.mdl.MdlFlags & MDL_MAPPED_TO_SYSTEM_VA != 0 {
+            let va = self.abi.mdl.MappedSystemVa;
+            // SAFETY: `self.abi.mdl` is live and no driver holds it anymore.
+            unsafe { crate::io::mdl::MmUnmapLockedPages(va, mdl) };
         }
     }
 }
@@ -291,19 +291,24 @@ impl InPageOwned {
         let block = pool::alloc_zeroed(size_of::<InPage>(), TAG_IN_PAGE).cast::<InPage>();
         let nn = NonNull::new(block)?;
         // SAFETY: `block` is a fresh zeroed `InPage` block not yet shared.
+        let in_page = unsafe { &*block };
+        // SAFETY: `in_page.event` is uninitialized inline `KEVENT` storage.
         unsafe {
             wait::init_event_raw(
-                (*block).event.as_ptr(),
+                in_page.event.as_ptr(),
                 crate::kcore::EventKind::Notification,
                 false,
             );
-            wait::init_event_raw(
-                (*block).io_event.as_ptr(),
-                crate::kcore::EventKind::Notification,
-                false,
-            );
-            (*block).refs.store(1, Ordering::Relaxed);
         }
+        // SAFETY: `in_page.io_event` is uninitialized inline `KEVENT` storage.
+        unsafe {
+            wait::init_event_raw(
+                in_page.io_event.as_ptr(),
+                crate::kcore::EventKind::Notification,
+                false,
+            );
+        }
+        in_page.refs.store(1, Ordering::Relaxed);
         Some(Self(nn))
     }
 
@@ -318,12 +323,11 @@ impl Drop for InPageOwned {
         let block = self.0.as_ptr();
         // SAFETY: `self` owns one count in `(*block).refs`.
         if unsafe { (*block).refs.fetch_sub(1, Ordering::AcqRel) } == 1 {
-            // SAFETY: last reference dropped; unmap any system VA and free the pool block.
-            unsafe {
-                core::ptr::drop_in_place(&raw mut (*block).mdl);
-                if let Err(e) = pool::free(block.cast()) {
-                    crate::debug::bugcheck(format_args!("mm: freeing an in-page block: {e:?}"));
-                }
+            // SAFETY: last reference dropped; `block` is exclusively owned here.
+            unsafe { &mut *block }.mdl.unmap_system();
+            // SAFETY: `block` was allocated via `pool::alloc_zeroed` and has no remaining refs.
+            if let Err(e) = unsafe { pool::free(block.cast()) } {
+                crate::debug::bugcheck(format_args!("mm: freeing an in-page block: {e:?}"));
             }
         }
     }
@@ -339,7 +343,7 @@ enum ResolveTarget<'a> {
     /// Increment the frame's PFN share count and return its PFN atomically
     /// before releasing the PFN lock (eliminating the reclaim window for user
     /// data-file faults).
-    ShareFrame(&'a mut u64),
+    ShareFrame(&'a mut Pfn),
 }
 
 /// Make page `index` of subsection `ss` resident as `mode` asks and, with
@@ -361,8 +365,8 @@ pub(crate) fn resolve(
 /// Make page `index` of subsection `ss` resident (`Mode::FaultIn`) and
 /// atomically take a PFN share count under the PFN lock before returning its
 /// PFN, preventing concurrent standby reclaim between resolution and sharing.
-pub(crate) fn resolve_and_share(ss: &SubsectionHold, index: usize) -> Result<u64, NTSTATUS> {
-    let mut frame = 0u64;
+pub(crate) fn resolve_and_share(ss: &SubsectionHold, index: usize) -> Result<Pfn, NTSTATUS> {
+    let mut frame = Pfn::ZERO;
     resolve_inner(
         ss,
         index,
@@ -406,12 +410,10 @@ fn resolve_inner(
                 if e.has(flag::READ_IN_PROGRESS) {
                     let reading = e.io() as *mut InPage;
                     // SAFETY: the reader's reference keeps `reading` live while
-                    // `READ_IN_PROGRESS` is set under `pfn::lock()`; increment
-                    // `refs` and adopt into `InPageOwned`.
-                    let waiter_ref = unsafe {
-                        (*reading).refs.fetch_add(1, Ordering::AcqRel);
-                        InPageOwned(NonNull::new_unchecked(reading))
-                    };
+                    // `READ_IN_PROGRESS` is set under `pfn::lock()`.
+                    unsafe { (*reading).refs.fetch_add(1, Ordering::AcqRel) };
+                    // SAFETY: `reading` is a live non-null `InPage` whose refcount was just incremented.
+                    let waiter_ref = InPageOwned(unsafe { NonNull::new_unchecked(reading) });
                     drop(g);
                     let status = collided(waiter_ref);
                     if nt_error(status) {
@@ -463,7 +465,7 @@ fn resolve_inner(
 
 /// Take a PFN share count on `frame` and mark `proto` valid without writing a
 /// system-cache PTE (used by user data-file faults).
-fn share_only(g: &mut Guard, frame: u64, proto: &LockedCell<u64, PfnLock>) {
+fn share_only(g: &mut Guard, frame: Pfn, proto: &LockedCell<ProtoPte, PfnLock>) {
     match pfn::frames(g).db.share(frame) {
         Ok(soft) => {
             if soft {
@@ -477,7 +479,7 @@ fn share_only(g: &mut Guard, frame: u64, proto: &LockedCell<u64, PfnLock>) {
 
 /// Map `frame`, which `proto` owns, at the view entry `v`: one more
 /// valid mapping, a soft fault if it was on a list.
-fn map(g: &mut Guard, frame: u64, proto: &LockedCell<u64, PfnLock>, v: &AtomicU64) {
+fn map(g: &mut Guard, frame: Pfn, proto: &LockedCell<ProtoPte, PfnLock>, v: &AtomicU64) {
     share_only(g, frame, proto);
     v.store(valid_entry(frame), Ordering::Release);
     crate::arch::mapping_sync();
@@ -501,8 +503,8 @@ fn wait_for(event: &Opaque<KEVENT>) {
 
 /// A frame for a page, from the allocator or standby; the lock stays
 /// held throughout.
-fn take_frame(g: &mut Guard) -> Option<u64> {
-    pfn::take(g, 1, None)
+fn take_frame(g: &mut Guard) -> Option<Pfn> {
+    pfn::take(g, PageCount::ONE, None)
 }
 
 /// A page in the file only becomes a zeroed frame, mapped at `view`.
@@ -517,7 +519,7 @@ fn zero_fill(
     };
     let frame = take_frame(g).ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
     // SAFETY: the frame is ours; the direct map covers it.
-    unsafe { core::ptr::write_bytes(phys_to_virt(frame * PAGE_SIZE as u64), 0, PAGE_SIZE) };
+    unsafe { core::ptr::write_bytes(phys_to_virt(frame.pa()), 0, PAGE_SIZE) };
     let proto = &ss.protos[index];
     let original = proto.read(g);
     // SAFETY: `proto` is a live prototype PTE inside `ss`, whose `original`
@@ -561,7 +563,7 @@ fn hard_fault(
         CLUSTER
     };
     let mut count = 0;
-    let mut pfns = [0u64; CLUSTER];
+    let mut pfns = [Pfn::ZERO; CLUSTER];
     while count < most && index + count < in_section {
         let proto = &ss.protos[index + count];
         let original = proto.read(&g);
@@ -601,50 +603,53 @@ fn hard_fault(
     let offset = (ss.first_page + index as u64) * PAGE_SIZE as u64;
     let bytes = count * PAGE_SIZE;
     let view_va = ss.view_va.read(&g);
-    // SAFETY: the block is ours; `PagingMdl` records both the ABI MDL and NK's
-    // authoritative PFN slice for the frames just taken.
-    let mdl_ptr = unsafe {
-        (*block)
-            .mdl
-            .prepare_read(view_va + (index * PAGE_SIZE) as u64, &pfns[..count]);
-        (*block).mdl.as_mdl_ptr()
-    };
+    // SAFETY: `block` is exclusively owned by this reader prior to I/O dispatch.
+    let mdl_ref = unsafe { &mut (*block).mdl };
+    mdl_ref.prepare_read(view_va + (index * PAGE_SIZE) as u64, &pfns[..count]);
+    let mdl_ptr = mdl_ref.as_mdl_ptr();
     drop(g);
     section::trace(format_args!("read {file:p} at {offset:#x}, {count} pages"));
     // `block_owned` is intentionally not wrapped in `drop_on_unwind` across
     // `paging::page_read`: an in-flight read IRP references `(*block).mdl`,
     // `io_event`, and `iosb`, so freeing `block` on unwind would be a UAF.
-    // SAFETY: the file is referenced by the control area; the MDL,
-    // event and status block are the block's, which lives until the
-    // event is signalled and seen.
-    let status = unsafe {
-        let sent = paging::page_read(
-            file,
-            mdl_ptr,
-            offset as i64,
-            (*block).io_event.as_ptr(),
-            &raw mut (*block).iosb,
-        );
-        if sent == STATUS_PENDING {
-            wait_for(&(*block).io_event);
-        }
-        (*block).mdl.unmap_system();
-        let iosb = (*block).iosb;
-        if !nt_error(iosb.Status) && iosb.Information < bytes {
-            // What the file did not give is zero, using NK's authoritative PFN list.
-            for (k, &frame) in (*block).mdl.owned_pfns().iter().enumerate() {
-                let start = (k * PAGE_SIZE).max(iosb.Information) - k * PAGE_SIZE;
-                if start < PAGE_SIZE {
+    // Never form `&mut *block` after publishing `block` in the PFN database:
+    // collided-fault waiters concurrently access `(*block).refs` and `(*block).event`.
+    // SAFETY: `block_owned` keeps `block` live; only this reader accesses `io_event`.
+    let io_event_ptr = unsafe { (*block).io_event.as_ptr() };
+    let iosb_ptr = block
+        .wrapping_byte_add(core::mem::offset_of!(InPage, iosb))
+        .cast::<IO_STATUS_BLOCK>();
+    // SAFETY: the file is referenced by the control area; the MDL, event, and
+    // status block live inside `block` until the event is signalled and seen.
+    let sent = unsafe { paging::page_read(file, mdl_ptr, offset as i64, io_event_ptr, iosb_ptr) };
+    if sent == STATUS_PENDING {
+        // SAFETY: `block_owned` keeps `block` live across the wait.
+        let io_event_ref = unsafe { &(*block).io_event };
+        wait_for(io_event_ref);
+    }
+    // SAFETY: I/O has completed; `mdl` is exclusively owned by this faulting reader.
+    let mdl_done = unsafe { &mut (*block).mdl };
+    mdl_done.unmap_system();
+    // SAFETY: I/O has completed; `iosb_ptr` was written by the IRP before signalling `io_event`.
+    let iosb = unsafe { iosb_ptr.read() };
+    if !nt_error(iosb.Status) && iosb.Information < bytes {
+        // What the file did not give is zero, using NK's authoritative PFN list.
+        for (k, &frame) in mdl_done.owned_pfns().iter().enumerate() {
+            let start = (k * PAGE_SIZE).max(iosb.Information) - k * PAGE_SIZE;
+            if start < PAGE_SIZE {
+                // SAFETY: `frame` is pinned by `READ_IN_PROGRESS`, `start < PAGE_SIZE`,
+                // and we own its tail zero-fill.
+                unsafe {
                     core::ptr::write_bytes(
-                        phys_to_virt(frame * PAGE_SIZE as u64).add(start),
+                        phys_to_virt(frame.pa()).wrapping_add(start),
                         0,
                         PAGE_SIZE - start,
                     );
                 }
             }
         }
-        iosb.Status
-    };
+    }
+    let status = iosb.Status;
     let mut g = pfn::lock();
     let no_write = ca.no_write(&g);
     for (k, &frame) in pfns[..count].iter().enumerate() {
@@ -683,11 +688,10 @@ fn hard_fault(
         (*block).status.store(status, Ordering::Release);
     }
     drop(g);
-    // SAFETY: `block_owned` keeps `block` live while signalling waiters
-    // outside `pfn::lock()` to preserve dispatcher/PFN lock ordering.
-    unsafe {
-        wait::set_event_raw((*block).event.as_ptr(), 0);
-    }
+    // SAFETY: `block_owned` keeps `block` live while taking its event pointer.
+    let event_ptr = unsafe { (*block).event.as_ptr() };
+    // SAFETY: `event_ptr` was initialized in `InPageOwned::new` and `block_owned` keeps it live.
+    unsafe { wait::set_event_raw(event_ptr, 0) };
     drop(block_owned);
     if nt_error(status) {
         section::trace(format_args!(

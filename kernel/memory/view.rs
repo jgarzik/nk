@@ -11,7 +11,7 @@ use super::pool::PoolArc;
 use super::section::{self, CaRef, SubsectionHold};
 use super::space::{AddressSpace, valid_user_pte};
 use super::vm::{UserFault, resolve_target_process};
-use super::{OwnedFrame, PAGE_SIZE, free_frames, phys_to_virt};
+use super::{OwnedFrame, PAGE_SIZE, Pa, Pfn, ProtoPte, free_frames, phys_to_virt};
 use crate::arch;
 use crate::io::file;
 use crate::object::{handle, object};
@@ -21,12 +21,15 @@ use crate::syscall::capture::{
 use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::sync::atomic::Ordering;
+use nk_memory::image::{
+    ImageLayoutError, ImagePageDesc, ImageReadError, SectionSlice, build_image_page_descs,
+    read_unrelocated_image,
+};
 use nk_memory::protect::{
     MEM_LARGE_PAGES, MEM_TOP_DOWN, MM_PROT_EXECUTE_READ, MM_PROT_EXECUTE_WRITECOPY,
-    MM_PROT_NOACCESS, MM_PROT_READONLY, MM_PROT_READWRITE, MM_PROT_WRITECOPY, PAGE_EXECUTE,
-    PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY, PAGE_NOACCESS,
-    PAGE_READONLY, PAGE_READWRITE, PAGE_WRITECOPY, mm_break_cow, mm_is_cow, mm_to_user_hw,
-    mm_to_win32, win32_to_mm,
+    MM_PROT_READONLY, MM_PROT_READWRITE, MM_PROT_WRITECOPY, PAGE_EXECUTE, PAGE_EXECUTE_READ,
+    PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE,
+    PAGE_WRITECOPY, mm_break_cow, mm_is_cow, mm_to_user_hw, mm_to_win32, win32_to_mm,
 };
 use nk_memory::pt::Arch;
 use nk_memory::pte::{Access, Proto, UserSwPte};
@@ -45,7 +48,7 @@ use nk_ntabi::ob::{
 };
 use nk_ntabi::status::*;
 use nk_object::handles::Attributes;
-use nk_pe::{DIR_BASERELOC, MACHINE_NATIVE, Pe, SCN_MEM_EXECUTE, SCN_MEM_READ, SCN_MEM_WRITE};
+use nk_pe::{DIR_BASERELOC, MACHINE_NATIVE, Pe};
 
 const PAGE_MASK: u64 = PAGE_SIZE as u64 - 1;
 const SUBSECTION_BYTES: u64 = (SUBSECTION_PAGES * PAGE_SIZE) as u64;
@@ -80,7 +83,7 @@ impl PagefileBacking {
     /// and returning its physical address). When `alloc_if_missing` is `false`,
     /// returns `Ok(None)` if the page has not been committed yet; pages swapped
     /// to disk (`Proto::Pagefile`) are transparently paged back in.
-    fn share_page(&self, page_idx: u64, alloc_if_missing: bool) -> Result<Option<u64>, NTSTATUS> {
+    fn share_page(&self, page_idx: u64, alloc_if_missing: bool) -> Result<Option<Pa>, NTSTATUS> {
         if page_idx.saturating_mul(PAGE_SIZE as u64) >= self.max_size.peek_acquire() {
             return Err(STATUS_INVALID_VIEW_SIZE);
         }
@@ -100,7 +103,7 @@ impl PagefileBacking {
                 Proto::Valid(frame) | Proto::Transition(frame) => {
                     if pfn::frames(&mut g).db.share(frame).is_ok() {
                         proto.set(&mut g, Proto::Valid(frame).encode());
-                        return Ok(Some(frame * PAGE_SIZE as u64));
+                        return Ok(Some(frame.pa()));
                     }
                     return Err(STATUS_INSUFFICIENT_RESOURCES);
                 }
@@ -117,11 +120,11 @@ impl PagefileBacking {
         let ss_addr = ss_hold.as_ptr().addr() as u64;
         loop {
             enum Action {
-                Shared(u64),
+                Shared(Pa),
                 Missing,
                 AllocZero,
                 SwapIn {
-                    raw: u64,
+                    raw: ProtoPte,
                     pf_index: u8,
                     page_offset: u32,
                 },
@@ -134,7 +137,7 @@ impl PagefileBacking {
                     Proto::Valid(frame) | Proto::Transition(frame) => {
                         if pfn::frames(&mut g).db.share(frame).is_ok() {
                             proto.set(&mut g, Proto::Valid(frame).encode());
-                            Action::Shared(frame * PAGE_SIZE as u64)
+                            Action::Shared(frame.pa())
                         } else {
                             return Err(STATUS_INSUFFICIENT_RESOURCES);
                         }
@@ -298,17 +301,6 @@ pub(super) struct DataFileBacking {
     alloc_attrs: u32,
 }
 
-/// How one 4 KiB page of a `SEC_IMAGE` PE image is populated from `file_data`.
-#[derive(Clone, Copy)]
-struct ImagePageDesc {
-    /// Source offset in `ImageBacking::file_data` (valid when `copy_len > 0`).
-    file_off: u32,
-    /// Number of bytes to copy from `file_off` (rest of the 4 KiB page is zero).
-    copy_len: u16,
-    /// Internal 5-bit `MM_PROT_*` protection for this page.
-    mm_prot: u8,
-}
-
 /// Source bytes for a `SEC_IMAGE` section: either an in-memory buffer (boot
 /// modules / self-test fixtures) or on-demand paging I/O from a live
 /// `FILE_OBJECT`.
@@ -369,19 +361,20 @@ unsafe fn paging_read_file_range(
 
         // SAFETY: `file_obj` is live, `mdl` describes `scratch_pa`, and
         // `io_event`/`iosb` live until completion.
-        let status = unsafe {
-            let sent = crate::io::paging::page_read(
+        let sent = unsafe {
+            crate::io::paging::page_read(
                 file_obj,
                 mdl.as_mdl_ptr(),
                 page_off as i64,
                 io_event.as_ptr(),
                 &raw mut iosb,
-            );
-            if sent == STATUS_PENDING {
-                crate::kcore::wait::wait(Some(io_event.as_ptr().cast()), None);
-            }
-            iosb.Status
+            )
         };
+        if sent == STATUS_PENDING {
+            // SAFETY: `io_event` was initialized above and lives on this stack until signalled.
+            unsafe { crate::kcore::wait::wait(Some(io_event.as_ptr().cast()), None) };
+        }
+        let status = iosb.Status;
         drop(mdl);
         if nt_error(status) && status != STATUS_END_OF_FILE {
             return Err(status);
@@ -479,7 +472,7 @@ impl ImageBacking {
     /// Return the shared preferred-base prototype frame for image page `idx`
     /// with a PFN share count held (balanced by [`release_proto_page`]),
     /// paging it in outside `pfn::lock()` on first access or after standby reclaim.
-    fn share_proto_frame(&self, idx: usize) -> Result<u64, NTSTATUS> {
+    fn share_proto_frame(&self, idx: usize) -> Result<Pa, NTSTATUS> {
         if idx >= self.pages.len() {
             return Err(STATUS_ACCESS_VIOLATION);
         }
@@ -497,7 +490,7 @@ impl ImageBacking {
                     Proto::Valid(frame) | Proto::Transition(frame) => {
                         if pfn::frames(&mut g).db.share(frame).is_ok() {
                             proto.set(&mut g, Proto::Valid(frame).encode());
-                            return Ok(frame * PAGE_SIZE as u64);
+                            return Ok(frame.pa());
                         }
                         return Err(STATUS_INSUFFICIENT_RESOURCES);
                     }
@@ -567,35 +560,12 @@ fn read_unrelocated_source(
     rva: u32,
     out: &mut [u8],
 ) -> Result<(), NTSTATUS> {
-    let mut rem = out.len();
-    let mut cur_rva = rva as usize;
-    let mut dst_off = 0usize;
-    while rem > 0 {
-        let pg = cur_rva / PAGE_SIZE;
-        let off = cur_rva % PAGE_SIZE;
-        let chunk = rem.min(PAGE_SIZE - off);
-        let Some(desc) = pages.get(pg) else {
-            return Err(STATUS_INVALID_IMAGE_FORMAT);
-        };
-        let copy_len = usize::from(desc.copy_len);
-        let slice = &mut out[dst_off..dst_off + chunk];
-        if off >= copy_len {
-            slice.fill(0);
-        } else {
-            let from_file = chunk.min(copy_len - off);
-            source.read_at(
-                u64::from(desc.file_off) + off as u64,
-                &mut slice[..from_file],
-            )?;
-            if from_file < chunk {
-                slice[from_file..].fill(0);
-            }
-        }
-        rem -= chunk;
-        cur_rva += chunk;
-        dst_off += chunk;
-    }
-    Ok(())
+    read_unrelocated_image(pages, rva, out, |off, dst| source.read_at(off, dst)).map_err(
+        |e| match e {
+            ImageReadError::OutOfBounds => STATUS_INVALID_IMAGE_FORMAT,
+            ImageReadError::Source(st) => st,
+        },
+    )
 }
 
 impl Drop for ImageBacking {
@@ -662,21 +632,6 @@ impl UserSection {
     }
 }
 
-/// Translate PE section characteristics (`SCN_MEM_*`) into NK's 5-bit `MM_PROT_*`.
-/// Writable image sections start as copy-on-write (`WRITECOPY` / `EXECUTE_WRITECOPY`).
-fn pe_chars_to_mm_prot(chars: u32, no_exec: bool) -> u8 {
-    let w = (chars & SCN_MEM_WRITE) != 0;
-    let x = !no_exec && (chars & SCN_MEM_EXECUTE) != 0;
-    let r = (chars & SCN_MEM_READ) != 0;
-    match (w, x, r) {
-        (true, true, _) => MM_PROT_EXECUTE_WRITECOPY,
-        (true, false, _) => MM_PROT_WRITECOPY,
-        (false, true, _) => MM_PROT_EXECUTE_READ,
-        (false, false, true) => MM_PROT_READONLY,
-        (false, false, false) => MM_PROT_NOACCESS,
-    }
-}
-
 /// Parse PE32+ headers + section table into an [`ImageBacking`] backed by `source`.
 fn parse_image_backing_from_source(
     name: &[u16],
@@ -690,68 +645,26 @@ fn parse_image_backing_from_source(
     pe.check_machine(MACHINE_NATIVE)
         .map_err(|_| STATUS_IMAGE_MACHINE_TYPE_MISMATCH)?;
     let h = pe.headers();
-    let image_size = u64::from(h.size_of_image).next_multiple_of(PAGE_SIZE as u64);
-    let npages = (image_size / PAGE_SIZE as u64) as usize;
-    if npages == 0 || npages > 0x4_0000 {
-        return Err(STATUS_INVALID_IMAGE_FORMAT);
-    }
     // The shared `ImageSectionObject` always retains true PE section
     // protections; `SEC_IMAGE_NO_EXECUTE` is enforced per `SECTION_TYPE` object
     // via `UserSection::Image(_, no_exec)`.
-    let no_exec = false;
-
-    let mut pages = Vec::new();
-    if pages.try_reserve_exact(npages).is_err() {
-        return Err(STATUS_INSUFFICIENT_RESOURCES);
-    }
-    pages.resize(
-        npages,
-        ImagePageDesc {
-            file_off: 0,
-            copy_len: 0,
-            mm_prot: MM_PROT_NOACCESS,
-        },
-    );
-
-    // Headers occupy `[0, size_of_headers)` as read-only.
-    let hdr_bytes = (u64::from(h.size_of_headers).min(file_size)) as usize;
-    let hdr_pages = hdr_bytes.div_ceil(PAGE_SIZE).min(npages);
-    for (p, desc) in pages.iter_mut().enumerate().take(hdr_pages) {
-        let off = p * PAGE_SIZE;
-        let len = (hdr_bytes - off).min(PAGE_SIZE);
-        desc.file_off = off as u32;
-        desc.copy_len = len as u16;
-        desc.mm_prot = MM_PROT_READONLY;
-    }
-
-    // Each PE section maps `[s.rva, s.rva + s.mem_size())`.
-    for s in pe.sections() {
-        let rva = s.rva as usize;
-        let mem_sz = s.mem_size() as usize;
-        let raw_sz = (s.raw_size as usize).min(mem_sz);
-        let prot = pe_chars_to_mm_prot(s.characteristics, no_exec);
-        let first_pg = rva / PAGE_SIZE;
-        let end_pg = (rva + mem_sz).div_ceil(PAGE_SIZE).min(npages);
-        for (pg, slot) in pages.iter_mut().enumerate().take(end_pg).skip(first_pg) {
-            let pg_rva = pg * PAGE_SIZE;
-            let rel = pg_rva.saturating_sub(rva);
-            let copy_len = if rel < raw_sz {
-                (raw_sz - rel).min(PAGE_SIZE)
-            } else {
-                0
-            };
-            let file_off = if copy_len > 0 {
-                s.raw_off.saturating_add(rel as u32)
-            } else {
-                0
-            };
-            *slot = ImagePageDesc {
-                file_off,
-                copy_len: copy_len as u16,
-                mm_prot: prot,
-            };
-        }
-    }
+    let (image_size, pages) = build_image_page_descs(
+        h.size_of_image,
+        h.size_of_headers,
+        file_size,
+        pe.sections().map(|s| SectionSlice {
+            rva: s.rva,
+            mem_size: s.mem_size(),
+            raw_off: s.raw_off,
+            raw_size: s.raw_size,
+            characteristics: s.characteristics,
+        }),
+        false,
+    )
+    .map_err(|e| match e {
+        ImageLayoutError::InvalidImageSize => STATUS_INVALID_IMAGE_FORMAT,
+        ImageLayoutError::OutOfMemory => STATUS_INSUFFICIENT_RESOURCES,
+    })?;
 
     // Copy out `.reloc` directory bytes if present, within `image_size`, and
     // bounded by both `file_size` and `MAX_RELOC_BYTES`.
@@ -907,12 +820,12 @@ pub(crate) fn create_pagefile_section_from_bytes(
         };
         let off = (idx as usize) * PAGE_SIZE;
         let len = bytes.len().saturating_sub(off).min(PAGE_SIZE);
-        // SAFETY: `pa` is a shared prototype frame accessible via the direct map.
-        unsafe {
+        if len > 0 {
             let dst = phys_to_virt(pa);
-            if len > 0 {
-                core::ptr::copy_nonoverlapping(bytes.as_ptr().add(off), dst, len);
-            }
+            let src = &bytes[off..off + len];
+            // SAFETY: `pa` is a shared prototype frame accessible via the direct map
+            // and `len <= PAGE_SIZE`.
+            unsafe { core::ptr::copy_nonoverlapping(src.as_ptr(), dst, len) };
         }
         // Release the initialization share count so the frame rests cleanly on
         // `Location::ModifiedNoWrite` until mapped into a process.
@@ -1075,9 +988,10 @@ fn create_file_section_from_object(
     leaf_name: Option<&[u16]>,
 ) -> Result<object::ObRef<section::Section>, NTSTATUS> {
     let file_obj = file.as_ptr();
-    // SAFETY: `file` owns a live `FILE_OBJECT`; `rtl::copy_unicode` reads
-    // `UNICODE_STRING` via raw unaligned loads without forming `&[u16]`.
-    let fname = unsafe { crate::rtl::copy_unicode(&raw const (*file_obj).FileName) };
+    // SAFETY: `file` owns a live `FILE_OBJECT`.
+    let fname_ptr = unsafe { &raw const (*file_obj).FileName };
+    // SAFETY: `rtl::copy_unicode` reads `UNICODE_STRING` via raw unaligned loads.
+    let fname = unsafe { crate::rtl::copy_unicode(fname_ptr) };
     if is_image {
         let no_exec = (allocation_attributes & SEC_IMAGE_NO_EXECUTE) == SEC_IMAGE_NO_EXECUTE;
         // Reuse an already-attached `ImageSectionObject` if present.
@@ -1106,23 +1020,16 @@ fn create_file_section_from_object(
         )?;
         // SAFETY: `file` owns a live `FILE_OBJECT`; acquire for section sync around attachment.
         let has_dev = unsafe { !(*file_obj).DeviceObject.is_null() };
-        if has_dev {
-            // SAFETY: `file_obj` is pinned by `file` at PASSIVE_LEVEL.
-            let acq = unsafe {
-                crate::fsrtl::acquire::acquire_for_nt_create_section(
-                    file_obj,
+        let file_lock = has_dev
+            .then(|| {
+                crate::fsrtl::acquire::FileAcquired::acquire_for_nt_create_section(
+                    file,
                     section_page_protection,
                 )
-            };
-            if nt_error(acq) {
-                return Err(acq);
-            }
-        }
+            })
+            .transpose()?;
         let attached = section::attach_image_section(file, parsed);
-        if has_dev {
-            // SAFETY: matches `acquire_for_nt_create_section` above.
-            unsafe { crate::fsrtl::acquire::release_file(file_obj) };
-        }
+        drop(file_lock);
         let (ica, backing) = attached?;
         let size = backing.image_size;
         section::create_user_section(
@@ -1162,23 +1069,16 @@ fn create_file_section_from_object(
         }
         // SAFETY: `file` owns a live `FILE_OBJECT`.
         let has_dev = unsafe { !(*file_obj).DeviceObject.is_null() };
-        if has_dev {
-            // SAFETY: `file_obj` is pinned by `file` at PASSIVE_LEVEL.
-            let acq = unsafe {
-                crate::fsrtl::acquire::acquire_for_nt_create_section(
-                    file_obj,
+        let file_lock = has_dev
+            .then(|| {
+                crate::fsrtl::acquire::FileAcquired::acquire_for_nt_create_section(
+                    file,
                     section_page_protection,
                 )
-            };
-            if nt_error(acq) {
-                return Err(acq);
-            }
-        }
+            })
+            .transpose()?;
         let ca_res = section::attach_data_section(file, eff_size);
-        if has_dev {
-            // SAFETY: matches `acquire_for_nt_create_section` above.
-            unsafe { crate::fsrtl::acquire::release_file(file_obj) };
-        }
+        drop(file_lock);
         let ca = ca_res?;
         let backing = DataFileBacking {
             file_name: fname,
@@ -1770,7 +1670,7 @@ pub(super) fn unmap_vad_ptes(
     };
     let user_sec = section.user_section();
     let arch_pt = arch::pt_arch();
-    let do_flush = flush_tlb && inner.root() != 0;
+    let do_flush = flush_tlb && !inner.root().is_zero();
 
     if matches!(user_sec, Some(UserSection::PhysicalMemory)) {
         let mut tlb = super::TlbBatch::conditional(do_flush);
@@ -1789,12 +1689,12 @@ pub(super) fn unmap_vad_ptes(
         None => return,
     };
 
-    let mut batch = [(0u64, 0u64, false); 64];
+    let mut batch = [(0u64, Pa::ZERO, false); 64];
     let mut batch_len = 0usize;
     let mut tlb = super::TlbBatch::conditional(do_flush);
 
     let flush_and_release =
-        |batch: &[(u64, u64, bool)], len: &mut usize, tlb: &mut super::TlbBatch| {
+        |batch: &[(u64, Pa, bool)], len: &mut usize, tlb: &mut super::TlbBatch| {
             tlb.flush();
             for &(page_idx, pa, dirty) in &batch[..*len] {
                 // SAFETY: `section` is live while `inner` holds the VAD, keeping `ca`
@@ -1815,7 +1715,7 @@ pub(super) fn unmap_vad_ptes(
         } else if let UserSwPte::Transition { pfn, .. } = UserSwPte::decode(old) {
             Some((
                 (offset + (va - vad.start)) / PAGE_SIZE as u64,
-                pfn * PAGE_SIZE as u64,
+                pfn.pa(),
                 false,
             ))
         } else {
@@ -1869,13 +1769,13 @@ pub(super) fn finish_detached_view(
 pub(super) unsafe fn trim_proto_page(
     ca: Option<&CaRef>,
     page_idx: u64,
-    pa: u64,
+    pa: Pa,
     dirty: bool,
 ) -> bool {
     let Some(ca) = ca else {
         return false;
     };
-    let frame = pa / PAGE_SIZE as u64;
+    let frame = pa.pfn();
     let ss_idx = (page_idx / SUBSECTION_PAGES as u64) as usize;
     let pg_idx = (page_idx % SUBSECTION_PAGES as u64) as usize;
     let mut g = pfn::lock();
@@ -1919,13 +1819,13 @@ pub(super) unsafe fn trim_proto_page(
 /// # Safety
 /// `pa` must no longer be mapped by any live PTE (TLBs shot down) or must hold
 /// a share count exclusively owned by the caller.
-unsafe fn release_proto_page(ca: Option<&CaRef>, page_idx: u64, pa: u64, dirty: bool) {
+unsafe fn release_proto_page(ca: Option<&CaRef>, page_idx: u64, pa: Pa, dirty: bool) {
     let Some(ca) = ca else {
         // SAFETY: physical frames are unmapped and no longer referenced.
         unsafe { free_frames(pa, 1) };
         return;
     };
-    let frame = pa / PAGE_SIZE as u64;
+    let frame = pa.pfn();
     let ss_idx = (page_idx / SUBSECTION_PAGES as u64) as usize;
     let pg_idx = (page_idx % SUBSECTION_PAGES as u64) as usize;
     let (is_shared, kick_writer) = {
@@ -1992,7 +1892,7 @@ pub(crate) unsafe fn cow_released_frame(
     inner: &super::space::AddressSpaceInner,
     vad: Vad,
     page: u64,
-    old_pa: u64,
+    old_pa: Pa,
 ) {
     let VadKind::Mapped { offset, .. } = vad.kind else {
         return;
@@ -2021,7 +1921,7 @@ pub(crate) fn is_shared_frame(
     inner: &super::space::AddressSpaceInner,
     vad: Vad,
     page: u64,
-    pa: u64,
+    pa: Pa,
 ) -> bool {
     let VadKind::Mapped { offset, .. } = vad.kind else {
         return false;
@@ -2041,7 +1941,7 @@ pub(crate) fn is_shared_frame(
     let page_idx = (offset + (page - vad.start)) / PAGE_SIZE as u64;
     let ss_idx = (page_idx / SUBSECTION_PAGES as u64) as usize;
     let pg_idx = (page_idx % SUBSECTION_PAGES as u64) as usize;
-    let frame = pa / PAGE_SIZE as u64;
+    let frame = pa.pfn();
     let g = pfn::lock();
     let ss = ca.as_ref().subsection(&g, ss_idx);
     if ss.is_null() {
@@ -2307,7 +2207,7 @@ pub(crate) fn fault_mapped_page(
             let Some((hw_prot, _)) = mm_to_user_hw(mm_prot) else {
                 return UserFault::AccessViolation;
             };
-            let pa = (offset + (page - vad.start)) & !(PAGE_SIZE as u64 - 1);
+            let pa = Pa::new((offset + (page - vad.start)) & !(PAGE_SIZE as u64 - 1));
             let mut inner = space.lock();
             if !vad_still_expected(&inner, vad, page, expected_raw) {
                 return UserFault::Resolved;
@@ -2460,7 +2360,7 @@ pub(crate) fn fault_mapped_page(
                 Err(st) => return UserFault::InPageError(st),
             };
             drop(ss_hold);
-            let shared_pa = frame * PAGE_SIZE as u64;
+            let shared_pa = frame.pa();
 
             let file_page = file_offset / PAGE_SIZE as u64;
             let (priv_frame, install_pa, eff_prot) =
@@ -3143,7 +3043,7 @@ pub(crate) fn flush_virtual_memory(
                             pte
                         };
                         if arch_pt.present(observed) && arch_pt.dirty(observed) {
-                            let frame = arch_pt.addr(observed) / PAGE_SIZE as u64;
+                            let frame = arch_pt.addr(observed).pfn();
                             let mut g = pfn::lock();
                             pfn::frames(&mut g).db.mark_modified(frame);
                             tlb.note_page(va);
@@ -3404,7 +3304,7 @@ pub(super) fn section_commit_page(
 pub(super) fn section_share_if_committed(
     section: &section::Section,
     page_index: u64,
-) -> Option<u64> {
+) -> Option<Pa> {
     let user_sec = section.user_section()?;
     match user_sec {
         UserSection::Pagefile(pf) => pf.share_page(page_index, false).ok().flatten(),
@@ -3421,7 +3321,7 @@ pub(super) fn section_share_if_committed(
 pub(crate) unsafe fn section_share_frame(
     section_body: *const section::Section,
     page_index: u64,
-) -> Result<u64, NTSTATUS> {
+) -> Result<Pa, NTSTATUS> {
     // SAFETY: per the contract.
     let Some(user_sec) = (unsafe { section::user_section(section_body) }) else {
         return Err(STATUS_INVALID_PARAMETER);
@@ -3430,7 +3330,7 @@ pub(crate) unsafe fn section_share_frame(
         UserSection::Pagefile(pf) => pf
             .share_page(page_index, true)?
             .ok_or(STATUS_INSUFFICIENT_RESOURCES),
-        UserSection::PhysicalMemory => Ok(page_index.saturating_mul(PAGE_SIZE as u64)),
+        UserSection::PhysicalMemory => Ok(Pfn::new(page_index).pa()),
         _ => Err(STATUS_NOT_SUPPORTED),
     }
 }
@@ -3445,7 +3345,7 @@ pub(crate) unsafe fn section_share_frame(
 pub(crate) unsafe fn section_unshare_frame(
     section_body: *const section::Section,
     page_index: u64,
-    pa: u64,
+    pa: Pa,
 ) {
     // SAFETY: per the contract.
     if let Some(UserSection::Pagefile(pf)) = unsafe { section::user_section(section_body) } {
@@ -3487,11 +3387,11 @@ pub(crate) unsafe extern "C" fn MmCreateSection(
         };
         let is_image = (allocation_attributes & SEC_IMAGE) != 0
             || (allocation_attributes & SEC_IMAGE_NO_EXECUTE) == SEC_IMAGE_NO_EXECUTE;
-        // SAFETY: `file_object` is a live kernel `FILE_OBJECT` per contract;
-        // run with `PreviousMode = KernelMode` so filesystem/filter acquire
-        // callbacks calling `ExGetPreviousMode()` observe `KernelMode`.
+        // SAFETY: `file_object` is a live kernel `FILE_OBJECT` per caller contract.
+        let file_ref = unsafe { object::ObRef::<FILE_OBJECT>::new_typed(file_object) };
+        // SAFETY: kernel-mode export; switch `PreviousMode` to `KernelMode` so
+        // filesystem/filter acquire callbacks observe `KernelMode`.
         match unsafe {
-            let file_ref = object::ObRef::<FILE_OBJECT>::new_typed(file_object);
             crate::kcore::thread::with_kernel_previous_mode(|| {
                 create_file_section_from_object(
                     &file_ref,
@@ -3510,14 +3410,12 @@ pub(crate) unsafe extern "C" fn MmCreateSection(
         let mut handle_out = nk_ntabi::ob::Handle::NULL;
         // SAFETY: kernel-mode export with valid pointers per caller contract.
         let rq = unsafe { Requestor::kernel() };
-        // SAFETY: kernel-mode pointers live for the duration of `create_section`.
-        let (h_out, oa_in, max_in) = unsafe {
-            (
-                UserOut::new(&raw mut handle_out, &rq),
-                UserIn::new(object_attributes, &rq),
-                UserIn::new(maximum_size, &rq),
-            )
-        };
+        // SAFETY: `handle_out` is writable stack storage for the duration of `create_section`.
+        let h_out = unsafe { UserOut::new(&raw mut handle_out, &rq) };
+        // SAFETY: `object_attributes` is null or valid kernel storage per caller contract.
+        let oa_in = unsafe { UserIn::new(object_attributes, &rq) };
+        // SAFETY: `maximum_size` is null or valid kernel storage per caller contract.
+        let max_in = unsafe { UserIn::new(maximum_size, &rq) };
         // SAFETY: `MmCreateSection` is a kernel-mode export; switch
         // `PreviousMode` to `KernelMode` around `create_section` so
         // filesystem/filter acquire callbacks and `SeAssignSecurity` observe
@@ -3591,39 +3489,31 @@ pub(crate) unsafe extern "C" fn MmMapViewOfSection(
     {
         return STATUS_INVALID_PARAMETER;
     }
-    // SAFETY: `section_object` and `process` are live kernel objects per contract.
-    let (sec_ty, proc_ty) = unsafe {
-        (
-            object::type_of(section_object.cast()),
-            object::type_of(process.cast()),
-        )
-    };
+    // SAFETY: `section_object` is a live kernel object per caller contract.
+    let sec_ty = unsafe { object::type_of(section_object.cast()) };
+    // SAFETY: `process` is a live kernel object per caller contract.
+    let proc_ty = unsafe { object::type_of(process.cast()) };
     if !core::ptr::eq(sec_ty, &raw const object::SECTION_TYPE)
         || !core::ptr::eq(proc_ty, &raw const object::PROCESS_TYPE)
     {
         return STATUS_OBJECT_TYPE_MISMATCH;
     }
-    // SAFETY: `process` is a live `PROCESS_TYPE` object (`SafeBody`) per contract.
+    // SAFETY: `process` is a live `PROCESS_TYPE` object (`SafeBody`) per caller contract.
     let proc = unsafe { &*process };
     let Some(space) = proc.space() else {
         return STATUS_INVALID_HANDLE;
     };
     let target_pid = proc.pid();
-    // SAFETY: live section & process objects with kernel-mode pointer parameters.
-    let (sec_ref, rq) = unsafe {
-        (
-            object::ObRef::new_typed(section_object),
-            Requestor::kernel(),
-        )
-    };
-    // SAFETY: kernel-mode `MmMapViewOfSection` caller guarantees live pointer parameters.
-    let (base_io, off_io, size_io) = unsafe {
-        (
-            UserInOut::new(base_address.cast::<UserVa>(), &rq),
-            UserInOut::new(section_offset, &rq),
-            UserInOut::new(view_size, &rq),
-        )
-    };
+    // SAFETY: `section_object` is a verified live `SECTION_TYPE` object.
+    let sec_ref = unsafe { object::ObRef::new_typed(section_object) };
+    // SAFETY: kernel-mode `MmMapViewOfSection` caller passes kernel pointers.
+    let rq = unsafe { Requestor::kernel() };
+    // SAFETY: `base_address` is a live writable kernel pointer per caller contract.
+    let base_io = unsafe { UserInOut::new(base_address.cast::<UserVa>(), &rq) };
+    // SAFETY: `section_offset` is null or a live writable kernel pointer per caller contract.
+    let off_io = unsafe { UserInOut::new(section_offset, &rq) };
+    // SAFETY: `view_size` is a live writable kernel pointer per caller contract.
+    let size_io = unsafe { UserInOut::new(view_size, &rq) };
     let st = match map_view_objects(
         &sec_ref,
         space,

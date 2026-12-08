@@ -53,14 +53,13 @@ unsafe fn header(file: *mut FILE_OBJECT) -> *mut FSRTL_COMMON_FCB_HEADER {
 /// # Safety
 /// As [`header`].
 unsafe fn possible(file: *mut FILE_OBJECT) -> bool {
-    // SAFETY: per the contract.
-    unsafe {
-        let h = header(file);
-        let state = (&raw const (*h).IsFastIoPossible).read();
-        !(*file).PrivateCacheMap.is_null()
-            && state != FAST_IO_IS_NOT_POSSIBLE
-            && state != FAST_IO_IS_QUESTIONABLE
-    }
+    // SAFETY: `file` is a live `FILE_OBJECT` with a valid `FsContext` FCB header.
+    let h = unsafe { header(file) };
+    // SAFETY: `h` is the live `FSRTL_COMMON_FCB_HEADER` for `file`.
+    let state = unsafe { (*h).IsFastIoPossible };
+    // SAFETY: `file` is a live `FILE_OBJECT`.
+    let cached = !unsafe { (*file).PrivateCacheMap }.is_null();
+    cached && state != FAST_IO_IS_NOT_POSSIBLE && state != FAST_IO_IS_QUESTIONABLE
 }
 
 /// Write a status block.
@@ -94,13 +93,12 @@ unsafe fn take(
     crate::kcore::mutex::CriticalRegionGuard,
 )> {
     let crit = crate::kcore::mutex::CriticalRegionGuard::enter();
-    // SAFETY: per the contract.
-    let res = unsafe {
-        if exclusive {
-            crate::executive::resource::ResourceGuard::acquire_exclusive(resource, wait)
-        } else {
-            crate::executive::resource::ResourceGuard::acquire_shared(resource, wait)
-        }
+    let res = if exclusive {
+        // SAFETY: `resource` is an initialized `ERESOURCE` and caller is in a critical region.
+        unsafe { crate::executive::resource::ResourceGuard::acquire_exclusive(resource, wait) }
+    } else {
+        // SAFETY: `resource` is an initialized `ERESOURCE` and caller is in a critical region.
+        unsafe { crate::executive::resource::ResourceGuard::acquire_shared(resource, wait) }
     }?;
     Some((res, crit))
 }
@@ -138,44 +136,55 @@ unsafe fn read_path(
     if !IoGetTopLevelIrp().is_null() {
         return 0;
     }
-    // SAFETY: per the contract.
-    unsafe {
-        if length == 0 {
-            report(iosb, STATUS_SUCCESS, 0);
+    // SAFETY: `offset` is a caller-supplied readable `i64` file offset.
+    let start = unsafe { offset.read_unaligned() };
+    match nk_fsrtl::fastio::check_read_request(start, length) {
+        nk_fsrtl::fastio::ReadCheck::Zero => {
+            // SAFETY: `iosb` is a caller-supplied writable `IO_STATUS_BLOCK`.
+            unsafe { report(iosb, STATUS_SUCCESS, 0) };
             return 1;
         }
-        let start = offset.read_unaligned();
-        if start.checked_add(i64::from(length)).is_none() || start < 0 {
-            report(iosb, STATUS_INVALID_PARAMETER, 0);
+        nk_fsrtl::fastio::ReadCheck::Invalid => {
+            // SAFETY: `iosb` is a caller-supplied writable `IO_STATUS_BLOCK`.
+            unsafe { report(iosb, STATUS_INVALID_PARAMETER, 0) };
             return 0;
         }
-        let h = header(file);
-        let resource = (*h).Resource;
-        let Some(held) = take(resource, false, wait) else {
-            return 0;
-        };
-        let done = seh::drop_on_unwind(held, |_| {
-            if !possible(file) {
-                return false;
-            }
-            let size = (&raw const (*h).FileSize).read();
-            if start >= size {
-                report(iosb, STATUS_END_OF_FILE, 0);
-                return true;
-            }
-            let length = (i64::from(length)).min(size - start) as u32;
-            match as_fast_io(|| read(start as u64, length)) {
-                Ok(true) => {
-                    report(iosb, STATUS_SUCCESS, length as usize);
-                    crate::io::file::set_file_flags(file, FO_FILE_FAST_IO_READ);
-                    (*file).CurrentByteOffset = start + i64::from(length);
-                    true
-                }
-                Ok(false) | Err(_) => false,
-            }
-        });
-        u8::from(done)
+        nk_fsrtl::fastio::ReadCheck::Ok => {}
     }
+    // SAFETY: `file` is a live `FILE_OBJECT` with a valid FCB header.
+    let h = unsafe { header(file) };
+    // SAFETY: `h` is the live `FSRTL_COMMON_FCB_HEADER` for `file`.
+    let resource = unsafe { (*h).Resource };
+    // SAFETY: `resource` is the initialized main `ERESOURCE` of `h`.
+    let Some(held) = (unsafe { take(resource, false, wait) }) else {
+        return 0;
+    };
+    let done = seh::drop_on_unwind(held, |_| {
+        // SAFETY: `file` is a live `FILE_OBJECT` with its FCB header resource held.
+        if !unsafe { possible(file) } {
+            return false;
+        }
+        // SAFETY: `h` is the live FCB header for `file`, locked by `held`.
+        let size = unsafe { (*h).FileSize };
+        let Some(length) = nk_fsrtl::fastio::clamp_read(start, length, size) else {
+            // SAFETY: `iosb` is a caller-supplied writable `IO_STATUS_BLOCK`.
+            unsafe { report(iosb, STATUS_END_OF_FILE, 0) };
+            return true;
+        };
+        match as_fast_io(|| read(start as u64, length)) {
+            Ok(true) => {
+                // SAFETY: `iosb` is a caller-supplied writable `IO_STATUS_BLOCK`.
+                unsafe { report(iosb, STATUS_SUCCESS, length as usize) };
+                // SAFETY: `file` is a live `FILE_OBJECT`.
+                unsafe { crate::io::file::set_file_flags(file, FO_FILE_FAST_IO_READ) };
+                // SAFETY: `file` is a live `FILE_OBJECT` whose `CurrentByteOffset` is updated on read.
+                unsafe { (*file).CurrentByteOffset = start + i64::from(length) };
+                true
+            }
+            Ok(false) | Err(_) => false,
+        }
+    });
+    u8::from(done)
 }
 
 /// [`FsRtlCopyRead`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtlcopyread).
@@ -193,12 +202,12 @@ pub(crate) unsafe extern "C" fn FsRtlCopyRead(
     iosb: *mut IO_STATUS_BLOCK,
     _device: *mut nk_ntabi::io::DEVICE_OBJECT,
 ) -> u8 {
-    // SAFETY: per the contract.
-    unsafe {
-        read_path(file, offset, length, wait != 0, iosb, |at, len| {
-            cache::copy::copy_read(file, at, len, wait != 0, buffer.cast())
-        })
-    }
+    let do_read = |at, len| {
+        // SAFETY: `file` is a cached `FILE_OBJECT` and `buffer` is writable for `len` bytes.
+        unsafe { cache::copy::copy_read(file, at, len, wait != 0, buffer.cast()) }
+    };
+    // SAFETY: `file`, `offset`, and `iosb` are live caller-supplied fast-I/O read arguments.
+    unsafe { read_path(file, offset, length, wait != 0, iosb, do_read) }
 }
 
 /// [`FsRtlMdlRead`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtlmdlread):
@@ -255,12 +264,12 @@ pub(crate) unsafe extern "C" fn FsRtlMdlReadDev(
     iosb: *mut IO_STATUS_BLOCK,
     _device: *mut nk_ntabi::io::DEVICE_OBJECT,
 ) -> u8 {
-    // SAFETY: per the contract.
-    unsafe {
-        read_path(file, offset, length, true, iosb, |at, len| {
-            cache::mdl::mdl_read(file, at, len, chain).map(|()| true)
-        })
-    }
+    let do_read = |at, len| {
+        // SAFETY: `file` is a cached `FILE_OBJECT` and `chain` is a writable output MDL pointer.
+        unsafe { cache::mdl::mdl_read(file, at, len, chain) }.map(|()| true)
+    };
+    // SAFETY: `file`, `offset`, and `iosb` are live caller-supplied fast-I/O MDL read arguments.
+    unsafe { read_path(file, offset, length, true, iosb, do_read) }
 }
 
 /// [`FsRtlMdlReadCompleteDev`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtlmdlreadcompletedev):
@@ -297,118 +306,149 @@ unsafe fn write_path(
     if !IoGetTopLevelIrp().is_null() {
         return 0;
     }
-    // SAFETY: per the contract.
-    unsafe {
-        if cache::throttle::CcCanIWrite(file, length, u8::from(wait), 0) == 0
-            || (*file).Flags.load(core::sync::atomic::Ordering::Acquire) & FO_WRITE_THROUGH != 0
-            || length >= WONT_FLUSH_LIMIT
-        {
-            return 0;
-        }
-        if length == 0 {
-            report(iosb, STATUS_SUCCESS, 0);
-            return 1;
-        }
-        let h = header(file);
-        let resource = (*h).Resource;
-        let paging = (*h).PagingIoResource;
-        let requested = offset.read_unaligned();
-        let append = requested == -1;
-        let valid = (&raw const (*h).ValidDataLength).read();
-        let exclusive = append
-            || match requested.checked_add(i64::from(length)) {
-                Some(end) => end > valid,
-                None => return 0,
-            };
-        let Some(held) = take(resource, exclusive, wait) else {
-            return 0;
-        };
-        let done = seh::drop_on_unwind(held, |_| {
-            if !possible(file) {
-                return false;
-            }
-            let size = (&raw const (*h).FileSize).read();
-            let valid = (&raw const (*h).ValidDataLength).read();
-            let alloc_size = (&raw const (*h).AllocationSize).read();
-            let start = if append { size } else { requested };
-            let Some(end) =
-                nk_fsrtl::fastio::write_end(start, length, valid, alloc_size, exclusive)
-            else {
-                return false;
-            };
-            let grows = end > size;
-            let set = |field: *mut i64, value: i64| {
-                let _pg = (!paging.is_null()).then(|| {
-                    crate::executive::resource::ResourceGuard::acquire_exclusive(paging, true)
-                });
-                field.write(value);
-            };
-            struct FileSizeGuard {
-                field: *mut i64,
-                paging: *mut ERESOURCE,
-                restore: core::cell::Cell<Option<i64>>,
-            }
-            impl Drop for FileSizeGuard {
-                fn drop(&mut self) {
-                    if let Some(old_size) = self.restore.take() {
-                        // SAFETY: FCB header and paging resource remain live under `held`.
-                        unsafe {
-                            let _pg = (!self.paging.is_null()).then(|| {
-                                crate::executive::resource::ResourceGuard::acquire_exclusive(
-                                    self.paging,
-                                    true,
-                                )
-                            });
-                            self.field.write(old_size);
-                        }
-                    }
-                }
-            }
-            if grows {
-                set(&raw mut (*h).FileSize, end);
-            }
-            let r = seh::drop_on_unwind(
-                FileSizeGuard {
-                    field: &raw mut (*h).FileSize,
-                    paging,
-                    restore: core::cell::Cell::new(grows.then_some(size)),
-                },
-                |fs_guard| {
-                    let r = as_fast_io(|| {
-                        if start > valid {
-                            let (from, to) = (valid, start);
-                            if !cache::size::zero_data(file, from as u64, to as u64, wait)? {
-                                return Ok(false);
-                            }
-                        }
-                        write(start as u64, length)
-                    });
-                    if matches!(r, Ok(true)) {
-                        fs_guard.restore.set(None);
-                    }
-                    r
-                },
-            );
-            if !matches!(r, Ok(true)) {
-                return false;
-            }
-            if end > valid {
-                set(&raw mut (*h).ValidDataLength, end);
-            }
-            crate::io::file::set_file_flags(file, FO_FILE_MODIFIED);
-            if grows {
-                if let Some(scm) = cache::scm_of(file).as_ref() {
-                    let mut m = cache::MASTER.lock();
-                    scm.file_size.set_release(&mut m, end);
-                }
-                crate::io::file::set_file_flags(file, FO_FILE_SIZE_CHANGED);
-            }
-            (*file).CurrentByteOffset = end;
-            report(iosb, STATUS_SUCCESS, length as usize);
-            true
-        });
-        u8::from(done)
+    // SAFETY: `file` is a live `FILE_OBJECT`.
+    let can_write = unsafe { cache::throttle::CcCanIWrite(file, length, u8::from(wait), 0) };
+    // SAFETY: `file` is a live `FILE_OBJECT` whose `Flags` is an atomic field.
+    let file_flags = unsafe { &(*file).Flags }.load(core::sync::atomic::Ordering::Acquire);
+    if can_write == 0 || file_flags & FO_WRITE_THROUGH != 0 || length >= WONT_FLUSH_LIMIT {
+        return 0;
     }
+    if length == 0 {
+        // SAFETY: `iosb` is a caller-supplied writable `IO_STATUS_BLOCK`.
+        unsafe { report(iosb, STATUS_SUCCESS, 0) };
+        return 1;
+    }
+    // SAFETY: `file` is a live `FILE_OBJECT` with a valid FCB header.
+    let h = unsafe { header(file) };
+    // SAFETY: `h` is the live `FSRTL_COMMON_FCB_HEADER` for `file`.
+    let resource = unsafe { (*h).Resource };
+    // SAFETY: `h` is the live `FSRTL_COMMON_FCB_HEADER` for `file`.
+    let paging = unsafe { (*h).PagingIoResource };
+    // SAFETY: `offset` is a caller-supplied readable `i64` file offset.
+    let requested = unsafe { offset.read_unaligned() };
+    let append = requested == -1;
+    // SAFETY: `h` is the live `FSRTL_COMMON_FCB_HEADER` for `file`.
+    let valid = unsafe { (*h).ValidDataLength };
+    let Some(exclusive) = nk_fsrtl::fastio::write_needs_exclusive(requested, length, valid) else {
+        return 0;
+    };
+    // SAFETY: `resource` is the initialized main `ERESOURCE` of `h`.
+    let Some(held) = (unsafe { take(resource, exclusive, wait) }) else {
+        return 0;
+    };
+    let h_base = h.cast::<u8>();
+    let file_size_ptr = h_base
+        .wrapping_add(core::mem::offset_of!(FSRTL_COMMON_FCB_HEADER, FileSize))
+        .cast::<i64>();
+    let vdl_ptr = h_base
+        .wrapping_add(core::mem::offset_of!(
+            FSRTL_COMMON_FCB_HEADER,
+            ValidDataLength
+        ))
+        .cast::<i64>();
+    let done = seh::drop_on_unwind(held, |_| {
+        // SAFETY: `file` is a live `FILE_OBJECT` with its FCB header resource held.
+        if !unsafe { possible(file) } {
+            return false;
+        }
+        // SAFETY: `h` is the live FCB header for `file`, locked by `held`.
+        let size = unsafe { (*h).FileSize };
+        // SAFETY: `h` is the live FCB header for `file`, locked by `held`.
+        let valid = unsafe { (*h).ValidDataLength };
+        // SAFETY: `h` is the live FCB header for `file`, locked by `held`.
+        let alloc_size = unsafe { (*h).AllocationSize };
+        let start = if append { size } else { requested };
+        let Some(end) = nk_fsrtl::fastio::write_end(start, length, valid, alloc_size, exclusive)
+        else {
+            return false;
+        };
+        let grows = end > size;
+        let set = |field: *mut i64, value: i64| {
+            let _pg = (!paging.is_null()).then(|| {
+                // SAFETY: `paging` is the live `PagingIoResource` of `h`.
+                unsafe {
+                    crate::executive::resource::ResourceGuard::acquire_exclusive(paging, true)
+                }
+            });
+            // SAFETY: `field` points to a size field inside `h`, protected by `held` and `_pg`.
+            unsafe { field.write(value) };
+        };
+        struct FileSizeGuard {
+            field: *mut i64,
+            paging: *mut ERESOURCE,
+            restore: core::cell::Cell<Option<i64>>,
+        }
+        impl Drop for FileSizeGuard {
+            fn drop(&mut self) {
+                if let Some(old_size) = self.restore.take() {
+                    let _pg = (!self.paging.is_null()).then(|| {
+                        // SAFETY: `self.paging` is the live `PagingIoResource` under `held`.
+                        unsafe {
+                            crate::executive::resource::ResourceGuard::acquire_exclusive(
+                                self.paging,
+                                true,
+                            )
+                        }
+                    });
+                    // SAFETY: `self.field` points to `FileSize` in the live FCB header under `held`.
+                    unsafe { self.field.write(old_size) };
+                }
+            }
+        }
+        if grows {
+            set(file_size_ptr, end);
+        }
+        let r = seh::drop_on_unwind(
+            FileSizeGuard {
+                field: file_size_ptr,
+                paging,
+                restore: core::cell::Cell::new(grows.then_some(size)),
+            },
+            |fs_guard| {
+                let r = as_fast_io(|| {
+                    if start > valid {
+                        let (from, to) = (valid, start);
+                        // SAFETY: `file` is a cached `FILE_OBJECT` locked by `held`.
+                        let zeroed =
+                            unsafe { cache::size::zero_data(file, from as u64, to as u64, wait) }?;
+                        if !zeroed {
+                            return Ok(false);
+                        }
+                    }
+                    write(start as u64, length)
+                });
+                if matches!(r, Ok(true)) {
+                    fs_guard.restore.set(None);
+                }
+                r
+            },
+        );
+        if !matches!(r, Ok(true)) {
+            return false;
+        }
+        if end > valid {
+            set(vdl_ptr, end);
+        }
+        // SAFETY: `file` is a live `FILE_OBJECT`.
+        unsafe { crate::io::file::set_file_flags(file, FO_FILE_MODIFIED) };
+        if grows {
+            // SAFETY: `file` is a live `FILE_OBJECT`.
+            let scm_ptr = unsafe { cache::scm_of(file) };
+            // SAFETY: `scm_ptr` is null or points to the live `SharedCacheMap` of `file`.
+            if let Some(scm) = unsafe { scm_ptr.as_ref() } {
+                let mut m = cache::MASTER.lock();
+                scm.file_size.set_release(&mut m, end);
+            }
+            // SAFETY: `file` is a live `FILE_OBJECT`.
+            unsafe { crate::io::file::set_file_flags(file, FO_FILE_SIZE_CHANGED) };
+        }
+        // SAFETY: `file` is a live `FILE_OBJECT` whose `CurrentByteOffset` is updated on write.
+        unsafe { (*file).CurrentByteOffset = end };
+        // SAFETY: `iosb` is a caller-supplied writable `IO_STATUS_BLOCK`.
+        unsafe { report(iosb, STATUS_SUCCESS, length as usize) };
+        true
+    });
+    u8::from(done)
 }
 
 /// [`FsRtlCopyWrite`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtlcopywrite).
@@ -426,12 +466,12 @@ pub(crate) unsafe extern "C" fn FsRtlCopyWrite(
     iosb: *mut IO_STATUS_BLOCK,
     _device: *mut nk_ntabi::io::DEVICE_OBJECT,
 ) -> u8 {
-    // SAFETY: per the contract.
-    unsafe {
-        write_path(file, offset, length, wait != 0, iosb, |at, len| {
-            cache::copy::copy_write(file, at, len, wait != 0, buffer.cast_const().cast())
-        })
-    }
+    let do_write = |at, len| {
+        // SAFETY: `file` is a cached `FILE_OBJECT` and `buffer` is readable for `len` bytes.
+        unsafe { cache::copy::copy_write(file, at, len, wait != 0, buffer.cast_const().cast()) }
+    };
+    // SAFETY: `file`, `offset`, and `iosb` are live caller-supplied fast-I/O write arguments.
+    unsafe { write_path(file, offset, length, wait != 0, iosb, do_write) }
 }
 
 /// [`FsRtlPrepareMdlWriteDev`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtlpreparemdlwritedev).
@@ -448,12 +488,12 @@ pub(crate) unsafe extern "C" fn FsRtlPrepareMdlWriteDev(
     iosb: *mut IO_STATUS_BLOCK,
     _device: *mut nk_ntabi::io::DEVICE_OBJECT,
 ) -> u8 {
-    // SAFETY: per the contract.
-    unsafe {
-        write_path(file, offset, length, true, iosb, |at, len| {
-            cache::mdl::prepare_mdl_write(file, at, len, chain).map(|()| true)
-        })
-    }
+    let do_write = |at, len| {
+        // SAFETY: `file` is a cached `FILE_OBJECT` and `chain` is a writable output MDL pointer.
+        unsafe { cache::mdl::prepare_mdl_write(file, at, len, chain) }.map(|()| true)
+    };
+    // SAFETY: `file`, `offset`, and `iosb` are live caller-supplied fast-I/O write arguments.
+    unsafe { write_path(file, offset, length, true, iosb, do_write) }
 }
 
 /// What `FsRtlMdlWriteCompleteDev` is entered as: the MDL write is
@@ -469,11 +509,12 @@ unsafe extern "C" fn nk_fsrtl_mdl_write_complete_dev(
     chain: *mut MDL,
     context: *mut crate::arch::seh::Context,
 ) -> u8 {
-    // SAFETY: per the contract.
-    unsafe {
-        let r = cache::mdl::mdl_write_complete2(file, offset.read_unaligned() as u64, chain);
-        cache::or_raise(context, r);
-    }
+    // SAFETY: `offset` is a caller-supplied readable `i64` file offset.
+    let byte_offset = unsafe { offset.read_unaligned() } as u64;
+    // SAFETY: `chain` came from a prepared MDL write of `file` at `byte_offset`.
+    let r = unsafe { cache::mdl::mdl_write_complete2(file, byte_offset, chain) };
+    // SAFETY: `context` was captured by `nk_with_caller_context` for SEH raising.
+    unsafe { cache::or_raise(context, r) };
     1
 }
 

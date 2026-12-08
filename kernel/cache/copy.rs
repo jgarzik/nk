@@ -14,12 +14,12 @@
 
 use super::flush::{flush_scm, set_dirty_in_mask};
 use super::vacb::{self, MappedView};
-use super::{MASTER, STATUS_INVALID_USER_BUFFER, Scm, cache_manager_bugcheck, cached, io_status};
+use super::{MASTER, Scm, cache_manager_bugcheck, cached, io_status};
 use super::{or_raise, pcm_of};
 use crate::arch::seh::{Context, fourth_argument, stack_argument};
 use crate::kcore::seh::{self, Guard};
 use crate::memory::cache::{self, Resident};
-use crate::memory::{PAGE_SIZE, user};
+use crate::memory::user;
 use nk_ntabi::cc::FO_WRITE_THROUGH;
 use nk_ntabi::fsrtl::FSRTL_COMMON_FCB_HEADER;
 use nk_ntabi::io::{FILE_OBJECT, IO_STATUS_BLOCK};
@@ -63,15 +63,15 @@ unsafe extern "C" fn nk_cc_copy_read_ex(
     length: u32,
     context: *mut Context,
 ) -> u8 {
-    // SAFETY: `context` and `offset` are valid per `nk_with_caller_context` / `CcCopyReadEx`.
-    let (wait, buffer, iosb, off) = unsafe {
-        (
-            fourth_argument(&*context) as u8 != 0,
-            stack_argument(&*context, 4) as *mut u8,
-            stack_argument(&*context, 5) as *mut IO_STATUS_BLOCK,
-            offset.read_unaligned() as u64,
-        )
-    };
+    // SAFETY: `context` is the live caller frame from `nk_with_caller_context`.
+    let ctx = unsafe { &*context };
+    let wait = fourth_argument(ctx) as u8 != 0;
+    // SAFETY: `CcCopyReadEx` passes `Buffer` as the 5th argument on the caller stack.
+    let buffer = unsafe { stack_argument(ctx, 4) as *mut u8 };
+    // SAFETY: `CcCopyReadEx` passes `IoStatus` as the 6th argument on the caller stack.
+    let iosb = unsafe { stack_argument(ctx, 5) as *mut IO_STATUS_BLOCK };
+    // SAFETY: `offset` is a readable `LARGE_INTEGER` pointer from `CcCopyReadEx`.
+    let off = unsafe { offset.read_unaligned() as u64 };
     // SAFETY: per `CcCopyReadEx` caller contract.
     let r = unsafe { copy_read(file, off, length, wait, buffer) };
     // SAFETY: `context` is the caller's live frame from `nk_with_caller_context`.
@@ -269,14 +269,13 @@ pub(crate) unsafe fn copy_read(
 /// # Safety
 /// `file` is a live file object of a file system.
 unsafe fn valid_data_length(file: *mut FILE_OBJECT) -> u64 {
-    // SAFETY: per the contract.
-    unsafe {
-        let header = (*file).FsContext.cast::<FSRTL_COMMON_FCB_HEADER>();
-        if header.is_null() {
-            0
-        } else {
-            (&raw const (*header).ValidDataLength).read() as u64
-        }
+    // SAFETY: `file` is a live `FILE_OBJECT` from the caller.
+    let header = unsafe { (*file).FsContext.cast::<FSRTL_COMMON_FCB_HEADER>() };
+    if header.is_null() {
+        0
+    } else {
+        // SAFETY: `header` is a live non-null `FSRTL_COMMON_FCB_HEADER` attached to `file`.
+        unsafe { (*header).ValidDataLength as u64 }
     }
 }
 
@@ -291,38 +290,33 @@ pub(crate) unsafe fn copy_write(
     wait: bool,
     buffer: *const u8,
 ) -> Result<bool, NTSTATUS> {
-    // SAFETY: per the contract.
-    let (scm, flags, vdl) = unsafe {
-        (
-            cached(file, "CcCopyWriteEx"),
-            (*file).Flags.load(core::sync::atomic::Ordering::Acquire),
-            valid_data_length(file),
-        )
-    };
+    // SAFETY: `file` is a live cached `FILE_OBJECT` from the caller.
+    let scm = unsafe { cached(file, "CcCopyWriteEx") };
+    // SAFETY: `file` is a live `FILE_OBJECT` from the caller.
+    let flags = unsafe { (*file).Flags.load(core::sync::atomic::Ordering::Acquire) };
+    // SAFETY: `file` is a live `FILE_OBJECT` from the caller.
+    let vdl = unsafe { valid_data_length(file) };
     if !wait && flags & FO_WRITE_THROUGH != 0 {
         return Ok(false);
     }
-    let page = PAGE_SIZE as u64;
+    let vdl_off = nk_cache::FileOffset::new(vdl);
     // Preflight no-wait writes across the entire requested range before
     // modifying any cache byte so a cold partial page below valid data
     // length (or a busy VACB) returns `FALSE` without leaving earlier
     // pages modified.
     if !wait {
         let ready = each_view(scm, offset, u64::from(length), false, |v, at, part| {
-            let mut p = at;
-            while p < at + part {
-                let page_start = p & !(page - 1);
-                let stop = (page_start + page).min(at + part);
-                let whole = p == page_start && stop == page_start + page;
-                if !whole && page_start < vdl {
-                    let va = v.va() + (p - at) as usize;
-                    if !cache::make_resident(va, (stop - p) as usize, Resident::NoIo)
+            let slice_range = nk_cache::FileRange::from_len(nk_cache::FileOffset::new(at), part)
+                .expect("validated view slice");
+            for chunk in slice_range.page_chunks() {
+                if !chunk.whole_page && chunk.page_start < vdl_off {
+                    let va = v.va() + (chunk.range.start().raw() - at) as usize;
+                    if !cache::make_resident(va, chunk.range.len() as usize, Resident::NoIo)
                         .map_err(io_status)?
                     {
                         return Ok(false);
                     }
                 }
-                p = stop;
             }
             Ok(true)
         })?;
@@ -336,23 +330,28 @@ pub(crate) unsafe fn copy_write(
         Some(CopyBuf::validate(buffer.addr(), length as usize).ok_or(STATUS_INVALID_USER_BUFFER)?)
     };
     let done = each_view(scm, offset, u64::from(length), wait, |v, at, part| {
-        let mut p = at;
-        while p < at + part {
-            let page_start = p & !(page - 1);
-            let stop = (page_start + page).min(at + part);
+        let slice_range = nk_cache::FileRange::from_len(nk_cache::FileOffset::new(at), part)
+            .expect("validated view slice");
+        for chunk in slice_range.page_chunks() {
+            let p = chunk.range.start().raw();
+            let len_u64 = chunk.range.len();
             let va = v.va() + (p - at) as usize;
             let chunk_off = (p - offset) as usize;
             let src = buffer.wrapping_add(chunk_off);
-            let whole = p == page_start && stop == page_start + page;
-            if whole || page_start >= vdl {
+            if chunk.whole_page || chunk.page_start >= vdl_off {
                 // Record dirty before mutating the page so a source-buffer
                 // fault mid-copy never leaves modified bytes untracked, and
                 // a bitmap allocation failure aborts before changing bytes.
-                set_dirty_in_mask(scm, p, stop - p)?;
+                set_dirty_in_mask(scm, p, len_u64)?;
                 // SAFETY: the view's page; the caller's bytes, whose
                 // faults are an error.
                 unsafe {
-                    cache::copy_to_cached_page(va, src, (p - page_start) as u32, (stop - p) as u32)
+                    cache::copy_to_cached_page(
+                        va,
+                        src,
+                        (p - chunk.page_start.raw()) as u32,
+                        len_u64 as u32,
+                    )
                 }
                 .map_err(|status| {
                     if status == STATUS_ACCESS_VIOLATION {
@@ -367,11 +366,11 @@ pub(crate) unsafe fn copy_write(
                 } else {
                     Resident::NoIo
                 };
-                if !cache::make_resident(va, (stop - p) as usize, mode).map_err(io_status)? {
+                if !cache::make_resident(va, len_u64 as usize, mode).map_err(io_status)? {
                     return Ok(false);
                 }
-                set_dirty_in_mask(scm, p, stop - p)?;
-                let len = (stop - p) as usize;
+                set_dirty_in_mask(scm, p, len_u64)?;
+                let len = len_u64 as usize;
                 match copy_buf {
                     Some(CopyBuf::User(full)) => {
                         let range = full
@@ -388,7 +387,6 @@ pub(crate) unsafe fn copy_write(
                     None => {}
                 }
             }
-            p = stop;
         }
         Ok(true)
     })?;
@@ -413,13 +411,17 @@ unsafe extern "C" fn nk_cc_copy_write_ex(
     length: u32,
     context: *mut Context,
 ) -> u8 {
-    // SAFETY: per the contract.
-    unsafe {
-        let wait = fourth_argument(&*context) as u8 != 0;
-        let buffer = stack_argument(&*context, 4) as *const u8;
-        let r = copy_write(file, offset.read_unaligned() as u64, length, wait, buffer);
-        u8::from(or_raise(context, r))
-    }
+    // SAFETY: `context` is the live caller frame from `nk_with_caller_context`.
+    let ctx = unsafe { &*context };
+    let wait = fourth_argument(ctx) as u8 != 0;
+    // SAFETY: `CcCopyWriteEx` passes `Buffer` as the 5th argument on the caller stack.
+    let buffer = unsafe { stack_argument(ctx, 4) as *const u8 };
+    // SAFETY: `offset` is a readable `LARGE_INTEGER` pointer from `CcCopyWriteEx`.
+    let off = unsafe { offset.read_unaligned() as u64 };
+    // SAFETY: `file` and `buffer` are live `CcCopyWriteEx` caller arguments.
+    let r = unsafe { copy_write(file, off, length, wait, buffer) };
+    // SAFETY: `context` is the live caller frame from `nk_with_caller_context`.
+    u8::from(unsafe { or_raise(context, r) })
 }
 
 /// [`CcFastCopyRead`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ccfastcopyread):
@@ -435,14 +437,20 @@ unsafe extern "C" fn nk_cc_fast_copy_read(
     length: u32,
     context: *mut Context,
 ) {
-    // SAFETY: per caller contract.
-    unsafe {
-        let _page_count = fourth_argument(&*context) as u32;
-        let buffer = stack_argument(&*context, 4) as *mut u8;
-        let iosb = stack_argument(&*context, 5) as *mut IO_STATUS_BLOCK;
-        let r = copy_read(file, u64::from(file_offset), length, true, buffer);
-        let done = or_raise(context, r);
-        if done && !iosb.is_null() {
+    // SAFETY: `context` is the live caller frame from `nk_with_caller_context`.
+    let ctx = unsafe { &*context };
+    let _page_count = fourth_argument(ctx) as u32;
+    // SAFETY: `CcFastCopyRead` passes `Buffer` as the 5th argument on the caller stack.
+    let buffer = unsafe { stack_argument(ctx, 4) as *mut u8 };
+    // SAFETY: `CcFastCopyRead` passes `IoStatus` as the 6th argument on the caller stack.
+    let iosb = unsafe { stack_argument(ctx, 5) as *mut IO_STATUS_BLOCK };
+    // SAFETY: `file` and `buffer` are live `CcFastCopyRead` caller arguments.
+    let r = unsafe { copy_read(file, u64::from(file_offset), length, true, buffer) };
+    // SAFETY: `context` is the live caller frame from `nk_with_caller_context`.
+    let done = unsafe { or_raise(context, r) };
+    if done && !iosb.is_null() {
+        // SAFETY: `iosb` is a writable `IO_STATUS_BLOCK` pointer from `CcFastCopyRead`.
+        unsafe {
             iosb.write_unaligned(IO_STATUS_BLOCK {
                 Status: STATUS_SUCCESS,
                 Information: length as usize,
@@ -464,10 +472,11 @@ unsafe extern "C" fn nk_cc_fast_copy_write(
     length: u32,
     context: *mut Context,
 ) {
-    // SAFETY: per caller contract.
-    unsafe {
-        let buffer = fourth_argument(&*context) as *const u8;
-        let r = copy_write(file, u64::from(file_offset), length, true, buffer);
-        let _ = or_raise(context, r);
-    }
+    // SAFETY: `context` is the live caller frame from `nk_with_caller_context`.
+    let ctx = unsafe { &*context };
+    let buffer = fourth_argument(ctx) as *const u8;
+    // SAFETY: `file` and `buffer` are live `CcFastCopyWrite` caller arguments.
+    let r = unsafe { copy_write(file, u64::from(file_offset), length, true, buffer) };
+    // SAFETY: `context` is the live caller frame from `nk_with_caller_context`.
+    let _ = unsafe { or_raise(context, r) };
 }

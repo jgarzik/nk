@@ -75,7 +75,7 @@ fn mmap_view(info: &BootInfo) -> Option<crate::foreign::ForeignSlice<'_, u8>> {
     // SAFETY: the loader left the UEFI memory map in direct-mapped reserved memory.
     unsafe {
         crate::foreign::ForeignSlice::from_raw(
-            memory::phys_to_virt(info.mmap_phys),
+            memory::phys_to_virt(memory::Pa::new(info.mmap_phys)),
             info.mmap_len as usize,
         )
     }
@@ -93,7 +93,7 @@ pub(crate) unsafe fn firmware_memory_ptr(at: u64, length: usize) -> Option<*mut 
     let info = boot_info()?;
     let map = mmap_view(info)?;
     nk_bootinfo::described_source(&map, info.mmap_desc_size as usize, at, length as u64)
-        .then(|| memory::phys_to_virt(at))
+        .then(|| memory::phys_to_virt(memory::Pa::new(at)))
 }
 
 /// The physical address of the firmware's root ACPI table.
@@ -139,8 +139,13 @@ pub(crate) fn acpi_table(
 fn copy_table(span: nk_acpi::TableRef) -> Option<alloc::vec::Vec<u8>> {
     // SAFETY: `DirectMap` already verified `[span.addr, span.addr + span.len)`
     // lies within a mapped firmware region.
-    unsafe { crate::foreign::ForeignSlice::from_raw(memory::phys_to_virt(span.addr), span.len) }?
-        .try_to_vec()
+    unsafe {
+        crate::foreign::ForeignSlice::from_raw(
+            memory::phys_to_virt(memory::Pa::new(span.addr)),
+            span.len,
+        )
+    }?
+    .try_to_vec()
 }
 
 /// Machine-wide reserved physical `(start, length)` ranges collected from UEFI
@@ -211,7 +216,10 @@ impl PhysMem for DirectMap<'_> {
         }
         // SAFETY: the range lies within a mapped firmware region in the direct map.
         let Some(view) = (unsafe {
-            crate::foreign::ForeignSlice::from_raw(memory::phys_to_virt(addr), dst.len())
+            crate::foreign::ForeignSlice::from_raw(
+                memory::phys_to_virt(memory::Pa::new(addr)),
+                dst.len(),
+            )
         }) else {
             return false;
         };

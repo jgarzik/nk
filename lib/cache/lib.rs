@@ -25,9 +25,12 @@ pub mod bcblist;
 pub mod drain;
 pub mod mbcb;
 pub mod pages;
+pub mod range;
 pub mod readahead;
 pub mod uninit;
 pub mod vacbidx;
+
+pub use range::{FileOffset, FileRange};
 
 /// Bytes in a page.
 pub const PAGE_SIZE: u64 = 4096;

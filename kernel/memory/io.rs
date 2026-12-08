@@ -10,7 +10,7 @@
 
 #![allow(non_snake_case)]
 
-use super::{PAGE_SIZE, map, phys_to_virt};
+use super::{PAGE_SIZE, Pa, PageCount, map, phys_to_virt};
 use crate::arch;
 use crate::kcore::{Rank, SpinLock};
 use alloc::vec::Vec;
@@ -23,8 +23,8 @@ const MAX_IO_RANGES: usize = 256;
 #[derive(Clone, Copy)]
 struct IoRangeEntry {
     va: u64,
-    pa_start: u64,
-    pa_end: u64,
+    pa_start: Pa,
+    pa_end: Pa,
     /// Non-`Cached` direct-map override held for a RAM mapping (`None` for
     /// non-RAM MMIO or write-back RAM mappings).
     ram_override: Option<Cache>,
@@ -33,8 +33,8 @@ struct IoRangeEntry {
 impl IoRangeEntry {
     const EMPTY: Self = Self {
         va: 0,
-        pa_start: 0,
-        pa_end: 0,
+        pa_start: Pa::ZERO,
+        pa_end: Pa::ZERO,
         ram_override: None,
     };
 }
@@ -97,7 +97,7 @@ impl IoRangeTable {
         (removed, freed)
     }
 
-    fn contains_range(&self, start: u64, end: u64) -> bool {
+    fn contains_range(&self, start: Pa, end: Pa) -> bool {
         self.entries[..self.len]
             .iter()
             .chain(self.overflow.iter())
@@ -109,7 +109,7 @@ static IO_RANGES: SpinLock<IoRangeTable> = SpinLock::new(Rank::IoRanges, IoRange
 
 /// Record a permanent device MMIO mapping (`map_device_for_good`) so
 /// `MmIsIoSpaceActive` recognizes it.
-pub(super) fn record_permanent_io(pa_start: u64, pa_end: u64) {
+pub(super) fn record_permanent_io(pa_start: Pa, pa_end: Pa) {
     let _ = IO_RANGES.lock().insert(IoRangeEntry {
         va: 0,
         pa_start,
@@ -120,11 +120,11 @@ pub(super) fn record_permanent_io(pa_start: u64, pa_end: u64) {
 
 /// True if physical range `[start, end)` overlaps an active system I/O space
 /// mapping (`MmMapIoSpace*`, `map_device_for_good`, or the boot framebuffer).
-pub(crate) fn is_io_space_active(start: u64, end: u64) -> bool {
+pub(crate) fn is_io_space_active(start: Pa, end: Pa) -> bool {
     if start >= end {
         return false;
     }
-    if crate::executive::bootgfx::overlaps_framebuffer(start, end - start) {
+    if crate::executive::bootgfx::overlaps_framebuffer(start.raw(), end.raw() - start.raw()) {
         return true;
     }
     IO_RANGES.lock().contains_range(start, end)
@@ -148,12 +148,14 @@ fn span(address: u64, bytes: usize) -> Option<(u64, usize)> {
 /// `IO_RANGES`), TLB-shot-down across all CPUs, and cache-flushed so no
 /// conflicting write-back alias exists. Conflicting concurrent `Uncached` vs
 /// `WriteCombine` overrides on the same RAM frame are refused (`None`).
-pub(crate) fn map_physical(pa: u64, bytes: usize, protection: Protection) -> Option<*mut u8> {
+pub(crate) fn map_physical(pa: Pa, bytes: usize, protection: Protection) -> Option<*mut u8> {
     if !protection.access {
         return None;
     }
-    let (first, pages) = span(pa, bytes)?;
-    let byte_len = (pages * PAGE_SIZE) as u64;
+    let (first_raw, pages) = span(pa.raw(), bytes)?;
+    let first = Pa::new(first_raw);
+    let page_count = PageCount::from_usize(pages);
+    let byte_len = page_count.bytes();
     let ram = super::is_ram(first, byte_len);
     let cache = match (ram, protection.cache) {
         (true, c) => c,
@@ -169,7 +171,7 @@ pub(crate) fn map_physical(pa: u64, bytes: usize, protection: Protection) -> Opt
     let mut mapping = map::KernelMapping::reserve(pages)?;
     let va = mapping.va();
     let ram_override = (ram && cache != Cache::Cached).then_some(cache);
-    let first_pfn = first / PAGE_SIZE as u64;
+    let first_pfn = first.pfn();
     let direct_va = if ram_override.is_some() {
         phys_to_virt(first) as u64
     } else {
@@ -182,7 +184,7 @@ pub(crate) fn map_physical(pa: u64, bytes: usize, protection: Protection) -> Opt
             let mut rolled_back = false;
             match table.cache_overrides.try_acquire(
                 first_pfn,
-                pages,
+                page_count,
                 override_cache,
                 |pfn| map::set_direct_cache_pfn(pfn, override_cache).map(|_| ()),
                 |pfn| {
@@ -221,7 +223,7 @@ pub(crate) fn map_physical(pa: u64, bytes: usize, protection: Protection) -> Opt
         } else {
             if ram_override.is_some() {
                 let mut any_restored = false;
-                table.cache_overrides.release(first_pfn, pages, |pfn| {
+                table.cache_overrides.release(first_pfn, page_count, |pfn| {
                     map::set_direct_cache_pfn(pfn, Cache::Cached).ok();
                     any_restored = true;
                 });
@@ -238,7 +240,7 @@ pub(crate) fn map_physical(pa: u64, bytes: usize, protection: Protection) -> Opt
         return None;
     }
     let base = mapping.into_raw();
-    Some((base + (pa - first)) as *mut u8)
+    Some((base + (pa.raw() - first.raw())) as *mut u8)
 }
 
 /// Undo [`map_physical`] for the `bytes` bytes mapped at `va`. Pages a
@@ -263,8 +265,9 @@ pub(crate) unsafe fn unmap_physical(va: *mut u8, bytes: usize) {
         let freed_overrides = if let Some(entry) = removed
             && entry.ram_override.is_some()
         {
-            let first_pfn = entry.pa_start / PAGE_SIZE as u64;
-            let entry_pages = ((entry.pa_end - entry.pa_start) / PAGE_SIZE as u64) as usize;
+            let first_pfn = entry.pa_start.pfn();
+            let entry_pages =
+                PageCount::from_bytes_floor(entry.pa_end.raw() - entry.pa_start.raw());
             let mut any_restored = false;
             table
                 .cache_overrides
@@ -273,7 +276,7 @@ pub(crate) unsafe fn unmap_physical(va: *mut u8, bytes: usize) {
                     any_restored = true;
                 });
             if any_restored {
-                arch::flush_tlb_range(phys_to_virt(entry.pa_start) as u64, entry_pages);
+                arch::flush_tlb_range(phys_to_virt(entry.pa_start) as u64, entry_pages.as_usize());
             }
             table.cache_overrides.take_empty()
         } else {
@@ -452,9 +455,9 @@ impl IoMapping {
     /// # Safety
     /// `[pa, pa + bytes)` must describe a valid hardware device register or
     /// framebuffer range whose volatile accesses do not violate memory safety.
-    pub(crate) unsafe fn map_device(pa: u64, bytes: usize, protection: Protection) -> Option<Self> {
-        let (first, pages) = span(pa, bytes)?;
-        if super::is_ram(first, (pages * PAGE_SIZE) as u64) {
+    pub(crate) unsafe fn map_device(pa: Pa, bytes: usize, protection: Protection) -> Option<Self> {
+        let (first, pages) = span(pa.raw(), bytes)?;
+        if super::is_ram(Pa::new(first), (pages * PAGE_SIZE) as u64) {
             return None;
         }
         let va = map_physical(pa, bytes, protection)?;
@@ -499,7 +502,7 @@ pub(crate) extern "C" fn MmMapIoSpaceEx(
     protect: u32,
 ) -> *mut c_void {
     protect::protection(protect)
-        .and_then(|p| map_physical(physical_address as u64, number_of_bytes, p))
+        .and_then(|p| map_physical(Pa::new(physical_address as u64), number_of_bytes, p))
         .map_or(core::ptr::null_mut(), |va| va.cast())
 }
 
@@ -554,7 +557,7 @@ pub(crate) unsafe extern "C" fn MmUnmapIoSpace(base_address: *mut c_void, number
 /// the physical address `base_address` is mapped to; zero if it is not
 /// mapped. Callable at any IRQL: it takes no lock.
 pub(crate) extern "C" fn MmGetPhysicalAddress(base_address: *mut c_void) -> i64 {
-    map::physical(base_address as u64).unwrap_or(0) as i64
+    map::physical(base_address as u64).map_or(0, Pa::raw) as i64
 }
 
 /// [`MmGetVirtualForPhysical`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-mmgetvirtualforphysical):
@@ -565,7 +568,7 @@ pub(crate) extern "C" fn MmGetPhysicalAddress(base_address: *mut c_void) -> i64 
 /// memory was handed out at. An address that is not RAM has no such
 /// mapping: asking for one stops the system.
 pub(crate) extern "C" fn MmGetVirtualForPhysical(physical_address: i64) -> *mut c_void {
-    let pa = physical_address as u64;
+    let pa = Pa::new(physical_address as u64);
     if !super::is_ram(pa, 1) {
         crate::debug::bugcheck(format_args!(
             "MmGetVirtualForPhysical: {pa:#x} is not memory"

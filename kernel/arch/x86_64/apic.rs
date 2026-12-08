@@ -141,7 +141,7 @@ pub(crate) fn init() -> Result<(), &'static str> {
     outb(0xA1, 0xFF);
     crate::hal::interrupt::init_line_controller();
 
-    let lapic_va = memory::phys_to_virt(platform.controllers.local_apic);
+    let lapic_va = memory::phys_to_virt(memory::Pa::new(platform.controllers.local_apic));
     let leaf1 = core::arch::x86_64::__cpuid_count(1, 0);
     let has_x2apic = leaf1.ecx & (1 << 21) != 0;
     let hypervisor = leaf1.ecx & (1 << 31) != 0;

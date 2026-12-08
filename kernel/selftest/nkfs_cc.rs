@@ -1405,7 +1405,7 @@ fn copy_write_nowait_mixed_test(
             let raised = except::raises(
                 copy_write_faulting_source,
                 base as usize,
-                cache::STATUS_INVALID_USER_BUFFER as u32,
+                nk_ntabi::status::STATUS_INVALID_USER_BUFFER as u32,
             );
             crate::memory::user::unmap_pages(user_va, 1);
             let dirty_after_fault = dirty_pages(file);

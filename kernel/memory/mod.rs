@@ -31,6 +31,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use nk_bootinfo::{BootInfo, EFI_CONVENTIONAL, FirmwareUse, MemRegion};
 use nk_kcore::BootOnce;
 use nk_memory::frames::{Layout, LayoutError, Within};
+pub(crate) use nk_memory::{DecodedPte, Pa, PageCount, Pfn, ProtoPte};
 
 pub(crate) const PAGE_SIZE: usize = 4096;
 
@@ -39,7 +40,7 @@ pub(crate) const PAGE_SIZE: usize = 4096;
 #[derive(Clone, Copy)]
 struct BootMap {
     hhdm: u64,
-    mmap_phys: u64,
+    mmap_phys: Pa,
     mmap_len: u64,
     mmap_desc_size: u64,
 }
@@ -124,18 +125,18 @@ pub(crate) fn uncharge_commit(pages: u64) {
 }
 
 /// The direct-map address of physical address `pa`.
-pub(crate) fn phys_to_virt(pa: u64) -> *mut u8 {
-    (BOOT_MAP.get().hhdm + pa) as *mut u8
+pub(crate) fn phys_to_virt(pa: Pa) -> *mut u8 {
+    (BOOT_MAP.get().hhdm + pa.raw()) as *mut u8
 }
 
 /// The direct-map address of physical address `pa`, or `None` before [`init`].
-pub(crate) fn try_phys_to_virt(pa: u64) -> Option<*mut u8> {
-    BOOT_MAP.try_get().map(|m| (m.hhdm + pa) as *mut u8)
+pub(crate) fn try_phys_to_virt(pa: Pa) -> Option<*mut u8> {
+    BOOT_MAP.try_get().map(|m| (m.hhdm + pa.raw()) as *mut u8)
 }
 
 /// The physical address behind a direct-map pointer.
-pub(crate) fn direct_to_phys(ptr: *const u8) -> u64 {
-    ptr as u64 - BOOT_MAP.get().hhdm
+pub(crate) fn direct_to_phys(ptr: *const u8) -> Pa {
+    Pa::new(ptr as u64 - BOOT_MAP.get().hhdm)
 }
 
 /// Lock-free range check: whether `[addr, addr + len)` lies entirely within
@@ -190,7 +191,7 @@ pub(crate) fn firmware_regions() -> impl Iterator<Item = (MemRegion, FirmwareUse
 pub(crate) fn init(info: &BootInfo) -> Result<(), &'static str> {
     BOOT_MAP.init(BootMap {
         hhdm: info.hhdm_base,
-        mmap_phys: info.mmap_phys,
+        mmap_phys: Pa::new(info.mmap_phys),
         mmap_len: info.mmap_len,
         mmap_desc_size: info.mmap_desc_size,
     });
@@ -202,7 +203,7 @@ pub(crate) fn init(info: &BootInfo) -> Result<(), &'static str> {
     let usable = || {
         memory_map()
             .filter(|r| r.kind == EFI_CONVENTIONAL)
-            .map(|r| (r.phys, r.pages))
+            .map(|r| (Pa::new(r.phys), PageCount::new(r.pages)))
     };
     let layout = Layout::of(usable()).map_err(|e| match e {
         LayoutError::NoMemory => "no usable memory",
@@ -221,15 +222,15 @@ pub(crate) fn init(info: &BootInfo) -> Result<(), &'static str> {
     let bitmap = layout.build(bits, usable());
     RAM_LIMITS.init(RamLimits {
         ram_top,
-        total_usable_frames: bitmap.free_frames(),
+        total_usable_frames: bitmap.free_frames().raw(),
     });
     pfn::init(bitmap, layout.nframes)
 }
 
 /// Allocate `count` contiguous, zeroed frames. Returns the physical address.
-pub(crate) fn alloc_frames(count: usize) -> Option<u64> {
-    let pfn = pfn::take(&mut pfn::lock(), count as u64, None)?;
-    let pa = pfn * PAGE_SIZE as u64;
+pub(crate) fn alloc_frames(count: usize) -> Option<Pa> {
+    let pfn = pfn::take(&mut pfn::lock(), PageCount::from_usize(count), None)?;
+    let pa = pfn.pa();
     // SAFETY: the allocator just gave us exclusive ownership of these
     // frames, and the direct map covers all RAM.
     unsafe { core::ptr::write_bytes(phys_to_virt(pa), 0, count * PAGE_SIZE) };
@@ -238,9 +239,9 @@ pub(crate) fn alloc_frames(count: usize) -> Option<u64> {
 
 /// Allocate `count` contiguous, zeroed frames where `within` allows.
 /// Returns the physical address.
-pub(crate) fn alloc_frames_within(count: usize, within: &Within) -> Option<u64> {
-    let pfn = pfn::take(&mut pfn::lock(), count as u64, Some(within))?;
-    let pa = pfn * PAGE_SIZE as u64;
+pub(crate) fn alloc_frames_within(count: usize, within: &Within) -> Option<Pa> {
+    let pfn = pfn::take(&mut pfn::lock(), PageCount::from_usize(count), Some(within))?;
+    let pa = pfn.pa();
     // SAFETY: as in `alloc_frames`.
     unsafe { core::ptr::write_bytes(phys_to_virt(pa), 0, count * PAGE_SIZE) };
     Some(pa)
@@ -249,14 +250,14 @@ pub(crate) fn alloc_frames_within(count: usize, within: &Within) -> Option<u64> 
 /// Whether the `bytes` bytes of physical memory at `pa` are all RAM, of
 /// any kind: memory firmware's map describes that is not device
 /// registers.
-pub(crate) fn is_ram(pa: u64, bytes: u64) -> bool {
-    if crate::executive::bootgfx::overlaps_framebuffer(pa, bytes) {
+pub(crate) fn is_ram(pa: Pa, bytes: u64) -> bool {
+    if crate::executive::bootgfx::overlaps_framebuffer(pa.raw(), bytes) {
         return false;
     }
-    let Some(end) = pa.checked_add(bytes) else {
+    let Some(end) = pa.raw().checked_add(bytes) else {
         return false;
     };
-    let mut at = pa;
+    let mut at = pa.raw();
     // The range may run across regions that touch.
     while at < end {
         match memory_map().find(|r| r.is_ram() && r.contains(at, 1)) {
@@ -279,8 +280,8 @@ pub(crate) fn direct_map_bytes() -> u64 {
 /// `[pa, pa + count * PAGE_SIZE)` must be a live allocation from
 /// [`alloc_frames`] or [`alloc_frames_within`] with no remaining references,
 /// page-table mappings, or DMA accesses.
-pub(crate) unsafe fn free_frames(pa: u64, count: usize) {
-    pfn::give_back(&mut pfn::lock(), pa / PAGE_SIZE as u64, count as u64);
+pub(crate) unsafe fn free_frames(pa: Pa, count: usize) {
+    pfn::give_back(&mut pfn::lock(), pa.pfn(), PageCount::from_usize(count));
 }
 
 /// Uniquely owned single zeroed physical frame allocated from [`alloc_frames`].
@@ -290,7 +291,7 @@ pub(crate) unsafe fn free_frames(pa: u64, count: usize) {
 /// prototype PTE, or driver structure.
 #[must_use = "dropping an OwnedFrame immediately frees the physical frame"]
 pub(crate) struct OwnedFrame {
-    pa: u64,
+    pa: Pa,
 }
 
 impl OwnedFrame {
@@ -306,19 +307,19 @@ impl OwnedFrame {
 
     /// Page-aligned physical address of the owned frame.
     #[inline]
-    pub(crate) const fn pa(&self) -> u64 {
+    pub(crate) const fn pa(&self) -> Pa {
         self.pa
     }
 
     /// Page frame number (`pa / PAGE_SIZE`).
     #[inline]
-    pub(crate) const fn pfn(&self) -> u64 {
-        self.pa / PAGE_SIZE as u64
+    pub(crate) const fn pfn(&self) -> Pfn {
+        self.pa.pfn()
     }
 
     /// Disarm the guard and transfer ownership of the physical address.
     #[inline]
-    pub(crate) fn into_pa(self) -> u64 {
+    pub(crate) fn into_pa(self) -> Pa {
         let this = core::mem::ManuallyDrop::new(self);
         this.pa
     }
@@ -338,7 +339,7 @@ impl Drop for OwnedFrame {
 /// transferred via [`Self::into_pa`].
 #[must_use = "dropping an OwnedFrames immediately frees the physical frames"]
 pub(crate) struct OwnedFrames {
-    pa: u64,
+    pa: Pa,
     count: usize,
 }
 
@@ -350,13 +351,13 @@ impl OwnedFrames {
 
     /// Page-aligned physical address of the first frame in the run.
     #[inline]
-    pub(crate) const fn pa(&self) -> u64 {
+    pub(crate) const fn pa(&self) -> Pa {
         self.pa
     }
 
     /// Disarm the guard and transfer ownership of the run's physical address.
     #[inline]
-    pub(crate) fn into_pa(self) -> u64 {
+    pub(crate) fn into_pa(self) -> Pa {
         let this = core::mem::ManuallyDrop::new(self);
         this.pa
     }
@@ -445,7 +446,9 @@ pub(crate) fn physical_memory() -> (u64, u64, u64) {
 }
 
 pub(crate) fn free_frame_count() -> u64 {
-    pfn::lock().as_ref().map_or(0, |f| f.bitmap.free_frames())
+    pfn::lock()
+        .as_ref()
+        .map_or(0, |f| f.bitmap.free_frames().raw())
 }
 
 /// Windows `PHYSICAL_MEMORY_RANGE` returned by [`MmGetPhysicalMemoryRanges`].
@@ -476,7 +479,7 @@ pub(crate) extern "C" fn MmIsIoSpaceActive(start_address: i64, number_of_bytes: 
     let Some(end) = start.checked_add(number_of_bytes as u64) else {
         return 0;
     };
-    u8::from(io::is_io_space_active(start, end))
+    u8::from(io::is_io_space_active(Pa::new(start), Pa::new(end)))
 }
 
 #[allow(non_snake_case)]
@@ -636,12 +639,11 @@ pub(crate) unsafe extern "C" fn MmUnloadSystemImage(
     section_object: *mut core::ffi::c_void,
 ) -> nk_ntabi::status::NTSTATUS {
     if !section_object.is_null() {
-        // SAFETY: allocated with `Box::into_raw` in `MmLoadSystemImage`; per the
-        // `MmUnloadSystemImage` contract, no code or pointers into the image remain live.
-        unsafe {
-            let image = alloc::boxed::Box::from_raw(section_object.cast::<crate::loader::Image>());
-            crate::loader::unload(*image);
-        }
+        // SAFETY: allocated with `Box::into_raw` in `MmLoadSystemImage`.
+        let image =
+            unsafe { alloc::boxed::Box::from_raw(section_object.cast::<crate::loader::Image>()) };
+        // SAFETY: caller contract guarantees no code or pointers into the image remain live.
+        unsafe { crate::loader::unload(*image) };
     }
     nk_ntabi::status::STATUS_SUCCESS
 }
@@ -662,22 +664,25 @@ pub(crate) fn frames_self_test() -> Result<(), &'static str> {
     let before = free_frame_count();
     let a = alloc_frames(1).ok_or("cannot allocate one frame")?;
     let b = alloc_frames(16).ok_or("cannot allocate 16 contiguous frames")?;
-    if a == b || a % PAGE_SIZE as u64 != 0 || b % PAGE_SIZE as u64 != 0 {
+    if a == b || !a.is_page_aligned() || !b.is_page_aligned() {
         return Err("bad frame addresses");
     }
-    // SAFETY: both runs were just allocated to us and are in the direct map.
-    unsafe {
-        let p = phys_to_virt(b);
-        if (0..16 * PAGE_SIZE).any(|i| p.add(i).read() != 0) {
+    let p = phys_to_virt(b);
+    for i in 0..16 * PAGE_SIZE {
+        // SAFETY: `i` is within the 16-page contiguous direct-map run allocated above.
+        if unsafe { p.wrapping_add(i).read() } != 0 {
             return Err("frames are not zeroed");
         }
-        p.add(16 * PAGE_SIZE - 1).write(0xA5);
     }
+    // SAFETY: last byte is inside the 16-page contiguous run exclusively owned by this test.
+    unsafe { p.wrapping_add(16 * PAGE_SIZE - 1).write(0xA5) };
     if free_frame_count() != before - 17 {
         return Err("free count did not drop by 17");
     }
     // The database knows them as the kernel's.
-    if pfn::state(b + 15 * PAGE_SIZE as u64) != (nk_memory::pfn::Location::Active, 1, 0) {
+    if pfn::state(b.checked_add_pages(PageCount::new(15)).unwrap())
+        != (nk_memory::pfn::Location::Active, 1, 0)
+    {
         return Err("an allocated frame is not active in the PFN database");
     }
     // SAFETY: physical frames are unmapped and no longer referenced.

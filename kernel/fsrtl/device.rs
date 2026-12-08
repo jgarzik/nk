@@ -49,19 +49,31 @@ pub(crate) unsafe fn io_control(
     if block.is_null() {
         return (STATUS_INSUFFICIENT_RESOURCES, Vec::new());
     }
-    // SAFETY: per the contract; the block is fresh and large enough.
+    let done = block
+        .wrapping_add(core::mem::offset_of!(Waiting, done))
+        .cast::<KEVENT>();
+    // SAFETY: `done` points to the `KEVENT` slot inside the fresh pool allocation `block`.
     unsafe {
-        let waiting = block.cast::<Waiting>();
-        let done = &raw mut (*waiting).done;
-        crate::kcore::wait::init_event_raw(done, crate::kcore::EventKind::Notification, false);
-        (&raw mut (*waiting).status_block).write(IO_STATUS_BLOCK {
+        crate::kcore::wait::init_event_raw(done, crate::kcore::EventKind::Notification, false)
+    };
+    let status_block = block
+        .wrapping_add(core::mem::offset_of!(Waiting, status_block))
+        .cast::<IO_STATUS_BLOCK>();
+    // SAFETY: `status_block` points to the writable `IO_STATUS_BLOCK` slot inside `block`.
+    unsafe {
+        status_block.write(IO_STATUS_BLOCK {
             Status: STATUS_PENDING,
             Information: 0,
-        });
-        let input_at = block.add(header);
-        core::ptr::copy_nonoverlapping(input.as_ptr(), input_at, input.len());
-        let output_at = input_at.add(input.len());
-        let request: *mut IRP = crate::io::build::IoBuildDeviceIoControlRequest(
+        })
+    };
+    let input_at = block.wrapping_add(header);
+    // SAFETY: `input` is readable and `input_at` has `input.len()` writable bytes within `block`.
+    unsafe { core::ptr::copy_nonoverlapping(input.as_ptr(), input_at, input.len()) };
+    let output_at = input_at.wrapping_add(input.len());
+    // SAFETY: `device` is a live device object and `input_at`/`output_at`/`done`/`status_block`
+    // remain valid inside `block` until the request completes.
+    let request: *mut IRP = unsafe {
+        crate::io::build::IoBuildDeviceIoControlRequest(
             code,
             device,
             input_at.cast(),
@@ -70,16 +82,24 @@ pub(crate) unsafe fn io_control(
             output_length as u32,
             0,
             done,
-            &raw mut (*waiting).status_block,
-        );
-        if request.is_null() {
-            pool::free(block).ok();
-            return (STATUS_INSUFFICIENT_RESOURCES, Vec::new());
-        }
-        let next = (*request).CurrentStackLocation.sub(1);
-        (*next).Flags |= stack_flags;
-        let returned = crate::io::irp::IofCallDriver(device, request);
-        if returned != STATUS_PENDING && crate::kcore::wait::read_state_event_raw(done) == 0 {
+            status_block,
+        )
+    };
+    if request.is_null() {
+        // SAFETY: `block` was allocated by `pool::alloc` and no IRP references it.
+        unsafe { super::free_pool(block) };
+        return (STATUS_INSUFFICIENT_RESOURCES, Vec::new());
+    }
+    // SAFETY: `request` is a valid freshly-built `IRP` with a next stack location.
+    let next = unsafe { (*request).CurrentStackLocation }.wrapping_sub(1);
+    // SAFETY: `next` points to the valid next `IO_STACK_LOCATION` for `request`.
+    unsafe { (*next).Flags |= stack_flags };
+    // SAFETY: `device` is a live device object and `request` is a valid initialized `IRP`.
+    let returned = unsafe { crate::io::irp::IofCallDriver(device, request) };
+    if returned != STATUS_PENDING {
+        // SAFETY: `done` is an initialized `KEVENT` in `block`.
+        let signaled = unsafe { crate::kcore::wait::read_state_event_raw(done) };
+        if signaled == 0 {
             debug::verify(format_args!(
                 "a driver returned {:#010x} for control code {code:#x} without completing \
                  the request",
@@ -87,22 +107,26 @@ pub(crate) unsafe fn io_control(
             ));
             return (returned, Vec::new());
         }
-        crate::kcore::wait::wait(Some(done.cast()), None);
-        let IO_STATUS_BLOCK {
-            Status: status,
-            Information: information,
-        } = (&raw const (*waiting).status_block).read();
-        let answer = if nt_success(status) {
-            let n = information.min(output_length);
-            crate::foreign::ForeignSlice::from_raw(output_at, n)
-                .and_then(|v| v.try_to_vec())
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-        pool::free(block).ok();
-        (status, answer)
     }
+    // SAFETY: `done` is an initialized `KEVENT` and caller is at `PASSIVE_LEVEL`.
+    unsafe { crate::kcore::wait::wait(Some(done.cast()), None) };
+    // SAFETY: `status_block` was initialized before dispatch and completed before `done` signaled.
+    let IO_STATUS_BLOCK {
+        Status: status,
+        Information: information,
+    } = unsafe { status_block.read() };
+    let answer = if nt_success(status) {
+        let n = information.min(output_length);
+        // SAFETY: `output_at` is readable for `n <= output_length` bytes inside `block`.
+        unsafe { crate::foreign::ForeignSlice::from_raw(output_at, n) }
+            .and_then(|v| v.try_to_vec())
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    // SAFETY: the IRP has completed and no other reference to `block` remains.
+    unsafe { super::free_pool(block) };
+    (status, answer)
 }
 
 /// [`FsRtlVolumeDeviceToCorrelationId`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtlvolumedevicetocorrelationid):
@@ -144,13 +168,14 @@ pub(crate) unsafe extern "C" fn FsRtlGetEcpListFromIrp(
     irp: *mut IRP,
     list: *mut *mut core::ffi::c_void,
 ) -> NTSTATUS {
-    // SAFETY: per the contract.
-    unsafe {
-        if (*irp).Flags & IRP_CREATE_OPERATION == 0 {
-            return STATUS_INVALID_PARAMETER;
-        }
-        list.write_unaligned((*irp).UserBuffer);
+    // SAFETY: `irp` is a live `IRP` supplied by the caller.
+    if unsafe { (*irp).Flags } & IRP_CREATE_OPERATION == 0 {
+        return STATUS_INVALID_PARAMETER;
     }
+    // SAFETY: `irp` is a live `IRP` supplied by the caller.
+    let user_buffer = unsafe { (*irp).UserBuffer };
+    // SAFETY: `list` is a writable caller-supplied output pointer.
+    unsafe { list.write_unaligned(user_buffer) };
     STATUS_SUCCESS
 }
 

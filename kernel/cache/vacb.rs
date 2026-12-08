@@ -69,12 +69,13 @@ pub(crate) static VACBS: SpinLock<Option<Vacbs>> = SpinLock::new(Rank::CcVacbs, 
 /// this wake pass.
 unsafe fn wake_waiters(mut head: *mut Waiter) {
     while !head.is_null() {
-        // SAFETY: per caller contract; read `next` before waking.
-        unsafe {
-            let next = (*head).next;
-            wait::set_event_raw((*head).event, 0);
-            head = next;
-        }
+        // SAFETY: `head` is a live `Waiter` owned by this wake pass; read `next` before waking.
+        let next = unsafe { (*head).next };
+        // SAFETY: `head` remains live until its event is signalled.
+        let event = unsafe { (*head).event };
+        // SAFETY: `event` is the live waiter event owned by `head`.
+        unsafe { wait::set_event_raw(event, 0) };
+        head = next;
     }
 }
 
@@ -373,10 +374,10 @@ pub(crate) fn get_va_wait(
                     .set(view, None);
                 let waiters = v.take_waiters();
                 (
-                    Err(
-                        nk_fsrtl::status::normalize(status as u32, STATUS_UNEXPECTED_MM_MAP as u32)
-                            as NTSTATUS,
-                    ),
+                    Err(nk_fsrtl::status::normalize(
+                        status as u32,
+                        STATUS_UNEXPECTED_MM_MAP_ERROR as u32,
+                    ) as NTSTATUS),
                     waiters,
                     Some(section),
                 )
@@ -388,8 +389,6 @@ pub(crate) fn get_va_wait(
     drop(drop_section);
     result
 }
-
-const STATUS_UNEXPECTED_MM_MAP: NTSTATUS = super::STATUS_UNEXPECTED_MM_MAP_ERROR;
 
 /// Increment the active user count of an already-pinned VACB `i`.
 fn add_ref(i: usize) {
@@ -497,7 +496,9 @@ pub(crate) fn trim_inactive(max_views: usize) -> usize {
             let e = &mut v.vacbs[i];
             if !e.scm.is_null() {
                 // SAFETY: `e.scm` stays alive while mapped by this VACB (`!ready`).
-                if let Some(index) = (unsafe { &mut *(*e.scm).index.get() }).as_mut() {
+                let index_ptr = unsafe { (*e.scm).index.get() };
+                // SAFETY: `VACBS` is held, giving exclusive access to `e.scm`'s VACB index.
+                if let Some(index) = (unsafe { &mut *index_ptr }).as_mut() {
                     index.set(e.view, None);
                 }
             }
@@ -799,11 +800,10 @@ mod embedded_tests {
         }
 
         shared.stop.store(true, Ordering::Release);
-        // SAFETY: referenced thread object.
-        unsafe {
-            wait::wait(Some(worker.cast()), None);
-            crate::object::object::dereference(worker.cast());
-        }
+        // SAFETY: `worker` is a live referenced thread object.
+        unsafe { wait::wait(Some(worker.cast()), None) };
+        // SAFETY: release our reference on `worker` after it has terminated.
+        unsafe { crate::object::object::dereference(worker.cast()) };
         thread::settle(before);
 
         // Restore all temporarily pinned VACBs and unmap test views cleanly.

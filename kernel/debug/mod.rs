@@ -218,7 +218,13 @@ pub(crate) fn init_framebuffer() {
                 nk_memory::protect::PAGE_READWRITE | nk_memory::protect::PAGE_WRITECOMBINE,
             )?;
             // SAFETY: `fb` came from firmware's validated GOP `BootInfo` via `bootgfx`.
-            unsafe { crate::memory::io::IoMapping::map_device(fb.phys, bytes, prot) }
+            unsafe {
+                crate::memory::io::IoMapping::map_device(
+                    crate::memory::Pa::new(fb.phys),
+                    bytes,
+                    prot,
+                )
+            }
         })
         .and_then(|mapping| fbcon::FbSink::create(fb, mapping, normal_enabled, bugcheck_enabled));
     let Some(sink) = sink else {

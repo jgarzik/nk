@@ -4,4 +4,4 @@
 scenario: x86_64
 fails: fsrtl.teardown-stream-contexts
 file: kernel/fsrtl/mod.rs
-remove:             mutex::leave_critical_region();
+remove:                 mutex::leave_critical_region();

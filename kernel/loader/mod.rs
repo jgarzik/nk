@@ -42,7 +42,7 @@ const KERNEL_NAME: &[u8] = b"ntoskrnl.exe";
 
 /// A frame of zeros, mapped wherever an image's view has nothing to
 /// show. Never written.
-static ZERO_FRAME: BootOnce<u64> = BootOnce::new();
+static ZERO_FRAME: BootOnce<memory::Pa> = BootOnce::new();
 
 /// Map the view of an image of `pages` pages laid out in the frames at
 /// `phys`: a second mapping of the whole image, read-only, through which
@@ -53,13 +53,13 @@ static ZERO_FRAME: BootOnce<u64> = BootOnce::new();
 /// no byte of the view changes or faults, and a slice over all of it is
 /// sound whatever the image's own code is doing. `flags` gives the
 /// section characteristics of the page at an RVA.
-fn map_view(phys: u64, pages: usize, flags: impl Fn(u32) -> Option<u32>) -> Option<u64> {
+fn map_view(phys: memory::Pa, pages: usize, flags: impl Fn(u32) -> Option<u32>) -> Option<u64> {
     let mut mapping = map::KernelMapping::reserve(pages)?;
     for page in 0..pages {
         let rva = (page * PAGE_SIZE) as u32;
         let constant = flags(rva).is_some_and(|f| f & nk_pe::SCN_MEM_WRITE == 0);
         let frame = if constant {
-            phys + u64::from(rva)
+            phys.saturating_add(u64::from(rva))
         } else {
             *ZERO_FRAME.get()
         };
@@ -149,6 +149,7 @@ pub(crate) fn init(info: &'static BootInfo) -> Result<(), &'static str> {
     unsafe { LOADER.mutex.init() };
     let zero = memory::alloc_frames(1).ok_or("no memory for the frame of zeros")?;
     ZERO_FRAME.init(zero);
+    let kernel_phys = memory::Pa::new(info.kernel_phys);
     #[expect(
         clippy::disallowed_methods,
         reason = "immutable boot-time kernel PE header page mapped by nkload"
@@ -157,13 +158,13 @@ pub(crate) fn init(info: &'static BootInfo) -> Result<(), &'static str> {
     // bytes at `kernel_phys`, whose first page holds its headers.
     let first = unsafe {
         core::slice::from_raw_parts(
-            memory::phys_to_virt(info.kernel_phys),
+            memory::phys_to_virt(kernel_phys),
             (info.kernel_size as usize).min(PAGE_SIZE),
         )
     };
     let headers = nk_pe::image_headers(first).map_err(|_| "the kernel image has no headers")?;
     let pages = (info.kernel_size as usize).div_ceil(PAGE_SIZE);
-    let view = map_view(info.kernel_phys, pages, |rva| {
+    let view = map_view(kernel_phys, pages, |rva| {
         nk_pe::image_page_flags(first, rva)
     })
     .ok_or("no memory for the view of the kernel image")?;
@@ -212,7 +213,12 @@ pub(crate) fn boot_file(name: &str) -> Option<&'static [u8]> {
     )]
     // SAFETY: the loader read the file into reserved memory that stays
     // mapped and unmodified for the life of the kernel.
-    Some(unsafe { core::slice::from_raw_parts(memory::phys_to_virt(m.phys), m.size as usize) })
+    Some(unsafe {
+        core::slice::from_raw_parts(
+            memory::phys_to_virt(memory::Pa::new(m.phys)),
+            m.size as usize,
+        )
+    })
 }
 
 /// `IMAGE_SUBSYSTEM_NATIVE`: what a kernel driver is linked as.
@@ -231,7 +237,7 @@ pub(crate) struct Image {
     pub base: u64,
     pub size: usize,
     pub entry: u64,
-    phys: u64,
+    phys: memory::Pa,
     pages: usize,
     /// The libraries it imports from, by base address: it counts as one
     /// importer of each until it is unloaded.
@@ -935,7 +941,7 @@ pub(crate) fn load_boot(name: &str, file: &[u8]) -> Result<Image, LoadError> {
                     base: module.base,
                     size: module.size as usize,
                     entry,
-                    phys: 0,
+                    phys: memory::Pa::ZERO,
                     pages: 0,
                     libraries: Vec::new(),
                     shared: true,
@@ -1014,7 +1020,7 @@ pub(crate) fn discard_init(image: &Image) {
                 continue;
             }
             let va = image.base + u64::from(rva);
-            let pa = image.phys + u64::from(rva);
+            let pa = image.phys.saturating_add(u64::from(rva));
             match nk_pe::image_page_flags_without_discardable_init(view_bytes, rva) {
                 Some(flags) => {
                     let prot = Prot {
@@ -1230,8 +1236,13 @@ fn load_image(
                     user: false,
                     cache: nk_memory::pt::Cache::Cached,
                 };
-                map::map(base + u64::from(rva), phys + u64::from(rva), 1, prot)
-                    .map_err(|_| LoadError::NoMemory)?;
+                map::map(
+                    base + u64::from(rva),
+                    phys.saturating_add(u64::from(rva)),
+                    1,
+                    prot,
+                )
+                .map_err(|_| LoadError::NoMemory)?;
             }
         }
         Ok(())
@@ -1250,7 +1261,7 @@ fn load_image(
 enum SessionPage {
     /// Read-only or execute-only page whose physical frame is shared across
     /// all sessions at the same virtual address.
-    Shared { pa: u64, prot: Prot },
+    Shared { pa: memory::Pa, prot: Prot },
     /// Writable page (`.data`, `.bss`, writable `.idata`/`INIT`/`PAGE`) storing
     /// its clean post-relocation, post-IAT initial contents so every session
     /// gets its own private physical frame.
@@ -1307,7 +1318,7 @@ pub(crate) fn is_session_image_mapped(name: &str, session_id: u32) -> bool {
 /// Unmap session-space image `name` from `sess_id`/`pdpt` and free its
 /// per-session private writable frames (used when `DriverEntry` fails so a
 /// subsequent load/reinit gets clean `.data` from the template).
-pub(crate) fn unmap_session_image(name: &str, sess_id: u32, pdpt: u64) {
+pub(crate) fn unmap_session_image(name: &str, sess_id: u32, pdpt: memory::Pa) {
     serialised(|| {
         let mut list = SESSION_IMAGES.lock();
         let Some(rec) = list.iter_mut().find(|s| s.name.eq_ignore_ascii_case(name)) else {
@@ -1329,7 +1340,7 @@ pub(crate) fn unmap_session_image(name: &str, sess_id: u32, pdpt: u64) {
 
 /// Prune all session-space image mappings belonging to an exiting session.
 #[allow(dead_code)]
-pub(crate) fn on_session_exit(sess_id: u32, pdpt: u64) {
+pub(crate) fn on_session_exit(sess_id: u32, pdpt: memory::Pa) {
     serialised(|| {
         let mut list = SESSION_IMAGES.lock();
         for rec in list.iter_mut() {
@@ -1372,7 +1383,7 @@ fn load_session_inner(
     name: &str,
     file: &[u8],
     sess_id: u32,
-    pdpt: u64,
+    pdpt: memory::Pa,
 ) -> Result<(Image, bool), LoadError> {
     // Fast path: image already templated by an earlier session.
     {
@@ -1382,7 +1393,7 @@ fn load_session_inner(
                 base: rec.base,
                 size: rec.size,
                 entry: rec.entry,
-                phys: 0,
+                phys: memory::Pa::ZERO,
                 pages: 0,
                 libraries: Vec::new(),
                 shared: true,
@@ -1608,7 +1619,7 @@ fn load_session_inner(
                     user: false,
                     cache: nk_memory::pt::Cache::Cached,
                 };
-                let pa = phys + u64::from(rva);
+                let pa = phys.saturating_add(u64::from(rva));
                 let map_pa = if prot.write {
                     use nk_pod::ByteSource;
                     let mut init = alloc::vec![0u8; PAGE_SIZE].into_boxed_slice();
@@ -1698,7 +1709,7 @@ fn load_session_inner(
             base,
             size,
             entry,
-            phys: 0,
+            phys: memory::Pa::ZERO,
             pages: 0,
             libraries: Vec::new(),
             shared: true,

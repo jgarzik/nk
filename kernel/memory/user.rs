@@ -15,7 +15,7 @@
 //! pointer with a small offset faults.
 
 #[cfg(feature = "selftest")]
-use super::{OwnedFrame, free_frames};
+use super::{OwnedFrame, Pa, free_frames};
 use super::{PAGE_SIZE, map};
 #[cfg(feature = "selftest")]
 use nk_memory::pt::{MapError, Prot};
@@ -149,7 +149,7 @@ fn release(va: u64, pages: usize) {
 /// The frame behind the page that holds `va`, an address in the user
 /// range, if one is mapped there. A page of firmware's is not a user
 /// page.
-pub(crate) fn frame_of(va: u64) -> Option<u64> {
+pub(crate) fn frame_of(va: u64) -> Option<super::Pa> {
     let page = va & !(PAGE_SIZE as u64 - 1);
     if !(LOWEST_USER_ADDRESS..USER_PROBE_ADDRESS).contains(&va) {
         return None;
@@ -159,7 +159,7 @@ pub(crate) fn frame_of(va: u64) -> Option<u64> {
     {
         return None;
     }
-    map::translate(va).map(|pa| pa & !(PAGE_SIZE as u64 - 1))
+    map::translate(va).map(super::Pa::page_floor)
 }
 
 /// Whether the `len` bytes at `address` lie in the user range: what
@@ -382,11 +382,10 @@ pub(crate) fn read_pod_user<T: crate::syscall::pod::FromBytes>(
     src: UserPtr<T>,
 ) -> Result<T, Fault> {
     let mut slot = core::mem::MaybeUninit::<T>::uninit();
-    // SAFETY: `slot` is writable kernel stack memory for `size_of::<T>()` bytes;
-    // `copy_from_user_raw` initializes every byte before `assume_init`.
-    unsafe {
-        copy_from_user_raw(slot.as_mut_ptr().cast::<u8>(), src.range).map(|()| slot.assume_init())
-    }
+    // SAFETY: `slot` is writable kernel stack memory for `size_of::<T>()` bytes.
+    unsafe { copy_from_user_raw(slot.as_mut_ptr().cast::<u8>(), src.range) }?;
+    // SAFETY: `copy_from_user_raw` initialized every byte of `slot` and `T: FromBytes`.
+    Ok(unsafe { slot.assume_init() })
 }
 
 /// Fault-protected write of a padding-free [`IntoBytes`](crate::syscall::pod::IntoBytes)
@@ -532,13 +531,10 @@ mod embedded_tests {
             {
                 return Err("writing mapped user pages failed");
             }
-            // SAFETY: `a` and `b` are the physical frames backing the mapped pages.
-            let (dm_a, dm_b) = unsafe {
-                (
-                    super::super::phys_to_virt(a).cast::<u64>().read_volatile(),
-                    super::super::phys_to_virt(b).cast::<u64>().read_volatile(),
-                )
-            };
+            // SAFETY: `a` is the physical frame backing the first mapped page.
+            let dm_a = unsafe { super::super::phys_to_virt(a).cast::<u64>().read_volatile() };
+            // SAFETY: `b` is the physical frame backing the second mapped page.
+            let dm_b = unsafe { super::super::phys_to_virt(b).cast::<u64>().read_volatile() };
             if read_pod_user(p0) != Ok(0x1122_3344_5566_7788)
                 || dm_a != 0x1122_3344_5566_7788
                 || dm_b != 0x99AA_BBCC_DDEE_FF00
@@ -596,7 +592,7 @@ mod embedded_tests {
                 return Err("a range over firmware's memory was not refused");
             }
         }
-        if map::translate(region.phys) != Some(region.phys) {
+        if map::translate(region.phys) != Some(Pa::new(region.phys)) {
             return Err("firmware's memory is no longer mapped at its own address");
         }
 

@@ -977,7 +977,7 @@ nk_user_stub_cb_end:
 
     fn run_user_snippet(
         proc: *mut process::Process,
-        code_pa: u64,
+        code_pa: memory::Pa,
         start: *const u8,
         end: *const u8,
         teb: u64,
@@ -987,7 +987,7 @@ nk_user_stub_cb_end:
 
     fn run_user_snippet_on(
         proc: *mut process::Process,
-        code_pa: u64,
+        code_pa: memory::Pa,
         start: *const u8,
         end: *const u8,
         teb: u64,
@@ -1018,7 +1018,7 @@ nk_user_stub_cb_end:
         Ok(())
     }
 
-    struct OwnedTestFrame(u64);
+    struct OwnedTestFrame(memory::Pa);
     impl Drop for OwnedTestFrame {
         fn drop(&mut self) {
             // SAFETY: unmapped frame exclusively owned by this test.
@@ -2771,7 +2771,7 @@ nk_user_stub_cb_end:
             if ps_session::session_ref(2).is_some() {
                 return Err("Session 2 remained published after last process detached");
             }
-            if pin.session_id != 2 || pin.pdpt == 0 {
+            if pin.session_id != 2 || pin.pdpt.is_zero() {
                 return Err("SessionRef did not keep detached Session 2 alive");
             }
             drop(pin);
@@ -3245,22 +3245,23 @@ nk_user_stub_cb_end:
             return Err("MmIsIoSpaceActive accepted invalid range");
         }
         let test_pa = memory::alloc_frames(1).ok_or("no frame for MmIsIoSpaceActive test")?;
-        if memory::MmIsIoSpaceActive(test_pa as i64, memory::PAGE_SIZE) != 0 {
+        if memory::MmIsIoSpaceActive(test_pa.raw() as i64, memory::PAGE_SIZE) != 0 {
             // SAFETY: physical frames are unmapped and no longer referenced.
             unsafe { memory::free_frames(test_pa, 1) };
             return Err("MmIsIoSpaceActive reported unmapped PA as active");
         }
         let mapped_io =
-            memory::io::MmMapIoSpaceEx(test_pa as i64, memory::PAGE_SIZE, PAGE_READWRITE);
+            memory::io::MmMapIoSpaceEx(test_pa.raw() as i64, memory::PAGE_SIZE, PAGE_READWRITE);
         if mapped_io.is_null() {
             // SAFETY: physical frames are unmapped and no longer referenced.
             unsafe { memory::free_frames(test_pa, 1) };
             return Err("MmMapIoSpaceEx failed");
         }
-        let active_while_mapped = memory::MmIsIoSpaceActive(test_pa as i64, memory::PAGE_SIZE);
+        let active_while_mapped =
+            memory::MmIsIoSpaceActive(test_pa.raw() as i64, memory::PAGE_SIZE);
         // SAFETY: `mapped_io` came from `MmMapIoSpaceEx` for `PAGE_SIZE` bytes.
         unsafe { memory::io::MmUnmapIoSpace(mapped_io, memory::PAGE_SIZE) };
-        let active_after_unmap = memory::MmIsIoSpaceActive(test_pa as i64, memory::PAGE_SIZE);
+        let active_after_unmap = memory::MmIsIoSpaceActive(test_pa.raw() as i64, memory::PAGE_SIZE);
         // SAFETY: physical frames are unmapped and no longer referenced.
         unsafe { memory::free_frames(test_pa, 1) };
         if active_while_mapped != 1 || active_after_unmap != 0 {

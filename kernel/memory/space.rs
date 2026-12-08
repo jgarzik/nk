@@ -12,7 +12,7 @@
 //! table (`TTBR0_EL1`) belongs wholly to this process and all `0..512` slots
 //! are freed on teardown.
 
-use super::{PAGE_SIZE, alloc_frames, free_frames, phys_to_virt};
+use super::{DecodedPte, PAGE_SIZE, Pa, alloc_frames, free_frames, phys_to_virt};
 use crate::arch;
 use crate::executive::pushlock::{PassiveRank, PushLock, ReadGuard, WriteGuard};
 use alloc::collections::BTreeMap;
@@ -28,7 +28,7 @@ use nk_memory::vad::{SecureRange, VadKind, VadTree};
 struct UserTables;
 
 impl TableMem for UserTables {
-    fn alloc_table(&mut self) -> Option<u64> {
+    fn alloc_table(&mut self) -> Option<Pa> {
         let frame = alloc_frames(1)?;
         // Ensure zeroing stores to `frame` are visible to hardware page-table
         // walkers before the caller publishes a parent descriptor.
@@ -36,16 +36,15 @@ impl TableMem for UserTables {
         Some(frame)
     }
 
-    fn read(&self, table: u64, index: usize) -> u64 {
-        // SAFETY: `table` is a live page-table frame reachable through the
-        // direct map; `index` is below 512.
-        unsafe { AtomicU64::from_ptr(phys_to_virt(table).cast::<u64>().add(index)) }
+    fn read(&self, table: Pa, index: usize) -> u64 {
+        // SAFETY: `table` is a live page-table frame in the direct map and `index < 512`.
+        unsafe { AtomicU64::from_ptr(phys_to_virt(table).cast::<u64>().wrapping_add(index)) }
             .load(Ordering::Acquire)
     }
 
-    fn write(&mut self, table: u64, index: usize, entry: u64) {
-        // SAFETY: as in `read`.
-        unsafe { AtomicU64::from_ptr(phys_to_virt(table).cast::<u64>().add(index)) }
+    fn write(&mut self, table: Pa, index: usize, entry: u64) {
+        // SAFETY: `table` is a live page-table frame in the direct map and `index < 512`.
+        unsafe { AtomicU64::from_ptr(phys_to_virt(table).cast::<u64>().wrapping_add(index)) }
             .store(entry, Ordering::Release);
     }
 }
@@ -236,7 +235,7 @@ impl Drop for DetachedView {
 /// Mutable virtual-memory state protected by [`AddressSpace::lock`].
 pub(crate) struct AddressSpaceInner {
     /// Physical address of the owning address space's root page table (immutable).
-    root: u64,
+    root: Pa,
     /// User VAD tree; private so every structural edit maintains the
     /// `mapped_sections` / `VadKind::Mapped` bijection.
     vads: VadTree,
@@ -263,7 +262,7 @@ pub(crate) struct AddressSpaceInner {
 
 impl AddressSpaceInner {
     /// Physical address of this address space's root page table.
-    pub(crate) fn root(&self) -> u64 {
+    pub(crate) fn root(&self) -> Pa {
         self.root
     }
 
@@ -457,6 +456,13 @@ impl AddressSpaceInner {
         ensure_leaf_table(self.root, va)
     }
 
+    /// Read and decode the leaf PTE for low-half `va`.
+    #[allow(dead_code)]
+    pub(crate) fn decode_pte(&self, va: u64) -> DecodedPte {
+        let arch_pt = arch::pt_arch();
+        arch::KernelPte::from_raw(self.read_pte(va)).decode(&arch_pt)
+    }
+
     /// Write raw leaf PTE `entry` for low-half `va`.
     pub(crate) fn write_pte(&mut self, va: u64, entry: u64) -> Result<(), MapError> {
         debug_assert!(va >> 63 == 0);
@@ -512,7 +518,7 @@ impl AddressSpaceInner {
         end: u64,
         mut f: impl FnMut(u64, &AtomicU64) -> bool,
     ) {
-        if self.root == 0 || start >= end {
+        if self.root.is_zero() || start >= end {
             return;
         }
         debug_assert!(end <= nk_memory::vad::USER_PROBE_VA);
@@ -530,7 +536,7 @@ impl AddressSpaceInner {
         end: u64,
         mut f: impl FnMut(u64, &AtomicU64, Option<&mut WriteWatchBitmap>) -> bool,
     ) {
-        if self.root == 0 || start >= end {
+        if self.root.is_zero() || start >= end {
             return;
         }
         debug_assert!(end <= nk_memory::vad::USER_PROBE_VA);
@@ -571,13 +577,13 @@ impl AddressSpaceInner {
     /// down cached paging-structure entries across CPUs BEFORE freeing detached
     /// table frames.
     pub(crate) fn prune_empty_tables(&mut self, start: u64, end: u64, flush_tlb: bool) {
-        if self.root == 0 || start >= end {
+        if self.root.is_zero() || start >= end {
             return;
         }
         debug_assert!(end <= nk_memory::vad::USER_PROBE_VA);
         let arch_pt = arch::pt_arch();
         let mut batch = PruneBatch {
-            frames: [0u64; 64],
+            frames: [Pa::ZERO; 64],
             len: 0,
             flush_tlb,
         };
@@ -689,18 +695,18 @@ pub(crate) struct AddressSpace {
 
 /// Construct a valid user-mode 4 KiB hardware PTE, optionally setting the
 /// architecture's OS-available copy-on-write bit.
-pub(crate) fn valid_user_pte(pa: u64, prot: Prot, cow: bool) -> u64 {
+pub(crate) fn valid_user_pte(pa: Pa, prot: Prot, cow: bool) -> u64 {
     let arch_pt = arch::pt_arch();
-    let mut entry = arch_pt.leaf(pa, 0, prot);
+    let mut entry = arch::KernelPte::leaf(&arch_pt, pa, 0, prot);
     if cow {
-        entry |= arch_pt.cow_bit();
+        entry = entry.with_cow(&arch_pt);
     }
-    entry
+    entry.raw()
 }
 
 /// Walk the 4-level page table rooted at `root` and return the raw 64-bit leaf
 /// PTE for `va`, or `0` if any intermediate table is absent.
-fn read_leaf_raw(root: u64, va: u64) -> u64 {
+fn read_leaf_raw(root: Pa, va: u64) -> u64 {
     let arch_pt = arch::pt_arch();
     let tables = UserTables;
     let mut table = root;
@@ -718,7 +724,7 @@ fn read_leaf_raw(root: u64, va: u64) -> u64 {
 
 /// Walk the 4-level page table rooted at `root`, allocating missing user
 /// intermediate tables (with `U/S = 1`) for `va` without modifying the leaf PTE.
-fn ensure_leaf_table(root: u64, va: u64) -> Result<(), MapError> {
+fn ensure_leaf_table(root: Pa, va: u64) -> Result<(), MapError> {
     let arch_pt = arch::pt_arch();
     let mut tables = UserTables;
     let mut table = root;
@@ -744,7 +750,7 @@ fn ensure_leaf_table(root: u64, va: u64) -> Result<(), MapError> {
 
 /// Walk the 4-level page table rooted at `root`, allocating missing user
 /// intermediate tables (with `U/S = 1`), and write raw `entry` at leaf `va`.
-fn write_leaf_raw(root: u64, va: u64, entry: u64) -> Result<(), MapError> {
+fn write_leaf_raw(root: Pa, va: u64, entry: u64) -> Result<(), MapError> {
     let arch_pt = arch::pt_arch();
     let mut tables = UserTables;
     let mut table = root;
@@ -772,7 +778,7 @@ fn write_leaf_raw(root: u64, va: u64, entry: u64) -> Result<(), MapError> {
 
 /// Walk the 4-level page table rooted at `root` without allocating and return
 /// a reference to the leaf PTE's atomic slot, if all intermediate tables exist.
-fn leaf_atomic(root: u64, va: u64) -> Option<&'static AtomicU64> {
+fn leaf_atomic(root: Pa, va: u64) -> Option<&'static AtomicU64> {
     let arch_pt = arch::pt_arch();
     let tables = UserTables;
     let mut table = root;
@@ -785,9 +791,9 @@ fn leaf_atomic(root: u64, va: u64) -> Option<&'static AtomicU64> {
         table = arch_pt.addr(entry);
     }
     let idx = ((va >> 12) & 0x1FF) as usize;
-    // SAFETY: `table` is a live page-table frame reachable through the direct
-    // map while the caller holds `AddressSpace::lock`; `idx` is below 512.
-    Some(unsafe { AtomicU64::from_ptr(phys_to_virt(table).cast::<u64>().add(idx)) })
+    // SAFETY: `table` is a live page-table frame in the direct map while `AddressSpace::lock`
+    // is held, and `idx < 512`.
+    Some(unsafe { AtomicU64::from_ptr(phys_to_virt(table).cast::<u64>().wrapping_add(idx)) })
 }
 
 impl AddressSpace {
@@ -821,7 +827,7 @@ impl AddressSpace {
             swap_lock: PushLock::ranked(PassiveRank::AddressSpaceSwap, ()),
         };
         let kusd_frame = crate::kcore::time::shared_data_frame();
-        if kusd_frame != 0 {
+        if !kusd_frame.is_zero() {
             // SAFETY: `kusd_frame` is the permanent, page-aligned physical frame
             // backing `KUSER_SHARED_DATA` for the lifetime of the kernel, and
             // `space` is freshly created with no existing mapping at
@@ -877,7 +883,7 @@ impl AddressSpace {
         }
         let kernel_root = arch::kernel_address_space();
         let mut inner = AddressSpaceInner {
-            root: kernel_root.map_or(0, arch::PageTableRoot::pa),
+            root: kernel_root.map_or(Pa::ZERO, arch::PageTableRoot::pa),
             vads: VadTree::new(),
             mapped_sections: BTreeMap::new(),
             committed_pages: 0,
@@ -917,9 +923,9 @@ impl AddressSpace {
         self.root.expect("AddressSpace::root_cap after destroy")
     }
 
-    /// Physical address of this address space's root page table (`0` once destroyed).
-    pub(crate) fn root(&self) -> u64 {
-        self.root.map_or(0, arch::PageTableRoot::pa)
+    /// Physical address of this address space's root page table (`Pa::ZERO` once destroyed).
+    pub(crate) fn root(&self) -> Pa {
+        self.root.map_or(Pa::ZERO, arch::PageTableRoot::pa)
     }
 
     /// Acquire the address-space lock exclusively for VAD + PTE updates.
@@ -945,7 +951,7 @@ impl AddressSpace {
     /// ownership outlive this mapping (or is reclaimed only after unmapping and
     /// TLB shootdown), and `va` must not alias an existing live mapping or
     /// violate Rust aliasing guarantees in this address space.
-    pub(crate) unsafe fn map_page(&self, va: u64, pa: u64, prot: Prot) -> Result<(), MapError> {
+    pub(crate) unsafe fn map_page(&self, va: u64, pa: Pa, prot: Prot) -> Result<(), MapError> {
         assert!(
             va >> 63 == 0,
             "AddressSpace::map_page on kernel address {va:#x}"
@@ -960,7 +966,7 @@ impl AddressSpace {
     /// Unmap the 4 KiB page at low-half virtual address `va`, returning its
     /// physical frame if mapped, and flush the TLB across processors.
     #[cfg(feature = "selftest")]
-    pub(crate) fn unmap_page(&self, va: u64) -> Option<u64> {
+    pub(crate) fn unmap_page(&self, va: u64) -> Option<Pa> {
         assert!(
             va >> 63 == 0,
             "AddressSpace::unmap_page on kernel address {va:#x}"
@@ -974,7 +980,7 @@ impl AddressSpace {
 
     /// Translate `va` in this address space.
     #[cfg(feature = "selftest")]
-    pub(crate) fn translate(&self, va: u64) -> Option<u64> {
+    pub(crate) fn translate(&self, va: u64) -> Option<Pa> {
         let _guard = self.lock.read();
         let arch_pt = arch::pt_arch();
         pt::translate(&UserTables, &arch_pt, self.root(), va)
@@ -999,7 +1005,7 @@ impl AddressSpace {
 
     fn clean_user_mappings_inner(&self, flush_tlb: bool) {
         let root = self.root();
-        if root == 0 {
+        if root.is_zero() {
             return;
         }
         let arch_pt = arch::pt_arch();
@@ -1023,12 +1029,12 @@ impl AddressSpace {
             for vad in vads {
                 match vad.kind {
                     VadKind::Private => {
-                        let mut batch = [0u64; 64];
+                        let mut batch = [Pa::ZERO; 64];
                         let mut batch_len = 0usize;
                         let mut tlb = super::TlbBatch::conditional(flush_tlb);
 
                         let flush_and_free =
-                            |batch: &[u64], len: &mut usize, tlb: &mut super::TlbBatch| {
+                            |batch: &[Pa], len: &mut usize, tlb: &mut super::TlbBatch| {
                                 tlb.flush();
                                 for &pa in &batch[..*len] {
                                     // SAFETY: physical frames are unmapped and no longer referenced.
@@ -1043,9 +1049,7 @@ impl AddressSpace {
                                 Some(arch_pt.addr(old))
                             } else {
                                 match UserSwPte::decode(old) {
-                                    UserSwPte::Transition { pfn, .. } => {
-                                        Some(pfn * PAGE_SIZE as u64)
-                                    }
+                                    UserSwPte::Transition { pfn, .. } => Some(pfn.pa()),
                                     UserSwPte::Pagefile {
                                         pf_index,
                                         page_offset,
@@ -1124,7 +1128,7 @@ impl Drop for AddressSpace {
 /// skipping non-present intermediate tables in O(1).
 fn walk_ptes_level(
     arch_pt: &impl Arch,
-    table: u64,
+    table: Pa,
     level: u8,
     table_base: u64,
     lo: u64,
@@ -1138,9 +1142,9 @@ fn walk_ptes_level(
     if level == 0 {
         let base_ptr = phys_to_virt(table).cast::<u64>();
         for idx in first_idx..=last_idx {
-            // SAFETY: `table` is a live page-table frame reachable through the
-            // direct map while the caller holds `AddressSpace::lock`; `idx < 512`.
-            let slot = unsafe { AtomicU64::from_ptr(base_ptr.add(idx)) };
+            // SAFETY: `table` is a live page-table frame in the direct map while
+            // `AddressSpace::lock` is held, and `idx < 512`.
+            let slot = unsafe { AtomicU64::from_ptr(base_ptr.wrapping_add(idx)) };
             if slot.load(Ordering::Relaxed) != 0 {
                 let va = table_base + (idx as u64) * span;
                 if !f(va, slot) {
@@ -1175,13 +1179,13 @@ fn walk_ptes_level(
 }
 
 struct PruneBatch {
-    frames: [u64; 64],
+    frames: [Pa; 64],
     len: usize,
     flush_tlb: bool,
 }
 
 impl PruneBatch {
-    fn push(&mut self, pa: u64) {
+    fn push(&mut self, pa: Pa) {
         self.frames[self.len] = pa;
         self.len += 1;
         if self.len == self.frames.len() {
@@ -1207,7 +1211,7 @@ impl PruneBatch {
     }
 }
 
-fn table_all_zero(table: u64) -> bool {
+fn table_all_zero(table: Pa) -> bool {
     let tables = UserTables;
     for idx in 0..512 {
         if tables.read(table, idx) != 0 {
@@ -1222,7 +1226,7 @@ fn table_all_zero(table: u64) -> bool {
 /// now completely empty and can be detached by its parent.
 fn prune_level(
     arch_pt: &impl Arch,
-    table: u64,
+    table: Pa,
     level: u8,
     table_base: u64,
     lo: u64,
@@ -1258,7 +1262,7 @@ fn prune_level(
 
 /// Recursively free all non-leaf child page tables under `table` (at `level`,
 /// inspecting slots `0..slots`). Leaf data frames are NOT freed here.
-fn free_subtables(arch_pt: &impl Arch, table: u64, level: u8, slots: usize) {
+fn free_subtables(arch_pt: &impl Arch, table: Pa, level: u8, slots: usize) {
     if level == 0 {
         return;
     }

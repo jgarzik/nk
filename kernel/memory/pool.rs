@@ -71,13 +71,11 @@ impl<T> FrameVec<T> {
             return false;
         };
         let fresh = phys_to_virt(pa).cast::<T>();
-        // SAFETY: fresh, zeroed frames for `cap` elements; the old array
-        // holds `len`, moved bitwise and then given back.
-        unsafe {
-            if !self.ptr.is_null() {
-                core::ptr::copy_nonoverlapping(self.ptr, fresh, self.len);
-                free_frames(direct_to_phys(self.ptr.cast()), Self::pages(self.cap));
-            }
+        if !self.ptr.is_null() {
+            // SAFETY: fresh, zeroed frames for `cap` elements; copy `len` elements bitwise.
+            unsafe { core::ptr::copy_nonoverlapping(self.ptr, fresh, self.len) };
+            // SAFETY: old array was copied into `fresh` and is no longer referenced.
+            unsafe { free_frames(direct_to_phys(self.ptr.cast()), Self::pages(self.cap)) };
         }
         self.ptr = fresh;
         self.cap = PAGE_SIZE * Self::pages(cap) / size_of::<T>();
@@ -210,12 +208,13 @@ impl Pool {
             .arenas
             .as_slice()
             .partition_point(|(b, _)| *b < base as usize);
-        // SAFETY: room was reserved for one more; the tail moves up one.
-        unsafe {
-            let p = self.arenas.ptr;
-            core::ptr::copy(p.add(at), p.add(at + 1), len - at);
-            p.add(at).write((base as usize, arena));
-        }
+        let p = self.arenas.ptr;
+        let src = p.wrapping_add(at);
+        let dst = p.wrapping_add(at + 1);
+        // SAFETY: room was reserved for `len + 1` elements; shift tail right by one.
+        unsafe { core::ptr::copy(src, dst, len - at) };
+        // SAFETY: `src` is now an uninitialized slot ready for the new arena entry.
+        unsafe { src.write((base as usize, arena)) };
         self.arenas.len = len + 1;
         Some(at)
     }
@@ -441,11 +440,10 @@ pub(crate) fn self_test() -> Result<(), &'static str> {
     if small as usize % 16 != 0 || large as usize % PAGE_SIZE != 0 {
         return Err("small blocks must be 16-byte aligned and large ones page aligned");
     }
-    // SAFETY: both blocks were just allocated with at least these sizes.
-    unsafe {
-        core::ptr::write_bytes(small, 0x11, 100);
-        core::ptr::write_bytes(large, 0x22, 3 * PAGE_SIZE + 1);
-    }
+    // SAFETY: `small` was just allocated with at least 100 bytes.
+    unsafe { core::ptr::write_bytes(small, 0x11, 100) };
+    // SAFETY: `large` was just allocated with at least `3 * PAGE_SIZE + 1` bytes.
+    unsafe { core::ptr::write_bytes(large, 0x22, 3 * PAGE_SIZE + 1) };
     let now = usage();
     if (now.blocks, now.bytes) != (before.blocks + 2, before.bytes + 100 + 3 * PAGE_SIZE + 1) {
         return Err("usage does not account for the allocations");
@@ -472,9 +470,9 @@ pub(crate) fn self_test() -> Result<(), &'static str> {
     }
     // An overrun must be reported at free time.
     let victim = alloc(24, TAG);
-    // SAFETY: deliberately writes one byte past a 24-byte block; the
-    // allocator keeps at least 8 guard bytes there for exactly this.
-    unsafe { victim.add(24).write(0) };
+    // SAFETY: allocator keeps at least 8 guard bytes past the 24-byte block;
+    // deliberately corrupts the first guard byte to verify overrun detection.
+    unsafe { victim.wrapping_add(24).write(0) };
     // SAFETY: pool block is uniquely owned and no longer referenced.
     if unsafe { free(victim) } != Err(PoolError::Overrun { tag: TAG, size: 24 }) {
         return Err("overrun was not detected");
@@ -870,14 +868,14 @@ impl<T> Deref for PoolArc<T> {
 
 impl<T> Drop for PoolArc<T> {
     fn drop(&mut self) {
-        // SAFETY: `self` owns one strong count; when it transitions `1 -> 0` the
-        // Acquire fence synchronizes with all prior Release decrements before
-        // reclaiming the underlying `PoolBox<PoolArcInner<T>>`.
-        unsafe {
-            if self.inner.as_ref().count.fetch_sub(1, Ordering::Release) == 1 {
-                core::sync::atomic::fence(Ordering::Acquire);
-                drop(PoolBox::from_raw(self.inner.as_ptr()));
-            }
+        // SAFETY: `self` owns one strong count keeping `self.inner` live.
+        let prev = unsafe { self.inner.as_ref() }
+            .count
+            .fetch_sub(1, Ordering::Release);
+        if prev == 1 {
+            core::sync::atomic::fence(Ordering::Acquire);
+            // SAFETY: strong count reached 0 after Acquire fence; reclaim `PoolBox`.
+            drop(unsafe { PoolBox::from_raw(self.inner.as_ptr()) });
         }
     }
 }
@@ -1050,11 +1048,10 @@ pub(crate) fn variants_test() -> Result<u32, &'static str> {
             if block as usize % align != 0 {
                 return Err("a block is not aligned as its size requires");
             }
-            // SAFETY: a fresh block of `size` bytes, freed once.
-            unsafe {
-                block.cast::<u8>().write_bytes(0x5A, size);
-                ExFreePool(block);
-            }
+            // SAFETY: fresh block of `size` bytes exclusively owned by this test.
+            unsafe { block.cast::<u8>().write_bytes(0x5A, size) };
+            // SAFETY: `block` was allocated above and is freed once.
+            unsafe { ExFreePool(block) };
             blocks += 1;
         }
     }

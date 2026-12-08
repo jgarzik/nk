@@ -56,11 +56,6 @@ const TAG_SCM: u32 = u32::from_le_bytes(*b"CcSc");
 const TAG_PCM: u32 = u32::from_le_bytes(*b"CcPc");
 const TAG_BCB: u32 = u32::from_le_bytes(*b"CcBc");
 
-/// `STATUS_UNEXPECTED_MM_CREATE_ERR`, `_MAP_ERROR`, `_EXTEND_ERR`.
-pub(crate) const STATUS_UNEXPECTED_MM_CREATE_ERR: NTSTATUS = 0xC000_00EA_u32 as NTSTATUS;
-pub(crate) const STATUS_UNEXPECTED_MM_MAP_ERROR: NTSTATUS = 0xC000_00EB_u32 as NTSTATUS;
-pub(crate) const STATUS_UNEXPECTED_MM_EXTEND_ERR: NTSTATUS = 0xC000_00EC_u32 as NTSTATUS;
-
 /// A shared cache map's `Flags`, Windows' values.
 pub(crate) mod flag {
     pub(crate) const DISABLE_READ_AHEAD: u32 = 0x1;
@@ -229,17 +224,26 @@ impl Master {
     pub(crate) unsafe fn take_waiters_for(&mut self, sop: Sop) -> *mut LifecycleWaiter {
         let mut woken = core::ptr::null_mut();
         let mut cursor = &raw mut self.waiters;
-        // SAFETY: per caller contract.
-        unsafe {
-            while !(*cursor).is_null() {
-                let node = *cursor;
-                if (*node).sop == sop {
-                    *cursor = (*node).next;
-                    (*node).next = woken;
-                    woken = node;
-                } else {
-                    cursor = &raw mut (*node).next;
-                }
+        loop {
+            // SAFETY: `cursor` points to `self.waiters` or a live queued `LifecycleWaiter::next` under `MASTER`.
+            let node = unsafe { *cursor };
+            if node.is_null() {
+                break;
+            }
+            // SAFETY: `node` is a live `LifecycleWaiter` on `self.waiters` under `MASTER`.
+            let node_sop = unsafe { (*node).sop };
+            if node_sop == sop {
+                // SAFETY: `node` is a live `LifecycleWaiter` on `self.waiters` under `MASTER`.
+                let next = unsafe { (*node).next };
+                // SAFETY: `cursor` points to the link slot holding `node` under `MASTER`.
+                unsafe { *cursor = next };
+                // SAFETY: `node` was unlinked and is being pushed onto `woken`.
+                unsafe { (*node).next = woken };
+                woken = node;
+            } else {
+                cursor = node
+                    .wrapping_byte_add(core::mem::offset_of!(LifecycleWaiter, next))
+                    .cast();
             }
         }
         woken
@@ -254,12 +258,13 @@ impl Master {
 /// owned by this wake pass.
 pub(crate) unsafe fn wake_lifecycle_waiters(mut head: *mut LifecycleWaiter) {
     while !head.is_null() {
-        // SAFETY: per caller contract; read `next` before waking.
-        unsafe {
-            let next = (*head).next;
-            crate::kcore::wait::set_event_raw((*head).event, 0);
-            head = next;
-        }
+        // SAFETY: `head` is a live `LifecycleWaiter` owned by this wake pass; read `next` first.
+        let next = unsafe { (*head).next };
+        // SAFETY: `head` remains live until its event is signalled.
+        let event = unsafe { (*head).event };
+        // SAFETY: `event` is the live waiter event belonging to `head`.
+        unsafe { crate::kcore::wait::set_event_raw(event, 0) };
+        head = next;
     }
 }
 
@@ -346,15 +351,6 @@ pub(crate) unsafe fn or_raise<T>(context: *mut Context, r: Result<T, NTSTATUS>) 
     }
 }
 
-/// `STATUS_INVALID_USER_BUFFER`, what a fault on a caller's buffer
-/// becomes; `STATUS_UNEXPECTED_IO_ERROR`, what a status a file system
-/// would not expect does.
-pub(crate) const STATUS_INVALID_USER_BUFFER: NTSTATUS = 0xC000_00E8_u32 as NTSTATUS;
-pub(crate) const STATUS_UNEXPECTED_IO_ERROR: NTSTATUS = 0xC000_00E9_u32 as NTSTATUS;
-
-/// `STATUS_CACHE_MANAGER_CALLBACK_NEEDED` (`0xC000A008`).
-const STATUS_CACHE_MANAGER_CALLBACK_NEEDED: NTSTATUS = 0xC000_A008u32 as NTSTATUS;
-
 impl Scm {
     /// Invoke the stream's registered WAL `FlushToLsn` callback (if any) before
     /// flushing dirty logged pages up to `lsn` to disk.
@@ -395,8 +391,10 @@ pub(crate) unsafe extern "C" fn CcSetLogHandleForFileEx(
     if file.is_null() {
         return;
     }
-    // SAFETY: per caller contract.
-    let Some(scm) = (unsafe { scm_of(file).as_ref() }) else {
+    // SAFETY: `file` is a live `FILE_OBJECT` from `CcSetLogHandleForFileEx`.
+    let scm_ptr = unsafe { scm_of(file) };
+    // SAFETY: the caller keeps `file` cached for the duration of `CcSetLogHandleForFileEx`.
+    let Some(scm) = (unsafe { scm_ptr.as_ref() }) else {
         return;
     };
     let mut m = MASTER.lock();
@@ -510,7 +508,7 @@ pub(crate) unsafe extern "C" fn CcGetDirtyPages(
                                 let old = b.oldest_lsn.read(&d);
                                 let new = b.newest_lsn.read(&d);
                                 drop(d);
-                                entries.push((b.file_offset as i64, b.byte_length, old, new));
+                                entries.push((b.file_offset().as_i64(), b.byte_length(), old, new));
                             }
                         }
                     });
@@ -653,8 +651,10 @@ pub(crate) fn io_status(status: NTSTATUS) -> NTSTATUS {
 /// # Safety
 /// `file` is a live file object.
 pub(crate) unsafe fn pcm_of(file: *mut FILE_OBJECT) -> Option<&'static Pcm> {
-    // SAFETY: per the contract; the field is the cache manager's.
-    unsafe { (*file).PrivateCacheMap.cast::<Pcm>().as_ref() }
+    // SAFETY: `file` is a live `FILE_OBJECT` from the caller.
+    let pcm = unsafe { (*file).PrivateCacheMap.cast::<Pcm>() };
+    // SAFETY: `PrivateCacheMap` is null or a live `Pcm` owned by the cache manager.
+    unsafe { pcm.as_ref() }
 }
 
 /// Counted ownership handle for one `Scm::refs` increment.
@@ -781,8 +781,11 @@ impl Scm {
         f: impl FnOnce(&mut alloc::vec::Vec<BcbSlot>, &mut Mbcb) -> R,
     ) -> R {
         let _guard = self.bcb_lock.lock();
-        // SAFETY: `bcb_lock` guards both; the references end with `f`.
-        unsafe { f(&mut *self.bcbs.get(), &mut *self.mbcb.get()) }
+        // SAFETY: `bcb_lock` gives exclusive access to `self.bcbs` for the duration of `f`.
+        let bcbs = unsafe { &mut *self.bcbs.get() };
+        // SAFETY: `bcb_lock` gives exclusive access to `self.mbcb` for the duration of `f`.
+        let mbcb = unsafe { &mut *self.mbcb.get() };
+        f(bcbs, mbcb)
     }
 
     /// The first private map on the list, or null. Under [`MASTER`].
@@ -794,19 +797,21 @@ impl Scm {
     /// stream file object (`FsContext2` null).
     fn file_kind(file: &ObRef<FILE_OBJECT>) -> (u8, bool) {
         let raw = file.as_ptr();
-        // SAFETY: `file` owns a live `FILE_OBJECT` whose `FsContext` is null or
-        // a valid `FSRTL_COMMON_FCB_HEADER`.
-        unsafe {
-            let header = (*raw)
+        // SAFETY: `file` owns a live `FILE_OBJECT`.
+        let header = unsafe {
+            (*raw)
                 .FsContext
-                .cast::<nk_ntabi::fsrtl::FSRTL_COMMON_FCB_HEADER>();
-            let flags2 = if header.is_null() {
-                0
-            } else {
-                (&raw const (*header).Flags2).read()
-            };
-            (flags2, (*raw).FsContext2.is_null())
-        }
+                .cast::<nk_ntabi::fsrtl::FSRTL_COMMON_FCB_HEADER>()
+        };
+        let flags2 = if header.is_null() {
+            0
+        } else {
+            // SAFETY: `header` is a live non-null `FSRTL_COMMON_FCB_HEADER` attached to `file`.
+            unsafe { (*header).Flags2 }
+        };
+        // SAFETY: `file` owns a live `FILE_OBJECT`.
+        let is_stream = unsafe { (*raw).FsContext2.is_null() };
+        (flags2, is_stream)
     }
 }
 
@@ -816,16 +821,17 @@ impl Scm {
 /// `file` is a live file object whose file system set its section
 /// object pointers.
 pub(crate) unsafe fn scm_of(file: *mut FILE_OBJECT) -> *mut Scm {
-    // SAFETY: per the contract; the pointer is the cache manager's.
-    unsafe {
-        let sop = (*file)
+    // SAFETY: `file` is a live `FILE_OBJECT` from the caller.
+    let sop = unsafe {
+        (*file)
             .SectionObjectPointer
-            .cast::<SECTION_OBJECT_POINTERS>();
-        if sop.is_null() {
-            return core::ptr::null_mut();
-        }
-        (&raw const (*sop).SharedCacheMap).read().cast()
+            .cast::<SECTION_OBJECT_POINTERS>()
+    };
+    if sop.is_null() {
+        return core::ptr::null_mut();
     }
+    // SAFETY: `sop` is a live non-null `SECTION_OBJECT_POINTERS` attached to `file`.
+    unsafe { (*sop).SharedCacheMap.cast() }
 }
 
 /// The shared cache map of a file a file system calls the cache manager
@@ -834,8 +840,10 @@ pub(crate) unsafe fn scm_of(file: *mut FILE_OBJECT) -> *mut Scm {
 /// # Safety
 /// As [`scm_of`]; the file system keeps the file cached while it calls.
 pub(crate) unsafe fn cached(file: *mut FILE_OBJECT, routine: &str) -> &'static Scm {
-    // SAFETY: per the contract.
-    match unsafe { scm_of(file).as_ref() } {
+    // SAFETY: `file` is a live `FILE_OBJECT` from the caller.
+    let scm = unsafe { scm_of(file) };
+    // SAFETY: the caller keeps `file` cached for the duration of this call.
+    match unsafe { scm.as_ref() } {
         Some(scm) => scm,
         None => cache_manager_bugcheck(format_args!(
             "{routine} on file object {file:p}, which is not cached"

@@ -92,36 +92,70 @@ use crate::object::object::ObRef;
 const TAG_NESTING: u32 = u32::from_le_bytes(*b"FsNe");
 use nk_ntabi::fsrtl::*;
 
-/// Take the lock that guards a header's `FilterContexts`: its push
-/// lock, in a critical region, or the file system's fast mutex in a
-/// header too old to have a push lock.
+/// Free an executive pool block previously allocated by `pool::alloc*`,
+/// bugchecking on double-free or corruption.
 ///
 /// # Safety
-/// `header` is an initialised advanced header, at or below `APC_LEVEL`.
-unsafe fn lock_contexts(header: *mut FSRTL_ADVANCED_FCB_HEADER) {
-    // SAFETY: per the contract; the lock is where the version says.
-    unsafe {
-        if fcb_header_version((*header).Common.ReservedAndVersion) >= FSRTL_FCB_HEADER_V1 {
+/// `block` came from `crate::memory::pool::alloc*` and is no longer referenced.
+pub(super) unsafe fn free_pool(block: *mut u8) {
+    // SAFETY: caller transfers sole ownership of a live executive pool block.
+    if let Err(e) = unsafe { crate::memory::pool::free(block) } {
+        debug::bugcheck(format_args!("fsrtl: freeing {block:p}: {e:?}"));
+    }
+}
+
+/// Which lock a stream header's `FilterContexts` uses, captured on acquisition
+/// so release always matches even if a driver mutates header fields.
+enum ContextLock {
+    PushLock(*mut nk_ntabi::ex::EX_PUSH_LOCK),
+    FastMutex(*mut nk_ntabi::ke::FAST_MUTEX),
+}
+
+/// RAII guard for an `FSRTL_ADVANCED_FCB_HEADER`'s `FilterContexts` lock.
+#[must_use]
+pub(super) struct ContextLockGuard(ContextLock);
+
+impl ContextLockGuard {
+    /// Take the lock that guards `header`'s `FilterContexts`: its push lock
+    /// inside a critical region for V1+ headers, or the file system's fast
+    /// mutex for V0 headers.
+    ///
+    /// # Safety
+    /// `header` is an initialized advanced FCB header, at or below `APC_LEVEL`.
+    pub(super) unsafe fn acquire(header: *mut FSRTL_ADVANCED_FCB_HEADER) -> Self {
+        // SAFETY: `header` is an initialized advanced FCB header at `<= APC_LEVEL`.
+        let version = fcb_header_version(unsafe { (*header).Common.ReservedAndVersion });
+        if version >= FSRTL_FCB_HEADER_V1 {
             mutex::enter_critical_region();
-            pushlock::ExAcquirePushLockExclusiveEx(&raw mut (*header).PushLock, 0);
+            let pl = header
+                .cast::<u8>()
+                .wrapping_add(core::mem::offset_of!(FSRTL_ADVANCED_FCB_HEADER, PushLock))
+                .cast::<nk_ntabi::ex::EX_PUSH_LOCK>();
+            // SAFETY: `pl` is `header.PushLock`, acquired inside a critical region at `<= APC_LEVEL`.
+            unsafe { pushlock::ExAcquirePushLockExclusiveEx(pl, 0) };
+            Self(ContextLock::PushLock(pl))
         } else {
-            mutex::ExAcquireFastMutex((*header).FastMutex);
+            // SAFETY: `header` is an initialized V0 advanced FCB header with a live `FastMutex`.
+            let fm = unsafe { (*header).FastMutex };
+            // SAFETY: `fm` is the initialized `FAST_MUTEX` of `header` at `<= APC_LEVEL`.
+            unsafe { mutex::ExAcquireFastMutex(fm) };
+            Self(ContextLock::FastMutex(fm))
         }
     }
 }
 
-/// Give up what [`lock_contexts`] took.
-///
-/// # Safety
-/// The caller holds the lock of this header.
-unsafe fn unlock_contexts(header: *mut FSRTL_ADVANCED_FCB_HEADER) {
-    // SAFETY: per the contract.
-    unsafe {
-        if fcb_header_version((*header).Common.ReservedAndVersion) >= FSRTL_FCB_HEADER_V1 {
-            pushlock::ExReleasePushLockEx(&raw mut (*header).PushLock, 0);
-            mutex::leave_critical_region();
-        } else {
-            mutex::ExReleaseFastMutex((*header).FastMutex);
+impl Drop for ContextLockGuard {
+    fn drop(&mut self) {
+        match self.0 {
+            ContextLock::PushLock(pl) => {
+                // SAFETY: `pl` was acquired exclusively inside a critical region by `acquire`.
+                unsafe { pushlock::ExReleasePushLockEx(pl, 0) };
+                mutex::leave_critical_region();
+            }
+            ContextLock::FastMutex(fm) => {
+                // SAFETY: `fm` was acquired by `acquire`.
+                unsafe { mutex::ExReleaseFastMutex(fm) };
+            }
         }
     }
 }
@@ -152,45 +186,70 @@ unsafe fn unlock_contexts(header: *mut FSRTL_ADVANCED_FCB_HEADER) {
 pub(crate) unsafe extern "C" fn FsRtlTeardownPerStreamContexts(
     header: *mut FSRTL_ADVANCED_FCB_HEADER,
 ) {
-    // SAFETY: per the contract; the driver's memory is read and written
-    // field by field, never borrowed.
-    unsafe {
-        if (*header).Common.Flags & FSRTL_FLAG_ADVANCED_HEADER == 0
-            || (*header).Common.Flags2 & FSRTL_FLAG2_SUPPORTS_FILTER_CONTEXTS == 0
-        {
-            return;
-        }
-        let head = &raw mut (*header).FilterContexts;
-        if (*head).Flink == head {
-            return;
-        }
-        lock_contexts(header);
-        loop {
-            let entry = (*head).Flink;
+    // SAFETY: `header` is a live `FSRTL_ADVANCED_FCB_HEADER` read field by field.
+    let flags = unsafe { (*header).Common.Flags };
+    // SAFETY: `header` is a live `FSRTL_ADVANCED_FCB_HEADER` read field by field.
+    let flags2 = unsafe { (*header).Common.Flags2 };
+    if flags & FSRTL_FLAG_ADVANCED_HEADER == 0 || flags2 & FSRTL_FLAG2_SUPPORTS_FILTER_CONTEXTS == 0
+    {
+        return;
+    }
+    let head = header
+        .cast::<u8>()
+        .wrapping_add(core::mem::offset_of!(
+            FSRTL_ADVANCED_FCB_HEADER,
+            FilterContexts
+        ))
+        .cast::<nk_ntabi::ke::LIST_ENTRY>();
+    // SAFETY: `header` is an initialized advanced FCB header whose list is checked unlocked first.
+    if unsafe { (*head).Flink } == head {
+        return;
+    }
+    loop {
+        let context = {
+            // SAFETY: `header` is an initialized advanced FCB header at `<= APC_LEVEL`.
+            let _lock = unsafe { ContextLockGuard::acquire(header) };
+            // SAFETY: `_lock` exclusively protects `header.FilterContexts`.
+            let entry = unsafe { (*head).Flink };
             if entry == head {
                 break;
             }
-            let next = (*entry).Flink;
-            if (*entry).Blink != head || (*next).Blink != entry {
+            // SAFETY: `entry` is the head node of `header.FilterContexts` under `_lock`.
+            let next = unsafe { (*entry).Flink };
+            // SAFETY: `entry` is the head node of `header.FilterContexts` under `_lock`.
+            let entry_blink = unsafe { (*entry).Blink };
+            // SAFETY: `next` is the successor node (or sentinel) under `_lock`.
+            let next_blink = unsafe { (*next).Blink };
+            if entry_blink != head || next_blink != entry {
                 debug::bugcheck(format_args!(
                     "0x00000139 KERNEL_SECURITY_CHECK_FAILURE: the stream contexts of the \
                      header at {header:p} are not a list at {entry:p} (parameters 0x3, 0, 0, 0)"
                 ));
             }
-            (*head).Flink = next;
-            (*next).Blink = head;
+            // SAFETY: `_lock` exclusively protects `header.FilterContexts`.
+            unsafe { (*head).Flink = next };
+            // SAFETY: `next` is the new head node (or sentinel) under `_lock`.
+            unsafe { (*next).Blink = head };
             // `Links` is a context's first field.
-            let context = entry.cast::<FSRTL_PER_STREAM_CONTEXT>();
-            unlock_contexts(header);
-            // The filter's routine, called whatever the field holds, as
-            // Windows calls it. If it raises, this frame is unwound
-            // owing nothing: the context is off the list and no lock is
-            // held.
-            let free = (&raw const (*context).FreeCallback).cast::<usize>().read();
+            entry.cast::<FSRTL_PER_STREAM_CONTEXT>()
+        };
+        // The filter's routine, called whatever the field holds, as
+        // Windows calls it. `_lock` was dropped above so if it raises,
+        // this frame is unwound owing nothing: the context is off the
+        // list and no lock is held.
+        let free_ptr = context
+            .cast::<u8>()
+            .wrapping_add(core::mem::offset_of!(
+                FSRTL_PER_STREAM_CONTEXT,
+                FreeCallback
+            ))
+            .cast::<usize>();
+        // SAFETY: `context` is the unlinked `FSRTL_PER_STREAM_CONTEXT`.
+        let free = unsafe { free_ptr.read() };
+        // SAFETY: `free` is the filter's `FreeCallback` invoked outside the header lock via SEH.
+        unsafe {
             seh::call(free, [context.addr(), 0, 0, 0], &Guard::Nothing);
-            lock_contexts(header);
         }
-        unlock_contexts(header);
     }
 }
 
@@ -235,56 +294,81 @@ pub(crate) unsafe extern "C" fn FsRtlGetVirtualDiskNestingLevel(
     /// `_DISK_FILE_SYSTEM` and `_VIRTUAL_DISK`.
     const ASKED: [u32; 5] = [0x02, 0x03, 0x07, 0x08, 0x24];
     crate::kcore::irql::expect_passive("FsRtlGetVirtualDiskNestingLevel");
-    // SAFETY: per the contract. The event, status block and answer are
-    // in a pool block that stays until the request has been seen to
-    // complete, or for good if its driver kept it.
+    // SAFETY: `level` is a caller-supplied writable `u32` output pointer.
+    unsafe { level.write(0) };
+    if !flags.is_null() {
+        // SAFETY: `flags` is a non-null caller-supplied writable `u32` output pointer.
+        unsafe { flags.write(0) };
+    }
+    // SAFETY: `device` is a live `DEVICE_OBJECT` supplied by the caller.
+    let device_type = unsafe { (*device).DeviceType };
+    if !ASKED.contains(&device_type) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    /// What the request writes back: its event, status and answer.
+    #[repr(C)]
+    struct Waiting {
+        done: KEVENT,
+        status_block: IO_STATUS_BLOCK,
+        answer: [u8; 0x14],
+    }
+    let waiting = crate::memory::pool::alloc(size_of::<Waiting>(), TAG_NESTING).cast::<Waiting>();
+    if waiting.is_null() {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    let wbase = waiting.cast::<u8>();
+    let done = wbase
+        .wrapping_add(core::mem::offset_of!(Waiting, done))
+        .cast::<KEVENT>();
+    // SAFETY: `done` points to the `KEVENT` slot inside the fresh pool allocation `waiting`.
     unsafe {
-        level.write(0);
-        if !flags.is_null() {
-            flags.write(0);
-        }
-        if !ASKED.contains(&(*device).DeviceType) {
-            return STATUS_INVALID_PARAMETER;
-        }
-        /// What the request writes back: its event, status and answer.
-        #[repr(C)]
-        struct Waiting {
-            done: KEVENT,
-            status_block: IO_STATUS_BLOCK,
-            answer: [u8; 0x14],
-        }
-        let waiting =
-            crate::memory::pool::alloc(size_of::<Waiting>(), TAG_NESTING).cast::<Waiting>();
-        if waiting.is_null() {
-            return STATUS_INSUFFICIENT_RESOURCES;
-        }
-        let done = &raw mut (*waiting).done;
-        crate::kcore::wait::init_event_raw(done, crate::kcore::EventKind::Notification, false);
-        (&raw mut (*waiting).status_block).write(IO_STATUS_BLOCK {
+        crate::kcore::wait::init_event_raw(done, crate::kcore::EventKind::Notification, false)
+    };
+    let status_block = wbase
+        .wrapping_add(core::mem::offset_of!(Waiting, status_block))
+        .cast::<IO_STATUS_BLOCK>();
+    // SAFETY: `status_block` points to the writable `IO_STATUS_BLOCK` slot inside `waiting`.
+    unsafe {
+        status_block.write(IO_STATUS_BLOCK {
             Status: STATUS_PENDING,
             Information: 0,
-        });
-        let held = ObRef::adopt(crate::io::device::IoGetAttachedDeviceReference(device).cast());
-        let top = held.cast::<nk_ntabi::io::DEVICE_OBJECT>();
-        let request = crate::io::build::IoBuildDeviceIoControlRequest(
+        })
+    };
+    // SAFETY: `device` is a live `DEVICE_OBJECT`; returns a referenced attached device.
+    let attached = unsafe { crate::io::device::IoGetAttachedDeviceReference(device) };
+    // SAFETY: `attached` holds a fresh object reference from `IoGetAttachedDeviceReference`.
+    let held = unsafe { ObRef::adopt(attached.cast()) };
+    let top = held.cast::<nk_ntabi::io::DEVICE_OBJECT>();
+    let answer_ptr = wbase
+        .wrapping_add(core::mem::offset_of!(Waiting, answer))
+        .cast::<[u8; 0x14]>();
+    // SAFETY: `top` is a referenced device and `answer_ptr`/`done`/`status_block` live in `waiting`.
+    let request = unsafe {
+        crate::io::build::IoBuildDeviceIoControlRequest(
             IOCTL_STORAGE_GET_NESTING,
             top,
             core::ptr::null_mut(),
             0,
-            (&raw mut (*waiting).answer).cast(),
+            answer_ptr.cast(),
             0x14,
             0,
             done,
-            &raw mut (*waiting).status_block,
-        );
-        if request.is_null() {
-            crate::memory::pool::free(waiting.cast()).ok();
-            return STATUS_INSUFFICIENT_RESOURCES;
-        }
-        let was_enabled = crate::process::IoSetThreadHardErrorMode(0);
-        let returned = crate::io::irp::IofCallDriver(top, request);
-        crate::process::IoSetThreadHardErrorMode(was_enabled);
-        if returned != STATUS_PENDING && crate::kcore::wait::read_state_event_raw(done) == 0 {
+            status_block,
+        )
+    };
+    if request.is_null() {
+        // SAFETY: `waiting` came from `pool::alloc` and no IRP references it.
+        unsafe { free_pool(waiting.cast()) };
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    let was_enabled = crate::process::IoSetThreadHardErrorMode(0);
+    // SAFETY: `top` is a referenced device and `request` is a freshly built `IRP`.
+    let returned = unsafe { crate::io::irp::IofCallDriver(top, request) };
+    crate::process::IoSetThreadHardErrorMode(was_enabled);
+    if returned != STATUS_PENDING {
+        // SAFETY: `done` is an initialized `KEVENT` in `waiting`.
+        let signaled = unsafe { crate::kcore::wait::read_state_event_raw(done) };
+        if signaled == 0 {
             // The driver may still complete the request, or pass it
             // down: the block it writes and the stack it names stay
             // (as `io::stack` leaves a request).
@@ -296,23 +380,29 @@ pub(crate) unsafe extern "C" fn FsRtlGetVirtualDiskNestingLevel(
             held.into_raw();
             return returned;
         }
-        crate::kcore::wait::wait(Some(done.cast()), None);
-        drop(held);
-        let status = (&raw const (*waiting).status_block).read().Status;
-        let answer = (*waiting).answer;
-        crate::memory::pool::free(waiting.cast()).ok();
-        if !nt_success(status) {
-            return status;
-        }
-        // `STORAGE_DEPENDENCY_INFO` / nesting response: `level` at +0, `flags` at +4.
-        let got_level = u32::from_le_bytes([answer[0], answer[1], answer[2], answer[3]]);
-        let got_flags = u32::from_le_bytes([answer[4], answer[5], answer[6], answer[7]]);
-        level.write(got_level);
-        if !flags.is_null() {
-            flags.write(got_flags);
-        }
-        STATUS_SUCCESS
     }
+    // SAFETY: `done` is an initialized `KEVENT` and caller is at `PASSIVE_LEVEL`.
+    unsafe { crate::kcore::wait::wait(Some(done.cast()), None) };
+    drop(held);
+    // SAFETY: `status_block` was initialized before dispatch and completed before `done` signaled.
+    let status = unsafe { status_block.read() }.Status;
+    // SAFETY: `answer_ptr` points to the completed response buffer inside `waiting`.
+    let answer = unsafe { answer_ptr.read() };
+    // SAFETY: the IRP has completed and no other reference to `waiting` remains.
+    unsafe { free_pool(waiting.cast()) };
+    if !nt_success(status) {
+        return status;
+    }
+    // `STORAGE_DEPENDENCY_INFO` / nesting response: `level` at +0, `flags` at +4.
+    let got_level = u32::from_le_bytes([answer[0], answer[1], answer[2], answer[3]]);
+    let got_flags = u32::from_le_bytes([answer[4], answer[5], answer[6], answer[7]]);
+    // SAFETY: `level` is a caller-supplied writable `u32` output pointer.
+    unsafe { level.write(got_level) };
+    if !flags.is_null() {
+        // SAFETY: `flags` is a non-null caller-supplied writable `u32` output pointer.
+        unsafe { flags.write(got_flags) };
+    }
+    STATUS_SUCCESS
 }
 
 /// [`FsRtlQueryMaximumVirtualDiskNestingLevel`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtlquerymaximumvirtualdisknestinglevel):
@@ -330,13 +420,14 @@ pub(crate) unsafe extern "C" fn FsRtlCancellableWaitForSingleObject(
     timeout: *const i64,
     _irp: *mut nk_ntabi::io::IRP,
 ) -> nk_ntabi::status::NTSTATUS {
-    // SAFETY: per the contract.
-    unsafe {
-        crate::kcore::wait::wait(
-            Some(object.cast()),
-            (!timeout.is_null()).then(|| timeout.read_unaligned()),
-        ) as i32
-    }
+    let timeout_val = if timeout.is_null() {
+        None
+    } else {
+        // SAFETY: `timeout` is a non-null caller-supplied readable `i64`.
+        Some(unsafe { timeout.read_unaligned() })
+    };
+    // SAFETY: `object` is a live dispatcher object supplied by the caller.
+    unsafe { crate::kcore::wait::wait(Some(object.cast()), timeout_val) as i32 }
 }
 
 /// [`FsRtlCancellableWaitForMultipleObjects`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtlcancellablewaitformultipleobjects).
@@ -458,27 +549,25 @@ pub(crate) unsafe extern "C" fn FsRtlCreateSectionForDataScan(
         return st_h;
     }
     if !section_file_size.is_null() {
-        // SAFETY: read `FileSize` from `FsContext` common header if present.
-        let sz = unsafe {
-            let fsc = (*file_object)
-                .FsContext
-                .cast::<nk_ntabi::fsrtl::FSRTL_COMMON_FCB_HEADER>();
-            if !fsc.is_null() {
-                (*fsc).FileSize
-            } else if !maximum_size.is_null() {
-                maximum_size.read_unaligned()
-            } else {
-                0
-            }
+        // SAFETY: `file_object` is a non-null live `FILE_OBJECT`.
+        let fsc =
+            unsafe { (*file_object).FsContext }.cast::<nk_ntabi::fsrtl::FSRTL_COMMON_FCB_HEADER>();
+        let sz = if !fsc.is_null() {
+            // SAFETY: `fsc` is the live `FSRTL_COMMON_FCB_HEADER` for `file_object`.
+            unsafe { (*fsc).FileSize }
+        } else if !maximum_size.is_null() {
+            // SAFETY: `maximum_size` is a non-null caller-supplied readable `i64`.
+            unsafe { maximum_size.read_unaligned() }
+        } else {
+            0
         };
-        // SAFETY: caller-supplied writable pointer.
+        // SAFETY: `section_file_size` is a non-null caller-supplied writable pointer.
         unsafe { section_file_size.write_unaligned(sz) };
     }
-    // SAFETY: caller-supplied writable pointers.
-    unsafe {
-        section_handle.write_unaligned(handle_out.as_raw());
-        section_object.write_unaligned(sec_obj);
-    }
+    // SAFETY: `section_handle` is a non-null caller-supplied writable pointer.
+    unsafe { section_handle.write_unaligned(handle_out.as_raw()) };
+    // SAFETY: `section_object` is a non-null caller-supplied writable pointer.
+    unsafe { section_object.write_unaligned(sec_obj) };
     STATUS_SUCCESS
 }
 
@@ -492,8 +581,6 @@ pub(crate) unsafe extern "C" fn FsRtlValidateReparsePointBuffer(
     reparse_buffer: *const u8,
 ) -> nk_ntabi::status::NTSTATUS {
     use nk_ntabi::status::*;
-    const STATUS_IO_REPARSE_DATA_INVALID: NTSTATUS = 0xC000_0275u32 as i32;
-    const STATUS_IO_REPARSE_TAG_INVALID: NTSTATUS = 0xC000_0276u32 as i32;
     const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
     const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
 
@@ -620,18 +707,16 @@ pub(crate) unsafe extern "C" fn FsRtlHeatLogIo(
 ) -> nk_ntabi::status::NTSTATUS {
     use nk_ntabi::io::{IRP_MJ_FILE_SYSTEM_CONTROL, IRP_MJ_READ, IRP_MJ_WRITE};
     use nk_ntabi::status::*;
-    const STATUS_INVALID_PARAMETER_2: NTSTATUS = 0xC000_00F0u32 as i32;
     if irp_ptr.is_null() {
         return STATUS_INVALID_PARAMETER_2;
     }
-    // SAFETY: live IRP.
-    let major = unsafe {
-        let loc = (*irp_ptr).CurrentStackLocation;
-        if loc.is_null() {
-            return STATUS_INVALID_PARAMETER_2;
-        }
-        (*loc).MajorFunction
-    };
+    // SAFETY: `irp_ptr` is a non-null live `IRP`.
+    let loc = unsafe { (*irp_ptr).CurrentStackLocation };
+    if loc.is_null() {
+        return STATUS_INVALID_PARAMETER_2;
+    }
+    // SAFETY: `loc` is the live current `IO_STACK_LOCATION` of `irp_ptr`.
+    let major = unsafe { (*loc).MajorFunction };
     if !matches!(
         major,
         IRP_MJ_READ | IRP_MJ_WRITE | IRP_MJ_FILE_SYSTEM_CONTROL
@@ -806,11 +891,10 @@ pub(crate) unsafe extern "C" fn FsRtlDeregisterUncProvider(handle: *mut core::ff
         let reg = unsafe { alloc::boxed::Box::from_raw(handle.cast::<UncReg>()) };
         if reg.dev_addr != 0 {
             let dev = core::ptr::with_exposed_provenance_mut::<u8>(reg.dev_addr);
-            // SAFETY: we hold the reference taken in `FsRtlRegisterUncProviderEx2`.
-            unsafe {
-                crate::object::remove_alias(&reg.path, dev);
-                crate::object::object::dereference(dev);
-            }
+            // SAFETY: `dev` is the referenced device object registered under `reg.path`.
+            unsafe { crate::object::remove_alias(&reg.path, dev) };
+            // SAFETY: release the reference taken in `FsRtlRegisterUncProviderEx2`.
+            unsafe { crate::object::object::dereference(dev) };
         }
     }
 }

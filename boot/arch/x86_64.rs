@@ -5,7 +5,7 @@
 //! direct map and the kernel image.
 
 use nk_bootinfo::{BootInfo, Serial};
-use nk_memory::pt;
+use nk_memory::{Pa, pt};
 
 pub(crate) const NAME: &str = "x86_64";
 pub(crate) const MACHINE: u16 = nk_pe::MACHINE_AMD64;
@@ -34,7 +34,7 @@ pub(crate) fn pt_arch(_info: &mut BootInfo) -> Result<PtArch, &'static str> {
 /// Boot services must have been exited. `root` must map the currently
 /// executing code at its present address, `entry` executable, and `stack`
 /// writable; `info` is passed to the kernel as its only argument.
-pub(crate) unsafe fn enter(root: u64, entry: u64, stack: u64, info: u64) -> ! {
+pub(crate) unsafe fn enter(root: Pa, entry: u64, stack: u64, info: u64) -> ! {
     // SAFETY: per the contract above. EFER.NXE must be set before loading
     // tables that use the NX bit, and CR0.WP makes read-only mappings bind
     // the kernel too. The stack is left as a `call` would leave it:
@@ -53,7 +53,7 @@ pub(crate) unsafe fn enter(root: u64, entry: u64, stack: u64, info: u64) -> ! {
             "lea rsp, [r9 - 0x28]",
             "mov rcx, r10",
             "jmp r11",
-            in("r8") root,
+            in("r8") root.raw(),
             in("r9") stack,
             in("r10") info,
             in("r11") entry,

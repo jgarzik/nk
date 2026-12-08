@@ -44,7 +44,7 @@ use nk_ntabi::status::{
 struct ClockConfig {
     /// Physical frame backing `KUSER_SHARED_DATA`, shared read-only into every
     /// user process at `USER_SHARED_DATA`.
-    shared_data_frame: u64,
+    shared_data_frame: memory::Pa,
     /// The counter's ticks per second.
     frequency: u64,
     /// The counter's value when time began (kernel start).
@@ -56,8 +56,10 @@ struct ClockConfig {
 static CLOCK: BootOnce<ClockConfig> = BootOnce::new();
 
 /// Physical address of the `KUSER_SHARED_DATA` frame.
-pub(crate) fn shared_data_frame() -> u64 {
-    CLOCK.try_get().map_or(0, |c| c.shared_data_frame)
+pub(crate) fn shared_data_frame() -> memory::Pa {
+    CLOCK
+        .try_get()
+        .map_or(memory::Pa::ZERO, |c| c.shared_data_frame)
 }
 
 /// Publish `KUSER_SHARED_DATA.TimeZoneBias` (100 ns units).
@@ -70,7 +72,7 @@ pub(crate) fn set_time_zone_bias(bias_100ns: i64) {
 pub(crate) fn set_shared_active_console_id(session_id: u32) {
     const ACTIVE_CONSOLE_ID_OFFSET: usize = 0x2D8;
     let frame = shared_data_frame();
-    if frame != 0 {
+    if !frame.is_zero() {
         // SAFETY: `frame` is the permanently mapped `KUSER_SHARED_DATA` page.
         unsafe {
             let p = crate::memory::phys_to_virt(frame)
@@ -86,7 +88,7 @@ pub(crate) fn set_shared_active_console_id(session_id: u32) {
 pub(crate) fn set_shared_console_foreground_pid(pid: u64) {
     const FOREGROUND_PID_OFFSET: usize = 0x338;
     let frame = shared_data_frame();
-    if frame != 0 {
+    if !frame.is_zero() {
         // SAFETY: `frame` is the permanently mapped `KUSER_SHARED_DATA` page.
         unsafe {
             let p = crate::memory::phys_to_virt(frame)

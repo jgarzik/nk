@@ -11,15 +11,13 @@ use super::{
 use crate::arch::seh::{Context, fourth_argument};
 use crate::kcore::seh;
 use crate::memory::cache::{self, Resident};
+use crate::memory::pool::PoolBox;
 use crate::memory::section::Sop;
 use crate::memory::{PAGE_SIZE, flush};
 use nk_cache::VIEW_BYTES;
 use nk_ntabi::cc::CC_FILE_SIZES;
 use nk_ntabi::io::{FILE_OBJECT, IO_STATUS_BLOCK, SECTION_OBJECT_POINTERS};
 use nk_ntabi::status::*;
-
-/// `STATUS_CACHE_PAGE_LOCKED`: a success code.
-const STATUS_CACHE_PAGE_LOCKED: NTSTATUS = 0x115;
 
 /// The first page boundary at or after `offset`.
 fn page_up(offset: u64) -> u64 {
@@ -35,8 +33,10 @@ fn page_up(offset: u64) -> u64 {
 /// # Safety
 /// `file` is a live file object whose file system set its pointers.
 pub(crate) unsafe fn set_file_sizes(file: *mut FILE_OBJECT, sizes: &CC_FILE_SIZES) -> NTSTATUS {
-    // SAFETY: per the contract, `file` and its `SectionObjectPointer` are live.
-    let Some(sop) = (unsafe { Sop::from_driver((*file).SectionObjectPointer.cast()) }) else {
+    // SAFETY: `file` is a live `FILE_OBJECT` from the caller.
+    let sop_ptr = unsafe { (*file).SectionObjectPointer.cast() };
+    // SAFETY: `sop_ptr` is null or a live `SECTION_OBJECT_POINTERS` attached to `file`.
+    let Some(sop) = (unsafe { Sop::from_driver(sop_ptr) }) else {
         return STATUS_SUCCESS;
     };
     let new_size = sizes.FileSize as u64;
@@ -104,8 +104,10 @@ pub(crate) unsafe extern "C" fn CcSetFileSizesEx(
     file: *mut FILE_OBJECT,
     sizes: *const CC_FILE_SIZES,
 ) -> NTSTATUS {
-    // SAFETY: per the contract.
-    unsafe { set_file_sizes(file, &sizes.read_unaligned()) }
+    // SAFETY: `sizes` is a readable `CC_FILE_SIZES` pointer from `CcSetFileSizesEx`.
+    let sz = unsafe { sizes.read_unaligned() };
+    // SAFETY: `file` is a live `FILE_OBJECT` from `CcSetFileSizesEx`.
+    unsafe { set_file_sizes(file, &sz) }
 }
 
 /// What `CcSetFileSizes` is entered as: [`set_file_sizes`], raising its
@@ -120,18 +122,17 @@ unsafe extern "C" fn nk_cc_set_file_sizes(
     _: usize,
     context: *mut Context,
 ) {
-    // SAFETY: per the contract.
-    unsafe {
-        let status = set_file_sizes(file, &sizes.read_unaligned());
-        or_raise(
-            context,
-            if nt_error(status) {
-                Err(status)
-            } else {
-                Ok(())
-            },
-        );
-    }
+    // SAFETY: `sizes` is a readable `CC_FILE_SIZES` pointer from `CcSetFileSizes`.
+    let sz = unsafe { sizes.read_unaligned() };
+    // SAFETY: `file` is a live `FILE_OBJECT` from `CcSetFileSizes`.
+    let status = unsafe { set_file_sizes(file, &sz) };
+    let res = if nt_error(status) {
+        Err(status)
+    } else {
+        Ok(())
+    };
+    // SAFETY: `context` is the live caller frame from `nk_with_caller_context`.
+    unsafe { or_raise(context, res) };
 }
 
 /// `CcPurgeCacheSection`'s work: `range` as the memory manager takes it.
@@ -179,41 +180,30 @@ pub(crate) fn purge(sop: Sop, range: Option<(u64, u32)>, uninitialize: bool) -> 
                 });
             }
         }
-        let offset = range.map_or(0, |(o, _)| o);
-        let end = match range {
-            Some((o, len)) if len != 0 => o.saturating_add(u64::from(len)),
-            _ => u64::MAX,
-        };
-        if range.is_none_or(|(_, len)| len == 0)
-            && !flush::can_file_be_truncated(sop, range.map(|(o, _)| o))
-        {
+        let pr = nk_cache::range::purge_range(range);
+        let (offset, end) = (pr.bytes.start().raw(), pr.bytes.end().raw());
+        if pr.end_page.is_none() && !flush::can_file_be_truncated(sop, range.map(|(o, _)| o)) {
             return false;
         }
         // Wait for any overlapping in-flight lazy/explicit writes and retry
         // view unmap / section purge on transient I/O contention.
         for _ in 0..4 {
             while super::flush::wait_overlapping_inflight(scm, offset, end).is_some() {}
-            if !vacb::unmap_views(scm, (offset / VIEW_BYTES) as usize, Busy::Fail) {
+            if !vacb::unmap_views(scm, pr.first_view, Busy::Fail) {
                 crate::kcore::thread::yield_now();
                 continue;
             }
             if flush::purge_section(sop, range, false) {
                 // The dirty data in the range is gone.
-                let page = PAGE_SIZE as u64;
-                let first = offset / page;
-                let gone = match range {
-                    Some((o, len)) if len != 0 => scm.with_bcbs(|_, mbcb| {
+                let gone = match pr.end_page {
+                    Some(end_page) => scm.with_bcbs(|_, mbcb| {
                         let mut gone = 0;
-                        while let Some(run) = mbcb.take_run(
-                            first,
-                            o.saturating_add(u64::from(len)).div_ceil(page),
-                            u64::MAX,
-                        ) {
+                        while let Some(run) = mbcb.take_run(pr.first_page, end_page, u64::MAX) {
                             gone += run.pages;
                         }
                         gone
                     }),
-                    _ => scm.with_bcbs(|_, mbcb| mbcb.truncate(first)),
+                    None => scm.with_bcbs(|_, mbcb| mbcb.truncate(pr.first_page)),
                 };
                 charge(scm, -(gone as i64));
                 super::pin::discard_range(scm, offset, end);
@@ -238,8 +228,10 @@ pub(crate) unsafe extern "C" fn CcUnmapFileOffsetFromSystemCache(
     if file.is_null() || offset.is_null() {
         return;
     }
-    // SAFETY: per caller contract, `file` and its `SectionObjectPointer` are live.
-    let Some(sop) = (unsafe { Sop::from_driver((*file).SectionObjectPointer.cast()) }) else {
+    // SAFETY: `file` is a live `FILE_OBJECT` from `CcUnmapFileOffsetFromSystemCache`.
+    let sop_ptr = unsafe { (*file).SectionObjectPointer.cast() };
+    // SAFETY: `sop_ptr` is null or a live `SECTION_OBJECT_POINTERS` attached to `file`.
+    let Some(sop) = (unsafe { Sop::from_driver(sop_ptr) }) else {
         return;
     };
     // Acquire a counted reference on the `SharedCacheMap` under `MASTER` so
@@ -271,12 +263,13 @@ pub(crate) unsafe extern "C" fn CcPurgeCacheSection(
     length: u32,
     flags: u32,
 ) -> u8 {
-    // SAFETY: per the contract, `sop` is live and `offset` is readable when non-null.
-    let (sop_opt, range) = unsafe {
-        (
-            Sop::from_driver(sop),
-            (!offset.is_null()).then(|| (offset.read_unaligned() as u64, length)),
-        )
+    // SAFETY: `sop` is null or a live `SECTION_OBJECT_POINTERS` from `CcPurgeCacheSection`.
+    let sop_opt = unsafe { Sop::from_driver(sop) };
+    let range = if offset.is_null() {
+        None
+    } else {
+        // SAFETY: `offset` is a non-null readable `LARGE_INTEGER` pointer from `CcPurgeCacheSection`.
+        Some((unsafe { offset.read_unaligned() as u64 }, length))
     };
     let purged = sop_opt.is_some_and(|s| purge(s, range, flags & 1 != 0));
     trace(format_args!("purge {sop:p} {range:x?}: {purged}"));
@@ -297,12 +290,13 @@ pub(crate) unsafe extern "C" fn CcCoherencyFlushAndPurgeCache(
     iosb: *mut IO_STATUS_BLOCK,
     flags: u32,
 ) {
-    // SAFETY: per the contract, `sop` is live and `offset` is readable when non-null.
-    let (sop, range) = unsafe {
-        (
-            Sop::from_driver(sop),
-            (!offset.is_null()).then(|| (offset.read_unaligned() as u64, length)),
-        )
+    // SAFETY: `sop` is null or a live `SECTION_OBJECT_POINTERS` from `CcCoherencyFlushAndPurgeCache`.
+    let sop = unsafe { Sop::from_driver(sop) };
+    let range = if offset.is_null() {
+        None
+    } else {
+        // SAFETY: `offset` is a non-null readable `LARGE_INTEGER` pointer from `CcCoherencyFlushAndPurgeCache`.
+        Some((unsafe { offset.read_unaligned() as u64 }, length))
     };
     let result = match sop {
         Some(sop) => {
@@ -335,17 +329,17 @@ unsafe extern "C" fn nk_cc_zero_data(
     end: *const i64,
     context: *mut Context,
 ) -> u8 {
-    // SAFETY: per the contract.
-    unsafe {
-        let wait = fourth_argument(&*context) as u8 != 0;
-        let r = zero_data(
-            file,
-            start.read_unaligned() as u64,
-            end.read_unaligned() as u64,
-            wait,
-        );
-        u8::from(or_raise(context, r))
-    }
+    // SAFETY: `context` is the live caller frame from `nk_with_caller_context`.
+    let ctx = unsafe { &*context };
+    let wait = fourth_argument(ctx) as u8 != 0;
+    // SAFETY: `start` is a readable `LARGE_INTEGER` pointer from `CcZeroData`.
+    let s = unsafe { start.read_unaligned() as u64 };
+    // SAFETY: `end` is a readable `LARGE_INTEGER` pointer from `CcZeroData`.
+    let e = unsafe { end.read_unaligned() as u64 };
+    // SAFETY: `file` is a live `FILE_OBJECT` from `CcZeroData`.
+    let r = unsafe { zero_data(file, s, e, wait) };
+    // SAFETY: `context` is the live caller frame from `nk_with_caller_context`.
+    u8::from(unsafe { or_raise(context, r) })
 }
 
 /// Issue one synchronous paging read or write of `len` bytes at `offset` using
@@ -360,25 +354,31 @@ unsafe fn paging_io_sync(
     len: usize,
     write: bool,
 ) -> NTSTATUS {
-    // SAFETY: per the contract.
+    // SAFETY: `buf` is non-paged pool memory of at least `len` bytes.
+    let mdl = unsafe {
+        crate::io::mdl::IoAllocateMdl(buf.cast(), len as u32, 0, 0, core::ptr::null_mut())
+    };
+    if mdl.is_null() {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    // SAFETY: `mdl` was allocated above for non-paged pool buffer `buf`.
+    unsafe { crate::io::mdl::MmBuildMdlForNonPagedPool(mdl) };
+    let mut event = core::mem::MaybeUninit::<nk_ntabi::ke::KEVENT>::zeroed();
+    // SAFETY: `event` lives on our stack for the duration of this synchronous I/O.
     unsafe {
-        let mdl =
-            crate::io::mdl::IoAllocateMdl(buf.cast(), len as u32, 0, 0, core::ptr::null_mut());
-        if mdl.is_null() {
-            return STATUS_INSUFFICIENT_RESOURCES;
-        }
-        crate::io::mdl::MmBuildMdlForNonPagedPool(mdl);
-        let mut event = core::mem::MaybeUninit::<nk_ntabi::ke::KEVENT>::zeroed();
         crate::kcore::wait::init_event_raw(
             event.as_mut_ptr(),
             crate::kcore::EventKind::Notification,
             false,
         );
-        let mut iosb = IO_STATUS_BLOCK {
-            Status: 0,
-            Information: 0,
-        };
-        let mut st = if write {
+    }
+    let mut iosb = IO_STATUS_BLOCK {
+        Status: 0,
+        Information: 0,
+    };
+    let mut st = if write {
+        // SAFETY: `file`, `mdl`, stack `event`, and stack `iosb` are live for this call.
+        unsafe {
             crate::io::paging::synchronous_page_write(
                 file,
                 mdl,
@@ -387,7 +387,10 @@ unsafe fn paging_io_sync(
                 &raw mut iosb,
                 0,
             )
-        } else {
+        }
+    } else {
+        // SAFETY: `file`, `mdl`, stack `event`, and stack `iosb` are live for this call.
+        unsafe {
             crate::io::paging::page_read(
                 file,
                 mdl,
@@ -395,14 +398,16 @@ unsafe fn paging_io_sync(
                 event.as_mut_ptr(),
                 &raw mut iosb,
             )
-        };
-        if st == STATUS_PENDING {
-            crate::kcore::wait::wait(Some(event.as_mut_ptr().cast()), None);
-            st = iosb.Status;
         }
-        crate::io::mdl::IoFreeMdl(mdl);
-        st
+    };
+    if st == STATUS_PENDING {
+        // SAFETY: `event` was initialized above and lives on our stack until signalled.
+        unsafe { crate::kcore::wait::wait(Some(event.as_mut_ptr().cast()), None) };
+        st = iosb.Status;
     }
+    // SAFETY: `mdl` was allocated above and I/O has completed.
+    unsafe { crate::io::mdl::IoFreeMdl(mdl) };
+    st
 }
 
 /// Zero `[start, end)` directly on disk via synchronous paging writes when
@@ -434,99 +439,64 @@ unsafe fn zero_data_on_disk(
     } else {
         512
     };
-    let buf = crate::memory::pool::alloc_zeroed(CHUNK, u32::from_le_bytes(*b"CcZd"));
-    if buf.is_null() {
-        return Err(STATUS_INSUFFICIENT_RESOURCES);
-    }
+    let mut buf_box = PoolBox::<[u8; CHUNK]>::try_new_zeroed(u32::from_le_bytes(*b"CcZd"))?;
+    let buf = buf_box.as_mut_ptr().cast::<u8>();
+    let zero_range = nk_cache::FileRange::new(
+        nk_cache::FileOffset::new(start),
+        nk_cache::FileOffset::new(end),
+    )
+    .expect("non-empty zero range");
+    let plan = nk_cache::range::sector_zero_plan(zero_range, sector);
 
-    let head_sec = start & !(sector - 1);
-    let tail_sec = (end - 1) & !(sector - 1);
-    let mut result = Ok(true);
-
-    // Case 1: `[start, end)` lies within a single partial sector -> one RMW.
-    if head_sec == tail_sec && (start != head_sec || end != head_sec + sector) {
+    let rmw_partial = |p: nk_cache::range::PartialSector| -> Result<(), NTSTATUS> {
         // SAFETY: `buf` has `CHUNK >= sector` bytes.
-        let rd = unsafe { paging_io_sync(file, buf, head_sec, sector as usize, false) };
+        let rd =
+            unsafe { paging_io_sync(file, buf, p.sector_offset.raw(), sector as usize, false) };
         if !nt_success(rd) && rd != STATUS_END_OF_FILE {
-            result = Err(rd);
-        } else {
-            let z_off = (start - head_sec) as usize;
-            let z_len = (end - start) as usize;
-            // SAFETY: `z_off + z_len <= sector <= CHUNK`.
-            unsafe { buf.add(z_off).write_bytes(0, z_len) };
-            // SAFETY: write modified sector back.
-            let wr = unsafe { paging_io_sync(file, buf, head_sec, sector as usize, true) };
-            if !nt_success(wr) {
-                result = Err(wr);
-            }
-        }
-        // SAFETY: pool block is uniquely owned and no longer referenced.
-        unsafe { crate::memory::pool::free(buf) }.ok();
-        return result;
-    }
-
-    // Case 2: partial leading sector (RMW), full middle sectors (zero write),
-    // and/or partial trailing sector (RMW).
-    let mut mid_start = start;
-    if start != head_sec {
-        // SAFETY: `buf` has `CHUNK >= sector` bytes.
-        let rd = unsafe { paging_io_sync(file, buf, head_sec, sector as usize, false) };
-        if !nt_success(rd) && rd != STATUS_END_OF_FILE {
-            // SAFETY: pool block is uniquely owned and no longer referenced.
-            unsafe { crate::memory::pool::free(buf) }.ok();
             return Err(rd);
         }
-        let z_off = (start - head_sec) as usize;
-        let z_len = (sector as usize) - z_off;
-        // SAFETY: `z_off + z_len == sector <= CHUNK`.
-        unsafe { buf.add(z_off).write_bytes(0, z_len) };
-        // SAFETY: write modified leading sector back.
-        let wr = unsafe { paging_io_sync(file, buf, head_sec, sector as usize, true) };
+        // SAFETY: `p.zero_offset + p.zero_len <= sector <= CHUNK`.
+        unsafe { buf.wrapping_add(p.zero_offset).write_bytes(0, p.zero_len) };
+        // SAFETY: write modified sector back.
+        let wr = unsafe { paging_io_sync(file, buf, p.sector_offset.raw(), sector as usize, true) };
         if !nt_success(wr) {
-            // SAFETY: pool block is uniquely owned and no longer referenced.
-            unsafe { crate::memory::pool::free(buf) }.ok();
             return Err(wr);
         }
-        // Re-zero `buf[..sector]` before middle zero chunks.
-        // SAFETY: `sector <= CHUNK`.
-        unsafe { buf.write_bytes(0, sector as usize) };
-        mid_start = head_sec + sector;
-    }
+        Ok(())
+    };
 
-    let mid_end = end & !(sector - 1);
-    let mut at = mid_start;
-    while at < mid_end {
-        let len = ((mid_end - at) as usize).min(CHUNK);
-        // SAFETY: `buf` is zeroed for `CHUNK >= len` bytes.
-        let wr = unsafe { paging_io_sync(file, buf, at, len, true) };
-        if !nt_success(wr) {
-            result = Err(wr);
-            break;
-        }
-        at += len as u64;
-    }
-
-    if result.is_ok() && mid_end < end {
-        // Partial trailing sector `[mid_end, end)`: RMW preserving `[end, mid_end + sector)`.
-        // SAFETY: `buf` has `CHUNK >= sector` bytes.
-        let rd = unsafe { paging_io_sync(file, buf, mid_end, sector as usize, false) };
-        if !nt_success(rd) && rd != STATUS_END_OF_FILE {
-            result = Err(rd);
-        } else {
-            let z_len = (end - mid_end) as usize;
-            // SAFETY: `z_len < sector <= CHUNK`.
-            unsafe { buf.write_bytes(0, z_len) };
-            // SAFETY: write modified trailing sector back.
-            let wr = unsafe { paging_io_sync(file, buf, mid_end, sector as usize, true) };
-            if !nt_success(wr) {
-                result = Err(wr);
+    match plan {
+        nk_cache::range::SectorZeroPlan::SinglePartial(p) => rmw_partial(p).map(|()| true),
+        nk_cache::range::SectorZeroPlan::Multi {
+            lead,
+            middle,
+            trail,
+        } => {
+            if let Some(p) = lead {
+                rmw_partial(p)?;
+                // Re-zero `buf[..sector]` before middle zero chunks.
+                // SAFETY: `sector <= CHUNK`.
+                unsafe { buf.write_bytes(0, sector as usize) };
             }
+            if let Some(mid) = middle {
+                let mut at = mid.start().raw();
+                let mid_end = mid.end().raw();
+                while at < mid_end {
+                    let len = ((mid_end - at) as usize).min(CHUNK);
+                    // SAFETY: `buf` is zeroed for `CHUNK >= len` bytes.
+                    let wr = unsafe { paging_io_sync(file, buf, at, len, true) };
+                    if !nt_success(wr) {
+                        return Err(wr);
+                    }
+                    at += len as u64;
+                }
+            }
+            if let Some(p) = trail {
+                rmw_partial(p)?;
+            }
+            Ok(true)
         }
     }
-
-    // SAFETY: pool block is uniquely owned and no longer referenced.
-    unsafe { crate::memory::pool::free(buf) }.ok();
-    result
 }
 
 /// `CcZeroData`'s work: zero `[start, end)` through the cache, marking it
@@ -637,9 +607,12 @@ pub(crate) unsafe extern "C" fn CcSetReadAheadGranularityEx(
     if parameters.is_null() {
         return;
     }
-    // SAFETY: per caller contract.
-    let granularity = unsafe { (&raw const (*parameters).granularity).read_unaligned() };
-    // SAFETY: per caller contract.
+    let gran_ptr = parameters
+        .wrapping_byte_add(core::mem::offset_of!(ReadAheadParameters, granularity))
+        .cast::<u32>();
+    // SAFETY: `parameters` is a non-null readable `ReadAheadParameters` pointer.
+    let granularity = unsafe { gran_ptr.read_unaligned() };
+    // SAFETY: `file` is a cached `FILE_OBJECT` from `CcSetReadAheadGranularityEx`.
     unsafe { CcSetReadAheadGranularity(file, granularity) };
 }
 

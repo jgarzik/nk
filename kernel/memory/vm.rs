@@ -7,7 +7,7 @@
 #![allow(non_snake_case)]
 
 use super::space::{AddressSpace, AddressSpaceInner, valid_user_pte};
-use super::{OwnedFrame, PAGE_SIZE, free_frames, phys_to_virt};
+use super::{OwnedFrame, PAGE_SIZE, Pa, free_frames, phys_to_virt};
 use crate::arch;
 use crate::kcore::thread;
 use crate::object::{handle, object};
@@ -165,7 +165,7 @@ pub(super) fn zero_bits_ceiling(zero_bits: usize) -> Result<u64, NTSTATUS> {
 /// Build a valid user leaf PTE, arming write-watch tracking when `arm_ww` is
 /// set (no-op on fresh x86-64 PTEs; sets `AP_RO | ARM64_WW_BIT` on writable
 /// arm64 pages).
-fn valid_user_pte_for_vad(pa: u64, prot: nk_memory::pt::Prot, cow: bool, arm_ww: bool) -> u64 {
+fn valid_user_pte_for_vad(pa: Pa, prot: nk_memory::pt::Prot, cow: bool, arm_ww: bool) -> u64 {
     let pte = valid_user_pte(pa, prot, cow);
     if arm_ww {
         arch::pt_arch().arm_write_watch(pte)
@@ -296,7 +296,7 @@ fn downgrade_shared_write_prot(
     inner: &AddressSpaceInner,
     vad: Vad,
     va: u64,
-    pa: u64,
+    pa: Pa,
     mm_prot: u8,
 ) -> u8 {
     if matches!(
@@ -375,7 +375,7 @@ fn protect_one_page(
             // `PAGE_NOACCESS` or `PAGE_GUARD` on a resident frame: preserve the
             // physical frame in a Transition software PTE!
             UserSwPte::Transition {
-                pfn: pa / PAGE_SIZE as u64,
+                pfn: pa.pfn(),
                 mm_prot: eff_mm,
             }
             .encode()
@@ -398,7 +398,7 @@ fn protect_one_page(
                 }
             )
         {
-            super::pfn::mark_modified_if_prototype(pa / PAGE_SIZE as u64);
+            super::pfn::mark_modified_if_prototype(pa.pfn());
         }
         Ok((mm_to_win32(old_mm), !flushed))
     } else {
@@ -431,7 +431,7 @@ fn protect_one_page(
                 Ok((mm_to_win32(mm_prot), false))
             }
             UserSwPte::Transition { pfn, mm_prot } => {
-                let pa = pfn * PAGE_SIZE as u64;
+                let pa = pfn.pa();
                 let eff_mm = downgrade_shared_write_prot(inner, vad, va, pa, new_mm_prot);
                 let new_entry = if let Some((hw_prot, cow)) = mm_to_user_hw(eff_mm) {
                     valid_user_pte_for_vad(pa, hw_prot, cow, vad.write_watch)
@@ -1013,11 +1013,11 @@ fn decommit_private_range(
     let total_pages = (end - start) / PAGE_SIZE as u64;
     let mut non_default_decommitted = 0u64;
     let mut already_decommitted = 0u64;
-    let mut batch = [0u64; 64];
+    let mut batch = [Pa::ZERO; 64];
     let mut batch_len = 0usize;
     let mut tlb = super::TlbBatch::new();
 
-    let flush_and_free = |batch: &[u64], batch_len: &mut usize, tlb: &mut super::TlbBatch| {
+    let flush_and_free = |batch: &[Pa], batch_len: &mut usize, tlb: &mut super::TlbBatch| {
         tlb.flush();
         for &pa in &batch[..*batch_len] {
             // SAFETY: physical frames are unmapped and no longer referenced.
@@ -1040,7 +1040,7 @@ fn decommit_private_range(
                 UserSwPte::Zero => None,
                 UserSwPte::Transition { pfn, .. } => {
                     non_default_decommitted += 1;
-                    Some(pfn * PAGE_SIZE as u64)
+                    Some(pfn.pa())
                 }
                 UserSwPte::Pagefile {
                     pf_index,
@@ -2344,7 +2344,7 @@ fn fault_and_pin(
     va: u64,
     write: bool,
     is_current: bool,
-) -> Result<(super::pfn::FramePin, u64), NTSTATUS> {
+) -> Result<(super::pfn::FramePin, Pa), NTSTATUS> {
     let access = if write { Access::Write } else { Access::Read };
     let page = page_down(va);
     for _ in 0..8 {
@@ -2363,7 +2363,7 @@ fn fault_and_pin(
                 {
                     inner.record_write_watch(vad.start, page);
                 }
-                return Ok((pin, page_pa + (va & PAGE_MASK)));
+                return Ok((pin, page_pa.saturating_add(va & PAGE_MASK)));
             }
             UserFault::InPageError(st) => return Err(st),
             _ => return Err(STATUS_ACCESS_VIOLATION),
@@ -2378,7 +2378,7 @@ fn fault_and_pin(
 pub(crate) fn probe_and_lock_user_pin(
     va: u64,
     write: bool,
-) -> Result<(super::pfn::FramePin, u64), NTSTATUS> {
+) -> Result<(super::pfn::FramePin, Pa), NTSTATUS> {
     process::with_active_address_space(|proc| {
         let Some(space) = proc.space() else {
             return Err(STATUS_ACCESS_VIOLATION);
@@ -2413,7 +2413,7 @@ fn try_grow_user_stack(page: u64, vad: Vad, inner: &mut AddressSpaceInner) -> Op
         if !arch_pt.present(pte) {
             return None;
         }
-        let pa = arch_pt.addr(pte) + (addr & PAGE_MASK);
+        let pa = arch_pt.addr(pte).saturating_add(addr & PAGE_MASK);
         // SAFETY: `pa` is a valid resident page of the current process's TEB.
         Some(unsafe { phys_to_virt(pa).cast::<u64>().read_unaligned() })
     };
@@ -2422,7 +2422,7 @@ fn try_grow_user_stack(page: u64, vad: Vad, inner: &mut AddressSpaceInner) -> Op
             let pte = inner.read_pte(page_down(addr));
             let arch_pt = arch::pt_arch();
             if arch_pt.present(pte) && arch_pt.writable(pte) {
-                let pa = arch_pt.addr(pte) + (addr & PAGE_MASK);
+                let pa = arch_pt.addr(pte).saturating_add(addr & PAGE_MASK);
                 // SAFETY: `pa` is a valid writable resident page of the TEB.
                 unsafe { phys_to_virt(pa).cast::<u64>().write_unaligned(val) };
             }
@@ -2762,7 +2762,7 @@ fn resolve_in_space(
             }
         }
         UserSwPte::Transition { pfn, mm_prot } => {
-            let pa = pfn * PAGE_SIZE as u64;
+            let pa = pfn.pa();
             let is_shared = matches!(
                 vad.kind,
                 VadKind::Mapped {
@@ -3075,10 +3075,9 @@ pub(crate) fn read_process_bytes(
         let (_pin, pa) =
             fault_and_pin(space, cur, false, is_cur).map_err(|_| STATUS_ACCESS_VIOLATION)?;
         let src_ptr = phys_to_virt(pa);
+        let dst_slice = &mut dst[off_dst..off_dst + chunk];
         // SAFETY: `_pin` pins `pa` for this iteration; `chunk` fits in one page.
-        unsafe {
-            core::ptr::copy_nonoverlapping(src_ptr, dst.as_mut_ptr().add(off_dst), chunk);
-        }
+        unsafe { core::ptr::copy_nonoverlapping(src_ptr, dst_slice.as_mut_ptr(), chunk) };
         drop(_pin);
         cur += chunk as u64;
         off_dst += chunk;
@@ -3112,10 +3111,9 @@ pub(crate) fn write_process_bytes(
         let (_pin, pa) =
             fault_and_pin(space, cur, true, is_cur).map_err(|_| STATUS_ACCESS_VIOLATION)?;
         let dst_ptr = phys_to_virt(pa);
+        let src_slice = &src[off_src..off_src + chunk];
         // SAFETY: `_pin` pins `pa` for this iteration; `chunk` fits in one page.
-        unsafe {
-            core::ptr::copy_nonoverlapping(src.as_ptr().add(off_src), dst_ptr, chunk);
-        }
+        unsafe { core::ptr::copy_nonoverlapping(src_slice.as_ptr(), dst_ptr, chunk) };
         drop(_pin);
         cur += chunk as u64;
         off_src += chunk;
@@ -3149,22 +3147,21 @@ pub(crate) fn atomic_push_slist_u64(
     let (_entry_pin, entry_pa) =
         fault_and_pin(space, entry_va, true, is_cur).map_err(|_| STATUS_ACCESS_VIOLATION)?;
     let mut prev_head = None;
-    // SAFETY: both addresses are 8-byte aligned, writable, and pinned in PFN.
-    unsafe {
-        let head_atom = &*phys_to_virt(head_pa).cast::<AtomicU64>();
-        let entry_atom = &*phys_to_virt(entry_pa).cast::<AtomicU64>();
-        for _ in 0..4096 {
-            let old = head_atom.load(Ordering::Acquire);
-            entry_atom.store(old, Ordering::Release);
-            if head_atom
-                .compare_exchange_weak(old, entry_va, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-            {
-                prev_head = Some(old);
-                break;
-            }
-            core::hint::spin_loop();
+    // SAFETY: `head_pa` is 8-byte aligned, writable, and pinned in PFN by `_head_pin`.
+    let head_atom = unsafe { &*phys_to_virt(head_pa).cast::<AtomicU64>() };
+    // SAFETY: `entry_pa` is 8-byte aligned, writable, and pinned in PFN by `_entry_pin`.
+    let entry_atom = unsafe { &*phys_to_virt(entry_pa).cast::<AtomicU64>() };
+    for _ in 0..4096 {
+        let old = head_atom.load(Ordering::Acquire);
+        entry_atom.store(old, Ordering::Release);
+        if head_atom
+            .compare_exchange_weak(old, entry_va, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            prev_head = Some(old);
+            break;
         }
+        core::hint::spin_loop();
     }
     prev_head.ok_or(STATUS_INSUFFICIENT_RESOURCES)
 }
@@ -3246,7 +3243,7 @@ pub(crate) fn flush_instruction_cache(
                 let pa = arch_pt.addr(pte);
                 let lo = va.max(start) - va;
                 let hi = (va + page_size).min(end) - va;
-                let kva = phys_to_virt(pa + lo);
+                let kva = phys_to_virt(pa.saturating_add(lo));
                 crate::arch::sync_icache(kva, (hi - lo) as usize);
             }
             va = va.saturating_add(page_size);

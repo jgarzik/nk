@@ -9,6 +9,7 @@
 //! 2 MiB, level 2 1 GiB, level 3 is the root table.
 
 use crate::PAGE_SIZE;
+use crate::addr::{Pa, PageCount, Pfn};
 
 /// Memory caching attribute for a page-table mapping.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -110,10 +111,10 @@ impl Prot {
 /// Page-table entry encoding for one architecture.
 pub trait Arch {
     /// Entry pointing at a next-level table at physical address `pa` (kernel-only).
-    fn table(&self, pa: u64) -> u64;
+    fn table(&self, pa: Pa) -> u64;
     /// Entry pointing at a next-level table at physical address `pa`, allowing
     /// user-mode walks beneath it when `user` is true.
-    fn table_for(&self, pa: u64, user: bool) -> u64 {
+    fn table_for(&self, pa: Pa, user: bool) -> u64 {
         let _ = user;
         self.table(pa)
     }
@@ -129,7 +130,7 @@ pub trait Arch {
         0
     }
     /// Entry mapping `pa` at `level` (0 = 4 KiB, 1 = 2 MiB, 2 = 1 GiB).
-    fn leaf(&self, pa: u64, level: u8, prot: Prot) -> u64;
+    fn leaf(&self, pa: Pa, level: u8, prot: Prot) -> u64;
     fn present(&self, entry: u64) -> bool;
     /// True if a present entry at `level` maps memory rather than a table.
     fn is_leaf(&self, entry: u64, level: u8) -> bool;
@@ -167,8 +168,8 @@ pub trait Arch {
         entry
     }
     /// Physical address held in a present entry.
-    fn addr(&self, entry: u64) -> u64 {
-        entry & 0x0000_FFFF_FFFF_F000
+    fn addr(&self, entry: u64) -> Pa {
+        Pa::new(entry & 0x0000_FFFF_FFFF_F000)
     }
     /// Memory caching attribute encoded in a present leaf entry.
     fn cache(&self, entry: u64) -> Cache;
@@ -180,12 +181,12 @@ pub trait Arch {
 pub struct X86_64;
 
 impl Arch for X86_64 {
-    fn table(&self, pa: u64) -> u64 {
-        pa | 0b11 // present, writable; leaf entries carry the real protection
+    fn table(&self, pa: Pa) -> u64 {
+        pa.raw() | 0b11 // present, writable; leaf entries carry the real protection
     }
 
-    fn table_for(&self, pa: u64, user: bool) -> u64 {
-        pa | if user { 0b111 } else { 0b11 }
+    fn table_for(&self, pa: Pa, user: bool) -> u64 {
+        pa.raw() | if user { 0b111 } else { 0b11 }
     }
 
     fn user_table_bit(&self) -> u64 {
@@ -196,7 +197,7 @@ impl Arch for X86_64 {
         1 << 8
     }
 
-    fn leaf(&self, pa: u64, level: u8, prot: Prot) -> u64 {
+    fn leaf(&self, pa: Pa, level: u8, prot: Prot) -> u64 {
         const PRESENT: u64 = 1;
         const WRITE: u64 = 1 << 1;
         const USER: u64 = 1 << 2;
@@ -209,7 +210,7 @@ impl Arch for X86_64 {
         // - PAT3 (PWT=1, PCD=1): UC (`Uncached`)
         const WRITE_COMBINE: u64 = 1 << 3;
         const UNCACHED: u64 = 1 << 3 | 1 << 4;
-        let mut e = pa | PRESENT;
+        let mut e = pa.raw() | PRESENT;
         if prot.user {
             e |= USER;
         } else {
@@ -334,11 +335,11 @@ impl Aarch64 {
 }
 
 impl Arch for Aarch64 {
-    fn table(&self, pa: u64) -> u64 {
-        pa | 0b11
+    fn table(&self, pa: Pa) -> u64 {
+        pa.raw() | 0b11
     }
 
-    fn leaf(&self, pa: u64, level: u8, prot: Prot) -> u64 {
+    fn leaf(&self, pa: Pa, level: u8, prot: Prot) -> u64 {
         const VALID: u64 = 1;
         const PAGE: u64 = 1 << 1; // at level 0; clear means "block" above it
         const AP_USER: u64 = 1 << 6;
@@ -353,7 +354,7 @@ impl Arch for Aarch64 {
             Cache::WriteCombine => (self.mair_wc, self.mair_wc != self.mair_device),
             Cache::Uncached => (self.mair_device, false),
         };
-        let mut e = pa | VALID | AF | (u64::from(index) << 2);
+        let mut e = pa.raw() | VALID | AF | (u64::from(index) << 2);
         if level == 0 {
             e |= PAGE;
         }
@@ -472,9 +473,9 @@ impl Arch for Aarch64 {
 /// by physical address.
 pub trait TableMem {
     /// A new, zeroed table. Returns its physical address.
-    fn alloc_table(&mut self) -> Option<u64>;
-    fn read(&self, table: u64, index: usize) -> u64;
-    fn write(&mut self, table: u64, index: usize, entry: u64);
+    fn alloc_table(&mut self) -> Option<Pa>;
+    fn read(&self, table: Pa, index: usize) -> u64;
+    fn write(&mut self, table: Pa, index: usize, entry: u64);
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -499,14 +500,14 @@ pub fn level_size(level: u8) -> u64 {
 pub fn map(
     mem: &mut impl TableMem,
     arch: &impl Arch,
-    root: u64,
+    root: Pa,
     va: u64,
-    pa: u64,
+    pa: Pa,
     level: u8,
     prot: Prot,
 ) -> Result<(), MapError> {
     let size = level_size(level);
-    if level > 2 || !va.is_multiple_of(size) || !pa.is_multiple_of(size) {
+    if level > 2 || !va.is_multiple_of(size) || !pa.is_aligned(size) {
         return Err(MapError::Unaligned);
     }
     let mut table = root;
@@ -551,38 +552,39 @@ pub fn map(
 pub fn map_range(
     mem: &mut impl TableMem,
     arch: &impl Arch,
-    root: u64,
+    root: Pa,
     mut va: u64,
-    mut pa: u64,
+    mut pa: Pa,
     len: u64,
     max_level: u8,
     prot: Prot,
 ) -> Result<(), MapError> {
-    if !(va | pa | len).is_multiple_of(PAGE_SIZE) {
+    if !(va | pa.raw() | len).is_multiple_of(PAGE_SIZE) {
         return Err(MapError::Unaligned);
     }
     let end = va + len;
     while va < end {
         let level = (0..=max_level.min(2))
             .rev()
-            .find(|&l| (va | pa).is_multiple_of(level_size(l)) && end - va >= level_size(l))
+            .find(|&l| (va | pa.raw()).is_multiple_of(level_size(l)) && end - va >= level_size(l))
             .unwrap_or(0);
         map(mem, arch, root, va, pa, level, prot)?;
-        va += level_size(level);
-        pa += level_size(level);
+        let step = level_size(level);
+        va += step;
+        pa = Pa::new(pa.raw() + step);
     }
     Ok(())
 }
 
 /// The physical address `va` maps to, if any.
-pub fn translate(mem: &impl TableMem, arch: &impl Arch, root: u64, va: u64) -> Option<u64> {
+pub fn translate(mem: &impl TableMem, arch: &impl Arch, root: Pa, va: u64) -> Option<Pa> {
     lookup(mem, arch, root, va).map(|(pa, _)| pa)
 }
 
 /// The physical address `va` maps to, if any, and whether the mapping
 /// may be written: the leaf entry's protection, which is where `map`
 /// puts it.
-pub fn lookup(mem: &impl TableMem, arch: &impl Arch, root: u64, va: u64) -> Option<(u64, bool)> {
+pub fn lookup(mem: &impl TableMem, arch: &impl Arch, root: Pa, va: u64) -> Option<(Pa, bool)> {
     let mut table = root;
     for l in (0..=3u8).rev() {
         let e = mem.read(table, index(va, l));
@@ -590,7 +592,8 @@ pub fn lookup(mem: &impl TableMem, arch: &impl Arch, root: u64, va: u64) -> Opti
             return None;
         }
         if l < 3 && arch.is_leaf(e, l) {
-            let pa = arch.addr(e) & !(level_size(l) - 1) | va & (level_size(l) - 1);
+            let mask = level_size(l) - 1;
+            let pa = Pa::new((arch.addr(e).raw() & !mask) | (va & mask));
             return Some((pa, arch.writable(e)));
         }
         table = arch.addr(e);
@@ -604,9 +607,9 @@ pub fn lookup(mem: &impl TableMem, arch: &impl Arch, root: u64, va: u64) -> Opti
 pub fn leaf_table(
     mem: &mut impl TableMem,
     arch: &impl Arch,
-    root: u64,
+    root: Pa,
     va: u64,
-) -> Result<u64, MapError> {
+) -> Result<Pa, MapError> {
     leaf_table_for(mem, arch, root, va, false)
 }
 
@@ -615,10 +618,10 @@ pub fn leaf_table(
 pub fn leaf_table_for(
     mem: &mut impl TableMem,
     arch: &impl Arch,
-    root: u64,
+    root: Pa,
     va: u64,
     user: bool,
-) -> Result<u64, MapError> {
+) -> Result<Pa, MapError> {
     let mut table = root;
     for l in (1..=3u8).rev() {
         let idx = index(va, l);
@@ -643,7 +646,7 @@ pub fn leaf_table_for(
 }
 
 /// The memory caching attribute of the present mapping covering `va`, if any.
-pub fn lookup_cache(mem: &impl TableMem, arch: &impl Arch, root: u64, va: u64) -> Option<Cache> {
+pub fn lookup_cache(mem: &impl TableMem, arch: &impl Arch, root: Pa, va: u64) -> Option<Cache> {
     let mut table = root;
     for l in (0..=3u8).rev() {
         let e = mem.read(table, index(va, l));
@@ -666,10 +669,10 @@ pub fn lookup_cache(mem: &impl TableMem, arch: &impl Arch, root: u64, va: u64) -
 pub fn split_to_4k(
     mem: &mut impl TableMem,
     arch: &impl Arch,
-    root: u64,
+    root: Pa,
     va: u64,
     mut on_publish: impl FnMut(),
-) -> Result<Option<(u64, bool)>, MapError> {
+) -> Result<Option<(Pa, bool)>, MapError> {
     let mut table = root;
     let mut split = false;
     for l in (1..=3u8).rev() {
@@ -681,7 +684,7 @@ pub fn split_to_4k(
         if l < 3 && arch.is_leaf(e, l) {
             let child_level = l - 1;
             let step = level_size(child_level);
-            let base_pa = arch.addr(e) & !(level_size(l) - 1);
+            let base_pa = arch.addr(e).align_down(level_size(l));
             let prot = Prot {
                 write: arch.writable(e),
                 exec: arch.executable(e),
@@ -691,7 +694,11 @@ pub fn split_to_4k(
             let child = mem.alloc_table().ok_or(MapError::NoMemory)?;
             let low_half = va >> 63 == 0;
             for i in 0..512usize {
-                let mut child_entry = arch.leaf(base_pa + (i as u64) * step, child_level, prot);
+                let mut child_entry = arch.leaf(
+                    Pa::new(base_pa.raw() + (i as u64) * step),
+                    child_level,
+                    prot,
+                );
                 if low_half {
                     child_entry &= !arch.global_bit();
                 }
@@ -714,7 +721,7 @@ pub fn split_to_4k(
 pub fn set_page_cache(
     mem: &mut impl TableMem,
     arch: &impl Arch,
-    root: u64,
+    root: Pa,
     va: u64,
     cache: Cache,
     on_publish: impl FnMut(),
@@ -749,7 +756,7 @@ pub enum CacheOverrideError {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct CacheOverrideEntry {
-    pfn: u64,
+    pfn: Pfn,
     cache: Cache,
     refs: u32,
 }
@@ -777,7 +784,7 @@ impl CacheOverrides {
         self.entries.is_empty()
     }
 
-    pub fn get(&self, pfn: u64) -> Option<Cache> {
+    pub fn get(&self, pfn: Pfn) -> Option<Cache> {
         let idx = self.entries.binary_search_by_key(&pfn, |e| e.pfn).ok()?;
         Some(self.entries[idx].cache)
     }
@@ -788,20 +795,20 @@ impl CacheOverrides {
     /// already been activated before the failure.
     pub fn try_acquire<E>(
         &mut self,
-        first_pfn: u64,
-        pages: usize,
+        first_pfn: Pfn,
+        pages: PageCount,
         cache: Cache,
-        mut on_activate: impl FnMut(u64) -> Result<(), E>,
-        mut on_rollback: impl FnMut(u64),
+        mut on_activate: impl FnMut(Pfn) -> Result<(), E>,
+        mut on_rollback: impl FnMut(Pfn),
     ) -> Result<bool, CacheOverrideError> {
-        if cache == Cache::Cached || pages == 0 {
+        if cache == Cache::Cached || pages.is_zero() {
             return Ok(false);
         }
-        let end = first_pfn
-            .checked_add(pages as u64)
+        let _end = first_pfn
+            .checked_add(pages)
             .ok_or(CacheOverrideError::Conflict)?;
         let mut new_entries = 0usize;
-        for pfn in first_pfn..end {
+        for pfn in first_pfn.range(pages) {
             match self.entries.binary_search_by_key(&pfn, |e| e.pfn) {
                 Ok(idx) => {
                     let e = self.entries[idx];
@@ -816,8 +823,8 @@ impl CacheOverrides {
             .try_reserve(new_entries)
             .map_err(|_| CacheOverrideError::NoMemory)?;
         let mut any_activated = false;
-        let mut done = 0usize;
-        for pfn in first_pfn..end {
+        let mut done = 0u64;
+        for pfn in first_pfn.range(pages) {
             match self.entries.binary_search_by_key(&pfn, |e| e.pfn) {
                 Ok(idx) => {
                     self.entries[idx].refs += 1;
@@ -825,7 +832,7 @@ impl CacheOverrides {
                 }
                 Err(idx) => {
                     if on_activate(pfn).is_err() {
-                        self.release(first_pfn, done, &mut on_rollback);
+                        self.release(first_pfn, PageCount::new(done), &mut on_rollback);
                         return Err(CacheOverrideError::NoMemory);
                     }
                     self.entries.insert(
@@ -847,10 +854,10 @@ impl CacheOverrides {
     /// Acquire a `cache` override with an infallible activation hook.
     pub fn acquire(
         &mut self,
-        first_pfn: u64,
-        pages: usize,
+        first_pfn: Pfn,
+        pages: PageCount,
         cache: Cache,
-        mut on_activate: impl FnMut(u64),
+        mut on_activate: impl FnMut(Pfn),
     ) -> Result<(), CacheOverrideError> {
         self.try_acquire(
             first_pfn,
@@ -867,12 +874,11 @@ impl CacheOverrides {
 
     /// Release one reference for each frame in `[first_pfn, first_pfn + pages)`.
     /// Calls `on_restore(pfn)` for each frame whose refcount reaches zero.
-    pub fn release(&mut self, first_pfn: u64, pages: usize, mut on_restore: impl FnMut(u64)) {
-        if pages == 0 {
+    pub fn release(&mut self, first_pfn: Pfn, pages: PageCount, mut on_restore: impl FnMut(Pfn)) {
+        if pages.is_zero() {
             return;
         }
-        let end = first_pfn.saturating_add(pages as u64);
-        for pfn in first_pfn..end {
+        for pfn in first_pfn.range(pages) {
             if let Ok(idx) = self.entries.binary_search_by_key(&pfn, |e| e.pfn) {
                 if self.entries[idx].refs <= 1 {
                     self.entries.remove(idx);
@@ -895,7 +901,7 @@ impl CacheOverrides {
 
 /// Remove the 4 KiB mapping at `va`. Returns the physical page it mapped.
 /// Intermediate tables are kept. The caller flushes the TLB.
-pub fn unmap(mem: &mut impl TableMem, arch: &impl Arch, root: u64, va: u64) -> Option<u64> {
+pub fn unmap(mem: &mut impl TableMem, arch: &impl Arch, root: Pa, va: u64) -> Option<Pa> {
     let mut table = root;
     for l in (1..=3u8).rev() {
         let e = mem.read(table, index(va, l));
@@ -917,6 +923,10 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
 
+    fn pa(v: u64) -> Pa {
+        Pa::new(v)
+    }
+
     #[test]
     fn a_leaf_table_is_the_one_map_fills() {
         let mut mem = Mem::default();
@@ -927,9 +937,18 @@ mod tests {
             leaf_table(&mut mem, &X86_64, root, va + 0x1F_F000),
             Ok(leaf)
         );
-        map(&mut mem, &X86_64, root, va + 0x3000, 0x7000, 0, Prot::RW).unwrap();
+        map(
+            &mut mem,
+            &X86_64,
+            root,
+            va + 0x3000,
+            pa(0x7000),
+            0,
+            Prot::RW,
+        )
+        .unwrap();
         let e = mem.read(leaf, 3);
-        assert_eq!(X86_64.addr(e), 0x7000);
+        assert_eq!(X86_64.addr(e), pa(0x7000));
         assert!(!X86_64.dirty(e));
         assert!(X86_64.dirty(e | 1 << 6));
         assert_eq!(X86_64.clean(e | 1 << 6), e);
@@ -942,36 +961,36 @@ mod tests {
             mair_wc: 2,
             mair_device: 1,
         };
-        assert!(arm.dirty(arm.leaf(0x7000, 0, Prot::RW)));
-        assert!(!arm.dirty(arm.leaf(0x7000, 0, Prot::RO)));
+        assert!(arm.dirty(arm.leaf(pa(0x7000), 0, Prot::RW)));
+        assert!(!arm.dirty(arm.leaf(pa(0x7000), 0, Prot::RO)));
     }
 
     /// Tables kept in a map keyed by fake physical address.
     #[derive(Default)]
     struct Mem {
-        tables: HashMap<u64, [u64; 512]>,
+        tables: HashMap<Pa, [u64; 512]>,
         limit: Option<usize>,
     }
 
     impl Mem {
-        fn root(&mut self) -> u64 {
+        fn root(&mut self) -> Pa {
             self.alloc_table().unwrap()
         }
     }
 
     impl TableMem for Mem {
-        fn alloc_table(&mut self) -> Option<u64> {
+        fn alloc_table(&mut self) -> Option<Pa> {
             if self.limit.is_some_and(|l| self.tables.len() >= l) {
                 return None;
             }
-            let pa = 0x10_0000 + 0x1000 * self.tables.len() as u64;
-            self.tables.insert(pa, [0; 512]);
-            Some(pa)
+            let p = pa(0x10_0000 + 0x1000 * self.tables.len() as u64);
+            self.tables.insert(p, [0; 512]);
+            Some(p)
         }
-        fn read(&self, table: u64, index: usize) -> u64 {
+        fn read(&self, table: Pa, index: usize) -> u64 {
             self.tables[&table][index]
         }
-        fn write(&mut self, table: u64, index: usize, entry: u64) {
+        fn write(&mut self, table: Pa, index: usize, entry: u64) {
             self.tables.get_mut(&table).unwrap()[index] = entry;
         }
     }
@@ -994,15 +1013,15 @@ mod tests {
             {
                 let small = KVA + 0x1000 * i as u64;
                 let large = KVA + 0x4000_0000 + 0x20_0000 * i as u64;
-                map(&mut m, arch, root, small, 0x20_5000, 0, prot).unwrap();
-                map(&mut m, arch, root, large, 0x4000_0000, 1, prot).unwrap();
+                map(&mut m, arch, root, small, pa(0x20_5000), 0, prot).unwrap();
+                map(&mut m, arch, root, large, pa(0x4000_0000), 1, prot).unwrap();
                 assert_eq!(
                     lookup(&m, arch, root, small + 0x123),
-                    Some((0x20_5123, prot.write))
+                    Some((pa(0x20_5123), prot.write))
                 );
                 assert_eq!(
                     lookup(&m, arch, root, large + 0x12_3456),
-                    Some((0x4012_3456, prot.write))
+                    Some((pa(0x4012_3456), prot.write))
                 );
             }
             assert_eq!(lookup(&m, arch, root, KVA + 0x8000), None);
@@ -1015,11 +1034,26 @@ mod tests {
     fn map_translate_unmap_4k() {
         let mut m = Mem::default();
         let root = m.root();
-        map(&mut m, &X86_64, root, KVA + 0x3000, 0x20_5000, 0, Prot::RW).unwrap();
+        map(
+            &mut m,
+            &X86_64,
+            root,
+            KVA + 0x3000,
+            pa(0x20_5000),
+            0,
+            Prot::RW,
+        )
+        .unwrap();
         assert_eq!(m.tables.len(), 4, "root plus three intermediate tables");
-        assert_eq!(translate(&m, &X86_64, root, KVA + 0x3123), Some(0x20_5123));
+        assert_eq!(
+            translate(&m, &X86_64, root, KVA + 0x3123),
+            Some(pa(0x20_5123))
+        );
         assert_eq!(translate(&m, &X86_64, root, KVA + 0x4000), None);
-        assert_eq!(unmap(&mut m, &X86_64, root, KVA + 0x3000), Some(0x20_5000));
+        assert_eq!(
+            unmap(&mut m, &X86_64, root, KVA + 0x3000),
+            Some(pa(0x20_5000))
+        );
         assert_eq!(translate(&m, &X86_64, root, KVA + 0x3000), None);
         assert_eq!(unmap(&mut m, &X86_64, root, KVA + 0x3000), None);
     }
@@ -1028,14 +1062,23 @@ mod tests {
     fn double_map_is_refused() {
         let mut m = Mem::default();
         let root = m.root();
-        map(&mut m, &ARM, root, 0x4000_0000, 0x4000_0000, 1, Prot::RW).unwrap();
+        map(
+            &mut m,
+            &ARM,
+            root,
+            0x4000_0000,
+            pa(0x4000_0000),
+            1,
+            Prot::RW,
+        )
+        .unwrap();
         assert_eq!(
-            map(&mut m, &ARM, root, 0x4000_0000, 0, 1, Prot::RW),
+            map(&mut m, &ARM, root, 0x4000_0000, Pa::ZERO, 1, Prot::RW),
             Err(MapError::AlreadyMapped)
         );
         // A 4 KiB page inside an existing 2 MiB block.
         assert_eq!(
-            map(&mut m, &ARM, root, 0x4000_1000, 0, 0, Prot::RW),
+            map(&mut m, &ARM, root, 0x4000_1000, Pa::ZERO, 0, Prot::RW),
             Err(MapError::AlreadyMapped)
         );
     }
@@ -1045,20 +1088,20 @@ mod tests {
         let mut m = Mem::default();
         let root = m.root();
         assert_eq!(
-            map(&mut m, &X86_64, root, 0x1234, 0, 0, Prot::RW),
+            map(&mut m, &X86_64, root, 0x1234, Pa::ZERO, 0, Prot::RW),
             Err(MapError::Unaligned)
         );
         assert_eq!(
-            map(&mut m, &X86_64, root, 0x20_0000, 0x1000, 1, Prot::RW),
+            map(&mut m, &X86_64, root, 0x20_0000, pa(0x1000), 1, Prot::RW),
             Err(MapError::Unaligned)
         );
         assert_eq!(
-            map_range(&mut m, &X86_64, root, 0, 0, 0x1001, 2, Prot::RW),
+            map_range(&mut m, &X86_64, root, 0, Pa::ZERO, 0x1001, 2, Prot::RW),
             Err(MapError::Unaligned)
         );
         m.limit = Some(2);
         assert_eq!(
-            map(&mut m, &X86_64, root, 0, 0, 0, Prot::RW),
+            map(&mut m, &X86_64, root, 0, Pa::ZERO, 0, Prot::RW),
             Err(MapError::NoMemory)
         );
     }
@@ -1069,11 +1112,11 @@ mod tests {
         let root = m.root();
         // 4 KiB head, 2 MiB middle, 4 KiB tail.
         let (va, len) = (0x1FF000, 0x1000 + 0x20_0000 + 0x2000);
-        map_range(&mut m, &X86_64, root, va, va, len, 1, Prot::RW).unwrap();
+        map_range(&mut m, &X86_64, root, va, pa(va), len, 1, Prot::RW).unwrap();
         for off in [0, 0x1000, 0x10_0000, 0x20_1000, 0x20_2000] {
             assert_eq!(
                 translate(&m, &X86_64, root, va + off + 5),
-                Some(va + off + 5)
+                Some(pa(va + off + 5))
             );
         }
         assert_eq!(translate(&m, &X86_64, root, va + len), None);
@@ -1082,20 +1125,31 @@ mod tests {
         // 1 GiB pages when allowed.
         let mut g = Mem::default();
         let root = g.root();
-        map_range(&mut g, &X86_64, root, 0, 0, 2 << 30, 2, Prot::RW).unwrap();
+        map_range(&mut g, &X86_64, root, 0, Pa::ZERO, 2 << 30, 2, Prot::RW).unwrap();
         assert_eq!(g.tables.len(), 2);
-        assert_eq!(translate(&g, &X86_64, root, 0x7FFF_FFFF), Some(0x7FFF_FFFF));
+        assert_eq!(
+            translate(&g, &X86_64, root, 0x7FFF_FFFF),
+            Some(pa(0x7FFF_FFFF))
+        );
     }
 
     #[test]
     fn x86_entry_bits() {
         let a = X86_64;
-        assert_eq!(a.leaf(0x5000, 0, Prot::RW), 0x5000 | 0x103 | 1 << 63);
-        assert_eq!(a.leaf(0x5000, 0, Prot::RX), 0x5000 | 0x101);
-        assert_eq!(a.leaf(0x20_0000, 1, Prot::RO), 0x20_0000 | 0x181 | 1 << 63);
-        assert_eq!(a.table(0x7000), 0x7003);
-        assert!(a.is_leaf(a.leaf(0x20_0000, 1, Prot::RW), 1) && !a.is_leaf(a.table(0x7000), 1));
-        assert_eq!(a.addr(a.leaf(0x1_2345_6000, 0, Prot::RO)), 0x1_2345_6000);
+        assert_eq!(a.leaf(pa(0x5000), 0, Prot::RW), 0x5000 | 0x103 | 1 << 63);
+        assert_eq!(a.leaf(pa(0x5000), 0, Prot::RX), 0x5000 | 0x101);
+        assert_eq!(
+            a.leaf(pa(0x20_0000), 1, Prot::RO),
+            0x20_0000 | 0x181 | 1 << 63
+        );
+        assert_eq!(a.table(pa(0x7000)), 0x7003);
+        assert!(
+            a.is_leaf(a.leaf(pa(0x20_0000), 1, Prot::RW), 1) && !a.is_leaf(a.table(pa(0x7000)), 1)
+        );
+        assert_eq!(
+            a.addr(a.leaf(pa(0x1_2345_6000), 0, Prot::RO)),
+            pa(0x1_2345_6000)
+        );
     }
 
     fn indices(mair: u64) -> Result<(u8, u8), MairError> {
@@ -1136,14 +1190,14 @@ mod tests {
     fn entries_carry_the_indices_found_in_mair() {
         let a = Aarch64::from_mair(0xFFBB_4400).unwrap();
         // Attribute index is bits 2-4 of a leaf entry.
-        assert_eq!(a.leaf(0x1000, 0, Prot::RW) >> 2 & 7, 3);
-        assert_eq!(a.leaf(0x1000, 0, Prot::WC) >> 2 & 7, 1);
-        assert_eq!(a.leaf(0x1000, 0, Prot::DEVICE) >> 2 & 7, 0);
+        assert_eq!(a.leaf(pa(0x1000), 0, Prot::RW) >> 2 & 7, 3);
+        assert_eq!(a.leaf(pa(0x1000), 0, Prot::WC) >> 2 & 7, 1);
+        assert_eq!(a.leaf(pa(0x1000), 0, Prot::DEVICE) >> 2 & 7, 0);
         // x86-64 WC selects PAT1 (PWT=1, PCD=0), UC selects PAT3 (PWT=1, PCD=1).
         let x = X86_64;
-        assert_eq!(x.leaf(0x1000, 0, Prot::WC) & (3 << 3), 1 << 3);
-        assert_eq!(x.leaf(0x1000, 0, Prot::DEVICE) & (3 << 3), 3 << 3);
-        assert_eq!(x.leaf(0x1000, 0, Prot::RW) & (3 << 3), 0);
+        assert_eq!(x.leaf(pa(0x1000), 0, Prot::WC) & (3 << 3), 1 << 3);
+        assert_eq!(x.leaf(pa(0x1000), 0, Prot::DEVICE) & (3 << 3), 3 << 3);
+        assert_eq!(x.leaf(pa(0x1000), 0, Prot::RW) & (3 << 3), 0);
         // Without 0x44 in MAIR_EL1, arm64 WC falls back to device index.
         let no_nc = Aarch64::from_mair(0xFFBB_0000).unwrap();
         assert_eq!(no_nc.mair_wc, no_nc.mair_device);
@@ -1154,50 +1208,70 @@ mod tests {
         let a = ARM;
         // Page, normal memory (index 3), inner shareable, AF, UXN; RW so no AP_RO; NX so PXN.
         assert_eq!(
-            a.leaf(0x5000, 0, Prot::RW),
+            a.leaf(pa(0x5000), 0, Prot::RW),
             0x5000 | 0b11 | 3 << 2 | 3 << 8 | 1 << 10 | 3 << 53
         );
         // Executable kernel text: read-only, PXN clear, UXN still set.
         assert_eq!(
-            a.leaf(0x5000, 0, Prot::RX),
+            a.leaf(pa(0x5000), 0, Prot::RX),
             0x5000 | 0b11 | 3 << 2 | 1 << 7 | 3 << 8 | 1 << 10 | 1 << 54
         );
         // 2 MiB device block: index 0, not shareable, bit 1 clear.
         assert_eq!(
-            a.leaf(0x20_0000, 1, Prot::DEVICE),
+            a.leaf(pa(0x20_0000), 1, Prot::DEVICE),
             0x20_0000 | 1 | 1 << 10 | 3 << 53
         );
-        assert!(a.is_leaf(a.leaf(0x20_0000, 1, Prot::RW), 1) && !a.is_leaf(a.table(0x7000), 1));
-        assert_eq!(a.addr(a.leaf(0x1_2345_6000, 0, Prot::RX)), 0x1_2345_6000);
+        assert!(
+            a.is_leaf(a.leaf(pa(0x20_0000), 1, Prot::RW), 1) && !a.is_leaf(a.table(pa(0x7000)), 1)
+        );
+        assert_eq!(
+            a.addr(a.leaf(pa(0x1_2345_6000), 0, Prot::RX)),
+            pa(0x1_2345_6000)
+        );
     }
 
     #[test]
     fn user_entry_bits_and_intermediate_upgrade() {
         // x86-64: USER bit set, GLOBAL bit clear, NX follows !exec.
         let x = X86_64;
-        assert_eq!(x.leaf(0x5000, 0, Prot::USER_RW), 0x5000 | 0x007 | 1 << 63);
-        assert_eq!(x.leaf(0x5000, 0, Prot::USER_RX), 0x5000 | 0x005);
-        assert_eq!(x.leaf(0x5000, 0, Prot::USER_RO), 0x5000 | 0x005 | 1 << 63);
-        assert!(x.user(x.leaf(0x5000, 0, Prot::USER_RW)));
-        assert!(!x.user(x.leaf(0x5000, 0, Prot::RW)));
-        assert_eq!(x.table_for(0x7000, true), 0x7007);
-        assert_eq!(x.table_for(0x7000, false), 0x7003);
+        assert_eq!(
+            x.leaf(pa(0x5000), 0, Prot::USER_RW),
+            0x5000 | 0x007 | 1 << 63
+        );
+        assert_eq!(x.leaf(pa(0x5000), 0, Prot::USER_RX), 0x5000 | 0x005);
+        assert_eq!(
+            x.leaf(pa(0x5000), 0, Prot::USER_RO),
+            0x5000 | 0x005 | 1 << 63
+        );
+        assert!(x.user(x.leaf(pa(0x5000), 0, Prot::USER_RW)));
+        assert!(!x.user(x.leaf(pa(0x5000), 0, Prot::RW)));
+        assert_eq!(x.table_for(pa(0x7000), true), 0x7007);
+        assert_eq!(x.table_for(pa(0x7000), false), 0x7003);
 
         // Low-half non-user mapping has GLOBAL cleared; high-half keeps GLOBAL.
         let mut m = Mem::default();
         let root = m.root();
-        map(&mut m, &X86_64, root, 0x1_0000, 0x2_0000, 0, Prot::RW).unwrap();
+        map(&mut m, &X86_64, root, 0x1_0000, pa(0x2_0000), 0, Prot::RW).unwrap();
         let low_leaf = leaf_table(&mut m, &X86_64, root, 0x1_0000).unwrap();
         let low_e = m.read(low_leaf, index(0x1_0000, 0));
         assert_eq!(low_e & (1 << 8), 0, "low-half mapping must not be global");
         // Mapping a user page under the same intermediate tables upgrades them with USER.
-        map(&mut m, &X86_64, root, 0x1_1000, 0x2_1000, 0, Prot::USER_RW).unwrap();
+        map(
+            &mut m,
+            &X86_64,
+            root,
+            0x1_1000,
+            pa(0x2_1000),
+            0,
+            Prot::USER_RW,
+        )
+        .unwrap();
         assert_ne!(m.read(root, 0) & (1 << 2), 0, "PML4E upgraded to USER");
 
         // arm64: AP_USER, NG, PXN always set on user pages; UXN follows !exec.
         let a = ARM;
-        let urw = a.leaf(0x5000, 0, Prot::USER_RW);
-        let urx = a.leaf(0x5000, 0, Prot::USER_RX);
+        let urw = a.leaf(pa(0x5000), 0, Prot::USER_RW);
+        let urx = a.leaf(pa(0x5000), 0, Prot::USER_RX);
         assert!(a.user(urw) && a.writable(urw));
         assert!(a.user(urx) && !a.writable(urx));
         assert_ne!(urw & (1 << 11), 0, "NG set on user page");
@@ -1210,19 +1284,19 @@ mod tests {
     #[test]
     fn executable_cow_clean_and_leaf_table_edge_cases() {
         let x = X86_64;
-        assert!(x.executable(x.leaf(0x5000, 0, Prot::RX)));
-        assert!(!x.executable(x.leaf(0x5000, 0, Prot::RW)));
-        assert!(x.executable(x.leaf(0x5000, 0, Prot::USER_RX)));
-        assert!(!x.executable(x.leaf(0x5000, 0, Prot::USER_RO)));
+        assert!(x.executable(x.leaf(pa(0x5000), 0, Prot::RX)));
+        assert!(!x.executable(x.leaf(pa(0x5000), 0, Prot::RW)));
+        assert!(x.executable(x.leaf(pa(0x5000), 0, Prot::USER_RX)));
+        assert!(!x.executable(x.leaf(pa(0x5000), 0, Prot::USER_RO)));
         assert_eq!(x.cow_bit(), crate::pte::X64_COW_BIT);
 
         let a = ARM;
-        assert!(a.executable(a.leaf(0x5000, 0, Prot::RX)));
-        assert!(!a.executable(a.leaf(0x5000, 0, Prot::RW)));
-        assert!(a.executable(a.leaf(0x5000, 0, Prot::USER_RX)));
-        assert!(!a.executable(a.leaf(0x5000, 0, Prot::USER_RW)));
+        assert!(a.executable(a.leaf(pa(0x5000), 0, Prot::RX)));
+        assert!(!a.executable(a.leaf(pa(0x5000), 0, Prot::RW)));
+        assert!(a.executable(a.leaf(pa(0x5000), 0, Prot::USER_RX)));
+        assert!(!a.executable(a.leaf(pa(0x5000), 0, Prot::USER_RW)));
         assert_eq!(a.cow_bit(), crate::pte::ARM64_COW_BIT);
-        let arm_rw = a.leaf(0x5000, 0, Prot::RW);
+        let arm_rw = a.leaf(pa(0x5000), 0, Prot::RW);
         assert_eq!(a.clean(arm_rw), arm_rw);
         assert_eq!(a.user_table_bit(), 0);
         assert_eq!(a.global_bit(), 0);
@@ -1231,13 +1305,13 @@ mod tests {
         // and rejects mapping through a 2 MiB block leaf.
         let mut m = Mem::default();
         let root = m.root();
-        map(&mut m, &X86_64, root, 0x1_0000, 0x2_0000, 0, Prot::RW).unwrap();
+        map(&mut m, &X86_64, root, 0x1_0000, pa(0x2_0000), 0, Prot::RW).unwrap();
         let l0 = leaf_table_for(&mut m, &X86_64, root, 0x1_0000, true).unwrap();
-        assert_ne!(l0, 0);
+        assert_ne!(l0, Pa::ZERO);
         assert_ne!(m.read(root, 0) & (1 << 2), 0);
 
         // 2 MiB block rejects leaf_table_for and unmap(4 KiB).
-        map(&mut m, &X86_64, root, 0x40_0000, 0x40_0000, 1, Prot::RW).unwrap();
+        map(&mut m, &X86_64, root, 0x40_0000, pa(0x40_0000), 1, Prot::RW).unwrap();
         assert_eq!(
             leaf_table_for(&mut m, &X86_64, root, 0x40_1000, false),
             Err(MapError::AlreadyMapped)
@@ -1249,20 +1323,29 @@ mod tests {
         // ARM user mapping under an existing low-half kernel mapping exercises default Arch hooks.
         let mut am = Mem::default();
         let aroot = am.root();
-        map(&mut am, &ARM, aroot, 0x1_0000, 0x2_0000, 0, Prot::RW).unwrap();
-        map(&mut am, &ARM, aroot, 0x1_1000, 0x2_1000, 0, Prot::USER_RW).unwrap();
-        assert_eq!(translate(&am, &ARM, aroot, 0x1_1000), Some(0x2_1000));
+        map(&mut am, &ARM, aroot, 0x1_0000, pa(0x2_0000), 0, Prot::RW).unwrap();
+        map(
+            &mut am,
+            &ARM,
+            aroot,
+            0x1_1000,
+            pa(0x2_1000),
+            0,
+            Prot::USER_RW,
+        )
+        .unwrap();
+        assert_eq!(translate(&am, &ARM, aroot, 0x1_1000), Some(pa(0x2_1000)));
 
         // Write-watch Arch hooks on both x86-64 and arm64.
-        let xrw_dirty = x.leaf(0x5000, 0, Prot::USER_RW) | (1 << 6);
+        let xrw_dirty = x.leaf(pa(0x5000), 0, Prot::USER_RW) | (1 << 6);
         assert!(x.logical_writable(xrw_dirty));
         assert!(!x.is_write_watch_armed(xrw_dirty));
         let xrw_armed = x.arm_write_watch(xrw_dirty);
         assert!(!x.dirty(xrw_armed));
         assert_eq!(x.disarm_write_watch(xrw_armed), xrw_armed);
 
-        let arw = a.leaf(0x5000, 0, Prot::USER_RW);
-        let aro = a.leaf(0x5000, 0, Prot::USER_RO);
+        let arw = a.leaf(pa(0x5000), 0, Prot::USER_RW);
+        let aro = a.leaf(pa(0x5000), 0, Prot::USER_RO);
         assert!(a.logical_writable(arw) && !a.is_write_watch_armed(arw));
         assert!(!a.logical_writable(aro) && a.arm_write_watch(aro) == aro);
         let a_armed = a.arm_write_watch(arw);
@@ -1289,8 +1372,8 @@ mod tests {
             mair_device: 1,
         };
         let hhdm = 0xFFFF_8000_0000_0000u64;
-        let target_pa = 0x4020_3000u64; // inside 2nd GiB (1 GiB huge page)
-        let target_va = hhdm + target_pa;
+        let target_pa = pa(0x4020_3000); // inside 2nd GiB (1 GiB huge page)
+        let target_va = hhdm + target_pa.raw();
         let sibling_va = target_va + PAGE_SIZE;
         let other_2m_va = hhdm + 0x4040_0000;
 
@@ -1305,7 +1388,7 @@ mod tests {
                     &arm,
                     root,
                     hhdm + 0x4000_0000,
-                    0x4000_0000,
+                    pa(0x4000_0000),
                     2,
                     Prot::RW,
                 )
@@ -1334,9 +1417,12 @@ mod tests {
                 assert_eq!(translate(&mem, &arm, root, target_va), Some(target_pa));
                 assert_eq!(
                     translate(&mem, &arm, root, sibling_va),
-                    Some(target_pa + PAGE_SIZE)
+                    Some(pa(target_pa.raw() + PAGE_SIZE))
                 );
-                assert_eq!(translate(&mem, &arm, root, other_2m_va), Some(0x4040_0000));
+                assert_eq!(
+                    translate(&mem, &arm, root, other_2m_va),
+                    Some(pa(0x4040_0000))
+                );
 
                 // Restore WB: already split, so `did_split == false` and no publish barrier needed.
                 let res = set_page_cache(&mut mem, &arm, root, target_va, Cache::Cached, || {
@@ -1362,7 +1448,7 @@ mod tests {
                     &X86_64,
                     root,
                     hhdm + 0x4000_0000,
-                    0x4000_0000,
+                    pa(0x4000_0000),
                     2,
                     Prot::RW,
                 )
@@ -1392,11 +1478,11 @@ mod tests {
                 assert_eq!(translate(&mem, &X86_64, root, target_va), Some(target_pa));
                 assert_eq!(
                     translate(&mem, &X86_64, root, sibling_va),
-                    Some(target_pa + PAGE_SIZE)
+                    Some(pa(target_pa.raw() + PAGE_SIZE))
                 );
                 assert_eq!(
                     translate(&mem, &X86_64, root, other_2m_va),
-                    Some(0x4040_0000)
+                    Some(pa(0x4040_0000))
                 );
 
                 let res = set_page_cache(
@@ -1428,7 +1514,7 @@ mod tests {
         let mut mem = Mem::default();
         let root = mem.root();
         let hhdm = 0xFFFF_8000_0000_0000u64;
-        map(&mut mem, &X86_64, root, hhdm, 0, 1, Prot::RW).unwrap();
+        map(&mut mem, &X86_64, root, hhdm, Pa::ZERO, 1, Prot::RW).unwrap();
         // Exhaust table allocation before attempting 2 MiB -> 4 KiB split.
         mem.limit = Some(mem.tables.len());
         assert_eq!(
@@ -1442,7 +1528,10 @@ mod tests {
             ),
             Err(MapError::NoMemory)
         );
-        assert_eq!(translate(&mem, &X86_64, root, hhdm + 0x3000), Some(0x3000));
+        assert_eq!(
+            translate(&mem, &X86_64, root, hhdm + 0x3000),
+            Some(pa(0x3000))
+        );
         assert_eq!(
             lookup_cache(&mem, &X86_64, root, hhdm + 0x3000),
             Some(Cache::Cached)
@@ -1454,39 +1543,48 @@ mod tests {
         let mut table = CacheOverrides::new();
         let mut activated = Vec::new();
         table
-            .acquire(10, 3, Cache::Uncached, |pfn| activated.push(pfn))
+            .acquire(Pfn::new(10), PageCount::new(3), Cache::Uncached, |pfn| {
+                activated.push(pfn)
+            })
             .unwrap();
-        assert_eq!(activated, [10, 11, 12]);
-        assert_eq!(table.get(11), Some(Cache::Uncached));
+        assert_eq!(activated, [Pfn::new(10), Pfn::new(11), Pfn::new(12)]);
+        assert_eq!(table.get(Pfn::new(11)), Some(Cache::Uncached));
 
         // Overlapping same-type acquire only activates newly covered frames.
         activated.clear();
         table
-            .acquire(11, 3, Cache::Uncached, |pfn| activated.push(pfn))
+            .acquire(Pfn::new(11), PageCount::new(3), Cache::Uncached, |pfn| {
+                activated.push(pfn)
+            })
             .unwrap();
-        assert_eq!(activated, [13]);
+        assert_eq!(activated, [Pfn::new(13)]);
 
         // Conflicting type on any frame in the span fails atomically.
         activated.clear();
         assert_eq!(
-            table.acquire(12, 3, Cache::WriteCombine, |pfn| activated.push(pfn)),
+            table.acquire(
+                Pfn::new(12),
+                PageCount::new(3),
+                Cache::WriteCombine,
+                |pfn| activated.push(pfn)
+            ),
             Err(CacheOverrideError::Conflict)
         );
         assert!(activated.is_empty());
-        assert_eq!(table.get(14), None);
+        assert_eq!(table.get(Pfn::new(14)), None);
 
         // Releasing first mapping restores only frame 10; 11..=13 remain active.
         let mut restored = Vec::new();
-        table.release(10, 3, |pfn| restored.push(pfn));
-        assert_eq!(restored, [10]);
-        assert_eq!(table.get(10), None);
-        assert_eq!(table.get(11), Some(Cache::Uncached));
+        table.release(Pfn::new(10), PageCount::new(3), |pfn| restored.push(pfn));
+        assert_eq!(restored, [Pfn::new(10)]);
+        assert_eq!(table.get(Pfn::new(10)), None);
+        assert_eq!(table.get(Pfn::new(11)), Some(Cache::Uncached));
         assert!(table.take_empty().is_none());
 
         // Releasing second mapping restores 11..=13 and empties storage.
         restored.clear();
-        table.release(11, 3, |pfn| restored.push(pfn));
-        assert_eq!(restored, [11, 12, 13]);
+        table.release(Pfn::new(11), PageCount::new(3), |pfn| restored.push(pfn));
+        assert_eq!(restored, [Pfn::new(11), Pfn::new(12), Pfn::new(13)]);
         assert!(table.is_empty());
         assert!(table.take_empty().is_some());
         assert!(table.take_empty().is_none());

@@ -7,6 +7,7 @@
 //! register and looks up which indices mean "normal" and "device" memory.
 
 use nk_bootinfo::{BootInfo, Serial};
+use nk_memory::Pa;
 use nk_memory::pt::{self, MairError};
 
 pub(crate) const NAME: &str = "aarch64";
@@ -79,7 +80,7 @@ const SPSR_EL1H_MASKED: u64 = 0x3C5;
 /// Boot services must have been exited. `root` must map `entry` executable
 /// and `stack` writable in the high half; `info` is passed to the kernel as
 /// its only argument.
-pub(crate) unsafe fn enter(root: u64, entry: u64, stack: u64, info: u64) -> ! {
+pub(crate) unsafe fn enter(root: Pa, entry: u64, stack: u64, info: u64) -> ! {
     let raw_el: u64;
     // SAFETY: reading `CurrentEL` has no side effects.
     unsafe { core::arch::asm!("mrs {}, CurrentEL", out(reg) raw_el) };
@@ -127,7 +128,7 @@ pub(crate) unsafe fn enter(root: u64, entry: u64, stack: u64, info: u64) -> ! {
                 "isb",
                 "eret",
                 in("x0") info,
-                in("x1") root,
+                in("x1") root.raw(),
                 in("x2") stack,
                 in("x3") entry,
                 in("x4") SPSR_EL1H_MASKED,
@@ -155,7 +156,7 @@ pub(crate) unsafe fn enter(root: u64, entry: u64, stack: u64, info: u64) -> ! {
             "mov sp, x2",
             "br x3",
             in("x0") info,
-            in("x1") root,
+            in("x1") root.raw(),
             in("x2") stack,
             in("x3") entry,
             in("x5") TCR_T1_MASK,

@@ -2409,23 +2409,67 @@ fn plug_and_play_structures_match_the_kernel() {
 
 #[test]
 fn fast_io_dispatch_matches_the_kernel() {
-    use crate::io::{FAST_IO_DETACH_DEVICE, FAST_IO_DISPATCH, FAST_IO_ROUTINES};
+    use crate::io::{
+        FAST_IO_ACQUIRE_FILE_FOR_NT_CREATE_SECTION, FAST_IO_ACQUIRE_FOR_CC_FLUSH,
+        FAST_IO_ACQUIRE_FOR_MOD_WRITE, FAST_IO_DETACH_DEVICE, FAST_IO_DEVICE_CONTROL,
+        FAST_IO_DISPATCH, FAST_IO_MDL_READ_COMPLETE, FAST_IO_MDL_WRITE_COMPLETE,
+        FAST_IO_RELEASE_FILE_FOR_NT_CREATE_SECTION, FAST_IO_RELEASE_FOR_CC_FLUSH,
+        FAST_IO_RELEASE_FOR_MOD_WRITE, FAST_IO_ROUTINES, fast_io_offset,
+    };
     use core::mem::{offset_of, size_of};
     let Some(types) = kernel_types() else { return };
     let table = types
         .layout("_FAST_IO_DISPATCH")
         .expect("_FAST_IO_DISPATCH");
     let field = |name| offset(&table, "_FAST_IO_DISPATCH", name);
-    let routine = |index: usize| offset_of!(FAST_IO_DISPATCH, Routines) + index * 8;
     assert_eq!(size_of::<FAST_IO_DISPATCH>(), table.size as usize);
     assert_eq!(
         offset_of!(FAST_IO_DISPATCH, SizeOfFastIoDispatch),
         field("SizeOfFastIoDispatch")
     );
-    assert_eq!(routine(0), field("FastIoCheckIfPossible"));
-    assert_eq!(routine(FAST_IO_DETACH_DEVICE), field("FastIoDetachDevice"));
+    assert_eq!(fast_io_offset(0), field("FastIoCheckIfPossible"));
     assert_eq!(
-        routine(FAST_IO_ROUTINES - 1),
+        fast_io_offset(FAST_IO_DEVICE_CONTROL),
+        field("FastIoDeviceControl")
+    );
+    assert_eq!(
+        fast_io_offset(FAST_IO_ACQUIRE_FILE_FOR_NT_CREATE_SECTION),
+        field("AcquireFileForNtCreateSection")
+    );
+    assert_eq!(
+        fast_io_offset(FAST_IO_RELEASE_FILE_FOR_NT_CREATE_SECTION),
+        field("ReleaseFileForNtCreateSection")
+    );
+    assert_eq!(
+        fast_io_offset(FAST_IO_DETACH_DEVICE),
+        field("FastIoDetachDevice")
+    );
+    assert_eq!(
+        fast_io_offset(FAST_IO_ACQUIRE_FOR_MOD_WRITE),
+        field("AcquireForModWrite")
+    );
+    assert_eq!(
+        fast_io_offset(FAST_IO_MDL_READ_COMPLETE),
+        field("MdlReadComplete")
+    );
+    assert_eq!(
+        fast_io_offset(FAST_IO_MDL_WRITE_COMPLETE),
+        field("MdlWriteComplete")
+    );
+    assert_eq!(
+        fast_io_offset(FAST_IO_RELEASE_FOR_MOD_WRITE),
+        field("ReleaseForModWrite")
+    );
+    assert_eq!(
+        fast_io_offset(FAST_IO_ACQUIRE_FOR_CC_FLUSH),
+        field("AcquireForCcFlush")
+    );
+    assert_eq!(
+        fast_io_offset(FAST_IO_RELEASE_FOR_CC_FLUSH),
+        field("ReleaseForCcFlush")
+    );
+    assert_eq!(
+        fast_io_offset(FAST_IO_ROUTINES - 1),
         field("ReleaseForCcFlush"),
         "the last routine"
     );

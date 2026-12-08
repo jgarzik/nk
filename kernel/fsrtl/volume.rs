@@ -142,15 +142,15 @@ pub(crate) unsafe extern "C" fn FsRtlNotifyVolumeEventEx(
         }
         event_notification.cast_const()
     };
-    // SAFETY: `device` is referenced and `notif_ptr` is valid.
-    unsafe {
-        if now {
-            notify::report_target_change(device, notif_ptr);
-        } else {
-            notify::IoReportTargetDeviceChangeAsynchronous(device, notif_ptr, 0, 0);
-        }
-        object::dereference(device.cast());
+    if now {
+        // SAFETY: `device` is a referenced target device object and `notif_ptr` is valid for this call.
+        unsafe { notify::report_target_change(device, notif_ptr) };
+    } else {
+        // SAFETY: `device` is a referenced target device object and `notif_ptr` is valid for this call.
+        unsafe { notify::IoReportTargetDeviceChangeAsynchronous(device, notif_ptr, 0, 0) };
     }
+    // SAFETY: `device` holds the reference obtained from `notify::related_target`.
+    unsafe { object::dereference(device.cast()) };
     STATUS_SUCCESS
 }
 

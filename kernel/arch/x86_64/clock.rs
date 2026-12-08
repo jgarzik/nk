@@ -116,8 +116,9 @@ fn calibrate_via_pm_timer(timer: PmTimer) -> Result<u64, &'static str> {
             )
             .ok_or("cannot compute PM timer protection")?;
             // SAFETY: ACPI FADT describes this 32-bit MMIO PM timer register.
-            let mapping = unsafe { memory::io::IoMapping::map_device(pa, 4, prot) }
-                .ok_or("cannot map MMIO ACPI PM timer")?;
+            let mapping =
+                unsafe { memory::io::IoMapping::map_device(memory::Pa::new(pa), 4, prot) }
+                    .ok_or("cannot map MMIO ACPI PM timer")?;
             let reg = mapping.mmio();
             for i in 0..SAMPLES {
                 let (tsc, apic_ticks) = pm_window(timer, || reg.read32(0), PM_WINDOW)
@@ -140,8 +141,9 @@ fn calibrate_via_hpet(hpet_pa: u64) -> Result<u64, &'static str> {
     )
     .ok_or("cannot compute HPET protection")?;
     // SAFETY: ACPI HPET table describes this 4 KiB MMIO register block.
-    let mapping = unsafe { memory::io::IoMapping::map_device(hpet_pa, HPET_PAGE, prot) }
-        .ok_or("cannot map HPET registers for clock calibration")?;
+    let mapping =
+        unsafe { memory::io::IoMapping::map_device(memory::Pa::new(hpet_pa), HPET_PAGE, prot) }
+            .ok_or("cannot map HPET registers for clock calibration")?;
     let regs = mapping.mmio();
 
     let cap = regs.read64(HPET_CAPABILITIES);
