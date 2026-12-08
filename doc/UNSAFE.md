@@ -44,14 +44,14 @@ points to the design document that holds the mechanism.
    - **Interior (`CONSTRUCTED`):** invariants hold by type construction;
      ordinary safe Rust. Interior code calls interior functions, never
      `syscall::nt::*` / `syscall::zw::*` or separated export shims.
-   - *Enforcer:* type visibility (`Requestor` constructors private to `svc`,
+   - *Enforcer:* type visibility (`Requestor` constructors private to `syscall`,
      private `kernel/export/shims.rs`, `#![deny(deprecated)]` on separated
      export shims with `#[allow(deprecated)]` restricted to generated thunks,
      non-lowering APIs), single-source `SyscallArg` service table with exact
      `argc` verification against `kernel/syscall/services.tsv`,
-     `tools/unsafe_audit_gate.py` (`mode_lowering` at 0,
-     `ignored_user_params` at 0, `interior_export_calls` monotonically
-     ratcheted down), linear `#[must_use]` `User*` / `Unsupported`
+     `tools/unsafe_audit_gate.py` (`mode_lowering`, `ignored_user_params`,
+     and `interior_export_calls` all locked at `0` across every production
+     subsystem), linear `#[must_use]` `User*` / `Unsupported`
      handles, `doc/design/image.md`, and `doc/design/syscalls.md`.
 
 4. **Crossing values are plain data.** Values read from Ring 3 implement
@@ -131,7 +131,7 @@ points to the design document that holds the mechanism.
    `security::impersonate::{Worn, SuspendedImpersonation}`, `security::token::SubjectContext`,
    `object::security::SdRef`, `object::ParseContext`,
    `fsrtl::acquire::{FileAcquired, ModWriteAcquired}`, `fsrtl::ContextLockGuard`,
-   `fsrtl::NotifySyncGuard`, `cache::mdl::{MdlChain, OwnedMdl}`,
+   `fsrtl::NotifySyncGuard`, `cache::pin::MappedHandle`, `cache::mdl::{MdlChain, OwnedMdl}`,
    `executive::rundown::{Rundown, RundownRef, ArcRundownGuard, OwnedRundownGuard}`,
    `executive::resource::ResourceGuard` (requiring a `&CriticalRegionGuard`
    witness), `alpc::port::ReadyWake` (wake-first `Drop` guard),
@@ -176,13 +176,11 @@ points to the design document that holds the mechanism.
     `extern` boundary edge forwarding a documented WDK/ABI precondition — never
     inside a safe function, and ratcheted down on interior `unsafe fn`s.
     - *Enforcer:* clippy (`undocumented_unsafe_blocks`, `missing_safety_doc`
-      with `check-private-items`, `#[deny(clippy::multiple_unsafe_ops_per_block)]`
-      on `alpc`, `cache`, `debug`, `export`, `foreign`, `fsrtl`, `hwerror`,
-      `loader`, `memory`, `object`, `pnp`, `power`, `registry`, `rt`,
-      `security`, `syscall`, `tracing`, `transaction`, and
-      `#[deny(clippy::cast_possible_truncation, clippy::cast_sign_loss)]` on
-      `alpc`, `executive`, `power`, `registry`, `rtl`, `syscall`, `tracing`,
-      `transaction`) and
+      with `check-private-items`, workspace-wide
+      `multiple_unsafe_ops_per_block = "deny"` in `Cargo.toml` with `#[allow]`
+      confined to `kernel/selftest` and `user/*` test harnesses, and crate-root
+      `#![deny(clippy::cast_possible_truncation, clippy::cast_sign_loss)]` in
+      `kernel/main.rs` — allowing only `mod selftest` — and `boot/main.rs`) and
       `tools/unsafe_audit_gate.py` (`per_the_contract_safe` locked at `0`).
 
 12. **`unsafe` lives in listed files.** Never use `static mut`. Hardware and

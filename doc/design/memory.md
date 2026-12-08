@@ -1,10 +1,10 @@
-# Memory (`mm`)
+# Memory (`memory`)
 
 Part of NK's design ([DESIGN.md](../DESIGN.md)): the principles there apply.
 
 ## Purpose & Boundary
 
-`mm` owns physical frame allocation, the PFN database, the non-paged kernel pool, kernel dynamic VA mappings, per-process user address spaces (`VAD` trees + `CR3`/`TTBR0`), data and `SEC_IMAGE` sections, mapped-page writeback, working-set trimming, and disk paging files (`C:\pagefile.sys`).
+`memory` owns physical frame allocation, the PFN database, the non-paged kernel pool, kernel dynamic VA mappings, per-process user address spaces (`VAD` trees + `CR3`/`TTBR0`), data and `SEC_IMAGE` sections, mapped-page writeback, working-set trimming, and disk paging files (`C:\pagefile.sys`).
 
 - **Pure logic (`lib/memory/`):** strong address/PTE newtypes (`addr.rs`: `Pa`, `Pfn`, `PageCount`, `Pte<A>`, `DecodedPte`, `ProtoPte`), frame bitmap, PFN entry states (`pfn.rs`: `PfnEntry`), x64 software PTE formats (`pte.rs`), VAD AVL tree (`vad.rs`), protection flags, `SEC_IMAGE` page descriptor & relocation helpers (`image.rs`, totality-checked), section truncation/purge/clustering rules (`section.rs`), user pointer range/alignment rules (`probe.rs`), and swap-slot bitmap with deferred free (`pagefile.rs`).
 - **Kernel glue (`kernel/memory/`):** page tables (`map.rs`, `space.rs`), fault resolution (`fault.rs`, `vm.rs`), system-cache views (`cache.rs`), sections & `SEC_IMAGE` (`section.rs`, `view.rs`), flush/purge (`flush.rs`), trimmer & writer (`trim.rs`, `writer.rs`), paging files (`pagefile.rs`), and per-session space (`session.rs`).

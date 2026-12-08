@@ -18,7 +18,7 @@ NK replaces two binaries of Windows 10 — `ntoskrnl.exe` and `hal.dll` — plus
 
 **No native peripheral driver reimplementation:** NK implements NT kernel and HAL primitives, never native Rust replacements for TCP/IP, NDIS, Storport, AHCI, NVMe, USB host controllers, ACPI interpreters, NTFS, production GPU drivers, or Linux driver shims (only UEFI bootstrap code, early serial diagnostics, and test fixtures like `nkfs` are exempt). When an unmodified Windows driver fails on NK, the fix is closing the missing kernel contract.
 
-**Destination:** Microsoft's Windows PE rescue disk booted flat to `X:\windows\system32>` on QEMU x86-64, a physical Dell OptiPlex 3020 SFF, and QEMU arm64 once arm64 Windows files are available.
+**Destination:** Microsoft's Windows PE rescue disk (flat-boot FAT32 or untouched `boot.wim` RAM disk) booted to `X:\windows\system32>` on QEMU x86-64, a physical Dell OptiPlex 3020 SFF, and QEMU arm64 once arm64 Windows files are available.
 
 ---
 

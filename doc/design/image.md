@@ -1,4 +1,4 @@
-# Kernel Image & Exports (`ldr`, `export`)
+# Kernel Image & Exports (`loader`, `export`)
 
 Part of NK's design ([DESIGN.md](../DESIGN.md)): the principles there apply.
 

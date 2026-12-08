@@ -1,10 +1,10 @@
-# Executive Primitives (`ex`)
+# Executive Primitives (`executive`)
 
 Part of NK's design ([DESIGN.md](../DESIGN.md)): the principles there apply.
 
 ## Purpose & Boundary
 
-`ex` provides driver-facing synchronization, memory-list, timer, rundown, callback, UUID, and kernel extension-host primitives built on top of `ke` and `mm`.
+`executive` provides driver-facing synchronization, memory-list, timer, rundown, callback, UUID, and kernel extension-host primitives built on top of `kcore` and `memory`.
 
 - **Pure logic (`lib/executive/`):** push-lock bit transitions (`pushlock.rs`), `ERESOURCE` owner/waiter hand-over rules (`resource.rs`), `EX_SPIN_LOCK` bits (`spinlock.rs`), rundown word transitions (`rundown.rs`), lookaside argument checks (`lookaside.rs`), `EX_TIMER` parameter validation (`timer.rs`).
 - **Kernel glue (`kernel/executive/`):** `pushlock.rs`, `resource.rs`, `timer.rs`, `rundown.rs`, `spinlock.rs`, `lookaside.rs`, `slist.rs`, `uuid.rs`, `callback.rs`, `extension.rs`, `pcw.rs`, `timezone.rs`.

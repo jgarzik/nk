@@ -1,10 +1,10 @@
-# Processes, Jobs & User-Mode Bootstrap (`ps`)
+# Processes, Jobs & User-Mode Bootstrap (`process`)
 
 Part of NK's design ([DESIGN.md](../DESIGN.md)): the principles there apply.
 
 ## Purpose & Boundary
 
-`ps` owns process and thread objects (`EPROCESS`/`ETHREAD`), Ring 3 process creation (`NtCreateUserProcess`, `NtCreateProcessEx`), PEB/TEB construction, `ntdll.dll` and API-Set Schema v6 mapping, Ring 3 trap/APC/exception return, process attachment (`KeStackAttachProcess`), job objects, host silos, sessions, and process/thread/image notify callbacks.
+`process` owns process and thread objects (`EPROCESS`/`ETHREAD`), Ring 3 process creation (`NtCreateUserProcess`, `NtCreateProcessEx`), PEB/TEB construction, `ntdll.dll` and API-Set Schema v6 mapping, Ring 3 trap/APC/exception return, process attachment (`KeStackAttachProcess`), job objects, host silos, sessions, and process/thread/image notify callbacks.
 
 - **Pure logic (`lib/process/`, `lib/apiset/`, `lib/nls/`):** typed process/thread information-class enums and priority/mitigation rules (`lib/process/info.rs`), `RTL_USER_PROCESS_PARAMETERS` string/environment decoding (`lib/process/params.rs`), `ProcessTlsInformation` / `ThreadZeroTlsCell` validation and planning (`lib/process/tls.rs`), silo slot allocation (`lib/process/silo.rs`), Windows 10 22H2 API-Set Schema v6 binary builder & resolver (`lib/apiset/`), NLS case/codepage tables (`lib/nls/`), and PDB-checked `EPROCESS` (typed `Field<EPROCESS, T>` prefix tokens in `lib/ntabi/process.rs` verified for both offset and byte size against `ntkrnlmp.x64.pdb` in `lib/ntabi/pdb.rs`), `ETHREAD`, `PEB`, and `TEB` layouts (`lib/ntabi/`).
 - **Kernel glue (`kernel/process/`, `kernel/arch/{x86_64,aarch64}/user.rs`):** `process.rs`, `user.rs`, `sysdll.rs`, `job.rs`, `session.rs`, `silo.rs`, `notify.rs`, `cid.rs`, `win32.rs`. On arm64, `kernel/arch/aarch64/user.rs` implements EL0 `eret` entry (`TPIDR_EL0`/`x18` TEB), Windows ARM64 `svc #<nr>` SSDT & shadow SSDT dispatch (`x0..x7` + stack args), EL0 exception/APC delivery, `NtContinue`/`NtContinueEx`/`NtRaiseException`, and nested `KeUserModeCallback`/`NtCallbackReturn`.

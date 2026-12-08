@@ -1,10 +1,10 @@
-# Threads, Scheduling & Queues (`ke`)
+# Threads, Scheduling & Queues (`kcore`)
 
 Part of NK's design ([DESIGN.md](../DESIGN.md)): the principles there apply.
 
 ## Purpose & Boundary
 
-`ke` owns kernel thread scheduling, SMP work-stealing, dispatcher waits, mutexes, `KQUEUE` worker pools, APCs, DPCs, kernel timers, dynamic kernel stack expansion, and system work queues. User-mode process/thread creation, PEB/TEB, jobs, and Ring 3 bootstrapping live in [processes.md](processes.md); per-CPU hardware setup and interrupts live in [processors.md](processors.md).
+`kcore` owns kernel thread scheduling, SMP work-stealing, dispatcher waits, mutexes, `KQUEUE` worker pools, APCs, DPCs, kernel timers, dynamic kernel stack expansion, and system work queues. User-mode process/thread creation, PEB/TEB, jobs, and Ring 3 bootstrapping live in [processes.md](processes.md); per-CPU hardware setup and interrupts live in [processors.md](processors.md).
 
 - **Pure logic (`lib/kcore/`):** wait-register CAS state machine (`lib.rs`, `wait.rs`), APC queueing/delivery decisions (`apc.rs`), ticket locks, held-lock/IRQL stacks & lock witnesses (`lib.rs`), priority-queue selection (`sched.rs`), CPU topology (`topology.rs`).
 - **Kernel glue (`kernel/kcore/`):** `thread.rs`, `object.rs`, `wait.rs`, `queue.rs`, `mutex.rs`, `apc.rs`, `dpc.rs`, `timer.rs`, `expand.rs`, `irql.rs`, `spinlock.rs`, `kspin.rs`, `percpu.rs`, `ipi.rs`; executive work queues live in `kernel/executive/work.rs`.
