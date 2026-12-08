@@ -677,15 +677,47 @@ class UnsafeAuditGateTests(unittest.TestCase):
                 {
                     "kernel/rt.rs": "fn dealloc(p: *mut u8) { let _ = unsafe { pool::free(p) }; }\n",
                     "kernel/foo/bar.rs": (
-                        "use crate::memory::pool::{free, free_checked};\n"
+                        "use crate::memory::pool::{free, PoolBlock};\n"
                         "fn bad(p: *mut u8) { unsafe { pool::free(p) }.ok(); }\n"
-                        "fn good(p: *mut u8) { unsafe { pool::free_checked(p.cast()) }; }\n"
+                        "fn good(p: *mut u8) { drop(unsafe { PoolBlock::adopt(p) }); }\n"
                     ),
                 },
             )
             errs = gate.check_pool_free_confinement(repo)
             self.assertEqual(len(errs), 2)
             self.assertTrue(all("pool-free-confinement" in e for e in errs))
+
+    def test_pool_alloc_confinement_rejects_raw_pool_alloc_and_aliases(self) -> None:
+        with scratch_dir() as tmp:
+            repo = make_repo(
+                pathlib.Path(tmp),
+                {
+                    "kernel/memory/pool.rs": (
+                        "fn ok() { let _ = pool::alloc(16, 0); let _ = pool::alloc_zeroed(16, 0); }\n"
+                    ),
+                    "kernel/rt.rs": (
+                        "fn ok() { let _ = pool::alloc(16, 0); }\n"
+                    ),
+                    "kernel/foo/bad.rs": (
+                        "use crate::memory::pool::{alloc_zeroed, PoolBlock};\n"
+                        "use crate::memory::pool::alloc as raw_alloc;\n"
+                        "fn bad() {\n"
+                        "    let _ = pool::alloc(16, 0);\n"
+                        "    let _ = crate::memory::pool::alloc_zeroed(16, 0);\n"
+                        "    let _ = pool::alloc_with_tag(0, 16, 0);\n"
+                        "    let _ = pool::PoolBlock::try_alloc(16, 0);\n"
+                        "}\n"
+                        "#[cfg(feature = \"selftest\")]\n"
+                        "fn st_ok() { let _ = pool::alloc(16, 0); }\n"
+                    ),
+                },
+            )
+            prod, _ = gate.measure_metrics(repo)
+            self.assertEqual(prod["foo"]["raw_pool_alloc"], 5)
+            self.assertEqual(prod["memory"]["raw_pool_alloc"], 0)
+            errs = gate.check_pool_alloc_confinement(repo)
+            self.assertEqual(len(errs), 5, errs)
+            self.assertTrue(all("pool-alloc-confinement" in e for e in errs))
 
     def test_raw_ob_ref_deref_counts_outside_object(self) -> None:
         with scratch_dir() as tmp:

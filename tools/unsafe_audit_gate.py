@@ -61,6 +61,7 @@ PROD_METRICS = (
     "seq_cst",
     "interior_export_calls",
     "raw_ob_ref_deref",
+    "raw_pool_alloc",
 )
 
 SELFTEST_METRICS = (
@@ -118,6 +119,11 @@ RAW_POOL_FREE_RE = re.compile(
     r"(?:\bpool::free\s*\("
     r"|\bpool::free\b(?=\s*(?:;|as\b))"
     r"|\bpool::\{[^{}]*\bfree\b)"
+)
+RAW_POOL_ALLOC_RE = re.compile(
+    r"(?:\bpool::(?:alloc|alloc_zeroed|alloc_with_tag|free_checked)\s*\("
+    r"|\bpool::(?:alloc|alloc_zeroed|alloc_with_tag|free_checked)\b(?=\s*(?:;|as\b))"
+    r"|\bpool::\{[^{}]*\b(?:alloc|alloc_zeroed|alloc_with_tag|free_checked)\b)"
 )
 RAW_POOL_FREE_ALLOWED_FILES = frozenset(
     {
@@ -780,6 +786,8 @@ def measure_metrics(
             )
         if not rel_str.startswith("kernel/object/"):
             c["raw_ob_ref_deref"] += len(RAW_OB_REF_DEREF_RE.findall(code))
+        if rel_str not in RAW_POOL_FREE_ALLOWED_FILES:
+            c["raw_pool_alloc"] += len(RAW_POOL_ALLOC_RE.findall(code))
 
         for idx_fn, (m, args, brace, body_end) in enumerate(fn_defs):
             is_unsafe = bool(m.group("unsafe"))
@@ -1200,7 +1208,30 @@ def check_pool_free_confinement(repo: pathlib.Path) -> list[str]:
             lineno = code[: m.start()].count("\n") + 1
             errors.append(
                 f"pool-free-confinement: `{rel_str}:{lineno}` calls `pool::free(...)` "
-                "(use `PoolBox`/`PoolBlock`/`PoolVec` or `pool::free_checked` instead)"
+                "(use `PoolBox`/`PoolBlock`/`PoolVec` instead)"
+            )
+    return errors
+
+
+def check_pool_alloc_confinement(repo: pathlib.Path) -> list[str]:
+    """Confine raw `pool::{alloc,alloc_zeroed,alloc_with_tag,free_checked}` to `kernel/memory/pool.rs` and `kernel/rt.rs`."""
+    errors: list[str] = []
+    kernel_dir = repo / "kernel"
+    if not kernel_dir.exists():
+        return errors
+    for path in sorted(kernel_dir.rglob("*.rs")):
+        rel = path.relative_to(repo)
+        rel_str = rel.as_posix()
+        if is_selftest_file(rel_str) or rel_str in RAW_POOL_FREE_ALLOWED_FILES:
+            continue
+        raw = path.read_text(encoding="utf-8")
+        code = mask_cfg_test_items(raw, strip_comments_and_strings(raw))
+        for m in RAW_POOL_ALLOC_RE.finditer(code):
+            lineno = code[: m.start()].count("\n") + 1
+            errors.append(
+                f"pool-alloc-confinement: `{rel_str}:{lineno}` references `{m.group(0).strip()}` "
+                "outside `kernel/memory/pool.rs` and `kernel/rt.rs` "
+                "(use RAII `PoolBox`/`PoolBlock`/`PoolVec` instead)"
             )
     return errors
 
@@ -1723,6 +1754,7 @@ def run_all_checks(
     errors.extend(check_arch_set_irql_confinement(repo))
     errors.extend(check_region_guard_confinement(repo))
     errors.extend(check_pool_free_confinement(repo))
+    errors.extend(check_pool_alloc_confinement(repo))
     errors.extend(check_ob_ref_confinement(repo))
     errors.extend(check_no_interior_svc_thunks(repo))
     errors.extend(check_no_mode_escape_hatches(repo))
