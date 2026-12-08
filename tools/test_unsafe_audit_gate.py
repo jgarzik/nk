@@ -686,6 +686,24 @@ class UnsafeAuditGateTests(unittest.TestCase):
             self.assertEqual(len(errs), 1)
             self.assertIn("pool-free-confinement", errs[0])
 
+    def test_raw_ob_ref_deref_counts_outside_object(self) -> None:
+        with scratch_dir() as tmp:
+            repo = make_repo(
+                pathlib.Path(tmp),
+                {
+                    "kernel/object/object.rs": "fn f(p: *mut u8) { unsafe { object::dereference(p) }; }\n",
+                    "kernel/foo/bar.rs": (
+                        "fn f(p: *mut u8) {\n"
+                        "    unsafe { object::reference(p) };\n"
+                        "    unsafe { crate::object::object::dereference(p) };\n"
+                        "}\n"
+                    ),
+                },
+            )
+            prod, _ = gate.measure_metrics(repo)
+            self.assertEqual(prod["foo"]["raw_ob_ref_deref"], 2)
+            self.assertEqual(prod["object"]["raw_ob_ref_deref"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

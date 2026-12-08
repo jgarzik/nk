@@ -1512,14 +1512,10 @@ const DRVO_BOOTREINIT_REGISTERED: u32 = 0x20;
 
 /// A routine a driver asked to have called later.
 struct Reinitialize {
-    driver: *mut DRIVER_OBJECT,
+    driver: ObRef<DRIVER_OBJECT>,
     routine: usize,
     context: usize,
 }
-
-// SAFETY: the pointer names a driver object the entry holds a reference
-// to; the rest are numbers.
-unsafe impl Send for Reinitialize {}
 
 /// The two reinitialisation queues.
 struct Queues {
@@ -1552,8 +1548,11 @@ unsafe fn register_reinitialize(
     context: usize,
     boot: bool,
 ) {
+    // SAFETY: `driver` is a live object; the queue's reference keeps it alive until its routine runs.
+    let driver_ref = unsafe { ObRef::<DRIVER_OBJECT>::new_typed(driver) };
     let mut queues = REINITIALIZE.lock();
     if boot && queues.boot_run {
+        drop(queues);
         return;
     }
     let queue = if boot {
@@ -1564,19 +1563,18 @@ unsafe fn register_reinitialize(
     // Without memory the routine is not called: Windows drops the
     // registration the same way.
     if queue.try_reserve(1).is_err() {
+        drop(queues);
         return;
     }
-    // SAFETY: `driver` is a live object; the queue's reference keeps it alive until its routine runs.
-    unsafe { object::object::reference(driver.cast()) };
     let flag = if boot {
         DRVO_BOOTREINIT_REGISTERED
     } else {
         DRVO_REINIT_REGISTERED
     };
-    // SAFETY: `driver` is a live `DRIVER_OBJECT` referenced above.
+    // SAFETY: `driver` is a live `DRIVER_OBJECT` referenced by `driver_ref`.
     unsafe { set_driver_flags(driver, flag) };
     queue.push(Reinitialize {
-        driver,
+        driver: driver_ref,
         routine,
         context,
     });
@@ -1626,25 +1624,25 @@ pub(crate) unsafe extern "C" fn IoRegisterDriverReinitialization(
 /// # Safety
 /// `entry` came out of a queue.
 unsafe fn call_reinitialize(entry: Reinitialize, flag: u32) {
-    // SAFETY: the queue's OB reference keeps `entry.driver` and its `DriverExtension` live.
-    let extension = unsafe { (*entry.driver).DriverExtension };
+    let driver = entry.driver.as_ptr();
+    // SAFETY: `entry.driver` keeps `driver` and its `DriverExtension` live.
+    let extension = unsafe { (*driver).DriverExtension };
     // SAFETY: `extension` belongs to the live `DRIVER_OBJECT` and reinit callbacks run serially.
     unsafe { (*extension).Count += 1 };
     // SAFETY: `extension` belongs to the live `DRIVER_OBJECT`.
     let count = unsafe { (*extension).Count };
-    // SAFETY: `entry.driver` is kept alive by the queue's reference.
-    unsafe { clear_driver_flags(entry.driver, flag) };
+    // SAFETY: `driver` is kept alive by `entry.driver`.
+    unsafe { clear_driver_flags(driver, flag) };
     // SAFETY: `entry.routine` is the driver's registered `DRIVER_REINITIALIZE` routine,
     // called at `PASSIVE_LEVEL` in a system thread where an exception is unhandled.
     unsafe {
         seh::call(
             entry.routine,
-            [entry.driver.addr(), entry.context, count as usize, 0],
+            [driver.addr(), entry.context, count as usize, 0],
             &Guard::Base(Unhandled::SystemThread),
         );
     }
-    // SAFETY: balances the queue reference taken in `register_reinitialize`.
-    unsafe { object::object::dereference(entry.driver.cast()) };
+    drop(entry);
 }
 
 /// Remove and drop all pending reinitialization registrations belonging to
@@ -1654,40 +1652,41 @@ unsafe fn call_reinitialize(entry: Reinitialize, flag: u32) {
 /// # Safety
 /// `driver` is a live `DRIVER_OBJECT` that the caller holds a reference to.
 pub(crate) unsafe fn drain_reinitialize(driver: *mut DRIVER_OBJECT) -> usize {
-    let removed = {
-        let mut queues = REINITIALIZE.lock();
-        let mut count = 0usize;
-        queues.boot.retain(|e| {
-            if e.driver == driver {
-                count += 1;
-                false
-            } else {
-                true
+    let mut removed = 0usize;
+    loop {
+        let popped = {
+            let mut queues = REINITIALIZE.lock();
+            let entry = queues
+                .boot
+                .iter()
+                .position(|e| e.driver.as_ptr() == driver)
+                .map(|i| queues.boot.remove(i))
+                .or_else(|| {
+                    queues
+                        .later
+                        .iter()
+                        .position(|e| e.driver.as_ptr() == driver)
+                        .map(|i| queues.later.remove(i))
+                });
+            if entry.is_none() {
+                if queues.boot.is_empty() {
+                    queues.boot.shrink_to_fit();
+                }
+                if queues.later.is_empty() {
+                    queues.later.shrink_to_fit();
+                }
             }
-        });
-        queues.later.retain(|e| {
-            if e.driver == driver {
-                count += 1;
-                false
-            } else {
-                true
-            }
-        });
-        if queues.boot.is_empty() {
-            queues.boot.shrink_to_fit();
-        }
-        if queues.later.is_empty() {
-            queues.later.shrink_to_fit();
-        }
-        count
-    };
+            entry
+        };
+        let Some(entry) = popped else {
+            break;
+        };
+        removed += 1;
+        drop(entry);
+    }
     if removed != 0 {
         // SAFETY: `driver` is a live `DRIVER_OBJECT` referenced by the caller.
         unsafe { clear_driver_flags(driver, DRVO_BOOTREINIT_REGISTERED | DRVO_REINIT_REGISTERED) };
-        for _ in 0..removed {
-            // SAFETY: each iteration balances one OB reference taken in `register_reinitialize`.
-            unsafe { object::object::dereference(driver.cast()) };
-        }
     }
     removed
 }

@@ -443,14 +443,14 @@ pub(crate) unsafe extern "C" fn IoVerifyVolume(
             let _lock = VPB_LOCK.lock();
             let vpb = dev.vpb();
             if vpb.is_null() {
-                (core::ptr::null_mut(), core::ptr::null_mut())
+                (core::ptr::null_mut(), None)
             } else {
                 // SAFETY: `vpb` belongs to live `dev` and `VPB_LOCK` is held.
                 let vpb_flags = unsafe { (*vpb).Flags };
                 // SAFETY: `vpb` belongs to live `dev` and `VPB_LOCK` is held.
                 let fs = unsafe { (*vpb).DeviceObject };
                 if (vpb_flags & VPB_MOUNTED) == 0 || fs.is_null() {
-                    (vpb, core::ptr::null_mut())
+                    (vpb, None)
                 } else {
                     // Pin BOTH `fs_dev` (OB ref) AND `vpb` (`ReferenceCount`)
                     // across `VPB_LOCK` release so a concurrent `dismount_raw`
@@ -458,8 +458,10 @@ pub(crate) unsafe extern "C" fn IoVerifyVolume(
                     // SAFETY: `VPB_LOCK` serializes `ReferenceCount` on live `vpb`.
                     unsafe { (*vpb).ReferenceCount += 1 };
                     // SAFETY: `fs` is the live mounted volume `DEVICE_OBJECT` under `VPB_LOCK`.
-                    unsafe { object::reference(fs.cast()) };
-                    (vpb, fs)
+                    (
+                        vpb,
+                        Some(unsafe { object::ObRef::<DEVICE_OBJECT>::new_typed(fs) }),
+                    )
                 }
             }
         };
@@ -467,15 +469,14 @@ pub(crate) unsafe extern "C" fn IoVerifyVolume(
             dev.clear_flags(DO_VERIFY_VOLUME);
             return (STATUS_SUCCESS, false);
         }
-        if fs_dev.is_null() {
+        let Some(fs_ref) = fs_dev else {
             return (STATUS_SUCCESS, true);
-        }
+        };
         g.vpb.set(Some(vpb));
-        // SAFETY: `fs_dev` is pinned by the OB reference taken above.
-        let fs_dev_view = unsafe { iodev::DevPtr::from_raw(fs_dev) };
+        // SAFETY: `fs_ref` pins the mounted volume `DEVICE_OBJECT`.
+        let fs_dev_view = unsafe { iodev::DevPtr::from_raw(fs_ref.as_ptr()) };
         let target_ref = iodev::attached_device_ref(&fs_dev_view);
-        // SAFETY: releases the temporary OB reference taken above now that `target_ref` pins the stack.
-        unsafe { object::dereference(fs_dev.cast()) };
+        drop(fs_ref);
         let target_ptr = target_ref.as_ptr();
         // SAFETY: `target_ref` keeps `target_ptr` live until consumed by `send_sync`.
         let target_dev = unsafe { iodev::DevPtr::from_raw(target_ptr) };

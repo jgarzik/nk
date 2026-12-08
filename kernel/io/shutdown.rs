@@ -14,7 +14,7 @@
 
 use super::stack;
 use crate::kcore::spinlock::{Rank, SpinLock};
-use crate::object::object;
+use crate::object::object::ObRef;
 use alloc::vec::Vec;
 use nk_ntabi::io::{DEVICE_OBJECT, IRP_MJ_SHUTDOWN};
 use nk_ntabi::status::*;
@@ -22,38 +22,40 @@ use nk_ntabi::status::*;
 /// `DO_SHUTDOWN_REGISTERED`: the device is in a shutdown queue.
 pub(crate) const DO_SHUTDOWN_REGISTERED: u32 = 0x0000_0800;
 
-/// A registered device. The queue holds a reference to it.
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct Device(*mut DEVICE_OBJECT);
-
-// SAFETY: the pointer names a device object the queue holds a reference
-// to.
-unsafe impl Send for Device {}
+type ShutdownQueues = (Vec<ObRef<DEVICE_OBJECT>>, Vec<ObRef<DEVICE_OBJECT>>);
 
 /// The queues: (before the file systems, last chance), oldest first.
-static QUEUES: SpinLock<(Vec<Device>, Vec<Device>)> =
-    SpinLock::new(Rank::TableLeaf, (Vec::new(), Vec::new()));
+/// Each entry owns one OB reference on the registered `DEVICE_OBJECT`.
+static QUEUES: SpinLock<ShutdownQueues> = SpinLock::new(Rank::TableLeaf, (Vec::new(), Vec::new()));
 
 /// Queue `device`; its driver is sent a shutdown request.
 ///
 /// # Safety
 /// `device` is a live device object.
 unsafe fn register(device: *mut DEVICE_OBJECT, last_chance: bool) -> NTSTATUS {
-    let mut queues = QUEUES.lock();
-    let queue = if last_chance {
-        &mut queues.1
-    } else {
-        &mut queues.0
-    };
-    if queue.try_reserve(1).is_err() {
-        return STATUS_INSUFFICIENT_RESOURCES;
-    }
     // SAFETY: `device` is a live object; the queue holds this reference until unregister/shutdown.
-    unsafe { object::reference(device.cast()) };
-    // SAFETY: `device` is a live `DEVICE_OBJECT` referenced above.
-    unsafe { super::device::set_device_flags(device, DO_SHUTDOWN_REGISTERED) };
-    queue.push(Device(device));
-    STATUS_SUCCESS
+    let dev_ref = unsafe { ObRef::<DEVICE_OBJECT>::new_typed(device) };
+    let reserved = {
+        let mut queues = QUEUES.lock();
+        let queue = if last_chance {
+            &mut queues.1
+        } else {
+            &mut queues.0
+        };
+        if queue.try_reserve(1).is_err() {
+            false
+        } else {
+            // SAFETY: `device` is a live `DEVICE_OBJECT` referenced by `dev_ref`.
+            unsafe { super::device::set_device_flags(device, DO_SHUTDOWN_REGISTERED) };
+            queue.push(dev_ref);
+            true
+        }
+    };
+    if reserved {
+        STATUS_SUCCESS
+    } else {
+        STATUS_INSUFFICIENT_RESOURCES
+    }
 }
 
 /// [`IoRegisterShutdownNotification`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-ioregistershutdownnotification).
@@ -84,22 +86,35 @@ pub(crate) unsafe extern "C" fn IoRegisterLastChanceShutdownNotification(
 /// `DO_SHUTDOWN_REGISTERED`.
 pub(crate) fn unregister(dev: &super::device::DevPtr<'_>) {
     let device = dev.as_ptr();
-    let removed = {
-        let mut queues = QUEUES.lock();
-        let before = queues.0.len() + queues.1.len();
-        queues.0.retain(|&d| d != Device(device));
-        queues.1.retain(|&d| d != Device(device));
-        // Clear `DO_SHUTDOWN_REGISTERED` INSIDE `QUEUES` so a concurrent
-        // `IoRegisterShutdownNotification` cannot have its flag wiped.
-        // SAFETY: `dev` guarantees `device` is a live `DEVICE_OBJECT`.
-        unsafe { super::device::clear_device_flags(device, DO_SHUTDOWN_REGISTERED) };
-        before - queues.0.len() - queues.1.len()
-    };
-    // SAFETY: each removed queue entry held a reference to `device`.
-    unsafe {
-        for _ in 0..removed {
-            object::dereference(device.cast());
-        }
+    // Pop matching queue entries one at a time and drop each `ObRef` outside
+    // `QUEUES` without heap allocation.
+    loop {
+        let removed = {
+            let mut queues = QUEUES.lock();
+            let entry = queues
+                .0
+                .iter()
+                .position(|d| d.as_ptr() == device)
+                .map(|i| queues.0.remove(i))
+                .or_else(|| {
+                    queues
+                        .1
+                        .iter()
+                        .position(|d| d.as_ptr() == device)
+                        .map(|i| queues.1.remove(i))
+                });
+            if entry.is_none() {
+                // Clear `DO_SHUTDOWN_REGISTERED` INSIDE `QUEUES` so a concurrent
+                // `IoRegisterShutdownNotification` cannot have its flag wiped.
+                // SAFETY: `dev` guarantees `device` is a live `DEVICE_OBJECT`.
+                unsafe { super::device::clear_device_flags(device, DO_SHUTDOWN_REGISTERED) };
+            }
+            entry
+        };
+        let Some(entry) = removed else {
+            break;
+        };
+        drop(entry);
     }
 }
 
@@ -159,29 +174,29 @@ pub(crate) fn shutdown_system() {
                 } else {
                     queues.0.pop()
                 };
-                if let Some(Device(dev)) = popped
-                    && !queues.0.contains(&Device(dev))
-                    && !queues.1.contains(&Device(dev))
+                if let Some(ref dev) = popped
+                    && !queues.0.iter().any(|d| d.as_ptr() == dev.as_ptr())
+                    && !queues.1.iter().any(|d| d.as_ptr() == dev.as_ptr())
                 {
                     // SAFETY: `dev` is pinned by the queue's reference.
-                    unsafe { super::device::clear_device_flags(dev, DO_SHUTDOWN_REGISTERED) };
+                    unsafe {
+                        super::device::clear_device_flags(dev.as_ptr(), DO_SHUTDOWN_REGISTERED)
+                    };
                 }
                 popped
             };
-            let Some(Device(device)) = next else { break };
-            // SAFETY: the queue's reference, now ours, keeps the device.
-            let (status, _) =
-                unsafe { stack::send_synchronous(device, IRP_MJ_SHUTDOWN, 0, [0; 4], None) };
+            let Some(device) = next else { break };
+            // SAFETY: the queue's `ObRef`, now ours, keeps the device alive.
+            let (status, _) = unsafe {
+                stack::send_synchronous(device.as_ptr(), IRP_MJ_SHUTDOWN, 0, [0; 4], None)
+            };
             if !nt_success(status) {
                 kprintln!(
                     "io: a device's shutdown request failed: {:#010x}",
                     status.cast_unsigned()
                 );
             }
-            // SAFETY: as above.
-            unsafe {
-                object::dereference(device.cast());
-            }
+            drop(device);
         }
     }
 }

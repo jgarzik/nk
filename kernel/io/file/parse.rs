@@ -1746,21 +1746,20 @@ pub(crate) unsafe extern "C" fn IoCopyDeviceObjectHint(
         .load(core::sync::atomic::Ordering::Acquire);
     if !hint.is_null() {
         // SAFETY: `source` holds a live reference on `hint`.
-        unsafe { object::reference(hint.cast()) };
+        let hint_ref = unsafe { object::ObRef::<DEVICE_OBJECT>::new_typed(hint) };
         if dst_ext
             .device_hint
             .compare_exchange(
                 core::ptr::null_mut(),
-                hint,
+                hint_ref.as_ptr(),
                 core::sync::atomic::Ordering::AcqRel,
                 core::sync::atomic::Ordering::Acquire,
             )
             .is_err()
         {
-            // SAFETY: lost race to another setter; drop our extra reference.
-            unsafe { object::dereference(hint.cast()) };
             return STATUS_UNSUCCESSFUL;
         }
+        let _ = hint_ref.into_typed_raw();
     }
     STATUS_SUCCESS
 }

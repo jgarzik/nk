@@ -230,8 +230,10 @@ fn prepare_io_event(
 /// synchronous `NtReadFile` / `NtWriteFile` call, reusing the already-resolved
 /// `FILE_OBJECT` without re-looking up the handle.
 struct SyncFileLock {
-    lock: core::mem::ManuallyDrop<file::FileObjectLock>,
-    file: *mut nk_ntabi::io::FILE_OBJECT,
+    // Dropped in declaration order: release `FileObjectLock` before dropping
+    // the OB reference that keeps `FILE_OBJECT` alive.
+    _lock: file::FileObjectLock,
+    _file: crate::object::object::ObRef<nk_ntabi::io::FILE_OBJECT>,
 }
 
 impl SyncFileLock {
@@ -252,29 +254,13 @@ impl SyncFileLock {
             return Ok(None);
         }
         // SAFETY: `file` is a live `FILE_OBJECT`; take a ref held until drop.
-        unsafe { crate::object::object::reference(file.cast()) };
-        // SAFETY: `file` is referenced above.
-        match unsafe { file::FileObjectLock::acquire(file, mode) } {
-            Ok(lock) => Ok(Some(Self {
-                lock: core::mem::ManuallyDrop::new(lock),
-                file,
-            })),
-            Err(st) => {
-                // SAFETY: release reference on acquire failure/alert.
-                unsafe { crate::object::object::dereference(file.cast()) };
-                Err(st)
-            }
-        }
-    }
-}
-
-impl Drop for SyncFileLock {
-    fn drop(&mut self) {
-        // SAFETY: release `FileObjectLock` before dropping the OB reference
-        // that keeps `self.file` alive.
-        unsafe { core::mem::ManuallyDrop::drop(&mut self.lock) };
-        // SAFETY: releases the OB reference taken when `SyncFileLock` was acquired.
-        unsafe { crate::object::object::dereference(self.file.cast()) };
+        let file_ref = unsafe { crate::object::object::ObRef::new_typed(file) };
+        // SAFETY: `file` is referenced by `file_ref` above.
+        let lock = unsafe { file::FileObjectLock::acquire(file, mode) }?;
+        Ok(Some(Self {
+            _lock: lock,
+            _file: file_ref,
+        }))
     }
 }
 

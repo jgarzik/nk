@@ -848,7 +848,7 @@ pub(crate) extern "C" fn FsRtlRegisterMupCalls(
 const TAG_UNC_REG: u32 = u32::from_le_bytes(*b"FsUn");
 
 struct UncReg {
-    dev_addr: usize,
+    dev: Option<crate::object::object::ObRef<nk_ntabi::io::DEVICE_OBJECT>>,
     path: alloc::vec::Vec<u16>,
 }
 
@@ -873,28 +873,29 @@ pub(crate) unsafe extern "C" fn FsRtlRegisterUncProviderEx2(
     if mup_handle.is_null() {
         return nk_ntabi::status::STATUS_INVALID_PARAMETER;
     }
-    let mut aliased_dev: usize = 0;
+    let mut aliased_dev = None;
     let mut aliased_path = alloc::vec::Vec::new();
     if !device_name.is_null() && !device_object.is_null() {
         // SAFETY: per caller contract.
         let units = unsafe { crate::rtl::copy_unicode(device_name) };
         if !units.is_empty() {
             // SAFETY: `device_object` is a live `DEVICE_OBJECT` (`IO_TYPE_DEVICE`).
-            unsafe { crate::object::object::reference(device_object.cast()) };
+            let dev_ref = unsafe {
+                crate::object::object::ObRef::<nk_ntabi::io::DEVICE_OBJECT>::new_typed(
+                    device_object,
+                )
+            };
             // SAFETY: `device_object` stays referenced until `FsRtlDeregisterUncProvider`.
-            let ins = unsafe { crate::object::insert_alias(&units, device_object.cast()) };
+            let ins = unsafe { crate::object::insert_alias(&units, dev_ref.as_ptr().cast()) };
             if ins == nk_ntabi::status::STATUS_SUCCESS {
-                aliased_dev = device_object.addr();
+                aliased_dev = Some(dev_ref);
                 aliased_path = units;
-            } else {
-                // SAFETY: release reference on collision/failure.
-                unsafe { crate::object::object::dereference(device_object.cast()) };
             }
         }
     }
     let _ = TAG_UNC_REG;
     let boxed = alloc::boxed::Box::new(UncReg {
-        dev_addr: aliased_dev,
+        dev: aliased_dev,
         path: aliased_path,
     });
     let token = alloc::boxed::Box::into_raw(boxed);
@@ -916,12 +917,9 @@ pub(crate) unsafe extern "C" fn FsRtlDeregisterUncProvider(handle: *mut core::ff
     if !handle.is_null() {
         // SAFETY: `handle` came from `Box::into_raw` in `FsRtlRegisterUncProviderEx2`.
         let reg = unsafe { alloc::boxed::Box::from_raw(handle.cast::<UncReg>()) };
-        if reg.dev_addr != 0 {
-            let dev = core::ptr::with_exposed_provenance_mut::<u8>(reg.dev_addr);
+        if let Some(dev) = reg.dev {
             // SAFETY: `dev` is the referenced device object registered under `reg.path`.
-            unsafe { crate::object::remove_alias(&reg.path, dev) };
-            // SAFETY: release the reference taken in `FsRtlRegisterUncProviderEx2`.
-            unsafe { crate::object::object::dereference(dev) };
+            unsafe { crate::object::remove_alias(&reg.path, dev.as_ptr().cast()) };
         }
     }
 }

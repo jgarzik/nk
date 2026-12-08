@@ -258,28 +258,20 @@ unsafe fn send_referenced_with_iosb(
     caller_iosb: usize,
     build: impl FnOnce(*mut FILE_OBJECT, &irp::FreshIrp, u32) -> Result<(), IoError>,
 ) -> Result<Pending, IoError> {
-    // SAFETY: `file` is an open file, referenced.
+    // SAFETY: adopts the caller-owned reference on `file` so every error path
+    // drops it automatically.
+    let file_ref = unsafe { ObRef::<FILE_OBJECT>::adopt_typed(file) };
+    // SAFETY: `file` is an open file, referenced by `file_ref`.
     let built = unsafe { request(file, major, parameters(file)) }.and_then(|irp| {
         build(file, &irp, granted)?;
         Ok(irp)
     });
-    match built.and_then(|irp| {
+    let mut pending = built.and_then(|irp| {
         // SAFETY: per the contract.
         unsafe { start_with_iosb(file, irp, rq.mode(), caller_iosb) }
-    }) {
-        Ok(mut pending) => {
-            // SAFETY: adopts the caller-owned reference on `file`.
-            pending
-                .wait
-                .set_held_file(unsafe { ObRef::<FILE_OBJECT>::adopt_typed(file) });
-            Ok(pending)
-        }
-        Err(error) => {
-            // SAFETY: drop the reference consumed by `send_referenced_with_iosb`.
-            unsafe { object::dereference(file.cast()) };
-            Err(error)
-        }
-    }
+    })?;
+    pending.wait.set_held_file(file_ref);
+    Ok(pending)
 }
 
 /// Asynchronous completion target shared across async read/write and control
@@ -309,43 +301,31 @@ unsafe fn send_async_referenced_ex(
     sync_wait: bool,
     build: impl FnOnce(*mut FILE_OBJECT, &irp::FreshIrp, u32) -> Result<(), IoError>,
 ) -> NtResult {
+    // SAFETY: adopts the caller-owned reference on `file` so every early error
+    // return releases it automatically.
+    let file_ref = unsafe { ObRef::<FILE_OBJECT>::adopt_typed(file) };
     let mode = rq.mode();
     let event_raw = crate::rt::usize_from_u64(async_comp.event_handle.unwrap_or(0));
     let event_ref = match async_comp.event_handle {
         Some(eh) => {
             // Strip bit 0 when referencing the event handle (Windows allows low
             // bit to suppress IOCP posting while still naming the same event).
-            match handle::reference_for(eh & !1, Some(&object::EVENT_TYPE), 0x2, rq) {
-                Ok((ev, _)) => Some(ev),
-                Err(st) => {
-                    // SAFETY: consumed reference on `file`.
-                    unsafe { object::dereference(file.cast()) };
-                    return Err(st.into());
-                }
-            }
+            Some(handle::reference_for(eh & !1, Some(&object::EVENT_TYPE), 0x2, rq)?.0)
         }
         None => None,
     };
-    // SAFETY: `file` is live and referenced.
-    let fresh_irp = match unsafe { request(file, major, parameters(file)) } {
-        Ok(irp) => irp,
-        Err(err) => {
-            // SAFETY: consumed reference on `file`.
-            unsafe { object::dereference(file.cast()) };
-            return Err(err.status().into());
-        }
-    };
-    if let Err(err) = build(file, &fresh_irp, granted) {
-        // `fresh_irp` drops automatically, releasing any attached buffer/MDL.
-        // SAFETY: drop consumed reference on `file`.
-        unsafe { object::dereference(file.cast()) };
-        return Err(err.status().into());
-    }
+    // SAFETY: `file` is live and referenced by `file_ref`.
+    let fresh_irp = unsafe { request(file, major, parameters(file)) }.map_err(|e| e.status())?;
+    build(file, &fresh_irp, granted).map_err(|e| e.status())?;
     let irp = fresh_irp.into_raw();
     let iosb_raw = async_comp.iosb.raw_abi_ptr();
     let deferred_iosb = async_comp.iosb.into_user();
-    // `file` and optional `event_ref` ownership transfers to `irp`'s
-    // `IopCompleteRequest` APC, which signals and dereferences them on completion.
+    // Keep an extra RAII pin for `sync_wait` before transferring `file_ref`
+    // and optional `event_ref` into `irp`'s `IopCompleteRequest` APC.
+    let _sync_pin: Option<crate::object::object::ObRef> = sync_wait.then(|| match event_ref {
+        Some(ref ev) => ev.clone_ref(),
+        None => file_ref.clone_ref().into_untyped(),
+    });
     // SAFETY: `irp` was freshly built above.
     let view = unsafe { irp::DrvIrp::from_driver(irp) };
     let held_event = match event_ref {
@@ -355,10 +335,6 @@ unsafe fn send_async_referenced_ex(
             unsafe { kcore::wait::reset_event_raw(ptr.cast()) };
             // SAFETY: `ptr` stays alive until `IopCompleteRequest` signals and dereferences it.
             unsafe { view.set_user_event(ptr.cast()) };
-            if sync_wait {
-                // SAFETY: take an extra reference so `ptr` stays alive for `sync_wait` below.
-                unsafe { object::reference(ptr) };
-            }
             ptr
         }
         None => {
@@ -372,10 +348,7 @@ unsafe fn send_async_referenced_ex(
             core::ptr::null_mut()
         }
     };
-    if sync_wait && held_event.is_null() {
-        // SAFETY: take an extra reference so `file` stays alive for `sync_wait` below.
-        unsafe { object::reference(file.cast()) };
-    }
+    let file = file_ref.into_typed_raw();
     // SAFETY: caller guarantees `iosb_raw` stays valid until completion (fault-protected if user).
     unsafe { view.set_user_iosb(iosb_raw) };
     view.set_requestor_mode(mode);
@@ -415,10 +388,10 @@ unsafe fn send_async_referenced_ex(
                 file.wrapping_byte_add(core::mem::offset_of!(FILE_OBJECT, Event))
                     .cast()
             };
-            // SAFETY: `ev_ptr` is pinned by the extra `sync_wait` reference taken above.
+            // SAFETY: `ev_ptr` is pinned by `_sync_pin`.
             let wait_st = unsafe { kcore::wait::wait_as(Some(ev_ptr), None, mode, false) };
             if wait_st != 0 {
-                // SAFETY: `file` is pinned by our reference for `cancel_async_irps`.
+                // SAFETY: `file` is pinned by `_sync_pin` or the live handle.
                 let _ = unsafe {
                     irp::cancel_async_irps(file, Some(cur_thread.addr()), Some(iosb_raw.addr()))
                 };
@@ -426,13 +399,7 @@ unsafe fn send_async_referenced_ex(
                 unsafe { kcore::wait::wait(Some(ev_ptr), None) };
             }
         }
-        let extra_ref = if !held_event.is_null() {
-            held_event
-        } else {
-            file.cast()
-        };
-        // SAFETY: balances the extra `sync_wait` reference taken above.
-        unsafe { object::dereference(extra_ref) };
+        drop(_sync_pin);
         if status == STATUS_PENDING {
             // SAFETY: `iosb_raw` is validated/probed according to `rq`.
             let iosb_in = unsafe { crate::syscall::capture::UserIn::new(iosb_raw, rq) };

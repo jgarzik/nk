@@ -60,6 +60,7 @@ PROD_METRICS = (
     "atomics",
     "seq_cst",
     "interior_export_calls",
+    "raw_ob_ref_deref",
 )
 
 SELFTEST_METRICS = (
@@ -120,6 +121,7 @@ RAW_POOL_FREE_ALLOWED_FILES = frozenset(
         "kernel/rt.rs",
     }
 )
+RAW_OB_REF_DEREF_RE = re.compile(r"\bobject::(?:reference|dereference)\s*\(")
 INTERIOR_SVC_THUNK_RE = re.compile(
     r"(?:\bsyscall::(?:zw|nt|zw_export|nt_export)\b"
     r"|\bsyscall::\{(?:\{[^{}]*\}|[^{}])*\b(?:zw|nt|zw_export|nt_export)\b)"
@@ -768,6 +770,8 @@ def measure_metrics(
             c["interior_export_calls"] += count_interior_export_calls(
                 code, exported_names
             )
+        if not rel_str.startswith("kernel/object/"):
+            c["raw_ob_ref_deref"] += len(RAW_OB_REF_DEREF_RE.findall(code))
 
         for idx_fn, (m, args, brace, body_end) in enumerate(fn_defs):
             is_unsafe = bool(m.group("unsafe"))

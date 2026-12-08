@@ -19,7 +19,7 @@
 use super::{device, irp};
 use crate::kcore::{self, Rank, SpinLock};
 use crate::memory::pool::PoolArc;
-use crate::object::object::{self, ObRef};
+use crate::object::object::ObRef;
 use alloc::vec::Vec;
 use nk_io::mount::{self as rules, Next, Offer, Queue};
 use nk_ntabi::io::*;
@@ -33,7 +33,7 @@ const TAG_FS_NOTIFY: u32 = u32::from_le_bytes(*b"IoFn");
 /// waits on an event for in-flight `notify_fs_change` invocations before
 /// dropping the driver reference.
 struct FsNotification {
-    driver: usize,
+    driver: ObRef<DRIVER_OBJECT>,
     callback: usize,
     rundown: crate::executive::rundown::Rundown,
 }
@@ -197,10 +197,15 @@ pub(crate) unsafe extern "C" fn IoRegisterFsRegistrationChangeMountAware(
     if driver.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
+    // Hold a reference on `driver` while the registration is active so
+    // concurrent `IoEnumerateRegisteredFiltersList` and `notify_fs_change`
+    // always observe a live `DRIVER_OBJECT` under `DATABASE`.
+    // SAFETY: `driver` is a live `DRIVER_OBJECT` per caller contract.
+    let driver_ref = unsafe { ObRef::<DRIVER_OBJECT>::new_typed(driver) };
     let Ok(entry) = PoolArc::try_new(
         TAG_FS_NOTIFY,
         FsNotification {
-            driver: driver.addr(),
+            driver: driver_ref,
             callback: routine as *const () as usize,
             rundown: crate::executive::rundown::Rundown::new(),
         },
@@ -214,13 +219,9 @@ pub(crate) unsafe extern "C" fn IoRegisterFsRegistrationChangeMountAware(
         if database.notifications.try_reserve(1).is_err()
             || devs.try_reserve_exact(total_devs).is_err()
         {
+            drop(database);
             return STATUS_INSUFFICIENT_RESOURCES;
         }
-        // Hold a reference on `driver` while the registration is active so
-        // concurrent `IoEnumerateRegisteredFiltersList` and `notify_fs_change`
-        // always observe a live `DRIVER_OBJECT` under `DATABASE`.
-        // SAFETY: `driver` is a live `DRIVER_OBJECT` per caller contract.
-        unsafe { object::reference(driver.cast()) };
         database.notifications.push(entry);
         for q in &database.queues {
             for &addr in q {
@@ -281,25 +282,25 @@ pub(crate) unsafe extern "C" fn IoUnregisterFsRegistrationChange(
     if driver.is_null() {
         return;
     }
-    let removed =
-        {
-            let mut database = DATABASE.lock();
-            if let Some(pos) = database.notifications.iter().position(|e| {
-                e.driver == driver.addr() && e.callback == routine as *const () as usize
-            }) {
-                let entry = database.notifications.remove(pos);
-                if database.notifications.is_empty() {
-                    database.notifications.shrink_to_fit();
-                }
-                Some(entry)
-            } else {
-                None
+    let removed = {
+        let mut database = DATABASE.lock();
+        if let Some(pos) = database.notifications.iter().position(|e| {
+            e.driver.as_ptr() == driver && e.callback == routine as *const () as usize
+        }) {
+            let entry = database.notifications.remove(pos);
+            if database.notifications.is_empty() {
+                database.notifications.shrink_to_fit();
             }
-        };
+            Some(entry)
+        } else {
+            None
+        }
+    };
     if let Some(entry) = removed {
         let _was_first = entry.rundown.wait_for_release();
-        // SAFETY: matches `object::reference` taken in `IoRegisterFsRegistrationChangeMountAware`.
-        unsafe { object::dereference(driver.cast()) };
+        // Dropping `entry` releases `FsNotification::driver` once all
+        // rundown-protected `notify_fs_change` callbacks finish.
+        drop(entry);
     }
 }
 
@@ -326,9 +327,7 @@ pub(crate) unsafe extern "C" fn IoEnumerateRegisteredFiltersList(
             return STATUS_INSUFFICIENT_RESOURCES;
         }
         for entry in &database.notifications {
-            let drv = core::ptr::with_exposed_provenance_mut::<u8>(entry.driver);
-            // SAFETY: registration holds an OB reference on `drv` under `DATABASE`.
-            out.push(unsafe { ObRef::new(drv) });
+            out.push(entry.driver.clone_ref().into_untyped());
         }
         out
     };

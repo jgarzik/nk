@@ -315,26 +315,27 @@ pub(crate) fn init() -> Result<(), &'static str> {
         &ev_leaf,
     )
     .ok_or("no memory for LSA_AUTHENTICATION_INITIALIZED event")?;
+    // SAFETY: freshly created `EVENT_TYPE` object; `ev_ref` releases it on error.
+    let ev_ref = unsafe { object::ObRef::adopt(ev_body) };
     // SAFETY: `ev_body` is a freshly allocated, zeroed `KEVENT` object body.
     unsafe {
         crate::kcore::wait::init_event_raw(
-            ev_body.cast(),
+            ev_ref.cast(),
             crate::kcore::EventKind::Notification,
             false,
         );
     }
     if let Ok(sd) = nk_security::sddl::parse("O:SYG:SYD:(A;;0x001F0003;;;SY)(A;;0x00100001;;;WD)") {
-        // SAFETY: `ev_body` is a live `EVENT_TYPE` object body.
-        let _ = unsafe { crate::object::security::set(ev_body, &sd) };
+        // SAFETY: `ev_ref` owns a live `EVENT_TYPE` object body.
+        let _ = unsafe { crate::object::security::set(ev_ref.cast(), &sd) };
     }
-    // SAFETY: `ev_body` is a live `EVENT_TYPE` object body.
-    unsafe { object::set_permanent(ev_body, true) };
-    // SAFETY: `ev_body` is a live permanent `EVENT_TYPE` object.
-    if unsafe { crate::object::insert(&ev_name, ev_body) } != STATUS_SUCCESS {
-        // SAFETY: failed to insert; drop creation reference.
-        unsafe { object::dereference(ev_body) };
+    // SAFETY: `ev_ref` owns a live `EVENT_TYPE` object body.
+    unsafe { object::set_permanent(ev_ref.cast(), true) };
+    // SAFETY: `ev_ref` owns a live permanent `EVENT_TYPE` object.
+    if unsafe { crate::object::insert(&ev_name, ev_ref.cast()) } != STATUS_SUCCESS {
         return Err("cannot insert \\SECURITY\\LSA_AUTHENTICATION_INITIALIZED");
     }
+    let _ = ev_ref.into_raw();
 
     // 3. Create permanent `\SeRmCommandPort` LPC server port.
     let port_name_buf: Vec<u16> = "\\SeRmCommandPort".encode_utf16().collect();
