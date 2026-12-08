@@ -4,19 +4,25 @@
 //! group (`G:`) and a DACL (`D:`, with its flags), each ACE
 //! `(type;flags;rights;;;sid)`.
 //!
-//! What is understood: ACE types allow (`A`) and deny (`D`); the ACE
-//! flags `OI`, `CI`, `NP`, `IO`, `ID`; the DACL flags `P`, `AI`, `AR`;
-//! rights as the generic, standard, file and key names or a hexadecimal
-//! number; SIDs as `S-1-...` or by the names Microsoft's device-security
-//! library knows (`WD NU IU SY BA BU BG AU RC AN LS NS AC UD`). Anything
-//! else valid SDDL may say is [`SddlError::Unsupported`], naming it: the
-//! kernel stops the system then rather than guess. A string that is not
+//! What is understood: ACE types allow (`A`), deny (`D`), and mandatory label
+//! (`ML` in `S:`); the ACE flags `OI`, `CI`, `NP`, `IO`, `ID`; DACL/SACL flags
+//! `P`, `AI`, `AR`; rights as the generic, standard, file, key, and mandatory
+//! label (`NW`, `NR`, `NX`) names or a hexadecimal number; SIDs as `S-1-...`
+//! or by the names Microsoft's device-security library and integrity labels
+//! know (`WD NU IU SY BA BU BG AU RC AN LS NS AC UD UN LW ME MP HI SI`).
+//! Anything else valid SDDL may say is [`SddlError::Unsupported`], naming it:
+//! the kernel stops the system then rather than guess. A string that is not
 //! SDDL is [`SddlError::Invalid`].
 
-use crate::acl::{ACCESS_DENIED_ACE, CONTAINER_INHERIT_ACE, INHERIT_ONLY_ACE, INHERITED_ACE};
-use crate::acl::{NO_PROPAGATE_INHERIT_ACE, OBJECT_INHERIT_ACE};
+use crate::acl::{
+    ACCESS_DENIED_ACE, CONTAINER_INHERIT_ACE, INHERIT_ONLY_ACE, INHERITED_ACE,
+    NO_PROPAGATE_INHERIT_ACE, OBJECT_INHERIT_ACE, SYSTEM_MANDATORY_LABEL_ACE,
+    SYSTEM_MANDATORY_LABEL_NO_EXECUTE_UP, SYSTEM_MANDATORY_LABEL_NO_READ_UP,
+    SYSTEM_MANDATORY_LABEL_NO_WRITE_UP,
+};
 use crate::{
     Parts, SE_DACL_AUTO_INHERIT_REQ, SE_DACL_AUTO_INHERITED, SE_DACL_PRESENT, SE_DACL_PROTECTED,
+    SE_SACL_AUTO_INHERIT_REQ, SE_SACL_AUTO_INHERITED, SE_SACL_PRESENT, SE_SACL_PROTECTED,
     SE_SELF_RELATIVE,
 };
 use alloc::vec::Vec;
@@ -36,7 +42,7 @@ const ACCESS_ALLOWED_ACE: u8 = 0;
 const ACL_REVISION: u8 = 2;
 
 /// The SIDs known by name: `(name, authority, sub-authorities)`.
-const ALIASES: [(&str, u8, &[u32]); 14] = [
+const ALIASES: [(&str, u8, &[u32]); 20] = [
     ("WD", 1, &[0]),
     ("NU", 5, &[2]),
     ("IU", 5, &[4]),
@@ -51,6 +57,19 @@ const ALIASES: [(&str, u8, &[u32]); 14] = [
     ("NS", 5, &[20]),
     ("AC", 15, &[2, 1]),
     ("UD", 5, &[84, 0, 0, 0, 0, 0]),
+    ("UN", 16, &[0x0000]),
+    ("LW", 16, &[0x1000]),
+    ("ME", 16, &[0x2000]),
+    ("MP", 16, &[0x2100]),
+    ("HI", 16, &[0x3000]),
+    ("SI", 16, &[0x4000]),
+];
+
+/// Mandatory-label policy rights (`ML` ACEs in `S:`).
+const ML_RIGHTS: [(&str, u32); 3] = [
+    ("NW", SYSTEM_MANDATORY_LABEL_NO_WRITE_UP),
+    ("NR", SYSTEM_MANDATORY_LABEL_NO_READ_UP),
+    ("NX", SYSTEM_MANDATORY_LABEL_NO_EXECUTE_UP),
 ];
 
 /// The rights known by name.
@@ -112,8 +131,8 @@ pub fn parse_sid(text: &str) -> Result<Vec<u8>, SddlError<'_>> {
         .ok_or(SddlError::Unsupported(text))
 }
 
-/// The rights `text` names.
-fn parse_rights(text: &str) -> Result<u32, SddlError<'_>> {
+/// The rights `text` names against `table` (or hex `0x...`).
+fn parse_rights_with<'a>(text: &'a str, table: &[(&str, u32)]) -> Result<u32, SddlError<'a>> {
     if let Some(hex) = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
         return u32::from_str_radix(hex, 16).map_err(|_| SddlError::Invalid);
     }
@@ -123,13 +142,18 @@ fn parse_rights(text: &str) -> Result<u32, SddlError<'_>> {
     let mut mask = 0;
     for at in (0..text.len()).step_by(2) {
         let name = text.get(at..at + 2).ok_or(SddlError::Invalid)?;
-        mask |= RIGHTS
+        mask |= table
             .iter()
             .find(|(n, _)| *n == name)
             .map(|&(_, m)| m)
             .ok_or(SddlError::Unsupported(name))?;
     }
     Ok(mask)
+}
+
+/// The DACL rights `text` names.
+fn parse_rights(text: &str) -> Result<u32, SddlError<'_>> {
+    parse_rights_with(text, &RIGHTS)
 }
 
 /// The ACE flags `text` names.
@@ -151,8 +175,9 @@ fn parse_ace_flags(text: &str) -> Result<u8, SddlError<'_>> {
     Ok(flags)
 }
 
-/// One ACE, the text between its parentheses.
-fn parse_ace(text: &str) -> Result<Vec<u8>, SddlError<'_>> {
+/// One ACE, the text between its parentheses (`is_sacl` selects SACL `ML` vs
+/// DACL `A`/`D` ACE kinds and rights tables).
+fn parse_ace(text: &str, is_sacl: bool) -> Result<Vec<u8>, SddlError<'_>> {
     let fields: Vec<&str> = text.split(';').collect();
     let [kind, flags, rights, object, inherited, account] = fields[..] else {
         return Err(SddlError::Invalid);
@@ -163,14 +188,30 @@ fn parse_ace(text: &str) -> Result<Vec<u8>, SddlError<'_>> {
     if !inherited.is_empty() {
         return Err(SddlError::Unsupported(inherited));
     }
-    let kind = match kind {
-        "A" => ACCESS_ALLOWED_ACE,
-        "D" => ACCESS_DENIED_ACE,
-        other => return Err(SddlError::Unsupported(other)),
+    let (kind, mask) = if is_sacl {
+        match kind {
+            "ML" => (
+                SYSTEM_MANDATORY_LABEL_ACE,
+                parse_rights_with(rights, &ML_RIGHTS)?,
+            ),
+            other => return Err(SddlError::Unsupported(other)),
+        }
+    } else {
+        let k = match kind {
+            "A" => ACCESS_ALLOWED_ACE,
+            "D" => ACCESS_DENIED_ACE,
+            other => return Err(SddlError::Unsupported(other)),
+        };
+        (k, parse_rights(rights)?)
     };
     let flags = parse_ace_flags(flags)?;
-    let mask = parse_rights(rights)?;
     let sid = parse_sid(account)?;
+    if is_sacl
+        && kind == SYSTEM_MANDATORY_LABEL_ACE
+        && (sid.len() != 12 || sid[0] != 1 || sid[1] != 1 || sid[2..8] != [0, 0, 0, 0, 0, 16])
+    {
+        return Err(SddlError::Invalid);
+    }
     let mut ace = Vec::new();
     ace.try_reserve_exact(8 + sid.len()).ok();
     ace.extend([kind, flags]);
@@ -180,19 +221,44 @@ fn parse_ace(text: &str) -> Result<Vec<u8>, SddlError<'_>> {
     Ok(ace)
 }
 
-/// A DACL: its flags and its ACEs, the text after `D:`.
-fn parse_dacl(text: &str) -> Result<(u16, Vec<u8>), SddlError<'_>> {
+/// A DACL or SACL: its flags and its ACEs, the text after `D:` or `S:`.
+fn parse_acl(text: &str, is_sacl: bool) -> Result<(u16, Vec<u8>), SddlError<'_>> {
     let open = text.find('(').unwrap_or(text.len());
     let (flags_text, mut aces_text) = text.split_at(open);
-    let mut control = SE_DACL_PRESENT;
+    let mut control = if is_sacl {
+        SE_SACL_PRESENT
+    } else {
+        SE_DACL_PRESENT
+    };
     let mut flags = flags_text;
     while !flags.is_empty() {
         let (bit, len) = if flags.starts_with("AI") {
-            (SE_DACL_AUTO_INHERITED, 2)
+            (
+                if is_sacl {
+                    SE_SACL_AUTO_INHERITED
+                } else {
+                    SE_DACL_AUTO_INHERITED
+                },
+                2,
+            )
         } else if flags.starts_with("AR") {
-            (SE_DACL_AUTO_INHERIT_REQ, 2)
+            (
+                if is_sacl {
+                    SE_SACL_AUTO_INHERIT_REQ
+                } else {
+                    SE_DACL_AUTO_INHERIT_REQ
+                },
+                2,
+            )
         } else if flags.starts_with('P') {
-            (SE_DACL_PROTECTED, 1)
+            (
+                if is_sacl {
+                    SE_SACL_PROTECTED
+                } else {
+                    SE_DACL_PROTECTED
+                },
+                1,
+            )
         } else {
             return Err(SddlError::Unsupported(flags));
         };
@@ -203,7 +269,7 @@ fn parse_dacl(text: &str) -> Result<(u16, Vec<u8>), SddlError<'_>> {
     while !aces_text.is_empty() {
         let body = aces_text.strip_prefix('(').ok_or(SddlError::Invalid)?;
         let close = body.find(')').ok_or(SddlError::Invalid)?;
-        aces.push(parse_ace(&body[..close])?);
+        aces.push(parse_ace(&body[..close], is_sacl)?);
         aces_text = &body[close + 1..];
     }
     let acl = crate::acl::build(ACL_REVISION, &aces).ok_or(SddlError::Invalid)?;
@@ -215,6 +281,7 @@ pub fn parse(text: &str) -> Result<Vec<u8>, SddlError<'_>> {
     let mut owner = None;
     let mut group = None;
     let mut dacl = None;
+    let mut sacl = None;
     let mut control = SE_SELF_RELATIVE;
     let mut rest = text;
     while !rest.is_empty() {
@@ -230,11 +297,15 @@ pub fn parse(text: &str) -> Result<Vec<u8>, SddlError<'_>> {
             "O:" if owner.is_none() => owner = Some(parse_sid(part)?),
             "G:" if group.is_none() => group = Some(parse_sid(part)?),
             "D:" if dacl.is_none() => {
-                let (bits, acl) = parse_dacl(part)?;
+                let (bits, acl) = parse_acl(part, false)?;
                 control |= bits;
                 dacl = Some(acl);
             }
-            "S:" => return Err(SddlError::Unsupported(tag)),
+            "S:" if sacl.is_none() => {
+                let (bits, acl) = parse_acl(part, true)?;
+                control |= bits;
+                sacl = Some(acl);
+            }
             _ => return Err(SddlError::Invalid),
         }
         rest = next;
@@ -243,7 +314,7 @@ pub fn parse(text: &str) -> Result<Vec<u8>, SddlError<'_>> {
         control,
         owner: owner.as_deref(),
         group: group.as_deref(),
-        sacl: None,
+        sacl: sacl.as_deref(),
         dacl: dacl.as_deref(),
     };
     let mut out = alloc::vec![0; parts.relative_length()];
@@ -316,7 +387,7 @@ mod tests {
     fn what_is_not_understood_is_named() {
         assert_eq!(parse("D:(A;;GA;;;PU)"), Err(SddlError::Unsupported("PU")));
         assert_eq!(parse("D:(OA;;GA;;;SY)"), Err(SddlError::Unsupported("OA")));
-        assert_eq!(parse("S:(AU;;GA;;;SY)"), Err(SddlError::Unsupported("S:")));
+        assert_eq!(parse("S:(AU;;GA;;;SY)"), Err(SddlError::Unsupported("AU")));
         assert_eq!(parse("D:Q(A;;GA;;;SY)"), Err(SddlError::Unsupported("Q")));
         assert_eq!(parse("D:(A;SA;GA;;;SY)"), Err(SddlError::Unsupported("SA")));
         assert_eq!(parse("D:(A;;ZZ;;;SY)"), Err(SddlError::Unsupported("ZZ")));
@@ -338,5 +409,52 @@ mod tests {
         );
         assert_eq!(parse("X:"), Err(SddlError::Invalid));
         assert_eq!(parse("D:(A;;GA;;;S-1-x)"), Err(SddlError::Invalid));
+        // Mandatory label ACE requires a S-1-16-<rid> SID.
+        assert_eq!(parse("S:(ML;;NW;;;SY)"), Err(SddlError::Invalid));
+    }
+
+    #[test]
+    fn mandatory_label_sacl() {
+        let sd = parse("O:SYG:SYD:(A;;GRGW;;;WD)S:PAI(ML;OI;NWNR;;;HI)").unwrap();
+        let parts = parse_relative(&sd).unwrap();
+        assert_eq!(
+            parts.control & (SE_SACL_PRESENT | SE_SACL_PROTECTED | SE_SACL_AUTO_INHERITED),
+            SE_SACL_PRESENT | SE_SACL_PROTECTED | SE_SACL_AUTO_INHERITED
+        );
+        let sacl = parts.sacl.unwrap();
+        let ace = crate::acl::aces(sacl).next().unwrap();
+        assert_eq!(ace.kind, SYSTEM_MANDATORY_LABEL_ACE);
+        assert_eq!(ace.flags, OBJECT_INHERIT_ACE);
+        assert_eq!(
+            ace.mandatory_label(),
+            Some((
+                SYSTEM_MANDATORY_LABEL_NO_WRITE_UP | SYSTEM_MANDATORY_LABEL_NO_READ_UP,
+                0x3000
+            ))
+        );
+        // Verify all integrity aliases parse cleanly.
+        for (alias, rid) in [
+            ("UN", 0x0000),
+            ("LW", 0x1000),
+            ("ME", 0x2000),
+            ("MP", 0x2100),
+            ("HI", 0x3000),
+            ("SI", 0x4000),
+        ] {
+            let s = alloc::format!("S:(ML;;NWNX;;;{alias})");
+            let parsed = parse(&s).unwrap();
+            let p = parse_relative(&parsed).unwrap();
+            let ml = crate::acl::aces(p.sacl.unwrap())
+                .next()
+                .unwrap()
+                .mandatory_label();
+            assert_eq!(
+                ml,
+                Some((
+                    SYSTEM_MANDATORY_LABEL_NO_WRITE_UP | SYSTEM_MANDATORY_LABEL_NO_EXECUTE_UP,
+                    rid
+                ))
+            );
+        }
     }
 }

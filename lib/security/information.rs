@@ -187,14 +187,21 @@ pub fn token_information(token: &Token, class: u32, base: u64) -> Result<Informa
                 &[(logon.sid.as_slice(), logon.attributes)],
             )
         }
-        TOKEN_HAS_RESTRICTIONS | TOKEN_IS_RESTRICTED | TOKEN_IS_SANDBOXED => {
+        TOKEN_HAS_RESTRICTIONS | TOKEN_IS_RESTRICTED => {
             return Ok(Information::Value(u32::from(token.is_restricted())));
+        }
+        TOKEN_IS_SANDBOXED => {
+            return Ok(Information::Value(u32::from(
+                token.is_restricted() || token.is_appcontainer,
+            )));
         }
         TOKEN_IS_APP_CONTAINER => {
             return Ok(Information::Value(u32::from(token.is_appcontainer)));
         }
+        TOKEN_APP_CONTAINER_NUMBER => {
+            return Ok(Information::Value(token.appcontainer_number));
+        }
         TOKEN_SANDBOX_INERT
-        | TOKEN_APP_CONTAINER_NUMBER
         | TOKEN_PRIVATE_NAME_SPACE
         | TOKEN_CHILD_PROCESS_FLAGS
         | TOKEN_IS_LESS_PRIVILEGED_APP_CONTAINER => {
@@ -202,8 +209,17 @@ pub fn token_information(token: &Token, class: u32, base: u64) -> Result<Informa
         }
         TOKEN_APP_CONTAINER_SID => pointed(base, token.package_sid.as_deref()),
         TOKEN_PROCESS_TRUST_LEVEL => pointed(base, None),
+        TOKEN_CAPABILITIES => {
+            let entries: Vec<(&[u8], u32)> = token
+                .capabilities
+                .iter()
+                .map(|g| (g.sid.as_slice(), g.attributes))
+                .collect();
+            let count = (entries.len() as u64).to_le_bytes();
+            sids(base, &count, &entries)
+        }
         // Empty `TOKEN_GROUPS`: `GroupCount = 0` (plus 4-byte 64-bit alignment pad).
-        TOKEN_CAPABILITIES | TOKEN_DEVICE_GROUPS | TOKEN_RESTRICTED_DEVICE_GROUPS => {
+        TOKEN_DEVICE_GROUPS | TOKEN_RESTRICTED_DEVICE_GROUPS => {
             alloc::vec![0u8; 8]
         }
         // Empty `{ Version: 1u16, Reserved: 0u16, AttributeCount: 0u32, pAttributeV1: NULL }`.
@@ -322,21 +338,35 @@ fn access_information(token: &Token, base: u64) -> Vec<u8> {
     const HASH_SIZE: usize = 272;
     let sid_count = 1 + token.groups.len();
     let restricted_count = token.restricted_sids.len();
+    let caps_count = token.capabilities.len();
     let hash_off = HDR_SIZE;
     let restricted_hash_off = hash_off + HASH_SIZE;
     let caps_hash_off = restricted_hash_off + HASH_SIZE;
     let attrs_off = caps_hash_off + HASH_SIZE;
     let restricted_attrs_off = attrs_off + sid_count * 16;
-    let priv_off = restricted_attrs_off + restricted_count * 16;
+    let caps_attrs_off = restricted_attrs_off + restricted_count * 16;
+    let priv_off = caps_attrs_off + caps_count * 16;
     let priv_len = 4 + token.privileges.len() * 12;
     let sids_off = (priv_off + priv_len + 7) & !7;
-    let sids_len: usize = token.user.sid.len()
+    let user_groups_restricted_caps_len: usize = token.user.sid.len()
         + token.groups.iter().map(|g| g.sid.len()).sum::<usize>()
         + token
             .restricted_sids
             .iter()
             .map(|g| g.sid.len())
+            .sum::<usize>()
+        + token
+            .capabilities
+            .iter()
+            .map(|g| g.sid.len())
             .sum::<usize>();
+    let pkg_len = token.package_sid.as_ref().map_or(0, |s| s.len());
+    let sids_len = user_groups_restricted_caps_len + pkg_len;
+    let pkg_va = if token.package_sid.is_some() {
+        base + (sids_off + user_groups_restricted_caps_len) as u64
+    } else {
+        0u64
+    };
 
     let token_flags: u32 = (if token.is_restricted() {
         0x0010 // TOKEN_IS_RESTRICTED
@@ -359,8 +389,8 @@ fn access_information(token: &Token, base: u64) -> Vec<u8> {
     block.extend(token.impersonation_level.to_le_bytes()); // ImpersonationLevel @ 36
     block.extend(token.mandatory_policy.to_le_bytes()); // MandatoryPolicy @ 40
     block.extend(token_flags.to_le_bytes()); // Flags @ 44
-    block.extend(0u64.to_le_bytes()); // AppContainerNumber @ 48 + pad
-    block.extend(0u64.to_le_bytes()); // PackageSid @ 56
+    block.extend(u64::from(token.appcontainer_number).to_le_bytes()); // AppContainerNumber @ 48 + pad
+    block.extend(pkg_va.to_le_bytes()); // PackageSid @ 56
     block.extend((base + caps_hash_off as u64).to_le_bytes()); // CapabilitiesHash @ 64
     block.extend(0u64.to_le_bytes()); // TrustLevelSid @ 72
     block.extend(0u64.to_le_bytes()); // SecurityAttributes @ 80
@@ -372,7 +402,7 @@ fn access_information(token: &Token, base: u64) -> Vec<u8> {
     block.extend([0u8; 256]); // Hash
     debug_assert_eq!(block.len(), restricted_hash_off);
 
-    // RestrictedSidHash (272 bytes) and CapabilitiesHash (empty, 272 bytes)
+    // RestrictedSidHash (272 bytes)
     if restricted_count > 0 {
         block.extend((restricted_count as u64).to_le_bytes());
         block.extend((base + restricted_attrs_off as u64).to_le_bytes());
@@ -381,10 +411,18 @@ fn access_information(token: &Token, base: u64) -> Vec<u8> {
         block.extend([0u8; HASH_SIZE]);
     }
     debug_assert_eq!(block.len(), caps_hash_off);
-    block.extend([0u8; HASH_SIZE]);
+
+    // CapabilitiesHash (272 bytes)
+    if caps_count > 0 {
+        block.extend((caps_count as u64).to_le_bytes());
+        block.extend((base + caps_attrs_off as u64).to_le_bytes());
+        block.extend([0u8; 256]);
+    } else {
+        block.extend([0u8; HASH_SIZE]);
+    }
     debug_assert_eq!(block.len(), attrs_off);
 
-    // SID_AND_ATTRIBUTES array: user first, then groups, then restricted SIDs.
+    // SID_AND_ATTRIBUTES array: user first, then groups, restricted SIDs, capabilities.
     let mut sid_at = base + sids_off as u64;
     block.extend(sid_at.to_le_bytes());
     block.extend(u64::from(token.user.attributes).to_le_bytes());
@@ -399,6 +437,12 @@ fn access_information(token: &Token, base: u64) -> Vec<u8> {
         block.extend(sid_at.to_le_bytes());
         block.extend(u64::from(rsid.attributes).to_le_bytes());
         sid_at += rsid.sid.len() as u64;
+    }
+    debug_assert_eq!(block.len(), caps_attrs_off);
+    for cap in &token.capabilities {
+        block.extend(sid_at.to_le_bytes());
+        block.extend(u64::from(cap.attributes).to_le_bytes());
+        sid_at += cap.sid.len() as u64;
     }
     debug_assert_eq!(block.len(), priv_off);
 
@@ -417,6 +461,12 @@ fn access_information(token: &Token, base: u64) -> Vec<u8> {
     }
     for rsid in &token.restricted_sids {
         block.extend_from_slice(&rsid.sid);
+    }
+    for cap in &token.capabilities {
+        block.extend_from_slice(&cap.sid);
+    }
+    if let Some(pkg) = &token.package_sid {
+        block.extend_from_slice(pkg);
     }
     block
 }
@@ -1126,6 +1176,61 @@ mod tests {
         assert_eq!(
             TokenSet::validate_integrity_sid(&two_rids),
             Err(SetDecodeError::InvalidSid)
+        );
+    }
+
+    #[test]
+    fn appcontainer_capabilities_and_access_information() {
+        let mut tok = Token::system();
+        let pkg = crate::Sid::new(15, &[2, 1, 2, 3, 4, 5, 6, 7]).unwrap();
+        let cap = crate::Sid::new(15, &[3, 1]).unwrap();
+        tok.is_appcontainer = true;
+        tok.appcontainer_number = 42;
+        tok.package_sid = Some(pkg.clone());
+        tok.capabilities.push(crate::token::SidAndAttributes {
+            sid: cap.clone(),
+            attributes: crate::token::SE_GROUP_ENABLED,
+        });
+
+        assert_eq!(
+            token_information(&tok, TOKEN_IS_APP_CONTAINER, 0),
+            Ok(Information::Value(1))
+        );
+        assert_eq!(
+            token_information(&tok, TOKEN_APP_CONTAINER_NUMBER, 0),
+            Ok(Information::Value(42))
+        );
+        assert_eq!(
+            token_information(&tok, TOKEN_IS_SANDBOXED, 0),
+            Ok(Information::Value(1))
+        );
+
+        let base = 0x1000_0000u64;
+        let Information::Block(caps_blk) =
+            token_information(&tok, TOKEN_CAPABILITIES, base).unwrap()
+        else {
+            panic!("expected block");
+        };
+        assert_eq!(u32::from_le_bytes(caps_blk[0..4].try_into().unwrap()), 1);
+        let cap_va = u64::from_le_bytes(caps_blk[8..16].try_into().unwrap());
+        let cap_off = (cap_va - base) as usize;
+        assert_eq!(&caps_blk[cap_off..cap_off + cap.len()], cap.as_slice());
+
+        let Information::Block(tai) =
+            token_information(&tok, TOKEN_ACCESS_INFORMATION_CLASS, base).unwrap()
+        else {
+            panic!("expected block");
+        };
+        assert_eq!(u32::from_le_bytes(tai[48..52].try_into().unwrap()), 42);
+        let pkg_va = u64::from_le_bytes(tai[56..64].try_into().unwrap());
+        assert_ne!(pkg_va, 0);
+        let pkg_off = (pkg_va - base) as usize;
+        assert_eq!(&tai[pkg_off..pkg_off + pkg.len()], pkg.as_slice());
+        let caps_hash_va = u64::from_le_bytes(tai[64..72].try_into().unwrap());
+        let caps_hash_off = (caps_hash_va - base) as usize;
+        assert_eq!(
+            u32::from_le_bytes(tai[caps_hash_off..caps_hash_off + 4].try_into().unwrap()),
+            1
         );
     }
 }

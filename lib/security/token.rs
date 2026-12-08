@@ -129,10 +129,34 @@ pub const ANONYMOUS_LOGON: [u8; 12] = known(5, &[7]);
 pub const LOCAL_SYSTEM: [u8; 12] = known(5, &[18]);
 /// S-1-5-32-544.
 pub const ADMINISTRATORS: [u8; 16] = known(5, &[32, 544]);
+/// `SECURITY_MANDATORY_*_RID` integrity levels (`S-1-16-<rid>`).
+pub const SECURITY_MANDATORY_UNTRUSTED_RID: u32 = 0x0000;
+pub const SECURITY_MANDATORY_LOW_RID: u32 = 0x1000;
+pub const SECURITY_MANDATORY_MEDIUM_RID: u32 = 0x2000;
+pub const SECURITY_MANDATORY_MEDIUM_PLUS_RID: u32 = 0x2100;
+pub const SECURITY_MANDATORY_HIGH_RID: u32 = 0x3000;
+pub const SECURITY_MANDATORY_SYSTEM_RID: u32 = 0x4000;
+pub const SECURITY_MANDATORY_PROTECTED_PROCESS_RID: u32 = 0x5000;
+
+/// `TOKEN_MANDATORY_POLICY_*` flags (`TokenMandatoryPolicy`).
+pub const TOKEN_MANDATORY_POLICY_OFF: u32 = 0x0;
+pub const TOKEN_MANDATORY_POLICY_NO_WRITE_UP: u32 = 0x1;
+pub const TOKEN_MANDATORY_POLICY_NEW_PROCESS_MIN: u32 = 0x2;
+
 /// S-1-16-0, the untrusted integrity level.
-pub const UNTRUSTED_LABEL: [u8; 12] = known(16, &[0]);
+pub const UNTRUSTED_LABEL: [u8; 12] = known(16, &[SECURITY_MANDATORY_UNTRUSTED_RID]);
+/// S-1-16-4096, the low integrity level.
+pub const LOW_LABEL: [u8; 12] = known(16, &[SECURITY_MANDATORY_LOW_RID]);
+/// S-1-16-8192, the medium integrity level.
+pub const MEDIUM_LABEL: [u8; 12] = known(16, &[SECURITY_MANDATORY_MEDIUM_RID]);
+/// S-1-16-12288, the high integrity level.
+pub const HIGH_LABEL: [u8; 12] = known(16, &[SECURITY_MANDATORY_HIGH_RID]);
 /// S-1-16-16384, the system integrity level.
-pub const SYSTEM_LABEL: [u8; 12] = known(16, &[0x4000]);
+pub const SYSTEM_LABEL: [u8; 12] = known(16, &[SECURITY_MANDATORY_SYSTEM_RID]);
+/// S-1-15-2-1 (`SECURITY_BUILTIN_PACKAGE_ANY_PACKAGE`, `ALL APPLICATION PACKAGES`).
+pub const ALL_APPLICATION_PACKAGES: [u8; 16] = known(15, &[2, 1]);
+/// S-1-15-2-2 (`SECURITY_BUILTIN_PACKAGE_ANY_RESTRICTED_PACKAGE`, `ALL RESTRICTED APPLICATION PACKAGES`).
+pub const ALL_RESTRICTED_APPLICATION_PACKAGES: [u8; 16] = known(15, &[2, 2]);
 
 /// A SID with attributes: the user, or one group (`SID_AND_ATTRIBUTES`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -194,10 +218,15 @@ pub struct Token {
     pub virtualization_enabled: u32,
     /// Whether this token is an AppContainer / LowBox token (`NtCreateLowBoxToken`).
     pub is_appcontainer: bool,
+    /// Non-zero session-scoped AppContainer number (`TokenAppContainerNumber`),
+    /// or `0` for non-AppContainer tokens.
+    pub appcontainer_number: u32,
     /// AppContainer package SID (`S-1-15-2-*`) for LowBox tokens, kept separate
     /// from regular enabled `groups` so `NtCreateLowBoxToken` can never inject
     /// arbitrary privileged group SIDs.
     pub package_sid: Option<Sid>,
+    /// AppContainer capability SIDs (`S-1-15-3-*`, `TokenCapabilities`).
+    pub capabilities: Vec<SidAndAttributes>,
     pub privileges: Vec<Privilege>,
     /// The owner of objects this token creates: the user's SID or a
     /// group's with `SE_GROUP_OWNER`.
@@ -329,7 +358,9 @@ impl Token {
             virtualization_allowed: 0,
             virtualization_enabled: 0,
             is_appcontainer: false,
+            appcontainer_number: 0,
             package_sid: None,
+            capabilities: Vec::new(),
             privileges: PRIVILEGES
                 .iter()
                 .map(|&(luid, attributes)| Privilege { luid, attributes })
@@ -402,7 +433,9 @@ impl Token {
             virtualization_allowed: 0,
             virtualization_enabled: 0,
             is_appcontainer: false,
+            appcontainer_number: 0,
             package_sid: None,
+            capabilities: Vec::new(),
             privileges: Vec::new(),
             owner: Sid::from_slice(&ANONYMOUS_LOGON).expect("well-known SID is valid"),
             primary_group: Sid::from_slice(&ANONYMOUS_LOGON).expect("well-known SID is valid"),
@@ -433,19 +466,65 @@ impl Token {
     /// Whether an access-list entry naming `sid` applies to this token.
     /// The user always counts and a group counts when enabled; a SID
     /// marked "deny only" counts for an entry that denies (`deny`) and
-    /// for no other.
+    /// for no other. For AppContainer tokens, `ALL APPLICATION PACKAGES`,
+    /// the package SID (and parent package SID for child packages), and
+    /// capability SIDs also participate.
     pub fn has_sid(&self, sid: &[u8], deny: bool) -> bool {
         let deny_only = |attributes: u32| attributes & SE_GROUP_USE_FOR_DENY_ONLY != 0;
         if self.user.sid == sid {
             return deny || !deny_only(self.user.attributes);
         }
-        self.groups.iter().any(|group| {
+        if self.groups.iter().any(|group| {
             group.sid == sid
                 && if deny_only(group.attributes) {
                     deny
                 } else {
                     group.attributes & SE_GROUP_ENABLED != 0
                 }
+        }) {
+            return true;
+        }
+        self.has_appcontainer_sid(sid, deny)
+    }
+
+    /// Whether an access-list entry naming `sid` matches this AppContainer
+    /// token's sandbox identities (`ALL APPLICATION PACKAGES`, its package SID
+    /// or parent package SID for child AppContainers, or one of its capability
+    /// SIDs). Always `false` for non-AppContainer tokens.
+    pub fn has_appcontainer_sid(&self, sid: &[u8], deny: bool) -> bool {
+        if !self.is_appcontainer {
+            return false;
+        }
+        if sid == ALL_APPLICATION_PACKAGES {
+            return true;
+        }
+        if let Some(pkg) = &self.package_sid {
+            if pkg.as_slice() == sid {
+                return true;
+            }
+            if let Some((parent, len)) = crate::sid::app_container_parent(pkg.as_slice())
+                && &parent[..len] == sid
+            {
+                return true;
+            }
+        }
+        let deny_only = |attributes: u32| attributes & SE_GROUP_USE_FOR_DENY_ONLY != 0;
+        self.capabilities.iter().any(|cap| {
+            cap.sid == sid
+                && if deny_only(cap.attributes) {
+                    deny
+                } else {
+                    cap.attributes & SE_GROUP_ENABLED != 0
+                }
+        })
+    }
+
+    /// Whether this token holds an enabled (non-deny-only) capability SID `sid`.
+    pub fn has_capability(&self, sid: &[u8]) -> bool {
+        self.capabilities.iter().any(|cap| {
+            cap.sid == sid
+                && (cap.attributes & SE_GROUP_USE_FOR_DENY_ONLY) == 0
+                && (cap.attributes & SE_GROUP_ENABLED) != 0
         })
     }
 
@@ -561,6 +640,9 @@ impl Token {
                     copy.groups.swap_remove(at);
                 }
             }
+            copy.capabilities.retain(|cap| {
+                cap.attributes & (SE_GROUP_ENABLED | SE_GROUP_USE_FOR_DENY_ONLY) != 0
+            });
         }
         copy
     }
@@ -573,6 +655,38 @@ impl Token {
             .find(|group| group.attributes & SE_GROUP_INTEGRITY != 0)
             .and_then(|label| label.sid.sub_authorities().last())
             .unwrap_or(0)
+    }
+
+    /// Effective mandatory integrity level for `SeAccessCheck` (MS-DTYP
+    /// 2.5.3.2): uses the token's `SE_GROUP_INTEGRITY` label when present,
+    /// defaulting to `SECURITY_MANDATORY_MEDIUM_RID` (`0x2000`) for legacy
+    /// tokens constructed without a mandatory label group.
+    pub fn effective_integrity_level(&self) -> u32 {
+        self.groups
+            .iter()
+            .find(|group| group.attributes & SE_GROUP_INTEGRITY != 0)
+            .and_then(|label| label.sid.sub_authorities().last())
+            .unwrap_or(SECURITY_MANDATORY_MEDIUM_RID)
+    }
+
+    /// Replace (or insert) the token's `SE_GROUP_INTEGRITY` mandatory label
+    /// with `S-1-16-<rid>`.
+    pub fn set_integrity_level(&mut self, rid: u32) {
+        if let Some(sid) = Sid::new(16, &[rid]) {
+            if let Some(group) = self
+                .groups
+                .iter_mut()
+                .find(|g| g.attributes & SE_GROUP_INTEGRITY != 0)
+            {
+                group.sid = sid;
+                group.attributes = SE_GROUP_INTEGRITY | SE_GROUP_INTEGRITY_ENABLED;
+            } else {
+                self.groups.push(SidAndAttributes {
+                    sid,
+                    attributes: SE_GROUP_INTEGRITY | SE_GROUP_INTEGRITY_ENABLED,
+                });
+            }
+        }
     }
 }
 

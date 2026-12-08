@@ -17,6 +17,14 @@ use alloc::vec::Vec;
 pub const ACCESS_DENIED_ACE: u8 = 1;
 pub const SYSTEM_AUDIT_ACE: u8 = 2;
 pub const SYSTEM_ALARM_ACE: u8 = 3;
+/// `SYSTEM_MANDATORY_LABEL_ACE_TYPE`: mandatory integrity label in a SACL.
+pub const SYSTEM_MANDATORY_LABEL_ACE: u8 = 0x11;
+
+/// `SYSTEM_MANDATORY_LABEL_*` policy bits in a mandatory label ACE mask.
+pub const SYSTEM_MANDATORY_LABEL_NO_WRITE_UP: u32 = 0x0000_0001;
+pub const SYSTEM_MANDATORY_LABEL_NO_READ_UP: u32 = 0x0000_0002;
+pub const SYSTEM_MANDATORY_LABEL_NO_EXECUTE_UP: u32 = 0x0000_0004;
+pub const SYSTEM_MANDATORY_LABEL_VALID_MASK: u32 = 0x0000_0007;
 
 /// ACE flags.
 pub const OBJECT_INHERIT_ACE: u8 = 0x01;
@@ -44,6 +52,24 @@ impl<'a> Ace<'a> {
         let mask = u32::from_le_bytes(self.bytes.get(4..8)?.try_into().ok()?);
         let rest = self.bytes.get(8..)?;
         Some((mask, &rest[..valid_sid(rest)?]))
+    }
+
+    /// The `(policy_mask, integrity_rid)` of a `SYSTEM_MANDATORY_LABEL_ACE`
+    /// carrying a valid `S-1-16-<rid>` mandatory-label SID.
+    pub fn mandatory_label(&self) -> Option<(u32, u32)> {
+        if self.kind != SYSTEM_MANDATORY_LABEL_ACE {
+            return None;
+        }
+        let mask = u32::from_le_bytes(self.bytes.get(4..8)?.try_into().ok()?);
+        let rest = self.bytes.get(8..)?;
+        let sid_len = valid_sid(rest)?;
+        let sid = &rest[..sid_len];
+        // Mandatory label SID: revision 1, 1 sub-authority, authority 16 (`[0,0,0,0,0,16]`).
+        if sid.len() != 12 || sid[0] != 1 || sid[1] != 1 || sid[2..8] != [0, 0, 0, 0, 0, 16] {
+            return None;
+        }
+        let rid = u32::from_le_bytes(sid[8..12].try_into().ok()?);
+        Some((mask, rid))
     }
 }
 

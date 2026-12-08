@@ -1730,7 +1730,9 @@ fn ob_auth_access_and_assign() -> Result<(), &'static str> {
         virtualization_allowed: 0,
         virtualization_enabled: 0,
         is_appcontainer: false,
+        appcontainer_number: 0,
         package_sid: None,
+        capabilities: alloc::vec::Vec::new(),
         privileges: alloc::vec::Vec::new(),
         owner: nk_security::Sid::from_slice(&ANONYMOUS_LOGON).expect("valid well-known SID"),
         primary_group: nk_security::Sid::from_slice(&ANONYMOUS_LOGON)
@@ -3608,6 +3610,7 @@ fn ob_audit() -> Result<(), &'static str> {
     // UserMode OBJ_PERMANENT must fail STATUS_PRIVILEGE_NOT_HELD and creation under `\`
     // must fail STATUS_ACCESS_DENIED, while `\BaseNamedObjects` succeeds.
     let mut unpriv_tok = nk_security::token::Token::anonymous();
+    unpriv_tok.set_integrity_level(nk_security::token::SECURITY_MANDATORY_MEDIUM_RID);
     unpriv_tok
         .groups
         .push(nk_security::token::SidAndAttributes {

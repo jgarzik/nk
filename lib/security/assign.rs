@@ -68,7 +68,6 @@ use crate::acl::{
 use crate::token::{SE_RELABEL_PRIVILEGE, SE_SECURITY_PRIVILEGE, SE_TCB_PRIVILEGE, Token};
 use crate::{
     Parts, SE_DACL_DEFAULTED, SE_DACL_PRESENT, SE_SACL_DEFAULTED, SE_SACL_PRESENT, acl_used,
-    valid_sid,
 };
 use alloc::vec;
 use alloc::vec::Vec;
@@ -114,18 +113,7 @@ type Assigned = Option<Option<Vec<u8>>>;
 /// Extract the integrity level RID from a `SYSTEM_MANDATORY_LABEL_ACE` (type
 /// `0x11`) carrying a valid `S-1-16-<rid>` mandatory-label SID.
 fn mandatory_label_rid(ace: Ace<'_>) -> Option<u32> {
-    const SYSTEM_MANDATORY_LABEL_ACE: u8 = 0x11;
-    if ace.kind != SYSTEM_MANDATORY_LABEL_ACE {
-        return None;
-    }
-    let sid_bytes = ace.bytes.get(8..)?;
-    let sid_len = valid_sid(sid_bytes)?;
-    let sid = &sid_bytes[..sid_len];
-    // Mandatory label SID: revision 1, 1 sub-authority, authority 16 (`[0,0,0,0,0,16]`).
-    if sid.len() != 12 || sid[0] != 1 || sid[1] != 1 || sid[2..8] != [0, 0, 0, 0, 0, 16] {
-        return None;
-    }
-    Some(u32::from_le_bytes(sid[8..12].try_into().ok()?))
+    ace.mandatory_label().map(|(_, rid)| rid)
 }
 
 /// `SeAssignSecurity`: the new object's descriptor, self-relative.
