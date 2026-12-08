@@ -65,7 +65,7 @@ Legacy `\NK\drivers` + `\NK\SYSTEM` + `\NK\OVERLAY` staging remains unchanged fo
 
 At `nk_entry(boot_info: *const BootInfo)`:
 - **CPU state:** Boot CPU only, interrupts masked, on a 64 KiB direct-mapped stack aligned to 128 KiB (`nk_bootinfo::KERNEL_STACK_SIZE`, `KERNEL_STACK_SHIFT = 16`). `EFER.NXE` and `CR0.WP` are set on x86-64; EL1 on arm64.
-- **Memory map:** Loader allocations (kernel, tables, stack, `BootInfo`, boot files) are tagged `EfiLoaderData`.
+- **Memory map & direct-map RO+NX:** Loader allocations (kernel, tables, stack, `BootInfo`, boot files) are tagged `EfiLoaderData`. While constructing `root`, `nkload` splits 2 MiB direct-map blocks on demand to mark the direct-map aliases of all non-writable kernel PE pages (`.text`, `.rodata`, PE headers, `.pdata`), `BootInfo`, the final UEFI memory-map snapshot, and all immutable `BootInfo::modules()` backing pages RO+NX (`Prot::RO`) before entering `nk_entry` (with `BootInfo::entropy` similarly marked RO+NX by `kernel/executive/entropy.rs` once wiped).
 - **Low-half identity map (UEFI runtime only):** NK **never** calls `SetVirtualAddressMap`. Instead, UEFI runtime code/data regions remain identity-mapped in the System process's low half only:
   - **x86-64:** `nkload` builds the minimal identity map (runtime regions + loader trampoline) directly, leaving page zero and ordinary RAM unmapped.
   - **arm64:** `nkload` installs only `TTBR1` and keeps firmware's `MAIR_EL1` indices (passing them in `BootInfo`). Once the kernel can allocate, `arch::low_half_init` replaces firmware's `TTBR0` with NK's own 48-bit/4 KiB table covering only UEFI runtime regions and adopts it on all APs.
@@ -81,5 +81,4 @@ Every UEFI runtime call (including `ResetSystem` for power-off and `GetVariable`
 ## Known Limits
 
 - UEFI runtime code regions are mapped RWX because firmware runtime images mix code and data (arm64 relies on firmware leaving `SCTLR_EL1.WXN` clear).
-- The direct physical map aliases all RAM (including kernel text) as writable; kernel-image page protections catch accidental writes, not malicious Ring 0 code.
 - The boot stack has ordinary RAM beneath it until `kernel/main.rs` switches to a guarded kernel stack.

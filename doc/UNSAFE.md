@@ -127,9 +127,11 @@ points to the design document that holds the mechanism.
    `memory::stack::KernelStack`, aligned `arch::XSaveArea`, `memory::io::IoMapping`,
    `memory::map::KernelMapping`, `memory::TlbBatch`, non-`Copy` `memory::cache::CacheSlot`,
    `#[must_use]` `memory::space::DetachedView`, `#[must_use]` `loader::Image`,
-   `memory::pool::{PoolBox, PoolArc, PoolVec}`, `hal::dma::{MapRegisters, UncachedCommon}`,
+   `memory::pool::{PoolBox, PoolBlock, PoolArc, PoolVec}`,
+   `kcore::apc::{CriticalRegionGuard, GuardedRegionGuard}`,
+   `hal::dma::{MapRegisters, UncachedCommon}`,
    `security::impersonate::{Worn, SuspendedImpersonation}`, `security::token::SubjectContext`,
-   `object::security::SdRef`, `object::ParseContext`,
+   `object::security::SdRef`, `object::{ObRef, ParseContext}`,
    `fsrtl::acquire::{FileAcquired, ModWriteAcquired}`, `fsrtl::ContextLockGuard`,
    `fsrtl::NotifySyncGuard`, `cache::pin::MappedHandle`, `cache::mdl::{MdlChain, OwnedMdl}`,
    `executive::rundown::{Rundown, RundownRef, ArcRundownGuard, OwnedRundownGuard}`,
@@ -143,9 +145,9 @@ points to the design document that holds the mechanism.
    zero-allocation index accessor traits (`nk_cache::bcblist::BcbList`,
    `nk_fsrtl::mcb::McbPairs`) prevent unit confusion and hot-path copying.
    - *Enforcer:* workspace-wide `clippy::let_underscore_must_use = "deny"` and
-     compiler `must_use` diagnostics, `arch::set_irql`
-     confinement in `tools/unsafe_audit_gate.py`, and lock/IRQL rank checks;
-     `doc/LOCKING.md`.
+     compiler `must_use` diagnostics, `arch::set_irql`, `region-guard`, and
+     `pool-free` confinement checks plus the `raw_ob_ref_deref` ratchet in
+     `tools/unsafe_audit_gate.py`, and lock/IRQL rank checks; `doc/LOCKING.md`.
 
 9. **User-reachable code does not panic and does not allocate infallibly.** A
    kernel panic is a bugcheck; Ring 3 must not hold a DoS lever via unchecked
