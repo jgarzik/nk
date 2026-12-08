@@ -486,6 +486,8 @@ pub enum MapError {
     AlreadyMapped,
     /// Address or length not aligned to the page size used.
     Unaligned,
+    /// The address is not mapped (or outside the managed range).
+    Unmapped,
 }
 
 fn index(va: u64, level: u8) -> usize {
@@ -756,10 +758,45 @@ pub fn set_page_cache(
     Ok(Some((old, did_split)))
 }
 
+/// Ensure the 4 KiB page at `va` is split down to level 0 if its current write
+/// permission differs from `writable`, without modifying any leaf permissions.
+///
+/// Returns `Ok(None)` if `va` is unmapped, `Ok(Some(false))` if `va` already
+/// has `writable` (never splitting or allocating) or was already a 4 KiB leaf,
+/// and `Ok(Some(true))` if an enclosing 1 GiB / 2 MiB block was split.
+///
+/// Pairing a first pass of [`prepare_page_writable`] with a second pass of
+/// [`set_page_writable`] makes multi-page range updates atomic on OOM without
+/// needing permission rollback.
+pub fn prepare_page_writable(
+    mem: &mut impl TableMem,
+    arch: &impl Arch,
+    root: Pa,
+    va: u64,
+    writable: bool,
+    on_publish: impl FnMut(),
+) -> Result<Option<bool>, MapError> {
+    if !va.is_multiple_of(PAGE_SIZE) {
+        return Err(MapError::Unaligned);
+    }
+    let Some((_, cur)) = lookup_prot(mem, arch, root, va) else {
+        return Ok(None);
+    };
+    if cur.write == writable {
+        return Ok(Some(false));
+    }
+    let Some((_, did_split)) = split_to_4k(mem, arch, root, va, on_publish)? else {
+        return Ok(None);
+    };
+    Ok(Some(did_split))
+}
+
 /// Update the write permission of the 4 KiB page at `va` to `writable`,
 /// splitting any enclosing 1 GiB or 2 MiB block mapping on demand while
 /// preserving its output address, execute permission, user bit, and caching
-/// attribute. Returns `Ok(None)` if `va` is unmapped, else
+/// attribute. If the mapping already has `writable`, returns
+/// `Ok(Some((writable, false)))` immediately without splitting or allocating
+/// page tables. Returns `Ok(None)` if `va` is unmapped, else
 /// `Ok(Some((old_writable, did_split)))`.
 pub fn set_page_writable(
     mem: &mut impl TableMem,
@@ -771,6 +808,12 @@ pub fn set_page_writable(
 ) -> Result<Option<(bool, bool)>, MapError> {
     if !va.is_multiple_of(PAGE_SIZE) {
         return Err(MapError::Unaligned);
+    }
+    let Some((_, cur)) = lookup_prot(mem, arch, root, va) else {
+        return Ok(None);
+    };
+    if cur.write == writable {
+        return Ok(Some((writable, false)));
     }
     let Some((leaf_table, did_split)) = split_to_4k(mem, arch, root, va, on_publish)? else {
         return Ok(None);
@@ -1604,11 +1647,39 @@ mod tests {
             let mut mem = Mem::default();
             let root = mem.root();
             map(&mut mem, &X86_64, root, hhdm, Pa::ZERO, 1, Prot::RW).unwrap();
+            let tables_before = mem.tables.len();
             let mut published = 0usize;
+            // Setting writable=true on an unsplit 2 MiB RW block must not split or allocate.
+            assert_eq!(
+                set_page_writable(&mut mem, &X86_64, root, hhdm + target_off, true, || {
+                    published += 1;
+                }),
+                Ok(Some((true, false)))
+            );
+            assert_eq!(
+                prepare_page_writable(&mut mem, &X86_64, root, hhdm + target_off, true, || {
+                    published += 1;
+                }),
+                Ok(Some(false))
+            );
+            assert_eq!(published, 0);
+            assert_eq!(mem.tables.len(), tables_before);
+            // `prepare_page_writable(..., false)` splits without altering permissions.
+            assert_eq!(
+                prepare_page_writable(&mut mem, &X86_64, root, hhdm + target_off, false, || {
+                    published += 1;
+                }),
+                Ok(Some(true))
+            );
+            assert_eq!(published, 1);
+            assert_eq!(
+                lookup_prot(&mem, &X86_64, root, hhdm + target_off),
+                Some((pa(target_off), Prot::RW))
+            );
             let res = set_page_writable(&mut mem, &X86_64, root, hhdm + target_off, false, || {
                 published += 1;
             });
-            assert_eq!(res, Ok(Some((true, true))));
+            assert_eq!(res, Ok(Some((true, false))));
             assert_eq!(published, 1);
             assert_eq!(
                 lookup_prot(&mem, &X86_64, root, hhdm + target_off),
@@ -1652,6 +1723,12 @@ mod tests {
             let mut mem = Mem::default();
             let root = mem.root();
             map(&mut mem, &arm, root, hhdm, Pa::ZERO, 1, Prot::RW).unwrap();
+            let tables_before = mem.tables.len();
+            assert_eq!(
+                set_page_writable(&mut mem, &arm, root, hhdm + target_off, true, || {}),
+                Ok(Some((true, false)))
+            );
+            assert_eq!(mem.tables.len(), tables_before);
             let res = set_page_writable(&mut mem, &arm, root, hhdm + target_off, false, || {});
             assert_eq!(res, Ok(Some((true, true))));
             assert_eq!(

@@ -463,9 +463,12 @@ pub(crate) fn lookup_prot(va: u64) -> Option<(Pa, Prot)> {
 /// physical frames starting at page-aligned `pa`, splitting any enclosing 1 GiB
 /// or 2 MiB direct-map blocks on demand and shooting down TLBs across all CPUs.
 ///
-/// On mid-range allocation failure while write-protecting (`writable == false`),
-/// any pages already flipped to read-only in this call are restored to writable
-/// before returning `Err`.
+/// Uses a two-pass update so OOM or an unmapped page never leaves partial
+/// permission changes or clobbers pre-existing read-only pages: pass 1 splits
+/// only blocks whose write permission differs from `writable` (zero permission
+/// changes), and pass 2 flips permissions infallibly with zero allocations.
+/// Restoring `writable == true` over previously split pages or unsplit RW
+/// blocks is therefore guaranteed allocation-free.
 pub(crate) fn set_direct_writable_range(
     pa: Pa,
     pages: usize,
@@ -477,14 +480,30 @@ pub(crate) fn set_direct_writable_range(
     if pages == 0 {
         return Ok(());
     }
+    let bytes = (pages as u64)
+        .checked_mul(PAGE_SIZE as u64)
+        .ok_or(MapError::Unaligned)?;
+    let end_pa = pa.raw().checked_add(bytes).ok_or(MapError::Unaligned)?;
+    if end_pa > super::direct_map_bytes() {
+        return Err(MapError::Unmapped);
+    }
     let base_va = phys_to_virt(pa) as u64;
     let _guard = NEXT_VA.lock();
     let (root, arch_pt) = (arch::pt_root_of(base_va), arch::pt_arch());
     let mut first_changed: Option<usize> = None;
     let mut last_changed: usize = 0;
+    let mut note = |i: usize| {
+        if first_changed.is_none() {
+            first_changed = Some(i);
+        }
+        last_changed = last_changed.max(i);
+    };
+    // Pass 1: verify every page is mapped and pre-split any enclosing blocks
+    // whose current write permission differs from `writable` without changing
+    // any leaf permissions.
     for i in 0..pages {
         let va = base_va + (i * PAGE_SIZE) as u64;
-        match pt::set_page_writable(
+        match pt::prepare_page_writable(
             &mut Tables,
             &arch_pt,
             root,
@@ -492,27 +511,22 @@ pub(crate) fn set_direct_writable_range(
             writable,
             arch::page_table_publish_barrier,
         ) {
-            Ok(Some((old, did_split))) if old != writable || did_split => {
-                if first_changed.is_none() {
-                    first_changed = Some(i);
+            Ok(Some(did_split)) => {
+                if did_split {
+                    note(i);
                 }
-                last_changed = i;
             }
-            Ok(_) => {}
+            Ok(None) => {
+                if let Some(first) = first_changed {
+                    arch::flush_tlb_range(
+                        base_va + (first * PAGE_SIZE) as u64,
+                        last_changed - first + 1,
+                    );
+                }
+                return Err(MapError::Unmapped);
+            }
             Err(err) => {
-                if !writable && let Some(first) = first_changed {
-                    for j in first..i {
-                        let rva = base_va + (j * PAGE_SIZE) as u64;
-                        pt::set_page_writable(
-                            &mut Tables,
-                            &arch_pt,
-                            root,
-                            rva,
-                            true,
-                            arch::page_table_publish_barrier,
-                        )
-                        .ok();
-                    }
+                if let Some(first) = first_changed {
                     arch::flush_tlb_range(
                         base_va + (first * PAGE_SIZE) as u64,
                         last_changed - first + 1,
@@ -520,6 +534,22 @@ pub(crate) fn set_direct_writable_range(
                 }
                 return Err(err);
             }
+        }
+    }
+    // Pass 2: flip leaf write permissions (allocation-free because pass 1
+    // already split every page whose write permission differs).
+    for i in 0..pages {
+        let va = base_va + (i * PAGE_SIZE) as u64;
+        if let Ok(Some((old, did_split))) = pt::set_page_writable(
+            &mut Tables,
+            &arch_pt,
+            root,
+            va,
+            writable,
+            arch::page_table_publish_barrier,
+        ) && (old != writable || did_split)
+        {
+            note(i);
         }
     }
     if let Some(first) = first_changed {

@@ -484,12 +484,13 @@ fn direct_nx(r: &mut Report, _: &BootInfo) {
     };
     let ptr = memory::phys_to_virt(frame.pa());
     kprintln!("NK-NEG-ARMED neg.direct-nx");
-    // SAFETY: deliberately unsound jump to NX direct-map address; hardware
-    // must trap on instruction fetch before decoding any instruction.
-    unsafe {
-        crate::kcore::seh::call(ptr.addr(), [0; 4], &crate::kcore::seh::Guard::Nothing);
-    }
-    drop(frame);
+    crate::kcore::seh::drop_on_unwind(frame, |_frame| {
+        // SAFETY: deliberately unsound jump to NX direct-map address; hardware
+        // must trap on instruction fetch before decoding any instruction.
+        unsafe {
+            crate::kcore::seh::call(ptr.addr(), [0; 4], &crate::kcore::seh::Guard::Nothing);
+        }
+    });
     r.fail(
         "neg.direct-nx",
         format_args!("executing direct-map page {ptr:p} did not fault"),

@@ -1722,7 +1722,59 @@ fn load_session_inner(
             return Err(e);
         }
     };
+    arch::sync_icache(memory::phys_to_virt(phys), pages * PAGE_SIZE);
+    // Write-protect direct-map aliases of shared read-only / executable
+    // session image pages (headers, .text, .rdata) in coalesced contiguous
+    // runs before committing dependent libraries.
+    let mut ro_run: Option<(memory::Pa, usize)> = None;
+    let mut protect_err = false;
+    for page in template.iter().map(Some).chain(core::iter::once(None)) {
+        let next_pa = match page {
+            Some(SessionPage::Shared { pa, prot }) if !prot.write => Some(*pa),
+            _ => None,
+        };
+        match (ro_run, next_pa) {
+            (None, Some(pa)) => ro_run = Some((pa, 1)),
+            (Some((start, len)), Some(pa))
+                if pa == start.saturating_add((len * PAGE_SIZE) as u64) =>
+            {
+                ro_run = Some((start, len + 1));
+            }
+            (Some((start, len)), next) => {
+                if map::set_direct_writable_range(start, len, false).is_err() {
+                    protect_err = true;
+                    break;
+                }
+                ro_run = next.map(|pa| (pa, 1));
+            }
+            (None, None) => {}
+        }
+    }
+    if protect_err {
+        if let Err(e) = map::set_direct_writable_range(phys, pages, true) {
+            crate::debug::bugcheck(format_args!(
+                "0x0000001A MEMORY_MANAGEMENT: failed to restore direct-map RW for session image {:#x} ({pages} pages): {e:?}",
+                phys.raw(),
+            ));
+        }
+        rollback_pending(pending);
+        memory::session::unmap_session_image_range(pdpt, base, pages);
+        drop(first_priv_frames);
+        drain_remove_module(base);
+        unmap_view(view, pages);
+        memory::session::free_session_image_va(base, pages);
+        for &lib in &held {
+            drop_importer(lib);
+        }
+        return Err(LoadError::NoMemory);
+    }
     if let Err(err) = commit_pending(pending) {
+        if let Err(e) = map::set_direct_writable_range(phys, pages, true) {
+            crate::debug::bugcheck(format_args!(
+                "0x0000001A MEMORY_MANAGEMENT: failed to restore direct-map RW for session image {:#x} ({pages} pages): {e:?}",
+                phys.raw(),
+            ));
+        }
         memory::session::unmap_session_image_range(pdpt, base, pages);
         drop(first_priv_frames);
         drain_remove_module(base);
@@ -1735,16 +1787,6 @@ fn load_session_inner(
     }
 
     memory::session::flush_session_image_range(base, pages);
-    arch::sync_icache(memory::phys_to_virt(phys), pages * PAGE_SIZE);
-    // Write-protect direct-map aliases of shared read-only / executable
-    // session image pages (headers, .text, .rdata).
-    for page in &template {
-        if let SessionPage::Shared { pa, prot } = page
-            && !prot.write
-        {
-            map::set_direct_writable_range(*pa, 1, false).ok();
-        }
-    }
     phys_owned.into_pa();
     SESSION_IMAGES.lock().push(SessionImage {
         name: String::from(name),

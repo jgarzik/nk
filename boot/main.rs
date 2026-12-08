@@ -553,7 +553,12 @@ fn build_tables(
         |t: &mut Tables<'_>, start_pa: u64, pages: usize| -> Result<(), &'static str> {
             for page in 0..pages {
                 let va = HHDM_BASE + start_pa + (page as u64) * 4096;
-                pt::set_page_writable(t, arch, root, va, false, || {}).map_err(fail)?;
+                if pt::set_page_writable(t, arch, root, va, false, || {})
+                    .map_err(fail)?
+                    .is_none()
+                {
+                    return Err("direct-map page is unmapped");
+                }
             }
             Ok(())
         };
