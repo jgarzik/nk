@@ -3,4 +3,4 @@
 scenario: aarch64
 fails: se.subject-context
 file: kernel/security/token.rs
-remove:         unsafe { object::dereference(primary.cast()) };
+remove:         drop(unsafe { object::ObRef::adopt(primary.cast()) });

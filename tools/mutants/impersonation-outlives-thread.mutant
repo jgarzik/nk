@@ -3,4 +3,4 @@
 scenario: aarch64
 fails: scenario
 file: kernel/security/impersonate.rs
-remove:         unsafe { object::dereference(left.token.cast()) };
+remove:         drop(unsafe { object::ObRef::<token::TokenBody>::adopt_typed(left.token) });

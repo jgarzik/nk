@@ -592,7 +592,9 @@ impl Thread {
         }
         // SAFETY: `claim_discard()` won the unique transition before this thread
         // ever ran, so its creation self-reference has not yet been dropped.
-        unsafe { object::object::dereference(core::ptr::from_ref(self).cast_mut().cast()) };
+        drop(unsafe {
+            object::object::ObRef::<Thread>::adopt_typed(core::ptr::from_ref(self).cast_mut())
+        });
         crate::testhooks::note_thread_stack_freed(counted, true);
     }
 
@@ -1799,8 +1801,8 @@ fn create_thread(
     // SAFETY: `thread` is whole and exclusively owned prior to `make_ready`.
     unsafe { &*thread }.publish_cid();
     if keep {
-        // SAFETY: `thread` is a live `Thread` object.
-        unsafe { object::object::reference(thread.cast()) };
+        // SAFETY: `thread` is a live `Thread` object; hand the caller's counted ref out.
+        let _ = unsafe { object::object::ObRef::<Thread>::new_typed(thread) }.into_typed_raw();
     }
     // SAFETY: `thread` is live, whole, and on no queue.
     unsafe { make_ready(thread) };
@@ -1830,10 +1832,8 @@ pub(crate) fn create_unstarted_unpublished(
     affinity: u64,
 ) -> Result<object::object::ObRef<Thread>, &'static str> {
     let thread = new_thread(entry, argument, thread_priority, affinity, true)?;
-    // SAFETY: `thread` is a live `Thread` nothing else has; take the caller's reference.
-    unsafe { object::object::reference(thread.cast()) };
-    // SAFETY: adopts the reference just taken above for `thread`.
-    Ok(unsafe { object::object::ObRef::adopt_typed(thread) })
+    // SAFETY: `thread` is a live `Thread` nothing else has; take the caller's RAII reference.
+    Ok(unsafe { object::object::ObRef::new_typed(thread) })
 }
 
 /// Assign an unstarted thread to non-System `process`, taking an object
@@ -1851,12 +1851,12 @@ pub(crate) unsafe fn assign_process(thread: &Thread, process: &crate::process::p
     if old != process_ptr {
         let sys = crate::process::process::system();
         if process_ptr != sys {
-            // SAFETY: `process_ptr` is a live OB `Process` body.
-            unsafe { object::object::reference(process_ptr.cast()) };
+            // SAFETY: `process_ptr` is a live OB `Process` body; transfer +1 ref to `thread`.
+            let _ = unsafe { object::object::ObRef::new_typed(process_ptr) }.into_typed_raw();
         }
         if !old.is_null() && old != sys {
-            // SAFETY: `old` was a referenced non-System OB `Process` body owned by `thread`.
-            unsafe { object::object::dereference(old.cast()) };
+            // SAFETY: adopts and drops the referenced non-System OB `Process` body owned by `thread`.
+            drop(unsafe { object::object::ObRef::adopt_typed(old) });
         }
         thread
             .atomic_ptr(layout::field::PROCESS)
@@ -2428,10 +2428,8 @@ pub(crate) fn create_uncounted_unstarted(
     affinity: u64,
 ) -> Result<object::object::ObRef<Thread>, &'static str> {
     let thread = new_thread(entry, argument, thread_priority, affinity, false)?;
-    // SAFETY: `thread` is a live `Thread` nothing else has; take the caller's reference.
-    unsafe { object::object::reference(thread.cast()) };
-    // SAFETY: adopts the reference just taken above for `thread`.
-    Ok(unsafe { object::object::ObRef::adopt_typed(thread) })
+    // SAFETY: `thread` is a live `Thread` nothing else has; take the caller's RAII reference.
+    Ok(unsafe { object::object::ObRef::new_typed(thread) })
 }
 
 #[cfg(feature = "selftest")]
@@ -3069,8 +3067,8 @@ fn after_switch() {
             // Its own reference was the only one: nobody holds the
             // thread to see it end. Counted out once the memory is
             // back, for whoever waits for the count to fall.
-            // SAFETY: `previous`'s own reference was the sole remaining reference.
-            unsafe { object::object::dereference(previous.cast()) };
+            // SAFETY: adopts and drops `previous`'s sole remaining self-reference.
+            drop(unsafe { object::object::ObRef::<Thread>::adopt_typed(previous) });
             if counted {
                 crate::testhooks::note_counted_thread_buried();
             }
@@ -3114,8 +3112,8 @@ pub(crate) unsafe extern "C" fn deleted(body: *mut core::ffi::c_void) {
     drop(leftover_wf);
     crate::process::cid::remove(tid);
     if !proc_ptr.is_null() && proc_ptr != crate::process::process::system() {
-        // SAFETY: `proc_ptr` was the live process reference owned by this thread.
-        unsafe { object::object::dereference(proc_ptr.cast()) };
+        // SAFETY: adopts and drops the live `Process` reference owned by this thread.
+        drop(unsafe { object::object::ObRef::adopt_typed(proc_ptr) });
     }
     if uncounted {
         crate::testhooks::note_uncounted_thread_deleted();

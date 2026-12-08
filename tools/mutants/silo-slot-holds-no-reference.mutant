@@ -4,4 +4,5 @@
 scenario: x86_64
 fails: scenario
 file: kernel/process/silo.rs
-remove:     unsafe { object::reference(body) };
+replace:     let owned = unsafe { object::ObRef::new(body) };
+with:     let owned = unsafe { object::ObRef::adopt(body) };

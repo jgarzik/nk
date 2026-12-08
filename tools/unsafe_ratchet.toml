@@ -15,9 +15,9 @@ io_raw_deref_allowlist = [
 
 [production]
 interior_unsafe_fn = 944
-unsafe_stmts = 9793
+unsafe_stmts = 9782
 safe_fn_raw_ptr = 212
-unsafe_impl_send_sync = 59
+unsafe_impl_send_sync = 58
 missing_invariants = 0
 per_the_contract_safe = 0
 per_the_contract_interior = 259
@@ -28,7 +28,7 @@ ignored_user_params = 0
 atomics = 147
 seq_cst = 71
 interior_export_calls = 0
-raw_ob_ref_deref = 64
+raw_ob_ref_deref = 30
 
 [selftest]
 unsafe_stmts = 6204
@@ -85,7 +85,7 @@ ignored_user_params = 0
 atomics = 3
 seq_cst = 0
 interior_export_calls = 0
-raw_ob_ref_deref = 2
+raw_ob_ref_deref = 0
 
 [subsystems.debug]
 interior_unsafe_fn = 2
@@ -106,7 +106,7 @@ raw_ob_ref_deref = 0
 
 [subsystems.executive]
 interior_unsafe_fn = 42
-unsafe_stmts = 555
+unsafe_stmts = 554
 safe_fn_raw_ptr = 20
 unsafe_impl_send_sync = 9
 missing_invariants = 0
@@ -119,7 +119,7 @@ ignored_user_params = 0
 atomics = 12
 seq_cst = 6
 interior_export_calls = 0
-raw_ob_ref_deref = 3
+raw_ob_ref_deref = 0
 
 [subsystems.export]
 interior_unsafe_fn = 0
@@ -208,7 +208,7 @@ raw_ob_ref_deref = 30
 
 [subsystems.kcore]
 interior_unsafe_fn = 151
-unsafe_stmts = 1184
+unsafe_stmts = 1182
 safe_fn_raw_ptr = 19
 unsafe_impl_send_sync = 5
 missing_invariants = 0
@@ -221,7 +221,7 @@ ignored_user_params = 0
 atomics = 35
 seq_cst = 20
 interior_export_calls = 0
-raw_ob_ref_deref = 8
+raw_ob_ref_deref = 0
 
 [subsystems.loader]
 interior_unsafe_fn = 3
@@ -289,7 +289,7 @@ ignored_user_params = 0
 atomics = 3
 seq_cst = 0
 interior_export_calls = 0
-raw_ob_ref_deref = 1
+raw_ob_ref_deref = 0
 
 [subsystems.power]
 interior_unsafe_fn = 11
@@ -310,9 +310,9 @@ raw_ob_ref_deref = 0
 
 [subsystems.process]
 interior_unsafe_fn = 22
-unsafe_stmts = 389
+unsafe_stmts = 386
 safe_fn_raw_ptr = 34
-unsafe_impl_send_sync = 3
+unsafe_impl_send_sync = 2
 missing_invariants = 0
 per_the_contract_safe = 0
 per_the_contract_interior = 3
@@ -323,7 +323,7 @@ ignored_user_params = 0
 atomics = 12
 seq_cst = 3
 interior_export_calls = 0
-raw_ob_ref_deref = 10
+raw_ob_ref_deref = 0
 
 [subsystems.registry]
 interior_unsafe_fn = 15
@@ -378,7 +378,7 @@ raw_ob_ref_deref = 0
 
 [subsystems.security]
 interior_unsafe_fn = 40
-unsafe_stmts = 516
+unsafe_stmts = 511
 safe_fn_raw_ptr = 12
 unsafe_impl_send_sync = 1
 missing_invariants = 0
@@ -391,7 +391,7 @@ ignored_user_params = 0
 atomics = 3
 seq_cst = 0
 interior_export_calls = 0
-raw_ob_ref_deref = 10
+raw_ob_ref_deref = 0
 
 [subsystems.syscall]
 interior_unsafe_fn = 50

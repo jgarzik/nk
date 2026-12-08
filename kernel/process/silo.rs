@@ -273,10 +273,8 @@ unsafe fn set_property(object: *mut c_void, key: *const c_void, value: *mut c_vo
         return STATUS_INSUFFICIENT_RESOURCES;
     }
     // SAFETY: caller guarantees `value` is a live OB-managed object; take the
-    // property store's reference before adopting it into `ObRef`.
-    unsafe { object::reference(value.cast()) };
-    // SAFETY: `object::reference` just incremented the reference count for this `ObRef`.
-    let owned = unsafe { object::ObRef::adopt(value.cast()) };
+    // property store's RAII reference.
+    let owned = unsafe { object::ObRef::new(value.cast()) };
     props.push((obj, k, owned));
     STATUS_SUCCESS
 }
@@ -415,8 +413,8 @@ pub(crate) unsafe extern "C" fn PsCreateSiloContext(
 /// # Safety
 /// `context` is a silo context the caller holds a reference to.
 pub(crate) unsafe extern "C" fn PsDereferenceSiloContext(context: *mut c_void) {
-    // SAFETY: per the contract.
-    unsafe { object::dereference(context.cast()) };
+    // SAFETY: per the contract, adopts and drops the caller's silo context reference.
+    drop(unsafe { object::ObRef::adopt(context.cast()) });
 }
 
 /// [`PsReferenceSiloContext`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-psreferencesilocontext):
@@ -425,26 +423,22 @@ pub(crate) unsafe extern "C" fn PsDereferenceSiloContext(context: *mut c_void) {
 /// # Safety
 /// `context` is a silo context the caller holds a reference to.
 pub(crate) unsafe extern "C" fn PsReferenceSiloContext(context: *mut c_void) {
-    // SAFETY: per the contract.
-    unsafe { object::reference(context.cast()) };
+    // SAFETY: per the contract, takes a new counted reference for the caller.
+    let _ = unsafe { object::ObRef::new(context.cast()) }.into_raw();
 }
 
 /// The slots, and what the host silo keeps in each: a context it holds
-/// a reference to, or null.
+/// a reference to, or `None`.
 struct Host {
     slots: Slots,
-    contexts: [*mut u8; SLOTS],
+    contexts: [Option<object::ObRef>; SLOTS],
 }
-
-// SAFETY: the pointers are objects the storage holds references to;
-// whoever holds the lock may use them from any processor.
-unsafe impl Send for Host {}
 
 static HOST: SpinLock<Host> = SpinLock::new(
     Rank::Silo,
     Host {
         slots: Slots::new(),
-        contexts: [core::ptr::null_mut(); SLOTS],
+        contexts: [const { None }; SLOTS],
     },
 );
 
@@ -520,10 +514,10 @@ pub(crate) unsafe extern "C" fn PsInsertPermanentSiloContext(
         return STATUS_INVALID_PARAMETER;
     }
     // The storage's reference, taken before the context can be found
-    // there and given back if it is not put there.
+    // there and dropped outside `HOST` if the slot is already occupied.
     // SAFETY: per the contract.
-    unsafe { object::reference(body) };
-    let placed = {
+    let owned = unsafe { object::ObRef::new(body) };
+    let rejected = {
         let mut host = HOST.lock();
         if !host.slots.allocated(slot) {
             crate::debug::bugcheck(format_args!(
@@ -532,19 +526,18 @@ pub(crate) unsafe extern "C" fn PsInsertPermanentSiloContext(
             ));
         }
         let held = &mut host.contexts[slot as usize];
-        if held.is_null() {
-            *held = body;
-            true
+        if held.is_none() {
+            *held = Some(owned);
+            None
         } else {
-            false
+            Some(owned)
         }
     };
-    if placed {
-        STATUS_SUCCESS
-    } else {
-        // SAFETY: the reference taken above.
-        unsafe { object::dereference(body) };
+    if let Some(unused) = rejected {
+        drop(unused);
         STATUS_NOT_SUPPORTED
+    } else {
+        STATUS_SUCCESS
     }
 }
 
@@ -569,12 +562,14 @@ pub(crate) unsafe extern "C" fn PsGetPermanentSiloContext(
     if !Slots::exists(slot) {
         return STATUS_INVALID_PARAMETER;
     }
-    let held = HOST.lock().contexts[slot as usize];
-    if held.is_null() {
+    let Some(held) = HOST.lock().contexts[slot as usize]
+        .as_ref()
+        .map(object::ObRef::cast::<c_void>)
+    else {
         return STATUS_NOT_FOUND;
-    }
+    };
     // SAFETY: per the contract.
-    unsafe { context.write_unaligned(held.cast()) };
+    unsafe { context.write_unaligned(held) };
     STATUS_SUCCESS
 }
 
@@ -775,15 +770,10 @@ pub(crate) unsafe extern "C" fn PsUnregisterSiloMonitor(monitor: *mut c_void) {
         (monitor_host, slot)
     });
     if monitor_host {
-        let held = core::mem::replace(
-            &mut HOST.lock().contexts[slot as usize],
-            core::ptr::null_mut(),
-        );
-        if !held.is_null() {
-            // SAFETY: the storage's reference, given up outside its
-            // lock: the context's cleanup routine may run.
-            unsafe { object::dereference(held) };
-        }
+        let held = HOST.lock().contexts[slot as usize].take();
+        // Drop the storage's reference outside `HOST` because the context's
+        // cleanup routine may run.
+        drop(held);
     }
     let was_allocated = HOST.lock().slots.free(slot);
     debug_assert!(was_allocated);

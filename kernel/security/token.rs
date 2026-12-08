@@ -1570,12 +1570,12 @@ unsafe fn release_subject_context(context: *mut SECURITY_SUBJECT_CONTEXT) {
     // SAFETY: `context` is writable; clears `ClientToken` before releasing its ref.
     unsafe { client_slot.write_unaligned(core::ptr::null_mut()) };
     if !primary.is_null() {
-        // SAFETY: releases the primary token reference held by `context`.
-        unsafe { object::dereference(primary.cast()) };
+        // SAFETY: adopts and drops the primary token reference held by `context`.
+        drop(unsafe { object::ObRef::adopt(primary.cast()) });
     }
     if !client.is_null() {
-        // SAFETY: releases the client token reference held by `context`.
-        unsafe { object::dereference(client.cast()) };
+        // SAFETY: adopts and drops the client token reference held by `context`.
+        drop(unsafe { object::ObRef::adopt(client.cast()) });
     }
 }
 

@@ -130,15 +130,12 @@ fn create_permanent(path: &[u16], allow_multiple: bool) -> Result<*mut Callback,
     let obj = create(Some(crate::object::leaf(path)), allow_multiple)
         .ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
     let raw = obj.as_ptr();
-    // SAFETY: made above with the path's last component as its name;
-    // its reference is never given up.
-    match unsafe { crate::object::insert(path, obj.into_typed_raw().cast()) } {
-        STATUS_SUCCESS => Ok(raw),
-        status => {
-            // SAFETY: the creating reference; the object has no name.
-            unsafe { object::dereference(raw.cast()) };
-            Err(status)
-        }
+    // SAFETY: `obj` was created with `path`'s last component as its name; on
+    // success the namespace assumes ownership of `obj`'s reference, and on
+    // failure `obj` drops via RAII.
+    match unsafe { crate::object::insert(path, raw.cast()) } {
+        STATUS_SUCCESS => Ok(obj.into_typed_raw()),
+        status => Err(status),
     }
 }
 
@@ -234,10 +231,10 @@ pub(crate) unsafe extern "C" fn ExCreateCallback(
     let made = match &path {
         Some(_) if !root.is_null() => Err(STATUS_NOT_IMPLEMENTED),
         Some(path) if attributes & OBJ_PERMANENT != 0 => {
-            create_permanent(path, allow_multiple).inspect(|&body| {
-                // SAFETY: the namespace holds the object; this is the
-                // caller's reference.
-                unsafe { object::reference(body.cast()) };
+            create_permanent(path, allow_multiple).map(|body| {
+                // SAFETY: the permanent namespace entry keeps `body` alive;
+                // take a second reference and transfer it to the caller.
+                unsafe { object::ObRef::new_typed(body) }.into_typed_raw()
             })
         }
         _ => self::create(None, allow_multiple)
@@ -354,9 +351,9 @@ pub(crate) unsafe fn unregister(registration: *mut Registration) {
     }
     // SAFETY: `registration` was unlinked with `busy == 0` so this caller owns it exclusively.
     let reg_box = unsafe { pool::PoolBox::from_raw(registration) };
-    let cb = reg_box.callback;
-    // SAFETY: releases the `Callback` reference taken in `register`.
-    unsafe { object::dereference(cb.cast()) };
+    // SAFETY: adopts and drops the `Callback` reference taken in `register`.
+    let cb_ref = unsafe { object::ObRef::<Callback>::adopt_typed(reg_box.callback) };
+    drop(cb_ref);
     drop(reg_box);
 }
 
