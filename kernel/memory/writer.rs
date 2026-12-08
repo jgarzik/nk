@@ -111,6 +111,23 @@ enum ClusterOutcome {
     Failed,
 }
 
+/// RAII guard keeping `IN_FLIGHT_CLUSTERS` elevated until the cluster's
+/// `FILE_OBJECT` reference has dropped and `section::reap()` has finished,
+/// so [`flush_all`] never returns while the writer thread still holds a
+/// `FILE_OBJECT` reference on its stack.
+struct InFlightCluster;
+
+impl Drop for InFlightCluster {
+    fn drop(&mut self) {
+        section::reap();
+        {
+            let mut g = pfn::lock();
+            IN_FLIGHT_CLUSTERS.update(&mut g, |n| n - 1);
+        }
+        EVENTS.progress.get().set();
+    }
+}
+
 /// Attempt to gather and write one contiguous cluster of up to `WRITE_CLUSTER`
 /// modified pages starting from the oldest frame on `Location::Modified`.
 fn write_one_cluster(mdl: &mut PagingMdl<WRITE_CLUSTER>) -> ClusterOutcome {
@@ -171,13 +188,22 @@ fn write_one_cluster(mdl: &mut PagingMdl<WRITE_CLUSTER>) -> ClusterOutcome {
             IN_FLIGHT_CLUSTERS.update(&mut g, |n| n + 1);
             let offset = (ss.first_page + first_idx as u64) * PAGE_SIZE as u64;
             let no_write = ca.no_write(&g);
-            chosen = Some((ca_hold, ss_hold, offset, no_write, frames, nframes));
+            chosen = Some((
+                ca_hold,
+                ss_hold,
+                InFlightCluster,
+                offset,
+                no_write,
+                frames,
+                nframes,
+            ));
             break;
         }
         chosen
     };
 
-    let Some((ca_hold, ss_hold, offset, no_write, frames_buf, nframes)) = gathered else {
+    let Some((ca_hold, ss_hold, in_flight, offset, no_write, frames_buf, nframes)) = gathered
+    else {
         section::reap();
         return ClusterOutcome::Empty;
     };
@@ -186,13 +212,16 @@ fn write_one_cluster(mdl: &mut PagingMdl<WRITE_CLUSTER>) -> ClusterOutcome {
         .file_ref()
         .expect("gathered cluster has a FILE_OBJECT")
         .clone();
+    // Tuple fields drop in declaration order: holds -> `file_ref` -> `in_flight`
+    // (`section::reap()` + `IN_FLIGHT_CLUSTERS -= 1` + progress wake).
     crate::kcore::seh::drop_on_unwind(
         (
             core::cell::Cell::new(Some(ca_hold)),
             core::cell::Cell::new(Some(ss_hold)),
             file_ref,
+            in_flight,
         ),
-        |(ca_hold_slot, ss_hold_slot, file_ref)| {
+        |(ca_hold_slot, ss_hold_slot, file_ref, _in_flight)| {
             let frames = &frames_buf[..nframes];
 
             let end_offset = (offset + (frames.len() * PAGE_SIZE) as u64) as i64;
@@ -261,12 +290,9 @@ fn write_one_cluster(mdl: &mut PagingMdl<WRITE_CLUSTER>) -> ClusterOutcome {
                 if let Some(ca_hold) = ca_hold_slot.take() {
                     ca_hold.release_locked(&mut g);
                 }
-                IN_FLIGHT_CLUSTERS.update(&mut g, |n| n - 1);
                 super::flush::take_flush_waiters(&mut g)
             };
             waiters.wake();
-            section::reap();
-            EVENTS.progress.get().set();
             if nt_error(write_status) {
                 ClusterOutcome::Failed
             } else {
