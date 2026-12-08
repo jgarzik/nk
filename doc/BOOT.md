@@ -13,7 +13,7 @@ sequenceDiagram
     FW->>LDR: Start \EFI\BOOT\BOOT{X64,AA64}.EFI
     LDR->>LDR: Load \NK\nkkrnl.exe, \NK\drivers\*, SYSTEM, OVERLAY, cmdline.txt
     LDR->>LDR: Map & relocate kernel to fixed high-half base (lib/pe)
-    LDR->>LDR: Locate ACPI RSDP, SPCR serial, GOP framebuffer, \Windows\System32\ntdll.dll
+    LDR->>LDR: Locate ACPI RSDP, SPCR serial, GOP framebuffer, SecureBoot db/dbx, \Windows\System32\ntdll.dll
     LDR->>LDR: Gather 7-source winload-format BootInfo::entropy
     LDR->>LDR: Build direct map + kernel image + low-half runtime page tables
     LDR->>FW: ExitBootServices()
@@ -41,7 +41,8 @@ Built by `tools/mkesp.py`:
 
 When `\NK\drivers` and `\NK\SYSTEM` are absent on the boot volume:
 - **Flat boot (`BOOT_FLAG_FLAT`):** if `\Windows\System32\config\SYSTEM` exists, `nkload` reads it as `HIVE_MODULE`, enumerates `Start=0` boot-start drivers from `Select\Current` via `nk_registry::regf::Regf`, adds `fastfat.sys` / `ntfs.sys`, and loads their transitive PE import closure from `\Windows\...`.
-- **Untouched `boot.wim` RAM-disk boot (`BOOT_FLAG_RAMDISK | BOOT_FLAG_FLAT | BOOT_FLAG_WINPE`, `BootInfo` v11):** if `\sources\boot.wim` and `\boot\boot.sdi` exist, `nkload` allocates one contiguous `EfiLoaderData` buffer holding `boot.sdi` + `boot.wim`, patches the `$SDI0001` `WIM` TOC size, records the physical layout in `BootInfo::ramdisk`, and uses `nk-wim` to extract `\Windows\System32\config\SYSTEM` and the `Start=0` boot-start driver closure (plus `ramdisk.sys`, `ntfs.sys`, `fltmgr.sys`, `wimfsf.sys`, `fbwf.sys`, `wimmount.sys`) directly from the untouched WIM.
+- **Untouched `boot.wim` RAM-disk boot (`BOOT_FLAG_RAMDISK | BOOT_FLAG_FLAT | BOOT_FLAG_WINPE`):** if `\sources\boot.wim` and `\boot\boot.sdi` exist, `nkload` allocates one contiguous `EfiLoaderData` buffer holding `boot.sdi` + `boot.wim`, patches the `$SDI0001` `WIM` TOC size, records the physical layout in `BootInfo::ramdisk`, and uses `nk-wim` to extract `\Windows\System32\config\SYSTEM` and the `Start=0` boot-start driver closure (plus `ramdisk.sys`, `ntfs.sys`, `fltmgr.sys`, `wimfsf.sys`, `fbwf.sys`, `wimmount.sys`) directly from the untouched WIM.
+- **UEFI Secure Boot handoff (`BootInfo::secure_boot`, `BootInfo` v12):** `nkload` queries `EFI_GLOBAL_VARIABLE::{SecureBoot,SetupMode}` and bounded copies of `EFI_IMAGE_SECURITY_DATABASE_GUID::{db,dbx}` (capped at 256 KiB each) into `EfiLoaderData` pages before `ExitBootServices`, and maps `db`/`dbx` pages RO+NX in the direct map alongside `BootInfo` and immutable boot modules.
 - Sets `BOOT_FLAG_WINPE` when `\NK\cmdline.txt` carries `winpe=1` or `MININT`, or automatically in WIM RAM-disk mode.
 
 Legacy `\NK\drivers` + `\NK\SYSTEM` + `\NK\OVERLAY` staging remains unchanged for targeted test images.
@@ -65,7 +66,7 @@ Legacy `\NK\drivers` + `\NK\SYSTEM` + `\NK\OVERLAY` staging remains unchanged fo
 
 At `nk_entry(boot_info: *const BootInfo)`:
 - **CPU state:** Boot CPU only, interrupts masked, on a 64 KiB direct-mapped stack aligned to 128 KiB (`nk_bootinfo::KERNEL_STACK_SIZE`, `KERNEL_STACK_SHIFT = 16`). `EFER.NXE` and `CR0.WP` are set on x86-64; EL1 on arm64.
-- **Memory map & direct-map RO+NX:** Loader allocations (kernel, tables, stack, `BootInfo`, boot files) are tagged `EfiLoaderData`. While constructing `root`, `nkload` splits 2 MiB direct-map blocks on demand to mark the direct-map aliases of all non-writable kernel PE pages (`.text`, `.rodata`, PE headers, `.pdata`), `BootInfo`, the final UEFI memory-map snapshot, and all immutable `BootInfo::modules()` backing pages RO+NX (`Prot::RO`) before entering `nk_entry` (with `BootInfo::entropy` similarly marked RO+NX by `kernel/executive/entropy.rs` once wiped).
+- **Memory map & direct-map RO+NX:** Loader allocations (kernel, tables, stack, `BootInfo`, boot files, Secure Boot `db`/`dbx` snapshots) are tagged `EfiLoaderData`. While constructing `root`, `nkload` splits 2 MiB direct-map blocks on demand to mark the direct-map aliases of all non-writable kernel PE pages (`.text`, `.rodata`, PE headers, `.pdata`), `BootInfo`, the final UEFI memory-map snapshot, all immutable `BootInfo::modules()` backing pages, and `BootInfo::secure_boot.{db,dbx}` pages RO+NX (`Prot::RO`) before entering `nk_entry` (with `BootInfo::entropy` similarly marked RO+NX by `kernel/executive/entropy.rs` once wiped).
 - **Low-half identity map (UEFI runtime only):** NK **never** calls `SetVirtualAddressMap`. Instead, UEFI runtime code/data regions remain identity-mapped in the System process's low half only:
   - **x86-64:** `nkload` builds the minimal identity map (runtime regions + loader trampoline) directly, leaving page zero and ordinary RAM unmapped.
   - **arm64:** `nkload` installs only `TTBR1` and keeps firmware's `MAIR_EL1` indices (passing them in `BootInfo`). Once the kernel can allocate, `arch::low_half_init` replaces firmware's `TTBR0` with NK's own 48-bit/4 KiB table covering only UEFI runtime regions and adopts it on all APs.

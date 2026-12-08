@@ -26,7 +26,7 @@ flowchart LR
 | --- | --- | --- |
 | **11b — Realtek NIC on OptiPlex** | Realtek NDIS miniport on physical Dell OptiPlex 3020 SFF (QEMU untouched `boot.wim` RAM-disk boot with `ramdisk.sys` + `ntfs.sys` + `fltmgr.sys` + `wimfsf.sys` + `fbwf.sys` + `wpeinit` + live DHCP/`ping` is proven via `x86_64-winpe-wim`) | Untouched `boot.wim` boots to `X:\windows\system32>` with live networking on OptiPlex |
 | **13 — Full Windows boot & PnP depth** | Normal NTFS system-volume boot to interactive logon; PnP eject/stop/rebalance (driver install via `DrvInst` + `NetSetupSvc` + `PiCMQueryRemove` + `Dev\Query` already runs in WinPE); KTM log records interleaved natively in `clfs.sys` BLF logs | Controlled Windows 10 install reaches logon; previously unseen supported hardware installs via Windows PnP |
-| **14 — Production security & hardening** | Code Integrity, Secure Boot integration, multi-group (>64 CPU) processor groups, and IOMMU isolation | Hardened boot across Intel and AMD PCs (`H2`) without hardware-specific NK patches |
+| **14 — Production security & hardening** | Multi-group (>64 CPU) processor groups, IOMMU isolation, and hardware hardening (Code Integrity & UEFI Secure Boot integration are already implemented and proven via `x86_64-ci` / `aarch64-ci`) | Hardened boot across Intel and AMD PCs (`H2`) without hardware-specific NK patches |
 
 ### Parallel Bare-Metal Track (Decoupled from Phase 11)
 

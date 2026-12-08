@@ -146,8 +146,9 @@ points to the design document that holds the mechanism.
    `nk_fsrtl::mcb::McbPairs`) prevent unit confusion and hot-path copying.
    - *Enforcer:* workspace-wide `clippy::let_underscore_must_use = "deny"` and
      compiler `must_use` diagnostics, `arch::set_irql`, `region-guard`,
-     `pool-free`, and `ob-ref` confinement checks (with `raw_ob_ref_deref`
-     locked at `0`) in `tools/unsafe_audit_gate.py`, and lock/IRQL rank checks;
+     `pool-free`, `pool-alloc`, and `ob-ref` confinement checks (with
+     `raw_pool_alloc` and `raw_ob_ref_deref` both locked at `0`) in
+     `tools/unsafe_audit_gate.py`, and lock/IRQL rank checks;
      `doc/LOCKING.md`.
 
 9. **User-reachable code does not panic and does not allocate infallibly.** A
@@ -161,7 +162,7 @@ points to the design document that holds the mechanism.
      compiler totality lints (`clippy::unwrap_used`,
      `expect_used`, `panic`, `indexing_slicing`, `arithmetic_side_effects`)
      denied on untrusted-input parsers (`lib/pe`, `lib/registry/regf.rs`,
-     `lib/memory/{probe,vad,reloc,image}.rs`,
+     `lib/security/ci.rs`, `lib/memory/{probe,vad,reloc,image}.rs`,
      `lib/rtl/{format,scan,message,version}.rs`, `kernel/syscall/capture.rs`),
      deterministic host corruption sweeps in `make test`, hostile Ring 3
      syscall storm in `make gate-full`, and boundary mutants in
