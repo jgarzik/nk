@@ -177,6 +177,7 @@ pub unsafe extern "C" fn nk_entry(info: *const BootInfo) -> ! {
     if let Err(why) = loader::init(info) {
         test::abort("ldr.init", format_args!("{why}"));
     }
+    security::ci::init(info);
 
     // Leave the loader's stack, which lies in the direct map with ordinary
     // memory below it, for one with nothing mapped below.

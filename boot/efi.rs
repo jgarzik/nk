@@ -13,6 +13,8 @@ pub(crate) type Handle = *mut c_void;
 pub(crate) type Status = usize;
 
 pub(crate) const SUCCESS: Status = 0;
+/// `EFI_BUFFER_TOO_SMALL` (top bit set | 5).
+const BUFFER_TOO_SMALL: Status = (1usize << (usize::BITS - 1)) | 5;
 
 /// `EfiLoaderData`: memory the kernel must treat as in use.
 const LOADER_DATA: u32 = 2;
@@ -89,6 +91,20 @@ const GRAPHICS_OUTPUT: Guid = Guid(
     0x23DC,
     0x4A38,
     [0x96, 0xFB, 0x7A, 0xDE, 0xD0, 0x80, 0x51, 0x6A],
+);
+/// `EFI_GLOBAL_VARIABLE` (`{8BE4DF61-93CA-11D2-AA0D-00E098032B8C}`).
+const EFI_GLOBAL_VARIABLE: Guid = Guid(
+    0x8BE4DF61,
+    0x93CA,
+    0x11D2,
+    [0xAA, 0x0D, 0x00, 0xE0, 0x98, 0x03, 0x2B, 0x8C],
+);
+/// `EFI_IMAGE_SECURITY_DATABASE_GUID` (`{D719B2CB-3D3A-4596-A3BC-DAD00E67656F}`).
+const EFI_IMAGE_SECURITY_DATABASE: Guid = Guid(
+    0xD719B2CB,
+    0x3D3A,
+    0x4596,
+    [0xA3, 0xBC, 0xDA, 0xD0, 0x0E, 0x67, 0x65, 0x6F],
 );
 
 #[repr(C)]
@@ -172,9 +188,24 @@ struct RngProto {
 pub(crate) struct RuntimeServices {
     hdr: TableHeader,
     get_time: unsafe extern "efiapi" fn(*mut Time, *mut c_void) -> Status,
-    time_and_variables: [usize; 9],
+    time_and_vm: [usize; 5],
+    get_variable: Option<
+        unsafe extern "efiapi" fn(
+            *const u16,
+            *const Guid,
+            *mut u32,
+            *mut usize,
+            *mut c_void,
+        ) -> Status,
+    >,
+    var_and_mono: [usize; 3],
     pub reset_system: Option<unsafe extern "efiapi" fn(u32, Status, usize, *const c_void)>,
 }
+
+const _: () = {
+    assert!(core::mem::offset_of!(RuntimeServices, get_variable) == 0x48);
+    assert!(core::mem::offset_of!(RuntimeServices, reset_system) == 0x68);
+};
 
 #[repr(C)]
 struct LoadedImage {
@@ -424,6 +455,143 @@ impl Boot {
                 t.time_zone,
             )
         })
+    }
+
+    /// Read a 1-byte UEFI variable, returning `None` if absent or another size.
+    fn get_variable_u8(&self, name: &[u16], guid: &Guid) -> Option<u8> {
+        let rt = self.runtime();
+        if rt.is_null() {
+            return None;
+        }
+        // SAFETY: `rt` is firmware's live `EFI_RUNTIME_SERVICES` table.
+        let hdr_size = unsafe { (*rt).hdr.size } as usize;
+        if core::mem::offset_of!(RuntimeServices, get_variable) + size_of::<usize>() > hdr_size {
+            return None;
+        }
+        // SAFETY: `get_variable` lies within `rt.hdr.size`.
+        let get_var = unsafe { (*rt).get_variable }?;
+        let mut val = 0u8;
+        let mut size = 1usize;
+        // SAFETY: `name` is NUL-terminated UTF-16, `guid` is valid, and `val` is 1 writable byte.
+        let st = unsafe {
+            get_var(
+                name.as_ptr(),
+                guid,
+                core::ptr::null_mut(),
+                &raw mut size,
+                (&raw mut val).cast(),
+            )
+        };
+        (st == SUCCESS && size == 1).then_some(val)
+    }
+
+    /// Read a UEFI variable into freshly allocated `EfiLoaderData` pages (capped
+    /// at `max_bytes`). Returns `None` if absent, empty, oversized, or OOM.
+    fn read_variable_pages(
+        &self,
+        name: &[u16],
+        guid: &Guid,
+        max_bytes: usize,
+    ) -> Option<(u64, u64)> {
+        let rt = self.runtime();
+        if rt.is_null() {
+            return None;
+        }
+        // SAFETY: `rt` is firmware's live `EFI_RUNTIME_SERVICES` table.
+        let hdr_size = unsafe { (*rt).hdr.size } as usize;
+        if core::mem::offset_of!(RuntimeServices, get_variable) + size_of::<usize>() > hdr_size {
+            return None;
+        }
+        // SAFETY: `get_variable` lies within `rt.hdr.size`.
+        let get_var = unsafe { (*rt).get_variable }?;
+        let mut size = 0usize;
+        // SAFETY: size-probe call with null data buffer and zero size per UEFI spec.
+        let probe = unsafe {
+            get_var(
+                name.as_ptr(),
+                guid,
+                core::ptr::null_mut(),
+                &raw mut size,
+                core::ptr::null_mut(),
+            )
+        };
+        if probe != BUFFER_TOO_SMALL || size == 0 || size > max_bytes {
+            return None;
+        }
+        let pages = size.div_ceil(4096);
+        let phys = self.alloc_pages(pages)?;
+        let mut out_size = size;
+        // SAFETY: `phys` points to `pages * 4096 >= size` writable identity-mapped bytes.
+        let st = unsafe {
+            get_var(
+                name.as_ptr(),
+                guid,
+                core::ptr::null_mut(),
+                &raw mut out_size,
+                phys as *mut c_void,
+            )
+        };
+        if st != SUCCESS || out_size == 0 || out_size > size {
+            return None;
+        }
+        Some((phys, out_size as u64))
+    }
+
+    /// Snapshot UEFI Secure Boot state (`SecureBoot`, `SetupMode`) and bounded
+    /// immutable copies of `db` / `dbx` while boot services are active.
+    pub(crate) fn read_secure_boot(&self) -> nk_bootinfo::SecureBootInfo {
+        const NAME_SECURE_BOOT: [u16; 11] = [
+            b'S' as u16,
+            b'e' as u16,
+            b'c' as u16,
+            b'u' as u16,
+            b'r' as u16,
+            b'e' as u16,
+            b'B' as u16,
+            b'o' as u16,
+            b'o' as u16,
+            b't' as u16,
+            0,
+        ];
+        const NAME_SETUP_MODE: [u16; 10] = [
+            b'S' as u16,
+            b'e' as u16,
+            b't' as u16,
+            b'u' as u16,
+            b'p' as u16,
+            b'M' as u16,
+            b'o' as u16,
+            b'd' as u16,
+            b'e' as u16,
+            0,
+        ];
+        const NAME_DB: [u16; 3] = [b'd' as u16, b'b' as u16, 0];
+        const NAME_DBX: [u16; 4] = [b'd' as u16, b'b' as u16, b'x' as u16, 0];
+
+        let mut sb = nk_bootinfo::SecureBootInfo::NONE;
+        if let Some(val) = self.get_variable_u8(&NAME_SECURE_BOOT, &EFI_GLOBAL_VARIABLE) {
+            sb.capable = 1;
+            sb.secure_boot = u8::from(val != 0);
+        } else {
+            return sb;
+        }
+        if let Some(setup) = self.get_variable_u8(&NAME_SETUP_MODE, &EFI_GLOBAL_VARIABLE) {
+            sb.setup_mode = u8::from(setup != 0);
+        }
+        let max_db = usize::try_from(nk_bootinfo::SECURE_BOOT_DB_MAX).unwrap_or(usize::MAX);
+        if let Some((phys, size)) =
+            self.read_variable_pages(&NAME_DB, &EFI_IMAGE_SECURITY_DATABASE, max_db)
+        {
+            sb.db_phys = phys;
+            sb.db_size = size;
+        }
+        if let Some((phys, size)) =
+            self.read_variable_pages(&NAME_DBX, &EFI_IMAGE_SECURITY_DATABASE, max_db)
+        {
+            sb.dbx_phys = phys;
+            sb.dbx_size = size;
+        }
+        sb
     }
 
     /// Wait `microseconds`.

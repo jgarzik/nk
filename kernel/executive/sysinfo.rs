@@ -634,10 +634,14 @@ pub(crate) fn query_system_information(
             if length != 8 {
                 (STATUS_INFO_LENGTH_MISMATCH, 8)
             } else {
-                // Report `SYSTEM_CODEINTEGRITY_INFORMATION { Length: 8, CodeIntegrityOptions: 0 }`:
-                // `win32kbase!Win32kBaseDriverEntry` requires `NT_SUCCESS` from class 103.
+                // Report live `SYSTEM_CODEINTEGRITY_INFORMATION` (`Length = 8`,
+                // `CodeIntegrityOptions` from `security::ci`).
                 put_u32(&mut staged, 0, 8);
-                put_u32(&mut staged, 4, 0);
+                put_u32(
+                    &mut staged,
+                    4,
+                    crate::security::ci::code_integrity_options(),
+                );
                 (STATUS_SUCCESS, 8)
             }
         }
@@ -1030,9 +1034,11 @@ pub(crate) fn query_system_information(
             put_u64(out, 8, 0);
             put_u64(out, 16, free.max(0x10000));
         }),
-        // `SystemSecureBootInformation` (145): 2 bytes (`Enabled = 0, Capable = 0`).
+        // `SystemSecureBootInformation` (145): 2 bytes (`SecureBootEnabled`, `SecureBootCapable`).
         145 => fixed(&mut staged, Fixed::Exactly(2), &|out| {
-            out[..2].fill(0);
+            let (enabled, capable) = crate::security::ci::secure_boot_info();
+            out[0] = enabled;
+            out[1] = capable;
         }),
         // `SystemKernelDebuggerInformationEx` (149): 3 bytes (`Allowed = 0, Enabled = 0, Present = 0`).
         149 => fixed(&mut staged, Fixed::Exactly(3), &|out| {

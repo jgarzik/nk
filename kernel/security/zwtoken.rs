@@ -1036,6 +1036,6 @@ pub(crate) fn compare_signing_levels(_rq: &Requestor<'_>, first: u8, second: u8)
     if first >= second {
         Ok(NtSuccess::SUCCESS)
     } else {
-        Err(nk_ntabi::nt_err!(0xC000_0428_u32 as i32)) // STATUS_INVALID_IMAGE_HASH
+        Err(nk_ntabi::nt_err!(STATUS_INVALID_IMAGE_HASH))
     }
 }

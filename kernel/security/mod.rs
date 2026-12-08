@@ -12,6 +12,7 @@
 
 pub(crate) mod access;
 pub(crate) mod audit;
+pub(crate) mod ci;
 pub(crate) mod descriptor;
 pub(crate) mod impersonate;
 pub(crate) mod rm;

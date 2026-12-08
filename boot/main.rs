@@ -589,6 +589,14 @@ fn build_tables(
         let pages = usize_from_u64(module.size.div_ceil(4096));
         protect_direct_ro(&mut t, module.phys, pages)?;
     }
+    if info.secure_boot.db_size != 0 {
+        let pages = usize_from_u64(info.secure_boot.db_size.div_ceil(4096));
+        protect_direct_ro(&mut t, info.secure_boot.db_phys, pages)?;
+    }
+    if info.secure_boot.dbx_size != 0 {
+        let pages = usize_from_u64(info.secure_boot.dbx_size.div_ceil(4096));
+        protect_direct_ro(&mut t, info.secure_boot.dbx_phys, pages)?;
+    }
     Ok(root)
 }
 
@@ -690,6 +698,17 @@ fn prepare(boot: &efi::Boot, image: efi::Handle) -> Result<Prepared, &'static st
             fb.format,
             fb.phys,
             fb.size
+        );
+    }
+    info.secure_boot = boot.read_secure_boot();
+    if info.secure_boot.is_capable() {
+        println!(
+            boot,
+            "nkload: secure boot enabled={} setup={} db={}B dbx={}B",
+            info.secure_boot.secure_boot,
+            info.secure_boot.setup_mode,
+            info.secure_boot.db_size,
+            info.secure_boot.dbx_size,
         );
     }
     if let Some(file) = root_dir.open(CMDLINE_PATH) {
