@@ -118,6 +118,10 @@ fn tell(ids: &[u64], class: &[u8; 16], link: &str, arrived: bool) {
     // The structure and the name are the callbacks' to read during the
     // call: in the pool, reached by pointer only.
     let mut name: Vec<u16> = link.encode_utf16().chain([0]).collect();
+    let Ok(max_len) = u16::try_from(name.len() * 2) else {
+        return;
+    };
+    let str_len = max_len.saturating_sub(2);
     let bytes = size_of::<DEVICE_INTERFACE_CHANGE_NOTIFICATION>() + size_of::<UNICODE_STRING>();
     let block = pool::alloc_zeroed(bytes, super::TAG);
     if block.is_null() {
@@ -129,8 +133,8 @@ fn tell(ids: &[u64], class: &[u8; 16], link: &str, arrived: bool) {
     // `name` outlives the synchronous callbacks below.
     unsafe {
         string.write(UNICODE_STRING {
-            Length: ((name.len() - 1) * 2) as u16,
-            MaximumLength: (name.len() * 2) as u16,
+            Length: str_len,
+            MaximumLength: max_len,
             Buffer: name.as_mut_ptr(),
         });
     }
@@ -138,7 +142,8 @@ fn tell(ids: &[u64], class: &[u8; 16], link: &str, arrived: bool) {
     unsafe {
         structure.write(DEVICE_INTERFACE_CHANGE_NOTIFICATION {
             Version: 1,
-            Size: size_of::<DEVICE_INTERFACE_CHANGE_NOTIFICATION>() as u16,
+            Size: u16::try_from(size_of::<DEVICE_INTERFACE_CHANGE_NOTIFICATION>())
+                .unwrap_or(u16::MAX),
             Event: if arrived {
                 GUID_DEVICE_INTERFACE_ARRIVAL
             } else {
@@ -235,7 +240,9 @@ unsafe extern "C" fn drain_queue(parameter: *mut c_void) {
                         unsafe {
                             notif.write(TARGET_DEVICE_REMOVAL_NOTIFICATION {
                                 Version: 1,
-                                Size: size_of::<TARGET_DEVICE_REMOVAL_NOTIFICATION>() as u16,
+                                Size:
+                                    u16::try_from(size_of::<TARGET_DEVICE_REMOVAL_NOTIFICATION>())
+                                        .unwrap_or(u16::MAX),
                                 Event: GUID_TARGET_DEVICE_REMOVE_COMPLETE,
                                 FileObject: file as *mut _,
                             });
@@ -419,7 +426,9 @@ pub(crate) unsafe extern "C" fn IoRegisterPlugPlayNotification(
     };
     // SAFETY: per the contract: caller's place for the opaque handle value.
     unsafe {
-        handle.cast::<usize>().write_unaligned(id as usize);
+        handle
+            .cast::<usize>()
+            .write_unaligned(crate::rt::usize_from_u64(id));
     }
     if category == EVENT_CATEGORY_DEVICE_INTERFACE_CHANGE
         && flags & PNPNOTIFY_DEVICE_INTERFACE_INCLUDE_EXISTING_INTERFACES != 0

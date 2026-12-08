@@ -347,8 +347,8 @@ pub(super) fn filter_token_core(
     let mut delete_privs: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
     if let Some(entries) = privileges_to_delete.capture_entries(1024)? {
         for entry in entries {
-            let luid =
-                u64::from(entry.Luid.LowPart) | (u64::from(entry.Luid.HighPart as u32) << 32);
+            let luid = u64::from(entry.Luid.LowPart)
+                | (u64::from(entry.Luid.HighPart.cast_unsigned()) << 32);
             if delete_privs.try_reserve(1).is_err() {
                 return Err(STATUS_INSUFFICIENT_RESOURCES);
             }
@@ -867,7 +867,8 @@ impl TokenBody {
                     }
                 }
             }
-            let needed = (8 + changed.len() * 16 + sid_bytes_total) as u32;
+            let needed =
+                u32::try_from(8 + changed.len() * 16 + sid_bytes_total).unwrap_or(u32::MAX);
             if let Some(cap) = prev_buf_cap
                 && cap < needed
             {
@@ -941,7 +942,9 @@ impl TokenBody {
                 (cur_mask, all_assigned)
             };
 
-            let needed = (4 + prev.len() * size_of::<nk_ntabi::se::LUID_AND_ATTRIBUTES>()) as u32;
+            let needed =
+                u32::try_from(4 + prev.len() * size_of::<nk_ntabi::se::LUID_AND_ATTRIBUTES>())
+                    .unwrap_or(u32::MAX);
             if let Some(cap) = prev_buf_cap
                 && cap < needed
             {
@@ -1145,7 +1148,8 @@ pub(crate) unsafe fn from_access_info(
         for i in 0..count {
             // SAFETY: `tai.Privileges` contains `count` readable `LUID_AND_ATTRIBUTES` entries.
             let p = unsafe { base.wrapping_add(i).read_unaligned() };
-            let luid = u64::from(p.Luid.LowPart) | (u64::from(p.Luid.HighPart as u32) << 32);
+            let luid =
+                u64::from(p.Luid.LowPart) | (u64::from(p.Luid.HighPart.cast_unsigned()) << 32);
             privileges.push(Privilege {
                 luid,
                 attributes: p.Attributes,
@@ -1158,7 +1162,7 @@ pub(crate) unsafe fn from_access_info(
         TokenType::Primary
     };
     let auth_id = u64::from(tai.AuthenticationId.LowPart)
-        | (u64::from(tai.AuthenticationId.HighPart as u32) << 32);
+        | (u64::from(tai.AuthenticationId.HighPart.cast_unsigned()) << 32);
     let mut restricted_sids = alloc::vec::Vec::new();
     if !tai.RestrictedSidHash.is_null() {
         // SAFETY: non-null `tai.RestrictedSidHash` points to a readable `SID_AND_ATTRIBUTES_HASH`.
@@ -1244,7 +1248,12 @@ pub(crate) unsafe extern "C" fn SeTokenFromAccessInformation(
     token_buf_size: u32,
     required_size: *mut u32,
 ) -> NTSTATUS {
-    let needed = size_of::<AccessInfoToken>() as u32;
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "AccessInfoToken is a fixed-size internal struct well under u32::MAX"
+    )]
+    const ACCESS_INFO_TOKEN_SIZE: u32 = size_of::<AccessInfoToken>() as u32;
+    let needed = ACCESS_INFO_TOKEN_SIZE;
     if !required_size.is_null() {
         // SAFETY: per the contract.
         unsafe { required_size.write_unaligned(needed) };
@@ -1376,7 +1385,7 @@ pub(crate) fn capture_subject_context(
     context: &mut SECURITY_SUBJECT_CONTEXT,
 ) {
     let (audit_id, primary) = match proc_ref {
-        Some(proc) => (proc.pid() as usize, proc.primary_token()),
+        Some(proc) => (crate::rt::usize_from_u64(proc.pid()), proc.primary_token()),
         None => {
             let cur = process::current_ptr();
             if cur.is_null() {
@@ -1384,7 +1393,7 @@ pub(crate) fn capture_subject_context(
             } else {
                 // SAFETY: `cur` is the live running `Process` (`SafeBody`).
                 let proc = unsafe { &*cur };
-                (proc.pid() as usize, proc.primary_token())
+                (crate::rt::usize_from_u64(proc.pid()), proc.primary_token())
             }
         }
     };
@@ -1541,8 +1550,13 @@ pub(crate) fn create_access_state(
     st.RemainingDesiredAccess = desired;
     st.OriginalDesiredAccess = desired;
     ax.PrivilegesUsed = (&raw mut st.Privileges).cast();
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "extracts low 32 bits of 64-bit operation LUID into LUID::LowPart"
+    )]
+    let low_part = id as u32;
     st.OperationID = LUID {
-        LowPart: id as u32,
+        LowPart: low_part,
         HighPart: (id >> 32) as i32,
     };
     if let Some(mapping) = mapping {
@@ -1846,6 +1860,10 @@ pub(crate) unsafe extern "C" fn SeLocateProcessImageName(
         raw[..end].iter().map(|&b| u16::from(b)).collect()
     };
     let byte_len = units.len() * 2;
+    let (Ok(len_u16), Ok(max_len_u16)) = (u16::try_from(byte_len), u16::try_from(byte_len + 2))
+    else {
+        return STATUS_NAME_TOO_LONG;
+    };
     let total = size_of::<UNICODE_STRING>() + byte_len + 2;
     let block = pool::alloc_zeroed(total, TAG_INFORMATION);
     if block.is_null() {
@@ -1861,8 +1879,8 @@ pub(crate) unsafe extern "C" fn SeLocateProcessImageName(
     // SAFETY: `block` is an aligned fresh pool allocation of at least `size_of::<UNICODE_STRING>()` bytes.
     unsafe {
         block.cast::<UNICODE_STRING>().write(UNICODE_STRING {
-            Length: byte_len as u16,
-            MaximumLength: (byte_len + 2) as u16,
+            Length: len_u16,
+            MaximumLength: max_len_u16,
             Buffer: buf,
         });
     }
@@ -1949,7 +1967,8 @@ mod embedded_tests {
             })
             .map(|g| g.sid.clone())
             .ok_or("expected mutable enabled group in System token")?;
-        let exact_one = (8 + 16 + ((target_sid.len() + 3) & !3)) as u32;
+        let exact_one = u32::try_from(8 + 16 + ((target_sid.len() + 3) & !3))
+            .map_err(|_| "sid len overflow")?;
         match dup.adjust_groups(false, &[(target_sid.clone(), 0)], Some(8)) {
             AdjustGroupsOutcome::BufferTooSmall(n) if n == exact_one => {}
             _ => return Err("adjust_groups did not report exact BufferTooSmall size"),

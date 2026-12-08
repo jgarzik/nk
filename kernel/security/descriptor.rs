@@ -194,13 +194,15 @@ pub(crate) unsafe fn query_parts_raw(
         Ok(used) => {
             // SAFETY: caller guarantees `out` is writable for `*length` (`>= used`) bytes.
             unsafe { out.copy_from_nonoverlapping(answer.as_ptr(), used) };
+            let used_u32 = u32::try_from(used).unwrap_or(u32::MAX);
             // SAFETY: caller guarantees `length` is writable.
-            unsafe { length.write_unaligned(used as u32) };
+            unsafe { length.write_unaligned(used_u32) };
             STATUS_SUCCESS
         }
         Err(needed) => {
+            let needed_u32 = u32::try_from(needed).unwrap_or(u32::MAX);
             // SAFETY: caller guarantees `length` is writable.
-            unsafe { length.write_unaligned(needed as u32) };
+            unsafe { length.write_unaligned(needed_u32) };
             STATUS_BUFFER_TOO_SMALL
         }
     }

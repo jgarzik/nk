@@ -138,13 +138,19 @@ pub(crate) unsafe fn invoke_callout(callout_type: u32, params: *mut c_void) -> N
     crate::kcore::seh::drop_on_unwind(sess_slot, |_| {
         // SAFETY: `raw` is a registered `Win32CalloutFn`; any `SessionRef` pin
         // is owned by `drop_on_unwind` across the callout.
-        unsafe {
+        let ret = unsafe {
             crate::kcore::seh::call(
                 raw as usize,
                 [0, callout_type as usize, params as usize, 0],
                 &crate::kcore::seh::Guard::Nothing,
-            ) as NTSTATUS
-        }
+            )
+        };
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "NTSTATUS return value occupies the low 32 bits of the return register"
+        )]
+        let status = ret as NTSTATUS;
+        status
     })
 }
 
@@ -379,8 +385,8 @@ unsafe fn win32_close_common(
     let mut params = Win32CloseParams {
         process,
         object,
-        process_handle_count: process_handle_count as u32,
-        system_handle_count: system_handle_count as u32,
+        process_handle_count: u32::try_from(process_handle_count).unwrap_or(u32::MAX),
+        system_handle_count: u32::try_from(system_handle_count).unwrap_or(u32::MAX),
     };
     // SAFETY: `params` matches Windows' `WIN32_CLOSEMETHOD_PARAMETERS`.
     let _ = unsafe { invoke_callout(callout, (&raw mut params).cast()) };

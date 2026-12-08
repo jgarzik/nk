@@ -946,7 +946,7 @@ pub(crate) unsafe extern "C" fn deleted(body: *mut c_void) {
     super::win32::on_process_exit(proc_ref);
     super::job::on_process_exit(proc_ref);
     let pid = proc_ref.pid();
-    crate::transaction::on_process_exit(pid as usize);
+    crate::transaction::on_process_exit(crate::rt::usize_from_u64(pid));
     crate::executive::wnf::on_process_exit(pid);
     crate::tracing::trace::on_process_exit(pid);
     super::cid::remove(pid);
@@ -1654,7 +1654,7 @@ pub(crate) unsafe extern "C" fn PsGetProcessImageFileName(process: *mut Process)
 #[deprecated(note = "NT export shim; interior code must call `Process::pid()`")]
 pub(crate) unsafe extern "C" fn PsGetProcessId(process: *mut Process) -> *mut c_void {
     // SAFETY: per the contract; `Process` is a `SafeBody`.
-    core::ptr::without_provenance_mut(unsafe { &*process }.pid() as usize)
+    core::ptr::without_provenance_mut(crate::rt::usize_from_u64(unsafe { &*process }.pid()))
 }
 
 /// [`PsGetThreadProcessId`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-psgetthreadprocessid):
@@ -2016,7 +2016,7 @@ pub(crate) unsafe extern "C" fn PsGetProcessPeb(process: *mut Process) -> *mut c
         return core::ptr::null_mut();
     }
     // SAFETY: per the contract; `Process` is a `SafeBody`.
-    core::ptr::without_provenance_mut(unsafe { &*process }.peb() as usize)
+    core::ptr::without_provenance_mut(crate::rt::usize_from_u64(unsafe { &*process }.peb()))
 }
 
 /// `PsGetProcessSectionBaseAddress`: `EPROCESS.SectionBaseAddress`.
@@ -2030,7 +2030,9 @@ pub(crate) unsafe extern "C" fn PsGetProcessSectionBaseAddress(
         return core::ptr::null_mut();
     }
     // SAFETY: per the contract; `Process` is a `SafeBody`.
-    core::ptr::without_provenance_mut(unsafe { &*process }.section_base_address() as usize)
+    core::ptr::without_provenance_mut(crate::rt::usize_from_u64(
+        unsafe { &*process }.section_base_address(),
+    ))
 }
 
 /// `PsGetProcessInheritedFromUniqueProcessId`: parent PID of `process`.
@@ -2044,7 +2046,7 @@ pub(crate) unsafe extern "C" fn PsGetProcessInheritedFromUniqueProcessId(
         return core::ptr::null_mut();
     }
     // SAFETY: per the contract; `Process` is a `SafeBody`.
-    core::ptr::without_provenance_mut(unsafe { &*process }.parent_pid() as usize)
+    core::ptr::without_provenance_mut(crate::rt::usize_from_u64(unsafe { &*process }.parent_pid()))
 }
 
 /// `PsAcquireProcessExitSynchronization`: acquire process rundown protection so
@@ -2477,7 +2479,15 @@ pub(crate) unsafe extern "C" fn PsQueryProcessCommandLine(
     let char_len = units.iter().position(|&c| c == 0).unwrap_or(units.len());
     let byte_len = char_len * 2;
     let hdr = size_of::<nk_ntabi::io::UNICODE_STRING>();
-    let needed = (hdr + byte_len + 2) as u32;
+    let Ok(byte_len_u16) = u16::try_from(byte_len) else {
+        return nk_ntabi::status::STATUS_NAME_TOO_LONG;
+    };
+    let Ok(max_len_u16) = u16::try_from(byte_len + 2) else {
+        return nk_ntabi::status::STATUS_NAME_TOO_LONG;
+    };
+    let Ok(needed) = u32::try_from(hdr + byte_len + 2) else {
+        return nk_ntabi::status::STATUS_NAME_TOO_LONG;
+    };
     if !return_length.is_null() {
         // SAFETY: per the contract.
         unsafe { return_length.write_unaligned(needed) };
@@ -2496,8 +2506,8 @@ pub(crate) unsafe extern "C" fn PsQueryProcessCommandLine(
     // SAFETY: `command_line` has at least `hdr` writable bytes for the header.
     unsafe {
         command_line.write_unaligned(nk_ntabi::io::UNICODE_STRING {
-            Length: byte_len as u16,
-            MaximumLength: (byte_len + 2) as u16,
+            Length: byte_len_u16,
+            MaximumLength: max_len_u16,
             Buffer: buf,
         });
     }
@@ -2644,7 +2654,7 @@ mod embedded_tests {
             return Err("the running thread's client id is not a System thread's");
         }
         // `NtCurrentProcess()` names it, and only as a process.
-        let current = -1i64 as u64;
+        let current = (-1i64).cast_unsigned();
         match handle::reference(current, Some(&object::PROCESS_TYPE)) {
             Ok(body) if body.addr() == proc_raw.addr() => {}
             Ok(_) => return Err("NtCurrentProcess names another object"),
@@ -2765,7 +2775,7 @@ mod embedded_tests {
                 // SAFETY: `looked` is a local pointer slot.
                 let st = unsafe {
                     super::super::cid::PsLookupProcessByProcessId(
-                        core::ptr::without_provenance_mut(p2_pid as usize),
+                        core::ptr::without_provenance_mut(crate::rt::usize_from_u64(p2_pid)),
                         &raw mut looked,
                     )
                 };
@@ -2774,8 +2784,13 @@ mod embedded_tests {
                 }
                 // SAFETY: reference taken by `PsLookupProcessByProcessId`.
                 unsafe { object::dereference(looked.cast()) };
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "OBJECT_ATTRIBUTES is 48 bytes"
+                )]
+                let oa_len = size_of::<OBJECT_ATTRIBUTES>() as u32;
                 let oa = OBJECT_ATTRIBUTES {
-                    Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+                    Length: oa_len,
                     RootDirectory: core::ptr::null_mut(),
                     ObjectName: core::ptr::null_mut(),
                     Attributes: 0,
@@ -2863,7 +2878,7 @@ mod embedded_tests {
         let me = thread::current();
         let (pid, tid) = (current_pid(), current_tid());
         // SAFETY: `process` is the forever-live System `Process` (`SafeBody`).
-        let of_process = unsafe { &*process }.pid() as usize;
+        let of_process = crate::rt::usize_from_u64(unsafe { &*process }.pid());
         // SAFETY: `me` is the live running `Thread`.
         let of_thread = unsafe { PsGetThreadProcessId(me) }.addr();
         if pid as u64 != layout::SYSTEM_PROCESS_ID || of_process != pid || of_thread != pid {
@@ -2888,7 +2903,7 @@ mod embedded_tests {
         unsafe { object::dereference(other.cast()) };
         let said = PEER
             .each_ref()
-            .map(|fact| fact.load(Ordering::Acquire) as usize);
+            .map(|fact| crate::rt::usize_from_u64(fact.load(Ordering::Acquire)));
         if waited != 0 {
             return Err("the other thread could not be waited for");
         }
@@ -3147,7 +3162,8 @@ mod embedded_tests {
         if left != held {
             return Err("references taken on several processors were lost or left behind");
         }
-        Ok(threads as u32 * ROUNDS + 2)
+        let threads_u32 = u32::try_from(threads).expect("thread count fits in u32");
+        Ok(threads_u32 * ROUNDS + 2)
     }
 }
 #[cfg(feature = "selftest")]

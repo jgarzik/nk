@@ -39,7 +39,7 @@ pub(crate) unsafe fn set_file_sizes(file: *mut FILE_OBJECT, sizes: &CC_FILE_SIZE
     let Some(sop) = (unsafe { Sop::from_driver(sop_ptr) }) else {
         return STATUS_SUCCESS;
     };
-    let new_size = sizes.FileSize as u64;
+    let new_size = sizes.FileSize.cast_unsigned();
     // Pin `SharedCacheMap` safely under `MASTER` (waiting out any concurrent
     // `BEING_CREATED` / `BEING_DELETED` lifecycle transition).
     let Some(scm) = super::acquire_map(sop) else {
@@ -57,11 +57,11 @@ pub(crate) unsafe fn set_file_sizes(file: *mut FILE_OBJECT, sizes: &CC_FILE_SIZE
 }
 
 fn resize(scm: &Scm, sizes: &CC_FILE_SIZES) -> NTSTATUS {
-    if let Err(status) = super::map::extend_for(scm, sizes.AllocationSize as u64) {
+    if let Err(status) = super::map::extend_for(scm, sizes.AllocationSize.cast_unsigned()) {
         return status;
     }
-    let new_size = sizes.FileSize as u64;
-    let old_size = scm.file_size.peek_acquire() as u64;
+    let new_size = sizes.FileSize.cast_unsigned();
+    let old_size = scm.file_size.peek_acquire().cast_unsigned();
     if new_size < old_size && scm.flags() & flag::PIN_ACCESS == 0 {
         let trunc_from = page_up(new_size);
         // Wait for any in-flight flush covering the truncated tail before
@@ -233,7 +233,7 @@ pub(crate) unsafe extern "C" fn CcUnmapFileOffsetFromSystemCache(
         return;
     };
     // SAFETY: per caller contract.
-    let off = unsafe { offset.read_unaligned() as u64 };
+    let off = unsafe { offset.read_unaligned() }.cast_unsigned();
     let _ = vacb::unmap_views(scm.as_ref(), (off / VIEW_BYTES) as usize, Busy::Fail);
     drop(scm);
 }
@@ -262,7 +262,7 @@ pub(crate) unsafe extern "C" fn CcPurgeCacheSection(
         None
     } else {
         // SAFETY: `offset` is a non-null readable `LARGE_INTEGER` pointer from `CcPurgeCacheSection`.
-        Some((unsafe { offset.read_unaligned() as u64 }, length))
+        Some((unsafe { offset.read_unaligned() }.cast_unsigned(), length))
     };
     let purged = sop_opt.is_some_and(|s| purge(s, range, flags & 1 != 0));
     trace(format_args!("purge {sop:p} {range:x?}: {purged}"));
@@ -289,7 +289,7 @@ pub(crate) unsafe extern "C" fn CcCoherencyFlushAndPurgeCache(
         None
     } else {
         // SAFETY: `offset` is a non-null readable `LARGE_INTEGER` pointer from `CcCoherencyFlushAndPurgeCache`.
-        Some((unsafe { offset.read_unaligned() as u64 }, length))
+        Some((unsafe { offset.read_unaligned() }.cast_unsigned(), length))
     };
     let result = match sop {
         Some(sop) => {
@@ -324,11 +324,11 @@ unsafe extern "C" fn nk_cc_zero_data(
 ) -> u8 {
     // SAFETY: `context` is the live caller frame from `nk_with_caller_context`.
     let ctx = unsafe { &*context };
-    let wait = fourth_argument(ctx) as u8 != 0;
+    let wait = (fourth_argument(ctx) & 0xff) != 0;
     // SAFETY: `start` is a readable `LARGE_INTEGER` pointer from `CcZeroData`.
-    let s = unsafe { start.read_unaligned() as u64 };
+    let s = unsafe { start.read_unaligned() }.cast_unsigned();
     // SAFETY: `end` is a readable `LARGE_INTEGER` pointer from `CcZeroData`.
-    let e = unsafe { end.read_unaligned() as u64 };
+    let e = unsafe { end.read_unaligned() }.cast_unsigned();
     // SAFETY: `file` is a live `FILE_OBJECT` from `CcZeroData`.
     let r = unsafe { zero_data(file, s, e, wait) };
     // SAFETY: `context` is the live caller frame from `nk_with_caller_context`.
@@ -347,7 +347,10 @@ unsafe fn paging_io_sync(
     len: usize,
     write: bool,
 ) -> NTSTATUS {
-    let mdl = crate::io::mdl::allocate_mdl(buf.addr(), len as u32, false, None);
+    let Ok(len_u32) = u32::try_from(len) else {
+        return STATUS_INVALID_PARAMETER;
+    };
+    let mdl = crate::io::mdl::allocate_mdl(buf.addr(), len_u32, false, None);
     if mdl.is_null() {
         return STATUS_INSUFFICIENT_RESOURCES;
     }
@@ -429,6 +432,7 @@ unsafe fn zero_data_on_disk(
     } else {
         512
     };
+    let sector_len = crate::rt::usize_from_u64(sector);
     let mut buf_box = PoolBox::<[u8; CHUNK]>::try_new_zeroed(u32::from_le_bytes(*b"CcZd"))?;
     let buf = buf_box.as_mut_ptr().cast::<u8>();
     let zero_range = nk_cache::FileRange::new(
@@ -440,15 +444,14 @@ unsafe fn zero_data_on_disk(
 
     let rmw_partial = |p: nk_cache::range::PartialSector| -> Result<(), NTSTATUS> {
         // SAFETY: `buf` has `CHUNK >= sector` bytes.
-        let rd =
-            unsafe { paging_io_sync(file, buf, p.sector_offset.raw(), sector as usize, false) };
+        let rd = unsafe { paging_io_sync(file, buf, p.sector_offset.raw(), sector_len, false) };
         if !nt_success(rd) && rd != STATUS_END_OF_FILE {
             return Err(rd);
         }
         // SAFETY: `p.zero_offset + p.zero_len <= sector <= CHUNK`.
         unsafe { buf.wrapping_add(p.zero_offset).write_bytes(0, p.zero_len) };
         // SAFETY: write modified sector back.
-        let wr = unsafe { paging_io_sync(file, buf, p.sector_offset.raw(), sector as usize, true) };
+        let wr = unsafe { paging_io_sync(file, buf, p.sector_offset.raw(), sector_len, true) };
         if !nt_success(wr) {
             return Err(wr);
         }
@@ -466,13 +469,13 @@ unsafe fn zero_data_on_disk(
                 rmw_partial(p)?;
                 // Re-zero `buf[..sector]` before middle zero chunks.
                 // SAFETY: `sector <= CHUNK`.
-                unsafe { buf.write_bytes(0, sector as usize) };
+                unsafe { buf.write_bytes(0, sector_len) };
             }
             if let Some(mid) = middle {
                 let mut at = mid.start().raw();
                 let mid_end = mid.end().raw();
                 while at < mid_end {
-                    let len = ((mid_end - at) as usize).min(CHUNK);
+                    let len = crate::rt::usize_from_u64(mid_end - at).min(CHUNK);
                     // SAFETY: `buf` is zeroed for `CHUNK >= len` bytes.
                     let wr = unsafe { paging_io_sync(file, buf, at, len, true) };
                     if !nt_success(wr) {
@@ -518,7 +521,8 @@ pub(crate) unsafe fn zero_data(
             };
             let part = u64::from(v.left()).min(end - at);
             let resident =
-                cache::make_resident(v.va(), part as usize, Resident::NoIo).map_err(io_status);
+                cache::make_resident(v.va(), crate::rt::usize_from_u64(part), Resident::NoIo)
+                    .map_err(io_status);
             drop(v);
             if !resident? {
                 return Ok(false);
@@ -539,13 +543,14 @@ pub(crate) unsafe fn zero_data(
         };
         // Pages zeroed whole need no read; without waiting nothing is read.
         let r: Result<bool, NTSTATUS> = seh::drop_on_unwind(v, |v| {
-            let resident = cache::make_resident(v.va(), part as usize, mode).map_err(io_status)?;
+            let part_len = crate::rt::usize_from_u64(part);
+            let resident = cache::make_resident(v.va(), part_len, mode).map_err(io_status)?;
             if !resident {
                 return Ok(false);
             }
             set_dirty_in_mask(scm, at, part)?;
             // SAFETY: the view's resident bytes.
-            unsafe { core::ptr::write_bytes(v.va() as *mut u8, 0, part as usize) };
+            unsafe { core::ptr::write_bytes(v.va() as *mut u8, 0, part_len) };
             Ok(true)
         });
         if !r? {

@@ -159,7 +159,10 @@ unsafe fn read_path(
             unsafe { report(iosb, STATUS_END_OF_FILE, 0) };
             return true;
         };
-        match as_fast_io(|| read(start as u64, length)) {
+        let Ok(start_u64) = u64::try_from(start) else {
+            return false;
+        };
+        match as_fast_io(|| read(start_u64, length)) {
             Ok(true) => {
                 // SAFETY: `iosb` is a caller-supplied writable `IO_STATUS_BLOCK`.
                 unsafe { report(iosb, STATUS_SUCCESS, length as usize) };
@@ -383,6 +386,9 @@ unsafe fn write_path(
         if grows {
             set(file_size_ptr, end);
         }
+        let Ok(start_u64) = u64::try_from(start) else {
+            return false;
+        };
         let r = seh::drop_on_unwind(
             FileSizeGuard {
                 field: file_size_ptr,
@@ -393,15 +399,17 @@ unsafe fn write_path(
             |fs_guard| {
                 let r = as_fast_io(|| {
                     if start > valid {
-                        let (from, to) = (valid, start);
+                        let Ok(from_u64) = u64::try_from(valid) else {
+                            return Ok(false);
+                        };
                         // SAFETY: `file` is a cached `FILE_OBJECT` locked by `held`.
                         let zeroed =
-                            unsafe { cache::size::zero_data(file, from as u64, to as u64, wait) }?;
+                            unsafe { cache::size::zero_data(file, from_u64, start_u64, wait) }?;
                         if !zeroed {
                             return Ok(false);
                         }
                     }
-                    write(start as u64, length)
+                    write(start_u64, length)
                 });
                 if matches!(r, Ok(true)) {
                     fs_guard.restore.set(None);
@@ -496,7 +504,7 @@ unsafe extern "C" fn nk_fsrtl_mdl_write_complete_dev(
     context: *mut crate::arch::seh::Context,
 ) -> u8 {
     // SAFETY: `offset` is a caller-supplied readable `i64` file offset.
-    let byte_offset = unsafe { offset.read_unaligned() } as u64;
+    let byte_offset = unsafe { offset.read_unaligned() }.cast_unsigned();
     // SAFETY: `chain` came from a prepared MDL write of `file` at `byte_offset`.
     let r = unsafe { cache::mdl::mdl_write_complete2(file, byte_offset, chain) };
     // SAFETY: `context` was captured by `nk_with_caller_context` for SEH raising.

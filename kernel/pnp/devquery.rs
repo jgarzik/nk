@@ -438,7 +438,7 @@ pub(crate) unsafe fn ioctl(
             queue.push_back(QueryEvent::StateChange(DEV_QUERY_STATE_ENUM_COMPLETED));
 
             let needed: usize = 16 + 64 + queue.iter().map(event_serialized_len).sum::<usize>();
-            let next_len = (needed as u32).max(0x1000);
+            let next_len = u32::try_from(needed).unwrap_or(u32::MAX).max(0x1000);
             let mut old_wait: Option<DetachedIrp> = None;
             let inserted = {
                 let mut sessions = SESSIONS.lock();
@@ -505,7 +505,7 @@ pub(crate) unsafe fn ioctl(
                         if used + need > max_out {
                             if taken.is_empty() {
                                 // Caller buffer too small even for a single event.
-                                let req_sz = (used + need) as u32;
+                                let req_sz = u32::try_from(used + need).unwrap_or(u32::MAX);
                                 return Some((STATUS_BUFFER_TOO_SMALL, req_sz as usize));
                             }
                             break;
@@ -517,7 +517,7 @@ pub(crate) unsafe fn ioctl(
                     }
                     let rem: usize = s.queue.iter().map(event_serialized_len).sum();
                     let rem_len = if rem > 0 {
-                        ((16 + 64 + rem) as u32).max(0x1000)
+                        u32::try_from(16 + 64 + rem).unwrap_or(u32::MAX).max(0x1000)
                     } else {
                         0
                     };
@@ -577,7 +577,10 @@ pub(crate) unsafe fn ioctl(
             if !s.queue.is_empty() {
                 let needed: usize =
                     16 + 64 + s.queue.iter().map(event_serialized_len).sum::<usize>();
-                let hdr = next_info_bytes(IOCTL_DQ_QUERY_GET_RESULT, (needed as u32).max(0x1000));
+                let hdr = next_info_bytes(
+                    IOCTL_DQ_QUERY_GET_RESULT,
+                    u32::try_from(needed).unwrap_or(u32::MAX).max(0x1000),
+                );
                 drop(sessions);
                 // SAFETY: `sys_buf` is valid for `out_len >= 16` bytes.
                 unsafe {
@@ -662,7 +665,10 @@ pub(crate) fn notify_device_changed(instance: &str) {
             {
                 let needed: usize =
                     16 + 64 + s.queue.iter().map(event_serialized_len).sum::<usize>();
-                ready.push((detached, (needed as u32).max(0x1000)));
+                ready.push((
+                    detached,
+                    u32::try_from(needed).unwrap_or(u32::MAX).max(0x1000),
+                ));
             }
         }
     }
@@ -706,7 +712,10 @@ pub(crate) fn notify_device_removed(instance: &str) {
             {
                 let needed: usize =
                     16 + 64 + s.queue.iter().map(event_serialized_len).sum::<usize>();
-                ready.push((detached, (needed as u32).max(0x1000)));
+                ready.push((
+                    detached,
+                    u32::try_from(needed).unwrap_or(u32::MAX).max(0x1000),
+                ));
             }
         }
     }

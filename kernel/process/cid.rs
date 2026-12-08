@@ -156,8 +156,9 @@ pub(crate) fn verify_tombstone_rehash() -> Result<(), &'static str> {
     tbl.insert(4, 0x1000, true);
     for i in 1..=2000u64 {
         let id = (i + 1) * 4;
-        tbl.insert(id, (id as usize) << 4, false);
-        if tbl.get(id) != Some(((id as usize) << 4, false)) {
+        let val = crate::rt::usize_from_u64(id) << 4;
+        tbl.insert(id, val, false);
+        if tbl.get(id) != Some((val, false)) {
             return Err("cid lookup failed right after insert");
         }
         tbl.remove(id);

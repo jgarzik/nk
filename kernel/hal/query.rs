@@ -145,7 +145,7 @@ pub(crate) unsafe extern "C" fn HalGetMemoryCachingRequirements(
 /// one processor or to all is routed as it stands and any other target
 /// is refused; no range has a caching requirement.
 pub(crate) fn test() -> Result<(), &'static str> {
-    let processors = smp::online_count() as u32;
+    let processors = u32::try_from(smp::online_count()).map_err(|_| "processor count overflow")?;
     let mut seen = [0u32; platform::MAX_CPUS];
     let get_proc_id = |number: u32, id: &mut u32| {
         // SAFETY: `id` is a valid mutable local `u32`.
@@ -208,7 +208,7 @@ pub(crate) fn test() -> Result<(), &'static str> {
         }
     }
     request.Kind = nk_ntabi::interrupt::HAL_MESSAGE_KIND_REQUEST;
-    request.Target.Mask = smp::online() as usize;
+    request.Target.Mask = crate::rt::usize_from_u64(smp::online());
     if route(&request, &mut routing) != STATUS_SUCCESS
         || (routing[2], routing[20]) != (HAL_ROUTING_REQUEST, 1)
     {

@@ -43,6 +43,12 @@ static IMPERSONATION: SpinLock<()> = SpinLock::new(Rank::Impersonation, ());
 /// level, and "effective only".
 const LEVEL: usize = 0x3;
 const EFFECTIVE_ONLY: usize = 0x4;
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "SECURITY_QUALITY_OF_SERVICE is a fixed-size ABI struct well under u32::MAX"
+)]
+const SECURITY_QOS_SIZE: u32 = size_of::<SECURITY_QUALITY_OF_SERVICE>() as u32;
 const NOT_TOKEN: usize = 0x7;
 
 /// Active client impersonation worn by a thread, owning a counted
@@ -91,9 +97,14 @@ fn current(thread: &Thread) -> Option<RawImpersonation> {
     }
     // SAFETY: `thread` is live and `IMPERSONATION` serializes `ClientSecurity`.
     let word = unsafe { client_security(thread).read() };
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "word & LEVEL is masked to 0..=3, fitting in u32"
+    )]
+    let level = (word & LEVEL) as u32;
     Some(RawImpersonation {
         token: (word & !NOT_TOKEN) as *mut token::TokenBody,
-        level: (word & LEVEL) as u32,
+        level,
         effective_only: word & EFFECTIVE_ONLY != 0,
         copy_on_open: bits & COPY_TOKEN_ON_OPEN != 0,
     })
@@ -355,7 +366,7 @@ pub(crate) unsafe extern "C" fn SeCreateClientSecurity(
             .wrapping_byte_add(core::mem::offset_of!(SECURITY_CLIENT_CONTEXT, SecurityQos))
             .cast::<SECURITY_QUALITY_OF_SERVICE>()
             .write_unaligned(SECURITY_QUALITY_OF_SERVICE {
-                Length: size_of::<SECURITY_QUALITY_OF_SERVICE>() as u32,
+                Length: SECURITY_QOS_SIZE,
                 ..asked
             });
     }
@@ -462,7 +473,7 @@ pub(crate) unsafe extern "C" fn SeCreateClientSecurityFromSubjectContext(
             .wrapping_byte_add(core::mem::offset_of!(SECURITY_CLIENT_CONTEXT, SecurityQos))
             .cast::<SECURITY_QUALITY_OF_SERVICE>()
             .write_unaligned(SECURITY_QUALITY_OF_SERVICE {
-                Length: size_of::<SECURITY_QUALITY_OF_SERVICE>() as u32,
+                Length: SECURITY_QOS_SIZE,
                 ..asked
             });
     }

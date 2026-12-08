@@ -36,6 +36,10 @@ pub(crate) unsafe extern "C" fn FsRtlDissectName(
         return;
     };
     let part = |range: core::ops::Range<usize>| {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "range is a subslice of path, whose byte length already fits in u16"
+        )]
         let bytes = (range.len() * 2) as u16;
         UNICODE_STRING {
             Length: bytes,

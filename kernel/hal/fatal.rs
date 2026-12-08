@@ -87,10 +87,21 @@ pub(crate) fn stop_test() -> ! {
     record[count_off..count_off + 2].copy_from_slice(&2u16.to_le_bytes());
     let off_field = core::mem::offset_of!(WHEA_ERROR_RECORD_SECTION_DESCRIPTOR, SectionOffset);
     let type_field = core::mem::offset_of!(WHEA_ERROR_RECORD_SECTION_DESCRIPTOR, SectionType);
+    const { assert!(CHECK <= u32::MAX as usize) };
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "CHECK is a small compile-time test record offset (asserted <= u32::MAX)"
+    )]
+    const D0_OFF: u32 = (CHECK - 8) as u32;
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "CHECK is a small compile-time test record offset (asserted <= u32::MAX)"
+    )]
+    const D1_OFF: u32 = CHECK as u32;
     let d0 = HEADER + off_field;
-    record[d0..d0 + 4].copy_from_slice(&((CHECK - 8) as u32).to_le_bytes());
+    record[d0..d0 + 4].copy_from_slice(&D0_OFF.to_le_bytes());
     let d1_off = HEADER + DESCRIPTOR + off_field;
-    record[d1_off..d1_off + 4].copy_from_slice(&(CHECK as u32).to_le_bytes());
+    record[d1_off..d1_off + 4].copy_from_slice(&D1_OFF.to_le_bytes());
     let d1_type = HEADER + DESCRIPTOR + type_field;
     record[d1_type..d1_type + 4].copy_from_slice(&XPF_MCA_SECTION_GUID.Data1.to_le_bytes());
     record[d1_type + 4..d1_type + 6].copy_from_slice(&XPF_MCA_SECTION_GUID.Data2.to_le_bytes());

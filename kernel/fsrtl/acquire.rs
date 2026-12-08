@@ -113,6 +113,25 @@ unsafe fn target_device(file: *mut FILE_OBJECT) -> *mut DEVICE_OBJECT {
     unsafe { crate::io::file::related_device(file) }
 }
 
+/// Byte size of `FS_FILTER_CALLBACK_DATA` for its `SizeOfFsFilterCallbackData` header field.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "FS_FILTER_CALLBACK_DATA is a fixed-size ABI struct well under u32::MAX"
+)]
+const FS_FILTER_CALLBACK_DATA_SIZE: u32 = size_of::<FS_FILTER_CALLBACK_DATA>() as u32;
+
+/// Extract a 32-bit `NTSTATUS` from the low 32 bits of an `seh::call` return register.
+#[inline]
+const fn status_from_reg(raw: usize) -> NTSTATUS {
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "Windows ABI returns 32-bit NTSTATUS in the low 32 bits of the return register"
+    )]
+    {
+        raw as NTSTATUS
+    }
+}
+
 /// Run `op` on `file`. Returns the status.
 ///
 /// # Safety
@@ -148,7 +167,7 @@ unsafe fn run(file: *mut FILE_OBJECT, op: &Operation, parameters: [u64; 5]) -> N
         .cast::<FAST_IO_DISPATCH>()
         .cast::<u8>();
     let mut data = FS_FILTER_CALLBACK_DATA {
-        SizeOfFsFilterCallbackData: size_of::<FS_FILTER_CALLBACK_DATA>() as u32,
+        SizeOfFsFilterCallbackData: FS_FILTER_CALLBACK_DATA_SIZE,
         Operation: op.code,
         Reserved: 0,
         DeviceObject: base.cast(),
@@ -164,13 +183,13 @@ unsafe fn run(file: *mut FILE_OBJECT, op: &Operation, parameters: [u64; 5]) -> N
     let mut done = false;
     if let Some(pre) = pre {
         // SAFETY: `pre` is a registered driver pre-operation filter callback invoked via SEH.
-        status = unsafe {
+        status = status_from_reg(unsafe {
             seh::call(
                 pre,
                 [(&raw mut data).addr(), (&raw mut context).addr(), 0, 0],
                 &guard,
             )
-        } as i32;
+        });
         if status == STATUS_FSFILTER_OP_COMPLETED_SUCCESSFULLY {
             status = STATUS_SUCCESS;
             done = true;
@@ -191,7 +210,7 @@ unsafe fn run(file: *mut FILE_OBJECT, op: &Operation, parameters: [u64; 5]) -> N
             // SAFETY: `fast` is a registered driver fast-I/O callback invoked via SEH.
             let returned = unsafe { seh::call(fast, [file.addr(), base.addr(), 0, 0], &guard) };
             if op.fast_io_status {
-                status = returned as i32;
+                status = status_from_reg(returned);
             } else {
                 status = STATUS_SUCCESS;
             }
@@ -227,7 +246,7 @@ unsafe fn run(file: *mut FILE_OBJECT, op: &Operation, parameters: [u64; 5]) -> N
                 post,
                 [
                     (&raw mut data).addr(),
-                    status as u32 as usize,
+                    status.cast_unsigned() as usize,
                     context.addr(),
                     0,
                 ],
@@ -491,7 +510,7 @@ impl ModWriteAcquired {
         let mut end_off = ending_offset;
         let mut resource: *mut nk_ntabi::ex::ERESOURCE = core::ptr::null_mut();
         let mut data = FS_FILTER_CALLBACK_DATA {
-            SizeOfFsFilterCallbackData: size_of::<FS_FILTER_CALLBACK_DATA>() as u32,
+            SizeOfFsFilterCallbackData: FS_FILTER_CALLBACK_DATA_SIZE,
             Operation: FS_FILTER_ACQUIRE_FOR_MODIFIED_PAGE_WRITER,
             Reserved: 0,
             DeviceObject: base.cast(),
@@ -513,13 +532,13 @@ impl ModWriteAcquired {
         let mut done = false;
         if let Some(pre_fn) = pre {
             // SAFETY: `pre_fn` is a registered driver pre-operation filter callback invoked via SEH.
-            status = unsafe {
+            status = status_from_reg(unsafe {
                 seh::call(
                     pre_fn,
                     [(&raw mut data).addr(), (&raw mut context).addr(), 0, 0],
                     &guard,
                 )
-            } as i32;
+            });
             if status == STATUS_FSFILTER_OP_COMPLETED_SUCCESSFULLY {
                 status = STATUS_SUCCESS;
                 done = true;
@@ -538,7 +557,7 @@ impl ModWriteAcquired {
             let fast = unsafe { routine(fast_io, fast_io_offset(FAST_IO_ACQUIRE_FOR_MOD_WRITE)) };
             if let Some(fast) = fast {
                 // SAFETY: `fast` is a registered driver fast-I/O callback invoked via SEH.
-                status = unsafe {
+                status = status_from_reg(unsafe {
                     seh::call(
                         fast,
                         [
@@ -549,7 +568,7 @@ impl ModWriteAcquired {
                         ],
                         &guard,
                     )
-                } as i32;
+                });
             }
             if status == STATUS_INVALID_DEVICE_REQUEST {
                 // SAFETY: `file_ptr` is a live `FILE_OBJECT`.
@@ -598,7 +617,7 @@ impl ModWriteAcquired {
                     post_fn,
                     [
                         (&raw mut data).addr(),
-                        status as u32 as usize,
+                        status.cast_unsigned() as usize,
                         context.addr(),
                         0,
                     ],
@@ -641,7 +660,7 @@ impl Drop for ModWriteAcquired {
             .cast::<FAST_IO_DISPATCH>()
             .cast::<u8>();
         let mut data = FS_FILTER_CALLBACK_DATA {
-            SizeOfFsFilterCallbackData: size_of::<FS_FILTER_CALLBACK_DATA>() as u32,
+            SizeOfFsFilterCallbackData: FS_FILTER_CALLBACK_DATA_SIZE,
             Operation: FS_FILTER_RELEASE_FOR_MODIFIED_PAGE_WRITER,
             Reserved: 0,
             DeviceObject: base.cast(),
@@ -661,13 +680,13 @@ impl Drop for ModWriteAcquired {
         };
         if let Some(pre_fn) = pre {
             // SAFETY: `pre_fn` is a registered driver pre-operation filter callback invoked via SEH.
-            status = unsafe {
+            status = status_from_reg(unsafe {
                 seh::call(
                     pre_fn,
                     [(&raw mut data).addr(), (&raw mut context).addr(), 0, 0],
                     &guard,
                 )
-            } as i32;
+            });
             if status == STATUS_FSFILTER_OP_COMPLETED_SUCCESSFULLY {
                 status = STATUS_SUCCESS;
                 done = true;
@@ -686,9 +705,9 @@ impl Drop for ModWriteAcquired {
             let fast = unsafe { routine(fast_io, fast_io_offset(FAST_IO_RELEASE_FOR_MOD_WRITE)) };
             if let Some(fast) = fast {
                 // SAFETY: `fast` is a registered driver fast-I/O callback invoked via SEH.
-                status = unsafe {
+                status = status_from_reg(unsafe {
                     seh::call(fast, [file.addr(), resource.addr(), base.addr(), 0], &guard)
-                } as i32;
+                });
             }
             if status == STATUS_INVALID_DEVICE_REQUEST {
                 if !resource.is_null() {
@@ -710,7 +729,7 @@ impl Drop for ModWriteAcquired {
                     post_fn,
                     [
                         (&raw mut data).addr(),
-                        status as u32 as usize,
+                        status.cast_unsigned() as usize,
                         context.addr(),
                         0,
                     ],

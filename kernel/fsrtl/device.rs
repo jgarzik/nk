@@ -44,6 +44,11 @@ pub(crate) unsafe fn io_control(
         done: KEVENT,
         status_block: IO_STATUS_BLOCK,
     }
+    let (Ok(input_len), Ok(output_len)) =
+        (u32::try_from(input.len()), u32::try_from(output_length))
+    else {
+        return (STATUS_INVALID_PARAMETER, Vec::new());
+    };
     let header = size_of::<Waiting>();
     let block = pool::alloc(header + input.len() + output_length, TAG);
     if block.is_null() {
@@ -79,9 +84,9 @@ pub(crate) unsafe fn io_control(
             code,
             &dev,
             input_at.cast(),
-            input.len() as u32,
+            input_len,
             output_at.cast(),
-            output_length as u32,
+            output_len,
             false,
             done,
             status_block,
@@ -106,7 +111,7 @@ pub(crate) unsafe fn io_control(
             debug::verify(format_args!(
                 "a driver returned {:#010x} for control code {code:#x} without completing \
                  the request",
-                returned as u32
+                returned.cast_unsigned()
             ));
             return (returned, Vec::new());
         }

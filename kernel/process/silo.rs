@@ -609,7 +609,13 @@ pub(crate) fn init() {
 unsafe fn call_monitor(routine: usize) -> NTSTATUS {
     // SAFETY: per the contract; the host silo is the null argument, and
     // `MONITORS` is covered by the enclosing `seh::drop_on_unwind`.
-    unsafe { seh::call(routine, [0, 0, 0, 0], &Guard::Nothing) as NTSTATUS }
+    let raw = unsafe { seh::call(routine, [0, 0, 0, 0], &Guard::Nothing) };
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "NTSTATUS return value occupies the low 32 bits of the return register"
+    )]
+    let status = raw as NTSTATUS;
+    status
 }
 
 /// [`PsRegisterSiloMonitor`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-psregistersilomonitor):
@@ -1230,7 +1236,7 @@ mod embedded_tests {
         if status != STATUS_SUCCESS {
             return Err("a monitor could not be registered");
         }
-        CREATE_STATUS.store(STATUS_UNSUCCESSFUL as u32, Ordering::Release);
+        CREATE_STATUS.store(STATUS_UNSUCCESSFUL.cast_unsigned(), Ordering::Release);
         // SAFETY: `monitor` was just registered and this test runs at PASSIVE_LEVEL.
         let failed_st = unsafe { PsStartSiloMonitor(monitor) };
         let after_start = since();
@@ -1300,6 +1306,10 @@ mod embedded_tests {
         STARTER.store(core::ptr::null_mut(), Ordering::Release);
         CREATE_STATUS.store(0, Ordering::Release);
         let processors = crate::kcore::smp::online_count();
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "online CPU count is at most 64"
+        )]
         let threads = processors.max(2) as u32;
         for n in 0..threads as usize {
             thread::create(body, 0, thread::NORMAL_PRIORITY, 1 << (n % processors))?;

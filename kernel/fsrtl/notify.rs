@@ -281,7 +281,7 @@ unsafe fn irp_output_view<'a>(
         0
     } else {
         // SAFETY: `loc` is the non-null current `IO_STACK_LOCATION` of `irp_ptr`.
-        unsafe { (*loc).Parameters[0] as usize }
+        crate::rt::usize_from_u64(unsafe { (*loc).Parameters[0] })
     };
     if len == 0 {
         return None;
@@ -632,7 +632,7 @@ unsafe fn notify_filter_change_directory(
                     0
                 } else {
                     // SAFETY: `loc` is the non-null current `IO_STACK_LOCATION` of `notify_irp`.
-                    unsafe { (*loc).Parameters[0] as usize }
+                    crate::rt::usize_from_u64(unsafe { (*loc).Parameters[0] })
                 };
                 if irp_len == 0 {
                     0
@@ -983,7 +983,7 @@ unsafe fn notify_filter_report_change(
                             ],
                             &Guard::Nothing,
                         )
-                    } as u8)
+                    } & 0xFF)
                         != 0;
                 }
                 if allow && !filter_cb.is_null() && !filter_context.is_null() {
@@ -994,7 +994,7 @@ unsafe fn notify_filter_report_change(
                             [fs_context.addr(), filter_context.addr(), 0, 0],
                             &Guard::Nothing,
                         )
-                    } as u8)
+                    } & 0xFF)
                         != 0;
                 }
                 if allow {

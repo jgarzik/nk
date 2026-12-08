@@ -150,9 +150,10 @@ pub(crate) fn translate(raw: Raw, affinity: u64) -> Result<Translated, NTSTATUS>
     match raw {
         Raw::Line(line) => {
             let existing = state.entries.iter_mut().enumerate().find_map(|(v, e)| {
-                e.as_mut()
-                    .filter(|e| e.info.line.is_some_and(|l| l.gsi == line.gsi))
-                    .map(|e| (v as u32, e))
+                let entry = e
+                    .as_mut()
+                    .filter(|e| e.info.line.is_some_and(|l| l.gsi == line.gsi))?;
+                Some((u32::try_from(v).ok()?, entry))
             });
             if let Some((vector, entry)) = existing {
                 if entry.info.line != Some(line) {
@@ -361,9 +362,10 @@ pub(crate) fn assign_line(
     };
     let mut state = STATE.lock();
     let existing = state.entries.iter().enumerate().find_map(|(v, e)| {
-        e.as_ref()
-            .filter(|e| e.info.line.is_some_and(|l| l.gsi == line.gsi))
-            .map(|e| (v as u32, *e))
+        let entry = e
+            .as_ref()
+            .filter(|e| e.info.line.is_some_and(|l| l.gsi == line.gsi))?;
+        Some((u32::try_from(v).ok()?, *entry))
     });
     let mut slot = None;
     if let Some((at, entry)) = existing {
@@ -659,7 +661,7 @@ pub(crate) fn arbiter_test() -> Result<bool, &'static str> {
         Polarity: polarity,
         Mode: line.trigger.mode(),
         TargetProcessors: nk_ntabi::interrupt::GROUP_AFFINITY {
-            Mask: first.affinity as usize,
+            Mask: crate::rt::usize_from_u64(first.affinity),
             Group: 0,
             Reserved: [0; 3],
         },

@@ -349,8 +349,13 @@ pub(crate) unsafe extern "C" fn PsCaptureUserProcessParameters(
     unsafe { pp_raw.write(orig) };
     // SAFETY: `pp_raw` was just initialized above and is exclusively owned here.
     let pp = unsafe { &mut *pp_raw };
-    pp.MaximumLength = total as u32;
-    pp.Length = total as u32;
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "total <= 512 KiB verified above"
+    )]
+    let total_u32 = total as u32;
+    pp.MaximumLength = total_u32;
+    pp.Length = total_u32;
     pp.Flags = orig.Flags | RTL_USER_PROC_PARAMS_NORMALIZED;
 
     let mut cursor = header_size;
@@ -368,8 +373,8 @@ pub(crate) unsafe extern "C" fn PsCaptureUserProcessParameters(
         cursor += (s.len() * 2).next_multiple_of(8);
         let char_len = s.iter().position(|&c| c == 0).unwrap_or(s.len());
         UNICODE_STRING {
-            Length: (char_len * 2) as u16,
-            MaximumLength: (s.len() * 2) as u16,
+            Length: u16::try_from(char_len * 2).unwrap_or(0xFFFE),
+            MaximumLength: u16::try_from(s.len() * 2).unwrap_or(0xFFFE),
             Buffer: dst,
         }
     };

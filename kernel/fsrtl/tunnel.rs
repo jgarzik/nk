@@ -63,7 +63,7 @@ unsafe fn locked<R>(cache: *mut TUNNEL, f: impl FnOnce(&mut Tunnel) -> R) -> Opt
     // SAFETY: `record` is a non-null `Tunnel` owned by `cache` and protected by `cache.Mutex`.
     let tunnel = unsafe { &mut *record };
     let r = f(tunnel);
-    let len = tunnel.len() as u16;
+    let len = u16::try_from(tunnel.len()).unwrap_or(u16::MAX);
     let num_entries = base
         .wrapping_add(core::mem::offset_of!(TUNNEL, NumEntries))
         .cast::<u16>();
@@ -150,7 +150,7 @@ pub(crate) unsafe extern "C" fn FsRtlDeleteTunnelCache(cache: *mut TUNNEL) {
 }
 
 fn copy_units_to_unicode(dst: &mut UNICODE_STRING, units: &[u16]) {
-    let byte_len = (units.len() * 2) as u16;
+    let byte_len = u16::try_from(units.len().saturating_mul(2)).unwrap_or(u16::MAX);
     let (copy_bytes, terminate) = nk_rtl::counted::copy(byte_len, dst.MaximumLength);
     dst.Length = copy_bytes;
     if !dst.Buffer.is_null() {
@@ -257,6 +257,9 @@ unsafe fn find_in_tunnel_cache(
     if usize::from(long_val.MaximumLength) >= bytes {
         copy_units_to_unicode(&mut long_val, &found.long);
     } else {
+        let Ok(bytes_u16) = u16::try_from(bytes) else {
+            return false;
+        };
         let buffer = pool::alloc(bytes, TAG_NAME).cast::<u16>();
         if buffer.is_null() {
             return false;
@@ -264,8 +267,8 @@ unsafe fn find_in_tunnel_cache(
         // SAFETY: `buffer` is a fresh allocation of `bytes` bytes for `found.long`.
         unsafe { core::ptr::copy_nonoverlapping(found.long.as_ptr(), buffer, found.long.len()) };
         long_val = UNICODE_STRING {
-            Length: bytes as u16,
-            MaximumLength: bytes as u16,
+            Length: bytes_u16,
+            MaximumLength: bytes_u16,
             Buffer: buffer,
         };
     }
@@ -281,7 +284,7 @@ unsafe fn find_in_tunnel_cache(
     // SAFETY: `long` is writable per caller contract.
     unsafe { long.write_unaligned(long_val) };
     // SAFETY: `data_length` is writable per caller contract.
-    unsafe { data_length.write_unaligned(found.data.len() as u32) };
+    unsafe { data_length.write_unaligned(u32::try_from(found.data.len()).unwrap_or(u32::MAX)) };
     true
 }
 

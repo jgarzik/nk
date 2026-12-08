@@ -215,8 +215,9 @@ pub(crate) unsafe extern "C" fn NtGetEnvironmentVariableEx(
         // SAFETY: `to_copy <= room` and `value` is writable for `room` bytes per `NtGetEnvironmentVariableEx`'s contract.
         unsafe { core::ptr::copy_nonoverlapping(kbuf.as_ptr(), value.cast(), to_copy) };
     }
+    let size_u32 = u32::try_from(size).unwrap_or(u32::MAX);
     // SAFETY: `value_length` is writable per `NtGetEnvironmentVariableEx`'s contract.
-    unsafe { value_length.write_unaligned(size as u32) };
+    unsafe { value_length.write_unaligned(size_u32) };
     if !attributes.is_null() {
         // SAFETY: `attributes` is non-null and writable per `NtGetEnvironmentVariableEx`'s contract.
         unsafe { attributes.write_unaligned(found.unwrap_or(0xDEAD_BEEF)) };
@@ -276,7 +277,7 @@ pub(crate) fn query_system_environment_value_ex(
         return Err(nk_ntabi::nt_err!(STATUS_NOT_IMPLEMENTED));
     }
     let nt = rules::nt_status(efi_status);
-    value_length.write(size as u32)?;
+    value_length.write(u32::try_from(size).unwrap_or(u32::MAX))?;
     if let Some(a) = found_attrs {
         attributes.write_opt(a)?;
     }
@@ -525,7 +526,7 @@ mod embedded_tests {
                     name.as_ptr(),
                     &raw const GUID,
                     value.as_ptr().cast(),
-                    value.len() as u32,
+                    u32::try_from(value.len()).unwrap_or(u32::MAX),
                     attributes,
                 )
             }
@@ -536,7 +537,7 @@ mod embedded_tests {
             let mut buffer: Vec<u32> = Vec::new();
             buffer.try_reserve_exact(words).ok()?;
             buffer.resize(words, 0xEEEE_EEEE);
-            let mut length = (words * 4) as u32;
+            let mut length = u32::try_from(words.checked_mul(4)?).ok()?;
             // SAFETY: a buffer of that many bytes, and a local.
             let status = unsafe {
                 HalEnumerateEnvironmentVariablesEx(

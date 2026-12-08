@@ -129,7 +129,12 @@ unsafe extern "C" fn correct_device_driver(
 /// # Safety
 /// `id` is the id of a source entered and not yet left.
 unsafe fn leave(id: *mut c_void) {
-    SOURCES.lock().table.leave(id.addr() as u32);
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "Guard::Undo context encodes a u32 error source id"
+    )]
+    let source_id = id.addr() as u32;
+    SOURCES.lock().table.leave(source_id);
 }
 
 /// Set the state of source `id` at `block`: NK's, and the copy in the
@@ -229,7 +234,12 @@ fn add(
         // SAFETY: the source's `Initialize`, a driver's, called as
         // Windows calls it: at the IRQL of the caller, which registers
         // at PASSIVE_LEVEL, with no lock held.
-        let status = unsafe { seh::call(initialize, arguments, &guard) } as NTSTATUS;
+        let raw_status = unsafe { seh::call(initialize, arguments, &guard) };
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "NTSTATUS is returned in the low 32 bits of the ABI return register"
+        )]
+        let status = raw_status as NTSTATUS;
         SOURCES.lock().table.leave(id);
         status
     } else {
@@ -641,7 +651,13 @@ unsafe fn report_device_driver(report: &DriverReport) -> NTSTATUS {
     if !report.device_name.is_null() {
         // SAFETY: per the contract, up to the terminator.
         for c in unsafe { crate::rtl::print::characters(report.device_name) }.take(name.len()) {
-            name[name_length] = c as u8;
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "characters() widens bytes from `*const u8` into `u16`, so each value is <= 0xFF"
+            )]
+            {
+                name[name_length] = c as u8;
+            }
             name_length += 1;
         }
     }
@@ -826,7 +842,15 @@ pub(crate) unsafe extern "C" fn WheaReportHwError(packet: *const WHEA_ERROR_PACK
     let source = SOURCES.lock().table.started(id);
     match nk_hwerror::packet(head.ErrorSeverity, head.Flags, source.is_some()) {
         Packet::Status(status) => status,
-        Packet::NoSourceStop => bugcheck::stop(0x122, [9, kind as i32 as usize, id as usize, 0]),
+        Packet::NoSourceStop => bugcheck::stop(
+            0x122,
+            [
+                9,
+                crate::rt::usize_from_u64(i64::from(kind.cast_signed()).cast_unsigned()),
+                id as usize,
+                0,
+            ],
+        ),
         Packet::Record { severity } => {
             let src_kind = source.map_or(kind, |s| s.kind);
             if severity == WHEA_ERR_SEV_FATAL {

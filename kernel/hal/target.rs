@@ -77,9 +77,9 @@ pub(crate) unsafe extern "C" fn HalGetInterruptTargetInformation(
             .iter()
             .position(|cpu| cpu.hw_id == u64::from(target))
             .filter(|&index| smp::is_online(index));
-        match index {
+        match index.and_then(|i| u32::try_from(i).ok()) {
             // NK's processors are all in group 0.
-            Some(index) => answer.ProcessorNumber = (index as u32) << 16,
+            Some(index) => answer.ProcessorNumber = index << 16,
             None => status = STATUS_NOT_FOUND,
         }
     }
@@ -132,11 +132,12 @@ pub(crate) fn test() -> Result<(), &'static str> {
         } else {
             STATUS_NOT_FOUND
         };
+        let index_u32 = u32::try_from(index).map_err(|_| "processor index overflow")?;
         if status != expected
             || information.TargetType != ONE_PROCESSOR
             || information.Format != PHYSICAL
             || information.Target != [0; 2]
-            || (status == STATUS_SUCCESS && information.ProcessorNumber != (index as u32) << 16)
+            || (status == STATUS_SUCCESS && information.ProcessorNumber != index_u32 << 16)
         {
             return Err("a processor was not found by its controller's identifier");
         }

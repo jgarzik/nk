@@ -210,7 +210,12 @@ pub(crate) unsafe extern "C" fn SeSetAuditParameter(
             }
             // SAFETY: caller passed a `PUNICODE_STRING`.
             let us = unsafe { data.cast::<UNICODE_STRING>().read_unaligned() };
-            let total = core::mem::size_of::<UNICODE_STRING>() as u32 + u32::from(us.Length);
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "UNICODE_STRING is a fixed-size ABI struct well under u32::MAX"
+            )]
+            const UNICODE_STRING_SIZE: u32 = core::mem::size_of::<UNICODE_STRING>() as u32;
+            let total = UNICODE_STRING_SIZE + u32::from(us.Length);
             (total, 0, 0, data)
         }
         SE_ADT_PARM_TYPE_ULONG
@@ -225,14 +230,21 @@ pub(crate) unsafe extern "C" fn SeSetAuditParameter(
             let val = unsafe { data.cast::<u32>().read_unaligned() };
             (4, val as usize, 0, core::ptr::null_mut())
         }
-        SE_ADT_PARM_TYPE_PTR => (core::mem::size_of::<usize>() as u32, data.addr(), 0, data),
+        SE_ADT_PARM_TYPE_PTR => {
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "pointer byte width is 8 on 64-bit targets"
+            )]
+            const PTR_SIZE: u32 = core::mem::size_of::<usize>() as u32;
+            (PTR_SIZE, data.addr(), 0, data)
+        }
         SE_ADT_PARM_TYPE_LOGON_ID | SE_ADT_PARM_TYPE_LUID => {
             if data.is_null() {
                 return STATUS_INVALID_PARAMETER;
             }
             // SAFETY: caller passed a `PLUID` (8 bytes).
             let val = unsafe { data.cast::<u64>().read_unaligned() };
-            (8, val as usize, 0, core::ptr::null_mut())
+            (8, crate::rt::usize_from_u64(val), 0, core::ptr::null_mut())
         }
         SE_ADT_PARM_TYPE_TIME | SE_ADT_PARM_TYPE_HEX_INT64 => {
             if data.is_null() {
@@ -240,14 +252,16 @@ pub(crate) unsafe extern "C" fn SeSetAuditParameter(
             }
             // SAFETY: caller passed an 8-byte integer pointer.
             let val = unsafe { data.cast::<u64>().read_unaligned() };
-            (8, val as usize, 0, core::ptr::null_mut())
+            (8, crate::rt::usize_from_u64(val), 0, core::ptr::null_mut())
         }
         SE_ADT_PARM_TYPE_SID => {
             if data.is_null() {
                 return STATUS_INVALID_PARAMETER;
             }
             // SAFETY: caller passed a `PSID`.
-            let sid_len = unsafe { super::sid_length(data.cast()) } as u32;
+            let Ok(sid_len) = u32::try_from(unsafe { super::sid_length(data.cast()) }) else {
+                return STATUS_INVALID_PARAMETER;
+            };
             if sid_len == 0 {
                 return STATUS_INVALID_PARAMETER;
             }

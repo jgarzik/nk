@@ -52,7 +52,13 @@ impl<const N: usize> Table<N> {
     /// The version drivers read.
     #[cfg(feature = "selftest")]
     pub(crate) fn version(&self) -> u32 {
-        self.version.load(Ordering::Relaxed) as u32
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "HAL dispatch table Version field occupies the low 32 bits of the 64-bit header"
+        )]
+        {
+            self.version.load(Ordering::Relaxed) as u32
+        }
     }
 }
 

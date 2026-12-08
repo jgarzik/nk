@@ -51,7 +51,7 @@ impl ConfigState {
                 return None;
             }
             let offset = entry.function_offset(function.bus, function.device, function.function)?;
-            self.ecam[index]?.subrange(offset as usize, pci::ECAM_SPACE as usize)
+            self.ecam[index]?.subrange(crate::rt::usize_from_u64(offset), pci::ECAM_SPACE as usize)
         })
     }
 
@@ -126,7 +126,9 @@ impl ConfigState {
     }
 
     fn copy_out_slice(&mut self, function: Function, offset: u32, to: &mut [u8]) {
-        let len = to.len() as u32;
+        let Ok(len) = u32::try_from(to.len()) else {
+            return;
+        };
         for piece in pci::pieces(offset, len) {
             let value = self.get(function, piece).unwrap_or(u32::MAX).to_le_bytes();
             let start = (piece.offset - offset) as usize;
@@ -136,7 +138,9 @@ impl ConfigState {
     }
 
     fn copy_in_slice(&mut self, function: Function, offset: u32, from: &[u8]) {
-        let len = from.len() as u32;
+        let Ok(len) = u32::try_from(from.len()) else {
+            return;
+        };
         for piece in pci::pieces(offset, len) {
             let mut value = [0u8; 4];
             let start = (piece.offset - offset) as usize;
@@ -172,6 +176,10 @@ fn read_mmio(mmio: Mmio<'_>, piece: Piece) -> u32 {
 
 fn write_mmio(mmio: Mmio<'_>, piece: Piece, value: u32) {
     let off = piece.offset as usize;
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "narrowing PCI MMIO write intentionally writes low 8 or 16 bits of value"
+    )]
     match piece.width {
         1 => mmio.write8(off, value as u8),
         2 => mmio.write16(off, value as u16),
@@ -422,7 +430,7 @@ pub(super) fn aml_port_access(
     }
     let function = Function {
         segment: 0,
-        bus: (address >> 16) as u8,
+        bus: ((address >> 16) & 0xFF) as u8,
         device: (address >> 11 & 0x1F) as u8,
         function: (address >> 8 & 7) as u8,
     };
@@ -456,7 +464,11 @@ pub(crate) fn read(function: Function, offset: u32, buffer: &mut [u8]) -> usize 
     if space == 0 {
         return 0;
     }
-    let len = pci::within(offset, buffer.len() as u32, space) as usize;
+    let len = pci::within(
+        offset,
+        u32::try_from(buffer.len()).unwrap_or(u32::MAX),
+        space,
+    ) as usize;
     state.copy_out_slice(function, offset, &mut buffer[..len]);
     len
 }
@@ -470,7 +482,7 @@ pub(crate) fn write(function: Function, offset: u32, data: &[u8]) -> usize {
     if space == 0 {
         return 0;
     }
-    let len = pci::within(offset, data.len() as u32, space) as usize;
+    let len = pci::within(offset, u32::try_from(data.len()).unwrap_or(u32::MAX), space) as usize;
     state.copy_in_slice(function, offset, &data[..len]);
     len
 }

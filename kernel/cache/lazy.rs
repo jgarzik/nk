@@ -790,7 +790,7 @@ fn log_lost_delayed_write(scm: &Scm, status: NTSTATUS, remaining_dirty: u64, att
     kprintln!(
         "cc: lost delayed write: scm={:p} file={file:p} name=\"{name}\" device={device:p} vpb={vpb:p} status={:#010x} remaining_dirty_pages={remaining_dirty} attempts={attempts}",
         core::ptr::from_ref(scm),
-        status as u32
+        status.cast_unsigned()
     );
 }
 
@@ -1015,17 +1015,21 @@ fn read_ahead(scm: &Scm, offset: u64, length: u32) {
     if !acquire(scm, acq_ra) {
         return;
     }
-    let end = (offset + u64::from(length)).min(scm.file_size.peek_acquire() as u64);
-    if offset < end
-        && let Ok(p) =
-            crate::memory::cache::prefetch_for_cc(scm.section(), offset, (end - offset) as u32, 0)
-    {
-        let status = crate::memory::cache::wait_prefetch(p);
-        trace(format_args!(
-            "read-ahead {:p} {offset:#x}+{:#x}: {status:#x}",
-            core::ptr::from_ref(scm),
-            end - offset
-        ));
+    let end = (offset + u64::from(length)).min(scm.file_size.peek_acquire().cast_unsigned());
+    if offset < end {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "end <= offset + u64::from(length), so end - offset fits in u32"
+        )]
+        let ra_len = (end - offset) as u32;
+        if let Ok(p) = crate::memory::cache::prefetch_for_cc(scm.section(), offset, ra_len, 0) {
+            let status = crate::memory::cache::wait_prefetch(p);
+            trace(format_args!(
+                "read-ahead {:p} {offset:#x}+{:#x}: {status:#x}",
+                core::ptr::from_ref(scm),
+                end - offset
+            ));
+        }
     }
     release(scm, rel_ra);
 }
@@ -1053,7 +1057,7 @@ pub(crate) unsafe fn schedule_read_ahead(
     let Some((at, len)) = plan(&before, p, offset, u64::from(length), u64::from(mask)) else {
         return;
     };
-    if at >= scm.file_size.peek_acquire() as u64 {
+    if at >= scm.file_size.peek_acquire().cast_unsigned() {
         return;
     }
     let scm_ref = ScmRef::from_live(scm);
@@ -1063,7 +1067,7 @@ pub(crate) unsafe fn schedule_read_ahead(
         scm: scm_ref,
         file: file_ref,
         offset: at,
-        length: len.min(u64::from(u32::MAX)) as u32,
+        length: u32::try_from(len).unwrap_or(u32::MAX),
     })
     .ok();
 }

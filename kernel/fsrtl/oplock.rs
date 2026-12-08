@@ -229,6 +229,25 @@ impl Drop for SyncWaiterGuard {
     }
 }
 
+/// Extract the 32-bit `ULONG` stored in the low half of an 8-byte
+/// `IO_STACK_LOCATION::Parameters` slot (upper 32 bits are ABI padding).
+#[inline]
+const fn param_u32(slot: u64) -> u32 {
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "ULONG parameter occupies the low 32 bits of the 8-byte IO_STACK_LOCATION slot"
+    )]
+    {
+        slot as u32
+    }
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "RequestOplockOutputBuffer is a fixed-size ABI struct well under u16::MAX"
+)]
+const REQUEST_OPLOCK_OUTPUT_SIZE: u16 = size_of::<RequestOplockOutputBuffer>() as u16;
+
 /// Complete one claimed oplock-break IRP outside `OPLOCK_LOCK`.
 ///
 /// # Safety
@@ -247,12 +266,12 @@ unsafe fn finish_one_break(irp_ptr: *mut IRP, bc: BreakCompletion) {
             0
         } else {
             // SAFETY: `loc` is the non-null current `IO_STACK_LOCATION` of `irp_ptr`.
-            unsafe { (*loc).Parameters[0] as usize }
+            crate::rt::usize_from_u64(unsafe { (*loc).Parameters[0] })
         };
         let info = if !sys_buf.is_null() && out_len >= size_of::<RequestOplockOutputBuffer>() {
             let out = RequestOplockOutputBuffer {
                 structure_version: REQUEST_OPLOCK_CURRENT_VERSION,
-                structure_length: size_of::<RequestOplockOutputBuffer>() as u16,
+                structure_length: REQUEST_OPLOCK_OUTPUT_SIZE,
                 original_oplock_level: bc.original_level,
                 new_oplock_level: bc.new_level,
                 flags: if bc.ack_required {
@@ -736,13 +755,14 @@ unsafe fn oplock_fsctrl(
     // SAFETY: `loc_ptr` is the non-null current `IO_STACK_LOCATION` of `irp_ptr`.
     let loc = unsafe { &*loc_ptr };
     let (fsctl, in_len, out_len, file_obj) = (
-        loc.Parameters[2] as u32,
-        loc.Parameters[1] as usize,
-        loc.Parameters[0] as usize,
+        param_u32(loc.Parameters[2]),
+        crate::rt::usize_from_u64(loc.Parameters[1]),
+        crate::rt::usize_from_u64(loc.Parameters[0]),
         loc.FileObject,
     );
     let file_id = file_obj as usize as u64;
-    let proc_id = process::current_ptr() as usize as u64;
+    let current_proc = process::current_ptr();
+    let proc_id = current_proc as usize as u64;
     let irp_id = irp_ptr as usize as u64;
 
     let complete_now = |st: NTSTATUS, info: usize| -> NTSTATUS {
@@ -924,7 +944,7 @@ unsafe fn oplock_fsctrl(
                         RequestOutcome::Granted => {
                             // SAFETY: `irp_ptr` is owned by us.
                             if unsafe { mark_pending_and_arm_cancel(irp_ptr) } {
-                                let proc_ptr = proc_id as usize as *mut Process;
+                                let proc_ptr = current_proc;
                                 if !proc_ptr.is_null()
                                     && !obj.holder_procs.iter().any(|p| p.as_ptr() == proc_ptr)
                                 {
@@ -1113,7 +1133,7 @@ unsafe fn check_or_break_impl(
                         // SAFETY: `sec_ctx` is the non-null `IO_SECURITY_CONTEXT` for `IRP_MJ_CREATE`.
                         unsafe { (*sec_ctx).DesiredAccess }
                     };
-                    let options = loc.Parameters[1] as u32;
+                    let options = param_u32(loc.Parameters[1]);
                     let disp = options >> 24;
                     let is_overwrite = matches!(disp, 0 | 4 | 5); // SUPERSEDE, OVERWRITE, OVERWRITE_IF
                     let is_write = (desired & 0x4001_0006) != 0; // WRITE_DATA | APPEND | DELETE | GENERIC_WRITE
@@ -1126,7 +1146,7 @@ unsafe fn check_or_break_impl(
                 IRP_MJ_READ => CheckOp::Read,
                 IRP_MJ_WRITE => CheckOp::Write,
                 IRP_MJ_SET_INFORMATION => {
-                    let info_class = loc.Parameters[1] as u32;
+                    let info_class = param_u32(loc.Parameters[1]);
                     // FileRenameInformation(10), FileLinkInformation(11), FileDispositionInformation(13),
                     // FileDispositionInformationEx(64), FileRenameInformationEx(65)
                     if matches!(info_class, 10 | 11 | 13 | 64 | 65) {
@@ -1659,7 +1679,7 @@ pub(crate) unsafe extern "C" fn FsRtlOplockGetAnyBreakOwnerProcess(
     let Some(proc_ref) = obj
         .holder_procs
         .iter()
-        .find(|p| p.as_ptr().addr() == addr as usize)
+        .find(|p| p.as_ptr().addr() == crate::rt::usize_from_u64(addr))
     else {
         return core::ptr::null_mut();
     };
@@ -1689,10 +1709,10 @@ pub(crate) unsafe extern "C" fn FsRtlOplockIsSharedRequest(irp_ptr: *mut IRP) ->
     if loc.MajorFunction != IRP_MJ_FILE_SYSTEM_CONTROL {
         return 0;
     }
-    let code = loc.Parameters[2] as u32;
+    let code = param_u32(loc.Parameters[2]);
     match code {
         FSCTL_REQUEST_OPLOCK => {
-            if sys_buf.is_null() || (loc.Parameters[1] as usize) < 8 {
+            if sys_buf.is_null() || crate::rt::usize_from_u64(loc.Parameters[1]) < 8 {
                 return 0;
             }
             let input = sys_buf.cast::<u32>();

@@ -82,6 +82,9 @@ pub(crate) unsafe fn complete_unchanged(request: *mut IRP) -> NTSTATUS {
 /// A `DEVICE_RELATIONS` naming `devices`, each referenced for the receiver,
 /// in a pool block the receiver frees. Zero without memory.
 pub(crate) fn relations_of(devices: &[Pdo]) -> usize {
+    let Ok(count) = u32::try_from(devices.len()) else {
+        return 0;
+    };
     let size = device_relations_size(devices.len().max(1));
     let block = pool::alloc_zeroed(size, super::TAG).cast::<DEVICE_RELATIONS>();
     if block.is_null() {
@@ -92,7 +95,7 @@ pub(crate) fn relations_of(devices: &[Pdo]) -> usize {
         .wrapping_add(core::mem::offset_of!(DEVICE_RELATIONS, Count))
         .cast::<u32>();
     // SAFETY: fresh pool block sized for `DEVICE_RELATIONS` plus `devices.len()` entries.
-    unsafe { count_ptr.write(devices.len() as u32) };
+    unsafe { count_ptr.write(count) };
     let objects = block
         .cast::<u8>()
         .wrapping_add(core::mem::offset_of!(DEVICE_RELATIONS, Objects))
@@ -112,6 +115,9 @@ pub(crate) fn relations_of(devices: &[Pdo]) -> usize {
 /// Every entry in `devices` is a live `DEVICE_OBJECT` with a non-zero OB
 /// reference count.
 pub(crate) unsafe fn relations_of_raw(devices: &[*mut DEVICE_OBJECT]) -> usize {
+    let Ok(count) = u32::try_from(devices.len()) else {
+        return 0;
+    };
     let size = device_relations_size(devices.len().max(1));
     let block = pool::alloc_zeroed(size, super::TAG).cast::<DEVICE_RELATIONS>();
     if block.is_null() {
@@ -122,7 +128,7 @@ pub(crate) unsafe fn relations_of_raw(devices: &[*mut DEVICE_OBJECT]) -> usize {
         .wrapping_add(core::mem::offset_of!(DEVICE_RELATIONS, Count))
         .cast::<u32>();
     // SAFETY: fresh pool block sized for `DEVICE_RELATIONS` plus `devices.len()` entries.
-    unsafe { count_ptr.write(devices.len() as u32) };
+    unsafe { count_ptr.write(count) };
     let objects = block
         .cast::<u8>()
         .wrapping_add(core::mem::offset_of!(DEVICE_RELATIONS, Objects))
@@ -225,32 +231,44 @@ unsafe extern "C" fn dispatch_pnp(device: *mut DEVICE_OBJECT, request: *mut IRP)
     let is_root = device == root();
     let found = node::get(device as usize);
     let outcome: Option<(NTSTATUS, usize)> = match location.minor_function() {
-        IRP_MN_QUERY_DEVICE_RELATIONS => match parameters[0] as u32 {
-            BUS_RELATIONS if is_root => {
-                discover_registry_devices();
-                let children = node::children_pdos(device as usize);
-                Some(match relations_of(&children) {
-                    0 => (STATUS_INSUFFICIENT_RESOURCES, 0),
-                    list => (STATUS_SUCCESS, list),
-                })
+        IRP_MN_QUERY_DEVICE_RELATIONS => {
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "QueryDeviceRelations.Type is a 32-bit enum in the low 32 bits of parameters[0]"
+            )]
+            let rel_type = parameters[0] as u32;
+            match rel_type {
+                BUS_RELATIONS if is_root => {
+                    discover_registry_devices();
+                    let children = node::children_pdos(device as usize);
+                    Some(match relations_of(&children) {
+                        0 => (STATUS_INSUFFICIENT_RESOURCES, 0),
+                        list => (STATUS_SUCCESS, list),
+                    })
+                }
+                TARGET_DEVICE_RELATION if !is_root => {
+                    // SAFETY: `device` is a live PDO owned by PnpManager.
+                    let list = unsafe { relations_of_raw(&[device]) };
+                    Some(match list {
+                        0 => (STATUS_INSUFFICIENT_RESOURCES, 0),
+                        list => (STATUS_SUCCESS, list),
+                    })
+                }
+                _ => None,
             }
-            TARGET_DEVICE_RELATION if !is_root => {
-                // SAFETY: `device` is a live PDO owned by PnpManager.
-                let list = unsafe { relations_of_raw(&[device]) };
-                Some(match list {
-                    0 => (STATUS_INSUFFICIENT_RESOURCES, 0),
-                    list => (STATUS_SUCCESS, list),
-                })
-            }
-            _ => None,
-        },
+        }
         IRP_MN_QUERY_ID => {
             if let Some(found) = found.filter(|_| !is_root) {
                 let (device_id, instance_id) = found
                     .instance
                     .rsplit_once('\\')
                     .unwrap_or((&found.instance, ""));
-                let answer: Option<Vec<u16>> = match parameters[0] as u32 {
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "QueryId.IdType is a 32-bit enum in the low 32 bits of parameters[0]"
+                )]
+                let id_type = parameters[0] as u32;
+                let answer: Option<Vec<u16>> = match id_type {
                     BUS_QUERY_DEVICE_ID => Some(device_id.encode_utf16().chain([0]).collect()),
                     BUS_QUERY_INSTANCE_ID => Some(instance_id.encode_utf16().chain([0]).collect()),
                     BUS_QUERY_HARDWARE_IDS => Some(

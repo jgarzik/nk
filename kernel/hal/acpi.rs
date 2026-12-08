@@ -86,12 +86,15 @@ pub(crate) extern "C" fn HalAcpiGetAllTables() -> *mut c_void {
         return made;
     }
     let count = platform::acpi_table_spans().count();
+    let Ok(count_u32) = u32::try_from(count) else {
+        return core::ptr::null_mut();
+    };
     let list = crate::memory::pool::alloc_zeroed(8 + count * 8, TAG).cast::<u64>();
     if list.is_null() {
         return core::ptr::null_mut();
     }
     // SAFETY: `list` is a freshly allocated `8 + count * 8`-byte pool block; offset 0 holds the table count.
-    unsafe { list.cast::<u32>().write(count as u32) };
+    unsafe { list.cast::<u32>().write(count_u32) };
     for (n, span) in platform::acpi_table_spans().enumerate() {
         let slot = list.wrapping_add(1 + n);
         let virt = crate::memory::phys_to_virt(crate::memory::Pa::new(span.addr)) as u64;

@@ -336,7 +336,14 @@ pub(crate) fn cache_manager_bugcheck(why: core::fmt::Arguments<'_>) -> ! {
 /// being run; the caller holds nothing and owes nothing.
 pub(crate) unsafe fn raise_status(context: *mut Context, status: NTSTATUS) -> ! {
     // SAFETY: per the contract.
-    unsafe { raise(context, status as u32, EXCEPTION_NONCONTINUABLE, &[]) }
+    unsafe {
+        raise(
+            context,
+            status.cast_unsigned(),
+            EXCEPTION_NONCONTINUABLE,
+            &[],
+        )
+    }
 }
 
 /// The result of a body, or a raise in the caller.
@@ -368,7 +375,12 @@ impl Scm {
             unsafe {
                 seh::call(
                     f as *const () as usize,
-                    [lh.addr(), lsn as usize, 0, 0],
+                    [
+                        lh.addr(),
+                        crate::rt::usize_from_u64(lsn.cast_unsigned()),
+                        0,
+                        0,
+                    ],
                     &Guard::Nothing,
                 );
             }
@@ -577,8 +589,9 @@ pub(crate) unsafe extern "C" fn CcIsThereDirtyLoggedPages(
 ) -> u8 {
     let total = dirty_logged_pages(log_handle.addr());
     if !number_of_dirty_pages.is_null() {
+        let count = u32::try_from(total).unwrap_or(u32::MAX);
         // SAFETY: per caller contract.
-        unsafe { number_of_dirty_pages.write_unaligned(total.min(u64::from(u32::MAX)) as u32) };
+        unsafe { number_of_dirty_pages.write_unaligned(count) };
     }
     u8::from(total > 0)
 }
@@ -592,7 +605,7 @@ pub(crate) unsafe extern "C" fn CcSetLoggedDataThreshold(
     log_handle: *mut core::ffi::c_void,
     dirty_page_threshold: u32,
 ) {
-    let dirty_now = dirty_logged_pages(log_handle.addr()).min(u64::from(u32::MAX)) as u32;
+    let dirty_now = u32::try_from(dirty_logged_pages(log_handle.addr())).unwrap_or(u32::MAX);
     if dirty_page_threshold != 0 && dirty_now >= dirty_page_threshold {
         lazy::schedule_scan();
     }
@@ -617,7 +630,8 @@ pub(crate) unsafe extern "C" fn CcGetCachedDirtyPageCountForFile(
     }
     let d = DIRTY.lock();
     // SAFETY: `SharedCacheMap` is live under `MASTER`.
-    unsafe { (*scm_ptr).dirty_pages.get(&d).min(u64::from(u32::MAX)) as u32 }
+    let dirty = unsafe { (*scm_ptr).dirty_pages.get(&d) };
+    u32::try_from(dirty).unwrap_or(u32::MAX)
 }
 
 /// `CcSetParallelFlushFile`: opt a cached stream in or out of parallel flushing.
@@ -643,7 +657,10 @@ pub(crate) extern "C" fn CcErrorCallbackRoutine(
 /// An I/O status as the cache manager raises it: itself if a file
 /// system expects it, else `STATUS_UNEXPECTED_IO_ERROR`.
 pub(crate) fn io_status(status: NTSTATUS) -> NTSTATUS {
-    nk_fsrtl::status::normalize(status as u32, STATUS_UNEXPECTED_IO_ERROR as u32) as NTSTATUS
+    nk_fsrtl::status::normalize(
+        status.cast_unsigned(),
+        STATUS_UNEXPECTED_IO_ERROR.cast_unsigned(),
+    ) as NTSTATUS
 }
 
 /// The private cache map of `file`, if it caches its file.

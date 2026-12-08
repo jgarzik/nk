@@ -111,7 +111,10 @@ fn access(block: &Block, offset: u32, write: Option<u32>) -> u32 {
     let size = block.access;
     match &block.target {
         Target::Port(base) => {
-            let port = base.wrapping_add(offset as u16);
+            let Ok(off16) = u16::try_from(offset) else {
+                return 0;
+            };
+            let port = base.wrapping_add(off16);
             match write {
                 Some(value) => {
                     // SAFETY: `port` lies within an FADT-verified ACPI fixed-hardware I/O port block.
@@ -127,6 +130,10 @@ fn access(block: &Block, offset: u32, write: Option<u32>) -> u32 {
         Target::Memory(mapping) => {
             let mmio = mapping.mmio();
             let off = offset as usize;
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "narrowing ACPI PM MMIO write intentionally writes low 8 or 16 bits"
+            )]
             match (size, write) {
                 (1, Some(value)) => mmio.write8(off, value as u8),
                 (2, Some(value)) => mmio.write16(off, value as u16),
@@ -163,7 +170,12 @@ pub(super) fn write_s5_control(
             }
             Target::Port(port) => {
                 // SAFETY: `*port` is an FADT-verified ACPI PM1 control I/O port.
-                let cur = unsafe { arch::port_read(*port, 2) }.unwrap_or(0) as u16;
+                let raw = unsafe { arch::port_read(*port, 2) }.unwrap_or(0);
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "2-byte port_read returns a 16-bit register value in the low 16 bits"
+                )]
+                let cur = raw as u16;
                 let next = u32::from((cur & !slp_typ_mask) | sleep_bits);
                 // SAFETY: `*port` is an FADT-verified ACPI PM1 control I/O port.
                 unsafe { arch::port_write(*port, 2, next) };
@@ -174,7 +186,12 @@ pub(super) fn write_s5_control(
     match reg.space {
         RegisterSpace::Port(port) => {
             // SAFETY: `port` is a firmware-described ACPI PM1 control I/O port.
-            let cur = unsafe { arch::port_read(port, 2) }.unwrap_or(0) as u16;
+            let raw = unsafe { arch::port_read(port, 2) }.unwrap_or(0);
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "2-byte port_read returns a 16-bit register value in the low 16 bits"
+            )]
+            let cur = raw as u16;
             let next = u32::from((cur & !slp_typ_mask) | sleep_bits);
             // SAFETY: `port` is a firmware-described ACPI PM1 control I/O port.
             unsafe { arch::port_write(port, 2, next) };
@@ -301,12 +318,14 @@ pub(crate) fn test() -> Result<(), &'static str> {
     let fadt = platform::acpi_table(b"FACP", None, None).ok_or("no FADT")?;
     let described = nk_acpi::pm_registers(&fadt);
     for (number, register) in described.iter().enumerate() {
-        let available = HalAcpiPmRegisterAvailable(number as i32) == STATUS_SUCCESS;
+        let number = i32::try_from(number).map_err(|_| "register index overflow")?;
+        let available = HalAcpiPmRegisterAvailable(number) == STATUS_SUCCESS;
         if available != register.is_some() {
             return Err("a block's availability is not what the FADT says");
         }
     }
-    if HalAcpiPmRegisterAvailable(PM_REGISTERS as i32) != STATUS_NOT_SUPPORTED
+    let pm_count = i32::try_from(PM_REGISTERS).map_err(|_| "register count overflow")?;
+    if HalAcpiPmRegisterAvailable(pm_count) != STATUS_NOT_SUPPORTED
         || HalAcpiPmRegisterAvailable(-1) != STATUS_NOT_SUPPORTED
     {
         return Err("a block no HAL has was reported available");

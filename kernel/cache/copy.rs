@@ -65,13 +65,13 @@ unsafe extern "C" fn nk_cc_copy_read_ex(
 ) -> u8 {
     // SAFETY: `context` is the live caller frame from `nk_with_caller_context`.
     let ctx = unsafe { &*context };
-    let wait = fourth_argument(ctx) as u8 != 0;
+    let wait = (fourth_argument(ctx) & 0xff) != 0;
     // SAFETY: `CcCopyReadEx` passes `Buffer` as the 5th argument on the caller stack.
     let buffer = unsafe { stack_argument(ctx, 4) as *mut u8 };
     // SAFETY: `CcCopyReadEx` passes `IoStatus` as the 6th argument on the caller stack.
     let iosb = unsafe { stack_argument(ctx, 5) as *mut IO_STATUS_BLOCK };
     // SAFETY: `offset` is a readable `LARGE_INTEGER` pointer from `CcCopyReadEx`.
-    let off = unsafe { offset.read_unaligned() as u64 };
+    let off = unsafe { offset.read_unaligned() }.cast_unsigned();
     // SAFETY: per `CcCopyReadEx` caller contract.
     let r = unsafe { copy_read(file, off, length, wait, buffer) };
     // SAFETY: `context` is the caller's live frame from `nk_with_caller_context`.
@@ -112,7 +112,7 @@ pub(crate) unsafe extern "C" fn CcAsyncCopyRead(
         return STATUS_INVALID_PARAMETER;
     }
     // SAFETY: per caller contract.
-    let off = unsafe { offset.read_unaligned() as u64 };
+    let off = unsafe { offset.read_unaligned() }.cast_unsigned();
     // SAFETY: per caller contract.
     let status = match unsafe { copy_read(file, off, length, true, buffer) } {
         Ok(true) => STATUS_SUCCESS,
@@ -201,7 +201,7 @@ pub(crate) unsafe fn copy_read(
     let file_size = scm.file_size.peek_acquire();
     if offset
         .checked_add(u64::from(length))
-        .is_none_or(|end| end > file_size as u64)
+        .is_none_or(|end| end > file_size.cast_unsigned())
     {
         cache_manager_bugcheck(format_args!(
             "CcCopyReadEx of {length:#x} bytes at {offset:#x} passes the end of the file \
@@ -219,11 +219,11 @@ pub(crate) unsafe fn copy_read(
         } else {
             Resident::NoIo
         };
-        if !cache::make_resident(v.va(), part as usize, mode).map_err(io_status)? {
+        let len = crate::rt::usize_from_u64(part);
+        if !cache::make_resident(v.va(), len, mode).map_err(io_status)? {
             return Ok(false);
         }
-        let chunk_off = (at - offset) as usize;
-        let len = part as usize;
+        let chunk_off = crate::rt::usize_from_u64(at - offset);
         match copy_buf {
             CopyBuf::User(full) => {
                 let range = full
@@ -274,7 +274,7 @@ unsafe fn valid_data_length(file: *mut FILE_OBJECT) -> u64 {
         0
     } else {
         // SAFETY: `header` is a live non-null `FSRTL_COMMON_FCB_HEADER` attached to `file`.
-        unsafe { (*header).ValidDataLength as u64 }
+        unsafe { (*header).ValidDataLength }.cast_unsigned()
     }
 }
 
@@ -309,9 +309,13 @@ pub(crate) unsafe fn copy_write(
                 .expect("validated view slice");
             for chunk in slice_range.page_chunks() {
                 if !chunk.whole_page && chunk.page_start < vdl_off {
-                    let va = v.va() + (chunk.range.start().raw() - at) as usize;
-                    if !cache::make_resident(va, chunk.range.len() as usize, Resident::NoIo)
-                        .map_err(io_status)?
+                    let va = v.va() + crate::rt::usize_from_u64(chunk.range.start().raw() - at);
+                    if !cache::make_resident(
+                        va,
+                        crate::rt::usize_from_u64(chunk.range.len()),
+                        Resident::NoIo,
+                    )
+                    .map_err(io_status)?
                     {
                         return Ok(false);
                     }
@@ -334,42 +338,46 @@ pub(crate) unsafe fn copy_write(
         for chunk in slice_range.page_chunks() {
             let p = chunk.range.start().raw();
             let len_u64 = chunk.range.len();
-            let va = v.va() + (p - at) as usize;
-            let chunk_off = (p - offset) as usize;
+            let va = v.va() + crate::rt::usize_from_u64(p - at);
+            let chunk_off = crate::rt::usize_from_u64(p - offset);
             let src = buffer.wrapping_add(chunk_off);
             if chunk.whole_page || chunk.page_start >= vdl_off {
                 // Record dirty before mutating the page so a source-buffer
                 // fault mid-copy never leaves modified bytes untracked, and
                 // a bitmap allocation failure aborts before changing bytes.
                 set_dirty_in_mask(scm, p, len_u64)?;
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "page chunk offset is strictly less than PAGE_SIZE (4096)"
+                )]
+                let page_off = (p - chunk.page_start.raw()) as u32;
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "page chunk length is at most PAGE_SIZE (4096)"
+                )]
+                let page_len = len_u64 as u32;
                 // SAFETY: the view's page; the caller's bytes, whose
                 // faults are an error.
-                unsafe {
-                    cache::copy_to_cached_page(
-                        va,
-                        src,
-                        (p - chunk.page_start.raw()) as u32,
-                        len_u64 as u32,
-                    )
-                }
-                .map_err(|status| {
-                    if status == STATUS_ACCESS_VIOLATION {
-                        STATUS_INVALID_USER_BUFFER
-                    } else {
-                        io_status(status)
-                    }
-                })?;
+                unsafe { cache::copy_to_cached_page(va, src, page_off, page_len) }.map_err(
+                    |status| {
+                        if status == STATUS_ACCESS_VIOLATION {
+                            STATUS_INVALID_USER_BUFFER
+                        } else {
+                            io_status(status)
+                        }
+                    },
+                )?;
             } else {
                 let mode = if wait {
                     Resident::FaultIn
                 } else {
                     Resident::NoIo
                 };
-                if !cache::make_resident(va, len_u64 as usize, mode).map_err(io_status)? {
+                let len = crate::rt::usize_from_u64(len_u64);
+                if !cache::make_resident(va, len, mode).map_err(io_status)? {
                     return Ok(false);
                 }
                 set_dirty_in_mask(scm, p, len_u64)?;
-                let len = len_u64 as usize;
                 match copy_buf {
                     Some(CopyBuf::User(full)) => {
                         let range = full
@@ -412,11 +420,11 @@ unsafe extern "C" fn nk_cc_copy_write_ex(
 ) -> u8 {
     // SAFETY: `context` is the live caller frame from `nk_with_caller_context`.
     let ctx = unsafe { &*context };
-    let wait = fourth_argument(ctx) as u8 != 0;
+    let wait = (fourth_argument(ctx) & 0xff) != 0;
     // SAFETY: `CcCopyWriteEx` passes `Buffer` as the 5th argument on the caller stack.
     let buffer = unsafe { stack_argument(ctx, 4) as *const u8 };
     // SAFETY: `offset` is a readable `LARGE_INTEGER` pointer from `CcCopyWriteEx`.
-    let off = unsafe { offset.read_unaligned() as u64 };
+    let off = unsafe { offset.read_unaligned() }.cast_unsigned();
     // SAFETY: `file` and `buffer` are live `CcCopyWriteEx` caller arguments.
     let r = unsafe { copy_write(file, off, length, wait, buffer) };
     // SAFETY: `context` is the live caller frame from `nk_with_caller_context`.
@@ -438,6 +446,10 @@ unsafe extern "C" fn nk_cc_fast_copy_read(
 ) {
     // SAFETY: `context` is the live caller frame from `nk_with_caller_context`.
     let ctx = unsafe { &*context };
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "ULONG page count ABI argument occupies the low 32 bits of the register"
+    )]
     let _page_count = fourth_argument(ctx) as u32;
     // SAFETY: `CcFastCopyRead` passes `Buffer` as the 5th argument on the caller stack.
     let buffer = unsafe { stack_argument(ctx, 4) as *mut u8 };

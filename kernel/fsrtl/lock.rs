@@ -389,6 +389,19 @@ unsafe extern "C" fn cancel_lock_irp(_device: *mut DEVICE_OBJECT, irp_ptr: *mut 
     }
 }
 
+/// Extract the 32-bit `ULONG` stored in the low half of an 8-byte
+/// `IO_STACK_LOCATION::Parameters` slot (upper 32 bits are ABI padding).
+#[inline]
+const fn param_u32(slot: u64) -> u32 {
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "ULONG parameter occupies the low 32 bits of the 8-byte IO_STACK_LOCATION slot"
+    )]
+    {
+        slot as u32
+    }
+}
+
 /// Complete `irp` with `status` through a pre-captured `CompleteLockIrpRoutine`
 /// pointer if non-null, or `IofCompleteRequest` otherwise.
 ///
@@ -410,12 +423,19 @@ unsafe fn complete_lock_irp_raw(
     }
     if !complete_cb.is_null() {
         // SAFETY: `complete_cb` is a non-null `PCOMPLETE_LOCK_IRP_ROUTINE` invoked via SEH.
-        unsafe {
+        let raw = unsafe {
             seh::call(
                 complete_cb.addr(),
                 [context.addr(), irp_ptr.addr(), 0, 0],
                 &Guard::Nothing,
-            ) as NTSTATUS
+            )
+        };
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "Windows ABI returns 32-bit NTSTATUS in the low 32 bits of the return register"
+        )]
+        {
+            raw as NTSTATUS
         }
     } else {
         // SAFETY: `irp_ptr` is exclusively owned by the caller for I/O completion.
@@ -773,9 +793,9 @@ pub(crate) unsafe extern "C" fn FsRtlPrivateLock(
         return 0;
     }
     // SAFETY: `file_offset` is a non-null readable byte-offset pointer.
-    let start = unsafe { file_offset.read_unaligned() } as u64;
+    let start = unsafe { file_offset.read_unaligned() }.cast_unsigned();
     // SAFETY: `length` is a non-null readable byte-length pointer.
-    let len = unsafe { length.read_unaligned() } as u64;
+    let len = unsafe { length.read_unaligned() }.cast_unsigned();
     // SAFETY: `lock` is initialized and `irp_ptr` is null or a live IRP.
     let Some(final_status) = (unsafe {
         private_lock(
@@ -825,23 +845,24 @@ pub(crate) unsafe extern "C" fn FsRtlProcessFileLock(
     // SAFETY: `irp_ptr` is a live IRP.
     let view = unsafe { irp::DrvIrp::from_driver(irp_ptr) };
     let process = irp::requestor_process(&view);
-    let key = params[1] as u32;
-    let byte_offset = params[2] as i64;
+    let key = param_u32(params[1]);
+    let byte_offset = params[2];
 
     let st = match minor {
         IRP_MN_LOCK => {
-            let len_ptr = core::ptr::with_exposed_provenance::<i64>(params[0] as usize);
+            let len_ptr =
+                core::ptr::with_exposed_provenance::<i64>(crate::rt::usize_from_u64(params[0]));
             if len_ptr.is_null() {
                 STATUS_INVALID_PARAMETER
             } else {
                 // SAFETY: `len_ptr` points to the lock length per `IRP_MJ_LOCK_CONTROL`.
-                let len = unsafe { len_ptr.read_unaligned() } as u64;
+                let len = unsafe { len_ptr.read_unaligned() }.cast_unsigned();
                 // SAFETY: `lock` is initialized and `irp_ptr` is a live lock-control IRP.
                 let status = unsafe {
                     private_lock(
                         lock,
                         file_obj.addr(),
-                        byte_offset as u64,
+                        byte_offset,
                         len,
                         process.addr(),
                         key,
@@ -855,18 +876,19 @@ pub(crate) unsafe extern "C" fn FsRtlProcessFileLock(
             }
         }
         IRP_MN_UNLOCK_SINGLE => {
-            let len_ptr = core::ptr::with_exposed_provenance::<i64>(params[0] as usize);
+            let len_ptr =
+                core::ptr::with_exposed_provenance::<i64>(crate::rt::usize_from_u64(params[0]));
             if len_ptr.is_null() {
                 STATUS_INVALID_PARAMETER
             } else {
                 // SAFETY: `len_ptr` points to the lock length per `IRP_MN_UNLOCK_SINGLE`.
-                let len = unsafe { len_ptr.read_unaligned() } as u64;
+                let len = unsafe { len_ptr.read_unaligned() }.cast_unsigned();
                 // SAFETY: `lock` is a live initialized `FILE_LOCK`.
                 unsafe {
                     unlock_single(
                         lock,
                         file_obj.addr(),
-                        byte_offset as u64,
+                        byte_offset,
                         len,
                         process.addr(),
                         key,
@@ -934,8 +956,8 @@ pub(crate) unsafe extern "C" fn FsRtlCheckLockForReadAccess(
     u8::from(check_access_range(
         unsafe { &*lock },
         p[2],
-        u64::from(p[0] as u32),
-        p[1] as u32,
+        u64::from(param_u32(p[0])),
+        param_u32(p[1]),
         process.addr(),
         false,
     ))
@@ -963,8 +985,8 @@ pub(crate) unsafe extern "C" fn FsRtlCheckLockForWriteAccess(
     u8::from(check_access_range(
         unsafe { &*lock },
         p[2],
-        u64::from(p[0] as u32),
-        p[1] as u32,
+        u64::from(param_u32(p[0])),
+        param_u32(p[1]),
         process.addr(),
         true,
     ))
@@ -1010,9 +1032,9 @@ pub(crate) unsafe extern "C" fn FsRtlFastCheckLockForRead(
         return 1;
     }
     // SAFETY: `start` is a non-null readable byte-offset pointer from the caller.
-    let s = unsafe { start.read_unaligned() } as u64;
+    let s = unsafe { start.read_unaligned() }.cast_unsigned();
     // SAFETY: `length` is a non-null readable byte-length pointer from the caller.
-    let l = unsafe { length.read_unaligned() } as u64;
+    let l = unsafe { length.read_unaligned() }.cast_unsigned();
     // SAFETY: `lock` is a live initialized `FILE_LOCK`.
     u8::from(check_access_range(
         unsafe { &*lock },
@@ -1040,9 +1062,9 @@ pub(crate) unsafe extern "C" fn FsRtlFastCheckLockForWrite(
         return 1;
     }
     // SAFETY: `start` is a non-null readable byte-offset pointer from the caller.
-    let s = unsafe { start.read_unaligned() } as u64;
+    let s = unsafe { start.read_unaligned() }.cast_unsigned();
     // SAFETY: `length` is a non-null readable byte-length pointer from the caller.
-    let l = unsafe { length.read_unaligned() } as u64;
+    let l = unsafe { length.read_unaligned() }.cast_unsigned();
     // SAFETY: `lock` is a live initialized `FILE_LOCK`.
     u8::from(check_access_range(
         unsafe { &*lock },
@@ -1189,9 +1211,9 @@ pub(crate) unsafe extern "C" fn FsRtlFastUnlockSingle(
         return STATUS_RANGE_NOT_LOCKED;
     }
     // SAFETY: `start` is a non-null readable byte-offset pointer from the caller.
-    let s = unsafe { start.read_unaligned() } as u64;
+    let s = unsafe { start.read_unaligned() }.cast_unsigned();
     // SAFETY: `length` is a non-null readable byte-length pointer from the caller.
-    let l = unsafe { length.read_unaligned() } as u64;
+    let l = unsafe { length.read_unaligned() }.cast_unsigned();
     // SAFETY: `lock` is a live initialized `FILE_LOCK`.
     unsafe { unlock_single(lock, file.addr(), s, l, process.addr(), key, context) }
 }

@@ -65,10 +65,12 @@ pub(crate) unsafe fn enter(root: Pa, entry: u64, stack: u64, info: u64) -> ! {
 /// Write `s` directly to the 16550 UART without UEFI boot services (used by
 /// the loader's panic handler if a panic occurs after `ExitBootServices`).
 pub(crate) fn panic_uart_write(serial: Serial, s: &str) {
-    if serial.kind != Serial::PORT_16550 || serial.base == 0 || serial.base > u64::from(u16::MAX) {
+    if serial.kind != Serial::PORT_16550 || serial.base == 0 {
         return;
     }
-    let port = serial.base as u16;
+    let Ok(port) = u16::try_from(serial.base) else {
+        return;
+    };
     let put = |byte: u8| {
         const LINE_STATUS: u16 = 5;
         const TX_EMPTY: u8 = 0x20;

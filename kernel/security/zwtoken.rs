@@ -178,7 +178,7 @@ pub(crate) fn query_information_token(
     /* TokenSessionId */
     {
         let sid = source.session_id().to_le_bytes();
-        return_length.write(sid.len() as u32)?;
+        return_length.write(4)?;
         if sid.len() > length as usize {
             return Err(nk_ntabi::nt_err!(STATUS_BUFFER_TOO_SMALL));
         }
@@ -194,7 +194,9 @@ pub(crate) fn query_information_token(
             Err(nk_ntabi::nt_err!(STATUS_INVALID_INFO_CLASS))
         }
         Ok(answer) => {
-            return_length.write(answer.len() as u32)?;
+            let answer_len = u32::try_from(answer.len())
+                .map_err(|_| nk_ntabi::nt_err!(STATUS_BUFFER_OVERFLOW))?;
+            return_length.write(answer_len)?;
             if answer.len() > length as usize {
                 Err(nk_ntabi::nt_err!(STATUS_BUFFER_TOO_SMALL))
             } else {
@@ -286,7 +288,8 @@ pub(crate) fn adjust_privileges_token(
             .capture_entries(MAX_PRIVS)?
             .ok_or(STATUS_INVALID_PARAMETER)?;
         for la in entries {
-            let luid = u64::from(la.Luid.LowPart) | (u64::from(la.Luid.HighPart as u32) << 32);
+            let luid =
+                u64::from(la.Luid.LowPart) | (u64::from(la.Luid.HighPart.cast_unsigned()) << 32);
             reqs.push((luid, la.Attributes));
         }
     }
@@ -306,11 +309,18 @@ pub(crate) fn adjust_privileges_token(
         if buffer_length < needed {
             return Err(nk_ntabi::nt_err!(STATUS_BUFFER_TOO_SMALL));
         }
-        previous_state.write(prev.len() as u32)?;
+        let prev_count =
+            u32::try_from(prev.len()).map_err(|_| nk_ntabi::nt_err!(STATUS_BUFFER_OVERFLOW))?;
+        previous_state.write(prev_count)?;
         for (i, &(luid, attrs)) in prev.iter().enumerate() {
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "extracts low 32 bits of 64-bit LUID into LUID::LowPart"
+            )]
+            let low_part = luid as u32;
             let la = LUID_AND_ATTRIBUTES {
                 Luid: LUID {
-                    LowPart: luid as u32,
+                    LowPart: low_part,
                     HighPart: (luid >> 32) as i32,
                 },
                 Attributes: attrs,
@@ -490,7 +500,8 @@ pub(crate) fn privilege_check(
     let any_mode = (hdr.control & 1) == 0; // PRIVILEGE_SET_ALL_NECESSARY = 1
     let mut matched = 0usize;
     for (i, mut entry) in entries.into_iter().enumerate() {
-        let luid = (u64::from(entry.Luid.HighPart as u32) << 32) | u64::from(entry.Luid.LowPart);
+        let luid =
+            (u64::from(entry.Luid.HighPart.cast_unsigned()) << 32) | u64::from(entry.Luid.LowPart);
         if tok_ref.privilege_enabled(luid) {
             matched += 1;
             entry.Attributes |= 0x8000_0000; // SE_PRIVILEGE_USED_FOR_ACCESS
@@ -631,7 +642,7 @@ pub(crate) fn create_token_ex<'s>(
         None => None,
     };
     let l = authentication_id.read()?;
-    let auth_luid = (u64::from(l.HighPart as u32) << 32) | u64::from(l.LowPart);
+    let auth_luid = (u64::from(l.HighPart.cast_unsigned()) << 32) | u64::from(l.LowPart);
     let exp = expiration_time.read()?;
 
     let user_entry = user.capture::<SID_AND_ATTRIBUTES>()?;
@@ -660,7 +671,8 @@ pub(crate) fn create_token_ex<'s>(
         .capture_entries(1024)?
         .ok_or(STATUS_INVALID_PARAMETER)?
     {
-        let luid = (u64::from(entry.Luid.HighPart as u32) << 32) | u64::from(entry.Luid.LowPart);
+        let luid =
+            (u64::from(entry.Luid.HighPart.cast_unsigned()) << 32) | u64::from(entry.Luid.LowPart);
         cap_privs.push(nk_security::token::Privilege {
             luid,
             attributes: entry.Attributes,
@@ -895,7 +907,9 @@ pub(crate) fn adjust_groups_token(
             return Err(nk_ntabi::nt_err!(STATUS_BUFFER_TOO_SMALL));
         }
         let mut out = alloc::vec![0u8; needed as usize];
-        out[0..4].copy_from_slice(&(prev.len() as u32).to_le_bytes());
+        let prev_count =
+            u32::try_from(prev.len()).map_err(|_| nk_ntabi::nt_err!(STATUS_BUFFER_OVERFLOW))?;
+        out[0..4].copy_from_slice(&prev_count.to_le_bytes());
         let base_addr = previous_state.addr();
         let mut sid_off = header_bytes;
         for (i, (sid, attrs)) in prev.iter().enumerate() {

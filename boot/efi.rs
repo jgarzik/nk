@@ -881,7 +881,7 @@ impl<'a> File<'a> {
                 info.as_mut_ptr().cast(),
             )
         };
-        (s == SUCCESS).then_some(info[INFO_FILE_SIZE / 8] as usize)
+        (s == SUCCESS).then_some(crate::usize_from_u64(info[INFO_FILE_SIZE / 8]))
     }
 
     /// Read up to `buf.len()` bytes. Returns the count read.

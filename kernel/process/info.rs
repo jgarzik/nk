@@ -34,6 +34,11 @@ fn write_info_struct<T: IntoBytes>(
     return_length: capture::UserOut<'_, u32>,
     value: T,
 ) -> NtResult {
+    const { assert!(size_of::<T>() <= u32::MAX as usize) };
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "size_of::<T>() is compile-time asserted to fit in u32"
+    )]
     let needed = size_of::<T>() as u32;
     return_length.write_opt(needed)?;
     if (len as usize) < size_of::<T>() {
@@ -51,7 +56,8 @@ fn write_info_out(
     return_length: capture::UserOut<'_, u32>,
     bytes: &[u8],
 ) -> NtResult {
-    let needed = bytes.len() as u32;
+    let needed =
+        u32::try_from(bytes.len()).map_err(|_| nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH))?;
     return_length.write_opt(needed)?;
     if (len as usize) < bytes.len() {
         return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
@@ -201,6 +207,11 @@ pub(crate) fn query_information_process(
     };
     match query {
         nk_process::info::ProcessQuery::Basic => {
+            const { assert!(size_of::<PROCESS_BASIC_INFORMATION>() <= u32::MAX as usize) };
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "PROCESS_BASIC_INFORMATION is 48 bytes"
+            )]
             const BASIC_LEN: u32 = size_of::<PROCESS_BASIC_INFORMATION>() as u32;
             const EXT_LEN: u32 = BASIC_LEN + 16; // `PROCESS_EXTENDED_BASIC_INFORMATION` (64 bytes)
             if length != BASIC_LEN && length != EXT_LEN {
@@ -212,11 +223,11 @@ pub(crate) fn query_information_process(
                 ExitStatus: target.exit_status(),
                 _pad0: 0,
                 PebBaseAddress: nk_ntabi::UserVa::from_u64(target.peb()),
-                AffinityMask: crate::kcore::smp::online() as usize,
+                AffinityMask: crate::rt::usize_from_u64(crate::kcore::smp::online()),
                 BasePriority: i32::from(target.base_priority() as i8),
                 _pad1: 0,
-                UniqueProcessId: target.pid() as usize,
-                InheritedFromUniqueProcessId: target.parent_pid() as usize,
+                UniqueProcessId: crate::rt::usize_from_u64(target.pid()),
+                InheritedFromUniqueProcessId: crate::rt::usize_from_u64(target.parent_pid()),
             };
             if length == EXT_LEN {
                 return_length.write_opt(EXT_LEN)?;
@@ -368,7 +379,9 @@ pub(crate) fn query_information_process(
             let path: &[u16] = target.user_state().map_or(&[], |s| s.image_path.as_slice());
             let str_bytes = path.len() * 2;
             let total = size_of::<UNICODE_STRING64>() + str_bytes + 2;
-            return_length.write_opt(total as u32)?;
+            let total_u32 =
+                u32::try_from(total).map_err(|_| nk_ntabi::nt_err!(STATUS_NAME_TOO_LONG))?;
+            return_length.write_opt(total_u32)?;
             if (length as usize) < total {
                 return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
             }
@@ -522,7 +535,7 @@ pub(crate) fn set_information_process(
                 return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
             }
             let prio = information.read::<i32>()?;
-            let clamped = prio.clamp(1, 31) as u8;
+            let clamped = u8::try_from(prio.clamp(1, 31)).expect("clamped to 1..=31");
             let allow_raise = rq.has_privilege(nk_security::token::SE_INC_BASE_PRIORITY_PRIVILEGE);
             let atom = target.base_priority_atomic();
             if allow_raise {
@@ -547,8 +560,8 @@ pub(crate) fn set_information_process(
             Ok(NtSuccess::SUCCESS)
         }
         nk_process::info::ProcessSet::ExceptionPort => {
-            if length != size_of::<*mut c_void>() as u32
-                && length != (size_of::<*mut c_void>() * 2) as u32
+            if length as usize != size_of::<*mut c_void>()
+                && length as usize != size_of::<*mut c_void>() * 2
             {
                 return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
             }
@@ -569,7 +582,7 @@ pub(crate) fn set_information_process(
             set_process_tls_information(rq, &target, information, length)
         }
         nk_process::info::ProcessSet::ConsoleHostProcess => {
-            if length != size_of::<u64>() as u32 {
+            if length as usize != size_of::<u64>() {
                 return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
             }
             let val = information.read::<u64>()?;
@@ -708,7 +721,7 @@ fn set_process_tls_information(
                             break;
                         }
                         if let Err(st) = user
-                            .user_out_buf(new_ptr as usize, copy_tmp.len())
+                            .user_out_buf(crate::rt::usize_from_u64(new_ptr), copy_tmp.len())
                             .copy_from_slice(&copy_tmp)
                         {
                             status = st;
@@ -801,7 +814,7 @@ pub(crate) fn query_information_thread(
                     UniqueProcess: nk_ntabi::ob::Handle::from_u64(cid[0]),
                     UniqueThread: nk_ntabi::ob::Handle::from_u64(cid[1]),
                 },
-                AffinityMask: affinity as usize,
+                AffinityMask: crate::rt::usize_from_u64(affinity),
                 Priority: i32::from(target.priority() as i8),
                 BasePriority: i32::from(target.base_priority() as i8),
             };
@@ -856,7 +869,9 @@ pub(crate) fn query_information_thread(
             let name = target.name();
             let str_bytes = name.len() * 2;
             let total = size_of::<UNICODE_STRING64>() + str_bytes;
-            return_length.write_opt(total as u32)?;
+            let total_u32 =
+                u32::try_from(total).map_err(|_| nk_ntabi::nt_err!(STATUS_NAME_TOO_LONG))?;
+            return_length.write_opt(total_u32)?;
             if (length as usize) < total {
                 return Err(nk_ntabi::nt_err!(STATUS_BUFFER_TOO_SMALL));
             }

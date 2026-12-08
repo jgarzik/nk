@@ -131,6 +131,10 @@ pub(crate) unsafe extern "C" fn IoRegisterDeviceInterface(
     // The name, zero-terminated, in a block of the caller's.
     let units: Vec<u16> = link.encode_utf16().chain([0]).collect();
     let bytes = units.len() * 2;
+    let Ok(max_len) = u16::try_from(bytes) else {
+        return nk_ntabi::status::STATUS_NAME_TOO_LONG;
+    };
+    let len = max_len.saturating_sub(2);
     let block = pool::alloc(bytes, super::TAG);
     if block.is_null() {
         return STATUS_INSUFFICIENT_RESOURCES;
@@ -140,8 +144,8 @@ pub(crate) unsafe extern "C" fn IoRegisterDeviceInterface(
     // SAFETY: `link_name` is a caller-supplied writable `UNICODE_STRING`.
     unsafe {
         link_name.write_unaligned(UNICODE_STRING {
-            Length: (bytes - 2) as u16,
-            MaximumLength: bytes as u16,
+            Length: len,
+            MaximumLength: max_len,
             Buffer: block.cast(),
         });
     }

@@ -110,7 +110,7 @@ impl BcbList for LiveBcbs<'_> {
 impl Bcb {
     #[inline]
     pub(crate) fn file_offset(&self) -> FileOffset {
-        FileOffset::new(self.public.MappedFileOffset as u64)
+        FileOffset::new(self.public.MappedFileOffset.cast_unsigned())
     }
 
     #[inline]
@@ -218,6 +218,10 @@ fn pin_multi_view(
         .expect("validated multi-view range");
     let mut slices: Vec<(*mut Bcb, usize, usize, bool)> = Vec::new();
     for slice in full_range.view_slices() {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "each view slice is at most VIEW_BYTES (256 KiB)"
+        )]
         let part = slice.len() as u32;
         match pin_file_data(scm, slice.start().raw(), part, flags, how, routine) {
             Ok(Some((bcb, va, took_res))) => slices.push((bcb, va, part as usize, took_res)),
@@ -239,7 +243,7 @@ fn pin_multi_view(
     }
 
     // Map every resident page across all slices contiguously into kernel VA.
-    let total_pages = full_range.touched_pages() as usize;
+    let total_pages = crate::rt::usize_from_u64(full_range.touched_pages());
     let Some(mut mapping) = map::KernelMapping::reserve(total_pages) else {
         for (b, _, _, took_res) in slices {
             // SAFETY: `b` was just pinned by us.
@@ -292,7 +296,7 @@ fn pin_multi_view(
             ref_count: AtomicU32::new(1),
             scm,
             parent: core::ptr::null_mut(),
-            va_base: va_base_u64 as usize,
+            va_base: crate::rt::usize_from_u64(va_base_u64),
             va_pages: total_pages,
             bcbs: Vec::new(),
         },
@@ -309,7 +313,8 @@ fn pin_multi_view(
     let _ = mapping.into_raw();
     // SAFETY: `obcb` was just allocated exclusively for us and is not yet published.
     unsafe { (*obcb).bcbs = bcbs };
-    let buf_va = va_base_u64 as usize + (offset as usize & (PAGE_SIZE - 1));
+    let buf_va = crate::rt::usize_from_u64(va_base_u64)
+        + (crate::rt::usize_from_u64(offset) & (PAGE_SIZE - 1));
     Ok(Some((obcb.addr(), buf_va)))
 }
 
@@ -479,7 +484,7 @@ fn with_clustering_off<R>(on: bool, f: impl FnOnce() -> R) -> R {
 /// `offset` is readable.
 unsafe fn read_offset(offset: *const i64) -> u64 {
     // SAFETY: per the contract.
-    unsafe { offset.read_unaligned() as u64 }
+    unsafe { offset.read_unaligned() }.cast_unsigned()
 }
 
 /// What `CcMapData` is entered as: the fourth argument is the flags,
@@ -497,6 +502,10 @@ unsafe extern "C" fn nk_cc_map_data(
 ) -> u8 {
     // SAFETY: `context` is the live caller frame from `nk_with_caller_context`.
     let ctx = unsafe { &*context };
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "ULONG flags ABI argument occupies the low 32 bits of the register"
+    )]
     let flags = fourth_argument(ctx) as u32;
     // SAFETY: `CcMapData` passes `Bcb` as the 5th argument on the caller stack.
     let bcb_out = unsafe { stack_argument(ctx, 4) as *mut usize };
@@ -675,12 +684,23 @@ fn pin_file_data(
         FileRange::new(FileOffset::new(offset), FileOffset::new(end)).expect("validated pin range");
     let bcb_range = nk_cache::range::bcb_extent(req_range, whole_pages);
     let (bcb_offset, bcb_end) = (bcb_range.start().raw(), bcb_range.end().raw());
+    const { assert!(size_of::<Bcb>() <= i16::MAX as usize) };
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "size_of::<Bcb>() is compile-time asserted to fit in i16"
+    )]
+    let node_byte_size = size_of::<Bcb>() as i16;
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "single-view BCB extent is at most VIEW_BYTES (256 KiB)"
+    )]
+    let mapped_length = (bcb_end - bcb_offset) as u32;
     let fresh = alloc_in_pool(
         Bcb {
             public: PUBLIC_BCB {
                 NodeTypeCode: BCB_NODE as i16,
-                NodeByteSize: size_of::<Bcb>() as i16,
-                MappedLength: (bcb_end - bcb_offset) as u32,
+                NodeByteSize: node_byte_size,
+                MappedLength: mapped_length,
                 MappedFileOffset: bcb_offset as i64,
             },
             dirty: PeekBool::new(false),
@@ -740,7 +760,7 @@ fn pin_file_data(
         if b.vacb.load(Ordering::Relaxed) == NO_VACB {
             let adopted = view_opt.take().expect("MappedView held");
             b.base_address.store(
-                adopted.va() - (offset - b.file_offset().raw()) as usize,
+                adopted.va() - crate::rt::usize_from_u64(offset - b.file_offset().raw()),
                 Ordering::Relaxed,
             );
             b.vacb.store(adopted.into_raw_vacb(), Ordering::Release);
@@ -781,7 +801,7 @@ fn pin_file_data(
             }
             pinned.release_resource = true;
         }
-        b.base() + (offset - b.file_offset().raw()) as usize
+        b.base() + crate::rt::usize_from_u64(offset - b.file_offset().raw())
     };
     let bcb_ptr = if flags & PIN_NO_READ == 0 {
         let mode = match how {
@@ -910,6 +930,10 @@ unsafe extern "C" fn nk_cc_pin_read(
 ) -> u8 {
     // SAFETY: `context` is the live caller frame from `nk_with_caller_context`.
     let ctx = unsafe { &*context };
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "ULONG flags ABI argument occupies the low 32 bits of the register"
+    )]
     let flags = fourth_argument(ctx) as u32;
     // SAFETY: `CcPinRead` passes `Bcb` as the 5th argument on the caller stack.
     let bcb_out = unsafe { stack_argument(ctx, 4) as *mut usize };
@@ -947,6 +971,10 @@ unsafe extern "C" fn nk_cc_pin_mapped_data(
 ) -> u8 {
     // SAFETY: `context` is the live caller frame from `nk_with_caller_context`.
     let ctx = unsafe { &*context };
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "ULONG flags ABI argument occupies the low 32 bits of the register"
+    )]
     let flags = fourth_argument(ctx) as u32;
     // SAFETY: `CcPinMappedData` passes `Bcb` as the 5th argument on the caller stack.
     let bcb_io = unsafe { stack_argument(ctx, 4) as *mut usize };
@@ -1068,9 +1096,14 @@ unsafe extern "C" fn nk_cc_prepare_pin_write(
 ) -> u8 {
     // SAFETY: `context` is the live caller frame from `nk_with_caller_context`.
     let ctx = unsafe { &*context };
-    let zero = fourth_argument(ctx) as u8 != 0;
+    let zero = (fourth_argument(ctx) & 0xff) != 0;
     // SAFETY: `CcPreparePinWrite` passes `Flags` as the 5th argument on the caller stack.
-    let flags = unsafe { stack_argument(ctx, 4) as u32 };
+    let flags_raw = unsafe { stack_argument(ctx, 4) };
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "ULONG flags ABI argument occupies the low 32 bits of the stack slot"
+    )]
+    let flags = flags_raw as u32;
     // SAFETY: `CcPreparePinWrite` passes `Bcb` as the 6th argument on the caller stack.
     let bcb_out = unsafe { stack_argument(ctx, 5) as *mut usize };
     // SAFETY: `CcPreparePinWrite` passes `Buffer` as the 7th argument on the caller stack.
@@ -1604,7 +1637,7 @@ pub(crate) fn take_dirty_run(
         on_take(start, stop);
         Some(DirtyRun {
             offset: start,
-            length: (stop - start) as u32,
+            length: u32::try_from(stop - start).unwrap_or(u32::MAX),
             max_lsn: 0,
             bcbs: taken,
         })

@@ -94,17 +94,30 @@ fn child_resources() -> Option<ResourceList> {
     let partials = requirements.lists[0]
         .descriptors
         .iter()
-        .filter_map(|descriptor| descriptor.wanted())
-        .map(|wanted| {
-            let vector = wanted.minimum as u32;
+        .filter_map(|descriptor| {
+            let wanted = descriptor.wanted()?;
+            let vector = u32::try_from(wanted.minimum).ok()?;
             // What the reference Windows recorded (`LogConf\BootConfig`):
             // a number above the vectors has the lowest device IRQL.
             let level = if vector <= 0xFF {
-                (vector >> 4) as u16
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "vector <= 0xFF so vector >> 4 <= 0xF, which fits in u16"
+                )]
+                {
+                    (vector >> 4) as u16
+                }
             } else {
                 3
             };
-            Partial::interrupt(DEVICE_EXCLUSIVE, 0, level, 0, vector, u64::MAX)
+            Some(Partial::interrupt(
+                DEVICE_EXCLUSIVE,
+                0,
+                level,
+                0,
+                vector,
+                u64::MAX,
+            ))
         })
         .collect();
     Some(ResourceList::of(PNP_BUS, NO_BUS, partials))
@@ -157,8 +170,13 @@ unsafe fn pdo_pnp(request: *mut IRP) -> NTSTATUS {
             .chain([0])
             .collect::<alloc::vec::Vec<u16>>()
     };
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "IO_STACK_LOCATION.Parameters[0] carries a 32-bit PnP enum in its low 32 bits"
+    )]
+    let param0_u32 = parameters[0] as u32;
     let action = match loc.MinorFunction {
-        IRP_MN_QUERY_ID => match parameters[0] as u32 {
+        IRP_MN_QUERY_ID => match param0_u32 {
             // One string serves both: the device identifier is the
             // first of the hardware identifiers.
             BUS_QUERY_DEVICE_ID | BUS_QUERY_HARDWARE_IDS => {
@@ -207,7 +225,7 @@ unsafe fn pdo_pnp(request: *mut IRP) -> NTSTATUS {
             Some(list) => Action::CompleteWith(pool_bytes(&list.to_bytes())),
             None => Action::Unchanged,
         },
-        IRP_MN_QUERY_DEVICE_RELATIONS => match parameters[0] as u32 {
+        IRP_MN_QUERY_DEVICE_RELATIONS => match param0_u32 {
             TARGET_DEVICE_RELATION => {
                 let own = CHILD.get_or_null();
                 // SAFETY: `own` is the live HAL child `DEVICE_OBJECT` initialized by `init`.
@@ -255,7 +273,12 @@ unsafe extern "C" fn dispatch_pnp(device: *mut DEVICE_OBJECT, request: *mut IRP)
     let location = unsafe { (*request).CurrentStackLocation };
     // SAFETY: `location` is the active `IO_STACK_LOCATION` for `request`.
     let loc = unsafe { location.read() };
-    let updated_info = match (loc.MinorFunction, loc.Parameters[0] as u32) {
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "IO_STACK_LOCATION.Parameters[0] carries a 32-bit PnP enum in its low 32 bits"
+    )]
+    let param0_u32 = loc.Parameters[0] as u32;
+    let updated_info = match (loc.MinorFunction, param0_u32) {
         (IRP_MN_QUERY_DEVICE_RELATIONS, BUS_RELATIONS) => {
             let child = CHILD.get_or_null();
             // SAFETY: `child` is the live HAL child `DEVICE_OBJECT` initialized by `init`.
@@ -355,11 +378,13 @@ pub(crate) fn init() -> Result<(), &'static str> {
     let reported = crate::pnp::report_detected_device(SERVICE, Some("Internal"))
         .map_err(|_| "the HAL's device could not be reported")?;
     let make = |kind: Kind, characteristics: u32| -> Result<*mut DEVICE_OBJECT, &'static str> {
+        let ext_size = u32::try_from(size_of::<Extension>())
+            .map_err(|_| "a device of the HAL's could not be made")?;
         // SAFETY: `driver` was created by `driver::builtin` above.
         let Ok(made) = (unsafe {
             device::create_device(
                 driver,
-                size_of::<Extension>() as u32,
+                ext_size,
                 &[],
                 FILE_DEVICE_BUS_EXTENDER,
                 characteristics,

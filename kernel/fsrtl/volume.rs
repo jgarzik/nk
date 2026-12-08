@@ -119,9 +119,14 @@ fn notify_volume_event(
         Ok(device) => device as *mut DEVICE_OBJECT,
         Err(status) => return status,
     };
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "TARGET_DEVICE_CUSTOM_HEADER is a fixed ABI header size well under u16::MAX"
+    )]
+    const DEFAULT_NOTIF_SIZE: u16 = TARGET_DEVICE_CUSTOM_HEADER as u16;
     let default_notif = TARGET_DEVICE_CUSTOM_NOTIFICATION {
         Version: 1,
-        Size: TARGET_DEVICE_CUSTOM_HEADER as u16,
+        Size: DEFAULT_NOTIF_SIZE,
         Event: guid,
         FileObject: core::ptr::null_mut(),
         NameBufferOffset: -1,

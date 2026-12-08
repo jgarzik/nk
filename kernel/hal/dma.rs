@@ -173,6 +173,8 @@ fn may_bounce(limits: &Limits) -> bool {
 /// when there is no memory.
 pub(crate) fn get_adapter(description: &Description) -> Option<(*mut DMA_ADAPTER, u32)> {
     let limits = dma::limits(description)?;
+    let version = u16::try_from(description.version).ok()?;
+    let adapter_size = u16::try_from(size_of::<DMA_ADAPTER>()).ok()?;
     let block = pool::alloc(size_of::<Block>(), TAG_ADAPTER).cast::<Block>();
     if block.is_null() {
         return None;
@@ -193,8 +195,8 @@ pub(crate) fn get_adapter(description: &Description) -> Option<(*mut DMA_ADAPTER
                 uncached_common: SpinLock::new(Rank::TableLeaf, pool::PoolVec::new()),
             },
             adapter: DMA_ADAPTER {
-                Version: description.version as u16,
-                Size: size_of::<DMA_ADAPTER>() as u16,
+                Version: version,
+                Size: adapter_size,
                 DmaOperations: &raw const OPERATIONS.0,
             },
         });
@@ -309,7 +311,11 @@ unsafe fn common_buffer(
     let pa = memory::direct_to_phys(buffer);
     if crate::arch::DMA_NEEDS_UNCACHED_COMMON && !cache_enabled {
         let pages = (length as usize).div_ceil(PAGE_SIZE).max(1);
-        dma_cache_sync(pa.raw(), (pages * PAGE_SIZE) as u32, false);
+        dma_cache_sync(
+            pa.raw(),
+            u32::try_from(pages * PAGE_SIZE).unwrap_or(u32::MAX),
+            false,
+        );
         let prot = nk_memory::pt::Prot {
             write: true,
             exec: false,
@@ -335,7 +341,7 @@ unsafe fn common_buffer(
             if pushed.is_ok() {
                 // SAFETY: per the contract.
                 unsafe { logical_address.write(pa.raw() as i64) };
-                return core::ptr::with_exposed_provenance_mut(va as usize);
+                return core::ptr::with_exposed_provenance_mut(crate::rt::usize_from_u64(va));
             }
             // `Err(alias)` drops outside the lock, unmapping and freeing `buffer`.
             return core::ptr::null_mut();
@@ -390,7 +396,7 @@ unsafe extern "C" fn AllocateCommonBufferEx(
         u64::MAX
     } else {
         // SAFETY: non-null `maximum_address` points to a readable `i64` per the WDM contract.
-        unsafe { maximum_address.read_unaligned() as u64 }
+        unsafe { maximum_address.read_unaligned() }.cast_unsigned()
     };
     // SAFETY: `adapter` and `logical_address` satisfy `common_buffer`'s contract per the driver call.
     unsafe {
@@ -425,13 +431,13 @@ unsafe extern "C" fn AllocateCommonBufferWithBounds(
         0
     } else {
         // SAFETY: non-null `minimum_address` points to a readable `i64` per the WDM contract.
-        unsafe { minimum_address.read_unaligned() as u64 }
+        unsafe { minimum_address.read_unaligned() }.cast_unsigned()
     };
     let highest = if maximum_address.is_null() {
         u64::MAX
     } else {
         // SAFETY: non-null `maximum_address` points to a readable `i64` per the WDM contract.
-        unsafe { maximum_address.read_unaligned() as u64 }
+        unsafe { maximum_address.read_unaligned() }.cast_unsigned()
     };
     // `MmNonCached == 0` disables caching; null or `MmCached == 1` caches.
     let cache_enabled = if cache_type.is_null() {
@@ -637,7 +643,9 @@ unsafe fn walk_offset(
             mdl = next;
             continue;
         }
-        let skip = offset as u32;
+        let Ok(skip) = u32::try_from(offset) else {
+            return false;
+        };
         offset = 0;
         let take = (count - skip).min(left);
         for p in dma::pieces(byte_offset + skip, take) {
@@ -937,7 +945,12 @@ unsafe extern "C" fn CalculateScatterGatherList(
     map_registers: *mut u32,
 ) -> NTSTATUS {
     let pages = if mdl.is_null() {
-        Some(dma::span(current_va as usize as u32 & 0xFFF, length))
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "masked with 0xFFF (12-bit page offset <= 4095, fits in u32)"
+        )]
+        let page_off = ((current_va as usize) & 0xFFF) as u32;
+        Some(dma::span(page_off, length))
     } else {
         // SAFETY: `mdl` is a non-null live MDL chain per `CalculateScatterGatherList`'s contract.
         unsafe { pages_of(mdl, current_va, length) }
@@ -1114,7 +1127,7 @@ unsafe extern "C" fn PutScatterGatherList(
             let elem_slot = elements.wrapping_add(i);
             // SAFETY: `i < count`, so `elem_slot` is an initialized element of `list`.
             let elem = unsafe { elem_slot.read() };
-            dma_cache_sync(elem.Address as u64, elem.Length, false);
+            dma_cache_sync(elem.Address.cast_unsigned(), elem.Length, false);
         }
     }
     // SAFETY: `record` is a live NK `Record` validated by `record_of`.
@@ -1176,7 +1189,7 @@ unsafe extern "C" fn BuildMdlFromScatterGatherList(
         };
         total_bytes = next_total;
         if elem.Length != 0 {
-            let off = (elem.Address as u64 & (PAGE - 1)) as u32;
+            let off = (elem.Address.cast_unsigned() & (PAGE - 1)) as u32;
             total_pages += dma::span(off, elem.Length) as usize;
         }
     }
@@ -1196,7 +1209,7 @@ unsafe extern "C" fn BuildMdlFromScatterGatherList(
     let new_mdl = raw.cast::<MDL>();
     let (first_off, start_va) = if count > 0 {
         // SAFETY: `count > 0`, so element 0 of `list` is initialized.
-        let first_pa = unsafe { elements.read() }.Address as u64;
+        let first_pa = unsafe { elements.read() }.Address.cast_unsigned();
         (
             (first_pa & (PAGE - 1)) as u32,
             memory::phys_to_virt(memory::Pa::new(first_pa & !(PAGE - 1))).cast::<c_void>(),
@@ -1236,8 +1249,8 @@ unsafe extern "C" fn BuildMdlFromScatterGatherList(
         if elem.Length == 0 {
             continue;
         }
-        let base_pfn = (elem.Address as u64) / PAGE;
-        let off = (elem.Address as u64 & (PAGE - 1)) as u32;
+        let base_pfn = elem.Address.cast_unsigned() / PAGE;
+        let off = (elem.Address.cast_unsigned() & (PAGE - 1)) as u32;
         let n = dma::span(off, elem.Length) as usize;
         for j in 0..n {
             let pfn_slot = pfns.wrapping_add(pfn_idx);
@@ -1493,12 +1506,17 @@ unsafe fn run_channel_waiter(
         };
         let base = regs.as_raw();
         // SAFETY: `current.routine` is a valid driver `DRIVER_CONTROL` callback taking these 4 arguments.
-        let action = unsafe {
+        let raw_action = unsafe {
             execute(
                 current.routine as *const () as usize,
                 [current.device, current.irp, base as usize, current.context],
             )
-        } as u32;
+        };
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "IO_ALLOCATION_ACTION is returned in the low 32 bits of the ABI return register"
+        )]
+        let action = raw_action as u32;
         let release_channel = match action {
             KEEP_OBJECT => {
                 let mut st = own.channel.lock();
@@ -2290,8 +2308,15 @@ struct Operations(DMA_OPERATIONS);
 // SAFETY: immutable, and its pointers name functions.
 unsafe impl Sync for Operations {}
 
+const _: () = assert!(size_of::<DMA_OPERATIONS>() <= u32::MAX as usize);
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "size_of::<DMA_OPERATIONS>() is a small compile-time struct size (asserted <= u32::MAX)"
+)]
+const OPERATIONS_SIZE: u32 = size_of::<DMA_OPERATIONS>() as u32;
+
 static OPERATIONS: Operations = Operations(DMA_OPERATIONS {
-    Size: size_of::<DMA_OPERATIONS>() as u32,
+    Size: OPERATIONS_SIZE,
     PutDmaAdapter: PutDmaAdapter as *const (),
     AllocateCommonBuffer: AllocateCommonBuffer as *const (),
     FreeCommonBuffer: FreeCommonBuffer as *const (),

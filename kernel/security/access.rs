@@ -38,17 +38,38 @@ pub(super) fn impersonation_level(subject: &SECURITY_SUBJECT_CONTEXT) -> Option<
     (!subject.ClientToken.is_null()).then_some(subject.ImpersonationLevel)
 }
 
+/// Extract the low 32 bits of a 64-bit `Luid` for `LUID::LowPart`.
+#[inline]
+const fn luid_low32(luid: Luid) -> u32 {
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "extracts low 32 bits of a 64-bit LUID into LUID::LowPart"
+    )]
+    {
+        luid as u32
+    }
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "PRIVILEGE_SET is a fixed-size ABI struct well under u32::MAX"
+)]
+const PRIVILEGE_SET_MIN_LEN: u32 = size_of::<PRIVILEGE_SET>() as u32;
+
 /// A privilege set of `privileges`, each marked as used for access, in
 /// a pool block for the driver to free with [`SeFreePrivileges`]. Null
 /// without memory, as on Windows, where the check succeeds all the
 /// same.
 fn privilege_set(privileges: &[Luid]) -> *mut PRIVILEGE_SET {
+    let Ok(priv_count) = u32::try_from(privileges.len()) else {
+        return core::ptr::null_mut();
+    };
     let size = size_of::<PRIVILEGE_SET>()
         + size_of::<LUID_AND_ATTRIBUTES>() * privileges.len().saturating_sub(1);
     let set = pool::alloc(size, TAG_PRIVILEGES).cast::<PRIVILEGE_SET>();
     if !set.is_null() {
         // SAFETY: `set` is a fresh aligned pool block large enough for `PRIVILEGE_SET`.
-        unsafe { (*set).PrivilegeCount = privileges.len() as u32 };
+        unsafe { (*set).PrivilegeCount = priv_count };
         // SAFETY: `set` is a fresh aligned pool block large enough for `PRIVILEGE_SET`.
         unsafe { (*set).Control = 0 };
         let first = set
@@ -59,7 +80,7 @@ fn privilege_set(privileges: &[Luid]) -> *mut PRIVILEGE_SET {
             unsafe {
                 first.wrapping_add(i).write(LUID_AND_ATTRIBUTES {
                     Luid: LUID {
-                        LowPart: luid as u32,
+                        LowPart: luid_low32(luid),
                         HighPart: (luid >> 32) as i32,
                     },
                     Attributes: SE_PRIVILEGE_USED_FOR_ACCESS,
@@ -490,7 +511,7 @@ pub(crate) fn check_current_subject_with_prev(
 
 /// A driver's `LUID` as one number.
 fn luid_of(luid: LUID) -> Luid {
-    u64::from(luid.LowPart) | u64::from(luid.HighPart as u32) << 32
+    u64::from(luid.LowPart) | u64::from(luid.HighPart.cast_unsigned()) << 32
 }
 
 /// The privileges of a driver's set, copied: the count, the control
@@ -624,7 +645,7 @@ pub(crate) fn has_privilege(privilege: LUID, rq: &crate::syscall::capture::Reque
 pub(crate) fn has_privilege_id(luid: u64, rq: &crate::syscall::capture::Requestor<'_>) -> bool {
     has_privilege(
         LUID {
-            LowPart: luid as u32,
+            LowPart: luid_low32(luid),
             HighPart: (luid >> 32) as i32,
         },
         rq,
@@ -743,9 +764,10 @@ fn nt_access_check_core<'s>(
             return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
         }
         // Single-fetch length already captured by the thunk.
-        let l = ps.len_checked()? as u32;
-        if l < size_of::<PRIVILEGE_SET>() as u32 {
-            psl.write(size_of::<PRIVILEGE_SET>() as u32).ok();
+        let l = u32::try_from(ps.len_checked()?)
+            .map_err(|_| nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER))?;
+        if l < PRIVILEGE_SET_MIN_LEN {
+            psl.write(PRIVILEGE_SET_MIN_LEN).ok();
             return Err(nk_ntabi::nt_err!(STATUS_BUFFER_TOO_SMALL));
         }
         (l, Some((ps, psl)))
@@ -778,16 +800,22 @@ fn nt_access_check_core<'s>(
         let priv_count = outcome.privileges.len();
         let req_ps_len = size_of::<PRIVILEGE_SET>()
             + priv_count.saturating_sub(1) * size_of::<LUID_AND_ATTRIBUTES>();
+        let Ok(req_ps_len_u32) = u32::try_from(req_ps_len) else {
+            return Err(nk_ntabi::nt_err!(STATUS_BUFFER_TOO_SMALL));
+        };
+        let Ok(priv_count_u32) = u32::try_from(priv_count) else {
+            return Err(nk_ntabi::nt_err!(STATUS_BUFFER_TOO_SMALL));
+        };
         if (priv_buf_len as usize) < req_ps_len {
-            privilege_set_length.write(req_ps_len as u32).ok();
+            privilege_set_length.write(req_ps_len_u32).ok();
             return Err(nk_ntabi::nt_err!(STATUS_BUFFER_TOO_SMALL));
         }
         let mut ps_out = alloc::vec![0u8; req_ps_len];
-        ps_out[0..4].copy_from_slice(&(priv_count as u32).to_le_bytes());
+        ps_out[0..4].copy_from_slice(&priv_count_u32.to_le_bytes());
         ps_out[4..8].copy_from_slice(&0u32.to_le_bytes());
         for (i, &luid) in outcome.privileges.iter().enumerate() {
             let off = 8 + i * size_of::<LUID_AND_ATTRIBUTES>();
-            ps_out[off..off + 4].copy_from_slice(&(luid as u32).to_le_bytes());
+            ps_out[off..off + 4].copy_from_slice(&luid_low32(luid).to_le_bytes());
             ps_out[off + 4..off + 8].copy_from_slice(&((luid >> 32) as u32).to_le_bytes());
             ps_out[off + 8..off + 12]
                 .copy_from_slice(&nk_security::token::SE_PRIVILEGE_USED_FOR_ACCESS.to_le_bytes());
@@ -795,7 +823,7 @@ fn nt_access_check_core<'s>(
         if !privilege_set.is_null() {
             privilege_set.copy_from_slice(&ps_out)?;
         }
-        privilege_set_length.write(req_ps_len as u32)?;
+        privilege_set_length.write(req_ps_len_u32)?;
     }
     granted_access.write(outcome.granted)?;
     access_status.write(nt_status)?;

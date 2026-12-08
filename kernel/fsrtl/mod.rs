@@ -376,7 +376,7 @@ pub(crate) unsafe extern "C" fn FsRtlGetVirtualDiskNestingLevel(
             debug::verify(format_args!(
                 "a driver returned {:#010x} for IOCTL_STORAGE_GET_NESTING without completing \
                  the request",
-                returned as u32
+                returned.cast_unsigned()
             ));
             let _ = held.into_typed_raw();
             return returned;
@@ -543,10 +543,10 @@ pub(crate) unsafe extern "C" fn FsRtlCreateSectionForDataScan(
     } else {
         // SAFETY: kernel-mode call per contract.
         let v = unsafe { maximum_size.read_unaligned() };
-        if v < 0 {
+        let Ok(v_u64) = u64::try_from(v) else {
             return STATUS_INVALID_PARAMETER_4;
-        }
-        Some(v as u64)
+        };
+        Some(v_u64)
     };
     let is_image = (allocation_attributes & nk_ntabi::mm::SEC_IMAGE) != 0
         || (allocation_attributes & nk_ntabi::mm::SEC_IMAGE_NO_EXECUTE)
@@ -790,7 +790,7 @@ pub(crate) extern "C" fn FsRtlGetCurrentProcessLoaderList() -> *mut nk_ntabi::ke
     let Some(cp) = crate::process::process::CurrentProcess::get() else {
         return core::ptr::null_mut();
     };
-    let peb = cp.with(crate::process::process::Process::peb) as usize;
+    let peb = crate::rt::usize_from_u64(cp.with(crate::process::process::Process::peb));
     if peb == 0 {
         return core::ptr::null_mut();
     }
@@ -940,7 +940,7 @@ pub(crate) extern "C" fn FsRtlLogCcFlushError(
 ) -> nk_ntabi::status::NTSTATUS {
     kprintln!(
         "fsrtl: CcFlushCache error logged (status {:#010x})",
-        status as u32
+        status.cast_unsigned()
     );
     nk_ntabi::status::STATUS_SUCCESS
 }

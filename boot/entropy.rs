@@ -84,7 +84,8 @@ pub(crate) fn gather(
                 });
                 let last = arch::cycles();
                 let since = last.wrapping_sub(started) / (frequency_hz / 1000).max(1);
-                entropy::time([first, last], counter, frequency_hz, fields, since as u32)
+                let since_ms = u32::try_from(since).unwrap_or(u32::MAX);
+                entropy::time([first, last], counter, frequency_hz, fields, since_ms)
             }
             BOOT_ENTROPY_SOURCE_ACPI_OEM0 => entropy::acpi_oem0(acpi_oem0),
             BOOT_ENTROPY_SOURCE_RDRAND => {
@@ -111,7 +112,7 @@ pub(crate) fn gather(
             boot,
             "nkload: entropy source {id}: result {} status {:#x}, {} bytes",
             outcome.code,
-            outcome.status as u32,
+            outcome.status.cast_unsigned(),
             outcome.length
         );
         entropy::put(result, id, &outcome, arch::cycles().wrapping_sub(start));

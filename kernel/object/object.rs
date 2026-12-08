@@ -76,11 +76,23 @@ impl ObjectType {
             Flink: core::ptr::null_mut(),
             Blink: core::ptr::null_mut(),
         };
+        assert!(name.len() * 2 <= u16::MAX as usize);
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "name byte length asserted to fit in u16 above"
+        )]
+        let name_bytes = (name.len() * 2) as u16;
+        const { assert!(size_of::<OBJECT_TYPE_INITIALIZER>() <= u16::MAX as usize) };
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "OBJECT_TYPE_INITIALIZER size compile-time asserted to fit in u16"
+        )]
+        let init_len = size_of::<OBJECT_TYPE_INITIALIZER>() as u16;
         Self(UnsafeCell::new(OBJECT_TYPE {
             TypeList: EMPTY,
             Name: UNICODE_STRING {
-                Length: (name.len() * 2) as u16,
-                MaximumLength: (name.len() * 2) as u16,
+                Length: name_bytes,
+                MaximumLength: name_bytes,
                 Buffer: name.as_ptr().cast_mut(),
             },
             DefaultObject: core::ptr::null_mut(),
@@ -90,7 +102,7 @@ impl ObjectType {
             HighWaterNumberOfObjects: 0,
             HighWaterNumberOfHandles: 0,
             TypeInfo: OBJECT_TYPE_INITIALIZER {
-                Length: size_of::<OBJECT_TYPE_INITIALIZER>() as u16,
+                Length: init_len,
                 ObjectTypeFlags: 0,
                 ObjectTypeCode: 0,
                 InvalidAttributes: 0,
@@ -141,7 +153,7 @@ impl ObjectType {
     /// rather than being one of NK's static built-in `TYPES`.
     #[inline]
     pub(crate) fn is_driver_type(&self) -> bool {
-        self.index() >= FIRST_TYPE_INDEX + TYPES.len() as u8
+        usize::from(self.index()) >= usize::from(FIRST_TYPE_INDEX) + TYPES.len()
     }
 
     /// Select the SEH [`Guard`] for invoking `proc` on this `ObjectType`:
@@ -1088,8 +1100,13 @@ pub(crate) unsafe extern "C" fn ObCreateObjectType(
     if slot == DRIVER_TYPES {
         return STATUS_INSUFFICIENT_RESOURCES;
     }
+    let Ok(offset) = u8::try_from(TYPES.len() + slot) else {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    };
+    let Some(index) = FIRST_TYPE_INDEX.checked_add(offset) else {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    };
     let chars: &'static [u16] = alloc::vec::Vec::leak(chars);
-    let index = FIRST_TYPE_INDEX + (TYPES.len() + slot) as u8;
     let mut ty = ObjectType::new(index, chars, None);
     ty.0.get_mut().TypeInfo = info;
     ty_slot.push(ty);
@@ -1127,15 +1144,25 @@ fn header_tag(header_addr: u64, type_idx: u8) -> u32 {
     let mix = cookie
         ^ header_addr.wrapping_mul(0x9E37_79B9_7F4A_7C15)
         ^ (u64::from(type_idx).wrapping_mul(0xBF58_476D_1CE4_E5B9));
-    ((mix ^ (mix >> 32)) as u32) | 1
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "intentional 32-bit fold of 64-bit authentication mix"
+    )]
+    let folded = (mix ^ (mix >> 32)) as u32;
+    folded | 1
 }
 
 /// Choose the cookie from `seed`, initialize the deferred-deletion DPC, and
 /// register `ob`-owned static type metadata. Called once, before any object
 /// exists.
 pub(crate) fn init(seed: u64) {
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "intentional low-byte extraction for 8-bit type obfuscation cookie"
+    )]
+    let type_cookie = (seed ^ (seed >> 8) ^ (seed >> 16)) as u8;
     COOKIES.init(Cookies {
-        type_cookie: (seed ^ seed >> 8 ^ seed >> 16) as u8,
+        type_cookie,
         header_cookie: seed,
     });
     Kind::<DirectoryBody>::new().register_plain();
@@ -1505,7 +1532,9 @@ pub(crate) unsafe extern "C" fn ObAssignSecurity(
     if proc.is_some() {
         let mut rel = rel;
         let rel_ptr = rel.as_mut_ptr();
-        let rel_len = rel.len() as u32;
+        let Ok(rel_len) = u32::try_from(rel.len()) else {
+            return STATUS_INSUFFICIENT_RESOURCES;
+        };
         return crate::kcore::seh::drop_on_unwind(rel, |_| {
             let mut info = 0u32;
             let mut len = rel_len;
@@ -1662,7 +1691,10 @@ pub(crate) unsafe extern "C" fn ObSetSecurityDescriptorInfo(
             if st != STATUS_SUCCESS {
                 release_old();
                 if crate::debug::trace_miss() {
-                    crate::debug::print(format_args!("ob-setsd-err: st={:#x}\n", st as u32));
+                    crate::debug::print(format_args!(
+                        "ob-setsd-err: st={:#x}\n",
+                        st.cast_unsigned()
+                    ));
                 }
                 return st;
             }
@@ -2661,7 +2693,7 @@ pub(crate) unsafe extern "C" fn ObInsertObject(
                     crate::debug::print(format_args!(
                         "ob-insert-err: resolve_root root={root:p} mode={} st={:#x}\n",
                         probe_mode.as_i8(),
-                        st as u32
+                        st.cast_unsigned()
                     ));
                 }
                 return st;
@@ -2734,7 +2766,7 @@ pub(crate) unsafe extern "C" fn ObInsertObject(
                     crate::debug::print(format_args!(
                         "ob-insert-err: insert_named path=\"{}\" st={:#x}\n",
                         alloc::string::String::from_utf16_lossy(&path),
-                        st as u32
+                        st.cast_unsigned()
                     ));
                 }
                 return st;
@@ -3585,15 +3617,17 @@ impl<T> ObRef<T> {
     /// Increment `HandleCount` by 1 and return the post-increment count.
     pub(in crate::object) fn increment_handle_count(&self) -> u32 {
         // SAFETY: `self` owns a live OB reference to `self.body`.
-        unsafe { handle_count(self.body) }
+        let next = unsafe { handle_count(self.body) }
             .fetch_add(1, Ordering::AcqRel)
-            .saturating_add(1) as u32
+            .saturating_add(1);
+        u32::try_from(next.max(0)).unwrap_or(u32::MAX)
     }
 
     /// Decrement `HandleCount` by 1 and return `(previous_count, needs_name_check)`.
     pub(in crate::object) fn decrement_handle_count(&self) -> (usize, bool) {
         // SAFETY: `self` owns a live OB reference to `self.body`.
-        let was = unsafe { handle_count(self.body) }.fetch_sub(1, Ordering::AcqRel) as usize;
+        let prev = unsafe { handle_count(self.body) }.fetch_sub(1, Ordering::AcqRel);
+        let was = usize::try_from(prev).unwrap_or(0);
         // SAFETY: `self` owns a live OB reference to `self.body`.
         let needs_check = was == 1 && unsafe { has_name_info(self.body) };
         (was, needs_check)
@@ -4335,6 +4369,19 @@ pub(crate) unsafe fn dereference_unless_last(body: *mut u8) -> bool {
         .is_ok()
 }
 
+/// Lossless `i64 -> isize` conversion on NK's 64-bit targets.
+#[inline]
+const fn isize_from_i64(v: i64) -> isize {
+    const { assert!(isize::BITS == 64) };
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "NK targets 64-bit platforms exclusively (compile-time asserted)"
+    )]
+    {
+        v as isize
+    }
+}
+
 /// [`ObfDereferenceObject`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-obfdereferenceobject):
 /// what `ObDereferenceObject` compiles to.
 ///
@@ -4342,7 +4389,7 @@ pub(crate) unsafe fn dereference_unless_last(body: *mut u8) -> bool {
 /// `object` is an object the caller holds a reference to.
 pub(crate) unsafe extern "C" fn ObfDereferenceObject(object: *mut c_void) -> isize {
     // SAFETY: per the contract.
-    unsafe { dereference(object.cast()) as isize }
+    isize_from_i64(unsafe { dereference(object.cast()) })
 }
 
 /// The count a driver's reference left: an object whose last reference
@@ -4355,7 +4402,7 @@ fn referenced(count: i64) -> isize {
             "0x00000018 REFERENCE_BY_POINTER: a reference was taken to an object that had none"
         ));
     }
-    count as isize
+    isize_from_i64(count)
 }
 
 /// [`ObfReferenceObject`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-obfreferenceobject):
@@ -4425,7 +4472,7 @@ pub(crate) unsafe extern "C" fn ObfDereferenceObjectWithTag(
     _tag: u32,
 ) -> isize {
     // SAFETY: per the contract.
-    unsafe { dereference(object.cast()) as isize }
+    isize_from_i64(unsafe { dereference(object.cast()) })
 }
 
 /// [`ObDereferenceObjectDeferDelete`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-obdereferenceobjectdeferdelete):
@@ -4473,7 +4520,8 @@ mod embedded_tests {
             .iter()
             .position(|p| p.load(Ordering::Acquire).is_null())
             .expect("free driver object type slot");
-        let index = FIRST_TYPE_INDEX + (TYPES.len() + slot) as u8;
+        let index = FIRST_TYPE_INDEX
+            + u8::try_from(TYPES.len() + slot).expect("object type index fits in u8");
         let raw = TEST_TYPE.0.get();
         // SAFETY: serialized by `MAKING` during single-threaded selftest.
         unsafe { (*raw).Index = index };
@@ -4538,7 +4586,12 @@ mod embedded_tests {
             }
             // SAFETY: a live object made above.
             let byte = unsafe { (*header(body)).TypeIndex.load(Ordering::Relaxed) };
-            Some((byte, (header(body) as u64 >> 8) as u8))
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "extracting bits 8..16 of header address for TypeIndex obfuscation check"
+            )]
+            let addr_byte = ((header(body) as u64) >> 8) as u8;
+            Some((byte, addr_byte))
         });
         for (body, stored) in bodies.iter().zip(stored) {
             let Some((byte, _)) = stored else { continue };

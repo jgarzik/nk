@@ -197,8 +197,9 @@ pub(crate) unsafe extern "C" fn IoGetDeviceProperty(
     let Some(value) = property(&found, which) else {
         return STATUS_OBJECT_NAME_NOT_FOUND;
     };
+    let value_len = u32::try_from(value.len()).unwrap_or(u32::MAX);
     // SAFETY: `result_length` is a caller-supplied writable output pointer.
-    unsafe { result_length.write_unaligned(value.len() as u32) };
+    unsafe { result_length.write_unaligned(value_len) };
     if value.len() > buffer_length as usize {
         return STATUS_BUFFER_TOO_SMALL;
     }
@@ -482,7 +483,7 @@ pub(crate) unsafe extern "C" fn IoGetDevicePropertyData(
         Ok(pair) => pair,
         Err(status) => return status,
     };
-    report(value.len() as u32, prop_type);
+    report(u32::try_from(value.len()).unwrap_or(u32::MAX), prop_type);
     if value.len() > size as usize {
         return STATUS_BUFFER_TOO_SMALL;
     }
@@ -579,6 +580,17 @@ struct Configuration(core::cell::UnsafeCell<CONFIGURATION_INFORMATION>);
 // writes it after handing its address out.
 unsafe impl Sync for Configuration {}
 
+const CONFIG_INFO_VERSION: u32 = {
+    const { assert!(size_of::<CONFIGURATION_INFORMATION>() <= u32::MAX as usize) };
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "CONFIGURATION_INFORMATION size compile-time asserted to fit in u32"
+    )]
+    {
+        size_of::<CONFIGURATION_INFORMATION>() as u32
+    }
+};
+
 static CONFIGURATION: Configuration =
     Configuration(core::cell::UnsafeCell::new(CONFIGURATION_INFORMATION {
         DiskCount: 0,
@@ -590,7 +602,7 @@ static CONFIGURATION: Configuration =
         ParallelCount: 0,
         AtDiskPrimaryAddressClaimed: 0,
         AtDiskSecondaryAddressClaimed: 0,
-        Version: size_of::<CONFIGURATION_INFORMATION>() as u32,
+        Version: CONFIG_INFO_VERSION,
         MediumChangerCount: 0,
     }));
 

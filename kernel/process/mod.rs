@@ -593,8 +593,10 @@ pub(crate) fn set_information_thread(
             if priority >= 16 {
                 rq.require_privilege(nk_security::token::SE_INC_BASE_PRIORITY_PRIVILEGE)?;
             }
+            let prio_u8 =
+                u8::try_from(priority).map_err(|_| nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER))?;
             with_thread::<thread::ThreadSetLimitedInformation>(rq, thread_handle, |thread| {
-                thread.set_priority(priority as u8);
+                thread.set_priority(prio_u8);
                 STATUS_SUCCESS
             })
         }
@@ -654,10 +656,11 @@ pub(crate) fn set_information_thread(
                     let exp_off = core::mem::offset_of!(nk_ntabi::user::TEB, TlsExpansionSlots);
                     for th_ref in &threads {
                         let state = th_ref.state();
-                        let teb_va = th_ref
-                            .atomic_u64(nk_ntabi::thread::field::TEB)
-                            .load(core::sync::atomic::Ordering::Acquire)
-                            as usize;
+                        let teb_va = crate::rt::usize_from_u64(
+                            th_ref
+                                .atomic_u64(nk_ntabi::thread::field::TEB)
+                                .load(core::sync::atomic::Ordering::Acquire),
+                        );
                         if state == nk_ntabi::thread::state::TERMINATED || teb_va == 0 {
                             continue;
                         }
@@ -685,6 +688,10 @@ pub(crate) fn set_information_thread(
                 return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
             }
             let cpu = information.read::<u32>()?;
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "online CPU count is at most 64"
+            )]
             let online = crate::kcore::smp::online_count() as u32;
             if cpu >= online && cpu != 64 {
                 return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
@@ -703,6 +710,10 @@ pub(crate) fn set_information_thread(
             let raw = information.read::<[u8; 4]>()?;
             let group = u16::from_le_bytes([raw[0], raw[1]]);
             let cpu = u32::from(raw[2]);
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "online CPU count is at most 64"
+            )]
             let online = crate::kcore::smp::online_count() as u32;
             if group != 0 || cpu >= online {
                 return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));

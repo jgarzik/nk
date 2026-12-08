@@ -100,6 +100,20 @@ unsafe impl GlobalAlloc for PoolAllocator {
 #[global_allocator]
 static ALLOCATOR: PoolAllocator = PoolAllocator;
 
+/// Lossless `u64 -> usize` conversion on NK's 64-bit targets (`x86_64` and `aarch64`),
+/// compile-time checked via `assert!(usize::BITS == 64)`.
+#[inline]
+pub(crate) const fn usize_from_u64(v: u64) -> usize {
+    const { assert!(usize::BITS == 64) };
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "NK targets 64-bit platforms exclusively (compile-time asserted)"
+    )]
+    {
+        v as usize
+    }
+}
+
 /// Fallibly allocate an empty `Vec<T>` with capacity for `cap` elements,
 /// returning `STATUS_INSUFFICIENT_RESOURCES` on pool exhaustion.
 pub(crate) fn try_vec_with_capacity<T>(

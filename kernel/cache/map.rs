@@ -307,7 +307,7 @@ unsafe fn initialize(
             let file_ref = unsafe { object::ObRef::<FILE_OBJECT>::new_typed(file) };
             create(scm, file_ref, sizes)
         } else {
-            extend_for(scm, sizes.AllocationSize as u64)
+            extend_for(scm, sizes.AllocationSize.cast_unsigned())
         }
     };
     if let Err(status) = result {
@@ -367,10 +367,12 @@ fn create(
     let raw_file = file.as_ptr();
     // SAFETY: `file` owns a live `FILE_OBJECT`.
     let write_access = unsafe { (*raw_file).WriteAccess } != 0;
-    let size = nk_cache::first_section_size(sizes.AllocationSize as u64, write_access);
+    let size = nk_cache::first_section_size(sizes.AllocationSize.cast_unsigned(), write_access);
     let section = section::create_cache_manager_section(&file, size).map_err(|status| {
-        nk_fsrtl::status::normalize(status as u32, STATUS_UNEXPECTED_MM_CREATE_ERR as u32)
-            as NTSTATUS
+        nk_fsrtl::status::normalize(
+            status.cast_unsigned(),
+            STATUS_UNEXPECTED_MM_CREATE_ERR.cast_unsigned(),
+        ) as NTSTATUS
     })?;
     let size = section.size();
     // SAFETY: the map is ours until it is no longer being created.
@@ -448,8 +450,10 @@ pub(crate) fn extend_for(scm: &Scm, allocation: u64) -> Result<(), NTSTATUS> {
     }
     let size = nk_cache::extended_section_size(allocation);
     let grown = section::extend_section(scm.section(), size).map_err(|status| {
-        nk_fsrtl::status::normalize(status as u32, STATUS_UNEXPECTED_MM_EXTEND_ERR as u32)
-            as NTSTATUS
+        nk_fsrtl::status::normalize(
+            status.cast_unsigned(),
+            STATUS_UNEXPECTED_MM_EXTEND_ERR.cast_unsigned(),
+        ) as NTSTATUS
     })?;
     vacb::grow_index(scm, grown)?;
     let mut m = MASTER.lock();
@@ -570,7 +574,7 @@ unsafe fn uninitialize_cache_map(
     let deleted = match outcome {
         None => {
             if let (Some(t), Some(sop)) = (truncate, sop) {
-                flush::purge_section(sop, Some((t as u64, 0)), false);
+                flush::purge_section(sop, Some((t.cast_unsigned(), 0)), false);
             }
             if !event.is_null() {
                 // SAFETY: the caller's event.
@@ -661,7 +665,7 @@ pub(crate) unsafe fn delete(scm_ptr: *mut Scm) {
         if scm.flags() & flag::TRUNCATE_REQUIRED != 0 {
             flush::purge_section(
                 scm.sop,
-                Some((scm.file_size.peek_acquire() as u64, 0)),
+                Some((scm.file_size.peek_acquire().cast_unsigned(), 0)),
                 false,
             );
         }

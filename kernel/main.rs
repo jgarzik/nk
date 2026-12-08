@@ -10,31 +10,43 @@
 extern crate alloc;
 
 #[macro_use]
+#[deny(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 mod debug;
 #[deny(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 mod alpc;
 mod arch;
+#[deny(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 mod cache;
 #[deny(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 mod executive;
+#[deny(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 mod export;
+#[deny(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 pub(crate) mod foreign;
+#[deny(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 mod fsrtl;
+#[deny(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 mod hal;
 mod io;
 mod kcore;
+#[deny(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 mod loader;
 mod memory;
+#[deny(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 mod object;
+#[deny(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 mod pnp;
 #[deny(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 mod power;
+#[deny(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 mod process;
 #[deny(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 mod registry;
+#[deny(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 mod rt;
 #[deny(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 mod rtl;
+#[deny(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 mod security;
 #[cfg(feature = "selftest")]
 #[allow(clippy::disallowed_methods, clippy::multiple_unsafe_ops_per_block)]
@@ -122,6 +134,7 @@ mod test {
         crate::debug::bugcheck(format_args!("NK boot stage {stage} failed: {why}"))
     }
 }
+#[deny(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 mod hwerror;
 #[deny(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 mod transaction;
@@ -361,6 +374,6 @@ fn run_os_boot(info: &BootInfo) -> ! {
     let exit = init_proc.exit_status();
     cache::lazy::shutdown_flush();
     io::shutdown::shutdown_system();
-    kprintln!("NK-OS-BOOT exit={:#010x}", exit as u32);
+    kprintln!("NK-OS-BOOT exit={:#010x}", exit.cast_unsigned());
     hal::power_off_or_halt()
 }

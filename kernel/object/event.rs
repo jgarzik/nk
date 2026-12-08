@@ -211,7 +211,7 @@ pub(crate) fn open_event(
                 kprintln!(
                     "ob-miss: NtOpenEvent(\"{}\") -> {:#x}",
                     alloc::string::String::from_utf16_lossy(&wide),
-                    status as u32
+                    status.cast_unsigned()
                 );
             }
             return Err(status.into());
@@ -626,7 +626,7 @@ pub(crate) fn open_mutant(
                 kprintln!(
                     "ob-miss: NtOpenMutant(\"{}\") -> {:#x}",
                     alloc::string::String::from_utf16_lossy(&wide),
-                    st as u32
+                    st.cast_unsigned()
                 );
             }
             return Err(st.into());
@@ -830,7 +830,7 @@ pub(crate) fn open_semaphore(
                 kprintln!(
                     "ob-miss: NtOpenSemaphore(\"{}\") -> {:#x}",
                     alloc::string::String::from_utf16_lossy(&wide),
-                    st as u32
+                    st.cast_unsigned()
                 );
             }
             return Err(st.into());
@@ -971,7 +971,7 @@ pub(crate) fn query_mutant(
         abandoned_state: u8,
         _pad: [u8; 2],
     });
-    let needed = size_of::<MutantBasicInformation>() as u32;
+    let needed = u32::try_from(size_of::<MutantBasicInformation>()).unwrap_or(u32::MAX);
     if info_len < needed {
         return_len.write_opt(needed).ok();
         return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
@@ -1079,7 +1079,7 @@ pub(crate) unsafe extern "C" fn IoCreateNotificationEvent(
         return core::ptr::null_mut();
     }
     let oa = OBJECT_ATTRIBUTES {
-        Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+        Length: u32::try_from(size_of::<OBJECT_ATTRIBUTES>()).unwrap_or(u32::MAX),
         RootDirectory: core::ptr::null_mut(),
         ObjectName: event_name.cast_mut(),
         Attributes: 0x40 | 0x80 | handle::OBJ_KERNEL_HANDLE, // OBJ_CASE_INSENSITIVE | OBJ_OPENIF | OBJ_KERNEL_HANDLE
@@ -1110,7 +1110,7 @@ pub(crate) unsafe extern "C" fn IoCreateSynchronizationEvent(
         return core::ptr::null_mut();
     }
     let oa = OBJECT_ATTRIBUTES {
-        Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+        Length: u32::try_from(size_of::<OBJECT_ATTRIBUTES>()).unwrap_or(u32::MAX),
         RootDirectory: core::ptr::null_mut(),
         ObjectName: event_name.cast_mut(),
         Attributes: 0x40 | 0x80 | handle::OBJ_KERNEL_HANDLE,
@@ -1140,7 +1140,7 @@ mod embedded_tests {
         use crate::kcore::{thread, time};
         const EVENT_ALL_ACCESS: u32 = 0x001F_0003;
         let attributes = |flags: u32| OBJECT_ATTRIBUTES {
-            Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+            Length: u32::try_from(size_of::<OBJECT_ATTRIBUTES>()).unwrap_or(u32::MAX),
             RootDirectory: core::ptr::null_mut(),
             ObjectName: core::ptr::null(),
             Attributes: flags,
@@ -1218,9 +1218,10 @@ mod embedded_tests {
         // Named events: temporary, collision, OBJ_OPENIF, ZwOpenEvent,
         // permanent + ZwMakeTemporaryObject, and what is still refused.
         let named: alloc::vec::Vec<u16> = "\\NkNamedEvent".encode_utf16().collect();
+        let name_len = u16::try_from(named.len() * 2).map_err(|_| "event name overflow")?;
         let name = nk_ntabi::io::UNICODE_STRING {
-            Length: (named.len() * 2) as u16,
-            MaximumLength: (named.len() * 2) as u16,
+            Length: name_len,
+            MaximumLength: name_len,
             Buffer: named.as_ptr().cast_mut(),
         };
         let with_name = |flags: u32| OBJECT_ATTRIBUTES {

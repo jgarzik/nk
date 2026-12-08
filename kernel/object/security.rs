@@ -775,7 +775,7 @@ mod embedded_tests {
         if stored() != entries || pool::usage().blocks != blocks {
             return Err("descriptors logged on several processors were left in the store");
         }
-        Ok(threads as u32 * ROUNDS)
+        Ok(u32::try_from(threads).unwrap_or(u32::MAX) * ROUNDS)
     }
 
     /// An object carries a descriptor in its header as a binary would find
