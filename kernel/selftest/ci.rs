@@ -206,8 +206,8 @@ fn verify_ci() -> Result<(), &'static str> {
         if let Some(bytes) = loader::boot_file(candidate) {
             let v = verify_pe_image(bytes, &store, CiPolicy::Strict)
                 .map_err(|_| "real Microsoft-signed driver failed strict CI")?;
-            if v.by != VerifiedBy::TrustedChain {
-                return Err("real Microsoft-signed driver not verified via TrustedChain");
+            if v.by != VerifiedBy::MicrosoftRoot {
+                return Err("real Microsoft-signed driver not verified via MicrosoftRoot");
             }
             if validate_image_header(bytes) != Ok(SE_SIGNING_LEVEL_MICROSOFT) {
                 return Err("validate_image_header did not return SE_SIGNING_LEVEL_MICROSOFT");

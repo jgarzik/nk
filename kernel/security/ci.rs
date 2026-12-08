@@ -36,6 +36,7 @@ struct CiState {
     secure_boot_capable: bool,
     enforced: bool,
     test_signing: bool,
+    dbx_failed: bool,
     db: &'static [u8],
     dbx: &'static [u8],
 }
@@ -69,7 +70,10 @@ pub(crate) fn init(info: &'static BootInfo) {
             &[]
         }
     };
-    if verify_efi_signature_list(raw_dbx).is_err() {
+    let dbx_failed = sb.dbx_failed != 0;
+    if dbx_failed {
+        kprintln!("ci: warning: UEFI dbx capture failed/oversized in nkload; failing closed");
+    } else if verify_efi_signature_list(raw_dbx).is_err() {
         kprintln!(
             "ci: warning: malformed UEFI dbx ({}B); failing closed on verification",
             raw_dbx.len()
@@ -81,6 +85,7 @@ pub(crate) fn init(info: &'static BootInfo) {
         secure_boot_capable,
         enforced,
         test_signing,
+        dbx_failed,
         db,
         dbx: raw_dbx,
     });
@@ -166,10 +171,15 @@ fn active_policy(s: &CiState) -> CiPolicy {
 /// logs rejections.
 pub(crate) fn enforce_driver_image(name: &str, image: &[u8]) -> Result<(), CiError> {
     let Some(s) = state() else {
-        return Ok(());
+        // Fail closed if called before `security::ci::init`.
+        return Err(CiError::UntrustedChain);
     };
     if !s.enforced && !s.test_signing {
         return Ok(());
+    }
+    if s.dbx_failed {
+        kprintln!("ci: rejected driver {name}: UEFI dbx unavailable (fail-closed)");
+        return Err(CiError::MalformedSignatureList);
     }
     let store = trust_store();
     let policy = active_policy(s);
@@ -185,8 +195,10 @@ pub(crate) fn enforce_driver_image(name: &str, image: &[u8]) -> Result<(), CiErr
 #[allow(dead_code)]
 fn signing_level_of(v: Verification) -> u8 {
     match v.by {
-        VerifiedBy::TrustedChain => SE_SIGNING_LEVEL_MICROSOFT,
-        VerifiedBy::UefiDbHash | VerifiedBy::TestSigned => SE_SIGNING_LEVEL_AUTHENTICODE,
+        VerifiedBy::MicrosoftRoot => SE_SIGNING_LEVEL_MICROSOFT,
+        VerifiedBy::UefiDbAnchor | VerifiedBy::UefiDbHash | VerifiedBy::TestSigned => {
+            SE_SIGNING_LEVEL_AUTHENTICODE
+        }
     }
 }
 
@@ -195,13 +207,17 @@ fn signing_level_of(v: Verification) -> u8 {
 /// `SE_SIGNING_LEVEL_*` or `STATUS_INVALID_IMAGE_HASH`.
 #[allow(dead_code)]
 pub(crate) fn validate_image_header(image: &[u8]) -> Result<u8, NTSTATUS> {
+    let Some(s) = state() else {
+        return Err(STATUS_INVALID_IMAGE_HASH);
+    };
+    if s.dbx_failed {
+        return Err(STATUS_INVALID_IMAGE_HASH);
+    }
     let store = trust_store();
-    let policy = state().map_or(CiPolicy::Strict, active_policy);
+    let policy = active_policy(s);
     match verify_pe_image(image, &store, policy) {
         Ok(v) => Ok(signing_level_of(v)),
-        Err(CiError::Unsigned) if state().is_some_and(|s| !s.enforced && !s.test_signing) => {
-            Ok(SE_SIGNING_LEVEL_UNSIGNED)
-        }
+        Err(CiError::Unsigned) if !s.enforced && !s.test_signing => Ok(SE_SIGNING_LEVEL_UNSIGNED),
         Err(_) => Err(STATUS_INVALID_IMAGE_HASH),
     }
 }

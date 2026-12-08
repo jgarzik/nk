@@ -15,6 +15,8 @@ pub(crate) type Status = usize;
 pub(crate) const SUCCESS: Status = 0;
 /// `EFI_BUFFER_TOO_SMALL` (top bit set | 5).
 const BUFFER_TOO_SMALL: Status = (1usize << (usize::BITS - 1)) | 5;
+/// `EFI_NOT_FOUND` (top bit set | 14).
+const NOT_FOUND: Status = (1usize << (usize::BITS - 1)) | 14;
 
 /// `EfiLoaderData`: memory the kernel must treat as in use.
 const LOADER_DATA: u32 = 2;
@@ -485,25 +487,26 @@ impl Boot {
         (st == SUCCESS && size == 1).then_some(val)
     }
 
-    /// Read a UEFI variable into freshly allocated `EfiLoaderData` pages (capped
-    /// at `max_bytes`). Returns `None` if absent, empty, oversized, or OOM.
+    /// Outcome of reading a UEFI variable into `EfiLoaderData` pages.
     fn read_variable_pages(
         &self,
         name: &[u16],
         guid: &Guid,
         max_bytes: usize,
-    ) -> Option<(u64, u64)> {
+    ) -> Result<Option<(u64, u64)>, ()> {
         let rt = self.runtime();
         if rt.is_null() {
-            return None;
+            return Ok(None);
         }
         // SAFETY: `rt` is firmware's live `EFI_RUNTIME_SERVICES` table.
         let hdr_size = unsafe { (*rt).hdr.size } as usize;
         if core::mem::offset_of!(RuntimeServices, get_variable) + size_of::<usize>() > hdr_size {
-            return None;
+            return Ok(None);
         }
         // SAFETY: `get_variable` lies within `rt.hdr.size`.
-        let get_var = unsafe { (*rt).get_variable }?;
+        let Some(get_var) = (unsafe { (*rt).get_variable }) else {
+            return Ok(None);
+        };
         let mut size = 0usize;
         // SAFETY: size-probe call with null data buffer and zero size per UEFI spec.
         let probe = unsafe {
@@ -515,11 +518,16 @@ impl Boot {
                 core::ptr::null_mut(),
             )
         };
+        if probe == NOT_FOUND || (probe == SUCCESS && size == 0) {
+            return Ok(None);
+        }
         if probe != BUFFER_TOO_SMALL || size == 0 || size > max_bytes {
-            return None;
+            return Err(());
         }
         let pages = size.div_ceil(4096);
-        let phys = self.alloc_pages(pages)?;
+        let Some(phys) = self.alloc_pages(pages) else {
+            return Err(());
+        };
         let mut out_size = size;
         // SAFETY: `phys` points to `pages * 4096 >= size` writable identity-mapped bytes.
         let st = unsafe {
@@ -532,9 +540,9 @@ impl Boot {
             )
         };
         if st != SUCCESS || out_size == 0 || out_size > size {
-            return None;
+            return Err(());
         }
-        Some((phys, out_size as u64))
+        Ok(Some((phys, out_size as u64)))
     }
 
     /// Snapshot UEFI Secure Boot state (`SecureBoot`, `SetupMode`) and bounded
@@ -579,17 +587,24 @@ impl Boot {
             sb.setup_mode = u8::from(setup != 0);
         }
         let max_db = usize::try_from(nk_bootinfo::SECURE_BOOT_DB_MAX).unwrap_or(usize::MAX);
-        if let Some((phys, size)) =
+        if let Ok(Some((phys, size))) =
             self.read_variable_pages(&NAME_DB, &EFI_IMAGE_SECURITY_DATABASE, max_db)
         {
             sb.db_phys = phys;
             sb.db_size = size;
         }
-        if let Some((phys, size)) =
-            self.read_variable_pages(&NAME_DBX, &EFI_IMAGE_SECURITY_DATABASE, max_db)
-        {
-            sb.dbx_phys = phys;
-            sb.dbx_size = size;
+        match self.read_variable_pages(&NAME_DBX, &EFI_IMAGE_SECURITY_DATABASE, max_db) {
+            Ok(Some((phys, size))) => {
+                sb.dbx_phys = phys;
+                sb.dbx_size = size;
+            }
+            Ok(None) => {}
+            Err(()) => {
+                // Fail-closed: `dbx` exists in firmware but could not be captured
+                // (e.g. exceeded `SECURE_BOOT_DB_MAX` or read error). Signal the
+                // kernel so Code Integrity never verifies without revocations.
+                sb.dbx_failed = 1;
+            }
         }
         sb
     }

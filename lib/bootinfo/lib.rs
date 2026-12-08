@@ -440,7 +440,10 @@ pub struct SecureBootInfo {
     pub setup_mode: u8,
     /// `1` when firmware exposed `SecureBoot` (Secure Boot capable), else `0`.
     pub capable: u8,
-    pub _pad: [u8; 5],
+    /// `1` when UEFI `dbx` existed in firmware but exceeded [`SECURE_BOOT_DB_MAX`]
+    /// or failed to read (signals kernel Code Integrity to fail closed).
+    pub dbx_failed: u8,
+    pub _pad: [u8; 4],
     /// Page-aligned physical address of the immutable UEFI `db` copy, or `0`.
     pub db_phys: u64,
     /// Byte length of the UEFI `db` copy, or `0`.
@@ -456,7 +459,8 @@ impl SecureBootInfo {
         secure_boot: 0,
         setup_mode: 0,
         capable: 0,
-        _pad: [0; 5],
+        dbx_failed: 0,
+        _pad: [0; 4],
         db_phys: 0,
         db_size: 0,
         dbx_phys: 0,
@@ -472,7 +476,13 @@ impl SecureBootInfo {
     }
 
     pub const fn is_valid(&self) -> bool {
-        if self.secure_boot > 1 || self.setup_mode > 1 || self.capable > 1 {
+        if self.secure_boot > 1 || self.setup_mode > 1 || self.capable > 1 || self.dbx_failed > 1 {
+            return false;
+        }
+        if self.secure_boot > self.capable {
+            return false;
+        }
+        if self.dbx_failed == 1 && (self.dbx_phys != 0 || self.dbx_size != 0) {
             return false;
         }
         if !Self::valid_buf(self.db_phys, self.db_size)
@@ -1502,7 +1512,8 @@ mod tests {
             secure_boot: 1,
             setup_mode: 0,
             capable: 1,
-            _pad: [0; 5],
+            dbx_failed: 0,
+            _pad: [0; 4],
             db_phys: 0x2000_0000,
             db_size: 2048,
             dbx_phys: 0x2000_2000,
@@ -1511,6 +1522,37 @@ mod tests {
         assert!(valid.is_valid());
         assert!(valid.is_enabled());
         assert!(valid.is_capable());
+
+        assert!(
+            !(SecureBootInfo {
+                capable: 0,
+                ..valid
+            })
+            .is_valid()
+        );
+        assert!(
+            !(SecureBootInfo {
+                dbx_failed: 2,
+                ..valid
+            })
+            .is_valid()
+        );
+        assert!(
+            !(SecureBootInfo {
+                dbx_failed: 1,
+                ..valid
+            })
+            .is_valid()
+        );
+        assert!(
+            (SecureBootInfo {
+                dbx_failed: 1,
+                dbx_phys: 0,
+                dbx_size: 0,
+                ..valid
+            })
+            .is_valid()
+        );
 
         // Reject invalid flag values, unaligned addresses, oversized buffers, or orphan phys.
         assert!(
