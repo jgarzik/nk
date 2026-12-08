@@ -67,28 +67,50 @@ pub(crate) unsafe extern "C" fn HalGetMessageRoutingInfo(
     request: *const HAL_MESSAGE_ROUTING_REQUEST,
     routing: *mut HAL_MESSAGE_ROUTING,
 ) -> NTSTATUS {
-    // SAFETY: per the contract; the driver's memory, read and written
-    // field by field. Only the fields Windows writes are written.
-    unsafe {
-        let kind = (&raw const (*request).Kind).read_unaligned();
-        let target = (&raw const (*request).Target).read_unaligned();
-        let mode = (&raw const (*request).DestinationMode).read_unaligned();
-        if !message_routable(kind, target.Mask as u64, target.Group, mode, smp::online()) {
-            return STATUS_INVALID_PARAMETER;
-        }
-        (&raw mut (*routing).Count).write_unaligned(1);
-        if kind == HAL_MESSAGE_KIND_MESSAGE {
-            (&raw mut (*routing).Type).write_unaligned(HAL_ROUTING_MESSAGE);
-            (&raw mut (*routing).AddressHigh)
-                .write_unaligned((&raw const (*request).AddressHigh).read_unaligned());
-            (&raw mut (*routing).AddressLow)
-                .write_unaligned((&raw const (*request).AddressLow).read_unaligned());
-            (&raw mut (*routing).Data)
-                .write_unaligned(u32::from((&raw const (*request).Data).read_unaligned()));
-        } else {
-            (&raw mut (*routing).Type).write_unaligned(HAL_ROUTING_REQUEST);
-            (&raw mut (*routing).AddressLow).write_unaligned(mode);
-        }
+    // SAFETY: `request` is a readable `HAL_MESSAGE_ROUTING_REQUEST` per `HalGetMessageRoutingInfo`'s contract.
+    let req = unsafe { request.read_unaligned() };
+    if !message_routable(
+        req.Kind,
+        req.Target.Mask as u64,
+        req.Target.Group,
+        req.DestinationMode,
+        smp::online(),
+    ) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let write_field = |offset: usize, value: u32| {
+        let slot = routing.wrapping_byte_add(offset).cast::<u32>();
+        // SAFETY: `offset` is a `u32` field offset inside `HAL_MESSAGE_ROUTING`, and
+        // `routing` points to a writable `0x60`-byte `HAL_MESSAGE_ROUTING` per caller contract.
+        unsafe { slot.write_unaligned(value) };
+    };
+    write_field(core::mem::offset_of!(HAL_MESSAGE_ROUTING, Count), 1);
+    if req.Kind == HAL_MESSAGE_KIND_MESSAGE {
+        write_field(
+            core::mem::offset_of!(HAL_MESSAGE_ROUTING, Type),
+            HAL_ROUTING_MESSAGE,
+        );
+        write_field(
+            core::mem::offset_of!(HAL_MESSAGE_ROUTING, AddressHigh),
+            req.AddressHigh,
+        );
+        write_field(
+            core::mem::offset_of!(HAL_MESSAGE_ROUTING, AddressLow),
+            req.AddressLow,
+        );
+        write_field(
+            core::mem::offset_of!(HAL_MESSAGE_ROUTING, Data),
+            u32::from(req.Data),
+        );
+    } else {
+        write_field(
+            core::mem::offset_of!(HAL_MESSAGE_ROUTING, Type),
+            HAL_ROUTING_REQUEST,
+        );
+        write_field(
+            core::mem::offset_of!(HAL_MESSAGE_ROUTING, AddressLow),
+            req.DestinationMode,
+        );
     }
     STATUS_SUCCESS
 }
@@ -124,86 +146,98 @@ pub(crate) unsafe extern "C" fn HalGetMemoryCachingRequirements(
 /// is refused; no range has a caching requirement.
 pub(crate) fn test() -> Result<(), &'static str> {
     let processors = smp::online_count() as u32;
-    // SAFETY: every pointer is to a local.
-    unsafe {
-        let mut seen = [0u32; platform::MAX_CPUS];
-        for number in 0..processors {
-            let mut id = u32::MAX;
-            if HalGetProcessorIdByNtNumber(number, &raw mut id) != STATUS_SUCCESS {
-                return Err("a processor has no identifier");
-            }
-            if u64::from(id) != platform::get().cpus()[number as usize].hw_id
-                || seen[..number as usize].contains(&id)
-            {
-                return Err("a processor's identifier is not its own");
-            }
-            seen[number as usize] = id;
+    let mut seen = [0u32; platform::MAX_CPUS];
+    let get_proc_id = |number: u32, id: &mut u32| {
+        // SAFETY: `id` is a valid mutable local `u32`.
+        unsafe { HalGetProcessorIdByNtNumber(number, &raw mut *id) }
+    };
+    for number in 0..processors {
+        let mut id = u32::MAX;
+        if get_proc_id(number, &mut id) != STATUS_SUCCESS {
+            return Err("a processor has no identifier");
         }
-        let mut id = 0x5A5A;
-        if HalGetProcessorIdByNtNumber(processors, &raw mut id) != STATUS_INVALID_PARAMETER
-            || id != 0x5A5A
+        if u64::from(id) != platform::get().cpus()[number as usize].hw_id
+            || seen[..number as usize].contains(&id)
         {
-            return Err("a processor there is not has an identifier");
+            return Err("a processor's identifier is not its own");
         }
+        seen[number as usize] = id;
+    }
+    let mut id = 0x5A5A;
+    if get_proc_id(processors, &mut id) != STATUS_INVALID_PARAMETER || id != 0x5A5A {
+        return Err("a processor there is not has an identifier");
+    }
 
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "selftest initializes C ABI HAL_MESSAGE_ROUTING_REQUEST"
-        )]
-        let mut request = core::mem::zeroed::<HAL_MESSAGE_ROUTING_REQUEST>();
-        request.Target.Mask = 1 << (processors - 1);
-        request.DestinationMode = nk_hal::interrupt::DESTINATION_PHYSICAL;
-        request.AddressHigh = 0x1234_5678;
-        request.AddressLow = 0xFEE0_1000;
-        request.Data = 0x4142;
-        let mut routing = [0xA5A5_A5A5u32; 0x60 / 4];
-        let answer = (&raw mut routing).cast::<HAL_MESSAGE_ROUTING>();
-        if HalGetMessageRoutingInfo(&raw const request, answer) != STATUS_SUCCESS {
-            return Err("a message for one processor was not routed");
+    let mut request = HAL_MESSAGE_ROUTING_REQUEST {
+        Kind: HAL_MESSAGE_KIND_MESSAGE,
+        Unread: [0; 3],
+        Target: nk_ntabi::interrupt::GROUP_AFFINITY {
+            Mask: 1 << (processors - 1),
+            Group: 0,
+            Reserved: [0; 3],
+        },
+        DestinationMode: nk_hal::interrupt::DESTINATION_PHYSICAL,
+        Unread2: 0,
+        AddressHigh: 0x1234_5678,
+        AddressLow: 0xFEE0_1000,
+        Data: 0x4142,
+    };
+    let mut routing = [0xA5A5_A5A5u32; 0x60 / 4];
+    let route = |req: &HAL_MESSAGE_ROUTING_REQUEST, out: &mut [u32; 0x60 / 4]| {
+        let answer = (&raw mut *out).cast::<HAL_MESSAGE_ROUTING>();
+        // SAFETY: `req` is an initialized local request and `out` is a writable `0x60`-byte buffer.
+        unsafe { HalGetMessageRoutingInfo(&raw const *req, answer) }
+    };
+    if route(&request, &mut routing) != STATUS_SUCCESS {
+        return Err("a message for one processor was not routed");
+    }
+    let written = [
+        (0, 1),
+        (2, HAL_ROUTING_MESSAGE),
+        (20, 0xFEE0_1000),
+        (21, 0x1234_5678),
+        (22, 0x4142),
+    ];
+    for (word, value) in routing.iter().enumerate() {
+        let expected = written
+            .iter()
+            .find(|(at, _)| *at == word)
+            .map_or(0xA5A5_A5A5, |(_, value)| *value);
+        if *value != expected {
+            return Err("a routed message is not its own address and data, and nothing else");
         }
-        let written = [
-            (0, 1),
-            (2, HAL_ROUTING_MESSAGE),
-            (20, 0xFEE0_1000),
-            (21, 0x1234_5678),
-            (22, 0x4142),
-        ];
-        for (word, value) in routing.iter().enumerate() {
-            let expected = written
-                .iter()
-                .find(|(at, _)| *at == word)
-                .map_or(0xA5A5_A5A5, |(_, value)| *value);
-            if *value != expected {
-                return Err("a routed message is not its own address and data, and nothing else");
-            }
-        }
-        request.Kind = nk_ntabi::interrupt::HAL_MESSAGE_KIND_REQUEST;
-        request.Target.Mask = smp::online() as usize;
-        if HalGetMessageRoutingInfo(&raw const request, answer) != STATUS_SUCCESS
-            || (routing[2], routing[20]) != (HAL_ROUTING_REQUEST, 1)
-        {
-            return Err("a request for every processor was not answered with its mode");
-        }
-        let before = routing;
-        request.DestinationMode = 2;
-        let logical = HalGetMessageRoutingInfo(&raw const request, answer);
-        request.DestinationMode = 1;
-        request.Target.Mask = 1usize.checked_shl(processors).unwrap_or(0);
-        let absent = HalGetMessageRoutingInfo(&raw const request, answer);
-        if (logical, absent) != (STATUS_INVALID_PARAMETER, STATUS_INVALID_PARAMETER)
-            || routing != before
-        {
-            return Err("a message that cannot be routed was not refused untouched");
-        }
+    }
+    request.Kind = nk_ntabi::interrupt::HAL_MESSAGE_KIND_REQUEST;
+    request.Target.Mask = smp::online() as usize;
+    if route(&request, &mut routing) != STATUS_SUCCESS
+        || (routing[2], routing[20]) != (HAL_ROUTING_REQUEST, 1)
+    {
+        return Err("a request for every processor was not answered with its mode");
+    }
+    let before = routing;
+    request.DestinationMode = 2;
+    let logical = route(&request, &mut routing);
+    request.DestinationMode = 1;
+    request.Target.Mask = 1usize.checked_shl(processors).unwrap_or(0);
+    let absent = route(&request, &mut routing);
+    if (logical, absent) != (STATUS_INVALID_PARAMETER, STATUS_INVALID_PARAMETER)
+        || routing != before
+    {
+        return Err("a message that cannot be routed was not refused untouched");
+    }
 
-        let mut caching = 7u32;
-        if HalGetMemoryCachingRequirements(0x1000, 0x1000, &raw mut caching) != STATUS_UNSUCCESSFUL
-            || caching != 0
-            || HalGetMemoryCachingRequirements(0x1000, 0x1000, core::ptr::null_mut())
-                != STATUS_INVALID_PARAMETER
-        {
-            return Err("a range was given a caching requirement, or none was not said");
-        }
+    let mut caching = 7u32;
+    // SAFETY: `caching` is a writable local `u32`.
+    let non_null_status =
+        unsafe { HalGetMemoryCachingRequirements(0x1000, 0x1000, &raw mut caching) };
+    // SAFETY: null `caching` pointer is explicitly permitted and rejected with `STATUS_INVALID_PARAMETER`.
+    let null_status =
+        unsafe { HalGetMemoryCachingRequirements(0x1000, 0x1000, core::ptr::null_mut()) };
+    if non_null_status != STATUS_UNSUCCESSFUL
+        || caching != 0
+        || null_status != STATUS_INVALID_PARAMETER
+    {
+        return Err("a range was given a caching requirement, or none was not said");
     }
     Ok(())
 }

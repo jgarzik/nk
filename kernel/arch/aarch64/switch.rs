@@ -866,11 +866,10 @@ pub(crate) fn new_context(
         pan_clear: 0,
     };
     // SAFETY: `stack` is uniquely borrowed (`&mut KernelStack`) and mapped for
-    // at least `KERNEL_STACK_SIZE` bytes; `[sp, stack.top())` lies inside it.
-    unsafe {
-        (sp as *mut SwitchFrame).write(frame);
-        (sentinel as *mut [u64; 2]).write([0, 0]);
-    }
+    // at least `KERNEL_STACK_SIZE` bytes; `sp` is aligned and inside it.
+    unsafe { (sp as *mut SwitchFrame).write(frame) };
+    // SAFETY: `sentinel` lies inside the exclusively borrowed `stack`.
+    unsafe { (sentinel as *mut [u64; 2]).write([0, 0]) };
     sp
 }
 

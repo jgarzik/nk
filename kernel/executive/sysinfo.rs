@@ -1139,19 +1139,36 @@ pub(crate) unsafe extern "C" fn RtlQueryModuleInformation(
         AuxAnswer::TooSmall(length) => (STATUS_BUFFER_TOO_SMALL, length),
         AuxAnswer::Written(length) => {
             for (index, module) in list.iter().enumerate() {
-                // SAFETY: per the contract and the answer: the buffer
-                // holds every module at this size, and is aligned.
-                unsafe {
-                    let entry = buffer
-                        .cast::<u8>()
-                        .add(index * size_per_module as usize)
-                        .cast::<AUX_MODULE_EXTENDED_INFO>();
-                    (&raw mut (*entry).ImageBase).write(module.base as *mut c_void);
-                    if size_per_module == rules::AUX_EXTENDED {
-                        (&raw mut (*entry).ImageSize).write(module.size);
-                        (&raw mut (*entry).FileNameOffset).write(module.file_name);
-                        (&raw mut (*entry).FullPathName).write(module.path);
-                    }
+                let entry = buffer
+                    .cast::<u8>()
+                    .wrapping_add(index * size_per_module as usize);
+                let base_slot = entry
+                    .wrapping_add(core::mem::offset_of!(AUX_MODULE_EXTENDED_INFO, ImageBase))
+                    .cast::<*mut c_void>();
+                // SAFETY: caller buffer is aligned and holds `list.len()` entries of `size_per_module`.
+                unsafe { base_slot.write(module.base as *mut c_void) };
+                if size_per_module == rules::AUX_EXTENDED {
+                    let size_slot = entry
+                        .wrapping_add(core::mem::offset_of!(AUX_MODULE_EXTENDED_INFO, ImageSize))
+                        .cast::<u32>();
+                    // SAFETY: `size_per_module == AUX_EXTENDED`, so `ImageSize` lies within the entry.
+                    unsafe { size_slot.write(module.size) };
+                    let offset_slot = entry
+                        .wrapping_add(core::mem::offset_of!(
+                            AUX_MODULE_EXTENDED_INFO,
+                            FileNameOffset
+                        ))
+                        .cast::<u16>();
+                    // SAFETY: `size_per_module == AUX_EXTENDED`, so `FileNameOffset` lies within the entry.
+                    unsafe { offset_slot.write(module.file_name) };
+                    let path_slot = entry
+                        .wrapping_add(core::mem::offset_of!(
+                            AUX_MODULE_EXTENDED_INFO,
+                            FullPathName
+                        ))
+                        .cast::<[u8; nk_ntabi::sysinfo::MODULE_PATH_LENGTH]>();
+                    // SAFETY: `size_per_module == AUX_EXTENDED`, so `FullPathName` lies within the entry.
+                    unsafe { path_slot.write(module.path) };
                 }
             }
             (STATUS_SUCCESS, length)
@@ -1175,18 +1192,21 @@ pub(crate) unsafe extern "C" fn PsGetVersion(
     csd_version: *mut UNICODE_STRING,
 ) -> u8 {
     let (major_version, minor_version, build_number) = rtl::VERSION;
-    // SAFETY: per the contract.
-    unsafe {
-        if !major.is_null() {
-            major.write_unaligned(major_version);
-        }
-        if !minor.is_null() {
-            minor.write_unaligned(minor_version);
-        }
-        if !build.is_null() {
-            build.write_unaligned(build_number & 0xFFFF);
-        }
-        if !csd_version.is_null() {
+    if !major.is_null() {
+        // SAFETY: caller guarantees non-null `major` is writable.
+        unsafe { major.write_unaligned(major_version) };
+    }
+    if !minor.is_null() {
+        // SAFETY: caller guarantees non-null `minor` is writable.
+        unsafe { minor.write_unaligned(minor_version) };
+    }
+    if !build.is_null() {
+        // SAFETY: caller guarantees non-null `build` is writable.
+        unsafe { build.write_unaligned(build_number & 0xFFFF) };
+    }
+    if !csd_version.is_null() {
+        // SAFETY: caller guarantees non-null `csd_version` is writable.
+        unsafe {
             csd_version.write_unaligned(UNICODE_STRING {
                 Length: 0,
                 MaximumLength: 0,
@@ -1445,31 +1465,73 @@ pub(crate) fn set_system_information(
                 ))
             })
             .flatten();
+            let img_slot = info_ptr
+                .wrapping_byte_add(core::mem::offset_of!(
+                    SYSTEM_GDI_DRIVER_INFORMATION,
+                    ImageAddress
+                ))
+                .cast::<*mut c_void>();
             // SAFETY: `info_ptr` is a writable kernel `SYSTEM_GDI_DRIVER_INFORMATION`.
-            unsafe {
-                (&raw mut (*info_ptr).ImageAddress).write_unaligned(base);
-                (&raw mut (*info_ptr).SectionPointer).write_unaligned(section);
-                if let Some((entry_va, export_va, img_len)) = meta {
-                    if let Some(ev) = entry_va {
-                        (&raw mut (*info_ptr).EntryPoint).write_unaligned(
-                            core::ptr::with_exposed_provenance_mut(u64_to_usize(ev)),
-                        );
+            unsafe { img_slot.write_unaligned(base) };
+            let sec_slot = info_ptr
+                .wrapping_byte_add(core::mem::offset_of!(
+                    SYSTEM_GDI_DRIVER_INFORMATION,
+                    SectionPointer
+                ))
+                .cast::<*mut c_void>();
+            // SAFETY: `info_ptr` is a writable kernel `SYSTEM_GDI_DRIVER_INFORMATION`.
+            unsafe { sec_slot.write_unaligned(section) };
+            if let Some((entry_va, export_va, img_len)) = meta {
+                if let Some(ev) = entry_va {
+                    let ep_slot = info_ptr
+                        .wrapping_byte_add(core::mem::offset_of!(
+                            SYSTEM_GDI_DRIVER_INFORMATION,
+                            EntryPoint
+                        ))
+                        .cast::<*mut c_void>();
+                    // SAFETY: `info_ptr` is a writable kernel `SYSTEM_GDI_DRIVER_INFORMATION`.
+                    unsafe {
+                        ep_slot.write_unaligned(core::ptr::with_exposed_provenance_mut(
+                            u64_to_usize(ev),
+                        ));
                     }
-                    if let Some(xv) = export_va {
-                        (&raw mut (*info_ptr).ExportSectionPointer).write_unaligned(
-                            core::ptr::with_exposed_provenance_mut(u64_to_usize(xv)),
-                        );
-                    }
-                    (&raw mut (*info_ptr).ImageLength).write_unaligned(img_len);
                 }
+                if let Some(xv) = export_va {
+                    let exp_slot = info_ptr
+                        .wrapping_byte_add(core::mem::offset_of!(
+                            SYSTEM_GDI_DRIVER_INFORMATION,
+                            ExportSectionPointer
+                        ))
+                        .cast::<*mut c_void>();
+                    // SAFETY: `info_ptr` is a writable kernel `SYSTEM_GDI_DRIVER_INFORMATION`.
+                    unsafe {
+                        exp_slot.write_unaligned(core::ptr::with_exposed_provenance_mut(
+                            u64_to_usize(xv),
+                        ));
+                    }
+                }
+                let len_slot = info_ptr
+                    .wrapping_byte_add(core::mem::offset_of!(
+                        SYSTEM_GDI_DRIVER_INFORMATION,
+                        ImageLength
+                    ))
+                    .cast::<u32>();
+                // SAFETY: `info_ptr` is a writable kernel `SYSTEM_GDI_DRIVER_INFORMATION`.
+                unsafe { len_slot.write_unaligned(img_len) };
             }
         }
         if crate::debug::trace_miss() {
             // SAFETY: `driver_name_ptr` is a valid kernel `UNICODE_STRING`.
             let units = unsafe { crate::rtl::copy_unicode(driver_name_ptr) };
             let name = crate::rt::try_utf16_lossy(&units).unwrap_or_default();
-            // SAFETY: `info_ptr` is readable.
-            let img_addr = unsafe { (&raw const (*info_ptr).ImageAddress).read_unaligned() };
+            let img_slot = info_ptr
+                .wrapping_byte_add(core::mem::offset_of!(
+                    SYSTEM_GDI_DRIVER_INFORMATION,
+                    ImageAddress
+                ))
+                .cast::<*mut c_void>();
+            // SAFETY: `info_ptr` is a readable kernel `SYSTEM_GDI_DRIVER_INFORMATION`.
+            let img_addr = unsafe { img_slot.read_unaligned() };
             crate::debug::print(format_args!(
                 "gdi-load: class={class} {name} -> {st:#x} base={img_addr:p}\n",
             ));

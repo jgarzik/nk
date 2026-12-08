@@ -670,12 +670,12 @@ pub(crate) fn dispatcher_context(
 /// # Safety
 /// Both point to dispatcher contexts of the dispatcher's.
 pub(crate) unsafe fn take_over(mine: *mut DispatcherContext, theirs: *const DispatcherContext) {
-    // SAFETY: per the contract.
-    unsafe {
-        let target = (*mine).TargetIp;
-        mine.copy_from_nonoverlapping(theirs, 1);
-        (*mine).TargetIp = target;
-    }
+    // SAFETY: caller guarantees `mine` points to an initialized `DispatcherContext`.
+    let target = unsafe { (*mine).TargetIp };
+    // SAFETY: caller guarantees `mine` and `theirs` point to distinct, valid `DispatcherContext` records.
+    unsafe { mine.copy_from_nonoverlapping(theirs, 1) };
+    // SAFETY: `mine` remains a valid, initialized `DispatcherContext` after the copy.
+    unsafe { (*mine).TargetIp = target };
 }
 
 /// Where an unwind is to resume, as the dispatcher context says.

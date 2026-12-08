@@ -807,11 +807,10 @@ extern "C" fn trap_handler(frame: &mut Frame, vector: u64) -> u8 {
     if from_user && vector & 3 == 0 {
         if class == Some(EC_SVC64) {
             let frame_ptr = core::ptr::from_mut(frame);
-            // SAFETY: EL0 `svc` at PASSIVE_LEVEL; `frame_ptr` points to the live EL0 `Frame`.
-            let disp = unsafe {
-                super::enable_interrupts();
-                super::user::syscall_dispatch(frame_ptr)
-            };
+            // SAFETY: EL0 `svc` runs at PASSIVE_LEVEL with no masked-IRQ guard held.
+            unsafe { super::enable_interrupts() };
+            // SAFETY: `frame_ptr` points to the live EL0 `Frame` on this thread's kernel stack.
+            let disp = unsafe { super::user::syscall_dispatch(frame_ptr) };
             super::disable_interrupts();
             return disp;
         }

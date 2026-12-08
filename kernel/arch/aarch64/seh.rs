@@ -660,12 +660,12 @@ pub(crate) fn dispatcher_context(
 /// # Safety
 /// Both point to dispatcher contexts of the dispatcher's.
 pub(crate) unsafe fn take_over(mine: *mut DispatcherContext, theirs: *const DispatcherContext) {
-    // SAFETY: per the contract.
-    unsafe {
-        let target = (*mine).TargetPc;
-        mine.copy_from_nonoverlapping(theirs, 1);
-        (*mine).TargetPc = target;
-    }
+    // SAFETY: caller guarantees `mine` points to an initialized `DispatcherContext`.
+    let target = unsafe { (*mine).TargetPc };
+    // SAFETY: caller guarantees `mine` and `theirs` point to distinct, valid `DispatcherContext` records.
+    unsafe { mine.copy_from_nonoverlapping(theirs, 1) };
+    // SAFETY: `mine` remains a valid, initialized `DispatcherContext` after the copy.
+    unsafe { (*mine).TargetPc = target };
 }
 
 /// Where an unwind is to resume, as the dispatcher context says.
@@ -688,9 +688,13 @@ pub(crate) fn unwound_to_call(dispatcher: &DispatcherContext) -> bool {
 /// # Safety
 /// `dispatcher` is the context a language handler was called with.
 pub(crate) unsafe fn block_frame(dispatcher: &DispatcherContext, _frame: u64) -> u64 {
-    // SAFETY: per the contract, it points to the frame's preserved
-    // registers, x19 first, so x29 is the eleventh.
-    unsafe { dispatcher.NonVolatileRegisters.cast::<u64>().add(10).read() }
+    let slot = dispatcher
+        .NonVolatileRegisters
+        .cast::<u64>()
+        .wrapping_add(10);
+    // SAFETY: caller guarantees `dispatcher` is a live handler context whose
+    // `NonVolatileRegisters` array holds preserved x19..=x29 (x29 at index 10).
+    unsafe { slot.read() }
 }
 
 /// The program counter a handler looks its scopes up by: the call

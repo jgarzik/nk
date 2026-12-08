@@ -149,14 +149,13 @@ pub(crate) fn get_next_thread(
         0
     } else {
         let prev = handle::lookup::<thread::Thread, handle::NoAccess>(thread_handle, rq)?;
-        // SAFETY: `prev` holds a live `ETHREAD`.
-        let cid = unsafe {
-            prev.as_ptr()
-                .cast::<u8>()
-                .add(nk_ntabi::thread::CID)
-                .cast::<[u64; 2]>()
-                .read_unaligned()
-        };
+        let cid_slot = prev
+            .as_ptr()
+            .cast::<u8>()
+            .wrapping_add(nk_ntabi::thread::CID)
+            .cast::<[u64; 2]>();
+        // SAFETY: `prev` holds a live `ETHREAD`; `CID` is immutable after creation.
+        let cid = unsafe { cid_slot.read_unaligned() };
         if cid[0] != target_pid {
             return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
         }
@@ -165,14 +164,13 @@ pub(crate) fn get_next_thread(
     let (_, threads) = super::cid::snapshot_all();
     let mut best: Option<(u64, usize)> = None;
     for (idx, t) in threads.iter().enumerate() {
-        // SAFETY: `t` holds a live `ETHREAD`.
-        let cid = unsafe {
-            t.as_ptr()
-                .cast::<u8>()
-                .add(nk_ntabi::thread::CID)
-                .cast::<[u64; 2]>()
-                .read_unaligned()
-        };
+        let cid_slot = t
+            .as_ptr()
+            .cast::<u8>()
+            .wrapping_add(nk_ntabi::thread::CID)
+            .cast::<[u64; 2]>();
+        // SAFETY: `t` holds a live `ETHREAD`; `CID` is immutable after creation.
+        let cid = unsafe { cid_slot.read_unaligned() };
         if cid[0] == target_pid && cid[1] > after_tid && best.is_none_or(|(btid, _)| cid[1] < btid)
         {
             best = Some((cid[1], idx));
@@ -629,14 +627,15 @@ fn set_process_tls_information(
     let mut live_tebs: Vec<(usize, u64)> = Vec::new();
     for th_ref in &threads {
         let th = th_ref.as_ptr();
-        // SAFETY: `th_ref` keeps `th` alive.
-        let (state, teb, tid) = unsafe {
-            (
-                thread::object_field::<u8>(th, thread_layout::STATE).read(),
-                thread::object_field::<*mut TEB>(th, thread_layout::TEB).read(),
-                thread::object_field::<[u64; 2]>(th, thread_layout::CID).read()[1],
-            )
-        };
+        let state_slot = thread::object_field::<u8>(th, thread_layout::STATE);
+        // SAFETY: `th_ref` keeps `th` alive for this `STATE` byte read.
+        let state = unsafe { state_slot.read() };
+        let teb_slot = thread::object_field::<*mut TEB>(th, thread_layout::TEB);
+        // SAFETY: `th_ref` keeps `th` alive for this `TEB` pointer read.
+        let teb = unsafe { teb_slot.read() };
+        let cid_slot = thread::object_field::<[u64; 2]>(th, thread_layout::CID);
+        // SAFETY: `th_ref` keeps `th` alive for this `CID` read.
+        let tid = unsafe { cid_slot.read() }[1];
         if state != thread_layout::state::TERMINATED && !teb.is_null() {
             live_tebs.push((teb as usize, tid));
         }

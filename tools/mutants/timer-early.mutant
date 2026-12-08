@@ -3,5 +3,5 @@
 scenario: x86_64
 fails: timer.shared-bucket
 file: lib/kcore/lib.rs
-replace:             if head.is_null() || due_of(head) > now {
-with:             if head.is_null() {
+replace:         if head.is_null() || due_of(head) > now {
+with:         if head.is_null() {

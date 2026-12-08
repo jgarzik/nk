@@ -172,18 +172,19 @@ impl Drop for SessionRef {
 /// # Safety
 /// `dead` has been removed from [`SESSIONS`] and its `reference_count` reached `0`.
 unsafe fn teardown_and_free(dead: *mut Session) {
-    // SAFETY: exclusive ownership; no process or `SessionRef` points to `dead`.
-    unsafe {
-        let sid = (*dead).session_id;
-        let pdpt = (*dead).pdpt;
-        (*dead).win32_callout.store(0, Ordering::Release);
-        crate::syscall::shadow::drain_session_tables(&(*dead).shadow_tables);
-        crate::rtl::heap::tear_down_session_heaps(&(*dead).region_heaps);
-        crate::loader::on_session_exit(sid, pdpt);
-        crate::memory::session::tear_down_views(pdpt, &(*dead).views);
-        crate::memory::session::free_session_pdpt(pdpt);
-        drop(Box::from_raw(dead));
-    }
+    // SAFETY: caller guarantees exclusive ownership after removal from `SESSIONS`
+    // and `reference_count == 0`; reclaim the `Box` so field accesses are safe.
+    let dead = unsafe { Box::from_raw(dead) };
+    let sid = dead.session_id;
+    let pdpt = dead.pdpt;
+    dead.win32_callout.store(0, Ordering::Release);
+    crate::syscall::shadow::drain_session_tables(&dead.shadow_tables);
+    crate::rtl::heap::tear_down_session_heaps(&dead.region_heaps);
+    crate::loader::on_session_exit(sid, pdpt);
+    crate::memory::session::tear_down_views(pdpt, &dead.views);
+    // SAFETY: all views and loader state referencing `pdpt` have been torn down above.
+    unsafe { crate::memory::session::free_session_pdpt(pdpt) };
+    drop(dead);
 }
 
 /// Table of live sessions (Session 0 lives for the life of the machine;
@@ -271,12 +272,11 @@ unsafe fn release_session_for_process(sess: *mut Session) {
     }
     let detached: Option<*mut Session> = {
         let mut table = SESSIONS.lock();
-        // SAFETY: `sess` is kept alive by our `process_refs` count until decremented here.
-        let (sid, prev) = unsafe {
-            let prev = *(*sess).process_refs.get(&table);
-            (*sess).process_refs.set(&mut table, prev - 1);
-            ((*sess).session_id, prev)
-        };
+        // SAFETY: `sess` is kept alive by our `process_refs` count while `SESSIONS` is locked.
+        let sess_ref = unsafe { &*sess };
+        let prev = *sess_ref.process_refs.get(&table);
+        sess_ref.process_refs.set(&mut table, prev - 1);
+        let sid = sess_ref.session_id;
         if sid != 0 && prev == 1 {
             let addr = sess.addr();
             if let Some(pos) = table
@@ -431,8 +431,10 @@ pub(crate) fn set_process_session(proc: &super::process::Process, session_id: u3
         let _guard = space.lock();
         let prev = proc.session_slot().swap(sess.cast(), Ordering::AcqRel);
         proc.set_session_id_opt(Some(session_id));
-        // SAFETY: `sess` was just acquired with a live `process_refs` pin.
-        unsafe { arch::set_session_pdpt(space.root_cap(), Some((*sess).pdpt)) };
+        // SAFETY: `sess` was just acquired with a live `process_refs` pin; `pdpt` is immutable.
+        let pdpt = unsafe { (*sess).pdpt };
+        // SAFETY: `space.root_cap()` is a live process PML4 and `pdpt` stays live until detached.
+        unsafe { arch::set_session_pdpt(space.root_cap(), Some(pdpt)) };
         prev
     } else {
         let prev = proc.session_slot().swap(sess.cast(), Ordering::AcqRel);

@@ -4,5 +4,5 @@
 scenario: x86_64
 fails: ex.pushlock.readers
 file: kernel/executive/pushlock.rs
-replace:                         Wake::All => true,
-with:                         Wake::All => taken.is_null(),
+replace:                     Wake::All => true,
+with:                     Wake::All => taken.is_null(),

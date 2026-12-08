@@ -342,17 +342,23 @@ pub(crate) fn align_area(buf: *mut u8) -> *mut u8 {
 /// # Safety
 /// `area` is 64-byte aligned and points to at least [`MAX_AREA_SIZE`] writable bytes.
 pub(crate) unsafe fn init_area(area: *mut u8) {
-    // SAFETY: per the contract.
-    unsafe {
-        core::ptr::write_bytes(area, 0, MAX_AREA_SIZE);
-        area.cast::<u16>().write(INITIAL_FPCSR);
-        area.add(0x18).cast::<u32>().write(INITIAL_MXCSR);
-        area.add(0x1C).cast::<u32>().write(caps().mxcsr_mask);
-        if use_xsave() {
-            // Mark legacy x87 + SSE present so XRSTOR loads our FCW/MXCSR and
-            // zeroes any enabled extended components (e.g. AVX YMMH).
-            area.add(0x200).cast::<u64>().write(XSTATE_MASK_LEGACY);
-        }
+    // SAFETY: caller guarantees `area` is 64-byte aligned and writable for `MAX_AREA_SIZE` bytes.
+    unsafe { core::ptr::write_bytes(area, 0, MAX_AREA_SIZE) };
+    // SAFETY: offset 0 is 2-byte aligned inside the 64-byte-aligned `area`.
+    unsafe { area.cast::<u16>().write(INITIAL_FPCSR) };
+    let mxcsr_slot = area.wrapping_add(0x18).cast::<u32>();
+    // SAFETY: offset 0x18 is 4-byte aligned inside `area`.
+    unsafe { mxcsr_slot.write(INITIAL_MXCSR) };
+    let mxcsr_mask_slot = area.wrapping_add(0x1C).cast::<u32>();
+    let mxcsr_mask = caps().mxcsr_mask;
+    // SAFETY: offset 0x1C is 4-byte aligned inside `area`.
+    unsafe { mxcsr_mask_slot.write(mxcsr_mask) };
+    if use_xsave() {
+        // Mark legacy x87 + SSE present so XRSTOR loads our FCW/MXCSR and
+        // zeroes any enabled extended components (e.g. AVX YMMH).
+        let xstate_bv_slot = area.wrapping_add(0x200).cast::<u64>();
+        // SAFETY: offset 0x200 is 8-byte aligned inside the XSAVE header of `area`.
+        unsafe { xstate_bv_slot.write(XSTATE_MASK_LEGACY) };
     }
 }
 
@@ -380,9 +386,10 @@ pub(crate) unsafe fn restore(area: *mut u8) {
 /// `area` is 64-byte aligned and points to at least [`area_size()`] writable bytes.
 unsafe fn save_mask_raw(area: *mut u8, mask: u64) {
     let rf = mask & enabled_mask();
-    // SAFETY: per the contract; `USE_XSAVE` is only true when `CR4.OSXSAVE` is set.
-    unsafe {
-        if use_xsave() {
+    if use_xsave() {
+        // SAFETY: caller guarantees `area` is 64-byte aligned and writable for `area_size()`
+        // bytes; `use_xsave()` is only true when `CR4.OSXSAVE` is set.
+        unsafe {
             core::arch::asm!(
                 "xsave64 [{p}]",
                 p = in(reg) area,
@@ -390,7 +397,10 @@ unsafe fn save_mask_raw(area: *mut u8, mask: u64) {
                 in("edx") (rf >> 32) as u32,
                 options(nostack),
             );
-        } else {
+        }
+    } else {
+        // SAFETY: caller guarantees `area` is 64-byte aligned and writable for at least 512 bytes.
+        unsafe {
             core::arch::asm!(
                 "fxsave64 [{p}]",
                 p = in(reg) area,
@@ -406,9 +416,10 @@ unsafe fn save_mask_raw(area: *mut u8, mask: u64) {
 /// `area` is 64-byte aligned and holds a valid save image for `mask & enabled_mask()`.
 unsafe fn restore_mask_raw(area: *mut u8, mask: u64) {
     let rf = mask & enabled_mask();
-    // SAFETY: per the contract; `USE_XSAVE` is only true when `CR4.OSXSAVE` is set.
-    unsafe {
-        if use_xsave() {
+    if use_xsave() {
+        // SAFETY: caller guarantees `area` is 64-byte aligned with a valid XSAVE image;
+        // `use_xsave()` is only true when `CR4.OSXSAVE` is set.
+        unsafe {
             core::arch::asm!(
                 "xrstor64 [{p}]",
                 p = in(reg) area,
@@ -416,7 +427,10 @@ unsafe fn restore_mask_raw(area: *mut u8, mask: u64) {
                 in("edx") (rf >> 32) as u32,
                 options(nostack),
             );
-        } else {
+        }
+    } else {
+        // SAFETY: caller guarantees `area` is 64-byte aligned with a valid FXSAVE image.
+        unsafe {
             core::arch::asm!(
                 "fxrstor64 [{p}]",
                 p = in(reg) area,
@@ -432,13 +446,12 @@ unsafe fn restore_mask_raw(area: *mut u8, mask: u64) {
 /// `page` points to the mapped `KUSER_SHARED_DATA` page.
 pub(crate) unsafe fn write_kusd_features(page: *mut u8) {
     let mask = caps().pf_mask;
-    // SAFETY: per the contract; `SHARED_PROCESSOR_FEATURES + 64 <= 4096`.
-    unsafe {
-        let base = page.add(SHARED_PROCESSOR_FEATURES);
-        for idx in 0..64 {
-            base.add(idx)
-                .write_volatile(u8::from((mask >> idx) & 1 != 0));
-        }
+    let base = page.wrapping_add(SHARED_PROCESSOR_FEATURES);
+    for idx in 0..64 {
+        let slot = base.wrapping_add(idx);
+        // SAFETY: caller guarantees `page` is the mapped 4 KiB `KUSER_SHARED_DATA` page
+        // and `SHARED_PROCESSOR_FEATURES + 64 <= 4096`.
+        unsafe { slot.write_volatile(u8::from((mask >> idx) & 1 != 0)) };
     }
 }
 
@@ -480,13 +493,12 @@ pub(crate) unsafe fn write_kusd_xstate(page: *mut u8) {
         };
         cfg.AllFeatures[2] = sz;
     }
-    // SAFETY: per the contract; `SHARED_XSTATE` is 8-byte aligned inside the
-    // 4 KiB page and `SHARED_XSTATE + size_of::<XSTATE_CONFIGURATION>() <= 4096`.
-    unsafe {
-        page.add(SHARED_XSTATE)
-            .cast::<XSTATE_CONFIGURATION>()
-            .write(cfg);
-    }
+    let slot = page
+        .wrapping_add(SHARED_XSTATE)
+        .cast::<XSTATE_CONFIGURATION>();
+    // SAFETY: caller guarantees `page` is the mapped 4 KiB `KUSER_SHARED_DATA` page;
+    // `SHARED_XSTATE` is 8-byte aligned and fits within the page.
+    unsafe { slot.write(cfg) };
 }
 
 #[cfg(feature = "selftest")]
@@ -523,7 +535,7 @@ pub(crate) fn self_test() -> Result<(), &'static str> {
 
         fn avx_clobber_thread(arg: usize) {
             let val: [u64; 4] = [0x5555_5555_5555_5555; 4];
-            // SAFETY: AVX is enabled in XCR0; clobbering `ymm6` inside this
+            // SAFETY: AVX is enabled in XCR0; clobbering `ymm6`/`ymm7` inside this
             // thread must not affect any other thread's saved `ymm6`.
             unsafe {
                 core::arch::asm!(
@@ -532,7 +544,10 @@ pub(crate) fn self_test() -> Result<(), &'static str> {
                     p = in(reg) val.as_ptr(),
                     options(readonly, nostack),
                 );
-                let _ = arg;
+            }
+            let _ = arg;
+            // SAFETY: AVX is enabled in XCR0; clear upper YMM lanes before exit.
+            unsafe {
                 core::arch::asm!("vzeroupper", options(nomem, nostack));
             }
         }
@@ -547,40 +562,56 @@ pub(crate) fn self_test() -> Result<(), &'static str> {
                 p = in(reg) pattern.as_ptr(),
                 options(readonly, nostack),
             );
-            let status = crate::kcore::time::KeSaveExtendedProcessorState(mask, &raw mut save_rec);
-            if status != nk_ntabi::status::STATUS_SUCCESS {
-                core::arch::asm!("vzeroupper", options(nomem, nostack));
-                return Err("KeSaveExtendedProcessorState failed for enabled mask");
-            }
+        }
+        // SAFETY: `save_rec` is a valid stack-allocated `XSTATE_SAVE` record.
+        let status =
+            unsafe { crate::kcore::time::KeSaveExtendedProcessorState(mask, &raw mut save_rec) };
+        if status != nk_ntabi::status::STATUS_SUCCESS {
+            // SAFETY: AVX is enabled in XCR0; clear upper YMM lanes on error exit.
+            unsafe { core::arch::asm!("vzeroupper", options(nomem, nostack)) };
+            return Err("KeSaveExtendedProcessorState failed for enabled mask");
+        }
+        // SAFETY: AVX is enabled in XCR0; clobber `ymm6` to test restore.
+        unsafe {
             core::arch::asm!(
                 "vmovdqu ymm6, [{p}]",
                 p = in(reg) clobber.as_ptr(),
                 options(readonly, nostack),
             );
-            crate::kcore::time::KeRestoreExtendedProcessorState(&raw mut save_rec);
+        }
+        // SAFETY: `save_rec` was populated by the matching `KeSaveExtendedProcessorState` call above.
+        unsafe { crate::kcore::time::KeRestoreExtendedProcessorState(&raw mut save_rec) };
+        // SAFETY: AVX is enabled in XCR0; read back `ymm6` into `after_restore`.
+        unsafe {
             core::arch::asm!(
                 "vmovdqu [{p}], ymm6",
                 p = in(reg) after_restore.as_mut_ptr(),
                 options(nostack),
             );
-            // Spawn a thread pinned to our current processor so it MUST
-            // context-switch on this CPU, clobber `ymm6`, and switch back.
-            let cpu_mask = 1u64 << crate::kcore::pcr::current_processor();
-            let other = crate::kcore::thread::create_referenced(
-                avx_clobber_thread,
-                0,
-                crate::kcore::thread::NORMAL_PRIORITY + 1,
-                cpu_mask,
-            )?;
-            let _ = crate::kcore::wait::wait(Some(other.cast()), None);
-            crate::object::object::dereference(other.cast());
+        }
+        // Spawn a thread pinned to our current processor so it MUST
+        // context-switch on this CPU, clobber `ymm6`, and switch back.
+        let cpu_mask = 1u64 << crate::kcore::pcr::current_processor();
+        let other = crate::kcore::thread::create_referenced(
+            avx_clobber_thread,
+            0,
+            crate::kcore::thread::NORMAL_PRIORITY + 1,
+            cpu_mask,
+        )?;
+        // SAFETY: `other` is a live referenced `KTHREAD` dispatcher object.
+        let _ = unsafe { crate::kcore::wait::wait(Some(other.cast()), None) };
+        // SAFETY: release the reference returned by `create_referenced`.
+        unsafe { crate::object::object::dereference(other.cast()) };
+        // SAFETY: AVX is enabled in XCR0; read back `ymm6` after context switch.
+        unsafe {
             core::arch::asm!(
                 "vmovdqu [{p}], ymm6",
                 p = in(reg) after_switch.as_mut_ptr(),
                 options(nostack),
             );
-            core::arch::asm!("vzeroupper", options(nomem, nostack));
         }
+        // SAFETY: AVX is enabled in XCR0; clear upper YMM lanes before returning.
+        unsafe { core::arch::asm!("vzeroupper", options(nomem, nostack)) };
         if after_restore != pattern {
             return Err("KeRestoreExtendedProcessorState did not restore YMM6");
         }
@@ -592,23 +623,32 @@ pub(crate) fn self_test() -> Result<(), &'static str> {
         let pattern: [u64; 2] = [0x1122_3344_5566_7788, 0xCAFE_BABE_DEAD_BEEF];
         let clobber: [u64; 2] = [0x5555_5555_5555_5555; 2];
         let mut after = [0u64; 2];
-        // SAFETY: SSE2 is baseline on x86-64; save/restore preserves `xmm6`.
+        // SAFETY: SSE2 is baseline on x86-64; load test pattern into callee-saved `xmm6`.
         unsafe {
             core::arch::asm!(
                 "movdqu xmm6, [{p}]",
                 p = in(reg) pattern.as_ptr(),
                 options(readonly, nostack),
             );
-            let status = crate::kcore::time::KeSaveExtendedProcessorState(mask, &raw mut save_rec);
-            if status != nk_ntabi::status::STATUS_SUCCESS {
-                return Err("KeSaveExtendedProcessorState failed for legacy mask");
-            }
+        }
+        // SAFETY: `save_rec` is a valid stack-allocated `XSTATE_SAVE` record.
+        let status =
+            unsafe { crate::kcore::time::KeSaveExtendedProcessorState(mask, &raw mut save_rec) };
+        if status != nk_ntabi::status::STATUS_SUCCESS {
+            return Err("KeSaveExtendedProcessorState failed for legacy mask");
+        }
+        // SAFETY: SSE2 is baseline on x86-64; clobber `xmm6` to test restore.
+        unsafe {
             core::arch::asm!(
                 "movdqu xmm6, [{p}]",
                 p = in(reg) clobber.as_ptr(),
                 options(readonly, nostack),
             );
-            crate::kcore::time::KeRestoreExtendedProcessorState(&raw mut save_rec);
+        }
+        // SAFETY: `save_rec` was populated by the matching `KeSaveExtendedProcessorState` call above.
+        unsafe { crate::kcore::time::KeRestoreExtendedProcessorState(&raw mut save_rec) };
+        // SAFETY: SSE2 is baseline on x86-64; read back `xmm6` into `after`.
+        unsafe {
             core::arch::asm!(
                 "movdqu [{p}], xmm6",
                 p = in(reg) after.as_mut_ptr(),

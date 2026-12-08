@@ -90,8 +90,9 @@ fn call<R>(service: impl FnOnce() -> R) -> R {
 unsafe fn name_of(name: *const u16) -> [u16; NAME_UNITS] {
     let mut copy = [0u16; NAME_UNITS];
     for (index, slot) in copy.iter_mut().enumerate() {
-        // SAFETY: kernel-mode caller contract.
-        let unit = unsafe { name.add(index).read_unaligned() };
+        let unit_ptr = name.wrapping_add(index);
+        // SAFETY: `name` is a NUL-terminated UTF-16 string per `name_of`'s contract, and we stop at the first 0.
+        let unit = unsafe { unit_ptr.read_unaligned() };
         if unit == 0 {
             return copy;
         }
@@ -184,43 +185,46 @@ pub(crate) unsafe extern "C" fn NtGetEnvironmentVariableEx(
     if !has_firmware() {
         return STATUS_NOT_IMPLEMENTED;
     }
-    // SAFETY: kernel-mode caller contract; stage into kernel memory before
-    // `firmware_call` switches to `SYSTEM_CR3`.
-    unsafe {
-        let name = name_of(name);
-        let guid = vendor_guid.read_unaligned();
-        let room = value_length.read_unaligned() as usize;
-        if room != 0 && value.is_null() {
-            return STATUS_INVALID_PARAMETER;
-        }
-        // Always pass a kernel-space buffer to firmware so UEFI runs against
-        // non-paged kernel memory under `SYSTEM_CR3`.
-        let mut kbuf: Vec<u8> = Vec::new();
-        if room != 0 {
-            if kbuf.try_reserve_exact(room).is_err() {
-                return STATUS_INSUFFICIENT_RESOURCES;
-            }
-            kbuf.resize(room, 0);
-        }
-        let dst = if room == 0 {
-            core::ptr::null_mut()
-        } else {
-            kbuf.as_mut_ptr().cast()
-        };
-        let (status, size, found) = get(&name, &guid, dst, room);
-        if status == 0 && size != 0 {
-            let to_copy = size.min(room);
-            core::ptr::copy_nonoverlapping(kbuf.as_ptr(), value.cast(), to_copy);
-        }
-        value_length.write_unaligned(size as u32);
-        if !attributes.is_null() {
-            attributes.write_unaligned(found.unwrap_or(0xDEAD_BEEF));
-        }
-        if status == u64::MAX {
-            return STATUS_NOT_IMPLEMENTED;
-        }
-        rules::nt_status(status)
+    // SAFETY: `name` is a NUL-terminated UTF-16 string per `NtGetEnvironmentVariableEx`'s contract.
+    let name = unsafe { name_of(name) };
+    // SAFETY: `vendor_guid` is readable per `NtGetEnvironmentVariableEx`'s contract.
+    let guid = unsafe { vendor_guid.read_unaligned() };
+    // SAFETY: `value_length` is readable per `NtGetEnvironmentVariableEx`'s contract.
+    let room = unsafe { value_length.read_unaligned() } as usize;
+    if room != 0 && value.is_null() {
+        return STATUS_INVALID_PARAMETER;
     }
+    // Always pass a kernel-space buffer to firmware so UEFI runs against
+    // non-paged kernel memory under `SYSTEM_CR3`.
+    let mut kbuf: Vec<u8> = Vec::new();
+    if room != 0 {
+        if kbuf.try_reserve_exact(room).is_err() {
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+        kbuf.resize(room, 0);
+    }
+    let dst = if room == 0 {
+        core::ptr::null_mut()
+    } else {
+        kbuf.as_mut_ptr().cast()
+    };
+    // SAFETY: `kbuf` is a non-paged kernel buffer writable for `room` bytes (or null when `room == 0`).
+    let (status, size, found) = unsafe { get(&name, &guid, dst, room) };
+    if status == 0 && size != 0 {
+        let to_copy = size.min(room);
+        // SAFETY: `to_copy <= room` and `value` is writable for `room` bytes per `NtGetEnvironmentVariableEx`'s contract.
+        unsafe { core::ptr::copy_nonoverlapping(kbuf.as_ptr(), value.cast(), to_copy) };
+    }
+    // SAFETY: `value_length` is writable per `NtGetEnvironmentVariableEx`'s contract.
+    unsafe { value_length.write_unaligned(size as u32) };
+    if !attributes.is_null() {
+        // SAFETY: `attributes` is non-null and writable per `NtGetEnvironmentVariableEx`'s contract.
+        unsafe { attributes.write_unaligned(found.unwrap_or(0xDEAD_BEEF)) };
+    }
+    if status == u64::MAX {
+        return STATUS_NOT_IMPLEMENTED;
+    }
+    rules::nt_status(status)
 }
 
 /// `NtQuerySystemEnvironmentValueEx`: query a UEFI runtime firmware variable
@@ -347,12 +351,12 @@ pub(crate) unsafe extern "C" fn NtQueryEnvironmentVariableInfoEx(
         )
     }));
     if nk_ntabi::status::nt_success(st) {
-        // SAFETY: kernel-mode caller contract.
-        unsafe {
-            maximum_storage.write_unaligned(k_max_storage);
-            remaining_storage.write_unaligned(k_rem_storage);
-            maximum_variable_size.write_unaligned(k_max_var);
-        }
+        // SAFETY: `maximum_storage` is writable per `NtQueryEnvironmentVariableInfoEx`'s contract.
+        unsafe { maximum_storage.write_unaligned(k_max_storage) };
+        // SAFETY: `remaining_storage` is writable per `NtQueryEnvironmentVariableInfoEx`'s contract.
+        unsafe { remaining_storage.write_unaligned(k_rem_storage) };
+        // SAFETY: `maximum_variable_size` is writable per `NtQueryEnvironmentVariableInfoEx`'s contract.
+        unsafe { maximum_variable_size.write_unaligned(k_max_var) };
     }
     st
 }
@@ -416,25 +420,27 @@ pub(crate) unsafe extern "C" fn HalEnumerateEnvironmentVariablesEx(
     {
         return STATUS_INVALID_PARAMETER;
     }
-    // SAFETY: per the contract; the caller's memory is copied in and
-    // out, and no reference to it is ever made.
-    unsafe {
-        let length = buffer_length.read_unaligned() as usize;
-        let mut copy: Vec<u8> = Vec::new();
-        if copy.try_reserve_exact(length).is_err() {
-            return STATUS_INSUFFICIENT_RESOURCES;
-        }
-        if length != 0 {
-            core::ptr::copy_nonoverlapping(buffer.cast_const(), copy.as_mut_ptr(), length);
-            copy.set_len(length);
-        }
-        let (status, used) = rules::enumerate(&mut Firmware { next }, information_class, &mut copy);
-        if length != 0 {
-            core::ptr::copy_nonoverlapping(copy.as_ptr(), buffer, length);
-        }
-        buffer_length.write_unaligned(used);
-        status
+    // SAFETY: `buffer_length` is readable per `HalEnumerateEnvironmentVariablesEx`'s contract.
+    let length = unsafe { buffer_length.read_unaligned() } as usize;
+    let mut copy: Vec<u8> = Vec::new();
+    if copy.try_reserve_exact(length).is_err() {
+        return STATUS_INSUFFICIENT_RESOURCES;
     }
+    if length != 0 {
+        copy.resize(length, 0);
+        // SAFETY: `buffer` is readable for `length` bytes per `HalEnumerateEnvironmentVariablesEx`'s contract,
+        // and `copy` is a distinct newly allocated kernel `Vec` of `length` bytes.
+        unsafe { core::ptr::copy_nonoverlapping(buffer.cast_const(), copy.as_mut_ptr(), length) };
+    }
+    let (status, used) = rules::enumerate(&mut Firmware { next }, information_class, &mut copy);
+    if length != 0 {
+        // SAFETY: `buffer` is writable for `length` bytes per `HalEnumerateEnvironmentVariablesEx`'s contract,
+        // and `copy` is a distinct kernel `Vec` of `length` bytes.
+        unsafe { core::ptr::copy_nonoverlapping(copy.as_ptr(), buffer, length) };
+    }
+    // SAFETY: `buffer_length` is writable per `HalEnumerateEnvironmentVariablesEx`'s contract.
+    unsafe { buffer_length.write_unaligned(used) };
+    status
 }
 
 /// `HalSetEnvironmentVariableEx`: write the firmware variable `name`
@@ -465,20 +471,21 @@ pub(crate) unsafe extern "C" fn HalSetEnvironmentVariableEx(
     }
     let attributes =
         attributes | rules::VARIABLE_BOOTSERVICE_ACCESS | rules::VARIABLE_RUNTIME_ACCESS;
-    // SAFETY: per the contract.
-    unsafe {
-        let name = name_of(name);
-        let guid = vendor_guid.read_unaligned();
-        let mut status = if attributes & rules::VARIABLE_APPEND_WRITE == 0 {
-            set(&name, &guid, 0, 0, core::ptr::null())
-        } else {
-            STATUS_INVALID_PARAMETER
-        };
-        if value_length != 0 {
-            status = set(&name, &guid, attributes, value_length as usize, value);
-        }
-        status
+    // SAFETY: `name` is a NUL-terminated UTF-16 string per `HalSetEnvironmentVariableEx`'s contract.
+    let name = unsafe { name_of(name) };
+    // SAFETY: `vendor_guid` is readable per `HalSetEnvironmentVariableEx`'s contract.
+    let guid = unsafe { vendor_guid.read_unaligned() };
+    let mut status = if attributes & rules::VARIABLE_APPEND_WRITE == 0 {
+        // SAFETY: deleting passes zero length with a null pointer.
+        unsafe { set(&name, &guid, 0, 0, core::ptr::null()) }
+    } else {
+        STATUS_INVALID_PARAMETER
+    };
+    if value_length != 0 {
+        // SAFETY: `value` is readable for `value_length` bytes per `HalSetEnvironmentVariableEx`'s contract.
+        status = unsafe { set(&name, &guid, attributes, value_length as usize, value) };
     }
+    status
 }
 
 // ---- tests --------------------------------------------------------------
@@ -563,13 +570,14 @@ mod embedded_tests {
 
         // What cannot be asked.
         let (mut total, mut left, mut one) = (0u64, 0u64, 0u64);
-        // SAFETY: three locals.
-        let (info, refused) = unsafe {
-            (
-                NtQueryEnvironmentVariableInfoEx(1, &raw mut total, &raw mut left, &raw mut one),
-                NtQueryEnvironmentVariableInfoEx(6, &raw mut total, &raw mut left, &raw mut one),
-            )
+        let mut query_info = |attrs: u32| {
+            // SAFETY: `total`, `left`, and `one` are writable local `u64`s.
+            unsafe {
+                NtQueryEnvironmentVariableInfoEx(attrs, &raw mut total, &raw mut left, &raw mut one)
+            }
         };
+        let info = query_info(1);
+        let refused = query_info(6);
         if info != STATUS_SUCCESS || total == 0 || left > total || one == 0 {
             return Err("the firmware's room for variables was not reported");
         }
@@ -578,27 +586,17 @@ mod embedded_tests {
         }
         let mut misaligned = [0u32; 8];
         let mut length = 16u32;
-        // SAFETY: locals; the buffer's address is off by one on purpose,
-        // and is refused before it is used.
-        let bad = unsafe {
-            [
-                HalEnumerateEnvironmentVariablesEx(
-                    3,
-                    misaligned.as_mut_ptr().cast(),
-                    &raw mut length,
-                ),
-                HalEnumerateEnvironmentVariablesEx(
-                    0,
-                    misaligned.as_mut_ptr().cast(),
-                    &raw mut length,
-                ),
-                HalEnumerateEnvironmentVariablesEx(
-                    1,
-                    misaligned.as_mut_ptr().cast::<u8>().add(1),
-                    &raw mut length,
-                ),
-            ]
+        let enum_bad = |class: u32, ptr: *mut u8, len: &mut u32| {
+            // SAFETY: `ptr` points into local `misaligned` (or deliberately unaligned by 1 byte,
+            // rejected before dereference) and `len` is a writable local `u32`.
+            unsafe { HalEnumerateEnvironmentVariablesEx(class, ptr, &raw mut *len) }
         };
+        let base_ptr = misaligned.as_mut_ptr().cast::<u8>();
+        let bad = [
+            enum_bad(3, base_ptr, &mut length),
+            enum_bad(0, base_ptr, &mut length),
+            enum_bad(1, base_ptr.wrapping_add(1), &mut length),
+        ];
         if bad != [STATUS_INVALID_PARAMETER; 3] || length != 16 {
             return Err("an enumeration of no known kind, or into a misaligned buffer, was made");
         }

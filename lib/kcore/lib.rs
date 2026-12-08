@@ -500,15 +500,22 @@ impl Fifo {
     /// `link` points to a writable `Link` that is in no queue and stays
     /// valid until it is popped or removed.
     pub unsafe fn push(&mut self, link: *mut Link) {
-        // SAFETY: per the contract; `tail`, when set, is a link still in
-        // the queue and so still valid.
-        unsafe {
-            (&raw mut (*link).next).write(core::ptr::null_mut());
-            if self.tail.is_null() {
-                self.head = link;
-            } else {
-                (&raw mut (*self.tail).next).write(link);
-            }
+        let next_slot = link
+            .wrapping_byte_add(core::mem::offset_of!(Link, next))
+            .cast::<*mut Link>();
+        // SAFETY: caller guarantees `link` points to a writable `Link` not in
+        // any queue.
+        unsafe { next_slot.write(core::ptr::null_mut()) };
+        if self.tail.is_null() {
+            self.head = link;
+        } else {
+            let tail_next = self
+                .tail
+                .wrapping_byte_add(core::mem::offset_of!(Link, next))
+                .cast::<*mut Link>();
+            // SAFETY: `self.tail` is a live `Link` currently queued in `self`,
+            // exclusively accessed under the queue lock.
+            unsafe { tail_next.write(link) };
         }
         self.tail = link;
     }
@@ -518,8 +525,12 @@ impl Fifo {
     /// # Safety
     /// As [`Fifo::push`].
     pub unsafe fn push_front(&mut self, link: *mut Link) {
-        // SAFETY: per the contract.
-        unsafe { (&raw mut (*link).next).write(self.head) };
+        let next_slot = link
+            .wrapping_byte_add(core::mem::offset_of!(Link, next))
+            .cast::<*mut Link>();
+        // SAFETY: caller guarantees `link` points to a writable `Link` not in
+        // any queue.
+        unsafe { next_slot.write(self.head) };
         if self.head.is_null() {
             self.tail = link;
         }
@@ -533,8 +544,12 @@ impl Fifo {
     pub unsafe fn pop(&mut self) -> *mut Link {
         let link = self.head;
         if !link.is_null() {
-            // SAFETY: per the contract.
-            self.head = unsafe { (&raw const (*link).next).read() };
+            let next_slot = link
+                .wrapping_byte_add(core::mem::offset_of!(Link, next))
+                .cast::<*mut Link>();
+            // SAFETY: `link` is a live `Link` in the queue whose `next` field
+            // was initialized when queued.
+            self.head = unsafe { next_slot.read() };
             if self.head.is_null() {
                 self.tail = core::ptr::null_mut();
             }
@@ -550,22 +565,29 @@ impl Fifo {
     pub unsafe fn remove(&mut self, link: *mut Link) -> bool {
         let (mut before, mut at) = (core::ptr::null_mut::<Link>(), self.head);
         while !at.is_null() {
-            // SAFETY: per the contract, `at` and `before` are valid.
-            unsafe {
-                let next = (&raw const (*at).next).read();
-                if at == link {
-                    if before.is_null() {
-                        self.head = next;
-                    } else {
-                        (&raw mut (*before).next).write(next);
-                    }
-                    if self.tail == at {
-                        self.tail = before;
-                    }
-                    return true;
+            let at_next = at
+                .wrapping_byte_add(core::mem::offset_of!(Link, next))
+                .cast::<*mut Link>();
+            // SAFETY: `at` is a live `Link` in the queue whose `next` field
+            // was initialized when queued.
+            let next = unsafe { at_next.read() };
+            if at == link {
+                if before.is_null() {
+                    self.head = next;
+                } else {
+                    let before_next = before
+                        .wrapping_byte_add(core::mem::offset_of!(Link, next))
+                        .cast::<*mut Link>();
+                    // SAFETY: `before` is a live `Link` preceding `at` in the
+                    // queue, exclusively accessed under the queue lock.
+                    unsafe { before_next.write(next) };
                 }
-                (before, at) = (at, next);
+                if self.tail == at {
+                    self.tail = before;
+                }
+                return true;
             }
+            (before, at) = (at, next);
         }
         false
     }
@@ -1197,8 +1219,9 @@ impl<T> BootOnce<T> {
         // accesses `value` until `state` becomes `READY`.
         unsafe { (*self.value.get()).write(value) };
         self.state.store(Self::READY, Ordering::Release);
-        // SAFETY: `value` was just initialized and is immutable for `&self`.
-        Ok(unsafe { (*self.value.get()).assume_init_ref() })
+        // SAFETY: `value` was just initialized, `MaybeUninit<T>` is
+        // `#[repr(transparent)]`, and the value is immutable for `&self`.
+        Ok(unsafe { &*self.value.get().cast::<T>() })
     }
 
     /// Initialize the cell once, panicking (bugchecking in kernel) if already
@@ -1215,8 +1238,9 @@ impl<T> BootOnce<T> {
     pub fn try_get(&self) -> Option<&T> {
         (self.state.load(Ordering::Acquire) == Self::READY).then(|| {
             // SAFETY: `Acquire` load of `READY` synchronizes with the `Release`
-            // store in `try_init` after initializing `value`.
-            unsafe { (*self.value.get()).assume_init_ref() }
+            // store in `try_init` after initializing `value`, and
+            // `MaybeUninit<T>` is `#[repr(transparent)]`.
+            unsafe { &*self.value.get().cast::<T>() }
         })
     }
 
@@ -1239,8 +1263,9 @@ impl<T> BootOnce<T> {
         loop {
             match self.state.load(Ordering::Acquire) {
                 Self::READY => {
-                    // SAFETY: `READY` was stored with `Release` after writing `value`.
-                    return unsafe { (*self.value.get()).assume_init_ref() };
+                    // SAFETY: `READY` was stored with `Release` after writing
+                    // `value`, and `MaybeUninit<T>` is `#[repr(transparent)]`.
+                    return unsafe { &*self.value.get().cast::<T>() };
                 }
                 Self::UNINIT => {
                     if self
@@ -1268,8 +1293,9 @@ impl<T> BootOnce<T> {
                         // accesses `value` until `state` becomes `READY`.
                         unsafe { (*self.value.get()).write(val) };
                         self.state.store(Self::READY, Ordering::Release);
-                        // SAFETY: `value` was just initialized and is immutable for `&self`.
-                        return unsafe { (*self.value.get()).assume_init_ref() };
+                        // SAFETY: `value` was just initialized, `MaybeUninit<T>`
+                        // is `#[repr(transparent)]`, and it is immutable for `&self`.
+                        return unsafe { &*self.value.get().cast::<T>() };
                     }
                 }
                 _ => core::hint::spin_loop(),
@@ -1524,30 +1550,45 @@ impl ReadyQueues {
     /// taken; every queued link is valid. `priority` is below 32.
     pub unsafe fn insert(&mut self, entry: *mut ListEntry, priority: u8, front: bool) {
         let (head, tail) = self.queues[usize::from(priority)];
-        // SAFETY: per the contract.
-        unsafe {
-            if front {
+        if front {
+            // SAFETY: caller guarantees `entry` is a writable `ListEntry` not
+            // in any queue.
+            unsafe {
                 entry.write(ListEntry {
                     next: head,
                     prev: core::ptr::null_mut(),
                 });
-                if head.is_null() {
-                    self.queues[usize::from(priority)] = (entry, entry);
-                } else {
-                    (&raw mut (*head).prev).write(entry);
-                    self.queues[usize::from(priority)].0 = entry;
-                }
+            }
+            if head.is_null() {
+                self.queues[usize::from(priority)] = (entry, entry);
             } else {
+                let head_prev = head
+                    .wrapping_byte_add(core::mem::offset_of!(ListEntry, prev))
+                    .cast::<*mut ListEntry>();
+                // SAFETY: `head` is a live `ListEntry` at the front of this
+                // queue, exclusively accessed under the scheduler lock.
+                unsafe { head_prev.write(entry) };
+                self.queues[usize::from(priority)].0 = entry;
+            }
+        } else {
+            // SAFETY: caller guarantees `entry` is a writable `ListEntry` not
+            // in any queue.
+            unsafe {
                 entry.write(ListEntry {
                     next: core::ptr::null_mut(),
                     prev: tail,
                 });
-                if tail.is_null() {
-                    self.queues[usize::from(priority)] = (entry, entry);
-                } else {
-                    (&raw mut (*tail).next).write(entry);
-                    self.queues[usize::from(priority)].1 = entry;
-                }
+            }
+            if tail.is_null() {
+                self.queues[usize::from(priority)] = (entry, entry);
+            } else {
+                let tail_next = tail
+                    .wrapping_byte_add(core::mem::offset_of!(ListEntry, next))
+                    .cast::<*mut ListEntry>();
+                // SAFETY: `tail` is a live `ListEntry` at the back of this
+                // queue, exclusively accessed under the scheduler lock.
+                unsafe { tail_next.write(entry) };
+                self.queues[usize::from(priority)].1 = entry;
             }
         }
         self.summary |= 1 << priority;
@@ -1559,19 +1600,28 @@ impl ReadyQueues {
     /// As `insert`, except that `entry` is in the queue of `priority`.
     pub unsafe fn remove(&mut self, entry: *mut ListEntry, priority: u8) {
         let queue = &mut self.queues[usize::from(priority)];
-        // SAFETY: per the contract.
-        unsafe {
-            let ListEntry { next, prev } = entry.read();
-            if prev.is_null() {
-                queue.0 = next;
-            } else {
-                (&raw mut (*prev).next).write(next);
-            }
-            if next.is_null() {
-                queue.1 = prev;
-            } else {
-                (&raw mut (*next).prev).write(prev);
-            }
+        // SAFETY: caller guarantees `entry` is a live `ListEntry` currently
+        // queued at `priority`.
+        let ListEntry { next, prev } = unsafe { entry.read() };
+        if prev.is_null() {
+            queue.0 = next;
+        } else {
+            let prev_next = prev
+                .wrapping_byte_add(core::mem::offset_of!(ListEntry, next))
+                .cast::<*mut ListEntry>();
+            // SAFETY: `prev` is a live `ListEntry` preceding `entry` in this
+            // queue, exclusively accessed under the scheduler lock.
+            unsafe { prev_next.write(next) };
+        }
+        if next.is_null() {
+            queue.1 = prev;
+        } else {
+            let next_prev = next
+                .wrapping_byte_add(core::mem::offset_of!(ListEntry, prev))
+                .cast::<*mut ListEntry>();
+            // SAFETY: `next` is a live `ListEntry` following `entry` in this
+            // queue, exclusively accessed under the scheduler lock.
+            unsafe { next_prev.write(prev) };
         }
         if queue.0.is_null() {
             self.summary &= !(1 << priority);
@@ -1598,8 +1648,11 @@ impl ReadyQueues {
                 if admit(entry) {
                     return Some((entry, priority));
                 }
-                // SAFETY: per the contract.
-                entry = unsafe { (&raw const (*entry).next).read() };
+                let entry_next = entry
+                    .wrapping_byte_add(core::mem::offset_of!(ListEntry, next))
+                    .cast::<*mut ListEntry>();
+                // SAFETY: `entry` is a live queued `ListEntry` in this bucket.
+                entry = unsafe { entry_next.read() };
             }
             left &= !(1 << priority);
         }
@@ -1685,25 +1738,43 @@ impl TimerBuckets {
     ) -> u64 {
         let hand = timer_hand(due);
         let (mut before, mut at) = (core::ptr::null_mut::<ListEntry>(), self.heads[hand]);
-        // SAFETY: per the contract.
+        while !at.is_null() && due_of(at) <= due {
+            let at_next = at
+                .wrapping_byte_add(core::mem::offset_of!(ListEntry, next))
+                .cast::<*mut ListEntry>();
+            // SAFETY: `at` is a live `ListEntry` in bucket `hand`.
+            let next = unsafe { at_next.read() };
+            (before, at) = (at, next);
+        }
+        // SAFETY: caller guarantees `entry` is a writable `ListEntry` not in
+        // any timer list.
         unsafe {
-            while !at.is_null() && due_of(at) <= due {
-                (before, at) = (at, (&raw const (*at).next).read());
-            }
             entry.write(ListEntry {
                 next: at,
                 prev: before,
             });
-            if before.is_null() {
-                self.heads[hand] = entry;
-            } else {
-                (&raw mut (*before).next).write(entry);
-            }
-            if !at.is_null() {
-                (&raw mut (*at).prev).write(entry);
-            }
-            self.earliest(hand, &due_of)
         }
+        if before.is_null() {
+            self.heads[hand] = entry;
+        } else {
+            let before_next = before
+                .wrapping_byte_add(core::mem::offset_of!(ListEntry, next))
+                .cast::<*mut ListEntry>();
+            // SAFETY: `before` is a live `ListEntry` in bucket `hand`,
+            // exclusively accessed under the timer table lock.
+            unsafe { before_next.write(entry) };
+        }
+        if !at.is_null() {
+            let at_prev = at
+                .wrapping_byte_add(core::mem::offset_of!(ListEntry, prev))
+                .cast::<*mut ListEntry>();
+            // SAFETY: `at` is a live `ListEntry` in bucket `hand`, exclusively
+            // accessed under the timer table lock.
+            unsafe { at_prev.write(entry) };
+        }
+        // SAFETY: every link now listed in bucket `hand` is valid and `due_of`
+        // may be called on the head per caller contract.
+        unsafe { self.earliest(hand, &due_of) }
     }
 
     /// Visit every listed entry across all buckets in order.
@@ -1714,8 +1785,12 @@ impl TimerBuckets {
         for &head in &self.heads {
             let mut at = head;
             while !at.is_null() {
-                // SAFETY: per the contract.
-                let next = unsafe { (&raw const (*at).next).read() };
+                let at_next = at
+                    .wrapping_byte_add(core::mem::offset_of!(ListEntry, next))
+                    .cast::<*mut ListEntry>();
+                // SAFETY: `at` is a live `ListEntry` in this bucket for the
+                // duration of `for_each`.
+                let next = unsafe { at_next.read() };
                 f(at);
                 at = next;
             }
@@ -1733,19 +1808,29 @@ impl TimerBuckets {
         due_of: impl Fn(*mut ListEntry) -> u64,
     ) -> u64 {
         let hand = timer_hand(due);
-        // SAFETY: per the contract.
-        unsafe {
-            let ListEntry { next, prev } = entry.read();
-            if prev.is_null() {
-                self.heads[hand] = next;
-            } else {
-                (&raw mut (*prev).next).write(next);
-            }
-            if !next.is_null() {
-                (&raw mut (*next).prev).write(prev);
-            }
-            self.earliest(hand, &due_of)
+        // SAFETY: caller guarantees `entry` is a live `ListEntry` in bucket `hand`.
+        let ListEntry { next, prev } = unsafe { entry.read() };
+        if prev.is_null() {
+            self.heads[hand] = next;
+        } else {
+            let prev_next = prev
+                .wrapping_byte_add(core::mem::offset_of!(ListEntry, next))
+                .cast::<*mut ListEntry>();
+            // SAFETY: `prev` is a live `ListEntry` preceding `entry` in bucket
+            // `hand`, exclusively accessed under the timer table lock.
+            unsafe { prev_next.write(next) };
         }
+        if !next.is_null() {
+            let next_prev = next
+                .wrapping_byte_add(core::mem::offset_of!(ListEntry, prev))
+                .cast::<*mut ListEntry>();
+            // SAFETY: `next` is a live `ListEntry` following `entry` in bucket
+            // `hand`, exclusively accessed under the timer table lock.
+            unsafe { next_prev.write(prev) };
+        }
+        // SAFETY: every link remaining in bucket `hand` is valid and `due_of`
+        // may be called on the head per caller contract.
+        unsafe { self.earliest(hand, &due_of) }
     }
 
     /// Unlist and return the first timer of bucket `hand` if it is due at
@@ -1761,18 +1846,27 @@ impl TimerBuckets {
         due_of: impl Fn(*mut ListEntry) -> u64,
     ) -> Option<(*mut ListEntry, u64)> {
         let head = self.heads[hand];
-        // SAFETY: per the contract.
-        unsafe {
-            if head.is_null() || due_of(head) > now {
-                return None;
-            }
-            let next = (&raw const (*head).next).read();
-            self.heads[hand] = next;
-            if !next.is_null() {
-                (&raw mut (*next).prev).write(core::ptr::null_mut());
-            }
-            Some((head, self.earliest(hand, &due_of)))
+        if head.is_null() || due_of(head) > now {
+            return None;
         }
+        let head_next = head
+            .wrapping_byte_add(core::mem::offset_of!(ListEntry, next))
+            .cast::<*mut ListEntry>();
+        // SAFETY: `head` is a live `ListEntry` at the front of bucket `hand`.
+        let next = unsafe { head_next.read() };
+        self.heads[hand] = next;
+        if !next.is_null() {
+            let next_prev = next
+                .wrapping_byte_add(core::mem::offset_of!(ListEntry, prev))
+                .cast::<*mut ListEntry>();
+            // SAFETY: `next` is a live `ListEntry` now at the front of bucket
+            // `hand`, exclusively accessed under the timer table lock.
+            unsafe { next_prev.write(core::ptr::null_mut()) };
+        }
+        // SAFETY: every link remaining in bucket `hand` is valid and `due_of`
+        // may be called on the head per caller contract.
+        let earliest = unsafe { self.earliest(hand, &due_of) };
+        Some((head, earliest))
     }
 }
 
@@ -2228,37 +2322,57 @@ mod tests {
             .collect()
     }
 
+    fn rq_insert(ready: &mut ReadyQueues, entry: *mut ListEntry, priority: u8, front: bool) {
+        // SAFETY: test nodes outlive the queue's use of them.
+        unsafe { ready.insert(entry, priority, front) };
+    }
+
+    fn rq_take(ready: &mut ReadyQueues, floor: u8) -> Option<(*mut ListEntry, u8)> {
+        // SAFETY: every queued test node is live.
+        unsafe { ready.take(floor) }
+    }
+
+    fn rq_remove(ready: &mut ReadyQueues, entry: *mut ListEntry, priority: u8) {
+        // SAFETY: `entry` is queued at `priority` and all test nodes are live.
+        unsafe { ready.remove(entry, priority) };
+    }
+
+    fn rq_first_where(
+        ready: &ReadyQueues,
+        admit: impl FnMut(*mut ListEntry) -> bool,
+    ) -> Option<(*mut ListEntry, u8)> {
+        // SAFETY: every queued test node is live.
+        unsafe { ready.first_where(admit) }
+    }
+
     #[test]
     fn ready_queues_serve_the_highest_priority_in_turn() {
         let mut nodes = entries(6);
         let p: Vec<*mut ListEntry> = nodes.iter_mut().map(core::ptr::from_mut).collect();
         let mut ready = ReadyQueues::new();
-        // SAFETY: the nodes outlive the queues' use of them.
-        unsafe {
-            assert_eq!((ready.highest(), ready.take(0)), (None, None));
-            ready.insert(p[0], 8, false);
-            ready.insert(p[1], 8, false);
-            ready.insert(p[2], 31, false);
-            ready.insert(p[3], 0, false);
-            ready.insert(p[4], 8, true);
-            assert_eq!(ready.highest(), Some(31));
-            assert_eq!(ready.take(0), Some((p[2], 31)));
-            // At the front goes first; the rest in order of arrival.
-            assert_eq!(ready.take(0), Some((p[4], 8)));
-            assert_eq!(ready.take(0), Some((p[0], 8)));
-            // Nothing at or above the floor: left alone.
-            assert_eq!(ready.take(9), None);
-            assert_eq!(ready.take(8), Some((p[1], 8)));
-            assert_eq!(ready.highest(), Some(0));
-            assert_eq!(ready.take(1), None);
-            assert_eq!(ready.take(0), Some((p[3], 0)));
-            assert_eq!((ready.highest(), ready.take(0)), (None, None));
-            // To the front of an empty queue, then behind it.
-            ready.insert(p[5], 4, true);
-            ready.insert(p[0], 4, false);
-            assert_eq!(ready.take(0), Some((p[5], 4)));
-            assert_eq!(ready.take(0), Some((p[0], 4)));
-        }
+        assert_eq!((ready.highest(), rq_take(&mut ready, 0)), (None, None));
+        rq_insert(&mut ready, p[0], 8, false);
+        rq_insert(&mut ready, p[1], 8, false);
+        rq_insert(&mut ready, p[2], 31, false);
+        rq_insert(&mut ready, p[3], 0, false);
+        rq_insert(&mut ready, p[4], 8, true);
+        assert_eq!(ready.highest(), Some(31));
+        assert_eq!(rq_take(&mut ready, 0), Some((p[2], 31)));
+        // At the front goes first; the rest in order of arrival.
+        assert_eq!(rq_take(&mut ready, 0), Some((p[4], 8)));
+        assert_eq!(rq_take(&mut ready, 0), Some((p[0], 8)));
+        // Nothing at or above the floor: left alone.
+        assert_eq!(rq_take(&mut ready, 9), None);
+        assert_eq!(rq_take(&mut ready, 8), Some((p[1], 8)));
+        assert_eq!(ready.highest(), Some(0));
+        assert_eq!(rq_take(&mut ready, 1), None);
+        assert_eq!(rq_take(&mut ready, 0), Some((p[3], 0)));
+        assert_eq!((ready.highest(), rq_take(&mut ready, 0)), (None, None));
+        // To the front of an empty queue, then behind it.
+        rq_insert(&mut ready, p[5], 4, true);
+        rq_insert(&mut ready, p[0], 4, false);
+        assert_eq!(rq_take(&mut ready, 0), Some((p[5], 4)));
+        assert_eq!(rq_take(&mut ready, 0), Some((p[0], 4)));
     }
 
     #[test]
@@ -2266,47 +2380,47 @@ mod tests {
         let mut nodes = entries(6);
         let p: Vec<*mut ListEntry> = nodes.iter_mut().map(core::ptr::from_mut).collect();
         let mut ready = ReadyQueues::new();
-        // SAFETY: the nodes outlive the queues' use of them.
-        unsafe {
-            assert_eq!(ready.first_where(|_| true), None);
-            ready.insert(p[0], 8, false);
-            ready.insert(p[1], 8, false);
-            ready.insert(p[2], 8, false);
-            ready.insert(p[3], 12, false);
-            ready.insert(p[4], 12, false);
-            ready.insert(p[5], 3, false);
-            // Whoever may have any of them is offered the one `take`
-            // would take, and a look takes nothing.
-            assert_eq!(ready.first_where(|_| true), Some((p[3], 12)));
-            assert_eq!(ready.first_where(|_| true), Some((p[3], 12)));
-            // Not the best: the next behind it in its queue.
-            assert_eq!(ready.first_where(|e| e != p[3]), Some((p[4], 12)));
-            // None of the best queue: the next queue down, from its
-            // front, and past those refused there to the one behind.
-            let low = |e| e != p[3] && e != p[4];
-            assert_eq!(ready.first_where(low), Some((p[0], 8)));
-            assert_eq!(ready.first_where(|e| low(e) && e != p[0]), Some((p[1], 8)));
-            assert_eq!(ready.first_where(|e| e == p[2]), Some((p[2], 8)));
-            assert_eq!(ready.first_where(|e| e == p[5]), Some((p[5], 3)));
-            assert_eq!(ready.first_where(|_| false), None);
-            // Each thread is offered once, in the order of service.
-            let mut offered = Vec::new();
-            let none = ready.first_where(|e| {
-                offered.push(e);
-                false
-            });
-            assert_eq!(none, None);
-            assert_eq!(offered, [p[3], p[4], p[0], p[1], p[2], p[5]]);
-            // What was found behind others comes out, and they stay.
-            let (found, priority) = ready.first_where(|e| e == p[1]).unwrap();
-            ready.remove(found, priority);
-            assert_eq!(ready.take(0), Some((p[3], 12)));
-            assert_eq!(ready.take(0), Some((p[4], 12)));
-            assert_eq!(ready.take(0), Some((p[0], 8)));
-            assert_eq!(ready.take(0), Some((p[2], 8)));
-            assert_eq!(ready.take(0), Some((p[5], 3)));
-            assert_eq!(ready.first_where(|_| true), None);
-        }
+        assert_eq!(rq_first_where(&ready, |_| true), None);
+        rq_insert(&mut ready, p[0], 8, false);
+        rq_insert(&mut ready, p[1], 8, false);
+        rq_insert(&mut ready, p[2], 8, false);
+        rq_insert(&mut ready, p[3], 12, false);
+        rq_insert(&mut ready, p[4], 12, false);
+        rq_insert(&mut ready, p[5], 3, false);
+        // Whoever may have any of them is offered the one `take`
+        // would take, and a look takes nothing.
+        assert_eq!(rq_first_where(&ready, |_| true), Some((p[3], 12)));
+        assert_eq!(rq_first_where(&ready, |_| true), Some((p[3], 12)));
+        // Not the best: the next behind it in its queue.
+        assert_eq!(rq_first_where(&ready, |e| e != p[3]), Some((p[4], 12)));
+        // None of the best queue: the next queue down, from its
+        // front, and past those refused there to the one behind.
+        let low = |e| e != p[3] && e != p[4];
+        assert_eq!(rq_first_where(&ready, low), Some((p[0], 8)));
+        assert_eq!(
+            rq_first_where(&ready, |e| low(e) && e != p[0]),
+            Some((p[1], 8))
+        );
+        assert_eq!(rq_first_where(&ready, |e| e == p[2]), Some((p[2], 8)));
+        assert_eq!(rq_first_where(&ready, |e| e == p[5]), Some((p[5], 3)));
+        assert_eq!(rq_first_where(&ready, |_| false), None);
+        // Each thread is offered once, in the order of service.
+        let mut offered = Vec::new();
+        let none = rq_first_where(&ready, |e| {
+            offered.push(e);
+            false
+        });
+        assert_eq!(none, None);
+        assert_eq!(offered, [p[3], p[4], p[0], p[1], p[2], p[5]]);
+        // What was found behind others comes out, and they stay.
+        let (found, priority) = rq_first_where(&ready, |e| e == p[1]).unwrap();
+        rq_remove(&mut ready, found, priority);
+        assert_eq!(rq_take(&mut ready, 0), Some((p[3], 12)));
+        assert_eq!(rq_take(&mut ready, 0), Some((p[4], 12)));
+        assert_eq!(rq_take(&mut ready, 0), Some((p[0], 8)));
+        assert_eq!(rq_take(&mut ready, 0), Some((p[2], 8)));
+        assert_eq!(rq_take(&mut ready, 0), Some((p[5], 3)));
+        assert_eq!(rq_first_where(&ready, |_| true), None);
     }
 
     #[test]
@@ -2315,33 +2429,49 @@ mod tests {
             let mut nodes = entries(4);
             let p: Vec<*mut ListEntry> = nodes.iter_mut().map(core::ptr::from_mut).collect();
             let mut ready = ReadyQueues::new();
-            // SAFETY: as above.
-            unsafe {
-                for &entry in &p[..3] {
-                    ready.insert(entry, 12, false);
-                }
-                ready.insert(p[3], 3, false);
-                ready.remove(p[victim], 12);
-                assert_eq!(ready.highest(), Some(12));
-                for i in (0..3).filter(|&i| i != victim) {
-                    assert_eq!(ready.take(0), Some((p[i], 12)));
-                }
-                // The queue emptied by taking: its summary bit is gone.
-                assert_eq!(ready.highest(), Some(3));
-                ready.remove(p[3], 3);
-                assert_eq!(ready.highest(), None);
-                // Emptied by removal, a queue is whole again.
-                ready.insert(p[victim], 12, true);
-                ready.insert(p[3], 12, false);
-                assert_eq!(ready.take(0), Some((p[victim], 12)));
-                assert_eq!(ready.take(0), Some((p[3], 12)));
+            for &entry in &p[..3] {
+                rq_insert(&mut ready, entry, 12, false);
             }
+            rq_insert(&mut ready, p[3], 3, false);
+            rq_remove(&mut ready, p[victim], 12);
+            assert_eq!(ready.highest(), Some(12));
+            for i in (0..3).filter(|&i| i != victim) {
+                assert_eq!(rq_take(&mut ready, 0), Some((p[i], 12)));
+            }
+            // The queue emptied by taking: its summary bit is gone.
+            assert_eq!(ready.highest(), Some(3));
+            rq_remove(&mut ready, p[3], 3);
+            assert_eq!(ready.highest(), None);
+            // Emptied by removal, a queue is whole again.
+            rq_insert(&mut ready, p[victim], 12, true);
+            rq_insert(&mut ready, p[3], 12, false);
+            assert_eq!(rq_take(&mut ready, 0), Some((p[victim], 12)));
+            assert_eq!(rq_take(&mut ready, 0), Some((p[3], 12)));
         }
     }
 
     const T: u64 = TIME_INCREMENT;
     /// One turn of the table.
     const TURN: u64 = TIMER_BUCKETS as u64 * T;
+
+    fn tb_insert(table: &mut TimerBuckets, entry: *mut ListEntry, due: u64) -> u64 {
+        // SAFETY: test timer nodes outlive the table's use of them.
+        unsafe { table.insert(entry, due, due_of) }
+    }
+
+    fn tb_remove(table: &mut TimerBuckets, entry: *mut ListEntry, due: u64) -> u64 {
+        // SAFETY: `entry` is listed in `table` and all test timer nodes are live.
+        unsafe { table.remove(entry, due, due_of) }
+    }
+
+    fn tb_pop_due(
+        table: &mut TimerBuckets,
+        hand: usize,
+        now: u64,
+    ) -> Option<(*mut ListEntry, u64)> {
+        // SAFETY: all listed test timer nodes are live.
+        unsafe { table.pop_due(hand, now, due_of) }
+    }
 
     #[test]
     fn timer_hands() {
@@ -2364,34 +2494,31 @@ mod tests {
             .map(|n| core::ptr::from_mut(n).cast::<ListEntry>())
             .collect();
         let mut table = TimerBuckets::new();
-        // SAFETY: the nodes outlive the table's use of them.
-        unsafe {
-            assert_eq!(table.insert(p[0], dues[0], due_of), 5 * T + 900);
-            assert_eq!(table.insert(p[1], dues[1], due_of), 5 * T + 100);
-            assert_eq!(table.insert(p[2], dues[2], due_of), 5 * T + 100);
-            assert_eq!(table.insert(p[3], dues[3], due_of), 5 * T + 100);
-            // Not yet due, and nothing in other buckets.
-            assert_eq!(table.pop_due(5, 5 * T + 99, due_of), None);
-            assert_eq!(table.pop_due(6, u64::MAX, due_of), None);
-            // Equal due times: first come, first served.
-            assert_eq!(
-                table.pop_due(5, 5 * T + 100, due_of),
-                Some((p[1], 5 * T + 100))
-            );
-            assert_eq!(
-                table.pop_due(5, 5 * T + 100, due_of),
-                Some((p[3], 5 * T + 900))
-            );
-            assert_eq!(table.pop_due(5, 5 * T + 100, due_of), None);
-            assert_eq!(table.pop_due(5, 6 * T, due_of), Some((p[0], TURN + 5 * T)));
-            // The one a turn later shares the bucket but is not due.
-            assert_eq!(table.pop_due(5, 6 * T, due_of), None);
-            assert_eq!(
-                table.pop_due(5, TURN + 5 * T, due_of),
-                Some((p[2], u64::MAX))
-            );
-            assert_eq!(table.pop_due(5, u64::MAX, due_of), None);
-        }
+        assert_eq!(tb_insert(&mut table, p[0], dues[0]), 5 * T + 900);
+        assert_eq!(tb_insert(&mut table, p[1], dues[1]), 5 * T + 100);
+        assert_eq!(tb_insert(&mut table, p[2], dues[2]), 5 * T + 100);
+        assert_eq!(tb_insert(&mut table, p[3], dues[3]), 5 * T + 100);
+        // Not yet due, and nothing in other buckets.
+        assert_eq!(tb_pop_due(&mut table, 5, 5 * T + 99), None);
+        assert_eq!(tb_pop_due(&mut table, 6, u64::MAX), None);
+        // Equal due times: first come, first served.
+        assert_eq!(
+            tb_pop_due(&mut table, 5, 5 * T + 100),
+            Some((p[1], 5 * T + 100))
+        );
+        assert_eq!(
+            tb_pop_due(&mut table, 5, 5 * T + 100),
+            Some((p[3], 5 * T + 900))
+        );
+        assert_eq!(tb_pop_due(&mut table, 5, 5 * T + 100), None);
+        assert_eq!(tb_pop_due(&mut table, 5, 6 * T), Some((p[0], TURN + 5 * T)));
+        // The one a turn later shares the bucket but is not due.
+        assert_eq!(tb_pop_due(&mut table, 5, 6 * T), None);
+        assert_eq!(
+            tb_pop_due(&mut table, 5, TURN + 5 * T),
+            Some((p[2], u64::MAX))
+        );
+        assert_eq!(tb_pop_due(&mut table, 5, u64::MAX), None);
     }
 
     #[test]
@@ -2404,24 +2531,24 @@ mod tests {
                 .map(|n| core::ptr::from_mut(n).cast::<ListEntry>())
                 .collect();
             let mut table = TimerBuckets::new();
-            // SAFETY: as above.
-            unsafe {
-                // Inserted out of order.
-                for i in [2, 0, 1] {
-                    table.insert(p[i], dues[i], due_of);
-                }
-                let left: Vec<usize> = (0..3).filter(|&i| i != victim).collect();
-                assert_eq!(table.remove(p[victim], dues[victim], due_of), dues[left[0]]);
-                assert_eq!(
-                    table.pop_due(7, u64::MAX, due_of),
-                    Some((p[left[0]], dues[left[1]]))
-                );
-                // Removing the last one empties the bucket.
-                assert_eq!(table.remove(p[left[1]], dues[left[1]], due_of), u64::MAX);
-                assert_eq!(table.pop_due(7, u64::MAX, due_of), None);
-                // And the bucket is usable again.
-                assert_eq!(table.insert(p[victim], dues[victim], due_of), dues[victim]);
+            // Inserted out of order.
+            for i in [2, 0, 1] {
+                tb_insert(&mut table, p[i], dues[i]);
             }
+            let left: Vec<usize> = (0..3).filter(|&i| i != victim).collect();
+            assert_eq!(
+                tb_remove(&mut table, p[victim], dues[victim]),
+                dues[left[0]]
+            );
+            assert_eq!(
+                tb_pop_due(&mut table, 7, u64::MAX),
+                Some((p[left[0]], dues[left[1]]))
+            );
+            // Removing the last one empties the bucket.
+            assert_eq!(tb_remove(&mut table, p[left[1]], dues[left[1]]), u64::MAX);
+            assert_eq!(tb_pop_due(&mut table, 7, u64::MAX), None);
+            // And the bucket is usable again.
+            assert_eq!(tb_insert(&mut table, p[victim], dues[victim]), dues[victim]);
         }
     }
 
@@ -2459,28 +2586,48 @@ mod tests {
             .collect()
     }
 
+    fn fifo_push(q: &mut Fifo, link: *mut Link) {
+        // SAFETY: test links outlive the queue's use of them.
+        unsafe { q.push(link) };
+    }
+
+    fn fifo_push_front(q: &mut Fifo, link: *mut Link) {
+        // SAFETY: test links outlive the queue's use of them.
+        unsafe { q.push_front(link) };
+    }
+
+    fn fifo_pop(q: &mut Fifo) -> *mut Link {
+        // SAFETY: every queued test link is live.
+        unsafe { q.pop() }
+    }
+
+    fn fifo_remove(q: &mut Fifo, link: *mut Link) -> bool {
+        // SAFETY: every queued test link is live.
+        unsafe { q.remove(link) }
+    }
+
     #[test]
     fn fifo_serves_in_order() {
         let mut nodes = links(3);
         let p: Vec<*mut Link> = nodes.iter_mut().map(core::ptr::from_mut).collect();
         let mut q = Fifo::new();
-        // SAFETY: the nodes outlive the queue's use of them.
-        unsafe {
-            assert!(q.is_empty() && q.pop().is_null());
-            for &link in &p {
-                q.push(link);
-            }
-            assert!(!q.is_empty());
-            assert_eq!([q.pop(), q.pop(), q.pop()], [p[0], p[1], p[2]]);
-            assert!(q.is_empty() && q.pop().is_null());
-            // Empty again: usable again.
-            q.push(p[1]);
-            q.push(p[0]);
-            assert_eq!(
-                [q.pop(), q.pop(), q.pop()],
-                [p[1], p[0], core::ptr::null_mut()]
-            );
+        assert!(q.is_empty() && fifo_pop(&mut q).is_null());
+        for &link in &p {
+            fifo_push(&mut q, link);
         }
+        assert!(!q.is_empty());
+        assert_eq!(
+            [fifo_pop(&mut q), fifo_pop(&mut q), fifo_pop(&mut q)],
+            [p[0], p[1], p[2]]
+        );
+        assert!(q.is_empty() && fifo_pop(&mut q).is_null());
+        // Empty again: usable again.
+        fifo_push(&mut q, p[1]);
+        fifo_push(&mut q, p[0]);
+        assert_eq!(
+            [fifo_pop(&mut q), fifo_pop(&mut q), fifo_pop(&mut q)],
+            [p[1], p[0], core::ptr::null_mut()]
+        );
     }
 
     #[test]
@@ -2488,23 +2635,26 @@ mod tests {
         let mut nodes = links(4);
         let p: Vec<*mut Link> = nodes.iter_mut().map(core::ptr::from_mut).collect();
         let mut q = Fifo::new();
-        // SAFETY: the nodes outlive the queue's use of them.
-        unsafe {
-            // Into an empty queue: the only one, and the back too.
-            q.push_front(p[0]);
-            q.push(p[1]);
-            q.push_front(p[2]);
-            q.push_front(p[3]);
-            assert_eq!(
-                [q.pop(), q.pop(), q.pop(), q.pop(), q.pop()],
-                [p[3], p[2], p[0], p[1], core::ptr::null_mut()]
-            );
-            assert!(q.is_empty());
-            q.push_front(p[1]);
-            assert!(q.remove(p[1]) && q.is_empty());
-            q.push(p[0]);
-            assert_eq!(q.pop(), p[0]);
-        }
+        // Into an empty queue: the only one, and the back too.
+        fifo_push_front(&mut q, p[0]);
+        fifo_push(&mut q, p[1]);
+        fifo_push_front(&mut q, p[2]);
+        fifo_push_front(&mut q, p[3]);
+        assert_eq!(
+            [
+                fifo_pop(&mut q),
+                fifo_pop(&mut q),
+                fifo_pop(&mut q),
+                fifo_pop(&mut q),
+                fifo_pop(&mut q),
+            ],
+            [p[3], p[2], p[0], p[1], core::ptr::null_mut()]
+        );
+        assert!(q.is_empty());
+        fifo_push_front(&mut q, p[1]);
+        assert!(fifo_remove(&mut q, p[1]) && q.is_empty());
+        fifo_push(&mut q, p[0]);
+        assert_eq!(fifo_pop(&mut q), p[0]);
     }
 
     #[test]
@@ -2513,35 +2663,29 @@ mod tests {
             let mut nodes = links(4);
             let p: Vec<*mut Link> = nodes.iter_mut().map(core::ptr::from_mut).collect();
             let mut q = Fifo::new();
-            // SAFETY: as above.
-            unsafe {
-                for &link in &p[..3] {
-                    q.push(link);
-                }
-                assert!(!q.remove(p[3]), "not in the queue");
-                assert!(q.remove(p[victim]));
-                assert!(!q.remove(p[victim]), "already out");
-                // The tail is still right: a push lands at the back.
-                q.push(p[3]);
-                let mut left: Vec<*mut Link> = p[..3].to_vec();
-                left.remove(victim);
-                left.push(p[3]);
-                let got: Vec<*mut Link> = (0..3).map(|_| q.pop()).collect();
-                assert_eq!(got, left);
-                assert!(q.is_empty());
+            for &link in &p[..3] {
+                fifo_push(&mut q, link);
             }
+            assert!(!fifo_remove(&mut q, p[3]), "not in the queue");
+            assert!(fifo_remove(&mut q, p[victim]));
+            assert!(!fifo_remove(&mut q, p[victim]), "already out");
+            // The tail is still right: a push lands at the back.
+            fifo_push(&mut q, p[3]);
+            let mut left: Vec<*mut Link> = p[..3].to_vec();
+            left.remove(victim);
+            left.push(p[3]);
+            let got: Vec<*mut Link> = (0..3).map(|_| fifo_pop(&mut q)).collect();
+            assert_eq!(got, left);
+            assert!(q.is_empty());
         }
         // The only one.
         let mut nodes = links(1);
         let only: *mut Link = &raw mut nodes[0];
         let mut q = Fifo::new();
-        // SAFETY: as above.
-        unsafe {
-            q.push(only);
-            assert!(q.remove(only) && q.is_empty());
-            q.push(only);
-            assert_eq!(q.pop(), only);
-        }
+        fifo_push(&mut q, only);
+        assert!(fifo_remove(&mut q, only) && q.is_empty());
+        fifo_push(&mut q, only);
+        assert_eq!(fifo_pop(&mut q), only);
     }
 
     #[test]
@@ -2698,13 +2842,12 @@ mod tests {
                         } else {
                             shared.0.lock();
                         }
-                        // SAFETY: the lock is held.
-                        unsafe {
-                            let value = shared.1.0.get();
-                            let seen = value.read();
-                            std::hint::black_box(seen);
-                            value.write(seen + 1);
-                        }
+                        let value = shared.1.0.get();
+                        // SAFETY: this thread exclusively holds `shared.0`.
+                        let seen = unsafe { value.read() };
+                        std::hint::black_box(seen);
+                        // SAFETY: this thread exclusively holds `shared.0`.
+                        unsafe { value.write(seen + 1) };
                         shared.0.unlock();
                     }
                 })

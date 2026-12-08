@@ -4,5 +4,5 @@
 scenario: x86_64
 fails: ob.security-store
 file: lib/object/descriptors.rs
-replace:                 if (*entry).hash == hash && Entry::bytes(entry) == bytes {
-with:                 if false {
+replace:             if entry_hash == hash && unsafe { Entry::bytes(entry) } == bytes {
+with:             if false {

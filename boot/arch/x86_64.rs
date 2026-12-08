@@ -122,12 +122,16 @@ const RDRAND_TRIES: u32 = 1_000_000;
 fn draw_word(seed: bool, tries: u32) -> Option<u64> {
     for _ in 0..tries {
         let (word, ok): (u64, u8);
-        // SAFETY: the caller checked CPUID for the instruction; it writes
-        // one register and the carry flag.
-        unsafe {
-            if seed {
+        if seed {
+            // SAFETY: the caller checked CPUID for `RDSEED`; it writes one
+            // register and the carry flag.
+            unsafe {
                 core::arch::asm!("rdseed {w}", "setc {c}", w = out(reg) word, c = out(reg_byte) ok, options(nomem, nostack));
-            } else {
+            }
+        } else {
+            // SAFETY: the caller checked CPUID for `RDRAND`; it writes one
+            // register and the carry flag.
+            unsafe {
                 core::arch::asm!("rdrand {w}", "setc {c}", w = out(reg) word, c = out(reg_byte) ok, options(nomem, nostack));
             }
         }

@@ -178,14 +178,17 @@ pub(crate) fn ensure_gui_thread() -> NTSTATUS {
                         initialize: 1,
                         _pad: 0,
                     };
-                    // SAFETY: `pparams` matches `CALLOUT_PROCESS`; `with_undo` resets
-                    // `win32_callout_state` from `1 -> 0` if `win32k` raises SEH.
-                    // No `Drop` owners are live in this frame across `invoke_callout`.
+                    let run_callout = || {
+                        // SAFETY: `pparams` matches `CALLOUT_PROCESS` and stays pinned on this stack.
+                        unsafe { invoke_callout(CALLOUT_PROCESS, (&raw mut pparams).cast()) }
+                    };
+                    // SAFETY: `with_undo` resets `win32_callout_state` from `1 -> 0` if
+                    // `win32k` raises SEH; no `Drop` owners are live in this frame across the call.
                     let st = unsafe {
                         crate::kcore::seh::with_undo(
                             reset_callout_state,
                             core::ptr::from_ref(state).cast_mut().cast(),
-                            || invoke_callout(CALLOUT_PROCESS, (&raw mut pparams).cast()),
+                            run_callout,
                         )
                     };
                     if !nt_success(st) && st != STATUS_ALREADY_WIN32 {

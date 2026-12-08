@@ -637,12 +637,10 @@ impl<T> WriteGuard<'_, T> {
         let id = core::ptr::from_ref(self.lock).addr();
         // SAFETY: exclusive hold prevents concurrent readers and writers for
         // the returned borrow lifetime.
-        unsafe {
-            (
-                &mut *self.lock.value.get(),
-                nk_kcore::LockWitness::from_raw_id(id),
-            )
-        }
+        let value = unsafe { &mut *self.lock.value.get() };
+        // SAFETY: holding `&mut WriteGuard` proves this `PushLock` (`id`) is held.
+        let witness = unsafe { nk_kcore::LockWitness::from_raw_id(id) };
+        (value, witness)
     }
 }
 
@@ -741,14 +739,16 @@ impl Queue {
     /// `waiter` is a live `Waiter` on no queue, and stays live until it
     /// is taken off this one.
     unsafe fn push(&mut self, waiter: *mut Waiter) {
-        // SAFETY: per the contract; queued waiters are live.
-        unsafe {
-            (&raw mut (*waiter).next).write(core::ptr::null_mut());
-            if self.newest.is_null() {
-                self.oldest = waiter;
-            } else {
-                (&raw mut (*self.newest).next).write(waiter);
-            }
+        let next_slot = waiter
+            .wrapping_byte_add(core::mem::offset_of!(Waiter, next))
+            .cast::<*mut Waiter>();
+        // SAFETY: caller guarantees `waiter` is writable `Waiter` storage on no queue.
+        unsafe { next_slot.write(core::ptr::null_mut()) };
+        if self.newest.is_null() {
+            self.oldest = waiter;
+        } else {
+            // SAFETY: `self.newest` is a live initialized `Waiter` on this queue under its lock.
+            unsafe { (*self.newest).next = waiter };
         }
         self.newest = waiter;
     }
@@ -765,37 +765,43 @@ impl Queue {
         let mut before: *mut Waiter = core::ptr::null_mut();
         let mut at = self.oldest;
         while !at.is_null() {
-            // SAFETY: a queued waiter is live until taken off, and this
-            // queue's lock is held.
-            unsafe {
-                let next = (*at).next;
-                let wanted = (*at).lock.addr() == lock_addr
-                    && match *whom.get_or_insert(pushlock::wake((*at).access)) {
-                        Wake::Oldest => taken.is_null(),
-                        Wake::All => true,
-                    };
-                if wanted {
-                    if before.is_null() {
-                        self.oldest = next;
-                    } else {
-                        (&raw mut (*before).next).write(next);
-                    }
-                    if self.newest == at {
-                        self.newest = before;
-                    }
-                    (&raw mut (*at).next).write(core::ptr::null_mut());
-                    if last_taken.is_null() {
-                        taken = at;
-                    } else {
-                        (&raw mut (*last_taken).next).write(at);
-                    }
-                    last_taken = at;
+            // SAFETY: a queued waiter is live until taken off, and this queue's lock is held.
+            let next = unsafe { (*at).next };
+            // SAFETY: `at` is a live queued `Waiter` under this queue's lock.
+            let at_lock_addr = unsafe { (*at).lock }.addr();
+            let wanted = at_lock_addr == lock_addr
+                && match *whom.get_or_insert_with(|| {
+                    // SAFETY: `at` is a live queued `Waiter` under this queue's lock.
+                    let access = unsafe { (*at).access };
+                    pushlock::wake(access)
+                }) {
+                    Wake::Oldest => taken.is_null(),
+                    Wake::All => true,
+                };
+            if wanted {
+                if before.is_null() {
+                    self.oldest = next;
                 } else {
-                    left |= (*at).lock.addr() == lock_addr;
-                    before = at;
+                    // SAFETY: `before` is a live queued `Waiter` under this queue's lock.
+                    unsafe { (*before).next = next };
                 }
-                at = next;
+                if self.newest == at {
+                    self.newest = before;
+                }
+                // SAFETY: `at` was unlinked above and stays pinned until woken.
+                unsafe { (*at).next = core::ptr::null_mut() };
+                if last_taken.is_null() {
+                    taken = at;
+                } else {
+                    // SAFETY: `last_taken` was unlinked above and stays pinned until woken.
+                    unsafe { (*last_taken).next = at };
+                }
+                last_taken = at;
+            } else {
+                left |= at_lock_addr == lock_addr;
+                before = at;
             }
+            at = next;
         }
         (taken, left)
     }
@@ -828,25 +834,33 @@ fn acquire(word: &EX_PUSH_LOCK, access: Access) {
     while !enter(word, step) {
         let mut storage = MaybeUninit::<Waiter>::uninit();
         let me = storage.as_mut_ptr();
-        // SAFETY: `me` is this frame's storage, written whole before
-        // anything can find it, and the frame stays until the wait has
-        // returned, which is after a waker took `me` off the queue.
-        unsafe {
-            let event = &raw mut (*me).event;
-            {
-                let mut queue = queue_of(lock).lock();
-                // Again, now that no waker can come between the look
-                // and the queueing. Refused here, the word says WAITING.
-                if pushlock::update(word, step) == Acquire::Acquired {
-                    return;
-                }
-                (&raw mut (*me).lock).write(lock);
-                (&raw mut (*me).access).write(access);
-                wait::init_event_raw(event, crate::kcore::EventKind::Synchronization, false);
-                queue.push(me);
+        let event = me
+            .wrapping_byte_add(core::mem::offset_of!(Waiter, event))
+            .cast::<KEVENT>();
+        {
+            let mut queue = queue_of(lock).lock();
+            // Again, now that no waker can come between the look
+            // and the queueing. Refused here, the word says WAITING.
+            if pushlock::update(word, step) == Acquire::Acquired {
+                return;
             }
-            wait::wait(Some(event.cast()), None);
+            let lock_slot = me
+                .wrapping_byte_add(core::mem::offset_of!(Waiter, lock))
+                .cast::<*mut EX_PUSH_LOCK>();
+            // SAFETY: `me` is this frame's uninitialized `Waiter`, not yet published.
+            unsafe { lock_slot.write(lock) };
+            let access_slot = me
+                .wrapping_byte_add(core::mem::offset_of!(Waiter, access))
+                .cast::<Access>();
+            // SAFETY: `me` is this frame's uninitialized `Waiter`, not yet published.
+            unsafe { access_slot.write(access) };
+            // SAFETY: `event` points to `me`'s uninitialized `KEVENT` slot, not yet published.
+            unsafe { wait::init_event_raw(event, crate::kcore::EventKind::Synchronization, false) };
+            // SAFETY: `me` is initialized and stays pinned on this stack frame until woken.
+            unsafe { queue.push(me) };
         }
+        // SAFETY: `event` was initialized above and stays on this frame until signaled.
+        unsafe { wait::wait(Some(event.cast()), None) };
     }
 }
 
@@ -876,14 +890,15 @@ fn release(word: &EX_PUSH_LOCK, step: fn(u64) -> Result<(u64, Release), NotHeld>
             woken
         };
         while !woken.is_null() {
-            // SAFETY: a waiter taken off the queue sleeps, or is about
-            // to, on its event, and its frame stays until the event is
-            // set: its link is read first.
-            unsafe {
-                let next = (*woken).next;
-                wait::set_event_raw(&raw mut (*woken).event, 0);
-                woken = next;
-            }
+            // SAFETY: a waiter taken off the queue stays live until its event is set;
+            // read `next` before signaling `event`.
+            let next = unsafe { (*woken).next };
+            let event = woken
+                .wrapping_byte_add(core::mem::offset_of!(Waiter, event))
+                .cast::<KEVENT>();
+            // SAFETY: `woken` is sleeping on `event` and remains pinned until `set_event_raw`.
+            unsafe { wait::set_event_raw(event, 0) };
+            woken = next;
         }
     }
 }
@@ -1094,13 +1109,20 @@ pub(crate) extern "C" fn ExAllocateCacheAwarePushLock(_flags: u32) -> *mut core:
     if raw.is_null() {
         return core::ptr::null_mut();
     }
-    // SAFETY: fresh zeroed `CacheAwarePushLock` allocation; initialize each
-    // pointer in `locks[i]` to point to `&mut slots[i].lock`.
-    unsafe {
-        for i in 0..CACHE_AWARE_SLOTS {
-            let slot_ptr = &raw mut (*raw).slots[i].lock;
-            (&raw mut (*raw).locks[i]).write(slot_ptr);
-        }
+    let slots_base = raw
+        .wrapping_byte_add(core::mem::offset_of!(CacheAwarePushLock, slots))
+        .cast::<PaddedPushLock>();
+    let locks_base = raw
+        .wrapping_byte_add(core::mem::offset_of!(CacheAwarePushLock, locks))
+        .cast::<*mut EX_PUSH_LOCK>();
+    for i in 0..CACHE_AWARE_SLOTS {
+        let slot_ptr = slots_base
+            .wrapping_add(i)
+            .wrapping_byte_add(core::mem::offset_of!(PaddedPushLock, lock))
+            .cast::<EX_PUSH_LOCK>();
+        let lock_entry = locks_base.wrapping_add(i);
+        // SAFETY: fresh zeroed `CacheAwarePushLock` allocation; `i < CACHE_AWARE_SLOTS`.
+        unsafe { lock_entry.write(slot_ptr) };
     }
     raw.cast()
 }
@@ -1124,13 +1146,15 @@ pub(crate) unsafe extern "C" fn ExFreeCacheAwarePushLock(lock: *mut core::ffi::c
 /// # Safety
 /// `lock` is a live cache-aware push lock.
 pub(crate) unsafe extern "C" fn ExAcquireCacheAwarePushLockExclusive(lock: *mut core::ffi::c_void) {
-    let ca = lock.cast::<CacheAwarePushLock>();
-    // SAFETY: per the contract.
-    unsafe {
-        for i in 0..CACHE_AWARE_SLOTS {
-            let slot = (&raw const (*ca).locks[i]).read();
-            acquire(&*slot, Access::Exclusive);
-        }
+    let locks_base = lock
+        .wrapping_byte_add(core::mem::offset_of!(CacheAwarePushLock, locks))
+        .cast::<*mut EX_PUSH_LOCK>();
+    for i in 0..CACHE_AWARE_SLOTS {
+        let slot_ptr = locks_base.wrapping_add(i);
+        // SAFETY: caller guarantees `lock` is a live `CacheAwarePushLock` with 32 slots.
+        let slot = unsafe { slot_ptr.read() };
+        // SAFETY: `slot` points to an initialized `EX_PUSH_LOCK` inside `lock`.
+        acquire(unsafe { &*slot }, Access::Exclusive);
     }
 }
 
@@ -1140,13 +1164,15 @@ pub(crate) unsafe extern "C" fn ExAcquireCacheAwarePushLockExclusive(lock: *mut 
 /// # Safety
 /// `lock` is a live cache-aware push lock held exclusively by the caller.
 pub(crate) unsafe extern "C" fn ExReleaseCacheAwarePushLockExclusive(lock: *mut core::ffi::c_void) {
-    let ca = lock.cast::<CacheAwarePushLock>();
-    // SAFETY: per the contract.
-    unsafe {
-        for i in 0..CACHE_AWARE_SLOTS {
-            let slot = (&raw const (*ca).locks[i]).read();
-            release(&*slot, pushlock::release_exclusive);
-        }
+    let locks_base = lock
+        .wrapping_byte_add(core::mem::offset_of!(CacheAwarePushLock, locks))
+        .cast::<*mut EX_PUSH_LOCK>();
+    for i in 0..CACHE_AWARE_SLOTS {
+        let slot_ptr = locks_base.wrapping_add(i);
+        // SAFETY: caller guarantees `lock` is a live `CacheAwarePushLock` with 32 slots.
+        let slot = unsafe { slot_ptr.read() };
+        // SAFETY: `slot` points to an `EX_PUSH_LOCK` inside `lock` held exclusively.
+        release(unsafe { &*slot }, pushlock::release_exclusive);
     }
 }
 
@@ -1160,14 +1186,16 @@ pub(crate) unsafe extern "C" fn ExAcquireCacheAwarePushLockSharedEx(
     lock: *mut core::ffi::c_void,
     _flags: u32,
 ) -> *mut EX_PUSH_LOCK {
-    let ca = lock.cast::<CacheAwarePushLock>();
     let idx = (crate::kcore::pcr::current_processor() as usize) % CACHE_AWARE_SLOTS;
-    // SAFETY: per the contract.
-    unsafe {
-        let slot = (&raw const (*ca).locks[idx]).read();
-        acquire(&*slot, Access::Shared);
-        slot
-    }
+    let slot_ptr = lock
+        .wrapping_byte_add(core::mem::offset_of!(CacheAwarePushLock, locks))
+        .cast::<*mut EX_PUSH_LOCK>()
+        .wrapping_add(idx);
+    // SAFETY: caller guarantees `lock` is a live `CacheAwarePushLock` and `idx < CACHE_AWARE_SLOTS`.
+    let slot = unsafe { slot_ptr.read() };
+    // SAFETY: `slot` points to an initialized `EX_PUSH_LOCK` inside `lock`.
+    acquire(unsafe { &*slot }, Access::Shared);
+    slot
 }
 
 /// `ExReleaseCacheAwarePushLockSharedEx`: release the per-CPU push lock slot
@@ -1197,11 +1225,11 @@ pub(crate) unsafe extern "C" fn ExInitializeAutoExpandPushLock(
         return;
     }
     let words = lock.cast::<u64>();
-    // SAFETY: per the contract, `lock` is a 16-byte `EX_AUTO_EXPAND_PUSH_LOCK`.
-    unsafe {
-        words.write(0);
-        words.add(1).write(if flags & 1 == 0 { 4 } else { 0 });
-    }
+    let second = words.wrapping_add(1);
+    // SAFETY: caller guarantees `lock` points to 16 writable bytes (word 0).
+    unsafe { words.write(0) };
+    // SAFETY: caller guarantees `lock` points to 16 writable bytes (word 1).
+    unsafe { second.write(if flags & 1 == 0 { 4 } else { 0 }) };
 }
 
 /// `ExCleanupAutoExpandPushLock`: release any expanded storage of `lock`.
@@ -1307,24 +1335,40 @@ static ADDR_WAITERS: SpinLock<AddrWaitList> = SpinLock::new(
 /// `ptr` must be readable for `size` bytes.
 unsafe fn read_addr_value(ptr: *const core::ffi::c_void, size: usize) -> u64 {
     use core::sync::atomic::{AtomicU8, AtomicU16, AtomicU32};
-    // SAFETY: per the contract; atomic casts are guarded by alignment checks.
-    unsafe {
-        match size {
-            1 => u64::from(AtomicU8::from_ptr(ptr.cast_mut().cast()).load(Ordering::Acquire)),
-            2 if ptr.addr().is_multiple_of(2) => {
-                u64::from(AtomicU16::from_ptr(ptr.cast_mut().cast()).load(Ordering::Acquire))
-            }
-            2 => u64::from(ptr.cast::<u16>().read_unaligned()),
-            4 if ptr.addr().is_multiple_of(4) => {
-                u64::from(AtomicU32::from_ptr(ptr.cast_mut().cast()).load(Ordering::Acquire))
-            }
-            4 => u64::from(ptr.cast::<u32>().read_unaligned()),
-            8 if ptr.addr().is_multiple_of(8) => {
-                AtomicU64::from_ptr(ptr.cast_mut().cast()).load(Ordering::Acquire)
-            }
-            8 => ptr.cast::<u64>().read_unaligned(),
-            _ => 0,
+    match size {
+        1 => {
+            // SAFETY: caller guarantees `ptr` is readable for 1 byte (naturally aligned).
+            let atom = unsafe { AtomicU8::from_ptr(ptr.cast_mut().cast()) };
+            u64::from(atom.load(Ordering::Acquire))
         }
+        2 if ptr.addr().is_multiple_of(2) => {
+            // SAFETY: caller guarantees `ptr` is readable for 2 bytes and 2-byte aligned.
+            let atom = unsafe { AtomicU16::from_ptr(ptr.cast_mut().cast()) };
+            u64::from(atom.load(Ordering::Acquire))
+        }
+        2 => {
+            // SAFETY: caller guarantees `ptr` is readable for 2 bytes.
+            u64::from(unsafe { ptr.cast::<u16>().read_unaligned() })
+        }
+        4 if ptr.addr().is_multiple_of(4) => {
+            // SAFETY: caller guarantees `ptr` is readable for 4 bytes and 4-byte aligned.
+            let atom = unsafe { AtomicU32::from_ptr(ptr.cast_mut().cast()) };
+            u64::from(atom.load(Ordering::Acquire))
+        }
+        4 => {
+            // SAFETY: caller guarantees `ptr` is readable for 4 bytes.
+            u64::from(unsafe { ptr.cast::<u32>().read_unaligned() })
+        }
+        8 if ptr.addr().is_multiple_of(8) => {
+            // SAFETY: caller guarantees `ptr` is readable for 8 bytes and 8-byte aligned.
+            let atom = unsafe { AtomicU64::from_ptr(ptr.cast_mut().cast()) };
+            atom.load(Ordering::Acquire)
+        }
+        8 => {
+            // SAFETY: caller guarantees `ptr` is readable for 8 bytes.
+            unsafe { ptr.cast::<u64>().read_unaligned() }
+        }
+        _ => 0,
     }
 }
 
@@ -1387,8 +1431,13 @@ pub(crate) unsafe extern "C" fn ExBlockOnAddressPushLock(
         let w = unsafe { &*lock };
         let cur = w.load(Ordering::Relaxed);
         w.store(cur.saturating_add(1), Ordering::Release);
+        let next_ptr = UnsafeCell::raw_get(
+            list_ref
+                .wrapping_byte_add(core::mem::offset_of!(AddrWaitSlot, next))
+                .cast::<UnsafeCell<*const AddrWaitSlot>>(),
+        );
         // SAFETY: `list_ref` is not yet in any list; `ADDR_WAITERS` is held.
-        unsafe { (*list_ref).next.get().write(list.head) };
+        unsafe { next_ptr.write(list.head) };
         list.head = list_ref;
     }
     // Full Dekker fence pairing with `ExUnblockOnAddressPushLockEx`'s `SeqCst`
@@ -1410,17 +1459,25 @@ pub(crate) unsafe extern "C" fn ExBlockOnAddressPushLock(
         let mut cur = list.head;
         let mut found = false;
         while !cur.is_null() {
-            // SAFETY: every linked node holds an `Arc` ref under `ADDR_WAITERS`.
-            let next = unsafe { (*cur).next.get().read() };
+            let cur_next_ptr = UnsafeCell::raw_get(
+                cur.wrapping_byte_add(core::mem::offset_of!(AddrWaitSlot, next))
+                    .cast::<UnsafeCell<*const AddrWaitSlot>>(),
+            );
+            // SAFETY: every linked node holds a `PoolArc` ref under `ADDR_WAITERS`.
+            let next = unsafe { cur_next_ptr.read() };
             if cur == list_ref {
                 if prev.is_null() {
                     list.head = next;
                 } else {
+                    let prev_next_ptr = UnsafeCell::raw_get(
+                        prev.wrapping_byte_add(core::mem::offset_of!(AddrWaitSlot, next))
+                            .cast::<UnsafeCell<*const AddrWaitSlot>>(),
+                    );
                     // SAFETY: `prev` is a live linked node under `ADDR_WAITERS`.
-                    unsafe { (*prev).next.get().write(next) };
+                    unsafe { prev_next_ptr.write(next) };
                 }
                 // SAFETY: `cur` is unlinked under `ADDR_WAITERS`.
-                unsafe { (*cur).next.get().write(core::ptr::null()) };
+                unsafe { cur_next_ptr.write(core::ptr::null()) };
                 // SAFETY: `lock` is live until `ExBlockOnAddressPushLock` returns.
                 let w = unsafe { &*lock };
                 let prev_cnt = w.load(Ordering::Relaxed);
@@ -1468,19 +1525,27 @@ fn unblock_on_address(lock: &EX_PUSH_LOCK, flags: u32) {
         let mut cur = list.head;
         let mut unlinked_count = 0u64;
         while !cur.is_null() {
-            // SAFETY: every linked node holds an `Arc` ref under `ADDR_WAITERS`.
-            let next = unsafe { (*cur).next.get().read() };
+            let cur_next_ptr = UnsafeCell::raw_get(
+                cur.wrapping_byte_add(core::mem::offset_of!(AddrWaitSlot, next))
+                    .cast::<UnsafeCell<*const AddrWaitSlot>>(),
+            );
+            // SAFETY: every linked node holds a `PoolArc` ref under `ADDR_WAITERS`.
+            let next = unsafe { cur_next_ptr.read() };
             // SAFETY: `cur` is live under `ADDR_WAITERS`.
             let matches = unsafe { (*cur).lock_addr == key };
             if matches {
                 if prev.is_null() {
                     list.head = next;
                 } else {
+                    let prev_next_ptr = UnsafeCell::raw_get(
+                        prev.wrapping_byte_add(core::mem::offset_of!(AddrWaitSlot, next))
+                            .cast::<UnsafeCell<*const AddrWaitSlot>>(),
+                    );
                     // SAFETY: `prev` is live under `ADDR_WAITERS`.
-                    unsafe { (*prev).next.get().write(next) };
+                    unsafe { prev_next_ptr.write(next) };
                 }
-                // SAFETY: detach `cur` onto local `taken_head` chain.
-                unsafe { (*cur).next.get().write(taken_head) };
+                // SAFETY: detach `cur` onto local `taken_head` chain under `ADDR_WAITERS`.
+                unsafe { cur_next_ptr.write(taken_head) };
                 taken_head = cur;
                 unlinked_count += 1;
                 if single {
@@ -1498,11 +1563,13 @@ fn unblock_on_address(lock: &EX_PUSH_LOCK, flags: u32) {
     }
     let mut cur = taken_head;
     while !cur.is_null() {
-        // SAFETY: `cur` is exclusively owned by this chain via its `Arc` ref.
-        let (next, ev) = unsafe { ((*cur).next.get().read(), (*cur).event.as_ref()) };
-        ev.set();
-        // SAFETY: balances `PoolArc::into_raw` from `ExBlockOnAddressPushLock`.
-        drop(unsafe { crate::memory::pool::PoolArc::from_raw(cur) });
+        // SAFETY: balances `PoolArc::into_raw` from `ExBlockOnAddressPushLock`;
+        // `cur` is exclusively owned by this unlinked chain.
+        let slot = unsafe { crate::memory::pool::PoolArc::from_raw(cur) };
+        // SAFETY: `slot` was unlinked above so no other thread touches `slot.next`.
+        let next = unsafe { slot.next.get().read() };
+        slot.event.as_ref().set();
+        drop(slot);
         cur = next;
     }
 }
@@ -1563,24 +1630,22 @@ mod embedded_tests {
     }
 
     fn take(access: usize) {
-        // SAFETY: the static lock, initialised by `fresh`.
-        unsafe {
-            if access == EXCLUSIVE {
-                ExAcquirePushLockExclusiveEx(LOCK.ptr(), 0);
-            } else {
-                ExAcquirePushLockSharedEx(LOCK.ptr(), 0);
-            }
+        if access == EXCLUSIVE {
+            // SAFETY: `LOCK` is a static `EX_PUSH_LOCK` initialized by `fresh`.
+            unsafe { ExAcquirePushLockExclusiveEx(LOCK.ptr(), 0) };
+        } else {
+            // SAFETY: `LOCK` is a static `EX_PUSH_LOCK` initialized by `fresh`.
+            unsafe { ExAcquirePushLockSharedEx(LOCK.ptr(), 0) };
         }
     }
 
     fn let_go(access: usize) {
-        // SAFETY: the static lock, held by the caller in that way.
-        unsafe {
-            if access == EXCLUSIVE {
-                ExReleasePushLockExclusiveEx(LOCK.ptr(), 0);
-            } else {
-                ExReleasePushLockSharedEx(LOCK.ptr(), 0);
-            }
+        if access == EXCLUSIVE {
+            // SAFETY: `LOCK` is a static `EX_PUSH_LOCK` held exclusively by the caller.
+            unsafe { ExReleasePushLockExclusiveEx(LOCK.ptr(), 0) };
+        } else {
+            // SAFETY: `LOCK` is a static `EX_PUSH_LOCK` held shared by the caller.
+            unsafe { ExReleasePushLockSharedEx(LOCK.ptr(), 0) };
         }
     }
 
@@ -1591,12 +1656,10 @@ mod embedded_tests {
 
     /// A new lock, and nothing left over from the test before.
     fn fresh() {
-        // SAFETY: static storage nobody else is using: a push lock is
-        // initialised by zeroing it.
-        unsafe {
-            LOCK.ptr().write(EX_PUSH_LOCK::new(0));
-            wait::init_event_raw(GO.ptr(), crate::kcore::EventKind::Notification, false);
-        }
+        // SAFETY: `LOCK` is static test storage not accessed concurrently during setup.
+        unsafe { LOCK.ptr().write(EX_PUSH_LOCK::new(0)) };
+        // SAFETY: `GO` is static test storage not waited on during setup.
+        unsafe { wait::init_event_raw(GO.ptr(), crate::kcore::EventKind::Notification, false) };
         ASKED.store(0, Ordering::Release);
         INSIDE.store(0, Ordering::Release);
         TRIED.store(u32::MAX, Ordering::Release);
@@ -1856,47 +1919,55 @@ mod embedded_tests {
         for round in 0..ROUNDS {
             let kind = (round + index as u64) % 4;
             enter_critical_region();
-            // SAFETY: the static lock; each hold is released the way it was
-            // taken, or by the routine that reads the kind off the word.
-            unsafe {
-                if kind == 0 || (kind == 1 && ExTryAcquirePushLockExclusiveEx(lock, 0) != 0) {
-                    if kind == 0 {
-                        ExAcquirePushLockExclusiveEx(lock, 0);
-                    }
-                    if WRITERS.fetch_add(1, Ordering::AcqRel) != 0
-                        || READERS.load(Ordering::Acquire) != 0
-                    {
-                        WRONG.fetch_add(1, Ordering::Relaxed);
-                    }
-                    let seen = VALUE.load(Ordering::Relaxed);
-                    if round % 64 == 0 {
-                        thread::yield_now();
-                    }
-                    VALUE.store(seen + 1, Ordering::Relaxed);
-                    WRITES.fetch_add(1, Ordering::Relaxed);
-                    WRITERS.fetch_sub(1, Ordering::AcqRel);
-                    if round % 8 < 4 {
-                        ExReleasePushLockExclusiveEx(lock, 0);
-                    } else {
-                        ExReleasePushLockEx(lock, 0);
-                    }
-                } else if kind != 1 {
-                    ExAcquirePushLockSharedEx(lock, 0);
-                    READERS.fetch_add(1, Ordering::AcqRel);
-                    let seen = VALUE.load(Ordering::Relaxed);
-                    if round % 64 == 2 {
-                        thread::yield_now();
-                    }
-                    if WRITERS.load(Ordering::Acquire) != 0 || VALUE.load(Ordering::Relaxed) != seen
-                    {
-                        WRONG.fetch_add(1, Ordering::Relaxed);
-                    }
-                    READERS.fetch_sub(1, Ordering::AcqRel);
-                    if round % 8 < 4 {
-                        ExReleasePushLockSharedEx(lock, 0);
-                    } else {
-                        ExReleasePushLockEx(lock, 0);
-                    }
+            let got_exclusive = if kind == 0 {
+                // SAFETY: `LOCK` is a live static `EX_PUSH_LOCK` initialized by `fresh`.
+                unsafe { ExAcquirePushLockExclusiveEx(lock, 0) };
+                true
+            } else if kind == 1 {
+                // SAFETY: `LOCK` is a live static `EX_PUSH_LOCK` initialized by `fresh`.
+                let got = unsafe { ExTryAcquirePushLockExclusiveEx(lock, 0) };
+                got != 0
+            } else {
+                false
+            };
+            if got_exclusive {
+                if WRITERS.fetch_add(1, Ordering::AcqRel) != 0
+                    || READERS.load(Ordering::Acquire) != 0
+                {
+                    WRONG.fetch_add(1, Ordering::Relaxed);
+                }
+                let seen = VALUE.load(Ordering::Relaxed);
+                if round % 64 == 0 {
+                    thread::yield_now();
+                }
+                VALUE.store(seen + 1, Ordering::Relaxed);
+                WRITES.fetch_add(1, Ordering::Relaxed);
+                WRITERS.fetch_sub(1, Ordering::AcqRel);
+                if round % 8 < 4 {
+                    // SAFETY: `LOCK` is held exclusively by this thread.
+                    unsafe { ExReleasePushLockExclusiveEx(lock, 0) };
+                } else {
+                    // SAFETY: `LOCK` is held exclusively by this thread.
+                    unsafe { ExReleasePushLockEx(lock, 0) };
+                }
+            } else if kind != 1 {
+                // SAFETY: `LOCK` is a live static `EX_PUSH_LOCK` initialized by `fresh`.
+                unsafe { ExAcquirePushLockSharedEx(lock, 0) };
+                READERS.fetch_add(1, Ordering::AcqRel);
+                let seen = VALUE.load(Ordering::Relaxed);
+                if round % 64 == 2 {
+                    thread::yield_now();
+                }
+                if WRITERS.load(Ordering::Acquire) != 0 || VALUE.load(Ordering::Relaxed) != seen {
+                    WRONG.fetch_add(1, Ordering::Relaxed);
+                }
+                READERS.fetch_sub(1, Ordering::AcqRel);
+                if round % 8 < 4 {
+                    // SAFETY: `LOCK` is held shared by this thread.
+                    unsafe { ExReleasePushLockSharedEx(lock, 0) };
+                } else {
+                    // SAFETY: `LOCK` is held shared by this thread.
+                    unsafe { ExReleasePushLockEx(lock, 0) };
                 }
             }
             leave_critical_region();

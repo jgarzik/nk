@@ -725,38 +725,46 @@ fn init_eprocess_prefix(
         }
         None => crate::object::handle::kernel_table(),
     };
+    let dtb_slot = p.field_ptr(layout::field::DIRECTORY_TABLE_BASE);
     // SAFETY: `placed` points to the freshly allocated, unshared, 16-byte-aligned
     // `Process` at its final pinned OB address before header publication.
-    unsafe {
-        p.field_ptr(layout::field::DIRECTORY_TABLE_BASE).write(dtb);
-        p.token_slot()
-            .store(token.into_typed_raw().cast(), Ordering::Relaxed);
-        p.field_ptr(layout::field::OBJECT_TABLE)
-            .write(table_ptr.cast());
-        base.write(layout::PROCESS_OBJECT);
-        crate::kcore::object::init_wait_list(base.cast());
-        p.field_ptr(layout::field::UNIQUE_PROCESS_ID).write(pid);
-        p.field_ptr(layout::field::INHERITED_FROM_UNIQUE_PROCESS_ID)
-            .write(parent_pid);
-        p.field_ptr(layout::field::CREATE_TIME)
-            .write(create_time as i64);
-        p.base_priority_atomic()
-            .store(thread::NORMAL_PRIORITY, Ordering::Relaxed);
-        p.exit_status_atomic()
-            .store(nk_ntabi::status::STATUS_PENDING as u32, Ordering::Relaxed);
-        p.flags2_atomic().store(
-            MEMORY_PRIORITY_NORMAL << layout::DEFAULT_PAGE_PRIORITY_SHIFT,
-            Ordering::Relaxed,
-        );
-        p.flags_atomic().store(
-            IO_PRIORITY_NORMAL << layout::DEFAULT_IO_PRIORITY_SHIFT,
-            Ordering::Relaxed,
-        );
-        let len = name.len().min(layout::IMAGE_FILE_NAME_LEN - 1);
-        let mut buf = [0u8; layout::IMAGE_FILE_NAME_LEN];
-        buf[..len].copy_from_slice(&name[..len]);
-        p.field_ptr(layout::field::IMAGE_FILE_NAME).write(buf);
-    }
+    unsafe { dtb_slot.write(dtb) };
+    p.token_slot()
+        .store(token.into_typed_raw().cast(), Ordering::Relaxed);
+    let obj_table_slot = p.field_ptr(layout::field::OBJECT_TABLE);
+    // SAFETY: `placed` is exclusively owned during in-place initialization.
+    unsafe { obj_table_slot.write(table_ptr.cast()) };
+    // SAFETY: `base` points to byte 0 (`DISPATCHER_HEADER.Type`) of the new `Process`.
+    unsafe { base.write(layout::PROCESS_OBJECT) };
+    // SAFETY: `base` points to the unshared `DISPATCHER_HEADER` of this new `Process`.
+    unsafe { crate::kcore::object::init_wait_list(base.cast()) };
+    let pid_slot = p.field_ptr(layout::field::UNIQUE_PROCESS_ID);
+    // SAFETY: `placed` is exclusively owned during in-place initialization.
+    unsafe { pid_slot.write(pid) };
+    let parent_pid_slot = p.field_ptr(layout::field::INHERITED_FROM_UNIQUE_PROCESS_ID);
+    // SAFETY: `placed` is exclusively owned during in-place initialization.
+    unsafe { parent_pid_slot.write(parent_pid) };
+    let create_time_slot = p.field_ptr(layout::field::CREATE_TIME);
+    // SAFETY: `placed` is exclusively owned during in-place initialization.
+    unsafe { create_time_slot.write(create_time as i64) };
+    p.base_priority_atomic()
+        .store(thread::NORMAL_PRIORITY, Ordering::Relaxed);
+    p.exit_status_atomic()
+        .store(nk_ntabi::status::STATUS_PENDING as u32, Ordering::Relaxed);
+    p.flags2_atomic().store(
+        MEMORY_PRIORITY_NORMAL << layout::DEFAULT_PAGE_PRIORITY_SHIFT,
+        Ordering::Relaxed,
+    );
+    p.flags_atomic().store(
+        IO_PRIORITY_NORMAL << layout::DEFAULT_IO_PRIORITY_SHIFT,
+        Ordering::Relaxed,
+    );
+    let len = name.len().min(layout::IMAGE_FILE_NAME_LEN - 1);
+    let mut buf = [0u8; layout::IMAGE_FILE_NAME_LEN];
+    buf[..len].copy_from_slice(&name[..len]);
+    let name_slot = p.field_ptr(layout::field::IMAGE_FILE_NAME);
+    // SAFETY: `placed` is exclusively owned during in-place initialization.
+    unsafe { name_slot.write(buf) };
 }
 
 struct EmptyTableGuard(*mut crate::object::handle::HandleTable);
@@ -814,13 +822,13 @@ pub(crate) fn init(time: u64, winpe: bool) -> Result<(), &'static str> {
     .ok_or("no memory for the System process")?;
     let process = sys_ref.into_typed_raw();
     PsInitialSystemProcess.0.store(process, Ordering::Release);
-    // SAFETY: `PsInitialSystemProcess` is live with the System token; assign
-    // default security descriptors to both.
-    unsafe {
-        let _ = crate::security::assign_default_sd(process.cast(), false);
-        let _ = crate::security::assign_default_sd(token_raw.cast(), false);
-        super::cid::insert_process(layout::SYSTEM_PROCESS_ID, &*process);
-    }
+    // SAFETY: `PsInitialSystemProcess` is live; assign its default security descriptor.
+    let _ = unsafe { crate::security::assign_default_sd(process.cast(), false) };
+    // SAFETY: System primary token is live; assign its default security descriptor.
+    let _ = unsafe { crate::security::assign_default_sd(token_raw.cast(), false) };
+    // SAFETY: `PsInitialSystemProcess` is initialized and lives forever.
+    let process_ref = unsafe { &*process };
+    super::cid::insert_process(layout::SYSTEM_PROCESS_ID, process_ref);
     super::silo::init();
     Ok(())
 }
@@ -932,38 +940,40 @@ pub(crate) fn create_minimal_unpublished(
 /// `body` is a `Process` object with no remaining references.
 pub(crate) unsafe extern "C" fn deleted(body: *mut c_void) {
     let proc_ptr = body.cast::<Process>();
-    // SAFETY: per the contract; exclusive access during object deletion.
-    unsafe {
-        let proc_ref = &*proc_ptr;
-        super::win32::on_process_exit(proc_ref);
-        super::job::on_process_exit(proc_ref);
-        let pid = proc_ref.pid();
-        crate::transaction::on_process_exit(pid as usize);
-        crate::executive::wnf::on_process_exit(pid);
-        crate::tracing::trace::on_process_exit(pid);
-        super::cid::remove(pid);
-        let table_slot = proc_ref.field_ptr(layout::field::OBJECT_TABLE);
-        let table = table_slot
-            .read()
-            .cast::<crate::object::handle::HandleTable>();
-        table_slot.write(core::ptr::null_mut());
-        if !table.is_null() {
-            crate::object::handle::destroy_table(proc_ptr, table);
-        }
-        let old_tok = proc_ref
-            .token_slot()
-            .swap(core::ptr::null_mut(), Ordering::AcqRel)
-            .map_addr(|a| a & !layout::FAST_REF_COUNT_MASK)
-            .cast::<u8>();
-        if !old_tok.is_null() {
-            object::dereference(old_tok);
-        }
-        proc_ref.release_section_object();
-        // Take the session reference before dropping `Process` so `Session::pdpt`
-        // is only released *after* `drop_in_place` tears down `AddressSpace`.
-        let _session_release = super::session::take_session_on_delete(proc_ref);
-        core::ptr::drop_in_place(proc_ptr);
+    // SAFETY: caller guarantees `body` is a `Process` with zero remaining references
+    // and exclusive access during object deletion.
+    let proc_ref = unsafe { &*proc_ptr };
+    super::win32::on_process_exit(proc_ref);
+    super::job::on_process_exit(proc_ref);
+    let pid = proc_ref.pid();
+    crate::transaction::on_process_exit(pid as usize);
+    crate::executive::wnf::on_process_exit(pid);
+    crate::tracing::trace::on_process_exit(pid);
+    super::cid::remove(pid);
+    let table_slot = proc_ref.field_ptr(layout::field::OBJECT_TABLE);
+    // SAFETY: exclusive access during deletion; read `EPROCESS.ObjectTable`.
+    let table = unsafe { table_slot.read() }.cast::<crate::object::handle::HandleTable>();
+    // SAFETY: exclusive access during deletion; clear `EPROCESS.ObjectTable`.
+    unsafe { table_slot.write(core::ptr::null_mut()) };
+    if !table.is_null() {
+        // SAFETY: `table` belongs exclusively to this deleting `Process`.
+        unsafe { crate::object::handle::destroy_table(proc_ptr, table) };
     }
+    let old_tok = proc_ref
+        .token_slot()
+        .swap(core::ptr::null_mut(), Ordering::AcqRel)
+        .map_addr(|a| a & !layout::FAST_REF_COUNT_MASK)
+        .cast::<u8>();
+    if !old_tok.is_null() {
+        // SAFETY: releases the primary token reference previously stored in `EPROCESS.Token`.
+        unsafe { object::dereference(old_tok) };
+    }
+    proc_ref.release_section_object();
+    // Take the session reference before dropping `Process` so `Session::pdpt`
+    // is only released *after* `drop_in_place` tears down `AddressSpace`.
+    let _session_release = super::session::take_session_on_delete(proc_ref);
+    // SAFETY: `proc_ref` is no longer used and `proc_ptr` has zero remaining references.
+    unsafe { core::ptr::drop_in_place(proc_ptr) };
 }
 
 /// The System process object (raw pointer for ABI boundaries).
@@ -1112,48 +1122,96 @@ pub(crate) fn current_ptr() -> *mut Process {
 /// Both pointers are valid writable `KAPC_STATE`s and the thread's APC lock
 /// is held.
 unsafe fn move_apc_state(src: *mut KAPC_STATE, dst: *mut KAPC_STATE) {
-    // SAFETY: per the contract.
-    unsafe {
-        for mode in 0..2 {
-            let src_head = (&raw mut (*src).ApcListHead).cast::<LIST_ENTRY>().add(mode);
-            let dst_head = (&raw mut (*dst).ApcListHead).cast::<LIST_ENTRY>().add(mode);
-            let LIST_ENTRY { Flink, Blink } = src_head.read_unaligned();
-            if Flink == src_head {
+    use core::mem::offset_of;
+    use core::sync::atomic::AtomicU8;
+    let src_lists = src
+        .wrapping_byte_add(offset_of!(KAPC_STATE, ApcListHead))
+        .cast::<LIST_ENTRY>();
+    let dst_lists = dst
+        .wrapping_byte_add(offset_of!(KAPC_STATE, ApcListHead))
+        .cast::<LIST_ENTRY>();
+    for mode in 0..2 {
+        let src_head = src_lists.wrapping_add(mode);
+        let dst_head = dst_lists.wrapping_add(mode);
+        // SAFETY: caller guarantees `src` is a valid `KAPC_STATE` under the thread's APC lock.
+        let LIST_ENTRY { Flink, Blink } = unsafe { src_head.read_unaligned() };
+        if Flink == src_head {
+            // SAFETY: caller guarantees `dst` is a writable `KAPC_STATE` under the APC lock.
+            unsafe {
                 dst_head.write_unaligned(LIST_ENTRY {
                     Flink: dst_head,
                     Blink: dst_head,
                 });
-            } else {
-                dst_head.write_unaligned(LIST_ENTRY { Flink, Blink });
-                (*Flink).Blink = dst_head;
-                (*Blink).Flink = dst_head;
             }
+        } else {
+            // SAFETY: caller guarantees `dst` is a writable `KAPC_STATE` under the APC lock.
+            unsafe { dst_head.write_unaligned(LIST_ENTRY { Flink, Blink }) };
+            // SAFETY: `Flink` is the first queued APC entry under the thread's APC lock.
+            unsafe { (*Flink).Blink = dst_head };
+            // SAFETY: `Blink` is the last queued APC entry under the thread's APC lock.
+            unsafe { (*Blink).Flink = dst_head };
+        }
+        // SAFETY: caller guarantees `src` is a writable `KAPC_STATE` under the APC lock.
+        unsafe {
             src_head.write_unaligned(LIST_ENTRY {
                 Flink: src_head,
                 Blink: src_head,
             });
         }
-        (&raw mut (*dst).Process).write_unaligned((&raw const (*src).Process).read_unaligned());
-        (*dst).InProgressFlags.store(
-            (*src).InProgressFlags.load(Ordering::Relaxed),
-            Ordering::Relaxed,
-        );
-        (*dst).KernelApcPending.store(
-            (*src).KernelApcPending.load(Ordering::Relaxed),
-            Ordering::Relaxed,
-        );
-        (*dst).UserApcPendingAll.store(
-            (*src).UserApcPendingAll.load(Ordering::Relaxed),
-            Ordering::Relaxed,
-        );
-        // Leave `src.Process` non-null until the caller overwrites it (when
-        // `src` is `active`) or clears it explicitly (when `src` is detached),
-        // so an ISR/KD reading `PsGetCurrentProcess()` never observes null
-        // during an attach transition.
-        (*src).InProgressFlags.store(0, Ordering::Relaxed);
-        (*src).KernelApcPending.store(0, Ordering::Relaxed);
-        (*src).UserApcPendingAll.store(0, Ordering::Relaxed);
     }
+    let src_proc_slot = src
+        .wrapping_byte_add(offset_of!(KAPC_STATE, Process))
+        .cast::<*mut c_void>();
+    let dst_proc_slot = dst
+        .wrapping_byte_add(offset_of!(KAPC_STATE, Process))
+        .cast::<*mut c_void>();
+    // SAFETY: caller guarantees `src` is a readable `KAPC_STATE`.
+    let proc_val = unsafe { src_proc_slot.read_unaligned() };
+    // SAFETY: caller guarantees `dst` is a writable `KAPC_STATE`.
+    unsafe { dst_proc_slot.write_unaligned(proc_val) };
+
+    let src_in_prog_ptr = src
+        .wrapping_byte_add(offset_of!(KAPC_STATE, InProgressFlags))
+        .cast::<AtomicU8>();
+    let dst_in_prog_ptr = dst
+        .wrapping_byte_add(offset_of!(KAPC_STATE, InProgressFlags))
+        .cast::<AtomicU8>();
+    // SAFETY: `AtomicU8` has alignment 1 and lies within valid `src` under the APC lock.
+    let src_in_prog = unsafe { &*src_in_prog_ptr };
+    // SAFETY: `AtomicU8` has alignment 1 and lies within valid `dst` under the APC lock.
+    let dst_in_prog = unsafe { &*dst_in_prog_ptr };
+    dst_in_prog.store(src_in_prog.load(Ordering::Relaxed), Ordering::Relaxed);
+    // Leave `src.Process` non-null until the caller overwrites it (when
+    // `src` is `active`) or clears it explicitly (when `src` is detached),
+    // so an ISR/KD reading `PsGetCurrentProcess()` never observes null
+    // during an attach transition.
+    src_in_prog.store(0, Ordering::Relaxed);
+
+    let src_kapc_ptr = src
+        .wrapping_byte_add(offset_of!(KAPC_STATE, KernelApcPending))
+        .cast::<AtomicU8>();
+    let dst_kapc_ptr = dst
+        .wrapping_byte_add(offset_of!(KAPC_STATE, KernelApcPending))
+        .cast::<AtomicU8>();
+    // SAFETY: `AtomicU8` has alignment 1 and lies within valid `src` under the APC lock.
+    let src_kapc = unsafe { &*src_kapc_ptr };
+    // SAFETY: `AtomicU8` has alignment 1 and lies within valid `dst` under the APC lock.
+    let dst_kapc = unsafe { &*dst_kapc_ptr };
+    dst_kapc.store(src_kapc.load(Ordering::Relaxed), Ordering::Relaxed);
+    src_kapc.store(0, Ordering::Relaxed);
+
+    let src_uapc_ptr = src
+        .wrapping_byte_add(offset_of!(KAPC_STATE, UserApcPendingAll))
+        .cast::<AtomicU8>();
+    let dst_uapc_ptr = dst
+        .wrapping_byte_add(offset_of!(KAPC_STATE, UserApcPendingAll))
+        .cast::<AtomicU8>();
+    // SAFETY: `AtomicU8` has alignment 1 and lies within valid `src` under the APC lock.
+    let src_uapc = unsafe { &*src_uapc_ptr };
+    // SAFETY: `AtomicU8` has alignment 1 and lies within valid `dst` under the APC lock.
+    let dst_uapc = unsafe { &*dst_uapc_ptr };
+    dst_uapc.store(src_uapc.load(Ordering::Relaxed), Ordering::Relaxed);
+    src_uapc.store(0, Ordering::Relaxed);
 }
 
 /// Attach the calling thread to `process`'s address space, saving prior state
@@ -1172,36 +1230,50 @@ unsafe fn stack_attach(process: *mut Process, apc_state: *mut KAPC_STATE) {
         ));
     }
     if process == current {
-        // SAFETY: per the contract; the driver's memory, written through
-        // its pointer.
+        let proc_slot = apc_state
+            .wrapping_byte_add(core::mem::offset_of!(KAPC_STATE, Process))
+            .cast::<*mut c_void>();
+        // SAFETY: caller guarantees `apc_state` points to writable `KAPC_STATE` storage.
         unsafe {
-            (&raw mut (*apc_state).Process)
-                .write_unaligned(core::ptr::without_provenance_mut(KAPC_STATE_NOT_ATTACHED));
+            proc_slot.write_unaligned(core::ptr::without_provenance_mut(KAPC_STATE_NOT_ATTACHED));
         }
         return;
     }
     let me = thread::current();
-    // SAFETY: `me` is the running thread and `process` is a live process.
-    // Holding the thread's APC lock raises IRQL to DISPATCH_LEVEL so no
-    // preemption or concurrent APC insertion can observe a half-swapped state.
-    unsafe {
-        let _lock = (&*me).apc_lock().lock();
-        let active = thread::object_field::<KAPC_STATE>(me, thread_layout::APC_STATE);
-        let saved = thread::object_field::<KAPC_STATE>(me, thread_layout::SAVED_APC_STATE);
-        let index_ptr = thread::object_field::<u8>(me, thread_layout::APC_STATE_INDEX);
-        if index_ptr.read() == 0 {
-            // Top-level attach: save original state inside `KTHREAD.SavedApcState`
-            // and mark the caller's `KAPC_STATE.Process` as null.
-            move_apc_state(active, saved);
-            (&raw mut (*apc_state).Process).write_unaligned(core::ptr::null_mut());
-            index_ptr.write(1);
-        } else {
-            // Nested attach: save current attached state in caller's `apc_state`.
-            move_apc_state(active, apc_state);
-        }
-        arch::switch_address_space((*process).page_table_root());
-        (&raw mut (*active).Process).write(process.cast());
+    // SAFETY: `me` is the running thread (`SafeBody`); hold its APC lock so no
+    // preemption or concurrent APC insertion observes a half-swapped state.
+    let _lock = unsafe { &*me }.apc_lock().lock();
+    let active = thread::object_field::<KAPC_STATE>(me, thread_layout::APC_STATE);
+    let saved = thread::object_field::<KAPC_STATE>(me, thread_layout::SAVED_APC_STATE);
+    let index_ptr = thread::object_field::<u8>(me, thread_layout::APC_STATE_INDEX);
+    // SAFETY: `me` is the running thread with its APC lock held.
+    let index = unsafe { index_ptr.read() };
+    if index == 0 {
+        // Top-level attach: save original state inside `KTHREAD.SavedApcState`
+        // and mark the caller's `KAPC_STATE.Process` as null.
+        // SAFETY: `active` and `saved` are valid `KAPC_STATE`s on `me` under the APC lock.
+        unsafe { move_apc_state(active, saved) };
+        let proc_slot = apc_state
+            .wrapping_byte_add(core::mem::offset_of!(KAPC_STATE, Process))
+            .cast::<*mut c_void>();
+        // SAFETY: caller guarantees `apc_state` points to writable `KAPC_STATE` storage.
+        unsafe { proc_slot.write_unaligned(core::ptr::null_mut()) };
+        // SAFETY: `me` is the running thread with its APC lock held.
+        unsafe { index_ptr.write(1) };
+    } else {
+        // Nested attach: save current attached state in caller's `apc_state`.
+        // SAFETY: `active` and `apc_state` are valid `KAPC_STATE`s under the APC lock.
+        unsafe { move_apc_state(active, apc_state) };
     }
+    // SAFETY: caller guarantees `process` is a live `Process` (`SafeBody`).
+    let root = unsafe { &*process }.page_table_root();
+    // SAFETY: `root` is a valid page-table root belonging to live `process`.
+    unsafe { arch::switch_address_space(root) };
+    let active_proc_slot = active
+        .wrapping_byte_add(core::mem::offset_of!(KAPC_STATE, Process))
+        .cast::<*mut c_void>();
+    // SAFETY: `active` is the aligned `KTHREAD.ApcState` of `me` under the APC lock.
+    unsafe { active_proc_slot.write(process.cast()) };
 }
 
 /// [`KeStackAttachProcess`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-kestackattachprocess):
@@ -1238,47 +1310,66 @@ pub(crate) extern "C" fn KeIsAttachedProcess() -> u8 {
 /// # Safety
 /// `apc_state` was populated by a matching [`stack_attach`] on the current thread.
 unsafe fn unstack_detach(apc_state: *mut KAPC_STATE) {
-    // SAFETY: per the contract.
-    let saved_proc = unsafe { (&raw const (*apc_state).Process).read_unaligned() };
+    let saved_proc_slot = apc_state
+        .wrapping_byte_add(core::mem::offset_of!(KAPC_STATE, Process))
+        .cast::<*mut c_void>();
+    // SAFETY: caller guarantees `apc_state` was populated by a matching `stack_attach`.
+    let saved_proc = unsafe { saved_proc_slot.read_unaligned() };
     if saved_proc.addr() == KAPC_STATE_NOT_ATTACHED {
         return;
     }
     let me = thread::current();
-    // SAFETY: `me` is the running thread.
-    let deliver_apc = unsafe {
-        let _lock = (&*me).apc_lock().lock();
+    let deliver_apc = {
+        // SAFETY: `me` is the running thread (`SafeBody`); hold its APC lock.
+        let _lock = unsafe { &*me }.apc_lock().lock();
         let index_ptr = thread::object_field::<u8>(me, thread_layout::APC_STATE_INDEX);
-        if index_ptr.read() == 0 {
+        // SAFETY: `me` is the running thread with its APC lock held.
+        if unsafe { index_ptr.read() } == 0 {
             crate::debug::bugcheck(format_args!(
                 "0x00000006 INVALID_PROCESS_DETACH_ATTEMPT: a detach by a thread that is not \
                  attached (saved process {saved_proc:p})"
             ));
         }
         let active = thread::object_field::<KAPC_STATE>(me, thread_layout::APC_STATE);
-        let kernel_head = (&raw mut (*active).ApcListHead).cast::<LIST_ENTRY>();
-        let user_head = kernel_head.add(1);
-        if (*active).InProgressFlags.load(Ordering::Relaxed) != 0
-            || (*kernel_head).Flink != kernel_head
-            || (*user_head).Flink != user_head
-        {
+        let kernel_head = active
+            .wrapping_byte_add(core::mem::offset_of!(KAPC_STATE, ApcListHead))
+            .cast::<LIST_ENTRY>();
+        let user_head = kernel_head.wrapping_add(1);
+        // SAFETY: `active` is `me`'s aligned `KTHREAD.ApcState` under the APC lock.
+        let in_prog = unsafe { &*active }.InProgressFlags.load(Ordering::Relaxed);
+        // SAFETY: `kernel_head` is the aligned kernel APC list head under the APC lock.
+        let kernel_flink = unsafe { (*kernel_head).Flink };
+        // SAFETY: `user_head` is the aligned user APC list head under the APC lock.
+        let user_flink = unsafe { (*user_head).Flink };
+        if in_prog != 0 || kernel_flink != kernel_head || user_flink != user_head {
             crate::debug::bugcheck(format_args!(
                 "0x00000006 INVALID_PROCESS_DETACH_ATTEMPT: attached APC state not empty on detach"
             ));
         }
         if saved_proc.is_null() {
             let saved = thread::object_field::<KAPC_STATE>(me, thread_layout::SAVED_APC_STATE);
-            move_apc_state(saved, active);
-            index_ptr.write(0);
+            // SAFETY: `saved` and `active` are valid `KAPC_STATE`s on `me` under the APC lock.
+            unsafe { move_apc_state(saved, active) };
+            // SAFETY: `me` is the running thread with its APC lock held.
+            unsafe { index_ptr.write(0) };
         } else {
-            move_apc_state(apc_state, active);
+            // SAFETY: `apc_state` and `active` are valid `KAPC_STATE`s under the APC lock.
+            unsafe { move_apc_state(apc_state, active) };
         }
-        let restored = (*active).Process.cast::<Process>();
-        arch::switch_address_space((*restored).page_table_root());
-        let restored_kernel_head = (&raw mut (*active).ApcListHead).cast::<LIST_ENTRY>();
-        let has_kernel_apc = (*active).KernelApcPending.load(Ordering::Relaxed) != 0
-            || (*restored_kernel_head).Flink != restored_kernel_head;
+        // SAFETY: `active` was just restored with the live prior `Process` pointer.
+        let restored = unsafe { (*active).Process }.cast::<Process>();
+        // SAFETY: `restored` is the live prior `Process` (`SafeBody`).
+        let root = unsafe { &*restored }.page_table_root();
+        // SAFETY: `root` is the valid page-table root of `restored`.
+        unsafe { arch::switch_address_space(root) };
+        // SAFETY: `kernel_head` is `active`'s kernel APC list head under the APC lock.
+        let restored_flink = unsafe { (*kernel_head).Flink };
+        // SAFETY: `active` is `me`'s aligned `KTHREAD.ApcState` under the APC lock.
+        let active_ref = unsafe { &*active };
+        let has_kernel_apc = active_ref.KernelApcPending.load(Ordering::Relaxed) != 0
+            || restored_flink != kernel_head;
         if has_kernel_apc {
-            (*active).KernelApcPending.store(1, Ordering::Relaxed);
+            active_ref.KernelApcPending.store(1, Ordering::Relaxed);
         }
         has_kernel_apc
     };
@@ -1377,26 +1468,34 @@ pub(crate) unsafe extern "C" fn KeAttachProcess(process: *mut Process) {
         ));
     }
     let me = thread::current();
-    // SAFETY: `me` is the running thread and `process` is a live process.
-    unsafe {
-        let _lock = (&*me).apc_lock().lock();
-        let index_ptr = thread::object_field::<u8>(me, thread_layout::APC_STATE_INDEX);
-        if index_ptr.read() != 0 {
-            crate::debug::bugcheck(format_args!(
-                "0x00000005 INVALID_PROCESS_ATTACH_ATTEMPT: already attached (target {process:p}, \
-                 current {current:p})"
-            ));
-        }
-        if process == current {
-            return;
-        }
-        let active = thread::object_field::<KAPC_STATE>(me, thread_layout::APC_STATE);
-        let saved = thread::object_field::<KAPC_STATE>(me, thread_layout::SAVED_APC_STATE);
-        move_apc_state(active, saved);
-        index_ptr.write(1);
-        arch::switch_address_space((*process).page_table_root());
-        (&raw mut (*active).Process).write(process.cast());
+    // SAFETY: `me` is the running thread (`SafeBody`); hold its APC lock.
+    let _lock = unsafe { &*me }.apc_lock().lock();
+    let index_ptr = thread::object_field::<u8>(me, thread_layout::APC_STATE_INDEX);
+    // SAFETY: `me` is the running thread with its APC lock held.
+    if unsafe { index_ptr.read() } != 0 {
+        crate::debug::bugcheck(format_args!(
+            "0x00000005 INVALID_PROCESS_ATTACH_ATTEMPT: already attached (target {process:p}, \
+             current {current:p})"
+        ));
     }
+    if process == current {
+        return;
+    }
+    let active = thread::object_field::<KAPC_STATE>(me, thread_layout::APC_STATE);
+    let saved = thread::object_field::<KAPC_STATE>(me, thread_layout::SAVED_APC_STATE);
+    // SAFETY: `active` and `saved` are valid `KAPC_STATE`s on `me` under the APC lock.
+    unsafe { move_apc_state(active, saved) };
+    // SAFETY: `me` is the running thread with its APC lock held.
+    unsafe { index_ptr.write(1) };
+    // SAFETY: caller guarantees `process` is a live `Process` (`SafeBody`).
+    let root = unsafe { &*process }.page_table_root();
+    // SAFETY: `root` is the valid page-table root of live `process`.
+    unsafe { arch::switch_address_space(root) };
+    let active_proc_slot = active
+        .wrapping_byte_add(core::mem::offset_of!(KAPC_STATE, Process))
+        .cast::<*mut c_void>();
+    // SAFETY: `active` is `me`'s aligned `KTHREAD.ApcState` under the APC lock.
+    unsafe { active_proc_slot.write(process.cast()) };
 }
 
 /// [`KeDetachProcess`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-kedetachprocess):
@@ -1404,34 +1503,49 @@ pub(crate) unsafe extern "C" fn KeAttachProcess(process: *mut Process) {
 /// while not attached is a no-op (matching a prior `KeAttachProcess(current)`).
 pub(crate) extern "C" fn KeDetachProcess() {
     let me = thread::current();
-    // SAFETY: `me` is the running thread.
-    let deliver_apc = unsafe {
-        let _lock = (&*me).apc_lock().lock();
+    let deliver_apc = {
+        // SAFETY: `me` is the running thread (`SafeBody`); hold its APC lock.
+        let _lock = unsafe { &*me }.apc_lock().lock();
         let index_ptr = thread::object_field::<u8>(me, thread_layout::APC_STATE_INDEX);
-        if index_ptr.read() == 0 {
+        // SAFETY: `me` is the running thread with its APC lock held.
+        if unsafe { index_ptr.read() } == 0 {
             return;
         }
         let active = thread::object_field::<KAPC_STATE>(me, thread_layout::APC_STATE);
-        let kernel_head = (&raw mut (*active).ApcListHead).cast::<LIST_ENTRY>();
-        let user_head = kernel_head.add(1);
-        if (*active).InProgressFlags.load(Ordering::Relaxed) != 0
-            || (*kernel_head).Flink != kernel_head
-            || (*user_head).Flink != user_head
-        {
+        let kernel_head = active
+            .wrapping_byte_add(core::mem::offset_of!(KAPC_STATE, ApcListHead))
+            .cast::<LIST_ENTRY>();
+        let user_head = kernel_head.wrapping_add(1);
+        // SAFETY: `active` is `me`'s aligned `KTHREAD.ApcState` under the APC lock.
+        let in_prog = unsafe { &*active }.InProgressFlags.load(Ordering::Relaxed);
+        // SAFETY: `kernel_head` is the aligned kernel APC list head under the APC lock.
+        let kernel_flink = unsafe { (*kernel_head).Flink };
+        // SAFETY: `user_head` is the aligned user APC list head under the APC lock.
+        let user_flink = unsafe { (*user_head).Flink };
+        if in_prog != 0 || kernel_flink != kernel_head || user_flink != user_head {
             crate::debug::bugcheck(format_args!(
                 "0x00000006 INVALID_PROCESS_DETACH_ATTEMPT: attached APC state not empty on detach"
             ));
         }
         let saved = thread::object_field::<KAPC_STATE>(me, thread_layout::SAVED_APC_STATE);
-        move_apc_state(saved, active);
-        index_ptr.write(0);
-        let restored = (*active).Process.cast::<Process>();
-        arch::switch_address_space((*restored).page_table_root());
-        let restored_kernel_head = (&raw mut (*active).ApcListHead).cast::<LIST_ENTRY>();
-        let has_kernel_apc = (*active).KernelApcPending.load(Ordering::Relaxed) != 0
-            || (*restored_kernel_head).Flink != restored_kernel_head;
+        // SAFETY: `saved` and `active` are valid `KAPC_STATE`s on `me` under the APC lock.
+        unsafe { move_apc_state(saved, active) };
+        // SAFETY: `me` is the running thread with its APC lock held.
+        unsafe { index_ptr.write(0) };
+        // SAFETY: `active` was just restored with the live prior `Process` pointer.
+        let restored = unsafe { (*active).Process }.cast::<Process>();
+        // SAFETY: `restored` is the live prior `Process` (`SafeBody`).
+        let root = unsafe { &*restored }.page_table_root();
+        // SAFETY: `root` is the valid page-table root of `restored`.
+        unsafe { arch::switch_address_space(root) };
+        // SAFETY: `kernel_head` is `active`'s kernel APC list head under the APC lock.
+        let restored_flink = unsafe { (*kernel_head).Flink };
+        // SAFETY: `active` is `me`'s aligned `KTHREAD.ApcState` under the APC lock.
+        let active_ref = unsafe { &*active };
+        let has_kernel_apc = active_ref.KernelApcPending.load(Ordering::Relaxed) != 0
+            || restored_flink != kernel_head;
         if has_kernel_apc {
-            (*active).KernelApcPending.store(1, Ordering::Relaxed);
+            active_ref.KernelApcPending.store(1, Ordering::Relaxed);
         }
         has_kernel_apc
     };
@@ -1546,15 +1660,13 @@ pub(crate) unsafe extern "C" fn PsGetProcessId(process: *mut Process) -> *mut c_
 /// [`PsGetThreadProcessId`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-psgetthreadprocessid):
 /// Owning process ID (`ETHREAD.Cid.UniqueProcess`) of `thread`.
 pub(crate) fn thread_pid(thread: &thread::Thread) -> usize {
+    let slot = core::ptr::from_ref(thread)
+        .cast::<u8>()
+        .wrapping_add(thread_layout::CID)
+        .cast::<usize>();
     // SAFETY: `thread` is a live `SafeBody` `Thread`; `CID.UniqueProcess` is
     // pointer-aligned and written once at creation.
-    unsafe {
-        core::ptr::from_ref(thread)
-            .cast::<u8>()
-            .add(thread_layout::CID)
-            .cast::<usize>()
-            .read()
-    }
+    unsafe { slot.read() }
 }
 
 /// [`PsGetThreadProcessId`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-psgetthreadprocessid):
@@ -1740,17 +1852,14 @@ pub(crate) unsafe extern "C" fn PsSetProcessDxgProcess(
 
 /// Read `KTHREAD.Win32Thread` of `thread`.
 pub(crate) fn thread_win32_thread(thread: &thread::Thread) -> *mut c_void {
+    let slot_ptr = core::ptr::from_ref(thread)
+        .cast::<u8>()
+        .wrapping_add(nk_ntabi::thread::WIN32_THREAD)
+        .cast_mut()
+        .cast::<usize>();
     // SAFETY: `thread` is a live `SafeBody` `Thread`; offset `0x1C8` verified against `ntkrnlmp.pdb`.
-    unsafe {
-        AtomicUsize::from_ptr(
-            core::ptr::from_ref(thread)
-                .cast::<u8>()
-                .add(nk_ntabi::thread::WIN32_THREAD)
-                .cast_mut()
-                .cast(),
-        )
-        .load(Ordering::Acquire) as *mut c_void
-    }
+    let slot = unsafe { AtomicUsize::from_ptr(slot_ptr) };
+    slot.load(Ordering::Acquire) as *mut c_void
 }
 
 /// `PsGetThreadWin32Thread`: read `KTHREAD.Win32Thread`.
@@ -1780,15 +1889,12 @@ pub(crate) unsafe extern "C" fn PsSetThreadWin32Thread(
     if thread.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    // SAFETY: per the contract.
-    let slot = unsafe {
-        AtomicUsize::from_ptr(
-            thread
-                .cast::<u8>()
-                .add(nk_ntabi::thread::WIN32_THREAD)
-                .cast(),
-        )
-    };
+    let slot_ptr = thread
+        .cast::<u8>()
+        .wrapping_add(nk_ntabi::thread::WIN32_THREAD)
+        .cast::<usize>();
+    // SAFETY: caller guarantees `thread` is a live `ETHREAD`; `WIN32_THREAD` is pointer-aligned.
+    let slot = unsafe { AtomicUsize::from_ptr(slot_ptr) };
     if !old_value.is_null() {
         if slot
             .compare_exchange(
@@ -1879,15 +1985,13 @@ pub(crate) extern "C" fn PsGetCurrentThreadProcessId() -> *mut c_void {
 
 /// Unique thread ID (`ETHREAD.Cid.UniqueThread`) of `thread`.
 pub(crate) fn thread_tid(thread: &thread::Thread) -> usize {
+    let slot = core::ptr::from_ref(thread)
+        .cast::<u8>()
+        .wrapping_add(nk_ntabi::thread::CID + size_of::<usize>())
+        .cast::<usize>();
     // SAFETY: `thread` is a live `SafeBody` `Thread`; `UniqueThread` is the
-    // second field of `ETHREAD.Cid`.
-    unsafe {
-        core::ptr::from_ref(thread)
-            .cast::<u8>()
-            .add(nk_ntabi::thread::CID + size_of::<usize>())
-            .cast::<usize>()
-            .read()
-    }
+    // second pointer-aligned field of `ETHREAD.Cid`.
+    unsafe { slot.read() }
 }
 
 /// `PsGetThreadId`: unique thread ID of `thread`.
@@ -1954,18 +2058,17 @@ pub(crate) unsafe extern "C" fn PsAcquireProcessExitSynchronization(
     if process.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    // SAFETY: per the contract, `process` is a live `PROCESS_TYPE` body.
-    unsafe {
-        let p = &*process;
-        if p.is_terminating() {
-            return nk_ntabi::status::STATUS_PROCESS_IS_TERMINATING;
-        }
-        if !p.exit_rundown.try_acquire_raw() {
-            return nk_ntabi::status::STATUS_PROCESS_IS_TERMINATING;
-        }
-        // Pin an object reference until `PsReleaseProcessExitSynchronization`.
-        crate::object::object::reference(process.cast());
+    // SAFETY: caller guarantees `process` is a live `PROCESS_TYPE` body (`SafeBody`).
+    let p = unsafe { &*process };
+    if p.is_terminating() {
+        return nk_ntabi::status::STATUS_PROCESS_IS_TERMINATING;
     }
+    if !p.exit_rundown.try_acquire_raw() {
+        return nk_ntabi::status::STATUS_PROCESS_IS_TERMINATING;
+    }
+    // Pin an object reference until `PsReleaseProcessExitSynchronization`.
+    // SAFETY: `process` is a live OB-managed `PROCESS_TYPE` object.
+    unsafe { crate::object::object::reference(process.cast()) };
     STATUS_SUCCESS
 }
 
@@ -1976,11 +2079,10 @@ pub(crate) unsafe extern "C" fn PsAcquireProcessExitSynchronization(
 /// `process` matches a prior successful [`PsAcquireProcessExitSynchronization`].
 pub(crate) unsafe extern "C" fn PsReleaseProcessExitSynchronization(process: *mut Process) {
     if !process.is_null() {
-        // SAFETY: balances `try_acquire_raw` and `reference`.
-        unsafe {
-            (*process).exit_rundown.release_raw();
-            crate::object::object::dereference(process.cast());
-        }
+        // SAFETY: `process` is kept alive by the reference acquired in `PsAcquireProcessExitSynchronization`.
+        unsafe { &*process }.exit_rundown.release_raw();
+        // SAFETY: releases the reference pinned in `PsAcquireProcessExitSynchronization`.
+        unsafe { crate::object::object::dereference(process.cast()) };
     }
 }
 
@@ -2257,14 +2359,13 @@ pub(crate) unsafe extern "C" fn PsGetProcessJob(process: *mut Process) -> *mut c
 
 /// Return the owning [`Process`] pointer of a live [`thread::Thread`].
 pub(crate) fn thread_process(thread: &thread::Thread) -> *mut Process {
-    // SAFETY: `thread` is a live `Thread` (`SafeBody`); `PROCESS` is written once at creation.
-    unsafe {
-        core::ptr::from_ref(thread)
-            .cast::<u8>()
-            .add(thread_layout::PROCESS)
-            .cast::<*mut Process>()
-            .read()
-    }
+    let slot = core::ptr::from_ref(thread)
+        .cast::<u8>()
+        .wrapping_add(thread_layout::PROCESS)
+        .cast::<*mut Process>();
+    // SAFETY: `thread` is a live `Thread` (`SafeBody`); `PROCESS` is pointer-aligned
+    // and written once at creation.
+    unsafe { slot.read() }
 }
 
 /// [`PsGetThreadProcess`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-psgetthreadprocess):
@@ -2384,13 +2485,16 @@ pub(crate) unsafe extern "C" fn PsQueryProcessCommandLine(
     if command_line.is_null() || buffer_length < needed {
         return nk_ntabi::status::STATUS_BUFFER_TOO_SMALL;
     }
-    // SAFETY: `command_line` has at least `needed` writable bytes.
+    let buf = command_line.cast::<u8>().wrapping_add(hdr).cast::<u16>();
+    if char_len > 0 {
+        // SAFETY: `command_line` has at least `needed = hdr + char_len*2 + 2` writable bytes.
+        unsafe { buf.copy_from_nonoverlapping(units.as_ptr(), char_len) };
+    }
+    let nul_slot = buf.wrapping_add(char_len);
+    // SAFETY: `nul_slot` is the NUL terminator within the `needed`-byte caller buffer.
+    unsafe { nul_slot.write(0) };
+    // SAFETY: `command_line` has at least `hdr` writable bytes for the header.
     unsafe {
-        let buf = command_line.cast::<u8>().add(hdr).cast::<u16>();
-        if char_len > 0 {
-            buf.copy_from_nonoverlapping(units.as_ptr(), char_len);
-        }
-        buf.add(char_len).write(0);
         command_line.write_unaligned(nk_ntabi::io::UNICODE_STRING {
             Length: byte_len as u16,
             MaximumLength: (byte_len + 2) as u16,
@@ -2406,16 +2510,16 @@ pub(crate) unsafe extern "C" fn PsQueryProcessCommandLine(
 /// # Safety
 /// `thread` is a live `ETHREAD`.
 pub(crate) unsafe extern "C" fn PsIsThreadTerminating(thread: *mut thread::Thread) -> u8 {
-    // SAFETY: per the contract.
-    unsafe {
-        let state = thread.cast::<u8>().add(thread_layout::STATE).read();
-        let flags = thread
-            .cast::<u8>()
-            .add(thread_layout::CROSS_THREAD_FLAGS)
-            .cast::<u32>()
-            .read();
-        u8::from(state == thread_layout::state::TERMINATED || (flags & 1) != 0)
-    }
+    let state_slot = thread.cast::<u8>().wrapping_add(thread_layout::STATE);
+    // SAFETY: caller guarantees `thread` is a live `ETHREAD`; `STATE` is a 1-byte field.
+    let state = unsafe { state_slot.read() };
+    let flags_slot = thread
+        .cast::<u8>()
+        .wrapping_add(thread_layout::CROSS_THREAD_FLAGS)
+        .cast::<u32>();
+    // SAFETY: caller guarantees `thread` is a live `ETHREAD`; `CROSS_THREAD_FLAGS` is 4-byte aligned.
+    let flags = unsafe { flags_slot.read() };
+    u8::from(state == thread_layout::state::TERMINATED || (flags & 1) != 0)
 }
 
 /// `PsIsProtectedProcess`: NK does not run PPL/Protected Processes.
@@ -2448,26 +2552,26 @@ pub(crate) unsafe extern "C" fn PsUpdateDiskCounters(
     flushes: u32,
 ) {
     use core::sync::atomic::{AtomicU64, Ordering};
-    // SAFETY: per the contract; `Process` is a `SafeBody` and the counters are
-    // five 64-bit words the kernel owns, updated atomically as Windows does.
-    unsafe {
-        let counters = (&*process).disk_counters().cast::<AtomicU64>();
-        if counters.is_null() {
-            return;
-        }
-        for (at, value) in [
-            bytes_read,
-            bytes_written,
-            u64::from(reads),
-            u64::from(writes),
-            u64::from(flushes),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            if value != 0 {
-                (*counters.add(at)).fetch_add(value, Ordering::Relaxed);
-            }
+    // SAFETY: caller guarantees `process` is a live `Process` (`SafeBody`).
+    let counters = unsafe { &*process }.disk_counters().cast::<AtomicU64>();
+    if counters.is_null() {
+        return;
+    }
+    for (at, value) in [
+        bytes_read,
+        bytes_written,
+        u64::from(reads),
+        u64::from(writes),
+        u64::from(flushes),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if value != 0 {
+            let slot = counters.wrapping_add(at);
+            // SAFETY: non-null `EPROCESS.DiskCounters` points to five 64-bit
+            // atomic words owned by the kernel.
+            unsafe { &*slot }.fetch_add(value, Ordering::Relaxed);
         }
     }
 }
@@ -2504,27 +2608,31 @@ mod embedded_tests {
         }
         let thread = crate::kcore::thread::current().cast::<u8>();
         let proc_raw = process.cast::<u8>();
-        // SAFETY: the process is live for ever and the running thread for
-        // the duration; the offsets are inside their blocks and aligned.
-        let (kind, id, name, owner, attached, client) = unsafe {
-            (
-                proc_raw.read(),
-                proc_raw.add(layout::UNIQUE_PROCESS_ID).cast::<u64>().read(),
-                proc_raw
-                    .add(layout::IMAGE_FILE_NAME)
-                    .cast::<[u8; 7]>()
-                    .read(),
-                thread
-                    .add(thread_layout::PROCESS)
-                    .cast::<*mut Process>()
-                    .read(),
-                thread
-                    .add(thread_layout::APC_STATE_PROCESS)
-                    .cast::<*mut Process>()
-                    .read(),
-                thread.add(thread_layout::CID).cast::<[u64; 2]>().read(),
-            )
-        };
+        // SAFETY: the System process lives forever; byte 0 is `DISPATCHER_HEADER.Type`.
+        let kind = unsafe { proc_raw.read() };
+        let id_slot = proc_raw
+            .wrapping_add(layout::UNIQUE_PROCESS_ID)
+            .cast::<u64>();
+        // SAFETY: `UNIQUE_PROCESS_ID` is 8-byte aligned inside the forever-live System process.
+        let id = unsafe { id_slot.read() };
+        let name_slot = proc_raw
+            .wrapping_add(layout::IMAGE_FILE_NAME)
+            .cast::<[u8; 7]>();
+        // SAFETY: `IMAGE_FILE_NAME` is valid inside the forever-live System process.
+        let name = unsafe { name_slot.read() };
+        let owner_slot = thread
+            .wrapping_add(thread_layout::PROCESS)
+            .cast::<*mut Process>();
+        // SAFETY: `thread` is the running thread; `PROCESS` is pointer-aligned.
+        let owner = unsafe { owner_slot.read() };
+        let attached_slot = thread
+            .wrapping_add(thread_layout::APC_STATE_PROCESS)
+            .cast::<*mut Process>();
+        // SAFETY: `thread` is the running thread; `APC_STATE_PROCESS` is pointer-aligned.
+        let attached = unsafe { attached_slot.read() };
+        let cid_slot = thread.wrapping_add(thread_layout::CID).cast::<[u64; 2]>();
+        // SAFETY: `thread` is the running thread; `CID` is 8-byte aligned.
+        let client = unsafe { cid_slot.read() };
         if kind != layout::PROCESS_OBJECT || id != layout::SYSTEM_PROCESS_ID || &name != b"System\0"
         {
             return Err("the System process does not say what it is");
@@ -2557,13 +2665,10 @@ mod embedded_tests {
                 .ok_or("F4: no memory for event 1")?;
             let ev2 = object::create(&object::EVENT_TYPE, size_of::<nk_ntabi::ke::KEVENT>())
                 .ok_or("F4: no memory for event 2")?;
-            // SAFETY: newly created events held by typed `ObRef<KEVENT>`.
-            let (ev1, ev2) = unsafe {
-                (
-                    object::ObRef::<nk_ntabi::ke::KEVENT>::adopt_typed(ev1.cast()),
-                    object::ObRef::<nk_ntabi::ke::KEVENT>::adopt_typed(ev2.cast()),
-                )
-            };
+            // SAFETY: `ev1` is a freshly created `EVENT_TYPE` object with refcount 1.
+            let ev1 = unsafe { object::ObRef::<nk_ntabi::ke::KEVENT>::adopt_typed(ev1.cast()) };
+            // SAFETY: `ev2` is a freshly created `EVENT_TYPE` object with refcount 1.
+            let ev2 = unsafe { object::ObRef::<nk_ntabi::ke::KEVENT>::adopt_typed(ev2.cast()) };
             let p1 = create_minimal(b"test1.exe", system_ref(), false)
                 .map_err(|_| "F4: could not create process 1")?;
             // Open one inheritable handle and one non-inheritable handle in P1.
@@ -2757,9 +2862,10 @@ mod embedded_tests {
         let process = system();
         let me = thread::current();
         let (pid, tid) = (current_pid(), current_tid());
-        // SAFETY: the System process and the running thread.
-        let (of_process, of_thread) =
-            unsafe { ((&*process).pid() as usize, PsGetThreadProcessId(me).addr()) };
+        // SAFETY: `process` is the forever-live System `Process` (`SafeBody`).
+        let of_process = unsafe { &*process }.pid() as usize;
+        // SAFETY: `me` is the live running `Thread`.
+        let of_thread = unsafe { PsGetThreadProcessId(me) }.addr();
         if pid as u64 != layout::SYSTEM_PROCESS_ID || of_process != pid || of_thread != pid {
             return Err("the System process's id is not 4 by every way of asking");
         }
@@ -2767,21 +2873,19 @@ mod embedded_tests {
             return Err("the calling thread's id is not an id of its own");
         }
         let other = thread::create_referenced(peer, 0, thread::NORMAL_PRIORITY, thread::ANYWHERE)?;
-        // SAFETY: a thread this test holds a reference to, which it gives
-        // up at the end; the wait is for that thread's end.
-        let (waited, its_process, sessions) = unsafe {
-            let waited = crate::kcore::wait::wait(Some(other.cast()), None);
-            let facts = (
-                PsGetThreadProcessId(other.cast()).addr(),
-                [
-                    PsGetProcessSessionId(process),
-                    PsGetThreadSessionId(me),
-                    PsGetThreadSessionId(other.cast()),
-                ],
-            );
-            object::dereference(other.cast());
-            (waited, facts.0, facts.1)
-        };
+        // SAFETY: `other` is a live referenced thread dispatcher object.
+        let waited = unsafe { crate::kcore::wait::wait(Some(other.cast()), None) };
+        // SAFETY: `other` is still kept alive by our reference.
+        let its_process = unsafe { PsGetThreadProcessId(other.cast()) }.addr();
+        // SAFETY: `process` is the forever-live System process.
+        let s0 = unsafe { PsGetProcessSessionId(process) };
+        // SAFETY: `me` is the live running thread.
+        let s1 = unsafe { PsGetThreadSessionId(me) };
+        // SAFETY: `other` is still kept alive by our reference.
+        let s2 = unsafe { PsGetThreadSessionId(other.cast()) };
+        let sessions = [s0, s1, s2];
+        // SAFETY: release the reference returned by `create_referenced`.
+        unsafe { object::dereference(other.cast()) };
         let said = PEER
             .each_ref()
             .map(|fact| fact.load(Ordering::Acquire) as usize);
@@ -2855,15 +2959,14 @@ mod embedded_tests {
         if s1.root() == sys_root || s2.root() == sys_root || s1.root() == s2.root() {
             return Err("F7: processes do not have distinct root page tables");
         }
-        // SAFETY: `f1` and `f2` are freshly allocated, page-aligned frames
-        // owned by this selftest and mapped into distinct address spaces at
-        // an unused user VA.
-        unsafe {
-            s1.map_page(TEST_VA, f1, Prot::USER_RW)
-                .map_err(|_| "F7: map_page failed for p1")?;
-            s2.map_page(TEST_VA, f2, Prot::USER_RW)
-                .map_err(|_| "F7: map_page failed for p2")?;
-        }
+        // SAFETY: `f1` is a freshly allocated, page-aligned frame owned by this
+        // selftest and mapped into `s1` at an unused user VA.
+        unsafe { s1.map_page(TEST_VA, f1, Prot::USER_RW) }
+            .map_err(|_| "F7: map_page failed for p1")?;
+        // SAFETY: `f2` is a freshly allocated, page-aligned frame owned by this
+        // selftest and mapped into `s2` at an unused user VA.
+        unsafe { s2.map_page(TEST_VA, f2, Prot::USER_RW) }
+            .map_err(|_| "F7: map_page failed for p2")?;
         if s1.translate(TEST_VA) != Some(f1) || s2.translate(TEST_VA) != Some(f2) {
             return Err("F7: AddressSpace::translate did not return the mapped frame");
         }
@@ -2939,22 +3042,21 @@ mod embedded_tests {
     pub(crate) fn quota_test() -> Result<(), &'static str> {
         let process = system();
         let pool = crate::memory::pool::usage().blocks;
-        // SAFETY: the System process, here and below.
-        let block = || unsafe {
-            process
+        let block = || {
+            let slot = process
                 .cast::<u8>()
-                .add(layout::QUOTA_BLOCK)
-                .cast::<usize>()
-                .read()
+                .wrapping_add(layout::QUOTA_BLOCK)
+                .cast::<usize>();
+            // SAFETY: `process` is the forever-live System process; `QUOTA_BLOCK` is pointer-aligned.
+            unsafe { slot.read() }
         };
         for amount in [0, 4096, usize::MAX] {
-            // SAFETY: as above.
-            unsafe {
-                if PsChargeProcessPagedPoolQuota(process, amount) != STATUS_SUCCESS {
-                    return Err("the System process was refused quota");
-                }
-                PsReturnProcessPagedPoolQuota(process, amount);
+            // SAFETY: `process` is the forever-live System process.
+            if unsafe { PsChargeProcessPagedPoolQuota(process, amount) } != STATUS_SUCCESS {
+                return Err("the System process was refused quota");
             }
+            // SAFETY: `process` is the forever-live System process.
+            unsafe { PsReturnProcessPagedPoolQuota(process, amount) };
         }
         if block() != 0 || crate::memory::pool::usage().blocks != pool {
             return Err("charging the System process left something behind");
@@ -2967,11 +3069,10 @@ mod embedded_tests {
     /// # Safety
     /// `body` is an object the caller holds a reference to.
     unsafe fn references(body: *mut u8) -> i64 {
-        // SAFETY: per the contract.
-        unsafe {
-            object::reference(body);
-            object::dereference(body)
-        }
+        // SAFETY: caller guarantees `body` is a live referenced OB object.
+        unsafe { object::reference(body) };
+        // SAFETY: balances the reference taken on the previous line.
+        unsafe { object::dereference(body) }
     }
 
     static TOKEN_WRONG: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
@@ -2984,42 +3085,38 @@ mod embedded_tests {
         const ROUNDS: u32 = 2000;
         fn body(expected: usize) {
             for _ in 0..ROUNDS {
-                // SAFETY: the System process; the reference taken is the
-                // one given up.
-                unsafe {
-                    let token = PsReferencePrimaryToken(system().cast());
-                    if token.addr() != expected {
-                        TOKEN_WRONG.fetch_add(1, Ordering::Relaxed);
-                    }
-                    PsDereferencePrimaryToken(token);
+                // SAFETY: `system()` is the forever-live System process.
+                let token = unsafe { PsReferencePrimaryToken(system().cast()) };
+                if token.addr() != expected {
+                    TOKEN_WRONG.fetch_add(1, Ordering::Relaxed);
                 }
+                // SAFETY: balances `PsReferencePrimaryToken` above.
+                unsafe { PsDereferencePrimaryToken(token) };
             }
         }
         let process = system();
-        // SAFETY: the System process and its token live for ever; every
-        // reference this takes it gives up.
-        let (field, token, is_token) = unsafe {
-            let field = process
-                .cast::<u8>()
-                .add(layout::TOKEN)
-                .cast::<usize>()
-                .read();
-            let token = PsReferencePrimaryToken(process).cast::<u8>();
-            let is_token = !token.is_null()
-                && core::ptr::eq(object::type_of(token), &raw const object::TOKEN_TYPE);
-            (field, token, is_token)
-        };
+        let token_slot = process
+            .cast::<u8>()
+            .wrapping_add(layout::TOKEN)
+            .cast::<usize>();
+        // SAFETY: `process` is the forever-live System process; `TOKEN` is pointer-aligned.
+        let field = unsafe { token_slot.read() };
+        // SAFETY: `process` is the forever-live System process.
+        let token = unsafe { PsReferencePrimaryToken(process) }.cast::<u8>();
+        let is_token = !token.is_null()
+            // SAFETY: `token` is a live referenced OB object returned above.
+            && core::ptr::eq(unsafe { object::type_of(token) }, &raw const object::TOKEN_TYPE);
         if token.is_null() || token.addr() != field & !layout::FAST_REF_COUNT_MASK || !is_token {
             return Err("the primary token is not the token object the process holds");
         }
         // SAFETY: `token` is referenced above.
-        let (held, again, held_again) = unsafe {
-            let h = references(token);
-            let a = PsReferencePrimaryToken(process).cast::<u8>();
-            let h2 = references(token);
-            PsDereferencePrimaryToken(a.cast());
-            (h, a, h2)
-        };
+        let held = unsafe { references(token) };
+        // SAFETY: `process` is the forever-live System process.
+        let again = unsafe { PsReferencePrimaryToken(process) }.cast::<u8>();
+        // SAFETY: `token` is referenced above.
+        let held_again = unsafe { references(token) };
+        // SAFETY: balances the second `PsReferencePrimaryToken` call above.
+        unsafe { PsDereferencePrimaryToken(again.cast()) };
         if again != token || held_again != held + 1 {
             return Err("a second reference to the primary token was not counted");
         }
@@ -3040,12 +3137,10 @@ mod embedded_tests {
             )?;
         }
         thread::settle(threads_before);
-        // SAFETY: `token` is still referenced; drop the reference taken above.
-        let left = unsafe {
-            let l = references(token);
-            PsDereferencePrimaryToken(token.cast());
-            l
-        };
+        // SAFETY: `token` is still referenced above.
+        let left = unsafe { references(token) };
+        // SAFETY: drops the reference acquired at the start of `token_test`.
+        unsafe { PsDereferencePrimaryToken(token.cast()) };
         if TOKEN_WRONG.load(Ordering::Relaxed) != 0 {
             return Err("a thread was handed another token");
         }

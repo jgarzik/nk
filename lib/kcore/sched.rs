@@ -413,15 +413,15 @@ mod tests {
             next: core::ptr::null_mut(),
             prev: core::ptr::null_mut(),
         };
-        // SAFETY: the link is a local that outlives the queue's use.
-        unsafe {
-            queues.insert(&raw mut link, 31, false);
-            assert_eq!(queues.take(floor), None);
-            assert_eq!(
-                queues.take(Preempt.floor(false, true, 31)),
-                Some((&raw mut link, 31))
-            );
-        }
+        let link_ptr = &raw mut link;
+        // SAFETY: `link` is a local that outlives the queue's use.
+        unsafe { queues.insert(link_ptr, 31, false) };
+        // SAFETY: `link` stays live until removed below.
+        let taken_high = unsafe { queues.take(floor) };
+        assert_eq!(taken_high, None);
+        // SAFETY: `link` stays live while in `queues`.
+        let taken_ready = unsafe { queues.take(Preempt.floor(false, true, 31)) };
+        assert_eq!(taken_ready, Some((link_ptr, 31)));
     }
 
     #[test]

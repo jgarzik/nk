@@ -176,9 +176,11 @@ pub(crate) fn panic_uart_write(serial: Serial, s: &str) {
     let put = |byte: u8| {
         const FLAGS: usize = 0x18 / 4;
         const TX_FULL: u32 = 1 << 5;
+        let flags_reg = base.wrapping_add(FLAGS);
         for _ in 0..100_000u32 {
-            // SAFETY: firmware identity-maps the PL011 UART MMIO registers.
-            let flags = unsafe { base.add(FLAGS).read_volatile() };
+            // SAFETY: firmware identity-maps the PL011 UART MMIO registers and
+            // `FLAGS` is the UARTFR register offset (`0x18`).
+            let flags = unsafe { flags_reg.read_volatile() };
             if flags & TX_FULL == 0 {
                 // SAFETY: writing one diagnostic byte to PL011 data register.
                 unsafe { base.write_volatile(u32::from(byte)) };

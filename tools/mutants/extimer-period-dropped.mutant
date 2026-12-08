@@ -3,5 +3,5 @@
 scenario: x86_64
 fails: ex.timer.periodic
 file: kernel/executive/timer.rs
-replace:             period_ms,
-with:             period_ms * 0,
+replace:     u8::from(unsafe { timer::set(timer.cast(), due_time, period_ms, kdpc) })
+with:     u8::from(unsafe { timer::set(timer.cast(), due_time, period_ms * 0, kdpc) })

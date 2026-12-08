@@ -203,16 +203,17 @@ pub trait ByteSource {
             clippy::disallowed_methods,
             reason = "stack-local MaybeUninit<T> byte view owned exclusively by read_pod"
         )]
-        // SAFETY: `uninit` is writable for `size` bytes; `copy_at` initializes
-        // every byte when returning `true`, and `T: FromBytes` accepts every
-        // bit pattern.
-        unsafe {
-            let dst = core::slice::from_raw_parts_mut(uninit.as_mut_ptr().cast::<u8>(), size);
-            if !self.copy_at(offset, dst) {
-                return None;
-            }
-            Some(uninit.assume_init())
+        // SAFETY: `uninit` is a stack-local buffer exclusively owned by
+        // `read_pod` and writable for `size` bytes; `copy_at` only writes
+        // bytes and never reads uninitialized elements.
+        let dst =
+            unsafe { core::slice::from_raw_parts_mut(uninit.as_mut_ptr().cast::<u8>(), size) };
+        if !self.copy_at(offset, dst) {
+            return None;
         }
+        // SAFETY: `copy_at` returned `true`, initializing all `size` bytes of
+        // `uninit`, and `T: FromBytes` accepts every bit pattern.
+        Some(unsafe { uninit.assume_init() })
     }
 
     /// Compare `self[offset..offset + bytes.len()]` against `bytes` for equality.

@@ -244,40 +244,41 @@ unsafe fn create_peb_in_attached(
     let mut cursor =
         params_va + (size_of::<RTL_USER_PROCESS_PARAMETERS>() as u64).next_multiple_of(16);
     // SAFETY: attached to target process; `params_va` has `params_alloc` RW bytes.
-    let (img_us, cmd_us, cur_us, dll_us, title_us, desk_us, shell_us, rt_us, env_va, env_bytes) = unsafe {
-        let img_us = write_user_unicode(&mut cursor, &img_w)?;
-        let cmd_us = write_user_unicode(&mut cursor, &cmd_w)?;
-        let cur_us = write_user_unicode(&mut cursor, &cur_dir_w)?;
-        let dll_us = write_user_unicode(&mut cursor, &dll_path_w)?;
-        let title_us = write_user_unicode(&mut cursor, &win_title_w)?;
-        let desk_us = if desktop_w.is_empty() {
-            nk_pod::zeroed()
-        } else {
-            write_user_unicode(&mut cursor, &desktop_w)?
-        };
-        let shell_us = if shell_w.is_empty() {
-            nk_pod::zeroed()
-        } else {
-            write_user_unicode(&mut cursor, &shell_w)?
-        };
-        let rt_us = if runtime_w.is_empty() {
-            nk_pod::zeroed()
-        } else {
-            write_user_unicode(&mut cursor, &runtime_w)?
-        };
-        let env_va = cursor;
-        let env_bytes = env_w.len() * 2;
-        memory::user::copy_to_user_raw(
-            memory::user::UserRange::from_allocation(env_va, env_bytes)
-                .ok_or(STATUS_ACCESS_VIOLATION)?,
-            env_w.as_ptr().cast::<u8>(),
-        )
-        .map_err(|_| STATUS_ACCESS_VIOLATION)?;
-        cursor = (env_va + env_bytes as u64).next_multiple_of(8);
-        (
-            img_us, cmd_us, cur_us, dll_us, title_us, desk_us, shell_us, rt_us, env_va, env_bytes,
-        )
+    let img_us = unsafe { write_user_unicode(&mut cursor, &img_w) }?;
+    // SAFETY: attached to target process; `params_alloc` reserves room for `cmd_w`.
+    let cmd_us = unsafe { write_user_unicode(&mut cursor, &cmd_w) }?;
+    // SAFETY: attached to target process; `params_alloc` reserves room for `cur_dir_w`.
+    let cur_us = unsafe { write_user_unicode(&mut cursor, &cur_dir_w) }?;
+    // SAFETY: attached to target process; `params_alloc` reserves room for `dll_path_w`.
+    let dll_us = unsafe { write_user_unicode(&mut cursor, &dll_path_w) }?;
+    // SAFETY: attached to target process; `params_alloc` reserves room for `win_title_w`.
+    let title_us = unsafe { write_user_unicode(&mut cursor, &win_title_w) }?;
+    let desk_us = if desktop_w.is_empty() {
+        nk_pod::zeroed()
+    } else {
+        // SAFETY: attached to target process; `params_alloc` reserves room for `desktop_w`.
+        unsafe { write_user_unicode(&mut cursor, &desktop_w) }?
     };
+    let shell_us = if shell_w.is_empty() {
+        nk_pod::zeroed()
+    } else {
+        // SAFETY: attached to target process; `params_alloc` reserves room for `shell_w`.
+        unsafe { write_user_unicode(&mut cursor, &shell_w) }?
+    };
+    let rt_us = if runtime_w.is_empty() {
+        nk_pod::zeroed()
+    } else {
+        // SAFETY: attached to target process; `params_alloc` reserves room for `runtime_w`.
+        unsafe { write_user_unicode(&mut cursor, &runtime_w) }?
+    };
+    let env_va = cursor;
+    let env_bytes = env_w.len() * 2;
+    let env_range = memory::user::UserRange::from_allocation(env_va, env_bytes)
+        .ok_or(STATUS_ACCESS_VIOLATION)?;
+    // SAFETY: `env_w` is a live UTF-16 buffer of `env_bytes` bytes; `env_range` is validated.
+    unsafe { memory::user::copy_to_user_raw(env_range, env_w.as_ptr().cast::<u8>()) }
+        .map_err(|_| STATUS_ACCESS_VIOLATION)?;
+    cursor = (env_va + env_bytes as u64).next_multiple_of(8);
     let params_len = (cursor - params_va) as u32;
 
     #[expect(
@@ -898,13 +899,11 @@ pub(crate) fn create_thread(
         }
 
         update_user_start(start_slot, teb_va, ctx_va, init_rsp);
-        // SAFETY: `th` is still unstarted; populate `KTHREAD.Teb` and start address
-        // before publishing into `PspCidTable`.
-        unsafe {
-            thread::set_teb(&th, teb_va);
-            th.field_ptr(thread_layout::field::START_ADDRESS)
-                .write(start_address);
-        }
+        // SAFETY: `th` is still unstarted; populate `KTHREAD.Teb` before publishing.
+        unsafe { thread::set_teb(&th, teb_va) };
+        let start_slot_ptr = th.field_ptr(thread_layout::field::START_ADDRESS);
+        // SAFETY: `th` is still unstarted; populate `ETHREAD.StartAddress` before publishing.
+        unsafe { start_slot_ptr.write(start_address) };
         process
             .active_threads_atomic()
             .fetch_add(1, Ordering::AcqRel);
@@ -1091,10 +1090,10 @@ pub(crate) fn notify_thread_exit(exit_status: NTSTATUS) {
         return;
     }
     // SAFETY: `me` is the exiting running thread (`SafeBody`).
-    unsafe {
-        crate::executive::tp::on_thread_exit(me);
-        super::win32::on_thread_exit(&*me);
-    }
+    unsafe { crate::executive::tp::on_thread_exit(me) };
+    // SAFETY: `me` is the exiting running thread (`SafeBody`).
+    let me_ref = unsafe { &*me };
+    super::win32::on_thread_exit(me_ref);
     crate::alpc::notify_thread_terminated(me.addr());
     super::notify::dispatch_thread(pid, tid, false);
     // SAFETY: `proc_ptr` is kept alive by `me`'s process reference (`SafeBody`).

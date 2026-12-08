@@ -225,8 +225,8 @@ mod embedded_tests {
             0
         } else {
             // SAFETY: every entry the tests list is the first field of an
-            // item of the store.
-            unsafe { (&raw const (*entry.cast::<Item>()).number).read() }
+            // initialized `Item` in `STORE`.
+            unsafe { (*entry.cast::<Item>()).number }
         }
     }
 
@@ -241,14 +241,19 @@ mod embedded_tests {
     }
 
     fn fresh() {
-        // SAFETY: static storage nobody else is using.
+        // SAFETY: `LIST` is static test storage not accessed concurrently during setup.
         unsafe {
             LIST.ptr()
                 .cast::<u8>()
                 .write_bytes(0xEE, size_of::<SLIST_HEADER>());
-            InitializeSListHead(LIST.ptr());
-            for (index, number) in (0..ITEMS).zip(1u32..) {
-                item(index).write(Item {
+        }
+        // SAFETY: `LIST` is 16-byte aligned writable storage not accessed concurrently.
+        unsafe { InitializeSListHead(LIST.ptr()) };
+        for (index, number) in (0..ITEMS).zip(1u32..) {
+            let slot = item(index);
+            // SAFETY: `STORE[index]` is exclusive static test storage during setup.
+            unsafe {
+                slot.write(Item {
                     entry: SLIST_ENTRY {
                         Next: AtomicPtr::new(core::ptr::null_mut()),
                     },
@@ -271,31 +276,35 @@ mod embedded_tests {
             region: 0xDDDD_EEEE_FFFF_0000,
         };
         let list = LIST.ptr();
-        // SAFETY: the static header, which nothing else is using.
-        unsafe {
-            let set = |to: Header| {
+        let set = |to: Header| {
+            // SAFETY: `LIST` is exclusively owned by this single-threaded test.
+            unsafe {
                 list.write(SLIST_HEADER {
                     Alignment: AtomicU64::new(to.alignment),
                     Region: AtomicU64::new(to.region),
                 });
-            };
-            for wrong in [
-                Header {
-                    alignment: 0,
-                    ..old
-                },
-                Header { region: 0, ..old },
-                new,
-            ] {
-                set(old);
-                if swap(&*list, wrong, new) || load(&*list) != old {
-                    return Err("a swap went through against a header that differs");
-                }
             }
+        };
+        for wrong in [
+            Header {
+                alignment: 0,
+                ..old
+            },
+            Header { region: 0, ..old },
+            new,
+        ] {
             set(old);
-            if !swap(&*list, old, new) || load(&*list) != new {
-                return Err("a swap against the header as it is did not replace both quadwords");
+            // SAFETY: `LIST` was just initialized by `set(old)` and has no concurrent writers.
+            let hdr = unsafe { &*list };
+            if swap(hdr, wrong, new) || load(hdr) != old {
+                return Err("a swap went through against a header that differs");
             }
+        }
+        set(old);
+        // SAFETY: `LIST` was just initialized by `set(old)` and has no concurrent writers.
+        let hdr = unsafe { &*list };
+        if !swap(hdr, old, new) || load(hdr) != new {
+            return Err("a swap against the header as it is did not replace both quadwords");
         }
         Ok(())
     }
@@ -306,60 +315,68 @@ mod embedded_tests {
     pub(crate) fn order_test() -> Result<u32, &'static str> {
         fresh();
         let list = LIST.ptr();
-        // SAFETY: the static header and store, used by this thread alone.
-        unsafe {
-            if ExQueryDepthSList(list) != 0
-                || low_half() != 0
-                || !ExpInterlockedPopEntrySList(list).is_null()
-            {
-                return Err("an initialised list is not empty and zero");
-            }
-            for index in 0u32..3 {
-                let was_first = ExpInterlockedPushEntrySList(list, item(index as usize).cast());
-                if number(was_first) != index {
-                    return Err("a push did not return the entry that was first");
-                }
-                let count = index + 1;
-                if u32::from(ExQueryDepthSList(list)) != count || low_half() != count << 16 | count
-                {
-                    return Err("a push did not add one to the depth and to the sequence number");
-                }
-            }
-            if number(ExpInterlockedPopEntrySList(list)) != 3 || low_half() != 0x0003_0002 {
-                return Err(
-                    "a pop did not take the last entry pushed and leave the sequence number",
-                );
-            }
-            let chain = ExpInterlockedFlushSList(list);
-            let second = if chain.is_null() {
-                chain
-            } else {
-                (*chain).Next.load(Ordering::Relaxed)
-            };
-            let end = if second.is_null() {
-                second
-            } else {
-                (*second).Next.load(Ordering::Relaxed)
-            };
-            if (number(chain), number(second), number(end)) != (2, 1, 0) {
-                return Err("a flush did not hand back the chain, newest first");
-            }
-            if ExQueryDepthSList(list) != 0 || low_half() != 0x0003_0000 {
-                return Err("a flushed list is not empty with its sequence number kept");
-            }
-            if !ExpInterlockedFlushSList(list).is_null()
-                || !ExpInterlockedPopEntrySList(list).is_null()
-                || low_half() != 0x0003_0000
-            {
-                return Err("flushing or popping an empty list changed it");
-            }
-            if !ExpInterlockedPushEntrySList(list, item(0).cast()).is_null()
-                || low_half() != 0x0004_0001
-            {
-                return Err("the sequence number did not go on from where it was");
-            }
-            ExpInterlockedPopEntrySList(list);
+        // SAFETY: `LIST` was initialized by `fresh()`.
+        let init_depth = unsafe { ExQueryDepthSList(list) };
+        // SAFETY: `LIST` is an initialized static `SLIST_HEADER`.
+        let init_pop = unsafe { ExpInterlockedPopEntrySList(list) };
+        if init_depth != 0 || low_half() != 0 || !init_pop.is_null() {
+            return Err("an initialised list is not empty and zero");
         }
+        for index in 0u32..3 {
+            let entry = item(index as usize).cast();
+            // SAFETY: `LIST` is live and `STORE[index]` is initialized and unlinked.
+            let was_first = unsafe { ExpInterlockedPushEntrySList(list, entry) };
+            if number(was_first) != index {
+                return Err("a push did not return the entry that was first");
+            }
+            let count = index + 1;
+            // SAFETY: `LIST` is an initialized static `SLIST_HEADER`.
+            let depth = unsafe { ExQueryDepthSList(list) };
+            if u32::from(depth) != count || low_half() != count << 16 | count {
+                return Err("a push did not add one to the depth and to the sequence number");
+            }
+        }
+        // SAFETY: `LIST` is an initialized static `SLIST_HEADER`.
+        let popped = unsafe { ExpInterlockedPopEntrySList(list) };
+        if number(popped) != 3 || low_half() != 0x0003_0002 {
+            return Err("a pop did not take the last entry pushed and leave the sequence number");
+        }
+        // SAFETY: `LIST` is an initialized static `SLIST_HEADER`.
+        let chain = unsafe { ExpInterlockedFlushSList(list) };
+        let second = if chain.is_null() {
+            chain
+        } else {
+            // SAFETY: `chain` is a non-null entry popped from `STORE`.
+            unsafe { (*chain).Next.load(Ordering::Relaxed) }
+        };
+        let end = if second.is_null() {
+            second
+        } else {
+            // SAFETY: `second` is a non-null entry linked from `STORE`.
+            unsafe { (*second).Next.load(Ordering::Relaxed) }
+        };
+        if (number(chain), number(second), number(end)) != (2, 1, 0) {
+            return Err("a flush did not hand back the chain, newest first");
+        }
+        // SAFETY: `LIST` is an initialized static `SLIST_HEADER`.
+        let depth_after_flush = unsafe { ExQueryDepthSList(list) };
+        if depth_after_flush != 0 || low_half() != 0x0003_0000 {
+            return Err("a flushed list is not empty with its sequence number kept");
+        }
+        // SAFETY: `LIST` is an initialized static `SLIST_HEADER`.
+        let empty_flush = unsafe { ExpInterlockedFlushSList(list) };
+        // SAFETY: `LIST` is an initialized static `SLIST_HEADER`.
+        let empty_pop = unsafe { ExpInterlockedPopEntrySList(list) };
+        if !empty_flush.is_null() || !empty_pop.is_null() || low_half() != 0x0003_0000 {
+            return Err("flushing or popping an empty list changed it");
+        }
+        // SAFETY: `LIST` is live and `STORE[0]` was flushed off the list above.
+        let repush = unsafe { ExpInterlockedPushEntrySList(list, item(0).cast()) };
+        if !repush.is_null() || low_half() != 0x0004_0001 {
+            return Err("the sequence number did not go on from where it was");
+        }
+        // SAFETY: `LIST` is an initialized static `SLIST_HEADER`.
+        let _ = unsafe { ExpInterlockedPopEntrySList(list) };
         Ok(low_half())
     }
 
@@ -373,29 +390,31 @@ mod embedded_tests {
         let list = LIST.ptr();
         let mut pops = 0;
         for round in 0..ROUNDS {
-            // SAFETY: the static list; an entry taken off is this thread's
-            // alone until it is pushed back.
-            unsafe {
-                let mut taken = if (round % 97) as usize == index {
-                    ExpInterlockedFlushSList(list)
-                } else {
-                    let one = ExpInterlockedPopEntrySList(list);
-                    if !one.is_null() {
-                        (*one).Next.store(core::ptr::null_mut(), Ordering::Relaxed);
-                    }
-                    one
-                };
-                while !taken.is_null() {
-                    let next = (*taken).Next.load(Ordering::Relaxed);
-                    let visits = &raw mut (*taken.cast::<Item>()).visits;
-                    visits.write(visits.read() + 1);
-                    pops += 1;
-                    if round % 64 == 0 {
-                        crate::kcore::thread::yield_now();
-                    }
-                    ExpInterlockedPushEntrySList(list, taken);
-                    taken = next;
+            let mut taken = if (round % 97) as usize == index {
+                // SAFETY: `LIST` is an initialized static `SLIST_HEADER` with `STORE` entries.
+                unsafe { ExpInterlockedFlushSList(list) }
+            } else {
+                // SAFETY: `LIST` is an initialized static `SLIST_HEADER` with `STORE` entries.
+                let one = unsafe { ExpInterlockedPopEntrySList(list) };
+                if !one.is_null() {
+                    // SAFETY: `one` was popped exclusively by this thread from `STORE`.
+                    unsafe { (*one).Next.store(core::ptr::null_mut(), Ordering::Relaxed) };
                 }
+                one
+            };
+            while !taken.is_null() {
+                // SAFETY: `taken` is exclusively owned by this thread until pushed back.
+                let next = unsafe { (*taken).Next.load(Ordering::Relaxed) };
+                // SAFETY: `taken` is the first field of an initialized `Item` in `STORE`,
+                // exclusively owned by this thread while off the list.
+                unsafe { (*taken.cast::<Item>()).visits += 1 };
+                pops += 1;
+                if round % 64 == 0 {
+                    crate::kcore::thread::yield_now();
+                }
+                // SAFETY: `LIST` is live and `taken` is an unlinked `STORE` entry.
+                unsafe { ExpInterlockedPushEntrySList(list, taken) };
+                taken = next;
             }
         }
         POPS.fetch_add(pops, Ordering::AcqRel);
@@ -416,27 +435,29 @@ mod embedded_tests {
         }
         stress::run(THREADS, contender)?;
         let pops = POPS.load(Ordering::Acquire);
-        // SAFETY: the threads have ended: the list is this thread's alone.
-        unsafe {
-            if usize::from(ExQueryDepthSList(list)) != ITEMS {
-                return Err("the depth is not the number of entries put on the list");
+        // SAFETY: all contender threads have joined; `LIST` is live and uncontended.
+        let depth = unsafe { ExQueryDepthSList(list) };
+        if usize::from(depth) != ITEMS {
+            return Err("the depth is not the number of entries put on the list");
+        }
+        let (mut seen, mut visits) = (0u32, 0u32);
+        // SAFETY: `LIST` is live and uncontended after `stress::run` joined.
+        let mut at = unsafe { ExpInterlockedFlushSList(list) };
+        for _ in 0..ITEMS {
+            if at.is_null() {
+                break;
             }
-            let (mut seen, mut visits) = (0u32, 0u32);
-            let mut at = ExpInterlockedFlushSList(list);
-            for _ in 0..ITEMS {
-                if at.is_null() {
-                    break;
-                }
-                seen |= 1 << (number(at) - 1);
-                visits += (&raw const (*at.cast::<Item>()).visits).read();
-                at = (*at).Next.load(Ordering::Relaxed);
-            }
-            if !at.is_null() || seen != (1 << ITEMS) - 1 {
-                return Err("an entry was lost, or is on the list twice");
-            }
-            if visits != pops {
-                return Err("an entry was taken by two threads at once");
-            }
+            seen |= 1 << (number(at) - 1);
+            // SAFETY: `at` is an initialized `Item` in `STORE` with no concurrent writers.
+            visits += unsafe { (*at.cast::<Item>()).visits };
+            // SAFETY: `at` is a live `SLIST_ENTRY` in `STORE`.
+            at = unsafe { (*at).Next.load(Ordering::Relaxed) };
+        }
+        if !at.is_null() || seen != (1 << ITEMS) - 1 {
+            return Err("an entry was lost, or is on the list twice");
+        }
+        if visits != pops {
+            return Err("an entry was taken by two threads at once");
         }
         Ok(pops)
     }

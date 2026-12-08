@@ -18,10 +18,15 @@ mod debug;
     clippy::cast_sign_loss
 )]
 mod alpc;
+#[deny(clippy::multiple_unsafe_ops_per_block)]
 mod arch;
 #[deny(clippy::multiple_unsafe_ops_per_block)]
 mod cache;
-#[deny(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+#[deny(
+    clippy::multiple_unsafe_ops_per_block,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss
+)]
 mod executive;
 #[deny(clippy::multiple_unsafe_ops_per_block)]
 mod export;
@@ -29,6 +34,7 @@ mod export;
 pub(crate) mod foreign;
 #[deny(clippy::multiple_unsafe_ops_per_block)]
 mod fsrtl;
+#[deny(clippy::multiple_unsafe_ops_per_block)]
 mod hal;
 mod io;
 mod kcore;
@@ -46,6 +52,7 @@ mod pnp;
     clippy::cast_sign_loss
 )]
 mod power;
+#[deny(clippy::multiple_unsafe_ops_per_block)]
 mod process;
 #[deny(
     clippy::multiple_unsafe_ops_per_block,
@@ -219,12 +226,12 @@ pub unsafe extern "C" fn nk_entry(info: *const BootInfo) -> ! {
         test::abort("mm.stack", format_args!("cannot allocate the boot stack"));
     };
     let bounds = kcore::smp::set_stack(0, stack);
-    // SAFETY: `bounds` is a freshly allocated exclusive boot stack; no destructors
-    // live on the loader stack being abandoned.
-    unsafe {
-        arch::set_kernel_stack(bounds);
-        arch::switch_stack(bounds.top, on_kernel_stack, info)
-    }
+    // SAFETY: `bounds` is a freshly allocated exclusive boot stack for CPU 0;
+    // early boot is single-threaded so no concurrent interrupt uses the stack.
+    unsafe { arch::set_kernel_stack(bounds) };
+    // SAFETY: `bounds.top` is the top of the freshly allocated boot stack and
+    // no destructors live on the loader stack being abandoned.
+    unsafe { arch::switch_stack(bounds.top, on_kernel_stack, info) }
 }
 
 /// The rest of boot, on the kernel's own stack.

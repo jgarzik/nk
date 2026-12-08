@@ -236,11 +236,12 @@ pub(crate) fn query(buffer: Option<&mut [u8; SYSTEM_BOOT_ENTROPY_INFORMATION_SIZ
             );
         }
     }
-    // SAFETY: as above; volatile wipe prevents dead-store elimination.
-    unsafe {
-        for i in 0..SYSTEM_BOOT_ENTROPY_INFORMATION_SIZE {
-            head.add(i).write_volatile(0);
-        }
+    for i in 0..SYSTEM_BOOT_ENTROPY_INFORMATION_SIZE {
+        let byte = head.wrapping_add(i);
+        // SAFETY: `head` points to the loader-allocated `BOOT_ENTROPY_LDR_RESULT`
+        // block which this call exclusively owns; volatile write prevents
+        // dead-store elimination.
+        unsafe { byte.write_volatile(0) };
     }
     STATUS_SUCCESS
 }

@@ -166,19 +166,19 @@ pub(crate) fn check_range_unused(base: u64, end: u64) -> usize {
         let Some(cb) = slot.try_get() else {
             continue;
         };
-        // SAFETY: `cb` is a permanent system `Callback` object; `LOCK` guards
-        // its `registrations` list.
-        unsafe {
-            let head = (*cb).registrations.as_ptr();
-            let mut at = (&raw const (*head).Flink).read();
-            while at != head {
-                let reg = at.cast::<Registration>();
-                let func = (&raw const (*reg).function).read() as u64;
-                if func >= base && func < end {
-                    hits += 1;
-                }
-                at = (&raw const (*at).Flink).read();
+        // SAFETY: `cb` is a permanent system `Callback` object.
+        let head = unsafe { (*cb).registrations.as_ptr() };
+        // SAFETY: `head` is an initialized circular `LIST_ENTRY` guarded by `LOCK`.
+        let mut at = unsafe { (*head).Flink };
+        while at != head {
+            let reg = at.cast::<Registration>();
+            // SAFETY: every node on `registrations` is an initialized `Registration` guarded by `LOCK`.
+            let func = unsafe { (*reg).function } as u64;
+            if func >= base && func < end {
+                hits += 1;
             }
+            // SAFETY: `at` is a live `LIST_ENTRY` on `registrations` guarded by `LOCK`.
+            at = unsafe { (*at).Flink };
         }
     }
     hits
@@ -200,15 +200,9 @@ pub(crate) unsafe extern "C" fn ExCreateCallback(
     create: u8,
     allow_multiple_callbacks: u8,
 ) -> NTSTATUS {
-    // SAFETY: per the contract; the driver's memory, read field by
-    // field.
-    let (root, name, attributes) = unsafe {
-        (
-            (&raw const (*object_attributes).RootDirectory).read_unaligned(),
-            (&raw const (*object_attributes).ObjectName).read_unaligned(),
-            (&raw const (*object_attributes).Attributes).read_unaligned(),
-        )
-    };
+    // SAFETY: caller guarantees `object_attributes` points to initialized `OBJECT_ATTRIBUTES`.
+    let oa = unsafe { object_attributes.read_unaligned() };
+    let (root, name, attributes) = (oa.RootDirectory, oa.ObjectName, oa.Attributes);
     // SAFETY: per the contract, a counted string or null.
     let path = (!name.is_null()).then(|| unsafe { crate::rtl::copy_unicode(name) });
     // An object of that name, if there is one.
@@ -310,7 +304,7 @@ pub(crate) unsafe fn register(
         let head = cb_ref.registrations.as_ptr();
         let _lock = LOCK.lock();
         // SAFETY: `head` is an initialized circular `LIST_ENTRY` guarded by `LOCK`.
-        let last = unsafe { (&raw const (*head).Blink).read() };
+        let last = unsafe { (*head).Blink };
         if last != head && !cb_ref.allow_multiple {
             false
         } else {
@@ -336,26 +330,34 @@ pub(crate) unsafe fn register(
 pub(crate) unsafe fn unregister(registration: *mut Registration) {
     let mut storage = MaybeUninit::<KEVENT>::uninit();
     let event = storage.as_mut_ptr();
-    // SAFETY: caller guarantees `registration` came from `register` and is
-    // unregistered once; its fields are read and written under `LOCK`.
-    unsafe {
-        loop {
-            {
-                let _lock = LOCK.lock();
-                if (&raw const (*registration).busy).read() == 0 {
-                    super::list::remove_entry(&raw mut (*registration).links);
-                    break;
-                }
-                // The frame stays until the last call under way sets
-                // the event.
-                wait::init_event_raw(event, crate::kcore::EventKind::Synchronization, false);
-                (&raw mut (*registration).leaving).write(event);
+    loop {
+        {
+            let _lock = LOCK.lock();
+            // SAFETY: caller guarantees `registration` is live; `LOCK` guards `busy`.
+            let busy = unsafe { (*registration).busy };
+            if busy == 0 {
+                let links = registration
+                    .wrapping_byte_add(core::mem::offset_of!(Registration, links))
+                    .cast::<LIST_ENTRY>();
+                // SAFETY: `registration` is linked on its callback list and `LOCK` is held.
+                unsafe { super::list::remove_entry(links) };
+                break;
             }
-            wait::wait(Some(event.cast()), None);
+            // The frame stays until the last call under way sets the event.
+            // SAFETY: `event` points to stack-local `MaybeUninit<KEVENT>` storage.
+            unsafe { wait::init_event_raw(event, crate::kcore::EventKind::Synchronization, false) };
+            // SAFETY: `LOCK` guards `leaving` and `event` remains live until signaled.
+            unsafe { (*registration).leaving = event };
         }
-        object::dereference((&raw const (*registration).callback).read().cast());
-        drop(pool::PoolBox::from_raw(registration));
+        // SAFETY: `event` was initialized above and lives on this stack frame.
+        unsafe { wait::wait(Some(event.cast()), None) };
     }
+    // SAFETY: `registration` was unlinked with `busy == 0` so this caller owns it exclusively.
+    let reg_box = unsafe { pool::PoolBox::from_raw(registration) };
+    let cb = reg_box.callback;
+    // SAFETY: releases the `Callback` reference taken in `register`.
+    unsafe { object::dereference(cb.cast()) };
+    drop(reg_box);
 }
 
 /// [`ExRegisterCallback`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exregistercallback):
@@ -373,14 +375,10 @@ pub(crate) unsafe extern "C" fn ExRegisterCallback(
     callback_function: *const c_void,
     callback_context: *mut c_void,
 ) -> *mut Registration {
-    // SAFETY: per the contract.
-    unsafe {
-        register(
-            &*callback_object,
-            callback_function.addr(),
-            callback_context.addr(),
-        )
-    }
+    // SAFETY: caller guarantees `callback_object` is a live `Callback` (`SafeBody`).
+    let cb = unsafe { &*callback_object };
+    // SAFETY: caller guarantees `callback_function` is valid with `callback_context` until unregistered.
+    unsafe { register(cb, callback_function.addr(), callback_context.addr()) }
 }
 
 /// [`ExUnregisterCallback`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exunregistercallback):
@@ -405,15 +403,15 @@ pub(crate) unsafe extern "C" fn ExUnregisterCallback(callback_registration: *mut
 /// `registration` is live and counted busy by the caller, which holds
 /// the lock.
 unsafe fn called(registration: *mut Registration) -> *mut KEVENT {
-    // SAFETY: per the contract.
-    unsafe {
-        let busy = (&raw const (*registration).busy).read() - 1;
-        (&raw mut (*registration).busy).write(busy);
-        if busy == 0 {
-            (&raw const (*registration).leaving).read()
-        } else {
-            core::ptr::null_mut()
-        }
+    // SAFETY: caller holds `LOCK` and guarantees `registration` is live and busy.
+    let busy = unsafe { (*registration).busy } - 1;
+    // SAFETY: caller holds `LOCK` and guarantees `registration` is live.
+    unsafe { (*registration).busy = busy };
+    if busy == 0 {
+        // SAFETY: caller holds `LOCK` and guarantees `registration` is live.
+        unsafe { (*registration).leaving }
+    } else {
+        core::ptr::null_mut()
     }
 }
 
@@ -423,15 +421,14 @@ unsafe fn called(registration: *mut Registration) -> *mut KEVENT {
 /// # Safety
 /// `registration` is a registration the unwound call had counted busy.
 unsafe fn abandoned(registration: *mut c_void) {
-    // SAFETY: per the contract.
-    unsafe {
-        let waiter = {
-            let _lock = LOCK.lock();
-            called(registration.cast())
-        };
-        if !waiter.is_null() {
-            wait::set_event_raw(waiter, 0);
-        }
+    let waiter = {
+        let _lock = LOCK.lock();
+        // SAFETY: `LOCK` is held and `registration` was counted busy by the unwound call.
+        unsafe { called(registration.cast()) }
+    };
+    if !waiter.is_null() {
+        // SAFETY: `waiter` is the unregistering thread's stack `KEVENT` waiting for `busy == 0`.
+        unsafe { wait::set_event_raw(waiter, 0) };
     }
 }
 
@@ -442,26 +439,32 @@ pub(crate) fn notify(callback: &Callback, argument1: usize, argument2: usize) {
     // the lock is not held.
     let mut owed = core::ptr::null_mut::<KEVENT>();
     let head = callback.registrations.as_ptr();
-    // SAFETY: `callback` is a live `CALLBACK_TYPE` object; `LOCK` guards the
-    // registration list, and a registration counted busy stays in the list
-    // across the unlocked driver call.
-    unsafe {
-        let mut lock = LOCK.lock();
-        let mut at = (&raw const (*head).Flink).read();
-        while at != head {
-            let registration = at.cast::<Registration>();
-            if (&raw const (*registration).leaving).read().is_null() {
-                (&raw mut (*registration).busy).write((&raw const (*registration).busy).read() + 1);
-                let function = (&raw const (*registration).function).read();
-                let context = (&raw const (*registration).context).read();
-                drop(lock);
-                let prev_owed = core::mem::replace(&mut owed, core::ptr::null_mut());
-                if !prev_owed.is_null() {
-                    wait::set_event_raw(prev_owed, 0);
-                }
-                // The driver's routine, with no lock held. If it does
-                // not return, the registration is counted off all the
-                // same.
+    let mut lock = LOCK.lock();
+    // SAFETY: `head` is an initialized circular `LIST_ENTRY` guarded by `LOCK`.
+    let mut at = unsafe { (*head).Flink };
+    while at != head {
+        let registration = at.cast::<Registration>();
+        // SAFETY: `registration` is linked on `registrations` and `LOCK` is held.
+        let leaving = unsafe { (*registration).leaving };
+        if leaving.is_null() {
+            // SAFETY: `LOCK` guards `busy` on this live `Registration`.
+            unsafe { (*registration).busy += 1 };
+            // SAFETY: `function` is an immutable initialized field of the live `Registration`.
+            let function = unsafe { (*registration).function };
+            // SAFETY: `context` is an immutable initialized field of the live `Registration`.
+            let context = unsafe { (*registration).context };
+            drop(lock);
+            let prev_owed = core::mem::replace(&mut owed, core::ptr::null_mut());
+            if !prev_owed.is_null() {
+                // SAFETY: `prev_owed` is the unregistering thread's stack `KEVENT` waiting on `busy == 0`.
+                unsafe { wait::set_event_raw(prev_owed, 0) };
+            }
+            // The driver's routine, with no lock held. If it does
+            // not return, the registration is counted off all the
+            // same.
+            // SAFETY: `function` and `context` were registered on `callback`; `abandoned`
+            // decrements `busy` if the callback raises an exception.
+            unsafe {
                 seh::call(
                     function,
                     [context, argument1, argument2, 0],
@@ -470,15 +473,19 @@ pub(crate) fn notify(callback: &Callback, argument1: usize, argument2: usize) {
                         context: registration.cast(),
                     },
                 );
-                lock = LOCK.lock();
-                owed = called(registration);
             }
-            at = (&raw const (*at).Flink).read();
+            lock = LOCK.lock();
+            // SAFETY: `LOCK` is re-acquired and `registration` stayed pinned while `busy > 0`.
+            owed = unsafe { called(registration) };
         }
-        drop(lock);
-        if !owed.is_null() {
-            wait::set_event_raw(owed, 0);
-        }
+        // SAFETY: `at` remains linked under `LOCK` (`unregister` cannot unlink while `busy > 0`
+        // and we have not dropped `lock` since `called`).
+        at = unsafe { (*at).Flink };
+    }
+    drop(lock);
+    if !owed.is_null() {
+        // SAFETY: `owed` is the unregistering thread's stack `KEVENT` waiting on `busy == 0`.
+        unsafe { wait::set_event_raw(owed, 0) };
     }
 }
 
@@ -561,87 +568,99 @@ pub(crate) fn self_test() -> Result<u32, &'static str> {
         // initialised.
         unsafe { ExCreateCallback(out, &raw const attributes, create, many) }
     };
-    // SAFETY: every pointer is to a local; each object opened is
-    // dereferenced, and each routine registered is unregistered.
-    unsafe {
-        // The system's object, by name, without creating.
-        let mut name = wide("\\Callback\\PowerState");
-        let name = counted(&mut name);
-        let mut system = core::ptr::null_mut::<Callback>();
-        if open(&raw mut system, &raw const name, 0, 1) != STATUS_SUCCESS || system.is_null() {
-            return Err("\\Callback\\PowerState was not found by name");
-        }
-        let mut again = core::ptr::null_mut::<Callback>();
-        let found = open(&raw mut again, &raw const name, 1, 1);
-        if found == STATUS_SUCCESS {
-            object::dereference(again.cast());
-        }
-        object::dereference(system.cast());
-        if found != STATUS_SUCCESS || again != system {
-            return Err("opening a callback object that exists made another");
-        }
-        let mut absent = wide("\\Callback\\NkNoSuchCallback");
-        let absent = counted(&mut absent);
-        let mut nothing = core::ptr::null_mut::<Callback>();
-        if open(&raw mut nothing, &raw const absent, 0, 1) != STATUS_OBJECT_NAME_NOT_FOUND
-            || open(&raw mut nothing, core::ptr::null(), 0, 1) != STATUS_UNSUCCESSFUL
-        {
-            return Err("a callback object that is not there was opened");
-        }
+    // The system's object, by name, without creating.
+    let mut name = wide("\\Callback\\PowerState");
+    let name = counted(&mut name);
+    let mut system = core::ptr::null_mut::<Callback>();
+    if open(&raw mut system, &raw const name, 0, 1) != STATUS_SUCCESS || system.is_null() {
+        return Err("\\Callback\\PowerState was not found by name");
+    }
+    let mut again = core::ptr::null_mut::<Callback>();
+    let found = open(&raw mut again, &raw const name, 1, 1);
+    if found == STATUS_SUCCESS {
+        // SAFETY: `again` holds a reference returned by `ExCreateCallback`.
+        unsafe { object::dereference(again.cast()) };
+    }
+    // SAFETY: `system` holds a reference returned by `ExCreateCallback`.
+    unsafe { object::dereference(system.cast()) };
+    if found != STATUS_SUCCESS || again != system {
+        return Err("opening a callback object that exists made another");
+    }
+    let mut absent = wide("\\Callback\\NkNoSuchCallback");
+    let absent = counted(&mut absent);
+    let mut nothing = core::ptr::null_mut::<Callback>();
+    if open(&raw mut nothing, &raw const absent, 0, 1) != STATUS_OBJECT_NAME_NOT_FOUND
+        || open(&raw mut nothing, core::ptr::null(), 0, 1) != STATUS_UNSUCCESSFUL
+    {
+        return Err("a callback object that is not there was opened");
+    }
 
-        // An object of the test's own, for many routines.
-        let mut many = core::ptr::null_mut::<Callback>();
-        if open(&raw mut many, core::ptr::null(), 1, 1) != STATUS_SUCCESS {
-            return Err("ExCreateCallback did not make an unnamed object");
+    // An object of the test's own, for many routines.
+    let mut many = core::ptr::null_mut::<Callback>();
+    if open(&raw mut many, core::ptr::null(), 1, 1) != STATUS_SUCCESS {
+        return Err("ExCreateCallback did not make an unnamed object");
+    }
+    let routine = tally as *const c_void;
+    // SAFETY: `many` is a live `Callback` object and `tally` is a static `extern "C"` fn.
+    let first = unsafe { ExRegisterCallback(many, routine, number(1)) };
+    // SAFETY: `many` is a live `Callback` object and `tally` is a static `extern "C"` fn.
+    let second = unsafe { ExRegisterCallback(many, routine, number(2)) };
+    let result = (|| {
+        if first.is_null() || second.is_null() {
+            return Err("two routines could not be registered");
         }
-        let routine = tally as *const c_void;
-        let first = ExRegisterCallback(many, routine, number(1));
-        let second = ExRegisterCallback(many, routine, number(2));
-        let result = (|| {
-            if first.is_null() || second.is_null() {
-                return Err("two routines could not be registered");
-            }
-            ExNotifyCallback(many, number(3), number(4));
-            // Both contexts, and the arguments twice.
-            if TALLY.swap(0, Ordering::AcqRel) != 3 + 2 * (3 * 16 + 4 * 256) {
-                return Err("a notification did not call both routines with their arguments");
-            }
-            Ok(())
-        })();
-        if !first.is_null() {
-            ExUnregisterCallback(first);
+        // SAFETY: `many` is a live `Callback` object owned by this test.
+        unsafe { ExNotifyCallback(many, number(3), number(4)) };
+        // Both contexts, and the arguments twice.
+        if TALLY.swap(0, Ordering::AcqRel) != 3 + 2 * (3 * 16 + 4 * 256) {
+            return Err("a notification did not call both routines with their arguments");
         }
-        ExNotifyCallback(many, number(1), none);
-        let one = TALLY.swap(0, Ordering::AcqRel);
-        if !second.is_null() {
-            ExUnregisterCallback(second);
-        }
-        ExNotifyCallback(many, number(1), none);
-        ExNotifyCallback(core::ptr::null_mut(), none, none);
-        let nobody = TALLY.swap(0, Ordering::AcqRel);
-        object::dereference(many.cast());
-        result?;
-        if one != 2 + 16 || nobody != 0 {
-            return Err("an unregistered routine was called, or a registered one was not");
-        }
+        Ok(())
+    })();
+    if !first.is_null() {
+        // SAFETY: `first` came from `ExRegisterCallback` and is unregistered once.
+        unsafe { ExUnregisterCallback(first) };
+    }
+    // SAFETY: `many` is a live `Callback` object owned by this test.
+    unsafe { ExNotifyCallback(many, number(1), none) };
+    let one = TALLY.swap(0, Ordering::AcqRel);
+    if !second.is_null() {
+        // SAFETY: `second` came from `ExRegisterCallback` and is unregistered once.
+        unsafe { ExUnregisterCallback(second) };
+    }
+    // SAFETY: `many` is a live `Callback` object owned by this test.
+    unsafe { ExNotifyCallback(many, number(1), none) };
+    // SAFETY: null callback object is explicitly a no-op.
+    unsafe { ExNotifyCallback(core::ptr::null_mut(), none, none) };
+    let nobody = TALLY.swap(0, Ordering::AcqRel);
+    // SAFETY: releases the reference returned by `ExCreateCallback`.
+    unsafe { object::dereference(many.cast()) };
+    result?;
+    if one != 2 + 16 || nobody != 0 {
+        return Err("an unregistered routine was called, or a registered one was not");
+    }
 
-        // An object for one routine takes one.
-        let mut single = core::ptr::null_mut::<Callback>();
-        if open(&raw mut single, core::ptr::null(), 1, 0) != STATUS_SUCCESS {
-            return Err("ExCreateCallback did not make an object for one routine");
-        }
-        let only = ExRegisterCallback(single, routine, number(1));
-        let refused = ExRegisterCallback(single, routine, number(2));
-        if !refused.is_null() {
-            ExUnregisterCallback(refused);
-        }
-        if !only.is_null() {
-            ExUnregisterCallback(only);
-        }
-        object::dereference(single.cast());
-        if only.is_null() || !refused.is_null() {
-            return Err("an object for one routine did not take exactly one");
-        }
+    // An object for one routine takes one.
+    let mut single = core::ptr::null_mut::<Callback>();
+    if open(&raw mut single, core::ptr::null(), 1, 0) != STATUS_SUCCESS {
+        return Err("ExCreateCallback did not make an object for one routine");
+    }
+    // SAFETY: `single` is a live `Callback` object and `tally` is a static `extern "C"` fn.
+    let only = unsafe { ExRegisterCallback(single, routine, number(1)) };
+    // SAFETY: `single` is a live `Callback` object and `tally` is a static `extern "C"` fn.
+    let refused = unsafe { ExRegisterCallback(single, routine, number(2)) };
+    if !refused.is_null() {
+        // SAFETY: `refused` came from `ExRegisterCallback` and is unregistered once.
+        unsafe { ExUnregisterCallback(refused) };
+    }
+    if !only.is_null() {
+        // SAFETY: `only` came from `ExRegisterCallback` and is unregistered once.
+        unsafe { ExUnregisterCallback(only) };
+    }
+    // SAFETY: releases the reference returned by `ExCreateCallback`.
+    unsafe { object::dereference(single.cast()) };
+    if only.is_null() || !refused.is_null() {
+        return Err("an object for one routine did not take exactly one");
     }
     Ok(3)
 }

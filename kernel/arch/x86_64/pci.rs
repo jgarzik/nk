@@ -37,26 +37,38 @@ impl PciPorts {
     /// `address` selects.
     pub(crate) fn read(&mut self, address: u32, lane: u32, width: u8) -> u32 {
         let port = DATA + lane as u16;
-        // SAFETY: the configuration ports of a PC, exclusively borrowed via
+        // SAFETY: PC PCI config address port (`0xCF8`), exclusively borrowed via
         // `&mut self`; port access touches no memory.
         unsafe {
             asm!("out dx, eax", in("dx") ADDRESS, in("eax") address, options(nomem, nostack));
-            match width {
-                1 => {
-                    let value: u8;
+        }
+        match width {
+            1 => {
+                let value: u8;
+                // SAFETY: PC PCI config data port (`0xCFC..=0xCFF`), exclusively borrowed
+                // via `&mut self`; port access touches no memory.
+                unsafe {
                     asm!("in al, dx", in("dx") port, out("al") value, options(nomem, nostack));
-                    u32::from(value)
                 }
-                2 => {
-                    let value: u16;
+                u32::from(value)
+            }
+            2 => {
+                let value: u16;
+                // SAFETY: PC PCI config data port (`0xCFC..=0xCFF`), exclusively borrowed
+                // via `&mut self`; port access touches no memory.
+                unsafe {
                     asm!("in ax, dx", in("dx") port, out("ax") value, options(nomem, nostack));
-                    u32::from(value)
                 }
-                _ => {
-                    let value: u32;
+                u32::from(value)
+            }
+            _ => {
+                let value: u32;
+                // SAFETY: PC PCI config data port (`0xCFC..=0xCFF`), exclusively borrowed
+                // via `&mut self`; port access touches no memory.
+                unsafe {
                     asm!("in eax, dx", in("dx") port, out("eax") value, options(nomem, nostack));
-                    value
                 }
+                value
             }
         }
     }
@@ -65,17 +77,32 @@ impl PciPorts {
     /// `address` selects.
     pub(crate) fn write(&mut self, address: u32, lane: u32, width: u8, value: u32) {
         let port = DATA + lane as u16;
-        // SAFETY: as in `read`.
+        // SAFETY: PC PCI config address port (`0xCF8`), exclusively borrowed via
+        // `&mut self`; port access touches no memory.
         unsafe {
             asm!("out dx, eax", in("dx") ADDRESS, in("eax") address, options(nomem, nostack));
-            match width {
-                1 => {
+        }
+        match width {
+            1 => {
+                // SAFETY: PC PCI config data port (`0xCFC..=0xCFF`), exclusively borrowed
+                // via `&mut self`; port access touches no memory.
+                unsafe {
                     asm!("out dx, al", in("dx") port, in("al") value as u8, options(nomem, nostack));
                 }
-                2 => {
+            }
+            2 => {
+                // SAFETY: PC PCI config data port (`0xCFC..=0xCFF`), exclusively borrowed
+                // via `&mut self`; port access touches no memory.
+                unsafe {
                     asm!("out dx, ax", in("dx") port, in("ax") value as u16, options(nomem, nostack));
                 }
-                _ => asm!("out dx, eax", in("dx") port, in("eax") value, options(nomem, nostack)),
+            }
+            _ => {
+                // SAFETY: PC PCI config data port (`0xCFC..=0xCFF`), exclusively borrowed
+                // via `&mut self`; port access touches no memory.
+                unsafe {
+                    asm!("out dx, eax", in("dx") port, in("eax") value, options(nomem, nostack));
+                }
             }
         }
     }
@@ -117,27 +144,30 @@ pub(crate) const AML_FORBIDDEN_PORTS: &[(u32, u32, u32, bool)] = &[
 /// Reading the port has no effect the kernel's memory safety rests on:
 /// the caller knows whose port it is.
 pub(crate) unsafe fn port_read(port: u16, bytes: u32) -> Option<u32> {
-    // SAFETY: per the contract; a port read touches no memory.
-    unsafe {
-        Some(match bytes {
-            1 => {
-                let value: u8;
-                asm!("in al, dx", in("dx") port, out("al") value, options(nomem, nostack));
-                u32::from(value)
-            }
-            2 => {
-                let value: u16;
-                asm!("in ax, dx", in("dx") port, out("ax") value, options(nomem, nostack));
-                u32::from(value)
-            }
-            4 => {
-                let value: u32;
-                asm!("in eax, dx", in("dx") port, out("eax") value, options(nomem, nostack));
-                value
-            }
-            _ => return None,
-        })
-    }
+    Some(match bytes {
+        1 => {
+            let value: u8;
+            // SAFETY: caller guarantees reading `port` has no memory-safety effect;
+            // port access touches no memory.
+            unsafe { asm!("in al, dx", in("dx") port, out("al") value, options(nomem, nostack)) };
+            u32::from(value)
+        }
+        2 => {
+            let value: u16;
+            // SAFETY: caller guarantees reading `port` has no memory-safety effect;
+            // port access touches no memory.
+            unsafe { asm!("in ax, dx", in("dx") port, out("ax") value, options(nomem, nostack)) };
+            u32::from(value)
+        }
+        4 => {
+            let value: u32;
+            // SAFETY: caller guarantees reading `port` has no memory-safety effect;
+            // port access touches no memory.
+            unsafe { asm!("in eax, dx", in("dx") port, out("eax") value, options(nomem, nostack)) };
+            value
+        }
+        _ => return None,
+    })
 }
 
 /// Write the low `bytes` (1, 2 or 4) bytes of `value` to the I/O port
@@ -146,14 +176,23 @@ pub(crate) unsafe fn port_read(port: u16, bytes: u32) -> Option<u32> {
 /// # Safety
 /// As [`port_read`], for a write.
 pub(crate) unsafe fn port_write(port: u16, bytes: u32, value: u32) -> bool {
-    // SAFETY: per the contract; a port write touches no memory.
-    unsafe {
-        match bytes {
-            1 => asm!("out dx, al", in("dx") port, in("al") value as u8, options(nomem, nostack)),
-            2 => asm!("out dx, ax", in("dx") port, in("ax") value as u16, options(nomem, nostack)),
-            4 => asm!("out dx, eax", in("dx") port, in("eax") value, options(nomem, nostack)),
-            _ => return false,
-        }
+    match bytes {
+        // SAFETY: caller guarantees writing `port` has no memory-safety effect;
+        // port access touches no memory.
+        1 => unsafe {
+            asm!("out dx, al", in("dx") port, in("al") value as u8, options(nomem, nostack));
+        },
+        // SAFETY: caller guarantees writing `port` has no memory-safety effect;
+        // port access touches no memory.
+        2 => unsafe {
+            asm!("out dx, ax", in("dx") port, in("ax") value as u16, options(nomem, nostack));
+        },
+        // SAFETY: caller guarantees writing `port` has no memory-safety effect;
+        // port access touches no memory.
+        4 => unsafe {
+            asm!("out dx, eax", in("dx") port, in("eax") value, options(nomem, nostack));
+        },
+        _ => return false,
     }
     true
 }

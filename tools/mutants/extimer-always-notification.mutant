@@ -4,5 +4,5 @@
 scenario: aarch64
 fails: ex.timer.wait
 file: kernel/executive/timer.rs
-replace:             u32::from(!kind.notification),
-with:             0,
+replace:     timer::initialize(ktimer_slot, u32::from(!kind.notification));
+with:     timer::initialize(ktimer_slot, 0);

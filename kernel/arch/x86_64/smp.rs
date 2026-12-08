@@ -180,13 +180,11 @@ fn find_trampoline_page(info: &BootInfo) -> Option<u64> {
 /// `trampoline` is the mapped trampoline physical address and `field` lies in
 /// the trampoline blob.
 unsafe fn patch_u32(trampoline: u64, field: *const u8, value: u32) {
-    // SAFETY: per caller contract.
-    unsafe {
-        let offset = field.offset_from(&raw const nk_ap_trampoline) as usize;
-        memory::phys_to_virt(memory::Pa::new(trampoline + offset as u64))
-            .cast::<u32>()
-            .write_unaligned(value);
-    }
+    let offset = field.addr() - (&raw const nk_ap_trampoline).addr();
+    let dst = memory::phys_to_virt(memory::Pa::new(trampoline + offset as u64)).cast::<u32>();
+    // SAFETY: caller guarantees `trampoline` is the mapped trampoline page and
+    // `field` lies within the trampoline blob.
+    unsafe { dst.write_unaligned(value) };
 }
 
 /// Put the trampoline in place. Done once, before the first start.
@@ -203,30 +201,37 @@ pub(crate) fn prepare(info: &BootInfo) -> Result<(), &'static str> {
     memory::map::map(trampoline, memory::Pa::new(trampoline), 1, Prot::RWX)
         .map_err(|_| "cannot map the start-up trampoline")?;
     *TRAMPOLINE_PA.lock() = Some(trampoline);
+    let start = &raw const nk_ap_trampoline;
+    let len = (&raw const nk_ap_trampoline_end).addr() - start.addr();
+    assert!(len <= 4096);
+    let dst = memory::phys_to_virt(memory::Pa::new(trampoline));
     // SAFETY: the page is free low memory in the direct map, and the
     // blob between the two symbols is smaller than a page.
     unsafe {
-        let start = &raw const nk_ap_trampoline;
-        let len = (&raw const nk_ap_trampoline_end).offset_from(start) as usize;
-        assert!(len <= 4096);
-        core::ptr::copy_nonoverlapping(
-            start,
-            memory::phys_to_virt(memory::Pa::new(trampoline)),
-            len,
-        );
-        let base32 = trampoline as u32;
-        let off = |sym: *const u8| sym.offset_from(start) as u32;
-        patch_u32(trampoline, &raw const nk_ap_base32, base32);
+        core::ptr::copy_nonoverlapping(start, dst, len);
+    }
+    let base32 = trampoline as u32;
+    let off = |sym: *const u8| (sym.addr() - start.addr()) as u32;
+    // SAFETY: `trampoline` is mapped and `nk_ap_base32` lies within the trampoline blob.
+    unsafe { patch_u32(trampoline, &raw const nk_ap_base32, base32) };
+    // SAFETY: `trampoline` is mapped and `nk_ap_pm32_addr` lies within the trampoline blob.
+    unsafe {
         patch_u32(
             trampoline,
             &raw const nk_ap_pm32_addr,
             base32 + off(&raw const nk_ap_pm32_target),
         );
+    }
+    // SAFETY: `trampoline` is mapped and `nk_ap_lm64_addr` lies within the trampoline blob.
+    unsafe {
         patch_u32(
             trampoline,
             &raw const nk_ap_lm64_addr,
             base32 + off(&raw const nk_ap_lm64_target),
         );
+    }
+    // SAFETY: `trampoline` is mapped and `nk_ap_gdt_base` lies within the trampoline blob.
+    unsafe {
         patch_u32(
             trampoline,
             &raw const nk_ap_gdt_base,
@@ -250,14 +255,11 @@ pub(crate) fn finish() {
 /// # Safety
 /// `field` is one of the trampoline's data symbols and `prepare` succeeded.
 unsafe fn patch(trampoline: u64, field: *const u8, value: u64) {
+    let offset = field.addr() - (&raw const nk_ap_trampoline).addr();
+    let dst = memory::phys_to_virt(memory::Pa::new(trampoline + offset as u64)).cast::<u64>();
     // SAFETY: the symbol lies inside the blob copied to the trampoline
     // page, at the same offset there.
-    unsafe {
-        let offset = field.offset_from(&raw const nk_ap_trampoline) as usize;
-        memory::phys_to_virt(memory::Pa::new(trampoline + offset as u64))
-            .cast::<u64>()
-            .write_unaligned(value);
-    }
+    unsafe { dst.write_unaligned(value) };
 }
 
 /// Wake processor `number` (local APIC id `apic_id`) to run on the stack
@@ -267,21 +269,16 @@ pub(super) fn start(number: usize, apic_id: u64, stack_top: u64) {
     let trampoline = TRAMPOLINE_PA
         .lock()
         .expect("AP startup trampoline not prepared");
-    // SAFETY: the four symbols are the trampoline's data words.
-    unsafe {
-        patch(
-            trampoline,
-            &raw const nk_ap_cr3,
-            super::kernel_address_space_pa().raw(),
-        );
-        patch(trampoline, &raw const nk_ap_stack, stack_top);
-        patch(
-            trampoline,
-            &raw const nk_ap_entry,
-            (entry as extern "C" fn(u64) -> !) as *const () as usize as u64,
-        );
-        patch(trampoline, &raw const nk_ap_argument, number as u64);
-    }
+    let cr3 = super::kernel_address_space_pa().raw();
+    // SAFETY: `nk_ap_cr3` is one of the trampoline's data words and `prepare` succeeded.
+    unsafe { patch(trampoline, &raw const nk_ap_cr3, cr3) };
+    // SAFETY: `nk_ap_stack` is one of the trampoline's data words and `prepare` succeeded.
+    unsafe { patch(trampoline, &raw const nk_ap_stack, stack_top) };
+    let entry_addr = (entry as extern "C" fn(u64) -> !) as *const () as usize as u64;
+    // SAFETY: `nk_ap_entry` is one of the trampoline's data words and `prepare` succeeded.
+    unsafe { patch(trampoline, &raw const nk_ap_entry, entry_addr) };
+    // SAFETY: `nk_ap_argument` is one of the trampoline's data words and `prepare` succeeded.
+    unsafe { patch(trampoline, &raw const nk_ap_argument, number as u64) };
     BSP_START_TSC.store(super::counter(), Ordering::Release);
     // The sequence Intel specifies: INIT, a pause, then SIPI (skipping the
     // second SIPI if the AP already checked in).

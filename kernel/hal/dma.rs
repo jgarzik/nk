@@ -137,13 +137,12 @@ struct Block {
 /// # Safety
 /// `adapter` came from [`get_adapter`] and has not been put back.
 unsafe fn own<'a>(adapter: *mut DMA_ADAPTER) -> &'a Own {
-    // SAFETY: per the contract the adapter lies in a `Block`, whose
-    // `own` is NK's alone.
-    let own = unsafe {
-        &*adapter
-            .byte_sub(core::mem::offset_of!(Block, adapter))
-            .cast::<Own>()
-    };
+    let own_ptr = adapter
+        .wrapping_byte_sub(core::mem::offset_of!(Block, adapter))
+        .cast::<Own>();
+    // SAFETY: `adapter` came from `get_adapter` and has not been put back, so it lies
+    // inside a live `Block` whose `own` field is owned by NK.
+    let own = unsafe { &*own_ptr };
     if own.magic != ADAPTER_MAGIC {
         crate::debug::bugcheck(format_args!("{adapter:p} is not a DMA adapter"));
     }
@@ -178,7 +177,7 @@ pub(crate) fn get_adapter(description: &Description) -> Option<(*mut DMA_ADAPTER
     if block.is_null() {
         return None;
     }
-    // SAFETY: a fresh block of the right size.
+    // SAFETY: `block` is a freshly allocated, aligned pool block of `size_of::<Block>()` bytes.
     unsafe {
         block.write(Block {
             own: Own {
@@ -199,8 +198,11 @@ pub(crate) fn get_adapter(description: &Description) -> Option<(*mut DMA_ADAPTER
                 DmaOperations: &raw const OPERATIONS.0,
             },
         });
-        Some((&raw mut (*block).adapter, limits.map_registers))
     }
+    let adapter_ptr = block
+        .wrapping_byte_add(core::mem::offset_of!(Block, adapter))
+        .cast::<DMA_ADAPTER>();
+    Some((adapter_ptr, limits.map_registers))
 }
 
 /// `IoGetDmaAdapter`: an adapter for a device. NK asks no bus driver:
@@ -216,26 +218,33 @@ pub(crate) unsafe extern "C" fn IoGetDmaAdapter(
     description: *const DEVICE_DESCRIPTION,
     number_of_map_registers: *mut u32,
 ) -> *mut DMA_ADAPTER {
-    // SAFETY: per the contract; the width is a field of version 3 only.
-    let described = unsafe {
-        let version = (&raw const (*description).Version).read();
-        Description {
-            version,
-            master: (&raw const (*description).Master).read() != 0,
-            scatter_gather: (&raw const (*description).ScatterGather).read() != 0,
-            dma32: (&raw const (*description).Dma32BitAddresses).read() != 0,
-            dma64: (&raw const (*description).Dma64BitAddresses).read() != 0,
-            maximum_length: (&raw const (*description).MaximumLength).read(),
-            address_width: if version == DEVICE_DESCRIPTION_VERSION3 {
-                (&raw const (*description).DmaAddressWidth).read()
-            } else {
-                0
-            },
-        }
+    let read_u32 = |offset: usize| {
+        let slot = description.wrapping_byte_add(offset).cast::<u32>();
+        // SAFETY: `offset` is a `u32` field within the caller's `DEVICE_DESCRIPTION` version.
+        unsafe { slot.read() }
+    };
+    let read_u8 = |offset: usize| {
+        let slot = description.wrapping_byte_add(offset).cast::<u8>();
+        // SAFETY: `offset` is a `u8` field within the caller's `DEVICE_DESCRIPTION`.
+        unsafe { slot.read() }
+    };
+    let version = read_u32(core::mem::offset_of!(DEVICE_DESCRIPTION, Version));
+    let described = Description {
+        version,
+        master: read_u8(core::mem::offset_of!(DEVICE_DESCRIPTION, Master)) != 0,
+        scatter_gather: read_u8(core::mem::offset_of!(DEVICE_DESCRIPTION, ScatterGather)) != 0,
+        dma32: read_u8(core::mem::offset_of!(DEVICE_DESCRIPTION, Dma32BitAddresses)) != 0,
+        dma64: read_u8(core::mem::offset_of!(DEVICE_DESCRIPTION, Dma64BitAddresses)) != 0,
+        maximum_length: read_u32(core::mem::offset_of!(DEVICE_DESCRIPTION, MaximumLength)),
+        address_width: if version == DEVICE_DESCRIPTION_VERSION3 {
+            read_u32(core::mem::offset_of!(DEVICE_DESCRIPTION, DmaAddressWidth))
+        } else {
+            0
+        },
     };
     match get_adapter(&described) {
         Some((adapter, registers)) => {
-            // SAFETY: per the contract.
+            // SAFETY: `number_of_map_registers` is writable per `IoGetDmaAdapter`'s contract.
             unsafe { number_of_map_registers.write(registers) };
             adapter
         }
@@ -251,24 +260,28 @@ pub(crate) unsafe extern "C" fn IoGetDmaAdapter(
 /// Called by a driver through its adapter's table, with this
 /// operation's arguments.
 unsafe extern "C" fn PutDmaAdapter(adapter: *mut DMA_ADAPTER) {
-    // SAFETY: the adapter is the driver's to give back.
-    unsafe {
-        // Release any kept map registers and drop any queued waiters without
-        // invoking driver callbacks on an adapter that is being freed.
-        let kept = {
-            let mut st = own(adapter).channel.lock();
-            st.queue.reset();
-            st.kept.take()
-        };
-        drop(kept);
-        let block = adapter.byte_sub(core::mem::offset_of!(Block, adapter));
-        (*block.cast::<Own>()).magic = 0;
-        core::ptr::drop_in_place(block.cast::<Block>());
-        if pool::free(block.cast()).is_err() {
-            crate::debug::bugcheck(format_args!(
-                "PutDmaAdapter: {adapter:p} is not a DMA adapter"
-            ));
-        }
+    // Release any kept map registers and drop any queued waiters without
+    // invoking driver callbacks on an adapter that is being freed.
+    let kept = {
+        // SAFETY: `adapter` is a live `DMA_ADAPTER` returned by `get_adapter`.
+        let mut st = unsafe { own(adapter) }.channel.lock();
+        st.queue.reset();
+        st.kept.take()
+    };
+    drop(kept);
+    let block = adapter.wrapping_byte_sub(core::mem::offset_of!(Block, adapter));
+    let magic_slot = block
+        .wrapping_byte_add(core::mem::offset_of!(Own, magic))
+        .cast::<u32>();
+    // SAFETY: `block` is uniquely owned by `PutDmaAdapter`; clearing `magic` marks it freed.
+    unsafe { magic_slot.write(0) };
+    // SAFETY: `block` points to an initialized `Block` allocated by `get_adapter`.
+    unsafe { core::ptr::drop_in_place(block.cast::<Block>()) };
+    // SAFETY: `block` was allocated by `pool::alloc` in `get_adapter` and dropped above.
+    if unsafe { pool::free(block.cast()) }.is_err() {
+        crate::debug::bugcheck(format_args!(
+            "PutDmaAdapter: {adapter:p} is not a DMA adapter"
+        ));
     }
 }
 
@@ -373,14 +386,14 @@ unsafe extern "C" fn AllocateCommonBufferEx(
     cache_enabled: u8,
     _preferred_node: u32,
 ) -> *mut c_void {
-    // SAFETY: as the driver's call; the bound is optional and read by value
-    // without forming a shared reference into driver-writable memory.
+    let highest = if maximum_address.is_null() {
+        u64::MAX
+    } else {
+        // SAFETY: non-null `maximum_address` points to a readable `i64` per the WDM contract.
+        unsafe { maximum_address.read_unaligned() as u64 }
+    };
+    // SAFETY: `adapter` and `logical_address` satisfy `common_buffer`'s contract per the driver call.
     unsafe {
-        let highest = if maximum_address.is_null() {
-            u64::MAX
-        } else {
-            maximum_address.read_unaligned() as u64
-        };
         common_buffer(
             adapter,
             0,
@@ -408,21 +421,27 @@ unsafe extern "C" fn AllocateCommonBufferWithBounds(
     _preferred_node: u32,
     logical_address: *mut i64,
 ) -> *mut c_void {
-    // SAFETY: as the driver's call; the bounds and cache_type are optional and
-    // read by value without forming shared references into driver-writable memory.
+    let lowest = if minimum_address.is_null() {
+        0
+    } else {
+        // SAFETY: non-null `minimum_address` points to a readable `i64` per the WDM contract.
+        unsafe { minimum_address.read_unaligned() as u64 }
+    };
+    let highest = if maximum_address.is_null() {
+        u64::MAX
+    } else {
+        // SAFETY: non-null `maximum_address` points to a readable `i64` per the WDM contract.
+        unsafe { maximum_address.read_unaligned() as u64 }
+    };
+    // `MmNonCached == 0` disables caching; null or `MmCached == 1` caches.
+    let cache_enabled = if cache_type.is_null() {
+        true
+    } else {
+        // SAFETY: non-null `cache_type` points to a readable `u32` per the WDM contract.
+        unsafe { cache_type.read_unaligned() != 0 }
+    };
+    // SAFETY: `adapter` and `logical_address` satisfy `common_buffer`'s contract per the driver call.
     unsafe {
-        let lowest = if minimum_address.is_null() {
-            0
-        } else {
-            minimum_address.read_unaligned() as u64
-        };
-        let highest = if maximum_address.is_null() {
-            u64::MAX
-        } else {
-            maximum_address.read_unaligned() as u64
-        };
-        // `MmNonCached == 0` disables caching; null or `MmCached == 1` caches.
-        let cache_enabled = cache_type.is_null() || cache_type.read_unaligned() != 0;
         common_buffer(
             adapter,
             lowest,
@@ -485,17 +504,18 @@ unsafe extern "C" fn FlushDmaBuffer(
     read_operation: u8,
 ) -> NTSTATUS {
     if !mdl.is_null() {
-        // SAFETY: `mdl` is a live MDL per driver contract.
-        unsafe {
-            let start = ((*mdl).StartVa as usize).wrapping_add((*mdl).ByteOffset as usize);
-            let total = (*mdl).ByteCount;
-            walk(mdl, start as *mut c_void, total, |pa, len| {
-                // `read_operation != 0` means device-to-memory read -> invalidate;
-                // `read_operation == 0` means memory-to-device write -> clean.
-                dma_cache_sync(pa, len, read_operation == 0);
-                true
-            });
-        }
+        // SAFETY: `mdl` is a non-null live `MDL` per `FlushDmaBuffer`'s contract.
+        let hdr = unsafe { mdl.read() };
+        let start = (hdr.StartVa as usize).wrapping_add(hdr.ByteOffset as usize);
+        let total = hdr.ByteCount;
+        let mut sync_piece = |pa: u64, len: u32| {
+            // `read_operation != 0` means device-to-memory read -> invalidate;
+            // `read_operation == 0` means memory-to-device write -> clean.
+            dma_cache_sync(pa, len, read_operation == 0);
+            true
+        };
+        // SAFETY: `mdl` is a live MDL chain whose pages are populated per `FlushDmaBuffer`'s contract.
+        unsafe { walk(mdl, start as *mut c_void, total, &mut sync_piece) };
     }
     STATUS_SUCCESS
 }
@@ -509,17 +529,22 @@ unsafe extern "C" fn GetDmaAdapterInfo(
     adapter: *mut DMA_ADAPTER,
     info: *mut DMA_ADAPTER_INFO,
 ) -> NTSTATUS {
-    // SAFETY: as the driver's call.
+    let version_slot = info
+        .wrapping_byte_add(core::mem::offset_of!(DMA_ADAPTER_INFO, Version))
+        .cast::<u32>();
+    // SAFETY: `info` points to a readable `DMA_ADAPTER_INFO` header per the WDM contract.
+    if unsafe { version_slot.read() } != DMA_ADAPTER_INFO_VERSION1 {
+        return STATUS_NOT_SUPPORTED;
+    }
+    // SAFETY: `adapter` is a live `DMA_ADAPTER` returned by `get_adapter`.
+    let limits = unsafe { own(adapter) }.limits;
+    let bypass = if may_bounce(&limits) {
+        0
+    } else {
+        ADAPTER_INFO_API_BYPASS
+    };
+    // SAFETY: `info` is writable for a full version-1 `DMA_ADAPTER_INFO` per the WDM contract.
     unsafe {
-        if (&raw const (*info).Version).read() != DMA_ADAPTER_INFO_VERSION1 {
-            return STATUS_NOT_SUPPORTED;
-        }
-        let limits = own(adapter).limits;
-        let bypass = if may_bounce(&limits) {
-            0
-        } else {
-            ADAPTER_INFO_API_BYPASS
-        };
         info.write(DMA_ADAPTER_INFO {
             Version: DMA_ADAPTER_INFO_VERSION1,
             ReadDmaCounterAvailable: 0,
@@ -539,8 +564,9 @@ unsafe extern "C" fn GetDmaAdapterInfo(
 /// # Safety
 /// `mdl` is a live MDL whose pages are filled in.
 unsafe fn frame(mdl: *mut MDL, page: usize) -> u64 {
-    // SAFETY: per the contract.
-    unsafe { mdl.add(1).cast::<u64>().add(page).read() }
+    let slot = mdl.wrapping_add(1).cast::<u64>().wrapping_add(page);
+    // SAFETY: `mdl` is a live MDL with its PFN array populated through index `page`.
+    unsafe { slot.read() }
 }
 
 /// Translate a virtual address `current_va` inside the first MDL of `mdl`
@@ -553,13 +579,13 @@ unsafe fn va_to_mdl_offset(mdl: *mut MDL, current_va: *mut c_void) -> Option<u64
     if mdl.is_null() {
         return None;
     }
-    // SAFETY: per the contract.
-    let (start, offset, count) =
-        unsafe { ((*mdl).StartVa as usize, (*mdl).ByteOffset, (*mdl).ByteCount) };
-    let skip = (current_va as usize).wrapping_sub(start.wrapping_add(offset as usize));
+    // SAFETY: `mdl` is a non-null live `MDL` per `va_to_mdl_offset`'s contract.
+    let hdr = unsafe { mdl.read() };
+    let skip = (current_va as usize)
+        .wrapping_sub((hdr.StartVa as usize).wrapping_add(hdr.ByteOffset as usize));
     u32::try_from(skip)
         .ok()
-        .filter(|&s| s <= count)
+        .filter(|&s| s <= hdr.ByteCount)
         .map(u64::from)
 }
 
@@ -603,9 +629,9 @@ unsafe fn walk_offset(
         if mdl.is_null() {
             return false;
         }
-        // SAFETY: per the contract.
-        let (byte_offset, count, next) =
-            unsafe { ((*mdl).ByteOffset, (*mdl).ByteCount, (*mdl).Next) };
+        // SAFETY: `mdl` is a non-null live `MDL` in the chain per `walk_offset`'s contract.
+        let hdr = unsafe { mdl.read() };
+        let (byte_offset, count, next) = (hdr.ByteOffset, hdr.ByteCount, hdr.Next);
         if offset >= u64::from(count) {
             offset -= u64::from(count);
             mdl = next;
@@ -647,14 +673,13 @@ unsafe fn copy(pa: u64, bounce: u64, length: u32, to_bounce: bool) {
         memory::phys_to_virt(memory::Pa::new(pa)),
         memory::phys_to_virt(memory::Pa::new(bounce)),
     );
-    // SAFETY: per the contract; the two never overlap.
-    unsafe {
-        if to_bounce {
-            page.copy_from_nonoverlapping(memory, length as usize);
-        } else {
-            memory.copy_from_nonoverlapping(page, length as usize);
-        }
-    }
+    let (src, dst) = if to_bounce {
+        (memory.cast_const(), page)
+    } else {
+        (page.cast_const(), memory)
+    };
+    // SAFETY: `src` and `dst` are distinct locked RAM and bounce frames valid for `length` bytes.
+    unsafe { dst.copy_from_nonoverlapping(src, length as usize) };
 }
 
 // ---- scatter/gather lists --------------------------------------------------
@@ -710,16 +735,17 @@ unsafe fn pages_of(mdl: *mut MDL, current_va: *mut c_void, length: u32) -> Optio
 /// # Safety
 /// `record` is a live record with `count` bounces filled in.
 unsafe fn unbounce(record: *mut Record, count: u32, copy_back: bool) {
-    // SAFETY: per the contract.
-    unsafe {
-        let bounces = record.add(1).cast::<Bounce>();
-        for i in 0..count as usize {
-            let b = bounces.add(i).read();
-            if copy_back {
-                copy(b.memory, b.bounce, b.length, false);
-            }
-            memory::free_frames(memory::Pa::new(b.bounce & !(PAGE - 1)), 1);
+    let bounces = record.wrapping_add(1).cast::<Bounce>();
+    for i in 0..count as usize {
+        let slot = bounces.wrapping_add(i);
+        // SAFETY: `record` holds `count` initialized `Bounce` entries immediately after its header.
+        let b = unsafe { slot.read() };
+        if copy_back {
+            // SAFETY: `b.memory` and `b.bounce` are distinct locked RAM and bounce frames valid for `b.length` bytes.
+            unsafe { copy(b.memory, b.bounce, b.length, false) };
         }
+        // SAFETY: `b.bounce` lies in a bounce frame exclusively allocated by `build_offset` and no longer used by DMA.
+        unsafe { memory::free_frames(memory::Pa::new(b.bounce & !(PAGE - 1)), 1) };
     }
 }
 
@@ -779,58 +805,74 @@ unsafe fn build_offset(
     buffer_bytes: usize,
     allocated: bool,
 ) -> Result<*mut SCATTER_GATHER_LIST, NTSTATUS> {
-    // SAFETY: per the contract.
-    unsafe {
-        let limits = own(adapter).limits;
-        let pages = pages_of_offset(mdl, offset, length).ok_or(STATUS_BUFFER_TOO_SMALL)?;
-        if buffer_bytes < list_bytes(pages) {
-            return Err(STATUS_BUFFER_TOO_SMALL);
-        }
-        let list = buffer.cast::<SCATTER_GATHER_LIST>();
-        let elements = (&raw mut (*list).Elements).cast::<SCATTER_GATHER_ELEMENT>();
-        let record = elements.add(pages as usize).cast::<Record>();
-        let bounces = record.add(1).cast::<Bounce>();
-        let (mut count, mut bounced) = (0u32, 0u32);
-        let mut emit = |run: dma::Run| {
-            elements.add(count as usize).write(SCATTER_GATHER_ELEMENT {
+    // SAFETY: `adapter` is a live `DMA_ADAPTER` per `build_offset`'s contract.
+    let limits = unsafe { own(adapter) }.limits;
+    // SAFETY: `mdl` is a live MDL chain per `build_offset`'s contract.
+    let pages = unsafe { pages_of_offset(mdl, offset, length) }.ok_or(STATUS_BUFFER_TOO_SMALL)?;
+    if buffer_bytes < list_bytes(pages) {
+        return Err(STATUS_BUFFER_TOO_SMALL);
+    }
+    let list = buffer.cast::<SCATTER_GATHER_LIST>();
+    let elements = list
+        .wrapping_byte_add(core::mem::offset_of!(SCATTER_GATHER_LIST, Elements))
+        .cast::<SCATTER_GATHER_ELEMENT>();
+    let record = elements.wrapping_add(pages as usize).cast::<Record>();
+    let bounces = record.wrapping_add(1).cast::<Bounce>();
+    let (mut count, mut bounced) = (0u32, 0u32);
+    let mut emit = |run: dma::Run| {
+        let elem_slot = elements.wrapping_add(count as usize);
+        // SAFETY: `count < pages` and `buffer_bytes >= list_bytes(pages)`, so `elem_slot` lies in `buffer`.
+        unsafe {
+            elem_slot.write(SCATTER_GATHER_ELEMENT {
                 Address: run.address as i64,
                 Length: run.length,
                 Reserved: 0,
             });
-            count += 1;
+        }
+        count += 1;
+    };
+    let mut runs = Runs::new();
+    let within = reach(&limits);
+    let mut visitor = |pa: u64, len: u32| {
+        if dma::reachable(pa, len, limits.highest()) {
+            // Clean before device reads, or clean+invalidate before device
+            // writes so dirty lines cannot evict over incoming DMA.
+            dma_cache_sync(pa, len, write_to_device);
+            runs.add(pa, len, false).map(&mut emit);
+            return true;
+        }
+        let Some(page) = memory::alloc_frames_within(1, &within) else {
+            return false;
         };
-        let mut runs = Runs::new();
-        let within = reach(&limits);
-        let whole = walk_offset(mdl, offset, length, |pa, len| {
-            if dma::reachable(pa, len, limits.highest()) {
-                // Clean before device reads, or clean+invalidate before device
-                // writes so dirty lines cannot evict over incoming DMA.
-                dma_cache_sync(pa, len, write_to_device);
-                runs.add(pa, len, false).map(&mut emit);
-                return true;
-            }
-            let Some(page) = memory::alloc_frames_within(1, &within) else {
-                return false;
-            };
-            let bounce = page.raw() + pa % PAGE;
-            if write_to_device {
-                copy(pa, bounce, len, true);
-            }
-            dma_cache_sync(bounce, len, write_to_device);
-            bounces.add(bounced as usize).write(Bounce {
+        let bounce = page.raw() + pa % PAGE;
+        if write_to_device {
+            // SAFETY: `pa` is a locked MDL page and `bounce` is a freshly allocated bounce frame, valid for `len` bytes.
+            unsafe { copy(pa, bounce, len, true) };
+        }
+        dma_cache_sync(bounce, len, write_to_device);
+        let bounce_slot = bounces.wrapping_add(bounced as usize);
+        // SAFETY: `bounced < pages` and `buffer_bytes >= list_bytes(pages)`, so `bounce_slot` lies in `buffer`.
+        unsafe {
+            bounce_slot.write(Bounce {
                 memory: pa,
                 bounce,
                 length: len,
             });
-            bounced += 1;
-            runs.add(bounce, len, true).map(&mut emit);
-            true
-        });
-        if !whole {
-            unbounce(record, bounced, false);
-            return Err(STATUS_INSUFFICIENT_RESOURCES);
         }
-        runs.finish().map(&mut emit);
+        bounced += 1;
+        runs.add(bounce, len, true).map(&mut emit);
+        true
+    };
+    // SAFETY: `mdl` is a live MDL chain per `build_offset`'s contract.
+    let whole = unsafe { walk_offset(mdl, offset, length, &mut visitor) };
+    if !whole {
+        // SAFETY: `bounced` bounce entries were written at `record + 1` above.
+        unsafe { unbounce(record, bounced, false) };
+        return Err(STATUS_INSUFFICIENT_RESOURCES);
+    }
+    runs.finish().map(&mut emit);
+    // SAFETY: `record` lies within `buffer` (`buffer_bytes >= list_bytes(pages)`).
+    unsafe {
         record.write(Record {
             magic: RECORD_MAGIC,
             bounces: bounced,
@@ -840,10 +882,16 @@ unsafe fn build_offset(
                 core::ptr::null_mut()
             },
         });
-        (*list).NumberOfElements = count;
-        (*list).Reserved = record as usize;
-        Ok(list)
     }
+    // SAFETY: `list` is the aligned start of `buffer`, and `Elements` is zero-sized so writing the header does not overwrite elements.
+    unsafe {
+        list.write(SCATTER_GATHER_LIST {
+            NumberOfElements: count,
+            Reserved: record as usize,
+            Elements: [],
+        });
+    }
+    Ok(list)
 }
 
 /// Call a driver's execution routine at `DISPATCH_LEVEL`, where the
@@ -869,8 +917,8 @@ unsafe fn current_irp(device: *mut DEVICE_OBJECT) -> usize {
     if device.is_null() {
         0
     } else {
-        // SAFETY: per the contract.
-        unsafe { (&raw const (*device).CurrentIrp).read() as usize }
+        // SAFETY: `device` is non-null and points to a live `DEVICE_OBJECT` per `current_irp`'s contract.
+        unsafe { (*device).CurrentIrp as usize }
     }
 }
 
@@ -888,24 +936,23 @@ unsafe extern "C" fn CalculateScatterGatherList(
     list_size: *mut u32,
     map_registers: *mut u32,
 ) -> NTSTATUS {
-    // SAFETY: as the driver's call; without an MDL the buffer is the
-    // `length` bytes at `current_va`.
-    unsafe {
-        let pages = if mdl.is_null() {
-            Some(dma::span(current_va as usize as u32 & 0xFFF, length))
-        } else {
-            pages_of(mdl, current_va, length)
-        };
-        let Some(pages) = pages else {
-            return STATUS_BUFFER_TOO_SMALL;
-        };
-        let Ok(bytes) = u32::try_from(list_bytes(pages)) else {
-            return STATUS_INSUFFICIENT_RESOURCES;
-        };
-        list_size.write(bytes);
-        if !map_registers.is_null() {
-            map_registers.write(pages);
-        }
+    let pages = if mdl.is_null() {
+        Some(dma::span(current_va as usize as u32 & 0xFFF, length))
+    } else {
+        // SAFETY: `mdl` is a non-null live MDL chain per `CalculateScatterGatherList`'s contract.
+        unsafe { pages_of(mdl, current_va, length) }
+    };
+    let Some(pages) = pages else {
+        return STATUS_BUFFER_TOO_SMALL;
+    };
+    let Ok(bytes) = u32::try_from(list_bytes(pages)) else {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    };
+    // SAFETY: `list_size` is a writable `u32` pointer per `CalculateScatterGatherList`'s contract.
+    unsafe { list_size.write(bytes) };
+    if !map_registers.is_null() {
+        // SAFETY: non-null `map_registers` is a writable `u32` pointer per `CalculateScatterGatherList`'s contract.
+        unsafe { map_registers.write(pages) };
     }
     STATUS_SUCCESS
 }
@@ -932,9 +979,9 @@ unsafe extern "C" fn BuildScatterGatherList(
     let Some(routine) = routine else {
         return STATUS_INVALID_PARAMETER;
     };
-    // SAFETY: as the driver's call.
-    unsafe {
-        let built = build(
+    // SAFETY: `adapter`, `mdl`, and `buffer` satisfy `build`'s contract per the driver call.
+    let built = unsafe {
+        build(
             adapter,
             mdl,
             current_va,
@@ -943,22 +990,22 @@ unsafe extern "C" fn BuildScatterGatherList(
             buffer.cast(),
             buffer_length as usize,
             false,
-        );
-        match built {
-            Ok(list) => {
+        )
+    };
+    match built {
+        Ok(list) => {
+            // SAFETY: `device` is null or a live `DEVICE_OBJECT` per the driver call.
+            let irp = unsafe { current_irp(device) };
+            // SAFETY: `routine` is the driver's `DRIVER_LIST_CONTROL` callback taking these 4 arguments.
+            unsafe {
                 execute(
                     routine as *const () as usize,
-                    [
-                        device as usize,
-                        current_irp(device),
-                        list as usize,
-                        context as usize,
-                    ],
+                    [device as usize, irp, list as usize, context as usize],
                 );
-                STATUS_SUCCESS
             }
-            Err(status) => status,
+            STATUS_SUCCESS
         }
+        Err(status) => status,
     }
 }
 
@@ -982,17 +1029,18 @@ unsafe extern "C" fn GetScatterGatherList(
     let Some(routine) = routine else {
         return STATUS_INVALID_PARAMETER;
     };
-    // SAFETY: as the driver's call.
-    unsafe {
-        let Some(pages) = pages_of(mdl, current_va, length) else {
-            return STATUS_BUFFER_TOO_SMALL;
-        };
-        let bytes = list_bytes(pages);
-        let buffer = pool::alloc(bytes, TAG_LIST);
-        if buffer.is_null() {
-            return STATUS_INSUFFICIENT_RESOURCES;
-        }
-        let built = build(
+    // SAFETY: `mdl` is a live MDL chain per `GetScatterGatherList`'s contract.
+    let Some(pages) = (unsafe { pages_of(mdl, current_va, length) }) else {
+        return STATUS_BUFFER_TOO_SMALL;
+    };
+    let bytes = list_bytes(pages);
+    let buffer = pool::alloc(bytes, TAG_LIST);
+    if buffer.is_null() {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    // SAFETY: `adapter` and `mdl` are live per the driver call, and `buffer` is a freshly allocated `bytes`-byte pool block.
+    let built = unsafe {
+        build(
             adapter,
             mdl,
             current_va,
@@ -1001,24 +1049,25 @@ unsafe extern "C" fn GetScatterGatherList(
             buffer,
             bytes,
             true,
-        );
-        match built {
-            Ok(list) => {
+        )
+    };
+    match built {
+        Ok(list) => {
+            // SAFETY: `device` is null or a live `DEVICE_OBJECT` per the driver call.
+            let irp = unsafe { current_irp(device) };
+            // SAFETY: `routine` is the driver's `DRIVER_LIST_CONTROL` callback taking these 4 arguments.
+            unsafe {
                 execute(
                     routine as *const () as usize,
-                    [
-                        device as usize,
-                        current_irp(device),
-                        list as usize,
-                        context as usize,
-                    ],
+                    [device as usize, irp, list as usize, context as usize],
                 );
-                STATUS_SUCCESS
             }
-            Err(status) => {
-                pool::free(buffer).ok();
-                status
-            }
+            STATUS_SUCCESS
+        }
+        Err(status) => {
+            // SAFETY: `buffer` was allocated by `pool::alloc` above and `build` failed so it is unreferenced.
+            unsafe { pool::free(buffer) }.ok();
+            status
         }
     }
 }
@@ -1028,10 +1077,10 @@ unsafe extern "C" fn GetScatterGatherList(
 /// # Safety
 /// `list` came from `build`.
 unsafe fn record_of(list: *mut SCATTER_GATHER_LIST) -> *mut Record {
-    // SAFETY: per the contract.
-    let record = unsafe { (&raw const (*list).Reserved).read() } as *mut Record;
-    // SAFETY: a record NK wrote, in NK's or the driver's buffer.
-    if record.is_null() || unsafe { (&raw const (*record).magic).read() } != RECORD_MAGIC {
+    // SAFETY: `list` is a `SCATTER_GATHER_LIST` built by `build`, whose `Reserved` holds NK's `Record` pointer.
+    let record = unsafe { (*list).Reserved } as *mut Record;
+    // SAFETY: non-null `record` points to NK's `Record` written by `build`.
+    if record.is_null() || unsafe { (*record).magic } != RECORD_MAGIC {
         crate::debug::bugcheck(format_args!(
             "{list:p} is not a scatter/gather list of NK's"
         ));
@@ -1051,23 +1100,32 @@ unsafe extern "C" fn PutScatterGatherList(
     list: *mut SCATTER_GATHER_LIST,
     write_to_device: u8,
 ) {
-    // SAFETY: as the driver's call.
-    unsafe {
-        let record = record_of(list);
-        if write_to_device == 0 {
-            // Invalidate caches for every run (both direct and bounced) before
-            // copying bounce pages back to caller memory.
-            let count = (*list).NumberOfElements as usize;
-            let elements = (&raw const (*list).Elements).cast::<SCATTER_GATHER_ELEMENT>();
-            for i in 0..count {
-                let elem = elements.add(i).read();
-                dma_cache_sync(elem.Address as u64, elem.Length, false);
-            }
+    // SAFETY: `list` came from `build` per `PutScatterGatherList`'s contract.
+    let record = unsafe { record_of(list) };
+    if write_to_device == 0 {
+        // Invalidate caches for every run (both direct and bounced) before
+        // copying bounce pages back to caller memory.
+        // SAFETY: `list` is a live `SCATTER_GATHER_LIST` built by `build`.
+        let count = unsafe { (*list).NumberOfElements } as usize;
+        let elements = list
+            .wrapping_byte_add(core::mem::offset_of!(SCATTER_GATHER_LIST, Elements))
+            .cast::<SCATTER_GATHER_ELEMENT>();
+        for i in 0..count {
+            let elem_slot = elements.wrapping_add(i);
+            // SAFETY: `i < count`, so `elem_slot` is an initialized element of `list`.
+            let elem = unsafe { elem_slot.read() };
+            dma_cache_sync(elem.Address as u64, elem.Length, false);
         }
-        let (bounces, allocated) = ((*record).bounces, (*record).allocated);
-        unbounce(record, bounces, write_to_device == 0);
-        (*record).magic = 0;
-        if !allocated.is_null() && pool::free(allocated).is_err() {
+    }
+    // SAFETY: `record` is a live NK `Record` validated by `record_of`.
+    let rec = unsafe { record.read() };
+    // SAFETY: `record` holds `rec.bounces` bounce entries written by `build`.
+    unsafe { unbounce(record, rec.bounces, write_to_device == 0) };
+    // SAFETY: `record` is exclusively owned by `PutScatterGatherList`; clearing `magic` prevents double free.
+    unsafe { (*record).magic = 0 };
+    if !rec.allocated.is_null() {
+        // SAFETY: `rec.allocated` was allocated by `pool::alloc` in `GetScatterGatherList`/`GetScatterGatherListEx`.
+        if unsafe { pool::free(rec.allocated) }.is_err() {
             crate::debug::bugcheck(format_args!(
                 "PutScatterGatherList: {list:p} was freed already"
             ));
@@ -1094,81 +1152,102 @@ unsafe extern "C" fn BuildMdlFromScatterGatherList(
     if list.is_null() || target.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    // SAFETY: as the driver's call.
-    unsafe {
-        if (*record_of(list)).bounces == 0 {
-            target.write(original);
-            return STATUS_SUCCESS;
-        }
-        let count = (*list).NumberOfElements as usize;
-        let elements = (&raw const (*list).Elements).cast::<SCATTER_GATHER_ELEMENT>();
-        let mut total_bytes: u32 = 0;
-        let mut total_pages: usize = 0;
-        for i in 0..count {
-            let elem = elements.add(i).read();
-            let Some(next_total) = total_bytes.checked_add(elem.Length) else {
-                return STATUS_INSUFFICIENT_RESOURCES;
-            };
-            total_bytes = next_total;
-            if elem.Length != 0 {
-                let off = (elem.Address as u64 & (PAGE - 1)) as u32;
-                total_pages += dma::span(off, elem.Length) as usize;
-            }
-        }
-        let Some(mdl_bytes) = total_pages
-            .checked_mul(size_of::<u64>())
-            .and_then(|pfns| size_of::<MDL>().checked_add(pfns))
-        else {
-            return STATUS_INSUFFICIENT_RESOURCES;
-        };
-        let Ok(mdl_size) = i16::try_from(mdl_bytes) else {
-            return STATUS_INSUFFICIENT_RESOURCES;
-        };
-        let raw = pool::alloc_zeroed(mdl_bytes, TAG_LIST);
-        if raw.is_null() {
-            return STATUS_INSUFFICIENT_RESOURCES;
-        }
-        let new_mdl = raw.cast::<MDL>();
-        let (first_off, start_va) = if count > 0 {
-            let first_pa = elements.read().Address as u64;
-            (
-                (first_pa & (PAGE - 1)) as u32,
-                memory::phys_to_virt(memory::Pa::new(first_pa & !(PAGE - 1))).cast::<c_void>(),
-            )
-        } else {
-            (0, core::ptr::null_mut())
-        };
-        (*new_mdl).Size = mdl_size;
-        // Leave `MappedSystemVa` unset and mark `MDL_PARTIAL` (not
-        // `MDL_SOURCE_IS_NONPAGED_POOL` or `MDL_MAPPED_TO_SYSTEM_VA`, since
-        // non-adjacent bounce frames are not contiguous in the direct map, and
-        // not `MDL_PAGES_LOCKED`, since bounce frames are owned by `list` and
-        // drivers free `target` via `IoFreeMdl` without `MmUnlockPages`).
-        // Callers map all PFNs contiguously via `MmMapLockedPagesSpecifyCache`
-        // (including `MmGetSystemAddressForMdlSafe`), and `IoFreeMdl` unmaps
-        // any `MDL_PARTIAL_HAS_BEEN_MAPPED` system VA on free.
-        (*new_mdl).MdlFlags = MDL_PARTIAL;
-        (*new_mdl).StartVa = start_va;
-        (*new_mdl).MappedSystemVa = core::ptr::null_mut();
-        (*new_mdl).ByteOffset = first_off;
-        (*new_mdl).ByteCount = total_bytes;
-        let pfns = new_mdl.add(1).cast::<u64>();
-        let mut pfn_idx = 0usize;
-        for i in 0..count {
-            let elem = elements.add(i).read();
-            if elem.Length == 0 {
-                continue;
-            }
-            let base_pfn = (elem.Address as u64) / PAGE;
-            let off = (elem.Address as u64 & (PAGE - 1)) as u32;
-            let n = dma::span(off, elem.Length) as usize;
-            for j in 0..n {
-                pfns.add(pfn_idx).write(base_pfn + j as u64);
-                pfn_idx += 1;
-            }
-        }
-        target.write(new_mdl);
+    // SAFETY: `list` came from `build` per `BuildMdlFromScatterGatherList`'s contract.
+    let record = unsafe { record_of(list) };
+    // SAFETY: `record` is a live NK `Record` validated by `record_of`.
+    if unsafe { (*record).bounces } == 0 {
+        // SAFETY: `target` is a non-null writable `*mut MDL` slot per the driver call.
+        unsafe { target.write(original) };
+        return STATUS_SUCCESS;
     }
+    // SAFETY: `list` is a live `SCATTER_GATHER_LIST` built by `build`.
+    let count = unsafe { (*list).NumberOfElements } as usize;
+    let elements = list
+        .wrapping_byte_add(core::mem::offset_of!(SCATTER_GATHER_LIST, Elements))
+        .cast::<SCATTER_GATHER_ELEMENT>();
+    let mut total_bytes: u32 = 0;
+    let mut total_pages: usize = 0;
+    for i in 0..count {
+        let elem_slot = elements.wrapping_add(i);
+        // SAFETY: `i < count`, so `elem_slot` is an initialized element of `list`.
+        let elem = unsafe { elem_slot.read() };
+        let Some(next_total) = total_bytes.checked_add(elem.Length) else {
+            return STATUS_INSUFFICIENT_RESOURCES;
+        };
+        total_bytes = next_total;
+        if elem.Length != 0 {
+            let off = (elem.Address as u64 & (PAGE - 1)) as u32;
+            total_pages += dma::span(off, elem.Length) as usize;
+        }
+    }
+    let Some(mdl_bytes) = total_pages
+        .checked_mul(size_of::<u64>())
+        .and_then(|pfns| size_of::<MDL>().checked_add(pfns))
+    else {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    };
+    let Ok(mdl_size) = i16::try_from(mdl_bytes) else {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    };
+    let raw = pool::alloc_zeroed(mdl_bytes, TAG_LIST);
+    if raw.is_null() {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    let new_mdl = raw.cast::<MDL>();
+    let (first_off, start_va) = if count > 0 {
+        // SAFETY: `count > 0`, so element 0 of `list` is initialized.
+        let first_pa = unsafe { elements.read() }.Address as u64;
+        (
+            (first_pa & (PAGE - 1)) as u32,
+            memory::phys_to_virt(memory::Pa::new(first_pa & !(PAGE - 1))).cast::<c_void>(),
+        )
+    } else {
+        (0, core::ptr::null_mut())
+    };
+    // Leave `MappedSystemVa` unset and mark `MDL_PARTIAL` (not
+    // `MDL_SOURCE_IS_NONPAGED_POOL` or `MDL_MAPPED_TO_SYSTEM_VA`, since
+    // non-adjacent bounce frames are not contiguous in the direct map, and
+    // not `MDL_PAGES_LOCKED`, since bounce frames are owned by `list` and
+    // drivers free `target` via `IoFreeMdl` without `MmUnlockPages`).
+    // Callers map all PFNs contiguously via `MmMapLockedPagesSpecifyCache`
+    // (including `MmGetSystemAddressForMdlSafe`), and `IoFreeMdl` unmaps
+    // any `MDL_PARTIAL_HAS_BEEN_MAPPED` system VA on free.
+    // SAFETY: `new_mdl` is a freshly allocated `mdl_bytes`-byte pool block sized for `MDL` plus PFNs.
+    unsafe {
+        new_mdl.write(MDL {
+            Next: core::ptr::null_mut(),
+            Size: mdl_size,
+            MdlFlags: MDL_PARTIAL,
+            AllocationProcessorNumber: 0,
+            Reserved: 0,
+            Process: core::ptr::null_mut(),
+            MappedSystemVa: core::ptr::null_mut(),
+            StartVa: start_va,
+            ByteCount: total_bytes,
+            ByteOffset: first_off,
+        });
+    }
+    let pfns = new_mdl.wrapping_add(1).cast::<u64>();
+    let mut pfn_idx = 0usize;
+    for i in 0..count {
+        let elem_slot = elements.wrapping_add(i);
+        // SAFETY: `i < count`, so `elem_slot` is an initialized element of `list`.
+        let elem = unsafe { elem_slot.read() };
+        if elem.Length == 0 {
+            continue;
+        }
+        let base_pfn = (elem.Address as u64) / PAGE;
+        let off = (elem.Address as u64 & (PAGE - 1)) as u32;
+        let n = dma::span(off, elem.Length) as usize;
+        for j in 0..n {
+            let pfn_slot = pfns.wrapping_add(pfn_idx);
+            // SAFETY: `pfn_idx < total_pages`, so `pfn_slot` lies within the `new_mdl` PFN array.
+            unsafe { pfn_slot.write(base_pfn + j as u64) };
+            pfn_idx += 1;
+        }
+    }
+    // SAFETY: `target` is a non-null writable `*mut MDL` slot per the driver call.
+    unsafe { target.write(new_mdl) };
     STATUS_SUCCESS
 }
 
@@ -1281,21 +1360,19 @@ impl MapRegisters {
 /// `base` is a live map-register pointer from [`MapRegisters`].
 unsafe fn register(base: *mut c_void, page: usize) -> u64 {
     let block = base.cast::<Registers>();
-    // SAFETY: per the contract, `base` is an opaque NK-private `Registers` block.
-    unsafe {
-        if block.is_null() {
-            crate::debug::bugcheck(format_args!(
-                "a transfer needs map register {page}, which {base:p} does not have"
-            ));
-        }
-        let regs = &*block;
-        if regs.magic != REGISTERS_MAGIC || !regs.bounce || page >= regs.slots.len() {
-            crate::debug::bugcheck(format_args!(
-                "a transfer needs map register {page}, which {base:p} does not have"
-            ));
-        }
-        regs.slots[page].bounce.pa().raw()
+    if block.is_null() {
+        crate::debug::bugcheck(format_args!(
+            "a transfer needs map register {page}, which {base:p} does not have"
+        ));
     }
+    // SAFETY: `base` is a live opaque NK-private `Registers` block per `register`'s contract.
+    let regs = unsafe { &*block };
+    if regs.magic != REGISTERS_MAGIC || !regs.bounce || page >= regs.slots.len() {
+        crate::debug::bugcheck(format_args!(
+            "a transfer needs map register {page}, which {base:p} does not have"
+        ));
+    }
+    regs.slots[page].bounce.pa().raw()
 }
 
 /// Assign (or reuse) a bounce frame in `base` for original page `pa_page`
@@ -1305,38 +1382,35 @@ unsafe fn register(base: *mut c_void, page: usize) -> u64 {
 /// `base` is a live map-register pointer from [`MapRegisters`].
 unsafe fn register_for_pa(base: *mut c_void, pa_page: u64) -> u64 {
     let block = base.cast::<Registers>();
-    // SAFETY: per the contract, `base` is an opaque NK-private `Registers` block
-    // exclusively owned by the current transfer.
-    unsafe {
-        if block.is_null() {
-            crate::debug::bugcheck(format_args!(
-                "MapTransfer: {base:p} has no bounce map registers"
-            ));
-        }
-        let regs = &mut *block;
-        if regs.magic != REGISTERS_MAGIC || !regs.bounce {
-            crate::debug::bugcheck(format_args!(
-                "MapTransfer: {base:p} has no bounce map registers"
-            ));
-        }
-        let mut free_idx: Option<usize> = None;
-        for (i, slot) in regs.slots.iter().enumerate() {
-            if slot.mapped_pa == pa_page {
-                return slot.bounce.pa().raw();
-            }
-            if slot.mapped_pa == 0 && free_idx.is_none() {
-                free_idx = Some(i);
-            }
-        }
-        let Some(i) = free_idx else {
-            let count = regs.slots.len();
-            crate::debug::bugcheck(format_args!(
-                "MapTransfer: exhausted {count} map registers in {base:p}"
-            ));
-        };
-        regs.slots[i].mapped_pa = pa_page;
-        regs.slots[i].bounce.pa().raw()
+    if block.is_null() {
+        crate::debug::bugcheck(format_args!(
+            "MapTransfer: {base:p} has no bounce map registers"
+        ));
     }
+    // SAFETY: `base` is a live opaque NK-private `Registers` block exclusively owned by the current transfer.
+    let regs = unsafe { &mut *block };
+    if regs.magic != REGISTERS_MAGIC || !regs.bounce {
+        crate::debug::bugcheck(format_args!(
+            "MapTransfer: {base:p} has no bounce map registers"
+        ));
+    }
+    let mut free_idx: Option<usize> = None;
+    for (i, slot) in regs.slots.iter().enumerate() {
+        if slot.mapped_pa == pa_page {
+            return slot.bounce.pa().raw();
+        }
+        if slot.mapped_pa == 0 && free_idx.is_none() {
+            free_idx = Some(i);
+        }
+    }
+    let Some(i) = free_idx else {
+        let count = regs.slots.len();
+        crate::debug::bugcheck(format_args!(
+            "MapTransfer: exhausted {count} map registers in {base:p}"
+        ));
+    };
+    regs.slots[i].mapped_pa = pa_page;
+    regs.slots[i].bounce.pa().raw()
 }
 
 /// Look up and release the bounce frame assigned to `pa_page` in `base`
@@ -1346,25 +1420,22 @@ unsafe fn register_for_pa(base: *mut c_void, pa_page: u64) -> u64 {
 /// `base` is a live map-register pointer from [`MapRegisters`].
 unsafe fn take_register_for_pa(base: *mut c_void, pa_page: u64) -> Option<u64> {
     let block = base.cast::<Registers>();
-    // SAFETY: per the contract, `base` is an opaque NK-private `Registers` block
-    // exclusively owned by the current transfer.
-    unsafe {
-        if block.is_null() {
-            return None;
-        }
-        let regs = &mut *block;
-        if regs.magic != REGISTERS_MAGIC || !regs.bounce {
-            return None;
-        }
-        for slot in regs.slots.iter_mut() {
-            if slot.mapped_pa == pa_page {
-                let bounce = slot.bounce.pa().raw();
-                slot.mapped_pa = 0;
-                return Some(bounce);
-            }
-        }
-        None
+    if block.is_null() {
+        return None;
     }
+    // SAFETY: `base` is a live opaque NK-private `Registers` block exclusively owned by the current transfer.
+    let regs = unsafe { &mut *block };
+    if regs.magic != REGISTERS_MAGIC || !regs.bounce {
+        return None;
+    }
+    for slot in regs.slots.iter_mut() {
+        if slot.mapped_pa == pa_page {
+            let bounce = slot.bounce.pa().raw();
+            slot.mapped_pa = 0;
+            return Some(bounce);
+        }
+    }
+    None
 }
 
 /// Release channel ownership for `lease`, popping the next queued waiter if any.
@@ -1391,76 +1462,76 @@ unsafe fn run_channel_waiter(
     mut lease: ChannelLease,
     mut preallocated: Option<MapRegisters>,
 ) {
-    // SAFETY: per the contract.
-    unsafe {
-        let own = own(adapter);
-        loop {
-            let global_epoch = REGISTER_RELEASE_EPOCH.load(Ordering::Acquire);
-            let regs = match preallocated.take() {
-                Some(r) => Some(r),
-                None => MapRegisters::alloc(&own.limits, current.map_registers),
-            };
-            let Some(regs) = regs else {
-                // Queued waiter hit transient map-register exhaustion: if any
-                // release raced with `MapRegisters::alloc`, retry immediately; else
-                // park at the head of an idle channel so the next
-                // `FreeAdapterChannel` / `FreeMapRegisters` wakes it.
-                let mut st = own.channel.lock();
-                let external_released =
-                    REGISTER_RELEASE_EPOCH.load(Ordering::Acquire) != global_epoch;
-                match st.queue.on_alloc_failed(lease, current, external_released) {
-                    AllocFailDisposition::Retry(refreshed, waiter) => {
-                        lease = refreshed;
-                        current = waiter;
-                        continue;
-                    }
-                    AllocFailDisposition::Parked => {
-                        let stale = (!st.queue.is_busy()).then(|| st.kept.take()).flatten();
-                        drop(st);
-                        drop(stale);
-                        return;
-                    }
+    // SAFETY: `adapter` is a live `DMA_ADAPTER` per `run_channel_waiter`'s contract.
+    let own = unsafe { own(adapter) };
+    loop {
+        let global_epoch = REGISTER_RELEASE_EPOCH.load(Ordering::Acquire);
+        let regs = match preallocated.take() {
+            Some(r) => Some(r),
+            None => MapRegisters::alloc(&own.limits, current.map_registers),
+        };
+        let Some(regs) = regs else {
+            // Queued waiter hit transient map-register exhaustion: if any
+            // release raced with `MapRegisters::alloc`, retry immediately; else
+            // park at the head of an idle channel so the next
+            // `FreeAdapterChannel` / `FreeMapRegisters` wakes it.
+            let mut st = own.channel.lock();
+            let external_released = REGISTER_RELEASE_EPOCH.load(Ordering::Acquire) != global_epoch;
+            match st.queue.on_alloc_failed(lease, current, external_released) {
+                AllocFailDisposition::Retry(refreshed, waiter) => {
+                    lease = refreshed;
+                    current = waiter;
+                    continue;
                 }
-            };
-            let base = regs.as_raw();
-            let action = execute(
+                AllocFailDisposition::Parked => {
+                    let stale = (!st.queue.is_busy()).then(|| st.kept.take()).flatten();
+                    drop(st);
+                    drop(stale);
+                    return;
+                }
+            }
+        };
+        let base = regs.as_raw();
+        // SAFETY: `current.routine` is a valid driver `DRIVER_CONTROL` callback taking these 4 arguments.
+        let action = unsafe {
+            execute(
                 current.routine as *const () as usize,
                 [current.device, current.irp, base as usize, current.context],
-            ) as u32;
-            let release_channel = match action {
-                KEEP_OBJECT => {
-                    let mut st = own.channel.lock();
-                    if st.queue.is_busy() && st.queue.lease_id() == lease.id && st.kept.is_none() {
-                        st.kept = Some(regs);
-                        false
-                    } else {
-                        // Callback already released the channel via
-                        // `FreeAdapterChannel` (and another waiter may now
-                        // hold a newer lease).
-                        drop(st);
-                        drop(regs);
-                        false
-                    }
-                }
-                DEALLOCATE_OBJECT_KEEP_REGISTERS => {
-                    let _ = regs.into_raw();
-                    true
-                }
-                _ => {
+            )
+        } as u32;
+        let release_channel = match action {
+            KEEP_OBJECT => {
+                let mut st = own.channel.lock();
+                if st.queue.is_busy() && st.queue.lease_id() == lease.id && st.kept.is_none() {
+                    st.kept = Some(regs);
+                    false
+                } else {
+                    // Callback already released the channel via
+                    // `FreeAdapterChannel` (and another waiter may now
+                    // hold a newer lease).
+                    drop(st);
                     drop(regs);
-                    true
+                    false
                 }
-            };
-            if !release_channel {
-                return;
             }
-            match release_channel_lease(own, lease) {
-                Some((w, next_lease)) => {
-                    current = w;
-                    lease = next_lease;
-                }
-                None => return,
+            DEALLOCATE_OBJECT_KEEP_REGISTERS => {
+                let _ = regs.into_raw();
+                true
             }
+            _ => {
+                drop(regs);
+                true
+            }
+        };
+        if !release_channel {
+            return;
+        }
+        match release_channel_lease(own, lease) {
+            Some((w, next_lease)) => {
+                current = w;
+                lease = next_lease;
+            }
+            None => return,
         }
     }
 }
@@ -1482,47 +1553,50 @@ unsafe extern "C" fn AllocateAdapterChannel(
     let Some(routine) = routine else {
         return STATUS_INVALID_PARAMETER;
     };
-    // SAFETY: as the driver's call.
-    unsafe {
-        let own = own(adapter);
-        if number_of_map_registers > own.limits.map_registers {
-            return STATUS_INSUFFICIENT_RESOURCES;
-        }
-        let waiter = ChannelWaiter {
-            device: device.addr(),
-            irp: current_irp(device),
-            map_registers: number_of_map_registers,
-            routine,
-            context: context.addr(),
-        };
-        let lease = {
-            let mut st = own.channel.lock();
-            if !st.queue.is_busy() && st.queue.is_empty() {
-                st.queue.claim_lease()
-            } else {
-                if st.queue.try_push_waiter(waiter).is_err() {
-                    return STATUS_INSUFFICIENT_RESOURCES;
-                }
-                if !st.queue.is_busy() {
-                    // Drain any previously deferred waiter head now.
-                    let head = st.queue.waiters_mut().pop_front();
-                    if let Some(w) = head {
-                        let next_lease = st.queue.claim_lease();
-                        drop(st);
-                        run_channel_waiter(adapter, w, next_lease, None);
-                    }
-                }
-                return STATUS_SUCCESS;
-            }
-        };
-        let Some(regs) = MapRegisters::alloc(&own.limits, number_of_map_registers) else {
-            if let Some((w, next_lease)) = release_channel_lease(own, lease) {
-                run_channel_waiter(adapter, w, next_lease, None);
-            }
-            return STATUS_INSUFFICIENT_RESOURCES;
-        };
-        run_channel_waiter(adapter, waiter, lease, Some(regs));
+    // SAFETY: `adapter` is a live `DMA_ADAPTER` per the driver call.
+    let own = unsafe { own(adapter) };
+    if number_of_map_registers > own.limits.map_registers {
+        return STATUS_INSUFFICIENT_RESOURCES;
     }
+    // SAFETY: `device` is null or a live `DEVICE_OBJECT` per the driver call.
+    let irp = unsafe { current_irp(device) };
+    let waiter = ChannelWaiter {
+        device: device.addr(),
+        irp,
+        map_registers: number_of_map_registers,
+        routine,
+        context: context.addr(),
+    };
+    let lease = {
+        let mut st = own.channel.lock();
+        if !st.queue.is_busy() && st.queue.is_empty() {
+            st.queue.claim_lease()
+        } else {
+            if st.queue.try_push_waiter(waiter).is_err() {
+                return STATUS_INSUFFICIENT_RESOURCES;
+            }
+            if !st.queue.is_busy() {
+                // Drain any previously deferred waiter head now.
+                let head = st.queue.waiters_mut().pop_front();
+                if let Some(w) = head {
+                    let next_lease = st.queue.claim_lease();
+                    drop(st);
+                    // SAFETY: `adapter` is live and `next_lease` owns the busy channel.
+                    unsafe { run_channel_waiter(adapter, w, next_lease, None) };
+                }
+            }
+            return STATUS_SUCCESS;
+        }
+    };
+    let Some(regs) = MapRegisters::alloc(&own.limits, number_of_map_registers) else {
+        if let Some((w, next_lease)) = release_channel_lease(own, lease) {
+            // SAFETY: `adapter` is live and `next_lease` owns the busy channel.
+            unsafe { run_channel_waiter(adapter, w, next_lease, None) };
+        }
+        return STATUS_INSUFFICIENT_RESOURCES;
+    };
+    // SAFETY: `adapter` is live and `lease` owns the busy channel.
+    unsafe { run_channel_waiter(adapter, waiter, lease, Some(regs)) };
     STATUS_SUCCESS
 }
 
@@ -1533,25 +1607,26 @@ unsafe extern "C" fn AllocateAdapterChannel(
 /// Called by a driver through its adapter's table, with this
 /// operation's arguments.
 unsafe extern "C" fn FreeAdapterChannel(adapter: *mut DMA_ADAPTER) {
-    // SAFETY: as the driver's call.
-    unsafe {
-        let (kept, next) = {
-            let mut st = own(adapter).channel.lock();
-            let kept = st.kept.take();
-            let next = st.queue.free_channel();
-            (kept, next)
-        };
-        let had_kept = kept.is_some();
-        drop(kept);
-        if let Some((waiter, lease)) = next {
-            run_channel_waiter(adapter, waiter, lease, None);
-        } else if had_kept {
-            // If a waiter arrived and parked while dropping `kept` was
-            // releasing bounce frames, wake it now.
-            let retry = own(adapter).channel.lock().queue.on_resources_released();
-            if let Some((waiter, lease)) = retry {
-                run_channel_waiter(adapter, waiter, lease, None);
-            }
+    // SAFETY: `adapter` is a live `DMA_ADAPTER` per the driver call.
+    let adapter_own = unsafe { own(adapter) };
+    let (kept, next) = {
+        let mut st = adapter_own.channel.lock();
+        let kept = st.kept.take();
+        let next = st.queue.free_channel();
+        (kept, next)
+    };
+    let had_kept = kept.is_some();
+    drop(kept);
+    if let Some((waiter, lease)) = next {
+        // SAFETY: `adapter` is live and `lease` owns the busy channel.
+        unsafe { run_channel_waiter(adapter, waiter, lease, None) };
+    } else if had_kept {
+        // If a waiter arrived and parked while dropping `kept` was
+        // releasing bounce frames, wake it now.
+        let retry = adapter_own.channel.lock().queue.on_resources_released();
+        if let Some((waiter, lease)) = retry {
+            // SAFETY: `adapter` is live and `lease` owns the busy channel.
+            unsafe { run_channel_waiter(adapter, waiter, lease, None) };
         }
     }
 }
@@ -1567,14 +1642,18 @@ unsafe extern "C" fn FreeMapRegisters(
     base: *mut c_void,
     _number_of_map_registers: u32,
 ) {
-    // SAFETY: as the driver's call.
-    unsafe {
-        drop(MapRegisters::from_raw(base));
-        if !adapter.is_null() {
-            let next = own(adapter).channel.lock().queue.on_resources_released();
-            if let Some((waiter, lease)) = next {
-                run_channel_waiter(adapter, waiter, lease, None);
-            }
+    // SAFETY: `base` is an unfreed `MapRegisterBase` handed out by `MapRegisters::into_raw`.
+    drop(unsafe { MapRegisters::from_raw(base) });
+    if !adapter.is_null() {
+        // SAFETY: non-null `adapter` is a live `DMA_ADAPTER` per the driver call.
+        let next = unsafe { own(adapter) }
+            .channel
+            .lock()
+            .queue
+            .on_resources_released();
+        if let Some((waiter, lease)) = next {
+            // SAFETY: `adapter` is live and `lease` owns the busy channel.
+            unsafe { run_channel_waiter(adapter, waiter, lease, None) };
         }
     }
 }
@@ -1596,40 +1675,46 @@ unsafe extern "C" fn MapTransfer(
     length: *mut u32,
     write_to_device: u8,
 ) -> i64 {
-    // SAFETY: as the driver's call.
-    unsafe {
-        let highest = own(adapter).limits.highest();
-        // The first piece, and how far memory the device reaches runs
-        // on from it: the walk stops at the first piece that does not
-        // continue the run.
-        let mut first = None;
-        let (mut run, mut next) = (0u32, 0u64);
-        walk(mdl, current_va, length.read(), |pa, len| {
-            let reachable = dma::reachable(pa, len, highest);
-            if first.is_none() {
-                first = Some((pa, len, reachable));
-            } else if !reachable || pa != next {
-                return false;
-            }
-            (run, next) = (run + len, pa + u64::from(len));
-            reachable
-        });
-        let Some((pa, len, reachable)) = first else {
-            return 0;
-        };
-        if reachable {
-            dma_cache_sync(pa, run, write_to_device != 0);
-            length.write(run);
-            return pa as i64;
+    // SAFETY: `adapter` is a live `DMA_ADAPTER` per the driver call.
+    let highest = unsafe { own(adapter) }.limits.highest();
+    // SAFETY: `length` is readable/writable per `MapTransfer`'s contract.
+    let req_len = unsafe { length.read() };
+    // The first piece, and how far memory the device reaches runs
+    // on from it: the walk stops at the first piece that does not
+    // continue the run.
+    let mut first = None;
+    let (mut run, mut next) = (0u32, 0u64);
+    let mut scan_run = |pa: u64, len: u32| {
+        let reachable = dma::reachable(pa, len, highest);
+        if first.is_none() {
+            first = Some((pa, len, reachable));
+        } else if !reachable || pa != next {
+            return false;
         }
-        let bounce = register_for_pa(base, pa & !(PAGE - 1)) + pa % PAGE;
-        if write_to_device != 0 {
-            copy(pa, bounce, len, true);
-        }
-        dma_cache_sync(bounce, len, write_to_device != 0);
-        length.write(len);
-        bounce as i64
+        (run, next) = (run + len, pa + u64::from(len));
+        reachable
+    };
+    // SAFETY: `mdl` is a live MDL chain per `MapTransfer`'s contract.
+    unsafe { walk(mdl, current_va, req_len, &mut scan_run) };
+    let Some((pa, len, reachable)) = first else {
+        return 0;
+    };
+    if reachable {
+        dma_cache_sync(pa, run, write_to_device != 0);
+        // SAFETY: `length` is writable per `MapTransfer`'s contract.
+        unsafe { length.write(run) };
+        return pa as i64;
     }
+    // SAFETY: `base` is a live `MapRegisterBase` per `MapTransfer`'s contract.
+    let bounce = unsafe { register_for_pa(base, pa & !(PAGE - 1)) } + pa % PAGE;
+    if write_to_device != 0 {
+        // SAFETY: `pa` is a locked MDL page and `bounce` is a bounce frame, valid for `len` bytes.
+        unsafe { copy(pa, bounce, len, true) };
+    }
+    dma_cache_sync(bounce, len, write_to_device != 0);
+    // SAFETY: `length` is writable per `MapTransfer`'s contract.
+    unsafe { length.write(len) };
+    bounce as i64
 }
 
 /// `FlushAdapterBuffers`: a transfer, or part of one, is over: what the
@@ -1646,24 +1731,26 @@ unsafe extern "C" fn FlushAdapterBuffers(
     length: u32,
     write_to_device: u8,
 ) -> u8 {
-    // SAFETY: as the driver's call.
-    unsafe {
-        let highest = own(adapter).limits.highest();
-        walk(mdl, current_va, length, |pa, len| {
-            if !dma::reachable(pa, len, highest) {
-                if let Some(bounce_page) = take_register_for_pa(base, pa & !(PAGE - 1))
-                    && write_to_device == 0
-                {
-                    let bounce = bounce_page + pa % PAGE;
-                    dma_cache_sync(bounce, len, false);
-                    copy(pa, bounce, len, false);
-                }
-            } else if write_to_device == 0 {
-                dma_cache_sync(pa, len, false);
+    // SAFETY: `adapter` is a live `DMA_ADAPTER` per the driver call.
+    let highest = unsafe { own(adapter) }.limits.highest();
+    let mut visitor = |pa: u64, len: u32| {
+        if !dma::reachable(pa, len, highest) {
+            // SAFETY: `base` is a live `MapRegisterBase` per `FlushAdapterBuffers`'s contract.
+            if let Some(bounce_page) = unsafe { take_register_for_pa(base, pa & !(PAGE - 1)) }
+                && write_to_device == 0
+            {
+                let bounce = bounce_page + pa % PAGE;
+                dma_cache_sync(bounce, len, false);
+                // SAFETY: `pa` is a locked MDL page and `bounce` is its bounce frame, valid for `len` bytes.
+                unsafe { copy(pa, bounce, len, false) };
             }
-            true
-        });
-    }
+        } else if write_to_device == 0 {
+            dma_cache_sync(pa, len, false);
+        }
+        true
+    };
+    // SAFETY: `mdl` is a live MDL chain per `FlushAdapterBuffers`'s contract.
+    unsafe { walk(mdl, current_va, length, &mut visitor) };
     1
 }
 
@@ -1685,32 +1772,51 @@ unsafe extern "C" fn GetDmaTransferInfo(
     if transfer_info.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    // SAFETY: per caller contract.
-    unsafe {
-        let version = (&raw const (*transfer_info).Version).read();
-        if !matches!(
-            version,
-            DMA_TRANSFER_INFO_VERSION1 | DMA_TRANSFER_INFO_VERSION2
-        ) {
-            return STATUS_NOT_SUPPORTED;
-        }
-        let pages = if mdl.is_null() {
-            Some(dma::span((offset & (PAGE - 1)) as u32, length))
-        } else {
-            pages_of_offset(mdl, offset, length)
-        };
-        let Some(pages) = pages else {
-            return STATUS_BUFFER_TOO_SMALL;
-        };
-        let Ok(bytes) = u32::try_from(list_bytes(pages)) else {
-            return STATUS_INSUFFICIENT_RESOURCES;
-        };
-        (&raw mut (*transfer_info).MapRegisterCount).write(pages);
-        (&raw mut (*transfer_info).ScatterGatherElementCount).write(pages);
-        (&raw mut (*transfer_info).ScatterGatherListSize).write(bytes);
-        if version == DMA_TRANSFER_INFO_VERSION2 {
-            (&raw mut (*transfer_info).LogicalPageCount).write(pages);
-        }
+    let version_slot = transfer_info
+        .wrapping_byte_add(core::mem::offset_of!(DMA_TRANSFER_INFO, Version))
+        .cast::<u32>();
+    // SAFETY: `transfer_info` is non-null and its `Version` field is readable per the WDM contract.
+    let version = unsafe { version_slot.read() };
+    if !matches!(
+        version,
+        DMA_TRANSFER_INFO_VERSION1 | DMA_TRANSFER_INFO_VERSION2
+    ) {
+        return STATUS_NOT_SUPPORTED;
+    }
+    let pages = if mdl.is_null() {
+        Some(dma::span((offset & (PAGE - 1)) as u32, length))
+    } else {
+        // SAFETY: non-null `mdl` is a live MDL chain per `GetDmaTransferInfo`'s contract.
+        unsafe { pages_of_offset(mdl, offset, length) }
+    };
+    let Some(pages) = pages else {
+        return STATUS_BUFFER_TOO_SMALL;
+    };
+    let Ok(bytes) = u32::try_from(list_bytes(pages)) else {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    };
+    let write_u32 = |field_offset: usize, value: u32| {
+        let slot = transfer_info.wrapping_byte_add(field_offset).cast::<u32>();
+        // SAFETY: `field_offset` is a `u32` field within `transfer_info`'s validated version layout.
+        unsafe { slot.write(value) };
+    };
+    write_u32(
+        core::mem::offset_of!(DMA_TRANSFER_INFO, MapRegisterCount),
+        pages,
+    );
+    write_u32(
+        core::mem::offset_of!(DMA_TRANSFER_INFO, ScatterGatherElementCount),
+        pages,
+    );
+    write_u32(
+        core::mem::offset_of!(DMA_TRANSFER_INFO, ScatterGatherListSize),
+        bytes,
+    );
+    if version == DMA_TRANSFER_INFO_VERSION2 {
+        write_u32(
+            core::mem::offset_of!(DMA_TRANSFER_INFO, LogicalPageCount),
+            pages,
+        );
     }
     STATUS_SUCCESS
 }
@@ -1728,13 +1834,14 @@ unsafe extern "C" fn InitializeDmaTransferContext(
     if dma_transfer_context.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    // SAFETY: per caller contract.
+    // SAFETY: `dma_transfer_context` points to at least `TRANSFER_CTX_BYTES` writable bytes per contract.
     unsafe {
         dma_transfer_context
             .cast::<u8>()
             .write_bytes(0, TRANSFER_CTX_BYTES);
-        dma_transfer_context.cast::<u32>().write(TRANSFER_CTX_MAGIC);
     }
+    // SAFETY: `dma_transfer_context` has at least 4 writable bytes for the context magic word.
+    unsafe { dma_transfer_context.cast::<u32>().write(TRANSFER_CTX_MAGIC) };
     STATUS_SUCCESS
 }
 
@@ -1756,7 +1863,7 @@ unsafe extern "C" fn AllocateAdapterChannelEx(
     map_register_base: *mut *mut c_void,
 ) -> NTSTATUS {
     if let Some(routine) = execution_routine {
-        // SAFETY: per caller contract.
+        // SAFETY: arguments satisfy `AllocateAdapterChannel`'s WDM contract.
         return unsafe {
             AllocateAdapterChannel(
                 adapter,
@@ -1770,32 +1877,32 @@ unsafe extern "C" fn AllocateAdapterChannelEx(
     if map_register_base.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    // SAFETY: as the driver's call.
-    unsafe {
-        let own = own(adapter);
-        if number_of_map_registers > own.limits.map_registers {
-            return STATUS_INSUFFICIENT_RESOURCES;
-        }
-        let lease = {
-            let mut st = own.channel.lock();
-            if st.queue.is_busy() || !st.queue.is_empty() {
-                return STATUS_INSUFFICIENT_RESOURCES;
-            }
-            st.queue.claim_lease()
-        };
-        let Some(regs) = MapRegisters::alloc(&own.limits, number_of_map_registers) else {
-            if let Some((w, next_lease)) = release_channel_lease(own, lease) {
-                run_channel_waiter(adapter, w, next_lease, None);
-            }
-            return STATUS_INSUFFICIENT_RESOURCES;
-        };
-        let raw = regs.as_raw();
-        {
-            let mut st = own.channel.lock();
-            st.kept = Some(regs);
-        }
-        map_register_base.write(raw);
+    // SAFETY: `adapter` is a live `DMA_ADAPTER` per the driver call.
+    let own = unsafe { own(adapter) };
+    if number_of_map_registers > own.limits.map_registers {
+        return STATUS_INSUFFICIENT_RESOURCES;
     }
+    let lease = {
+        let mut st = own.channel.lock();
+        if st.queue.is_busy() || !st.queue.is_empty() {
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+        st.queue.claim_lease()
+    };
+    let Some(regs) = MapRegisters::alloc(&own.limits, number_of_map_registers) else {
+        if let Some((w, next_lease)) = release_channel_lease(own, lease) {
+            // SAFETY: `adapter` is live and `next_lease` owns the busy channel.
+            unsafe { run_channel_waiter(adapter, w, next_lease, None) };
+        }
+        return STATUS_INSUFFICIENT_RESOURCES;
+    };
+    let raw = regs.as_raw();
+    {
+        let mut st = own.channel.lock();
+        st.kept = Some(regs);
+    }
+    // SAFETY: `map_register_base` is non-null and writable per `AllocateAdapterChannelEx`'s contract.
+    unsafe { map_register_base.write(raw) };
     STATUS_SUCCESS
 }
 
@@ -1855,63 +1962,80 @@ unsafe extern "C" fn MapTransferEx(
     if mdl.is_null() || length.is_null() || sgl.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    // SAFETY: per caller contract.
-    unsafe {
-        let req_len = length.read();
-        let Some(pages) = pages_of_offset(mdl, offset, req_len) else {
-            return STATUS_BUFFER_TOO_SMALL;
-        };
-        let min_bytes =
-            size_of::<SCATTER_GATHER_LIST>() + pages as usize * size_of::<SCATTER_GATHER_ELEMENT>();
-        if (sgl_length as usize) < min_bytes {
-            return STATUS_BUFFER_TOO_SMALL;
-        }
-        let highest = own(adapter).limits.highest();
-        let elements = (&raw mut (*sgl).Elements).cast::<SCATTER_GATHER_ELEMENT>();
-        let mut count = 0u32;
-        let mut emit = |run: dma::Run| {
-            elements.add(count as usize).write(SCATTER_GATHER_ELEMENT {
+    // SAFETY: `length` is non-null and readable per `MapTransferEx`'s contract.
+    let req_len = unsafe { length.read() };
+    // SAFETY: `mdl` is a non-null live MDL chain per `MapTransferEx`'s contract.
+    let Some(pages) = (unsafe { pages_of_offset(mdl, offset, req_len) }) else {
+        return STATUS_BUFFER_TOO_SMALL;
+    };
+    let min_bytes =
+        size_of::<SCATTER_GATHER_LIST>() + pages as usize * size_of::<SCATTER_GATHER_ELEMENT>();
+    if (sgl_length as usize) < min_bytes {
+        return STATUS_BUFFER_TOO_SMALL;
+    }
+    // SAFETY: `adapter` is a live `DMA_ADAPTER` per the driver call.
+    let highest = unsafe { own(adapter) }.limits.highest();
+    let elements = sgl
+        .wrapping_byte_add(core::mem::offset_of!(SCATTER_GATHER_LIST, Elements))
+        .cast::<SCATTER_GATHER_ELEMENT>();
+    let mut count = 0u32;
+    let mut emit = |run: dma::Run| {
+        let elem_slot = elements.wrapping_add(count as usize);
+        // SAFETY: `count < pages` and `sgl_length >= min_bytes`, so `elem_slot` lies in `sgl`.
+        unsafe {
+            elem_slot.write(SCATTER_GATHER_ELEMENT {
                 Address: run.address as i64,
                 Length: run.length,
                 Reserved: 0,
             });
-            count += 1;
-        };
-        let mut runs = Runs::new();
-        let mut page_idx = 0usize;
-        let mut err = STATUS_SUCCESS;
-        let whole = walk_offset(mdl, offset, req_len, |pa, len| {
-            let idx = page_idx;
-            page_idx += 1;
-            if dma::reachable(pa, len, highest) {
-                dma_cache_sync(pa, len, write_to_device != 0);
-                runs.add(pa, len, false).map(&mut emit);
-                return true;
-            }
-            if map_register_base.is_null() {
-                err = STATUS_INVALID_PARAMETER;
-                return false;
-            }
-            let bounce = register(map_register_base, idx) + pa % PAGE;
-            if write_to_device != 0 {
-                copy(pa, bounce, len, true);
-            }
-            dma_cache_sync(bounce, len, write_to_device != 0);
-            runs.add(bounce, len, true).map(&mut emit);
-            true
-        });
-        if !whole {
-            return if err != STATUS_SUCCESS {
-                err
-            } else {
-                STATUS_BUFFER_TOO_SMALL
-            };
         }
-        runs.finish().map(&mut emit);
-        (*sgl).NumberOfElements = count;
-        (*sgl).Reserved = 0;
-        length.write(req_len);
+        count += 1;
+    };
+    let mut runs = Runs::new();
+    let mut page_idx = 0usize;
+    let mut err = STATUS_SUCCESS;
+    let mut visitor = |pa: u64, len: u32| {
+        let idx = page_idx;
+        page_idx += 1;
+        if dma::reachable(pa, len, highest) {
+            dma_cache_sync(pa, len, write_to_device != 0);
+            runs.add(pa, len, false).map(&mut emit);
+            return true;
+        }
+        if map_register_base.is_null() {
+            err = STATUS_INVALID_PARAMETER;
+            return false;
+        }
+        // SAFETY: `map_register_base` is a non-null live `MapRegisterBase` per `MapTransferEx`'s contract.
+        let bounce = unsafe { register(map_register_base, idx) } + pa % PAGE;
+        if write_to_device != 0 {
+            // SAFETY: `pa` is a locked MDL page and `bounce` is its bounce frame, valid for `len` bytes.
+            unsafe { copy(pa, bounce, len, true) };
+        }
+        dma_cache_sync(bounce, len, write_to_device != 0);
+        runs.add(bounce, len, true).map(&mut emit);
+        true
+    };
+    // SAFETY: `mdl` is a live MDL chain per `MapTransferEx`'s contract.
+    let whole = unsafe { walk_offset(mdl, offset, req_len, &mut visitor) };
+    if !whole {
+        return if err != STATUS_SUCCESS {
+            err
+        } else {
+            STATUS_BUFFER_TOO_SMALL
+        };
     }
+    runs.finish().map(&mut emit);
+    // SAFETY: `sgl` is non-null and writable for `min_bytes`; `Elements` is zero-sized so writing the header preserves elements.
+    unsafe {
+        sgl.write(SCATTER_GATHER_LIST {
+            NumberOfElements: count,
+            Reserved: 0,
+            Elements: [],
+        });
+    }
+    // SAFETY: `length` is non-null and writable per `MapTransferEx`'s contract.
+    unsafe { length.write(req_len) };
     STATUS_SUCCESS
 }
 
@@ -1938,17 +2062,18 @@ unsafe extern "C" fn GetScatterGatherListEx(
     if execution_routine.is_none() && sgl_out.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    // SAFETY: as the driver's call.
-    unsafe {
-        let Some(pages) = pages_of_offset(mdl, offset, length) else {
-            return STATUS_BUFFER_TOO_SMALL;
-        };
-        let bytes = list_bytes(pages);
-        let buffer = pool::alloc(bytes, TAG_LIST);
-        if buffer.is_null() {
-            return STATUS_INSUFFICIENT_RESOURCES;
-        }
-        match build_offset(
+    // SAFETY: `mdl` is a live MDL chain per `GetScatterGatherListEx`'s contract.
+    let Some(pages) = (unsafe { pages_of_offset(mdl, offset, length) }) else {
+        return STATUS_BUFFER_TOO_SMALL;
+    };
+    let bytes = list_bytes(pages);
+    let buffer = pool::alloc(bytes, TAG_LIST);
+    if buffer.is_null() {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    // SAFETY: `adapter` and `mdl` are live per the driver call, and `buffer` is a freshly allocated `bytes`-byte pool block.
+    let built = unsafe {
+        build_offset(
             adapter,
             mdl,
             offset,
@@ -1957,28 +2082,31 @@ unsafe extern "C" fn GetScatterGatherListEx(
             buffer,
             bytes,
             true,
-        ) {
-            Ok(list) => {
-                if !sgl_out.is_null() {
-                    sgl_out.write(list);
-                }
-                if let Some(routine) = execution_routine {
+        )
+    };
+    match built {
+        Ok(list) => {
+            if !sgl_out.is_null() {
+                // SAFETY: non-null `sgl_out` is writable per `GetScatterGatherListEx`'s contract.
+                unsafe { sgl_out.write(list) };
+            }
+            if let Some(routine) = execution_routine {
+                // SAFETY: `device` is null or a live `DEVICE_OBJECT` per the driver call.
+                let irp = unsafe { current_irp(device) };
+                // SAFETY: `routine` is the driver's `DRIVER_LIST_CONTROL` callback taking these 4 arguments.
+                unsafe {
                     execute(
                         routine as *const () as usize,
-                        [
-                            device as usize,
-                            current_irp(device),
-                            list as usize,
-                            context as usize,
-                        ],
+                        [device as usize, irp, list as usize, context as usize],
                     );
                 }
-                STATUS_SUCCESS
             }
-            Err(status) => {
-                pool::free(buffer).ok();
-                status
-            }
+            STATUS_SUCCESS
+        }
+        Err(status) => {
+            // SAFETY: `buffer` was allocated by `pool::alloc` above and `build_offset` failed so it is unreferenced.
+            unsafe { pool::free(buffer) }.ok();
+            status
         }
     }
 }
@@ -2008,9 +2136,9 @@ unsafe extern "C" fn BuildScatterGatherListEx(
     if buffer.is_null() || (execution_routine.is_none() && sgl_out.is_null()) {
         return STATUS_INVALID_PARAMETER;
     }
-    // SAFETY: as the driver's call.
-    unsafe {
-        match build_offset(
+    // SAFETY: `adapter`, `mdl`, and `buffer` satisfy `build_offset`'s contract per the driver call.
+    let built = unsafe {
+        build_offset(
             adapter,
             mdl,
             offset,
@@ -2019,26 +2147,28 @@ unsafe extern "C" fn BuildScatterGatherListEx(
             buffer.cast(),
             buffer_length as usize,
             false,
-        ) {
-            Ok(list) => {
-                if !sgl_out.is_null() {
-                    sgl_out.write(list);
-                }
-                if let Some(routine) = execution_routine {
+        )
+    };
+    match built {
+        Ok(list) => {
+            if !sgl_out.is_null() {
+                // SAFETY: non-null `sgl_out` is writable per `BuildScatterGatherListEx`'s contract.
+                unsafe { sgl_out.write(list) };
+            }
+            if let Some(routine) = execution_routine {
+                // SAFETY: `device` is null or a live `DEVICE_OBJECT` per the driver call.
+                let irp = unsafe { current_irp(device) };
+                // SAFETY: `routine` is the driver's `DRIVER_LIST_CONTROL` callback taking these 4 arguments.
+                unsafe {
                     execute(
                         routine as *const () as usize,
-                        [
-                            device as usize,
-                            current_irp(device),
-                            list as usize,
-                            context as usize,
-                        ],
+                        [device as usize, irp, list as usize, context as usize],
                     );
                 }
-                STATUS_SUCCESS
             }
-            Err(status) => status,
+            STATUS_SUCCESS
         }
+        Err(status) => status,
     }
 }
 
@@ -2057,26 +2187,28 @@ unsafe extern "C" fn FlushAdapterBuffersEx(
     if mdl.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    // SAFETY: as the driver's call.
-    unsafe {
-        let highest = own(adapter).limits.highest();
-        if write_to_device == 0 {
-            let mut page_idx = 0usize;
-            walk_offset(mdl, offset, length, |pa, len| {
-                let idx = page_idx;
-                page_idx += 1;
-                if !dma::reachable(pa, len, highest) {
-                    if !base.is_null() {
-                        let bounce = register(base, idx) + pa % PAGE;
-                        dma_cache_sync(bounce, len, false);
-                        copy(pa, bounce, len, false);
-                    }
-                } else {
-                    dma_cache_sync(pa, len, false);
+    // SAFETY: `adapter` is a live `DMA_ADAPTER` per the driver call.
+    let highest = unsafe { own(adapter) }.limits.highest();
+    if write_to_device == 0 {
+        let mut page_idx = 0usize;
+        let mut visitor = |pa: u64, len: u32| {
+            let idx = page_idx;
+            page_idx += 1;
+            if !dma::reachable(pa, len, highest) {
+                if !base.is_null() {
+                    // SAFETY: `base` is a non-null live `MapRegisterBase` per `FlushAdapterBuffersEx`'s contract.
+                    let bounce = unsafe { register(base, idx) } + pa % PAGE;
+                    dma_cache_sync(bounce, len, false);
+                    // SAFETY: `pa` is a locked MDL page and `bounce` is its bounce frame, valid for `len` bytes.
+                    unsafe { copy(pa, bounce, len, false) };
                 }
-                true
-            });
-        }
+            } else {
+                dma_cache_sync(pa, len, false);
+            }
+            true
+        };
+        // SAFETY: `mdl` is a non-null live MDL chain per `FlushAdapterBuffersEx`'s contract.
+        unsafe { walk_offset(mdl, offset, length, &mut visitor) };
     }
     STATUS_SUCCESS
 }
@@ -2086,24 +2218,26 @@ unsafe extern "C" fn FlushAdapterBuffersEx(
 /// # Safety
 /// Called by a driver through its adapter's table.
 unsafe extern "C" fn FreeAdapterObject(adapter: *mut DMA_ADAPTER, allocation_action: u32) {
-    // SAFETY: as the driver's call.
-    unsafe {
-        match allocation_action {
-            DEALLOCATE_OBJECT => FreeAdapterChannel(adapter),
-            DEALLOCATE_OBJECT_KEEP_REGISTERS => {
-                let next = {
-                    let mut st = own(adapter).channel.lock();
-                    if let Some(regs) = st.kept.take() {
-                        let _ = regs.into_raw();
-                    }
-                    st.queue.free_channel()
-                };
-                if let Some((waiter, lease)) = next {
-                    run_channel_waiter(adapter, waiter, lease, None);
-                }
-            }
-            _ => {}
+    match allocation_action {
+        DEALLOCATE_OBJECT => {
+            // SAFETY: `adapter` is a live `DMA_ADAPTER` per `FreeAdapterObject`'s contract.
+            unsafe { FreeAdapterChannel(adapter) };
         }
+        DEALLOCATE_OBJECT_KEEP_REGISTERS => {
+            let next = {
+                // SAFETY: `adapter` is a live `DMA_ADAPTER` per `FreeAdapterObject`'s contract.
+                let mut st = unsafe { own(adapter) }.channel.lock();
+                if let Some(regs) = st.kept.take() {
+                    let _ = regs.into_raw();
+                }
+                st.queue.free_channel()
+            };
+            if let Some((waiter, lease)) = next {
+                // SAFETY: `adapter` is live and `lease` owns the busy channel.
+                unsafe { run_channel_waiter(adapter, waiter, lease, None) };
+            }
+        }
+        _ => {}
     }
 }
 
@@ -2214,15 +2348,15 @@ pub(crate) unsafe extern "C" fn HalTranslateBusAddress(
     address_space: *mut u32,
     translated_address: *mut i64,
 ) -> u8 {
-    // SAFETY: per the contract. Address space 0 is memory, 1 I/O ports.
-    unsafe {
-        match address_space.read() {
-            0 => {}
-            1 if crate::arch::PciPorts::SUPPORTED => {}
-            _ => return 0,
-        }
-        translated_address.write(bus_address);
+    // SAFETY: `address_space` is readable per `HalTranslateBusAddress`'s contract.
+    // Address space 0 is memory, 1 is I/O ports.
+    match unsafe { address_space.read() } {
+        0 => {}
+        1 if crate::arch::PciPorts::SUPPORTED => {}
+        _ => return 0,
     }
+    // SAFETY: `translated_address` is writable per `HalTranslateBusAddress`'s contract.
+    unsafe { translated_address.write(bus_address) };
     1
 }
 

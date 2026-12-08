@@ -7,6 +7,7 @@
 
 #![no_std]
 #![no_main]
+#![deny(clippy::multiple_unsafe_ops_per_block)]
 
 extern crate alloc;
 
@@ -68,14 +69,18 @@ impl TableMem for Tables<'_> {
     }
 
     fn read(&self, table: Pa, index: usize) -> u64 {
+        let slot = (table.raw() as *const u64).wrapping_add(index);
         // SAFETY: `table` came from `alloc_table`: a live, identity-mapped
         // page of 512 entries; `index` is below 512.
-        unsafe { (table.raw() as *const u64).add(index).read() }
+        unsafe { slot.read() }
     }
 
     fn write(&mut self, table: Pa, index: usize, entry: u64) {
-        // SAFETY: as in `read`; nothing else references table pages.
-        unsafe { (table.raw() as *mut u64).add(index).write(entry) }
+        let slot = (table.raw() as *mut u64).wrapping_add(index);
+        // SAFETY: `table` came from `alloc_table`: a live, identity-mapped
+        // page of 512 entries; `index` is below 512 and nothing else
+        // references table pages.
+        unsafe { slot.write(entry) }
     }
 }
 

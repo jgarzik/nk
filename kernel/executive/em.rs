@@ -80,8 +80,9 @@ pub(crate) unsafe extern "C" fn EmProviderRegister(
     };
     // Copies: the arrays and the GUIDs are the driver's memory.
     for i in 0..entry_count as usize {
+        let slot = entries.wrapping_add(i);
         // SAFETY: caller guarantees `entries` holds `entry_count` readable entries.
-        let entry = unsafe { entries.add(i).read_unaligned() };
+        let entry = unsafe { slot.read_unaligned() };
         let guid = (!entry.EntryGuid.is_null()).then(|| {
             // SAFETY: caller guarantees non-null `EntryGuid` points to a readable `GUID`.
             unsafe { entry.EntryGuid.read_unaligned() }
@@ -93,8 +94,9 @@ pub(crate) unsafe extern "C" fn EmProviderRegister(
         });
     }
     for i in 0..callback_count as usize {
+        let slot = callbacks.wrapping_add(i);
         // SAFETY: caller guarantees `callbacks` holds `callback_count` readable callbacks.
-        let callback = unsafe { callbacks.add(i).read_unaligned() };
+        let callback = unsafe { slot.read_unaligned() };
         let guid = (!callback.CallbackGuid.is_null()).then(|| {
             // SAFETY: caller guarantees non-null `CallbackGuid` points to a readable `GUID`.
             unsafe { callback.CallbackGuid.read_unaligned() }

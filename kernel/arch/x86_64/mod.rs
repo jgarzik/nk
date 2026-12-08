@@ -358,16 +358,16 @@ pub(crate) unsafe fn switch_address_space(root: super::PageTableRoot) {
 /// `dst_root` must name an exclusively owned, zeroed page-table frame.
 pub(crate) unsafe fn copy_kernel_half(dst_root: super::PageTableRoot) {
     let src_root = kernel_address_space().expect("copy_kernel_half before low_half_init");
+    let src = crate::memory::phys_to_virt(src_root.pa())
+        .cast::<u64>()
+        .wrapping_add(256);
+    let dst = crate::memory::phys_to_virt(dst_root.pa())
+        .cast::<u64>()
+        .wrapping_add(256);
     // SAFETY: both `src_root` and `dst_root` are live page-table frames
     // reachable through the direct map; entries 256..512 of `src_root` are
     // immutable once `low_half_init` has populated them.
     unsafe {
-        let src = crate::memory::phys_to_virt(src_root.pa())
-            .cast::<u64>()
-            .add(256);
-        let dst = crate::memory::phys_to_virt(dst_root.pa())
-            .cast::<u64>()
-            .add(256);
         core::ptr::copy_nonoverlapping(src, dst, 256);
     }
 }
@@ -395,15 +395,13 @@ pub(crate) unsafe fn set_session_pdpt(root: super::PageTableRoot, pdpt: Option<n
     let pa = root.pa();
     assert!(!pa.is_zero(), "set_session_pdpt with null root");
     let entry = pdpt.map_or(0, |p| pt_arch().table(p));
+    let slot = crate::memory::phys_to_virt(pa)
+        .cast::<u64>()
+        .wrapping_add(SESSION_PML4_SLOT);
     // SAFETY: `root` is a live process PML4 reachable through the direct map;
-    // slot 498 is reserved exclusively for per-session mappings.
-    unsafe {
-        let slot = crate::memory::phys_to_virt(pa)
-            .cast::<u64>()
-            .add(SESSION_PML4_SLOT);
-        core::sync::atomic::AtomicU64::from_ptr(slot)
-            .store(entry, core::sync::atomic::Ordering::Release);
-    }
+    // slot 498 is reserved exclusively for per-session mappings and aligned to 8 bytes.
+    let slot_atomic = unsafe { core::sync::atomic::AtomicU64::from_ptr(slot) };
+    slot_atomic.store(entry, core::sync::atomic::Ordering::Release);
     crate::kcore::ipi::call_all(flush_if_cr3_local, pa.raw() as usize);
 }
 

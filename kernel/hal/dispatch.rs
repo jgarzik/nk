@@ -159,10 +159,11 @@ pub(crate) fn layout_test() -> Result<(), &'static str> {
     if size_of_val(&HalDispatchTable) != 0xb8 || size_of_val(&HalPrivateDispatchTable) != 1200 {
         return Err("a dispatch table is not the size of Windows'");
     }
-    // SAFETY: a table is a version and then pointers, all initialised;
-    // read as a driver reads it, by offset from the imported address.
-    let slot = |table: *const (), offset: usize| unsafe {
-        table.cast::<u8>().add(offset).cast::<*mut ()>().read()
+    let slot = |table: *const (), offset: usize| {
+        let ptr = table.wrapping_byte_add(offset).cast::<*mut ()>();
+        // SAFETY: `table` is a static dispatch table of initialized routine pointers
+        // and `offset` is an aligned slot offset within it.
+        unsafe { ptr.read() }
     };
     let power = public_slot("HalInitPowerManagement");
     let assign = private_slot("HalPciAssignSlotResources");

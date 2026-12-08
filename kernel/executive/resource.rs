@@ -81,8 +81,11 @@ impl Locked {
     /// `resource` points to an initialised `ERESOURCE` that stays valid
     /// while the lock is held.
     unsafe fn take(resource: *mut ERESOURCE) -> Self {
+        let spin_lock = resource
+            .wrapping_byte_add(core::mem::offset_of!(ERESOURCE, SpinLock))
+            .cast();
         // SAFETY: caller guarantees `resource` is an initialized `ERESOURCE`.
-        let _guard = unsafe { kspin::KSpinLockGuard::acquire(&raw mut (*resource).SpinLock) };
+        let _guard = unsafe { kspin::KSpinLockGuard::acquire(spin_lock) };
         Self { resource, _guard }
     }
 
@@ -90,17 +93,27 @@ impl Locked {
     fn read(&self) -> Resource {
         let resource = self.resource;
         // SAFETY: `self` holds `resource`'s spin lock and `resource` is live.
-        unsafe {
-            Resource {
-                flag: (&raw const (*resource).Flag).read(),
-                owner: (&raw const (*resource).OwnerEntry)
-                    .cast::<OwnerEntry>()
-                    .read(),
-                active_entries: (&raw const (*resource).ActiveEntries).read(),
-                contention_count: (&raw const (*resource).ContentionCount).read(),
-                shared_waiters: (&raw const (*resource).NumberOfSharedWaiters).read(),
-                exclusive_waiters: (&raw const (*resource).NumberOfExclusiveWaiters).read(),
-            }
+        let flag = unsafe { (*resource).Flag };
+        let owner_slot = resource
+            .wrapping_byte_add(core::mem::offset_of!(ERESOURCE, OwnerEntry))
+            .cast::<OwnerEntry>();
+        // SAFETY: `self` holds `resource`'s spin lock; `OwnerEntry` has identical layout to `OWNER_ENTRY`.
+        let owner = unsafe { owner_slot.read() };
+        // SAFETY: `self` holds `resource`'s spin lock and `resource` is live.
+        let active_entries = unsafe { (*resource).ActiveEntries };
+        // SAFETY: `self` holds `resource`'s spin lock and `resource` is live.
+        let contention_count = unsafe { (*resource).ContentionCount };
+        // SAFETY: `self` holds `resource`'s spin lock and `resource` is live.
+        let shared_waiters = unsafe { (*resource).NumberOfSharedWaiters };
+        // SAFETY: `self` holds `resource`'s spin lock and `resource` is live.
+        let exclusive_waiters = unsafe { (*resource).NumberOfExclusiveWaiters };
+        Resource {
+            flag,
+            owner,
+            active_entries,
+            contention_count,
+            shared_waiters,
+            exclusive_waiters,
         }
     }
 
@@ -108,31 +121,35 @@ impl Locked {
     fn write(&mut self, state: &Resource) {
         let resource = self.resource;
         // SAFETY: `self` holds `resource`'s spin lock exclusively and `resource` is live.
-        unsafe {
-            (&raw mut (*resource).Flag).write(state.flag);
-            (&raw mut (*resource).OwnerEntry)
-                .cast::<OwnerEntry>()
-                .write(state.owner);
-            (&raw mut (*resource).ActiveEntries).write(state.active_entries);
-            (&raw mut (*resource).ActiveCount).write(i16::from(state.active_entries != 0));
-            (&raw mut (*resource).ContentionCount).write(state.contention_count);
-            (&raw mut (*resource).NumberOfSharedWaiters).write(state.shared_waiters);
-            (&raw mut (*resource).NumberOfExclusiveWaiters).write(state.exclusive_waiters);
-        }
+        unsafe { (*resource).Flag = state.flag };
+        let owner_slot = resource
+            .wrapping_byte_add(core::mem::offset_of!(ERESOURCE, OwnerEntry))
+            .cast::<OwnerEntry>();
+        // SAFETY: `self` holds `resource`'s spin lock exclusively; `OwnerEntry` matches `OWNER_ENTRY`.
+        unsafe { owner_slot.write(state.owner) };
+        // SAFETY: `self` holds `resource`'s spin lock exclusively and `resource` is live.
+        unsafe { (*resource).ActiveEntries = state.active_entries };
+        // SAFETY: `self` holds `resource`'s spin lock exclusively and `resource` is live.
+        unsafe { (*resource).ActiveCount = i16::from(state.active_entries != 0) };
+        // SAFETY: `self` holds `resource`'s spin lock exclusively and `resource` is live.
+        unsafe { (*resource).ContentionCount = state.contention_count };
+        // SAFETY: `self` holds `resource`'s spin lock exclusively and `resource` is live.
+        unsafe { (*resource).NumberOfSharedWaiters = state.shared_waiters };
+        // SAFETY: `self` holds `resource`'s spin lock exclusively and `resource` is live.
+        unsafe { (*resource).NumberOfExclusiveWaiters = state.exclusive_waiters };
     }
 
     /// How many entries the owner table has, its first included; zero with
     /// no table.
     fn table_size(&self) -> u32 {
         let resource = self.resource;
-        // SAFETY: `self` holds `resource`'s spin lock; a table's first entry holds its size.
-        unsafe {
-            let table = (&raw const (*resource).OwnerTable).read();
-            if table.is_null() {
-                0
-            } else {
-                (&raw const (*table).Bits).read()
-            }
+        // SAFETY: `self` holds `resource`'s spin lock and `resource` is live.
+        let table = unsafe { (*resource).OwnerTable };
+        if table.is_null() {
+            0
+        } else {
+            // SAFETY: `self` holds `resource`'s spin lock; a table's first entry holds its size.
+            unsafe { (*table).Bits }
         }
     }
 
@@ -142,64 +159,67 @@ impl Locked {
         if size == 0 {
             return &mut [];
         }
+        // SAFETY: `self` holds `resource`'s spin lock and `resource` is live.
+        let table = unsafe { (*self.resource).OwnerTable };
+        let first = table.wrapping_add(1).cast::<OwnerEntry>();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "NK-owned pool-allocated ERESOURCE OwnerTable accessed under resource spinlock"
+        )]
         // SAFETY: `self` holds `resource`'s spin lock; the table is a pool block
-        // of the kernel's own, written only under this spin lock.
+        // of the kernel's own holding `size` entries (`size - 1` owner slots after the header).
         unsafe {
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "NK-owned pool-allocated ERESOURCE OwnerTable accessed under resource spinlock"
-            )]
-            core::slice::from_raw_parts_mut(
-                (&raw const (*self.resource).OwnerTable)
-                    .read()
-                    .add(1)
-                    .cast::<OwnerEntry>(),
-                size as usize - 1,
-            )
+            core::slice::from_raw_parts_mut(first, size as usize - 1)
         }
     }
 
     /// The waiters of one kind: the field of the resource that points to
     /// the oldest.
     fn queue(&mut self, exclusive: bool) -> *mut *mut Waiter {
-        let resource = self.resource;
-        // SAFETY: `self` holds `resource`'s spin lock and `resource` is live.
-        unsafe {
-            if exclusive {
-                (&raw mut (*resource).ExclusiveWaiters).cast()
-            } else {
-                (&raw mut (*resource).SharedWaiters).cast()
-            }
-        }
+        let offset = if exclusive {
+            core::mem::offset_of!(ERESOURCE, ExclusiveWaiters)
+        } else {
+            core::mem::offset_of!(ERESOURCE, SharedWaiters)
+        };
+        self.resource.wrapping_byte_add(offset).cast()
     }
 
     /// Let in the waiters a release or a conversion made room for. Returns
     /// them, linked through `next`, to be woken once the spin lock is dropped.
     fn grant(&mut self, state: &mut Resource, then: Release) -> *mut Waiter {
-        // SAFETY: `self` holds `resource`'s spin lock; queued waiters stay live until woken.
-        unsafe {
-            match then {
-                Release::Done => core::ptr::null_mut(),
-                Release::WakeExclusive => {
-                    let oldest = self.queue(true);
-                    let waiter = oldest.read();
-                    oldest.write((*waiter).next);
-                    (&raw mut (*waiter).next).write(core::ptr::null_mut());
-                    state.grant_exclusive((*waiter).thread);
-                    waiter
+        match then {
+            Release::Done => core::ptr::null_mut(),
+            Release::WakeExclusive => {
+                let oldest = self.queue(true);
+                // SAFETY: `self` holds `resource`'s spin lock and `ExclusiveWaiters` is non-empty.
+                let waiter = unsafe { oldest.read() };
+                // SAFETY: `waiter` is a live stack-pinned `Waiter` on the exclusive queue.
+                let next = unsafe { (*waiter).next };
+                // SAFETY: `self` holds `resource`'s spin lock exclusively.
+                unsafe { oldest.write(next) };
+                // SAFETY: `waiter` was unlinked above and remains pinned until woken.
+                unsafe { (*waiter).next = core::ptr::null_mut() };
+                // SAFETY: `waiter` remains pinned until woken.
+                let thr = unsafe { (*waiter).thread };
+                state.grant_exclusive(thr);
+                waiter
+            }
+            Release::WakeShared(_) => {
+                // Every shared waiter: the logic kept a slot for each.
+                let oldest = self.queue(false);
+                // SAFETY: `self` holds `resource`'s spin lock.
+                let waiters = unsafe { oldest.read() };
+                // SAFETY: `self` holds `resource`'s spin lock exclusively.
+                unsafe { oldest.write(core::ptr::null_mut()) };
+                let mut waiter = waiters;
+                while !waiter.is_null() {
+                    // SAFETY: `waiter` is a live stack-pinned `Waiter` not yet woken.
+                    let thr = unsafe { (*waiter).thread };
+                    state.grant_shared(self.owners(), thr);
+                    // SAFETY: `waiter` remains pinned until woken.
+                    waiter = unsafe { (*waiter).next };
                 }
-                Release::WakeShared(_) => {
-                    // Every shared waiter: the logic kept a slot for each.
-                    let oldest = self.queue(false);
-                    let waiters = oldest.read();
-                    oldest.write(core::ptr::null_mut());
-                    let mut waiter = waiters;
-                    while !waiter.is_null() {
-                        state.grant_shared(self.owners(), (*waiter).thread);
-                        waiter = (*waiter).next;
-                    }
-                    waiters
-                }
+                waiters
             }
         }
     }
@@ -257,42 +277,48 @@ impl Drop for ResourceGuard {
 /// `resource` points to an initialised `ERESOURCE`; when `may_wait` is true,
 /// the caller is below `DISPATCH_LEVEL`.
 unsafe fn grow(resource: *mut ERESOURCE, may_wait: bool) -> bool {
-    // SAFETY: per the contract.
-    unsafe {
-        let seen = {
-            let lock = Locked::take(resource);
-            lock.table_size()
-        };
-        let size = if seen == 0 { FIRST_TABLE } else { seen * 2 };
-        // Zeroed: every owner slot free.
-        let fresh =
-            pool::alloc_zeroed(size as usize * size_of::<OWNER_ENTRY>(), TAG).cast::<OWNER_ENTRY>();
-        if fresh.is_null() {
-            if !may_wait {
-                return false;
-            }
-            wait::delay(-100_000);
-            return true;
+    let seen = {
+        // SAFETY: caller guarantees `resource` is an initialized `ERESOURCE`.
+        let lock = unsafe { Locked::take(resource) };
+        lock.table_size()
+    };
+    let size = if seen == 0 { FIRST_TABLE } else { seen * 2 };
+    // Zeroed: every owner slot free.
+    let fresh =
+        pool::alloc_zeroed(size as usize * size_of::<OWNER_ENTRY>(), TAG).cast::<OWNER_ENTRY>();
+    if fresh.is_null() {
+        if !may_wait {
+            return false;
         }
-        let stale = {
-            let lock = Locked::take(resource);
-            if lock.table_size() == seen {
-                (&raw mut (*fresh).Bits).write(size);
-                let old = (&raw const (*resource).OwnerTable).read();
-                if !old.is_null() {
-                    core::ptr::copy_nonoverlapping(old.add(1), fresh.add(1), seen as usize - 1);
-                }
-                (&raw mut (*resource).OwnerTable).write(fresh);
-                old
-            } else {
-                fresh
-            }
-        };
-        if !stale.is_null() {
-            pool::free(stale.cast()).ok();
-        }
-        true
+        wait::delay(-100_000);
+        return true;
     }
+    let stale = {
+        // SAFETY: caller guarantees `resource` is an initialized `ERESOURCE`.
+        let lock = unsafe { Locked::take(resource) };
+        if lock.table_size() == seen {
+            // SAFETY: `fresh` is an exclusively owned zeroed pool allocation of `size` entries.
+            unsafe { (*fresh).Bits = size };
+            // SAFETY: `lock` holds `resource`'s spin lock exclusively.
+            let old = unsafe { (*resource).OwnerTable };
+            if !old.is_null() {
+                let src = old.wrapping_add(1);
+                let dst = fresh.wrapping_add(1);
+                // SAFETY: `old` holds `seen` entries and `fresh` holds `size > seen` distinct entries.
+                unsafe { core::ptr::copy_nonoverlapping(src, dst, seen as usize - 1) };
+            }
+            // SAFETY: `lock` holds `resource`'s spin lock exclusively.
+            unsafe { (*resource).OwnerTable = fresh };
+            old
+        } else {
+            fresh
+        }
+    };
+    if !stale.is_null() {
+        // SAFETY: `stale` is either the superseded `OwnerTable` or our unused `fresh` allocation.
+        unsafe { pool::free(stale.cast()) }.ok();
+    }
+    true
 }
 
 /// Acquire the resource: exclusively, or shared in the way `how` says.
@@ -310,60 +336,79 @@ pub(crate) unsafe fn acquire(
     loop {
         let mut storage = MaybeUninit::<Waiter>::uninit();
         let waiter = storage.as_mut_ptr();
-        // SAFETY: per the contract. `waiter` is this frame's storage,
-        // written whole before it is linked, and the frame stays until
-        // the wait has returned, which is after a releaser unlinked it.
-        unsafe {
-            let event = &raw mut (*waiter).event;
-            let mut lock = Locked::take(resource);
-            let mut state = lock.read();
-            let answer = match how {
-                None => state.acquire_exclusive(me, may_wait),
-                Some(how) => state.acquire_shared(lock.owners(), me, may_wait, how),
-            };
-            match answer {
-                Acquire::Acquired => {
-                    lock.write(&state);
-                    return true;
+        let event = waiter
+            .wrapping_byte_add(core::mem::offset_of!(Waiter, event))
+            .cast::<KEVENT>();
+        // SAFETY: caller guarantees `resource` is an initialized `ERESOURCE`.
+        let mut lock = unsafe { Locked::take(resource) };
+        let mut state = lock.read();
+        let answer = match how {
+            None => state.acquire_exclusive(me, may_wait),
+            Some(how) => state.acquire_shared(lock.owners(), me, may_wait, how),
+        };
+        match answer {
+            Acquire::Acquired => {
+                lock.write(&state);
+                return true;
+            }
+            Acquire::WouldBlock => return false,
+            Acquire::TableFull => {
+                drop(lock);
+                // SAFETY: caller guarantees `resource` is initialized and IRQL permits `may_wait`.
+                if !unsafe { grow(resource, may_wait) } {
+                    return false;
                 }
-                Acquire::WouldBlock => return false,
-                Acquire::TableFull => {
-                    drop(lock);
-                    if !grow(resource, may_wait) {
-                        return false;
-                    }
-                }
-                Acquire::Wait => {
+            }
+            Acquire::Wait => {
+                // SAFETY: `event` points to stack-local `MaybeUninit<Waiter>` storage.
+                unsafe {
                     wait::init_event_raw(event, crate::kcore::EventKind::Synchronization, false);
-                    (&raw mut (*waiter).thread).write(me);
-                    (&raw mut (*waiter).next).write(core::ptr::null_mut());
-                    // Last in the queue: waiters are served in order of
-                    // arrival.
-                    let mut link = lock.queue(how.is_none());
-                    while !(*link).is_null() {
-                        link = &raw mut (**link).next;
-                    }
-                    link.write(waiter);
-                    let owner_id = state.owner.thread;
-                    lock.write(&state);
-                    drop(lock);
-                    // Priority-inheritance boost: if a real thread owns
-                    // this resource at a lower dynamic priority than the
-                    // waiter, boost it temporarily so it can finish and release.
-                    let my_prio = thread::current_priority();
-                    if owner_id != 0
-                        && owner_id != me
-                        && owner_id & 3 == 0
-                        && let Some(owner_ref) =
-                            crate::process::cid::try_reference_thread_by_body(owner_id)
-                    {
-                        owner_ref.boost_to_floor(my_prio);
-                    }
-                    // The releaser that sets the event has made this
-                    // thread an owner first.
-                    wait::wait(Some(event.cast()), None);
-                    return true;
                 }
+                let thread_slot = waiter
+                    .wrapping_byte_add(core::mem::offset_of!(Waiter, thread))
+                    .cast::<usize>();
+                // SAFETY: `waiter` is stack-local uninitialized storage not yet published.
+                unsafe { thread_slot.write(me) };
+                let next_slot = waiter
+                    .wrapping_byte_add(core::mem::offset_of!(Waiter, next))
+                    .cast::<*mut Waiter>();
+                // SAFETY: `waiter` is stack-local uninitialized storage not yet published.
+                unsafe { next_slot.write(core::ptr::null_mut()) };
+                // Last in the queue: waiters are served in order of
+                // arrival.
+                let mut link = lock.queue(how.is_none());
+                loop {
+                    // SAFETY: `lock` holds `resource`'s spin lock; every queued waiter stays live.
+                    let cur = unsafe { *link };
+                    if cur.is_null() {
+                        break;
+                    }
+                    link = cur
+                        .wrapping_byte_add(core::mem::offset_of!(Waiter, next))
+                        .cast();
+                }
+                // SAFETY: `link` is either `resource`'s queue head or the last waiter's `next` under `lock`.
+                unsafe { link.write(waiter) };
+                let owner_id = state.owner.thread;
+                lock.write(&state);
+                drop(lock);
+                // Priority-inheritance boost: if a real thread owns
+                // this resource at a lower dynamic priority than the
+                // waiter, boost it temporarily so it can finish and release.
+                let my_prio = thread::current_priority();
+                if owner_id != 0
+                    && owner_id != me
+                    && owner_id & 3 == 0
+                    && let Some(owner_ref) =
+                        crate::process::cid::try_reference_thread_by_body(owner_id)
+                {
+                    owner_ref.boost_to_floor(my_prio);
+                }
+                // The releaser that sets the event has made this
+                // thread an owner first.
+                // SAFETY: `event` was initialized above and stays on this frame until signaled.
+                unsafe { wait::wait(Some(event.cast()), None) };
+                return true;
             }
         }
     }
@@ -376,14 +421,15 @@ pub(crate) unsafe fn acquire(
 /// dropped since.
 unsafe fn wake(mut waiters: *mut Waiter) {
     while !waiters.is_null() {
-        // SAFETY: a waiter taken off its queue sleeps, or is about to,
-        // on its event, and its frame stays until the event is set: its
-        // link is read first.
-        unsafe {
-            let next = (*waiters).next;
-            wait::set_event_raw(&raw mut (*waiters).event, 0);
-            waiters = next;
-        }
+        // SAFETY: a waiter taken off its queue stays live until its event is set;
+        // read `next` before signaling `event`.
+        let next = unsafe { (*waiters).next };
+        let event = waiters
+            .wrapping_byte_add(core::mem::offset_of!(Waiter, event))
+            .cast::<KEVENT>();
+        // SAFETY: `waiters` is sleeping on `event` and remains pinned until `set_event_raw`.
+        unsafe { wait::set_event_raw(event, 0) };
+        waiters = next;
     }
 }
 
@@ -440,15 +486,18 @@ pub(crate) unsafe extern "C" fn ExReinitializeResourceLite(resource: *mut ERESOU
 /// # Safety
 /// `resource` points to an initialized `ERESOURCE` with no active owners or waiters.
 pub(crate) unsafe fn delete(resource: *mut ERESOURCE) -> NTSTATUS {
-    // SAFETY: caller guarantees `resource` is an initialized `ERESOURCE` with no owners/waiters.
-    unsafe {
-        let table = {
-            let _lock = Locked::take(resource);
-            (&raw mut (*resource).OwnerTable).replace(core::ptr::null_mut())
-        };
-        if !table.is_null() {
-            pool::free(table.cast()).ok();
-        }
+    let table = {
+        // SAFETY: caller guarantees `resource` is an initialized `ERESOURCE` with no owners/waiters.
+        let _lock = unsafe { Locked::take(resource) };
+        let slot = resource
+            .wrapping_byte_add(core::mem::offset_of!(ERESOURCE, OwnerTable))
+            .cast::<*mut OWNER_ENTRY>();
+        // SAFETY: `_lock` holds `resource`'s spin lock exclusively.
+        unsafe { slot.replace(core::ptr::null_mut()) }
+    };
+    if !table.is_null() {
+        // SAFETY: `table` is the kernel-allocated `OwnerTable` just detached from `resource`.
+        unsafe { pool::free(table.cast()) }.ok();
     }
     STATUS_SUCCESS
 }
@@ -574,20 +623,19 @@ pub(crate) unsafe extern "C" fn ExAcquireSharedWaitForExclusive(
 /// # Safety
 /// `resource` points to an initialized `ERESOURCE`.
 pub(crate) unsafe fn release_for_thread(resource: *mut ERESOURCE, owner_thread: usize) {
-    // SAFETY: caller guarantees `resource` is an initialized `ERESOURCE`.
-    unsafe {
-        let waiters = {
-            let mut lock = Locked::take(resource);
-            let mut state = lock.read();
-            let Ok(then) = state.release(lock.owners(), owner_thread) else {
-                not_owned(resource, owner_thread);
-            };
-            let waiters = lock.grant(&mut state, then);
-            lock.write(&state);
-            waiters
+    let waiters = {
+        // SAFETY: caller guarantees `resource` is an initialized `ERESOURCE`.
+        let mut lock = unsafe { Locked::take(resource) };
+        let mut state = lock.read();
+        let Ok(then) = state.release(lock.owners(), owner_thread) else {
+            not_owned(resource, owner_thread);
         };
-        wake(waiters);
-    }
+        let waiters = lock.grant(&mut state, then);
+        lock.write(&state);
+        waiters
+    };
+    // SAFETY: `waiters` came from `grant` and `lock` has been dropped.
+    unsafe { wake(waiters) };
 }
 
 /// [`ExReleaseResourceForThreadLite`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exreleaseresourceforthreadlite):
@@ -612,22 +660,21 @@ pub(crate) unsafe extern "C" fn ExReleaseResourceForThreadLite(
 /// # Safety
 /// `resource` points to an initialized non-fast `ERESOURCE` owned by the caller.
 unsafe fn set_owner_pointer(resource: *mut ERESOURCE, owner: usize) {
+    let me = thread::current() as usize;
     // SAFETY: caller guarantees `resource` is an initialized `ERESOURCE` owned by this thread.
-    unsafe {
-        let me = thread::current() as usize;
-        let mut lock = Locked::take(resource);
-        if (&raw const (*resource).Flag).read() & 1 != 0 {
-            drop(lock);
-            crate::debug::bugcheck(format_args!(
-                "0x000001C6 FAST_ERESOURCE_PRECONDITION_VIOLATION: (parameter 1 0xe) resource {resource:p}"
-            ));
-        }
-        let mut state = lock.read();
-        if state.set_owner(lock.owners(), me, owner).is_err() {
-            not_owned(resource, me);
-        }
-        lock.write(&state);
+    let mut lock = unsafe { Locked::take(resource) };
+    // SAFETY: `lock` holds `resource`'s spin lock.
+    if unsafe { (*resource).Flag } & 1 != 0 {
+        drop(lock);
+        crate::debug::bugcheck(format_args!(
+            "0x000001C6 FAST_ERESOURCE_PRECONDITION_VIOLATION: (parameter 1 0xe) resource {resource:p}"
+        ));
     }
+    let mut state = lock.read();
+    if state.set_owner(lock.owners(), me, owner).is_err() {
+        not_owned(resource, me);
+    }
+    lock.write(&state);
 }
 
 /// [`ExSetResourceOwnerPointer`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exsetresourceownerpointer):
@@ -677,20 +724,19 @@ pub(crate) unsafe extern "C" fn ExReleaseResourceLite(resource: *mut ERESOURCE) 
 /// `resource` points to an initialised `ERESOURCE`.
 pub(crate) unsafe extern "C" fn ExConvertExclusiveToSharedLite(resource: *mut ERESOURCE) {
     let me = thread::current() as usize;
-    // SAFETY: per the contract.
-    unsafe {
-        let waiters = {
-            let mut lock = Locked::take(resource);
-            let mut state = lock.read();
-            let Ok(then) = state.convert_exclusive_to_shared(me) else {
-                not_owned(resource, me);
-            };
-            let waiters = lock.grant(&mut state, then);
-            lock.write(&state);
-            waiters
+    let waiters = {
+        // SAFETY: caller guarantees `resource` is an initialized `ERESOURCE`.
+        let mut lock = unsafe { Locked::take(resource) };
+        let mut state = lock.read();
+        let Ok(then) = state.convert_exclusive_to_shared(me) else {
+            not_owned(resource, me);
         };
-        wake(waiters);
-    }
+        let waiters = lock.grant(&mut state, then);
+        lock.write(&state);
+        waiters
+    };
+    // SAFETY: `waiters` came from `grant` and `lock` has been dropped.
+    unsafe { wake(waiters) };
 }
 
 /// [`ExIsResourceAcquiredExclusiveLite`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exisresourceacquiredexclusivelite).
@@ -732,11 +778,10 @@ pub(crate) unsafe extern "C" fn ExIsResourceAcquiredSharedLite(resource: *mut ER
 /// # Safety
 /// `resource` points to an initialised `ERESOURCE`.
 pub(crate) unsafe extern "C" fn ExGetExclusiveWaiterCount(resource: *mut ERESOURCE) -> u32 {
-    // SAFETY: per the contract.
-    unsafe {
-        let _lock = Locked::take(resource);
-        (&raw const (*resource).NumberOfExclusiveWaiters).read()
-    }
+    // SAFETY: caller guarantees `resource` is an initialized `ERESOURCE`.
+    let _lock = unsafe { Locked::take(resource) };
+    // SAFETY: `_lock` holds `resource`'s spin lock.
+    unsafe { (*resource).NumberOfExclusiveWaiters }
 }
 
 /// [`ExGetSharedWaiterCount`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exgetsharedwaitercount).
@@ -744,11 +789,10 @@ pub(crate) unsafe extern "C" fn ExGetExclusiveWaiterCount(resource: *mut ERESOUR
 /// # Safety
 /// `resource` points to an initialised `ERESOURCE`.
 pub(crate) unsafe extern "C" fn ExGetSharedWaiterCount(resource: *mut ERESOURCE) -> u32 {
-    // SAFETY: per the contract.
-    unsafe {
-        let _lock = Locked::take(resource);
-        (&raw const (*resource).NumberOfSharedWaiters).read()
-    }
+    // SAFETY: caller guarantees `resource` is an initialized `ERESOURCE`.
+    let _lock = unsafe { Locked::take(resource) };
+    // SAFETY: `_lock` holds `resource`'s spin lock.
+    unsafe { (*resource).NumberOfSharedWaiters }
 }
 
 /// `ExInitializeFastResource`: initialize an `ERESOURCE` as a fast executive
@@ -760,11 +804,8 @@ pub(crate) unsafe extern "C" fn ExInitializeFastResource(resource: *mut ERESOURC
     // SAFETY: per the contract.
     let st = init(unsafe { &mut *resource.cast::<MaybeUninit<ERESOURCE>>() });
     if st == STATUS_SUCCESS {
-        // SAFETY: `resource` was just initialized above.
-        unsafe {
-            let f = (&raw const (*resource).Flag).read();
-            (&raw mut (*resource).Flag).write(f | 1);
-        }
+        // SAFETY: `resource` was just initialized above and is exclusively owned.
+        unsafe { (*resource).Flag |= 1 };
     }
     st
 }
@@ -883,25 +924,22 @@ mod embedded_tests {
     /// Whether the caller owns it exclusively, how often it has acquired
     /// it, and the "owned exclusively" flag.
     fn held() -> (bool, u32, u16) {
-        // SAFETY: see above.
-        unsafe {
-            (
-                ExIsResourceAcquiredExclusiveLite(res()) != 0,
-                ExIsResourceAcquiredSharedLite(res()),
-                (&raw const (*res()).Flag).read() & RESOURCE_OWNED_EXCLUSIVE,
-            )
-        }
+        // SAFETY: `RESOURCE` is a static initialized `ERESOURCE`.
+        let excl = unsafe { ExIsResourceAcquiredExclusiveLite(res()) } != 0;
+        // SAFETY: `RESOURCE` is a static initialized `ERESOURCE`.
+        let shared_cnt = unsafe { ExIsResourceAcquiredSharedLite(res()) };
+        // SAFETY: `RESOURCE` is a static initialized `ERESOURCE`.
+        let flag = unsafe { (*res()).Flag } & RESOURCE_OWNED_EXCLUSIVE;
+        (excl, shared_cnt, flag)
     }
 
     /// How many threads wait for it exclusively, and shared.
     fn waiters() -> (u32, u32) {
-        // SAFETY: see above.
-        unsafe {
-            (
-                ExGetExclusiveWaiterCount(res()),
-                ExGetSharedWaiterCount(res()),
-            )
-        }
+        // SAFETY: `RESOURCE` is a static initialized `ERESOURCE`.
+        let excl = unsafe { ExGetExclusiveWaiterCount(res()) };
+        // SAFETY: `RESOURCE` is a static initialized `ERESOURCE`.
+        let shared_cnt = unsafe { ExGetSharedWaiterCount(res()) };
+        (excl, shared_cnt)
     }
 
     /// A new resource, and nothing left over from the test before.
@@ -911,12 +949,12 @@ mod embedded_tests {
         for tried in &TRIED {
             tried.store(u32::MAX, Ordering::Release);
         }
-        // SAFETY: static storage nobody else is using.
-        unsafe {
-            res().cast::<u8>().write_bytes(0xEE, size_of::<ERESOURCE>());
-            wait::init_event_raw(GO.ptr(), crate::kcore::EventKind::Notification, false);
-            ExInitializeResourceLite(res())
-        }
+        // SAFETY: `RESOURCE` is static test storage not accessed concurrently during setup.
+        unsafe { res().cast::<u8>().write_bytes(0xEE, size_of::<ERESOURCE>()) };
+        // SAFETY: `GO` is static test storage not waited on during setup.
+        unsafe { wait::init_event_raw(GO.ptr(), crate::kcore::EventKind::Notification, false) };
+        // SAFETY: `RESOURCE` is writable static storage exclusively owned during setup.
+        unsafe { ExInitializeResourceLite(res()) }
     }
 
     /// Free what the resource holds; the pool must be as it was `before`.
@@ -1230,14 +1268,12 @@ mod embedded_tests {
         if !stress::until(stress::PROMPT_MS, || inside() == SHARERS) {
             return Err("the threads were not all let in to share the resource");
         }
-        // SAFETY: the static resource; its owners are parked, so its fields
-        // hold still.
-        let (active, size) = unsafe {
-            let lock = Locked::take(res());
-            (
-                (&raw const (*res()).ActiveEntries).read(),
-                lock.table_size(),
-            )
+        let (active, size) = {
+            // SAFETY: `RESOURCE` is a static initialized `ERESOURCE`.
+            let lock = unsafe { Locked::take(res()) };
+            // SAFETY: `lock` holds `RESOURCE`'s spin lock.
+            let active = unsafe { (*res()).ActiveEntries };
+            (active, lock.table_size())
         };
         if active != SHARERS || size < SHARERS {
             return Err("the owners are not all counted, or the table has no room for them");
@@ -1344,8 +1380,8 @@ mod embedded_tests {
         if CLASHES.load(Ordering::Acquire) != 0 || VALUE.load(Ordering::Acquire) != writes {
             return Err("a writer was not alone inside the resource");
         }
-        // SAFETY: the static resource; the threads have ended.
-        let active = unsafe { (&raw const (*res()).ActiveEntries).read() };
+        // SAFETY: the static resource; all contender threads have joined.
+        let active = unsafe { (*res()).ActiveEntries };
         if active != 0 || held() != (false, 0, 0) || waiters() != (0, 0) {
             return Err("the resource was not left free");
         }

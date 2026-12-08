@@ -106,13 +106,17 @@ impl Entry {
     /// `entry` is an entry followed by its descriptor, and the block
     /// stays allocated and unchanged for `'a`.
     unsafe fn bytes<'a>(entry: *mut Entry) -> &'a [u8] {
+        // SAFETY: `entry` points to an initialized `Entry` whose block stays
+        // allocated for `'a` per caller contract.
+        let length = unsafe { (*entry).length };
         #[expect(
             clippy::disallowed_methods,
             reason = "NK-owned immutable security descriptor store entry pinned by reference count"
         )]
-        // SAFETY: per the contract.
+        // SAFETY: `Self::descriptor(entry)` points to `length` initialized,
+        // immutable bytes immediately following `entry` for `'a`.
         unsafe {
-            core::slice::from_raw_parts(Self::descriptor(entry), (*entry).length)
+            core::slice::from_raw_parts(Self::descriptor(entry), length)
         }
     }
 
@@ -173,23 +177,32 @@ impl Store {
     pub unsafe fn log(&mut self, candidate: *mut Entry, bias: usize) -> *mut Entry {
         let delta = isize::try_from(bias).expect("descriptor log bias exceeds isize::MAX");
         assert!(delta > 0, "descriptor log bias must be positive");
-        // SAFETY: per the contract.
-        unsafe {
-            let (hash, bytes) = ((*candidate).hash, Entry::bytes(candidate));
-            let head = &mut self.buckets[Self::bucket(hash)];
-            let mut entry = *head;
-            while !entry.is_null() {
-                if (*entry).hash == hash && Entry::bytes(entry) == bytes {
-                    let ok = Entry::add(entry, bias);
-                    assert!(ok, "stored descriptor refcount overflow or underflow");
-                    return entry;
-                }
-                entry = (*entry).next;
+        // SAFETY: `candidate` points to an initialized `Entry` valid for this call.
+        let hash = unsafe { (*candidate).hash };
+        // SAFETY: `candidate` is followed by its immutable descriptor bytes for
+        // the duration of this call.
+        let bytes = unsafe { Entry::bytes(candidate) };
+        let head = &mut self.buckets[Self::bucket(hash)];
+        let mut entry = *head;
+        while !entry.is_null() {
+            // SAFETY: every stored `entry` in a bucket is a live initialized `Entry`.
+            let entry_hash = unsafe { (*entry).hash };
+            // SAFETY: every stored `entry` is followed by its immutable
+            // descriptor bytes while in the store.
+            if entry_hash == hash && unsafe { Entry::bytes(entry) } == bytes {
+                // SAFETY: `entry` is a live stored `Entry` in the bucket.
+                let ok = unsafe { Entry::add(entry, bias) };
+                assert!(ok, "stored descriptor refcount overflow or underflow");
+                return entry;
             }
-            (*candidate).next = *head;
-            *head = candidate;
-            candidate
+            // SAFETY: `entry` is a live stored `Entry` in this bucket.
+            entry = unsafe { (*entry).next };
         }
+        // SAFETY: `candidate` is an initialized, unlinked `Entry` uniquely owned
+        // by this call under the store lock.
+        unsafe { (*candidate).next = *head };
+        *head = candidate;
+        candidate
     }
 
     /// Give up `count` references to a stored descriptor.
@@ -203,25 +216,42 @@ impl Store {
         if delta <= 0 {
             return Released::TooMany;
         }
-        // SAFETY: per the contract.
-        unsafe {
-            let references = &(*entry).references;
-            let held = references.load(Ordering::Acquire);
-            if held <= 0 || delta > held {
-                return Released::TooMany;
-            }
-            // Raised only by holders, so it cannot rise from nothing:
-            // a count that reaches zero here stays there.
-            if references.fetch_sub(delta, Ordering::AcqRel) != delta {
-                return Released::Kept;
-            }
-            let mut link = &raw mut self.buckets[Self::bucket((*entry).hash)];
-            while *link != entry {
-                link = &raw mut (**link).next;
-            }
-            *link = (*entry).next;
-            Released::Last
+        // SAFETY: `entry` points to a live stored `Entry` whose `references`
+        // field is an `AtomicIsize`.
+        let references = unsafe { &(*entry).references };
+        let held = references.load(Ordering::Acquire);
+        if held <= 0 || delta > held {
+            return Released::TooMany;
         }
+        // Raised only by holders, so it cannot rise from nothing:
+        // a count that reaches zero here stays there.
+        if references.fetch_sub(delta, Ordering::AcqRel) != delta {
+            return Released::Kept;
+        }
+        // SAFETY: `entry` is a live stored `Entry` whose `hash` is immutable.
+        let hash = unsafe { (*entry).hash };
+        // SAFETY: `entry` is a live stored `Entry` and the store lock serializes
+        // bucket list traversal and mutation.
+        let next_after = unsafe { (*entry).next };
+        let head = &mut self.buckets[Self::bucket(hash)];
+        if *head == entry {
+            *head = next_after;
+        } else {
+            let mut prev = *head;
+            loop {
+                // SAFETY: `prev` is a live stored `Entry` in this bucket;
+                // `entry` is stored here so traversal reaches `entry` before null.
+                let cur = unsafe { (*prev).next };
+                if cur == entry {
+                    // SAFETY: `prev` is a live stored `Entry` and the store lock
+                    // serializes bucket mutation.
+                    unsafe { (*prev).next = next_after };
+                    break;
+                }
+                prev = cur;
+            }
+        }
+        Released::Last
     }
 
     /// Descriptors stored.
@@ -280,6 +310,21 @@ mod tests {
         unsafe { (*entry).references.load(Ordering::Acquire) }
     }
 
+    fn log_entry(store: &mut Store, entry: *mut Entry, bias: usize) -> *mut Entry {
+        // SAFETY: the tests allocate live blocks that outlive the store's use.
+        unsafe { store.log(entry, bias) }
+    }
+
+    fn release_entry(store: &mut Store, entry: *mut Entry, count: usize) -> Released {
+        // SAFETY: `entry` is a live stored block in `store`.
+        unsafe { store.release(entry, count) }
+    }
+
+    fn add_refs(entry: *mut Entry, count: usize) -> bool {
+        // SAFETY: `entry` is a live block allocated by `block`.
+        unsafe { Entry::add(entry, count) }
+    }
+
     #[test]
     fn the_hash_goes_by_the_bytes() {
         assert_eq!(hash(b"owner"), hash(b"owner"));
@@ -301,43 +346,43 @@ mod tests {
     fn equal_bytes_are_stored_once_and_counted() {
         let mut store = Store::new();
         assert!(store.is_empty());
-        // SAFETY: the blocks live until freed below, after release.
-        unsafe {
-            let first = candidate(b"one", 1);
-            assert_eq!(store.log(first, 1), first);
-            assert_eq!(references(first), 1, "made with its references");
-            let again = candidate(b"one", 3);
-            assert_eq!(store.log(again, 3), first, "the stored copy comes back");
-            assert_eq!(references(first), 4);
-            free(again);
-            let other = candidate(b"two", 1);
-            assert_eq!(store.log(other, 1), other);
-            assert_eq!(store.len(), 2);
+        let first = candidate(b"one", 1);
+        assert_eq!(log_entry(&mut store, first, 1), first);
+        assert_eq!(references(first), 1, "made with its references");
+        let again = candidate(b"one", 3);
+        assert_eq!(
+            log_entry(&mut store, again, 3),
+            first,
+            "the stored copy comes back"
+        );
+        assert_eq!(references(first), 4);
+        free(again);
+        let other = candidate(b"two", 1);
+        assert_eq!(log_entry(&mut store, other, 1), other);
+        assert_eq!(store.len(), 2);
 
-            assert!(Entry::add(first, 2));
-            assert_eq!(references(first), 6);
-            assert_eq!(store.release(first, 5), Released::Kept);
-            assert_eq!(store.release(first, 2), Released::TooMany);
-            assert_eq!(references(first), 1, "too many changes nothing");
-            assert_eq!(store.release(first, 1), Released::Last);
-            assert_eq!(store.len(), 1);
-            // Gone from the store: the same bytes are stored anew.
-            let anew = candidate(b"one", 1);
-            assert_eq!(store.log(anew, 1), anew);
-            free(first);
-            assert_eq!(store.release(anew, 1), Released::Last);
-            assert_eq!(store.release(other, 1), Released::Last);
-            free(anew);
-            free(other);
-        }
+        assert!(add_refs(first, 2));
+        assert_eq!(references(first), 6);
+        assert_eq!(release_entry(&mut store, first, 5), Released::Kept);
+        assert_eq!(release_entry(&mut store, first, 2), Released::TooMany);
+        assert_eq!(references(first), 1, "too many changes nothing");
+        assert_eq!(release_entry(&mut store, first, 1), Released::Last);
+        assert_eq!(store.len(), 1);
+        // Gone from the store: the same bytes are stored anew.
+        let anew = candidate(b"one", 1);
+        assert_eq!(log_entry(&mut store, anew, 1), anew);
+        free(first);
+        assert_eq!(release_entry(&mut store, anew, 1), Released::Last);
+        assert_eq!(release_entry(&mut store, other, 1), Released::Last);
+        free(anew);
+        free(other);
         assert!(store.is_empty());
     }
 
     #[test]
     fn a_reference_to_nothing_is_reported() {
         let entry = candidate(b"x", 0);
-        // SAFETY: a live block.
-        assert!(!unsafe { Entry::add(entry, 1) });
+        assert!(!add_refs(entry, 1));
         free(entry);
     }
 
@@ -350,24 +395,21 @@ mod tests {
             .iter()
             .map(|bytes| block(bytes, 7, 1))
             .collect();
-        // SAFETY: the blocks live until freed below.
-        unsafe {
-            for &entry in &entries {
-                assert_eq!(store.log(entry, 1), entry);
-            }
-            assert_eq!(store.len(), 4);
-            let probe = block(b"ab", 7, 1);
-            assert_eq!(store.log(probe, 1), entries[1]);
-            free(probe);
-            assert_eq!(references(entries[1]), 2);
-            // Taken out of the middle, the front and the back of the
-            // bucket's chain.
-            assert_eq!(store.release(entries[1], 2), Released::Last);
-            assert_eq!(store.release(entries[3], 1), Released::Last);
-            assert_eq!(store.release(entries[0], 1), Released::Last);
-            assert_eq!(store.len(), 1);
-            assert_eq!(store.release(entries[2], 1), Released::Last);
+        for &entry in &entries {
+            assert_eq!(log_entry(&mut store, entry, 1), entry);
         }
+        assert_eq!(store.len(), 4);
+        let probe = block(b"ab", 7, 1);
+        assert_eq!(log_entry(&mut store, probe, 1), entries[1]);
+        free(probe);
+        assert_eq!(references(entries[1]), 2);
+        // Taken out of the middle, the front and the back of the
+        // bucket's chain.
+        assert_eq!(release_entry(&mut store, entries[1], 2), Released::Last);
+        assert_eq!(release_entry(&mut store, entries[3], 1), Released::Last);
+        assert_eq!(release_entry(&mut store, entries[0], 1), Released::Last);
+        assert_eq!(store.len(), 1);
+        assert_eq!(release_entry(&mut store, entries[2], 1), Released::Last);
         assert!(store.is_empty());
         for entry in entries {
             free(entry);
@@ -378,31 +420,31 @@ mod tests {
     fn zero_and_overflow_counts_are_rejected_without_corrupting_refcount() {
         let mut store = Store::new();
         let entry = candidate(b"sd", 1);
-        // SAFETY: `entry` is a live block freed after release.
-        unsafe {
-            assert_eq!(store.log(entry, 1), entry);
-            // Zero count must be rejected without altering references.
-            assert!(!Entry::add(entry, 0));
-            assert_eq!(references(entry), 1);
-            assert_eq!(store.release(entry, 0), Released::TooMany);
-            assert_eq!(references(entry), 1);
-            // Counts > isize::MAX must not wrap negative and decrement/increment.
-            let huge = (isize::MAX as usize) + 1;
-            assert!(!Entry::add(entry, huge));
-            assert_eq!(references(entry), 1);
-            assert!(!Entry::add(entry, usize::MAX));
-            assert_eq!(references(entry), 1);
-            assert_eq!(store.release(entry, huge), Released::TooMany);
-            assert_eq!(references(entry), 1);
-            assert_eq!(store.release(entry, usize::MAX), Released::TooMany);
-            assert_eq!(references(entry), 1);
-            // Overflow of held + count must also be rejected.
-            assert!(!Entry::add(entry, isize::MAX as usize));
-            assert_eq!(references(entry), 1);
+        assert_eq!(log_entry(&mut store, entry, 1), entry);
+        // Zero count must be rejected without altering references.
+        assert!(!add_refs(entry, 0));
+        assert_eq!(references(entry), 1);
+        assert_eq!(release_entry(&mut store, entry, 0), Released::TooMany);
+        assert_eq!(references(entry), 1);
+        // Counts > isize::MAX must not wrap negative and decrement/increment.
+        let huge = (isize::MAX as usize) + 1;
+        assert!(!add_refs(entry, huge));
+        assert_eq!(references(entry), 1);
+        assert!(!add_refs(entry, usize::MAX));
+        assert_eq!(references(entry), 1);
+        assert_eq!(release_entry(&mut store, entry, huge), Released::TooMany);
+        assert_eq!(references(entry), 1);
+        assert_eq!(
+            release_entry(&mut store, entry, usize::MAX),
+            Released::TooMany
+        );
+        assert_eq!(references(entry), 1);
+        // Overflow of held + count must also be rejected.
+        assert!(!add_refs(entry, isize::MAX as usize));
+        assert_eq!(references(entry), 1);
 
-            assert_eq!(store.release(entry, 1), Released::Last);
-            free(entry);
-        }
+        assert_eq!(release_entry(&mut store, entry, 1), Released::Last);
+        free(entry);
         assert!(store.is_empty());
     }
 }

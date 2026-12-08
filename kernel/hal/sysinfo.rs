@@ -152,8 +152,9 @@ pub(crate) unsafe extern "C" fn HalQuerySystemInformation(
                         0
                     },
                 };
-                // SAFETY: the caller's buffer, of `needed` bytes.
-                unsafe { list.add(n).write_unaligned(entry) };
+                let slot = list.wrapping_add(n);
+                // SAFETY: `size >= needed` and `n < ports.len()`, so `slot` lies within the caller's writable buffer.
+                unsafe { slot.write_unaligned(entry) };
             }
             let end = BadIoAddress {
                 begin: 0,
@@ -162,8 +163,9 @@ pub(crate) unsafe extern "C" fn HalQuerySystemInformation(
                 reserved: 0,
                 handler: 0,
             };
-            // SAFETY: as above; the last entry.
-            unsafe { list.add(ports.len()).write_unaligned(end) };
+            let end_slot = list.wrapping_add(ports.len());
+            // SAFETY: `size >= needed`, so `end_slot` is the final terminator entry within the caller's buffer.
+            unsafe { end_slot.write_unaligned(end) };
             give(needed);
             STATUS_SUCCESS
         }
@@ -270,12 +272,14 @@ pub(crate) fn test() -> Result<(), &'static str> {
             function: 0,
         };
         super::pci::read(bridge, 0, &mut own);
-        // SAFETY: a local word for the address and for the data.
-        let read = unsafe {
-            aml_pci_ports(0, 0xCF8, 4, &raw mut word) == STATUS_SUCCESS
-                && aml_pci_ports(1, 0xCFC, 2, &raw mut word) == STATUS_SUCCESS
-        };
-        if !read || word as u16 != u16::from_le_bytes(own) {
+        // SAFETY: `word` is a readable/writable local `u32` holding the PCI config address.
+        let addr_status = unsafe { aml_pci_ports(0, 0xCF8, 4, &raw mut word) };
+        // SAFETY: `word` is a readable/writable local `u32` receiving the PCI vendor register.
+        let data_status = unsafe { aml_pci_ports(1, 0xCFC, 2, &raw mut word) };
+        if addr_status != STATUS_SUCCESS
+            || data_status != STATUS_SUCCESS
+            || word as u16 != u16::from_le_bytes(own)
+        {
             return Err("an access the HAL carries out did not read the register");
         }
         // SAFETY: a port the handler does not serve.

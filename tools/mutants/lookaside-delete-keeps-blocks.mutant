@@ -3,4 +3,4 @@
 scenario: aarch64
 fails: ex.lookaside.routines
 file: kernel/executive/lookaside.rs
-remove:             let _ = free.call((entry.cast(),), &Guard::Nothing);
+remove:         let _ = unsafe { free.call((entry.cast(),), &Guard::Nothing) };

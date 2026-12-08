@@ -129,10 +129,12 @@ impl Arena {
     fn get(&self, off: usize) -> Block {
         assert!(off.checked_add(HEADER).is_some_and(|e| e <= self.len));
         let mut h = [0u8; HEADER];
-        // SAFETY: caller verified `off + HEADER <= self.len` and block headers
-        // are exclusively owned by `Arena` (disjoint from live payloads).
+        let src = self.base.wrapping_add(off);
+        // SAFETY: `off + HEADER <= self.len` was asserted above, `src` is inside
+        // the arena, and block headers are exclusively owned by `Arena`
+        // (disjoint from live payloads).
         unsafe {
-            core::ptr::copy_nonoverlapping(self.base.add(off), h.as_mut_ptr(), HEADER);
+            core::ptr::copy_nonoverlapping(src, h.as_mut_ptr(), HEADER);
         }
         let word =
             |i: usize| u32::from_le_bytes([h[4 * i], h[4 * i + 1], h[4 * i + 2], h[4 * i + 3]]);
@@ -154,19 +156,23 @@ impl Arena {
         {
             h[4 * i..4 * i + 4].copy_from_slice(&v.to_le_bytes());
         }
-        // SAFETY: caller verified `off + HEADER <= self.len` and block headers
-        // are exclusively owned by `Arena` (disjoint from live payloads).
+        let dst = self.base.wrapping_add(off);
+        // SAFETY: `off + HEADER <= self.len` was asserted above, `dst` is inside
+        // the arena, and block headers are exclusively owned by `Arena`
+        // (disjoint from live payloads).
         unsafe {
-            core::ptr::copy_nonoverlapping(h.as_ptr(), self.base.add(off), HEADER);
+            core::ptr::copy_nonoverlapping(h.as_ptr(), dst, HEADER);
         }
     }
 
     /// Fill guard bytes `[off, off + count)` via raw pointer.
     fn fill_guard(&mut self, off: usize, count: usize) {
         assert!(off.checked_add(count).is_some_and(|e| e <= self.len));
-        // SAFETY: guard bytes lie outside live payload ranges and inside the arena.
+        let dst = self.base.wrapping_add(off);
+        // SAFETY: `off + count <= self.len` was asserted above, and guard bytes
+        // lie outside live payload ranges and inside the arena.
         unsafe {
-            core::ptr::write_bytes(self.base.add(off), GUARD_BYTE, count);
+            core::ptr::write_bytes(dst, GUARD_BYTE, count);
         }
     }
 
@@ -174,8 +180,10 @@ impl Arena {
     fn guard_intact(&self, off: usize, count: usize) -> bool {
         assert!(off.checked_add(count).is_some_and(|e| e <= self.len));
         for i in 0..count {
-            // SAFETY: guard bytes lie outside live payload ranges and inside the arena.
-            if unsafe { self.base.add(off + i).read() } != GUARD_BYTE {
+            let slot = self.base.wrapping_add(off + i);
+            // SAFETY: `off + i < off + count <= self.len` was asserted above,
+            // and guard bytes lie outside live payload ranges inside the arena.
+            if unsafe { slot.read() } != GUARD_BYTE {
                 return false;
             }
         }
@@ -400,14 +408,16 @@ mod tests {
         reason = "host unit test borrowing a test-owned Arena payload"
     )]
     fn payload(a: &mut Arena, off: usize, len: usize) -> &mut [u8] {
+        let ptr = a.base().wrapping_add(off);
         // SAFETY: `off..off + len` is a live payload owned exclusively for `'m`.
-        unsafe { core::slice::from_raw_parts_mut(a.base().add(off), len) }
+        unsafe { core::slice::from_raw_parts_mut(ptr, len) }
     }
 
     fn write_bytes_at(a: &mut Arena, off: usize, bytes: &[u8]) {
+        let dst = a.base().wrapping_add(off);
         // SAFETY: test helper writing inside `[0, a.len())`.
         unsafe {
-            core::ptr::copy_nonoverlapping(bytes.as_ptr(), a.base().add(off), bytes.len());
+            core::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len());
         }
     }
 
@@ -419,13 +429,14 @@ mod tests {
         // Hold a live exclusive Rust reference to `p`'s payload across further
         // allocator operations on sibling blocks (would be Stacked Borrows UB
         // if `Arena` held `&mut [u8]` over the whole backing buffer).
+        let ptr = a.base().wrapping_add(p);
         #[expect(
             clippy::disallowed_methods,
             reason = "host unit test verifying disjoint Arena payload aliasing"
         )]
         // SAFETY: `p..p + 64` is a live disjoint allocation never touched by
         // `Arena` until `a.free(p)` after `live_p` is dropped.
-        let live_p: &mut [u8] = unsafe { core::slice::from_raw_parts_mut(a.base().add(p), 64) };
+        let live_p: &mut [u8] = unsafe { core::slice::from_raw_parts_mut(ptr, 64) };
         live_p.fill(0xA5);
         let q = a.alloc(32, TAG).unwrap();
         assert_eq!(a.info(p), Ok((64, TAG)));

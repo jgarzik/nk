@@ -126,13 +126,12 @@ fn pool_bytes(bytes: &[u8]) -> usize {
 /// # Safety
 /// `request` is an IRP its caller owns.
 unsafe fn complete_with(request: *mut IRP, answer: usize) -> NTSTATUS {
-    // SAFETY: per the contract.
-    unsafe {
-        match answer {
-            0 => complete(request, STATUS_INSUFFICIENT_RESOURCES, 0),
-            answer => complete(request, STATUS_SUCCESS, answer),
-        }
-    }
+    let (status, info) = match answer {
+        0 => (STATUS_INSUFFICIENT_RESOURCES, 0),
+        answer => (STATUS_SUCCESS, answer),
+    };
+    // SAFETY: `request` is an IRP owned by `complete_with`'s caller.
+    unsafe { complete(request, status, info) }
 }
 
 /// The child's answers. Windows' HAL also hands out three interfaces
@@ -143,30 +142,38 @@ unsafe fn complete_with(request: *mut IRP, answer: usize) -> NTSTATUS {
 /// # Safety
 /// `request` is a Plug and Play IRP at the HAL's location.
 unsafe fn pdo_pnp(request: *mut IRP) -> NTSTATUS {
-    // SAFETY: per the contract.
-    unsafe {
-        let location = (*request).CurrentStackLocation;
-        let parameters = (*location).Parameters;
-        let wide = |text: &str| {
-            text.encode_utf16()
-                .chain([0])
-                .collect::<alloc::vec::Vec<u16>>()
-        };
-        match (*location).MinorFunction {
-            IRP_MN_QUERY_ID => match parameters[0] as u32 {
-                // One string serves both: the device identifier is the
-                // first of the hardware identifiers.
-                BUS_QUERY_DEVICE_ID | BUS_QUERY_HARDWARE_IDS => {
-                    complete_with(request, pool_string(&wide(CHILD_IDS)))
-                }
-                BUS_QUERY_INSTANCE_ID => complete_with(request, pool_string(&wide(CHILD_INSTANCE))),
-                _ => complete_unchanged(request),
-            },
-            IRP_MN_QUERY_CAPABILITIES => {
-                let capabilities = parameters[0] as *mut DEVICE_CAPABILITIES;
-                if (&raw const (*capabilities).Version).read_unaligned() != 1 {
-                    return complete_unchanged(request);
-                }
+    enum Action {
+        Complete(NTSTATUS, usize),
+        CompleteWith(usize),
+        Unchanged,
+    }
+    // SAFETY: `request` is a valid PnP IRP owned by `pdo_pnp`'s caller.
+    let location = unsafe { (*request).CurrentStackLocation };
+    // SAFETY: `location` is the active `IO_STACK_LOCATION` for `request`.
+    let loc = unsafe { location.read() };
+    let parameters = loc.Parameters;
+    let wide = |text: &str| {
+        text.encode_utf16()
+            .chain([0])
+            .collect::<alloc::vec::Vec<u16>>()
+    };
+    let action = match loc.MinorFunction {
+        IRP_MN_QUERY_ID => match parameters[0] as u32 {
+            // One string serves both: the device identifier is the
+            // first of the hardware identifiers.
+            BUS_QUERY_DEVICE_ID | BUS_QUERY_HARDWARE_IDS => {
+                Action::CompleteWith(pool_string(&wide(CHILD_IDS)))
+            }
+            BUS_QUERY_INSTANCE_ID => Action::CompleteWith(pool_string(&wide(CHILD_INSTANCE))),
+            _ => Action::Unchanged,
+        },
+        IRP_MN_QUERY_CAPABILITIES => {
+            let capabilities = parameters[0] as *mut DEVICE_CAPABILITIES;
+            // SAFETY: `IRP_MN_QUERY_CAPABILITIES` supplies a readable/writable `DEVICE_CAPABILITIES` in `Parameters[0]`.
+            let mut caps = unsafe { capabilities.read_unaligned() };
+            if caps.Version != 1 {
+                Action::Unchanged
+            } else {
                 // Unique and silently installed; not lockable,
                 // ejectable, removable, a dock, or usable raw. D0 while
                 // the system works, D3 when it hibernates or shuts down.
@@ -175,48 +182,58 @@ unsafe fn pdo_pnp(request: *mut IRP) -> NTSTATUS {
                     | DEVICE_CAPABILITY_REMOVABLE
                     | DEVICE_CAPABILITY_DOCK_DEVICE
                     | DEVICE_CAPABILITY_RAW_DEVICE_OK;
-                let flags = &raw mut (*capabilities).Flags;
-                flags.write_unaligned(
-                    (flags.read_unaligned() & !CLEARED)
-                        | DEVICE_CAPABILITY_UNIQUE_ID
-                        | DEVICE_CAPABILITY_SILENT_INSTALL,
-                );
-                (&raw mut (*capabilities).Address).write_unaligned(u32::MAX);
-                (&raw mut (*capabilities).UINumber).write_unaligned(u32::MAX);
-                let states = (&raw mut (*capabilities).DeviceState).cast::<u32>();
-                states
-                    .add(POWER_SYSTEM_WORKING as usize)
-                    .write_unaligned(POWER_DEVICE_D0);
+                caps.Flags = (caps.Flags & !CLEARED)
+                    | DEVICE_CAPABILITY_UNIQUE_ID
+                    | DEVICE_CAPABILITY_SILENT_INSTALL;
+                caps.Address = u32::MAX;
+                caps.UINumber = u32::MAX;
+                caps.DeviceState[POWER_SYSTEM_WORKING as usize] = POWER_DEVICE_D0;
                 for state in [POWER_SYSTEM_HIBERNATE, POWER_SYSTEM_SHUTDOWN] {
-                    states.add(state as usize).write_unaligned(POWER_DEVICE_D3);
+                    caps.DeviceState[state as usize] = POWER_DEVICE_D3;
                 }
-                (&raw mut (*capabilities).D1Latency).write_unaligned(0);
-                (&raw mut (*capabilities).D2Latency).write_unaligned(0);
-                (&raw mut (*capabilities).D3Latency).write_unaligned(0);
-                complete(request, STATUS_SUCCESS, 0)
+                caps.D1Latency = 0;
+                caps.D2Latency = 0;
+                caps.D3Latency = 0;
+                // SAFETY: `capabilities` is writable per the `IRP_MN_QUERY_CAPABILITIES` contract.
+                unsafe { capabilities.write_unaligned(caps) };
+                Action::Complete(STATUS_SUCCESS, 0)
             }
-            IRP_MN_QUERY_RESOURCE_REQUIREMENTS => match child_requirements() {
-                Some(list) => complete_with(request, pool_bytes(&list.to_bytes())),
-                None => complete_unchanged(request),
-            },
-            IRP_MN_QUERY_RESOURCES => match child_resources() {
-                Some(list) => complete_with(request, pool_bytes(&list.to_bytes())),
-                None => complete_unchanged(request),
-            },
-            IRP_MN_QUERY_DEVICE_RELATIONS => match parameters[0] as u32 {
-                TARGET_DEVICE_RELATION => {
-                    let own = CHILD.get_or_null();
-                    complete_with(request, relations_of_raw(&[own]))
-                }
-                _ => complete_unchanged(request),
-            },
-            IRP_MN_START_DEVICE
-            | IRP_MN_QUERY_PNP_DEVICE_STATE
-            | IRP_MN_DEVICE_USAGE_NOTIFICATION => {
-                let information = (*request).IoStatus.Information;
-                complete(request, STATUS_SUCCESS, information)
+        }
+        IRP_MN_QUERY_RESOURCE_REQUIREMENTS => match child_requirements() {
+            Some(list) => Action::CompleteWith(pool_bytes(&list.to_bytes())),
+            None => Action::Unchanged,
+        },
+        IRP_MN_QUERY_RESOURCES => match child_resources() {
+            Some(list) => Action::CompleteWith(pool_bytes(&list.to_bytes())),
+            None => Action::Unchanged,
+        },
+        IRP_MN_QUERY_DEVICE_RELATIONS => match parameters[0] as u32 {
+            TARGET_DEVICE_RELATION => {
+                let own = CHILD.get_or_null();
+                // SAFETY: `own` is the live HAL child `DEVICE_OBJECT` initialized by `init`.
+                Action::CompleteWith(unsafe { relations_of_raw(&[own]) })
             }
-            _ => complete_unchanged(request),
+            _ => Action::Unchanged,
+        },
+        IRP_MN_START_DEVICE | IRP_MN_QUERY_PNP_DEVICE_STATE | IRP_MN_DEVICE_USAGE_NOTIFICATION => {
+            // SAFETY: `request` is a valid PnP IRP whose `IoStatus.Information` is initialized.
+            let information = unsafe { (*request).IoStatus.Information };
+            Action::Complete(STATUS_SUCCESS, information)
+        }
+        _ => Action::Unchanged,
+    };
+    match action {
+        Action::Complete(status, information) => {
+            // SAFETY: `request` is owned by `pdo_pnp` and ready for completion.
+            unsafe { complete(request, status, information) }
+        }
+        Action::CompleteWith(answer) => {
+            // SAFETY: `request` is owned by `pdo_pnp` and ready for completion.
+            unsafe { complete_with(request, answer) }
+        }
+        Action::Unchanged => {
+            // SAFETY: `request` is owned by `pdo_pnp` and ready for unchanged completion.
+            unsafe { complete_unchanged(request) }
         }
     }
 }
@@ -226,42 +243,58 @@ unsafe fn pdo_pnp(request: *mut IRP) -> NTSTATUS {
 /// # Safety
 /// Called as a dispatch routine.
 unsafe extern "C" fn dispatch_pnp(device: *mut DEVICE_OBJECT, request: *mut IRP) -> NTSTATUS {
-    // SAFETY: a live request at the HAL's location, for one of its
-    // devices, whose extension `make` set up.
-    unsafe {
-        let extension = (*device).DeviceExtension.cast::<Extension>();
-        if (*extension).kind == Kind::Child {
-            return pdo_pnp(request);
-        }
-        let location = (*request).CurrentStackLocation;
-        let parameters = (*location).Parameters;
-        match ((*location).MinorFunction, parameters[0] as u32) {
-            (IRP_MN_QUERY_DEVICE_RELATIONS, BUS_RELATIONS) => {
-                let child = CHILD.get_or_null();
-                match relations_of_raw(&[child]) {
-                    0 => return complete(request, STATUS_INSUFFICIENT_RESOURCES, 0),
-                    list => {
-                        (*request).IoStatus.Status = STATUS_SUCCESS;
-                        (*request).IoStatus.Information = list;
-                    }
-                }
-            }
-            (IRP_MN_QUERY_ID, BUS_QUERY_HARDWARE_IDS) => {
-                if let Some(id) = arch::hal_hardware_id() {
-                    let list: alloc::vec::Vec<u16> = id.encode_utf16().chain([0, 0]).collect();
-                    match pool_string(&list) {
-                        0 => return complete(request, STATUS_INSUFFICIENT_RESOURCES, 0),
-                        text => {
-                            (*request).IoStatus.Status = STATUS_SUCCESS;
-                            (*request).IoStatus.Information = text;
-                        }
-                    }
-                }
-            }
-            _ => {}
-        }
-        pass_down(extension, request)
+    // SAFETY: `device` is one of the HAL's device objects created by `init`.
+    let extension = unsafe { (*device).DeviceExtension }.cast::<Extension>();
+    // SAFETY: `extension` was initialized with a valid `Extension` during `init`.
+    let kind = unsafe { (*extension).kind };
+    if kind == Kind::Child {
+        // SAFETY: `request` is a live PnP IRP at the HAL child's stack location.
+        return unsafe { pdo_pnp(request) };
     }
+    // SAFETY: `request` is a live PnP IRP at the HAL function device's stack location.
+    let location = unsafe { (*request).CurrentStackLocation };
+    // SAFETY: `location` is the active `IO_STACK_LOCATION` for `request`.
+    let loc = unsafe { location.read() };
+    let updated_info = match (loc.MinorFunction, loc.Parameters[0] as u32) {
+        (IRP_MN_QUERY_DEVICE_RELATIONS, BUS_RELATIONS) => {
+            let child = CHILD.get_or_null();
+            // SAFETY: `child` is the live HAL child `DEVICE_OBJECT` initialized by `init`.
+            match unsafe { relations_of_raw(&[child]) } {
+                0 => Err(STATUS_INSUFFICIENT_RESOURCES),
+                list => Ok(Some(list)),
+            }
+        }
+        (IRP_MN_QUERY_ID, BUS_QUERY_HARDWARE_IDS) => {
+            if let Some(id) = arch::hal_hardware_id() {
+                let list: alloc::vec::Vec<u16> = id.encode_utf16().chain([0, 0]).collect();
+                match pool_string(&list) {
+                    0 => Err(STATUS_INSUFFICIENT_RESOURCES),
+                    text => Ok(Some(text)),
+                }
+            } else {
+                Ok(None)
+            }
+        }
+        _ => Ok(None),
+    };
+    match updated_info {
+        Err(status) => {
+            // SAFETY: `request` is owned by `dispatch_pnp` and ready for error completion.
+            return unsafe { complete(request, status, 0) };
+        }
+        Ok(Some(info)) => {
+            // SAFETY: `request` is a live PnP IRP exclusively owned by this dispatch routine.
+            unsafe {
+                (*request).IoStatus = IO_STATUS_BLOCK {
+                    Status: STATUS_SUCCESS,
+                    Information: info,
+                };
+            }
+        }
+        Ok(None) => {}
+    }
+    // SAFETY: `extension` is the HAL function device's extension and `request` is at its location.
+    unsafe { pass_down(extension, request) }
 }
 
 /// Pass `request` to the device the HAL's function device is attached
@@ -270,16 +303,16 @@ unsafe extern "C" fn dispatch_pnp(device: *mut DEVICE_OBJECT, request: *mut IRP)
 /// # Safety
 /// `extension` is the function device's; `request` is at its location.
 unsafe fn pass_down(extension: *mut Extension, request: *mut IRP) -> NTSTATUS {
-    // SAFETY: per the contract.
-    unsafe {
-        (*request).CurrentLocation += 1;
-        (*request).CurrentStackLocation = (*request).CurrentStackLocation.add(1);
-        irp::call_driver(
-            (*extension).lower,
-            request,
-            &crate::kcore::seh::Guard::Nothing,
-        )
-    }
+    // SAFETY: `request` is owned by `pass_down`'s caller; skipping this stack location increments `CurrentLocation`.
+    unsafe { (*request).CurrentLocation += 1 };
+    // SAFETY: `request` is owned by `pass_down`'s caller; reading `CurrentStackLocation` to advance by 1 slot.
+    let next_location = unsafe { (*request).CurrentStackLocation }.wrapping_add(1);
+    // SAFETY: `request` is owned by `pass_down`'s caller; updating `CurrentStackLocation` to skip this stack slot.
+    unsafe { (*request).CurrentStackLocation = next_location };
+    // SAFETY: `extension` is the function device's initialized `Extension`.
+    let lower = unsafe { (*extension).lower };
+    // SAFETY: `lower` is the attached lower device and `request` is prepared for `IoCallDriver`.
+    unsafe { irp::call_driver(lower, request, &crate::kcore::seh::Guard::Nothing) }
 }
 
 /// The HAL's dispatch routine for power requests: the child has no
@@ -289,14 +322,16 @@ unsafe fn pass_down(extension: *mut Extension, request: *mut IRP) -> NTSTATUS {
 /// Called as a dispatch routine.
 unsafe extern "C" fn dispatch_power(device: *mut DEVICE_OBJECT, request: *mut IRP) -> NTSTATUS {
     // `PoStartNextPowerIrp` is a no-op since Vista.
-    // SAFETY: as in `dispatch_pnp`.
-    unsafe {
-        let extension = (*device).DeviceExtension.cast::<Extension>();
-        if (*extension).kind == Kind::Child {
-            complete_unchanged(request)
-        } else {
-            pass_down(extension, request)
-        }
+    // SAFETY: `device` is one of the HAL's device objects created by `init`.
+    let extension = unsafe { (*device).DeviceExtension }.cast::<Extension>();
+    // SAFETY: `extension` was initialized with a valid `Extension` during `init`.
+    let kind = unsafe { (*extension).kind };
+    if kind == Kind::Child {
+        // SAFETY: `request` is a live power IRP owned by `dispatch_power`.
+        unsafe { complete_unchanged(request) }
+    } else {
+        // SAFETY: `extension` is the HAL function device's extension and `request` is at its location.
+        unsafe { pass_down(extension, request) }
     }
 }
 
@@ -305,10 +340,13 @@ unsafe extern "C" fn dispatch_power(device: *mut DEVICE_OBJECT, request: *mut IR
 /// any driver starts.
 pub(crate) fn init() -> Result<(), &'static str> {
     let driver = driver::builtin(SERVICE, |object| {
-        // SAFETY: the driver object being set up.
+        // SAFETY: `object` is the freshly created `DRIVER_OBJECT` being initialized by `driver::builtin`.
         unsafe {
             (*object).MajorFunction[usize::from(IRP_MJ_PNP)] =
                 crate::kcore::seh::DriverFn::some(dispatch_pnp);
+        }
+        // SAFETY: `object` is the freshly created `DRIVER_OBJECT` being initialized by `driver::builtin`.
+        unsafe {
             (*object).MajorFunction[usize::from(IRP_MJ_POWER)] =
                 crate::kcore::seh::DriverFn::some(dispatch_power);
         }
@@ -330,16 +368,14 @@ pub(crate) fn init() -> Result<(), &'static str> {
         }) else {
             return Err("a device of the HAL's could not be made");
         };
-        // SAFETY: the device just made and its extension, which nothing
-        // else knows yet.
+        // SAFETY: `made` is the freshly created `DEVICE_OBJECT` with a `size_of::<Extension>()` extension.
+        let ext = unsafe { (*made).DeviceExtension }.cast::<Extension>();
+        // SAFETY: `ext` is uniquely owned and sized for `Extension`.
         unsafe {
-            (*made)
-                .DeviceExtension
-                .cast::<Extension>()
-                .write(Extension {
-                    kind,
-                    lower: core::ptr::null_mut(),
-                });
+            ext.write(Extension {
+                kind,
+                lower: core::ptr::null_mut(),
+            });
         }
         Ok(made)
     };
@@ -348,21 +384,22 @@ pub(crate) fn init() -> Result<(), &'static str> {
         Kind::Child,
         crate::pnp::root::FILE_AUTOGENERATED_DEVICE_NAME,
     )?;
-    // SAFETY: devices just made; the function device is attached while
-    // it is still initialising, as a driver's `AddDevice` does it, and
-    // both are opened for requests after.
-    unsafe {
-        let lower = device::attach_to_stack(
-            &device::DevPtr::from_raw(function),
-            &device::DevPtr::from_raw(reported),
-        );
-        if lower.is_null() {
-            return Err("the HAL's device could not be attached");
-        }
-        (*(*function).DeviceExtension.cast::<Extension>()).lower = lower;
-        device::clear_device_flags(function, DO_DEVICE_INITIALIZING);
-        device::clear_device_flags(child, DO_DEVICE_INITIALIZING);
+    // SAFETY: `function` is a live `DEVICE_OBJECT` created above.
+    let fn_dev = unsafe { device::DevPtr::from_raw(function) };
+    // SAFETY: `reported` is a live `DEVICE_OBJECT` reported by PnP above.
+    let rep_dev = unsafe { device::DevPtr::from_raw(reported) };
+    let lower = device::attach_to_stack(&fn_dev, &rep_dev);
+    if lower.is_null() {
+        return Err("the HAL's device could not be attached");
     }
+    // SAFETY: `function` is a live `DEVICE_OBJECT` whose extension was initialized by `make`.
+    let fn_ext = unsafe { (*function).DeviceExtension }.cast::<Extension>();
+    // SAFETY: `fn_ext` is uniquely owned while `function` still has `DO_DEVICE_INITIALIZING` set.
+    unsafe { (*fn_ext).lower = lower };
+    // SAFETY: `function` is a live `DEVICE_OBJECT` created above.
+    unsafe { device::clear_device_flags(function, DO_DEVICE_INITIALIZING) };
+    // SAFETY: `child` is a live `DEVICE_OBJECT` created above.
+    unsafe { device::clear_device_flags(child, DO_DEVICE_INITIALIZING) };
     REPORTED.init(reported);
     CHILD.init(child);
     Ok(())

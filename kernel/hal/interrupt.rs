@@ -443,14 +443,16 @@ pub(crate) unsafe extern "C" fn HalAddInterruptRemapping(
     count: u32,
 ) -> NTSTATUS {
     for at in 0..count as usize {
-        // SAFETY: per the contract; the driver's memory is read once,
-        // by value, and one word of it written.
-        let data = unsafe {
-            let entry = vectors.add(at);
-            let remap = (&raw mut (*entry).IntRemapInfo).cast::<u32>();
-            remap.write_unaligned(remap.read_unaligned() & !(1 << 30));
-            entry.read_unaligned()
-        };
+        let entry = vectors.wrapping_add(at);
+        // SAFETY: `at < count`, so `entry` points to a readable `INTERRUPT_VECTOR_DATA`
+        // per `HalAddInterruptRemapping`'s contract.
+        let mut data = unsafe { entry.read_unaligned() };
+        data.IntRemapInfo[0] &= !(1 << 30);
+        let remap = entry
+            .wrapping_byte_add(core::mem::offset_of!(INTERRUPT_VECTOR_DATA, IntRemapInfo))
+            .cast::<u32>();
+        // SAFETY: `at < count`, so `remap` points to the writable `IntRemapInfo[0]` word of `entry`.
+        unsafe { remap.write_unaligned(data.IntRemapInfo[0]) };
         if data.Type != INTERRUPT_CONNECTION_CONTROLLER_INPUT {
             crate::debug::bugcheck(format_args!(
                 "HalAddInterruptRemapping: NK does not implement the arbiter's placing of an \
@@ -569,17 +571,14 @@ pub(crate) fn init() {
 /// asks it, through the slot at Windows' offset, for the first line a
 /// controller has and for one no controller has.
 pub(crate) fn version_test() -> Result<(), &'static str> {
-    // SAFETY: the slot holds `HalInterruptGetApicVersion`, of this type.
-    let version: extern "C" fn(u32) -> u32 = unsafe {
-        core::mem::transmute(
-            super::dispatch::HalAcpiDispatchTable
-                .address()
-                .cast::<u8>()
-                .add(0x40)
-                .cast::<*const ()>()
-                .read(),
-        )
-    };
+    let version_slot = super::dispatch::HalAcpiDispatchTable
+        .address()
+        .wrapping_byte_add(0x40)
+        .cast::<*const ()>();
+    // SAFETY: offset 0x40 in `HalAcpiDispatchTable` is an initialized routine-pointer slot.
+    let version_raw = unsafe { version_slot.read() };
+    // SAFETY: the slot at offset 0x40 holds `HalInterruptGetApicVersion` of this type.
+    let version: extern "C" fn(u32) -> u32 = unsafe { core::mem::transmute(version_raw) };
     let Some((base, count)) = ({
         let mut state = STATE.lock();
         (0..64).find_map(|gsi| state.controller.line_set(gsi))
@@ -597,17 +596,14 @@ pub(crate) fn version_test() -> Result<(), &'static str> {
     if version(0xFFFF_0000) != 0xF000_0000 {
         return Err("a version was made up for lines no controller has");
     }
-    // SAFETY: the slot holds `HalIsInterruptTypeSecondary`, of this type.
-    let secondary: extern "C" fn(u32, u32) -> u8 = unsafe {
-        core::mem::transmute(
-            super::dispatch::HalPrivateDispatchTable
-                .address()
-                .cast::<u8>()
-                .add(0x1f0)
-                .cast::<*const ()>()
-                .read(),
-        )
-    };
+    let secondary_slot = super::dispatch::HalPrivateDispatchTable
+        .address()
+        .wrapping_byte_add(0x1f0)
+        .cast::<*const ()>();
+    // SAFETY: offset 0x1f0 in `HalPrivateDispatchTable` is an initialized routine-pointer slot.
+    let secondary_raw = unsafe { secondary_slot.read() };
+    // SAFETY: the slot at offset 0x1f0 holds `HalIsInterruptTypeSecondary` of this type.
+    let secondary: extern "C" fn(u32, u32) -> u8 = unsafe { core::mem::transmute(secondary_raw) };
     if secondary(0, base) != 0 || secondary(0, u32::MAX) != 0 {
         return Err("a line was called secondary on a machine with no secondary controller");
     }
@@ -623,17 +619,14 @@ pub(crate) fn version_test() -> Result<(), &'static str> {
 pub(crate) fn arbiter_test() -> Result<bool, &'static str> {
     type Add =
         unsafe extern "C" fn(u32, u32, usize, u8, *mut INTERRUPT_VECTOR_DATA, u32) -> NTSTATUS;
-    // SAFETY: the slot holds `HalAddInterruptRemapping`, of this type.
-    let add: Add = unsafe {
-        core::mem::transmute(
-            super::dispatch::HalPrivateDispatchTable
-                .address()
-                .cast::<u8>()
-                .add(0x200)
-                .cast::<*const ()>()
-                .read(),
-        )
-    };
+    let add_slot = super::dispatch::HalPrivateDispatchTable
+        .address()
+        .wrapping_byte_add(0x200)
+        .cast::<*const ()>();
+    // SAFETY: offset 0x200 in `HalPrivateDispatchTable` is an initialized routine-pointer slot.
+    let add_raw = unsafe { add_slot.read() };
+    // SAFETY: the slot at offset 0x200 holds `HalAddInterruptRemapping` matching `Add`.
+    let add: Add = unsafe { core::mem::transmute(add_raw) };
     // The last line of the first controller that no translation uses.
     let free = {
         let mut state = STATE.lock();

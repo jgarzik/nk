@@ -263,25 +263,21 @@ pub(crate) unsafe extern "C" fn KeFindConfigurationEntry(
             continue;
         }
         visited += 1;
-        // SAFETY: per the contract, `node` is a valid tree node.
-        let (n_class, n_type, n_key, n_child, n_sibling) = unsafe {
-            (
-                (&raw const (*node).ComponentEntry.Class).read_unaligned(),
-                (&raw const (*node).ComponentEntry.Type).read_unaligned(),
-                (&raw const (*node).ComponentEntry.Key).read_unaligned(),
-                (&raw const (*node).Child).read_unaligned(),
-                (&raw const (*node).Sibling).read_unaligned(),
-            )
-        };
-        if n_class == class && n_type == kind && want_key.is_none_or(|k| n_key == k) {
+        // SAFETY: `node` is a non-null node in a valid `CONFIGURATION_COMPONENT_DATA` tree
+        // provided by `KeFindConfigurationEntry`'s caller.
+        let entry = unsafe { node.read_unaligned() };
+        if entry.ComponentEntry.Class == class
+            && entry.ComponentEntry.Type == kind
+            && want_key.is_none_or(|k| entry.ComponentEntry.Key == k)
+        {
             return node;
         }
         // Push sibling first so child is visited before sibling (pre-order DFS).
-        if !n_sibling.is_null() {
-            stack.push(n_sibling);
+        if !entry.Sibling.is_null() {
+            stack.push(entry.Sibling);
         }
-        if !n_child.is_null() {
-            stack.push(n_child);
+        if !entry.Child.is_null() {
+            stack.push(entry.Child);
         }
     }
     core::ptr::null_mut()

@@ -105,11 +105,9 @@ impl ConfigState {
     unsafe fn copy_out(&mut self, function: Function, offset: u32, len: u32, to: *mut u8) {
         for piece in pci::pieces(offset, len) {
             let value = self.get(function, piece).unwrap_or(u32::MAX).to_le_bytes();
-            // SAFETY: the piece lies in the `len` bytes per caller contract.
-            unsafe {
-                to.add((piece.offset - offset) as usize)
-                    .copy_from_nonoverlapping(value.as_ptr(), usize::from(piece.width));
-            }
+            let dst = to.wrapping_add((piece.offset - offset) as usize);
+            // SAFETY: `piece` lies within `[offset, offset + len)`, and `to` is valid for `len` bytes of writes per `copy_out`'s contract.
+            unsafe { dst.copy_from_nonoverlapping(value.as_ptr(), usize::from(piece.width)) };
         }
     }
 
@@ -120,11 +118,9 @@ impl ConfigState {
     unsafe fn copy_in(&mut self, function: Function, offset: u32, len: u32, from: *const u8) {
         for piece in pci::pieces(offset, len) {
             let mut value = [0u8; 4];
-            // SAFETY: the piece lies in the `len` bytes per caller contract.
-            unsafe {
-                from.add((piece.offset - offset) as usize)
-                    .copy_to_nonoverlapping(value.as_mut_ptr(), usize::from(piece.width));
-            }
+            let src = from.wrapping_add((piece.offset - offset) as usize);
+            // SAFETY: `piece` lies within `[offset, offset + len)`, and `from` is valid for `len` bytes of reads per `copy_in`'s contract.
+            unsafe { src.copy_to_nonoverlapping(value.as_mut_ptr(), usize::from(piece.width)) };
             let _ = self.put(function, piece, u32::from_le_bytes(value));
         }
     }
@@ -267,12 +263,9 @@ pub(crate) unsafe extern "C" fn HalPciInterfaceReadConfig(
             within
         }
     };
-    // SAFETY: the rest of the caller's buffer.
-    unsafe {
-        buffer
-            .add(read as usize)
-            .write_bytes(0xFF, (length - read) as usize);
-    }
+    let tail = buffer.wrapping_add(read as usize);
+    // SAFETY: `read <= length`, so `tail` has `length - read` writable bytes in the caller's buffer.
+    unsafe { tail.write_bytes(0xFF, (length - read) as usize) };
     length
 }
 
@@ -332,15 +325,12 @@ pub(crate) fn provide() {
 pub(crate) fn interface_test() -> Result<(), &'static str> {
     type Read = unsafe extern "C" fn(*mut c_void, u32, u32, *mut u8, u32, u32) -> u32;
     let slot = |offset: usize| {
-        // SAFETY: the table is pointers after its header.
-        unsafe {
-            super::dispatch::HalAcpiDispatchTable
-                .address()
-                .cast::<u8>()
-                .add(offset)
-                .cast::<*const ()>()
-                .read()
-        }
+        let ptr = super::dispatch::HalAcpiDispatchTable
+            .address()
+            .wrapping_byte_add(offset)
+            .cast::<*const ()>();
+        // SAFETY: `HalAcpiDispatchTable` is a static table of initialized routine pointers.
+        unsafe { ptr.read() }
     };
     // SAFETY: the slot holds `HalPciInterfaceReadConfig`, of this type.
     let read_config: Read = unsafe { core::mem::transmute(slot(0x30)) };

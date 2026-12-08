@@ -3,4 +3,4 @@
 scenario: x86_64
 fails: scenario
 file: kernel/executive/work.rs
-remove:                 (&raw mut (*entry).Flink).write(core::ptr::null_mut());
+remove:                 unsafe { (*entry).Flink = core::ptr::null_mut() };

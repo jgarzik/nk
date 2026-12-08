@@ -4,5 +4,5 @@
 scenario: aarch64
 fails: seh.raise
 file: kernel/arch/aarch64/seh.rs
-replace:     unsafe { dispatcher.NonVolatileRegisters.cast::<u64>().add(10).read() }
+replace:     unsafe { slot.read() }
 with:     _frame

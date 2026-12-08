@@ -351,13 +351,14 @@ pub(crate) unsafe extern "C" fn closing(
 /// # Safety
 /// `body` is a live `Job` with zero remaining references.
 pub(crate) unsafe extern "C" fn deleted(body: *mut c_void) {
-    // SAFETY: exclusive access during object deletion.
-    unsafe {
-        crate::process::silo::clear_properties(body.addr());
-        let job = body.cast::<Job>();
-        let _ = crate::executive::resource::delete((*job).job_lock.as_ptr());
-        core::ptr::drop_in_place(job);
-    }
+    crate::process::silo::clear_properties(body.addr());
+    let job = body.cast::<Job>();
+    // SAFETY: `job` is live with exclusive access during object deletion.
+    let lock_ptr = unsafe { (*job).job_lock.as_ptr() };
+    // SAFETY: `lock_ptr` points to the initialized `ERESOURCE` owned by this deleting `Job`.
+    let _ = unsafe { crate::executive::resource::delete(lock_ptr) };
+    // SAFETY: `job` has zero remaining references and is ready for in-place drop.
+    unsafe { core::ptr::drop_in_place(job) };
 }
 
 /// `PsGetJobLock`: return the `ERESOURCE*` lock of `job`.
