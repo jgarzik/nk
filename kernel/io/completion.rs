@@ -110,7 +110,7 @@ unsafe fn finish_mini_packet(mini_packet: usize) {
         let _ = unsafe { cb.call((mp, ctx), &Guard::Nothing) };
     } else if alloc != 0 {
         // SAFETY: `mp` was pool-allocated by `IoAllocateMiniCompletionPacket` and has no callback to free it.
-        unsafe { crate::memory::pool::free(mp.cast()) }.ok();
+        unsafe { crate::memory::pool::free_checked(mp.cast()) };
     }
 }
 
@@ -728,6 +728,6 @@ pub(crate) unsafe extern "C" fn IoFreeMiniCompletionPacket(
     let allocated = unsafe { (*mini_packet).Allocated };
     if allocated != 0 {
         // SAFETY: `mini_packet` was pool-allocated by `IoAllocateMiniCompletionPacket` and is no longer referenced.
-        unsafe { crate::memory::pool::free(mini_packet.cast()) }.ok();
+        unsafe { crate::memory::pool::free_checked(mini_packet.cast()) };
     }
 }

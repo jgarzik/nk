@@ -199,9 +199,7 @@ pub(crate) unsafe extern "C" fn IoWriteErrorLogEntry(packet: *mut c_void) {
         unsafe { object::object::dereference(driver.cast()) };
     }
     // SAFETY: `entry` was pool-allocated by `IoAllocateErrorLogEntry` and is no longer referenced.
-    if let Err(e) = unsafe { pool::free(entry.cast()) } {
-        debug::bugcheck(format_args!("freeing error-log packet {packet:p}: {e:?}"));
-    }
+    unsafe { pool::free_checked(entry.cast()) };
     OUTSTANDING.fetch_sub(total, Ordering::AcqRel);
 }
 
@@ -241,8 +239,6 @@ pub(crate) unsafe extern "C" fn IoFreeErrorLogEntry(packet: *mut c_void) {
         unsafe { object::object::dereference(driver.cast()) };
     }
     // SAFETY: `entry` was pool-allocated by `IoAllocateErrorLogEntry` and is no longer referenced.
-    if let Err(e) = unsafe { pool::free(entry.cast()) } {
-        debug::bugcheck(format_args!("freeing error-log packet {packet:p}: {e:?}"));
-    }
+    unsafe { pool::free_checked(entry.cast()) };
     OUTSTANDING.fetch_sub(total, Ordering::AcqRel);
 }

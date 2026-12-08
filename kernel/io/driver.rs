@@ -148,14 +148,34 @@ fn counted(s: &mut [u16]) -> UNICODE_STRING {
     }
 }
 
+/// RAII owner for the pool-allocated UTF-16 buffer backing a driver's
+/// `DriverName` and `ServiceKeyName` until ownership transfers to
+/// `DRIVER_OBJECT` (which frees the buffer in [`deleted`]).
+#[must_use]
+struct DriverNameStrings {
+    block: pool::PoolBlock,
+    driver_us: UNICODE_STRING,
+    service_us: UNICODE_STRING,
+}
+
+impl DriverNameStrings {
+    /// Consume the RAII owner and return `(DriverName, ServiceKeyName)` after
+    /// committing the buffer to `DRIVER_OBJECT`.
+    fn into_strings(self) -> (UNICODE_STRING, UNICODE_STRING) {
+        let _ = self.block.into_raw();
+        (self.driver_us, self.service_us)
+    }
+}
+
 /// Allocate a non-paged pool copy of `wide_name` owned by `DRIVER_OBJECT`
-/// (freed in [`deleted`]) and return `(DriverName, ServiceKeyName)` pointing
-/// into that buffer so both strings remain valid as long as any reference to
-/// `DRIVER_OBJECT` exists, even after unload removes the driver [`Record`].
+/// (freed in [`deleted`]) and return an RAII [`DriverNameStrings`] holding
+/// `(DriverName, ServiceKeyName)` pointing into that buffer so both strings
+/// remain valid as long as any reference to `DRIVER_OBJECT` exists, even after
+/// unload removes the driver [`Record`].
 fn alloc_driver_name_strings(
     wide_name: &[u16],
     service_offset: usize,
-) -> Option<(UNICODE_STRING, UNICODE_STRING)> {
+) -> Option<DriverNameStrings> {
     let total_bytes = wide_name.len().checked_mul(2)?;
     let full_bytes = (wide_name.len().saturating_sub(1)) * 2;
     let svc_off = service_offset.min(wide_name.len().saturating_sub(1));
@@ -165,10 +185,8 @@ fn alloc_driver_name_strings(
     let total_u16 = u16::try_from(total_bytes).ok()?;
     let svc_len_u16 = u16::try_from(svc_len).ok()?;
     let svc_max_u16 = u16::try_from(svc_max).ok()?;
-    let raw = pool::alloc(total_bytes, TAG_DRIVER_NAME).cast::<u16>();
-    if raw.is_null() {
-        return None;
-    }
+    let mut block = pool::PoolBlock::try_alloc(total_bytes, TAG_DRIVER_NAME).ok()?;
+    let raw = block.as_mut_ptr().cast::<u16>();
     // SAFETY: `raw` has room for `wide_name.len()` `u16` code units.
     unsafe {
         core::ptr::copy_nonoverlapping(wide_name.as_ptr(), raw, wide_name.len());
@@ -180,12 +198,16 @@ fn alloc_driver_name_strings(
     };
     // SAFETY: `svc_off < wide_name.len()`, so `raw.add(svc_off)` is in-bounds.
     let svc_buf = unsafe { raw.add(svc_off) };
-    let svc_us = UNICODE_STRING {
+    let service_us = UNICODE_STRING {
         Length: svc_len_u16,
         MaximumLength: svc_max_u16,
         Buffer: svc_buf,
     };
-    Some((driver_us, svc_us))
+    Some(DriverNameStrings {
+        block,
+        driver_us,
+        service_us,
+    })
 }
 
 /// The running driver of the service `name`, if it is running.
@@ -497,8 +519,7 @@ pub(super) fn load(
         "\\Driver\\"
     };
     let driver_name = wide(prefix, name);
-    let Some((driver_us, service_us)) = alloc_driver_name_strings(&driver_name, prefix.len())
-    else {
+    let Some(name_strings) = alloc_driver_name_strings(&driver_name, prefix.len()) else {
         // SAFETY: `image` was just loaded and its entry point has not run.
         unsafe { loader::unload(image) };
         return Err(DriverError::NoMemory);
@@ -511,8 +532,6 @@ pub(super) fn load(
     let Some(body) =
         object::object::create_named(&object::object::DRIVER_TYPE, size, object::leaf(path))
     else {
-        // SAFETY: pool block is uniquely owned and no longer referenced.
-        unsafe { pool::free(driver_us.Buffer.cast()) }.ok();
         // SAFETY: `image` was just loaded and its entry point has not run.
         unsafe { loader::unload(image) };
         return Err(DriverError::NoMemory);
@@ -524,8 +543,6 @@ pub(super) fn load(
     // name away before dropping `held`.
     let named = unsafe { object::insert(path, body) };
     if !nt_success(named) {
-        // SAFETY: pool block is uniquely owned and no longer referenced.
-        unsafe { pool::free(driver_us.Buffer.cast()) }.ok();
         drop(held);
         // SAFETY: `image` was just loaded and its entry point has not run.
         unsafe { loader::unload(image) };
@@ -550,6 +567,7 @@ pub(super) fn load(
     // in `driver::deleted`.
     // SAFETY: `object` is a freshly created `DRIVER_OBJECT` not yet published.
     unsafe { attach_image(object, image) };
+    let (driver_us, service_us) = name_strings.into_strings();
     let extension = object.wrapping_add(1).cast::<DRIVER_EXTENSION>();
     // SAFETY: `extension` points to the fresh zeroed `DRIVER_EXTENSION` immediately after `object`.
     unsafe { (*extension).DriverObject = object };
@@ -676,15 +694,13 @@ pub(crate) fn builtin_in(
 ) -> Result<*mut DRIVER_OBJECT, DriverError> {
     let driver_name = wide(prefix, name);
     let service_off = prefix.encode_utf16().count();
-    let (driver_us, service_us) =
+    let name_strings =
         alloc_driver_name_strings(&driver_name, service_off).ok_or(DriverError::NoMemory)?;
     let size = size_of::<DRIVER_OBJECT>() + size_of::<DRIVER_EXTENSION>();
     let path = &driver_name[..driver_name.len() - 1];
     let Some(body) =
         object::object::create_named(&object::object::DRIVER_TYPE, size, object::leaf(path))
     else {
-        // SAFETY: pool block is uniquely owned and no longer referenced.
-        unsafe { pool::free(driver_us.Buffer.cast()) }.ok();
         return Err(DriverError::NoMemory);
     };
     // SAFETY: freshly created `DRIVER_TYPE` object; `held` owns the creator ref.
@@ -694,11 +710,10 @@ pub(crate) fn builtin_in(
     // name away before dropping `held`.
     let named = unsafe { object::insert(path, body) };
     if !nt_success(named) {
-        // SAFETY: pool block is uniquely owned and no longer referenced.
-        unsafe { pool::free(driver_us.Buffer.cast()) }.ok();
         drop(held);
         return Err(DriverError::Name(named));
     }
+    let (driver_us, service_us) = name_strings.into_strings();
     let extension = object.wrapping_add(1).cast::<DRIVER_EXTENSION>();
     // SAFETY: `extension` points to the fresh zeroed `DRIVER_EXTENSION` immediately after `object`.
     unsafe { (*extension).DriverObject = object };
@@ -773,7 +788,7 @@ pub(crate) unsafe extern "C" fn IoCreateDriver(
     // Drop `name_str` before the SEH-guarded init call so an unwinding
     // `initialization_function` cannot leak its heap buffer.
     drop(name_str);
-    let Some((driver_us, service_us)) = alloc_driver_name_strings(&wide_name, service_off) else {
+    let Some(name_strings) = alloc_driver_name_strings(&wide_name, service_off) else {
         return STATUS_INSUFFICIENT_RESOURCES;
     };
     let size = size_of::<DRIVER_OBJECT>() + size_of::<DRIVER_EXTENSION>();
@@ -781,8 +796,6 @@ pub(crate) unsafe extern "C" fn IoCreateDriver(
     let Some(body) =
         object::object::create_named(&object::object::DRIVER_TYPE, size, object::leaf(path))
     else {
-        // SAFETY: pool block is uniquely owned and no longer referenced.
-        unsafe { pool::free(driver_us.Buffer.cast()) }.ok();
         return STATUS_INSUFFICIENT_RESOURCES;
     };
     // SAFETY: freshly created `DRIVER_TYPE` object; `held` owns the creator ref.
@@ -791,11 +804,10 @@ pub(crate) unsafe extern "C" fn IoCreateDriver(
     // SAFETY: newly created named `DRIVER_TYPE` object.
     let named = unsafe { object::insert(path, body) };
     if !nt_success(named) {
-        // SAFETY: pool block is uniquely owned and no longer referenced.
-        unsafe { pool::free(driver_us.Buffer.cast()) }.ok();
         drop(held);
         return named;
     }
+    let (driver_us, service_us) = name_strings.into_strings();
     let extension = object.wrapping_add(1).cast::<DRIVER_EXTENSION>();
     // SAFETY: `extension` points to the fresh zeroed `DRIVER_EXTENSION` immediately after `object`.
     unsafe { (*extension).DriverObject = object };
@@ -1094,15 +1106,12 @@ pub(crate) fn with_initializing_driver<R>(
     probe: impl FnOnce(*mut DRIVER_OBJECT) -> R,
 ) -> Result<R, DriverError> {
     let driver_name = wide("\\Driver\\", name);
-    let (driver_us, service_us) =
-        alloc_driver_name_strings(&driver_name, 8).ok_or(DriverError::NoMemory)?;
+    let name_strings = alloc_driver_name_strings(&driver_name, 8).ok_or(DriverError::NoMemory)?;
     let size = size_of::<DRIVER_OBJECT>() + size_of::<DRIVER_EXTENSION>();
     let path = &driver_name[..driver_name.len() - 1];
     let Some(body) =
         object::object::create_named(&object::object::DRIVER_TYPE, size, object::leaf(path))
     else {
-        // SAFETY: pool block is uniquely owned and no longer referenced.
-        unsafe { pool::free(driver_us.Buffer.cast()) }.ok();
         return Err(DriverError::NoMemory);
     };
     // SAFETY: freshly created `DRIVER_TYPE` object; `held` owns the creator ref.
@@ -1111,11 +1120,10 @@ pub(crate) fn with_initializing_driver<R>(
     // SAFETY: fresh named object.
     let named = unsafe { object::insert(path, body) };
     if !nt_success(named) {
-        // SAFETY: pool block is uniquely owned and no longer referenced.
-        unsafe { pool::free(driver_us.Buffer.cast()) }.ok();
         drop(held);
         return Err(DriverError::Name(named));
     }
+    let (driver_us, service_us) = name_strings.into_strings();
     let registry_path = wide(
         "\\Registry\\Machine\\System\\CurrentControlSet\\Services\\",
         name,
@@ -1315,10 +1323,10 @@ pub(crate) unsafe extern "C" fn IoAllocateDriverObjectExtension(
         return STATUS_INSUFFICIENT_RESOURCES;
     }
     let total = size_of::<IO_CLIENT_EXTENSION>() + size as usize;
-    let new = pool::alloc_zeroed(total, TAG_EXTENSION).cast::<IO_CLIENT_EXTENSION>();
-    if new.is_null() {
+    let Ok(mut new_block) = pool::PoolBlock::try_alloc_zeroed(total, TAG_EXTENSION) else {
         return STATUS_INSUFFICIENT_RESOURCES;
-    }
+    };
+    let new = new_block.as_mut_ptr().cast::<IO_CLIENT_EXTENSION>();
     // SAFETY: `new` is a fresh zeroed `IO_CLIENT_EXTENSION` pool allocation.
     unsafe { (*new).ClientIdentificationAddress = id };
     let taken = {
@@ -1352,10 +1360,9 @@ pub(crate) unsafe extern "C" fn IoAllocateDriverObjectExtension(
         !other.is_null()
     };
     if taken {
-        // SAFETY: `new` was never published and is uniquely owned.
-        unsafe { pool::free(new.cast()) }.ok();
         return STATUS_OBJECT_NAME_COLLISION;
     }
+    let _ = new_block.into_raw();
     let payload = new.wrapping_add(1).cast();
     // SAFETY: caller guarantees `extension` is writable.
     unsafe { extension.write(payload) };
@@ -1428,7 +1435,7 @@ pub(crate) unsafe extern "C" fn deleted(body: *mut c_void) {
             // SAFETY: `this` is an `IO_CLIENT_EXTENSION` allocated by `IoAllocateDriverObjectExtension`.
             next = unsafe { (*this).NextExtension };
             // SAFETY: `this` is uniquely owned during driver deletion.
-            unsafe { pool::free(this.cast()) }.ok();
+            unsafe { pool::free_checked(this.cast()) };
         }
         // SAFETY: `extension` belongs exclusively to `driver` during deletion.
         let callbacks = unsafe { (*extension).FsFilterCallbacks };
@@ -1436,12 +1443,12 @@ pub(crate) unsafe extern "C" fn deleted(body: *mut c_void) {
         unsafe { (*extension).FsFilterCallbacks = core::ptr::null_mut() };
         if !callbacks.is_null() {
             // SAFETY: `callbacks` was pool-allocated for this driver and is uniquely owned during deletion.
-            unsafe { pool::free(callbacks.cast()) }.ok();
+            unsafe { pool::free_checked(callbacks.cast()) };
         }
     }
     if !name_buf.is_null() {
         // SAFETY: `name_buf` came from `alloc_driver_name_strings` and is uniquely owned during deletion.
-        unsafe { pool::free(name_buf.cast()) }.ok();
+        unsafe { pool::free_checked(name_buf.cast()) };
     }
     // SAFETY: `DRIVER_TYPE` registered `own_front = DRIVER_EXT_FRONT`.
     let ext_ptr = unsafe { object::object::own_record(body.cast()) }.cast::<NkDriverExt>();

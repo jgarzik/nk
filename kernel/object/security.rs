@@ -566,7 +566,7 @@ pub(crate) unsafe extern "C" fn ObGetObjectSecurity(
         return STATUS_INSUFFICIENT_RESOURCES;
     };
     // SAFETY: caller guarantees `security_descriptor` is writable.
-    unsafe { security_descriptor.write_unaligned(default_sd.cast()) };
+    unsafe { security_descriptor.write_unaligned(default_sd.into_raw().cast()) };
     // SAFETY: caller guarantees `memory_allocated` is writable.
     unsafe { memory_allocated.write(1) };
     STATUS_SUCCESS

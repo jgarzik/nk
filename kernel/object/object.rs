@@ -1662,7 +1662,7 @@ pub(crate) unsafe extern "C" fn ObSetSecurityDescriptorInfo(
                     let Some(def) = crate::security::default_device_sd() else {
                         return STATUS_INSUFFICIENT_RESOURCES;
                     };
-                    (core::ptr::null_mut(), def, true)
+                    (core::ptr::null_mut(), def.into_raw(), true)
                 }
             };
             let mut working: *mut c_void = old_ref.cast();

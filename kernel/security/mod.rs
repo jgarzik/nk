@@ -1811,20 +1811,13 @@ pub(crate) unsafe extern "C" fn RtlReplaceSidInSd(
 
 impl Copies {
     /// A self-relative descriptor of `parts` in a fresh pool block.
-    fn block(parts: &Parts<'_>) -> Option<*mut u8> {
+    fn block(parts: &Parts<'_>) -> Option<pool::PoolBlock> {
         let needed = parts.relative_length();
-        let block = pool::alloc(needed, TAG);
-        if block.is_null() {
-            return None;
-        }
+        let mut block = pool::PoolBlock::try_alloc(needed, TAG).ok()?;
         // SAFETY: the block is fresh, `needed` bytes long, and the
         // kernel's own until it is returned.
-        let Some(mut dst) = (unsafe { crate::foreign::ForeignSliceMut::from_raw(block, needed) })
-        else {
-            // SAFETY: fresh pool block just allocated above.
-            unsafe { pool::free(block) }.ok();
-            return None;
-        };
+        let mut dst =
+            unsafe { crate::foreign::ForeignSliceMut::from_raw(block.as_mut_ptr(), needed) }?;
         let written = parts.write_relative_to(&mut dst);
         debug_assert_eq!(written, Ok(needed));
         Some(block)
@@ -1880,9 +1873,8 @@ pub(crate) fn query_security_object(
         filtered
     } else if let Some(def) = default_device_sd() {
         // SAFETY: `def` is a fresh pool self-relative SD from `default_device_sd()`.
-        let b = unsafe { Copies::of(def.cast()) }.and_then(|c| encode_filtered(&c));
-        // SAFETY: `def` was pool-allocated by `default_device_sd()` and is no longer used.
-        unsafe { pool::free(def) }.ok();
+        let b = unsafe { Copies::of(def.as_ptr()) }.and_then(|c| encode_filtered(&c));
+        drop(def);
         b.ok_or(STATUS_INSUFFICIENT_RESOURCES)?
     } else {
         return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
@@ -2120,9 +2112,9 @@ pub(crate) fn set_security_object(
     let (body, _) = handle::reference_for(handle.as_u64(), None, req_access, rq)?;
     let kblock = Copies::block(&captured.parts()).ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
     // SAFETY: `body` is referenced and `kblock` is a validated self-relative kernel SD.
-    let st = unsafe { set_object_security_by_pointer(body.cast(), information, kblock.cast()) };
-    // SAFETY: pool block is uniquely owned and no longer referenced.
-    unsafe { pool::free(kblock) }.ok();
+    let st =
+        unsafe { set_object_security_by_pointer(body.cast(), information, kblock.as_ptr().cast()) };
+    drop(kblock);
     NtSuccess::from_status(st)
 }
 
@@ -2181,6 +2173,7 @@ pub(crate) unsafe fn merge_sd_block(
             Copies::of(old)?
         };
         Copies::block(&old.parts().replaced(&new.parts(), information))
+            .map(pool::PoolBlock::into_raw)
     }
 }
 
@@ -2523,7 +2516,7 @@ pub(crate) unsafe extern "C" fn ObSetSecurityObjectByPointer(
 /// block (`IopCreateDefaultDeviceSecurityDescriptor`): Owner `SYSTEM`, Group
 /// `SYSTEM`, DACL granting `SYSTEM` and `Administrators` `GENERIC_ALL` and
 /// `Everyone` `GENERIC_READ | GENERIC_EXECUTE`. Returns `None` without memory.
-pub(crate) fn default_device_sd() -> Option<*mut u8> {
+pub(crate) fn default_device_sd() -> Option<pool::PoolBlock> {
     let map = nk_ntabi::io::FILE_GENERIC_MAPPING;
     let all = map.GenericAll;
     let read_exec = map.GenericRead | map.GenericExecute;
@@ -2555,7 +2548,7 @@ pub(crate) fn default_device_sd() -> Option<*mut u8> {
 /// `sd` points to a security descriptor whose parts are where it says.
 pub(crate) unsafe fn capture(sd: *const u8) -> Option<*mut u8> {
     // SAFETY: per the contract.
-    unsafe { Copies::block(&Copies::of(sd)?.parts()) }
+    unsafe { Copies::block(&Copies::of(sd)?.parts()).map(pool::PoolBlock::into_raw) }
 }
 
 /// `SeCaptureSecurityDescriptor`: give the caller a descriptor it can

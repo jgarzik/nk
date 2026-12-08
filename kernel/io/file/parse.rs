@@ -1455,7 +1455,7 @@ pub(crate) unsafe extern "C" fn deleted(object: *mut c_void) {
         let sfio_entries = core::mem::take(&mut *unsafe { (*ext_ptr).sfio.lock() });
         for (_, data) in sfio_entries {
             // SAFETY: `data` was pool-allocated for this file's SFIO entry and is uniquely owned.
-            unsafe { pool::free(core::ptr::with_exposed_provenance_mut(data)) }.ok();
+            unsafe { pool::free_checked(core::ptr::with_exposed_provenance_mut(data)) };
         }
         // SAFETY: `ext_ptr` is exclusively owned during deletion.
         let hint = unsafe {
@@ -1487,13 +1487,13 @@ pub(crate) unsafe extern "C" fn deleted(object: *mut c_void) {
             unsafe { object::dereference(port.cast()) };
         }
         // SAFETY: `comp_ctx` was pool-allocated and is uniquely owned after swap.
-        unsafe { pool::free(comp_ctx.cast()) }.ok();
+        unsafe { pool::free_checked(comp_ctx.cast()) };
     }
     // SAFETY: `file` is exclusively owned during deletion.
     let name = unsafe { (*file).FileName.Buffer };
     if !name.is_null() {
         // SAFETY: `name` is the I/O manager's or driver's pool-allocated `FileName.Buffer`.
-        unsafe { pool::free(name.cast()) }.ok();
+        unsafe { pool::free_checked(name.cast()) };
     }
     // SAFETY: `file` is exclusively owned during deletion.
     unsafe { (*file).Type = 0 };
@@ -1538,7 +1538,7 @@ pub(crate) unsafe extern "C" fn IoReplaceFileObjectName(
     unsafe { (*file_object).FileName = new_us };
     if !old.is_null() {
         // SAFETY: `old` was the previous pool-allocated `FileName.Buffer` and is no longer referenced.
-        unsafe { pool::free(old.cast()) }.ok();
+        unsafe { pool::free_checked(old.cast()) };
     }
     STATUS_SUCCESS
 }

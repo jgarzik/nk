@@ -327,9 +327,7 @@ pub(crate) unsafe fn free_mdl(mdl: *mut MDL) {
         unsafe { unmap_locked_pages(None, mdl) };
     }
     // SAFETY: pool block is uniquely owned and no longer referenced.
-    if let Err(e) = unsafe { pool::free(mdl.cast()) } {
-        debug::bugcheck(format_args!("IoFreeMdl: {mdl:p}: {e:?}"));
-    }
+    unsafe { pool::free_checked(mdl.cast()) };
 }
 
 /// `IoFreeMdl`. The pages must have been unlocked first. A partial

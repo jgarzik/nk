@@ -707,14 +707,14 @@ pub(crate) unsafe fn set_completion_context(
         Ok(found) => found,
         Err(st) => return st,
     };
-    let ctx = pool::alloc_zeroed(size_of::<IO_COMPLETION_CONTEXT>(), TAG_COMPLETION_CTX)
-        .cast::<IO_COMPLETION_CONTEXT>();
-    if ctx.is_null() {
+    let Ok(mut ctx_block) =
+        pool::PoolBlock::try_alloc_zeroed(size_of::<IO_COMPLETION_CONTEXT>(), TAG_COMPLETION_CTX)
+    else {
         return STATUS_INSUFFICIENT_RESOURCES;
-    }
-    let port_raw = port_ref.into_raw();
+    };
+    let ctx = ctx_block.as_mut_ptr().cast::<IO_COMPLETION_CONTEXT>();
     // SAFETY: `ctx` is fresh pool storage exclusively owned until published below.
-    unsafe { (*ctx).Port = port_raw.cast() };
+    unsafe { (*ctx).Port = port_ref.cast() };
     // SAFETY: `ctx` is fresh pool storage exclusively owned until published below.
     unsafe { (*ctx).Key = key };
     // SAFETY: `ctx` is fresh pool storage exclusively owned until published below.
@@ -730,12 +730,10 @@ pub(crate) unsafe fn set_completion_context(
     }
     .is_ok();
     if !published {
-        // SAFETY: balances `port_ref.into_raw()` because publication failed.
-        unsafe { object::dereference(port_raw) };
-        // SAFETY: `ctx` was never published and is uniquely owned.
-        unsafe { pool::free(ctx.cast()) }.ok();
         return STATUS_INVALID_PARAMETER;
     }
+    let _ = port_ref.into_raw();
+    let _ = ctx_block.into_raw();
     STATUS_SUCCESS
 }
 

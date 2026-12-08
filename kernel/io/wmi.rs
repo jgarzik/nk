@@ -102,10 +102,10 @@ fn ask(device: &ObRef<DEVICE_OBJECT>, update: bool) {
     let mut size = FIRST_BUFFER;
     loop {
         // Not zeroed, as on Windows.
-        let buffer = pool::alloc(size, TAG);
-        if buffer.is_null() {
+        let Ok(mut block) = pool::PoolBlock::try_alloc(size, TAG) else {
             return;
-        }
+        };
+        let buffer = block.as_mut_ptr();
         // SAFETY: `device` owns a live OB reference; the buffer is `size` bytes.
         // A request its driver kept keeps the buffer too: it is left to the
         // driver, and nothing more is asked.
@@ -119,6 +119,7 @@ fn ask(device: &ObRef<DEVICE_OBJECT>, update: bool) {
                 answer => answer.map(|(status, written)| (IRP_MN_REGINFO_EX, status, written)),
             };
         let Some((minor, status, written)) = answered else {
+            let _ = block.into_raw();
             return;
         };
         let needs_more = status == STATUS_BUFFER_TOO_SMALL || written == NEEDED_ONLY;
@@ -135,8 +136,7 @@ fn ask(device: &ObRef<DEVICE_OBJECT>, update: bool) {
             // SAFETY: all `length` bytes were initialized by `copy_nonoverlapping` above.
             unsafe { reply.set_len(length) };
         }
-        // SAFETY: pool block is uniquely owned and no longer referenced.
-        unsafe { pool::free(buffer) }.ok();
+        drop(block);
         if needs_more {
             let needed = reply
                 .first_chunk::<NEEDED_ONLY>()
@@ -682,10 +682,10 @@ pub(crate) unsafe extern "C" fn IoWMIQuerySingleInstance(
         return STATUS_WMI_INSTANCE_NOT_FOUND;
     }
     for (prov_ref, prov_id) in providers {
-        let buf = pool::alloc_zeroed(buf_size, TAG);
-        if buf.is_null() {
+        let Ok(mut block) = pool::PoolBlock::try_alloc_zeroed(buf_size, TAG) else {
             return STATUS_INSUFFICIENT_RESOURCES;
-        }
+        };
+        let buf = block.as_mut_ptr();
         let hdr = buf.cast::<WNODE_HEADER>();
         // SAFETY: `guid` is a 16-byte `[u8; 16]` array matching `GUID`'s size.
         let guid_val = unsafe { guid.as_ptr().cast::<GUID>().read_unaligned() };
@@ -723,20 +723,18 @@ pub(crate) unsafe extern "C" fn IoWMIQuerySingleInstance(
             unsafe { send_query(dev, IRP_MN_QUERY_SINGLE_INSTANCE, &guid, buf, buf_size) };
         let Some((status, written)) = answered else {
             // `send_query` intentionally leaked the uncompleted IRP whose
-            // `SystemBuffer` points at `buf`; do not free `buf` here or a
-            // tardy driver touching `SystemBuffer` would hit a UAF.
+            // `SystemBuffer` points at `buf`; transfer ownership so a tardy
+            // driver touching `SystemBuffer` never hits a UAF.
+            let _ = block.into_raw();
             return STATUS_UNSUCCESSFUL;
         };
         if status == STATUS_WMI_INSTANCE_NOT_FOUND || status == STATUS_WMI_GUID_NOT_FOUND {
-            // SAFETY: pool block is uniquely owned and no longer referenced.
-            unsafe { pool::free(buf) }.ok();
             continue;
         }
         if status == STATUS_BUFFER_TOO_SMALL || written == NEEDED_ONLY {
             // SAFETY: `buf` holds at least 4 bytes.
             let needed = unsafe { buf.cast::<u32>().read_unaligned() };
-            // SAFETY: pool block is uniquely owned and no longer referenced.
-            unsafe { pool::free(buf) }.ok();
+            drop(block);
             // SAFETY: per the contract.
             unsafe { in_out_buffer_size.write_unaligned(needed) };
             return STATUS_BUFFER_TOO_SMALL;
@@ -745,8 +743,7 @@ pub(crate) unsafe extern "C" fn IoWMIQuerySingleInstance(
             let total = written.min(buf_size);
             let total_u32 = u32::try_from(total).unwrap_or(u32::MAX);
             if total > caller_size || out_buffer.is_null() {
-                // SAFETY: pool block is uniquely owned and no longer referenced.
-                unsafe { pool::free(buf) }.ok();
+                drop(block);
                 // SAFETY: per the contract.
                 unsafe { in_out_buffer_size.write_unaligned(total_u32) };
                 return STATUS_BUFFER_TOO_SMALL;
@@ -757,12 +754,8 @@ pub(crate) unsafe extern "C" fn IoWMIQuerySingleInstance(
             }
             // SAFETY: caller guarantees non-null `in_out_buffer_size` is writable.
             unsafe { in_out_buffer_size.write_unaligned(total_u32) };
-            // SAFETY: pool block is uniquely owned and no longer referenced.
-            unsafe { pool::free(buf) }.ok();
             return STATUS_SUCCESS;
         }
-        // SAFETY: pool block is uniquely owned and no longer referenced.
-        unsafe { pool::free(buf) }.ok();
         return status;
     }
     STATUS_WMI_INSTANCE_NOT_FOUND
@@ -799,10 +792,10 @@ pub(crate) unsafe extern "C" fn IoWMIQueryAllData(
         return STATUS_INVALID_PARAMETER;
     };
     for (prov_ref, prov_id) in providers {
-        let buf = pool::alloc_zeroed(buf_size, TAG);
-        if buf.is_null() {
+        let Ok(mut block) = pool::PoolBlock::try_alloc_zeroed(buf_size, TAG) else {
             return STATUS_INSUFFICIENT_RESOURCES;
-        }
+        };
+        let buf = block.as_mut_ptr();
         let hdr = buf.cast::<WNODE_HEADER>();
         // SAFETY: `guid` is a 16-byte `[u8; 16]` array matching `GUID`'s size.
         let guid_val = unsafe { guid.as_ptr().cast::<GUID>().read_unaligned() };
@@ -822,20 +815,18 @@ pub(crate) unsafe extern "C" fn IoWMIQueryAllData(
         let answered = unsafe { send_query(dev, IRP_MN_QUERY_ALL_DATA, &guid, buf, buf_size) };
         let Some((status, written)) = answered else {
             // `send_query` intentionally leaked the uncompleted IRP whose
-            // `SystemBuffer` points at `buf`; do not free `buf` here or a
-            // tardy driver touching `SystemBuffer` would hit a UAF.
+            // `SystemBuffer` points at `buf`; transfer ownership so a tardy
+            // driver touching `SystemBuffer` never hits a UAF.
+            let _ = block.into_raw();
             return STATUS_UNSUCCESSFUL;
         };
         if status == STATUS_WMI_GUID_NOT_FOUND || status == STATUS_WMI_INSTANCE_NOT_FOUND {
-            // SAFETY: pool block is uniquely owned and no longer referenced.
-            unsafe { pool::free(buf) }.ok();
             continue;
         }
         if status == STATUS_BUFFER_TOO_SMALL || written == NEEDED_ONLY {
             // SAFETY: `buf` holds at least 4 bytes.
             let needed = unsafe { buf.cast::<u32>().read_unaligned() };
-            // SAFETY: pool block is uniquely owned and no longer referenced.
-            unsafe { pool::free(buf) }.ok();
+            drop(block);
             // SAFETY: per the contract.
             unsafe { in_out_buffer_size.write_unaligned(needed) };
             return STATUS_BUFFER_TOO_SMALL;
@@ -844,8 +835,7 @@ pub(crate) unsafe extern "C" fn IoWMIQueryAllData(
             let total = written.min(buf_size);
             let total_u32 = u32::try_from(total).unwrap_or(u32::MAX);
             if total > caller_size || out_buffer.is_null() {
-                // SAFETY: pool block is uniquely owned and no longer referenced.
-                unsafe { pool::free(buf) }.ok();
+                drop(block);
                 // SAFETY: per the contract.
                 unsafe { in_out_buffer_size.write_unaligned(total_u32) };
                 return STATUS_BUFFER_TOO_SMALL;
@@ -856,12 +846,8 @@ pub(crate) unsafe extern "C" fn IoWMIQueryAllData(
             }
             // SAFETY: caller guarantees non-null `in_out_buffer_size` is writable.
             unsafe { in_out_buffer_size.write_unaligned(total_u32) };
-            // SAFETY: pool block is uniquely owned and no longer referenced.
-            unsafe { pool::free(buf) }.ok();
             return STATUS_SUCCESS;
         }
-        // SAFETY: pool block is uniquely owned and no longer referenced.
-        unsafe { pool::free(buf) }.ok();
         return status;
     }
     STATUS_WMI_INSTANCE_NOT_FOUND
@@ -984,10 +970,10 @@ pub(crate) unsafe extern "C" fn IoWMIExecuteMethod(
         return STATUS_WMI_INSTANCE_NOT_FOUND;
     }
     for (prov_ref, prov_id) in providers {
-        let buf = pool::alloc_zeroed(buf_size, TAG);
-        if buf.is_null() {
+        let Ok(mut block) = pool::PoolBlock::try_alloc_zeroed(buf_size, TAG) else {
             return STATUS_INSUFFICIENT_RESOURCES;
-        }
+        };
+        let buf = block.as_mut_ptr();
         let hdr = buf.cast::<WNODE_HEADER>();
         // SAFETY: `guid` is a 16-byte `[u8; 16]` array matching `GUID`'s size.
         let guid_val = unsafe { guid.as_ptr().cast::<GUID>().read_unaligned() };
@@ -1034,20 +1020,18 @@ pub(crate) unsafe extern "C" fn IoWMIExecuteMethod(
         let answered = unsafe { send_query(dev, IRP_MN_EXECUTE_METHOD, &guid, buf, buf_size) };
         let Some((status, written)) = answered else {
             // `send_query` intentionally leaked the uncompleted IRP whose
-            // `SystemBuffer` points at `buf`; do not free `buf` here or a
-            // tardy driver touching `SystemBuffer` would hit a UAF.
+            // `SystemBuffer` points at `buf`; transfer ownership so a tardy
+            // driver touching `SystemBuffer` never hits a UAF.
+            let _ = block.into_raw();
             return STATUS_UNSUCCESSFUL;
         };
         if status == STATUS_WMI_INSTANCE_NOT_FOUND || status == STATUS_WMI_GUID_NOT_FOUND {
-            // SAFETY: pool block is uniquely owned and no longer referenced.
-            unsafe { pool::free(buf) }.ok();
             continue;
         }
         if status == STATUS_BUFFER_TOO_SMALL || written == NEEDED_ONLY {
             // SAFETY: `buf` holds at least 4 bytes.
             let needed = unsafe { buf.cast::<u32>().read_unaligned() };
-            // SAFETY: pool block is uniquely owned and no longer referenced.
-            unsafe { pool::free(buf) }.ok();
+            drop(block);
             let out_need = needed.saturating_sub(data_off_u32);
             // SAFETY: per the contract.
             unsafe { out_buffer_size.write_unaligned(out_need) };
@@ -1062,16 +1046,13 @@ pub(crate) unsafe extern "C" fn IoWMIExecuteMethod(
             let out_len_u32 = unsafe { out_len_slot.read_unaligned() };
             let out_len = out_len_u32 as usize;
             if out_len > caller_out_size || (out_len > 0 && in_out_buffer.is_null()) {
-                // SAFETY: pool block is uniquely owned and no longer referenced.
-                unsafe { pool::free(buf) }.ok();
+                drop(block);
                 // SAFETY: per the contract.
                 unsafe { out_buffer_size.write_unaligned(out_len_u32) };
                 return STATUS_BUFFER_TOO_SMALL;
             }
             if out_len > 0 {
                 if out_off.saturating_add(out_len) > buf_size {
-                    // SAFETY: pool block is uniquely owned and no longer referenced.
-                    unsafe { pool::free(buf) }.ok();
                     return STATUS_UNSUCCESSFUL;
                 }
                 let src = buf.wrapping_add(out_off);
@@ -1081,12 +1062,8 @@ pub(crate) unsafe extern "C" fn IoWMIExecuteMethod(
             }
             // SAFETY: per the contract.
             unsafe { out_buffer_size.write_unaligned(out_len_u32) };
-            // SAFETY: pool block is uniquely owned and no longer referenced.
-            unsafe { pool::free(buf) }.ok();
             return STATUS_SUCCESS;
         }
-        // SAFETY: pool block is uniquely owned and no longer referenced.
-        unsafe { pool::free(buf) }.ok();
         return status;
     }
     STATUS_WMI_INSTANCE_NOT_FOUND
