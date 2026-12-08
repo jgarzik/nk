@@ -106,7 +106,7 @@ pub(crate) extern "C" fn HalAcpiGetAllTables() -> *mut c_void {
         Err(first) => {
             // Another caller made it meanwhile: theirs is the list.
             // SAFETY: pool block is uniquely owned and no longer referenced.
-            unsafe { crate::memory::pool::free(list.cast()) }.ok();
+            unsafe { crate::memory::pool::free_checked(list.cast()) };
             first
         }
     }

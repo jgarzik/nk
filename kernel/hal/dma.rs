@@ -280,11 +280,7 @@ unsafe extern "C" fn PutDmaAdapter(adapter: *mut DMA_ADAPTER) {
     // SAFETY: `block` points to an initialized `Block` allocated by `get_adapter`.
     unsafe { core::ptr::drop_in_place(block.cast::<Block>()) };
     // SAFETY: `block` was allocated by `pool::alloc` in `get_adapter` and dropped above.
-    if unsafe { pool::free(block.cast()) }.is_err() {
-        crate::debug::bugcheck(format_args!(
-            "PutDmaAdapter: {adapter:p} is not a DMA adapter"
-        ));
-    }
+    unsafe { pool::free_checked(block.cast()) };
 }
 
 /// Contiguous memory the adapter's device reaches, between `lowest` and
@@ -1079,7 +1075,7 @@ unsafe extern "C" fn GetScatterGatherList(
         }
         Err(status) => {
             // SAFETY: `buffer` was allocated by `pool::alloc` above and `build` failed so it is unreferenced.
-            unsafe { pool::free(buffer) }.ok();
+            unsafe { pool::free_checked(buffer.cast()) };
             status
         }
     }
@@ -1138,11 +1134,7 @@ unsafe extern "C" fn PutScatterGatherList(
     unsafe { (*record).magic = 0 };
     if !rec.allocated.is_null() {
         // SAFETY: `rec.allocated` was allocated by `pool::alloc` in `GetScatterGatherList`/`GetScatterGatherListEx`.
-        if unsafe { pool::free(rec.allocated) }.is_err() {
-            crate::debug::bugcheck(format_args!(
-                "PutScatterGatherList: {list:p} was freed already"
-            ));
-        }
+        unsafe { pool::free_checked(rec.allocated.cast()) };
     }
 }
 
@@ -2123,7 +2115,7 @@ unsafe extern "C" fn GetScatterGatherListEx(
         }
         Err(status) => {
             // SAFETY: `buffer` was allocated by `pool::alloc` above and `build_offset` failed so it is unreferenced.
-            unsafe { pool::free(buffer) }.ok();
+            unsafe { pool::free_checked(buffer.cast()) };
             status
         }
     }

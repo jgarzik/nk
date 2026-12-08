@@ -81,8 +81,7 @@ unsafe fn log(descriptor: *const u8, length: usize, bias: usize) -> Option<*mut 
     let stored = unsafe { STORE.lock().log(block, bias) };
     if stored != block {
         // SAFETY: `block` was not stored and is uniquely owned by this call.
-        let freed = unsafe { pool::free(block.cast()) };
-        debug_assert!(freed.is_ok());
+        unsafe { pool::free_checked(block.cast()) };
     }
     Some(Entry::descriptor(stored))
 }
@@ -111,8 +110,7 @@ pub(super) unsafe fn release_many(descriptor: *mut u8, count: usize) {
         Released::Kept => {}
         Released::Last => {
             // SAFETY: `entry` left `STORE` on the last reference and is uniquely owned.
-            let freed = unsafe { pool::free(entry.cast()) };
-            debug_assert!(freed.is_ok());
+            unsafe { pool::free_checked(entry.cast()) };
         }
         Released::TooMany => corrupt(),
     }
@@ -587,8 +585,7 @@ pub(crate) unsafe extern "C" fn ObReleaseObjectSecurity(
     }
     if memory_allocated != 0 {
         // SAFETY: pool block is uniquely owned and no longer referenced.
-        let freed = unsafe { pool::free(security_descriptor.cast()) };
-        debug_assert!(freed.is_ok());
+        unsafe { pool::free_checked(security_descriptor) };
     } else {
         // SAFETY: per the contract, a reference from `reference`.
         unsafe { release(security_descriptor.cast()) };

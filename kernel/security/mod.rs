@@ -2792,7 +2792,7 @@ pub(crate) unsafe extern "C" fn SeReleaseSecurityDescriptor(
         && (access_mode != nk_ntabi::io::KERNEL_MODE || capture_if_kernel != 0)
     {
         // SAFETY: pool block is uniquely owned and no longer referenced.
-        unsafe { crate::memory::pool::free(captured_sd.cast()) }.ok();
+        unsafe { crate::memory::pool::free_checked(captured_sd.cast()) };
     }
 }
 
@@ -2804,7 +2804,7 @@ pub(crate) unsafe extern "C" fn SeReleaseSecurityDescriptor(
 pub(crate) unsafe extern "C" fn LsaFreeReturnBuffer(buffer: *mut c_void) -> NTSTATUS {
     if !buffer.is_null() {
         // SAFETY: pool block is uniquely owned and no longer referenced.
-        unsafe { crate::memory::pool::free(buffer.cast()) }.ok();
+        unsafe { crate::memory::pool::free_checked(buffer.cast()) };
     }
     STATUS_SUCCESS
 }

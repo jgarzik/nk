@@ -445,11 +445,7 @@ pub(crate) unsafe fn connect(connection: &Connection) -> Result<*mut KINTERRUPT,
 /// `interrupt` came from [`connect`] and is not in a chain.
 unsafe fn free(interrupt: *mut KINTERRUPT) {
     // SAFETY: pool block is uniquely owned and no longer referenced.
-    if unsafe { pool::free(interrupt.cast()) }.is_err() {
-        crate::debug::bugcheck(format_args!(
-            "{interrupt:p} is not an interrupt object to free"
-        ));
-    }
+    unsafe { pool::free_checked(interrupt.cast()) };
 }
 
 /// Link `interrupt` into its vector's chain, so its routine is called;

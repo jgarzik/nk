@@ -1682,7 +1682,7 @@ pub(crate) unsafe extern "C" fn ObSetSecurityDescriptorInfo(
             let release_old = || {
                 if used_default {
                     // SAFETY: pool block is uniquely owned and no longer referenced.
-                    unsafe { pool::free(old_ref) }.ok();
+                    unsafe { pool::free_checked(old_ref.cast()) };
                 } else {
                     // SAFETY: matches `super::security::reference(body)` above.
                     unsafe { super::security::release_many(old_ref, 1) };
@@ -2523,8 +2523,7 @@ unsafe fn delete(body: *mut u8) {
     // SAFETY: `body` is uniquely owned with zero references.
     let blk = unsafe { block(body) };
     // SAFETY: `blk` is the pool allocation base of `body`, now unreferenced.
-    let freed = unsafe { pool::free(blk) };
-    debug_assert!(freed.is_ok());
+    unsafe { pool::free_checked(blk.cast()) };
 }
 
 /// Captured creation state attached to `OBJECT_HEADER.ObjectCreateInfo`
@@ -4295,8 +4294,7 @@ fn create_in_place_opt<T: SafeBody, I: ObInit<T>>(
             // SAFETY: `body` was never published (`Reserved` is still 0) and is uniquely owned.
             let blk = unsafe { block(body) };
             // SAFETY: `InitSlot` / `Initialized` dropped any placed value before returning `Err`.
-            let freed = unsafe { pool::free(blk) };
-            debug_assert!(freed.is_ok());
+            unsafe { pool::free_checked(blk.cast()) };
             Err(err)
         }
     }

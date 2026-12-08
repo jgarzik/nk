@@ -123,11 +123,12 @@ fn tell(ids: &[u64], class: &[u8; 16], link: &str, arrived: bool) {
     };
     let str_len = max_len.saturating_sub(2);
     let bytes = size_of::<DEVICE_INTERFACE_CHANGE_NOTIFICATION>() + size_of::<UNICODE_STRING>();
-    let block = pool::alloc_zeroed(bytes, super::TAG);
-    if block.is_null() {
+    let Ok(mut block) = pool::PoolBlock::try_alloc_zeroed(bytes, super::TAG) else {
         return;
-    }
-    let structure = block.cast::<DEVICE_INTERFACE_CHANGE_NOTIFICATION>();
+    };
+    let structure = block
+        .as_mut_ptr()
+        .cast::<DEVICE_INTERFACE_CHANGE_NOTIFICATION>();
     let string = structure.wrapping_add(1).cast::<UNICODE_STRING>();
     // SAFETY: `string` lies inside the fresh zeroed pool block behind `structure`;
     // `name` outlives the synchronous callbacks below.
@@ -156,8 +157,6 @@ fn tell(ids: &[u64], class: &[u8; 16], link: &str, arrived: bool) {
     for &id in ids {
         call(id, EVENT_CATEGORY_DEVICE_INTERFACE_CHANGE, structure.cast());
     }
-    // SAFETY: pool block is uniquely owned and no longer referenced.
-    unsafe { pool::free(block) }.ok();
 }
 
 /// One queued asynchronous PnP notification delivered in strict FIFO order.
@@ -231,10 +230,13 @@ unsafe extern "C" fn drain_queue(parameter: *mut c_void) {
                 tell(&ids, &class, &link, arrived);
             }
             NotifyEvent::TargetRemoval { targets } => {
-                let block =
-                    pool::alloc_zeroed(size_of::<TARGET_DEVICE_REMOVAL_NOTIFICATION>(), super::TAG);
-                if !block.is_null() {
-                    let notif = block.cast::<TARGET_DEVICE_REMOVAL_NOTIFICATION>();
+                if let Ok(mut block) = pool::PoolBlock::try_alloc_zeroed(
+                    size_of::<TARGET_DEVICE_REMOVAL_NOTIFICATION>(),
+                    super::TAG,
+                ) {
+                    let notif = block
+                        .as_mut_ptr()
+                        .cast::<TARGET_DEVICE_REMOVAL_NOTIFICATION>();
                     for &(id, file) in &targets {
                         // SAFETY: freshly allocated notification block.
                         unsafe {
@@ -249,8 +251,6 @@ unsafe extern "C" fn drain_queue(parameter: *mut c_void) {
                         }
                         call(id, EVENT_CATEGORY_TARGET_DEVICE_CHANGE, notif.cast());
                     }
-                    // SAFETY: pool block is uniquely owned and no longer referenced.
-                    unsafe { pool::free(block) }.ok();
                 }
             }
         }
@@ -703,7 +703,7 @@ impl Drop for ReportGuard {
         // SAFETY: `self.device` holds the +1 OB reference taken in `report`.
         unsafe { object::dereference(self.device as *mut u8) };
         // SAFETY: `self.block` is the uniquely owned pool allocation.
-        unsafe { pool::free(self.block) }.ok();
+        unsafe { pool::free_checked(self.block.cast()) };
     }
 }
 

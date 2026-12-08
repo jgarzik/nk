@@ -113,6 +113,13 @@ RAW_REGION_ALLOWED_FILES = frozenset(
         "kernel/fsrtl/acquire.rs",
     }
 )
+RAW_POOL_FREE_RE = re.compile(r"\bpool::free\s*\(")
+RAW_POOL_FREE_ALLOWED_FILES = frozenset(
+    {
+        "kernel/memory/pool.rs",
+        "kernel/rt.rs",
+    }
+)
 INTERIOR_SVC_THUNK_RE = re.compile(
     r"(?:\bsyscall::(?:zw|nt|zw_export|nt_export)\b"
     r"|\bsyscall::\{(?:\{[^{}]*\}|[^{}])*\b(?:zw|nt|zw_export|nt_export)\b)"
@@ -1142,6 +1149,28 @@ def check_cfg_target_arch(repo: pathlib.Path) -> list[str]:
     return errors
 
 
+def check_pool_free_confinement(repo: pathlib.Path) -> list[str]:
+    """Confine raw `pool::free(...)` calls to `kernel/memory/pool.rs` and `kernel/rt.rs`."""
+    errors: list[str] = []
+    kernel_dir = repo / "kernel"
+    if not kernel_dir.exists():
+        return errors
+    for path in sorted(kernel_dir.rglob("*.rs")):
+        rel = path.relative_to(repo)
+        rel_str = rel.as_posix()
+        if is_selftest_file(rel_str) or rel_str in RAW_POOL_FREE_ALLOWED_FILES:
+            continue
+        raw = path.read_text(encoding="utf-8")
+        code = mask_cfg_test_items(raw, strip_comments_and_strings(raw))
+        for m in RAW_POOL_FREE_RE.finditer(code):
+            lineno = code[: m.start()].count("\n") + 1
+            errors.append(
+                f"pool-free-confinement: `{rel_str}:{lineno}` calls `pool::free(...)` "
+                "(use `PoolBox`/`PoolBlock`/`PoolVec` or `pool::free_checked` instead)"
+            )
+    return errors
+
+
 def check_region_guard_confinement(repo: pathlib.Path) -> list[str]:
     """Confine raw `{enter,leave}_{critical,guarded}_region` calls to `kcore`, `fsrtl/acquire.rs` SEH-undo callbacks, and `extern \"C\"` WDK export edges."""
     errors: list[str] = []
@@ -1659,6 +1688,7 @@ def run_all_checks(
     errors.extend(check_cfg_target_arch(repo))
     errors.extend(check_arch_set_irql_confinement(repo))
     errors.extend(check_region_guard_confinement(repo))
+    errors.extend(check_pool_free_confinement(repo))
     errors.extend(check_no_interior_svc_thunks(repo))
     errors.extend(check_no_mode_escape_hatches(repo))
     errors.extend(check_review_id_tags(repo))

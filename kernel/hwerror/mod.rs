@@ -192,7 +192,7 @@ fn add(
         packets.map(|p| p.expose_provenance()),
     ) else {
         // SAFETY: pool block is uniquely owned and no longer referenced.
-        unsafe { pool::free(block.cast()) }.ok();
+        unsafe { pool::free_checked(block.cast()) };
         return (STATUS_INSUFFICIENT_RESOURCES, none);
     };
     // Keep the source in `WHEA_ERR_SRC_STATE_STOPPED` until `Initialize`
@@ -254,7 +254,7 @@ fn add(
     } else {
         SOURCES.lock().table.forget(id);
         // SAFETY: pool block is uniquely owned and no longer referenced.
-        unsafe { pool::free(block.cast()) }.ok();
+        unsafe { pool::free_checked(block.cast()) };
         (status, none)
     }
 }
@@ -302,7 +302,7 @@ fn free_packets(buffer: *mut u8, states: *mut u8) {
     for block in [buffer, states] {
         if !block.is_null() {
             // SAFETY: pool block is uniquely owned and no longer referenced.
-            unsafe { pool::free(block) }.ok();
+            unsafe { pool::free_checked(block.cast()) };
         }
     }
 }

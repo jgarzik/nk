@@ -316,7 +316,7 @@ unsafe fn grow(resource: *mut ERESOURCE, may_wait: bool) -> bool {
     };
     if !stale.is_null() {
         // SAFETY: `stale` is either the superseded `OwnerTable` or our unused `fresh` allocation.
-        unsafe { pool::free(stale.cast()) }.ok();
+        unsafe { pool::free_checked(stale.cast()) };
     }
     true
 }
@@ -497,7 +497,7 @@ pub(crate) unsafe fn delete(resource: *mut ERESOURCE) -> NTSTATUS {
     };
     if !table.is_null() {
         // SAFETY: `table` is the kernel-allocated `OwnerTable` just detached from `resource`.
-        unsafe { pool::free(table.cast()) }.ok();
+        unsafe { pool::free_checked(table.cast()) };
     }
     STATUS_SUCCESS
 }

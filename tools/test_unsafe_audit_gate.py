@@ -670,6 +670,22 @@ class UnsafeAuditGateTests(unittest.TestCase):
             self.assertEqual(len(errs), 2)
             self.assertTrue(all("region-guard-confinement" in e for e in errs))
 
+    def test_pool_free_confinement_rejects_raw_pool_free(self) -> None:
+        with scratch_dir() as tmp:
+            repo = make_repo(
+                pathlib.Path(tmp),
+                {
+                    "kernel/rt.rs": "fn dealloc(p: *mut u8) { let _ = unsafe { pool::free(p) }; }\n",
+                    "kernel/foo/bar.rs": (
+                        "fn bad(p: *mut u8) { unsafe { pool::free(p) }.ok(); }\n"
+                        "fn good(p: *mut u8) { unsafe { pool::free_checked(p.cast()) }; }\n"
+                    ),
+                },
+            )
+            errs = gate.check_pool_free_confinement(repo)
+            self.assertEqual(len(errs), 1)
+            self.assertIn("pool-free-confinement", errs[0])
+
 
 if __name__ == "__main__":
     unittest.main()

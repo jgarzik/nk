@@ -340,9 +340,7 @@ impl Drop for InPageOwned {
             // SAFETY: last reference dropped; `block` is exclusively owned here.
             unsafe { &mut *block }.mdl.unmap_system();
             // SAFETY: `block` was allocated via `pool::alloc_zeroed` and has no remaining refs.
-            if let Err(e) = unsafe { pool::free(block.cast()) } {
-                crate::debug::bugcheck(format_args!("mm: freeing an in-page block: {e:?}"));
-            }
+            unsafe { pool::free_checked(block.cast()) };
         }
     }
 }

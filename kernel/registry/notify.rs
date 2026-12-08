@@ -197,8 +197,7 @@ pub(crate) unsafe extern "C" fn CmRegisterMachineHiveLoadedNotification(
                 // SAFETY: callback unwound before returning; clear caller output handle.
                 unsafe { self.handle_out.write_unaligned(core::ptr::null_mut()) };
                 // SAFETY: pool cookie was allocated exclusively in `CmRegisterMachineHiveLoadedNotification`.
-                let freed = unsafe { pool::free(ptr) };
-                debug_assert!(freed.is_ok());
+                unsafe { pool::free_checked(ptr.cast()) };
             }
         }
     }
@@ -231,8 +230,7 @@ pub(crate) unsafe extern "C" fn CmRegisterMachineHiveLoadedNotification(
 pub(crate) unsafe extern "C" fn CmUnregisterMachineHiveLoadedNotification(handle: *mut c_void) {
     if !handle.is_null() {
         // SAFETY: per the contract.
-        let freed = unsafe { pool::free(handle.cast()) };
-        debug_assert!(freed.is_ok());
+        unsafe { pool::free_checked(handle.cast()) };
     }
 }
 

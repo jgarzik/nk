@@ -40,11 +40,7 @@ pub(crate) fn alloc(bytes: usize, lowest: u64, highest: u64, boundary: u64) -> *
 /// has no remaining live references or DMA accesses.
 pub(crate) unsafe fn free(base: *mut u8) {
     // SAFETY: per the contract.
-    if unsafe { pool::free(base) }.is_err() {
-        crate::debug::bugcheck(format_args!(
-            "0x000000C2 BAD_POOL_CALLER: free of {base:p}, which is not live contiguous memory"
-        ));
-    }
+    unsafe { pool::free_checked(base.cast()) };
 }
 
 /// [`MmAllocateContiguousNodeMemory`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-mmallocatecontiguousnodememory).

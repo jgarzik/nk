@@ -1121,7 +1121,7 @@ impl Drop for Handed {
     fn drop(&mut self) {
         if !self.0.is_null() {
             // SAFETY: pool block is uniquely owned and no longer referenced.
-            unsafe { crate::memory::pool::free(self.0) }.ok();
+            unsafe { crate::memory::pool::free_checked(self.0.cast()) };
         }
     }
 }

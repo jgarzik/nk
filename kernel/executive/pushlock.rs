@@ -1130,7 +1130,7 @@ pub(crate) extern "C" fn ExAllocateCacheAwarePushLock(_flags: u32) -> *mut core:
 pub(crate) unsafe extern "C" fn ExFreeCacheAwarePushLock(lock: *mut core::ffi::c_void) {
     if !lock.is_null() {
         // SAFETY: pool block is uniquely owned and no longer referenced.
-        unsafe { crate::memory::pool::free(lock.cast()) }.ok();
+        unsafe { crate::memory::pool::free_checked(lock.cast()) };
     }
 }
 
