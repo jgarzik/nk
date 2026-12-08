@@ -452,7 +452,7 @@ fn basic() -> Result<(), &'static str> {
     if pages == 0 || lowest > highest || u64::from(highest - lowest) + 1 < u64::from(pages) {
         return Err("the physical memory reported cannot be");
     }
-    if u32_at(&buffer, 0x04) != crate::kcore::time::KeQueryTimeIncrement() {
+    if u32_at(&buffer, 0x04) != crate::kcore::time::time_increment() {
         return Err("the timer resolution is not the clock's increment");
     }
     // Padding inside and after the structure, and what follows it.

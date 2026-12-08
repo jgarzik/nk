@@ -178,21 +178,16 @@ pub(crate) fn post_deferred() {
 /// until dirty pages and available physical memory permit it, queued first
 /// when `retrying`.
 ///
-/// # Safety
-/// `file` is a live file object. With `wait`, at `PASSIVE_LEVEL`.
-pub(crate) unsafe extern "C" fn CcCanIWrite(
-    _file: *mut FILE_OBJECT,
-    bytes: u32,
-    wait_for_it: u8,
-    retrying: u8,
-) -> u8 {
+/// Check whether a cached write of `bytes` can proceed without exceeding dirty
+/// page / physical memory thresholds, optionally waiting until space opens.
+pub(crate) fn can_i_write(bytes: u32, wait_for_it: bool, retrying: bool) -> bool {
     const MIN_AVAIL_FRAMES: u64 = 256;
     let want = pages(bytes);
     let avail = crate::memory::pfn::free_plus_standby();
     if avail < MIN_AVAIL_FRAMES {
-        if wait_for_it == 0 {
+        if !wait_for_it {
             schedule_scan();
-            return 0;
+            return false;
         }
         let safe_to_trim = crate::kcore::irql::current() == crate::kcore::irql::PASSIVE_LEVEL
             && !crate::kcore::mutex::apcs_disabled()
@@ -207,11 +202,11 @@ pub(crate) unsafe extern "C" fn CcCanIWrite(
     {
         let d = DIRTY.lock();
         if d.deferred.head.is_null() && fits(d.pages, want) {
-            return 1;
+            return true;
         }
     }
-    if wait_for_it == 0 {
-        return 0;
+    if !wait_for_it {
+        return false;
     }
     let mut event = MaybeUninit::<KEVENT>::uninit();
     // SAFETY: an event on this stack, signalled before it ends.
@@ -246,7 +241,7 @@ pub(crate) unsafe extern "C" fn CcCanIWrite(
         }
     }
     // SAFETY: `entry` stays live on this stack frame until popped or removed by `DeferredEntryGuard`.
-    unsafe { DIRTY.lock().deferred.insert(&raw mut entry, retrying != 0) };
+    unsafe { DIRTY.lock().deferred.insert(&raw mut entry, retrying) };
     seh::drop_on_unwind(
         DeferredEntryGuard {
             entry: &raw mut entry,
@@ -262,7 +257,19 @@ pub(crate) unsafe extern "C" fn CcCanIWrite(
             guard.armed.set(false);
         },
     );
-    1
+    true
+}
+
+/// # Safety
+/// `file` is a live file object. With `wait`, at `PASSIVE_LEVEL`.
+#[deprecated(note = "NT export shim; interior code must call `cache::throttle::can_i_write`")]
+pub(crate) unsafe extern "C" fn CcCanIWrite(
+    _file: *mut FILE_OBJECT,
+    bytes: u32,
+    wait_for_it: u8,
+    retrying: u8,
+) -> u8 {
+    u8::from(can_i_write(bytes, wait_for_it != 0, retrying != 0))
 }
 
 /// [`CcDeferWrite`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ccdeferwrite):

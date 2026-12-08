@@ -342,65 +342,76 @@ pub(crate) unsafe extern "C" fn PsCaptureUserProcessParameters(
     if block.is_null() {
         return STATUS_INSUFFICIENT_RESOURCES;
     }
-    // SAFETY: `block` is a fresh `total`-byte zeroed pool allocation.
-    unsafe {
-        core::ptr::write_bytes(block, 0, total);
-        let pp = block.cast::<RTL_USER_PROCESS_PARAMETERS>();
-        pp.write(orig);
-        (*pp).MaximumLength = total as u32;
-        (*pp).Length = total as u32;
-        (*pp).Flags = orig.Flags | RTL_USER_PROC_PARAMS_NORMALIZED;
+    // SAFETY: `block` is a fresh `total`-byte pool allocation.
+    unsafe { core::ptr::write_bytes(block, 0, total) };
+    let pp_raw = block.cast::<RTL_USER_PROCESS_PARAMETERS>();
+    // SAFETY: `block` is aligned and at least `size_of::<RTL_USER_PROCESS_PARAMETERS>()` bytes.
+    unsafe { pp_raw.write(orig) };
+    // SAFETY: `pp_raw` was just initialized above and is exclusively owned here.
+    let pp = unsafe { &mut *pp_raw };
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "total <= 512 KiB verified above"
+    )]
+    let total_u32 = total as u32;
+    pp.MaximumLength = total_u32;
+    pp.Length = total_u32;
+    pp.Flags = orig.Flags | RTL_USER_PROC_PARAMS_NORMALIZED;
 
-        let mut cursor = header_size;
-        let mut pack_str = |s: &[u16]| -> UNICODE_STRING {
-            if s.is_empty() {
-                return UNICODE_STRING {
-                    Length: 0,
-                    MaximumLength: 0,
-                    Buffer: core::ptr::null_mut(),
-                };
-            }
-            let dst = block.add(cursor).cast::<u16>();
-            core::ptr::copy_nonoverlapping(s.as_ptr(), dst, s.len());
-            cursor += (s.len() * 2).next_multiple_of(8);
-            let char_len = s.iter().position(|&c| c == 0).unwrap_or(s.len());
-            UNICODE_STRING {
-                Length: (char_len * 2) as u16,
-                MaximumLength: (s.len() * 2) as u16,
-                Buffer: dst,
-            }
-        };
-
-        (*pp).CurrentDirectory.DosPath = pack_str(&cap.current_dir);
-        (*pp).DllPath = pack_str(&cap.dll_path);
-        (*pp).ImagePathName = pack_str(&cap.image_path);
-        (*pp).CommandLine = pack_str(&cap.command_line);
-        (*pp).WindowTitle = pack_str(&cap.window_title);
-        (*pp).DesktopInfo = pack_str(&cap.desktop_info);
-        (*pp).ShellInfo = pack_str(&cap.shell_info);
-        (*pp).RuntimeData = pack_str(&cap.runtime_data);
-        (*pp).RedirectionDllName = UNICODE_STRING {
-            Length: 0,
-            MaximumLength: 0,
-            Buffer: core::ptr::null_mut(),
-        };
-        (*pp).HeapPartitionName = UNICODE_STRING {
-            Length: 0,
-            MaximumLength: 0,
-            Buffer: core::ptr::null_mut(),
-        };
-
-        if !cap.environment.is_empty() {
-            let dst = block.add(cursor).cast::<u16>();
-            core::ptr::copy_nonoverlapping(cap.environment.as_ptr(), dst, cap.environment.len());
-            (*pp).Environment = dst.cast();
-            (*pp).EnvironmentSize = cap.environment.len() * 2;
-        } else {
-            (*pp).Environment = core::ptr::null_mut();
-            (*pp).EnvironmentSize = 0;
+    let mut cursor = header_size;
+    let mut pack_str = |s: &[u16]| -> UNICODE_STRING {
+        if s.is_empty() {
+            return UNICODE_STRING {
+                Length: 0,
+                MaximumLength: 0,
+                Buffer: core::ptr::null_mut(),
+            };
         }
-        out_params.write(block.cast());
+        let dst = block.wrapping_add(cursor).cast::<u16>();
+        // SAFETY: `total` reserved space for every captured string at 8-byte alignment.
+        unsafe { core::ptr::copy_nonoverlapping(s.as_ptr(), dst, s.len()) };
+        cursor += (s.len() * 2).next_multiple_of(8);
+        let char_len = s.iter().position(|&c| c == 0).unwrap_or(s.len());
+        UNICODE_STRING {
+            Length: u16::try_from(char_len * 2).unwrap_or(0xFFFE),
+            MaximumLength: u16::try_from(s.len() * 2).unwrap_or(0xFFFE),
+            Buffer: dst,
+        }
+    };
+
+    pp.CurrentDirectory.DosPath = pack_str(&cap.current_dir);
+    pp.DllPath = pack_str(&cap.dll_path);
+    pp.ImagePathName = pack_str(&cap.image_path);
+    pp.CommandLine = pack_str(&cap.command_line);
+    pp.WindowTitle = pack_str(&cap.window_title);
+    pp.DesktopInfo = pack_str(&cap.desktop_info);
+    pp.ShellInfo = pack_str(&cap.shell_info);
+    pp.RuntimeData = pack_str(&cap.runtime_data);
+    pp.RedirectionDllName = UNICODE_STRING {
+        Length: 0,
+        MaximumLength: 0,
+        Buffer: core::ptr::null_mut(),
+    };
+    pp.HeapPartitionName = UNICODE_STRING {
+        Length: 0,
+        MaximumLength: 0,
+        Buffer: core::ptr::null_mut(),
+    };
+
+    if !cap.environment.is_empty() {
+        let dst = block.wrapping_add(cursor).cast::<u16>();
+        // SAFETY: `total` reserved `cap.environment.len() * 2` bytes starting at `cursor`.
+        unsafe {
+            core::ptr::copy_nonoverlapping(cap.environment.as_ptr(), dst, cap.environment.len());
+        }
+        pp.Environment = dst.cast();
+        pp.EnvironmentSize = cap.environment.len() * 2;
+    } else {
+        pp.Environment = core::ptr::null_mut();
+        pp.EnvironmentSize = 0;
     }
+    // SAFETY: caller guarantees `out_params` is a valid writable pointer.
+    unsafe { out_params.write(block.cast()) };
     STATUS_SUCCESS
 }
 
@@ -765,16 +776,7 @@ pub(crate) fn create_user_process<'s>(
         )?;
 
         let child_pid = proc_ref.pid();
-        // SAFETY: `th_ref` is live.
-        let (child_tid, teb_va) = unsafe {
-            let real_tid = crate::kcore::thread::object_field::<[u64; 2]>(
-                th_ref.as_ptr(),
-                nk_ntabi::thread::CID,
-            )
-            .read()[1];
-            let teb = process::PsGetThreadTeb(th_ref.as_ptr());
-            (real_tid as usize, teb)
-        };
+        let (child_tid, teb_va) = (process::thread_tid(&th_ref), process::thread_teb(&th_ref));
 
         if let Some((dst, size, ret_len)) = out_client_id
             && !dst.is_null()

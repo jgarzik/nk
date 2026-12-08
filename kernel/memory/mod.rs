@@ -170,10 +170,13 @@ fn memory_map() -> impl Iterator<Item = MemRegion> {
     // loader-reserved memory, reachable through the direct map and never
     // written again.
     let map: crate::foreign::ForeignSlice<'static, u8> = unsafe {
-        crate::foreign::ForeignSlice::from_raw(phys_to_virt(bm.mmap_phys), bm.mmap_len as usize)
+        crate::foreign::ForeignSlice::from_raw(
+            phys_to_virt(bm.mmap_phys),
+            crate::rt::usize_from_u64(bm.mmap_len),
+        )
     }
     .unwrap_or_else(crate::foreign::ForeignSlice::empty);
-    nk_bootinfo::regions_source(map, bm.mmap_desc_size as usize)
+    nk_bootinfo::regions_source(map, crate::rt::usize_from_u64(bm.mmap_desc_size))
 }
 
 /// The memory firmware's runtime services use, code and data: what the
@@ -414,7 +417,7 @@ impl TlbBatch {
     #[inline]
     pub(crate) fn flush(&mut self) {
         if self.enabled && self.hi > self.lo {
-            let pages = ((self.hi - self.lo) / PAGE_SIZE as u64) as usize;
+            let pages = crate::rt::usize_from_u64((self.hi - self.lo) / PAGE_SIZE as u64);
             crate::arch::flush_tlb_range(self.lo, pages);
         }
         self.lo = u64::MAX;
@@ -461,29 +464,7 @@ pub(crate) struct PhysicalMemoryRange {
 
 const TAG_PHYS_RANGES: u32 = u32::from_le_bytes(*b"MmPr");
 
-/// `MmGetPhysicalMemoryRangesEx`: extended wrapper over
-/// [`MmGetPhysicalMemoryRanges`] (imported by `dxgmms2.sys`).
-#[allow(non_snake_case)]
-pub(crate) extern "C" fn MmGetPhysicalMemoryRangesEx(_flags: u32) -> *mut PhysicalMemoryRange {
-    MmGetPhysicalMemoryRanges()
-}
-
-/// `MmIsIoSpaceActive`: return `1` if the physical I/O range `[start, start + count)`
-/// is actively mapped in system I/O space (imported by `dxgmms1.sys` / `dxgmms2.sys`).
-#[allow(non_snake_case)]
-pub(crate) extern "C" fn MmIsIoSpaceActive(start_address: i64, number_of_bytes: usize) -> u8 {
-    if start_address < 0 || number_of_bytes == 0 {
-        return 0;
-    }
-    let start = start_address as u64;
-    let Some(end) = start.checked_add(number_of_bytes as u64) else {
-        return 0;
-    };
-    u8::from(io::is_io_space_active(Pa::new(start), Pa::new(end)))
-}
-
-#[allow(non_snake_case)]
-pub(crate) extern "C" fn MmGetPhysicalMemoryRanges() -> *mut PhysicalMemoryRange {
+fn physical_memory_ranges() -> *mut PhysicalMemoryRange {
     let mut ranges: alloc::vec::Vec<PhysicalMemoryRange> = alloc::vec::Vec::new();
     for r in memory_map().filter(|r| r.is_ram() && r.pages > 0) {
         let base = r.phys as i64;
@@ -513,6 +494,125 @@ pub(crate) extern "C" fn MmGetPhysicalMemoryRanges() -> *mut PhysicalMemoryRange
     buf
 }
 
+/// `MmGetPhysicalMemoryRangesEx`: extended wrapper over
+/// [`MmGetPhysicalMemoryRanges`] (imported by `dxgmms2.sys`).
+#[allow(non_snake_case)]
+pub(crate) extern "C" fn MmGetPhysicalMemoryRangesEx(_flags: u32) -> *mut PhysicalMemoryRange {
+    physical_memory_ranges()
+}
+
+/// `MmIsIoSpaceActive`: return `1` if the physical I/O range `[start, start + count)`
+/// is actively mapped in system I/O space (imported by `dxgmms1.sys` / `dxgmms2.sys`).
+#[allow(non_snake_case)]
+pub(crate) extern "C" fn MmIsIoSpaceActive(start_address: i64, number_of_bytes: usize) -> u8 {
+    if number_of_bytes == 0 {
+        return 0;
+    }
+    let Ok(start) = u64::try_from(start_address) else {
+        return 0;
+    };
+    let Some(end) = start.checked_add(number_of_bytes as u64) else {
+        return 0;
+    };
+    u8::from(io::is_io_space_active(Pa::new(start), Pa::new(end)))
+}
+
+#[allow(non_snake_case)]
+pub(crate) extern "C" fn MmGetPhysicalMemoryRanges() -> *mut PhysicalMemoryRange {
+    physical_memory_ranges()
+}
+
+/// Load a kernel or session image by UTF-16 path and optional registration base
+/// name (`MmLoadSystemImage` core). Returns `(status, section_handle, image_base)`.
+pub(crate) fn load_system_image(
+    wide: &[u16],
+    loaded_base: Option<&[u16]>,
+    load_flags: u32,
+    want_section: bool,
+) -> (
+    nk_ntabi::status::NTSTATUS,
+    *mut core::ffi::c_void,
+    *mut core::ffi::c_void,
+) {
+    use nk_ntabi::status::*;
+    /// `MM_LOAD_IMAGE_IN_SESSION` (`win32k.sys` passes `0x8000_0001`).
+    const MM_LOAD_SESSION: u32 = 0x1;
+    let path = alloc::string::String::from_utf16_lossy(wide);
+    let source_leaf = path.rsplit('\\').next().unwrap_or(&path);
+    let reg_name = match loaded_base {
+        Some(lw) => {
+            let s = alloc::string::String::from_utf16_lossy(lw);
+            if s.is_empty() {
+                alloc::string::String::from(source_leaf)
+            } else {
+                s
+            }
+        }
+        None => alloc::string::String::from(source_leaf),
+    };
+    if reg_name.is_empty() {
+        return (
+            STATUS_INVALID_PARAMETER,
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+        );
+    }
+    let session_load =
+        (load_flags & MM_LOAD_SESSION) != 0 || crate::loader::is_session_image(&reg_name);
+    if session_load && crate::process::session::current_session_id().is_some() {
+        let bytes = if crate::loader::is_session_image(&reg_name) {
+            alloc::borrow::Cow::Borrowed(&[][..])
+        } else {
+            let Some(b) = crate::loader::read_system_image_bytes(&path) else {
+                return (
+                    STATUS_OBJECT_NAME_NOT_FOUND,
+                    core::ptr::null_mut(),
+                    core::ptr::null_mut(),
+                );
+            };
+            b
+        };
+        let (image, already_in_session) = match crate::loader::load_session(&reg_name, &bytes) {
+            Ok(res) => res,
+            Err(e) => return (e.status(), core::ptr::null_mut(), core::ptr::null_mut()),
+        };
+        let base = core::ptr::with_exposed_provenance_mut(crate::rt::usize_from_u64(image.base));
+        if already_in_session {
+            return (STATUS_IMAGE_ALREADY_LOADED, core::ptr::null_mut(), base);
+        }
+        let section = if want_section {
+            alloc::boxed::Box::into_raw(alloc::boxed::Box::new(image)).cast()
+        } else {
+            image.keep_resident();
+            core::ptr::null_mut()
+        };
+        return (STATUS_SUCCESS, section, base);
+    }
+    if let Some(existing) = crate::loader::module_named(&reg_name) {
+        let base = core::ptr::with_exposed_provenance_mut(crate::rt::usize_from_u64(existing.base));
+        return (STATUS_IMAGE_ALREADY_LOADED, core::ptr::null_mut(), base);
+    }
+    let Some(bytes) = crate::loader::read_system_image_bytes(&path) else {
+        return (
+            STATUS_OBJECT_NAME_NOT_FOUND,
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+        );
+    };
+    let image = match crate::loader::load(&reg_name, &bytes) {
+        Ok(img) => img,
+        Err(e) => return (e.status(), core::ptr::null_mut(), core::ptr::null_mut()),
+    };
+    let base = core::ptr::with_exposed_provenance_mut(crate::rt::usize_from_u64(image.base));
+    let section = if want_section {
+        alloc::boxed::Box::into_raw(alloc::boxed::Box::new(image)).cast()
+    } else {
+        image.keep_resident();
+        core::ptr::null_mut()
+    };
+    (STATUS_SUCCESS, section, base)
+}
+
 /// `MmLoadSystemImage`: load a kernel-mode PE image (`win32kbase.sys`,
 /// `win32kfull.sys`, `cdd.dll`, etc.) into system address space.
 ///
@@ -520,6 +620,7 @@ pub(crate) extern "C" fn MmGetPhysicalMemoryRanges() -> *mut PhysicalMemoryRange
 /// `image_file_name` points to a readable `UNICODE_STRING`; `section_object`
 /// and `image_base_address` are writable when non-null.
 #[allow(non_snake_case)]
+#[deprecated(note = "NT export shim; interior code must call `memory::load_system_image`")]
 pub(crate) unsafe extern "C" fn MmLoadSystemImage(
     image_file_name: *const nk_ntabi::io::UNICODE_STRING,
     _name_prefix: *const nk_ntabi::io::UNICODE_STRING,
@@ -529,105 +630,30 @@ pub(crate) unsafe extern "C" fn MmLoadSystemImage(
     image_base_address: *mut *mut core::ffi::c_void,
 ) -> nk_ntabi::status::NTSTATUS {
     use nk_ntabi::status::*;
-    /// `MM_LOAD_IMAGE_IN_SESSION` (`win32k.sys` passes `0x8000_0001`).
-    const MM_LOAD_SESSION: u32 = 0x1;
     if image_file_name.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
     // SAFETY: per the contract.
     let wide = unsafe { crate::rtl::copy_unicode(image_file_name) };
-    let path = alloc::string::String::from_utf16_lossy(&wide);
-    let source_leaf = path.rsplit('\\').next().unwrap_or(&path);
-    let reg_name = if !loaded_base_name.is_null() {
+    let loaded = (!loaded_base_name.is_null()).then(|| {
         // SAFETY: per the contract.
-        let lw = unsafe { crate::rtl::copy_unicode(loaded_base_name) };
-        let s = alloc::string::String::from_utf16_lossy(&lw);
-        if s.is_empty() {
-            alloc::string::String::from(source_leaf)
-        } else {
-            s
-        }
-    } else {
-        alloc::string::String::from(source_leaf)
-    };
-    if reg_name.is_empty() {
-        return STATUS_INVALID_PARAMETER;
-    }
-    let session_load =
-        (load_flags & MM_LOAD_SESSION) != 0 || crate::loader::is_session_image(&reg_name);
-    if session_load && crate::process::session::current_session_id().is_some() {
-        let bytes = if crate::loader::is_session_image(&reg_name) {
-            alloc::borrow::Cow::Borrowed(&[][..])
-        } else {
-            let Some(b) = crate::loader::read_system_image_bytes(&path) else {
-                return STATUS_OBJECT_NAME_NOT_FOUND;
-            };
-            b
-        };
-        let (image, already_in_session) = match crate::loader::load_session(&reg_name, &bytes) {
-            Ok(res) => res,
-            Err(e) => return e.status(),
-        };
-        let base = image.base as usize;
-        if !image_base_address.is_null() {
-            // SAFETY: per the contract.
-            unsafe {
-                image_base_address.write_unaligned(core::ptr::with_exposed_provenance_mut(base));
-            }
-        }
-        if already_in_session {
-            if !section_object.is_null() {
-                // SAFETY: per the contract.
-                unsafe { section_object.write_unaligned(core::ptr::null_mut()) };
-            }
-            return STATUS_IMAGE_ALREADY_LOADED;
-        }
-        if !section_object.is_null() {
-            let boxed = alloc::boxed::Box::into_raw(alloc::boxed::Box::new(image)).cast();
-            // SAFETY: per the contract.
-            unsafe { section_object.write_unaligned(boxed) };
-        } else {
-            image.keep_resident();
-        }
-        return STATUS_SUCCESS;
-    }
-    if let Some(existing) = crate::loader::module_named(&reg_name) {
-        if !image_base_address.is_null() {
-            // SAFETY: per the contract.
-            unsafe {
-                image_base_address.write_unaligned(core::ptr::with_exposed_provenance_mut(
-                    existing.base as usize,
-                ));
-            }
-        }
-        if !section_object.is_null() {
-            // SAFETY: per the contract.
-            unsafe { section_object.write_unaligned(core::ptr::null_mut()) };
-        }
-        return STATUS_IMAGE_ALREADY_LOADED;
-    }
-    let Some(bytes) = crate::loader::read_system_image_bytes(&path) else {
-        return STATUS_OBJECT_NAME_NOT_FOUND;
-    };
-    let image = match crate::loader::load(&reg_name, &bytes) {
-        Ok(img) => img,
-        Err(e) => return e.status(),
-    };
-    let base = image.base as usize;
-    if !image_base_address.is_null() {
+        unsafe { crate::rtl::copy_unicode(loaded_base_name) }
+    });
+    let (st, section, base) = load_system_image(
+        &wide,
+        loaded.as_deref(),
+        load_flags,
+        !section_object.is_null(),
+    );
+    if !base.is_null() && !image_base_address.is_null() {
         // SAFETY: per the contract.
-        unsafe {
-            image_base_address.write_unaligned(core::ptr::with_exposed_provenance_mut(base));
-        }
+        unsafe { image_base_address.write_unaligned(base) };
     }
-    if !section_object.is_null() {
-        let boxed = alloc::boxed::Box::into_raw(alloc::boxed::Box::new(image)).cast();
+    if (nt_success(st) || st == STATUS_IMAGE_ALREADY_LOADED) && !section_object.is_null() {
         // SAFETY: per the contract.
-        unsafe { section_object.write_unaligned(boxed) };
-    } else {
-        image.keep_resident();
+        unsafe { section_object.write_unaligned(section) };
     }
-    STATUS_SUCCESS
+    st
 }
 
 /// `MmUnloadSystemImage`: unload a system image previously loaded by [`MmLoadSystemImage`].

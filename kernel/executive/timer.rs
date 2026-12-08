@@ -48,7 +48,7 @@ use nk_executive::timer::{BadAttributes, Kind};
 use nk_ntabi::ex::{
     DELAYED_WORK_QUEUE, EXT_DELETE_CALLBACK, EXT_DELETE_PARAMETERS, WORK_QUEUE_ITEM,
 };
-use nk_ntabi::ke::{KDPC, KTIMER, TIMER_SYNCHRONIZATION_OBJECT};
+use nk_ntabi::ke::{KDPC, KTIMER};
 
 /// `EXT_CALLBACK`: a driver's routine for an expired timer: the timer
 /// and the context given to `ExAllocateTimer`.
@@ -95,32 +95,31 @@ const _: () = assert!(offset_of!(ExTimer, timer) == 0);
 /// Called as the DPC routine of an `ExTimer`, with its address.
 unsafe extern "C" fn expired(_: *mut KDPC, timer: *mut c_void, _: *mut c_void, _: *mut c_void) {
     let timer = timer.cast::<ExTimer>();
-    // SAFETY: per the contract; a timer is not freed while its DPC can
-    // run (`retire`). The callback is the driver's, called as Windows
-    // calls it: at DISPATCH_LEVEL, with the timer and its context.
-    // Nothing of a driver's lies beneath a DPC: an exception the
-    // callback lets out is unhandled in kernel mode.
-    unsafe {
-        // Sample `state` before invoking the callback: if `LAST_EXPIRY` was
-        // already set when this expiry started, `ExSetTimer` cannot re-arm so
-        // this is the promised last expiry. If `LAST_EXPIRY` is set during the
-        // callback after a re-arm, `timer::pending` is true and retirement must
-        // wait for that scheduled expiry to run.
-        let was_last = (*timer).state.load(Ordering::Acquire) == LAST_EXPIRY;
-        let callback = (&raw const (*timer).callback).read();
-        let _ = callback.call(
-            (timer, (&raw const (*timer).context).read()),
-            &Guard::Base(Unhandled::KernelMode),
-        );
-        // SeqCst: pairs with `ExDeleteTimer(cancel=0)` fence between publishing
-        // `LAST_EXPIRY` and checking `timer::pending`.
-        core::sync::atomic::fence(Ordering::SeqCst);
-        if was_last
-            || ((*timer).state.load(Ordering::Acquire) == LAST_EXPIRY
-                && !timer::pending(timer.cast()))
-        {
-            retire_later(timer);
-        }
+    // Sample `state` before invoking the callback: if `LAST_EXPIRY` was
+    // already set when this expiry started, `ExSetTimer` cannot re-arm so
+    // this is the promised last expiry. If `LAST_EXPIRY` is set during the
+    // callback after a re-arm, `timer::pending` is true and retirement must
+    // wait for that scheduled expiry to run.
+    // SAFETY: `timer` is a live `ExTimer`; `retire` flushes DPCs before freeing it.
+    let was_last = unsafe { (*timer).state.load(Ordering::Acquire) } == LAST_EXPIRY;
+    // SAFETY: `callback` is an immutable initialized field of the live `ExTimer`.
+    let callback = unsafe { (*timer).callback };
+    // SAFETY: `context` is an immutable initialized field of the live `ExTimer`.
+    let context = unsafe { (*timer).context };
+    // SAFETY: `callback` is the driver's `EXT_CALLBACK` invoked at `DISPATCH_LEVEL`
+    // with `(timer, context)`; an unhandled exception in a DPC is kernel-mode fatal.
+    let _ = unsafe { callback.call((timer, context), &Guard::Base(Unhandled::KernelMode)) };
+    // SeqCst: pairs with `ExDeleteTimer(cancel=0)` fence between publishing
+    // `LAST_EXPIRY` and checking `timer::pending`.
+    core::sync::atomic::fence(Ordering::SeqCst);
+    // SAFETY: `timer` remains alive for the duration of its DPC (`retire` flushes DPCs).
+    let is_last = was_last
+        || (unsafe { (*timer).state.load(Ordering::Acquire) } == LAST_EXPIRY
+            // SAFETY: `timer` begins with an initialized `KTIMER`.
+            && !unsafe { timer::pending(timer.cast()) });
+    if is_last {
+        // SAFETY: `timer` is in `LAST_EXPIRY` with no further expiry pending.
+        unsafe { retire_later(timer) };
     }
 }
 
@@ -138,21 +137,23 @@ unsafe extern "C" fn expired(_: *mut KDPC, timer: *mut c_void, _: *mut c_void, _
 /// `timer` is a deleted `ExTimer` that only this caller retires; the
 /// caller is below `DISPATCH_LEVEL`.
 unsafe fn retire(timer: *mut ExTimer) {
-    // SAFETY: per the contract. Marked deleted, the timer is not set
-    // again once the callbacks that predate the mark have returned.
-    unsafe {
-        timer::KeCancelTimer(timer.cast());
-        dpc::flush();
-        timer::KeCancelTimer(timer.cast());
-        dpc::flush();
-        dpc::flush();
-        let callback = (&raw const (*timer).delete_callback).read();
-        let context = (&raw const (*timer).delete_context).read();
-        drop(pool::PoolBox::from_raw(timer));
-        // The timer is gone already: if the callback does not return,
-        // nothing is owed.
-        let _ = callback.call((context,), &Guard::Nothing);
-    }
+    // SAFETY: `timer` is a deleted `ExTimer` whose retirement is exclusively owned by this call.
+    let _ = unsafe { timer::cancel(timer.cast()) };
+    dpc::flush();
+    // SAFETY: second cancel clears any re-arm raced before `DELETED` became visible.
+    let _ = unsafe { timer::cancel(timer.cast()) };
+    dpc::flush();
+    dpc::flush();
+    // SAFETY: after both cancels and DPC flushes, no DPC or caller can access `timer`
+    // again, so reclaiming the `PoolBox<ExTimer>` exclusively is sound.
+    let timer_box = unsafe { pool::PoolBox::from_raw(timer) };
+    let callback = timer_box.delete_callback;
+    let context = timer_box.delete_context;
+    drop(timer_box);
+    // The timer is gone already: if the callback does not return,
+    // nothing is owed.
+    // SAFETY: `callback` and `context` were provided to `ExDeleteTimer` for post-free notification.
+    let _ = unsafe { callback.call((context,), &Guard::Nothing) };
 }
 
 /// Have a worker thread retire the timer, unless somebody already is.
@@ -166,32 +167,35 @@ unsafe fn retire_later(timer: *mut ExTimer) {
         // SAFETY: per the contract; a worker thread is at PASSIVE_LEVEL.
         unsafe { retire(timer.cast()) }
     }
-    // SAFETY: per the contract. The work item is the timer's own, on no
-    // queue: only the one who sets `retiring` queues it.
-    unsafe {
-        if (*timer).retiring.swap(true, Ordering::AcqRel) {
-            return;
-        }
-        let item = (*timer).retirement.as_ptr();
-        (&raw mut (*item).List.Flink).write(core::ptr::null_mut());
-        (&raw mut (*item).WorkerRoutine).write(DriverFn::some(run));
-        (&raw mut (*item).Parameter).write(timer.cast());
-        work::queue_raw(item, DELAYED_WORK_QUEUE);
+    // SAFETY: `timer` is a live deleted `ExTimer`; only the thread that flips `retiring`
+    // from `false` to `true` proceeds to touch `retirement` and queue retirement.
+    if unsafe { (*timer).retiring.swap(true, Ordering::AcqRel) } {
+        return;
     }
+    // SAFETY: this thread won the `retiring` claim so `timer` remains live and exclusively
+    // owns `retirement` until `work::queue_raw`.
+    let item = unsafe { (*timer).retirement.as_ptr() };
+    // SAFETY: `retirement` is exclusively owned by this thread and not on any work queue.
+    unsafe {
+        item.write(WORK_QUEUE_ITEM {
+            List: nk_ntabi::ke::LIST_ENTRY {
+                Flink: core::ptr::null_mut(),
+                Blink: core::ptr::null_mut(),
+            },
+            WorkerRoutine: DriverFn::some(run),
+            Parameter: timer.cast(),
+        });
+    }
+    // SAFETY: `item` is an initialized `WORK_QUEUE_ITEM` inside `timer` kept alive until `run` frees it.
+    unsafe { work::queue_raw(item, DELAYED_WORK_QUEUE) };
 }
 
-/// [`ExAllocateTimer`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exallocatetimer):
-/// a new timer, not set. Null if there is no memory or the attributes
-/// have a bit Windows does not define. High resolution and no-wake
-/// together stop the system, as Microsoft documents.
-///
-/// Partial: a high-resolution timer expires on the clock tick like any
-/// other.
+/// Allocate an executive timer (`ExTimer`) with `callback`, `context`, and `attributes`.
 ///
 /// # Safety
 /// `callback`, if any, may be called with the timer and `context` at
-/// `DISPATCH_LEVEL` until the timer is deleted.
-pub(crate) unsafe extern "C" fn ExAllocateTimer(
+/// `DISPATCH_LEVEL` until deleted.
+unsafe fn allocate_timer(
     callback: Option<ExtCallback>,
     context: *mut c_void,
     attributes: u32,
@@ -222,19 +226,38 @@ pub(crate) unsafe extern "C" fn ExAllocateTimer(
         return core::ptr::null_mut();
     };
     let timer = timer_box.into_raw();
-    // SAFETY: a fresh `PoolBox<ExTimer>` not yet published to any other thread.
-    unsafe {
-        let ktimer = (*timer).timer.as_ptr();
-        timer::KeInitializeTimer(ktimer);
-        if !kind.notification {
-            (*ktimer)
-                .Header
-                .Type
-                .store(TIMER_SYNCHRONIZATION_OBJECT, Ordering::Relaxed);
-        }
-        dpc::KeInitializeDpc((*timer).dpc.as_ptr(), Some(expired), timer.cast());
-    }
+    // SAFETY: `timer` is a fresh `PoolBox<ExTimer>` not yet published to any other thread.
+    let ktimer = unsafe { (*timer).timer.as_ptr() };
+    // SAFETY: `ktimer` points to exclusively owned, properly aligned `KTIMER` storage inside `timer`.
+    let ktimer_slot =
+        unsafe { &mut *ktimer.cast::<core::mem::MaybeUninit<nk_ntabi::ke::KTIMER>>() };
+    timer::initialize(ktimer_slot, u32::from(!kind.notification));
+    // SAFETY: `timer` is an unpublished `PoolBox<ExTimer>`.
+    let kdpc = unsafe { (*timer).dpc.as_ptr() };
+    // SAFETY: `kdpc` points to writable `KDPC` storage inside unpublished `timer`.
+    unsafe { dpc::initialize(kdpc, Some(expired), timer.cast()) };
     timer
+}
+
+/// [`ExAllocateTimer`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exallocatetimer):
+/// a new timer, not set. Null if there is no memory or the attributes
+/// have a bit Windows does not define. High resolution and no-wake
+/// together stop the system, as Microsoft documents.
+///
+/// Partial: a high-resolution timer expires on the clock tick like any
+/// other.
+///
+/// # Safety
+/// `callback`, if any, may be called with the timer and `context` at
+/// `DISPATCH_LEVEL` until the timer is deleted.
+#[deprecated(note = "NT export shim; interior code must call `allocate_timer`")]
+pub(crate) unsafe extern "C" fn ExAllocateTimer(
+    callback: Option<ExtCallback>,
+    context: *mut c_void,
+    attributes: u32,
+) -> *mut ExTimer {
+    // SAFETY: per the contract.
+    unsafe { allocate_timer(callback, context, attributes) }
 }
 
 /// The attribute only `ExAllocateTimerInternal2` takes: an
@@ -267,7 +290,7 @@ pub(crate) unsafe extern "C" fn ExAllocateTimerInternal2(
         ));
     }
     // SAFETY: the caller's.
-    unsafe { ExAllocateTimer(callback, context, attributes & !IDLE_RESILIENT) }
+    unsafe { allocate_timer(callback, context, attributes & !IDLE_RESILIENT) }
 }
 
 #[cfg(feature = "selftest")]
@@ -275,24 +298,28 @@ pub(crate) unsafe extern "C" fn ExAllocateTimerInternal2(
 /// deleted as any timer.
 pub(crate) fn internal_test() -> Result<(), &'static str> {
     let parameters = [0u16; 2];
-    // SAFETY: no callback; the timer is deleted before returning.
-    unsafe {
-        let timer = ExAllocateTimerInternal2(
+    // SAFETY: no callback; `parameters` is valid for the duration of the call.
+    let timer = unsafe {
+        ExAllocateTimerInternal2(
             None,
             core::ptr::null_mut(),
             parameters.as_ptr().cast(),
             IDLE_RESILIENT | nk_executive::timer::HIGH_RESOLUTION,
-        );
-        if timer.is_null() {
-            return Err("an idle-resilient timer was not allocated");
-        }
-        ExDeleteTimer(timer, 1, 1, core::ptr::null_mut());
-        let plain = ExAllocateTimerInternal2(None, core::ptr::null_mut(), core::ptr::null(), 0);
-        if plain.is_null() {
-            return Err("a timer without the attribute was not allocated");
-        }
-        ExDeleteTimer(plain, 1, 1, core::ptr::null_mut());
+        )
+    };
+    if timer.is_null() {
+        return Err("an idle-resilient timer was not allocated");
     }
+    // SAFETY: `timer` was allocated above and is deleted once with wait.
+    unsafe { ExDeleteTimer(timer, 1, 1, core::ptr::null_mut()) };
+    // SAFETY: no callback and no idle-resilient attribute.
+    let plain =
+        unsafe { ExAllocateTimerInternal2(None, core::ptr::null_mut(), core::ptr::null(), 0) };
+    if plain.is_null() {
+        return Err("a timer without the attribute was not allocated");
+    }
+    // SAFETY: `plain` was allocated above and is deleted once with wait.
+    unsafe { ExDeleteTimer(plain, 1, 1, core::ptr::null_mut()) };
     Ok(())
 }
 
@@ -321,18 +348,21 @@ pub(crate) unsafe extern "C" fn ExSetTimer(
             "ExSetTimer: a period of {period} is negative or more than MAXLONG"
         ));
     };
-    // SAFETY: per the contract.
-    unsafe {
-        if !nk_executive::timer::due_time_allowed((&raw const (*timer).kind).read(), due_time) {
-            crate::debug::bugcheck(format_args!(
-                "ExSetTimer: a high-resolution timer set for a system time ({due_time:#x})"
-            ));
-        }
-        if (*timer).state.load(Ordering::Acquire) != LIVE {
-            return 0;
-        }
-        timer::KeSetTimerEx(timer.cast(), due_time, period_ms, (*timer).dpc.as_ptr())
+    // SAFETY: caller guarantees `timer` is a live `ExTimer`; `kind` is immutable after init.
+    let kind = unsafe { (*timer).kind };
+    if !nk_executive::timer::due_time_allowed(kind, due_time) {
+        crate::debug::bugcheck(format_args!(
+            "ExSetTimer: a high-resolution timer set for a system time ({due_time:#x})"
+        ));
     }
+    // SAFETY: caller guarantees `timer` is a live `ExTimer`.
+    if unsafe { (*timer).state.load(Ordering::Acquire) } != LIVE {
+        return 0;
+    }
+    // SAFETY: caller guarantees `timer` is a live `ExTimer` containing an initialized `dpc`.
+    let kdpc = unsafe { (*timer).dpc.as_ptr() };
+    // SAFETY: `timer` begins with an initialized `KTIMER` and `kdpc` is its initialized `KDPC`.
+    u8::from(unsafe { timer::set(timer.cast(), due_time, period_ms, kdpc) })
 }
 
 /// [`ExCancelTimer`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-excanceltimer):
@@ -343,7 +373,7 @@ pub(crate) unsafe extern "C" fn ExSetTimer(
 /// As `ExSetTimer`.
 pub(crate) unsafe extern "C" fn ExCancelTimer(timer: *mut ExTimer, _parameters: *mut c_void) -> u8 {
     // SAFETY: per the contract.
-    unsafe { timer::KeCancelTimer(timer.cast()) }
+    u8::from(unsafe { timer::cancel(timer.cast()) })
 }
 
 /// [`ExDeleteTimer`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exdeletetimer):
@@ -367,46 +397,58 @@ pub(crate) unsafe extern "C" fn ExDeleteTimer(
             "ExDeleteTimer: asked to wait for a timer it was not asked to cancel"
         ));
     }
-    // SAFETY: per the contract. The timer is not touched after its
-    // retirement has been handed on.
-    unsafe {
-        if !parameters.is_null() {
-            (&raw mut (*timer).delete_callback)
-                .write((&raw const (*parameters).DeleteCallback).read());
-            (&raw mut (*timer).delete_context)
-                .write((&raw const (*parameters).DeleteContext).read());
-        }
-        if cancel == 0 {
-            // At DISPATCH_LEVEL from the mark to the look: an expiry
-            // that sees the mark hands the timer to a worker, whose
-            // flush cannot finish, nor the timer go, while this
-            // processor's DPCs are held off.
-            let _irql = irql::raise_to(irql::DISPATCH_LEVEL);
-            (*timer).state.store(LAST_EXPIRY, Ordering::Release);
-            // SeqCst: pairs with `expired`'s fence between clearing
-            // `TIMER_PENDING` and checking `LAST_EXPIRY`.
-            core::sync::atomic::fence(Ordering::SeqCst);
-            // Not set: there is no expiry to keep it for. An expiry
-            // that is just finishing sees the mark, or this does.
-            if !timer::pending(timer.cast()) {
-                retire_later(timer);
-            }
-            return 0;
-        }
-        (*timer).state.store(DELETED, Ordering::Release);
-        let cancelled = timer::KeCancelTimer(timer.cast());
-        if wait == 0 {
-            retire_later(timer);
-        } else if !(*timer).retiring.swap(true, Ordering::AcqRel) {
-            retire(timer);
-        }
-        cancelled
+    if !parameters.is_null() {
+        // SAFETY: caller guarantees non-null `parameters` points to initialized `EXT_DELETE_PARAMETERS`.
+        let cb = unsafe { (*parameters).DeleteCallback };
+        // SAFETY: `ExDeleteTimer` is called once; no retirement reader accesses `delete_callback` yet.
+        unsafe { (*timer).delete_callback = cb };
+        // SAFETY: caller guarantees non-null `parameters` points to initialized `EXT_DELETE_PARAMETERS`.
+        let ctx = unsafe { (*parameters).DeleteContext };
+        // SAFETY: `ExDeleteTimer` is called once; no retirement reader accesses `delete_context` yet.
+        unsafe { (*timer).delete_context = ctx };
     }
+    if cancel == 0 {
+        // At DISPATCH_LEVEL from the mark to the look: an expiry
+        // that sees the mark hands the timer to a worker, whose
+        // flush cannot finish, nor the timer go, while this
+        // processor's DPCs are held off.
+        let _irql = irql::raise_to(irql::DISPATCH_LEVEL);
+        // SAFETY: `timer` is live and held pinned by `DISPATCH_LEVEL` until `_irql` drops.
+        unsafe { (*timer).state.store(LAST_EXPIRY, Ordering::Release) };
+        // SeqCst: pairs with `expired`'s fence between clearing
+        // `TIMER_PENDING` and checking `LAST_EXPIRY`.
+        core::sync::atomic::fence(Ordering::SeqCst);
+        // Not set: there is no expiry to keep it for. An expiry
+        // that is just finishing sees the mark, or this does.
+        // SAFETY: `timer` begins with a live `KTIMER` pinned by `DISPATCH_LEVEL`.
+        if !unsafe { timer::pending(timer.cast()) } {
+            // SAFETY: `timer` is marked `LAST_EXPIRY` and not pending.
+            unsafe { retire_later(timer) };
+        }
+        return 0;
+    }
+    // SAFETY: `timer` is live and has not yet been handed off for retirement.
+    unsafe { (*timer).state.store(DELETED, Ordering::Release) };
+    // SAFETY: `timer` begins with a live `KTIMER`.
+    let cancelled = u8::from(unsafe { timer::cancel(timer.cast()) });
+    if wait == 0 {
+        // SAFETY: `timer` is marked `DELETED` and ready for asynchronous retirement.
+        unsafe { retire_later(timer) };
+    } else {
+        // SAFETY: `timer` is live until this caller claims `retiring` and retires it.
+        let already_retiring = unsafe { (*timer).retiring.swap(true, Ordering::AcqRel) };
+        if !already_retiring {
+            // SAFETY: this caller won the `retiring` claim and is below `DISPATCH_LEVEL`.
+            unsafe { retire(timer) };
+        }
+    }
+    cancelled
 }
 
 // ---- tests --------------------------------------------------------------
 
 #[cfg(feature = "selftest")]
+#[allow(deprecated)]
 mod embedded_tests {
     use super::*;
 

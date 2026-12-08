@@ -4,6 +4,7 @@
 
 #![allow(non_snake_case)]
 
+use core::mem::offset_of;
 use nk_ntabi::resource::{CM_PARTIAL_RESOURCE_DESCRIPTOR, IO_RESOURCE_DESCRIPTOR};
 use nk_ntabi::status::*;
 use nk_rtl::resource::{self, EncodeError};
@@ -18,22 +19,15 @@ pub(crate) unsafe extern "C" fn RtlCmDecodeMemIoResource(
     descriptor: *const CM_PARTIAL_RESOURCE_DESCRIPTOR,
     start: *mut u64,
 ) -> u64 {
-    // SAFETY: per the contract.
-    unsafe {
-        let generic = &raw const (*descriptor).u.Generic;
-        if !start.is_null() {
-            start.write_unaligned(
-                (&raw const (*generic).Start)
-                    .read_unaligned()
-                    .cast_unsigned(),
-            );
-        }
-        resource::cm_decode(
-            (&raw const (*descriptor).Type).read(),
-            (&raw const (*descriptor).Flags).read_unaligned(),
-            (&raw const (*generic).Length).read_unaligned(),
-        )
+    // SAFETY: caller guarantees `descriptor` is readable.
+    let desc = unsafe { descriptor.read_unaligned() };
+    // SAFETY: memory/port resource descriptors use the `Generic` union view.
+    let generic = unsafe { desc.u.Generic };
+    if !start.is_null() {
+        // SAFETY: caller guarantees non-null `start` is writable.
+        unsafe { start.write_unaligned(generic.Start.cast_unsigned()) };
     }
+    resource::cm_decode(desc.Type, desc.Flags, generic.Length)
 }
 
 /// [`RtlCmEncodeMemIoResource`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-rtlcmencodememioresource):
@@ -49,27 +43,41 @@ pub(crate) unsafe extern "C" fn RtlCmEncodeMemIoResource(
     length: u64,
     start: u64,
 ) -> NTSTATUS {
-    // SAFETY: per the contract.
-    unsafe {
-        let flags = &raw mut (*descriptor).Flags;
-        let generic = &raw mut (*descriptor).u.Generic;
-        let encoded = resource::encode(resource_type, flags.read_unaligned(), length, 0);
-        if encoded != Err(EncodeError::InvalidParameter) {
-            (&raw mut (*generic).Start).write_unaligned(start as i64);
+    let flags_slot = descriptor
+        .wrapping_byte_add(offset_of!(CM_PARTIAL_RESOURCE_DESCRIPTOR, Flags))
+        .cast::<u16>();
+    // SAFETY: caller guarantees `descriptor` is readable and writable.
+    let old_flags = unsafe { flags_slot.read_unaligned() };
+    let encoded = resource::encode(resource_type, old_flags, length, 0);
+    if encoded != Err(EncodeError::InvalidParameter) {
+        let start_slot = descriptor
+            .wrapping_byte_add(offset_of!(CM_PARTIAL_RESOURCE_DESCRIPTOR, u.Generic.Start))
+            .cast::<i64>();
+        // SAFETY: caller guarantees `descriptor` is writable.
+        unsafe { start_slot.write_unaligned(start as i64) };
+    }
+    match encoded {
+        Ok(encoded) => {
+            let type_slot = descriptor
+                .wrapping_byte_add(offset_of!(CM_PARTIAL_RESOURCE_DESCRIPTOR, Type))
+                .cast::<u8>();
+            // SAFETY: caller guarantees `descriptor` is writable.
+            unsafe { type_slot.write(encoded.resource_type) };
+            // SAFETY: caller guarantees `descriptor` is writable.
+            unsafe { flags_slot.write_unaligned(encoded.flags) };
+            let len_slot = descriptor
+                .wrapping_byte_add(offset_of!(CM_PARTIAL_RESOURCE_DESCRIPTOR, u.Generic.Length))
+                .cast::<u32>();
+            // SAFETY: caller guarantees `descriptor` is writable.
+            unsafe { len_slot.write_unaligned(encoded.length) };
+            STATUS_SUCCESS
         }
-        match encoded {
-            Ok(encoded) => {
-                (&raw mut (*descriptor).Type).write(encoded.resource_type);
-                flags.write_unaligned(encoded.flags);
-                (&raw mut (*generic).Length).write_unaligned(encoded.length);
-                STATUS_SUCCESS
-            }
-            Err(EncodeError::Unsuccessful { flags: cleared }) => {
-                flags.write_unaligned(cleared);
-                STATUS_UNSUCCESSFUL
-            }
-            Err(EncodeError::InvalidParameter) => STATUS_INVALID_PARAMETER,
+        Err(EncodeError::Unsuccessful { flags: cleared }) => {
+            // SAFETY: caller guarantees `descriptor` is writable.
+            unsafe { flags_slot.write_unaligned(cleared) };
+            STATUS_UNSUCCESSFUL
         }
+        Err(EncodeError::InvalidParameter) => STATUS_INVALID_PARAMETER,
     }
 }
 
@@ -85,22 +93,18 @@ pub(crate) unsafe extern "C" fn RtlIoDecodeMemIoResource(
     minimum: *mut u64,
     maximum: *mut u64,
 ) -> u64 {
-    // SAFETY: per the contract.
-    let (ty, flags, raw_len, raw_align, min_addr, max_addr) = unsafe {
-        let generic = &raw const (*descriptor).u.Generic;
-        (
-            (&raw const (*descriptor).Type).read(),
-            (&raw const (*descriptor).Flags).read_unaligned(),
-            (&raw const (*generic).Length).read_unaligned(),
-            (&raw const (*generic).Alignment).read_unaligned(),
-            (&raw const (*generic).MinimumAddress)
-                .read_unaligned()
-                .cast_unsigned(),
-            (&raw const (*generic).MaximumAddress)
-                .read_unaligned()
-                .cast_unsigned(),
-        )
-    };
+    // SAFETY: caller guarantees `descriptor` is readable.
+    let desc = unsafe { descriptor.read_unaligned() };
+    // SAFETY: memory/port requirement descriptors use the `Generic` union view.
+    let generic = unsafe { desc.u.Generic };
+    let (ty, flags, raw_len, raw_align, min_addr, max_addr) = (
+        desc.Type,
+        desc.Flags,
+        generic.Length,
+        generic.Alignment,
+        generic.MinimumAddress.cast_unsigned(),
+        generic.MaximumAddress.cast_unsigned(),
+    );
     let (length, aligned) = resource::io_decode(ty, flags, raw_len, raw_align);
     for (dst, val) in [
         (alignment, aligned),
@@ -130,29 +134,51 @@ pub(crate) unsafe extern "C" fn RtlIoEncodeMemIoResource(
     minimum: u64,
     maximum: u64,
 ) -> NTSTATUS {
-    // SAFETY: per the contract.
-    unsafe {
-        let flags = &raw mut (*descriptor).Flags;
-        let generic = &raw mut (*descriptor).u.Generic;
-        let encoded = resource::encode(resource_type, flags.read_unaligned(), length, alignment);
-        if encoded != Err(EncodeError::InvalidParameter) {
-            (&raw mut (*generic).MinimumAddress).write_unaligned(minimum as i64);
-            (&raw mut (*generic).MaximumAddress).write_unaligned(maximum as i64);
+    let flags_slot = descriptor
+        .wrapping_byte_add(offset_of!(IO_RESOURCE_DESCRIPTOR, Flags))
+        .cast::<u16>();
+    // SAFETY: caller guarantees `descriptor` is readable and writable.
+    let old_flags = unsafe { flags_slot.read_unaligned() };
+    let encoded = resource::encode(resource_type, old_flags, length, alignment);
+    if encoded != Err(EncodeError::InvalidParameter) {
+        let min_slot = descriptor
+            .wrapping_byte_add(offset_of!(IO_RESOURCE_DESCRIPTOR, u.Generic.MinimumAddress))
+            .cast::<i64>();
+        // SAFETY: caller guarantees `descriptor` is writable.
+        unsafe { min_slot.write_unaligned(minimum as i64) };
+        let max_slot = descriptor
+            .wrapping_byte_add(offset_of!(IO_RESOURCE_DESCRIPTOR, u.Generic.MaximumAddress))
+            .cast::<i64>();
+        // SAFETY: caller guarantees `descriptor` is writable.
+        unsafe { max_slot.write_unaligned(maximum as i64) };
+    }
+    match encoded {
+        Ok(encoded) => {
+            let type_slot = descriptor
+                .wrapping_byte_add(offset_of!(IO_RESOURCE_DESCRIPTOR, Type))
+                .cast::<u8>();
+            // SAFETY: caller guarantees `descriptor` is writable.
+            unsafe { type_slot.write(encoded.resource_type) };
+            // SAFETY: caller guarantees `descriptor` is writable.
+            unsafe { flags_slot.write_unaligned(encoded.flags) };
+            let len_slot = descriptor
+                .wrapping_byte_add(offset_of!(IO_RESOURCE_DESCRIPTOR, u.Generic.Length))
+                .cast::<u32>();
+            // SAFETY: caller guarantees `descriptor` is writable.
+            unsafe { len_slot.write_unaligned(encoded.length) };
+            let align_slot = descriptor
+                .wrapping_byte_add(offset_of!(IO_RESOURCE_DESCRIPTOR, u.Generic.Alignment))
+                .cast::<u32>();
+            // SAFETY: caller guarantees `descriptor` is writable.
+            unsafe { align_slot.write_unaligned(encoded.alignment) };
+            STATUS_SUCCESS
         }
-        match encoded {
-            Ok(encoded) => {
-                (&raw mut (*descriptor).Type).write(encoded.resource_type);
-                flags.write_unaligned(encoded.flags);
-                (&raw mut (*generic).Length).write_unaligned(encoded.length);
-                (&raw mut (*generic).Alignment).write_unaligned(encoded.alignment);
-                STATUS_SUCCESS
-            }
-            Err(EncodeError::Unsuccessful { flags: cleared }) => {
-                flags.write_unaligned(cleared);
-                STATUS_UNSUCCESSFUL
-            }
-            Err(EncodeError::InvalidParameter) => STATUS_INVALID_PARAMETER,
+        Err(EncodeError::Unsuccessful { flags: cleared }) => {
+            // SAFETY: caller guarantees `descriptor` is writable.
+            unsafe { flags_slot.write_unaligned(cleared) };
+            STATUS_UNSUCCESSFUL
         }
+        Err(EncodeError::InvalidParameter) => STATUS_INVALID_PARAMETER,
     }
 }
 

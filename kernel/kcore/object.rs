@@ -159,11 +159,13 @@ impl ObjectLock {
     /// Whether `self`'s wait list has no linked wait blocks.
     #[inline]
     pub(crate) fn wait_list_empty(&self) -> bool {
+        let head = self
+            .object
+            .wrapping_byte_add(core::mem::offset_of!(DISPATCHER_HEADER, WaitListHead))
+            .cast::<LIST_ENTRY>();
         // SAFETY: `self` holds `OBJECT_LOCK` on the live `DISPATCHER_HEADER`.
-        unsafe {
-            let head = &raw const (*self.object).WaitListHead;
-            (*head).Flink == head.cast_mut() && (*head).Blink == head.cast_mut()
-        }
+        let LIST_ENTRY { Flink, Blink } = unsafe { head.read() };
+        Flink == head && Blink == head
     }
 
     /// True if this locked object is an abandoned mutant (`MutantFlags & 1 != 0`).
@@ -180,19 +182,34 @@ impl ObjectLock {
     /// `thread` points to a live `Thread`.
     pub(crate) unsafe fn available(&self, thread: *mut thread::Thread) -> bool {
         let k = self.kind();
-        // SAFETY: `self` holds `OBJECT_LOCK` on a live dispatcher object.
-        unsafe {
-            if k == nk_ntabi::ke::QUEUE_OBJECT {
-                let q = self.object.cast::<nk_ntabi::ke::KQUEUE>();
-                let rundown = ((*q).Header.TimerMiscFlags.load(Ordering::Relaxed)
-                    & super::queue::QUEUE_RUNDOWN)
-                    != 0;
-                return rundown
-                    || (self.signal_state() > 0 && (*q).CurrentCount < (*q).MaximumCount);
+        if k == nk_ntabi::ke::QUEUE_OBJECT {
+            let q = self.object.cast::<nk_ntabi::ke::KQUEUE>();
+            // SAFETY: `self` holds `OBJECT_LOCK` on a live `KQUEUE`.
+            let flags = unsafe { (*q).Header.TimerMiscFlags.load(Ordering::Relaxed) };
+            let rundown = (flags & super::queue::QUEUE_RUNDOWN) != 0;
+            if rundown || self.signal_state() <= 0 {
+                return rundown;
             }
-            self.signal_state() > 0
-                || (k == MUTANT_OBJECT && mutex::owner(self.object.cast()) == thread)
+            let cur_slot = q
+                .wrapping_byte_add(core::mem::offset_of!(nk_ntabi::ke::KQUEUE, CurrentCount))
+                .cast::<u32>();
+            let max_slot = q
+                .wrapping_byte_add(core::mem::offset_of!(nk_ntabi::ke::KQUEUE, MaximumCount))
+                .cast::<u32>();
+            // SAFETY: `self` holds `OBJECT_LOCK` on a live `KQUEUE`.
+            let current = unsafe { cur_slot.read() };
+            // SAFETY: `self` holds `OBJECT_LOCK` on a live `KQUEUE`.
+            let maximum = unsafe { max_slot.read() };
+            return current < maximum;
         }
+        if self.signal_state() > 0 {
+            return true;
+        }
+        if k == MUTANT_OBJECT {
+            // SAFETY: `self` holds `OBJECT_LOCK` on a live `KMUTANT`.
+            return unsafe { mutex::owner(self.object.cast()) } == thread;
+        }
+        false
     }
 
     /// Consume this locked dispatcher object on behalf of `reason`: decrement a
@@ -203,21 +220,17 @@ impl ObjectLock {
     /// Any thread pointer inside `reason` is live, and this object is available
     /// for `reason`.
     pub(crate) unsafe fn take_object(&self, reason: TakeReason<'_>) -> bool {
-        // SAFETY: `self` holds `OBJECT_LOCK` on a live dispatcher object.
-        unsafe {
-            match (self.kind(), reason) {
-                (
-                    EVENT_SYNCHRONIZATION_OBJECT | SEMAPHORE_OBJECT | TIMER_SYNCHRONIZATION_OBJECT,
-                    _,
-                ) => {
-                    (*self.object).SignalState.fetch_sub(1, Ordering::Relaxed);
-                    false
-                }
-                (MUTANT_OBJECT, TakeReason::Waiter(thread, _claim)) => {
-                    mutex::taken(self.object.cast(), thread)
-                }
-                _ => false,
+        match (self.kind(), reason) {
+            (EVENT_SYNCHRONIZATION_OBJECT | SEMAPHORE_OBJECT | TIMER_SYNCHRONIZATION_OBJECT, _) => {
+                // SAFETY: `self` holds `OBJECT_LOCK` on a live dispatcher object.
+                unsafe { (*self.object).SignalState.fetch_sub(1, Ordering::Relaxed) };
+                false
             }
+            (MUTANT_OBJECT, TakeReason::Waiter(thread, _claim)) => {
+                // SAFETY: `self` holds `OBJECT_LOCK` on a live `KMUTANT` and `thread` is live.
+                unsafe { mutex::taken(self.object.cast(), thread) }
+            }
+            _ => false,
         }
     }
 
@@ -227,19 +240,35 @@ impl ObjectLock {
     /// # Safety
     /// `block` is a wait block of a live thread or WCP, currently unlinked.
     pub(crate) unsafe fn link(&self, block: *mut KWAIT_BLOCK) {
-        // SAFETY: `self` holds `OBJECT_LOCK`; the list is circular through the head.
+        let head = self
+            .object
+            .wrapping_byte_add(core::mem::offset_of!(DISPATCHER_HEADER, WaitListHead))
+            .cast::<LIST_ENTRY>();
+        let entry = block.cast::<LIST_ENTRY>();
+        let head_blink = head
+            .wrapping_byte_add(core::mem::offset_of!(LIST_ENTRY, Blink))
+            .cast::<*mut LIST_ENTRY>();
+        // SAFETY: `self` holds `OBJECT_LOCK`; the list is circular through `head`.
+        let last = unsafe { head_blink.read() };
+        // SAFETY: `block` is an unlinked wait block of a live thread or WCP.
         unsafe {
-            let head = &raw mut (*self.object).WaitListHead;
-            let entry = block.cast::<LIST_ENTRY>();
-            let last = (*head).Blink;
             entry.write(LIST_ENTRY {
                 Flink: head,
                 Blink: last,
             });
-            (&raw mut (*last).Flink).write(entry);
-            (&raw mut (*head).Blink).write(entry);
-            (&raw mut (*block).BlockState).write(WAIT_BLOCK_ACTIVE);
         }
+        let last_flink = last
+            .wrapping_byte_add(core::mem::offset_of!(LIST_ENTRY, Flink))
+            .cast::<*mut LIST_ENTRY>();
+        // SAFETY: `self` holds `OBJECT_LOCK`; `last` is a live node in this wait list.
+        unsafe { last_flink.write(entry) };
+        // SAFETY: `self` holds `OBJECT_LOCK`; updating `head.Blink`.
+        unsafe { head_blink.write(entry) };
+        let state_slot = block
+            .wrapping_byte_add(core::mem::offset_of!(KWAIT_BLOCK, BlockState))
+            .cast::<u8>();
+        // SAFETY: `block` is now linked under `OBJECT_LOCK`.
+        unsafe { state_slot.write(WAIT_BLOCK_ACTIVE) };
     }
 
     /// Unlink `block` from this locked object's wait list, if it is still linked.
@@ -247,80 +276,116 @@ impl ObjectLock {
     /// # Safety
     /// `block` was linked on this object (or is already inactive).
     pub(crate) unsafe fn unlink(&self, block: *mut KWAIT_BLOCK) {
-        // SAFETY: `self` holds `OBJECT_LOCK`; any linked block's neighbours are live.
-        unsafe {
-            if (&raw const (*block).BlockState).read() != WAIT_BLOCK_ACTIVE {
-                return;
-            }
-            let LIST_ENTRY { Flink, Blink } = block.cast::<LIST_ENTRY>().read();
-            (&raw mut (*Blink).Flink).write(Flink);
-            (&raw mut (*Flink).Blink).write(Blink);
-            (&raw mut (*block).BlockState).write(WAIT_BLOCK_INACTIVE);
+        let state_slot = block
+            .wrapping_byte_add(core::mem::offset_of!(KWAIT_BLOCK, BlockState))
+            .cast::<u8>();
+        // SAFETY: `self` holds `OBJECT_LOCK`; `block` belongs to a live thread or WCP.
+        if unsafe { state_slot.read() } != WAIT_BLOCK_ACTIVE {
+            return;
         }
+        // SAFETY: `block` is active on this locked list so its `LIST_ENTRY` links are valid.
+        let LIST_ENTRY { Flink, Blink } = unsafe { block.cast::<LIST_ENTRY>().read() };
+        let blink_flink = Blink
+            .wrapping_byte_add(core::mem::offset_of!(LIST_ENTRY, Flink))
+            .cast::<*mut LIST_ENTRY>();
+        let flink_blink = Flink
+            .wrapping_byte_add(core::mem::offset_of!(LIST_ENTRY, Blink))
+            .cast::<*mut LIST_ENTRY>();
+        // SAFETY: `self` holds `OBJECT_LOCK`; `Blink` is a live neighbor in this wait list.
+        unsafe { blink_flink.write(Flink) };
+        // SAFETY: `self` holds `OBJECT_LOCK`; `Flink` is a live neighbor in this wait list.
+        unsafe { flink_blink.write(Blink) };
+        // SAFETY: `self` holds `OBJECT_LOCK`; marking `block` inactive after unlinking.
+        unsafe { state_slot.write(WAIT_BLOCK_INACTIVE) };
     }
 
     /// Let waiting threads take what this locked object's signal state allows,
     /// in FIFO order.
     pub(crate) fn satisfy(&self) -> Woken {
         let mut woken = Woken::none();
-        // SAFETY: `self` holds `OBJECT_LOCK`. Every linked wait block belongs
-        // to a live thread or WCP (threads unlink under `OBJECT_LOCK` before
-        // returning from wait).
-        unsafe {
-            let state = &(*self.object).SignalState;
-            let head = &raw mut (*self.object).WaitListHead;
-            let mut entry = (*head).Flink;
-            while entry != head && state.load(Ordering::Relaxed) > 0 {
-                if entry.is_null()
-                    || entry.addr() < 0xffff_8000_0000_0000
-                    || !entry.addr().is_multiple_of(8)
-                {
-                    let pid = crate::process::process::current_pid();
-                    crate::debug::bugcheck(format_args!(
-                        "ke::object::satisfy: bad wait entry={entry:p} on obj={:p} kind={:#x} head={head:p} flink={:p} blink={:p} pid={pid}",
-                        self.object,
-                        self.kind(),
-                        (*head).Flink,
-                        (*head).Blink
-                    ));
+        let head = self
+            .object
+            .wrapping_byte_add(core::mem::offset_of!(DISPATCHER_HEADER, WaitListHead))
+            .cast::<LIST_ENTRY>();
+        let head_flink = head
+            .wrapping_byte_add(core::mem::offset_of!(LIST_ENTRY, Flink))
+            .cast::<*mut LIST_ENTRY>();
+        // SAFETY: `self` holds `OBJECT_LOCK` on the live `DISPATCHER_HEADER`.
+        let mut entry = unsafe { head_flink.read() };
+        while entry != head && self.signal_state() > 0 {
+            if entry.is_null()
+                || entry.addr() < 0xffff_8000_0000_0000
+                || !entry.addr().is_multiple_of(8)
+            {
+                let pid = crate::process::process::current_pid();
+                // SAFETY: `self` holds `OBJECT_LOCK` on the live `DISPATCHER_HEADER`.
+                let LIST_ENTRY { Flink, Blink } = unsafe { head.read() };
+                crate::debug::bugcheck(format_args!(
+                    "ke::object::satisfy: bad wait entry={entry:p} on obj={:p} kind={:#x} head={head:p} flink={Flink:p} blink={Blink:p} pid={pid}",
+                    self.object,
+                    self.kind(),
+                ));
+            }
+            let block = entry.cast::<KWAIT_BLOCK>();
+            let entry_flink = entry
+                .wrapping_byte_add(core::mem::offset_of!(LIST_ENTRY, Flink))
+                .cast::<*mut LIST_ENTRY>();
+            // SAFETY: `self` holds `OBJECT_LOCK`; every linked wait block belongs to a live waiter.
+            entry = unsafe { entry_flink.read() };
+            let wait_type_slot = block
+                .wrapping_byte_add(core::mem::offset_of!(KWAIT_BLOCK, WaitType))
+                .cast::<u8>();
+            // SAFETY: `self` holds `OBJECT_LOCK`; `block` is a live wait block.
+            let wait_type = unsafe { wait_type_slot.read() };
+            let thread_slot = block
+                .wrapping_byte_add(core::mem::offset_of!(KWAIT_BLOCK, Thread))
+                .cast::<*mut core::ffi::c_void>();
+            if wait_type == WAIT_WCP {
+                // SAFETY: `self` holds `OBJECT_LOCK`; `block` is a live WCP wait block.
+                let wcp = unsafe { thread_slot.read() }
+                    .cast::<crate::executive::tp::WaitCompletionPacket>();
+                // SAFETY: `block` is linked on `self` under `OBJECT_LOCK`.
+                unsafe { self.unlink(block) };
+                if self.kind() != MUTANT_OBJECT {
+                    // SAFETY: `self` is signalled and `TakeReason::Wcp` carries no thread pointer.
+                    unsafe { self.take_object(TakeReason::Wcp) };
                 }
-                let block = entry.cast::<KWAIT_BLOCK>();
-                entry = (*entry).Flink;
-                let wait_type = (&raw const (*block).WaitType).read();
-                if wait_type == WAIT_WCP {
-                    let wcp = (&raw const (*block).Thread)
-                        .read()
-                        .cast::<crate::executive::tp::WaitCompletionPacket>();
-                    self.unlink(block);
-                    if self.kind() != MUTANT_OBJECT {
-                        self.take_object(TakeReason::Wcp);
-                    }
-                    crate::executive::tp::set_wcp_wake_link(wcp, woken.wcps);
-                    woken.wcps = wcp;
-                    continue;
-                }
-                let waiter = (&raw const (*block).Thread).read().cast::<thread::Thread>();
-                let key = u32::from((&raw const (*block).WaitKey).read());
-                let claim_status = if wait_type != WAIT_ALL && self.is_abandoned_mutant() {
-                    (nk_ntabi::status::STATUS_ABANDONED_WAIT_0 as u32).wrapping_add(key)
-                } else {
-                    key
-                };
-                // A thread already woken by something else keeps its block
-                // here until it gets round to unlinking it: pass over it.
-                let Some(claim) = (&*waiter).wait_register().claim(claim_status) else {
-                    continue;
-                };
-                self.unlink(block);
-                // A thread waiting for all of several objects takes them
-                // itself, all or none, when it has looked: it is only woken.
-                if (&raw const (*block).WaitType).read() != WAIT_ALL {
-                    let _ = self.take_object(TakeReason::Waiter(waiter, &claim));
-                }
-                if claim.is_asleep() {
-                    thread::set_wake_link(waiter, woken.threads);
-                    woken.threads = waiter;
-                }
+                // SAFETY: `wcp` was just unlinked and is owned by this waker until fired.
+                unsafe { crate::executive::tp::set_wcp_wake_link(wcp, woken.wcps) };
+                woken.wcps = wcp;
+                continue;
+            }
+            // SAFETY: `self` holds `OBJECT_LOCK`; `block` is a live thread wait block.
+            let waiter = unsafe { thread_slot.read() }.cast::<thread::Thread>();
+            let key_slot = block
+                .wrapping_byte_add(core::mem::offset_of!(KWAIT_BLOCK, WaitKey))
+                .cast::<u16>();
+            // SAFETY: `self` holds `OBJECT_LOCK`; `block` is a live wait block.
+            let key = u32::from(unsafe { key_slot.read() });
+            let claim_status = if wait_type != WAIT_ALL && self.is_abandoned_mutant() {
+                (nk_ntabi::status::STATUS_ABANDONED_WAIT_0 as u32).wrapping_add(key)
+            } else {
+                key
+            };
+            // A thread already woken by something else keeps its block
+            // here until it gets round to unlinking it: pass over it.
+            // SAFETY: `waiter` stays live while its wait block is linked under `OBJECT_LOCK`.
+            let wait_reg = unsafe { (*waiter).wait_register() };
+            let Some(claim) = wait_reg.claim(claim_status) else {
+                continue;
+            };
+            // SAFETY: `block` is linked on `self` under `OBJECT_LOCK`.
+            unsafe { self.unlink(block) };
+            // A thread waiting for all of several objects takes them
+            // itself, all or none, when it has looked: it is only woken.
+            if wait_type != WAIT_ALL {
+                // SAFETY: `waiter` is live and `self` is signalled.
+                let _ = unsafe { self.take_object(TakeReason::Waiter(waiter, &claim)) };
+            }
+            if claim.is_asleep() {
+                // SAFETY: `claim` gives exclusive wake-link ownership of the sleeping `waiter`.
+                unsafe { thread::set_wake_link(waiter, woken.threads) };
+                woken.threads = waiter;
             }
         }
         woken
@@ -329,28 +394,52 @@ impl ObjectLock {
     /// Wake at most one waiting thread on this locked object (used by `KQUEUE`).
     pub(crate) fn satisfy_one(&self) -> Woken {
         let mut woken = Woken::none();
-        // SAFETY: `self` holds `OBJECT_LOCK`; every linked block belongs to a live thread/WCP.
-        unsafe {
-            let head = &raw mut (*self.object).WaitListHead;
-            let mut entry = (*head).Flink;
-            while entry != head {
-                let block = entry.cast::<KWAIT_BLOCK>();
-                entry = (*entry).Flink;
-                if (&raw const (*block).WaitType).read() == WAIT_WCP {
-                    continue;
-                }
-                let waiter = (&raw const (*block).Thread).read().cast::<thread::Thread>();
-                let key = u32::from((&raw const (*block).WaitKey).read());
-                let Some(claim) = (&*waiter).wait_register().claim(key) else {
-                    continue;
-                };
-                self.unlink(block);
-                if claim.is_asleep() {
-                    thread::set_wake_link(waiter, woken.threads);
-                    woken.threads = waiter;
-                }
-                break;
+        let head = self
+            .object
+            .wrapping_byte_add(core::mem::offset_of!(DISPATCHER_HEADER, WaitListHead))
+            .cast::<LIST_ENTRY>();
+        let head_flink = head
+            .wrapping_byte_add(core::mem::offset_of!(LIST_ENTRY, Flink))
+            .cast::<*mut LIST_ENTRY>();
+        // SAFETY: `self` holds `OBJECT_LOCK` on the live `DISPATCHER_HEADER`.
+        let mut entry = unsafe { head_flink.read() };
+        while entry != head {
+            let block = entry.cast::<KWAIT_BLOCK>();
+            let entry_flink = entry
+                .wrapping_byte_add(core::mem::offset_of!(LIST_ENTRY, Flink))
+                .cast::<*mut LIST_ENTRY>();
+            // SAFETY: `self` holds `OBJECT_LOCK`; every linked block belongs to a live waiter.
+            entry = unsafe { entry_flink.read() };
+            let wait_type_slot = block
+                .wrapping_byte_add(core::mem::offset_of!(KWAIT_BLOCK, WaitType))
+                .cast::<u8>();
+            // SAFETY: `self` holds `OBJECT_LOCK`; `block` is a live wait block.
+            if unsafe { wait_type_slot.read() } == WAIT_WCP {
+                continue;
             }
+            let thread_slot = block
+                .wrapping_byte_add(core::mem::offset_of!(KWAIT_BLOCK, Thread))
+                .cast::<*mut core::ffi::c_void>();
+            // SAFETY: `self` holds `OBJECT_LOCK`; `block` is a live thread wait block.
+            let waiter = unsafe { thread_slot.read() }.cast::<thread::Thread>();
+            let key_slot = block
+                .wrapping_byte_add(core::mem::offset_of!(KWAIT_BLOCK, WaitKey))
+                .cast::<u16>();
+            // SAFETY: `self` holds `OBJECT_LOCK`; `block` is a live wait block.
+            let key = u32::from(unsafe { key_slot.read() });
+            // SAFETY: `waiter` stays live while its wait block is linked under `OBJECT_LOCK`.
+            let wait_reg = unsafe { (*waiter).wait_register() };
+            let Some(claim) = wait_reg.claim(key) else {
+                continue;
+            };
+            // SAFETY: `block` is linked on `self` under `OBJECT_LOCK`.
+            unsafe { self.unlink(block) };
+            if claim.is_asleep() {
+                // SAFETY: `claim` gives exclusive wake-link ownership of the sleeping `waiter`.
+                unsafe { thread::set_wake_link(waiter, woken.threads) };
+                woken.threads = waiter;
+            }
+            break;
         }
         woken
     }
@@ -359,25 +448,45 @@ impl ObjectLock {
     /// (e.g. `STATUS_ABANDONED` when `KeRundownQueue` runs down a queue).
     pub(crate) fn abandon_all(&self, status: u32) -> Woken {
         let mut woken = Woken::none();
-        // SAFETY: `self` holds `OBJECT_LOCK`; every linked block belongs to a live thread/WCP.
-        unsafe {
-            let head = &raw mut (*self.object).WaitListHead;
-            let mut entry = (*head).Flink;
-            while entry != head {
-                let block = entry.cast::<KWAIT_BLOCK>();
-                entry = (*entry).Flink;
-                if (&raw const (*block).WaitType).read() == WAIT_WCP {
-                    continue;
-                }
-                let waiter = (&raw const (*block).Thread).read().cast::<thread::Thread>();
-                let Some(claim) = (&*waiter).wait_register().claim(status) else {
-                    continue;
-                };
-                self.unlink(block);
-                if claim.is_asleep() {
-                    thread::set_wake_link(waiter, woken.threads);
-                    woken.threads = waiter;
-                }
+        let head = self
+            .object
+            .wrapping_byte_add(core::mem::offset_of!(DISPATCHER_HEADER, WaitListHead))
+            .cast::<LIST_ENTRY>();
+        let head_flink = head
+            .wrapping_byte_add(core::mem::offset_of!(LIST_ENTRY, Flink))
+            .cast::<*mut LIST_ENTRY>();
+        // SAFETY: `self` holds `OBJECT_LOCK` on the live `DISPATCHER_HEADER`.
+        let mut entry = unsafe { head_flink.read() };
+        while entry != head {
+            let block = entry.cast::<KWAIT_BLOCK>();
+            let entry_flink = entry
+                .wrapping_byte_add(core::mem::offset_of!(LIST_ENTRY, Flink))
+                .cast::<*mut LIST_ENTRY>();
+            // SAFETY: `self` holds `OBJECT_LOCK`; every linked block belongs to a live waiter.
+            entry = unsafe { entry_flink.read() };
+            let wait_type_slot = block
+                .wrapping_byte_add(core::mem::offset_of!(KWAIT_BLOCK, WaitType))
+                .cast::<u8>();
+            // SAFETY: `self` holds `OBJECT_LOCK`; `block` is a live wait block.
+            if unsafe { wait_type_slot.read() } == WAIT_WCP {
+                continue;
+            }
+            let thread_slot = block
+                .wrapping_byte_add(core::mem::offset_of!(KWAIT_BLOCK, Thread))
+                .cast::<*mut core::ffi::c_void>();
+            // SAFETY: `self` holds `OBJECT_LOCK`; `block` is a live thread wait block.
+            let waiter = unsafe { thread_slot.read() }.cast::<thread::Thread>();
+            // SAFETY: `waiter` stays live while its wait block is linked under `OBJECT_LOCK`.
+            let wait_reg = unsafe { (*waiter).wait_register() };
+            let Some(claim) = wait_reg.claim(status) else {
+                continue;
+            };
+            // SAFETY: `block` is linked on `self` under `OBJECT_LOCK`.
+            unsafe { self.unlink(block) };
+            if claim.is_asleep() {
+                // SAFETY: `claim` gives exclusive wake-link ownership of the sleeping `waiter`.
+                unsafe { thread::set_wake_link(waiter, woken.threads) };
+                woken.threads = waiter;
             }
         }
         woken
@@ -420,9 +529,11 @@ pub(crate) enum TakeReason<'a> {
 /// `object` points to writable storage for a dispatcher object nothing
 /// waits on.
 pub(crate) unsafe fn init_wait_list(object: *mut DISPATCHER_HEADER) {
+    let head = object
+        .wrapping_byte_add(core::mem::offset_of!(DISPATCHER_HEADER, WaitListHead))
+        .cast::<LIST_ENTRY>();
     // SAFETY: caller guarantees exclusive writable storage for `object`.
     unsafe {
-        let head = &raw mut (*object).WaitListHead;
         head.write(LIST_ENTRY {
             Flink: head,
             Blink: head,
@@ -460,22 +571,21 @@ impl Woken {
             let thread = next;
             // SAFETY: claimed asleep, the thread is this waker's alone
             // until it is made ready; its link was written in `satisfy`.
-            unsafe {
-                next = thread::take_wake_link(thread);
-                if boost > 0 {
-                    (&*thread).boost_priority(boost);
-                }
-                thread::make_ready(thread);
+            next = unsafe { thread::take_wake_link(thread) };
+            if boost > 0 {
+                // SAFETY: `thread` is still exclusively claimed by this waker before `make_ready`.
+                unsafe { (*thread).boost_priority(boost) };
             }
+            // SAFETY: `thread` was claimed asleep and is ready to be enqueued.
+            unsafe { thread::make_ready(thread) };
         }
         let mut wcp = self.wcps;
         while !wcp.is_null() {
             let cur = wcp;
             // SAFETY: `cur` was unlinked and owns a reference transferred from `satisfy`.
-            unsafe {
-                wcp = crate::executive::tp::take_wcp_wake_link(cur);
-                crate::executive::tp::fire_wcp(cur);
-            }
+            wcp = unsafe { crate::executive::tp::take_wcp_wake_link(cur) };
+            // SAFETY: `cur` owns its transferred reference and is ready to fire.
+            unsafe { crate::executive::tp::fire_wcp(cur) };
         }
     }
 }

@@ -1,4 +1,4 @@
-# Tracing & WMI (`etw`, `io::wmi`)
+# Tracing & WMI (`tracing`, `io::wmi`)
 
 Part of NK's design ([DESIGN.md](../DESIGN.md)): the principles there apply.
 

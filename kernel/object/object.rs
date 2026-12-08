@@ -76,11 +76,23 @@ impl ObjectType {
             Flink: core::ptr::null_mut(),
             Blink: core::ptr::null_mut(),
         };
+        assert!(name.len() * 2 <= u16::MAX as usize);
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "name byte length asserted to fit in u16 above"
+        )]
+        let name_bytes = (name.len() * 2) as u16;
+        const { assert!(size_of::<OBJECT_TYPE_INITIALIZER>() <= u16::MAX as usize) };
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "OBJECT_TYPE_INITIALIZER size compile-time asserted to fit in u16"
+        )]
+        let init_len = size_of::<OBJECT_TYPE_INITIALIZER>() as u16;
         Self(UnsafeCell::new(OBJECT_TYPE {
             TypeList: EMPTY,
             Name: UNICODE_STRING {
-                Length: (name.len() * 2) as u16,
-                MaximumLength: (name.len() * 2) as u16,
+                Length: name_bytes,
+                MaximumLength: name_bytes,
                 Buffer: name.as_ptr().cast_mut(),
             },
             DefaultObject: core::ptr::null_mut(),
@@ -90,7 +102,7 @@ impl ObjectType {
             HighWaterNumberOfObjects: 0,
             HighWaterNumberOfHandles: 0,
             TypeInfo: OBJECT_TYPE_INITIALIZER {
-                Length: size_of::<OBJECT_TYPE_INITIALIZER>() as u16,
+                Length: init_len,
                 ObjectTypeFlags: 0,
                 ObjectTypeCode: 0,
                 InvalidAttributes: 0,
@@ -141,7 +153,7 @@ impl ObjectType {
     /// rather than being one of NK's static built-in `TYPES`.
     #[inline]
     pub(crate) fn is_driver_type(&self) -> bool {
-        self.index() >= FIRST_TYPE_INDEX + TYPES.len() as u8
+        usize::from(self.index()) >= usize::from(FIRST_TYPE_INDEX) + TYPES.len()
     }
 
     /// Select the SEH [`Guard`] for invoking `proc` on this `ObjectType`:
@@ -1088,8 +1100,13 @@ pub(crate) unsafe extern "C" fn ObCreateObjectType(
     if slot == DRIVER_TYPES {
         return STATUS_INSUFFICIENT_RESOURCES;
     }
+    let Ok(offset) = u8::try_from(TYPES.len() + slot) else {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    };
+    let Some(index) = FIRST_TYPE_INDEX.checked_add(offset) else {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    };
     let chars: &'static [u16] = alloc::vec::Vec::leak(chars);
-    let index = FIRST_TYPE_INDEX + (TYPES.len() + slot) as u8;
     let mut ty = ObjectType::new(index, chars, None);
     ty.0.get_mut().TypeInfo = info;
     ty_slot.push(ty);
@@ -1127,15 +1144,25 @@ fn header_tag(header_addr: u64, type_idx: u8) -> u32 {
     let mix = cookie
         ^ header_addr.wrapping_mul(0x9E37_79B9_7F4A_7C15)
         ^ (u64::from(type_idx).wrapping_mul(0xBF58_476D_1CE4_E5B9));
-    ((mix ^ (mix >> 32)) as u32) | 1
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "intentional 32-bit fold of 64-bit authentication mix"
+    )]
+    let folded = (mix ^ (mix >> 32)) as u32;
+    folded | 1
 }
 
 /// Choose the cookie from `seed`, initialize the deferred-deletion DPC, and
 /// register `ob`-owned static type metadata. Called once, before any object
 /// exists.
 pub(crate) fn init(seed: u64) {
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "intentional low-byte extraction for 8-bit type obfuscation cookie"
+    )]
+    let type_cookie = (seed ^ (seed >> 8) ^ (seed >> 16)) as u8;
     COOKIES.init(Cookies {
-        type_cookie: (seed ^ seed >> 8 ^ seed >> 16) as u8,
+        type_cookie,
         header_cookie: seed,
     });
     Kind::<DirectoryBody>::new().register_plain();
@@ -1148,7 +1175,7 @@ pub(crate) fn init(seed: u64) {
     });
     // SAFETY: static `DEFERRED_DPC` initialized once before any object is created.
     unsafe {
-        crate::kcore::dpc::KeInitializeDpc(
+        crate::kcore::dpc::initialize(
             DEFERRED_DPC.0.get().cast(),
             Some(deferred_dpc_cb),
             core::ptr::null_mut(),
@@ -1467,28 +1494,29 @@ pub(crate) unsafe extern "C" fn ObAssignSecurity(
             SubjectSecurityContext
         ))
         .cast();
-    let is_dir = u8::from(core::ptr::eq(ty, &raw const DIRECTORY_TYPE));
+    let is_dir = core::ptr::eq(ty, &raw const DIRECTORY_TYPE);
     let mut new_sd = core::ptr::null_mut();
     // SAFETY: `parent_descriptor` and `explicit_sd` are null or valid security
     // descriptors; `subject_ctx` is a live subject security context.
     let st = unsafe {
-        crate::security::descriptor::SeAssignSecurity(
+        crate::security::descriptor::assign_security_raw(
             parent_descriptor,
             explicit_sd,
             &raw mut new_sd,
             is_dir,
             subject_ctx,
             ty.generic_mapping(),
-            1, // PagedPool
         )
     };
     if st != STATUS_SUCCESS {
         return st;
     }
-    // SAFETY: `new_sd` is a pool block allocated by `SeAssignSecurity`.
+    // SAFETY: `new_sd` is a pool block allocated by `assign_security_raw`.
     let copied = unsafe { crate::security::Copies::of(new_sd.cast()) };
-    // SAFETY: free the temporary descriptor returned by `SeAssignSecurity`.
-    unsafe { crate::security::descriptor::SeDeassignSecurity(&raw mut new_sd) };
+    if !new_sd.is_null() {
+        // SAFETY: free the temporary descriptor returned by `assign_security_raw`.
+        unsafe { pool::free_checked(new_sd) };
+    }
     let Some(copies) = copied else {
         return STATUS_INSUFFICIENT_RESOURCES;
     };
@@ -1504,7 +1532,9 @@ pub(crate) unsafe extern "C" fn ObAssignSecurity(
     if proc.is_some() {
         let mut rel = rel;
         let rel_ptr = rel.as_mut_ptr();
-        let rel_len = rel.len() as u32;
+        let Ok(rel_len) = u32::try_from(rel.len()) else {
+            return STATUS_INSUFFICIENT_RESOURCES;
+        };
         return crate::kcore::seh::drop_on_unwind(rel, |_| {
             let mut info = 0u32;
             let mut len = rel_len;
@@ -1605,7 +1635,7 @@ pub(crate) unsafe extern "C" fn ObSetSecurityDescriptorInfo(
     security_information: *const u32,
     security_descriptor: *mut c_void,
     objects_security_descriptor: *mut *mut c_void,
-    pool_type: u32,
+    _pool_type: u32,
     generic_mapping: *const GENERIC_MAPPING,
 ) -> NTSTATUS {
     if object.is_null()
@@ -1636,15 +1666,13 @@ pub(crate) unsafe extern "C" fn ObSetSecurityDescriptorInfo(
                 }
             };
             let mut working: *mut c_void = old_ref.cast();
-            // SAFETY: `working` points to a valid self-relative SD; `SeSetSecurityDescriptorInfo`
+            // SAFETY: `working` points to a valid self-relative SD; `set_security_info_raw`
             // allocates a new pool block in `working` on success without freeing `old_ref`.
             let st = unsafe {
-                crate::security::descriptor::SeSetSecurityDescriptorInfo(
-                    object,
+                crate::security::descriptor::set_security_info_raw(
                     security_information,
                     security_descriptor,
                     &raw mut working,
-                    pool_type,
                     generic_mapping,
                 )
             };
@@ -1657,13 +1685,16 @@ pub(crate) unsafe extern "C" fn ObSetSecurityDescriptorInfo(
                     unsafe { pool::free(old_ref) }.ok();
                 } else {
                     // SAFETY: matches `super::security::reference(body)` above.
-                    unsafe { super::security::ObDereferenceSecurityDescriptor(old_ref.cast(), 1) };
+                    unsafe { super::security::release_many(old_ref, 1) };
                 }
             };
             if st != STATUS_SUCCESS {
                 release_old();
                 if crate::debug::trace_miss() {
-                    crate::debug::print(format_args!("ob-setsd-err: st={:#x}\n", st as u32));
+                    crate::debug::print(format_args!(
+                        "ob-setsd-err: st={:#x}\n",
+                        st.cast_unsigned()
+                    ));
                 }
                 return st;
             }
@@ -1698,15 +1729,13 @@ pub(crate) unsafe extern "C" fn ObSetSecurityDescriptorInfo(
         return STATUS_INSUFFICIENT_RESOURCES;
     }
     // Non-header descriptor slot (e.g. `DEVICE_OBJECT.SecurityDescriptor`):
-    // forward directly to `SeSetSecurityDescriptorInfo`.
+    // forward directly to `set_security_info_raw`.
     // SAFETY: per the contract.
     unsafe {
-        crate::security::descriptor::SeSetSecurityDescriptorInfo(
-            object,
+        crate::security::descriptor::set_security_info_raw(
             security_information,
             security_descriptor,
             objects_security_descriptor,
-            pool_type,
             generic_mapping,
         )
     }
@@ -1759,7 +1788,8 @@ pub(crate) unsafe extern "C" fn ObWaitForMultipleObjects(
     let Ok(mut held) = crate::rt::try_vec_with_capacity::<ObRef>(n) else {
         return STATUS_INSUFFICIENT_RESOURCES;
     };
-    let Ok(mut ptrs) = crate::rt::try_vec_with_capacity::<*mut c_void>(n) else {
+    let Ok(mut ptrs) = crate::rt::try_vec_with_capacity::<*mut nk_ntabi::ke::DISPATCHER_HEADER>(n)
+    else {
         return STATUS_INSUFFICIENT_RESOURCES;
     };
     // SAFETY: `ObWaitForMultipleObjects` is a kernel-mode export, matching
@@ -1775,31 +1805,29 @@ pub(crate) unsafe extern "C" fn ObWaitForMultipleObjects(
         let Some(disp) = obj.waitable_dispatcher() else {
             return STATUS_INVALID_HANDLE;
         };
+        let disp = disp.cast::<nk_ntabi::ke::DISPATCHER_HEADER>();
         if wait_type == 0 && ptrs.contains(&disp) {
             return STATUS_INVALID_PARAMETER_2;
         }
         ptrs.push(disp);
         held.push(obj);
     }
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "stack KWAIT_BLOCK array initialized by KeWaitForMultipleObjects"
-    )]
-    // SAFETY: `KWAIT_BLOCK` is all-zero valid.
-    let mut blocks: [nk_ntabi::ke::KWAIT_BLOCK; MAX_WAIT] = unsafe { core::mem::zeroed() };
-    // SAFETY: `ptrs[..n]` are live dispatcher headers pinned by `held`;
-    // `timeout` is null or a kernel-accessible `LARGE_INTEGER` per the contract.
+    let mut blocks =
+        [const { core::mem::MaybeUninit::<nk_ntabi::ke::KWAIT_BLOCK>::zeroed() }; MAX_WAIT];
+    let timeout_val = (!timeout.is_null()).then(|| {
+        // SAFETY: caller guarantees non-null `timeout` points to a readable `LARGE_INTEGER`.
+        unsafe { timeout.read_unaligned() }
+    });
+    // SAFETY: `ptrs[..n]` are live dispatcher headers pinned by `held`; `blocks` is zero-initialized.
     let st = unsafe {
-        crate::kcore::wait::KeWaitForMultipleObjects(
-            count,
-            ptrs.as_ptr(),
-            wait_type,
-            0,
-            wait_mode,
-            alertable,
-            timeout,
-            blocks.as_mut_ptr(),
-        )
+        crate::kcore::wait::wait_objects_as(
+            &ptrs,
+            wait_type == 0,
+            timeout_val,
+            blocks.as_mut_ptr().cast(),
+            crate::syscall::capture::PreviousMode::from_raw(wait_mode),
+            alertable != 0,
+        ) as i32
     };
     drop(held);
     st
@@ -2665,7 +2693,7 @@ pub(crate) unsafe extern "C" fn ObInsertObject(
                     crate::debug::print(format_args!(
                         "ob-insert-err: resolve_root root={root:p} mode={} st={:#x}\n",
                         probe_mode.as_i8(),
-                        st as u32
+                        st.cast_unsigned()
                     ));
                 }
                 return st;
@@ -2738,7 +2766,7 @@ pub(crate) unsafe extern "C" fn ObInsertObject(
                     crate::debug::print(format_args!(
                         "ob-insert-err: insert_named path=\"{}\" st={:#x}\n",
                         alloc::string::String::from_utf16_lossy(&path),
-                        st as u32
+                        st.cast_unsigned()
                     ));
                 }
                 return st;
@@ -2959,7 +2987,7 @@ unsafe fn schedule_deferred_work() {
             // SAFETY: `DEFERRED_DPC` was initialized in `init`; queueing an
             // already-queued DPC is a safe no-op.
             unsafe {
-                crate::kcore::dpc::KeInsertQueueDpc(
+                crate::kcore::dpc::insert_queue(
                     DEFERRED_DPC.0.get().cast(),
                     core::ptr::null_mut(),
                     core::ptr::null_mut(),
@@ -3589,15 +3617,17 @@ impl<T> ObRef<T> {
     /// Increment `HandleCount` by 1 and return the post-increment count.
     pub(in crate::object) fn increment_handle_count(&self) -> u32 {
         // SAFETY: `self` owns a live OB reference to `self.body`.
-        unsafe { handle_count(self.body) }
+        let next = unsafe { handle_count(self.body) }
             .fetch_add(1, Ordering::AcqRel)
-            .saturating_add(1) as u32
+            .saturating_add(1);
+        u32::try_from(next.max(0)).unwrap_or(u32::MAX)
     }
 
     /// Decrement `HandleCount` by 1 and return `(previous_count, needs_name_check)`.
     pub(in crate::object) fn decrement_handle_count(&self) -> (usize, bool) {
         // SAFETY: `self` owns a live OB reference to `self.body`.
-        let was = unsafe { handle_count(self.body) }.fetch_sub(1, Ordering::AcqRel) as usize;
+        let prev = unsafe { handle_count(self.body) }.fetch_sub(1, Ordering::AcqRel);
+        let was = usize::try_from(prev).unwrap_or(0);
         // SAFETY: `self` owns a live OB reference to `self.body`.
         let needs_check = was == 1 && unsafe { has_name_info(self.body) };
         (was, needs_check)
@@ -4034,7 +4064,9 @@ impl<'a, T: SafeBody> Pinned<'a, T> {
             "Pinned::init_resource called twice on the same ERESOURCE"
         );
         // SAFETY: `res` lies inside the unpublished, pinned OB slot and is not yet linked.
-        let st = unsafe { crate::executive::resource::ExInitializeResourceLite(res) };
+        let st = crate::executive::resource::init(unsafe {
+            &mut *res.cast::<core::mem::MaybeUninit<nk_ntabi::ex::ERESOURCE>>()
+        });
         if st == STATUS_SUCCESS
             && let Some(nn) = core::ptr::NonNull::new(res)
         {
@@ -4060,7 +4092,7 @@ impl<'a, T: SafeBody> Pinned<'a, T> {
         let t = self.field_ptr(field(self.inner));
         // SAFETY: `t` lies inside the unpublished, pinned OB slot.
         unsafe {
-            crate::kcore::timer2::KeInitializeTimer2(
+            crate::kcore::timer2::initialize(
                 t,
                 core::ptr::null_mut(),
                 core::ptr::null_mut(),
@@ -4141,8 +4173,7 @@ impl<'a, T: SafeBody> InitSlot<'a, T> {
                 let len = resources.len.get();
                 for res in ptrs[..len].iter().rev().flatten() {
                     // SAFETY: `res` was initialized by `Pinned::init_resource` in this unpublished slot.
-                    let _ =
-                        unsafe { crate::executive::resource::ExDeleteResourceLite(res.as_ptr()) };
+                    let _ = unsafe { crate::executive::resource::delete(res.as_ptr()) };
                 }
                 // SAFETY: `self.slot` was written above and is being cleaned up on `pin_init` error.
                 unsafe { self.slot.assume_init_drop() };
@@ -4338,6 +4369,19 @@ pub(crate) unsafe fn dereference_unless_last(body: *mut u8) -> bool {
         .is_ok()
 }
 
+/// Lossless `i64 -> isize` conversion on NK's 64-bit targets.
+#[inline]
+const fn isize_from_i64(v: i64) -> isize {
+    const { assert!(isize::BITS == 64) };
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "NK targets 64-bit platforms exclusively (compile-time asserted)"
+    )]
+    {
+        v as isize
+    }
+}
+
 /// [`ObfDereferenceObject`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-obfdereferenceobject):
 /// what `ObDereferenceObject` compiles to.
 ///
@@ -4345,7 +4389,7 @@ pub(crate) unsafe fn dereference_unless_last(body: *mut u8) -> bool {
 /// `object` is an object the caller holds a reference to.
 pub(crate) unsafe extern "C" fn ObfDereferenceObject(object: *mut c_void) -> isize {
     // SAFETY: per the contract.
-    unsafe { dereference(object.cast()) as isize }
+    isize_from_i64(unsafe { dereference(object.cast()) })
 }
 
 /// The count a driver's reference left: an object whose last reference
@@ -4358,7 +4402,7 @@ fn referenced(count: i64) -> isize {
             "0x00000018 REFERENCE_BY_POINTER: a reference was taken to an object that had none"
         ));
     }
-    count as isize
+    isize_from_i64(count)
 }
 
 /// [`ObfReferenceObject`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-obfreferenceobject):
@@ -4428,7 +4472,7 @@ pub(crate) unsafe extern "C" fn ObfDereferenceObjectWithTag(
     _tag: u32,
 ) -> isize {
     // SAFETY: per the contract.
-    unsafe { dereference(object.cast()) as isize }
+    isize_from_i64(unsafe { dereference(object.cast()) })
 }
 
 /// [`ObDereferenceObjectDeferDelete`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-obdereferenceobjectdeferdelete):
@@ -4476,7 +4520,8 @@ mod embedded_tests {
             .iter()
             .position(|p| p.load(Ordering::Acquire).is_null())
             .expect("free driver object type slot");
-        let index = FIRST_TYPE_INDEX + (TYPES.len() + slot) as u8;
+        let index = FIRST_TYPE_INDEX
+            + u8::try_from(TYPES.len() + slot).expect("object type index fits in u8");
         let raw = TEST_TYPE.0.get();
         // SAFETY: serialized by `MAKING` during single-threaded selftest.
         unsafe { (*raw).Index = index };
@@ -4541,7 +4586,12 @@ mod embedded_tests {
             }
             // SAFETY: a live object made above.
             let byte = unsafe { (*header(body)).TypeIndex.load(Ordering::Relaxed) };
-            Some((byte, (header(body) as u64 >> 8) as u8))
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "extracting bits 8..16 of header address for TypeIndex obfuscation check"
+            )]
+            let addr_byte = ((header(body) as u64) >> 8) as u8;
+            Some((byte, addr_byte))
         });
         for (body, stored) in bodies.iter().zip(stored) {
             let Some((byte, _)) = stored else { continue };

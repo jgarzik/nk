@@ -3,4 +3,4 @@
 scenario: x86_64
 fails: rtl.ansi-string
 file: kernel/rtl/string.rs
-remove:             pool::free_checked(buffer.cast());
+remove:         unsafe { pool::free_checked(buffer.cast()) };

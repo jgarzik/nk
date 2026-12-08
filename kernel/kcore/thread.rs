@@ -584,14 +584,15 @@ impl Thread {
             crate::process::cid::remove(tid);
         }
         // SAFETY: `claim_discard()` won the unique `0 -> 2` transition before
-        // this thread ever ran, so its stack is unused and its creation
-        // self-reference has not yet been dropped.
-        unsafe {
-            if let Some(stack) = (*self.stack.get()).take() {
-                memory::stack::free(stack);
-            }
-            object::object::dereference(core::ptr::from_ref(self).cast_mut().cast());
+        // this thread ever ran, so its stack is unused and exclusively owned here.
+        let unused_stack = unsafe { (*self.stack.get()).take() };
+        if let Some(stack) = unused_stack {
+            // SAFETY: `stack` was never executed on and is exclusively owned here.
+            unsafe { memory::stack::free(stack) };
         }
+        // SAFETY: `claim_discard()` won the unique transition before this thread
+        // ever ran, so its creation self-reference has not yet been dropped.
+        unsafe { object::object::dereference(core::ptr::from_ref(self).cast_mut().cast()) };
         crate::testhooks::note_thread_stack_freed(counted, true);
     }
 
@@ -691,22 +692,24 @@ impl Thread {
             .load(Ordering::Acquire)
             .cast::<crate::process::process::Process>();
         let old = self.priority();
-        // SAFETY: a live thread's owning `Process` outlives it, and `ObjectLock`
-        // serializes `BASE_PRIORITY`/`SATURATION` writes.
-        let change = unsafe {
-            let change = nk_process::info::set_base_priority(
-                (&*process).base_priority(),
-                self.base_priority(),
-                old,
-                self.field_ptr(layout::field::SATURATION).read(),
-                increment,
-            );
-            self.atomic_u8(layout::field::BASE_PRIORITY)
-                .store(change.base, Ordering::Relaxed);
+        // SAFETY: a live thread's owning `Process` outlives it.
+        let proc_base = unsafe { (&*process).base_priority() };
+        // SAFETY: `ObjectLock` serializes `SATURATION` reads and writes.
+        let sat = unsafe { self.field_ptr(layout::field::SATURATION).read() };
+        let change = nk_process::info::set_base_priority(
+            proc_base,
+            self.base_priority(),
+            old,
+            sat,
+            increment,
+        );
+        self.atomic_u8(layout::field::BASE_PRIORITY)
+            .store(change.base, Ordering::Relaxed);
+        // SAFETY: `ObjectLock` serializes `SATURATION` writes.
+        unsafe {
             self.field_ptr(layout::field::SATURATION)
                 .write(change.saturation);
-            change
-        };
+        }
         self.atomic_u8(layout::field::PRIORITY_DECREMENT)
             .store(0, Ordering::Release);
         if change.priority != old {
@@ -730,10 +733,12 @@ impl Thread {
     pub(crate) fn combined_apc_disable(&self) -> u32 {
         let kernel = self
             .atomic_i16(layout::field::KERNEL_APC_DISABLE)
-            .load(Ordering::Relaxed) as u16;
+            .load(Ordering::Relaxed)
+            .cast_unsigned();
         let special = self
             .atomic_i16(layout::field::SPECIAL_APC_DISABLE)
-            .load(Ordering::Relaxed) as u16;
+            .load(Ordering::Relaxed)
+            .cast_unsigned();
         u32::from(kernel) | (u32::from(special) << 16)
     }
 
@@ -741,11 +746,11 @@ impl Thread {
     /// (`NtWaitForAlertByThreadId` / `NtAlertThreadByThreadId`).
     #[inline]
     pub(crate) fn tid_alert_event(&self) -> core::pin::Pin<&super::Event> {
-        // SAFETY: `Thread` is permanently pinned in OB pool memory and
-        // `tid_alert_event` was initialized in place via `Pinned::init_event`
-        // before OB publication; `Event` is `#[repr(transparent)]` over
-        // `Opaque<KEVENT>`.
-        unsafe { core::pin::Pin::new_unchecked(&*(self.tid_alert_event.as_ptr().cast())) }
+        // SAFETY: `tid_alert_event` was initialized in place before OB publication
+        // and `Event` is `#[repr(transparent)]` over `Opaque<KEVENT>`.
+        let ev_ref: &super::Event = unsafe { &*(self.tid_alert_event.as_ptr().cast()) };
+        // SAFETY: `Thread` is permanently pinned in OB pool memory.
+        unsafe { core::pin::Pin::new_unchecked(ev_ref) }
     }
 
     /// Take this thread's own dispatcher [`super::object::ObjectLock`].
@@ -942,7 +947,7 @@ const fn pack_running_state(idling: bool, running_priority: u8) -> u16 {
 /// Unpack `(idling, running_priority)` from [`pack_running_state`].
 #[inline]
 const fn unpack_running_state(packed: u16) -> (bool, u8) {
-    ((packed >> 8) != 0, packed as u8)
+    ((packed >> 8) != 0, packed.to_le_bytes()[0])
 }
 
 /// One processor's dispatcher state.
@@ -1076,20 +1081,20 @@ unsafe fn enqueue(
     thread: *mut Thread,
     front: bool,
 ) -> u8 {
-    // SAFETY: per the contract.
-    unsafe {
-        // SeqCst: pairs with `apply_priority`'s store(priority)/load(queued_on) Dekker.
-        (*thread)
-            .queued_on
-            .store(processor as u32 + 1, Ordering::SeqCst);
-        (*thread)
-            .ready_since
-            .set(ready, super::time::interrupt_time());
-        let level = priority(thread);
-        (*thread).queued_at.set(ready, level);
-        ready.queues.insert(link_of(thread), level, front);
-        level
-    }
+    // SAFETY: caller guarantees `thread` is live and on no queue while `ready` is locked.
+    let th = unsafe { &*thread };
+    // SeqCst: pairs with `apply_priority`'s store(priority)/load(queued_on) Dekker.
+    th.queued_on.store(
+        u32::try_from(processor).unwrap_or(u32::MAX - 1) + 1,
+        Ordering::SeqCst,
+    );
+    th.ready_since.set(ready, super::time::interrupt_time());
+    // SAFETY: `thread` is live while `ready` is locked.
+    let level = unsafe { priority(thread) };
+    th.queued_at.set(ready, level);
+    // SAFETY: `thread` is live and unlinked; `ready` lock is held.
+    unsafe { ready.queues.insert(link_of(thread), level, front) };
+    level
 }
 
 /// Take the best thread off `ready` whose priority is at least `floor`.
@@ -1097,27 +1102,25 @@ unsafe fn enqueue(
 /// # Safety
 /// `ready` is locked; every queued thread is live.
 unsafe fn dequeue(ready: &mut ReadyQueues, floor: u8) -> Option<*mut Thread> {
-    // SAFETY: per the contract.
-    unsafe {
-        let (link, _) = ready.take(floor)?;
-        let thread = thread_of(link);
-        // SeqCst: pairs with `apply_priority`'s load(queued_on) Dekker check.
-        (*thread).queued_on.store(0, Ordering::SeqCst);
-        Some(thread)
-    }
+    // SAFETY: `ready` is locked and every queued thread is live.
+    let (link, _) = unsafe { ready.take(floor) }?;
+    let thread = thread_of(link);
+    // SAFETY: `thread` was just popped from `ready` and is live.
+    // SeqCst: pairs with `apply_priority`'s load(queued_on) Dekker check.
+    unsafe { (*thread).queued_on.store(0, Ordering::SeqCst) };
+    Some(thread)
 }
 
 /// # Safety
 /// `thread` is a live thread that the caller may change the state of.
 unsafe fn set_state(thread: *mut Thread, state: u8) {
-    // SAFETY: per the contract; other processors read `STATE` atomically
-    // (`ke::apc`), and `Release` publishes `next_processor` before
-    // `RUNNING` is visible.
-    unsafe {
-        AtomicU8::from_ptr(field(thread, layout::STATE)).store(state, Ordering::Release);
-        AtomicU8::from_ptr(field(thread, layout::RUNNING))
-            .store(u8::from(state == layout::state::RUNNING), Ordering::Relaxed);
-    }
+    // SAFETY: `thread` is live; other processors read `STATE` atomically
+    // (`ke::apc`), and `Release` publishes `next_processor` before `RUNNING`.
+    let state_slot = unsafe { AtomicU8::from_ptr(field(thread, layout::STATE)) };
+    state_slot.store(state, Ordering::Release);
+    // SAFETY: `thread` is live; `RUNNING` is an interior-mutable byte field.
+    let running_slot = unsafe { AtomicU8::from_ptr(field(thread, layout::RUNNING)) };
+    running_slot.store(u8::from(state == layout::state::RUNNING), Ordering::Relaxed);
 }
 
 /// Zero-sized capability witnessing that the calling code is executing on a
@@ -1199,8 +1202,7 @@ impl CurrentThread {
         crate::object::object::ObRef<crate::security::token::TokenBody>,
         u32,
     )> {
-        // SAFETY: `self` witnesses the live currently executing thread.
-        let worn = unsafe { crate::security::impersonate::reference(self.ptr()) }?;
+        let worn = crate::security::impersonate::reference(&self)?;
         Some((worn.token, worn.level))
     }
 
@@ -1272,14 +1274,12 @@ pub(crate) unsafe fn set_previous_mode(
     if me.is_null() {
         return crate::syscall::capture::PreviousMode::Kernel;
     }
-    // SAFETY: `me` is the running thread; only this thread writes its
-    // own `PreviousMode`.
-    unsafe {
-        let slot = field::<i8>(me, layout::PREVIOUS_MODE);
-        let old = crate::syscall::capture::PreviousMode::from_raw(slot.read());
-        slot.write(mode.as_i8());
-        old
-    }
+    let slot = field::<i8>(me, layout::PREVIOUS_MODE);
+    // SAFETY: `me` is the running thread; only this thread reads its own `PreviousMode`.
+    let old = crate::syscall::capture::PreviousMode::from_raw(unsafe { slot.read() });
+    // SAFETY: `me` is the running thread; only this thread writes its own `PreviousMode`.
+    unsafe { slot.write(mode.as_i8()) };
+    old
 }
 
 /// Switch `KTHREAD.PreviousMode` to `KernelMode`, execute `work` behind an SEH
@@ -1301,13 +1301,6 @@ pub(crate) unsafe fn with_kernel_previous_mode<R>(work: impl FnOnce() -> R) -> R
     // SAFETY: paired with `RestoreMode` drop on both normal return and SEH unwind.
     let saved = unsafe { set_previous_mode(crate::syscall::capture::PreviousMode::Kernel) };
     super::seh::drop_on_unwind(RestoreMode(saved), |_| work())
-}
-
-/// [`ExGetPreviousMode`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exgetpreviousmode):
-/// the current thread's `KTHREAD.PreviousMode`.
-#[allow(non_snake_case)]
-pub(crate) extern "C" fn ExGetPreviousMode() -> i8 {
-    previous_mode().as_i8()
 }
 
 #[cfg(feature = "selftest")]
@@ -1552,7 +1545,7 @@ fn reap_stranded(
             dead.count += 1;
         }
     }
-    *stranded_count = kept as u8;
+    *stranded_count = u8::try_from(kept).unwrap_or(u8::MAX);
     dead
 }
 
@@ -1570,12 +1563,12 @@ pub(crate) fn segments_in_use() -> usize {
 /// # Safety
 /// `me` is the running thread, at `DISPATCH_LEVEL`.
 unsafe fn publish_stack(me: *mut Thread, stack: StackBounds) {
-    // SAFETY: per the contract.
-    unsafe {
-        field::<u64>(me, layout::INITIAL_STACK).write(stack.top);
-        field::<u64>(me, layout::STACK_BASE).write(stack.top);
-        field::<u64>(me, layout::STACK_LIMIT).write(stack.base);
-    }
+    // SAFETY: `me` is the running thread at `DISPATCH_LEVEL`.
+    unsafe { field::<u64>(me, layout::INITIAL_STACK).write(stack.top) };
+    // SAFETY: `me` is the running thread at `DISPATCH_LEVEL`.
+    unsafe { field::<u64>(me, layout::STACK_BASE).write(stack.top) };
+    // SAFETY: `me` is the running thread at `DISPATCH_LEVEL`.
+    unsafe { field::<u64>(me, layout::STACK_LIMIT).write(stack.base) };
     // SAFETY: `stack` is the running thread's live kernel stack.
     unsafe { arch::set_kernel_stack(stack) };
 }
@@ -1583,14 +1576,12 @@ unsafe fn publish_stack(me: *mut Thread, stack: StackBounds) {
 /// # Safety
 /// `thread` must point to a live `Thread` that is now running on this processor.
 unsafe fn set_current(thread: *mut Thread) {
+    let slot = arch::pcr()
+        .wrapping_add(PCR.current_thread)
+        .cast::<*mut Thread>();
     // SAFETY: the field is this processor's, an aligned pointer; drivers
     // read it but never write it.
-    unsafe {
-        arch::pcr()
-            .add(PCR.current_thread)
-            .cast::<*mut Thread>()
-            .write(thread);
-    }
+    unsafe { slot.write(thread) };
 }
 
 /// Allocate a thread block in place via [`ob::object::create_in_place`] and
@@ -1655,51 +1646,81 @@ fn allocate(
             let process = crate::process::process::system();
             let process_field = th.field_ptr(layout::field::PROCESS);
             let irp_head = th.irp_list.data_ptr().cast::<nk_ntabi::ke::LIST_ENTRY>();
-            // SAFETY: `placed` is exclusively owned at its final pinned OB address
-            // prior to header publication.
+            // `placed` is exclusively owned at its final pinned OB address prior
+            // to header publication.
+            // SAFETY: `irp_head` lies within the exclusively owned unpublished `Thread`.
             unsafe {
                 irp_head.write(nk_ntabi::ke::LIST_ENTRY {
                     Flink: irp_head,
                     Blink: irp_head,
                 });
-                super::object::init_wait_list(thread.cast());
-                let xstate_area = arch::xstate_align_area(th.xstate_buf.as_ptr().cast());
-                arch::xstate_init_area(xstate_area);
+            }
+            // SAFETY: `thread` is exclusively owned unpublished `Thread` storage.
+            unsafe { super::object::init_wait_list(thread.cast()) };
+            let xstate_area = arch::xstate_align_area(th.xstate_buf.as_ptr().cast());
+            // SAFETY: `xstate_area` lies inside `th.xstate_buf`, exclusively owned here.
+            unsafe { arch::xstate_init_area(xstate_area) };
+            // SAFETY: `th` is exclusively owned unpublished `Thread` storage.
+            unsafe {
                 th.field_ptr(layout::field::STATE_SAVE_AREA)
                     .write(xstate_area);
-                // Every thread NK makes starts as a system thread.
-                th.atomic_u32(layout::field::MISC_FLAGS)
-                    .store(layout::MISC_FLAG_SYSTEM_THREAD, Ordering::Relaxed);
-                super::apc::init_thread(thread);
-                super::wait::init_thread(thread);
-                super::mutex::init_thread(thread);
-                field::<u8>(thread, 0).write(layout::THREAD_OBJECT);
+            }
+            // Every thread NK makes starts as a system thread.
+            th.atomic_u32(layout::field::MISC_FLAGS)
+                .store(layout::MISC_FLAG_SYSTEM_THREAD, Ordering::Relaxed);
+            // SAFETY: `thread` is exclusively owned unpublished `Thread` storage.
+            unsafe { super::apc::init_thread(thread) };
+            super::wait::init_thread(th);
+            // SAFETY: `thread` is exclusively owned unpublished `Thread` storage.
+            unsafe { super::mutex::init_thread(thread) };
+            // SAFETY: `thread` is exclusively owned unpublished `Thread` storage.
+            unsafe { field::<u8>(thread, 0).write(layout::THREAD_OBJECT) };
+            // SAFETY: `th` is exclusively owned unpublished `Thread` storage.
+            unsafe {
                 th.field_ptr(layout::field::INITIAL_STACK)
                     .write(stack_bounds.top);
+            }
+            // SAFETY: `th` is exclusively owned unpublished `Thread` storage.
+            unsafe {
                 th.field_ptr(layout::field::STACK_BASE)
                     .write(stack_bounds.top);
+            }
+            // SAFETY: `th` is exclusively owned unpublished `Thread` storage.
+            unsafe {
                 th.field_ptr(layout::field::STACK_LIMIT)
                     .write(stack_bounds.base);
-                th.atomic_u8(layout::field::PRIORITY)
-                    .store(thread_priority, Ordering::Relaxed);
-                th.atomic_u8(layout::field::BASE_PRIORITY)
-                    .store(thread_priority, Ordering::Relaxed);
-                th.atomic_u32(layout::field::NEXT_PROCESSOR)
-                    .store(pcr::current_processor(), Ordering::Relaxed);
+            }
+            th.atomic_u8(layout::field::PRIORITY)
+                .store(thread_priority, Ordering::Relaxed);
+            th.atomic_u8(layout::field::BASE_PRIORITY)
+                .store(thread_priority, Ordering::Relaxed);
+            th.atomic_u32(layout::field::NEXT_PROCESSOR)
+                .store(pcr::current_processor(), Ordering::Relaxed);
+            // SAFETY: `th` is exclusively owned unpublished `Thread` storage.
+            unsafe {
                 th.field_ptr(layout::field::SILO)
                     .cast::<usize>()
                     .write(nk_ntabi::silo::THREAD_NOT_ATTACHED);
-                process_field.write(AtomicPtr::new(process.cast()));
-                th.atomic_u32(layout::field::CROSS_THREAD_FLAGS)
-                    .store((&*process).thread_priorities(), Ordering::Relaxed);
+            }
+            // SAFETY: `process_field` lies within unpublished `Thread` storage.
+            unsafe { process_field.write(AtomicPtr::new(process.cast())) };
+            // SAFETY: `process` is the permanent System `Process` object.
+            let sys_prios = unsafe { (&*process).thread_priorities() };
+            th.atomic_u32(layout::field::CROSS_THREAD_FLAGS)
+                .store(sys_prios, Ordering::Relaxed);
+            // SAFETY: `th` is exclusively owned unpublished `Thread` storage.
+            unsafe {
                 th.field_ptr(layout::field::APC_STATE_PROCESS)
                     .write(AtomicPtr::new(process.cast()));
-                let tid = crate::process::process::new_thread_id();
+            }
+            let tid = crate::process::process::new_thread_id();
+            // SAFETY: `thread` is exclusively owned unpublished `Thread` storage.
+            unsafe {
                 field::<[u64; 2]>(thread, layout::CID)
                     .write([nk_ntabi::process::SYSTEM_PROCESS_ID, tid]);
-                th.atomic_u8(layout::field::STATE)
-                    .store(state, Ordering::Relaxed);
             }
+            th.atomic_u8(layout::field::STATE)
+                .store(state, Ordering::Relaxed);
             Ok(())
         },
     ))?;
@@ -1773,15 +1794,16 @@ fn create_thread(
     keep: bool,
 ) -> Result<*mut Thread, &'static str> {
     let thread = new_thread(entry, argument, thread_priority, affinity, true)?;
-    // SAFETY: the thread is whole and on no queue. Publish its CID and take the
-    // caller's reference before making it ready: the thread may run and end at once.
-    unsafe {
-        (&*thread).publish_cid();
-        if keep {
-            object::object::reference(thread.cast());
-        }
-        make_ready(thread);
+    // Publish its CID and take the caller's reference before making it ready:
+    // the thread may run and end at once.
+    // SAFETY: `thread` is whole and exclusively owned prior to `make_ready`.
+    unsafe { &*thread }.publish_cid();
+    if keep {
+        // SAFETY: `thread` is a live `Thread` object.
+        unsafe { object::object::reference(thread.cast()) };
     }
+    // SAFETY: `thread` is live, whole, and on no queue.
+    unsafe { make_ready(thread) };
     Ok(thread)
 }
 
@@ -1808,11 +1830,10 @@ pub(crate) fn create_unstarted_unpublished(
     affinity: u64,
 ) -> Result<object::object::ObRef<Thread>, &'static str> {
     let thread = new_thread(entry, argument, thread_priority, affinity, true)?;
-    // SAFETY: a live thread nothing else has; take the caller's owned reference.
-    unsafe {
-        object::object::reference(thread.cast());
-        Ok(object::object::ObRef::adopt_typed(thread))
-    }
+    // SAFETY: `thread` is a live `Thread` nothing else has; take the caller's reference.
+    unsafe { object::object::reference(thread.cast()) };
+    // SAFETY: adopts the reference just taken above for `thread`.
+    Ok(unsafe { object::object::ObRef::adopt_typed(thread) })
 }
 
 /// Assign an unstarted thread to non-System `process`, taking an object
@@ -1829,32 +1850,33 @@ pub(crate) unsafe fn assign_process(thread: &Thread, process: &crate::process::p
         .cast::<crate::process::process::Process>();
     if old != process_ptr {
         let sys = crate::process::process::system();
-        // SAFETY: `thread` is unstarted and exclusive to the caller; `process_ptr`
-        // and `old` are live OB `Process` bodies.
+        if process_ptr != sys {
+            // SAFETY: `process_ptr` is a live OB `Process` body.
+            unsafe { object::object::reference(process_ptr.cast()) };
+        }
+        if !old.is_null() && old != sys {
+            // SAFETY: `old` was a referenced non-System OB `Process` body owned by `thread`.
+            unsafe { object::object::dereference(old.cast()) };
+        }
+        thread
+            .atomic_ptr(layout::field::PROCESS)
+            .store(process_ptr.cast(), Ordering::Release);
+        thread
+            .atomic_ptr(layout::field::APC_STATE_PROCESS)
+            .store(process_ptr.cast(), Ordering::Release);
+        let pid = process.pid();
+        // SAFETY: `thread` is unstarted and exclusive to the caller.
         unsafe {
-            if process_ptr != sys {
-                object::object::reference(process_ptr.cast());
-            }
-            if !old.is_null() && old != sys {
-                object::object::dereference(old.cast());
-            }
-            thread
-                .atomic_ptr(layout::field::PROCESS)
-                .store(process_ptr.cast(), Ordering::Release);
-            thread
-                .atomic_ptr(layout::field::APC_STATE_PROCESS)
-                .store(process_ptr.cast(), Ordering::Release);
-            let pid = (&*process_ptr).pid() as u64;
             thread
                 .field_ptr(layout::field::CID)
                 .cast::<u64>()
                 .write(pid);
-            let flags = thread.atomic_u32(layout::field::MISC_FLAGS);
-            if process_ptr != sys {
-                flags.fetch_and(!layout::MISC_FLAG_SYSTEM_THREAD, Ordering::AcqRel);
-            } else {
-                flags.fetch_or(layout::MISC_FLAG_SYSTEM_THREAD, Ordering::AcqRel);
-            }
+        }
+        let flags = thread.atomic_u32(layout::field::MISC_FLAGS);
+        if process_ptr != sys {
+            flags.fetch_and(!layout::MISC_FLAG_SYSTEM_THREAD, Ordering::AcqRel);
+        } else {
+            flags.fetch_or(layout::MISC_FLAG_SYSTEM_THREAD, Ordering::AcqRel);
         }
     }
 }
@@ -1971,7 +1993,7 @@ pub(crate) fn callback_frame() -> *mut u8 {
 /// inner Rust frames have returned cleanly.
 pub(crate) fn set_pending_callback_return(status: nk_ntabi::status::NTSTATUS) {
     let irq = arch::InterruptsOff::new();
-    let encoded = (1u64 << 32) | u64::from(status as u32);
+    let encoded = (1u64 << 32) | u64::from(status.cast_unsigned());
     if let Some(me) = CurrentThread::get() {
         me.thread().pending_cb_return.set(&irq, encoded);
     }
@@ -1982,7 +2004,12 @@ pub(crate) fn take_pending_callback_return() -> Option<nk_ntabi::status::NTSTATU
     let me = CurrentThread::get()?;
     let irq = arch::InterruptsOff::new();
     let raw = me.thread().pending_cb_return.replace(&irq, 0);
-    (raw != 0).then_some((raw as u32) as nk_ntabi::status::NTSTATUS)
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "low 32 bits of pending_cb_return hold the encoded NTSTATUS"
+    )]
+    let status = (raw as u32).cast_signed();
+    (raw != 0).then_some(status)
 }
 
 /// Set the active `KeUserModeCallback` frame pointer on the running thread.
@@ -2026,13 +2053,7 @@ pub(crate) unsafe extern "C" fn KeExpandKernelStackAndCallout(
     // at `DISPATCH_LEVEL` run on the current stack instead of failing with
     // `STATUS_INVALID_PARAMETER_4`.
     unsafe {
-        super::expand::KeExpandKernelStackAndCalloutEx(
-            func,
-            parameter,
-            size,
-            wait,
-            core::ptr::null_mut(),
-        )
+        super::expand::expand_and_callout_ex(func, parameter, size, wait, core::ptr::null_mut())
     }
 }
 
@@ -2047,13 +2068,17 @@ pub(crate) unsafe fn push_shadow_pin(node: *mut ShadowPinNode) -> bool {
     if me.is_null() {
         return false;
     }
-    // SAFETY: only the running thread accesses its own `shadow_pin_head`;
-    // `node` is valid per the caller contract.
-    unsafe {
-        let head = (*me).shadow_pin_head.get();
-        (*node).prev = *head;
-        *head = node;
-    }
+    // SAFETY: `me` is the live running thread; only it accesses `shadow_pin_head`.
+    let head = unsafe { (*me).shadow_pin_head.get() };
+    // SAFETY: only the running thread accesses `shadow_pin_head`.
+    let old = unsafe { head.read() };
+    let prev_slot = node
+        .wrapping_byte_add(core::mem::offset_of!(ShadowPinNode, prev))
+        .cast::<*mut ShadowPinNode>();
+    // SAFETY: caller guarantees `node` is valid stack storage on the current thread.
+    unsafe { prev_slot.write(old) };
+    // SAFETY: only the running thread accesses `shadow_pin_head`.
+    unsafe { head.write(node) };
     true
 }
 
@@ -2067,16 +2092,32 @@ pub(crate) unsafe fn pop_shadow_pin(node: *mut ShadowPinNode) -> Option<(usize, 
     if me.is_null() {
         return None;
     }
-    // SAFETY: only the running thread accesses its own `shadow_pin_head`.
-    unsafe {
-        let head = (*me).shadow_pin_head.get();
-        if *head != node {
-            return None;
-        }
-        *head = (*node).prev;
-        (*node).prev = core::ptr::null_mut();
-        Some(((*node).raw, (*node).session))
+    // SAFETY: `me` is the live running thread; only it accesses `shadow_pin_head`.
+    let head = unsafe { (*me).shadow_pin_head.get() };
+    // SAFETY: only the running thread accesses `shadow_pin_head`.
+    if unsafe { head.read() } != node {
+        return None;
     }
+    let prev_slot = node
+        .wrapping_byte_add(core::mem::offset_of!(ShadowPinNode, prev))
+        .cast::<*mut ShadowPinNode>();
+    let raw_slot = node
+        .wrapping_byte_add(core::mem::offset_of!(ShadowPinNode, raw))
+        .cast::<usize>();
+    let session_slot = node
+        .wrapping_byte_add(core::mem::offset_of!(ShadowPinNode, session))
+        .cast::<usize>();
+    // SAFETY: `node` is the top live stack node pushed by `push_shadow_pin`.
+    let prev = unsafe { prev_slot.read() };
+    // SAFETY: only the running thread accesses `shadow_pin_head`.
+    unsafe { head.write(prev) };
+    // SAFETY: `node` is live stack storage; clear its `prev` link on pop.
+    unsafe { prev_slot.write(core::ptr::null_mut()) };
+    // SAFETY: `node` is live stack storage on this thread.
+    let raw = unsafe { raw_slot.read() };
+    // SAFETY: `node` is live stack storage on this thread.
+    let session = unsafe { session_slot.read() };
+    Some((raw, session))
 }
 
 /// Drain every remaining raw `(Arc<ShadowTable>, SessionRef)` pair from the
@@ -2087,17 +2128,13 @@ pub(crate) fn drain_shadow_pins(mut f: impl FnMut(usize, usize)) {
     if me.is_null() {
         return;
     }
-    // SAFETY: only the running thread accesses its own `shadow_pin_head`; all
-    // linked nodes still live on this thread's kernel stack during `exit()`.
-    let mut cur = unsafe {
-        let head = (*me).shadow_pin_head.get();
-        let top = *head;
-        *head = core::ptr::null_mut();
-        top
-    };
+    // SAFETY: `me` is the live running thread; only it accesses `shadow_pin_head`.
+    let head = unsafe { (*me).shadow_pin_head.get() };
+    // SAFETY: only the running thread accesses `shadow_pin_head`.
+    let mut cur = unsafe { head.replace(core::ptr::null_mut()) };
     while !cur.is_null() {
         // SAFETY: `cur` is a live stack `ShadowPinNode` on this thread's stack.
-        let (raw, session, prev) = unsafe { ((*cur).raw, (*cur).session, (*cur).prev) };
+        let ShadowPinNode { raw, session, prev } = unsafe { cur.read() };
         cur = prev;
         f(raw, session);
     }
@@ -2111,10 +2148,12 @@ fn with_passive_ranks_inner<R>(f: impl FnOnce(&mut nk_kcore::PassiveHeld) -> R) 
         return None;
     }
     let _irq = arch::InterruptsOff::new();
-    // SAFETY: `me` is the running `Thread` on this processor, interrupts are
-    // disabled so neither an APC nor an ISR can re-enter on this CPU, and `f`
-    // is a fixed leaf operation inside this module (never re-entrant).
-    Some(f(unsafe { &mut *(*me).held_passive_ranks.get() }))
+    // SAFETY: `me` is the live running `Thread` on this processor.
+    let slot = unsafe { (*me).held_passive_ranks.get() };
+    // SAFETY: interrupts are disabled so neither an APC nor an ISR can re-enter
+    // on this CPU, and `f` is a fixed leaf operation inside this module.
+    let held = unsafe { &mut *slot };
+    Some(f(held))
 }
 
 /// Record acquisition of passive lock `id` at `rank` on the running thread.
@@ -2155,8 +2194,11 @@ pub(super) fn with_apc_irql_stack<R>(
         return None;
     }
     let _irq = arch::InterruptsOff::new();
-    // SAFETY: `me` is the running thread and interrupts are masked on this CPU.
-    Some(f(unsafe { &mut *(*me).apc_irql_stack.get() }))
+    // SAFETY: `me` is the live running thread on this CPU.
+    let slot = unsafe { (*me).apc_irql_stack.get() };
+    // SAFETY: interrupts are masked on this CPU so `apc_irql_stack` has exclusive access.
+    let stack = unsafe { &mut *slot };
+    Some(f(stack))
 }
 
 /// Record acquisition of a thread-affine NK Rust RAII guard on the current thread.
@@ -2327,16 +2369,26 @@ fn new_thread(
         held.mark_uncounted_tracked();
     }
     let thread = held.into_typed_raw();
-    // SAFETY: nothing else has the thread yet; the stack is fresh.
+    // Nothing else has the thread yet; the stack is fresh.
+    // SAFETY: `thread` is exclusively owned unpublished `Thread` storage.
+    let stack_slot = unsafe { (*thread).stack.get() };
+    // SAFETY: `thread` is exclusively owned unpublished `Thread` storage.
+    unsafe { stack_slot.write(Some(stack)) };
+    // SAFETY: `thread` is exclusively owned unpublished `Thread` storage.
     unsafe {
-        *(*thread).stack.get() = Some(stack);
         field::<u64>(thread, layout::START_ADDRESS).write(entry as *const () as usize as u64);
-        field::<u64>(thread, layout::AFFINITY).write(allowed);
-        field::<u64>(thread, layout::USER_AFFINITY).write(allowed);
-        field::<u32>(thread, layout::IDEAL_PROCESSOR).write(ideal as u32);
-        field::<u32>(thread, layout::USER_IDEAL_PROCESSOR).write(ideal as u32);
-        field::<u64>(thread, layout::KERNEL_STACK).write(initial_sp);
     }
+    // SAFETY: `thread` is exclusively owned unpublished `Thread` storage.
+    unsafe { field::<u64>(thread, layout::AFFINITY).write(allowed) };
+    // SAFETY: `thread` is exclusively owned unpublished `Thread` storage.
+    unsafe { field::<u64>(thread, layout::USER_AFFINITY).write(allowed) };
+    let ideal_u32 = u32::try_from(ideal).unwrap_or(u32::MAX);
+    // SAFETY: `thread` is exclusively owned unpublished `Thread` storage.
+    unsafe { field::<u32>(thread, layout::IDEAL_PROCESSOR).write(ideal_u32) };
+    // SAFETY: `thread` is exclusively owned unpublished `Thread` storage.
+    unsafe { field::<u32>(thread, layout::USER_IDEAL_PROCESSOR).write(ideal_u32) };
+    // SAFETY: `thread` is exclusively owned unpublished `Thread` storage.
+    unsafe { field::<u64>(thread, layout::KERNEL_STACK).write(initial_sp) };
     crate::testhooks::note_thread_created(counted);
     Ok(thread)
 }
@@ -2376,11 +2428,10 @@ pub(crate) fn create_uncounted_unstarted(
     affinity: u64,
 ) -> Result<object::object::ObRef<Thread>, &'static str> {
     let thread = new_thread(entry, argument, thread_priority, affinity, false)?;
-    // SAFETY: a live thread nothing else has; take the caller's owned reference.
-    unsafe {
-        object::object::reference(thread.cast());
-        Ok(object::object::ObRef::adopt_typed(thread))
-    }
+    // SAFETY: `thread` is a live `Thread` nothing else has; take the caller's reference.
+    unsafe { object::object::reference(thread.cast()) };
+    // SAFETY: adopts the reference just taken above for `thread`.
+    Ok(unsafe { object::object::ObRef::adopt_typed(thread) })
 }
 
 #[cfg(feature = "selftest")]
@@ -2440,22 +2491,26 @@ fn steal() -> Option<*mut Thread> {
             continue;
         };
         let mut ready = dispatcher.ready.lock();
-        // SAFETY: queued threads are live, and while queued their
-        // affinity and processor belong to the queue's lock.
-        unsafe {
-            let allowed = ready.queues.first_where(|link| {
-                field::<u64>(thread_of(link), layout::AFFINITY).read() & 1 << me != 0
-            });
-            let Some((link, level)) = allowed else {
-                continue;
-            };
-            ready.queues.remove(link, level);
-            let thread = thread_of(link);
-            // SeqCst: pairs with `apply_priority`'s load(queued_on) Dekker check.
-            (*thread).queued_on.store(0, Ordering::SeqCst);
-            next_processor(thread).store(me as u32, Ordering::Release);
-            return Some(thread);
-        }
+        let affinity_matches = |link| {
+            // SAFETY: queued threads are live and their affinity belongs to `ready`.
+            let affinity = unsafe { field::<u64>(thread_of(link), layout::AFFINITY).read() };
+            affinity & (1 << me) != 0
+        };
+        // SAFETY: queued threads are live while `dispatcher.ready` is locked.
+        let allowed = unsafe { ready.queues.first_where(affinity_matches) };
+        let Some((link, level)) = allowed else {
+            continue;
+        };
+        // SAFETY: `link` was just returned by `first_where` under `ready`.
+        unsafe { ready.queues.remove(link, level) };
+        let thread = thread_of(link);
+        // SAFETY: `thread` was just removed from `ready` and is live.
+        // SeqCst: pairs with `apply_priority`'s load(queued_on) Dekker check.
+        unsafe { (*thread).queued_on.store(0, Ordering::SeqCst) };
+        // SAFETY: `thread` is live and now owned by this processor.
+        let next_proc = unsafe { next_processor(thread) };
+        next_proc.store(u32::try_from(me).unwrap_or(u32::MAX), Ordering::Release);
+        return Some(thread);
     }
     None
 }
@@ -2480,8 +2535,10 @@ pub(crate) unsafe fn set_wait_status(thread: *mut Thread, status: u32) {
 /// # Safety
 /// The caller claimed `thread` asleep and has not yet made it ready.
 pub(crate) unsafe fn set_wake_link(thread: *mut Thread, next: *mut Thread) {
-    // SAFETY: per the contract, the thread is the caller's alone.
-    unsafe { (*thread).wake_link.get().write(next) };
+    // SAFETY: caller claimed `thread` asleep so `thread` is live and exclusively owned.
+    let slot = unsafe { (*thread).wake_link.get() };
+    // SAFETY: caller exclusively owns `wake_link` until `make_ready`.
+    unsafe { slot.write(next) };
 }
 
 /// Unchain `thread`: the thread that was chained after it.
@@ -2489,8 +2546,10 @@ pub(crate) unsafe fn set_wake_link(thread: *mut Thread, next: *mut Thread) {
 /// # Safety
 /// As `set_wake_link`.
 pub(crate) unsafe fn take_wake_link(thread: *mut Thread) -> *mut Thread {
-    // SAFETY: per the contract.
-    unsafe { (*thread).wake_link.get().replace(core::ptr::null_mut()) }
+    // SAFETY: caller claimed `thread` asleep so `thread` is live and exclusively owned.
+    let slot = unsafe { (*thread).wake_link.get() };
+    // SAFETY: caller exclusively owns `wake_link` until `make_ready`.
+    unsafe { slot.replace(core::ptr::null_mut()) }
 }
 
 /// Give up the processor until a waker makes this thread ready, unless
@@ -2510,30 +2569,33 @@ pub(crate) unsafe fn make_ready(thread: *mut Thread) {
     // May already be above `DISPATCH_LEVEL` when called from an ISR.
     let _irql =
         (irql::current() < irql::DISPATCH_LEVEL).then(|| irql::raise_to(irql::DISPATCH_LEVEL));
-    // SAFETY: per the contract; on no queue, the thread is the caller's.
-    let processor = unsafe {
-        let prio = priority(thread);
-        let processor = sched::place_preemptive(
-            field::<u64>(thread, layout::AFFINITY).read(),
-            AtomicU32::from_ptr(field(thread, layout::IDEAL_PROCESSOR)).load(Ordering::Acquire)
-                as usize,
-            prio,
-            cpu_ready_state,
-        );
-        next_processor(thread).store(processor as u32, Ordering::Release);
-        processor
-    };
+    // SAFETY: caller guarantees `thread` is live and on no queue.
+    let prio = unsafe { priority(thread) };
+    // SAFETY: `thread` is live and on no queue.
+    let affinity = unsafe { field::<u64>(thread, layout::AFFINITY).read() };
+    // SAFETY: `thread` is live; `IDEAL_PROCESSOR` is an aligned `u32` field.
+    let ideal_slot = unsafe { AtomicU32::from_ptr(field(thread, layout::IDEAL_PROCESSOR)) };
+    let processor = sched::place_preemptive(
+        affinity,
+        ideal_slot.load(Ordering::Acquire) as usize,
+        prio,
+        cpu_ready_state,
+    );
+    // SAFETY: `thread` is live and on no queue.
+    let next_proc = unsafe { next_processor(thread) };
+    next_proc.store(
+        u32::try_from(processor).unwrap_or(u32::MAX),
+        Ordering::Release,
+    );
     let dispatcher = arch::percpu_of(processor)
         .expect("a thread for a processor that is not running")
         .dispatcher();
     {
         let mut ready = dispatcher.ready.lock();
-        // SAFETY: per the contract; the state and the link belong to
-        // the queue's lock from here on.
-        unsafe {
-            set_state(thread, layout::state::READY);
-            enqueue(&mut ready, processor, thread, false);
-        }
+        // SAFETY: `thread` is live and on no queue; state belongs to `ready` from here.
+        unsafe { set_state(thread, layout::state::READY) };
+        // SAFETY: `ready` is `processor`'s locked ready queue; `thread` is live and unlinked.
+        unsafe { enqueue(&mut ready, processor, thread, false) };
     }
     // The new thread may outrank what that processor is running. Have
     // it look, at the end of an interrupt: its own DISPATCH-level one
@@ -2658,36 +2720,34 @@ fn dispatch(leaving: Leaving) {
     if age_due {
         age_starved_ready(dispatcher);
     }
-    // SAFETY: `me` is the running thread.
-    let idle_thread = unsafe { (*me).idle };
+    // SAFETY: `me` is the live running thread on this processor.
+    let me_ref = unsafe { &*me };
+    let idle_thread = me_ref.idle;
     // Decay any active dynamic priority boost by 1 when a thread's quantum
     // expires or when it voluntarily yields (`Leaving::Yield`, matching Windows'
     // `NtYieldExecution`), before taking the ready-queue lock (maintaining lock
     // rank order).
     let quantum_expired = {
         let irq = arch::InterruptsOff::new();
-        // SAFETY: `me` is the running thread on this CPU with interrupts masked.
-        unsafe { !(*me).consume_quantum_reset(&irq) && (*me).quantum.get(&irq) == 0 }
+        !me_ref.consume_quantum_reset(&irq) && me_ref.quantum.get(&irq) == 0
     };
     if !idle_thread && (leaving == Leaving::Yield || quantum_expired) {
-        // SAFETY: per above; fast atomic peek avoids taking `ObjectLock` when
-        // no boost is active; mutation always happens under `ObjectLock`.
-        unsafe {
-            if AtomicU8::from_ptr(field(me, layout::PRIORITY_DECREMENT)).load(Ordering::Acquire)
-                != 0
-            {
-                let _lock = super::object::ObjectLock::take(me.cast());
-                let cur = priority(me);
-                let base = field::<u8>(me, layout::BASE_PRIORITY).read();
-                let dec = AtomicU8::from_ptr(field(me, layout::PRIORITY_DECREMENT))
-                    .load(Ordering::Relaxed);
-                if let Some((next, next_dec)) = sched::decay_priority(base, cur, dec) {
-                    AtomicU8::from_ptr(field(me, layout::PRIORITY_DECREMENT))
-                        .store(next_dec, Ordering::Release);
-                    if next != cur {
-                        // SeqCst: pairs with `enqueue`'s store(queued_on)/load(priority) Dekker.
-                        priority_of(me).store(next, Ordering::SeqCst);
-                    }
+        // Fast atomic peek avoids taking `ObjectLock` when no boost is active;
+        // mutation always happens under `ObjectLock`.
+        let dec_slot = me_ref.atomic_u8(layout::field::PRIORITY_DECREMENT);
+        if dec_slot.load(Ordering::Acquire) != 0 {
+            let _lock = me_ref.lock_object();
+            // SAFETY: `me` is the live running thread.
+            let cur = unsafe { priority(me) };
+            let base = me_ref.base_priority();
+            let dec = dec_slot.load(Ordering::Relaxed);
+            if let Some((next, next_dec)) = sched::decay_priority(base, cur, dec) {
+                dec_slot.store(next_dec, Ordering::Release);
+                if next != cur {
+                    // SAFETY: `me` is the live running thread under `ObjectLock`.
+                    let prio_slot = unsafe { priority_of(me) };
+                    // SeqCst: pairs with `enqueue`'s store(queued_on)/load(priority) Dekker.
+                    prio_slot.store(next, Ordering::SeqCst);
                 }
             }
         }
@@ -2716,24 +2776,24 @@ fn dispatch(leaving: Leaving) {
         // - If a waker claims `Asleep` and calls `make_ready(me)` (setting
         //   `READY`) right after `wait.commit()`, the CAS sees `READY` and
         //   does not overwrite it back to `WAITING`.
-        // SAFETY: `me` is the running thread.
-        unsafe {
-            (*me).swap_busy.store(true, Ordering::Release);
-            if !(*me).wait.commit() {
-                (*me).swap_busy.store(false, Ordering::Release);
-                return;
-            }
-            if AtomicU8::from_ptr(field(me, layout::STATE))
-                .compare_exchange(
-                    layout::state::RUNNING,
-                    layout::state::WAITING,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                )
-                .is_ok()
-            {
-                AtomicU8::from_ptr(field(me, layout::RUNNING)).store(0, Ordering::Relaxed);
-            }
+        me_ref.swap_busy.store(true, Ordering::Release);
+        if !me_ref.wait.commit() {
+            me_ref.swap_busy.store(false, Ordering::Release);
+            return;
+        }
+        if me_ref
+            .atomic_u8(layout::field::STATE)
+            .compare_exchange(
+                layout::state::RUNNING,
+                layout::state::WAITING,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+        {
+            me_ref
+                .atomic_u8(layout::field::RUNNING)
+                .store(0, Ordering::Relaxed);
         }
     }
     let next = {
@@ -2745,8 +2805,7 @@ fn dispatch(leaving: Leaving) {
         }
         let spent = {
             let irq = arch::InterruptsOff::new();
-            // SAFETY: `me` is the running thread on this CPU with interrupts masked.
-            unsafe { !(*me).consume_quantum_reset(&irq) && (*me).quantum.get(&irq) == 0 }
+            !me_ref.consume_quantum_reset(&irq) && me_ref.quantum.get(&irq) == 0
         };
         let floor = leaving.floor(idle_thread, spent, my_priority);
         // SAFETY: queued threads are live.
@@ -2758,8 +2817,7 @@ fn dispatch(leaving: Leaving) {
         // never hit quantum expiry.
         if spent || leaving.vacates() || (taken.is_some() && leaving.new_turn(spent)) {
             let irq = arch::InterruptsOff::new();
-            // SAFETY: `me` is the running thread on this CPU with interrupts masked.
-            unsafe { (*me).quantum.set(&irq, QUANTUM_TICKS) };
+            me_ref.quantum.set(&irq, QUANTUM_TICKS);
         }
         let busy = taken.is_some_and(|thread| {
             // SAFETY: as above.
@@ -2787,12 +2845,9 @@ fn dispatch(leaving: Leaving) {
                                 .running_state
                                 .set_release(&mut ready, pack_running_state(false, prio));
                         }
-                        // SAFETY: `me` is this processor's idle thread,
-                        // which is on no queue and wanted by no one.
-                        unsafe {
-                            (*me).swap_busy.store(true, Ordering::Release);
-                            set_state(me, layout::state::READY);
-                        }
+                        me_ref.swap_busy.store(true, Ordering::Release);
+                        // SAFETY: `me` is this processor's idle thread, on no queue.
+                        unsafe { set_state(me, layout::state::READY) };
                         // SAFETY: `me` runs here and the other thread is ready to run here.
                         return unsafe { switch_to(me, thread) };
                     }
@@ -2804,32 +2859,39 @@ fn dispatch(leaving: Leaving) {
         // Publish the incoming thread's `(idling, running_priority)` under the
         // existing `ready` lock hold so `switch_to` never re-locks `ready`.
         // SAFETY: `next` is a live thread exclusively selected to run on this CPU.
-        let (next_idle, next_prio) =
-            unsafe { ((*next).idle, if (*next).idle { 0 } else { priority(next) }) };
+        let next_idle = unsafe { (*next).idle };
+        let next_prio = if next_idle {
+            0
+        } else {
+            // SAFETY: `next` is a live thread exclusively selected to run on this CPU.
+            unsafe { priority(next) }
+        };
         dispatcher
             .running_state
             .set_release(&mut ready, pack_running_state(next_idle, next_prio));
-        // SAFETY: `me` is the running thread. From the moment it is on
-        // a queue another processor may want it: `swap_busy` first.
-        unsafe {
-            (*me).swap_busy.store(true, Ordering::Release);
-            match leaving {
-                Leaving::Exit => set_state(me, layout::state::TERMINATED),
-                // `WAITING` was published before `wait.commit()`; do not clobber
-                // a concurrent `READY` written by a waker.
-                Leaving::Wait | Leaving::Move => {}
-                _ if idle_thread => set_state(me, layout::state::READY),
-                _ => {
-                    set_state(me, layout::state::READY);
-                    let front = leaving.requeue_in_front(spent);
-                    // The thread taken was chosen against the priority
-                    // this one came in with. If another processor has
-                    // raised it since, it found this thread on no queue
-                    // and left the rest to this processor: look again
-                    // once the switch is made.
-                    if enqueue(&mut ready, here, me, front) > my_priority {
-                        reconsider(here);
-                    }
+        // From the moment `me` is on a queue another processor may want it:
+        // `swap_busy` first.
+        me_ref.swap_busy.store(true, Ordering::Release);
+        match leaving {
+            // SAFETY: `me` is the live running thread transitioning to `TERMINATED`.
+            Leaving::Exit => unsafe { set_state(me, layout::state::TERMINATED) },
+            // `WAITING` was published before `wait.commit()`; do not clobber
+            // a concurrent `READY` written by a waker.
+            Leaving::Wait | Leaving::Move => {}
+            // SAFETY: `me` is this processor's idle thread.
+            _ if idle_thread => unsafe { set_state(me, layout::state::READY) },
+            _ => {
+                // SAFETY: `me` is the live running thread being requeued under `ready`.
+                unsafe { set_state(me, layout::state::READY) };
+                let front = leaving.requeue_in_front(spent);
+                // The thread taken was chosen against the priority
+                // this one came in with. If another processor has
+                // raised it since, it found this thread on no queue
+                // and left the rest to this processor: look again
+                // once the switch is made.
+                // SAFETY: `ready` is this processor's locked ready queue; `me` is live and unlinked.
+                if unsafe { enqueue(&mut ready, here, me, front) } > my_priority {
+                    reconsider(here);
                 }
             }
         }
@@ -2866,49 +2928,66 @@ unsafe fn switch_to(me: *mut Thread, next: *mut Thread) {
         ));
     }
     let dispatcher = arch::percpu().dispatcher();
-    // SAFETY: `next` is this processor's to run; it may still be leaving
-    // its last stack, and then `me` is the idle thread (see `dispatch`).
-    unsafe {
-        while (*next).swap_busy.load(Ordering::Acquire) {
-            core::hint::spin_loop();
-        }
-        (*next).consume_quantum_reset(&arch::InterruptsOff::new());
-        // Mask interrupts across the per-CPU state commit (`PCR.CurrentThread`,
-        // `TSS.RSP0`, `CR3`/`TTBR0`, user GS base, `XSTATE`, and `context_switch`)
-        // so no hardware IRQ can observe a half-switched CPU context.
-        // Brand-new threads re-enable interrupts in `start()` right after `xstate_restore`.
-        let saved = arch::interrupts_off();
-        set_state(next, layout::state::RUNNING);
-        set_current(next);
-        let next_stack = active_stack(&*next);
-        arch::set_kernel_stack(next_stack);
-        let old_proc =
-            field::<*mut crate::process::process::Process>(me, layout::APC_STATE_PROCESS).read();
-        let new_proc =
-            field::<*mut crate::process::process::Process>(next, layout::APC_STATE_PROCESS).read();
-        if old_proc != new_proc {
-            let root = (&*new_proc).page_table_root();
-            arch::switch_address_space(root);
-        }
-        let old_teb = field::<u64>(me, layout::TEB).read();
-        let new_teb = field::<u64>(next, layout::TEB).read();
-        // Always reload when switching to (or away from) a user thread: Ring 3
-        // can zero its own GS/TPIDR_EL0 base, so `old_teb == new_teb` does not
-        // guarantee the hardware register still holds `new_teb`.
-        if new_teb != 0 || old_teb != 0 {
-            arch::set_user_gs_base(new_teb);
-        }
-        dispatcher.previous.store(me, Ordering::Release);
-        dispatcher.switches.fetch_add(1, Ordering::Relaxed);
-        arch::xstate_save(field::<*mut u8>(me, layout::STATE_SAVE_AREA).read());
-        arch::context_switch(
-            field(me, layout::KERNEL_STACK),
-            field::<u64>(next, layout::KERNEL_STACK).read(),
-        );
-        // Running again, on whatever processor took this thread.
-        arch::xstate_restore(field::<*mut u8>(me, layout::STATE_SAVE_AREA).read());
-        arch::interrupts_restore(saved);
+    // `next` is this processor's to run; it may still be leaving its last stack,
+    // and then `me` is the idle thread (see `dispatch`).
+    // SAFETY: caller guarantees `next` is a live thread ready to run here.
+    let next_ref = unsafe { &*next };
+    while next_ref.swap_busy.load(Ordering::Acquire) {
+        core::hint::spin_loop();
     }
+    next_ref.consume_quantum_reset(&arch::InterruptsOff::new());
+    // Mask interrupts across the per-CPU state commit (`PCR.CurrentThread`,
+    // `TSS.RSP0`, `CR3`/`TTBR0`, user GS base, `XSTATE`, and `context_switch`)
+    // so no hardware IRQ can observe a half-switched CPU context.
+    // Brand-new threads re-enable interrupts in `start()` right after `xstate_restore`.
+    let saved = arch::interrupts_off();
+    // SAFETY: `next` is a live thread transitioning to `RUNNING` on this CPU.
+    unsafe { set_state(next, layout::state::RUNNING) };
+    // SAFETY: `next` is now the running thread on this processor.
+    unsafe { set_current(next) };
+    let next_stack = active_stack(next_ref);
+    // SAFETY: `next_stack` is `next`'s live kernel stack.
+    unsafe { arch::set_kernel_stack(next_stack) };
+    // SAFETY: `me` is the live departing thread.
+    let old_proc = unsafe {
+        field::<*mut crate::process::process::Process>(me, layout::APC_STATE_PROCESS).read()
+    };
+    // SAFETY: `next` is the live incoming thread.
+    let new_proc = unsafe {
+        field::<*mut crate::process::process::Process>(next, layout::APC_STATE_PROCESS).read()
+    };
+    if old_proc != new_proc {
+        // SAFETY: `new_proc` is `next`'s live owning `Process`.
+        let root = unsafe { (&*new_proc).page_table_root() };
+        // SAFETY: `root` is `new_proc`'s valid page-table root physical address.
+        unsafe { arch::switch_address_space(root) };
+    }
+    // SAFETY: `me` is the live departing thread.
+    let old_teb = unsafe { field::<u64>(me, layout::TEB).read() };
+    // SAFETY: `next` is the live incoming thread.
+    let new_teb = unsafe { field::<u64>(next, layout::TEB).read() };
+    // Always reload when switching to (or away from) a user thread: Ring 3
+    // can zero its own GS/TPIDR_EL0 base, so `old_teb == new_teb` does not
+    // guarantee the hardware register still holds `new_teb`.
+    if new_teb != 0 || old_teb != 0 {
+        arch::set_user_gs_base(new_teb);
+    }
+    dispatcher.previous.store(me, Ordering::Release);
+    dispatcher.switches.fetch_add(1, Ordering::Relaxed);
+    // SAFETY: `me` is live and its `StateSaveArea` was initialized at allocation.
+    let save_area = unsafe { field::<*mut u8>(me, layout::STATE_SAVE_AREA).read() };
+    // SAFETY: `save_area` is `me`'s aligned XSTATE save buffer.
+    unsafe { arch::xstate_save(save_area) };
+    // SAFETY: `next` is live and its saved kernel stack pointer is valid.
+    let next_sp = unsafe { field::<u64>(next, layout::KERNEL_STACK).read() };
+    // SAFETY: switching from `me`'s kernel stack to `next_sp` with interrupts masked.
+    unsafe { arch::context_switch(field(me, layout::KERNEL_STACK), next_sp) };
+    // Running again, on whatever processor took this thread.
+    // SAFETY: `me` is live and its `StateSaveArea` was initialized at allocation.
+    let restore_area = unsafe { field::<*mut u8>(me, layout::STATE_SAVE_AREA).read() };
+    // SAFETY: `restore_area` is `me`'s aligned XSTATE save buffer.
+    unsafe { arch::xstate_restore(restore_area) };
+    arch::interrupts_restore(saved);
     after_switch();
     super::apc::switched_in();
 }
@@ -2923,71 +3002,81 @@ fn after_switch() {
     if previous.is_null() {
         return;
     }
-    // SAFETY: the previous thread is off its stack now. If it exited,
-    // nothing else refers to it and it is on no queue.
-    unsafe {
-        if AtomicU8::from_ptr(field(previous, layout::STATE)).load(Ordering::Acquire)
-            == layout::state::TERMINATED
-        {
-            let header = previous.cast::<DISPATCHER_HEADER>();
-            // Its memory is about to be reused: nothing may still point
-            // into it. A wait cancels its own timer, so this holds.
-            assert!(
-                !super::timer::pending((&*previous).timer()),
-                "a thread exited with its wait timer pending"
-            );
-            super::mutex::check_none_held(previous);
-            let counted = (*previous).counted;
-            let _transition = crate::testhooks::UncountedTransition::begin(!counted);
-            if let Some(stack) = (*(*previous).stack.get()).take() {
-                memory::stack::free(stack);
-            }
-            crate::testhooks::note_thread_stack_freed(counted, false);
-            let segs = {
-                let irq = arch::InterruptsOff::new();
-                let in_use = usize::from((*previous).segments_in_use.get(&irq));
-                let left = usize::from((*previous).stranded_count.get(&irq));
-                if in_use == 0 && left == 0 {
-                    StackSegments::new()
-                } else {
-                    (*previous)
-                        .segments_state
-                        .replace(&irq, StackSegments::new())
-                }
-            };
-            for segment in segs.segments.into_iter().chain(segs.stranded).flatten() {
-                memory::stack::free(segment);
-            }
-            // It has ended: whoever waits for it may go on. They are
-            // to find it gone, so the reference it held on itself while
-            // it could run is dropped and it is counted out before its
-            // lock is let go, which is when its end can first be seen.
-            // Others may then drop the last reference at any moment:
-            // `deleted` waits for the lock, so the block outlives this
-            // hold of it.
-            let (woken, buried) = {
-                let lock = super::object::ObjectLock::take(header);
-                lock.set_signal_state(1);
-                let woken = lock.satisfy();
-                let buried = object::object::dereference_unless_last(previous.cast());
-                if buried && counted {
-                    crate::testhooks::note_counted_thread_buried();
-                }
-                (woken, buried)
-            };
-            woken.ready();
-            if !buried {
-                // Its own reference was the only one: nobody holds the
-                // thread to see it end. Counted out once the memory is
-                // back, for whoever waits for the count to fall.
-                object::object::dereference(previous.cast());
-                if counted {
-                    crate::testhooks::note_counted_thread_buried();
-                }
-            }
-        } else {
-            (*previous).swap_busy.store(false, Ordering::Release);
+    // The previous thread is off its stack now. If it exited, nothing else
+    // refers to it and it is on no queue.
+    // SAFETY: `previous` is live until its self-reference is dropped below.
+    let prev_ref = unsafe { &*previous };
+    if prev_ref
+        .atomic_u8(layout::field::STATE)
+        .load(Ordering::Acquire)
+        == layout::state::TERMINATED
+    {
+        let header = previous.cast::<DISPATCHER_HEADER>();
+        // Its memory is about to be reused: nothing may still point
+        // into it. A wait cancels its own timer, so this holds.
+        // SAFETY: `prev_ref.timer()` is the exited thread's live `KTIMER`.
+        let timer_pending = unsafe { super::timer::pending(prev_ref.timer()) };
+        assert!(
+            !timer_pending,
+            "a thread exited with its wait timer pending"
+        );
+        // SAFETY: `previous` has exited and has not yet been freed.
+        unsafe { super::mutex::check_none_held(previous) };
+        let counted = prev_ref.counted;
+        let _transition = crate::testhooks::UncountedTransition::begin(!counted);
+        // SAFETY: `previous` has exited and is off its stack exclusively.
+        let taken_stack = unsafe { (*prev_ref.stack.get()).take() };
+        if let Some(stack) = taken_stack {
+            // SAFETY: `previous` is permanently off `stack`.
+            unsafe { memory::stack::free(stack) };
         }
+        crate::testhooks::note_thread_stack_freed(counted, false);
+        let segs = {
+            let irq = arch::InterruptsOff::new();
+            let in_use = usize::from(prev_ref.segments_in_use.get(&irq));
+            let left = usize::from(prev_ref.stranded_count.get(&irq));
+            if in_use == 0 && left == 0 {
+                StackSegments::new()
+            } else {
+                prev_ref.segments_state.replace(&irq, StackSegments::new())
+            }
+        };
+        for segment in segs.segments.into_iter().chain(segs.stranded).flatten() {
+            // SAFETY: `previous` has exited and no frame runs on `segment`.
+            unsafe { memory::stack::free(segment) };
+        }
+        // It has ended: whoever waits for it may go on. They are
+        // to find it gone, so the reference it held on itself while
+        // it could run is dropped and it is counted out before its
+        // lock is let go, which is when its end can first be seen.
+        // Others may then drop the last reference at any moment:
+        // `deleted` waits for the lock, so the block outlives this
+        // hold of it.
+        let (woken, buried) = {
+            // SAFETY: `previous` is still alive while holding its own reference.
+            let lock = unsafe { super::object::ObjectLock::take(header) };
+            lock.set_signal_state(1);
+            let woken = lock.satisfy();
+            // SAFETY: releasing `previous`'s creation self-reference unless it is the last.
+            let buried = unsafe { object::object::dereference_unless_last(previous.cast()) };
+            if buried && counted {
+                crate::testhooks::note_counted_thread_buried();
+            }
+            (woken, buried)
+        };
+        woken.ready();
+        if !buried {
+            // Its own reference was the only one: nobody holds the
+            // thread to see it end. Counted out once the memory is
+            // back, for whoever waits for the count to fall.
+            // SAFETY: `previous`'s own reference was the sole remaining reference.
+            unsafe { object::object::dereference(previous.cast()) };
+            if counted {
+                crate::testhooks::note_counted_thread_buried();
+            }
+        }
+    } else {
+        prev_ref.swap_busy.store(false, Ordering::Release);
     }
 }
 
@@ -3001,21 +3090,27 @@ fn after_switch() {
 pub(crate) unsafe extern "C" fn deleted(body: *mut core::ffi::c_void) {
     crate::process::silo::clear_properties(body.addr());
     let thread = body.cast::<Thread>();
-    // SAFETY: per the contract: the block is live until this returns.
-    let (leftover_wf, tid, proc_ptr, uncounted) = unsafe {
-        // Synchronize with `after_switch()`, which holds `ObjectLock` while
-        // dropping the thread's own reference via `dereference_unless_last`.
-        drop((&*thread).lock_object());
-        let leftover_wf = (&*thread).take_worker_factory_on_exit();
-        crate::security::impersonate::thread_deleted(body);
-        let tid = field::<[u64; 2]>(thread, layout::CID).read()[1];
+    // Synchronize with `after_switch()`, which holds `ObjectLock` while
+    // dropping the thread's own reference via `dereference_unless_last`.
+    let (leftover_wf, tid, proc_ptr, uncounted) = {
+        // SAFETY: `body` is live until `deleted` returns and `drop_in_place` runs below.
+        let th = unsafe { &*thread };
+        drop(th.lock_object());
+        let leftover_wf = th.take_worker_factory_on_exit();
+        // SAFETY: `body` is a live `Thread` object being torn down by its delete procedure.
+        unsafe { crate::security::impersonate::thread_deleted(body) };
+        // SAFETY: `thread` is exclusively owned during teardown.
+        let tid = unsafe { field::<[u64; 2]>(thread, layout::CID).read() }[1];
         let proc_slot = field::<*mut crate::process::process::Process>(thread, layout::PROCESS);
-        let proc_ptr = proc_slot.read();
-        proc_slot.write(core::ptr::null_mut());
-        let uncounted = (&*thread).take_uncounted_tracked();
-        core::ptr::drop_in_place(thread);
+        // SAFETY: `thread` is exclusively owned during teardown.
+        let proc_ptr = unsafe { proc_slot.read() };
+        // SAFETY: `thread` is exclusively owned during teardown.
+        unsafe { proc_slot.write(core::ptr::null_mut()) };
+        let uncounted = th.take_uncounted_tracked();
         (leftover_wf, tid, proc_ptr, uncounted)
     };
+    // SAFETY: all shared borrows of `thread` have ended and refcount is zero.
+    unsafe { core::ptr::drop_in_place(thread) };
     drop(leftover_wf);
     crate::process::cid::remove(tid);
     if !proc_ptr.is_null() && proc_ptr != crate::process::process::system() {
@@ -3029,11 +3124,10 @@ pub(crate) unsafe extern "C" fn deleted(body: *mut core::ffi::c_void) {
 
 /// Where a new thread begins.
 extern "C" fn start() -> ! {
-    // SAFETY: `current()` is a live thread whose `StateSaveArea` was
-    // initialised at allocation.
-    unsafe {
-        arch::xstate_restore(field::<*mut u8>(current(), layout::STATE_SAVE_AREA).read());
-    }
+    // SAFETY: `current()` is a live thread whose `StateSaveArea` was initialized at allocation.
+    let save_area = unsafe { field::<*mut u8>(current(), layout::STATE_SAVE_AREA).read() };
+    // SAFETY: `save_area` is this thread's aligned XSTATE save buffer.
+    unsafe { arch::xstate_restore(save_area) };
     // `switch_to` masked interrupts across the context switch; unmask now that
     // `XSTATE` and per-CPU state are fully committed for this new thread.
     // SAFETY: new thread entry holds no masked-IRQ guard.
@@ -3043,8 +3137,9 @@ extern "C" fn start() -> ! {
     // SAFETY: new thread starts execution at `PASSIVE_LEVEL` after initial switch-in.
     unsafe { arch::set_irql(irql::PASSIVE_LEVEL) };
     let me = current();
-    // SAFETY: `me` is the running thread; these were written at creation.
-    let (entry, argument) = unsafe { ((*me).entry, (*me).argument) };
+    // SAFETY: `me` is the live running thread; `entry` and `argument` were written at creation.
+    let me_ref = unsafe { &*me };
+    let (entry, argument) = (me_ref.entry, me_ref.argument);
     if let Some(entry) = entry {
         entry(argument);
     }
@@ -3087,16 +3182,18 @@ fn hold_processor(what: &str) -> u8 {
 /// otherwise as soon as its IRQL falls below that, as on Windows.
 fn set_affinity(affinity: u64, ideal: Option<u32>, old: u8) {
     let me = current();
-    // SAFETY: `me` is the running thread, which alone writes its
-    // affinity and ideal processor; nothing reads them while it runs.
-    unsafe {
-        let ideal_slot = AtomicU32::from_ptr(field(me, layout::IDEAL_PROCESSOR));
-        let ideal = ideal.unwrap_or_else(|| {
-            sched::ideal_within(affinity, ideal_slot.load(Ordering::Acquire) as usize) as u32
-        });
-        field::<u64>(me, layout::AFFINITY).write(affinity);
-        ideal_slot.store(ideal, Ordering::Release);
-    }
+    // SAFETY: `me` is the running thread; `IDEAL_PROCESSOR` is an aligned `u32` field.
+    let ideal_slot = unsafe { AtomicU32::from_ptr(field(me, layout::IDEAL_PROCESSOR)) };
+    let ideal = ideal.unwrap_or_else(|| {
+        u32::try_from(sched::ideal_within(
+            affinity,
+            ideal_slot.load(Ordering::Acquire) as usize,
+        ))
+        .unwrap_or(u32::MAX)
+    });
+    // SAFETY: `me` is the running thread, which alone writes its affinity.
+    unsafe { field::<u64>(me, layout::AFFINITY).write(affinity) };
+    ideal_slot.store(ideal, Ordering::Release);
     if affinity & 1 << pcr::current_processor() == 0 {
         if old < irql::DISPATCH_LEVEL {
             dispatch(Leaving::Yield);
@@ -3114,31 +3211,98 @@ fn set_affinity(affinity: u64, ideal: Option<u32>, old: u8) {
     unsafe { arch::set_irql(old) };
 }
 
+/// Restrict the calling thread's system affinity to `given`, returning
+/// `(effective_mask, previous_affinity)`.
+pub(crate) fn set_system_group_affinity(given: GROUP_AFFINITY) -> (Option<u64>, GROUP_AFFINITY) {
+    let new = sched::system_affinity(
+        given.Mask as u64,
+        given.Group,
+        given.Reserved,
+        super::smp::online(),
+    );
+    let old = hold_processor("KeSetSystemGroupAffinityThread");
+    let me = current();
+    // SAFETY: the running thread.
+    let was_active = unsafe { &*me }
+        .misc_flags()
+        .fetch_or(layout::MISC_FLAG_SYSTEM_AFFINITY_ACTIVE, Ordering::AcqRel)
+        & layout::MISC_FLAG_SYSTEM_AFFINITY_ACTIVE
+        != 0;
+    let before = GROUP_AFFINITY {
+        Mask: if was_active {
+            // SAFETY: the running thread's own field.
+            crate::rt::usize_from_u64(unsafe { field::<u64>(me, layout::AFFINITY).read() })
+        } else {
+            0
+        },
+        Group: 0,
+        Reserved: [0; 3],
+    };
+    match new {
+        Some(mask) => set_affinity(mask, None, old),
+        // SAFETY: restoring IRQL saved by `hold_processor` when affinity did not change.
+        None => unsafe { arch::set_irql(old) },
+    }
+    (new, before)
+}
+
+/// Restore the calling thread's affinity to `given` (zero mask reverts to
+/// user affinity), returning the effective mask if a system affinity was restored.
+pub(crate) fn revert_to_user_group_affinity(given: GROUP_AFFINITY) -> Option<u64> {
+    let me = current();
+    let active =
+        // SAFETY: the running thread.
+        unsafe { &*me }.misc_flags().load(Ordering::Acquire) & layout::MISC_FLAG_SYSTEM_AFFINITY_ACTIVE != 0;
+    let revert = sched::revert_affinity(
+        active,
+        given.Mask as u64,
+        given.Group,
+        given.Reserved,
+        super::smp::online(),
+    );
+    match revert {
+        sched::Revert::Nothing => None,
+        sched::Revert::ToUser => {
+            let old = hold_processor("KeRevertToUserGroupAffinityThread");
+            // SAFETY: the running thread.
+            unsafe { &*me }
+                .misc_flags()
+                .fetch_and(!layout::MISC_FLAG_SYSTEM_AFFINITY_ACTIVE, Ordering::AcqRel);
+            // SAFETY: `me` is the running thread; `USER_AFFINITY` was written at creation.
+            let own = unsafe { field::<u64>(me, layout::USER_AFFINITY).read() };
+            // SAFETY: `me` is the running thread; `USER_IDEAL_PROCESSOR` was written at creation.
+            let ideal = unsafe { field::<u32>(me, layout::USER_IDEAL_PROCESSOR).read() };
+            set_affinity(own, Some(ideal), old);
+            None
+        }
+        sched::Revert::To(mask) => {
+            let old = hold_processor("KeRevertToUserGroupAffinityThread");
+            set_affinity(mask, None, old);
+            Some(mask)
+        }
+    }
+}
+
 /// [`KeSetSystemAffinityThread`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kesetsystemaffinitythread):
 /// restrict the calling thread to the processors in group 0 named by `affinity`.
 #[allow(non_snake_case)]
 pub(crate) extern "C" fn KeSetSystemAffinityThread(affinity: usize) {
-    let mut group_affinity = GROUP_AFFINITY {
+    let _ = set_system_group_affinity(GROUP_AFFINITY {
         Mask: affinity,
         Group: 0,
         Reserved: [0; 3],
-    };
-    // SAFETY: local `GROUP_AFFINITY`, null `previous`.
-    unsafe { KeSetSystemGroupAffinityThread(&raw mut group_affinity, core::ptr::null_mut()) };
+    });
 }
 
 /// [`KeRevertToUserAffinityThread`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kereverttouseraffinitythread):
 /// restore the calling thread's user affinity after `KeSetSystemAffinityThread`.
 #[allow(non_snake_case)]
 pub(crate) extern "C" fn KeRevertToUserAffinityThread() {
-    let mut zero = GROUP_AFFINITY {
+    let _ = revert_to_user_group_affinity(GROUP_AFFINITY {
         Mask: 0,
         Group: 0,
         Reserved: [0; 3],
-    };
-    // SAFETY: local zeroed `GROUP_AFFINITY` tells `KeRevertToUserGroupAffinityThread`
-    // to revert to the thread's original user affinity.
-    unsafe { KeRevertToUserGroupAffinityThread(&raw mut zero) };
+    });
 }
 
 /// [`KeSetSystemGroupAffinityThread`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kesetsystemgroupaffinitythread):
@@ -3155,44 +3319,22 @@ pub(crate) extern "C" fn KeRevertToUserAffinityThread() {
 /// `affinity` is readable and writable; `previous` is null or
 /// writable.
 #[allow(non_snake_case)]
+#[deprecated(
+    note = "NT export shim; interior code must call `kcore::thread::set_system_group_affinity`"
+)]
 pub(crate) unsafe extern "C" fn KeSetSystemGroupAffinityThread(
     affinity: *mut GROUP_AFFINITY,
     previous: *mut GROUP_AFFINITY,
 ) {
     // SAFETY: per the contract.
     let given = unsafe { affinity.read_unaligned() };
-    let new = sched::system_affinity(
-        given.Mask as u64,
-        given.Group,
-        given.Reserved,
-        super::smp::online(),
-    );
+    let (new, before) = set_system_group_affinity(given);
     if let Some(mask) = new {
-        // SAFETY: per the contract.
-        unsafe { (&raw mut (*affinity).Mask).write_unaligned(mask as usize) };
-    }
-    let old = hold_processor("KeSetSystemGroupAffinityThread");
-    let me = current();
-    // SAFETY: the running thread.
-    let was_active = unsafe { &*me }
-        .misc_flags()
-        .fetch_or(layout::MISC_FLAG_SYSTEM_AFFINITY_ACTIVE, Ordering::AcqRel)
-        & layout::MISC_FLAG_SYSTEM_AFFINITY_ACTIVE
-        != 0;
-    let before = GROUP_AFFINITY {
-        Mask: if was_active {
-            // SAFETY: the running thread's own field.
-            unsafe { field::<u64>(me, layout::AFFINITY).read() as usize }
-        } else {
-            0
-        },
-        Group: 0,
-        Reserved: [0; 3],
-    };
-    match new {
-        Some(mask) => set_affinity(mask, None, old),
-        // SAFETY: restoring IRQL saved by `hold_processor` when affinity did not change.
-        None => unsafe { arch::set_irql(old) },
+        let mask_slot = affinity
+            .wrapping_byte_add(core::mem::offset_of!(GROUP_AFFINITY, Mask))
+            .cast::<usize>();
+        // SAFETY: caller guarantees `affinity` is writable.
+        unsafe { mask_slot.write_unaligned(crate::rt::usize_from_u64(mask)) };
     }
     if !previous.is_null() {
         // SAFETY: per the contract.
@@ -3208,45 +3350,18 @@ pub(crate) unsafe extern "C" fn KeSetSystemGroupAffinityThread(
 /// # Safety
 /// `previous` is readable and writable.
 #[allow(non_snake_case)]
+#[deprecated(
+    note = "NT export shim; interior code must call `kcore::thread::revert_to_user_group_affinity`"
+)]
 pub(crate) unsafe extern "C" fn KeRevertToUserGroupAffinityThread(previous: *mut GROUP_AFFINITY) {
-    let me = current();
-    let active =
-        // SAFETY: the running thread.
-        unsafe { &*me }.misc_flags().load(Ordering::Acquire) & layout::MISC_FLAG_SYSTEM_AFFINITY_ACTIVE != 0;
     // SAFETY: per the contract.
     let given = unsafe { previous.read_unaligned() };
-    let revert = sched::revert_affinity(
-        active,
-        given.Mask as u64,
-        given.Group,
-        given.Reserved,
-        super::smp::online(),
-    );
-    match revert {
-        sched::Revert::Nothing => {}
-        sched::Revert::ToUser => {
-            let old = hold_processor("KeRevertToUserGroupAffinityThread");
-            // SAFETY: the running thread.
-            unsafe { &*me }
-                .misc_flags()
-                .fetch_and(!layout::MISC_FLAG_SYSTEM_AFFINITY_ACTIVE, Ordering::AcqRel);
-            // SAFETY: the running thread's own fields, written at its
-            // creation.
-            let (own, ideal) = unsafe {
-                (
-                    field::<u64>(me, layout::USER_AFFINITY).read(),
-                    field::<u32>(me, layout::USER_IDEAL_PROCESSOR).read(),
-                )
-            };
-            set_affinity(own, Some(ideal), old);
-        }
-        sched::Revert::To(mask) => {
-            // SAFETY: per the contract: as Windows cuts the caller's
-            // mask down to the running processors.
-            unsafe { (&raw mut (*previous).Mask).write_unaligned(mask as usize) };
-            let old = hold_processor("KeRevertToUserGroupAffinityThread");
-            set_affinity(mask, None, old);
-        }
+    if let Some(mask) = revert_to_user_group_affinity(given) {
+        let mask_slot = previous
+            .wrapping_byte_add(core::mem::offset_of!(GROUP_AFFINITY, Mask))
+            .cast::<usize>();
+        // SAFETY: caller guarantees `previous` is writable; cut mask down to online CPUs.
+        unsafe { mask_slot.write_unaligned(crate::rt::usize_from_u64(mask)) };
     }
 }
 
@@ -3294,11 +3409,9 @@ pub(super) unsafe fn clear_queue_from_link(
     link: *mut nk_ntabi::ke::LIST_ENTRY,
 ) {
     let off = core::mem::offset_of!(Thread, queue_link);
-    // SAFETY: per caller contract.
-    unsafe {
-        let th = link.cast::<u8>().sub(off).cast::<Thread>();
-        (*th).queue.set_release(attach, core::ptr::null_mut());
-    }
+    let th = link.wrapping_byte_sub(off).cast::<Thread>();
+    // SAFETY: caller guarantees `link` points to `queue_link` of a live `Thread`.
+    unsafe { (*th).queue.set_release(attach, core::ptr::null_mut()) };
 }
 
 /// End the calling thread.
@@ -3426,11 +3539,10 @@ unsafe fn apply_priority(thread: *mut Thread, old: u8, new: u8) {
                 let level = unsafe { *(*thread).queued_at.get(&ready) };
                 if level != new {
                     // SAFETY: `thread` is live on `ready.queues` at `level`.
-                    unsafe {
-                        ready.queues.remove(link_of(thread), level);
-                        (*thread).queued_at.set(&mut ready, new);
-                        ready.queues.insert(link_of(thread), new, false);
-                    }
+                    unsafe { ready.queues.remove(link_of(thread), level) };
+                    thread_ref.queued_at.set(&mut ready, new);
+                    // SAFETY: `thread` is live and unlinked under `ready`.
+                    unsafe { ready.queues.insert(link_of(thread), new, false) };
                 }
             }
         }
@@ -3489,8 +3601,9 @@ pub(crate) unsafe extern "C" fn KeSetPriorityThread(thread: *mut Thread, new: i3
     if !(0..32).contains(&new) {
         crate::debug::bugcheck(format_args!("KeSetPriorityThread: {new} is not a priority"));
     }
+    let new_priority = u8::try_from(new).unwrap_or(0);
     // SAFETY: caller guarantees `thread` is a live `Thread`.
-    i32::from(unsafe { &*thread }.set_priority(new as u8))
+    i32::from(unsafe { &*thread }.set_priority(new_priority))
 }
 
 /// `KeQueryPriorityThread`: return the current scheduling priority of `thread`
@@ -3507,17 +3620,6 @@ pub(crate) unsafe extern "C" fn KeQueryPriorityThread(thread: *mut Thread) -> i3
     i32::from(unsafe { &*thread }.priority() as i8)
 }
 
-/// `KeQueryEffectivePriorityThread`: return the thread's effective scheduling
-/// priority (`fvevol.sys`).
-///
-/// # Safety
-/// `thread` is a live `KTHREAD`/`ETHREAD`.
-#[allow(non_snake_case)]
-pub(crate) unsafe extern "C" fn KeQueryEffectivePriorityThread(thread: *mut Thread) -> i32 {
-    // SAFETY: caller guarantees `thread` is a live `Thread`.
-    unsafe { KeQueryPriorityThread(thread) }
-}
-
 /// `KeSetActualBasePriorityThread`: set a thread's base and current priority,
 /// returning the previous base priority.
 ///
@@ -3528,7 +3630,7 @@ pub(crate) unsafe extern "C" fn KeSetActualBasePriorityThread(
     thread: *mut Thread,
     new: i32,
 ) -> i32 {
-    let clamped = new.clamp(1, 31) as u8;
+    let clamped = u8::try_from(new.clamp(1, 31)).unwrap_or(1);
     // SAFETY: caller guarantees `thread` is a live `Thread`.
     let th = unsafe { &*thread };
     let _lock = th.lock_object();
@@ -3570,14 +3672,14 @@ pub(crate) unsafe extern "C" fn KeSetIdealProcessorThread(
     thread: *mut Thread,
     processor: i8,
 ) -> i8 {
-    let active = super::smp::online_count() as u32;
-    let target = if processor < 0 || (processor as u32) >= active {
-        0u32
-    } else {
-        processor as u32
-    };
+    let active = super::smp::online_count_u32();
+    let target = u32::try_from(processor)
+        .ok()
+        .filter(|&p| p < active)
+        .unwrap_or(0);
     // SAFETY: caller guarantees `thread` is a live `Thread`.
-    unsafe { &*thread }.set_ideal_processor(target) as i8
+    let prev = unsafe { &*thread }.set_ideal_processor(target);
+    i8::try_from(prev).unwrap_or(i8::MAX)
 }
 
 /// [`KeQueryTotalCycleTimeThread`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kequerytotalcycletimethread):
@@ -3639,19 +3741,23 @@ pub(crate) fn queued_on_processor(thread: &Thread) -> Option<usize> {
 /// The caller is a thread on this processor.
 pub(crate) unsafe fn raise_ready_selftest(from: u8, to: u8) -> bool {
     let mut ready = arch::percpu().dispatcher().ready.lock();
-    // SAFETY: queued threads are live.
-    unsafe {
-        let here = pcr::current_processor() as usize;
-        let Some(thread) = dequeue(&mut ready.queues, from) else {
-            return false;
-        };
-        if priority(thread) == from {
-            priority_of(thread).store(to, Ordering::SeqCst);
-        }
-        let moved = priority(thread) == to;
-        enqueue(&mut ready, here, thread, !moved);
-        moved
+    let here = pcr::current_processor() as usize;
+    // SAFETY: `ready` is locked and every queued thread is live.
+    let Some(thread) = (unsafe { dequeue(&mut ready.queues, from) }) else {
+        return false;
+    };
+    // SAFETY: `thread` was just popped from `ready` and is live.
+    if unsafe { priority(thread) } == from {
+        // SAFETY: `thread` is live under `ready`.
+        let prio_slot = unsafe { priority_of(thread) };
+        // SeqCst: pairs with `enqueue`'s store(queued_on)/load(priority) Dekker.
+        prio_slot.store(to, Ordering::SeqCst);
     }
+    // SAFETY: `thread` is live under `ready`.
+    let moved = unsafe { priority(thread) } == to;
+    // SAFETY: `ready` is `here`'s locked ready queue; `thread` is live and unlinked.
+    unsafe { enqueue(&mut ready, here, thread, !moved) };
+    moved
 }
 
 #[cfg(feature = "selftest")]

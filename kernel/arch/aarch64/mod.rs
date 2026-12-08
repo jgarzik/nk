@@ -524,7 +524,8 @@ pub(crate) fn cpu_description() -> (alloc::string::String, alloc::string::String
         _ => "ARM",
     };
     let ident = alloc::format!("ARMv8 (64-bit) Family {variant} Model {part:x} Revision {rev}");
-    let mhz = (crate::kcore::time::frequency() / 1_000_000).clamp(1, u64::from(u32::MAX)) as u32;
+    let mhz =
+        u32::try_from((crate::kcore::time::frequency() / 1_000_000).max(1)).unwrap_or(u32::MAX);
     (ident, alloc::string::String::from(vendor), mhz)
 }
 
@@ -677,15 +678,15 @@ pub(crate) fn flush_tlb_range(va: u64, pages: usize) {
         }
         return;
     }
-    // SAFETY: as in `flush_tlb_page`.
-    unsafe {
-        core::arch::asm!("dsb ishst", options(nostack));
-        for page in 0..pages as u64 {
-            let operand = ((va >> 12).wrapping_add(page)) & TLBI_VA_MASK;
-            core::arch::asm!("tlbi vaae1is, {}", in(reg) operand, options(nostack));
-        }
-        core::arch::asm!("dsb ish", "isb", options(nostack));
+    // SAFETY: data synchronization barrier orders prior page-table writes before TLBI.
+    unsafe { core::arch::asm!("dsb ishst", options(nostack)) };
+    for page in 0..pages as u64 {
+        let operand = ((va >> 12).wrapping_add(page)) & TLBI_VA_MASK;
+        // SAFETY: invalidating TLB entries for `va + page` has no memory-safety effect.
+        unsafe { core::arch::asm!("tlbi vaae1is, {}", in(reg) operand, options(nostack)) };
     }
+    // SAFETY: `dsb ish; isb` completes broadcast TLB invalidation on all cores.
+    unsafe { core::arch::asm!("dsb ish", "isb", options(nostack)) };
 }
 
 /// Make new mappings visible: a table write must be synchronised before
@@ -797,12 +798,15 @@ pub(crate) unsafe fn xstate_restore(_area: *mut u8) {}
 /// `page` points to the mapped `KUSER_SHARED_DATA` page.
 pub(crate) unsafe fn write_kusd_features(page: *mut u8) {
     use nk_ntabi::ke::{SHARED_PROCESSOR_FEATURES, pf};
-    // SAFETY: per the contract.
-    unsafe {
-        let base = page.add(SHARED_PROCESSOR_FEATURES);
-        base.add(pf::NX_ENABLED).write_volatile(1);
-        base.add(pf::FASTFAIL_AVAILABLE).write_volatile(1);
-    }
+    let base = page.wrapping_add(SHARED_PROCESSOR_FEATURES);
+    let nx_slot = base.wrapping_add(pf::NX_ENABLED);
+    // SAFETY: caller guarantees `page` is the mapped 4 KiB `KUSER_SHARED_DATA` page
+    // and `SHARED_PROCESSOR_FEATURES + pf::NX_ENABLED < 4096`.
+    unsafe { nx_slot.write_volatile(1) };
+    let ff_slot = base.wrapping_add(pf::FASTFAIL_AVAILABLE);
+    // SAFETY: caller guarantees `page` is the mapped 4 KiB `KUSER_SHARED_DATA` page
+    // and `SHARED_PROCESSOR_FEATURES + pf::FASTFAIL_AVAILABLE < 4096`.
+    unsafe { ff_slot.write_volatile(1) };
 }
 
 /// # Safety
@@ -830,7 +834,7 @@ pub(crate) const DMA_NEEDS_UNCACHED_COMMON: bool = true;
 /// adjacent allocations).
 #[inline]
 pub(crate) fn dma_alignment() -> u32 {
-    dcache_line_size() as u32
+    u32::try_from(dcache_line_size()).unwrap_or(u32::MAX)
 }
 
 /// Architecture cache maintenance for DMA transfers over physical RAM on ARM64:

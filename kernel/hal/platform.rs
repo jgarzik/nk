@@ -76,7 +76,7 @@ fn mmap_view(info: &BootInfo) -> Option<crate::foreign::ForeignSlice<'_, u8>> {
     unsafe {
         crate::foreign::ForeignSlice::from_raw(
             memory::phys_to_virt(memory::Pa::new(info.mmap_phys)),
-            info.mmap_len as usize,
+            crate::rt::usize_from_u64(info.mmap_len),
         )
     }
 }
@@ -92,8 +92,13 @@ fn mmap_view(info: &BootInfo) -> Option<crate::foreign::ForeignSlice<'_, u8>> {
 pub(crate) unsafe fn firmware_memory_ptr(at: u64, length: usize) -> Option<*mut u8> {
     let info = boot_info()?;
     let map = mmap_view(info)?;
-    nk_bootinfo::described_source(&map, info.mmap_desc_size as usize, at, length as u64)
-        .then(|| memory::phys_to_virt(memory::Pa::new(at)))
+    nk_bootinfo::described_source(
+        &map,
+        crate::rt::usize_from_u64(info.mmap_desc_size),
+        at,
+        length as u64,
+    )
+    .then(|| memory::phys_to_virt(memory::Pa::new(at)))
 }
 
 /// The physical address of the firmware's root ACPI table.
@@ -164,7 +169,7 @@ pub(crate) fn reserved_physical_ranges() -> ReservedPhysicalRanges {
     if let Some(info) = boot_info()
         && let Some(map) = mmap_view(info)
     {
-        for r in nk_bootinfo::regions_source(&map, info.mmap_desc_size as usize) {
+        for r in nk_bootinfo::regions_source(&map, crate::rt::usize_from_u64(info.mmap_desc_size)) {
             let len = r.pages.saturating_mul(4096);
             if len == 0 {
                 continue;
@@ -208,7 +213,7 @@ impl PhysMem for DirectMap<'_> {
         };
         if !nk_bootinfo::described_source(
             &map,
-            self.0.mmap_desc_size as usize,
+            crate::rt::usize_from_u64(self.0.mmap_desc_size),
             addr,
             dst.len() as u64,
         ) {

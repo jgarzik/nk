@@ -188,8 +188,10 @@ pub(crate) unsafe extern "C" fn RtlFindUnicodePrefix(
     full_name: *const UNICODE_STRING,
     case_insensitive_index: u32,
 ) -> *mut UNICODE_PREFIX_TABLE_ENTRY {
-    // SAFETY: per the contract.
-    let (mut table, full_name) = unsafe { (Driver::of(table), Wide::of(full_name)) };
+    // SAFETY: caller guarantees `table` and its linked entries remain valid.
+    let mut table = unsafe { Driver::of(table) };
+    // SAFETY: caller guarantees `full_name` points to a valid `UNICODE_STRING`.
+    let full_name = unsafe { Wide::of(full_name) };
     prefix::find(&mut table, &full_name, case_insensitive_index as usize)
         .unwrap_or(core::ptr::null_mut())
 }

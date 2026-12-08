@@ -196,9 +196,14 @@ fn view_of(v: &Vacb, offset: u64, section_size: u64, i: usize) -> MappedView {
     let base = v.view as u64 * VIEW_BYTES;
     let end = (base + VIEW_BYTES).min(section_size);
     let slot_va = v.slot.as_ref().expect("ready VACB owns its CacheSlot").va();
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "end <= base + VIEW_BYTES (256 KiB) and offset >= base"
+    )]
+    let left = (end - offset) as u32;
     MappedView {
-        va: slot_va + (offset - base) as usize,
-        left: (end - offset) as u32,
+        va: slot_va + crate::rt::usize_from_u64(offset - base),
+        left,
         vacb: i,
     }
 }
@@ -332,7 +337,10 @@ pub(crate) fn get_va_wait(
         e.active = 1;
         e.used = tick;
         e.ready = false;
-        index.set(view, Some(i as u32));
+        index.set(
+            view,
+            Some(u32::try_from(i).expect("VACB index fits in u32")),
+        );
         let slot = e
             .slot
             .take()
@@ -342,6 +350,10 @@ pub(crate) fn get_va_wait(
     drop(leaf);
     let section = scm.section().clone();
     let base = view as u64 * VIEW_BYTES;
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "clamped to VIEW_BYTES (256 KiB)"
+    )]
     let size = VIEW_BYTES.min(section_size - base) as u32;
     let mapped = cache::map_cache_view(&section, &mut slot, base, size);
     super::trace(format_args!(
@@ -375,8 +387,8 @@ pub(crate) fn get_va_wait(
                 let waiters = v.take_waiters();
                 (
                     Err(nk_fsrtl::status::normalize(
-                        status as u32,
-                        STATUS_UNEXPECTED_MM_MAP_ERROR as u32,
+                        status.cast_unsigned(),
+                        STATUS_UNEXPECTED_MM_MAP_ERROR.cast_unsigned(),
                     ) as NTSTATUS),
                     waiters,
                     Some(section),

@@ -81,16 +81,11 @@ unsafe fn header_of(ctx: *const c_void) -> *mut EcpHeader {
     hdr
 }
 
-/// Validate `ECP_LIST_SIGNATURE` on a non-null `ECP_LIST`.
-///
-/// # Safety
-/// `ecp_list` is a non-null readable `ECP_LIST`.
-unsafe fn validate_ecp_list(ecp_list: *const ECP_LIST) {
-    // SAFETY: `ecp_list` is a non-null readable `ECP_LIST`.
-    let sig = unsafe { (*ecp_list).Signature };
+/// Validate `ECP_LIST_SIGNATURE` on an `ECP_LIST`.
+fn validate_ecp_list(sig: u32, addr: usize) {
     if sig != ECP_LIST_SIGNATURE {
         crate::debug::bugcheck(format_args!(
-            "fsrtl::ecp: invalid ECP_LIST signature {sig:#x} at {ecp_list:p}"
+            "fsrtl::ecp: invalid ECP_LIST signature {sig:#x} at {addr:#x}"
         ));
     }
 }
@@ -155,8 +150,8 @@ pub(crate) unsafe extern "C" fn FsRtlFreeExtraCreateParameterList(ecp_list: *mut
     if ecp_list.is_null() {
         return;
     }
-    // SAFETY: per caller contract; validate list signature before walking.
-    unsafe { validate_ecp_list(ecp_list) };
+    // SAFETY: `ecp_list` is a non-null readable `ECP_LIST`; validate list signature before walking.
+    validate_ecp_list(unsafe { (*ecp_list).Signature }, ecp_list.addr());
     struct EcpListFreeGuard(*mut ECP_LIST);
     impl Drop for EcpListFreeGuard {
         fn drop(&mut self) {
@@ -180,39 +175,27 @@ pub(crate) unsafe extern "C" fn FsRtlFreeExtraCreateParameterList(ecp_list: *mut
             // SAFETY: `hdr` is exclusively owned while tearing down `ecp_list`.
             unsafe { (*hdr).flags &= !ECP_FLAG_INSERTED };
             // SAFETY: `hdr` is detached from `ecp_list` and ready to be freed.
-            unsafe { FsRtlFreeExtraCreateParameter(context_of(hdr)) };
+            unsafe { free_ecp(context_of(hdr)) };
             cur = next;
         }
     });
 }
 
-/// [`FsRtlAllocateExtraCreateParameter`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtlallocateextracreateparameter).
-///
-/// # Safety
-/// `ecp_type` is readable; `ecp_context` is writable.
-pub(crate) unsafe extern "C" fn FsRtlAllocateExtraCreateParameter(
-    ecp_type: *const GUID,
+/// Allocate and initialize an ECP entry (header + context buffer) from pool.
+fn alloc_ecp(
+    guid: GUID,
     size_of_context: u32,
-    _flags: u32,
     cleanup_callback: Option<EcpCleanupCallback>,
     pool_tag: u32,
-    ecp_context: *mut *mut c_void,
-) -> NTSTATUS {
-    if ecp_type.is_null() || ecp_context.is_null() {
-        return STATUS_INVALID_PARAMETER;
-    }
+) -> Result<*mut c_void, NTSTATUS> {
     let Some(total) = size_of::<EcpHeader>().checked_add(size_of_context as usize) else {
-        return STATUS_INSUFFICIENT_RESOURCES;
+        return Err(STATUS_INSUFFICIENT_RESOURCES);
     };
     let tag = if pool_tag == 0 { TAG_ECP } else { pool_tag };
     let raw = pool::alloc_zeroed(total, tag).cast::<EcpHeader>();
     if raw.is_null() {
-        return STATUS_INSUFFICIENT_RESOURCES;
+        return Err(STATUS_INSUFFICIENT_RESOURCES);
     }
-    // Note: `_flags` holds allocation hints (`FSRTL_ALLOCATE_ECP_FLAG_CHARGE_QUOTA`
-    // = 0x1, `..._NONPAGED_POOL` = 0x2), never user-mode origin.
-    // SAFETY: `ecp_type` is a non-null readable `GUID` supplied by the caller.
-    let guid = unsafe { ecp_type.read_unaligned() };
     // SAFETY: `raw` is a freshly allocated, aligned pool block sized for `EcpHeader` + context.
     unsafe {
         raw.write(EcpHeader {
@@ -230,9 +213,36 @@ pub(crate) unsafe extern "C" fn FsRtlAllocateExtraCreateParameter(
             reserved: core::ptr::null_mut(),
         })
     };
-    // SAFETY: `ecp_context` is a non-null caller-supplied writable output pointer.
-    unsafe { ecp_context.write_unaligned(context_of(raw)) };
-    STATUS_SUCCESS
+    Ok(context_of(raw))
+}
+
+/// [`FsRtlAllocateExtraCreateParameter`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtlallocateextracreateparameter).
+///
+/// # Safety
+/// `ecp_type` is readable; `ecp_context` is writable.
+pub(crate) unsafe extern "C" fn FsRtlAllocateExtraCreateParameter(
+    ecp_type: *const GUID,
+    size_of_context: u32,
+    _flags: u32,
+    cleanup_callback: Option<EcpCleanupCallback>,
+    pool_tag: u32,
+    ecp_context: *mut *mut c_void,
+) -> NTSTATUS {
+    if ecp_type.is_null() || ecp_context.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    // Note: `_flags` holds allocation hints (`FSRTL_ALLOCATE_ECP_FLAG_CHARGE_QUOTA`
+    // = 0x1, `..._NONPAGED_POOL` = 0x2), never user-mode origin.
+    // SAFETY: `ecp_type` is a non-null readable `GUID` supplied by the caller.
+    let guid = unsafe { ecp_type.read_unaligned() };
+    match alloc_ecp(guid, size_of_context, cleanup_callback, pool_tag) {
+        Ok(ctx) => {
+            // SAFETY: `ecp_context` is a non-null caller-supplied writable output pointer.
+            unsafe { ecp_context.write_unaligned(ctx) };
+            STATUS_SUCCESS
+        }
+        Err(status) => status,
+    }
 }
 
 /// `FsRtlInitializeExtraCreateParameterList`: initialize caller-allocated
@@ -302,12 +312,11 @@ pub(crate) unsafe extern "C" fn FsRtlInitializeExtraCreateParameter(
     };
 }
 
-/// [`FsRtlFreeExtraCreateParameter`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtlfreeextracreateparameter).
+/// Invoke the cleanup callback (if any) and release an uninserted ECP entry.
 ///
 /// # Safety
-/// `ecp_context` came from [`FsRtlAllocateExtraCreateParameter`] (or
-/// lookaside) and is not currently inserted in any list.
-pub(crate) unsafe extern "C" fn FsRtlFreeExtraCreateParameter(ecp_context: *mut c_void) {
+/// `ecp_context` is null or a live ECP context not currently inserted in any list.
+unsafe fn free_ecp(ecp_context: *mut c_void) {
     if ecp_context.is_null() {
         return;
     }
@@ -348,6 +357,16 @@ pub(crate) unsafe extern "C" fn FsRtlFreeExtraCreateParameter(ecp_context: *mut 
     });
 }
 
+/// [`FsRtlFreeExtraCreateParameter`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtlfreeextracreateparameter).
+///
+/// # Safety
+/// `ecp_context` came from [`FsRtlAllocateExtraCreateParameter`] (or
+/// lookaside) and is not currently inserted in any list.
+pub(crate) unsafe extern "C" fn FsRtlFreeExtraCreateParameter(ecp_context: *mut c_void) {
+    // SAFETY: `ecp_context` satisfies the DDI contract for `free_ecp`.
+    unsafe { free_ecp(ecp_context) };
+}
+
 /// [`FsRtlInsertExtraCreateParameter`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtlinsertextracreateparameter).
 ///
 /// # Safety
@@ -360,7 +379,7 @@ pub(crate) unsafe extern "C" fn FsRtlInsertExtraCreateParameter(
         return STATUS_INVALID_PARAMETER;
     }
     // SAFETY: `ecp_list` is a non-null live `ECP_LIST`.
-    unsafe { validate_ecp_list(ecp_list) };
+    validate_ecp_list(unsafe { (*ecp_list).Signature }, ecp_list.addr());
     // SAFETY: `ecp_context` is a non-null live ECP context.
     let hdr = unsafe { header_of(ecp_context) };
     // SAFETY: `hdr` is the validated `EcpHeader` of `ecp_context`.
@@ -407,6 +426,26 @@ pub(crate) unsafe extern "C" fn FsRtlInsertExtraCreateParameter(
     STATUS_SUCCESS
 }
 
+/// Find an ECP entry matching `target` inside a live `ECP_LIST`.
+pub(crate) fn find_ecp(ecp_list: &ECP_LIST, target: &GUID) -> Option<(*mut c_void, u32)> {
+    validate_ecp_list(ecp_list.Signature, (&raw const *ecp_list).addr());
+    let head = (&raw const ecp_list.EcpList).cast_mut();
+    let mut cur = ecp_list.EcpList.Flink;
+    while !cur.is_null() && cur != head {
+        let hdr = header_from_link(cur);
+        // SAFETY: `hdr` is a live `EcpHeader` linked in `ecp_list`.
+        let entry_type = unsafe { (*hdr).ecp_type };
+        if guid_eq(&entry_type, target) {
+            // SAFETY: `hdr` is a live `EcpHeader` linked in `ecp_list`.
+            let sz = unsafe { (*hdr).size };
+            return Some((context_of(hdr), sz));
+        }
+        // SAFETY: `cur` is a live `LIST_ENTRY` node in `ecp_list`.
+        cur = unsafe { (*cur).Flink };
+    }
+    None
+}
+
 /// [`FsRtlFindExtraCreateParameter`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtlfindextracreateparameter).
 ///
 /// # Safety
@@ -422,7 +461,7 @@ pub(crate) unsafe extern "C" fn FsRtlFindExtraCreateParameter(
         return STATUS_INVALID_PARAMETER;
     }
     // SAFETY: `ecp_list` is a non-null readable `ECP_LIST`.
-    unsafe { validate_ecp_list(ecp_list) };
+    let list_ref = unsafe { &*ecp_list };
     if !ecp_context.is_null() {
         // SAFETY: `ecp_context` is a non-null caller-supplied writable output pointer.
         unsafe { ecp_context.write_unaligned(core::ptr::null_mut()) };
@@ -433,32 +472,16 @@ pub(crate) unsafe extern "C" fn FsRtlFindExtraCreateParameter(
     }
     // SAFETY: `ecp_type` is a non-null readable `GUID` supplied by the caller.
     let target = unsafe { ecp_type.read_unaligned() };
-    let head = ecp_list
-        .cast::<u8>()
-        .wrapping_add(offset_of!(ECP_LIST, EcpList))
-        .cast::<LIST_ENTRY>()
-        .cast_mut();
-    // SAFETY: `ecp_list` is a validated `ECP_LIST`.
-    let mut cur = unsafe { (*head).Flink };
-    while !cur.is_null() && cur != head {
-        let hdr = header_from_link(cur);
-        // SAFETY: `hdr` is a live `EcpHeader` linked in `ecp_list`.
-        let entry_type = unsafe { (*hdr).ecp_type };
-        if guid_eq(&entry_type, &target) {
-            if !ecp_context.is_null() {
-                // SAFETY: `ecp_context` is a non-null caller-supplied writable output pointer.
-                unsafe { ecp_context.write_unaligned(context_of(hdr)) };
-            }
-            if !ecp_context_size.is_null() {
-                // SAFETY: `hdr` is a live `EcpHeader` linked in `ecp_list`.
-                let sz = unsafe { (*hdr).size };
-                // SAFETY: `ecp_context_size` is a non-null caller-supplied writable output pointer.
-                unsafe { ecp_context_size.write_unaligned(sz) };
-            }
-            return STATUS_SUCCESS;
+    if let Some((ctx, sz)) = find_ecp(list_ref, &target) {
+        if !ecp_context.is_null() {
+            // SAFETY: `ecp_context` is a non-null caller-supplied writable output pointer.
+            unsafe { ecp_context.write_unaligned(ctx) };
         }
-        // SAFETY: `cur` is a live `LIST_ENTRY` node in `ecp_list`.
-        cur = unsafe { (*cur).Flink };
+        if !ecp_context_size.is_null() {
+            // SAFETY: `ecp_context_size` is a non-null caller-supplied writable output pointer.
+            unsafe { ecp_context_size.write_unaligned(sz) };
+        }
+        return STATUS_SUCCESS;
     }
     STATUS_NOT_FOUND
 }
@@ -478,7 +501,7 @@ pub(crate) unsafe extern "C" fn FsRtlRemoveExtraCreateParameter(
         return STATUS_INVALID_PARAMETER;
     }
     // SAFETY: `ecp_list` is a non-null writable `ECP_LIST`.
-    unsafe { validate_ecp_list(ecp_list) };
+    validate_ecp_list(unsafe { (*ecp_list).Signature }, ecp_list.addr());
     if !ecp_context.is_null() {
         // SAFETY: `ecp_context` is a non-null caller-supplied writable output pointer.
         unsafe { ecp_context.write_unaligned(core::ptr::null_mut()) };
@@ -551,7 +574,7 @@ pub(crate) unsafe extern "C" fn FsRtlGetNextExtraCreateParameter(
         return STATUS_INVALID_PARAMETER;
     }
     // SAFETY: `ecp_list` is a non-null readable `ECP_LIST`.
-    unsafe { validate_ecp_list(ecp_list) };
+    validate_ecp_list(unsafe { (*ecp_list).Signature }, ecp_list.addr());
     let head = ecp_list
         .cast::<u8>()
         .wrapping_add(offset_of!(ECP_LIST, EcpList))
@@ -675,19 +698,6 @@ pub(crate) unsafe extern "C" fn FsRtlSetEcpListIntoIrp(
     STATUS_SUCCESS
 }
 
-/// [`IoSetIrpExtraCreateParameter`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-iosetirpextracreateparameter):
-/// attach `extra_create_parameter` list to create `irp` (`dfsc.sys`).
-///
-/// # Safety
-/// `irp` is a live create IRP; `extra_create_parameter` is null or a live `ECP_LIST`.
-pub(crate) unsafe extern "C" fn IoSetIrpExtraCreateParameter(
-    irp: *mut IRP,
-    extra_create_parameter: *mut ECP_LIST,
-) -> NTSTATUS {
-    // SAFETY: per caller contract.
-    unsafe { FsRtlSetEcpListIntoIrp(irp, extra_create_parameter) }
-}
-
 /// [`FsRtlInitExtraCreateParameterLookasideList`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtlinitextracreateparameterlookasidelist).
 ///
 /// # Safety
@@ -703,54 +713,49 @@ pub(crate) unsafe extern "C" fn FsRtlInitExtraCreateParameterLookasideList(
         return;
     }
     let total = size.saturating_add(size_of::<EcpHeader>());
+    const _: () = assert!(offset_of!(nk_ntabi::ex::NPAGED_LOOKASIDE_LIST, L) == 0);
+    const _: () = assert!(offset_of!(nk_ntabi::ex::PAGED_LOOKASIDE_LIST, L) == 0);
+    let list = lookaside_ptr.cast::<nk_ntabi::ex::GENERAL_LOOKASIDE>();
     if flags & FSRTL_ECP_LOOKASIDE_FLAG_NONPAGED_POOL != 0 {
-        // SAFETY: `lookaside_ptr` points to caller-owned `NPAGED_LOOKASIDE_LIST` storage.
+        // SAFETY: `lookaside_ptr` points to caller-owned `NPAGED_LOOKASIDE_LIST` storage whose `L` field is at offset 0.
         unsafe {
-            lookaside::ExInitializeNPagedLookasideList(
-                lookaside_ptr.cast(),
+            lookaside::initialize(
+                list,
                 None,
                 None,
-                0,
-                total,
-                tag,
-                0,
-            )
-        };
+                nk_executive::lookaside::npaged(0, total, tag),
+            );
+        }
     } else {
-        // SAFETY: `lookaside_ptr` points to caller-owned `PAGED_LOOKASIDE_LIST` storage.
+        // SAFETY: `lookaside_ptr` points to caller-owned `PAGED_LOOKASIDE_LIST` storage whose `L` field is at offset 0.
         unsafe {
-            lookaside::ExInitializePagedLookasideList(
-                lookaside_ptr.cast(),
+            lookaside::initialize(
+                list,
                 None,
                 None,
-                0,
-                total,
-                tag,
-                0,
-            )
-        };
+                nk_executive::lookaside::paged(0, total, tag),
+            );
+        }
     }
 }
 
 /// [`FsRtlDeleteExtraCreateParameterLookasideList`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtldeleteextracreateparameterlookasidelist).
+/// `_flags` is ignored because paged and non-paged lookaside lists share the
+/// same `GENERAL_LOOKASIDE` teardown.
 ///
 /// # Safety
 /// `lookaside` was initialized by
 /// [`FsRtlInitExtraCreateParameterLookasideList`].
 pub(crate) unsafe extern "C" fn FsRtlDeleteExtraCreateParameterLookasideList(
     lookaside_ptr: *mut c_void,
-    flags: u32,
+    _flags: u32,
 ) {
     if lookaside_ptr.is_null() {
         return;
     }
-    if flags & FSRTL_ECP_LOOKASIDE_FLAG_NONPAGED_POOL != 0 {
-        // SAFETY: `lookaside_ptr` was initialized as an `NPAGED_LOOKASIDE_LIST`.
-        unsafe { lookaside::ExDeleteNPagedLookasideList(lookaside_ptr.cast()) };
-    } else {
-        // SAFETY: `lookaside_ptr` was initialized as a `PAGED_LOOKASIDE_LIST`.
-        unsafe { lookaside::ExDeletePagedLookasideList(lookaside_ptr.cast()) };
-    }
+    let list = lookaside_ptr.cast::<nk_ntabi::ex::GENERAL_LOOKASIDE>();
+    // SAFETY: `lookaside_ptr` was initialized as a paged or non-paged lookaside list whose `L` field is at offset 0.
+    unsafe { lookaside::delete(list) };
 }
 
 /// [`FsRtlAllocateExtraCreateParameterFromLookasideList`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtlallocateextracreateparameterfromlookasidelist).
@@ -760,21 +765,24 @@ pub(crate) unsafe extern "C" fn FsRtlDeleteExtraCreateParameterLookasideList(
 pub(crate) unsafe extern "C" fn FsRtlAllocateExtraCreateParameterFromLookasideList(
     ecp_type: *const GUID,
     size_of_context: u32,
-    flags: u32,
+    _flags: u32,
     cleanup_callback: Option<EcpCleanupCallback>,
     _lookaside_ptr: *mut c_void,
     ecp_context: *mut *mut c_void,
 ) -> NTSTATUS {
-    // SAFETY: per the contract; allocating via pool guarantees safe cleanup
-    // in `FsRtlFreeExtraCreateParameter` regardless of lookaside lifetime.
-    unsafe {
-        FsRtlAllocateExtraCreateParameter(
-            ecp_type,
-            size_of_context,
-            flags,
-            cleanup_callback,
-            TAG_ECP,
-            ecp_context,
-        )
+    if ecp_type.is_null() || ecp_context.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    // SAFETY: `ecp_type` is a non-null readable `GUID` supplied by the caller.
+    let guid = unsafe { ecp_type.read_unaligned() };
+    // Allocating via pool guarantees safe cleanup in `FsRtlFreeExtraCreateParameter`
+    // regardless of lookaside lifetime.
+    match alloc_ecp(guid, size_of_context, cleanup_callback, TAG_ECP) {
+        Ok(ctx) => {
+            // SAFETY: `ecp_context` is a non-null caller-supplied writable output pointer.
+            unsafe { ecp_context.write_unaligned(ctx) };
+            STATUS_SUCCESS
+        }
+        Err(status) => status,
     }
 }

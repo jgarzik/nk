@@ -605,7 +605,7 @@ fn pagefile_proof() -> Result<(), &'static str> {
         kprintln!("ntfs.pagefile: ZwCreatePagingFile failed: {st:#x}");
         return Err("ZwCreatePagingFile(\\??\\C:\\pagefile.sys) failed on NTFS");
     }
-    if !memory::pagefile::has_pagefile() || !memory::pagefile::verify_fsrtl_recognized() {
+    if !memory::pagefile::has_pagefile() || !super::fat::verify_pagefile_fsrtl_recognized() {
         return Err("NTFS paging file not recognized by pagefile manager / FsRtl");
     }
 

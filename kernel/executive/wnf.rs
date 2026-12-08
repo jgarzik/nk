@@ -526,14 +526,13 @@ pub(crate) unsafe extern "C" fn ExQueryWnfStateData(
             "ExQueryWnfStateData: {subscription:p} is not a WNF subscription"
         ));
     }
-    // SAFETY: optional output pointers are writable per the contract.
-    unsafe {
-        if !change_stamp.is_null() {
-            change_stamp.write_unaligned(0);
-        }
-        if !output_buffer_size.is_null() {
-            output_buffer_size.write_unaligned(0);
-        }
+    if !change_stamp.is_null() {
+        // SAFETY: caller guarantees non-null `change_stamp` is writable.
+        unsafe { change_stamp.write_unaligned(0) };
+    }
+    if !output_buffer_size.is_null() {
+        // SAFETY: caller guarantees non-null `output_buffer_size` is writable.
+        unsafe { output_buffer_size.write_unaligned(0) };
     }
     STATUS_SUCCESS
 }

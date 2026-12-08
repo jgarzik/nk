@@ -211,7 +211,7 @@ pub(crate) fn open_event(
                 kprintln!(
                     "ob-miss: NtOpenEvent(\"{}\") -> {:#x}",
                     alloc::string::String::from_utf16_lossy(&wide),
-                    status as u32
+                    status.cast_unsigned()
                 );
             }
             return Err(status.into());
@@ -381,7 +381,8 @@ pub(crate) fn wait_for_multiple_objects(
     let Ok(mut refs) = crate::rt::try_vec_with_capacity::<ObRef>(n) else {
         return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
     };
-    let Ok(mut ptrs) = crate::rt::try_vec_with_capacity::<*mut c_void>(n) else {
+    let Ok(mut ptrs) = crate::rt::try_vec_with_capacity::<*mut nk_ntabi::ke::DISPATCHER_HEADER>(n)
+    else {
         return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
     };
     for &h in &raw_handles[..n] {
@@ -389,35 +390,26 @@ pub(crate) fn wait_for_multiple_objects(
         let Some(p) = held.waitable_dispatcher() else {
             return Err(nk_ntabi::nt_err!(STATUS_INVALID_HANDLE));
         };
-        let p = p.cast::<c_void>();
+        let p = p.cast::<nk_ntabi::ke::DISPATCHER_HEADER>();
         if wait_type == 0 && ptrs.contains(&p) {
             return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER_2));
         }
         ptrs.push(p);
         refs.push(held);
     }
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "stack KWAIT_BLOCK array initialized by KeWaitForMultipleObjects"
-    )]
-    // SAFETY: `KWAIT_BLOCK` is all-zero valid.
-    let mut blocks: [nk_ntabi::ke::KWAIT_BLOCK; MAX_WAIT] = unsafe { core::mem::zeroed() };
-    let due_ptr = timeout_val
-        .as_ref()
-        .map_or(core::ptr::null(), core::ptr::from_ref);
+    let mut blocks =
+        [const { core::mem::MaybeUninit::<nk_ntabi::ke::KWAIT_BLOCK>::zeroed() }; MAX_WAIT];
     // SAFETY: `refs` keeps all dispatcher objects alive for the duration of the wait;
-    // `blocks` has `MAX_WAIT >= n` entries.
+    // `blocks` is zero-initialized and has `MAX_WAIT >= n` entries.
     let status = unsafe {
-        wait::KeWaitForMultipleObjects(
-            count,
-            ptrs.as_ptr(),
-            wait_type,
-            0,
-            rq.mode().as_i8(),
-            alertable,
-            due_ptr,
-            blocks.as_mut_ptr(),
-        )
+        wait::wait_objects_as(
+            &ptrs,
+            wait_type == 0,
+            timeout_val,
+            blocks.as_mut_ptr().cast(),
+            rq.mode(),
+            alertable != 0,
+        ) as i32
     };
     drop(refs);
     NtSuccess::from_status(status)
@@ -634,7 +626,7 @@ pub(crate) fn open_mutant(
                 kprintln!(
                     "ob-miss: NtOpenMutant(\"{}\") -> {:#x}",
                     alloc::string::String::from_utf16_lossy(&wide),
-                    st as u32
+                    st.cast_unsigned()
                 );
             }
             return Err(st.into());
@@ -753,7 +745,11 @@ pub(crate) fn create_semaphore(
         return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
     };
     // SAFETY: fresh zeroed `KSEMAPHORE` storage.
-    unsafe { wait::KeInitializeSemaphore(body.cast(), initial_count, maximum_count) };
+    wait::init_semaphore(
+        unsafe { &mut *body.cast::<core::mem::MaybeUninit<nk_ntabi::ke::KSEMAPHORE>>() },
+        initial_count,
+        maximum_count,
+    );
     if let Some(ref bytes) = assigned_sd {
         // SAFETY: `body` is a freshly created semaphore not yet in the namespace.
         if !unsafe { super::security::set(body, bytes) } {
@@ -834,7 +830,7 @@ pub(crate) fn open_semaphore(
                 kprintln!(
                     "ob-miss: NtOpenSemaphore(\"{}\") -> {:#x}",
                     alloc::string::String::from_utf16_lossy(&wide),
-                    st as u32
+                    st.cast_unsigned()
                 );
             }
             return Err(st.into());
@@ -975,7 +971,7 @@ pub(crate) fn query_mutant(
         abandoned_state: u8,
         _pad: [u8; 2],
     });
-    let needed = size_of::<MutantBasicInformation>() as u32;
+    let needed = u32::try_from(size_of::<MutantBasicInformation>()).unwrap_or(u32::MAX);
     if info_len < needed {
         return_len.write_opt(needed).ok();
         return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
@@ -1083,7 +1079,7 @@ pub(crate) unsafe extern "C" fn IoCreateNotificationEvent(
         return core::ptr::null_mut();
     }
     let oa = OBJECT_ATTRIBUTES {
-        Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+        Length: u32::try_from(size_of::<OBJECT_ATTRIBUTES>()).unwrap_or(u32::MAX),
         RootDirectory: core::ptr::null_mut(),
         ObjectName: event_name.cast_mut(),
         Attributes: 0x40 | 0x80 | handle::OBJ_KERNEL_HANDLE, // OBJ_CASE_INSENSITIVE | OBJ_OPENIF | OBJ_KERNEL_HANDLE
@@ -1114,7 +1110,7 @@ pub(crate) unsafe extern "C" fn IoCreateSynchronizationEvent(
         return core::ptr::null_mut();
     }
     let oa = OBJECT_ATTRIBUTES {
-        Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+        Length: u32::try_from(size_of::<OBJECT_ATTRIBUTES>()).unwrap_or(u32::MAX),
         RootDirectory: core::ptr::null_mut(),
         ObjectName: event_name.cast_mut(),
         Attributes: 0x40 | 0x80 | handle::OBJ_KERNEL_HANDLE,
@@ -1144,7 +1140,7 @@ mod embedded_tests {
         use crate::kcore::{thread, time};
         const EVENT_ALL_ACCESS: u32 = 0x001F_0003;
         let attributes = |flags: u32| OBJECT_ATTRIBUTES {
-            Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+            Length: u32::try_from(size_of::<OBJECT_ATTRIBUTES>()).unwrap_or(u32::MAX),
             RootDirectory: core::ptr::null_mut(),
             ObjectName: core::ptr::null(),
             Attributes: flags,
@@ -1222,9 +1218,10 @@ mod embedded_tests {
         // Named events: temporary, collision, OBJ_OPENIF, ZwOpenEvent,
         // permanent + ZwMakeTemporaryObject, and what is still refused.
         let named: alloc::vec::Vec<u16> = "\\NkNamedEvent".encode_utf16().collect();
+        let name_len = u16::try_from(named.len() * 2).map_err(|_| "event name overflow")?;
         let name = nk_ntabi::io::UNICODE_STRING {
-            Length: (named.len() * 2) as u16,
-            MaximumLength: (named.len() * 2) as u16,
+            Length: name_len,
+            MaximumLength: name_len,
             Buffer: named.as_ptr().cast_mut(),
         };
         let with_name = |flags: u32| OBJECT_ATTRIBUTES {

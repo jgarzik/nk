@@ -4,5 +4,5 @@
 scenario: x86_64
 fails: ex.lookaside.fields
 file: kernel/executive/lookaside.rs
-replace:         (&raw mut (*list).Free).write(DriverFn::some(free.unwrap_or(pool::ExFreePool)));
-with:         (&raw mut (*list).Free).write(DriverFn::new(free));
+replace:     let free_fn = DriverFn::some(free.unwrap_or(pool::ExFreePool));
+with:     let free_fn = DriverFn::new(free);

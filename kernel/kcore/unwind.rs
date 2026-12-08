@@ -165,10 +165,13 @@ pub(crate) fn walk(
         let view = loader::pin_module(pc).ok_or(WalkError::NoImage { pc })?;
         let module = *view.module();
         let offset = pc - module.base;
+        let Ok(rva) = u32::try_from(offset) else {
+            return Err(WalkError::NoEntry { module, offset });
+        };
         let step = unwind::step(
             view.bytes(),
             module.pdata,
-            offset as u32,
+            rva,
             &regs,
             !interrupted,
             &mut read,
@@ -233,13 +236,18 @@ pub(crate) unsafe extern "C" fn RtlCaptureStackBackTrace(
     let mut hash = 0u32;
     walk(&regs, false, |frame| {
         if seen >= skip && captured < max {
-            // SAFETY: `back_trace` has room for `frames_to_capture` pointers.
+            let slot = back_trace.wrapping_add(captured);
+            // SAFETY: `back_trace` has room for `frames_to_capture` pointers (`captured < max`).
             unsafe {
-                back_trace
-                    .add(captured)
-                    .write_unaligned(frame.pc as usize as *mut core::ffi::c_void);
+                slot.write_unaligned(crate::rt::usize_from_u64(frame.pc) as *mut core::ffi::c_void);
             }
-            hash = hash.wrapping_add(frame.pc as u32);
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "back-trace hash intentionally sums low 32 bits of each frame PC"
+            )]
+            {
+                hash = hash.wrapping_add(frame.pc as u32);
+            }
             captured += 1;
         }
         seen += 1;
@@ -249,7 +257,7 @@ pub(crate) unsafe extern "C" fn RtlCaptureStackBackTrace(
         // SAFETY: per the contract.
         unsafe { back_trace_hash.write_unaligned(hash) };
     }
-    captured as u16
+    u16::try_from(captured).unwrap_or(u16::MAX)
 }
 
 /// `KeCapturePersistentThreadState` (undocumented): crash-dump triage helper

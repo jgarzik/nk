@@ -64,11 +64,11 @@ fn counted() -> Result<(), &'static str> {
         if (narrow.Length, narrow.MaximumLength) != (4, 5) {
             return Err("RtlInitString did not count the string");
         }
-        RtlInitAnsiString(&raw mut narrow, core::ptr::null());
+        RtlInitString(&raw mut narrow, core::ptr::null());
         if (narrow.Length, narrow.MaximumLength) != (0, 0) || !narrow.Buffer.is_null() {
             return Err("RtlInitAnsiString of no string is not empty");
         }
-        RtlInitAnsiString(&raw mut narrow, c"caf\xE9".as_ptr().cast());
+        RtlInitString(&raw mut narrow, c"caf\xE9".as_ptr().cast());
         if RtlxAnsiStringToUnicodeSize(&raw const narrow) != 10 {
             return Err("RtlxAnsiStringToUnicodeSize is not the text and a terminator");
         }

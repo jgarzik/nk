@@ -1,4 +1,4 @@
-# Processors, Interrupts & Time (`ke`, `arch`)
+# Processors, Interrupts & Time (`kcore`, `arch`)
 
 Part of NK's design ([DESIGN.md](../DESIGN.md)): the principles there apply.
 

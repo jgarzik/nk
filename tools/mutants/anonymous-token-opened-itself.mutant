@@ -5,5 +5,5 @@ scenario: aarch64
 fails: se.anonymous
 file: kernel/security/impersonate.rs
 occurrence: 2
-replace:                 copy_on_open: true,
-with:                 copy_on_open: false,
+replace:             copy_on_open: true,
+with:             copy_on_open: false,

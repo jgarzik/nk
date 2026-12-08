@@ -125,7 +125,7 @@ static LSA_CLIENT_PORT: BootOnce<usize> = BootOnce::new();
 /// Convert a [`LUID`] to its packed 64-bit key.
 #[inline]
 pub(crate) const fn luid_key(luid: LUID) -> u64 {
-    ((luid.HighPart as u32 as u64) << 32) | (luid.LowPart as u64)
+    ((luid.HighPart.cast_unsigned() as u64) << 32) | (luid.LowPart as u64)
 }
 
 /// Register a logon session in the RM table (idempotent for existing LUIDs).
@@ -355,7 +355,7 @@ pub(crate) fn init() -> Result<(), &'static str> {
     let mut th_handle: *mut c_void = core::ptr::null_mut();
     // SAFETY: kernel-mode thread creation with valid start routine.
     let st = unsafe {
-        crate::process::PsCreateSystemThread(
+        crate::process::create_system_thread_raw(
             &raw mut th_handle,
             0x001F_FFFF,
             core::ptr::null_mut(),
@@ -542,7 +542,12 @@ unsafe extern "C" fn rm_command_server(_ctx: *mut c_void) {
                 hdr.ClientId = recv_hdr.ClientId;
                 hdr.MessageId = recv_hdr.MessageId;
                 hdr.DataLength = 8;
-                hdr.TotalLength = (size_of::<PORT_MESSAGE>() + 8) as u16;
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "PORT_MESSAGE + 8-byte RM reply header fits well under u16::MAX"
+                )]
+                const RM_REPLY_TOTAL_LENGTH: u16 = (size_of::<PORT_MESSAGE>() + 8) as u16;
+                hdr.TotalLength = RM_REPLY_TOTAL_LENGTH;
                 let mut payload = alloc::vec![0u8; 8];
                 payload[0..4].copy_from_slice(&ret_status.to_le_bytes());
                 pending_reply = Some((hdr, payload));

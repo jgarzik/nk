@@ -14,7 +14,7 @@
 //! up the mutex before raising.
 
 use crate::arch::seh::{Context, fourth_argument};
-use crate::kcore::mutex::{KeAcquireGuardedMutex, KeInitializeGuardedMutex, KeReleaseGuardedMutex};
+use crate::kcore::mutex::{FastMutexGuard, init_fast_mutex};
 use crate::kcore::seh::{EXCEPTION_NONCONTINUABLE, raise};
 use crate::memory::pool;
 use alloc::vec::Vec;
@@ -43,20 +43,14 @@ const RAISE_ON_FAILURE: u16 = 1;
 /// `BASE_MCB`).
 struct RawMcbPairs {
     ptr: *const Pair,
-    len: usize,
+    len: u32,
 }
 
 impl RawMcbPairs {
     /// Borrow `base`'s pair array without copying or allocating.
-    ///
-    /// # Safety
-    /// `base` is an initialized `BASE_MCB` synchronized for the duration of the
-    /// returned view.
-    unsafe fn from_base(base: *const BASE_MCB) -> Self {
-        // SAFETY: `base` is a synchronized initialized `BASE_MCB`.
-        let count = unsafe { (*base).PairCount } as usize;
-        // SAFETY: `base` is a synchronized initialized `BASE_MCB`.
-        let ptr = unsafe { (*base).Mapping }.cast::<Pair>();
+    fn from_base(base: &BASE_MCB) -> Self {
+        let count = base.PairCount;
+        let ptr = base.Mapping.cast::<Pair>();
         if count == 0 || ptr.is_null() {
             Self {
                 ptr: core::ptr::null(),
@@ -71,38 +65,40 @@ impl RawMcbPairs {
 impl McbPairs for RawMcbPairs {
     #[inline]
     fn len(&self) -> usize {
-        self.len
+        self.len as usize
     }
 
     #[inline]
     fn get(&self, index: usize) -> Pair {
-        debug_assert!(index < self.len);
+        debug_assert!(index < self.len as usize);
         // SAFETY: `index < self.len` and `self.ptr` points to `self.len` live
         // synchronized `Pair` entries per `RawMcbPairs` invariants.
         unsafe { self.ptr.wrapping_add(index).read() }
     }
 }
 
-/// RAII guard for a `LARGE_MCB`'s `GuardedMutex`.
-#[must_use]
-struct GuardedMutexGuard(*mut FAST_MUTEX);
-
-impl GuardedMutexGuard {
-    /// Acquire `mutex` as a guarded mutex; released on drop.
-    ///
-    /// # Safety
-    /// `mutex` is an initialized `FAST_MUTEX` and IRQL <= `APC_LEVEL`.
-    unsafe fn acquire(mutex: *mut FAST_MUTEX) -> Self {
-        // SAFETY: `mutex` is an initialized `LARGE_MCB` guarded mutex at <= APC_LEVEL.
-        unsafe { KeAcquireGuardedMutex(mutex) };
-        Self(mutex)
+/// Truncate a 64-bit Windows `LARGE_MCB` / `BASE_MCB` sector count to its low 32 bits,
+/// matching Windows' `FsRtl*Mcb*` behavior (paralleling `Vbn::from_i64_trunc`).
+#[inline]
+const fn count_low32(raw: u64) -> u32 {
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "Windows BASE_MCB/LARGE_MCB truncates 64-bit sector counts to their low 32 bits"
+    )]
+    {
+        raw as u32
     }
 }
 
-impl Drop for GuardedMutexGuard {
-    fn drop(&mut self) {
-        // SAFETY: `self.0` was acquired by `GuardedMutexGuard::acquire`.
-        unsafe { KeReleaseGuardedMutex(self.0) };
+/// Truncate an NT `POOL_TYPE` enum (`u32`) to `BASE_MCB::PoolType` (`u16`).
+#[inline]
+const fn pool_type_u16(pool_type: u32) -> u16 {
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "NT BASE_MCB stores POOL_TYPE truncated to its 16-bit PoolType field"
+    )]
+    {
+        pool_type as u16
     }
 }
 
@@ -115,7 +111,14 @@ unsafe fn or_raise<T>(context: *mut Context, r: Result<T, NTSTATUS>) -> T {
     match r {
         Ok(v) => v,
         // SAFETY: caller's SEH context; caller dropped all guards before calling `or_raise`.
-        Err(status) => unsafe { raise(context, status as u32, EXCEPTION_NONCONTINUABLE, &[]) },
+        Err(status) => unsafe {
+            raise(
+                context,
+                status.cast_unsigned(),
+                EXCEPTION_NONCONTINUABLE,
+                &[],
+            )
+        },
     }
 }
 
@@ -124,15 +127,18 @@ unsafe fn or_raise<T>(context: *mut Context, r: Result<T, NTSTATUS>) -> T {
 /// # Safety
 /// `base` is an initialized `BASE_MCB` synchronized by its caller.
 unsafe fn write_base(base: *mut BASE_MCB, pairs: &[Pair]) -> bool {
+    let Ok(pair_count) = u32::try_from(pairs.len()) else {
+        return false;
+    };
     // SAFETY: `base` is an initialized `BASE_MCB` synchronized by its caller.
     let mut room = unsafe { (*base).MaximumPairCount };
     // SAFETY: `base` is an initialized `BASE_MCB` synchronized by its caller.
     let old_mapping = unsafe { (*base).Mapping };
-    if pairs.len() > room as usize || old_mapping.is_null() {
+    if pair_count > room || old_mapping.is_null() {
         if room == 0 {
             room = FIRST_PAIRS;
         }
-        while (room as usize) < pairs.len() {
+        while room < pair_count {
             room = room.saturating_mul(2);
         }
         let array = pool::alloc(room as usize * size_of::<Pair>(), TAG_PAIRS);
@@ -155,7 +161,7 @@ unsafe fn write_base(base: *mut BASE_MCB, pairs: &[Pair]) -> bool {
         unsafe { array.wrapping_add(i).write(*pair) };
     }
     // SAFETY: `base` is synchronized by its caller; publish the written pair count.
-    unsafe { (*base).PairCount = pairs.len() as u32 };
+    unsafe { (*base).PairCount = pair_count };
     true
 }
 
@@ -168,12 +174,12 @@ unsafe fn locked<R>(mcb: *mut LARGE_MCB, f: impl FnOnce(&RawMcbPairs) -> R) -> R
     // SAFETY: `mcb` is an initialized `LARGE_MCB`; `GuardedMutex` is immutable after init.
     let mutex = unsafe { (*mcb).GuardedMutex };
     // SAFETY: `mutex` is the MCB's initialized guarded mutex; caller is at <= APC_LEVEL.
-    let _guard = unsafe { GuardedMutexGuard::acquire(mutex) };
+    let _guard = unsafe { FastMutexGuard::acquire(mutex) };
     let base = mcb
         .wrapping_byte_add(core::mem::offset_of!(LARGE_MCB, BaseMcb))
         .cast::<BASE_MCB>();
     // SAFETY: `base` is synchronized by `_guard` for the duration of `f`.
-    let pairs = unsafe { RawMcbPairs::from_base(base) };
+    let pairs = RawMcbPairs::from_base(unsafe { &*base });
     f(&pairs)
 }
 
@@ -190,12 +196,12 @@ unsafe fn try_update<R>(
     // SAFETY: `mcb` is an initialized `LARGE_MCB`; `GuardedMutex` is immutable after init.
     let mutex = unsafe { (*mcb).GuardedMutex };
     // SAFETY: `mutex` is the MCB's initialized guarded mutex; caller is at <= APC_LEVEL.
-    let _guard = unsafe { GuardedMutexGuard::acquire(mutex) };
+    let _guard = unsafe { FastMutexGuard::acquire(mutex) };
     let base = mcb
         .wrapping_byte_add(core::mem::offset_of!(LARGE_MCB, BaseMcb))
         .cast::<BASE_MCB>();
     // SAFETY: `base` is synchronized by `_guard`.
-    let pairs = unsafe { RawMcbPairs::from_base(base) };
+    let pairs = RawMcbPairs::from_base(unsafe { &*base });
     let (new, r) = f(&pairs);
     let stored = new.is_none_or(|pairs| {
         // SAFETY: `base` is synchronized exclusively by `_guard`.
@@ -269,7 +275,11 @@ unsafe extern "C" fn nk_fsrtl_initialize_large_mcb(
         let mutex = RawPoolBlock::alloc(size_of::<FAST_MUTEX>(), TAG_MUTEX)?;
         let array = RawPoolBlock::alloc(FIRST_PAIRS as usize * size_of::<Pair>(), TAG_PAIRS)?;
         // SAFETY: `mutex` is a fresh uniquely owned `FAST_MUTEX` pool block.
-        unsafe { KeInitializeGuardedMutex(mutex.as_mut_ptr().cast()) };
+        init_fast_mutex(unsafe {
+            &mut *mutex
+                .as_mut_ptr()
+                .cast::<core::mem::MaybeUninit<FAST_MUTEX>>()
+        });
         let mutex_ptr = mutex.into_raw().cast::<FAST_MUTEX>();
         let array_ptr = array.into_raw();
         // SAFETY: `mcb` is caller's writable `LARGE_MCB`; `mutex_ptr` and `array_ptr` are fresh blocks.
@@ -279,7 +289,7 @@ unsafe extern "C" fn nk_fsrtl_initialize_large_mcb(
                 BaseMcb: BASE_MCB {
                     MaximumPairCount: FIRST_PAIRS,
                     PairCount: 0,
-                    PoolType: pool_type as u16,
+                    PoolType: pool_type_u16(pool_type),
                     Flags: RAISE_ON_FAILURE,
                     Mapping: array_ptr.cast(),
                 },
@@ -331,7 +341,7 @@ pub(crate) unsafe extern "C" fn FsRtlResetLargeMcb(mcb: *mut LARGE_MCB, self_syn
         // SAFETY: `mcb` is an initialized `LARGE_MCB`; `GuardedMutex` is immutable after init.
         let mutex = unsafe { (*mcb).GuardedMutex };
         // SAFETY: `mutex` is the MCB's initialized guarded mutex at <= APC_LEVEL.
-        unsafe { GuardedMutexGuard::acquire(mutex) }
+        unsafe { FastMutexGuard::acquire(mutex) }
     });
     // SAFETY: `mcb` is exclusively synchronized either by the caller or by `_guard`.
     unsafe { (*mcb).BaseMcb.PairCount = 0 };
@@ -352,7 +362,7 @@ unsafe extern "C" fn nk_fsrtl_add_large_mcb_entry(
     context: *mut Context,
 ) -> u8 {
     // SAFETY: `context` came from `nk_with_caller_context` and stays live for this call.
-    let count = fourth_argument(unsafe { &*context }) as u32;
+    let count = count_low32(fourth_argument(unsafe { &*context }));
     // SAFETY: `mcb` is an initialized `LARGE_MCB`.
     let r = unsafe {
         try_update(mcb, |pairs| {
@@ -387,7 +397,11 @@ unsafe extern "C" fn nk_fsrtl_remove_large_mcb_entry(
     let r = unsafe {
         try_update(mcb, |pairs| {
             (
-                Some(mcb::remove(pairs, Vbn::from_i64_trunc(vbn), count as u32)),
+                Some(mcb::remove(
+                    pairs,
+                    Vbn::from_i64_trunc(vbn),
+                    count_low32(count.cast_unsigned()),
+                )),
                 (),
             )
         })
@@ -515,10 +529,25 @@ pub(crate) unsafe extern "C" fn FsRtlGetNextLargeMcbEntry(
 #[allow(non_snake_case)]
 pub(crate) unsafe extern "C" fn FsRtlNumberOfRunsInLargeMcb(mcb: *mut LARGE_MCB) -> u32 {
     // SAFETY: per the contract.
-    unsafe { locked(mcb, |pairs| pairs.len() as u32) }
+    unsafe { locked(mcb, |pairs| pairs.len) }
 }
 
 // ---- BASE_MCB (caller-synchronized mapping control blocks) --------------
+
+fn init_base_mcb(mcb: &mut core::mem::MaybeUninit<BASE_MCB>, pool_type: u32, flags: u16) -> bool {
+    let array = pool::alloc(FIRST_PAIRS as usize * size_of::<Pair>(), TAG_PAIRS);
+    if array.is_null() {
+        return false;
+    }
+    mcb.write(BASE_MCB {
+        MaximumPairCount: FIRST_PAIRS,
+        PairCount: 0,
+        PoolType: pool_type_u16(pool_type),
+        Flags: flags,
+        Mapping: array.cast(),
+    });
+    true
+}
 
 /// [`FsRtlInitializeBaseMcbEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtlinitializebasemcbex):
 /// initialize an unsynchronized `BASE_MCB` with initial pair storage; returns `1` on success.
@@ -534,21 +563,9 @@ pub(crate) unsafe extern "C" fn FsRtlInitializeBaseMcbEx(
     if mcb.is_null() {
         return 0;
     }
-    let array = pool::alloc(FIRST_PAIRS as usize * size_of::<Pair>(), TAG_PAIRS);
-    if array.is_null() {
-        return 0;
-    }
-    // SAFETY: `mcb` is a non-null writable `BASE_MCB`; `array` is a fresh pool block.
-    unsafe {
-        mcb.write(BASE_MCB {
-            MaximumPairCount: FIRST_PAIRS,
-            PairCount: 0,
-            PoolType: pool_type as u16,
-            Flags: flags,
-            Mapping: array.cast(),
-        });
-    }
-    1
+    // SAFETY: `mcb` is a non-null writable `BASE_MCB`.
+    let slot = unsafe { &mut *mcb.cast::<core::mem::MaybeUninit<BASE_MCB>>() };
+    u8::from(init_base_mcb(slot, pool_type, flags))
 }
 
 /// [`FsRtlInitializeBaseMcb`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtlinitializebasemcb).
@@ -557,8 +574,12 @@ pub(crate) unsafe extern "C" fn FsRtlInitializeBaseMcbEx(
 /// `mcb` is a writable `BASE_MCB`.
 #[allow(non_snake_case)]
 pub(crate) unsafe extern "C" fn FsRtlInitializeBaseMcb(mcb: *mut BASE_MCB, pool_type: u32) {
-    // SAFETY: `mcb` is a writable `BASE_MCB`.
-    let _ = unsafe { FsRtlInitializeBaseMcbEx(mcb, pool_type, 0) };
+    if mcb.is_null() {
+        return;
+    }
+    // SAFETY: `mcb` is a non-null writable `BASE_MCB`.
+    let slot = unsafe { &mut *mcb.cast::<core::mem::MaybeUninit<BASE_MCB>>() };
+    let _ = init_base_mcb(slot, pool_type, 0);
 }
 
 /// [`FsRtlUninitializeBaseMcb`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtluninitializebasemcb).
@@ -596,6 +617,28 @@ pub(crate) unsafe extern "C" fn FsRtlResetBaseMcb(mcb: *mut BASE_MCB) {
     }
 }
 
+fn add_base_mcb_entry(mcb: &mut BASE_MCB, vbn: i64, lbn: i64, count: i64) -> NTSTATUS {
+    if vbn < 0 || lbn < 0 || count <= 0 {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let pairs = RawMcbPairs::from_base(mcb);
+    let Some(new) = mcb::add(
+        &pairs,
+        Vbn::from_i64_trunc(vbn),
+        Lbn::from_i64_trunc(lbn),
+        count_low32(count.cast_unsigned()),
+    ) else {
+        return STATUS_INVALID_PARAMETER;
+    };
+    let mcb_ptr = core::ptr::from_mut(mcb);
+    // SAFETY: `mcb` is an initialized `BASE_MCB` synchronized exclusively by caller.
+    if unsafe { write_base(mcb_ptr, &new) } {
+        STATUS_SUCCESS
+    } else {
+        STATUS_INSUFFICIENT_RESOURCES
+    }
+}
+
 /// [`FsRtlAddBaseMcbEntryEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtladdbasemcbentryex):
 /// map `count` VBNs starting at `vbn` to `lbn`, returning an `NTSTATUS`.
 ///
@@ -608,25 +651,11 @@ pub(crate) unsafe extern "C" fn FsRtlAddBaseMcbEntryEx(
     lbn: i64,
     count: i64,
 ) -> NTSTATUS {
-    if mcb.is_null() || vbn < 0 || lbn < 0 || count <= 0 {
+    if mcb.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
     // SAFETY: `mcb` is a non-null initialized `BASE_MCB` synchronized by caller.
-    let pairs = unsafe { RawMcbPairs::from_base(mcb) };
-    let Some(new) = mcb::add(
-        &pairs,
-        Vbn::from_i64_trunc(vbn),
-        Lbn::from_i64_trunc(lbn),
-        count as u32,
-    ) else {
-        return STATUS_INVALID_PARAMETER;
-    };
-    // SAFETY: `mcb` is a non-null initialized `BASE_MCB` synchronized exclusively by caller.
-    if unsafe { write_base(mcb, &new) } {
-        STATUS_SUCCESS
-    } else {
-        STATUS_INSUFFICIENT_RESOURCES
-    }
+    add_base_mcb_entry(unsafe { &mut *mcb }, vbn, lbn, count)
 }
 
 /// [`FsRtlAddBaseMcbEntry`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtladdbasemcbentry).
@@ -640,8 +669,11 @@ pub(crate) unsafe extern "C" fn FsRtlAddBaseMcbEntry(
     lbn: i64,
     count: i64,
 ) -> u8 {
-    // SAFETY: `mcb` is an initialized `BASE_MCB` synchronized by caller.
-    u8::from(unsafe { FsRtlAddBaseMcbEntryEx(mcb, vbn, lbn, count) } >= 0)
+    if mcb.is_null() {
+        return 0;
+    }
+    // SAFETY: `mcb` is a non-null initialized `BASE_MCB` synchronized by caller.
+    u8::from(add_base_mcb_entry(unsafe { &mut *mcb }, vbn, lbn, count) >= 0)
 }
 
 /// [`FsRtlRemoveBaseMcbEntry`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtlremovebasemcbentry).
@@ -658,8 +690,12 @@ pub(crate) unsafe extern "C" fn FsRtlRemoveBaseMcbEntry(
         return 0;
     }
     // SAFETY: `mcb` is a non-null initialized `BASE_MCB` synchronized by caller.
-    let pairs = unsafe { RawMcbPairs::from_base(mcb) };
-    let new = mcb::remove(&pairs, Vbn::from_i64_trunc(vbn), count as u32);
+    let pairs = RawMcbPairs::from_base(unsafe { &*mcb });
+    let new = mcb::remove(
+        &pairs,
+        Vbn::from_i64_trunc(vbn),
+        count_low32(count.cast_unsigned()),
+    );
     // SAFETY: `mcb` is a non-null initialized `BASE_MCB` synchronized exclusively by caller.
     u8::from(unsafe { write_base(mcb, &new) })
 }
@@ -674,7 +710,7 @@ pub(crate) unsafe extern "C" fn FsRtlTruncateBaseMcb(mcb: *mut BASE_MCB, vbn: i6
         return;
     }
     // SAFETY: `mcb` is a non-null initialized `BASE_MCB` synchronized by caller.
-    let pairs = unsafe { RawMcbPairs::from_base(mcb) };
+    let pairs = RawMcbPairs::from_base(unsafe { &*mcb });
     let new = mcb::truncate(&pairs, Vbn::from_i64_trunc(vbn));
     // SAFETY: `mcb` is a non-null initialized `BASE_MCB` synchronized exclusively by caller.
     let _ = unsafe { write_base(mcb, &new) };
@@ -698,7 +734,7 @@ pub(crate) unsafe extern "C" fn FsRtlLookupBaseMcbEntry(
         return 0;
     }
     // SAFETY: `mcb` is a non-null initialized `BASE_MCB` synchronized by caller.
-    let pairs = unsafe { RawMcbPairs::from_base(mcb) };
+    let pairs = RawMcbPairs::from_base(unsafe { &*mcb });
     let Some(found) = mcb::lookup(&pairs, Vbn::from_i64_trunc(vbn)) else {
         return 0;
     };
@@ -731,7 +767,7 @@ pub(crate) unsafe extern "C" fn FsRtlLookupLastBaseMcbEntry(
         return 0;
     }
     // SAFETY: `mcb` is a non-null initialized `BASE_MCB` synchronized by caller.
-    let pairs = unsafe { RawMcbPairs::from_base(mcb) };
+    let pairs = RawMcbPairs::from_base(unsafe { &*mcb });
     let Some((last, at, _)) = mcb::last(&pairs) else {
         return 0;
     };
@@ -757,7 +793,7 @@ pub(crate) unsafe extern "C" fn FsRtlLookupLastBaseMcbEntryAndIndex(
         return 0;
     }
     // SAFETY: `mcb` is a non-null initialized `BASE_MCB` synchronized by caller.
-    let pairs = unsafe { RawMcbPairs::from_base(mcb) };
+    let pairs = RawMcbPairs::from_base(unsafe { &*mcb });
     let Some((last, at, run)) = mcb::last(&pairs) else {
         return 0;
     };
@@ -788,7 +824,7 @@ pub(crate) unsafe extern "C" fn FsRtlGetNextBaseMcbEntry(
         return 0;
     }
     // SAFETY: `mcb` is a non-null initialized `BASE_MCB` synchronized by caller.
-    let pairs = unsafe { RawMcbPairs::from_base(mcb) };
+    let pairs = RawMcbPairs::from_base(unsafe { &*mcb });
     let Some((start, at, length)) = mcb::run(&pairs, index) else {
         return 0;
     };

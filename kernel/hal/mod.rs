@@ -102,35 +102,70 @@ pub(crate) fn runtime_services() -> RuntimeTable {
     let Some(rt_ptr) = crate::memory::try_phys_to_virt(crate::memory::Pa::new(table)) else {
         return RuntimeTable::default();
     };
-    // SAFETY: firmware's runtime services table, reachable via the HHDM direct
-    // map regardless of the calling thread's active user CR3; header_size and
-    // revision are checked before reading each slot.
-    unsafe {
-        let rt = rt_ptr.cast::<RuntimeServices>();
-        let header_size = (&raw const (*rt).hdr.header_size).read() as usize;
-        let revision = (&raw const (*rt).hdr.revision).read();
-        let has = |offset: usize| offset + size_of::<usize>() <= header_size;
-        RuntimeTable {
-            get_variable: has(core::mem::offset_of!(RuntimeServices, get_variable))
-                .then(|| (&raw const (*rt).get_variable).read())
-                .flatten(),
-            get_next_variable_name: has(core::mem::offset_of!(
+    // SAFETY: `rt_ptr` is the firmware's UEFI runtime services table mapped via HHDM;
+    // every UEFI table starts with a full `EfiTableHeader`.
+    let hdr = unsafe { rt_ptr.cast::<EfiTableHeader>().read() };
+    let header_size = hdr.header_size as usize;
+    let revision = hdr.revision;
+    let has = |offset: usize| offset + size_of::<usize>() <= header_size;
+    let get_variable = has(core::mem::offset_of!(RuntimeServices, get_variable))
+        .then(|| {
+            let slot = rt_ptr
+                .wrapping_byte_add(core::mem::offset_of!(RuntimeServices, get_variable))
+                .cast::<Option<GetVariable>>();
+            // SAFETY: `has(...)` confirmed the `get_variable` slot lies within `header_size`.
+            unsafe { slot.read() }
+        })
+        .flatten();
+    let get_next_variable_name = has(core::mem::offset_of!(
+        RuntimeServices,
+        get_next_variable_name
+    ))
+    .then(|| {
+        let slot = rt_ptr
+            .wrapping_byte_add(core::mem::offset_of!(
                 RuntimeServices,
                 get_next_variable_name
             ))
-            .then(|| (&raw const (*rt).get_next_variable_name).read())
-            .flatten(),
-            set_variable: has(core::mem::offset_of!(RuntimeServices, set_variable))
-                .then(|| (&raw const (*rt).set_variable).read())
-                .flatten(),
-            reset_system: has(core::mem::offset_of!(RuntimeServices, reset_system))
-                .then(|| (&raw const (*rt).reset_system).read())
-                .flatten(),
-            query_variable_info: (revision >= EFI_RUNTIME_REV_2_0
-                && has(core::mem::offset_of!(RuntimeServices, query_variable_info)))
-            .then(|| (&raw const (*rt).query_variable_info).read())
-            .flatten(),
-        }
+            .cast::<Option<GetNextVariableName>>();
+        // SAFETY: `has(...)` confirmed the `get_next_variable_name` slot lies within `header_size`.
+        unsafe { slot.read() }
+    })
+    .flatten();
+    let set_variable = has(core::mem::offset_of!(RuntimeServices, set_variable))
+        .then(|| {
+            let slot = rt_ptr
+                .wrapping_byte_add(core::mem::offset_of!(RuntimeServices, set_variable))
+                .cast::<Option<SetVariable>>();
+            // SAFETY: `has(...)` confirmed the `set_variable` slot lies within `header_size`.
+            unsafe { slot.read() }
+        })
+        .flatten();
+    let reset_system = has(core::mem::offset_of!(RuntimeServices, reset_system))
+        .then(|| {
+            let slot = rt_ptr
+                .wrapping_byte_add(core::mem::offset_of!(RuntimeServices, reset_system))
+                .cast::<Option<ResetSystem>>();
+            // SAFETY: `has(...)` confirmed the `reset_system` slot lies within `header_size`.
+            unsafe { slot.read() }
+        })
+        .flatten();
+    let query_variable_info = (revision >= EFI_RUNTIME_REV_2_0
+        && has(core::mem::offset_of!(RuntimeServices, query_variable_info)))
+    .then(|| {
+        let slot = rt_ptr
+            .wrapping_byte_add(core::mem::offset_of!(RuntimeServices, query_variable_info))
+            .cast::<Option<QueryVariableInfo>>();
+        // SAFETY: UEFI revision >= 2.0 and `has(...)` confirmed the `query_variable_info` slot lies within `header_size`.
+        unsafe { slot.read() }
+    })
+    .flatten();
+    RuntimeTable {
+        get_variable,
+        get_next_variable_name,
+        set_variable,
+        reset_system,
+        query_variable_info,
     }
 }
 

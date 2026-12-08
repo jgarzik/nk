@@ -161,22 +161,30 @@ pub(crate) fn prepare(_: &BootInfo) -> Result<(), &'static str> {
 /// physical address `entry`, passing it `context`.
 fn cpu_on(conduit: Psci, target: u64, entry: u64, context: u64) -> i64 {
     let status: i64;
-    // SAFETY: a PSCI call follows the SMC calling convention: arguments
-    // in x0-x3, result in x0, x4-x17 may be clobbered.
-    unsafe {
-        match conduit {
-            Psci::Hvc => asm!(
-                "hvc #0",
-                inout("x0") CPU_ON => status, inout("x1") target => _,
-                inout("x2") entry => _, inout("x3") context => _,
-                clobber_abi("C"), options(nostack),
-            ),
-            Psci::Smc => asm!(
-                "smc #0",
-                inout("x0") CPU_ON => status, inout("x1") target => _,
-                inout("x2") entry => _, inout("x3") context => _,
-                clobber_abi("C"), options(nostack),
-            ),
+    match conduit {
+        Psci::Hvc => {
+            // SAFETY: a PSCI HVC call follows the SMC calling convention: arguments
+            // in x0-x3, result in x0, x4-x17 may be clobbered.
+            unsafe {
+                asm!(
+                    "hvc #0",
+                    inout("x0") CPU_ON => status, inout("x1") target => _,
+                    inout("x2") entry => _, inout("x3") context => _,
+                    clobber_abi("C"), options(nostack),
+                );
+            }
+        }
+        Psci::Smc => {
+            // SAFETY: a PSCI SMC call follows the SMC calling convention: arguments
+            // in x0-x3, result in x0, x4-x17 may be clobbered.
+            unsafe {
+                asm!(
+                    "smc #0",
+                    inout("x0") CPU_ON => status, inout("x1") target => _,
+                    inout("x2") entry => _, inout("x3") context => _,
+                    clobber_abi("C"), options(nostack),
+                );
+            }
         }
     }
     status
@@ -195,18 +203,27 @@ pub(crate) unsafe fn start(number: usize, stack_top: u64) -> Result<(), &'static
         .ok_or("firmware offers no PSCI to start processors with")?;
     let boot = *BOOTSTRAP.get();
     let block = memory::phys_to_virt(boot.parameters).cast::<Parameters>();
-    // SAFETY: no processor is reading the block: starts are one at a
-    // time, and the previous one has reported in. The starting processor
-    // reads it with its caches off, so the lines written are pushed out
-    // to memory first.
-    unsafe {
-        (&raw mut (*block).stack).write_volatile(stack_top);
-        (&raw mut (*block).number).write_volatile(number as u64);
-        for line in (0..size_of::<Parameters>()).step_by(16) {
-            asm!("dc cvac, {}", in(reg) block.cast::<u8>().add(line), options(nostack));
-        }
-        asm!("dsb sy", options(nostack));
+    let stack_slot = block
+        .wrapping_byte_add(core::mem::offset_of!(Parameters, stack))
+        .cast::<u64>();
+    // SAFETY: starts are serialized one at a time, so no secondary processor
+    // is reading `Parameters` while `stack` is updated.
+    unsafe { stack_slot.write_volatile(stack_top) };
+    let number_slot = block
+        .wrapping_byte_add(core::mem::offset_of!(Parameters, number))
+        .cast::<u64>();
+    // SAFETY: starts are serialized one at a time, so no secondary processor
+    // is reading `Parameters` while `number` is updated.
+    unsafe { number_slot.write_volatile(number as u64) };
+    // The starting processor reads `Parameters` with caches off, so clean its
+    // cache lines to PoC before `PSCI CPU_ON`.
+    for line in (0..size_of::<Parameters>()).step_by(16) {
+        let addr = block.cast::<u8>().wrapping_add(line);
+        // SAFETY: `addr` lies within the mapped `Parameters` page; cache clean has no memory-safety effect.
+        unsafe { asm!("dc cvac, {}", in(reg) addr, options(nostack)) };
     }
+    // SAFETY: data synchronization barrier ensures cache cleans complete before `cpu_on`.
+    unsafe { asm!("dsb sy", options(nostack)) };
     let target = platform::get().cpus()[number].hw_id;
     match cpu_on(conduit, target, boot.stub.raw(), boot.parameters.raw()) {
         0 => Ok(()),
@@ -224,9 +241,10 @@ extern "C" fn entry(number: u64) -> ! {
     // exchanged for NK's low half: every processor has the same view.
     super::adopt_low_half();
     trap::init();
-    cpu::init(number as u32);
-    if let Err(why) = gic::init_cpu(number as usize) {
+    cpu::init(u32::try_from(number).expect("processor number exceeds u32"));
+    let cpu_idx = crate::rt::usize_from_u64(number);
+    if let Err(why) = gic::init_cpu(cpu_idx) {
         panic!("processor {number}: {why}");
     }
-    smp::ap_main(number as usize)
+    smp::ap_main(cpu_idx)
 }

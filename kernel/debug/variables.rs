@@ -45,9 +45,10 @@ pub(crate) static NtBuildNumber: Variable<AtomicU32> =
 /// Record what the loader said of the console.
 pub(crate) fn init(info: &BootInfo) {
     if info.serial.kind == Serial::PORT_16550 {
-        KdComPortInUse
-            .0
-            .store(info.serial.base as usize, Ordering::Relaxed);
+        KdComPortInUse.0.store(
+            crate::rt::usize_from_u64(info.serial.base),
+            Ordering::Relaxed,
+        );
     }
 }
 
@@ -69,7 +70,7 @@ pub(crate) fn variables_test(info: &BootInfo) -> Result<(), &'static str> {
     // SAFETY: as above, exported pointer-sized variable `KdComPortInUse`.
     let port = import(b"KdComPortInUse").map(|at| unsafe { (at as *const usize).read() });
     let console = if info.serial.kind == Serial::PORT_16550 {
-        info.serial.base as usize
+        crate::rt::usize_from_u64(info.serial.base)
     } else {
         0
     };

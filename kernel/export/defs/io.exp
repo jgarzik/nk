@@ -249,7 +249,7 @@ impl safe_key MmMapMemoryDumpMdlEx(*mut core::ffi::c_void, usize, *mut nk_ntabi:
 impl unsafe IoInitializeTimer(*mut nk_ntabi::io::DEVICE_OBJECT, Option<crate::io::device::IoTimerRoutine>, *mut core::ffi::c_void) -> nk_ntabi::status::NTSTATUS => io::device::IoInitializeTimer
 impl unsafe IoStartTimer(*mut nk_ntabi::io::DEVICE_OBJECT) => io::device::IoStartTimer
 impl unsafe IoStopTimer(*mut nk_ntabi::io::DEVICE_OBJECT) => io::device::IoStopTimer
-impl unsafe IoCreateUnprotectedSymbolicLink(*const nk_ntabi::io::UNICODE_STRING, *const nk_ntabi::io::UNICODE_STRING) -> nk_ntabi::status::NTSTATUS => io::symlink::IoCreateUnprotectedSymbolicLink
+impl unsafe IoCreateUnprotectedSymbolicLink(*const nk_ntabi::io::UNICODE_STRING, *const nk_ntabi::io::UNICODE_STRING) -> nk_ntabi::status::NTSTATUS => io::symlink::IoCreateSymbolicLink
 impl unsafe IoGetSymlinkSupportInformation(*mut core::ffi::c_void, u32) -> nk_ntabi::status::NTSTATUS => io::symlink::IoGetSymlinkSupportInformation
 impl unsafe IoIsFileObjectIgnoringSharing(*const nk_ntabi::io::FILE_OBJECT) -> u8 => io::file::IoIsFileObjectIgnoringSharing
 impl unsafe IoSetFileOrigin(*mut nk_ntabi::io::FILE_OBJECT, u8) -> nk_ntabi::status::NTSTATUS => io::file::IoSetFileOrigin
@@ -257,4 +257,4 @@ impl unsafe IoAllocateSfioStreamIdentifier(*mut nk_ntabi::io::FILE_OBJECT, u32, 
 impl unsafe IoGetSfioStreamIdentifier(*mut nk_ntabi::io::FILE_OBJECT, *mut core::ffi::c_void) -> *mut core::ffi::c_void => io::priority::IoGetSfioStreamIdentifier
 impl unsafe IoFreeSfioStreamIdentifier(*mut nk_ntabi::io::FILE_OBJECT, *mut core::ffi::c_void) -> nk_ntabi::status::NTSTATUS => io::priority::IoFreeSfioStreamIdentifier
 impl unsafe IoDeleteDriver(*mut nk_ntabi::io::DRIVER_OBJECT) => io::driver::IoDeleteDriver
-impl unsafe IoSetIrpExtraCreateParameter(*mut nk_ntabi::io::IRP, *mut nk_ntabi::fsrtl::ECP_LIST) -> nk_ntabi::status::NTSTATUS => fsrtl::ecp::IoSetIrpExtraCreateParameter
+impl unsafe IoSetIrpExtraCreateParameter(*mut nk_ntabi::io::IRP, *mut nk_ntabi::fsrtl::ECP_LIST) -> nk_ntabi::status::NTSTATUS => fsrtl::ecp::FsRtlSetEcpListIntoIrp

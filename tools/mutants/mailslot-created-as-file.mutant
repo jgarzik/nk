@@ -4,5 +4,5 @@
 scenario: x86_64
 fails: io.open.mailslot
 file: kernel/io/file/parse.rs
-replace:                 IRP_MJ_CREATE_MAILSLOT,
-with:                 IRP_MJ_CREATE,
+replace:             IRP_MJ_CREATE_MAILSLOT,
+with:             IRP_MJ_CREATE,

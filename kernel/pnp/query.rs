@@ -150,7 +150,7 @@ pub(crate) fn capabilities(pdo: &Pdo) -> Result<(u32, u32, u32), NTSTATUS> {
     {
         // SAFETY: `block` is a fresh, zeroed, uniquely owned `DEVICE_CAPABILITIES`.
         let caps = unsafe { &mut *block };
-        caps.Size = size_of::<DEVICE_CAPABILITIES>() as u16;
+        caps.Size = u16::try_from(size_of::<DEVICE_CAPABILITIES>()).unwrap_or(u16::MAX);
         caps.Version = 1;
         caps.Address = u32::MAX;
         caps.UINumber = u32::MAX;
@@ -339,7 +339,13 @@ pub(crate) const PNP_DEVICE_REMOVED: u32 = 0x8;
 pub(crate) fn device_state(pdo: &Pdo) -> u32 {
     let (status, information) = pnp_simple(pdo, IRP_MN_QUERY_PNP_DEVICE_STATE);
     if nt_success(status) {
-        information as u32
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "IRP_MN_QUERY_PNP_DEVICE_STATE returns 32-bit PNP_DEVICE_STATE flags in IoStatus.Information"
+        )]
+        {
+            information as u32
+        }
     } else {
         0
     }

@@ -65,10 +65,12 @@ pub(crate) unsafe fn enter(root: Pa, entry: u64, stack: u64, info: u64) -> ! {
 /// Write `s` directly to the 16550 UART without UEFI boot services (used by
 /// the loader's panic handler if a panic occurs after `ExitBootServices`).
 pub(crate) fn panic_uart_write(serial: Serial, s: &str) {
-    if serial.kind != Serial::PORT_16550 || serial.base == 0 || serial.base > u64::from(u16::MAX) {
+    if serial.kind != Serial::PORT_16550 || serial.base == 0 {
         return;
     }
-    let port = serial.base as u16;
+    let Ok(port) = u16::try_from(serial.base) else {
+        return;
+    };
     let put = |byte: u8| {
         const LINE_STATUS: u16 = 5;
         const TX_EMPTY: u8 = 0x20;
@@ -122,12 +124,16 @@ const RDRAND_TRIES: u32 = 1_000_000;
 fn draw_word(seed: bool, tries: u32) -> Option<u64> {
     for _ in 0..tries {
         let (word, ok): (u64, u8);
-        // SAFETY: the caller checked CPUID for the instruction; it writes
-        // one register and the carry flag.
-        unsafe {
-            if seed {
+        if seed {
+            // SAFETY: the caller checked CPUID for `RDSEED`; it writes one
+            // register and the carry flag.
+            unsafe {
                 core::arch::asm!("rdseed {w}", "setc {c}", w = out(reg) word, c = out(reg_byte) ok, options(nomem, nostack));
-            } else {
+            }
+        } else {
+            // SAFETY: the caller checked CPUID for `RDRAND`; it writes one
+            // register and the carry flag.
+            unsafe {
                 core::arch::asm!("rdrand {w}", "setc {c}", w = out(reg) word, c = out(reg_byte) ok, options(nomem, nostack));
             }
         }

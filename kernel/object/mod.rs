@@ -546,7 +546,7 @@ pub(crate) fn list_directory_page(
         let next_total = (entries.len() + 2) * rec_size + str_bytes + entry_str;
         if next_total > avail_bytes {
             if entries.is_empty() {
-                needed_if_empty = Some(next_total as u32);
+                needed_if_empty = Some(u32::try_from(next_total).unwrap_or(u32::MAX));
             } else {
                 has_more = true;
             }
@@ -596,7 +596,7 @@ fn contains_ascii_ci(haystack: &[u16], needle_lower: &[u8]) -> bool {
     haystack.windows(needle_lower.len()).any(|w| {
         w.iter()
             .zip(needle_lower.iter())
-            .all(|(&c, &n)| (c as u8).to_ascii_lowercase() == n && c <= 0x7F)
+            .all(|(&c, &n)| u8::try_from(c).is_ok_and(|b| b <= 0x7F && b.to_ascii_lowercase() == n))
     })
 }
 
@@ -1048,7 +1048,7 @@ pub(crate) unsafe fn open_by_name_with_state(
                     kprintln!(
                         "ob-miss: open_by_name({:?}) -> {:#x}",
                         alloc::string::String::from_utf16_lossy(path),
-                        st as u32
+                        st.cast_unsigned()
                     );
                 }
                 return Err(st);
@@ -1140,31 +1140,21 @@ pub(crate) unsafe fn open_by_name_with_state(
         // Supply a live `ACCESS_STATE` to `ParseProcedure`: Windows parsers
         // (such as `win32kfull!ParseDesktop`) read and update
         // `AccessState->RemainingDesiredAccess`.
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "stack ACCESS_STATE and AUX_ACCESS_DATA initialized by SeCreateAccessState"
-        )]
-        // SAFETY: zeroed local storage initialized by `SeCreateAccessState` when used.
-        let (mut local_state, mut local_aux): (
-            nk_ntabi::se::ACCESS_STATE,
-            nk_ntabi::se::AUX_ACCESS_DATA,
-        ) = unsafe { core::mem::zeroed() };
+        let mut local_state = core::mem::MaybeUninit::<nk_ntabi::se::ACCESS_STATE>::uninit();
+        let mut local_aux = core::mem::MaybeUninit::<nk_ntabi::se::AUX_ACCESS_DATA>::uninit();
         let created_local = access_state.is_null();
         let state_ptr = if created_local {
-            let mapping = expected_type.unwrap_or(found_ty).generic_mapping();
-            // SAFETY: local stack `ACCESS_STATE` and `AUX_ACCESS_DATA` with valid mapping.
-            let cst = unsafe {
-                crate::security::token::SeCreateAccessState(
-                    &raw mut local_state,
-                    &raw mut local_aux,
-                    desired_access,
-                    mapping,
-                )
-            };
+            let mapping = expected_type.unwrap_or(found_ty).generic_mapping_copy();
+            let cst = crate::security::token::create_access_state(
+                &mut local_state,
+                &mut local_aux,
+                desired_access,
+                Some(mapping),
+            );
             if !nt_success(cst) {
                 return Err(cst);
             }
-            (&raw mut local_state).cast::<core::ffi::c_void>()
+            local_state.as_mut_ptr().cast::<core::ffi::c_void>()
         } else {
             access_state
         };
@@ -1172,12 +1162,14 @@ pub(crate) unsafe fn open_by_name_with_state(
         impl Drop for LocalAccessState {
             fn drop(&mut self) {
                 if let Some(ptr) = self.0.take() {
-                    // SAFETY: initialized by `SeCreateAccessState` above.
-                    unsafe { crate::security::token::SeDeleteAccessState(ptr) };
+                    // SAFETY: `ptr` points to the live stack `local_state` initialized by `create_access_state`.
+                    let st = unsafe { &mut *ptr };
+                    // SAFETY: initialized by `create_access_state` above and not deleted since.
+                    unsafe { crate::security::token::delete_access_state(st) };
                 }
             }
         }
-        let local_guard = LocalAccessState(created_local.then_some(&raw mut local_state));
+        let local_guard = LocalAccessState(created_local.then_some(local_state.as_mut_ptr()));
         let mut complete_buf = complete_buf;
         let mut remaining_buf = remaining_buf;
         let complete_ptr = complete_buf.as_mut_ptr();
@@ -1328,7 +1320,8 @@ fn check_namespace_create(
     if permanent
         && !crate::security::access::single_privilege_check(
             nk_ntabi::se::LUID {
-                LowPart: nk_security::token::SE_CREATE_PERMANENT_PRIVILEGE as u32,
+                LowPart: u32::try_from(nk_security::token::SE_CREATE_PERMANENT_PRIVILEGE)
+                    .unwrap_or(u32::MAX),
                 HighPart: 0,
             },
             mode,
@@ -2446,7 +2439,7 @@ pub(crate) unsafe extern "C" fn ObQueryNameString(
     let hdr_size = size_of::<UNICODE_STRING>();
     match name {
         None => {
-            let needed = hdr_size as u32;
+            let needed = u32::try_from(hdr_size).unwrap_or(u32::MAX);
             // SAFETY: per the contract.
             unsafe { return_length.write_unaligned(needed) };
             if length < needed || object_name_info.is_null() {
@@ -2465,8 +2458,14 @@ pub(crate) unsafe extern "C" fn ObQueryNameString(
             STATUS_SUCCESS
         }
         Some(units) => {
-            let byte_len = units.len() * 2;
-            let needed = (hdr_size + byte_len + 2) as u32;
+            let byte_len = units.len().saturating_mul(2);
+            let Ok(us_len) = u16::try_from(byte_len) else {
+                return STATUS_NAME_TOO_LONG;
+            };
+            let Ok(us_max) = u16::try_from(byte_len + 2) else {
+                return STATUS_NAME_TOO_LONG;
+            };
+            let needed = u32::try_from(hdr_size + byte_len + 2).unwrap_or(u32::MAX);
             // SAFETY: per the contract.
             unsafe { return_length.write_unaligned(needed) };
             if length < needed || object_name_info.is_null() {
@@ -2485,8 +2484,8 @@ pub(crate) unsafe extern "C" fn ObQueryNameString(
                 object_name_info
                     .cast::<UNICODE_STRING>()
                     .write_unaligned(UNICODE_STRING {
-                        Length: byte_len as u16,
-                        MaximumLength: (byte_len + 2) as u16,
+                        Length: us_len,
+                        MaximumLength: us_max,
                         Buffer: buf,
                     });
             }
@@ -2649,7 +2648,7 @@ mod embedded_tests {
         if (count(), pool::usage().blocks) != before {
             return Err("names or memory were left behind");
         }
-        Ok(looked as u32)
+        Ok(u32::try_from(looked).unwrap_or(u32::MAX))
     }
 
     /// Symbolic links: followed in the middle of a path and at its end,
@@ -2749,7 +2748,7 @@ mod embedded_tests {
         if (count(), pool::usage().blocks) != before {
             return Err("names or memory were left behind");
         }
-        Ok(looked as u32)
+        Ok(u32::try_from(looked).unwrap_or(u32::MAX))
     }
 
     /// What a binary reading an object's header finds about its name.

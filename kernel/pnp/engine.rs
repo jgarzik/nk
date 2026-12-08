@@ -170,10 +170,7 @@ const SYSTEM_CLAIMS_HOLDER: usize = usize::MAX;
 /// Make the engine's mutex, seed machine-wide RAM/MMIO resource reservations,
 /// and start the PnP engine thread. Once, before anything else here is used.
 pub(crate) fn init() -> Result<(), &'static str> {
-    // SAFETY: the storage of the mutex, initialised once here before any use.
-    unsafe {
-        ENGINE.mutex.init();
-    }
+    ENGINE.mutex.init();
     let _ = ENGINE
         .wake
         .init(crate::kcore::EventKind::Synchronization, false);
@@ -608,7 +605,7 @@ pub(crate) fn settle() {
             unsafe {
                 crate::kcore::seh::call(
                     callback,
-                    [eject_status as u32 as usize, context, 0, 0],
+                    [eject_status.cast_unsigned() as usize, context, 0, 0],
                     &Guard::Nothing,
                 );
             }
@@ -691,7 +688,7 @@ fn identify(eng: &EngineHeld, pdo: &Pdo) {
                 node::CM_PROB_INVALID_DATA,
                 format_args!(
                     "the query for its capabilities failed ({:#010x})",
-                    status as u32
+                    status.cast_unsigned()
                 ),
             );
         }
@@ -1025,12 +1022,19 @@ fn add_drivers(_eng: &EngineHeld, pdo: &Pdo) -> bool {
         } else {
             // SAFETY: `add` is the driver's `AddDevice` routine, invoked at
             // `PASSIVE_LEVEL` from a system thread with the driver object and PDO.
-            unsafe {
+            let raw = unsafe {
                 seh::call_base(
                     add as usize,
                     [driver.addr(), pdo_addr, 0, 0],
                     Unhandled::SystemThread,
-                ) as u32 as NTSTATUS
+                )
+            };
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "Windows ABI returns 32-bit NTSTATUS in the low 32 bits of the return register"
+            )]
+            {
+                (raw as u32).cast_signed()
             }
         };
         if !nt_success(status) {
@@ -1048,7 +1052,10 @@ fn add_drivers(_eng: &EngineHeld, pdo: &Pdo) -> bool {
             fail(
                 pdo_addr,
                 problem,
-                format_args!("AddDevice of {name} failed ({:#010x})", status as u32),
+                format_args!(
+                    "AddDevice of {name} failed ({:#010x})",
+                    status.cast_unsigned()
+                ),
             );
             return true;
         }
@@ -1079,7 +1086,7 @@ fn start_service(name: &str) -> Result<*mut DRIVER_OBJECT, u32> {
         Err(service::ServiceError::Driver(io::driver::DriverError::EntryFailed(status))) => {
             kprintln!(
                 "pnp: service {name} failed to initialise ({:#010x})",
-                status as u32
+                status.cast_unsigned()
             );
             driver_failed(name);
             Err(node::CM_PROB_FAILED_DRIVER_ENTRY)
@@ -1508,7 +1515,7 @@ fn start(eng: &EngineHeld, pdo: &Pdo) {
                 node::CM_PROB_FAILED_START,
                 format_args!(
                     "filtering its resource requirements failed ({:#010x})",
-                    status as u32
+                    status.cast_unsigned()
                 ),
             );
         }
@@ -1562,7 +1569,10 @@ fn start(eng: &EngineHeld, pdo: &Pdo) {
             eng,
             pdo,
             node::CM_PROB_FAILED_START,
-            format_args!("its drivers failed to start it ({:#010x})", status as u32),
+            format_args!(
+                "its drivers failed to start it ({:#010x})",
+                status.cast_unsigned()
+            ),
         );
     }
     let (capabilities, state) = (query::capabilities(pdo), query::device_state(pdo));
@@ -1635,7 +1645,7 @@ fn enumerate(eng: &EngineHeld, pdo: &Pdo) {
         Err(status) => {
             kprintln!(
                 "pnp: {instance}: the query for its children failed ({:#010x})",
-                status as u32
+                status.cast_unsigned()
             );
             return;
         }
@@ -1813,7 +1823,8 @@ fn finish_remove_subtree(eng: &EngineHeld, pdo: &Pdo) -> bool {
     let _removed = node::remove(pdo_addr);
     if found.reported && found.delete_reported {
         // SAFETY: `pdo` is a live reported device object now out of the tree.
-        unsafe { device::IoDeleteDevice(device) };
+        let dev = unsafe { device::DevPtr::from_raw(device) };
+        device::delete_device(&dev);
     }
     kprintln!("pnp: {}: removed", found.instance);
     // `_removed` drops here, releasing the tree's `Pdo` reference.

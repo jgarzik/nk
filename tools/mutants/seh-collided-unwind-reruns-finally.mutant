@@ -4,4 +4,4 @@
 scenario: aarch64
 fails: scenario
 file: kernel/kcore/seh.rs
-remove:                     (&raw mut (*dispatcher).ScopeIndex).write(index);
+remove:                 unsafe { scope_slot.write(index) };

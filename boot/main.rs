@@ -7,6 +7,7 @@
 
 #![no_std]
 #![no_main]
+#![deny(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 
 extern crate alloc;
 
@@ -47,8 +48,22 @@ const WIM_PATH: &str = "\\sources\\boot.wim";
 const SDI_PATH: &str = "\\boot\\boot.sdi";
 /// Optional: one line of `key=value` words for the kernel.
 const CMDLINE_PATH: &str = "\\NK\\cmdline.txt";
+/// Lossless `u64 -> usize` conversion on NK's 64-bit targets (`x86_64` and `aarch64`),
+/// compile-time checked via `assert!(usize::BITS == 64)`.
+#[inline]
+pub(crate) const fn usize_from_u64(v: u64) -> usize {
+    const { assert!(usize::BITS == 64) };
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "NK targets 64-bit platforms exclusively (compile-time asserted)"
+    )]
+    {
+        v as usize
+    }
+}
+
 /// Room for one kernel stack at the alignment the kernel requires.
-const STACK_PAGES: usize = 3 * (KERNEL_STACK_SIZE as usize) / 4096;
+const STACK_PAGES: usize = 3 * usize_from_u64(KERNEL_STACK_SIZE) / 4096;
 /// Room for the final memory map; firmware maps are a few KiB.
 const MMAP_PAGES: usize = 16;
 const BLOCK_2M: u64 = 2 << 20;
@@ -68,14 +83,18 @@ impl TableMem for Tables<'_> {
     }
 
     fn read(&self, table: Pa, index: usize) -> u64 {
+        let slot = (table.raw() as *const u64).wrapping_add(index);
         // SAFETY: `table` came from `alloc_table`: a live, identity-mapped
         // page of 512 entries; `index` is below 512.
-        unsafe { (table.raw() as *const u64).add(index).read() }
+        unsafe { slot.read() }
     }
 
     fn write(&mut self, table: Pa, index: usize, entry: u64) {
-        // SAFETY: as in `read`; nothing else references table pages.
-        unsafe { (table.raw() as *mut u64).add(index).write(entry) }
+        let slot = (table.raw() as *mut u64).wrapping_add(index);
+        // SAFETY: `table` came from `alloc_table`: a live, identity-mapped
+        // page of 512 entries; `index` is below 512 and nothing else
+        // references table pages.
+        unsafe { slot.write(entry) }
     }
 }
 
@@ -297,7 +316,7 @@ fn load_wim_modules(
         .ok_or("out of memory for SDI+WIM ramdisk image")?;
     // SAFETY: `ramdisk_phys` is a freshly allocated unique buffer of `total_usize` bytes.
     let ramdisk_buf = unsafe { efi::page_slice(ramdisk_phys, total_usize) };
-    let wim_off = plan.wim_offset as usize;
+    let wim_off = usize_from_u64(plan.wim_offset);
     ramdisk_buf[..wim_off].copy_from_slice(&sdi_tmp[..wim_off]);
     drop(sdi_tmp);
     nk_wim::sdi::patch_wim_size(&mut ramdisk_buf[..wim_off], plan.wim_size)
@@ -452,7 +471,7 @@ fn build_tables(
     // cacheable RAM, 2 MiB device/uncached where no cacheable RAM lies, and
     // 4 KiB pages for mixed blocks so Reserved/NVS/Unusable ranges are never
     // mapped cached RW.
-    for block in (0..top).step_by(BLOCK_2M as usize) {
+    for block in (0..top).step_by(usize_from_u64(BLOCK_2M)) {
         let block_pa = Pa::new(block);
         match block_ram_kind(map, desc_size, block, BLOCK_2M) {
             BlockRam::AllRam => {
@@ -648,7 +667,7 @@ fn prepare(boot: &efi::Boot, image: efi::Handle) -> Result<Prepared, &'static st
         .find(|m| m.name() == HIVE_MODULE.as_bytes())
         .map(|m| {
             // SAFETY: module buffer came from `alloc_pages` and is read-only here.
-            unsafe { efi::page_slice(m.phys, m.size as usize) as &[u8] }
+            unsafe { efi::page_slice(m.phys, usize_from_u64(m.size)) as &[u8] }
         });
     let mut oem0_buf = [0u8; 256];
     let oem0 = nk_acpi::find_table(&Identity, info.rsdp, b"OEM0").and_then(|t| {

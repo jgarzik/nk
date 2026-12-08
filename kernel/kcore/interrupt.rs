@@ -52,11 +52,10 @@ pub(crate) fn strays() -> u32 {
 pub(crate) fn dispatch(vector: u32, level: u8, eoi: impl FnOnce()) {
     let old = irql::current();
     // SAFETY: interrupt dispatch enters at the hardware vector's IRQL and
-    // restores `old` on return after EOI; unmasking allows higher-IRQL nesting.
-    unsafe {
-        arch::set_irql(level);
-        arch::enable_interrupts();
-    }
+    // restores `old` on return after EOI.
+    unsafe { arch::set_irql(level) };
+    // SAFETY: unmasking at the vector's IRQL allows higher-IRQL nesting.
+    unsafe { arch::enable_interrupts() };
     let handler = HANDLERS
         .get(vector as usize)
         .map_or(core::ptr::null_mut(), |h| h.load(Ordering::Acquire));
@@ -89,12 +88,10 @@ pub(crate) fn dispatch(vector: u32, level: u8, eoi: impl FnOnce()) {
     // thread resumes here, inside the interrupt's frame on its own
     // stack, when it next runs.
     if old < irql::DISPATCH_LEVEL && super::thread::switch_wanted() {
-        // SAFETY: preemption from interrupt return runs at `DISPATCH_LEVEL`
-        // with interrupts enabled.
-        unsafe {
-            arch::set_irql(irql::DISPATCH_LEVEL);
-            arch::enable_interrupts();
-        }
+        // SAFETY: preemption from interrupt return runs at `DISPATCH_LEVEL`.
+        unsafe { arch::set_irql(irql::DISPATCH_LEVEL) };
+        // SAFETY: preemption runs at `DISPATCH_LEVEL` with interrupts enabled.
+        unsafe { arch::enable_interrupts() };
         super::thread::preempt();
         arch::disable_interrupts();
     } else if old >= irql::DISPATCH_LEVEL && vector != arch::DPC.0 && super::thread::switch_wanted()

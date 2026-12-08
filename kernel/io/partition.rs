@@ -59,12 +59,10 @@ fn read_sectors(dev: &DevPtr<'_>, byte_offset: u64, buf: &mut [u8]) -> Result<()
                 if sys.is_null() {
                     Err(STATUS_INSUFFICIENT_RESOURCES)
                 } else {
-                    // SAFETY: `sys` is freshly allocated; `data_ptr` stays pinned
-                    // on the heap until `wait_outcome` finishes (or leaks on unwind).
-                    unsafe {
-                        view.set_system_buffer(sys.cast());
-                        view.set_user_buffer(data_ptr);
-                    }
+                    // SAFETY: `sys` is freshly allocated and owned by `req`.
+                    unsafe { view.set_system_buffer(sys.cast()) };
+                    // SAFETY: `data_ptr` stays pinned on the heap until `wait_outcome` finishes (or leaks on unwind).
+                    unsafe { view.set_user_buffer(data_ptr) };
                     req.set_requestor_room(buf.len());
                     Ok(())
                 }
@@ -167,7 +165,8 @@ pub(crate) unsafe extern "C" fn IoReadPartitionTableEx(
     let dev = unsafe { DevPtr::from_raw(device_object) };
 
     let bps = query_sector_size(&dev);
-    let mut mbr = vec![0u8; bps as usize];
+    let bps_usize = crate::rt::usize_from_u64(bps);
+    let mut mbr = vec![0u8; bps_usize];
     if let Err(st) = read_sectors(&dev, 0, &mut mbr) {
         return st;
     }
@@ -175,14 +174,14 @@ pub(crate) unsafe extern "C" fn IoReadPartitionTableEx(
     let read_mbr = || {
         build_mbr_layout_ex_with_reader(&mbr, bps, |lba| {
             let off = lba.checked_mul(bps)?;
-            let mut sec = vec![0u8; bps as usize];
+            let mut sec = vec![0u8; bps_usize];
             read_sectors(&dev, off, &mut sec).ok()?;
             Some(sec)
         })
     };
 
     let layout = if is_protective_mbr(&mbr) {
-        let mut gpt_hdr = vec![0u8; bps as usize];
+        let mut gpt_hdr = vec![0u8; bps_usize];
         if let Err(st) = read_sectors(&dev, bps, &mut gpt_hdr) {
             return st;
         }
@@ -193,7 +192,7 @@ pub(crate) unsafe extern "C" fn IoReadPartitionTableEx(
             let raw_len = (num_entries as usize)
                 .saturating_mul(entry_size as usize)
                 .min(256 * 1024);
-            let read_len = raw_len.next_multiple_of(bps as usize);
+            let read_len = raw_len.next_multiple_of(bps_usize);
             let mut table = vec![0u8; read_len];
             let res = read_sectors(&dev, table_off, &mut table);
             if let Err(st) = res {
@@ -215,10 +214,9 @@ pub(crate) unsafe extern "C" fn IoReadPartitionTableEx(
     if out.is_null() {
         return STATUS_INSUFFICIENT_RESOURCES;
     }
-    // SAFETY: `out` has `layout.len()` writable bytes; `partition_buffer` is writable.
-    unsafe {
-        core::ptr::copy_nonoverlapping(layout.as_ptr(), out.cast::<u8>(), layout.len());
-        partition_buffer.write_unaligned(out);
-    }
+    // SAFETY: `out` is freshly allocated for `layout.len()` bytes and does not overlap `layout`.
+    unsafe { core::ptr::copy_nonoverlapping(layout.as_ptr(), out.cast::<u8>(), layout.len()) };
+    // SAFETY: `partition_buffer` is validated non-null and writable per the caller's contract.
+    unsafe { partition_buffer.write_unaligned(out) };
     STATUS_SUCCESS
 }

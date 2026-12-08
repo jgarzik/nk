@@ -4,5 +4,5 @@
 scenario: x86_64
 fails: scenario
 file: kernel/kcore/thread.rs
-replace:             if !(*me).wait.commit() {
-with:             if !(*me).wait.commit() && false {
+replace:         if !me_ref.wait.commit() {
+with:         if !me_ref.wait.commit() && false {

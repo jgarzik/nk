@@ -1,10 +1,10 @@
-# Security (`se`)
+# Security (`security`)
 
 Part of NK's design ([DESIGN.md](../DESIGN.md)): the principles there apply.
 
 ## Purpose & Boundary
 
-`se` implements Windows security descriptors, SDDL parsing, capability SIDs, tokens and thread impersonation, privilege checking/adjustment, `SeAccessCheck`, and `ACCESS_STATE` capture for filesystems (`fastfat.sys`, `ntfs.sys`, `npfs.sys`), device security (`IoCreateDeviceSecure`), and Ring 3 object opens.
+`security` implements Windows security descriptors, SDDL parsing, capability SIDs, tokens and thread impersonation, privilege checking/adjustment, `SeAccessCheck`, and `ACCESS_STATE` capture for filesystems (`fastfat.sys`, `ntfs.sys`, `npfs.sys`), device security (`IoCreateDeviceSecure`), and Ring 3 object opens.
 
 - **Pure logic (`lib/security/`):** validated domain types (`types.rs`: `Sid`, `SidRef`, `Acl`, `AclRef`, `SecurityDescriptor`; `lib.rs`: `Parts` with crate-private fields), security-descriptor/ACL/SID validation & manipulation (`lib.rs`, `sid.rs`, `acl.rs`, `assign.rs`, `descriptor.rs`), SDDL compiler (`sddl.rs`), capability SID SHA-256 derivation (`capability.rs`), `Token` model & `SeAccessCheck` evaluation (`token.rs`, `access.rs`), token query/set info-class rules (`information.rs`: `TokenSetClass`, `TokenSet`).
 - **Kernel glue (`kernel/security/`):** `mod.rs`, `rm.rs`, `token.rs`, `access.rs`, `audit.rs`, `impersonate.rs`, `zwtoken.rs`, `kernel/object/security.rs`.

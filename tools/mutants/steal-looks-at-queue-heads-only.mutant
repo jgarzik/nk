@@ -4,5 +4,5 @@
 scenario: x86_64
 fails: thread.steal-behind
 file: lib/kcore/lib.rs
-replace:                 entry = unsafe { (&raw const (*entry).next).read() };
+replace:                 entry = unsafe { entry_next.read() };
 with:                 entry = core::ptr::null_mut();

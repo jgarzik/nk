@@ -628,10 +628,10 @@ pub(crate) fn set_debug_filter_state(
     {
         return Err(nk_ntabi::nt_err!(nk_ntabi::status::STATUS_ACCESS_DENIED));
     }
-    NtSuccess::from_status(crate::rtl::print::DbgSetDebugFilterState(
+    NtSuccess::from_status(crate::rtl::print::set_debug_filter_state(
         component_id,
         level,
-        state,
+        state != 0,
     ))
 }
 

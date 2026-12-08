@@ -104,7 +104,10 @@ pub(crate) fn query_info() -> alloc::vec::Vec<PagefileInfo> {
     let state = PAGEFILES.read();
     let mut out = alloc::vec::Vec::new();
     for (idx, slot) in state.files.iter().enumerate() {
-        if let (Some(pf), Some(st)) = (slot.as_ref(), state.pool.entry_stats(idx as u8)) {
+        let Ok(pf_idx) = u8::try_from(idx) else {
+            continue;
+        };
+        if let (Some(pf), Some(st)) = (slot.as_ref(), state.pool.entry_stats(pf_idx)) {
             out.push(PagefileInfo {
                 total_pages: st.total_pages,
                 used_pages: st.used_pages,
@@ -114,21 +117,6 @@ pub(crate) fn query_info() -> alloc::vec::Vec<PagefileInfo> {
         }
     }
     out
-}
-
-/// Verify `FsRtlIsPagingFile` and `FsRtlIsSystemPagingFile` both recognize the
-/// first active paging file's `FILE_OBJECT` (used by `fat.pagefile` selftest).
-#[allow(dead_code)]
-pub(crate) fn verify_fsrtl_recognized() -> bool {
-    let Some(file_ref) = ref_pagefile_object(0) else {
-        return false;
-    };
-    let file_ptr = file_ref.as_ptr();
-    // SAFETY: `file_ref` keeps the `FILE_OBJECT` live.
-    let a = unsafe { crate::fsrtl::FsRtlIsPagingFile(file_ptr.cast()) };
-    // SAFETY: `file_ref` keeps the `FILE_OBJECT` live.
-    let b = unsafe { crate::fsrtl::FsRtlIsSystemPagingFile(file_ptr.cast()) };
-    a != 0 && b != 0
 }
 
 /// True if `file_obj` is one of the active OS paging files (for
@@ -287,7 +275,7 @@ pub(crate) fn free_slot(pf_index: u8, page_offset: u32) {
 }
 
 /// Obtain a counted `ObRef<FILE_OBJECT>` for `pf_index`.
-fn ref_pagefile_object(pf_index: u8) -> Option<ObRef<FILE_OBJECT>> {
+pub(crate) fn ref_pagefile_object(pf_index: u8) -> Option<ObRef<FILE_OBJECT>> {
     let state = PAGEFILES.read();
     let pf = state.files.get(pf_index as usize)?.as_ref()?;
     Some(pf.file.clone())
@@ -409,8 +397,11 @@ pub(crate) fn close_idle_pagefiles() {
     {
         let mut state = PAGEFILES.lock();
         for idx in 0..MAX_PAGEFILES {
+            let Ok(pf_idx) = u8::try_from(idx) else {
+                continue;
+            };
             if state.files[idx].is_some()
-                && state.pool.remove_pagefile(idx as u8).is_ok()
+                && state.pool.remove_pagefile(pf_idx).is_ok()
                 && let Some(pf) = state.files[idx].take()
             {
                 to_close.push(pf);

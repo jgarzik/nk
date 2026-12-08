@@ -7,6 +7,7 @@ use nk_ntabi::rtl::RTL_SPLAY_LINKS;
 use nk_rtl::splay;
 
 mod adapter {
+    use core::mem::offset_of;
     use core::ptr::null_mut;
     use nk_ntabi::rtl::RTL_SPLAY_LINKS;
     use nk_rtl::splay::Links;
@@ -44,28 +45,46 @@ mod adapter {
         type Node = SplayNode;
         const NULL: SplayNode = SplayNode(null_mut());
         fn parent(&self, n: SplayNode) -> SplayNode {
-            // SAFETY: `Tree::new`'s contract: `n` is a node of the tree.
-            SplayNode(unsafe { (&raw const (*n.0).Parent).read_unaligned() })
+            let slot =
+                n.0.wrapping_byte_add(offset_of!(RTL_SPLAY_LINKS, Parent))
+                    .cast::<*mut RTL_SPLAY_LINKS>();
+            // SAFETY: `Tree::new`'s contract guarantees `n` is a live tree node.
+            SplayNode(unsafe { slot.read_unaligned() })
         }
         fn left(&self, n: SplayNode) -> SplayNode {
-            // SAFETY: as `parent`.
-            SplayNode(unsafe { (&raw const (*n.0).LeftChild).read_unaligned() })
+            let slot =
+                n.0.wrapping_byte_add(offset_of!(RTL_SPLAY_LINKS, LeftChild))
+                    .cast::<*mut RTL_SPLAY_LINKS>();
+            // SAFETY: `Tree::new`'s contract guarantees `n` is a live tree node.
+            SplayNode(unsafe { slot.read_unaligned() })
         }
         fn right(&self, n: SplayNode) -> SplayNode {
-            // SAFETY: as `parent`.
-            SplayNode(unsafe { (&raw const (*n.0).RightChild).read_unaligned() })
+            let slot =
+                n.0.wrapping_byte_add(offset_of!(RTL_SPLAY_LINKS, RightChild))
+                    .cast::<*mut RTL_SPLAY_LINKS>();
+            // SAFETY: `Tree::new`'s contract guarantees `n` is a live tree node.
+            SplayNode(unsafe { slot.read_unaligned() })
         }
         fn set_parent(&mut self, n: SplayNode, to: SplayNode) {
-            // SAFETY: as `parent`.
-            unsafe { (&raw mut (*n.0).Parent).write_unaligned(to.0) }
+            let slot =
+                n.0.wrapping_byte_add(offset_of!(RTL_SPLAY_LINKS, Parent))
+                    .cast::<*mut RTL_SPLAY_LINKS>();
+            // SAFETY: `Tree::new`'s contract guarantees `n` is a live writable tree node.
+            unsafe { slot.write_unaligned(to.0) }
         }
         fn set_left(&mut self, n: SplayNode, to: SplayNode) {
-            // SAFETY: as `parent`.
-            unsafe { (&raw mut (*n.0).LeftChild).write_unaligned(to.0) }
+            let slot =
+                n.0.wrapping_byte_add(offset_of!(RTL_SPLAY_LINKS, LeftChild))
+                    .cast::<*mut RTL_SPLAY_LINKS>();
+            // SAFETY: `Tree::new`'s contract guarantees `n` is a live writable tree node.
+            unsafe { slot.write_unaligned(to.0) }
         }
         fn set_right(&mut self, n: SplayNode, to: SplayNode) {
-            // SAFETY: as `parent`.
-            unsafe { (&raw mut (*n.0).RightChild).write_unaligned(to.0) }
+            let slot =
+                n.0.wrapping_byte_add(offset_of!(RTL_SPLAY_LINKS, RightChild))
+                    .cast::<*mut RTL_SPLAY_LINKS>();
+            // SAFETY: `Tree::new`'s contract guarantees `n` is a live writable tree node.
+            unsafe { slot.write_unaligned(to.0) }
         }
     }
 }

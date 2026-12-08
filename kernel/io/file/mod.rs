@@ -115,15 +115,20 @@ pub(crate) unsafe fn related_device(file: *mut FILE_OBJECT) -> *mut DEVICE_OBJEC
             return hint;
         }
     }
-    // SAFETY: per the contract: an open file holds its device, and the
-    // block of a mounted volume it holds a reference to.
-    unsafe {
-        let vpb = (*file).Vpb.cast::<VPB>();
-        if !vpb.is_null() && !(*vpb).DeviceObject.is_null() {
-            return device::top((*vpb).DeviceObject);
+    // SAFETY: caller guarantees `file` is an open `FILE_OBJECT`.
+    let vpb = unsafe { (*file).Vpb }.cast::<VPB>();
+    if !vpb.is_null() {
+        // SAFETY: `vpb` is held alive by the open `FILE_OBJECT`.
+        let vol = unsafe { (*vpb).DeviceObject };
+        if !vol.is_null() {
+            // SAFETY: `vol` is the live mounted volume `DEVICE_OBJECT`.
+            return unsafe { device::top(vol) };
         }
-        device::top((*file).DeviceObject)
     }
+    // SAFETY: caller guarantees `file` is an open `FILE_OBJECT` holding its `DeviceObject`.
+    let dev = unsafe { (*file).DeviceObject };
+    // SAFETY: `dev` is kept live by the open `FILE_OBJECT`.
+    unsafe { device::top(dev) }
 }
 
 /// Atomically set `bits` in `(*file).Flags`, returning the previous flags value.
@@ -236,12 +241,10 @@ pub(super) const NK_FILE_EXT_MAGIC: u64 = u64::from_le_bytes(*b"NKFEXT01");
 /// `own_front` [`NkFileExt`] prefix.
 pub(super) fn alloc_file_object() -> Option<*mut u8> {
     let body = object::create(&object::FILE_TYPE, size_of::<FILE_OBJECT>())?;
-    // SAFETY: `FILE_TYPE` registered `own_front = FILE_EXT_FRONT`; `body` is a
-    // freshly allocated, exclusively owned `FILE_OBJECT`.
-    unsafe {
-        let ext_ptr = object::own_record(body).cast::<NkFileExt>();
-        ext_ptr.write(NkFileExt::new());
-    }
+    // SAFETY: `FILE_TYPE` registered `own_front = FILE_EXT_FRONT` and `body` is a fresh `FILE_OBJECT`.
+    let ext_ptr = unsafe { object::own_record(body) }.cast::<NkFileExt>();
+    // SAFETY: `ext_ptr` points to `body`'s uninitialized `NkFileExt` prefix with exclusive access.
+    unsafe { ext_ptr.write(NkFileExt::new()) };
     Some(body)
 }
 
@@ -581,47 +584,54 @@ impl FileObjectLock {
         mode: PreviousMode,
     ) -> Result<Self, NTSTATUS> {
         use core::sync::atomic::Ordering;
-        // SAFETY: `file` is a live `FILE_OBJECT` kept alive by the caller.
-        unsafe {
-            let alertable = (*file).Flags.load(Ordering::Acquire) & FO_ALERTABLE_IO != 0;
-            loop {
-                // SeqCst: pairs with `FileObjectLock::drop`'s store(Busy)/load(Waiters) Dekker.
-                if (*file)
+        // SAFETY: caller guarantees `file` is a live `FILE_OBJECT`.
+        let alertable = unsafe { (*file).Flags.load(Ordering::Acquire) } & FO_ALERTABLE_IO != 0;
+        let lock_ptr = file
+            .wrapping_byte_add(core::mem::offset_of!(FILE_OBJECT, Lock))
+            .cast();
+        loop {
+            // SAFETY: `file` is a live `FILE_OBJECT` kept alive by the caller.
+            // SeqCst: pairs with `FileObjectLock::drop`'s store(Busy)/load(Waiters) Dekker.
+            let acquired = unsafe {
+                (*file)
                     .Busy
                     .compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst)
-                    .is_ok()
-                {
-                    return Ok(Self {
-                        file,
-                        _not_send: core::marker::PhantomData,
-                    });
-                }
-                // SeqCst: pairs with `FileObjectLock::drop`'s store(Busy)/load(Waiters) Dekker.
-                (*file).Waiters.fetch_add(1, Ordering::SeqCst);
-                // SeqCst: pairs with `FileObjectLock::drop`'s store(Busy)/load(Waiters) Dekker.
-                if (*file)
+            }
+            .is_ok();
+            if acquired {
+                return Ok(Self {
+                    file,
+                    _not_send: core::marker::PhantomData,
+                });
+            }
+            // SAFETY: `file` is a live `FILE_OBJECT` kept alive by the caller.
+            // SeqCst: pairs with `FileObjectLock::drop`'s store(Busy)/load(Waiters) Dekker.
+            unsafe { (*file).Waiters.fetch_add(1, Ordering::SeqCst) };
+            // SAFETY: `file` is a live `FILE_OBJECT` kept alive by the caller.
+            // SeqCst: pairs with `FileObjectLock::drop`'s store(Busy)/load(Waiters) Dekker.
+            let acquired_after = unsafe {
+                (*file)
                     .Busy
                     .compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst)
-                    .is_ok()
-                {
-                    // SeqCst: pairs with `FileObjectLock::drop`'s load(Waiters) Dekker.
-                    (*file).Waiters.fetch_sub(1, Ordering::SeqCst);
-                    return Ok(Self {
-                        file,
-                        _not_send: core::marker::PhantomData,
-                    });
-                }
-                let st = kcore::wait::wait_as(
-                    Some((&raw mut (*file).Lock).cast()),
-                    None,
-                    mode,
-                    alertable,
-                ) as NTSTATUS;
+            }
+            .is_ok();
+            if acquired_after {
+                // SAFETY: `file` is a live `FILE_OBJECT`; balances the `fetch_add` above.
                 // SeqCst: pairs with `FileObjectLock::drop`'s load(Waiters) Dekker.
-                (*file).Waiters.fetch_sub(1, Ordering::SeqCst);
-                if st != STATUS_SUCCESS {
-                    return Err(st);
-                }
+                unsafe { (*file).Waiters.fetch_sub(1, Ordering::SeqCst) };
+                return Ok(Self {
+                    file,
+                    _not_send: core::marker::PhantomData,
+                });
+            }
+            // SAFETY: `lock_ptr` points to `file.Lock` which stays live while `file` is held.
+            let st =
+                unsafe { kcore::wait::wait_as(Some(lock_ptr), None, mode, alertable) } as NTSTATUS;
+            // SAFETY: `file` is a live `FILE_OBJECT`; balances the `fetch_add` above.
+            // SeqCst: pairs with `FileObjectLock::drop`'s load(Waiters) Dekker.
+            unsafe { (*file).Waiters.fetch_sub(1, Ordering::SeqCst) };
+            if st != STATUS_SUCCESS {
+                return Err(st);
             }
         }
     }
@@ -631,12 +641,18 @@ impl Drop for FileObjectLock {
     fn drop(&mut self) {
         use core::sync::atomic::Ordering;
         // SAFETY: `self.file` stays live until `Drop` completes, and `self` owns `Busy`.
-        unsafe {
-            // SeqCst: pairs with `FileObjectLock::acquire`'s fetch_add(Waiters)/CAS(Busy) Dekker.
-            (*self.file).Busy.store(0, Ordering::SeqCst);
-            if (*self.file).Waiters.load(Ordering::SeqCst) > 0 {
-                kcore::wait::set_event_raw(&raw mut (*self.file).Lock, 0);
-            }
+        // SeqCst: pairs with `FileObjectLock::acquire`'s fetch_add(Waiters)/CAS(Busy) Dekker.
+        unsafe { (*self.file).Busy.store(0, Ordering::SeqCst) };
+        // SAFETY: `self.file` stays live until `Drop` completes.
+        // SeqCst: pairs with `FileObjectLock::acquire`'s fetch_add(Waiters)/CAS(Busy) Dekker.
+        let waiters = unsafe { (*self.file).Waiters.load(Ordering::SeqCst) };
+        if waiters > 0 {
+            let lock_ptr = self
+                .file
+                .wrapping_byte_add(core::mem::offset_of!(FILE_OBJECT, Lock))
+                .cast();
+            // SAFETY: `lock_ptr` points to `self.file.Lock`, an initialized synchronization event.
+            unsafe { kcore::wait::set_event_raw(lock_ptr, 0) };
         }
     }
 }
@@ -653,73 +669,105 @@ unsafe fn create_stream_file_object(
     lite: bool,
     file_handle: *mut *mut c_void,
 ) -> *mut FILE_OBJECT {
-    // SAFETY: per the contract.
+    let device = if file.is_null() {
+        device
+    } else {
+        // SAFETY: caller guarantees non-null `file` is an open `FILE_OBJECT`.
+        unsafe { (*file).DeviceObject }
+    };
+    let Some(body) = alloc_file_object() else {
+        // SAFETY: raising `STATUS_INSUFFICIENT_RESOURCES` unwinds via SEH at `PASSIVE_LEVEL`.
+        unsafe { crate::arch::seh::nk_entry_ExRaiseStatus(STATUS_INSUFFICIENT_RESOURCES) };
+        unreachable!("ExRaiseStatus returned");
+    };
+    let stream = body.cast::<FILE_OBJECT>();
+    // SAFETY: `device` is a live `DEVICE_OBJECT` referenced for `stream`'s lifetime.
+    unsafe { device::reference(device) };
+    // SAFETY: `device` is a live `DEVICE_OBJECT`.
+    let vpb = unsafe { super::mount::reference_of_device(device) };
+    const FILE_OBJECT_SIZE: i16 = {
+        const { assert!(size_of::<FILE_OBJECT>() <= i16::MAX as usize) };
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "size_of::<FILE_OBJECT>() is compile-time asserted to fit in i16"
+        )]
+        {
+            size_of::<FILE_OBJECT>() as i16
+        }
+    };
+    // SAFETY: `stream` is a freshly allocated, exclusively owned `FILE_OBJECT`.
+    unsafe { (*stream).Type = IO_TYPE_FILE };
+    // SAFETY: `stream` is a freshly allocated, exclusively owned `FILE_OBJECT`.
+    unsafe { (*stream).Size = FILE_OBJECT_SIZE };
+    // SAFETY: `stream` is a freshly allocated, exclusively owned `FILE_OBJECT`.
+    unsafe { (*stream).DeviceObject = device };
+    // SAFETY: `stream` is a freshly allocated, exclusively owned `FILE_OBJECT`.
+    unsafe { (*stream).Vpb = vpb.cast() };
+    // SAFETY: `stream` is a freshly allocated, exclusively owned `FILE_OBJECT`.
     unsafe {
-        let device = if file.is_null() {
-            device
-        } else {
-            (*file).DeviceObject
-        };
-        let Some(body) = alloc_file_object() else {
-            crate::arch::seh::nk_entry_ExRaiseStatus(STATUS_INSUFFICIENT_RESOURCES);
-            unreachable!("ExRaiseStatus returned");
-        };
-        let stream = body.cast::<FILE_OBJECT>();
-        device::reference(device);
-        let vpb = super::mount::reference_of_device(device);
-        (*stream).Type = IO_TYPE_FILE;
-        (*stream).Size = size_of::<FILE_OBJECT>() as i16;
-        (*stream).DeviceObject = device;
-        (*stream).Vpb = vpb.cast();
         (*stream).Flags.store(
             FO_STREAM_FILE | FO_HANDLE_CREATED,
             core::sync::atomic::Ordering::Relaxed,
         );
-        kcore::wait::init_event_raw(
-            &raw mut (*stream).Lock,
-            crate::kcore::EventKind::Synchronization,
-            false,
-        );
-        kcore::wait::init_event_raw(
-            &raw mut (*stream).Event,
-            crate::kcore::EventKind::Notification,
-            false,
-        );
-        (*stream).IrpList.Flink = &raw mut (*stream).IrpList;
-        (*stream).IrpList.Blink = &raw mut (*stream).IrpList;
-        if !lite {
-            let attributes = nk_object::handles::Attributes {
-                inherit: false,
-                protect_from_close: false,
-            };
-            match handle::open_with(body, 0, attributes, true) {
-                Ok(handle) => {
-                    if !file_handle.is_null() {
-                        file_handle.write_unaligned(core::ptr::with_exposed_provenance_mut(
-                            handle as usize,
-                        ));
-                    } else {
-                        close_kernel_handle(handle);
-                    }
+    }
+    let lock_ptr = stream
+        .wrapping_byte_add(core::mem::offset_of!(FILE_OBJECT, Lock))
+        .cast();
+    // SAFETY: `lock_ptr` points to `stream.Lock` inside the freshly allocated `FILE_OBJECT`.
+    unsafe {
+        kcore::wait::init_event_raw(lock_ptr, crate::kcore::EventKind::Synchronization, false);
+    }
+    let event_ptr = stream
+        .wrapping_byte_add(core::mem::offset_of!(FILE_OBJECT, Event))
+        .cast();
+    // SAFETY: `event_ptr` points to `stream.Event` inside the freshly allocated `FILE_OBJECT`.
+    unsafe {
+        kcore::wait::init_event_raw(event_ptr, crate::kcore::EventKind::Notification, false);
+    }
+    let irp_list = stream
+        .wrapping_byte_add(core::mem::offset_of!(FILE_OBJECT, IrpList))
+        .cast::<LIST_ENTRY>();
+    // SAFETY: `irp_list` points to `stream.IrpList` inside the freshly allocated `FILE_OBJECT`.
+    unsafe { (*irp_list).Flink = irp_list };
+    // SAFETY: `irp_list` points to `stream.IrpList` inside the freshly allocated `FILE_OBJECT`.
+    unsafe { (*irp_list).Blink = irp_list };
+    if !lite {
+        let attributes = nk_object::handles::Attributes {
+            inherit: false,
+            protect_from_close: false,
+        };
+        // SAFETY: `body` is a live `FILE_TYPE` object allocated above.
+        match unsafe { handle::open_with(body, 0, attributes, true) } {
+            Ok(handle) => {
+                if !file_handle.is_null() {
+                    let h =
+                        core::ptr::with_exposed_provenance_mut(crate::rt::usize_from_u64(handle));
+                    // SAFETY: caller guarantees non-null `file_handle` is writable.
+                    unsafe { file_handle.write_unaligned(h) };
+                } else {
+                    close_kernel_handle(handle);
                 }
-                Err(_) => {
-                    clear_file_flags(stream, FO_HANDLE_CREATED);
-                    if !file_handle.is_null() {
-                        file_handle.write_unaligned(core::ptr::null_mut());
-                    }
+            }
+            Err(_) => {
+                // SAFETY: `stream` is a live `FILE_OBJECT`.
+                unsafe { clear_file_flags(stream, FO_HANDLE_CREATED) };
+                if !file_handle.is_null() {
+                    // SAFETY: caller guarantees non-null `file_handle` is writable.
+                    unsafe { file_handle.write_unaligned(core::ptr::null_mut()) };
                 }
             }
         }
-        super::fs::trace(format_args!(
-            "stream file object {stream:p} (lite={lite}) on volume device {:p}",
-            if vpb.is_null() {
-                core::ptr::null_mut()
-            } else {
-                (*vpb).DeviceObject
-            }
-        ));
-        stream
     }
+    let vol_dev = if vpb.is_null() {
+        core::ptr::null_mut()
+    } else {
+        // SAFETY: `vpb` is pinned by the reference taken in `reference_of_device` above.
+        unsafe { (*vpb).DeviceObject }
+    };
+    super::fs::trace(format_args!(
+        "stream file object {stream:p} (lite={lite}) on volume device {vol_dev:p}"
+    ));
+    stream
 }
 
 /// [`IoCreateStreamFileObject`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-iocreatestreamfileobject):
@@ -789,7 +837,9 @@ pub(crate) fn read_file_bytes_as(path: &str, rq: &Requestor<'_>) -> Result<Vec<u
     if eof <= 0 || eof > 64 * 1024 * 1024 {
         return Err(STATUS_INVALID_IMAGE_FORMAT);
     }
-    let total = eof as usize;
+    let Ok(total) = usize::try_from(eof) else {
+        return Err(STATUS_INVALID_IMAGE_FORMAT);
+    };
     let mut buf = Vec::new();
     if buf.try_reserve_exact(total).is_err() {
         return Err(STATUS_INSUFFICIENT_RESOURCES);
@@ -847,13 +897,12 @@ pub(crate) unsafe extern "C" fn IoSetFileOrigin(
         return STATUS_INVALID_PARAMETER;
     }
     const FO_REMOTE_ORIGIN: u32 = 0x0100_0000;
-    // SAFETY: per caller contract.
-    unsafe {
-        if remote != 0 {
-            set_file_flags(file_object, FO_REMOTE_ORIGIN);
-        } else {
-            clear_file_flags(file_object, FO_REMOTE_ORIGIN);
-        }
+    if remote != 0 {
+        // SAFETY: caller guarantees non-null `file_object` is a live writable `FILE_OBJECT`.
+        unsafe { set_file_flags(file_object, FO_REMOTE_ORIGIN) };
+    } else {
+        // SAFETY: caller guarantees non-null `file_object` is a live writable `FILE_OBJECT`.
+        unsafe { clear_file_flags(file_object, FO_REMOTE_ORIGIN) };
     }
     STATUS_SUCCESS
 }

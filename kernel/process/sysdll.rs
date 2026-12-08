@@ -443,8 +443,14 @@ pub(crate) fn map_into_process(
 
     // Patch `ntdll!LdrSystemDllInitBlock` in the target process (triggers CoW on `.mrdata`).
     let rng = crate::executive::entropy::random_u32() | 1;
+    const { assert!(size_of::<PS_SYSTEM_DLL_INIT_BLOCK>() <= u32::MAX as usize) };
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "PS_SYSTEM_DLL_INIT_BLOCK size is compile-time asserted to fit in u32"
+    )]
+    let init_block_size = size_of::<PS_SYSTEM_DLL_INIT_BLOCK>() as u32;
     let init_block = PS_SYSTEM_DLL_INIT_BLOCK {
-        Size: size_of::<PS_SYSTEM_DLL_INIT_BLOCK>() as u32,
+        Size: init_block_size,
         _pad0: 0,
         SystemDllWowRelocation: 0,
         SystemDllNativeRelocation: ntdll_base.wrapping_sub(exports.preferred_base),
@@ -553,10 +559,14 @@ pub(crate) fn map_nls_section_into(
             // Fast-path built-in 1252 / 437 tables already mapped in every user process.
             if let Some(state) = process.user_state() {
                 if code_page == 1252 && state.sysdll.ansi_cp_va != 0 {
-                    return Ok((state.sysdll.ansi_cp_va, nk_nls::c_1252().len() as u32));
+                    let len = u32::try_from(nk_nls::c_1252().len())
+                        .expect("built-in c_1252 NLS table fits in u32");
+                    return Ok((state.sysdll.ansi_cp_va, len));
                 }
                 if code_page == 437 && state.sysdll.oem_cp_va != 0 {
-                    return Ok((state.sysdll.oem_cp_va, nk_nls::c_437().len() as u32));
+                    let len = u32::try_from(nk_nls::c_437().len())
+                        .expect("built-in c_437 NLS table fits in u32");
+                    return Ok((state.sysdll.oem_cp_va, len));
                 }
             }
             let path = format!("\\SystemRoot\\System32\\C_{code_page}.NLS");
@@ -564,7 +574,7 @@ pub(crate) fn map_nls_section_into(
             if bytes.is_empty() {
                 return Err(STATUS_OBJECT_NAME_NOT_FOUND);
             }
-            let len = bytes.len() as u32;
+            let len = u32::try_from(bytes.len()).map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
             let section = memory::view::create_pagefile_section_from_bytes(&bytes, PAGE_READONLY)?;
             // SAFETY: `section` is live.
             let (base, _, _) = unsafe {
@@ -591,7 +601,8 @@ pub(crate) fn map_nls_section_into(
                     "\\SystemRoot\\System32\\SortDefault.nls",
                 ],
             )?;
-            Ok((base, size as u32))
+            let size_u32 = u32::try_from(size).map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
+            Ok((base, size_u32))
         }
         _ => Err(STATUS_OBJECT_NAME_NOT_FOUND),
     }

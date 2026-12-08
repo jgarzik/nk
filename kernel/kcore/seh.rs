@@ -145,78 +145,150 @@ struct ManyArgs {
 unsafe extern "C" fn dispatch_many(pkt: &ManyArgs) -> usize {
     let routine = pkt.routine;
     let a = &pkt.args;
-    // SAFETY: per caller contract; every scalar/pointer parameter up to 8 bytes
-    // occupies one 64-bit register or 8-byte stack slot on Windows x64 and ARM64.
-    unsafe {
-        match pkt.len {
-            0 => core::mem::transmute::<usize, unsafe extern "C" fn() -> usize>(routine)(),
-            1 => core::mem::transmute::<usize, unsafe extern "C" fn(usize) -> usize>(routine)(a[0]),
-            2 => core::mem::transmute::<usize, unsafe extern "C" fn(usize, usize) -> usize>(
-                routine,
-            )(a[0], a[1]),
-            3 => core::mem::transmute::<usize, unsafe extern "C" fn(usize, usize, usize) -> usize>(
-                routine,
-            )(a[0], a[1], a[2]),
-            4 => core::mem::transmute::<
-                usize,
-                unsafe extern "C" fn(usize, usize, usize, usize) -> usize,
-            >(routine)(a[0], a[1], a[2], a[3]),
-            5 => core::mem::transmute::<
-                usize,
-                unsafe extern "C" fn(usize, usize, usize, usize, usize) -> usize,
-            >(routine)(a[0], a[1], a[2], a[3], a[4]),
-            6 => core::mem::transmute::<
-                usize,
-                unsafe extern "C" fn(usize, usize, usize, usize, usize, usize) -> usize,
-            >(routine)(a[0], a[1], a[2], a[3], a[4], a[5]),
-            7 => core::mem::transmute::<
-                usize,
-                unsafe extern "C" fn(usize, usize, usize, usize, usize, usize, usize) -> usize,
-            >(routine)(a[0], a[1], a[2], a[3], a[4], a[5], a[6]),
-            8 => core::mem::transmute::<
-                usize,
-                unsafe extern "C" fn(
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                ) -> usize,
-            >(routine)(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]),
-            9 => core::mem::transmute::<
-                usize,
-                unsafe extern "C" fn(
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                ) -> usize,
-            >(routine)(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8]),
-            10 => core::mem::transmute::<
-                usize,
-                unsafe extern "C" fn(
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                    usize,
-                ) -> usize,
-            >(routine)(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9]),
-            n => debug::bugcheck(format_args!("seh::dispatch_many unsupported arity {n}")),
+    // Every scalar/pointer parameter up to 8 bytes occupies one 64-bit register
+    // or 8-byte stack slot on Windows x64 and ARM64.
+    match pkt.len {
+        0 => {
+            // SAFETY: caller guarantees `routine` accepts 0 register-sized arguments.
+            let f =
+                unsafe { core::mem::transmute::<usize, unsafe extern "C" fn() -> usize>(routine) };
+            // SAFETY: invoking driver `routine` with 0 arguments.
+            unsafe { f() }
         }
+        1 => {
+            // SAFETY: caller guarantees `routine` accepts 1 register-sized argument.
+            let f = unsafe {
+                core::mem::transmute::<usize, unsafe extern "C" fn(usize) -> usize>(routine)
+            };
+            // SAFETY: invoking driver `routine` with 1 argument.
+            unsafe { f(a[0]) }
+        }
+        2 => {
+            // SAFETY: caller guarantees `routine` accepts 2 register-sized arguments.
+            let f = unsafe {
+                core::mem::transmute::<usize, unsafe extern "C" fn(usize, usize) -> usize>(routine)
+            };
+            // SAFETY: invoking driver `routine` with 2 arguments.
+            unsafe { f(a[0], a[1]) }
+        }
+        3 => {
+            // SAFETY: caller guarantees `routine` accepts 3 register-sized arguments.
+            let f = unsafe {
+                core::mem::transmute::<usize, unsafe extern "C" fn(usize, usize, usize) -> usize>(
+                    routine,
+                )
+            };
+            // SAFETY: invoking driver `routine` with 3 arguments.
+            unsafe { f(a[0], a[1], a[2]) }
+        }
+        4 => {
+            // SAFETY: caller guarantees `routine` accepts 4 register-sized arguments.
+            let f = unsafe {
+                core::mem::transmute::<
+                    usize,
+                    unsafe extern "C" fn(usize, usize, usize, usize) -> usize,
+                >(routine)
+            };
+            // SAFETY: invoking driver `routine` with 4 arguments.
+            unsafe { f(a[0], a[1], a[2], a[3]) }
+        }
+        5 => {
+            // SAFETY: caller guarantees `routine` accepts 5 register-sized arguments.
+            let f = unsafe {
+                core::mem::transmute::<
+                    usize,
+                    unsafe extern "C" fn(usize, usize, usize, usize, usize) -> usize,
+                >(routine)
+            };
+            // SAFETY: invoking driver `routine` with 5 arguments.
+            unsafe { f(a[0], a[1], a[2], a[3], a[4]) }
+        }
+        6 => {
+            // SAFETY: caller guarantees `routine` accepts 6 register-sized arguments.
+            let f = unsafe {
+                core::mem::transmute::<
+                    usize,
+                    unsafe extern "C" fn(usize, usize, usize, usize, usize, usize) -> usize,
+                >(routine)
+            };
+            // SAFETY: invoking driver `routine` with 6 arguments.
+            unsafe { f(a[0], a[1], a[2], a[3], a[4], a[5]) }
+        }
+        7 => {
+            // SAFETY: caller guarantees `routine` accepts 7 register-sized arguments.
+            let f = unsafe {
+                core::mem::transmute::<
+                    usize,
+                    unsafe extern "C" fn(usize, usize, usize, usize, usize, usize, usize) -> usize,
+                >(routine)
+            };
+            // SAFETY: invoking driver `routine` with 7 arguments.
+            unsafe { f(a[0], a[1], a[2], a[3], a[4], a[5], a[6]) }
+        }
+        8 => {
+            // SAFETY: caller guarantees `routine` accepts 8 register-sized arguments.
+            let f = unsafe {
+                core::mem::transmute::<
+                    usize,
+                    unsafe extern "C" fn(
+                        usize,
+                        usize,
+                        usize,
+                        usize,
+                        usize,
+                        usize,
+                        usize,
+                        usize,
+                    ) -> usize,
+                >(routine)
+            };
+            // SAFETY: invoking driver `routine` with 8 arguments.
+            unsafe { f(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]) }
+        }
+        9 => {
+            // SAFETY: caller guarantees `routine` accepts 9 register-sized arguments.
+            let f = unsafe {
+                core::mem::transmute::<
+                    usize,
+                    unsafe extern "C" fn(
+                        usize,
+                        usize,
+                        usize,
+                        usize,
+                        usize,
+                        usize,
+                        usize,
+                        usize,
+                        usize,
+                    ) -> usize,
+                >(routine)
+            };
+            // SAFETY: invoking driver `routine` with 9 arguments.
+            unsafe { f(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8]) }
+        }
+        10 => {
+            // SAFETY: caller guarantees `routine` accepts 10 register-sized arguments.
+            let f = unsafe {
+                core::mem::transmute::<
+                    usize,
+                    unsafe extern "C" fn(
+                        usize,
+                        usize,
+                        usize,
+                        usize,
+                        usize,
+                        usize,
+                        usize,
+                        usize,
+                        usize,
+                        usize,
+                    ) -> usize,
+                >(routine)
+            };
+            // SAFETY: invoking driver `routine` with 10 arguments.
+            unsafe { f(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9]) }
+        }
+        n => debug::bugcheck(format_args!("seh::dispatch_many unsupported arity {n}")),
     }
 }
 
@@ -563,11 +635,19 @@ pub(crate) fn drop_on_unwind<G, R, F: FnOnce(&G) -> R>(guards: G, work: F) -> R 
     /// `ctx` points to `slot` on `drop_on_unwind`'s stack frame during SEH unwind.
     unsafe fn undo<G, F, R>(ctx: *mut c_void) {
         let slot = ctx.cast::<Slot<G, F, R>>();
-        // SAFETY: `ctx` points to `slot` on `drop_on_unwind`'s stack frame and
-        // SEH is unwinding past it so normal-return drop will never run; read
-        // coverage fields without creating a `&mut Slot` overlapping `guards`.
-        let (prev_spin_covered, prev_thread_covered) =
-            unsafe { ((*slot).prev_spin_covered, (*slot).prev_thread_covered) };
+        // `ctx` points to `slot` on `drop_on_unwind`'s stack frame and SEH is
+        // unwinding past it so normal-return drop will never run; read coverage
+        // fields without creating a `&mut Slot` overlapping `guards`.
+        let prev_spin_slot = slot
+            .wrapping_byte_add(core::mem::offset_of!(Slot<G, F, R>, prev_spin_covered))
+            .cast::<Option<(usize, u32)>>();
+        let prev_thread_slot = slot
+            .wrapping_byte_add(core::mem::offset_of!(Slot<G, F, R>, prev_thread_covered))
+            .cast::<u32>();
+        // SAFETY: `slot` lives on `drop_on_unwind`'s active stack frame during unwind.
+        let prev_spin_covered = unsafe { prev_spin_slot.read() };
+        // SAFETY: `slot` lives on `drop_on_unwind`'s active stack frame during unwind.
+        let prev_thread_covered = unsafe { prev_thread_slot.read() };
         // Restore both `nk_spin_covered` (while still pinned at `>= DISPATCH_LEVEL`
         // on the entering CPU) and `Thread::unwind_covered` BEFORE dropping
         // `guards`, so a `Drop` impl invoking a driver cannot run with an
@@ -583,9 +663,12 @@ pub(crate) fn drop_on_unwind<G, R, F: FnOnce(&G) -> R>(guards: G, work: F) -> R 
             }
         }
         super::thread::swap_unwind_covered(prev_thread_covered.min(super::thread::live_guards()));
-        // SAFETY: `guards` is initialized and `guard_handler` ensures `undo`
-        // runs at most once even under collided unwinds.
-        unsafe { core::mem::ManuallyDrop::drop(&mut *(*slot).guards.get()) };
+        // SAFETY: `slot` lives on `drop_on_unwind`'s active stack frame; get the `UnsafeCell` pointer.
+        let guards_ptr = unsafe { (*slot).guards.get() };
+        // SAFETY: `guard_handler` ensures `undo` runs at most once with exclusive access to `guards`.
+        let guards_mut = unsafe { &mut *guards_ptr };
+        // SAFETY: `guards` is initialized and normal-return drop will never run after SEH unwind.
+        unsafe { core::mem::ManuallyDrop::drop(guards_mut) };
         let after_thread = super::thread::live_guards();
         if after_thread != prev_thread_covered {
             debug::bugcheck(format_args!(
@@ -789,25 +872,26 @@ pub(crate) unsafe extern "C" fn guard_handler(
     context: *mut Context,
     dispatcher: *mut DispatcherContext,
 ) -> u32 {
-    // SAFETY: `frame` is `nk_guarded_call`'s (guard outlives the call) and
-    // `record` is the dispatcher's live exception record.
-    let (guard, unwinding) = unsafe {
-        (
-            cpu::guard_of(frame).cast::<Guard>().as_ref(),
-            (*record).ExceptionFlags & EXCEPTION_UNWIND != 0,
-        )
-    };
+    // SAFETY: `frame` is `nk_guarded_call`'s active frame holding its `Guard` pointer.
+    let guard_ptr = unsafe { cpu::guard_of(frame) }.cast::<Guard>();
+    // SAFETY: `guard_ptr` is null or points to a live `Guard` on `nk_guarded_call`'s frame.
+    let guard = unsafe { guard_ptr.as_ref() };
+    // SAFETY: `record` is the dispatcher's live exception record.
+    let unwinding = unsafe { (*record).ExceptionFlags } & EXCEPTION_UNWIND != 0;
     match guard {
         Some(Guard::Undo { undo, context }) if unwinding => {
             if !dispatcher.is_null() {
-                // SAFETY: recording `ScopeIndex = 1` before invoking `undo`
-                // ensures a collided unwind taking over this frame never runs
-                // the undo callback twice.
-                if unsafe { (*dispatcher).ScopeIndex } != 0 {
+                let scope_slot = dispatcher
+                    .wrapping_byte_add(core::mem::offset_of!(DispatcherContext, ScopeIndex))
+                    .cast::<u32>();
+                // Recording `ScopeIndex = 1` before invoking `undo` ensures a
+                // collided unwind taking over this frame never runs `undo` twice.
+                // SAFETY: `dispatcher` is this frame's live `DispatcherContext`.
+                if unsafe { scope_slot.read() } != 0 {
                     return EXCEPTION_CONTINUE_SEARCH;
                 }
                 // SAFETY: `dispatcher` is this frame's live `DispatcherContext`.
-                unsafe { (&raw mut (*dispatcher).ScopeIndex).write(1) };
+                unsafe { scope_slot.write(1) };
             }
             // SAFETY: what the caller asked to have done once on unwind.
             unsafe { undo(*context) };
@@ -844,9 +928,18 @@ pub(crate) unsafe extern "C" fn nested_handler(
     if unsafe { (*record).ExceptionFlags } & EXCEPTION_UNWIND != 0 {
         return EXCEPTION_CONTINUE_SEARCH;
     }
-    // SAFETY: `frame` is a handler-call frame holding the search's dispatcher
-    // context, and `dispatcher` is the calling search's own.
-    unsafe { (*dispatcher).EstablisherFrame = (*cpu::dispatcher_of(frame)).EstablisherFrame };
+    // SAFETY: `frame` is a handler-call frame holding the search's dispatcher context.
+    let saved = unsafe { cpu::dispatcher_of(frame) };
+    let saved_frame_slot = saved
+        .wrapping_byte_add(core::mem::offset_of!(DispatcherContext, EstablisherFrame))
+        .cast::<u64>();
+    // SAFETY: `saved` is the active outer search's live `DispatcherContext`.
+    let establisher = unsafe { saved_frame_slot.read() };
+    let dst_frame_slot = dispatcher
+        .wrapping_byte_add(core::mem::offset_of!(DispatcherContext, EstablisherFrame))
+        .cast::<u64>();
+    // SAFETY: `dispatcher` is the calling search's live `DispatcherContext`.
+    unsafe { dst_frame_slot.write(establisher) };
     EXCEPTION_NESTED_EXCEPTION
 }
 
@@ -863,9 +956,11 @@ pub(crate) unsafe extern "C" fn collided_handler(
     _context: *mut Context,
     dispatcher: *mut DispatcherContext,
 ) -> u32 {
-    // SAFETY: as in `nested_handler`. Where the new walk is to resume
-    // stays its own.
-    unsafe { cpu::take_over(dispatcher, cpu::dispatcher_of(frame)) };
+    // SAFETY: `frame` is a handler-call frame holding the interrupted unwind's dispatcher context.
+    let saved = unsafe { cpu::dispatcher_of(frame) };
+    // SAFETY: `dispatcher` and `saved` are live `DispatcherContext` records; where
+    // the new walk is to resume stays its own.
+    unsafe { cpu::take_over(dispatcher, saved) };
     EXCEPTION_COLLIDED_UNWIND_DISPOSITION
 }
 
@@ -935,10 +1030,13 @@ fn frame_of(
         offset,
         error,
     };
+    let Ok(rva) = u32::try_from(offset) else {
+        return Err(WalkError::NoEntry { module, offset });
+    };
     let step = frames::step(
         view.bytes(),
         module.pdata,
-        offset as u32,
+        rva,
         &regs,
         !interrupted,
         &mut read,
@@ -1033,13 +1131,10 @@ pub(crate) unsafe fn dispatch(
     context: *mut Context,
     interrupted: bool,
 ) {
-    // SAFETY: per the contract.
-    let (mut current, mut flags) = unsafe {
-        (
-            *context,
-            (*record).ExceptionFlags & EXCEPTION_NONCONTINUABLE,
-        )
-    };
+    // SAFETY: caller guarantees `context` is valid and exclusively accessed here.
+    let mut current = unsafe { *context };
+    // SAFETY: caller guarantees `record` is valid and exclusively accessed here.
+    let mut flags = unsafe { (*record).ExceptionFlags } & EXCEPTION_NONCONTINUABLE;
     let mut caller = current;
     let mut interrupted = interrupted;
     // The frame whose handler was running when this exception was
@@ -1106,21 +1201,25 @@ pub(crate) unsafe fn dispatch(
                 &mut nonvolatile,
             );
             let allow_user = !is_internal_handler(handler.routine);
-            // SAFETY: per the contract, and the handler is the frame's
-            // own; nothing of this function's needs a destructor if the
-            // handler unwinds past it.
-            let (disposition, updated_flags) = unsafe {
-                (*record).ExceptionFlags = flags;
-                let disposition = cpu::call_handler_search(
+            let flags_slot = record
+                .wrapping_byte_add(core::mem::offset_of!(EXCEPTION_RECORD, ExceptionFlags))
+                .cast::<u32>();
+            // SAFETY: `record` is the live exception record owned by `dispatch`.
+            unsafe { flags_slot.write(flags) };
+            // SAFETY: `handler.routine` is this frame's language handler; nothing
+            // of this function's needs a destructor if the handler unwinds past it.
+            let disposition = unsafe {
+                cpu::call_handler_search(
                     record,
                     frame.establisher,
                     context,
                     &raw mut dispatcher,
                     handler.routine,
                     allow_user,
-                );
-                (disposition, (*record).ExceptionFlags)
+                )
             };
+            // SAFETY: `record` is the live exception record owned by `dispatch`.
+            let updated_flags = unsafe { flags_slot.read() };
             flags |= updated_flags & EXCEPTION_NONCONTINUABLE;
             if nested_frame == frame.establisher {
                 flags &= !EXCEPTION_NESTED_CALL;
@@ -1214,11 +1313,19 @@ pub(crate) unsafe fn unwind(
                 &mut nonvolatile,
             );
             let allow_user = !is_internal_handler(handler.routine);
-            // SAFETY: per the contract, and the handler is the frame's
-            // own.
+            let flags_slot = record
+                .wrapping_byte_add(core::mem::offset_of!(EXCEPTION_RECORD, ExceptionFlags))
+                .cast::<u32>();
+            // SAFETY: `record` is the live exception record for this unwind.
+            unsafe {
+                flags_slot.write(unwind_flags(
+                    flags | collided,
+                    frame.establisher,
+                    Some(target_frame),
+                ));
+            }
+            // SAFETY: `handler.routine` is this frame's unwind language handler.
             let disposition = unsafe {
-                (*record).ExceptionFlags =
-                    unwind_flags(flags | collided, frame.establisher, Some(target_frame));
                 cpu::call_handler_unwind(
                     record,
                     frame.establisher,
@@ -1291,7 +1398,7 @@ fn next_scope_entry(
         ));
     };
     let image_len = view.bytes().len();
-    let off = (address - view.module().base) as usize;
+    let off = crate::rt::usize_from_u64(address - view.module().base);
     Ok(scope::next(&view.bytes()[off..], pc, phase, index)?
         .map(|(idx, action)| (idx, action, image_len)))
 }
@@ -1328,15 +1435,19 @@ pub(crate) unsafe extern "C" fn __C_specific_handler(
     context: *mut Context,
     dispatcher: *mut DispatcherContext,
 ) -> u32 {
-    // SAFETY: per the contract. The dispatcher context is read once: a
-    // driver's handler may have a pointer to it.
-    let (given, flags, code) = unsafe {
-        (
-            dispatcher.read(),
-            (*record).ExceptionFlags,
-            (*record).ExceptionCode,
-        )
-    };
+    // The dispatcher context is read once: a driver's handler may have a pointer to it.
+    // SAFETY: `dispatcher` is this frame's live `DispatcherContext`.
+    let given = unsafe { dispatcher.read() };
+    let flags_slot = record
+        .wrapping_byte_add(core::mem::offset_of!(EXCEPTION_RECORD, ExceptionFlags))
+        .cast::<u32>();
+    let code_slot = record
+        .wrapping_byte_add(core::mem::offset_of!(EXCEPTION_RECORD, ExceptionCode))
+        .cast::<u32>();
+    // SAFETY: `record` is the dispatcher's live `EXCEPTION_RECORD`.
+    let flags = unsafe { flags_slot.read() };
+    // SAFETY: `record` is the dispatcher's live `EXCEPTION_RECORD`.
+    let code = unsafe { code_slot.read() };
     let base = given.ImageBase;
     let handler_data = given.HandlerData as u64;
     let Some(pc) = cpu::scope_pc(&given)
@@ -1387,14 +1498,12 @@ pub(crate) unsafe extern "C" fn __C_specific_handler(
                     ContextRecord: context.cast(),
                 };
                 let filter_addr = checked_scope_addr(base, filter, image_len, "filter");
-                // SAFETY: `filter_addr` is validated inside the pinned image's
-                // bounds and called with the dispatcher context's frame.
-                let value = unsafe {
-                    core::mem::transmute::<u64, Filter>(filter_addr)(
-                        &raw mut pointers,
-                        cpu::block_frame(&given, frame),
-                    )
-                };
+                // SAFETY: `filter_addr` is validated inside the pinned image's bounds.
+                let filter_fn: Filter = unsafe { core::mem::transmute(filter_addr) };
+                // SAFETY: `given` and `frame` describe this frame's establisher.
+                let block_frame = unsafe { cpu::block_frame(&given, frame) };
+                // SAFETY: invoking the image's validated `__except` filter for this frame.
+                let value = unsafe { filter_fn(&raw mut pointers, block_frame) };
                 match after_filter(value) {
                     FilterResult::ContinueExecution => return EXCEPTION_CONTINUE_EXECUTION,
                     FilterResult::ContinueSearch => None,
@@ -1404,15 +1513,19 @@ pub(crate) unsafe extern "C" fn __C_specific_handler(
             Action::ExecuteHandler { jump_target } => Some(jump_target),
             Action::Finally { handler } => {
                 let finally_addr = checked_scope_addr(base, handler, image_len, "finally");
-                // SAFETY: `finally_addr` is validated inside the pinned image's
-                // bounds. Its index is recorded first: an unwind that begins
-                // inside the block takes this one over and must not run the
-                // block again.
-                unsafe {
-                    (&raw mut (*dispatcher).ScopeIndex).write(index);
-                    let finally: Termination = core::mem::transmute(finally_addr);
-                    finally(1, cpu::block_frame(&given, frame));
-                }
+                let scope_slot = dispatcher
+                    .wrapping_byte_add(core::mem::offset_of!(DispatcherContext, ScopeIndex))
+                    .cast::<u32>();
+                // Record the scope index first so a collided unwind inside `__finally`
+                // takes over after this entry and does not re-run it.
+                // SAFETY: `dispatcher` is this frame's live `DispatcherContext`.
+                unsafe { scope_slot.write(index) };
+                // SAFETY: `finally_addr` is validated inside the pinned image's bounds.
+                let finally: Termination = unsafe { core::mem::transmute(finally_addr) };
+                // SAFETY: `given` and `frame` describe this frame's establisher.
+                let block_frame = unsafe { cpu::block_frame(&given, frame) };
+                // SAFETY: invoking the image's validated `__finally` handler for this frame.
+                unsafe { finally(1, block_frame) };
                 None
             }
             Action::Stop => return EXCEPTION_CONTINUE_SEARCH,
@@ -1423,7 +1536,14 @@ pub(crate) unsafe extern "C" fn __C_specific_handler(
             // call would have left its result.
             // SAFETY: this frame's function is on the stack beneath,
             // and `target_addr` lies within the image's bounds.
-            unsafe { unwind(frame, target_addr, record, code as i32 as u64) }
+            unsafe {
+                unwind(
+                    frame,
+                    target_addr,
+                    record,
+                    i64::from(code.cast_signed()).cast_unsigned(),
+                )
+            }
         }
     }
 }
@@ -1438,7 +1558,7 @@ fn new_record(code: u32, flags: u32, address: u64, parameters: &[u64]) -> EXCEPT
         ExceptionFlags: flags,
         ExceptionRecord: core::ptr::null_mut(),
         ExceptionAddress: address as *mut c_void,
-        NumberParameters: n as u32,
+        NumberParameters: u32::try_from(n).unwrap_or(u32::MAX),
         __unusedAlignment: 0,
         ExceptionInformation: information,
     }
@@ -1454,9 +1574,10 @@ unsafe fn dispatch_or_resume(record: &mut EXCEPTION_RECORD, context: *mut Contex
     // SAFETY: per the contract.
     unsafe { dispatch(record, context, false) };
     // SAFETY: `context` is valid; resume immediately if a filter redirected PC.
-    if cpu::pc(unsafe { &*context }) != caller_pc {
+    let ctx_ref = unsafe { &*context };
+    if cpu::pc(ctx_ref) != caller_pc {
         // SAFETY: filter requested continuation at the updated `context`.
-        unsafe { cpu::restore_context(&*context) };
+        unsafe { cpu::restore_context(ctx_ref) };
     }
 }
 
@@ -1517,6 +1638,10 @@ impl fmt::Display for FaultStop {
             level,
             ..
         } = *self;
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "bugcheck summary intentionally formats the low 32 bits of the faulting address"
+        )]
         let low = address as u32;
         match self.verdict {
             MemoryFault::KernelAddress => {
@@ -1604,11 +1729,13 @@ unsafe fn unhandled(
     context: *mut Context,
     why: fmt::Arguments<'_>,
 ) -> ! {
-    // SAFETY: the dispatcher's own record and context.
-    let (record, ctx_ref) = unsafe { (record.read(), &*context) };
+    // SAFETY: `record` is the dispatcher's live exception record.
+    let record = unsafe { record.read() };
+    // SAFETY: `context` is the dispatcher's live exception context.
+    let ctx_ref = unsafe { &*context };
     let (pc, sp) = (cpu::pc(ctx_ref), cpu::sp(ctx_ref));
     let code = record.ExceptionCode;
-    let extended = i64::from(code as i32) as u64;
+    let extended = i64::from(code.cast_signed()).cast_unsigned();
     // Windows widens the code with its sign for two of the three.
     let (number, name, first) = match how {
         Unhandled::SystemService => (0x3Bu32, "SYSTEM_SERVICE_EXCEPTION", u64::from(code)),
@@ -1618,7 +1745,7 @@ unsafe fn unhandled(
     let address = record.ExceptionAddress as u64;
     let regs = cpu::Registers(ctx_ref);
     let pid = crate::process::process::current_pid();
-    let sid = crate::process::process::PsGetCurrentProcessSessionId();
+    let sid = crate::process::process::current_session_id();
     debug::bugcheck(format_args!(
         "{number:#010X} {name}: {code:#010X} (parameter 1 {first:#018x}) at {address:#018x} \
          in {}: {why}\n\
@@ -1678,30 +1805,30 @@ unsafe extern "C" fn nk_rtl_raise_exception(
     _: usize,
     context: *mut Context,
 ) {
-    // SAFETY: `context` is the caller's; `record` is null or readable.
-    let (caller_pc, supplied) = unsafe {
-        (
-            cpu::pc(&*context),
-            (!record.is_null()).then(|| record.read_unaligned()),
-        )
-    };
+    // SAFETY: `context` is the caller's live captured context.
+    let caller_pc = cpu::pc(unsafe { &*context });
+    let supplied = (!record.is_null()).then(|| {
+        // SAFETY: caller guarantees non-null `record` is readable.
+        unsafe { record.read_unaligned() }
+    });
     assert_no_uncovered_guards("seh::nk_rtl_raise_exception", caller_pc);
     let mut copy = match supplied {
         Some(mut r) => {
             r.ExceptionAddress = caller_pc as *mut c_void;
             if r.NumberParameters as usize > EXCEPTION_MAXIMUM_PARAMETERS {
-                r.NumberParameters = EXCEPTION_MAXIMUM_PARAMETERS as u32;
+                r.NumberParameters =
+                    u32::try_from(EXCEPTION_MAXIMUM_PARAMETERS).unwrap_or(u32::MAX);
             }
             r
         }
         None => new_record(0xC000_0001, EXCEPTION_NONCONTINUABLE, caller_pc, &[]),
     };
-    // SAFETY: dispatch `copy` on `context`; if a continuable exception was
-    // resumed by a filter, restore `context` (which the filter may have updated).
-    unsafe {
-        dispatch(&raw mut copy, context, false);
-        cpu::restore_context(&*context);
-    }
+    // SAFETY: dispatch `copy` on the caller's `context`.
+    unsafe { dispatch(&raw mut copy, context, false) };
+    // SAFETY: `context` is the caller's live context, possibly updated by a filter.
+    let ctx_ref = unsafe { &*context };
+    // SAFETY: a continuable exception was resumed by a filter; restore `context`.
+    unsafe { cpu::restore_context(ctx_ref) };
 }
 
 /// What `ExRaiseDatatypeMisalignment` is entered as.
@@ -1727,7 +1854,8 @@ unsafe extern "C" fn nk_raise_datatype_misalignment(
 }
 
 /// `MmUserProbeAddress`: the first address beyond user space.
-const USER_PROBE_ADDRESS: usize = crate::memory::user::USER_PROBE_ADDRESS as usize;
+const USER_PROBE_ADDRESS: usize =
+    crate::rt::usize_from_u64(crate::memory::user::USER_PROBE_ADDRESS);
 
 /// The checks `ProbeForRead` and `ProbeForWrite` share. A range of no
 /// bytes passes whatever it is. Alignment is looked at first, returning

@@ -25,13 +25,15 @@ static NO_MAP: AtomicBool = AtomicBool::new(false);
 /// `s` is a readable NUL-terminated string.
 unsafe fn wide(s: *const u16) -> Result<alloc::vec::Vec<u16>, NTSTATUS> {
     let mut out = alloc::vec::Vec::new();
-    // SAFETY: per the contract, every unit up to the NUL is readable.
-    unsafe {
-        let mut at = s;
-        while at.read_unaligned() != 0 {
-            crate::rt::try_push(&mut out, at.read_unaligned())?;
-            at = at.add(1);
+    let mut at = s;
+    loop {
+        // SAFETY: caller guarantees `s` is a readable NUL-terminated UTF-16 string.
+        let ch = unsafe { at.read_unaligned() };
+        if ch == 0 {
+            break;
         }
+        crate::rt::try_push(&mut out, ch)?;
+        at = at.wrapping_add(1);
     }
     Ok(out)
 }
@@ -51,17 +53,16 @@ unsafe fn give(units: &[u16], target: *mut u16, length: u32, needed: *mut u32) -
     else {
         return STATUS_BUFFER_OVERFLOW;
     };
-    // SAFETY: per the contract.
-    unsafe {
-        if !needed.is_null() {
-            needed.write_unaligned(bytes);
-        }
-        if bytes > length {
-            return STATUS_BUFFER_OVERFLOW;
-        }
-        for (i, &unit) in units.iter().chain(&[0]).enumerate() {
-            target.add(i).write_unaligned(unit);
-        }
+    if !needed.is_null() {
+        // SAFETY: caller guarantees non-null `needed` is writable.
+        unsafe { needed.write_unaligned(bytes) };
+    }
+    if bytes > length {
+        return STATUS_BUFFER_OVERFLOW;
+    }
+    for (i, &unit) in units.iter().chain(&[0]).enumerate() {
+        // SAFETY: caller guarantees `target` is writable for `length >= bytes` bytes.
+        unsafe { target.wrapping_add(i).write_unaligned(unit) };
     }
     STATUS_SUCCESS
 }
@@ -176,6 +177,11 @@ pub(crate) unsafe extern "system" fn RtlGetPersistedStateLocation(
 /// `REG_SZ`.
 const REG_SZ: u32 = 1;
 
+fn flush_nv_fence() {
+    // SeqCst: full-barrier ABI required by `RtlFlushNonVolatileMemory` / `RtlWriteNonVolatileMemory`.
+    core::sync::atomic::fence(Ordering::SeqCst);
+}
+
 /// [`RtlFlushNonVolatileMemory`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-rtlflushnonvolatilememory):
 /// flush stores to a non-volatile memory region (`bttflt.sys`, `pmem.sys`).
 /// NK has no NVDIMM hardware; `_nv_token`, `_size`, and `_flags` are unused
@@ -190,8 +196,7 @@ pub(crate) extern "C" fn RtlFlushNonVolatileMemory(
     if nv_buffer.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    // SeqCst: full-barrier ABI required by `RtlFlushNonVolatileMemory`.
-    core::sync::atomic::fence(Ordering::SeqCst);
+    flush_nv_fence();
     STATUS_SUCCESS
 }
 
@@ -203,7 +208,7 @@ pub(crate) extern "C" fn RtlFlushNonVolatileMemory(
 /// `nv_destination` is writable and `source` is readable for `size` bytes.
 #[allow(non_snake_case)]
 pub(crate) unsafe extern "C" fn RtlWriteNonVolatileMemory(
-    nv_token: *mut core::ffi::c_void,
+    _nv_token: *mut core::ffi::c_void,
     nv_destination: *mut core::ffi::c_void,
     source: *const core::ffi::c_void,
     size: usize,
@@ -220,8 +225,7 @@ pub(crate) unsafe extern "C" fn RtlWriteNonVolatileMemory(
         }
     }
     if flags & RTL_NV_WRITE_NO_FLUSH == 0 {
-        RtlFlushNonVolatileMemory(nv_token, nv_destination, size, 0)
-    } else {
-        STATUS_SUCCESS
+        flush_nv_fence();
     }
+    STATUS_SUCCESS
 }

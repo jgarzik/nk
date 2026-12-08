@@ -1,10 +1,10 @@
-# Kernel Transaction Manager (`tm`)
+# Kernel Transaction Manager (`transaction`)
 
 Part of NK's design ([DESIGN.md](../DESIGN.md)): the principles there apply.
 
 ## Purpose & Boundary
 
-`tm` implements Windows' Kernel Transaction Manager (KTM) object hierarchy (`TmTm`, `TmRm`, `TmTx`, `TmEn`), two-phase commit (2PC) coordinator, resource-manager notification delivery (callback and polling), per-file transaction parameter blocks, and global freeze/thaw gating used alongside unmodified `clfs.sys`, `fltmgr.sys`, and `ntfs.sys`.
+`transaction` implements Windows' Kernel Transaction Manager (KTM) object hierarchy (`TmTm`, `TmRm`, `TmTx`, `TmEn`), two-phase commit (2PC) coordinator, resource-manager notification delivery (callback and polling), per-file transaction parameter blocks, and global freeze/thaw gating used alongside unmodified `clfs.sys`, `fltmgr.sys`, and `ntfs.sys`.
 
 - **Pure logic (`lib/transaction/`):** `TransactionMachine` 2PC state transitions, enlistment enrollment/removal, vote-abort, and phase-completion actions (`state.rs`), plus WAL record encoding, streaming CRC, and replay (`log.rs`) — host unit-tested across every phase.
 - **Kernel glue (`kernel/transaction/`):** `mod.rs` (objects, `Tm*` kernel exports, registry, freeze gate, action dispatch) and `syscalls.rs` (`Nt*TransactionManager`, `Nt*ResourceManager`, `Nt*Transaction`, `Nt*Enlistment`, `Nt*Complete`, `NtFreeze/ThawTransactions`).

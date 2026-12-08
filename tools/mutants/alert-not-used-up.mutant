@@ -3,5 +3,5 @@
 scenario: x86_64
 fails: wait.alert
 file: kernel/kcore/wait.rs
-replace:         if alerted(me, mode).swap(0, Ordering::Relaxed) != 0
-with:         if alerted(me, mode).load(Ordering::Relaxed) != 0
+replace:     if alerted(me, mode).swap(0, Ordering::Relaxed) != 0
+with:     if alerted(me, mode).load(Ordering::Relaxed) != 0

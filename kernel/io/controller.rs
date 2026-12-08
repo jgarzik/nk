@@ -50,24 +50,55 @@ pub(crate) extern "C" fn IoCreateController(size: u32) -> *mut CONTROLLER_OBJECT
         return core::ptr::null_mut();
     }
     let ctrl = raw.cast::<CONTROLLER_OBJECT>();
-    // SAFETY: `raw` is a fresh zeroed pool allocation of `total` bytes.
-    unsafe {
-        (*ctrl).Type = IO_TYPE_CONTROLLER;
-        (*ctrl).Size = size_of::<CONTROLLER_OBJECT>() as i16;
-        (*ctrl).ControllerExtension = if ext > 0 {
-            raw.add(size_of::<CONTROLLER_OBJECT>()).cast()
-        } else {
-            core::ptr::null_mut()
-        };
-        let q = &raw mut (*ctrl).DeviceWaitQueue;
-        (*q).Type = DEVICE_QUEUE_OBJECT;
-        (*q).Size = size_of::<KDEVICE_QUEUE>() as i16;
-        let head = &raw mut (*q).DeviceListHead;
-        (*head).Flink = head;
-        (*head).Blink = head;
-        (*q).Lock.store(0, core::sync::atomic::Ordering::Relaxed);
-        (*q).Busy = 0;
-    }
+    let ext_ptr = if ext > 0 {
+        raw.wrapping_add(size_of::<CONTROLLER_OBJECT>()).cast()
+    } else {
+        core::ptr::null_mut()
+    };
+    let q = ctrl
+        .wrapping_byte_add(offset_of!(CONTROLLER_OBJECT, DeviceWaitQueue))
+        .cast::<KDEVICE_QUEUE>();
+    let head = q
+        .wrapping_byte_add(offset_of!(KDEVICE_QUEUE, DeviceListHead))
+        .cast::<nk_ntabi::io::LIST_ENTRY>();
+    const CONTROLLER_OBJECT_SIZE: i16 = {
+        const { assert!(size_of::<CONTROLLER_OBJECT>() <= i16::MAX as usize) };
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "size_of::<CONTROLLER_OBJECT>() is compile-time asserted to fit in i16"
+        )]
+        {
+            size_of::<CONTROLLER_OBJECT>() as i16
+        }
+    };
+    const KDEVICE_QUEUE_SIZE: i16 = {
+        const { assert!(size_of::<KDEVICE_QUEUE>() <= i16::MAX as usize) };
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "size_of::<KDEVICE_QUEUE>() is compile-time asserted to fit in i16"
+        )]
+        {
+            size_of::<KDEVICE_QUEUE>() as i16
+        }
+    };
+    // SAFETY: `ctrl` is a fresh zeroed pool allocation of `total` bytes.
+    unsafe { (*ctrl).Type = IO_TYPE_CONTROLLER };
+    // SAFETY: `ctrl` is a fresh zeroed pool allocation of `total` bytes.
+    unsafe { (*ctrl).Size = CONTROLLER_OBJECT_SIZE };
+    // SAFETY: `ctrl` is a fresh zeroed pool allocation of `total` bytes.
+    unsafe { (*ctrl).ControllerExtension = ext_ptr };
+    // SAFETY: `q` points to `DeviceWaitQueue` inside the freshly allocated `CONTROLLER_OBJECT`.
+    unsafe { (*q).Type = DEVICE_QUEUE_OBJECT };
+    // SAFETY: `q` points to `DeviceWaitQueue` inside the freshly allocated `CONTROLLER_OBJECT`.
+    unsafe { (*q).Size = KDEVICE_QUEUE_SIZE };
+    // SAFETY: `head` points to `DeviceListHead` inside the freshly allocated `CONTROLLER_OBJECT`.
+    unsafe { (*head).Flink = head };
+    // SAFETY: `head` points to `DeviceListHead` inside the freshly allocated `CONTROLLER_OBJECT`.
+    unsafe { (*head).Blink = head };
+    // SAFETY: `q` points to `DeviceWaitQueue` inside the freshly allocated `CONTROLLER_OBJECT`.
+    unsafe { (*q).Lock.store(0, core::sync::atomic::Ordering::Relaxed) };
+    // SAFETY: `q` points to `DeviceWaitQueue` inside the freshly allocated `CONTROLLER_OBJECT`.
+    unsafe { (*q).Busy = 0 };
     ctrl
 }
 
@@ -99,12 +130,19 @@ unsafe fn run_control(device: *mut DEVICE_OBJECT, routine: usize, context: *mut 
     seh::drop_on_unwind(raised, |_| {
         // SAFETY: `DRIVER_CONTROL` executes at `DISPATCH_LEVEL` with no kernel
         // spinlock held; `drop_on_unwind` lowers IRQL if the callback raises SEH.
-        unsafe {
+        let raw = unsafe {
             seh::call(
                 routine,
                 [device.addr(), current_irp.addr(), 0, context.addr()],
                 &Guard::Nothing,
-            ) as u32
+            )
+        };
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "Windows ABI returns 32-bit IO_ALLOCATION_ACTION in the low 32 bits of the return register"
+        )]
+        {
+            raw as u32
         }
     })
 }
@@ -134,31 +172,48 @@ pub(crate) unsafe extern "C" fn IoAllocateController(
     // Store callback and context in `device_object->Queue` (`WAIT_CONTEXT_BLOCK`)
     // before queueing, matching Windows `ntoskrnl!IoAllocateController` (zero
     // heap allocation at `DISPATCH_LEVEL`).
-    // SAFETY: `device_object` is live per contract; `routine_addr` and `context` are valid.
-    let dev = unsafe {
-        let dev = DevPtr::from_raw(device_object);
-        dev.set_queue_callback(routine_addr, context);
-        dev
-    };
-    // SAFETY: `controller` is live per contract; queue spinlock guards `Busy` and `DeviceListHead`.
-    let acquired = unsafe {
-        let q = &raw mut (*controller).DeviceWaitQueue;
-        let _lock = kspin::KSpinLockGuard::acquire(&raw mut (*q).Lock);
-        let busy = (&raw mut (*q).Busy).cast::<u8>();
-        if busy.read() == 0 {
-            busy.write(1);
+    // SAFETY: caller guarantees `device_object` is a live `DEVICE_OBJECT`.
+    let dev = unsafe { DevPtr::from_raw(device_object) };
+    // SAFETY: `routine_addr` and `context` are valid driver callback arguments per contract.
+    unsafe { dev.set_queue_callback(routine_addr, context) };
+    let acquired = {
+        let q = controller
+            .wrapping_byte_add(offset_of!(CONTROLLER_OBJECT, DeviceWaitQueue))
+            .cast::<KDEVICE_QUEUE>();
+        let lock_ptr = q.wrapping_byte_add(offset_of!(KDEVICE_QUEUE, Lock)).cast();
+        // SAFETY: `controller` is live per contract; acquire the queue spinlock.
+        let _lock = unsafe { kspin::KSpinLockGuard::acquire(lock_ptr) };
+        let busy = q
+            .wrapping_byte_add(offset_of!(KDEVICE_QUEUE, Busy))
+            .cast::<u8>();
+        // SAFETY: queue spinlock guards `Busy`.
+        let is_busy = unsafe { busy.read() };
+        if is_busy == 0 {
+            // SAFETY: queue spinlock guards `Busy`.
+            unsafe { busy.write(1) };
             true
         } else {
             let entry = dev.queue_wait_entry_ptr();
-            (*entry).SortKey = 0;
-            (*entry).Inserted = 1;
-            let head = &raw mut (*q).DeviceListHead;
-            let link = &raw mut (*entry).DeviceListEntry;
-            let prev = (*head).Blink;
-            (*link).Flink = head;
-            (*link).Blink = prev;
-            (*prev).Flink = link;
-            (*head).Blink = link;
+            // SAFETY: `entry` is the live device's embedded wait queue entry under the queue lock.
+            unsafe { (*entry).SortKey = 0 };
+            // SAFETY: `entry` is the live device's embedded wait queue entry under the queue lock.
+            unsafe { (*entry).Inserted = 1 };
+            let head = q
+                .wrapping_byte_add(offset_of!(KDEVICE_QUEUE, DeviceListHead))
+                .cast::<nk_ntabi::io::LIST_ENTRY>();
+            let link = entry
+                .wrapping_byte_add(offset_of!(KDEVICE_QUEUE_ENTRY, DeviceListEntry))
+                .cast::<nk_ntabi::io::LIST_ENTRY>();
+            // SAFETY: `head` is an initialized circular `LIST_ENTRY` guarded by `_lock`.
+            let prev = unsafe { (*head).Blink };
+            // SAFETY: `link` is a writable `LIST_ENTRY` guarded by `_lock`.
+            unsafe { (*link).Flink = head };
+            // SAFETY: `link` is a writable `LIST_ENTRY` guarded by `_lock`.
+            unsafe { (*link).Blink = prev };
+            // SAFETY: `prev` is a live `LIST_ENTRY` on the queue guarded by `_lock`.
+            unsafe { (*prev).Flink = link };
+            // SAFETY: `head` is a live `LIST_ENTRY` guarded by `_lock`.
+            unsafe { (*head).Blink = link };
             false
         }
     };
@@ -168,44 +223,56 @@ pub(crate) unsafe extern "C" fn IoAllocateController(
         let action = unsafe { run_control(device_object, routine_addr, context) };
         if action == DEALLOCATE_OBJECT {
             // SAFETY: balances the exclusive acquisition above.
-            unsafe { IoFreeController(controller) };
+            unsafe { free_controller(controller) };
         }
     }
 }
 
-/// [`IoFreeController`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-iofreecontroller):
-/// release `controller`, immediately dispatching the next queued waiter if any.
+/// Release `controller`, immediately dispatching the next queued waiter if any.
 ///
 /// # Safety
-/// `controller` came from `IoCreateController` and is currently owned by the
-/// caller.
-pub(crate) unsafe extern "C" fn IoFreeController(controller: *mut CONTROLLER_OBJECT) {
+/// `controller` came from `IoCreateController` and is currently owned by the caller.
+unsafe fn free_controller(controller: *mut CONTROLLER_OBJECT) {
     if controller.is_null() {
         return;
     }
     loop {
-        // SAFETY: `controller` is live; queue lock guards `DeviceListHead`/`Busy`.
-        let next = unsafe {
-            let q = &raw mut (*controller).DeviceWaitQueue;
-            let _lock = kspin::KSpinLockGuard::acquire(&raw mut (*q).Lock);
-            let head = &raw mut (*q).DeviceListHead;
-            let first = (*head).Flink;
+        let next = {
+            let q = controller
+                .wrapping_byte_add(offset_of!(CONTROLLER_OBJECT, DeviceWaitQueue))
+                .cast::<KDEVICE_QUEUE>();
+            let lock_ptr = q.wrapping_byte_add(offset_of!(KDEVICE_QUEUE, Lock)).cast();
+            // SAFETY: `controller` is live; acquire the queue spinlock.
+            let _lock = unsafe { kspin::KSpinLockGuard::acquire(lock_ptr) };
+            let head = q
+                .wrapping_byte_add(offset_of!(KDEVICE_QUEUE, DeviceListHead))
+                .cast::<nk_ntabi::io::LIST_ENTRY>();
+            // SAFETY: `head` is an initialized circular `LIST_ENTRY` guarded by `_lock`.
+            let first = unsafe { (*head).Flink };
             if first == head {
-                (&raw mut (*q).Busy).cast::<u8>().write(0);
+                let busy = q
+                    .wrapping_byte_add(offset_of!(KDEVICE_QUEUE, Busy))
+                    .cast::<u8>();
+                // SAFETY: queue spinlock guards `Busy`.
+                unsafe { busy.write(0) };
                 None
             } else {
-                let after = (*first).Flink;
-                (*head).Flink = after;
-                (*after).Blink = head;
+                // SAFETY: `first` is a live `LIST_ENTRY` on `DeviceListHead` guarded by `_lock`.
+                let after = unsafe { (*first).Flink };
+                // SAFETY: `head` is a live `LIST_ENTRY` guarded by `_lock`.
+                unsafe { (*head).Flink = after };
+                // SAFETY: `after` is a live `LIST_ENTRY` on `DeviceListHead` guarded by `_lock`.
+                unsafe { (*after).Blink = head };
                 let entry = first.cast::<KDEVICE_QUEUE_ENTRY>();
-                (*entry).Inserted = 0;
+                // SAFETY: `entry` is the dequeued `KDEVICE_QUEUE_ENTRY` guarded by `_lock`.
+                unsafe { (*entry).Inserted = 0 };
                 // Recover `DEVICE_OBJECT` via `CONTAINING_RECORD(entry, DEVICE_OBJECT, Queue)`.
-                let dev = DevPtr::from_raw(
-                    first
-                        .cast::<u8>()
-                        .sub(offset_of!(DEVICE_OBJECT, Queue))
-                        .cast::<DEVICE_OBJECT>(),
-                );
+                let dev_ptr = first
+                    .cast::<u8>()
+                    .wrapping_sub(offset_of!(DEVICE_OBJECT, Queue))
+                    .cast::<DEVICE_OBJECT>();
+                // SAFETY: `dev_ptr` points to the live waiting `DEVICE_OBJECT` containing `entry`.
+                let dev = unsafe { DevPtr::from_raw(dev_ptr) };
                 let (routine, context) = dev.queue_callback();
                 Some((dev.as_ptr(), routine, context))
             }
@@ -219,4 +286,15 @@ pub(crate) unsafe extern "C" fn IoFreeController(controller: *mut CONTROLLER_OBJ
             return;
         }
     }
+}
+
+/// [`IoFreeController`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-iofreecontroller):
+/// release `controller`, immediately dispatching the next queued waiter if any.
+///
+/// # Safety
+/// `controller` came from `IoCreateController` and is currently owned by the
+/// caller.
+pub(crate) unsafe extern "C" fn IoFreeController(controller: *mut CONTROLLER_OBJECT) {
+    // SAFETY: per the contract.
+    unsafe { free_controller(controller) };
 }

@@ -39,9 +39,9 @@ const JOB_OBJECT_GROUP_INFORMATION: u32 = 11;
 const JOB_OBJECT_CPU_RATE_CONTROL_INFORMATION: u32 = 15;
 
 // Job IOCP notification message IDs (`winnt.h`).
-const JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO: usize = 4;
-const JOB_OBJECT_MSG_NEW_PROCESS: usize = 6;
-const JOB_OBJECT_MSG_EXIT_PROCESS: usize = 7;
+const JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO: NTSTATUS = 4;
+const JOB_OBJECT_MSG_NEW_PROCESS: NTSTATUS = 6;
+const JOB_OBJECT_MSG_EXIT_PROCESS: NTSTATUS = 7;
 
 /// `JOBOBJECT_BASIC_ACCOUNTING_INFORMATION` (48 bytes on 64-bit).
 #[repr(C)]
@@ -351,13 +351,14 @@ pub(crate) unsafe extern "C" fn closing(
 /// # Safety
 /// `body` is a live `Job` with zero remaining references.
 pub(crate) unsafe extern "C" fn deleted(body: *mut c_void) {
-    // SAFETY: exclusive access during object deletion.
-    unsafe {
-        crate::process::silo::clear_properties(body.addr());
-        let job = body.cast::<Job>();
-        let _ = crate::executive::resource::ExDeleteResourceLite((*job).job_lock.as_ptr());
-        core::ptr::drop_in_place(job);
-    }
+    crate::process::silo::clear_properties(body.addr());
+    let job = body.cast::<Job>();
+    // SAFETY: `job` is live with exclusive access during object deletion.
+    let lock_ptr = unsafe { (*job).job_lock.as_ptr() };
+    // SAFETY: `lock_ptr` points to the initialized `ERESOURCE` owned by this deleting `Job`.
+    let _ = unsafe { crate::executive::resource::delete(lock_ptr) };
+    // SAFETY: `job` has zero remaining references and is ready for in-place drop.
+    unsafe { core::ptr::drop_in_place(job) };
 }
 
 /// `PsGetJobLock`: return the `ERESOURCE*` lock of `job`.
@@ -417,9 +418,9 @@ pub(crate) unsafe extern "C" fn PsGetProcessCommonJob(
     }
 }
 
-fn post_job_msg(iocp: Option<(ObRef<completion::IoCompletion>, usize)>, msg: usize, pid: usize) {
+fn post_job_msg(iocp: Option<(ObRef<completion::IoCompletion>, usize)>, msg: NTSTATUS, pid: usize) {
     if let Some((port, key)) = iocp {
-        let _ = port.post(key, pid, msg as NTSTATUS, 0);
+        let _ = port.post(key, pid, msg, 0);
     }
 }
 
@@ -434,7 +435,7 @@ pub(crate) fn assign_process(job: &ObRef<Job>, proc: &ObRef<super::process::Proc
     if proc.is_terminating() {
         return STATUS_PROCESS_IS_TERMINATING;
     }
-    let pid = proc.pid() as usize;
+    let pid = crate::rt::usize_from_u64(proc.pid());
 
     let mut dropped_job: Option<ObRef<Job>> = None;
     let outcome = {
@@ -488,7 +489,7 @@ pub(crate) fn on_process_exit(proc: &super::process::Process) {
     let Some(job) = proc.take_job() else {
         return;
     };
-    let pid = proc.pid() as usize;
+    let pid = crate::rt::usize_from_u64(proc.pid());
     let proc_addr = proc.addr();
     let (iocp, became_empty) = {
         let mut inner = job.inner.lock();
@@ -663,6 +664,11 @@ pub(crate) fn query_information_job_object(
         mut info: UserOutBuf<'_>,
         return_length: UserOut<'_, u32>,
     ) -> NtResult {
+        const { assert!(size_of::<T>() <= u32::MAX as usize) };
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "size_of::<T>() is compile-time asserted to fit in u32"
+        )]
         let needed = size_of::<T>() as u32;
         return_length.write_opt(needed).ok();
         if length < needed {
@@ -678,7 +684,7 @@ pub(crate) fn query_information_job_object(
                 let inner = job_ref.inner.read();
                 JobBasicAccounting {
                     total_processes: inner.total_processes,
-                    active_processes: inner.members.len() as u32,
+                    active_processes: u32::try_from(inner.members.len()).unwrap_or(u32::MAX),
                     total_terminated_processes: inner.terminated_processes,
                     ..JobBasicAccounting::default()
                 }
@@ -691,7 +697,7 @@ pub(crate) fn query_information_job_object(
                 JobBasicAndIoAccounting {
                     basic: JobBasicAccounting {
                         total_processes: inner.total_processes,
-                        active_processes: inner.members.len() as u32,
+                        active_processes: u32::try_from(inner.members.len()).unwrap_or(u32::MAX),
                         total_terminated_processes: inner.terminated_processes,
                         ..JobBasicAccounting::default()
                     },
@@ -716,7 +722,9 @@ pub(crate) fn query_information_job_object(
             let (count, needed, out_res) = {
                 let inner = job_ref.inner.read();
                 let count = inner.member_pids.len();
-                let needed = (8 + count * size_of::<usize>()) as u32;
+                let needed =
+                    u32::try_from(8usize.saturating_add(count.saturating_mul(size_of::<usize>())))
+                        .unwrap_or(u32::MAX);
                 let out_res = if length < 8 {
                     Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH))
                 } else {
@@ -724,8 +732,10 @@ pub(crate) fn query_information_job_object(
                     let fit = count.min(max_fit);
                     match crate::rt::try_vec_with_capacity::<u8>(8 + fit * size_of::<usize>()) {
                         Ok(mut out) => {
-                            out.extend_from_slice(&(count as u32).to_le_bytes());
-                            out.extend_from_slice(&(fit as u32).to_le_bytes());
+                            let count_u32 = u32::try_from(count).unwrap_or(u32::MAX);
+                            let fit_u32 = u32::try_from(fit).unwrap_or(u32::MAX);
+                            out.extend_from_slice(&count_u32.to_le_bytes());
+                            out.extend_from_slice(&fit_u32.to_le_bytes());
                             for &pid in inner.member_pids.iter().take(fit) {
                                 out.extend_from_slice(&pid.to_le_bytes());
                             }

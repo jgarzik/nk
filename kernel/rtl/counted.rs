@@ -7,6 +7,7 @@
 #![allow(non_snake_case)]
 
 use super::string::{Wide, buffer};
+use core::mem::offset_of;
 use nk_ntabi::io::UNICODE_STRING;
 use nk_ntabi::rtl::{ANSI_STRING, GUID, STRING, TIME_FIELDS};
 use nk_ntabi::status::*;
@@ -27,14 +28,13 @@ impl<'a> Narrow<'a> {
     /// `string` points to a counted string whose buffer holds `Length`
     /// bytes, and stays valid for `'a`.
     pub(crate) unsafe fn of(string: *const STRING) -> Self {
-        // SAFETY: per the contract. Drivers may pack strings, so read
-        // unaligned.
-        unsafe {
-            Self {
-                buffer: (&raw const (*string).Buffer).read_unaligned(),
-                length: usize::from((&raw const (*string).Length).read_unaligned()),
-                _lifetime: core::marker::PhantomData,
-            }
+        // SAFETY: caller guarantees `string` points to a valid `STRING`.
+        // Drivers may pack strings, so read unaligned.
+        let hdr = unsafe { string.read_unaligned() };
+        Self {
+            buffer: hdr.Buffer,
+            length: usize::from(hdr.Length),
+            _lifetime: core::marker::PhantomData,
         }
     }
 
@@ -42,8 +42,8 @@ impl<'a> Narrow<'a> {
     pub(crate) fn bytes(&self) -> impl ExactSizeIterator<Item = u8> + '_ {
         (0..self.length).map(|at| {
             assert!(at < self.length);
-            // SAFETY: `of`'s contract: the buffer holds `length` bytes for `'a`.
-            unsafe { self.buffer.add(at).read() }
+            // SAFETY: `of`'s contract guarantees `buffer` holds `length` bytes for `'a`.
+            unsafe { self.buffer.wrapping_add(at).read() }
         })
     }
 }
@@ -72,19 +72,6 @@ pub(crate) unsafe extern "C" fn RtlInitString(destination: *mut STRING, source: 
     }
 }
 
-/// [`RtlInitAnsiString`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-rtlinitansistring):
-/// [`RtlInitString`] under its other name.
-///
-/// # Safety
-/// As for [`RtlInitString`].
-pub(crate) unsafe extern "C" fn RtlInitAnsiString(
-    destination: *mut ANSI_STRING,
-    source: *const u8,
-) {
-    // SAFETY: per the contract.
-    unsafe { RtlInitString(destination, source) }
-}
-
 /// `RtlxAnsiStringToUnicodeSize`, which the WDK's
 /// [`RtlAnsiStringToUnicodeSize`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-rtlansistringtounicodesize)
 /// calls: the bytes the string takes in UTF-16, terminator included.
@@ -92,8 +79,11 @@ pub(crate) unsafe extern "C" fn RtlInitAnsiString(
 /// # Safety
 /// `string` points to a counted string.
 pub(crate) unsafe extern "C" fn RtlxAnsiStringToUnicodeSize(string: *const ANSI_STRING) -> u32 {
-    // SAFETY: per the contract.
-    codepage::ansi_to_unicode_size(unsafe { (&raw const (*string).Length).read_unaligned() })
+    let len_slot = string
+        .wrapping_byte_add(offset_of!(ANSI_STRING, Length))
+        .cast::<u16>();
+    // SAFETY: caller guarantees `string` points to a valid `ANSI_STRING`.
+    codepage::ansi_to_unicode_size(unsafe { len_slot.read_unaligned() })
 }
 
 /// `RtlxUnicodeStringToAnsiSize`, which the WDK's
@@ -104,8 +94,11 @@ pub(crate) unsafe extern "C" fn RtlxAnsiStringToUnicodeSize(string: *const ANSI_
 /// # Safety
 /// `string` points to a counted `UNICODE_STRING`.
 pub(crate) unsafe extern "C" fn RtlxUnicodeStringToAnsiSize(string: *const UNICODE_STRING) -> u32 {
-    // SAFETY: per the contract.
-    u32::from(unsafe { (&raw const (*string).Length).read_unaligned() } / 2) + 1
+    let len_slot = string
+        .wrapping_byte_add(offset_of!(UNICODE_STRING, Length))
+        .cast::<u16>();
+    // SAFETY: caller guarantees `string` points to a valid `UNICODE_STRING`.
+    u32::from(unsafe { len_slot.read_unaligned() } / 2) + 1
 }
 
 /// `RtlAnsiCharToUnicodeChar` (`ntifs.h`): the UTF-16 unit of the
@@ -115,12 +108,12 @@ pub(crate) unsafe extern "C" fn RtlxUnicodeStringToAnsiSize(string: *const UNICO
 /// # Safety
 /// `source` points to a pointer to a readable byte.
 pub(crate) unsafe extern "C" fn RtlAnsiCharToUnicodeChar(source: *mut *mut u8) -> u16 {
-    // SAFETY: per the contract.
-    unsafe {
-        let at = source.read_unaligned();
-        source.write_unaligned(at.add(1));
-        ANSI_1252.to_unicode(at.read())
-    }
+    // SAFETY: caller guarantees `source` is readable.
+    let at = unsafe { source.read_unaligned() };
+    // SAFETY: caller guarantees `source` is writable.
+    unsafe { source.write_unaligned(at.wrapping_add(1)) };
+    // SAFETY: caller guarantees `*source` pointed to a readable byte.
+    ANSI_1252.to_unicode(unsafe { at.read() })
 }
 
 /// Fill `destination` with `bytes` of `page` as UTF-16 and a
@@ -142,32 +135,50 @@ pub(crate) unsafe fn from_narrow(
     else {
         return STATUS_INVALID_PARAMETER_2;
     };
-    // SAFETY: per the contract; the buffer, the caller's or the fresh
-    // one, has `needed` bytes.
-    unsafe {
-        // Windows stores the length before it knows the text fits.
-        (&raw mut (*destination).Length).write_unaligned(length);
-        let to = if allocate {
-            (&raw mut (*destination).MaximumLength).write_unaligned(needed);
-            let to = buffer(usize::from(needed)).cast::<u16>();
-            (&raw mut (*destination).Buffer).write_unaligned(to);
-            if to.is_null() {
-                return STATUS_NO_MEMORY;
-            }
-            to
-        } else {
-            if needed > (&raw const (*destination).MaximumLength).read_unaligned() {
-                return STATUS_BUFFER_OVERFLOW;
-            }
-            (&raw const (*destination).Buffer).read_unaligned()
-        };
-        let mut at = 0;
-        for byte in bytes {
-            to.add(at).write_unaligned(page.to_unicode(byte));
-            at += 1;
+    // Windows stores the length before it knows the text fits.
+    let len_slot = destination
+        .wrapping_byte_add(offset_of!(UNICODE_STRING, Length))
+        .cast::<u16>();
+    // SAFETY: caller guarantees `destination` is writable.
+    unsafe { len_slot.write_unaligned(length) };
+    let to = if allocate {
+        let max_slot = destination
+            .wrapping_byte_add(offset_of!(UNICODE_STRING, MaximumLength))
+            .cast::<u16>();
+        // SAFETY: caller guarantees `destination` is writable.
+        unsafe { max_slot.write_unaligned(needed) };
+        let to = buffer(usize::from(needed)).cast::<u16>();
+        let buf_slot = destination
+            .wrapping_byte_add(offset_of!(UNICODE_STRING, Buffer))
+            .cast::<*mut u16>();
+        // SAFETY: caller guarantees `destination` is writable.
+        unsafe { buf_slot.write_unaligned(to) };
+        if to.is_null() {
+            return STATUS_NO_MEMORY;
         }
-        to.add(at).write_unaligned(0);
+        to
+    } else {
+        let max_slot = destination
+            .wrapping_byte_add(offset_of!(UNICODE_STRING, MaximumLength))
+            .cast::<u16>();
+        // SAFETY: caller guarantees `destination` points to a readable `UNICODE_STRING`.
+        if needed > unsafe { max_slot.read_unaligned() } {
+            return STATUS_BUFFER_OVERFLOW;
+        }
+        let buf_slot = destination
+            .wrapping_byte_add(offset_of!(UNICODE_STRING, Buffer))
+            .cast::<*mut u16>();
+        // SAFETY: caller guarantees `destination` points to a readable `UNICODE_STRING`.
+        unsafe { buf_slot.read_unaligned() }
+    };
+    let mut at = 0;
+    for byte in bytes {
+        // SAFETY: `to` holds `needed` writable bytes (`bytes.len() + 1` units).
+        unsafe { to.wrapping_add(at).write_unaligned(page.to_unicode(byte)) };
+        at += 1;
     }
+    // SAFETY: `to` has room for the trailing NUL unit at `at`.
+    unsafe { to.wrapping_add(at).write_unaligned(0) };
     STATUS_SUCCESS
 }
 
@@ -186,15 +197,10 @@ pub(crate) unsafe extern "C" fn RtlAnsiStringToUnicodeString(
     source: *const ANSI_STRING,
     allocate: u8,
 ) -> NTSTATUS {
-    // SAFETY: per the contract.
-    unsafe {
-        from_narrow(
-            destination,
-            Narrow::of(source).bytes(),
-            allocate != 0,
-            &ANSI_1252,
-        )
-    }
+    // SAFETY: caller guarantees `source` points to a valid `ANSI_STRING`.
+    let from = unsafe { Narrow::of(source) };
+    // SAFETY: caller guarantees `destination` is writable per `from_narrow`'s contract.
+    unsafe { from_narrow(destination, from.bytes(), allocate != 0, &ANSI_1252) }
 }
 
 /// [`RtlIntegerToUnicodeString`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-rtlintegertounicodestring):
@@ -238,23 +244,24 @@ pub(crate) unsafe extern "C" fn RtlIntegerToUnicode(
     if count > max_chars {
         return STATUS_BUFFER_OVERFLOW;
     }
-    // SAFETY: per the contract; we write at most `max_chars` wide units.
-    unsafe {
-        if pad {
-            let zeros = max_chars - count;
-            for i in 0..zeros {
-                string.add(i).write_unaligned(u16::from(b'0'));
-            }
-            for (i, &b) in text[..count].iter().enumerate() {
-                string.add(zeros + i).write_unaligned(u16::from(b));
-            }
-        } else {
-            for (i, &b) in text[..count].iter().enumerate() {
-                string.add(i).write_unaligned(u16::from(b));
-            }
-            if count < max_chars {
-                string.add(count).write_unaligned(0);
-            }
+    if pad {
+        let zeros = max_chars - count;
+        for i in 0..zeros {
+            // SAFETY: `i < zeros <= max_chars`, within caller's writable `string`.
+            unsafe { string.wrapping_add(i).write_unaligned(u16::from(b'0')) };
+        }
+        for (i, &b) in text[..count].iter().enumerate() {
+            // SAFETY: `zeros + i < max_chars`, within caller's writable `string`.
+            unsafe { string.wrapping_add(zeros + i).write_unaligned(u16::from(b)) };
+        }
+    } else {
+        for (i, &b) in text[..count].iter().enumerate() {
+            // SAFETY: `i < count <= max_chars`, within caller's writable `string`.
+            unsafe { string.wrapping_add(i).write_unaligned(u16::from(b)) };
+        }
+        if count < max_chars {
+            // SAFETY: `count < max_chars`, within caller's writable `string`.
+            unsafe { string.wrapping_add(count).write_unaligned(0) };
         }
     }
     STATUS_SUCCESS
@@ -270,15 +277,19 @@ pub(crate) unsafe extern "C" fn RtlUnicodeStringToInteger(
     base: u32,
     value: *mut u32,
 ) -> NTSTATUS {
-    // SAFETY: per the contract.
-    unsafe {
-        let length = (&raw const (*string).Length).read_unaligned();
-        let number = convert::unicode_to_integer(length, Wide::of(string).units(), base);
-        value.write_unaligned(number.unwrap_or(0));
-        match number {
-            Some(_) => STATUS_SUCCESS,
-            None => STATUS_INVALID_PARAMETER,
-        }
+    let len_slot = string
+        .wrapping_byte_add(offset_of!(UNICODE_STRING, Length))
+        .cast::<u16>();
+    // SAFETY: caller guarantees `string` points to a valid `UNICODE_STRING`.
+    let length = unsafe { len_slot.read_unaligned() };
+    // SAFETY: caller guarantees `string` points to a valid `UNICODE_STRING`.
+    let wide = unsafe { Wide::of(string) };
+    let number = convert::unicode_to_integer(length, wide.units(), base);
+    // SAFETY: caller guarantees `value` is writable.
+    unsafe { value.write_unaligned(number.unwrap_or(0)) };
+    match number {
+        Some(_) => STATUS_SUCCESS,
+        None => STATUS_INVALID_PARAMETER,
     }
 }
 
@@ -298,33 +309,35 @@ pub(crate) unsafe extern "C" fn RtlAppendUnicodeToString(
     if source.is_null() {
         return STATUS_SUCCESS;
     }
-    // SAFETY: per the contract.
-    unsafe {
-        let mut units = 0usize;
-        while source.add(units).read_unaligned() != 0 {
-            units += 1;
-        }
-        // `RtlInitUnicodeStringEx`'s limit.
-        let Ok(from) = u16::try_from(units * 2) else {
-            return STATUS_BUFFER_TOO_SMALL;
-        };
-        if from > 0xFFFC {
-            return STATUS_BUFFER_TOO_SMALL;
-        }
-        let length = (&raw const (*destination).Length).read_unaligned();
-        let maximum = (&raw const (*destination).MaximumLength).read_unaligned();
-        if u32::from(length) + u32::from(from) > u32::from(maximum) {
-            return STATUS_BUFFER_TOO_SMALL;
-        }
-        let to = (&raw const (*destination).Buffer)
-            .read_unaligned()
-            .add(usize::from(length) / 2);
-        core::ptr::copy(source.cast::<u8>(), to.cast::<u8>(), usize::from(from));
-        let total = length + from;
-        (&raw mut (*destination).Length).write_unaligned(total);
-        if u32::from(total) + 1 < u32::from(maximum) {
-            to.add(units).write_unaligned(0);
-        }
+    let mut units = 0usize;
+    // SAFETY: caller guarantees `source` is NUL-terminated UTF-16.
+    while unsafe { source.wrapping_add(units).read_unaligned() } != 0 {
+        units += 1;
+    }
+    // `RtlInitUnicodeStringEx`'s limit.
+    let Ok(from) = u16::try_from(units * 2) else {
+        return STATUS_BUFFER_TOO_SMALL;
+    };
+    if from > 0xFFFC {
+        return STATUS_BUFFER_TOO_SMALL;
+    }
+    // SAFETY: caller guarantees `destination` points to a valid `UNICODE_STRING`.
+    let dst = unsafe { destination.read_unaligned() };
+    if u32::from(dst.Length) + u32::from(from) > u32::from(dst.MaximumLength) {
+        return STATUS_BUFFER_TOO_SMALL;
+    }
+    let to = dst.Buffer.wrapping_add(usize::from(dst.Length) / 2);
+    // SAFETY: `dst.Length + from <= dst.MaximumLength`; `copy` tolerates overlap.
+    unsafe { core::ptr::copy(source.cast::<u8>(), to.cast::<u8>(), usize::from(from)) };
+    let total = dst.Length + from;
+    let len_slot = destination
+        .wrapping_byte_add(offset_of!(UNICODE_STRING, Length))
+        .cast::<u16>();
+    // SAFETY: caller guarantees `destination` is writable.
+    unsafe { len_slot.write_unaligned(total) };
+    if u32::from(total) + 1 < u32::from(dst.MaximumLength) {
+        // SAFETY: `total + 2 <= dst.MaximumLength`, so the NUL unit at `to + units` fits.
+        unsafe { to.wrapping_add(units).write_unaligned(0) };
     }
     STATUS_SUCCESS
 }
@@ -338,29 +351,37 @@ pub(crate) unsafe extern "C" fn RtlAppendUnicodeStringToString(
     destination: *mut UNICODE_STRING,
     source: *const UNICODE_STRING,
 ) -> NTSTATUS {
-    // SAFETY: per the contract; the rule says the text fits.
-    unsafe {
-        let from = (&raw const (*source).Length).read_unaligned();
-        let length = (&raw const (*destination).Length).read_unaligned();
-        let maximum = (&raw const (*destination).MaximumLength).read_unaligned();
-        let Some((total, terminate)) = counted::append(length, maximum, from) else {
-            return STATUS_BUFFER_TOO_SMALL;
-        };
-        if from != 0 {
-            // The end of the text, at a whole unit as Windows takes it.
-            let to = (&raw const (*destination).Buffer)
-                .read_unaligned()
-                .add(usize::from(length) / 2)
-                .cast::<u8>();
-            let text = (&raw const (*source).Buffer).read_unaligned().cast::<u8>();
-            // The two may overlap.
-            core::ptr::copy(text, to, usize::from(from));
-            (&raw mut (*destination).Length).write_unaligned(total);
-            if terminate {
-                to.cast::<u16>()
-                    .add(usize::from(from) / 2)
-                    .write_unaligned(0);
-            }
+    // SAFETY: caller guarantees `source` points to a valid `UNICODE_STRING`.
+    let src = unsafe { source.read_unaligned() };
+    // SAFETY: caller guarantees `destination` points to a valid `UNICODE_STRING`.
+    let dst = unsafe { destination.read_unaligned() };
+    let Some((total, terminate)) = counted::append(dst.Length, dst.MaximumLength, src.Length)
+    else {
+        return STATUS_BUFFER_TOO_SMALL;
+    };
+    if src.Length != 0 {
+        // The end of the text, at a whole unit as Windows takes it.
+        let to = dst.Buffer.wrapping_add(usize::from(dst.Length) / 2);
+        // The two may overlap.
+        // SAFETY: `counted::append` verified `src.Length` fits within `dst.MaximumLength`.
+        unsafe {
+            core::ptr::copy(
+                src.Buffer.cast::<u8>(),
+                to.cast::<u8>(),
+                usize::from(src.Length),
+            );
+        }
+        let len_slot = destination
+            .wrapping_byte_add(offset_of!(UNICODE_STRING, Length))
+            .cast::<u16>();
+        // SAFETY: caller guarantees `destination` is writable.
+        unsafe { len_slot.write_unaligned(total) };
+        if terminate {
+            // SAFETY: `terminate` is true only when `total + 2 <= dst.MaximumLength`.
+            unsafe {
+                to.wrapping_add(usize::from(src.Length) / 2)
+                    .write_unaligned(0)
+            };
         }
     }
     STATUS_SUCCESS
@@ -377,25 +398,36 @@ pub(crate) unsafe extern "C" fn RtlCopyUnicodeString(
     destination: *mut UNICODE_STRING,
     source: *const UNICODE_STRING,
 ) {
-    // SAFETY: per the contract; the rule keeps to the buffer.
+    let len_slot = destination
+        .wrapping_byte_add(offset_of!(UNICODE_STRING, Length))
+        .cast::<u16>();
+    if source.is_null() {
+        // SAFETY: caller guarantees `destination` is writable.
+        unsafe { len_slot.write_unaligned(0) };
+        return;
+    }
+    // SAFETY: caller guarantees `destination` points to a valid `UNICODE_STRING`.
+    let dst = unsafe { destination.read_unaligned() };
+    // SAFETY: caller guarantees `source` points to a valid `UNICODE_STRING`.
+    let src = unsafe { source.read_unaligned() };
+    let (length, terminate) = counted::copy(src.Length, dst.MaximumLength);
+    // SAFETY: caller guarantees `destination` is writable.
+    unsafe { len_slot.write_unaligned(length) };
+    // SAFETY: `length <= src.Length` and `length <= dst.MaximumLength`; `copy` tolerates overlap.
     unsafe {
-        if source.is_null() {
-            (&raw mut (*destination).Length).write_unaligned(0);
-            return;
-        }
-        let maximum = (&raw const (*destination).MaximumLength).read_unaligned();
-        let (length, terminate) =
-            counted::copy((&raw const (*source).Length).read_unaligned(), maximum);
-        let to = (&raw const (*destination).Buffer).read_unaligned();
-        (&raw mut (*destination).Length).write_unaligned(length);
         core::ptr::copy(
-            (&raw const (*source).Buffer).read_unaligned().cast::<u8>(),
-            to.cast::<u8>(),
+            src.Buffer.cast::<u8>(),
+            dst.Buffer.cast::<u8>(),
             usize::from(length),
         );
-        if terminate {
-            to.add(usize::from(length) / 2).write_unaligned(0);
-        }
+    }
+    if terminate {
+        // SAFETY: `terminate` is true only when `length + 2 <= dst.MaximumLength`.
+        unsafe {
+            dst.Buffer
+                .wrapping_add(usize::from(length) / 2)
+                .write_unaligned(0)
+        };
     }
 }
 
@@ -414,34 +446,41 @@ pub(crate) unsafe extern "C" fn RtlDuplicateUnicodeString(
     if destination.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    // SAFETY: per the contract.
-    unsafe {
-        let header = (!source.is_null()).then(|| Header {
-            length: (&raw const (*source).Length).read_unaligned(),
-            maximum: (&raw const (*source).MaximumLength).read_unaligned(),
-            buffer_is_null: (&raw const (*source).Buffer).read_unaligned().is_null(),
-        });
-        let (length, maximum) = match counted::duplicate(flags, header) {
-            Ok(lengths) => lengths,
-            Err(DuplicateError::InvalidParameter) => return STATUS_INVALID_PARAMETER,
-            Err(DuplicateError::NameTooLong) => return STATUS_NAME_TOO_LONG,
-        };
-        let mut to = core::ptr::null_mut();
-        if maximum != 0 {
-            to = buffer(usize::from(maximum)).cast::<u16>();
-            if to.is_null() {
-                return STATUS_NO_MEMORY;
-            }
-            if length != 0 {
-                let from = Wide::of(source);
-                for at in 0..from.len() {
-                    to.add(at).write(from.unit(at));
-                }
-            }
-            if maximum > length {
-                to.add(usize::from(length) / 2).write(0);
+    let header = (!source.is_null()).then(|| {
+        // SAFETY: caller guarantees non-null `source` points to a valid `UNICODE_STRING`.
+        let src = unsafe { source.read_unaligned() };
+        Header {
+            length: src.Length,
+            maximum: src.MaximumLength,
+            buffer_is_null: src.Buffer.is_null(),
+        }
+    });
+    let (length, maximum) = match counted::duplicate(flags, header) {
+        Ok(lengths) => lengths,
+        Err(DuplicateError::InvalidParameter) => return STATUS_INVALID_PARAMETER,
+        Err(DuplicateError::NameTooLong) => return STATUS_NAME_TOO_LONG,
+    };
+    let mut to = core::ptr::null_mut();
+    if maximum != 0 {
+        to = buffer(usize::from(maximum)).cast::<u16>();
+        if to.is_null() {
+            return STATUS_NO_MEMORY;
+        }
+        if length != 0 {
+            // SAFETY: `length != 0` implies `source` was non-null and valid.
+            let from = unsafe { Wide::of(source) };
+            for at in 0..from.len() {
+                // SAFETY: `to` is a fresh pool block of `maximum >= length` bytes.
+                unsafe { to.wrapping_add(at).write(from.unit(at)) };
             }
         }
+        if maximum > length {
+            // SAFETY: `maximum > length` leaves room for the trailing NUL unit.
+            unsafe { to.wrapping_add(usize::from(length) / 2).write(0) };
+        }
+    }
+    // SAFETY: caller guarantees `destination` is writable.
+    unsafe {
         destination.write_unaligned(UNICODE_STRING {
             Length: length,
             MaximumLength: maximum,
@@ -460,8 +499,10 @@ pub(crate) unsafe extern "C" fn RtlCompareString(
     b: *const STRING,
     ignore_case: u8,
 ) -> i32 {
-    // SAFETY: per the contract.
-    let (a, b) = unsafe { (Narrow::of(a), Narrow::of(b)) };
+    // SAFETY: caller guarantees `a` points to a valid `STRING`.
+    let a = unsafe { Narrow::of(a) };
+    // SAFETY: caller guarantees `b` points to a valid `STRING`.
+    let b = unsafe { Narrow::of(b) };
     codepage::compare_string(&ANSI_1252, a.bytes(), b.bytes(), ignore_case != 0)
 }
 
@@ -474,8 +515,10 @@ pub(crate) unsafe extern "C" fn RtlCompareUnicodeString(
     b: *const UNICODE_STRING,
     ignore_case: u8,
 ) -> i32 {
-    // SAFETY: per the contract.
-    let (a, b) = unsafe { (Wide::of(a), Wide::of(b)) };
+    // SAFETY: caller guarantees `a` points to a valid `UNICODE_STRING`.
+    let a = unsafe { Wide::of(a) };
+    // SAFETY: caller guarantees `b` points to a valid `UNICODE_STRING`.
+    let b = unsafe { Wide::of(b) };
     upcase::compare_units(a.units(), b.units(), ignore_case != 0)
 }
 
@@ -488,8 +531,10 @@ pub(crate) unsafe extern "C" fn RtlEqualUnicodeString(
     b: *const UNICODE_STRING,
     ignore_case: u8,
 ) -> u8 {
-    // SAFETY: per the contract.
-    let (a, b) = unsafe { (Wide::of(a), Wide::of(b)) };
+    // SAFETY: caller guarantees `a` points to a valid `UNICODE_STRING`.
+    let a = unsafe { Wide::of(a) };
+    // SAFETY: caller guarantees `b` points to a valid `UNICODE_STRING`.
+    let b = unsafe { Wide::of(b) };
     u8::from(upcase::equal_units(a.units(), b.units(), ignore_case != 0))
 }
 
@@ -502,12 +547,13 @@ pub(crate) unsafe extern "C" fn RtlGUIDFromString(
     string: *const UNICODE_STRING,
     guid: *mut GUID,
 ) -> NTSTATUS {
-    // SAFETY: per the contract.
+    // SAFETY: caller guarantees `string` points to a valid `UNICODE_STRING`.
+    let wide = unsafe { Wide::of(string) };
+    let Some((data1, data2, data3, data4)) = convert::guid_from_text(wide.units()) else {
+        return STATUS_INVALID_PARAMETER;
+    };
+    // SAFETY: caller guarantees `guid` is writable.
     unsafe {
-        let Some((data1, data2, data3, data4)) = convert::guid_from_text(Wide::of(string).units())
-        else {
-            return STATUS_INVALID_PARAMETER;
-        };
         guid.write_unaligned(GUID {
             Data1: data1,
             Data2: data2,
@@ -523,18 +569,20 @@ pub(crate) unsafe extern "C" fn RtlGUIDFromString(
 /// # Safety
 /// `time` is readable and `fields` writable.
 pub(crate) unsafe extern "C" fn RtlTimeToTimeFields(time: *const i64, fields: *mut TIME_FIELDS) {
-    // SAFETY: per the contract.
+    // SAFETY: caller guarantees `time` is readable.
+    let raw_time = unsafe { time.read_unaligned() }.cast_unsigned();
+    let [
+        year,
+        month,
+        day,
+        hour,
+        minute,
+        second,
+        milliseconds,
+        weekday,
+    ] = convert::time_fields(raw_time);
+    // SAFETY: caller guarantees `fields` is writable.
     unsafe {
-        let [
-            year,
-            month,
-            day,
-            hour,
-            minute,
-            second,
-            milliseconds,
-            weekday,
-        ] = convert::time_fields(time.read_unaligned().cast_unsigned());
         fields.write_unaligned(TIME_FIELDS {
             Year: year,
             Month: month,
@@ -558,18 +606,20 @@ pub(crate) unsafe extern "C" fn RtlTimeToElapsedTimeFields(
     time: *const i64,
     fields: *mut TIME_FIELDS,
 ) {
-    // SAFETY: per caller contract.
+    // SAFETY: caller guarantees `time` is readable.
+    let raw_time = unsafe { time.read_unaligned() }.cast_unsigned();
+    let [
+        year,
+        month,
+        day,
+        hour,
+        minute,
+        second,
+        milliseconds,
+        weekday,
+    ] = convert::elapsed_time_fields(raw_time);
+    // SAFETY: caller guarantees `fields` is writable.
     unsafe {
-        let [
-            year,
-            month,
-            day,
-            hour,
-            minute,
-            second,
-            milliseconds,
-            weekday,
-        ] = convert::elapsed_time_fields(time.read_unaligned().cast_unsigned());
         fields.write_unaligned(TIME_FIELDS {
             Year: year,
             Month: month,
@@ -594,25 +644,24 @@ pub(crate) unsafe extern "C" fn RtlTimeFieldsToTime(
     fields: *const TIME_FIELDS,
     time: *mut i64,
 ) -> u8 {
-    // SAFETY: per the contract.
-    unsafe {
-        let f = fields.read_unaligned();
-        match convert::fields_time([
-            f.Year,
-            f.Month,
-            f.Day,
-            f.Hour,
-            f.Minute,
-            f.Second,
-            f.Milliseconds,
-            f.Weekday,
-        ]) {
-            Some(t) => {
-                time.write_unaligned(t as i64);
-                1
-            }
-            None => 0,
+    // SAFETY: caller guarantees `fields` is readable.
+    let f = unsafe { fields.read_unaligned() };
+    match convert::fields_time([
+        f.Year,
+        f.Month,
+        f.Day,
+        f.Hour,
+        f.Minute,
+        f.Second,
+        f.Milliseconds,
+        f.Weekday,
+    ]) {
+        Some(t) => {
+            // SAFETY: caller guarantees `time` is writable.
+            unsafe { time.write_unaligned(t as i64) };
+            1
         }
+        None => 0,
     }
 }
 
@@ -626,8 +675,8 @@ pub(crate) unsafe extern "C" fn RtlComputeCrc32(
     buffer: *const u8,
     length: u32,
 ) -> u32 {
-    // SAFETY: per the contract: `at` is below `length`.
-    let bytes = (0..length as usize).map(|at| unsafe { buffer.add(at).read() });
+    // SAFETY: caller guarantees `buffer` is readable for `length` bytes.
+    let bytes = (0..length as usize).map(|at| unsafe { buffer.wrapping_add(at).read() });
     convert::crc32(partial, bytes)
 }
 
@@ -646,8 +695,10 @@ pub(crate) unsafe extern "C" fn RtlCompareUnicodeStrings(
     let common = len1.min(len2);
     let fold = case_insensitive != 0;
     for i in 0..common {
-        // SAFETY: per the contract.
-        let (mut a, mut b) = unsafe { (s1.add(i).read_unaligned(), s2.add(i).read_unaligned()) };
+        // SAFETY: `i < common <= len1`, within `s1`.
+        let mut a = unsafe { s1.wrapping_add(i).read_unaligned() };
+        // SAFETY: `i < common <= len2`, within `s2`.
+        let mut b = unsafe { s2.wrapping_add(i).read_unaligned() };
         if fold {
             a = nk_rtl::upcase_char(a);
             b = nk_rtl::upcase_char(b);
@@ -669,26 +720,28 @@ pub(crate) unsafe extern "C" fn RtlEqualString(
     s2: *const nk_ntabi::rtl::STRING,
     case_insensitive: u8,
 ) -> u8 {
-    // SAFETY: per the contract.
-    unsafe {
-        let (a, b) = (s1.read_unaligned(), s2.read_unaligned());
-        if a.Length != b.Length {
+    // SAFETY: caller guarantees `s1` points to a valid `STRING`.
+    let a = unsafe { s1.read_unaligned() };
+    // SAFETY: caller guarantees `s2` points to a valid `STRING`.
+    let b = unsafe { s2.read_unaligned() };
+    if a.Length != b.Length {
+        return 0;
+    }
+    let fold = case_insensitive != 0;
+    for i in 0..usize::from(a.Length) {
+        // SAFETY: `i < a.Length`, within `a.Buffer`.
+        let mut x = unsafe { a.Buffer.wrapping_add(i).read() };
+        // SAFETY: `i < b.Length`, within `b.Buffer`.
+        let mut y = unsafe { b.Buffer.wrapping_add(i).read() };
+        if fold {
+            x = x.to_ascii_uppercase();
+            y = y.to_ascii_uppercase();
+        }
+        if x != y {
             return 0;
         }
-        let fold = case_insensitive != 0;
-        for i in 0..usize::from(a.Length) {
-            let mut x = a.Buffer.add(i).read();
-            let mut y = b.Buffer.add(i).read();
-            if fold {
-                x = x.to_ascii_uppercase();
-                y = y.to_ascii_uppercase();
-            }
-            if x != y {
-                return 0;
-            }
-        }
-        1
     }
+    1
 }
 
 /// [`RtlCreateUnicodeString`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtlcreateunicodestring):
@@ -704,7 +757,7 @@ pub(crate) unsafe extern "C" fn RtlCreateUnicodeString(
         return 0;
     }
     if source.is_null() {
-        // SAFETY: per the contract.
+        // SAFETY: caller guarantees `destination` is writable.
         unsafe {
             destination.write_unaligned(UNICODE_STRING {
                 Length: 0,
@@ -716,8 +769,8 @@ pub(crate) unsafe extern "C" fn RtlCreateUnicodeString(
     }
     let mut len = 0usize;
     while len < nk_rtl::MAX_INIT_LENGTH / 2 {
-        // SAFETY: per the contract.
-        if unsafe { source.add(len).read_unaligned() } == 0 {
+        // SAFETY: caller guarantees `source` is NUL-terminated UTF-16.
+        if unsafe { source.wrapping_add(len).read_unaligned() } == 0 {
             break;
         }
         len += 1;
@@ -728,12 +781,16 @@ pub(crate) unsafe extern "C" fn RtlCreateUnicodeString(
     if buf.is_null() {
         return 0;
     }
-    // SAFETY: `buf` is freshly allocated for `max_len` bytes (`len + 1` units).
+    for i in 0..len {
+        // SAFETY: `i < len`, before `source`'s NUL terminator.
+        let ch = unsafe { source.wrapping_add(i).read_unaligned() };
+        // SAFETY: `buf` is a fresh pool block holding `len + 1` `u16` units.
+        unsafe { buf.wrapping_add(i).write(ch) };
+    }
+    // SAFETY: `buf` holds `len + 1` `u16` units.
+    unsafe { buf.wrapping_add(len).write(0) };
+    // SAFETY: caller guarantees `destination` is writable.
     unsafe {
-        for i in 0..len {
-            buf.add(i).write(source.add(i).read_unaligned());
-        }
-        buf.add(len).write(0);
         destination.write_unaligned(UNICODE_STRING {
             Length: byte_len,
             MaximumLength: max_len,
@@ -755,28 +812,29 @@ pub(crate) unsafe extern "C" fn RtlInt64ToUnicodeString(
     let Some((digits, count)) = convert::int64_text(value, base) else {
         return STATUS_INVALID_PARAMETER;
     };
-    // SAFETY: per the contract.
-    unsafe {
-        let mut header = string.read_unaligned();
-        let bytes = count * 2;
-        if usize::from(header.MaximumLength) < bytes || header.Buffer.is_null() {
-            return STATUS_BUFFER_OVERFLOW;
-        }
-        for (i, &b) in digits[..count].iter().enumerate() {
-            header.Buffer.add(i).write_unaligned(u16::from(b));
-        }
-        if usize::from(header.MaximumLength) >= bytes + 2 {
-            header.Buffer.add(count).write_unaligned(0);
-        }
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "bytes <= header.MaximumLength <= u16::MAX"
-        )]
-        {
-            header.Length = bytes as u16;
-        }
-        string.write_unaligned(header);
+    // SAFETY: caller guarantees `string` points to a readable `UNICODE_STRING`.
+    let mut header = unsafe { string.read_unaligned() };
+    let bytes = count * 2;
+    if usize::from(header.MaximumLength) < bytes || header.Buffer.is_null() {
+        return STATUS_BUFFER_OVERFLOW;
     }
+    for (i, &b) in digits[..count].iter().enumerate() {
+        // SAFETY: `bytes <= header.MaximumLength`, so `i < count` is within `header.Buffer`.
+        unsafe { header.Buffer.wrapping_add(i).write_unaligned(u16::from(b)) };
+    }
+    if usize::from(header.MaximumLength) >= bytes + 2 {
+        // SAFETY: `bytes + 2 <= header.MaximumLength`, so NUL fits at `count`.
+        unsafe { header.Buffer.wrapping_add(count).write_unaligned(0) };
+    }
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "bytes <= header.MaximumLength <= u16::MAX"
+    )]
+    {
+        header.Length = bytes as u16;
+    }
+    // SAFETY: caller guarantees `string` is writable.
+    unsafe { string.write_unaligned(header) };
     STATUS_SUCCESS
 }
 
@@ -857,27 +915,26 @@ pub(crate) unsafe extern "C" fn RtlIsNameLegalDOS8Dot3(
             reason = "FAT 8.3 name length is at most 12 bytes"
         )]
         let oem_len = oem_bytes.len() as u16;
-        // SAFETY: per the contract.
-        unsafe {
-            let mut dest = oem_name.read_unaligned();
-            if dest.Buffer.is_null() {
-                let buf =
-                    crate::memory::pool::alloc(oem_bytes.len() + 1, u32::from_le_bytes(*b"Oem8"));
-                if buf.is_null() {
-                    return 0;
-                }
-                dest.Buffer = buf;
-                dest.MaximumLength = oem_len + 1;
-            }
-            if usize::from(dest.MaximumLength) < oem_bytes.len() {
+        // SAFETY: caller guarantees non-null `oem_name` is readable.
+        let mut dest = unsafe { oem_name.read_unaligned() };
+        if dest.Buffer.is_null() {
+            let buf = crate::memory::pool::alloc(oem_bytes.len() + 1, u32::from_le_bytes(*b"Oem8"));
+            if buf.is_null() {
                 return 0;
             }
-            for (i, &b) in oem_bytes.iter().enumerate() {
-                dest.Buffer.add(i).write(b);
-            }
-            dest.Length = oem_len;
-            oem_name.write_unaligned(dest);
+            dest.Buffer = buf;
+            dest.MaximumLength = oem_len + 1;
         }
+        if usize::from(dest.MaximumLength) < oem_bytes.len() {
+            return 0;
+        }
+        for (i, &b) in oem_bytes.iter().enumerate() {
+            // SAFETY: `i < oem_bytes.len() <= dest.MaximumLength`, within `dest.Buffer`.
+            unsafe { dest.Buffer.wrapping_add(i).write(b) };
+        }
+        dest.Length = oem_len;
+        // SAFETY: caller guarantees non-null `oem_name` is writable.
+        unsafe { oem_name.write_unaligned(dest) };
     }
     1
 }
@@ -904,8 +961,10 @@ pub(crate) unsafe extern "C" fn RtlSystemTimeToLocalTime(
     system_time: *const i64,
     local_time: *mut i64,
 ) -> NTSTATUS {
-    // SAFETY: per the contract.
-    unsafe { local_time.write_unaligned(system_time.read_unaligned()) };
+    // SAFETY: caller guarantees `system_time` is readable.
+    let val = unsafe { system_time.read_unaligned() };
+    // SAFETY: caller guarantees `local_time` is writable.
+    unsafe { local_time.write_unaligned(val) };
     STATUS_SUCCESS
 }
 

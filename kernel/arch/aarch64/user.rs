@@ -310,8 +310,13 @@ fn context_from_frame(frame: &Frame) -> CONTEXT {
     for (v, [low, high]) in c.V.iter_mut().zip(frame.q) {
         (v.Low, v.High) = (low, high as i64);
     }
-    c.Fpcr = frame.fpcr as u32;
-    c.Fpsr = frame.fpsr as u32;
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "ARM64 FPCR and FPSR are 32-bit architectural registers stored in 64-bit Frame slots"
+    )]
+    let (fpcr, fpsr) = (frame.fpcr as u32, frame.fpsr as u32);
+    c.Fpcr = fpcr;
+    c.Fpsr = fpsr;
     c
 }
 
@@ -360,7 +365,7 @@ impl<'a> UserFrame<'a> {
         }
         if (flags & (CONTEXT_FLOATING_POINT & 0xFF)) != 0 {
             for (slot, v) in self.0.q.iter_mut().zip(&c.V) {
-                *slot = [v.Low, v.High as u64];
+                *slot = [v.Low, v.High.cast_unsigned()];
             }
             self.0.fpcr = u64::from(c.Fpcr);
             self.0.fpsr = u64::from(c.Fpsr);
@@ -371,7 +376,8 @@ impl<'a> UserFrame<'a> {
 /// Push a `KiUserApcDispatcher` frame (`CONTEXT` + `KCONTINUE_ARGUMENT`) onto
 /// the EL0 stack below `sp`, returning the new aligned `SP_EL0`.
 fn push_apc_frame(sp: u64, ctx: &CONTEXT) -> Option<u64> {
-    let frame_bytes = USER_FRAME_EXTRA_OFFSET as usize + size_of::<KCONTINUE_ARGUMENT>();
+    let extra_offset = crate::rt::usize_from_u64(USER_FRAME_EXTRA_OFFSET);
+    let frame_bytes = extra_offset + size_of::<KCONTINUE_ARGUMENT>();
     let writer = crate::memory::user::UserStackWriter::reserve(sp, frame_bytes)?;
     let cont_arg = KCONTINUE_ARGUMENT {
         ContinueType: KCONTINUE_APC,
@@ -379,21 +385,18 @@ fn push_apc_frame(sp: u64, ctx: &CONTEXT) -> Option<u64> {
         Reserved: [0; 2],
     };
     writer.write_pod(0, ctx).ok()?;
-    writer
-        .write_pod(USER_FRAME_EXTRA_OFFSET as usize, &cont_arg)
-        .ok()?;
+    writer.write_pod(extra_offset, &cont_arg).ok()?;
     Some(writer.new_sp())
 }
 
 /// Push a `KiUserExceptionDispatcher` frame (`CONTEXT` + `USER_EXCEPTION_RECORD`)
 /// onto the EL0 stack below `sp`, returning the new aligned `SP_EL0`.
 fn push_exception_frame(sp: u64, ctx: &CONTEXT, exc: &USER_EXCEPTION_RECORD) -> Option<u64> {
-    let frame_bytes = USER_FRAME_EXTRA_OFFSET as usize + size_of::<USER_EXCEPTION_RECORD>();
+    let extra_offset = crate::rt::usize_from_u64(USER_FRAME_EXTRA_OFFSET);
+    let frame_bytes = extra_offset + size_of::<USER_EXCEPTION_RECORD>();
     let writer = crate::memory::user::UserStackWriter::reserve(sp, frame_bytes)?;
     writer.write_pod(0, ctx).ok()?;
-    writer
-        .write_pod(USER_FRAME_EXTRA_OFFSET as usize, exc)
-        .ok()?;
+    writer.write_pod(extra_offset, exc).ok()?;
     Some(writer.new_sp())
 }
 
@@ -461,7 +464,7 @@ pub(crate) fn handle_user_exception(frame: &mut Frame, code: u32, params: &[u64]
         ExceptionFlags: 0,
         ExceptionRecord: capture::UserVa::NULL,
         ExceptionAddress: capture::UserVa::from_u64(frame.elr),
-        NumberParameters: params.len().min(15) as u32,
+        NumberParameters: u32::try_from(params.len().min(15)).unwrap_or(15),
         __unusedAlignment: 0,
         ExceptionInformation: [0; 15],
     };
@@ -492,7 +495,9 @@ fn continue_with_context(rq: &capture::Requestor<'_>, ctx: &CONTEXT, test_alert:
     }
     // SAFETY: `tf_ptr` is the live mutable `Frame` belonging to this `svc` syscall.
     unsafe {
-        let frame = &mut *core::ptr::with_exposed_provenance_mut::<Frame>(tf_ptr as usize);
+        let frame = &mut *core::ptr::with_exposed_provenance_mut::<Frame>(
+            crate::rt::usize_from_u64(tf_ptr),
+        );
         UserFrame::new(frame).apply_context(ctx);
     }
     if test_alert {
@@ -579,7 +584,9 @@ pub(crate) fn raise_exception(
     };
     // SAFETY: `tf_ptr` is the live mutable `Frame` belonging to this `svc` syscall.
     unsafe {
-        let frame = &mut *core::ptr::with_exposed_provenance_mut::<Frame>(tf_ptr as usize);
+        let frame = &mut *core::ptr::with_exposed_provenance_mut::<Frame>(
+            crate::rt::usize_from_u64(tf_ptr),
+        );
         let mut uf = UserFrame::new(frame);
         uf.apply_context(&ctx);
         uf.redirect_to(sysdll.ki_user_exception_dispatcher, new_sp);
@@ -666,12 +673,12 @@ pub(crate) unsafe extern "C" fn KeUserModeCallback(
     let me = thread::current();
     let apc_disable =
         thread::CurrentThread::get().map_or(0, |ct| ct.thread().combined_apc_disable());
-    // SAFETY: `me` is the running thread; read its nesting counter and trap frame.
-    let (nesting, tf_ptr) = unsafe {
-        let nest = thread::object_field::<u8>(me, thread_layout::CALLBACK_NESTING_LEVEL).read();
-        let tf = thread::object_field::<u64>(me, thread_layout::TRAP_FRAME).read();
-        (nest, tf)
-    };
+    let nest_slot = thread::object_field::<u8>(me, thread_layout::CALLBACK_NESTING_LEVEL);
+    // SAFETY: `me` is the running thread; read its callback nesting counter.
+    let nesting = unsafe { nest_slot.read() };
+    let tf_slot = thread::object_field::<u64>(me, thread_layout::TRAP_FRAME);
+    // SAFETY: `me` is the running thread; read its active trap frame pointer.
+    let tf_ptr = unsafe { tf_slot.read() };
     if apc_disable != 0 || tf_ptr == 0 {
         return STATUS_INVALID_PARAMETER;
     }
@@ -691,9 +698,12 @@ pub(crate) unsafe extern "C" fn KeUserModeCallback(
     // Use a raw pointer to the active syscall `Frame` (never `&mut Frame`)
     // because `syscall_dispatch` remains suspended on this thread's kernel stack
     // across `KeUserModeCallback` / `NtCallbackReturn`.
-    let frame: *mut Frame = core::ptr::with_exposed_provenance_mut(tf_ptr as usize);
-    // SAFETY: `frame` points to the live `Frame` on this thread's kernel stack.
-    let (old_user_sp, frame_elr) = unsafe { ((*frame).sp, (*frame).elr) };
+    let frame: *mut Frame =
+        core::ptr::with_exposed_provenance_mut(crate::rt::usize_from_u64(tf_ptr));
+    // SAFETY: `frame` points to the live `Frame` on this thread's kernel stack;
+    // no mutable reference to `frame` exists while reading these fields.
+    let frame_ref = unsafe { &*frame };
+    let (old_user_sp, frame_elr) = (frame_ref.sp, frame_ref.elr);
     let Some(aligned_in) = (input_length as usize).checked_add(15).map(|n| n & !15) else {
         return STATUS_ACCESS_VIOLATION;
     };
@@ -751,30 +761,32 @@ pub(crate) unsafe extern "C" fn KeUserModeCallback(
     };
 
     let cb_top = cb_stack.top();
-    // SAFETY: `cb_stack` is freshly allocated and exclusively owned by `me`;
-    // `frame` and `kframe` stay pinned on this outer stack until `NtCallbackReturn`.
-    unsafe {
-        if let Err(seg) = thread::push_segment(cb_stack) {
-            crate::memory::stack::free(seg);
-            return STATUS_STACK_OVERFLOW;
-        }
-        (*frame).sp = new_sp;
-        thread::object_field::<u8>(me, thread_layout::CALLBACK_NESTING_LEVEL).write(nesting + 1);
-        thread::set_callback_frame((&raw mut kframe).cast::<u8>());
+    // SAFETY: `cb_stack` is freshly allocated and exclusively owned by `me`.
+    if let Err(seg) = unsafe { thread::push_segment(cb_stack) } {
+        // SAFETY: `seg` was returned unattached from `push_segment` and is exclusively owned.
+        unsafe { crate::memory::stack::free(seg) };
+        return STATUS_STACK_OVERFLOW;
     }
+    // SAFETY: `frame` points to this thread's live syscall `Frame`; only this thread mutates it.
+    unsafe { (*frame).sp = new_sp };
+    let nest_slot = thread::object_field::<u8>(me, thread_layout::CALLBACK_NESTING_LEVEL);
+    // SAFETY: `me` is the running thread; update its callback nesting counter.
+    unsafe { nest_slot.write(nesting + 1) };
+    // SAFETY: `kframe` stays pinned on this outer stack until `NtCallbackReturn`.
+    unsafe { thread::set_callback_frame((&raw mut kframe).cast::<u8>()) };
 
     // SAFETY: `kframe` is pinned on our outer stack; `dispatcher` and `new_sp` are
     // validated EL0 addresses; `cb_top` is the top of our newly pushed segment.
     let status = unsafe { nk_call_user_mode(&raw mut kframe, dispatcher, new_sp, cb_top) };
 
-    // SAFETY: `nk_call_user_mode` switched SP_EL1 back onto our outer stack;
-    // `frame`, `output_buffer`, and `output_length` are live and writable per contract.
-    unsafe {
-        thread::pop_segment(false);
-        (*frame).sp = old_user_sp;
-        output_buffer.write(kframe.out_buffer);
-        output_length.write(kframe.out_length);
-    }
+    // SAFETY: `nk_call_user_mode` switched SP_EL1 back onto our outer stack.
+    unsafe { thread::pop_segment(false) };
+    // SAFETY: `frame` remains live on our outer syscall stack.
+    unsafe { (*frame).sp = old_user_sp };
+    // SAFETY: caller guarantees `output_buffer` is a valid writable kernel pointer.
+    unsafe { output_buffer.write(kframe.out_buffer) };
+    // SAFETY: caller guarantees `output_length` is a valid writable kernel pointer.
+    unsafe { output_length.write(kframe.out_length) };
     status
 }
 
@@ -794,23 +806,29 @@ unsafe fn pop_callback_frame_masked(me: *mut thread::Thread) -> Option<u64> {
     if frame_ptr.is_null() {
         return None;
     }
-    // SAFETY: `frame_ptr` points to the live `CallbackFrame` on this thread's
-    // kernel stack; restore all thread state with IRQs masked.
-    unsafe {
-        let saved_sp = (*frame_ptr).saved_sp;
-        let prev = (*frame_ptr).prev;
-        let saved_tf = (*frame_ptr).saved_tf;
-        let saved_prev_mode = (*frame_ptr).saved_prev_mode;
+    // SAFETY: `frame_ptr` points to the live `CallbackFrame` on this thread's kernel stack.
+    let frame_ref = unsafe { &*frame_ptr };
+    let saved_sp = frame_ref.saved_sp;
+    let prev = frame_ref.prev;
+    let saved_tf = frame_ref.saved_tf;
+    let saved_prev_mode = frame_ref.saved_prev_mode;
 
-        core::arch::asm!("msr daifset, #2", options(nostack));
-        let nest = thread::object_field::<u8>(me, thread_layout::CALLBACK_NESTING_LEVEL).read();
-        thread::object_field::<u8>(me, thread_layout::CALLBACK_NESTING_LEVEL)
-            .write(nest.saturating_sub(1));
-        thread::set_callback_frame(prev.cast::<u8>());
-        thread::object_field::<u64>(me, thread_layout::TRAP_FRAME).write(saved_tf);
-        thread::set_previous_mode(saved_prev_mode);
-        Some(saved_sp)
-    }
+    // SAFETY: caller is at the `trap_handler` return boundary and returns disposition `2`
+    // straight into `nk_callback_return` (which unmasks IRQs).
+    unsafe { core::arch::asm!("msr daifset, #2", options(nostack)) };
+    let nest_slot = thread::object_field::<u8>(me, thread_layout::CALLBACK_NESTING_LEVEL);
+    // SAFETY: `me` is the running thread with IRQs masked.
+    let nest = unsafe { nest_slot.read() };
+    // SAFETY: `me` is the running thread with IRQs masked.
+    unsafe { nest_slot.write(nest.saturating_sub(1)) };
+    // SAFETY: `prev` was saved from `thread::callback_frame()` when this callback started.
+    unsafe { thread::set_callback_frame(prev.cast::<u8>()) };
+    let tf_slot = thread::object_field::<u64>(me, thread_layout::TRAP_FRAME);
+    // SAFETY: `me` is the running thread; restore the suspended outer trap frame pointer.
+    unsafe { tf_slot.write(saved_tf) };
+    // SAFETY: restore the suspended outer `PreviousMode` on this thread.
+    unsafe { thread::set_previous_mode(saved_prev_mode) };
+    Some(saved_sp)
 }
 
 /// Complete a terminating EL0 hardware trap or interrupt cleanly.
@@ -826,7 +844,7 @@ pub(crate) fn finish_user_trap_exit(frame: &mut Frame) -> u8 {
     // callback frame is active we return `2` straight to `nk_trap_common`.
     if let Some(saved_sp) = unsafe { pop_callback_frame_masked(me) } {
         frame.x[0] = saved_sp;
-        frame.x[1] = u64::from(nk_ntabi::status::STATUS_THREAD_IS_TERMINATING as u32);
+        frame.x[1] = u64::from(nk_ntabi::status::STATUS_THREAD_IS_TERMINATING.cast_unsigned());
         return 2;
     }
     // SAFETY: terminating an EL0 thread at PASSIVE_LEVEL after trap entry.
@@ -868,10 +886,9 @@ pub(crate) unsafe extern "C" fn NtCallbackReturn(
     }
     // SAFETY: `frame_ptr` points to the live `CallbackFrame` on this thread's
     // kernel stack; only this running thread accesses its output slots.
-    unsafe {
-        (*frame_ptr).out_buffer = output_buffer;
-        (*frame_ptr).out_length = output_length;
-    }
+    unsafe { (*frame_ptr).out_buffer = output_buffer };
+    // SAFETY: `frame_ptr` points to this thread's live `CallbackFrame`.
+    unsafe { (*frame_ptr).out_length = output_length };
     thread::set_pending_callback_return(status);
     status
 }
@@ -888,11 +905,10 @@ pub(crate) fn handle_user_fast_fail(frame: &mut Frame) -> u8 {
         frame.x[0],
         0,
     ) {
+        // SAFETY: selftest observer thread exits at PASSIVE_LEVEL with no masked-IRQ guard held.
+        unsafe { super::enable_interrupts() };
         // SAFETY: selftest observer thread exits at PASSIVE_LEVEL with no guards or callbacks.
-        unsafe {
-            super::enable_interrupts();
-            thread::exit()
-        };
+        unsafe { thread::exit() };
     }
     // SAFETY: EL0 `__fastfail` at PASSIVE_LEVEL before logging and termination.
     unsafe { super::enable_interrupts() };
@@ -922,26 +938,29 @@ const _: () = assert!(
 /// stack; takes `*mut Frame` (not `&mut`) so `KeUserModeCallback` / `NtContinue`
 /// can access `KTHREAD.TrapFrame` without violating Rust aliasing rules.
 pub(crate) unsafe fn syscall_dispatch(frame: *mut Frame) -> u8 {
-    // SAFETY: `frame` points to the live trap `Frame` on our kernel stack.
-    let (nr, user_sp, reg_args) = unsafe {
-        let mut a = [0usize; 8];
-        for (i, slot) in a.iter_mut().enumerate() {
-            *slot = (*frame).x[i] as usize;
-        }
-        (((*frame).esr & 0xFFFF) as u32, (*frame).sp, a)
-    };
+    // SAFETY: `frame` points to the live trap `Frame` on our kernel stack;
+    // no mutable reference to `frame` exists while reading the syscall arguments.
+    let frame_ref = unsafe { &*frame };
+    let mut reg_args = [0usize; 8];
+    for (i, slot) in reg_args.iter_mut().enumerate() {
+        *slot = crate::rt::usize_from_u64(frame_ref.x[i]);
+    }
+    let nr = (frame_ref.esr & 0xFFFF) as u32;
+    let user_sp = frame_ref.sp;
     let me = thread::current();
-    // SAFETY: `me` is the running thread; save and update its syscall metadata
-    // and trap frame pointer around service dispatch.
-    let (old_tf, old_mode) = unsafe {
-        let tf_slot = thread::object_field::<u64>(me, thread_layout::TRAP_FRAME);
-        let old_tf = tf_slot.read();
-        tf_slot.write(frame.addr() as u64);
-        thread::object_field::<u32>(me, thread_layout::SYSTEM_CALL_NUMBER).write(nr);
-        thread::object_field::<u64>(me, thread_layout::FIRST_ARGUMENT).write(reg_args[0] as u64);
-        let old_mode = thread::set_previous_mode(capture::PreviousMode::User);
-        (old_tf, old_mode)
-    };
+    let tf_slot = thread::object_field::<u64>(me, thread_layout::TRAP_FRAME);
+    // SAFETY: `me` is the running thread; read its previous `TrapFrame` pointer.
+    let old_tf = unsafe { tf_slot.read() };
+    // SAFETY: `me` is the running thread; publish the active syscall `Frame` pointer.
+    unsafe { tf_slot.write(frame.addr() as u64) };
+    let nr_slot = thread::object_field::<u32>(me, thread_layout::SYSTEM_CALL_NUMBER);
+    // SAFETY: `me` is the running thread; record its active system call number.
+    unsafe { nr_slot.write(nr) };
+    let arg0_slot = thread::object_field::<u64>(me, thread_layout::FIRST_ARGUMENT);
+    // SAFETY: `me` is the running thread; record its active first syscall argument.
+    unsafe { arg0_slot.write(reg_args[0] as u64) };
+    // SAFETY: entering an EL0 syscall; set `PreviousMode` to `User` and save prior value.
+    let old_mode = unsafe { thread::set_previous_mode(capture::PreviousMode::User) };
 
     let mut args = [0usize; MAX_SYSCALL_ARGS];
     args[..8].copy_from_slice(&reg_args);
@@ -959,7 +978,9 @@ pub(crate) unsafe fn syscall_dispatch(frame: *mut Frame) -> u8 {
         let extra = total - 8;
         let bytes = extra * 8;
         let user_src = user_sp;
-        let Some(range) = crate::memory::user::UserRange::new(user_src as usize, bytes) else {
+        let Some(range) =
+            crate::memory::user::UserRange::new(crate::rt::usize_from_u64(user_src), bytes)
+        else {
             return false;
         };
         // SAFETY: `total <= MAX_SYSCALL_ARGS` guarantees `args[8..]` has room
@@ -997,14 +1018,14 @@ pub(crate) unsafe fn syscall_dispatch(frame: *mut Frame) -> u8 {
                 }
             }
         };
-        u64::from(status as u32)
+        u64::from(status.cast_unsigned())
     } else if table_id == 1 {
         match syscall::shadow::lookup_shadow(nr) {
-            None => u64::from(STATUS_INVALID_SYSTEM_SERVICE as u32),
+            None => u64::from(STATUS_INVALID_SYSTEM_SERVICE.cast_unsigned()),
             Some(call) => {
                 if !copy_extra_stack_args(call.stack_args(), &mut args) {
                     drop(call);
-                    u64::from(STATUS_ACCESS_VIOLATION as u32)
+                    u64::from(STATUS_ACCESS_VIOLATION.cast_unsigned())
                 } else {
                     // SAFETY: `PreviousMode` is `UserMode`, arguments are copied,
                     // and `call` pins the `ShadowTable` snapshot through return.
@@ -1023,7 +1044,7 @@ pub(crate) unsafe fn syscall_dispatch(frame: *mut Frame) -> u8 {
             }
         }
     } else {
-        u64::from(STATUS_INVALID_SYSTEM_SERVICE as u32)
+        u64::from(STATUS_INVALID_SYSTEM_SERVICE.cast_unsigned())
     };
 
     // `NtCallbackReturn` path: all inner Rust frames (`svc::dispatch`,
@@ -1034,10 +1055,9 @@ pub(crate) unsafe fn syscall_dispatch(frame: *mut Frame) -> u8 {
         // `nk_trap_common` with IRQs masked.
         if let Some(saved_sp) = unsafe { pop_callback_frame_masked(me) } {
             // SAFETY: `frame` is live on `nk_trap_common`'s stack.
-            unsafe {
-                (*frame).x[0] = saved_sp;
-                (*frame).x[1] = u64::from(cb_status as u32);
-            }
+            unsafe { (*frame).x[0] = saved_sp };
+            // SAFETY: `frame` is live on `nk_trap_common`'s stack.
+            unsafe { (*frame).x[1] = u64::from(cb_status.cast_unsigned()) };
             return 2;
         }
     }
@@ -1062,27 +1082,29 @@ pub(crate) unsafe fn syscall_dispatch(frame: *mut Frame) -> u8 {
         // SAFETY: if a callback is active we return `2` straight to `nk_trap_common`.
         if let Some(saved_sp) = unsafe { pop_callback_frame_masked(me) } {
             // SAFETY: `frame` is live on `nk_trap_common`'s stack.
+            unsafe { (*frame).x[0] = saved_sp };
+            // SAFETY: `frame` is live on `nk_trap_common`'s stack.
             unsafe {
-                (*frame).x[0] = saved_sp;
-                (*frame).x[1] = u64::from(nk_ntabi::status::STATUS_THREAD_IS_TERMINATING as u32);
-            }
+                (*frame).x[1] =
+                    u64::from(nk_ntabi::status::STATUS_THREAD_IS_TERMINATING.cast_unsigned())
+            };
             return 2;
         }
-        // SAFETY: restore saved trap frame pointer and `PreviousMode` verbatim BEFORE exiting.
-        unsafe {
-            thread::set_previous_mode(old_mode);
-            thread::object_field::<u64>(me, thread_layout::TRAP_FRAME).write(old_tf);
-        }
+        // SAFETY: restore saved `PreviousMode` verbatim before exiting.
+        unsafe { thread::set_previous_mode(old_mode) };
+        let tf_slot = thread::object_field::<u64>(me, thread_layout::TRAP_FRAME);
+        // SAFETY: restore saved trap frame pointer verbatim before exiting.
+        unsafe { tf_slot.write(old_tf) };
         let exit_st = cur.exit_status();
         crate::process::user::notify_thread_exit(exit_st);
         // SAFETY: all syscall guards and SEH frames have unwound and no callback is active.
         unsafe { thread::exit() };
     }
 
-    // SAFETY: restore saved trap frame pointer and `PreviousMode` verbatim.
-    unsafe {
-        thread::set_previous_mode(old_mode);
-        thread::object_field::<u64>(me, thread_layout::TRAP_FRAME).write(old_tf);
-    }
+    // SAFETY: restore saved `PreviousMode` verbatim.
+    unsafe { thread::set_previous_mode(old_mode) };
+    let tf_slot = thread::object_field::<u64>(me, thread_layout::TRAP_FRAME);
+    // SAFETY: restore saved trap frame pointer verbatim.
+    unsafe { tf_slot.write(old_tf) };
     0
 }

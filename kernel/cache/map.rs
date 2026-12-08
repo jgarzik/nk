@@ -84,8 +84,7 @@ fn new_scm(
             pcm_used: LockedCell::new(false),
         },
     )?;
-    // SAFETY: `scm` is uniquely owned at its stable heap address and not yet published.
-    unsafe { scm.bcb_lock.init() };
+    scm.bcb_lock.init();
     let raw = scm.as_mut_ptr();
     let pcm_ptr = raw
         .wrapping_byte_add(core::mem::offset_of!(Scm, pcm))
@@ -308,7 +307,7 @@ unsafe fn initialize(
             let file_ref = unsafe { object::ObRef::<FILE_OBJECT>::new_typed(file) };
             create(scm, file_ref, sizes)
         } else {
-            extend_for(scm, sizes.AllocationSize as u64)
+            extend_for(scm, sizes.AllocationSize.cast_unsigned())
         }
     };
     if let Err(status) = result {
@@ -368,10 +367,12 @@ fn create(
     let raw_file = file.as_ptr();
     // SAFETY: `file` owns a live `FILE_OBJECT`.
     let write_access = unsafe { (*raw_file).WriteAccess } != 0;
-    let size = nk_cache::first_section_size(sizes.AllocationSize as u64, write_access);
+    let size = nk_cache::first_section_size(sizes.AllocationSize.cast_unsigned(), write_access);
     let section = section::create_cache_manager_section(&file, size).map_err(|status| {
-        nk_fsrtl::status::normalize(status as u32, STATUS_UNEXPECTED_MM_CREATE_ERR as u32)
-            as NTSTATUS
+        nk_fsrtl::status::normalize(
+            status.cast_unsigned(),
+            STATUS_UNEXPECTED_MM_CREATE_ERR.cast_unsigned(),
+        ) as NTSTATUS
     })?;
     let size = section.size();
     // SAFETY: the map is ours until it is no longer being created.
@@ -449,8 +450,10 @@ pub(crate) fn extend_for(scm: &Scm, allocation: u64) -> Result<(), NTSTATUS> {
     }
     let size = nk_cache::extended_section_size(allocation);
     let grown = section::extend_section(scm.section(), size).map_err(|status| {
-        nk_fsrtl::status::normalize(status as u32, STATUS_UNEXPECTED_MM_EXTEND_ERR as u32)
-            as NTSTATUS
+        nk_fsrtl::status::normalize(
+            status.cast_unsigned(),
+            STATUS_UNEXPECTED_MM_EXTEND_ERR.cast_unsigned(),
+        ) as NTSTATUS
     })?;
     vacb::grow_index(scm, grown)?;
     let mut m = MASTER.lock();
@@ -465,19 +468,27 @@ pub(crate) fn extend_for(scm: &Scm, allocation: u64) -> Result<(), NTSTATUS> {
 /// once, when the shared cache map is deleted (at once if the file was
 /// not cached).
 ///
+/// Uninitialize the private cache map of a live `ObRef<FILE_OBJECT>` with no
+/// truncation size or completion event.
+pub(crate) fn uninitialize_cache_map_ref(
+    file_ref: &crate::object::object::ObRef<FILE_OBJECT>,
+) -> bool {
+    // SAFETY: `file_ref` holds a live reference to the `FILE_OBJECT`.
+    unsafe { uninitialize_cache_map(file_ref.as_ptr(), None, core::ptr::null_mut()) }
+}
+
+/// Uninitialize the cache map for `file`.
+///
 /// # Safety
-/// `file` is a live file object; `truncate` null or readable; `event`
-/// null or an initialised `CACHE_UNINITIALIZE_EVENT` that stays valid
-/// until signalled. At `PASSIVE_LEVEL`.
-pub(crate) unsafe extern "C" fn CcUninitializeCacheMap(
+/// `file` is a live file object; `event` is null or a live
+/// `CACHE_UNINITIALIZE_EVENT` valid until signalled. At `PASSIVE_LEVEL`.
+unsafe fn uninitialize_cache_map(
     file: *mut FILE_OBJECT,
-    truncate: *const i64,
+    truncate: Option<i64>,
     event: *mut CACHE_UNINITIALIZE_EVENT,
-) -> u8 {
+) -> bool {
     crate::kcore::irql::expect_passive("CcUninitializeCacheMap");
-    // SAFETY: per the contract.
-    let truncate = (!truncate.is_null()).then(|| unsafe { truncate.read_unaligned() });
-    // SAFETY: `file` is a live `FILE_OBJECT` from `CcUninitializeCacheMap`.
+    // SAFETY: `file` is a live `FILE_OBJECT`.
     let sop_ptr = unsafe { (*file).SectionObjectPointer.cast() };
     // SAFETY: `sop_ptr` is null or a live `SECTION_OBJECT_POINTERS` attached to `file`.
     let sop = unsafe { section::Sop::from_driver(sop_ptr) };
@@ -563,10 +574,10 @@ pub(crate) unsafe extern "C" fn CcUninitializeCacheMap(
     let deleted = match outcome {
         None => {
             if let (Some(t), Some(sop)) = (truncate, sop) {
-                flush::purge_section(sop, Some((t as u64, 0)), false);
+                flush::purge_section(sop, Some((t.cast_unsigned(), 0)), false);
             }
             if !event.is_null() {
-                // SAFETY: the caller's event.
+                // SAFETY: the caller's event is live until signalled.
                 unsafe { signal(event) };
             }
             false
@@ -576,7 +587,7 @@ pub(crate) unsafe extern "C" fn CcUninitializeCacheMap(
             // `&Scm` reference survives into `delete`.
             unsafe { delete(scm_ptr) };
             if !event.is_null() {
-                // SAFETY: as above.
+                // SAFETY: the caller's event is live until signalled.
                 unsafe { signal(event) };
             }
             true
@@ -591,18 +602,33 @@ pub(crate) unsafe extern "C" fn CcUninitializeCacheMap(
         "uninitialize {file:p}: {}",
         if deleted { "deleted" } else { "kept" }
     ));
-    u8::from(deleted)
+    deleted
+}
+
+/// # Safety
+/// `file` is a live file object; `truncate` null or readable; `event`
+/// null or an initialised `CACHE_UNINITIALIZE_EVENT` that stays valid
+/// until signalled. At `PASSIVE_LEVEL`.
+pub(crate) unsafe extern "C" fn CcUninitializeCacheMap(
+    file: *mut FILE_OBJECT,
+    truncate: *const i64,
+    event: *mut CACHE_UNINITIALIZE_EVENT,
+) -> u8 {
+    // SAFETY: per the contract.
+    let truncate = (!truncate.is_null()).then(|| unsafe { truncate.read_unaligned() });
+    // SAFETY: per the contract.
+    u8::from(unsafe { uninitialize_cache_map(file, truncate, event) })
 }
 
 /// Signal an uninitialize event.
 ///
 /// # Safety
-/// `event` is a live `CACHE_UNINITIALIZE_EVENT`.
+/// `event` is a live `CACHE_UNINITIALIZE_EVENT` valid until signalled.
 unsafe fn signal(event: *mut CACHE_UNINITIALIZE_EVENT) {
     let ev = event
         .wrapping_byte_add(core::mem::offset_of!(CACHE_UNINITIALIZE_EVENT, Event))
         .cast();
-    // SAFETY: `event` is a live `CACHE_UNINITIALIZE_EVENT` from the caller.
+    // SAFETY: `event` is a live `CACHE_UNINITIALIZE_EVENT` valid until signalled.
     unsafe { crate::kcore::wait::set_event_raw(ev, 0) };
 }
 
@@ -644,7 +670,7 @@ pub(crate) unsafe fn delete(scm_ptr: *mut Scm) {
         if scm.flags() & flag::TRUNCATE_REQUIRED != 0 {
             flush::purge_section(
                 scm.sop,
-                Some((scm.file_size.peek_acquire() as u64, 0)),
+                Some((scm.file_size.peek_acquire().cast_unsigned(), 0)),
                 false,
             );
         }

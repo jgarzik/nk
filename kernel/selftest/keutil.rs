@@ -37,14 +37,14 @@ fn small_routines() -> Result<(), &'static str> {
         let mut mutex = core::mem::zeroed::<FAST_MUTEX>();
         let guarded = &raw mut mutex;
         mutex::KeInitializeGuardedMutex(guarded);
-        mutex::KeAcquireGuardedMutex(guarded);
+        mutex::ExAcquireFastMutex(guarded);
         let held = (
             irql::current(),
             (*guarded).Count.load(core::sync::atomic::Ordering::Relaxed),
             (*guarded).Owner.is_null(),
         );
         let again = mutex::ExTryToAcquireFastMutex(guarded);
-        mutex::KeReleaseGuardedMutex(guarded);
+        mutex::ExReleaseFastMutex(guarded);
         if held.0 != 1
             || held.2
             || again != 0
@@ -73,7 +73,7 @@ fn small_routines() -> Result<(), &'static str> {
             let before = RAN.load(Ordering::Acquire);
             (queued, before)
         });
-        dpc::KeFlushQueuedDpcs();
+        dpc::flush();
         if queued != 1 || before != 0 || RAN.load(Ordering::Acquire) != 1 || (*dpc).Importance != 2
         {
             return Err(
@@ -94,7 +94,7 @@ fn small_routines() -> Result<(), &'static str> {
             wait::wait(None, Some(-10_000));
         }
         timer::KeCancelTimer(&raw mut timer);
-        dpc::KeFlushQueuedDpcs();
+        dpc::flush();
         if was != 0 || RAN.load(Ordering::Acquire) != 17 {
             return Err("a coalescable timer did not expire and queue its DPC");
         }
@@ -103,7 +103,7 @@ fn small_routines() -> Result<(), &'static str> {
         let (mut first, mut second) = (0u64, 0u64);
         let unbiased = time::KeQueryUnbiasedInterruptTime();
         let precise = time::KeQueryInterruptTimePrecise(&raw mut first);
-        let later = time::KeQueryUnbiasedInterruptTimePrecise(&raw mut second);
+        let later = time::KeQueryInterruptTimePrecise(&raw mut second);
         if precise < unbiased || later < precise || second < first || first == 0 {
             return Err("the precise interrupt times do not go forward with the counter");
         }

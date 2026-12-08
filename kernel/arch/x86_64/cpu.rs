@@ -117,6 +117,28 @@ unsafe impl Sync for Shared {}
 
 /// The boot processor's area. It is needed before memory can be
 /// allocated; every other processor's is allocated.
+const TSS_IO_MAP_BASE: u16 = {
+    const { assert!(size_of::<Tss>() <= u16::MAX as usize) };
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "size_of::<Tss>() is compile-time asserted to fit in u16"
+    )]
+    {
+        size_of::<Tss>() as u16
+    }
+};
+
+const GDT_LIMIT: u16 = {
+    const { assert!(size_of::<[u64; 12]>() - 1 <= u16::MAX as usize) };
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "GDT byte limit (size_of::<[u64; 12]>() - 1) is compile-time asserted to fit in u16"
+    )]
+    {
+        (size_of::<[u64; 12]>() - 1) as u16
+    }
+};
+
 static BOOT_CPU: Shared = Shared(UnsafeCell::new(CpuArea {
     pcr: [0; PCR_SIZE],
     private: Private {
@@ -136,7 +158,7 @@ static BOOT_CPU: Shared = Shared(UnsafeCell::new(CpuArea {
         ist: [0; 7],
         reserved2: 0,
         reserved3: 0,
-        io_map_base: size_of::<Tss>() as u16,
+        io_map_base: TSS_IO_MAP_BASE,
     },
 }));
 
@@ -153,18 +175,25 @@ pub(crate) fn prepare(number: usize) -> bool {
         return false;
     };
     let area = memory::phys_to_virt(frames).cast::<CpuArea>();
-    // SAFETY: fresh, zeroed, page-aligned memory of the right size that
-    // nothing else references. Zero is a valid value for every field but
-    // the two written here.
+    let private_slot = area
+        .wrapping_byte_add(offset_of!(CpuArea, private))
+        .cast::<Private>();
+    // SAFETY: `area` points to fresh, zeroed, page-aligned memory of size
+    // `CpuArea` that nothing else references yet.
     unsafe {
-        (&raw mut (*area).private).write(Private {
+        private_slot.write(Private {
             kernel_rsp0: AtomicU64::new(0),
             user_rsp_scratch: AtomicU64::new(0),
             stack_base: AtomicU64::new(0),
             generic: PerCpu::new(),
         });
-        (&raw mut (*area).tss.io_map_base).write_unaligned(size_of::<Tss>() as u16);
     }
+    let io_map_slot = area
+        .wrapping_byte_add(offset_of!(CpuArea, tss) + offset_of!(Tss, io_map_base))
+        .cast::<u16>();
+    // SAFETY: `io_map_slot` points to the unaligned `tss.io_map_base` field of
+    // this newly allocated, exclusively owned `CpuArea`.
+    unsafe { io_map_slot.write_unaligned(TSS_IO_MAP_BASE) };
     AREAS[number].store(area, Ordering::Release);
     true
 }
@@ -189,49 +218,75 @@ pub(super) fn init(number: u32) {
         AREAS[number as usize].load(Ordering::Acquire)
     };
     assert!(!area.is_null(), "processor {number} has no area");
-    // SAFETY: only this processor touches its area during its own
-    // set-up, and the pointers written stay valid for ever: the area is
-    // never freed.
-    let pcr_addr = unsafe {
-        let pcr = (&raw mut (*area).pcr).cast::<u8>();
-        let tss = &raw mut (*area).tss;
-        (*tss).ist[usize::from(FAULT_IST) - 1] =
-            (&raw mut (*area).fault_stack) as u64 + FAULT_STACK_SIZE as u64;
-        (*tss).ist[usize::from(NMI_IST) - 1] =
-            (&raw mut (*area).nmi_stack) as u64 + FAULT_STACK_SIZE as u64;
-        (*tss).ist[usize::from(MC_IST) - 1] =
-            (&raw mut (*area).mc_stack) as u64 + FAULT_STACK_SIZE as u64;
+    let pcr = area
+        .wrapping_byte_add(offset_of!(CpuArea, pcr))
+        .cast::<u8>();
+    let tss = area
+        .wrapping_byte_add(offset_of!(CpuArea, tss))
+        .cast::<Tss>();
+    let fault_top =
+        area.wrapping_byte_add(offset_of!(CpuArea, fault_stack)) as u64 + FAULT_STACK_SIZE as u64;
+    let nmi_top =
+        area.wrapping_byte_add(offset_of!(CpuArea, nmi_stack)) as u64 + FAULT_STACK_SIZE as u64;
+    let mc_top =
+        area.wrapping_byte_add(offset_of!(CpuArea, mc_stack)) as u64 + FAULT_STACK_SIZE as u64;
+    // SAFETY: only this processor writes its own `CpuArea` during bring-up;
+    // the area is never freed so the IST stack pointers stay valid forever.
+    unsafe {
+        (*tss).ist[usize::from(FAULT_IST) - 1] = fault_top;
+    }
+    // SAFETY: only this processor writes its own TSS IST entries during bring-up.
+    unsafe {
+        (*tss).ist[usize::from(NMI_IST) - 1] = nmi_top;
+    }
+    // SAFETY: only this processor writes its own TSS IST entries during bring-up.
+    unsafe {
+        (*tss).ist[usize::from(MC_IST) - 1] = mc_top;
+    }
 
-        let tss_base = tss as u64;
-        let gdt = &mut (*area).gdt;
-        gdt[usize::from(KERNEL_CODE) / 8] = 0x0020_9B00_0000_0000; // 0x10: 64-bit code, ring 0
-        gdt[usize::from(KERNEL_DATA) / 8] = 0x0000_9300_0000_0000; // 0x18: data, ring 0
-        // 0x20: reserved not-present slot for `IA32_STAR`'s SYSRET base;
-        // compatibility mode is disabled (no WoW64).
-        gdt[usize::from(USER_CODE32 & !3) / 8] = 0;
-        gdt[usize::from(USER_DATA & !3) / 8] = 0x00CF_F300_0000_FFFF; // 0x28: data, ring 3
-        gdt[usize::from(USER_CODE64 & !3) / 8] = 0x0020_FB00_0000_0000; // 0x30: 64-bit code, ring 3
-        gdt[usize::from(TSS_SELECTOR) / 8] = (size_of::<Tss>() as u64 - 1)
-            | (tss_base & 0xFF_FFFF) << 16
-            | 0x89 << 40 // present, available 64-bit TSS
-            | (tss_base >> 24 & 0xFF) << 56;
-        gdt[usize::from(TSS_SELECTOR) / 8 + 1] = tss_base >> 32;
-        gdt[usize::from(USER_TEB & !3) / 8] = 0x00CF_F300_0000_FFFF; // 0x50: TEB/data, ring 3
+    let tss_base = tss as u64;
+    let gdt_ptr = area
+        .wrapping_byte_add(offset_of!(CpuArea, gdt))
+        .cast::<[u64; 12]>();
+    // SAFETY: only this processor accesses its own `gdt` array during bring-up.
+    let gdt = unsafe { &mut *gdt_ptr };
+    gdt[usize::from(KERNEL_CODE) / 8] = 0x0020_9B00_0000_0000; // 0x10: 64-bit code, ring 0
+    gdt[usize::from(KERNEL_DATA) / 8] = 0x0000_9300_0000_0000; // 0x18: data, ring 0
+    // 0x20: reserved not-present slot for `IA32_STAR`'s SYSRET base;
+    // compatibility mode is disabled (no WoW64).
+    gdt[usize::from(USER_CODE32 & !3) / 8] = 0;
+    gdt[usize::from(USER_DATA & !3) / 8] = 0x00CF_F300_0000_FFFF; // 0x28: data, ring 3
+    gdt[usize::from(USER_CODE64 & !3) / 8] = 0x0020_FB00_0000_0000; // 0x30: 64-bit code, ring 3
+    gdt[usize::from(TSS_SELECTOR) / 8] = (size_of::<Tss>() as u64 - 1)
+        | (tss_base & 0xFF_FFFF) << 16
+        | 0x89 << 40 // present, available 64-bit TSS
+        | (tss_base >> 24 & 0xFF) << 56;
+    gdt[usize::from(TSS_SELECTOR) / 8 + 1] = tss_base >> 32;
+    gdt[usize::from(USER_TEB & !3) / 8] = 0x00CF_F300_0000_FFFF; // 0x50: TEB/data, ring 3
 
-        pcr.add(PCR.self_ptr).cast::<u64>().write(pcr as u64);
-        pcr.add(PCR.current_prcb)
-            .cast::<u64>()
-            .write(pcr.add(PCR.prcb) as u64);
-        pcr.add(PCR.number).cast::<u32>().write(number);
-        if let Some(legacy) = PCR.legacy_number {
-            // One byte: enough for the 64 processors of a group.
-            pcr.add(legacy).write(number as u8);
-        }
+    let self_ptr_slot = pcr.wrapping_add(PCR.self_ptr).cast::<u64>();
+    // SAFETY: `self_ptr_slot` is within this processor's exclusively initialized PCR.
+    unsafe { self_ptr_slot.write(pcr as u64) };
+    let prcb_ptr_slot = pcr.wrapping_add(PCR.current_prcb).cast::<u64>();
+    let prcb_addr = pcr.wrapping_add(PCR.prcb) as u64;
+    // SAFETY: `prcb_ptr_slot` is within this processor's exclusively initialized PCR.
+    unsafe { prcb_ptr_slot.write(prcb_addr) };
+    let number_slot = pcr.wrapping_add(PCR.number).cast::<u32>();
+    // SAFETY: `number_slot` is within this processor's exclusively initialized PCR.
+    unsafe { number_slot.write(number) };
+    if let Some(legacy) = PCR.legacy_number {
+        let legacy_slot = pcr.wrapping_add(legacy);
+        let legacy_num = u8::try_from(number).expect("processor number exceeds legacy KPCR u8");
+        // SAFETY: one byte within this processor's PCR for the legacy processor number.
+        unsafe { legacy_slot.write(legacy_num) };
+    }
 
-        // Drivers use SSE, and the trap entry saves it: make sure it is
-        // on. CR0: no emulation, monitor the coprocessor, no lazy
-        // switching. CR4: PGE (global kernel pages survive CR3 switches),
-        // FXSAVE, and SSE exceptions enabled.
+    // Drivers use SSE, and the trap entry saves it: make sure it is
+    // on. CR0: no emulation, monitor the coprocessor, no lazy
+    // switching. CR4: PGE (global kernel pages survive CR3 switches),
+    // FXSAVE, and SSE exceptions enabled.
+    // SAFETY: enabling SSE/FXSAVE/PGE in CR0/CR4 is architectural CPU init on x86-64.
+    unsafe {
         core::arch::asm!(
             "mov {t}, cr0",
             "and {t}, {cr0_clear}",
@@ -244,8 +299,11 @@ pub(super) fn init(number: u32) {
             cr0_clear = const !0xCu64,
             options(nomem, nostack),
         );
-        super::xstate::detect_and_enable(number == 0);
-        if super::xstate::has_smep() {
+    }
+    super::xstate::detect_and_enable(number == 0);
+    if super::xstate::has_smep() {
+        // SAFETY: CPUID confirmed SMEP support; setting CR4.SMEP enforces user-page execute protection.
+        unsafe {
             core::arch::asm!(
                 "mov {t}, cr4",
                 "or {t}, {smep}",
@@ -255,7 +313,10 @@ pub(super) fn init(number: u32) {
                 options(nomem, nostack),
             );
         }
-        if super::xstate::has_smap() {
+    }
+    if super::xstate::has_smap() {
+        // SAFETY: CPUID confirmed SMAP support; setting CR4.SMAP and clearing AC enforces user-page access protection.
+        unsafe {
             core::arch::asm!(
                 "mov {t}, cr4",
                 "or {t}, {smap}",
@@ -266,14 +327,17 @@ pub(super) fn init(number: u32) {
                 options(nomem, nostack),
             );
         }
+    }
 
-        let pointer = TablePointer {
-            limit: (size_of::<[u64; 12]>() - 1) as u16,
-            base: gdt.as_ptr() as u64,
-        };
-        // Load the GDT, reload CS with a far return, then the data
-        // segments and the task register. Loading GS clears its base, so
-        // the PCR base is written last. CR8 = 0 is IRQL PASSIVE_LEVEL.
+    let pointer = TablePointer {
+        limit: GDT_LIMIT,
+        base: gdt.as_ptr() as u64,
+    };
+    // Load the GDT, reload CS with a far return, then the data
+    // segments and the task register. Loading GS clears its base, so
+    // the PCR base is written last. CR8 = 0 is IRQL PASSIVE_LEVEL.
+    // SAFETY: `pointer` references this processor's static/forever-lived GDT and TSS descriptors.
+    unsafe {
         core::arch::asm!(
             "lgdt [{ptr}]",
             "push {code}",
@@ -295,8 +359,8 @@ pub(super) fn init(number: u32) {
             tss = in(reg) u64::from(TSS_SELECTOR),
             tmp = out(reg) _,
         );
-        pcr as u64
-    };
+    }
+    let pcr_addr = pcr as u64;
     super::apic::wrmsr(MSR_GS_BASE, pcr_addr);
     // Enable SYSCALL/SYSRET (`IA32_EFER.SCE`) and programme STAR, LSTAR,
     // SFMASK, and an initial zero user GS base (`IA32_KERNEL_GS_BASE`).
@@ -360,10 +424,13 @@ pub(crate) fn current_thread() -> *mut u8 {
 
 /// This CPU's private state.
 fn private() -> &'static Private {
+    let slot = pcr()
+        .wrapping_add(offset_of!(CpuArea, private))
+        .cast::<Private>();
     // SAFETY: the PCR is the first field of this CPU's `CpuArea`, which
     // lives forever; `Private` is only ever accessed through shared
     // references and holds atomics.
-    unsafe { &*pcr().add(offset_of!(CpuArea, private)).cast::<Private>() }
+    unsafe { &*slot }
 }
 
 /// Record the kernel stack this processor now runs on: `bounds.base` for the
@@ -378,10 +445,13 @@ pub(crate) unsafe fn set_kernel_stack(bounds: crate::memory::stack::StackBounds)
     priv_.stack_base.store(bounds.base, Ordering::Relaxed);
     priv_.kernel_rsp0.store(bounds.top, Ordering::Relaxed);
     let area = pcr().cast::<CpuArea>();
+    let rsp0_slot = area
+        .wrapping_byte_add(offset_of!(CpuArea, tss) + offset_of!(Tss, rsp))
+        .cast::<u64>();
     // SAFETY: `pcr()` is the first field of this CPU's `CpuArea`, which lives
     // forever; only this processor writes its own `TSS.RSP0`.
     unsafe {
-        (&raw mut (*area).tss.rsp[0]).write_unaligned(bounds.top);
+        rsp0_slot.write_unaligned(bounds.top);
     }
 }
 
@@ -395,9 +465,10 @@ pub(crate) fn set_user_gs_base(base: u64) {
     let _irq = crate::arch::InterruptsOff::new();
     super::apic::wrmsr(MSR_KERNEL_GS_BASE, base);
     if let Some(off) = PCR.used_self {
+        let slot = pcr().wrapping_add(off).cast::<u64>();
         // SAFETY: with interrupts off, `pcr()` stays on this CPU for the
         // `KPCR.Used_Self` store.
-        unsafe { pcr().add(off).cast::<u64>().write(base) };
+        unsafe { slot.write(base) };
     }
 }
 
@@ -423,7 +494,13 @@ pub(crate) fn irql() -> u8 {
     let level: u64;
     // SAFETY: reading CR8 has no side effects.
     unsafe { core::arch::asm!("mov {}, cr8", out(reg) level, options(nomem, nostack)) };
-    level as u8
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "x86-64 CR8 holds a 4-bit task priority (0..=15) in bits 3:0"
+    )]
+    {
+        level as u8
+    }
 }
 
 /// Set the IRQL. The caller has checked the change is legal. Not

@@ -56,7 +56,7 @@ static ZERO_FRAME: BootOnce<memory::Pa> = BootOnce::new();
 fn map_view(phys: memory::Pa, pages: usize, flags: impl Fn(u32) -> Option<u32>) -> Option<u64> {
     let mut mapping = map::KernelMapping::reserve(pages)?;
     for page in 0..pages {
-        let rva = (page * PAGE_SIZE) as u32;
+        let rva = u32::try_from(page * PAGE_SIZE).ok()?;
         let constant = flags(rva).is_some_and(|f| f & nk_pe::SCN_MEM_WRITE == 0);
         let frame = if constant {
             phys.saturating_add(u64::from(rva))
@@ -104,7 +104,10 @@ impl ModuleView {
         // `drain_remove_module` / `unmap_view` from unmapping `self.module.view`
         // while `self` is borrowed; `map_view` mapped `size` immutable bytes.
         unsafe {
-            core::slice::from_raw_parts(self.module.view as *const u8, self.module.size as usize)
+            core::slice::from_raw_parts(
+                self.module.view as *const u8,
+                crate::rt::usize_from_u64(self.module.size),
+            )
         }
     }
 }
@@ -145,8 +148,7 @@ fn drain_remove_module(base: u64) -> Option<Module> {
 /// in the table of loaded images.
 pub(crate) fn init(info: &'static BootInfo) -> Result<(), &'static str> {
     BOOT.init(info);
-    // SAFETY: static storage for a mutex nothing has yet.
-    unsafe { LOADER.mutex.init() };
+    LOADER.mutex.init();
     let zero = memory::alloc_frames(1).ok_or("no memory for the frame of zeros")?;
     ZERO_FRAME.init(zero);
     let kernel_phys = memory::Pa::new(info.kernel_phys);
@@ -159,11 +161,11 @@ pub(crate) fn init(info: &'static BootInfo) -> Result<(), &'static str> {
     let first = unsafe {
         core::slice::from_raw_parts(
             memory::phys_to_virt(kernel_phys),
-            (info.kernel_size as usize).min(PAGE_SIZE),
+            crate::rt::usize_from_u64(info.kernel_size).min(PAGE_SIZE),
         )
     };
     let headers = nk_pe::image_headers(first).map_err(|_| "the kernel image has no headers")?;
-    let pages = (info.kernel_size as usize).div_ceil(PAGE_SIZE);
+    let pages = crate::rt::usize_from_u64(info.kernel_size).div_ceil(PAGE_SIZE);
     let view = map_view(kernel_phys, pages, |rva| {
         nk_pe::image_page_flags(first, rva)
     })
@@ -216,7 +218,7 @@ pub(crate) fn boot_file(name: &str) -> Option<&'static [u8]> {
     Some(unsafe {
         core::slice::from_raw_parts(
             memory::phys_to_virt(memory::Pa::new(m.phys)),
-            m.size as usize,
+            crate::rt::usize_from_u64(m.size),
         )
     })
 }
@@ -758,7 +760,11 @@ fn rollback_transaction(
             // SAFETY: `DllInitialize` succeeded for this library and every
             // image in the transaction is still mapped.
             unsafe {
-                seh::call_base(unload as usize, [0; 4], Unhandled::SystemThread);
+                seh::call_base(
+                    crate::rt::usize_from_u64(unload),
+                    [0; 4],
+                    Unhandled::SystemThread,
+                );
             }
         }
     }
@@ -825,9 +831,14 @@ fn commit_pending(pending: Vec<PendingInit>) -> Result<(), LoadError> {
             path.extend(SERVICES.encode_utf16().chain(stem.encode_utf16()));
             path.push(0);
             let bytes = (path.len() - 1) * 2;
+            let (Ok(length), Ok(max_length)) = (u16::try_from(bytes), u16::try_from(bytes + 2))
+            else {
+                rollback_transaction(initialized, entry, iter);
+                return Err(LoadError::NoMemory);
+            };
             let mut registry = UNICODE_STRING {
-                Length: bytes as u16,
-                MaximumLength: (bytes + 2) as u16,
+                Length: length,
+                MaximumLength: max_length,
                 Buffer: path.as_mut_ptr(),
             };
             // SAFETY: the export of that name of an image just mapped,
@@ -836,13 +847,18 @@ fn commit_pending(pending: Vec<PendingInit>) -> Result<(), LoadError> {
             // mutex is held, so nothing may be unwound through the call:
             // an exception the library lets out is unhandled, in the system
             // thread that loads images.
-            let status = unsafe {
+            let raw_status = unsafe {
                 seh::call_base(
-                    initialize as usize,
+                    crate::rt::usize_from_u64(initialize),
                     [(&raw mut registry).addr(), 0, 0, 0],
                     Unhandled::SystemThread,
-                ) as u32 as NTSTATUS
+                )
             };
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "NTSTATUS is returned in the low 32 bits of the ABI return register"
+            )]
+            let status = (raw_status as u32).cast_signed();
             if !nt_success(status) {
                 let err = LoadError::LibraryFailed {
                     module: name.into(),
@@ -939,7 +955,7 @@ pub(crate) fn load_boot(name: &str, file: &[u8]) -> Result<Image, LoadError> {
             if let Some(entry) = entry {
                 return Ok(Image {
                     base: module.base,
-                    size: module.size as usize,
+                    size: crate::rt::usize_from_u64(module.size),
                     entry,
                     phys: memory::Pa::ZERO,
                     pages: 0,
@@ -982,7 +998,7 @@ fn validate_headers(pe: &Pe<'_>) -> Result<nk_pe::Headers, LoadError> {
     if h.section_alignment == 0 || !h.section_alignment.is_power_of_two() {
         return Err(LoadError::Unaligned);
     }
-    if h.section_alignment < PAGE_SIZE as u32 {
+    if (h.section_alignment as usize) < PAGE_SIZE {
         if h.section_alignment != h.file_alignment {
             return Err(LoadError::Unaligned);
         }
@@ -1015,7 +1031,10 @@ pub(crate) fn discard_init(image: &Image) {
             return;
         }
         let view_bytes = view.bytes();
-        for rva in (0..image.size as u32).step_by(PAGE_SIZE) {
+        let Ok(image_size) = u32::try_from(image.size) else {
+            return;
+        };
+        for rva in (0..image_size).step_by(PAGE_SIZE) {
             if !nk_pe::image_page_has_discardable_init(view_bytes, rva) {
                 continue;
             }
@@ -1611,7 +1630,10 @@ fn load_session_inner(
             return Err(LoadError::NoMemory);
         };
         for i in 0..pages {
-            let rva = (i * PAGE_SIZE) as u32;
+            let Ok(rva) = u32::try_from(i * PAGE_SIZE) else {
+                memory::session::unmap_session_image_range(pdpt, base, i);
+                return Err(LoadError::ImageTooLarge);
+            };
             if let Some(flags) = pe.page_flags(rva) {
                 let prot = Prot {
                     write: flags & nk_pe::SCN_MEM_WRITE != 0,
@@ -1818,13 +1840,18 @@ fn drop_importer(base: u64) {
     // SAFETY: the export called `DllUnload` of a loaded library, which
     // has the signature every library's `DllUnload` has. As for
     // `DllInitialize`, the load mutex is held and the call is a base.
-    let status = unsafe {
+    let raw_status = unsafe {
         seh::call(
-            routine as usize,
+            crate::rt::usize_from_u64(routine),
             [0; 4],
             &Guard::Base(Unhandled::SystemThread),
-        ) as u32 as NTSTATUS
+        )
     };
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "NTSTATUS is returned in the low 32 bits of the ABI return register"
+    )]
+    let status = (raw_status as u32).cast_signed();
     if !nt_success(status) {
         MODULES.lock().cancel_unload(base);
         kprintln!("ldr: a library's DllUnload failed, status {status:#010x}: it stays loaded");

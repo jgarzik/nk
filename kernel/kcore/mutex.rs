@@ -24,7 +24,7 @@ use super::{irql, thread, wait};
 use crate::arch;
 use crate::object::object::ObRef;
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicI16, AtomicI32, Ordering};
+use core::sync::atomic::{AtomicI16, Ordering};
 use nk_ntabi::ke::{DISPATCHER_HEADER, FAST_MUTEX, KMUTANT, LIST_ENTRY, MUTANT_OBJECT};
 use nk_ntabi::pcr::APC_LEVEL;
 use nk_ntabi::thread::{KERNEL_APC_DISABLE, MUTANT_LIST_HEAD};
@@ -42,16 +42,25 @@ impl MutantListLock {
     /// # Safety
     /// `head` and `entry` are live `LIST_ENTRY` nodes; `entry` is not currently linked.
     unsafe fn link(&mut self, head: *mut LIST_ENTRY, entry: *mut LIST_ENTRY) {
-        // SAFETY: `head` and `entry` are live nodes and `&mut self` holds `MUTANT_LIST_LOCK`.
+        let head_blink = head
+            .wrapping_byte_add(core::mem::offset_of!(LIST_ENTRY, Blink))
+            .cast::<*mut LIST_ENTRY>();
+        // SAFETY: `head` is a live circular list head and `&mut self` holds `MUTANT_LIST_LOCK`.
+        let last = unsafe { head_blink.read() };
+        // SAFETY: `entry` is an unlinked live node and `&mut self` holds `MUTANT_LIST_LOCK`.
         unsafe {
-            let last = (*head).Blink;
             entry.write(LIST_ENTRY {
                 Flink: head,
                 Blink: last,
             });
-            (&raw mut (*last).Flink).write(entry);
-            (&raw mut (*head).Blink).write(entry);
         }
+        let last_flink = last
+            .wrapping_byte_add(core::mem::offset_of!(LIST_ENTRY, Flink))
+            .cast::<*mut LIST_ENTRY>();
+        // SAFETY: `last` is a live tail node and `&mut self` holds `MUTANT_LIST_LOCK`.
+        unsafe { last_flink.write(entry) };
+        // SAFETY: updating `head.Blink` under `MUTANT_LIST_LOCK`.
+        unsafe { head_blink.write(entry) };
     }
 
     /// Unlink `entry` from its owner's `MutantListHead` if still linked,
@@ -61,12 +70,21 @@ impl MutantListLock {
     /// `entry` is a live `KMUTANT.MutantListEntry`.
     unsafe fn unlink(&mut self, entry: *mut LIST_ENTRY) {
         // SAFETY: `entry` is a live node and `&mut self` holds `MUTANT_LIST_LOCK`.
+        let LIST_ENTRY { Flink, Blink } = unsafe { entry.read() };
+        if !Blink.is_null() && !Flink.is_null() {
+            let blink_flink = Blink
+                .wrapping_byte_add(core::mem::offset_of!(LIST_ENTRY, Flink))
+                .cast::<*mut LIST_ENTRY>();
+            let flink_blink = Flink
+                .wrapping_byte_add(core::mem::offset_of!(LIST_ENTRY, Blink))
+                .cast::<*mut LIST_ENTRY>();
+            // SAFETY: `Blink` is a live neighbor and `&mut self` holds `MUTANT_LIST_LOCK`.
+            unsafe { blink_flink.write(Flink) };
+            // SAFETY: `Flink` is a live neighbor and `&mut self` holds `MUTANT_LIST_LOCK`.
+            unsafe { flink_blink.write(Blink) };
+        }
+        // SAFETY: clearing `entry`'s links under `MUTANT_LIST_LOCK`.
         unsafe {
-            let LIST_ENTRY { Flink, Blink } = entry.read();
-            if !Blink.is_null() && !Flink.is_null() {
-                (&raw mut (*Blink).Flink).write(Flink);
-                (&raw mut (*Flink).Blink).write(Blink);
-            }
             entry.write(LIST_ENTRY {
                 Flink: core::ptr::null_mut(),
                 Blink: core::ptr::null_mut(),
@@ -114,63 +132,81 @@ pub(crate) unsafe fn init_thread(thread: *mut thread::Thread) {
 /// `thread` is a thread that has ended and not yet been freed.
 pub(crate) unsafe fn check_none_held(thread: *mut thread::Thread) {
     let head = mutant_list(thread);
-    // SAFETY: per the contract.
-    unsafe {
-        loop {
-            // Inspect `MutantListHead` under `MUTANT_LIST_LOCK` and pin any
-            // user-mode OB mutant (`ApcDisable == 0`) with `ObRef::try_new`
-            // before dropping `MUTANT_LIST_LOCK` so `delete_mutant` on another
-            // CPU cannot free the mutant before we take its `ObjectLock`.
-            let pinned: Option<ObRef<KMUTANT>> = {
-                let mut g = MUTANT_LIST_LOCK.lock();
-                let entry = (*head).Flink;
-                if entry == head {
-                    break;
+    let head_flink = head
+        .wrapping_byte_add(core::mem::offset_of!(LIST_ENTRY, Flink))
+        .cast::<*mut LIST_ENTRY>();
+    loop {
+        // Inspect `MutantListHead` under `MUTANT_LIST_LOCK` and pin any
+        // user-mode OB mutant (`ApcDisable == 0`) with `ObRef::try_new`
+        // before dropping `MUTANT_LIST_LOCK` so `delete_mutant` on another
+        // CPU cannot free the mutant before we take its `ObjectLock`.
+        let pinned: Option<ObRef<KMUTANT>> = {
+            let mut g = MUTANT_LIST_LOCK.lock();
+            // SAFETY: `thread` has ended and not yet been freed; `MUTANT_LIST_LOCK` is held.
+            let entry = unsafe { head_flink.read() };
+            if entry == head {
+                break;
+            }
+            let mutant = entry
+                .wrapping_byte_sub(core::mem::offset_of!(KMUTANT, MutantListEntry))
+                .cast::<KMUTANT>();
+            let apc_disable_slot = mutant
+                .wrapping_byte_add(core::mem::offset_of!(KMUTANT, ApcDisable))
+                .cast::<u8>();
+            // SAFETY: `mutant` is linked under `MUTANT_LIST_LOCK` so it cannot be freed yet.
+            if unsafe { apc_disable_slot.read() } != 0 {
+                crate::debug::bugcheck(format_args!(
+                    "0x0000004E THREAD_TERMINATE_HELD_MUTEX: a thread ended holding a mutex"
+                ));
+            }
+            // User-mode mutants (`ApcDisable == 0`) are always `MUTANT_TYPE` OB objects.
+            // SAFETY: `mutant` is a live `MUTANT_TYPE` OB object pinned under `MUTANT_LIST_LOCK`.
+            match unsafe { ObRef::<KMUTANT>::try_new_typed(mutant) } {
+                Some(mref) => Some(mref),
+                None => {
+                    // Refcount already hit zero: `delete_mutant` is racing on
+                    // another CPU to unlink and free this mutant. Unlink it now
+                    // under `MUTANT_LIST_LOCK` and move on without touching it
+                    // after releasing the lock.
+                    // SAFETY: `entry` is linked on `head` and `MUTANT_LIST_LOCK` is held.
+                    unsafe { g.unlink(entry) };
+                    None
                 }
-                let mutant = entry
-                    .cast::<u8>()
-                    .sub(core::mem::offset_of!(KMUTANT, MutantListEntry))
-                    .cast::<KMUTANT>();
-                if (&raw const (*mutant).ApcDisable).read() != 0 {
-                    crate::debug::bugcheck(format_args!(
-                        "0x0000004E THREAD_TERMINATE_HELD_MUTEX: a thread ended holding a mutex"
-                    ));
-                }
-                // User-mode mutants (`ApcDisable == 0`) are always `MUTANT_TYPE` OB objects.
-                match ObRef::<KMUTANT>::try_new_typed(mutant) {
-                    Some(mref) => Some(mref),
-                    None => {
-                        // Refcount already hit zero: `delete_mutant` is racing on
-                        // another CPU to unlink and free this mutant. Unlink it now
-                        // under `MUTANT_LIST_LOCK` and move on without touching it
-                        // after releasing the lock.
-                        g.unlink(entry);
-                        None
-                    }
-                }
-            };
-            let Some(mref) = pinned else {
-                continue;
-            };
-            let mutant = mref.as_ptr();
-            let header = mutant.cast::<DISPATCHER_HEADER>();
-            let woken = {
-                let lock = ObjectLock::take(header);
-                if (&raw const (*mutant).OwnerThread).read().cast() != thread {
-                    object::Woken::none()
-                } else {
-                    MUTANT_LIST_LOCK
-                        .lock()
-                        .unlink(&raw mut (*mutant).MutantListEntry);
-                    (&raw mut (*mutant).OwnerThread).write(core::ptr::null_mut());
-                    (&raw mut (*mutant).MutantFlags).write(1);
-                    lock.set_signal_state(1);
-                    lock.satisfy()
-                }
-            };
-            woken.ready();
-            drop(mref);
-        }
+            }
+        };
+        let Some(mref) = pinned else {
+            continue;
+        };
+        let mutant = mref.as_ptr();
+        let header = mutant.cast::<DISPATCHER_HEADER>();
+        let owner_slot = mutant
+            .wrapping_byte_add(core::mem::offset_of!(KMUTANT, OwnerThread))
+            .cast::<*mut c_void>();
+        let flags_slot = mutant
+            .wrapping_byte_add(core::mem::offset_of!(KMUTANT, MutantFlags))
+            .cast::<u8>();
+        let list_entry = mutant
+            .wrapping_byte_add(core::mem::offset_of!(KMUTANT, MutantListEntry))
+            .cast::<LIST_ENTRY>();
+        let woken = {
+            // SAFETY: `mref` keeps `mutant` alive while `ObjectLock` is held.
+            let lock = unsafe { ObjectLock::take(header) };
+            // SAFETY: `lock` holds `ObjectLock` on the pinned `mutant`.
+            if unsafe { owner_slot.read() }.cast() != thread {
+                object::Woken::none()
+            } else {
+                // SAFETY: `MUTANT_LIST_LOCK` is held and `list_entry` belongs to pinned `mutant`.
+                unsafe { MUTANT_LIST_LOCK.lock().unlink(list_entry) };
+                // SAFETY: `lock` holds `ObjectLock` on the pinned `mutant`.
+                unsafe { owner_slot.write(core::ptr::null_mut()) };
+                // SAFETY: `lock` holds `ObjectLock` on the pinned `mutant`.
+                unsafe { flags_slot.write(1) };
+                lock.set_signal_state(1);
+                lock.satisfy()
+            }
+        };
+        woken.ready();
+        drop(mref);
     }
 }
 
@@ -183,21 +219,31 @@ pub(crate) unsafe fn check_none_held(thread: *mut thread::Thread) {
 pub(crate) unsafe extern "C" fn delete_mutant(body: *mut c_void) {
     let mutant = body.cast::<KMUTANT>();
     let header = body.cast::<DISPATCHER_HEADER>();
-    // SAFETY: per the contract. Refcount is zero so no live waiter holds a
-    // reference; do not call `object::satisfy` (which would hand ownership of
-    // freeing memory to another thread).
-    unsafe {
-        let lock = ObjectLock::take(header);
-        if (&raw const (*mutant).OwnerThread).read().is_null() {
-            return;
-        }
-        MUTANT_LIST_LOCK
-            .lock()
-            .unlink(&raw mut (*mutant).MutantListEntry);
-        (&raw mut (*mutant).OwnerThread).write(core::ptr::null_mut());
-        (&raw mut (*mutant).MutantFlags).write(1);
-        lock.set_signal_state(1);
+    let owner_slot = mutant
+        .wrapping_byte_add(core::mem::offset_of!(KMUTANT, OwnerThread))
+        .cast::<*mut c_void>();
+    let flags_slot = mutant
+        .wrapping_byte_add(core::mem::offset_of!(KMUTANT, MutantFlags))
+        .cast::<u8>();
+    let list_entry = mutant
+        .wrapping_byte_add(core::mem::offset_of!(KMUTANT, MutantListEntry))
+        .cast::<LIST_ENTRY>();
+    // Refcount is zero so no live waiter holds a reference; do not call
+    // `object::satisfy` (which would hand ownership of freeing memory to
+    // another thread).
+    // SAFETY: `body` is a live `KMUTANT` being torn down by its delete procedure.
+    let lock = unsafe { ObjectLock::take(header) };
+    // SAFETY: `lock` holds `ObjectLock` on `mutant`.
+    if unsafe { owner_slot.read() }.is_null() {
+        return;
     }
+    // SAFETY: `MUTANT_LIST_LOCK` is held and `list_entry` belongs to `mutant`.
+    unsafe { MUTANT_LIST_LOCK.lock().unlink(list_entry) };
+    // SAFETY: `lock` holds `ObjectLock` on `mutant`.
+    unsafe { owner_slot.write(core::ptr::null_mut()) };
+    // SAFETY: `lock` holds `ObjectLock` on `mutant`.
+    unsafe { flags_slot.write(1) };
+    lock.set_signal_state(1);
 }
 
 /// The thread that owns a mutex, or null.
@@ -205,8 +251,11 @@ pub(crate) unsafe extern "C" fn delete_mutant(body: *mut c_void) {
 /// # Safety
 /// `mutant` is live and its lock is held.
 pub(crate) unsafe fn owner(mutant: *mut KMUTANT) -> *mut thread::Thread {
-    // SAFETY: per the contract.
-    unsafe { (&raw const (*mutant).OwnerThread).read().cast() }
+    let owner_slot = mutant
+        .wrapping_byte_add(core::mem::offset_of!(KMUTANT, OwnerThread))
+        .cast::<*mut c_void>();
+    // SAFETY: caller guarantees `mutant` is live and its lock is held.
+    unsafe { owner_slot.read() }.cast()
 }
 
 /// True if `mutant` is currently marked abandoned (`MutantFlags & 1 != 0`).
@@ -214,8 +263,11 @@ pub(crate) unsafe fn owner(mutant: *mut KMUTANT) -> *mut thread::Thread {
 /// # Safety
 /// `mutant` is live and its lock is held.
 pub(crate) unsafe fn is_abandoned(mutant: *mut KMUTANT) -> bool {
-    // SAFETY: per the contract.
-    unsafe { ((&raw const (*mutant).MutantFlags).read() & 1) != 0 }
+    let flags_slot = mutant
+        .wrapping_byte_add(core::mem::offset_of!(KMUTANT, MutantFlags))
+        .cast::<u8>();
+    // SAFETY: caller guarantees `mutant` is live and its lock is held.
+    (unsafe { flags_slot.read() } & 1) != 0
 }
 
 /// `thread` takes the mutex, for the first time or again. Returns `true` if
@@ -231,44 +283,67 @@ pub(crate) unsafe fn taken(mutant: *mut KMUTANT, thread: *mut thread::Thread) ->
         !thread.is_null(),
         "ke::mutex::taken requires a non-null owning thread"
     );
-    // SAFETY: per the contract; caller holds the mutant's `ObjectLock`, and
-    // `MutantListHead` is serialized by `MUTANT_LIST_LOCK`.
+    // SAFETY: caller holds `mutant`'s `ObjectLock` on a live `KMUTANT`.
+    let prev = unsafe { (*mutant).Header.SignalState.fetch_sub(1, Ordering::Release) };
+    if prev != 1 {
+        // Its owner took it again.
+        return false;
+    }
+    let flags_slot = mutant
+        .wrapping_byte_add(core::mem::offset_of!(KMUTANT, MutantFlags))
+        .cast::<u8>();
+    let owner_slot = mutant
+        .wrapping_byte_add(core::mem::offset_of!(KMUTANT, OwnerThread))
+        .cast::<*mut c_void>();
+    let apc_disable_slot = mutant
+        .wrapping_byte_add(core::mem::offset_of!(KMUTANT, ApcDisable))
+        .cast::<u8>();
+    let list_entry = mutant
+        .wrapping_byte_add(core::mem::offset_of!(KMUTANT, MutantListEntry))
+        .cast::<LIST_ENTRY>();
+    // SAFETY: caller holds `mutant`'s `ObjectLock`.
+    let flags = unsafe { flags_slot.read() };
+    let abandoned = (flags & 1) != 0;
+    if abandoned {
+        // SAFETY: caller holds `mutant`'s `ObjectLock`.
+        unsafe { flags_slot.write(flags & !1) };
+    }
+    // SAFETY: caller holds `mutant`'s `ObjectLock`.
+    unsafe { owner_slot.write(thread.cast()) };
+    // SAFETY: caller holds `mutant`'s `ObjectLock`.
+    let disable_delta = i16::from(unsafe { apc_disable_slot.read() });
+    // SAFETY: `thread` is live and either running or claimed by the caller.
+    let disable_slot = unsafe { apc_disable(thread) };
+    disable_slot.fetch_sub(disable_delta, Ordering::Relaxed);
+    // SAFETY: `MUTANT_LIST_LOCK` serializes `MutantListHead` and `list_entry` is unlinked.
     unsafe {
-        if (*mutant).Header.SignalState.fetch_sub(1, Ordering::Release) != 1 {
-            // Its owner took it again.
-            return false;
-        }
-        let flags = (&raw const (*mutant).MutantFlags).read();
-        let abandoned = (flags & 1) != 0;
-        if abandoned {
-            (&raw mut (*mutant).MutantFlags).write(flags & !1);
-        }
-        (&raw mut (*mutant).OwnerThread).write(thread.cast());
-        apc_disable(thread).fetch_sub(
-            i16::from((&raw const (*mutant).ApcDisable).read()),
-            Ordering::Relaxed,
-        );
         MUTANT_LIST_LOCK
             .lock()
-            .link(mutant_list(thread), &raw mut (*mutant).MutantListEntry);
-        abandoned
-    }
+            .link(mutant_list(thread), list_entry)
+    };
+    abandoned
+}
+
+/// Initialize a kernel mutex (`KMUTANT` with `ApcDisable = 1`).
+pub(crate) fn init_kernel_mutex(mutex: &mut core::mem::MaybeUninit<KMUTANT>) {
+    let raw = mutex.as_mut_ptr();
+    // SAFETY: `raw` is exclusive writable storage for a `KMUTANT`.
+    unsafe { init_mutant(raw, false) };
+    let apc_disable_slot = raw
+        .wrapping_byte_add(core::mem::offset_of!(KMUTANT, ApcDisable))
+        .cast::<u8>();
+    // SAFETY: `raw` is exclusive writable storage for a `KMUTANT`.
+    unsafe { apc_disable_slot.write(1) };
 }
 
 /// [`KeInitializeMutex`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-keinitializemutex).
 ///
 /// # Safety
 /// `mutex` points to writable storage for a `KMUTANT`.
+#[deprecated(note = "NT export shim; interior code must call `kcore::mutex::init_kernel_mutex`")]
 pub(crate) unsafe extern "C" fn KeInitializeMutex(mutex: *mut KMUTANT, _level: u32) {
     // SAFETY: per the contract.
-    unsafe {
-        mutex.cast::<u8>().write_bytes(0, size_of::<KMUTANT>());
-        let header = &raw mut (*mutex).Header;
-        (*header).Type.store(MUTANT_OBJECT, Ordering::Relaxed);
-        (*header).SignalState.store(1, Ordering::Relaxed);
-        object::init_wait_list(header);
-        (&raw mut (*mutex).ApcDisable).write(1);
-    }
+    init_kernel_mutex(unsafe { &mut *mutex.cast::<core::mem::MaybeUninit<KMUTANT>>() });
 }
 
 /// [`KeReleaseMutex`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kereleasemutex).
@@ -278,39 +353,15 @@ pub(crate) unsafe extern "C" fn KeInitializeMutex(mutex: *mut KMUTANT, _level: u
 ///
 /// # Safety
 /// `mutex` is a live, initialised `KMUTANT`.
+#[deprecated(note = "NT export shim; interior code must call `kcore::mutex::try_release_mutant`")]
 pub(crate) unsafe extern "C" fn KeReleaseMutex(mutex: *mut KMUTANT, _wait: u8) -> i32 {
-    let me = thread::current();
     // SAFETY: per the contract.
-    unsafe {
-        let header = mutex.cast::<DISPATCHER_HEADER>();
-        let mut released = 0;
-        let (previous, woken) = {
-            let lock = ObjectLock::take(header);
-            if owner(mutex) != me {
-                crate::debug::bugcheck(format_args!(
-                    "0x0000001E KMODE_EXCEPTION_NOT_HANDLED: STATUS_MUTANT_NOT_OWNED \
-                     (a mutex released by a thread that does not own it)"
-                ));
-            }
-            let previous = lock.add_signal_state(1);
-            if previous != 0 {
-                // Still held: its owner took it more than once.
-                (previous, object::Woken::none())
-            } else {
-                (&raw mut (*mutex).OwnerThread).write(core::ptr::null_mut());
-                MUTANT_LIST_LOCK
-                    .lock()
-                    .unlink(&raw mut (*mutex).MutantListEntry);
-                released = i16::from((&raw const (*mutex).ApcDisable).read());
-                (previous, lock.satisfy())
-            }
-        };
-        woken.ready();
-        // The owner's kernel APCs, held back while it held the mutex,
-        // may run now: the counter is the thread's own, so it is given
-        // back with the mutex's lock dropped.
-        super::apc::kernel_disable_raised(released);
-        previous
+    match unsafe { try_release_mutant(mutex) } {
+        Ok(previous) => previous,
+        Err(_) => crate::debug::bugcheck(format_args!(
+            "0x0000001E KMODE_EXCEPTION_NOT_HANDLED: STATUS_MUTANT_NOT_OWNED \
+             (a mutex released by a thread that does not own it)"
+        )),
     }
 }
 
@@ -321,18 +372,27 @@ pub(crate) unsafe extern "C" fn KeReleaseMutex(mutex: *mut KMUTANT, _wait: u8) -
 /// # Safety
 /// `mutant` points to writable storage for a `KMUTANT`.
 pub(crate) unsafe fn init_mutant(mutant: *mut KMUTANT, initial_owner: bool) {
-    // SAFETY: per the contract.
-    unsafe {
-        mutant.cast::<u8>().write_bytes(0, size_of::<KMUTANT>());
-        let header = &raw mut (*mutant).Header;
-        (*header).Type.store(MUTANT_OBJECT, Ordering::Relaxed);
-        (*header).SignalState.store(1, Ordering::Relaxed);
-        object::init_wait_list(header);
-        (&raw mut (*mutant).ApcDisable).write(0);
-        if initial_owner {
-            let _lock = ObjectLock::take(header);
-            taken(mutant, thread::current());
-        }
+    let header = mutant
+        .wrapping_byte_add(core::mem::offset_of!(KMUTANT, Header))
+        .cast::<DISPATCHER_HEADER>();
+    let apc_disable_slot = mutant
+        .wrapping_byte_add(core::mem::offset_of!(KMUTANT, ApcDisable))
+        .cast::<u8>();
+    // SAFETY: caller guarantees `mutant` points to writable `KMUTANT` storage.
+    unsafe { mutant.cast::<u8>().write_bytes(0, size_of::<KMUTANT>()) };
+    // SAFETY: `header` lies within the caller's writable `KMUTANT` storage.
+    unsafe { (*header).Type.store(MUTANT_OBJECT, Ordering::Relaxed) };
+    // SAFETY: `header` lies within the caller's writable `KMUTANT` storage.
+    unsafe { (*header).SignalState.store(1, Ordering::Relaxed) };
+    // SAFETY: `header` lies within the caller's writable `KMUTANT` storage.
+    unsafe { object::init_wait_list(header) };
+    // SAFETY: `apc_disable_slot` lies within the caller's writable `KMUTANT` storage.
+    unsafe { apc_disable_slot.write(0) };
+    if initial_owner {
+        // SAFETY: `header` was just initialized above.
+        let _lock = unsafe { ObjectLock::take(header) };
+        // SAFETY: `_lock` holds `mutant`'s `ObjectLock` and `thread::current()` is live.
+        unsafe { taken(mutant, thread::current()) };
     }
 }
 
@@ -345,33 +405,42 @@ pub(crate) unsafe fn try_release_mutant(
     mutant: *mut KMUTANT,
 ) -> Result<i32, nk_ntabi::status::NTSTATUS> {
     let me = thread::current();
-    // SAFETY: per the contract.
-    unsafe {
-        let header = mutant.cast::<DISPATCHER_HEADER>();
-        let mut released = 0;
-        let (previous, woken) = {
-            let lock = ObjectLock::take(header);
-            if owner(mutant) != me {
-                return Err(nk_ntabi::status::STATUS_MUTANT_NOT_OWNED);
-            }
-            let previous = lock.add_signal_state(1);
-            if previous != 0 {
-                (previous, object::Woken::none())
-            } else {
-                (&raw mut (*mutant).OwnerThread).write(core::ptr::null_mut());
-                MUTANT_LIST_LOCK
-                    .lock()
-                    .unlink(&raw mut (*mutant).MutantListEntry);
-                released = i16::from((&raw const (*mutant).ApcDisable).read());
-                (previous, lock.satisfy())
-            }
-        };
-        woken.ready();
-        if released != 0 {
-            super::apc::kernel_disable_raised(released);
+    let header = mutant.cast::<DISPATCHER_HEADER>();
+    let owner_slot = mutant
+        .wrapping_byte_add(core::mem::offset_of!(KMUTANT, OwnerThread))
+        .cast::<*mut c_void>();
+    let list_entry = mutant
+        .wrapping_byte_add(core::mem::offset_of!(KMUTANT, MutantListEntry))
+        .cast::<LIST_ENTRY>();
+    let apc_disable_slot = mutant
+        .wrapping_byte_add(core::mem::offset_of!(KMUTANT, ApcDisable))
+        .cast::<u8>();
+    let mut released = 0;
+    let (previous, woken) = {
+        // SAFETY: caller guarantees `mutant` is a live, initialized `KMUTANT`.
+        let lock = unsafe { ObjectLock::take(header) };
+        // SAFETY: `lock` holds `ObjectLock` on `mutant`.
+        if unsafe { owner(mutant) } != me {
+            return Err(nk_ntabi::status::STATUS_MUTANT_NOT_OWNED);
         }
-        Ok(previous)
+        let previous = lock.add_signal_state(1);
+        if previous != 0 {
+            (previous, object::Woken::none())
+        } else {
+            // SAFETY: `lock` holds `ObjectLock` on `mutant`.
+            unsafe { owner_slot.write(core::ptr::null_mut()) };
+            // SAFETY: `MUTANT_LIST_LOCK` is held and `list_entry` belongs to `mutant`.
+            unsafe { MUTANT_LIST_LOCK.lock().unlink(list_entry) };
+            // SAFETY: `lock` holds `ObjectLock` on `mutant`.
+            released = i16::from(unsafe { apc_disable_slot.read() });
+            (previous, lock.satisfy())
+        }
+    };
+    woken.ready();
+    if released != 0 {
+        super::apc::kernel_disable_raised(released);
     }
+    Ok(previous)
 }
 
 /// [`KeReadStateMutex`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kereadstatemutex).
@@ -440,7 +509,7 @@ impl FastMutexGuard {
     pub(crate) unsafe fn acquire(mutex: *mut FAST_MUTEX) -> Self {
         let _irql = irql::raise_to(APC_LEVEL);
         // SAFETY: per the contract; IRQL is now `APC_LEVEL`.
-        unsafe { ExAcquireFastMutexUnsafe(mutex) };
+        unsafe { acquire_fast_mutex(mutex, FastMutexMode::Unsafe) };
         Self {
             mutex,
             _irql,
@@ -454,11 +523,11 @@ impl Drop for FastMutexGuard {
     fn drop(&mut self) {
         // SAFETY: acquired in `Self::acquire` and outlives this guard;
         // releases mutex BEFORE `_irql` drops and restores prior IRQL.
-        unsafe { ExReleaseFastMutexUnsafe(self.mutex) };
+        unsafe { release_fast_mutex(self.mutex, false) };
     }
 }
 
-/// RAII guard for a `FAST_MUTEX` acquired via [`ExAcquireFastMutexUnsafe`].
+/// RAII guard for a `FAST_MUTEX` acquired via [`acquire_fast_mutex_unsafe`].
 #[must_use = "dropping the guard immediately releases the fast mutex"]
 pub(crate) struct FastMutexUnsafeGuard {
     mutex: *mut FAST_MUTEX,
@@ -474,7 +543,7 @@ impl FastMutexUnsafeGuard {
     #[inline]
     pub(crate) unsafe fn acquire(mutex: *mut FAST_MUTEX) -> Self {
         // SAFETY: per the contract.
-        unsafe { ExAcquireFastMutexUnsafe(mutex) };
+        unsafe { acquire_fast_mutex(mutex, FastMutexMode::Unsafe) };
         thread::guard_enter();
         Self {
             mutex,
@@ -488,7 +557,7 @@ impl Drop for FastMutexUnsafeGuard {
     fn drop(&mut self) {
         thread::guard_leave();
         // SAFETY: acquired in `Self::acquire` and outlives this guard.
-        unsafe { ExReleaseFastMutexUnsafe(self.mutex) };
+        unsafe { release_fast_mutex(self.mutex, false) };
     }
 }
 
@@ -497,11 +566,143 @@ pub(crate) fn apcs_disabled() -> bool {
     thread::CurrentThread::get().is_some_and(|me| me.thread().combined_apc_disable() != 0)
 }
 
+/// Acquisition mode for [`acquire_fast_mutex`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FastMutexMode {
+    /// Do not change IRQL (caller is already at `APC_LEVEL` or in a critical region).
+    Unsafe,
+    /// Raise IRQL to `APC_LEVEL` (saving prior IRQL in `OldIrql`) and wait if contended.
+    RaiseIrql,
+    /// Raise IRQL to `APC_LEVEL` and acquire only if immediately uncontended; restores IRQL on miss.
+    TryRaiseIrql,
+}
+
+/// Acquire `mutex` according to `mode`. Returns `true` if acquired (always `true`
+/// unless `mode == FastMutexMode::TryRaiseIrql`).
+///
 /// # Safety
-/// `mutex` points to a live `FAST_MUTEX`.
-unsafe fn count<'a>(mutex: *mut FAST_MUTEX) -> &'a AtomicI32 {
-    // SAFETY: per the contract; `FAST_MUTEX.Count` is `AtomicI32`.
-    unsafe { &(*mutex).Count }
+/// `mutex` points to a live, initialized `FAST_MUTEX`; when `mode != Unsafe`,
+/// the caller is at or below `APC_LEVEL`.
+pub(crate) unsafe fn acquire_fast_mutex(mutex: *mut FAST_MUTEX, mode: FastMutexMode) -> bool {
+    let old = if mode == FastMutexMode::Unsafe {
+        None
+    } else {
+        let prev = irql::current();
+        if mode == FastMutexMode::RaiseIrql && prev > APC_LEVEL {
+            crate::debug::verify(format_args!("a fast mutex acquired at IRQL {prev}"));
+        }
+        // SAFETY: driver-facing fast mutex raises to `APC_LEVEL` (or keeps higher).
+        unsafe { arch::set_irql(APC_LEVEL.max(prev)) };
+        Some(prev)
+    };
+    if mode == FastMutexMode::TryRaiseIrql {
+        let prev = old.expect("TryRaiseIrql raised IRQL");
+        // SAFETY: caller guarantees `mutex` is a live, initialized `FAST_MUTEX`.
+        let got = unsafe {
+            (*mutex)
+                .Count
+                .compare_exchange(1, 0, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+        };
+        if !got {
+            // SAFETY: restore IRQL saved before the failed try-acquire.
+            unsafe { arch::set_irql(prev) };
+            return false;
+        }
+    } else {
+        // SAFETY: caller guarantees `mutex` is a live, initialized `FAST_MUTEX`.
+        let prev_count = unsafe { (*mutex).Count.fetch_sub(1, Ordering::AcqRel) };
+        if prev_count != 1 {
+            // Held: the count now says one more thread waits, and the
+            // holder's release will hand the mutex over through the
+            // event, to one waiter per release.
+            // SAFETY: `mutex` is a live `FAST_MUTEX` and `Contention` is atomic.
+            unsafe { (*mutex).Contention.fetch_add(1, Ordering::Relaxed) };
+            let event_hdr = mutex
+                .wrapping_byte_add(core::mem::offset_of!(FAST_MUTEX, Event))
+                .cast::<DISPATCHER_HEADER>();
+            // SAFETY: `mutex.Event` is an initialized synchronization event.
+            unsafe { wait::wait(Some(event_hdr), None) };
+        }
+    }
+    let owner_slot = mutex
+        .wrapping_byte_add(core::mem::offset_of!(FAST_MUTEX, Owner))
+        .cast::<*mut c_void>();
+    // SAFETY: this thread now owns `mutex` exclusively.
+    unsafe { owner_slot.write(thread::current().cast()) };
+    if let Some(prev) = old {
+        let old_irql_slot = mutex
+            .wrapping_byte_add(core::mem::offset_of!(FAST_MUTEX, OldIrql))
+            .cast::<u32>();
+        // SAFETY: `OldIrql` belongs to the current holder.
+        unsafe { old_irql_slot.write(u32::from(prev)) };
+    }
+    true
+}
+
+/// Release `mutex`; when `restore_irql` is `true`, restores the IRQL saved in `OldIrql`.
+///
+/// # Safety
+/// `mutex` points to a live `FAST_MUTEX` currently held by this thread.
+pub(crate) unsafe fn release_fast_mutex(mutex: *mut FAST_MUTEX, restore_irql: bool) {
+    // Read `OldIrql` before releasing: afterwards the field belongs to the next holder.
+    let old = restore_irql.then(|| {
+        let old_irql_slot = mutex
+            .wrapping_byte_add(core::mem::offset_of!(FAST_MUTEX, OldIrql))
+            .cast::<u32>();
+        // SAFETY: caller guarantees `mutex` is a live `FAST_MUTEX` held by this thread.
+        let prev = unsafe { old_irql_slot.read() };
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "FAST_MUTEX.OldIrql stores a KIRQL (u8) in a u32 ABI field"
+        )]
+        {
+            prev as u8
+        }
+    });
+    let owner_slot = mutex
+        .wrapping_byte_add(core::mem::offset_of!(FAST_MUTEX, Owner))
+        .cast::<*mut c_void>();
+    // SAFETY: caller holds `mutex`; clear owner before releasing count.
+    unsafe { owner_slot.write(core::ptr::null_mut()) };
+    // SAFETY: caller holds `mutex`; release ownership count.
+    let wake = unsafe { (*mutex).Count.fetch_add(1, Ordering::AcqRel) } != 0;
+    if wake {
+        // Someone waits: the mutex passes to one of them, held.
+        let event = mutex
+            .wrapping_byte_add(core::mem::offset_of!(FAST_MUTEX, Event))
+            .cast::<nk_ntabi::ke::KEVENT>();
+        // SAFETY: `mutex.Event` is initialized and at least one waiter is blocked.
+        unsafe { wait::set_event_raw(event, 0) };
+    }
+    if let Some(irql_prev) = old {
+        // SAFETY: restore the IRQL saved when `mutex` was acquired.
+        unsafe { arch::set_irql(irql_prev) };
+    }
+}
+
+/// Initialize `mutex` as a fast / guarded mutex (`FAST_MUTEX`).
+pub(crate) fn init_fast_mutex(mutex: &mut core::mem::MaybeUninit<FAST_MUTEX>) {
+    let raw = mutex.as_mut_ptr();
+    let owner_slot = raw
+        .wrapping_byte_add(core::mem::offset_of!(FAST_MUTEX, Owner))
+        .cast::<*mut c_void>();
+    let event = raw
+        .wrapping_byte_add(core::mem::offset_of!(FAST_MUTEX, Event))
+        .cast::<nk_ntabi::ke::KEVENT>();
+    let old_irql_slot = raw
+        .wrapping_byte_add(core::mem::offset_of!(FAST_MUTEX, OldIrql))
+        .cast::<u32>();
+    // SAFETY: `raw` is exclusive writable storage for a `FAST_MUTEX`.
+    unsafe { (*raw).Count.store(1, Ordering::Relaxed) };
+    // SAFETY: `raw` is exclusive writable storage for a `FAST_MUTEX`.
+    unsafe { owner_slot.write(core::ptr::null_mut()) };
+    // SAFETY: `raw` is exclusive writable storage for a `FAST_MUTEX`.
+    unsafe { (*raw).Contention.store(0, Ordering::Relaxed) };
+    // SAFETY: `event` lies within the exclusive writable `FAST_MUTEX` storage.
+    unsafe { wait::init_event_raw(event, crate::kcore::EventKind::Synchronization, false) };
+    // SAFETY: `raw` is exclusive writable storage for a `FAST_MUTEX`.
+    unsafe { old_irql_slot.write(0) };
 }
 
 /// [`ExAcquireFastMutexUnsafe`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exacquirefastmutexunsafe):
@@ -510,33 +711,24 @@ unsafe fn count<'a>(mutex: *mut FAST_MUTEX) -> &'a AtomicI32 {
 ///
 /// # Safety
 /// `mutex` is a live `FAST_MUTEX` initialised by `ExInitializeFastMutex`.
+#[deprecated(
+    note = "NT export shim; interior code must call `FastMutexUnsafeGuard::acquire` or `acquire_fast_mutex`"
+)]
 pub(crate) unsafe extern "C" fn ExAcquireFastMutexUnsafe(mutex: *mut FAST_MUTEX) {
     // SAFETY: per the contract.
-    unsafe {
-        if count(mutex).fetch_sub(1, Ordering::AcqRel) != 1 {
-            // Held: the count now says one more thread waits, and the
-            // holder's release will hand the mutex over through the
-            // event, to one waiter per release.
-            (*mutex).Contention.fetch_add(1, Ordering::Relaxed);
-            wait::wait(Some((&raw mut (*mutex).Event).cast()), None);
-        }
-        (&raw mut (*mutex).Owner).write(thread::current().cast());
-    }
+    unsafe { acquire_fast_mutex(mutex, FastMutexMode::Unsafe) };
 }
 
 /// [`ExReleaseFastMutexUnsafe`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exreleasefastmutexunsafe).
 ///
 /// # Safety
 /// `mutex` is a live `FAST_MUTEX` the calling thread holds.
+#[deprecated(
+    note = "NT export shim; interior code must call `FastMutexUnsafeGuard` or `release_fast_mutex`"
+)]
 pub(crate) unsafe extern "C" fn ExReleaseFastMutexUnsafe(mutex: *mut FAST_MUTEX) {
     // SAFETY: per the contract.
-    unsafe {
-        (&raw mut (*mutex).Owner).write(core::ptr::null_mut());
-        if count(mutex).fetch_add(1, Ordering::AcqRel) != 0 {
-            // Someone waits: the mutex passes to one of them, held.
-            wait::set_event_raw(&raw mut (*mutex).Event, 0);
-        }
-    }
+    unsafe { release_fast_mutex(mutex, false) };
 }
 
 /// `ExEnterCriticalRegionAndAcquireFastMutexUnsafe`: enter a kernel critical
@@ -549,7 +741,7 @@ pub(crate) unsafe extern "C" fn ExEnterCriticalRegionAndAcquireFastMutexUnsafe(
 ) {
     enter_critical_region();
     // SAFETY: per the contract.
-    unsafe { ExAcquireFastMutexUnsafe(mutex) };
+    unsafe { acquire_fast_mutex(mutex, FastMutexMode::Unsafe) };
 }
 
 /// `ExReleaseFastMutexUnsafeAndLeaveCriticalRegion`: release `mutex` and leave
@@ -561,7 +753,7 @@ pub(crate) unsafe extern "C" fn ExReleaseFastMutexUnsafeAndLeaveCriticalRegion(
     mutex: *mut FAST_MUTEX,
 ) {
     // SAFETY: per the contract.
-    unsafe { ExReleaseFastMutexUnsafe(mutex) };
+    unsafe { release_fast_mutex(mutex, false) };
     leave_critical_region();
 }
 
@@ -570,20 +762,12 @@ pub(crate) unsafe extern "C" fn ExReleaseFastMutexUnsafeAndLeaveCriticalRegion(
 ///
 /// # Safety
 /// As `ExAcquireFastMutexUnsafe`; the caller is at or below `APC_LEVEL`.
+#[deprecated(
+    note = "NT export shim; interior code must call `FastMutexGuard::acquire` or `acquire_fast_mutex`"
+)]
 pub(crate) unsafe extern "C" fn ExAcquireFastMutex(mutex: *mut FAST_MUTEX) {
-    let old = irql::current();
-    if old > APC_LEVEL {
-        crate::debug::verify(format_args!("a fast mutex acquired at IRQL {old}"));
-    }
-    // SAFETY: driver-facing `ExAcquireFastMutex`/`ExTryToAcquireFastMutex`
-    // raises to `APC_LEVEL` (or keeps higher).
-    unsafe { arch::set_irql(APC_LEVEL.max(old)) };
-    // SAFETY: per the contract. The old level is the holder's to keep:
-    // written only once the mutex is held.
-    unsafe {
-        ExAcquireFastMutexUnsafe(mutex);
-        (&raw mut (*mutex).OldIrql).write(u32::from(old));
-    }
+    // SAFETY: per the contract.
+    unsafe { acquire_fast_mutex(mutex, FastMutexMode::RaiseIrql) };
 }
 
 /// [`ExTryToAcquireFastMutex`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-extrytoacquirefastmutex):
@@ -591,24 +775,10 @@ pub(crate) unsafe extern "C" fn ExAcquireFastMutex(mutex: *mut FAST_MUTEX) {
 ///
 /// # Safety
 /// As `ExAcquireFastMutex`.
+#[deprecated(note = "NT export shim; interior code must call `acquire_fast_mutex`")]
 pub(crate) unsafe extern "C" fn ExTryToAcquireFastMutex(mutex: *mut FAST_MUTEX) -> u8 {
-    let old = irql::current();
-    // SAFETY: driver-facing `ExAcquireFastMutex`/`ExTryToAcquireFastMutex`
-    // raises to `APC_LEVEL` (or keeps higher).
-    unsafe { arch::set_irql(APC_LEVEL.max(old)) };
     // SAFETY: per the contract.
-    unsafe {
-        let got = count(mutex)
-            .compare_exchange(1, 0, Ordering::AcqRel, Ordering::Relaxed)
-            .is_ok();
-        if got {
-            (&raw mut (*mutex).Owner).write(thread::current().cast());
-            (&raw mut (*mutex).OldIrql).write(u32::from(old));
-        } else {
-            arch::set_irql(old);
-        }
-        u8::from(got)
-    }
+    u8::from(unsafe { acquire_fast_mutex(mutex, FastMutexMode::TryRaiseIrql) })
 }
 
 /// [`ExReleaseFastMutex`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exreleasefastmutex):
@@ -617,14 +787,12 @@ pub(crate) unsafe extern "C" fn ExTryToAcquireFastMutex(mutex: *mut FAST_MUTEX) 
 /// # Safety
 /// `mutex` is a live `FAST_MUTEX` the calling thread holds, taken with
 /// `ExAcquireFastMutex` or `ExTryToAcquireFastMutex`.
+#[deprecated(
+    note = "NT export shim; interior code must call `FastMutexGuard` or `release_fast_mutex`"
+)]
 pub(crate) unsafe extern "C" fn ExReleaseFastMutex(mutex: *mut FAST_MUTEX) {
-    // SAFETY: per the contract. Read before releasing: afterwards the
-    // field is the next holder's.
-    unsafe {
-        let old = (&raw const (*mutex).OldIrql).read() as u8;
-        ExReleaseFastMutexUnsafe(mutex);
-        arch::set_irql(old);
-    }
+    // SAFETY: per the contract.
+    unsafe { release_fast_mutex(mutex, true) };
 }
 
 /// [`KeInitializeGuardedMutex`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-keinitializeguardedmutex).
@@ -633,54 +801,16 @@ pub(crate) unsafe extern "C" fn ExReleaseFastMutex(mutex: *mut FAST_MUTEX) {
 ///
 /// # Safety
 /// `mutex` points to writable storage for a `KGUARDED_MUTEX`.
+#[deprecated(note = "NT export shim; interior code must call `kcore::mutex::init_fast_mutex`")]
 pub(crate) unsafe extern "C" fn KeInitializeGuardedMutex(mutex: *mut FAST_MUTEX) {
     // SAFETY: per the contract.
-    unsafe {
-        (*mutex).Count.store(1, Ordering::Relaxed);
-        (&raw mut (*mutex).Owner).write(core::ptr::null_mut());
-        (*mutex).Contention.store(0, Ordering::Relaxed);
-        wait::init_event_raw(
-            &raw mut (*mutex).Event,
-            crate::kcore::EventKind::Synchronization,
-            false,
-        );
-        (&raw mut (*mutex).OldIrql).write(0);
-    }
-}
-
-/// [`KeAcquireGuardedMutex`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-keacquireguardedmutex):
-/// what `ExAcquireFastMutex` does, as in the Windows NK follows: take
-/// the mutex and raise the IRQL to `APC_LEVEL`.
-///
-/// # Safety
-/// As `ExAcquireFastMutex`.
-pub(crate) unsafe extern "C" fn KeAcquireGuardedMutex(mutex: *mut FAST_MUTEX) {
-    // SAFETY: per the contract.
-    unsafe { ExAcquireFastMutex(mutex) }
-}
-
-/// [`KeReleaseGuardedMutex`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kereleaseguardedmutex).
-///
-/// # Safety
-/// As `ExReleaseFastMutex`.
-pub(crate) unsafe extern "C" fn KeReleaseGuardedMutex(mutex: *mut FAST_MUTEX) {
-    // SAFETY: per the contract.
-    unsafe { ExReleaseFastMutex(mutex) }
-}
-
-/// [`KeTryToAcquireGuardedMutex`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-ketrytoacquireguardedmutex):
-/// non-blocking acquire of a guarded mutex (`FAST_MUTEX` on Windows 10 x64).
-///
-/// # Safety
-/// As `ExTryToAcquireFastMutex`.
-pub(crate) unsafe extern "C" fn KeTryToAcquireGuardedMutex(mutex: *mut FAST_MUTEX) -> u8 {
-    // SAFETY: per the contract.
-    unsafe { ExTryToAcquireFastMutex(mutex) }
+    init_fast_mutex(unsafe { &mut *mutex.cast::<core::mem::MaybeUninit<FAST_MUTEX>>() });
 }
 
 // ---- tests --------------------------------------------------------------
 
 #[cfg(feature = "selftest")]
+#[allow(deprecated)]
 mod embedded_tests {
     use super::*;
 
@@ -712,29 +842,31 @@ mod embedded_tests {
 
     fn init_fast() {
         // What `ExInitializeFastMutex` compiles to in a driver.
+        let fast = FAST.ptr();
+        let owner_slot = fast
+            .wrapping_byte_add(core::mem::offset_of!(FAST_MUTEX, Owner))
+            .cast::<*mut c_void>();
+        let event = fast
+            .wrapping_byte_add(core::mem::offset_of!(FAST_MUTEX, Event))
+            .cast::<nk_ntabi::ke::KEVENT>();
         // SAFETY: static storage for a fast mutex nobody holds.
-        unsafe {
-            let fast = FAST.ptr();
-            (*fast).Count.store(1, Ordering::Relaxed);
-            (&raw mut (*fast).Owner).write(core::ptr::null_mut());
-            (*fast).Contention.store(0, Ordering::Relaxed);
-            wait::init_event_raw(
-                &raw mut (*fast).Event,
-                crate::kcore::EventKind::Synchronization,
-                false,
-            );
-        }
+        unsafe { (*fast).Count.store(1, Ordering::Relaxed) };
+        // SAFETY: static storage for a fast mutex nobody holds.
+        unsafe { owner_slot.write(core::ptr::null_mut()) };
+        // SAFETY: static storage for a fast mutex nobody holds.
+        unsafe { (*fast).Contention.store(0, Ordering::Relaxed) };
+        // SAFETY: static storage for a fast mutex nobody holds.
+        unsafe { wait::init_event_raw(event, crate::kcore::EventKind::Synchronization, false) };
     }
 
     /// Run `entry` in another thread and wait for it to end.
     fn in_another_thread(entry: thread::Entry) -> Result<(), &'static str> {
         let before = thread::count();
         let other = thread::create_referenced(entry, 0, thread::NORMAL_PRIORITY, thread::ANYWHERE)?;
-        // SAFETY: the thread is referenced until the dereference.
-        unsafe {
-            wait::wait(Some(other.cast()), None);
-            crate::object::object::dereference(other.cast());
-        }
+        // SAFETY: the thread is referenced until the dereference below.
+        unsafe { wait::wait(Some(other.cast()), None) };
+        // SAFETY: releases the reference owned by this test.
+        unsafe { crate::object::object::dereference(other.cast()) };
         // A thread seen to have ended is buried: what it used is back.
         if thread::count() != before {
             return Err("a thread that ended was not buried");
@@ -792,12 +924,17 @@ mod embedded_tests {
         static ENTER: AtomicU64 = AtomicU64::new(0);
         static LEAVE: AtomicU64 = AtomicU64::new(0);
         fn body(_: usize) {
-            // SAFETY: the two words hold the `fn()`s stored below.
-            let (enter, leave): (fn(), fn()) = unsafe {
-                (
-                    core::mem::transmute::<usize, fn()>(ENTER.load(Ordering::Acquire) as usize),
-                    core::mem::transmute::<usize, fn()>(LEAVE.load(Ordering::Acquire) as usize),
-                )
+            // SAFETY: `ENTER` holds the `fn()` pointer stored below.
+            let enter: fn() = unsafe {
+                core::mem::transmute::<usize, fn()>(crate::rt::usize_from_u64(
+                    ENTER.load(Ordering::Acquire),
+                ))
+            };
+            // SAFETY: `LEAVE` holds the `fn()` pointer stored below.
+            let leave: fn() = unsafe {
+                core::mem::transmute::<usize, fn()>(crate::rt::usize_from_u64(
+                    LEAVE.load(Ordering::Acquire),
+                ))
             };
             for round in 0..ROUNDS {
                 enter();
@@ -853,24 +990,31 @@ mod embedded_tests {
         // Regression: acquiring an abandoned mutant must return
         // `STATUS_ABANDONED_WAIT_0` and clear `MutantFlags & 1` so subsequent
         // acquisitions return `STATUS_SUCCESS`.
-        // SAFETY: `MUTEX` is initialized and unowned here.
-        unsafe {
-            let m = MUTEX.ptr();
-            {
-                let _lock = ObjectLock::take(m.cast());
-                (&raw mut (*m).MutantFlags).write(1);
-            }
-            let st1 = wait::wait(Some(m.cast()), None);
-            if st1 != nk_ntabi::status::STATUS_ABANDONED_WAIT_0 as u32 {
-                let _ = KeReleaseMutex(m, 0);
-                return Err("abandoned mutant did not return STATUS_ABANDONED_WAIT_0");
-            }
-            let _ = KeReleaseMutex(m, 0);
-            let st2 = wait::wait(Some(m.cast()), None);
-            let _ = KeReleaseMutex(m, 0);
-            if st2 != 0 {
-                return Err("abandoned flag was not cleared after first acquisition");
-            }
+        let m = MUTEX.ptr();
+        {
+            // SAFETY: `MUTEX` is initialized and unowned here.
+            let _lock = unsafe { ObjectLock::take(m.cast()) };
+            let flags_slot = m
+                .wrapping_byte_add(core::mem::offset_of!(KMUTANT, MutantFlags))
+                .cast::<u8>();
+            // SAFETY: `_lock` holds `ObjectLock` on `MUTEX`.
+            unsafe { flags_slot.write(1) };
+        }
+        // SAFETY: `MUTEX` is initialized and live.
+        let st1 = unsafe { wait::wait(Some(m.cast()), None) };
+        if st1 != nk_ntabi::status::STATUS_ABANDONED_WAIT_0 as u32 {
+            // SAFETY: this thread acquired `MUTEX` above.
+            let _ = unsafe { KeReleaseMutex(m, 0) };
+            return Err("abandoned mutant did not return STATUS_ABANDONED_WAIT_0");
+        }
+        // SAFETY: this thread holds `MUTEX` from `st1`.
+        let _ = unsafe { KeReleaseMutex(m, 0) };
+        // SAFETY: `MUTEX` is initialized and live.
+        let st2 = unsafe { wait::wait(Some(m.cast()), None) };
+        // SAFETY: this thread holds `MUTEX` from `st2`.
+        let _ = unsafe { KeReleaseMutex(m, 0) };
+        if st2 != 0 {
+            return Err("abandoned flag was not cleared after first acquisition");
         }
         Ok(taken)
     }
@@ -893,34 +1037,34 @@ mod embedded_tests {
         }
         init_fast();
         WRONG.store(0, Ordering::Relaxed);
-        // SAFETY: a static, initialised fast mutex, taken and released by
-        // this thread as each call requires.
-        unsafe {
-            ExAcquireFastMutex(FAST.ptr());
-            if irql::current() != APC_LEVEL {
-                return Err("taking a fast mutex did not raise the IRQL to APC_LEVEL");
-            }
-            in_another_thread(try_it)?;
-            if GOT.load(Ordering::Acquire) != 0 {
-                return Err("a second thread got a fast mutex that is held");
-            }
-            ExReleaseFastMutex(FAST.ptr());
-            if irql::current() != irql::PASSIVE_LEVEL {
-                return Err("releasing a fast mutex did not restore the IRQL");
-            }
-            in_another_thread(try_it)?;
-            if GOT.load(Ordering::Acquire) != 1 || WRONG.load(Ordering::Relaxed) != 0 {
-                return Err("a second thread could not take a free fast mutex at APC_LEVEL");
-            }
-            // The unsafe pair leaves the IRQL alone.
-            enter_critical_region();
-            ExAcquireFastMutexUnsafe(FAST.ptr());
-            let level = irql::current();
-            ExReleaseFastMutexUnsafe(FAST.ptr());
-            leave_critical_region();
-            if level != irql::PASSIVE_LEVEL {
-                return Err("the unsafe fast-mutex routines changed the IRQL");
-            }
+        // SAFETY: `FAST` is a static, initialized fast mutex.
+        unsafe { ExAcquireFastMutex(FAST.ptr()) };
+        if irql::current() != APC_LEVEL {
+            return Err("taking a fast mutex did not raise the IRQL to APC_LEVEL");
+        }
+        in_another_thread(try_it)?;
+        if GOT.load(Ordering::Acquire) != 0 {
+            return Err("a second thread got a fast mutex that is held");
+        }
+        // SAFETY: `FAST` is held by this thread.
+        unsafe { ExReleaseFastMutex(FAST.ptr()) };
+        if irql::current() != irql::PASSIVE_LEVEL {
+            return Err("releasing a fast mutex did not restore the IRQL");
+        }
+        in_another_thread(try_it)?;
+        if GOT.load(Ordering::Acquire) != 1 || WRONG.load(Ordering::Relaxed) != 0 {
+            return Err("a second thread could not take a free fast mutex at APC_LEVEL");
+        }
+        // The unsafe pair leaves the IRQL alone.
+        enter_critical_region();
+        // SAFETY: `FAST` is initialized and we are inside a critical region.
+        unsafe { ExAcquireFastMutexUnsafe(FAST.ptr()) };
+        let level = irql::current();
+        // SAFETY: `FAST` is held by this thread inside a critical region.
+        unsafe { ExReleaseFastMutexUnsafe(FAST.ptr()) };
+        leave_critical_region();
+        if level != irql::PASSIVE_LEVEL {
+            return Err("the unsafe fast-mutex routines changed the IRQL");
         }
         let taken = exclusion(
             // SAFETY: a static, initialised fast mutex; each thread
@@ -930,7 +1074,7 @@ mod embedded_tests {
             || unsafe { ExReleaseFastMutex(FAST.ptr()) },
         )?;
         // SAFETY: as above.
-        if unsafe { count(FAST.ptr()) }.load(Ordering::Acquire) != 1 {
+        if unsafe { (*FAST.ptr()).Count.load(Ordering::Acquire) } != 1 {
             return Err("the fast mutex was not left free");
         }
         Ok(taken)

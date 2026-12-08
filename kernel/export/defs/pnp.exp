@@ -21,7 +21,7 @@ impl unsafe IoRequestDeviceRemovalForReset(*mut nk_ntabi::io::DEVICE_OBJECT, u32
 partial unsafe IoRegisterPlugPlayNotification(u32, u32, *const core::ffi::c_void, *mut nk_ntabi::io::DRIVER_OBJECT, usize, usize, *mut *mut core::ffi::c_void) -> nk_ntabi::status::NTSTATUS => pnp::notify::IoRegisterPlugPlayNotification
 impl unsafe IoSetDeviceInterfacePropertyData(*const nk_ntabi::io::UNICODE_STRING, *const nk_ntabi::pnp::DEVPROPKEY, u32, u32, u32, u32, *const u8) -> nk_ntabi::status::NTSTATUS => pnp::interface::IoSetDeviceInterfacePropertyData
 impl unsafe IoSetDeviceInterfaceState(*const nk_ntabi::io::UNICODE_STRING, u8) -> nk_ntabi::status::NTSTATUS => pnp::interface::IoSetDeviceInterfaceState
-impl unsafe IoUnregisterPlugPlayNotification(*mut core::ffi::c_void) -> nk_ntabi::status::NTSTATUS => pnp::notify::IoUnregisterPlugPlayNotification
+impl unsafe IoUnregisterPlugPlayNotification(*mut core::ffi::c_void) -> nk_ntabi::status::NTSTATUS => pnp::notify::IoUnregisterPlugPlayNotificationEx
 impl unsafe IoUnregisterPlugPlayNotificationEx(*mut core::ffi::c_void) -> nk_ntabi::status::NTSTATUS => pnp::notify::IoUnregisterPlugPlayNotificationEx
 impl unsafe IoSetDevicePropertyData(*mut nk_ntabi::io::DEVICE_OBJECT, *const nk_ntabi::pnp::DEVPROPKEY, u32, u32, u32, u32, *const u8) -> nk_ntabi::status::NTSTATUS => pnp::export::IoSetDevicePropertyData
 impl unsafe IoGetDeviceInterfaces(*const [u8; 16], *mut nk_ntabi::io::DEVICE_OBJECT, u32, *mut *mut u16) -> nk_ntabi::status::NTSTATUS => pnp::interface::IoGetDeviceInterfaces

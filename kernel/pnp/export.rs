@@ -197,8 +197,9 @@ pub(crate) unsafe extern "C" fn IoGetDeviceProperty(
     let Some(value) = property(&found, which) else {
         return STATUS_OBJECT_NAME_NOT_FOUND;
     };
+    let value_len = u32::try_from(value.len()).unwrap_or(u32::MAX);
     // SAFETY: `result_length` is a caller-supplied writable output pointer.
-    unsafe { result_length.write_unaligned(value.len() as u32) };
+    unsafe { result_length.write_unaligned(value_len) };
     if value.len() > buffer_length as usize {
         return STATUS_BUFFER_TOO_SMALL;
     }
@@ -327,7 +328,7 @@ pub(crate) unsafe extern "C" fn IoGetDeviceNumaNode(
     if device.is_null() || node::get(device as usize).is_none() {
         return STATUS_INVALID_PARAMETER;
     }
-    if crate::kcore::smp::KeQueryHighestNodeNumber() != 0 {
+    if crate::kcore::smp::highest_node_number() != 0 {
         return STATUS_NOT_FOUND;
     }
     // SAFETY: per the contract.
@@ -419,6 +420,24 @@ pub(crate) unsafe extern "C" fn IoSetDevicePropertyData(
 /// Microsoft's binaries ask (`computed`): class GUID, service, bus
 /// number, address and parent. Any other is not found.
 ///
+/// Read a device property identified by `key` for `dev`, returning
+/// `(prop_type, bytes)` or an NT error status.
+pub(crate) fn read_device_property_data(
+    dev: &crate::io::device::DevPtr<'_>,
+    key: &DEVPROPKEY,
+) -> Result<(u32, alloc::vec::Vec<u8>), NTSTATUS> {
+    let device = dev.as_ptr();
+    let found = node_of(device)?;
+    let (stored, value) = match crate::registry::read(&property_key(&found, key), "") {
+        Ok(set) => set,
+        Err(_) => match computed(&found, key) {
+            Some(derived) => derived,
+            None => return Err(STATUS_OBJECT_NAME_NOT_FOUND),
+        },
+    };
+    Ok((stored & 0xFFFF, value))
+}
+
 /// # Safety
 /// `device` is a live device object; `key` points to a `DEVPROPKEY`;
 /// `data` is writable for `size` bytes; `required_size` and `kind`
@@ -447,26 +466,24 @@ pub(crate) unsafe extern "C" fn IoGetDevicePropertyData(
         report(0, 0);
         return STATUS_INVALID_DEVICE_REQUEST;
     }
-    // SAFETY: `device` is a non-null `DEVICE_OBJECT` supplied by the driver.
-    unsafe { crate::io::device::check(device, "IoGetDevicePropertyData") };
     report(0, DEVPROP_TYPE_EMPTY);
-    let found = match node_of(device) {
-        Ok(found) => found,
-        Err(status) => return status,
-    };
+    // SAFETY: `device` is a non-null `DEVICE_OBJECT` supplied by the driver.
+    let dev = unsafe { crate::io::device::DevPtr::from_raw(device) };
+    // SAFETY: `dev` is live; validate device before parameter errors as before.
+    unsafe { crate::io::device::check(device, "IoGetDevicePropertyData") };
     if lcid != 0 || key.is_null() {
+        if let Err(status) = node_of(device) {
+            return status;
+        }
         return STATUS_INVALID_PARAMETER;
     }
     // SAFETY: `key` is a non-null caller-supplied `DEVPROPKEY` (may be unaligned).
     let key = unsafe { key.read_unaligned() };
-    let (stored, value) = match crate::registry::read(&property_key(&found, &key), "") {
-        Ok(set) => set,
-        Err(_) => match computed(&found, &key) {
-            Some(derived) => derived,
-            None => return STATUS_OBJECT_NAME_NOT_FOUND,
-        },
+    let (prop_type, value) = match read_device_property_data(&dev, &key) {
+        Ok(pair) => pair,
+        Err(status) => return status,
     };
-    report(value.len() as u32, stored & 0xFFFF);
+    report(u32::try_from(value.len()).unwrap_or(u32::MAX), prop_type);
     if value.len() > size as usize {
         return STATUS_BUFFER_TOO_SMALL;
     }
@@ -563,6 +580,17 @@ struct Configuration(core::cell::UnsafeCell<CONFIGURATION_INFORMATION>);
 // writes it after handing its address out.
 unsafe impl Sync for Configuration {}
 
+const CONFIG_INFO_VERSION: u32 = {
+    const { assert!(size_of::<CONFIGURATION_INFORMATION>() <= u32::MAX as usize) };
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "CONFIGURATION_INFORMATION size compile-time asserted to fit in u32"
+    )]
+    {
+        size_of::<CONFIGURATION_INFORMATION>() as u32
+    }
+};
+
 static CONFIGURATION: Configuration =
     Configuration(core::cell::UnsafeCell::new(CONFIGURATION_INFORMATION {
         DiskCount: 0,
@@ -574,7 +602,7 @@ static CONFIGURATION: Configuration =
         ParallelCount: 0,
         AtDiskPrimaryAddressClaimed: 0,
         AtDiskSecondaryAddressClaimed: 0,
-        Version: size_of::<CONFIGURATION_INFORMATION>() as u32,
+        Version: CONFIG_INFO_VERSION,
         MediumChangerCount: 0,
     }));
 

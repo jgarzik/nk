@@ -392,7 +392,12 @@ pub(super) fn enter_object_lock_sorted(id: usize) -> (u8, usize, u8) {
         let irq = arch::InterruptsOff::new();
         let r =
             super::percpu::PerCpu::held_acquire_same_sorted(&irq, id, Rank::DispatcherObject as u8)
-                .map(|prev_id| (prev_id, super::percpu::PerCpu::irql_depth(&irq) as u8));
+                .map(|prev_id| {
+                    (
+                        prev_id,
+                        u8::try_from(super::percpu::PerCpu::irql_depth(&irq)).unwrap_or(u8::MAX),
+                    )
+                });
         if r.is_ok() {
             super::percpu::PerCpu::spin_guard_enter_masked(&irq);
         }
@@ -408,7 +413,7 @@ pub(super) fn enter_object_lock_sorted(id: usize) -> (u8, usize, u8) {
 pub(super) fn leave_object_lock_sorted(id: usize, prev_id: usize, old_irql: u8, irql_depth: u8) {
     let err = {
         let irq = arch::InterruptsOff::new();
-        if super::percpu::PerCpu::irql_depth(&irq) as u8 != irql_depth {
+        if super::percpu::PerCpu::irql_depth(&irq) != usize::from(irql_depth) {
             Some(nk_kcore::Violation::NotInnermost)
         } else {
             super::percpu::PerCpu::spin_guard_leave_masked(&irq);
@@ -455,7 +460,7 @@ fn enter_guard(id: usize, rank: Rank) -> (u8, u8) {
     let res = {
         let irq = arch::InterruptsOff::new();
         let r = super::percpu::PerCpu::held_acquire(&irq, id, rank as u8)
-            .map(|()| super::percpu::PerCpu::irql_depth(&irq) as u8);
+            .map(|()| u8::try_from(super::percpu::PerCpu::irql_depth(&irq)).unwrap_or(u8::MAX));
         if r.is_ok() {
             super::percpu::PerCpu::spin_guard_enter_masked(&irq);
         }
@@ -473,8 +478,9 @@ fn enter_guard(id: usize, rank: Rank) -> (u8, u8) {
 fn leave_guard(id: usize, old_irql: u8, expected_irql_depth: Option<u8>) {
     let err = {
         let irq = arch::InterruptsOff::new();
-        let depth_mismatch = expected_irql_depth
-            .is_some_and(|expected| super::percpu::PerCpu::irql_depth(&irq) as u8 != expected);
+        let depth_mismatch = expected_irql_depth.is_some_and(|expected| {
+            super::percpu::PerCpu::irql_depth(&irq) != usize::from(expected)
+        });
         if depth_mismatch {
             Some(nk_kcore::Violation::NotInnermost)
         } else {
@@ -637,12 +643,10 @@ impl<T> Guard<'_, T> {
         let id = self.lock.id();
         // SAFETY: holding `&mut self` holds the spinlock exclusively for the
         // returned borrow lifetime.
-        unsafe {
-            (
-                &mut *self.lock.value.get(),
-                nk_kcore::LockWitness::from_raw_id(id),
-            )
-        }
+        let value = unsafe { &mut *self.lock.value.get() };
+        // SAFETY: `id` is the identity of the spinlock currently held by `self`.
+        let witness = unsafe { nk_kcore::LockWitness::from_raw_id(id) };
+        (value, witness)
     }
 }
 
@@ -730,12 +734,13 @@ mod embedded_tests {
     }
 
     fn start_flood(_: usize) {
+        let dpc = FLOOD_DPC.0.get().cast::<KDPC>();
         // SAFETY: static storage for a `KDPC` that is not queued.
+        unsafe { super::super::dpc::initialize(dpc, Some(flood), core::ptr::null_mut()) };
+        // SAFETY: `dpc` was just initialized and stays valid for the lifetime of the test.
         unsafe {
-            let dpc = FLOOD_DPC.0.get().cast::<KDPC>();
-            super::super::dpc::KeInitializeDpc(dpc, Some(flood), core::ptr::null_mut());
-            super::super::dpc::KeInsertQueueDpc(dpc, core::ptr::null_mut(), core::ptr::null_mut());
-        }
+            super::super::dpc::insert_queue(dpc, core::ptr::null_mut(), core::ptr::null_mut())
+        };
     }
 
     /// Interrupts whose handler takes a lock arrive, from another processor

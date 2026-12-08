@@ -664,13 +664,12 @@ pub(crate) fn new_context(
         return_address: nk_thread_start as *const () as usize as u64,
     };
     // SAFETY: `stack` is uniquely borrowed (`&mut KernelStack`) and mapped for
-    // at least `KERNEL_STACK_SIZE` bytes; `[sp, stack.top())` lies inside it.
-    unsafe {
-        (sp as *mut SwitchFrame).write(frame);
-        // Where the start stub's own return address would be: zero, which
-        // ends a walk of this stack.
-        ((return_slot + 8) as *mut u64).write(0);
-    }
+    // at least `KERNEL_STACK_SIZE` bytes; `sp` is aligned and inside it.
+    unsafe { (sp as *mut SwitchFrame).write(frame) };
+    // Where the start stub's own return address would be: zero, which
+    // ends a walk of this stack.
+    // SAFETY: `return_slot + 8` lies within the exclusively borrowed `stack`.
+    unsafe { ((return_slot + 8) as *mut u64).write(0) };
     sp
 }
 

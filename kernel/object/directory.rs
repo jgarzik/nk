@@ -299,7 +299,7 @@ pub(crate) fn open_directory_object(
                 kprintln!(
                     "ob-miss: NtOpenDirectoryObject(\"{}\") -> {:#x}",
                     alloc::string::String::from_utf16_lossy(&name),
-                    st as u32
+                    st.cast_unsigned()
                 );
             }
             return Err(st.into());
@@ -349,7 +349,7 @@ pub(crate) fn open_symbolic_link_object(
                 kprintln!(
                     "ob-miss: NtOpenSymbolicLinkObject(\"{}\") -> {:#x}",
                     alloc::string::String::from_utf16_lossy(&name),
-                    st as u32
+                    st.cast_unsigned()
                 );
             }
             return Err(st.into());
@@ -391,7 +391,8 @@ pub(crate) fn query_symbolic_link_object(
     // SAFETY: `held` is a live `OBJECT_SYMBOLIC_LINK` whose `LinkTarget` is initialized.
     let target = unsafe { crate::rtl::copy_unicode(link_target_ptr) };
     let bytes_len = target.len() * 2;
-    let needed = (bytes_len + 2) as u32;
+    let bytes_len_u16 = u16::try_from(bytes_len).map_err(|_| STATUS_NAME_TOO_LONG)?;
+    let needed = u32::from(bytes_len_u16) + 2;
     returned_length.write_opt(needed)?;
     if usize::from(out_us.MaximumLength) < bytes_len {
         return Err(nk_ntabi::nt_err!(STATUS_BUFFER_TOO_SMALL));
@@ -402,7 +403,7 @@ pub(crate) fn query_symbolic_link_object(
     if usize::from(out_us.MaximumLength) >= bytes_len + 2 {
         buf_out.write_slice_at(bytes_len, &[0u8; 2]).ok();
     }
-    out_us.Length = bytes_len as u16;
+    out_us.Length = bytes_len_u16;
     link_target_out.write_unicode_string(out_us)?;
     Ok(NtSuccess::SUCCESS)
 }
@@ -487,24 +488,19 @@ pub(crate) fn query_directory_object(
         }
         str_off += ty_bytes + 2;
         let rec_off = i * rec_size;
-        write_unicode_header(
-            &mut out[rec_off..rec_off + 16],
-            name_bytes as u16,
-            (name_bytes + 2) as u16,
-            name_va,
-        );
-        write_unicode_header(
-            &mut out[rec_off + 16..rec_off + 32],
-            ty_bytes as u16,
-            (ty_bytes + 2) as u16,
-            ty_va,
-        );
+        let name_len = u16::try_from(name_bytes).map_err(|_| STATUS_NAME_TOO_LONG)?;
+        let name_max = u16::try_from(name_bytes + 2).map_err(|_| STATUS_NAME_TOO_LONG)?;
+        let ty_len = u16::try_from(ty_bytes).map_err(|_| STATUS_NAME_TOO_LONG)?;
+        let ty_max = u16::try_from(ty_bytes + 2).map_err(|_| STATUS_NAME_TOO_LONG)?;
+        write_unicode_header(&mut out[rec_off..rec_off + 16], name_len, name_max, name_va);
+        write_unicode_header(&mut out[rec_off + 16..rec_off + 32], ty_len, ty_max, ty_va);
     }
     // Note: slot `chosen` is already zeroed as the null terminator entry.
     buffer.copy_from_slice(&out)?;
-    let next_ctx = (start_idx + chosen) as u32;
+    let next_ctx = u32::try_from(start_idx + chosen).unwrap_or(u32::MAX);
     context_out.write(next_ctx)?;
-    return_length.write_opt(total as u32)?;
+    let total_u32 = u32::try_from(total).map_err(|_| STATUS_BUFFER_TOO_SMALL)?;
+    return_length.write_opt(total_u32)?;
     Ok(if page.has_more {
         NtSuccess::MORE_ENTRIES
     } else {
@@ -570,7 +566,7 @@ pub(crate) fn create_symbolic_link_object(
                     alloc::string::String::from_utf16_lossy(&name),
                     alloc::string::String::from_utf16_lossy(&target),
                     oa.attributes(),
-                    st as u32
+                    st.cast_unsigned()
                 );
             }
             return Err(st.into());
@@ -788,7 +784,7 @@ pub(crate) fn query_object(
             let hdr_size = size_of::<UNICODE_STRING>();
             let (needed, out) = match name {
                 None => {
-                    let needed = hdr_size as u32 + 2;
+                    let needed = u32::try_from(hdr_size + 2).map_err(|_| STATUS_NAME_TOO_LONG)?;
                     let str_va = information
                         .addr()
                         .checked_add(hdr_size)
@@ -802,7 +798,8 @@ pub(crate) fn query_object(
                     let byte_len = units.len().saturating_mul(2);
                     let us_len = u16::try_from(byte_len).map_err(|_| STATUS_NAME_TOO_LONG)?;
                     let us_max = u16::try_from(byte_len + 2).map_err(|_| STATUS_NAME_TOO_LONG)?;
-                    let needed = (hdr_size + byte_len + 2) as u32;
+                    let needed =
+                        u32::try_from(hdr_size + byte_len + 2).map_err(|_| STATUS_NAME_TOO_LONG)?;
                     let str_va = information
                         .addr()
                         .checked_add(hdr_size)
@@ -820,22 +817,18 @@ pub(crate) fn query_object(
             return_length.write_opt(needed)?;
             let is_file = held.is(&object::FILE_TYPE);
             if length < needed {
-                if is_file && length >= hdr_size as u32 {
+                if is_file && (length as usize) >= hdr_size {
                     // `IopQueryName` returns `STATUS_BUFFER_OVERFLOW` when the
                     // caller's buffer fits `OBJECT_NAME_INFORMATION` but is too
                     // small for the full device + file path.
                     let avail = ((length as usize) - hdr_size) & !1usize;
+                    let avail_u16 = u16::try_from(avail).map_err(|_| STATUS_NAME_TOO_LONG)?;
                     let mut trunc = out;
                     let str_va = information
                         .addr()
                         .checked_add(hdr_size)
                         .ok_or(STATUS_ACCESS_VIOLATION)?;
-                    write_unicode_header(
-                        &mut trunc[..hdr_size],
-                        avail as u16,
-                        avail as u16,
-                        str_va,
-                    );
+                    write_unicode_header(&mut trunc[..hdr_size], avail_u16, avail_u16, str_va);
                     information.copy_from_slice(&trunc[..hdr_size + avail])?;
                     return Err(nk_ntabi::nt_err!(STATUS_BUFFER_OVERFLOW));
                 }
@@ -848,9 +841,12 @@ pub(crate) fn query_object(
             // `PUBLIC_OBJECT_TYPE_INFORMATION`: 104 bytes header (`UNICODE_STRING` + 22 u32s) + UTF-16 name + NUL.
             let name = held.object_type().name();
             let name_bytes = name.len() * 2;
+            let name_len = u16::try_from(name_bytes).map_err(|_| STATUS_NAME_TOO_LONG)?;
+            let name_max = u16::try_from(name_bytes + 2).map_err(|_| STATUS_NAME_TOO_LONG)?;
             let hdr_size = 104usize;
             let total = hdr_size + name_bytes + 2;
-            return_length.write_opt(total as u32)?;
+            let total_u32 = u32::try_from(total).map_err(|_| STATUS_NAME_TOO_LONG)?;
+            return_length.write_opt(total_u32)?;
             if (length as usize) < total {
                 return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
             }
@@ -861,8 +857,8 @@ pub(crate) fn query_object(
             let mut out = crate::rt::try_zeroed_bytes(total)?;
             write_unicode_header(
                 &mut out[..size_of::<UNICODE_STRING>()],
-                name_bytes as u16,
-                (name_bytes + 2) as u16,
+                name_len,
+                name_max,
                 str_va,
             );
             for (i, &unit) in name.iter().enumerate() {
@@ -954,13 +950,15 @@ mod embedded_tests {
     /// `root`, with `flags`: the status and the handle written.
     fn create(name: &str, root: u64, flags: u32) -> (NTSTATUS, u64) {
         let mut text: alloc::vec::Vec<u16> = name.encode_utf16().collect();
+        let byte_len = u16::try_from(text.len() * 2).expect("test object name fits in u16");
         let string = UNICODE_STRING {
-            Length: (text.len() * 2) as u16,
-            MaximumLength: (text.len() * 2) as u16,
+            Length: byte_len,
+            MaximumLength: byte_len,
             Buffer: text.as_mut_ptr(),
         };
         let attributes = OBJECT_ATTRIBUTES {
-            Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+            Length: u32::try_from(size_of::<OBJECT_ATTRIBUTES>())
+                .expect("OBJECT_ATTRIBUTES size fits in u32"),
             RootDirectory: root as *mut c_void,
             ObjectName: if name.is_empty() {
                 core::ptr::null()

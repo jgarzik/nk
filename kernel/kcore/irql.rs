@@ -45,7 +45,7 @@ pub(in crate::kcore) fn lower(new: u8) {
 /// Current depth of `DISPATCH_LEVEL`+ [`Raised`] guards on this processor.
 pub(super) fn cpu_stack_depth() -> u8 {
     let irq = arch::InterruptsOff::new();
-    super::percpu::PerCpu::irql_depth(&irq) as u8
+    u8::try_from(super::percpu::PerCpu::irql_depth(&irq)).unwrap_or(u8::MAX)
 }
 
 /// RAII guard holding the processor at a raised IRQL.
@@ -74,7 +74,8 @@ pub(crate) fn raise_to(level: u8) -> Raised {
             if let Err(v) = nk_kcore::check_raise(old, level) {
                 Err(v)
             } else {
-                let held_depth = super::percpu::PerCpu::held_depth(&irq) as u8;
+                let held_depth =
+                    u8::try_from(super::percpu::PerCpu::held_depth(&irq)).unwrap_or(u8::MAX);
                 match super::percpu::PerCpu::irql_push(&irq, old) {
                     Ok(token) => {
                         // SAFETY: `check_raise` verified `level >= old`.
@@ -119,7 +120,8 @@ pub(crate) fn raise_to(level: u8) -> Raised {
         None => {
             let res = {
                 let irq = arch::InterruptsOff::new();
-                let held_depth = super::percpu::PerCpu::held_depth(&irq) as u8;
+                let held_depth =
+                    u8::try_from(super::percpu::PerCpu::held_depth(&irq)).unwrap_or(u8::MAX);
                 match super::percpu::PerCpu::irql_push(&irq, old) {
                     Ok(token) => {
                         // SAFETY: `check_raise` verified `level >= old`.
@@ -157,8 +159,8 @@ impl Drop for Raised {
         if self.per_cpu {
             let err = {
                 let irq = arch::InterruptsOff::new();
-                let held = super::percpu::PerCpu::held_depth(&irq) as u8;
-                if held != self.held_depth {
+                let held = super::percpu::PerCpu::held_depth(&irq);
+                if held != usize::from(self.held_depth) {
                     Some(Violation::NotInnermost)
                 } else {
                     match super::percpu::PerCpu::irql_pop(&irq, self.token) {
@@ -180,7 +182,9 @@ impl Drop for Raised {
                 violation(v);
             }
         } else {
-            if super::spinlock::held_depth() as u8 != self.held_depth || cpu_stack_depth() != 0 {
+            if super::spinlock::held_depth() != usize::from(self.held_depth)
+                || cpu_stack_depth() != 0
+            {
                 violation(Violation::NotInnermost);
             }
             super::thread::guard_leave();

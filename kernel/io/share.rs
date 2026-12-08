@@ -5,15 +5,54 @@
 
 #![allow(non_snake_case)]
 
+use core::marker::PhantomData;
+use core::mem::offset_of;
+use core::ptr::NonNull;
 use nk_io::share::{self, Counts, LinkCounts, Open};
 use nk_ntabi::io::{FILE_OBJECT, LINK_SHARE_ACCESS, SHARE_ACCESS};
-use nk_ntabi::status::{NTSTATUS, STATUS_SHARING_VIOLATION, STATUS_SUCCESS};
+use nk_ntabi::status::{
+    NTSTATUS, STATUS_INVALID_PARAMETER, STATUS_SHARING_VIOLATION, STATUS_SUCCESS,
+};
 
-/// # Safety
-/// `counts` points to a live `SHARE_ACCESS`.
-unsafe fn read(counts: *const SHARE_ACCESS) -> Counts {
-    // SAFETY: per the contract.
-    let c = unsafe { counts.read() };
+/// Non-`Copy` raw-pointer view over a live NT share-access ABI struct
+/// (`FILE_OBJECT`, `SHARE_ACCESS`, or `LINK_SHARE_ACCESS`).
+///
+/// # Invariants
+/// `raw` points to a live, readable/writable `T` valid for `'a`. All accesses
+/// use raw pointer arithmetic (`wrapping_byte_add(offset_of!(...))`) and
+/// `read_unaligned` / `write_unaligned`; `&T` and `&mut T` references are never
+/// materialized over `raw`.
+pub(crate) struct SharePtr<'a, T> {
+    raw: NonNull<T>,
+    _scope: PhantomData<&'a ()>,
+}
+
+impl<'a, T> SharePtr<'a, T> {
+    /// Wrap a nullable live pointer to `T`.
+    ///
+    /// # Safety
+    /// `raw` must be null or point to a live, readable/writable `T` valid for
+    /// `'a`.
+    pub(crate) unsafe fn try_from_raw(raw: *mut T) -> Option<Self> {
+        NonNull::new(raw).map(|raw| Self {
+            raw,
+            _scope: PhantomData,
+        })
+    }
+
+    /// Wrap an exclusively owned Rust `T` (such as a lock-guarded
+    /// `SHARE_ACCESS`).
+    pub(crate) fn from_mut(slot: &'a mut T) -> Self {
+        Self {
+            raw: NonNull::from_mut(slot),
+            _scope: PhantomData,
+        }
+    }
+}
+
+fn read(counts: &SharePtr<'_, SHARE_ACCESS>) -> Counts {
+    // SAFETY: `SharePtr` invariant guarantees `counts.raw` points to a live `SHARE_ACCESS`.
+    let c = unsafe { counts.raw.as_ptr().read_unaligned() };
     Counts {
         open: c.OpenCount,
         readers: c.Readers,
@@ -25,12 +64,10 @@ unsafe fn read(counts: *const SHARE_ACCESS) -> Counts {
     }
 }
 
-/// # Safety
-/// `counts` points to a live `SHARE_ACCESS`.
-unsafe fn write(counts: *mut SHARE_ACCESS, c: Counts) {
-    // SAFETY: per the contract.
+fn write(counts: &mut SharePtr<'_, SHARE_ACCESS>, c: Counts) {
+    // SAFETY: `SharePtr` invariant guarantees `counts.raw` points to a live writable `SHARE_ACCESS`.
     unsafe {
-        counts.write(SHARE_ACCESS {
+        counts.raw.as_ptr().write_unaligned(SHARE_ACCESS {
             OpenCount: c.open,
             Readers: c.readers,
             Writers: c.writers,
@@ -43,39 +80,137 @@ unsafe fn write(counts: *mut SHARE_ACCESS, c: Counts) {
 }
 
 /// What `file` asked for and shares, from its fields.
-///
-/// # Safety
-/// `file` is a live file object.
-unsafe fn open_of(file: *const FILE_OBJECT) -> Open {
-    // SAFETY: per the contract.
-    unsafe {
-        Open {
-            read: (*file).ReadAccess != 0,
-            write: (*file).WriteAccess != 0,
-            delete: (*file).DeleteAccess != 0,
-            shared_read: (*file).SharedRead != 0,
-            shared_write: (*file).SharedWrite != 0,
-            shared_delete: (*file).SharedDelete != 0,
-        }
+fn open_of(file: &SharePtr<'_, FILE_OBJECT>) -> Open {
+    let base = file.raw.as_ptr();
+    let read_slot = base
+        .wrapping_byte_add(offset_of!(FILE_OBJECT, ReadAccess))
+        .cast::<u8>();
+    // SAFETY: `SharePtr` invariant guarantees `base` points to a live `FILE_OBJECT`.
+    let read = unsafe { read_slot.read_unaligned() } != 0;
+    let write_slot = base
+        .wrapping_byte_add(offset_of!(FILE_OBJECT, WriteAccess))
+        .cast::<u8>();
+    // SAFETY: `SharePtr` invariant guarantees `base` points to a live `FILE_OBJECT`.
+    let write = unsafe { write_slot.read_unaligned() } != 0;
+    let delete_slot = base
+        .wrapping_byte_add(offset_of!(FILE_OBJECT, DeleteAccess))
+        .cast::<u8>();
+    // SAFETY: `SharePtr` invariant guarantees `base` points to a live `FILE_OBJECT`.
+    let delete = unsafe { delete_slot.read_unaligned() } != 0;
+    let shared_read_slot = base
+        .wrapping_byte_add(offset_of!(FILE_OBJECT, SharedRead))
+        .cast::<u8>();
+    // SAFETY: `SharePtr` invariant guarantees `base` points to a live `FILE_OBJECT`.
+    let shared_read = unsafe { shared_read_slot.read_unaligned() } != 0;
+    let shared_write_slot = base
+        .wrapping_byte_add(offset_of!(FILE_OBJECT, SharedWrite))
+        .cast::<u8>();
+    // SAFETY: `SharePtr` invariant guarantees `base` points to a live `FILE_OBJECT`.
+    let shared_write = unsafe { shared_write_slot.read_unaligned() } != 0;
+    let shared_delete_slot = base
+        .wrapping_byte_add(offset_of!(FILE_OBJECT, SharedDelete))
+        .cast::<u8>();
+    // SAFETY: `SharePtr` invariant guarantees `base` points to a live `FILE_OBJECT`.
+    let shared_delete = unsafe { shared_delete_slot.read_unaligned() } != 0;
+    Open {
+        read,
+        write,
+        delete,
+        shared_read,
+        shared_write,
+        shared_delete,
     }
 }
 
 /// Record `open` in `file`'s fields: its access always, what it shares
 /// only if it has access that counts, as the pinned kernel does.
-///
-/// # Safety
-/// `file` is a live file object.
-unsafe fn set_fields(file: *mut FILE_OBJECT, open: &Open) {
-    // SAFETY: per the contract.
-    unsafe {
-        (*file).ReadAccess = u8::from(open.read);
-        (*file).WriteAccess = u8::from(open.write);
-        (*file).DeleteAccess = u8::from(open.delete);
-        if open.counts() {
-            (*file).SharedRead = u8::from(open.shared_read);
-            (*file).SharedWrite = u8::from(open.shared_write);
-            (*file).SharedDelete = u8::from(open.shared_delete);
-        }
+fn set_fields(file: &mut SharePtr<'_, FILE_OBJECT>, open: &Open) {
+    let base = file.raw.as_ptr();
+    let read_slot = base
+        .wrapping_byte_add(offset_of!(FILE_OBJECT, ReadAccess))
+        .cast::<u8>();
+    // SAFETY: `SharePtr` invariant guarantees `base` points to a live `FILE_OBJECT`.
+    unsafe { read_slot.write_unaligned(u8::from(open.read)) };
+    let write_slot = base
+        .wrapping_byte_add(offset_of!(FILE_OBJECT, WriteAccess))
+        .cast::<u8>();
+    // SAFETY: `SharePtr` invariant guarantees `base` points to a live `FILE_OBJECT`.
+    unsafe { write_slot.write_unaligned(u8::from(open.write)) };
+    let delete_slot = base
+        .wrapping_byte_add(offset_of!(FILE_OBJECT, DeleteAccess))
+        .cast::<u8>();
+    // SAFETY: `SharePtr` invariant guarantees `base` points to a live `FILE_OBJECT`.
+    unsafe { delete_slot.write_unaligned(u8::from(open.delete)) };
+    if open.counts() {
+        let shared_read_slot = base
+            .wrapping_byte_add(offset_of!(FILE_OBJECT, SharedRead))
+            .cast::<u8>();
+        // SAFETY: `SharePtr` invariant guarantees `base` points to a live `FILE_OBJECT`.
+        unsafe { shared_read_slot.write_unaligned(u8::from(open.shared_read)) };
+        let shared_write_slot = base
+            .wrapping_byte_add(offset_of!(FILE_OBJECT, SharedWrite))
+            .cast::<u8>();
+        // SAFETY: `SharePtr` invariant guarantees `base` points to a live `FILE_OBJECT`.
+        unsafe { shared_write_slot.write_unaligned(u8::from(open.shared_write)) };
+        let shared_delete_slot = base
+            .wrapping_byte_add(offset_of!(FILE_OBJECT, SharedDelete))
+            .cast::<u8>();
+        // SAFETY: `SharePtr` invariant guarantees `base` points to a live `FILE_OBJECT`.
+        unsafe { shared_delete_slot.write_unaligned(u8::from(open.shared_delete)) };
+    }
+}
+
+/// Check `access`/`share_mode` against `counts` and record `file`'s access
+/// fields, optionally updating `counts`.
+pub(crate) fn check_share_access(
+    access: u32,
+    share_mode: u32,
+    file: &mut SharePtr<'_, FILE_OBJECT>,
+    counts: &mut SharePtr<'_, SHARE_ACCESS>,
+    update: bool,
+) -> NTSTATUS {
+    let open = Open::new(access, share_mode);
+    set_fields(file, &open);
+    if !open.counts() {
+        return STATUS_SUCCESS;
+    }
+    let mut c = read(counts);
+    if !share::allowed(&open, &c) {
+        return STATUS_SHARING_VIOLATION;
+    }
+    if update {
+        share::add(&open, &mut c);
+        write(counts, c);
+    }
+    STATUS_SUCCESS
+}
+
+/// Record the first open of a file into `file` and `counts`.
+pub(crate) fn set_share_access(
+    access: u32,
+    share_mode: u32,
+    file: &mut SharePtr<'_, FILE_OBJECT>,
+    counts: &mut SharePtr<'_, SHARE_ACCESS>,
+) {
+    let open = Open::new(access, share_mode);
+    let mut c = Counts::default();
+    if open.counts() {
+        share::add(&open, &mut c);
+    }
+    set_fields(file, &open);
+    write(counts, c);
+}
+
+/// Remove `file`'s recorded share access from `counts`.
+pub(crate) fn remove_share_access(
+    file: &SharePtr<'_, FILE_OBJECT>,
+    counts: &mut SharePtr<'_, SHARE_ACCESS>,
+) {
+    let open = open_of(file);
+    if open.counts() {
+        let mut c = read(counts);
+        share::remove(&open, &mut c);
+        write(counts, c);
     }
 }
 
@@ -83,6 +218,7 @@ unsafe fn set_fields(file: *mut FILE_OBJECT, open: &Open) {
 ///
 /// # Safety
 /// `file` is a live file object and `counts` a live `SHARE_ACCESS`.
+#[deprecated(note = "NT export shim; interior code must call `io::share::check_share_access`")]
 pub(crate) unsafe extern "C" fn IoCheckShareAccess(
     access: u32,
     share_mode: u32,
@@ -90,23 +226,21 @@ pub(crate) unsafe extern "C" fn IoCheckShareAccess(
     counts: *mut SHARE_ACCESS,
     update: u8,
 ) -> NTSTATUS {
-    let open = Open::new(access, share_mode);
-    // SAFETY: per the contract.
-    unsafe {
-        set_fields(file, &open);
-        if !open.counts() {
-            return STATUS_SUCCESS;
-        }
-        let mut c = read(counts);
-        if !share::allowed(&open, &c) {
-            return STATUS_SHARING_VIOLATION;
-        }
-        if update != 0 {
-            share::add(&open, &mut c);
-            write(counts, c);
-        }
-    }
-    STATUS_SUCCESS
+    // SAFETY: caller guarantees `file` is a live `FILE_OBJECT`.
+    let Some(mut file_view) = (unsafe { SharePtr::try_from_raw(file) }) else {
+        return STATUS_INVALID_PARAMETER;
+    };
+    // SAFETY: caller guarantees `counts` is a live `SHARE_ACCESS`.
+    let Some(mut counts_view) = (unsafe { SharePtr::try_from_raw(counts) }) else {
+        return STATUS_INVALID_PARAMETER;
+    };
+    check_share_access(
+        access,
+        share_mode,
+        &mut file_view,
+        &mut counts_view,
+        update != 0,
+    )
 }
 
 /// [`IoSetShareAccess`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iosetshareaccess):
@@ -114,22 +248,22 @@ pub(crate) unsafe extern "C" fn IoCheckShareAccess(
 ///
 /// # Safety
 /// As [`IoCheckShareAccess`].
+#[deprecated(note = "NT export shim; interior code must call `io::share::set_share_access`")]
 pub(crate) unsafe extern "C" fn IoSetShareAccess(
     access: u32,
     share_mode: u32,
     file: *mut FILE_OBJECT,
     counts: *mut SHARE_ACCESS,
 ) {
-    let open = Open::new(access, share_mode);
-    let mut c = Counts::default();
-    if open.counts() {
-        share::add(&open, &mut c);
-    }
-    // SAFETY: per the contract.
-    unsafe {
-        set_fields(file, &open);
-        write(counts, c);
-    }
+    // SAFETY: caller guarantees `file` is a live `FILE_OBJECT`.
+    let Some(mut file_view) = (unsafe { SharePtr::try_from_raw(file) }) else {
+        return;
+    };
+    // SAFETY: caller guarantees `counts` is a live `SHARE_ACCESS`.
+    let Some(mut counts_view) = (unsafe { SharePtr::try_from_raw(counts) }) else {
+        return;
+    };
+    set_share_access(access, share_mode, &mut file_view, &mut counts_view);
 }
 
 /// [`IoUpdateShareAccess`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-ioupdateshareaccess):
@@ -141,14 +275,19 @@ pub(crate) unsafe extern "C" fn IoUpdateShareAccess(
     file: *mut FILE_OBJECT,
     counts: *mut SHARE_ACCESS,
 ) {
-    // SAFETY: per the contract.
-    unsafe {
-        let open = open_of(file);
-        if open.counts() {
-            let mut c = read(counts);
-            share::add(&open, &mut c);
-            write(counts, c);
-        }
+    // SAFETY: caller guarantees `file` is a live `FILE_OBJECT`.
+    let Some(file_view) = (unsafe { SharePtr::try_from_raw(file) }) else {
+        return;
+    };
+    let open = open_of(&file_view);
+    if open.counts() {
+        // SAFETY: caller guarantees `counts` is a live `SHARE_ACCESS`.
+        let Some(mut counts_view) = (unsafe { SharePtr::try_from_raw(counts) }) else {
+            return;
+        };
+        let mut c = read(&counts_view);
+        share::add(&open, &mut c);
+        write(&mut counts_view, c);
     }
 }
 
@@ -157,26 +296,25 @@ pub(crate) unsafe extern "C" fn IoUpdateShareAccess(
 ///
 /// # Safety
 /// As [`IoCheckShareAccess`].
+#[deprecated(note = "NT export shim; interior code must call `io::share::remove_share_access`")]
 pub(crate) unsafe extern "C" fn IoRemoveShareAccess(
     file: *mut FILE_OBJECT,
     counts: *mut SHARE_ACCESS,
 ) {
-    // SAFETY: per the contract.
-    unsafe {
-        let open = open_of(file);
-        if open.counts() {
-            let mut c = read(counts);
-            share::remove(&open, &mut c);
-            write(counts, c);
-        }
-    }
+    // SAFETY: caller guarantees `file` is a live `FILE_OBJECT`.
+    let Some(file_view) = (unsafe { SharePtr::try_from_raw(file) }) else {
+        return;
+    };
+    // SAFETY: caller guarantees `counts` is a live `SHARE_ACCESS`.
+    let Some(mut counts_view) = (unsafe { SharePtr::try_from_raw(counts) }) else {
+        return;
+    };
+    remove_share_access(&file_view, &mut counts_view);
 }
 
-/// # Safety
-/// `link` points to a live `LINK_SHARE_ACCESS`.
-unsafe fn read_link(link: *const LINK_SHARE_ACCESS) -> LinkCounts {
-    // SAFETY: per the contract.
-    let l = unsafe { link.read() };
+fn read_link(link: &SharePtr<'_, LINK_SHARE_ACCESS>) -> LinkCounts {
+    // SAFETY: `SharePtr` invariant guarantees `link.raw` points to a live `LINK_SHARE_ACCESS`.
+    let l = unsafe { link.raw.as_ptr().read_unaligned() };
     LinkCounts {
         open: l.OpenCount,
         deleters: l.Deleters,
@@ -184,12 +322,10 @@ unsafe fn read_link(link: *const LINK_SHARE_ACCESS) -> LinkCounts {
     }
 }
 
-/// # Safety
-/// `link` points to a live `LINK_SHARE_ACCESS`.
-unsafe fn write_link(link: *mut LINK_SHARE_ACCESS, l: LinkCounts) {
-    // SAFETY: per the contract.
+fn write_link(link: &mut SharePtr<'_, LINK_SHARE_ACCESS>, l: LinkCounts) {
+    // SAFETY: `SharePtr` invariant guarantees `link.raw` points to a live writable `LINK_SHARE_ACCESS`.
     unsafe {
-        link.write(LINK_SHARE_ACCESS {
+        link.raw.as_ptr().write_unaligned(LINK_SHARE_ACCESS {
             OpenCount: l.open,
             Deleters: l.deleters,
             SharedDelete: l.shared_delete,
@@ -218,36 +354,32 @@ pub(crate) unsafe extern "C" fn IoCheckLinkShareAccess(
     }
     let update_fo = (flags & share::IO_SHARE_ACCESS_DONT_UPDATE_FILE_OBJECT) == 0;
     let force = (flags & share::IO_SHARE_ACCESS_FORCE_CHECK) != 0;
-    // SAFETY: per the contract.
-    unsafe {
-        if !file.is_null() && update_fo {
-            set_fields(file, &open);
+    if update_fo {
+        // SAFETY: caller guarantees `file` is null or a live `FILE_OBJECT`.
+        if let Some(mut file_view) = unsafe { SharePtr::try_from_raw(file) } {
+            set_fields(&mut file_view, &open);
         }
-        if !open.counts() && !force {
-            return STATUS_SUCCESS;
+    }
+    if !open.counts() && !force {
+        return STATUS_SUCCESS;
+    }
+    // SAFETY: caller guarantees `counts` is null or a live `SHARE_ACCESS`.
+    let mut counts_view = unsafe { SharePtr::try_from_raw(counts) };
+    let mut c = counts_view.as_ref().map_or_else(Counts::default, read);
+    // SAFETY: caller guarantees `link_counts` is null or a live `LINK_SHARE_ACCESS`.
+    let mut link_view = unsafe { SharePtr::try_from_raw(link_counts) };
+    let mut lc = link_view.as_ref().map(read_link);
+    if !share::allowed_link(&open, &c, lc.as_ref(), flags) {
+        return STATUS_SHARING_VIOLATION;
+    }
+    if (flags & share::IO_SHARE_ACCESS_UPDATE) != 0 && open.counts() {
+        if let Some(ref mut counts_view) = counts_view {
+            share::add(&open, &mut c);
+            write(counts_view, c);
         }
-        let mut c = if counts.is_null() {
-            Counts::default()
-        } else {
-            read(counts)
-        };
-        let mut lc = if link_counts.is_null() {
-            None
-        } else {
-            Some(read_link(link_counts))
-        };
-        if !share::allowed_link(&open, &c, lc.as_ref(), flags) {
-            return STATUS_SHARING_VIOLATION;
-        }
-        if (flags & share::IO_SHARE_ACCESS_UPDATE) != 0 && open.counts() {
-            if !counts.is_null() {
-                share::add(&open, &mut c);
-                write(counts, c);
-            }
-            if let Some(ref mut l) = lc {
-                share::add_link(&open, l, flags);
-                write_link(link_counts, *l);
-            }
+        if let (Some(link_view), Some(l)) = (link_view.as_mut(), lc.as_mut()) {
+            share::add_link(&open, l, flags);
+            write_link(link_view, *l);
         }
     }
     STATUS_SUCCESS
@@ -276,17 +408,17 @@ pub(crate) unsafe extern "C" fn IoSetLinkShareAccess(
         share::add(&open, &mut c);
         share::add_link(&open, &mut l, flags);
     }
-    // SAFETY: per the contract.
-    unsafe {
-        if !file.is_null() {
-            set_fields(file, &open);
-        }
-        if !counts.is_null() {
-            write(counts, c);
-        }
-        if !link_counts.is_null() {
-            write_link(link_counts, l);
-        }
+    // SAFETY: caller guarantees `file` is null or a live `FILE_OBJECT`.
+    if let Some(mut file_view) = unsafe { SharePtr::try_from_raw(file) } {
+        set_fields(&mut file_view, &open);
+    }
+    // SAFETY: caller guarantees `counts` is null or a live `SHARE_ACCESS`.
+    if let Some(mut counts_view) = unsafe { SharePtr::try_from_raw(counts) } {
+        write(&mut counts_view, c);
+    }
+    // SAFETY: caller guarantees `link_counts` is null or a live `LINK_SHARE_ACCESS`.
+    if let Some(mut link_view) = unsafe { SharePtr::try_from_raw(link_counts) } {
+        write_link(&mut link_view, l);
     }
 }
 
@@ -301,20 +433,23 @@ pub(crate) unsafe extern "C" fn IoUpdateLinkShareAccessEx(
     link_counts: *mut LINK_SHARE_ACCESS,
     flags: u32,
 ) {
-    // SAFETY: per the contract.
-    unsafe {
-        let open = open_of(file);
-        if open.counts() {
-            if !counts.is_null() {
-                let mut c = read(counts);
-                share::add(&open, &mut c);
-                write(counts, c);
-            }
-            if !link_counts.is_null() {
-                let mut l = read_link(link_counts);
-                share::add_link(&open, &mut l, flags);
-                write_link(link_counts, l);
-            }
+    // SAFETY: caller guarantees `file` is a live `FILE_OBJECT`.
+    let Some(file_view) = (unsafe { SharePtr::try_from_raw(file) }) else {
+        return;
+    };
+    let open = open_of(&file_view);
+    if open.counts() {
+        // SAFETY: caller guarantees `counts` is null or a live `SHARE_ACCESS`.
+        if let Some(mut counts_view) = unsafe { SharePtr::try_from_raw(counts) } {
+            let mut c = read(&counts_view);
+            share::add(&open, &mut c);
+            write(&mut counts_view, c);
+        }
+        // SAFETY: caller guarantees `link_counts` is null or a live `LINK_SHARE_ACCESS`.
+        if let Some(mut link_view) = unsafe { SharePtr::try_from_raw(link_counts) } {
+            let mut l = read_link(&link_view);
+            share::add_link(&open, &mut l, flags);
+            write_link(&mut link_view, l);
         }
     }
 }
@@ -330,20 +465,23 @@ pub(crate) unsafe extern "C" fn IoRemoveLinkShareAccessEx(
     link_counts: *mut LINK_SHARE_ACCESS,
     flags: u32,
 ) {
-    // SAFETY: per the contract.
-    unsafe {
-        let open = open_of(file);
-        if open.counts() {
-            if !counts.is_null() {
-                let mut c = read(counts);
-                share::remove(&open, &mut c);
-                write(counts, c);
-            }
-            if !link_counts.is_null() {
-                let mut l = read_link(link_counts);
-                share::remove_link(&open, &mut l, flags);
-                write_link(link_counts, l);
-            }
+    // SAFETY: caller guarantees `file` is a live `FILE_OBJECT`.
+    let Some(file_view) = (unsafe { SharePtr::try_from_raw(file) }) else {
+        return;
+    };
+    let open = open_of(&file_view);
+    if open.counts() {
+        // SAFETY: caller guarantees `counts` is null or a live `SHARE_ACCESS`.
+        if let Some(mut counts_view) = unsafe { SharePtr::try_from_raw(counts) } {
+            let mut c = read(&counts_view);
+            share::remove(&open, &mut c);
+            write(&mut counts_view, c);
+        }
+        // SAFETY: caller guarantees `link_counts` is null or a live `LINK_SHARE_ACCESS`.
+        if let Some(mut link_view) = unsafe { SharePtr::try_from_raw(link_counts) } {
+            let mut l = read_link(&link_view);
+            share::remove_link(&open, &mut l, flags);
+            write_link(&mut link_view, l);
         }
     }
 }

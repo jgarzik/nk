@@ -4,4 +4,4 @@
 scenario: x86_64
 fails: scenario
 file: kernel/kcore/wait.rs
-remove:                 timer::cancel_and_settle(my_timer);
+remove:             unsafe { timer::cancel_and_settle(my_timer) };

@@ -90,7 +90,12 @@ pub(crate) unsafe extern "C" fn RtlCopySid(
 
 /// [`RtlLengthRequiredSid`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtllengthrequiredsid).
 pub(crate) extern "C" fn RtlLengthRequiredSid(sub_authorities: u32) -> u32 {
-    (nk_security::sid_length(0) as u32).wrapping_add(sub_authorities.wrapping_mul(4))
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "header-only SID length is 8 bytes, fitting in u32"
+    )]
+    const SID_HEADER_LEN: u32 = nk_security::sid_length(0) as u32;
+    SID_HEADER_LEN.wrapping_add(sub_authorities.wrapping_mul(4))
 }
 
 /// [`RtlInitializeSid`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtlinitializesid):
@@ -135,18 +140,40 @@ unsafe fn init_sid_ex_inner(args: *const u64) -> NTSTATUS {
     // SAFETY: `nk_variadic` provides argument slot 1 (`authority`).
     let authority = unsafe { args.wrapping_add(1).read() } as *const u8;
     // SAFETY: `nk_variadic` provides argument slot 2 (`sub_authorities`).
-    let count = unsafe { args.wrapping_add(2).read() } as u8;
+    let count_raw = unsafe { args.wrapping_add(2).read() };
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "Windows ABI passes UCHAR SubAuthorityCount in the low 8 bits of the 64-bit variadic slot"
+    )]
+    let count = count_raw as u8;
     if sid.is_null() || authority.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    // SAFETY: caller guarantees `sid` and `authority` meet `RtlInitializeSid`'s contract.
-    let st = unsafe { RtlInitializeSid(sid, authority, count) };
-    if st != STATUS_SUCCESS {
-        return st;
+    if usize::from(count) > nk_security::SID_MAX_SUB_AUTHORITIES {
+        return STATUS_INVALID_PARAMETER;
     }
+    // SAFETY: caller guarantees `authority` is readable for 6 bytes.
+    let auth = unsafe { authority.cast::<[u8; 6]>().read_unaligned() };
+    let hdr = [
+        nk_security::SID_REVISION,
+        count,
+        auth[0],
+        auth[1],
+        auth[2],
+        auth[3],
+        auth[4],
+        auth[5],
+    ];
+    // SAFETY: caller guarantees `sid` is writable for 8 bytes.
+    unsafe { sid.cast::<[u8; 8]>().write_unaligned(hdr) };
     for i in 0..usize::from(count) {
         // SAFETY: `nk_variadic` provides `count` variadic sub-authority slots starting at index 3.
-        let val = unsafe { args.wrapping_add(3 + i).read() } as u32;
+        let raw = unsafe { args.wrapping_add(3 + i).read() };
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "Windows ABI passes variadic ULONG sub-authorities in the low 32 bits of each 64-bit slot"
+        )]
+        let val = raw as u32;
         // SAFETY: caller guarantees `sid` has space for `count` 32-bit sub-authorities after the 8-byte header.
         unsafe {
             sid.wrapping_add(8 + i * 4)

@@ -24,41 +24,48 @@ pub(crate) unsafe extern "C" fn HalBugCheckSystem(
     source: *const WHEA_ERROR_SOURCE_DESCRIPTOR,
     record: *const WHEA_ERROR_RECORD_HEADER,
 ) -> ! {
-    // SAFETY: per the contract; the caller's memory, read field by
-    // field through raw pointers.
-    let (kind, count) = unsafe {
-        (
-            (&raw const (*source).Type).read_unaligned(),
-            (&raw const (*record).SectionCount).read_unaligned(),
-        )
-    };
+    let kind_ptr = source
+        .wrapping_byte_add(core::mem::offset_of!(WHEA_ERROR_SOURCE_DESCRIPTOR, Type))
+        .cast::<u32>();
+    // SAFETY: `source` points to a valid `WHEA_ERROR_SOURCE_DESCRIPTOR` per `HalBugCheckSystem`'s contract.
+    let kind = unsafe { kind_ptr.read_unaligned() };
+    let count_ptr = record
+        .wrapping_byte_add(core::mem::offset_of!(
+            WHEA_ERROR_RECORD_HEADER,
+            SectionCount
+        ))
+        .cast::<u16>();
+    // SAFETY: `record` points to a valid `WHEA_ERROR_RECORD_HEADER` per `HalBugCheckSystem`'s contract.
+    let count = unsafe { count_ptr.read_unaligned() };
     let sections = (0..usize::from(count)).map(|n| {
-        // SAFETY: as above: descriptor `n` follows the header, and
-        // says where in the record its section is.
-        unsafe {
-            let descriptor = record
-                .byte_add(
-                    size_of::<WHEA_ERROR_RECORD_HEADER>()
-                        + n * size_of::<WHEA_ERROR_RECORD_SECTION_DESCRIPTOR>(),
-                )
-                .cast::<WHEA_ERROR_RECORD_SECTION_DESCRIPTOR>();
-            let offset = (&raw const (*descriptor).SectionOffset).read_unaligned();
-            let section = record.cast::<u8>().byte_add(offset as usize);
-            let kind = (&raw const (*descriptor).SectionType).read_unaligned();
-            if kind == NMI_SECTION_GUID {
-                FatalSection::Nmi {
-                    hypervisor: section.add(WHEA_NMI_ERROR_SECTION_FLAGS).read() & 1 != 0,
-                }
-            } else if kind == XPF_MCA_SECTION_GUID {
-                FatalSection::MachineCheck {
-                    status: section
-                        .add(WHEA_XPF_MCA_SECTION_STATUS)
-                        .cast::<u64>()
-                        .read_unaligned(),
-                }
-            } else {
-                FatalSection::Other
+        let descriptor = record
+            .wrapping_byte_add(
+                size_of::<WHEA_ERROR_RECORD_HEADER>()
+                    + n * size_of::<WHEA_ERROR_RECORD_SECTION_DESCRIPTOR>(),
+            )
+            .cast::<WHEA_ERROR_RECORD_SECTION_DESCRIPTOR>();
+        // SAFETY: descriptor `n < count` lies immediately after the record header per `HalBugCheckSystem`'s contract.
+        let desc = unsafe { descriptor.read_unaligned() };
+        let section = record
+            .cast::<u8>()
+            .wrapping_byte_add(desc.SectionOffset as usize);
+        let section_type = desc.SectionType;
+        if section_type == NMI_SECTION_GUID {
+            let flags_ptr = section.wrapping_add(WHEA_NMI_ERROR_SECTION_FLAGS);
+            // SAFETY: NMI section descriptor's offset places a valid NMI section containing its flags byte.
+            let flags = unsafe { flags_ptr.read() };
+            FatalSection::Nmi {
+                hypervisor: flags & 1 != 0,
             }
+        } else if section_type == XPF_MCA_SECTION_GUID {
+            let status_ptr = section
+                .wrapping_add(WHEA_XPF_MCA_SECTION_STATUS)
+                .cast::<u64>();
+            // SAFETY: XPF MCA section descriptor's offset places a valid MCA section containing its 64-bit status.
+            let status = unsafe { status_ptr.read_unaligned() };
+            FatalSection::MachineCheck { status }
+        } else {
+            FatalSection::Other
         }
     });
     let (code, parameters) = nk_hwerror::fatal_stop(kind, record.addr(), sections);
@@ -76,28 +83,46 @@ pub(crate) fn stop_test() -> ! {
     /// of eight bytes of another kind.
     const CHECK: usize = HEADER + 2 * DESCRIPTOR + 8;
     let mut record = [0u8; CHECK + WHEA_XPF_MCA_SECTION_STATUS + 8];
-    let base = (&raw mut record).cast::<u8>();
-    // SAFETY: every write is within the local record; the source is a
-    // zeroed local, which is a valid descriptor to read a type from.
-    unsafe {
-        let header = base.cast::<WHEA_ERROR_RECORD_HEADER>();
-        (&raw mut (*header).SectionCount).write_unaligned(2);
-        let descriptor = |n: usize| {
-            base.add(HEADER + n * DESCRIPTOR)
-                .cast::<WHEA_ERROR_RECORD_SECTION_DESCRIPTOR>()
-        };
-        (&raw mut (*descriptor(0)).SectionOffset).write_unaligned((CHECK - 8) as u32);
-        (&raw mut (*descriptor(1)).SectionOffset).write_unaligned(CHECK as u32);
-        (&raw mut (*descriptor(1)).SectionType).write_unaligned(XPF_MCA_SECTION_GUID);
-        base.add(CHECK + WHEA_XPF_MCA_SECTION_STATUS)
-            .cast::<u64>()
-            .write_unaligned(0xDEAD_BEEF_1234_5678);
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "selftest initializes C ABI WHEA_ERROR_SOURCE_DESCRIPTOR"
-        )]
-        let mut source = core::mem::zeroed::<WHEA_ERROR_SOURCE_DESCRIPTOR>();
-        source.Type = nk_ntabi::whea::WHEA_ERR_SRC_TYPE_PCIE;
-        HalBugCheckSystem(&raw const source, base.cast())
-    }
+    let count_off = core::mem::offset_of!(WHEA_ERROR_RECORD_HEADER, SectionCount);
+    record[count_off..count_off + 2].copy_from_slice(&2u16.to_le_bytes());
+    let off_field = core::mem::offset_of!(WHEA_ERROR_RECORD_SECTION_DESCRIPTOR, SectionOffset);
+    let type_field = core::mem::offset_of!(WHEA_ERROR_RECORD_SECTION_DESCRIPTOR, SectionType);
+    const { assert!(CHECK <= u32::MAX as usize) };
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "CHECK is a small compile-time test record offset (asserted <= u32::MAX)"
+    )]
+    const D0_OFF: u32 = (CHECK - 8) as u32;
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "CHECK is a small compile-time test record offset (asserted <= u32::MAX)"
+    )]
+    const D1_OFF: u32 = CHECK as u32;
+    let d0 = HEADER + off_field;
+    record[d0..d0 + 4].copy_from_slice(&D0_OFF.to_le_bytes());
+    let d1_off = HEADER + DESCRIPTOR + off_field;
+    record[d1_off..d1_off + 4].copy_from_slice(&D1_OFF.to_le_bytes());
+    let d1_type = HEADER + DESCRIPTOR + type_field;
+    record[d1_type..d1_type + 4].copy_from_slice(&XPF_MCA_SECTION_GUID.Data1.to_le_bytes());
+    record[d1_type + 4..d1_type + 6].copy_from_slice(&XPF_MCA_SECTION_GUID.Data2.to_le_bytes());
+    record[d1_type + 6..d1_type + 8].copy_from_slice(&XPF_MCA_SECTION_GUID.Data3.to_le_bytes());
+    record[d1_type + 8..d1_type + 16].copy_from_slice(&XPF_MCA_SECTION_GUID.Data4);
+    let status_off = CHECK + WHEA_XPF_MCA_SECTION_STATUS;
+    record[status_off..status_off + 8].copy_from_slice(&0xDEAD_BEEF_1234_5678u64.to_le_bytes());
+    let source = WHEA_ERROR_SOURCE_DESCRIPTOR {
+        Length: 0,
+        Version: 0,
+        Type: nk_ntabi::whea::WHEA_ERR_SRC_TYPE_PCIE,
+        State: 0,
+        MaxRawDataLength: 0,
+        NumRecordsToPreallocate: 0,
+        MaxSectionsPerRecord: 0,
+        ErrorSourceId: 0,
+        PlatformErrorSourceId: 0,
+        Flags: 0,
+        Info: nk_ntabi::whea::WHEA_ERROR_SOURCE_DESCRIPTOR_INFO { Bytes: [0u8; 932] },
+    };
+    // SAFETY: `source` is an initialized local descriptor and `record` holds a valid
+    // two-section error record matching its header and section descriptors.
+    unsafe { HalBugCheckSystem(&raw const source, record.as_ptr().cast()) }
 }

@@ -147,6 +147,8 @@ fn alloc_in_attached(size: usize, protect: u32) -> Result<u64, NTSTATUS> {
 unsafe fn write_user_unicode(cursor: &mut u64, units: &[u16]) -> Result<UNICODE_STRING, NTSTATUS> {
     let byte_len = units.len().saturating_sub(1) * 2;
     let total_bytes = units.len() * 2;
+    let length = u16::try_from(byte_len).map_err(|_| STATUS_NAME_TOO_LONG)?;
+    let max_length = u16::try_from(total_bytes).map_err(|_| STATUS_NAME_TOO_LONG)?;
     let addr = *cursor;
     let dst = memory::user::UserRange::from_allocation(addr, total_bytes)
         .ok_or(STATUS_ACCESS_VIOLATION)?;
@@ -155,9 +157,9 @@ unsafe fn write_user_unicode(cursor: &mut u64, units: &[u16]) -> Result<UNICODE_
         .map_err(|_| STATUS_ACCESS_VIOLATION)?;
     *cursor = (addr + total_bytes as u64).next_multiple_of(8);
     Ok(UNICODE_STRING {
-        Length: byte_len as u16,
-        MaximumLength: total_bytes as u16,
-        Buffer: core::ptr::with_exposed_provenance_mut(addr as usize),
+        Length: length,
+        MaximumLength: max_length,
+        Buffer: core::ptr::with_exposed_provenance_mut(crate::rt::usize_from_u64(addr)),
     })
 }
 
@@ -244,41 +246,44 @@ unsafe fn create_peb_in_attached(
     let mut cursor =
         params_va + (size_of::<RTL_USER_PROCESS_PARAMETERS>() as u64).next_multiple_of(16);
     // SAFETY: attached to target process; `params_va` has `params_alloc` RW bytes.
-    let (img_us, cmd_us, cur_us, dll_us, title_us, desk_us, shell_us, rt_us, env_va, env_bytes) = unsafe {
-        let img_us = write_user_unicode(&mut cursor, &img_w)?;
-        let cmd_us = write_user_unicode(&mut cursor, &cmd_w)?;
-        let cur_us = write_user_unicode(&mut cursor, &cur_dir_w)?;
-        let dll_us = write_user_unicode(&mut cursor, &dll_path_w)?;
-        let title_us = write_user_unicode(&mut cursor, &win_title_w)?;
-        let desk_us = if desktop_w.is_empty() {
-            nk_pod::zeroed()
-        } else {
-            write_user_unicode(&mut cursor, &desktop_w)?
-        };
-        let shell_us = if shell_w.is_empty() {
-            nk_pod::zeroed()
-        } else {
-            write_user_unicode(&mut cursor, &shell_w)?
-        };
-        let rt_us = if runtime_w.is_empty() {
-            nk_pod::zeroed()
-        } else {
-            write_user_unicode(&mut cursor, &runtime_w)?
-        };
-        let env_va = cursor;
-        let env_bytes = env_w.len() * 2;
-        memory::user::copy_to_user_raw(
-            memory::user::UserRange::from_allocation(env_va, env_bytes)
-                .ok_or(STATUS_ACCESS_VIOLATION)?,
-            env_w.as_ptr().cast::<u8>(),
-        )
-        .map_err(|_| STATUS_ACCESS_VIOLATION)?;
-        cursor = (env_va + env_bytes as u64).next_multiple_of(8);
-        (
-            img_us, cmd_us, cur_us, dll_us, title_us, desk_us, shell_us, rt_us, env_va, env_bytes,
-        )
+    let img_us = unsafe { write_user_unicode(&mut cursor, &img_w) }?;
+    // SAFETY: attached to target process; `params_alloc` reserves room for `cmd_w`.
+    let cmd_us = unsafe { write_user_unicode(&mut cursor, &cmd_w) }?;
+    // SAFETY: attached to target process; `params_alloc` reserves room for `cur_dir_w`.
+    let cur_us = unsafe { write_user_unicode(&mut cursor, &cur_dir_w) }?;
+    // SAFETY: attached to target process; `params_alloc` reserves room for `dll_path_w`.
+    let dll_us = unsafe { write_user_unicode(&mut cursor, &dll_path_w) }?;
+    // SAFETY: attached to target process; `params_alloc` reserves room for `win_title_w`.
+    let title_us = unsafe { write_user_unicode(&mut cursor, &win_title_w) }?;
+    let desk_us = if desktop_w.is_empty() {
+        nk_pod::zeroed()
+    } else {
+        // SAFETY: attached to target process; `params_alloc` reserves room for `desktop_w`.
+        unsafe { write_user_unicode(&mut cursor, &desktop_w) }?
     };
-    let params_len = (cursor - params_va) as u32;
+    let shell_us = if shell_w.is_empty() {
+        nk_pod::zeroed()
+    } else {
+        // SAFETY: attached to target process; `params_alloc` reserves room for `shell_w`.
+        unsafe { write_user_unicode(&mut cursor, &shell_w) }?
+    };
+    let rt_us = if runtime_w.is_empty() {
+        nk_pod::zeroed()
+    } else {
+        // SAFETY: attached to target process; `params_alloc` reserves room for `runtime_w`.
+        unsafe { write_user_unicode(&mut cursor, &runtime_w) }?
+    };
+    let env_va = cursor;
+    let env_bytes = env_w.len() * 2;
+    let env_range = memory::user::UserRange::from_allocation(env_va, env_bytes)
+        .ok_or(STATUS_ACCESS_VIOLATION)?;
+    // SAFETY: `env_w` is a live UTF-16 buffer of `env_bytes` bytes; `env_range` is validated.
+    unsafe { memory::user::copy_to_user_raw(env_range, env_w.as_ptr().cast::<u8>()) }
+        .map_err(|_| STATUS_ACCESS_VIOLATION)?;
+    cursor = (env_va + env_bytes as u64).next_multiple_of(8);
+    let params_len =
+        u32::try_from(cursor - params_va).map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
+    let params_max_len = u32::try_from(params_alloc).map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
 
     #[expect(
         clippy::disallowed_methods,
@@ -293,7 +298,7 @@ unsafe fn create_peb_in_attached(
         dst.MaximumLength = src.MaximumLength;
         dst.Buffer = src.Buffer;
     };
-    params.MaximumLength = params_alloc as u32;
+    params.MaximumLength = params_max_len;
     params.Length = params_len;
     params.Flags = RTL_USER_PROC_PARAMS_NORMALIZED;
     copy_us(&mut params.CurrentDirectory.DosPath, cur_us);
@@ -304,7 +309,7 @@ unsafe fn create_peb_in_attached(
     copy_us(&mut params.DesktopInfo, desk_us);
     copy_us(&mut params.ShellInfo, shell_us);
     copy_us(&mut params.RuntimeData, rt_us);
-    params.Environment = core::ptr::with_exposed_provenance_mut(env_va as usize);
+    params.Environment = core::ptr::with_exposed_provenance_mut(crate::rt::usize_from_u64(env_va));
     params.EnvironmentSize = env_bytes;
     if let Some(cp) = caller_params {
         params.StandardInput = cp.std_input;
@@ -333,14 +338,24 @@ unsafe fn create_peb_in_attached(
     let mut peb: PEB = unsafe { core::mem::zeroed() };
     peb.BitField = peb_bit_field;
     peb.Mutant = (-1isize) as *mut c_void;
-    peb.ImageBaseAddress = core::ptr::with_exposed_provenance_mut(image_base as usize);
-    peb.ProcessParameters = core::ptr::with_exposed_provenance_mut(params_va as usize);
-    peb.ApiSetMap = core::ptr::with_exposed_provenance_mut(sysdll.apiset_va as usize);
-    peb.AnsiCodePageData = core::ptr::with_exposed_provenance_mut(sysdll.ansi_cp_va as usize);
-    peb.OemCodePageData = core::ptr::with_exposed_provenance_mut(sysdll.oem_cp_va as usize);
+    peb.ImageBaseAddress =
+        core::ptr::with_exposed_provenance_mut(crate::rt::usize_from_u64(image_base));
+    peb.ProcessParameters =
+        core::ptr::with_exposed_provenance_mut(crate::rt::usize_from_u64(params_va));
+    peb.ApiSetMap =
+        core::ptr::with_exposed_provenance_mut(crate::rt::usize_from_u64(sysdll.apiset_va));
+    peb.AnsiCodePageData =
+        core::ptr::with_exposed_provenance_mut(crate::rt::usize_from_u64(sysdll.ansi_cp_va));
+    peb.OemCodePageData =
+        core::ptr::with_exposed_provenance_mut(crate::rt::usize_from_u64(sysdll.oem_cp_va));
     peb.UnicodeCaseTableData =
-        core::ptr::with_exposed_provenance_mut(sysdll.unicode_case_va as usize);
-    peb.NumberOfProcessors = crate::kcore::smp::online_count() as u32;
+        core::ptr::with_exposed_provenance_mut(crate::rt::usize_from_u64(sysdll.unicode_case_va));
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "online CPU count is at most 64"
+    )]
+    let num_procs = crate::kcore::smp::online_count() as u32;
+    peb.NumberOfProcessors = num_procs;
     peb.CriticalSectionTimeout = -25_920_000_000_000; // 30 days relative
     peb.HeapSegmentReserve = 0x10_0000;
     peb.HeapSegmentCommit = 0x2000;
@@ -353,7 +368,7 @@ unsafe fn create_peb_in_attached(
     peb.ImageSubsystem = image_info.SubSystemType;
     peb.ImageSubsystemMajorVersion = u32::from(image_info.SubSystemMajorVersion);
     peb.ImageSubsystemMinorVersion = u32::from(image_info.SubSystemMinorVersion);
-    peb.ActiveProcessAffinityMask = crate::kcore::smp::online() as usize;
+    peb.ActiveProcessAffinityMask = crate::rt::usize_from_u64(crate::kcore::smp::online());
     peb.SessionId = session_id;
     peb.MinimumStackCommit = 0;
 
@@ -565,7 +580,7 @@ pub(crate) fn create_process_with_params_as(
         Size: size_of::<PS_CREATE_NOTIFY_INFO>(),
         Flags: 0,
         _pad0: 0,
-        ParentProcessId: core::ptr::without_provenance_mut(parent_pid as usize),
+        ParentProcessId: core::ptr::without_provenance_mut(crate::rt::usize_from_u64(parent_pid)),
         CreatingThreadId: CLIENT_ID {
             UniqueProcess: nk_ntabi::ob::Handle::from_usize(super::process::current_pid()),
             UniqueThread: nk_ntabi::ob::Handle::from_usize(super::process::current_tid()),
@@ -769,11 +784,14 @@ pub(crate) fn create_thread(
                     // SAFETY: `TEB` is an all-zero-valid C ABI struct.
                     let mut teb: TEB = unsafe { core::mem::zeroed() };
                     teb.NtTib.ExceptionList = core::ptr::null_mut();
-                    teb.NtTib.StackBase =
-                        core::ptr::with_exposed_provenance_mut(stack_top as usize);
-                    teb.NtTib.StackLimit =
-                        core::ptr::with_exposed_provenance_mut(commit_lo as usize);
-                    teb.NtTib.SelfPtr = core::ptr::with_exposed_provenance_mut(teb_va as usize);
+                    teb.NtTib.StackBase = core::ptr::with_exposed_provenance_mut(
+                        crate::rt::usize_from_u64(stack_top),
+                    );
+                    teb.NtTib.StackLimit = core::ptr::with_exposed_provenance_mut(
+                        crate::rt::usize_from_u64(commit_lo),
+                    );
+                    teb.NtTib.SelfPtr =
+                        core::ptr::with_exposed_provenance_mut(crate::rt::usize_from_u64(teb_va));
                     let cid = CLIENT_ID {
                         UniqueProcess: nk_ntabi::ob::Handle::from_u64(pid),
                         UniqueThread: nk_ntabi::ob::Handle::from_u64(tid),
@@ -781,7 +799,7 @@ pub(crate) fn create_thread(
                     teb.ClientId = cid;
                     teb.RealClientId = cid;
                     teb.ProcessEnvironmentBlock =
-                        core::ptr::with_exposed_provenance_mut(peb_va as usize);
+                        core::ptr::with_exposed_provenance_mut(crate::rt::usize_from_u64(peb_va));
                     teb.CurrentLocale = 0x0409; // en-US
                     let act_va = teb_va + core::mem::offset_of!(TEB, ActivationStack) as u64;
                     let flc_va = act_va
@@ -790,23 +808,29 @@ pub(crate) fn create_thread(
                             FrameListCache
                         ) as u64;
                     teb.ActivationStack.FrameListCache = nk_ntabi::ke::LIST_ENTRY {
-                        Flink: core::ptr::with_exposed_provenance_mut(flc_va as usize),
-                        Blink: core::ptr::with_exposed_provenance_mut(flc_va as usize),
+                        Flink: core::ptr::with_exposed_provenance_mut(crate::rt::usize_from_u64(
+                            flc_va,
+                        )),
+                        Blink: core::ptr::with_exposed_provenance_mut(crate::rt::usize_from_u64(
+                            flc_va,
+                        )),
                     };
                     // `ACTIVATION_CONTEXT_STACK_FLAG_STATIC` (2): embedded inside TEB,
                     // so `RtlFreeActivationContextStack` must not pass it to `RtlFreeHeap`.
                     teb.ActivationStack.Flags = 2;
                     teb.ActivationStack.NextCookieSequenceNumber = 1;
                     teb.ActivationContextStackPointer =
-                        core::ptr::with_exposed_provenance_mut(act_va as usize);
+                        core::ptr::with_exposed_provenance_mut(crate::rt::usize_from_u64(act_va));
                     let static_buf_va =
                         teb_va + core::mem::offset_of!(TEB, StaticUnicodeBuffer) as u64;
                     teb.StaticUnicodeString.Length = 0;
                     teb.StaticUnicodeString.MaximumLength = 522;
-                    teb.StaticUnicodeString.Buffer =
-                        core::ptr::with_exposed_provenance_mut(static_buf_va as usize);
-                    teb.DeallocationStack =
-                        core::ptr::with_exposed_provenance_mut(stack_reserve_lo as usize);
+                    teb.StaticUnicodeString.Buffer = core::ptr::with_exposed_provenance_mut(
+                        crate::rt::usize_from_u64(static_buf_va),
+                    );
+                    teb.DeallocationStack = core::ptr::with_exposed_provenance_mut(
+                        crate::rt::usize_from_u64(stack_reserve_lo),
+                    );
                     if initial_thread {
                         teb.SameTebFlags = TEB_SAME_INITIAL_THREAD;
                     }
@@ -898,13 +922,11 @@ pub(crate) fn create_thread(
         }
 
         update_user_start(start_slot, teb_va, ctx_va, init_rsp);
-        // SAFETY: `th` is still unstarted; populate `KTHREAD.Teb` and start address
-        // before publishing into `PspCidTable`.
-        unsafe {
-            thread::set_teb(&th, teb_va);
-            th.field_ptr(thread_layout::field::START_ADDRESS)
-                .write(start_address);
-        }
+        // SAFETY: `th` is still unstarted; populate `KTHREAD.Teb` before publishing.
+        unsafe { thread::set_teb(&th, teb_va) };
+        let start_slot_ptr = th.field_ptr(thread_layout::field::START_ADDRESS);
+        // SAFETY: `th` is still unstarted; populate `ETHREAD.StartAddress` before publishing.
+        unsafe { start_slot_ptr.write(start_address) };
         process
             .active_threads_atomic()
             .fetch_add(1, Ordering::AcqRel);
@@ -1009,8 +1031,8 @@ pub(crate) fn mark_process_terminated(proc: &super::process::Process, exit_statu
     let was_pending = proc
         .exit_status_atomic()
         .compare_exchange(
-            STATUS_PENDING as u32,
-            exit_status as u32,
+            STATUS_PENDING.cast_unsigned(),
+            exit_status.cast_unsigned(),
             Ordering::AcqRel,
             Ordering::Acquire,
         )
@@ -1070,7 +1092,7 @@ pub(crate) fn request_terminate_current_process(exit_status: NTSTATUS) {
         let img = core::str::from_utf8(&name_buf[..end]).unwrap_or("?");
         kprintln!(
             "ps-exit: pid={pid} image=\"{img}\" status={:#x}",
-            exit_status as u32
+            exit_status.cast_unsigned()
         );
     }
     mark_process_terminated(proc, exit_status);
@@ -1090,11 +1112,11 @@ pub(crate) fn notify_thread_exit(exit_status: NTSTATUS) {
     if proc_ptr.is_null() || proc_ptr == super::process::system() {
         return;
     }
-    // SAFETY: `me` is the exiting running thread.
-    unsafe {
-        crate::executive::tp::on_thread_exit(me);
-        super::win32::on_thread_exit(me);
-    }
+    // SAFETY: `me` is the exiting running thread (`SafeBody`).
+    unsafe { crate::executive::tp::on_thread_exit(me) };
+    // SAFETY: `me` is the exiting running thread (`SafeBody`).
+    let me_ref = unsafe { &*me };
+    super::win32::on_thread_exit(me_ref);
     crate::alpc::notify_thread_terminated(me.addr());
     super::notify::dispatch_thread(pid, tid, false);
     // SAFETY: `proc_ptr` is kept alive by `me`'s process reference (`SafeBody`).
@@ -1116,8 +1138,8 @@ pub(crate) fn notify_thread_exit(exit_status: NTSTATUS) {
         // remain.
         proc.exit_status_atomic()
             .compare_exchange(
-                STATUS_PENDING as u32,
-                exit_status as u32,
+                STATUS_PENDING.cast_unsigned(),
+                exit_status.cast_unsigned(),
                 Ordering::AcqRel,
                 Ordering::Acquire,
             )

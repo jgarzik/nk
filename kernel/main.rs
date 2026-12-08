@@ -6,77 +6,45 @@
 
 #![no_std]
 #![deny(deprecated)]
+#![deny(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 
 extern crate alloc;
 
 #[macro_use]
-#[deny(clippy::multiple_unsafe_ops_per_block)]
 mod debug;
-#[deny(
-    clippy::multiple_unsafe_ops_per_block,
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss
-)]
 mod alpc;
 mod arch;
-#[deny(clippy::multiple_unsafe_ops_per_block)]
 mod cache;
-#[deny(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 mod executive;
-#[deny(clippy::multiple_unsafe_ops_per_block)]
 mod export;
-#[deny(clippy::multiple_unsafe_ops_per_block)]
 pub(crate) mod foreign;
-#[deny(clippy::multiple_unsafe_ops_per_block)]
 mod fsrtl;
 mod hal;
 mod io;
 mod kcore;
-#[deny(clippy::multiple_unsafe_ops_per_block)]
 mod loader;
-#[deny(clippy::multiple_unsafe_ops_per_block)]
 mod memory;
-#[deny(clippy::multiple_unsafe_ops_per_block)]
 mod object;
-#[deny(clippy::multiple_unsafe_ops_per_block)]
 mod pnp;
-#[deny(
-    clippy::multiple_unsafe_ops_per_block,
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss
-)]
 mod power;
 mod process;
-#[deny(
-    clippy::multiple_unsafe_ops_per_block,
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss
-)]
 mod registry;
-#[deny(clippy::multiple_unsafe_ops_per_block)]
 mod rt;
-#[deny(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 mod rtl;
-#[deny(clippy::multiple_unsafe_ops_per_block)]
 mod security;
 #[cfg(feature = "selftest")]
-#[allow(clippy::disallowed_methods)]
-mod selftest;
-#[deny(
-    clippy::multiple_unsafe_ops_per_block,
+#[allow(
     clippy::cast_possible_truncation,
-    clippy::cast_sign_loss
+    clippy::cast_sign_loss,
+    clippy::disallowed_methods,
+    clippy::multiple_unsafe_ops_per_block
 )]
+mod selftest;
 mod syscall;
 #[cfg(feature = "selftest")]
 mod test;
 #[cfg(feature = "selftest")]
 pub mod testhooks;
-#[deny(
-    clippy::multiple_unsafe_ops_per_block,
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss
-)]
 mod tracing;
 #[cfg(not(feature = "selftest"))]
 pub mod testhooks {
@@ -153,13 +121,7 @@ mod test {
         crate::debug::bugcheck(format_args!("NK boot stage {stage} failed: {why}"))
     }
 }
-#[deny(clippy::multiple_unsafe_ops_per_block)]
 mod hwerror;
-#[deny(
-    clippy::multiple_unsafe_ops_per_block,
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss
-)]
 mod transaction;
 
 use nk_bootinfo::BootInfo;
@@ -219,12 +181,12 @@ pub unsafe extern "C" fn nk_entry(info: *const BootInfo) -> ! {
         test::abort("mm.stack", format_args!("cannot allocate the boot stack"));
     };
     let bounds = kcore::smp::set_stack(0, stack);
-    // SAFETY: `bounds` is a freshly allocated exclusive boot stack; no destructors
-    // live on the loader stack being abandoned.
-    unsafe {
-        arch::set_kernel_stack(bounds);
-        arch::switch_stack(bounds.top, on_kernel_stack, info)
-    }
+    // SAFETY: `bounds` is a freshly allocated exclusive boot stack for CPU 0;
+    // early boot is single-threaded so no concurrent interrupt uses the stack.
+    unsafe { arch::set_kernel_stack(bounds) };
+    // SAFETY: `bounds.top` is the top of the freshly allocated boot stack and
+    // no destructors live on the loader stack being abandoned.
+    unsafe { arch::switch_stack(bounds.top, on_kernel_stack, info) }
 }
 
 /// The rest of boot, on the kernel's own stack.
@@ -397,6 +359,6 @@ fn run_os_boot(info: &BootInfo) -> ! {
     let exit = init_proc.exit_status();
     cache::lazy::shutdown_flush();
     io::shutdown::shutdown_system();
-    kprintln!("NK-OS-BOOT exit={:#010x}", exit as u32);
+    kprintln!("NK-OS-BOOT exit={:#010x}", exit.cast_unsigned());
     hal::power_off_or_halt()
 }

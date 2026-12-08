@@ -417,6 +417,20 @@ fn run_pagefile(r: &mut Report, _: &BootInfo) {
     r.check("fat.pagefile", pagefile_proof);
 }
 
+/// Verify `FsRtlIsPagingFile` and `FsRtlIsSystemPagingFile` both recognize the
+/// first active paging file's `FILE_OBJECT`.
+pub(crate) fn verify_pagefile_fsrtl_recognized() -> bool {
+    let Some(file_ref) = crate::memory::pagefile::ref_pagefile_object(0) else {
+        return false;
+    };
+    let file_ptr = file_ref.as_ptr();
+    // SAFETY: `file_ref` keeps the `FILE_OBJECT` live.
+    let a = unsafe { crate::fsrtl::FsRtlIsPagingFile(file_ptr.cast()) };
+    // SAFETY: `file_ref` keeps the `FILE_OBJECT` live.
+    let b = unsafe { crate::fsrtl::FsRtlIsSystemPagingFile(file_ptr.cast()) };
+    a != 0 && b != 0
+}
+
 /// Real disk-backed paging file proof on `fastfat.sys`:
 /// 1. Activate `\??\C:\PAGEFILE.SYS` (8 MiB min, 16 MiB max) via `ZwCreatePagingFile`.
 /// 2. Allocate 4 MiB (1024 pages) of user private memory, fill with per-page
@@ -456,18 +470,14 @@ fn pagefile_proof() -> Result<(), &'static str> {
     if !memory::pagefile::has_pagefile() {
         return Err("pagefile manager reports no active pagefile");
     }
-    if !memory::pagefile::verify_fsrtl_recognized() {
+    if !verify_pagefile_fsrtl_recognized() {
         return Err("FsRtlIsPagingFile / FsRtlIsSystemPagingFile returned 0 for active pagefile");
     }
 
     let proc_ref = process::create_minimal(b"nkpf.exe", process::system_ref(), false)
         .map_err(|_| "create_minimal for pagefile proof failed")?;
-    let proc = proc_ref.as_ptr();
-    let mut apc_state = core::mem::MaybeUninit::<nk_ntabi::ke::KAPC_STATE>::zeroed();
-    // SAFETY: `proc` is kept alive by `proc_ref`.
-    unsafe { process::KeStackAttachProcess(proc, apc_state.as_mut_ptr()) };
 
-    let res = (|| -> Result<(), &'static str> {
+    let res = process::with_attached_process(&proc_ref, |_| -> Result<(), &'static str> {
         let cur = (-1isize) as usize as *mut c_void;
         let mut base: *mut c_void = core::ptr::null_mut();
         let mut size: usize = TEST_BYTES;
@@ -791,10 +801,8 @@ fn pagefile_proof() -> Result<(), &'static str> {
             memory::pfn::check()?;
         }
         Ok(())
-    })();
+    });
 
-    // SAFETY: balanced with `KeStackAttachProcess`.
-    unsafe { process::KeUnstackDetachProcess(apc_state.as_mut_ptr()) };
     drop(proc_ref);
     memory::pagefile::close_idle_pagefiles();
     if res.is_ok() && memory::pagefile::stats().count != 0 {

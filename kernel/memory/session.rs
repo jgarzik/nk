@@ -375,73 +375,50 @@ pub(crate) fn fault(va: u64, user_mode: bool) -> Option<Result<(), NTSTATUS>> {
     }
 }
 
-/// [`MmMapViewInSessionSpaceEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-mmmapviewinsessionspaceex):
-/// map a section object into the calling process's session address space.
-///
-/// # Safety
-/// `section` must be a live `SECTION_TYPE` object; `mapped_base` and `view_size`
-/// are valid writable kernel pointers; `section_offset` is null or readable.
-pub(crate) unsafe extern "C" fn MmMapViewInSessionSpaceEx(
-    section: *mut super::section::Section,
-    mapped_base: *mut *mut c_void,
-    view_size: *mut usize,
-    section_offset: *mut i64,
-    _flags: u64,
-) -> NTSTATUS {
+/// Map `section` into the calling process's session address space.
+fn map_view_in_session_space(
+    section: &super::section::Section,
+    req_size: usize,
+    offset: u64,
+) -> Result<(u64, usize), NTSTATUS> {
+    let req_size = req_size as u64;
     if !arch::session_space_supported() {
-        return STATUS_NOT_SUPPORTED;
-    }
-    if section.is_null() || mapped_base.is_null() || view_size.is_null() {
-        return STATUS_INVALID_PARAMETER;
+        return Err(STATUS_NOT_SUPPORTED);
     }
     let Some(sess) = crate::process::session::current_session_ref() else {
-        return STATUS_NOT_MAPPED_VIEW;
+        return Err(STATUS_NOT_MAPPED_VIEW);
     };
-    // SAFETY: `section` is a live `SECTION_TYPE` object per contract.
-    // SAFETY: `section` is a live `SECTION_TYPE` body per caller contract.
-    let Some((max_size, initial_commit)) = view::section_info(unsafe { &*section }) else {
-        return STATUS_INVALID_PARAMETER;
-    };
-    let offset = if section_offset.is_null() {
-        0u64
-    } else {
-        // SAFETY: per the contract.
-        let raw = unsafe { section_offset.read() };
-        if raw < 0 || (raw as u64) % PAGE_SIZE as u64 != 0 {
-            return STATUS_INVALID_PARAMETER;
-        }
-        raw as u64
+    let Some((max_size, initial_commit)) = view::section_info(section) else {
+        return Err(STATUS_INVALID_PARAMETER);
     };
     if offset >= max_size {
-        return STATUS_INVALID_VIEW_SIZE;
+        return Err(STATUS_INVALID_VIEW_SIZE);
     }
-    // SAFETY: per the contract.
-    let req_size = unsafe { view_size.read() } as u64;
     let remaining = max_size - offset;
     let map_bytes = if req_size == 0 {
         remaining
     } else {
         let Some(aligned) = req_size.checked_next_multiple_of(PAGE_SIZE as u64) else {
-            return STATUS_INVALID_VIEW_SIZE;
+            return Err(STATUS_INVALID_VIEW_SIZE);
         };
         if aligned > remaining {
-            return STATUS_INVALID_VIEW_SIZE;
+            return Err(STATUS_INVALID_VIEW_SIZE);
         }
         aligned
     };
-    let pages = (map_bytes / PAGE_SIZE as u64) as usize;
+    let pages = crate::rt::usize_from_u64(map_bytes / PAGE_SIZE as u64);
     if pages == 0 {
-        return STATUS_INVALID_VIEW_SIZE;
+        return Err(STATUS_INVALID_VIEW_SIZE);
     }
     let first_page = offset / PAGE_SIZE as u64;
 
-    // SAFETY: `section` is a live kernel object; take a reference for the view.
-    let held_section = unsafe { ObRef::new_typed(section) };
+    // SAFETY: `section` is a live `SafeBody` `SECTION_TYPE` object; take a reference for the view.
+    let held_section = unsafe { ObRef::new_typed(core::ptr::from_ref(section).cast_mut()) };
     let pdpt = sess.pdpt;
     let base = {
         let mut views = sess.views.lock();
         let Some(base) = views.va.take(pages, PAGE_SIZE as u64) else {
-            return STATUS_INSUFFICIENT_RESOURCES;
+            return Err(STATUS_INSUFFICIENT_RESOURCES);
         };
         base
     };
@@ -473,7 +450,7 @@ pub(crate) unsafe extern "C" fn MmMapViewInSessionSpaceEx(
                 Ok(pa) => pa,
                 Err(st) => {
                     rollback_mapped(i);
-                    return st;
+                    return Err(st);
                 }
             };
             if map_session_page(pdpt, base + (i * PAGE_SIZE) as u64, pa, Prot::RW).is_err() {
@@ -482,7 +459,7 @@ pub(crate) unsafe extern "C" fn MmMapViewInSessionSpaceEx(
                     view::section_unshare_frame(held_section.as_ptr(), first_page + i as u64, pa);
                 }
                 rollback_mapped(i);
-                return STATUS_INSUFFICIENT_RESOURCES;
+                return Err(STATUS_INSUFFICIENT_RESOURCES);
             }
         }
         arch::mapping_sync();
@@ -497,7 +474,7 @@ pub(crate) unsafe extern "C" fn MmMapViewInSessionSpaceEx(
             } else {
                 sess.views.lock().va.give_back(base, pages);
             }
-            return STATUS_INSUFFICIENT_RESOURCES;
+            return Err(STATUS_INSUFFICIENT_RESOURCES);
         }
         views.mappings.push(SessionView {
             base,
@@ -506,11 +483,55 @@ pub(crate) unsafe extern "C" fn MmMapViewInSessionSpaceEx(
             first_page,
         });
     }
-    // SAFETY: `mapped_base` is a valid writable kernel pointer per caller contract.
-    unsafe { mapped_base.write(base as *mut c_void) };
-    // SAFETY: `view_size` is a valid writable kernel pointer per caller contract.
-    unsafe { view_size.write(pages * PAGE_SIZE) };
-    STATUS_SUCCESS
+    Ok((base, pages * PAGE_SIZE))
+}
+
+/// [`MmMapViewInSessionSpaceEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-mmmapviewinsessionspaceex):
+/// map a section object into the calling process's session address space.
+///
+/// # Safety
+/// `section` must be a live `SECTION_TYPE` object; `mapped_base` and `view_size`
+/// are valid writable kernel pointers; `section_offset` is null or readable.
+pub(crate) unsafe extern "C" fn MmMapViewInSessionSpaceEx(
+    section: *mut super::section::Section,
+    mapped_base: *mut *mut c_void,
+    view_size: *mut usize,
+    section_offset: *mut i64,
+    _flags: u64,
+) -> NTSTATUS {
+    if !arch::session_space_supported() {
+        return STATUS_NOT_SUPPORTED;
+    }
+    if section.is_null() || mapped_base.is_null() || view_size.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let offset = if section_offset.is_null() {
+        0u64
+    } else {
+        // SAFETY: per the contract.
+        let raw = unsafe { section_offset.read() };
+        let Ok(off) = u64::try_from(raw) else {
+            return STATUS_INVALID_PARAMETER;
+        };
+        if off % PAGE_SIZE as u64 != 0 {
+            return STATUS_INVALID_PARAMETER;
+        }
+        off
+    };
+    // SAFETY: `section` is a live `SECTION_TYPE` body per caller contract.
+    let sec = unsafe { &*section };
+    // SAFETY: `view_size` is a non-null readable kernel pointer per caller contract.
+    let req_size = unsafe { view_size.read_unaligned() };
+    match map_view_in_session_space(sec, req_size, offset) {
+        Ok((base, size)) => {
+            // SAFETY: `mapped_base` is a non-null writable kernel pointer per caller contract.
+            unsafe { mapped_base.write_unaligned(crate::rt::usize_from_u64(base) as *mut c_void) };
+            // SAFETY: `view_size` is a non-null writable kernel pointer per caller contract.
+            unsafe { view_size.write_unaligned(size) };
+            STATUS_SUCCESS
+        }
+        Err(st) => st,
+    }
 }
 
 /// [`MmMapViewInSessionSpace`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-mmmapviewinsessionspace).
@@ -522,8 +543,26 @@ pub(crate) unsafe extern "C" fn MmMapViewInSessionSpace(
     mapped_base: *mut *mut c_void,
     view_size: *mut usize,
 ) -> NTSTATUS {
-    // SAFETY: per the contract.
-    unsafe { MmMapViewInSessionSpaceEx(section, mapped_base, view_size, core::ptr::null_mut(), 0) }
+    if !arch::session_space_supported() {
+        return STATUS_NOT_SUPPORTED;
+    }
+    if section.is_null() || mapped_base.is_null() || view_size.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    // SAFETY: `section` is a live `SECTION_TYPE` body per caller contract.
+    let sec = unsafe { &*section };
+    // SAFETY: `view_size` is a non-null readable kernel pointer per caller contract.
+    let req_size = unsafe { view_size.read_unaligned() };
+    match map_view_in_session_space(sec, req_size, 0) {
+        Ok((base, size)) => {
+            // SAFETY: `mapped_base` is a non-null writable kernel pointer per caller contract.
+            unsafe { mapped_base.write_unaligned(crate::rt::usize_from_u64(base) as *mut c_void) };
+            // SAFETY: `view_size` is a non-null writable kernel pointer per caller contract.
+            unsafe { view_size.write_unaligned(size) };
+            STATUS_SUCCESS
+        }
+        Err(st) => st,
+    }
 }
 
 /// [`MmUnmapViewInSessionSpace`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-mmunmapviewinsessionspace):
@@ -584,8 +623,8 @@ pub(crate) extern "C" fn MmCommitSessionMappedView(
         else {
             return STATUS_NOT_MAPPED_VIEW;
         };
-        let first_idx = ((start - entry.base) / PAGE_SIZE as u64) as usize;
-        let last_idx = ((end - entry.base) / PAGE_SIZE as u64) as usize;
+        let first_idx = crate::rt::usize_from_u64((start - entry.base) / PAGE_SIZE as u64);
+        let last_idx = crate::rt::usize_from_u64((end - entry.base) / PAGE_SIZE as u64);
         let sec = entry.section.clone_ref();
         (entry.base, entry.first_page, sec, first_idx, last_idx)
     };
@@ -730,47 +769,34 @@ pub(crate) fn system_views_storage() -> (usize, usize) {
 }
 
 /// [`MmMapViewInSystemSpace`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-mmmapviewinsystemspace):
-/// map a section object into global kernel system space. Honors `SEC_RESERVE`
-/// sections by mapping only already-committed pages upfront and resolving later
-/// committed pages on demand (`M-16`).
-///
-/// # Safety
-/// `section` is a live `SECTION_TYPE` object; `mapped_base` and `view_size`
-/// are valid writable kernel pointers.
-pub(crate) unsafe extern "C" fn MmMapViewInSystemSpace(
-    section: *mut super::section::Section,
-    mapped_base: *mut *mut c_void,
-    view_size: *mut usize,
-) -> NTSTATUS {
-    if section.is_null() || mapped_base.is_null() || view_size.is_null() {
-        return STATUS_INVALID_PARAMETER;
-    }
-    // SAFETY: per the contract.
-    // SAFETY: `section` is a live `SECTION_TYPE` body per caller contract.
-    let Some((max_size, initial_commit)) = view::section_info(unsafe { &*section }) else {
-        return STATUS_INVALID_PARAMETER;
+/// Map `section` into global kernel system space.
+fn map_view_in_system_space(
+    section: &super::section::Section,
+    req_size: usize,
+) -> Result<(u64, usize), NTSTATUS> {
+    let req_size = req_size as u64;
+    let Some((max_size, initial_commit)) = view::section_info(section) else {
+        return Err(STATUS_INVALID_PARAMETER);
     };
-    // SAFETY: per the contract.
-    let req_size = unsafe { view_size.read() } as u64;
     let map_bytes = if req_size == 0 {
         max_size
     } else {
         let Some(aligned) = req_size.checked_next_multiple_of(PAGE_SIZE as u64) else {
-            return STATUS_INVALID_VIEW_SIZE;
+            return Err(STATUS_INVALID_VIEW_SIZE);
         };
         if aligned > max_size {
-            return STATUS_INVALID_VIEW_SIZE;
+            return Err(STATUS_INVALID_VIEW_SIZE);
         }
         aligned
     };
-    let pages = (map_bytes / PAGE_SIZE as u64) as usize;
+    let pages = crate::rt::usize_from_u64(map_bytes / PAGE_SIZE as u64);
     if pages == 0 {
-        return STATUS_INVALID_VIEW_SIZE;
+        return Err(STATUS_INVALID_VIEW_SIZE);
     }
-    // SAFETY: `section` is a live kernel object.
-    let held_section = unsafe { ObRef::new_typed(section) };
+    // SAFETY: `section` is a live `SafeBody` kernel object.
+    let held_section = unsafe { ObRef::new_typed(core::ptr::from_ref(section).cast_mut()) };
     let Some(base) = map::alloc_va(pages) else {
-        return STATUS_INSUFFICIENT_RESOURCES;
+        return Err(STATUS_INSUFFICIENT_RESOURCES);
     };
     for i in 0..pages {
         let pa_opt = if initial_commit {
@@ -782,7 +808,7 @@ pub(crate) unsafe extern "C" fn MmMapViewInSystemSpace(
                     unsafe {
                         unmap_and_unshare_system_range(base, i, pages, held_section.as_ptr());
                     }
-                    return st;
+                    return Err(st);
                 }
             }
         } else {
@@ -797,7 +823,7 @@ pub(crate) unsafe extern "C" fn MmMapViewInSystemSpace(
             unsafe { view::section_unshare_frame(held_section.as_ptr(), i as u64, pa) };
             // SAFETY: unpublished VA range with `i` pages mapped so far.
             unsafe { unmap_and_unshare_system_range(base, i, pages, held_section.as_ptr()) };
-            return STATUS_INSUFFICIENT_RESOURCES;
+            return Err(STATUS_INSUFFICIENT_RESOURCES);
         }
     }
     {
@@ -808,7 +834,7 @@ pub(crate) unsafe extern "C" fn MmMapViewInSystemSpace(
             unsafe {
                 unmap_and_unshare_system_range(base, pages, pages, held_section.as_ptr());
             }
-            return STATUS_INSUFFICIENT_RESOURCES;
+            return Err(STATUS_INSUFFICIENT_RESOURCES);
         }
         views.push(SystemView {
             base,
@@ -817,11 +843,37 @@ pub(crate) unsafe extern "C" fn MmMapViewInSystemSpace(
         });
         SYSTEM_VIEW_COUNT.store(views.len(), Ordering::Release);
     }
-    // SAFETY: `mapped_base` is a valid writable kernel pointer per caller contract.
-    unsafe { mapped_base.write(base as *mut c_void) };
-    // SAFETY: `view_size` is a valid writable kernel pointer per caller contract.
-    unsafe { view_size.write(pages * PAGE_SIZE) };
-    STATUS_SUCCESS
+    Ok((base, pages * PAGE_SIZE))
+}
+
+/// [`MmMapViewInSystemSpace`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-mmmapviewinsystemspace):
+/// map a section object into global kernel system space.
+///
+/// # Safety
+/// `section` is a live `SECTION_TYPE` object; `mapped_base` and `view_size`
+/// are valid writable kernel pointers.
+pub(crate) unsafe extern "C" fn MmMapViewInSystemSpace(
+    section: *mut super::section::Section,
+    mapped_base: *mut *mut c_void,
+    view_size: *mut usize,
+) -> NTSTATUS {
+    if section.is_null() || mapped_base.is_null() || view_size.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    // SAFETY: `section` is a live `SECTION_TYPE` body per caller contract.
+    let sec = unsafe { &*section };
+    // SAFETY: `view_size` is a non-null readable kernel pointer per caller contract.
+    let req_size = unsafe { view_size.read_unaligned() };
+    match map_view_in_system_space(sec, req_size) {
+        Ok((base, size)) => {
+            // SAFETY: `mapped_base` is a non-null writable kernel pointer per caller contract.
+            unsafe { mapped_base.write_unaligned(crate::rt::usize_from_u64(base) as *mut c_void) };
+            // SAFETY: `view_size` is a non-null writable kernel pointer per caller contract.
+            unsafe { view_size.write_unaligned(size) };
+            STATUS_SUCCESS
+        }
+        Err(st) => st,
+    }
 }
 
 /// `MmMapViewInSystemSpaceEx`: extended `MmMapViewInSystemSpace` accepting an
@@ -836,6 +888,9 @@ pub(crate) unsafe extern "C" fn MmMapViewInSystemSpaceEx(
     section_offset: *mut i64,
     _flags: u64,
 ) -> NTSTATUS {
+    if section.is_null() || mapped_base.is_null() || view_size.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
     if !section_offset.is_null() {
         // SAFETY: per the contract.
         let off = unsafe { section_offset.read() };
@@ -846,12 +901,25 @@ pub(crate) unsafe extern "C" fn MmMapViewInSystemSpaceEx(
             return STATUS_NOT_SUPPORTED;
         }
     }
-    // SAFETY: per the contract.
-    let st = unsafe { MmMapViewInSystemSpace(section, mapped_base, view_size) };
-    if st < 0 && crate::debug::trace_miss() {
-        kprintln!("mm-miss: MmMapViewInSystemSpaceEx -> {st:#x}");
+    // SAFETY: `section` is a live `SECTION_TYPE` body per caller contract.
+    let sec = unsafe { &*section };
+    // SAFETY: `view_size` is a non-null readable kernel pointer per caller contract.
+    let req_size = unsafe { view_size.read_unaligned() };
+    match map_view_in_system_space(sec, req_size) {
+        Ok((base, size)) => {
+            // SAFETY: `mapped_base` is a non-null writable kernel pointer per caller contract.
+            unsafe { mapped_base.write_unaligned(crate::rt::usize_from_u64(base) as *mut c_void) };
+            // SAFETY: `view_size` is a non-null writable kernel pointer per caller contract.
+            unsafe { view_size.write_unaligned(size) };
+            STATUS_SUCCESS
+        }
+        Err(st) => {
+            if crate::debug::trace_miss() {
+                kprintln!("mm-miss: MmMapViewInSystemSpaceEx -> {st:#x}");
+            }
+            st
+        }
     }
-    st
 }
 
 /// Unmap `mapped_pages` pages starting at `base` in bounded 64-page chunks,

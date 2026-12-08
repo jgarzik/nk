@@ -80,14 +80,16 @@ fn release_ex(word: &AtomicUsize, count: u32) {
             }
             Release::CountDown(block) => {
                 let block = block as *mut Block;
-                // SAFETY: the word names the block of a thread that
-                // sleeps until its count is nothing, which only this
-                // release, if it brings the count to zero, can make it.
-                unsafe {
-                    if (*block).count.fetch_sub(count as usize, Ordering::AcqRel) == count as usize
-                    {
-                        wait::set_event_raw(&raw mut (*block).event, 0);
-                    }
+                // SAFETY: the word names the stack `Block` of a sleeping waiter
+                // that stays alive until its count reaches zero.
+                let prev = unsafe { (*block).count.fetch_sub(count as usize, Ordering::AcqRel) };
+                if prev == count as usize {
+                    let event = block
+                        .wrapping_byte_add(core::mem::offset_of!(Block, event))
+                        .cast::<KEVENT>();
+                    // SAFETY: this release brought `count` to zero so the waiter is still
+                    // sleeping on `event`.
+                    unsafe { wait::set_event_raw(event, 0) };
                 }
                 return;
             }
@@ -102,15 +104,17 @@ fn release_ex(word: &AtomicUsize, count: u32) {
 /// A block for the calling thread to sleep on, in `storage`.
 fn block(storage: &mut MaybeUninit<Block>) -> *mut Block {
     let block = storage.as_mut_ptr();
-    // SAFETY: the storage is the caller's frame, written whole before
-    // anything can find it.
+    let count_slot = block
+        .wrapping_byte_add(core::mem::offset_of!(Block, count))
+        .cast::<AtomicUsize>();
+    // SAFETY: `storage` is this frame's uninitialized `Block`, not yet published.
+    unsafe { count_slot.write(AtomicUsize::new(0)) };
+    let event_slot = block
+        .wrapping_byte_add(core::mem::offset_of!(Block, event))
+        .cast::<KEVENT>();
+    // SAFETY: `storage` is this frame's uninitialized `Block`, not yet published.
     unsafe {
-        (&raw mut (*block).count).write(AtomicUsize::new(0));
-        wait::init_event_raw(
-            &raw mut (*block).event,
-            crate::kcore::EventKind::Synchronization,
-            false,
-        );
+        wait::init_event_raw(event_slot, crate::kcore::EventKind::Synchronization, false);
     }
     block
 }
@@ -120,8 +124,12 @@ fn block(storage: &mut MaybeUninit<Block>) -> *mut Block {
 /// # Safety
 /// `block` is the calling thread's, from [`block`].
 unsafe fn sleep(block: *mut Block) {
-    // SAFETY: per the contract; the frame stays until the wait returns.
-    unsafe { wait::wait(Some((&raw mut (*block).event).cast()), None) };
+    let event = block
+        .wrapping_byte_add(core::mem::offset_of!(Block, event))
+        .cast();
+    // SAFETY: `block` is the calling thread's initialized stack `Block`; its frame
+    // remains live until `wait::wait` returns.
+    unsafe { wait::wait(Some(event), None) };
 }
 
 /// [`ExInitializeRundownProtection`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exinitializerundownprotection).
@@ -447,13 +455,13 @@ pub(crate) unsafe extern "C" fn ExWaitForRundownProtectionRelease(reference: *mu
 /// `block` points to an initialised cache-aware block with that many
 /// words.
 unsafe fn word_at<'a>(block: *mut EX_RUNDOWN_REF_CACHE_AWARE, index: u32) -> &'a AtomicUsize {
-    // SAFETY: per the contract; `EX_RUNDOWN_REF` is `AtomicUsize`.
-    unsafe {
-        let stride = (&raw const (*block).RunRefSize).read() as usize;
-        &*(&raw const (*block).RunRefs)
-            .read()
-            .byte_add(stride * index as usize)
-    }
+    // SAFETY: caller guarantees `block` is an initialized `EX_RUNDOWN_REF_CACHE_AWARE`.
+    let stride = unsafe { (*block).RunRefSize } as usize;
+    // SAFETY: caller guarantees `block` is an initialized `EX_RUNDOWN_REF_CACHE_AWARE`.
+    let base = unsafe { (*block).RunRefs };
+    let slot = base.wrapping_byte_add(stride * index as usize);
+    // SAFETY: caller guarantees `index < block.Number` and `RunRefs` holds valid `AtomicUsize` slots.
+    unsafe { &*slot }
 }
 
 /// The word the calling thread uses now: its processor's.
@@ -461,11 +469,11 @@ unsafe fn word_at<'a>(block: *mut EX_RUNDOWN_REF_CACHE_AWARE, index: u32) -> &'a
 /// # Safety
 /// As [`word_at`].
 unsafe fn word_here<'a>(block: *mut EX_RUNDOWN_REF_CACHE_AWARE) -> &'a AtomicUsize {
-    // SAFETY: per the contract.
-    unsafe {
-        let number = (&raw const (*block).Number).read();
-        word_at(block, rundown::word_of(pcr::current_processor(), number))
-    }
+    // SAFETY: caller guarantees `block` is an initialized `EX_RUNDOWN_REF_CACHE_AWARE`.
+    let number = unsafe { (*block).Number };
+    let index = rundown::word_of(pcr::current_processor(), number);
+    // SAFETY: `index < number` by `rundown::word_of` and `block` holds `number` words.
+    unsafe { word_at(block, index) }
 }
 
 /// Fill in a cache-aware block's header and clear its words.
@@ -477,7 +485,7 @@ unsafe fn set_up(
     words: rundown::Words,
     pool_to_free: *mut c_void,
 ) {
-    // SAFETY: per the contract.
+    // SAFETY: caller guarantees `block` is writable `EX_RUNDOWN_REF_CACHE_AWARE` storage.
     unsafe {
         block.write(EX_RUNDOWN_REF_CACHE_AWARE {
             RunRefs: core::ptr::with_exposed_provenance_mut(words.first),
@@ -485,17 +493,24 @@ unsafe fn set_up(
             RunRefSize: words.stride,
             Number: words.number,
         });
-        for index in 0..words.number {
-            word_at(block, index).store(0, Ordering::Release);
-        }
     }
+    for index in 0..words.number {
+        // SAFETY: `block` was just initialized with `words.number` writable per-CPU words.
+        let slot = unsafe { word_at(block, index) };
+        slot.store(0, Ordering::Release);
+    }
+}
+
+/// Byte size required for a cache-aware rundown protection block on this machine.
+pub(crate) fn cache_aware_size() -> usize {
+    #[expect(clippy::cast_possible_truncation, reason = "CPU count is at most 64")]
+    let cpus = smp::online_count() as u32;
+    rundown::cache_aware_size(cpus, CACHE_LINE)
 }
 
 /// [`ExSizeOfRundownProtectionCacheAware`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exsizeofrundownprotectioncacheaware).
 pub(crate) extern "C" fn ExSizeOfRundownProtectionCacheAware() -> usize {
-    #[expect(clippy::cast_possible_truncation, reason = "CPU count is at most 64")]
-    let cpus = smp::online_count() as u32;
-    rundown::cache_aware_size(cpus, CACHE_LINE)
+    cache_aware_size()
 }
 
 /// [`ExInitializeRundownProtectionCacheAware`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exinitializerundownprotectioncacheaware):
@@ -532,7 +547,7 @@ pub(crate) extern "C" fn ExAllocateCacheAwareRundownProtection(
     }
     // The words alone, as a buffer of the caller's would hold them
     // after its header.
-    let size = ExSizeOfRundownProtectionCacheAware() - rundown::CACHE_AWARE_HEADER;
+    let size = cache_aware_size() - rundown::CACHE_AWARE_HEADER;
     let memory = pool::alloc_with_tag(pool_type, size, tag);
     if memory.is_null() {
         // SAFETY: the header was just allocated.
@@ -557,12 +572,12 @@ pub(crate) extern "C" fn ExAllocateCacheAwareRundownProtection(
 pub(crate) unsafe extern "C" fn ExFreeCacheAwareRundownProtection(
     block: *mut EX_RUNDOWN_REF_CACHE_AWARE,
 ) {
-    // SAFETY: per the contract.
-    unsafe {
-        let backing = (&raw const (*block).PoolToFree).read();
-        pool::free_checked(backing);
-        pool::free_checked(block.cast());
-    }
+    // SAFETY: caller guarantees `block` came from `ExAllocateCacheAwareRundownProtection`.
+    let backing = unsafe { (*block).PoolToFree };
+    // SAFETY: `backing` is the per-CPU backing pool block allocated alongside `block`.
+    unsafe { pool::free_checked(backing) };
+    // SAFETY: `block` is the header pool block returned by `ExAllocateCacheAwareRundownProtection`.
+    unsafe { pool::free_checked(block.cast()) };
 }
 
 /// [`ExReInitializeRundownProtectionCacheAware`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exreinitializerundownprotectioncacheaware):
@@ -573,11 +588,12 @@ pub(crate) unsafe extern "C" fn ExFreeCacheAwareRundownProtection(
 pub(crate) unsafe extern "C" fn ExReInitializeRundownProtectionCacheAware(
     block: *mut EX_RUNDOWN_REF_CACHE_AWARE,
 ) {
-    // SAFETY: per the contract.
-    unsafe {
-        for index in 0..(&raw const (*block).Number).read() {
-            word_at(block, index).store(0, Ordering::Release);
-        }
+    // SAFETY: caller guarantees `block` is an initialized cache-aware block.
+    let count = unsafe { (*block).Number };
+    for index in 0..count {
+        // SAFETY: `index < count`, so `word_at` points to a valid per-CPU word in `block`.
+        let slot = unsafe { word_at(block, index) };
+        slot.store(0, Ordering::Release);
     }
 }
 
@@ -643,72 +659,70 @@ pub(crate) unsafe extern "C" fn ExWaitForRundownProtectionReleaseCacheAware(
     // waiters observing `ACTIVE` on `slot[0]` return immediately without
     // splitting per-CPU slots across two separate waiter blocks.
     let mut holders = 0isize;
-    // SAFETY: per the contract; `mine` stays pinned on this frame until every
-    // holder has released and every word is overwritten with `rundown::ACTIVE`.
-    unsafe {
-        let count = (&raw const (*block).Number).read();
-        if count == 0 {
-            return;
-        }
-        let wait_val = rundown::waited_for(mine.addr());
-        {
-            let slot0 = word_at(block, 0);
-            let mut old = slot0.load(Ordering::Acquire);
-            loop {
-                if old & rundown::ACTIVE != 0 {
-                    return;
-                }
-                match slot0.compare_exchange_weak(
-                    old,
-                    wait_val,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                ) {
-                    Ok(_) => {
-                        holders = holders.wrapping_add(rundown::holders(old));
-                        break;
-                    }
-                    Err(now) => old = now,
-                }
+    // SAFETY: caller guarantees `block` is an initialized cache-aware block.
+    let count = unsafe { (*block).Number };
+    if count == 0 {
+        return;
+    }
+    let wait_val = rundown::waited_for(mine.addr());
+    {
+        // SAFETY: `count > 0` and `block` holds `count` initialized per-CPU words.
+        let slot0 = unsafe { word_at(block, 0) };
+        let mut old = slot0.load(Ordering::Acquire);
+        loop {
+            if old & rundown::ACTIVE != 0 {
+                return;
             }
-        }
-        for index in 1..count {
-            let slot = word_at(block, index);
-            let mut old = slot.load(Ordering::Acquire);
-            loop {
-                if old & rundown::ACTIVE != 0 {
+            match slot0.compare_exchange_weak(old, wait_val, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => {
+                    holders = holders.wrapping_add(rundown::holders(old));
                     break;
                 }
-                match slot.compare_exchange_weak(old, wait_val, Ordering::AcqRel, Ordering::Acquire)
-                {
-                    Ok(_) => {
-                        holders = holders.wrapping_add(rundown::holders(old));
-                        break;
-                    }
-                    Err(now) => old = now,
+                Err(now) => old = now,
+            }
+        }
+    }
+    for index in 1..count {
+        // SAFETY: `index < count` and `block` holds `count` initialized per-CPU words.
+        let slot = unsafe { word_at(block, index) };
+        let mut old = slot.load(Ordering::Acquire);
+        loop {
+            if old & rundown::ACTIVE != 0 {
+                break;
+            }
+            match slot.compare_exchange_weak(old, wait_val, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => {
+                    holders = holders.wrapping_add(rundown::holders(old));
+                    break;
                 }
+                Err(now) => old = now,
             }
         }
-        if holders != 0 {
-            let before = (*mine)
+    }
+    if holders != 0 {
+        // SAFETY: `mine` is this frame's initialized stack `Block`.
+        let before = unsafe {
+            (*mine)
                 .count
-                .fetch_add(holders.cast_unsigned(), Ordering::AcqRel);
-            if before.wrapping_add(holders.cast_unsigned()) != 0 {
-                sleep(mine);
-            }
+                .fetch_add(holders.cast_unsigned(), Ordering::AcqRel)
+        };
+        if before.wrapping_add(holders.cast_unsigned()) != 0 {
+            // SAFETY: `mine` stays pinned on this stack frame until every holder releases.
+            unsafe { sleep(mine) };
         }
-        // Clear the stack block pointer from every per-CPU word before `storage`
-        // is destroyed so no subsequent call can dereference our stack frame.
-        for index in 0..count {
-            word_at(block, index)
-                .compare_exchange(
-                    wait_val,
-                    rundown::ACTIVE,
-                    Ordering::Release,
-                    Ordering::Relaxed,
-                )
-                .ok();
-        }
+    }
+    // Clear the stack block pointer from every per-CPU word before `storage`
+    // is destroyed so no subsequent call can dereference our stack frame.
+    for index in 0..count {
+        // SAFETY: `index < count` and `block` stays valid until this function returns.
+        let slot = unsafe { word_at(block, index) };
+        slot.compare_exchange(
+            wait_val,
+            rundown::ACTIVE,
+            Ordering::Release,
+            Ordering::Relaxed,
+        )
+        .ok();
     }
 }
 
@@ -725,16 +739,13 @@ static RUN_DOWN: AtomicUsize = AtomicUsize::new(0);
 #[cfg(feature = "selftest")]
 #[allow(deprecated)]
 fn waiter(cache_aware: usize) {
-    // SAFETY: the static reference, or the block the test allocated and
-    // keeps until this thread has ended.
-    unsafe {
-        if cache_aware == 0 {
-            ExWaitForRundownProtectionRelease(core::ptr::from_ref(&SHARED).cast_mut());
-        } else {
-            let block =
-                core::ptr::with_exposed_provenance_mut(SHARED_BLOCK.load(Ordering::Acquire));
-            ExWaitForRundownProtectionReleaseCacheAware(block);
-        }
+    if cache_aware == 0 {
+        // SAFETY: `SHARED` is a live static `EX_RUNDOWN_REF` for the test duration.
+        unsafe { ExWaitForRundownProtectionRelease(core::ptr::from_ref(&SHARED).cast_mut()) };
+    } else {
+        let block = core::ptr::with_exposed_provenance_mut(SHARED_BLOCK.load(Ordering::Acquire));
+        // SAFETY: `SHARED_BLOCK` stays allocated by `self_test` until this thread exits.
+        unsafe { ExWaitForRundownProtectionReleaseCacheAware(block) };
     }
     RUN_DOWN.fetch_add(1, Ordering::AcqRel);
 }
@@ -767,107 +778,137 @@ pub(crate) fn self_test() -> Result<u32, &'static str> {
     let before = crate::kcore::thread::count();
     let reference = core::ptr::from_ref(&SHARED).cast_mut();
     RUN_DOWN.store(0, Ordering::Release);
-    // SAFETY: the static reference; the blocks are allocated here and
-    // freed after the threads that use them have ended.
-    unsafe {
-        SHARED.store(7, Ordering::Release);
-        ExInitializeRundownProtection(reference);
-        if ExAcquireRundownProtection(reference) != 1
-            || ExAcquireRundownProtection(reference) != 1
-            || SHARED.load(Ordering::Acquire) != 4
-        {
-            return Err("two holders are not counted two to the word");
-        }
-        ExReleaseRundownProtection(reference);
-        run_down(false, || SHARED.load(Ordering::Acquire) & 1 != 0)?;
-        if RUN_DOWN.load(Ordering::Acquire) != 0 || ExAcquireRundownProtection(reference) != 0 {
-            return Err("run-down did not wait for a holder, or let a new one in");
-        }
-        ExReleaseRundownProtection(reference);
-        if !stress::until(stress::PROMPT_MS, || RUN_DOWN.load(Ordering::Acquire) == 1) {
-            return Err("the last release did not wake the thread running the object down");
-        }
-        stress::ended(before);
-        // Regression: after waiting out holders, the rundown word must
-        // be reset to plain `rundown::ACTIVE` (`1`), never leaving a dangling
-        // stack waiter pointer behind.
-        if SHARED.load(Ordering::Acquire) != 1 {
-            return Err(
-                "ExWaitForRundownProtectionRelease left non-ACTIVE pointer in rundown word",
-            );
-        }
-        // With nobody inside there is nothing to wait for.
-        ExInitializeRundownProtection(reference);
-        ExWaitForRundownProtectionRelease(reference);
-        if SHARED.load(Ordering::Acquire) != 1 || ExAcquireRundownProtection(reference) != 0 {
-            return Err("an object with no holders was not run down at once");
-        }
-
-        // The cache-aware kind, from the pool.
-        let block = ExAllocateCacheAwareRundownProtection(0, u32::from_le_bytes(*b"Test"));
-        if block.is_null() {
-            return Err("no memory for a cache-aware block");
-        }
-        let words = (*block).Number;
-        if words as usize != smp::online_count() || (*block).RunRefs.addr() % 8 != 0 {
-            ExFreeCacheAwareRundownProtection(block);
-            return Err("a cache-aware block does not have a word a processor");
-        }
-        SHARED_BLOCK.store(block.expose_provenance(), Ordering::Release);
-        let acquired = ExAcquireRundownProtectionCacheAware(block);
-        let closed =
-            || (0..words).all(|index| word_at(block, index).load(Ordering::Acquire) & 1 != 0);
-        let result = run_down(true, closed).and_then(|()| {
-            if acquired != 1
-                || RUN_DOWN.load(Ordering::Acquire) != 1
-                || ExAcquireRundownProtectionCacheAware(block) != 0
-            {
-                return Err("cache-aware run-down did not wait for a holder, or let one in");
-            }
-            ExReleaseRundownProtectionCacheAware(block);
-            if !stress::until(stress::PROMPT_MS, || RUN_DOWN.load(Ordering::Acquire) == 2) {
-                return Err("the last cache-aware release did not wake the thread running down");
-            }
-            Ok(())
-        });
-        stress::ended(before);
-        if result.is_ok() {
-            ExReInitializeRundownProtectionCacheAware(block);
-        }
-        let again = ExAcquireRundownProtectionCacheAware(block);
-        if again == 1 {
-            ExReleaseRundownProtectionCacheAware(block);
-        }
-        ExFreeCacheAwareRundownProtection(block);
-        result?;
-        if again != 1 {
-            return Err("a cache-aware block let nobody in after it was initialised again");
-        }
-
-        // And in memory of the caller's.
-        let size = ExSizeOfRundownProtectionCacheAware();
-        let buffer = pool::alloc(size, u32::from_le_bytes(*b"Test"));
-        if buffer.is_null() {
-            return Err("no memory for a caller's cache-aware block");
-        }
-        let own = buffer.cast::<EX_RUNDOWN_REF_CACHE_AWARE>();
-        ExInitializeRundownProtectionCacheAware(own, size);
-        let last = (*own)
-            .RunRefs
-            .byte_add(((*own).Number as usize - 1) * (*own).RunRefSize as usize);
-        let fits = (*own).RunRefs.addr() >= buffer.addr() + rundown::CACHE_AWARE_HEADER
-            && last.addr() + 8 <= buffer.addr() + size;
-        let works = ExAcquireRundownProtectionCacheAware(own) == 1;
-        if works {
-            ExReleaseRundownProtectionCacheAware(own);
-        }
-        ExWaitForRundownProtectionReleaseCacheAware(own);
-        let shut = ExAcquireRundownProtectionCacheAware(own) == 0;
-        let marked = (*own).PoolToFree.addr() == NOT_FROM_POOL && (*own).Number == words;
-        pool::free_checked(buffer.cast());
-        if !(fits && works && shut && marked) {
-            return Err("a cache-aware block in the caller's buffer is not laid out or run down");
-        }
-        Ok(words)
+    SHARED.store(7, Ordering::Release);
+    // SAFETY: `SHARED` is a static `EX_RUNDOWN_REF` exclusively used by this test.
+    unsafe { ExInitializeRundownProtection(reference) };
+    // SAFETY: `SHARED` was just initialized above.
+    let acq1 = unsafe { ExAcquireRundownProtection(reference) };
+    // SAFETY: `SHARED` is initialized and not running down.
+    let acq2 = unsafe { ExAcquireRundownProtection(reference) };
+    if acq1 != 1 || acq2 != 1 || SHARED.load(Ordering::Acquire) != 4 {
+        return Err("two holders are not counted two to the word");
     }
+    // SAFETY: releases one of the two holds acquired above.
+    unsafe { ExReleaseRundownProtection(reference) };
+    run_down(false, || SHARED.load(Ordering::Acquire) & 1 != 0)?;
+    // SAFETY: `SHARED` is a live static `EX_RUNDOWN_REF` now running down.
+    let acq_after = unsafe { ExAcquireRundownProtection(reference) };
+    if RUN_DOWN.load(Ordering::Acquire) != 0 || acq_after != 0 {
+        return Err("run-down did not wait for a holder, or let a new one in");
+    }
+    // SAFETY: releases the second hold acquired above, waking `waiter`.
+    unsafe { ExReleaseRundownProtection(reference) };
+    if !stress::until(stress::PROMPT_MS, || RUN_DOWN.load(Ordering::Acquire) == 1) {
+        return Err("the last release did not wake the thread running the object down");
+    }
+    stress::ended(before);
+    // Regression: after waiting out holders, the rundown word must
+    // be reset to plain `rundown::ACTIVE` (`1`), never leaving a dangling
+    // stack waiter pointer behind.
+    if SHARED.load(Ordering::Acquire) != 1 {
+        return Err("ExWaitForRundownProtectionRelease left non-ACTIVE pointer in rundown word");
+    }
+    // With nobody inside there is nothing to wait for.
+    // SAFETY: `waiter` exited; `SHARED` is exclusively owned by this test.
+    unsafe { ExInitializeRundownProtection(reference) };
+    // SAFETY: `SHARED` is an initialized static `EX_RUNDOWN_REF`.
+    unsafe { ExWaitForRundownProtectionRelease(reference) };
+    // SAFETY: `SHARED` is a live static `EX_RUNDOWN_REF`.
+    let acq_empty = unsafe { ExAcquireRundownProtection(reference) };
+    if SHARED.load(Ordering::Acquire) != 1 || acq_empty != 0 {
+        return Err("an object with no holders was not run down at once");
+    }
+
+    // The cache-aware kind, from the pool.
+    let block = ExAllocateCacheAwareRundownProtection(0, u32::from_le_bytes(*b"Test"));
+    if block.is_null() {
+        return Err("no memory for a cache-aware block");
+    }
+    // SAFETY: `block` was just returned non-null by `ExAllocateCacheAwareRundownProtection`.
+    let words = unsafe { (*block).Number };
+    // SAFETY: `block` is an initialized `EX_RUNDOWN_REF_CACHE_AWARE`.
+    let run_refs = unsafe { (*block).RunRefs };
+    if words as usize != smp::online_count() || run_refs.addr() % 8 != 0 {
+        // SAFETY: `block` came from `ExAllocateCacheAwareRundownProtection`.
+        unsafe { ExFreeCacheAwareRundownProtection(block) };
+        return Err("a cache-aware block does not have a word a processor");
+    }
+    SHARED_BLOCK.store(block.expose_provenance(), Ordering::Release);
+    // SAFETY: `block` is an initialized cache-aware rundown block.
+    let acquired = unsafe { ExAcquireRundownProtectionCacheAware(block) };
+    let closed = || {
+        (0..words).all(|index| {
+            // SAFETY: `index < words` and `block` stays live until after `stress::ended`.
+            let slot = unsafe { word_at(block, index) };
+            slot.load(Ordering::Acquire) & 1 != 0
+        })
+    };
+    let result = run_down(true, closed).and_then(|()| {
+        // SAFETY: `block` is a live cache-aware block now running down.
+        let acq_closed = unsafe { ExAcquireRundownProtectionCacheAware(block) };
+        if acquired != 1 || RUN_DOWN.load(Ordering::Acquire) != 1 || acq_closed != 0 {
+            return Err("cache-aware run-down did not wait for a holder, or let one in");
+        }
+        // SAFETY: releases the hold acquired above.
+        unsafe { ExReleaseRundownProtectionCacheAware(block) };
+        if !stress::until(stress::PROMPT_MS, || RUN_DOWN.load(Ordering::Acquire) == 2) {
+            return Err("the last cache-aware release did not wake the thread running down");
+        }
+        Ok(())
+    });
+    stress::ended(before);
+    if result.is_ok() {
+        // SAFETY: `waiter` exited; `block` finished running down.
+        unsafe { ExReInitializeRundownProtectionCacheAware(block) };
+    }
+    // SAFETY: `block` is a live cache-aware rundown block.
+    let again = unsafe { ExAcquireRundownProtectionCacheAware(block) };
+    if again == 1 {
+        // SAFETY: releases the hold acquired immediately above.
+        unsafe { ExReleaseRundownProtectionCacheAware(block) };
+    }
+    // SAFETY: `waiter` exited and no holds remain on `block`.
+    unsafe { ExFreeCacheAwareRundownProtection(block) };
+    result?;
+    if again != 1 {
+        return Err("a cache-aware block let nobody in after it was initialised again");
+    }
+
+    // And in memory of the caller's.
+    let size = ExSizeOfRundownProtectionCacheAware();
+    let buffer = pool::alloc(size, u32::from_le_bytes(*b"Test"));
+    if buffer.is_null() {
+        return Err("no memory for a caller's cache-aware block");
+    }
+    let own = buffer.cast::<EX_RUNDOWN_REF_CACHE_AWARE>();
+    // SAFETY: `buffer` is writable for `size` bytes returned by `ExSizeOfRundownProtectionCacheAware`.
+    unsafe { ExInitializeRundownProtectionCacheAware(own, size) };
+    // SAFETY: `own` was just initialized above.
+    let own_refs = unsafe { (*own).RunRefs };
+    // SAFETY: `own` was just initialized above.
+    let own_num = unsafe { (*own).Number };
+    // SAFETY: `own` was just initialized above.
+    let own_stride = unsafe { (*own).RunRefSize };
+    let last = own_refs.wrapping_byte_add((own_num as usize - 1) * own_stride as usize);
+    let fits = own_refs.addr() >= buffer.addr() + rundown::CACHE_AWARE_HEADER
+        && last.addr() + 8 <= buffer.addr() + size;
+    // SAFETY: `own` is an initialized cache-aware rundown block.
+    let works = unsafe { ExAcquireRundownProtectionCacheAware(own) } == 1;
+    if works {
+        // SAFETY: releases the hold acquired above.
+        unsafe { ExReleaseRundownProtectionCacheAware(own) };
+    }
+    // SAFETY: `own` is an initialized cache-aware rundown block.
+    unsafe { ExWaitForRundownProtectionReleaseCacheAware(own) };
+    // SAFETY: `own` is a live cache-aware rundown block.
+    let shut = unsafe { ExAcquireRundownProtectionCacheAware(own) } == 0;
+    // SAFETY: `own` is an initialized `EX_RUNDOWN_REF_CACHE_AWARE`.
+    let pool_to_free = unsafe { (*own).PoolToFree };
+    let marked = pool_to_free.addr() == NOT_FROM_POOL && own_num == words;
+    // SAFETY: `buffer` was allocated via `pool::alloc` above and is no longer referenced.
+    unsafe { pool::free_checked(buffer.cast()) };
+    if !(fits && works && shut && marked) {
+        return Err("a cache-aware block in the caller's buffer is not laid out or run down");
+    }
+    Ok(words)
 }

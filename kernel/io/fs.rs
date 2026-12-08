@@ -75,15 +75,13 @@ fn index(queue: Queue) -> usize {
 /// put a file system's control device on the queue for its type. The
 /// device is counted while it is registered, and stops initialising.
 ///
-/// # Safety
-/// `device` is a live control device of a file system driver.
-pub(crate) unsafe extern "C" fn IoRegisterFileSystem(device: *mut DEVICE_OBJECT) {
+/// Register a file system's control device on the queue for its type.
+pub(crate) fn register_file_system(dev: &device::DevPtr<'_>) {
     kcore::irql::expect_passive("IoRegisterFileSystem");
-    // SAFETY: per the contract.
-    let dev = unsafe { device::DevPtr::from_raw(device) };
+    let device = dev.as_ptr();
     let queue = rules::registration_queue(dev.device_type());
     if matches!(queue, Some(Queue::Disk | Queue::CdRom | Queue::Tape)) {
-        // SAFETY: per the contract; `dev.driver_object()` is live.
+        // SAFETY: `dev.driver_object()` is live for a live `DevPtr`.
         unsafe {
             super::driver::set_driver_flags(dev.driver_object(), DRVO_BASE_FILESYSTEM_DRIVER)
         };
@@ -98,15 +96,24 @@ pub(crate) unsafe extern "C" fn IoRegisterFileSystem(device: *mut DEVICE_OBJECT)
             // Count the control device before publishing it on the
             // queue so concurrent mount walks or unregistrations
             // always see a referenced device (`IoDatabase` -> `ObjectHeader`).
-            // SAFETY: per the contract.
+            // SAFETY: `dev` is a live `DEVICE_OBJECT`.
             unsafe { device::reference(device) };
             list.insert(at, device.addr());
         }
         database.changes = database.changes.wrapping_add(1);
     }
-    // SAFETY: per the contract.
+    // SAFETY: `dev` is a live `DEVICE_OBJECT`.
     unsafe { notify_fs_change(device, 1) };
     trace(format_args!("registered {device:p}"));
+}
+
+/// # Safety
+/// `device` is a live control device of a file system driver.
+#[deprecated(note = "NT export shim; interior code must call `io::fs::register_file_system`")]
+pub(crate) unsafe extern "C" fn IoRegisterFileSystem(device: *mut DEVICE_OBJECT) {
+    // SAFETY: per the contract.
+    let dev = unsafe { device::DevPtr::from_raw(device) };
+    register_file_system(&dev);
 }
 
 /// RAII holder for snapshotted FS-change notification entries so every
@@ -244,13 +251,12 @@ pub(crate) unsafe extern "C" fn IoRegisterFsRegistrationChangeMountAware(
                 let Some(dev) = refs.borrow().0.last().copied() else {
                     break;
                 };
-                // SAFETY: per caller contract; `dev` remains in `refs.0` across
-                // `routine.call` so `DevRefs::drop` releases it if `routine` unwinds.
-                unsafe {
-                    let _ = routine.call((dev, 1), &Guard::Nothing);
-                    let _ = refs.borrow_mut().0.pop();
-                    device::dereference(dev);
-                }
+                // SAFETY: caller guarantees `routine` is a valid FS notification callback;
+                // `dev` remains in `refs.0` across the call so `DevRefs::drop` releases it on unwind.
+                let _ = unsafe { routine.call((dev, 1), &Guard::Nothing) };
+                let _ = refs.borrow_mut().0.pop();
+                // SAFETY: releases the device reference acquired under `DATABASE` above.
+                unsafe { device::dereference(dev) };
             }
         },
     );
@@ -326,8 +332,9 @@ pub(crate) unsafe extern "C" fn IoEnumerateRegisteredFiltersList(
         }
         out
     };
+    let count = u32::try_from(drivers.len()).unwrap_or(u32::MAX);
     // SAFETY: per the contract.
-    unsafe { actual_count.write_unaligned(drivers.len() as u32) };
+    unsafe { actual_count.write_unaligned(count) };
     let capacity = (list_size as usize) / size_of::<*mut DRIVER_OBJECT>();
     if driver_list.is_null() || capacity < drivers.len() {
         return if drivers.is_empty() {
@@ -337,24 +344,19 @@ pub(crate) unsafe extern "C" fn IoEnumerateRegisteredFiltersList(
         };
     }
     for (i, drv) in drivers.into_iter().enumerate() {
-        // SAFETY: per the contract; transfer the caller reference acquired under `DATABASE`.
-        unsafe {
-            driver_list
-                .add(i)
-                .write_unaligned(drv.into_raw().cast::<DRIVER_OBJECT>());
-        }
+        let slot = driver_list.wrapping_add(i);
+        let raw_drv = drv.into_raw().cast::<DRIVER_OBJECT>();
+        // SAFETY: `i < drivers.len() <= capacity`; transfer the caller reference acquired under `DATABASE`.
+        unsafe { slot.write_unaligned(raw_drv) };
     }
     STATUS_SUCCESS
 }
 
-/// [`IoUnregisterFileSystem`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-iounregisterfilesystem):
-/// take a control device off its queue, notify registered filter callbacks
-/// with `FsActive == 0`, and give up its count.
-///
-/// # Safety
-/// `device` was registered with `IoRegisterFileSystem`.
-pub(crate) unsafe extern "C" fn IoUnregisterFileSystem(device: *mut DEVICE_OBJECT) {
+/// Unregister a file system's control device from its queue, notifying filter
+/// callbacks and dropping its registration reference.
+pub(crate) fn unregister_file_system(dev: &device::DevPtr<'_>) {
     kcore::irql::expect_passive("IoUnregisterFileSystem");
+    let device = dev.as_ptr();
     let removed = {
         let mut database = DATABASE.lock();
         let mut removed = false;
@@ -370,12 +372,24 @@ pub(crate) unsafe extern "C" fn IoUnregisterFileSystem(device: *mut DEVICE_OBJEC
     if removed {
         // SAFETY: `device` is still alive until our `IoRegisterFileSystem`
         // reference is released below.
-        unsafe {
-            notify_fs_change(device, 0);
-            device::dereference(device);
-        }
+        unsafe { notify_fs_change(device, 0) };
+        // SAFETY: releases the reference taken when `device` was registered.
+        unsafe { device::dereference(device) };
     }
     trace(format_args!("unregistered {device:p}"));
+}
+
+/// [`IoUnregisterFileSystem`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-iounregisterfilesystem):
+/// take a control device off its queue, notify registered filter callbacks
+/// with `FsActive == 0`, and give up its count.
+///
+/// # Safety
+/// `device` was registered with `IoRegisterFileSystem`.
+#[deprecated(note = "NT export shim; interior code must call `io::fs::unregister_file_system`")]
+pub(crate) unsafe extern "C" fn IoUnregisterFileSystem(device: *mut DEVICE_OBJECT) {
+    // SAFETY: per the contract.
+    let dev = unsafe { device::DevPtr::from_raw(device) };
+    unregister_file_system(&dev);
 }
 
 /// Report a step of the mount path under `trace=mount`.
@@ -429,23 +443,20 @@ pub(crate) unsafe fn mount_volume(real: *mut DEVICE_OBJECT, allow_raw: bool) -> 
     }
     impl Drop for DeviceLockGuard {
         fn drop(&mut self) {
-            // SAFETY: `self.device` is live and `DeviceLock` was acquired before constructing `Self`.
-            unsafe {
-                let lock = device::DevPtr::from_raw(self.device).device_lock_ptr();
-                kcore::wait::set_event_raw(lock, 0);
-            }
+            // SAFETY: `self.device` is live while `DeviceLockGuard` is held.
+            let lock = unsafe { device::DevPtr::from_raw(self.device) }.device_lock_ptr();
+            // SAFETY: `DeviceLock` was acquired before constructing `Self`.
+            unsafe { kcore::wait::set_event_raw(lock, 0) };
         }
     }
     if DATABASE.lock().shut_down {
         return STATUS_TOO_LATE;
     }
     let crit = kcore::mutex::CriticalRegionGuard::enter();
-    // SAFETY: per the contract; the device lock is a synchronization
-    // event in the device, which outlives the wait.
-    unsafe {
-        let lock = device::DevPtr::from_raw(real).device_lock_ptr();
-        kcore::wait::wait(Some(lock.cast()), None);
-    }
+    // SAFETY: caller guarantees `real` is a live, counted `DEVICE_OBJECT`.
+    let lock = unsafe { device::DevPtr::from_raw(real) }.device_lock_ptr();
+    // SAFETY: `DeviceLock` is an initialized synchronization event inside `real`, which outlives the wait.
+    unsafe { kcore::wait::wait(Some(lock.cast()), None) };
     // Tuple elements drop left-to-right: release `DeviceLock` before leaving
     // the critical region on both normal return and SEH unwind.
     kcore::seh::drop_on_unwind((DeviceLockGuard { device: real }, crit), |_| {
@@ -472,119 +483,128 @@ unsafe fn mount_locked(real: *mut DEVICE_OBJECT, allow_raw: bool) -> NTSTATUS {
             unsafe { device::dereference(self.0) };
         }
     }
-    // SAFETY: per the contract.
-    unsafe {
-        let real_dev = device::DevPtr::from_raw(real);
-        let vpb = real_dev.vpb();
-        let flags = super::mount::flags(vpb);
-        if flags & VPB_MOUNTED != 0 {
-            return STATUS_SUCCESS;
+    // SAFETY: caller guarantees `real` is a live, counted `DEVICE_OBJECT`.
+    let real_dev = unsafe { device::DevPtr::from_raw(real) };
+    let vpb = real_dev.vpb();
+    // SAFETY: `vpb` is `real`'s live volume parameter block.
+    let flags = unsafe { super::mount::flags(vpb) };
+    if flags & VPB_MOUNTED != 0 {
+        return STATUS_SUCCESS;
+    }
+    if flags & VPB_REMOVE_PENDING != 0 {
+        return STATUS_NO_SUCH_DEVICE;
+    }
+    real_dev.clear_flags(DO_VERIFY_VOLUME);
+    let target_ref = device::attached_device_ref(&real_dev);
+    kcore::seh::drop_on_unwind(target_ref, |target_guard| {
+        let target = target_guard.as_ptr();
+        let queue = index(rules::mount_queue(real_dev.device_type()));
+        let raw_block = flags & VPB_RAW_MOUNT != 0;
+        let mut status = STATUS_UNSUCCESSFUL;
+        let mut at = 0;
+        enum Pick {
+            Stop,
+            Skip,
+            Ask(*mut DEVICE_OBJECT, usize, u32),
         }
-        if flags & VPB_REMOVE_PENDING != 0 {
-            return STATUS_NO_SUCH_DEVICE;
+        enum Step {
+            Mounted,
+            Continue(usize),
+            Break,
         }
-        real_dev.clear_flags(DO_VERIFY_VOLUME);
-        let target_ref = device::attached_device_ref(&real_dev);
-        kcore::seh::drop_on_unwind(target_ref, |target_guard| {
-            let target = target_guard.as_ptr();
-            let queue = index(rules::mount_queue(real_dev.device_type()));
-            let raw_block = flags & VPB_RAW_MOUNT != 0;
-            let mut status = STATUS_UNSUCCESSFUL;
-            let mut at = 0;
-            enum Pick {
-                Stop,
-                Skip,
-                Ask(*mut DEVICE_OBJECT, usize, u32),
-            }
-            enum Step {
-                Mounted,
-                Continue(usize),
-                Break,
-            }
-            loop {
-                let pick = {
-                    let database = DATABASE.lock();
-                    let list = &database.queues[queue];
-                    match list.get(at) {
-                        None => Pick::Stop,
-                        Some(&addr) => {
-                            let len = list.len();
-                            match rules::offer(at, len, allow_raw, raw_block) {
-                                Offer::Stop => Pick::Stop,
-                                Offer::Skip => Pick::Skip,
-                                Offer::Ask => {
-                                    let cdo = core::ptr::with_exposed_provenance_mut::<DEVICE_OBJECT>(
-                                        addr,
-                                    );
-                                    // Take the device reference while `DATABASE`
-                                    // still holds the registration entry, so an
-                                    // unregister + delete on another CPU cannot
-                                    // free `cdo` before we count it (rank 12 -> 25).
-                                    if device::reference_unless_deleted(cdo) {
-                                        Pick::Ask(cdo, len, database.changes)
-                                    } else {
-                                        Pick::Skip
-                                    }
+        loop {
+            let pick = {
+                let database = DATABASE.lock();
+                let list = &database.queues[queue];
+                match list.get(at) {
+                    None => Pick::Stop,
+                    Some(&addr) => {
+                        let len = list.len();
+                        match rules::offer(at, len, allow_raw, raw_block) {
+                            Offer::Stop => Pick::Stop,
+                            Offer::Skip => Pick::Skip,
+                            Offer::Ask => {
+                                let cdo =
+                                    core::ptr::with_exposed_provenance_mut::<DEVICE_OBJECT>(addr);
+                                // Take the device reference while `DATABASE`
+                                // still holds the registration entry, so an
+                                // unregister + delete on another CPU cannot
+                                // free `cdo` before we count it (rank 12 -> 25).
+                                // SAFETY: `DATABASE` guarantees `cdo` is a registered control device.
+                                let pinned = unsafe { device::reference_unless_deleted(cdo) };
+                                if pinned {
+                                    Pick::Ask(cdo, len, database.changes)
+                                } else {
+                                    Pick::Skip
                                 }
                             }
                         }
                     }
-                };
-                let (cdo, len, changes) = match pick {
-                    Pick::Stop => break,
-                    Pick::Skip => {
-                        at += 1;
-                        continue;
-                    }
-                    Pick::Ask(cdo, len, changes) => (cdo, len, changes),
-                };
-                let last = at + 1 == len;
-                // A file system that declined the mount (such as `fastfat.sys`) may
-                // replace `real->Vpb` with a fresh block and free the previous one,
-                // so reload `real_dev.vpb()` on every iteration rather than reusing the
-                // block pointer captured before the walk.
-                let vpb = real_dev.vpb();
-                let step = kcore::seh::drop_on_unwind(DeviceRefGuard(cdo), |cdo_guard| {
-                    let cdo = cdo_guard.0;
-                    let (answer, information) = ask(cdo, target, vpb, allow_raw);
-                    status = answer;
-                    trace(format_args!(
-                        "{real:p}: file system {cdo:p} answered {:#x}",
-                        answer as u32
-                    ));
-                    let changed = DATABASE.lock().changes != changes;
-                    match rules::next(answer as u32, information, changed, allow_raw, last) {
-                        Next::Mounted => Step::Mounted,
-                        Next::LoadFileSystem => {
-                            let load_status = load_file_system(cdo);
-                            trace(format_args!(
-                                "{real:p}: recognizer {cdo:p} load_file_system -> {:#x}",
-                                load_status as u32
-                            ));
-                            if nt_success(load_status) || DATABASE.lock().changes != changes {
-                                Step::Continue(0)
-                            } else {
-                                Step::Continue(at + 1)
-                            }
-                        }
-                        Next::Next => Step::Continue(at + 1),
-                        Next::Restart => Step::Continue(0),
-                        Next::Raw => Step::Continue(len - 1),
-                        Next::Stop => Step::Break,
-                    }
-                });
-                match step {
-                    Step::Mounted => {
-                        super::mount::mounted_by(real, target, raw_block, last);
-                        break;
-                    }
-                    Step::Continue(next_at) => at = next_at,
-                    Step::Break => break,
                 }
+            };
+            let (cdo, len, changes) = match pick {
+                Pick::Stop => break,
+                Pick::Skip => {
+                    at += 1;
+                    continue;
+                }
+                Pick::Ask(cdo, len, changes) => (cdo, len, changes),
+            };
+            let last = at + 1 == len;
+            // A file system that declined the mount (such as `fastfat.sys`) may
+            // replace `real->Vpb` with a fresh block and free the previous one,
+            // so reload `real_dev.vpb()` on every iteration rather than reusing the
+            // block pointer captured before the walk.
+            let vpb = real_dev.vpb();
+            let step = kcore::seh::drop_on_unwind(DeviceRefGuard(cdo), |cdo_guard| {
+                let cdo = cdo_guard.0;
+                // SAFETY: `cdo` is counted by `cdo_guard`, `target` by `target_guard`, and `vpb` belongs to `real`.
+                let (answer, information) = unsafe { ask(cdo, target, vpb, allow_raw) };
+                status = answer;
+                trace(format_args!(
+                    "{real:p}: file system {cdo:p} answered {:#x}",
+                    answer.cast_unsigned()
+                ));
+                let changed = DATABASE.lock().changes != changes;
+                match rules::next(
+                    answer.cast_unsigned(),
+                    information,
+                    changed,
+                    allow_raw,
+                    last,
+                ) {
+                    Next::Mounted => Step::Mounted,
+                    Next::LoadFileSystem => {
+                        // SAFETY: `cdo` is counted by `cdo_guard`.
+                        let load_status = unsafe { load_file_system(cdo) };
+                        trace(format_args!(
+                            "{real:p}: recognizer {cdo:p} load_file_system -> {:#x}",
+                            load_status.cast_unsigned()
+                        ));
+                        if nt_success(load_status) || DATABASE.lock().changes != changes {
+                            Step::Continue(0)
+                        } else {
+                            Step::Continue(at + 1)
+                        }
+                    }
+                    Next::Next => Step::Continue(at + 1),
+                    Next::Restart => Step::Continue(0),
+                    Next::Raw => Step::Continue(len - 1),
+                    Next::Stop => Step::Break,
+                }
+            });
+            match step {
+                Step::Mounted => {
+                    // SAFETY: `real` and `target` are live and the filesystem filled `real->Vpb`.
+                    unsafe { super::mount::mounted_by(real, target, raw_block, last) };
+                    break;
+                }
+                Step::Continue(next_at) => at = next_at,
+                Step::Break => break,
             }
-            status
-        })
-    }
+        }
+        status
+    })
 }
 
 /// Send the file system whose control device is `cdo` the request to
@@ -601,13 +621,10 @@ unsafe fn ask(
     vpb: *mut VPB,
     allow_raw: bool,
 ) -> (NTSTATUS, usize) {
-    // SAFETY: `cdo` is counted and `target` is live for the mount walk.
-    let (cdo_dev, target_dev) = unsafe {
-        (
-            device::DevPtr::from_raw(cdo),
-            device::DevPtr::from_raw(target),
-        )
-    };
+    // SAFETY: caller guarantees `cdo` is counted and live.
+    let cdo_dev = unsafe { device::DevPtr::from_raw(cdo) };
+    // SAFETY: caller guarantees `target` is live for the mount walk.
+    let target_dev = unsafe { device::DevPtr::from_raw(target) };
     let top_ref = device::attached_device_ref(&cdo_dev);
     let top_ptr = top_ref.as_ptr();
     // SAFETY: `top_ref` keeps `top_ptr` live until `SyncWait` completes.
@@ -679,18 +696,33 @@ unsafe fn load_file_system(cdo: *mut DEVICE_OBJECT) -> NTSTATUS {
     }
 }
 
-/// [`IoGetTopLevelIrp`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-iogettoplevelirp):
-/// the running thread's `ETHREAD.TopLevelIrp`.
-pub(crate) extern "C" fn IoGetTopLevelIrp() -> *mut IRP {
+/// Read the running thread's `ETHREAD.TopLevelIrp`.
+pub(crate) fn top_level_irp() -> *mut IRP {
     let slot = kcore::thread::object_field::<*mut IRP>(kcore::thread::current(), TOP_LEVEL_IRP);
     // SAFETY: a field of the running thread's block.
     unsafe { slot.read() }
+}
+
+/// Set the running thread's `ETHREAD.TopLevelIrp` slot to a sentinel value
+/// (`0` or a `FSRTL_*_TOP_LEVEL_IRP` constant).
+pub(crate) fn set_top_level_irp(sentinel: usize) {
+    let slot = kcore::thread::object_field::<usize>(kcore::thread::current(), TOP_LEVEL_IRP);
+    // SAFETY: a field of the running thread's block.
+    unsafe { slot.write(sentinel) };
+}
+
+/// [`IoGetTopLevelIrp`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-iogettoplevelirp):
+/// the running thread's `ETHREAD.TopLevelIrp`.
+#[deprecated(note = "NT export shim; interior code must call `io::fs::top_level_irp`")]
+pub(crate) extern "C" fn IoGetTopLevelIrp() -> *mut IRP {
+    top_level_irp()
 }
 
 /// [`IoSetTopLevelIrp`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-iosettoplevelirp).
 ///
 /// # Safety
 /// Any value: the slot is the file system's to interpret.
+#[deprecated(note = "NT export shim; interior code must call `io::fs::set_top_level_irp`")]
 pub(crate) unsafe extern "C" fn IoSetTopLevelIrp(value: *mut IRP) {
     let slot = kcore::thread::object_field::<*mut IRP>(kcore::thread::current(), TOP_LEVEL_IRP);
     // SAFETY: a field of the running thread's block.

@@ -16,8 +16,11 @@ use nk_rtl::crt;
 /// # Safety
 /// Both strings are NUL-terminated.
 pub(crate) unsafe extern "C" fn _stricmp(a: *const u8, b: *const u8) -> i32 {
-    // SAFETY: per the contract.
-    unsafe { crt::stricmp(characters(a), characters(b)) }
+    // SAFETY: caller guarantees `a` is NUL-terminated.
+    let ca = unsafe { characters(a) };
+    // SAFETY: caller guarantees `b` is NUL-terminated.
+    let cb = unsafe { characters(b) };
+    crt::stricmp(ca, cb)
 }
 
 /// C++ pure virtual function call handler (`_purecall`): bugchecks the kernel,
@@ -31,8 +34,11 @@ pub(crate) extern "C" fn _purecall() -> i32 {
 /// # Safety
 /// Both strings are NUL-terminated.
 pub(crate) unsafe extern "C" fn _wcsicmp(a: *const u16, b: *const u16) -> i32 {
-    // SAFETY: per the contract.
-    unsafe { crt::wcsicmp(characters(a), characters(b)) }
+    // SAFETY: caller guarantees `a` is NUL-terminated.
+    let ca = unsafe { characters(a) };
+    // SAFETY: caller guarantees `b` is NUL-terminated.
+    let cb = unsafe { characters(b) };
+    crt::wcsicmp(ca, cb)
 }
 
 /// [`strncmp`](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/strncmp-wcsncmp-mbsncmp-mbsncmp-l):
@@ -41,8 +47,11 @@ pub(crate) unsafe extern "C" fn _wcsicmp(a: *const u16, b: *const u16) -> i32 {
 /// # Safety
 /// Each string is NUL-terminated or at least `count` characters long.
 pub(crate) unsafe extern "C" fn strncmp(a: *const u8, b: *const u8, count: usize) -> i32 {
-    // SAFETY: per the contract; neither string is read past `count`.
-    unsafe { crt::strncmp(characters(a), characters(b), count) }
+    // SAFETY: caller guarantees `a` is NUL-terminated or at least `count` bytes long.
+    let ca = unsafe { characters(a) };
+    // SAFETY: caller guarantees `b` is NUL-terminated or at least `count` bytes long.
+    let cb = unsafe { characters(b) };
+    crt::strncmp(ca, cb, count)
 }
 
 /// [`wcsncmp`](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/strncmp-wcsncmp-mbsncmp-mbsncmp-l):
@@ -51,8 +60,11 @@ pub(crate) unsafe extern "C" fn strncmp(a: *const u8, b: *const u8, count: usize
 /// # Safety
 /// Each string is NUL-terminated or at least `count` characters long.
 pub(crate) unsafe extern "C" fn wcsncmp(a: *const u16, b: *const u16, count: usize) -> i32 {
-    // SAFETY: per the contract; neither string is read past `count`.
-    unsafe { crt::strncmp(characters(a), characters(b), count) }
+    // SAFETY: caller guarantees `a` is NUL-terminated or at least `count` units long.
+    let ca = unsafe { characters(a) };
+    // SAFETY: caller guarantees `b` is NUL-terminated or at least `count` units long.
+    let cb = unsafe { characters(b) };
+    crt::strncmp(ca, cb, count)
 }
 
 /// [`strrchr`](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/strrchr-wcsrchr-mbsrchr-mbsrchr-l):
@@ -77,9 +89,12 @@ pub(crate) unsafe extern "C" fn strrchr(string: *const u8, character: i32) -> *m
 /// # Safety
 /// Both strings are NUL-terminated.
 pub(crate) unsafe extern "C" fn wcsstr(haystack: *const u16, needle: *const u16) -> *mut u16 {
-    // SAFETY: per the contract: the search asks for no character past a
-    // terminator.
-    let unit = |string: *const u16| move |at: usize| unsafe { string.add(at).read_unaligned() };
+    let unit = |string: *const u16| {
+        move |at: usize| {
+            // SAFETY: caller guarantees `string` is NUL-terminated and search stops at NUL.
+            unsafe { string.wrapping_add(at).read_unaligned() }
+        }
+    };
     match crt::wcsstr(unit(haystack), unit(needle)) {
         Some(at) => haystack.wrapping_add(at).cast_mut(),
         None => core::ptr::null_mut(),
@@ -92,8 +107,8 @@ pub(crate) unsafe extern "C" fn wcsstr(haystack: *const u16, needle: *const u16)
 /// `string` is NUL-terminated, and the result is asked for nothing past
 /// the terminator.
 unsafe fn at(string: *const u8) -> impl Fn(usize) -> u8 {
-    // SAFETY: per the contract.
-    move |index| unsafe { string.add(index).read() }
+    // SAFETY: caller guarantees `string` is NUL-terminated and index never passes NUL.
+    move |index| unsafe { string.wrapping_add(index).read() }
 }
 
 /// [`_strnicmp`](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/strnicmp-wcsnicmp-mbsnicmp-strnicmp-l-wcsnicmp-l-mbsnicmp-l):
@@ -102,8 +117,11 @@ unsafe fn at(string: *const u8) -> impl Fn(usize) -> u8 {
 /// # Safety
 /// Each string is NUL-terminated or at least `count` characters long.
 pub(crate) unsafe extern "C" fn _strnicmp(a: *const u8, b: *const u8, count: usize) -> i32 {
-    // SAFETY: per the contract; neither string is read past `count`.
-    unsafe { crt::strnicmp(characters(a), characters(b), count) }
+    // SAFETY: caller guarantees `a` is NUL-terminated or at least `count` bytes long.
+    let ca = unsafe { characters(a) };
+    // SAFETY: caller guarantees `b` is NUL-terminated or at least `count` bytes long.
+    let cb = unsafe { characters(b) };
+    crt::strnicmp(ca, cb, count)
 }
 
 /// [`strchr`](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/strchr-wcschr-mbschr-mbschr-l):
@@ -126,9 +144,12 @@ pub(crate) unsafe extern "C" fn strchr(string: *const u8, character: i32) -> *mu
 /// # Safety
 /// Both strings are NUL-terminated.
 pub(crate) unsafe extern "C" fn strstr(haystack: *const u8, needle: *const u8) -> *mut u8 {
-    // SAFETY: per the contract: the search asks for no character past a
-    // terminator.
-    let unit = |string: *const u8| move |at: usize| u16::from(unsafe { string.add(at).read() });
+    let unit = |string: *const u8| {
+        move |at: usize| {
+            // SAFETY: caller guarantees `string` is NUL-terminated and search stops at NUL.
+            u16::from(unsafe { string.wrapping_add(at).read() })
+        }
+    };
     match crt::wcsstr(unit(haystack), unit(needle)) {
         Some(at) => haystack.wrapping_add(at).cast_mut(),
         None => core::ptr::null_mut(),
@@ -160,12 +181,15 @@ pub(crate) extern "C" fn isspace(character: i32) -> i32 {
 /// `string` is NUL-terminated and writable.
 pub(crate) unsafe extern "C" fn _strupr(string: *mut u8) -> *mut u8 {
     let mut at = string;
-    // SAFETY: per the contract, up to the terminator.
-    unsafe {
-        while at.read() != 0 {
-            at.write(crt::upper(at.read()));
-            at = at.add(1);
+    loop {
+        // SAFETY: caller guarantees `string` is NUL-terminated and readable.
+        let ch = unsafe { at.read() };
+        if ch == 0 {
+            break;
         }
+        // SAFETY: caller guarantees `string` is writable up to its NUL terminator.
+        unsafe { at.write(crt::upper(ch)) };
+        at = at.wrapping_add(1);
     }
     string
 }
@@ -193,14 +217,14 @@ pub(crate) extern "C" fn rand() -> i32 {
 /// # Safety
 /// `string` is NUL-terminated; `end` is null or writable.
 pub(crate) unsafe extern "C" fn _strtoui64(string: *const u8, end: *mut *mut u8, base: i32) -> u64 {
-    // SAFETY: per the contract.
-    unsafe {
-        let (value, after) = crt::strtoui64(at(string), base);
-        if !end.is_null() {
-            end.write_unaligned(string.add(after).cast_mut());
-        }
-        value
+    // SAFETY: caller guarantees `string` is NUL-terminated.
+    let reader = unsafe { at(string) };
+    let (value, after) = crt::strtoui64(reader, base);
+    if !end.is_null() {
+        // SAFETY: caller guarantees non-null `end` is writable.
+        unsafe { end.write_unaligned(string.wrapping_add(after).cast_mut()) };
     }
+    value
 }
 
 /// [`strncpy_s`](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/strncpy-s-strncpy-s-l-wcsncpy-s-wcsncpy-s-l-mbsncpy-s-mbsncpy-s-l).
@@ -216,10 +240,10 @@ pub(crate) unsafe extern "C" fn strncpy_s(
     source: *const u8,
     count: usize,
 ) -> i32 {
-    // SAFETY: per the contract: the rule writes below `size`.
+    // SAFETY: caller guarantees `destination` is writable for `size` bytes; rule writes `< size`.
     let write = (!destination.is_null())
-        .then_some(move |index: usize, c: u8| unsafe { destination.add(index).write(c) });
-    // SAFETY: per the contract.
+        .then_some(move |index: usize, c: u8| unsafe { destination.wrapping_add(index).write(c) });
+    // SAFETY: caller guarantees non-null `source` is NUL-terminated or at least `count` bytes long.
     let read = (!source.is_null()).then(|| unsafe { at(source) });
     crt::strncpy_s(write, size, read, count)
 }
@@ -235,27 +259,31 @@ pub(crate) unsafe extern "C" fn strtok_s(
     delimiters: *const u8,
     context: *mut *mut u8,
 ) -> *mut u8 {
-    // SAFETY: per the contract.
-    unsafe {
-        let string = if string.is_null() {
-            context.read_unaligned()
-        } else {
-            string
-        };
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "characters(*const u8) yields u8 bytes widened to u16"
-        )]
-        let delimiters = characters(delimiters).map(|c| c as u8);
-        let token = crt::strtok(at(string), delimiters);
-        if token.next != token.end {
-            string.add(token.end).write(0);
-        }
-        context.write_unaligned(string.add(token.next));
-        match token.start {
-            Some(start) => string.add(start),
-            None => core::ptr::null_mut(),
-        }
+    let string = if string.is_null() {
+        // SAFETY: caller guarantees `context` holds the previous cursor when `string` is null.
+        unsafe { context.read_unaligned() }
+    } else {
+        string
+    };
+    // SAFETY: caller guarantees `delimiters` is NUL-terminated.
+    let delim_chars = unsafe { characters(delimiters) };
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "characters(*const u8) yields u8 bytes widened to u16"
+    )]
+    let delimiters = delim_chars.map(|c| c as u8);
+    // SAFETY: `string` is NUL-terminated per caller contract or prior `strtok_s` call.
+    let reader = unsafe { at(string) };
+    let token = crt::strtok(reader, delimiters);
+    if token.next != token.end {
+        // SAFETY: `token.end` lies within the caller's writable `string`.
+        unsafe { string.wrapping_add(token.end).write(0) };
+    }
+    // SAFETY: caller guarantees `context` is writable.
+    unsafe { context.write_unaligned(string.wrapping_add(token.next)) };
+    match token.start {
+        Some(start) => string.wrapping_add(start),
+        None => core::ptr::null_mut(),
     }
 }
 
@@ -285,28 +313,39 @@ pub(crate) unsafe extern "C" fn wcsncpy_s(
     let truncate = count == usize::MAX;
     let limit = if truncate { size - 1 } else { count };
     let mut i = 0usize;
-    // SAFETY: bounded by `size` and `source` NUL terminator.
-    unsafe {
-        while i < limit && i < size - 1 {
-            let c = source.add(i).read();
-            if c == 0 {
-                destination.add(i).write(0);
-                return 0;
-            }
-            destination.add(i).write(c);
-            i += 1;
-        }
-        if truncate {
-            destination.add(i).write(0);
-            let ended = source.add(i).read() == 0;
-            return if ended { 0 } else { STRUNCATE };
-        }
-        if i == limit || source.add(i).read() == 0 {
-            destination.add(i).write(0);
+    while i < limit && i < size - 1 {
+        // SAFETY: `i < limit`, before `source` ends or reaches `count`.
+        let c = unsafe { source.wrapping_add(i).read() };
+        if c == 0 {
+            // SAFETY: `i < size - 1`, within caller's writable `destination`.
+            unsafe { destination.wrapping_add(i).write(0) };
             return 0;
         }
-        destination.write(0);
+        // SAFETY: `i < size - 1`, within caller's writable `destination`.
+        unsafe { destination.wrapping_add(i).write(c) };
+        i += 1;
     }
+    if truncate {
+        // SAFETY: `i <= size - 1`, within caller's writable `destination`.
+        unsafe { destination.wrapping_add(i).write(0) };
+        // SAFETY: `source` did not terminate before index `i`, so `source[i]` is readable.
+        let ended = unsafe { source.wrapping_add(i).read() } == 0;
+        return if ended { 0 } else { STRUNCATE };
+    }
+    let done = if i == limit {
+        true
+    } else {
+        // SAFETY: `source` did not terminate before index `i`, so `source[i]` is readable.
+        let c = unsafe { source.wrapping_add(i).read() };
+        c == 0
+    };
+    if done {
+        // SAFETY: `i <= size - 1`, within caller's writable `destination`.
+        unsafe { destination.wrapping_add(i).write(0) };
+        return 0;
+    }
+    // SAFETY: `size > 0` checked above, so `destination[0]` is writable.
+    unsafe { destination.write(0) };
     ERANGE
 }
 
@@ -331,29 +370,34 @@ pub(crate) unsafe extern "C" fn wcscat_s(
         unsafe { destination.write(0) };
         return EINVAL;
     }
-    // SAFETY: scans within `size` and `source` NUL terminator.
-    unsafe {
-        let mut dst_len = 0usize;
-        while dst_len < size && destination.add(dst_len).read() != 0 {
-            dst_len += 1;
+    let mut dst_len = 0usize;
+    while dst_len < size {
+        // SAFETY: `dst_len < size`, within caller's `destination`.
+        if unsafe { destination.wrapping_add(dst_len).read() } == 0 {
+            break;
         }
-        if dst_len == size {
-            destination.write(0);
-            return EINVAL;
+        dst_len += 1;
+    }
+    if dst_len == size {
+        // SAFETY: `size > 0`, so `destination[0]` is writable.
+        unsafe { destination.write(0) };
+        return EINVAL;
+    }
+    let mut i = 0usize;
+    loop {
+        // SAFETY: caller guarantees `source` is NUL-terminated.
+        let c = unsafe { source.wrapping_add(i).read() };
+        if dst_len + i >= size {
+            // SAFETY: `size > 0`, so `destination[0]` is writable.
+            unsafe { destination.write(0) };
+            return ERANGE;
         }
-        let mut i = 0usize;
-        loop {
-            let c = source.add(i).read();
-            if dst_len + i >= size {
-                destination.write(0);
-                return ERANGE;
-            }
-            destination.add(dst_len + i).write(c);
-            if c == 0 {
-                return 0;
-            }
-            i += 1;
+        // SAFETY: `dst_len + i < size`, within caller's writable `destination`.
+        unsafe { destination.wrapping_add(dst_len + i).write(c) };
+        if c == 0 {
+            return 0;
         }
+        i += 1;
     }
 }
 
@@ -363,8 +407,11 @@ pub(crate) unsafe extern "C" fn wcscat_s(
 /// # Safety
 /// Both strings are NUL-terminated.
 pub(crate) unsafe extern "C" fn wcscmp(a: *const u16, b: *const u16) -> i32 {
-    // SAFETY: per the contract; neither is read past its terminator.
-    unsafe { crt::strncmp(characters(a), characters(b), usize::MAX) }
+    // SAFETY: caller guarantees `a` is NUL-terminated.
+    let ca = unsafe { characters(a) };
+    // SAFETY: caller guarantees `b` is NUL-terminated.
+    let cb = unsafe { characters(b) };
+    crt::strncmp(ca, cb, usize::MAX)
 }
 
 /// [`wcsrchr`](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/strrchr-wcsrchr-mbsrchr-mbsrchr-l):
@@ -394,10 +441,10 @@ pub(crate) unsafe extern "C" fn strcpy_s(
     size: usize,
     source: *const u8,
 ) -> i32 {
-    // SAFETY: per the contract: the rule writes below `size`.
+    // SAFETY: caller guarantees `destination` is writable for `size` bytes; rule writes `< size`.
     let write = (!destination.is_null())
-        .then_some(move |index: usize, c: u8| unsafe { destination.add(index).write(c) });
-    // SAFETY: per the contract.
+        .then_some(move |index: usize, c: u8| unsafe { destination.wrapping_add(index).write(c) });
+    // SAFETY: caller guarantees non-null `source` is NUL-terminated.
     let read = (!source.is_null()).then(|| unsafe { at(source) });
     crt::strcpy_s(write, size, read)
 }
@@ -411,13 +458,13 @@ pub(crate) unsafe extern "C" fn wcscpy_s(
     size: usize,
     source: *const u16,
 ) -> i32 {
-    // SAFETY: per the contract: the rule writes below `size`.
+    // SAFETY: caller guarantees `destination` is writable for `size` units; rule writes `< size`.
     let write = (!destination.is_null()).then_some(move |index: usize, c: u16| unsafe {
-        destination.add(index).write_unaligned(c)
+        destination.wrapping_add(index).write_unaligned(c)
     });
-    // SAFETY: per the contract.
+    // SAFETY: caller guarantees non-null `source` is NUL-terminated.
     let read = (!source.is_null())
-        .then_some(move |index: usize| unsafe { source.add(index).read_unaligned() });
+        .then_some(move |index: usize| unsafe { source.wrapping_add(index).read_unaligned() });
     crt::strcpy_s(write, size, read)
 }
 
@@ -438,13 +485,16 @@ unsafe fn swap_bytes(a: *mut u8, b: *mut u8, width: usize) {
         return;
     }
     for i in 0..width {
-        // SAFETY: per the contract.
-        unsafe {
-            let x = a.add(i).read();
-            let y = b.add(i).read();
-            a.add(i).write(y);
-            b.add(i).write(x);
-        }
+        let pa = a.wrapping_add(i);
+        let pb = b.wrapping_add(i);
+        // SAFETY: caller guarantees `a` is readable for `width` bytes.
+        let x = unsafe { pa.read() };
+        // SAFETY: caller guarantees `b` is readable for `width` bytes.
+        let y = unsafe { pb.read() };
+        // SAFETY: caller guarantees `a` is writable for `width` bytes.
+        unsafe { pa.write(y) };
+        // SAFETY: caller guarantees `b` is writable for `width` bytes.
+        unsafe { pb.write(x) };
     }
 }
 
@@ -640,8 +690,10 @@ pub(crate) unsafe extern "C" fn bsearch_s(
 /// `a` and `b` are NUL-terminated byte strings.
 pub(crate) unsafe extern "C" fn strcmp(mut a: *const u8, mut b: *const u8) -> i32 {
     loop {
-        // SAFETY: per the contract.
-        let (x, y) = unsafe { (a.read(), b.read()) };
+        // SAFETY: caller guarantees `a` is NUL-terminated.
+        let x = unsafe { a.read() };
+        // SAFETY: caller guarantees `b` is NUL-terminated.
+        let y = unsafe { b.read() };
         if x != y {
             return i32::from(x) - i32::from(y);
         }
@@ -675,46 +727,46 @@ pub(crate) unsafe extern "C" fn _wtoi(mut s: *const u16) -> i32 {
     if s.is_null() {
         return 0;
     }
-    // SAFETY: per the contract.
-    unsafe {
-        loop {
-            let c = s.read_unaligned();
-            if matches!(c, 0x20 | 0x09..=0x0D) {
-                s = s.add(1);
-            } else {
-                break;
-            }
+    loop {
+        // SAFETY: caller guarantees `s` is NUL-terminated UTF-16.
+        let c = unsafe { s.read_unaligned() };
+        if matches!(c, 0x20 | 0x09..=0x0D) {
+            s = s.wrapping_add(1);
+        } else {
+            break;
         }
-        let neg = match s.read_unaligned() {
-            0x2D => {
-                s = s.add(1);
-                true
-            }
-            0x2B => {
-                s = s.add(1);
-                false
-            }
-            _ => false,
-        };
-        let mut acc = 0i64;
-        loop {
-            let c = s.read_unaligned();
-            if !(u16::from(b'0')..=u16::from(b'9')).contains(&c) {
-                break;
-            }
-            acc = acc
-                .saturating_mul(10)
-                .saturating_add(i64::from(c - u16::from(b'0')));
-            s = s.add(1);
+    }
+    // SAFETY: caller guarantees `s` is NUL-terminated UTF-16.
+    let neg = match unsafe { s.read_unaligned() } {
+        0x2D => {
+            s = s.wrapping_add(1);
+            true
         }
-        let signed = if neg { -acc } else { acc };
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "clamped to i32::MIN..=i32::MAX"
-        )]
-        {
-            signed.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+        0x2B => {
+            s = s.wrapping_add(1);
+            false
         }
+        _ => false,
+    };
+    let mut acc = 0i64;
+    loop {
+        // SAFETY: caller guarantees `s` is NUL-terminated UTF-16.
+        let c = unsafe { s.read_unaligned() };
+        if !(u16::from(b'0')..=u16::from(b'9')).contains(&c) {
+            break;
+        }
+        acc = acc
+            .saturating_mul(10)
+            .saturating_add(i64::from(c - u16::from(b'0')));
+        s = s.wrapping_add(1);
+    }
+    let signed = if neg { -acc } else { acc };
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "clamped to i32::MIN..=i32::MAX"
+    )]
+    {
+        signed.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
     }
 }
 
@@ -748,16 +800,15 @@ pub(crate) unsafe extern "C" fn _wcslwr(s: *mut u16) -> *mut u16 {
         return s;
     }
     let mut p = s;
-    // SAFETY: per the contract.
-    unsafe {
-        loop {
-            let c = p.read_unaligned();
-            if c == 0 {
-                break;
-            }
-            p.write_unaligned(towlower(c));
-            p = p.add(1);
+    loop {
+        // SAFETY: caller guarantees `s` is NUL-terminated UTF-16.
+        let c = unsafe { p.read_unaligned() };
+        if c == 0 {
+            break;
         }
+        // SAFETY: caller guarantees `s` is writable up to its NUL terminator.
+        unsafe { p.write_unaligned(towlower(c)) };
+        p = p.wrapping_add(1);
     }
     s
 }
@@ -772,16 +823,15 @@ pub(crate) unsafe extern "C" fn _wcsupr(s: *mut u16) -> *mut u16 {
         return s;
     }
     let mut p = s;
-    // SAFETY: per the contract.
-    unsafe {
-        loop {
-            let c = p.read_unaligned();
-            if c == 0 {
-                break;
-            }
-            p.write_unaligned(towupper(c));
-            p = p.add(1);
+    loop {
+        // SAFETY: caller guarantees `s` is NUL-terminated UTF-16.
+        let c = unsafe { p.read_unaligned() };
+        if c == 0 {
+            break;
         }
+        // SAFETY: caller guarantees `s` is writable up to its NUL terminator.
+        unsafe { p.write_unaligned(towupper(c)) };
+        p = p.wrapping_add(1);
     }
     s
 }
@@ -807,16 +857,16 @@ pub(crate) unsafe extern "C" fn wcscspn(s: *const u16, reject: *const u16) -> us
     }
     let mut len = 0usize;
     loop {
-        // SAFETY: per the contract.
-        let ch = unsafe { s.add(len).read_unaligned() };
+        // SAFETY: caller guarantees `s` is NUL-terminated UTF-16.
+        let ch = unsafe { s.wrapping_add(len).read_unaligned() };
         if ch == 0 {
             return len;
         }
         if !reject.is_null() {
             let mut j = 0usize;
             loop {
-                // SAFETY: per the contract.
-                let r = unsafe { reject.add(j).read_unaligned() };
+                // SAFETY: caller guarantees `reject` is NUL-terminated UTF-16.
+                let r = unsafe { reject.wrapping_add(j).read_unaligned() };
                 if r == 0 {
                     break;
                 }
@@ -840,16 +890,16 @@ pub(crate) unsafe extern "C" fn wcsspn(s: *const u16, accept: *const u16) -> usi
     }
     let mut len = 0usize;
     loop {
-        // SAFETY: per the contract.
-        let ch = unsafe { s.add(len).read_unaligned() };
+        // SAFETY: caller guarantees `s` is NUL-terminated UTF-16.
+        let ch = unsafe { s.wrapping_add(len).read_unaligned() };
         if ch == 0 {
             return len;
         }
         let mut found = false;
         let mut j = 0usize;
         loop {
-            // SAFETY: per the contract.
-            let a = unsafe { accept.add(j).read_unaligned() };
+            // SAFETY: caller guarantees `accept` is NUL-terminated UTF-16.
+            let a = unsafe { accept.wrapping_add(j).read_unaligned() };
             if a == 0 {
                 break;
             }
@@ -877,8 +927,8 @@ pub(crate) unsafe extern "C" fn wcstoul(s: *const u16, end: *mut *mut u16, mut b
     let mut i = 0usize;
     // Skip leading whitespace.
     loop {
-        // SAFETY: per the contract.
-        let c = unsafe { s.add(i).read_unaligned() };
+        // SAFETY: caller guarantees `s` is NUL-terminated UTF-16.
+        let c = unsafe { s.wrapping_add(i).read_unaligned() };
         if matches!(c, 0x20 | 0x09..=0x0D) {
             i += 1;
         } else {
@@ -886,8 +936,8 @@ pub(crate) unsafe extern "C" fn wcstoul(s: *const u16, end: *mut *mut u16, mut b
         }
     }
     let mut neg = false;
-    // SAFETY: per the contract.
-    let sign = unsafe { s.add(i).read_unaligned() };
+    // SAFETY: caller guarantees `s` is NUL-terminated UTF-16.
+    let sign = unsafe { s.wrapping_add(i).read_unaligned() };
     if sign == u16::from(b'-') {
         neg = true;
         i += 1;
@@ -895,11 +945,11 @@ pub(crate) unsafe extern "C" fn wcstoul(s: *const u16, end: *mut *mut u16, mut b
         i += 1;
     }
     if base == 0 {
-        // SAFETY: per the contract.
-        let c0 = unsafe { s.add(i).read_unaligned() };
+        // SAFETY: caller guarantees `s` is NUL-terminated UTF-16.
+        let c0 = unsafe { s.wrapping_add(i).read_unaligned() };
         if c0 == u16::from(b'0') {
-            // SAFETY: per the contract.
-            let c1 = unsafe { s.add(i + 1).read_unaligned() };
+            // SAFETY: `c0 != 0`, so `s[i + 1]` is readable within `s`.
+            let c1 = unsafe { s.wrapping_add(i + 1).read_unaligned() };
             if c1 == u16::from(b'x') || c1 == u16::from(b'X') {
                 base = 16;
                 i += 2;
@@ -910,11 +960,11 @@ pub(crate) unsafe extern "C" fn wcstoul(s: *const u16, end: *mut *mut u16, mut b
             base = 10;
         }
     } else if base == 16 {
-        // SAFETY: per the contract.
-        let c0 = unsafe { s.add(i).read_unaligned() };
+        // SAFETY: caller guarantees `s` is NUL-terminated UTF-16.
+        let c0 = unsafe { s.wrapping_add(i).read_unaligned() };
         if c0 == u16::from(b'0') {
-            // SAFETY: per the contract.
-            let c1 = unsafe { s.add(i + 1).read_unaligned() };
+            // SAFETY: `c0 != 0`, so `s[i + 1]` is readable within `s`.
+            let c1 = unsafe { s.wrapping_add(i + 1).read_unaligned() };
             if c1 == u16::from(b'x') || c1 == u16::from(b'X') {
                 i += 2;
             }
@@ -922,7 +972,7 @@ pub(crate) unsafe extern "C" fn wcstoul(s: *const u16, end: *mut *mut u16, mut b
     }
     if !(2..=36).contains(&base) {
         if !end.is_null() {
-            // SAFETY: per the contract.
+            // SAFETY: caller guarantees non-null `end` is writable.
             unsafe { end.write_unaligned(s.cast_mut()) };
         }
         return 0;
@@ -932,8 +982,8 @@ pub(crate) unsafe extern "C" fn wcstoul(s: *const u16, end: *mut *mut u16, mut b
     let mut acc: u64 = 0;
     let mut overflow = false;
     loop {
-        // SAFETY: per the contract.
-        let c = unsafe { s.add(i).read_unaligned() };
+        // SAFETY: caller guarantees `s` is NUL-terminated UTF-16.
+        let c = unsafe { s.wrapping_add(i).read_unaligned() };
         let digit = match u8::try_from(c) {
             Ok(b @ b'0'..=b'9') => u32::from(b - b'0'),
             Ok(b @ b'a'..=b'z') => u32::from(b - b'a' + 10),
@@ -954,10 +1004,9 @@ pub(crate) unsafe extern "C" fn wcstoul(s: *const u16, end: *mut *mut u16, mut b
         let end_ptr = if i == start_digits {
             s.cast_mut()
         } else {
-            // SAFETY: `i` does not exceed the NUL terminator.
-            unsafe { s.add(i).cast_mut() }
+            s.wrapping_add(i).cast_mut()
         };
-        // SAFETY: per the contract.
+        // SAFETY: caller guarantees non-null `end` is writable.
         unsafe { end.write_unaligned(end_ptr) };
     }
     if overflow {
@@ -1066,13 +1115,12 @@ pub(crate) unsafe extern "C" fn _itoa_s(value: i32, buf: *mut u8, size: usize, r
         unsafe { buf.write(0) };
         return ERANGE;
     }
-    // SAFETY: `buf` holds at least `len + 1` bytes.
-    unsafe {
-        for i in 0..len {
-            buf.add(i).write(digits[len - 1 - i]);
-        }
-        buf.add(len).write(0);
+    for i in 0..len {
+        // SAFETY: `i < len < size`, within caller's writable `buf`.
+        unsafe { buf.wrapping_add(i).write(digits[len - 1 - i]) };
     }
+    // SAFETY: `len + 1 <= size`, so the NUL slot at `len` is writable.
+    unsafe { buf.wrapping_add(len).write(0) };
     0
 }
 
@@ -1123,13 +1171,12 @@ pub(crate) unsafe extern "C" fn _i64tow_s(
         unsafe { buf.write_unaligned(0) };
         return ERANGE;
     }
-    // SAFETY: `buf` holds at least `len + 1` code units.
-    unsafe {
-        for i in 0..len {
-            buf.add(i).write_unaligned(digits[len - 1 - i]);
-        }
-        buf.add(len).write_unaligned(0);
+    for i in 0..len {
+        // SAFETY: `i < len < size`, within caller's writable `buf`.
+        unsafe { buf.wrapping_add(i).write_unaligned(digits[len - 1 - i]) };
     }
+    // SAFETY: `len + 1 <= size`, so the NUL slot at `len` is writable.
+    unsafe { buf.wrapping_add(len).write_unaligned(0) };
     0
 }
 
@@ -1146,20 +1193,20 @@ pub(crate) unsafe extern "C" fn strncpy(
     count: usize,
 ) -> *mut u8 {
     let mut i = 0usize;
-    // SAFETY: per caller contract.
-    unsafe {
-        while i < count {
-            let b = source.add(i).read();
-            destination.add(i).write(b);
-            i += 1;
-            if b == 0 {
-                break;
-            }
+    while i < count {
+        // SAFETY: `i < count`, before `source` ends or reaches `count`.
+        let b = unsafe { source.wrapping_add(i).read() };
+        // SAFETY: `i < count`, within caller's writable `destination`.
+        unsafe { destination.wrapping_add(i).write(b) };
+        i += 1;
+        if b == 0 {
+            break;
         }
-        while i < count {
-            destination.add(i).write(0);
-            i += 1;
-        }
+    }
+    while i < count {
+        // SAFETY: `i < count`, within caller's writable `destination`.
+        unsafe { destination.wrapping_add(i).write(0) };
+        i += 1;
     }
     destination
 }
@@ -1176,23 +1223,24 @@ pub(crate) unsafe extern "C" fn strncat(
     source: *const u8,
     count: usize,
 ) -> *mut u8 {
-    // SAFETY: per caller contract.
-    unsafe {
-        let mut end = destination;
-        while end.read() != 0 {
-            end = end.add(1);
-        }
-        let mut i = 0usize;
-        while i < count {
-            let b = source.add(i).read();
-            if b == 0 {
-                break;
-            }
-            end.add(i).write(b);
-            i += 1;
-        }
-        end.add(i).write(0);
+    let mut end = destination;
+    // SAFETY: caller guarantees `destination` is NUL-terminated.
+    while unsafe { end.read() } != 0 {
+        end = end.wrapping_add(1);
     }
+    let mut i = 0usize;
+    while i < count {
+        // SAFETY: `i < count`, before `source` ends or reaches `count`.
+        let b = unsafe { source.wrapping_add(i).read() };
+        if b == 0 {
+            break;
+        }
+        // SAFETY: caller guarantees `destination` has room for `count + 1` appended bytes.
+        unsafe { end.wrapping_add(i).write(b) };
+        i += 1;
+    }
+    // SAFETY: caller guarantees `destination` has room for the trailing NUL byte.
+    unsafe { end.wrapping_add(i).write(0) };
     destination
 }
 
@@ -1208,20 +1256,20 @@ pub(crate) unsafe extern "C" fn wcsncpy(
     count: usize,
 ) -> *mut u16 {
     let mut i = 0usize;
-    // SAFETY: per caller contract.
-    unsafe {
-        while i < count {
-            let c = source.add(i).read_unaligned();
-            destination.add(i).write_unaligned(c);
-            i += 1;
-            if c == 0 {
-                break;
-            }
+    while i < count {
+        // SAFETY: `i < count`, before `source` ends or reaches `count`.
+        let c = unsafe { source.wrapping_add(i).read_unaligned() };
+        // SAFETY: `i < count`, within caller's writable `destination`.
+        unsafe { destination.wrapping_add(i).write_unaligned(c) };
+        i += 1;
+        if c == 0 {
+            break;
         }
-        while i < count {
-            destination.add(i).write_unaligned(0);
-            i += 1;
-        }
+    }
+    while i < count {
+        // SAFETY: `i < count`, within caller's writable `destination`.
+        unsafe { destination.wrapping_add(i).write_unaligned(0) };
+        i += 1;
     }
     destination
 }

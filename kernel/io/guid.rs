@@ -12,8 +12,6 @@
 use super::device::DevPtr;
 use super::stack;
 use crate::memory::pool;
-use crate::object::object;
-use crate::rtl;
 use alloc::vec::Vec;
 use core::ffi::c_void;
 use nk_ntabi::io::*;
@@ -26,6 +24,7 @@ const STATUS_BUFFER_OVERFLOW: NTSTATUS = 0x8000_0005_u32 as NTSTATUS;
 const TAG: u32 = u32::from_le_bytes(*b"IoVg");
 /// `MOUNTMGR_MOUNT_POINT`: three offset-and-length pairs.
 const MOUNT_POINT: usize = 0x18;
+const MOUNT_POINT_U32: u32 = 0x18;
 
 /// Send `METHOD_BUFFERED` control `code` to `dev` and wait: returns status and
 /// bytes written into `output`.
@@ -42,28 +41,15 @@ fn mount_point_of(
     name: &[u16],
     mut predicate: impl FnMut(&[u16]) -> Option<Vec<u16>>,
 ) -> Result<Vec<u16>, NTSTATUS> {
-    let mut manager: Vec<u16> = "\\Device\\MountPointManager".encode_utf16().collect();
-    let manager = UNICODE_STRING {
-        Length: (manager.len() * 2) as u16,
-        MaximumLength: (manager.len() * 2) as u16,
-        Buffer: manager.as_mut_ptr(),
+    let (file_ref, device) =
+        super::file::get_device_object_pointer("\\Device\\MountPointManager", 0x80)?;
+    let _hold_file = file_ref;
+    let Ok(name_bytes) = u16::try_from(name.len().saturating_mul(2)) else {
+        return Err(STATUS_NAME_TOO_LONG);
     };
-    let (mut file, mut device) = (core::ptr::null_mut(), core::ptr::null_mut());
-    // SAFETY: the name and the two outputs are locals.
-    let status = unsafe {
-        super::file::IoGetDeviceObjectPointer(
-            &raw const manager,
-            0x80,
-            &raw mut file,
-            &raw mut device,
-        )
-    };
-    if !nt_success(status) {
-        return Err(status);
-    }
     let mut input = alloc::vec![0u8; MOUNT_POINT + name.len() * 2];
-    input[16..20].copy_from_slice(&(MOUNT_POINT as u32).to_le_bytes());
-    input[20..22].copy_from_slice(&((name.len() * 2) as u16).to_le_bytes());
+    input[16..20].copy_from_slice(&MOUNT_POINT_U32.to_le_bytes());
+    input[20..22].copy_from_slice(&name_bytes.to_le_bytes());
     for (i, c) in name.iter().enumerate() {
         input[MOUNT_POINT + 2 * i..MOUNT_POINT + 2 * i + 2].copy_from_slice(&c.to_le_bytes());
     }
@@ -76,8 +62,7 @@ fn mount_point_of(
         output = alloc::vec![0u8; size.max(8)];
         answer = control(&dev, IOCTL_MOUNTMGR_QUERY_POINTS, &input, &mut output);
     }
-    // SAFETY: the reference IoGetDeviceObjectPointer gave.
-    unsafe { object::dereference(file.cast()) };
+    drop(_hold_file);
     if !nt_success(answer.0) {
         return Err(answer.0);
     }
@@ -157,6 +142,45 @@ fn dos_name_of(name: &[u16]) -> Result<Vec<u16>, NTSTATUS> {
 }
 
 /// [`IoVolumeDeviceToGuidPath`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-iovolumedevicetoguidpath):
+/// Resolve `vol` to its `\??\Volume{...}` UTF-16 GUID path.
+pub(crate) fn volume_device_guid_path(vol: &DevPtr<'_>) -> Result<Vec<u16>, NTSTATUS> {
+    if !matches!(vol.device_type(), 0x02 | 0x07 | 0x1F | 0x24) {
+        return Err(STATUS_INVALID_PARAMETER);
+    }
+    let mut output = [0u8; 0x200];
+    let (status, _) = control(vol, IOCTL_MOUNTDEV_QUERY_DEVICE_NAME, &[], &mut output);
+    if !nt_success(status) {
+        return Err(status);
+    }
+    let length = usize::from(u16::from_le_bytes([output[0], output[1]]).min(0x1FE));
+    let name: Vec<u16> = output[2..2 + length]
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&b| u16::from_le_bytes(b))
+        .collect();
+    guid_path_of(&name)
+}
+
+/// Resolve `vol` to its volume `GUID`.
+pub(crate) fn volume_device_to_guid(vol: &DevPtr<'_>) -> Result<nk_ntabi::ex::GUID, NTSTATUS> {
+    let link = volume_device_guid_path(vol)?;
+    // The braces and what is between them, after `\??\Volume`.
+    let skip = 10usize.min(link.len());
+    let Some((data1, data2, data3, data4)) =
+        nk_rtl::convert::guid_from_text(link[skip..].iter().copied())
+    else {
+        return Err(STATUS_INVALID_PARAMETER);
+    };
+    Ok(nk_ntabi::ex::GUID {
+        Data1: data1,
+        Data2: data2,
+        Data3: data3,
+        Data4: data4,
+    })
+}
+
+/// [`IoVolumeDeviceToGuidPath`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-iovolumedevicetoguidpath):
 /// the volume's `\??\Volume{...}` name, in pool the caller frees.
 ///
 /// # Safety
@@ -166,39 +190,28 @@ pub(crate) unsafe extern "C" fn IoVolumeDeviceToGuidPath(
     path: *mut UNICODE_STRING,
 ) -> NTSTATUS {
     // SAFETY: per the contract.
-    unsafe {
-        let vol = DevPtr::from_raw(volume);
-        if !matches!(vol.device_type(), 0x02 | 0x07 | 0x1F | 0x24) {
-            return STATUS_INVALID_PARAMETER;
-        }
-        let mut output = [0u8; 0x200];
-        let (status, _) = control(&vol, IOCTL_MOUNTDEV_QUERY_DEVICE_NAME, &[], &mut output);
-        if !nt_success(status) {
-            return status;
-        }
-        let length = usize::from(u16::from_le_bytes([output[0], output[1]]).min(0x1FE));
-        let name: Vec<u16> = output[2..2 + length]
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|&b| u16::from_le_bytes(b))
-            .collect();
-        let link = match guid_path_of(&name) {
-            Ok(link) => link,
-            Err(status) => return status,
-        };
-        let buffer = pool::alloc(link.len() * 2, TAG).cast::<u16>();
-        if buffer.is_null() {
-            return STATUS_INSUFFICIENT_RESOURCES;
-        }
-        core::ptr::copy_nonoverlapping(link.as_ptr(), buffer, link.len());
-        path.write(UNICODE_STRING {
-            Length: (link.len() * 2) as u16,
-            MaximumLength: (link.len() * 2) as u16,
-            Buffer: buffer,
-        });
-        STATUS_SUCCESS
+    let vol = unsafe { DevPtr::from_raw(volume) };
+    let link = match volume_device_guid_path(&vol) {
+        Ok(link) => link,
+        Err(status) => return status,
+    };
+    let Ok(byte_len) = u16::try_from(link.len().saturating_mul(2)) else {
+        return STATUS_NAME_TOO_LONG;
+    };
+    let buffer = pool::alloc(link.len() * 2, TAG).cast::<u16>();
+    if buffer.is_null() {
+        return STATUS_INSUFFICIENT_RESOURCES;
     }
+    // SAFETY: `buffer` is freshly allocated for `link.len()` UTF-16 units and does not overlap `link`.
+    unsafe { core::ptr::copy_nonoverlapping(link.as_ptr(), buffer, link.len()) };
+    let out = UNICODE_STRING {
+        Length: byte_len,
+        MaximumLength: byte_len,
+        Buffer: buffer,
+    };
+    // SAFETY: caller guarantees `path` points to writable `UNICODE_STRING` storage.
+    unsafe { path.write(out) };
+    STATUS_SUCCESS
 }
 
 /// [`IoVolumeDeviceToGuid`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-iovolumedevicetoguid):
@@ -206,27 +219,20 @@ pub(crate) unsafe extern "C" fn IoVolumeDeviceToGuidPath(
 ///
 /// # Safety
 /// `volume` is a live device; `guid` is writable. At `PASSIVE_LEVEL`.
+#[deprecated(note = "NT export shim; interior code must call `io::guid::volume_device_to_guid`")]
 pub(crate) unsafe extern "C" fn IoVolumeDeviceToGuid(
     volume: *mut DEVICE_OBJECT,
     guid: *mut c_void,
 ) -> NTSTATUS {
     // SAFETY: per the contract.
-    unsafe {
-        let mut path = nk_pod::zeroed::<UNICODE_STRING>();
-        let status = IoVolumeDeviceToGuidPath(volume, &raw mut path);
-        if !nt_success(status) {
-            return status;
+    let vol = unsafe { DevPtr::from_raw(volume) };
+    match volume_device_to_guid(&vol) {
+        Ok(g) => {
+            // SAFETY: per the contract.
+            unsafe { guid.cast::<nk_ntabi::ex::GUID>().write_unaligned(g) };
+            STATUS_SUCCESS
         }
-        // The braces and what is between them, after `\??\Volume`.
-        let skip = 10usize.min(usize::from(path.Length) / 2);
-        let braced = UNICODE_STRING {
-            Length: path.Length - (skip * 2) as u16,
-            MaximumLength: path.Length - (skip * 2) as u16,
-            Buffer: path.Buffer.add(skip),
-        };
-        let status = rtl::counted::RtlGUIDFromString(&raw const braced, guid.cast());
-        pool::free(path.Buffer.cast()).ok();
-        status
+        Err(status) => status,
     }
 }
 
@@ -243,51 +249,59 @@ pub(crate) unsafe extern "C" fn IoVolumeDeviceToDosName(
     if volume.is_null() || dos_name.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    // SAFETY: per the contract.
-    unsafe {
-        let vol = DevPtr::from_raw(volume);
-        if !matches!(vol.device_type(), 0x02 | 0x07 | 0x1F | 0x24) {
-            return STATUS_INVALID_PARAMETER;
-        }
-        let mut output = [0u8; 0x200];
-        let (status, _) = control(&vol, IOCTL_MOUNTDEV_QUERY_DEVICE_NAME, &[], &mut output);
-        if !nt_success(status) {
-            return status;
-        }
-        let length = usize::from(u16::from_le_bytes([output[0], output[1]]).min(0x1FE));
-        let name: Vec<u16> = output[2..2 + length]
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|&b| u16::from_le_bytes(b))
-            .collect();
-        let chosen = match dos_name_of(&name) {
-            Ok(dos) => dos,
-            Err(_) => match guid_path_of(&name) {
-                Ok(mut guid) => {
-                    // Convert `\??\Volume{...}` to `\\?\Volume{...}` per Windows.
-                    if guid.len() >= 4 && guid[0] == u16::from(b'\\') && guid[1] == u16::from(b'?')
-                    {
-                        guid[1] = u16::from(b'\\');
-                        guid[2] = u16::from(b'?');
-                    }
-                    guid
-                }
-                Err(st) => return st,
-            },
-        };
-        let bytes = (chosen.len() + 1) * 2;
-        let buffer = pool::alloc(bytes, TAG).cast::<u16>();
-        if buffer.is_null() {
-            return STATUS_INSUFFICIENT_RESOURCES;
-        }
-        core::ptr::copy_nonoverlapping(chosen.as_ptr(), buffer, chosen.len());
-        buffer.add(chosen.len()).write(0);
-        dos_name.write(UNICODE_STRING {
-            Length: (chosen.len() * 2) as u16,
-            MaximumLength: bytes as u16,
-            Buffer: buffer,
-        });
-        STATUS_SUCCESS
+    // SAFETY: caller guarantees `volume` points to a live `DEVICE_OBJECT`.
+    let vol = unsafe { DevPtr::from_raw(volume) };
+    if !matches!(vol.device_type(), 0x02 | 0x07 | 0x1F | 0x24) {
+        return STATUS_INVALID_PARAMETER;
     }
+    let mut output = [0u8; 0x200];
+    let (status, _) = control(&vol, IOCTL_MOUNTDEV_QUERY_DEVICE_NAME, &[], &mut output);
+    if !nt_success(status) {
+        return status;
+    }
+    let length = usize::from(u16::from_le_bytes([output[0], output[1]]).min(0x1FE));
+    let name: Vec<u16> = output[2..2 + length]
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&b| u16::from_le_bytes(b))
+        .collect();
+    let chosen = match dos_name_of(&name) {
+        Ok(dos) => dos,
+        Err(_) => match guid_path_of(&name) {
+            Ok(mut guid) => {
+                // Convert `\??\Volume{...}` to `\\?\Volume{...}` per Windows.
+                if guid.len() >= 4 && guid[0] == u16::from(b'\\') && guid[1] == u16::from(b'?') {
+                    guid[1] = u16::from(b'\\');
+                    guid[2] = u16::from(b'?');
+                }
+                guid
+            }
+            Err(st) => return st,
+        },
+    };
+    let bytes = (chosen.len() + 1) * 2;
+    let Ok(len_u16) = u16::try_from(chosen.len().saturating_mul(2)) else {
+        return STATUS_NAME_TOO_LONG;
+    };
+    let Ok(max_u16) = u16::try_from(bytes) else {
+        return STATUS_NAME_TOO_LONG;
+    };
+    let buffer = pool::alloc(bytes, TAG).cast::<u16>();
+    if buffer.is_null() {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    // SAFETY: `buffer` is freshly allocated for `chosen.len() + 1` UTF-16 units and does not overlap `chosen`.
+    unsafe { core::ptr::copy_nonoverlapping(chosen.as_ptr(), buffer, chosen.len()) };
+    let term = buffer.wrapping_add(chosen.len());
+    // SAFETY: `term` points to the trailing NUL slot within the freshly allocated `buffer`.
+    unsafe { term.write(0) };
+    let out = UNICODE_STRING {
+        Length: len_u16,
+        MaximumLength: max_u16,
+        Buffer: buffer,
+    };
+    // SAFETY: caller guarantees non-null `dos_name` points to writable `UNICODE_STRING` storage.
+    unsafe { dos_name.write(out) };
+    STATUS_SUCCESS
 }

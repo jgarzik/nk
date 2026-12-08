@@ -5,7 +5,6 @@
 kernel/alpc/attr.rs
 kernel/alpc/lpc.rs
 kernel/alpc/mod.rs
-kernel/alpc/msg.rs
 kernel/alpc/port.rs
 kernel/arch/aarch64/atomic.rs
 kernel/arch/aarch64/bytes.rs

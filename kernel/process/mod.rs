@@ -41,21 +41,33 @@ pub(crate) fn register_object_types() {
             delete: Some(process::deleted),
             ..Default::default()
         });
+    }
+    // SAFETY: called once during single-threaded early boot before concurrent object creation.
+    unsafe {
         object::SILO_CONTEXT_PAGED_TYPE.register_procedures(TypeProcedures {
             delete: Some(silo::context_deleted),
             own_front: silo::CONTEXT_RECORD,
             ..Default::default()
         });
+    }
+    // SAFETY: called once during single-threaded early boot before concurrent object creation.
+    unsafe {
         object::SILO_CONTEXT_NONPAGED_TYPE.register_procedures(TypeProcedures {
             delete: Some(silo::context_deleted),
             own_front: silo::CONTEXT_RECORD,
             ..Default::default()
         });
+    }
+    // SAFETY: called once during single-threaded early boot before concurrent object creation.
+    unsafe {
         object::Kind::<job::Job>::new().register(TypeProcedures {
             delete: Some(job::deleted),
             close: Some(job::closing),
             ..Default::default()
         });
+    }
+    // SAFETY: called once during single-threaded early boot before concurrent object creation.
+    unsafe {
         object::WINDOW_STATION_TYPE.register_procedures(TypeProcedures {
             open: Some(win32::winsta::open),
             close: Some(win32::winsta::close),
@@ -64,6 +76,9 @@ pub(crate) fn register_object_types() {
             okay_to_close: Some(win32::winsta::okay_to_close),
             ..Default::default()
         });
+    }
+    // SAFETY: called once during single-threaded early boot before concurrent object creation.
+    unsafe {
         object::DESKTOP_TYPE.register_procedures(TypeProcedures {
             open: Some(win32::desktop::open),
             close: Some(win32::desktop::close),
@@ -71,6 +86,9 @@ pub(crate) fn register_object_types() {
             okay_to_close: Some(win32::desktop::okay_to_close),
             ..Default::default()
         });
+    }
+    // SAFETY: called once during single-threaded early boot before concurrent object creation.
+    unsafe {
         object::COMPOSITION_TYPE.register_procedures(TypeProcedures {
             open: Some(win32::composition::open),
             close: Some(win32::composition::close),
@@ -78,6 +96,9 @@ pub(crate) fn register_object_types() {
             okay_to_close: Some(win32::composition::okay_to_close),
             ..Default::default()
         });
+    }
+    // SAFETY: called once during single-threaded early boot before concurrent object creation.
+    unsafe {
         object::RAW_INPUT_MANAGER_TYPE.register_procedures(TypeProcedures {
             open: Some(win32::raw_input::open),
             close: Some(win32::raw_input::close),
@@ -85,6 +106,9 @@ pub(crate) fn register_object_types() {
             okay_to_close: Some(win32::raw_input::okay_to_close),
             ..Default::default()
         });
+    }
+    // SAFETY: called once during single-threaded early boot before concurrent object creation.
+    unsafe {
         object::CORE_MESSAGING_TYPE.register_procedures(TypeProcedures {
             open: Some(win32::core_messaging::open),
             close: Some(win32::core_messaging::close),
@@ -92,6 +116,9 @@ pub(crate) fn register_object_types() {
             okay_to_close: Some(win32::core_messaging::okay_to_close),
             ..Default::default()
         });
+    }
+    // SAFETY: called once during single-threaded early boot before concurrent object creation.
+    unsafe {
         object::ACTIVATION_TYPE.register_procedures(TypeProcedures {
             open: Some(win32::activation::open),
             close: Some(win32::activation::close),
@@ -177,15 +204,12 @@ pub(crate) fn terminate_thread(
     Ok(NtSuccess::SUCCESS)
 }
 
-/// [`PsCreateSystemThread`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-pscreatesystemthread).
-/// The handle is a kernel handle whatever the object attributes say:
-/// there is no other kind, and it is granted the access asked for.
-/// Attributes, process and client id are not looked at.
+/// Create a system thread and optionally write its handle and `CLIENT_ID`.
 ///
 /// # Safety
-/// `thread_handle` points to room for a handle; `start_routine` may be
-/// called with `start_context` in a new thread.
-pub(crate) unsafe extern "C" fn PsCreateSystemThread(
+/// `thread_handle`, `object_attributes`, `client_id` are null or valid kernel
+/// pointers; `start_routine` may be called with `start_context` in a new thread.
+pub(crate) unsafe fn create_system_thread_raw(
     thread_handle: *mut *mut c_void,
     desired_access: u32,
     object_attributes: *mut c_void,
@@ -197,17 +221,13 @@ pub(crate) unsafe extern "C" fn PsCreateSystemThread(
     let Some(routine) = start_routine else {
         return STATUS_INVALID_PARAMETER;
     };
-    // SAFETY: `PsCreateSystemThread` is a kernel DDI; `object_attributes` is
-    // null or a valid kernel-mode `OBJECT_ATTRIBUTES` pointer.
-    let (rq, oa_attrs) = unsafe {
-        (
-            capture::Requestor::kernel(),
-            if !object_attributes.is_null() {
-                (*object_attributes.cast::<nk_ntabi::ob::OBJECT_ATTRIBUTES>()).Attributes
-            } else {
-                0
-            },
-        )
+    // SAFETY: `create_system_thread_raw` is kernel-mode.
+    let rq = unsafe { capture::Requestor::kernel() };
+    let oa_attrs = if !object_attributes.is_null() {
+        // SAFETY: caller guarantees non-null `object_attributes` points to a kernel `OBJECT_ATTRIBUTES`.
+        unsafe { (*object_attributes.cast::<OBJECT_ATTRIBUTES>()).Attributes }
+    } else {
+        0
     };
     let target_proc = if !process_handle.is_null() {
         match handle::lookup::<process::Process, handle::NoAccess>(
@@ -225,36 +245,38 @@ pub(crate) unsafe extern "C" fn PsCreateSystemThread(
     } else {
         handle::is_kernel_handle_open(&rq, oa_attrs)
     };
-    // SAFETY: per the contract.
-    unsafe {
-        create_system_thread(routine, start_context, |thread| {
-            let proc_body = if let Some(ref p) = target_proc {
-                thread::assign_process(&*thread.cast::<thread::Thread>(), p);
-                // System threads inside a user process (e.g. `win32k` RIT/MIT
-                // in `csrss.exe`) still carry `MISC_FLAG_SYSTEM_THREAD`.
-                (&*thread.cast::<thread::Thread>())
-                    .atomic_u32(nk_ntabi::thread::field::MISC_FLAGS)
-                    .fetch_or(
-                        nk_ntabi::thread::MISC_FLAG_SYSTEM_THREAD,
-                        core::sync::atomic::Ordering::AcqRel,
-                    );
-                p.as_ptr()
-            } else {
-                process::system()
+    let setup = |thread: *mut u8| {
+        // SAFETY: `create_system_thread` passes the newly created, live `Thread` body.
+        let th = unsafe { &*thread.cast::<thread::Thread>() };
+        let proc_pid = if let Some(ref p) = target_proc {
+            // SAFETY: `th` is an unstarted thread; assign it to `p` before scheduling.
+            unsafe { thread::assign_process(th, p) };
+            // System threads inside a user process (e.g. `win32k` RIT/MIT
+            // in `csrss.exe`) still carry `MISC_FLAG_SYSTEM_THREAD`.
+            th.atomic_u32(nk_ntabi::thread::field::MISC_FLAGS).fetch_or(
+                nk_ntabi::thread::MISC_FLAG_SYSTEM_THREAD,
+                core::sync::atomic::Ordering::AcqRel,
+            );
+            p.pid()
+        } else {
+            // SAFETY: `process::system()` is the forever-live System `EPROCESS`.
+            unsafe { &*process::system() }.pid()
+        };
+        if !client_id.is_null() {
+            let cid = client_id.cast::<CLIENT_ID>();
+            let cid_val = CLIENT_ID {
+                UniqueProcess: nk_ntabi::ob::Handle::from_u64(proc_pid),
+                UniqueThread: nk_ntabi::ob::Handle::from_usize(process::thread_tid(th)),
             };
-            if !client_id.is_null() {
-                let cid = client_id.cast::<CLIENT_ID>();
-                cid.write_unaligned(CLIENT_ID {
-                    UniqueProcess: nk_ntabi::ob::Handle::from_u64((&*proc_body).pid()),
-                    UniqueThread: nk_ntabi::ob::Handle::from_raw(process::PsGetThreadId(
-                        thread.cast(),
-                    )),
-                });
-            }
-            if thread_handle.is_null() {
-                return STATUS_SUCCESS;
-            }
-            match handle::open_with(
+            // SAFETY: caller guarantees non-null `client_id` is a valid writable kernel pointer.
+            unsafe { cid.write_unaligned(cid_val) };
+        }
+        if thread_handle.is_null() {
+            return STATUS_SUCCESS;
+        }
+        // SAFETY: `thread` is a live referenced object-manager thread body.
+        let open_res = unsafe {
+            handle::open_with(
                 thread,
                 desired_access,
                 nk_object::handles::Attributes {
@@ -262,21 +284,59 @@ pub(crate) unsafe extern "C" fn PsCreateSystemThread(
                     protect_from_close: false,
                 },
                 kernel_handle,
-            ) {
-                Ok(handle) => {
-                    thread_handle.write_unaligned(handle as *mut c_void);
-                    STATUS_SUCCESS
-                }
-                Err(status) => status,
+            )
+        };
+        match open_res {
+            Ok(handle) => {
+                // SAFETY: caller guarantees non-null `thread_handle` is writable.
+                unsafe { thread_handle.write_unaligned(handle as *mut c_void) };
+                STATUS_SUCCESS
             }
-        })
+            Err(status) => status,
+        }
+    };
+    // SAFETY: caller guarantees `routine` may be called with `start_context` in a new thread.
+    unsafe { create_system_thread(routine, start_context, setup) }
+}
+
+/// [`PsCreateSystemThread`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-pscreatesystemthread).
+/// The handle is a kernel handle whatever the object attributes say:
+/// there is no other kind, and it is granted the access asked for.
+/// Attributes, process and client id are not looked at.
+///
+/// # Safety
+/// `thread_handle` points to room for a handle; `start_routine` may be
+/// called with `start_context` in a new thread.
+#[deprecated(
+    note = "NT export shim; interior code must call `process::create_system_thread_raw` or `create_system_thread`"
+)]
+pub(crate) unsafe extern "C" fn PsCreateSystemThread(
+    thread_handle: *mut *mut c_void,
+    desired_access: u32,
+    object_attributes: *mut c_void,
+    process_handle: *mut c_void,
+    client_id: *mut c_void,
+    start_routine: Option<StartRoutine>,
+    start_context: *mut c_void,
+) -> NTSTATUS {
+    // SAFETY: caller upholds `thread_handle`, `object_attributes`, and `start_routine` contracts.
+    unsafe {
+        create_system_thread_raw(
+            thread_handle,
+            desired_access,
+            object_attributes,
+            process_handle,
+            client_id,
+            start_routine,
+            start_context,
+        )
     }
 }
 
 /// [`PsCreateSystemThreadEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-pscreatesystemthread):
 /// extended variant of [`PsCreateSystemThread`] (`vmbus.sys`). Optional
 /// `_attribute_list`, `_create_flags`, and `_silo` (NK runs only the host silo)
-/// are ignored; delegates directly to [`PsCreateSystemThread`].
+/// are ignored; delegates directly to [`create_system_thread_raw`].
 ///
 /// # Safety
 /// Same safety contract as [`PsCreateSystemThread`].
@@ -294,7 +354,7 @@ pub(crate) unsafe extern "C" fn PsCreateSystemThreadEx(
 ) -> NTSTATUS {
     // SAFETY: per caller contract.
     unsafe {
-        PsCreateSystemThread(
+        create_system_thread_raw(
             thread_handle,
             desired_access,
             object_attributes,
@@ -407,17 +467,14 @@ pub(crate) fn open_process(
     let tid = cid.UniqueThread.as_u64();
     let target = if tid != 0 {
         let th = cid::lookup_thread(tid)?;
-        // SAFETY: `th` holds a reference to a live `ETHREAD`.
-        let th_pid = unsafe { process::PsGetThreadProcessId(th.as_ptr()).addr() as u64 };
+        let th_pid = process::thread_pid(&th) as u64;
         if pid != 0 && th_pid != pid {
             return Err(nk_ntabi::nt_err!(STATUS_INVALID_CID));
         }
+        let p = process::thread_process(&th);
         // SAFETY: `th` holds a reference to a live `ETHREAD`, whose process stays
         // live at least as long as the thread.
-        unsafe {
-            let p = process::thread_process(&*th.as_ptr());
-            object::ObRef::new_typed(p)
-        }
+        unsafe { object::ObRef::new_typed(p) }
     } else {
         cid::lookup_process(pid)?
     };
@@ -461,8 +518,7 @@ pub(crate) fn open_thread(
     let tid = cid.UniqueThread.as_u64();
     let target = cid::lookup_thread(tid)?;
     if pid != 0 {
-        // SAFETY: `target` holds a reference to a live `ETHREAD`.
-        let th_pid = unsafe { process::PsGetThreadProcessId(target.as_ptr()).addr() as u64 };
+        let th_pid = process::thread_pid(&target) as u64;
         if th_pid != pid {
             return Err(nk_ntabi::nt_err!(STATUS_INVALID_CID));
         }
@@ -537,8 +593,10 @@ pub(crate) fn set_information_thread(
             if priority >= 16 {
                 rq.require_privilege(nk_security::token::SE_INC_BASE_PRIORITY_PRIVILEGE)?;
             }
+            let prio_u8 =
+                u8::try_from(priority).map_err(|_| nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER))?;
             with_thread::<thread::ThreadSetLimitedInformation>(rq, thread_handle, |thread| {
-                thread.set_priority(priority as u8);
+                thread.set_priority(prio_u8);
                 STATUS_SUCCESS
             })
         }
@@ -598,10 +656,11 @@ pub(crate) fn set_information_thread(
                     let exp_off = core::mem::offset_of!(nk_ntabi::user::TEB, TlsExpansionSlots);
                     for th_ref in &threads {
                         let state = th_ref.state();
-                        let teb_va = th_ref
-                            .atomic_u64(nk_ntabi::thread::field::TEB)
-                            .load(core::sync::atomic::Ordering::Acquire)
-                            as usize;
+                        let teb_va = crate::rt::usize_from_u64(
+                            th_ref
+                                .atomic_u64(nk_ntabi::thread::field::TEB)
+                                .load(core::sync::atomic::Ordering::Acquire),
+                        );
                         if state == nk_ntabi::thread::state::TERMINATED || teb_va == 0 {
                             continue;
                         }
@@ -629,6 +688,10 @@ pub(crate) fn set_information_thread(
                 return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
             }
             let cpu = information.read::<u32>()?;
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "online CPU count is at most 64"
+            )]
             let online = crate::kcore::smp::online_count() as u32;
             if cpu >= online && cpu != 64 {
                 return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
@@ -647,6 +710,10 @@ pub(crate) fn set_information_thread(
             let raw = information.read::<[u8; 4]>()?;
             let group = u16::from_le_bytes([raw[0], raw[1]]);
             let cpu = u32::from(raw[2]);
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "online CPU count is at most 64"
+            )]
             let online = crate::kcore::smp::online_count() as u32;
             if group != 0 || cpu >= online {
                 return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
@@ -708,14 +775,16 @@ pub(crate) fn thread_information_test() -> Result<u32, &'static str> {
     // SAFETY: the referenced thread.
     let priority = |new: i32| unsafe { thread::KeSetPriorityThread(other.cast(), new) };
     let kept = || {
-        // SAFETY: the referenced thread's block; single bytes.
-        unsafe {
-            (
-                thread::object_field::<u8>(other, PRIORITY).read(),
-                thread::object_field::<u8>(other, BASE_PRIORITY).read(),
-                thread::object_field::<i8>(other, SATURATION).read(),
-            )
-        }
+        let prio_slot = thread::object_field::<u8>(other, PRIORITY);
+        // SAFETY: `other` is kept alive by our reference; read its `PRIORITY` byte.
+        let prio = unsafe { prio_slot.read() };
+        let base_slot = thread::object_field::<u8>(other, BASE_PRIORITY);
+        // SAFETY: `other` is kept alive by our reference; read its `BASE_PRIORITY` byte.
+        let base = unsafe { base_slot.read() };
+        let sat_slot = thread::object_field::<i8>(other, SATURATION);
+        // SAFETY: `other` is kept alive by our reference; read its `SATURATION` byte.
+        let sat = unsafe { sat_slot.read() };
+        (prio, base, sat)
     };
     use nk_process::info::{THREAD_BASE_PRIORITY as BASE, THREAD_PRIORITY as SET};
     let normal = i32::from(thread::NORMAL_PRIORITY);
@@ -760,12 +829,10 @@ pub(crate) fn thread_information_test() -> Result<u32, &'static str> {
         kept(),
     );
     DONE.store(true, Ordering::Release);
-    // SAFETY: the thread, referenced until here; the wait is for its
-    // end.
-    unsafe {
-        wait::wait(Some(other.cast()), None);
-        object::dereference(other.cast());
-    }
+    // SAFETY: `other` is a live referenced thread dispatcher object; wait for its exit.
+    unsafe { wait::wait(Some(other.cast()), None) };
+    // SAFETY: release the reference returned by `create_referenced`.
+    unsafe { object::dereference(other.cast()) };
     handle::close(opened.as_u64());
     let n = thread::NORMAL_PRIORITY;
     if through_handle != (normal, STATUS_SUCCESS, normal + 2, (n + 1, n, 0)) {
@@ -813,17 +880,42 @@ pub(crate) fn thread_information_test() -> Result<u32, &'static str> {
 
 /// `ETHREAD.CrossThreadFlags` of `thread`, changed by atomic operations
 /// only, as Windows changes them.
-///
-/// # Safety
-/// `thread` is a live thread.
-unsafe fn cross_thread_flags<'a>(thread: *mut thread::Thread) -> &'a core::sync::atomic::AtomicU32 {
-    // SAFETY: per the contract: an aligned 32-bit field of its block.
+fn cross_thread_flags(thread: &thread::Thread) -> &core::sync::atomic::AtomicU32 {
+    // SAFETY: `thread` is a live `SafeBody` `Thread`; aligned 32-bit field.
     unsafe {
         core::sync::atomic::AtomicU32::from_ptr(thread::object_field(
-            thread,
+            core::ptr::from_ref(thread).cast_mut(),
             nk_ntabi::thread::CROSS_THREAD_FLAGS,
         ))
     }
+}
+
+/// Whether `thread` has `HARD_ERRORS_ARE_DISABLED` set.
+pub(crate) fn thread_hard_errors_disabled(thread: &thread::Thread) -> bool {
+    use core::sync::atomic::Ordering;
+    cross_thread_flags(thread).load(Ordering::Relaxed) & nk_ntabi::thread::HARD_ERRORS_ARE_DISABLED
+        != 0
+}
+
+/// Set or clear `HARD_ERRORS_ARE_DISABLED` on `thread`.
+pub(crate) fn set_thread_hard_errors_disabled(thread: &thread::Thread, disabled: bool) {
+    use core::sync::atomic::Ordering;
+    use nk_ntabi::thread::HARD_ERRORS_ARE_DISABLED;
+    let flags = cross_thread_flags(thread);
+    if disabled {
+        flags.fetch_or(HARD_ERRORS_ARE_DISABLED, Ordering::Relaxed);
+    } else {
+        flags.fetch_and(!HARD_ERRORS_ARE_DISABLED, Ordering::Relaxed);
+    }
+}
+
+/// Set whether the current thread's hard errors are enabled, returning the prior setting.
+pub(crate) fn set_thread_hard_error_mode(enable: bool) -> bool {
+    // SAFETY: the calling thread is a live `SafeBody`.
+    let current = unsafe { &*thread::current() };
+    let was = !thread_hard_errors_disabled(current);
+    set_thread_hard_errors_disabled(current, !enable);
+    was
 }
 
 /// `PsGetThreadHardErrorsAreDisabled` (`ntifs.h`): whether `thread`
@@ -831,13 +923,14 @@ unsafe fn cross_thread_flags<'a>(thread: *mut thread::Thread) -> &'a core::sync:
 ///
 /// # Safety
 /// `thread` is a live thread.
+#[deprecated(
+    note = "NT export shim; interior code must call `process::thread_hard_errors_disabled`"
+)]
 pub(crate) unsafe extern "C" fn PsGetThreadHardErrorsAreDisabled(
     thread: *mut thread::Thread,
 ) -> u8 {
-    use core::sync::atomic::Ordering;
-    // SAFETY: per the contract.
-    let flags = unsafe { cross_thread_flags(thread) }.load(Ordering::Relaxed);
-    u8::from(flags & nk_ntabi::thread::HARD_ERRORS_ARE_DISABLED != 0)
+    // SAFETY: per the contract; `Thread` is a `SafeBody`.
+    u8::from(thread_hard_errors_disabled(unsafe { &*thread }))
 }
 
 /// `PsSetThreadHardErrorsAreDisabled` (`ntifs.h`): set or clear the
@@ -845,33 +938,26 @@ pub(crate) unsafe extern "C" fn PsGetThreadHardErrorsAreDisabled(
 ///
 /// # Safety
 /// `thread` is a live thread.
+#[deprecated(
+    note = "NT export shim; interior code must call `process::set_thread_hard_errors_disabled`"
+)]
 pub(crate) unsafe extern "C" fn PsSetThreadHardErrorsAreDisabled(
     thread: *mut thread::Thread,
     disabled: u8,
 ) {
-    use core::sync::atomic::Ordering;
-    use nk_ntabi::thread::HARD_ERRORS_ARE_DISABLED;
-    // SAFETY: per the contract.
-    let flags = unsafe { cross_thread_flags(thread) };
-    if disabled != 0 {
-        flags.fetch_or(HARD_ERRORS_ARE_DISABLED, Ordering::Relaxed);
-    } else {
-        flags.fetch_and(!HARD_ERRORS_ARE_DISABLED, Ordering::Relaxed);
-    }
+    // SAFETY: per the contract; `Thread` is a `SafeBody`.
+    set_thread_hard_errors_disabled(unsafe { &*thread }, disabled != 0);
 }
 
 /// [`IoSetThreadHardErrorMode`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-iosetthreadharderrormode):
 /// whether the calling thread's hard errors are shown from now on;
 /// returns whether they were. NK shows none in any case: the flag is
 /// kept for whoever reads it.
+#[deprecated(
+    note = "NT export shim; interior code must call `process::set_thread_hard_error_mode`"
+)]
 pub(crate) extern "C" fn IoSetThreadHardErrorMode(enable: u8) -> u8 {
-    let current = thread::current();
-    // SAFETY: the calling thread is live.
-    unsafe {
-        let was = PsGetThreadHardErrorsAreDisabled(current) == 0;
-        PsSetThreadHardErrorsAreDisabled(current, u8::from(enable == 0));
-        u8::from(was)
-    }
+    u8::from(set_thread_hard_error_mode(enable != 0))
 }
 
 /// `PsGetHostSilo` (`ntddk.h`): the host silo, which NK's silo routines
@@ -891,14 +977,13 @@ pub(crate) unsafe extern "C" fn PsQueryProcessAttributesByToken(
     is_packaged: *mut u8,
     is_app_container: *mut u8,
 ) -> nk_ntabi::status::NTSTATUS {
-    // SAFETY: per the contract, non-null output pointers are writable.
-    unsafe {
-        if !is_packaged.is_null() {
-            is_packaged.write(0);
-        }
-        if !is_app_container.is_null() {
-            is_app_container.write(0);
-        }
+    if !is_packaged.is_null() {
+        // SAFETY: caller guarantees non-null `is_packaged` is a writable `BOOLEAN` pointer.
+        unsafe { is_packaged.write(0) };
+    }
+    if !is_app_container.is_null() {
+        // SAFETY: caller guarantees non-null `is_app_container` is a writable `BOOLEAN` pointer.
+        unsafe { is_app_container.write(0) };
     }
     nk_ntabi::status::STATUS_SUCCESS
 }

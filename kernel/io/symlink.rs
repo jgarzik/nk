@@ -17,8 +17,10 @@ pub(crate) unsafe extern "C" fn IoCreateSymbolicLink(
     link_name: *const UNICODE_STRING,
     device_name: *const UNICODE_STRING,
 ) -> NTSTATUS {
-    // SAFETY: per the contract.
-    let (link, target) = unsafe { (rtl::copy_unicode(link_name), rtl::copy_unicode(device_name)) };
+    // SAFETY: caller guarantees `link_name` points to a valid `UNICODE_STRING`.
+    let link = unsafe { rtl::copy_unicode(link_name) };
+    // SAFETY: caller guarantees `device_name` points to a valid `UNICODE_STRING`.
+    let target = unsafe { rtl::copy_unicode(device_name) };
     if !nk_rtl::is_valid_object_name(&target) {
         return STATUS_OBJECT_NAME_INVALID;
     }
@@ -32,20 +34,6 @@ pub(crate) unsafe extern "C" fn IoCreateSymbolicLink(
 pub(crate) unsafe extern "C" fn IoDeleteSymbolicLink(link_name: *const UNICODE_STRING) -> NTSTATUS {
     // SAFETY: per the contract.
     object::remove_link(&unsafe { rtl::copy_unicode(link_name) })
-}
-
-/// [`IoCreateUnprotectedSymbolicLink`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iocreateunprotectedsymboliclink):
-/// create a symbolic link from `link_name` to `device_name` without an
-/// administrator-only DACL.
-///
-/// # Safety
-/// Both arguments must point to valid counted strings.
-pub(crate) unsafe extern "C" fn IoCreateUnprotectedSymbolicLink(
-    link_name: *const UNICODE_STRING,
-    device_name: *const UNICODE_STRING,
-) -> NTSTATUS {
-    // SAFETY: per caller contract.
-    unsafe { IoCreateSymbolicLink(link_name, device_name) }
 }
 
 /// `IoGetSymlinkSupportInformation`: return the 4-byte symbolic-link evaluation

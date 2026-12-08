@@ -87,13 +87,9 @@ pub(crate) unsafe extern "C" fn PoRequestPowerIrp(
     };
     // Given up automatically on early return, or moved into `Request` once allocated.
     // SAFETY: `device` is a live `DEVICE_OBJECT` supplied by the caller.
-    let top_raw = unsafe { device::IoGetAttachedDeviceReference(device) };
-    // SAFETY: `top_raw` carries the +1 OB reference returned above.
-    let top_ref = unsafe { ObRef::<DEVICE_OBJECT>::adopt_typed(top_raw) };
-    // SAFETY: `device` is a live `DEVICE_OBJECT` supplied by the caller.
-    let base_raw = unsafe { device::IoGetDeviceAttachmentBaseRef(device) };
-    // SAFETY: `base_raw` carries the +1 OB reference returned above.
-    let base_ref = unsafe { ObRef::<DEVICE_OBJECT>::adopt_typed(base_raw) };
+    let dev = unsafe { device::DevPtr::from_raw(device) };
+    let top_ref = device::attached_device_ref(&dev);
+    let base_ref = device::attachment_base_ref(&dev);
     let top = top_ref.as_ptr();
     if !has_device_node(&device::DevPtr::from_ref(&base_ref)) {
         return STATUS_INVALID_DEVICE_REQUEST;
@@ -419,6 +415,21 @@ pub(crate) extern "C" fn PoQueryWatchdogTime(_pdo: *mut DEVICE_OBJECT, _seconds:
 /// low-power idle state.
 const DRIPS_DEFINED: u32 = 0x3F;
 
+/// Record Directed DRIPS flags on `dev`.
+pub(crate) fn drips_set_device_flags(dev: &device::DevPtr<'_>, flags: u32) -> NTSTATUS {
+    if flags & !DRIPS_DEFINED != 0 || !has_device_node(dev) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let mut power = POWER.lock();
+    let block = dope(&mut power, dev);
+    if block.is_null() {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    // SAFETY: `block` is owned by `dev`'s DOPE under `POWER`.
+    unsafe { (*block).drips_flags |= flags };
+    STATUS_SUCCESS
+}
+
 /// `PoDirectedDripsSetDeviceFlags` (exported, not documented): how a device is to be treated when
 /// the platform is put into its low-power idle state. The flags are
 /// recorded and never acted on: NK has no such state. Refused with
@@ -427,49 +438,34 @@ const DRIPS_DEFINED: u32 = 0x3F;
 ///
 /// # Safety
 /// `device` is null or a live device object.
+#[deprecated(
+    note = "NT export shim; interior code must call `power::request::drips_set_device_flags`"
+)]
 pub(crate) unsafe extern "C" fn PoDirectedDripsSetDeviceFlags(
     device: *mut DEVICE_OBJECT,
     flags: u32,
 ) -> NTSTATUS {
-    if device.is_null() || flags & !DRIPS_DEFINED != 0 {
+    if device.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
     // SAFETY: `device` is a non-null live `DEVICE_OBJECT` supplied by the caller.
     let dev = unsafe { device::DevPtr::from_raw(device) };
-    if !has_device_node(&dev) {
-        return STATUS_INVALID_PARAMETER;
-    }
-    let mut power = POWER.lock();
-    let block = dope(&mut power, &dev);
-    if block.is_null() {
-        return STATUS_INSUFFICIENT_RESOURCES;
-    }
-    // SAFETY: `block` is owned by `device`'s DOPE under `POWER`.
-    unsafe { (*block).drips_flags |= flags };
-    STATUS_SUCCESS
+    drips_set_device_flags(&dev, flags)
 }
 
 /// What the pinned kernel's `PoDirectedDripsClearDeviceFlags` does,
 /// which drivers reach through `ZwPowerInformation`: take `flags` back
-/// from those recorded for `device`. Refused as
+/// from those recorded for `dev`. Refused as
 /// [`PoDirectedDripsSetDeviceFlags`] refuses.
-///
-/// # Safety
-/// `device` is null or a live device object.
-pub(crate) unsafe fn drips_clear_device_flags(device: *mut DEVICE_OBJECT, flags: u32) -> NTSTATUS {
-    if device.is_null() || flags & !DRIPS_DEFINED != 0 {
-        return STATUS_INVALID_PARAMETER;
-    }
-    // SAFETY: `device` is a non-null live `DEVICE_OBJECT` supplied by the caller.
-    let dev = unsafe { device::DevPtr::from_raw(device) };
-    if !has_device_node(&dev) {
+pub(crate) fn drips_clear_device_flags(dev: &device::DevPtr<'_>, flags: u32) -> NTSTATUS {
+    if flags & !DRIPS_DEFINED != 0 || !has_device_node(dev) {
         return STATUS_INVALID_PARAMETER;
     }
     let power = POWER.lock();
     // A device with no block has no flags to take back.
-    let block = existing_dope(&power, &dev);
+    let block = existing_dope(&power, dev);
     if !block.is_null() {
-        // SAFETY: `block` is owned by `device`'s DOPE under `POWER`.
+        // SAFETY: `block` is owned by `dev`'s DOPE under `POWER`.
         unsafe { (*block).drips_flags &= !flags };
     }
     STATUS_SUCCESS

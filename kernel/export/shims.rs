@@ -10,9 +10,10 @@
 #![forbid(unsafe_code)]
 #![allow(non_snake_case)]
 
-use crate::kcore::{bugcheck, mutex, thread};
+use crate::kcore::{apc, bugcheck, dpc, irql, mutex, smp, thread, time};
 use crate::process::process::{self, Process};
 use core::ffi::c_void;
+use nk_ntabi::ke::KIRQL;
 
 /// [`KeEnterCriticalRegion`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-keentercriticalregion).
 pub(super) extern "C" fn KeEnterCriticalRegion() {
@@ -24,9 +25,49 @@ pub(super) extern "C" fn KeLeaveCriticalRegion() {
     mutex::leave_critical_region();
 }
 
+/// [`KeEnterGuardedRegion`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-keenterguardedregion).
+pub(super) extern "C" fn KeEnterGuardedRegion() {
+    apc::enter_guarded_region();
+}
+
+/// [`KeLeaveGuardedRegion`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-keleaveguardedregion).
+pub(super) extern "C" fn KeLeaveGuardedRegion() {
+    apc::leave_guarded_region();
+}
+
 /// [`KeAreApcsDisabled`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-keareapcsdisabled).
 pub(super) extern "C" fn KeAreApcsDisabled() -> u8 {
     u8::from(mutex::apcs_disabled())
+}
+
+/// [`KeGetCurrentIrql`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kegetcurrentirql).
+pub(super) extern "C" fn KeGetCurrentIrql() -> KIRQL {
+    irql::current()
+}
+
+/// [`KeFlushQueuedDpcs`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-keflushqueueddpcs).
+pub(super) extern "C" fn KeFlushQueuedDpcs() {
+    dpc::flush();
+}
+
+/// [`KeQueryTimeIncrement`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kequerytimeincrement).
+pub(super) extern "C" fn KeQueryTimeIncrement() -> u32 {
+    time::time_increment()
+}
+
+/// [`KeQueryActiveProcessorCountEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kequeryactiveprocessorcountex).
+pub(super) extern "C" fn KeQueryActiveProcessorCountEx(group: u16) -> u32 {
+    smp::active_processor_count(group)
+}
+
+/// [`KeQueryHighestNodeNumber`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kequeryhighestnodenumber).
+pub(super) extern "C" fn KeQueryHighestNodeNumber() -> u16 {
+    smp::highest_node_number()
+}
+
+/// [`ExGetPreviousMode`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exgetpreviousmode).
+pub(super) extern "C" fn ExGetPreviousMode() -> i8 {
+    thread::previous_mode().as_i8()
 }
 
 /// [`KeBugCheckEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kebugcheckex).
@@ -67,4 +108,14 @@ pub(super) extern "C" fn PsGetCurrentThreadId() -> *mut c_void {
 /// `PsGetCurrentThreadWin32Thread`.
 pub(super) extern "C" fn PsGetCurrentThreadWin32Thread() -> *mut c_void {
     process::current_win32_thread()
+}
+
+/// `PsGetCurrentProcessSessionId`.
+pub(super) extern "C" fn PsGetCurrentProcessSessionId() -> u32 {
+    process::current_session_id()
+}
+
+/// `PsGetCurrentThreadProcess`.
+pub(super) extern "C" fn PsGetCurrentThreadProcess() -> *mut Process {
+    process::current_thread_process()
 }

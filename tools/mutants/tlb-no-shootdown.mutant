@@ -3,5 +3,5 @@
 scenario: x86_64
 fails: smp.tlb
 file: kernel/arch/x86_64/mod.rs
-replace:     crate::kcore::ipi::call_all(flush_local, va as usize);
-with:     flush_local(va as usize);
+replace:     crate::kcore::ipi::call_all(flush_local, crate::rt::usize_from_u64(va));
+with:     flush_local(crate::rt::usize_from_u64(va));

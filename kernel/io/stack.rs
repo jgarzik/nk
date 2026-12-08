@@ -71,12 +71,11 @@ pub(crate) unsafe fn send_synchronous(
     // `top_dev` borrows `held`; keep a copy of the raw pointer for dispatch
     // while transferring `held` ownership into `SyncWait`.
     let top_ptr = top_dev.as_ptr();
-    // SAFETY: `top_ptr` is kept alive by `held` inside `SyncSendOpts`; `parameters`
+    // SAFETY: `top_ptr` is kept alive by `held` while `target` is in scope.
+    let target = unsafe { DevPtr::from_raw(top_ptr) };
+    // SAFETY: `target` is live (pinned by `held` inside `SyncSendOpts`); `parameters`
     // stay valid until the wait below completes.
-    let wait = match unsafe {
-        let target = DevPtr::from_raw(top_ptr);
-        req.send_sync(&target, SyncSendOpts::kernel(Some(held)))
-    } {
+    let wait = match unsafe { req.send_sync(&target, SyncSendOpts::kernel(Some(held))) } {
         Ok(w) => w,
         Err(st) => return (st, 0),
     };
@@ -144,13 +143,12 @@ pub(super) fn ioctl_to_device(
         if system.is_null() {
             return (STATUS_INSUFFICIENT_RESOURCES, 0, Vec::new());
         }
-        // SAFETY: `system` is freshly allocated for `buf_len >= input.len()` bytes.
-        unsafe {
-            if !input.is_empty() {
-                core::ptr::copy_nonoverlapping(input.as_ptr(), system, input.len());
-            }
-            view.set_system_buffer(system.cast());
+        if !input.is_empty() {
+            // SAFETY: `system` is freshly allocated for `buf_len >= input.len()` bytes and does not overlap `input`.
+            unsafe { core::ptr::copy_nonoverlapping(input.as_ptr(), system, input.len()) };
         }
+        // SAFETY: `system` is freshly allocated and owned by `req`.
+        unsafe { view.set_system_buffer(system.cast()) };
         view.or_flags(IRP_BUFFERED_IO | IRP_DEALLOCATE_BUFFER);
     }
     let out_raw = Box::into_raw(out_vec.into_boxed_slice());

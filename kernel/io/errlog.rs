@@ -45,45 +45,49 @@ pub(crate) unsafe extern "C" fn IoAllocateErrorLogEntry(
     if io_object.is_null() {
         return core::ptr::null_mut();
     }
-    // SAFETY: per the contract; both kinds of object begin with their
-    // type, and a device names its driver.
-    let (device, driver) = unsafe {
-        match io_object.cast::<i16>().read() {
-            IO_TYPE_DEVICE => {
-                let dev = super::device::DevPtr::from_raw(io_object.cast::<DEVICE_OBJECT>());
-                (dev.as_ptr(), dev.driver_object())
-            }
-            IO_TYPE_DRIVER => (core::ptr::null_mut(), io_object.cast::<DRIVER_OBJECT>()),
-            _ => return core::ptr::null_mut(),
+    // SAFETY: caller guarantees `io_object` is a live device or driver object beginning with its `i16` type tag.
+    let obj_type = unsafe { io_object.cast::<i16>().read() };
+    let (device, driver) = match obj_type {
+        IO_TYPE_DEVICE => {
+            // SAFETY: `io_object` was identified as a live `DEVICE_OBJECT` via its `IO_TYPE_DEVICE` tag.
+            let dev = unsafe { super::device::DevPtr::from_raw(io_object.cast::<DEVICE_OBJECT>()) };
+            (dev.as_ptr(), dev.driver_object())
         }
+        IO_TYPE_DRIVER => (core::ptr::null_mut(), io_object.cast::<DRIVER_OBJECT>()),
+        _ => return core::ptr::null_mut(),
     };
     let Some(total) = error_log_allocation(entry_size) else {
         return core::ptr::null_mut();
     };
-    if OUTSTANDING.fetch_add(total as u32, Ordering::AcqRel) > ERROR_LOG_OUTSTANDING_LIMIT {
-        OUTSTANDING.fetch_sub(total as u32, Ordering::AcqRel);
+    let (Ok(total_i16), Ok(total_u32)) = (i16::try_from(total), u32::try_from(total)) else {
+        return core::ptr::null_mut();
+    };
+    if OUTSTANDING.fetch_add(total_u32, Ordering::AcqRel) > ERROR_LOG_OUTSTANDING_LIMIT {
+        OUTSTANDING.fetch_sub(total_u32, Ordering::AcqRel);
         return core::ptr::null_mut();
     }
     let entry = pool::alloc_zeroed(total, TAG).cast::<ERROR_LOG_ENTRY>();
     if entry.is_null() {
-        OUTSTANDING.fetch_sub(total as u32, Ordering::AcqRel);
+        OUTSTANDING.fetch_sub(total_u32, Ordering::AcqRel);
         return core::ptr::null_mut();
     }
-    // SAFETY: a fresh zeroed block of `total` bytes; the objects are
-    // live, and stay until the packet is written.
-    unsafe {
-        if !device.is_null() {
-            object::object::reference(device.cast());
-        }
-        if !driver.is_null() {
-            object::object::reference(driver.cast());
-        }
-        (*entry).Type = IO_TYPE_ERROR_LOG;
-        (*entry).Size = total as i16;
-        (*entry).DeviceObject = device;
-        (*entry).DriverObject = driver;
-        entry.add(1).cast()
+    if !device.is_null() {
+        // SAFETY: `device` is a live object; the reference is dropped when the packet is written or freed.
+        unsafe { object::object::reference(device.cast()) };
     }
+    if !driver.is_null() {
+        // SAFETY: `driver` is a live object; the reference is dropped when the packet is written or freed.
+        unsafe { object::object::reference(driver.cast()) };
+    }
+    // SAFETY: `entry` is a fresh zeroed block of `total` bytes.
+    unsafe { (*entry).Type = IO_TYPE_ERROR_LOG };
+    // SAFETY: `entry` is a fresh zeroed block of `total` bytes.
+    unsafe { (*entry).Size = total_i16 };
+    // SAFETY: `entry` is a fresh zeroed block of `total` bytes.
+    unsafe { (*entry).DeviceObject = device };
+    // SAFETY: `entry` is a fresh zeroed block of `total` bytes.
+    unsafe { (*entry).DriverObject = driver };
+    entry.wrapping_add(1).cast()
 }
 
 /// A counted string, as text for the log.
@@ -96,8 +100,9 @@ unsafe fn text(name: UNICODE_STRING) -> String {
     }
     let count = usize::from(name.Length) / 2;
     let iter = (0..count).map(|i| {
-        // SAFETY: per the contract; raw unaligned read avoids aliasing driver memory.
-        unsafe { name.Buffer.add(i).read_unaligned() }
+        let elem = name.Buffer.wrapping_add(i);
+        // SAFETY: `i < count` keeps `elem` within `name.Buffer`'s `Length` bytes; unaligned read avoids aliasing driver memory.
+        unsafe { elem.read_unaligned() }
     });
     char::decode_utf16(iter)
         .map(|c| c.ok().filter(|c| c.is_ascii_graphic()).unwrap_or('?'))
@@ -116,62 +121,88 @@ unsafe fn text(name: UNICODE_STRING) -> String {
 /// `packet` came from `IoAllocateErrorLogEntry` and has not been
 /// written.
 pub(crate) unsafe extern "C" fn IoWriteErrorLogEntry(packet: *mut c_void) {
-    // SAFETY: per the contract; the header check turns a pointer that
-    // is no packet into a named stop.
-    unsafe {
-        let entry = packet.cast::<ERROR_LOG_ENTRY>().sub(1);
-        if (*entry).Type != IO_TYPE_ERROR_LOG {
-            debug::bugcheck(format_args!(
-                "IoWriteErrorLogEntry: {packet:p} is not an error-log packet"
-            ));
-        }
-        // Stamped as Windows stamps it, though nothing reads it later.
-        (*entry).TimeStamp = kcore::time::system_time() as i64;
-        let (device, driver) = ((*entry).DeviceObject, (*entry).DriverObject);
-        let packet = packet.cast::<IO_ERROR_LOG_PACKET>();
-        let driver_name = if driver.is_null() {
-            String::new()
-        } else {
-            text((*driver).DriverName)
-        };
-        let info = if device.is_null() {
-            core::ptr::null_mut()
-        } else {
-            object::object::name_info(device.cast())
-        };
-        // A device with no name is known by its address.
-        let device_name = if info.is_null() {
-            alloc::format!("{device:p}")
-        } else {
-            text((&raw const (*info).Name).read())
-        };
-        kprintln!(
-            "NK-ERRORLOG driver={} device={device_name} code={:#010x} final={:#010x} \
-             unique={:#x} major={:#x} dump={}",
-            if driver_name.is_empty() {
-                "?"
-            } else {
-                &driver_name
-            },
-            (*packet).ErrorCode as u32,
-            (*packet).FinalStatus as u32,
-            (*packet).UniqueErrorValue,
-            (*packet).MajorFunctionCode,
-            (*packet).DumpDataSize,
-        );
-        let total = (*entry).Size as u32;
-        (*entry).Type = 0;
-        if !device.is_null() {
-            object::object::dereference(device.cast());
-        }
-        if !driver.is_null() {
-            object::object::dereference(driver.cast());
-        }
-        if let Err(e) = pool::free(entry.cast()) {
-            debug::bugcheck(format_args!("freeing error-log packet {packet:p}: {e:?}"));
-        }
-        OUTSTANDING.fetch_sub(total, Ordering::AcqRel);
+    let entry = packet.cast::<ERROR_LOG_ENTRY>().wrapping_sub(1);
+    // SAFETY: caller guarantees `packet` came from `IoAllocateErrorLogEntry` behind an `ERROR_LOG_ENTRY` header.
+    let entry_type = unsafe { (*entry).Type };
+    if entry_type != IO_TYPE_ERROR_LOG {
+        debug::bugcheck(format_args!(
+            "IoWriteErrorLogEntry: {packet:p} is not an error-log packet"
+        ));
     }
+    // Stamped as Windows stamps it, though nothing reads it later.
+    let now = kcore::time::system_time() as i64;
+    // SAFETY: `entry` is a verified live `ERROR_LOG_ENTRY` owned by this call.
+    unsafe { (*entry).TimeStamp = now };
+    // SAFETY: `entry` is a verified live `ERROR_LOG_ENTRY`.
+    let device = unsafe { (*entry).DeviceObject };
+    // SAFETY: `entry` is a verified live `ERROR_LOG_ENTRY`.
+    let driver = unsafe { (*entry).DriverObject };
+    let packet_ptr = packet.cast::<IO_ERROR_LOG_PACKET>();
+    let driver_name = if driver.is_null() {
+        String::new()
+    } else {
+        // SAFETY: `driver` is kept alive by the reference held in `entry`.
+        let drv_name = unsafe { (*driver).DriverName };
+        // SAFETY: `drv_name` is the live driver's `UNICODE_STRING`.
+        unsafe { text(drv_name) }
+    };
+    let info = if device.is_null() {
+        core::ptr::null_mut()
+    } else {
+        // SAFETY: `device` is kept alive by the reference held in `entry`.
+        unsafe { object::object::name_info(device.cast()) }
+    };
+    // A device with no name is known by its address.
+    let device_name = if info.is_null() {
+        alloc::format!("{device:p}")
+    } else {
+        let name_slot = info
+            .wrapping_byte_add(core::mem::offset_of!(
+                nk_ntabi::ob::OBJECT_HEADER_NAME_INFO,
+                Name
+            ))
+            .cast::<UNICODE_STRING>();
+        // SAFETY: `info` points to `device`'s initialized `OBJECT_HEADER_NAME_INFO`.
+        let dev_name = unsafe { name_slot.read() };
+        // SAFETY: `dev_name` is the live device's `UNICODE_STRING`.
+        unsafe { text(dev_name) }
+    };
+    // SAFETY: `packet_ptr` points to the driver-filled `IO_ERROR_LOG_PACKET`.
+    let error_code = unsafe { (*packet_ptr).ErrorCode }.cast_unsigned();
+    // SAFETY: `packet_ptr` points to the driver-filled `IO_ERROR_LOG_PACKET`.
+    let final_status = unsafe { (*packet_ptr).FinalStatus }.cast_unsigned();
+    // SAFETY: `packet_ptr` points to the driver-filled `IO_ERROR_LOG_PACKET`.
+    let unique_error = unsafe { (*packet_ptr).UniqueErrorValue };
+    // SAFETY: `packet_ptr` points to the driver-filled `IO_ERROR_LOG_PACKET`.
+    let major_fn = unsafe { (*packet_ptr).MajorFunctionCode };
+    // SAFETY: `packet_ptr` points to the driver-filled `IO_ERROR_LOG_PACKET`.
+    let dump_size = unsafe { (*packet_ptr).DumpDataSize };
+    kprintln!(
+        "NK-ERRORLOG driver={} device={device_name} code={error_code:#010x} final={final_status:#010x} \
+         unique={unique_error:#x} major={major_fn:#x} dump={dump_size}",
+        if driver_name.is_empty() {
+            "?"
+        } else {
+            &driver_name
+        },
+    );
+    // SAFETY: `entry` is a verified live `ERROR_LOG_ENTRY`.
+    let total = u32::try_from(unsafe { (*entry).Size }).unwrap_or(0);
+    // SAFETY: `entry` is uniquely owned and being retired.
+    unsafe { (*entry).Type = 0 };
+    if !device.is_null() {
+        // SAFETY: balances the reference taken in `IoAllocateErrorLogEntry`.
+        unsafe { object::object::dereference(device.cast()) };
+    }
+    if !driver.is_null() {
+        // SAFETY: balances the reference taken in `IoAllocateErrorLogEntry`.
+        unsafe { object::object::dereference(driver.cast()) };
+    }
+    // SAFETY: `entry` was pool-allocated by `IoAllocateErrorLogEntry` and is no longer referenced.
+    if let Err(e) = unsafe { pool::free(entry.cast()) } {
+        debug::bugcheck(format_args!("freeing error-log packet {packet:p}: {e:?}"));
+    }
+    OUTSTANDING.fetch_sub(total, Ordering::AcqRel);
 }
 
 /// [`IoFreeErrorLogEntry`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iofreeerrorlogentry):
@@ -185,26 +216,33 @@ pub(crate) unsafe extern "C" fn IoFreeErrorLogEntry(packet: *mut c_void) {
     if packet.is_null() {
         return;
     }
-    // SAFETY: per the contract; header check turns a bad pointer into a named stop.
-    unsafe {
-        let entry = packet.cast::<ERROR_LOG_ENTRY>().sub(1);
-        if (*entry).Type != IO_TYPE_ERROR_LOG {
-            debug::bugcheck(format_args!(
-                "IoFreeErrorLogEntry: {packet:p} is not an error-log packet"
-            ));
-        }
-        let (device, driver) = ((*entry).DeviceObject, (*entry).DriverObject);
-        let total = (*entry).Size as u32;
-        (*entry).Type = 0;
-        if !device.is_null() {
-            object::object::dereference(device.cast());
-        }
-        if !driver.is_null() {
-            object::object::dereference(driver.cast());
-        }
-        if let Err(e) = pool::free(entry.cast()) {
-            debug::bugcheck(format_args!("freeing error-log packet {packet:p}: {e:?}"));
-        }
-        OUTSTANDING.fetch_sub(total, Ordering::AcqRel);
+    let entry = packet.cast::<ERROR_LOG_ENTRY>().wrapping_sub(1);
+    // SAFETY: caller guarantees `packet` came from `IoAllocateErrorLogEntry` behind an `ERROR_LOG_ENTRY` header.
+    let entry_type = unsafe { (*entry).Type };
+    if entry_type != IO_TYPE_ERROR_LOG {
+        debug::bugcheck(format_args!(
+            "IoFreeErrorLogEntry: {packet:p} is not an error-log packet"
+        ));
     }
+    // SAFETY: `entry` is a verified live `ERROR_LOG_ENTRY`.
+    let device = unsafe { (*entry).DeviceObject };
+    // SAFETY: `entry` is a verified live `ERROR_LOG_ENTRY`.
+    let driver = unsafe { (*entry).DriverObject };
+    // SAFETY: `entry` is a verified live `ERROR_LOG_ENTRY`.
+    let total = u32::try_from(unsafe { (*entry).Size }).unwrap_or(0);
+    // SAFETY: `entry` is uniquely owned and being freed.
+    unsafe { (*entry).Type = 0 };
+    if !device.is_null() {
+        // SAFETY: balances the reference taken in `IoAllocateErrorLogEntry`.
+        unsafe { object::object::dereference(device.cast()) };
+    }
+    if !driver.is_null() {
+        // SAFETY: balances the reference taken in `IoAllocateErrorLogEntry`.
+        unsafe { object::object::dereference(driver.cast()) };
+    }
+    // SAFETY: `entry` was pool-allocated by `IoAllocateErrorLogEntry` and is no longer referenced.
+    if let Err(e) = unsafe { pool::free(entry.cast()) } {
+        debug::bugcheck(format_args!("freeing error-log packet {packet:p}: {e:?}"));
+    }
+    OUTSTANDING.fetch_sub(total, Ordering::AcqRel);
 }

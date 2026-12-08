@@ -11,7 +11,7 @@
 //!
 //! [SeAssignSecurity]: https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-seassignsecurity
 
-use super::access::mapping_of;
+use super::access::mapping_of_ref;
 use super::{Copies, token};
 use crate::memory::pool;
 use alloc::vec::Vec;
@@ -51,14 +51,20 @@ fn block(bytes: &[u8]) -> *mut c_void {
 /// `parent` and `explicit` are null or security descriptors whose
 /// parts are where they say; `new` is writable; `subject` is a
 /// captured subject context; `mapping` points to a mapping.
-pub(crate) unsafe extern "C" fn SeAssignSecurity(
+/// Assign a new self-relative security descriptor from `parent`, `explicit`,
+/// `subject`, and `mapping`, writing the pool block into `*new`.
+///
+/// # Safety
+/// `parent` and `explicit` are null or valid security descriptors; `new` is
+/// writable; `subject` is a captured subject context; `mapping` is null or
+/// points to a `GENERIC_MAPPING`.
+pub(crate) unsafe fn assign_security_raw(
     parent: *mut c_void,
     explicit: *mut c_void,
     new: *mut *mut c_void,
-    is_directory: u8,
+    is_directory: bool,
     subject: *mut SECURITY_SUBJECT_CONTEXT,
     mapping: *const GENERIC_MAPPING,
-    _pool_type: u32,
 ) -> NTSTATUS {
     // SAFETY: caller guarantees `new` is writable.
     unsafe { new.write_unaligned(core::ptr::null_mut()) };
@@ -85,13 +91,22 @@ pub(crate) unsafe extern "C" fn SeAssignSecurity(
     else {
         return STATUS_NO_TOKEN;
     };
-    // SAFETY: caller guarantees `mapping` points to a readable `GENERIC_MAPPING`.
-    let mapping = unsafe { mapping_of(mapping) };
+    let mapping = if mapping.is_null() {
+        nk_security::access::GenericMapping {
+            read: 0,
+            write: 0,
+            execute: 0,
+            all: 0,
+        }
+    } else {
+        // SAFETY: caller guarantees non-null `mapping` points to a readable `GENERIC_MAPPING`.
+        mapping_of_ref(&unsafe { mapping.read_unaligned() })
+    };
     let assigned = assign_security(&Creation {
         parent: parent.as_ref().map(Copies::parts).as_ref(),
         explicit: explicit.as_ref().map(Copies::parts).as_ref(),
         token: &snap,
-        is_directory: is_directory != 0,
+        is_directory,
         mapping,
         kernel_mode: crate::kcore::thread::previous_mode().is_kernel(),
     });
@@ -109,6 +124,29 @@ pub(crate) unsafe extern "C" fn SeAssignSecurity(
         Err(AssignError::PrivilegeNotHeld) => STATUS_PRIVILEGE_NOT_HELD,
         Err(AssignError::InvalidAcl) => STATUS_INVALID_ACL,
     }
+}
+
+/// [`SeAssignSecurity`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-seassignsecurity):
+/// assign a new security descriptor for a newly created object.
+///
+/// # Safety
+/// `parent` and `explicit` are null or security descriptors whose
+/// parts are where they say; `new` is writable; `subject` is a
+/// captured subject context; `mapping` points to a mapping.
+#[deprecated(
+    note = "NT export shim; interior code must call `security::descriptor::assign_security_raw`"
+)]
+pub(crate) unsafe extern "C" fn SeAssignSecurity(
+    parent: *mut c_void,
+    explicit: *mut c_void,
+    new: *mut *mut c_void,
+    is_directory: u8,
+    subject: *mut SECURITY_SUBJECT_CONTEXT,
+    mapping: *const GENERIC_MAPPING,
+    _pool_type: u32,
+) -> NTSTATUS {
+    // SAFETY: per the contract.
+    unsafe { assign_security_raw(parent, explicit, new, is_directory != 0, subject, mapping) }
 }
 
 /// [`SeDeassignSecurity`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-sedeassignsecurity):
@@ -156,13 +194,15 @@ pub(crate) unsafe fn query_parts_raw(
         Ok(used) => {
             // SAFETY: caller guarantees `out` is writable for `*length` (`>= used`) bytes.
             unsafe { out.copy_from_nonoverlapping(answer.as_ptr(), used) };
+            let used_u32 = u32::try_from(used).unwrap_or(u32::MAX);
             // SAFETY: caller guarantees `length` is writable.
-            unsafe { length.write_unaligned(used as u32) };
+            unsafe { length.write_unaligned(used_u32) };
             STATUS_SUCCESS
         }
         Err(needed) => {
+            let needed_u32 = u32::try_from(needed).unwrap_or(u32::MAX);
             // SAFETY: caller guarantees `length` is writable.
-            unsafe { length.write_unaligned(needed as u32) };
+            unsafe { length.write_unaligned(needed_u32) };
             STATUS_BUFFER_TOO_SMALL
         }
     }
@@ -221,12 +261,16 @@ pub(crate) unsafe extern "C" fn SeQuerySecurityDescriptorInfo(
 /// security descriptor whose parts are where it says;
 /// `object_descriptor` points to null or to the object's
 /// self-relative descriptor; `mapping` points to a mapping.
-pub(crate) unsafe extern "C" fn SeSetSecurityDescriptorInfo(
-    _object: *mut c_void,
+/// Replace the `information` parts of `*object_descriptor` with `modification`.
+///
+/// # Safety
+/// `information` points to a readable `u32`; `modification` is a valid security
+/// descriptor; `object_descriptor` points to null or a self-relative descriptor;
+/// `mapping` is null or points to a readable `GENERIC_MAPPING`.
+pub(crate) unsafe fn set_security_info_raw(
     information: *const u32,
     modification: *mut c_void,
     object_descriptor: *mut *mut c_void,
-    _pool_type: u32,
     mapping: *const GENERIC_MAPPING,
 ) -> NTSTATUS {
     // SAFETY: caller guarantees `object_descriptor` points to a readable descriptor pointer.
@@ -274,8 +318,17 @@ pub(crate) unsafe extern "C" fn SeSetSecurityDescriptorInfo(
     current.resize(old.relative_length(), 0);
     let written = old.write_relative(&mut current);
     debug_assert_eq!(written, Ok(current.len()));
-    // SAFETY: caller guarantees `mapping` points to a readable `GENERIC_MAPPING`.
-    let mapping = unsafe { mapping_of(mapping) };
+    let mapping = if mapping.is_null() {
+        nk_security::access::GenericMapping {
+            read: 0,
+            write: 0,
+            execute: 0,
+            all: 0,
+        }
+    } else {
+        // SAFETY: caller guarantees non-null `mapping` points to a readable `GENERIC_MAPPING`.
+        mapping_of_ref(&unsafe { mapping.read_unaligned() })
+    };
     match set_security(Some(&current), &new.parts(), information, &mapping) {
         Ok(descriptor) => {
             let block = block(&descriptor);
@@ -294,58 +347,64 @@ pub(crate) unsafe extern "C" fn SeSetSecurityDescriptorInfo(
     }
 }
 
+/// [`SeSetSecurityDescriptorInfo`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-sesetsecuritydescriptorinfo):
+/// replace the parts of an object's descriptor that `information`
+/// names with those of `modification`, by the rules of
+/// `nk_security::descriptor`.
+///
+/// # Safety
+/// `information` points to a 32-bit value; `modification` is a
+/// security descriptor whose parts are where it says;
+/// `object_descriptor` points to null or to the object's
+/// self-relative descriptor; `mapping` points to a mapping.
+#[deprecated(
+    note = "NT export shim; interior code must call `security::descriptor::set_security_info_raw`"
+)]
+pub(crate) unsafe extern "C" fn SeSetSecurityDescriptorInfo(
+    _object: *mut c_void,
+    information: *const u32,
+    modification: *mut c_void,
+    object_descriptor: *mut *mut c_void,
+    _pool_type: u32,
+    mapping: *const GENERIC_MAPPING,
+) -> NTSTATUS {
+    // SAFETY: per the contract.
+    unsafe { set_security_info_raw(information, modification, object_descriptor, mapping) }
+}
+
 /// [`SeSetSecurityDescriptorInfoEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-sesetsecuritydescriptorinfoex):
 /// update parts of `*object_descriptor` (auto-inherit flags accepted).
 ///
 /// # Safety
 /// Same as [`SeSetSecurityDescriptorInfo`].
 pub(crate) unsafe extern "C" fn SeSetSecurityDescriptorInfoEx(
-    object: *mut c_void,
+    _object: *mut c_void,
     information: *const u32,
     modification: *mut c_void,
     object_descriptor: *mut *mut c_void,
     _auto_inherit_flags: u32,
-    pool_type: u32,
+    _pool_type: u32,
     mapping: *const GENERIC_MAPPING,
 ) -> NTSTATUS {
-    // SAFETY: delegates to `SeSetSecurityDescriptorInfo`.
-    unsafe {
-        SeSetSecurityDescriptorInfo(
-            object,
-            information,
-            modification,
-            object_descriptor,
-            pool_type,
-            mapping,
-        )
-    }
+    // SAFETY: per the contract.
+    unsafe { set_security_info_raw(information, modification, object_descriptor, mapping) }
 }
 
-/// [`SeValidSecurityDescriptor`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-sevalidsecuritydescriptor):
-/// validate that `sd` is a well-formed self-relative security descriptor
-/// fitting completely within `length` bytes, with a non-zero owner and group.
-///
-/// # Safety
-/// `sd` is readable for `length` bytes when non-null.
-pub(crate) unsafe extern "C" fn SeValidSecurityDescriptor(length: u32, sd: *const c_void) -> u8 {
+/// Validate that `bytes` is a well-formed self-relative security descriptor
+/// with non-zero Owner and Group SIDs fitting within `bytes`.
+pub(crate) fn valid_self_relative_sd(bytes: crate::foreign::ForeignSlice<'_, u8>) -> bool {
     use nk_pod::ByteSource;
-    if sd.is_null() || length < 20 {
-        return 0;
+    if bytes.len() < 20 {
+        return false;
     }
-    // SAFETY: per the contract, `sd` is readable for `length` bytes.
-    let Some(bytes) =
-        (unsafe { crate::foreign::ForeignSlice::from_raw(sd.cast::<u8>(), length as usize) })
-    else {
-        return 0;
-    };
     if bytes.get_u8(0) != Some(nk_security::SECURITY_DESCRIPTOR_REVISION) {
-        return 0;
+        return false;
     }
     let Some(control) = bytes.get_u16_le(2) else {
-        return 0;
+        return false;
     };
     if control & nk_security::SE_SELF_RELATIVE == 0 {
-        return 0;
+        return false;
     }
     let (Some(owner_off), Some(group_off), Some(sacl_off), Some(dacl_off)) = (
         bytes.get_u32_le(4).map(|v| v as usize),
@@ -353,11 +412,10 @@ pub(crate) unsafe extern "C" fn SeValidSecurityDescriptor(length: u32, sd: *cons
         bytes.get_u32_le(12).map(|v| v as usize),
         bytes.get_u32_le(16).map(|v| v as usize),
     ) else {
-        return 0;
+        return false;
     };
-    // Windows SeValidSecurityDescriptor requires both Owner and Group to be present and 4-byte aligned.
     if owner_off == 0 || group_off == 0 {
-        return 0;
+        return false;
     }
     let valid_sid = |off: usize| -> bool {
         if off < 20 || off & 3 != 0 || off + 8 > bytes.len() {
@@ -405,9 +463,29 @@ pub(crate) unsafe extern "C" fn SeValidSecurityDescriptor(length: u32, sd: *cons
         }
         true
     };
-    u8::from(
-        valid_sid(owner_off) && valid_sid(group_off) && valid_acl(sacl_off) && valid_acl(dacl_off),
-    )
+    valid_sid(owner_off) && valid_sid(group_off) && valid_acl(sacl_off) && valid_acl(dacl_off)
+}
+
+/// [`SeValidSecurityDescriptor`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-sevalidsecuritydescriptor):
+/// validate that `sd` is a well-formed self-relative security descriptor
+/// fitting completely within `length` bytes, with a non-zero owner and group.
+///
+/// # Safety
+/// `sd` is readable for `length` bytes when non-null.
+#[deprecated(
+    note = "NT export shim; interior code must call `security::descriptor::valid_self_relative_sd`"
+)]
+pub(crate) unsafe extern "C" fn SeValidSecurityDescriptor(length: u32, sd: *const c_void) -> u8 {
+    if sd.is_null() || length < 20 {
+        return 0;
+    }
+    // SAFETY: per the contract, `sd` is readable for `length` bytes.
+    let Some(bytes) =
+        (unsafe { crate::foreign::ForeignSlice::from_raw(sd.cast::<u8>(), length as usize) })
+    else {
+        return 0;
+    };
+    u8::from(valid_self_relative_sd(bytes))
 }
 
 /// `SeAdjustObjectSecurity`: returns `STATUS_NOT_IMPLEMENTED` (matching Windows

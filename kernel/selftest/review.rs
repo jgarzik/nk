@@ -2246,7 +2246,10 @@ unsafe extern "C" fn review_query_info_mode(
     _dev: *mut DEVICE_OBJECT,
     irp: *mut nk_ntabi::io::IRP,
 ) -> nk_ntabi::status::NTSTATUS {
-    MM_CREATE_SECTION_MODE.store(crate::kcore::thread::ExGetPreviousMode(), Ordering::Release);
+    MM_CREATE_SECTION_MODE.store(
+        crate::kcore::thread::previous_mode().as_i8(),
+        Ordering::Release,
+    );
     // SAFETY: `irp` is a live IRP dispatched to this test driver.
     unsafe {
         (*irp).IoStatus.Status = nk_ntabi::status::STATUS_ACCESS_DENIED;
@@ -4129,7 +4132,7 @@ fn io_audit() -> Result<(), &'static str> {
             crate::kcore::EventKind::Notification,
             false,
         );
-        crate::kcore::apc::KeEnterGuardedRegion();
+        crate::kcore::apc::enter_guarded_region();
         let req = crate::io::build::IoBuildDeviceIoControlRequest(
             0x0022_0000,
             dev,
@@ -4148,7 +4151,7 @@ fn io_audit() -> Result<(), &'static str> {
             let ev_st = crate::kcore::wait::read_state_event_raw(sync_ev.as_mut_ptr());
             (st, ev_st)
         };
-        crate::kcore::apc::KeLeaveGuardedRegion();
+        crate::kcore::apc::leave_guarded_region();
         res
     };
 

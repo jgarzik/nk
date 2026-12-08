@@ -32,52 +32,62 @@ pub(super) fn mapping_of_ref(mapping: &GENERIC_MAPPING) -> GenericMapping {
     }
 }
 
-/// A driver's generic mapping, or one that maps to nothing when the
-/// driver gave none.
-///
-/// # Safety
-/// `mapping` is null or points to a `GENERIC_MAPPING`.
-pub(super) unsafe fn mapping_of(mapping: *const GENERIC_MAPPING) -> GenericMapping {
-    if mapping.is_null() {
-        return GenericMapping {
-            read: 0,
-            write: 0,
-            execute: 0,
-            all: 0,
-        };
-    }
-    // SAFETY: per the contract.
-    let mapping = unsafe { mapping.read_unaligned() };
-    GenericMapping {
-        read: mapping.GenericRead,
-        write: mapping.GenericWrite,
-        execute: mapping.GenericExecute,
-        all: mapping.GenericAll,
-    }
-}
-
 /// The level at which a captured subject impersonates; `None` when it
 /// acts as itself.
 ///
 /// # Safety
 /// `subject` is a captured subject context.
 pub(super) unsafe fn impersonation_level(subject: *const SECURITY_SUBJECT_CONTEXT) -> Option<u32> {
-    // SAFETY: per the contract.
-    let subject = unsafe { subject.read() };
-    (!subject.ClientToken.is_null()).then_some(subject.ImpersonationLevel)
+    let client_slot = subject
+        .wrapping_byte_add(core::mem::offset_of!(SECURITY_SUBJECT_CONTEXT, ClientToken))
+        .cast::<*mut c_void>();
+    // SAFETY: `subject` points to a readable captured `SECURITY_SUBJECT_CONTEXT`.
+    let client = unsafe { client_slot.read_unaligned() };
+    if client.is_null() {
+        return None;
+    }
+    let level_slot = subject
+        .wrapping_byte_add(core::mem::offset_of!(
+            SECURITY_SUBJECT_CONTEXT,
+            ImpersonationLevel
+        ))
+        .cast::<u32>();
+    // SAFETY: `ClientToken` is non-null, so `ImpersonationLevel` was initialized on capture.
+    Some(unsafe { level_slot.read_unaligned() })
 }
+
+/// Extract the low 32 bits of a 64-bit `Luid` for `LUID::LowPart`.
+#[inline]
+const fn luid_low32(luid: Luid) -> u32 {
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "extracts low 32 bits of a 64-bit LUID into LUID::LowPart"
+    )]
+    {
+        luid as u32
+    }
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "PRIVILEGE_SET is a fixed-size ABI struct well under u32::MAX"
+)]
+const PRIVILEGE_SET_MIN_LEN: u32 = size_of::<PRIVILEGE_SET>() as u32;
 
 /// A privilege set of `privileges`, each marked as used for access, in
 /// a pool block for the driver to free with [`SeFreePrivileges`]. Null
 /// without memory, as on Windows, where the check succeeds all the
 /// same.
 fn privilege_set(privileges: &[Luid]) -> *mut PRIVILEGE_SET {
+    let Ok(priv_count) = u32::try_from(privileges.len()) else {
+        return core::ptr::null_mut();
+    };
     let size = size_of::<PRIVILEGE_SET>()
         + size_of::<LUID_AND_ATTRIBUTES>() * privileges.len().saturating_sub(1);
     let set = pool::alloc(size, TAG_PRIVILEGES).cast::<PRIVILEGE_SET>();
     if !set.is_null() {
         // SAFETY: `set` is a fresh aligned pool block large enough for `PRIVILEGE_SET`.
-        unsafe { (*set).PrivilegeCount = privileges.len() as u32 };
+        unsafe { (*set).PrivilegeCount = priv_count };
         // SAFETY: `set` is a fresh aligned pool block large enough for `PRIVILEGE_SET`.
         unsafe { (*set).Control = 0 };
         let first = set
@@ -88,7 +98,7 @@ fn privilege_set(privileges: &[Luid]) -> *mut PRIVILEGE_SET {
             unsafe {
                 first.wrapping_add(i).write(LUID_AND_ATTRIBUTES {
                     Luid: LUID {
-                        LowPart: luid as u32,
+                        LowPart: luid_low32(luid),
                         HighPart: (luid >> 32) as i32,
                     },
                     Attributes: SE_PRIVILEGE_USED_FOR_ACCESS,
@@ -101,19 +111,7 @@ fn privilege_set(privileges: &[Luid]) -> *mut PRIVILEGE_SET {
 
 /// [`SeAccessCheck`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-seaccesscheck):
 /// whether the subject may have `desired` access to an object with
-/// this security descriptor, by the rules of `nk_security::access`. The
-/// subject is the client token of the captured context if it has one,
-/// else the primary token.
-///
-/// As Windows writes its answers: nothing granted and
-/// `STATUS_ACCESS_DENIED` until decided otherwise; the caller's
-/// privilege-set pointer null unless a privilege granted a right, when
-/// it names a pool block that [`SeFreePrivileges`] frees. For
-/// `KernelMode` the descriptor and the subject are not looked at. A
-/// null descriptor is a denial.
-///
-/// `SubjectContextLocked` changes nothing: NK's tokens never change, so
-/// there is nothing to hold still for the length of the check.
+/// this security descriptor, by the rules of `nk_security::access`.
 ///
 /// # Safety
 /// `sd` is null or a security descriptor whose parts are where it
@@ -132,76 +130,27 @@ pub(crate) unsafe extern "C" fn SeAccessCheck(
     granted: *mut u32,
     status: *mut NTSTATUS,
 ) -> u8 {
-    // SAFETY: caller guarantees `granted` is writable.
-    unsafe { granted.write_unaligned(0) };
-    // SAFETY: caller guarantees `status` is writable.
-    unsafe { status.write_unaligned(STATUS_ACCESS_DENIED) };
-    if !privileges.is_null() {
-        // SAFETY: caller guarantees non-null `privileges` is writable.
-        unsafe { privileges.write_unaligned(core::ptr::null_mut()) };
-    }
-    let kernel_mode = access_mode == KERNEL_MODE;
-    let copies = if kernel_mode {
-        // Not looked at: an empty descriptor stands in.
-        Copies::empty()
-    } else if sd.is_null() {
-        return 0;
-    } else {
-        // SAFETY: caller guarantees `sd` points to a readable security descriptor.
-        match unsafe { Copies::try_of_selected(sd.cast(), Copies::ALL_PARTS) } {
-            Ok(copies) => copies,
-            Err(STATUS_INSUFFICIENT_RESOURCES) => {
-                // SAFETY: caller guarantees `status` is writable.
-                unsafe { status.write_unaligned(STATUS_INSUFFICIENT_RESOURCES) };
-                return 0;
-            }
-            Err(_) => return 0,
-        }
-    };
-    // SAFETY: caller guarantees `subject` is a captured subject context.
-    let Some(snap) = unsafe { token::effective_body(subject) }.map(token::TokenBody::snapshot)
-    else {
-        // SAFETY: caller guarantees `status` is writable.
-        unsafe { status.write_unaligned(STATUS_NO_TOKEN) };
-        return 0;
-    };
-    // SAFETY: caller guarantees `mapping` points to a readable `GENERIC_MAPPING`.
-    let map = unsafe { mapping_of(mapping) };
-    // SAFETY: caller guarantees `subject` is a captured subject context.
+    // SAFETY: per the contract.
+    let snap = unsafe { token::effective_body(subject) }.map(token::TokenBody::snapshot);
+    // SAFETY: per the contract.
     let imp_level = unsafe { impersonation_level(subject) };
-    let Outcome {
-        granted: rights,
-        status: outcome,
-        privileges: used,
-    } = access_check(&Request {
-        token: &snap,
-        impersonation_level: imp_level,
-        descriptor: &copies.parts(),
-        desired,
-        previously_granted,
-        mapping: map,
-        kernel_mode,
-    });
-    // SAFETY: caller guarantees `granted` is writable.
-    unsafe { granted.write_unaligned(rights) };
-    // SAFETY: caller guarantees `status` is writable.
+    // SAFETY: per the contract.
     unsafe {
-        status.write_unaligned(match outcome {
-            Status::Success => STATUS_SUCCESS,
-            Status::AccessDenied => STATUS_ACCESS_DENIED,
-            Status::PrivilegeNotHeld => STATUS_PRIVILEGE_NOT_HELD,
-            Status::BadImpersonationLevel => STATUS_BAD_IMPERSONATION_LEVEL,
-        });
+        access_check_with_token(
+            sd,
+            snap.as_ref(),
+            None,
+            imp_level,
+            STATUS_NO_TOKEN,
+            desired,
+            previously_granted,
+            privileges,
+            mapping,
+            crate::syscall::capture::PreviousMode::from_raw(access_mode),
+            granted,
+            status,
+        )
     }
-    if outcome != Status::Success {
-        return 0;
-    }
-    if !privileges.is_null() && !used.is_empty() {
-        let pset = privilege_set(&used);
-        // SAFETY: caller guarantees non-null `privileges` is writable.
-        unsafe { privileges.write_unaligned(pset) };
-    }
-    1
 }
 
 /// [`RtlMapGenericMask`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-rtlmapgenericmask):
@@ -219,7 +168,7 @@ pub(crate) unsafe extern "C" fn RtlMapGenericMask(
     // SAFETY: caller guarantees `access_mask` is readable.
     let mask = unsafe { access_mask.read_unaligned() };
     // SAFETY: caller guarantees `mapping` points to a readable `GENERIC_MAPPING`.
-    let map = unsafe { mapping_of(mapping) };
+    let map = mapping_of_ref(&unsafe { mapping.read_unaligned() });
     // SAFETY: caller guarantees `access_mask` is writable.
     unsafe { access_mask.write_unaligned(nk_security::access::map_generic(mask, &map)) };
 }
@@ -235,6 +184,7 @@ unsafe fn access_check_with_token(
     tok: Option<&Token>,
     restricted: Option<&Token>,
     impersonation: Option<u32>,
+    no_token_status: NTSTATUS,
     desired: u32,
     previously_granted: u32,
     privileges: *mut *mut PRIVILEGE_SET,
@@ -251,9 +201,6 @@ unsafe fn access_check_with_token(
         // SAFETY: caller guarantees non-null `privileges` is writable.
         unsafe { privileges.write_unaligned(core::ptr::null_mut()) };
     }
-    let Some(tok) = tok else {
-        return 0;
-    };
     let kernel_mode = access_mode.is_kernel();
     let copies = if kernel_mode {
         Copies::empty()
@@ -271,8 +218,22 @@ unsafe fn access_check_with_token(
             Err(_) => return 0,
         }
     };
-    // SAFETY: caller guarantees `mapping` points to a readable `GENERIC_MAPPING`.
-    let map = unsafe { mapping_of(mapping) };
+    let Some(tok) = tok else {
+        // SAFETY: caller guarantees `status` is writable.
+        unsafe { status.write_unaligned(no_token_status) };
+        return 0;
+    };
+    let map = if mapping.is_null() {
+        GenericMapping {
+            read: 0,
+            write: 0,
+            execute: 0,
+            all: 0,
+        }
+    } else {
+        // SAFETY: caller guarantees non-null `mapping` points to a readable `GENERIC_MAPPING`.
+        mapping_of_ref(&unsafe { mapping.read_unaligned() })
+    };
     let Outcome {
         granted: mut rights,
         status: mut outcome,
@@ -375,6 +336,7 @@ pub(crate) unsafe extern "C" fn SeAccessCheckFromState(
             tok.as_ref(),
             restricted.as_ref(),
             imp,
+            STATUS_ACCESS_DENIED,
             desired,
             previously_granted,
             privileges,
@@ -431,6 +393,7 @@ pub(crate) unsafe extern "C" fn SeAccessCheckFromStateEx(
             tok.as_ref(),
             restricted.as_ref(),
             imp,
+            STATUS_ACCESS_DENIED,
             desired,
             previously_granted,
             privileges,
@@ -566,41 +529,7 @@ pub(crate) fn check_current_subject_with_prev(
 
 /// A driver's `LUID` as one number.
 fn luid_of(luid: LUID) -> Luid {
-    u64::from(luid.LowPart) | u64::from(luid.HighPart as u32) << 32
-}
-
-/// The privileges of a driver's set, copied: the count, the control
-/// word and each privilege. `None` without memory for the copy.
-///
-/// # Safety
-/// `set` points to a privilege set with the entries its count says.
-unsafe fn copied_set(set: *const PRIVILEGE_SET) -> Option<(u32, Vec<Privilege>)> {
-    // SAFETY: per the contract, `set` points to a readable `PRIVILEGE_SET`.
-    let count = unsafe {
-        set.wrapping_byte_add(core::mem::offset_of!(PRIVILEGE_SET, PrivilegeCount))
-            .cast::<u32>()
-            .read_unaligned()
-    } as usize;
-    // SAFETY: `set` points to a readable `PRIVILEGE_SET`.
-    let control = unsafe {
-        set.wrapping_byte_add(core::mem::offset_of!(PRIVILEGE_SET, Control))
-            .cast::<u32>()
-            .read_unaligned()
-    };
-    let first = set
-        .wrapping_byte_add(core::mem::offset_of!(PRIVILEGE_SET, Privilege))
-        .cast::<LUID_AND_ATTRIBUTES>();
-    let mut privileges = Vec::new();
-    privileges.try_reserve_exact(count).ok()?;
-    for i in 0..count {
-        // SAFETY: `set` contains `count` readable `LUID_AND_ATTRIBUTES` entries.
-        let entry = unsafe { first.wrapping_add(i).read_unaligned() };
-        privileges.push(Privilege {
-            luid: luid_of(entry.Luid),
-            attributes: entry.Attributes,
-        });
-    }
-    Some((control, privileges))
+    u64::from(luid.LowPart) | u64::from(luid.HighPart.cast_unsigned()) << 32
 }
 
 /// [`SePrivilegeCheck`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-seprivilegecheck):
@@ -619,10 +548,35 @@ pub(crate) unsafe extern "C" fn SePrivilegeCheck(
     if access_mode == KERNEL_MODE {
         return 1;
     }
-    // SAFETY: caller guarantees `required` points to a readable `PRIVILEGE_SET`.
-    let Some((control, mut privileges)) = (unsafe { copied_set(required) }) else {
-        return 0;
+    // SAFETY: per the contract, `required` points to a readable `PRIVILEGE_SET`.
+    let count = unsafe {
+        required
+            .wrapping_byte_add(core::mem::offset_of!(PRIVILEGE_SET, PrivilegeCount))
+            .cast::<u32>()
+            .read_unaligned()
+    } as usize;
+    // SAFETY: per the contract, `required` points to a readable `PRIVILEGE_SET`.
+    let control = unsafe {
+        required
+            .wrapping_byte_add(core::mem::offset_of!(PRIVILEGE_SET, Control))
+            .cast::<u32>()
+            .read_unaligned()
     };
+    let first = required
+        .wrapping_byte_add(core::mem::offset_of!(PRIVILEGE_SET, Privilege))
+        .cast::<LUID_AND_ATTRIBUTES>();
+    let mut privileges = Vec::new();
+    if privileges.try_reserve_exact(count).is_err() {
+        return 0;
+    }
+    for i in 0..count {
+        // SAFETY: per the contract, `required` contains `count` readable `LUID_AND_ATTRIBUTES` entries.
+        let entry = unsafe { first.wrapping_add(i).read_unaligned() };
+        privileges.push(Privilege {
+            luid: luid_of(entry.Luid),
+            attributes: entry.Attributes,
+        });
+    }
     // SAFETY: caller guarantees `subject` is a captured subject context.
     let Some(snap) = unsafe { token::effective_body(subject) }.map(token::TokenBody::snapshot)
     else {
@@ -631,9 +585,6 @@ pub(crate) unsafe extern "C" fn SePrivilegeCheck(
     // SAFETY: caller guarantees `subject` is a captured subject context.
     let imp_level = unsafe { impersonation_level(subject) };
     let held = privilege_check(&snap, imp_level, control, &mut privileges, false);
-    let first = required
-        .wrapping_byte_add(core::mem::offset_of!(PRIVILEGE_SET, Privilege))
-        .cast::<LUID_AND_ATTRIBUTES>();
     for (i, privilege) in privileges.iter().enumerate() {
         let attr_ptr = first
             .wrapping_add(i)
@@ -700,7 +651,7 @@ pub(crate) fn has_privilege(privilege: LUID, rq: &crate::syscall::capture::Reque
 pub(crate) fn has_privilege_id(luid: u64, rq: &crate::syscall::capture::Requestor<'_>) -> bool {
     has_privilege(
         LUID {
-            LowPart: luid as u32,
+            LowPart: luid_low32(luid),
             HighPart: (luid >> 32) as i32,
         },
         rq,
@@ -727,10 +678,16 @@ pub(crate) unsafe extern "C" fn SeAppendPrivileges(
     state: *mut ACCESS_STATE,
     set: *const PRIVILEGE_SET,
 ) -> NTSTATUS {
-    // SAFETY: caller guarantees `state` is a valid aligned `ACCESS_STATE`.
-    let aux = unsafe { (*state).AuxData }.cast::<AUX_ACCESS_DATA>();
-    // SAFETY: `state.AuxData` points to a valid aligned `AUX_ACCESS_DATA`.
-    let used = unsafe { (*aux).PrivilegesUsed };
+    let aux_slot = state
+        .wrapping_byte_add(core::mem::offset_of!(ACCESS_STATE, AuxData))
+        .cast::<*mut c_void>();
+    // SAFETY: caller guarantees `state` is a readable `ACCESS_STATE`.
+    let aux = unsafe { aux_slot.read_unaligned() }.cast::<AUX_ACCESS_DATA>();
+    let used_slot = aux
+        .wrapping_byte_add(core::mem::offset_of!(AUX_ACCESS_DATA, PrivilegesUsed))
+        .cast::<*mut PRIVILEGE_SET>();
+    // SAFETY: `state.AuxData` points to a readable `AUX_ACCESS_DATA`.
+    let used = unsafe { used_slot.read_unaligned() };
     // SAFETY: `used` points to a valid `PRIVILEGE_SET`.
     let had = unsafe {
         used.wrapping_byte_add(core::mem::offset_of!(PRIVILEGE_SET, PrivilegeCount))
@@ -757,15 +714,18 @@ pub(crate) unsafe extern "C" fn SeAppendPrivileges(
                 .cast::<u8>()
                 .copy_from_nonoverlapping(used.cast(), set_size(had));
         }
-        // SAFETY: caller guarantees `state` is a valid aligned `ACCESS_STATE`.
-        if unsafe { (*state).PrivilegesAllocated } != 0 {
+        let alloc_slot = state
+            .wrapping_byte_add(core::mem::offset_of!(ACCESS_STATE, PrivilegesAllocated))
+            .cast::<u8>();
+        // SAFETY: caller guarantees `state` is a readable `ACCESS_STATE`.
+        if unsafe { alloc_slot.read() } != 0 {
             // SAFETY: `used` was previously pool-allocated by `SeAppendPrivileges`.
             unsafe { pool::free_checked(used.cast()) };
         }
-        // SAFETY: `aux` is a valid writable `AUX_ACCESS_DATA`.
-        unsafe { (*aux).PrivilegesUsed = moved };
-        // SAFETY: caller guarantees `state` is a valid writable `ACCESS_STATE`.
-        unsafe { (*state).PrivilegesAllocated = 1 };
+        // SAFETY: `aux` is a writable `AUX_ACCESS_DATA`.
+        unsafe { used_slot.write_unaligned(moved) };
+        // SAFETY: caller guarantees `state` is a writable `ACCESS_STATE`.
+        unsafe { alloc_slot.write(1) };
         moved
     } else {
         used
@@ -819,9 +779,10 @@ fn nt_access_check_core<'s>(
             return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
         }
         // Single-fetch length already captured by the thunk.
-        let l = ps.len_checked()? as u32;
-        if l < size_of::<PRIVILEGE_SET>() as u32 {
-            psl.write(size_of::<PRIVILEGE_SET>() as u32).ok();
+        let l = u32::try_from(ps.len_checked()?)
+            .map_err(|_| nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER))?;
+        if l < PRIVILEGE_SET_MIN_LEN {
+            psl.write(PRIVILEGE_SET_MIN_LEN).ok();
             return Err(nk_ntabi::nt_err!(STATUS_BUFFER_TOO_SMALL));
         }
         (l, Some((ps, psl)))
@@ -854,16 +815,22 @@ fn nt_access_check_core<'s>(
         let priv_count = outcome.privileges.len();
         let req_ps_len = size_of::<PRIVILEGE_SET>()
             + priv_count.saturating_sub(1) * size_of::<LUID_AND_ATTRIBUTES>();
+        let Ok(req_ps_len_u32) = u32::try_from(req_ps_len) else {
+            return Err(nk_ntabi::nt_err!(STATUS_BUFFER_TOO_SMALL));
+        };
+        let Ok(priv_count_u32) = u32::try_from(priv_count) else {
+            return Err(nk_ntabi::nt_err!(STATUS_BUFFER_TOO_SMALL));
+        };
         if (priv_buf_len as usize) < req_ps_len {
-            privilege_set_length.write(req_ps_len as u32).ok();
+            privilege_set_length.write(req_ps_len_u32).ok();
             return Err(nk_ntabi::nt_err!(STATUS_BUFFER_TOO_SMALL));
         }
         let mut ps_out = alloc::vec![0u8; req_ps_len];
-        ps_out[0..4].copy_from_slice(&(priv_count as u32).to_le_bytes());
+        ps_out[0..4].copy_from_slice(&priv_count_u32.to_le_bytes());
         ps_out[4..8].copy_from_slice(&0u32.to_le_bytes());
         for (i, &luid) in outcome.privileges.iter().enumerate() {
             let off = 8 + i * size_of::<LUID_AND_ATTRIBUTES>();
-            ps_out[off..off + 4].copy_from_slice(&(luid as u32).to_le_bytes());
+            ps_out[off..off + 4].copy_from_slice(&luid_low32(luid).to_le_bytes());
             ps_out[off + 4..off + 8].copy_from_slice(&((luid >> 32) as u32).to_le_bytes());
             ps_out[off + 8..off + 12]
                 .copy_from_slice(&nk_security::token::SE_PRIVILEGE_USED_FOR_ACCESS.to_le_bytes());
@@ -871,7 +838,7 @@ fn nt_access_check_core<'s>(
         if !privilege_set.is_null() {
             privilege_set.copy_from_slice(&ps_out)?;
         }
-        privilege_set_length.write(req_ps_len as u32)?;
+        privilege_set_length.write(req_ps_len_u32)?;
     }
     granted_access.write(outcome.granted)?;
     access_status.write(nt_status)?;
@@ -1066,7 +1033,7 @@ pub(crate) unsafe extern "C" fn SeAccessCheckWithHint(
     sd: *mut c_void,
     _desired_access_hint: u32,
     subject: *mut SECURITY_SUBJECT_CONTEXT,
-    subject_locked: u8,
+    _subject_locked: u8,
     desired: u32,
     previously_granted: u32,
     privileges: *mut *mut PRIVILEGE_SET,
@@ -1075,17 +1042,23 @@ pub(crate) unsafe extern "C" fn SeAccessCheckWithHint(
     granted: *mut u32,
     status: *mut NTSTATUS,
 ) -> u8 {
+    // SAFETY: per the contract.
+    let snap = unsafe { token::effective_body(subject) }.map(token::TokenBody::snapshot);
+    // SAFETY: per the contract.
+    let imp_level = unsafe { impersonation_level(subject) };
     // SAFETY: delegates with the exact same caller pointers.
     unsafe {
-        SeAccessCheck(
+        access_check_with_token(
             sd,
-            subject,
-            subject_locked,
+            snap.as_ref(),
+            None,
+            imp_level,
+            STATUS_NO_TOKEN,
             desired,
             previously_granted,
             privileges,
             mapping,
-            access_mode,
+            crate::syscall::capture::PreviousMode::from_raw(access_mode),
             granted,
             status,
         )
@@ -1132,7 +1105,7 @@ pub(crate) struct SE_ACCESS_REPLY {
 /// `subject`, `request`, and `reply` point to valid caller structures.
 pub(crate) unsafe extern "C" fn SeAccessCheckEx(
     subject: *mut SECURITY_SUBJECT_CONTEXT,
-    subject_locked: u8,
+    _subject_locked: u8,
     request: *const SE_ACCESS_REQUEST,
     reply: *mut SE_ACCESS_REPLY,
     _object_type_list: *const c_void,
@@ -1197,17 +1170,23 @@ pub(crate) unsafe extern "C" fn SeAccessCheckEx(
             .cast::<*mut *mut PRIVILEGE_SET>()
             .read_unaligned()
     };
-    // SAFETY: validated request/reply pointers forward to `SeAccessCheck` per caller contract.
+    // SAFETY: caller guarantees `subject` is a captured subject context.
+    let snap = unsafe { token::effective_body(subject) }.map(token::TokenBody::snapshot);
+    // SAFETY: caller guarantees `subject` is a readable `SECURITY_SUBJECT_CONTEXT`.
+    let imp_level = unsafe { impersonation_level(subject) };
+    // SAFETY: validated request/reply pointers forward to `access_check_with_token`.
     unsafe {
-        SeAccessCheck(
+        access_check_with_token(
             sd,
-            subject,
-            subject_locked,
+            snap.as_ref(),
+            None,
+            imp_level,
+            STATUS_NO_TOKEN,
             req.desired_access,
             req.previously_granted_access,
             privs,
             req.generic_mapping,
-            access_mode,
+            crate::syscall::capture::PreviousMode::from_raw(access_mode),
             granted_ptr,
             status_ptr,
         )

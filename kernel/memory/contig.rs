@@ -62,9 +62,9 @@ pub(crate) extern "C" fn MmAllocateContiguousNodeMemory(
     let out: *mut c_void = match protect::protection(protect) {
         Some(p) if p.access && p.write && !p.exec => alloc(
             number_of_bytes,
-            lowest_acceptable_address as u64,
-            highest_acceptable_address as u64,
-            boundary_address_multiple as u64,
+            lowest_acceptable_address.cast_unsigned(),
+            highest_acceptable_address.cast_unsigned(),
+            boundary_address_multiple.cast_unsigned(),
         )
         .cast(),
         _ => core::ptr::null_mut(),
@@ -91,9 +91,9 @@ pub(crate) extern "C" fn MmAllocateContiguousMemorySpecifyCache(
     }
     alloc(
         number_of_bytes,
-        lowest_acceptable_address as u64,
-        highest_acceptable_address as u64,
-        boundary_address_multiple as u64,
+        lowest_acceptable_address.cast_unsigned(),
+        highest_acceptable_address.cast_unsigned(),
+        boundary_address_multiple.cast_unsigned(),
     )
     .cast()
 }

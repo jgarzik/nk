@@ -342,7 +342,12 @@ pub(crate) unsafe fn dispatch_process(
                 unsafe {
                     seh::call(
                         entry.routine,
-                        [proc_addr, pid as usize, info_ptr.addr(), 0],
+                        [
+                            proc_addr,
+                            crate::rt::usize_from_u64(pid),
+                            info_ptr.addr(),
+                            0,
+                        ],
                         &Guard::Nothing,
                     );
                 }
@@ -360,7 +365,12 @@ pub(crate) unsafe fn dispatch_process(
                 unsafe {
                     seh::call(
                         entry.routine,
-                        [parent_pid as usize, pid as usize, usize::from(creating), 0],
+                        [
+                            crate::rt::usize_from_u64(parent_pid),
+                            crate::rt::usize_from_u64(pid),
+                            usize::from(creating),
+                            0,
+                        ],
                         &Guard::Nothing,
                     );
                 }
@@ -388,7 +398,12 @@ pub(crate) fn dispatch_thread(pid: u64, tid: u64, create: bool) {
             unsafe {
                 seh::call(
                     routine,
-                    [pid as usize, tid as usize, usize::from(create), 0],
+                    [
+                        crate::rt::usize_from_u64(pid),
+                        crate::rt::usize_from_u64(tid),
+                        usize::from(create),
+                        0,
+                    ],
                     &Guard::Nothing,
                 );
             }
@@ -446,7 +461,7 @@ pub(crate) fn notify_image_load(load: ImageLoadInfo<'_>) {
     const IMAGE_ADDRESSING_MODE_32BIT: usize = 3;
     let info = IMAGE_INFO {
         Properties: IMAGE_ADDRESSING_MODE_32BIT | if load.system_mode { 1 << 8 } else { 0 },
-        ImageBase: core::ptr::with_exposed_provenance_mut(load.base as usize),
+        ImageBase: core::ptr::with_exposed_provenance_mut(crate::rt::usize_from_u64(load.base)),
         ImageSelector: 0,
         ImageSize: load.size,
         ImageSectionNumber: 0,
@@ -483,7 +498,12 @@ pub(crate) unsafe fn dispatch_image(
             unsafe {
                 seh::call(
                     routine,
-                    [full_image_name.addr(), pid as usize, image_info.addr(), 0],
+                    [
+                        full_image_name.addr(),
+                        crate::rt::usize_from_u64(pid),
+                        image_info.addr(),
+                        0,
+                    ],
                     &Guard::Nothing,
                 );
             }

@@ -41,10 +41,16 @@ pub(crate) fn register_object_types() {
             delete_at_dispatch: true,
             ..Default::default()
         });
+    }
+    // SAFETY: called once during single-threaded early boot before concurrent object creation.
+    unsafe {
         object::Kind::<UserTimer2>::new().register(TypeProcedures {
             delete: Some(timer2_deleted),
             ..Default::default()
         });
+    }
+    // SAFETY: called once during single-threaded early boot before concurrent object creation.
+    unsafe {
         object::Kind::<WorkerFactory>::new().register(TypeProcedures {
             delete: Some(wf_deleted),
             ..Default::default()
@@ -221,11 +227,14 @@ pub(crate) fn create_wait_completion_packet(
             ),
         },
         |placed| {
+            let state_slot = placed
+                .get()
+                .wait_block
+                .as_ptr()
+                .wrapping_byte_add(core::mem::offset_of!(KWAIT_BLOCK, BlockState))
+                .cast::<u8>();
             // SAFETY: `wait_block` lies inside the unpublished, pinned OB slot.
-            unsafe {
-                (&raw mut (*placed.get().wait_block.as_ptr()).BlockState)
-                    .write(WAIT_BLOCK_INACTIVE);
-            }
+            unsafe { state_slot.write(WAIT_BLOCK_INACTIVE) };
             Ok(())
         },
     )) else {
@@ -298,22 +307,29 @@ pub(crate) fn associate_wait_completion_packet(
         };
 
         // Check target signal state / link wait block under `ObjectLock` (no spinlock held!).
-        // SAFETY: `target_hdr` and `wcp_ref` are live objects (`target` is held inside `wcp.state`).
-        let signaled_now = unsafe {
-            let lock = ObjectLock::take(target_hdr);
+        let signaled_now = {
+            // SAFETY: `target_hdr` is a live dispatcher object held inside `wcp.state`.
+            let lock = unsafe { ObjectLock::take(target_hdr) };
             if lock.signal_state() > 0 {
-                lock.take_object(ke_obj::TakeReason::Wcp);
+                // SAFETY: `lock` owns `target_hdr`'s dispatcher lock and `signal_state > 0`.
+                unsafe { lock.take_object(ke_obj::TakeReason::Wcp) };
                 true
             } else {
                 let block = wcp_ref.wait_block.as_ptr();
-                (&raw mut (*block).WaitType).write(WAIT_WCP);
-                (&raw mut (*block).WaitKey).write(0);
-                (&raw mut (*block).Thread).write(wcp_ref.as_ptr().cast());
-                (&raw mut (*block).Object).write(target_hdr.cast());
+                // SAFETY: `op_lock` serializes mutation of `wcp_ref.wait_block` while unlinked.
+                unsafe { (*block).WaitType = WAIT_WCP };
+                // SAFETY: `op_lock` serializes mutation of `wcp_ref.wait_block` while unlinked.
+                unsafe { (*block).WaitKey = 0 };
+                // SAFETY: `op_lock` serializes mutation of `wcp_ref.wait_block` while unlinked.
+                unsafe { (*block).Thread = wcp_ref.as_ptr().cast() };
+                // SAFETY: `op_lock` serializes mutation of `wcp_ref.wait_block` while unlinked.
+                unsafe { (*block).Object = target_hdr.cast() };
                 wcp_ref.wait_gen.store(assoc_gen, Ordering::Release);
                 // Self-reference keeps `wcp` alive while linked on `target_hdr`.
-                object::reference(wcp_ref.as_ptr().cast());
-                lock.link(block);
+                // SAFETY: `wcp_ref` holds a live reference to `WaitCompletionPacket`.
+                unsafe { object::reference(wcp_ref.as_ptr().cast()) };
+                // SAFETY: `block` is initialized, inactive, and pinned inside `wcp_ref`.
+                unsafe { lock.link(block) };
                 false
             }
         };
@@ -374,15 +390,20 @@ pub(crate) fn cancel_wait_completion_packet(
             return Ok(NtSuccess::PENDING);
         };
         let target_hdr = target_ref.cast::<DISPATCHER_HEADER>();
-        // SAFETY: `target_hdr` and `wcp_ref` are live; `op_lock` prevents concurrent associate.
-        let unlinked = unsafe {
-            let lock = ObjectLock::take(target_hdr);
+        let unlinked = {
+            // SAFETY: `target_hdr` is a live dispatcher object held by `target_ref`.
+            let lock = unsafe { ObjectLock::take(target_hdr) };
             let block = wcp_ref.wait_block.as_ptr();
-            if (&raw const (*block).BlockState).read() == WAIT_BLOCK_ACTIVE
-                && (&raw const (*block).Object).read() == target_hdr.cast()
+            // SAFETY: `op_lock` prevents concurrent associate; `lock` serializes dispatcher state.
+            let state = unsafe { (*block).BlockState };
+            // SAFETY: `op_lock` prevents concurrent associate; `lock` serializes dispatcher state.
+            let obj = unsafe { (*block).Object };
+            if state == WAIT_BLOCK_ACTIVE
+                && obj == target_hdr.cast()
                 && wcp_ref.wait_gen.load(Ordering::Acquire) == snap_gen
             {
-                lock.unlink(block);
+                // SAFETY: `block` is active and linked on `target_hdr` under `lock`.
+                unsafe { lock.unlink(block) };
                 true
             } else {
                 false
@@ -526,7 +547,7 @@ pub(crate) fn set_timer2(
     let held = handle::lookup::<UserTimer2, TimerModifyState>(timer_handle, rq)?;
     // SAFETY: `held` keeps the `KTIMER2` alive; `per` was validated above.
     unsafe {
-        timer2::KeSetTimer2(held.timer.as_ptr(), due, per, core::ptr::null_mut());
+        let _ = timer2::set(held.timer.as_ptr(), due, per);
     }
     Ok(NtSuccess::SUCCESS)
 }
@@ -541,7 +562,7 @@ pub(crate) fn cancel_timer2(
     let held = handle::lookup::<UserTimer2, TimerModifyState>(timer_handle, rq)?;
     // SAFETY: `held` keeps the `KTIMER2` alive.
     unsafe {
-        timer2::KeCancelTimer2(held.timer.as_ptr(), core::ptr::null_mut());
+        let _ = timer2::cancel(held.timer.as_ptr());
     }
     Ok(NtSuccess::SUCCESS)
 }
@@ -726,14 +747,14 @@ pub(crate) fn set_timer(
     // Call `KeSetTimerEx` directly with the millisecond `period` so the full
     // `0..=i32::MAX` ms legacy range is preserved without 100ns overflow.
     let prev = unsafe {
-        crate::kcore::timer::KeSetTimerEx(
+        crate::kcore::timer::set(
             held.timer.as_ptr().cast::<nk_ntabi::ke::KTIMER>(),
             due,
             period,
             core::ptr::null_mut(),
         )
     };
-    previous_state.write_opt(u8::from(prev != 0))?;
+    previous_state.write_opt(u8::from(prev))?;
     Ok(NtSuccess::SUCCESS)
 }
 
@@ -785,7 +806,7 @@ pub(crate) fn set_timer_ex<'s>(
     // Call `KeSetTimerEx` directly with the millisecond `period` so the full
     // `0..=i32::MAX` ms legacy range is preserved without 100ns overflow.
     let prev = unsafe {
-        crate::kcore::timer::KeSetTimerEx(
+        crate::kcore::timer::set(
             held.timer.as_ptr().cast::<nk_ntabi::ke::KTIMER>(),
             due,
             period,
@@ -793,8 +814,7 @@ pub(crate) fn set_timer_ex<'s>(
         )
     };
     let prev_field = crate::nested_out!(TimerSetCoalescableInfo, previous_state: *mut u8);
-    info.nested_user_out(prev_field)
-        .write_opt(u8::from(prev != 0))?;
+    info.nested_user_out(prev_field).write_opt(u8::from(prev))?;
     Ok(NtSuccess::SUCCESS)
 }
 
@@ -806,8 +826,8 @@ pub(crate) fn cancel_timer(
 ) -> NtResult {
     let held = handle::lookup::<UserTimer2, TimerModifyState>(timer_handle, rq)?;
     // SAFETY: `held` keeps the `KTIMER2` alive.
-    let was_set = unsafe { timer2::KeCancelTimer2(held.timer.as_ptr(), core::ptr::null_mut()) };
-    current_state.write_opt(u8::from(was_set != 0))?;
+    let was_set = unsafe { timer2::cancel(held.timer.as_ptr()) };
+    current_state.write_opt(u8::from(was_set))?;
     Ok(NtSuccess::SUCCESS)
 }
 
@@ -934,12 +954,11 @@ unsafe impl object::SafeBody for WorkerFactory {}
 /// # Safety
 /// `body` is a `WorkerFactory` with zero remaining references.
 pub(crate) unsafe extern "C" fn wf_deleted(body: *mut c_void) {
-    // SAFETY: per the contract; `iocp` is still alive until `drop_in_place`.
-    unsafe {
-        let wf = &*body.cast::<WorkerFactory>();
-        wf.iocp.unbind_worker_factory(body.cast());
-        core::ptr::drop_in_place(body.cast::<WorkerFactory>());
-    }
+    // SAFETY: caller guarantees `body` is a live `WorkerFactory` with zero remaining refs.
+    let wf = unsafe { &*body.cast::<WorkerFactory>() };
+    wf.iocp.unbind_worker_factory(body.cast());
+    // SAFETY: `wf` reference is no longer used and `body` has zero remaining refs.
+    unsafe { core::ptr::drop_in_place(body.cast::<WorkerFactory>()) };
 }
 
 /// Maximum worker threads a single `WorkerFactory` may spawn.
@@ -1121,7 +1140,7 @@ pub(crate) fn on_iocp_packet(wf_ref: ObRef<WorkerFactory>) {
         QueueWork,
     }
     // Sample caller IRQL before taking `wf_ref.state`, which raises to `DISPATCH_LEVEL`.
-    let at_passive = crate::kcore::kspin::KeGetCurrentIrql() == 0;
+    let at_passive = crate::kcore::irql::current() == 0;
     let action = {
         let mut st = wf_ref.state.lock();
         let limit = st.max_threads.clamp(1, MAX_WORKER_FACTORY_THREADS);
@@ -1150,15 +1169,22 @@ pub(crate) fn on_iocp_packet(wf_ref: ObRef<WorkerFactory>) {
             let item = wf_ref.create_work.as_ptr();
             let raw = wf_ref.into_typed_raw();
             // SAFETY: `create_queued` flipped `false -> true` under `wf.state`,
-            // granting exclusive access to `wf.create_work`; `wf_deferred_create`
-            // adopts `raw`.
+            // granting exclusive access to `wf.create_work`.
             unsafe {
-                (*item).List.Flink = core::ptr::null_mut();
-                (*item).List.Blink = core::ptr::null_mut();
-                (*item).WorkerRoutine = crate::kcore::seh::DriverFn::some(wf_deferred_create);
-                (*item).Parameter = raw.cast();
-                crate::executive::work::queue_raw(item, 0 /* CriticalWorkQueue */);
+                item.write(nk_ntabi::ex::WORK_QUEUE_ITEM {
+                    List: nk_ntabi::ke::LIST_ENTRY {
+                        Flink: core::ptr::null_mut(),
+                        Blink: core::ptr::null_mut(),
+                    },
+                    WorkerRoutine: crate::kcore::seh::DriverFn::some(wf_deferred_create),
+                    Parameter: raw.cast(),
+                });
             }
+            // SAFETY: `item` is initialized and pinned inside `wf` whose reference `raw`
+            // is adopted by `wf_deferred_create`.
+            unsafe {
+                crate::executive::work::queue_raw(item, 0 /* CriticalWorkQueue */)
+            };
         }
     }
 }

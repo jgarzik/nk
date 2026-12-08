@@ -3,4 +3,4 @@
 scenario: x86_64
 fails: scenario
 file: kernel/kcore/thread.rs
-remove:                 lock.set_signal_state(1);
+remove:             lock.set_signal_state(1);

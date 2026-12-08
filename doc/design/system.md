@@ -1,4 +1,4 @@
-# System Information, WHEA & Diagnostics (`executive::sysinfo`, `whea`, `kd`)
+# System Information, WHEA & Diagnostics (`executive::sysinfo`, `hwerror`, `debug`)
 
 Part of NK's design ([DESIGN.md](../DESIGN.md)): the principles there apply.
 

@@ -13,7 +13,7 @@
 
 #![allow(non_snake_case)]
 
-use super::irp::{DrvIrp, IoReleaseCancelSpinLock};
+use super::irp::DrvIrp;
 use crate::kcore::seh::{self, DriverCall, DriverFn, Guard};
 use core::ffi::c_void;
 use nk_ntabi::io::*;
@@ -23,11 +23,15 @@ use nk_ntabi::status::*;
 /// caller gave a context block, that block's pointer to the request.
 fn unmark(irp: &DrvIrp<'_>) {
     let marked = irp.driver_context(3);
-    // SAFETY: `marked`, when non-null, names a queue or context block whose
-    // first `u32` identifies its type.
-    unsafe {
-        if !marked.is_null() && marked.cast::<u32>().read() == IO_TYPE_CSQ_IRP_CONTEXT {
-            (&raw mut (*marked.cast::<IO_CSQ_IRP_CONTEXT>()).Irp).write(core::ptr::null_mut());
+    if !marked.is_null() {
+        // SAFETY: non-null `marked` names a queue or context block whose first `u32` identifies its type.
+        let ty = unsafe { marked.cast::<u32>().read() };
+        if ty == IO_TYPE_CSQ_IRP_CONTEXT {
+            let irp_slot = marked
+                .wrapping_byte_add(core::mem::offset_of!(IO_CSQ_IRP_CONTEXT, Irp))
+                .cast::<*mut IRP>();
+            // SAFETY: `marked` was verified to be an `IO_CSQ_IRP_CONTEXT` whose `Irp` slot is writable.
+            unsafe { irp_slot.write(core::ptr::null_mut()) };
         }
     }
     irp.clear_driver_context(3);
@@ -127,7 +131,13 @@ impl Callbacks {
         let status =
             unsafe { Self::call(self.insert, [csq.addr(), irp.addr(), context.addr(), 0]) };
         if self.ex {
-            status as NTSTATUS
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "Windows ABI returns 32-bit NTSTATUS in the low 32 bits of the return register"
+            )]
+            {
+                status as NTSTATUS
+            }
         } else {
             STATUS_SUCCESS
         }
@@ -170,11 +180,7 @@ impl Callbacks {
     }
 }
 
-/// # Safety
-/// `csq` is a queue set up by `IoCsqInitialize`.
-unsafe fn callbacks(csq: *mut IO_CSQ) -> Callbacks {
-    // SAFETY: per the contract.
-    let queue = unsafe { csq.read_unaligned() };
+fn callbacks(queue: IO_CSQ, csq_addr: usize) -> Callbacks {
     let insert = queue.CsqInsertIrp.addr();
     if insert == 0
         || queue.CsqRemoveIrp.is_none()
@@ -184,7 +190,7 @@ unsafe fn callbacks(csq: *mut IO_CSQ) -> Callbacks {
         || queue.CsqCompleteCanceledIrp.is_none()
     {
         crate::debug::bugcheck(format_args!(
-            "IoCsq: {csq:p} is not an initialized cancel-safe queue"
+            "IoCsq: {csq_addr:#x} is not an initialized cancel-safe queue"
         ));
     }
     Callbacks {
@@ -209,23 +215,94 @@ unsafe extern "C" fn cancelled(_device: *mut DEVICE_OBJECT, irp: *mut IRP) {
     // that does. The queue's lock is what excludes the insert and the
     // removal; the cancel lock is not needed and is let go first.
     let view = unsafe { DrvIrp::from_driver(irp) };
-    IoReleaseCancelSpinLock(view.cancel_irql());
+    super::irp::release_cancel_lock(view.cancel_irql());
     let marked = view.driver_context(3);
-    // SAFETY: `marked` points to a live `IO_CSQ` or `IO_CSQ_IRP_CONTEXT`.
-    unsafe {
-        let csq = if marked.cast::<u32>().read() == IO_TYPE_CSQ_IRP_CONTEXT {
-            (*marked.cast::<IO_CSQ_IRP_CONTEXT>()).Csq
-        } else {
-            marked.cast::<IO_CSQ>()
+    // SAFETY: `marked` points to a live `IO_CSQ` or `IO_CSQ_IRP_CONTEXT` whose leading `u32` is its type.
+    let ty = unsafe { marked.cast::<u32>().read() };
+    let csq = if ty == IO_TYPE_CSQ_IRP_CONTEXT {
+        let csq_slot = marked
+            .wrapping_byte_add(core::mem::offset_of!(IO_CSQ_IRP_CONTEXT, Csq))
+            .cast::<*mut IO_CSQ>();
+        // SAFETY: `marked` is a live `IO_CSQ_IRP_CONTEXT` with an initialized `Csq` pointer.
+        unsafe { csq_slot.read() }
+    } else {
+        marked.cast::<IO_CSQ>()
+    };
+    // SAFETY: `csq` points to an initialized `IO_CSQ`.
+    let raw_csq = unsafe { csq.read_unaligned() };
+    let queue = callbacks(raw_csq, csq.addr());
+    let mut irql = 0;
+    // SAFETY: `csq` is an initialized queue and `irql` is writable.
+    unsafe { queue.acquire(csq, &raw mut irql) };
+    // SAFETY: queue lock is held and `irp` belongs to `csq`.
+    unsafe { queue.remove(csq, irp) };
+    unmark(&view);
+    // SAFETY: balances `queue.acquire` above with the saved `irql`.
+    unsafe { queue.release(csq, irql) };
+    // SAFETY: `irp` was removed from `csq` and is ready for cancel completion.
+    unsafe { queue.complete(csq, irp) };
+}
+
+/// Queue `irp` into `csq`, marking it pending and cancellable.
+///
+/// # Safety
+/// `csq` is an initialized queue; `irp` is being dispatched to the caller;
+/// `context` is null or writable for an `IO_CSQ_IRP_CONTEXT`; `insert_context`
+/// is what the queue's insert routine expects.
+unsafe fn insert_irp(
+    csq: *mut IO_CSQ,
+    irp: *mut IRP,
+    context: *mut IO_CSQ_IRP_CONTEXT,
+    insert_context: *mut c_void,
+) -> NTSTATUS {
+    // SAFETY: caller guarantees `irp` is a live `IRP` being dispatched.
+    let view = unsafe { DrvIrp::from_driver(irp) };
+    // SAFETY: caller guarantees `csq` points to an initialized `IO_CSQ`.
+    let raw_csq = unsafe { csq.read_unaligned() };
+    let queue = callbacks(raw_csq, csq.addr());
+    if context.is_null() {
+        // SAFETY: `csq` stays live while `irp` is queued.
+        unsafe { view.set_driver_context(3, csq.cast()) };
+    } else {
+        let ctx_val = IO_CSQ_IRP_CONTEXT {
+            Type: IO_TYPE_CSQ_IRP_CONTEXT,
+            Irp: irp,
+            Csq: csq,
         };
-        let queue = callbacks(csq);
-        let mut irql = 0;
-        queue.acquire(csq, &raw mut irql);
-        queue.remove(csq, irp);
-        unmark(&view);
-        queue.release(csq, irql);
-        queue.complete(csq, irp);
+        // SAFETY: caller guarantees non-null `context` is writable for `IO_CSQ_IRP_CONTEXT`.
+        unsafe { context.write_unaligned(ctx_val) };
+        // SAFETY: `context` stays live while `irp` is queued.
+        unsafe { view.set_driver_context(3, context.cast()) };
     }
+    let mut irql = 0;
+    // SAFETY: `csq` is an initialized queue and `irql` is writable.
+    unsafe { queue.acquire(csq, &raw mut irql) };
+    // SAFETY: queue lock is held; `irp` and `insert_context` satisfy the queue's insert contract.
+    let status = unsafe { queue.insert(csq, irp, insert_context) };
+    if status < 0 {
+        // SAFETY: balances `queue.acquire` above with the saved `irql`.
+        unsafe { queue.release(csq, irql) };
+        return status;
+    }
+    // `IoMarkIrpPending`.
+    if let Some(loc) = view.current_location() {
+        loc.or_control(SL_PENDING_RETURNED);
+    }
+    // SAFETY: `irp` is live and `cancelled` is a valid `DRIVER_CANCEL` routine.
+    let installed = unsafe { super::irp::install_cancel_routine(irp, cancelled) };
+    if installed == super::irp::CancelInstall::AlreadyCancelled {
+        // SAFETY: queue lock is held and `irp` was just inserted into `csq`.
+        unsafe { queue.remove(csq, irp) };
+        unmark(&view);
+        // SAFETY: balances `queue.acquire` above with the saved `irql`.
+        unsafe { queue.release(csq, irql) };
+        // SAFETY: `irp` was removed from `csq` and is ready for cancel completion.
+        unsafe { queue.complete(csq, irp) };
+    } else {
+        // SAFETY: balances `queue.acquire` above with the saved `irql`.
+        unsafe { queue.release(csq, irql) };
+    }
+    status
 }
 
 /// [`IoCsqInsertIrp`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iocsqinsertirp):
@@ -242,7 +319,7 @@ pub(crate) unsafe extern "C" fn IoCsqInsertIrp(
     context: *mut IO_CSQ_IRP_CONTEXT,
 ) {
     // SAFETY: per the contract.
-    unsafe { IoCsqInsertIrpEx(csq, irp, context, core::ptr::null_mut()) };
+    unsafe { insert_irp(csq, irp, context, core::ptr::null_mut()) };
 }
 
 /// [`IoCsqInsertIrpEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iocsqinsertirpex):
@@ -261,42 +338,7 @@ pub(crate) unsafe extern "C" fn IoCsqInsertIrpEx(
     insert_context: *mut c_void,
 ) -> NTSTATUS {
     // SAFETY: per the contract.
-    unsafe {
-        let view = DrvIrp::from_driver(irp);
-        let queue = callbacks(csq);
-        if context.is_null() {
-            view.set_driver_context(3, csq.cast());
-        } else {
-            context.write_unaligned(IO_CSQ_IRP_CONTEXT {
-                Type: IO_TYPE_CSQ_IRP_CONTEXT,
-                Irp: irp,
-                Csq: csq,
-            });
-            view.set_driver_context(3, context.cast());
-        }
-        let mut irql = 0;
-        queue.acquire(csq, &raw mut irql);
-        let status = queue.insert(csq, irp, insert_context);
-        if status < 0 {
-            queue.release(csq, irql);
-            return status;
-        }
-        // `IoMarkIrpPending`.
-        if let Some(loc) = view.current_location() {
-            loc.or_control(SL_PENDING_RETURNED);
-        }
-        if super::irp::install_cancel_routine(irp, cancelled)
-            == super::irp::CancelInstall::AlreadyCancelled
-        {
-            queue.remove(csq, irp);
-            unmark(&view);
-            queue.release(csq, irql);
-            queue.complete(csq, irp);
-        } else {
-            queue.release(csq, irql);
-        }
-        status
-    }
+    unsafe { insert_irp(csq, irp, context, insert_context) }
 }
 
 /// [`IoCsqRemoveIrp`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iocsqremoveirp):
@@ -313,22 +355,34 @@ pub(crate) unsafe extern "C" fn IoCsqRemoveIrp(
     if csq.is_null() || context.is_null() {
         return core::ptr::null_mut();
     }
-    // SAFETY: per the contract; `context.Irp` is read under the queue's lock.
-    unsafe {
-        let queue = callbacks(csq);
-        let mut irql = 0;
-        queue.acquire(csq, &raw mut irql);
-        let irp = (&raw const (*context).Irp).read_unaligned();
-        let removed = if !irp.is_null() && super::irp::clear_cancel_routine(irp) {
-            queue.remove(csq, irp);
-            unmark(&DrvIrp::from_driver(irp));
-            irp
-        } else {
-            core::ptr::null_mut()
-        };
-        queue.release(csq, irql);
-        removed
-    }
+    // SAFETY: caller guarantees `csq` points to an initialized `IO_CSQ`.
+    let raw_csq = unsafe { csq.read_unaligned() };
+    let queue = callbacks(raw_csq, csq.addr());
+    let mut irql = 0;
+    // SAFETY: `csq` is an initialized queue and `irql` is writable.
+    unsafe { queue.acquire(csq, &raw mut irql) };
+    let irp_slot = context
+        .wrapping_byte_add(core::mem::offset_of!(IO_CSQ_IRP_CONTEXT, Irp))
+        .cast::<*mut IRP>();
+    // SAFETY: `context.Irp` is readable under the queue's lock.
+    let irp = unsafe { irp_slot.read_unaligned() };
+    let cleared = !irp.is_null() && {
+        // SAFETY: non-null `irp` is live under the queue's lock.
+        unsafe { super::irp::clear_cancel_routine(irp) }
+    };
+    let removed = if cleared {
+        // SAFETY: queue lock is held and `irp` is still queued in `csq`.
+        unsafe { queue.remove(csq, irp) };
+        // SAFETY: `irp` is live after removal under the queue's lock.
+        let view = unsafe { DrvIrp::from_driver(irp) };
+        unmark(&view);
+        irp
+    } else {
+        core::ptr::null_mut()
+    };
+    // SAFETY: balances `queue.acquire` above with the saved `irql`.
+    unsafe { queue.release(csq, irql) };
+    removed
 }
 
 /// [`IoCsqRemoveNextIrp`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iocsqremovenextirp):
@@ -341,30 +395,36 @@ pub(crate) unsafe extern "C" fn IoCsqRemoveNextIrp(
     csq: *mut IO_CSQ,
     peek_context: *mut c_void,
 ) -> *mut IRP {
-    // SAFETY: per the contract; requests the queue's peek returns are
-    // live while the queue's lock is held.
-    unsafe {
-        let queue = callbacks(csq);
-        let mut irql = 0;
-        queue.acquire(csq, &raw mut irql);
-        let mut irp = core::ptr::null_mut();
-        loop {
-            irp = queue.peek(csq, irp, peek_context);
-            if irp.is_null() {
-                break;
-            }
-            // Its cancel routine already taken: it is being cancelled,
-            // and belongs to the canceller.
-            if !super::irp::clear_cancel_routine(irp) {
-                continue;
-            }
-            queue.remove(csq, irp);
-            unmark(&DrvIrp::from_driver(irp));
+    // SAFETY: caller guarantees `csq` points to an initialized `IO_CSQ`.
+    let raw_csq = unsafe { csq.read_unaligned() };
+    let queue = callbacks(raw_csq, csq.addr());
+    let mut irql = 0;
+    // SAFETY: `csq` is an initialized queue and `irql` is writable.
+    unsafe { queue.acquire(csq, &raw mut irql) };
+    let mut irp = core::ptr::null_mut();
+    loop {
+        // SAFETY: queue lock is held; `peek` walks queued IRPs matching `peek_context`.
+        irp = unsafe { queue.peek(csq, irp, peek_context) };
+        if irp.is_null() {
             break;
         }
-        queue.release(csq, irql);
-        irp
+        // Its cancel routine already taken: it is being cancelled,
+        // and belongs to the canceller.
+        // SAFETY: `irp` returned by `peek` is live while the queue's lock is held.
+        let cleared = unsafe { super::irp::clear_cancel_routine(irp) };
+        if !cleared {
+            continue;
+        }
+        // SAFETY: queue lock is held and `irp` is queued in `csq`.
+        unsafe { queue.remove(csq, irp) };
+        // SAFETY: `irp` is live after removal under the queue's lock.
+        let view = unsafe { DrvIrp::from_driver(irp) };
+        unmark(&view);
+        break;
     }
+    // SAFETY: balances `queue.acquire` above with the saved `irql`.
+    unsafe { queue.release(csq, irql) };
+    irp
 }
 
 /// The WDM version this kernel implements: that of Windows 10.

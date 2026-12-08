@@ -3,4 +3,4 @@
 scenario: x86_64
 fails: ke.bugcheck.order
 file: kernel/kcore/bugcheck.rs
-remove:         (&raw mut (*entry.Blink).Flink).write(entry.Flink);
+remove:     unsafe { blink_flink.write(entry.Flink) };

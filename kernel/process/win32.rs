@@ -138,13 +138,19 @@ pub(crate) unsafe fn invoke_callout(callout_type: u32, params: *mut c_void) -> N
     crate::kcore::seh::drop_on_unwind(sess_slot, |_| {
         // SAFETY: `raw` is a registered `Win32CalloutFn`; any `SessionRef` pin
         // is owned by `drop_on_unwind` across the callout.
-        unsafe {
+        let ret = unsafe {
             crate::kcore::seh::call(
                 raw as usize,
                 [0, callout_type as usize, params as usize, 0],
                 &crate::kcore::seh::Guard::Nothing,
-            ) as NTSTATUS
-        }
+            )
+        };
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "NTSTATUS return value occupies the low 32 bits of the return register"
+        )]
+        let status = ret as NTSTATUS;
+        status
     })
 }
 
@@ -178,14 +184,17 @@ pub(crate) fn ensure_gui_thread() -> NTSTATUS {
                         initialize: 1,
                         _pad: 0,
                     };
-                    // SAFETY: `pparams` matches `CALLOUT_PROCESS`; `with_undo` resets
-                    // `win32_callout_state` from `1 -> 0` if `win32k` raises SEH.
-                    // No `Drop` owners are live in this frame across `invoke_callout`.
+                    let run_callout = || {
+                        // SAFETY: `pparams` matches `CALLOUT_PROCESS` and stays pinned on this stack.
+                        unsafe { invoke_callout(CALLOUT_PROCESS, (&raw mut pparams).cast()) }
+                    };
+                    // SAFETY: `with_undo` resets `win32_callout_state` from `1 -> 0` if
+                    // `win32k` raises SEH; no `Drop` owners are live in this frame across the call.
                     let st = unsafe {
                         crate::kcore::seh::with_undo(
                             reset_callout_state,
                             core::ptr::from_ref(state).cast_mut().cast(),
-                            || invoke_callout(CALLOUT_PROCESS, (&raw mut pparams).cast()),
+                            run_callout,
                         )
                     };
                     if !nt_success(st) && st != STATUS_ALREADY_WIN32 {
@@ -252,18 +261,16 @@ pub(crate) fn query_global_atom_table() -> *mut c_void {
 
 /// Invoke Win32k thread-exit cleanup if `thread` was converted to a GUI thread.
 ///
-/// # Safety
-/// `thread` must be a live `ETHREAD` belonging to the exiting thread.
-pub(crate) unsafe fn on_thread_exit(thread: *mut crate::kcore::thread::Thread) {
-    if thread.is_null() || current_callout_ptr().is_null() {
+/// Invoke Win32k thread-exit cleanup if `thread` was converted to a Win32 thread.
+pub(crate) fn on_thread_exit(thread: &crate::kcore::thread::Thread) {
+    if current_callout_ptr().is_null() {
         return;
     }
-    // SAFETY: per the contract.
-    if unsafe { super::process::PsGetThreadWin32Thread(thread) }.is_null() {
+    if super::process::thread_win32_thread(thread).is_null() {
         return;
     }
     let mut tparams = Win32ThreadCalloutParams {
-        thread: thread.cast(),
+        thread: core::ptr::from_ref(thread).cast_mut().cast(),
         callout_type: 1, // PsW32ThreadCalloutExit
         _pad: 0,
     };
@@ -378,20 +385,11 @@ unsafe fn win32_close_common(
     let mut params = Win32CloseParams {
         process,
         object,
-        process_handle_count: process_handle_count as u32,
-        system_handle_count: system_handle_count as u32,
+        process_handle_count: u32::try_from(process_handle_count).unwrap_or(u32::MAX),
+        system_handle_count: u32::try_from(system_handle_count).unwrap_or(u32::MAX),
     };
     // SAFETY: `params` matches Windows' `WIN32_CLOSEMETHOD_PARAMETERS`.
     let _ = unsafe { invoke_callout(callout, (&raw mut params).cast()) };
-}
-
-/// Dispatch an OB delete procedure for a Win32k object type.
-///
-/// # Safety
-/// Called by the object manager with a live object body pointer.
-unsafe fn win32_delete_common(callout: u32, mut object: *mut c_void) {
-    // SAFETY: `WIN32_DELETEMETHOD_PARAMETERS` is `{ PVOID Object; }`.
-    let _ = unsafe { invoke_callout(callout, (&raw mut object).cast()) };
 }
 
 /// Dispatch an OB okay-to-close procedure for a Win32k object type.
@@ -464,9 +462,9 @@ macro_rules! win32_ob_procs {
             }
             /// # Safety
             /// Invoked by OB on object deletion.
-            pub(crate) unsafe extern "C" fn delete(object: *mut c_void) {
-                // SAFETY: forwarded from OB.
-                unsafe { win32_delete_common($delete, object) }
+            pub(crate) unsafe extern "C" fn delete(mut object: *mut c_void) {
+                // SAFETY: `WIN32_DELETEMETHOD_PARAMETERS` is `{ PVOID Object; }`.
+                let _ = unsafe { invoke_callout($delete, (&raw mut object).cast()) };
             }
             /// # Safety
             /// Invoked by OB before closing a handle.

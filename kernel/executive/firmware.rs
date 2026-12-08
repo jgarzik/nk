@@ -116,19 +116,19 @@ pub(crate) fn query_table(buffer: &mut [u8]) -> (NTSTATUS, Option<u32>) {
     use crate::kcore::seh::{DriverCall, Guard, driver_fn_from_addr};
     type FirmwareTableHandler = unsafe extern "C" fn(*mut u8) -> NTSTATUS;
     // SAFETY: `handler` is a registered `PFNFTH` (`NTSTATUS (*)(PSYSTEM_FIRMWARE_TABLE_INFORMATION)`).
-    // `buffer` is 4-byte aligned, >= `HEADER` bytes, and not accessed through
+    let func = unsafe { driver_fn_from_addr::<FirmwareTableHandler>(handler) };
+    // SAFETY: `buffer` is 4-byte aligned, >= `HEADER` bytes, and not accessed through
     // Rust references while the callback runs (`Reg::to_reg` exposes provenance).
     let status = unsafe {
-        driver_fn_from_addr::<FirmwareTableHandler>(handler)
-            .call(
-                (buffer.as_mut_ptr(),),
-                &Guard::Undo {
-                    undo: query_table_unwind,
-                    context: core::ptr::with_exposed_provenance_mut(driver),
-                },
-            )
-            .unwrap_or(STATUS_NOT_IMPLEMENTED)
-    };
+        func.call(
+            (buffer.as_mut_ptr(),),
+            &Guard::Undo {
+                undo: query_table_unwind,
+                context: core::ptr::with_exposed_provenance_mut(driver),
+            },
+        )
+    }
+    .unwrap_or(STATUS_NOT_IMPLEMENTED);
     // SAFETY: releases the reference taken above.
     unsafe { object::dereference(driver as *mut u8) };
     let written = u32::from_le_bytes([buffer[0xC], buffer[0xD], buffer[0xE], buffer[0xF]]);
@@ -180,11 +180,13 @@ pub(crate) unsafe extern "C" fn ExGetSystemFirmwareTable(
     }
     if status == STATUS_SUCCESS && !table_buffer.is_null() && payload_len > 0 {
         let copy_len = (payload_len as usize).min(buffer_length as usize);
-        // SAFETY: `table_buffer` is writable for `buffer_length` bytes.
+        let src = scratch[HEADER..].as_ptr();
+        // SAFETY: `table_buffer` is writable for `buffer_length` bytes (`>= copy_len`)
+        // and does not overlap kernel-allocated `scratch`.
         unsafe {
             table_buffer
                 .cast::<u8>()
-                .copy_from_nonoverlapping(scratch.as_ptr().add(HEADER), copy_len);
+                .copy_from_nonoverlapping(src, copy_len);
         }
     }
     status

@@ -114,9 +114,12 @@ unsafe fn lookup_heap(
         return None;
     }
     let candidate = heap_handle.cast::<KernelHeap>();
+    let magic_slot = candidate
+        .wrapping_byte_add(core::mem::offset_of!(KernelHeap, magic))
+        .cast::<u64>();
     // SAFETY: `pool::info` confirmed `candidate` is a live `HEAP_TAG` pool block
     // of exact size `size_of::<KernelHeap>()`.
-    let magic = unsafe { (&raw const (*candidate).magic).read() };
+    let magic = unsafe { magic_slot.read() };
     (magic == HEAP_MAGIC).then_some(candidate)
 }
 
@@ -430,8 +433,11 @@ pub(crate) unsafe extern "C" fn RtlDestroyHeap(heap_handle: *mut c_void) -> *mut
                 Some(core::ptr::with_exposed_provenance_mut::<KernelHeap>(m))
             } else if pool::info(heap_handle.cast()) == Some((size_of::<KernelHeap>(), HEAP_TAG)) {
                 let candidate = heap_handle.cast::<KernelHeap>();
+                let magic_slot = candidate
+                    .wrapping_byte_add(core::mem::offset_of!(KernelHeap, magic))
+                    .cast::<u64>();
                 // SAFETY: `pool::info` confirmed live `HEAP_TAG` allocation of `KernelHeap`.
-                let magic = unsafe { (&raw const (*candidate).magic).read() };
+                let magic = unsafe { magic_slot.read() };
                 (magic == HEAP_MAGIC).then_some(candidate)
             } else {
                 None

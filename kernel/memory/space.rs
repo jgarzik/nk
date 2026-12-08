@@ -83,7 +83,7 @@ pub(crate) struct WriteWatchBitmap {
 impl WriteWatchBitmap {
     /// Fallibly allocate a zeroed bitmap covering `[start, end)`.
     pub(crate) fn try_new(start: u64, end: u64) -> Result<Self, nk_ntabi::status::NTSTATUS> {
-        let pages = ((end.saturating_sub(start)) / PAGE_SIZE as u64) as usize;
+        let pages = crate::rt::usize_from_u64((end.saturating_sub(start)) / PAGE_SIZE as u64);
         let nwords = pages.div_ceil(64);
         let mut words = crate::rt::try_vec_with_capacity::<u64>(nwords)?;
         words.resize(nwords, 0);
@@ -100,7 +100,7 @@ impl WriteWatchBitmap {
         if page < self.base {
             return;
         }
-        let idx = ((page - self.base) / PAGE_SIZE as u64) as usize;
+        let idx = crate::rt::usize_from_u64((page - self.base) / PAGE_SIZE as u64);
         if idx < self.pages {
             self.words[idx >> 6] |= 1u64 << (idx & 63);
         }
@@ -113,8 +113,8 @@ impl WriteWatchBitmap {
         if lo >= hi {
             return;
         }
-        let first = ((lo - self.base) / PAGE_SIZE as u64) as usize;
-        let last = ((hi - self.base) / PAGE_SIZE as u64) as usize;
+        let first = crate::rt::usize_from_u64((lo - self.base) / PAGE_SIZE as u64);
+        let last = crate::rt::usize_from_u64((hi - self.base) / PAGE_SIZE as u64);
         for idx in first..last {
             self.words[idx >> 6] &= !(1u64 << (idx & 63));
         }
@@ -135,8 +135,8 @@ impl WriteWatchBitmap {
         if lo >= hi || limit == 0 {
             return Ok(out);
         }
-        let first = ((lo - self.base) / PAGE_SIZE as u64) as usize;
-        let last = ((hi - self.base) / PAGE_SIZE as u64) as usize;
+        let first = crate::rt::usize_from_u64((lo - self.base) / PAGE_SIZE as u64);
+        let last = crate::rt::usize_from_u64((hi - self.base) / PAGE_SIZE as u64);
         let first_word = first >> 6;
         let last_word = (last - 1) >> 6;
         for w in first_word..=last_word {
@@ -187,8 +187,8 @@ impl WriteWatchBitmap {
         let lo = new_start.max(self.base);
         let hi = new_end.min(self.base + (self.pages as u64) * PAGE_SIZE as u64);
         if lo < hi {
-            let first = ((lo - self.base) / PAGE_SIZE as u64) as usize;
-            let last = ((hi - self.base) / PAGE_SIZE as u64) as usize;
+            let first = crate::rt::usize_from_u64((lo - self.base) / PAGE_SIZE as u64);
+            let last = crate::rt::usize_from_u64((hi - self.base) / PAGE_SIZE as u64);
             for idx in first..last {
                 if (self.words[idx >> 6] & (1u64 << (idx & 63))) != 0 {
                     sliced.mark(self.base + (idx as u64) * PAGE_SIZE as u64);
@@ -1137,8 +1137,8 @@ fn walk_ptes_level(
 ) -> bool {
     let shift = 12 + 9 * u32::from(level);
     let span = 1u64 << shift;
-    let first_idx = ((lo - table_base) >> shift) as usize;
-    let last_idx = ((hi - 1 - table_base) >> shift) as usize;
+    let first_idx = crate::rt::usize_from_u64((lo - table_base) >> shift);
+    let last_idx = crate::rt::usize_from_u64((hi - 1 - table_base) >> shift);
     if level == 0 {
         let base_ptr = phys_to_virt(table).cast::<u64>();
         for idx in first_idx..=last_idx {
@@ -1238,8 +1238,8 @@ fn prune_level(
     }
     let shift = 12 + 9 * u32::from(level);
     let span = 1u64 << shift;
-    let first_idx = ((lo - table_base) >> shift) as usize;
-    let last_idx = ((hi - 1 - table_base) >> shift) as usize;
+    let first_idx = crate::rt::usize_from_u64((lo - table_base) >> shift);
+    let last_idx = crate::rt::usize_from_u64((hi - 1 - table_base) >> shift);
     let mut tables = UserTables;
     let mut detached_any = false;
     for idx in first_idx..=last_idx {

@@ -4,5 +4,6 @@
 scenario: aarch64
 fails: rtl.printf
 file: kernel/rtl/print.rs
-replace:             args.add(3),
-with:             args.add(2),
+occurrence: 1
+replace:             args.wrapping_add(3),
+with:             args.wrapping_add(2),

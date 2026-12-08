@@ -17,7 +17,6 @@ use core::ffi::c_void;
 use core::sync::atomic::{AtomicU64, Ordering};
 use nk_hwerror::{Configurations, Packet, Report, Retire, Routines, Table};
 use nk_ntabi::ex::GUID;
-use nk_ntabi::io::KERNEL_MODE;
 use nk_ntabi::status::{
     NTSTATUS, STATUS_INSUFFICIENT_RESOURCES, STATUS_INVALID_PARAMETER, STATUS_NOT_SUPPORTED,
     STATUS_SUCCESS, nt_success,
@@ -130,7 +129,12 @@ unsafe extern "C" fn correct_device_driver(
 /// # Safety
 /// `id` is the id of a source entered and not yet left.
 unsafe fn leave(id: *mut c_void) {
-    SOURCES.lock().table.leave(id.addr() as u32);
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "Guard::Undo context encodes a u32 error source id"
+    )]
+    let source_id = id.addr() as u32;
+    SOURCES.lock().table.leave(source_id);
 }
 
 /// Set the state of source `id` at `block`: NK's, and the copy in the
@@ -230,7 +234,12 @@ fn add(
         // SAFETY: the source's `Initialize`, a driver's, called as
         // Windows calls it: at the IRQL of the caller, which registers
         // at PASSIVE_LEVEL, with no lock held.
-        let status = unsafe { seh::call(initialize, arguments, &guard) } as NTSTATUS;
+        let raw_status = unsafe { seh::call(initialize, arguments, &guard) };
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "NTSTATUS is returned in the low 32 bits of the ABI return register"
+        )]
+        let status = raw_status as NTSTATUS;
         SOURCES.lock().table.leave(id);
         status
     } else {
@@ -345,7 +354,7 @@ pub(crate) extern "C" fn WheaGetErrorSource(id: u32) -> *mut WHEA_ERROR_SOURCE_D
 /// source are freed and the descriptor names none; packets named by a
 /// descriptor a driver brought to `WheaAddErrorSource` are the
 /// driver's and are left alone, as Windows' routine leaves them.
-pub(crate) extern "C" fn WheaRemoveErrorSource(id: u32) {
+fn remove_error_source(id: u32) {
     let (source, block) = {
         let mut sources = SOURCES.lock();
         let Some(source) = sources.table.begin_remove(id) else {
@@ -364,9 +373,7 @@ pub(crate) extern "C" fn WheaRemoveErrorSource(id: u32) {
     };
     while SOURCES.lock().table.retire(id) == Retire::Busy {
         // Windows' interval: 100 microseconds.
-        let interval = -1000i64;
-        // SAFETY: a relative interval in a local.
-        unsafe { wait::KeDelayExecutionThread(KERNEL_MODE, 0, &raw const interval) };
+        wait::delay(-1000);
     }
     let configured = SOURCES.lock().configurations.routines(source.kind);
     if source.kind == WHEA_ERR_SRC_TYPE_DEVICE_DRIVER {
@@ -441,11 +448,18 @@ pub(crate) extern "C" fn WheaRemoveErrorSource(id: u32) {
     kprintln!("whea: error source {id} removed");
 }
 
+/// [`WheaRemoveErrorSource`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-whearemoveerrorsource):
+/// mark the source for removal, wait for every in-flight report to finish, run
+/// its `Uninitialize`, and leave it removed.
+pub(crate) extern "C" fn WheaRemoveErrorSource(id: u32) {
+    remove_error_source(id);
+}
+
 /// [`WheaRemoveErrorSourceDeviceDriver`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-whearemoveerrorsourcedevicedriver):
 /// remove a device-driver hardware error source registered with
 /// `WheaAddErrorSourceDeviceDriver*` (`scmbus.sys`).
 pub(crate) extern "C" fn WheaRemoveErrorSourceDeviceDriver(error_source_id: u32) -> NTSTATUS {
-    WheaRemoveErrorSource(error_source_id);
+    remove_error_source(error_source_id);
     STATUS_SUCCESS
 }
 
@@ -637,7 +651,13 @@ unsafe fn report_device_driver(report: &DriverReport) -> NTSTATUS {
     if !report.device_name.is_null() {
         // SAFETY: per the contract, up to the terminator.
         for c in unsafe { crate::rtl::print::characters(report.device_name) }.take(name.len()) {
-            name[name_length] = c as u8;
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "characters() widens bytes from `*const u8` into `u16`, so each value is <= 0xFF"
+            )]
+            {
+                name[name_length] = c as u8;
+            }
             name_length += 1;
         }
     }
@@ -822,7 +842,15 @@ pub(crate) unsafe extern "C" fn WheaReportHwError(packet: *const WHEA_ERROR_PACK
     let source = SOURCES.lock().table.started(id);
     match nk_hwerror::packet(head.ErrorSeverity, head.Flags, source.is_some()) {
         Packet::Status(status) => status,
-        Packet::NoSourceStop => bugcheck::stop(0x122, [9, kind as i32 as usize, id as usize, 0]),
+        Packet::NoSourceStop => bugcheck::stop(
+            0x122,
+            [
+                9,
+                crate::rt::usize_from_u64(i64::from(kind.cast_signed()).cast_unsigned()),
+                id as usize,
+                0,
+            ],
+        ),
         Packet::Record { severity } => {
             let src_kind = source.map_or(kind, |s| s.kind);
             if severity == WHEA_ERR_SEV_FATAL {

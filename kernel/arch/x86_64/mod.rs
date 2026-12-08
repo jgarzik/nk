@@ -110,13 +110,12 @@ impl Uart {
     /// `info` must be the verified firmware-provided [`BootInfo`] describing
     /// this machine's serial hardware (not an arbitrary caller-fabricated address).
     pub(crate) unsafe fn new(info: &BootInfo) -> Option<Self> {
-        if info.serial.kind != Serial::PORT_16550
-            || info.serial.base == 0
-            || info.serial.base > u64::from(u16::MAX)
-        {
+        if info.serial.kind != Serial::PORT_16550 || info.serial.base == 0 {
             return None;
         }
-        let port = info.serial.base as u16;
+        let Ok(port) = u16::try_from(info.serial.base) else {
+            return None;
+        };
         // Probe 16550A presence using the scratch register (`port + 7`); an
         // absent I/O port floats high (`0xFF`) and fails the write/readback.
         const SCRATCH: u16 = 7;
@@ -230,7 +229,8 @@ pub(crate) fn ipi_send(number: usize) {
 
 /// Interrupt processor `number` on `vector`.
 pub(crate) fn interrupt_processor(number: usize, vector: u32) {
-    apic::send_interrupt(smp::hardware_id(number) as u32, vector);
+    let apic_id = u32::try_from(smp::hardware_id(number)).expect("x86-64 APIC ID exceeds u32");
+    apic::send_interrupt(apic_id, vector);
 }
 
 /// Stop every other processor where it stands, interrupts off or not:
@@ -358,16 +358,16 @@ pub(crate) unsafe fn switch_address_space(root: super::PageTableRoot) {
 /// `dst_root` must name an exclusively owned, zeroed page-table frame.
 pub(crate) unsafe fn copy_kernel_half(dst_root: super::PageTableRoot) {
     let src_root = kernel_address_space().expect("copy_kernel_half before low_half_init");
+    let src = crate::memory::phys_to_virt(src_root.pa())
+        .cast::<u64>()
+        .wrapping_add(256);
+    let dst = crate::memory::phys_to_virt(dst_root.pa())
+        .cast::<u64>()
+        .wrapping_add(256);
     // SAFETY: both `src_root` and `dst_root` are live page-table frames
     // reachable through the direct map; entries 256..512 of `src_root` are
     // immutable once `low_half_init` has populated them.
     unsafe {
-        let src = crate::memory::phys_to_virt(src_root.pa())
-            .cast::<u64>()
-            .add(256);
-        let dst = crate::memory::phys_to_virt(dst_root.pa())
-            .cast::<u64>()
-            .add(256);
         core::ptr::copy_nonoverlapping(src, dst, 256);
     }
 }
@@ -395,16 +395,14 @@ pub(crate) unsafe fn set_session_pdpt(root: super::PageTableRoot, pdpt: Option<n
     let pa = root.pa();
     assert!(!pa.is_zero(), "set_session_pdpt with null root");
     let entry = pdpt.map_or(0, |p| pt_arch().table(p));
+    let slot = crate::memory::phys_to_virt(pa)
+        .cast::<u64>()
+        .wrapping_add(SESSION_PML4_SLOT);
     // SAFETY: `root` is a live process PML4 reachable through the direct map;
-    // slot 498 is reserved exclusively for per-session mappings.
-    unsafe {
-        let slot = crate::memory::phys_to_virt(pa)
-            .cast::<u64>()
-            .add(SESSION_PML4_SLOT);
-        core::sync::atomic::AtomicU64::from_ptr(slot)
-            .store(entry, core::sync::atomic::Ordering::Release);
-    }
-    crate::kcore::ipi::call_all(flush_if_cr3_local, pa.raw() as usize);
+    // slot 498 is reserved exclusively for per-session mappings and aligned to 8 bytes.
+    let slot_atomic = unsafe { core::sync::atomic::AtomicU64::from_ptr(slot) };
+    slot_atomic.store(entry, core::sync::atomic::Ordering::Release);
+    crate::kcore::ipi::call_all(flush_if_cr3_local, crate::rt::usize_from_u64(pa.raw()));
 }
 
 fn flush_if_cr3_local(target_root: usize) {
@@ -544,7 +542,7 @@ pub(crate) fn pt_root() -> nk_memory::Pa {
 /// Drop any cached translation for the page at `va`, on every processor:
 /// each has to be asked.
 pub(crate) fn flush_tlb_page(va: u64) {
-    crate::kcore::ipi::call_all(flush_local, va as usize);
+    crate::kcore::ipi::call_all(flush_local, crate::rt::usize_from_u64(va));
 }
 
 /// Above this many pages, a full TLB shootdown is faster than looping `invlpg`
@@ -562,7 +560,7 @@ pub(crate) fn flush_tlb_range(va: u64, pages: usize) {
 }
 
 fn flush_range_local(&[va, pages]: &[u64; 2]) {
-    if pages as usize > FULL_TLB_FLUSH_THRESHOLD {
+    if crate::rt::usize_from_u64(pages) > FULL_TLB_FLUSH_THRESHOLD {
         // Low-half user addresses have `PTE.G` clear, so a CR3 reload flushes
         // them all in one shot. High-half kernel addresses have `PTE.G` set
         // (with `CR4.PGE`), so toggling `CR4.PGE` flushes global entries too.
@@ -601,7 +599,9 @@ fn flush_range_local(&[va, pages]: &[u64; 2]) {
         return;
     }
     for page in 0..pages {
-        flush_local(va.wrapping_add(page.wrapping_mul(4096)) as usize);
+        flush_local(crate::rt::usize_from_u64(
+            va.wrapping_add(page.wrapping_mul(4096)),
+        ));
     }
 }
 
@@ -708,7 +708,8 @@ pub(crate) fn cpu_description() -> (alloc::string::String, alloc::string::String
         "Intel64"
     };
     let ident = alloc::format!("{arch_prefix} Family {family} Model {model} Stepping {stepping}");
-    let mhz = (crate::kcore::time::frequency() / 1_000_000).clamp(1, u64::from(u32::MAX)) as u32;
+    let mhz =
+        u32::try_from((crate::kcore::time::frequency() / 1_000_000).max(1)).unwrap_or(u32::MAX);
     (ident, alloc::string::String::from(vendor), mhz)
 }
 

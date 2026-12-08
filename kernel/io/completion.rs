@@ -99,16 +99,18 @@ unsafe fn finish_mini_packet(mini_packet: usize) {
     let mp = core::ptr::with_exposed_provenance_mut::<nk_ntabi::io::IO_MINI_COMPLETION_PACKET_USER>(
         mini_packet,
     );
-    // SAFETY: per the contract.
-    unsafe {
-        let cb = (*mp).MiniPacketCallback;
-        let ctx = (*mp).Context;
-        let alloc = (*mp).Allocated;
-        if cb.is_some() {
-            let _ = cb.call((mp, ctx), &Guard::Nothing);
-        } else if alloc != 0 {
-            crate::memory::pool::free(mp.cast()).ok();
-        }
+    // SAFETY: `mp` is a live `IO_MINI_COMPLETION_PACKET_USER` passed to `IoSetIoCompletionEx`.
+    let cb = unsafe { (*mp).MiniPacketCallback };
+    // SAFETY: `mp` is a live `IO_MINI_COMPLETION_PACKET_USER`.
+    let ctx = unsafe { (*mp).Context };
+    // SAFETY: `mp` is a live `IO_MINI_COMPLETION_PACKET_USER`.
+    let alloc = unsafe { (*mp).Allocated };
+    if cb.is_some() {
+        // SAFETY: `cb` is a valid driver mini-completion callback for `mp` and `ctx`, invoked with no spinlock held.
+        let _ = unsafe { cb.call((mp, ctx), &Guard::Nothing) };
+    } else if alloc != 0 {
+        // SAFETY: `mp` was pool-allocated by `IoAllocateMiniCompletionPacket` and has no callback to free it.
+        unsafe { crate::memory::pool::free(mp.cast()) }.ok();
     }
 }
 
@@ -151,14 +153,15 @@ crate::define_right!(IoCompletion =>
 /// `body` is a live `IoCompletion` object with zero remaining references.
 pub(crate) unsafe extern "C" fn deleted(body: *mut c_void) {
     let iocp = body.cast::<IoCompletion>();
-    // SAFETY: per the contract; exclusive access during deletion.
-    unsafe {
-        let drained: alloc::vec::Vec<Packet> = (*iocp).queue.lock().packets.drain(..).collect();
-        seh::for_each_drop_on_unwind(drained.into_iter(), |pkt| {
-            finish_mini_packet(pkt.mini_packet);
-        });
-        core::ptr::drop_in_place(iocp);
-    }
+    // SAFETY: `iocp` is a live `IoCompletion` with exclusive access during deletion.
+    let drained: alloc::vec::Vec<Packet> =
+        unsafe { (*iocp).queue.lock() }.packets.drain(..).collect();
+    seh::for_each_drop_on_unwind(drained.into_iter(), |pkt| {
+        // SAFETY: `pkt.mini_packet` is 0 or a live `IO_MINI_COMPLETION_PACKET_USER`.
+        unsafe { finish_mini_packet(pkt.mini_packet) };
+    });
+    // SAFETY: `iocp` has zero remaining references and is ready to be dropped in place.
+    unsafe { core::ptr::drop_in_place(iocp) };
 }
 
 impl IoCompletion {
@@ -268,7 +271,7 @@ impl IoCompletion {
 
     /// Current queue depth of `self`.
     pub(crate) fn depth(&self) -> u32 {
-        self.queue.lock().packets.len() as u32
+        u32::try_from(self.queue.lock().packets.len()).unwrap_or(u32::MAX)
     }
 
     /// Dispatcher header of `self`'s notification event (signaled while non-empty).
@@ -566,7 +569,12 @@ pub(crate) fn remove_io_completion_ex(
     )?;
     let src = FileIoCompletionInformation::as_bytes_slice(&entries[..n]);
     io_completion_information.copy_from_slice(src)?;
-    num_entries_removed.write(n as u32)?;
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "n <= entries.len() (64), fits in u32"
+    )]
+    let removed = n as u32;
+    num_entries_removed.write(removed)?;
     Ok(NtSuccess::SUCCESS)
 }
 
@@ -629,13 +637,14 @@ pub(crate) unsafe extern "C" fn IoSetIoCompletionEx(
     let mp_addr = if mini_packet.is_null() {
         0
     } else {
-        // SAFETY: per the contract.
-        unsafe {
-            (*mini_packet).KeyContext = key_context;
-            (*mini_packet).ApcContext = apc_context;
-            (*mini_packet).IoStatus = io_status;
-            (*mini_packet).IoStatusInformation = io_status_information;
-        }
+        // SAFETY: caller guarantees non-null `mini_packet` points to writable `IO_MINI_COMPLETION_PACKET_USER`.
+        unsafe { (*mini_packet).KeyContext = key_context };
+        // SAFETY: caller guarantees non-null `mini_packet` points to writable `IO_MINI_COMPLETION_PACKET_USER`.
+        unsafe { (*mini_packet).ApcContext = apc_context };
+        // SAFETY: caller guarantees non-null `mini_packet` points to writable `IO_MINI_COMPLETION_PACKET_USER`.
+        unsafe { (*mini_packet).IoStatus = io_status };
+        // SAFETY: caller guarantees non-null `mini_packet` points to writable `IO_MINI_COMPLETION_PACKET_USER`.
+        unsafe { (*mini_packet).IoStatusInformation = io_status_information };
         mini_packet.expose_provenance()
     };
     // SAFETY: `iocp` is verified `IO_COMPLETION_TYPE` and `mp_addr` is live or 0.
@@ -669,12 +678,13 @@ pub(crate) unsafe extern "C" fn IoAllocateMiniCompletionPacket(
         return core::ptr::null_mut();
     }
     // SAFETY: `mp` is fresh zeroed pool storage of exact `IO_MINI_COMPLETION_PACKET_USER` size.
-    unsafe {
-        (*mp).PacketType = IO_MINI_COMPLETION_PACKET_TYPE;
-        (*mp).MiniPacketCallback = DriverFn::new(callback);
-        (*mp).Context = context;
-        (*mp).Allocated = 1;
-    }
+    unsafe { (*mp).PacketType = IO_MINI_COMPLETION_PACKET_TYPE };
+    // SAFETY: `mp` is fresh zeroed pool storage of exact `IO_MINI_COMPLETION_PACKET_USER` size.
+    unsafe { (*mp).MiniPacketCallback = DriverFn::new(callback) };
+    // SAFETY: `mp` is fresh zeroed pool storage of exact `IO_MINI_COMPLETION_PACKET_USER` size.
+    unsafe { (*mp).Context = context };
+    // SAFETY: `mp` is fresh zeroed pool storage of exact `IO_MINI_COMPLETION_PACKET_USER` size.
+    unsafe { (*mp).Allocated = 1 };
     mp
 }
 
@@ -691,13 +701,14 @@ pub(crate) unsafe extern "C" fn IoInitializeMiniCompletionPacket(
     if mini_packet.is_null() {
         return;
     }
-    // SAFETY: per the contract.
-    unsafe {
-        (*mini_packet).PacketType = IO_MINI_COMPLETION_PACKET_TYPE;
-        (*mini_packet).MiniPacketCallback = DriverFn::new(callback);
-        (*mini_packet).Context = context;
-        (*mini_packet).Allocated = 0;
-    }
+    // SAFETY: caller guarantees non-null `mini_packet` points to writable `IO_MINI_COMPLETION_PACKET_USER`.
+    unsafe { (*mini_packet).PacketType = IO_MINI_COMPLETION_PACKET_TYPE };
+    // SAFETY: caller guarantees non-null `mini_packet` points to writable `IO_MINI_COMPLETION_PACKET_USER`.
+    unsafe { (*mini_packet).MiniPacketCallback = DriverFn::new(callback) };
+    // SAFETY: caller guarantees non-null `mini_packet` points to writable `IO_MINI_COMPLETION_PACKET_USER`.
+    unsafe { (*mini_packet).Context = context };
+    // SAFETY: caller guarantees non-null `mini_packet` points to writable `IO_MINI_COMPLETION_PACKET_USER`.
+    unsafe { (*mini_packet).Allocated = 0 };
 }
 
 /// `IoFreeMiniCompletionPacket`: clear callback and release a pool-allocated
@@ -711,11 +722,12 @@ pub(crate) unsafe extern "C" fn IoFreeMiniCompletionPacket(
     if mini_packet.is_null() {
         return;
     }
-    // SAFETY: per the contract.
-    unsafe {
-        (*mini_packet).MiniPacketCallback = DriverFn::NULL;
-        if (*mini_packet).Allocated != 0 {
-            crate::memory::pool::free(mini_packet.cast()).ok();
-        }
+    // SAFETY: caller guarantees non-null `mini_packet` points to a live `IO_MINI_COMPLETION_PACKET_USER`.
+    unsafe { (*mini_packet).MiniPacketCallback = DriverFn::NULL };
+    // SAFETY: caller guarantees non-null `mini_packet` points to a live `IO_MINI_COMPLETION_PACKET_USER`.
+    let allocated = unsafe { (*mini_packet).Allocated };
+    if allocated != 0 {
+        // SAFETY: `mini_packet` was pool-allocated by `IoAllocateMiniCompletionPacket` and is no longer referenced.
+        unsafe { crate::memory::pool::free(mini_packet.cast()) }.ok();
     }
 }

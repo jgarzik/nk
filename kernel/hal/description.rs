@@ -44,10 +44,11 @@ fn acpi_bios() -> Option<Vec<u8>> {
     let map = unsafe {
         crate::foreign::ForeignSlice::from_raw(
             crate::memory::phys_to_virt(crate::memory::Pa::new(info.mmap_phys)),
-            info.mmap_len as usize,
+            crate::rt::usize_from_u64(info.mmap_len),
         )
     }?;
-    let regions = || nk_bootinfo::regions_source(&map, info.mmap_desc_size as usize);
+    let regions =
+        || nk_bootinfo::regions_source(&map, crate::rt::usize_from_u64(info.mmap_desc_size));
     let mut ranges = Vec::new();
     ranges.try_reserve_exact(regions().count()).ok()?;
     ranges.extend(regions().map(|region| Range {
@@ -148,7 +149,7 @@ fn loader_reserved_resource_list(phys: u64, size: u64) -> [u8; 40] {
         (
             CM_RESOURCE_TYPE_MEMORY_LARGE,
             CM_RESOURCE_MEMORY_LARGE_40,
-            ((size.div_ceil(256)) as u32),
+            u32::try_from(size.div_ceil(256)).unwrap_or(u32::MAX),
         )
     };
     buf[20] = res_type;
@@ -205,20 +206,26 @@ pub(crate) fn test() -> Result<(), &'static str> {
     let (Some(root), Some(count)) = (word(36), word(44)) else {
         return Err("the ACPI BIOS data is too short for its node");
     };
+    let count = crate::rt::usize_from_u64(count);
     if kind != REG_FULL_RESOURCE_DESCRIPTOR
         || Some(root) != platform::acpi_root()
         || count == 0
-        || data.len() != 52 + count as usize * 24
+        || data.len() != 52 + count * 24
     {
         return Err("the ACPI BIOS data does not name the root table and the memory map");
     }
     // Every range is whole pages and of a kind an E820 map has.
-    let whole = (0..count as usize).all(|n| {
+    let whole = (0..count).all(|n| {
         let at = 52 + n * 24;
         let (Some(base), Some(length), Some(kind)) = (word(at), word(at + 8), word(at + 16)) else {
             return false;
         };
-        base % 4096 == 0 && length % 4096 == 0 && length != 0 && (1..=7).contains(&(kind as u32))
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "E820 range kind occupies the low 32 bits of the 8-byte tail word"
+        )]
+        let e820_kind = kind as u32;
+        base % 4096 == 0 && length % 4096 == 0 && length != 0 && (1..=7).contains(&e820_kind)
     });
     if !whole {
         return Err("a range of the memory map is malformed");
@@ -263,25 +270,21 @@ pub(crate) unsafe extern "C" fn KeFindConfigurationEntry(
             continue;
         }
         visited += 1;
-        // SAFETY: per the contract, `node` is a valid tree node.
-        let (n_class, n_type, n_key, n_child, n_sibling) = unsafe {
-            (
-                (&raw const (*node).ComponentEntry.Class).read_unaligned(),
-                (&raw const (*node).ComponentEntry.Type).read_unaligned(),
-                (&raw const (*node).ComponentEntry.Key).read_unaligned(),
-                (&raw const (*node).Child).read_unaligned(),
-                (&raw const (*node).Sibling).read_unaligned(),
-            )
-        };
-        if n_class == class && n_type == kind && want_key.is_none_or(|k| n_key == k) {
+        // SAFETY: `node` is a non-null node in a valid `CONFIGURATION_COMPONENT_DATA` tree
+        // provided by `KeFindConfigurationEntry`'s caller.
+        let entry = unsafe { node.read_unaligned() };
+        if entry.ComponentEntry.Class == class
+            && entry.ComponentEntry.Type == kind
+            && want_key.is_none_or(|k| entry.ComponentEntry.Key == k)
+        {
             return node;
         }
         // Push sibling first so child is visited before sibling (pre-order DFS).
-        if !n_sibling.is_null() {
-            stack.push(n_sibling);
+        if !entry.Sibling.is_null() {
+            stack.push(entry.Sibling);
         }
-        if !n_child.is_null() {
-            stack.push(n_child);
+        if !entry.Child.is_null() {
+            stack.push(entry.Child);
         }
     }
     core::ptr::null_mut()

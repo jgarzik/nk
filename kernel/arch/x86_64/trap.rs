@@ -456,11 +456,26 @@ const PF_USER: u64 = 4;
 pub(super) fn context_of(frame: &Frame) -> Context {
     let mut c = seh::empty_context();
     c.ContextFlags = CONTEXT_FULL | CONTEXT_SEGMENTS;
-    c.MxCsr = frame.mxcsr as u32;
-    c.FltSave.MxCsr = frame.mxcsr as u32;
-    (c.SegCs, c.SegSs) = (frame.cs as u16, frame.ss as u16);
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "MXCSR is a 32-bit architectural register stored in a 64-bit Frame slot"
+    )]
+    let mxcsr = frame.mxcsr as u32;
+    c.MxCsr = mxcsr;
+    c.FltSave.MxCsr = mxcsr;
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "x86-64 CS and SS are 16-bit segment selectors zero-extended in the hardware trap frame"
+    )]
+    let (seg_cs, seg_ss) = (frame.cs as u16, frame.ss as u16);
+    (c.SegCs, c.SegSs) = (seg_cs, seg_ss);
     (c.SegDs, c.SegEs) = (c.SegSs, c.SegSs);
-    c.EFlags = frame.rflags as u32;
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "Windows x64 CONTEXT.EFlags stores the low 32 bits of architectural RFLAGS"
+    )]
+    let eflags = frame.rflags as u32;
+    c.EFlags = eflags;
     let live = super::unwind::capture();
     let regs = Regs {
         gpr: [
@@ -491,7 +506,7 @@ fn resume_as(frame: &mut Frame, c: &Context) {
     frame.rflags = frame.rflags & !EDITABLE_FLAGS | u64::from(c.EFlags) & EDITABLE_FLAGS;
     frame.mxcsr = u64::from(c.MxCsr);
     for (slot, x) in frame.xmm.iter_mut().zip(&c.FltSave.XmmRegisters) {
-        *slot = [x.Low, x.High as u64];
+        *slot = [x.Low, x.High.cast_unsigned()];
     }
     seh::load_nonvolatile_vectors(c);
 }
@@ -630,7 +645,7 @@ extern "C" fn trap_handler(frame: &mut Frame) -> u8 {
         // (`0xCC`) padding instruction; skip it when present.
         let mut next = [0u8; 1];
         let next_ok = if from_user {
-            crate::memory::user::UserRange::new(frame.rip as usize, 1)
+            crate::memory::user::UserRange::new(crate::rt::usize_from_u64(frame.rip), 1)
                 .and_then(|r| crate::memory::user::copy_from_user(&mut next, r).ok())
                 .is_some()
         } else {
@@ -643,10 +658,13 @@ extern "C" fn trap_handler(frame: &mut Frame) -> u8 {
         }
         const BREAKPOINT_PRINT: u64 = 1;
         if frame.rax == BREAKPOINT_PRINT {
-            let ptr = frame.rcx as usize;
-            let len = (frame.rdx as usize).min(512);
-            let comp = frame.r8 as u32;
-            let level = frame.r9 as u32;
+            let ptr = crate::rt::usize_from_u64(frame.rcx);
+            let len = crate::rt::usize_from_u64(frame.rdx).min(512);
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "Win64 DebugService BREAKPOINT_PRINT passes 32-bit ComponentId and Level in R8D/R9D"
+            )]
+            let (comp, level) = (frame.r8 as u32, frame.r9 as u32);
             let allow = (from_user && crate::debug::dbgprint_user())
                 || crate::rtl::print::debug_filter_passes(comp, level);
             if len > 0 && allow {
@@ -707,7 +725,12 @@ extern "C" fn trap_handler(frame: &mut Frame) -> u8 {
     // processor's own exceptions, as on Windows: its IRQL is its upper
     // four bits, 1. No exception uses it.
     if (vector >= 32 && vector != FAST_FAIL) || vector == u64::from(super::APC.0) {
-        super::apic::interrupt(vector as u32);
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "x86-64 IDT vectors are 0..256"
+        )]
+        let irq_vector = vector as u32;
+        super::apic::interrupt(irq_vector);
         if from_user {
             let me = crate::kcore::thread::CurrentThread::current();
             if me.is_terminating() {
@@ -799,11 +822,11 @@ extern "C" fn trap_handler(frame: &mut Frame) -> u8 {
                     nk_ntabi::status::STATUS_GUARD_PAGE_VIOLATION
                         | nk_ntabi::status::STATUS_STACK_OVERFLOW
                 ) {
-                    (status as u32, &[access, address])
+                    (status.cast_unsigned(), &[access, address])
                 } else {
                     (
                         STATUS_IN_PAGE_ERROR,
-                        &[access, address, u64::from(status as u32)],
+                        &[access, address, u64::from(status.cast_unsigned())],
                     )
                 }
             } else if vector == GENERAL_PROTECTION {
@@ -837,12 +860,12 @@ extern "C" fn trap_handler(frame: &mut Frame) -> u8 {
                     nk_ntabi::status::STATUS_GUARD_PAGE_VIOLATION
                         | nk_ntabi::status::STATUS_STACK_OVERFLOW
                 ) {
-                    return deliver(frame, status as u32, &[access, address]);
+                    return deliver(frame, status.cast_unsigned(), &[access, address]);
                 }
                 return deliver(
                     frame,
                     STATUS_IN_PAGE_ERROR,
-                    &[access, address, u64::from(status as u32)],
+                    &[access, address, u64::from(status.cast_unsigned())],
                 );
             }
             if stop.is_none() {
@@ -870,8 +893,15 @@ extern "C" fn trap_handler(frame: &mut Frame) -> u8 {
             }
             X87_FP => (x87_exception_code(), &[]),
             ALIGNMENT_CHECK => (STATUS_DATATYPE_MISALIGNMENT, &[]),
-            SIMD_FP => (simd_exception_code(frame.mxcsr as u32), &[]),
-            _ => (nk_ntabi::status::STATUS_UNSUCCESSFUL as u32, &[]),
+            SIMD_FP => {
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "MXCSR is a 32-bit architectural register stored in a 64-bit Frame slot"
+                )]
+                let mxcsr = frame.mxcsr as u32;
+                (simd_exception_code(mxcsr), &[])
+            }
+            _ => (nk_ntabi::status::STATUS_UNSUCCESSFUL.cast_unsigned(), &[]),
         };
         return super::user::handle_user_exception(frame, code, params);
     }
@@ -953,6 +983,17 @@ static IDT: Idt = Idt(UnsafeCell::new(
     }; 256],
 ));
 
+const IDT_LIMIT: u16 = {
+    const { assert!(size_of::<[Gate; 256]>() - 1 <= u16::MAX as usize) };
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "IDT byte limit (size_of::<[Gate; 256]>() - 1) is compile-time asserted to fit in u16"
+    )]
+    {
+        (size_of::<[Gate; 256]>() - 1) as u16
+    }
+};
+
 /// Build and load the IDT. `code_selector` is the kernel code segment;
 /// `df_ist`, `nmi_ist`, and `mc_ist` are separate interrupt-stack indices for
 /// double fault (vector 8), NMI (vector 2), and machine check (vector 18).
@@ -961,8 +1002,13 @@ pub(super) fn init(code_selector: u16, df_ist: u8, nmi_ist: u8, mc_ist: u8) {
     let idt = unsafe { &mut *IDT.0.get() };
     for (vector, gate) in idt.iter_mut().enumerate() {
         let addr = stubs() + vector as u64 * STUB_SIZE;
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "x86-64 IDT gate splits the 64-bit stub address into low/mid/high bitfields"
+        )]
+        let (offset_low, offset_mid) = (addr as u16, (addr >> 16) as u16);
         *gate = Gate {
-            offset_low: addr as u16,
+            offset_low,
             selector: code_selector,
             ist: match vector {
                 2 => nmi_ist,
@@ -978,13 +1024,13 @@ pub(super) fn init(code_selector: u16, df_ist: u8, nmi_ist: u8, mc_ist: u8) {
             } else {
                 INTERRUPT_GATE
             },
-            offset_mid: (addr >> 16) as u16,
+            offset_mid,
             offset_high: (addr >> 32) as u32,
             reserved: 0,
         };
     }
     let pointer = super::cpu::TablePointer {
-        limit: (size_of::<[Gate; 256]>() - 1) as u16,
+        limit: IDT_LIMIT,
         base: IDT.0.get() as u64,
     };
     // SAFETY: the IDT is static and fully initialised; every gate targets a
@@ -998,7 +1044,7 @@ pub(super) fn init(code_selector: u16, df_ist: u8, nmi_ist: u8, mc_ist: u8) {
 /// processor shares the one table.
 pub(super) fn load() {
     let pointer = super::cpu::TablePointer {
-        limit: (size_of::<[Gate; 256]>() - 1) as u16,
+        limit: IDT_LIMIT,
         base: IDT.0.get() as u64,
     };
     // SAFETY: as at the end of `init`.

@@ -4,4 +4,4 @@
 scenario: aarch64
 fails: ex.resource.starve
 file: kernel/executive/resource.rs
-remove:                 state.grant_exclusive((*waiter).thread);
+remove:                 state.grant_exclusive(thr);

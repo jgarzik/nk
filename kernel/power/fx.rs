@@ -718,9 +718,8 @@ pub(crate) unsafe extern "C" fn PoFxRegisterDevice(
     };
     // Given up automatically on refusal; moved into `Fx` once allocated.
     // SAFETY: `pdo` is a non-null live `DEVICE_OBJECT` supplied by the caller.
-    let base_raw = unsafe { device::IoGetDeviceAttachmentBaseRef(pdo) };
-    // SAFETY: `base_raw` carries the +1 OB reference returned above.
-    let held = unsafe { ObRef::<DEVICE_OBJECT>::adopt_typed(base_raw) };
+    let pdo_dev = unsafe { device::DevPtr::from_raw(pdo) };
+    let held = device::attachment_base_ref(&pdo_dev);
     let base = held.as_ptr();
     if !has_device_node(&device::DevPtr::from_ref(&held)) {
         return STATUS_INVALID_PARAMETER;
@@ -998,16 +997,8 @@ pub(crate) unsafe extern "C" fn PoFxActivateComponent(handle: *mut c_void, index
 /// activation goes, the driver's `ComponentIdleConditionCallback` is
 /// called, at `DISPATCH_LEVEL`, and the component is idle once the
 /// driver has answered with `PoFxCompleteIdleCondition`. The flags are
-/// `PoFxActivateComponent`'s. The component stays in F0: NK asks for
-/// no low-power state.
-///
-/// Stops the system as the pinned kernel does for a component with no
-/// activation outstanding.
-///
-/// # Safety
-/// `handle` came from `PoFxRegisterDevice`.
-pub(crate) unsafe extern "C" fn PoFxIdleComponent(handle: *mut c_void, index: u32, flags: u32) {
-    let handle_addr = handle.addr();
+/// Release one component activation reference on `handle_addr`.
+fn idle_component(handle_addr: usize, index: u32, flags: u32) {
     let (blocking, other_thread) = checked_flags(handle_addr, index, flags);
     if blocking {
         irql::expect_passive("idling a component and waiting for it");
@@ -1025,6 +1016,15 @@ pub(crate) unsafe extern "C" fn PoFxIdleComponent(handle: *mut c_void, index: u3
         // SAFETY: pinned by `ServingPin` (including across SEH unwind).
         unsafe { settle(fx_ptr, index, blocking, transition) };
     });
+}
+
+/// [`PoFxIdleComponent`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-pofxidlecomponent):
+/// release an activation reference from `PoFxActivateComponent`.
+///
+/// # Safety
+/// `handle` came from `PoFxRegisterDevice`.
+pub(crate) unsafe extern "C" fn PoFxIdleComponent(handle: *mut c_void, index: u32, flags: u32) {
+    idle_component(handle.addr(), index, flags);
 }
 
 /// [`PoFxCompleteIdleCondition`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-pofxcompleteidlecondition):
@@ -1079,8 +1079,7 @@ pub(crate) unsafe extern "C" fn PoFxStartDevicePowerManagement(handle: *mut c_vo
         },
     );
     for index in 0..parts {
-        // SAFETY: per the contract.
-        unsafe { PoFxIdleComponent(handle, index, FLAG_BLOCKING) };
+        idle_component(handle.addr(), index, FLAG_BLOCKING);
     }
 }
 

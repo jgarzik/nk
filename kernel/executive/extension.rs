@@ -143,16 +143,15 @@ pub(crate) unsafe extern "C" fn ExRegisterExtension(
     registration: *const c_void,
 ) -> NTSTATUS {
     let registration = registration.cast::<Registration>();
-    // SAFETY: per the contract.
-    let (id, host_version, functions, table, host_interface) = unsafe {
-        (
-            (&raw const (*registration).id).read_unaligned(),
-            (&raw const (*registration).version).read_unaligned(),
-            (&raw const (*registration).functions).read_unaligned(),
-            (&raw const (*registration).table).read_unaligned(),
-            (&raw const (*registration).host_interface).read_unaligned(),
-        )
-    };
+    // SAFETY: caller guarantees `registration` points to a readable `Registration`.
+    let Registration {
+        id,
+        version: host_version,
+        functions,
+        table,
+        host_interface,
+        ..
+    } = unsafe { registration.read_unaligned() };
     if version & 0xFFFF_0000 != REGISTRATION_VERSION || (table.is_null() && functions != 0) {
         return STATUS_INVALID_PARAMETER;
     }
@@ -170,8 +169,11 @@ pub(crate) unsafe extern "C" fn ExRegisterExtension(
     if functions < host.functions {
         return STATUS_INVALID_PARAMETER;
     }
-    // SAFETY: per the contract, the table holds `functions` routines.
-    if (0..usize::from(functions)).any(|i| unsafe { table.add(i).read_unaligned() }.is_null()) {
+    if (0..usize::from(functions)).any(|i| {
+        let slot = table.wrapping_add(i);
+        // SAFETY: caller guarantees `table` holds `functions` readable routine pointers.
+        unsafe { slot.read_unaligned() }.is_null()
+    }) {
         return STATUS_ACCESS_DENIED;
     }
     if host
@@ -194,14 +196,13 @@ pub(crate) unsafe extern "C" fn ExRegisterExtension(
     if let Some(notify) = host.notify {
         notify(1);
     }
-    // SAFETY: per the contract.
-    unsafe {
-        if !host_interface.is_null() {
-            // NK's hosts have no interface of their own.
-            host_interface.write_unaligned(core::ptr::null_mut());
-        }
-        extension.write_unaligned(*host);
+    if !host_interface.is_null() {
+        // NK's hosts have no interface of their own.
+        // SAFETY: caller guarantees non-null `host_interface` is writable.
+        unsafe { host_interface.write_unaligned(core::ptr::null_mut()) };
     }
+    // SAFETY: caller guarantees `extension` is writable.
+    unsafe { extension.write_unaligned(*host) };
     STATUS_SUCCESS
 }
 

@@ -106,6 +106,59 @@ fn event_guid_and_sync(event: u32) -> Option<([u8; 16], bool)> {
     }
 }
 
+/// Report a volume event for `file`, optionally using a caller-provided
+/// custom notification buffer.
+///
+/// # Safety
+/// `file` is a live open `FILE_OBJECT` on the volume; `event_notification` is
+/// null or points to a writable `TARGET_DEVICE_CUSTOM_NOTIFICATION` header
+/// (at least `TARGET_DEVICE_CUSTOM_HEADER` bytes). Called at `PASSIVE_LEVEL`.
+unsafe fn notify_volume_event(
+    file: *mut FILE_OBJECT,
+    event: u32,
+    event_notification: *mut TARGET_DEVICE_CUSTOM_NOTIFICATION,
+) -> NTSTATUS {
+    let Some((guid, now)) = event_guid_and_sync(event) else {
+        return STATUS_INVALID_PARAMETER;
+    };
+    // SAFETY: `file` is a live open `FILE_OBJECT` at `PASSIVE_LEVEL`.
+    let device = match unsafe { notify::related_target(file) } {
+        Ok(device) => device as *mut DEVICE_OBJECT,
+        Err(status) => return status,
+    };
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "TARGET_DEVICE_CUSTOM_HEADER is a fixed ABI header size well under u16::MAX"
+    )]
+    const DEFAULT_NOTIF_SIZE: u16 = TARGET_DEVICE_CUSTOM_HEADER as u16;
+    let default_notif = TARGET_DEVICE_CUSTOM_NOTIFICATION {
+        Version: 1,
+        Size: DEFAULT_NOTIF_SIZE,
+        Event: guid,
+        FileObject: core::ptr::null_mut(),
+        NameBufferOffset: -1,
+        CustomDataBuffer: [0],
+    };
+    let notif_ptr = if event_notification.is_null() {
+        &raw const default_notif
+    } else {
+        let event_slot = event_notification
+            .wrapping_byte_add(core::mem::offset_of!(
+                TARGET_DEVICE_CUSTOM_NOTIFICATION,
+                Event
+            ))
+            .cast::<[u8; 16]>();
+        // SAFETY: `event_notification` is a non-null writable custom notification header.
+        unsafe { event_slot.write_unaligned(guid) };
+        event_notification.cast_const()
+    };
+    // SAFETY: `device` is a referenced target device object and `notif_ptr` is valid for this call.
+    unsafe { notify::report_target_change(device, notif_ptr, now, 0, 0) };
+    // SAFETY: `device` holds the reference obtained from `notify::related_target`.
+    unsafe { object::dereference(device.cast()) };
+    STATUS_SUCCESS
+}
+
 /// [`FsRtlNotifyVolumeEventEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtlnotifyvolumeeventex):
 /// report a volume event with a caller-provided custom notification payload.
 ///
@@ -117,41 +170,9 @@ pub(crate) unsafe extern "C" fn FsRtlNotifyVolumeEventEx(
     event: u32,
     event_notification: *mut TARGET_DEVICE_CUSTOM_NOTIFICATION,
 ) -> NTSTATUS {
-    let Some((guid, now)) = event_guid_and_sync(event) else {
-        return STATUS_INVALID_PARAMETER;
-    };
-    // SAFETY: per the contract.
-    let device = match unsafe { notify::related_target(file) } {
-        Ok(device) => device as *mut DEVICE_OBJECT,
-        Err(status) => return status,
-    };
-    let default_notif = TARGET_DEVICE_CUSTOM_NOTIFICATION {
-        Version: 1,
-        Size: TARGET_DEVICE_CUSTOM_HEADER as u16,
-        Event: guid,
-        FileObject: core::ptr::null_mut(),
-        NameBufferOffset: -1,
-        CustomDataBuffer: [0],
-    };
-    let notif_ptr = if event_notification.is_null() {
-        &raw const default_notif
-    } else {
-        // SAFETY: caller supplied a writable `TARGET_DEVICE_CUSTOM_NOTIFICATION`.
-        unsafe {
-            (*event_notification).Event = guid;
-        }
-        event_notification.cast_const()
-    };
-    if now {
-        // SAFETY: `device` is a referenced target device object and `notif_ptr` is valid for this call.
-        unsafe { notify::report_target_change(device, notif_ptr) };
-    } else {
-        // SAFETY: `device` is a referenced target device object and `notif_ptr` is valid for this call.
-        unsafe { notify::IoReportTargetDeviceChangeAsynchronous(device, notif_ptr, 0, 0) };
-    }
-    // SAFETY: `device` holds the reference obtained from `notify::related_target`.
-    unsafe { object::dereference(device.cast()) };
-    STATUS_SUCCESS
+    // SAFETY: `file` is an open volume `FILE_OBJECT` and `event_notification` is
+    // null or a writable notification header at `PASSIVE_LEVEL`.
+    unsafe { notify_volume_event(file, event, event_notification) }
 }
 
 /// [`FsRtlNotifyVolumeEvent`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtlnotifyvolumeevent).
@@ -162,8 +183,8 @@ pub(crate) unsafe extern "C" fn FsRtlNotifyVolumeEvent(
     file: *mut FILE_OBJECT,
     event: u32,
 ) -> NTSTATUS {
-    // SAFETY: per the contract.
-    unsafe { FsRtlNotifyVolumeEventEx(file, event, core::ptr::null_mut()) }
+    // SAFETY: `file` is an open volume `FILE_OBJECT` at `PASSIVE_LEVEL`.
+    unsafe { notify_volume_event(file, event, core::ptr::null_mut()) }
 }
 
 /// [`FsRtlDismountComplete`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtldismountcomplete):

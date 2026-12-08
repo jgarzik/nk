@@ -66,13 +66,10 @@ pub(crate) unsafe extern "C" fn HeadlessDispatch(
     match headless::dispatch(command, !output.is_null() && !output_size.is_null()) {
         Verdict::Status(status) => status,
         Verdict::Zeroed => {
-            // SAFETY: per the contract: both are there, and the buffer
-            // is as long as the caller says.
-            unsafe {
-                output
-                    .cast::<u8>()
-                    .write_bytes(0, output_size.read_unaligned())
-            };
+            // SAFETY: caller guarantees non-null `output_size` is readable.
+            let len = unsafe { output_size.read_unaligned() };
+            // SAFETY: caller guarantees non-null `output` is writable for `len` bytes.
+            unsafe { output.cast::<u8>().write_bytes(0, len) };
             STATUS_SUCCESS
         }
     }
@@ -98,7 +95,7 @@ pub(crate) extern "C" fn ExIsManufacturingModeEnabled() -> u8 {
 /// `EXCEPTION_EXECUTE_HANDLER` (`1`) when called on behalf of user mode,
 /// `EXCEPTION_CONTINUE_SEARCH` (`0`) for kernel mode.
 pub(crate) extern "C" fn ExSystemExceptionFilter() -> i32 {
-    i32::from(crate::kcore::thread::ExGetPreviousMode() == nk_ntabi::io::USER_MODE)
+    i32::from(crate::kcore::thread::previous_mode().is_user())
 }
 
 /// `ExShareAddressSpaceWithDevice`: SVM/PASID device address-space sharing is

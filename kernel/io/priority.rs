@@ -257,26 +257,29 @@ pub(crate) unsafe extern "C" fn IoFreeSfioStreamIdentifier(
 /// # Safety
 /// `driver` is a live driver object nothing else is registering.
 pub(crate) unsafe fn test(driver: *mut DRIVER_OBJECT) -> Result<(), &'static str> {
-    // SAFETY: per the contract.
-    unsafe {
-        if IoRegisterPriorityCallback(driver, test as *const () as usize) != STATUS_SUCCESS
-            || (*driver).Flags.load(Ordering::Acquire) & DRVO_PRIORITY_CALLBACK == 0
-        {
-            return Err("a driver's routine was not registered");
-        }
-        if IoRegisterPriorityCallback(driver, test as *const () as usize)
-            != STATUS_ALREADY_REGISTERED
-        {
-            return Err("a driver's second routine was not refused");
-        }
-        IoUnregisterPriorityCallback(driver);
-        if (*driver).Flags.load(Ordering::Acquire) & DRVO_PRIORITY_CALLBACK != 0
-            || REGISTERED.lock().iter().any(|&slot| slot == driver.addr())
-        {
-            return Err("a driver's routine was not taken back");
-        }
-        // Taking back what is not registered does nothing.
-        IoUnregisterPriorityCallback(driver);
+    // SAFETY: `driver` is a live test `DRIVER_OBJECT` not concurrently registered.
+    let reg1 = unsafe { IoRegisterPriorityCallback(driver, test as *const () as usize) };
+    // SAFETY: `driver` is a live `DRIVER_OBJECT` whose atomic `Flags` field is initialized.
+    let flags1 = unsafe { (*driver).Flags.load(Ordering::Acquire) };
+    if reg1 != STATUS_SUCCESS || flags1 & DRVO_PRIORITY_CALLBACK == 0 {
+        return Err("a driver's routine was not registered");
     }
+    // SAFETY: `driver` is a live test `DRIVER_OBJECT` already registered above.
+    let reg2 = unsafe { IoRegisterPriorityCallback(driver, test as *const () as usize) };
+    if reg2 != STATUS_ALREADY_REGISTERED {
+        return Err("a driver's second routine was not refused");
+    }
+    // SAFETY: `driver` is a live test `DRIVER_OBJECT` registered above.
+    unsafe { IoUnregisterPriorityCallback(driver) };
+    // SAFETY: `driver` is a live `DRIVER_OBJECT` whose atomic `Flags` field is initialized.
+    let flags2 = unsafe { (*driver).Flags.load(Ordering::Acquire) };
+    if flags2 & DRVO_PRIORITY_CALLBACK != 0
+        || REGISTERED.lock().iter().any(|&slot| slot == driver.addr())
+    {
+        return Err("a driver's routine was not taken back");
+    }
+    // Taking back what is not registered does nothing.
+    // SAFETY: `driver` is a live test `DRIVER_OBJECT`.
+    unsafe { IoUnregisterPriorityCallback(driver) };
     Ok(())
 }

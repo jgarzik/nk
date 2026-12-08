@@ -63,7 +63,7 @@ pub(crate) unsafe fn complete(request: *mut IRP, status: NTSTATUS, information: 
     irp.set_status(status);
     irp.set_information(information);
     // SAFETY: `request` is owned by the caller and ready to complete.
-    unsafe { irp::IofCompleteRequest(request, 0) };
+    unsafe { irp::complete(request, 0) };
     status
 }
 
@@ -75,13 +75,16 @@ pub(crate) unsafe fn complete_unchanged(request: *mut IRP) -> NTSTATUS {
     // SAFETY: `request` is a live IRP owned by the caller.
     let status = unsafe { irp::DrvIrp::from_driver(request) }.status();
     // SAFETY: `request` is owned by the caller and ready to complete.
-    unsafe { irp::IofCompleteRequest(request, 0) };
+    unsafe { irp::complete(request, 0) };
     status
 }
 
 /// A `DEVICE_RELATIONS` naming `devices`, each referenced for the receiver,
 /// in a pool block the receiver frees. Zero without memory.
 pub(crate) fn relations_of(devices: &[Pdo]) -> usize {
+    let Ok(count) = u32::try_from(devices.len()) else {
+        return 0;
+    };
     let size = device_relations_size(devices.len().max(1));
     let block = pool::alloc_zeroed(size, super::TAG).cast::<DEVICE_RELATIONS>();
     if block.is_null() {
@@ -92,7 +95,7 @@ pub(crate) fn relations_of(devices: &[Pdo]) -> usize {
         .wrapping_add(core::mem::offset_of!(DEVICE_RELATIONS, Count))
         .cast::<u32>();
     // SAFETY: fresh pool block sized for `DEVICE_RELATIONS` plus `devices.len()` entries.
-    unsafe { count_ptr.write(devices.len() as u32) };
+    unsafe { count_ptr.write(count) };
     let objects = block
         .cast::<u8>()
         .wrapping_add(core::mem::offset_of!(DEVICE_RELATIONS, Objects))
@@ -112,6 +115,9 @@ pub(crate) fn relations_of(devices: &[Pdo]) -> usize {
 /// Every entry in `devices` is a live `DEVICE_OBJECT` with a non-zero OB
 /// reference count.
 pub(crate) unsafe fn relations_of_raw(devices: &[*mut DEVICE_OBJECT]) -> usize {
+    let Ok(count) = u32::try_from(devices.len()) else {
+        return 0;
+    };
     let size = device_relations_size(devices.len().max(1));
     let block = pool::alloc_zeroed(size, super::TAG).cast::<DEVICE_RELATIONS>();
     if block.is_null() {
@@ -122,7 +128,7 @@ pub(crate) unsafe fn relations_of_raw(devices: &[*mut DEVICE_OBJECT]) -> usize {
         .wrapping_add(core::mem::offset_of!(DEVICE_RELATIONS, Count))
         .cast::<u32>();
     // SAFETY: fresh pool block sized for `DEVICE_RELATIONS` plus `devices.len()` entries.
-    unsafe { count_ptr.write(devices.len() as u32) };
+    unsafe { count_ptr.write(count) };
     let objects = block
         .cast::<u8>()
         .wrapping_add(core::mem::offset_of!(DEVICE_RELATIONS, Objects))
@@ -179,7 +185,8 @@ fn discover_registry_devices() {
             found.device_id = format!("ROOT\\{device_key}");
             if adopt(found).is_none() {
                 // SAFETY: never adopted.
-                unsafe { device::IoDeleteDevice(pdo) };
+                let dev = unsafe { device::DevPtr::from_raw(pdo) };
+                device::delete_device(&dev);
             }
         }
     }
@@ -224,32 +231,44 @@ unsafe extern "C" fn dispatch_pnp(device: *mut DEVICE_OBJECT, request: *mut IRP)
     let is_root = device == root();
     let found = node::get(device as usize);
     let outcome: Option<(NTSTATUS, usize)> = match location.minor_function() {
-        IRP_MN_QUERY_DEVICE_RELATIONS => match parameters[0] as u32 {
-            BUS_RELATIONS if is_root => {
-                discover_registry_devices();
-                let children = node::children_pdos(device as usize);
-                Some(match relations_of(&children) {
-                    0 => (STATUS_INSUFFICIENT_RESOURCES, 0),
-                    list => (STATUS_SUCCESS, list),
-                })
+        IRP_MN_QUERY_DEVICE_RELATIONS => {
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "QueryDeviceRelations.Type is a 32-bit enum in the low 32 bits of parameters[0]"
+            )]
+            let rel_type = parameters[0] as u32;
+            match rel_type {
+                BUS_RELATIONS if is_root => {
+                    discover_registry_devices();
+                    let children = node::children_pdos(device as usize);
+                    Some(match relations_of(&children) {
+                        0 => (STATUS_INSUFFICIENT_RESOURCES, 0),
+                        list => (STATUS_SUCCESS, list),
+                    })
+                }
+                TARGET_DEVICE_RELATION if !is_root => {
+                    // SAFETY: `device` is a live PDO owned by PnpManager.
+                    let list = unsafe { relations_of_raw(&[device]) };
+                    Some(match list {
+                        0 => (STATUS_INSUFFICIENT_RESOURCES, 0),
+                        list => (STATUS_SUCCESS, list),
+                    })
+                }
+                _ => None,
             }
-            TARGET_DEVICE_RELATION if !is_root => {
-                // SAFETY: `device` is a live PDO owned by PnpManager.
-                let list = unsafe { relations_of_raw(&[device]) };
-                Some(match list {
-                    0 => (STATUS_INSUFFICIENT_RESOURCES, 0),
-                    list => (STATUS_SUCCESS, list),
-                })
-            }
-            _ => None,
-        },
+        }
         IRP_MN_QUERY_ID => {
             if let Some(found) = found.filter(|_| !is_root) {
                 let (device_id, instance_id) = found
                     .instance
                     .rsplit_once('\\')
                     .unwrap_or((&found.instance, ""));
-                let answer: Option<Vec<u16>> = match parameters[0] as u32 {
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "QueryId.IdType is a 32-bit enum in the low 32 bits of parameters[0]"
+                )]
+                let id_type = parameters[0] as u32;
+                let answer: Option<Vec<u16>> = match id_type {
                     BUS_QUERY_DEVICE_ID => Some(device_id.encode_utf16().chain([0]).collect()),
                     BUS_QUERY_INSTANCE_ID => Some(instance_id.encode_utf16().chain([0]).collect()),
                     BUS_QUERY_HARDWARE_IDS => Some(
@@ -308,7 +327,7 @@ unsafe extern "C" fn dispatch_pnp(device: *mut DEVICE_OBJECT, request: *mut IRP)
 /// # Safety
 /// Called as a dispatch routine.
 unsafe extern "C" fn dispatch_power(_: *mut DEVICE_OBJECT, request: *mut IRP) -> NTSTATUS {
-    irp::PoStartNextPowerIrp(request);
+    // `PoStartNextPowerIrp` is a no-op since Vista.
     // SAFETY: a live request at this driver's location.
     unsafe { complete_unchanged(request) }
 }
@@ -348,27 +367,23 @@ pub(crate) fn init() -> Result<(), &'static str> {
 /// A device of the manager's: unnamed for the root, else named by the
 /// I/O manager.
 fn new_device() -> Option<*mut DEVICE_OBJECT> {
-    let mut made = core::ptr::null_mut();
     let characteristics = if root().is_null() {
         0
     } else {
         FILE_AUTOGENERATED_DEVICE_NAME
     };
-    // SAFETY: the manager's driver object; no name; `made` is writable.
-    let status = unsafe {
-        device::IoCreateDevice(
+    // SAFETY: the manager's driver object is live.
+    let made = unsafe {
+        device::create_device(
             DRIVER.get(),
             0,
-            core::ptr::null(),
+            &[],
             FILE_DEVICE_CONTROLLER,
             characteristics,
-            0,
-            &raw mut made,
+            false,
         )
-    };
-    if !nt_success(status) {
-        return None;
     }
+    .ok()?;
     // SAFETY: `made` is the newly created `DEVICE_OBJECT` owned exclusively here.
     let dev = unsafe { device::DevPtr::from_raw(made) };
     dev.or_flags(DO_BUS_ENUMERATED_DEVICE);
@@ -457,7 +472,8 @@ pub(crate) fn report_detected_device(
     });
     if written.is_err() || adopt(found).is_none() {
         // SAFETY: the device just made, which nothing else knows.
-        unsafe { device::IoDeleteDevice(pdo) };
+        let dev = unsafe { device::DevPtr::from_raw(pdo) };
+        device::delete_device(&dev);
         return Err(STATUS_INSUFFICIENT_RESOURCES);
     }
     Ok(pdo)
@@ -606,7 +622,8 @@ pub(crate) unsafe extern "C" fn IoReportRootDevice(
     let written = crate::registry::write_path(&key, &[("HardwareID", REG_MULTI_SZ, &hw_bytes)]);
     if written.is_err() || adopt(found).is_none() {
         // SAFETY: never adopted.
-        unsafe { device::IoDeleteDevice(pdo) };
+        let dev = unsafe { device::DevPtr::from_raw(pdo) };
+        device::delete_device(&dev);
         return STATUS_INSUFFICIENT_RESOURCES;
     }
     STATUS_SUCCESS

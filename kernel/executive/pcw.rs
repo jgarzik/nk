@@ -77,16 +77,13 @@ const fn ret_status(raw: usize) -> NTSTATUS {
 unsafe fn forward(index: usize, args: [usize; 4]) -> Option<NTSTATUS> {
     let table = extension::table(&PCW)?;
     let status = seh::drop_on_unwind(table, |table| {
-        // SAFETY: the registered table holds the host's five routines; per
-        // the contract for the arguments. `drop_on_unwind` releases `table`
-        // on both normal return and SEH unwind.
-        unsafe {
-            seh::call(
-                table.ptr().add(index).read_unaligned() as usize,
-                args,
-                &Guard::Nothing,
-            )
-        }
+        let slot = table.ptr().wrapping_add(index);
+        // SAFETY: `table` holds rundown protection on the registered 5-entry PCW table.
+        let routine = unsafe { slot.read_unaligned() }.addr();
+        // SAFETY: `routine` came from the registered PCW extension table and `args`
+        // match the routine's ABI; `drop_on_unwind` releases `table` on normal return
+        // and SEH unwind.
+        unsafe { seh::call(routine, args, &Guard::Nothing) }
     });
     Some(ret_status(status))
 }
@@ -157,11 +154,13 @@ pub(crate) unsafe extern "C" fn PcwCreateInstance(
         return disabled_status();
     };
     seh::drop_on_unwind(table, |table| {
-        // SAFETY: the registered table holds the host's five routines;
-        // `drop_on_unwind` releases `table` on both normal return and unwind.
-        unsafe {
-            let routine = table.ptr().add(CREATE_INSTANCE).read_unaligned() as usize;
-            ret_status(seh::call(
+        let slot = table.ptr().wrapping_add(CREATE_INSTANCE);
+        // SAFETY: `table` holds rundown protection on the registered 5-entry PCW table.
+        let routine = unsafe { slot.read_unaligned() }.addr();
+        // SAFETY: `routine` is `PcwCreateInstance` from the registered table and the
+        // arguments match the caller contract; `drop_on_unwind` releases `table` on unwind.
+        let raw = unsafe {
+            seh::call(
                 routine,
                 [
                     instance.addr(),
@@ -171,8 +170,9 @@ pub(crate) unsafe extern "C" fn PcwCreateInstance(
                     data.addr(),
                 ],
                 &Guard::Nothing,
-            ))
-        }
+            )
+        };
+        ret_status(raw)
     })
 }
 
@@ -192,11 +192,13 @@ pub(crate) unsafe extern "C" fn PcwAddInstance(
         return disabled_status();
     };
     seh::drop_on_unwind(table, |table| {
-        // SAFETY: the registered table holds the host's five routines;
-        // `drop_on_unwind` releases `table` on unwind.
-        unsafe {
-            let routine = table.ptr().add(ADD_INSTANCE).read_unaligned() as usize;
-            ret_status(seh::call(
+        let slot = table.ptr().wrapping_add(ADD_INSTANCE);
+        // SAFETY: `table` holds rundown protection on the registered 5-entry PCW table.
+        let routine = unsafe { slot.read_unaligned() }.addr();
+        // SAFETY: `routine` is `PcwAddInstance` from the registered table and the
+        // arguments match the caller contract; `drop_on_unwind` releases `table` on unwind.
+        let raw = unsafe {
+            seh::call(
                 routine,
                 [
                     buffer.addr(),
@@ -206,7 +208,8 @@ pub(crate) unsafe extern "C" fn PcwAddInstance(
                     data.addr(),
                 ],
                 &Guard::Nothing,
-            ))
-        }
+            )
+        };
+        ret_status(raw)
     })
 }

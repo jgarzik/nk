@@ -14,30 +14,30 @@ io_raw_deref_allowlist = [
 ]
 
 [production]
-interior_unsafe_fn = 953
-unsafe_stmts = 11318
-safe_fn_raw_ptr = 213
+interior_unsafe_fn = 945
+unsafe_stmts = 9866
+safe_fn_raw_ptr = 212
 unsafe_impl_send_sync = 61
 missing_invariants = 0
 per_the_contract_safe = 0
-per_the_contract_interior = 496
+per_the_contract_interior = 260
 mode_lowering = 0
 dot_body = 0
 provenance = 185
 ignored_user_params = 0
 atomics = 147
 seq_cst = 71
-interior_export_calls = 473
+interior_export_calls = 0
 
 [selftest]
-unsafe_stmts = 6207
+unsafe_stmts = 6204
 per_the_contract = 69
 provenance = 96
 dot_body = 0
 
 [subsystems.alpc]
 interior_unsafe_fn = 0
-unsafe_stmts = 23
+unsafe_stmts = 22
 safe_fn_raw_ptr = 2
 unsafe_impl_send_sync = 0
 missing_invariants = 0
@@ -53,12 +53,12 @@ interior_export_calls = 0
 
 [subsystems.arch]
 interior_unsafe_fn = 86
-unsafe_stmts = 453
+unsafe_stmts = 400
 safe_fn_raw_ptr = 8
 unsafe_impl_send_sync = 3
 missing_invariants = 0
 per_the_contract_safe = 0
-per_the_contract_interior = 37
+per_the_contract_interior = 26
 mode_lowering = 0
 dot_body = 0
 provenance = 8
@@ -69,23 +69,23 @@ interior_export_calls = 0
 
 [subsystems.cache]
 interior_unsafe_fn = 39
-unsafe_stmts = 520
+unsafe_stmts = 508
 safe_fn_raw_ptr = 7
 unsafe_impl_send_sync = 4
 missing_invariants = 0
 per_the_contract_safe = 0
-per_the_contract_interior = 14
+per_the_contract_interior = 12
 mode_lowering = 0
 dot_body = 0
 provenance = 0
 ignored_user_params = 0
 atomics = 3
 seq_cst = 0
-interior_export_calls = 38
+interior_export_calls = 0
 
 [subsystems.debug]
 interior_unsafe_fn = 2
-unsafe_stmts = 22
+unsafe_stmts = 20
 safe_fn_raw_ptr = 2
 unsafe_impl_send_sync = 0
 missing_invariants = 0
@@ -97,23 +97,23 @@ provenance = 1
 ignored_user_params = 0
 atomics = 17
 seq_cst = 0
-interior_export_calls = 3
+interior_export_calls = 0
 
 [subsystems.executive]
-interior_unsafe_fn = 49
-unsafe_stmts = 641
+interior_unsafe_fn = 43
+unsafe_stmts = 558
 safe_fn_raw_ptr = 20
 unsafe_impl_send_sync = 9
 missing_invariants = 0
 per_the_contract_safe = 0
-per_the_contract_interior = 36
+per_the_contract_interior = 7
 mode_lowering = 0
 dot_body = 0
 provenance = 12
 ignored_user_params = 0
 atomics = 12
 seq_cst = 6
-interior_export_calls = 50
+interior_export_calls = 0
 
 [subsystems.export]
 interior_unsafe_fn = 0
@@ -133,39 +133,39 @@ interior_export_calls = 0
 
 [subsystems.fsrtl]
 interior_unsafe_fn = 62
-unsafe_stmts = 875
+unsafe_stmts = 868
 safe_fn_raw_ptr = 11
 unsafe_impl_send_sync = 4
 missing_invariants = 0
 per_the_contract_safe = 0
-per_the_contract_interior = 4
+per_the_contract_interior = 1
 mode_lowering = 0
 dot_body = 0
 provenance = 8
 ignored_user_params = 0
 atomics = 5
 seq_cst = 0
-interior_export_calls = 94
+interior_export_calls = 0
 
 [subsystems.hal]
 interior_unsafe_fn = 29
-unsafe_stmts = 490
+unsafe_stmts = 281
 safe_fn_raw_ptr = 6
 unsafe_impl_send_sync = 1
 missing_invariants = 0
 per_the_contract_safe = 0
-per_the_contract_interior = 27
+per_the_contract_interior = 11
 mode_lowering = 0
 dot_body = 0
 provenance = 2
 ignored_user_params = 0
 atomics = 3
 seq_cst = 0
-interior_export_calls = 6
+interior_export_calls = 0
 
 [subsystems.hwerror]
 interior_unsafe_fn = 3
-unsafe_stmts = 32
+unsafe_stmts = 31
 safe_fn_raw_ptr = 2
 unsafe_impl_send_sync = 0
 missing_invariants = 0
@@ -177,43 +177,43 @@ provenance = 7
 ignored_user_params = 0
 atomics = 1
 seq_cst = 0
-interior_export_calls = 2
+interior_export_calls = 0
 
 [subsystems.io]
 interior_unsafe_fn = 192
-unsafe_stmts = 2653
+unsafe_stmts = 2275
 safe_fn_raw_ptr = 27
 unsafe_impl_send_sync = 6
 missing_invariants = 0
 per_the_contract_safe = 0
-per_the_contract_interior = 134
+per_the_contract_interior = 49
 mode_lowering = 0
 dot_body = 0
 provenance = 31
 ignored_user_params = 0
 atomics = 9
 seq_cst = 20
-interior_export_calls = 82
+interior_export_calls = 0
 
 [subsystems.kcore]
 interior_unsafe_fn = 151
-unsafe_stmts = 1472
+unsafe_stmts = 1184
 safe_fn_raw_ptr = 19
 unsafe_impl_send_sync = 5
 missing_invariants = 0
 per_the_contract_safe = 0
-per_the_contract_interior = 85
+per_the_contract_interior = 33
 mode_lowering = 0
 dot_body = 0
 provenance = 10
 ignored_user_params = 0
 atomics = 35
 seq_cst = 20
-interior_export_calls = 55
+interior_export_calls = 0
 
 [subsystems.loader]
 interior_unsafe_fn = 3
-unsafe_stmts = 28
+unsafe_stmts = 27
 safe_fn_raw_ptr = 0
 unsafe_impl_send_sync = 0
 missing_invariants = 0
@@ -229,7 +229,7 @@ interior_export_calls = 0
 
 [subsystems.memory]
 interior_unsafe_fn = 40
-unsafe_stmts = 434
+unsafe_stmts = 433
 safe_fn_raw_ptr = 11
 unsafe_impl_send_sync = 7
 missing_invariants = 0
@@ -241,7 +241,7 @@ provenance = 8
 ignored_user_params = 0
 atomics = 13
 seq_cst = 0
-interior_export_calls = 8
+interior_export_calls = 0
 
 [subsystems.object]
 interior_unsafe_fn = 79
@@ -257,27 +257,27 @@ provenance = 0
 ignored_user_params = 0
 atomics = 4
 seq_cst = 14
-interior_export_calls = 17
+interior_export_calls = 0
 
 [subsystems.pnp]
 interior_unsafe_fn = 23
-unsafe_stmts = 233
+unsafe_stmts = 232
 safe_fn_raw_ptr = 3
 unsafe_impl_send_sync = 3
 missing_invariants = 0
 per_the_contract_safe = 0
-per_the_contract_interior = 8
+per_the_contract_interior = 7
 mode_lowering = 0
 dot_body = 0
 provenance = 5
 ignored_user_params = 0
 atomics = 3
 seq_cst = 0
-interior_export_calls = 12
+interior_export_calls = 0
 
 [subsystems.power]
-interior_unsafe_fn = 12
-unsafe_stmts = 140
+interior_unsafe_fn = 11
+unsafe_stmts = 133
 safe_fn_raw_ptr = 13
 unsafe_impl_send_sync = 1
 missing_invariants = 0
@@ -289,23 +289,23 @@ provenance = 3
 ignored_user_params = 0
 atomics = 3
 seq_cst = 0
-interior_export_calls = 6
+interior_export_calls = 0
 
 [subsystems.process]
 interior_unsafe_fn = 22
-unsafe_stmts = 469
+unsafe_stmts = 389
 safe_fn_raw_ptr = 34
 unsafe_impl_send_sync = 3
 missing_invariants = 0
 per_the_contract_safe = 0
-per_the_contract_interior = 6
+per_the_contract_interior = 3
 mode_lowering = 0
 dot_body = 0
 provenance = 47
 ignored_user_params = 0
 atomics = 12
 seq_cst = 3
-interior_export_calls = 26
+interior_export_calls = 0
 
 [subsystems.registry]
 interior_unsafe_fn = 15
@@ -340,36 +340,36 @@ seq_cst = 0
 interior_export_calls = 0
 
 [subsystems.rtl]
-interior_unsafe_fn = 50
-unsafe_stmts = 1478
+interior_unsafe_fn = 49
+unsafe_stmts = 1171
 safe_fn_raw_ptr = 11
 unsafe_impl_send_sync = 0
 missing_invariants = 0
 per_the_contract_safe = 0
-per_the_contract_interior = 34
+per_the_contract_interior = 7
 mode_lowering = 0
 dot_body = 0
 provenance = 24
 ignored_user_params = 0
 atomics = 4
 seq_cst = 6
-interior_export_calls = 35
+interior_export_calls = 0
 
 [subsystems.security]
 interior_unsafe_fn = 40
-unsafe_stmts = 539
-safe_fn_raw_ptr = 13
+unsafe_stmts = 519
+safe_fn_raw_ptr = 12
 unsafe_impl_send_sync = 1
 missing_invariants = 0
 per_the_contract_safe = 0
-per_the_contract_interior = 32
+per_the_contract_interior = 25
 mode_lowering = 0
 dot_body = 0
 provenance = 3
 ignored_user_params = 0
 atomics = 3
 seq_cst = 0
-interior_export_calls = 38
+interior_export_calls = 0
 
 [subsystems.syscall]
 interior_unsafe_fn = 50
@@ -405,7 +405,7 @@ interior_export_calls = 0
 
 [subsystems.transaction]
 interior_unsafe_fn = 1
-unsafe_stmts = 60
+unsafe_stmts = 59
 safe_fn_raw_ptr = 1
 unsafe_impl_send_sync = 0
 missing_invariants = 0
@@ -417,4 +417,4 @@ provenance = 3
 ignored_user_params = 0
 atomics = 5
 seq_cst = 0
-interior_export_calls = 1
+interior_export_calls = 0

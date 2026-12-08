@@ -157,12 +157,10 @@ unsafe extern "C" {
 #[inline(always)]
 pub(crate) fn capture() -> Regs {
     let mut captured = MaybeUninit::<Captured>::uninit();
-    // SAFETY: the routine fills in every field of the block it is given
-    // and touches nothing else.
-    let c = unsafe {
-        nk_capture_context(captured.as_mut_ptr());
-        captured.assume_init()
-    };
+    // SAFETY: `nk_capture_context` writes every field of `captured` and touches nothing else.
+    unsafe { nk_capture_context(captured.as_mut_ptr()) };
+    // SAFETY: `nk_capture_context` initialized every field of `captured` above.
+    let c = unsafe { captured.assume_init() };
     let mut regs = Regs {
         gpr: [0; 16],
         rip: c.rip,

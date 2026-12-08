@@ -44,6 +44,11 @@ pub(crate) unsafe fn io_control(
         done: KEVENT,
         status_block: IO_STATUS_BLOCK,
     }
+    let (Ok(input_len), Ok(output_len)) =
+        (u32::try_from(input.len()), u32::try_from(output_length))
+    else {
+        return (STATUS_INVALID_PARAMETER, Vec::new());
+    };
     let header = size_of::<Waiting>();
     let block = pool::alloc(header + input.len() + output_length, TAG);
     if block.is_null() {
@@ -72,15 +77,17 @@ pub(crate) unsafe fn io_control(
     let output_at = input_at.wrapping_add(input.len());
     // SAFETY: `device` is a live device object and `input_at`/`output_at`/`done`/`status_block`
     // remain valid inside `block` until the request completes.
+    let dev = unsafe { crate::io::device::DevPtr::from_raw(device) };
+    // SAFETY: `input_at`/`output_at`/`done`/`status_block` stay live in `block` until completion.
     let request: *mut IRP = unsafe {
-        crate::io::build::IoBuildDeviceIoControlRequest(
+        crate::io::build::build_device_ioctl_request(
             code,
-            device,
+            &dev,
             input_at.cast(),
-            input.len() as u32,
+            input_len,
             output_at.cast(),
-            output_length as u32,
-            0,
+            output_len,
+            false,
             done,
             status_block,
         )
@@ -95,7 +102,8 @@ pub(crate) unsafe fn io_control(
     // SAFETY: `next` points to the valid next `IO_STACK_LOCATION` for `request`.
     unsafe { (*next).Flags |= stack_flags };
     // SAFETY: `device` is a live device object and `request` is a valid initialized `IRP`.
-    let returned = unsafe { crate::io::irp::IofCallDriver(device, request) };
+    let returned =
+        unsafe { crate::io::irp::call_driver(device, request, &crate::kcore::seh::Guard::Nothing) };
     if returned != STATUS_PENDING {
         // SAFETY: `done` is an initialized `KEVENT` in `block`.
         let signaled = unsafe { crate::kcore::wait::read_state_event_raw(done) };
@@ -103,7 +111,7 @@ pub(crate) unsafe fn io_control(
             debug::verify(format_args!(
                 "a driver returned {:#010x} for control code {code:#x} without completing \
                  the request",
-                returned as u32
+                returned.cast_unsigned()
             ));
             return (returned, Vec::new());
         }
@@ -147,7 +155,15 @@ pub(crate) unsafe extern "C" fn FsRtlVolumeDeviceToCorrelationId(
         unsafe { io_control(device, IOCTL_MOUNTDEV_QUERY_STABLE_GUID, 0, &[], 16) };
     if !nt_success(status) {
         // SAFETY: per the contract.
-        return unsafe { crate::io::guid::IoVolumeDeviceToGuid(device, guid.cast()) };
+        let dev = unsafe { crate::io::device::DevPtr::from_raw(device) };
+        return match crate::io::guid::volume_device_to_guid(&dev) {
+            Ok(g) => {
+                // SAFETY: per the contract; `GUID` is 16 bytes.
+                unsafe { guid.cast::<nk_ntabi::ex::GUID>().write_unaligned(g) };
+                STATUS_SUCCESS
+            }
+            Err(st) => st,
+        };
     }
     let mut out = [0u8; 16];
     let n = answer.len().min(16);
@@ -162,6 +178,16 @@ pub(crate) unsafe extern "C" fn FsRtlVolumeDeviceToCorrelationId(
 /// creates carry none), or `STATUS_INVALID_PARAMETER` for any other
 /// request; the list is where Windows keeps it, `UserBuffer`.
 ///
+/// Return the `ECP_LIST` pointer attached to a create IRP (`IRP.UserBuffer`).
+pub(crate) fn ecp_list_from_irp(
+    view: &crate::io::irp::DrvIrp<'_>,
+) -> Result<*mut core::ffi::c_void, NTSTATUS> {
+    if view.flags() & IRP_CREATE_OPERATION == 0 {
+        return Err(STATUS_INVALID_PARAMETER);
+    }
+    Ok(view.user_buffer())
+}
+
 /// # Safety
 /// `irp` is a request; `list` is writable.
 pub(crate) unsafe extern "C" fn FsRtlGetEcpListFromIrp(
@@ -169,14 +195,15 @@ pub(crate) unsafe extern "C" fn FsRtlGetEcpListFromIrp(
     list: *mut *mut core::ffi::c_void,
 ) -> NTSTATUS {
     // SAFETY: `irp` is a live `IRP` supplied by the caller.
-    if unsafe { (*irp).Flags } & IRP_CREATE_OPERATION == 0 {
-        return STATUS_INVALID_PARAMETER;
+    let view = unsafe { crate::io::irp::DrvIrp::from_driver(irp) };
+    match ecp_list_from_irp(&view) {
+        Ok(user_buffer) => {
+            // SAFETY: `list` is a writable caller-supplied output pointer.
+            unsafe { list.write_unaligned(user_buffer) };
+            STATUS_SUCCESS
+        }
+        Err(status) => status,
     }
-    // SAFETY: `irp` is a live `IRP` supplied by the caller.
-    let user_buffer = unsafe { (*irp).UserBuffer };
-    // SAFETY: `list` is a writable caller-supplied output pointer.
-    unsafe { list.write_unaligned(user_buffer) };
-    STATUS_SUCCESS
 }
 
 /// `FsRtlAreVolumeStartupApplicationsComplete`: whether the programs

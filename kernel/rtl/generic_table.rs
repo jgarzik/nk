@@ -9,7 +9,6 @@
 
 #![allow(non_snake_case)]
 
-use super::splay::{RtlDelete, RtlSplay};
 use crate::kcore::seh::{DriverCall, DriverFn, Guard};
 use core::cmp::Ordering;
 use core::ffi::c_void;
@@ -130,19 +129,25 @@ pub(crate) unsafe extern "C" fn RtlInitializeGenericTable(
     if table.is_null() {
         return;
     }
-    // SAFETY: per the contract.
+    let head = table
+        .wrapping_byte_add(offset_of!(RTL_GENERIC_TABLE, InsertOrderList))
+        .cast::<LIST_ENTRY>();
+    // SAFETY: caller guarantees `table` points to writable `RTL_GENERIC_TABLE` storage.
     unsafe {
-        let head = &raw mut (*table).InsertOrderList;
-        (*head).Flink = head;
-        (*head).Blink = head;
-        (*table).TableRoot = null_mut();
-        (*table).OrderedPointer = head;
-        (*table).WhichOrderedElement = 0;
-        (*table).NumberGenericTableElements = 0;
-        (*table).CompareRoutine = DriverFn::new(compare);
-        (*table).AllocateRoutine = DriverFn::new(allocate);
-        (*table).FreeRoutine = DriverFn::new(free);
-        (*table).TableContext = context;
+        table.write(RTL_GENERIC_TABLE {
+            TableRoot: null_mut(),
+            InsertOrderList: LIST_ENTRY {
+                Flink: head,
+                Blink: head,
+            },
+            OrderedPointer: head,
+            WhichOrderedElement: 0,
+            NumberGenericTableElements: 0,
+            CompareRoutine: DriverFn::new(compare),
+            AllocateRoutine: DriverFn::new(allocate),
+            FreeRoutine: DriverFn::new(free),
+            TableContext: context,
+        });
     }
 }
 
@@ -151,28 +156,30 @@ pub(crate) unsafe extern "C" fn RtlInitializeGenericTable(
 /// # Safety
 /// `table` is an initialized `RTL_GENERIC_TABLE`.
 unsafe fn find_node(table: *mut RTL_GENERIC_TABLE, buffer: *mut c_void) -> Search<SplayNode> {
-    // SAFETY: per the contract.
-    unsafe {
-        let root = (*table).TableRoot;
-        if root.is_null() {
-            return Search::Empty;
-        }
-        let compare = (*table).CompareRoutine;
-        let (links, root_node, _) = RawSplayLinks::new(root, null_mut());
-        core_gt::find_node(&links, root_node, |node| {
-            let res = compare
-                .call(
-                    (table, buffer, elem_ptr(node.as_ptr().cast::<EntryHeader>())),
-                    &Guard::Nothing,
-                )
-                .expect("RTL_GENERIC_TABLE CompareRoutine");
-            match res {
-                GENERIC_LESS_THAN => Ordering::Less,
-                GENERIC_GREATER_THAN => Ordering::Greater,
-                _ => Ordering::Equal,
-            }
-        })
+    // SAFETY: caller guarantees `table` is an initialized `RTL_GENERIC_TABLE`.
+    let root = unsafe { (*table).TableRoot };
+    if root.is_null() {
+        return Search::Empty;
     }
+    // SAFETY: caller guarantees `table` is an initialized `RTL_GENERIC_TABLE`.
+    let compare = unsafe { (*table).CompareRoutine };
+    // SAFETY: caller guarantees `root` and all reachable splay links in `table` are live.
+    let (links, root_node, _) = unsafe { RawSplayLinks::new(root, null_mut()) };
+    core_gt::find_node(&links, root_node, |node| {
+        // SAFETY: `CompareRoutine` was installed in `table` by the caller for comparing elements.
+        let res = unsafe {
+            compare.call(
+                (table, buffer, elem_ptr(node.as_ptr().cast::<EntryHeader>())),
+                &Guard::Nothing,
+            )
+        }
+        .expect("RTL_GENERIC_TABLE CompareRoutine");
+        match res {
+            GENERIC_LESS_THAN => Ordering::Less,
+            GENERIC_GREATER_THAN => Ordering::Greater,
+            _ => Ordering::Equal,
+        }
+    })
 }
 
 /// [`RtlInsertElementGenericTable`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-rtlinsertelementgenerictable).
@@ -188,52 +195,80 @@ pub(crate) unsafe extern "C" fn RtlInsertElementGenericTable(
     if table.is_null() {
         return null_mut();
     }
-    // SAFETY: per the contract.
-    unsafe {
-        let pos = find_node(table, buffer);
-        if let Search::Found(existing) = pos {
-            (*table).TableRoot = RtlSplay(existing.as_ptr());
-            if !new_element.is_null() {
-                new_element.write(0);
-            }
-            return elem_ptr(existing.as_ptr().cast::<EntryHeader>());
+    // SAFETY: caller guarantees `table` is an initialized `RTL_GENERIC_TABLE`.
+    let pos = unsafe { find_node(table, buffer) };
+    if let Search::Found(existing) = pos {
+        // SAFETY: `existing` belongs to `table`'s live splay tree.
+        let (mut links, node, _) = unsafe { RawSplayLinks::new(existing.as_ptr(), null_mut()) };
+        let new_root = nk_rtl::splay::splay(&mut links, node).as_ptr();
+        // SAFETY: caller guarantees `table` is writable.
+        unsafe { (*table).TableRoot = new_root };
+        if !new_element.is_null() {
+            // SAFETY: caller guarantees non-null `new_element` is writable.
+            unsafe { new_element.write(0) };
         }
-        let alloc_fn = (*table).AllocateRoutine;
-        let total = HEADER_SIZE.saturating_add(buffer_size as usize);
-        let Ok(total_u32) = u32::try_from(total) else {
-            return null_mut();
-        };
-        let raw = alloc_fn
-            .call((table, total_u32), &Guard::Nothing)
-            .expect("RTL_GENERIC_TABLE AllocateRoutine")
-            .cast::<EntryHeader>();
-        if raw.is_null() {
-            if !new_element.is_null() {
-                new_element.write(0);
-            }
-            return null_mut();
+        return elem_ptr(existing.as_ptr().cast::<EntryHeader>());
+    }
+    // SAFETY: caller guarantees `table` is an initialized `RTL_GENERIC_TABLE`.
+    let alloc_fn = unsafe { (*table).AllocateRoutine };
+    let total = HEADER_SIZE.saturating_add(buffer_size as usize);
+    let Ok(total_u32) = u32::try_from(total) else {
+        return null_mut();
+    };
+    // SAFETY: `AllocateRoutine` was installed in `table` by the caller to allocate nodes.
+    let raw = unsafe { alloc_fn.call((table, total_u32), &Guard::Nothing) }
+        .expect("RTL_GENERIC_TABLE AllocateRoutine")
+        .cast::<EntryHeader>();
+    if raw.is_null() {
+        if !new_element.is_null() {
+            // SAFETY: caller guarantees non-null `new_element` is writable.
+            unsafe { new_element.write(0) };
         }
-        if buffer_size > 0 && !buffer.is_null() {
+        return null_mut();
+    }
+    if buffer_size > 0 && !buffer.is_null() {
+        // SAFETY: `raw` holds `HEADER_SIZE + buffer_size` writable bytes; `buffer` is readable.
+        unsafe {
             elem_ptr(raw)
                 .cast::<u8>()
                 .copy_from_nonoverlapping(buffer.cast::<u8>(), buffer_size as usize);
         }
-        let (mut links, new_node, _) = RawSplayLinks::new(&raw mut (*raw).splay, null_mut());
-        (*table).TableRoot = core_gt::link_and_splay(&mut links, pos, new_node).as_ptr();
-        // Append to `InsertOrderList` tail.
-        let head = &raw mut (*table).InsertOrderList;
-        let tail = (*head).Blink;
-        let entry = &raw mut (*raw).list;
-        (*entry).Flink = head;
-        (*entry).Blink = tail;
-        (*tail).Flink = entry;
-        (*head).Blink = entry;
-        (*table).NumberGenericTableElements += 1;
-        if !new_element.is_null() {
-            new_element.write(1);
-        }
-        elem_ptr(raw)
     }
+    let splay_slot = raw
+        .wrapping_byte_add(offset_of!(EntryHeader, splay))
+        .cast::<RTL_SPLAY_LINKS>();
+    // SAFETY: `splay_slot` is the header of the freshly allocated live node.
+    let (mut links, new_node, _) = unsafe { RawSplayLinks::new(splay_slot, null_mut()) };
+    let new_root = core_gt::link_and_splay(&mut links, pos, new_node).as_ptr();
+    // SAFETY: caller guarantees `table` is writable.
+    unsafe { (*table).TableRoot = new_root };
+    // Append to `InsertOrderList` tail.
+    let head = table
+        .wrapping_byte_add(offset_of!(RTL_GENERIC_TABLE, InsertOrderList))
+        .cast::<LIST_ENTRY>();
+    // SAFETY: `InsertOrderList` is an initialized circular list head inside `table`.
+    let tail = unsafe { (*head).Blink };
+    let entry = raw
+        .wrapping_byte_add(offset_of!(EntryHeader, list))
+        .cast::<LIST_ENTRY>();
+    // SAFETY: `entry` is the writable `LIST_ENTRY` inside the freshly allocated node.
+    unsafe {
+        entry.write(LIST_ENTRY {
+            Flink: head,
+            Blink: tail,
+        });
+    }
+    // SAFETY: `tail` is a live node in `table`'s circular `InsertOrderList`.
+    unsafe { (*tail).Flink = entry };
+    // SAFETY: `head` is writable inside `table`.
+    unsafe { (*head).Blink = entry };
+    // SAFETY: caller guarantees `table` is writable.
+    unsafe { (*table).NumberGenericTableElements += 1 };
+    if !new_element.is_null() {
+        // SAFETY: caller guarantees non-null `new_element` is writable.
+        unsafe { new_element.write(1) };
+    }
+    elem_ptr(raw)
 }
 
 /// [`RtlLookupElementGenericTable`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-rtllookupelementgenerictable).
@@ -248,13 +283,15 @@ pub(crate) unsafe extern "C" fn RtlLookupElementGenericTable(
         return null_mut();
     }
     // SAFETY: per the contract.
-    unsafe {
-        if let Search::Found(node) = find_node(table, buffer) {
-            (*table).TableRoot = RtlSplay(node.as_ptr());
-            elem_ptr(node.as_ptr().cast::<EntryHeader>())
-        } else {
-            null_mut()
-        }
+    if let Search::Found(node) = unsafe { find_node(table, buffer) } {
+        // SAFETY: per the contract; `node` belongs to `table`'s splay tree.
+        let (mut links, splay_node, _) = unsafe { RawSplayLinks::new(node.as_ptr(), null_mut()) };
+        let new_root = nk_rtl::splay::splay(&mut links, splay_node).as_ptr();
+        // SAFETY: per the contract; `table` is writable.
+        unsafe { (*table).TableRoot = new_root };
+        elem_ptr(node.as_ptr().cast::<EntryHeader>())
+    } else {
+        null_mut()
     }
 }
 
@@ -269,30 +306,44 @@ pub(crate) unsafe extern "C" fn RtlDeleteElementGenericTable(
     if table.is_null() {
         return 0;
     }
-    // SAFETY: per the contract.
-    unsafe {
-        let Search::Found(splay_node) = find_node(table, buffer) else {
-            return 0;
-        };
-        let splay_node = splay_node.as_ptr();
-        let node = splay_node.cast::<EntryHeader>();
-        (*table).TableRoot = RtlDelete(splay_node);
-        // Unlink from `InsertOrderList`.
-        let entry = &raw mut (*node).list;
-        let prev = (*entry).Blink;
-        let next = (*entry).Flink;
-        (*prev).Flink = next;
-        (*next).Blink = prev;
-        let head = &raw mut (*table).InsertOrderList;
-        (*table).OrderedPointer = head;
-        (*table).WhichOrderedElement = 0;
-        (*table).NumberGenericTableElements = (*table).NumberGenericTableElements.saturating_sub(1);
-        let free_fn = (*table).FreeRoutine;
-        free_fn
-            .call((table, node.cast()), &Guard::Nothing)
-            .expect("RTL_GENERIC_TABLE FreeRoutine");
-        1
-    }
+    // SAFETY: caller guarantees `table` is an initialized `RTL_GENERIC_TABLE`.
+    let Search::Found(splay_node) = (unsafe { find_node(table, buffer) }) else {
+        return 0;
+    };
+    let splay_node = splay_node.as_ptr();
+    let node = splay_node.cast::<EntryHeader>();
+    // SAFETY: `splay_node` belongs to `table`'s live splay tree.
+    let (mut links, del_node, _) = unsafe { RawSplayLinks::new(splay_node, null_mut()) };
+    let new_root = nk_rtl::splay::delete(&mut links, del_node).as_ptr();
+    // SAFETY: caller guarantees `table` is writable.
+    unsafe { (*table).TableRoot = new_root };
+    // Unlink from `InsertOrderList`.
+    let entry = node
+        .wrapping_byte_add(offset_of!(EntryHeader, list))
+        .cast::<LIST_ENTRY>();
+    // SAFETY: `entry` is a live `LIST_ENTRY` linked into `table`'s `InsertOrderList`.
+    let links_val = unsafe { entry.read() };
+    // SAFETY: `links_val.Blink` is a live list node in `table`'s circular list.
+    unsafe { (*links_val.Blink).Flink = links_val.Flink };
+    // SAFETY: `links_val.Flink` is a live list node in `table`'s circular list.
+    unsafe { (*links_val.Flink).Blink = links_val.Blink };
+    let head = table
+        .wrapping_byte_add(offset_of!(RTL_GENERIC_TABLE, InsertOrderList))
+        .cast::<LIST_ENTRY>();
+    // SAFETY: caller guarantees `table` is writable.
+    unsafe { (*table).OrderedPointer = head };
+    // SAFETY: caller guarantees `table` is writable.
+    unsafe { (*table).WhichOrderedElement = 0 };
+    // SAFETY: caller guarantees `table` is readable.
+    let count = unsafe { (*table).NumberGenericTableElements };
+    // SAFETY: caller guarantees `table` is writable.
+    unsafe { (*table).NumberGenericTableElements = count.saturating_sub(1) };
+    // SAFETY: caller guarantees `table` is readable.
+    let free_fn = unsafe { (*table).FreeRoutine };
+    // SAFETY: `FreeRoutine` was installed in `table` by the caller; `node` is now unlinked.
+    unsafe { free_fn.call((table, node.cast()), &Guard::Nothing) }
+        .expect("RTL_GENERIC_TABLE FreeRoutine");
+    1
 }
 
 /// [`RtlNumberGenericTableElements`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-rtlnumbergenerictableelements).
@@ -321,26 +372,31 @@ pub(crate) unsafe extern "C" fn RtlGetElementGenericTable(
     if table.is_null() {
         return null_mut();
     }
-    // SAFETY: per the contract.
-    unsafe {
-        if i >= (*table).NumberGenericTableElements {
-            return null_mut();
-        }
-        let head = &raw mut (*table).InsertOrderList;
-        let mut cur = (*head).Flink;
-        for _ in 0..i {
-            if cur == head || cur.is_null() {
-                return null_mut();
-            }
-            cur = (*cur).Flink;
-        }
+    // SAFETY: caller guarantees `table` is an initialized `RTL_GENERIC_TABLE`.
+    let count = unsafe { (*table).NumberGenericTableElements };
+    if i >= count {
+        return null_mut();
+    }
+    let head = table
+        .wrapping_byte_add(offset_of!(RTL_GENERIC_TABLE, InsertOrderList))
+        .cast::<LIST_ENTRY>();
+    // SAFETY: `InsertOrderList` is an initialized list head inside `table`.
+    let mut cur = unsafe { (*head).Flink };
+    for _ in 0..i {
         if cur == head || cur.is_null() {
             return null_mut();
         }
-        (*table).OrderedPointer = cur;
-        (*table).WhichOrderedElement = i + 1;
-        elem_ptr(header_from_list(cur))
+        // SAFETY: `cur` is a live node in `table`'s `InsertOrderList`.
+        cur = unsafe { (*cur).Flink };
     }
+    if cur == head || cur.is_null() {
+        return null_mut();
+    }
+    // SAFETY: caller guarantees `table` is writable.
+    unsafe { (*table).OrderedPointer = cur };
+    // SAFETY: caller guarantees `table` is writable.
+    unsafe { (*table).WhichOrderedElement = i + 1 };
+    elem_ptr(header_from_list(cur))
 }
 
 /// [`RtlEnumerateGenericTable`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-rtlenumerategenerictable):
@@ -355,21 +411,24 @@ pub(crate) unsafe extern "C" fn RtlEnumerateGenericTable(
     if table.is_null() {
         return null_mut();
     }
-    // SAFETY: per the contract.
-    unsafe {
-        let root = (*table).TableRoot;
-        if root.is_null() {
-            return null_mut();
-        }
-        let prev = if restart != 0 { null_mut() } else { root };
-        let (links, root_node, prev_node) = RawSplayLinks::new(root, prev);
-        let next = core_gt::next_in_order(&links, root_node, prev_node);
-        if next.is_null() {
-            return null_mut();
-        }
-        (*table).TableRoot = RtlSplay(next.as_ptr());
-        elem_ptr(next.as_ptr().cast::<EntryHeader>())
+    // SAFETY: caller guarantees `table` is an initialized `RTL_GENERIC_TABLE`.
+    let root = unsafe { (*table).TableRoot };
+    if root.is_null() {
+        return null_mut();
     }
+    let prev = if restart != 0 { null_mut() } else { root };
+    // SAFETY: `root` and `prev` belong to `table`'s live splay tree.
+    let (links, root_node, prev_node) = unsafe { RawSplayLinks::new(root, prev) };
+    let next = core_gt::next_in_order(&links, root_node, prev_node);
+    if next.is_null() {
+        return null_mut();
+    }
+    // SAFETY: `next` is a live node in `table`'s splay tree.
+    let (mut links, next_node, _) = unsafe { RawSplayLinks::new(next.as_ptr(), null_mut()) };
+    let new_root = nk_rtl::splay::splay(&mut links, next_node).as_ptr();
+    // SAFETY: caller guarantees `table` is writable.
+    unsafe { (*table).TableRoot = new_root };
+    elem_ptr(next.as_ptr().cast::<EntryHeader>())
 }
 
 /// [`RtlEnumerateGenericTableWithoutSplaying`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-rtlenumerategenerictablewithoutsplaying):
@@ -384,22 +443,24 @@ pub(crate) unsafe extern "C" fn RtlEnumerateGenericTableWithoutSplaying(
     if table.is_null() || restart_key.is_null() {
         return null_mut();
     }
-    // SAFETY: per the contract.
-    unsafe {
-        let root = (*table).TableRoot;
-        if root.is_null() {
-            restart_key.write(null_mut());
-            return null_mut();
-        }
-        let prev = restart_key.read().cast::<RTL_SPLAY_LINKS>();
-        let (links, root_node, prev_node) = RawSplayLinks::new(root, prev);
-        let next = core_gt::next_in_order(&links, root_node, prev_node);
-        restart_key.write(next.as_ptr().cast());
-        if next.is_null() {
-            null_mut()
-        } else {
-            elem_ptr(next.as_ptr().cast::<EntryHeader>())
-        }
+    // SAFETY: caller guarantees `table` is an initialized `RTL_GENERIC_TABLE`.
+    let root = unsafe { (*table).TableRoot };
+    if root.is_null() {
+        // SAFETY: caller guarantees `restart_key` is writable.
+        unsafe { restart_key.write(null_mut()) };
+        return null_mut();
+    }
+    // SAFETY: caller guarantees `restart_key` is readable.
+    let prev = unsafe { restart_key.read() }.cast::<RTL_SPLAY_LINKS>();
+    // SAFETY: `root` and `prev` belong to `table`'s live splay tree.
+    let (links, root_node, prev_node) = unsafe { RawSplayLinks::new(root, prev) };
+    let next = core_gt::next_in_order(&links, root_node, prev_node);
+    // SAFETY: caller guarantees `restart_key` is writable.
+    unsafe { restart_key.write(next.as_ptr().cast()) };
+    if next.is_null() {
+        null_mut()
+    } else {
+        elem_ptr(next.as_ptr().cast::<EntryHeader>())
     }
 }
 
@@ -424,49 +485,35 @@ pub(crate) unsafe extern "C" fn RtlLookupElementGenericTableFull(
     if table.is_null() {
         return null_mut();
     }
-    // SAFETY: per the contract.
-    unsafe {
-        match find_node(table, buffer) {
-            Search::Empty => {
-                if !node_or_parent.is_null() {
-                    node_or_parent.write_unaligned(null_mut());
-                }
-                if !search_result.is_null() {
-                    search_result.write_unaligned(TABLE_EMPTY_TREE);
-                }
-                null_mut()
-            }
-            Search::Found(node) => {
-                let node = node.as_ptr();
-                (*table).TableRoot = RtlSplay(node);
-                if !node_or_parent.is_null() {
-                    node_or_parent.write_unaligned(node.cast());
-                }
-                if !search_result.is_null() {
-                    search_result.write_unaligned(TABLE_FOUND_NODE);
-                }
-                elem_ptr(node.cast::<EntryHeader>())
-            }
-            Search::InsertLeft(parent) => {
-                if !node_or_parent.is_null() {
-                    node_or_parent.write_unaligned(parent.as_ptr().cast());
-                }
-                if !search_result.is_null() {
-                    search_result.write_unaligned(TABLE_INSERT_AS_LEFT);
-                }
-                null_mut()
-            }
-            Search::InsertRight(parent) => {
-                if !node_or_parent.is_null() {
-                    node_or_parent.write_unaligned(parent.as_ptr().cast());
-                }
-                if !search_result.is_null() {
-                    search_result.write_unaligned(TABLE_INSERT_AS_RIGHT);
-                }
-                null_mut()
-            }
+    // SAFETY: caller guarantees `table` is an initialized `RTL_GENERIC_TABLE`.
+    let found = unsafe { find_node(table, buffer) };
+    let (out_node, out_res, ret) = match found {
+        Search::Empty => (null_mut(), TABLE_EMPTY_TREE, null_mut()),
+        Search::Found(node) => {
+            let node = node.as_ptr();
+            // SAFETY: `node` belongs to `table`'s live splay tree.
+            let (mut links, splay_node, _) = unsafe { RawSplayLinks::new(node, null_mut()) };
+            let new_root = nk_rtl::splay::splay(&mut links, splay_node).as_ptr();
+            // SAFETY: caller guarantees `table` is writable.
+            unsafe { (*table).TableRoot = new_root };
+            (
+                node.cast(),
+                TABLE_FOUND_NODE,
+                elem_ptr(node.cast::<EntryHeader>()),
+            )
         }
+        Search::InsertLeft(parent) => (parent.as_ptr().cast(), TABLE_INSERT_AS_LEFT, null_mut()),
+        Search::InsertRight(parent) => (parent.as_ptr().cast(), TABLE_INSERT_AS_RIGHT, null_mut()),
+    };
+    if !node_or_parent.is_null() {
+        // SAFETY: caller guarantees non-null `node_or_parent` is writable.
+        unsafe { node_or_parent.write_unaligned(out_node) };
     }
+    if !search_result.is_null() {
+        // SAFETY: caller guarantees non-null `search_result` is writable.
+        unsafe { search_result.write_unaligned(out_res) };
+    }
+    ret
 }
 
 /// [`RtlInsertElementGenericTableFull`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-rtlinsertelementgenerictablefull):
@@ -486,72 +533,96 @@ pub(crate) unsafe extern "C" fn RtlInsertElementGenericTableFull(
     if table.is_null() || (search_result != TABLE_EMPTY_TREE && node_or_parent.is_null()) {
         return null_mut();
     }
-    // SAFETY: per the contract.
-    unsafe {
-        if search_result == TABLE_FOUND_NODE {
-            if !new_element.is_null() {
-                new_element.write(0);
-            }
-            let node = node_or_parent.cast::<RTL_SPLAY_LINKS>();
-            (*table).TableRoot = RtlSplay(node);
-            return elem_ptr(node.cast::<EntryHeader>());
+    if search_result == TABLE_FOUND_NODE {
+        if !new_element.is_null() {
+            // SAFETY: caller guarantees non-null `new_element` is writable.
+            unsafe { new_element.write(0) };
         }
-        let parent_ptr = match search_result {
-            TABLE_EMPTY_TREE => null_mut(),
-            TABLE_INSERT_AS_LEFT | TABLE_INSERT_AS_RIGHT => {
-                node_or_parent.cast::<RTL_SPLAY_LINKS>()
-            }
-            _ => return null_mut(),
-        };
-        let alloc_fn = (*table).AllocateRoutine;
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "EntryHeader size fits in u32"
-        )]
-        let Some(total) = buffer_size.checked_add(core::mem::size_of::<EntryHeader>() as u32)
-        else {
-            if !new_element.is_null() {
-                new_element.write(0);
-            }
-            return null_mut();
-        };
-        let raw = alloc_fn
-            .call((table, total), &Guard::Nothing)
-            .expect("RTL_GENERIC_TABLE AllocateRoutine")
-            .cast::<EntryHeader>();
-        if raw.is_null() {
-            if !new_element.is_null() {
-                new_element.write(0);
-            }
-            return null_mut();
+        let node = node_or_parent.cast::<RTL_SPLAY_LINKS>();
+        // SAFETY: `node` belongs to `table`'s live splay tree per lookup contract.
+        let (mut links, splay_node, _) = unsafe { RawSplayLinks::new(node, null_mut()) };
+        let new_root = nk_rtl::splay::splay(&mut links, splay_node).as_ptr();
+        // SAFETY: caller guarantees `table` is writable.
+        unsafe { (*table).TableRoot = new_root };
+        return elem_ptr(node.cast::<EntryHeader>());
+    }
+    let parent_ptr = match search_result {
+        TABLE_EMPTY_TREE => null_mut(),
+        TABLE_INSERT_AS_LEFT | TABLE_INSERT_AS_RIGHT => node_or_parent.cast::<RTL_SPLAY_LINKS>(),
+        _ => return null_mut(),
+    };
+    // SAFETY: caller guarantees `table` is an initialized `RTL_GENERIC_TABLE`.
+    let alloc_fn = unsafe { (*table).AllocateRoutine };
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "EntryHeader size fits in u32"
+    )]
+    let Some(total) = buffer_size.checked_add(core::mem::size_of::<EntryHeader>() as u32) else {
+        if !new_element.is_null() {
+            // SAFETY: caller guarantees non-null `new_element` is writable.
+            unsafe { new_element.write(0) };
         }
-        if buffer_size > 0 && !buffer.is_null() {
+        return null_mut();
+    };
+    // SAFETY: `AllocateRoutine` was installed in `table` by the caller.
+    let raw = unsafe { alloc_fn.call((table, total), &Guard::Nothing) }
+        .expect("RTL_GENERIC_TABLE AllocateRoutine")
+        .cast::<EntryHeader>();
+    if raw.is_null() {
+        if !new_element.is_null() {
+            // SAFETY: caller guarantees non-null `new_element` is writable.
+            unsafe { new_element.write(0) };
+        }
+        return null_mut();
+    }
+    if buffer_size > 0 && !buffer.is_null() {
+        // SAFETY: `raw` holds `HEADER_SIZE + buffer_size` writable bytes; `buffer` is readable.
+        unsafe {
             elem_ptr(raw)
                 .cast::<u8>()
                 .copy_from_nonoverlapping(buffer.cast::<u8>(), buffer_size as usize);
         }
-        let (mut links, new_node, parent_node) =
-            RawSplayLinks::new(&raw mut (*raw).splay, parent_ptr);
-        let pos = match search_result {
-            TABLE_EMPTY_TREE => Search::Empty,
-            TABLE_INSERT_AS_LEFT => Search::InsertLeft(parent_node),
-            TABLE_INSERT_AS_RIGHT => Search::InsertRight(parent_node),
-            _ => return null_mut(),
-        };
-        (*table).TableRoot = core_gt::link_and_splay(&mut links, pos, new_node).as_ptr();
-        let head = &raw mut (*table).InsertOrderList;
-        let tail = (*head).Blink;
-        let entry = &raw mut (*raw).list;
-        (*entry).Flink = head;
-        (*entry).Blink = tail;
-        (*tail).Flink = entry;
-        (*head).Blink = entry;
-        (*table).NumberGenericTableElements += 1;
-        if !new_element.is_null() {
-            new_element.write(1);
-        }
-        elem_ptr(raw)
     }
+    let splay_slot = raw
+        .wrapping_byte_add(offset_of!(EntryHeader, splay))
+        .cast::<RTL_SPLAY_LINKS>();
+    // SAFETY: `splay_slot` is the header of the freshly allocated node; `parent_ptr` is live or null.
+    let (mut links, new_node, parent_node) = unsafe { RawSplayLinks::new(splay_slot, parent_ptr) };
+    let pos = match search_result {
+        TABLE_EMPTY_TREE => Search::Empty,
+        TABLE_INSERT_AS_LEFT => Search::InsertLeft(parent_node),
+        TABLE_INSERT_AS_RIGHT => Search::InsertRight(parent_node),
+        _ => return null_mut(),
+    };
+    let new_root = core_gt::link_and_splay(&mut links, pos, new_node).as_ptr();
+    // SAFETY: caller guarantees `table` is writable.
+    unsafe { (*table).TableRoot = new_root };
+    let head = table
+        .wrapping_byte_add(offset_of!(RTL_GENERIC_TABLE, InsertOrderList))
+        .cast::<LIST_ENTRY>();
+    // SAFETY: `InsertOrderList` is an initialized circular list head inside `table`.
+    let tail = unsafe { (*head).Blink };
+    let entry = raw
+        .wrapping_byte_add(offset_of!(EntryHeader, list))
+        .cast::<LIST_ENTRY>();
+    // SAFETY: `entry` is the writable `LIST_ENTRY` inside the freshly allocated node.
+    unsafe {
+        entry.write(LIST_ENTRY {
+            Flink: head,
+            Blink: tail,
+        });
+    }
+    // SAFETY: `tail` is a live list node in `table`'s circular list.
+    unsafe { (*tail).Flink = entry };
+    // SAFETY: `head` is writable inside `table`.
+    unsafe { (*head).Blink = entry };
+    // SAFETY: caller guarantees `table` is writable.
+    unsafe { (*table).NumberGenericTableElements += 1 };
+    if !new_element.is_null() {
+        // SAFETY: caller guarantees non-null `new_element` is writable.
+        unsafe { new_element.write(1) };
+    }
+    elem_ptr(raw)
 }
 
 #[allow(dead_code)]

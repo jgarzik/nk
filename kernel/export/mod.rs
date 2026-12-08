@@ -188,7 +188,13 @@ pub(crate) unsafe extern "C" fn MmGetSystemRoutineAddress(
         None
     } else {
         for (byte, &unit) in ascii.iter_mut().zip(&wide) {
-            *byte = unit as u8;
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "all UTF-16 code units were verified <= 0x7F above"
+            )]
+            {
+                *byte = unit as u8;
+            }
         }
         resolve(NT.as_bytes(), &ascii[..wide.len()])
     };

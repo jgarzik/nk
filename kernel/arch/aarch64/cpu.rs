@@ -31,7 +31,7 @@ struct CpuArea {
     overflow_stack: [u8; OVERFLOW_ROOM],
 }
 
-const OVERFLOW_ROOM: usize = 3 * KERNEL_STACK_SIZE as usize;
+const OVERFLOW_ROOM: usize = 3 * crate::rt::usize_from_u64(KERNEL_STACK_SIZE);
 /// Where exception entry finds `overflow_top`, from the PCR.
 pub(crate) const OVERFLOW_TOP: usize = offset_of!(CpuArea, overflow_top);
 
@@ -108,10 +108,13 @@ pub(crate) fn prepare(number: usize) -> bool {
         return false;
     };
     let area = memory::phys_to_virt(frames).cast::<CpuArea>();
+    let generic_slot = area
+        .wrapping_byte_add(offset_of!(CpuArea, generic))
+        .cast::<PerCpu>();
     // SAFETY: fresh, zeroed, page-aligned memory of the right size that
     // nothing else references. Zero is a valid value for every other
     // field.
-    unsafe { (&raw mut (*area).generic).write(PerCpu::new()) };
+    unsafe { generic_slot.write(PerCpu::new()) };
     AREAS[number].store(area, Ordering::Release);
     true
 }
@@ -136,26 +139,31 @@ pub(crate) fn init(number: u32) {
         AREAS[number as usize].load(Ordering::Acquire)
     };
     assert!(!area.is_null(), "processor {number} has no area");
-    // SAFETY: only this processor touches its area during its own
-    // set-up, and the area is never freed, so the pointers stay valid.
-    // x18 is reserved on this target; writing it cannot clobber compiler
-    // state. TPIDR_EL1 holds the same pointer: it survives whatever a
-    // lower exception level does to x18, once there is one.
+    let pcr = area
+        .wrapping_byte_add(offset_of!(CpuArea, pcr))
+        .cast::<u8>();
+    let self_ptr_slot = pcr.wrapping_add(PCR.self_ptr).cast::<u64>();
+    // SAFETY: only this processor touches its forever-live `CpuArea` during bring-up.
+    unsafe { self_ptr_slot.write(pcr as u64) };
+    let prcb_ptr_slot = pcr.wrapping_add(PCR.current_prcb).cast::<u64>();
+    let prcb_addr = pcr.wrapping_add(PCR.prcb) as u64;
+    // SAFETY: `prcb_ptr_slot` lies inside this processor's exclusively initialized PCR.
+    unsafe { prcb_ptr_slot.write(prcb_addr) };
+    let number_slot = pcr.wrapping_add(PCR.number).cast::<u32>();
+    // SAFETY: `number_slot` lies inside this processor's exclusively initialized PCR.
+    unsafe { number_slot.write(number) };
+    // Three stack sizes always hold one aligned stack.
+    let overflow_base = area.wrapping_byte_add(offset_of!(CpuArea, overflow_stack)) as u64;
+    let overflow_top = stack_top_in(overflow_base, OVERFLOW_ROOM as u64).unwrap_or(0);
+    let overflow_top_slot = area
+        .wrapping_byte_add(offset_of!(CpuArea, overflow_top))
+        .cast::<u64>();
+    // SAFETY: `overflow_top_slot` lies inside this processor's exclusively initialized `CpuArea`.
+    unsafe { overflow_top_slot.write(overflow_top) };
+    // SAFETY: x18 is reserved on this target; writing it cannot clobber
+    // compiler state. TPIDR_EL1 holds the same pointer: it survives whatever a
+    // lower exception level does to x18.
     unsafe {
-        let pcr = (&raw mut (*area).pcr).cast::<u8>();
-        pcr.add(PCR.self_ptr).cast::<u64>().write(pcr as u64);
-        pcr.add(PCR.current_prcb)
-            .cast::<u64>()
-            .write(pcr.add(PCR.prcb) as u64);
-        pcr.add(PCR.number).cast::<u32>().write(number);
-        // Three stack sizes always hold one aligned stack.
-        (*area).overflow_top = stack_top_in(
-            (&raw mut (*area).overflow_stack) as u64,
-            OVERFLOW_ROOM as u64,
-        )
-        .unwrap_or(0);
-        // SAFETY: x18 is reserved on this target; writing it cannot clobber
-        // compiler state. TPIDR_EL1 holds the same pointer.
         core::arch::asm!("msr tpidr_el1, {0}", "mov x18, {0}", in(reg) pcr as u64, options(nomem, nostack));
     }
     // The IRQL is the GIC's priority mask, reached through its
@@ -181,13 +189,12 @@ pub(crate) fn pcr() -> *mut u8 {
 /// to `CpuArea.generic` without forming `&CpuArea` over mutable `pcr` or
 /// `overflow_stack` bytes).
 pub(crate) fn percpu() -> &'static PerCpu {
+    let slot = pcr()
+        .wrapping_byte_add(core::mem::offset_of!(CpuArea, generic))
+        .cast::<PerCpu>();
     // SAFETY: `pcr()` points to this processor's forever-live `CpuArea`, and
     // `generic` (`PerCpu`) is only ever accessed via shared references.
-    unsafe {
-        &*pcr()
-            .byte_add(core::mem::offset_of!(CpuArea, generic))
-            .cast::<PerCpu>()
-    }
+    unsafe { &*slot }
 }
 
 /// The current IRQL. It is the interrupt controller's priority mask and

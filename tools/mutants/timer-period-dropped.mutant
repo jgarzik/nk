@@ -3,5 +3,5 @@
 scenario: aarch64
 fails: timer.periodic
 file: kernel/kcore/timer.rs
-replace:                     if period == 0 {
-with:                     if period == 0 || period != 0 {
+replace:                 if period == 0 {
+with:                 if period == 0 || period != 0 {

@@ -50,13 +50,14 @@ pub(crate) unsafe extern "C" fn HalAcpiGetTable(
     oem_id: *const [u8; 6],
     oem_table_id: *const [u8; 8],
 ) -> *mut c_void {
-    // SAFETY: the caller's, read once.
-    let (oem_id, oem_table_id) = unsafe {
-        (
-            (!oem_id.is_null()).then(|| oem_id.read_unaligned()),
-            (!oem_table_id.is_null()).then(|| oem_table_id.read_unaligned()),
-        )
-    };
+    let oem_id = (!oem_id.is_null()).then(|| {
+        // SAFETY: `oem_id` is non-null and points to 6 readable bytes per `HalAcpiGetTable`'s caller contract.
+        unsafe { oem_id.read_unaligned() }
+    });
+    let oem_table_id = (!oem_table_id.is_null()).then(|| {
+        // SAFETY: `oem_table_id` is non-null and points to 8 readable bytes per `HalAcpiGetTable`'s caller contract.
+        unsafe { oem_table_id.read_unaligned() }
+    });
     platform::acpi_table_span(
         &signature.to_le_bytes(),
         oem_id.as_ref(),
@@ -85,17 +86,20 @@ pub(crate) extern "C" fn HalAcpiGetAllTables() -> *mut c_void {
         return made;
     }
     let count = platform::acpi_table_spans().count();
+    let Ok(count_u32) = u32::try_from(count) else {
+        return core::ptr::null_mut();
+    };
     let list = crate::memory::pool::alloc_zeroed(8 + count * 8, TAG).cast::<u64>();
     if list.is_null() {
         return core::ptr::null_mut();
     }
-    // SAFETY: a fresh block of a count and `count` pointers.
-    unsafe {
-        list.cast::<u32>().write(count as u32);
-        for (n, span) in platform::acpi_table_spans().enumerate() {
-            list.add(1 + n)
-                .write(crate::memory::phys_to_virt(crate::memory::Pa::new(span.addr)) as u64);
-        }
+    // SAFETY: `list` is a freshly allocated `8 + count * 8`-byte pool block; offset 0 holds the table count.
+    unsafe { list.cast::<u32>().write(count_u32) };
+    for (n, span) in platform::acpi_table_spans().enumerate() {
+        let slot = list.wrapping_add(1 + n);
+        let virt = crate::memory::phys_to_virt(crate::memory::Pa::new(span.addr)) as u64;
+        // SAFETY: `1 + n < 1 + count`, so `slot` lies within the freshly allocated `list` pool block.
+        unsafe { slot.write(virt) };
     }
     match ALL_TABLES.try_init(list.cast()) {
         Ok(made) => made,
@@ -192,25 +196,29 @@ pub(crate) fn test() -> Result<(), &'static str> {
     if unsafe { hal.cast::<u64>().read() } != nk_ntabi::hal::HAL_ACPI_DISPATCH_HEADER {
         return Err("the HAL's table does not start with Windows' signature and version");
     }
-    // SAFETY: no table to take or no place for the HAL's.
-    let refused = unsafe {
-        exchange(core::ptr::null_mut(), &raw mut hal) != STATUS_INVALID_PARAMETER
-            || exchange(drivers.as_mut_ptr().cast(), core::ptr::null_mut())
-                != STATUS_INVALID_PARAMETER
-    };
-    if refused {
+    // SAFETY: passing null `driver_table` with a valid local out-pointer tests parameter validation.
+    let null_driver = unsafe { exchange(core::ptr::null_mut(), &raw mut hal) };
+    // SAFETY: passing a valid local `drivers` buffer with a null out-pointer tests parameter validation.
+    let null_hal = unsafe { exchange(drivers.as_mut_ptr().cast(), core::ptr::null_mut()) };
+    if null_driver != STATUS_INVALID_PARAMETER || null_hal != STATUS_INVALID_PARAMETER {
         return Err("an exchange without a table was not refused");
     }
-    // SAFETY: the slot at Windows' offset holds `HalAcpiGetTable`.
-    let get: GetTable =
-        unsafe { core::mem::transmute(hal.cast::<u8>().add(0x58).cast::<*const ()>().read()) };
+    let get_slot = hal.wrapping_byte_add(0x58).cast::<*const ()>();
+    // SAFETY: offset 0x58 in `HalAcpiDispatchTable` is an initialized routine-pointer slot.
+    let get_raw = unsafe { get_slot.read() };
+    // SAFETY: the slot at Windows' offset 0x58 holds `HalAcpiGetTable`, matching `GetTable`.
+    let get: GetTable = unsafe { core::mem::transmute(get_raw) };
     let none = (core::ptr::null(), core::ptr::null());
+    let call_get = |routine: GetTable, name: &[u8; 4]| {
+        // SAFETY: null OEM filter pointers are permitted by `HalAcpiGetTable`.
+        unsafe { routine(u32::from_le_bytes(*name), none.0, none.1) }
+    };
     let signature = |name: &[u8; 4]| {
-        // SAFETY: no ids; a table found starts with its signature.
-        unsafe {
-            let table = get(u32::from_le_bytes(*name), none.0, none.1);
-            (!table.is_null()).then(|| table.cast::<[u8; 4]>().read())
-        }
+        let table = call_get(get, name);
+        (!table.is_null()).then(|| {
+            // SAFETY: any non-null ACPI table returned by `HalAcpiGetTable` begins with its 4-byte signature.
+            unsafe { table.cast::<[u8; 4]>().read() }
+        })
     };
     let root = signature(b"RSDT");
     if !matches!(root, Some([b'X' | b'R', b'S', b'D', b'T'])) || signature(b"XSDT") != root {
@@ -226,26 +234,20 @@ pub(crate) fn test() -> Result<(), &'static str> {
         return Err("a table the firmware does not have was found");
     }
     // The same through the public table's slot, as `pshed.dll` asks.
-    // SAFETY: the slot at Windows' offset holds the same routine.
-    let cached: GetTable = unsafe {
-        core::mem::transmute(
-            HalDispatchTable
-                .address()
-                .cast::<u8>()
-                .add(0xa8)
-                .cast::<*const ()>()
-                .read(),
-        )
-    };
-    // SAFETY: no ids.
-    let found = unsafe {
-        (
-            cached(u32::from_le_bytes(*b"FACP"), none.0, none.1),
-            get(u32::from_le_bytes(*b"FACP"), none.0, none.1),
-            cached(u32::from_le_bytes(*b"BERT"), none.0, none.1),
-            get(u32::from_le_bytes(*b"BERT"), none.0, none.1),
-        )
-    };
+    let cached_slot = HalDispatchTable
+        .address()
+        .wrapping_byte_add(0xa8)
+        .cast::<*const ()>();
+    // SAFETY: offset 0xa8 in `HalDispatchTable` is an initialized routine-pointer slot.
+    let cached_raw = unsafe { cached_slot.read() };
+    // SAFETY: the slot at Windows' offset 0xa8 holds `HalAcpiGetTable`, matching `GetTable`.
+    let cached: GetTable = unsafe { core::mem::transmute(cached_raw) };
+    let found = (
+        call_get(cached, b"FACP"),
+        call_get(get, b"FACP"),
+        call_get(cached, b"BERT"),
+        call_get(get, b"BERT"),
+    );
     if found.0.is_null() || found.0 != found.1 || found.2 != found.3 {
         return Err("the public table's slot does not find what the ACPI table's does");
     }
@@ -256,11 +258,15 @@ pub(crate) fn test() -> Result<(), &'static str> {
     if all.is_null() || HalAcpiGetAllTables() != all {
         return Err("the list of all tables was not made once");
     }
-    // SAFETY: the list is a count and that many pointers to tables.
-    let signatures = unsafe {
-        let count = all.cast::<u32>().read() as usize;
-        (0..count).map(move |n| all.cast::<*const [u8; 4]>().add(1 + n).read().read())
-    };
+    // SAFETY: `all` starts with the table count as a `u32`.
+    let count = unsafe { all.cast::<u32>().read() } as usize;
+    let signatures = (0..count).map(move |n| {
+        let entry_slot = all.cast::<*const [u8; 4]>().wrapping_add(1 + n);
+        // SAFETY: `1 + n < 1 + count`, so `entry_slot` lies within the `HalAcpiGetAllTables` table list.
+        let table = unsafe { entry_slot.read() };
+        // SAFETY: each pointer in the list addresses a firmware ACPI table starting with its 4-byte signature.
+        unsafe { table.read() }
+    });
     let has = |name: &[u8; 4]| signatures.clone().any(|signature| &signature == name);
     if !has(b"FACP") || !has(b"APIC") || has(b"DSDT") || has(b"XSDT") || has(b"RSDT") {
         return Err("the list of all tables has not the tables Windows' HAL lists");
@@ -278,17 +284,14 @@ pub(crate) fn test() -> Result<(), &'static str> {
 /// hands them, through the slot at Windows' offset.
 pub(crate) fn machine_state_test() -> Result<(), &'static str> {
     type MachineStateInit = unsafe extern "C" fn(*const c_void, *mut u32);
-    // SAFETY: the slot holds `HalAcpiMachineStateInit`, of this type.
-    let init: MachineStateInit = unsafe {
-        core::mem::transmute(
-            HalAcpiDispatchTable
-                .address()
-                .cast::<u8>()
-                .add(0x10)
-                .cast::<*const ()>()
-                .read(),
-        )
-    };
+    let init_slot = HalAcpiDispatchTable
+        .address()
+        .wrapping_byte_add(0x10)
+        .cast::<*const ()>();
+    // SAFETY: offset 0x10 in `HalAcpiDispatchTable` is an initialized routine-pointer slot.
+    let init_raw = unsafe { init_slot.read() };
+    // SAFETY: the slot holds `HalAcpiMachineStateInit`, of type `MachineStateInit`.
+    let init: MachineStateInit = unsafe { core::mem::transmute(init_raw) };
     // S5 alone, entered with the value 5 in both control registers.
     let mut states = [0u8; 15];
     states[12..].copy_from_slice(&[1, 5, 5]);

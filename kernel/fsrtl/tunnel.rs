@@ -12,10 +12,9 @@
 #![allow(non_snake_case)]
 
 use super::limits;
-use crate::kcore::mutex::KeInitializeGuardedMutex;
+use crate::kcore::mutex::init_fast_mutex;
 use crate::kcore::time;
 use crate::memory::pool;
-use crate::rtl::counted::RtlCopyUnicodeString;
 use crate::rtl::string::Wide;
 use alloc::vec::Vec;
 use core::mem::size_of;
@@ -64,7 +63,7 @@ unsafe fn locked<R>(cache: *mut TUNNEL, f: impl FnOnce(&mut Tunnel) -> R) -> Opt
     // SAFETY: `record` is a non-null `Tunnel` owned by `cache` and protected by `cache.Mutex`.
     let tunnel = unsafe { &mut *record };
     let r = f(tunnel);
-    let len = tunnel.len() as u16;
+    let len = u16::try_from(tunnel.len()).unwrap_or(u16::MAX);
     let num_entries = base
         .wrapping_add(core::mem::offset_of!(TUNNEL, NumEntries))
         .cast::<u16>();
@@ -94,9 +93,9 @@ pub(crate) unsafe extern "C" fn FsRtlInitializeTunnelCache(cache: *mut TUNNEL) {
     let base = cache.cast::<u8>();
     let mutex = base
         .wrapping_add(core::mem::offset_of!(TUNNEL, Mutex))
-        .cast();
+        .cast::<core::mem::MaybeUninit<nk_ntabi::ke::FAST_MUTEX>>();
     // SAFETY: `cache` is a caller-supplied writable `TUNNEL`.
-    unsafe { KeInitializeGuardedMutex(mutex) };
+    init_fast_mutex(unsafe { &mut *mutex });
     let slot = base
         .wrapping_add(core::mem::offset_of!(TUNNEL, Cache))
         .cast::<*mut core::ffi::c_void>();
@@ -150,18 +149,40 @@ pub(crate) unsafe extern "C" fn FsRtlDeleteTunnelCache(cache: *mut TUNNEL) {
     unsafe { num_entries.write_unaligned(0) };
 }
 
-/// [`FsRtlAddToTunnelCache`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtladdtotunnelcache):
-/// remember a file's names and data under its directory's key.
+fn copy_units_to_unicode(dst: &mut UNICODE_STRING, units: &[u16]) {
+    let byte_len = u16::try_from(units.len().saturating_mul(2)).unwrap_or(u16::MAX);
+    let (copy_bytes, terminate) = nk_rtl::counted::copy(byte_len, dst.MaximumLength);
+    dst.Length = copy_bytes;
+    if !dst.Buffer.is_null() {
+        if copy_bytes > 0 {
+            // SAFETY: caller's `UNICODE_STRING.Buffer` is writable for `MaximumLength >= copy_bytes`.
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    units.as_ptr().cast::<u8>(),
+                    dst.Buffer.cast::<u8>(),
+                    usize::from(copy_bytes),
+                );
+            }
+        }
+        if terminate {
+            let term = dst.Buffer.wrapping_add(usize::from(copy_bytes) / 2);
+            // SAFETY: `terminate` holds only when `copy_bytes + 2 <= MaximumLength`.
+            unsafe { term.write_unaligned(0) };
+        }
+    }
+}
+
+/// Core implementation shared by `FsRtlAddToTunnelCache` and `FsRtlAddToTunnelCacheEx`.
 ///
 /// # Safety
-/// `cache` is an initialised tunnel cache; the names are counted
-/// strings; `data` is readable for `data_length` bytes.
-pub(crate) unsafe extern "C" fn FsRtlAddToTunnelCache(
+/// `cache` is an initialised tunnel cache; the names are counted strings;
+/// `data` is readable for `data_length` bytes.
+unsafe fn add_to_tunnel_cache(
     cache: *mut TUNNEL,
     directory: u64,
     short: *const UNICODE_STRING,
     long: *const UNICODE_STRING,
-    key_by_short: u8,
+    key_by_short: bool,
     data_length: u32,
     data: *const u8,
 ) {
@@ -188,7 +209,7 @@ pub(crate) unsafe extern "C" fn FsRtlAddToTunnelCache(
     };
     let entry = Entry {
         directory,
-        by_short: key_by_short != 0,
+        by_short: key_by_short,
         short,
         long,
         data,
@@ -196,6 +217,104 @@ pub(crate) unsafe extern "C" fn FsRtlAddToTunnelCache(
     };
     // SAFETY: `cache` is an initialized `TUNNEL` and caller is at or below `APC_LEVEL`.
     unsafe { locked(cache, |t| t.add(entry, now(), limits)) };
+}
+
+/// Core implementation shared by `FsRtlFindInTunnelCache` and `FsRtlFindInTunnelCacheEx`.
+///
+/// # Safety
+/// `cache` is an initialised tunnel cache; `name` is a counted string;
+/// the outputs are writable counted strings and a data buffer large enough
+/// for what the file system stored.
+unsafe fn find_in_tunnel_cache(
+    cache: *mut TUNNEL,
+    directory: u64,
+    name: *const UNICODE_STRING,
+    short: *mut UNICODE_STRING,
+    long: *mut UNICODE_STRING,
+    data_length: *mut u32,
+    data: *mut u8,
+) -> bool {
+    let limits = limits();
+    if limits.off() {
+        return false;
+    }
+    // SAFETY: `name` is a caller-supplied counted `UNICODE_STRING`.
+    let Some(key) = copied(unsafe { Wide::of(name) }.units()) else {
+        return false;
+    };
+    // SAFETY: `cache` is an initialized `TUNNEL` and caller is at or below `APC_LEVEL`.
+    let Some(Some(found)) =
+        (unsafe { locked(cache, |t| t.find(directory, &key, now(), limits).cloned()) })
+    else {
+        return false;
+    };
+    // SAFETY: `short` is readable/writable per caller contract.
+    let mut short_val = unsafe { short.read_unaligned() };
+    copy_units_to_unicode(&mut short_val, &found.short);
+    // SAFETY: `long` is readable/writable per caller contract.
+    let mut long_val = unsafe { long.read_unaligned() };
+    let bytes = found.long.len() * 2;
+    if usize::from(long_val.MaximumLength) >= bytes {
+        copy_units_to_unicode(&mut long_val, &found.long);
+    } else {
+        let Ok(bytes_u16) = u16::try_from(bytes) else {
+            return false;
+        };
+        let buffer = pool::alloc(bytes, TAG_NAME).cast::<u16>();
+        if buffer.is_null() {
+            return false;
+        }
+        // SAFETY: `buffer` is a fresh allocation of `bytes` bytes for `found.long`.
+        unsafe { core::ptr::copy_nonoverlapping(found.long.as_ptr(), buffer, found.long.len()) };
+        long_val = UNICODE_STRING {
+            Length: bytes_u16,
+            MaximumLength: bytes_u16,
+            Buffer: buffer,
+        };
+    }
+    // SAFETY: `data_length` is readable/writable per caller contract.
+    let len_val = unsafe { data_length.read_unaligned() };
+    let n = found.data.len().min(len_val as usize);
+    if !data.is_null() && n > 0 {
+        // SAFETY: `data` is writable for `len_val >= n` bytes per caller contract.
+        unsafe { core::ptr::copy_nonoverlapping(found.data.as_ptr(), data, n) };
+    }
+    // SAFETY: `short` is writable per caller contract.
+    unsafe { short.write_unaligned(short_val) };
+    // SAFETY: `long` is writable per caller contract.
+    unsafe { long.write_unaligned(long_val) };
+    // SAFETY: `data_length` is writable per caller contract.
+    unsafe { data_length.write_unaligned(u32::try_from(found.data.len()).unwrap_or(u32::MAX)) };
+    true
+}
+
+/// [`FsRtlAddToTunnelCache`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtladdtotunnelcache):
+/// remember a file's names and data under its directory's key.
+///
+/// # Safety
+/// `cache` is an initialised tunnel cache; the names are counted
+/// strings; `data` is readable for `data_length` bytes.
+pub(crate) unsafe extern "C" fn FsRtlAddToTunnelCache(
+    cache: *mut TUNNEL,
+    directory: u64,
+    short: *const UNICODE_STRING,
+    long: *const UNICODE_STRING,
+    key_by_short: u8,
+    data_length: u32,
+    data: *const u8,
+) {
+    // SAFETY: `cache`, `short`, `long`, and `data` satisfy the DDI contract.
+    unsafe {
+        add_to_tunnel_cache(
+            cache,
+            directory,
+            short,
+            long,
+            key_by_short != 0,
+            data_length,
+            data,
+        );
+    }
 }
 
 /// [`FsRtlFindInTunnelCache`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtlfindintunnelcache):
@@ -218,60 +337,10 @@ pub(crate) unsafe extern "C" fn FsRtlFindInTunnelCache(
     data_length: *mut u32,
     data: *mut u8,
 ) -> u8 {
-    let limits = limits();
-    if limits.off() {
-        return 0;
-    }
-    // SAFETY: `name` is a caller-supplied counted `UNICODE_STRING`.
-    let Some(key) = copied(unsafe { Wide::of(name) }.units()) else {
-        return 0;
-    };
-    // SAFETY: `cache` is an initialized `TUNNEL` and caller is at or below `APC_LEVEL`.
-    let Some(Some(found)) =
-        (unsafe { locked(cache, |t| t.find(directory, &key, now(), limits).cloned()) })
-    else {
-        return 0;
-    };
-    let counted = |units: &[u16]| UNICODE_STRING {
-        Length: (units.len() * 2) as u16,
-        MaximumLength: (units.len() * 2) as u16,
-        Buffer: units.as_ptr().cast_mut(),
-    };
-    let short_src = counted(&found.short);
-    // SAFETY: `short` is a writable caller-supplied `UNICODE_STRING` and `short_src` is valid.
-    unsafe { RtlCopyUnicodeString(short, &raw const short_src) };
-    let bytes = found.long.len() * 2;
-    let max_len_ptr = long
-        .cast::<u8>()
-        .wrapping_add(core::mem::offset_of!(UNICODE_STRING, MaximumLength))
-        .cast::<u16>();
-    // SAFETY: `long` is a readable/writable caller-supplied `UNICODE_STRING`.
-    let max_len = usize::from(unsafe { max_len_ptr.read_unaligned() });
-    if max_len >= bytes {
-        let long_src = counted(&found.long);
-        // SAFETY: `long` is a writable caller-supplied `UNICODE_STRING` and `long_src` is valid.
-        unsafe { RtlCopyUnicodeString(long, &raw const long_src) };
-    } else {
-        let buffer = pool::alloc(bytes, TAG_NAME).cast::<u16>();
-        if buffer.is_null() {
-            return 0;
-        }
-        // SAFETY: `buffer` is a fresh allocation of `bytes` bytes for `found.long`.
-        unsafe { core::ptr::copy_nonoverlapping(found.long.as_ptr(), buffer, found.long.len()) };
-        // SAFETY: `long` is a writable caller-supplied `UNICODE_STRING`.
-        unsafe {
-            long.write_unaligned(UNICODE_STRING {
-                Length: bytes as u16,
-                MaximumLength: bytes as u16,
-                Buffer: buffer,
-            })
-        };
-    }
-    // SAFETY: `data` is a caller-supplied writable buffer large enough for `found.data`.
-    unsafe { core::ptr::copy_nonoverlapping(found.data.as_ptr(), data, found.data.len()) };
-    // SAFETY: `data_length` is a caller-supplied writable `u32` pointer.
-    unsafe { data_length.write_unaligned(found.data.len() as u32) };
-    1
+    // SAFETY: `cache`, `name`, and outputs satisfy the DDI contract.
+    u8::from(unsafe {
+        find_in_tunnel_cache(cache, directory, name, short, long, data_length, data)
+    })
 }
 
 /// [`FsRtlDeleteKeyFromTunnelCache`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtldeletekeyfromtunnelcache):
@@ -303,14 +372,14 @@ pub(crate) unsafe extern "C" fn FsRtlAddToTunnelCacheEx(
     data: *const u8,
     _flags: u32,
 ) {
-    // SAFETY: per caller contract.
+    // SAFETY: `cache`, `short`, `long`, and `data` satisfy the DDI contract.
     unsafe {
-        FsRtlAddToTunnelCache(
+        add_to_tunnel_cache(
             cache,
             directory,
             short,
             long,
-            key_by_short,
+            key_by_short != 0,
             data_length,
             data,
         );
@@ -332,6 +401,8 @@ pub(crate) unsafe extern "C" fn FsRtlFindInTunnelCacheEx(
     data: *mut u8,
     _flags: u32,
 ) -> u8 {
-    // SAFETY: per caller contract.
-    unsafe { FsRtlFindInTunnelCache(cache, directory, name, short, long, data_length, data) }
+    // SAFETY: `cache`, `name`, and outputs satisfy the DDI contract.
+    u8::from(unsafe {
+        find_in_tunnel_cache(cache, directory, name, short, long, data_length, data)
+    })
 }

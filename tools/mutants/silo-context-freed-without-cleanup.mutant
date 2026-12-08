@@ -3,5 +3,5 @@
 scenario: x86_64
 fails: ps.silo
 file: kernel/process/silo.rs
-replace:         if record.cleanup != 0 {
-with:         if false {
+replace:     if record.cleanup != 0 {
+with:     if false {

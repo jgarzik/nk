@@ -148,14 +148,17 @@ fn link_of(timer: *mut KTIMER) -> *mut ListEntry {
 /// # Safety
 /// `link` must point to the `TimerListEntry` field of a live `KTIMER`.
 unsafe fn due_of(link: *mut ListEntry) -> u64 {
-    // SAFETY: per caller contract.
-    unsafe { (&raw const (*timer_of(link)).DueTime).read() }
+    let due_slot = timer_of(link)
+        .wrapping_byte_add(offset_of!(KTIMER, DueTime))
+        .cast::<u64>();
+    // SAFETY: caller guarantees `link` points to `TimerListEntry` of a live `KTIMER`.
+    unsafe { due_slot.read() }
 }
 
 /// # Safety
 /// `timer` points to a live `KTIMER`.
 unsafe fn misc_flags<'a>(timer: *mut KTIMER) -> &'a AtomicU8 {
-    // SAFETY: per the contract; `TimerMiscFlags` is `AtomicU8`.
+    // SAFETY: caller guarantees `timer` points to a live `KTIMER`; `TimerMiscFlags` is `AtomicU8`.
     unsafe { &(*timer).Header.TimerMiscFlags }
 }
 
@@ -164,8 +167,11 @@ unsafe fn misc_flags<'a>(timer: *mut KTIMER) -> &'a AtomicU8 {
 /// # Safety
 /// `timer` points to a `KTIMER` that stays valid while the lock is held.
 unsafe fn lock(timer: *mut KTIMER) -> ObjectLock {
-    // SAFETY: per the contract; a timer begins with its header.
-    unsafe { ObjectLock::take(&raw mut (*timer).Header) }
+    let header = timer
+        .wrapping_byte_add(offset_of!(KTIMER, Header))
+        .cast::<DISPATCHER_HEADER>();
+    // SAFETY: caller guarantees `timer` stays valid while the lock is held.
+    unsafe { ObjectLock::take(header) }
 }
 
 /// Take `timer` out of whatever table it is in. Returns whether it was
@@ -174,28 +180,41 @@ unsafe fn lock(timer: *mut KTIMER) -> ObjectLock {
 /// # Safety
 /// `timer` is live and its own lock is held.
 unsafe fn withdraw(timer: *mut KTIMER) -> bool {
-    // SAFETY: per the contract throughout. With the timer's lock held
-    // nothing else inserts it, so once seen in a table it stays in that
-    // table until expiry there, under that table's lock, takes it out.
-    unsafe {
-        if misc_flags(timer).load(Ordering::Acquire) & TIMER_INSERTED == 0 {
-            return false;
-        }
-        let processor = usize::from((&raw const (*timer).Processor).read());
-        let Some(table) = arch::percpu_of(processor).map(|p| p.timers()) else {
-            return false;
-        };
-        let mut buckets = table.buckets.lock();
-        if misc_flags(timer).load(Ordering::Acquire) & TIMER_INSERTED == 0 {
-            // It expired while this processor waited for the table.
-            return false;
-        }
-        let due = (&raw const (*timer).DueTime).read();
-        let earliest = buckets.remove(link_of(timer), due, |l| due_of(l));
-        table.earliest[timer_hand(due)].store(earliest, Ordering::Release);
-        misc_flags(timer).fetch_and(!TIMER_INSERTED, Ordering::Release);
-        true
+    // With the timer's lock held nothing else inserts it, so once seen in a
+    // table it stays in that table until expiry there, under that table's lock,
+    // takes it out.
+    // SAFETY: `timer` is live and its own lock is held.
+    let flags = unsafe { misc_flags(timer) };
+    if flags.load(Ordering::Acquire) & TIMER_INSERTED == 0 {
+        return false;
     }
+    let proc_slot = timer
+        .wrapping_byte_add(offset_of!(KTIMER, Processor))
+        .cast::<u16>();
+    // SAFETY: `timer` is live and its own lock is held.
+    let processor = usize::from(unsafe { proc_slot.read() });
+    let Some(table) = arch::percpu_of(processor).map(|p| p.timers()) else {
+        return false;
+    };
+    let mut buckets = table.buckets.lock();
+    if flags.load(Ordering::Acquire) & TIMER_INSERTED == 0 {
+        // It expired while this processor waited for the table.
+        return false;
+    }
+    let due_slot = timer
+        .wrapping_byte_add(offset_of!(KTIMER, DueTime))
+        .cast::<u64>();
+    // SAFETY: `timer` is listed in `table` and `buckets` lock is held.
+    let due = unsafe { due_slot.read() };
+    let due_fn = |l| {
+        // SAFETY: every link in `buckets` belongs to a live listed `KTIMER`.
+        unsafe { due_of(l) }
+    };
+    // SAFETY: `timer` is listed in `buckets` and `buckets` lock is held.
+    let earliest = unsafe { buckets.remove(link_of(timer), due, due_fn) };
+    table.earliest[timer_hand(due)].store(earliest, Ordering::Release);
+    flags.fetch_and(!TIMER_INSERTED, Ordering::Release);
+    true
 }
 
 /// Put `timer` in this processor's table, due at `due`.
@@ -205,15 +224,33 @@ unsafe fn withdraw(timer: *mut KTIMER) -> bool {
 /// caller is at `DISPATCH_LEVEL` or above. `buckets` is the lock of
 /// `table`, which is this processor's.
 unsafe fn insert(table: &Table, buckets: &mut TimerBuckets, timer: *mut KTIMER, due: u64) {
-    // SAFETY: per the contract; these fields belong to the table's lock.
-    unsafe {
-        (&raw mut (*timer).DueTime).write(due);
-        (&raw mut (*timer).Processor).write(pcr::current_processor() as u16);
-        (&raw mut (*timer).Header.Hand).write(timer_hand(due) as u8);
-        let earliest = buckets.insert(link_of(timer), due, |l| due_of(l));
-        table.earliest[timer_hand(due)].store(earliest, Ordering::Release);
-        misc_flags(timer).fetch_or(TIMER_INSERTED, Ordering::Release);
-    }
+    let due_slot = timer
+        .wrapping_byte_add(offset_of!(KTIMER, DueTime))
+        .cast::<u64>();
+    let proc_slot = timer
+        .wrapping_byte_add(offset_of!(KTIMER, Processor))
+        .cast::<u16>();
+    let hand_slot = timer
+        .wrapping_byte_add(offset_of!(KTIMER, Header) + offset_of!(DISPATCHER_HEADER, Hand))
+        .cast::<u8>();
+    // SAFETY: `timer` is in no table and its fields belong to `buckets` lock.
+    unsafe { due_slot.write(due) };
+    let proc_u16 = u16::try_from(pcr::current_processor()).unwrap_or(u16::MAX);
+    // SAFETY: `timer` is in no table and its fields belong to `buckets` lock.
+    unsafe { proc_slot.write(proc_u16) };
+    let hand_u8 = u8::try_from(timer_hand(due)).unwrap_or(u8::MAX);
+    // SAFETY: `timer` is in no table and its fields belong to `buckets` lock.
+    unsafe { hand_slot.write(hand_u8) };
+    let due_fn = |l| {
+        // SAFETY: every link in `buckets` belongs to a live listed `KTIMER`.
+        unsafe { due_of(l) }
+    };
+    // SAFETY: `timer` is unlinked and stays valid while in `buckets`.
+    let earliest = unsafe { buckets.insert(link_of(timer), due, due_fn) };
+    table.earliest[timer_hand(due)].store(earliest, Ordering::Release);
+    // SAFETY: `timer` is live and stays valid while listed.
+    let flags = unsafe { misc_flags(timer) };
+    flags.fetch_or(TIMER_INSERTED, Ordering::Release);
 }
 
 /// Queue a timer's DPC, if it has one, with the system time as its
@@ -226,9 +263,9 @@ unsafe fn fire(timer_dpc: *mut KDPC) {
         let now = time::system_time();
         // SAFETY: per the contract.
         unsafe {
-            dpc::KeInsertQueueDpc(
+            let _ = dpc::insert_queue(
                 timer_dpc,
-                (now as u32 as usize) as *mut c_void,
+                crate::rt::usize_from_u64(now & u64::from(u32::MAX)) as *mut c_void,
                 ((now >> 32) as usize) as *mut c_void,
             );
         }
@@ -246,7 +283,7 @@ pub(crate) fn tick(now: u64) {
         // SAFETY: the expiry DPC is this processor's own, lives for
         // ever, and is only ever queued here.
         unsafe {
-            dpc::KeInsertQueueDpc(
+            let _ = dpc::insert_queue(
                 table.expiry.get(),
                 core::ptr::null_mut(),
                 core::ptr::null_mut(),
@@ -269,29 +306,44 @@ unsafe extern "C" fn expire(_: *mut KDPC, _: *mut c_void, _: *mut c_void, _: *mu
             let (timer_dpc, expired);
             {
                 let mut buckets = table.buckets.lock();
+                let due_fn = |l| {
+                    // SAFETY: listed timers are kept valid by their owners.
+                    unsafe { due_of(l) }
+                };
                 // SAFETY: listed timers are kept valid by their owners.
-                let Some((link, earliest)) = (unsafe { buckets.pop_due(hand, now, |l| due_of(l)) })
-                else {
+                let Some((link, earliest)) = (unsafe { buckets.pop_due(hand, now, due_fn) }) else {
                     break;
                 };
                 table.earliest[hand].store(earliest, Ordering::Release);
                 let timer = timer_of(link);
-                // SAFETY: as above; the timer was in this table, so
-                // these fields are this lock's to read and write.
-                unsafe {
-                    timer_dpc = (&raw const (*timer).Dpc).read();
-                    let period = (&raw const (*timer).Period).read();
-                    // It has gone off, and nobody has set it since.
-                    begin_in_flight_expiry(misc_flags(timer));
-                    expired = timer;
-                    if period == 0 {
-                        misc_flags(timer).fetch_and(!TIMER_INSERTED, Ordering::Release);
-                    } else {
-                        // Before its DPC is queued: the DPC may cancel it.
-                        let due = (&raw const (*timer).DueTime).read();
-                        let next = nk_kcore::wait::next_period(due, period, now);
-                        insert(table, &mut buckets, timer, next);
-                    }
+                let dpc_slot = timer
+                    .wrapping_byte_add(offset_of!(KTIMER, Dpc))
+                    .cast::<*mut KDPC>();
+                let period_slot = timer
+                    .wrapping_byte_add(offset_of!(KTIMER, Period))
+                    .cast::<u32>();
+                // The timer was in this table, so these fields are this lock's to read and write.
+                // SAFETY: listed timers stay valid until expired and settled.
+                timer_dpc = unsafe { dpc_slot.read() };
+                // SAFETY: listed timers stay valid until expired and settled.
+                let period = unsafe { period_slot.read() };
+                // It has gone off, and nobody has set it since.
+                // SAFETY: listed timers stay valid until in-flight expiry completes.
+                let flags = unsafe { misc_flags(timer) };
+                begin_in_flight_expiry(flags);
+                expired = timer;
+                if period == 0 {
+                    flags.fetch_and(!TIMER_INSERTED, Ordering::Release);
+                } else {
+                    // Before its DPC is queued: the DPC may cancel it.
+                    let due_slot = timer
+                        .wrapping_byte_add(offset_of!(KTIMER, DueTime))
+                        .cast::<u64>();
+                    // SAFETY: `timer` was just popped under `buckets` lock.
+                    let due = unsafe { due_slot.read() };
+                    let next = nk_kcore::wait::next_period(due, period, now);
+                    // SAFETY: `timer` is unlinked and re-armed under `buckets` lock.
+                    unsafe { insert(table, &mut buckets, timer, next) };
                 }
             }
             // Signal it, wake its waiters, and queue its DPC under its own
@@ -300,23 +352,22 @@ unsafe extern "C" fn expire(_: *mut KDPC, _: *mut c_void, _: *mut c_void, _: *mu
             // dropping `lock(expired)` guarantees that a concurrent
             // `KeCancelTimer` followed by `KeFlushQueuedDpcs` cannot return
             // before `timer_dpc` has been enqueued and drained.
-            // SAFETY: a timer that has gone off stays valid until its
-            // DPC has run (Windows asks the same of drivers); the DPC
-            // pointer was read while the timer was listed.
-            unsafe {
-                let woken = {
-                    let timer_lock = lock(expired);
-                    if finish_in_flight_expiry(misc_flags(expired)) {
-                        timer_lock.set_signal_state(1);
-                        let woken = timer_lock.satisfy();
-                        fire(timer_dpc);
-                        woken
-                    } else {
-                        object::Woken::none()
-                    }
-                };
-                woken.ready();
-            }
+            let woken = {
+                // SAFETY: `expired` stays valid while in-flight expiry counter is non-zero.
+                let timer_lock = unsafe { lock(expired) };
+                // SAFETY: `expired` stays valid while `timer_lock` and in-flight count are held.
+                let flags = unsafe { misc_flags(expired) };
+                if finish_in_flight_expiry(flags) {
+                    timer_lock.set_signal_state(1);
+                    let woken = timer_lock.satisfy();
+                    // SAFETY: `timer_dpc` was read while `expired` was listed and stays valid while firing.
+                    unsafe { fire(timer_dpc) };
+                    woken
+                } else {
+                    object::Woken::none()
+                }
+            };
+            woken.ready();
         }
     }
     table.checked.store(now_tick, Ordering::Relaxed);
@@ -351,11 +402,46 @@ pub(crate) unsafe fn pending(timer: *mut KTIMER) -> bool {
 /// # Safety
 /// `timer` is a live `KTIMER` with no DPC, which nothing else sets.
 pub(crate) unsafe fn cancel_and_settle(timer: *mut KTIMER) {
-    // SAFETY: per the contract; `KeCancelTimer` now waits out any in-flight
+    // SAFETY: per the contract; `cancel` waits out any in-flight
     // expiry (`TIMER_EXPIRED`) before returning.
     unsafe {
-        let _ = KeCancelTimer(timer);
+        let _ = cancel(timer);
     }
+}
+
+/// Initialize `timer` as a notification (`timer_type == 0`) or synchronization
+/// (`timer_type != 0`) timer.
+pub(crate) fn initialize(timer: &mut core::mem::MaybeUninit<KTIMER>, timer_type: u32) {
+    let kind = if timer_type == 0 {
+        TIMER_NOTIFICATION_OBJECT
+    } else {
+        TIMER_SYNCHRONIZATION_OBJECT
+    };
+    let dst = timer.write(KTIMER {
+        Header: DISPATCHER_HEADER {
+            Type: AtomicU8::new(kind),
+            TimerControlFlags: 0,
+            Hand: 0,
+            TimerMiscFlags: AtomicU8::new(0),
+            SignalState: AtomicI32::new(0),
+            WaitListHead: LIST_ENTRY {
+                Flink: core::ptr::null_mut(),
+                Blink: core::ptr::null_mut(),
+            },
+        },
+        DueTime: 0,
+        TimerListEntry: LIST_ENTRY {
+            Flink: core::ptr::null_mut(),
+            Blink: core::ptr::null_mut(),
+        },
+        Dpc: core::ptr::null_mut(),
+        Processor: 0,
+        TimerType: 0,
+        Period: 0,
+    });
+    let waiters = &raw mut dst.Header.WaitListHead;
+    dst.Header.WaitListHead.Flink = waiters;
+    dst.Header.WaitListHead.Blink = waiters;
 }
 
 /// [`KeInitializeTimerEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-keinitializetimerex):
@@ -364,49 +450,99 @@ pub(crate) unsafe fn cancel_and_settle(timer: *mut KTIMER) {
 ///
 /// # Safety
 /// `timer` points to writable storage for a `KTIMER`.
+#[deprecated(note = "NT export shim; interior code must call `kcore::timer::initialize`")]
 pub(crate) unsafe extern "C" fn KeInitializeTimerEx(timer: *mut KTIMER, timer_type: u32) {
-    let kind = if timer_type == 0 {
-        TIMER_NOTIFICATION_OBJECT
-    } else {
-        TIMER_SYNCHRONIZATION_OBJECT
-    };
-    // SAFETY: per the contract. The wait list is empty: it points at
-    // itself.
-    unsafe {
-        let waiters = &raw mut (*timer).Header.WaitListHead;
-        object::init_wait_list(&raw mut (*timer).Header);
-        timer.write(KTIMER {
-            Header: DISPATCHER_HEADER {
-                Type: AtomicU8::new(kind),
-                TimerControlFlags: 0,
-                Hand: 0,
-                TimerMiscFlags: AtomicU8::new(0),
-                SignalState: AtomicI32::new(0),
-                WaitListHead: LIST_ENTRY {
-                    Flink: waiters,
-                    Blink: waiters,
-                },
-            },
-            DueTime: 0,
-            TimerListEntry: LIST_ENTRY {
-                Flink: core::ptr::null_mut(),
-                Blink: core::ptr::null_mut(),
-            },
-            Dpc: core::ptr::null_mut(),
-            Processor: 0,
-            TimerType: 0,
-            Period: 0,
-        });
-    }
+    // SAFETY: per the contract.
+    initialize(
+        unsafe { &mut *timer.cast::<core::mem::MaybeUninit<KTIMER>>() },
+        timer_type,
+    );
 }
 
 /// [`KeInitializeTimer`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-keinitializetimer).
 ///
 /// # Safety
 /// `timer` points to writable storage for a `KTIMER`.
+#[deprecated(note = "NT export shim; interior code must call `kcore::timer::initialize`")]
 pub(crate) unsafe extern "C" fn KeInitializeTimer(timer: *mut KTIMER) {
     // SAFETY: per the contract.
-    unsafe { KeInitializeTimerEx(timer, 0) };
+    initialize(
+        unsafe { &mut *timer.cast::<core::mem::MaybeUninit<KTIMER>>() },
+        0,
+    );
+}
+
+/// Arm `timer` for `due_time` (with optional `period` ms and `timer_dpc`),
+/// returning whether it was already pending.
+///
+/// # Safety
+/// `timer` was initialized by [`initialize`] and stays valid while pending;
+/// `timer_dpc` is null or an initialized `KDPC` that stays valid while the
+/// timer can fire.
+pub(crate) unsafe fn set(
+    timer: *mut KTIMER,
+    due_time: i64,
+    period: i32,
+    timer_dpc: *mut KDPC,
+) -> bool {
+    // SAFETY: caller guarantees `timer` is live and initialized.
+    let flags = unsafe { misc_flags(timer) };
+    let mut was_pending = false;
+    let timer_lock = loop {
+        // SAFETY: caller guarantees `timer` is live and initialized.
+        let guard = unsafe { lock(timer) };
+        // SAFETY: `timer` is live and its own lock `guard` is held.
+        was_pending |= unsafe { withdraw(timer) };
+        // Suppress signaling for any in-flight expiry that already popped
+        // this timer before we took its lock, then wait out its lock(timer)
+        // critical section outside the lock so it cannot touch the timer
+        // after a subsequent `cancel` + free.
+        flags.fetch_and(!TIMER_EXPIRED, Ordering::AcqRel);
+        if flags.load(Ordering::Acquire) & TIMER_IN_FLIGHT_MASK == 0 {
+            break guard;
+        }
+        drop(guard);
+        while flags.load(Ordering::Acquire) & TIMER_IN_FLIGHT_MASK != 0 {
+            core::hint::spin_loop();
+        }
+    };
+    // In no table now and no expiry is in flight, so these are this call's
+    // to write.
+    let dpc_slot = timer
+        .wrapping_byte_add(offset_of!(KTIMER, Dpc))
+        .cast::<*mut KDPC>();
+    let period_slot = timer
+        .wrapping_byte_add(offset_of!(KTIMER, Period))
+        .cast::<u32>();
+    // SAFETY: `timer_lock` is held, timer is in no table, and no expiry is in flight.
+    unsafe { dpc_slot.write(timer_dpc) };
+    // SAFETY: `timer_lock` is held, timer is in no table, and no expiry is in flight.
+    unsafe { period_slot.write(nk_kcore::wait::period_ms(period)) };
+    timer_lock.set_signal_state(0);
+
+    let now = time::interrupt_time();
+    let due = nk_kcore::wait::timer_due(due_time, now, time::boot_time());
+    let table = arch::percpu().timers();
+    if due > now {
+        let mut buckets = table.buckets.lock();
+        // SAFETY: `timer` is in no table and `timer_lock` is at `DISPATCH_LEVEL`.
+        unsafe { insert(table, &mut buckets, timer, due) };
+    } else {
+        // Already due: it fires here and now.
+        timer_lock.set_signal_state(1);
+        let woken = timer_lock.satisfy();
+        if period > 0 {
+            let next = now + u64::from(period.cast_unsigned()) * 10_000;
+            let mut buckets = table.buckets.lock();
+            // SAFETY: `timer` is in no table and `timer_lock` is at `DISPATCH_LEVEL`.
+            unsafe { insert(table, &mut buckets, timer, next) };
+        }
+        drop(timer_lock);
+        woken.ready();
+        // SAFETY: caller guarantees `timer_dpc` is null or an initialized `KDPC`.
+        unsafe { fire(timer_dpc) };
+    }
+    was_pending
 }
 
 /// [`KeSetTimerEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kesettimerex).
@@ -416,56 +552,15 @@ pub(crate) unsafe extern "C" fn KeInitializeTimer(timer: *mut KTIMER) {
 /// `timer` was set up by `KeInitializeTimer` and stays valid while it is
 /// pending; `timer_dpc` is null or an initialised `KDPC` that stays valid
 /// as long as the timer can fire.
+#[deprecated(note = "NT export shim; interior code must call `kcore::timer::set`")]
 pub(crate) unsafe extern "C" fn KeSetTimerEx(
     timer: *mut KTIMER,
     due_time: i64,
     period: i32,
     timer_dpc: *mut KDPC,
 ) -> u8 {
-    // SAFETY: per the contract throughout.
-    unsafe {
-        let mut was_pending = false;
-        let timer_lock = loop {
-            let guard = lock(timer);
-            was_pending |= withdraw(timer);
-            // Suppress signaling for any in-flight expiry that already popped
-            // this timer before we took its lock, then wait out its lock(timer)
-            // critical section outside the lock so it cannot touch the timer
-            // after a subsequent `KeCancelTimer` + free.
-            misc_flags(timer).fetch_and(!TIMER_EXPIRED, Ordering::AcqRel);
-            if misc_flags(timer).load(Ordering::Acquire) & TIMER_IN_FLIGHT_MASK == 0 {
-                break guard;
-            }
-            drop(guard);
-            while misc_flags(timer).load(Ordering::Acquire) & TIMER_IN_FLIGHT_MASK != 0 {
-                core::hint::spin_loop();
-            }
-        };
-        // In no table now and no expiry is in flight, so these are this call's
-        // to write.
-        (&raw mut (*timer).Dpc).write(timer_dpc);
-        (&raw mut (*timer).Period).write(nk_kcore::wait::period_ms(period));
-        timer_lock.set_signal_state(0);
-
-        let now = time::interrupt_time();
-        let due = nk_kcore::wait::timer_due(due_time, now, time::boot_time());
-        let table = arch::percpu().timers();
-        if due > now {
-            insert(table, &mut table.buckets.lock(), timer, due);
-        } else {
-            // Already due: it fires here and now.
-            timer_lock.set_signal_state(1);
-            let woken = timer_lock.satisfy();
-            if period > 0 {
-                let next = now + period as u64 * 10_000;
-                insert(table, &mut table.buckets.lock(), timer, next);
-            }
-            drop(timer_lock);
-            woken.ready();
-            fire(timer_dpc);
-        }
-        u8::from(was_pending)
-    }
+    // SAFETY: per the contract.
+    u8::from(unsafe { set(timer, due_time, period, timer_dpc) })
 }
 
 /// Check whether any active timer on any online processor has a DPC routine
@@ -481,22 +576,29 @@ pub(crate) fn check_range_unused(base: u64, end: u64) -> usize {
             continue;
         };
         let buckets = table.buckets.lock();
-        // SAFETY: listed timers and their DPCs stay valid while listed and
-        // `buckets` lock prevents concurrent removal/expiry.
-        unsafe {
-            buckets.for_each(|link| {
-                let timer = timer_of(link);
-                let timer_dpc = (&raw const (*timer).Dpc).read();
-                if !timer_dpc.is_null()
-                    && let Some(addr) = (&raw const (*timer_dpc).DeferredRoutine).read().addr()
-                {
+        let mut visit = |link| {
+            let timer = timer_of(link);
+            let dpc_slot = timer
+                .wrapping_byte_add(offset_of!(KTIMER, Dpc))
+                .cast::<*mut KDPC>();
+            // SAFETY: listed timers stay valid while `buckets` lock prevents removal.
+            let timer_dpc = unsafe { dpc_slot.read() };
+            if !timer_dpc.is_null() {
+                let routine_slot = timer_dpc
+                    .wrapping_byte_add(offset_of!(KDPC, DeferredRoutine))
+                    .cast::<super::seh::DriverFn<nk_ntabi::ke::KDEFERRED_ROUTINE>>();
+                // SAFETY: listed timer's DPC stays valid while the timer is listed.
+                let routine = unsafe { routine_slot.read() };
+                if let Some(addr) = routine.addr() {
                     let addr = addr as u64;
                     if addr >= base && addr < end {
                         hits += 1;
                     }
                 }
-            });
-        }
+            }
+        };
+        // SAFETY: `buckets` lock prevents concurrent removal or expiry during traversal.
+        unsafe { buckets.for_each(&mut visit) };
     }
     hits
 }
@@ -516,20 +618,53 @@ pub(crate) unsafe extern "C" fn KeSetCoalescableTimer(
     timer_dpc: *mut KDPC,
 ) -> u8 {
     // SAFETY: per the contract.
-    unsafe { KeSetTimerEx(timer, due_time, period as i32, timer_dpc) }
+    u8::from(unsafe { set(timer, due_time, period as i32, timer_dpc) })
 }
 
 /// [`KeSetTimer`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kesettimer).
 ///
 /// # Safety
 /// As `KeSetTimerEx`.
+#[deprecated(note = "NT export shim; interior code must call `kcore::timer::set`")]
 pub(crate) unsafe extern "C" fn KeSetTimer(
     timer: *mut KTIMER,
     due_time: i64,
     timer_dpc: *mut KDPC,
 ) -> u8 {
     // SAFETY: per the contract.
-    unsafe { KeSetTimerEx(timer, due_time, 0, timer_dpc) }
+    u8::from(unsafe { set(timer, due_time, 0, timer_dpc) })
+}
+
+/// Cancel `timer`, returning whether it was pending, and wait out any in-flight
+/// expiry on another processor.
+///
+/// # Safety
+/// `timer` is a live `KTIMER` initialized by [`initialize`].
+pub(crate) unsafe fn cancel(timer: *mut KTIMER) -> bool {
+    // Checking `TIMER_EXPIRED` while holding `lock(timer)` guarantees we observe
+    // any expiry that already cleared `TIMER_INSERTED` (or re-armed a periodic
+    // timer) and has not yet finished its `lock(timer)` signaling critical section.
+    // SAFETY: caller guarantees `timer` is a live, initialized `KTIMER`.
+    let flags = unsafe { misc_flags(timer) };
+    let (was_pending, expiring) = {
+        // SAFETY: caller guarantees `timer` is a live `KTIMER`.
+        let _lock = unsafe { lock(timer) };
+        // SAFETY: `timer` is live and its own lock is held.
+        let pending = unsafe { withdraw(timer) };
+        let expiring = flags.load(Ordering::Acquire) & (TIMER_EXPIRED | TIMER_IN_FLIGHT_MASK) != 0;
+        (pending, expiring)
+    };
+    if expiring {
+        // Wait outside `lock(timer)` so every in-flight expiry DPC on another CPU
+        // can acquire `lock(timer)`, decrement `TIMER_IN_FLIGHT_MASK`, and finish.
+        while flags.load(Ordering::Acquire) & (TIMER_EXPIRED | TIMER_IN_FLIGHT_MASK) != 0 {
+            core::hint::spin_loop();
+        }
+        // SAFETY: caller guarantees `timer` stays live until `cancel` returns;
+        // acquiring and dropping its lock waits out the finishing critical section.
+        drop(unsafe { lock(timer) });
+    }
+    was_pending
 }
 
 /// [`KeCancelTimer`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kecanceltimer).
@@ -540,32 +675,10 @@ pub(crate) unsafe extern "C" fn KeSetTimer(
 ///
 /// # Safety
 /// `timer` is a live `KTIMER` set up by `KeInitializeTimer`.
+#[deprecated(note = "NT export shim; interior code must call `kcore::timer::cancel`")]
 pub(crate) unsafe extern "C" fn KeCancelTimer(timer: *mut KTIMER) -> u8 {
-    // SAFETY: per the contract. Checking `TIMER_EXPIRED` while holding
-    // `lock(timer)` guarantees we observe any expiry that already cleared
-    // `TIMER_INSERTED` (or re-armed a periodic timer) and has not yet
-    // finished its `lock(timer)` signaling critical section.
-    let (was_pending, expiring) = unsafe {
-        let _lock = lock(timer);
-        let pending = withdraw(timer);
-        let expiring =
-            misc_flags(timer).load(Ordering::Acquire) & (TIMER_EXPIRED | TIMER_IN_FLIGHT_MASK) != 0;
-        (pending, expiring)
-    };
-    if expiring {
-        // SAFETY: per the contract; wait outside `lock(timer)` so every
-        // in-flight expiry DPC on another CPU can acquire `lock(timer)`,
-        // decrement `TIMER_IN_FLIGHT_MASK`, and finish before we acquire/drop it.
-        unsafe {
-            while misc_flags(timer).load(Ordering::Acquire) & (TIMER_EXPIRED | TIMER_IN_FLIGHT_MASK)
-                != 0
-            {
-                core::hint::spin_loop();
-            }
-            drop(lock(timer));
-        }
-    }
-    u8::from(was_pending)
+    // SAFETY: per the contract.
+    u8::from(unsafe { cancel(timer) })
 }
 
 /// [`KeReadStateTimer`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kereadstatetimer).
@@ -573,13 +686,17 @@ pub(crate) unsafe extern "C" fn KeCancelTimer(timer: *mut KTIMER) -> u8 {
 /// # Safety
 /// `timer` is a live `KTIMER`.
 pub(crate) unsafe extern "C" fn KeReadStateTimer(timer: *mut KTIMER) -> u8 {
-    // SAFETY: per the contract.
-    u8::from(unsafe { object::read_signal(&raw const (*timer).Header) } != 0)
+    let header = timer
+        .wrapping_byte_add(offset_of!(KTIMER, Header))
+        .cast::<DISPATCHER_HEADER>();
+    // SAFETY: caller guarantees `timer` is a live `KTIMER`.
+    u8::from(unsafe { object::read_signal(header) } != 0)
 }
 
 // ---- tests --------------------------------------------------------------
 
 #[cfg(feature = "selftest")]
+#[allow(deprecated)]
 mod embedded_tests {
     use super::*;
 
@@ -633,10 +750,9 @@ mod embedded_tests {
     fn prepare() {
         // SAFETY: static storage; the timer is pending in no table (every
         // test cancels before it returns).
-        unsafe {
-            KeInitializeTimer(test_timer());
-            dpc::KeInitializeDpc(test_dpc(), Some(fired), core::ptr::null_mut());
-        }
+        unsafe { KeInitializeTimer(test_timer()) };
+        // SAFETY: static storage; the test DPC is not queued.
+        unsafe { dpc::KeInitializeDpc(test_dpc(), Some(fired), core::ptr::null_mut()) };
         FIRED.store(0, Ordering::Relaxed);
         CHAIN.store(0, Ordering::Relaxed);
     }
@@ -675,16 +791,17 @@ mod embedded_tests {
             if set(in_ms(ms), 0) {
                 return Err("an idle timer was reported pending");
             }
-            if await_fired(1, ms as u64 + 500) != 1 {
+            let ms_u64 = ms.cast_unsigned();
+            if await_fired(1, ms_u64 + 500) != 1 {
                 return Err("a timer did not fire");
             }
             let waited = FIRED_AT.load(Ordering::Relaxed) - asked;
-            if waited < ms as u64 * 10_000 {
+            if waited < ms_u64 * 10_000 {
                 return Err("a timer fired before its time");
             }
             // Due, the next tick, its DPC: two ticks is already generous on
             // real hardware; an emulated machine gets more.
-            if waited > ms as u64 * 10_000 + 20 * TIME_INCREMENT {
+            if waited > ms_u64 * 10_000 + 20 * TIME_INCREMENT {
                 return Err("a timer fired more than twenty ticks late");
             }
             if !signalled() {
@@ -695,7 +812,7 @@ mod embedded_tests {
                 return Err("a one-shot timer fired twice");
             }
         }
-        Ok(delays.len() as u32)
+        Ok(u32::try_from(delays.len()).unwrap_or(u32::MAX))
     }
 
     /// A second timer and DPC, for the test that needs two.
@@ -726,12 +843,12 @@ mod embedded_tests {
         // Raised, so that both are set at the same instant and land in the
         // same bucket.
         let old = irql::raise(irql::DISPATCH_LEVEL);
-        // SAFETY: static storage; neither is pending.
-        unsafe {
-            KeInitializeTimer(second);
-            dpc::KeInitializeDpc(second_dpc, Some(second_fired), core::ptr::null_mut());
-            KeSetTimer(second, in_ms(20) - turn, second_dpc);
-        }
+        // SAFETY: static storage; `second` is not pending.
+        unsafe { KeInitializeTimer(second) };
+        // SAFETY: static storage; `second_dpc` is not queued.
+        unsafe { dpc::KeInitializeDpc(second_dpc, Some(second_fired), core::ptr::null_mut()) };
+        // SAFETY: `second` and `second_dpc` were just initialized above.
+        unsafe { KeSetTimer(second, in_ms(20) - turn, second_dpc) };
         set(in_ms(20), 0);
         irql::lower(old);
         let first_fired = await_fired(1, 500);
@@ -881,7 +998,7 @@ mod embedded_tests {
     /// A timer set on another processor fires there, and can be cancelled
     /// from here. Returns the processor used.
     pub(crate) fn other_cpu_test() -> Result<u32, &'static str> {
-        let target = super::super::smp::online_count() as u32 - 1;
+        let target = super::super::smp::online_count_u32() - 1;
         prepare();
         if !set_on(target as usize, 20) {
             return Err("the DPC that sets the timer did not run");
@@ -924,12 +1041,11 @@ mod embedded_tests {
         }
 
         fn queue_on_target(ptr: usize) {
+            let dpc_ptr = RACE_DPC.0.get().cast::<KDPC>();
             // SAFETY: `RACE_DPC` is static storage for a `KDPC`, not currently queued.
-            unsafe {
-                let dpc_ptr = RACE_DPC.0.get().cast::<KDPC>();
-                dpc::KeInitializeDpc(dpc_ptr, Some(arm_dpc), ptr as *mut c_void);
-                dpc::KeInsertQueueDpc(dpc_ptr, core::ptr::null_mut(), core::ptr::null_mut());
-            }
+            unsafe { dpc::KeInitializeDpc(dpc_ptr, Some(arm_dpc), ptr as *mut c_void) };
+            // SAFETY: `dpc_ptr` was just initialized above.
+            unsafe { dpc::KeInsertQueueDpc(dpc_ptr, core::ptr::null_mut(), core::ptr::null_mut()) };
         }
 
         for round in 0..ROUNDS {
@@ -950,15 +1066,16 @@ mod embedded_tests {
             let _ = unsafe { KeCancelTimer(kt_ptr) };
             // Immediately poison the entire `KTIMER` struct as a driver freeing
             // pool/stack memory would, then stall and verify zero late writes.
-            // SAFETY: `KeCancelTimer` must have waited out any in-flight expiry.
-            unsafe {
-                let bytes = kt_ptr.cast::<u8>();
-                bytes.write_bytes(0xA5, size_of::<KTIMER>());
-                time::stall(2_000);
-                for i in 0..size_of::<KTIMER>() {
-                    if bytes.add(i).read_volatile() != 0xA5 {
-                        return Err("expiry wrote into KTIMER after KeCancelTimer returned");
-                    }
+            let bytes = kt_ptr.cast::<u8>();
+            // SAFETY: `KeCancelTimer` must have waited out any in-flight expiry on `kt_ptr`.
+            unsafe { bytes.write_bytes(0xA5, size_of::<KTIMER>()) };
+            time::stall(2_000);
+            for i in 0..size_of::<KTIMER>() {
+                let byte_ptr = bytes.wrapping_add(i);
+                // SAFETY: `i < size_of::<KTIMER>()` within this frame's `kt` storage.
+                let val = unsafe { byte_ptr.read_volatile() };
+                if val != 0xA5 {
+                    return Err("expiry wrote into KTIMER after KeCancelTimer returned");
                 }
             }
         }

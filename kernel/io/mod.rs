@@ -48,7 +48,7 @@ pub(crate) const TAG_IO_BUFFER: u32 = u32::from_le_bytes(*b"IoSB");
 /// `FILE_TYPE`, `IO_COMPLETION_TYPE`) with the object manager.
 pub(crate) fn register_object_types() {
     use crate::object::object::{self, TypeProcedures};
-    // SAFETY: called once during single-threaded early boot before concurrent I/O object creation.
+    // SAFETY: called once during single-threaded early boot before concurrent device creation.
     unsafe {
         object::DEVICE_TYPE.register_procedures(TypeProcedures {
             delete: Some(device::deleted),
@@ -57,11 +57,17 @@ pub(crate) fn register_object_types() {
             delete_at_dispatch: true,
             ..Default::default()
         });
+    }
+    // SAFETY: called once during single-threaded early boot before concurrent driver creation.
+    unsafe {
         object::DRIVER_TYPE.register_procedures(TypeProcedures {
             delete: Some(driver::deleted),
             own_front: driver::DRIVER_EXT_FRONT,
             ..Default::default()
         });
+    }
+    // SAFETY: called once during single-threaded early boot before concurrent file creation.
+    unsafe {
         object::FILE_TYPE.register_procedures(TypeProcedures {
             close: Some(file::handle_closed),
             delete: Some(file::deleted),
@@ -69,7 +75,11 @@ pub(crate) fn register_object_types() {
             own_front: file::FILE_EXT_FRONT,
             ..Default::default()
         });
-        object::Kind::<completion::IoCompletion>::new().register(TypeProcedures {
+    }
+    let completion_kind = object::Kind::<completion::IoCompletion>::new();
+    // SAFETY: called once during single-threaded early boot before concurrent completion creation.
+    unsafe {
+        completion_kind.register(TypeProcedures {
             delete: Some(completion::deleted),
             delete_at_dispatch: true,
             ..Default::default()

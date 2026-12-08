@@ -60,15 +60,25 @@ unsafe fn is_rundown(queue: *const KQUEUE) -> bool {
 /// Caller holds the owning queue's `ObjectLock`.
 #[inline]
 unsafe fn unlink_if_linked(entry: *mut LIST_ENTRY) {
-    // SAFETY: per caller contract.
-    unsafe {
-        let flink = (*entry).Flink;
-        let blink = (*entry).Blink;
-        if !flink.is_null() && !blink.is_null() {
-            (*blink).Flink = flink;
-            (*flink).Blink = blink;
-            (*entry).Flink = core::ptr::null_mut();
-            (*entry).Blink = core::ptr::null_mut();
+    // SAFETY: caller holds the owning queue's `ObjectLock`; `entry` is a valid `LIST_ENTRY`.
+    let LIST_ENTRY { Flink, Blink } = unsafe { entry.read() };
+    if !Flink.is_null() && !Blink.is_null() {
+        let blink_flink = Blink
+            .wrapping_byte_add(core::mem::offset_of!(LIST_ENTRY, Flink))
+            .cast::<*mut LIST_ENTRY>();
+        let flink_blink = Flink
+            .wrapping_byte_add(core::mem::offset_of!(LIST_ENTRY, Blink))
+            .cast::<*mut LIST_ENTRY>();
+        // SAFETY: caller holds `ObjectLock`; `Blink` is a live neighbor in the circular list.
+        unsafe { blink_flink.write(Flink) };
+        // SAFETY: caller holds `ObjectLock`; `Flink` is a live neighbor in the circular list.
+        unsafe { flink_blink.write(Blink) };
+        // SAFETY: caller holds `ObjectLock`; clearing unlinked node's pointers.
+        unsafe {
+            entry.write(LIST_ENTRY {
+                Flink: core::ptr::null_mut(),
+                Blink: core::ptr::null_mut(),
+            });
         }
     }
 }
@@ -81,20 +91,36 @@ unsafe fn unlink_if_linked(entry: *mut LIST_ENTRY) {
 /// Caller holds [`QUEUE_ATTACH_LOCK`]; `queue` was read from `thread::active_queue()`
 /// under that lock and is therefore guaranteed live.
 unsafe fn release_active_slot_locked(queue: *mut KQUEUE) -> object::Woken {
-    // SAFETY: per caller contract.
-    unsafe {
-        let header = &raw mut (*queue).Header;
-        let lock = ObjectLock::take(header);
-        unlink_if_linked(thread::queue_link_ptr());
-        (*queue).CurrentCount = (*queue).CurrentCount.saturating_sub(1);
-        if !is_rundown(queue)
-            && (*queue).CurrentCount < (*queue).MaximumCount
-            && !is_empty(&raw mut (*queue).EntryListHead)
-        {
-            lock.satisfy_one()
-        } else {
-            object::Woken::none()
-        }
+    let header = queue
+        .wrapping_byte_add(core::mem::offset_of!(KQUEUE, Header))
+        .cast::<nk_ntabi::ke::DISPATCHER_HEADER>();
+    // SAFETY: `QUEUE_ATTACH_LOCK` keeps `queue` live while we hold its `ObjectLock`.
+    let lock = unsafe { ObjectLock::take(header) };
+    // SAFETY: `lock` holds the queue's `ObjectLock` and `queue_link_ptr()` is the current thread's node.
+    unsafe { unlink_if_linked(thread::queue_link_ptr()) };
+    let cur_slot = queue
+        .wrapping_byte_add(core::mem::offset_of!(KQUEUE, CurrentCount))
+        .cast::<u32>();
+    let max_slot = queue
+        .wrapping_byte_add(core::mem::offset_of!(KQUEUE, MaximumCount))
+        .cast::<u32>();
+    // SAFETY: `lock` holds `ObjectLock` on live `queue`.
+    let current = unsafe { cur_slot.read() }.saturating_sub(1);
+    // SAFETY: `lock` holds `ObjectLock` on live `queue`.
+    unsafe { cur_slot.write(current) };
+    // SAFETY: `lock` holds `ObjectLock` on live `queue`.
+    let rundown = unsafe { is_rundown(queue) };
+    // SAFETY: `lock` holds `ObjectLock` on live `queue`.
+    let maximum = unsafe { max_slot.read() };
+    let entries = queue
+        .wrapping_byte_add(core::mem::offset_of!(KQUEUE, EntryListHead))
+        .cast::<LIST_ENTRY>();
+    // SAFETY: `lock` holds `ObjectLock` on live `queue`.
+    let entries_empty = unsafe { is_empty(entries) };
+    if !rundown && current < maximum && !entries_empty {
+        lock.satisfy_one()
+    } else {
+        object::Woken::none()
     }
 }
 
@@ -124,10 +150,12 @@ pub(super) fn thread_exit() {
 /// `head` points to a writable `LIST_ENTRY`.
 #[inline]
 unsafe fn init_list(head: *mut LIST_ENTRY) {
-    // SAFETY: per caller contract.
+    // SAFETY: caller guarantees `head` points to a writable `LIST_ENTRY`.
     unsafe {
-        (*head).Flink = head;
-        (*head).Blink = head;
+        head.write(LIST_ENTRY {
+            Flink: head,
+            Blink: head,
+        });
     }
 }
 
@@ -135,52 +163,92 @@ unsafe fn init_list(head: *mut LIST_ENTRY) {
 /// `head` is a valid circular doubly-linked list head.
 #[inline]
 unsafe fn is_empty(head: *mut LIST_ENTRY) -> bool {
-    // SAFETY: per caller contract.
-    unsafe { (*head).Flink == head }
+    let flink_slot = head
+        .wrapping_byte_add(core::mem::offset_of!(LIST_ENTRY, Flink))
+        .cast::<*mut LIST_ENTRY>();
+    // SAFETY: caller guarantees `head` is a valid circular doubly-linked list head.
+    unsafe { flink_slot.read() == head }
 }
 
 /// # Safety
 /// `head` and `entry` are valid `LIST_ENTRY` pointers; `entry` is unlinked.
 #[inline]
 unsafe fn push_tail(head: *mut LIST_ENTRY, entry: *mut LIST_ENTRY) {
-    // SAFETY: per caller contract.
+    let head_blink = head
+        .wrapping_byte_add(core::mem::offset_of!(LIST_ENTRY, Blink))
+        .cast::<*mut LIST_ENTRY>();
+    // SAFETY: caller guarantees `head` is a valid circular list head.
+    let blink = unsafe { head_blink.read() };
+    // SAFETY: caller guarantees `entry` is a writable unlinked `LIST_ENTRY`.
     unsafe {
-        let blink = (*head).Blink;
-        (*entry).Flink = head;
-        (*entry).Blink = blink;
-        (*blink).Flink = entry;
-        (*head).Blink = entry;
+        entry.write(LIST_ENTRY {
+            Flink: head,
+            Blink: blink,
+        });
     }
+    let blink_flink = blink
+        .wrapping_byte_add(core::mem::offset_of!(LIST_ENTRY, Flink))
+        .cast::<*mut LIST_ENTRY>();
+    // SAFETY: `blink` is a live tail node in the circular list.
+    unsafe { blink_flink.write(entry) };
+    // SAFETY: updating `head.Blink` to the newly appended node.
+    unsafe { head_blink.write(entry) };
 }
 
 /// # Safety
 /// `head` and `entry` are valid `LIST_ENTRY` pointers; `entry` is unlinked.
 #[inline]
 unsafe fn push_head(head: *mut LIST_ENTRY, entry: *mut LIST_ENTRY) {
-    // SAFETY: per caller contract.
+    let head_flink = head
+        .wrapping_byte_add(core::mem::offset_of!(LIST_ENTRY, Flink))
+        .cast::<*mut LIST_ENTRY>();
+    // SAFETY: caller guarantees `head` is a valid circular list head.
+    let flink = unsafe { head_flink.read() };
+    // SAFETY: caller guarantees `entry` is a writable unlinked `LIST_ENTRY`.
     unsafe {
-        let flink = (*head).Flink;
-        (*entry).Flink = flink;
-        (*entry).Blink = head;
-        (*flink).Blink = entry;
-        (*head).Flink = entry;
+        entry.write(LIST_ENTRY {
+            Flink: flink,
+            Blink: head,
+        });
     }
+    let flink_blink = flink
+        .wrapping_byte_add(core::mem::offset_of!(LIST_ENTRY, Blink))
+        .cast::<*mut LIST_ENTRY>();
+    // SAFETY: `flink` is a live head node in the circular list.
+    unsafe { flink_blink.write(entry) };
+    // SAFETY: updating `head.Flink` to the newly prepended node.
+    unsafe { head_flink.write(entry) };
 }
 
 /// # Safety
 /// `head` is non-empty.
 #[inline]
 unsafe fn pop_head(head: *mut LIST_ENTRY) -> *mut LIST_ENTRY {
-    // SAFETY: per caller contract.
+    let head_flink = head
+        .wrapping_byte_add(core::mem::offset_of!(LIST_ENTRY, Flink))
+        .cast::<*mut LIST_ENTRY>();
+    // SAFETY: caller guarantees `head` is a valid non-empty circular list head.
+    let entry = unsafe { head_flink.read() };
+    let entry_flink = entry
+        .wrapping_byte_add(core::mem::offset_of!(LIST_ENTRY, Flink))
+        .cast::<*mut LIST_ENTRY>();
+    // SAFETY: `entry` is the live first node of the non-empty list.
+    let next = unsafe { entry_flink.read() };
+    // SAFETY: updating `head.Flink` to bypass `entry`.
+    unsafe { head_flink.write(next) };
+    let next_blink = next
+        .wrapping_byte_add(core::mem::offset_of!(LIST_ENTRY, Blink))
+        .cast::<*mut LIST_ENTRY>();
+    // SAFETY: `next` is a live node (or `head`) in the circular list.
+    unsafe { next_blink.write(head) };
+    // SAFETY: clearing links of the detached node `entry`.
     unsafe {
-        let entry = (*head).Flink;
-        let next = (*entry).Flink;
-        (*head).Flink = next;
-        (*next).Blink = head;
-        (*entry).Flink = core::ptr::null_mut();
-        (*entry).Blink = core::ptr::null_mut();
-        entry
+        entry.write(LIST_ENTRY {
+            Flink: core::ptr::null_mut(),
+            Blink: core::ptr::null_mut(),
+        });
     }
+    entry
 }
 
 /// [`KeInitializeQueue`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-keinitializequeue):
@@ -190,23 +258,63 @@ unsafe fn pop_head(head: *mut LIST_ENTRY) -> *mut LIST_ENTRY {
 /// # Safety
 /// `queue` points to writable `KQUEUE` storage.
 pub(crate) unsafe extern "C" fn KeInitializeQueue(queue: *mut KQUEUE, count: u32) {
-    // SAFETY: per caller contract.
-    unsafe {
-        (*queue).Header.Type.store(QUEUE_OBJECT, Ordering::Relaxed);
-        (*queue).Header.TimerControlFlags = 0;
-        (*queue).Header.Hand = (size_of::<KQUEUE>() / 4) as u8;
-        (*queue).Header.TimerMiscFlags.store(0, Ordering::Relaxed);
-        (*queue).Header.SignalState.store(0, Ordering::Relaxed);
-        init_list(&raw mut (*queue).Header.WaitListHead);
-        init_list(&raw mut (*queue).EntryListHead);
-        init_list(&raw mut (*queue).ThreadListHead);
-        (*queue).CurrentCount = 0;
-        (*queue).MaximumCount = if count == 0 {
-            super::smp::online_count().max(1) as u32
-        } else {
-            count
-        };
-    }
+    let hdr_off = core::mem::offset_of!(KQUEUE, Header);
+    let ctrl_slot = queue
+        .wrapping_byte_add(
+            hdr_off + core::mem::offset_of!(nk_ntabi::ke::DISPATCHER_HEADER, TimerControlFlags),
+        )
+        .cast::<u8>();
+    let hand_slot = queue
+        .wrapping_byte_add(hdr_off + core::mem::offset_of!(nk_ntabi::ke::DISPATCHER_HEADER, Hand))
+        .cast::<u8>();
+    let wait_head = queue
+        .wrapping_byte_add(
+            hdr_off + core::mem::offset_of!(nk_ntabi::ke::DISPATCHER_HEADER, WaitListHead),
+        )
+        .cast::<LIST_ENTRY>();
+    let entry_head = queue
+        .wrapping_byte_add(core::mem::offset_of!(KQUEUE, EntryListHead))
+        .cast::<LIST_ENTRY>();
+    let thread_head = queue
+        .wrapping_byte_add(core::mem::offset_of!(KQUEUE, ThreadListHead))
+        .cast::<LIST_ENTRY>();
+    let cur_slot = queue
+        .wrapping_byte_add(core::mem::offset_of!(KQUEUE, CurrentCount))
+        .cast::<u32>();
+    let max_slot = queue
+        .wrapping_byte_add(core::mem::offset_of!(KQUEUE, MaximumCount))
+        .cast::<u32>();
+    let max_count = if count == 0 {
+        u32::try_from(super::smp::online_count().max(1)).unwrap_or(u32::MAX)
+    } else {
+        count
+    };
+    // SAFETY: caller guarantees `queue` points to writable `KQUEUE` storage.
+    unsafe { (*queue).Header.Type.store(QUEUE_OBJECT, Ordering::Relaxed) };
+    // SAFETY: caller guarantees `queue` points to writable `KQUEUE` storage.
+    unsafe { ctrl_slot.write(0) };
+    const { assert!(size_of::<KQUEUE>() / 4 <= u8::MAX as usize) };
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "KQUEUE dword size asserted <= u8::MAX"
+    )]
+    let hand_size = (size_of::<KQUEUE>() / 4) as u8;
+    // SAFETY: caller guarantees `queue` points to writable `KQUEUE` storage.
+    unsafe { hand_slot.write(hand_size) };
+    // SAFETY: caller guarantees `queue` points to writable `KQUEUE` storage.
+    unsafe { (*queue).Header.TimerMiscFlags.store(0, Ordering::Relaxed) };
+    // SAFETY: caller guarantees `queue` points to writable `KQUEUE` storage.
+    unsafe { (*queue).Header.SignalState.store(0, Ordering::Relaxed) };
+    // SAFETY: `wait_head` lies within the caller's writable `KQUEUE`.
+    unsafe { init_list(wait_head) };
+    // SAFETY: `entry_head` lies within the caller's writable `KQUEUE`.
+    unsafe { init_list(entry_head) };
+    // SAFETY: `thread_head` lies within the caller's writable `KQUEUE`.
+    unsafe { init_list(thread_head) };
+    // SAFETY: `cur_slot` lies within the caller's writable `KQUEUE`.
+    unsafe { cur_slot.write(0) };
+    // SAFETY: `max_slot` lies within the caller's writable `KQUEUE`.
+    unsafe { max_slot.write(max_count) };
 }
 
 /// Common insertion helper for `KeInsertQueue` (tail) and `KeInsertHeadQueue` (head).
@@ -214,17 +322,36 @@ pub(crate) unsafe extern "C" fn KeInitializeQueue(queue: *mut KQUEUE, count: u32
 /// # Safety
 /// `queue` is an initialized `KQUEUE`; `entry` is an unlinked `LIST_ENTRY`.
 unsafe fn insert(queue: *mut KQUEUE, entry: *mut LIST_ENTRY, at_head: bool) -> i32 {
-    // SAFETY: per caller contract.
-    let (prev, woken) = unsafe {
-        let header = &raw mut (*queue).Header;
-        let lock = ObjectLock::take(header);
+    let header = queue
+        .wrapping_byte_add(core::mem::offset_of!(KQUEUE, Header))
+        .cast::<nk_ntabi::ke::DISPATCHER_HEADER>();
+    let entries = queue
+        .wrapping_byte_add(core::mem::offset_of!(KQUEUE, EntryListHead))
+        .cast::<LIST_ENTRY>();
+    let cur_slot = queue
+        .wrapping_byte_add(core::mem::offset_of!(KQUEUE, CurrentCount))
+        .cast::<u32>();
+    let max_slot = queue
+        .wrapping_byte_add(core::mem::offset_of!(KQUEUE, MaximumCount))
+        .cast::<u32>();
+    let (prev, woken) = {
+        // SAFETY: caller guarantees `queue` is an initialized, live `KQUEUE`.
+        let lock = unsafe { ObjectLock::take(header) };
         if at_head {
-            push_head(&raw mut (*queue).EntryListHead, entry);
+            // SAFETY: `lock` holds `ObjectLock` and `entry` is unlinked.
+            unsafe { push_head(entries, entry) };
         } else {
-            push_tail(&raw mut (*queue).EntryListHead, entry);
+            // SAFETY: `lock` holds `ObjectLock` and `entry` is unlinked.
+            unsafe { push_tail(entries, entry) };
         }
         let prev = lock.add_signal_state(1);
-        let woken = if !is_rundown(queue) && (*queue).CurrentCount < (*queue).MaximumCount {
+        // SAFETY: `lock` holds `ObjectLock` on live `queue`.
+        let rundown = unsafe { is_rundown(queue) };
+        // SAFETY: `lock` holds `ObjectLock` on live `queue`.
+        let current = unsafe { cur_slot.read() };
+        // SAFETY: `lock` holds `ObjectLock` on live `queue`.
+        let maximum = unsafe { max_slot.read() };
+        let woken = if !rundown && current < maximum {
             lock.satisfy_one()
         } else {
             object::Woken::none()
@@ -312,29 +439,60 @@ pub(crate) unsafe extern "C" fn KeRemoveQueue(
             Abandoned,
             Wait,
         }
-        // SAFETY: `queue` is live per caller contract.
-        let (step, woken) = unsafe {
+        let header = queue
+            .wrapping_byte_add(core::mem::offset_of!(KQUEUE, Header))
+            .cast::<nk_ntabi::ke::DISPATCHER_HEADER>();
+        let entries = queue
+            .wrapping_byte_add(core::mem::offset_of!(KQUEUE, EntryListHead))
+            .cast::<LIST_ENTRY>();
+        let threads = queue
+            .wrapping_byte_add(core::mem::offset_of!(KQUEUE, ThreadListHead))
+            .cast::<LIST_ENTRY>();
+        let cur_slot = queue
+            .wrapping_byte_add(core::mem::offset_of!(KQUEUE, CurrentCount))
+            .cast::<u32>();
+        let max_slot = queue
+            .wrapping_byte_add(core::mem::offset_of!(KQUEUE, MaximumCount))
+            .cast::<u32>();
+        let (step, woken) = {
             let mut attach = QUEUE_ATTACH_LOCK.lock();
-            let header = &raw mut (*queue).Header;
-            let lock = ObjectLock::take(header);
+            // SAFETY: caller guarantees `queue` is an initialized, live `KQUEUE`.
+            let lock = unsafe { ObjectLock::take(header) };
             if thread::active_queue() == queue {
-                unlink_if_linked(thread::queue_link_ptr());
-                (*queue).CurrentCount = (*queue).CurrentCount.saturating_sub(1);
-                thread::set_active_queue(&mut attach, core::ptr::null_mut());
+                // SAFETY: `lock` holds `ObjectLock` and `queue_link_ptr()` belongs to current thread.
+                unsafe { unlink_if_linked(thread::queue_link_ptr()) };
+                // SAFETY: `lock` holds `ObjectLock` on live `queue`.
+                let current = unsafe { cur_slot.read() }.saturating_sub(1);
+                // SAFETY: `lock` holds `ObjectLock` on live `queue`.
+                unsafe { cur_slot.write(current) };
+                // SAFETY: updating current thread's active queue under `QUEUE_ATTACH_LOCK`.
+                unsafe { thread::set_active_queue(&mut attach, core::ptr::null_mut()) };
             }
-            if is_rundown(queue) {
+            // SAFETY: `lock` holds `ObjectLock` on live `queue`.
+            let rundown = unsafe { is_rundown(queue) };
+            if rundown {
                 (Step::Abandoned, object::Woken::none())
-            } else if !is_empty(&raw mut (*queue).EntryListHead)
-                && (*queue).CurrentCount < (*queue).MaximumCount
-            {
-                let e = pop_head(&raw mut (*queue).EntryListHead);
-                lock.sub_signal_state(1);
-                (*queue).CurrentCount = (*queue).CurrentCount.saturating_add(1);
-                push_tail(&raw mut (*queue).ThreadListHead, thread::queue_link_ptr());
-                thread::set_active_queue(&mut attach, queue);
-                (Step::Entry(e), object::Woken::none())
             } else {
-                (Step::Wait, object::Woken::none())
+                // SAFETY: `lock` holds `ObjectLock` on live `queue`.
+                let entries_empty = unsafe { is_empty(entries) };
+                // SAFETY: `lock` holds `ObjectLock` on live `queue`.
+                let current = unsafe { cur_slot.read() };
+                // SAFETY: `lock` holds `ObjectLock` on live `queue`.
+                let maximum = unsafe { max_slot.read() };
+                if !entries_empty && current < maximum {
+                    // SAFETY: `lock` holds `ObjectLock` and `entries` was just checked non-empty.
+                    let e = unsafe { pop_head(entries) };
+                    lock.sub_signal_state(1);
+                    // SAFETY: `lock` holds `ObjectLock` on live `queue`.
+                    unsafe { cur_slot.write(current.saturating_add(1)) };
+                    // SAFETY: `lock` holds `ObjectLock` and `queue_link_ptr()` is unlinked.
+                    unsafe { push_tail(threads, thread::queue_link_ptr()) };
+                    // SAFETY: updating current thread's active queue under `QUEUE_ATTACH_LOCK`.
+                    unsafe { thread::set_active_queue(&mut attach, queue) };
+                    (Step::Entry(e), object::Woken::none())
+                } else {
+                    (Step::Wait, object::Woken::none())
+                }
             }
         };
         woken.ready();
@@ -358,10 +516,10 @@ pub(crate) unsafe extern "C" fn KeRemoveQueue(
                 Some(-rem)
             }
         };
-        // SAFETY: `queue.Header` is a live dispatcher object.
+        // SAFETY: `header` points to the live `queue.Header` dispatcher object.
         let st = unsafe {
             wait::wait_as(
-                Some(&raw mut (*queue).Header),
+                Some(header),
                 step_timeout,
                 crate::syscall::capture::PreviousMode::from_raw(wait_mode),
                 wait_mode != KERNEL_MODE,
@@ -386,8 +544,11 @@ pub(crate) unsafe extern "C" fn KeRemoveQueue(
 /// # Safety
 /// `queue` is an initialized `KQUEUE`.
 pub(crate) unsafe extern "C" fn KeReadStateQueue(queue: *const KQUEUE) -> i32 {
-    // SAFETY: per caller contract.
-    unsafe { object::read_signal(&raw const (*queue).Header) }
+    let header = queue
+        .wrapping_byte_add(core::mem::offset_of!(KQUEUE, Header))
+        .cast::<nk_ntabi::ke::DISPATCHER_HEADER>();
+    // SAFETY: caller guarantees `queue` is an initialized, live `KQUEUE`.
+    unsafe { object::read_signal(header) }
 }
 
 /// [`KeRundownQueue`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-kerundownqueue):
@@ -398,33 +559,59 @@ pub(crate) unsafe extern "C" fn KeReadStateQueue(queue: *const KQUEUE) -> i32 {
 /// # Safety
 /// `queue` is an initialized `KQUEUE`.
 pub(crate) unsafe extern "C" fn KeRundownQueue(queue: *mut KQUEUE) -> *mut LIST_ENTRY {
-    // SAFETY: per caller contract.
-    let (first, woken) = unsafe {
+    let header = queue
+        .wrapping_byte_add(core::mem::offset_of!(KQUEUE, Header))
+        .cast::<nk_ntabi::ke::DISPATCHER_HEADER>();
+    let threads = queue
+        .wrapping_byte_add(core::mem::offset_of!(KQUEUE, ThreadListHead))
+        .cast::<LIST_ENTRY>();
+    let cur_slot = queue
+        .wrapping_byte_add(core::mem::offset_of!(KQUEUE, CurrentCount))
+        .cast::<u32>();
+    let head = queue
+        .wrapping_byte_add(core::mem::offset_of!(KQUEUE, EntryListHead))
+        .cast::<LIST_ENTRY>();
+    let (first, woken) = {
         let mut attach = QUEUE_ATTACH_LOCK.lock();
-        let header = &raw mut (*queue).Header;
-        let lock = ObjectLock::take(header);
-        (*queue)
-            .Header
-            .TimerMiscFlags
-            .fetch_or(QUEUE_RUNDOWN, Ordering::Relaxed);
+        // SAFETY: caller guarantees `queue` is an initialized, live `KQUEUE`.
+        let lock = unsafe { ObjectLock::take(header) };
+        // SAFETY: `lock` holds `ObjectLock` on live `queue`.
+        unsafe {
+            (*queue)
+                .Header
+                .TimerMiscFlags
+                .fetch_or(QUEUE_RUNDOWN, Ordering::Relaxed);
+        }
         // Disassociate every active thread still linked on `ThreadListHead` so
         // `thread_exit()` never touches `queue` after rundown.
-        let threads = &raw mut (*queue).ThreadListHead;
-        while !is_empty(threads) {
-            let link = pop_head(threads);
-            thread::clear_queue_from_link(&mut attach, link);
+        // SAFETY: `lock` holds `ObjectLock` on live `queue`.
+        while !unsafe { is_empty(threads) } {
+            // SAFETY: `threads` is non-empty under `ObjectLock`.
+            let link = unsafe { pop_head(threads) };
+            // SAFETY: `link` was on `queue.ThreadListHead` and `QUEUE_ATTACH_LOCK` is held.
+            unsafe { thread::clear_queue_from_link(&mut attach, link) };
         }
-        (*queue).CurrentCount = 0;
+        // SAFETY: `lock` holds `ObjectLock` on live `queue`.
+        unsafe { cur_slot.write(0) };
         let woken = lock.abandon_all(STATUS_ABANDONED_WAIT_0 as u32);
-        let head = &raw mut (*queue).EntryListHead;
-        let first = if is_empty(head) {
+        // SAFETY: `lock` holds `ObjectLock` on live `queue`.
+        let first = if unsafe { is_empty(head) } {
             core::ptr::null_mut()
         } else {
-            let f = (*head).Flink;
-            let l = (*head).Blink;
-            (*f).Blink = l;
-            (*l).Flink = f;
-            init_list(head);
+            // SAFETY: `head` is non-empty under `ObjectLock`.
+            let LIST_ENTRY { Flink: f, Blink: l } = unsafe { head.read() };
+            let f_blink = f
+                .wrapping_byte_add(core::mem::offset_of!(LIST_ENTRY, Blink))
+                .cast::<*mut LIST_ENTRY>();
+            let l_flink = l
+                .wrapping_byte_add(core::mem::offset_of!(LIST_ENTRY, Flink))
+                .cast::<*mut LIST_ENTRY>();
+            // SAFETY: `f` is the first live entry of `head`.
+            unsafe { f_blink.write(l) };
+            // SAFETY: `l` is the last live entry of `head`.
+            unsafe { l_flink.write(f) };
+            // SAFETY: reinitializing `head` to an empty circular list under `ObjectLock`.
+            unsafe { init_list(head) };
             f
         };
         lock.set_signal_state(0);

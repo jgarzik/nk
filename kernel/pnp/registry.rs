@@ -363,7 +363,7 @@ pub(crate) fn service_stopped_serving(service: &str, instance: &str) {
     for n in 0..count {
         registry::delete_value(&key, &format!("{n}"));
     }
-    let now = (kept.len() as u32).to_le_bytes();
+    let now = u32::try_from(kept.len()).unwrap_or(u32::MAX).to_le_bytes();
     registry::write_path(
         &key,
         &[

@@ -26,17 +26,18 @@ pub(crate) unsafe extern "C" fn FsRtlIsNameInExpression(
     ignore_case: u8,
     upcase_table: *const u16,
 ) -> u8 {
-    // SAFETY: per the contract.
-    let (expression, name) = unsafe { (Wide::of(expression), Wide::of(name)) };
+    // SAFETY: caller guarantees `expression` points to a valid `UNICODE_STRING`.
+    let expression = unsafe { Wide::of(expression) };
+    // SAFETY: caller guarantees `name` points to a valid `UNICODE_STRING`.
+    let name = unsafe { Wide::of(name) };
     let fold = |c: u16| {
         if ignore_case == 0 {
             c
         } else if upcase_table.is_null() {
             nk_rtl::upcase_char(c)
         } else {
-            // SAFETY: per the contract: the table has a unit for every
-            // value of `c`.
-            unsafe { upcase_table.add(usize::from(c)).read_unaligned() }
+            // SAFETY: caller guarantees `upcase_table` has a `u16` entry for every `c`.
+            unsafe { upcase_table.wrapping_add(usize::from(c)).read_unaligned() }
         }
     };
     // A counted string is never longer than the longest expression.

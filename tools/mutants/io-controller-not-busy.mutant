@@ -2,5 +2,5 @@
 scenario: x86_64-ps2-kbd
 fails: ps2.kbd
 file: kernel/io/controller.rs
-replace:             busy.write(1);
-with:             busy.write(0);
+replace:             unsafe { busy.write(1) };
+with:             unsafe { busy.write(0) };

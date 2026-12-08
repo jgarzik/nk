@@ -1,10 +1,10 @@
-# System Calls (`svc`)
+# System Calls (`syscall`)
 
 Part of NK's design ([DESIGN.md](../DESIGN.md)): the principles there apply.
 
 ## Purpose & Boundary
 
-`svc` bridges Ring 3 `SYSCALL` instructions and Ring 0 `Zw*` kernel calls into one unified `Nt*` implementation layer with strict `PreviousMode` validation, compile-time-verified service tables, and dynamic Win32k shadow SSDT dispatch.
+`syscall` bridges Ring 3 `SYSCALL` instructions and Ring 0 `Zw*` kernel calls into one unified `Nt*` implementation layer with strict `PreviousMode` validation, compile-time-verified service tables, and dynamic Win32k shadow SSDT dispatch.
 
 - **Pure logic (`lib/memory/probe.rs`):** user-pointer range and alignment rules.
 - **Generated & kernel glue (`kernel/syscall/`, `kernel/arch/x86_64/user.rs`):** `services.tsv`, `w32_services.tsv`, `mod.rs`, `shadow.rs`, `capture.rs`.

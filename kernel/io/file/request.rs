@@ -141,14 +141,13 @@ unsafe fn start_with_iosb(
 ) -> Result<Pending, IoError> {
     let view = irp.as_view();
     // SAFETY: `file` is a live `FILE_OBJECT` kept alive until `Pending::wait`.
-    let device_object = unsafe {
-        view.set_original_file_object(file);
-        let next = view
-            .next_location()
-            .expect("sync request IRP has a next stack location");
-        next.set_file_raw(file);
-        next.device_object()
-    };
+    unsafe { view.set_original_file_object(file) };
+    let next = view
+        .next_location()
+        .expect("sync request IRP has a next stack location");
+    // SAFETY: `file` is a live `FILE_OBJECT` kept alive until `Pending::wait`.
+    unsafe { next.set_file_raw(file) };
+    let device_object = next.device_object();
     // SAFETY: `device_object` is the top device recorded by `request` for `file`.
     let target = unsafe { super::super::device::DevPtr::from_raw(device_object) };
     // Windows calls the driver for a synchronous request with kernel APCs off,
@@ -190,8 +189,10 @@ pub(super) unsafe fn request(
     major: u8,
     parameters: [u64; 4],
 ) -> Result<irp::FreshIrp, IoError> {
-    // SAFETY: per the contract.
-    let top = unsafe { super::super::device::DevPtr::from_raw(related_device(file)) };
+    // SAFETY: caller guarantees `file` is a live `FILE_OBJECT`.
+    let raw_top = unsafe { related_device(file) };
+    // SAFETY: `raw_top` is the live top device returned by `related_device(file)`.
+    let top = unsafe { super::super::device::DevPtr::from_raw(raw_top) };
     let Some(irp) = irp::FreshIrp::try_new(top.stack_size()) else {
         return Err(IoError::NoMemory);
     };
@@ -309,7 +310,7 @@ unsafe fn send_async_referenced_ex(
     build: impl FnOnce(*mut FILE_OBJECT, &irp::FreshIrp, u32) -> Result<(), IoError>,
 ) -> NtResult {
     let mode = rq.mode();
-    let event_raw = async_comp.event_handle.unwrap_or(0) as usize;
+    let event_raw = crate::rt::usize_from_u64(async_comp.event_handle.unwrap_or(0));
     let event_ref = match async_comp.event_handle {
         Some(eh) => {
             // Strip bit 0 when referencing the event handle (Windows allows low
@@ -343,38 +344,52 @@ unsafe fn send_async_referenced_ex(
     let irp = fresh_irp.into_raw();
     let iosb_raw = async_comp.iosb.raw_abi_ptr();
     let deferred_iosb = async_comp.iosb.into_user();
-    // SAFETY: `file` and optional `event_ref` ownership transfers to `irp`'s
+    // `file` and optional `event_ref` ownership transfers to `irp`'s
     // `IopCompleteRequest` APC, which signals and dereferences them on completion.
-    unsafe {
-        let view = irp::DrvIrp::from_driver(irp);
-        let held_event = match event_ref {
-            Some(ev) => {
-                let ptr = ev.into_raw();
-                kcore::wait::reset_event_raw(ptr.cast());
-                view.set_user_event(ptr.cast());
-                if sync_wait {
-                    object::reference(ptr);
-                }
-                ptr
+    // SAFETY: `irp` was freshly built above.
+    let view = unsafe { irp::DrvIrp::from_driver(irp) };
+    let held_event = match event_ref {
+        Some(ev) => {
+            let ptr = ev.into_raw();
+            // SAFETY: `ptr` is a live `KEVENT` owned by `ev` above.
+            unsafe { kcore::wait::reset_event_raw(ptr.cast()) };
+            // SAFETY: `ptr` stays alive until `IopCompleteRequest` signals and dereferences it.
+            unsafe { view.set_user_event(ptr.cast()) };
+            if sync_wait {
+                // SAFETY: take an extra reference so `ptr` stays alive for `sync_wait` below.
+                unsafe { object::reference(ptr) };
             }
-            None => {
-                kcore::wait::reset_event_raw(&raw mut (*file).Event);
-                view.set_user_event(&raw mut (*file).Event);
-                core::ptr::null_mut()
-            }
-        };
-        if sync_wait && held_event.is_null() {
-            object::reference(file.cast());
+            ptr
         }
-        view.set_user_iosb(iosb_raw);
-        view.set_requestor_mode(mode);
-        let cur_thread = kcore::pcr::current_thread();
-        view.bind_current_thread();
-        view.set_original_file_object(file);
-        let next = view
-            .next_location()
-            .expect("async request IRP has a next stack location");
-        next.set_file_raw(file);
+        None => {
+            let file_ev = file
+                .wrapping_byte_add(core::mem::offset_of!(FILE_OBJECT, Event))
+                .cast();
+            // SAFETY: `file_ev` points to `file.Event` inside the live `FILE_OBJECT`.
+            unsafe { kcore::wait::reset_event_raw(file_ev) };
+            // SAFETY: `file_ev` stays live while `file` is held by async completion.
+            unsafe { view.set_user_event(file_ev) };
+            core::ptr::null_mut()
+        }
+    };
+    if sync_wait && held_event.is_null() {
+        // SAFETY: take an extra reference so `file` stays alive for `sync_wait` below.
+        unsafe { object::reference(file.cast()) };
+    }
+    // SAFETY: caller guarantees `iosb_raw` stays valid until completion (fault-protected if user).
+    unsafe { view.set_user_iosb(iosb_raw) };
+    view.set_requestor_mode(mode);
+    let cur_thread = kcore::pcr::current_thread();
+    view.bind_current_thread();
+    // SAFETY: `file` stays alive until `IopCompleteRequest` finishes.
+    unsafe { view.set_original_file_object(file) };
+    let next = view
+        .next_location()
+        .expect("async request IRP has a next stack location");
+    // SAFETY: `file` stays alive until `IopCompleteRequest` finishes.
+    unsafe { next.set_file_raw(file) };
+    // SAFETY: transfers ownership of `file` and optional `held_event` into `irp`'s async completion state.
+    unsafe {
         irp::set_async_completion(
             irp,
             file,
@@ -386,41 +401,45 @@ unsafe fn send_async_referenced_ex(
             async_comp.apc_context,
             event_raw,
         );
-        let device_object = next.device_object();
-        let status = kcore::seh::drop_on_unwind(kcore::mutex::CriticalRegionGuard::enter(), |_| {
-            irp::call_driver(device_object, irp, &Guard::Nothing)
-        });
-        if sync_wait {
-            if status == STATUS_PENDING {
-                let ev_ptr = if !held_event.is_null() {
-                    held_event.cast()
-                } else {
-                    (&raw mut (*file).Event).cast()
-                };
-                if kcore::wait::wait_as(Some(ev_ptr), None, mode, false) != 0 {
-                    let _ = irp::cancel_async_irps(
-                        file,
-                        Some(cur_thread.addr()),
-                        Some(iosb_raw.addr()),
-                    );
-                    kcore::wait::wait(Some(ev_ptr), None);
-                }
-            }
-            object::dereference(if !held_event.is_null() {
-                held_event
+    }
+    let device_object = next.device_object();
+    let status = kcore::seh::drop_on_unwind(kcore::mutex::CriticalRegionGuard::enter(), |_| {
+        // SAFETY: `device_object` and `irp` are live and fully initialized for async dispatch.
+        unsafe { irp::call_driver(device_object, irp, &Guard::Nothing) }
+    });
+    if sync_wait {
+        if status == STATUS_PENDING {
+            let ev_ptr = if !held_event.is_null() {
+                held_event.cast()
             } else {
-                file.cast()
-            });
-            if status == STATUS_PENDING {
-                return NtSuccess::from_status(
-                    crate::syscall::capture::UserIn::new(iosb_raw, rq)
-                        .read()?
-                        .Status,
-                );
+                file.wrapping_byte_add(core::mem::offset_of!(FILE_OBJECT, Event))
+                    .cast()
+            };
+            // SAFETY: `ev_ptr` is pinned by the extra `sync_wait` reference taken above.
+            let wait_st = unsafe { kcore::wait::wait_as(Some(ev_ptr), None, mode, false) };
+            if wait_st != 0 {
+                // SAFETY: `file` is pinned by our reference for `cancel_async_irps`.
+                let _ = unsafe {
+                    irp::cancel_async_irps(file, Some(cur_thread.addr()), Some(iosb_raw.addr()))
+                };
+                // SAFETY: wait non-alertably for cancelled IRP to signal `ev_ptr`.
+                unsafe { kcore::wait::wait(Some(ev_ptr), None) };
             }
         }
-        NtSuccess::from_status(status)
+        let extra_ref = if !held_event.is_null() {
+            held_event
+        } else {
+            file.cast()
+        };
+        // SAFETY: balances the extra `sync_wait` reference taken above.
+        unsafe { object::dereference(extra_ref) };
+        if status == STATUS_PENDING {
+            // SAFETY: `iosb_raw` is validated/probed according to `rq`.
+            let iosb_in = unsafe { crate::syscall::capture::UserIn::new(iosb_raw, rq) };
+            return NtSuccess::from_status(iosb_in.read()?.Status);
+        }
     }
+    NtSuccess::from_status(status)
 }
 
 /// What a request the I/O manager refused before any driver saw it
@@ -458,65 +477,67 @@ unsafe fn setup_transfer_buffers(
     mode: PreviousMode,
 ) -> Result<(), IoError> {
     let len = buffer.len;
-    // SAFETY: per the contract; `irp` is fresh.
-    unsafe {
-        if mode.is_user() {
-            if major == IRP_MJ_READ {
-                probe_write(buffer)?;
-            } else {
-                probe_read(buffer)?;
-            }
+    if mode.is_user() {
+        if major == IRP_MJ_READ {
+            probe_write(buffer)?;
+        } else {
+            probe_read(buffer)?;
         }
-        let view = irp.as_view();
-        let dev = super::super::device::DevPtr::from_raw(
-            view.next_location()
-                .expect("transfer IRP has a next stack location")
-                .device_object(),
-        );
-        match dev.io_method() {
-            super::super::device::IoMethod::Buffered => {
-                if len != 0 {
-                    let system = irp.alloc_system_buffer(len);
-                    if system.is_null() {
-                        return Err(IoError::NoMemory);
-                    }
-                    view.set_system_buffer(system.cast());
-                    view.set_flags(IRP_BUFFERED_IO | IRP_DEALLOCATE_BUFFER);
-                    if major == IRP_MJ_READ {
-                        view.or_flags(IRP_INPUT_OPERATION);
-                        view.set_user_buffer(buffer.ptr().cast());
-                        irp.set_requestor_room(len);
-                    } else {
-                        copy_in(system, buffer, mode)?;
-                    }
-                }
-            }
-            super::super::device::IoMethod::Direct => {
-                if len != 0 {
-                    let operation = if major == IRP_MJ_READ {
-                        IO_WRITE_ACCESS
-                    } else {
-                        IO_READ_ACCESS
-                    };
-                    let locked = mdl::IoLockedMdl::probe_and_lock(
-                        buffer.ptr().cast(),
-                        len as u32,
-                        mode,
-                        operation,
-                    )
-                    .map_err(mdl_lock_error)?;
-                    irp.attach_locked_mdl(locked);
-                }
-            }
-            super::super::device::IoMethod::Neither => {
-                view.set_user_buffer(buffer.ptr().cast());
-                if major == IRP_MJ_READ && len != 0 {
-                    irp.set_requestor_room(len);
-                }
-            }
-        }
-        Ok(())
     }
+    let view = irp.as_view();
+    let dev_raw = view
+        .next_location()
+        .expect("transfer IRP has a next stack location")
+        .device_object();
+    // SAFETY: `dev_raw` is the live target device recorded by `request`.
+    let dev = unsafe { super::super::device::DevPtr::from_raw(dev_raw) };
+    match dev.io_method() {
+        super::super::device::IoMethod::Buffered => {
+            if len != 0 {
+                let system = irp.alloc_system_buffer(len);
+                if system.is_null() {
+                    return Err(IoError::NoMemory);
+                }
+                // SAFETY: `system` is freshly allocated and owned by `irp`.
+                unsafe { view.set_system_buffer(system.cast()) };
+                view.set_flags(IRP_BUFFERED_IO | IRP_DEALLOCATE_BUFFER);
+                if major == IRP_MJ_READ {
+                    view.or_flags(IRP_INPUT_OPERATION);
+                    // SAFETY: `buffer` was probed (if user) or is valid kernel memory until completion.
+                    unsafe { view.set_user_buffer(buffer.ptr().cast()) };
+                    irp.set_requestor_room(len);
+                } else {
+                    // SAFETY: `system` has room for `buffer.len` bytes; user buffers are fault-safely copied.
+                    unsafe { copy_in(system, buffer, mode) }?;
+                }
+            }
+        }
+        super::super::device::IoMethod::Direct => {
+            if len != 0 {
+                let len_u32 =
+                    u32::try_from(len).map_err(|_| IoError::Refused(STATUS_INVALID_PARAMETER))?;
+                let operation = if major == IRP_MJ_READ {
+                    IO_WRITE_ACCESS
+                } else {
+                    IO_READ_ACCESS
+                };
+                // SAFETY: `buffer` satisfies `mode` and stays valid until completion.
+                let locked = unsafe {
+                    mdl::IoLockedMdl::probe_and_lock(buffer.ptr().cast(), len_u32, mode, operation)
+                }
+                .map_err(mdl_lock_error)?;
+                irp.attach_locked_mdl(locked);
+            }
+        }
+        super::super::device::IoMethod::Neither => {
+            // SAFETY: `buffer` satisfies `mode` and stays valid until completion.
+            unsafe { view.set_user_buffer(buffer.ptr().cast()) };
+            if major == IRP_MJ_READ && len != 0 {
+                irp.set_requestor_room(len);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Read or write. `buffer` is filled by a read and sent by a write.
@@ -534,9 +555,10 @@ unsafe fn transfer(
     rq: &Requestor<'_>,
 ) -> Result<Pending, IoError> {
     let len = buffer.len;
+    let len_u32 = u32::try_from(len).map_err(|_| IoError::Refused(STATUS_INVALID_PARAMETER))?;
     // SAFETY: `file` is an open file, referenced.
     let parameters = |file: *mut FILE_OBJECT| unsafe {
-        rw_parameters(len as u32, offset.unwrap_or((*file).CurrentByteOffset))
+        rw_parameters(len_u32, offset.unwrap_or((*file).CurrentByteOffset))
     };
     let build = |_, irp: &irp::FreshIrp, _| {
         // SAFETY: per the contract.
@@ -561,11 +583,12 @@ pub(crate) unsafe fn transfer_referenced_sync(
     rq: &Requestor<'_>,
     caller_iosb: usize,
 ) -> Result<IoResult, IoError> {
-    let file = file_ref.into_typed_raw();
     let len = buffer.len;
+    let len_u32 = u32::try_from(len).map_err(|_| IoError::Refused(STATUS_INVALID_PARAMETER))?;
+    let file = file_ref.into_typed_raw();
     // SAFETY: `file` is an open file, referenced.
     let parameters = |f: *mut FILE_OBJECT| unsafe {
-        rw_parameters(len as u32, offset.unwrap_or((*f).CurrentByteOffset))
+        rw_parameters(len_u32, offset.unwrap_or((*f).CurrentByteOffset))
     };
     let build = |_, irp: &irp::FreshIrp, _| {
         // SAFETY: per the contract.
@@ -591,11 +614,12 @@ pub(crate) unsafe fn transfer_referenced_async(
     rq: &Requestor<'_>,
     async_comp: AsyncCompletion,
 ) -> NtResult {
-    let file = file_ref.into_typed_raw();
     let len = buffer.len;
+    let len_u32 = u32::try_from(len).map_err(|_| nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER))?;
+    let file = file_ref.into_typed_raw();
     // SAFETY: `file` is an open file, referenced.
     let parameters = |f: *mut FILE_OBJECT| unsafe {
-        rw_parameters(len as u32, offset.unwrap_or((*f).CurrentByteOffset))
+        rw_parameters(len_u32, offset.unwrap_or((*f).CurrentByteOffset))
     };
     let build = |_, irp: &irp::FreshIrp, _| {
         // SAFETY: per the contract.
@@ -616,18 +640,11 @@ pub(super) fn read_at_kernel(
     buffer: &mut [u8],
 ) -> Result<IoResult, IoError> {
     let buffer = Buffer::of_mut(buffer);
+    // SAFETY: kernel-owned file helper uses kernel requestor mode.
+    let rq = unsafe { Requestor::kernel() };
     // SAFETY: a valid writable slice, borrowed until the request has
     // been waited for, here.
-    unsafe {
-        transfer(
-            handle,
-            IRP_MJ_READ,
-            buffer,
-            Some(offset),
-            &Requestor::kernel(),
-        )
-    }?
-    .wait()
+    unsafe { transfer(handle, IRP_MJ_READ, buffer, Some(offset), &rq) }?.wait()
 }
 
 /// Write `buffer` at byte `offset` of a kernel-owned file.
@@ -637,18 +654,11 @@ pub(super) fn write_at_kernel(
     buffer: &[u8],
 ) -> Result<IoResult, IoError> {
     let buffer = Buffer::of(buffer);
+    // SAFETY: kernel-owned file helper uses kernel requestor mode.
+    let rq = unsafe { Requestor::kernel() };
     // SAFETY: a write only reads the buffer, which is borrowed until
     // the request has been waited for, here.
-    unsafe {
-        transfer(
-            handle,
-            IRP_MJ_WRITE,
-            buffer,
-            Some(offset),
-            &Requestor::kernel(),
-        )
-    }?
-    .wait()
+    unsafe { transfer(handle, IRP_MJ_WRITE, buffer, Some(offset), &rq) }?.wait()
 }
 
 /// Flush buffered writes on a kernel-owned file (`IRP_MJ_FLUSH_BUFFERS`).
@@ -703,25 +713,28 @@ pub(crate) unsafe fn set_completion_context(
         return STATUS_INSUFFICIENT_RESOURCES;
     }
     let port_raw = port_ref.into_raw();
-    // SAFETY: `ctx` is fresh pool storage; `file` is a live `FILE_OBJECT`.
-    unsafe {
-        (*ctx).Port = port_raw.cast();
-        (*ctx).Key = key;
-        (*ctx).UsageCount = 1;
-        let slot = &(*file).CompletionContext;
-        if slot
-            .compare_exchange(
-                core::ptr::null_mut(),
-                ctx.cast(),
-                core::sync::atomic::Ordering::AcqRel,
-                core::sync::atomic::Ordering::Acquire,
-            )
-            .is_err()
-        {
-            object::dereference(port_raw);
-            pool::free(ctx.cast()).ok();
-            return STATUS_INVALID_PARAMETER;
-        }
+    // SAFETY: `ctx` is fresh pool storage exclusively owned until published below.
+    unsafe { (*ctx).Port = port_raw.cast() };
+    // SAFETY: `ctx` is fresh pool storage exclusively owned until published below.
+    unsafe { (*ctx).Key = key };
+    // SAFETY: `ctx` is fresh pool storage exclusively owned until published below.
+    unsafe { (*ctx).UsageCount = 1 };
+    // SAFETY: caller guarantees `file` is a live `FILE_OBJECT`.
+    let published = unsafe {
+        (*file).CompletionContext.compare_exchange(
+            core::ptr::null_mut(),
+            ctx.cast(),
+            core::sync::atomic::Ordering::AcqRel,
+            core::sync::atomic::Ordering::Acquire,
+        )
+    }
+    .is_ok();
+    if !published {
+        // SAFETY: balances `port_ref.into_raw()` because publication failed.
+        unsafe { object::dereference(port_raw) };
+        // SAFETY: `ctx` was never published and is uniquely owned.
+        unsafe { pool::free(ctx.cast()) }.ok();
+        return STATUS_INVALID_PARAMETER;
     }
     STATUS_SUCCESS
 }
@@ -834,13 +847,14 @@ pub(crate) unsafe fn transfer_scatter_gather_async(
     let (file_ref, granted) = reference_file_for_io(handle, rq, needs)?;
     let file = file_ref.as_ptr();
     // Validate the entire transfer byte range up front with checked arithmetic.
+    let off = offset.unwrap_or_else(|| {
+        // SAFETY: `file_ref` keeps `file` live.
+        unsafe { (*file).CurrentByteOffset }
+    });
     // SAFETY: `file_ref` keeps `file` live.
-    let (off, sync) = unsafe {
-        (
-            offset.unwrap_or((*file).CurrentByteOffset),
-            ((*file).Flags.load(core::sync::atomic::Ordering::Acquire) & FO_SYNCHRONOUS_IO) != 0,
-        )
-    };
+    let sync = (unsafe { (*file).Flags.load(core::sync::atomic::Ordering::Acquire) }
+        & FO_SYNCHRONOUS_IO)
+        != 0;
     let Ok(len_i64) = i64::try_from(total_len) else {
         return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     };
@@ -853,52 +867,57 @@ pub(crate) unsafe fn transfer_scatter_gather_async(
         apc_context,
         iosb,
     };
+    let total_len_u32 =
+        u32::try_from(total_len).map_err(|_| nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER))?;
+    let build = |_, irp: &irp::FreshIrp, _| {
+        if total_len != 0 {
+            let first_va = segs.first().copied().unwrap_or(0);
+            let operation = if major == IRP_MJ_READ {
+                IO_WRITE_ACCESS
+            } else {
+                IO_READ_ACCESS
+            };
+            // SAFETY: caller guarantees `segs` satisfy `mode` until completion.
+            let locked = unsafe {
+                mdl::IoLockedMdl::probe_and_lock_scatter(segs, total_len_u32, mode, operation)
+            }
+            .map_err(mdl_lock_error)?;
+            let view = irp.as_view();
+            let user_va = core::ptr::with_exposed_provenance_mut(first_va);
+            // SAFETY: `first_va` is the first segment address for the scatter/gather transfer.
+            unsafe { view.set_user_buffer(user_va) };
+            let dev_raw = view
+                .next_location()
+                .expect("scatter/gather IRP has a next stack location")
+                .device_object();
+            // SAFETY: `dev_raw` is the live target device recorded by `request`.
+            let dev = unsafe { super::super::device::DevPtr::from_raw(dev_raw) };
+            if dev.flags() & DO_BUFFERED_IO != 0 {
+                // Map the locked scatter/gather MDL into one contiguous system VA
+                // for buffered-I/O devices without `IRP_DEALLOCATE_BUFFER`, so
+                // `IopCompleteRequest` unmaps and unlocks `MdlAddress` cleanly.
+                let mapped = locked.map_system_cached();
+                if mapped.is_null() {
+                    return Err(IoError::NoMemory);
+                }
+                // SAFETY: `mapped` is valid while `locked` remains attached to `irp`.
+                unsafe { view.set_system_buffer(mapped) };
+            }
+            irp.attach_locked_mdl(locked);
+        }
+        Ok(())
+    };
     // SAFETY: `file_ref.into_typed_raw()` transfers one reference to `send_async_referenced_ex`.
     unsafe {
         send_async_referenced_ex(
             file_ref.into_typed_raw(),
             granted,
             major,
-            |_| rw_parameters(total_len as u32, off),
+            |_| rw_parameters(total_len_u32, off),
             rq,
             async_comp,
             sync,
-            |_, irp, _| {
-                if total_len != 0 {
-                    let first_va = segs.first().copied().unwrap_or(0);
-                    let operation = if major == IRP_MJ_READ {
-                        IO_WRITE_ACCESS
-                    } else {
-                        IO_READ_ACCESS
-                    };
-                    let locked = mdl::IoLockedMdl::probe_and_lock_scatter(
-                        segs,
-                        total_len as u32,
-                        mode,
-                        operation,
-                    )
-                    .map_err(mdl_lock_error)?;
-                    let view = irp.as_view();
-                    view.set_user_buffer(core::ptr::with_exposed_provenance_mut(first_va));
-                    let dev = super::super::device::DevPtr::from_raw(
-                        view.next_location()
-                            .expect("scatter/gather IRP has a next stack location")
-                            .device_object(),
-                    );
-                    if dev.flags() & DO_BUFFERED_IO != 0 {
-                        // Map the locked scatter/gather MDL into one contiguous system VA
-                        // for buffered-I/O devices without `IRP_DEALLOCATE_BUFFER`, so
-                        // `IopCompleteRequest` unmaps and unlocks `MdlAddress` cleanly.
-                        let mapped = locked.map_system_cached();
-                        if mapped.is_null() {
-                            return Err(IoError::NoMemory);
-                        }
-                        view.set_system_buffer(mapped);
-                    }
-                    irp.attach_locked_mdl(locked);
-                }
-                Ok(())
-            },
+            build,
         )
     }
 }
@@ -923,7 +942,12 @@ fn prepare_control_params(
     } else {
         0
     };
-    let params = ioctl_parameters(output.len as u32, input.len as u32, code, type3);
+    let params = ioctl_parameters(
+        u32::try_from(output.len).unwrap_or(u32::MAX),
+        u32::try_from(input.len).unwrap_or(u32::MAX),
+        code,
+        type3,
+    );
     (input, output, params)
 }
 
@@ -942,78 +966,84 @@ unsafe fn setup_control_buffers(
 ) -> Result<(), IoError> {
     let method = code & 3;
     let user = mode.is_user();
-    // SAFETY: per the contract; `irp` is fresh.
-    unsafe {
-        let view = irp.as_view();
-        let next = view
-            .next_location()
-            .expect("control IRP has a next stack location");
-        if granted & FILE_READ_DATA != 0 {
-            next.or_flags(SL_READ_ACCESS_GRANTED);
+    let view = irp.as_view();
+    let next = view
+        .next_location()
+        .expect("control IRP has a next stack location");
+    if granted & FILE_READ_DATA != 0 {
+        next.or_flags(SL_READ_ACCESS_GRANTED);
+    }
+    if granted & FILE_WRITE_DATA != 0 {
+        next.or_flags(SL_WRITE_ACCESS_GRANTED);
+    }
+    let buffered = |len: usize| -> Result<(), IoError> {
+        if len == 0 {
+            return Ok(());
         }
-        if granted & FILE_WRITE_DATA != 0 {
-            next.or_flags(SL_WRITE_ACCESS_GRANTED);
+        let system = irp.alloc_system_buffer(len);
+        if system.is_null() {
+            return Err(IoError::NoMemory);
         }
-        let buffered = |len: usize| -> Result<(), IoError> {
-            if len == 0 {
-                return Ok(());
+        // SAFETY: `system` is freshly allocated and owned by `irp`.
+        unsafe { view.set_system_buffer(system.cast()) };
+        view.set_flags(IRP_BUFFERED_IO | IRP_DEALLOCATE_BUFFER);
+        // SAFETY: `system` has room for `input.len`; user buffers are fault-safely copied.
+        unsafe { copy_in(system, input, mode) }
+    };
+    match method {
+        METHOD_BUFFERED => {
+            if user {
+                probe_read(input)?;
+                probe_write(output)?;
             }
-            let system = irp.alloc_system_buffer(len);
-            if system.is_null() {
-                return Err(IoError::NoMemory);
+            buffered(input.len.max(output.len))?;
+            if output.len != 0 {
+                view.or_flags(IRP_INPUT_OPERATION);
+                // SAFETY: `output` was probed (if user) or is valid kernel memory until completion.
+                unsafe { view.set_user_buffer(output.ptr().cast()) };
+                irp.set_requestor_room(output.len);
             }
-            view.set_system_buffer(system.cast());
-            view.set_flags(IRP_BUFFERED_IO | IRP_DEALLOCATE_BUFFER);
-            copy_in(system, input, mode)
-        };
-        match method {
-            METHOD_BUFFERED => {
-                if user {
-                    probe_read(input)?;
+        }
+        METHOD_IN_DIRECT | METHOD_OUT_DIRECT => {
+            let operation = if method == METHOD_IN_DIRECT {
+                IO_READ_ACCESS
+            } else {
+                IO_WRITE_ACCESS
+            };
+            if user {
+                probe_read(input)?;
+                if operation == IO_READ_ACCESS {
+                    probe_read(output)?;
+                } else {
                     probe_write(output)?;
                 }
-                buffered(input.len.max(output.len))?;
-                if output.len != 0 {
-                    view.or_flags(IRP_INPUT_OPERATION);
-                    view.set_user_buffer(output.ptr().cast());
-                    irp.set_requestor_room(output.len);
-                }
             }
-            METHOD_IN_DIRECT | METHOD_OUT_DIRECT => {
-                let operation = if method == METHOD_IN_DIRECT {
-                    IO_READ_ACCESS
-                } else {
-                    IO_WRITE_ACCESS
-                };
-                if user {
-                    probe_read(input)?;
-                    if operation == IO_READ_ACCESS {
-                        probe_read(output)?;
-                    } else {
-                        probe_write(output)?;
-                    }
-                }
-                buffered(input.len)?;
-                if output.len != 0 {
-                    let locked = mdl::IoLockedMdl::probe_and_lock(
+            buffered(input.len)?;
+            if output.len != 0 {
+                let out_len_u32 = u32::try_from(output.len)
+                    .map_err(|_| IoError::Refused(STATUS_INVALID_PARAMETER))?;
+                // SAFETY: `output` satisfies `mode` and stays valid until completion.
+                let locked = unsafe {
+                    mdl::IoLockedMdl::probe_and_lock(
                         output.ptr().cast(),
-                        output.len as u32,
+                        out_len_u32,
                         mode,
                         operation,
                     )
-                    .map_err(mdl_lock_error)?;
-                    irp.attach_locked_mdl(locked);
                 }
-            }
-            _ => {
-                view.set_user_buffer(output.ptr().cast());
-                if output.len != 0 {
-                    irp.set_requestor_room(output.len);
-                }
+                .map_err(mdl_lock_error)?;
+                irp.attach_locked_mdl(locked);
             }
         }
-        Ok(())
+        _ => {
+            // SAFETY: `output` satisfies `mode` and stays valid until completion.
+            unsafe { view.set_user_buffer(output.ptr().cast()) };
+            if output.len != 0 {
+                irp.set_requestor_room(output.len);
+            }
+        }
     }
+    Ok(())
 }
 
 /// Synchronous IOCTL/FSCTL on a pre-referenced `FILE_OBJECT` (single handle
@@ -1153,6 +1183,31 @@ pub(crate) unsafe fn notify_directory_as(
     } else {
         IRP_MN_NOTIFY_CHANGE_DIRECTORY
     };
+    let build = |_, irp: &irp::FreshIrp, _| {
+        if mode.is_user() {
+            probe_write(out_buf)?;
+        }
+        let view = irp.as_view();
+        let next = view
+            .next_location()
+            .expect("notify-directory IRP has a next stack location");
+        next.set_minor_function(minor);
+        if watch_tree {
+            next.or_flags(SL_WATCH_TREE);
+        }
+        // Always provide a buffered `SystemBuffer` so cross-process
+        // `FsRtlNotifyFilterReportChange` writes safely in any context.
+        if len != 0 {
+            // SAFETY: `Buffer::NONE` requires no source copy; allocates `len` system buffer.
+            unsafe { system_buffer_as(irp, Buffer::NONE, len, mode) }?;
+            view.or_flags(IRP_INPUT_OPERATION);
+            // SAFETY: `out_buf` was probed (if user) or stays live until synchronous `.wait()`.
+            unsafe { view.set_user_buffer(out_buf.ptr().cast()) };
+            irp.set_requestor_room(len);
+        }
+        Ok(())
+    };
+    let len_u32 = u32::try_from(len).map_err(|_| IoError::Refused(STATUS_INVALID_PARAMETER))?;
     // SAFETY: `out_buf` stays live until synchronous `.wait()` returns.
     unsafe {
         send(
@@ -1160,7 +1215,7 @@ pub(crate) unsafe fn notify_directory_as(
             IRP_MJ_DIRECTORY_CONTROL,
             |_| {
                 [
-                    u64::from(len as u32),
+                    u64::from(len_u32),
                     u64::from(completion_filter),
                     u64::from(info_class),
                     0,
@@ -1168,31 +1223,10 @@ pub(crate) unsafe fn notify_directory_as(
             },
             rq,
             Needs::All(FILE_READ_DATA),
-            |_, irp, _| {
-                if mode.is_user() {
-                    probe_write(out_buf)?;
-                }
-                let view = irp.as_view();
-                let next = view
-                    .next_location()
-                    .expect("notify-directory IRP has a next stack location");
-                next.set_minor_function(minor);
-                if watch_tree {
-                    next.or_flags(SL_WATCH_TREE);
-                }
-                // Always provide a buffered `SystemBuffer` so cross-process
-                // `FsRtlNotifyFilterReportChange` writes safely in any context.
-                if len != 0 {
-                    system_buffer_as(irp, Buffer::NONE, len, mode)?;
-                    view.or_flags(IRP_INPUT_OPERATION);
-                    view.set_user_buffer(out_buf.ptr().cast());
-                    irp.set_requestor_room(len);
-                }
-                Ok(())
-            },
-        )?
-        .wait()
-    }
+            build,
+        )
+    }?
+    .wait()
 }
 
 /// Send `IRP_MJ_DIRECTORY_CONTROL` / `IRP_MN_NOTIFY_CHANGE_DIRECTORY` asynchronously.
@@ -1218,8 +1252,9 @@ pub(crate) unsafe fn notify_directory_async(
     let mode = rq.mode();
     let (file_ref, granted) = reference_file_for_io(handle, rq, Needs::All(FILE_READ_DATA))?;
     let len = out_buf.len;
+    let len_u32 = u32::try_from(len).map_err(|_| nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER))?;
     let params = [
-        u64::from(len as u32),
+        u64::from(len_u32),
         u64::from(completion_filter),
         u64::from(info_class),
         0,
@@ -1235,6 +1270,32 @@ pub(crate) unsafe fn notify_directory_async(
         apc_context,
         iosb,
     };
+    let build = |_, irp: &irp::FreshIrp, _| {
+        if mode.is_user() {
+            probe_write(out_buf)?;
+        }
+        let view = irp.as_view();
+        let next = view
+            .next_location()
+            .expect("async notify-directory IRP has a next stack location");
+        next.set_minor_function(minor);
+        if watch_tree {
+            next.or_flags(SL_WATCH_TREE);
+        }
+        if len != 0 {
+            let system = irp.alloc_system_buffer(len);
+            if system.is_null() {
+                return Err(IoError::NoMemory);
+            }
+            // SAFETY: `system` is freshly allocated and owned by `irp`.
+            unsafe { view.set_system_buffer(system.cast()) };
+            view.set_flags(IRP_BUFFERED_IO | IRP_DEALLOCATE_BUFFER | IRP_INPUT_OPERATION);
+            // SAFETY: `out_buf` was probed (if user) or stays valid until async completion.
+            unsafe { view.set_user_buffer(out_buf.ptr().cast()) };
+            irp.set_requestor_room(len);
+        }
+        Ok(())
+    };
     // SAFETY: `file_ref.into_typed_raw()` transfers one reference to `send_async_referenced_ex`.
     unsafe {
         send_async_referenced_ex(
@@ -1245,30 +1306,7 @@ pub(crate) unsafe fn notify_directory_async(
             rq,
             async_comp,
             false,
-            |_, irp, _| {
-                if mode.is_user() {
-                    probe_write(out_buf)?;
-                }
-                let view = irp.as_view();
-                let next = view
-                    .next_location()
-                    .expect("async notify-directory IRP has a next stack location");
-                next.set_minor_function(minor);
-                if watch_tree {
-                    next.or_flags(SL_WATCH_TREE);
-                }
-                if len != 0 {
-                    let system = irp.alloc_system_buffer(len);
-                    if system.is_null() {
-                        return Err(IoError::NoMemory);
-                    }
-                    view.set_system_buffer(system.cast());
-                    view.set_flags(IRP_BUFFERED_IO | IRP_DEALLOCATE_BUFFER | IRP_INPUT_OPERATION);
-                    view.set_user_buffer(out_buf.ptr().cast());
-                    irp.set_requestor_room(len);
-                }
-                Ok(())
-            },
+            build,
         )
     }
 }
@@ -1292,7 +1330,7 @@ pub(crate) fn lock_control_as(
         send(
             handle,
             IRP_MJ_LOCK_CONTROL,
-            |_| [len_ptr, u64::from(key), byte_offset as u64, 0],
+            |_| [len_ptr, u64::from(key), byte_offset.cast_unsigned(), 0],
             rq,
             Needs::Any(FILE_READ_DATA | FILE_WRITE_DATA),
             |_, irp, _| {
@@ -1329,12 +1367,11 @@ pub(super) unsafe fn system_buffer_as(
         return Err(IoError::NoMemory);
     }
     let view = irp.as_view();
-    // SAFETY: per the contract.
-    unsafe {
-        view.set_system_buffer(system.cast());
-        view.set_flags(IRP_BUFFERED_IO | IRP_DEALLOCATE_BUFFER);
-        copy_in(system, input, mode)
-    }
+    // SAFETY: `system` is freshly allocated and owned by `irp`.
+    unsafe { view.set_system_buffer(system.cast()) };
+    view.set_flags(IRP_BUFFERED_IO | IRP_DEALLOCATE_BUFFER);
+    // SAFETY: `system` has room for `input.len`; user buffers are fault-safely copied.
+    unsafe { copy_in(system, input, mode) }
 }
 
 /// Unified device-flag (`DO_BUFFERED_IO` / `DO_DIRECT_IO` / NEITHER) buffer
@@ -1366,40 +1403,41 @@ pub(super) unsafe fn setup_device_buffer(
         }
     }
     let view = irp.as_view();
-    // SAFETY: per the contract.
-    unsafe {
-        if dev_flags & DO_BUFFERED_IO != 0 {
-            if is_output {
-                system_buffer_as(irp, Buffer::NONE, buf.len, mode)?;
-                if buf.len != 0 {
-                    view.or_flags(IRP_INPUT_OPERATION);
-                    view.set_user_buffer(buf.ptr().cast());
-                    irp.set_requestor_room(buf.len);
-                }
-            } else {
-                system_buffer_as(irp, buf, buf.len, mode)?;
-            }
-        } else if dev_flags & DO_DIRECT_IO != 0 {
+    if dev_flags & DO_BUFFERED_IO != 0 {
+        if is_output {
+            // SAFETY: `Buffer::NONE` requires no source copy; allocates `buf.len` system buffer.
+            unsafe { system_buffer_as(irp, Buffer::NONE, buf.len, mode) }?;
             if buf.len != 0 {
-                let access = if is_output {
-                    IO_WRITE_ACCESS
-                } else {
-                    IO_READ_ACCESS
-                };
-                let locked = mdl::IoLockedMdl::probe_and_lock(
-                    buf.ptr().cast(),
-                    buf.len as u32,
-                    mode,
-                    access,
-                )
-                .map_err(mdl_lock_error)?;
-                irp.attach_locked_mdl(locked);
-            }
-        } else {
-            view.set_user_buffer(buf.ptr().cast());
-            if is_output && buf.len != 0 {
+                view.or_flags(IRP_INPUT_OPERATION);
+                // SAFETY: `buf` was probed (if user) or is valid kernel memory until completion.
+                unsafe { view.set_user_buffer(buf.ptr().cast()) };
                 irp.set_requestor_room(buf.len);
             }
+        } else {
+            // SAFETY: `buf` was probed (if user) or is valid kernel memory copied into system buffer.
+            unsafe { system_buffer_as(irp, buf, buf.len, mode) }?;
+        }
+    } else if dev_flags & DO_DIRECT_IO != 0 {
+        if buf.len != 0 {
+            let len_u32 =
+                u32::try_from(buf.len).map_err(|_| IoError::Refused(STATUS_INVALID_PARAMETER))?;
+            let access = if is_output {
+                IO_WRITE_ACCESS
+            } else {
+                IO_READ_ACCESS
+            };
+            // SAFETY: `buf` satisfies `mode` and stays valid until completion.
+            let locked = unsafe {
+                mdl::IoLockedMdl::probe_and_lock(buf.ptr().cast(), len_u32, mode, access)
+            }
+            .map_err(mdl_lock_error)?;
+            irp.attach_locked_mdl(locked);
+        }
+    } else {
+        // SAFETY: `buf` satisfies `mode` and stays valid until completion.
+        unsafe { view.set_user_buffer(buf.ptr().cast()) };
+        if is_output && buf.len != 0 {
+            irp.set_requestor_room(buf.len);
         }
     }
     Ok(())
@@ -1412,34 +1450,20 @@ pub(super) unsafe fn setup_device_buffer(
 /// `buffer` must stay valid and unused until the returned request has
 /// been waited for.
 pub(crate) unsafe fn read_start(handle: u64, buffer: &mut [u8]) -> Result<Pending, IoError> {
-    // SAFETY: `buffer` is a valid writable slice; the rest per the
-    // contract.
-    unsafe {
-        transfer(
-            handle,
-            IRP_MJ_READ,
-            Buffer::of_mut(buffer),
-            None,
-            &Requestor::kernel(),
-        )
-    }
+    // SAFETY: selftest kernel-mode read helper.
+    let rq = unsafe { Requestor::kernel() };
+    // SAFETY: `buffer` is a valid writable slice that stays valid until waited.
+    unsafe { transfer(handle, IRP_MJ_READ, Buffer::of_mut(buffer), None, &rq) }
 }
 
 #[cfg(feature = "selftest")]
 /// Write `buffer`.
 pub(crate) fn write(handle: u64, buffer: &[u8]) -> Result<IoResult, IoError> {
+    // SAFETY: selftest kernel-mode write helper.
+    let rq = unsafe { Requestor::kernel() };
     // SAFETY: a write only reads the buffer, which is borrowed until
     // the request has been waited for, here.
-    unsafe {
-        transfer(
-            handle,
-            IRP_MJ_WRITE,
-            Buffer::of(buffer),
-            None,
-            &Requestor::kernel(),
-        )
-    }?
-    .wait()
+    unsafe { transfer(handle, IRP_MJ_WRITE, Buffer::of(buffer), None, &rq) }?.wait()
 }
 
 #[cfg(feature = "selftest")]
@@ -1478,17 +1502,10 @@ unsafe fn device_control_start_kernel(
     output: &mut [u8],
 ) -> Result<Pending, IoError> {
     let (input, output) = (Buffer::of(input), Buffer::of_mut(output));
-    // SAFETY: per the contract; the slices are valid for their lengths.
-    unsafe {
-        control(
-            handle,
-            IRP_MJ_DEVICE_CONTROL,
-            code,
-            input,
-            output,
-            &Requestor::kernel(),
-        )
-    }
+    // SAFETY: kernel-owned file helper uses kernel requestor mode.
+    let rq = unsafe { Requestor::kernel() };
+    // SAFETY: the slices are valid for their lengths until the returned request is waited.
+    unsafe { control(handle, IRP_MJ_DEVICE_CONTROL, code, input, output, &rq) }
 }
 
 /// Attempt `DRIVER_OBJECT.FastIoDispatch->FastIoDeviceControl` for an
@@ -1581,6 +1598,10 @@ pub(crate) unsafe fn try_fast_device_control(
         }
         None => None,
     };
+    let (Ok(in_len_u32), Ok(out_len_u32)) = (u32::try_from(input.len), u32::try_from(output.len))
+    else {
+        return Ok(Err(file_ref));
+    };
     let mut iosb = IO_STATUS_BLOCK {
         Status: STATUS_SUCCESS,
         Information: 0,
@@ -1591,23 +1612,28 @@ pub(crate) unsafe fn try_fast_device_control(
             // SAFETY: `ke::seh::call` establishes the SEH guard frame around the
             // driver's 9-argument `FastIoDeviceControl` callback; `drop_on_unwind`
             // releases both `ev_ref` and `file_ref` if the driver unwinds.
-            let handled = unsafe {
+            let handled_raw = unsafe {
                 kcore::seh::call(
                     raw.addr(),
                     [
                         file.addr(),
                         1,
                         input.ptr().addr(),
-                        input.len as u32 as usize,
+                        in_len_u32 as usize,
                         output.ptr().addr(),
-                        output.len as u32 as usize,
+                        out_len_u32 as usize,
                         code as usize,
                         (&raw mut iosb).addr(),
                         device.addr(),
                     ],
                     &Guard::Nothing,
                 )
-            } as u8;
+            };
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "Windows ABI returns BOOLEAN in the low 8 bits of the return register"
+            )]
+            let handled = handled_raw as u8;
             if handled == 0 {
                 return (false, file_slot.take());
             }
@@ -1625,7 +1651,9 @@ pub(crate) unsafe fn try_fast_device_control(
                 };
                 if !comp_ctx.is_null() {
                     // SAFETY: `comp_ctx` is a live `IO_COMPLETION_CONTEXT`.
-                    let (port, key) = unsafe { ((*comp_ctx).Port, (*comp_ctx).Key) };
+                    let port = unsafe { (*comp_ctx).Port };
+                    // SAFETY: `comp_ctx` is a live `IO_COMPLETION_CONTEXT`.
+                    let key = unsafe { (*comp_ctx).Key };
                     // SAFETY: `port` is referenced by `CompletionContext`; `borrow_verified`
                     // validates `IO_COMPLETION_TYPE`.
                     if let Some(iocp) = unsafe {
@@ -1777,6 +1805,8 @@ mod selftest_ops {
         file_index: u32,
         output: &mut [u8],
     ) -> Result<IoResult, IoError> {
+        // SAFETY: selftest kernel-mode query-directory helper.
+        let rq = unsafe { Requestor::kernel() };
         // SAFETY: `output` is a valid kernel slice borrowed until return.
         unsafe {
             super::super::query_directory_as(
@@ -1786,7 +1816,7 @@ mod selftest_ops {
                 flags,
                 file_index,
                 Buffer::of_mut(output),
-                &Requestor::kernel(),
+                &rq,
             )
         }
     }
@@ -1824,18 +1854,10 @@ mod selftest_ops {
         output: &mut [u8],
     ) -> Result<IoResult, IoError> {
         let (input, output) = (Buffer::of(input), Buffer::of_mut(output));
+        // SAFETY: selftest kernel-mode FSCTL helper.
+        let rq = unsafe { Requestor::kernel() };
         // SAFETY: the slices are borrowed until the request has been waited for, here.
-        unsafe {
-            control(
-                handle,
-                IRP_MJ_FILE_SYSTEM_CONTROL,
-                code,
-                input,
-                output,
-                &Requestor::kernel(),
-            )
-        }?
-        .wait()
+        unsafe { control(handle, IRP_MJ_FILE_SYSTEM_CONTROL, code, input, output, &rq) }?.wait()
     }
 
     /// Send a control request on behalf of user mode and wait for it (selftest helper).

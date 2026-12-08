@@ -3,4 +3,4 @@
 scenario: x86_64
 fails: scenario
 file: kernel/io/irp.rs
-remove:             kcore::wait::set_event_raw(event, boost);
+remove:         unsafe { kcore::wait::set_event_raw(event, boost) };

@@ -322,6 +322,12 @@ pub(crate) extern "C" fn EtwProviderEnabled(_handle: REGHANDLE, _level: u8, _key
 // ATOMIC(stat): monotonic ETW activity ID counter
 static ACTIVITY_COUNT: AtomicU64 = AtomicU64::new(0);
 
+/// Generate a fresh boot-unique ETW activity ID.
+pub(crate) fn create_activity_id() -> GUID {
+    let count = ACTIVITY_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+    activity::create(crate::kcore::time::boot_time(), count)
+}
+
 /// [`EtwActivityIdControl`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-etwactivityidcontrol):
 /// read, set or make an activity id. Making one
 /// (`EVENT_ACTIVITY_CTRL_CREATE_ID`) is real: the id is this boot's
@@ -332,6 +338,7 @@ static ACTIVITY_COUNT: AtomicU64 = AtomicU64::new(0);
 ///
 /// # Safety
 /// `activity_id` points to room for a GUID.
+#[deprecated(note = "NT export shim; interior code must call `tracing::create_activity_id`")]
 pub(crate) unsafe extern "C" fn EtwActivityIdControl(
     code: u32,
     activity_id: *mut GUID,
@@ -339,8 +346,7 @@ pub(crate) unsafe extern "C" fn EtwActivityIdControl(
     if code != activity::CREATE_ID {
         return activity::without_teb(code);
     }
-    let count = ACTIVITY_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
-    let id = activity::create(crate::kcore::time::boot_time(), count);
+    let id = create_activity_id();
     // SAFETY: per the contract.
     unsafe { activity_id.write_unaligned(id) };
     STATUS_SUCCESS

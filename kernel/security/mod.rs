@@ -101,6 +101,7 @@ pub(crate) struct Exports(SE_EXPORTS);
 
 impl Exports {
     /// The underlying `SE_EXPORTS` table pointer.
+    #[allow(dead_code)]
     pub(crate) fn table(&self) -> *const SE_EXPORTS {
         &raw const self.0
     }
@@ -423,7 +424,7 @@ impl Copies {
 /// `sid` points to a SID.
 pub(crate) unsafe extern "C" fn RtlLengthSid(sid: PSID) -> u32 {
     // SAFETY: per the contract.
-    unsafe { sid_length(sid) as u32 }
+    u32::try_from(unsafe { sid_length(sid) }).unwrap_or(u32::MAX)
 }
 
 /// [`RtlCreateSecurityDescriptor`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-rtlcreatesecuritydescriptor):
@@ -805,13 +806,11 @@ pub(crate) unsafe extern "C" fn RtlValidSecurityDescriptor(sd: *const c_void) ->
     1
 }
 
-/// [`RtlLengthSecurityDescriptor`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-rtllengthsecuritydescriptor):
-/// the descriptor's own size plus that of each part, rounded up to
-/// four bytes.
+/// Compute the serialized byte length of `sd` (header + aligned parts).
 ///
 /// # Safety
-/// `sd` points to a security descriptor whose parts are where it says.
-pub(crate) unsafe extern "C" fn RtlLengthSecurityDescriptor(sd: *const c_void) -> u32 {
+/// `sd` points to a readable security descriptor whose parts are where it says.
+pub(crate) unsafe fn sd_length_raw(sd: *const c_void) -> u32 {
     // SAFETY: caller guarantees `sd` points to a readable security descriptor.
     let (control, parts) = unsafe { parts_of(sd.cast()) };
     let mut length = if control & nk_security::SE_SELF_RELATIVE != 0 {
@@ -831,30 +830,27 @@ pub(crate) unsafe extern "C" fn RtlLengthSecurityDescriptor(sd: *const c_void) -
             length += nk_security::aligned(part_len);
         }
     }
-    length as u32
+    u32::try_from(length).unwrap_or(u32::MAX)
 }
 
-/// [`RtlAddAccessAllowedAce`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtladdaccessallowedace).
+/// [`RtlLengthSecurityDescriptor`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-rtllengthsecuritydescriptor):
+/// the descriptor's own size plus that of each part, rounded up to
+/// four bytes.
 ///
 /// # Safety
-/// `acl` points to an ACL with the room its `AclSize` says; `sid` to a
-/// SID.
-pub(crate) unsafe extern "C" fn RtlAddAccessAllowedAce(
-    acl: *mut u8,
-    revision: u32,
-    mask: u32,
-    sid: PSID,
-) -> NTSTATUS {
+/// `sd` points to a security descriptor whose parts are where it says.
+#[deprecated(note = "NT export shim; interior code must call `security::sd_length_raw`")]
+pub(crate) unsafe extern "C" fn RtlLengthSecurityDescriptor(sd: *const c_void) -> u32 {
     // SAFETY: per the contract.
-    unsafe { RtlAddAccessAllowedAceEx(acl, revision, 0, mask, sid) }
+    unsafe { sd_length_raw(sd) }
 }
 
-/// [`RtlAddAccessAllowedAceEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtladdaccessallowedaceex).
+/// Append an access-allowed ACE with `flags` and `mask` for `sid` to `acl`.
 ///
 /// # Safety
-/// `acl` points to an ACL with the room its `AclSize` says; `sid` to a
-/// SID.
-pub(crate) unsafe extern "C" fn RtlAddAccessAllowedAceEx(
+/// `acl` points to a writable ACL with the room its `AclSize` says; `sid` to a
+/// readable SID.
+unsafe fn add_access_allowed_ace_raw(
     acl: *mut u8,
     revision: u32,
     flags: u32,
@@ -873,7 +869,12 @@ pub(crate) unsafe extern "C" fn RtlAddAccessAllowedAceEx(
     let Some(who) = (unsafe { copied(sid, sid_len) }) else {
         return STATUS_INSUFFICIENT_RESOURCES;
     };
-    match nk_security::add_access_allowed_ex(&mut list, revision, flags as u8, mask, &who) {
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "ACE_HEADER::AceFlags is 8-bit; NT DDI passes AceFlags in a ULONG"
+    )]
+    let ace_flags = flags as u8;
+    match nk_security::add_access_allowed_ex(&mut list, revision, ace_flags, mask, &who) {
         Ok(()) => {
             // SAFETY: caller guarantees `acl` is writable for `list.len() == room` bytes.
             unsafe { core::ptr::copy_nonoverlapping(list.as_ptr(), acl, list.len()) };
@@ -884,6 +885,37 @@ pub(crate) unsafe extern "C" fn RtlAddAccessAllowedAceEx(
         Err(AclError::InvalidAcl) => STATUS_INVALID_ACL,
         Err(AclError::NoRoom) => STATUS_ALLOTTED_SPACE_EXCEEDED,
     }
+}
+
+/// [`RtlAddAccessAllowedAce`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtladdaccessallowedace).
+///
+/// # Safety
+/// `acl` points to an ACL with the room its `AclSize` says; `sid` to a
+/// SID.
+pub(crate) unsafe extern "C" fn RtlAddAccessAllowedAce(
+    acl: *mut u8,
+    revision: u32,
+    mask: u32,
+    sid: PSID,
+) -> NTSTATUS {
+    // SAFETY: per the contract.
+    unsafe { add_access_allowed_ace_raw(acl, revision, 0, mask, sid) }
+}
+
+/// [`RtlAddAccessAllowedAceEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtladdaccessallowedaceex).
+///
+/// # Safety
+/// `acl` points to an ACL with the room its `AclSize` says; `sid` to a
+/// SID.
+pub(crate) unsafe extern "C" fn RtlAddAccessAllowedAceEx(
+    acl: *mut u8,
+    revision: u32,
+    flags: u32,
+    mask: u32,
+    sid: PSID,
+) -> NTSTATUS {
+    // SAFETY: per the contract.
+    unsafe { add_access_allowed_ace_raw(acl, revision, flags, mask, sid) }
 }
 
 /// [`RtlAddProcessTrustLabelAce`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtladdprocesstrustlabelace):
@@ -915,7 +947,12 @@ pub(crate) unsafe extern "C" fn RtlAddProcessTrustLabelAce(
     let Some(who) = (unsafe { copied(sid, sid_len) }) else {
         return STATUS_INSUFFICIENT_RESOURCES;
     };
-    match nk_security::add_process_trust_label_ace(&mut list, revision, flags as u8, &who, mask) {
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "ACE_HEADER::AceFlags is 8-bit; NT DDI passes AceFlags in a ULONG"
+    )]
+    let ace_flags = flags as u8;
+    match nk_security::add_process_trust_label_ace(&mut list, revision, ace_flags, &who, mask) {
         Ok(()) => {
             // SAFETY: caller guarantees `acl` is writable for `list.len() == room` bytes.
             unsafe { core::ptr::copy_nonoverlapping(list.as_ptr(), acl, list.len()) };
@@ -980,6 +1017,9 @@ pub(crate) unsafe extern "C" fn RtlAddAce(
     if ace_revision < u32::from(cur_rev) || ace_revision > 4 {
         return STATUS_REVISION_MISMATCH;
     }
+    let Ok(new_rev) = u8::try_from(ace_revision) else {
+        return STATUS_REVISION_MISMATCH;
+    };
     // SAFETY: caller guarantees `acl` points to a readable 8-byte ACL header.
     let acl_size = usize::from(unsafe { acl.wrapping_add(2).cast::<u16>().read_unaligned() });
     // SAFETY: caller guarantees `acl` points to a readable 8-byte ACL header.
@@ -1031,6 +1071,9 @@ pub(crate) unsafe extern "C" fn RtlAddAce(
         pos += sz;
         added_count += 1;
     }
+    let Ok(new_count) = u16::try_from(ace_count + added_count) else {
+        return STATUS_ALLOTTED_SPACE_EXCEEDED;
+    };
     if insert_at < used {
         // SAFETY: `insert_at + add_len + (used - insert_at) == used + add_len <= acl_size`.
         unsafe {
@@ -1048,12 +1091,10 @@ pub(crate) unsafe extern "C" fn RtlAddAce(
         }
     }
     // SAFETY: `acl` is writable for its 8-byte header.
-    unsafe { acl.write(ace_revision as u8) };
+    unsafe { acl.write(new_rev) };
     // SAFETY: `acl` is writable for its 8-byte header (`AceCount` at offset +4).
     unsafe {
-        acl.wrapping_add(4)
-            .cast::<u16>()
-            .write_unaligned((ace_count + added_count) as u16);
+        acl.wrapping_add(4).cast::<u16>().write_unaligned(new_count);
     }
     STATUS_SUCCESS
 }
@@ -1076,7 +1117,7 @@ pub(crate) unsafe extern "C" fn RtlCheckTokenMembership(
         return STATUS_INVALID_PARAMETER;
     }
     // SAFETY: caller guarantees `sid` points to a valid SID.
-    let sid_len = unsafe { RtlLengthSid(sid) } as usize;
+    let sid_len = unsafe { sid_length(sid) };
     // SAFETY: `RtlCheckTokenMembership` is a kernel-mode DDI.
     let rq = unsafe { crate::syscall::capture::Requestor::kernel() };
     if !(8..=68).contains(&sid_len) {
@@ -1197,11 +1238,18 @@ pub(crate) unsafe extern "C" fn RtlSelfRelativeToAbsoluteSD(
         Err(st) => return st,
     };
     let parts = copies.parts();
-    let need_abs = nk_security::ABSOLUTE_SIZE as u32;
-    let need_dacl = parts.dacl().map_or(0, <[u8]>::len) as u32;
-    let need_sacl = parts.sacl().map_or(0, <[u8]>::len) as u32;
-    let need_owner = parts.owner().map_or(0, <[u8]>::len) as u32;
-    let need_group = parts.group().map_or(0, <[u8]>::len) as u32;
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "ABSOLUTE_SIZE is the fixed 40-byte SECURITY_DESCRIPTOR header size"
+    )]
+    const NEED_ABS: u32 = nk_security::ABSOLUTE_SIZE as u32;
+    let part_len_u32 =
+        |s: Option<&[u8]>| u32::try_from(s.map_or(0, <[u8]>::len)).unwrap_or(u32::MAX);
+    let need_abs = NEED_ABS;
+    let need_dacl = part_len_u32(parts.dacl());
+    let need_sacl = part_len_u32(parts.sacl());
+    let need_owner = part_len_u32(parts.owner());
+    let need_group = part_len_u32(parts.group());
 
     let have_abs = if absolute_sd_size.is_null() {
         0
@@ -1355,7 +1403,9 @@ pub(crate) unsafe extern "C" fn RtlSelfRelativeToAbsoluteSD2(
         cursor = align8(at + s.len());
         at
     });
-    let needed = cursor as u32;
+    let Ok(needed) = u32::try_from(cursor) else {
+        return STATUS_BUFFER_TOO_SMALL;
+    };
     // SAFETY: caller guarantees `buffer_size` is readable.
     let avail = unsafe { buffer_size.read_unaligned() };
     if avail < needed {
@@ -1421,8 +1471,9 @@ pub(crate) unsafe extern "C" fn RtlAbsoluteToSelfRelativeSD(
     // SAFETY: caller guarantees `length` is readable.
     let avail = unsafe { length.read_unaligned() } as usize;
     if avail < needed {
+        let needed_u32 = u32::try_from(needed).unwrap_or(u32::MAX);
         // SAFETY: caller guarantees `length` is writable.
-        unsafe { length.write_unaligned(needed as u32) };
+        unsafe { length.write_unaligned(needed_u32) };
         return STATUS_BUFFER_TOO_SMALL;
     }
     let mut block = Vec::new();
@@ -1454,13 +1505,12 @@ pub(crate) unsafe extern "C" fn RtlFindAceByType(
     // SAFETY: caller guarantees `acl` starts with a readable 8-byte `ACL` header.
     let acl_size = usize::from(unsafe { acl.wrapping_add(2).cast::<u16>().read_unaligned() });
     // SAFETY: caller guarantees `acl` starts with a readable 8-byte `ACL` header.
-    let ace_count = usize::from(unsafe { acl.wrapping_add(4).cast::<u16>().read_unaligned() });
+    let ace_count = u32::from(unsafe { acl.wrapping_add(4).cast::<u16>().read_unaligned() });
     let start = if index.is_null() {
-        0usize
+        0u32
     } else {
         // SAFETY: caller guarantees non-null `index` is readable.
-        let idx = unsafe { index.read_unaligned() };
-        idx as usize
+        unsafe { index.read_unaligned() }
     };
     let mut off = 8usize;
     for i in 0..ace_count {
@@ -1478,7 +1528,7 @@ pub(crate) unsafe extern "C" fn RtlFindAceByType(
         if i >= start && cur_type == ace_type {
             if !index.is_null() {
                 // SAFETY: caller guarantees non-null `index` is writable.
-                unsafe { index.write_unaligned(i as u32) };
+                unsafe { index.write_unaligned(i) };
             }
             return acl.wrapping_add(off).cast_mut().cast();
         }
@@ -1562,11 +1612,19 @@ pub(crate) unsafe extern "C" fn RtlNormalizeSecurityDescriptor(
     }
     // SAFETY: caller guarantees `sd` points to a readable SD pointer slot.
     let cur = unsafe { sd.read_unaligned() };
-    // SAFETY: caller guarantees `*sd` is a valid SD pointer of `sd_length` bytes.
-    if unsafe { descriptor::SeValidSecurityDescriptor(sd_length, cur) } == 0 {
+    // SAFETY: caller guarantees `*sd` is readable for `sd_length` bytes when non-null.
+    let Some(cur_view) = (!cur.is_null() && sd_length >= 20)
+        .then(|| unsafe {
+            crate::foreign::ForeignSlice::from_raw(cur.cast::<u8>(), sd_length as usize)
+        })
+        .flatten()
+    else {
+        return 0;
+    };
+    if !descriptor::valid_self_relative_sd(cur_view) {
         return 0;
     }
-    // SAFETY: `SeValidSecurityDescriptor` validated `cur`.
+    // SAFETY: `valid_self_relative_sd` validated `cur`.
     let Some(copies) = (unsafe { Copies::of(cur.cast()) }) else {
         return 0;
     };
@@ -1581,12 +1639,6 @@ pub(crate) unsafe extern "C" fn RtlNormalizeSecurityDescriptor(
         return 0;
     }
     use nk_pod::ByteSource;
-    // SAFETY: `cur` is readable for `sd_length` bytes as validated above.
-    let Some(cur_view) =
-        (unsafe { crate::foreign::ForeignSlice::from_raw(cur.cast::<u8>(), sd_length as usize) })
-    else {
-        return 0;
-    };
     let changed = cur_view.len() != canonical.len() || !cur_view.eq_at(0, &canonical);
     if check_only != 0 {
         return u8::from(changed);
@@ -1607,8 +1659,9 @@ pub(crate) unsafe extern "C" fn RtlNormalizeSecurityDescriptor(
                 .copy_from_nonoverlapping(canonical.as_ptr(), canonical_len);
         }
         if changed && !new_sd_length.is_null() {
+            let len_u32 = u32::try_from(canonical_len).unwrap_or(u32::MAX);
             // SAFETY: caller guarantees non-null `new_sd_length` is writable.
-            unsafe { new_sd_length.write_unaligned(canonical_len as u32) };
+            unsafe { new_sd_length.write_unaligned(len_u32) };
         }
         return u8::from(changed);
     }
@@ -1631,8 +1684,9 @@ pub(crate) unsafe extern "C" fn RtlNormalizeSecurityDescriptor(
         unsafe { sd.write_unaligned(block.cast()) };
     }
     if !new_sd_length.is_null() {
+        let len_u32 = u32::try_from(canonical_len).unwrap_or(u32::MAX);
         // SAFETY: caller guarantees non-null `new_sd_length` is writable.
-        unsafe { new_sd_length.write_unaligned(canonical_len as u32) };
+        unsafe { new_sd_length.write_unaligned(len_u32) };
     }
     1
 }
@@ -1657,9 +1711,9 @@ pub(crate) unsafe extern "C" fn RtlReplaceSidInSd(
         return STATUS_INVALID_PARAMETER;
     }
     // SAFETY: caller guarantees `old_sid` points to a readable SID.
-    let old_len = unsafe { RtlLengthSid(old_sid) } as usize;
+    let old_len = unsafe { sid_length(old_sid) };
     // SAFETY: caller guarantees `new_sid` points to a readable SID.
-    let new_len = unsafe { RtlLengthSid(new_sid) } as usize;
+    let new_len = unsafe { sid_length(new_sid) };
     if old_len == 0 || old_len != new_len {
         return STATUS_INVALID_PARAMETER;
     }
@@ -1684,7 +1738,7 @@ pub(crate) unsafe extern "C" fn RtlReplaceSidInSd(
     let mut changes = 0u32;
     if !owner.is_null() {
         // SAFETY: non-null `owner` points to a readable SID inside `sd`.
-        let owner_len = unsafe { RtlLengthSid(owner.cast_mut().cast()) } as usize;
+        let owner_len = unsafe { sid_length(owner) };
         if owner_len == old_len {
             // SAFETY: `owner` is readable for `old_len` bytes inside `sd`.
             let matches = unsafe { crate::foreign::ForeignSlice::from_raw(owner, old_len) }
@@ -1698,7 +1752,7 @@ pub(crate) unsafe extern "C" fn RtlReplaceSidInSd(
     }
     if !group.is_null() {
         // SAFETY: non-null `group` points to a readable SID inside `sd`.
-        let group_len = unsafe { RtlLengthSid(group.cast_mut().cast()) } as usize;
+        let group_len = unsafe { sid_length(group) };
         if group_len == old_len {
             // SAFETY: `group` is readable for `old_len` bytes inside `sd`.
             let matches = unsafe { crate::foreign::ForeignSlice::from_raw(group, old_len) }
@@ -1833,7 +1887,8 @@ pub(crate) fn query_security_object(
     } else {
         return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
     };
-    let needed = filtered.len() as u32;
+    let needed = u32::try_from(filtered.len())
+        .map_err(|_| nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES))?;
     length_needed.write_opt(needed)?;
     if length < needed {
         return Err(nk_ntabi::nt_err!(STATUS_BUFFER_TOO_SMALL));
@@ -2065,7 +2120,7 @@ pub(crate) fn set_security_object(
     let (body, _) = handle::reference_for(handle.as_u64(), None, req_access, rq)?;
     let kblock = Copies::block(&captured.parts()).ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
     // SAFETY: `body` is referenced and `kblock` is a validated self-relative kernel SD.
-    let st = unsafe { ObSetSecurityObjectByPointer(body.cast(), information, kblock.cast()) };
+    let st = unsafe { set_object_security_by_pointer(body.cast(), information, kblock.cast()) };
     // SAFETY: pool block is uniquely owned and no longer referenced.
     unsafe { pool::free(kblock) }.ok();
     NtSuccess::from_status(st)
@@ -2088,8 +2143,8 @@ pub(crate) unsafe fn prepare_security_update(
     // SAFETY: caller guarantees `descriptor` points to a valid kernel security descriptor.
     let mut new = unsafe { capture_sd(descriptor, &rq)? };
     if !generic_mapping.is_null() {
-        // SAFETY: per the contract.
-        let mapping = unsafe { access::mapping_of(generic_mapping) };
+        // SAFETY: caller guarantees non-null `generic_mapping` points to a readable `GENERIC_MAPPING`.
+        let mapping = access::mapping_of_ref(&unsafe { generic_mapping.read_unaligned() });
         if (information & 0x0000_0008) != 0
             && let Some(ref sacl) = new.sacl
             && let Some(mapped) = nk_security::acl::applied(sacl, &mapping)
@@ -2304,8 +2359,7 @@ fn assign_created_sd_inner(
     let parent_copies = parent_sd.and_then(|psd| Copies::from_relative(psd.bytes()));
     let parent_parts = parent_copies.as_ref().map(Copies::parts);
     let explicit_parts = explicit.map(Copies::parts);
-    // SAFETY: `mapping` is a valid `&GENERIC_MAPPING`.
-    let generic_mapping = unsafe { access::mapping_of(mapping) };
+    let generic_mapping = access::mapping_of_ref(mapping);
     let assigned = nk_security::assign::assign_security(&nk_security::assign::Creation {
         parent: parent_parts.as_ref(),
         explicit: explicit_parts.as_ref(),
@@ -2394,7 +2448,14 @@ pub(crate) fn subject_has_traverse_privilege() -> bool {
 /// # Safety
 /// `object` is a referenced object; `descriptor` points to a security
 /// descriptor whose parts are where it says.
-pub(crate) unsafe extern "C" fn ObSetSecurityObjectByPointer(
+/// Apply `information` parts of `descriptor` to `object`, dispatching through
+/// its object type's `SecurityProcedure` when present and falling back to the
+/// default `ob::security` store otherwise.
+///
+/// # Safety
+/// `object` is a referenced object; `descriptor` points to a valid security
+/// descriptor.
+pub(crate) unsafe fn set_object_security_by_pointer(
     object: *mut c_void,
     information: u32,
     descriptor: *const c_void,
@@ -2405,14 +2466,14 @@ pub(crate) unsafe extern "C" fn ObSetSecurityObjectByPointer(
     }
     use crate::kcore::seh::{DriverCall, Guard};
     let body = object.cast::<u8>();
-    // SAFETY: per caller contract.
+    // SAFETY: caller guarantees `object` is a live referenced OB body.
     let ty = unsafe { ob_object::type_of(body) };
     let proc = ty.security_procedure();
     if proc.is_some() {
         let mut info = information;
         let mut len = 0u32;
         let mut obj_sd = core::ptr::null_mut();
-        // SAFETY: per caller contract; `body` is a live object of `ty`.
+        // SAFETY: `body` is a live object of `ty` and `descriptor` is valid per caller.
         return unsafe {
             proc.call(
                 (
@@ -2431,13 +2492,31 @@ pub(crate) unsafe extern "C" fn ObSetSecurityObjectByPointer(
             .unwrap_or(STATUS_INVALID_PARAMETER)
         };
     }
-    // SAFETY: per caller contract.
+    // SAFETY: `body` and `descriptor` are valid per caller.
     match unsafe {
         set_default_object_security(body, information, descriptor, ty.generic_mapping())
     } {
         Ok(_) => STATUS_SUCCESS,
         Err(status) => status,
     }
+}
+
+/// [`ObSetSecurityObjectByPointer`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-obsetsecurityobjectbypointer):
+/// set security descriptor parts on `object` directly by object pointer.
+///
+/// # Safety
+/// `object` is a referenced object; `descriptor` points to a security
+/// descriptor whose parts are where it says.
+#[deprecated(
+    note = "NT export shim; interior code must call `security::set_object_security_by_pointer`"
+)]
+pub(crate) unsafe extern "C" fn ObSetSecurityObjectByPointer(
+    object: *mut c_void,
+    information: u32,
+    descriptor: *const c_void,
+) -> NTSTATUS {
+    // SAFETY: per the contract.
+    unsafe { set_object_security_by_pointer(object, information, descriptor) }
 }
 
 /// Build Windows' default self-relative device security descriptor in a pool
@@ -2448,39 +2527,25 @@ pub(crate) fn default_device_sd() -> Option<*mut u8> {
     let map = nk_ntabi::io::FILE_GENERIC_MAPPING;
     let all = map.GenericAll;
     let read_exec = map.GenericRead | map.GenericExecute;
-    let mut acl = [0u8; 72];
-    let mut sd = core::mem::MaybeUninit::<SECURITY_DESCRIPTOR>::zeroed();
-    let table = SeExports.0.table();
-    // SAFETY: `SeExports` is an immutable static export table initialized for kernel lifetime.
-    let exports = unsafe { &*table };
-    let sd_ptr = sd.as_mut_ptr();
-    // SAFETY: `sd_ptr` points to local `MaybeUninit<SECURITY_DESCRIPTOR>`.
-    if unsafe { RtlCreateSecurityDescriptor(sd_ptr, 1) } != STATUS_SUCCESS {
-        return None;
-    }
-    // SAFETY: `acl` is a local 72-byte buffer.
-    if unsafe { sid::RtlCreateAcl(acl.as_mut_ptr().cast(), acl.len() as u32, 2) } != STATUS_SUCCESS
-    {
-        return None;
-    }
-    // SAFETY: `acl` is an initialized local ACL; `SeLocalSystemSid` is a static well-known SID.
-    let _ = unsafe { RtlAddAccessAllowedAce(acl.as_mut_ptr(), 2, all, exports.SeLocalSystemSid) };
-    // SAFETY: `acl` is an initialized local ACL; `SeAliasAdminsSid` is a static well-known SID.
-    let _ = unsafe { RtlAddAccessAllowedAce(acl.as_mut_ptr(), 2, all, exports.SeAliasAdminsSid) };
-    // SAFETY: `acl` is an initialized local ACL; `SeWorldSid` is a static well-known SID.
-    let _ = unsafe { RtlAddAccessAllowedAce(acl.as_mut_ptr(), 2, read_exec, exports.SeWorldSid) };
-    // SAFETY: `sd_ptr` is an initialized local absolute SD; `SeLocalSystemSid` is a static SID.
-    let _ = unsafe {
-        RtlSetOwnerSecurityDescriptor(sd_ptr, exports.SeLocalSystemSid.cast_mut().cast(), 0)
-    };
-    // SAFETY: `sd_ptr` is an initialized local absolute SD; `SeLocalSystemSid` is a static SID.
-    let _ = unsafe {
-        RtlSetGroupSecurityDescriptor(sd_ptr, exports.SeLocalSystemSid.cast_mut().cast(), 0)
-    };
-    // SAFETY: `sd_ptr` and `acl` are initialized local buffers.
-    let _ = unsafe { RtlSetDaclSecurityDescriptor(sd_ptr, 1, acl.as_mut_ptr().cast(), 0) };
-    // SAFETY: `sd_ptr` is a fully initialized local absolute SD whose SIDs and DACL live until return.
-    unsafe { capture(sd_ptr.cast()) }
+    const DEFAULT_DACL_LEN: usize = 72;
+    const DEFAULT_DACL_LEN_U16: u16 = 72;
+    let mut acl = [0u8; DEFAULT_DACL_LEN];
+    acl[0] = nk_security::ACL_REVISION;
+    acl[2..4].copy_from_slice(&DEFAULT_DACL_LEN_U16.to_le_bytes());
+    let rev = u32::from(nk_security::ACL_REVISION);
+    nk_security::add_access_allowed(&mut acl, rev, all, &nk_security::token::LOCAL_SYSTEM).ok()?;
+    nk_security::add_access_allowed(&mut acl, rev, all, &nk_security::token::ADMINISTRATORS)
+        .ok()?;
+    nk_security::add_access_allowed(&mut acl, rev, read_exec, &nk_security::token::WORLD).ok()?;
+    let parts = nk_security::Parts::try_from_slices(
+        nk_security::SE_DACL_PRESENT,
+        Some(&nk_security::token::LOCAL_SYSTEM),
+        Some(&nk_security::token::LOCAL_SYSTEM),
+        None,
+        Some(&acl),
+    )
+    .ok()?;
+    Copies::block(&parts)
 }
 
 /// A self-relative copy of a descriptor, in a pool block the caller
@@ -2597,18 +2662,17 @@ pub(crate) unsafe extern "C" fn SeAssignSecurityEx(
     _auto_inherit_flags: u32,
     subject_context: *mut nk_ntabi::se::SECURITY_SUBJECT_CONTEXT,
     generic_mapping: *const nk_ntabi::ob::GENERIC_MAPPING,
-    pool_type: u32,
+    _pool_type: u32,
 ) -> NTSTATUS {
-    // SAFETY: forwarded to `SeAssignSecurity`.
+    // SAFETY: forwarded to `assign_security_raw`.
     unsafe {
-        descriptor::SeAssignSecurity(
+        descriptor::assign_security_raw(
             parent_descriptor,
             explicit_descriptor,
             new_descriptor,
-            is_directory_object,
+            is_directory_object != 0,
             subject_context,
             generic_mapping,
-            pool_type,
         )
     }
 }
@@ -2630,8 +2694,9 @@ pub(crate) unsafe extern "C" fn SeConvertStringSecurityDescriptorToSecurityDescr
     }
     // Allocate a valid self-relative permissive SECURITY_DESCRIPTOR (20 bytes:
     // Revision=1, Control=SE_SELF_RELATIVE|SE_DACL_PRESENT, zero offsets -> null DACL).
-    let size = 20usize;
-    let buf = crate::memory::pool::alloc_zeroed(size, u32::from_le_bytes(*b"SdNK"));
+    const EMPTY_SD_SIZE: usize = 20;
+    const EMPTY_SD_SIZE_U32: u32 = 20;
+    let buf = crate::memory::pool::alloc_zeroed(EMPTY_SD_SIZE, u32::from_le_bytes(*b"SdNK"));
     if buf.is_null() {
         return STATUS_INSUFFICIENT_RESOURCES;
     }
@@ -2644,7 +2709,7 @@ pub(crate) unsafe extern "C" fn SeConvertStringSecurityDescriptorToSecurityDescr
     unsafe { security_descriptor.write_unaligned(buf.cast()) };
     if !security_descriptor_size.is_null() {
         // SAFETY: caller guarantees non-null `security_descriptor_size` is writable.
-        unsafe { security_descriptor_size.write_unaligned(size as u32) };
+        unsafe { security_descriptor_size.write_unaligned(EMPTY_SD_SIZE_U32) };
     }
     STATUS_SUCCESS
 }
@@ -2704,10 +2769,15 @@ pub(crate) unsafe extern "C" fn SeQueryAuthenticationIdToken(
         return STATUS_INVALID_PARAMETER;
     };
     let luid = tok.authentication_id;
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "extracts low 32 bits of 64-bit authentication LUID into LUID::LowPart"
+    )]
+    let low_part = luid as u32;
     // SAFETY: per the contract.
     unsafe {
         authentication_id.write_unaligned(nk_ntabi::se::LUID {
-            LowPart: luid as u32,
+            LowPart: low_part,
             HighPart: (luid >> 32) as i32,
         });
     }

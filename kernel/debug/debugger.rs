@@ -30,10 +30,7 @@ static POWER_HANDLERS: SpinLock<Handlers> = SpinLock::new(Rank::TableLeaf, Handl
 /// `old_irql` points to room for an IRQL; the caller is at or below
 /// `DISPATCH_LEVEL` and does not hold the lock.
 pub(crate) unsafe extern "C" fn KdAcquireDebuggerLock(old_irql: *mut u8) {
-    // SAFETY: `DEBUGGER_LOCK` is an initialized static spin lock.
-    let old = unsafe {
-        kspin::KeAcquireSpinLockRaiseToDpc(core::ptr::from_ref(&DEBUGGER_LOCK).cast_mut())
-    };
+    let old = kspin::acquire_global(&DEBUGGER_LOCK);
     // SAFETY: `old_irql` points to room for an IRQL per the contract.
     unsafe { old_irql.write(old) };
 }
@@ -45,8 +42,7 @@ pub(crate) unsafe extern "C" fn KdAcquireDebuggerLock(old_irql: *mut u8) {
 /// The caller holds the lock, taken with `KdAcquireDebuggerLock`, which
 /// gave it `old_irql`.
 pub(crate) unsafe extern "C" fn KdReleaseDebuggerLock(old_irql: u8) {
-    // SAFETY: per the contract.
-    unsafe { kspin::KeReleaseSpinLock(core::ptr::from_ref(&DEBUGGER_LOCK).cast_mut(), old_irql) };
+    kspin::release_global(&DEBUGGER_LOCK, old_irql, "KdReleaseDebuggerLock");
 }
 
 /// [`KdDisableDebugger`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kddisabledebugger):

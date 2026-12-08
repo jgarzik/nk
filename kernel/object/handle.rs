@@ -29,8 +29,8 @@ use nk_object::handles::{Attributes, HandleError, Handles, Mode};
 
 /// `NtCurrentThread()` and `NtCurrentProcess()`: not entries of any
 /// table, they name whichever thread uses them and its process.
-const CURRENT_THREAD: u64 = -2i64 as u64;
-const CURRENT_PROCESS: u64 = -1i64 as u64;
+const CURRENT_THREAD: u64 = (-2i64).cast_unsigned();
+const CURRENT_PROCESS: u64 = (-1i64).cast_unsigned();
 /// What they are good for: everything (`THREAD_ALL_ACCESS`,
 /// `PROCESS_ALL_ACCESS`).
 const ALL_ACCESS: u32 = 0x001F_FFFF;
@@ -436,9 +436,11 @@ pub(crate) use selftest_api::*;
 /// Number of open handles in `process`'s handle table.
 pub(crate) fn process_handle_count(process: &crate::process::process::Process) -> u32 {
     if process.is_system() {
-        return TABLE.count() as u32;
+        return u32::try_from(TABLE.count()).unwrap_or(u32::MAX);
     }
-    process.object_table().map_or(0, |t| t.count() as u32)
+    process
+        .object_table()
+        .map_or(0, |t| u32::try_from(t.count()).unwrap_or(u32::MAX))
 }
 
 fn status(error: HandleError) -> NTSTATUS {
@@ -1322,9 +1324,9 @@ pub(crate) unsafe fn reference_in(
     // Windows 10 token pseudo-handles (`-4` = current process token, `-5` =
     // current thread token, `-6` = effective token) grant ONLY
     // `TOKEN_QUERY | TOKEN_QUERY_SOURCE` (`0x0018`) in the current process.
-    const CURRENT_PROCESS_TOKEN: u64 = (-4isize) as u64;
-    const CURRENT_THREAD_TOKEN: u64 = (-5isize) as u64;
-    const CURRENT_THREAD_EFFECTIVE_TOKEN: u64 = (-6isize) as u64;
+    const CURRENT_PROCESS_TOKEN: u64 = (-4i64).cast_unsigned();
+    const CURRENT_THREAD_TOKEN: u64 = (-5i64).cast_unsigned();
+    const CURRENT_THREAD_EFFECTIVE_TOKEN: u64 = (-6i64).cast_unsigned();
     const TOKEN_PSEUDO_GRANTED: u32 = 0x0018;
     const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
     let eff_process = if process.is_null() {
@@ -1585,6 +1587,36 @@ pub(crate) extern "C" fn ObIsKernelHandle(handle: nk_ntabi::ob::Handle) -> u8 {
     )
 }
 
+/// Look up `handle` in the current process and validate access for `mode`.
+fn reference_by_handle_inner(
+    handle: nk_ntabi::ob::Handle,
+    desired_access: u32,
+    wanted: Option<&ObjectType>,
+    mode: crate::syscall::capture::PreviousMode,
+) -> Result<(ObRef, [u32; 2]), NTSTATUS> {
+    let wanted_ptr = wanted.map(core::ptr::from_ref);
+    // SAFETY: `mode` is the caller-supplied `PreviousMode`.
+    let rq = unsafe { Requestor::from_mode(mode) };
+    // SAFETY: current process is live for the duration of the call.
+    let (body, information) = unsafe {
+        reference_in(
+            current_process(),
+            handle.as_u64(),
+            wanted_ptr,
+            desired_access,
+            &rq,
+        )
+    }?;
+    let mut attributes = 0;
+    if information.attributes.inherit {
+        attributes |= OBJ_INHERIT;
+    }
+    if information.attributes.protect_from_close {
+        attributes |= OBJ_PROTECT_CLOSE;
+    }
+    Ok((body, [attributes, information.granted]))
+}
+
 /// [`ObReferenceObjectByHandle`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-obreferenceobjectbyhandle).
 /// The desired access is checked against the handle's for `UserMode`
 /// and ignored for `KernelMode`.
@@ -1603,45 +1635,23 @@ pub(crate) unsafe extern "C" fn ObReferenceObjectByHandle(
     if object.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    let wanted = (!object_type.is_null()).then_some(object_type);
-    // SAFETY: `access_mode` is the caller-supplied `KPROCESSOR_MODE`.
-    let rq = unsafe {
-        Requestor::from_mode(crate::syscall::capture::PreviousMode::from_raw(access_mode))
+    // SAFETY: per the contract, `object_type` is null or a valid `ObjectType`.
+    let wanted = (!object_type.is_null()).then(|| unsafe { &*object_type });
+    let mode = crate::syscall::capture::PreviousMode::from_raw(access_mode);
+    let (ptr, info, status) = match reference_by_handle_inner(handle, desired_access, wanted, mode)
+    {
+        Ok((body, info)) => (body.into_raw().cast(), Some(info), STATUS_SUCCESS),
+        Err(status) => (core::ptr::null_mut(), None, status),
     };
-    // SAFETY: current process is live for the duration of the call.
-    match unsafe {
-        reference_in(
-            current_process(),
-            handle.as_u64(),
-            wanted,
-            desired_access,
-            &rq,
-        )
-    } {
-        Ok((body, information)) => {
-            let mut attributes = 0;
-            if information.attributes.inherit {
-                attributes |= OBJ_INHERIT;
-            }
-            if information.attributes.protect_from_close {
-                attributes |= OBJ_PROTECT_CLOSE;
-            }
-            // SAFETY: caller guarantees `object` is writable.
-            // The driver's reference now.
-            unsafe { object.write_unaligned(body.into_raw().cast()) };
-            if !handle_information.is_null() {
-                // SAFETY: caller guarantees non-null `handle_information` is writable.
-                // `HandleAttributes`, then `GrantedAccess`.
-                unsafe { handle_information.write_unaligned([attributes, information.granted]) };
-            }
-            STATUS_SUCCESS
-        }
-        Err(status) => {
-            // SAFETY: per the contract, `object` is writable.
-            unsafe { object.write_unaligned(core::ptr::null_mut()) };
-            status
-        }
+    // SAFETY: caller guarantees `object` is writable.
+    unsafe { object.write_unaligned(ptr) };
+    if let Some(info) = info
+        && !handle_information.is_null()
+    {
+        // SAFETY: caller guarantees non-null `handle_information` is writable.
+        unsafe { handle_information.write_unaligned(info) };
     }
+    status
 }
 
 /// [`ObReferenceObjectByHandleWithTag`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-obreferenceobjectbyhandlewithtag):
@@ -1659,17 +1669,26 @@ pub(crate) unsafe extern "C" fn ObReferenceObjectByHandleWithTag(
     object: *mut *mut c_void,
     handle_information: *mut [u32; 2],
 ) -> NTSTATUS {
-    // SAFETY: per the contract.
-    unsafe {
-        ObReferenceObjectByHandle(
-            handle,
-            desired_access,
-            object_type,
-            access_mode,
-            object,
-            handle_information,
-        )
+    if object.is_null() {
+        return STATUS_INVALID_PARAMETER;
     }
+    // SAFETY: per the contract, `object_type` is null or a valid `ObjectType`.
+    let wanted = (!object_type.is_null()).then(|| unsafe { &*object_type });
+    let mode = crate::syscall::capture::PreviousMode::from_raw(access_mode);
+    let (ptr, info, status) = match reference_by_handle_inner(handle, desired_access, wanted, mode)
+    {
+        Ok((body, info)) => (body.into_raw().cast(), Some(info), STATUS_SUCCESS),
+        Err(status) => (core::ptr::null_mut(), None, status),
+    };
+    // SAFETY: caller guarantees `object` is writable.
+    unsafe { object.write_unaligned(ptr) };
+    if let Some(info) = info
+        && !handle_information.is_null()
+    {
+        // SAFETY: caller guarantees non-null `handle_information` is writable.
+        unsafe { handle_information.write_unaligned(info) };
+    }
+    status
 }
 
 /// [`ObOpenObjectByPointer`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-obopenobjectbypointer):
@@ -1774,6 +1793,25 @@ pub(crate) unsafe extern "C" fn ObOpenObjectByPointer(
             status
         }
     }
+}
+
+/// Open a kernel handle (`OBJ_KERNEL_HANDLE`, `KernelMode`) for a referenced
+/// `SafeBody` object.
+pub(crate) fn open_kernel_handle<T: object::SafeBody>(
+    obj: &ObRef<T>,
+    desired_access: u32,
+) -> Result<nk_ntabi::ob::Handle, NTSTATUS> {
+    let granted = T::TYPE.resolve_access(desired_access);
+    let opened = obj.open_handle_with_reason(
+        granted,
+        Attributes {
+            inherit: false,
+            protect_from_close: false,
+        },
+        true,
+        1, /* ObOpenHandle */
+    )?;
+    Ok(nk_ntabi::ob::Handle::from_u64(opened))
 }
 
 /// [`ObFindHandleForObject`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-obfindhandleforobject):
@@ -1900,7 +1938,8 @@ mod embedded_tests {
         // SAFETY: releases one of the references acquired above.
         let d1 = unsafe { object::ObfDereferenceObject(body.cast()) };
         // SAFETY: releases the second reference acquired above.
-        let d2 = unsafe { object::dereference(body) } as isize;
+        let d2 = isize::try_from(unsafe { object::dereference(body) })
+            .map_err(|_| "reference count overflow")?;
         let down = [d1, d2];
         if up != [2, 3] || down != [2, 1] {
             return Err("reference counts did not go 2, 3, 2, 1");
@@ -1963,7 +2002,7 @@ mod embedded_tests {
         SHARED.store(shared, Ordering::Release);
         SHARED_WRONG.store(0, Ordering::Relaxed);
         let processors = crate::kcore::smp::online_count();
-        let threads = processors.max(2) as u32;
+        let threads = u32::try_from(processors.max(2)).unwrap_or(u32::MAX);
         for n in 0..threads as usize {
             thread::create(body, 0, thread::NORMAL_PRIORITY, 1 << (n % processors))?;
         }
@@ -2284,13 +2323,14 @@ mod embedded_tests {
         // Generic rights are granted as what they mean for the type: a
         // key's `GENERIC_READ` is `KEY_READ`.
         let path: alloc::vec::Vec<u16> = "\\Registry\\Machine".encode_utf16().collect();
+        let path_len = u16::try_from(path.len() * 2).map_err(|_| "path length overflow")?;
         let name = nk_ntabi::io::UNICODE_STRING {
-            Length: (path.len() * 2) as u16,
-            MaximumLength: (path.len() * 2) as u16,
+            Length: path_len,
+            MaximumLength: path_len,
             Buffer: path.as_ptr().cast_mut(),
         };
         let attributes = nk_ntabi::ob::OBJECT_ATTRIBUTES {
-            Length: size_of::<nk_ntabi::ob::OBJECT_ATTRIBUTES>() as u32,
+            Length: u32::try_from(size_of::<nk_ntabi::ob::OBJECT_ATTRIBUTES>()).unwrap_or(u32::MAX),
             RootDirectory: core::ptr::null_mut(),
             ObjectName: &raw const name,
             Attributes: 0x240,

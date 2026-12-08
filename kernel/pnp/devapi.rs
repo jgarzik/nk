@@ -14,7 +14,6 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 use nk_ntabi::io::{
     DEVICE_OBJECT, IRP, IRP_MJ_CLEANUP, IRP_MJ_CLOSE, IRP_MJ_CREATE, IRP_MJ_DEVICE_CONTROL,
-    UNICODE_STRING,
 };
 use nk_ntabi::pnp::DEVPROPKEY;
 use nk_ntabi::status::{
@@ -157,7 +156,7 @@ impl<'s> Caller<'s> {
         if !(2..=4096).contains(&len) || (len & 1) != 0 {
             return Err(STATUS_INVALID_PARAMETER);
         }
-        let src = core::ptr::with_exposed_provenance::<u8>(ptr as usize);
+        let src = core::ptr::with_exposed_provenance::<u8>(crate::rt::usize_from_u64(ptr));
         // SAFETY: `ptr` and `byte_len` come exclusively from `self.in_buf`,
         // single-fetched from the IOCTL input block under `self.rq`.
         let raw = unsafe { self.rq.nested_in_buf(src, len) }.capture_all()?;
@@ -182,7 +181,7 @@ impl<'s> Caller<'s> {
         }
         let mut hdr = [0u8; 8];
         hdr[0..4].copy_from_slice(&8u32.to_le_bytes());
-        hdr[4..8].copy_from_slice(&(status as u32).to_le_bytes());
+        hdr[4..8].copy_from_slice(&status.cast_unsigned().to_le_bytes());
         if self.out.copy_from_slice(&hdr).is_err() {
             return (STATUS_INVALID_PARAMETER, 0);
         }
@@ -195,7 +194,7 @@ impl<'s> Caller<'s> {
         }
         let mut hdr = [0u8; 12];
         hdr[0..4].copy_from_slice(&12u32.to_le_bytes());
-        hdr[4..8].copy_from_slice(&(status as u32).to_le_bytes());
+        hdr[4..8].copy_from_slice(&status.cast_unsigned().to_le_bytes());
         hdr[8..12].copy_from_slice(&depth.to_le_bytes());
         if self.out.copy_from_slice(&hdr).is_err() {
             return (STATUS_INVALID_PARAMETER, 0);
@@ -209,7 +208,7 @@ impl<'s> Caller<'s> {
         }
         let mut hdr = [0u8; 16];
         hdr[0..4].copy_from_slice(&16u32.to_le_bytes());
-        hdr[4..8].copy_from_slice(&(status as u32).to_le_bytes());
+        hdr[4..8].copy_from_slice(&status.cast_unsigned().to_le_bytes());
         hdr[8..16].copy_from_slice(&handle.to_le_bytes());
         if self.out.copy_from_slice(&hdr).is_err() {
             return (STATUS_INVALID_PARAMETER, 0);
@@ -229,10 +228,10 @@ impl<'s> Caller<'s> {
         }
         let mut hdr = [0u8; 20];
         hdr[0..4].copy_from_slice(&20u32.to_le_bytes());
-        hdr[4..8].copy_from_slice(&(status as u32).to_le_bytes());
+        hdr[4..8].copy_from_slice(&status.cast_unsigned().to_le_bytes());
         hdr[8..12].copy_from_slice(&dev_status.to_le_bytes());
         hdr[12..16].copy_from_slice(&problem.to_le_bytes());
-        hdr[16..20].copy_from_slice(&(problem_status as u32).to_le_bytes());
+        hdr[16..20].copy_from_slice(&problem_status.cast_unsigned().to_le_bytes());
         if self.out.copy_from_slice(&hdr).is_err() {
             return (STATUS_INVALID_PARAMETER, 0);
         }
@@ -243,11 +242,12 @@ impl<'s> Caller<'s> {
         if self.out.is_null() || self.out_len < 20 {
             return (STATUS_BUFFER_TOO_SMALL, 0);
         }
+        let data_len = u32::try_from(data.len()).unwrap_or(u32::MAX);
         if !nt_success(status) {
             let mut hdr = [0u8; 20];
             hdr[0..4].copy_from_slice(&20u32.to_le_bytes());
-            hdr[4..8].copy_from_slice(&(status as u32).to_le_bytes());
-            hdr[8..12].copy_from_slice(&(data.len() as u32).to_le_bytes());
+            hdr[4..8].copy_from_slice(&status.cast_unsigned().to_le_bytes());
+            hdr[8..12].copy_from_slice(&data_len.to_le_bytes());
             hdr[12..16].copy_from_slice(&kind.to_le_bytes());
             if self.out.copy_from_slice(&hdr).is_err() {
                 return (STATUS_INVALID_PARAMETER, 0);
@@ -258,8 +258,8 @@ impl<'s> Caller<'s> {
         if avail < data.len() {
             let mut hdr = [0u8; 20];
             hdr[0..4].copy_from_slice(&20u32.to_le_bytes());
-            hdr[4..8].copy_from_slice(&(STATUS_BUFFER_TOO_SMALL as u32).to_le_bytes());
-            hdr[8..12].copy_from_slice(&(data.len() as u32).to_le_bytes());
+            hdr[4..8].copy_from_slice(&STATUS_BUFFER_TOO_SMALL.cast_unsigned().to_le_bytes());
+            hdr[8..12].copy_from_slice(&data_len.to_le_bytes());
             hdr[12..16].copy_from_slice(&kind.to_le_bytes());
             if self.out.copy_from_slice(&hdr).is_err() {
                 return (STATUS_INVALID_PARAMETER, 0);
@@ -268,8 +268,8 @@ impl<'s> Caller<'s> {
         }
         let mut hdr = [0u8; 16];
         hdr[0..4].copy_from_slice(&20u32.to_le_bytes());
-        hdr[4..8].copy_from_slice(&(STATUS_SUCCESS as u32).to_le_bytes());
-        hdr[8..12].copy_from_slice(&(data.len() as u32).to_le_bytes());
+        hdr[4..8].copy_from_slice(&STATUS_SUCCESS.cast_unsigned().to_le_bytes());
+        hdr[8..12].copy_from_slice(&data_len.to_le_bytes());
         hdr[12..16].copy_from_slice(&kind.to_le_bytes());
         if self.out.copy_from_slice(&hdr).is_err() {
             return (STATUS_INVALID_PARAMETER, 0);
@@ -286,7 +286,7 @@ impl<'s> Caller<'s> {
         }
         let mut hdr = [0u8; 20];
         hdr[0..4].copy_from_slice(&20u32.to_le_bytes());
-        hdr[4..8].copy_from_slice(&(status as u32).to_le_bytes());
+        hdr[4..8].copy_from_slice(&status.cast_unsigned().to_le_bytes());
         hdr[8..12].copy_from_slice(&veto_type.to_le_bytes());
         if self.out.copy_from_slice(&hdr).is_err() {
             return (STATUS_INVALID_PARAMETER, 0);
@@ -1054,7 +1054,7 @@ fn handle_set_object_property(caller: Caller<'_>) -> (NTSTATUS, usize) {
         // IOCTL input block; probed/fault-copied for `UserMode`.
         match unsafe {
             caller.rq.nested_in_buf(
-                core::ptr::with_exposed_provenance(data_ptr as usize),
+                core::ptr::with_exposed_provenance(crate::rt::usize_from_u64(data_ptr)),
                 data_len as usize,
             )
         }
@@ -1346,11 +1346,16 @@ unsafe extern "C" fn ioctl(_dev: *mut DEVICE_OBJECT, req: *mut IRP) -> NTSTATUS 
     let (code, in_len, out_len, type3_in, file_obj) = match irp.current_location() {
         Some(loc) => {
             let params = loc.parameters();
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "DeviceIoControl IoControlCode/InputBufferLength/OutputBufferLength occupy the low 32 bits of each IO_STACK_LOCATION parameter slot"
+            )]
+            let (code, in_len, out_len) = (params[2] as u32, params[1] as u32, params[0] as u32);
             (
-                params[2] as u32,
-                params[1] as u32,
-                params[0] as u32,
-                core::ptr::with_exposed_provenance::<u8>(params[3] as usize),
+                code,
+                in_len,
+                out_len,
+                core::ptr::with_exposed_provenance::<u8>(crate::rt::usize_from_u64(params[3])),
                 loc.file_object() as usize,
             )
         }
@@ -1487,28 +1492,12 @@ pub(crate) fn init() -> Result<(), &'static str> {
     })
     .map_err(|_| "DeviceApi driver object could not be made")?;
 
-    let mut wide: Vec<u16> = "\\Device\\DeviceApi".encode_utf16().collect();
-    let name = UNICODE_STRING {
-        Length: (wide.len() * 2) as u16,
-        MaximumLength: (wide.len() * 2) as u16,
-        Buffer: wide.as_mut_ptr(),
-    };
-    let mut dev = core::ptr::null_mut();
-    // SAFETY: `drv` is a live driver object; `name` is valid for the call.
-    let st = unsafe {
-        device::IoCreateDevice(
-            drv,
-            0,
-            &raw const name,
-            FILE_DEVICE_UNKNOWN,
-            0,
-            0,
-            &raw mut dev,
-        )
-    };
-    if !nt_success(st) || dev.is_null() {
+    let wide: Vec<u16> = "\\Device\\DeviceApi".encode_utf16().collect();
+    // SAFETY: `drv` is a live driver object.
+    let Ok(dev) = (unsafe { device::create_device(drv, 0, &wide, FILE_DEVICE_UNKNOWN, 0, false) })
+    else {
         return Err("\\Device\\DeviceApi could not be created");
-    }
+    };
     // Clear `DO_DEVICE_INITIALIZING` so user-mode opens succeed immediately.
     // SAFETY: `dev` was just created by `IoCreateDevice`.
     unsafe {

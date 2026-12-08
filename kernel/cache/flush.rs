@@ -400,6 +400,10 @@ pub(crate) fn flush_scm(
                 from = run.page + run.pages;
                 left = left.saturating_sub(run.pages);
                 let run_offset = run.page * page;
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "run.pages <= RUN_PAGES (16), so run.pages * PAGE_SIZE <= 64 KiB"
+                )]
                 let run_length = (run.pages * page) as u32;
                 seh::drop_on_unwind(
                     BitmapRunGuard {
@@ -481,7 +485,7 @@ pub(crate) unsafe extern "C" fn CcFlushCache(
         None
     } else {
         // SAFETY: `offset` is a non-null readable `LARGE_INTEGER` pointer from `CcFlushCache`.
-        Some((unsafe { offset.read_unaligned() as u64 }, length))
+        Some((unsafe { offset.read_unaligned() }.cast_unsigned(), length))
     };
     let result = match sop {
         Some(sop) => flush_sop(sop, range),

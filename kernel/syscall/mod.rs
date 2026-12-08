@@ -3070,16 +3070,15 @@ pub(crate) unsafe fn dispatch(index: u32, args: &[usize; MAX_SYSCALL_ARGS]) -> N
 /// Exercise `ExGetPreviousMode`, `with_user_previous_mode`, `Zw*` thunk mode
 /// switching, and out-of-range SSDT dispatch.
 pub(crate) fn self_test() -> Result<(), &'static str> {
-    use crate::kcore::thread::ExGetPreviousMode;
     use crate::testhooks::with_user_previous_mode;
     use nk_ntabi::io::{KERNEL_MODE, USER_MODE};
     use nk_ntabi::status::STATUS_INVALID_HANDLE;
 
-    if ExGetPreviousMode() != KERNEL_MODE {
+    if crate::kcore::thread::previous_mode().as_i8() != KERNEL_MODE {
         return Err("kernel thread PreviousMode did not start as KernelMode");
     }
     with_user_previous_mode(|| {
-        if ExGetPreviousMode() != USER_MODE {
+        if crate::kcore::thread::previous_mode().as_i8() != USER_MODE {
             return Err("with_user_previous_mode did not switch mode");
         }
         // Calling a Zw* thunk from UserMode must enter Nt* with KernelMode and
@@ -3088,12 +3087,12 @@ pub(crate) fn self_test() -> Result<(), &'static str> {
         if status != STATUS_INVALID_HANDLE {
             return Err("ZwClose on an invalid handle did not return STATUS_INVALID_HANDLE");
         }
-        if ExGetPreviousMode() != USER_MODE {
+        if crate::kcore::thread::previous_mode().as_i8() != USER_MODE {
             return Err("ZwClose did not restore PreviousMode on return");
         }
         Ok(())
     })?;
-    if ExGetPreviousMode() != KERNEL_MODE {
+    if crate::kcore::thread::previous_mode().as_i8() != KERNEL_MODE {
         return Err("with_user_previous_mode did not restore KernelMode");
     }
     let zeros = [0usize; MAX_SYSCALL_ARGS];
