@@ -195,15 +195,15 @@ pub(crate) unsafe extern "C" fn IoVolumeDeviceToGuidPath(
     if buffer.is_null() {
         return STATUS_INSUFFICIENT_RESOURCES;
     }
-    // SAFETY: `buffer` is freshly allocated for `link.len()` UTF-16 units; `path` is writable per contract.
-    unsafe {
-        core::ptr::copy_nonoverlapping(link.as_ptr(), buffer, link.len());
-        path.write(UNICODE_STRING {
-            Length: (link.len() * 2) as u16,
-            MaximumLength: (link.len() * 2) as u16,
-            Buffer: buffer,
-        });
-    }
+    // SAFETY: `buffer` is freshly allocated for `link.len()` UTF-16 units and does not overlap `link`.
+    unsafe { core::ptr::copy_nonoverlapping(link.as_ptr(), buffer, link.len()) };
+    let out = UNICODE_STRING {
+        Length: (link.len() * 2) as u16,
+        MaximumLength: (link.len() * 2) as u16,
+        Buffer: buffer,
+    };
+    // SAFETY: caller guarantees `path` points to writable `UNICODE_STRING` storage.
+    unsafe { path.write(out) };
     STATUS_SUCCESS
 }
 
@@ -242,51 +242,53 @@ pub(crate) unsafe extern "C" fn IoVolumeDeviceToDosName(
     if volume.is_null() || dos_name.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    // SAFETY: per the contract.
-    unsafe {
-        let vol = DevPtr::from_raw(volume);
-        if !matches!(vol.device_type(), 0x02 | 0x07 | 0x1F | 0x24) {
-            return STATUS_INVALID_PARAMETER;
-        }
-        let mut output = [0u8; 0x200];
-        let (status, _) = control(&vol, IOCTL_MOUNTDEV_QUERY_DEVICE_NAME, &[], &mut output);
-        if !nt_success(status) {
-            return status;
-        }
-        let length = usize::from(u16::from_le_bytes([output[0], output[1]]).min(0x1FE));
-        let name: Vec<u16> = output[2..2 + length]
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|&b| u16::from_le_bytes(b))
-            .collect();
-        let chosen = match dos_name_of(&name) {
-            Ok(dos) => dos,
-            Err(_) => match guid_path_of(&name) {
-                Ok(mut guid) => {
-                    // Convert `\??\Volume{...}` to `\\?\Volume{...}` per Windows.
-                    if guid.len() >= 4 && guid[0] == u16::from(b'\\') && guid[1] == u16::from(b'?')
-                    {
-                        guid[1] = u16::from(b'\\');
-                        guid[2] = u16::from(b'?');
-                    }
-                    guid
-                }
-                Err(st) => return st,
-            },
-        };
-        let bytes = (chosen.len() + 1) * 2;
-        let buffer = pool::alloc(bytes, TAG).cast::<u16>();
-        if buffer.is_null() {
-            return STATUS_INSUFFICIENT_RESOURCES;
-        }
-        core::ptr::copy_nonoverlapping(chosen.as_ptr(), buffer, chosen.len());
-        buffer.add(chosen.len()).write(0);
-        dos_name.write(UNICODE_STRING {
-            Length: (chosen.len() * 2) as u16,
-            MaximumLength: bytes as u16,
-            Buffer: buffer,
-        });
-        STATUS_SUCCESS
+    // SAFETY: caller guarantees `volume` points to a live `DEVICE_OBJECT`.
+    let vol = unsafe { DevPtr::from_raw(volume) };
+    if !matches!(vol.device_type(), 0x02 | 0x07 | 0x1F | 0x24) {
+        return STATUS_INVALID_PARAMETER;
     }
+    let mut output = [0u8; 0x200];
+    let (status, _) = control(&vol, IOCTL_MOUNTDEV_QUERY_DEVICE_NAME, &[], &mut output);
+    if !nt_success(status) {
+        return status;
+    }
+    let length = usize::from(u16::from_le_bytes([output[0], output[1]]).min(0x1FE));
+    let name: Vec<u16> = output[2..2 + length]
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&b| u16::from_le_bytes(b))
+        .collect();
+    let chosen = match dos_name_of(&name) {
+        Ok(dos) => dos,
+        Err(_) => match guid_path_of(&name) {
+            Ok(mut guid) => {
+                // Convert `\??\Volume{...}` to `\\?\Volume{...}` per Windows.
+                if guid.len() >= 4 && guid[0] == u16::from(b'\\') && guid[1] == u16::from(b'?') {
+                    guid[1] = u16::from(b'\\');
+                    guid[2] = u16::from(b'?');
+                }
+                guid
+            }
+            Err(st) => return st,
+        },
+    };
+    let bytes = (chosen.len() + 1) * 2;
+    let buffer = pool::alloc(bytes, TAG).cast::<u16>();
+    if buffer.is_null() {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    // SAFETY: `buffer` is freshly allocated for `chosen.len() + 1` UTF-16 units and does not overlap `chosen`.
+    unsafe { core::ptr::copy_nonoverlapping(chosen.as_ptr(), buffer, chosen.len()) };
+    let term = buffer.wrapping_add(chosen.len());
+    // SAFETY: `term` points to the trailing NUL slot within the freshly allocated `buffer`.
+    unsafe { term.write(0) };
+    let out = UNICODE_STRING {
+        Length: (chosen.len() * 2) as u16,
+        MaximumLength: bytes as u16,
+        Buffer: buffer,
+    };
+    // SAFETY: caller guarantees non-null `dos_name` points to writable `UNICODE_STRING` storage.
+    unsafe { dos_name.write(out) };
+    STATUS_SUCCESS
 }

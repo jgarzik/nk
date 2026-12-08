@@ -73,13 +73,12 @@ pub(crate) fn set_shared_active_console_id(session_id: u32) {
     const ACTIVE_CONSOLE_ID_OFFSET: usize = 0x2D8;
     let frame = shared_data_frame();
     if !frame.is_zero() {
-        // SAFETY: `frame` is the permanently mapped `KUSER_SHARED_DATA` page.
-        unsafe {
-            let p = crate::memory::phys_to_virt(frame)
-                .add(ACTIVE_CONSOLE_ID_OFFSET)
-                .cast::<u32>();
-            core::sync::atomic::AtomicU32::from_ptr(p).store(session_id, Ordering::Release);
-        }
+        let p = crate::memory::phys_to_virt(frame)
+            .wrapping_add(ACTIVE_CONSOLE_ID_OFFSET)
+            .cast::<u32>();
+        // SAFETY: `frame` is the permanently mapped `KUSER_SHARED_DATA` page; offset is 4-byte aligned.
+        let slot = unsafe { core::sync::atomic::AtomicU32::from_ptr(p) };
+        slot.store(session_id, Ordering::Release);
     }
 }
 
@@ -89,13 +88,12 @@ pub(crate) fn set_shared_console_foreground_pid(pid: u64) {
     const FOREGROUND_PID_OFFSET: usize = 0x338;
     let frame = shared_data_frame();
     if !frame.is_zero() {
-        // SAFETY: `frame` is the permanently mapped `KUSER_SHARED_DATA` page.
-        unsafe {
-            let p = crate::memory::phys_to_virt(frame)
-                .add(FOREGROUND_PID_OFFSET)
-                .cast::<u64>();
-            core::sync::atomic::AtomicU64::from_ptr(p).store(pid, Ordering::Release);
-        }
+        let p = crate::memory::phys_to_virt(frame)
+            .wrapping_add(FOREGROUND_PID_OFFSET)
+            .cast::<u64>();
+        // SAFETY: `frame` is the permanently mapped `KUSER_SHARED_DATA` page; offset is 8-byte aligned.
+        let slot = unsafe { core::sync::atomic::AtomicU64::from_ptr(p) };
+        slot.store(pid, Ordering::Release);
     }
 }
 
@@ -161,23 +159,29 @@ fn publish(offset: usize, value: u64) {
     debug_assert!(offset.is_multiple_of(4));
     let lo = value as u32;
     let hi = (value >> 32) as u32;
+    let field = (SHARED_DATA as *mut u8).wrapping_add(offset);
+    let high2_ptr = field.wrapping_add(8).cast::<u32>();
     // SAFETY: the shared page is mapped for the life of the kernel and
     // `offset` is a 4-byte-aligned `KSYSTEM_TIME` inside it.
-    unsafe {
-        let field = (SHARED_DATA as *mut u8).add(offset);
-        let high2 = AtomicU32::from_ptr(field.add(8).cast());
-        high2.store(hi, Ordering::Release);
+    let high2 = unsafe { AtomicU32::from_ptr(high2_ptr) };
+    high2.store(hi, Ordering::Release);
+    core::sync::atomic::fence(Ordering::Release);
+    if offset.is_multiple_of(8) {
+        // 8-byte-aligned fields (`InterruptTime`, `TickCount`,
+        // `TimeZoneBias`) can publish `LowPart` + `High1Time` in a single
+        // atomic 64-bit store for 64-bit readers.
+        // SAFETY: the shared page is permanently mapped and `field` is 8-byte aligned.
+        let both = unsafe { AtomicU64::from_ptr(field.cast()) };
+        both.store(value, Ordering::Release);
+    } else {
+        // SAFETY: the shared page is permanently mapped and `field` is 4-byte aligned.
+        let low = unsafe { AtomicU32::from_ptr(field.cast()) };
+        low.store(lo, Ordering::Release);
         core::sync::atomic::fence(Ordering::Release);
-        if offset.is_multiple_of(8) {
-            // 8-byte-aligned fields (`InterruptTime`, `TickCount`,
-            // `TimeZoneBias`) can publish `LowPart` + `High1Time` in a single
-            // atomic 64-bit store for 64-bit readers.
-            AtomicU64::from_ptr(field.cast()).store(value, Ordering::Release);
-        } else {
-            AtomicU32::from_ptr(field.cast()).store(lo, Ordering::Release);
-            core::sync::atomic::fence(Ordering::Release);
-            AtomicU32::from_ptr(field.add(4).cast()).store(hi, Ordering::Release);
-        }
+        let high1_ptr = field.wrapping_add(4).cast::<u32>();
+        // SAFETY: the shared page is permanently mapped and `high1_ptr` is 4-byte aligned.
+        let high1 = unsafe { AtomicU32::from_ptr(high1_ptr) };
+        high1.store(hi, Ordering::Release);
     }
 }
 
@@ -238,95 +242,83 @@ pub(crate) fn init(info: &BootInfo) -> Result<(), &'static str> {
         period,
     });
     let page = SHARED_DATA as *mut u8;
-    // SAFETY: the page was just mapped and zeroed; all offsets are checked
-    // against `ntkrnlmp.x64.pdb` in `nk_ntabi::pdb`.
-    unsafe {
-        page.add(SHARED_TICK_MULTIPLIER)
-            .cast::<u32>()
-            .write_volatile(TICK_MULTIPLIER);
-        let (image_machine, native_arch, test_ret): (u16, u16, u64) = arch::KUSD_MACHINE_TUPLE;
-        page.add(SHARED_IMAGE_NUMBER_LOW)
-            .cast::<u16>()
-            .write_volatile(image_machine);
-        page.add(SHARED_IMAGE_NUMBER_HIGH)
-            .cast::<u16>()
-            .write_volatile(image_machine);
-        let drive = if info.is_winpe() { b'X' } else { b'C' };
-        let root_utf16: [u16; 11] = [
-            u16::from(drive),
-            u16::from(b':'),
-            u16::from(b'\\'),
-            u16::from(b'W'),
-            u16::from(b'i'),
-            u16::from(b'n'),
-            u16::from(b'd'),
-            u16::from(b'o'),
-            u16::from(b'w'),
-            u16::from(b's'),
-            0,
-        ];
-        for (i, ch) in root_utf16.iter().enumerate() {
-            page.add(SHARED_NT_SYSTEM_ROOT)
-                .cast::<u16>()
-                .add(i)
-                .write_volatile(*ch);
-        }
-        page.add(SHARED_LARGE_PAGE_MINIMUM)
-            .cast::<u32>()
-            .write_volatile(0x0020_0000);
-        page.add(SHARED_NT_BUILD_NUMBER)
-            .cast::<u32>()
-            .write_volatile(19045);
-        page.add(SHARED_NT_PRODUCT_TYPE)
-            .cast::<u32>()
-            .write_volatile(1);
-        page.add(SHARED_PRODUCT_TYPE_IS_VALID).write_volatile(1);
-        page.add(SHARED_NATIVE_PROCESSOR_ARCHITECTURE)
-            .cast::<u16>()
-            .write_volatile(native_arch);
-        page.add(SHARED_NT_MAJOR_VERSION)
-            .cast::<u32>()
-            .write_volatile(10);
-        page.add(SHARED_NT_MINOR_VERSION)
-            .cast::<u32>()
-            .write_volatile(0);
-        // `VER_SUITE_TERMINAL (0x10) | VER_SUITE_SINGLEUSERTS (0x100)`:
-        // standard Windows 10 Workstation / WinPE suite mask read by
-        // `ntdll!RtlGetSuiteMask` and `winsta.dll`.
-        page.add(SHARED_SUITE_MASK)
-            .cast::<u32>()
-            .write_volatile(0x0110);
-        // NXSupportPolicy = AlwaysOn (2 in bits 0..2).
-        page.add(SHARED_MITIGATION_POLICIES).write_volatile(2);
-        // Non-zero `CyclesPerYield` (Windows `KiComputeCyclesPerYield`); ntdll
-        // divides spin counts by this on SMP when contending on SRW/CV locks.
-        page.add(SHARED_CYCLES_PER_YIELD)
-            .cast::<u16>()
-            .write_volatile(10);
-        let (phys_pages, _, _) = memory::physical_memory();
-        page.add(SHARED_NUMBER_OF_PHYSICAL_PAGES)
-            .cast::<u32>()
-            .write_volatile(phys_pages.min(u64::from(u32::MAX)) as u32);
-        page.add(SHARED_TEST_RET_INSTRUCTION)
-            .cast::<u64>()
-            .write_volatile(test_ret);
-        page.add(SHARED_QPC_FREQUENCY)
-            .cast::<u64>()
-            .write_volatile(frequency);
-        page.add(SHARED_SYSTEM_CALL).cast::<u32>().write_volatile(0);
-        let cookie = crate::executive::entropy::random_u32() | 1;
-        page.add(SHARED_COOKIE).cast::<u32>().write_volatile(cookie);
-        page.add(SHARED_UNPARKED_PROCESSOR_COUNT)
-            .cast::<u16>()
-            .write_volatile(1);
-        page.add(SHARED_ACTIVE_PROCESSOR_COUNT)
-            .cast::<u32>()
-            .write_volatile(1);
-        page.add(SHARED_ACTIVE_GROUP_COUNT).write_volatile(1);
-        page.add(SHARED_QPC_DATA).cast::<u16>().write_volatile(0);
-        arch::write_kusd_features(page);
-        arch::write_kusd_xstate(page);
+    // All offsets below are checked against `ntkrnlmp.x64.pdb` in `nk_ntabi::pdb`
+    // and lie within the freshly mapped 4 KiB `KUSER_SHARED_DATA` page.
+    let write_u8 = |offset: usize, val: u8| {
+        let slot = page.wrapping_add(offset);
+        // SAFETY: `page` is the freshly mapped `KUSER_SHARED_DATA` page; `offset` is in bounds.
+        unsafe { slot.write_volatile(val) };
+    };
+    let write_u16 = |offset: usize, val: u16| {
+        let slot = page.wrapping_add(offset).cast::<u16>();
+        // SAFETY: `page` is the freshly mapped `KUSER_SHARED_DATA` page; `offset` is aligned and in bounds.
+        unsafe { slot.write_volatile(val) };
+    };
+    let write_u32 = |offset: usize, val: u32| {
+        let slot = page.wrapping_add(offset).cast::<u32>();
+        // SAFETY: `page` is the freshly mapped `KUSER_SHARED_DATA` page; `offset` is aligned and in bounds.
+        unsafe { slot.write_volatile(val) };
+    };
+    let write_u64 = |offset: usize, val: u64| {
+        let slot = page.wrapping_add(offset).cast::<u64>();
+        // SAFETY: `page` is the freshly mapped `KUSER_SHARED_DATA` page; `offset` is aligned and in bounds.
+        unsafe { slot.write_volatile(val) };
+    };
+    write_u32(SHARED_TICK_MULTIPLIER, TICK_MULTIPLIER);
+    let (image_machine, native_arch, test_ret): (u16, u16, u64) = arch::KUSD_MACHINE_TUPLE;
+    write_u16(SHARED_IMAGE_NUMBER_LOW, image_machine);
+    write_u16(SHARED_IMAGE_NUMBER_HIGH, image_machine);
+    let drive = if info.is_winpe() { b'X' } else { b'C' };
+    let root_utf16: [u16; 11] = [
+        u16::from(drive),
+        u16::from(b':'),
+        u16::from(b'\\'),
+        u16::from(b'W'),
+        u16::from(b'i'),
+        u16::from(b'n'),
+        u16::from(b'd'),
+        u16::from(b'o'),
+        u16::from(b'w'),
+        u16::from(b's'),
+        0,
+    ];
+    for (i, ch) in root_utf16.iter().enumerate() {
+        write_u16(SHARED_NT_SYSTEM_ROOT + i * 2, *ch);
     }
+    write_u32(SHARED_LARGE_PAGE_MINIMUM, 0x0020_0000);
+    write_u32(SHARED_NT_BUILD_NUMBER, 19045);
+    write_u32(SHARED_NT_PRODUCT_TYPE, 1);
+    write_u8(SHARED_PRODUCT_TYPE_IS_VALID, 1);
+    write_u16(SHARED_NATIVE_PROCESSOR_ARCHITECTURE, native_arch);
+    write_u32(SHARED_NT_MAJOR_VERSION, 10);
+    write_u32(SHARED_NT_MINOR_VERSION, 0);
+    // `VER_SUITE_TERMINAL (0x10) | VER_SUITE_SINGLEUSERTS (0x100)`:
+    // standard Windows 10 Workstation / WinPE suite mask read by
+    // `ntdll!RtlGetSuiteMask` and `winsta.dll`.
+    write_u32(SHARED_SUITE_MASK, 0x0110);
+    // NXSupportPolicy = AlwaysOn (2 in bits 0..2).
+    write_u8(SHARED_MITIGATION_POLICIES, 2);
+    // Non-zero `CyclesPerYield` (Windows `KiComputeCyclesPerYield`); ntdll
+    // divides spin counts by this on SMP when contending on SRW/CV locks.
+    write_u16(SHARED_CYCLES_PER_YIELD, 10);
+    let (phys_pages, _, _) = memory::physical_memory();
+    write_u32(
+        SHARED_NUMBER_OF_PHYSICAL_PAGES,
+        phys_pages.min(u64::from(u32::MAX)) as u32,
+    );
+    write_u64(SHARED_TEST_RET_INSTRUCTION, test_ret);
+    write_u64(SHARED_QPC_FREQUENCY, frequency);
+    write_u32(SHARED_SYSTEM_CALL, 0);
+    let cookie = crate::executive::entropy::random_u32() | 1;
+    write_u32(SHARED_COOKIE, cookie);
+    write_u16(SHARED_UNPARKED_PROCESSOR_COUNT, 1);
+    write_u32(SHARED_ACTIVE_PROCESSOR_COUNT, 1);
+    write_u8(SHARED_ACTIVE_GROUP_COUNT, 1);
+    write_u16(SHARED_QPC_DATA, 0);
+    // SAFETY: `page` is the freshly mapped `KUSER_SHARED_DATA` page.
+    unsafe { arch::write_kusd_features(page) };
+    // SAFETY: `page` is the freshly mapped `KUSER_SHARED_DATA` page.
+    unsafe { arch::write_kusd_xstate(page) };
     update();
 
     let (vector, level) = arch::CLOCK;
@@ -343,15 +335,16 @@ pub(crate) fn init(info: &BootInfo) -> Result<(), &'static str> {
 /// Update `KUSER_SHARED_DATA` processor counts once APs have come online.
 pub(crate) fn update_processor_count(count: usize) {
     let page = SHARED_DATA as *mut u8;
-    // SAFETY: the shared data page is mapped from `time::init` onward.
-    unsafe {
-        page.add(SHARED_ACTIVE_PROCESSOR_COUNT)
-            .cast::<u32>()
-            .write_volatile(count as u32);
-        page.add(SHARED_UNPARKED_PROCESSOR_COUNT)
-            .cast::<u16>()
-            .write_volatile(count as u16);
-    }
+    let active_slot = page
+        .wrapping_add(SHARED_ACTIVE_PROCESSOR_COUNT)
+        .cast::<u32>();
+    // SAFETY: the shared data page is mapped from `time::init` onward; aligned `u32` field.
+    unsafe { active_slot.write_volatile(count as u32) };
+    let unparked_slot = page
+        .wrapping_add(SHARED_UNPARKED_PROCESSOR_COUNT)
+        .cast::<u16>();
+    // SAFETY: the shared data page is mapped from `time::init` onward; aligned `u16` field.
+    unsafe { unparked_slot.write_volatile(count as u16) };
 }
 
 /// The clock tick increment in 100 ns units.
@@ -428,17 +421,17 @@ pub(crate) unsafe extern "C" fn ExGetCurrentProcessorCounts(
 ) {
     let ticks = (interrupt_time() / TIME_INCREMENT) as u32;
     let cpu = super::pcr::current_processor();
-    // SAFETY: per the contract.
-    unsafe {
-        if !idle_count.is_null() {
-            idle_count.write_unaligned(ticks / 2);
-        }
-        if !kernel_and_user_count.is_null() {
-            kernel_and_user_count.write_unaligned(ticks - ticks / 2);
-        }
-        if !index.is_null() {
-            index.write_unaligned(cpu);
-        }
+    if !idle_count.is_null() {
+        // SAFETY: caller guarantees non-null `idle_count` is writable.
+        unsafe { idle_count.write_unaligned(ticks / 2) };
+    }
+    if !kernel_and_user_count.is_null() {
+        // SAFETY: caller guarantees non-null `kernel_and_user_count` is writable.
+        unsafe { kernel_and_user_count.write_unaligned(ticks - ticks / 2) };
+    }
+    if !index.is_null() {
+        // SAFETY: caller guarantees non-null `index` is writable.
+        unsafe { index.write_unaligned(cpu) };
     }
 }
 
@@ -584,19 +577,18 @@ pub(crate) extern "C" fn KeStallExecutionProcessor(micro_seconds: u32) {
 /// and supervisor, as Windows' routine reads them there.
 #[allow(non_snake_case)]
 pub(crate) extern "C" fn RtlGetEnabledExtendedFeatures(mask: u64) -> u64 {
-    // SAFETY: the shared data page is mapped from boot on; aligned fields.
-    unsafe {
-        let page = SHARED_DATA as *const u8;
-        let user = page
-            .add(nk_ntabi::ke::SHARED_XSTATE_ENABLED)
-            .cast::<u64>()
-            .read_volatile();
-        let supervisor = page
-            .add(nk_ntabi::ke::SHARED_XSTATE_SUPERVISOR)
-            .cast::<u64>()
-            .read_volatile();
-        (user | supervisor) & mask
-    }
+    let page = SHARED_DATA as *const u8;
+    let user_slot = page
+        .wrapping_add(nk_ntabi::ke::SHARED_XSTATE_ENABLED)
+        .cast::<u64>();
+    let supervisor_slot = page
+        .wrapping_add(nk_ntabi::ke::SHARED_XSTATE_SUPERVISOR)
+        .cast::<u64>();
+    // SAFETY: the shared data page is mapped from boot on; aligned `u64` field.
+    let user = unsafe { user_slot.read_volatile() };
+    // SAFETY: the shared data page is mapped from boot on; aligned `u64` field.
+    let supervisor = unsafe { supervisor_slot.read_volatile() };
+    (user | supervisor) & mask
 }
 
 /// [`KeSaveExtendedProcessorState`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kesaveextendedprocessorstate):
@@ -661,19 +653,28 @@ pub(crate) unsafe extern "C" fn KeRestoreExtendedProcessorState(xstate_save: *mu
     if xstate_save.is_null() {
         return;
     }
-    // SAFETY: per the contract; read driver-owned fields via raw pointers
-    // without forming references into driver-writable memory.
-    unsafe {
-        let raw = (&raw const (*xstate_save).XStateContext.Buffer)
-            .read()
-            .cast::<arch::XSaveArea>();
-        let mask = (&raw const (*xstate_save).XStateContext.Mask).read();
-        (&raw mut (*xstate_save).XStateContext.Area).write(core::ptr::null_mut());
-        (&raw mut (*xstate_save).XStateContext.Buffer).write(core::ptr::null_mut());
-        if !raw.is_null() {
-            let area = memory::pool::PoolBox::from_raw(raw);
-            area.restore_mask(mask);
-        }
+    let ctx_off = core::mem::offset_of!(XSTATE_SAVE, XStateContext);
+    let buffer_slot = xstate_save
+        .wrapping_byte_add(ctx_off + core::mem::offset_of!(XSTATE_CONTEXT, Buffer))
+        .cast::<*mut core::ffi::c_void>();
+    let mask_slot = xstate_save
+        .wrapping_byte_add(ctx_off + core::mem::offset_of!(XSTATE_CONTEXT, Mask))
+        .cast::<u64>();
+    let area_slot = xstate_save
+        .wrapping_byte_add(ctx_off + core::mem::offset_of!(XSTATE_CONTEXT, Area))
+        .cast::<*mut core::ffi::c_void>();
+    // SAFETY: `xstate_save` was filled by a matching `KeSaveExtendedProcessorState`.
+    let raw = unsafe { buffer_slot.read() }.cast::<arch::XSaveArea>();
+    // SAFETY: `xstate_save` was filled by a matching `KeSaveExtendedProcessorState`.
+    let mask = unsafe { mask_slot.read() };
+    // SAFETY: `xstate_save` is caller-owned writable storage; clear pointers before freeing.
+    unsafe { area_slot.write(core::ptr::null_mut()) };
+    // SAFETY: `xstate_save` is caller-owned writable storage; clear pointers before freeing.
+    unsafe { buffer_slot.write(core::ptr::null_mut()) };
+    if !raw.is_null() {
+        // SAFETY: `raw` was produced by `PoolBox::into_raw` in `KeSaveExtendedProcessorState`.
+        let area = unsafe { memory::pool::PoolBox::from_raw(raw) };
+        area.restore_mask(mask);
     }
 }
 
@@ -684,13 +685,11 @@ mod embedded_tests {
     use super::*;
 
     fn shared(offset: usize) -> u64 {
+        let slot = (SHARED_DATA as *const u8)
+            .wrapping_add(offset)
+            .cast::<u64>();
         // SAFETY: as in `publish`; reading as a driver's inlined code does.
-        unsafe {
-            (SHARED_DATA as *const u8)
-                .add(offset)
-                .cast::<u64>()
-                .read_unaligned()
-        }
+        unsafe { slot.read_unaligned() }
     }
 
     /// The counter never runs backwards, and a stall lasts at least as long
@@ -773,25 +772,21 @@ mod embedded_tests {
             }
             // Check static KUSER_SHARED_DATA fields and XState save/restore.
             let page = SHARED_DATA as *const u8;
-            // SAFETY: the shared data page is mapped for the life of the kernel.
-            let (major, build, qpc, cpus, cookie, cycles_per_yield) = unsafe {
-                (
-                    page.add(SHARED_NT_MAJOR_VERSION)
-                        .cast::<u32>()
-                        .read_volatile(),
-                    page.add(SHARED_NT_BUILD_NUMBER)
-                        .cast::<u32>()
-                        .read_volatile(),
-                    page.add(SHARED_QPC_FREQUENCY).cast::<u64>().read_volatile(),
-                    page.add(SHARED_ACTIVE_PROCESSOR_COUNT)
-                        .cast::<u32>()
-                        .read_volatile(),
-                    page.add(SHARED_COOKIE).cast::<u32>().read_volatile(),
-                    page.add(SHARED_CYCLES_PER_YIELD)
-                        .cast::<u16>()
-                        .read_volatile(),
-                )
+            let read_u32 = |offset: usize| {
+                let slot = page.wrapping_add(offset).cast::<u32>();
+                // SAFETY: the shared data page is mapped for the life of the kernel.
+                unsafe { slot.read_volatile() }
             };
+            let major = read_u32(SHARED_NT_MAJOR_VERSION);
+            let build = read_u32(SHARED_NT_BUILD_NUMBER);
+            let qpc_slot = page.wrapping_add(SHARED_QPC_FREQUENCY).cast::<u64>();
+            // SAFETY: the shared data page is mapped for the life of the kernel.
+            let qpc = unsafe { qpc_slot.read_volatile() };
+            let cpus = read_u32(SHARED_ACTIVE_PROCESSOR_COUNT);
+            let cookie = read_u32(SHARED_COOKIE);
+            let yield_slot = page.wrapping_add(SHARED_CYCLES_PER_YIELD).cast::<u16>();
+            // SAFETY: the shared data page is mapped for the life of the kernel.
+            let cycles_per_yield = unsafe { yield_slot.read_volatile() };
             if major != 10 || build != 19045 {
                 return Err("shared page OS version mismatch");
             }

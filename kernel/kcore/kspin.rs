@@ -252,26 +252,36 @@ unsafe fn queue_field<'a, T>(field: *mut *mut T) -> &'a AtomicUsize {
 /// queued routines, and `handle` to storage the caller keeps until the
 /// matching release; the caller is at `DISPATCH_LEVEL` or above.
 unsafe fn acquire_queued(lock: *mut KSPIN_LOCK, handle: *mut KLOCK_QUEUE_HANDLE) {
-    // SAFETY: per the contract; the handle's fields are written through
-    // the raw pointer, and read by the neighbours in the queue through
-    // atomics.
-    unsafe {
-        let queue = &raw mut (*handle).LockQueue;
-        let (next, mine) = (
-            queue_field(&raw mut (*queue).Next),
-            queue_field(&raw mut (*queue).Lock),
-        );
-        next.store(0, Ordering::Relaxed);
-        mine.store(lock.addr(), Ordering::Relaxed);
-        let before = word(lock).swap(queue.addr(), Ordering::AcqRel);
-        if before != 0 {
-            // Waiting, and only then findable by the one before.
-            mine.store(lock.addr() | QUEUE_WAIT, Ordering::Release);
-            let before = before as *mut KSPIN_LOCK_QUEUE;
-            queue_field(&raw mut (*before).Next).store(queue.addr(), Ordering::Release);
-            while mine.load(Ordering::Acquire) & QUEUE_WAIT != 0 {
-                core::hint::spin_loop();
-            }
+    let queue = handle
+        .wrapping_byte_add(core::mem::offset_of!(KLOCK_QUEUE_HANDLE, LockQueue))
+        .cast::<KSPIN_LOCK_QUEUE>();
+    let next_slot = queue
+        .wrapping_byte_add(core::mem::offset_of!(KSPIN_LOCK_QUEUE, Next))
+        .cast::<*mut KSPIN_LOCK_QUEUE>();
+    let lock_slot = queue
+        .wrapping_byte_add(core::mem::offset_of!(KSPIN_LOCK_QUEUE, Lock))
+        .cast::<*mut KSPIN_LOCK>();
+    // SAFETY: caller keeps `handle` live until the matching release; `Next` is pointer-aligned.
+    let next = unsafe { queue_field(next_slot) };
+    // SAFETY: caller keeps `handle` live until the matching release; `Lock` is pointer-aligned.
+    let mine = unsafe { queue_field(lock_slot) };
+    next.store(0, Ordering::Relaxed);
+    mine.store(lock.addr(), Ordering::Relaxed);
+    // SAFETY: caller guarantees `lock` points to an initialized, aligned `KSPIN_LOCK`.
+    let lock_word = unsafe { word(lock) };
+    let before = lock_word.swap(queue.addr(), Ordering::AcqRel);
+    if before != 0 {
+        // Waiting, and only then findable by the one before.
+        mine.store(lock.addr() | QUEUE_WAIT, Ordering::Release);
+        let before = before as *mut KSPIN_LOCK_QUEUE;
+        let before_next_slot = before
+            .wrapping_byte_add(core::mem::offset_of!(KSPIN_LOCK_QUEUE, Next))
+            .cast::<*mut KSPIN_LOCK_QUEUE>();
+        // SAFETY: `before` is the predecessor's live queue node waiting for our link.
+        let before_next = unsafe { queue_field(before_next_slot) };
+        before_next.store(queue.addr(), Ordering::Release);
+        while mine.load(Ordering::Acquire) & QUEUE_WAIT != 0 {
+            core::hint::spin_loop();
         }
     }
 }
@@ -281,34 +291,48 @@ unsafe fn acquire_queued(lock: *mut KSPIN_LOCK, handle: *mut KLOCK_QUEUE_HANDLE)
 /// # Safety
 /// `handle` was filled by the matching acquire and the lock is held.
 unsafe fn release_queued(handle: *mut KLOCK_QUEUE_HANDLE) {
-    // SAFETY: per the contract.
-    unsafe {
-        let queue = &raw mut (*handle).LockQueue;
-        let next = queue_field(&raw mut (*queue).Next);
-        let lock = (queue_field(&raw mut (*queue).Lock).load(Ordering::Relaxed) & !QUEUE_WAIT)
-            as *mut KSPIN_LOCK;
-        let mut behind = next.load(Ordering::Acquire);
-        if behind == 0 {
-            // Nobody behind, unless somebody is just joining: then the
-            // word no longer names this handle, and the joiner is about
-            // to say who it is.
-            if word(lock)
-                .compare_exchange(queue.addr(), 0, Ordering::AcqRel, Ordering::Relaxed)
-                .is_ok()
-            {
-                return;
-            }
-            loop {
-                behind = next.load(Ordering::Acquire);
-                if behind != 0 {
-                    break;
-                }
-                core::hint::spin_loop();
-            }
+    let queue = handle
+        .wrapping_byte_add(core::mem::offset_of!(KLOCK_QUEUE_HANDLE, LockQueue))
+        .cast::<KSPIN_LOCK_QUEUE>();
+    let next_slot = queue
+        .wrapping_byte_add(core::mem::offset_of!(KSPIN_LOCK_QUEUE, Next))
+        .cast::<*mut KSPIN_LOCK_QUEUE>();
+    let lock_slot = queue
+        .wrapping_byte_add(core::mem::offset_of!(KSPIN_LOCK_QUEUE, Lock))
+        .cast::<*mut KSPIN_LOCK>();
+    // SAFETY: `handle` was filled by the matching acquire and remains live while held.
+    let next = unsafe { queue_field(next_slot) };
+    // SAFETY: `handle` was filled by the matching acquire and remains live while held.
+    let mine_lock = unsafe { queue_field(lock_slot) };
+    let lock = (mine_lock.load(Ordering::Relaxed) & !QUEUE_WAIT) as *mut KSPIN_LOCK;
+    let mut behind = next.load(Ordering::Acquire);
+    if behind == 0 {
+        // Nobody behind, unless somebody is just joining: then the
+        // word no longer names this handle, and the joiner is about
+        // to say who it is.
+        // SAFETY: `lock` is the initialized `KSPIN_LOCK` recorded during `acquire_queued`.
+        let lock_word = unsafe { word(lock) };
+        if lock_word
+            .compare_exchange(queue.addr(), 0, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+        {
+            return;
         }
-        let behind = behind as *mut KSPIN_LOCK_QUEUE;
-        queue_field(&raw mut (*behind).Lock).fetch_and(!QUEUE_WAIT, Ordering::Release);
+        loop {
+            behind = next.load(Ordering::Acquire);
+            if behind != 0 {
+                break;
+            }
+            core::hint::spin_loop();
+        }
     }
+    let behind = behind as *mut KSPIN_LOCK_QUEUE;
+    let behind_lock_slot = behind
+        .wrapping_byte_add(core::mem::offset_of!(KSPIN_LOCK_QUEUE, Lock))
+        .cast::<*mut KSPIN_LOCK>();
+    // SAFETY: `behind` is the next waiter's live queue node spinning on `QUEUE_WAIT`.
+    let behind_lock = unsafe { queue_field(behind_lock_slot) };
+    behind_lock.fetch_and(!QUEUE_WAIT, Ordering::Release);
 }
 
 /// [`KeAcquireInStackQueuedSpinLock`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-keacquireinstackqueuedspinlock):
@@ -324,11 +348,13 @@ pub(crate) unsafe extern "C" fn KeAcquireInStackQueuedSpinLock(
     handle: *mut KLOCK_QUEUE_HANDLE,
 ) {
     let old = set_irql(irql::DISPATCH_LEVEL, true);
-    // SAFETY: per the contract.
-    unsafe {
-        (&raw mut (*handle).OldIrql).write(old);
-        acquire_queued(lock, handle);
-    }
+    let old_irql_slot = handle
+        .wrapping_byte_add(core::mem::offset_of!(KLOCK_QUEUE_HANDLE, OldIrql))
+        .cast::<KIRQL>();
+    // SAFETY: caller guarantees `handle` is writable storage kept until release.
+    unsafe { old_irql_slot.write(old) };
+    // SAFETY: caller guarantees `lock` is initialized and `handle` stays live until release.
+    unsafe { acquire_queued(lock, handle) };
 }
 
 /// [`KeReleaseInStackQueuedSpinLock`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kereleaseinstackqueuedspinlock).
@@ -336,13 +362,15 @@ pub(crate) unsafe extern "C" fn KeAcquireInStackQueuedSpinLock(
 /// # Safety
 /// `handle` was filled by the matching acquire and the lock is held.
 pub(crate) unsafe extern "C" fn KeReleaseInStackQueuedSpinLock(handle: *mut KLOCK_QUEUE_HANDLE) {
-    // SAFETY: per the contract. The level is read first: the handle is
-    // the caller's again once the lock is passed on.
-    unsafe {
-        let old = (&raw const (*handle).OldIrql).read();
-        release_queued(handle);
-        set_irql(old, false);
-    }
+    // The level is read first: the handle is the caller's again once the lock is passed on.
+    let old_irql_slot = handle
+        .wrapping_byte_add(core::mem::offset_of!(KLOCK_QUEUE_HANDLE, OldIrql))
+        .cast::<KIRQL>();
+    // SAFETY: `handle` was filled by the matching acquire and is live while held.
+    let old = unsafe { old_irql_slot.read() };
+    // SAFETY: `handle` was filled by the matching acquire and the lock is held.
+    unsafe { release_queued(handle) };
+    set_irql(old, false);
 }
 
 /// [`KeAcquireInStackQueuedSpinLockAtDpcLevel`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-keacquireinstackqueuedspinlockatdpclevel):
@@ -385,11 +413,13 @@ pub(crate) unsafe extern "C" fn KeAcquireInStackQueuedSpinLockForDpc(
     if old < irql::DISPATCH_LEVEL {
         let _ = irql::raise(irql::DISPATCH_LEVEL);
     }
-    // SAFETY: per the contract.
-    unsafe {
-        (&raw mut (*handle).OldIrql).write(old);
-        acquire_queued(lock, handle);
-    }
+    let old_irql_slot = handle
+        .wrapping_byte_add(core::mem::offset_of!(KLOCK_QUEUE_HANDLE, OldIrql))
+        .cast::<KIRQL>();
+    // SAFETY: caller guarantees `handle` is writable storage kept until release.
+    unsafe { old_irql_slot.write(old) };
+    // SAFETY: caller guarantees `lock` is initialized and `handle` stays live until release.
+    unsafe { acquire_queued(lock, handle) };
 }
 
 /// [`KeReleaseInStackQueuedSpinLockForDpc`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kereleaseinstackqueuedspinlockfordpc).
@@ -399,13 +429,15 @@ pub(crate) unsafe extern "C" fn KeAcquireInStackQueuedSpinLockForDpc(
 pub(crate) unsafe extern "C" fn KeReleaseInStackQueuedSpinLockForDpc(
     handle: *mut KLOCK_QUEUE_HANDLE,
 ) {
-    // SAFETY: per the contract.
-    unsafe {
-        let old = (&raw const (*handle).OldIrql).read();
-        release_queued(handle);
-        if old < irql::DISPATCH_LEVEL {
-            irql::lower(old);
-        }
+    let old_irql_slot = handle
+        .wrapping_byte_add(core::mem::offset_of!(KLOCK_QUEUE_HANDLE, OldIrql))
+        .cast::<KIRQL>();
+    // SAFETY: `handle` was filled by the matching acquire and is live while held.
+    let old = unsafe { old_irql_slot.read() };
+    // SAFETY: `handle` was filled by the matching acquire and the lock is held.
+    unsafe { release_queued(handle) };
+    if old < irql::DISPATCH_LEVEL {
+        irql::lower(old);
     }
 }
 
@@ -468,60 +500,88 @@ pub(crate) extern "C" fn KeGetEffectiveIrql() -> KIRQL {
 /// second handle queued behind the first is handed the lock by its
 /// release. Returns the handles used.
 pub(crate) fn queued_test() -> Result<u32, &'static str> {
-    let mut lock: KSPIN_LOCK = KSPIN_LOCK::new(0);
-    let lock = &raw mut lock;
+    let lock: KSPIN_LOCK = KSPIN_LOCK::new(0);
+    let lock_ptr = core::ptr::from_ref(&lock).cast_mut();
     let level = irql::current();
-    // SAFETY: the lock and the handles are this frame's, used by this
-    // thread alone; a zeroed handle is a valid one to fill.
-    unsafe {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "selftest initializes stack C ABI KLOCK_QUEUE_HANDLEs"
-        )]
-        let mut handles = core::mem::zeroed::<[KLOCK_QUEUE_HANDLE; 2]>();
-        let first = (&raw mut handles).cast::<KLOCK_QUEUE_HANDLE>();
-        let second = first.add(1);
-        KeAcquireInStackQueuedSpinLock(lock, first);
-        let held = (
-            (*lock).load(Ordering::Relaxed),
-            irql::current(),
-            (*first).OldIrql,
-        );
-        KeReleaseInStackQueuedSpinLock(first);
-        if held != (first.addr(), irql::DISPATCH_LEVEL, level)
-            || (*lock).load(Ordering::Relaxed) != 0
-            || irql::current() != level
-        {
-            return Err("a queued spin lock held alone is not its handle at DISPATCH_LEVEL");
-        }
-        KeAcquireInStackQueuedSpinLockForDpc(lock, first);
-        let raised = irql::current();
-        KeReleaseInStackQueuedSpinLockForDpc(first);
-        if raised != irql::DISPATCH_LEVEL
-            || irql::current() != level
-            || (*lock).load(Ordering::Relaxed) != 0
-        {
-            return Err("the queued lock for a DPC did not raise and restore the IRQL");
-        }
-        // A waiter, as another processor would leave it: at the tail,
-        // marked waiting, and linked behind the holder.
-        KeAcquireInStackQueuedSpinLockAtDpcLevel(lock, first);
-        let queue = &raw mut (*second).LockQueue;
-        (&raw mut (*queue).Next).write(core::ptr::null_mut());
-        (&raw mut (*queue).Lock).write(lock.map_addr(|address| address | QUEUE_WAIT));
-        (*lock).store(queue.addr(), Ordering::Relaxed);
-        (&raw mut (*first).LockQueue.Next).write(queue.cast());
-        KeReleaseInStackQueuedSpinLockFromDpcLevel(first);
-        if (*queue).Lock != lock || (*lock).load(Ordering::Relaxed) != queue.addr() {
-            return Err("releasing a queued spin lock did not hand it to the waiter behind");
-        }
-        KeReleaseInStackQueuedSpinLockFromDpcLevel(second);
-        if (*lock).load(Ordering::Relaxed) != 0 || irql::current() != level {
-            return Err("the last holder's release did not free a queued spin lock");
-        }
-        if KeGetEffectiveIrql() != level {
-            return Err("KeGetEffectiveIrql is not the IRQL");
-        }
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "selftest initializes stack C ABI KLOCK_QUEUE_HANDLEs"
+    )]
+    // SAFETY: zeroed `KLOCK_QUEUE_HANDLE`s are valid uninitialized queue handles on the stack.
+    let mut handles = unsafe { core::mem::zeroed::<[KLOCK_QUEUE_HANDLE; 2]>() };
+    let first = (&raw mut handles).cast::<KLOCK_QUEUE_HANDLE>();
+    let second = first.wrapping_add(1);
+    // SAFETY: `lock_ptr` and `first` point to live stack storage owned by this test.
+    unsafe { KeAcquireInStackQueuedSpinLock(lock_ptr, first) };
+    let first_old_irql_slot = first
+        .wrapping_byte_add(core::mem::offset_of!(KLOCK_QUEUE_HANDLE, OldIrql))
+        .cast::<KIRQL>();
+    // SAFETY: `first` was just filled by `KeAcquireInStackQueuedSpinLock`.
+    let first_old_irql = unsafe { first_old_irql_slot.read() };
+    let held = (
+        lock.load(Ordering::Relaxed),
+        irql::current(),
+        first_old_irql,
+    );
+    // SAFETY: `first` holds `lock_ptr`.
+    unsafe { KeReleaseInStackQueuedSpinLock(first) };
+    if held != (first.addr(), irql::DISPATCH_LEVEL, level)
+        || lock.load(Ordering::Relaxed) != 0
+        || irql::current() != level
+    {
+        return Err("a queued spin lock held alone is not its handle at DISPATCH_LEVEL");
+    }
+    // SAFETY: `lock_ptr` and `first` point to live stack storage owned by this test.
+    unsafe { KeAcquireInStackQueuedSpinLockForDpc(lock_ptr, first) };
+    let raised = irql::current();
+    // SAFETY: `first` holds `lock_ptr`.
+    unsafe { KeReleaseInStackQueuedSpinLockForDpc(first) };
+    if raised != irql::DISPATCH_LEVEL
+        || irql::current() != level
+        || lock.load(Ordering::Relaxed) != 0
+    {
+        return Err("the queued lock for a DPC did not raise and restore the IRQL");
+    }
+    // A waiter, as another processor would leave it: at the tail,
+    // marked waiting, and linked behind the holder.
+    // SAFETY: `lock_ptr` and `first` point to live stack storage owned by this test.
+    unsafe { KeAcquireInStackQueuedSpinLockAtDpcLevel(lock_ptr, first) };
+    let queue = second
+        .wrapping_byte_add(core::mem::offset_of!(KLOCK_QUEUE_HANDLE, LockQueue))
+        .cast::<KSPIN_LOCK_QUEUE>();
+    let queue_next_slot = queue
+        .wrapping_byte_add(core::mem::offset_of!(KSPIN_LOCK_QUEUE, Next))
+        .cast::<*mut KSPIN_LOCK_QUEUE>();
+    let queue_lock_slot = queue
+        .wrapping_byte_add(core::mem::offset_of!(KSPIN_LOCK_QUEUE, Lock))
+        .cast::<*mut KSPIN_LOCK>();
+    // SAFETY: `second` is live stack storage owned by this test.
+    unsafe { queue_next_slot.write(core::ptr::null_mut()) };
+    // SAFETY: `second` is live stack storage owned by this test.
+    unsafe { queue_lock_slot.write(lock_ptr.map_addr(|address| address | QUEUE_WAIT)) };
+    lock.store(queue.addr(), Ordering::Relaxed);
+    let first_next_slot = first
+        .wrapping_byte_add(
+            core::mem::offset_of!(KLOCK_QUEUE_HANDLE, LockQueue)
+                + core::mem::offset_of!(KSPIN_LOCK_QUEUE, Next),
+        )
+        .cast::<*mut KSPIN_LOCK_QUEUE>();
+    // SAFETY: `first` is live stack storage owned by this test.
+    unsafe { first_next_slot.write(queue) };
+    // SAFETY: `first` holds `lock_ptr` and has `second` linked behind it.
+    unsafe { KeReleaseInStackQueuedSpinLockFromDpcLevel(first) };
+    // SAFETY: `second` is live stack storage; `first`'s release cleared `QUEUE_WAIT`.
+    let handed_lock = unsafe { queue_lock_slot.read() };
+    if handed_lock != lock_ptr || lock.load(Ordering::Relaxed) != queue.addr() {
+        return Err("releasing a queued spin lock did not hand it to the waiter behind");
+    }
+    // SAFETY: `second` now holds `lock_ptr`.
+    unsafe { KeReleaseInStackQueuedSpinLockFromDpcLevel(second) };
+    if lock.load(Ordering::Relaxed) != 0 || irql::current() != level {
+        return Err("the last holder's release did not free a queued spin lock");
+    }
+    if KeGetEffectiveIrql() != level {
+        return Err("KeGetEffectiveIrql is not the IRQL");
     }
     Ok(2)
 }

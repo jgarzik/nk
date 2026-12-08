@@ -10,80 +10,42 @@
 extern crate alloc;
 
 #[macro_use]
-#[deny(clippy::multiple_unsafe_ops_per_block)]
 mod debug;
-#[deny(
-    clippy::multiple_unsafe_ops_per_block,
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss
-)]
+#[deny(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 mod alpc;
-#[deny(clippy::multiple_unsafe_ops_per_block)]
 mod arch;
-#[deny(clippy::multiple_unsafe_ops_per_block)]
 mod cache;
-#[deny(
-    clippy::multiple_unsafe_ops_per_block,
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss
-)]
+#[deny(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 mod executive;
-#[deny(clippy::multiple_unsafe_ops_per_block)]
 mod export;
-#[deny(clippy::multiple_unsafe_ops_per_block)]
 pub(crate) mod foreign;
-#[deny(clippy::multiple_unsafe_ops_per_block)]
 mod fsrtl;
-#[deny(clippy::multiple_unsafe_ops_per_block)]
 mod hal;
 mod io;
 mod kcore;
-#[deny(clippy::multiple_unsafe_ops_per_block)]
 mod loader;
-#[deny(clippy::multiple_unsafe_ops_per_block)]
 mod memory;
-#[deny(clippy::multiple_unsafe_ops_per_block)]
 mod object;
-#[deny(clippy::multiple_unsafe_ops_per_block)]
 mod pnp;
-#[deny(
-    clippy::multiple_unsafe_ops_per_block,
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss
-)]
+#[deny(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 mod power;
-#[deny(clippy::multiple_unsafe_ops_per_block)]
 mod process;
-#[deny(
-    clippy::multiple_unsafe_ops_per_block,
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss
-)]
+#[deny(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 mod registry;
-#[deny(clippy::multiple_unsafe_ops_per_block)]
 mod rt;
 #[deny(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 mod rtl;
-#[deny(clippy::multiple_unsafe_ops_per_block)]
 mod security;
 #[cfg(feature = "selftest")]
-#[allow(clippy::disallowed_methods)]
+#[allow(clippy::disallowed_methods, clippy::multiple_unsafe_ops_per_block)]
 mod selftest;
-#[deny(
-    clippy::multiple_unsafe_ops_per_block,
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss
-)]
+#[deny(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 mod syscall;
 #[cfg(feature = "selftest")]
 mod test;
 #[cfg(feature = "selftest")]
 pub mod testhooks;
-#[deny(
-    clippy::multiple_unsafe_ops_per_block,
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss
-)]
+#[deny(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 mod tracing;
 #[cfg(not(feature = "selftest"))]
 pub mod testhooks {
@@ -160,13 +122,8 @@ mod test {
         crate::debug::bugcheck(format_args!("NK boot stage {stage} failed: {why}"))
     }
 }
-#[deny(clippy::multiple_unsafe_ops_per_block)]
 mod hwerror;
-#[deny(
-    clippy::multiple_unsafe_ops_per_block,
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss
-)]
+#[deny(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 mod transaction;
 
 use nk_bootinfo::BootInfo;

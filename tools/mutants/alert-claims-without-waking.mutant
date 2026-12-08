@@ -3,5 +3,5 @@
 scenario: x86_64
 fails: wait.alert
 file: kernel/kcore/wait.rs
-replace:         if asleep {
-with:         if false {
+replace:     if asleep {
+with:     if false {

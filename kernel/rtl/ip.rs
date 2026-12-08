@@ -19,8 +19,8 @@ unsafe fn scan_wstr(s: *const u16) -> ([u16; MAX_IP_SCAN], usize) {
     let mut buf = [0u16; MAX_IP_SCAN];
     let mut len = 0;
     while len < MAX_IP_SCAN {
-        // SAFETY: per the contract.
-        let ch = unsafe { s.add(len).read_unaligned() };
+        // SAFETY: caller guarantees `s` is a readable NUL-terminated UTF-16 string.
+        let ch = unsafe { s.wrapping_add(len).read_unaligned() };
         if ch == 0 {
             break;
         }
@@ -39,16 +39,17 @@ pub(crate) unsafe extern "C" fn RtlIpv4AddressToStringW(
     addr: *const [u8; 4],
     s: *mut u16,
 ) -> *mut u16 {
-    // SAFETY: per the contract.
-    unsafe {
-        let (buf, len) = ip::format_ipv4(addr.read_unaligned(), 0);
-        for (i, &ch) in buf[..len].iter().enumerate() {
-            s.add(i).write_unaligned(ch);
-        }
-        let end = s.add(len);
-        end.write_unaligned(0);
-        end
+    // SAFETY: caller guarantees `addr` points to 4 readable bytes.
+    let bytes = unsafe { addr.read_unaligned() };
+    let (buf, len) = ip::format_ipv4(bytes, 0);
+    for (i, &ch) in buf[..len].iter().enumerate() {
+        // SAFETY: caller guarantees `s` is writable for at least 16 `u16` units.
+        unsafe { s.wrapping_add(i).write_unaligned(ch) };
     }
+    let end = s.wrapping_add(len);
+    // SAFETY: `len < 16`, so `end` is within `s`'s writable capacity.
+    unsafe { end.write_unaligned(0) };
+    end
 }
 
 /// [`RtlIpv4AddressToStringExW`](https://learn.microsoft.com/en-us/windows/win32/api/ip2string/nf-ip2string-rtlipv4addresstostringexw):
@@ -67,24 +68,27 @@ pub(crate) unsafe extern "C" fn RtlIpv4AddressToStringExW(
     if address.is_null() || address_string_length.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    // SAFETY: per the contract.
-    unsafe {
-        let (buf, len) = ip::format_ipv4(address.read_unaligned(), port);
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "formatted IPv4 string length fits in u32"
-        )]
-        let needed = (len + 1) as u32;
-        let avail = address_string_length.read_unaligned();
-        address_string_length.write_unaligned(needed);
-        if address_string.is_null() || avail < needed {
-            return STATUS_INVALID_PARAMETER;
-        }
-        for (i, &ch) in buf[..len].iter().enumerate() {
-            address_string.add(i).write_unaligned(ch);
-        }
-        address_string.add(len).write_unaligned(0);
+    // SAFETY: caller guarantees `address` points to 4 readable bytes.
+    let bytes = unsafe { address.read_unaligned() };
+    let (buf, len) = ip::format_ipv4(bytes, port);
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "formatted IPv4 string length fits in u32"
+    )]
+    let needed = (len + 1) as u32;
+    // SAFETY: caller guarantees `address_string_length` is readable.
+    let avail = unsafe { address_string_length.read_unaligned() };
+    // SAFETY: caller guarantees `address_string_length` is writable.
+    unsafe { address_string_length.write_unaligned(needed) };
+    if address_string.is_null() || avail < needed {
+        return STATUS_INVALID_PARAMETER;
     }
+    for (i, &ch) in buf[..len].iter().enumerate() {
+        // SAFETY: `avail >= needed = len + 1`, so `address_string` is writable through `len`.
+        unsafe { address_string.wrapping_add(i).write_unaligned(ch) };
+    }
+    // SAFETY: `avail >= needed = len + 1`, so the NUL slot at `len` is writable.
+    unsafe { address_string.wrapping_add(len).write_unaligned(0) };
     STATUS_SUCCESS
 }
 
@@ -109,19 +113,18 @@ pub(crate) unsafe extern "C" fn RtlIpv4StringToAddressW(
     let (buf, len) = unsafe { scan_wstr(s) };
     match ip::parse_ipv4(&buf[..len], strict != 0) {
         Ok((bytes, used)) => {
-            // SAFETY: per the contract.
-            unsafe {
-                addr.write_unaligned(bytes);
-                if !terminator.is_null() {
-                    terminator.write_unaligned(s.add(used));
-                }
+            // SAFETY: caller guarantees `addr` is writable.
+            unsafe { addr.write_unaligned(bytes) };
+            if !terminator.is_null() {
+                // SAFETY: caller guarantees non-null `terminator` is writable.
+                unsafe { terminator.write_unaligned(s.wrapping_add(used)) };
             }
             STATUS_SUCCESS
         }
         Err(stopped) => {
             if !terminator.is_null() {
-                // SAFETY: per the contract.
-                unsafe { terminator.write_unaligned(s.add(stopped)) };
+                // SAFETY: caller guarantees non-null `terminator` is writable.
+                unsafe { terminator.write_unaligned(s.wrapping_add(stopped)) };
             }
             STATUS_INVALID_PARAMETER
         }
@@ -149,8 +152,8 @@ pub(crate) unsafe extern "C" fn RtlIpv4StringToAddressA(
     let mut buf = [0u16; MAX_IP_SCAN];
     let mut len = 0usize;
     while len < MAX_IP_SCAN {
-        // SAFETY: per caller contract.
-        let ch = unsafe { s.add(len).read() };
+        // SAFETY: caller guarantees `s` is a readable NUL-terminated ASCII string.
+        let ch = unsafe { s.wrapping_add(len).read() };
         if ch == 0 {
             break;
         }
@@ -159,19 +162,18 @@ pub(crate) unsafe extern "C" fn RtlIpv4StringToAddressA(
     }
     match ip::parse_ipv4(&buf[..len], strict != 0) {
         Ok((bytes, used)) => {
-            // SAFETY: per caller contract.
-            unsafe {
-                addr.write_unaligned(bytes);
-                if !terminator.is_null() {
-                    terminator.write_unaligned(s.add(used));
-                }
+            // SAFETY: caller guarantees `addr` is writable.
+            unsafe { addr.write_unaligned(bytes) };
+            if !terminator.is_null() {
+                // SAFETY: caller guarantees non-null `terminator` is writable.
+                unsafe { terminator.write_unaligned(s.wrapping_add(used)) };
             }
             STATUS_SUCCESS
         }
         Err(stopped) => {
             if !terminator.is_null() {
-                // SAFETY: per caller contract.
-                unsafe { terminator.write_unaligned(s.add(stopped)) };
+                // SAFETY: caller guarantees non-null `terminator` is writable.
+                unsafe { terminator.write_unaligned(s.wrapping_add(stopped)) };
             }
             STATUS_INVALID_PARAMETER
         }
@@ -187,16 +189,17 @@ pub(crate) unsafe extern "C" fn RtlIpv6AddressToStringW(
     addr: *const [u8; 16],
     s: *mut u16,
 ) -> *mut u16 {
-    // SAFETY: per the contract.
-    unsafe {
-        let (buf, len) = ip::format_ipv6(addr.read_unaligned(), 0, 0);
-        for (i, &ch) in buf[..len].iter().enumerate() {
-            s.add(i).write_unaligned(ch);
-        }
-        let end = s.add(len);
-        end.write_unaligned(0);
-        end
+    // SAFETY: caller guarantees `addr` points to 16 readable bytes.
+    let bytes = unsafe { addr.read_unaligned() };
+    let (buf, len) = ip::format_ipv6(bytes, 0, 0);
+    for (i, &ch) in buf[..len].iter().enumerate() {
+        // SAFETY: caller guarantees `s` is writable for at least 46 `u16` units.
+        unsafe { s.wrapping_add(i).write_unaligned(ch) };
     }
+    let end = s.wrapping_add(len);
+    // SAFETY: `len < 46`, so `end` is within `s`'s writable capacity.
+    unsafe { end.write_unaligned(0) };
+    end
 }
 
 /// [`RtlIpv6AddressToStringExW`](https://learn.microsoft.com/en-us/windows/win32/api/ip2string/nf-ip2string-rtlipv6addresstostringexw).
@@ -214,24 +217,27 @@ pub(crate) unsafe extern "C" fn RtlIpv6AddressToStringExW(
     if address.is_null() || address_string_length.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    // SAFETY: per the contract.
-    unsafe {
-        let (buf, len) = ip::format_ipv6(address.read_unaligned(), scope_id, port);
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "formatted IPv6 string length fits in u32"
-        )]
-        let needed = (len + 1) as u32;
-        let avail = address_string_length.read_unaligned();
-        address_string_length.write_unaligned(needed);
-        if address_string.is_null() || avail < needed {
-            return STATUS_INVALID_PARAMETER;
-        }
-        for (i, &ch) in buf[..len].iter().enumerate() {
-            address_string.add(i).write_unaligned(ch);
-        }
-        address_string.add(len).write_unaligned(0);
+    // SAFETY: caller guarantees `address` points to 16 readable bytes.
+    let bytes = unsafe { address.read_unaligned() };
+    let (buf, len) = ip::format_ipv6(bytes, scope_id, port);
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "formatted IPv6 string length fits in u32"
+    )]
+    let needed = (len + 1) as u32;
+    // SAFETY: caller guarantees `address_string_length` is readable.
+    let avail = unsafe { address_string_length.read_unaligned() };
+    // SAFETY: caller guarantees `address_string_length` is writable.
+    unsafe { address_string_length.write_unaligned(needed) };
+    if address_string.is_null() || avail < needed {
+        return STATUS_INVALID_PARAMETER;
     }
+    for (i, &ch) in buf[..len].iter().enumerate() {
+        // SAFETY: `avail >= needed = len + 1`, so `address_string` is writable through `len`.
+        unsafe { address_string.wrapping_add(i).write_unaligned(ch) };
+    }
+    // SAFETY: `avail >= needed = len + 1`, so the NUL slot at `len` is writable.
+    unsafe { address_string.wrapping_add(len).write_unaligned(0) };
     STATUS_SUCCESS
 }
 
@@ -255,19 +261,18 @@ pub(crate) unsafe extern "C" fn RtlIpv6StringToAddressW(
     let (buf, len) = unsafe { scan_wstr(s) };
     match ip::parse_ipv6(&buf[..len]) {
         Ok((bytes, used)) => {
-            // SAFETY: per the contract.
-            unsafe {
-                addr.write_unaligned(bytes);
-                if !terminator.is_null() {
-                    terminator.write_unaligned(s.add(used));
-                }
+            // SAFETY: caller guarantees `addr` is writable.
+            unsafe { addr.write_unaligned(bytes) };
+            if !terminator.is_null() {
+                // SAFETY: caller guarantees non-null `terminator` is writable.
+                unsafe { terminator.write_unaligned(s.wrapping_add(used)) };
             }
             STATUS_SUCCESS
         }
         Err(stopped) => {
             if !terminator.is_null() {
-                // SAFETY: per the contract.
-                unsafe { terminator.write_unaligned(s.add(stopped)) };
+                // SAFETY: caller guarantees non-null `terminator` is writable.
+                unsafe { terminator.write_unaligned(s.wrapping_add(stopped)) };
             }
             STATUS_INVALID_PARAMETER
         }
@@ -292,11 +297,10 @@ pub(crate) unsafe extern "C" fn RtlIpv4StringToAddressExW(
     let (buf, len) = unsafe { scan_wstr(address_string) };
     match ip::parse_ipv4_ex(&buf[..len], strict != 0) {
         Some((bytes, p)) => {
-            // SAFETY: checked non-null.
-            unsafe {
-                address.write_unaligned(bytes);
-                port.write_unaligned(p);
-            }
+            // SAFETY: caller guarantees `address` is writable.
+            unsafe { address.write_unaligned(bytes) };
+            // SAFETY: caller guarantees `port` is writable.
+            unsafe { port.write_unaligned(p) };
             STATUS_SUCCESS
         }
         None => STATUS_INVALID_PARAMETER,
@@ -321,12 +325,12 @@ pub(crate) unsafe extern "C" fn RtlIpv6StringToAddressExW(
     let (buf, len) = unsafe { scan_wstr(address_string) };
     match ip::parse_ipv6_ex(&buf[..len]) {
         Some((bytes, scope, p)) => {
-            // SAFETY: checked non-null.
-            unsafe {
-                address.write_unaligned(bytes);
-                scope_id.write_unaligned(scope);
-                port.write_unaligned(p);
-            }
+            // SAFETY: caller guarantees `address` is writable.
+            unsafe { address.write_unaligned(bytes) };
+            // SAFETY: caller guarantees `scope_id` is writable.
+            unsafe { scope_id.write_unaligned(scope) };
+            // SAFETY: caller guarantees `port` is writable.
+            unsafe { port.write_unaligned(p) };
             STATUS_SUCCESS
         }
         None => STATUS_INVALID_PARAMETER,
@@ -364,12 +368,9 @@ pub(crate) unsafe extern "C" fn RtlCompareAltitudes(
     altitude1: *const UNICODE_STRING,
     altitude2: *const UNICODE_STRING,
 ) -> i32 {
-    // SAFETY: per the contract.
-    let (a, b) = unsafe {
-        (
-            super::copy_unicode(altitude1),
-            super::copy_unicode(altitude2),
-        )
-    };
+    // SAFETY: caller guarantees `altitude1` points to a valid `UNICODE_STRING`.
+    let a = unsafe { super::copy_unicode(altitude1) };
+    // SAFETY: caller guarantees `altitude2` points to a valid `UNICODE_STRING`.
+    let b = unsafe { super::copy_unicode(altitude2) };
     ip::compare_altitudes(&a, &b)
 }

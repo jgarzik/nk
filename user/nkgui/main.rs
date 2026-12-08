@@ -17,6 +17,7 @@
 
 #![no_std]
 #![no_main]
+#![allow(clippy::multiple_unsafe_ops_per_block)]
 
 use core::ffi::c_void;
 use core::fmt::{self, Write as _};

@@ -4,5 +4,5 @@
 scenario: x86_64
 fails: io.requestor-process
 file: kernel/io/irp.rs
-replace:             ATTACHED_APC_ENVIRONMENT => thread_layout::APC_STATE_PROCESS,
-with:             ATTACHED_APC_ENVIRONMENT => thread_layout::PROCESS,
+replace:         ATTACHED_APC_ENVIRONMENT => thread_layout::APC_STATE_PROCESS,
+with:         ATTACHED_APC_ENVIRONMENT => thread_layout::PROCESS,

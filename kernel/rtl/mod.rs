@@ -27,6 +27,7 @@ pub(crate) mod resource;
 pub(crate) mod splay;
 pub(crate) mod string;
 
+use core::mem::offset_of;
 use nk_ntabi::io::{RTL_OSVERSIONINFOEXW, UNICODE_STRING};
 use nk_ntabi::status::{
     NTSTATUS, STATUS_INVALID_PARAMETER, STATUS_REVISION_MISMATCH, STATUS_SUCCESS,
@@ -42,13 +43,15 @@ pub(crate) unsafe fn copy_unicode(us: *const UNICODE_STRING) -> alloc::vec::Vec<
     if us.is_null() {
         return out;
     }
-    // SAFETY: per the contract, the header is readable and the buffer
-    // holds `Length / 2` units. Drivers may pack strings, so read unaligned.
-    unsafe {
-        let (buf, len) = ((*us).Buffer, usize::from((*us).Length) / 2);
-        if !buf.is_null() {
-            out.extend((0..len).map(|i| buf.add(i).read_unaligned()));
-        }
+    // SAFETY: caller guarantees `us` points to a readable `UNICODE_STRING`.
+    // Drivers may pack strings, so read unaligned.
+    let hdr = unsafe { us.read_unaligned() };
+    let (buf, len) = (hdr.Buffer, usize::from(hdr.Length) / 2);
+    if !buf.is_null() {
+        out.extend((0..len).map(|i| {
+            // SAFETY: caller guarantees `buf` holds at least `Length / 2` `u16` units.
+            unsafe { buf.wrapping_add(i).read_unaligned() }
+        }));
     }
     out
 }
@@ -117,22 +120,63 @@ pub(crate) unsafe extern "C" fn RtlGetVersion(info: *mut RTL_OSVERSIONINFOEXW) -
     const PLATFORM_NT: u32 = 2;
     /// `VER_NT_WORKSTATION`.
     const WORKSTATION: u8 = 1;
-    // SAFETY: per the contract.
-    unsafe {
-        let size = (&raw const (*info).dwOSVersionInfoSize).read();
-        (&raw mut (*info).dwMajorVersion).write(VERSION.0);
-        (&raw mut (*info).dwMinorVersion).write(VERSION.1);
-        (&raw mut (*info).dwBuildNumber).write(VERSION.2);
-        (&raw mut (*info).dwPlatformId).write(PLATFORM_NT);
-        // No service pack: an empty string.
-        (&raw mut (*info).szCSDVersion).cast::<u16>().write(0);
-        if size as usize == size_of::<RTL_OSVERSIONINFOEXW>() {
-            (&raw mut (*info).wServicePackMajor).write(0);
-            (&raw mut (*info).wServicePackMinor).write(0);
-            (&raw mut (*info).wSuiteMask).write(0x0110);
-            (&raw mut (*info).wProductType).write(WORKSTATION);
-            (&raw mut (*info).wReserved).write(0);
-        }
+    let size_slot = info
+        .wrapping_byte_add(offset_of!(RTL_OSVERSIONINFOEXW, dwOSVersionInfoSize))
+        .cast::<u32>();
+    // SAFETY: caller guarantees `info` points to a readable `RTL_OSVERSIONINFO(EX)W`.
+    let size = unsafe { size_slot.read() };
+    let major_slot = info
+        .wrapping_byte_add(offset_of!(RTL_OSVERSIONINFOEXW, dwMajorVersion))
+        .cast::<u32>();
+    // SAFETY: caller guarantees `info` is writable.
+    unsafe { major_slot.write(VERSION.0) };
+    let minor_slot = info
+        .wrapping_byte_add(offset_of!(RTL_OSVERSIONINFOEXW, dwMinorVersion))
+        .cast::<u32>();
+    // SAFETY: caller guarantees `info` is writable.
+    unsafe { minor_slot.write(VERSION.1) };
+    let build_slot = info
+        .wrapping_byte_add(offset_of!(RTL_OSVERSIONINFOEXW, dwBuildNumber))
+        .cast::<u32>();
+    // SAFETY: caller guarantees `info` is writable.
+    unsafe { build_slot.write(VERSION.2) };
+    let platform_slot = info
+        .wrapping_byte_add(offset_of!(RTL_OSVERSIONINFOEXW, dwPlatformId))
+        .cast::<u32>();
+    // SAFETY: caller guarantees `info` is writable.
+    unsafe { platform_slot.write(PLATFORM_NT) };
+    // No service pack: an empty string.
+    let csd_slot = info
+        .wrapping_byte_add(offset_of!(RTL_OSVERSIONINFOEXW, szCSDVersion))
+        .cast::<u16>();
+    // SAFETY: caller guarantees `info` is writable.
+    unsafe { csd_slot.write(0) };
+    if size as usize == size_of::<RTL_OSVERSIONINFOEXW>() {
+        let sp_major = info
+            .wrapping_byte_add(offset_of!(RTL_OSVERSIONINFOEXW, wServicePackMajor))
+            .cast::<u16>();
+        // SAFETY: `dwOSVersionInfoSize` matches `RTL_OSVERSIONINFOEXW`, so Ex fields are writable.
+        unsafe { sp_major.write(0) };
+        let sp_minor = info
+            .wrapping_byte_add(offset_of!(RTL_OSVERSIONINFOEXW, wServicePackMinor))
+            .cast::<u16>();
+        // SAFETY: `dwOSVersionInfoSize` matches `RTL_OSVERSIONINFOEXW`, so Ex fields are writable.
+        unsafe { sp_minor.write(0) };
+        let suite = info
+            .wrapping_byte_add(offset_of!(RTL_OSVERSIONINFOEXW, wSuiteMask))
+            .cast::<u16>();
+        // SAFETY: `dwOSVersionInfoSize` matches `RTL_OSVERSIONINFOEXW`, so Ex fields are writable.
+        unsafe { suite.write(0x0110) };
+        let product = info
+            .wrapping_byte_add(offset_of!(RTL_OSVERSIONINFOEXW, wProductType))
+            .cast::<u8>();
+        // SAFETY: `dwOSVersionInfoSize` matches `RTL_OSVERSIONINFOEXW`, so Ex fields are writable.
+        unsafe { product.write(WORKSTATION) };
+        let reserved = info
+            .wrapping_byte_add(offset_of!(RTL_OSVERSIONINFOEXW, wReserved))
+            .cast::<u8>();
+        // SAFETY: `dwOSVersionInfoSize` matches `RTL_OSVERSIONINFOEXW`, so Ex fields are writable.
+        unsafe { reserved.write(0) };
     }
     STATUS_SUCCESS
 }
@@ -261,13 +305,14 @@ pub(crate) unsafe extern "C" fn RtlDeriveCapabilitySidsFromName(
         .map(nk_rtl::upcase::upcase_char)
         .collect();
     let (group, capability) = nk_security::capability::derive(&upper);
-    // SAFETY: per the contract; each SID fits the room it is given.
-    unsafe {
-        group_sid.write_bytes(0, GROUP_SID_ROOM);
-        capability_sid.write_bytes(0, CAPABILITY_SID_ROOM);
-        group_sid.copy_from_nonoverlapping(group.as_ptr(), group.len());
-        capability_sid.copy_from_nonoverlapping(capability.as_ptr(), capability.len());
-    }
+    // SAFETY: caller guarantees `group_sid` is writable for `GROUP_SID_ROOM` bytes.
+    unsafe { group_sid.write_bytes(0, GROUP_SID_ROOM) };
+    // SAFETY: caller guarantees `capability_sid` is writable for `CAPABILITY_SID_ROOM` bytes.
+    unsafe { capability_sid.write_bytes(0, CAPABILITY_SID_ROOM) };
+    // SAFETY: `group.len() <= GROUP_SID_ROOM` and `group_sid` is writable.
+    unsafe { group_sid.copy_from_nonoverlapping(group.as_ptr(), group.len()) };
+    // SAFETY: `capability.len() <= CAPABILITY_SID_ROOM` and `capability_sid` is writable.
+    unsafe { capability_sid.copy_from_nonoverlapping(capability.as_ptr(), capability.len()) };
     STATUS_SUCCESS
 }
 
@@ -341,8 +386,10 @@ pub(crate) extern "C" fn RtlIsMultiSessionSku() -> u8 {
 /// `dst` is writable and `src` is readable for 8 bytes.
 pub(crate) unsafe extern "C" fn RtlCopyLuid(dst: *mut u64, src: *const u64) {
     if !dst.is_null() && !src.is_null() {
-        // SAFETY: per the contract.
-        unsafe { dst.write_unaligned(src.read_unaligned()) };
+        // SAFETY: caller guarantees `src` is readable for 8 bytes.
+        let val = unsafe { src.read_unaligned() };
+        // SAFETY: caller guarantees `dst` is writable for 8 bytes.
+        unsafe { dst.write_unaligned(val) };
     }
 }
 
@@ -361,8 +408,8 @@ pub(crate) unsafe extern "C" fn RtlCompareMemoryUlong(
     }
     let words = length / 4;
     for i in 0..words {
-        // SAFETY: per the contract.
-        if unsafe { source.add(i).read_unaligned() } != pattern {
+        // SAFETY: caller guarantees `source` is readable for `words` `u32` words.
+        if unsafe { source.wrapping_add(i).read_unaligned() } != pattern {
             return i * 4;
         }
     }
@@ -381,26 +428,24 @@ pub(crate) unsafe extern "C" fn RtlAppendStringToString(
     if destination.is_null() || source.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    // SAFETY: per the contract.
-    unsafe {
-        let src_len = (*source).Length;
-        if src_len == 0 {
-            return STATUS_SUCCESS;
-        }
-        let dst_len = (*destination).Length;
-        let dst_max = (*destination).MaximumLength;
-        let Some(new_len) = dst_len.checked_add(src_len) else {
-            return nk_ntabi::status::STATUS_BUFFER_TOO_SMALL;
-        };
-        if new_len > dst_max || (*destination).Buffer.is_null() || (*source).Buffer.is_null() {
-            return nk_ntabi::status::STATUS_BUFFER_TOO_SMALL;
-        }
-        (*destination)
-            .Buffer
-            .add(usize::from(dst_len))
-            .copy_from_nonoverlapping((*source).Buffer, usize::from(src_len));
-        (*destination).Length = new_len;
+    // SAFETY: caller guarantees `source` points to a readable `STRING`.
+    let src = unsafe { source.read() };
+    if src.Length == 0 {
+        return STATUS_SUCCESS;
     }
+    // SAFETY: caller guarantees `destination` points to a readable/writable `STRING`.
+    let dst = unsafe { destination.read() };
+    let Some(new_len) = dst.Length.checked_add(src.Length) else {
+        return nk_ntabi::status::STATUS_BUFFER_TOO_SMALL;
+    };
+    if new_len > dst.MaximumLength || dst.Buffer.is_null() || src.Buffer.is_null() {
+        return nk_ntabi::status::STATUS_BUFFER_TOO_SMALL;
+    }
+    let dst_tail = dst.Buffer.wrapping_add(usize::from(dst.Length));
+    // SAFETY: `new_len <= dst.MaximumLength`, so `dst_tail` holds `src.Length` writable bytes.
+    unsafe { dst_tail.copy_from_nonoverlapping(src.Buffer, usize::from(src.Length)) };
+    // SAFETY: caller guarantees `destination` is writable.
+    unsafe { (*destination).Length = new_len };
     STATUS_SUCCESS
 }
 
@@ -428,10 +473,12 @@ pub(crate) unsafe extern "C" fn RtlFormatCurrentUserKeyPath(
         reason = "fixed registry path length is 48 bytes"
     )]
     let (length, max_length) = (byte_len as u16, alloc_len as u16);
-    // SAFETY: freshly allocated pool block of `alloc_len` bytes.
+    // SAFETY: freshly allocated pool block of `alloc_len = (units.len() + 1) * 2` bytes.
+    unsafe { buf.copy_from_nonoverlapping(units.as_ptr(), units.len()) };
+    // SAFETY: `buf` has space for the trailing NUL `u16` at `units.len()`.
+    unsafe { buf.wrapping_add(units.len()).write(0) };
+    // SAFETY: caller guarantees `current_user_key_path` is writable.
     unsafe {
-        buf.copy_from_nonoverlapping(units.as_ptr(), units.len());
-        buf.add(units.len()).write(0);
         current_user_key_path.write_unaligned(UNICODE_STRING {
             Length: length,
             MaximumLength: max_length,
@@ -580,19 +627,19 @@ pub(crate) unsafe extern "C" fn RtlIntegerToChar(
     if length < 0 && n < cap {
         let pad = cap - n;
         for _ in 0..pad {
-            // SAFETY: within `cap`.
-            unsafe { string.add(pos).write(b'0') };
+            // SAFETY: `pos < cap`, within caller's writable buffer.
+            unsafe { string.wrapping_add(pos).write(b'0') };
             pos += 1;
         }
     }
     for i in (0..n).rev() {
-        // SAFETY: within `cap`.
-        unsafe { string.add(pos).write(digits[i]) };
+        // SAFETY: `pos < cap`, within caller's writable buffer.
+        unsafe { string.wrapping_add(pos).write(digits[i]) };
         pos += 1;
     }
     if pos < cap {
-        // SAFETY: within `cap`.
-        unsafe { string.add(pos).write(0) };
+        // SAFETY: `pos < cap`, within caller's writable buffer.
+        unsafe { string.wrapping_add(pos).write(0) };
     }
     STATUS_SUCCESS
 }
@@ -609,16 +656,18 @@ pub(crate) unsafe extern "C" fn RtlPrefixString(
     if string1.is_null() || string2.is_null() {
         return 0;
     }
-    // SAFETY: per the contract.
-    let (s1, s2) = unsafe { (string1.read_unaligned(), string2.read_unaligned()) };
+    // SAFETY: caller guarantees `string1` points to a readable `STRING`.
+    let s1 = unsafe { string1.read_unaligned() };
+    // SAFETY: caller guarantees `string2` points to a readable `STRING`.
+    let s2 = unsafe { string2.read_unaligned() };
     if s1.Length > s2.Length {
         return 0;
     }
     for i in 0..usize::from(s1.Length) {
-        // SAFETY: lengths checked above.
-        let mut a = unsafe { s1.Buffer.add(i).read() };
-        // SAFETY: lengths checked above.
-        let mut b = unsafe { s2.Buffer.add(i).read() };
+        // SAFETY: `i < s1.Length`, within `s1.Buffer`.
+        let mut a = unsafe { s1.Buffer.wrapping_add(i).read() };
+        // SAFETY: `i < s1.Length <= s2.Length`, within `s2.Buffer`.
+        let mut b = unsafe { s2.Buffer.wrapping_add(i).read() };
         if case_insensitive != 0 {
             a = a.to_ascii_lowercase();
             b = b.to_ascii_lowercase();
@@ -795,22 +844,25 @@ pub(crate) unsafe extern "C" fn RtlCopyString(
     if destination.is_null() {
         return;
     }
-    // SAFETY: per the contract.
-    unsafe {
-        if source.is_null() {
-            (&raw mut (*destination).Length).write_unaligned(0);
-            return;
-        }
-        let src_len = (&raw const (*source).Length).read_unaligned();
-        let dst_max = (&raw const (*destination).MaximumLength).read_unaligned();
-        let src_buf = (&raw const (*source).Buffer).read_unaligned();
-        let dst_buf = (&raw const (*destination).Buffer).read_unaligned();
-        let copy = src_len.min(dst_max);
-        if copy > 0 && !src_buf.is_null() && !dst_buf.is_null() {
-            core::ptr::copy(src_buf, dst_buf, usize::from(copy));
-        }
-        (&raw mut (*destination).Length).write_unaligned(copy);
+    let len_slot = destination
+        .wrapping_byte_add(offset_of!(nk_ntabi::rtl::STRING, Length))
+        .cast::<u16>();
+    if source.is_null() {
+        // SAFETY: caller guarantees `destination` is writable.
+        unsafe { len_slot.write_unaligned(0) };
+        return;
     }
+    // SAFETY: caller guarantees `source` points to a readable `STRING`.
+    let src = unsafe { source.read_unaligned() };
+    // SAFETY: caller guarantees `destination` points to a readable `STRING`.
+    let dst = unsafe { destination.read_unaligned() };
+    let copy = src.Length.min(dst.MaximumLength);
+    if copy > 0 && !src.Buffer.is_null() && !dst.Buffer.is_null() {
+        // SAFETY: `src.Buffer` is readable and `dst.Buffer` is writable for `copy` bytes.
+        unsafe { core::ptr::copy(src.Buffer, dst.Buffer, usize::from(copy)) };
+    }
+    // SAFETY: caller guarantees `destination` is writable.
+    unsafe { len_slot.write_unaligned(copy) };
 }
 
 /// [`RtlUpperString`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-rtlupperstring):
@@ -826,21 +878,24 @@ pub(crate) unsafe extern "C" fn RtlUpperString(
     if destination.is_null() || source.is_null() {
         return;
     }
-    // SAFETY: per the contract.
-    unsafe {
-        let src_len = (&raw const (*source).Length).read_unaligned();
-        let dst_max = (&raw const (*destination).MaximumLength).read_unaligned();
-        let src_buf = (&raw const (*source).Buffer).read_unaligned();
-        let dst_buf = (&raw const (*destination).Buffer).read_unaligned();
-        let copy = src_len.min(dst_max);
-        if copy > 0 && !src_buf.is_null() && !dst_buf.is_null() {
-            for i in 0..usize::from(copy) {
-                let b = src_buf.add(i).read();
-                dst_buf.add(i).write(b.to_ascii_uppercase());
-            }
+    // SAFETY: caller guarantees `source` points to a readable `STRING`.
+    let src = unsafe { source.read_unaligned() };
+    // SAFETY: caller guarantees `destination` points to a readable `STRING`.
+    let dst = unsafe { destination.read_unaligned() };
+    let copy = src.Length.min(dst.MaximumLength);
+    if copy > 0 && !src.Buffer.is_null() && !dst.Buffer.is_null() {
+        for i in 0..usize::from(copy) {
+            // SAFETY: `i < copy <= src.Length`, within `src.Buffer`.
+            let b = unsafe { src.Buffer.wrapping_add(i).read() };
+            // SAFETY: `i < copy <= dst.MaximumLength`, within `dst.Buffer`.
+            unsafe { dst.Buffer.wrapping_add(i).write(b.to_ascii_uppercase()) };
         }
-        (&raw mut (*destination).Length).write_unaligned(copy);
     }
+    let len_slot = destination
+        .wrapping_byte_add(offset_of!(nk_ntabi::rtl::STRING, Length))
+        .cast::<u16>();
+    // SAFETY: caller guarantees `destination` is writable.
+    unsafe { len_slot.write_unaligned(copy) };
 }
 
 /// `RtlFormatMessage`: format a UTF-16 message template into `buffer`,
@@ -866,13 +921,15 @@ pub(crate) unsafe extern "C" fn RtlFormatMessage(
         return STATUS_INVALID_PARAMETER;
     }
     let mut src_units = alloc::vec::Vec::new();
-    // SAFETY: per the contract, `message_format` is NUL-terminated UTF-16.
-    unsafe {
-        let mut p = message_format;
-        while p.read_unaligned() != 0 {
-            src_units.push(p.read_unaligned());
-            p = p.add(1);
+    let mut p = message_format;
+    loop {
+        // SAFETY: caller guarantees `message_format` is a readable NUL-terminated UTF-16 string.
+        let ch = unsafe { p.read_unaligned() };
+        if ch == 0 {
+            break;
         }
+        src_units.push(ch);
+        p = p.wrapping_add(1);
     }
     let Ok(mut out_units) = crate::rt::try_vec_with_capacity::<u16>(src_units.len() + 1) else {
         return nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES;
@@ -884,7 +941,7 @@ pub(crate) unsafe extern "C" fn RtlFormatMessage(
         ignore_inserts != 0 || arguments.is_null(),
         |idx, sink| {
             // SAFETY: caller-provided argument array or va_list slot for `%1`..`%9`.
-            let ptr = unsafe { arguments.add(idx).read_unaligned() };
+            let ptr = unsafe { arguments.wrapping_add(idx).read_unaligned() };
             if ptr == 0 {
                 return;
             }
@@ -943,16 +1000,15 @@ pub(crate) unsafe extern "C" fn RtlFormatMessage(
                 clippy::cast_possible_truncation,
                 reason = "ANSI RtlFormatMessage writes the low byte of each formatted unit"
             )]
+            let b = u as u8;
             // SAFETY: `idx < need_bytes <= length`.
-            unsafe {
-                buffer.add(idx).write(u as u8);
-            }
+            unsafe { buffer.wrapping_add(idx).write(b) };
         }
     } else {
         let out_w = buffer.cast::<u16>();
         for (idx, &u) in out_units.iter().enumerate() {
             // SAFETY: `idx * 2 + 2 <= need_bytes <= length`.
-            unsafe { out_w.add(idx).write_unaligned(u) };
+            unsafe { out_w.wrapping_add(idx).write_unaligned(u) };
         }
     }
     STATUS_SUCCESS
@@ -1044,17 +1100,16 @@ pub(crate) unsafe extern "C" fn RtlUnicodeStringToInt64(
     let units = unsafe { copy_unicode(string) };
     match nk_rtl::convert::unicode_to_int64(&units, base) {
         Some((v, consumed)) => {
-            // SAFETY: checked non-null.
-            unsafe {
-                value.write_unaligned(v);
-                if !end_pointer.is_null() {
-                    let end = if us.Buffer.is_null() {
-                        core::ptr::null()
-                    } else {
-                        us.Buffer.add(consumed)
-                    };
-                    end_pointer.write_unaligned(end);
-                }
+            // SAFETY: caller guarantees `value` is writable.
+            unsafe { value.write_unaligned(v) };
+            if !end_pointer.is_null() {
+                let end = if us.Buffer.is_null() {
+                    core::ptr::null()
+                } else {
+                    us.Buffer.wrapping_add(consumed)
+                };
+                // SAFETY: caller guarantees non-null `end_pointer` is writable.
+                unsafe { end_pointer.write_unaligned(end) };
             }
             STATUS_SUCCESS
         }
@@ -1163,14 +1218,15 @@ pub(crate) unsafe extern "C" fn RtlCreateSystemVolumeInformationFolder(
         oa_ref: &OBJECT_ATTRIBUTES,
         iosb_ref: &mut IO_STATUS_BLOCK,
     ) -> NTSTATUS {
-        // SAFETY: local stack structures valid for the duration of `create_file`.
-        let (h_out, oa_in, iosb_out) = unsafe {
-            (
-                crate::syscall::capture::UserOut::new(core::ptr::from_mut(handle_ptr), rq),
-                crate::syscall::capture::UserIn::new(core::ptr::from_ref(oa_ref), rq),
-                crate::syscall::capture::UserOut::new(core::ptr::from_mut(iosb_ref), rq),
-            )
-        };
+        // SAFETY: `handle_ptr` points to a local stack `Handle` valid across `create_file`.
+        let h_out =
+            unsafe { crate::syscall::capture::UserOut::new(core::ptr::from_mut(handle_ptr), rq) };
+        // SAFETY: `oa_ref` points to a local stack `OBJECT_ATTRIBUTES` valid across `create_file`.
+        let oa_in =
+            unsafe { crate::syscall::capture::UserIn::new(core::ptr::from_ref(oa_ref), rq) };
+        // SAFETY: `iosb_ref` points to a local stack `IO_STATUS_BLOCK` valid across `create_file`.
+        let iosb_out =
+            unsafe { crate::syscall::capture::UserOut::new(core::ptr::from_mut(iosb_ref), rq) };
         let status = match crate::io::zwfile::create_file(
             rq,
             h_out,
@@ -1193,18 +1249,14 @@ pub(crate) unsafe extern "C" fn RtlCreateSystemVolumeInformationFolder(
         }
         status
     }
+    let body = || {
+        // SAFETY: invoked inside `with_kernel_previous_mode`, so `PreviousMode` is `KernelMode`.
+        let rq = unsafe { crate::syscall::capture::Requestor::kernel() };
+        create_svi_inner(&rq, &mut handle, &oa, &mut iosb)
+    };
     // SAFETY: kernel-mode export creating System Volume Information directory;
     // switch `PreviousMode` to `KernelMode` across IRP dispatch so external
     // filesystem/filter drivers calling `ExGetPreviousMode()` or
     // `SeAssignSecurity` observe `KernelMode`.
-    unsafe {
-        crate::kcore::thread::with_kernel_previous_mode(|| {
-            create_svi_inner(
-                &crate::syscall::capture::Requestor::kernel(),
-                &mut handle,
-                &oa,
-                &mut iosb,
-            )
-        })
-    }
+    unsafe { crate::kcore::thread::with_kernel_previous_mode(body) }
 }

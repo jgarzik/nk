@@ -61,11 +61,10 @@ pub(crate) unsafe extern "C" fn IoGetBootDiskInformationLite(
     if block.is_null() {
         return STATUS_INSUFFICIENT_RESOURCES;
     }
-    // SAFETY: a fresh block of the header's size; per the contract.
-    unsafe {
-        block.cast::<u32>().write_unaligned(0);
-        information.write(block);
-    }
+    // SAFETY: `block` is freshly allocated for `BOOT_DISK_HEADER` (>= 4) writable bytes.
+    unsafe { block.cast::<u32>().write_unaligned(0) };
+    // SAFETY: caller guarantees `information` points to writable `*mut u8` storage.
+    unsafe { information.write(block) };
     STATUS_SUCCESS
 }
 

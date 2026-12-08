@@ -28,25 +28,31 @@ pub(crate) unsafe fn query_information_object(
     output: &mut [u8],
 ) -> Result<IoResult, IoError> {
     let out = Buffer::of_mut(output);
-    // SAFETY: take a reference consumed by `send_referenced`; `output` lives until wait.
+    // SAFETY: take a reference on live `file` to be consumed by `send_referenced`.
+    unsafe { object::reference(file.cast()) };
+    // SAFETY: kernel-mode internal query on a referenced `FILE_OBJECT`.
+    let rq = unsafe { Requestor::kernel() };
+    let build = |_, irp: &super::super::irp::FreshIrp, _| {
+        // SAFETY: `Buffer::NONE` requires no source copy; allocates `out.len` system buffer.
+        unsafe { system_buffer_as(irp, Buffer::NONE, out.len, PreviousMode::Kernel) }.map(|()| {
+            if out.len != 0 {
+                let view = irp.as_view();
+                view.or_flags(IRP_INPUT_OPERATION);
+                // SAFETY: `output` stays borrowed until `.wait()` finishes below.
+                unsafe { view.set_user_buffer(out.ptr().cast()) };
+                irp.set_requestor_room(out.len);
+            }
+        })
+    };
+    // SAFETY: `send_referenced` consumes the reference taken above; `output` lives until `.wait()`.
     unsafe {
-        object::reference(file.cast());
         send_referenced(
             file,
             0,
             IRP_MJ_QUERY_INFORMATION,
             |_| [u64::from(out.len as u32), u64::from(class), 0, 0],
-            &Requestor::kernel(),
-            |_, irp, _| {
-                system_buffer_as(irp, Buffer::NONE, out.len, PreviousMode::Kernel).map(|()| {
-                    if out.len != 0 {
-                        let view = irp.as_view();
-                        view.or_flags(IRP_INPUT_OPERATION);
-                        view.set_user_buffer(out.ptr().cast());
-                        irp.set_requestor_room(out.len);
-                    }
-                })
-            },
+            &rq,
+            build,
         )
     }?
     .wait()
@@ -63,16 +69,23 @@ pub(crate) unsafe fn set_information_object(
     input: &[u8],
 ) -> Result<IoResult, IoError> {
     let buf = Buffer::of(input);
-    // SAFETY: take a reference consumed by `send_referenced`; `input` lives until wait.
+    // SAFETY: take a reference on live `file` to be consumed by `send_referenced`.
+    unsafe { object::reference(file.cast()) };
+    // SAFETY: kernel-mode internal set-information on a referenced `FILE_OBJECT`.
+    let rq = unsafe { Requestor::kernel() };
+    let build = |_, irp: &super::super::irp::FreshIrp, _| {
+        // SAFETY: `input` is a valid kernel slice copied into the system buffer.
+        unsafe { system_buffer_as(irp, buf, 0, PreviousMode::Kernel) }
+    };
+    // SAFETY: `send_referenced` consumes the reference taken above; `input` lives until `.wait()`.
     unsafe {
-        object::reference(file.cast());
         send_referenced(
             file,
             0,
             IRP_MJ_SET_INFORMATION,
             |_| [u64::from(buf.len as u32), u64::from(class), 0, 0],
-            &Requestor::kernel(),
-            |_, irp, _| system_buffer_as(irp, buf, 0, PreviousMode::Kernel),
+            &rq,
+            build,
         )
     }?
     .wait()
@@ -85,8 +98,10 @@ pub(super) fn set_information_kernel(
     class: u32,
     input: &[u8],
 ) -> Result<IoResult, IoError> {
+    // SAFETY: kernel-owned file helper uses kernel requestor mode.
+    let rq = unsafe { Requestor::kernel() };
     // SAFETY: `input` is a valid kernel slice borrowed until return.
-    unsafe { set_information_as(handle, class, Buffer::of(input), &Requestor::kernel()) }
+    unsafe { set_information_as(handle, class, Buffer::of(input), &rq) }
 }
 
 /// Mode-aware `IRP_MJ_SET_INFORMATION` on behalf of `rq`.
@@ -174,12 +189,17 @@ pub(crate) unsafe fn set_information_as(
                 open_object_as(&req, &fname_u16, &extra, rq).map_err(IoError::Refused)?;
             // Reject cross-device/cross-volume rename or hard-link targets
             // before sending `IRP_MJ_SET_INFORMATION` to the source filesystem.
-            // SAFETY: `src_ob` and `ob` are live referenced `FILE_OBJECT`s.
-            let same_device = unsafe {
-                let s = src_ob.cast::<FILE_OBJECT>();
-                let t = ob.cast::<FILE_OBJECT>();
-                (*s).DeviceObject == (*t).DeviceObject && (*s).Vpb == (*t).Vpb
-            };
+            let s = src_ob.cast::<FILE_OBJECT>();
+            let t = ob.cast::<FILE_OBJECT>();
+            // SAFETY: `src_ob` keeps `s` alive.
+            let s_dev = unsafe { (*s).DeviceObject };
+            // SAFETY: `ob` keeps `t` alive.
+            let t_dev = unsafe { (*t).DeviceObject };
+            // SAFETY: `src_ob` keeps `s` alive.
+            let s_vpb = unsafe { (*s).Vpb };
+            // SAFETY: `ob` keeps `t` alive.
+            let t_vpb = unsafe { (*t).Vpb };
+            let same_device = s_dev == t_dev && s_vpb == t_vpb;
             if !same_device {
                 return Err(IoError::Refused(STATUS_NOT_SAME_DEVICE));
             }
@@ -193,8 +213,14 @@ pub(crate) unsafe fn set_information_as(
         Some(slice) => (Buffer::of(slice), PreviousMode::Kernel),
         None => (input, mode),
     };
+    let build = |_, irp: &super::super::irp::FreshIrp, _| {
+        if eff_mode.is_user() {
+            probe_read(eff_buf)?;
+        }
+        // SAFETY: user-mode buffers are probed above and copied safely; kernel buffers live until `.wait()`.
+        unsafe { system_buffer_as(irp, eff_buf, 0, eff_mode) }
+    };
     // SAFETY: `src_ob.into_raw()` transfers our single reference to `send_referenced`;
-    // user-mode buffers are probed and copied safely in `system_buffer_as`;
     // `target_guard` keeps `param2` (`TargetFileObject`) live until `wait()` finishes.
     let res = unsafe {
         send_referenced(
@@ -210,12 +236,7 @@ pub(crate) unsafe fn set_information_as(
                 ]
             },
             rq,
-            |_, irp, _| {
-                if eff_mode.is_user() {
-                    probe_read(eff_buf)?;
-                }
-                system_buffer_as(irp, eff_buf, 0, eff_mode)
-            },
+            build,
         )
     }?
     .wait();
@@ -248,14 +269,13 @@ pub(crate) fn query_volume_information_as(
             });
         }
         let (file, _) = file_for(handle, rq, Needs::All(0))?;
-        // SAFETY: `file` is live and referenced by `file_for`; its
-        // `DeviceObject` stays live while `file` is open.
-        let (dev_type, chars) = unsafe {
-            let info = super::super::device::DevPtr::try_from_raw((*file).DeviceObject)
-                .map_or((0u32, 0u32), |d| (d.device_type(), d.characteristics()));
-            object::dereference(file.cast());
-            info
-        };
+        // SAFETY: `file` is live and referenced by `file_for`.
+        let dev_raw = unsafe { (*file).DeviceObject };
+        // SAFETY: `DeviceObject` stays live while `file` is referenced.
+        let (dev_type, chars) = unsafe { super::super::device::DevPtr::try_from_raw(dev_raw) }
+            .map_or((0u32, 0u32), |d| (d.device_type(), d.characteristics()));
+        // SAFETY: releases the OB reference returned by `file_for` above.
+        unsafe { object::dereference(file.cast()) };
         let payload = [dev_type, chars];
         if let Err(st) = output.write(payload) {
             return Err(IoError::Refused(st));
@@ -266,8 +286,22 @@ pub(crate) fn query_volume_information_as(
         });
     }
     let out_buf = Buffer::from_user_out(output).map_err(IoError::Refused)?;
-    // SAFETY: `output` is a valid scoped `UserOutBuf` bound to `rq`; user-mode
-    // buffers are probed before sending and kernel buffers live until waited here.
+    let build = |_, irp: &super::super::irp::FreshIrp, _| {
+        if mode.is_user() {
+            probe_write(out_buf)?;
+        }
+        // SAFETY: `Buffer::NONE` requires no source copy; allocates `out_buf.len` system buffer.
+        unsafe { system_buffer_as(irp, Buffer::NONE, out_buf.len, mode) }.map(|()| {
+            if out_buf.len != 0 {
+                let view = irp.as_view();
+                view.or_flags(IRP_INPUT_OPERATION);
+                // SAFETY: `out_buf` is probed (if user) or kernel-live until `Pending::wait` finishes.
+                unsafe { view.set_user_buffer(out_buf.ptr().cast()) };
+                irp.set_requestor_room(out_buf.len);
+            }
+        })
+    };
+    // SAFETY: `output` is a valid scoped `UserOutBuf` bound to `rq` and stays live until waited below.
     let pending = unsafe {
         send(
             handle,
@@ -275,19 +309,7 @@ pub(crate) fn query_volume_information_as(
             |_| [u64::from(out_buf.len as u32), u64::from(class), 0, 0],
             rq,
             Needs::All(query_volume_info_access(class)),
-            |_, irp, _| {
-                if mode.is_user() {
-                    probe_write(out_buf)?;
-                }
-                system_buffer_as(irp, Buffer::NONE, out_buf.len, mode).map(|()| {
-                    if out_buf.len != 0 {
-                        let view = irp.as_view();
-                        view.or_flags(IRP_INPUT_OPERATION);
-                        view.set_user_buffer(out_buf.ptr().cast());
-                        irp.set_requestor_room(out_buf.len);
-                    }
-                })
-            },
+            build,
         )
     };
     refused(pending.and_then(Pending::wait))
@@ -309,28 +331,31 @@ pub(crate) unsafe extern "C" fn IoQueryFileInformation(
         return STATUS_INVALID_PARAMETER;
     }
     let len = length as usize;
-    // SAFETY: per the contract.
+    // SAFETY: caller guarantees `file_object` is a live `FILE_OBJECT`.
     let res = unsafe {
         request(
             file_object,
             IRP_MJ_QUERY_INFORMATION,
             [u64::from(length), u64::from(file_information_class), 0, 0],
         )
-        .and_then(|irp| {
-            if len != 0 {
-                let system = irp.alloc_system_buffer(len);
-                if system.is_null() {
-                    return Err(IoError::NoMemory);
-                }
-                let view = irp.as_view();
-                view.set_system_buffer(system.cast());
-                view.set_flags(IRP_BUFFERED_IO | IRP_DEALLOCATE_BUFFER | IRP_INPUT_OPERATION);
-                view.set_user_buffer(file_information);
-                irp.set_requestor_room(len);
+    }
+    .and_then(|irp| {
+        if len != 0 {
+            let system = irp.alloc_system_buffer(len);
+            if system.is_null() {
+                return Err(IoError::NoMemory);
             }
-            submit(file_object, irp)
-        })
-    };
+            let view = irp.as_view();
+            // SAFETY: `system` is freshly allocated and owned by `irp`.
+            unsafe { view.set_system_buffer(system.cast()) };
+            view.set_flags(IRP_BUFFERED_IO | IRP_DEALLOCATE_BUFFER | IRP_INPUT_OPERATION);
+            // SAFETY: caller guarantees `file_information` is writable for `len` bytes until completion.
+            unsafe { view.set_user_buffer(file_information) };
+            irp.set_requestor_room(len);
+        }
+        // SAFETY: `file_object` is live and `irp` is initialized above.
+        unsafe { submit(file_object, irp) }
+    });
     match res {
         Ok(r) => {
             if !returned_length.is_null() {
@@ -363,27 +388,30 @@ pub(crate) unsafe extern "C" fn IoSetInformation(
         return STATUS_INVALID_PARAMETER;
     }
     let len = length as usize;
-    // SAFETY: per the contract.
+    // SAFETY: caller guarantees `file_object` is a live `FILE_OBJECT`.
     let res = unsafe {
         request(
             file_object,
             IRP_MJ_SET_INFORMATION,
             [u64::from(length), u64::from(file_information_class), 0, 0],
         )
-        .and_then(|irp| {
-            if len != 0 {
-                let system = irp.alloc_system_buffer(len);
-                if system.is_null() {
-                    return Err(IoError::NoMemory);
-                }
-                core::ptr::copy_nonoverlapping(file_information.cast::<u8>(), system, len);
-                let view = irp.as_view();
-                view.set_system_buffer(system.cast());
-                view.set_flags(IRP_BUFFERED_IO | IRP_DEALLOCATE_BUFFER);
+    }
+    .and_then(|irp| {
+        if len != 0 {
+            let system = irp.alloc_system_buffer(len);
+            if system.is_null() {
+                return Err(IoError::NoMemory);
             }
-            submit(file_object, irp)
-        })
-    };
+            // SAFETY: caller guarantees `file_information` is readable for `len` bytes and does not overlap `system`.
+            unsafe { core::ptr::copy_nonoverlapping(file_information.cast::<u8>(), system, len) };
+            let view = irp.as_view();
+            // SAFETY: `system` is freshly allocated and owned by `irp`.
+            unsafe { view.set_system_buffer(system.cast()) };
+            view.set_flags(IRP_BUFFERED_IO | IRP_DEALLOCATE_BUFFER);
+        }
+        // SAFETY: `file_object` is live and `irp` is initialized above.
+        unsafe { submit(file_object, irp) }
+    });
     match res {
         Ok(r) => r.status,
         Err(IoError::NoMemory) => STATUS_INSUFFICIENT_RESOURCES,
@@ -512,8 +540,14 @@ pub(crate) fn set_volume_information_as(
     let rq = input.requestor();
     let mode = rq.mode();
     let in_buf = Buffer::from_user_in(input).map_err(IoError::Refused)?;
-    // SAFETY: `input` is a valid scoped `UserInBuf` bound to `rq`; user-mode
-    // buffers are probed and fault-safely copied via `system_buffer_as`.
+    let build = |_, irp: &super::super::irp::FreshIrp, _| {
+        if mode.is_user() {
+            probe_read(in_buf)?;
+        }
+        // SAFETY: `in_buf` is probed (if user) or kernel-live and copied into the system buffer.
+        unsafe { system_buffer_as(irp, in_buf, in_buf.len, mode) }
+    };
+    // SAFETY: `input` is a valid scoped `UserInBuf` bound to `rq` and stays live until waited below.
     let pending = unsafe {
         send(
             handle,
@@ -521,12 +555,7 @@ pub(crate) fn set_volume_information_as(
             |_| [u64::from(in_buf.len as u32), u64::from(class), 0, 0],
             rq,
             Needs::All(set_volume_info_access(class)),
-            |_, irp, _| {
-                if mode.is_user() {
-                    probe_read(in_buf)?;
-                }
-                system_buffer_as(irp, in_buf, in_buf.len, mode)
-            },
+            build,
         )
     };
     refused(pending.and_then(Pending::wait))
@@ -558,6 +587,17 @@ pub(crate) fn query_ea_as(
     }
     let ea_list_ptr = ea_list.map_or(0usize, |s| s.as_ptr().addr());
     let ea_list_len = ea_list.map_or(0u32, |s| s.len() as u32);
+    let build = |_, irp: &super::super::irp::FreshIrp, _| {
+        let next = irp
+            .next_location()
+            .expect("query IRP has a next stack location");
+        next.set_flags(sl_flags);
+        // SAFETY: `next.device_object()` is the live target device for this open file.
+        let dev_flags =
+            unsafe { super::super::device::DevPtr::from_raw(next.device_object()) }.flags();
+        // SAFETY: `out_buf` stays valid until `Pending::wait` finishes below.
+        unsafe { setup_device_buffer(irp, dev_flags, out_buf, true, mode) }
+    };
     // SAFETY: `ea_list` and `output` stay alive until `Pending::wait` completes.
     let pending = unsafe {
         send(
@@ -573,15 +613,7 @@ pub(crate) fn query_ea_as(
             },
             rq,
             Needs::All(FILE_READ_EA),
-            |_, irp, _| {
-                let next = irp
-                    .next_location()
-                    .expect("query IRP has a next stack location");
-                next.set_flags(sl_flags);
-                let dev_flags =
-                    super::super::device::DevPtr::from_raw(next.device_object()).flags();
-                setup_device_buffer(irp, dev_flags, out_buf, true, mode)
-            },
+            build,
         )
     };
     refused(pending.and_then(Pending::wait))
@@ -596,6 +628,16 @@ pub(crate) fn set_ea_captured(
 ) -> Result<IoResult, IoError> {
     const FILE_WRITE_EA: u32 = 0x0010;
     let input = Buffer::of(data);
+    let build = |_, irp: &super::super::irp::FreshIrp, _| {
+        let next = irp
+            .next_location()
+            .expect("set IRP has a next stack location");
+        // SAFETY: `next.device_object()` is the live target device for this open file.
+        let dev_flags =
+            unsafe { super::super::device::DevPtr::from_raw(next.device_object()) }.flags();
+        // SAFETY: `data` is a live kernel slice owned by the caller across `wait`.
+        unsafe { setup_device_buffer(irp, dev_flags, input, false, PreviousMode::Kernel) }
+    };
     // SAFETY: `data` is a live kernel slice owned by the caller across `wait`.
     let pending = unsafe {
         send(
@@ -604,14 +646,7 @@ pub(crate) fn set_ea_captured(
             |_| [u64::from(input.len as u32), 0, 0, 0],
             rq,
             Needs::All(FILE_WRITE_EA),
-            |_, irp, _| {
-                let next = irp
-                    .next_location()
-                    .expect("set IRP has a next stack location");
-                let dev_flags =
-                    super::super::device::DevPtr::from_raw(next.device_object()).flags();
-                setup_device_buffer(irp, dev_flags, input, false, PreviousMode::Kernel)
-            },
+            build,
         )
     };
     refused(pending.and_then(Pending::wait))
@@ -640,6 +675,17 @@ pub(crate) fn query_quota_as(
     let sid_list_ptr = sid_list.map_or(0usize, |s| s.as_ptr().addr());
     let sid_list_len = sid_list.map_or(0u32, |s| s.len() as u32);
     let start_sid_ptr = start_sid.map_or(0usize, |s| s.as_ptr().addr());
+    let build = |_, irp: &super::super::irp::FreshIrp, _| {
+        let next = irp
+            .next_location()
+            .expect("query IRP has a next stack location");
+        next.set_flags(sl_flags);
+        // SAFETY: `next.device_object()` is the live target device for this open file.
+        let dev_flags =
+            unsafe { super::super::device::DevPtr::from_raw(next.device_object()) }.flags();
+        // SAFETY: `out_buf` stays valid until `Pending::wait` completes.
+        unsafe { setup_device_buffer(irp, dev_flags, out_buf, true, mode) }
+    };
     // SAFETY: `sid_list`, `start_sid`, and `output` stay live until `Pending::wait` completes.
     let pending = unsafe {
         send(
@@ -655,15 +701,7 @@ pub(crate) fn query_quota_as(
             },
             rq,
             Needs::All(FILE_READ_DATA),
-            |_, irp, _| {
-                let next = irp
-                    .next_location()
-                    .expect("query IRP has a next stack location");
-                next.set_flags(sl_flags);
-                let dev_flags =
-                    super::super::device::DevPtr::from_raw(next.device_object()).flags();
-                setup_device_buffer(irp, dev_flags, out_buf, true, mode)
-            },
+            build,
         )
     };
     refused(pending.and_then(Pending::wait))
@@ -677,6 +715,16 @@ pub(crate) fn set_quota_captured(
     rq: &Requestor<'_>,
 ) -> Result<IoResult, IoError> {
     let input = Buffer::of(data);
+    let build = |_, irp: &super::super::irp::FreshIrp, _| {
+        let next = irp
+            .next_location()
+            .expect("set IRP has a next stack location");
+        // SAFETY: `next.device_object()` is the live target device for this open file.
+        let dev_flags =
+            unsafe { super::super::device::DevPtr::from_raw(next.device_object()) }.flags();
+        // SAFETY: `data` is a live kernel slice owned by the caller across `wait`.
+        unsafe { setup_device_buffer(irp, dev_flags, input, false, PreviousMode::Kernel) }
+    };
     // SAFETY: `data` is a live kernel slice owned by the caller across `wait`.
     let pending = unsafe {
         send(
@@ -685,14 +733,7 @@ pub(crate) fn set_quota_captured(
             |_| [u64::from(input.len as u32), 0, 0, 0],
             rq,
             Needs::All(FILE_WRITE_DATA),
-            |_, irp, _| {
-                let next = irp
-                    .next_location()
-                    .expect("set IRP has a next stack location");
-                let dev_flags =
-                    super::super::device::DevPtr::from_raw(next.device_object()).flags();
-                setup_device_buffer(irp, dev_flags, input, false, PreviousMode::Kernel)
-            },
+            build,
         )
     };
     refused(pending.and_then(Pending::wait))
@@ -735,6 +776,18 @@ pub(crate) unsafe fn query_directory_as(
         0
     };
     let len = out_buf.len;
+    let build = |_, irp: &super::super::irp::FreshIrp, _| {
+        let next = irp
+            .next_location()
+            .expect("query-directory IRP has a next stack location");
+        next.set_minor_function(IRP_MN_QUERY_DIRECTORY);
+        next.or_flags(flags);
+        // SAFETY: `next.device_object()` is the live target device for this open file.
+        let dev_flags =
+            unsafe { super::super::device::DevPtr::from_raw(next.device_object()) }.flags();
+        // SAFETY: `out_buf` stays valid until `.wait()` completes below.
+        unsafe { setup_device_buffer(irp, dev_flags, out_buf, true, mode) }
+    };
     // SAFETY: `name_us`, `name_buf`, and kernel `out_buf` remain live until `.wait()` returns.
     unsafe {
         send(
@@ -750,16 +803,7 @@ pub(crate) unsafe fn query_directory_as(
             },
             rq,
             Needs::All(FILE_READ_DATA),
-            |_, irp, _| {
-                let next = irp
-                    .next_location()
-                    .expect("query-directory IRP has a next stack location");
-                next.set_minor_function(IRP_MN_QUERY_DIRECTORY);
-                next.or_flags(flags);
-                let dev_flags =
-                    super::super::device::DevPtr::from_raw(next.device_object()).flags();
-                setup_device_buffer(irp, dev_flags, out_buf, true, mode)
-            },
+            build,
         )
     }?
     .wait()
@@ -772,8 +816,10 @@ pub(super) fn query_information_kernel(
     class: u32,
     output: &mut [u8],
 ) -> Result<IoResult, IoError> {
+    // SAFETY: kernel-owned file helper uses kernel requestor mode.
+    let rq = unsafe { Requestor::kernel() };
     // SAFETY: `output` is a valid kernel slice borrowed until return.
-    unsafe { query_information_as(handle, class, Buffer::of_mut(output), &Requestor::kernel()) }
+    unsafe { query_information_as(handle, class, Buffer::of_mut(output), &rq) }
 }
 
 /// Mode-aware `IRP_MJ_QUERY_INFORMATION` on behalf of `rq`.
@@ -787,7 +833,22 @@ pub(crate) unsafe fn query_information_as(
     rq: &Requestor<'_>,
 ) -> Result<IoResult, IoError> {
     let mode = rq.mode();
-    // SAFETY: user-mode buffers are probed before sending; kernel buffers live until wait.
+    let build = |_, irp: &super::super::irp::FreshIrp, _| {
+        if mode.is_user() {
+            probe_write(output)?;
+        }
+        // SAFETY: `Buffer::NONE` requires no source copy; allocates `output.len` system buffer.
+        unsafe { system_buffer_as(irp, Buffer::NONE, output.len, mode) }.map(|()| {
+            if output.len != 0 {
+                let view = irp.as_view();
+                view.or_flags(IRP_INPUT_OPERATION);
+                // SAFETY: `output` is probed (if user) or kernel-live until `.wait()` finishes.
+                unsafe { view.set_user_buffer(output.ptr().cast()) };
+                irp.set_requestor_room(output.len);
+            }
+        })
+    };
+    // SAFETY: user-mode buffers are probed before sending; kernel buffers live until `.wait()`.
     unsafe {
         send(
             handle,
@@ -795,19 +856,7 @@ pub(crate) unsafe fn query_information_as(
             |_| [u64::from(output.len as u32), u64::from(class), 0, 0],
             rq,
             Needs::All(query_file_info_access(class)),
-            |_, irp, _| {
-                if mode.is_user() {
-                    probe_write(output)?;
-                }
-                system_buffer_as(irp, Buffer::NONE, output.len, mode).map(|()| {
-                    if output.len != 0 {
-                        let view = irp.as_view();
-                        view.or_flags(IRP_INPUT_OPERATION);
-                        view.set_user_buffer(output.ptr().cast());
-                        irp.set_requestor_room(output.len);
-                    }
-                })
-            },
+            build,
         )
     }?
     .wait()

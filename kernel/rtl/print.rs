@@ -106,11 +106,9 @@ mod adapter {
         fn next(&mut self) -> u64 {
             // SAFETY: `Passed::new`'s contract guarantees at least as many
             // arguments as the format string asks for.
-            unsafe {
-                let value = self.0.read();
-                self.0 = self.0.add(1);
-                value
-            }
+            let value = unsafe { self.0.read() };
+            self.0 = self.0.wrapping_add(1);
+            value
         }
 
         fn next_str(&mut self) -> Option<PassedStr> {
@@ -127,16 +125,12 @@ mod adapter {
             // bytes, capacity, buffer.
             let string = addr as *const nk_ntabi::rtl::STRING;
             // SAFETY: `Passed::new`'s contract guarantees a valid counted string.
-            let (bytes, buffer) = unsafe {
-                (
-                    usize::from((&raw const (*string).Length).read_unaligned()),
-                    (&raw const (*string).Buffer).read_unaligned(),
-                )
-            };
-            if buffer.is_null() {
+            let hdr = unsafe { string.read_unaligned() };
+            if hdr.Buffer.is_null() {
                 return None;
             }
-            Some((PassedStr(buffer), if wide { bytes / 2 } else { bytes }))
+            let bytes = usize::from(hdr.Length);
+            Some((PassedStr(hdr.Buffer), if wide { bytes / 2 } else { bytes }))
         }
 
         fn narrow(&mut self, s: PassedStr, limit: usize, out: &mut dyn FnMut(u16)) {
@@ -144,7 +138,7 @@ mod adapter {
             for i in 0..limit {
                 // SAFETY: `s` came from `Passed` per `Passed::new`'s contract:
                 // NUL-terminated or at least `limit` characters long.
-                match unsafe { text.add(i).read() } {
+                match unsafe { text.wrapping_add(i).read() } {
                     0 => break,
                     c => out(u16::from(c)),
                 }
@@ -154,8 +148,9 @@ mod adapter {
         fn wide(&mut self, s: PassedStr, limit: usize, out: &mut dyn FnMut(u16)) {
             let text = s.0.cast::<u16>();
             for i in 0..limit {
-                // SAFETY: as in `narrow`.
-                match unsafe { text.add(i).read_unaligned() } {
+                // SAFETY: `s` came from `Passed` per `Passed::new`'s contract:
+                // NUL-terminated or at least `limit` characters long.
+                match unsafe { text.wrapping_add(i).read_unaligned() } {
                     0 => break,
                     c => out(c),
                 }
@@ -175,8 +170,8 @@ pub(crate) unsafe fn characters<T: Copy + Into<u16> + PartialEq + Default>(
     text: *const T,
 ) -> impl Iterator<Item = u16> {
     (0..)
-        // SAFETY: per the contract, up to the terminator.
-        .map(move |i| unsafe { text.add(i).read_unaligned() })
+        // SAFETY: caller guarantees `text` is readable up to the NUL terminator.
+        .map(move |i| unsafe { text.wrapping_add(i).read_unaligned() })
         .take_while(|&c| c != T::default())
         .map(Into::into)
 }
@@ -199,14 +194,15 @@ unsafe fn debug_message(prefix: *const u8, format_string: *const u8, arguments: 
             len += 1;
         }
     };
-    // SAFETY: per the contract.
-    unsafe {
-        if !prefix.is_null() {
-            characters(prefix).for_each(&mut put);
-        }
-        let mut passed = Passed::new(arguments);
-        format(&mut characters(format_string), false, &mut passed, &mut put);
+    if !prefix.is_null() {
+        // SAFETY: caller guarantees non-null `prefix` is NUL-terminated.
+        unsafe { characters(prefix) }.for_each(&mut put);
     }
+    // SAFETY: caller guarantees `arguments` holds the arguments named by `format_string`.
+    let mut passed = unsafe { Passed::new(arguments) };
+    // SAFETY: caller guarantees `format_string` is NUL-terminated.
+    let mut fmt_chars = unsafe { characters(format_string) };
+    format(&mut fmt_chars, false, &mut passed, &mut put);
     let text = core::str::from_utf8(&line[..len]).unwrap_or("?");
     crate::debug::print(format_args!("DbgPrint: {}\n", text.trim_end_matches('\n')));
 }
@@ -217,8 +213,10 @@ unsafe fn debug_message(prefix: *const u8, format_string: *const u8, arguments: 
 /// `args` is the argument array of a `DbgPrint` call.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn nk_dbg_print(args: *const u64) -> u32 {
-    // SAFETY: per the contract.
-    unsafe { debug_message(core::ptr::null(), args.read() as *const u8, args.add(1)) };
+    // SAFETY: variadic stub provides at least the `format` slot at `args[0]`.
+    let fmt = unsafe { args.read() } as *const u8;
+    // SAFETY: caller guarantees `fmt` is NUL-terminated and `args[1..]` holds its arguments.
+    unsafe { debug_message(core::ptr::null(), fmt, args.wrapping_add(1)) };
     0
 }
 
@@ -272,16 +270,11 @@ const fn slot_usize(slot: u64) -> usize {
 /// `args` is the argument array of a `DbgPrintEx` call.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn nk_dbg_print_ex(args: *const u64) -> u32 {
-    // SAFETY: per the contract: three named arguments, then the
-    // format's.
-    unsafe {
-        if debug_filter_passes(slot_u32(args.read()), slot_u32(args.add(1).read())) {
-            debug_message(
-                core::ptr::null(),
-                args.add(2).read() as *const u8,
-                args.add(3),
-            );
-        }
+    // SAFETY: variadic stub provides the 3 named arguments `(component, level, format)`.
+    let [component, level, fmt] = unsafe { args.cast::<[u64; 3]>().read() };
+    if debug_filter_passes(slot_u32(component), slot_u32(level)) {
+        // SAFETY: caller guarantees `fmt` is NUL-terminated and `args[3..]` holds its arguments.
+        unsafe { debug_message(core::ptr::null(), fmt as *const u8, args.wrapping_add(3)) };
     }
     0
 }
@@ -354,14 +347,15 @@ pub(crate) extern "C" fn DbgCommandString(_name: *const u8, _command: *const u8)
 /// `args` is the argument array of an `_snwprintf` call.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn nk_snwprintf(args: *const u64) -> i32 {
-    // SAFETY: per the contract. What follows the three named arguments
-    // is what `va_start` would point a `va_list` at.
+    // SAFETY: variadic stub provides the 3 named arguments `(buffer, count, format)`.
+    let [buf, count, fmt] = unsafe { args.cast::<[u64; 3]>().read() };
+    // SAFETY: caller guarantees `_snwprintf` arguments match `_vsnwprintf`'s contract.
     unsafe {
         _vsnwprintf(
-            args.read() as *mut u16,
-            slot_usize(args.add(1).read()),
-            args.add(2).read() as *const u16,
-            args.add(3),
+            buf as *mut u16,
+            slot_usize(count),
+            fmt as *const u16,
+            args.wrapping_add(3),
         )
     }
 }
@@ -377,24 +371,26 @@ unsafe extern "C" fn nk_snwprintf(args: *const u64) -> i32 {
 /// `args` is the argument array of a `sprintf_s` call.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn nk_sprintf_s(args: *const u64) -> i32 {
-    // SAFETY: per the contract, as in `nk_snwprintf`.
-    unsafe {
-        let buffer = args.read() as *mut u8;
-        let size = slot_usize(args.add(1).read());
-        let format_string = args.add(2).read() as *const u8;
-        if buffer.is_null() || size == 0 {
-            return -1;
-        }
-        if format_string.is_null() {
-            buffer.write(0);
-            return -1;
-        }
-        match _vsnprintf(buffer, size, format_string, args.add(3)) {
-            written if usize::try_from(written).is_ok_and(|w| w < size) => written,
-            _ => {
-                buffer.write(0);
-                -1
-            }
+    // SAFETY: variadic stub provides the 3 named arguments `(buffer, size, format)`.
+    let [buf_raw, size_raw, fmt_raw] = unsafe { args.cast::<[u64; 3]>().read() };
+    let buffer = buf_raw as *mut u8;
+    let size = slot_usize(size_raw);
+    let format_string = fmt_raw as *const u8;
+    if buffer.is_null() || size == 0 {
+        return -1;
+    }
+    if format_string.is_null() {
+        // SAFETY: `buffer` is non-null with `size >= 1` writable bytes.
+        unsafe { buffer.write(0) };
+        return -1;
+    }
+    // SAFETY: caller guarantees `buffer` holds `size` bytes and `args[3..]` matches `format_string`.
+    match unsafe { _vsnprintf(buffer, size, format_string, args.wrapping_add(3)) } {
+        written if usize::try_from(written).is_ok_and(|w| w < size) => written,
+        _ => {
+            // SAFETY: `buffer` is non-null with `size >= 1` writable bytes.
+            unsafe { buffer.write(0) };
+            -1
         }
     }
 }
@@ -458,10 +454,7 @@ pub(crate) unsafe extern "C" fn vDbgPrintEx(
 /// untouched (the kernel's C runtime has no invalid-parameter handler to
 /// stop in); a null format empties the buffer and is -1. `produce` runs
 /// the format, calling its argument with each character.
-///
-/// # Safety
-/// `write(i, c)` writes character `i` of a buffer of `size` characters.
-unsafe fn print_s(
+fn print_s(
     size: usize,
     count: usize,
     null_buffer: bool,
@@ -508,30 +501,34 @@ unsafe fn print_s(
 /// `args` is the argument array of an `_snprintf_s` call.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn nk_snprintf_s(args: *const u64) -> i32 {
-    // SAFETY: per the contract; the buffer holds `size` bytes.
-    unsafe {
-        let buffer = args.read() as *mut u8;
-        let size = slot_usize(args.add(1).read());
-        let count = slot_usize(args.add(2).read());
-        let format_string = args.add(3).read() as *const u8;
-        print_s(
-            size,
-            count,
-            buffer.is_null(),
-            format_string.is_null(),
-            |i, c| {
-                #[expect(
-                    clippy::cast_possible_truncation,
-                    reason = "narrow snprintf_s writes the low byte of each formatted character"
-                )]
-                buffer.add(i).write(c as u8)
-            },
-            |sink| {
-                let mut passed = Passed::new(args.add(4));
-                format(&mut characters(format_string), false, &mut passed, sink);
-            },
-        )
-    }
+    // SAFETY: variadic stub provides the 4 named arguments `(buffer, size, count, format)`.
+    let [buf_raw, size_raw, count_raw, fmt_raw] = unsafe { args.cast::<[u64; 4]>().read() };
+    let buffer = buf_raw as *mut u8;
+    let size = slot_usize(size_raw);
+    let count = slot_usize(count_raw);
+    let format_string = fmt_raw as *const u8;
+    print_s(
+        size,
+        count,
+        buffer.is_null(),
+        format_string.is_null(),
+        |i, c| {
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "narrow snprintf_s writes the low byte of each formatted character"
+            )]
+            let b = c as u8;
+            // SAFETY: `print_s` only writes indices `< size` into the caller's buffer.
+            unsafe { buffer.wrapping_add(i).write(b) };
+        },
+        |sink| {
+            // SAFETY: caller guarantees `args[4..]` holds the format's arguments.
+            let mut passed = unsafe { Passed::new(args.wrapping_add(4)) };
+            // SAFETY: caller guarantees `format_string` is NUL-terminated.
+            let mut fmt_chars = unsafe { characters(format_string) };
+            format(&mut fmt_chars, false, &mut passed, sink);
+        },
+    )
 }
 
 /// `_snwprintf_s`, entered from its stub: buffer, its size, the count,
@@ -541,24 +538,29 @@ unsafe extern "C" fn nk_snprintf_s(args: *const u64) -> i32 {
 /// `args` is the argument array of an `_snwprintf_s` call.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn nk_snwprintf_s(args: *const u64) -> i32 {
-    // SAFETY: per the contract; the buffer holds `size` characters.
-    unsafe {
-        let buffer = args.read() as *mut u16;
-        let size = slot_usize(args.add(1).read());
-        let count = slot_usize(args.add(2).read());
-        let format_string = args.add(3).read() as *const u16;
-        print_s(
-            size,
-            count,
-            buffer.is_null(),
-            format_string.is_null(),
-            |i, c| buffer.add(i).write_unaligned(c),
-            |sink| {
-                let mut passed = Passed::new(args.add(4));
-                format(&mut characters(format_string), true, &mut passed, sink);
-            },
-        )
-    }
+    // SAFETY: variadic stub provides the 4 named arguments `(buffer, size, count, format)`.
+    let [buf_raw, size_raw, count_raw, fmt_raw] = unsafe { args.cast::<[u64; 4]>().read() };
+    let buffer = buf_raw as *mut u16;
+    let size = slot_usize(size_raw);
+    let count = slot_usize(count_raw);
+    let format_string = fmt_raw as *const u16;
+    print_s(
+        size,
+        count,
+        buffer.is_null(),
+        format_string.is_null(),
+        |i, c| {
+            // SAFETY: `print_s` only writes indices `< size` into the caller's buffer.
+            unsafe { buffer.wrapping_add(i).write_unaligned(c) };
+        },
+        |sink| {
+            // SAFETY: caller guarantees `args[4..]` holds the format's arguments.
+            let mut passed = unsafe { Passed::new(args.wrapping_add(4)) };
+            // SAFETY: caller guarantees `format_string` is NUL-terminated.
+            let mut fmt_chars = unsafe { characters(format_string) };
+            format(&mut fmt_chars, true, &mut passed, sink);
+        },
+    )
 }
 
 /// `swprintf_s`, entered from its variadic stub: buffer, its size in `u16`s,
@@ -568,23 +570,28 @@ unsafe extern "C" fn nk_snwprintf_s(args: *const u64) -> i32 {
 /// `args` is the argument array of an `swprintf_s` call.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn nk_swprintf_s(args: *const u64) -> i32 {
-    // SAFETY: per the contract.
-    unsafe {
-        let buffer = args.read() as *mut u16;
-        let size = slot_usize(args.add(1).read());
-        let format_string = args.add(2).read() as *const u16;
-        print_s(
-            size,
-            size,
-            buffer.is_null(),
-            format_string.is_null(),
-            |i, c| buffer.add(i).write_unaligned(c),
-            |sink| {
-                let mut passed = Passed::new(args.add(3));
-                format(&mut characters(format_string), true, &mut passed, sink);
-            },
-        )
-    }
+    // SAFETY: variadic stub provides the 3 named arguments `(buffer, size, format)`.
+    let [buf_raw, size_raw, fmt_raw] = unsafe { args.cast::<[u64; 3]>().read() };
+    let buffer = buf_raw as *mut u16;
+    let size = slot_usize(size_raw);
+    let format_string = fmt_raw as *const u16;
+    print_s(
+        size,
+        size,
+        buffer.is_null(),
+        format_string.is_null(),
+        |i, c| {
+            // SAFETY: `print_s` only writes indices `< size` into the caller's buffer.
+            unsafe { buffer.wrapping_add(i).write_unaligned(c) };
+        },
+        |sink| {
+            // SAFETY: caller guarantees `args[3..]` holds the format's arguments.
+            let mut passed = unsafe { Passed::new(args.wrapping_add(3)) };
+            // SAFETY: caller guarantees `format_string` is NUL-terminated.
+            let mut fmt_chars = unsafe { characters(format_string) };
+            format(&mut fmt_chars, true, &mut passed, sink);
+        },
+    )
 }
 
 /// [`vswprintf_s`](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/vsprintf-s-vsprintf-s-l-vswprintf-s-vswprintf-s-l):
@@ -600,20 +607,23 @@ pub(crate) unsafe extern "C" fn vswprintf_s(
     format_string: *const u16,
     arguments: *const u64,
 ) -> i32 {
-    // SAFETY: per the contract.
-    unsafe {
-        print_s(
-            size,
-            size,
-            buffer.is_null(),
-            format_string.is_null(),
-            |i, c| buffer.add(i).write_unaligned(c),
-            |sink| {
-                let mut passed = Passed::new(arguments);
-                format(&mut characters(format_string), true, &mut passed, sink);
-            },
-        )
-    }
+    print_s(
+        size,
+        size,
+        buffer.is_null(),
+        format_string.is_null(),
+        |i, c| {
+            // SAFETY: `print_s` only writes indices `< size` into the caller's buffer.
+            unsafe { buffer.wrapping_add(i).write_unaligned(c) };
+        },
+        |sink| {
+            // SAFETY: caller guarantees `arguments` holds the format's arguments.
+            let mut passed = unsafe { Passed::new(arguments) };
+            // SAFETY: caller guarantees `format_string` is NUL-terminated.
+            let mut fmt_chars = unsafe { characters(format_string) };
+            format(&mut fmt_chars, true, &mut passed, sink);
+        },
+    )
 }
 
 /// [`_vsnprintf_s`](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/vsnprintf-s-vsnprintf-s-vsnprintf-s-l-vsnwprintf-s-vsnwprintf-s-l):
@@ -632,24 +642,24 @@ pub(crate) unsafe extern "C" fn _vsnprintf_s(
     format_string: *const u8,
     arguments: *const u64,
 ) -> i32 {
-    // SAFETY: per the contract.
-    unsafe {
-        print_s(
-            size,
-            count,
-            buffer.is_null(),
-            format_string.is_null(),
-            |i, c| {
-                buffer
-                    .add(i)
-                    .write(nk_rtl::codepage::ANSI_1252.from_unicode(c))
-            },
-            |sink| {
-                let mut passed = Passed::new(arguments);
-                format(&mut characters(format_string), false, &mut passed, sink);
-            },
-        )
-    }
+    print_s(
+        size,
+        count,
+        buffer.is_null(),
+        format_string.is_null(),
+        |i, c| {
+            let b = nk_rtl::codepage::ANSI_1252.from_unicode(c);
+            // SAFETY: `print_s` only writes indices `< size` into the caller's buffer.
+            unsafe { buffer.wrapping_add(i).write(b) };
+        },
+        |sink| {
+            // SAFETY: caller guarantees `arguments` holds the format's arguments.
+            let mut passed = unsafe { Passed::new(arguments) };
+            // SAFETY: caller guarantees `format_string` is NUL-terminated.
+            let mut fmt_chars = unsafe { characters(format_string) };
+            format(&mut fmt_chars, false, &mut passed, sink);
+        },
+    )
 }
 
 /// [`_vsnwprintf`](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/vsnprintf-vsnprintf-vsnprintf-l-vsnwprintf-vsnwprintf-l):
@@ -669,27 +679,24 @@ pub(crate) unsafe extern "C" fn _vsnwprintf(
     format_string: *const u16,
     arguments: *const u64,
 ) -> i32 {
-    // SAFETY: per the contract.
-    unsafe {
-        let mut passed = Passed::new(arguments);
-        let mut produced = 0;
-        format(
-            &mut characters(format_string),
-            true,
-            &mut passed,
-            &mut |c| {
-                if produced < count {
-                    buffer.add(produced).write_unaligned(c);
-                }
-                produced += 1;
-            },
-        );
-        // A terminator only if there is room for one.
+    // SAFETY: caller guarantees `arguments` holds the format's arguments.
+    let mut passed = unsafe { Passed::new(arguments) };
+    // SAFETY: caller guarantees `format_string` is NUL-terminated.
+    let mut fmt_chars = unsafe { characters(format_string) };
+    let mut produced = 0;
+    format(&mut fmt_chars, true, &mut passed, &mut |c| {
         if produced < count {
-            buffer.add(produced).write_unaligned(0);
+            // SAFETY: `produced < count`, within caller's writable `buffer`.
+            unsafe { buffer.wrapping_add(produced).write_unaligned(c) };
         }
-        snprintf_result(produced, count)
+        produced += 1;
+    });
+    // A terminator only if there is room for one.
+    if produced < count {
+        // SAFETY: `produced < count`, within caller's writable `buffer`.
+        unsafe { buffer.wrapping_add(produced).write_unaligned(0) };
     }
+    snprintf_result(produced, count)
 }
 
 /// [`_vsnprintf`](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/vsnprintf-vsnprintf-vsnprintf-l-vsnwprintf-vsnwprintf-l):
@@ -707,29 +714,25 @@ pub(crate) unsafe extern "C" fn _vsnprintf(
     format_string: *const u8,
     arguments: *const u64,
 ) -> i32 {
-    // SAFETY: per the contract.
-    unsafe {
-        let mut passed = Passed::new(arguments);
-        let mut produced = 0;
-        format(
-            &mut characters(format_string),
-            false,
-            &mut passed,
-            &mut |c| {
-                if produced < count {
-                    buffer
-                        .add(produced)
-                        .write(nk_rtl::codepage::ANSI_1252.from_unicode(c));
-                }
-                produced += 1;
-            },
-        );
-        // A terminator only if there is room for one.
+    // SAFETY: caller guarantees `arguments` holds the format's arguments.
+    let mut passed = unsafe { Passed::new(arguments) };
+    // SAFETY: caller guarantees `format_string` is NUL-terminated.
+    let mut fmt_chars = unsafe { characters(format_string) };
+    let mut produced = 0;
+    format(&mut fmt_chars, false, &mut passed, &mut |c| {
         if produced < count {
-            buffer.add(produced).write(0);
+            let b = nk_rtl::codepage::ANSI_1252.from_unicode(c);
+            // SAFETY: `produced < count`, within caller's writable `buffer`.
+            unsafe { buffer.wrapping_add(produced).write(b) };
         }
-        snprintf_result(produced, count)
+        produced += 1;
+    });
+    // A terminator only if there is room for one.
+    if produced < count {
+        // SAFETY: `produced < count`, within caller's writable `buffer`.
+        unsafe { buffer.wrapping_add(produced).write(0) };
     }
+    snprintf_result(produced, count)
 }
 
 /// [`wcschr`](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/strchr-wcschr-mbschr-mbschr-l):
@@ -765,13 +768,10 @@ pub(crate) unsafe extern "C" fn _wcsnicmp(a: *const u16, b: *const u16, count: u
         _ => c,
     };
     for i in 0..count {
-        // SAFETY: per the contract.
-        let (x, y) = unsafe {
-            (
-                lower(a.add(i).read_unaligned()),
-                lower(b.add(i).read_unaligned()),
-            )
-        };
+        // SAFETY: caller guarantees `a` is NUL-terminated or at least `count` units long.
+        let x = lower(unsafe { a.wrapping_add(i).read_unaligned() });
+        // SAFETY: caller guarantees `b` is NUL-terminated or at least `count` units long.
+        let y = lower(unsafe { b.wrapping_add(i).read_unaligned() });
         if x != y {
             return i32::from(x) - i32::from(y);
         }
@@ -796,24 +796,20 @@ pub(crate) unsafe extern "C" fn vsprintf(
     if buffer.is_null() || format_string.is_null() {
         return -1;
     }
-    // SAFETY: per caller contract.
-    unsafe {
-        let mut passed = Passed::new(arguments);
-        let mut produced = 0usize;
-        format(
-            &mut characters(format_string),
-            false,
-            &mut passed,
-            &mut |c| {
-                buffer
-                    .add(produced)
-                    .write(nk_rtl::codepage::ANSI_1252.from_unicode(c));
-                produced += 1;
-            },
-        );
-        buffer.add(produced).write(0);
-        i32::try_from(produced).unwrap_or(-1)
-    }
+    // SAFETY: caller guarantees `arguments` holds the format's arguments.
+    let mut passed = unsafe { Passed::new(arguments) };
+    // SAFETY: caller guarantees `format_string` is NUL-terminated.
+    let mut fmt_chars = unsafe { characters(format_string) };
+    let mut produced = 0usize;
+    format(&mut fmt_chars, false, &mut passed, &mut |c| {
+        let b = nk_rtl::codepage::ANSI_1252.from_unicode(c);
+        // SAFETY: caller guarantees `buffer` is writable for the formatted output plus NUL.
+        unsafe { buffer.wrapping_add(produced).write(b) };
+        produced += 1;
+    });
+    // SAFETY: caller guarantees `buffer` has room for the trailing NUL byte.
+    unsafe { buffer.wrapping_add(produced).write(0) };
+    i32::try_from(produced).unwrap_or(-1)
 }
 
 /// `sprintf`, entered from its variadic stub: buffer, format, then arguments.
@@ -822,14 +818,10 @@ pub(crate) unsafe extern "C" fn vsprintf(
 /// `args` is the argument array of a `sprintf` call.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn nk_sprintf(args: *const u64) -> i32 {
-    // SAFETY: per caller contract.
-    unsafe {
-        vsprintf(
-            args.read() as *mut u8,
-            args.add(1).read() as *const u8,
-            args.add(2),
-        )
-    }
+    // SAFETY: variadic stub provides the 2 named arguments `(buffer, format)`.
+    let [buf, fmt] = unsafe { args.cast::<[u64; 2]>().read() };
+    // SAFETY: caller guarantees `sprintf` arguments match `vsprintf`'s contract.
+    unsafe { vsprintf(buf as *mut u8, fmt as *const u8, args.wrapping_add(2)) }
 }
 
 /// `_snprintf`, entered from its variadic stub: buffer, count, format, then arguments.
@@ -838,13 +830,15 @@ unsafe extern "C" fn nk_sprintf(args: *const u64) -> i32 {
 /// `args` is the argument array of an `_snprintf` call.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn nk_snprintf(args: *const u64) -> i32 {
-    // SAFETY: per caller contract.
+    // SAFETY: variadic stub provides the 3 named arguments `(buffer, count, format)`.
+    let [buf, count, fmt] = unsafe { args.cast::<[u64; 3]>().read() };
+    // SAFETY: caller guarantees `_snprintf` arguments match `_vsnprintf`'s contract.
     unsafe {
         _vsnprintf(
-            args.read() as *mut u8,
-            slot_usize(args.add(1).read()),
-            args.add(2).read() as *const u8,
-            args.add(3),
+            buf as *mut u8,
+            slot_usize(count),
+            fmt as *const u8,
+            args.wrapping_add(3),
         )
     }
 }
@@ -862,30 +856,25 @@ unsafe extern "C" fn nk_swprintf(args: *const u64) -> i32 {
         if buffer.is_null() || format_string.is_null() {
             return -1;
         }
-        // SAFETY: per caller contract.
-        unsafe {
-            let mut passed = Passed::new(arguments);
-            let mut produced = 0usize;
-            format(
-                &mut characters(format_string),
-                true,
-                &mut passed,
-                &mut |c| {
-                    buffer.add(produced).write_unaligned(c);
-                    produced += 1;
-                },
-            );
-            buffer.add(produced).write_unaligned(0);
-            i32::try_from(produced).unwrap_or(-1)
-        }
+        // SAFETY: caller guarantees `arguments` holds the format's arguments.
+        let mut passed = unsafe { Passed::new(arguments) };
+        // SAFETY: caller guarantees `format_string` is NUL-terminated.
+        let mut fmt_chars = unsafe { characters(format_string) };
+        let mut produced = 0usize;
+        format(&mut fmt_chars, true, &mut passed, &mut |c| {
+            // SAFETY: caller guarantees `buffer` is writable for the formatted output plus NUL.
+            unsafe { buffer.wrapping_add(produced).write_unaligned(c) };
+            produced += 1;
+        });
+        // SAFETY: caller guarantees `buffer` has room for the trailing NUL unit.
+        unsafe { buffer.wrapping_add(produced).write_unaligned(0) };
+        i32::try_from(produced).unwrap_or(-1)
     }
-    // SAFETY: per caller contract.
+    // SAFETY: variadic stub provides the 2 named arguments `(buffer, format)`.
+    let [buf, fmt] = unsafe { args.cast::<[u64; 2]>().read() };
+    // SAFETY: caller guarantees `swprintf` arguments match `inner`'s contract.
     core::hint::black_box(unsafe {
-        inner(
-            args.read() as *mut u16,
-            args.add(1).read() as *const u16,
-            args.add(2),
-        )
+        inner(buf as *mut u16, fmt as *const u16, args.wrapping_add(2))
     })
 }
 
@@ -903,83 +892,96 @@ unsafe extern "C" fn nk_sscanf_s(args: *const u64) -> i32 {
             return -1;
         }
         const MAX_SCAN: usize = 64 * 1024;
-        // SAFETY: caller provides NUL-terminated input and format strings.
-        let (input, fmt) = unsafe {
-            let ilen = crate::arch::bytes::scan8(input_ptr, 0, MAX_SCAN);
-            let flen = crate::arch::bytes::scan8(format_ptr, 0, MAX_SCAN);
-            let Some(iv) = crate::foreign::ForeignSlice::from_raw(input_ptr, ilen) else {
-                return -1;
-            };
-            let Some(fv) = crate::foreign::ForeignSlice::from_raw(format_ptr, flen) else {
-                return -1;
-            };
-            let (Some(input), Some(fmt)) = (iv.try_to_vec(), fv.try_to_vec()) else {
-                return -1;
-            };
-            (input, fmt)
+        // SAFETY: caller provides NUL-terminated `input_ptr`.
+        let ilen = unsafe { crate::arch::bytes::scan8(input_ptr, 0, MAX_SCAN) };
+        // SAFETY: caller provides NUL-terminated `format_ptr`.
+        let flen = unsafe { crate::arch::bytes::scan8(format_ptr, 0, MAX_SCAN) };
+        // SAFETY: `input_ptr` is readable for `ilen` bytes before its NUL terminator.
+        let Some(iv) = (unsafe { crate::foreign::ForeignSlice::from_raw(input_ptr, ilen) }) else {
+            return -1;
+        };
+        // SAFETY: `format_ptr` is readable for `flen` bytes before its NUL terminator.
+        let Some(fv) = (unsafe { crate::foreign::ForeignSlice::from_raw(format_ptr, flen) }) else {
+            return -1;
+        };
+        let (Some(input), Some(fmt)) = (iv.try_to_vec(), fv.try_to_vec()) else {
+            return -1;
         };
         nk_rtl::crt::scan_s(&input, &fmt, |write| {
-            // SAFETY: caller passes destination pointers (and buffer sizes for
-            // `%s`/`%c`) matching `format`.
-            unsafe {
-                let dst = out_args.read();
-                out_args = out_args.add(1);
-                match write {
-                    nk_rtl::crt::ScanWrite::Int { bits, value } => {
-                        if dst == 0 {
-                            return false;
-                        }
-                        #[expect(
-                            clippy::cast_possible_truncation,
-                            reason = "sscanf integer conversion writes the target width's low bits"
-                        )]
-                        match bits {
-                            8 => (dst as *mut u8).write_unaligned(value as u8),
-                            16 => (dst as *mut u16).write_unaligned(value as u16),
-                            64 => (dst as *mut u64).write_unaligned(value),
-                            _ => (dst as *mut u32).write_unaligned(value as u32),
-                        }
-                        true
+            // SAFETY: caller passes destination pointers matching `format`.
+            let dst = unsafe { out_args.read() };
+            out_args = out_args.wrapping_add(1);
+            match write {
+                nk_rtl::crt::ScanWrite::Int { bits, value } => {
+                    if dst == 0 {
+                        return false;
                     }
-                    nk_rtl::crt::ScanWrite::Bytes(bytes) => {
-                        // Per MSVC/WDK ABI on x64/ARM64, `sscanf_s` takes a 32-bit
-                        // `unsigned int` buffer size (upper 32 bits of the slot are undefined).
-                        let cap = slot_u32(out_args.read()) as usize;
-                        out_args = out_args.add(1);
-                        let buf = dst as *mut u8;
-                        if buf.is_null() || cap == 0 {
-                            return false;
+                    #[expect(
+                        clippy::cast_possible_truncation,
+                        reason = "sscanf integer conversion writes the target width's low bits"
+                    )]
+                    match bits {
+                        8 => {
+                            // SAFETY: caller passed writable `*mut u8` matching format specifier.
+                            unsafe { (dst as *mut u8).write_unaligned(value as u8) };
                         }
-                        if bytes.len() + 1 > cap {
-                            buf.write(0);
-                            return false;
+                        16 => {
+                            // SAFETY: caller passed writable `*mut u16` matching format specifier.
+                            unsafe { (dst as *mut u16).write_unaligned(value as u16) };
                         }
-                        core::ptr::copy_nonoverlapping(bytes.as_ptr(), buf, bytes.len());
-                        buf.add(bytes.len()).write(0);
-                        true
+                        64 => {
+                            // SAFETY: caller passed writable `*mut u64` matching format specifier.
+                            unsafe { (dst as *mut u64).write_unaligned(value) };
+                        }
+                        _ => {
+                            // SAFETY: caller passed writable `*mut u32` matching format specifier.
+                            unsafe { (dst as *mut u32).write_unaligned(value as u32) };
+                        }
                     }
-                    nk_rtl::crt::ScanWrite::Chars(bytes) => {
-                        // 32-bit `unsigned int` capacity per MSVC/WDK `sscanf_s` ABI.
-                        let cap = slot_u32(out_args.read()) as usize;
-                        out_args = out_args.add(1);
-                        let buf = dst as *mut u8;
-                        if buf.is_null() || cap < bytes.len() {
-                            return false;
-                        }
-                        core::ptr::copy_nonoverlapping(bytes.as_ptr(), buf, bytes.len());
-                        true
+                    true
+                }
+                nk_rtl::crt::ScanWrite::Bytes(bytes) => {
+                    // Per MSVC/WDK ABI on x64/ARM64, `sscanf_s` takes a 32-bit
+                    // `unsigned int` buffer size (upper 32 bits of the slot are undefined).
+                    // SAFETY: caller passed buffer size argument after `%s` destination pointer.
+                    let cap = slot_u32(unsafe { out_args.read() }) as usize;
+                    out_args = out_args.wrapping_add(1);
+                    let buf = dst as *mut u8;
+                    if buf.is_null() || cap == 0 {
+                        return false;
                     }
+                    if bytes.len() + 1 > cap {
+                        // SAFETY: `buf` is non-null with `cap >= 1` writable bytes.
+                        unsafe { buf.write(0) };
+                        return false;
+                    }
+                    // SAFETY: `bytes.len() + 1 <= cap`, within caller's writable `buf`.
+                    unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), buf, bytes.len()) };
+                    // SAFETY: `bytes.len() < cap`, within caller's writable `buf`.
+                    unsafe { buf.wrapping_add(bytes.len()).write(0) };
+                    true
+                }
+                nk_rtl::crt::ScanWrite::Chars(bytes) => {
+                    // 32-bit `unsigned int` capacity per MSVC/WDK `sscanf_s` ABI.
+                    // SAFETY: caller passed buffer size argument after `%c` destination pointer.
+                    let cap = slot_u32(unsafe { out_args.read() }) as usize;
+                    out_args = out_args.wrapping_add(1);
+                    let buf = dst as *mut u8;
+                    if buf.is_null() || cap < bytes.len() {
+                        return false;
+                    }
+                    // SAFETY: `bytes.len() <= cap`, within caller's writable `buf`.
+                    unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), buf, bytes.len()) };
+                    true
                 }
             }
         })
     }
-    // SAFETY: per caller contract.
+    // SAFETY: variadic stub provides the 2 named arguments `(input, format)`.
+    let [input, fmt] = unsafe { args.cast::<[u64; 2]>().read() };
+    // SAFETY: caller guarantees `sscanf_s` arguments match `inner`'s contract.
     core::hint::black_box(unsafe {
-        inner(
-            args.read() as *const u8,
-            args.add(1).read() as *const u8,
-            args.add(2),
-        )
+        inner(input as *const u8, fmt as *const u8, args.wrapping_add(2))
     })
 }
 
@@ -990,12 +992,17 @@ unsafe extern "C" fn nk_sscanf_s(args: *const u64) -> i32 {
 /// # Safety
 /// `string` is a counted string whose buffer is null or from the pool.
 pub(crate) unsafe extern "C" fn RtlFreeUnicodeString(string: *mut nk_ntabi::io::UNICODE_STRING) {
-    // SAFETY: per the contract.
+    let buf_slot = string
+        .wrapping_byte_add(core::mem::offset_of!(nk_ntabi::io::UNICODE_STRING, Buffer))
+        .cast::<*mut u16>();
+    // SAFETY: caller guarantees `string` points to a readable `UNICODE_STRING`.
+    let buffer = unsafe { buf_slot.read_unaligned() };
+    if !buffer.is_null() {
+        // SAFETY: caller guarantees non-null `string.Buffer` came from the pool and is uniquely owned.
+        unsafe { crate::memory::pool::free_checked(buffer.cast()) };
+    }
+    // SAFETY: caller guarantees `string` is writable.
     unsafe {
-        let buffer = (&raw const (*string).Buffer).read_unaligned();
-        if !buffer.is_null() {
-            crate::memory::pool::free_checked(buffer.cast());
-        }
         string.write_unaligned(nk_ntabi::io::UNICODE_STRING {
             Length: 0,
             MaximumLength: 0,

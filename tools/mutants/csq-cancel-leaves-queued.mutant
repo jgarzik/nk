@@ -4,4 +4,4 @@
 scenario: x86_64
 fails: io.csq-cancel
 file: kernel/io/csq.rs
-remove:         queue.remove(csq, irp);
+remove:     unsafe { queue.remove(csq, irp) };

@@ -5,4 +5,4 @@
 scenario: x86_64
 fails: thread.raise-preempted
 file: kernel/kcore/thread.rs
-remove:                         reconsider(here);
+remove:                     reconsider(here);

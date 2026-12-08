@@ -54,8 +54,15 @@ fn has(irp: &DrvIrp<'_>, kind: u32) -> bool {
         return kind == IRP_EXTENSION_GENERIC;
     }
     let block = block(irp);
-    // SAFETY: `block`, when non-null, is the IRP's live extension block.
-    !block.is_null() && unsafe { (&raw const (*block).TypesAllocated).read() } & (1 << kind) != 0
+    if block.is_null() {
+        return false;
+    }
+    let types_slot = block
+        .wrapping_byte_add(core::mem::offset_of!(IOP_IRP_EXTENSION, TypesAllocated))
+        .cast::<u16>();
+    // SAFETY: `block` is the IRP's live extension block.
+    let types = unsafe { types_slot.read() };
+    types & (1 << kind) != 0
 }
 
 /// Where an extension of some kind is.
@@ -73,11 +80,13 @@ enum Place {
 fn allocate(irp: &DrvIrp<'_>, kind: u32) -> Option<Place> {
     let existing = block(irp);
     if !existing.is_null() {
+        let types = existing
+            .wrapping_byte_add(core::mem::offset_of!(IOP_IRP_EXTENSION, TypesAllocated))
+            .cast::<u16>();
         // SAFETY: `existing` is the IRP's live extension block.
-        unsafe {
-            let types = &raw mut (*existing).TypesAllocated;
-            types.write(types.read() | 1 << kind);
-        }
+        let prev = unsafe { types.read() };
+        // SAFETY: `existing` is the IRP's live extension block, owned by `irp`.
+        unsafe { types.write(prev | (1 << kind)) };
         return Some(Place::Block(existing));
     }
     if kind == IRP_EXTENSION_GENERIC {
@@ -88,18 +97,29 @@ fn allocate(irp: &DrvIrp<'_>, kind: u32) -> Option<Place> {
     if new.is_null() {
         return None;
     }
+    let ext_flags = new
+        .wrapping_byte_add(core::mem::offset_of!(IOP_IRP_EXTENSION, ExtensionFlags))
+        .cast::<u16>();
     // SAFETY: `new` is freshly allocated zeroed memory of `IOP_IRP_EXTENSION` size.
-    unsafe {
-        (&raw mut (*new).ExtensionFlags).write(1);
-        let mut types = 1u16 << kind;
-        if inline(irp) {
-            // The generic extension moves from the field to the block.
-            (&raw mut (*new).GenericExtension).write(irp.inline_generic_extension());
-            types |= 1 << IRP_EXTENSION_GENERIC;
-        }
-        (&raw mut (*new).TypesAllocated).write(types);
-        irp.set_irp_extension(new.cast());
+    unsafe { ext_flags.write(1) };
+    let mut types = 1u16 << kind;
+    if inline(irp) {
+        // The generic extension moves from the field to the block.
+        let gen_slot = new
+            .wrapping_byte_add(core::mem::offset_of!(IOP_IRP_EXTENSION, GenericExtension))
+            .cast::<[u8; IRP_GENERIC_EXTENSION_SIZE]>();
+        let inline_gen = irp.inline_generic_extension();
+        // SAFETY: `new` is freshly allocated zeroed memory of `IOP_IRP_EXTENSION` size.
+        unsafe { gen_slot.write(inline_gen) };
+        types |= 1 << IRP_EXTENSION_GENERIC;
     }
+    let types_slot = new
+        .wrapping_byte_add(core::mem::offset_of!(IOP_IRP_EXTENSION, TypesAllocated))
+        .cast::<u16>();
+    // SAFETY: `new` is freshly allocated zeroed memory of `IOP_IRP_EXTENSION` size.
+    unsafe { types_slot.write(types) };
+    // SAFETY: `new` is a freshly initialized `IOP_IRP_EXTENSION` owned by `irp`.
+    unsafe { irp.set_irp_extension(new.cast()) };
     irp.set_allocation_flags(
         (irp.allocation_flags() & !IRP_ALLOCATION_GENERIC_INLINE) | IRP_ALLOCATION_EXTENSION,
     );
@@ -120,22 +140,27 @@ fn release(irp: &DrvIrp<'_>, kind: Option<u32>, free_block: bool) {
     if block.is_null() {
         return;
     }
+    let types = block
+        .wrapping_byte_add(core::mem::offset_of!(IOP_IRP_EXTENSION, TypesAllocated))
+        .cast::<u16>();
     // SAFETY: `block` is the IRP's live extension block.
-    let left = unsafe {
-        let types = &raw mut (*block).TypesAllocated;
-        let (left, tracked) = match kind {
-            None => (0, types.read() & 1 << IRP_EXTENSION_FS_TRACK_OFFSET != 0),
-            Some(kind) => (
-                types.read() & !(1 << kind),
-                kind == IRP_EXTENSION_FS_TRACK_OFFSET,
-            ),
-        };
-        if tracked {
-            (&raw mut (*block).Parameters[0]).write(0);
-        }
-        types.write(left);
-        left
+    let current = unsafe { types.read() };
+    let (left, tracked) = match kind {
+        None => (0, current & (1 << IRP_EXTENSION_FS_TRACK_OFFSET) != 0),
+        Some(kind) => (
+            current & !(1 << kind),
+            kind == IRP_EXTENSION_FS_TRACK_OFFSET,
+        ),
     };
+    if tracked {
+        let param0 = block
+            .wrapping_byte_add(core::mem::offset_of!(IOP_IRP_EXTENSION, Parameters))
+            .cast::<u64>();
+        // SAFETY: `block` is the IRP's live extension block.
+        unsafe { param0.write(0) };
+    }
+    // SAFETY: `block` is the IRP's live extension block.
+    unsafe { types.write(left) };
     if left == 0 && free_block && irp.allocation_flags() & IRP_ALLOCATION_EXTENSION != 0 {
         // SAFETY: `block` was allocated by `allocate` and is being detached now.
         unsafe { pool::free(block.cast()) }.ok();
@@ -167,11 +192,18 @@ pub(crate) fn before_reuse(irp: &DrvIrp<'_>) -> Kept {
             activity: None,
         };
     }
+    let activity = has(irp, IRP_EXTENSION_ACTIVITY_ID).then(|| {
+        let slot = block
+            .wrapping_byte_add(core::mem::offset_of!(IOP_IRP_EXTENSION, ActivityId))
+            .cast::<GUID>();
+        // SAFETY: `block` is the IRP's live extension block.
+        unsafe { slot.read() }
+    });
+    let types = block
+        .wrapping_byte_add(core::mem::offset_of!(IOP_IRP_EXTENSION, TypesAllocated))
+        .cast::<u16>();
     // SAFETY: `block` is the IRP's live extension block.
-    let activity = has(irp, IRP_EXTENSION_ACTIVITY_ID)
-        .then(|| unsafe { (&raw const (*block).ActivityId).read() });
-    // SAFETY: `block` is the IRP's live extension block.
-    unsafe { (&raw mut (*block).TypesAllocated).write(0) };
+    unsafe { types.write(0) };
     Kept { block, activity }
 }
 
@@ -182,12 +214,20 @@ pub(crate) fn after_reuse(irp: &DrvIrp<'_>, kept: Kept) {
         return;
     }
     // SAFETY: `kept.block` was the IRP's live extension block and was not freed.
-    unsafe {
-        irp.set_irp_extension(kept.block.cast());
-        if let Some(id) = kept.activity {
-            (&raw mut (*kept.block).TypesAllocated).write(1 << IRP_EXTENSION_ACTIVITY_ID);
-            (&raw mut (*kept.block).ActivityId).write(id);
-        }
+    unsafe { irp.set_irp_extension(kept.block.cast()) };
+    if let Some(id) = kept.activity {
+        let types = kept
+            .block
+            .wrapping_byte_add(core::mem::offset_of!(IOP_IRP_EXTENSION, TypesAllocated))
+            .cast::<u16>();
+        // SAFETY: `kept.block` is the IRP's live extension block.
+        unsafe { types.write(1 << IRP_EXTENSION_ACTIVITY_ID) };
+        let act_slot = kept
+            .block
+            .wrapping_byte_add(core::mem::offset_of!(IOP_IRP_EXTENSION, ActivityId))
+            .cast::<GUID>();
+        // SAFETY: `kept.block` is the IRP's live extension block.
+        unsafe { act_slot.write(id) };
     }
 }
 
@@ -205,8 +245,11 @@ fn get_activity_id(view: &DrvIrp<'_>) -> Option<GUID> {
     if !has(view, IRP_EXTENSION_ACTIVITY_ID) {
         return None;
     }
-    // SAFETY: `block(view)` is non-null because `has` succeeded.
-    Some(unsafe { (&raw const (*block(view)).ActivityId).read() })
+    let slot = block(view)
+        .wrapping_byte_add(core::mem::offset_of!(IOP_IRP_EXTENSION, ActivityId))
+        .cast::<GUID>();
+    // SAFETY: `block(view)` is non-null and live because `has` succeeded.
+    Some(unsafe { slot.read() })
 }
 
 fn set_activity_id(view: &DrvIrp<'_>, guid: Option<GUID>) -> NTSTATUS {
@@ -214,8 +257,11 @@ fn set_activity_id(view: &DrvIrp<'_>, guid: Option<GUID>) -> NTSTATUS {
         return STATUS_INSUFFICIENT_RESOURCES;
     };
     if let Some(g) = guid {
+        let slot = block
+            .wrapping_byte_add(core::mem::offset_of!(IOP_IRP_EXTENSION, ActivityId))
+            .cast::<GUID>();
         // SAFETY: `block` is live and exclusively allocated/attached to `view`.
-        unsafe { (&raw mut (*block).ActivityId).write(g) };
+        unsafe { slot.write(g) };
         return STATUS_SUCCESS;
     }
     let status = if view.thread() == thread::current().cast() {
@@ -314,14 +360,15 @@ pub(crate) unsafe extern "C" fn IoPropagateActivityIdToThread(
     let Some(id) = get_activity_id(&view) else {
         return STATUS_NOT_FOUND;
     };
-    // SAFETY: per the contract.
-    unsafe {
-        propagated_id.write_unaligned(id);
-        let slot = thread_activity();
-        let before = slot.read();
-        slot.write(propagated_id);
-        original_id.write_unaligned(before);
-    }
+    // SAFETY: caller guarantees `propagated_id` is writable.
+    unsafe { propagated_id.write_unaligned(id) };
+    let slot = thread_activity();
+    // SAFETY: `slot` points to the running thread's `ActivityId` pointer.
+    let before = unsafe { slot.read() };
+    // SAFETY: `propagated_id` stays valid until the thread's activity id is cleared.
+    unsafe { slot.write(propagated_id) };
+    // SAFETY: caller guarantees `original_id` is writable.
+    unsafe { original_id.write_unaligned(before) };
     STATUS_SUCCESS
 }
 
@@ -340,8 +387,11 @@ fn get_generic_extension(view: &DrvIrp<'_>) -> Option<[u8; IRP_GENERIC_EXTENSION
     if inline(view) {
         Some(view.inline_generic_extension())
     } else {
-        // SAFETY: `block(view)` is non-null because `has` succeeded.
-        Some(unsafe { (&raw const (*block(view)).GenericExtension).read() })
+        let slot = block(view)
+            .wrapping_byte_add(core::mem::offset_of!(IOP_IRP_EXTENSION, GenericExtension))
+            .cast::<[u8; IRP_GENERIC_EXTENSION_SIZE]>();
+        // SAFETY: `block(view)` is non-null and live because `has` succeeded.
+        Some(unsafe { slot.read() })
     }
 }
 
@@ -359,11 +409,11 @@ fn set_generic_extension(view: &DrvIrp<'_>, data: &[u8], overwrite: bool) -> NTS
             view.set_inline_generic_extension(cur);
         }
         Some(Place::Block(block)) => {
+            let to = block
+                .wrapping_byte_add(core::mem::offset_of!(IOP_IRP_EXTENSION, GenericExtension))
+                .cast::<u8>();
             // SAFETY: `block` is live and `data.len() <= IRP_GENERIC_EXTENSION_SIZE`.
-            unsafe {
-                let to = (&raw mut (*block).GenericExtension).cast::<u8>();
-                core::ptr::copy_nonoverlapping(data.as_ptr(), to, data.len());
-            }
+            unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), to, data.len()) };
         }
         None => return STATUS_INSUFFICIENT_RESOURCES,
     }
@@ -453,16 +503,22 @@ fn propagate_extension(src: &DrvIrp<'_>, dst: &DrvIrp<'_>, flags: u32) -> NTSTAT
         return STATUS_SUCCESS;
     }
     if flags & IRP_PROPAGATE_ACTIVITY_ID != 0 && has(src, IRP_EXTENSION_ACTIVITY_ID) {
+        let slot = from
+            .wrapping_byte_add(core::mem::offset_of!(IOP_IRP_EXTENSION, ActivityId))
+            .cast::<GUID>();
         // SAFETY: `from` is live because `has` succeeded.
-        let id = unsafe { (&raw const (*from).ActivityId).read() };
+        let id = unsafe { slot.read() };
         let status = set_activity_id(dst, Some(id));
         if !nt_success(status) {
             return status;
         }
     }
     if flags & IRP_PROPAGATE_GENERIC != 0 && has(src, IRP_EXTENSION_GENERIC) {
+        let slot = from
+            .wrapping_byte_add(core::mem::offset_of!(IOP_IRP_EXTENSION, GenericExtension))
+            .cast::<[u8; IRP_GENERIC_EXTENSION_SIZE]>();
         // SAFETY: `from` is live because `has` succeeded.
-        let bytes = unsafe { (&raw const (*from).GenericExtension).read() };
+        let bytes = unsafe { slot.read() };
         let status = set_generic_extension(dst, &bytes, true);
         if !nt_success(status) {
             return status;
@@ -493,8 +549,16 @@ fn propagate_extension(src: &DrvIrp<'_>, dst: &DrvIrp<'_>, flags: u32) -> NTSTAT
         let Some(Place::Block(to)) = allocate(dst, IRP_EXTENSION_DRIVER_FLAGS) else {
             return STATUS_INSUFFICIENT_RESOURCES;
         };
-        // SAFETY: `from` and `to` are live extension blocks.
-        unsafe { (&raw mut (*to).DriverFlags).write((&raw const (*from).DriverFlags).read()) };
+        let from_flags = from
+            .wrapping_byte_add(core::mem::offset_of!(IOP_IRP_EXTENSION, DriverFlags))
+            .cast::<u64>();
+        // SAFETY: `from` is a live extension block.
+        let drv_flags = unsafe { from_flags.read() };
+        let to_flags = to
+            .wrapping_byte_add(core::mem::offset_of!(IOP_IRP_EXTENSION, DriverFlags))
+            .cast::<u64>();
+        // SAFETY: `to` is a live extension block allocated for `dst`.
+        unsafe { to_flags.write(drv_flags) };
     }
     STATUS_SUCCESS
 }
@@ -549,8 +613,16 @@ pub(crate) unsafe extern "C" fn IoGetIoAttributionHandle(
     if !has(&view, IRP_EXTENSION_DISK_IO_ATTRIBUTION) {
         return STATUS_NOT_FOUND;
     }
-    // SAFETY: `block(&view)` is live and `handle` is writable.
-    unsafe { handle.write_unaligned((&raw const (*block(&view)).DiskIoAttributionHandle).read()) };
+    let slot = block(&view)
+        .wrapping_byte_add(core::mem::offset_of!(
+            IOP_IRP_EXTENSION,
+            DiskIoAttributionHandle
+        ))
+        .cast::<*mut c_void>();
+    // SAFETY: `block(&view)` is live because `has` succeeded.
+    let attr = unsafe { slot.read() };
+    // SAFETY: caller guarantees `handle` is writable.
+    unsafe { handle.write_unaligned(attr) };
     STATUS_SUCCESS
 }
 
@@ -570,8 +642,11 @@ pub(crate) unsafe extern "C" fn IoGetAdapterCryptoEngineExtension(
     if !has(&view, IRP_EXTENSION_ADAPTER_CRYPTO) {
         return STATUS_NOT_FOUND;
     }
-    // SAFETY: `block(&view)` is live and `parameters` is writable.
-    unsafe { parameters.write_unaligned((&raw mut (*block(&view)).Parameters).cast()) };
+    let params = block(&view)
+        .wrapping_byte_add(core::mem::offset_of!(IOP_IRP_EXTENSION, Parameters))
+        .cast::<c_void>();
+    // SAFETY: caller guarantees `parameters` is writable.
+    unsafe { parameters.write_unaligned(params) };
     STATUS_SUCCESS
 }
 
@@ -588,8 +663,13 @@ pub(crate) unsafe extern "C" fn IoGetFsZeroingOffset(irp: *mut IRP, offset: *mut
     if !has(&view, IRP_EXTENSION_FS_ZEROING_OFFSET) {
         return STATUS_NOT_FOUND;
     }
-    // SAFETY: `block(&view)` is live and `offset` is writable.
-    unsafe { offset.write_unaligned((&raw const (*block(&view)).Parameters).cast::<u32>().read()) };
+    let slot = block(&view)
+        .wrapping_byte_add(core::mem::offset_of!(IOP_IRP_EXTENSION, Parameters))
+        .cast::<u32>();
+    // SAFETY: `block(&view)` is live because `has` succeeded.
+    let val = unsafe { slot.read() };
+    // SAFETY: caller guarantees `offset` is writable.
+    unsafe { offset.write_unaligned(val) };
     STATUS_SUCCESS
 }
 
@@ -605,12 +685,11 @@ pub(crate) unsafe extern "C" fn IoSetFsZeroingOffset(irp: *mut IRP, offset: u32)
     if !has(&view, IRP_EXTENSION_FS_ZEROING_OFFSET) {
         return STATUS_NOT_FOUND;
     }
-    // SAFETY: `block(&view)` is live.
-    unsafe {
-        (&raw mut (*block(&view)).Parameters)
-            .cast::<u32>()
-            .write(offset);
-    }
+    let slot = block(&view)
+        .wrapping_byte_add(core::mem::offset_of!(IOP_IRP_EXTENSION, Parameters))
+        .cast::<u32>();
+    // SAFETY: `block(&view)` is live because `has` succeeded.
+    unsafe { slot.write(offset) };
     STATUS_SUCCESS
 }
 
@@ -653,11 +732,14 @@ pub(crate) unsafe extern "C" fn IoSetFsTrackOffsetState(
     let Some(Place::Block(ext)) = allocate(&view, IRP_EXTENSION_FS_TRACK_OFFSET) else {
         return STATUS_INSUFFICIENT_RESOURCES;
     };
-    // SAFETY: `ext` is a live extension block.
-    unsafe {
-        (&raw mut (*ext).Parameters[0]).write(context.addr() as u64);
-        (&raw mut (*ext).Parameters[1]).write(callback.addr() as u64);
-    }
+    let param0 = ext
+        .wrapping_byte_add(core::mem::offset_of!(IOP_IRP_EXTENSION, Parameters))
+        .cast::<u64>();
+    // SAFETY: `ext` is a live extension block allocated for `irp`.
+    unsafe { param0.write(context.addr() as u64) };
+    let param1 = param0.wrapping_add(1);
+    // SAFETY: `ext.Parameters` has at least two `u64` elements.
+    unsafe { param1.write(callback.addr() as u64) };
     STATUS_SUCCESS
 }
 
@@ -751,116 +833,138 @@ mod embedded_tests {
         if first.is_null() || second.is_null() {
             return Err("no memory for two IRPs");
         }
-        // SAFETY: two IRPs of the test's own, freed at the end.
-        let verdict = unsafe {
-            let v1 = DrvIrp::from_driver(first);
-            let v2 = DrvIrp::from_driver(second);
-            (|| {
-                let set = |irp, data: [u8; 4], size: u16, overwrite: bool| {
-                    IoSetGenericIrpExtension(irp, data.as_ptr(), size, u8::from(overwrite))
-                };
-                let handle = |irp| {
-                    let mut none = core::ptr::null_mut();
-                    (
-                        IoGetIoAttributionHandle(irp, &raw mut none),
-                        IoGetAdapterCryptoEngineExtension(irp, &raw mut none),
-                    )
-                };
-                // A new IRP has nothing.
-                if activity_of(first) != Err(STATUS_NOT_FOUND)
-                    || generic_of(first) != Err(STATUS_NOT_FOUND)
-                    || handle(first) != (STATUS_NOT_FOUND, STATUS_NOT_FOUND)
-                    || IoPropagateIrpExtension(first, second, 0x3F) != STATUS_SUCCESS
-                    || !v2.irp_extension().is_null()
-                {
-                    return Err("an IRP without an extension was found to have one");
-                }
-                // A generic extension alone lives in the pointer's place.
-                if set(first, [1, 2, 3, 4], 5, true) != STATUS_INVALID_PARAMETER
-                    || set(first, [1, 2, 3, 4], 4, false) != STATUS_SUCCESS
-                    || v1.allocation_flags() != IRP_ALLOCATION_GENERIC_INLINE
-                    || v1.irp_extension().addr() != 0x0403_0201
-                    || pool::usage().blocks != before + 2
-                {
-                    return Err("a generic extension alone was not kept in the IRP itself");
-                }
-                if set(first, [9, 9, 9, 9], 4, false) != STATUS_ALREADY_COMMITTED
-                    || set(first, [5, 6, 0, 0], 2, true) != STATUS_SUCCESS
-                    || generic_of(first) != Ok([5, 6, 3, 4])
-                    || activity_of(first) != Err(STATUS_NOT_FOUND)
-                    || handle(first) != (STATUS_NOT_FOUND, STATUS_NOT_FOUND)
-                {
-                    return Err("a generic extension was not kept, overwritten or read back");
-                }
-                // An activity id needs the block; the generic bytes move.
-                let given = id(0x11);
-                if IoSetActivityIdIrp(first, &raw const given) != STATUS_SUCCESS
-                    || v1.allocation_flags() != IRP_ALLOCATION_EXTENSION
-                    || pool::usage().blocks != before + 3
-                    || activity_of(first) != Ok(bytes(id(0x11)))
-                    || generic_of(first) != Ok([5, 6, 3, 4])
-                {
-                    return Err("an activity id did not move the IRP's extensions into a block");
-                }
-                let block = v1.irp_extension().cast::<IOP_IRP_EXTENSION>();
-                if ((*block).ExtensionFlags, (*block).TypesAllocated) != (1, 0b101) {
-                    return Err("the extension block does not say what it holds");
-                }
-                // No id given: the thread's own, which no thread of NK has.
-                if IoSetActivityIdIrp(second, core::ptr::null()) != STATUS_NOT_SUPPORTED
-                    || !v2.irp_extension().is_null()
-                    || v2.allocation_flags() != 0
-                    || pool::usage().blocks != before + 3
-                {
-                    return Err("an IRP was given an activity id from a thread that has none");
-                }
-                // Copied: what the flags name, and no more.
-                if IoPropagateIrpExtension(first, second, IRP_PROPAGATE_GENERIC) != STATUS_SUCCESS
-                    || generic_of(second) != Ok([5, 6, 3, 4])
-                    || activity_of(second) != Err(STATUS_NOT_FOUND)
-                    || v2.allocation_flags() != IRP_ALLOCATION_GENERIC_INLINE
-                {
-                    return Err("the generic extension alone was not copied to another IRP");
-                }
-                if IoPropagateIrpExtensionEx(first, second, 0x1000, 0x3E) != STATUS_SUCCESS
-                    || activity_of(second) != Ok(bytes(id(0x11)))
-                    || generic_of(second) != Ok([5, 6, 3, 4])
-                {
-                    return Err("the activity id was not copied to another IRP");
-                }
-                // From an IRP whose generic extension is in the field.
-                release(&v2, None, true);
-                if set(second, [7, 7, 7, 7], 4, true) != STATUS_SUCCESS
-                    || set(first, [0, 0, 0, 0], 4, true) != STATUS_SUCCESS
-                    || IoPropagateIrpExtension(second, first, IRP_PROPAGATE_ACTIVITY_ID)
-                        != STATUS_SUCCESS
-                    || generic_of(first) != Ok([0, 0, 0, 0])
-                    || IoPropagateIrpExtension(second, first, 0x3F) != STATUS_SUCCESS
-                    || generic_of(first) != Ok([7, 7, 7, 7])
-                {
-                    return Err("a generic extension kept in an IRP was not copied as asked");
-                }
-                // Reused: the block and the activity id stay, the rest goes.
-                irp::IoReuseIrp(first, STATUS_SUCCESS);
-                irp::IoReuseIrp(second, STATUS_SUCCESS);
-                if v1.irp_extension().cast() != block
-                    || v1.allocation_flags() != IRP_ALLOCATION_EXTENSION
-                    || activity_of(first) != Ok(bytes(id(0x11)))
-                    || generic_of(first) != Err(STATUS_NOT_FOUND)
-                    || v2.allocation_flags() != 0
-                    || !v2.irp_extension().is_null()
-                    || generic_of(second) != Err(STATUS_NOT_FOUND)
-                {
-                    return Err("a reused IRP did not keep its block and activity id alone");
-                }
-                Ok(27)
-            })()
-        };
-        // SAFETY: the test's IRPs, which no driver holds.
-        unsafe {
-            irp::free(first);
-            irp::free(second);
-        }
+        // SAFETY: `first` is the test's freshly allocated IRP.
+        let v1 = unsafe { DrvIrp::from_driver(first) };
+        // SAFETY: `second` is the test's freshly allocated IRP.
+        let v2 = unsafe { DrvIrp::from_driver(second) };
+        let verdict = (|| {
+            let set = |irp, data: [u8; 4], size: u16, overwrite: bool| {
+                // SAFETY: `irp` is one of the test's live IRPs and `data` is readable for `size` bytes.
+                unsafe { IoSetGenericIrpExtension(irp, data.as_ptr(), size, u8::from(overwrite)) }
+            };
+            let handle = |irp| {
+                let mut none = core::ptr::null_mut();
+                // SAFETY: `irp` is one of the test's live IRPs and `none` is writable.
+                let attr = unsafe { IoGetIoAttributionHandle(irp, &raw mut none) };
+                // SAFETY: `irp` is one of the test's live IRPs and `none` is writable.
+                let crypto = unsafe { IoGetAdapterCryptoEngineExtension(irp, &raw mut none) };
+                (attr, crypto)
+            };
+            // A new IRP has nothing.
+            // SAFETY: `first` and `second` are the test's live IRPs.
+            let prop_empty = unsafe { IoPropagateIrpExtension(first, second, 0x3F) };
+            if activity_of(first) != Err(STATUS_NOT_FOUND)
+                || generic_of(first) != Err(STATUS_NOT_FOUND)
+                || handle(first) != (STATUS_NOT_FOUND, STATUS_NOT_FOUND)
+                || prop_empty != STATUS_SUCCESS
+                || !v2.irp_extension().is_null()
+            {
+                return Err("an IRP without an extension was found to have one");
+            }
+            // A generic extension alone lives in the pointer's place.
+            if set(first, [1, 2, 3, 4], 5, true) != STATUS_INVALID_PARAMETER
+                || set(first, [1, 2, 3, 4], 4, false) != STATUS_SUCCESS
+                || v1.allocation_flags() != IRP_ALLOCATION_GENERIC_INLINE
+                || v1.irp_extension().addr() != 0x0403_0201
+                || pool::usage().blocks != before + 2
+            {
+                return Err("a generic extension alone was not kept in the IRP itself");
+            }
+            if set(first, [9, 9, 9, 9], 4, false) != STATUS_ALREADY_COMMITTED
+                || set(first, [5, 6, 0, 0], 2, true) != STATUS_SUCCESS
+                || generic_of(first) != Ok([5, 6, 3, 4])
+                || activity_of(first) != Err(STATUS_NOT_FOUND)
+                || handle(first) != (STATUS_NOT_FOUND, STATUS_NOT_FOUND)
+            {
+                return Err("a generic extension was not kept, overwritten or read back");
+            }
+            // An activity id needs the block; the generic bytes move.
+            let given = id(0x11);
+            // SAFETY: `first` is live and `given` is a readable local `GUID`.
+            let set_act = unsafe { IoSetActivityIdIrp(first, &raw const given) };
+            if set_act != STATUS_SUCCESS
+                || v1.allocation_flags() != IRP_ALLOCATION_EXTENSION
+                || pool::usage().blocks != before + 3
+                || activity_of(first) != Ok(bytes(id(0x11)))
+                || generic_of(first) != Ok([5, 6, 3, 4])
+            {
+                return Err("an activity id did not move the IRP's extensions into a block");
+            }
+            let block = v1.irp_extension().cast::<IOP_IRP_EXTENSION>();
+            // SAFETY: `block` is `first`'s live `IOP_IRP_EXTENSION`.
+            let ext_flags = unsafe { (*block).ExtensionFlags };
+            // SAFETY: `block` is `first`'s live `IOP_IRP_EXTENSION`.
+            let types_alloc = unsafe { (*block).TypesAllocated };
+            if (ext_flags, types_alloc) != (1, 0b101) {
+                return Err("the extension block does not say what it holds");
+            }
+            // No id given: the thread's own, which no thread of NK has.
+            // SAFETY: `second` is live and null requests the thread's activity id.
+            let set_none = unsafe { IoSetActivityIdIrp(second, core::ptr::null()) };
+            if set_none != STATUS_NOT_SUPPORTED
+                || !v2.irp_extension().is_null()
+                || v2.allocation_flags() != 0
+                || pool::usage().blocks != before + 3
+            {
+                return Err("an IRP was given an activity id from a thread that has none");
+            }
+            // Copied: what the flags name, and no more.
+            // SAFETY: `first` and `second` are the test's live IRPs.
+            let prop_gen = unsafe { IoPropagateIrpExtension(first, second, IRP_PROPAGATE_GENERIC) };
+            if prop_gen != STATUS_SUCCESS
+                || generic_of(second) != Ok([5, 6, 3, 4])
+                || activity_of(second) != Err(STATUS_NOT_FOUND)
+                || v2.allocation_flags() != IRP_ALLOCATION_GENERIC_INLINE
+            {
+                return Err("the generic extension alone was not copied to another IRP");
+            }
+            // SAFETY: `first` and `second` are the test's live IRPs.
+            let prop_ex = unsafe { IoPropagateIrpExtensionEx(first, second, 0x1000, 0x3E) };
+            if prop_ex != STATUS_SUCCESS
+                || activity_of(second) != Ok(bytes(id(0x11)))
+                || generic_of(second) != Ok([5, 6, 3, 4])
+            {
+                return Err("the activity id was not copied to another IRP");
+            }
+            // From an IRP whose generic extension is in the field.
+            release(&v2, None, true);
+            if set(second, [7, 7, 7, 7], 4, true) != STATUS_SUCCESS
+                || set(first, [0, 0, 0, 0], 4, true) != STATUS_SUCCESS
+            {
+                return Err("a generic extension kept in an IRP was not copied as asked");
+            }
+            // SAFETY: `second` and `first` are the test's live IRPs.
+            let prop_act =
+                unsafe { IoPropagateIrpExtension(second, first, IRP_PROPAGATE_ACTIVITY_ID) };
+            if prop_act != STATUS_SUCCESS || generic_of(first) != Ok([0, 0, 0, 0]) {
+                return Err("a generic extension kept in an IRP was not copied as asked");
+            }
+            // SAFETY: `second` and `first` are the test's live IRPs.
+            let prop_all = unsafe { IoPropagateIrpExtension(second, first, 0x3F) };
+            if prop_all != STATUS_SUCCESS || generic_of(first) != Ok([7, 7, 7, 7]) {
+                return Err("a generic extension kept in an IRP was not copied as asked");
+            }
+            // Reused: the block and the activity id stay, the rest goes.
+            // SAFETY: `first` is owned by this test and ready for reuse.
+            unsafe { irp::IoReuseIrp(first, STATUS_SUCCESS) };
+            // SAFETY: `second` is owned by this test and ready for reuse.
+            unsafe { irp::IoReuseIrp(second, STATUS_SUCCESS) };
+            if v1.irp_extension().cast() != block
+                || v1.allocation_flags() != IRP_ALLOCATION_EXTENSION
+                || activity_of(first) != Ok(bytes(id(0x11)))
+                || generic_of(first) != Err(STATUS_NOT_FOUND)
+                || v2.allocation_flags() != 0
+                || !v2.irp_extension().is_null()
+                || generic_of(second) != Err(STATUS_NOT_FOUND)
+            {
+                return Err("a reused IRP did not keep its block and activity id alone");
+            }
+            Ok(27)
+        })();
+        // SAFETY: `first` is the test's IRP and no driver holds it.
+        unsafe { irp::free(first) };
+        // SAFETY: `second` is the test's IRP and no driver holds it.
+        unsafe { irp::free(second) };
         let facts = verdict?;
         if pool::usage().blocks != before {
             return Err("an IRP's extension block was not freed with the IRP");
@@ -882,37 +986,41 @@ mod embedded_tests {
         let at_first = IoGetActivityIdThread();
         let mut propagated = id(0);
         let mut original = core::ptr::without_provenance::<GUID>(0x5A5A);
-        // SAFETY: the test's own IRP, freed at the end; locals that
-        // outlive the thread's use of them.
-        let verdict = unsafe {
-            (|| {
-                if IoPropagateActivityIdToThread(request, &raw mut propagated, &raw mut original)
-                    != STATUS_NOT_FOUND
-                    || original.addr() != 0x5A5A
-                    || IoGetActivityIdThread() != at_first
-                {
-                    return Err("an IRP without an activity id gave a thread one");
-                }
-                let given = id(0x22);
-                if IoSetActivityIdIrp(request, &raw const given) != STATUS_SUCCESS
-                    || IoPropagateActivityIdToThread(
-                        request,
-                        &raw mut propagated,
-                        &raw mut original,
-                    ) != STATUS_SUCCESS
-                    || bytes((&raw const propagated).read()) != bytes(id(0x22))
-                    || IoGetActivityIdThread() != &raw const propagated
-                    || original != at_first
-                {
-                    return Err("a thread was not given the IRP's activity id");
-                }
-                IoClearActivityIdThread(original);
-                if IoGetActivityIdThread() != at_first {
-                    return Err("a thread's activity id was not given back");
-                }
-                Ok(())
-            })()
-        };
+        let verdict = (|| {
+            // SAFETY: `request` is the test's live IRP; `propagated` and `original` are writable locals.
+            let prop_none = unsafe {
+                IoPropagateActivityIdToThread(request, &raw mut propagated, &raw mut original)
+            };
+            if prop_none != STATUS_NOT_FOUND
+                || original.addr() != 0x5A5A
+                || IoGetActivityIdThread() != at_first
+            {
+                return Err("an IRP without an activity id gave a thread one");
+            }
+            let given = id(0x22);
+            // SAFETY: `request` is live and `given` is a readable local `GUID`.
+            let set_st = unsafe { IoSetActivityIdIrp(request, &raw const given) };
+            // SAFETY: `request` is live; `propagated` outlives the thread's use and `original` is writable.
+            let prop_st = unsafe {
+                IoPropagateActivityIdToThread(request, &raw mut propagated, &raw mut original)
+            };
+            // SAFETY: `propagated` is a live local `GUID`.
+            let propagated_val = unsafe { (&raw const propagated).read() };
+            if set_st != STATUS_SUCCESS
+                || prop_st != STATUS_SUCCESS
+                || bytes(propagated_val) != bytes(id(0x22))
+                || IoGetActivityIdThread() != &raw const propagated
+                || original != at_first
+            {
+                return Err("a thread was not given the IRP's activity id");
+            }
+            // SAFETY: `original` is the thread's saved activity-id pointer.
+            unsafe { IoClearActivityIdThread(original) };
+            if IoGetActivityIdThread() != at_first {
+                return Err("a thread's activity id was not given back");
+            }
+            Ok(())
+        })();
         // SAFETY: `at_first` is the thread's original activity-id pointer.
         unsafe { IoClearActivityIdThread(at_first) };
         // SAFETY: the test's IRP, which no driver holds.

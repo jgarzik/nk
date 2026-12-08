@@ -43,8 +43,10 @@ unsafe fn send(
     iosb: *mut IO_STATUS_BLOCK,
     sl_flags: u8,
 ) -> NTSTATUS {
-    // SAFETY: per the contract.
-    let device = unsafe { DevPtr::from_raw(super::file::related_device(file)) };
+    // SAFETY: caller guarantees `file` is a live `FILE_OBJECT`.
+    let raw_device = unsafe { super::file::related_device(file) };
+    // SAFETY: `raw_device` is the live device returned by `related_device(file)`.
+    let device = unsafe { DevPtr::from_raw(raw_device) };
     let irp = if crate::testhooks::take_paging_fail() {
         core::ptr::null_mut()
     } else {
@@ -65,18 +67,18 @@ unsafe fn send(
     view.set_flags(
         IRP_NOCACHE | IRP_PAGING_IO | IRP_SYNCHRONOUS_PAGING_IO | IRP_PRIORITY_HINT_NORMAL,
     );
-    // SAFETY: per the contract; `mdl` is a live locked MDL.
-    let (mdl_flags, mdl_va, mdl_bytes) = unsafe {
-        (
-            (*mdl).MdlFlags,
-            (*mdl)
-                .StartVa
-                .cast::<u8>()
-                .add((*mdl).ByteOffset as usize)
-                .cast::<c_void>(),
-            (*mdl).ByteCount,
-        )
-    };
+    // SAFETY: caller guarantees `mdl` is a live locked `MDL`.
+    let mdl_flags = unsafe { (*mdl).MdlFlags };
+    // SAFETY: caller guarantees `mdl` is a live locked `MDL`.
+    let mdl_start = unsafe { (*mdl).StartVa };
+    // SAFETY: caller guarantees `mdl` is a live locked `MDL`.
+    let mdl_offset = unsafe { (*mdl).ByteOffset };
+    // SAFETY: caller guarantees `mdl` is a live locked `MDL`.
+    let mdl_bytes = unsafe { (*mdl).ByteCount };
+    let mdl_va = mdl_start
+        .cast::<u8>()
+        .wrapping_add(mdl_offset as usize)
+        .cast::<c_void>();
     if major == IRP_MJ_READ && mdl_flags & MDL_IO_PAGE_READ != 0 {
         view.or_allocation_flags(IRP_ALLOCATION_PAGE_READ);
     }
@@ -88,14 +90,20 @@ unsafe fn send(
     next.set_major_function(major);
     next.set_flags(sl_flags);
     next.set_parameters([u64::from(mdl_bytes), 0, offset as u64, 0]);
-    // SAFETY: per the contract; `mdl`, `iosb`, `event`, and `file` stay live until completion.
+    // SAFETY: caller guarantees `mdl` stays live and locked until `event` is signalled.
+    unsafe { view.set_mdl_address(mdl) };
+    // SAFETY: caller guarantees `iosb` stays live until `event` is signalled.
+    unsafe { view.set_user_iosb(iosb) };
+    // SAFETY: caller guarantees `event` stays live until completion signals it.
+    unsafe { view.set_user_event(event) };
+    // SAFETY: `mdl_va` is the virtual address backing the live locked `mdl`.
+    unsafe { view.set_user_buffer(mdl_va) };
+    // SAFETY: caller guarantees `file` stays live until completion.
+    unsafe { view.set_original_file_object(file) };
+    // SAFETY: caller guarantees `file` stays live until completion.
+    unsafe { next.set_file_raw(file) };
+    // SAFETY: `device` and `view` are live and fully initialized for paging I/O dispatch.
     unsafe {
-        view.set_mdl_address(mdl);
-        view.set_user_iosb(iosb);
-        view.set_user_event(event);
-        view.set_user_buffer(mdl_va);
-        view.set_original_file_object(file);
-        next.set_file_raw(file);
         irp::call_driver(
             device.as_ptr(),
             view.as_ptr(),
@@ -153,11 +161,10 @@ pub(crate) unsafe extern "C" fn IoPageRead(
 ) -> NTSTATUS {
     // Windows masks bit 0 of `mdl` (internal high-priority flag).
     let raw_mdl = mdl.map_addr(|a| a & !1);
-    // SAFETY: per the contract.
-    unsafe {
-        let off = offset.read_unaligned();
-        page_read(file, raw_mdl, off, event, iosb)
-    }
+    // SAFETY: caller guarantees `offset` points to a readable `i64`.
+    let off = unsafe { offset.read_unaligned() };
+    // SAFETY: caller guarantees `file`, `raw_mdl`, `event`, and `iosb` stay valid until completion.
+    unsafe { page_read(file, raw_mdl, off, event, iosb) }
 }
 
 /// [`IoSynchronousPageWrite`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-iosynchronouspagewrite):
@@ -174,9 +181,8 @@ pub(crate) unsafe extern "C" fn IoSynchronousPageWrite(
     event: *mut KEVENT,
     iosb: *mut IO_STATUS_BLOCK,
 ) -> NTSTATUS {
-    // SAFETY: per the contract.
-    unsafe {
-        let off = offset.read_unaligned();
-        synchronous_page_write(file, mdl, off, event, iosb, 0)
-    }
+    // SAFETY: caller guarantees `offset` points to a readable `i64`.
+    let off = unsafe { offset.read_unaligned() };
+    // SAFETY: caller guarantees `file`, `mdl`, `event`, and `iosb` stay valid until completion.
+    unsafe { synchronous_page_write(file, mdl, off, event, iosb, 0) }
 }

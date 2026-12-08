@@ -356,13 +356,12 @@ mod embedded_tests {
         let cpus = smp::online_count();
         let frames = memory::alloc_frames(2).ok_or("no frames")?;
         let va = map::alloc_va(1).ok_or("no address space")?;
-        // SAFETY: two fresh frames in the direct map.
-        unsafe {
-            memory::phys_to_virt(frames).cast::<u64>().write(OLD);
-            memory::phys_to_virt(frames.saturating_add(4096))
-                .cast::<u64>()
-                .write(NEW);
-        }
+        let first_frame = memory::phys_to_virt(frames).cast::<u64>();
+        // SAFETY: first fresh frame in the direct map, uniquely owned by this test.
+        unsafe { first_frame.write(OLD) };
+        let second_frame = memory::phys_to_virt(frames.saturating_add(4096)).cast::<u64>();
+        // SAFETY: second fresh frame in the direct map, uniquely owned by this test.
+        unsafe { second_frame.write(NEW) };
         let check = || {
             map::map(va, frames, 1, Prot::RO).map_err(|_| "map failed")?;
             // Every processor now holds the translation.
@@ -388,11 +387,10 @@ mod embedded_tests {
             Ok(())
         };
         let verdict = check();
-        // SAFETY: as above; the test is done with the page.
-        unsafe {
-            map::unmap(va, 1);
-            map::free_va(va, 1);
-        }
+        // SAFETY: the test is done with the page and no other processor reads it.
+        unsafe { map::unmap(va, 1) };
+        // SAFETY: `va` was allocated by `map::alloc_va(1)` and is now unmapped.
+        unsafe { map::free_va(va, 1) };
         // SAFETY: physical frames are unmapped and no longer referenced.
         unsafe { memory::free_frames(frames, 2) };
         verdict.map(|()| cpus)

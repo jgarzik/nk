@@ -45,10 +45,13 @@ unsafe fn validate_table<'a>(handle: *mut c_void) -> Option<&'a AtomTable> {
         return None;
     }
     let candidate = handle.cast::<AtomTable>();
+    let magic_slot = candidate
+        .wrapping_byte_add(core::mem::offset_of!(AtomTable, magic))
+        .cast::<u64>();
     // SAFETY: `pool::info` confirmed `candidate` is a live kernel pool allocation
     // of exact size `size_of::<AtomTable>()`; verify `magic` via raw read before
     // forming `&AtomTable` so non-table pool blocks are never aliased as `PushLock`.
-    let magic = unsafe { (&raw const (*candidate).magic).read() };
+    let magic = unsafe { magic_slot.read() };
     if magic != ATOM_MAGIC {
         return None;
     }
@@ -67,8 +70,8 @@ unsafe fn read_wstr(ptr: *const u16) -> Option<Vec<u16>> {
     }
     let mut out = Vec::new();
     for i in 0..=MAX_ATOM_CHARS {
-        // SAFETY: per caller contract, `ptr` is a readable NUL-terminated UTF-16 string.
-        let ch = unsafe { ptr.add(i).read_unaligned() };
+        // SAFETY: caller guarantees `ptr` is a readable NUL-terminated UTF-16 string.
+        let ch = unsafe { ptr.wrapping_add(i).read_unaligned() };
         if ch == 0 {
             return Some(out);
         }
@@ -502,10 +505,10 @@ pub(crate) unsafe extern "C" fn RtlQueryAtomInAtomTable(
         let copy_chars = name.len().min(max_chars);
         for (i, &ch) in name.iter().take(copy_chars).enumerate() {
             // SAFETY: caller buffer holds at least `copy_chars + 1` u16s.
-            unsafe { atom_name.add(i).write_unaligned(ch) };
+            unsafe { atom_name.wrapping_add(i).write_unaligned(ch) };
         }
         // SAFETY: NUL terminator fits within `cap_bytes`.
-        unsafe { atom_name.add(copy_chars).write_unaligned(0) };
+        unsafe { atom_name.wrapping_add(copy_chars).write_unaligned(0) };
         #[expect(
             clippy::cast_possible_truncation,
             reason = "copy_chars <= name.len() <= 256"

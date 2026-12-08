@@ -267,10 +267,9 @@ impl Drop for SyncFileLock {
     fn drop(&mut self) {
         // SAFETY: release `FileObjectLock` before dropping the OB reference
         // that keeps `self.file` alive.
-        unsafe {
-            core::mem::ManuallyDrop::drop(&mut self.lock);
-            crate::object::object::dereference(self.file.cast());
-        }
+        unsafe { core::mem::ManuallyDrop::drop(&mut self.lock) };
+        // SAFETY: releases the OB reference taken when `SyncFileLock` was acquired.
+        unsafe { crate::object::object::dereference(self.file.cast()) };
     }
 }
 
@@ -706,19 +705,38 @@ unsafe fn io_create_file_impl(
         (0, 0, 0)
     } else {
         let ctx_ptr = driver_context.cast::<IO_DRIVER_CREATE_CONTEXT>();
-        // SAFETY: driver-writable memory; read each field individually via raw
-        // pointers without creating `&IO_DRIVER_CREATE_CONTEXT`.
-        let (ecp, hint, txn) = unsafe {
-            let ctx_size = (&raw const (*ctx_ptr).Size).read_unaligned();
-            if (ctx_size as usize) < size_of::<IO_DRIVER_CREATE_CONTEXT>() {
-                return STATUS_INVALID_PARAMETER;
-            }
-            (
-                (&raw const (*ctx_ptr).ExtraCreateParameter).read_unaligned(),
-                (&raw const (*ctx_ptr).DeviceObjectHint).read_unaligned(),
-                (&raw const (*ctx_ptr).TxnParameters).read_unaligned(),
-            )
-        };
+        let size_slot = ctx_ptr
+            .wrapping_byte_add(core::mem::offset_of!(IO_DRIVER_CREATE_CONTEXT, Size))
+            .cast::<i16>();
+        // SAFETY: driver-writable `IO_DRIVER_CREATE_CONTEXT`; unaligned field read avoids creating a reference.
+        let ctx_size = unsafe { size_slot.read_unaligned() };
+        if (ctx_size as usize) < size_of::<IO_DRIVER_CREATE_CONTEXT>() {
+            return STATUS_INVALID_PARAMETER;
+        }
+        let ecp_slot = ctx_ptr
+            .wrapping_byte_add(core::mem::offset_of!(
+                IO_DRIVER_CREATE_CONTEXT,
+                ExtraCreateParameter
+            ))
+            .cast::<*mut c_void>();
+        // SAFETY: `ctx_size` validated above; unaligned field read avoids creating a reference.
+        let ecp = unsafe { ecp_slot.read_unaligned() };
+        let hint_slot = ctx_ptr
+            .wrapping_byte_add(core::mem::offset_of!(
+                IO_DRIVER_CREATE_CONTEXT,
+                DeviceObjectHint
+            ))
+            .cast::<*mut c_void>();
+        // SAFETY: `ctx_size` validated above; unaligned field read avoids creating a reference.
+        let hint = unsafe { hint_slot.read_unaligned() };
+        let txn_slot = ctx_ptr
+            .wrapping_byte_add(core::mem::offset_of!(
+                IO_DRIVER_CREATE_CONTEXT,
+                TxnParameters
+            ))
+            .cast::<*mut c_void>();
+        // SAFETY: `ctx_size` validated above; unaligned field read avoids creating a reference.
+        let txn = unsafe { txn_slot.read_unaligned() };
         (
             ecp.expose_provenance(),
             hint.expose_provenance(),
@@ -734,16 +752,16 @@ unsafe fn io_create_file_impl(
     // `IO_NO_PARAMETER_CHECKING` is set, otherwise the thread's real
     // `PreviousMode`).
     let rq = unsafe { Requestor::from_mode(mode) };
-    // SAFETY: every wrapper validates/probes its pointer according to `rq`.
-    let (fh, oa, iosb, alloc_sz, ea) = unsafe {
-        (
-            UserOut::new(file_handle, &rq),
-            UserIn::new(object_attributes, &rq),
-            UserOut::new(io_status_block, &rq),
-            UserIn::new(allocation_size, &rq),
-            UserInBuf::new_result(ea_buffer, Ok(ea_length as usize), &rq),
-        )
-    };
+    // SAFETY: `UserOut::new` validates/probes `file_handle` according to `rq`.
+    let fh = unsafe { UserOut::new(file_handle, &rq) };
+    // SAFETY: `UserIn::new` validates/probes `object_attributes` according to `rq`.
+    let oa = unsafe { UserIn::new(object_attributes, &rq) };
+    // SAFETY: `UserOut::new` validates/probes `io_status_block` according to `rq`.
+    let iosb = unsafe { UserOut::new(io_status_block, &rq) };
+    // SAFETY: `UserIn::new` validates/probes `allocation_size` according to `rq`.
+    let alloc_sz = unsafe { UserIn::new(allocation_size, &rq) };
+    // SAFETY: `UserInBuf::new_result` validates/probes `ea_buffer` according to `rq`.
+    let ea = unsafe { UserInBuf::new_result(ea_buffer, Ok(ea_length as usize), &rq) };
     match create_file_inner(
         &rq,
         fh,
@@ -883,22 +901,21 @@ pub(crate) unsafe extern "C" fn IoQueryInformationByName(
         let _ = crate::object::handle::close_for(handle.as_u64(), rq);
         query_st
     }
-    // SAFETY: kernel-mode export with valid caller pointers per contract;
-    // switch `PreviousMode` to `KernelMode` across IRP dispatch so external
+    // Switch `PreviousMode` to `KernelMode` across IRP dispatch so external
     // filesystem/filter drivers calling `ExGetPreviousMode()` observe `KernelMode`.
-    unsafe {
-        crate::kcore::thread::with_kernel_previous_mode(|| {
-            let rq = Requestor::kernel();
-            query_by_name_inner(
-                &rq,
-                UserIn::new(object_attributes, &rq),
-                UserOut::new(io_status_block, &rq),
-                UserOutBuf::new_result(file_information, Ok(length as usize), &rq),
-                length,
-                file_information_class,
-            )
-        })
-    }
+    let run = || {
+        // SAFETY: executing inside `with_kernel_previous_mode`.
+        let rq = unsafe { Requestor::kernel() };
+        // SAFETY: caller guarantees `object_attributes` is valid kernel memory.
+        let oa = unsafe { UserIn::new(object_attributes, &rq) };
+        // SAFETY: caller guarantees `io_status_block` is writable kernel memory.
+        let iosb = unsafe { UserOut::new(io_status_block, &rq) };
+        // SAFETY: caller guarantees `file_information` is writable kernel memory for `length` bytes.
+        let info = unsafe { UserOutBuf::new_result(file_information, Ok(length as usize), &rq) };
+        query_by_name_inner(&rq, oa, iosb, info, length, file_information_class)
+    };
+    // SAFETY: kernel-mode export with valid caller pointers; restores `PreviousMode` on return/unwind.
+    unsafe { crate::kcore::thread::with_kernel_previous_mode(run) }
 }
 
 fn io_error_to_status(e: file::IoError) -> NTSTATUS {
@@ -976,21 +993,25 @@ fn nt_control_file(
         file_ref
     };
     let fo = file_ref.as_ptr();
+    // SAFETY: `file_ref` keeps `fo` alive.
+    let is_sync =
+        unsafe { (*fo).Flags.load(core::sync::atomic::Ordering::Acquire) } & FO_SYNCHRONOUS_IO != 0;
     // SAFETY: `file_ref` keeps `fo` and its `DeviceObject` alive.
-    let (is_sync, dev_ptr) = unsafe {
-        (
-            (*fo).Flags.load(core::sync::atomic::Ordering::Acquire) & FO_SYNCHRONOUS_IO != 0,
-            (*fo).DeviceObject,
-        )
-    };
+    let dev_ptr = unsafe { (*fo).DeviceObject };
     // Snapshot the driver name while `file_ref` is still held so `log_ioctl_miss`
     // never dereferences `dev_ptr` after `file_ref` is consumed.
     let trace_drv = if crate::debug::trace_miss() && !dev_ptr.is_null() {
         // SAFETY: `file_ref` keeps `dev_ptr` and its `DriverObject` alive.
         let d = unsafe { (*dev_ptr).DriverObject };
         if !d.is_null() {
+            let drv_name_slot = d
+                .wrapping_byte_add(core::mem::offset_of!(
+                    nk_ntabi::io::DRIVER_OBJECT,
+                    DriverName
+                ))
+                .cast::<UNICODE_STRING>();
             // SAFETY: `DriverName` is a valid kernel `UNICODE_STRING` (raw read avoids `&DRIVER_OBJECT` ref).
-            let us = unsafe { (&raw const (*d).DriverName).read() };
+            let us = unsafe { drv_name_slot.read() };
             if !us.Buffer.is_null() && us.Length > 0 {
                 // SAFETY: `Buffer` holds `Length / 2` UTF-16 code units.
                 if let Some(units) = unsafe {
@@ -1217,11 +1238,11 @@ pub(crate) fn query_information_file(
                 4
             }
             FILE_ALIGNMENT_INFORMATION => {
-                // SAFETY: `held` keeps `FILE_OBJECT` and its `DeviceObject` alive.
-                let align = unsafe {
-                    super::device::DevPtr::try_from_raw((*fo).DeviceObject)
-                        .map_or(0u32, |d| d.alignment_requirement())
-                };
+                // SAFETY: `held` keeps `FILE_OBJECT` alive.
+                let dev_raw = unsafe { (*fo).DeviceObject };
+                // SAFETY: `held` keeps `DeviceObject` (if non-null) alive.
+                let align = unsafe { super::device::DevPtr::try_from_raw(dev_raw) }
+                    .map_or(0u32, |d| d.alignment_requirement());
                 small[..4].copy_from_slice(&align.to_le_bytes());
                 4
             }

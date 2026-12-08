@@ -170,13 +170,18 @@ pub(crate) unsafe extern "C" fn parse_device(
     if parse_object.is_null() || object.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    // SAFETY: per the contract.
-    let remainder_owned = unsafe {
-        if remaining_name.is_null() || (*remaining_name).Length == 0 {
+    let remainder_owned = if remaining_name.is_null() {
+        alloc::vec::Vec::new()
+    } else {
+        // SAFETY: caller guarantees non-null `remaining_name` points to a valid `UNICODE_STRING`.
+        let rem_us = unsafe { remaining_name.read() };
+        if rem_us.Length == 0 {
             alloc::vec::Vec::new()
         } else {
-            let len = usize::from((*remaining_name).Length) / 2;
-            let Some(view) = crate::foreign::ForeignSlice::from_raw((*remaining_name).Buffer, len)
+            let len = usize::from(rem_us.Length) / 2;
+            // SAFETY: `rem_us.Buffer` holds `len` UTF-16 code units per the caller's `UNICODE_STRING`.
+            let Some(view) =
+                (unsafe { crate::foreign::ForeignSlice::from_raw(rem_us.Buffer, len) })
             else {
                 return STATUS_INVALID_PARAMETER;
             };
@@ -203,10 +208,10 @@ pub(crate) unsafe extern "C" fn parse_device(
             return STATUS_OBJECT_NAME_NOT_FOUND;
         }
         // SAFETY: `parse_object` is a live `DEVICE_OBJECT`; take a ref for caller.
-        unsafe {
-            let out_ref = ObRef::new(parse_object.cast());
-            object.write_unaligned(out_ref.into_raw().cast());
-        }
+        let out_ref = unsafe { ObRef::new(parse_object.cast()) };
+        let out_raw = out_ref.into_raw().cast();
+        // SAFETY: caller guarantees `object` is writable.
+        unsafe { object.write_unaligned(out_raw) };
         return STATUS_SUCCESS;
     }
 
@@ -223,11 +228,17 @@ pub(crate) unsafe extern "C" fn parse_device(
     // / `ObReferenceObjectByName` without an `OpenPacket`.
     let default_desired = if !access_state.is_null() {
         let as_ptr = access_state.cast::<ACCESS_STATE>();
-        // SAFETY: `access_state` is a live `ACCESS_STATE` (raw-pointer read).
-        unsafe {
-            (&raw const (*as_ptr).RemainingDesiredAccess).read()
-                | (&raw const (*as_ptr).PreviouslyGrantedAccess).read()
-        }
+        let rem_slot = as_ptr
+            .wrapping_byte_add(core::mem::offset_of!(ACCESS_STATE, RemainingDesiredAccess))
+            .cast::<u32>();
+        // SAFETY: `access_state` is a live `ACCESS_STATE`.
+        let rem = unsafe { rem_slot.read() };
+        let prev_slot = as_ptr
+            .wrapping_byte_add(core::mem::offset_of!(ACCESS_STATE, PreviouslyGrantedAccess))
+            .cast::<u32>();
+        // SAFETY: `access_state` is a live `ACCESS_STATE`.
+        let prev = unsafe { prev_slot.read() };
+        rem | prev
     } else {
         0x0010_0000 // SYNCHRONIZE
     };
@@ -286,17 +297,18 @@ pub(crate) unsafe extern "C" fn parse_device(
     // Finding the device and counting the open are two steps, and the
     // device may be deleted between them: `ob::open_by_name_with_state`
     // holds a pointer reference until the device's own count has been taken.
-    // SAFETY: `device` is live during `parse_device`. A device still being
-    // initialized is not opened.
-    let live = unsafe {
-        let counted = device::reference_unless_deleted(device);
-        let ready =
-            counted && device::DevPtr::from_raw(device).flags() & DO_DEVICE_INITIALIZING == 0;
-        if counted && !ready {
-            device::dereference(device);
-        }
-        ready
+    // SAFETY: `device` is live during `parse_device`.
+    let counted = unsafe { device::reference_unless_deleted(device) };
+    let ready = counted && {
+        // SAFETY: `device` was counted above so it stays live.
+        let dev = unsafe { device::DevPtr::from_raw(device) };
+        dev.flags() & DO_DEVICE_INITIALIZING == 0
     };
+    if counted && !ready {
+        // SAFETY: releases the device count taken above because `DO_DEVICE_INITIALIZING` is still set.
+        unsafe { device::dereference(device) };
+    }
+    let live = ready;
     if !live {
         return STATUS_NO_SUCH_DEVICE;
     }
@@ -345,66 +357,57 @@ pub(crate) unsafe extern "C" fn parse_device(
     let hint_dev = if extra.device_object_hint != 0 {
         let hint_ptr =
             core::ptr::with_exposed_provenance_mut::<DEVICE_OBJECT>(extra.device_object_hint);
-        // SAFETY: `device` is counted and `vpb` (when non-null) is referenced.
-        let stack_base = unsafe {
-            if !vpb.is_null() && !(*vpb).DeviceObject.is_null() {
-                (*vpb).DeviceObject
-            } else {
-                device
-            }
+        let stack_base = if !vpb.is_null() {
+            // SAFETY: `vpb` is referenced and live.
+            let vpb_dev = unsafe { (*vpb).DeviceObject };
+            if !vpb_dev.is_null() { vpb_dev } else { device }
+        } else {
+            device
         };
         // SAFETY: `stack_base` is live; `reference_in_stack` checks pointer
         // equality under `DATABASE` before taking a reference.
         if !unsafe { device::reference_in_stack(stack_base, hint_ptr) } {
-            // SAFETY: release references taken above.
-            unsafe {
-                if !vpb.is_null() {
-                    mount::release(vpb);
-                }
-                device::dereference(device);
+            if !vpb.is_null() {
+                // SAFETY: releases the `vpb` reference taken above.
+                unsafe { mount::release(vpb) };
             }
+            // SAFETY: releases the `device` count taken above.
+            unsafe { device::dereference(device) };
             return STATUS_INVALID_DEVICE_OBJECT_PARAMETER;
         }
         hint_ptr
     } else {
         core::ptr::null_mut()
     };
+    // Pool-backed create context so `ACCESS_STATE`, `AUX_ACCESS_DATA`,
+    // `IO_SECURITY_CONTEXT`, optional QoS, and pipe/mailslot parameters
+    // stay at a fixed heap address while a driver holds the create IRP
+    // (even across SEH unwind).
+    const TAG_CREATE_CTX: u32 = u32::from_le_bytes(*b"IoCr");
+    #[repr(C)]
+    struct CreateContext {
+        state: ACCESS_STATE,
+        aux: AUX_ACCESS_DATA,
+        qos: nk_ntabi::se::SECURITY_QUALITY_OF_SERVICE,
+        sec_ctx: IO_SECURITY_CONTEXT,
+        pipe: NAMED_PIPE_CREATE_PARAMETERS,
+        mailslot: MAILSLOT_CREATE_PARAMETERS,
+    }
     let body_and_ctx = alloc_file_object().and_then(|body| {
-        // Pool-backed create context so `ACCESS_STATE`, `AUX_ACCESS_DATA`,
-        // `IO_SECURITY_CONTEXT`, optional QoS, and pipe/mailslot parameters
-        // stay at a fixed heap address while a driver holds the create IRP
-        // (even across SEH unwind).
-        const TAG_CREATE_CTX: u32 = u32::from_le_bytes(*b"IoCr");
-        #[repr(C)]
-        struct CreateContext {
-            state: ACCESS_STATE,
-            aux: AUX_ACCESS_DATA,
-            qos: nk_ntabi::se::SECURITY_QUALITY_OF_SERVICE,
-            sec_ctx: IO_SECURITY_CONTEXT,
-            pipe: NAMED_PIPE_CREATE_PARAMETERS,
-            mailslot: MAILSLOT_CREATE_PARAMETERS,
-        }
         #[expect(
             clippy::disallowed_methods,
             reason = "zero-initializes pool-allocated C ABI CreateContext fields before SeCreateAccessState"
         )]
-        // SAFETY: all-zero ABI placeholders initialized below before use.
-        let zero_ctx = unsafe {
-            CreateContext {
-                state: core::mem::zeroed(),
-                aux: core::mem::zeroed(),
-                qos: extra.qos.unwrap_or_else(|| core::mem::zeroed()),
-                sec_ctx: core::mem::zeroed(),
-                pipe: match request.kind {
-                    Kind::NamedPipe(pipe) => pipe,
-                    _ => core::mem::zeroed(),
-                },
-                mailslot: match request.kind {
-                    Kind::Mailslot(mailslot) => mailslot,
-                    _ => core::mem::zeroed(),
-                },
-            }
-        };
+        // SAFETY: `CreateContext` consists solely of C ABI structs valid when zero-initialized before use.
+        let mut zero_ctx: CreateContext = unsafe { core::mem::zeroed() };
+        if let Some(qos) = extra.qos {
+            zero_ctx.qos = qos;
+        }
+        match request.kind {
+            Kind::NamedPipe(pipe) => zero_ctx.pipe = pipe,
+            Kind::Mailslot(mailslot) => zero_ctx.mailslot = mailslot,
+            Kind::File => {}
+        }
         let Ok(ctx_box) = crate::memory::pool::PoolBox::try_new(
             TAG_CREATE_CTX,
             crate::object::object::Opaque::new(zero_ctx),
@@ -416,190 +419,238 @@ pub(crate) unsafe extern "C" fn parse_device(
         Some((body, ctx_box))
     });
     let Some((body, ctx_box)) = body_and_ctx else {
-        // SAFETY: the count and the block's reference taken above.
-        unsafe {
-            if !hint_dev.is_null() {
-                object::dereference(hint_dev.cast());
-            }
-            if !vpb.is_null() {
-                mount::release(vpb);
-            }
-            device::dereference(device);
+        if !hint_dev.is_null() {
+            // SAFETY: releases the `hint_dev` reference taken in `reference_in_stack`.
+            unsafe { object::dereference(hint_dev.cast()) };
         }
+        if !vpb.is_null() {
+            // SAFETY: releases the `vpb` reference taken in `mount::mounted`.
+            unsafe { mount::release(vpb) };
+        }
+        // SAFETY: releases the `device` count taken above.
+        unsafe { device::dereference(device) };
         return STATUS_INSUFFICIENT_RESOURCES;
     };
     let file = body.cast::<FILE_OBJECT>();
     let ctx = crate::object::object::Opaque::as_ptr(&*ctx_box);
+    let state = ctx
+        .wrapping_byte_add(core::mem::offset_of!(CreateContext, state))
+        .cast::<ACCESS_STATE>();
+    let aux = ctx
+        .wrapping_byte_add(core::mem::offset_of!(CreateContext, aux))
+        .cast::<AUX_ACCESS_DATA>();
+    let qos_ptr = if extra.qos.is_some() {
+        ctx.wrapping_byte_add(core::mem::offset_of!(CreateContext, qos))
+            .cast()
+    } else {
+        core::ptr::null_mut()
+    };
+    let sec_ctx_ptr = ctx
+        .wrapping_byte_add(core::mem::offset_of!(CreateContext, sec_ctx))
+        .cast::<IO_SECURITY_CONTEXT>();
+    let sec_ctx_val = IO_SECURITY_CONTEXT {
+        SecurityQos: qos_ptr,
+        AccessState: state,
+        DesiredAccess: desired,
+        FullCreateOptions: request.create_options,
+    };
     // SAFETY: `ctx_box` is freshly allocated and exclusively owned before dispatch.
-    let (state, aux, major, parameters) = unsafe {
-        let state = &raw mut (*ctx).state;
-        let aux = &raw mut (*ctx).aux;
-        let qos_ptr = if extra.qos.is_some() {
-            (&raw mut (*ctx).qos).cast()
-        } else {
-            core::ptr::null_mut()
-        };
-        (&raw mut (*ctx).sec_ctx).write(IO_SECURITY_CONTEXT {
-            SecurityQos: qos_ptr,
-            AccessState: state,
-            DesiredAccess: desired,
-            FullCreateOptions: request.create_options,
-        });
-        let sec_ctx_addr = (&raw mut (*ctx).sec_ctx) as u64;
-        let options = create_options(request.disposition, request.create_options);
-        let share = request.share_access as u16;
-        let (major, parameters) = match request.kind {
-            Kind::NamedPipe(_) => (
-                IRP_MJ_CREATE_NAMED_PIPE,
-                create_pipe_parameters(sec_ctx_addr, options, share, (&raw mut (*ctx).pipe) as u64),
-            ),
-            Kind::Mailslot(_) => (
-                IRP_MJ_CREATE_MAILSLOT,
-                create_pipe_parameters(
-                    sec_ctx_addr,
-                    options,
-                    share,
-                    (&raw mut (*ctx).mailslot) as u64,
-                ),
-            ),
-            Kind::File => {
-                let ea_len = extra.ea_buffer.as_ref().map_or(0, |b| b.len() as u32);
-                (
-                    IRP_MJ_CREATE,
-                    create_parameters(sec_ctx_addr, options, extra.file_attributes, share, ea_len),
-                )
-            }
-        };
-        (state, aux, major, parameters)
+    unsafe { sec_ctx_ptr.write(sec_ctx_val) };
+    let sec_ctx_addr = sec_ctx_ptr as u64;
+    let options = create_options(request.disposition, request.create_options);
+    let share = request.share_access as u16;
+    let pipe_ptr = ctx.wrapping_byte_add(core::mem::offset_of!(CreateContext, pipe));
+    let mailslot_ptr = ctx.wrapping_byte_add(core::mem::offset_of!(CreateContext, mailslot));
+    let (major, parameters) = match request.kind {
+        Kind::NamedPipe(_) => (
+            IRP_MJ_CREATE_NAMED_PIPE,
+            create_pipe_parameters(sec_ctx_addr, options, share, pipe_ptr as u64),
+        ),
+        Kind::Mailslot(_) => (
+            IRP_MJ_CREATE_MAILSLOT,
+            create_pipe_parameters(sec_ctx_addr, options, share, mailslot_ptr as u64),
+        ),
+        Kind::File => {
+            let ea_len = extra.ea_buffer.as_ref().map_or(0, |b| b.len() as u32);
+            (
+                IRP_MJ_CREATE,
+                create_parameters(sec_ctx_addr, options, extra.file_attributes, share, ea_len),
+            )
+        }
     };
     // Disarm `PoolBox` drop across `call_driver` so an SEH unwind while a
     // driver still holds the create IRP leaves `CreateContext` pinned in pool.
     let ctx_raw = ctx_box.into_raw();
-    // SAFETY: `device` is counted, so it is live; `file` is a fresh
-    // zeroed object of the right size; `ctx_raw` stays pinned in pool until
-    // reclaimed below after `wait_for_create()` returns.
-    let result = unsafe {
-        (*file).Type = IO_TYPE_FILE;
-        (*file).Size = size_of::<FILE_OBJECT>() as i16;
-        (*file).DeviceObject = device;
-        (*file).Vpb = vpb.cast();
-        (*file).RelatedFileObject = related.as_ref().map_or(core::ptr::null_mut(), ObRef::cast);
-        if request.create_options & (FILE_SYNCHRONOUS_IO_ALERT | FILE_SYNCHRONOUS_IO_NONALERT) != 0
-        {
-            (*file).Flags.store(
-                FO_SYNCHRONOUS_IO
-                    | if request.create_options & FILE_SYNCHRONOUS_IO_ALERT != 0 {
-                        FO_ALERTABLE_IO
-                    } else {
-                        0
-                    },
-                core::sync::atomic::Ordering::Relaxed,
-            );
-        }
-        kcore::wait::init_event_raw(
-            &raw mut (*file).Lock,
-            crate::kcore::EventKind::Synchronization,
-            false,
-        );
-        kcore::wait::init_event_raw(
-            &raw mut (*file).Event,
-            crate::kcore::EventKind::Notification,
-            false,
-        );
-        (*file).IrpList.Flink = &raw mut (*file).IrpList;
-        (*file).IrpList.Blink = &raw mut (*file).IrpList;
-        let _ = security::token::create_access_state(
-            &mut *state.cast::<core::mem::MaybeUninit<_>>(),
-            &mut *aux.cast::<core::mem::MaybeUninit<_>>(),
-            desired,
-            Some(FILE_GENERIC_MAPPING),
-        );
-        let named = set_name(file, remainder);
-        // SAFETY: `file` is freshly allocated and owned by this open path.
-        if let Some(file_ext) = super::ext_raw(file) {
-            if !hint_dev.is_null() {
-                file_ext
-                    .device_hint
-                    .store(hint_dev, core::sync::atomic::Ordering::Release);
-            }
-            if extra.txn_parameters != 0 {
-                file_ext
-                    .txn_parameters
-                    .store(extra.txn_parameters, core::sync::atomic::Ordering::Release);
-            }
-        }
-        let result = if named {
-            self::request(file, major, parameters).and_then(|irp| {
-                let view = irp.as_view();
-                view.set_flags(
-                    IRP_CREATE_OPERATION | IRP_SYNCHRONOUS_API | IRP_DEFER_IO_COMPLETION,
-                );
-                view.set_overlay(0, extra.allocation_size as u64);
-                if extra.ecp_list != 0 {
-                    view.set_user_buffer(core::ptr::with_exposed_provenance_mut(extra.ecp_list));
-                }
-                view.next_location()
-                    .expect("create IRP has a next stack location")
-                    .set_flags(extra.location_flags);
-                if matches!(request.kind, Kind::File)
-                    && let Some(ea) = extra.ea_buffer.as_deref()
-                    && !ea.is_empty()
-                {
-                    let system = irp.alloc_system_buffer(ea.len());
-                    if system.is_null() {
-                        return Err(IoError::NoMemory);
-                    }
-                    core::ptr::copy_nonoverlapping(ea.as_ptr(), system, ea.len());
-                    view.set_system_buffer(system.cast());
-                    view.or_flags(IRP_BUFFERED_IO | IRP_DEALLOCATE_BUFFER);
-                }
-                match start(file, irp, req_mode)?.wait_for_create() {
-                    Err(IoError::NotCompleted { dispatch_status }) => {
-                        create_not_completed(related_device(file), major, dispatch_status)
-                    }
-                    result => result,
-                }
-            })
-        } else {
-            Err(IoError::NoMemory)
+    // SAFETY: `file` is a fresh zeroed `FILE_OBJECT` exclusively owned before dispatch.
+    unsafe { (*file).Type = IO_TYPE_FILE };
+    // SAFETY: `file` is a fresh zeroed `FILE_OBJECT` exclusively owned before dispatch.
+    unsafe { (*file).Size = size_of::<FILE_OBJECT>() as i16 };
+    // SAFETY: `file` is a fresh zeroed `FILE_OBJECT` exclusively owned before dispatch.
+    unsafe { (*file).DeviceObject = device };
+    // SAFETY: `file` is a fresh zeroed `FILE_OBJECT` exclusively owned before dispatch.
+    unsafe { (*file).Vpb = vpb.cast() };
+    let rel_ptr = related.as_ref().map_or(core::ptr::null_mut(), ObRef::cast);
+    // SAFETY: `file` is a fresh zeroed `FILE_OBJECT` exclusively owned before dispatch.
+    unsafe { (*file).RelatedFileObject = rel_ptr };
+    if request.create_options & (FILE_SYNCHRONOUS_IO_ALERT | FILE_SYNCHRONOUS_IO_NONALERT) != 0 {
+        let sync_flags = FO_SYNCHRONOUS_IO
+            | if request.create_options & FILE_SYNCHRONOUS_IO_ALERT != 0 {
+                FO_ALERTABLE_IO
+            } else {
+                0
+            };
+        // SAFETY: `file` is a fresh zeroed `FILE_OBJECT` exclusively owned before dispatch.
+        unsafe {
+            (*file)
+                .Flags
+                .store(sync_flags, core::sync::atomic::Ordering::Relaxed)
         };
-        let granted = (&raw const (*state).PreviouslyGrantedAccess).read()
-            | (&raw const (*state).RemainingDesiredAccess).read();
-        security::token::delete_access_state(&mut *state);
-        drop(crate::memory::pool::PoolBox::from_raw(ctx_raw));
-        (*file).RelatedFileObject = core::ptr::null_mut();
-        result.map(|r| (r, granted))
+    }
+    let lock_ptr = file
+        .wrapping_byte_add(core::mem::offset_of!(FILE_OBJECT, Lock))
+        .cast();
+    // SAFETY: `lock_ptr` points to `file.Lock` inside the fresh `FILE_OBJECT`.
+    unsafe {
+        kcore::wait::init_event_raw(lock_ptr, crate::kcore::EventKind::Synchronization, false);
+    }
+    let event_ptr = file
+        .wrapping_byte_add(core::mem::offset_of!(FILE_OBJECT, Event))
+        .cast();
+    // SAFETY: `event_ptr` points to `file.Event` inside the fresh `FILE_OBJECT`.
+    unsafe {
+        kcore::wait::init_event_raw(event_ptr, crate::kcore::EventKind::Notification, false);
+    }
+    let irp_list = file
+        .wrapping_byte_add(core::mem::offset_of!(FILE_OBJECT, IrpList))
+        .cast::<LIST_ENTRY>();
+    // SAFETY: `irp_list` points to `file.IrpList` inside the fresh `FILE_OBJECT`.
+    unsafe { (*irp_list).Flink = irp_list };
+    // SAFETY: `irp_list` points to `file.IrpList` inside the fresh `FILE_OBJECT`.
+    unsafe { (*irp_list).Blink = irp_list };
+    // SAFETY: `state` points to `ctx.state` which is exclusively owned before dispatch.
+    let state_uninit = unsafe { &mut *state.cast::<core::mem::MaybeUninit<_>>() };
+    // SAFETY: `aux` points to `ctx.aux` which is disjoint from `state` and exclusively owned.
+    let aux_uninit = unsafe { &mut *aux.cast::<core::mem::MaybeUninit<_>>() };
+    let _ = security::token::create_access_state(
+        state_uninit,
+        aux_uninit,
+        desired,
+        Some(FILE_GENERIC_MAPPING),
+    );
+    // SAFETY: `file` is a fresh `FILE_OBJECT` exclusively owned before dispatch.
+    let named = unsafe { set_name(file, remainder) };
+    // SAFETY: `file` is freshly allocated and owned by this open path.
+    if let Some(file_ext) = unsafe { super::ext_raw(file) } {
+        if !hint_dev.is_null() {
+            file_ext
+                .device_hint
+                .store(hint_dev, core::sync::atomic::Ordering::Release);
+        }
+        if extra.txn_parameters != 0 {
+            file_ext
+                .txn_parameters
+                .store(extra.txn_parameters, core::sync::atomic::Ordering::Release);
+        }
+    }
+    let result = if named {
+        // SAFETY: `file` is initialized with its live `device` and optional `vpb`.
+        unsafe { self::request(file, major, parameters) }.and_then(|irp| {
+            let view = irp.as_view();
+            view.set_flags(IRP_CREATE_OPERATION | IRP_SYNCHRONOUS_API | IRP_DEFER_IO_COMPLETION);
+            view.set_overlay(0, extra.allocation_size as u64);
+            if extra.ecp_list != 0 {
+                let ecp_ptr = core::ptr::with_exposed_provenance_mut(extra.ecp_list);
+                // SAFETY: caller's `ecp_list` stays live across the create IRP.
+                unsafe { view.set_user_buffer(ecp_ptr) };
+            }
+            view.next_location()
+                .expect("create IRP has a next stack location")
+                .set_flags(extra.location_flags);
+            if matches!(request.kind, Kind::File)
+                && let Some(ea) = extra.ea_buffer.as_deref()
+                && !ea.is_empty()
+            {
+                let system = irp.alloc_system_buffer(ea.len());
+                if system.is_null() {
+                    return Err(IoError::NoMemory);
+                }
+                // SAFETY: `system` is freshly allocated for `ea.len()` bytes and does not overlap `ea`.
+                unsafe { core::ptr::copy_nonoverlapping(ea.as_ptr(), system, ea.len()) };
+                // SAFETY: `system` is freshly allocated and owned by `irp`.
+                unsafe { view.set_system_buffer(system.cast()) };
+                view.or_flags(IRP_BUFFERED_IO | IRP_DEALLOCATE_BUFFER);
+            }
+            // SAFETY: `file` and `ctx_raw` stay pinned until `wait_for_create()` returns.
+            match unsafe { start(file, irp, req_mode) }?.wait_for_create() {
+                Err(IoError::NotCompleted { dispatch_status }) => {
+                    // SAFETY: `file` is live for `related_device`.
+                    let rel_dev = unsafe { related_device(file) };
+                    // SAFETY: `rel_dev` is live; bugchecks naming the offending driver routine.
+                    unsafe { create_not_completed(rel_dev, major, dispatch_status) }
+                }
+                result => result,
+            }
+        })
+    } else {
+        Err(IoError::NoMemory)
     };
+    let prev_granted_slot = state
+        .wrapping_byte_add(core::mem::offset_of!(ACCESS_STATE, PreviouslyGrantedAccess))
+        .cast::<u32>();
+    // SAFETY: `state` is initialized and exclusively owned after create completes.
+    let prev_granted = unsafe { prev_granted_slot.read() };
+    let rem_desired_slot = state
+        .wrapping_byte_add(core::mem::offset_of!(ACCESS_STATE, RemainingDesiredAccess))
+        .cast::<u32>();
+    // SAFETY: `state` is initialized and exclusively owned after create completes.
+    let rem_desired = unsafe { rem_desired_slot.read() };
+    let granted = prev_granted | rem_desired;
+    // SAFETY: `state` is exclusively owned after create completes.
+    let state_mut = unsafe { &mut *state };
+    // SAFETY: `state_mut` was initialized by `create_access_state` above.
+    unsafe { security::token::delete_access_state(state_mut) };
+    // SAFETY: create completed so no driver references `ctx_raw`; reclaim `PoolBox`.
+    drop(unsafe { crate::memory::pool::PoolBox::from_raw(ctx_raw) });
+    // SAFETY: `file` is live and `RelatedFileObject` is cleared after create completes.
+    unsafe { (*file).RelatedFileObject = core::ptr::null_mut() };
+    let result = result.map(|r| (r, granted));
     let status = match result {
         Ok((r, _)) if r.status == STATUS_REPARSE => {
             // The driver redirected the open to `(*file).FileName`.
             // Capture the new target path and tear down `file` WITHOUT
             // sending `IRP_MJ_CLEANUP`/`IRP_MJ_CLOSE` (the driver never opened it).
             if !pkt_ptr.is_null() {
-                // SAFETY: `file` is live; `pkt_ptr` is valid for this call.
-                unsafe {
-                    let target_path = crate::rtl::copy_unicode(&raw const (*file).FileName);
-                    (*pkt_ptr).reparse_name = (!target_path.is_empty()).then_some(target_path);
-                    (*pkt_ptr).io_result = Some(r);
-                }
+                let fname_ptr = file
+                    .wrapping_byte_add(core::mem::offset_of!(FILE_OBJECT, FileName))
+                    .cast::<UNICODE_STRING>();
+                // SAFETY: `file` is live and its `FileName` was populated by the reparsing driver.
+                let target_path = unsafe { crate::rtl::copy_unicode(fname_ptr) };
+                // SAFETY: `pkt_ptr` points to the active `OpenPacket` on the caller's stack.
+                let pkt = unsafe { &mut *pkt_ptr };
+                pkt.reparse_name = (!target_path.is_empty()).then_some(target_path);
+                pkt.io_result = Some(r);
             }
             STATUS_REPARSE
         }
         Ok((r, granted)) if nt_success(r.status) => {
             if !pkt_ptr.is_null() {
-                // SAFETY: `pkt_ptr` is valid for this call.
-                unsafe {
-                    (*pkt_ptr).io_result = Some(r);
-                    (*pkt_ptr).granted = granted;
-                }
+                // SAFETY: `pkt_ptr` points to the active `OpenPacket` on the caller's stack.
+                let pkt = unsafe { &mut *pkt_ptr };
+                pkt.io_result = Some(r);
+                pkt.granted = granted;
             }
             if !access_state.is_null() {
                 let as_ptr = access_state.cast::<ACCESS_STATE>();
-                // SAFETY: `access_state` is a live `ACCESS_STATE` (raw-pointer write).
-                unsafe {
-                    (&raw mut (*as_ptr).PreviouslyGrantedAccess).write(granted);
-                    (&raw mut (*as_ptr).RemainingDesiredAccess).write(0);
-                }
+                let prev_slot = as_ptr
+                    .wrapping_byte_add(core::mem::offset_of!(ACCESS_STATE, PreviouslyGrantedAccess))
+                    .cast::<u32>();
+                // SAFETY: `access_state` is a live writable `ACCESS_STATE`.
+                unsafe { prev_slot.write(granted) };
+                let rem_slot = as_ptr
+                    .wrapping_byte_add(core::mem::offset_of!(ACCESS_STATE, RemainingDesiredAccess))
+                    .cast::<u32>();
+                // SAFETY: `access_state` is a live writable `ACCESS_STATE`.
+                unsafe { rem_slot.write(0) };
             }
             // SAFETY: transfer the creator's reference on `body` to `ob`.
             unsafe { object.write_unaligned(body.cast()) };
@@ -626,18 +677,20 @@ pub(crate) unsafe extern "C" fn parse_device(
         }
         Err(e) => e.status(),
     };
-    // SAFETY: the create failed or reparsed, so the driver has nothing open:
-    // clear `DeviceObject` and `Vpb` so `deleted` skips `IRP_MJ_CLEANUP`/
-    // `IRP_MJ_CLOSE`.
-    unsafe {
-        (*file).DeviceObject = core::ptr::null_mut();
-        (*file).Vpb = core::ptr::null_mut();
-        if !vpb.is_null() {
-            mount::release(vpb);
-        }
-        device::dereference(device);
-        object::dereference(body);
+    // The create failed or reparsed, so the driver has nothing open:
+    // clear `DeviceObject` and `Vpb` so `deleted` skips `IRP_MJ_CLEANUP`/`IRP_MJ_CLOSE`.
+    // SAFETY: sole unpublished reference to `file`.
+    unsafe { (*file).DeviceObject = core::ptr::null_mut() };
+    // SAFETY: sole unpublished reference to `file`.
+    unsafe { (*file).Vpb = core::ptr::null_mut() };
+    if !vpb.is_null() {
+        // SAFETY: releases the `vpb` reference taken in `mount::mounted`.
+        unsafe { mount::release(vpb) };
     }
+    // SAFETY: releases the `device` count taken above.
+    unsafe { device::dereference(device) };
+    // SAFETY: releases the sole creator reference on `body`.
+    unsafe { object::dereference(body) };
     status
 }
 
@@ -671,29 +724,40 @@ pub(crate) unsafe extern "C" fn parse_file(
     {
         return STATUS_OBJECT_TYPE_MISMATCH;
     }
-    // SAFETY: per the contract; an open file holds a reference on its device.
-    unsafe {
-        let dev = (*parse_object.cast::<FILE_OBJECT>()).DeviceObject;
-        // Guard null `DeviceObject` (e.g., failed/torn-down file object).
-        if dev.is_null() {
-            return STATUS_INVALID_HANDLE;
+    // SAFETY: caller guarantees `parse_object` is a live `FILE_OBJECT`.
+    let dev = unsafe { (*parse_object.cast::<FILE_OBJECT>()).DeviceObject };
+    // Guard null `DeviceObject` (e.g., failed/torn-down file object).
+    if dev.is_null() {
+        return STATUS_INVALID_HANDLE;
+    }
+    // Relative opens against a `FILE_OBJECT` reject a leading `\` with
+    // `STATUS_OBJECT_PATH_SYNTAX_BAD`, except for `FILE_DEVICE_CONSOLE`
+    // (`0x50`, `condrv.sys`), which expects leading-backslash sub-paths
+    // (`\Reference`, `\Connect`, `\Input`, `\Output`, `\CurrentIn`, `\CurrentOut`).
+    if !remaining_name.is_null() {
+        // SAFETY: caller guarantees non-null `remaining_name` points to a readable `UNICODE_STRING`.
+        let rem_us = unsafe { remaining_name.read() };
+        if rem_us.Length >= 2 && !rem_us.Buffer.is_null() {
+            // SAFETY: `rem_us.Length >= 2` guarantees at least one UTF-16 code unit at `rem_us.Buffer`.
+            let first = unsafe { rem_us.Buffer.read() };
+            if first == u16::from(b'\\') {
+                // SAFETY: an open `FILE_OBJECT` keeps its `DeviceObject` alive.
+                let dev_type = unsafe { device::DevPtr::from_raw(dev) }.device_type();
+                if dev_type != 0x50 {
+                    return STATUS_OBJECT_PATH_SYNTAX_BAD;
+                }
+            }
         }
-        // Relative opens against a `FILE_OBJECT` reject a leading `\` with
-        // `STATUS_OBJECT_PATH_SYNTAX_BAD`, except for `FILE_DEVICE_CONSOLE`
-        // (`0x50`, `condrv.sys`), which expects leading-backslash sub-paths
-        // (`\Reference`, `\Connect`, `\Input`, `\Output`, `\CurrentIn`, `\CurrentOut`).
-        if !remaining_name.is_null()
-            && (*remaining_name).Length >= 2
-            && !(*remaining_name).Buffer.is_null()
-            && (*remaining_name).Buffer.read() == u16::from(b'\\')
-            && device::DevPtr::from_raw(dev).device_type() != 0x50
-        {
-            return STATUS_OBJECT_PATH_SYNTAX_BAD;
-        }
-        let is_pkt = is_active_open_packet_addr(context.addr());
-        if is_pkt {
-            let pkt = &mut *context.cast::<OpenPacket<'_>>();
-            pkt.related = Some(ObRef::new(parse_object.cast()));
+    }
+    let is_pkt = is_active_open_packet_addr(context.addr());
+    if is_pkt {
+        // SAFETY: `is_pkt` verified `context` points to the active `OpenPacket` on this thread's stack.
+        let pkt = unsafe { &mut *context.cast::<OpenPacket<'_>>() };
+        // SAFETY: `parse_object` is a live `FILE_OBJECT`; take a reference for `pkt.related`.
+        let rel = unsafe { ObRef::new(parse_object.cast()) };
+        pkt.related = Some(rel);
+        // SAFETY: `dev` is kept live by `parse_object` and all arguments satisfy `parse_device`.
+        unsafe {
             parse_device(
                 dev.cast(),
                 object_type,
@@ -706,53 +770,67 @@ pub(crate) unsafe extern "C" fn parse_file(
                 security_qos,
                 object,
             )
+        }
+    } else {
+        // External `ObOpenObjectByName` with a `FILE_OBJECT` root: wrap a
+        // stack-local `OpenPacket` carrying the related file object.
+        let default_desired = if !access_state.is_null() {
+            let as_ptr = access_state.cast::<ACCESS_STATE>();
+            let rem_slot = as_ptr
+                .wrapping_byte_add(core::mem::offset_of!(ACCESS_STATE, RemainingDesiredAccess))
+                .cast::<u32>();
+            // SAFETY: `access_state` is a live `ACCESS_STATE`.
+            let rem = unsafe { rem_slot.read() };
+            let prev_slot = as_ptr
+                .wrapping_byte_add(core::mem::offset_of!(ACCESS_STATE, PreviouslyGrantedAccess))
+                .cast::<u32>();
+            // SAFETY: `access_state` is a live `ACCESS_STATE`.
+            let prev = unsafe { prev_slot.read() };
+            rem | prev
         } else {
-            // External `ObOpenObjectByName` with a `FILE_OBJECT` root: wrap a
-            // stack-local `OpenPacket` carrying the related file object.
-            let default_desired = if !access_state.is_null() {
-                let as_ptr = access_state.cast::<ACCESS_STATE>();
-                (&raw const (*as_ptr).RemainingDesiredAccess).read()
-                    | (&raw const (*as_ptr).PreviouslyGrantedAccess).read()
-            } else {
-                0x0010_0000
-            };
-            let req = OpenRequest {
-                name: "",
-                root: None,
-                desired_access: default_desired,
-                share_access: 0x7, // FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
-                create_options: 0,
-                disposition: FILE_OPEN,
-                kind: Kind::File,
-            };
-            let mut loc_flags = 0u8;
-            if attributes & nk_ntabi::ob::OBJ_CASE_INSENSITIVE == 0
-                && !crate::registry::ob_case_insensitive()
-            {
-                loc_flags |= SL_CASE_SENSITIVE;
-            }
-            if attributes & nk_ntabi::ob::OBJ_FORCE_ACCESS_CHECK != 0 {
-                loc_flags |= SL_FORCE_ACCESS_CHECK;
-            }
-            let extra = Extra {
-                location_flags: loc_flags,
-                ..Extra::default()
-            };
-            let prev = kcore::thread::open_packet_head();
-            let mut pkt = OpenPacket {
-                prev,
-                magic: OPEN_PACKET_MAGIC,
-                request: &req,
-                extra: &extra,
-                requestor_mode: PreviousMode::from_raw(access_mode),
-                related: Some(ObRef::new(parse_object.cast())),
-                io_result: None,
-                granted: 0,
-                reparse_name: None,
-            };
-            let pkt_ptr = &raw mut pkt;
-            let pkt_head = kcore::thread::OpenPacketHead(pkt_ptr.cast::<u8>().cast_const());
-            kcore::seh::drop_on_unwind(OpenPacketGuard::enter(pkt_head), |_| {
+            0x0010_0000
+        };
+        let req = OpenRequest {
+            name: "",
+            root: None,
+            desired_access: default_desired,
+            share_access: 0x7, // FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
+            create_options: 0,
+            disposition: FILE_OPEN,
+            kind: Kind::File,
+        };
+        let mut loc_flags = 0u8;
+        if attributes & nk_ntabi::ob::OBJ_CASE_INSENSITIVE == 0
+            && !crate::registry::ob_case_insensitive()
+        {
+            loc_flags |= SL_CASE_SENSITIVE;
+        }
+        if attributes & nk_ntabi::ob::OBJ_FORCE_ACCESS_CHECK != 0 {
+            loc_flags |= SL_FORCE_ACCESS_CHECK;
+        }
+        let extra = Extra {
+            location_flags: loc_flags,
+            ..Extra::default()
+        };
+        let prev = kcore::thread::open_packet_head();
+        // SAFETY: `parse_object` is a live `FILE_OBJECT`; take a reference for `pkt.related`.
+        let rel = unsafe { ObRef::new(parse_object.cast()) };
+        let mut pkt = OpenPacket {
+            prev,
+            magic: OPEN_PACKET_MAGIC,
+            request: &req,
+            extra: &extra,
+            requestor_mode: PreviousMode::from_raw(access_mode),
+            related: Some(rel),
+            io_result: None,
+            granted: 0,
+            reparse_name: None,
+        };
+        let pkt_ptr = &raw mut pkt;
+        let pkt_head = kcore::thread::OpenPacketHead(pkt_ptr.cast::<u8>().cast_const());
+        kcore::seh::drop_on_unwind(OpenPacketGuard::enter(pkt_head), |_| {
+            // SAFETY: `dev` is kept live by `parse_object` and `pkt_ptr` is live on this stack frame.
+            unsafe {
                 parse_device(
                     dev.cast(),
                     object_type,
@@ -765,8 +843,8 @@ pub(crate) unsafe extern "C" fn parse_file(
                     security_qos,
                     object,
                 )
-            })
-        }
+            }
+        })
     }
 }
 
@@ -790,15 +868,15 @@ unsafe fn set_name(file: *mut FILE_OBJECT, name: &[u16]) -> bool {
     if buffer.is_null() {
         return false;
     }
-    // SAFETY: per the contract; the block has room for the name.
-    unsafe {
-        buffer.copy_from_nonoverlapping(name.as_ptr(), name.len());
-        (*file).FileName = UNICODE_STRING {
-            Length: bytes,
-            MaximumLength: room,
-            Buffer: buffer,
-        };
-    }
+    // SAFETY: `buffer` is freshly allocated for `name.len() + 1` UTF-16 units and does not overlap `name`.
+    unsafe { buffer.copy_from_nonoverlapping(name.as_ptr(), name.len()) };
+    let file_name = UNICODE_STRING {
+        Length: bytes,
+        MaximumLength: room,
+        Buffer: buffer,
+    };
+    // SAFETY: caller guarantees `file` is a fresh `FILE_OBJECT` nothing else has.
+    unsafe { (*file).FileName = file_name };
     true
 }
 
@@ -813,12 +891,12 @@ unsafe fn set_name(file: *mut FILE_OBJECT, name: &[u16]) -> bool {
 /// # Safety
 /// `device` is a live device object.
 unsafe fn create_not_completed(device: *mut DEVICE_OBJECT, major: u8, status: NTSTATUS) -> ! {
-    // SAFETY: per the contract; a device's driver object outlives it.
-    let routine = unsafe {
-        (*device::DevPtr::from_raw(device).driver_object()).MajorFunction[usize::from(major)]
-    }
-    .addr()
-    .unwrap_or(0) as u64;
+    // SAFETY: caller guarantees `device` is a live `DEVICE_OBJECT`.
+    let drv = unsafe { device::DevPtr::from_raw(device) }.driver_object();
+    // SAFETY: a live device's `DriverObject` outlives it.
+    let routine = unsafe { (*drv).MajorFunction[usize::from(major)] }
+        .addr()
+        .unwrap_or(0) as u64;
     match crate::loader::module_containing(routine) {
         Some(module) => crate::debug::bugcheck(format_args!(
             "a driver's dispatch routine at {}+{:#x} returned {status:#x} for a create request \
@@ -1259,16 +1337,16 @@ unsafe fn request_must_succeed(file: *mut FILE_OBJECT, major: u8) -> irp::FreshI
 /// # Safety
 /// `file` is a live file object with a device.
 unsafe fn cleanup(file: *mut FILE_OBJECT) {
-    // SAFETY: per the contract. A driver may legitimately not handle
-    // cleanup, so its completion status is nobody's concern, but the
-    // request itself must be allocated and sent.
-    unsafe {
-        let irp = request_must_succeed(file, IRP_MJ_CLEANUP);
-        irp.as_view()
-            .set_flags(IRP_CLOSE_OPERATION | IRP_SYNCHRONOUS_API);
-        submit(file, irp).ok();
-        set_file_flags(file, FO_CLEANUP_COMPLETE);
-    }
+    // A driver may legitimately not handle cleanup, so its completion status is
+    // nobody's concern, but the request itself must be allocated and sent.
+    // SAFETY: caller guarantees `file` is a live `FILE_OBJECT` with a device.
+    let irp = unsafe { request_must_succeed(file, IRP_MJ_CLEANUP) };
+    irp.as_view()
+        .set_flags(IRP_CLOSE_OPERATION | IRP_SYNCHRONOUS_API);
+    // SAFETY: `file` is a live `FILE_OBJECT` and `irp` was built for it above.
+    unsafe { submit(file, irp) }.ok();
+    // SAFETY: `file` is a live `FILE_OBJECT`.
+    unsafe { set_file_flags(file, FO_CLEANUP_COMPLETE) };
 }
 
 /// The file type's close procedure: a handle to a file object has been
@@ -1292,14 +1370,14 @@ pub(crate) unsafe extern "C" fn handle_closed(
     // rolling back its reservation. Only issue `IRP_MJ_CLEANUP` here if a real
     // handle had already been published (`FO_HANDLE_CREATED` set); otherwise
     // `file::deleted` will issue the single `IRP_MJ_CLEANUP` on teardown.
-    // SAFETY: per the contract: `object` is a live `FILE_OBJECT` whose create
-    // succeeded (so it has its device).
-    unsafe {
-        if process_handle_count != 0
-            || (*file).Flags.load(core::sync::atomic::Ordering::Acquire) & FO_HANDLE_CREATED != 0
-        {
-            cleanup(object.cast());
-        }
+    let needs_cleanup = process_handle_count != 0 || {
+        // SAFETY: caller holds a reference to live `file`.
+        let flags = unsafe { (*file).Flags.load(core::sync::atomic::Ordering::Acquire) };
+        flags & FO_HANDLE_CREATED != 0
+    };
+    if needs_cleanup {
+        // SAFETY: `object` is a live `FILE_OBJECT` whose create succeeded (so it has its device).
+        unsafe { cleanup(object.cast()) };
     }
 }
 
@@ -1318,66 +1396,90 @@ pub(crate) unsafe extern "C" fn handle_closed(
 /// `object` is a file object nothing refers to any more.
 pub(crate) unsafe extern "C" fn deleted(object: *mut c_void) {
     let file = object.cast::<FILE_OBJECT>();
-    // SAFETY: per the contract; the name's block is the I/O manager's
-    // own, or one a file system put in its place from the pool.
     // Keep `NkFileExt` (device hint, txn parameters, per-file contexts,
     // oplock key) intact until AFTER `IRP_MJ_CLEANUP` / `IRP_MJ_CLOSE` complete.
-    unsafe {
-        let device = (*file).DeviceObject;
-        if !device.is_null() {
-            kcore::irql::expect_passive("closing a file object");
-            let fo_flags = (*file).Flags.load(core::sync::atomic::Ordering::Acquire);
-            if fo_flags & FO_FILE_OPEN_CANCELLED == 0 {
-                if fo_flags & FO_HANDLE_CREATED == 0 {
-                    cleanup(file);
-                }
-                let irp = request_must_succeed(file, IRP_MJ_CLOSE);
-                irp.as_view()
-                    .set_flags(IRP_CLOSE_OPERATION | IRP_SYNCHRONOUS_API);
-                submit(file, irp).ok();
+    // SAFETY: caller guarantees exclusive deletion access to `file`.
+    let device = unsafe { (*file).DeviceObject };
+    if !device.is_null() {
+        kcore::irql::expect_passive("closing a file object");
+        // SAFETY: `file` is exclusively owned during deletion.
+        let fo_flags = unsafe { (*file).Flags.load(core::sync::atomic::Ordering::Acquire) };
+        if fo_flags & FO_FILE_OPEN_CANCELLED == 0 {
+            if fo_flags & FO_HANDLE_CREATED == 0 {
+                // SAFETY: `file` has a live `device` and never received `IRP_MJ_CLEANUP`.
+                unsafe { cleanup(file) };
             }
-            let vpb = (*file).Vpb.cast::<VPB>();
-            if !vpb.is_null() {
-                mount::release(vpb);
-            }
-            device::dereference(device);
+            // SAFETY: `file` has a live `device` for final `IRP_MJ_CLOSE`.
+            let irp = unsafe { request_must_succeed(file, IRP_MJ_CLOSE) };
+            irp.as_view()
+                .set_flags(IRP_CLOSE_OPERATION | IRP_SYNCHRONOUS_API);
+            // SAFETY: `file` is live during `deleted` teardown and `irp` was built above.
+            unsafe { submit(file, irp) }.ok();
         }
-        // Tear down `NkFileExt` now that the driver's final `IRP_MJ_CLOSE`
-        // callback has returned.
-        let ext_ptr = object::own_record(object.cast()).cast::<NkFileExt>();
-        if (*ext_ptr).magic == NK_FILE_EXT_MAGIC {
-            // Free any SFIO stream identifier pool blocks owned by this file
-            // without allocating (no other references remain).
-            let sfio_entries = core::mem::take(&mut *(*ext_ptr).sfio.lock());
-            for (_, data) in sfio_entries {
-                pool::free(core::ptr::with_exposed_provenance_mut(data)).ok();
-            }
-            let hint = (*ext_ptr)
+        // SAFETY: `file` is exclusively owned during deletion.
+        let vpb = unsafe { (*file).Vpb }.cast::<VPB>();
+        if !vpb.is_null() {
+            // SAFETY: balances the `vpb` reference owned by `file`.
+            unsafe { mount::release(vpb) };
+        }
+        // SAFETY: balances the `device` reference owned by `file`.
+        unsafe { device::dereference(device) };
+    }
+    // Tear down `NkFileExt` now that the driver's final `IRP_MJ_CLOSE`
+    // callback has returned.
+    // SAFETY: `FILE_TYPE` registered `own_front = FILE_EXT_FRONT`.
+    let ext_ptr = unsafe { object::own_record(object.cast()) }.cast::<NkFileExt>();
+    // SAFETY: `ext_ptr` points to `file`'s initialized `own_front` prefix.
+    let magic = unsafe { (*ext_ptr).magic };
+    if magic == NK_FILE_EXT_MAGIC {
+        // Free any SFIO stream identifier pool blocks owned by this file
+        // without allocating (no other references remain).
+        // SAFETY: `ext_ptr` is exclusively owned during deletion.
+        let sfio_entries = core::mem::take(&mut *unsafe { (*ext_ptr).sfio.lock() });
+        for (_, data) in sfio_entries {
+            // SAFETY: `data` was pool-allocated for this file's SFIO entry and is uniquely owned.
+            unsafe { pool::free(core::ptr::with_exposed_provenance_mut(data)) }.ok();
+        }
+        // SAFETY: `ext_ptr` is exclusively owned during deletion.
+        let hint = unsafe {
+            (*ext_ptr)
                 .device_hint
-                .swap(core::ptr::null_mut(), core::sync::atomic::Ordering::AcqRel);
-            if !hint.is_null() {
-                object::dereference(hint.cast());
-            }
-            (*ext_ptr).magic = 0;
-            core::ptr::drop_in_place(ext_ptr);
+                .swap(core::ptr::null_mut(), core::sync::atomic::Ordering::AcqRel)
+        };
+        if !hint.is_null() {
+            // SAFETY: balances the OB reference taken when `device_hint` was stored.
+            unsafe { object::dereference(hint.cast()) };
         }
-        let comp_ctx = (*file)
+        // SAFETY: `ext_ptr` is exclusively owned during deletion.
+        unsafe { (*ext_ptr).magic = 0 };
+        // SAFETY: `ext_ptr` was initialized by `alloc_file_object` and is dropped once here.
+        unsafe { core::ptr::drop_in_place(ext_ptr) };
+    }
+    // SAFETY: `file` is exclusively owned during deletion.
+    let comp_ctx = unsafe {
+        (*file)
             .CompletionContext
             .swap(core::ptr::null_mut(), core::sync::atomic::Ordering::AcqRel)
-            .cast::<IO_COMPLETION_CONTEXT>();
-        if !comp_ctx.is_null() {
-            let port = (*comp_ctx).Port;
-            if !port.is_null() {
-                object::dereference(port.cast());
-            }
-            pool::free(comp_ctx.cast()).ok();
-        }
-        let name = (*file).FileName.Buffer;
-        if !name.is_null() {
-            pool::free(name.cast()).ok();
-        }
-        (*file).Type = 0;
     }
+    .cast::<IO_COMPLETION_CONTEXT>();
+    if !comp_ctx.is_null() {
+        // SAFETY: `comp_ctx` was allocated by `set_completion_context` and detached above.
+        let port = unsafe { (*comp_ctx).Port };
+        if !port.is_null() {
+            // SAFETY: balances the OB reference stored in `comp_ctx.Port`.
+            unsafe { object::dereference(port.cast()) };
+        }
+        // SAFETY: `comp_ctx` was pool-allocated and is uniquely owned after swap.
+        unsafe { pool::free(comp_ctx.cast()) }.ok();
+    }
+    // SAFETY: `file` is exclusively owned during deletion.
+    let name = unsafe { (*file).FileName.Buffer };
+    if !name.is_null() {
+        // SAFETY: `name` is the I/O manager's or driver's pool-allocated `FileName.Buffer`.
+        unsafe { pool::free(name.cast()) }.ok();
+    }
+    // SAFETY: `file` is exclusively owned during deletion.
+    unsafe { (*file).Type = 0 };
 }
 
 /// [`IoReplaceFileObjectName`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ioreplacefileobjectname):
@@ -1408,17 +1510,18 @@ pub(crate) unsafe extern "C" fn IoReplaceFileObjectName(
         unsafe { raw.copy_from_nonoverlapping(new_file_name.cast::<u8>(), len) };
         raw.cast::<u16>()
     };
-    // SAFETY: per the contract.
-    unsafe {
-        let old = (*file_object).FileName.Buffer;
-        (*file_object).FileName = UNICODE_STRING {
-            Length: new_file_name_length,
-            MaximumLength: new_file_name_length,
-            Buffer: buf,
-        };
-        if !old.is_null() {
-            pool::free(old.cast()).ok();
-        }
+    // SAFETY: caller guarantees `file_object` is a live `FILE_OBJECT`.
+    let old = unsafe { (*file_object).FileName.Buffer };
+    let new_us = UNICODE_STRING {
+        Length: new_file_name_length,
+        MaximumLength: new_file_name_length,
+        Buffer: buf,
+    };
+    // SAFETY: caller guarantees `file_object` is a live writable `FILE_OBJECT`.
+    unsafe { (*file_object).FileName = new_us };
+    if !old.is_null() {
+        // SAFETY: `old` was the previous pool-allocated `FileName.Buffer` and is no longer referenced.
+        unsafe { pool::free(old.cast()) }.ok();
     }
     STATUS_SUCCESS
 }
@@ -1446,16 +1549,16 @@ unsafe fn send_direct_close_irp(
     view.set_flags(IRP_CLOSE_OPERATION | IRP_SYNCHRONOUS_API);
     view.bind_current_thread();
     // SAFETY: caller guarantees `file_object` stays live across the wait.
-    unsafe {
-        view.set_original_file_object(file_object);
-        let next = view
-            .next_location()
-            .expect("direct close IRP has a next stack location");
-        next.set_major_function(major);
-        next.set_file_raw(file_object);
-        if let Ok(wait) = req.send_sync_completion(&dev, None) {
-            let _ = wait.wait_outcome();
-        }
+    unsafe { view.set_original_file_object(file_object) };
+    let next = view
+        .next_location()
+        .expect("direct close IRP has a next stack location");
+    next.set_major_function(major);
+    // SAFETY: caller guarantees `file_object` stays live across the wait.
+    unsafe { next.set_file_raw(file_object) };
+    // SAFETY: `dev` and `file_object` stay live until `wait_outcome` returns.
+    if let Ok(wait) = unsafe { req.send_sync_completion(&dev, None) } {
+        let _ = wait.wait_outcome();
     }
 }
 
@@ -1475,23 +1578,28 @@ pub(crate) unsafe extern "C" fn IoCancelFileOpen(
     if file_object.is_null() || device_object.is_null() {
         return;
     }
-    // SAFETY: per the contract.
-    unsafe {
-        if (*file_object)
+    // SAFETY: caller guarantees non-null `file_object` is a live `FILE_OBJECT`.
+    let flags = unsafe {
+        (*file_object)
             .Flags
             .load(core::sync::atomic::Ordering::Acquire)
-            & FO_HANDLE_CREATED
-            != 0
-        {
-            crate::debug::bugcheck(format_args!(
-                "0x000000E8 INVALID_CANCEL_OF_FILE_OPEN: handle already created for {file_object:p}"
-            ));
-        }
-        send_direct_close_irp(device_object, file_object, IRP_MJ_CLEANUP);
-        send_direct_close_irp(device_object, file_object, IRP_MJ_CLOSE);
-        kcore::wait::reset_event_raw(&raw mut (*file_object).Event);
-        set_file_flags(file_object, FO_FILE_OPEN_CANCELLED);
+    };
+    if flags & FO_HANDLE_CREATED != 0 {
+        crate::debug::bugcheck(format_args!(
+            "0x000000E8 INVALID_CANCEL_OF_FILE_OPEN: handle already created for {file_object:p}"
+        ));
     }
+    // SAFETY: caller guarantees `device_object` and `file_object` are live at `PASSIVE_LEVEL`.
+    unsafe { send_direct_close_irp(device_object, file_object, IRP_MJ_CLEANUP) };
+    // SAFETY: caller guarantees `device_object` and `file_object` are live at `PASSIVE_LEVEL`.
+    unsafe { send_direct_close_irp(device_object, file_object, IRP_MJ_CLOSE) };
+    let event_ptr = file_object
+        .wrapping_byte_add(core::mem::offset_of!(FILE_OBJECT, Event))
+        .cast();
+    // SAFETY: `event_ptr` points to `file_object.Event` inside the live `FILE_OBJECT`.
+    unsafe { kcore::wait::reset_event_raw(event_ptr) };
+    // SAFETY: caller guarantees `file_object` is a live `FILE_OBJECT`.
+    unsafe { set_file_flags(file_object, FO_FILE_OPEN_CANCELLED) };
 }
 
 /// [`IoGetDeviceObjectPointer`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iogetdeviceobjectpointer):
@@ -1560,11 +1668,10 @@ pub(crate) unsafe extern "C" fn IoGetDeviceObjectPointer(
     match get_device_object_pointer(&name, desired_access) {
         Ok((ob, dev)) => {
             let file = ob.into_typed_raw();
-            // SAFETY: per the contract.
-            unsafe {
-                file_object.write(file);
-                device_object.write(dev);
-            }
+            // SAFETY: caller guarantees `file_object` is writable.
+            unsafe { file_object.write(file) };
+            // SAFETY: caller guarantees `device_object` is writable.
+            unsafe { device_object.write(dev) };
             STATUS_SUCCESS
         }
         Err(status) => status,

@@ -81,7 +81,7 @@ pub(crate) fn fbcon_count_two_pixels(
             if idx < total {
                 // SAFETY: `base` is the 4-byte-aligned permanent WC GOP mapping
                 // and `idx < total` is bounds-checked above.
-                let px = unsafe { base.add(idx).read_volatile() };
+                let px = unsafe { base.wrapping_add(idx).read_volatile() };
                 if px == pixel_a {
                     a += 1;
                 } else if px == pixel_b {
@@ -108,7 +108,7 @@ pub(crate) fn fbcon_write_corner_sentinel(pixel: u32) -> bool {
     }
     // SAFETY: `base` is the 4-byte-aligned permanent WC GOP mapping and
     // `idx < total` is bounds-checked above.
-    unsafe { base.add(idx).write_volatile(pixel) };
+    unsafe { base.wrapping_add(idx).write_volatile(pixel) };
     true
 }
 
@@ -121,7 +121,7 @@ pub(crate) fn fbcon_read_corner_pixel() -> Option<u32> {
         return None;
     }
     // SAFETY: as above.
-    Some(unsafe { base.add(idx).read_volatile() })
+    Some(unsafe { base.wrapping_add(idx).read_volatile() })
 }
 
 /// FNV-1a checksum of the first character row (`0..GLYPH_HEIGHT`) of VRAM so
@@ -139,7 +139,7 @@ pub(crate) fn fbcon_top_row_checksum() -> Option<u64> {
             let idx = row_off + x;
             if idx < total {
                 // SAFETY: as above.
-                let px = unsafe { base.add(idx).read_volatile() };
+                let px = unsafe { base.wrapping_add(idx).read_volatile() };
                 hash ^= u64::from(px);
                 hash = hash.wrapping_mul(0x0100_0000_01b3);
             }

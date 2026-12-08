@@ -47,34 +47,57 @@ unsafe fn insert(
     entry: *mut KDEVICE_QUEUE_ENTRY,
     key: Option<u32>,
 ) -> bool {
-    // SAFETY: per the contract; the list belongs to the queue's lock.
-    unsafe {
-        let _lock = kspin::KSpinLockGuard::acquire(&raw mut (*queue).Lock);
-        let busy = (&raw mut (*queue).Busy).cast::<u8>();
-        let queued = busy.read() != 0;
-        if queued {
-            let head = &raw mut (*queue).DeviceListHead;
-            // The entry it goes in front of: the head, for the end.
-            let mut next = head;
-            if let Some(key) = key {
-                (*entry).SortKey = key;
-                next = (*head).Flink;
-                while next != head && (*next.cast::<KDEVICE_QUEUE_ENTRY>()).SortKey <= key {
-                    next = (*next).Flink;
+    let lock_ptr = queue
+        .wrapping_byte_add(core::mem::offset_of!(KDEVICE_QUEUE, Lock))
+        .cast();
+    // SAFETY: caller guarantees `queue` is a live `KDEVICE_QUEUE`; acquire its spinlock.
+    let _lock = unsafe { kspin::KSpinLockGuard::acquire(lock_ptr) };
+    let busy = queue
+        .wrapping_byte_add(core::mem::offset_of!(KDEVICE_QUEUE, Busy))
+        .cast::<u8>();
+    // SAFETY: queue spinlock guards `Busy`.
+    let queued = unsafe { busy.read() } != 0;
+    if queued {
+        let head = queue
+            .wrapping_byte_add(core::mem::offset_of!(KDEVICE_QUEUE, DeviceListHead))
+            .cast::<LIST_ENTRY>();
+        // The entry it goes in front of: the head, for the end.
+        let mut next = head;
+        if let Some(key) = key {
+            // SAFETY: `entry` is uniquely owned and not yet queued.
+            unsafe { (*entry).SortKey = key };
+            // SAFETY: `head` is an initialized circular `LIST_ENTRY` guarded by `_lock`.
+            next = unsafe { (*head).Flink };
+            while next != head {
+                // SAFETY: `next` is a live queued `KDEVICE_QUEUE_ENTRY` guarded by `_lock`.
+                let sort_key = unsafe { (*next.cast::<KDEVICE_QUEUE_ENTRY>()).SortKey };
+                if sort_key > key {
+                    break;
                 }
+                // SAFETY: `next` is a live `LIST_ENTRY` guarded by `_lock`.
+                next = unsafe { (*next).Flink };
             }
-            let link = &raw mut (*entry).DeviceListEntry;
-            let previous = (*next).Blink;
-            (*link).Flink = next;
-            (*link).Blink = previous;
-            (*previous).Flink = link;
-            (*next).Blink = link;
-        } else {
-            busy.write(1);
         }
-        (*entry).Inserted = u8::from(queued);
-        queued
+        let link = entry
+            .wrapping_byte_add(core::mem::offset_of!(KDEVICE_QUEUE_ENTRY, DeviceListEntry))
+            .cast::<LIST_ENTRY>();
+        // SAFETY: `next` is a live `LIST_ENTRY` on `queue` guarded by `_lock`.
+        let previous = unsafe { (*next).Blink };
+        // SAFETY: `link` is a writable `LIST_ENTRY` guarded by `_lock`.
+        unsafe { (*link).Flink = next };
+        // SAFETY: `link` is a writable `LIST_ENTRY` guarded by `_lock`.
+        unsafe { (*link).Blink = previous };
+        // SAFETY: `previous` is a live `LIST_ENTRY` on `queue` guarded by `_lock`.
+        unsafe { (*previous).Flink = link };
+        // SAFETY: `next` is a live `LIST_ENTRY` on `queue` guarded by `_lock`.
+        unsafe { (*next).Blink = link };
+    } else {
+        // SAFETY: queue spinlock guards `Busy`.
+        unsafe { busy.write(1) };
     }
+    // SAFETY: `entry` is guarded by `_lock`.
+    unsafe { (*entry).Inserted = u8::from(queued) };
+    queued
 }
 
 /// Take the first entry out of the queue, or, if none waits, mark the
@@ -83,23 +106,34 @@ unsafe fn insert(
 /// # Safety
 /// `queue` is a device's queue.
 unsafe fn remove(queue: *mut KDEVICE_QUEUE) -> *mut KDEVICE_QUEUE_ENTRY {
-    // SAFETY: per the contract; the list belongs to the queue's lock,
-    // and a queued entry is part of a live IRP.
-    unsafe {
-        let _lock = kspin::KSpinLockGuard::acquire(&raw mut (*queue).Lock);
-        let head = &raw mut (*queue).DeviceListHead;
-        let first = (*head).Flink;
-        if first == head {
-            (&raw mut (*queue).Busy).cast::<u8>().write(0);
-            core::ptr::null_mut()
-        } else {
-            let next = (*first).Flink;
-            (*head).Flink = next;
-            (*next).Blink = head;
-            let entry = first.cast::<KDEVICE_QUEUE_ENTRY>();
-            (*entry).Inserted = 0;
-            entry
-        }
+    let lock_ptr = queue
+        .wrapping_byte_add(core::mem::offset_of!(KDEVICE_QUEUE, Lock))
+        .cast();
+    // SAFETY: caller guarantees `queue` is a live `KDEVICE_QUEUE`; acquire its spinlock.
+    let _lock = unsafe { kspin::KSpinLockGuard::acquire(lock_ptr) };
+    let head = queue
+        .wrapping_byte_add(core::mem::offset_of!(KDEVICE_QUEUE, DeviceListHead))
+        .cast::<LIST_ENTRY>();
+    // SAFETY: `head` is an initialized circular `LIST_ENTRY` guarded by `_lock`.
+    let first = unsafe { (*head).Flink };
+    if first == head {
+        let busy = queue
+            .wrapping_byte_add(core::mem::offset_of!(KDEVICE_QUEUE, Busy))
+            .cast::<u8>();
+        // SAFETY: queue spinlock guards `Busy`.
+        unsafe { busy.write(0) };
+        core::ptr::null_mut()
+    } else {
+        // SAFETY: `first` is a live `LIST_ENTRY` on `queue` guarded by `_lock`.
+        let next = unsafe { (*first).Flink };
+        // SAFETY: `head` is a live `LIST_ENTRY` guarded by `_lock`.
+        unsafe { (*head).Flink = next };
+        // SAFETY: `next` is a live `LIST_ENTRY` on `queue` guarded by `_lock`.
+        unsafe { (*next).Blink = head };
+        let entry = first.cast::<KDEVICE_QUEUE_ENTRY>();
+        // SAFETY: `entry` is the dequeued `KDEVICE_QUEUE_ENTRY` guarded by `_lock`.
+        unsafe { (*entry).Inserted = 0 };
+        entry
     }
 }
 
@@ -118,15 +152,17 @@ fn start_io_flags<'a>(dev: &DevPtr<'a>) -> &'a AtomicU32 {
 /// a request of its driver's that it queued.
 #[cfg_attr(feature = "unwind_audit", inline(never))]
 unsafe fn start(dev: &DevPtr<'_>, request: *mut IRP, guard: &Guard) {
-    // SAFETY: per the contract.
+    let driver = dev.driver_object();
+    // SAFETY: `dev` is a live `DEVICE_OBJECT` whose `DriverObject` is live.
+    let routine = unsafe { (*driver).DriverStartIo };
+    if routine.is_null() {
+        debug::bugcheck(format_args!(
+            "IoStartPacket: the driver of device {:p} has no StartIo routine",
+            dev.as_ptr()
+        ));
+    }
+    // SAFETY: `routine` is the driver's non-null `StartIo` entry point invoked at `DISPATCH_LEVEL`.
     unsafe {
-        let routine = (*dev.driver_object()).DriverStartIo;
-        if routine.is_null() {
-            debug::bugcheck(format_args!(
-                "IoStartPacket: the driver of device {:p} has no StartIo routine",
-                dev.as_ptr()
-            ));
-        }
         seh::call(
             routine.addr(),
             [dev.as_ptr().addr(), request.addr(), 0, 0],
@@ -156,8 +192,10 @@ pub(crate) unsafe extern "C" fn IoStartPacket(
 ) {
     let raised = irql::raise_to(irql::DISPATCH_LEVEL);
     seh::drop_on_unwind(raised, |_| {
-        // SAFETY: per the contract.
-        let (dev, req) = unsafe { (DevPtr::from_raw(device), DrvIrp::from_driver(request)) };
+        // SAFETY: caller guarantees `device` is a live `DEVICE_OBJECT`.
+        let dev = unsafe { DevPtr::from_raw(device) };
+        // SAFETY: caller guarantees `request` is a live `IRP` held by the driver.
+        let req = unsafe { DrvIrp::from_driver(request) };
         enum Action {
             None,
             Start,
@@ -171,11 +209,12 @@ pub(crate) unsafe extern "C" fn IoStartPacket(
             } else {
                 None
             };
-            // SAFETY: `key` is null or readable; `DeviceQueue` and `entry_of(&req)` are live.
-            let queued = unsafe {
-                let key = (!key.is_null()).then(|| key.read_unaligned());
-                insert(dev.device_queue_ptr(), entry_of(&req), key)
-            };
+            let key_val = (!key.is_null()).then(|| {
+                // SAFETY: caller guarantees non-null `key` points to a readable `u32`.
+                unsafe { key.read_unaligned() }
+            });
+            // SAFETY: `DeviceQueue` and `entry_of(&req)` are live.
+            let queued = unsafe { insert(dev.device_queue_ptr(), entry_of(&req), key_val) };
             if !queued {
                 if let Some(lock) = cancel_lock {
                     // SAFETY: `device` and `request` are live under `CancelLock`.

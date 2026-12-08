@@ -59,12 +59,10 @@ fn read_sectors(dev: &DevPtr<'_>, byte_offset: u64, buf: &mut [u8]) -> Result<()
                 if sys.is_null() {
                     Err(STATUS_INSUFFICIENT_RESOURCES)
                 } else {
-                    // SAFETY: `sys` is freshly allocated; `data_ptr` stays pinned
-                    // on the heap until `wait_outcome` finishes (or leaks on unwind).
-                    unsafe {
-                        view.set_system_buffer(sys.cast());
-                        view.set_user_buffer(data_ptr);
-                    }
+                    // SAFETY: `sys` is freshly allocated and owned by `req`.
+                    unsafe { view.set_system_buffer(sys.cast()) };
+                    // SAFETY: `data_ptr` stays pinned on the heap until `wait_outcome` finishes (or leaks on unwind).
+                    unsafe { view.set_user_buffer(data_ptr) };
                     req.set_requestor_room(buf.len());
                     Ok(())
                 }
@@ -215,10 +213,9 @@ pub(crate) unsafe extern "C" fn IoReadPartitionTableEx(
     if out.is_null() {
         return STATUS_INSUFFICIENT_RESOURCES;
     }
-    // SAFETY: `out` has `layout.len()` writable bytes; `partition_buffer` is writable.
-    unsafe {
-        core::ptr::copy_nonoverlapping(layout.as_ptr(), out.cast::<u8>(), layout.len());
-        partition_buffer.write_unaligned(out);
-    }
+    // SAFETY: `out` is freshly allocated for `layout.len()` bytes and does not overlap `layout`.
+    unsafe { core::ptr::copy_nonoverlapping(layout.as_ptr(), out.cast::<u8>(), layout.len()) };
+    // SAFETY: `partition_buffer` is validated non-null and writable per the caller's contract.
+    unsafe { partition_buffer.write_unaligned(out) };
     STATUS_SUCCESS
 }

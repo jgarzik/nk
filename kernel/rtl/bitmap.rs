@@ -44,7 +44,7 @@ mod adapter {
                 self.len_bytes
             );
             // SAFETY: `Driver::new` guarantees `ptr` covers `len_bytes` bytes.
-            unsafe { self.ptr.cast::<u8>().add(index).read() }
+            unsafe { self.ptr.cast::<u8>().wrapping_add(index).read() }
         }
 
         fn set_byte(&mut self, index: usize, value: u8) {
@@ -53,8 +53,8 @@ mod adapter {
                 "bitmap::Driver::set_byte index {index} out of bounds for {} bytes",
                 self.len_bytes
             );
-            // SAFETY: as for `byte`.
-            unsafe { self.ptr.cast::<u8>().add(index).write(value) }
+            // SAFETY: `Driver::new` guarantees `ptr` covers `len_bytes` writable bytes.
+            unsafe { self.ptr.cast::<u8>().wrapping_add(index).write(value) }
         }
 
         fn word(&self, index: usize) -> u32 {
@@ -66,8 +66,8 @@ mod adapter {
                 "bitmap::Driver::word index {index} out of bounds for {} bytes",
                 self.len_bytes
             );
-            // SAFETY: as for `byte`.
-            unsafe { self.ptr.add(index).read_unaligned() }
+            // SAFETY: `Driver::new` guarantees `ptr` covers `(index + 1) * 4 <= len_bytes` bytes.
+            unsafe { self.ptr.wrapping_add(index).read_unaligned() }
         }
     }
 
@@ -97,7 +97,7 @@ mod adapter {
                 self.len_words
             );
             // SAFETY: `RawBits64::new` guarantees `ptr` covers `len_words` words.
-            unsafe { self.ptr.add(index).read_unaligned() }
+            unsafe { self.ptr.wrapping_add(index).read_unaligned() }
         }
 
         fn set_word64(&mut self, index: usize, value: u64) {
@@ -106,8 +106,8 @@ mod adapter {
                 "bitmap::RawBits64::set_word64 index {index} out of bounds for {} words",
                 self.len_words
             );
-            // SAFETY: as for `word64`.
-            unsafe { self.ptr.add(index).write_unaligned(value) }
+            // SAFETY: `RawBits64::new` guarantees `ptr` covers `len_words` writable words.
+            unsafe { self.ptr.wrapping_add(index).write_unaligned(value) }
         }
     }
 }
@@ -120,13 +120,14 @@ use adapter::{Driver, RawBits64};
 /// `header` points to an initialised bitmap header, and the buffer holds
 /// the bitmap's `ULONG`s for as long as the result is used.
 unsafe fn of(header: *const RTL_BITMAP) -> (Driver, u32) {
-    // SAFETY: per the contract.
-    unsafe {
-        let buf = (&raw const (*header).Buffer).read();
-        let size = (&raw const (*header).SizeOfBitMap).read();
-        let len_bytes = (size as usize).div_ceil(32).saturating_mul(4);
-        (Driver::new(buf, len_bytes), size)
-    }
+    // SAFETY: caller guarantees `header` points to an initialised `RTL_BITMAP`.
+    let hdr = unsafe { header.read() };
+    let len_bytes = (hdr.SizeOfBitMap as usize).div_ceil(32).saturating_mul(4);
+    // SAFETY: caller guarantees `hdr.Buffer` covers `len_bytes` bytes while used.
+    (
+        unsafe { Driver::new(hdr.Buffer, len_bytes) },
+        hdr.SizeOfBitMap,
+    )
 }
 
 /// [`RtlInitializeBitMap`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-rtlinitializebitmap).
@@ -139,10 +140,12 @@ pub(crate) unsafe extern "C" fn RtlInitializeBitMap(
     buffer: *mut u32,
     size: u32,
 ) {
-    // SAFETY: per the contract.
+    // SAFETY: caller guarantees `header` is writable.
     unsafe {
-        (&raw mut (*header).SizeOfBitMap).write(size);
-        (&raw mut (*header).Buffer).write(buffer);
+        header.write(RTL_BITMAP {
+            SizeOfBitMap: size,
+            Buffer: buffer,
+        });
     }
 }
 
@@ -296,11 +299,10 @@ pub(crate) unsafe extern "C" fn RtlFindFirstRunClear(
     header: *const RTL_BITMAP,
     start: *mut u32,
 ) -> u32 {
-    // SAFETY: per the contract.
-    unsafe {
-        let (bits, size) = of(header);
-        run(start, bitmap::next_clear_run(&bits, size, 0))
-    }
+    // SAFETY: caller guarantees `header` is an initialised `RTL_BITMAP`.
+    let (bits, size) = unsafe { of(header) };
+    // SAFETY: caller guarantees `start` is writable.
+    unsafe { run(start, bitmap::next_clear_run(&bits, size, 0)) }
 }
 
 /// [`RtlFindLongestRunClear`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-rtlfindlongestrunclear).
@@ -311,11 +313,10 @@ pub(crate) unsafe extern "C" fn RtlFindLongestRunClear(
     header: *const RTL_BITMAP,
     start: *mut u32,
 ) -> u32 {
-    // SAFETY: per the contract.
-    unsafe {
-        let (bits, size) = of(header);
-        run(start, bitmap::longest_clear_run(&bits, size))
-    }
+    // SAFETY: caller guarantees `header` is an initialised `RTL_BITMAP`.
+    let (bits, size) = unsafe { of(header) };
+    // SAFETY: caller guarantees `start` is writable.
+    unsafe { run(start, bitmap::longest_clear_run(&bits, size)) }
 }
 
 /// [`RtlFindNextForwardRunClear`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-rtlfindnextforwardrunclear).
@@ -327,11 +328,10 @@ pub(crate) unsafe extern "C" fn RtlFindNextForwardRunClear(
     from: u32,
     start: *mut u32,
 ) -> u32 {
-    // SAFETY: per the contract.
-    unsafe {
-        let (bits, size) = of(header);
-        run(start, bitmap::next_clear_run(&bits, size, from))
-    }
+    // SAFETY: caller guarantees `header` is an initialised `RTL_BITMAP`.
+    let (bits, size) = unsafe { of(header) };
+    // SAFETY: caller guarantees `start` is writable.
+    unsafe { run(start, bitmap::next_clear_run(&bits, size, from)) }
 }
 
 /// [`RtlFindLastBackwardRunClear`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-rtlfindlastbackwardrunclear).
@@ -343,11 +343,10 @@ pub(crate) unsafe extern "C" fn RtlFindLastBackwardRunClear(
     from: u32,
     start: *mut u32,
 ) -> u32 {
-    // SAFETY: per the contract.
-    unsafe {
-        let (bits, size) = of(header);
-        run(start, bitmap::last_clear_run(&bits, size, from))
-    }
+    // SAFETY: caller guarantees `header` is an initialised `RTL_BITMAP`.
+    let (bits, size) = unsafe { of(header) };
+    // SAFETY: caller guarantees `start` is writable.
+    unsafe { run(start, bitmap::last_clear_run(&bits, size, from)) }
 }
 
 /// [`RtlNumberOfClearBits`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-rtlnumberofclearbits).
@@ -396,8 +395,10 @@ pub(crate) unsafe extern "C" fn RtlCopyBitMap(
     destination: *const RTL_BITMAP,
     target: u32,
 ) {
-    // SAFETY: per the contract.
-    let ((from, from_size), (mut to, to_size)) = unsafe { (of(source), of(destination)) };
+    // SAFETY: caller guarantees `source` is an initialised `RTL_BITMAP`.
+    let (from, from_size) = unsafe { of(source) };
+    // SAFETY: caller guarantees `destination` is an initialised `RTL_BITMAP`.
+    let (mut to, to_size) = unsafe { of(destination) };
     let count = bitmap::copy_count(from_size, to_size, target);
     // Where each run starts, in bits of the address space: bits that
     // move up are copied last bit first, as `memmove` would.
@@ -413,9 +414,14 @@ pub(crate) unsafe extern "C" fn RtlCopyBitMap(
 /// of `ULONG`s is and holds that `ULONG`, for as long as the result is
 /// used.
 unsafe fn atomic<'a>(header: *const RTL_BITMAP, index: usize) -> &'a AtomicU32 {
-    // SAFETY: per the contract. An atomic may be written by others
-    // while it is referred to.
-    unsafe { AtomicU32::from_ptr((&raw const (*header).Buffer).read().add(index)) }
+    let buf_slot = header
+        .wrapping_byte_add(core::mem::offset_of!(RTL_BITMAP, Buffer))
+        .cast::<*mut u32>();
+    // SAFETY: caller guarantees `header` is an initialised `RTL_BITMAP`.
+    let buf = unsafe { buf_slot.read() };
+    // SAFETY: caller guarantees `buf` is `u32`-aligned and covers `index`; an atomic
+    // may be accessed concurrently while referenced.
+    unsafe { AtomicU32::from_ptr(buf.wrapping_add(index)) }
 }
 
 /// `RtlInterlockedSetBitRun` (`wdm.h`): set a run of bits, each `ULONG`
@@ -490,10 +496,12 @@ pub(crate) unsafe extern "C" fn RtlInitializeBitMapEx(
     buffer: *mut u64,
     size: u64,
 ) {
-    // SAFETY: per the contract.
+    // SAFETY: caller guarantees `header` is writable.
     unsafe {
-        (&raw mut (*header).SizeOfBitMap).write_unaligned(size);
-        (&raw mut (*header).Buffer).write_unaligned(buffer);
+        header.write_unaligned(RTL_BITMAP_EX {
+            SizeOfBitMap: size,
+            Buffer: buffer,
+        });
     }
 }
 
@@ -502,13 +510,14 @@ pub(crate) unsafe extern "C" fn RtlInitializeBitMapEx(
 /// # Safety
 /// `header` is an initialised `RTL_BITMAP_EX` whose buffer holds `SizeOfBitMap` bits.
 unsafe fn of_ex(header: *const RTL_BITMAP_EX) -> (RawBits64, u64) {
-    // SAFETY: per the contract.
-    unsafe {
-        let size = (&raw const (*header).SizeOfBitMap).read_unaligned();
-        let buf = (&raw const (*header).Buffer).read_unaligned();
-        let words = usize::try_from(size.div_ceil(64)).unwrap_or(usize::MAX);
-        (RawBits64::new(buf, words), size)
-    }
+    // SAFETY: caller guarantees `header` points to an initialised `RTL_BITMAP_EX`.
+    let hdr = unsafe { header.read_unaligned() };
+    let words = usize::try_from(hdr.SizeOfBitMap.div_ceil(64)).unwrap_or(usize::MAX);
+    // SAFETY: caller guarantees `hdr.Buffer` covers `words` 64-bit words.
+    (
+        unsafe { RawBits64::new(hdr.Buffer, words) },
+        hdr.SizeOfBitMap,
+    )
 }
 
 /// [`RtlClearBitEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-rtlclearbitex).
@@ -562,20 +571,15 @@ pub(crate) unsafe extern "C" fn RtlFindClearBitsAndSetEx(
 /// # Safety
 /// `header` is an initialised `RTL_BITMAP_EX`.
 pub(crate) unsafe extern "C" fn RtlClearAllBitsEx(header: *mut RTL_BITMAP_EX) {
-    // SAFETY: per the contract.
-    let (size, buf) = unsafe {
-        (
-            (&raw const (*header).SizeOfBitMap).read_unaligned(),
-            (&raw const (*header).Buffer).read_unaligned(),
-        )
-    };
-    if buf.is_null() || size == 0 {
+    // SAFETY: caller guarantees `header` is an initialised `RTL_BITMAP_EX`.
+    let hdr = unsafe { header.read_unaligned() };
+    if hdr.Buffer.is_null() || hdr.SizeOfBitMap == 0 {
         return;
     }
-    let words = usize::try_from(size.div_ceil(64)).unwrap_or(usize::MAX);
-    // SAFETY: per the contract.
-    let mut bits = unsafe { RawBits64::new(buf, words) };
-    bitmap::clear_all_ex(&mut bits, size);
+    let words = usize::try_from(hdr.SizeOfBitMap.div_ceil(64)).unwrap_or(usize::MAX);
+    // SAFETY: caller guarantees `hdr.Buffer` covers `words` 64-bit words.
+    let mut bits = unsafe { RawBits64::new(hdr.Buffer, words) };
+    bitmap::clear_all_ex(&mut bits, hdr.SizeOfBitMap);
 }
 
 /// `RtlCopyBitMapEx`: copy `source` bitmap into `destination` (imported by `dxgmms2.sys`).
@@ -587,28 +591,26 @@ pub(crate) unsafe extern "C" fn RtlCopyBitMapEx(
     destination: *mut RTL_BITMAP_EX,
     target_bit: u64,
 ) {
-    // SAFETY: per the contract.
-    let (src_sz, src_buf, dst_sz, dst_buf) = unsafe {
-        (
-            (&raw const (*source).SizeOfBitMap).read_unaligned(),
-            (&raw const (*source).Buffer).read_unaligned(),
-            (&raw const (*destination).SizeOfBitMap).read_unaligned(),
-            (&raw const (*destination).Buffer).read_unaligned(),
-        )
-    };
-    if src_buf.is_null() || dst_buf.is_null() {
+    // SAFETY: caller guarantees `source` is an initialised `RTL_BITMAP_EX`.
+    let src_hdr = unsafe { source.read_unaligned() };
+    // SAFETY: caller guarantees `destination` is an initialised `RTL_BITMAP_EX`.
+    let dst_hdr = unsafe { destination.read_unaligned() };
+    if src_hdr.Buffer.is_null() || dst_hdr.Buffer.is_null() {
         return;
     }
-    let src_words = usize::try_from(src_sz.div_ceil(64)).unwrap_or(usize::MAX);
-    let dst_words = usize::try_from(dst_sz.div_ceil(64)).unwrap_or(usize::MAX);
-    // SAFETY: per the contract.
-    let (src, mut dst) = unsafe {
-        (
-            RawBits64::new(src_buf, src_words),
-            RawBits64::new(dst_buf, dst_words),
-        )
-    };
-    bitmap::copy_ex(&src, src_sz, &mut dst, dst_sz, target_bit);
+    let src_words = usize::try_from(src_hdr.SizeOfBitMap.div_ceil(64)).unwrap_or(usize::MAX);
+    let dst_words = usize::try_from(dst_hdr.SizeOfBitMap.div_ceil(64)).unwrap_or(usize::MAX);
+    // SAFETY: caller guarantees `src_hdr.Buffer` covers `src_words` 64-bit words.
+    let src = unsafe { RawBits64::new(src_hdr.Buffer, src_words) };
+    // SAFETY: caller guarantees `dst_hdr.Buffer` covers `dst_words` 64-bit words.
+    let mut dst = unsafe { RawBits64::new(dst_hdr.Buffer, dst_words) };
+    bitmap::copy_ex(
+        &src,
+        src_hdr.SizeOfBitMap,
+        &mut dst,
+        dst_hdr.SizeOfBitMap,
+        target_bit,
+    );
 }
 
 /// `RtlIntersectBitMapsEx`: bitwise AND `source` into `destination` (imported by `dxgmms2.sys`).
@@ -619,28 +621,20 @@ pub(crate) unsafe extern "C" fn RtlIntersectBitMapsEx(
     destination: *mut RTL_BITMAP_EX,
     source: *const RTL_BITMAP_EX,
 ) {
-    // SAFETY: per the contract.
-    let (dst_sz, dst_buf, src_sz, src_buf) = unsafe {
-        (
-            (&raw const (*destination).SizeOfBitMap).read_unaligned(),
-            (&raw const (*destination).Buffer).read_unaligned(),
-            (&raw const (*source).SizeOfBitMap).read_unaligned(),
-            (&raw const (*source).Buffer).read_unaligned(),
-        )
-    };
-    if dst_buf.is_null() || src_buf.is_null() {
+    // SAFETY: caller guarantees `destination` is an initialised `RTL_BITMAP_EX`.
+    let dst_hdr = unsafe { destination.read_unaligned() };
+    // SAFETY: caller guarantees `source` is an initialised `RTL_BITMAP_EX`.
+    let src_hdr = unsafe { source.read_unaligned() };
+    if dst_hdr.Buffer.is_null() || src_hdr.Buffer.is_null() {
         return;
     }
-    let dst_words = usize::try_from(dst_sz.div_ceil(64)).unwrap_or(usize::MAX);
-    let src_words = usize::try_from(src_sz.div_ceil(64)).unwrap_or(usize::MAX);
-    // SAFETY: per the contract.
-    let (mut dst, src) = unsafe {
-        (
-            RawBits64::new(dst_buf, dst_words),
-            RawBits64::new(src_buf, src_words),
-        )
-    };
-    bitmap::intersect_ex(&mut dst, dst_sz, &src, src_sz);
+    let dst_words = usize::try_from(dst_hdr.SizeOfBitMap.div_ceil(64)).unwrap_or(usize::MAX);
+    let src_words = usize::try_from(src_hdr.SizeOfBitMap.div_ceil(64)).unwrap_or(usize::MAX);
+    // SAFETY: caller guarantees `dst_hdr.Buffer` covers `dst_words` 64-bit words.
+    let mut dst = unsafe { RawBits64::new(dst_hdr.Buffer, dst_words) };
+    // SAFETY: caller guarantees `src_hdr.Buffer` covers `src_words` 64-bit words.
+    let src = unsafe { RawBits64::new(src_hdr.Buffer, src_words) };
+    bitmap::intersect_ex(&mut dst, dst_hdr.SizeOfBitMap, &src, src_hdr.SizeOfBitMap);
 }
 
 /// `RtlAreBitsClearEx`: return `1` if `[starting_index, starting_index + length)`
@@ -653,20 +647,20 @@ pub(crate) unsafe extern "C" fn RtlAreBitsClearEx(
     starting_index: u64,
     length: u64,
 ) -> u8 {
-    // SAFETY: per the contract.
-    let (size, buf) = unsafe {
-        (
-            (&raw const (*header).SizeOfBitMap).read_unaligned(),
-            (&raw const (*header).Buffer).read_unaligned(),
-        )
-    };
-    if buf.is_null() {
+    // SAFETY: caller guarantees `header` is an initialised `RTL_BITMAP_EX`.
+    let hdr = unsafe { header.read_unaligned() };
+    if hdr.Buffer.is_null() {
         return 0;
     }
-    let words = usize::try_from(size.div_ceil(64)).unwrap_or(usize::MAX);
-    // SAFETY: per the contract.
-    let bits = unsafe { RawBits64::new(buf, words) };
-    u8::from(bitmap::are_clear_ex(&bits, size, starting_index, length))
+    let words = usize::try_from(hdr.SizeOfBitMap.div_ceil(64)).unwrap_or(usize::MAX);
+    // SAFETY: caller guarantees `hdr.Buffer` covers `words` 64-bit words.
+    let bits = unsafe { RawBits64::new(hdr.Buffer, words) };
+    u8::from(bitmap::are_clear_ex(
+        &bits,
+        hdr.SizeOfBitMap,
+        starting_index,
+        length,
+    ))
 }
 
 /// `RtlFindSetBitsEx`: find `number_to_find` contiguous set bits starting near
@@ -679,20 +673,15 @@ pub(crate) unsafe extern "C" fn RtlFindSetBitsEx(
     number_to_find: u64,
     hint_index: u64,
 ) -> u64 {
-    // SAFETY: per the contract.
-    let (size, buf) = unsafe {
-        (
-            (&raw const (*header).SizeOfBitMap).read_unaligned(),
-            (&raw const (*header).Buffer).read_unaligned(),
-        )
-    };
-    if buf.is_null() {
+    // SAFETY: caller guarantees `header` is an initialised `RTL_BITMAP_EX`.
+    let hdr = unsafe { header.read_unaligned() };
+    if hdr.Buffer.is_null() {
         return u64::MAX;
     }
-    let words = usize::try_from(size.div_ceil(64)).unwrap_or(usize::MAX);
-    // SAFETY: per the contract.
-    let bits = unsafe { RawBits64::new(buf, words) };
-    bitmap::find_set_ex(&bits, size, number_to_find, hint_index).unwrap_or(u64::MAX)
+    let words = usize::try_from(hdr.SizeOfBitMap.div_ceil(64)).unwrap_or(usize::MAX);
+    // SAFETY: caller guarantees `hdr.Buffer` covers `words` 64-bit words.
+    let bits = unsafe { RawBits64::new(hdr.Buffer, words) };
+    bitmap::find_set_ex(&bits, hdr.SizeOfBitMap, number_to_find, hint_index).unwrap_or(u64::MAX)
 }
 
 /// One run reported by [`RtlFindClearRuns`].
@@ -726,8 +715,10 @@ pub(crate) unsafe extern "C" fn RtlExtractBitMap(
     target_index: u32,
     number_of_bits: u32,
 ) {
-    // SAFETY: per the contract.
-    let ((src, src_size), (mut dst, dst_size)) = unsafe { (of(source), of(destination)) };
+    // SAFETY: caller guarantees `source` is an initialised `RTL_BITMAP`.
+    let (src, src_size) = unsafe { of(source) };
+    // SAFETY: caller guarantees `destination` is an initialised `RTL_BITMAP`.
+    let (mut dst, dst_size) = unsafe { of(destination) };
     bitmap::extract_bitmap(
         &src,
         src_size,
@@ -760,7 +751,7 @@ pub(crate) unsafe extern "C" fn RtlFindClearRuns(
     for (i, &(start, len)) in tmp.iter().take(found).enumerate() {
         // SAFETY: `i < found <= size_of_run_array`.
         unsafe {
-            run_array.add(i).write_unaligned(RTL_BITMAP_RUN {
+            run_array.wrapping_add(i).write_unaligned(RTL_BITMAP_RUN {
                 StartingIndex: start,
                 NumberOfBits: len,
             });

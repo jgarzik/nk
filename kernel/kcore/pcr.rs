@@ -12,8 +12,9 @@ pub(crate) fn current_thread() -> *mut u8 {
 /// The index of the processor running this code, read from where the
 /// WDK's inlined `KeGetCurrentProcessorIndex()` reads it.
 pub(crate) fn current_processor() -> u32 {
-    // SAFETY: as in `current_thread`; the field is an aligned `u32`.
-    unsafe { arch::pcr().add(PCR.number).cast::<u32>().read() }
+    let slot = arch::pcr().wrapping_add(PCR.number).cast::<u32>();
+    // SAFETY: as in `current_thread`; the field is an aligned `u32` in the live PCR.
+    unsafe { slot.read() }
 }
 
 #[cfg(feature = "selftest")]
@@ -24,8 +25,9 @@ pub(crate) fn self_test() -> Result<(), &'static str> {
     if pcr.is_null() || !(pcr as usize).is_multiple_of(4096) {
         return Err("PCR self pointer is null or unaligned");
     }
-    // SAFETY: as in `current_thread`.
-    let prcb = unsafe { pcr.add(PCR.current_prcb).cast::<*mut u8>().read() };
+    let prcb_slot = pcr.wrapping_add(PCR.current_prcb).cast::<*mut u8>();
+    // SAFETY: `pcr` is the live page-aligned PCR; `CurrentPrcb` is an aligned pointer field.
+    let prcb = unsafe { prcb_slot.read() };
     if prcb != pcr.wrapping_add(PCR.prcb) {
         return Err("KPCR.CurrentPrcb does not point at the embedded PRCB");
     }
@@ -36,8 +38,12 @@ pub(crate) fn self_test() -> Result<(), &'static str> {
         return Err("the boot processor is not processor 0");
     }
     // Code built with older headers reads the number as one byte.
-    // SAFETY: as in `current_thread`.
-    if PCR.legacy_number.map(|at| unsafe { pcr.add(at).read() }) > Some(0) {
+    let legacy_number = PCR.legacy_number.map(|at| {
+        let slot = pcr.wrapping_add(at);
+        // SAFETY: `pcr` is the live PCR and `at` is the valid one-byte `Number` offset.
+        unsafe { slot.read() }
+    });
+    if legacy_number > Some(0) {
         return Err("the one-byte processor number is not 0");
     }
     Ok(())

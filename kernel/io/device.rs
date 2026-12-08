@@ -51,6 +51,10 @@ pub(crate) struct DevExtPtr<'a> {
 }
 
 impl<'a> DevExtPtr<'a> {
+    fn field<F>(&self, offset: usize) -> *mut F {
+        self.raw.as_ptr().wrapping_byte_add(offset).cast::<F>()
+    }
+
     pub(crate) fn start_io_count(&self) -> &'a core::sync::atomic::AtomicI32 {
         // SAFETY: `self.raw` is live for `'a` and `StartIoCount` is atomic.
         unsafe { &(*self.raw.as_ptr()).StartIoCount }
@@ -66,8 +70,9 @@ impl<'a> DevExtPtr<'a> {
     /// # Safety
     /// Caller holds the VPB lock and `vpb` is null or a live `VPB`.
     pub(crate) unsafe fn set_vpb(&self, vpb: *mut VPB) {
+        let slot = self.field::<PVOID>(core::mem::offset_of!(DEVOBJ_EXTENSION, Vpb));
         // SAFETY: `self.raw` is live; caller holds the VPB lock.
-        unsafe { (&raw mut (*self.raw.as_ptr()).Vpb).write(vpb.cast()) }
+        unsafe { slot.write(vpb.cast()) }
     }
 }
 
@@ -153,59 +158,75 @@ impl<'a> DevPtr<'a> {
         }
     }
 
+    fn field<F>(&self, offset: usize) -> *mut F {
+        self.raw.as_ptr().wrapping_byte_add(offset).cast::<F>()
+    }
+
     pub(crate) fn stack_size(&self) -> i8 {
+        let slot = self.field::<i8>(core::mem::offset_of!(DEVICE_OBJECT, StackSize));
         // SAFETY: `self.raw` is a live `DEVICE_OBJECT` for `'a`.
-        unsafe { (&raw const (*self.raw.as_ptr()).StackSize).read() }
+        unsafe { slot.read() }
     }
 
     pub(crate) fn set_stack_size(&self, size: i8) {
+        let slot = self.field::<i8>(core::mem::offset_of!(DEVICE_OBJECT, StackSize));
         // SAFETY: `self.raw` is a live `DEVICE_OBJECT` for `'a`.
-        unsafe { (&raw mut (*self.raw.as_ptr()).StackSize).write(size) }
+        unsafe { slot.write(size) }
     }
 
     pub(crate) fn device_type(&self) -> u32 {
+        let slot = self.field::<u32>(core::mem::offset_of!(DEVICE_OBJECT, DeviceType));
         // SAFETY: `self.raw` is a live `DEVICE_OBJECT` for `'a`.
-        unsafe { (&raw const (*self.raw.as_ptr()).DeviceType).read() }
+        unsafe { slot.read() }
     }
 
     pub(crate) fn characteristics(&self) -> u32 {
+        let slot = self.field::<u32>(core::mem::offset_of!(DEVICE_OBJECT, Characteristics));
         // SAFETY: `self.raw` is a live `DEVICE_OBJECT` for `'a`.
-        unsafe { (&raw const (*self.raw.as_ptr()).Characteristics).read() }
+        unsafe { slot.read() }
     }
 
     pub(crate) fn sector_size(&self) -> u16 {
+        let slot = self.field::<u16>(core::mem::offset_of!(DEVICE_OBJECT, SectorSize));
         // SAFETY: `self.raw` is a live `DEVICE_OBJECT` for `'a`.
-        unsafe { (&raw const (*self.raw.as_ptr()).SectorSize).read() }
+        unsafe { slot.read() }
     }
 
     pub(crate) fn set_sector_size(&self, size: u16) {
+        let slot = self.field::<u16>(core::mem::offset_of!(DEVICE_OBJECT, SectorSize));
         // SAFETY: `self.raw` is a live `DEVICE_OBJECT` for `'a`.
-        unsafe { (&raw mut (*self.raw.as_ptr()).SectorSize).write(size) }
+        unsafe { slot.write(size) }
     }
 
     pub(crate) fn alignment_requirement(&self) -> u32 {
+        let slot = self.field::<u32>(core::mem::offset_of!(DEVICE_OBJECT, AlignmentRequirement));
         // SAFETY: `self.raw` is a live `DEVICE_OBJECT` for `'a`.
-        unsafe { (&raw const (*self.raw.as_ptr()).AlignmentRequirement).read() }
+        unsafe { slot.read() }
     }
 
     pub(crate) fn set_alignment_requirement(&self, align: u32) {
+        let slot = self.field::<u32>(core::mem::offset_of!(DEVICE_OBJECT, AlignmentRequirement));
         // SAFETY: `self.raw` is a live `DEVICE_OBJECT` for `'a`.
-        unsafe { (&raw mut (*self.raw.as_ptr()).AlignmentRequirement).write(align) }
+        unsafe { slot.write(align) }
     }
 
     pub(crate) fn driver_object(&self) -> *mut DRIVER_OBJECT {
+        let slot =
+            self.field::<*mut DRIVER_OBJECT>(core::mem::offset_of!(DEVICE_OBJECT, DriverObject));
         // SAFETY: `self.raw` is a live `DEVICE_OBJECT` for `'a`.
-        unsafe { (&raw const (*self.raw.as_ptr()).DriverObject).read() }
+        unsafe { slot.read() }
     }
 
     pub(crate) fn device_extension(&self) -> *mut core::ffi::c_void {
+        let slot = self.field::<PVOID>(core::mem::offset_of!(DEVICE_OBJECT, DeviceExtension));
         // SAFETY: `self.raw` is a live `DEVICE_OBJECT` for `'a`.
-        unsafe { (&raw const (*self.raw.as_ptr()).DeviceExtension).read() }
+        unsafe { slot.read() }
     }
 
     pub(crate) fn vpb(&self) -> *mut VPB {
+        let slot = self.field::<PVOID>(core::mem::offset_of!(DEVICE_OBJECT, Vpb));
         // SAFETY: `self.raw` is a live `DEVICE_OBJECT` for `'a`.
-        unsafe { (&raw const (*self.raw.as_ptr()).Vpb).read().cast() }
+        unsafe { slot.read() }.cast()
     }
 
     /// Assign `DEVICE_OBJECT.Vpb`.
@@ -213,23 +234,25 @@ impl<'a> DevPtr<'a> {
     /// # Safety
     /// Caller holds the VPB lock and `vpb` is null or a live `VPB`.
     pub(crate) unsafe fn set_vpb(&self, vpb: *mut VPB) {
+        let slot = self.field::<PVOID>(core::mem::offset_of!(DEVICE_OBJECT, Vpb));
         // SAFETY: `self.raw` is live; caller holds the VPB lock.
-        unsafe { (&raw mut (*self.raw.as_ptr()).Vpb).write(vpb.cast()) }
+        unsafe { slot.write(vpb.cast()) }
     }
 
     pub(crate) fn device_lock_ptr(&self) -> *mut KEVENT {
-        // SAFETY: `self.raw` is a live `DEVICE_OBJECT` for `'a`.
-        unsafe { &raw mut (*self.raw.as_ptr()).DeviceLock }
+        self.field::<KEVENT>(core::mem::offset_of!(DEVICE_OBJECT, DeviceLock))
     }
 
     pub(crate) fn current_irp(&self) -> *mut IRP {
+        let slot = self.field::<*mut IRP>(core::mem::offset_of!(DEVICE_OBJECT, CurrentIrp));
         // SAFETY: `self.raw` is a live `DEVICE_OBJECT` for `'a`.
-        unsafe { (&raw const (*self.raw.as_ptr()).CurrentIrp).read() }
+        unsafe { slot.read() }
     }
 
     pub(crate) fn clear_current_irp(&self) {
+        let slot = self.field::<*mut IRP>(core::mem::offset_of!(DEVICE_OBJECT, CurrentIrp));
         // SAFETY: `self.raw` is a live `DEVICE_OBJECT` for `'a`.
-        unsafe { (&raw mut (*self.raw.as_ptr()).CurrentIrp).write(core::ptr::null_mut()) }
+        unsafe { slot.write(core::ptr::null_mut()) }
     }
 
     /// Assign `DEVICE_OBJECT.CurrentIrp`.
@@ -237,29 +260,32 @@ impl<'a> DevPtr<'a> {
     /// # Safety
     /// Caller holds the cancel spin lock or StartIo serialization.
     pub(crate) unsafe fn set_current_irp(&self, irp: *mut IRP) {
+        let slot = self.field::<*mut IRP>(core::mem::offset_of!(DEVICE_OBJECT, CurrentIrp));
         // SAFETY: `self.raw` is live; caller holds StartIo/cancel lock.
-        unsafe { (&raw mut (*self.raw.as_ptr()).CurrentIrp).write(irp) }
+        unsafe { slot.write(irp) }
     }
 
     pub(crate) fn device_queue_ptr(&self) -> *mut KDEVICE_QUEUE {
-        // SAFETY: `self.raw` is a live `DEVICE_OBJECT` for `'a`.
-        unsafe { &raw mut (*self.raw.as_ptr()).DeviceQueue }
+        self.field::<KDEVICE_QUEUE>(core::mem::offset_of!(DEVICE_OBJECT, DeviceQueue))
     }
 
     pub(crate) fn queue_wait_entry_ptr(&self) -> *mut KDEVICE_QUEUE_ENTRY {
-        // SAFETY: `self.raw` is a live `DEVICE_OBJECT` for `'a`.
-        unsafe { (&raw mut (*self.raw.as_ptr()).Queue.WaitQueueEntry).cast() }
+        self.field::<KDEVICE_QUEUE_ENTRY>(core::mem::offset_of!(
+            DEVICE_OBJECT,
+            Queue.WaitQueueEntry
+        ))
     }
 
     pub(crate) fn queue_callback(&self) -> (usize, *mut core::ffi::c_void) {
+        let routine_slot =
+            self.field::<PVOID>(core::mem::offset_of!(DEVICE_OBJECT, Queue.DeviceRoutine));
+        let context_slot =
+            self.field::<PVOID>(core::mem::offset_of!(DEVICE_OBJECT, Queue.DeviceContext));
         // SAFETY: `self.raw` is a live `DEVICE_OBJECT` for `'a`.
-        unsafe {
-            let q = &raw const (*self.raw.as_ptr()).Queue;
-            (
-                (&raw const (*q).DeviceRoutine).read().addr(),
-                (&raw const (*q).DeviceContext).read(),
-            )
-        }
+        let routine = unsafe { routine_slot.read() }.addr();
+        // SAFETY: `self.raw` is a live `DEVICE_OBJECT` for `'a`.
+        let context = unsafe { context_slot.read() };
+        (routine, context)
     }
 
     /// Record controller callback and opaque context in `DEVICE_OBJECT.Queue`.
@@ -272,18 +298,23 @@ impl<'a> DevPtr<'a> {
         routine_addr: usize,
         context: *mut core::ffi::c_void,
     ) {
-        // SAFETY: `self.raw` is live; caller guarantees callback and context validity.
-        unsafe {
-            let q = &raw mut (*self.raw.as_ptr()).Queue;
-            (&raw mut (*q).DeviceRoutine)
-                .write(core::ptr::with_exposed_provenance_mut(routine_addr));
-            (&raw mut (*q).DeviceContext).write(context);
-        }
+        let routine_slot =
+            self.field::<PVOID>(core::mem::offset_of!(DEVICE_OBJECT, Queue.DeviceRoutine));
+        let context_slot =
+            self.field::<PVOID>(core::mem::offset_of!(DEVICE_OBJECT, Queue.DeviceContext));
+        // SAFETY: `self.raw` is live; caller guarantees callback validity.
+        unsafe { routine_slot.write(core::ptr::with_exposed_provenance_mut(routine_addr)) };
+        // SAFETY: `self.raw` is live; caller guarantees context validity.
+        unsafe { context_slot.write(context) };
     }
 
     pub(crate) fn extension(&self) -> Option<DevExtPtr<'a>> {
+        let slot = self.field::<*mut DEVOBJ_EXTENSION>(core::mem::offset_of!(
+            DEVICE_OBJECT,
+            DeviceObjectExtension
+        ));
         // SAFETY: `self.raw` is a live `DEVICE_OBJECT` for `'a`.
-        let ext = unsafe { (&raw const (*self.raw.as_ptr()).DeviceObjectExtension).read() };
+        let ext = unsafe { slot.read() };
         NonNull::new(ext).map(|raw| DevExtPtr {
             raw,
             _scope: PhantomData,
@@ -395,78 +426,107 @@ pub(crate) unsafe fn create_device(
     };
     let device = body.cast::<DEVICE_OBJECT>();
     if !vpb.is_null() {
-        // SAFETY: a fresh block of a VPB's size, and the fresh device;
-        // the block is the device's from here, freed with it
-        // (`deleted`).
-        unsafe {
-            (*vpb).Type = IO_TYPE_VPB;
-            (*vpb).Size = size_of::<VPB>() as i16;
-            (*vpb).RealDevice = device;
-            (*device).Vpb = vpb.cast();
-        }
+        // SAFETY: `vpb` is a fresh zeroed block of a VPB's size owned by this device.
+        unsafe { (*vpb).Type = IO_TYPE_VPB };
+        // SAFETY: `vpb` is a fresh block owned by this device.
+        unsafe { (*vpb).Size = size_of::<VPB>() as i16 };
+        // SAFETY: `vpb` is a fresh block owned by this device.
+        unsafe { (*vpb).RealDevice = device };
+        // SAFETY: `device` is a fresh, exclusively owned `DEVICE_OBJECT` block.
+        unsafe { (*device).Vpb = vpb.cast() };
     }
-    // SAFETY: `device` is a fresh, zeroed, exclusively owned block of
-    // `total` bytes, 16-byte aligned as the pool guarantees; `driver` is live.
+    // SAFETY: `device` is a fresh, exclusively owned 16-byte-aligned block of `total` bytes.
+    unsafe { (*device).SecurityDescriptor = default_sd.cast() };
+    let extra = device
+        .wrapping_byte_add(size_of::<DEVICE_OBJECT>() + ext)
+        .cast::<DEVOBJ_EXTENSION>();
+    // Windows leaves `Size` zero.
+    // SAFETY: `extra` lies inside the fresh `total`-byte object block behind the extension.
+    unsafe { (*extra).Type = IO_TYPE_DEVICE_OBJECT_EXTENSION };
+    // SAFETY: `extra` lies inside the fresh `total`-byte object block.
+    unsafe { (*extra).DeviceObject = device };
+    // SAFETY: `device` is a fresh, exclusively owned `DEVICE_OBJECT` block.
+    unsafe { (*device).Type = IO_TYPE_DEVICE };
+    // SAFETY: `device` is a fresh, exclusively owned `DEVICE_OBJECT` block.
+    unsafe { (*device).Size = (size_of::<DEVICE_OBJECT>() as u32 + extension_size) as u16 };
+    // SAFETY: `device` is a fresh, exclusively owned `DEVICE_OBJECT` block.
+    unsafe { (*device).DriverObject = driver };
+    // Hold an OB pointer reference on `DRIVER_OBJECT` for the
+    // entire lifetime of this `DEVICE_OBJECT` (released in `device::deleted`),
+    // matching Windows so live/pending-delete devices keep the driver object
+    // and its PE image mapped until `IRP_MJ_CLOSE` finishes.
+    // SAFETY: `driver` is a live `DRIVER_OBJECT` per caller contract.
+    if unsafe { object::object::is_object_of_type(driver.cast(), &object::object::DRIVER_TYPE) } {
+        // SAFETY: `driver` was verified to be a live OB `DRIVER_TYPE` object.
+        unsafe { object::object::reference(driver.cast()) };
+        // SAFETY: `extra` lies inside the fresh exclusively owned object block.
+        unsafe { (*extra).ExtensionFlags |= DOE_NK_DRIVER_REF };
+    }
+    // SAFETY: `device` is a fresh, exclusively owned `DEVICE_OBJECT` block.
+    unsafe { (*device).DeviceType = device_type };
+    // SAFETY: `device` is a fresh, exclusively owned `DEVICE_OBJECT` block.
+    unsafe { (*device).Characteristics = characteristics };
+    // SAFETY: `device` is a fresh, exclusively owned `DEVICE_OBJECT` block.
+    unsafe { (*device).StackSize = 1 };
+    // SAFETY: `device` is a fresh, exclusively owned `DEVICE_OBJECT` block.
+    unsafe { (*device).DeviceObjectExtension = extra };
+    if extension_size != 0 {
+        let dev_ext = device.wrapping_add(1).cast();
+        // SAFETY: `device` is a fresh, exclusively owned `DEVICE_OBJECT` block.
+        unsafe { (*device).DeviceExtension = dev_ext };
+    }
+    // Cleared by the I/O manager once the driver's entry returns.
+    let init_flags = DO_DEVICE_INITIALIZING | if exclusive { DO_EXCLUSIVE } else { 0 };
+    // SAFETY: `device` is a fresh `DEVICE_OBJECT`; `Flags` is atomic.
     unsafe {
-        (*device).SecurityDescriptor = default_sd.cast();
-        let extra = device
-            .cast::<u8>()
-            .add(size_of::<DEVICE_OBJECT>() + ext)
-            .cast::<DEVOBJ_EXTENSION>();
-        // Windows leaves `Size` zero.
-        (*extra).Type = IO_TYPE_DEVICE_OBJECT_EXTENSION;
-        (*extra).DeviceObject = device;
+        (*device)
+            .Flags
+            .store(init_flags, core::sync::atomic::Ordering::Relaxed);
+    }
+    let lock_ptr = device
+        .wrapping_byte_add(core::mem::offset_of!(DEVICE_OBJECT, DeviceLock))
+        .cast::<KEVENT>();
+    // SAFETY: `lock_ptr` points to the unexposed `DeviceLock` inside the fresh `DEVICE_OBJECT`.
+    unsafe {
+        kcore::wait::init_event_raw(lock_ptr, crate::kcore::EventKind::Synchronization, true);
+    }
+    let queue = device
+        .wrapping_byte_add(core::mem::offset_of!(DEVICE_OBJECT, DeviceQueue))
+        .cast::<KDEVICE_QUEUE>();
+    // SAFETY: `queue` points to the unexposed `DeviceQueue` inside the fresh `DEVICE_OBJECT`.
+    unsafe { (*queue).Type = DEVICE_QUEUE_OBJECT };
+    // SAFETY: `queue` points to the unexposed `DeviceQueue` inside the fresh `DEVICE_OBJECT`.
+    unsafe { (*queue).Size = size_of::<KDEVICE_QUEUE>() as i16 };
+    let list_head = queue
+        .wrapping_byte_add(core::mem::offset_of!(KDEVICE_QUEUE, DeviceListHead))
+        .cast::<nk_ntabi::ke::LIST_ENTRY>();
+    // SAFETY: `list_head` points to the unexposed `DeviceListHead` inside `DeviceQueue`.
+    unsafe { (*list_head).Flink = list_head };
+    // SAFETY: `list_head` points to the unexposed `DeviceListHead` inside `DeviceQueue`.
+    unsafe { (*list_head).Blink = list_head };
 
-        (*device).Type = IO_TYPE_DEVICE;
-        (*device).Size = (size_of::<DEVICE_OBJECT>() as u32 + extension_size) as u16;
-        (*device).DriverObject = driver;
-        // Hold an OB pointer reference on `DRIVER_OBJECT` for the
-        // entire lifetime of this `DEVICE_OBJECT` (released in `device::deleted`),
-        // matching Windows so live/pending-delete devices keep the driver object
-        // and its PE image mapped until `IRP_MJ_CLOSE` finishes.
-        if object::object::is_object_of_type(driver.cast(), &object::object::DRIVER_TYPE) {
-            object::object::reference(driver.cast());
-            (*extra).ExtensionFlags |= DOE_NK_DRIVER_REF;
+    if !effective_name.is_empty() {
+        // SAFETY: `body` is a live newly created OB `DEVICE_TYPE` object.
+        let status = unsafe { object::insert(effective_name, body) };
+        if !nt_success(status) {
+            // SAFETY: insertion failed; drop the creation reference on `body`.
+            unsafe { object::object::dereference(body) };
+            return Err(status);
         }
-        (*device).DeviceType = device_type;
-        (*device).Characteristics = characteristics;
-        (*device).StackSize = 1;
-        (*device).DeviceObjectExtension = extra;
-        if extension_size != 0 {
-            (*device).DeviceExtension = device.add(1).cast();
-        }
-        // Cleared by the I/O manager once the driver's entry returns.
-        (*device).Flags.store(
-            DO_DEVICE_INITIALIZING | if exclusive { DO_EXCLUSIVE } else { 0 },
-            core::sync::atomic::Ordering::Relaxed,
-        );
-        kcore::wait::init_event_raw(
-            &raw mut (*device).DeviceLock,
-            crate::kcore::EventKind::Synchronization,
-            true,
-        );
-        let queue = &raw mut (*device).DeviceQueue;
-        (*queue).Type = DEVICE_QUEUE_OBJECT;
-        (*queue).Size = size_of::<KDEVICE_QUEUE>() as i16;
-        (*queue).DeviceListHead.Flink = &raw mut (*queue).DeviceListHead;
-        (*queue).DeviceListHead.Blink = &raw mut (*queue).DeviceListHead;
-
-        if !effective_name.is_empty() {
-            let status = object::insert(effective_name, body);
-            if !nt_success(status) {
-                object::object::dereference(body);
-                return Err(status);
-            }
-            set_device_flags(device, DO_DEVICE_HAS_NAME);
-        }
-        // Newest device first, as on Windows. The list belongs to the
-        // database lock: devices are deleted, and others created, at the
-        // same time.
-        {
-            let _database = DATABASE.lock();
-            (*device).NextDevice = (*driver).DeviceObject;
-            (*driver).DeviceObject = device;
-        }
+        // SAFETY: `device` is a live `DEVICE_OBJECT`.
+        unsafe { set_device_flags(device, DO_DEVICE_HAS_NAME) };
+    }
+    // Newest device first, as on Windows. The list belongs to the
+    // database lock: devices are deleted, and others created, at the
+    // same time.
+    {
+        let _database = DATABASE.lock();
+        // SAFETY: `driver` is live and `DATABASE` guards `DRIVER_OBJECT.DeviceObject`.
+        let head = unsafe { (*driver).DeviceObject };
+        // SAFETY: `device` is live and `DATABASE` guards `DEVICE_OBJECT.NextDevice`.
+        unsafe { (*device).NextDevice = head };
+        // SAFETY: `driver` is live and `DATABASE` guards `DRIVER_OBJECT.DeviceObject`.
+        unsafe { (*driver).DeviceObject = device };
     }
     Ok(device)
 }
@@ -524,21 +584,23 @@ const DOE_GOING: u32 =
 /// # Safety
 /// `device` must be a live device object with no remaining users.
 unsafe fn destroy(device: *mut DEVICE_OBJECT) {
-    // SAFETY: per the contract; clearing Type makes a stale pointer fail
-    // `check` instead of looking valid.
-    unsafe {
-        // The device below would be left pointing at freed memory, as
-        // Windows leaves it.
-        let below = (*extra(device)).AttachedTo;
-        if !below.is_null() {
-            debug::bugcheck(format_args!(
-                "IoDeleteDevice: {device:p} was deleted while still attached to {below:p} \
-                 (IoDetachDevice was not called)"
-            ));
-        }
-        (*device).Type = 0;
-        object::object::dereference(device.cast());
+    // The device below would be left pointing at freed memory, as
+    // Windows leaves it.
+    // SAFETY: `device` is a live `DEVICE_OBJECT` with a valid extension.
+    let ext = unsafe { extra(device) };
+    // SAFETY: `ext` is `device`'s live `DEVOBJ_EXTENSION`.
+    let below = unsafe { (*ext).AttachedTo };
+    if !below.is_null() {
+        debug::bugcheck(format_args!(
+            "IoDeleteDevice: {device:p} was deleted while still attached to {below:p} \
+             (IoDetachDevice was not called)"
+        ));
     }
+    // Clearing `Type` makes a stale pointer fail `check` instead of looking valid.
+    // SAFETY: `device` has no remaining users and is being torn down here.
+    unsafe { (*device).Type = 0 };
+    // SAFETY: releasing `IoCreateDevice`'s creation OB pointer reference on `device`.
+    unsafe { object::object::dereference(device.cast()) };
 }
 
 /// Check whether `hint` lies on the attached device stack starting at `base`,
@@ -556,15 +618,14 @@ pub(crate) unsafe fn reference_in_stack(
     }
     let _database = DATABASE.lock();
     let mut cur = base;
-    // SAFETY: walking `AttachedDevice` under `DATABASE` keeps stack members valid.
-    unsafe {
-        while !cur.is_null() {
-            if cur == hint {
-                object::object::reference(cur.cast());
-                return true;
-            }
-            cur = (*cur).AttachedDevice;
+    while !cur.is_null() {
+        if cur == hint {
+            // SAFETY: `cur` is a live `DEVICE_OBJECT` on `base`'s stack under `DATABASE`.
+            unsafe { object::object::reference(cur.cast()) };
+            return true;
         }
+        // SAFETY: walking `AttachedDevice` under `DATABASE` keeps stack members valid.
+        cur = unsafe { (*cur).AttachedDevice };
     }
     false
 }
@@ -581,15 +642,15 @@ pub(crate) unsafe fn mark_remove_pending(device: *mut DEVICE_OBJECT) {
     }
     let _g = DATABASE.lock();
     let mut cur = device;
-    // SAFETY: walking `AttachedDevice` under `DATABASE`.
-    unsafe {
-        while !cur.is_null() {
-            let ext = extra(cur);
-            if !ext.is_null() {
-                (*ext).ExtensionFlags |= DOE_REMOVE_PENDING;
-            }
-            cur = (*cur).AttachedDevice;
+    while !cur.is_null() {
+        // SAFETY: `cur` is a live `DEVICE_OBJECT` on the stack under `DATABASE`.
+        let ext = unsafe { extra(cur) };
+        if !ext.is_null() {
+            // SAFETY: `ext` is `cur`'s live `DEVOBJ_EXTENSION` guarded by `DATABASE`.
+            unsafe { (*ext).ExtensionFlags |= DOE_REMOVE_PENDING };
         }
+        // SAFETY: walking `AttachedDevice` under `DATABASE` keeps stack members valid.
+        cur = unsafe { (*cur).AttachedDevice };
     }
 }
 
@@ -600,31 +661,44 @@ pub(crate) unsafe fn mark_remove_pending(device: *mut DEVICE_OBJECT) {
 /// # Safety
 /// `body` is a device object nothing refers to any more.
 pub(crate) unsafe extern "C" fn deleted(body: *mut core::ffi::c_void) {
-    // SAFETY: per the contract; the descriptor is a pool block of the
-    // kernel's, put there by `replace_security`.
-    unsafe {
-        let descriptor = (*body.cast::<DEVICE_OBJECT>()).SecurityDescriptor;
-        if !descriptor.is_null() {
-            pool::free(descriptor.cast()).ok();
-        }
-        // The block `IoCreateDevice` gave it, and only that: a block is
-        // freed with the device it belongs to (`RealDevice`). A volume
-        // mounted on it was dismounted before the device could go
-        // (`io::mount`).
-        let device = body.cast::<DEVICE_OBJECT>();
-        let vpb = (*device).Vpb.cast::<VPB>();
-        if !vpb.is_null() && (*vpb).RealDevice == device && pool::free(vpb.cast()).is_err() {
+    let device = body.cast::<DEVICE_OBJECT>();
+    // SAFETY: `device` is a device object being finalized with exclusive ownership.
+    let descriptor = unsafe { (*device).SecurityDescriptor };
+    if !descriptor.is_null() {
+        // SAFETY: the descriptor is a kernel pool block placed by `create_device`/`replace_security`.
+        unsafe { pool::free(descriptor.cast()) }.ok();
+    }
+    // The block `IoCreateDevice` gave it, and only that: a block is
+    // freed with the device it belongs to (`RealDevice`). A volume
+    // mounted on it was dismounted before the device could go
+    // (`io::mount`).
+    // SAFETY: `device` is exclusively owned during OB deletion.
+    let vpb = unsafe { (*device).Vpb }.cast::<VPB>();
+    if !vpb.is_null() {
+        // SAFETY: `vpb` is a live VPB associated with `device`.
+        let real = unsafe { (*vpb).RealDevice };
+        // SAFETY: `vpb` belongs to this `device` (`RealDevice == device`) and is freed with it.
+        if real == device && unsafe { pool::free(vpb.cast()) }.is_err() {
             debug::bugcheck(format_args!(
                 "a device's volume parameter block {vpb:p} was freed before the device"
             ));
         }
-        crate::power::run_down(body.cast());
-        let ext = extra(device);
-        if !ext.is_null() && (*ext).ExtensionFlags & DOE_NK_DRIVER_REF != 0 {
-            (*ext).ExtensionFlags &= !DOE_NK_DRIVER_REF;
-            let driver = (*device).DriverObject;
+    }
+    // SAFETY: `device` is being torn down; run down its power manager state.
+    unsafe { crate::power::run_down(body.cast()) };
+    // SAFETY: `device` is exclusively owned during OB deletion.
+    let ext = unsafe { extra(device) };
+    if !ext.is_null() {
+        // SAFETY: `ext` is `device`'s `DEVOBJ_EXTENSION` in the same object block.
+        let has_ref = unsafe { (*ext).ExtensionFlags } & DOE_NK_DRIVER_REF != 0;
+        if has_ref {
+            // SAFETY: `ext` is exclusively owned during OB deletion.
+            unsafe { (*ext).ExtensionFlags &= !DOE_NK_DRIVER_REF };
+            // SAFETY: `device` is exclusively owned during OB deletion.
+            let driver = unsafe { (*device).DriverObject };
             if !driver.is_null() {
-                object::object::dereference(driver.cast());
+                // SAFETY: releases the OB reference on `DriverObject` taken in `create_device`.
+                unsafe { object::object::dereference(driver.cast()) };
             }
         }
     }
@@ -640,17 +714,17 @@ pub(crate) unsafe fn copy_security(
     device: *mut DEVICE_OBJECT,
 ) -> Result<Option<alloc::vec::Vec<u8>>, NTSTATUS> {
     let _database = DATABASE.lock();
-    // SAFETY: per the contract; `SecurityDescriptor` belongs to `DATABASE`.
-    unsafe {
-        let sd = (*device).SecurityDescriptor.cast::<u8>();
-        if sd.is_null() {
-            return Ok(None);
-        }
-        let len = crate::security::sd_length_raw(sd.cast()) as usize;
-        crate::security::copied(sd, len)
-            .map(Some)
-            .ok_or(STATUS_INSUFFICIENT_RESOURCES)
+    // SAFETY: `device` is live and `SecurityDescriptor` belongs to `DATABASE`.
+    let sd = unsafe { (*device).SecurityDescriptor }.cast::<u8>();
+    if sd.is_null() {
+        return Ok(None);
     }
+    // SAFETY: `sd` is a valid self-relative security descriptor kept alive by `DATABASE`.
+    let len = unsafe { crate::security::sd_length_raw(sd.cast()) } as usize;
+    // SAFETY: `sd` is readable for `len` bytes under `DATABASE`.
+    unsafe { crate::security::copied(sd, len) }
+        .map(Some)
+        .ok_or(STATUS_INSUFFICIENT_RESOURCES)
 }
 
 /// `DEVICE_TYPE`'s `OB_SECURITY_METHOD` (`IopGetSetSecurityObject` subset):
@@ -676,65 +750,77 @@ pub(crate) unsafe extern "C" fn security_procedure(
         SET_SECURITY_DESCRIPTOR,
     };
 
-    // SAFETY: per the contract.
-    unsafe {
-        match operation {
-            SET_SECURITY_DESCRIPTOR => {
-                if security_information.is_null() || security_descriptor.is_null() {
-                    return STATUS_INVALID_PARAMETER;
-                }
-                let info = security_information.read_unaligned();
-                let new = match crate::security::prepare_security_update(
-                    security_descriptor,
-                    info,
-                    generic_mapping,
-                ) {
-                    Ok(c) => c,
-                    Err(st) => return st,
-                };
-                match replace_security(object.cast::<DEVICE_OBJECT>(), |old| {
-                    crate::security::merge_sd_block(old, &new, info)
-                }) {
-                    Some(()) => STATUS_SUCCESS,
-                    None => STATUS_INSUFFICIENT_RESOURCES,
-                }
+    match operation {
+        SET_SECURITY_DESCRIPTOR => {
+            if security_information.is_null() || security_descriptor.is_null() {
+                return STATUS_INVALID_PARAMETER;
             }
-            QUERY_SECURITY_DESCRIPTOR => {
-                if security_information.is_null() || captured_length.is_null() {
-                    return STATUS_INVALID_PARAMETER;
-                }
-                let copy = match copy_security(object.cast::<DEVICE_OBJECT>()) {
-                    Ok(Some(c)) => c,
-                    Ok(None) => {
-                        captured_length.write_unaligned(0);
-                        return STATUS_SUCCESS;
-                    }
-                    Err(st) => return st,
-                };
-                match nk_security::parse_relative(&copy) {
-                    Some(parts) => crate::security::descriptor::query_parts_raw(
-                        Some(&parts),
-                        security_information,
-                        security_descriptor.cast(),
-                        captured_length,
-                    ),
-                    None => STATUS_INVALID_SECURITY_DESCR,
-                }
+            // SAFETY: OB security method contract guarantees non-null `security_information` is readable.
+            let info = unsafe { security_information.read_unaligned() };
+            // SAFETY: OB security method contract guarantees `security_descriptor` and `generic_mapping` are valid.
+            let new = match unsafe {
+                crate::security::prepare_security_update(security_descriptor, info, generic_mapping)
+            } {
+                Ok(c) => c,
+                Err(st) => return st,
+            };
+            let make = |old| {
+                // SAFETY: `old` is null or a valid self-relative SD held under `DATABASE`.
+                unsafe { crate::security::merge_sd_block(old, &new, info) }
+            };
+            // SAFETY: `object` is a live `DEVICE_OBJECT` referenced by the object manager.
+            let updated = unsafe { replace_security(object.cast::<DEVICE_OBJECT>(), make) };
+            match updated {
+                Some(()) => STATUS_SUCCESS,
+                None => STATUS_INSUFFICIENT_RESOURCES,
             }
-            DELETE_SECURITY_DESCRIPTOR => STATUS_SUCCESS,
-            ASSIGN_SECURITY_DESCRIPTOR => {
-                if security_descriptor.is_null() {
+        }
+        QUERY_SECURITY_DESCRIPTOR => {
+            if security_information.is_null() || captured_length.is_null() {
+                return STATUS_INVALID_PARAMETER;
+            }
+            // SAFETY: `object` is a live `DEVICE_OBJECT` referenced by the object manager.
+            let copy = match unsafe { copy_security(object.cast::<DEVICE_OBJECT>()) } {
+                Ok(Some(c)) => c,
+                Ok(None) => {
+                    // SAFETY: OB security method contract guarantees non-null `captured_length` is writable.
+                    unsafe { captured_length.write_unaligned(0) };
                     return STATUS_SUCCESS;
                 }
-                match replace_security(object.cast::<DEVICE_OBJECT>(), |_| {
-                    crate::security::capture(security_descriptor.cast())
-                }) {
-                    Some(()) => STATUS_SUCCESS,
-                    None => STATUS_INSUFFICIENT_RESOURCES,
+                Err(st) => return st,
+            };
+            match nk_security::parse_relative(&copy) {
+                Some(parts) => {
+                    // SAFETY: OB security method contract guarantees query output pointers are valid.
+                    unsafe {
+                        crate::security::descriptor::query_parts_raw(
+                            Some(&parts),
+                            security_information,
+                            security_descriptor.cast(),
+                            captured_length,
+                        )
+                    }
                 }
+                None => STATUS_INVALID_SECURITY_DESCR,
             }
-            _ => STATUS_INVALID_PARAMETER,
         }
+        DELETE_SECURITY_DESCRIPTOR => STATUS_SUCCESS,
+        ASSIGN_SECURITY_DESCRIPTOR => {
+            if security_descriptor.is_null() {
+                return STATUS_SUCCESS;
+            }
+            let make = |_| {
+                // SAFETY: OB security method contract guarantees `security_descriptor` is valid.
+                unsafe { crate::security::capture(security_descriptor.cast()) }
+            };
+            // SAFETY: `object` is a live `DEVICE_OBJECT` referenced by the object manager.
+            let assigned = unsafe { replace_security(object.cast::<DEVICE_OBJECT>(), make) };
+            match assigned {
+                Some(()) => STATUS_SUCCESS,
+                None => STATUS_INSUFFICIENT_RESOURCES,
+            }
+        }
+        _ => STATUS_INVALID_PARAMETER,
     }
 }
 
@@ -748,20 +834,21 @@ pub(crate) unsafe fn replace_security(
     device: *mut DEVICE_OBJECT,
     make: impl FnOnce(*const u8) -> Option<*mut u8>,
 ) -> Option<()> {
-    // SAFETY: per the contract. The pointer belongs to the database
-    // lock, so two changes at once cannot both build on the same old
-    // descriptor; the old block is freed once nothing can find it.
-    unsafe {
-        let old = {
-            let _database = DATABASE.lock();
-            let old = (*device).SecurityDescriptor;
-            let new = make(old.cast())?;
-            (*device).SecurityDescriptor = new.cast();
-            old
-        };
-        if !old.is_null() {
-            pool::free(old.cast()).ok();
-        }
+    // The pointer belongs to the database lock, so two changes at once cannot
+    // both build on the same old descriptor; the old block is freed once
+    // nothing can find it.
+    let old = {
+        let _database = DATABASE.lock();
+        // SAFETY: `device` is live and `SecurityDescriptor` is guarded by `DATABASE`.
+        let old = unsafe { (*device).SecurityDescriptor };
+        let new = make(old.cast())?;
+        // SAFETY: `device` is live and `SecurityDescriptor` is guarded by `DATABASE`.
+        unsafe { (*device).SecurityDescriptor = new.cast() };
+        old
+    };
+    if !old.is_null() {
+        // SAFETY: `old` was replaced under `DATABASE` and is no longer reachable.
+        unsafe { pool::free(old.cast()) }.ok();
     }
     Some(())
 }
@@ -799,41 +886,67 @@ pub(super) fn database() -> crate::kcore::spinlock::Guard<'static, IoDatabase> {
 /// Mark `dev` deleted, unlink it from its driver, and free it once unreferenced.
 pub(crate) fn delete_device(dev: &DevPtr<'_>) {
     let device = dev.as_ptr();
-    // SAFETY: `dev` guarantees `device` is a live `DEVICE_OBJECT`; `check` validates it.
-    unsafe {
-        check(device, "IoDeleteDevice");
-        destroy_timer(device);
-        if (*device).Flags.load(core::sync::atomic::Ordering::Acquire)
-            & super::shutdown::DO_SHUTDOWN_REGISTERED
-            != 0
-        {
-            super::shutdown::unregister(dev);
+    // SAFETY: `dev` guarantees `device` is a live `DEVICE_OBJECT`.
+    unsafe { check(device, "IoDeleteDevice") };
+    // SAFETY: `dev` guarantees `device` is a live `DEVICE_OBJECT` being deleted.
+    unsafe { destroy_timer(device) };
+    if dev.flags() & super::shutdown::DO_SHUTDOWN_REGISTERED != 0 {
+        super::shutdown::unregister(dev);
+    }
+    let vpb = dev.vpb();
+    if !vpb.is_null() {
+        // SAFETY: `vpb` is a live VPB associated with `device`.
+        let real = unsafe { (*vpb).RealDevice };
+        if real == device {
+            // SAFETY: `device` is a live `DEVICE_OBJECT` being deleted.
+            unsafe { super::mount::device_deleted(device) };
         }
-        let vpb = (*device).Vpb.cast::<VPB>();
-        if !vpb.is_null() && (*vpb).RealDevice == device {
-            super::mount::device_deleted(device);
+    }
+    // SAFETY: `device` is a live OB `DEVICE_TYPE` object.
+    unsafe { object::remove(device.cast()) };
+    let unreferenced = {
+        let database = DATABASE.lock();
+        // SAFETY: `device` is live under `DATABASE`.
+        let ext = unsafe { extra(device) };
+        // SAFETY: `ext` is `device`'s live `DEVOBJ_EXTENSION` guarded by `DATABASE`.
+        if unsafe { (*ext).ExtensionFlags } & DOE_DELETE_PENDING != 0 {
+            debug::bugcheck(format_args!("IoDeleteDevice: {device:p} deleted twice"));
         }
-        object::remove(device.cast());
-        let unreferenced = {
-            let database = DATABASE.lock();
-            if (*extra(device)).ExtensionFlags & DOE_DELETE_PENDING != 0 {
-                debug::bugcheck(format_args!("IoDeleteDevice: {device:p} deleted twice"));
+        // Unlink from the driver's singly linked device list.
+        // SAFETY: `device` is live under `DATABASE`.
+        let driver = unsafe { (*device).DriverObject };
+        let mut link = driver
+            .wrapping_byte_add(core::mem::offset_of!(DRIVER_OBJECT, DeviceObject))
+            .cast::<*mut DEVICE_OBJECT>();
+        let found = loop {
+            // SAFETY: `link` points to `DRIVER_OBJECT.DeviceObject` or a live `DEVICE_OBJECT.NextDevice` under `DATABASE`.
+            let cur = unsafe { *link };
+            if cur.is_null() {
+                break false;
             }
-            // Unlink from the driver's singly linked device list.
-            let mut link = &raw mut (*(*device).DriverObject).DeviceObject;
-            while !(*link).is_null() && *link != device {
-                link = &raw mut (**link).NextDevice;
+            if cur == device {
+                break true;
             }
-            if *link == device {
-                *link = (*device).NextDevice;
-            }
-            (*device).NextDevice = core::ptr::null_mut();
-            (*extra(device)).ExtensionFlags |= DOE_DELETE_PENDING;
-            ((*device).ReferenceCount == 0).then_some(database)
+            link = cur
+                .wrapping_byte_add(core::mem::offset_of!(DEVICE_OBJECT, NextDevice))
+                .cast::<*mut DEVICE_OBJECT>();
         };
-        if let Some(database) = unreferenced {
-            complete_delete(device, database);
+        if found {
+            // SAFETY: `device` is live under `DATABASE`.
+            let next = unsafe { (*device).NextDevice };
+            // SAFETY: `link` points to the predecessor slot holding `device` under `DATABASE`.
+            unsafe { *link = next };
         }
+        // SAFETY: `device` is live and unlinked under `DATABASE`.
+        unsafe { (*device).NextDevice = core::ptr::null_mut() };
+        // SAFETY: `ext` is `device`'s live `DEVOBJ_EXTENSION` guarded by `DATABASE`.
+        unsafe { (*ext).ExtensionFlags |= DOE_DELETE_PENDING };
+        // SAFETY: `device` is live and `ReferenceCount` belongs to `DATABASE`.
+        (unsafe { (*device).ReferenceCount } == 0).then_some(database)
+    };
+    if let Some(database) = unreferenced {
+        // SAFETY: `device` is delete-pending with `ReferenceCount == 0` under `database`.
+        unsafe { complete_delete(device, database) };
     }
 }
 
@@ -854,18 +967,20 @@ pub(crate) unsafe extern "C" fn IoDeleteDevice(device: *mut DEVICE_OBJECT) {
 /// `device` is a live device object, whose driver's fast I/O table, if
 /// it has one, is readable.
 unsafe fn detach_routine(device: *mut DEVICE_OBJECT) -> Option<usize> {
-    // SAFETY: per the contract; the table is the driver's memory and is
-    // read field by field.
-    unsafe {
-        let table = (*(*device).DriverObject).FastIoDispatch.cast::<u8>();
-        if table.is_null() {
-            return None;
-        }
-        let size = table.cast::<u32>().read();
-        let offset = fast_io_routine_offset(size, FAST_IO_DETACH_DEVICE)?;
-        let routine = table.add(offset).cast::<usize>().read();
-        (routine != 0).then_some(routine)
+    // SAFETY: `device` is a live `DEVICE_OBJECT` per caller contract.
+    let driver = unsafe { (*device).DriverObject };
+    // SAFETY: `driver` is `device`'s live `DRIVER_OBJECT`.
+    let table = unsafe { (*driver).FastIoDispatch }.cast::<u8>();
+    if table.is_null() {
+        return None;
     }
+    // SAFETY: `table` is a readable driver fast-I/O table beginning with its `u32` byte size.
+    let size = unsafe { table.cast::<u32>().read() };
+    let offset = fast_io_routine_offset(size, FAST_IO_DETACH_DEVICE)?;
+    let slot = table.wrapping_add(offset).cast::<usize>();
+    // SAFETY: `fast_io_routine_offset` verified `offset` lies within `size` bytes of `table`.
+    let routine = unsafe { slot.read() };
+    (routine != 0).then_some(routine)
 }
 
 /// Finish deleting `device`, which is marked delete-pending and has no
@@ -884,39 +999,50 @@ unsafe fn complete_delete(
     device: *mut DEVICE_OBJECT,
     database: crate::kcore::spinlock::Guard<'_, IoDatabase>,
 ) {
-    // SAFETY: per the contract. The device is counted across the call
-    // into the driver, so nothing frees it meanwhile.
-    unsafe {
-        let attached = (*device).AttachedDevice;
-        if attached.is_null() {
-            drop(database);
-            destroy(device);
-            return;
-        }
-        let Some(routine) = detach_routine(attached) else {
-            return;
-        };
-        (*device).ReferenceCount += 1;
-        // Pin `attached` with an OB reference across the `DATABASE` unlock so
-        // a concurrent deletion of `attached` cannot free it before `routine`
-        // runs; `drop_on_unwind` releases it even if `FastIoDetachDevice` unwinds.
-        let attached_ref = object::object::ObRef::<DEVICE_OBJECT>::new_typed(attached);
+    // SAFETY: `device` is live and `AttachedDevice` is guarded by `database`.
+    let attached = unsafe { (*device).AttachedDevice };
+    if attached.is_null() {
         drop(database);
-        seh::drop_on_unwind(attached_ref, |_| {
+        // SAFETY: `device` is delete-pending, unreferenced, and has nothing attached.
+        unsafe { destroy(device) };
+        return;
+    }
+    // SAFETY: `attached` is a live `DEVICE_OBJECT` attached above `device` under `database`.
+    let Some(routine) = (unsafe { detach_routine(attached) }) else {
+        return;
+    };
+    // The device is counted across the call into the driver so nothing frees it meanwhile.
+    // SAFETY: `device` is live and `ReferenceCount` belongs to `database`.
+    unsafe { (*device).ReferenceCount += 1 };
+    // Pin `attached` with an OB reference across the `DATABASE` unlock so
+    // a concurrent deletion of `attached` cannot free it before `routine`
+    // runs; `drop_on_unwind` releases it even if `FastIoDetachDevice` unwinds.
+    // SAFETY: `attached` is a live OB `DEVICE_TYPE` object pinned under `database`.
+    let attached_ref = unsafe { object::object::ObRef::<DEVICE_OBJECT>::new_typed(attached) };
+    drop(database);
+    seh::drop_on_unwind(attached_ref, |_| {
+        // SAFETY: `routine` is `attached`'s `FastIoDetachDevice` callback; both devices are pinned.
+        unsafe {
             seh::call(
                 routine,
                 [attached.addr(), device.addr(), 0, 0],
                 &Guard::Nothing,
             );
-        });
-        let unused = {
-            let _database = DATABASE.lock();
-            (*device).ReferenceCount -= 1;
-            (*device).ReferenceCount == 0 && (*device).AttachedDevice.is_null()
-        };
-        if unused {
-            destroy(device);
         }
+    });
+    let unused = {
+        let _database = DATABASE.lock();
+        // SAFETY: `device` is live and `ReferenceCount` belongs to `DATABASE`.
+        unsafe { (*device).ReferenceCount -= 1 };
+        // SAFETY: `device` is live and `ReferenceCount` belongs to `DATABASE`.
+        let zero_refs = unsafe { (*device).ReferenceCount } == 0;
+        // SAFETY: `device` is live and `AttachedDevice` belongs to `DATABASE`.
+        let detached = unsafe { (*device).AttachedDevice }.is_null();
+        zero_refs && detached
+    };
+    if unused {
+        // SAFETY: `device` is delete-pending, unreferenced, and detached.
+        unsafe { destroy(device) };
     }
 }
 
@@ -928,12 +1054,13 @@ unsafe fn top_locked(
     mut device: *mut DEVICE_OBJECT,
     _database: &crate::kcore::spinlock::Guard<'_, IoDatabase>,
 ) -> *mut DEVICE_OBJECT {
-    // SAFETY: per the contract: the chain belongs to the lock, and a
-    // device with another attached to it is not freed.
-    unsafe {
-        while !(*device).AttachedDevice.is_null() {
-            device = (*device).AttachedDevice;
+    loop {
+        // SAFETY: the attachment chain belongs to `DATABASE` and attached devices stay live.
+        let next = unsafe { (*device).AttachedDevice };
+        if next.is_null() {
+            break;
         }
+        device = next;
     }
     device
 }
@@ -987,13 +1114,13 @@ pub(crate) unsafe fn clear_device_flags(device: *mut DEVICE_OBJECT, bits: u32) {
 /// `driver` is a live `DRIVER_OBJECT`.
 pub(crate) unsafe fn mark_driver_devices_initialized(driver: *mut DRIVER_OBJECT) {
     let _database = DATABASE.lock();
-    // SAFETY: `DATABASE` protects `DRIVER_OBJECT.DeviceObject` and `NextDevice`.
-    unsafe {
-        let mut device = (*driver).DeviceObject;
-        while !device.is_null() {
-            clear_device_flags(device, DO_DEVICE_INITIALIZING);
-            device = (*device).NextDevice;
-        }
+    // SAFETY: `driver` is live and `DATABASE` guards `DRIVER_OBJECT.DeviceObject`.
+    let mut device = unsafe { (*driver).DeviceObject };
+    while !device.is_null() {
+        // SAFETY: `device` is a live `DEVICE_OBJECT` on `driver`'s list under `DATABASE`.
+        unsafe { clear_device_flags(device, DO_DEVICE_INITIALIZING) };
+        // SAFETY: `DATABASE` protects `DEVICE_OBJECT.NextDevice`.
+        device = unsafe { (*device).NextDevice };
     }
 }
 
@@ -1014,30 +1141,52 @@ pub(crate) unsafe fn mark_driver_devices_initialized(driver: *mut DRIVER_OBJECT)
 pub(crate) fn attach_to_stack(source: &DevPtr<'_>, target: &DevPtr<'_>) -> *mut DEVICE_OBJECT {
     let source = source.as_ptr();
     let target = target.as_ptr();
-    // SAFETY: both `DevPtr`s are live device objects; `check` validates both.
-    unsafe {
-        check(source, "IoAttachDeviceToDeviceStack");
-        check(target, "IoAttachDeviceToDeviceStack");
-        let database = DATABASE.lock();
-        let top = top_locked(target, &database);
-        let flags = (*extra(top)).ExtensionFlags;
-        let top_flags = (*top).Flags.load(core::sync::atomic::Ordering::Acquire);
-        if top_flags & DO_DEVICE_INITIALIZING != 0
-            || flags & DOE_GOING != 0
-            || (*top).StackSize >= MAXIMUM_ATTACH_STACK_SIZE
-        {
-            return core::ptr::null_mut();
-        }
-        (*source).StackSize = (*top).StackSize + 1;
-        (*source).AlignmentRequirement = (*top).AlignmentRequirement;
-        (*source).SectorSize = (*top).SectorSize;
-        (*extra(source)).ExtensionFlags |= flags & DOE_START_PENDING;
-        set_device_flags(source, top_flags & DO_DEVICE_IRP_REQUIRES_EXTENSION);
-        (*top).AttachedDevice = source;
-        (*top).Spare1 = (*top).Spare1.wrapping_add(1);
-        (*extra(source)).AttachedTo = top;
-        top
+    // SAFETY: `source` came from a valid `DevPtr`.
+    unsafe { check(source, "IoAttachDeviceToDeviceStack") };
+    // SAFETY: `target` came from a valid `DevPtr`.
+    unsafe { check(target, "IoAttachDeviceToDeviceStack") };
+    let database = DATABASE.lock();
+    // SAFETY: `target` is a live `DEVICE_OBJECT` under `database`.
+    let top = unsafe { top_locked(target, &database) };
+    // SAFETY: `top` is a live `DEVICE_OBJECT` on `target`'s stack under `database`.
+    let top_ext = unsafe { extra(top) };
+    // SAFETY: `top_ext` is `top`'s live `DEVOBJ_EXTENSION` guarded by `database`.
+    let flags = unsafe { (*top_ext).ExtensionFlags };
+    // SAFETY: `top` is a live `DEVICE_OBJECT`; `Flags` is atomic.
+    let top_flags = unsafe { (*top).Flags.load(core::sync::atomic::Ordering::Acquire) };
+    // SAFETY: `top` is a live `DEVICE_OBJECT` under `database`.
+    let top_stack_size = unsafe { (*top).StackSize };
+    if top_flags & DO_DEVICE_INITIALIZING != 0
+        || flags & DOE_GOING != 0
+        || top_stack_size >= MAXIMUM_ATTACH_STACK_SIZE
+    {
+        return core::ptr::null_mut();
     }
+    // SAFETY: `source` is a live `DEVICE_OBJECT` under `database`.
+    unsafe { (*source).StackSize = top_stack_size + 1 };
+    // SAFETY: `top` is a live `DEVICE_OBJECT` under `database`.
+    let top_align = unsafe { (*top).AlignmentRequirement };
+    // SAFETY: `source` is a live `DEVICE_OBJECT` under `database`.
+    unsafe { (*source).AlignmentRequirement = top_align };
+    // SAFETY: `top` is a live `DEVICE_OBJECT` under `database`.
+    let top_sector = unsafe { (*top).SectorSize };
+    // SAFETY: `source` is a live `DEVICE_OBJECT` under `database`.
+    unsafe { (*source).SectorSize = top_sector };
+    // SAFETY: `source` is a live `DEVICE_OBJECT` under `database`.
+    let source_ext = unsafe { extra(source) };
+    // SAFETY: `source_ext` is `source`'s live `DEVOBJ_EXTENSION` guarded by `database`.
+    unsafe { (*source_ext).ExtensionFlags |= flags & DOE_START_PENDING };
+    // SAFETY: `source` is a live `DEVICE_OBJECT`.
+    unsafe { set_device_flags(source, top_flags & DO_DEVICE_IRP_REQUIRES_EXTENSION) };
+    // SAFETY: `top` is live and `AttachedDevice` is guarded by `database`.
+    unsafe { (*top).AttachedDevice = source };
+    // SAFETY: `top` is live under `database`.
+    let spare1 = unsafe { (*top).Spare1 };
+    // SAFETY: `top` is live under `database`.
+    unsafe { (*top).Spare1 = spare1.wrapping_add(1) };
+    // SAFETY: `source_ext` is `source`'s live `DEVOBJ_EXTENSION` guarded by `database`.
+    unsafe { (*source_ext).AttachedTo = top };
+    top
 }
 
 /// # Safety
@@ -1060,26 +1209,34 @@ pub(crate) unsafe extern "C" fn IoAttachDeviceToDeviceStack(
 /// # Safety
 /// `target` is a live device object with a device attached to it.
 pub(crate) unsafe extern "C" fn IoDetachDevice(target: *mut DEVICE_OBJECT) {
-    // SAFETY: per the contract; `check` validates it.
-    unsafe {
-        check(target, "IoDetachDevice");
-        let unused = {
-            let database = DATABASE.lock();
-            let attached = (*target).AttachedDevice;
-            if attached.is_null() {
-                debug::bugcheck(format_args!(
-                    "IoDetachDevice: nothing is attached to {target:p}"
-                ));
-            }
-            (*extra(attached)).AttachedTo = core::ptr::null_mut();
-            (*target).AttachedDevice = core::ptr::null_mut();
-            ((*extra(target)).ExtensionFlags & DOE_DELETE_PENDING != 0
-                && (*target).ReferenceCount == 0)
-                .then_some(database)
-        };
-        if let Some(database) = unused {
-            complete_delete(target, database);
+    // SAFETY: `target` is a live `DEVICE_OBJECT` per caller contract.
+    unsafe { check(target, "IoDetachDevice") };
+    let unused = {
+        let database = DATABASE.lock();
+        // SAFETY: `target` is live and `AttachedDevice` is guarded by `database`.
+        let attached = unsafe { (*target).AttachedDevice };
+        if attached.is_null() {
+            debug::bugcheck(format_args!(
+                "IoDetachDevice: nothing is attached to {target:p}"
+            ));
         }
+        // SAFETY: `attached` is a live `DEVICE_OBJECT` attached above `target`.
+        let attached_ext = unsafe { extra(attached) };
+        // SAFETY: `attached_ext` is `attached`'s live `DEVOBJ_EXTENSION` guarded by `database`.
+        unsafe { (*attached_ext).AttachedTo = core::ptr::null_mut() };
+        // SAFETY: `target` is live and `AttachedDevice` is guarded by `database`.
+        unsafe { (*target).AttachedDevice = core::ptr::null_mut() };
+        // SAFETY: `target` is live under `database`.
+        let target_ext = unsafe { extra(target) };
+        // SAFETY: `target_ext` is `target`'s live `DEVOBJ_EXTENSION` guarded by `database`.
+        let delete_pending = unsafe { (*target_ext).ExtensionFlags } & DOE_DELETE_PENDING != 0;
+        // SAFETY: `target` is live and `ReferenceCount` belongs to `database`.
+        let unreferenced = unsafe { (*target).ReferenceCount } == 0;
+        (delete_pending && unreferenced).then_some(database)
+    };
+    if let Some(database) = unused {
+        // SAFETY: `target` is delete-pending, unreferenced, and just detached under `database`.
+        unsafe { complete_delete(target, database) };
     }
 }
 
@@ -1092,16 +1249,18 @@ pub(crate) unsafe extern "C" fn IoDetachDevice(target: *mut DEVICE_OBJECT) {
 pub(crate) unsafe extern "C" fn IoGetLowerDeviceObject(
     device: *mut DEVICE_OBJECT,
 ) -> *mut DEVICE_OBJECT {
-    // SAFETY: per the contract; the stack chain belongs to `DATABASE`.
-    unsafe {
-        check(device, "IoGetLowerDeviceObject");
-        let _database = DATABASE.lock();
-        let lower = (*extra(device)).AttachedTo;
-        if !lower.is_null() {
-            object::object::reference(lower.cast());
-        }
-        lower
+    // SAFETY: `device` is a live `DEVICE_OBJECT` per caller contract.
+    unsafe { check(device, "IoGetLowerDeviceObject") };
+    let _database = DATABASE.lock();
+    // SAFETY: `device` is live under `DATABASE`.
+    let ext = unsafe { extra(device) };
+    // SAFETY: `ext` is `device`'s live `DEVOBJ_EXTENSION` guarded by `DATABASE`.
+    let lower = unsafe { (*ext).AttachedTo };
+    if !lower.is_null() {
+        // SAFETY: `lower` is a live `DEVICE_OBJECT` pinned by the stack under `DATABASE`.
+        unsafe { object::object::reference(lower.cast()) };
     }
+    lower
 }
 
 /// [`IoEnumerateDeviceObjectList`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ioenumeratedeviceobjectlist):
@@ -1127,26 +1286,31 @@ pub(crate) unsafe extern "C" fn IoEnumerateDeviceObjectList(
     } else {
         list_size as usize / size_of::<*mut DEVICE_OBJECT>()
     };
-    // SAFETY: per the contract; `DriverObject.DeviceObject` list belongs to `DATABASE`.
-    unsafe {
-        let _database = DATABASE.lock();
-        let mut count = 0u32;
-        let mut cur = (*driver).DeviceObject;
-        while !cur.is_null() {
-            count += 1;
-            cur = (*cur).NextDevice;
-        }
-        actual.write_unaligned(count);
-        let to_copy = capacity.min(count as usize);
-        let mut cur = (*driver).DeviceObject;
-        for idx in 0..to_copy {
-            object::object::reference(cur.cast());
-            list.add(idx).write_unaligned(cur);
-            cur = (*cur).NextDevice;
-        }
-        if capacity < count as usize {
-            return STATUS_BUFFER_TOO_SMALL;
-        }
+    let _database = DATABASE.lock();
+    let mut count = 0u32;
+    // SAFETY: `driver` is live and `DRIVER_OBJECT.DeviceObject` belongs to `DATABASE`.
+    let mut cur = unsafe { (*driver).DeviceObject };
+    while !cur.is_null() {
+        count += 1;
+        // SAFETY: `cur` is a live `DEVICE_OBJECT` on `driver`'s list under `DATABASE`.
+        cur = unsafe { (*cur).NextDevice };
+    }
+    // SAFETY: non-null `actual` is writable per caller contract.
+    unsafe { actual.write_unaligned(count) };
+    let to_copy = capacity.min(count as usize);
+    // SAFETY: `driver` is live and `DRIVER_OBJECT.DeviceObject` belongs to `DATABASE`.
+    let mut cur = unsafe { (*driver).DeviceObject };
+    for idx in 0..to_copy {
+        // SAFETY: `cur` is a live OB `DEVICE_TYPE` object on `driver`'s list under `DATABASE`.
+        unsafe { object::object::reference(cur.cast()) };
+        let dst = list.wrapping_add(idx);
+        // SAFETY: `idx < to_copy <= capacity` lies within caller's writable `list` buffer.
+        unsafe { dst.write_unaligned(cur) };
+        // SAFETY: `cur` is a live `DEVICE_OBJECT` on `driver`'s list under `DATABASE`.
+        cur = unsafe { (*cur).NextDevice };
+    }
+    if capacity < count as usize {
+        return STATUS_BUFFER_TOO_SMALL;
     }
     STATUS_SUCCESS
 }
@@ -1154,13 +1318,11 @@ pub(crate) unsafe extern "C" fn IoEnumerateDeviceObjectList(
 /// Return an owned reference to the highest-level device attached to `device`.
 pub(crate) fn attached_device_ref(device: &DevPtr<'_>) -> object::object::ObRef<DEVICE_OBJECT> {
     let raw = device.as_ptr();
-    // SAFETY: `device` is a valid `DevPtr`; `top_locked` walks `AttachedDevice`
-    // under `DATABASE` and references the top before releasing the lock.
-    unsafe {
-        let database = DATABASE.lock();
-        let top = top_locked(raw, &database);
-        object::object::ObRef::<DEVICE_OBJECT>::new_typed(top)
-    }
+    let database = DATABASE.lock();
+    // SAFETY: `raw` is a live `DEVICE_OBJECT` under `database`.
+    let top = unsafe { top_locked(raw, &database) };
+    // SAFETY: `top` is a live `DEVICE_OBJECT` on `raw`'s stack under `database`.
+    unsafe { object::object::ObRef::<DEVICE_OBJECT>::new_typed(top) }
 }
 
 /// [`IoGetAttachedDeviceReference`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iogetattacheddevicereference):
@@ -1188,12 +1350,11 @@ pub(crate) unsafe extern "C" fn IoGetAttachedDeviceReference(
 pub(crate) unsafe extern "C" fn IoGetAttachedDevice(
     device: *mut DEVICE_OBJECT,
 ) -> *mut DEVICE_OBJECT {
-    // SAFETY: per the contract.
-    unsafe {
-        check(device, "IoGetAttachedDevice");
-        let database = DATABASE.lock();
-        top_locked(device, &database)
-    }
+    // SAFETY: `device` is a live `DEVICE_OBJECT` per caller contract.
+    unsafe { check(device, "IoGetAttachedDevice") };
+    let database = DATABASE.lock();
+    // SAFETY: `device` is a live `DEVICE_OBJECT` under `database`.
+    unsafe { top_locked(device, &database) }
 }
 
 /// [`IoAttachDeviceToDeviceStackSafe`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ioattachdevicetodevicestacksafe):
@@ -1234,28 +1395,32 @@ pub(crate) unsafe extern "C" fn IoGetBaseFileSystemDeviceObject(
     if file_object.is_null() {
         return core::ptr::null_mut();
     }
-    // SAFETY: per the contract; read `(*dev).Vpb` under `VPB_LOCK` so a
-    // concurrent `dismount_raw` cannot swap and free `dev_vpb` mid-read.
-    unsafe {
-        let vpb = (*file_object).Vpb.cast::<VPB>();
-        if !vpb.is_null() && !(*vpb).DeviceObject.is_null() {
-            return (*vpb).DeviceObject;
+    // SAFETY: `file_object` is a live `FILE_OBJECT` per caller contract.
+    let vpb = unsafe { (*file_object).Vpb }.cast::<VPB>();
+    if !vpb.is_null() {
+        // SAFETY: `vpb` is a live VPB referenced by `file_object`.
+        let fs_dev = unsafe { (*vpb).DeviceObject };
+        if !fs_dev.is_null() {
+            return fs_dev;
         }
-        let dev = (*file_object).DeviceObject;
-        if !dev.is_null() {
-            let _lock = super::mount::lock_vpb();
-            let dev_vpb = (*dev).Vpb.cast::<VPB>();
-            let fs_dev = if !dev_vpb.is_null() && !(*dev_vpb).DeviceObject.is_null() {
-                (*dev_vpb).DeviceObject
-            } else {
-                core::ptr::null_mut()
-            };
+    }
+    // SAFETY: `file_object` is a live `FILE_OBJECT` per caller contract.
+    let dev = unsafe { (*file_object).DeviceObject };
+    if !dev.is_null() {
+        // Read `(*dev).Vpb` under `VPB_LOCK` so a concurrent `dismount_raw`
+        // cannot swap and free `dev_vpb` mid-read.
+        let _lock = super::mount::lock_vpb();
+        // SAFETY: `dev` is a live `DEVICE_OBJECT` and `VPB_LOCK` guards `Vpb`.
+        let dev_vpb = unsafe { (*dev).Vpb }.cast::<VPB>();
+        if !dev_vpb.is_null() {
+            // SAFETY: `dev_vpb` stays live while `VPB_LOCK` is held.
+            let fs_dev = unsafe { (*dev_vpb).DeviceObject };
             if !fs_dev.is_null() {
                 return fs_dev;
             }
         }
-        dev
     }
+    dev
 }
 
 /// [`IoGetDiskDeviceObject`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-iogetdiskdeviceobject):
@@ -1271,37 +1436,44 @@ pub(crate) unsafe extern "C" fn IoGetDiskDeviceObject(
     if file_system_device.is_null() || disk_device.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    // SAFETY: per the contract; synchronize `VPB` lookup under `VPB_LOCK`
-    // and check `DeviceObjectExtension->Vpb` (mounted FS volume device) before
-    // falling back to `DeviceObject->Vpb`.
-    unsafe {
-        let real = {
-            let _lock = super::mount::lock_vpb();
-            let ext = (*file_system_device).DeviceObjectExtension;
-            let ext_vpb = if !ext.is_null() {
-                (*ext).Vpb.cast::<VPB>()
-            } else {
-                core::ptr::null_mut()
-            };
-            let vpb = if !ext_vpb.is_null() {
-                ext_vpb
-            } else {
-                (*file_system_device).Vpb.cast::<VPB>()
-            };
-            if vpb.is_null() || (*vpb).RealDevice.is_null() {
-                core::ptr::null_mut()
-            } else {
-                let real = (*vpb).RealDevice;
-                object::object::reference(real.cast());
-                real
-            }
+    // Synchronize `VPB` lookup under `VPB_LOCK` and check
+    // `DeviceObjectExtension->Vpb` (mounted FS volume device) before falling
+    // back to `DeviceObject->Vpb`.
+    let real = {
+        let _lock = super::mount::lock_vpb();
+        // SAFETY: `file_system_device` is a live `DEVICE_OBJECT` per caller contract.
+        let ext = unsafe { (*file_system_device).DeviceObjectExtension };
+        let ext_vpb = if !ext.is_null() {
+            // SAFETY: `ext` is `file_system_device`'s live `DEVOBJ_EXTENSION` under `VPB_LOCK`.
+            unsafe { (*ext).Vpb }.cast::<VPB>()
+        } else {
+            core::ptr::null_mut()
         };
-        if real.is_null() {
-            disk_device.write_unaligned(core::ptr::null_mut());
-            return STATUS_INVALID_PARAMETER;
+        let vpb = if !ext_vpb.is_null() {
+            ext_vpb
+        } else {
+            // SAFETY: `file_system_device` is live and `Vpb` is guarded by `VPB_LOCK`.
+            unsafe { (*file_system_device).Vpb }.cast::<VPB>()
+        };
+        if vpb.is_null() {
+            core::ptr::null_mut()
+        } else {
+            // SAFETY: `vpb` stays live while `VPB_LOCK` is held.
+            let real = unsafe { (*vpb).RealDevice };
+            if !real.is_null() {
+                // SAFETY: `real` is a live OB `DEVICE_TYPE` object pinned by `vpb` under `VPB_LOCK`.
+                unsafe { object::object::reference(real.cast()) };
+            }
+            real
         }
-        disk_device.write_unaligned(real);
+    };
+    if real.is_null() {
+        // SAFETY: non-null `disk_device` is writable per caller contract.
+        unsafe { disk_device.write_unaligned(core::ptr::null_mut()) };
+        return STATUS_INVALID_PARAMETER;
     }
+    // SAFETY: non-null `disk_device` is writable per caller contract.
+    unsafe { disk_device.write_unaligned(real) };
     STATUS_SUCCESS
 }
 
@@ -1320,28 +1492,35 @@ pub(crate) unsafe extern "C" fn IoAdjustStackSizeForRedirection(
     if source.is_null() || target.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    // SAFETY: per the contract.
-    unsafe {
+    let did = {
         let _database = DATABASE.lock();
-        let need = (*target).StackSize;
-        let did = if (*source).StackSize < need {
-            (*source).StackSize = need;
-            let mut cur = (*source).AttachedDevice;
+        // SAFETY: `target` is a live `DEVICE_OBJECT` under `DATABASE`.
+        let need = unsafe { (*target).StackSize };
+        // SAFETY: `source` is a live `DEVICE_OBJECT` under `DATABASE`.
+        if unsafe { (*source).StackSize } < need {
+            // SAFETY: `source` is a live `DEVICE_OBJECT` under `DATABASE`.
+            unsafe { (*source).StackSize = need };
+            // SAFETY: `source` is live and `AttachedDevice` belongs to `DATABASE`.
+            let mut cur = unsafe { (*source).AttachedDevice };
             let mut size = need;
             while !cur.is_null() {
                 size = size.saturating_add(1);
-                if (*cur).StackSize < size {
-                    (*cur).StackSize = size;
+                // SAFETY: `cur` is a live `DEVICE_OBJECT` on `source`'s stack under `DATABASE`.
+                if unsafe { (*cur).StackSize } < size {
+                    // SAFETY: `cur` is a live `DEVICE_OBJECT` under `DATABASE`.
+                    unsafe { (*cur).StackSize = size };
                 }
-                cur = (*cur).AttachedDevice;
+                // SAFETY: `cur` is live and `AttachedDevice` belongs to `DATABASE`.
+                cur = unsafe { (*cur).AttachedDevice };
             }
             1u8
         } else {
             0u8
-        };
-        if !adjusted.is_null() {
-            adjusted.write(did);
         }
+    };
+    if !adjusted.is_null() {
+        // SAFETY: non-null `adjusted` is writable per caller contract.
+        unsafe { adjusted.write(did) };
     }
     STATUS_SUCCESS
 }
@@ -1349,17 +1528,22 @@ pub(crate) unsafe extern "C" fn IoAdjustStackSizeForRedirection(
 /// Return a referenced handle to the bottom (lowest) device in `dev`'s stack.
 pub(crate) fn attachment_base_ref(dev: &DevPtr<'_>) -> object::object::ObRef<DEVICE_OBJECT> {
     let device = dev.as_ptr();
-    // SAFETY: `dev` is a live `DEVICE_OBJECT`; `check` validates it and
-    // `DATABASE` stabilizes `AttachedTo`.
-    unsafe {
-        check(device, "IoGetDeviceAttachmentBaseRef");
-        let _database = DATABASE.lock();
-        let mut base = device;
-        while !(*extra(base)).AttachedTo.is_null() {
-            base = (*extra(base)).AttachedTo;
+    // SAFETY: `dev` guarantees `device` is a live `DEVICE_OBJECT`.
+    unsafe { check(device, "IoGetDeviceAttachmentBaseRef") };
+    let _database = DATABASE.lock();
+    let mut base = device;
+    loop {
+        // SAFETY: `base` is a live `DEVICE_OBJECT` under `DATABASE`.
+        let ext = unsafe { extra(base) };
+        // SAFETY: `ext` is `base`'s live `DEVOBJ_EXTENSION` guarded by `DATABASE`.
+        let lower = unsafe { (*ext).AttachedTo };
+        if lower.is_null() {
+            break;
         }
-        object::object::ObRef::new_typed(base)
+        base = lower;
     }
+    // SAFETY: `base` is a live `DEVICE_OBJECT` on `dev`'s stack under `DATABASE`.
+    unsafe { object::object::ObRef::new_typed(base) }
 }
 
 /// [`IoGetDeviceAttachmentBaseRef`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-iogetdeviceattachmentbaseref):
@@ -1386,14 +1570,14 @@ pub(crate) unsafe extern "C" fn IoGetDeviceAttachmentBaseRef(
 /// pointer reference).
 pub(crate) unsafe fn reference_unless_deleted(device: *mut DEVICE_OBJECT) -> bool {
     let _database = DATABASE.lock();
-    // SAFETY: per the contract; the mark and the count belong to the
-    // lock. The private block is part of the device's own allocation.
-    unsafe {
-        if (*extra(device)).ExtensionFlags & (DOE_GOING | DOE_START_PENDING) != 0 {
-            return false;
-        }
-        (*device).ReferenceCount += 1;
+    // SAFETY: `device` is a live `DEVICE_OBJECT` with its extension in the same block.
+    let ext = unsafe { extra(device) };
+    // SAFETY: `ext` is `device`'s live `DEVOBJ_EXTENSION` guarded by `DATABASE`.
+    if unsafe { (*ext).ExtensionFlags } & (DOE_GOING | DOE_START_PENDING) != 0 {
+        return false;
     }
+    // SAFETY: `device` is live and `ReferenceCount` belongs to `DATABASE`.
+    unsafe { (*device).ReferenceCount += 1 };
     true
 }
 
@@ -1403,7 +1587,7 @@ pub(crate) unsafe fn reference_unless_deleted(device: *mut DEVICE_OBJECT) -> boo
 /// `device` must be a live device object.
 pub(crate) unsafe fn reference(device: *mut DEVICE_OBJECT) {
     let _database = DATABASE.lock();
-    // SAFETY: per the contract; the count belongs to the lock.
+    // SAFETY: `device` is live and `ReferenceCount` belongs to `DATABASE`.
     unsafe { (*device).ReferenceCount += 1 };
 }
 
@@ -1414,16 +1598,14 @@ pub(crate) unsafe fn reference(device: *mut DEVICE_OBJECT) {
 /// `pdo` must be a live device object.
 pub(crate) unsafe fn stack_has_references(pdo: *mut DEVICE_OBJECT) -> bool {
     let _database = DATABASE.lock();
-    // SAFETY: per the contract; the attachment chain and ReferenceCount belong
-    // to the device database lock.
-    unsafe {
-        let mut at = pdo;
-        while !at.is_null() {
-            if (*at).ReferenceCount > 0 {
-                return true;
-            }
-            at = (*at).AttachedDevice;
+    let mut at = pdo;
+    while !at.is_null() {
+        // SAFETY: `at` is a live `DEVICE_OBJECT` on `pdo`'s stack under `DATABASE`.
+        if unsafe { (*at).ReferenceCount } > 0 {
+            return true;
         }
+        // SAFETY: `at` is live and `AttachedDevice` belongs to `DATABASE`.
+        at = unsafe { (*at).AttachedDevice };
     }
     false
 }
@@ -1435,23 +1617,30 @@ pub(crate) unsafe fn stack_has_references(pdo: *mut DEVICE_OBJECT) -> bool {
 /// `device` must be a live device object the caller holds a reference
 /// on, which it gives up.
 pub(crate) unsafe fn dereference(device: *mut DEVICE_OBJECT) {
-    // SAFETY: per the contract. Nothing of the device is read after the
-    // lock is dropped unless this call is the one to free it.
-    unsafe {
-        let (became_zero, last) = {
-            let database = DATABASE.lock();
-            (*device).ReferenceCount -= 1;
-            let zero = (*device).ReferenceCount == 0;
-            let deleting = (zero && (*extra(device)).ExtensionFlags & DOE_DELETE_PENDING != 0)
-                .then_some(database);
-            (zero, deleting)
+    // Nothing of `device` is read after `DATABASE` is dropped unless this call
+    // is the one to free it.
+    let (became_zero, last) = {
+        let database = DATABASE.lock();
+        // SAFETY: `device` is live and `ReferenceCount` belongs to `database`.
+        unsafe { (*device).ReferenceCount -= 1 };
+        // SAFETY: `device` is live and `ReferenceCount` belongs to `database`.
+        let zero = unsafe { (*device).ReferenceCount } == 0;
+        let deleting = if zero {
+            // SAFETY: `device` is live under `database`.
+            let ext = unsafe { extra(device) };
+            // SAFETY: `ext` is `device`'s live `DEVOBJ_EXTENSION` guarded by `database`.
+            (unsafe { (*ext).ExtensionFlags } & DOE_DELETE_PENDING != 0).then_some(database)
+        } else {
+            None
         };
-        if let Some(database) = last {
-            complete_delete(device, database);
-        }
-        if became_zero {
-            crate::pnp::engine::device_unreferenced();
-        }
+        (zero, deleting)
+    };
+    if let Some(database) = last {
+        // SAFETY: `device` is delete-pending with `ReferenceCount == 0` under `database`.
+        unsafe { complete_delete(device, database) };
+    }
+    if became_zero {
+        crate::pnp::engine::device_unreferenced();
     }
 }
 
@@ -1496,12 +1685,16 @@ unsafe extern "C" fn io_timer_dpc(
     if block.is_null() {
         return;
     }
-    // SAFETY: `block` stays alive until `destroy_timer` cancels its timer and
-    // flushes DPCs.
-    let (active, device, routine, context) = unsafe {
-        let st = (*block).state.lock();
-        (st.active, (*block).device, st.routine, st.context)
+    let state_ptr = block
+        .wrapping_byte_add(core::mem::offset_of!(IoTimerBlock, state))
+        .cast::<SpinLock<IoTimerState>>();
+    let (active, routine, context) = {
+        // SAFETY: `block` stays alive until `destroy_timer` cancels its timer and flushes DPCs.
+        let st = unsafe { &*state_ptr }.lock();
+        (st.active, st.routine, st.context)
     };
+    // SAFETY: `block.device` is immutable for the lifetime of `IoTimerBlock`.
+    let device = unsafe { (*block).device };
     if active {
         use crate::kcore::seh::{DriverCall, Guard};
         // SAFETY: invoking driver's registered `IO_TIMER_ROUTINE` at DISPATCH_LEVEL
@@ -1516,15 +1709,23 @@ unsafe extern "C" fn io_timer_dpc(
 /// `device` is a live `DEVICE_OBJECT` being deleted.
 unsafe fn destroy_timer(device: *mut DEVICE_OBJECT) {
     // SAFETY: caller owns exclusive teardown of `device`.
-    unsafe {
-        let block = (*device).Timer.cast::<IoTimerBlock>();
-        if !block.is_null() {
-            (*block).state.lock().active = false;
-            crate::kcore::timer::cancel_and_settle(&raw mut (*block).ktimer);
-            crate::kcore::dpc::flush();
-            (*device).Timer = core::ptr::null_mut();
-            pool::free(block.cast()).ok();
-        }
+    let block = unsafe { (*device).Timer }.cast::<IoTimerBlock>();
+    if !block.is_null() {
+        let state_ptr = block
+            .wrapping_byte_add(core::mem::offset_of!(IoTimerBlock, state))
+            .cast::<SpinLock<IoTimerState>>();
+        // SAFETY: `block` is live until freed below.
+        unsafe { &*state_ptr }.lock().active = false;
+        let ktimer = block
+            .wrapping_byte_add(core::mem::offset_of!(IoTimerBlock, ktimer))
+            .cast::<nk_ntabi::ke::KTIMER>();
+        // SAFETY: `ktimer` was initialized in `IoInitializeTimer` and `block` is live.
+        unsafe { crate::kcore::timer::cancel_and_settle(ktimer) };
+        crate::kcore::dpc::flush();
+        // SAFETY: caller owns exclusive teardown of `device`.
+        unsafe { (*device).Timer = core::ptr::null_mut() };
+        // SAFETY: timer is cancelled and DPCs flushed; `block` is uniquely owned here.
+        unsafe { pool::free(block.cast()) }.ok();
     }
 }
 
@@ -1545,30 +1746,43 @@ pub(crate) unsafe extern "C" fn IoInitializeTimer(
     if device.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    // SAFETY: per caller contract.
-    unsafe {
-        check(device, "IoInitializeTimer");
-        let existing = (*device).Timer.cast::<IoTimerBlock>();
-        if !existing.is_null() {
-            let mut st = (*existing).state.lock();
-            st.routine = crate::kcore::seh::DriverFn::some(routine);
-            st.context = context;
-            return STATUS_SUCCESS;
-        }
+    // SAFETY: `device` is a live `DEVICE_OBJECT` per caller contract.
+    unsafe { check(device, "IoInitializeTimer") };
+    // SAFETY: `device` is a live `DEVICE_OBJECT` per caller contract.
+    let existing = unsafe { (*device).Timer }.cast::<IoTimerBlock>();
+    if !existing.is_null() {
+        let state_ptr = existing
+            .wrapping_byte_add(core::mem::offset_of!(IoTimerBlock, state))
+            .cast::<SpinLock<IoTimerState>>();
+        // SAFETY: `existing` is a live `IoTimerBlock` attached to `device`.
+        let mut st = unsafe { &*state_ptr }.lock();
+        st.routine = crate::kcore::seh::DriverFn::some(routine);
+        st.context = context;
+        return STATUS_SUCCESS;
     }
     let raw = pool::alloc_zeroed(size_of::<IoTimerBlock>(), TAG_IO_TIMER).cast::<IoTimerBlock>();
     if raw.is_null() {
         return STATUS_INSUFFICIENT_RESOURCES;
     }
-    // SAFETY: freshly allocated `IoTimerBlock`.
+    let ktimer_uninit = raw
+        .wrapping_byte_add(core::mem::offset_of!(IoTimerBlock, ktimer))
+        .cast::<core::mem::MaybeUninit<nk_ntabi::ke::KTIMER>>();
+    // SAFETY: `raw` is a freshly allocated exclusive `IoTimerBlock`.
+    let ktimer_ref = unsafe { &mut *ktimer_uninit };
+    crate::kcore::timer::initialize(ktimer_ref, 0);
+    let dpc_ptr = raw
+        .wrapping_byte_add(core::mem::offset_of!(IoTimerBlock, dpc))
+        .cast::<nk_ntabi::ke::KDPC>();
+    // SAFETY: `dpc_ptr` points to the unexposed `dpc` slot in the fresh `IoTimerBlock`.
+    unsafe { crate::kcore::dpc::initialize(dpc_ptr, Some(io_timer_dpc), raw.cast()) };
+    // SAFETY: `raw` is a freshly allocated exclusive `IoTimerBlock`.
+    unsafe { (*raw).device = device };
+    let state_slot = raw
+        .wrapping_byte_add(core::mem::offset_of!(IoTimerBlock, state))
+        .cast::<SpinLock<IoTimerState>>();
+    // SAFETY: `state_slot` is writable inside the freshly allocated `IoTimerBlock`.
     unsafe {
-        crate::kcore::timer::initialize(
-            &mut *(&raw mut (*raw).ktimer).cast::<core::mem::MaybeUninit<_>>(),
-            0,
-        );
-        crate::kcore::dpc::initialize(&raw mut (*raw).dpc, Some(io_timer_dpc), raw.cast());
-        (*raw).device = device;
-        (&raw mut (*raw).state).write(SpinLock::new(
+        state_slot.write(SpinLock::new(
             Rank::TableLeaf,
             IoTimerState {
                 routine: crate::kcore::seh::DriverFn::some(routine),
@@ -1576,8 +1790,9 @@ pub(crate) unsafe extern "C" fn IoInitializeTimer(
                 active: false,
             },
         ));
-        (*device).Timer = raw.cast();
     }
+    // SAFETY: `device` is a live `DEVICE_OBJECT` per caller contract.
+    unsafe { (*device).Timer = raw.cast() };
     STATUS_SUCCESS
 }
 
@@ -1591,31 +1806,44 @@ pub(crate) unsafe extern "C" fn IoStartTimer(device: *mut DEVICE_OBJECT) {
     if device.is_null() {
         return;
     }
-    // SAFETY: per caller contract.
-    unsafe {
-        let block = (*device).Timer.cast::<IoTimerBlock>();
-        if block.is_null() {
-            return;
-        }
-        let should_arm = {
-            let mut st = (*block).state.lock();
-            let was = st.active;
-            st.active = true;
-            !was
-        };
-        if should_arm {
-            let _ = crate::kcore::timer::set(
-                &raw mut (*block).ktimer,
+    // SAFETY: `device` is a live `DEVICE_OBJECT` per caller contract.
+    let block = unsafe { (*device).Timer }.cast::<IoTimerBlock>();
+    if block.is_null() {
+        return;
+    }
+    let state_ptr = block
+        .wrapping_byte_add(core::mem::offset_of!(IoTimerBlock, state))
+        .cast::<SpinLock<IoTimerState>>();
+    let should_arm = {
+        // SAFETY: `block` is a live `IoTimerBlock` attached to `device`.
+        let mut st = unsafe { &*state_ptr }.lock();
+        let was = st.active;
+        st.active = true;
+        !was
+    };
+    if should_arm {
+        let ktimer = block
+            .wrapping_byte_add(core::mem::offset_of!(IoTimerBlock, ktimer))
+            .cast::<nk_ntabi::ke::KTIMER>();
+        let dpc = block
+            .wrapping_byte_add(core::mem::offset_of!(IoTimerBlock, dpc))
+            .cast::<nk_ntabi::ke::KDPC>();
+        // SAFETY: `ktimer` and `dpc` were initialized in `IoInitializeTimer` and `block` is live.
+        let _ = unsafe {
+            crate::kcore::timer::set(
+                ktimer,
                 -10_000_000, // 1 second relative
                 1000,        // 1000 ms period
-                &raw mut (*block).dpc,
-            );
-            // Re-check `active` under lock: if `IoStopTimer` raced after we
-            // dropped `state.lock()` and before `timer::set` armed the timer,
-            // cancel the newly armed timer now so it does not tick forever.
-            if !(*block).state.lock().active {
-                let _ = crate::kcore::timer::cancel(&raw mut (*block).ktimer);
-            }
+                dpc,
+            )
+        };
+        // Re-check `active` under lock: if `IoStopTimer` raced after we
+        // dropped `state.lock()` and before `timer::set` armed the timer,
+        // cancel the newly armed timer now so it does not tick forever.
+        // SAFETY: `block` is a live `IoTimerBlock` attached to `device`.
+        if !unsafe { &*state_ptr }.lock().active {
+            // SAFETY: `ktimer` is an initialized timer in live `block`.
+            let _ = unsafe { crate::kcore::timer::cancel(ktimer) };
         }
     }
 }
@@ -1630,13 +1858,19 @@ pub(crate) unsafe extern "C" fn IoStopTimer(device: *mut DEVICE_OBJECT) {
     if device.is_null() {
         return;
     }
-    // SAFETY: per caller contract.
-    unsafe {
-        let block = (*device).Timer.cast::<IoTimerBlock>();
-        if block.is_null() {
-            return;
-        }
-        (*block).state.lock().active = false;
-        let _ = crate::kcore::timer::cancel(&raw mut (*block).ktimer);
+    // SAFETY: `device` is a live `DEVICE_OBJECT` per caller contract.
+    let block = unsafe { (*device).Timer }.cast::<IoTimerBlock>();
+    if block.is_null() {
+        return;
     }
+    let state_ptr = block
+        .wrapping_byte_add(core::mem::offset_of!(IoTimerBlock, state))
+        .cast::<SpinLock<IoTimerState>>();
+    // SAFETY: `block` is a live `IoTimerBlock` attached to `device`.
+    unsafe { &*state_ptr }.lock().active = false;
+    let ktimer = block
+        .wrapping_byte_add(core::mem::offset_of!(IoTimerBlock, ktimer))
+        .cast::<nk_ntabi::ke::KTIMER>();
+    // SAFETY: `ktimer` is an initialized timer in live `block`.
+    let _ = unsafe { crate::kcore::timer::cancel(ktimer) };
 }

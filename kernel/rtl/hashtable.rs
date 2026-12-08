@@ -19,6 +19,7 @@ use crate::executive::list;
 use crate::memory::pool::{self, PoolBox};
 use alloc::vec::Vec;
 use core::ffi::c_void;
+use core::mem::offset_of;
 use core::ptr::{NonNull, null_mut};
 use nk_ntabi::ke::LIST_ENTRY;
 use nk_ntabi::rtl::{
@@ -41,7 +42,7 @@ impl Chunk {
         let raw = NonNull::new(pool::alloc(bytes, TAG).cast::<LIST_ENTRY>())?;
         for i in 0..CHUNK_SIZE {
             // SAFETY: `raw` is a fresh pool block holding `CHUNK_SIZE` `LIST_ENTRY`s.
-            unsafe { list::init_head(raw.as_ptr().add(i)) };
+            unsafe { list::init_head(raw.as_ptr().wrapping_add(i)) };
         }
         Some(Self(raw))
     }
@@ -73,8 +74,13 @@ struct Directory {
 /// `table` is a live hash table created by `RtlCreateHashTable*`, with no
 /// concurrent mutable borrow of its `Directory`.
 unsafe fn with_dir<R>(table: *const RTL_DYNAMIC_HASH_TABLE, f: impl FnOnce(&Directory) -> R) -> R {
-    // SAFETY: per the contract, `Directory` is a live `PoolBox<Directory>` pointer.
-    let dir = unsafe { &*(&raw const (*table).Directory).read().cast::<Directory>() };
+    let dir_slot = table
+        .wrapping_byte_add(offset_of!(RTL_DYNAMIC_HASH_TABLE, Directory))
+        .cast::<*mut c_void>();
+    // SAFETY: caller guarantees `table` is a live `RTL_DYNAMIC_HASH_TABLE`.
+    let dir_ptr = unsafe { dir_slot.read() }.cast::<Directory>();
+    // SAFETY: `Directory` is a live `PoolBox<Directory>` with no concurrent mutable borrow.
+    let dir = unsafe { &*dir_ptr };
     f(dir)
 }
 
@@ -86,8 +92,13 @@ unsafe fn with_dir_mut<R>(
     table: *mut RTL_DYNAMIC_HASH_TABLE,
     f: impl FnOnce(&mut Directory) -> R,
 ) -> R {
-    // SAFETY: per the contract, `Directory` is a live `PoolBox<Directory>` pointer.
-    let dir = unsafe { &mut *(&raw const (*table).Directory).read().cast::<Directory>() };
+    let dir_slot = table
+        .wrapping_byte_add(offset_of!(RTL_DYNAMIC_HASH_TABLE, Directory))
+        .cast::<*mut c_void>();
+    // SAFETY: caller guarantees `table` is a live `RTL_DYNAMIC_HASH_TABLE`.
+    let dir_ptr = unsafe { dir_slot.read() }.cast::<Directory>();
+    // SAFETY: `Directory` is a live `PoolBox<Directory>` and caller holds exclusive access.
+    let dir = unsafe { &mut *dir_ptr };
     f(dir)
 }
 
@@ -112,16 +123,24 @@ unsafe fn bucket_head(table: *const RTL_DYNAMIC_HASH_TABLE, index: u32) -> *mut 
 /// # Safety
 /// `table` is live.
 unsafe fn bucket_for(table: *const RTL_DYNAMIC_HASH_TABLE, signature: usize) -> *mut LIST_ENTRY {
-    // SAFETY: per the contract.
-    unsafe {
-        let idx = hashtable::bucket_index(
-            signature,
-            (&raw const (*table).Shift).read(),
-            (&raw const (*table).DivisorMask).read(),
-            (&raw const (*table).Pivot).read(),
-        );
-        bucket_head(table, idx)
-    }
+    let shift_slot = table
+        .wrapping_byte_add(offset_of!(RTL_DYNAMIC_HASH_TABLE, Shift))
+        .cast::<u32>();
+    // SAFETY: caller guarantees `table` is a live `RTL_DYNAMIC_HASH_TABLE`.
+    let shift = unsafe { shift_slot.read() };
+    let mask_slot = table
+        .wrapping_byte_add(offset_of!(RTL_DYNAMIC_HASH_TABLE, DivisorMask))
+        .cast::<u32>();
+    // SAFETY: caller guarantees `table` is a live `RTL_DYNAMIC_HASH_TABLE`.
+    let divisor_mask = unsafe { mask_slot.read() };
+    let pivot_slot = table
+        .wrapping_byte_add(offset_of!(RTL_DYNAMIC_HASH_TABLE, Pivot))
+        .cast::<u32>();
+    // SAFETY: caller guarantees `table` is a live `RTL_DYNAMIC_HASH_TABLE`.
+    let pivot = unsafe { pivot_slot.read() };
+    let idx = hashtable::bucket_index(signature, shift, divisor_mask, pivot);
+    // SAFETY: caller guarantees `table` is live and `idx < TableSize`.
+    unsafe { bucket_head(table, idx) }
 }
 
 /// Whether `head` contains at least one non-sentinel entry (`Signature != 0`).
@@ -129,16 +148,25 @@ unsafe fn bucket_for(table: *const RTL_DYNAMIC_HASH_TABLE, signature: usize) -> 
 /// # Safety
 /// `head` is a valid circular bucket chain head.
 unsafe fn bucket_has_entries(head: *mut LIST_ENTRY) -> bool {
-    // SAFETY: per the contract.
-    unsafe {
-        let mut cur = (&raw const (*head).Flink).read();
-        while cur != head {
-            let entry = cur.cast::<RTL_DYNAMIC_HASH_TABLE_ENTRY>();
-            if (&raw const (*entry).Signature).read() != RTL_HASH_RESERVED_SIGNATURE {
-                return true;
-            }
-            cur = (&raw const (*cur).Flink).read();
+    let head_flink = head
+        .wrapping_byte_add(offset_of!(LIST_ENTRY, Flink))
+        .cast::<*mut LIST_ENTRY>();
+    // SAFETY: caller guarantees `head` is a valid circular bucket chain head.
+    let mut cur = unsafe { head_flink.read() };
+    while cur != head {
+        let sig_slot = cur
+            .cast::<RTL_DYNAMIC_HASH_TABLE_ENTRY>()
+            .wrapping_byte_add(offset_of!(RTL_DYNAMIC_HASH_TABLE_ENTRY, Signature))
+            .cast::<usize>();
+        // SAFETY: every non-head node in the bucket chain is a live `RTL_DYNAMIC_HASH_TABLE_ENTRY`.
+        if unsafe { sig_slot.read() } != RTL_HASH_RESERVED_SIGNATURE {
+            return true;
         }
+        let next_slot = cur
+            .wrapping_byte_add(offset_of!(LIST_ENTRY, Flink))
+            .cast::<*mut LIST_ENTRY>();
+        // SAFETY: `cur` is a live list node in `head`'s circular chain.
+        cur = unsafe { next_slot.read() };
     }
     false
 }
@@ -148,22 +176,36 @@ unsafe fn bucket_has_entries(head: *mut LIST_ENTRY) -> bool {
 /// # Safety
 /// `head` is a valid bucket head; `entry` is unlinked with `Signature != 0`.
 unsafe fn insert_sorted(head: *mut LIST_ENTRY, entry: *mut RTL_DYNAMIC_HASH_TABLE_ENTRY) {
-    // SAFETY: per the contract.
-    unsafe {
-        let sig = (&raw const (*entry).Signature).read();
-        let mut prev = head;
-        let mut cur = (&raw const (*head).Flink).read();
-        while cur != head {
-            let cur_sig =
-                (&raw const (*cur.cast::<RTL_DYNAMIC_HASH_TABLE_ENTRY>()).Signature).read();
-            if cur_sig != RTL_HASH_RESERVED_SIGNATURE && cur_sig >= sig {
-                break;
-            }
-            prev = cur;
-            cur = (&raw const (*cur).Flink).read();
+    let sig_slot = entry
+        .wrapping_byte_add(offset_of!(RTL_DYNAMIC_HASH_TABLE_ENTRY, Signature))
+        .cast::<usize>();
+    // SAFETY: caller guarantees `entry` is a valid `RTL_DYNAMIC_HASH_TABLE_ENTRY`.
+    let sig = unsafe { sig_slot.read() };
+    let mut prev = head;
+    let head_flink = head
+        .wrapping_byte_add(offset_of!(LIST_ENTRY, Flink))
+        .cast::<*mut LIST_ENTRY>();
+    // SAFETY: caller guarantees `head` is a valid circular bucket chain head.
+    let mut cur = unsafe { head_flink.read() };
+    while cur != head {
+        let cur_sig_slot = cur
+            .cast::<RTL_DYNAMIC_HASH_TABLE_ENTRY>()
+            .wrapping_byte_add(offset_of!(RTL_DYNAMIC_HASH_TABLE_ENTRY, Signature))
+            .cast::<usize>();
+        // SAFETY: every non-head node in `head`'s chain is a live `RTL_DYNAMIC_HASH_TABLE_ENTRY`.
+        let cur_sig = unsafe { cur_sig_slot.read() };
+        if cur_sig != RTL_HASH_RESERVED_SIGNATURE && cur_sig >= sig {
+            break;
         }
-        list::insert_after(prev, entry.cast());
+        prev = cur;
+        let next_slot = cur
+            .wrapping_byte_add(offset_of!(LIST_ENTRY, Flink))
+            .cast::<*mut LIST_ENTRY>();
+        // SAFETY: `cur` is a live list node in `head`'s circular chain.
+        cur = unsafe { next_slot.read() };
     }
+    // SAFETY: `prev` is a live node in `head`'s chain and `entry` is unlinked.
+    unsafe { list::insert_after(prev, entry.cast()) };
 }
 
 fn alloc_hash_table(
@@ -289,19 +331,25 @@ pub(crate) unsafe extern "C" fn RtlDeleteHashTable(hash_table: *mut RTL_DYNAMIC_
     if hash_table.is_null() {
         return;
     }
-    // SAFETY: per the contract.
-    unsafe {
-        let dir_ptr = (&raw const (*hash_table).Directory)
-            .read()
-            .cast::<Directory>();
-        (&raw mut (*hash_table).Directory).write(null_mut());
-        if !dir_ptr.is_null() {
-            drop(PoolBox::from_raw(dir_ptr));
-        }
-        let flags = (&raw const (*hash_table).Flags).read();
-        if flags & RTL_HASH_ALLOCATED_HEADER != 0 {
-            drop(PoolBox::from_raw(hash_table));
-        }
+    let dir_slot = hash_table
+        .wrapping_byte_add(offset_of!(RTL_DYNAMIC_HASH_TABLE, Directory))
+        .cast::<*mut c_void>();
+    // SAFETY: caller guarantees `hash_table` is a live `RTL_DYNAMIC_HASH_TABLE`.
+    let dir_ptr = unsafe { dir_slot.read() }.cast::<Directory>();
+    // SAFETY: caller guarantees `hash_table` is writable.
+    unsafe { dir_slot.write(null_mut()) };
+    if !dir_ptr.is_null() {
+        // SAFETY: `dir_ptr` came from `PoolBox::into_raw` in `alloc_hash_table` and is now detached.
+        drop(unsafe { PoolBox::from_raw(dir_ptr) });
+    }
+    let flags_slot = hash_table
+        .wrapping_byte_add(offset_of!(RTL_DYNAMIC_HASH_TABLE, Flags))
+        .cast::<u32>();
+    // SAFETY: caller guarantees `hash_table` is still readable before conditional header free.
+    let flags = unsafe { flags_slot.read() };
+    if flags & RTL_HASH_ALLOCATED_HEADER != 0 {
+        // SAFETY: header was allocated via `PoolBox::into_raw` in `alloc_hash_table`.
+        drop(unsafe { PoolBox::from_raw(hash_table) });
     }
 }
 
@@ -315,19 +363,39 @@ pub(crate) unsafe extern "C" fn RtlExpandHashTable(hash_table: *mut RTL_DYNAMIC_
     if hash_table.is_null() {
         return 0;
     }
-    // SAFETY: per the contract.
-    unsafe {
-        if (&raw const (*hash_table).NumEnumerators).read() != 0 {
-            return 0;
-        }
-        let table_size = (&raw const (*hash_table).TableSize).read();
-        let pivot = (&raw const (*hash_table).Pivot).read();
-        let divisor_mask = (&raw const (*hash_table).DivisorMask).read();
-        let shift = (&raw const (*hash_table).Shift).read();
-        let Some(step) = hashtable::expand_step(table_size, pivot, divisor_mask) else {
-            return 0;
-        };
-        let Some((old_head, new_head)) = with_dir_mut(hash_table, |dir| {
+    let enums_slot = hash_table
+        .wrapping_byte_add(offset_of!(RTL_DYNAMIC_HASH_TABLE, NumEnumerators))
+        .cast::<u32>();
+    // SAFETY: caller guarantees `hash_table` is live with exclusive access.
+    if unsafe { enums_slot.read() } != 0 {
+        return 0;
+    }
+    let size_slot = hash_table
+        .wrapping_byte_add(offset_of!(RTL_DYNAMIC_HASH_TABLE, TableSize))
+        .cast::<u32>();
+    // SAFETY: caller guarantees `hash_table` is readable.
+    let table_size = unsafe { size_slot.read() };
+    let pivot_slot = hash_table
+        .wrapping_byte_add(offset_of!(RTL_DYNAMIC_HASH_TABLE, Pivot))
+        .cast::<u32>();
+    // SAFETY: caller guarantees `hash_table` is readable.
+    let pivot = unsafe { pivot_slot.read() };
+    let mask_slot = hash_table
+        .wrapping_byte_add(offset_of!(RTL_DYNAMIC_HASH_TABLE, DivisorMask))
+        .cast::<u32>();
+    // SAFETY: caller guarantees `hash_table` is readable.
+    let divisor_mask = unsafe { mask_slot.read() };
+    let shift_slot = hash_table
+        .wrapping_byte_add(offset_of!(RTL_DYNAMIC_HASH_TABLE, Shift))
+        .cast::<u32>();
+    // SAFETY: caller guarantees `hash_table` is readable.
+    let shift = unsafe { shift_slot.read() };
+    let Some(step) = hashtable::expand_step(table_size, pivot, divisor_mask) else {
+        return 0;
+    };
+    // SAFETY: caller holds exclusive access to `hash_table` and its `Directory`.
+    let Some((old_head, new_head)) = (unsafe {
+        with_dir_mut(hash_table, |dir| {
             while dir.chunks.len() < step.chunks_needed {
                 if dir.chunks.try_reserve_exact(1).is_err() {
                     return None;
@@ -339,36 +407,61 @@ pub(crate) unsafe extern "C" fn RtlExpandHashTable(hash_table: *mut RTL_DYNAMIC_
                 bucket_head_in(dir, step.old_bucket),
                 bucket_head_in(dir, step.new_bucket),
             ))
-        }) else {
-            return 0;
-        };
-        (&raw mut (*hash_table).TableSize).write(step.next_table_size);
-        (&raw mut (*hash_table).Pivot).write(step.next_pivot);
-        (&raw mut (*hash_table).DivisorMask).write(step.next_divisor_mask);
+        })
+    }) else {
+        return 0;
+    };
+    // SAFETY: caller guarantees `hash_table` is writable.
+    unsafe { size_slot.write(step.next_table_size) };
+    // SAFETY: caller guarantees `hash_table` is writable.
+    unsafe { pivot_slot.write(step.next_pivot) };
+    // SAFETY: caller guarantees `hash_table` is writable.
+    unsafe { mask_slot.write(step.next_divisor_mask) };
 
-        let had_old = bucket_has_entries(old_head);
-        let mut cur = (&raw const (*old_head).Flink).read();
-        while cur != old_head {
-            let next = (&raw const (*cur).Flink).read();
-            let entry = cur.cast::<RTL_DYNAMIC_HASH_TABLE_ENTRY>();
-            let sig = (&raw const (*entry).Signature).read();
-            if sig != RTL_HASH_RESERVED_SIGNATURE {
-                let target =
-                    hashtable::bucket_index(sig, shift, step.next_divisor_mask, step.next_pivot);
-                if target == step.new_bucket {
-                    list::remove_entry(cur);
-                    // Preserve ascending signature order by appending to new_head's tail.
-                    list::insert_tail(new_head, cur);
-                }
+    // SAFETY: `old_head` is a valid circular bucket chain head.
+    let had_old = unsafe { bucket_has_entries(old_head) };
+    let old_flink = old_head
+        .wrapping_byte_add(offset_of!(LIST_ENTRY, Flink))
+        .cast::<*mut LIST_ENTRY>();
+    // SAFETY: `old_head` is a valid circular bucket chain head.
+    let mut cur = unsafe { old_flink.read() };
+    while cur != old_head {
+        let next_slot = cur
+            .wrapping_byte_add(offset_of!(LIST_ENTRY, Flink))
+            .cast::<*mut LIST_ENTRY>();
+        // SAFETY: `cur` is a live node in `old_head`'s chain.
+        let next = unsafe { next_slot.read() };
+        let sig_slot = cur
+            .cast::<RTL_DYNAMIC_HASH_TABLE_ENTRY>()
+            .wrapping_byte_add(offset_of!(RTL_DYNAMIC_HASH_TABLE_ENTRY, Signature))
+            .cast::<usize>();
+        // SAFETY: `cur` is a live `RTL_DYNAMIC_HASH_TABLE_ENTRY` in `old_head`.
+        let sig = unsafe { sig_slot.read() };
+        if sig != RTL_HASH_RESERVED_SIGNATURE {
+            let target =
+                hashtable::bucket_index(sig, shift, step.next_divisor_mask, step.next_pivot);
+            if target == step.new_bucket {
+                // SAFETY: `cur` is currently linked in `old_head`.
+                unsafe { list::remove_entry(cur) };
+                // Preserve ascending signature order by appending to new_head's tail.
+                // SAFETY: `new_head` is a live bucket head and `cur` was just unlinked.
+                unsafe { list::insert_tail(new_head, cur) };
             }
-            cur = next;
         }
-        let has_old = bucket_has_entries(old_head);
-        let has_new = bucket_has_entries(new_head);
-        let non_empty = (&raw const (*hash_table).NonEmptyBuckets).read();
-        let delta = i32::from(has_old) + i32::from(has_new) - i32::from(had_old);
-        (&raw mut (*hash_table).NonEmptyBuckets).write(non_empty.wrapping_add_signed(delta));
+        cur = next;
     }
+    // SAFETY: `old_head` is a valid circular bucket chain head.
+    let has_old = unsafe { bucket_has_entries(old_head) };
+    // SAFETY: `new_head` is a valid circular bucket chain head.
+    let has_new = unsafe { bucket_has_entries(new_head) };
+    let non_empty_slot = hash_table
+        .wrapping_byte_add(offset_of!(RTL_DYNAMIC_HASH_TABLE, NonEmptyBuckets))
+        .cast::<u32>();
+    // SAFETY: caller guarantees `hash_table` is readable.
+    let non_empty = unsafe { non_empty_slot.read() };
+    let delta = i32::from(has_old) + i32::from(has_new) - i32::from(had_old);
+    // SAFETY: caller guarantees `hash_table` is writable.
+    unsafe { non_empty_slot.write(non_empty.wrapping_add_signed(delta)) };
     1
 }
 
@@ -383,40 +476,83 @@ pub(crate) unsafe extern "C" fn RtlContractHashTable(
     if hash_table.is_null() {
         return 0;
     }
-    // SAFETY: per the contract.
+    let enums_slot = hash_table
+        .wrapping_byte_add(offset_of!(RTL_DYNAMIC_HASH_TABLE, NumEnumerators))
+        .cast::<u32>();
+    // SAFETY: caller guarantees `hash_table` is live with exclusive access.
+    if unsafe { enums_slot.read() } != 0 {
+        return 0;
+    }
+    let size_slot = hash_table
+        .wrapping_byte_add(offset_of!(RTL_DYNAMIC_HASH_TABLE, TableSize))
+        .cast::<u32>();
+    // SAFETY: caller guarantees `hash_table` is readable.
+    let table_size = unsafe { size_slot.read() };
+    let pivot_slot = hash_table
+        .wrapping_byte_add(offset_of!(RTL_DYNAMIC_HASH_TABLE, Pivot))
+        .cast::<u32>();
+    // SAFETY: caller guarantees `hash_table` is readable.
+    let pivot = unsafe { pivot_slot.read() };
+    let mask_slot = hash_table
+        .wrapping_byte_add(offset_of!(RTL_DYNAMIC_HASH_TABLE, DivisorMask))
+        .cast::<u32>();
+    // SAFETY: caller guarantees `hash_table` is readable.
+    let divisor_mask = unsafe { mask_slot.read() };
+    let Some(step) = hashtable::contract_step(table_size, pivot, divisor_mask) else {
+        return 0;
+    };
+    // SAFETY: `step.src_bucket < table_size` and `hash_table` is live.
+    let src_head = unsafe { bucket_head(hash_table, step.src_bucket) };
+    // SAFETY: `step.dst_bucket < table_size` and `hash_table` is live.
+    let dst_head = unsafe { bucket_head(hash_table, step.dst_bucket) };
+    // SAFETY: `src_head` is a valid circular bucket chain head.
+    let had_src = unsafe { bucket_has_entries(src_head) };
+    // SAFETY: `dst_head` is a valid circular bucket chain head.
+    let had_dst = unsafe { bucket_has_entries(dst_head) };
+
+    let src_flink = src_head
+        .wrapping_byte_add(offset_of!(LIST_ENTRY, Flink))
+        .cast::<*mut LIST_ENTRY>();
+    // SAFETY: `src_head` is a valid circular bucket chain head.
+    let mut cur = unsafe { src_flink.read() };
+    while cur != src_head {
+        let next_slot = cur
+            .wrapping_byte_add(offset_of!(LIST_ENTRY, Flink))
+            .cast::<*mut LIST_ENTRY>();
+        // SAFETY: `cur` is a live node in `src_head`'s chain.
+        let next = unsafe { next_slot.read() };
+        let entry = cur.cast::<RTL_DYNAMIC_HASH_TABLE_ENTRY>();
+        let sig_slot = entry
+            .wrapping_byte_add(offset_of!(RTL_DYNAMIC_HASH_TABLE_ENTRY, Signature))
+            .cast::<usize>();
+        // SAFETY: `entry` is a live `RTL_DYNAMIC_HASH_TABLE_ENTRY` in `src_head`.
+        if unsafe { sig_slot.read() } != RTL_HASH_RESERVED_SIGNATURE {
+            // SAFETY: `cur` is currently linked in `src_head`.
+            unsafe { list::remove_entry(cur) };
+            // SAFETY: `dst_head` is a valid bucket head and `entry` was just unlinked.
+            unsafe { insert_sorted(dst_head, entry) };
+        }
+        cur = next;
+    }
+    // SAFETY: `dst_head` is a valid circular bucket chain head.
+    let has_dst = unsafe { bucket_has_entries(dst_head) };
+    let non_empty_slot = hash_table
+        .wrapping_byte_add(offset_of!(RTL_DYNAMIC_HASH_TABLE, NonEmptyBuckets))
+        .cast::<u32>();
+    // SAFETY: caller guarantees `hash_table` is readable.
+    let non_empty = unsafe { non_empty_slot.read() };
+    let delta = i32::from(has_dst) - i32::from(had_src) - i32::from(had_dst);
+    // SAFETY: caller guarantees `hash_table` is writable.
+    unsafe { non_empty_slot.write(non_empty.wrapping_add_signed(delta)) };
+    // SAFETY: caller guarantees `hash_table` is writable.
+    unsafe { size_slot.write(step.next_table_size) };
+    // SAFETY: caller guarantees `hash_table` is writable.
+    unsafe { pivot_slot.write(step.next_pivot) };
+    // SAFETY: caller guarantees `hash_table` is writable.
+    unsafe { mask_slot.write(step.next_divisor_mask) };
+
+    // SAFETY: caller holds exclusive access to `hash_table` and its `Directory`.
     unsafe {
-        if (&raw const (*hash_table).NumEnumerators).read() != 0 {
-            return 0;
-        }
-        let table_size = (&raw const (*hash_table).TableSize).read();
-        let pivot = (&raw const (*hash_table).Pivot).read();
-        let divisor_mask = (&raw const (*hash_table).DivisorMask).read();
-        let Some(step) = hashtable::contract_step(table_size, pivot, divisor_mask) else {
-            return 0;
-        };
-        let src_head = bucket_head(hash_table, step.src_bucket);
-        let dst_head = bucket_head(hash_table, step.dst_bucket);
-        let had_src = bucket_has_entries(src_head);
-        let had_dst = bucket_has_entries(dst_head);
-
-        let mut cur = (&raw const (*src_head).Flink).read();
-        while cur != src_head {
-            let next = (&raw const (*cur).Flink).read();
-            let entry = cur.cast::<RTL_DYNAMIC_HASH_TABLE_ENTRY>();
-            if (&raw const (*entry).Signature).read() != RTL_HASH_RESERVED_SIGNATURE {
-                list::remove_entry(cur);
-                insert_sorted(dst_head, entry);
-            }
-            cur = next;
-        }
-        let has_dst = bucket_has_entries(dst_head);
-        let non_empty = (&raw const (*hash_table).NonEmptyBuckets).read();
-        let delta = i32::from(has_dst) - i32::from(had_src) - i32::from(had_dst);
-        (&raw mut (*hash_table).NonEmptyBuckets).write(non_empty.wrapping_add_signed(delta));
-        (&raw mut (*hash_table).TableSize).write(step.next_table_size);
-        (&raw mut (*hash_table).Pivot).write(step.next_pivot);
-        (&raw mut (*hash_table).DivisorMask).write(step.next_divisor_mask);
-
         with_dir_mut(hash_table, |dir| {
             dir.chunks.truncate(step.chunks_needed);
         });
@@ -440,36 +576,70 @@ pub(crate) unsafe extern "C" fn RtlInsertEntryHashTable(
     if hash_table.is_null() || entry.is_null() {
         return 0;
     }
-    // SAFETY: per the contract.
-    unsafe {
-        (&raw mut (*entry).Signature).write(signature);
-        let (head, prev_hint) = if !context.is_null() {
-            let chain = (&raw const (*context).ChainHead).read_unaligned();
-            if !chain.is_null() {
-                let prev = (&raw const (*context).PrevLinkage).read_unaligned();
-                (chain, (!prev.is_null()).then_some(prev))
-            } else {
-                (bucket_for(hash_table, signature), None)
-            }
+    let sig_slot = entry
+        .wrapping_byte_add(offset_of!(RTL_DYNAMIC_HASH_TABLE_ENTRY, Signature))
+        .cast::<usize>();
+    // SAFETY: caller guarantees `entry` is writable.
+    unsafe { sig_slot.write(signature) };
+    let mut ctx_had_chain = false;
+    let (head, prev_hint) = if !context.is_null() {
+        let chain_slot = context
+            .wrapping_byte_add(offset_of!(RTL_DYNAMIC_HASH_TABLE_CONTEXT, ChainHead))
+            .cast::<*mut LIST_ENTRY>();
+        // SAFETY: caller guarantees non-null `context` is readable.
+        let chain = unsafe { chain_slot.read_unaligned() };
+        if !chain.is_null() {
+            ctx_had_chain = true;
+            let prev_slot = context
+                .wrapping_byte_add(offset_of!(RTL_DYNAMIC_HASH_TABLE_CONTEXT, PrevLinkage))
+                .cast::<*mut LIST_ENTRY>();
+            // SAFETY: caller guarantees non-null `context` is readable.
+            let prev = unsafe { prev_slot.read_unaligned() };
+            (chain, (!prev.is_null()).then_some(prev))
         } else {
-            (bucket_for(hash_table, signature), None)
-        };
-        let was_empty = !bucket_has_entries(head);
-        if let Some(prev) = prev_hint {
-            list::insert_after(prev, entry.cast());
-        } else {
-            insert_sorted(head, entry);
+            // SAFETY: caller guarantees `hash_table` is live.
+            (unsafe { bucket_for(hash_table, signature) }, None)
         }
-        let entries = (&raw const (*hash_table).NumEntries).read();
-        (&raw mut (*hash_table).NumEntries).write(entries.wrapping_add(1));
-        if was_empty {
-            let non_empty = (&raw const (*hash_table).NonEmptyBuckets).read();
-            (&raw mut (*hash_table).NonEmptyBuckets).write(non_empty.wrapping_add(1));
-        }
-        if !context.is_null() && (&raw const (*context).ChainHead).read_unaligned().is_null() {
+    } else {
+        // SAFETY: caller guarantees `hash_table` is live.
+        (unsafe { bucket_for(hash_table, signature) }, None)
+    };
+    // SAFETY: `head` is a valid bucket head in `hash_table`.
+    let was_empty = !unsafe { bucket_has_entries(head) };
+    if let Some(prev) = prev_hint {
+        // SAFETY: `prev` is a live node in `head`'s chain and `entry` is unlinked.
+        unsafe { list::insert_after(prev, entry.cast()) };
+    } else {
+        // SAFETY: `head` is a valid bucket head and `entry` is unlinked.
+        unsafe { insert_sorted(head, entry) };
+    }
+    let entries_slot = hash_table
+        .wrapping_byte_add(offset_of!(RTL_DYNAMIC_HASH_TABLE, NumEntries))
+        .cast::<u32>();
+    // SAFETY: caller guarantees `hash_table` is readable.
+    let entries = unsafe { entries_slot.read() };
+    // SAFETY: caller guarantees `hash_table` is writable.
+    unsafe { entries_slot.write(entries.wrapping_add(1)) };
+    if was_empty {
+        let non_empty_slot = hash_table
+            .wrapping_byte_add(offset_of!(RTL_DYNAMIC_HASH_TABLE, NonEmptyBuckets))
+            .cast::<u32>();
+        // SAFETY: caller guarantees `hash_table` is readable.
+        let non_empty = unsafe { non_empty_slot.read() };
+        // SAFETY: caller guarantees `hash_table` is writable.
+        unsafe { non_empty_slot.write(non_empty.wrapping_add(1)) };
+    }
+    if !context.is_null() && !ctx_had_chain {
+        let blink_slot = entry
+            .wrapping_byte_add(offset_of!(RTL_DYNAMIC_HASH_TABLE_ENTRY, Linkage.Blink))
+            .cast::<*mut LIST_ENTRY>();
+        // SAFETY: `entry` was just linked into `head`'s chain.
+        let prev_linkage = unsafe { blink_slot.read() };
+        // SAFETY: caller guarantees non-null `context` is writable.
+        unsafe {
             context.write_unaligned(RTL_DYNAMIC_HASH_TABLE_CONTEXT {
                 ChainHead: head,
-                PrevLinkage: (&raw const (*entry).Linkage.Blink).read(),
+                PrevLinkage: prev_linkage,
                 Signature: signature,
             });
         }
@@ -491,26 +661,45 @@ pub(crate) unsafe extern "C" fn RtlRemoveEntryHashTable(
     if hash_table.is_null() || entry.is_null() {
         return 0;
     }
-    // SAFETY: per the contract.
-    unsafe {
-        let sig = (&raw const (*entry).Signature).read();
-        let head = if !context.is_null() {
-            let chain = (&raw const (*context).ChainHead).read_unaligned();
-            if !chain.is_null() {
-                chain
-            } else {
-                bucket_for(hash_table, sig)
-            }
+    let sig_slot = entry
+        .wrapping_byte_add(offset_of!(RTL_DYNAMIC_HASH_TABLE_ENTRY, Signature))
+        .cast::<usize>();
+    // SAFETY: caller guarantees `entry` is a live linked entry.
+    let sig = unsafe { sig_slot.read() };
+    let head = if !context.is_null() {
+        let chain_slot = context
+            .wrapping_byte_add(offset_of!(RTL_DYNAMIC_HASH_TABLE_CONTEXT, ChainHead))
+            .cast::<*mut LIST_ENTRY>();
+        // SAFETY: caller guarantees non-null `context` is readable.
+        let chain = unsafe { chain_slot.read_unaligned() };
+        if !chain.is_null() {
+            chain
         } else {
-            bucket_for(hash_table, sig)
-        };
-        list::remove_entry(entry.cast());
-        let entries = (&raw const (*hash_table).NumEntries).read();
-        (&raw mut (*hash_table).NumEntries).write(entries.wrapping_sub(1));
-        if !bucket_has_entries(head) {
-            let non_empty = (&raw const (*hash_table).NonEmptyBuckets).read();
-            (&raw mut (*hash_table).NonEmptyBuckets).write(non_empty.wrapping_sub(1));
+            // SAFETY: caller guarantees `hash_table` is live.
+            unsafe { bucket_for(hash_table, sig) }
         }
+    } else {
+        // SAFETY: caller guarantees `hash_table` is live.
+        unsafe { bucket_for(hash_table, sig) }
+    };
+    // SAFETY: caller guarantees `entry` is currently linked in `hash_table`.
+    unsafe { list::remove_entry(entry.cast()) };
+    let entries_slot = hash_table
+        .wrapping_byte_add(offset_of!(RTL_DYNAMIC_HASH_TABLE, NumEntries))
+        .cast::<u32>();
+    // SAFETY: caller guarantees `hash_table` is readable.
+    let entries = unsafe { entries_slot.read() };
+    // SAFETY: caller guarantees `hash_table` is writable.
+    unsafe { entries_slot.write(entries.wrapping_sub(1)) };
+    // SAFETY: `head` is a valid circular bucket chain head.
+    if !unsafe { bucket_has_entries(head) } {
+        let non_empty_slot = hash_table
+            .wrapping_byte_add(offset_of!(RTL_DYNAMIC_HASH_TABLE, NonEmptyBuckets))
+            .cast::<u32>();
+        // SAFETY: caller guarantees `hash_table` is readable.
+        let non_empty = unsafe { non_empty_slot.read() };
+        // SAFETY: caller guarantees `hash_table` is writable.
+        unsafe { non_empty_slot.write(non_empty.wrapping_sub(1)) };
     }
     1
 }
@@ -530,36 +719,49 @@ pub(crate) unsafe extern "C" fn RtlLookupEntryHashTable(
     if hash_table.is_null() {
         return null_mut();
     }
-    // SAFETY: per the contract.
-    unsafe {
-        let head = bucket_for(hash_table, signature);
-        let mut prev = head;
-        let mut cur = (&raw const (*head).Flink).read();
-        let mut found = null_mut();
-        while cur != head {
-            let entry = cur.cast::<RTL_DYNAMIC_HASH_TABLE_ENTRY>();
-            let cur_sig = (&raw const (*entry).Signature).read();
-            if cur_sig != RTL_HASH_RESERVED_SIGNATURE {
-                if cur_sig == signature {
-                    found = entry;
-                    break;
-                }
-                if cur_sig > signature {
-                    break;
-                }
+    // SAFETY: caller guarantees `hash_table` is live.
+    let head = unsafe { bucket_for(hash_table, signature) };
+    let mut prev = head;
+    let head_flink = head
+        .wrapping_byte_add(offset_of!(LIST_ENTRY, Flink))
+        .cast::<*mut LIST_ENTRY>();
+    // SAFETY: `head` is a valid circular bucket chain head.
+    let mut cur = unsafe { head_flink.read() };
+    let mut found = null_mut();
+    while cur != head {
+        let entry = cur.cast::<RTL_DYNAMIC_HASH_TABLE_ENTRY>();
+        let sig_slot = entry
+            .wrapping_byte_add(offset_of!(RTL_DYNAMIC_HASH_TABLE_ENTRY, Signature))
+            .cast::<usize>();
+        // SAFETY: `entry` is a live node in `head`'s bucket chain.
+        let cur_sig = unsafe { sig_slot.read() };
+        if cur_sig != RTL_HASH_RESERVED_SIGNATURE {
+            if cur_sig == signature {
+                found = entry;
+                break;
             }
-            prev = cur;
-            cur = (&raw const (*cur).Flink).read();
+            if cur_sig > signature {
+                break;
+            }
         }
-        if !context.is_null() {
+        prev = cur;
+        let next_slot = cur
+            .wrapping_byte_add(offset_of!(LIST_ENTRY, Flink))
+            .cast::<*mut LIST_ENTRY>();
+        // SAFETY: `cur` is a live node in `head`'s bucket chain.
+        cur = unsafe { next_slot.read() };
+    }
+    if !context.is_null() {
+        // SAFETY: caller guarantees non-null `context` is writable.
+        unsafe {
             context.write_unaligned(RTL_DYNAMIC_HASH_TABLE_CONTEXT {
                 ChainHead: head,
                 PrevLinkage: prev,
                 Signature: signature,
             });
         }
-        found
     }
+    found
 }
 
 /// [`RtlGetNextEntryHashTable`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-rtlgetnextentryhashtable):
@@ -576,36 +778,55 @@ pub(crate) unsafe extern "C" fn RtlGetNextEntryHashTable(
     if hash_table.is_null() || context.is_null() {
         return null_mut();
     }
-    // SAFETY: per the contract.
-    unsafe {
-        let ctx = context.read_unaligned();
-        if ctx.ChainHead.is_null() || ctx.PrevLinkage.is_null() {
-            return null_mut();
-        }
-        // `ctx.PrevLinkage->Flink` is the entry previously returned by Lookup /
-        // GetNext; advance past it to find the next entry with the same
-        // signature.
-        let mut cur = (&raw const (*ctx.PrevLinkage).Flink).read();
-        if cur == ctx.ChainHead {
-            return null_mut();
-        }
-        let mut prev = cur;
-        cur = (&raw const (*cur).Flink).read();
-        while cur != ctx.ChainHead {
-            let entry = cur.cast::<RTL_DYNAMIC_HASH_TABLE_ENTRY>();
-            let sig = (&raw const (*entry).Signature).read();
-            if sig != RTL_HASH_RESERVED_SIGNATURE {
-                if sig == ctx.Signature {
-                    (&raw mut (*context).PrevLinkage).write_unaligned(prev);
-                    return entry;
-                }
-                break;
-            }
-            prev = cur;
-            cur = (&raw const (*cur).Flink).read();
-        }
-        null_mut()
+    // SAFETY: caller guarantees `context` is readable.
+    let ctx = unsafe { context.read_unaligned() };
+    if ctx.ChainHead.is_null() || ctx.PrevLinkage.is_null() {
+        return null_mut();
     }
+    // `ctx.PrevLinkage->Flink` is the entry previously returned by Lookup /
+    // GetNext; advance past it to find the next entry with the same
+    // signature.
+    let prev_flink = ctx
+        .PrevLinkage
+        .wrapping_byte_add(offset_of!(LIST_ENTRY, Flink))
+        .cast::<*mut LIST_ENTRY>();
+    // SAFETY: `ctx.PrevLinkage` is a live node in `ctx.ChainHead`'s chain.
+    let mut cur = unsafe { prev_flink.read() };
+    if cur == ctx.ChainHead {
+        return null_mut();
+    }
+    let mut prev = cur;
+    let cur_flink = cur
+        .wrapping_byte_add(offset_of!(LIST_ENTRY, Flink))
+        .cast::<*mut LIST_ENTRY>();
+    // SAFETY: `cur` is a live node in `ctx.ChainHead`'s chain.
+    cur = unsafe { cur_flink.read() };
+    while cur != ctx.ChainHead {
+        let entry = cur.cast::<RTL_DYNAMIC_HASH_TABLE_ENTRY>();
+        let sig_slot = entry
+            .wrapping_byte_add(offset_of!(RTL_DYNAMIC_HASH_TABLE_ENTRY, Signature))
+            .cast::<usize>();
+        // SAFETY: `entry` is a live node in `ctx.ChainHead`'s chain.
+        let sig = unsafe { sig_slot.read() };
+        if sig != RTL_HASH_RESERVED_SIGNATURE {
+            if sig == ctx.Signature {
+                let prev_slot = context
+                    .wrapping_byte_add(offset_of!(RTL_DYNAMIC_HASH_TABLE_CONTEXT, PrevLinkage))
+                    .cast::<*mut LIST_ENTRY>();
+                // SAFETY: caller guarantees `context` is writable.
+                unsafe { prev_slot.write_unaligned(prev) };
+                return entry;
+            }
+            break;
+        }
+        prev = cur;
+        let next_slot = cur
+            .wrapping_byte_add(offset_of!(LIST_ENTRY, Flink))
+            .cast::<*mut LIST_ENTRY>();
+        // SAFETY: `cur` is a live node in `ctx.ChainHead`'s chain.
+        cur = unsafe { next_slot.read() };
+    }
+    null_mut()
 }
 
 /// [`RtlInitWeakEnumerationHashTable`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-rtlinitweakenumerationhashtable):
@@ -622,17 +843,38 @@ pub(crate) unsafe extern "C" fn RtlInitWeakEnumerationHashTable(
     if hash_table.is_null() || enumerator.is_null() {
         return 0;
     }
-    // SAFETY: per the contract.
-    unsafe {
-        let head = bucket_head(hash_table, 0);
-        let sentinel = (&raw mut (*enumerator).Entry.HashEntry);
-        (&raw mut (*sentinel).Signature).write(RTL_HASH_RESERVED_SIGNATURE);
-        (&raw mut (*enumerator).ChainHead).write(head);
-        (&raw mut (*enumerator).BucketIndex).write(0);
-        list::insert_after(head, sentinel.cast());
-        let enums = (&raw const (*hash_table).NumEnumerators).read();
-        (&raw mut (*hash_table).NumEnumerators).write(enums.wrapping_add(1));
-    }
+    // SAFETY: caller guarantees `hash_table` is live and has at least bucket 0.
+    let head = unsafe { bucket_head(hash_table, 0) };
+    let sentinel = enumerator
+        .wrapping_byte_add(offset_of!(
+            RTL_DYNAMIC_HASH_TABLE_ENUMERATOR,
+            Entry.HashEntry
+        ))
+        .cast::<RTL_DYNAMIC_HASH_TABLE_ENTRY>();
+    let sig_slot = sentinel
+        .wrapping_byte_add(offset_of!(RTL_DYNAMIC_HASH_TABLE_ENTRY, Signature))
+        .cast::<usize>();
+    // SAFETY: caller guarantees `enumerator` is writable.
+    unsafe { sig_slot.write(RTL_HASH_RESERVED_SIGNATURE) };
+    let chain_slot = enumerator
+        .wrapping_byte_add(offset_of!(RTL_DYNAMIC_HASH_TABLE_ENUMERATOR, ChainHead))
+        .cast::<*mut LIST_ENTRY>();
+    // SAFETY: caller guarantees `enumerator` is writable.
+    unsafe { chain_slot.write(head) };
+    let idx_slot = enumerator
+        .wrapping_byte_add(offset_of!(RTL_DYNAMIC_HASH_TABLE_ENUMERATOR, BucketIndex))
+        .cast::<u32>();
+    // SAFETY: caller guarantees `enumerator` is writable.
+    unsafe { idx_slot.write(0) };
+    // SAFETY: `head` is a valid bucket head and `sentinel` is pinned for the enumeration.
+    unsafe { list::insert_after(head, sentinel.cast()) };
+    let enums_slot = hash_table
+        .wrapping_byte_add(offset_of!(RTL_DYNAMIC_HASH_TABLE, NumEnumerators))
+        .cast::<u32>();
+    // SAFETY: caller guarantees `hash_table` is readable.
+    let enums = unsafe { enums_slot.read() };
+    // SAFETY: caller guarantees `hash_table` is writable.
+    unsafe { enums_slot.write(enums.wrapping_add(1)) };
     1
 }
 
@@ -649,43 +891,79 @@ pub(crate) unsafe extern "C" fn RtlWeaklyEnumerateEntryHashTable(
     if hash_table.is_null() || enumerator.is_null() {
         return null_mut();
     }
-    // SAFETY: per the contract.
-    unsafe {
-        let mut head = (&raw const (*enumerator).ChainHead).read();
-        if head.is_null() {
-            return null_mut();
+    let chain_slot = enumerator
+        .wrapping_byte_add(offset_of!(RTL_DYNAMIC_HASH_TABLE_ENUMERATOR, ChainHead))
+        .cast::<*mut LIST_ENTRY>();
+    // SAFETY: caller guarantees `enumerator` is initialized.
+    let mut head = unsafe { chain_slot.read() };
+    if head.is_null() {
+        return null_mut();
+    }
+    let sentinel = enumerator
+        .wrapping_byte_add(offset_of!(
+            RTL_DYNAMIC_HASH_TABLE_ENUMERATOR,
+            Entry.HashEntry
+        ))
+        .cast::<LIST_ENTRY>();
+    let size_slot = hash_table
+        .wrapping_byte_add(offset_of!(RTL_DYNAMIC_HASH_TABLE, TableSize))
+        .cast::<u32>();
+    // SAFETY: caller guarantees `hash_table` is live.
+    let table_size = unsafe { size_slot.read() };
+    let idx_slot = enumerator
+        .wrapping_byte_add(offset_of!(RTL_DYNAMIC_HASH_TABLE_ENUMERATOR, BucketIndex))
+        .cast::<u32>();
+    loop {
+        let sentinel_flink = sentinel
+            .wrapping_byte_add(offset_of!(LIST_ENTRY, Flink))
+            .cast::<*mut LIST_ENTRY>();
+        // SAFETY: `sentinel` is linked in `head`'s bucket chain.
+        let mut cur = unsafe { sentinel_flink.read() };
+        while cur != head {
+            let entry = cur.cast::<RTL_DYNAMIC_HASH_TABLE_ENTRY>();
+            let sig_slot = entry
+                .wrapping_byte_add(offset_of!(RTL_DYNAMIC_HASH_TABLE_ENTRY, Signature))
+                .cast::<usize>();
+            // SAFETY: `entry` is a live node in `head`'s bucket chain.
+            if unsafe { sig_slot.read() } != RTL_HASH_RESERVED_SIGNATURE {
+                // SAFETY: `sentinel` is currently linked in `head`'s bucket chain.
+                unsafe { list::remove_entry(sentinel) };
+                // SAFETY: `cur` is a live node in `head`'s bucket chain and `sentinel` was just unlinked.
+                unsafe { list::insert_after(cur, sentinel) };
+                return entry;
+            }
+            let next_slot = cur
+                .wrapping_byte_add(offset_of!(LIST_ENTRY, Flink))
+                .cast::<*mut LIST_ENTRY>();
+            // SAFETY: `cur` is a live node in `head`'s bucket chain.
+            cur = unsafe { next_slot.read() };
         }
-        let sentinel = (&raw mut (*enumerator).Entry.HashEntry).cast::<LIST_ENTRY>();
-        let table_size = (&raw const (*hash_table).TableSize).read();
-        loop {
-            let mut cur = (&raw const (*sentinel).Flink).read();
-            while cur != head {
-                let entry = cur.cast::<RTL_DYNAMIC_HASH_TABLE_ENTRY>();
-                if (&raw const (*entry).Signature).read() != RTL_HASH_RESERVED_SIGNATURE {
-                    list::remove_entry(sentinel);
-                    list::insert_after(cur, sentinel);
-                    return entry;
-                }
-                cur = (&raw const (*cur).Flink).read();
+        // SAFETY: `sentinel` is currently linked in `head`'s bucket chain.
+        unsafe { list::remove_entry(sentinel) };
+        // SAFETY: caller guarantees `enumerator` is readable.
+        let mut idx = unsafe { idx_slot.read() } + 1;
+        while idx < table_size {
+            // SAFETY: `idx < table_size` and `hash_table` is live.
+            let candidate = unsafe { bucket_head(hash_table, idx) };
+            // SAFETY: `candidate` is a valid circular bucket chain head.
+            if unsafe { bucket_has_entries(candidate) } {
+                // SAFETY: caller guarantees `enumerator` is writable.
+                unsafe { idx_slot.write(idx) };
+                // SAFETY: caller guarantees `enumerator` is writable.
+                unsafe { chain_slot.write(candidate) };
+                // SAFETY: `candidate` is a valid bucket head and `sentinel` is unlinked.
+                unsafe { list::insert_after(candidate, sentinel) };
+                head = candidate;
+                break;
             }
-            list::remove_entry(sentinel);
-            let mut idx = (&raw const (*enumerator).BucketIndex).read() + 1;
-            while idx < table_size {
-                let candidate = bucket_head(hash_table, idx);
-                if bucket_has_entries(candidate) {
-                    (&raw mut (*enumerator).BucketIndex).write(idx);
-                    (&raw mut (*enumerator).ChainHead).write(candidate);
-                    list::insert_after(candidate, sentinel);
-                    head = candidate;
-                    break;
-                }
-                idx += 1;
-            }
-            if idx >= table_size {
-                (&raw mut (*enumerator).BucketIndex).write(table_size);
-                (&raw mut (*enumerator).ChainHead).write(null_mut());
-                return null_mut();
-            }
+            idx += 1;
+        }
+        if idx >= table_size {
+            // SAFETY: caller guarantees `enumerator` is writable.
+            unsafe { idx_slot.write(table_size) };
+            // SAFETY: caller guarantees `enumerator` is writable.
+            unsafe { chain_slot.write(null_mut()) };
+            return null_mut();
         }
     }
 }
@@ -701,16 +979,29 @@ pub(crate) unsafe extern "C" fn RtlEndWeakEnumerationHashTable(
     if hash_table.is_null() || enumerator.is_null() {
         return;
     }
-    // SAFETY: per the contract.
-    unsafe {
-        if !(&raw const (*enumerator).ChainHead).read().is_null() {
-            let sentinel = (&raw mut (*enumerator).Entry.HashEntry).cast::<LIST_ENTRY>();
-            list::remove_entry(sentinel);
-            (&raw mut (*enumerator).ChainHead).write(null_mut());
-        }
-        let enums = (&raw const (*hash_table).NumEnumerators).read();
-        (&raw mut (*hash_table).NumEnumerators).write(enums.wrapping_sub(1));
+    let chain_slot = enumerator
+        .wrapping_byte_add(offset_of!(RTL_DYNAMIC_HASH_TABLE_ENUMERATOR, ChainHead))
+        .cast::<*mut LIST_ENTRY>();
+    // SAFETY: caller guarantees `enumerator` is initialized.
+    if !unsafe { chain_slot.read() }.is_null() {
+        let sentinel = enumerator
+            .wrapping_byte_add(offset_of!(
+                RTL_DYNAMIC_HASH_TABLE_ENUMERATOR,
+                Entry.HashEntry
+            ))
+            .cast::<LIST_ENTRY>();
+        // SAFETY: `ChainHead` is non-null, so `sentinel` is linked in its bucket chain.
+        unsafe { list::remove_entry(sentinel) };
+        // SAFETY: caller guarantees `enumerator` is writable.
+        unsafe { chain_slot.write(null_mut()) };
     }
+    let enums_slot = hash_table
+        .wrapping_byte_add(offset_of!(RTL_DYNAMIC_HASH_TABLE, NumEnumerators))
+        .cast::<u32>();
+    // SAFETY: caller guarantees `hash_table` is readable.
+    let enums = unsafe { enums_slot.read() };
+    // SAFETY: caller guarantees `hash_table` is writable.
+    unsafe { enums_slot.write(enums.wrapping_sub(1)) };
 }
 
 /// [`RtlInitStrongEnumerationHashTable`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-rtlinitstrongenumerationhashtable):
@@ -726,13 +1017,26 @@ pub(crate) unsafe extern "C" fn RtlInitStrongEnumerationHashTable(
     if hash_table.is_null() || enumerator.is_null() {
         return 0;
     }
-    // SAFETY: per the contract.
-    unsafe {
-        let head = bucket_head(hash_table, 0);
-        (&raw mut (*enumerator).Entry.CurEntry).write(head.cast());
-        (&raw mut (*enumerator).ChainHead).write(head);
-        (&raw mut (*enumerator).BucketIndex).write(0);
-    }
+    // SAFETY: caller guarantees `hash_table` is live and has at least bucket 0.
+    let head = unsafe { bucket_head(hash_table, 0) };
+    let cur_slot = enumerator
+        .wrapping_byte_add(offset_of!(
+            RTL_DYNAMIC_HASH_TABLE_ENUMERATOR,
+            Entry.CurEntry
+        ))
+        .cast::<*mut RTL_DYNAMIC_HASH_TABLE_ENTRY>();
+    // SAFETY: caller guarantees `enumerator` is writable.
+    unsafe { cur_slot.write(head.cast()) };
+    let chain_slot = enumerator
+        .wrapping_byte_add(offset_of!(RTL_DYNAMIC_HASH_TABLE_ENUMERATOR, ChainHead))
+        .cast::<*mut LIST_ENTRY>();
+    // SAFETY: caller guarantees `enumerator` is writable.
+    unsafe { chain_slot.write(head) };
+    let idx_slot = enumerator
+        .wrapping_byte_add(offset_of!(RTL_DYNAMIC_HASH_TABLE_ENUMERATOR, BucketIndex))
+        .cast::<u32>();
+    // SAFETY: caller guarantees `enumerator` is writable.
+    unsafe { idx_slot.write(0) };
     1
 }
 
@@ -747,38 +1051,71 @@ pub(crate) unsafe extern "C" fn RtlStronglyEnumerateEntryHashTable(
     if hash_table.is_null() || enumerator.is_null() {
         return null_mut();
     }
-    // SAFETY: per the contract.
-    unsafe {
-        let mut head = (&raw const (*enumerator).ChainHead).read();
-        if head.is_null() {
+    let chain_slot = enumerator
+        .wrapping_byte_add(offset_of!(RTL_DYNAMIC_HASH_TABLE_ENUMERATOR, ChainHead))
+        .cast::<*mut LIST_ENTRY>();
+    // SAFETY: caller guarantees `enumerator` is initialized.
+    let mut head = unsafe { chain_slot.read() };
+    if head.is_null() {
+        return null_mut();
+    }
+    let size_slot = hash_table
+        .wrapping_byte_add(offset_of!(RTL_DYNAMIC_HASH_TABLE, TableSize))
+        .cast::<u32>();
+    // SAFETY: caller guarantees `hash_table` is live.
+    let table_size = unsafe { size_slot.read() };
+    let cur_slot = enumerator
+        .wrapping_byte_add(offset_of!(
+            RTL_DYNAMIC_HASH_TABLE_ENUMERATOR,
+            Entry.CurEntry
+        ))
+        .cast::<*mut RTL_DYNAMIC_HASH_TABLE_ENTRY>();
+    // SAFETY: caller guarantees `enumerator` is initialized.
+    let mut cur_link = unsafe { cur_slot.read() }.cast::<LIST_ENTRY>();
+    let idx_slot = enumerator
+        .wrapping_byte_add(offset_of!(RTL_DYNAMIC_HASH_TABLE_ENUMERATOR, BucketIndex))
+        .cast::<u32>();
+    loop {
+        let cur_flink = cur_link
+            .wrapping_byte_add(offset_of!(LIST_ENTRY, Flink))
+            .cast::<*mut LIST_ENTRY>();
+        // SAFETY: `cur_link` is `head` or a live node in `head`'s chain.
+        let mut next = unsafe { cur_flink.read() };
+        while next != head {
+            let entry = next.cast::<RTL_DYNAMIC_HASH_TABLE_ENTRY>();
+            let sig_slot = entry
+                .wrapping_byte_add(offset_of!(RTL_DYNAMIC_HASH_TABLE_ENTRY, Signature))
+                .cast::<usize>();
+            // SAFETY: `entry` is a live node in `head`'s bucket chain.
+            if unsafe { sig_slot.read() } != RTL_HASH_RESERVED_SIGNATURE {
+                // SAFETY: caller guarantees `enumerator` is writable.
+                unsafe { cur_slot.write(entry) };
+                return entry;
+            }
+            let next_flink = next
+                .wrapping_byte_add(offset_of!(LIST_ENTRY, Flink))
+                .cast::<*mut LIST_ENTRY>();
+            // SAFETY: `next` is a live node in `head`'s bucket chain.
+            next = unsafe { next_flink.read() };
+        }
+        // SAFETY: caller guarantees `enumerator` is readable.
+        let idx = unsafe { idx_slot.read() } + 1;
+        if idx >= table_size {
+            // SAFETY: caller guarantees `enumerator` is writable.
+            unsafe { idx_slot.write(table_size) };
+            // SAFETY: caller guarantees `enumerator` is writable.
+            unsafe { chain_slot.write(null_mut()) };
+            // SAFETY: caller guarantees `enumerator` is writable.
+            unsafe { cur_slot.write(null_mut()) };
             return null_mut();
         }
-        let table_size = (&raw const (*hash_table).TableSize).read();
-        let mut cur_link = (&raw const (*enumerator).Entry.CurEntry)
-            .read()
-            .cast::<LIST_ENTRY>();
-        loop {
-            let mut next = (&raw const (*cur_link).Flink).read();
-            while next != head {
-                let entry = next.cast::<RTL_DYNAMIC_HASH_TABLE_ENTRY>();
-                if (&raw const (*entry).Signature).read() != RTL_HASH_RESERVED_SIGNATURE {
-                    (&raw mut (*enumerator).Entry.CurEntry).write(entry);
-                    return entry;
-                }
-                next = (&raw const (*next).Flink).read();
-            }
-            let idx = (&raw const (*enumerator).BucketIndex).read() + 1;
-            if idx >= table_size {
-                (&raw mut (*enumerator).BucketIndex).write(table_size);
-                (&raw mut (*enumerator).ChainHead).write(null_mut());
-                (&raw mut (*enumerator).Entry.CurEntry).write(null_mut());
-                return null_mut();
-            }
-            head = bucket_head(hash_table, idx);
-            (&raw mut (*enumerator).BucketIndex).write(idx);
-            (&raw mut (*enumerator).ChainHead).write(head);
-            cur_link = head;
-        }
+        // SAFETY: `idx < table_size` and `hash_table` is live.
+        head = unsafe { bucket_head(hash_table, idx) };
+        // SAFETY: caller guarantees `enumerator` is writable.
+        unsafe { idx_slot.write(idx) };
+        // SAFETY: caller guarantees `enumerator` is writable.
+        unsafe { chain_slot.write(head) };
+        cur_link = head;
     }
 }
 
@@ -793,9 +1130,17 @@ pub(crate) unsafe extern "C" fn RtlEndStrongEnumerationHashTable(
     if enumerator.is_null() {
         return;
     }
-    // SAFETY: per the contract.
-    unsafe {
-        (&raw mut (*enumerator).ChainHead).write(null_mut());
-        (&raw mut (*enumerator).Entry.CurEntry).write(null_mut());
-    }
+    let chain_slot = enumerator
+        .wrapping_byte_add(offset_of!(RTL_DYNAMIC_HASH_TABLE_ENUMERATOR, ChainHead))
+        .cast::<*mut LIST_ENTRY>();
+    // SAFETY: caller guarantees `enumerator` is writable.
+    unsafe { chain_slot.write(null_mut()) };
+    let cur_slot = enumerator
+        .wrapping_byte_add(offset_of!(
+            RTL_DYNAMIC_HASH_TABLE_ENUMERATOR,
+            Entry.CurEntry
+        ))
+        .cast::<*mut RTL_DYNAMIC_HASH_TABLE_ENTRY>();
+    // SAFETY: caller guarantees `enumerator` is writable.
+    unsafe { cur_slot.write(null_mut()) };
 }

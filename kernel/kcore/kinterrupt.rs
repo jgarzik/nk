@@ -141,8 +141,14 @@ fn object_of(entry: *mut LIST_ENTRY) -> *mut KINTERRUPT {
 /// `interrupt` is a linked interrupt object, and the chain is being
 /// walked or changed by the caller.
 unsafe fn next(interrupt: *mut KINTERRUPT) -> *mut KINTERRUPT {
-    // SAFETY: per the contract.
-    object_of(unsafe { (&raw const (*interrupt).InterruptListEntry.Flink).read() })
+    let flink_slot = interrupt
+        .wrapping_byte_add(
+            core::mem::offset_of!(KINTERRUPT, InterruptListEntry)
+                + core::mem::offset_of!(LIST_ENTRY, Flink),
+        )
+        .cast::<*mut LIST_ENTRY>();
+    // SAFETY: `interrupt` is linked in a chain currently being walked or changed.
+    object_of(unsafe { flink_slot.read() })
 }
 
 /// Call one object's service routine: at its `SynchronizeIrql`, with
@@ -152,41 +158,67 @@ unsafe fn next(interrupt: *mut KINTERRUPT) -> *mut KINTERRUPT {
 /// `interrupt` is a connected interrupt object and the chain is being
 /// walked by the caller, at or below the object's `SynchronizeIrql`.
 unsafe fn serve(interrupt: *mut KINTERRUPT) -> bool {
-    // SAFETY: per the contract; the object's fields are read one by one
-    // through the raw pointer.
-    unsafe {
-        let synchronize = (&raw const (*interrupt).SynchronizeIrql).read();
-        let lock = (&raw const (*interrupt).ActualLock).read();
-        let context = (&raw const (*interrupt).ServiceContext).read();
-        let old = irql::current();
-        if synchronize > old {
-            // SAFETY: raising to `SynchronizeIrql` around ISR dispatch; restored below.
-            arch::set_irql(synchronize);
-        }
-        kspin::acquire(lock);
-        (*interrupt).DispatchCount.fetch_add(1, Ordering::Relaxed);
-        // No driver's frame lies beneath a service routine.
-        let guard = seh::Guard::Base(seh::Unhandled::KernelMode);
-        let msg_routine = (&raw const (*interrupt).MessageServiceRoutine).read();
-        let claimed = if msg_routine.is_some() {
-            let message = (&raw const (*interrupt).MessageIndex).read();
-            msg_routine.call((interrupt, context, message), &guard)
-        } else {
-            (&raw const (*interrupt).ServiceRoutine)
-                .read()
-                .call((interrupt, context), &guard)
-        }
-        .is_some_and(|v| v != 0);
-        kspin::word(lock).store(0, Ordering::Release);
-        if synchronize > old {
-            // SAFETY: restoring ISR entry IRQL after releasing interrupt spinlock.
-            arch::set_irql(old);
-        }
-        if claimed {
-            (*interrupt).ServiceCount.fetch_add(1, Ordering::Relaxed);
-        }
-        claimed
+    let sync_slot = interrupt
+        .wrapping_byte_add(core::mem::offset_of!(KINTERRUPT, SynchronizeIrql))
+        .cast::<KIRQL>();
+    let lock_slot = interrupt
+        .wrapping_byte_add(core::mem::offset_of!(KINTERRUPT, ActualLock))
+        .cast::<*mut KSPIN_LOCK>();
+    let ctx_slot = interrupt
+        .wrapping_byte_add(core::mem::offset_of!(KINTERRUPT, ServiceContext))
+        .cast::<*mut c_void>();
+    // SAFETY: `interrupt` is connected and the chain is being walked.
+    let synchronize = unsafe { sync_slot.read() };
+    // SAFETY: `interrupt` is connected and the chain is being walked.
+    let lock = unsafe { lock_slot.read() };
+    // SAFETY: `interrupt` is connected and the chain is being walked.
+    let context = unsafe { ctx_slot.read() };
+    let old = irql::current();
+    if synchronize > old {
+        // SAFETY: raising to `SynchronizeIrql` around ISR dispatch; restored below.
+        unsafe { arch::set_irql(synchronize) };
     }
+    // SAFETY: `lock` is the connected interrupt's initialized `KSPIN_LOCK`.
+    unsafe { kspin::acquire(lock) };
+    // SAFETY: `interrupt` is connected and `DispatchCount` is atomic.
+    unsafe { (*interrupt).DispatchCount.fetch_add(1, Ordering::Relaxed) };
+    // No driver's frame lies beneath a service routine.
+    let guard = seh::Guard::Base(seh::Unhandled::KernelMode);
+    let msg_slot = interrupt
+        .wrapping_byte_add(core::mem::offset_of!(KINTERRUPT, MessageServiceRoutine))
+        .cast::<DriverFn<KMESSAGE_SERVICE_ROUTINE>>();
+    // SAFETY: `interrupt` is connected and the chain is being walked.
+    let msg_routine = unsafe { msg_slot.read() };
+    let claimed = if msg_routine.is_some() {
+        let msg_idx_slot = interrupt
+            .wrapping_byte_add(core::mem::offset_of!(KINTERRUPT, MessageIndex))
+            .cast::<u32>();
+        // SAFETY: `interrupt` is connected and the chain is being walked.
+        let message = unsafe { msg_idx_slot.read() };
+        // SAFETY: `msg_routine` is the connected driver's message ISR; lock and IRQL held.
+        unsafe { msg_routine.call((interrupt, context, message), &guard) }
+    } else {
+        let svc_slot = interrupt
+            .wrapping_byte_add(core::mem::offset_of!(KINTERRUPT, ServiceRoutine))
+            .cast::<DriverFn<KSERVICE_ROUTINE>>();
+        // SAFETY: `interrupt` is connected and the chain is being walked.
+        let svc_routine = unsafe { svc_slot.read() };
+        // SAFETY: `svc_routine` is the connected driver's line ISR; lock and IRQL held.
+        unsafe { svc_routine.call((interrupt, context), &guard) }
+    }
+    .is_some_and(|v| v != 0);
+    // SAFETY: `lock` was acquired above and remains live while `interrupt` is walked.
+    let lock_word = unsafe { kspin::word(lock) };
+    lock_word.store(0, Ordering::Release);
+    if synchronize > old {
+        // SAFETY: restoring ISR entry IRQL after releasing interrupt spinlock.
+        unsafe { arch::set_irql(old) };
+    }
+    if claimed {
+        // SAFETY: `interrupt` is connected and `ServiceCount` is atomic.
+        unsafe { (*interrupt).ServiceCount.fetch_add(1, Ordering::Relaxed) };
+    }
+    claimed
 }
 
 /// The interrupt on `vector` arrived: call the service routines
@@ -204,33 +236,37 @@ fn service(vector: u32) {
         if first.is_null() {
             return false;
         }
-        // SAFETY: the chain is being walked, so its objects are linked
-        // and live; every object of a chain has the same mode.
-        unsafe {
-            if next(first) == first {
-                return serve(first);
-            }
-            let edge = (&raw const (*first).Mode).read() == Trigger::Edge.mode();
-            let mut claimed = false;
+        // SAFETY: the chain is being walked, so its objects are linked and live.
+        if unsafe { next(first) } == first {
+            // SAFETY: `first` is connected and the chain is being walked.
+            return unsafe { serve(first) };
+        }
+        let mode_slot = first
+            .wrapping_byte_add(core::mem::offset_of!(KINTERRUPT, Mode))
+            .cast::<u32>();
+        // SAFETY: `first` is connected and the chain is being walked; all objects share `Mode`.
+        let edge = unsafe { mode_slot.read() } == Trigger::Edge.mode();
+        let mut claimed = false;
+        loop {
+            let mut this_pass = false;
+            let mut interrupt = first;
             loop {
-                let mut this_pass = false;
-                let mut interrupt = first;
-                loop {
-                    if serve(interrupt) {
-                        this_pass = true;
-                        if !edge {
-                            break;
-                        }
-                    }
-                    interrupt = next(interrupt);
-                    if interrupt == first {
+                // SAFETY: `interrupt` is connected and the chain is being walked.
+                if unsafe { serve(interrupt) } {
+                    this_pass = true;
+                    if !edge {
                         break;
                     }
                 }
-                claimed |= this_pass;
-                if !edge || !this_pass {
-                    return claimed;
+                // SAFETY: `interrupt` is linked in the chain being walked.
+                interrupt = unsafe { next(interrupt) };
+                if interrupt == first {
+                    break;
                 }
+            }
+            claimed |= this_pass;
+            if !edge || !this_pass {
+                return claimed;
             }
         }
     });
@@ -271,13 +307,11 @@ pub(crate) fn served(vector: u32) -> (u32, u32) {
         let mut interrupt = first;
         loop {
             objects += 1;
-            // SAFETY: the chain is being walked, so its objects are
-            // linked and live; the counter is read through a pointer,
-            // other processors counting in it meanwhile.
-            unsafe {
-                calls = calls.wrapping_add((*interrupt).DispatchCount.load(Ordering::Relaxed));
-                interrupt = next(interrupt);
-            }
+            // SAFETY: the chain is being walked, so `interrupt` is live and `DispatchCount` is atomic.
+            let count = unsafe { (*interrupt).DispatchCount.load(Ordering::Relaxed) };
+            calls = calls.wrapping_add(count);
+            // SAFETY: `interrupt` is linked in the chain being walked.
+            interrupt = unsafe { next(interrupt) };
             if interrupt == first {
                 return (objects, calls);
             }
@@ -336,13 +370,15 @@ pub(crate) unsafe fn connect(connection: &Connection) -> Result<*mut KINTERRUPT,
     if interrupt.is_null() {
         return Err(STATUS_INSUFFICIENT_RESOURCES);
     }
-    // SAFETY: a fresh, zeroed block of the object's size.
+    let own_lock = interrupt
+        .wrapping_byte_add(core::mem::offset_of!(KINTERRUPT, SpinLock))
+        .cast::<KSPIN_LOCK>();
+    let (routine, message_routine, message) = match connection.routine {
+        Routine::Line(routine) => (routine, DriverFn::NULL, 0),
+        Routine::Message(routine, message) => (DriverFn::NULL, routine, message),
+    };
+    // SAFETY: `interrupt` is a fresh, uniquely owned pool block of `size_of::<KINTERRUPT>()` bytes.
     unsafe {
-        let own_lock = &raw mut (*interrupt).SpinLock;
-        let (routine, message_routine, message) = match connection.routine {
-            Routine::Line(routine) => (routine, DriverFn::NULL, 0),
-            Routine::Message(routine, message) => (DriverFn::NULL, routine, message),
-        };
         interrupt.write(KINTERRUPT {
             Type: INTERRUPT_OBJECT,
             Size: size as i16,
@@ -386,12 +422,14 @@ pub(crate) unsafe fn connect(connection: &Connection) -> Result<*mut KINTERRUPT,
             RedirectObject: core::ptr::null_mut(),
             PhysicalDeviceObject: connection.device,
         });
-        if activate(interrupt) {
-            Ok(interrupt)
-        } else {
-            free(interrupt);
-            Err(STATUS_INVALID_PARAMETER)
-        }
+    }
+    // SAFETY: `interrupt` was just initialized above.
+    if unsafe { activate(interrupt) } {
+        Ok(interrupt)
+    } else {
+        // SAFETY: `interrupt` failed to activate and is not in any chain.
+        unsafe { free(interrupt) };
+        Err(STATUS_INVALID_PARAMETER)
     }
 }
 
@@ -418,43 +456,94 @@ unsafe fn free(interrupt: *mut KINTERRUPT) {
 /// `interrupt` is a live interrupt object from [`connect`].
 pub(crate) unsafe fn activate(interrupt: *mut KINTERRUPT) -> bool {
     let mut connect = CONNECT.lock();
-    // SAFETY: `interrupt` is a live interrupt object from `connect`; connection
-    // state changes only under `CONNECT`.
-    unsafe {
-        if (*interrupt).Connected != 0 {
-            return true;
-        }
-        let vector = (*interrupt).Vector;
-        let chain = &CHAINS[vector as usize];
-        let first = chain.first.load(Ordering::Acquire);
-        if !first.is_null()
-            && ((*first).ShareVector == 0
-                || (*interrupt).ShareVector == 0
-                || (*first).Mode != (*interrupt).Mode)
-        {
+    let connected_slot = interrupt
+        .wrapping_byte_add(core::mem::offset_of!(KINTERRUPT, Connected))
+        .cast::<u8>();
+    // SAFETY: `interrupt` is a live interrupt object from `connect`; state changes only under `CONNECT`.
+    if unsafe { connected_slot.read() } != 0 {
+        return true;
+    }
+    let vector_slot = interrupt
+        .wrapping_byte_add(core::mem::offset_of!(KINTERRUPT, Vector))
+        .cast::<u32>();
+    // SAFETY: `interrupt` is a live interrupt object from `connect`.
+    let vector = unsafe { vector_slot.read() };
+    let chain = &CHAINS[vector as usize];
+    let first = chain.first.load(Ordering::Acquire);
+    if !first.is_null() {
+        let first_share = first
+            .wrapping_byte_add(core::mem::offset_of!(KINTERRUPT, ShareVector))
+            .cast::<u8>();
+        let my_share = interrupt
+            .wrapping_byte_add(core::mem::offset_of!(KINTERRUPT, ShareVector))
+            .cast::<u8>();
+        let first_mode = first
+            .wrapping_byte_add(core::mem::offset_of!(KINTERRUPT, Mode))
+            .cast::<u32>();
+        let my_mode = interrupt
+            .wrapping_byte_add(core::mem::offset_of!(KINTERRUPT, Mode))
+            .cast::<u32>();
+        // SAFETY: `CONNECT` is held so `first` cannot be disconnected.
+        let s1 = unsafe { first_share.read() };
+        // SAFETY: `interrupt` is live under `CONNECT`.
+        let s2 = unsafe { my_share.read() };
+        // SAFETY: `CONNECT` is held so `first` cannot be disconnected.
+        let m1 = unsafe { first_mode.read() };
+        // SAFETY: `interrupt` is live under `CONNECT`.
+        let m2 = unsafe { my_mode.read() };
+        if s1 == 0 || s2 == 0 || m1 != m2 {
             return false;
         }
-        let entry = &raw mut (*interrupt).InterruptListEntry;
-        chain.changing(&mut connect, |head| {
-            if first.is_null() {
-                (*entry).Flink = entry;
-                (*entry).Blink = entry;
-                head.store(interrupt, Ordering::Release);
-            } else {
-                // Before the first: at the end of the ring.
-                let ring = &raw mut (*first).InterruptListEntry;
-                let last = (*ring).Blink;
-                (*entry).Flink = ring;
-                (*entry).Blink = last;
-                (*last).Flink = entry;
-                (*ring).Blink = entry;
-            }
-        });
-        (*interrupt).Connected = 1;
+    }
+    let entry = interrupt
+        .wrapping_byte_add(core::mem::offset_of!(KINTERRUPT, InterruptListEntry))
+        .cast::<LIST_ENTRY>();
+    chain.changing(&mut connect, |head| {
         if first.is_null() {
-            interrupt::register(vector, (*interrupt).Irql, service);
-            hal::interrupt::enable(vector, true);
+            // SAFETY: chain gate is held exclusively; initializing single-element ring.
+            unsafe {
+                entry.write(LIST_ENTRY {
+                    Flink: entry,
+                    Blink: entry,
+                });
+            }
+            head.store(interrupt, Ordering::Release);
+        } else {
+            // Before the first: at the end of the ring.
+            let ring = first
+                .wrapping_byte_add(core::mem::offset_of!(KINTERRUPT, InterruptListEntry))
+                .cast::<LIST_ENTRY>();
+            let ring_blink = ring
+                .wrapping_byte_add(core::mem::offset_of!(LIST_ENTRY, Blink))
+                .cast::<*mut LIST_ENTRY>();
+            // SAFETY: chain gate is held exclusively; `first` is linked in the ring.
+            let last = unsafe { ring_blink.read() };
+            // SAFETY: chain gate is held exclusively; linking `entry` before `ring`.
+            unsafe {
+                entry.write(LIST_ENTRY {
+                    Flink: ring,
+                    Blink: last,
+                });
+            }
+            let last_flink = last
+                .wrapping_byte_add(core::mem::offset_of!(LIST_ENTRY, Flink))
+                .cast::<*mut LIST_ENTRY>();
+            // SAFETY: chain gate is held exclusively; `last` is a live ring node.
+            unsafe { last_flink.write(entry) };
+            // SAFETY: chain gate is held exclusively; updating `ring.Blink`.
+            unsafe { ring_blink.write(entry) };
         }
+    });
+    // SAFETY: `interrupt` is now linked under `CONNECT`.
+    unsafe { connected_slot.write(1) };
+    if first.is_null() {
+        let irql_slot = interrupt
+            .wrapping_byte_add(core::mem::offset_of!(KINTERRUPT, Irql))
+            .cast::<KIRQL>();
+        // SAFETY: `interrupt` is live under `CONNECT`.
+        let irql = unsafe { irql_slot.read() };
+        interrupt::register(vector, irql, service);
+        hal::interrupt::enable(vector, true);
     }
     true
 }
@@ -467,33 +556,56 @@ pub(crate) unsafe fn activate(interrupt: *mut KINTERRUPT) -> bool {
 /// `interrupt` is a live interrupt object from [`connect`].
 pub(crate) unsafe fn deactivate(interrupt: *mut KINTERRUPT) {
     let mut connect = CONNECT.lock();
-    // SAFETY: `interrupt` is a live interrupt object from `connect`; connection
-    // state changes only under `CONNECT`.
-    unsafe {
-        if (*interrupt).Connected == 0 {
-            return;
-        }
-        let vector = (*interrupt).Vector;
-        let entry = &raw mut (*interrupt).InterruptListEntry;
-        let alone = (*entry).Flink == entry;
-        if alone {
-            // Nothing is left to serve the interrupt: hold it back first.
-            hal::interrupt::enable(vector, false);
-        }
-        CHAINS[vector as usize].changing(&mut connect, |head| {
-            if alone {
-                head.store(core::ptr::null_mut(), Ordering::Release);
-            } else {
-                let (after, before) = ((*entry).Flink, (*entry).Blink);
-                (*before).Flink = after;
-                (*after).Blink = before;
-                if head.load(Ordering::Relaxed) == interrupt {
-                    head.store(object_of(after), Ordering::Release);
-                }
-            }
-        });
-        (*interrupt).Connected = 0;
+    let connected_slot = interrupt
+        .wrapping_byte_add(core::mem::offset_of!(KINTERRUPT, Connected))
+        .cast::<u8>();
+    // SAFETY: `interrupt` is a live interrupt object from `connect`; state changes only under `CONNECT`.
+    if unsafe { connected_slot.read() } == 0 {
+        return;
     }
+    let vector_slot = interrupt
+        .wrapping_byte_add(core::mem::offset_of!(KINTERRUPT, Vector))
+        .cast::<u32>();
+    // SAFETY: `interrupt` is live under `CONNECT`.
+    let vector = unsafe { vector_slot.read() };
+    let entry = interrupt
+        .wrapping_byte_add(core::mem::offset_of!(KINTERRUPT, InterruptListEntry))
+        .cast::<LIST_ENTRY>();
+    let entry_flink = entry
+        .wrapping_byte_add(core::mem::offset_of!(LIST_ENTRY, Flink))
+        .cast::<*mut LIST_ENTRY>();
+    // SAFETY: `interrupt` is connected under `CONNECT`.
+    let alone = unsafe { entry_flink.read() } == entry;
+    if alone {
+        // Nothing is left to serve the interrupt: hold it back first.
+        hal::interrupt::enable(vector, false);
+    }
+    CHAINS[vector as usize].changing(&mut connect, |head| {
+        if alone {
+            head.store(core::ptr::null_mut(), Ordering::Release);
+        } else {
+            // SAFETY: chain gate is held exclusively; `entry` is in a multi-node ring.
+            let LIST_ENTRY {
+                Flink: after,
+                Blink: before,
+            } = unsafe { entry.read() };
+            let before_flink = before
+                .wrapping_byte_add(core::mem::offset_of!(LIST_ENTRY, Flink))
+                .cast::<*mut LIST_ENTRY>();
+            let after_blink = after
+                .wrapping_byte_add(core::mem::offset_of!(LIST_ENTRY, Blink))
+                .cast::<*mut LIST_ENTRY>();
+            // SAFETY: chain gate is held exclusively; `before` is a live ring node.
+            unsafe { before_flink.write(after) };
+            // SAFETY: chain gate is held exclusively; `after` is a live ring node.
+            unsafe { after_blink.write(before) };
+            if head.load(Ordering::Relaxed) == interrupt {
+                head.store(object_of(after), Ordering::Release);
+            }
+        }
+    });
+    // SAFETY: `interrupt` has been unlinked under `CONNECT`.
+    unsafe { connected_slot.write(0) };
 }
 
 /// Disconnect `interrupt` and free it.
@@ -501,11 +613,10 @@ pub(crate) unsafe fn deactivate(interrupt: *mut KINTERRUPT) {
 /// # Safety
 /// `interrupt` came from [`connect`] and is not used afterwards.
 pub(crate) unsafe fn disconnect(interrupt: *mut KINTERRUPT) {
-    // SAFETY: per the contract.
-    unsafe {
-        deactivate(interrupt);
-        free(interrupt);
-    }
+    // SAFETY: caller guarantees `interrupt` is a live interrupt object from `connect`.
+    unsafe { deactivate(interrupt) };
+    // SAFETY: `interrupt` was just deactivated and is no longer in any chain.
+    unsafe { free(interrupt) };
 }
 
 /// Raise to `interrupt`'s `SynchronizeIrql` and acquire its spin lock.
@@ -513,12 +624,20 @@ pub(crate) unsafe fn disconnect(interrupt: *mut KINTERRUPT) {
 /// # Safety
 /// `interrupt` is a connected interrupt object.
 unsafe fn acquire_spin_lock(interrupt: *mut KINTERRUPT) -> KIRQL {
+    let sync_slot = interrupt
+        .wrapping_byte_add(core::mem::offset_of!(KINTERRUPT, SynchronizeIrql))
+        .cast::<KIRQL>();
+    let lock_slot = interrupt
+        .wrapping_byte_add(core::mem::offset_of!(KINTERRUPT, ActualLock))
+        .cast::<*mut KSPIN_LOCK>();
     // SAFETY: caller guarantees `interrupt` is a connected interrupt object.
-    unsafe {
-        let old = kspin::raise_driver_irql((&raw const (*interrupt).SynchronizeIrql).read());
-        kspin::acquire((&raw const (*interrupt).ActualLock).read());
-        old
-    }
+    let sync_irql = unsafe { sync_slot.read() };
+    let old = kspin::raise_driver_irql(sync_irql);
+    // SAFETY: caller guarantees `interrupt` is a connected interrupt object.
+    let lock = unsafe { lock_slot.read() };
+    // SAFETY: `lock` is the connected interrupt's initialized `KSPIN_LOCK`.
+    unsafe { kspin::acquire(lock) };
+    old
 }
 
 /// Release `interrupt`'s spin lock and restore `old_irql`.
@@ -526,10 +645,14 @@ unsafe fn acquire_spin_lock(interrupt: *mut KINTERRUPT) -> KIRQL {
 /// # Safety
 /// Caller holds `interrupt`'s lock from [`acquire_spin_lock`].
 unsafe fn release_spin_lock(interrupt: *mut KINTERRUPT, old_irql: KIRQL) {
+    let lock_slot = interrupt
+        .wrapping_byte_add(core::mem::offset_of!(KINTERRUPT, ActualLock))
+        .cast::<*mut KSPIN_LOCK>();
     // SAFETY: caller holds `interrupt`'s lock from `acquire_spin_lock`.
-    unsafe {
-        kspin::word((&raw const (*interrupt).ActualLock).read()).store(0, Ordering::Release);
-    }
+    let lock = unsafe { lock_slot.read() };
+    // SAFETY: `lock` is the held `KSPIN_LOCK` of this connected interrupt.
+    let lock_word = unsafe { kspin::word(lock) };
+    lock_word.store(0, Ordering::Release);
     kspin::lower_driver_irql(old_irql);
 }
 
@@ -570,11 +693,14 @@ struct Held {
 /// # Safety
 /// `held` points to the `Held` of a call in progress.
 unsafe fn let_go(held: *mut c_void) {
-    // SAFETY: per the contract.
-    unsafe {
-        let held = held.cast::<Held>();
-        release_spin_lock((*held).interrupt, (*held).old_irql);
-    }
+    let held_ptr = held.cast::<Held>();
+    // SAFETY: `held` points to the live `Held` on `KeSynchronizeExecution`'s stack frame.
+    let Held {
+        interrupt,
+        old_irql,
+    } = unsafe { held_ptr.read() };
+    // SAFETY: `KeSynchronizeExecution` holds `interrupt`'s spin lock and is unwinding.
+    unsafe { release_spin_lock(interrupt, old_irql) };
 }
 
 /// [`KeSynchronizeExecution`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kesynchronizeexecution):
@@ -593,24 +719,27 @@ pub(crate) unsafe extern "C" fn KeSynchronizeExecution(
     let Some(routine) = routine else {
         return 0;
     };
-    // SAFETY: per the contract.
-    unsafe {
-        let mut held = Held {
-            interrupt,
-            old_irql: acquire_spin_lock(interrupt),
-        };
-        let guard = seh::Guard::Undo {
-            undo: let_go,
-            context: (&raw mut held).cast(),
-        };
-        let result = seh::call(
+    // SAFETY: caller guarantees `interrupt` is a connected interrupt object.
+    let old_irql = unsafe { acquire_spin_lock(interrupt) };
+    let mut held = Held {
+        interrupt,
+        old_irql,
+    };
+    let guard = seh::Guard::Undo {
+        undo: let_go,
+        context: (&raw mut held).cast(),
+    };
+    // SAFETY: caller guarantees `routine` may be called with `context`; `guard` releases lock on unwind.
+    let result = unsafe {
+        seh::call(
             routine as *const () as usize,
             [context as usize, 0, 0, 0],
             &guard,
-        ) as u8;
-        release_spin_lock(interrupt, held.old_irql);
-        result
-    }
+        )
+    } as u8;
+    // SAFETY: `acquire_spin_lock` succeeded above and `routine` returned normally.
+    unsafe { release_spin_lock(interrupt, held.old_irql) };
+    result
 }
 
 /// [`IoGetAffinityInterrupt`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iogetaffinityinterrupt):
@@ -627,10 +756,15 @@ pub(crate) unsafe extern "C" fn IoGetAffinityInterrupt(
     if interrupt.is_null() || affinity.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    // SAFETY: per the contract.
+    let number_slot = interrupt
+        .wrapping_byte_add(core::mem::offset_of!(KINTERRUPT, Number))
+        .cast::<u32>();
+    // SAFETY: caller guarantees non-null `interrupt` is a connected interrupt object.
+    let number = unsafe { number_slot.read() };
+    // SAFETY: caller guarantees non-null `affinity` is valid for writes.
     unsafe {
         affinity.write(GROUP_AFFINITY {
-            Mask: 1 << (&raw const (*interrupt).Number).read(),
+            Mask: 1 << number,
             Group: 0,
             Reserved: [0; 3],
         });

@@ -1016,20 +1016,15 @@ mod tests {
         })
         .unwrap();
         assert_eq!(record.len(), 0x80 + 0x48 + 0x30);
-        // SAFETY: the record begins with a header and a descriptor.
-        let (h, s) = unsafe {
-            (
-                record
-                    .as_ptr()
-                    .cast::<WHEA_ERROR_RECORD_HEADER>()
-                    .read_unaligned(),
-                record
-                    .as_ptr()
-                    .add(0x80)
-                    .cast::<WHEA_ERROR_RECORD_SECTION_DESCRIPTOR>()
-                    .read_unaligned(),
-            )
-        };
+        let hdr_ptr = record.as_ptr().cast::<WHEA_ERROR_RECORD_HEADER>();
+        // SAFETY: `record` is `0x80 + 0x48 + 0x30` bytes and begins with a header.
+        let h = unsafe { hdr_ptr.read_unaligned() };
+        let sec_ptr = record
+            .as_ptr()
+            .wrapping_add(0x80)
+            .cast::<WHEA_ERROR_RECORD_SECTION_DESCRIPTOR>();
+        // SAFETY: `record` has a section descriptor starting at offset `0x80`.
+        let s = unsafe { sec_ptr.read_unaligned() };
         assert_eq!({ h.Signature }, 0x5245_5043);
         assert_eq!({ h.SectionCount }, 1);
         assert_eq!({ h.Severity }, 1);

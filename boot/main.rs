@@ -7,7 +7,6 @@
 
 #![no_std]
 #![no_main]
-#![deny(clippy::multiple_unsafe_ops_per_block)]
 
 extern crate alloc;
 

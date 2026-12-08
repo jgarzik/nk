@@ -637,12 +637,10 @@ impl<T> Guard<'_, T> {
         let id = self.lock.id();
         // SAFETY: holding `&mut self` holds the spinlock exclusively for the
         // returned borrow lifetime.
-        unsafe {
-            (
-                &mut *self.lock.value.get(),
-                nk_kcore::LockWitness::from_raw_id(id),
-            )
-        }
+        let value = unsafe { &mut *self.lock.value.get() };
+        // SAFETY: `id` is the identity of the spinlock currently held by `self`.
+        let witness = unsafe { nk_kcore::LockWitness::from_raw_id(id) };
+        (value, witness)
     }
 }
 
@@ -730,12 +728,13 @@ mod embedded_tests {
     }
 
     fn start_flood(_: usize) {
+        let dpc = FLOOD_DPC.0.get().cast::<KDPC>();
         // SAFETY: static storage for a `KDPC` that is not queued.
+        unsafe { super::super::dpc::initialize(dpc, Some(flood), core::ptr::null_mut()) };
+        // SAFETY: `dpc` was just initialized and stays valid for the lifetime of the test.
         unsafe {
-            let dpc = FLOOD_DPC.0.get().cast::<KDPC>();
-            super::super::dpc::initialize(dpc, Some(flood), core::ptr::null_mut());
-            super::super::dpc::insert_queue(dpc, core::ptr::null_mut(), core::ptr::null_mut());
-        }
+            super::super::dpc::insert_queue(dpc, core::ptr::null_mut(), core::ptr::null_mut())
+        };
     }
 
     /// Interrupts whose handler takes a lock arrive, from another processor

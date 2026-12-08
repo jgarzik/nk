@@ -12,8 +12,8 @@
 use crate::kcore::seh::{self, DriverCall, DriverFn, Guard};
 use core::cmp::Ordering;
 use core::ffi::c_void;
-use core::mem::size_of;
-use core::ptr::{addr_of_mut, null_mut};
+use core::mem::{offset_of, size_of};
+use core::ptr::null_mut;
 use nk_ntabi::rtl::*;
 use nk_rtl::avl::{self, Links, Search};
 use nk_rtl::rb;
@@ -24,7 +24,7 @@ const HEADER: usize = size_of::<RTL_BALANCED_LINKS>();
 mod adapter {
     use core::cmp::Ordering;
     use core::ffi::c_void;
-    use core::ptr::addr_of_mut;
+    use core::mem::offset_of;
 
     use crate::kcore::seh::{DriverCall, Guard};
     use nk_ntabi::rtl::{
@@ -79,8 +79,11 @@ mod adapter {
         }
 
         pub(super) fn head(&self) -> AvlNode {
-            // SAFETY: `Table::new` guarantees `self.0` is a live `RTL_AVL_TABLE`.
-            AvlNode(unsafe { addr_of_mut!((*self.0).BalancedRoot) })
+            AvlNode(
+                self.0
+                    .wrapping_byte_add(offset_of!(RTL_AVL_TABLE, BalancedRoot))
+                    .cast(),
+            )
         }
 
         pub(super) fn ordered_pointer(&self) -> AvlNode {
@@ -96,19 +99,16 @@ mod adapter {
                 reason = "RTL_BALANCED_LINKS header size fits in u32"
             )]
             let header_bytes = HEADER as u32;
-            // SAFETY: `Table::new` guarantees `self.0` is an initialised `RTL_AVL_TABLE`;
-            // no NK RAII guards are held across the driver callback.
-            unsafe {
-                let allocate = (*self.0).AllocateRoutine;
-                let ptr = allocate
-                    .call((self.0, size + header_bytes), &Guard::Nothing)
-                    .expect("an AVL table's allocate routine");
-                if ptr.is_null() {
-                    return None;
-                }
-                let elem = ptr.cast::<u8>().add(HEADER);
-                Some((AvlNode(ptr.cast()), elem))
+            // SAFETY: `Table::new` guarantees `self.0` is an initialised `RTL_AVL_TABLE`.
+            let allocate = unsafe { (*self.0).AllocateRoutine };
+            // SAFETY: `AllocateRoutine` was installed by the caller; no NK RAII guards are held.
+            let ptr = unsafe { allocate.call((self.0, size + header_bytes), &Guard::Nothing) }
+                .expect("an AVL table's allocate routine");
+            if ptr.is_null() {
+                return None;
             }
+            let elem = ptr.cast::<u8>().wrapping_add(HEADER);
+            Some((AvlNode(ptr.cast()), elem))
         }
 
         /// How `buffer` compares with the element of node `at`.
@@ -116,17 +116,15 @@ mod adapter {
         /// # Safety
         /// The table was initialised with a compare routine and `buffer` is valid for it.
         pub(super) unsafe fn order(&self, buffer: *mut c_void, at: AvlNode) -> Ordering {
-            // SAFETY: per the contract; no NK RAII guards are held.
-            unsafe {
-                let compare = (*self.0).CompareRoutine;
-                let res = compare
-                    .call((self.0, buffer, at.elem_ptr()), &Guard::Nothing)
-                    .expect("an AVL table's compare routine");
-                match res {
-                    GENERIC_LESS_THAN => Ordering::Less,
-                    GENERIC_GREATER_THAN => Ordering::Greater,
-                    _ => Ordering::Equal,
-                }
+            // SAFETY: `Table::new` guarantees `self.0` is an initialised `RTL_AVL_TABLE`.
+            let compare = unsafe { (*self.0).CompareRoutine };
+            // SAFETY: caller guarantees `buffer` is valid for `CompareRoutine`; no NK RAII guards are held.
+            let res = unsafe { compare.call((self.0, buffer, at.elem_ptr()), &Guard::Nothing) }
+                .expect("an AVL table's compare routine");
+            match res {
+                GENERIC_LESS_THAN => Ordering::Less,
+                GENERIC_GREATER_THAN => Ordering::Greater,
+                _ => Ordering::Equal,
             }
         }
 
@@ -274,11 +272,11 @@ mod adapter {
             } else {
                 to.0 & !3
             };
+            let node = Self::node(at);
             // SAFETY: `at` is a live `RTL_BALANCED_NODE`.
-            unsafe {
-                let cur = (*Self::node(at)).ParentValue & 3;
-                (*Self::node(at)).ParentValue = parent_bits | cur;
-            }
+            let cur = unsafe { (*node).ParentValue } & 3;
+            // SAFETY: `at` is a live writable `RTL_BALANCED_NODE`.
+            unsafe { (*node).ParentValue = parent_bits | cur };
         }
 
         fn set_left(&mut self, at: BalancedNode, to: BalancedNode) {
@@ -304,11 +302,11 @@ mod adapter {
                 return;
             }
             let bits = usize::from(to.cast_unsigned() & 3);
+            let node = Self::node(at);
             // SAFETY: `at` is a live `RTL_BALANCED_NODE`.
-            unsafe {
-                let parent_bits = (*Self::node(at)).ParentValue & !3;
-                (*Self::node(at)).ParentValue = parent_bits | bits;
-            }
+            let parent_bits = unsafe { (*node).ParentValue } & !3;
+            // SAFETY: `at` is a live writable `RTL_BALANCED_NODE`.
+            unsafe { (*node).ParentValue = parent_bits | bits };
         }
     }
 
@@ -434,11 +432,11 @@ mod adapter {
 
         fn set_parent(&mut self, node: RbNode, parent: RbNode) {
             let enc = self.encode(node.0, parent) & !3;
+            let node_ptr = Self::node(node.0);
             // SAFETY: `node` is a live `RTL_BALANCED_NODE`.
-            unsafe {
-                let color = (*Self::node(node.0)).ParentValue & 1;
-                (*Self::node(node.0)).ParentValue = enc | color;
-            }
+            let color = unsafe { (*node_ptr).ParentValue } & 1;
+            // SAFETY: `node` is a live writable `RTL_BALANCED_NODE`.
+            unsafe { (*node_ptr).ParentValue = enc | color };
         }
 
         fn is_red(&self, node: RbNode) -> bool {
@@ -447,11 +445,11 @@ mod adapter {
         }
 
         fn set_red(&mut self, node: RbNode, red: bool) {
+            let node_ptr = Self::node(node.0);
             // SAFETY: `node` is a live `RTL_BALANCED_NODE`.
-            unsafe {
-                let p = (*Self::node(node.0)).ParentValue & !1;
-                (*Self::node(node.0)).ParentValue = p | usize::from(red);
-            }
+            let p = unsafe { (*node_ptr).ParentValue } & !1;
+            // SAFETY: `node` is a live writable `RTL_BALANCED_NODE`.
+            unsafe { (*node_ptr).ParentValue = p | usize::from(red) };
         }
     }
 }
@@ -470,24 +468,30 @@ pub(crate) unsafe extern "system" fn RtlInitializeGenericTableAvl(
     free: Option<AvlFree>,
     context: *mut c_void,
 ) {
-    // SAFETY: per the contract; the header is written field by field.
+    let root = table
+        .wrapping_byte_add(offset_of!(RTL_AVL_TABLE, BalancedRoot))
+        .cast::<RTL_BALANCED_LINKS>();
+    // SAFETY: caller guarantees `table` points to writable `RTL_AVL_TABLE` storage.
     unsafe {
-        let root = addr_of_mut!((*table).BalancedRoot);
-        (*root).Parent = root;
-        (*root).LeftChild = null_mut();
-        (*root).RightChild = null_mut();
-        (*root).Balance = 0;
-        (*root).Reserved = [0; 3];
-        (*table).OrderedPointer = null_mut();
-        (*table).WhichOrderedElement = 0;
-        (*table).NumberGenericTableElements = 0;
-        (*table).DepthOfTree = 0;
-        (*table).RestartKey = null_mut();
-        (*table).DeleteCount = 0;
-        (*table).CompareRoutine = DriverFn::new(compare);
-        (*table).AllocateRoutine = DriverFn::new(allocate);
-        (*table).FreeRoutine = DriverFn::new(free);
-        (*table).TableContext = context;
+        table.write(RTL_AVL_TABLE {
+            BalancedRoot: RTL_BALANCED_LINKS {
+                Parent: root,
+                LeftChild: null_mut(),
+                RightChild: null_mut(),
+                Balance: 0,
+                Reserved: [0; 3],
+            },
+            OrderedPointer: null_mut(),
+            WhichOrderedElement: 0,
+            NumberGenericTableElements: 0,
+            DepthOfTree: 0,
+            RestartKey: null_mut(),
+            DeleteCount: 0,
+            CompareRoutine: DriverFn::new(compare),
+            AllocateRoutine: DriverFn::new(allocate),
+            FreeRoutine: DriverFn::new(free),
+            TableContext: context,
+        });
     }
 }
 
@@ -506,34 +510,41 @@ pub(crate) unsafe extern "C" fn RtlInsertElementGenericTableAvl(
 ) -> *mut c_void {
     // SAFETY: per the contract.
     let (mut tree, _) = unsafe { Table::new(table, null_mut()) };
-    // SAFETY: per the contract.
-    unsafe {
-        let say = |new: bool| {
-            if !new_element.is_null() {
-                new_element.write(u8::from(new));
-            }
-        };
-        let (parent, left) = match tree.search(buffer) {
-            Search::Found(at) => {
-                say(false);
-                return at.elem_ptr();
-            }
-            Search::Absent { parent, left } => (parent, left),
-        };
-        let Some((node, element)) = tree.alloc_node(size) else {
-            return null_mut();
-        };
-        core::ptr::copy_nonoverlapping(buffer.cast::<u8>(), element, size as usize);
-        let head = tree.head();
-        avl::insert(&mut tree, head, parent, left, node);
-        let depth = avl::depth(&tree, head, node);
-        (*table).NumberGenericTableElements += 1;
-        (*table).DepthOfTree = (*table).DepthOfTree.max(depth);
-        (*table).WhichOrderedElement = 0;
-        (*table).OrderedPointer = null_mut();
-        say(true);
-        element.cast()
-    }
+    let say = |new: bool| {
+        if !new_element.is_null() {
+            // SAFETY: caller guarantees non-null `new_element` is writable.
+            unsafe { new_element.write(u8::from(new)) };
+        }
+    };
+    // SAFETY: caller guarantees `table` is initialised and `buffer` is valid for its compare routine.
+    let found = unsafe { tree.search(buffer) };
+    let (parent, left) = match found {
+        Search::Found(at) => {
+            say(false);
+            return at.elem_ptr();
+        }
+        Search::Absent { parent, left } => (parent, left),
+    };
+    let Some((node, element)) = tree.alloc_node(size) else {
+        return null_mut();
+    };
+    // SAFETY: `element` points to `size` freshly allocated writable bytes; `buffer` is readable.
+    unsafe { core::ptr::copy_nonoverlapping(buffer.cast::<u8>(), element, size as usize) };
+    let head = tree.head();
+    avl::insert(&mut tree, head, parent, left, node);
+    let depth = avl::depth(&tree, head, node);
+    // SAFETY: caller guarantees `table` is writable.
+    unsafe { (*table).NumberGenericTableElements += 1 };
+    // SAFETY: caller guarantees `table` is readable.
+    let old_depth = unsafe { (*table).DepthOfTree };
+    // SAFETY: caller guarantees `table` is writable.
+    unsafe { (*table).DepthOfTree = old_depth.max(depth) };
+    // SAFETY: caller guarantees `table` is writable.
+    unsafe { (*table).WhichOrderedElement = 0 };
+    // SAFETY: caller guarantees `table` is writable.
+    unsafe { (*table).OrderedPointer = null_mut() };
+    say(true);
+    element.cast()
 }
 
 /// [`RtlInsertElementGenericTableFullAvl`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-rtlinsertelementgenerictablefullavl):
@@ -554,37 +565,42 @@ pub(crate) unsafe extern "C" fn RtlInsertElementGenericTableFullAvl(
 ) -> *mut c_void {
     // SAFETY: per the contract.
     let (mut tree, hint) = unsafe { Table::new(table, node_or_parent) };
-    // SAFETY: per the contract.
-    unsafe {
-        let say = |new: bool| {
-            if !new_element.is_null() {
-                new_element.write(u8::from(new));
-            }
-        };
-        if search_result == TABLE_FOUND_NODE {
-            say(false);
-            return hint.elem_ptr();
+    let say = |new: bool| {
+        if !new_element.is_null() {
+            // SAFETY: caller guarantees non-null `new_element` is writable.
+            unsafe { new_element.write(u8::from(new)) };
         }
-        let Some((node, element)) = tree.alloc_node(size) else {
-            say(false);
-            return null_mut();
-        };
-        core::ptr::copy_nonoverlapping(buffer.cast::<u8>(), element, size as usize);
-        let head = tree.head();
-        let (parent, left) = if search_result == TABLE_EMPTY_TREE || hint.is_null() {
-            (head, false)
-        } else {
-            (hint, search_result == TABLE_INSERT_AS_LEFT)
-        };
-        avl::insert(&mut tree, head, parent, left, node);
-        let depth = avl::depth(&tree, head, node);
-        (*table).NumberGenericTableElements += 1;
-        (*table).DepthOfTree = (*table).DepthOfTree.max(depth);
-        (*table).WhichOrderedElement = 0;
-        (*table).OrderedPointer = null_mut();
-        say(true);
-        element.cast()
+    };
+    if search_result == TABLE_FOUND_NODE {
+        say(false);
+        return hint.elem_ptr();
     }
+    let Some((node, element)) = tree.alloc_node(size) else {
+        say(false);
+        return null_mut();
+    };
+    // SAFETY: `element` points to `size` freshly allocated writable bytes; `buffer` is readable.
+    unsafe { core::ptr::copy_nonoverlapping(buffer.cast::<u8>(), element, size as usize) };
+    let head = tree.head();
+    let (parent, left) = if search_result == TABLE_EMPTY_TREE || hint.is_null() {
+        (head, false)
+    } else {
+        (hint, search_result == TABLE_INSERT_AS_LEFT)
+    };
+    avl::insert(&mut tree, head, parent, left, node);
+    let depth = avl::depth(&tree, head, node);
+    // SAFETY: caller guarantees `table` is writable.
+    unsafe { (*table).NumberGenericTableElements += 1 };
+    // SAFETY: caller guarantees `table` is readable.
+    let old_depth = unsafe { (*table).DepthOfTree };
+    // SAFETY: caller guarantees `table` is writable.
+    unsafe { (*table).DepthOfTree = old_depth.max(depth) };
+    // SAFETY: caller guarantees `table` is writable.
+    unsafe { (*table).WhichOrderedElement = 0 };
+    // SAFETY: caller guarantees `table` is writable.
+    unsafe { (*table).OrderedPointer = null_mut() };
+    say(true);
+    element.cast()
 }
 
 /// [`RtlNumberGenericTableElementsAvl`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-rtlnumbergenerictableelementsavl):
@@ -624,25 +640,29 @@ pub(crate) unsafe extern "system" fn RtlEnumerateGenericTableWithoutSplayingAvl(
     if table.is_null() || restart_key.is_null() {
         return null_mut();
     }
-    // SAFETY: per caller contract.
-    unsafe {
-        if (*table).NumberGenericTableElements == 0 {
-            restart_key.write_unaligned(null_mut());
-            return null_mut();
-        }
-        let (tree, prev) = Table::new(table, restart_key.read_unaligned());
-        let head = tree.head();
-        let next = if prev.is_null() {
-            avl::first(&tree, head)
-        } else {
-            avl::next(&tree, head, prev)
-        };
-        if next.is_null() {
-            null_mut()
-        } else {
-            restart_key.write_unaligned(next.as_ptr());
-            next.elem_ptr()
-        }
+    // SAFETY: caller guarantees `table` is an initialised `RTL_AVL_TABLE`.
+    let count = unsafe { (*table).NumberGenericTableElements };
+    if count == 0 {
+        // SAFETY: caller guarantees `restart_key` is writable.
+        unsafe { restart_key.write_unaligned(null_mut()) };
+        return null_mut();
+    }
+    // SAFETY: caller guarantees `restart_key` is readable.
+    let raw_key = unsafe { restart_key.read_unaligned() };
+    // SAFETY: caller guarantees `table` is initialised and `raw_key` is null or a live node in `table`.
+    let (tree, prev) = unsafe { Table::new(table, raw_key) };
+    let head = tree.head();
+    let next = if prev.is_null() {
+        avl::first(&tree, head)
+    } else {
+        avl::next(&tree, head, prev)
+    };
+    if next.is_null() {
+        null_mut()
+    } else {
+        // SAFETY: caller guarantees `restart_key` is writable.
+        unsafe { restart_key.write_unaligned(next.as_ptr()) };
+        next.elem_ptr()
     }
 }
 
@@ -663,26 +683,25 @@ pub(crate) unsafe extern "C" fn RtlLookupFirstMatchingElementGenericTableAvl(
     // SAFETY: per the contract.
     let (tree, _) = unsafe { Table::new(table, null_mut()) };
     let head = tree.head();
-    // SAFETY: per caller contract.
-    unsafe {
-        let mut candidate = AvlNode::NULL;
-        let mut at = tree.right(head);
-        while !at.is_null() {
-            match tree.order(buffer, at) {
-                Ordering::Equal => {
-                    candidate = at;
-                    at = tree.left(at);
-                }
-                Ordering::Less => at = tree.left(at),
-                Ordering::Greater => at = tree.right(at),
+    let mut candidate = AvlNode::NULL;
+    let mut at = tree.right(head);
+    while !at.is_null() {
+        // SAFETY: caller guarantees `buffer` is valid for `table`'s compare routine.
+        match unsafe { tree.order(buffer, at) } {
+            Ordering::Equal => {
+                candidate = at;
+                at = tree.left(at);
             }
+            Ordering::Less => at = tree.left(at),
+            Ordering::Greater => at = tree.right(at),
         }
-        restart_key.write_unaligned(candidate.as_ptr());
-        if candidate.is_null() {
-            null_mut()
-        } else {
-            candidate.elem_ptr()
-        }
+    }
+    // SAFETY: caller guarantees `restart_key` is writable.
+    unsafe { restart_key.write_unaligned(candidate.as_ptr()) };
+    if candidate.is_null() {
+        null_mut()
+    } else {
+        candidate.elem_ptr()
     }
 }
 
@@ -695,8 +714,10 @@ pub(crate) unsafe extern "C" fn RtlLookupElementGenericTableAvl(
     table: *mut RTL_AVL_TABLE,
     buffer: *mut c_void,
 ) -> *mut c_void {
-    // SAFETY: per the contract.
-    match unsafe { Table::new(table, null_mut()).0.search(buffer) } {
+    // SAFETY: caller guarantees `table` is an initialised `RTL_AVL_TABLE`.
+    let (tree, _) = unsafe { Table::new(table, null_mut()) };
+    // SAFETY: caller guarantees `buffer` is valid for `table`'s compare routine.
+    match unsafe { tree.search(buffer) } {
         Search::Found(at) => at.elem_ptr(),
         Search::Absent { .. } => null_mut(),
     }
@@ -714,23 +735,28 @@ pub(crate) unsafe extern "C" fn RtlDeleteElementGenericTableAvl(
 ) -> u8 {
     // SAFETY: per the contract.
     let (mut tree, _) = unsafe { Table::new(table, null_mut()) };
-    // SAFETY: per the contract.
-    unsafe {
-        let Search::Found(node) = tree.search(buffer) else {
-            return 0;
-        };
-        let head = tree.head();
-        avl::remove(&mut tree, head, node);
-        (*table).NumberGenericTableElements -= 1;
-        (*table).DeleteCount += 1;
-        (*table).RestartKey = null_mut();
-        (*table).WhichOrderedElement = 0;
-        (*table).OrderedPointer = null_mut();
-        let free = (*table).FreeRoutine;
-        free.call((table, node.as_ptr()), &Guard::Nothing)
-            .expect("an AVL table's free routine");
-        1
-    }
+    // SAFETY: caller guarantees `buffer` is valid for `table`'s compare routine.
+    let Search::Found(node) = (unsafe { tree.search(buffer) }) else {
+        return 0;
+    };
+    let head = tree.head();
+    avl::remove(&mut tree, head, node);
+    // SAFETY: caller guarantees `table` is writable.
+    unsafe { (*table).NumberGenericTableElements -= 1 };
+    // SAFETY: caller guarantees `table` is writable.
+    unsafe { (*table).DeleteCount += 1 };
+    // SAFETY: caller guarantees `table` is writable.
+    unsafe { (*table).RestartKey = null_mut() };
+    // SAFETY: caller guarantees `table` is writable.
+    unsafe { (*table).WhichOrderedElement = 0 };
+    // SAFETY: caller guarantees `table` is writable.
+    unsafe { (*table).OrderedPointer = null_mut() };
+    // SAFETY: caller guarantees `table` is readable.
+    let free = unsafe { (*table).FreeRoutine };
+    // SAFETY: `FreeRoutine` was installed by the caller; `node` has been unlinked from `table`.
+    unsafe { free.call((table, node.as_ptr()), &Guard::Nothing) }
+        .expect("an AVL table's free routine");
+    1
 }
 
 /// [`RtlDeleteElementGenericTableAvlEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-rtldeleteelementgenerictableavlex):
@@ -749,18 +775,26 @@ pub(crate) unsafe extern "C" fn RtlDeleteElementGenericTableAvlEx(
     // SAFETY: per the contract.
     let (mut tree, node) = unsafe { Table::new(table, node_or_parent) };
     let head = tree.head();
-    // SAFETY: per the contract.
-    unsafe {
-        avl::remove(&mut tree, head, node);
-        (*table).NumberGenericTableElements = (*table).NumberGenericTableElements.saturating_sub(1);
-        (*table).DeleteCount = (*table).DeleteCount.wrapping_add(1);
-        (*table).RestartKey = null_mut();
-        (*table).WhichOrderedElement = 0;
-        (*table).OrderedPointer = null_mut();
-        let free = (*table).FreeRoutine;
-        free.call((table, node_or_parent), &Guard::Nothing)
-            .expect("an AVL table's free routine");
-    }
+    avl::remove(&mut tree, head, node);
+    // SAFETY: caller guarantees `table` is readable.
+    let count = unsafe { (*table).NumberGenericTableElements };
+    // SAFETY: caller guarantees `table` is writable.
+    unsafe { (*table).NumberGenericTableElements = count.saturating_sub(1) };
+    // SAFETY: caller guarantees `table` is readable.
+    let deletes = unsafe { (*table).DeleteCount };
+    // SAFETY: caller guarantees `table` is writable.
+    unsafe { (*table).DeleteCount = deletes.wrapping_add(1) };
+    // SAFETY: caller guarantees `table` is writable.
+    unsafe { (*table).RestartKey = null_mut() };
+    // SAFETY: caller guarantees `table` is writable.
+    unsafe { (*table).WhichOrderedElement = 0 };
+    // SAFETY: caller guarantees `table` is writable.
+    unsafe { (*table).OrderedPointer = null_mut() };
+    // SAFETY: caller guarantees `table` is readable.
+    let free = unsafe { (*table).FreeRoutine };
+    // SAFETY: `FreeRoutine` was installed by the caller; `node_or_parent` has been unlinked.
+    unsafe { free.call((table, node_or_parent), &Guard::Nothing) }
+        .expect("an AVL table's free routine");
 }
 
 const TABLE_EMPTY_TREE: u32 = 0;
@@ -783,34 +817,37 @@ pub(crate) unsafe extern "C" fn RtlLookupElementGenericTableFullAvl(
     // SAFETY: per the contract.
     let (tree, _) = unsafe { Table::new(table, null_mut()) };
     let head = tree.head();
-    // SAFETY: per the contract.
-    unsafe {
-        if (*table).NumberGenericTableElements == 0 {
-            node_or_parent.write_unaligned(null_mut());
-            search_result.write_unaligned(TABLE_EMPTY_TREE);
-            return null_mut();
-        }
-        match tree.search(buffer) {
-            Search::Found(at) => {
-                node_or_parent.write_unaligned(at.as_ptr());
-                search_result.write_unaligned(TABLE_FOUND_NODE);
-                at.elem_ptr()
-            }
-            Search::Absent { parent, left } => {
-                node_or_parent.write_unaligned(if parent == head {
-                    null_mut()
-                } else {
-                    parent.as_ptr()
-                });
-                search_result.write_unaligned(if left {
-                    TABLE_INSERT_AS_LEFT
-                } else {
-                    TABLE_INSERT_AS_RIGHT
-                });
-                null_mut()
-            }
-        }
+    // SAFETY: caller guarantees `table` is readable.
+    let count = unsafe { (*table).NumberGenericTableElements };
+    if count == 0 {
+        // SAFETY: caller guarantees `node_or_parent` is writable.
+        unsafe { node_or_parent.write_unaligned(null_mut()) };
+        // SAFETY: caller guarantees `search_result` is writable.
+        unsafe { search_result.write_unaligned(TABLE_EMPTY_TREE) };
+        return null_mut();
     }
+    // SAFETY: caller guarantees `buffer` is valid for `table`'s compare routine.
+    let (out_node, out_res, ret) = match unsafe { tree.search(buffer) } {
+        Search::Found(at) => (at.as_ptr(), TABLE_FOUND_NODE, at.elem_ptr()),
+        Search::Absent { parent, left } => (
+            if parent == head {
+                null_mut()
+            } else {
+                parent.as_ptr()
+            },
+            if left {
+                TABLE_INSERT_AS_LEFT
+            } else {
+                TABLE_INSERT_AS_RIGHT
+            },
+            null_mut(),
+        ),
+    };
+    // SAFETY: caller guarantees `node_or_parent` is writable.
+    unsafe { node_or_parent.write_unaligned(out_node) };
+    // SAFETY: caller guarantees `search_result` is writable.
+    unsafe { search_result.write_unaligned(out_res) };
+    ret
 }
 
 /// [`RtlEnumerateGenericTableAvl`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-rtlenumerategenerictableavl):
@@ -828,24 +865,25 @@ pub(crate) unsafe extern "system" fn RtlEnumerateGenericTableAvl(
     // SAFETY: per the contract.
     let (tree, _) = unsafe { Table::new(table, null_mut()) };
     let head = tree.head();
-    // SAFETY: per the contract.
-    unsafe {
-        if (*table).NumberGenericTableElements == 0 {
-            (*table).OrderedPointer = null_mut();
-            return null_mut();
-        }
-        let ordered = tree.ordered_pointer();
-        let next = if restart != 0 || ordered.is_null() {
-            avl::first(&tree, head)
-        } else {
-            avl::next(&tree, head, ordered)
-        };
-        (*table).OrderedPointer = next.as_ptr();
-        if next.is_null() {
-            null_mut()
-        } else {
-            next.elem_ptr()
-        }
+    // SAFETY: caller guarantees `table` is readable.
+    let count = unsafe { (*table).NumberGenericTableElements };
+    if count == 0 {
+        // SAFETY: caller guarantees `table` is writable.
+        unsafe { (*table).OrderedPointer = null_mut() };
+        return null_mut();
+    }
+    let ordered = tree.ordered_pointer();
+    let next = if restart != 0 || ordered.is_null() {
+        avl::first(&tree, head)
+    } else {
+        avl::next(&tree, head, ordered)
+    };
+    // SAFETY: caller guarantees `table` is writable.
+    unsafe { (*table).OrderedPointer = next.as_ptr() };
+    if next.is_null() {
+        null_mut()
+    } else {
+        next.elem_ptr()
     }
 }
 
@@ -869,84 +907,104 @@ pub(crate) unsafe extern "C" fn RtlEnumerateGenericTableLikeADirectory(
 ) -> *mut c_void {
     use nk_ntabi::status::{NTSTATUS, STATUS_NO_MATCH, STATUS_SUCCESS};
 
-    // SAFETY: per the contract.
-    unsafe {
-        if (*table).NumberGenericTableElements == 0 {
-            restart_key.write_unaligned(null_mut());
-            return null_mut();
+    // SAFETY: caller guarantees `table` is readable.
+    let count = unsafe { (*table).NumberGenericTableElements };
+    if count == 0 {
+        // SAFETY: caller guarantees `restart_key` is writable.
+        unsafe { restart_key.write_unaligned(null_mut()) };
+        return null_mut();
+    }
+    // SAFETY: caller guarantees `restart_key` is readable.
+    let raw_key = unsafe { restart_key.read_unaligned() };
+    // SAFETY: caller guarantees `table` is initialised and `raw_key` is null or a live node in `table`.
+    let (tree, key) = unsafe { Table::new(table, raw_key) };
+    let head = tree.head();
+    // SAFETY: caller guarantees `table` is readable.
+    let current_deletes = unsafe { (*table).DeleteCount };
+    let same_deletes = if key.is_null() {
+        false
+    } else {
+        // SAFETY: caller guarantees `delete_count` is readable.
+        unsafe { delete_count.read_unaligned() == current_deletes }
+    };
+    let mut node = if same_deletes {
+        if next_flag != 0 {
+            avl::next(&tree, head, key)
+        } else {
+            key
         }
-        let (tree, key) = Table::new(table, restart_key.read_unaligned());
-        let head = tree.head();
-        let current_deletes = (*table).DeleteCount;
-        let mut node = if !key.is_null() && delete_count.read_unaligned() == current_deletes {
-            if next_flag != 0 {
-                avl::next(&tree, head, key)
-            } else {
-                key
-            }
-        } else if !buffer.is_null() {
-            // Find the first node >= `buffer` (or strictly > `buffer` when
-            // `next_flag != 0` or resuming after a deletion).
-            let strictly_greater = next_flag != 0 || !key.is_null();
-            let mut candidate = AvlNode::NULL;
-            let mut at = tree.right(head);
-            while !at.is_null() {
-                match tree.order(buffer, at) {
-                    Ordering::Equal => {
-                        candidate = if strictly_greater {
-                            avl::next(&tree, head, at)
-                        } else {
-                            at
-                        };
-                        break;
-                    }
-                    Ordering::Less => {
-                        candidate = at;
-                        at = tree.left(at);
-                    }
-                    Ordering::Greater => {
-                        at = tree.right(at);
-                    }
+    } else if !buffer.is_null() {
+        // Find the first node >= `buffer` (or strictly > `buffer` when
+        // `next_flag != 0` or resuming after a deletion).
+        let strictly_greater = next_flag != 0 || !key.is_null();
+        let mut candidate = AvlNode::NULL;
+        let mut at = tree.right(head);
+        while !at.is_null() {
+            // SAFETY: caller guarantees `buffer` is valid for `table`'s compare routine.
+            match unsafe { tree.order(buffer, at) } {
+                Ordering::Equal => {
+                    candidate = if strictly_greater {
+                        avl::next(&tree, head, at)
+                    } else {
+                        at
+                    };
+                    break;
+                }
+                Ordering::Less => {
+                    candidate = at;
+                    at = tree.left(at);
+                }
+                Ordering::Greater => {
+                    at = tree.right(at);
                 }
             }
-            candidate
-        } else {
-            avl::first(&tree, head)
-        };
+        }
+        candidate
+    } else {
+        avl::first(&tree, head)
+    };
 
-        let match_addr = (!match_function.is_null()).then(|| match_function.addr());
+    let match_addr = (!match_function.is_null()).then(|| match_function.addr());
 
-        while !node.is_null() {
-            let elem = node.elem_ptr();
-            if let Some(m) = match_addr {
-                #[expect(
-                    clippy::cast_possible_truncation,
-                    reason = "NTSTATUS return value is in the low 32 bits of the C-ABI return register"
-                )]
-                let st = seh::call(
+    while !node.is_null() {
+        let elem = node.elem_ptr();
+        if let Some(m) = match_addr {
+            // SAFETY: caller guarantees non-null `match_function` is a valid `PRTL_AVL_MATCH_FUNCTION`.
+            let raw_st = unsafe {
+                seh::call(
                     m,
                     [table.addr(), elem.addr(), match_data.addr(), 0],
                     &Guard::Nothing,
-                ) as NTSTATUS;
-                if st == STATUS_NO_MATCH {
-                    node = avl::next(&tree, head, node);
-                    continue;
-                }
-                restart_key.write_unaligned(node.as_ptr());
-                delete_count.write_unaligned(current_deletes);
-                return if st == STATUS_SUCCESS {
-                    elem
-                } else {
-                    null_mut()
-                };
+                )
+            };
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "NTSTATUS return value is in the low 32 bits of the C-ABI return register"
+            )]
+            let st = raw_st as NTSTATUS;
+            if st == STATUS_NO_MATCH {
+                node = avl::next(&tree, head, node);
+                continue;
             }
-            restart_key.write_unaligned(node.as_ptr());
-            delete_count.write_unaligned(current_deletes);
-            return elem;
+            // SAFETY: caller guarantees `restart_key` is writable.
+            unsafe { restart_key.write_unaligned(node.as_ptr()) };
+            // SAFETY: caller guarantees `delete_count` is writable.
+            unsafe { delete_count.write_unaligned(current_deletes) };
+            return if st == STATUS_SUCCESS {
+                elem
+            } else {
+                null_mut()
+            };
         }
-        restart_key.write_unaligned(null_mut());
-        null_mut()
+        // SAFETY: caller guarantees `restart_key` is writable.
+        unsafe { restart_key.write_unaligned(node.as_ptr()) };
+        // SAFETY: caller guarantees `delete_count` is writable.
+        unsafe { delete_count.write_unaligned(current_deletes) };
+        return elem;
     }
+    // SAFETY: caller guarantees `restart_key` is writable.
+    unsafe { restart_key.write_unaligned(null_mut()) };
+    null_mut()
 }
 
 /// Virtual dummy-head token for [`BalancedTree`] (never collides with an

@@ -333,18 +333,19 @@ pub(crate) unsafe extern "C" fn KeQueryNodeActiveAffinity(
     count: *mut u16,
 ) {
     let (mask, processors) = topology::node_affinity(node, online());
-    // SAFETY: per the contract.
-    unsafe {
-        if !affinity.is_null() {
+    if !affinity.is_null() {
+        // SAFETY: caller guarantees non-null `affinity` is writable.
+        unsafe {
             affinity.write_unaligned(GROUP_AFFINITY {
                 Mask: mask as usize,
                 Group: 0,
                 Reserved: [0; 3],
             });
         }
-        if !count.is_null() {
-            count.write_unaligned(processors);
-        }
+    }
+    if !count.is_null() {
+        // SAFETY: caller guarantees non-null `count` is writable.
+        unsafe { count.write_unaligned(processors) };
     }
 }
 
@@ -364,38 +365,48 @@ pub(crate) unsafe extern "C" fn KeQueryLogicalProcessorRelationship(
     information: *mut u8,
     length: *mut u32,
 ) -> NTSTATUS {
-    // SAFETY: per the contract; each record written lies within the
-    // caller's `*length` bytes, and is written whole through the raw
-    // pointer.
-    unsafe {
-        let given = length.read_unaligned();
-        let processor = if number.is_null() {
-            None
-        } else {
-            let index = processor_index_from_number(number.read_unaligned());
-            if index == topology::INVALID_INDEX {
-                return STATUS_INVALID_PARAMETER;
-            }
-            Some(index)
-        };
-        let (status, needed) =
-            topology::relationships(processor, relationship, online(), given, |at, record| {
-                let to = information.byte_add(at as usize);
-                match *record {
-                    Record::Processor(entry) => to
-                        .cast::<PROCESSOR_RELATIONSHIP_ENTRY>()
-                        .write_unaligned(entry),
-                    Record::NumaNode(entry) => to
-                        .cast::<NUMA_NODE_RELATIONSHIP_ENTRY>()
-                        .write_unaligned(entry),
-                    Record::Group(entry) => {
-                        to.cast::<GROUP_RELATIONSHIP_ENTRY>().write_unaligned(entry)
+    // SAFETY: caller guarantees `length` is readable and writable.
+    let given = unsafe { length.read_unaligned() };
+    let processor = if number.is_null() {
+        None
+    } else {
+        // SAFETY: caller guarantees non-null `number` is readable.
+        let num = unsafe { number.read_unaligned() };
+        let index = processor_index_from_number(num);
+        if index == topology::INVALID_INDEX {
+            return STATUS_INVALID_PARAMETER;
+        }
+        Some(index)
+    };
+    let (status, needed) =
+        topology::relationships(processor, relationship, online(), given, |at, record| {
+            let to = information.wrapping_byte_add(at as usize);
+            match *record {
+                Record::Processor(entry) => {
+                    // SAFETY: `topology::relationships` bounds `at` within the caller's `*length` bytes.
+                    unsafe {
+                        to.cast::<PROCESSOR_RELATIONSHIP_ENTRY>()
+                            .write_unaligned(entry);
                     }
                 }
-            });
-        length.write_unaligned(needed);
-        status
-    }
+                Record::NumaNode(entry) => {
+                    // SAFETY: `topology::relationships` bounds `at` within the caller's `*length` bytes.
+                    unsafe {
+                        to.cast::<NUMA_NODE_RELATIONSHIP_ENTRY>()
+                            .write_unaligned(entry);
+                    }
+                }
+                Record::Group(entry) => {
+                    // SAFETY: `topology::relationships` bounds `at` within the caller's `*length` bytes.
+                    unsafe {
+                        to.cast::<GROUP_RELATIONSHIP_ENTRY>().write_unaligned(entry);
+                    }
+                }
+            }
+        });
+    // SAFETY: caller guarantees `length` is writable.
+    unsafe { length.write_unaligned(needed) };
+    status
 }
 
 /// `KeProcessorGroupAffinity`: the affinity that is the one processor
@@ -516,18 +527,19 @@ pub(crate) unsafe extern "C" fn KeRegisterProcessorChangeCallback(
     let Some(object) = processor_add_object() else {
         return core::ptr::null_mut();
     };
-    // SAFETY: per the contract; `object` stays alive through `register`.
-    unsafe {
-        let registration =
-            callback::register(&object, function as *const () as usize, context.addr());
-        drop(object);
-        if registration.is_null() || flags & KE_PROCESSOR_CHANGE_ADD_EXISTING == 0 {
-            return registration;
-        }
-        let processors = online_count() as u32;
-        let mut operation = STATUS_SUCCESS;
-        for index in 0..processors {
-            operation = STATUS_SUCCESS;
+    // SAFETY: caller guarantees `function` is callable with `context`; `object` stays alive through `register`.
+    let registration =
+        unsafe { callback::register(&object, function as *const () as usize, context.addr()) };
+    drop(object);
+    if registration.is_null() || flags & KE_PROCESSOR_CHANGE_ADD_EXISTING == 0 {
+        return registration;
+    }
+    let processors = online_count() as u32;
+    let mut operation = STATUS_SUCCESS;
+    for index in 0..processors {
+        operation = STATUS_SUCCESS;
+        // SAFETY: caller guarantees `function` may be called with `context`.
+        unsafe {
             notify_processor(
                 function,
                 context,
@@ -536,10 +548,14 @@ pub(crate) unsafe extern "C" fn KeRegisterProcessorChangeCallback(
                 STATUS_SUCCESS,
                 &mut operation,
             );
-            if operation < 0 {
-                callback::unregister(registration);
-                let refused = operation;
-                for started in 0..index {
+        }
+        if operation < 0 {
+            // SAFETY: `registration` was just returned by `callback::register`.
+            unsafe { callback::unregister(registration) };
+            let refused = operation;
+            for started in 0..index {
+                // SAFETY: caller guarantees `function` may be called with `context`.
+                unsafe {
                     notify_processor(
                         function,
                         context,
@@ -549,11 +565,14 @@ pub(crate) unsafe extern "C" fn KeRegisterProcessorChangeCallback(
                         &mut operation,
                     );
                 }
-                return core::ptr::null_mut();
             }
+            return core::ptr::null_mut();
         }
-        let status = operation;
-        for index in 0..processors {
+    }
+    let status = operation;
+    for index in 0..processors {
+        // SAFETY: caller guarantees `function` may be called with `context`.
+        unsafe {
             notify_processor(
                 function,
                 context,
@@ -563,8 +582,8 @@ pub(crate) unsafe extern "C" fn KeRegisterProcessorChangeCallback(
                 &mut operation,
             );
         }
-        registration
     }
+    registration
 }
 
 /// [`KeGetRecommendedSharedDataAlignment`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kegetrecommendedshareddataalignment):
@@ -588,14 +607,23 @@ pub(crate) unsafe extern "C" fn KeFlushIoBuffers(
     _read_operation: u8,
     _dma_operation: u8,
 ) {
-    // SAFETY: per the contract.
-    unsafe {
-        let start = (&raw const (*mdl).StartVa)
-            .read()
-            .cast::<u8>()
-            .wrapping_add((&raw const (*mdl).ByteOffset).read() as usize);
-        arch::sync_dcache(start, (&raw const (*mdl).ByteCount).read() as usize);
-    }
+    let start_va_slot = mdl
+        .wrapping_byte_add(core::mem::offset_of!(nk_ntabi::io::MDL, StartVa))
+        .cast::<*mut c_void>();
+    let byte_offset_slot = mdl
+        .wrapping_byte_add(core::mem::offset_of!(nk_ntabi::io::MDL, ByteOffset))
+        .cast::<u32>();
+    let byte_count_slot = mdl
+        .wrapping_byte_add(core::mem::offset_of!(nk_ntabi::io::MDL, ByteCount))
+        .cast::<u32>();
+    // SAFETY: caller guarantees `mdl` is a readable MDL.
+    let start_va = unsafe { start_va_slot.read() };
+    // SAFETY: caller guarantees `mdl` is a readable MDL.
+    let byte_offset = unsafe { byte_offset_slot.read() };
+    // SAFETY: caller guarantees `mdl` is a readable MDL.
+    let byte_count = unsafe { byte_count_slot.read() };
+    let start = start_va.cast::<u8>().wrapping_add(byte_offset as usize);
+    arch::sync_dcache(start, byte_count as usize);
 }
 
 /// [`KeFlushWriteBuffer`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-keflushwritebuffer):
@@ -716,84 +744,91 @@ fn relationships_test(processors: u32) -> Result<(), &'static str> {
     let information = (&raw mut buffer).cast::<u8>();
     let expected = processors * 0x60 + 0x80;
     let mut length = 0u32;
-    // SAFETY: the pointers are to locals; the buffer has the length
-    // given, and each record read lies within what was written.
-    unsafe {
-        let null = core::ptr::null();
-        let status = KeQueryLogicalProcessorRelationship(null, ALL, information, &raw mut length);
-        if status != STATUS_INFO_LENGTH_MISMATCH || length != expected {
-            return Err("the records' length was not told to a caller with no buffer");
-        }
-        let status = KeQueryLogicalProcessorRelationship(null, ALL, information, &raw mut length);
-        if status != STATUS_SUCCESS || length != expected {
-            return Err("the records were not written into a buffer of their length");
-        }
-        for processor in 0..processors as usize {
-            let package = information
-                .add(processor * 0x60)
-                .cast::<PROCESSOR_RELATIONSHIP_ENTRY>()
-                .read_unaligned();
-            let core = information
-                .add(processor * 0x60 + 0x30)
-                .cast::<PROCESSOR_RELATIONSHIP_ENTRY>()
-                .read_unaligned();
-            let own = 1usize << processor;
-            if (package.Relationship, package.Size, package.GroupMask.Mask) != (3, 0x30, own)
-                || (core.Relationship, core.Size, core.GroupMask.Mask) != (0, 0x30, own)
-                || (core.GroupCount, core.Flags) != (1, 0)
-            {
-                return Err("a processor is not a core of its own in a package of its own");
-            }
-        }
-        let node = information
-            .add(processors as usize * 0x60)
-            .cast::<NUMA_NODE_RELATIONSHIP_ENTRY>()
-            .read_unaligned();
-        let group = information
-            .add(processors as usize * 0x60 + 0x30)
-            .cast::<GROUP_RELATIONSHIP_ENTRY>()
-            .read_unaligned();
-        if (node.Relationship, node.Size, node.NodeNumber) != (1, 0x30, 0)
-            || node.GroupMask.Mask as u64 != online()
-            || (group.Relationship, group.Size) != (4, 0x50)
-            || u32::from(group.ActiveProcessorCount) != processors
-            || group.ActiveProcessorMask as u64 != online()
+    let null = core::ptr::null();
+    // SAFETY: pointers are to locals; `length == 0` queries the required size.
+    let status =
+        unsafe { KeQueryLogicalProcessorRelationship(null, ALL, information, &raw mut length) };
+    if status != STATUS_INFO_LENGTH_MISMATCH || length != expected {
+        return Err("the records' length was not told to a caller with no buffer");
+    }
+    // SAFETY: pointers are to locals and `buffer` has room for `expected` bytes.
+    let status =
+        unsafe { KeQueryLogicalProcessorRelationship(null, ALL, information, &raw mut length) };
+    if status != STATUS_SUCCESS || length != expected {
+        return Err("the records were not written into a buffer of their length");
+    }
+    for processor in 0..processors as usize {
+        let package_ptr = information
+            .wrapping_add(processor * 0x60)
+            .cast::<PROCESSOR_RELATIONSHIP_ENTRY>();
+        // SAFETY: `package_ptr` lies within the `expected` bytes written to `buffer`.
+        let package = unsafe { package_ptr.read_unaligned() };
+        let core_ptr = information
+            .wrapping_add(processor * 0x60 + 0x30)
+            .cast::<PROCESSOR_RELATIONSHIP_ENTRY>();
+        // SAFETY: `core_ptr` lies within the `expected` bytes written to `buffer`.
+        let core = unsafe { core_ptr.read_unaligned() };
+        let own = 1usize << processor;
+        if (package.Relationship, package.Size, package.GroupMask.Mask) != (3, 0x30, own)
+            || (core.Relationship, core.Size, core.GroupMask.Mask) != (0, 0x30, own)
+            || (core.GroupCount, core.Flags) != (1, 0)
         {
-            return Err("the node and the group records are not of every running processor");
+            return Err("a processor is not a core of its own in a package of its own");
         }
-        if buffer[expected as usize..].iter().any(|&b| b != GUARD) {
-            return Err("the records were written past their length");
-        }
-        // One processor: its core alone; a processor there is not.
-        let mut number = PROCESSOR_NUMBER {
-            Group: 0,
-            Number: (processors - 1) as u8,
-            Reserved: 0,
-        };
-        length = 0x30;
-        let status =
-            KeQueryLogicalProcessorRelationship(&raw const number, 0, information, &raw mut length);
-        let core = information
-            .cast::<PROCESSOR_RELATIONSHIP_ENTRY>()
-            .read_unaligned();
-        if status != STATUS_SUCCESS
-            || length != 0x30
-            || core.GroupMask.Mask != 1 << (processors - 1)
-        {
-            return Err("the core of one processor was not its own record");
-        }
-        number.Number = processors as u8;
-        length = 0x1234;
-        let status =
-            KeQueryLogicalProcessorRelationship(&raw const number, 0, information, &raw mut length);
-        if status != STATUS_INVALID_PARAMETER || length != 0x1234 {
-            return Err("a processor there is not has relationships");
-        }
-        // Caches: none is known.
-        let status = KeQueryLogicalProcessorRelationship(null, 2, information, &raw mut length);
-        if status != STATUS_UNSUCCESSFUL || length != 0 {
-            return Err("a relationship with no record did not fail");
-        }
+    }
+    let node_ptr = information
+        .wrapping_add(processors as usize * 0x60)
+        .cast::<NUMA_NODE_RELATIONSHIP_ENTRY>();
+    // SAFETY: `node_ptr` lies within the `expected` bytes written to `buffer`.
+    let node = unsafe { node_ptr.read_unaligned() };
+    let group_ptr = information
+        .wrapping_add(processors as usize * 0x60 + 0x30)
+        .cast::<GROUP_RELATIONSHIP_ENTRY>();
+    // SAFETY: `group_ptr` lies within the `expected` bytes written to `buffer`.
+    let group = unsafe { group_ptr.read_unaligned() };
+    if (node.Relationship, node.Size, node.NodeNumber) != (1, 0x30, 0)
+        || node.GroupMask.Mask as u64 != online()
+        || (group.Relationship, group.Size) != (4, 0x50)
+        || u32::from(group.ActiveProcessorCount) != processors
+        || group.ActiveProcessorMask as u64 != online()
+    {
+        return Err("the node and the group records are not of every running processor");
+    }
+    if buffer[expected as usize..].iter().any(|&b| b != GUARD) {
+        return Err("the records were written past their length");
+    }
+    // One processor: its core alone; a processor there is not.
+    let mut number = PROCESSOR_NUMBER {
+        Group: 0,
+        Number: (processors - 1) as u8,
+        Reserved: 0,
+    };
+    length = 0x30;
+    // SAFETY: pointers are to locals and `buffer` has at least `0x30` bytes.
+    let status = unsafe {
+        KeQueryLogicalProcessorRelationship(&raw const number, 0, information, &raw mut length)
+    };
+    let core_ptr = information.cast::<PROCESSOR_RELATIONSHIP_ENTRY>();
+    // SAFETY: `core_ptr` lies within the `0x30` bytes written to `buffer`.
+    let core = unsafe { core_ptr.read_unaligned() };
+    if status != STATUS_SUCCESS || length != 0x30 || core.GroupMask.Mask != 1 << (processors - 1) {
+        return Err("the core of one processor was not its own record");
+    }
+    number.Number = processors as u8;
+    length = 0x1234;
+    // SAFETY: pointers are to locals; invalid processor returns before writing `information`.
+    let status = unsafe {
+        KeQueryLogicalProcessorRelationship(&raw const number, 0, information, &raw mut length)
+    };
+    if status != STATUS_INVALID_PARAMETER || length != 0x1234 {
+        return Err("a processor there is not has relationships");
+    }
+    // Caches: none is known.
+    // SAFETY: pointers are to locals; cache relationship returns `STATUS_UNSUCCESSFUL`.
+    let status =
+        unsafe { KeQueryLogicalProcessorRelationship(null, 2, information, &raw mut length) };
+    if status != STATUS_UNSUCCESSFUL || length != 0 {
+        return Err("a relationship with no record did not fail");
     }
     Ok(())
 }
@@ -815,38 +850,47 @@ pub(crate) fn queries_test() -> Result<u32, &'static str> {
         Reserved: [9; 3],
     };
     let mut count = 0u16;
-    // SAFETY: the pointers are to locals.
-    unsafe {
-        let old = irql::raise(irql::DISPATCH_LEVEL);
-        let here = super::pcr::current_processor();
-        let index = KeGetCurrentProcessorNumberEx(&raw mut number);
-        let null = KeGetCurrentProcessorNumberEx(core::ptr::null_mut());
-        irql::lower(old);
-        if (index, null) != (here, here) || (number.Group, u32::from(number.Number)) != (0, here) {
-            return Err("KeGetCurrentProcessorNumberEx is not this processor in group 0");
-        }
-        if KeGetProcessorIndexFromNumber(&raw const number) != here {
-            return Err("a processor's number did not lead back to its index");
-        }
-        number.Group = 1;
-        if KeGetProcessorIndexFromNumber(&raw const number) != topology::INVALID_INDEX {
-            return Err("a processor of group 1 has an index");
-        }
-        if KeGetProcessorNumberFromIndex(processors - 1, &raw mut number) != STATUS_SUCCESS
-            || (number.Group, u32::from(number.Number), number.Reserved) != (0, processors - 1, 0)
-            || KeGetProcessorNumberFromIndex(processors, &raw mut number)
-                != STATUS_INVALID_PARAMETER
-        {
-            return Err("KeGetProcessorNumberFromIndex did not name the last processor only");
-        }
-        KeQueryNodeActiveAffinity(0, &raw mut affinity, &raw mut count);
-        if (affinity.Mask as u64, affinity.Group, u32::from(count)) != (online(), 0, processors) {
-            return Err("node 0 does not have every running processor");
-        }
-        KeQueryNodeActiveAffinity(1, &raw mut affinity, core::ptr::null_mut());
-        if affinity.Mask != 0 {
-            return Err("a node there is not has processors");
-        }
+    let old = irql::raise(irql::DISPATCH_LEVEL);
+    let here = super::pcr::current_processor();
+    // SAFETY: `&raw mut number` points to a local `PROCESSOR_NUMBER`.
+    let index = unsafe { KeGetCurrentProcessorNumberEx(&raw mut number) };
+    // SAFETY: null output pointer is explicitly permitted by `KeGetCurrentProcessorNumberEx`.
+    let null = unsafe { KeGetCurrentProcessorNumberEx(core::ptr::null_mut()) };
+    irql::lower(old);
+    if (index, null) != (here, here) || (number.Group, u32::from(number.Number)) != (0, here) {
+        return Err("KeGetCurrentProcessorNumberEx is not this processor in group 0");
+    }
+    // SAFETY: `&raw const number` points to a local `PROCESSOR_NUMBER`.
+    let idx = unsafe { KeGetProcessorIndexFromNumber(&raw const number) };
+    if idx != here {
+        return Err("a processor's number did not lead back to its index");
+    }
+    number.Group = 1;
+    // SAFETY: `&raw const number` points to a local `PROCESSOR_NUMBER`.
+    let bad_idx = unsafe { KeGetProcessorIndexFromNumber(&raw const number) };
+    if bad_idx != topology::INVALID_INDEX {
+        return Err("a processor of group 1 has an index");
+    }
+    // SAFETY: `&raw mut number` points to a local `PROCESSOR_NUMBER`.
+    let last_status = unsafe { KeGetProcessorNumberFromIndex(processors - 1, &raw mut number) };
+    let last_num = (number.Group, u32::from(number.Number), number.Reserved);
+    // SAFETY: `&raw mut number` points to a local `PROCESSOR_NUMBER`.
+    let oob_status = unsafe { KeGetProcessorNumberFromIndex(processors, &raw mut number) };
+    if last_status != STATUS_SUCCESS
+        || last_num != (0, processors - 1, 0)
+        || oob_status != STATUS_INVALID_PARAMETER
+    {
+        return Err("KeGetProcessorNumberFromIndex did not name the last processor only");
+    }
+    // SAFETY: `&raw mut affinity` and `&raw mut count` point to locals.
+    unsafe { KeQueryNodeActiveAffinity(0, &raw mut affinity, &raw mut count) };
+    if (affinity.Mask as u64, affinity.Group, u32::from(count)) != (online(), 0, processors) {
+        return Err("node 0 does not have every running processor");
+    }
+    // SAFETY: `&raw mut affinity` points to a local; null count is permitted.
+    unsafe { KeQueryNodeActiveAffinity(1, &raw mut affinity, core::ptr::null_mut()) };
+    if affinity.Mask != 0 {
+        return Err("a node there is not has processors");
     }
     let counts = (
         KeQueryMaximumProcessorCountEx(0),
@@ -880,22 +924,20 @@ pub(crate) fn queries_test() -> Result<u32, &'static str> {
     KeReportCacheIncoherentDevice();
     // A buffer flushed for a device still holds what was written.
     let mut buffer = [0x5Au8; 200];
-    // SAFETY: a zeroed MDL is a valid one to fill in; it describes the
-    // local buffer.
-    unsafe {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "selftest initializes stack C ABI MDL"
-        )]
-        let mut mdl = core::mem::zeroed::<nk_ntabi::io::MDL>();
-        let page = (&raw mut buffer)
-            .cast::<u8>()
-            .map_addr(|address| address & !0xFFF);
-        mdl.StartVa = page.cast();
-        mdl.ByteOffset = ((&raw mut buffer).addr() & 0xFFF) as u32;
-        mdl.ByteCount = buffer.len() as u32;
-        KeFlushIoBuffers(&raw const mdl, 1, 1);
-    }
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "selftest initializes stack C ABI MDL"
+    )]
+    // SAFETY: a zeroed `MDL` is a valid C ABI struct to fill in.
+    let mut mdl = unsafe { core::mem::zeroed::<nk_ntabi::io::MDL>() };
+    let page = (&raw mut buffer)
+        .cast::<u8>()
+        .map_addr(|address| address & !0xFFF);
+    mdl.StartVa = page.cast();
+    mdl.ByteOffset = ((&raw mut buffer).addr() & 0xFFF) as u32;
+    mdl.ByteCount = buffer.len() as u32;
+    // SAFETY: `mdl` describes the live stack `buffer` mapped in the address space.
+    unsafe { KeFlushIoBuffers(&raw const mdl, 1, 1) };
     KeFlushWriteBuffer();
     if buffer != [0x5A; 200] {
         return Err("flushing a buffer for a device changed it");

@@ -53,14 +53,12 @@ unsafe fn buffered(request: &DrvIrp<'_>, len: usize, from: *const u8, copy: usiz
     if system.is_null() {
         return false;
     }
-    // SAFETY: per the contract; guard `copy > 0` so a null `from` with
-    // `copy == 0` never invokes `copy_nonoverlapping` UB.
-    unsafe {
-        if copy > 0 && !from.is_null() {
-            core::ptr::copy_nonoverlapping(from, system, copy);
-        }
-        request.set_system_buffer(system.cast());
+    if copy > 0 && !from.is_null() {
+        // SAFETY: caller guarantees `from` is readable for `copy <= len` bytes and does not overlap `system`.
+        unsafe { core::ptr::copy_nonoverlapping(from, system, copy) };
     }
+    // SAFETY: `system` is freshly allocated for `len` bytes and owned by `request`.
+    unsafe { request.set_system_buffer(system.cast()) };
     true
 }
 
@@ -183,14 +181,15 @@ pub(crate) unsafe extern "C" fn IoBuildSynchronousFsdRequest(
     event: *mut KEVENT,
     status_block: *mut IO_STATUS_BLOCK,
 ) -> *mut IRP {
-    // SAFETY: per the contract.
-    unsafe {
-        let request = fsd_request(major, device, buffer, length, starting_offset, status_block);
-        if let Some(view) = DrvIrp::try_from_driver(request) {
-            view.set_user_event(event);
-        }
-        request
+    // SAFETY: caller guarantees `device`, `buffer`, `starting_offset`, and `status_block` are valid.
+    let request =
+        unsafe { fsd_request(major, device, buffer, length, starting_offset, status_block) };
+    // SAFETY: `request` is null or the freshly built `IRP` from `fsd_request`.
+    if let Some(view) = unsafe { DrvIrp::try_from_driver(request) } {
+        // SAFETY: caller guarantees `event` stays valid until the request completes.
+        unsafe { view.set_user_event(event) };
     }
+    request
 }
 
 /// [`IoBuildAsynchronousFsdRequest`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iobuildasynchronousfsdrequest):
@@ -299,11 +298,10 @@ pub(crate) unsafe fn build_device_ioctl_request(
     if !built {
         return core::ptr::null_mut();
     }
-    // SAFETY: caller guarantees `status_block` and `event` stay live until completion.
-    unsafe {
-        view.set_user_iosb(status_block);
-        view.set_user_event(event);
-    }
+    // SAFETY: caller guarantees `status_block` stays live until completion.
+    unsafe { view.set_user_iosb(status_block) };
+    // SAFETY: caller guarantees `event` stays live until completion.
+    unsafe { view.set_user_event(event) };
     request.into_raw()
 }
 
@@ -368,27 +366,32 @@ pub(super) fn synchronous_call(device: &DevPtr<'_>, req: &DrvIrp<'_>) -> NTSTATU
     };
     let done = Opaque::as_ptr(&*ev_box);
     let ev_raw = ev_box.into_raw();
-    // SAFETY: `done` stays pinned at a fixed pool address until completion is
-    // observed (or remains leaked if `call_driver` unwinds via SEH).
-    let status = unsafe {
-        kcore::wait::init_event_raw(done, crate::kcore::EventKind::Notification, false);
+    // SAFETY: `done` points to uninitialized zeroed `KEVENT` storage inside `ev_raw`.
+    unsafe { kcore::wait::init_event_raw(done, crate::kcore::EventKind::Notification, false) };
+    // SAFETY: `done` stays pinned at a fixed pool address until completion is observed
+    // (or remains leaked if `call_driver` unwinds via SEH).
+    unsafe {
         location.set_completion_routine(
             crate::kcore::seh::DriverFn::some(sent),
             done.cast(),
             SL_INVOKE_ON_SUCCESS | SL_INVOKE_ON_ERROR | SL_INVOKE_ON_CANCEL,
         );
-        irp::call_driver(device.as_ptr(), req.as_ptr(), &Guard::Nothing)
-    };
+    }
+    // SAFETY: `device` and `req` are live and the next stack location is initialized above.
+    let status = unsafe { irp::call_driver(device.as_ptr(), req.as_ptr(), &Guard::Nothing) };
     // Wait until `sent` has signalled `done` even if a buggy lower driver
     // returned non-pending before completing, so `ev_box` is never freed while
     // `sent` may still fire.
-    // SAFETY: `done` stays live in pool until this wait finishes.
-    unsafe {
-        if status == STATUS_PENDING || kcore::wait::read_state_event_raw(done) == 0 {
-            kcore::wait::wait(Some(done.cast()), None);
-        }
-        drop(PoolBox::from_raw(ev_raw));
+    let needs_wait = status == STATUS_PENDING || {
+        // SAFETY: `done` stays live in pool until reclaimed below.
+        unsafe { kcore::wait::read_state_event_raw(done) == 0 }
+    };
+    if needs_wait {
+        // SAFETY: `done` stays live in pool until `sent` signals it and this wait finishes.
+        unsafe { kcore::wait::wait(Some(done.cast()), None) };
     }
+    // SAFETY: `sent` has signalled `done` so no concurrent reference to `ev_raw` remains.
+    drop(unsafe { PoolBox::from_raw(ev_raw) });
     if status == STATUS_PENDING {
         req.status()
     } else {
@@ -411,8 +414,10 @@ pub(crate) unsafe extern "C" fn IoSynchronousCallDriver(
     device: *mut DEVICE_OBJECT,
     request: *mut IRP,
 ) -> NTSTATUS {
-    // SAFETY: per the contract; `device` and `request` are live.
-    let (dev, req) = unsafe { (DevPtr::from_raw(device), DrvIrp::from_driver(request)) };
+    // SAFETY: caller guarantees `device` is a live `DEVICE_OBJECT`.
+    let dev = unsafe { DevPtr::from_raw(device) };
+    // SAFETY: caller guarantees `request` is a live `IRP`.
+    let req = unsafe { DrvIrp::from_driver(request) };
     synchronous_call(&dev, &req)
 }
 
@@ -424,9 +429,10 @@ pub(crate) unsafe extern "C" fn IoSynchronousCallDriver(
 /// # Safety
 /// `master` is a live IRP.
 pub(crate) unsafe extern "C" fn IoSetMasterIrpStatus(master: *mut IRP, status: NTSTATUS) {
-    // SAFETY: per the contract; the status word is only ever written
-    // whole.
-    let word = unsafe { AtomicI32::from_ptr(DrvIrp::from_driver(master).status_ptr()) };
+    // SAFETY: caller guarantees `master` is a live `IRP`.
+    let master_view = unsafe { DrvIrp::from_driver(master) };
+    // SAFETY: `master` is live and its status word is only ever written whole.
+    let word = unsafe { AtomicI32::from_ptr(master_view.status_ptr()) };
     let mut current = word.load(Ordering::Acquire);
     while let Some(new) = master_irp_status(current, status) {
         match word.compare_exchange_weak(current, new, Ordering::AcqRel, Ordering::Acquire) {

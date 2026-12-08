@@ -79,9 +79,14 @@ static RECORDS: SpinLock<Lists> = SpinLock::new(
 /// The caller holds the list's lock, or is stopping the system.
 unsafe fn head(head: &Head) -> *mut LIST_ENTRY {
     let head = head.0.as_ptr();
-    // SAFETY: per the contract, nothing else touches the head.
-    unsafe {
-        if (*head).Flink.is_null() {
+    let flink_slot = head
+        .wrapping_byte_add(core::mem::offset_of!(LIST_ENTRY, Flink))
+        .cast::<*mut LIST_ENTRY>();
+    // SAFETY: caller holds the list lock or is stopping the system; nothing else touches `head`.
+    let is_uninit = unsafe { flink_slot.read() }.is_null();
+    if is_uninit {
+        // SAFETY: caller holds the list lock or is stopping the system; initializing empty circular list.
+        unsafe {
             head.write(LIST_ENTRY {
                 Flink: head,
                 Blink: head,
@@ -107,45 +112,103 @@ pub(crate) unsafe extern "C" fn KeRegisterBugCheckReasonCallback(
     component: *mut u8,
 ) -> u8 {
     let records = RECORDS.lock();
-    // SAFETY: per the contract; the list's links, the records' included,
-    // belong to the lock held.
-    unsafe {
-        if (&raw const (*record).State).read() != BUFFER_EMPTY {
+    let state_slot = record
+        .wrapping_byte_add(core::mem::offset_of!(
+            KBUGCHECK_REASON_CALLBACK_RECORD,
+            State
+        ))
+        .cast::<u8>();
+    // SAFETY: caller guarantees `record` is a valid callback record; `RECORDS` lock is held.
+    if unsafe { state_slot.read() } != BUFFER_EMPTY {
+        return 0;
+    }
+    // SAFETY: `RECORDS` lock is held.
+    let head = unsafe { head(&records.reason) };
+    let entry = record.cast::<LIST_ENTRY>();
+    let head_flink = head
+        .wrapping_byte_add(core::mem::offset_of!(LIST_ENTRY, Flink))
+        .cast::<*mut LIST_ENTRY>();
+    // SAFETY: `RECORDS` lock is held; `head` is an initialized circular list.
+    let mut linked = unsafe { head_flink.read() };
+    while linked != head {
+        if linked == entry {
             return 0;
         }
-        let head = head(&records.reason);
-        let entry = record.cast::<LIST_ENTRY>();
-        let mut linked = (*head).Flink;
-        while linked != head {
-            if linked == entry {
-                return 0;
-            }
-            linked = (*linked).Flink;
-        }
-        (&raw mut (*record).CallbackRoutine).write(DriverFn::new(routine));
-        (&raw mut (*record).Reason).write(reason);
-        (&raw mut (*record).Component).write(component);
-        (&raw mut (*record).Checksum).write(rules::checksum(
-            routine.map_or(0, |routine| routine as *const () as usize),
-            reason,
-            component.addr(),
-        ));
-        (&raw mut (*record).State).write(BUFFER_INSERTED);
-        // After `before`, which is the head for a record that goes
-        // first and the last record for one that goes last.
-        let before = if rules::at_tail(reason) {
-            (*head).Blink
-        } else {
-            head
-        };
-        let after = (*before).Flink;
+        let next_slot = linked
+            .wrapping_byte_add(core::mem::offset_of!(LIST_ENTRY, Flink))
+            .cast::<*mut LIST_ENTRY>();
+        // SAFETY: `RECORDS` lock is held; every linked record stays valid until deregistered.
+        linked = unsafe { next_slot.read() };
+    }
+    let routine_slot = record
+        .wrapping_byte_add(core::mem::offset_of!(
+            KBUGCHECK_REASON_CALLBACK_RECORD,
+            CallbackRoutine
+        ))
+        .cast::<DriverFn<KBUGCHECK_REASON_CALLBACK_ROUTINE>>();
+    let reason_slot = record
+        .wrapping_byte_add(core::mem::offset_of!(
+            KBUGCHECK_REASON_CALLBACK_RECORD,
+            Reason
+        ))
+        .cast::<u32>();
+    let component_slot = record
+        .wrapping_byte_add(core::mem::offset_of!(
+            KBUGCHECK_REASON_CALLBACK_RECORD,
+            Component
+        ))
+        .cast::<*mut u8>();
+    let checksum_slot = record
+        .wrapping_byte_add(core::mem::offset_of!(
+            KBUGCHECK_REASON_CALLBACK_RECORD,
+            Checksum
+        ))
+        .cast::<usize>();
+    let checksum = rules::checksum(
+        routine.map_or(0, |routine| routine as *const () as usize),
+        reason,
+        component.addr(),
+    );
+    // SAFETY: `record` is writable and owned by the list while `RECORDS` is held.
+    unsafe { routine_slot.write(DriverFn::new(routine)) };
+    // SAFETY: `record` is writable and owned by the list while `RECORDS` is held.
+    unsafe { reason_slot.write(reason) };
+    // SAFETY: `record` is writable and owned by the list while `RECORDS` is held.
+    unsafe { component_slot.write(component) };
+    // SAFETY: `record` is writable and owned by the list while `RECORDS` is held.
+    unsafe { checksum_slot.write(checksum) };
+    // SAFETY: `record` is writable and owned by the list while `RECORDS` is held.
+    unsafe { state_slot.write(BUFFER_INSERTED) };
+    // After `before`, which is the head for a record that goes
+    // first and the last record for one that goes last.
+    let before = if rules::at_tail(reason) {
+        let head_blink = head
+            .wrapping_byte_add(core::mem::offset_of!(LIST_ENTRY, Blink))
+            .cast::<*mut LIST_ENTRY>();
+        // SAFETY: `RECORDS` lock is held; `head` is an initialized circular list.
+        unsafe { head_blink.read() }
+    } else {
+        head
+    };
+    let before_flink = before
+        .wrapping_byte_add(core::mem::offset_of!(LIST_ENTRY, Flink))
+        .cast::<*mut LIST_ENTRY>();
+    // SAFETY: `RECORDS` lock is held; `before` is a live list node.
+    let after = unsafe { before_flink.read() };
+    // SAFETY: `entry` is the caller's writable `KBUGCHECK_REASON_CALLBACK_RECORD` list link.
+    unsafe {
         entry.write(LIST_ENTRY {
             Flink: after,
             Blink: before,
         });
-        (&raw mut (*before).Flink).write(entry);
-        (&raw mut (*after).Blink).write(entry);
     }
+    // SAFETY: `RECORDS` lock is held; `before` is a live list node.
+    unsafe { before_flink.write(entry) };
+    let after_blink = after
+        .wrapping_byte_add(core::mem::offset_of!(LIST_ENTRY, Blink))
+        .cast::<*mut LIST_ENTRY>();
+    // SAFETY: `RECORDS` lock is held; `after` is a live list node.
+    unsafe { after_blink.write(entry) };
     1
 }
 
@@ -159,17 +222,32 @@ pub(crate) unsafe extern "C" fn KeDeregisterBugCheckReasonCallback(
     record: *mut KBUGCHECK_REASON_CALLBACK_RECORD,
 ) -> u8 {
     let _records = RECORDS.lock();
-    // SAFETY: per the contract; a record in that state is in the list,
-    // whose links belong to the lock held.
-    unsafe {
-        if (&raw const (*record).State).read() != BUFFER_INSERTED {
-            return 0;
-        }
-        (&raw mut (*record).State).write(BUFFER_EMPTY);
-        let entry = record.cast::<LIST_ENTRY>().read();
-        (&raw mut (*entry.Blink).Flink).write(entry.Flink);
-        (&raw mut (*entry.Flink).Blink).write(entry.Blink);
+    let state_slot = record
+        .wrapping_byte_add(core::mem::offset_of!(
+            KBUGCHECK_REASON_CALLBACK_RECORD,
+            State
+        ))
+        .cast::<u8>();
+    // SAFETY: caller guarantees `record` is a valid callback record; `RECORDS` lock is held.
+    if unsafe { state_slot.read() } != BUFFER_INSERTED {
+        return 0;
     }
+    // SAFETY: `RECORDS` lock is held; marking record deregistered before unlinking.
+    unsafe { state_slot.write(BUFFER_EMPTY) };
+    // SAFETY: `record` was in `BUFFER_INSERTED` state so its `LIST_ENTRY` links are live.
+    let entry = unsafe { record.cast::<LIST_ENTRY>().read() };
+    let blink_flink = entry
+        .Blink
+        .wrapping_byte_add(core::mem::offset_of!(LIST_ENTRY, Flink))
+        .cast::<*mut LIST_ENTRY>();
+    let flink_blink = entry
+        .Flink
+        .wrapping_byte_add(core::mem::offset_of!(LIST_ENTRY, Blink))
+        .cast::<*mut LIST_ENTRY>();
+    // SAFETY: `RECORDS` lock is held; `entry.Blink` is a live neighbor in the circular list.
+    unsafe { blink_flink.write(entry.Flink) };
+    // SAFETY: `RECORDS` lock is held; `entry.Flink` is a live neighbor in the circular list.
+    unsafe { flink_blink.write(entry.Blink) };
     1
 }
 
@@ -190,40 +268,82 @@ pub(crate) unsafe extern "C" fn KeRegisterBugCheckCallback(
         return 0;
     }
     let records = RECORDS.lock();
-    // SAFETY: per the contract; links belong to `RECORDS`.
-    unsafe {
-        if (&raw const (*record).State).read() != BUFFER_EMPTY {
+    let state_slot = record
+        .wrapping_byte_add(core::mem::offset_of!(KBUGCHECK_CALLBACK_RECORD, State))
+        .cast::<u8>();
+    // SAFETY: caller guarantees non-null `record` is a valid callback record; `RECORDS` lock is held.
+    if unsafe { state_slot.read() } != BUFFER_EMPTY {
+        return 0;
+    }
+    // SAFETY: `RECORDS` lock is held.
+    let head = unsafe { head(&records.plain) };
+    let entry = record.cast::<LIST_ENTRY>();
+    let head_flink = head
+        .wrapping_byte_add(core::mem::offset_of!(LIST_ENTRY, Flink))
+        .cast::<*mut LIST_ENTRY>();
+    // SAFETY: `RECORDS` lock is held; `head` is an initialized circular list.
+    let mut linked = unsafe { head_flink.read() };
+    while linked != head {
+        if linked == entry {
             return 0;
         }
-        let head = head(&records.plain);
-        let entry = record.cast::<LIST_ENTRY>();
-        let mut linked = (*head).Flink;
-        while linked != head {
-            if linked == entry {
-                return 0;
-            }
-            linked = (*linked).Flink;
-        }
-        (&raw mut (*record).CallbackRoutine).write(DriverFn::new(routine));
-        (&raw mut (*record).Buffer).write(buffer);
-        (&raw mut (*record).Length).write(length);
-        (&raw mut (*record).Component).write(component);
-        (&raw mut (*record).Checksum).write(
-            routine
-                .map_or(0, |r| r as *const () as usize)
-                .wrapping_add(buffer.addr())
-                .wrapping_add(length as usize)
-                .wrapping_add(component.addr()),
-        );
-        (&raw mut (*record).State).write(BUFFER_INSERTED);
-        let after = (*head).Flink;
+        let next_slot = linked
+            .wrapping_byte_add(core::mem::offset_of!(LIST_ENTRY, Flink))
+            .cast::<*mut LIST_ENTRY>();
+        // SAFETY: `RECORDS` lock is held; every linked record stays valid until deregistered.
+        linked = unsafe { next_slot.read() };
+    }
+    let routine_slot = record
+        .wrapping_byte_add(core::mem::offset_of!(
+            KBUGCHECK_CALLBACK_RECORD,
+            CallbackRoutine
+        ))
+        .cast::<DriverFn<KBUGCHECK_CALLBACK_ROUTINE>>();
+    let buffer_slot = record
+        .wrapping_byte_add(core::mem::offset_of!(KBUGCHECK_CALLBACK_RECORD, Buffer))
+        .cast::<*mut c_void>();
+    let length_slot = record
+        .wrapping_byte_add(core::mem::offset_of!(KBUGCHECK_CALLBACK_RECORD, Length))
+        .cast::<u32>();
+    let component_slot = record
+        .wrapping_byte_add(core::mem::offset_of!(KBUGCHECK_CALLBACK_RECORD, Component))
+        .cast::<*mut u8>();
+    let checksum_slot = record
+        .wrapping_byte_add(core::mem::offset_of!(KBUGCHECK_CALLBACK_RECORD, Checksum))
+        .cast::<usize>();
+    let checksum = routine
+        .map_or(0, |r| r as *const () as usize)
+        .wrapping_add(buffer.addr())
+        .wrapping_add(length as usize)
+        .wrapping_add(component.addr());
+    // SAFETY: `record` is writable and owned by the list while `RECORDS` is held.
+    unsafe { routine_slot.write(DriverFn::new(routine)) };
+    // SAFETY: `record` is writable and owned by the list while `RECORDS` is held.
+    unsafe { buffer_slot.write(buffer) };
+    // SAFETY: `record` is writable and owned by the list while `RECORDS` is held.
+    unsafe { length_slot.write(length) };
+    // SAFETY: `record` is writable and owned by the list while `RECORDS` is held.
+    unsafe { component_slot.write(component) };
+    // SAFETY: `record` is writable and owned by the list while `RECORDS` is held.
+    unsafe { checksum_slot.write(checksum) };
+    // SAFETY: `record` is writable and owned by the list while `RECORDS` is held.
+    unsafe { state_slot.write(BUFFER_INSERTED) };
+    // SAFETY: `RECORDS` lock is held; `head` is an initialized circular list.
+    let after = unsafe { head_flink.read() };
+    // SAFETY: `entry` is the caller's writable `KBUGCHECK_CALLBACK_RECORD` list link.
+    unsafe {
         entry.write(LIST_ENTRY {
             Flink: after,
             Blink: head,
         });
-        (&raw mut (*head).Flink).write(entry);
-        (&raw mut (*after).Blink).write(entry);
     }
+    // SAFETY: `RECORDS` lock is held; `head` is the live list head.
+    unsafe { head_flink.write(entry) };
+    let after_blink = after
+        .wrapping_byte_add(core::mem::offset_of!(LIST_ENTRY, Blink))
+        .cast::<*mut LIST_ENTRY>();
+    // SAFETY: `RECORDS` lock is held; `after` is a live list node.
+    unsafe { after_blink.write(entry) };
     1
 }
 
@@ -239,16 +359,29 @@ pub(crate) unsafe extern "C" fn KeDeregisterBugCheckCallback(
         return 0;
     }
     let _records = RECORDS.lock();
-    // SAFETY: per the contract; links belong to `RECORDS`.
-    unsafe {
-        if (&raw const (*record).State).read() != BUFFER_INSERTED {
-            return 0;
-        }
-        (&raw mut (*record).State).write(BUFFER_EMPTY);
-        let entry = record.cast::<LIST_ENTRY>().read();
-        (&raw mut (*entry.Blink).Flink).write(entry.Flink);
-        (&raw mut (*entry.Flink).Blink).write(entry.Blink);
+    let state_slot = record
+        .wrapping_byte_add(core::mem::offset_of!(KBUGCHECK_CALLBACK_RECORD, State))
+        .cast::<u8>();
+    // SAFETY: caller guarantees non-null `record` is a valid callback record; `RECORDS` lock is held.
+    if unsafe { state_slot.read() } != BUFFER_INSERTED {
+        return 0;
     }
+    // SAFETY: `RECORDS` lock is held; marking record deregistered before unlinking.
+    unsafe { state_slot.write(BUFFER_EMPTY) };
+    // SAFETY: `record` was in `BUFFER_INSERTED` state so its `LIST_ENTRY` links are live.
+    let entry = unsafe { record.cast::<LIST_ENTRY>().read() };
+    let blink_flink = entry
+        .Blink
+        .wrapping_byte_add(core::mem::offset_of!(LIST_ENTRY, Flink))
+        .cast::<*mut LIST_ENTRY>();
+    let flink_blink = entry
+        .Flink
+        .wrapping_byte_add(core::mem::offset_of!(LIST_ENTRY, Blink))
+        .cast::<*mut LIST_ENTRY>();
+    // SAFETY: `RECORDS` lock is held; `entry.Blink` is a live neighbor in the circular list.
+    unsafe { blink_flink.write(entry.Flink) };
+    // SAFETY: `RECORDS` lock is held; `entry.Flink` is a live neighbor in the circular list.
+    unsafe { flink_blink.write(entry.Blink) };
     1
 }
 
@@ -258,41 +391,96 @@ pub(crate) unsafe extern "C" fn KeDeregisterBugCheckCallback(
 /// # Safety
 /// Every other processor is stopped, and this one is at `HIGH_LEVEL`.
 unsafe fn call_reason(reason: u32, data: *mut c_void, length: u32, finished: impl Fn() -> u8) {
-    // SAFETY: per the contract, nothing else runs: the list is taken
-    // whoever held its lock. Records are the drivers' memory, read field
-    // by field; one that does not look like a record ends the walk.
-    unsafe {
-        let head = head(&RECORDS.force_lock().reason);
-        let mut previous = head;
-        let mut entry = (*head).Flink;
-        while entry != head && rules::plausible(entry.addr()) {
-            let record = entry.cast::<KBUGCHECK_REASON_CALLBACK_RECORD>();
-            let routine = (&raw const (*record).CallbackRoutine).read();
-            let fields = rules::Record {
-                blink: (*entry).Blink.addr(),
-                routine: routine.addr().unwrap_or(0),
-                component: (&raw const (*record).Component).read().addr(),
-                checksum: (&raw const (*record).Checksum).read(),
-                reason: (&raw const (*record).Reason).read(),
-                state: (&raw const (*record).State).read(),
-            };
-            let next = (*entry).Flink;
-            match rules::examine(&fields, previous.addr(), reason) {
-                Walk::End => return,
-                Walk::Skip => {}
-                Walk::Call => {
-                    // The driver's routine. Nothing can handle what it
-                    // raises: the system is stopping.
-                    let _ = routine.call(
+    // SAFETY: every other processor is stopped at HIGH_LEVEL; taking `RECORDS` without spinning.
+    let records = unsafe { RECORDS.force_lock() };
+    // SAFETY: every other processor is stopped at HIGH_LEVEL; initializing list head if needed.
+    let head = unsafe { head(&records.reason) };
+    let mut previous = head;
+    let head_flink = head
+        .wrapping_byte_add(core::mem::offset_of!(LIST_ENTRY, Flink))
+        .cast::<*mut LIST_ENTRY>();
+    // SAFETY: nothing else runs; `head` is initialized.
+    let mut entry = unsafe { head_flink.read() };
+    while entry != head && rules::plausible(entry.addr()) {
+        let record = entry.cast::<KBUGCHECK_REASON_CALLBACK_RECORD>();
+        let routine_slot = record
+            .wrapping_byte_add(core::mem::offset_of!(
+                KBUGCHECK_REASON_CALLBACK_RECORD,
+                CallbackRoutine
+            ))
+            .cast::<DriverFn<KBUGCHECK_REASON_CALLBACK_ROUTINE>>();
+        let blink_slot = entry
+            .wrapping_byte_add(core::mem::offset_of!(LIST_ENTRY, Blink))
+            .cast::<*mut LIST_ENTRY>();
+        let component_slot = record
+            .wrapping_byte_add(core::mem::offset_of!(
+                KBUGCHECK_REASON_CALLBACK_RECORD,
+                Component
+            ))
+            .cast::<*mut u8>();
+        let checksum_slot = record
+            .wrapping_byte_add(core::mem::offset_of!(
+                KBUGCHECK_REASON_CALLBACK_RECORD,
+                Checksum
+            ))
+            .cast::<usize>();
+        let reason_slot = record
+            .wrapping_byte_add(core::mem::offset_of!(
+                KBUGCHECK_REASON_CALLBACK_RECORD,
+                Reason
+            ))
+            .cast::<u32>();
+        let state_slot = record
+            .wrapping_byte_add(core::mem::offset_of!(
+                KBUGCHECK_REASON_CALLBACK_RECORD,
+                State
+            ))
+            .cast::<u8>();
+        let flink_slot = entry
+            .wrapping_byte_add(core::mem::offset_of!(LIST_ENTRY, Flink))
+            .cast::<*mut LIST_ENTRY>();
+        // SAFETY: `entry` is a plausible linked record while all other CPUs are stopped.
+        let routine = unsafe { routine_slot.read() };
+        // SAFETY: `entry` is a plausible linked record while all other CPUs are stopped.
+        let blink = unsafe { blink_slot.read() };
+        // SAFETY: `entry` is a plausible linked record while all other CPUs are stopped.
+        let component = unsafe { component_slot.read() };
+        // SAFETY: `entry` is a plausible linked record while all other CPUs are stopped.
+        let checksum = unsafe { checksum_slot.read() };
+        // SAFETY: `entry` is a plausible linked record while all other CPUs are stopped.
+        let rec_reason = unsafe { reason_slot.read() };
+        // SAFETY: `entry` is a plausible linked record while all other CPUs are stopped.
+        let state = unsafe { state_slot.read() };
+        let fields = rules::Record {
+            blink: blink.addr(),
+            routine: routine.addr().unwrap_or(0),
+            component: component.addr(),
+            checksum,
+            reason: rec_reason,
+            state,
+        };
+        // SAFETY: `entry` is a plausible linked record while all other CPUs are stopped.
+        let next = unsafe { flink_slot.read() };
+        match rules::examine(&fields, previous.addr(), reason) {
+            Walk::End => return,
+            Walk::Skip => {}
+            Walk::Call => {
+                // The driver's routine. Nothing can handle what it
+                // raises: the system is stopping.
+                // SAFETY: record checksum and links validated by `rules::examine`; single-CPU stop.
+                let _ = unsafe {
+                    routine.call(
                         (reason, record, data, length),
                         &Guard::Base(Unhandled::KernelMode),
-                    );
-                    (&raw mut (*record).State).write(finished());
-                }
+                    )
+                };
+                let next_state = finished();
+                // SAFETY: `record` is a validated live callback record during single-CPU stop.
+                unsafe { state_slot.write(next_state) };
             }
-            previous = entry;
-            entry = next;
         }
+        previous = entry;
+        entry = next;
     }
 }
 
@@ -301,35 +489,76 @@ unsafe fn call_reason(reason: u32, data: *mut c_void, length: u32, finished: imp
 /// # Safety
 /// Every other processor is stopped, and this one is at `HIGH_LEVEL`.
 unsafe fn call_plain() {
-    // SAFETY: per the contract, nothing else runs; records are driver memory.
-    unsafe {
-        let head = head(&RECORDS.force_lock().plain);
-        let mut previous = head;
-        let mut entry = (*head).Flink;
-        while entry != head && rules::plausible(entry.addr()) {
-            let record = entry.cast::<KBUGCHECK_CALLBACK_RECORD>();
-            let blink = (*entry).Blink;
-            let next = (*entry).Flink;
-            let routine = (&raw const (*record).CallbackRoutine).read();
-            let buffer = (&raw const (*record).Buffer).read();
-            let length = (&raw const (*record).Length).read();
-            let component = (&raw const (*record).Component).read();
-            let checksum = (&raw const (*record).Checksum).read();
-            let state = (&raw const (*record).State).read();
-            let expected = routine
-                .addr()
-                .unwrap_or(0)
-                .wrapping_add(buffer.addr())
-                .wrapping_add(length as usize)
-                .wrapping_add(component.addr());
-            if blink != previous || state != BUFFER_INSERTED || checksum != expected {
-                return;
-            }
-            let _ = routine.call((buffer, length), &Guard::Base(Unhandled::KernelMode));
-            (&raw mut (*record).State).write(BUFFER_FINISHED);
-            previous = entry;
-            entry = next;
+    // SAFETY: every other processor is stopped at HIGH_LEVEL; taking `RECORDS` without spinning.
+    let records = unsafe { RECORDS.force_lock() };
+    // SAFETY: every other processor is stopped at HIGH_LEVEL; initializing list head if needed.
+    let head = unsafe { head(&records.plain) };
+    let mut previous = head;
+    let head_flink = head
+        .wrapping_byte_add(core::mem::offset_of!(LIST_ENTRY, Flink))
+        .cast::<*mut LIST_ENTRY>();
+    // SAFETY: nothing else runs; `head` is initialized.
+    let mut entry = unsafe { head_flink.read() };
+    while entry != head && rules::plausible(entry.addr()) {
+        let record = entry.cast::<KBUGCHECK_CALLBACK_RECORD>();
+        let blink_slot = entry
+            .wrapping_byte_add(core::mem::offset_of!(LIST_ENTRY, Blink))
+            .cast::<*mut LIST_ENTRY>();
+        let flink_slot = entry
+            .wrapping_byte_add(core::mem::offset_of!(LIST_ENTRY, Flink))
+            .cast::<*mut LIST_ENTRY>();
+        let routine_slot = record
+            .wrapping_byte_add(core::mem::offset_of!(
+                KBUGCHECK_CALLBACK_RECORD,
+                CallbackRoutine
+            ))
+            .cast::<DriverFn<KBUGCHECK_CALLBACK_ROUTINE>>();
+        let buffer_slot = record
+            .wrapping_byte_add(core::mem::offset_of!(KBUGCHECK_CALLBACK_RECORD, Buffer))
+            .cast::<*mut c_void>();
+        let length_slot = record
+            .wrapping_byte_add(core::mem::offset_of!(KBUGCHECK_CALLBACK_RECORD, Length))
+            .cast::<u32>();
+        let component_slot = record
+            .wrapping_byte_add(core::mem::offset_of!(KBUGCHECK_CALLBACK_RECORD, Component))
+            .cast::<*mut u8>();
+        let checksum_slot = record
+            .wrapping_byte_add(core::mem::offset_of!(KBUGCHECK_CALLBACK_RECORD, Checksum))
+            .cast::<usize>();
+        let state_slot = record
+            .wrapping_byte_add(core::mem::offset_of!(KBUGCHECK_CALLBACK_RECORD, State))
+            .cast::<u8>();
+        // SAFETY: `entry` is a plausible linked record while all other CPUs are stopped.
+        let blink = unsafe { blink_slot.read() };
+        // SAFETY: `entry` is a plausible linked record while all other CPUs are stopped.
+        let next = unsafe { flink_slot.read() };
+        // SAFETY: `entry` is a plausible linked record while all other CPUs are stopped.
+        let routine = unsafe { routine_slot.read() };
+        // SAFETY: `entry` is a plausible linked record while all other CPUs are stopped.
+        let buffer = unsafe { buffer_slot.read() };
+        // SAFETY: `entry` is a plausible linked record while all other CPUs are stopped.
+        let length = unsafe { length_slot.read() };
+        // SAFETY: `entry` is a plausible linked record while all other CPUs are stopped.
+        let component = unsafe { component_slot.read() };
+        // SAFETY: `entry` is a plausible linked record while all other CPUs are stopped.
+        let checksum = unsafe { checksum_slot.read() };
+        // SAFETY: `entry` is a plausible linked record while all other CPUs are stopped.
+        let state = unsafe { state_slot.read() };
+        let expected = routine
+            .addr()
+            .unwrap_or(0)
+            .wrapping_add(buffer.addr())
+            .wrapping_add(length as usize)
+            .wrapping_add(component.addr());
+        if blink != previous || state != BUFFER_INSERTED || checksum != expected {
+            return;
         }
+        // SAFETY: record checksum and links validated above during single-CPU stop.
+        let _ = unsafe { routine.call((buffer, length), &Guard::Base(Unhandled::KernelMode)) };
+        // SAFETY: `record` is a validated live callback record during single-CPU stop.
+        unsafe { state_slot.write(BUFFER_FINISHED) };
+        previous = entry;
+        entry = next;
     }
 }
 
@@ -343,9 +572,10 @@ unsafe fn call_plain() {
 /// Called once, by the processor that stops the system, with every
 /// other processor stopped, at `HIGH_LEVEL`.
 pub(crate) unsafe fn run_callbacks() {
-    // SAFETY: per the contract.
+    // SAFETY: caller guarantees every other processor is stopped at HIGH_LEVEL.
+    unsafe { call_plain() };
+    // SAFETY: caller guarantees every other processor is stopped at HIGH_LEVEL.
     unsafe {
-        call_plain();
         call_reason(KB_CALLBACK_RESERVED1, core::ptr::null_mut(), 0, || {
             BUFFER_FINISHED
         });
@@ -368,18 +598,20 @@ pub(crate) unsafe fn run_callbacks() {
     // none is incomplete, as on Windows. The ranges would go into a
     // dump, and NK writes none: the next routine starts with none named.
     let finished = || {
-        // SAFETY: the block above, which the routine may have written.
-        unsafe {
-            let named = !(&raw const (*triage).DataArray).read_volatile().is_null();
-            (&raw mut (*triage).DataArray).write_volatile(core::ptr::null_mut());
-            if named {
-                BUFFER_FINISHED
-            } else {
-                BUFFER_INCOMPLETE
-            }
+        let data_array_slot = triage
+            .wrapping_byte_add(core::mem::offset_of!(KBUGCHECK_TRIAGE_DUMP_DATA, DataArray))
+            .cast::<*mut c_void>();
+        // SAFETY: `triage` is the live stack struct above, which the routine may have written.
+        let named = !unsafe { data_array_slot.read_volatile() }.is_null();
+        // SAFETY: `triage` is the live stack struct above; reset before the next callback.
+        unsafe { data_array_slot.write_volatile(core::ptr::null_mut()) };
+        if named {
+            BUFFER_FINISHED
+        } else {
+            BUFFER_INCOMPLETE
         }
     };
-    // SAFETY: per the contract.
+    // SAFETY: caller guarantees every other processor is stopped at HIGH_LEVEL.
     unsafe {
         call_reason(
             KB_CALLBACK_TRIAGE_DUMP_DATA,

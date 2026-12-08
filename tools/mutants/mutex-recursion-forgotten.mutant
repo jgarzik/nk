@@ -2,5 +2,5 @@
 scenario: aarch64
 fails: mutex.ownership
 file: kernel/kcore/mutex.rs
-replace:             if previous != 0 {
-with:             if false {
+replace:         if previous != 0 {
+with:         if false {

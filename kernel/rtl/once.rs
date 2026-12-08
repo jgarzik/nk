@@ -64,60 +64,65 @@ pub(crate) unsafe extern "C" fn RtlRunOnceExecuteOnce(
     parameter: *mut c_void,
     context: *mut *mut c_void,
 ) -> NTSTATUS {
-    // SAFETY: per the contract throughout.
-    unsafe {
-        let word = word(run_once);
-        loop {
-            match once::begin(word.load(Ordering::Acquire)) {
-                Begin::Done(left) => {
-                    if !context.is_null() {
+    // SAFETY: caller guarantees `run_once` points to a live, aligned `RTL_RUN_ONCE`.
+    let word = unsafe { word(run_once) };
+    loop {
+        match once::begin(word.load(Ordering::Acquire)) {
+            Begin::Done(left) => {
+                if !context.is_null() {
+                    // SAFETY: caller guarantees non-null `context` is writable.
+                    unsafe {
                         context.write_unaligned(core::ptr::with_exposed_provenance_mut(left));
                     }
-                    return STATUS_SUCCESS;
                 }
-                Begin::Wait | Begin::Async => {
-                    wait::delay(-10_000);
+                return STATUS_SUCCESS;
+            }
+            Begin::Wait | Begin::Async => {
+                wait::delay(-10_000);
+            }
+            Begin::Run => {
+                if word
+                    .compare_exchange(
+                        once::NEW,
+                        once::RUNNING,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    )
+                    .is_err()
+                {
+                    continue;
                 }
-                Begin::Run => {
-                    if word
-                        .compare_exchange(
-                            once::NEW,
-                            once::RUNNING,
-                            Ordering::AcqRel,
-                            Ordering::Acquire,
-                        )
-                        .is_err()
-                    {
-                        continue;
-                    }
-                    // The driver's routine, with nothing held but the
-                    // word, which is given back if it does not return.
-                    #[expect(
-                        clippy::cast_possible_truncation,
-                        reason = "C-ABI LOGICAL return value is in the low 32 bits of the return register"
-                    )]
-                    let succeeded = seh::call(
+                // The driver's routine, with nothing held but the
+                // word, which is given back if it does not return.
+                // SAFETY: caller guarantees `init_fn` is a valid `RTL_RUN_ONCE_INIT_FN`.
+                let raw_ret = unsafe {
+                    seh::call(
                         init_fn.addr(),
                         [run_once.addr(), parameter.addr(), context.addr(), 0],
                         &Guard::Undo {
                             undo: abandoned,
                             context: run_once.cast(),
                         },
-                    ) as u32
-                        != 0;
-                    let left = if succeeded && !context.is_null() {
-                        context.read_unaligned().expose_provenance()
-                    } else {
-                        0
-                    };
-                    let (after, status) = match once::done(left) {
-                        _ if !succeeded => (once::NEW, STATUS_UNSUCCESSFUL),
-                        Some(done) => (done, STATUS_SUCCESS),
-                        None => (once::NEW, STATUS_INVALID_PARAMETER_2),
-                    };
-                    word.store(after, Ordering::Release);
-                    return status;
-                }
+                    )
+                };
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "C-ABI LOGICAL return value is in the low 32 bits of the return register"
+                )]
+                let succeeded = (raw_ret as u32) != 0;
+                let left = if succeeded && !context.is_null() {
+                    // SAFETY: caller guarantees non-null `context` is readable after `init_fn` succeeds.
+                    unsafe { context.read_unaligned() }.expose_provenance()
+                } else {
+                    0
+                };
+                let (after, status) = match once::done(left) {
+                    _ if !succeeded => (once::NEW, STATUS_UNSUCCESSFUL),
+                    Some(done) => (done, STATUS_SUCCESS),
+                    None => (once::NEW, STATUS_INVALID_PARAMETER_2),
+                };
+                word.store(after, Ordering::Release);
+                return status;
             }
         }
     }
@@ -225,40 +230,38 @@ unsafe extern "C" fn initialise(
 /// gets the context it left. Returns the times it ran.
 pub(crate) fn self_test() -> Result<u32, &'static str> {
     RUNS.store(0, Ordering::Release);
-    let mut storage = RTL_RUN_ONCE::new(0);
-    let once = &raw mut storage;
+    let storage = RTL_RUN_ONCE::new(0);
+    let once = (&raw const storage).cast_mut();
     let mut context = core::ptr::null_mut::<c_void>();
     let routine = initialise as *const c_void;
     let number = |n: usize| core::ptr::without_provenance_mut::<c_void>(n);
-    // SAFETY: the word and the context are locals.
-    unsafe {
-        let run = |parameter: *mut c_void, context: *mut *mut c_void| {
-            RtlRunOnceExecuteOnce(once, routine, parameter, context)
-        };
-        if run(number(0), &raw mut context) != STATUS_UNSUCCESSFUL
-            || (*once).load(Ordering::Relaxed) != 0
-        {
-            return Err("a failed initialisation did not leave the word new");
-        }
-        // A context with a low bit set cannot be kept.
-        if run(number(0x1001), &raw mut context) != STATUS_INVALID_PARAMETER_2
-            || (*once).load(Ordering::Relaxed) != 0
-        {
-            return Err("a context with a low bit set was recorded");
-        }
-        if run(number(0x1000), &raw mut context) != STATUS_SUCCESS
-            || context != number(0x1000)
-            || (*once).load(Ordering::Relaxed) != 0x1002
-        {
-            return Err("a successful initialisation did not leave its context in the word");
-        }
-        context = core::ptr::null_mut();
-        if run(number(0x2000), &raw mut context) != STATUS_SUCCESS
-            || context != number(0x1000)
-            || run(number(0), core::ptr::null_mut()) != STATUS_SUCCESS
-        {
-            return Err("an initialisation already done was not answered with its context");
-        }
+    let run = |parameter: *mut c_void, context: *mut *mut c_void| {
+        // SAFETY: `once` and `context` point to live locals; `routine` is a valid init fn.
+        unsafe { RtlRunOnceExecuteOnce(once, routine, parameter, context) }
+    };
+    if run(number(0), &raw mut context) != STATUS_UNSUCCESSFUL
+        || storage.load(Ordering::Relaxed) != 0
+    {
+        return Err("a failed initialisation did not leave the word new");
+    }
+    // A context with a low bit set cannot be kept.
+    if run(number(0x1001), &raw mut context) != STATUS_INVALID_PARAMETER_2
+        || storage.load(Ordering::Relaxed) != 0
+    {
+        return Err("a context with a low bit set was recorded");
+    }
+    if run(number(0x1000), &raw mut context) != STATUS_SUCCESS
+        || context != number(0x1000)
+        || storage.load(Ordering::Relaxed) != 0x1002
+    {
+        return Err("a successful initialisation did not leave its context in the word");
+    }
+    context = core::ptr::null_mut();
+    if run(number(0x2000), &raw mut context) != STATUS_SUCCESS
+        || context != number(0x1000)
+        || run(number(0), core::ptr::null_mut()) != STATUS_SUCCESS
+    {
+        return Err("an initialisation already done was not answered with its context");
     }
     match RUNS.load(Ordering::Acquire) {
         3 => Ok(3),

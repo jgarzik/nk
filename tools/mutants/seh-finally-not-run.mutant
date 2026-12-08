@@ -3,4 +3,4 @@
 scenario: x86_64
 fails: seh.finally
 file: kernel/kcore/seh.rs
-remove:                     finally(1, cpu::block_frame(&given, frame));
+remove:                 unsafe { finally(1, block_frame) };

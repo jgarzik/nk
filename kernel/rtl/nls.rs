@@ -38,14 +38,13 @@ pub(crate) unsafe extern "C" fn RtlGetDefaultCodePage(
     ansi_code_page: *mut u16,
     oem_code_page: *mut u16,
 ) {
-    // SAFETY: per the contract.
-    unsafe {
-        if !ansi_code_page.is_null() {
-            ansi_code_page.write_unaligned(1252);
-        }
-        if !oem_code_page.is_null() {
-            oem_code_page.write_unaligned(437);
-        }
+    if !ansi_code_page.is_null() {
+        // SAFETY: caller guarantees non-null `ansi_code_page` is writable.
+        unsafe { ansi_code_page.write_unaligned(1252) };
+    }
+    if !oem_code_page.is_null() {
+        // SAFETY: caller guarantees non-null `oem_code_page` is writable.
+        unsafe { oem_code_page.write_unaligned(437) };
     }
 }
 
@@ -114,23 +113,27 @@ pub(crate) unsafe extern "C" fn RtlInitCodePageTable(
         // Windows NLS `.nls` header: [0]=HeaderSize(words, 0x0D), [1]=CodePage,
         // [2]=MaxCharSize, [3]=DefaultChar, [4]=UniDefaultChar,
         // [5]=TransDefaultChar, [6]=TransUniDefaultChar, [7..13]=LeadBytes(12B).
-        // SAFETY: per the contract.
-        unsafe {
-            let hdr_words = table_base.read_unaligned() as usize;
-            if hdr_words >= 13 {
-                info.CodePage = table_base.add(1).read_unaligned();
-                info.MaximumCharacterSize = table_base.add(2).read_unaligned().max(1);
-                info.DefaultChar = table_base.add(3).read_unaligned();
-                info.UniDefaultChar = table_base.add(4).read_unaligned();
-                info.TransDefaultChar = table_base.add(5).read_unaligned();
-                info.TransUniDefaultChar = table_base.add(6).read_unaligned();
-                core::ptr::copy_nonoverlapping(
-                    table_base.add(7).cast::<u8>(),
-                    info.LeadByte.as_mut_ptr(),
-                    12,
-                );
-                info.MultiByteTable = table_base.add(hdr_words);
+        // SAFETY: caller guarantees `table_base` points to an NLS header starting with its word size.
+        let hdr_words = unsafe { table_base.read_unaligned() } as usize;
+        if hdr_words >= 13 {
+            // SAFETY: `hdr_words >= 13` guarantees at least 13 `u16` header words are readable.
+            let hdr = unsafe { table_base.cast::<[u16; 13]>().read_unaligned() };
+            info.CodePage = hdr[1];
+            info.MaximumCharacterSize = hdr[2].max(1);
+            info.DefaultChar = hdr[3];
+            info.UniDefaultChar = hdr[4];
+            info.TransDefaultChar = hdr[5];
+            info.TransUniDefaultChar = hdr[6];
+            for (dst, &w) in info
+                .LeadByte
+                .as_chunks_mut::<2>()
+                .0
+                .iter_mut()
+                .zip(&hdr[7..13])
+            {
+                *dst = w.to_ne_bytes();
             }
+            info.MultiByteTable = table_base.wrapping_add(hdr_words);
         }
     }
     // SAFETY: per the contract.
@@ -159,17 +162,17 @@ pub(crate) unsafe extern "C" fn RtlCustomCPToUnicodeN(
         core::ptr::null_mut()
     };
     for i in 0..count {
-        // SAFETY: per the contract.
-        let b = unsafe { custom_cp_string.add(i).read() };
+        // SAFETY: caller guarantees `custom_cp_string` is readable for `count` bytes.
+        let b = unsafe { custom_cp_string.wrapping_add(i).read() };
         let w = if !table.is_null() {
             // SAFETY: `MultiByteTable` has 256 `u16` entries.
-            unsafe { table.add(usize::from(b)).read_unaligned() }
+            unsafe { table.wrapping_add(usize::from(b)).read_unaligned() }
         } else {
             u16::from(b)
         };
         if !unicode_string.is_null() {
-            // SAFETY: per the contract.
-            unsafe { unicode_string.add(i).write_unaligned(w) };
+            // SAFETY: caller guarantees `unicode_string` is writable for `count` `u16` units.
+            unsafe { unicode_string.wrapping_add(i).write_unaligned(w) };
         }
     }
     if !bytes_in_unicode_string.is_null() {
@@ -200,12 +203,12 @@ pub(crate) unsafe extern "C" fn RtlUnicodeToCustomCPN(
     let chars = (bytes_in_unicode_string / 2) as usize;
     let count = chars.min(max_bytes_in_custom_cp_string as usize);
     for i in 0..count {
-        // SAFETY: per the contract.
-        let w = unsafe { unicode_string.add(i).read_unaligned() };
+        // SAFETY: caller guarantees `unicode_string` is readable for `count` `u16` units.
+        let w = unsafe { unicode_string.wrapping_add(i).read_unaligned() };
         let b = u8::try_from(w).unwrap_or(b'?');
         if !custom_cp_string.is_null() {
-            // SAFETY: per the contract.
-            unsafe { custom_cp_string.add(i).write(b) };
+            // SAFETY: caller guarantees `custom_cp_string` is writable for `count` bytes.
+            unsafe { custom_cp_string.wrapping_add(i).write(b) };
         }
     }
     if !bytes_in_custom_cp_string.is_null() {
@@ -273,12 +276,12 @@ pub(crate) unsafe extern "C" fn RtlUpcaseUnicodeToMultiByteN(
     let chars = (bytes_in_unicode_string / 2) as usize;
     let count = chars.min(max_bytes_in_multi_byte_string as usize);
     for i in 0..count {
-        // SAFETY: per the contract.
-        let w = unsafe { unicode_string.add(i).read_unaligned() };
+        // SAFETY: caller guarantees `unicode_string` is readable for `count` `u16` units.
+        let w = unsafe { unicode_string.wrapping_add(i).read_unaligned() };
         let b = u8::try_from(w).map_or(b'?', |byte| byte.to_ascii_uppercase());
         if !multi_byte_string.is_null() {
-            // SAFETY: per the contract.
-            unsafe { multi_byte_string.add(i).write(b) };
+            // SAFETY: caller guarantees `multi_byte_string` is writable for `count` bytes.
+            unsafe { multi_byte_string.wrapping_add(i).write(b) };
         }
     }
     if !bytes_in_multi_byte_string.is_null() {

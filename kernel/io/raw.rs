@@ -66,30 +66,31 @@ const FILE_DEVICE_TAPE_FILE_SYSTEM: u32 = 0x20;
 /// Make RAW's driver object. Once, at boot.
 pub(crate) fn init() -> Result<(), &'static str> {
     let made = driver::builtin_in("\\FileSystem\\", "RAW", |object| {
-        // SAFETY: the driver object being set up.
-        unsafe {
-            let table = &raw mut (*object).MajorFunction;
-            let set = |major: u8, routine: DRIVER_DISPATCH| {
-                (*table)[usize::from(major)] = crate::kcore::seh::DriverFn::some(routine);
-            };
-            set(IRP_MJ_CREATE, create);
-            set(IRP_MJ_CLEANUP, cleanup);
-            set(IRP_MJ_CLOSE, close);
-            for major in [
-                IRP_MJ_READ,
-                IRP_MJ_WRITE,
-                IRP_MJ_DEVICE_CONTROL,
-                IRP_MJ_FLUSH_BUFFERS,
-            ] {
-                set(major, pass_down);
-            }
-            set(IRP_MJ_QUERY_INFORMATION, query_information);
-            set(IRP_MJ_SET_INFORMATION, set_information);
-            set(IRP_MJ_QUERY_VOLUME_INFORMATION, query_volume_information);
-            set(IRP_MJ_FILE_SYSTEM_CONTROL, file_system_control);
-            set(IRP_MJ_PNP, pnp);
-            set(IRP_MJ_SHUTDOWN, shutdown);
+        let table = object
+            .wrapping_byte_add(core::mem::offset_of!(DRIVER_OBJECT, MajorFunction))
+            .cast::<crate::kcore::seh::DriverFn<DRIVER_DISPATCH>>();
+        let set = |major: u8, routine: DRIVER_DISPATCH| {
+            let slot = table.wrapping_add(usize::from(major));
+            // SAFETY: `object` is the freshly allocated `DRIVER_OBJECT` being initialized and `major` is within `MajorFunction`.
+            unsafe { slot.write(crate::kcore::seh::DriverFn::some(routine)) };
+        };
+        set(IRP_MJ_CREATE, create);
+        set(IRP_MJ_CLEANUP, cleanup);
+        set(IRP_MJ_CLOSE, close);
+        for major in [
+            IRP_MJ_READ,
+            IRP_MJ_WRITE,
+            IRP_MJ_DEVICE_CONTROL,
+            IRP_MJ_FLUSH_BUFFERS,
+        ] {
+            set(major, pass_down);
         }
+        set(IRP_MJ_QUERY_INFORMATION, query_information);
+        set(IRP_MJ_SET_INFORMATION, set_information);
+        set(IRP_MJ_QUERY_VOLUME_INFORMATION, query_volume_information);
+        set(IRP_MJ_FILE_SYSTEM_CONTROL, file_system_control);
+        set(IRP_MJ_PNP, pnp);
+        set(IRP_MJ_SHUTDOWN, shutdown);
     })
     .map_err(|_| "RAW's driver object could not be made")?;
     DRIVER.init(made);
@@ -128,8 +129,10 @@ unsafe extern "C" fn file_system_control(
     device: *mut DEVICE_OBJECT,
     request: *mut IRP,
 ) -> NTSTATUS {
-    // SAFETY: the request and device are live per the dispatch contract.
-    let (dev, req) = unsafe { (DevPtr::from_raw(device), DrvIrp::from_driver(request)) };
+    // SAFETY: `device` is a live RAW `DEVICE_OBJECT` per the dispatch contract.
+    let dev = unsafe { DevPtr::from_raw(device) };
+    // SAFETY: `request` is a live `IRP` per the dispatch contract.
+    let req = unsafe { DrvIrp::from_driver(request) };
     let location = req
         .current_location()
         .expect("RAW file_system_control IRP has a current stack location");
@@ -140,17 +143,18 @@ unsafe extern "C" fn file_system_control(
         }
         let vpb = location.param(0) as usize as *mut VPB;
         let target = location.param(1) as usize as *mut DEVICE_OBJECT;
-        // SAFETY: per the mount contract; `vpb` and `target` are live.
-        let status = unsafe {
-            match mount(target, vpb) {
-                Ok(volume) => {
-                    (*vpb).DeviceObject = volume;
-                    (*vpb).SerialNumber = u32::MAX;
-                    (*vpb).VolumeLabelLength = 0;
-                    STATUS_SUCCESS
-                }
-                Err(status) => status,
+        // SAFETY: per the mount contract, `target` and `vpb` are live at `PASSIVE_LEVEL`.
+        let status = match unsafe { mount(target, vpb) } {
+            Ok(volume) => {
+                // SAFETY: `vpb` is live and exclusively initialized during mount.
+                unsafe { (*vpb).DeviceObject = volume };
+                // SAFETY: `vpb` is live and exclusively initialized during mount.
+                unsafe { (*vpb).SerialNumber = u32::MAX };
+                // SAFETY: `vpb` is live and exclusively initialized during mount.
+                unsafe { (*vpb).VolumeLabelLength = 0 };
+                STATUS_SUCCESS
             }
+            Err(status) => status,
         };
         return complete(&req, status, 0);
     }
@@ -166,49 +170,57 @@ unsafe extern "C" fn file_system_control(
     if vcb.is_null() {
         return complete(&req, STATUS_INVALID_DEVICE_REQUEST, 0);
     }
-    // SAFETY: `vcb` is the live RAW volume extension.
-    let status = unsafe {
-        match code {
-            FSCTL_LOCK_VOLUME => {
-                let mut state = (*vcb).state.lock();
-                if state.locked_by.is_null() && state.open_count == 1 {
-                    state.locked_by = file;
-                    // Update `VPB_LOCKED` under `Vcb::state` (`Band 0 -> Band 1 Vpb`)
-                    // so concurrent lock/unlock cannot invert `VPB_LOCKED` vs `locked_by`.
-                    super::mount::set_vpb_locked((*vcb).vpb, true);
-                    STATUS_SUCCESS
-                } else {
-                    STATUS_ACCESS_DENIED
-                }
+    let status = match code {
+        FSCTL_LOCK_VOLUME => {
+            // SAFETY: `vcb` is the live RAW volume extension.
+            let mut state = unsafe { (*vcb).state.lock() };
+            if state.locked_by.is_null() && state.open_count == 1 {
+                state.locked_by = file;
+                // SAFETY: `vcb` is live and `vpb` is immutable after mount.
+                let vpb = unsafe { (*vcb).vpb };
+                // Update `VPB_LOCKED` under `Vcb::state` (`Band 0 -> Band 1 Vpb`)
+                // so concurrent lock/unlock cannot invert `VPB_LOCKED` vs `locked_by`.
+                // SAFETY: `vpb` is null or live for this RAW volume.
+                unsafe { super::mount::set_vpb_locked(vpb, true) };
+                STATUS_SUCCESS
+            } else {
+                STATUS_ACCESS_DENIED
             }
-            FSCTL_UNLOCK_VOLUME => {
-                let mut state = (*vcb).state.lock();
-                if state.locked_by == file {
-                    state.locked_by = core::ptr::null_mut();
-                    super::mount::set_vpb_locked((*vcb).vpb, false);
-                    STATUS_SUCCESS
-                } else {
-                    STATUS_ACCESS_DENIED
-                }
-            }
-            FSCTL_DISMOUNT_VOLUME => {
-                let mut state = (*vcb).state.lock();
-                if !state.locked_by.is_null() && state.locked_by != file {
-                    STATUS_ACCESS_DENIED
-                } else {
-                    state.locked_by = core::ptr::null_mut();
-                    let vpb = (*vcb).vpb;
-                    drop(state);
-                    if !vpb.is_null() {
-                        super::mount::dismount_raw(vpb)
-                    } else {
-                        STATUS_SUCCESS
-                    }
-                }
-            }
-            FSCTL_IS_VOLUME_MOUNTED | FSCTL_ALLOW_EXTENDED_DASD_IO => STATUS_SUCCESS,
-            _ => STATUS_INVALID_DEVICE_REQUEST,
         }
+        FSCTL_UNLOCK_VOLUME => {
+            // SAFETY: `vcb` is the live RAW volume extension.
+            let mut state = unsafe { (*vcb).state.lock() };
+            if state.locked_by == file {
+                state.locked_by = core::ptr::null_mut();
+                // SAFETY: `vcb` is live and `vpb` is immutable after mount.
+                let vpb = unsafe { (*vcb).vpb };
+                // SAFETY: `vpb` is null or live for this RAW volume.
+                unsafe { super::mount::set_vpb_locked(vpb, false) };
+                STATUS_SUCCESS
+            } else {
+                STATUS_ACCESS_DENIED
+            }
+        }
+        FSCTL_DISMOUNT_VOLUME => {
+            // SAFETY: `vcb` is the live RAW volume extension.
+            let mut state = unsafe { (*vcb).state.lock() };
+            if !state.locked_by.is_null() && state.locked_by != file {
+                STATUS_ACCESS_DENIED
+            } else {
+                state.locked_by = core::ptr::null_mut();
+                // SAFETY: `vcb` is live and `vpb` is immutable after mount.
+                let vpb = unsafe { (*vcb).vpb };
+                drop(state);
+                if !vpb.is_null() {
+                    // SAFETY: `vpb` is live and belongs to this RAW volume.
+                    unsafe { super::mount::dismount_raw(vpb) }
+                } else {
+                    STATUS_SUCCESS
+                }
+            }
+        }
+        FSCTL_IS_VOLUME_MOUNTED | FSCTL_ALLOW_EXTENDED_DASD_IO => STATUS_SUCCESS,
+        _ => STATUS_INVALID_DEVICE_REQUEST,
     };
     complete(&req, status, 0)
 }
@@ -241,14 +253,9 @@ pub(crate) unsafe fn mount(
             false,
         )
     }?;
-    // SAFETY: `volume` was just created and `real` is a live storage device.
-    let (vol_dev, target_ref) = unsafe {
-        let real_dev = DevPtr::from_raw(real);
-        (
-            DevPtr::from_raw(volume),
-            device::attached_device_ref(&real_dev),
-        )
-    };
+    // SAFETY: `volume` was just created above.
+    let vol_dev = unsafe { DevPtr::from_raw(volume) };
+    let target_ref = device::attached_device_ref(&real_dev);
     let target_dev = DevPtr::from_ref(&target_ref);
     vol_dev.set_stack_size(target_dev.stack_size() + 1);
     vol_dev.set_alignment_requirement(target_dev.alignment_requirement());
@@ -291,12 +298,13 @@ pub(crate) unsafe fn mount(
 /// # Safety
 /// `volume` came from [`mount`] and nothing else reaches it.
 pub(crate) unsafe fn discard(volume: *mut DEVICE_OBJECT) {
-    // SAFETY: per the contract.
-    unsafe {
-        let dev = DevPtr::from_raw(volume);
-        object::dereference((*vcb(&dev)).target.cast());
-        device::delete_device(&dev);
-    }
+    // SAFETY: caller guarantees `volume` came from `mount` and is live.
+    let dev = unsafe { DevPtr::from_raw(volume) };
+    // SAFETY: `vcb(&dev)` is initialized by `mount` and holds `target`.
+    let target = unsafe { (*vcb(&dev)).target };
+    // SAFETY: releases the `target_ref` ownership transferred into `Vcb` by `mount`.
+    unsafe { object::dereference(target.cast()) };
+    device::delete_device(&dev);
 }
 
 /// The extension of RAW's volume device `volume`.
@@ -320,21 +328,23 @@ fn complete(request: &DrvIrp<'_>, status: NTSTATUS, information: usize) -> NTSTA
 /// # Safety
 /// `volume` is RAW's volume device and `request` a request sent to it.
 unsafe extern "C" fn create(volume: *mut DEVICE_OBJECT, request: *mut IRP) -> NTSTATUS {
-    // SAFETY: a create the I/O manager sent RAW's volume device: its
-    // location names the file object, which is the I/O manager's.
-    let (vol, req) = unsafe { (DevPtr::from_raw(volume), DrvIrp::from_driver(request)) };
+    // SAFETY: `volume` is RAW's live volume `DEVICE_OBJECT` per the dispatch contract.
+    let vol = unsafe { DevPtr::from_raw(volume) };
+    // SAFETY: `request` is a live `IRP` per the dispatch contract.
+    let req = unsafe { DrvIrp::from_driver(request) };
     let location = req
         .current_location()
         .expect("RAW create IRP has a current stack location");
     let file = location.file_object();
     let options = location.param(1) as u32;
     // SAFETY: `file` is live for the create request.
-    let refused = unsafe {
-        (*file).FileName.Length != 0
-            || !(*file).RelatedFileObject.is_null()
-            || options >> 24 != FILE_OPEN
-            || options & FILE_DIRECTORY_FILE != 0
-    };
+    let name_len = unsafe { (*file).FileName.Length };
+    // SAFETY: `file` is live for the create request.
+    let related = unsafe { (*file).RelatedFileObject };
+    let refused = name_len != 0
+        || !related.is_null()
+        || options >> 24 != FILE_OPEN
+        || options & FILE_DIRECTORY_FILE != 0;
     if refused {
         return complete(&req, STATUS_INVALID_PARAMETER, 0);
     }
@@ -353,29 +363,37 @@ unsafe extern "C" fn create(volume: *mut DEVICE_OBJECT, request: *mut IRP) -> NT
         // `IoGetDeviceObjectPointer` to attach to the RAW file system.
         return complete(&req, STATUS_SUCCESS, FILE_OPENED);
     }
-    // SAFETY: `vcb` is the live RAW volume extension and `file` is live.
-    unsafe {
-        let mut state = (*vcb).state.lock();
+    {
+        // SAFETY: `vcb` is the live RAW volume extension.
+        let mut state = unsafe { (*vcb).state.lock() };
         if !state.locked_by.is_null() {
             drop(state);
             return complete(&req, STATUS_ACCESS_DENIED, 0);
         }
         if state.open_count > 0 {
+            // SAFETY: `file` is uniquely owned by this create request while `Vcb::state` is locked.
+            let file_mut = unsafe { &mut *file };
             let st =
-                share::check_share_access(desired, share_mode, &mut *file, &mut state.share, true);
+                share::check_share_access(desired, share_mode, file_mut, &mut state.share, true);
             if !nt_success(st) {
                 drop(state);
                 return complete(&req, st, 0);
             }
         } else {
-            share::set_share_access(desired, share_mode, &mut *file, &mut state.share);
+            // SAFETY: `file` is uniquely owned by this create request while `Vcb::state` is locked.
+            let file_mut = unsafe { &mut *file };
+            share::set_share_access(desired, share_mode, file_mut, &mut state.share);
         }
         state.open_count += 1;
-        drop(state);
-        (*file).Vpb = (*vcb).vpb.cast();
-        (*file).FsContext = vcb.cast::<c_void>();
-        super::file::set_file_flags(file, FO_NO_INTERMEDIATE_BUFFERING);
     }
+    // SAFETY: `vcb` is live and `vpb` is immutable after mount.
+    let vpb_ptr = unsafe { (*vcb).vpb };
+    // SAFETY: `file` is live and being initialized by this create request.
+    unsafe { (*file).Vpb = vpb_ptr.cast() };
+    // SAFETY: `file` is live and being initialized by this create request.
+    unsafe { (*file).FsContext = vcb.cast::<c_void>() };
+    // SAFETY: `file` is live for the create request.
+    unsafe { super::file::set_file_flags(file, FO_NO_INTERMEDIATE_BUFFERING) };
     complete(&req, STATUS_SUCCESS, FILE_OPENED)
 }
 
@@ -385,8 +403,10 @@ unsafe extern "C" fn create(volume: *mut DEVICE_OBJECT, request: *mut IRP) -> NT
 /// # Safety
 /// `volume` is RAW's volume device and `request` a request sent to it.
 unsafe extern "C" fn cleanup(volume: *mut DEVICE_OBJECT, request: *mut IRP) -> NTSTATUS {
-    // SAFETY: the request and volume are live per dispatch contract.
-    let (vol, req) = unsafe { (DevPtr::from_raw(volume), DrvIrp::from_driver(request)) };
+    // SAFETY: `volume` is RAW's live volume `DEVICE_OBJECT` per dispatch contract.
+    let vol = unsafe { DevPtr::from_raw(volume) };
+    // SAFETY: `request` is a live `IRP` per dispatch contract.
+    let req = unsafe { DrvIrp::from_driver(request) };
     let file = req
         .current_location()
         .expect("RAW cleanup IRP has a current stack location")
@@ -395,17 +415,22 @@ unsafe extern "C" fn cleanup(volume: *mut DEVICE_OBJECT, request: *mut IRP) -> N
     if vcb.is_null() {
         return complete(&req, STATUS_SUCCESS, 0);
     }
-    // SAFETY: `vcb` and `file` are live.
-    unsafe {
-        let mut state = (*vcb).state.lock();
+    {
+        // SAFETY: `vcb` is the live RAW volume extension.
+        let mut state = unsafe { (*vcb).state.lock() };
         if state.open_count > 0 {
-            share::remove_share_access(&*file, &mut state.share);
+            // SAFETY: `file` is live for the cleanup request.
+            let file_ref = unsafe { &*file };
+            share::remove_share_access(file_ref, &mut state.share);
             state.open_count -= 1;
         }
         if state.locked_by == file {
             state.locked_by = core::ptr::null_mut();
-            if !(*vcb).vpb.is_null() {
-                super::mount::set_vpb_locked((*vcb).vpb, false);
+            // SAFETY: `vcb` is live and `vpb` is immutable after mount.
+            let vpb_ptr = unsafe { (*vcb).vpb };
+            if !vpb_ptr.is_null() {
+                // SAFETY: non-null `vpb_ptr` is live for this RAW volume.
+                unsafe { super::mount::set_vpb_locked(vpb_ptr, false) };
             }
         }
     }
@@ -433,8 +458,10 @@ unsafe extern "C" fn query_volume_information(
     volume: *mut DEVICE_OBJECT,
     request: *mut IRP,
 ) -> NTSTATUS {
-    // SAFETY: per the IRP dispatch contract.
-    let (vol, req) = unsafe { (DevPtr::from_raw(volume), DrvIrp::from_driver(request)) };
+    // SAFETY: `volume` is RAW's live volume `DEVICE_OBJECT` per dispatch contract.
+    let vol = unsafe { DevPtr::from_raw(volume) };
+    // SAFETY: `request` is a live `IRP` per dispatch contract.
+    let req = unsafe { DrvIrp::from_driver(request) };
     let location = req
         .current_location()
         .expect("RAW query_volume_information IRP has a current stack location");
@@ -448,79 +475,104 @@ unsafe extern "C" fn query_volume_information(
     if vcb.is_null() {
         return complete(&req, STATUS_INVALID_DEVICE_REQUEST, 0);
     }
-    // SAFETY: `out` is writable for `length` bytes and `vcb` is live.
-    unsafe {
-        match class {
-            FILE_FS_VOLUME_INFORMATION => {
-                // `FILE_FS_VOLUME_INFORMATION`: CreationTime(8), Serial(4), LabelLen(4), SupportsObjects(1), pad(1) = 18 B.
-                const NEED: usize = 18;
-                if length < NEED {
-                    return complete(&req, STATUS_BUFFER_OVERFLOW, 0);
-                }
-                out.write_bytes(0, NEED);
-                let serial = if (*vcb).vpb.is_null() {
-                    u32::MAX
-                } else {
-                    (*(*vcb).vpb).SerialNumber
-                };
-                out.add(8).cast::<u32>().write_unaligned(serial);
-                complete(&req, STATUS_SUCCESS, NEED)
+    match class {
+        FILE_FS_VOLUME_INFORMATION => {
+            // `FILE_FS_VOLUME_INFORMATION`: CreationTime(8), Serial(4), LabelLen(4), SupportsObjects(1), pad(1) = 18 B.
+            const NEED: usize = 18;
+            if length < NEED {
+                return complete(&req, STATUS_BUFFER_OVERFLOW, 0);
             }
-            FILE_FS_DEVICE_INFORMATION => {
-                // `FILE_FS_DEVICE_INFORMATION`: DeviceType(4), Characteristics(4) = 8 B.
-                const NEED: usize = 8;
-                if length < NEED {
-                    return complete(&req, STATUS_BUFFER_OVERFLOW, 0);
-                }
-                let target = DevPtr::from_raw((*vcb).target);
-                out.cast::<u32>().write_unaligned(target.device_type());
-                out.add(4)
-                    .cast::<u32>()
-                    .write_unaligned(target.characteristics());
-                complete(&req, STATUS_SUCCESS, NEED)
-            }
-            FILE_FS_ATTRIBUTE_INFORMATION => {
-                // `FILE_FS_ATTRIBUTE_INFORMATION`: Attributes(4), MaxCompLen(4), NameLen(4), "RAW"(6) = 18 B.
-                const NEED: usize = 18;
-                if length < 12 {
-                    return complete(&req, STATUS_BUFFER_TOO_SMALL, 0);
-                }
-                out.write_bytes(0, length.min(NEED));
-                out.add(4).cast::<u32>().write_unaligned(255);
-                out.add(8).cast::<u32>().write_unaligned(6);
-                let raw_name: [u16; 3] = [u16::from(b'R'), u16::from(b'A'), u16::from(b'W')];
-                let avail = (length - 12).min(6);
-                out.add(12)
-                    .copy_from_nonoverlapping(raw_name.as_ptr().cast::<u8>(), avail);
-                if length < NEED {
-                    complete(&req, STATUS_BUFFER_OVERFLOW, 12 + avail)
-                } else {
-                    complete(&req, STATUS_SUCCESS, NEED)
-                }
-            }
-            FILE_FS_SIZE_INFORMATION | FILE_FS_FULL_SIZE_INFORMATION => {
-                let need = if class == FILE_FS_SIZE_INFORMATION {
-                    24
-                } else {
-                    32
-                };
-                if length < need {
-                    return complete(&req, STATUS_BUFFER_OVERFLOW, 0);
-                }
-                let target = DevPtr::from_raw((*vcb).target);
-                let bps = u32::from(target.sector_size()).max(512);
-                out.write_bytes(0, need);
-                if class == FILE_FS_SIZE_INFORMATION {
-                    out.add(16).cast::<u32>().write_unaligned(1);
-                    out.add(20).cast::<u32>().write_unaligned(bps);
-                } else {
-                    out.add(24).cast::<u32>().write_unaligned(1);
-                    out.add(28).cast::<u32>().write_unaligned(bps);
-                }
-                complete(&req, STATUS_SUCCESS, need)
-            }
-            _ => complete(&req, STATUS_INVALID_INFO_CLASS, 0),
+            // SAFETY: `out` is writable for `length >= NEED` bytes.
+            unsafe { out.write_bytes(0, NEED) };
+            // SAFETY: `vcb` is the live RAW volume extension.
+            let vpb_ptr = unsafe { (*vcb).vpb };
+            let serial = if vpb_ptr.is_null() {
+                u32::MAX
+            } else {
+                // SAFETY: non-null `vpb_ptr` is live for this RAW volume.
+                unsafe { (*vpb_ptr).SerialNumber }
+            };
+            let serial_slot = out.wrapping_add(8).cast::<u32>();
+            // SAFETY: `8 + 4 <= NEED <= length`.
+            unsafe { serial_slot.write_unaligned(serial) };
+            complete(&req, STATUS_SUCCESS, NEED)
         }
+        FILE_FS_DEVICE_INFORMATION => {
+            // `FILE_FS_DEVICE_INFORMATION`: DeviceType(4), Characteristics(4) = 8 B.
+            const NEED: usize = 8;
+            if length < NEED {
+                return complete(&req, STATUS_BUFFER_OVERFLOW, 0);
+            }
+            // SAFETY: `vcb` is the live RAW volume extension.
+            let target_ptr = unsafe { (*vcb).target };
+            // SAFETY: `vcb` holds a live reference to `target_ptr`.
+            let target = unsafe { DevPtr::from_raw(target_ptr) };
+            // SAFETY: `out` is writable for `length >= NEED` bytes.
+            unsafe { out.cast::<u32>().write_unaligned(target.device_type()) };
+            let char_slot = out.wrapping_add(4).cast::<u32>();
+            // SAFETY: `4 + 4 <= NEED <= length`.
+            unsafe { char_slot.write_unaligned(target.characteristics()) };
+            complete(&req, STATUS_SUCCESS, NEED)
+        }
+        FILE_FS_ATTRIBUTE_INFORMATION => {
+            // `FILE_FS_ATTRIBUTE_INFORMATION`: Attributes(4), MaxCompLen(4), NameLen(4), "RAW"(6) = 18 B.
+            const NEED: usize = 18;
+            if length < 12 {
+                return complete(&req, STATUS_BUFFER_TOO_SMALL, 0);
+            }
+            // SAFETY: `out` is writable for `length >= length.min(NEED)` bytes.
+            unsafe { out.write_bytes(0, length.min(NEED)) };
+            let max_comp_slot = out.wrapping_add(4).cast::<u32>();
+            // SAFETY: `4 + 4 <= 12 <= length`.
+            unsafe { max_comp_slot.write_unaligned(255) };
+            let name_len_slot = out.wrapping_add(8).cast::<u32>();
+            // SAFETY: `8 + 4 <= 12 <= length`.
+            unsafe { name_len_slot.write_unaligned(6) };
+            let raw_name: [u16; 3] = [u16::from(b'R'), u16::from(b'A'), u16::from(b'W')];
+            let avail = (length - 12).min(6);
+            let name_dst = out.wrapping_add(12);
+            // SAFETY: `12 + avail <= length` and `raw_name` does not overlap `out`.
+            unsafe { name_dst.copy_from_nonoverlapping(raw_name.as_ptr().cast::<u8>(), avail) };
+            if length < NEED {
+                complete(&req, STATUS_BUFFER_OVERFLOW, 12 + avail)
+            } else {
+                complete(&req, STATUS_SUCCESS, NEED)
+            }
+        }
+        FILE_FS_SIZE_INFORMATION | FILE_FS_FULL_SIZE_INFORMATION => {
+            let need = if class == FILE_FS_SIZE_INFORMATION {
+                24
+            } else {
+                32
+            };
+            if length < need {
+                return complete(&req, STATUS_BUFFER_OVERFLOW, 0);
+            }
+            // SAFETY: `vcb` is the live RAW volume extension.
+            let target_ptr = unsafe { (*vcb).target };
+            // SAFETY: `vcb` holds a live reference to `target_ptr`.
+            let target = unsafe { DevPtr::from_raw(target_ptr) };
+            let bps = u32::from(target.sector_size()).max(512);
+            // SAFETY: `out` is writable for `length >= need` bytes.
+            unsafe { out.write_bytes(0, need) };
+            if class == FILE_FS_SIZE_INFORMATION {
+                let spc_slot = out.wrapping_add(16).cast::<u32>();
+                // SAFETY: `16 + 4 <= 24 <= length`.
+                unsafe { spc_slot.write_unaligned(1) };
+                let bps_slot = out.wrapping_add(20).cast::<u32>();
+                // SAFETY: `20 + 4 <= 24 <= length`.
+                unsafe { bps_slot.write_unaligned(bps) };
+            } else {
+                let spc_slot = out.wrapping_add(24).cast::<u32>();
+                // SAFETY: `24 + 4 <= 32 <= length`.
+                unsafe { spc_slot.write_unaligned(1) };
+                let bps_slot = out.wrapping_add(28).cast::<u32>();
+                // SAFETY: `28 + 4 <= 32 <= length`.
+                unsafe { bps_slot.write_unaligned(bps) };
+            }
+            complete(&req, STATUS_SUCCESS, need)
+        }
+        _ => complete(&req, STATUS_INVALID_INFO_CLASS, 0),
     }
 }
 
@@ -543,27 +595,30 @@ unsafe extern "C" fn query_information(_volume: *mut DEVICE_OBJECT, request: *mu
     if out.is_null() {
         return complete(&req, STATUS_INVALID_PARAMETER, 0);
     }
-    // SAFETY: `out` is writable for `length` bytes and `location.file_object()` is live.
-    unsafe {
-        match class {
-            FILE_POSITION_INFORMATION => {
-                if length < 8 {
-                    return complete(&req, STATUS_INFO_LENGTH_MISMATCH, 0);
-                }
-                let pos = (*location.file_object()).CurrentByteOffset;
-                out.cast::<i64>().write_unaligned(pos);
-                complete(&req, STATUS_SUCCESS, 8)
+    match class {
+        FILE_POSITION_INFORMATION => {
+            if length < 8 {
+                return complete(&req, STATUS_INFO_LENGTH_MISMATCH, 0);
             }
-            FILE_STANDARD_INFORMATION => {
-                if length < 24 {
-                    return complete(&req, STATUS_INFO_LENGTH_MISMATCH, 0);
-                }
-                out.write_bytes(0, 24);
-                out.add(16).cast::<u32>().write_unaligned(1);
-                complete(&req, STATUS_SUCCESS, 24)
-            }
-            _ => complete(&req, STATUS_INVALID_PARAMETER, 0),
+            let file = location.file_object();
+            // SAFETY: `location.file_object()` is live for the query request.
+            let pos = unsafe { (*file).CurrentByteOffset };
+            // SAFETY: `out` is writable for `length >= 8` bytes.
+            unsafe { out.cast::<i64>().write_unaligned(pos) };
+            complete(&req, STATUS_SUCCESS, 8)
         }
+        FILE_STANDARD_INFORMATION => {
+            if length < 24 {
+                return complete(&req, STATUS_INFO_LENGTH_MISMATCH, 0);
+            }
+            // SAFETY: `out` is writable for `length >= 24` bytes.
+            unsafe { out.write_bytes(0, 24) };
+            let links_slot = out.wrapping_add(16).cast::<u32>();
+            // SAFETY: `16 + 4 <= 24 <= length`.
+            unsafe { links_slot.write_unaligned(1) };
+            complete(&req, STATUS_SUCCESS, 24)
+        }
+        _ => complete(&req, STATUS_INVALID_PARAMETER, 0),
     }
 }
 
@@ -583,11 +638,11 @@ unsafe extern "C" fn set_information(_volume: *mut DEVICE_OBJECT, request: *mut 
     let class = location.param(1) as u32;
     let input = req.system_buffer().cast::<u8>();
     if class == FILE_POSITION_INFORMATION && !input.is_null() && length >= 8 {
-        // SAFETY: `input` is readable for 8 bytes and `location.file_object()` is live.
-        unsafe {
-            let pos = input.cast::<i64>().read_unaligned();
-            (*location.file_object()).CurrentByteOffset = pos;
-        }
+        // SAFETY: `input` is readable for `length >= 8` bytes.
+        let pos = unsafe { input.cast::<i64>().read_unaligned() };
+        let file = location.file_object();
+        // SAFETY: `location.file_object()` is live for the set-information request.
+        unsafe { (*file).CurrentByteOffset = pos };
         return complete(&req, STATUS_SUCCESS, 0);
     }
     complete(&req, STATUS_INVALID_PARAMETER, 0)
@@ -599,9 +654,10 @@ unsafe extern "C" fn set_information(_volume: *mut DEVICE_OBJECT, request: *mut 
 /// # Safety
 /// `volume` is RAW's volume device and `request` a request sent to it.
 unsafe extern "C" fn pass_down(volume: *mut DEVICE_OBJECT, request: *mut IRP) -> NTSTATUS {
-    // SAFETY: the request has a location below RAW's (the device's
-    // stack size is the target's plus one); the target is held.
-    let (vol, req) = unsafe { (DevPtr::from_raw(volume), DrvIrp::from_driver(request)) };
+    // SAFETY: `volume` is RAW's live volume `DEVICE_OBJECT` per dispatch contract.
+    let vol = unsafe { DevPtr::from_raw(volume) };
+    // SAFETY: `request` is a live `IRP` per dispatch contract.
+    let req = unsafe { DrvIrp::from_driver(request) };
     let vcb = vcb(&vol);
     if vcb.is_null() {
         return complete(&req, STATUS_INVALID_DEVICE_REQUEST, 0);
@@ -614,8 +670,10 @@ unsafe extern "C" fn pass_down(volume: *mut DEVICE_OBJECT, request: *mut IRP) ->
         .expect("RAW pass_down IRP has a next stack location");
     next.copy_from(&current);
     next.clear_completion();
-    // SAFETY: `vcb` holds a live reference to `target`.
-    unsafe { irp::call_driver((*vcb).target, request, &crate::kcore::seh::Guard::Nothing) }
+    // SAFETY: `vcb` is the live RAW volume extension.
+    let target = unsafe { (*vcb).target };
+    // SAFETY: `vcb` holds a live reference to `target` and `next` is initialized above.
+    unsafe { irp::call_driver(target, request, &crate::kcore::seh::Guard::Nothing) }
 }
 
 /// `IRP_MJ_SHUTDOWN`, sent to RAW's first control device the file

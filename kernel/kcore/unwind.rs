@@ -233,11 +233,10 @@ pub(crate) unsafe extern "C" fn RtlCaptureStackBackTrace(
     let mut hash = 0u32;
     walk(&regs, false, |frame| {
         if seen >= skip && captured < max {
-            // SAFETY: `back_trace` has room for `frames_to_capture` pointers.
+            let slot = back_trace.wrapping_add(captured);
+            // SAFETY: `back_trace` has room for `frames_to_capture` pointers (`captured < max`).
             unsafe {
-                back_trace
-                    .add(captured)
-                    .write_unaligned(frame.pc as usize as *mut core::ffi::c_void);
+                slot.write_unaligned(frame.pc as usize as *mut core::ffi::c_void);
             }
             hash = hash.wrapping_add(frame.pc as u32);
             captured += 1;

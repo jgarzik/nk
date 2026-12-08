@@ -83,12 +83,16 @@ impl Registry {
                 core::hint::spin_loop();
             }
             let state = timing.get();
+            let dpc_slot = state
+                .wrapping_byte_add(core::mem::offset_of!(KENTROPY_TIMING_STATE, Dpc))
+                .cast::<nk_ntabi::ke::KDPC>();
             // SAFETY: exclusive ownership while `gate == GATE_INITIALIZING`
             // and before `routine` is published (so `deliver` cannot run).
-            // The driver's routine runs in the caller's context, as on
-            // Windows. `Guard::Undo` clears `GATE_INITIALIZING` on SEH unwind.
+            unsafe { super::dpc::initialize(dpc_slot, Some(deliver), state.cast()) };
+            // SAFETY: caller guarantees `initialize` is a valid driver callback;
+            // it runs in the caller's context as on Windows, and `Guard::Undo`
+            // clears `GATE_INITIALIZING` on SEH unwind.
             unsafe {
-                super::dpc::initialize(&raw mut (*state).Dpc, Some(deliver), state.cast());
                 seh::call(
                     initialize,
                     [state.addr(), STATE_BYTES, context, 0],
@@ -160,13 +164,19 @@ impl Timing {
                 let count = unsafe { (*state).EntropyCount.load(Ordering::Relaxed) };
                 let word = (count % (WORDS << PER_WORD_SHIFT)) >> PER_WORD_SHIFT;
                 let next = count.wrapping_add(1);
+                let slot = state
+                    .wrapping_byte_add(core::mem::offset_of!(KENTROPY_TIMING_STATE, Buffer))
+                    .cast::<u32>()
+                    .wrapping_add(word as usize);
+                // SAFETY: exclusive ownership while `gate == GATE_RECORDING`
+                // with interrupts masked on this processor; `word < WORDS`.
+                let prev = unsafe { slot.read() };
+                // SAFETY: exclusive ownership while `gate == GATE_RECORDING`
+                // with interrupts masked on this processor; `word < WORDS`.
+                unsafe { slot.write(prev.rotate_right(5) ^ time) };
                 // SAFETY: exclusive ownership while `gate == GATE_RECORDING`
                 // with interrupts masked on this processor.
-                unsafe {
-                    let slot = (&raw mut (*state).Buffer).cast::<u32>().add(word as usize);
-                    slot.write(slot.read().rotate_right(5) ^ time);
-                    (*state).EntropyCount.store(next, Ordering::Release);
-                }
+                unsafe { (*state).EntropyCount.store(next, Ordering::Release) };
                 let full = next % (1 << HALF_SHIFT) == 0;
                 self.gate.store(GATE_IDLE, Ordering::Release);
                 full
@@ -175,14 +185,14 @@ impl Timing {
             }
         };
         if queue_dpc && full && routine.load(Ordering::Acquire) != 0 {
+            let dpc_slot = self
+                .get()
+                .wrapping_byte_add(core::mem::offset_of!(KENTROPY_TIMING_STATE, Dpc))
+                .cast::<nk_ntabi::ke::KDPC>();
             // SAFETY: the DPC was set up before `routine` was published.
-            unsafe {
-                let _ = super::dpc::insert_queue(
-                    &raw mut (*self.get()).Dpc,
-                    core::ptr::null_mut(),
-                    core::ptr::null_mut(),
-                );
-            }
+            let _ = unsafe {
+                super::dpc::insert_queue(dpc_slot, core::ptr::null_mut(), core::ptr::null_mut())
+            };
         }
     }
 }
@@ -216,18 +226,25 @@ unsafe extern "C" fn deliver(
         let _irq = arch::InterruptsOff::new();
         // SAFETY: `state` is the static `SYSTEM` entropy timing state; interrupts
         // are masked so no ISR on this CPU updates the buffer concurrently.
-        unsafe {
-            let count = (*state).EntropyCount.load(Ordering::Acquire);
-            let half = ((count >> HALF_SHIFT).wrapping_sub(1)) & 1;
-            let last = (&raw const (*state).LastDeliveredBuffer).read();
-            if half != last {
-                let src = (&raw const (*state).Buffer)
-                    .cast::<u8>()
-                    .add(half as usize * HALF_BYTES);
-                core::ptr::copy_nonoverlapping(src, snapshot.as_mut_ptr(), HALF_BYTES);
-            }
-            (half, last)
+        let count = unsafe { (*state).EntropyCount.load(Ordering::Acquire) };
+        let half = ((count >> HALF_SHIFT).wrapping_sub(1)) & 1;
+        let last_slot = state
+            .wrapping_byte_add(core::mem::offset_of!(
+                KENTROPY_TIMING_STATE,
+                LastDeliveredBuffer
+            ))
+            .cast::<u32>();
+        // SAFETY: `state` is the static `SYSTEM` entropy timing state with interrupts masked.
+        let last = unsafe { last_slot.read() };
+        if half != last {
+            let src = state
+                .wrapping_byte_add(core::mem::offset_of!(KENTROPY_TIMING_STATE, Buffer))
+                .cast::<u8>()
+                .wrapping_add(half as usize * HALF_BYTES);
+            // SAFETY: `src` points to a `HALF_BYTES` half of the static buffer and `snapshot` is disjoint.
+            unsafe { core::ptr::copy_nonoverlapping(src, snapshot.as_mut_ptr(), HALF_BYTES) };
         }
+        (half, last)
     };
     if half == last {
         return;
@@ -242,8 +259,15 @@ unsafe extern "C" fn deliver(
             [snapshot.as_mut_ptr().addr(), HALF_BYTES, 0, 0],
             &Guard::Base(Unhandled::KernelMode),
         );
-        (&raw mut (*state).LastDeliveredBuffer).write(half);
     }
+    let last_slot = state
+        .wrapping_byte_add(core::mem::offset_of!(
+            KENTROPY_TIMING_STATE,
+            LastDeliveredBuffer
+        ))
+        .cast::<u32>();
+    // SAFETY: `state` is the static `SYSTEM` entropy timing state; only this DPC writes `LastDeliveredBuffer`.
+    unsafe { last_slot.write(half) };
 }
 
 /// `KeInitializeEntropySystem`, which `ZwSetSystemInformation`'s class
@@ -377,18 +401,16 @@ mod embedded_tests {
         fx.start.store(true, Ordering::Release);
 
         for t in [t1, t2] {
-            // SAFETY: referenced thread object.
-            unsafe {
-                super::super::wait::wait(Some(t.cast()), None);
-                crate::object::object::dereference(t.cast());
-            }
+            // SAFETY: `t` is a referenced thread object created above.
+            unsafe { super::super::wait::wait(Some(t.cast()), None) };
+            // SAFETY: releases the reference owned by this test.
+            unsafe { crate::object::object::dereference(t.cast()) };
         }
         fx.stop_recording.store(true, Ordering::Release);
-        // SAFETY: referenced thread object.
-        unsafe {
-            super::super::wait::wait(Some(t_rec.cast()), None);
-            crate::object::object::dereference(t_rec.cast());
-        }
+        // SAFETY: `t_rec` is a referenced thread object created above.
+        unsafe { super::super::wait::wait(Some(t_rec.cast()), None) };
+        // SAFETY: releases the reference owned by this test.
+        unsafe { crate::object::object::dereference(t_rec.cast()) };
         thread::settle(before);
 
         // A later call is also rejected without touching `initialize`.

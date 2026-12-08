@@ -63,13 +63,12 @@ pub(crate) unsafe extern "C" fn RtlRegisterFeatureConfigurationChangeNotificatio
     if handle.is_null() {
         return STATUS_INSUFFICIENT_RESOURCES;
     }
-    // SAFETY: the caller's.
-    unsafe {
-        if !change_stamp.is_null() {
-            change_stamp.write_unaligned(0);
-        }
-        registration.write_unaligned(handle.cast());
+    if !change_stamp.is_null() {
+        // SAFETY: caller guarantees non-null `change_stamp` points to 8 writable bytes.
+        unsafe { change_stamp.write_unaligned(0) };
     }
+    // SAFETY: caller guarantees `registration` points to a writable pointer.
+    unsafe { registration.write_unaligned(handle.cast()) };
     STATUS_SUCCESS
 }
 

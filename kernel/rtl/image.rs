@@ -201,20 +201,18 @@ pub(crate) unsafe extern "C" fn LdrResFindResource(
         Some(Err(st)) => return st,
         None => return STATUS_RESOURCE_DATA_NOT_FOUND,
     };
-    // SAFETY: per the contract.
-    unsafe {
-        if !resource_buffer.is_null() {
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "kernel targets 64-bit UEFI only"
-            )]
-            resource_buffer.write_unaligned(core::ptr::with_exposed_provenance_mut(
-                (base + u64::from(data.rva)) as usize,
-            ));
-        }
-        if !resource_length.is_null() {
-            resource_length.write_unaligned(data.size as usize);
-        }
+    if !resource_buffer.is_null() {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "kernel targets 64-bit UEFI only"
+        )]
+        let ptr = core::ptr::with_exposed_provenance_mut((base + u64::from(data.rva)) as usize);
+        // SAFETY: caller guarantees non-null `resource_buffer` is writable.
+        unsafe { resource_buffer.write_unaligned(ptr) };
+    }
+    if !resource_length.is_null() {
+        // SAFETY: caller guarantees non-null `resource_length` is writable.
+        unsafe { resource_length.write_unaligned(data.size as usize) };
     }
     STATUS_SUCCESS
 }
@@ -451,23 +449,39 @@ pub(crate) unsafe extern "C" fn RtlPcToFileName(
         reason = "module name length is bounded by NAME_MAX"
     )]
     let byte_len = (name.len() * 2) as u16;
-    // SAFETY: caller guarantees `file_name` is a valid `UNICODE_STRING` with `MaximumLength` bytes in `Buffer`.
-    unsafe {
-        let max_len = (&raw const (*file_name).MaximumLength).read_unaligned();
-        let (copy_bytes, terminate) = nk_rtl::counted::copy(byte_len, max_len);
-        let dst = (&raw const (*file_name).Buffer).read_unaligned();
-        (&raw mut (*file_name).Length).write_unaligned(copy_bytes);
-        if !dst.is_null() {
-            if copy_bytes > 0 {
+    let max_slot = file_name
+        .wrapping_byte_add(core::mem::offset_of!(UNICODE_STRING, MaximumLength))
+        .cast::<u16>();
+    // SAFETY: caller guarantees `file_name` points to a valid `UNICODE_STRING`.
+    let max_len = unsafe { max_slot.read_unaligned() };
+    let (copy_bytes, terminate) = nk_rtl::counted::copy(byte_len, max_len);
+    let buf_slot = file_name
+        .wrapping_byte_add(core::mem::offset_of!(UNICODE_STRING, Buffer))
+        .cast::<*mut u16>();
+    // SAFETY: caller guarantees `file_name` points to a valid `UNICODE_STRING`.
+    let dst = unsafe { buf_slot.read_unaligned() };
+    let len_slot = file_name
+        .wrapping_byte_add(core::mem::offset_of!(UNICODE_STRING, Length))
+        .cast::<u16>();
+    // SAFETY: caller guarantees `file_name` is writable.
+    unsafe { len_slot.write_unaligned(copy_bytes) };
+    if !dst.is_null() {
+        if copy_bytes > 0 {
+            // SAFETY: caller guarantees `dst` is writable for `MaximumLength >= copy_bytes` bytes.
+            unsafe {
                 crate::arch::bytes::move_(
                     dst.cast::<u8>(),
                     wide.as_ptr().cast::<u8>(),
                     usize::from(copy_bytes),
                 );
             }
-            if terminate {
-                dst.add(usize::from(copy_bytes) / 2).write_unaligned(0);
-            }
+        }
+        if terminate {
+            // SAFETY: `terminate` is true only when `copy_bytes + 2 <= MaximumLength`.
+            unsafe {
+                dst.wrapping_add(usize::from(copy_bytes) / 2)
+                    .write_unaligned(0)
+            };
         }
     }
     STATUS_SUCCESS

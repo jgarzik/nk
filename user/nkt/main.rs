@@ -8,6 +8,7 @@
 
 #![no_std]
 #![no_main]
+#![allow(clippy::multiple_unsafe_ops_per_block)]
 
 mod storm;
 

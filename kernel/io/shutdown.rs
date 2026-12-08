@@ -48,11 +48,10 @@ unsafe fn register(device: *mut DEVICE_OBJECT, last_chance: bool) -> NTSTATUS {
     if queue.try_reserve(1).is_err() {
         return STATUS_INSUFFICIENT_RESOURCES;
     }
-    // SAFETY: per the contract; the queue's reference keeps the object.
-    unsafe {
-        object::reference(device.cast());
-        super::device::set_device_flags(device, DO_SHUTDOWN_REGISTERED);
-    }
+    // SAFETY: `device` is a live object; the queue holds this reference until unregister/shutdown.
+    unsafe { object::reference(device.cast()) };
+    // SAFETY: `device` is a live `DEVICE_OBJECT` referenced above.
+    unsafe { super::device::set_device_flags(device, DO_SHUTDOWN_REGISTERED) };
     queue.push(Device(device));
     STATUS_SUCCESS
 }

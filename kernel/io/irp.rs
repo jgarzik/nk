@@ -47,34 +47,44 @@ impl<'a> StackLoc<'a> {
         self.raw.as_ptr()
     }
 
+    fn field<F>(&self, offset: usize) -> *mut F {
+        self.raw.as_ptr().wrapping_byte_add(offset).cast::<F>()
+    }
+
     pub(crate) fn major_function(&self) -> u8 {
+        let slot = self.field::<u8>(core::mem::offset_of!(IO_STACK_LOCATION, MajorFunction));
         // SAFETY: `self.raw` is a live `IO_STACK_LOCATION` for `'a`.
-        unsafe { (&raw const (*self.raw.as_ptr()).MajorFunction).read() }
+        unsafe { slot.read() }
     }
 
     pub(crate) fn set_major_function(&self, major: u8) {
+        let slot = self.field::<u8>(core::mem::offset_of!(IO_STACK_LOCATION, MajorFunction));
         // SAFETY: `self.raw` is a live `IO_STACK_LOCATION` for `'a`.
-        unsafe { (&raw mut (*self.raw.as_ptr()).MajorFunction).write(major) }
+        unsafe { slot.write(major) }
     }
 
     pub(crate) fn minor_function(&self) -> u8 {
+        let slot = self.field::<u8>(core::mem::offset_of!(IO_STACK_LOCATION, MinorFunction));
         // SAFETY: `self.raw` is a live `IO_STACK_LOCATION` for `'a`.
-        unsafe { (&raw const (*self.raw.as_ptr()).MinorFunction).read() }
+        unsafe { slot.read() }
     }
 
     pub(crate) fn set_minor_function(&self, minor: u8) {
+        let slot = self.field::<u8>(core::mem::offset_of!(IO_STACK_LOCATION, MinorFunction));
         // SAFETY: `self.raw` is a live `IO_STACK_LOCATION` for `'a`.
-        unsafe { (&raw mut (*self.raw.as_ptr()).MinorFunction).write(minor) }
+        unsafe { slot.write(minor) }
     }
 
     pub(crate) fn flags(&self) -> u8 {
+        let slot = self.field::<u8>(core::mem::offset_of!(IO_STACK_LOCATION, Flags));
         // SAFETY: `self.raw` is a live `IO_STACK_LOCATION` for `'a`.
-        unsafe { (&raw const (*self.raw.as_ptr()).Flags).read() }
+        unsafe { slot.read() }
     }
 
     pub(crate) fn set_flags(&self, flags: u8) {
+        let slot = self.field::<u8>(core::mem::offset_of!(IO_STACK_LOCATION, Flags));
         // SAFETY: `self.raw` is a live `IO_STACK_LOCATION` for `'a`.
-        unsafe { (&raw mut (*self.raw.as_ptr()).Flags).write(flags) }
+        unsafe { slot.write(flags) }
     }
 
     pub(crate) fn or_flags(&self, bits: u8) {
@@ -82,13 +92,15 @@ impl<'a> StackLoc<'a> {
     }
 
     pub(crate) fn control(&self) -> u8 {
+        let slot = self.field::<u8>(core::mem::offset_of!(IO_STACK_LOCATION, Control));
         // SAFETY: `self.raw` is a live `IO_STACK_LOCATION` for `'a`.
-        unsafe { (&raw const (*self.raw.as_ptr()).Control).read() }
+        unsafe { slot.read() }
     }
 
     pub(crate) fn set_control(&self, control: u8) {
+        let slot = self.field::<u8>(core::mem::offset_of!(IO_STACK_LOCATION, Control));
         // SAFETY: `self.raw` is a live `IO_STACK_LOCATION` for `'a`.
-        unsafe { (&raw mut (*self.raw.as_ptr()).Control).write(control) }
+        unsafe { slot.write(control) }
     }
 
     pub(crate) fn or_control(&self, bits: u8) {
@@ -96,13 +108,15 @@ impl<'a> StackLoc<'a> {
     }
 
     pub(crate) fn parameters(&self) -> [u64; 4] {
+        let slot = self.field::<[u64; 4]>(core::mem::offset_of!(IO_STACK_LOCATION, Parameters));
         // SAFETY: `self.raw` is a live `IO_STACK_LOCATION` for `'a`.
-        unsafe { (&raw const (*self.raw.as_ptr()).Parameters).read() }
+        unsafe { slot.read() }
     }
 
     pub(crate) fn set_parameters(&self, params: [u64; 4]) {
+        let slot = self.field::<[u64; 4]>(core::mem::offset_of!(IO_STACK_LOCATION, Parameters));
         // SAFETY: `self.raw` is a live `IO_STACK_LOCATION` for `'a`.
-        unsafe { (&raw mut (*self.raw.as_ptr()).Parameters).write(params) }
+        unsafe { slot.write(params) }
     }
 
     pub(crate) fn param(&self, index: usize) -> u64 {
@@ -116,18 +130,24 @@ impl<'a> StackLoc<'a> {
     }
 
     pub(crate) fn device_object(&self) -> *mut DEVICE_OBJECT {
+        let slot = self
+            .field::<*mut DEVICE_OBJECT>(core::mem::offset_of!(IO_STACK_LOCATION, DeviceObject));
         // SAFETY: `self.raw` is a live `IO_STACK_LOCATION` for `'a`.
-        unsafe { (&raw const (*self.raw.as_ptr()).DeviceObject).read() }
+        unsafe { slot.read() }
     }
 
     pub(crate) fn set_device(&self, device: &super::device::DevPtr<'_>) {
+        let slot = self
+            .field::<*mut DEVICE_OBJECT>(core::mem::offset_of!(IO_STACK_LOCATION, DeviceObject));
         // SAFETY: `self.raw` is live and `device` is a valid `DevPtr`.
-        unsafe { (&raw mut (*self.raw.as_ptr()).DeviceObject).write(device.as_ptr()) }
+        unsafe { slot.write(device.as_ptr()) }
     }
 
     pub(crate) fn file_object(&self) -> *mut FILE_OBJECT {
+        let slot =
+            self.field::<*mut FILE_OBJECT>(core::mem::offset_of!(IO_STACK_LOCATION, FileObject));
         // SAFETY: `self.raw` is a live `IO_STACK_LOCATION` for `'a`.
-        unsafe { (&raw const (*self.raw.as_ptr()).FileObject).read() }
+        unsafe { slot.read() }
     }
 
     /// Assign a raw `FILE_OBJECT` pointer to this stack location.
@@ -135,27 +155,37 @@ impl<'a> StackLoc<'a> {
     /// # Safety
     /// `file` must be null or a live `FILE_OBJECT` valid for the IRP's lifetime.
     pub(crate) unsafe fn set_file_raw(&self, file: *mut FILE_OBJECT) {
+        let slot =
+            self.field::<*mut FILE_OBJECT>(core::mem::offset_of!(IO_STACK_LOCATION, FileObject));
         // SAFETY: `self.raw` is live; caller guarantees `file` lifetime.
-        unsafe { (&raw mut (*self.raw.as_ptr()).FileObject).write(file) }
+        unsafe { slot.write(file) }
     }
 
     pub(crate) fn completion_routine(&self) -> DriverFn<IO_COMPLETION_ROUTINE> {
+        let slot = self.field::<DriverFn<IO_COMPLETION_ROUTINE>>(core::mem::offset_of!(
+            IO_STACK_LOCATION,
+            CompletionRoutine
+        ));
         // SAFETY: `self.raw` is a live `IO_STACK_LOCATION` for `'a`.
-        unsafe { (&raw const (*self.raw.as_ptr()).CompletionRoutine).read() }
+        unsafe { slot.read() }
     }
 
     pub(crate) fn context(&self) -> *mut core::ffi::c_void {
+        let slot = self.field::<PVOID>(core::mem::offset_of!(IO_STACK_LOCATION, Context));
         // SAFETY: `self.raw` is a live `IO_STACK_LOCATION` for `'a`.
-        unsafe { (&raw const (*self.raw.as_ptr()).Context).read() }
+        unsafe { slot.read() }
     }
 
     pub(crate) fn clear_completion(&self) {
+        let routine_slot = self.field::<DriverFn<IO_COMPLETION_ROUTINE>>(core::mem::offset_of!(
+            IO_STACK_LOCATION,
+            CompletionRoutine
+        ));
         // SAFETY: `self.raw` is a live `IO_STACK_LOCATION` for `'a`.
-        unsafe {
-            let p = self.raw.as_ptr();
-            (&raw mut (*p).CompletionRoutine).write(DriverFn::NULL);
-            (&raw mut (*p).Context).write(core::ptr::null_mut());
-        }
+        unsafe { routine_slot.write(DriverFn::NULL) };
+        let ctx_slot = self.field::<PVOID>(core::mem::offset_of!(IO_STACK_LOCATION, Context));
+        // SAFETY: `self.raw` is a live `IO_STACK_LOCATION` for `'a`.
+        unsafe { ctx_slot.write(core::ptr::null_mut()) };
     }
 
     /// Install a completion routine, opaque context, and control mask.
@@ -168,48 +198,51 @@ impl<'a> StackLoc<'a> {
         context: *mut core::ffi::c_void,
         control: u8,
     ) {
+        let routine_slot = self.field::<DriverFn<IO_COMPLETION_ROUTINE>>(core::mem::offset_of!(
+            IO_STACK_LOCATION,
+            CompletionRoutine
+        ));
+        // SAFETY: `self.raw` is live; caller guarantees `routine` validity.
+        unsafe { routine_slot.write(routine) };
+        let ctx_slot = self.field::<PVOID>(core::mem::offset_of!(IO_STACK_LOCATION, Context));
         // SAFETY: `self.raw` is live; caller guarantees `context` lifetime.
-        unsafe {
-            let p = self.raw.as_ptr();
-            (&raw mut (*p).CompletionRoutine).write(routine);
-            (&raw mut (*p).Context).write(context);
-            (&raw mut (*p).Control).write(control);
-        }
+        unsafe { ctx_slot.write(context) };
+        self.set_control(control);
     }
 
     /// Copy the driver-visible stack fields from `src` (`IoCopyCurrentIrpStackLocationToNext`):
     /// preserves completion routine and context untouched, clears `Control`.
     pub(crate) fn copy_from(&self, src: &StackLoc<'_>) {
-        // SAFETY: both `self.raw` and `src.raw` are live `IO_STACK_LOCATION` slots.
-        unsafe {
-            let dst = self.raw.as_ptr();
-            let s = src.raw.as_ptr();
-            (&raw mut (*dst).MajorFunction).write((&raw const (*s).MajorFunction).read());
-            (&raw mut (*dst).MinorFunction).write((&raw const (*s).MinorFunction).read());
-            (&raw mut (*dst).Flags).write((&raw const (*s).Flags).read());
-            (&raw mut (*dst).Control).write(0);
-            (&raw mut (*dst).Parameters).write((&raw const (*s).Parameters).read());
-            (&raw mut (*dst).DeviceObject).write((&raw const (*s).DeviceObject).read());
-            (&raw mut (*dst).FileObject).write((&raw const (*s).FileObject).read());
-        }
+        self.set_major_function(src.major_function());
+        self.set_minor_function(src.minor_function());
+        self.set_flags(src.flags());
+        self.set_control(0);
+        self.set_parameters(src.parameters());
+        let dev_slot = self
+            .field::<*mut DEVICE_OBJECT>(core::mem::offset_of!(IO_STACK_LOCATION, DeviceObject));
+        // SAFETY: `self.raw` is a live `IO_STACK_LOCATION` for `'a`.
+        unsafe { dev_slot.write(src.device_object()) };
+        // SAFETY: `self.raw` is live; `src.file_object()` remains valid for the IRP's lifetime.
+        unsafe { self.set_file_raw(src.file_object()) };
     }
 
     /// Zero a stack location during `IofCompleteRequest` unwind, keeping
     /// `MajorFunction` and `preserved_control`.
     fn clear_for_completion(&self, preserved_control: u8) {
-        // SAFETY: `self.raw` is a live `IO_STACK_LOCATION` owned by completion.
-        unsafe {
-            let p = self.raw.as_ptr();
-            (&raw mut (*p).MinorFunction).write(0);
-            (&raw mut (*p).Flags).write(0);
-            (&raw mut (*p).Control).write(preserved_control);
-            (&raw mut (*p).Parameters[0]).write(0);
-            (&raw mut (*p).Parameters[1]).write(0);
-            (&raw mut (*p).Parameters[2]).write(0);
-            (&raw mut (*p).FileObject).write(core::ptr::null_mut());
-            (&raw mut (*p).CompletionRoutine).write(DriverFn::NULL);
-            (&raw mut (*p).Context).write(core::ptr::null_mut());
+        self.set_minor_function(0);
+        self.set_flags(0);
+        self.set_control(preserved_control);
+        let params_base = self
+            .field::<[u64; 4]>(core::mem::offset_of!(IO_STACK_LOCATION, Parameters))
+            .cast::<u64>();
+        for i in 0..3 {
+            let slot = params_base.wrapping_add(i);
+            // SAFETY: `self.raw` is a live `IO_STACK_LOCATION` owned by completion and `i < 3`.
+            unsafe { slot.write(0) };
         }
+        // SAFETY: `self.raw` is a live `IO_STACK_LOCATION` owned by completion; null is valid.
+        unsafe { self.set_file_raw(core::ptr::null_mut()) };
+        self.clear_completion();
     }
 }
 
@@ -256,24 +289,33 @@ impl<'a> DrvIrp<'a> {
         self.raw.as_ptr()
     }
 
+    fn field<F>(&self, offset: usize) -> *mut F {
+        self.raw.as_ptr().wrapping_byte_add(offset).cast::<F>()
+    }
+
     pub(crate) fn irp_type(&self) -> i16 {
+        let slot = self.field::<i16>(core::mem::offset_of!(IRP, Type));
         // SAFETY: `self.raw` is a live `IRP` for `'a`.
-        unsafe { (&raw const (*self.raw.as_ptr()).Type).read() }
+        unsafe { slot.read() }
     }
 
     pub(crate) fn stack_count(&self) -> i8 {
+        let slot = self.field::<i8>(core::mem::offset_of!(IRP, StackCount));
         // SAFETY: `self.raw` is a live `IRP` for `'a`.
-        unsafe { (&raw const (*self.raw.as_ptr()).StackCount).read() }
+        unsafe { slot.read() }
     }
 
     pub(crate) fn current_location_index(&self) -> i8 {
+        let slot = self.field::<i8>(core::mem::offset_of!(IRP, CurrentLocation));
         // SAFETY: `self.raw` is a live `IRP` for `'a`.
-        unsafe { (&raw const (*self.raw.as_ptr()).CurrentLocation).read() }
+        unsafe { slot.read() }
     }
 
     pub(crate) fn current_stack_location_raw(&self) -> *mut IO_STACK_LOCATION {
+        let slot =
+            self.field::<*mut IO_STACK_LOCATION>(core::mem::offset_of!(IRP, CurrentStackLocation));
         // SAFETY: `self.raw` is a live `IRP` for `'a`.
-        unsafe { (&raw const (*self.raw.as_ptr()).CurrentStackLocation).read() }
+        unsafe { slot.read() }
     }
 
     /// Bounds-checked view of the current stack location (`1 <= CurrentLocation <= StackCount`).
@@ -313,23 +355,27 @@ impl<'a> DrvIrp<'a> {
     /// return its view, or `None` if no slot remains.
     pub(crate) fn step_to_next_location(&self) -> Option<StackLoc<'_>> {
         let next = self.next_location()?;
+        let cur = self.current_location_index();
+        let loc_slot = self.field::<i8>(core::mem::offset_of!(IRP, CurrentLocation));
         // SAFETY: `self.raw` is a live `IRP` with a verified lower stack slot.
-        unsafe {
-            let p = self.raw.as_ptr();
-            (&raw mut (*p).CurrentLocation).write((&raw const (*p).CurrentLocation).read() - 1);
-            (&raw mut (*p).CurrentStackLocation).write(next.as_ptr());
-        }
+        unsafe { loc_slot.write(cur - 1) };
+        let stack_slot =
+            self.field::<*mut IO_STACK_LOCATION>(core::mem::offset_of!(IRP, CurrentStackLocation));
+        // SAFETY: `self.raw` is a live `IRP` with a verified lower stack slot.
+        unsafe { stack_slot.write(next.as_ptr()) };
         Some(next)
     }
 
     pub(crate) fn flags(&self) -> u32 {
+        let slot = self.field::<u32>(core::mem::offset_of!(IRP, Flags));
         // SAFETY: `self.raw` is a live `IRP` for `'a`.
-        unsafe { (&raw const (*self.raw.as_ptr()).Flags).read() }
+        unsafe { slot.read() }
     }
 
     pub(crate) fn set_flags(&self, flags: u32) {
+        let slot = self.field::<u32>(core::mem::offset_of!(IRP, Flags));
         // SAFETY: `self.raw` is a live `IRP` for `'a`.
-        unsafe { (&raw mut (*self.raw.as_ptr()).Flags).write(flags) }
+        unsafe { slot.write(flags) }
     }
 
     pub(crate) fn or_flags(&self, bits: u32) {
@@ -337,13 +383,15 @@ impl<'a> DrvIrp<'a> {
     }
 
     pub(crate) fn allocation_flags(&self) -> u8 {
+        let slot = self.field::<u8>(core::mem::offset_of!(IRP, AllocationFlags));
         // SAFETY: `self.raw` is a live `IRP` for `'a`.
-        unsafe { (&raw const (*self.raw.as_ptr()).AllocationFlags).read() }
+        unsafe { slot.read() }
     }
 
     pub(crate) fn set_allocation_flags(&self, flags: u8) {
+        let slot = self.field::<u8>(core::mem::offset_of!(IRP, AllocationFlags));
         // SAFETY: `self.raw` is a live `IRP` for `'a`.
-        unsafe { (&raw mut (*self.raw.as_ptr()).AllocationFlags).write(flags) }
+        unsafe { slot.write(flags) }
     }
 
     pub(crate) fn or_allocation_flags(&self, bits: u8) {
@@ -355,8 +403,9 @@ impl<'a> DrvIrp<'a> {
     }
 
     pub(crate) fn io_status(&self) -> IO_STATUS_BLOCK {
+        let slot = self.field::<IO_STATUS_BLOCK>(core::mem::offset_of!(IRP, IoStatus));
         // SAFETY: `self.raw` is a live `IRP` for `'a`.
-        unsafe { (&raw const (*self.raw.as_ptr()).IoStatus).read() }
+        unsafe { slot.read() }
     }
 
     pub(crate) fn status(&self) -> NTSTATUS {
@@ -368,38 +417,43 @@ impl<'a> DrvIrp<'a> {
     }
 
     pub(crate) fn status_ptr(&self) -> *mut NTSTATUS {
-        // SAFETY: `self.raw` is a live `IRP` for `'a`.
-        unsafe { &raw mut (*self.raw.as_ptr()).IoStatus.Status }
+        self.field::<NTSTATUS>(core::mem::offset_of!(IRP, IoStatus.Status))
     }
 
     pub(crate) fn set_status(&self, status: NTSTATUS) {
+        let slot = self.field::<NTSTATUS>(core::mem::offset_of!(IRP, IoStatus.Status));
         // SAFETY: `self.raw` is a live `IRP` for `'a`.
-        unsafe { (&raw mut (*self.raw.as_ptr()).IoStatus.Status).write(status) }
+        unsafe { slot.write(status) }
     }
 
     pub(crate) fn set_information(&self, info: usize) {
+        let slot = self.field::<usize>(core::mem::offset_of!(IRP, IoStatus.Information));
         // SAFETY: `self.raw` is a live `IRP` for `'a`.
-        unsafe { (&raw mut (*self.raw.as_ptr()).IoStatus.Information).write(info) }
+        unsafe { slot.write(info) }
     }
 
     pub(crate) fn requestor_mode_raw(&self) -> i8 {
+        let slot = self.field::<i8>(core::mem::offset_of!(IRP, RequestorMode));
         // SAFETY: `self.raw` is a live `IRP` for `'a`.
-        unsafe { (&raw const (*self.raw.as_ptr()).RequestorMode).read() }
+        unsafe { slot.read() }
     }
 
     pub(crate) fn set_requestor_mode(&self, mode: crate::syscall::capture::PreviousMode) {
+        let slot = self.field::<i8>(core::mem::offset_of!(IRP, RequestorMode));
         // SAFETY: `self.raw` is a live `IRP` for `'a`.
-        unsafe { (&raw mut (*self.raw.as_ptr()).RequestorMode).write(mode.as_i8()) }
+        unsafe { slot.write(mode.as_i8()) }
     }
 
     pub(crate) fn apc_environment(&self) -> i8 {
+        let slot = self.field::<i8>(core::mem::offset_of!(IRP, ApcEnvironment));
         // SAFETY: `self.raw` is a live `IRP` for `'a`.
-        unsafe { (&raw const (*self.raw.as_ptr()).ApcEnvironment).read() }
+        unsafe { slot.read() }
     }
 
     pub(crate) fn pending_returned(&self) -> u8 {
+        let slot = self.field::<u8>(core::mem::offset_of!(IRP, PendingReturned));
         // SAFETY: `self.raw` is a live `IRP` for `'a`.
-        unsafe { (&raw const (*self.raw.as_ptr()).PendingReturned).read() }
+        unsafe { slot.read() }
     }
 
     pub(crate) fn is_cancelled(&self) -> bool {
@@ -408,13 +462,15 @@ impl<'a> DrvIrp<'a> {
     }
 
     pub(crate) fn cancel_irql(&self) -> u8 {
+        let slot = self.field::<u8>(core::mem::offset_of!(IRP, CancelIrql));
         // SAFETY: `self.raw` is a live `IRP` for `'a`.
-        unsafe { (&raw const (*self.raw.as_ptr()).CancelIrql).read() }
+        unsafe { slot.read() }
     }
 
     pub(crate) fn set_cancel_irql(&self, irql: u8) {
+        let slot = self.field::<u8>(core::mem::offset_of!(IRP, CancelIrql));
         // SAFETY: `self.raw` is a live `IRP` for `'a`.
-        unsafe { (&raw mut (*self.raw.as_ptr()).CancelIrql).write(irql) }
+        unsafe { slot.write(irql) }
     }
 
     pub(crate) fn cancel_routine_raw(&self) -> *mut core::ffi::c_void {
@@ -443,8 +499,9 @@ impl<'a> DrvIrp<'a> {
     }
 
     pub(crate) fn system_buffer(&self) -> *mut core::ffi::c_void {
+        let slot = self.field::<PVOID>(core::mem::offset_of!(IRP, SystemBuffer));
         // SAFETY: `self.raw` is a live `IRP` for `'a`.
-        unsafe { (&raw const (*self.raw.as_ptr()).SystemBuffer).read() }
+        unsafe { slot.read() }
     }
 
     /// Assign `IRP.SystemBuffer`.
@@ -452,13 +509,15 @@ impl<'a> DrvIrp<'a> {
     /// # Safety
     /// `ptr` must satisfy the WDK contract for the IRP's flags/buffering mode.
     pub(crate) unsafe fn set_system_buffer(&self, ptr: *mut core::ffi::c_void) {
+        let slot = self.field::<PVOID>(core::mem::offset_of!(IRP, SystemBuffer));
         // SAFETY: `self.raw` is live; caller guarantees `ptr` validity.
-        unsafe { (&raw mut (*self.raw.as_ptr()).SystemBuffer).write(ptr) }
+        unsafe { slot.write(ptr) }
     }
 
     pub(crate) fn user_buffer(&self) -> *mut core::ffi::c_void {
+        let slot = self.field::<PVOID>(core::mem::offset_of!(IRP, UserBuffer));
         // SAFETY: `self.raw` is a live `IRP` for `'a`.
-        unsafe { (&raw const (*self.raw.as_ptr()).UserBuffer).read() }
+        unsafe { slot.read() }
     }
 
     /// Assign `IRP.UserBuffer`.
@@ -466,18 +525,21 @@ impl<'a> DrvIrp<'a> {
     /// # Safety
     /// `ptr` must satisfy the WDK contract for the IRP's flags/buffering mode.
     pub(crate) unsafe fn set_user_buffer(&self, ptr: *mut core::ffi::c_void) {
+        let slot = self.field::<PVOID>(core::mem::offset_of!(IRP, UserBuffer));
         // SAFETY: `self.raw` is live; caller guarantees `ptr` validity.
-        unsafe { (&raw mut (*self.raw.as_ptr()).UserBuffer).write(ptr) }
+        unsafe { slot.write(ptr) }
     }
 
     pub(crate) fn mdl_address(&self) -> *mut MDL {
+        let slot = self.field::<*mut MDL>(core::mem::offset_of!(IRP, MdlAddress));
         // SAFETY: `self.raw` is a live `IRP` for `'a`.
-        unsafe { (&raw const (*self.raw.as_ptr()).MdlAddress).read() }
+        unsafe { slot.read() }
     }
 
     pub(crate) fn clear_mdl_address(&self) {
+        let slot = self.field::<*mut MDL>(core::mem::offset_of!(IRP, MdlAddress));
         // SAFETY: `self.raw` is a live `IRP` for `'a`.
-        unsafe { (&raw mut (*self.raw.as_ptr()).MdlAddress).write(core::ptr::null_mut()) }
+        unsafe { slot.write(core::ptr::null_mut()) }
     }
 
     /// Assign `IRP.MdlAddress`.
@@ -485,13 +547,15 @@ impl<'a> DrvIrp<'a> {
     /// # Safety
     /// `mdl` must be null or a live MDL chain owned by or pinned for this IRP.
     pub(crate) unsafe fn set_mdl_address(&self, mdl: *mut MDL) {
+        let slot = self.field::<*mut MDL>(core::mem::offset_of!(IRP, MdlAddress));
         // SAFETY: `self.raw` is live; caller guarantees `mdl` lifetime.
-        unsafe { (&raw mut (*self.raw.as_ptr()).MdlAddress).write(mdl) }
+        unsafe { slot.write(mdl) }
     }
 
     pub(crate) fn user_iosb(&self) -> *mut IO_STATUS_BLOCK {
+        let slot = self.field::<*mut IO_STATUS_BLOCK>(core::mem::offset_of!(IRP, UserIosb));
         // SAFETY: `self.raw` is a live `IRP` for `'a`.
-        unsafe { (&raw const (*self.raw.as_ptr()).UserIosb).read() }
+        unsafe { slot.read() }
     }
 
     /// Assign `IRP.UserIosb`.
@@ -499,13 +563,15 @@ impl<'a> DrvIrp<'a> {
     /// # Safety
     /// `iosb` must be null or valid until completion writes it.
     pub(crate) unsafe fn set_user_iosb(&self, iosb: *mut IO_STATUS_BLOCK) {
+        let slot = self.field::<*mut IO_STATUS_BLOCK>(core::mem::offset_of!(IRP, UserIosb));
         // SAFETY: `self.raw` is live; caller guarantees `iosb` lifetime.
-        unsafe { (&raw mut (*self.raw.as_ptr()).UserIosb).write(iosb) }
+        unsafe { slot.write(iosb) }
     }
 
     pub(crate) fn user_event(&self) -> *mut KEVENT {
+        let slot = self.field::<*mut KEVENT>(core::mem::offset_of!(IRP, UserEvent));
         // SAFETY: `self.raw` is a live `IRP` for `'a`.
-        unsafe { (&raw const (*self.raw.as_ptr()).UserEvent).read() }
+        unsafe { slot.read() }
     }
 
     /// Assign `IRP.UserEvent`.
@@ -513,8 +579,9 @@ impl<'a> DrvIrp<'a> {
     /// # Safety
     /// `event` must be null or valid until completion signals it.
     pub(crate) unsafe fn set_user_event(&self, event: *mut KEVENT) {
+        let slot = self.field::<*mut KEVENT>(core::mem::offset_of!(IRP, UserEvent));
         // SAFETY: `self.raw` is live; caller guarantees `event` lifetime.
-        unsafe { (&raw mut (*self.raw.as_ptr()).UserEvent).write(event) }
+        unsafe { slot.write(event) }
     }
 
     /// Assign `IRP.OriginalFileObject`.
@@ -522,52 +589,59 @@ impl<'a> DrvIrp<'a> {
     /// # Safety
     /// `file` must be null or live for the IRP's lifetime.
     pub(crate) unsafe fn set_original_file_object(&self, file: *mut FILE_OBJECT) {
+        let slot = self.field::<*mut FILE_OBJECT>(core::mem::offset_of!(IRP, OriginalFileObject));
         // SAFETY: `self.raw` is live; caller guarantees `file` lifetime.
-        unsafe { (&raw mut (*self.raw.as_ptr()).OriginalFileObject).write(file) }
+        unsafe { slot.write(file) }
     }
 
     pub(crate) fn thread(&self) -> *mut core::ffi::c_void {
+        let slot = self.field::<PVOID>(core::mem::offset_of!(IRP, Thread));
         // SAFETY: `self.raw` is a live `IRP` for `'a`.
-        unsafe { (&raw const (*self.raw.as_ptr()).Thread).read() }
+        unsafe { slot.read() }
     }
 
     pub(crate) fn clear_thread(&self) {
+        let slot = self.field::<PVOID>(core::mem::offset_of!(IRP, Thread));
         // SAFETY: `self.raw` is a live `IRP` for `'a`.
-        unsafe { (&raw mut (*self.raw.as_ptr()).Thread).write(core::ptr::null_mut()) }
+        unsafe { slot.write(core::ptr::null_mut()) }
     }
 
     /// Bind this IRP to the current thread and its active APC environment.
     pub(crate) fn bind_current_thread(&self) {
         let me = kcore::thread::current();
+        let thread_slot = self.field::<PVOID>(core::mem::offset_of!(IRP, Thread));
         // SAFETY: `self.raw` is live; `me` is the current running thread.
-        unsafe {
-            let p = self.raw.as_ptr();
-            (&raw mut (*p).Thread).write(me.cast());
-            (&raw mut (*p).ApcEnvironment).write(kcore::apc::current_environment(me) as i8);
-        }
+        unsafe { thread_slot.write(me.cast()) };
+        // SAFETY: `me` is the current running thread.
+        let env = unsafe { kcore::apc::current_environment(me) } as i8;
+        let env_slot = self.field::<i8>(core::mem::offset_of!(IRP, ApcEnvironment));
+        // SAFETY: `self.raw` is a live `IRP` for `'a`.
+        unsafe { env_slot.write(env) };
     }
 
     pub(crate) fn set_overlay(&self, index: usize, value: u64) {
+        let slot = self.field::<[u64; 2]>(core::mem::offset_of!(IRP, Overlay));
         // SAFETY: `self.raw` is a live `IRP` for `'a`.
-        unsafe {
-            let mut ov = (&raw const (*self.raw.as_ptr()).Overlay).read();
-            ov[index] = value;
-            (&raw mut (*self.raw.as_ptr()).Overlay).write(ov);
-        }
+        let mut ov = unsafe { slot.read() };
+        ov[index] = value;
+        // SAFETY: `self.raw` is a live `IRP` for `'a`.
+        unsafe { slot.write(ov) };
     }
 
     pub(crate) fn driver_context(&self, index: usize) -> *mut core::ffi::c_void {
+        let slot = self.field::<[PVOID; 4]>(core::mem::offset_of!(IRP, DriverContext));
         // SAFETY: `self.raw` is a live `IRP` for `'a`.
-        unsafe { (&raw const (*self.raw.as_ptr()).DriverContext).read()[index] }
+        let ctx = unsafe { slot.read() };
+        ctx[index]
     }
 
     pub(crate) fn clear_driver_context(&self, index: usize) {
+        let slot = self.field::<[PVOID; 4]>(core::mem::offset_of!(IRP, DriverContext));
         // SAFETY: `self.raw` is a live `IRP` for `'a`.
-        unsafe {
-            let mut ctx = (&raw const (*self.raw.as_ptr()).DriverContext).read();
-            ctx[index] = core::ptr::null_mut();
-            (&raw mut (*self.raw.as_ptr()).DriverContext).write(ctx);
-        }
+        let mut ctx = unsafe { slot.read() };
+        ctx[index] = core::ptr::null_mut();
+        // SAFETY: `self.raw` is a live `IRP` for `'a`.
+        unsafe { slot.write(ctx) };
     }
 
     /// Assign one slot in `IRP.DriverContext`.
@@ -575,22 +649,24 @@ impl<'a> DrvIrp<'a> {
     /// # Safety
     /// `value` must obey the driver/CSQ contract for `DriverContext[index]`.
     pub(crate) unsafe fn set_driver_context(&self, index: usize, value: *mut core::ffi::c_void) {
-        // SAFETY: `self.raw` is live; `index < 4`.
-        unsafe {
-            let mut ctx = (&raw const (*self.raw.as_ptr()).DriverContext).read();
-            ctx[index] = value;
-            (&raw mut (*self.raw.as_ptr()).DriverContext).write(ctx);
-        }
+        let slot = self.field::<[PVOID; 4]>(core::mem::offset_of!(IRP, DriverContext));
+        // SAFETY: `self.raw` is a live `IRP` for `'a`.
+        let mut ctx = unsafe { slot.read() };
+        ctx[index] = value;
+        // SAFETY: `self.raw` is live; caller guarantees `value` obeys the CSQ/driver contract.
+        unsafe { slot.write(ctx) };
     }
 
     pub(crate) fn irp_extension(&self) -> *mut core::ffi::c_void {
+        let slot = self.field::<PVOID>(core::mem::offset_of!(IRP, IrpExtension));
         // SAFETY: `self.raw` is a live `IRP` for `'a`.
-        unsafe { (&raw const (*self.raw.as_ptr()).IrpExtension).read() }
+        unsafe { slot.read() }
     }
 
     pub(crate) fn clear_irp_extension(&self) {
+        let slot = self.field::<PVOID>(core::mem::offset_of!(IRP, IrpExtension));
         // SAFETY: `self.raw` is a live `IRP` for `'a`.
-        unsafe { (&raw mut (*self.raw.as_ptr()).IrpExtension).write(core::ptr::null_mut()) }
+        unsafe { slot.write(core::ptr::null_mut()) }
     }
 
     /// Assign `IRP.IrpExtension`.
@@ -598,28 +674,25 @@ impl<'a> DrvIrp<'a> {
     /// # Safety
     /// `ptr` must be null or a live `IOP_IRP_EXTENSION` block owned by this IRP.
     pub(crate) unsafe fn set_irp_extension(&self, ptr: *mut core::ffi::c_void) {
+        let slot = self.field::<PVOID>(core::mem::offset_of!(IRP, IrpExtension));
         // SAFETY: `self.raw` is live; caller guarantees `ptr` validity.
-        unsafe { (&raw mut (*self.raw.as_ptr()).IrpExtension).write(ptr) }
+        unsafe { slot.write(ptr) }
     }
 
     /// Read the inline 4-byte generic IRP extension stored inside `IRP.IrpExtension`.
     pub(crate) fn inline_generic_extension(&self) -> [u8; IRP_GENERIC_EXTENSION_SIZE] {
+        let slot = self
+            .field::<[u8; IRP_GENERIC_EXTENSION_SIZE]>(core::mem::offset_of!(IRP, IrpExtension));
         // SAFETY: `IrpExtension` is 8 bytes (`*mut c_void`), larger than `IRP_GENERIC_EXTENSION_SIZE` (4).
-        unsafe {
-            (&raw const (*self.raw.as_ptr()).IrpExtension)
-                .cast::<[u8; IRP_GENERIC_EXTENSION_SIZE]>()
-                .read()
-        }
+        unsafe { slot.read() }
     }
 
     /// Write the inline 4-byte generic IRP extension stored inside `IRP.IrpExtension`.
     pub(crate) fn set_inline_generic_extension(&self, bytes: [u8; IRP_GENERIC_EXTENSION_SIZE]) {
+        let slot = self
+            .field::<[u8; IRP_GENERIC_EXTENSION_SIZE]>(core::mem::offset_of!(IRP, IrpExtension));
         // SAFETY: `IrpExtension` is 8 bytes (`*mut c_void`), larger than `IRP_GENERIC_EXTENSION_SIZE` (4).
-        unsafe {
-            (&raw mut (*self.raw.as_ptr()).IrpExtension)
-                .cast::<[u8; IRP_GENERIC_EXTENSION_SIZE]>()
-                .write(bytes);
-        }
+        unsafe { slot.write(bytes) };
     }
 }
 
@@ -705,13 +778,12 @@ impl SyncState {
         )
         .ok()?;
         let ptr = crate::object::object::Opaque::as_ptr(&*bx);
+        let done_ptr = ptr
+            .wrapping_byte_add(core::mem::offset_of!(SyncState, done))
+            .cast::<KEVENT>();
         // SAFETY: `bx` is exclusively owned and not yet exposed to any driver.
         unsafe {
-            kcore::wait::init_event_raw(
-                &raw mut (*ptr).done,
-                crate::kcore::EventKind::Notification,
-                false,
-            );
+            kcore::wait::init_event_raw(done_ptr, crate::kcore::EventKind::Notification, false);
         }
         Some(bx)
     }
@@ -877,37 +949,51 @@ impl FreshIrp {
         };
         view.set_requestor_mode(opts.mode);
         view.bind_current_thread();
-        // SAFETY: `irp_raw` is a fresh unsent NK-allocated IRP; `state_ptr` is
-        // pool-backed and stays alive until `SyncWait` finishes (or forever on unwind).
-        let dispatch_status = unsafe {
-            view.set_user_iosb(&raw mut (*state_ptr).iosb);
-            view.set_user_event(&raw mut (*state_ptr).done);
-            requestor_keeps(irp_raw);
-            if let Some(caller_iosb) = opts.enroll_sync_iosb {
-                enroll_sync_irp(irp_raw, caller_iosb, opts.mode.is_user());
-            }
-            if opts.critical_region {
-                seh::drop_on_unwind(kcore::mutex::CriticalRegionGuard::enter(), |_| {
-                    call_driver(target.as_ptr(), irp_raw, &Guard::Nothing)
-                })
-            } else {
-                call_driver(target.as_ptr(), irp_raw, &Guard::Nothing)
-            }
+        let iosb_ptr = state_ptr
+            .wrapping_byte_add(core::mem::offset_of!(SyncState, iosb))
+            .cast::<IO_STATUS_BLOCK>();
+        let done_ptr = state_ptr
+            .wrapping_byte_add(core::mem::offset_of!(SyncState, done))
+            .cast::<KEVENT>();
+        // SAFETY: `state_ptr` is pool-backed and stays live until `SyncWait` finishes (or forever on unwind).
+        unsafe { view.set_user_iosb(iosb_ptr) };
+        // SAFETY: `state_ptr` is pool-backed and stays live until `SyncWait` finishes (or forever on unwind).
+        unsafe { view.set_user_event(done_ptr) };
+        // SAFETY: `irp_raw` is a fresh unsent NK-allocated IRP.
+        unsafe { requestor_keeps(irp_raw) };
+        if let Some(caller_iosb) = opts.enroll_sync_iosb {
+            // SAFETY: `irp_raw` is a fresh unsent NK-allocated IRP with its thread bound.
+            unsafe { enroll_sync_irp(irp_raw, caller_iosb, opts.mode.is_user()) };
+        }
+        let dispatch_status = if opts.critical_region {
+            seh::drop_on_unwind(kcore::mutex::CriticalRegionGuard::enter(), |_| {
+                // SAFETY: `target` and `irp_raw` are live and the next stack location is populated.
+                unsafe { call_driver(target.as_ptr(), irp_raw, &Guard::Nothing) }
+            })
+        } else {
+            // SAFETY: `target` and `irp_raw` are live and the next stack location is populated.
+            unsafe { call_driver(target.as_ptr(), irp_raw, &Guard::Nothing) }
         };
-        // SAFETY: `call_driver` returned normally; reclaim ownership of the
-        // non-null `irp_raw`, pool-backed `SyncState`, and any held references.
-        Ok(unsafe {
-            SyncWait {
-                irp: NonNull::new_unchecked(irp_raw),
-                state: pool::PoolBox::from_raw(state_raw),
-                dispatch_status,
-                via_completion_routine: false,
-                held_device: dev_raw
-                    .map(|p| crate::object::object::ObRef::<DEVICE_OBJECT>::adopt_typed(p)),
-                held_file: file_raw
-                    .map(|p| crate::object::object::ObRef::<FILE_OBJECT>::adopt_typed(p)),
-                user_mode: opts.mode.is_user(),
-            }
+        // SAFETY: `irp_raw` came from `FreshIrp::into_raw` and is non-null.
+        let irp_nn = unsafe { NonNull::new_unchecked(irp_raw) };
+        // SAFETY: `call_driver` returned normally; reclaim pool-backed `SyncState`.
+        let state = unsafe { pool::PoolBox::from_raw(state_raw) };
+        let held_device = dev_raw.map(|p| {
+            // SAFETY: `p` came from `ObRef::into_typed_raw` above and `call_driver` returned normally.
+            unsafe { crate::object::object::ObRef::<DEVICE_OBJECT>::adopt_typed(p) }
+        });
+        let held_file = file_raw.map(|p| {
+            // SAFETY: `p` came from `ObRef::into_typed_raw` above and `call_driver` returned normally.
+            unsafe { crate::object::object::ObRef::<FILE_OBJECT>::adopt_typed(p) }
+        });
+        Ok(SyncWait {
+            irp: irp_nn,
+            state,
+            dispatch_status,
+            via_completion_routine: false,
+            held_device,
+            held_file,
+            user_mode: opts.mode.is_user(),
         })
     }
 
@@ -942,29 +1028,35 @@ impl FreshIrp {
         let next = view
             .next_location()
             .expect("send_sync_completion IRP has a next stack location");
-        // SAFETY: `state_ptr` stays live in pool until `SyncWait` finishes (or
-        // forever if `call_driver` unwinds).
-        let dispatch_status = unsafe {
+        let done_ptr = state_ptr
+            .wrapping_byte_add(core::mem::offset_of!(SyncState, done))
+            .cast::<core::ffi::c_void>();
+        // SAFETY: `state_ptr` stays live in pool until `SyncWait` finishes (or forever on unwind).
+        unsafe {
             next.set_completion_routine(
                 DriverFn::some(sync_completion_signal),
-                (&raw mut (*state_ptr).done).cast(),
+                done_ptr,
                 SL_INVOKE_ON_SUCCESS | SL_INVOKE_ON_ERROR | SL_INVOKE_ON_CANCEL,
             );
-            call_driver(target.as_ptr(), irp_raw, &Guard::Nothing)
-        };
-        // SAFETY: `call_driver` returned normally; reclaim ownership of the
-        // non-null `irp_raw`, pool-backed `SyncState`, and any held device ref.
-        Ok(unsafe {
-            SyncWait {
-                irp: NonNull::new_unchecked(irp_raw),
-                state: pool::PoolBox::from_raw(state_raw),
-                dispatch_status,
-                via_completion_routine: true,
-                held_device: dev_raw
-                    .map(|p| crate::object::object::ObRef::<DEVICE_OBJECT>::adopt_typed(p)),
-                held_file: None,
-                user_mode: false,
-            }
+        }
+        // SAFETY: `target` and `irp_raw` are live and the next stack location is populated.
+        let dispatch_status = unsafe { call_driver(target.as_ptr(), irp_raw, &Guard::Nothing) };
+        // SAFETY: `irp_raw` came from `FreshIrp::into_raw` and is non-null.
+        let irp_nn = unsafe { NonNull::new_unchecked(irp_raw) };
+        // SAFETY: `call_driver` returned normally; reclaim pool-backed `SyncState`.
+        let state = unsafe { pool::PoolBox::from_raw(state_raw) };
+        let held_device = dev_raw.map(|p| {
+            // SAFETY: `p` came from `ObRef::into_typed_raw` above and `call_driver` returned normally.
+            unsafe { crate::object::object::ObRef::<DEVICE_OBJECT>::adopt_typed(p) }
+        });
+        Ok(SyncWait {
+            irp: irp_nn,
+            state,
+            dispatch_status,
+            via_completion_routine: true,
+            held_device,
+            held_file: None,
+            user_mode: false,
         })
     }
 }
@@ -975,10 +1067,9 @@ impl Drop for FreshIrp {
         let system = view.system_buffer();
         if !system.is_null() && (view.flags() & IRP_DEALLOCATE_BUFFER) != 0 {
             // SAFETY: `self.raw` is a fresh unsent NK-allocated IRP.
-            unsafe {
-                release_system_buffer_charge(self.raw.as_ptr());
-                pool::free(system.cast()).ok();
-            }
+            unsafe { release_system_buffer_charge(self.raw.as_ptr()) };
+            // SAFETY: `system` is uniquely owned by this unsent IRP.
+            unsafe { pool::free(system.cast()) }.ok();
         }
         super::mdl::release_chain(&view);
         // SAFETY: `self.raw` was never handed to any driver.
@@ -1021,8 +1112,11 @@ impl SyncWait {
             return false;
         }
         let state_ptr = crate::object::object::Opaque::as_ptr(&*self.state);
-        // SAFETY: `self.state` is live for `&self`.
-        unsafe { kcore::wait::read_state_event_raw(&raw mut (*state_ptr).done) == 0 }
+        let done_ptr = state_ptr
+            .wrapping_byte_add(core::mem::offset_of!(SyncState, done))
+            .cast::<KEVENT>();
+        // SAFETY: `self.state` is live for `&self` and `done_ptr` points to its initialized `KEVENT`.
+        unsafe { kcore::wait::read_state_event_raw(done_ptr) == 0 }
     }
 
     /// Request cancellation of this in-flight IRP (`IoCancelIrp`).
@@ -1061,8 +1155,9 @@ impl SyncWait {
     fn wait_outcome_inner(self, heartbeat: Option<(usize, usize)>) -> SyncOutcome {
         let returned_before_complete = self.returned_before_complete();
         let state_ptr = crate::object::object::Opaque::as_ptr(&*self.state);
-        // SAFETY: `self.state` stays pinned in pool until this wait completes.
-        let done = unsafe { &raw mut (*state_ptr).done };
+        let done = state_ptr
+            .wrapping_byte_add(core::mem::offset_of!(SyncState, done))
+            .cast::<KEVENT>();
         if let Some((device, top)) = heartbeat {
             let mut waited_secs = 0u64;
             // SAFETY: `done` stays live in `self.state` for the entire wait.
@@ -1106,8 +1201,11 @@ impl SyncWait {
         let completed_info = view.information();
         // SAFETY: completion has signalled `done`; `self` uniquely owns the IRP.
         unsafe { free(self.irp.as_ptr()) };
+        let iosb_slot = state_ptr
+            .wrapping_byte_add(core::mem::offset_of!(SyncState, iosb))
+            .cast::<IO_STATUS_BLOCK>();
         // SAFETY: the IRP is freed and no driver can write `iosb` after this point.
-        let iosb = unsafe { (&raw const (*state_ptr).iosb).read() };
+        let iosb = unsafe { iosb_slot.read() };
         drop(self.state);
         drop(self.held_device);
         drop(self.held_file);
@@ -1337,14 +1435,16 @@ const USER_IOSB_CAPTURED: usize = 512;
 /// # Safety
 /// Caller holds the lock guarding `head`; `entry` is not currently linked.
 unsafe fn list_insert_tail(head: *mut LIST_ENTRY, entry: *mut LIST_ENTRY) {
-    // SAFETY: per the contract.
-    unsafe {
-        let prev = (*head).Blink;
-        (*entry).Flink = head;
-        (*entry).Blink = prev;
-        (*prev).Flink = entry;
-        (*head).Blink = entry;
-    }
+    // SAFETY: caller holds the lock guarding `head`.
+    let prev = unsafe { (*head).Blink };
+    // SAFETY: `entry` is unlinked and exclusively owned by this insertion under the list lock.
+    unsafe { (*entry).Flink = head };
+    // SAFETY: `entry` is unlinked under the list lock.
+    unsafe { (*entry).Blink = prev };
+    // SAFETY: `prev` is the live tail node of `head` under the list lock.
+    unsafe { (*prev).Flink = entry };
+    // SAFETY: caller holds the lock guarding `head`.
+    unsafe { (*head).Blink = entry };
 }
 
 /// Intrusive doubly-linked list remove `entry`, resetting it to self-linked.
@@ -1352,17 +1452,20 @@ unsafe fn list_insert_tail(head: *mut LIST_ENTRY, entry: *mut LIST_ENTRY) {
 /// # Safety
 /// Caller holds the lock guarding the list containing `entry`.
 unsafe fn list_remove(entry: *mut LIST_ENTRY) {
-    // SAFETY: per the contract.
-    unsafe {
-        let next = (*entry).Flink;
-        let prev = (*entry).Blink;
-        if !next.is_null() && !prev.is_null() && next != entry && prev != entry {
-            (*prev).Flink = next;
-            (*next).Blink = prev;
-        }
-        (*entry).Flink = entry;
-        (*entry).Blink = entry;
+    // SAFETY: caller holds the list lock guarding `entry`.
+    let next = unsafe { (*entry).Flink };
+    // SAFETY: caller holds the list lock guarding `entry`.
+    let prev = unsafe { (*entry).Blink };
+    if !next.is_null() && !prev.is_null() && next != entry && prev != entry {
+        // SAFETY: `prev` is the live predecessor of `entry` under the list lock.
+        unsafe { (*prev).Flink = next };
+        // SAFETY: `next` is the live successor of `entry` under the list lock.
+        unsafe { (*next).Blink = prev };
     }
+    // SAFETY: caller holds the list lock guarding `entry`.
+    unsafe { (*entry).Flink = entry };
+    // SAFETY: caller holds the list lock guarding `entry`.
+    unsafe { (*entry).Blink = entry };
 }
 
 /// Read the authoritative requestor mode of `irp`: consults `Private.flags`
@@ -1374,20 +1477,22 @@ unsafe fn list_remove(entry: *mut LIST_ENTRY) {
 /// `irp` must point to a live `IRP`.
 pub(crate) unsafe fn requestor_mode(irp: *const IRP) -> crate::syscall::capture::PreviousMode {
     // SAFETY: caller guarantees `irp` points to a live `IRP`.
-    unsafe {
-        match private(irp.cast_mut()) {
-            Some(p) if (*p).flags & REQUESTOR_MODE_SET != 0 => {
-                if (*p).flags & REQUESTOR_IS_USER != 0 {
-                    crate::syscall::capture::PreviousMode::User
-                } else {
-                    crate::syscall::capture::PreviousMode::Kernel
-                }
-            }
-            _ => crate::syscall::capture::PreviousMode::from_raw(
-                (&raw const (*irp).RequestorMode).read(),
-            ),
+    if let Some(p) = unsafe { private(irp.cast_mut()) } {
+        // SAFETY: `p` is NK's `Private` block behind `irp`.
+        let flags = unsafe { (*p).flags };
+        if flags & REQUESTOR_MODE_SET != 0 {
+            return if flags & REQUESTOR_IS_USER != 0 {
+                crate::syscall::capture::PreviousMode::User
+            } else {
+                crate::syscall::capture::PreviousMode::Kernel
+            };
         }
     }
+    let mode_slot = irp
+        .wrapping_byte_add(core::mem::offset_of!(IRP, RequestorMode))
+        .cast::<i8>();
+    // SAFETY: caller guarantees `irp` points to a live `IRP`.
+    crate::syscall::capture::PreviousMode::from_raw(unsafe { mode_slot.read() })
 }
 
 /// Container-of for `IRP.ThreadListEntry`.
@@ -1441,43 +1546,66 @@ unsafe fn init(irp: *mut IRP, packet_size: u16, locations: i8, reset_private: bo
     } else {
         None
     };
+    if own_expected.is_some() {
+        // SAFETY: `irp` is an NK-allocated IRP being reinitialized by its sole owner.
+        unsafe { untrack_irp(irp) };
+    }
     // SAFETY: `irp` is writable for `packet_size` bytes and exclusively owned by caller.
-    unsafe {
-        if own_expected.is_some() {
-            untrack_irp(irp);
-        }
-        core::ptr::write_bytes(irp.cast::<u8>(), 0, usize::from(packet_size));
-        (*irp).Type = IO_TYPE_IRP;
-        (*irp).Size = packet_size;
-        (*irp).StackCount = locations;
-        (*irp).CurrentLocation = locations + 1;
-        (*irp).ApcEnvironment = ORIGINAL_APC_ENVIRONMENT;
-        (*irp).CurrentStackLocation = irp
-            .add(1)
-            .cast::<IO_STACK_LOCATION>()
-            .add(locations as usize);
-        let head = &raw mut (*irp).ThreadListEntry;
-        (*head).Flink = head;
-        (*head).Blink = head;
-        if let Some(expected) = own_expected {
-            let priv_block = irp.cast::<u8>().add(expected).cast::<Private>();
-            // Zero every `Private` field EXCEPT `live_refs` so a concurrent
-            // `CancelBatch` releasing its pin cannot race with a non-atomic
-            // zero-then-restore of `live_refs`.
+    unsafe { core::ptr::write_bytes(irp.cast::<u8>(), 0, usize::from(packet_size)) };
+    // SAFETY: `irp` is exclusively owned and large enough for an `IRP` header.
+    unsafe { (*irp).Type = IO_TYPE_IRP };
+    // SAFETY: `irp` is exclusively owned.
+    unsafe { (*irp).Size = packet_size };
+    // SAFETY: `irp` is exclusively owned.
+    unsafe { (*irp).StackCount = locations };
+    // SAFETY: `irp` is exclusively owned.
+    unsafe { (*irp).CurrentLocation = locations + 1 };
+    // SAFETY: `irp` is exclusively owned.
+    unsafe { (*irp).ApcEnvironment = ORIGINAL_APC_ENVIRONMENT };
+    let initial_stack = irp
+        .wrapping_add(1)
+        .cast::<IO_STACK_LOCATION>()
+        .wrapping_add(locations as usize);
+    // SAFETY: `irp` is exclusively owned.
+    unsafe { (*irp).CurrentStackLocation = initial_stack };
+    let head = irp
+        .wrapping_byte_add(core::mem::offset_of!(IRP, ThreadListEntry))
+        .cast::<LIST_ENTRY>();
+    // SAFETY: `head` points to `ThreadListEntry` inside the exclusively owned `IRP`.
+    unsafe { (*head).Flink = head };
+    // SAFETY: `head` points to `ThreadListEntry` inside the exclusively owned `IRP`.
+    unsafe { (*head).Blink = head };
+    if let Some(expected) = own_expected {
+        let priv_block = irp.wrapping_byte_add(expected).cast::<Private>();
+        // Zero every `Private` field EXCEPT `live_refs` so a concurrent
+        // `CancelBatch` releasing its pin cannot race with a non-atomic
+        // zero-then-restore of `live_refs`.
+        // SAFETY: `priv_block` lies within the NK pool block and is writable up to `live_refs`.
+        unsafe {
             priv_block
                 .cast::<u8>()
                 .write_bytes(0, core::mem::offset_of!(Private, live_refs));
-            (*priv_block).priority_boost = 0;
-            (*priv_block).clear_targets();
-            (*priv_block).irp_self = irp;
-            let fl = &raw mut (*priv_block).file_link;
-            (*fl).Flink = fl;
-            (*fl).Blink = fl;
+        }
+        // SAFETY: `priv_block` is NK's trailing `Private` block for this reinitialized IRP.
+        unsafe { (*priv_block).priority_boost = 0 };
+        // SAFETY: `priv_block` is exclusively owned except for atomic `live_refs` untouched by `clear_targets`.
+        unsafe { (*priv_block).clear_targets() };
+        // SAFETY: `priv_block` is NK's trailing `Private` block for this reinitialized IRP.
+        unsafe { (*priv_block).irp_self = irp };
+        let fl = priv_block
+            .wrapping_byte_add(core::mem::offset_of!(Private, file_link))
+            .cast::<LIST_ENTRY>();
+        // SAFETY: `fl` points to `file_link` inside `priv_block`.
+        unsafe { (*fl).Flink = fl };
+        // SAFETY: `fl` points to `file_link` inside `priv_block`.
+        unsafe { (*fl).Blink = fl };
+        // SAFETY: `live_refs` is an atomic field inside `priv_block`.
+        unsafe {
             (*priv_block)
                 .live_refs
                 .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
-                .ok();
         }
+        .ok();
     }
 }
 
@@ -1495,21 +1623,40 @@ pub(crate) fn alloc(stack_size: i8) -> *mut IRP {
     if irp.is_null() {
         return irp;
     }
-    // SAFETY: `irp` is a fresh zeroed block large enough for the IRP and
-    // its stack locations, which follow it directly.
-    unsafe {
-        init(irp, size as u16, locations as i8, false);
-        let priv_block = irp.cast::<u8>().add(size).cast::<Private>();
-        (*priv_block).irp_self = irp;
-        let fl = &raw mut (*priv_block).file_link;
-        (*fl).Flink = fl;
-        (*fl).Blink = fl;
-        (*priv_block).live_refs.store(1, Ordering::Relaxed);
-        core::ptr::write(&raw mut (*priv_block).user_buffer, None);
-        core::ptr::write(&raw mut (*priv_block).user_iosb, None);
-        core::ptr::write(&raw mut (*priv_block).target_process, None);
-        core::ptr::write(&raw mut (*priv_block).owned_mdl, None);
-    }
+    // SAFETY: `irp` is a fresh zeroed block large enough for `size` bytes of IRP + stack locations.
+    unsafe { init(irp, size as u16, locations as i8, false) };
+    let priv_block = irp.wrapping_byte_add(size).cast::<Private>();
+    // SAFETY: `priv_block` is the fresh exclusively owned `Private` tail of `irp`.
+    unsafe { (*priv_block).irp_self = irp };
+    let fl = priv_block
+        .wrapping_byte_add(core::mem::offset_of!(Private, file_link))
+        .cast::<LIST_ENTRY>();
+    // SAFETY: `fl` points to `file_link` inside the fresh `Private` tail.
+    unsafe { (*fl).Flink = fl };
+    // SAFETY: `fl` points to `file_link` inside the fresh `Private` tail.
+    unsafe { (*fl).Blink = fl };
+    // SAFETY: `live_refs` is an atomic field inside the fresh `Private` tail.
+    unsafe { (*priv_block).live_refs.store(1, Ordering::Relaxed) };
+    let user_buf_slot = priv_block
+        .wrapping_byte_add(core::mem::offset_of!(Private, user_buffer))
+        .cast::<Option<crate::memory::user::UserRange>>();
+    // SAFETY: initializing `Option` field inside the fresh `Private` tail.
+    unsafe { user_buf_slot.write(None) };
+    let user_iosb_slot = priv_block
+        .wrapping_byte_add(core::mem::offset_of!(Private, user_iosb))
+        .cast::<Option<crate::syscall::capture::DeferredUserOut<IO_STATUS_BLOCK>>>();
+    // SAFETY: initializing `Option` field inside the fresh `Private` tail.
+    unsafe { user_iosb_slot.write(None) };
+    let target_proc_slot = priv_block
+        .wrapping_byte_add(core::mem::offset_of!(Private, target_process))
+        .cast::<Option<crate::object::object::ObRef<crate::process::process::Process>>>();
+    // SAFETY: initializing `Option` field inside the fresh `Private` tail.
+    unsafe { target_proc_slot.write(None) };
+    let owned_mdl_slot = priv_block
+        .wrapping_byte_add(core::mem::offset_of!(Private, owned_mdl))
+        .cast::<Option<super::mdl::IoLockedMdl>>();
+    // SAFETY: initializing `Option` field inside the fresh `Private` tail.
+    unsafe { owned_mdl_slot.write(None) };
     irp
 }
 
@@ -1548,14 +1695,14 @@ unsafe fn private(irp: *mut IRP) -> Option<*mut Private> {
 /// # Safety
 /// `irp` came from [`alloc`] and has not been sent.
 pub(crate) unsafe fn set_requestor_room(irp: *mut IRP, room: usize) {
-    // SAFETY: per the contract: the block is there.
-    unsafe {
-        let Some(private) = private(irp) else {
-            debug::bugcheck(format_args!("IRP {irp:p} is not one NK allocated"));
-        };
-        (*private).room = room;
-        (*private).flags |= ROOM_KNOWN;
-    }
+    // SAFETY: `irp` is a live NK-allocated unsent IRP per caller contract.
+    let Some(private) = (unsafe { private(irp) }) else {
+        debug::bugcheck(format_args!("IRP {irp:p} is not one NK allocated"));
+    };
+    // SAFETY: `private` is NK's trailing `Private` block, exclusively owned before send.
+    unsafe { (*private).room = room };
+    // SAFETY: `private` is NK's trailing `Private` block, exclusively owned before send.
+    unsafe { (*private).flags |= ROOM_KNOWN };
 }
 
 /// Have final completion leave `irp` allocated: the requestor frees it
@@ -1564,13 +1711,12 @@ pub(crate) unsafe fn set_requestor_room(irp: *mut IRP, room: usize) {
 /// # Safety
 /// `irp` came from [`alloc`] and has not been sent.
 pub(crate) unsafe fn requestor_keeps(irp: *mut IRP) {
-    // SAFETY: per the contract: the block is there.
-    unsafe {
-        let Some(private) = private(irp) else {
-            debug::bugcheck(format_args!("IRP {irp:p} is not one NK allocated"));
-        };
-        (*private).flags |= REQUESTOR_KEEPS;
-    }
+    // SAFETY: `irp` is a live NK-allocated unsent IRP per caller contract.
+    let Some(private) = (unsafe { private(irp) }) else {
+        debug::bugcheck(format_args!("IRP {irp:p} is not one NK allocated"));
+    };
+    // SAFETY: `private` is NK's trailing `Private` block, exclusively owned before send.
+    unsafe { (*private).flags |= REQUESTOR_KEEPS };
 }
 
 /// Link an NK-allocated `irp` onto its owning `Thread`'s intrusive `irp_list`
@@ -1580,42 +1726,52 @@ pub(crate) unsafe fn requestor_keeps(irp: *mut IRP) {
 /// # Safety
 /// `irp` is a live IRP whose `Thread` field is null or a valid `Thread`.
 unsafe fn enroll_thread_irp(irp: *mut IRP, sync_iosb: Option<(usize, bool)>) {
-    // SAFETY: per the contract.
-    unsafe {
-        let Some(priv_block) = private(irp) else {
-            return;
-        };
-        let thread = (*irp).Thread.cast::<kcore::thread::Thread>();
-        if thread.is_null()
-            || !crate::object::object::is_object_of_type(
-                thread.cast(),
-                &crate::object::object::THREAD_TYPE,
-            )
-        {
-            return;
-        }
-        if let Some((iosb, user_mode)) = sync_iosb {
-            (*priv_block).flags |=
-                SYNC_TRACKED | REQUESTOR_MODE_SET | if user_mode { REQUESTOR_IS_USER } else { 0 };
-            (*priv_block).caller_iosb = iosb;
-        }
-        if (*priv_block)
-            .tracked_thread
-            .compare_exchange(
-                core::ptr::null_mut(),
-                thread,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .is_err()
-        {
-            return;
-        }
-        crate::object::object::reference(thread.cast());
-        (&*thread).with_irp_list(|head| {
-            list_insert_tail(head, &raw mut (*irp).ThreadListEntry);
-        });
+    // SAFETY: `irp` is a live IRP per caller contract.
+    let Some(priv_block) = (unsafe { private(irp) }) else {
+        return;
+    };
+    // SAFETY: `irp` is a live IRP per caller contract.
+    let thread = unsafe { (*irp).Thread }.cast::<kcore::thread::Thread>();
+    if thread.is_null() {
+        return;
     }
+    // SAFETY: non-null `thread` is a live `Thread` object per caller contract.
+    if !unsafe {
+        crate::object::object::is_object_of_type(thread.cast(), &crate::object::object::THREAD_TYPE)
+    } {
+        return;
+    }
+    if let Some((iosb, user_mode)) = sync_iosb {
+        let mode_bits =
+            SYNC_TRACKED | REQUESTOR_MODE_SET | if user_mode { REQUESTOR_IS_USER } else { 0 };
+        // SAFETY: `priv_block` is NK's `Private` block for this unsent IRP.
+        unsafe { (*priv_block).flags |= mode_bits };
+        // SAFETY: `priv_block` is NK's `Private` block for this unsent IRP.
+        unsafe { (*priv_block).caller_iosb = iosb };
+    }
+    // SAFETY: `tracked_thread` is an atomic field in `priv_block`.
+    let claimed = unsafe {
+        (*priv_block).tracked_thread.compare_exchange(
+            core::ptr::null_mut(),
+            thread,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        )
+    };
+    if claimed.is_err() {
+        return;
+    }
+    // SAFETY: `thread` was verified to be a live OB `THREAD_TYPE` object.
+    unsafe { crate::object::object::reference(thread.cast()) };
+    let entry = irp
+        .wrapping_byte_add(core::mem::offset_of!(IRP, ThreadListEntry))
+        .cast::<LIST_ENTRY>();
+    // SAFETY: `thread` is pinned by the OB reference taken above.
+    let thread_ref = unsafe { &*thread };
+    thread_ref.with_irp_list(|head| {
+        // SAFETY: `with_irp_list` holds `thread`'s IRP list lock and `entry` is unlinked.
+        unsafe { list_insert_tail(head, entry) };
+    });
 }
 
 /// Capture NK's private completion targets (`user_buffer`, `user_iosb`, and a
@@ -1684,23 +1840,24 @@ impl Private {
 /// in NK's `Private` block.
 pub(crate) fn attach_locked_mdl(irp: &DrvIrp<'_>, locked: super::mdl::IoLockedMdl) {
     let raw = irp.as_ptr();
-    // SAFETY: `irp` is a live NK-allocated IRP owned exclusively before send;
-    // `locked` keeps the MDL alive until `take_owned_mdl` in `release_chain`.
-    unsafe {
-        irp.set_mdl_address(locked.as_ptr());
-        let Some(p) = private(raw) else {
-            debug::bugcheck(format_args!(
-                "attach_locked_mdl: IRP {raw:p} is not one NK allocated"
-            ));
-        };
-        (*p).owned_mdl = Some(locked);
-    }
+    // SAFETY: `irp` is a live unsent IRP; `locked` keeps the MDL alive until `take_owned_mdl`.
+    unsafe { irp.set_mdl_address(locked.as_ptr()) };
+    // SAFETY: `raw` is a live NK-allocated IRP.
+    let Some(p) = (unsafe { private(raw) }) else {
+        debug::bugcheck(format_args!(
+            "attach_locked_mdl: IRP {raw:p} is not one NK allocated"
+        ));
+    };
+    // SAFETY: `p` is NK's trailing `Private` block, exclusively owned before send.
+    unsafe { (*p).owned_mdl = Some(locked) };
 }
 
 /// Claim and remove any NK-owned [`super::mdl::IoLockedMdl`] attached to `irp`.
 pub(super) fn take_owned_mdl(irp: &DrvIrp<'_>) -> Option<super::mdl::IoLockedMdl> {
-    // SAFETY: `irp` is live; called on final completion or discard (single owner).
-    unsafe { private(irp.as_ptr()).and_then(|p| (*p).owned_mdl.take()) }
+    // SAFETY: `irp` is live.
+    let p = unsafe { private(irp.as_ptr()) }?;
+    // SAFETY: called on final completion or discard (single owner of `Private.owned_mdl`).
+    unsafe { (*p).owned_mdl.take() }
 }
 
 /// Enroll a synchronous NK-allocated `irp` onto the current thread's intrusive
@@ -1711,11 +1868,13 @@ pub(super) fn take_owned_mdl(irp: &DrvIrp<'_>) -> Option<super::mdl::IoLockedMdl
 /// # Safety
 /// `irp` came from [`alloc`], has its `Thread` bound, and has not been sent.
 pub(crate) unsafe fn enroll_sync_irp(irp: *mut IRP, caller_iosb: usize, user_mode: bool) {
-    // SAFETY: per the contract.
-    unsafe {
-        enroll_thread_irp(irp, Some((caller_iosb, user_mode)));
-        if user_mode && let Some(priv_block) = private(irp) {
-            capture_user_targets(irp, priv_block, None);
+    // SAFETY: `irp` is a live NK-allocated unsent IRP with `Thread` bound.
+    unsafe { enroll_thread_irp(irp, Some((caller_iosb, user_mode))) };
+    if user_mode {
+        // SAFETY: `irp` is a live NK-allocated unsent IRP.
+        if let Some(priv_block) = unsafe { private(irp) } {
+            // SAFETY: `irp` and `priv_block` are exclusively owned before dispatch.
+            unsafe { capture_user_targets(irp, priv_block, None) };
         }
     }
 }
@@ -1727,31 +1886,39 @@ pub(crate) unsafe fn enroll_sync_irp(irp: *mut IRP, caller_iosb: usize, user_mod
 /// # Safety
 /// `irp` is a live NK-allocated IRP; `file` is a live `FILE_OBJECT`.
 unsafe fn enroll_file_irp(irp: *mut IRP, file: *mut FILE_OBJECT, caller_iosb: usize) {
-    // SAFETY: per the contract.
-    unsafe {
-        let Some(priv_block) = private(irp) else {
-            return;
-        };
-        let Some(file_ext) = super::file::ext_raw(file) else {
-            return;
-        };
-        (*priv_block).caller_iosb = caller_iosb;
-        if (*priv_block)
-            .tracked_file
-            .compare_exchange(
-                core::ptr::null_mut(),
-                file,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .is_err()
-        {
-            return;
-        }
-        crate::object::object::reference(file.cast());
-        let _guard = file_ext.irp_lock.lock();
-        list_insert_tail(&raw mut (*file).IrpList, &raw mut (*priv_block).file_link);
+    // SAFETY: `irp` is a live NK-allocated IRP per caller contract.
+    let Some(priv_block) = (unsafe { private(irp) }) else {
+        return;
+    };
+    // SAFETY: `file` is a live `FILE_OBJECT` per caller contract.
+    let Some(file_ext) = (unsafe { super::file::ext_raw(file) }) else {
+        return;
+    };
+    // SAFETY: `priv_block` is NK's trailing `Private` block for this unsent IRP.
+    unsafe { (*priv_block).caller_iosb = caller_iosb };
+    // SAFETY: `tracked_file` is an atomic field inside `priv_block`.
+    let claimed = unsafe {
+        (*priv_block).tracked_file.compare_exchange(
+            core::ptr::null_mut(),
+            file,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        )
+    };
+    if claimed.is_err() {
+        return;
     }
+    // SAFETY: `file` is a live OB `FILE_OBJECT` per caller contract.
+    unsafe { crate::object::object::reference(file.cast()) };
+    let head = file
+        .wrapping_byte_add(core::mem::offset_of!(FILE_OBJECT, IrpList))
+        .cast::<LIST_ENTRY>();
+    let link = priv_block
+        .wrapping_byte_add(core::mem::offset_of!(Private, file_link))
+        .cast::<LIST_ENTRY>();
+    let _guard = file_ext.irp_lock.lock();
+    // SAFETY: `file_ext.irp_lock` guards `(*file).IrpList` and `file_link` is unlinked.
+    unsafe { list_insert_tail(head, link) };
 }
 
 /// Unlink `irp` from both its owning thread's `irp_list` and its `FILE_OBJECT`'s
@@ -1768,31 +1935,47 @@ unsafe fn enroll_file_irp(irp: *mut IRP, file: *mut FILE_OBJECT, caller_iosb: us
 /// # Safety
 /// `irp` must be a live IRP.
 unsafe fn untrack_irp_keep_thread(irp: *mut IRP) -> *mut u8 {
-    // SAFETY: per the contract.
-    unsafe {
-        let Some(priv_block) = private(irp) else {
-            return core::ptr::null_mut();
-        };
-        let thread = (*priv_block)
+    // SAFETY: `irp` is a live IRP per caller contract.
+    let Some(priv_block) = (unsafe { private(irp) }) else {
+        return core::ptr::null_mut();
+    };
+    // SAFETY: `tracked_thread` is an atomic field inside `priv_block`.
+    let thread = unsafe {
+        (*priv_block)
             .tracked_thread
-            .swap(core::ptr::null_mut(), Ordering::AcqRel);
-        if !thread.is_null() {
-            (&*thread).with_irp_list(|_| {
-                list_remove(&raw mut (*irp).ThreadListEntry);
-            });
-        }
-        let file = (*priv_block)
-            .tracked_file
-            .swap(core::ptr::null_mut(), Ordering::AcqRel);
-        if !file.is_null() {
-            if let Some(file_ext) = super::file::ext_raw(file) {
-                let _guard = file_ext.irp_lock.lock();
-                list_remove(&raw mut (*priv_block).file_link);
-            }
-            crate::object::object::dereference(file.cast());
-        }
-        thread.cast()
+            .swap(core::ptr::null_mut(), Ordering::AcqRel)
+    };
+    if !thread.is_null() {
+        let entry = irp
+            .wrapping_byte_add(core::mem::offset_of!(IRP, ThreadListEntry))
+            .cast::<LIST_ENTRY>();
+        // SAFETY: `thread` is kept live by the tracked OB reference claimed above.
+        let thread_ref = unsafe { &*thread };
+        thread_ref.with_irp_list(|_| {
+            // SAFETY: `with_irp_list` holds `thread`'s IRP list lock.
+            unsafe { list_remove(entry) };
+        });
     }
+    // SAFETY: `tracked_file` is an atomic field inside `priv_block`.
+    let file = unsafe {
+        (*priv_block)
+            .tracked_file
+            .swap(core::ptr::null_mut(), Ordering::AcqRel)
+    };
+    if !file.is_null() {
+        // SAFETY: `file` is kept live by the tracked OB reference claimed above.
+        if let Some(file_ext) = unsafe { super::file::ext_raw(file) } {
+            let link = priv_block
+                .wrapping_byte_add(core::mem::offset_of!(Private, file_link))
+                .cast::<LIST_ENTRY>();
+            let _guard = file_ext.irp_lock.lock();
+            // SAFETY: `file_ext.irp_lock` guards `(*file).IrpList`.
+            unsafe { list_remove(link) };
+        }
+        // SAFETY: releasing the tracked OB reference claimed above.
+        unsafe { crate::object::object::dereference(file.cast()) };
+    }
+    thread.cast()
 }
 
 /// Unlink `irp` from its owning thread's `irp_list` and file's `IrpList`,
@@ -1801,12 +1984,11 @@ unsafe fn untrack_irp_keep_thread(irp: *mut IRP) -> *mut u8 {
 /// # Safety
 /// `irp` must be a live IRP.
 unsafe fn untrack_irp(irp: *mut IRP) {
-    // SAFETY: per the contract.
-    unsafe {
-        let thread = untrack_irp_keep_thread(irp);
-        if !thread.is_null() {
-            crate::object::object::dereference(thread);
-        }
+    // SAFETY: `irp` is a live IRP per caller contract.
+    let thread = unsafe { untrack_irp_keep_thread(irp) };
+    if !thread.is_null() {
+        // SAFETY: releasing the tracked OB thread reference returned by `untrack_irp_keep_thread`.
+        unsafe { crate::object::object::dereference(thread) };
     }
 }
 
@@ -1836,39 +2018,55 @@ pub(crate) unsafe fn set_async_completion(
     apc_context: usize,
     user_event_raw: usize,
 ) {
-    // SAFETY: per the contract: the block is there.
-    unsafe {
-        let Some(private) = private(irp) else {
-            debug::bugcheck(format_args!("IRP {irp:p} is not one NK allocated"));
+    // SAFETY: `irp` came from `alloc` and is exclusively owned before send.
+    let Some(private) = (unsafe { private(irp) }) else {
+        debug::bugcheck(format_args!("IRP {irp:p} is not one NK allocated"));
+    };
+    // SAFETY: `private` is NK's trailing `Private` block, exclusively owned before send.
+    unsafe { (*private).held_file = held_file };
+    // SAFETY: `private` is NK's trailing `Private` block, exclusively owned before send.
+    unsafe { (*private).held_event = held_event };
+    // SAFETY: `irp` is a live unsent IRP per caller contract.
+    let irp_thread = unsafe { (*irp).Thread }.cast::<u8>();
+    if !irp_thread.is_null() {
+        // SAFETY: `irp_thread` is the live issuing `Thread` object bound to `irp`.
+        unsafe { crate::object::object::reference(irp_thread) };
+        // SAFETY: `private` is NK's trailing `Private` block, exclusively owned before send.
+        unsafe { (*private).held_thread = irp_thread };
+    }
+    // SAFETY: `private` is NK's trailing `Private` block, exclusively owned before send.
+    unsafe { (*private).apc_routine = apc_routine };
+    // SAFETY: `private` is NK's trailing `Private` block, exclusively owned before send.
+    unsafe { (*private).apc_context = apc_context };
+    // SAFETY: `private` is NK's trailing `Private` block, exclusively owned before send.
+    unsafe { (*private).user_event_raw = user_event_raw };
+    // SAFETY: `live_refs` is an atomic field inside `private`.
+    unsafe { (*private).live_refs.store(1, Ordering::Release) };
+    let extra_flags = ASYNC_COMPLETION
+        | REQUESTOR_MODE_SET
+        | if signal_file_event {
+            SIGNAL_FILE_EVENT
+        } else {
+            0
+        }
+        | if user_iosb {
+            USER_IOSB_IS_USER | REQUESTOR_IS_USER
+        } else {
+            0
         };
-        (*private).held_file = held_file;
-        (*private).held_event = held_event;
-        let irp_thread = (*irp).Thread.cast::<u8>();
-        if !irp_thread.is_null() {
-            crate::object::object::reference(irp_thread);
-            (*private).held_thread = irp_thread;
-        }
-        (*private).apc_routine = apc_routine;
-        (*private).apc_context = apc_context;
-        (*private).user_event_raw = user_event_raw;
-        (*private).live_refs.store(1, Ordering::Release);
-        if signal_file_event {
-            (*private).flags |= SIGNAL_FILE_EVENT;
-        }
-        (*private).flags |= ASYNC_COMPLETION
-            | REQUESTOR_MODE_SET
-            | if user_iosb {
-                USER_IOSB_IS_USER | REQUESTOR_IS_USER
-            } else {
-                0
-            };
-        if user_iosb {
-            capture_user_targets(irp, private, Some((deferred_iosb, (*irp).UserIosb)));
-        }
-        enroll_thread_irp(irp, None);
-        if !held_file.is_null() {
-            enroll_file_irp(irp, held_file, (*irp).UserIosb.addr());
-        }
+    // SAFETY: `private` is NK's trailing `Private` block, exclusively owned before send.
+    unsafe { (*private).flags |= extra_flags };
+    // SAFETY: `irp` is a live unsent IRP per caller contract.
+    let raw_user_iosb = unsafe { (*irp).UserIosb };
+    if user_iosb {
+        // SAFETY: `irp` and `private` are exclusively owned before driver dispatch.
+        unsafe { capture_user_targets(irp, private, Some((deferred_iosb, raw_user_iosb))) };
+    }
+    // SAFETY: `irp` is a live unsent IRP with `Thread` bound.
+    unsafe { enroll_thread_irp(irp, None) };
+    if !held_file.is_null() {
+        // SAFETY: `irp` is live and `held_file` is a referenced live `FILE_OBJECT`.
+        unsafe { enroll_file_irp(irp, held_file, raw_user_iosb.addr()) };
     }
 }
 
@@ -1878,12 +2076,15 @@ pub(crate) unsafe fn set_async_completion(
 /// # Safety
 /// `irp` is a live NK-allocated IRP whose `live_refs` was previously incremented.
 unsafe fn release_irp_ref(irp: *mut IRP) {
-    // SAFETY: per the contract.
-    let should_free = unsafe {
-        match private(irp) {
-            Some(p) => (*p).live_refs.fetch_sub(1, Ordering::AcqRel) == 1,
-            None => true,
+    // SAFETY: `irp` is a live NK-allocated IRP per caller contract.
+    let priv_opt = unsafe { private(irp) };
+    let should_free = match priv_opt {
+        Some(p) => {
+            // SAFETY: `live_refs` is an atomic field inside `p`.
+            let prev = unsafe { (*p).live_refs.fetch_sub(1, Ordering::AcqRel) };
+            prev == 1
         }
+        None => true,
     };
     if should_free {
         // SAFETY: last reference dropped.
@@ -1913,17 +2114,18 @@ impl CancelBatch {
     /// # Safety
     /// Caller holds the list lock keeping `irp` alive until `live_refs` bumps.
     unsafe fn pin(&mut self, irp: *mut IRP) {
-        // SAFETY: per the contract.
-        let pinned = unsafe {
-            if let Some(p) = private(irp) {
+        // SAFETY: caller holds the list lock keeping `irp` alive.
+        let pinned = if let Some(p) = unsafe { private(irp) } {
+            // SAFETY: `live_refs` is an atomic field inside `p`.
+            unsafe {
                 (*p).live_refs
                     .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
                         (n > 0).then(|| n + 1)
                     })
-                    .is_ok()
-            } else {
-                false
             }
+            .is_ok()
+        } else {
+            false
         };
         if !pinned {
             return;
@@ -1945,21 +2147,19 @@ impl CancelBatch {
         let mut cancelled = 0usize;
         for &irp in &self.inline[..self.inline_len] {
             // SAFETY: `live_refs` pin keeps `irp` alive across `cancel_irp`.
-            unsafe {
-                if cancel_irp(irp) {
-                    cancelled += 1;
-                }
-                release_irp_ref(irp);
+            if unsafe { cancel_irp(irp) } {
+                cancelled += 1;
             }
+            // SAFETY: releasing the temporary `live_refs` pin taken in `pin`.
+            unsafe { release_irp_ref(irp) };
         }
         for irp in self.overflow {
             // SAFETY: `live_refs` pin keeps `irp` alive across `cancel_irp`.
-            unsafe {
-                if cancel_irp(irp) {
-                    cancelled += 1;
-                }
-                release_irp_ref(irp);
+            if unsafe { cancel_irp(irp) } {
+                cancelled += 1;
             }
+            // SAFETY: releasing the temporary `live_refs` pin taken in `pin`.
+            unsafe { release_irp_ref(irp) };
         }
         cancelled
     }
@@ -1975,27 +2175,37 @@ pub(crate) unsafe fn cancel_async_irps(
     thread_filter: Option<usize>,
     iosb_filter: Option<usize>,
 ) -> usize {
-    // SAFETY: per the contract, `file` is a live `FILE_OBJECT` for this call.
+    // SAFETY: `file` is a live `FILE_OBJECT` per caller contract.
     let Some(file_ext) = (unsafe { super::file::ext_raw(file) }) else {
         return 0;
     };
     let mut batch = CancelBatch::new();
     {
         let _guard = file_ext.irp_lock.lock();
+        let head = file
+            .wrapping_byte_add(core::mem::offset_of!(FILE_OBJECT, IrpList))
+            .cast::<LIST_ENTRY>();
         // SAFETY: `file` is live and `irp_lock` guards `(*file).IrpList`.
-        unsafe {
-            let head = &raw mut (*file).IrpList;
-            let mut at = (*head).Flink;
-            while !at.is_null() && at != head {
-                let p = private_from_file_link(at);
-                let irp = (*p).irp_self;
-                let matches_thread = thread_filter.is_none_or(|t| (*irp).Thread.addr() == t);
-                let matches_iosb = iosb_filter.is_none_or(|iosb| (*p).caller_iosb == iosb);
-                if matches_thread && matches_iosb {
-                    batch.pin(irp);
-                }
-                at = (*at).Flink;
+        let mut at = unsafe { (*head).Flink };
+        while !at.is_null() && at != head {
+            let p = private_from_file_link(at);
+            // SAFETY: `p` is a live `Private` node on `IrpList` guarded by `irp_lock`.
+            let irp = unsafe { (*p).irp_self };
+            let matches_thread = thread_filter.is_none_or(|t| {
+                // SAFETY: `irp` is kept live on `IrpList` under `irp_lock`.
+                unsafe { (*irp).Thread }.addr() == t
+            });
+            let matches_iosb = iosb_filter.is_none_or(|iosb| {
+                // SAFETY: `p` is kept live on `IrpList` under `irp_lock`.
+                let cur = unsafe { (*p).caller_iosb };
+                cur == iosb
+            });
+            if matches_thread && matches_iosb {
+                // SAFETY: `irp_lock` keeps `irp` alive until `batch.pin` bumps `live_refs`.
+                unsafe { batch.pin(irp) };
             }
+            // SAFETY: `at` is a live list node guarded by `irp_lock`.
+            at = unsafe { (*at).Flink };
         }
     }
     batch.cancel_all()
@@ -2015,22 +2225,31 @@ pub(crate) unsafe fn cancel_synchronous_irps(
         return 0;
     }
     let mut batch = CancelBatch::new();
-    // SAFETY: `thread` is live; `with_irp_list` guards its `irp_list`.
-    unsafe {
-        (&*thread).with_irp_list(|head| {
-            let mut at = (*head).Flink;
-            while !at.is_null() && at != head {
-                let irp = irp_from_thread_link(at);
-                if let Some(p) = private(irp)
-                    && (*p).flags & SYNC_TRACKED != 0
-                    && iosb_filter.is_none_or(|iosb| (*p).caller_iosb == iosb)
-                {
-                    batch.pin(irp);
+    // SAFETY: `thread` is a live `Thread` object per caller contract.
+    let thread_ref = unsafe { &*thread };
+    thread_ref.with_irp_list(|head| {
+        // SAFETY: `with_irp_list` guards `thread`'s `irp_list`.
+        let mut at = unsafe { (*head).Flink };
+        while !at.is_null() && at != head {
+            let irp = irp_from_thread_link(at);
+            // SAFETY: `irp` is kept live on `thread`'s `irp_list` under the list lock.
+            if let Some(p) = unsafe { private(irp) } {
+                // SAFETY: `p` is NK's `Private` block for `irp`, kept live under the list lock.
+                let is_sync = unsafe { (*p).flags } & SYNC_TRACKED != 0;
+                let matches_iosb = iosb_filter.is_none_or(|iosb| {
+                    // SAFETY: `p` is kept live under the list lock.
+                    let cur = unsafe { (*p).caller_iosb };
+                    cur == iosb
+                });
+                if is_sync && matches_iosb {
+                    // SAFETY: list lock keeps `irp` alive until `batch.pin` bumps `live_refs`.
+                    unsafe { batch.pin(irp) };
                 }
-                at = (*at).Flink;
             }
-        });
-    }
+            // SAFETY: `at` is a live list node guarded by `with_irp_list`.
+            at = unsafe { (*at).Flink };
+        }
+    });
     batch.cancel_all()
 }
 
@@ -2046,35 +2265,41 @@ pub(crate) unsafe fn call_driver(
     irp: *mut IRP,
     guard: &Guard,
 ) -> NTSTATUS {
-    // SAFETY: per the contract. The dispatch table always holds a routine:
-    // `driver::load` fills every slot with the invalid-request handler.
-    unsafe {
-        let view = DrvIrp::from_driver(irp);
-        let Some(location) = view.step_to_next_location() else {
-            debug::bugcheck(format_args!(
-                "IoCallDriver: IRP {irp:p} has no stack location left"
-            ));
-        };
-        (*location.as_ptr()).DeviceObject = device;
-        let driver = (*device).DriverObject;
-        let major = usize::from(location.major_function());
-        if major > IRP_MJ_MAXIMUM_FUNCTION {
-            debug::bugcheck(format_args!(
-                "IoCallDriver: invalid major function {major:#x}"
-            ));
-        }
-        // Read the slot via raw pointer arithmetic without forming a shared
-        // slice over driver-writable `DRIVER_OBJECT.MajorFunction`.
-        let dispatch = (&raw const (*driver).MajorFunction)
-            .cast::<DriverFn<DRIVER_DISPATCH>>()
-            .add(major)
-            .read();
-        match dispatch.call((device, irp), guard) {
-            Some(status) => status,
-            None => debug::bugcheck(format_args!(
-                "IoCallDriver: no dispatch routine for major function {major:#x}"
-            )),
-        }
+    // SAFETY: `irp` is a live `IRP` per caller contract.
+    let view = unsafe { DrvIrp::from_driver(irp) };
+    let Some(location) = view.step_to_next_location() else {
+        debug::bugcheck(format_args!(
+            "IoCallDriver: IRP {irp:p} has no stack location left"
+        ));
+    };
+    let dev_slot = location
+        .as_ptr()
+        .wrapping_byte_add(core::mem::offset_of!(IO_STACK_LOCATION, DeviceObject))
+        .cast::<*mut DEVICE_OBJECT>();
+    // SAFETY: `location` is the active `IO_STACK_LOCATION` stepped onto above.
+    unsafe { dev_slot.write(device) };
+    // SAFETY: `device` is a live `DEVICE_OBJECT` per caller contract.
+    let driver = unsafe { (*device).DriverObject };
+    let major = usize::from(location.major_function());
+    if major > IRP_MJ_MAXIMUM_FUNCTION {
+        debug::bugcheck(format_args!(
+            "IoCallDriver: invalid major function {major:#x}"
+        ));
+    }
+    // Read the slot via raw pointer arithmetic without forming a shared
+    // slice over driver-writable `DRIVER_OBJECT.MajorFunction`.
+    let dispatch_slot = driver
+        .wrapping_byte_add(core::mem::offset_of!(DRIVER_OBJECT, MajorFunction))
+        .cast::<DriverFn<DRIVER_DISPATCH>>()
+        .wrapping_add(major);
+    // SAFETY: `driver` is live and `major <= IRP_MJ_MAXIMUM_FUNCTION` lies within `MajorFunction`.
+    let dispatch = unsafe { dispatch_slot.read() };
+    // SAFETY: `driver::load` fills every dispatch slot with a valid `DRIVER_DISPATCH` routine.
+    match unsafe { dispatch.call((device, irp), guard) } {
+        Some(status) => status,
+        None => debug::bugcheck(format_args!(
+            "IoCallDriver: no dispatch routine for major function {major:#x}"
+        )),
     }
 }
 
@@ -2090,11 +2315,10 @@ pub(crate) unsafe extern "C" fn invalid_device_request(
     _device: *mut DEVICE_OBJECT,
     irp: *mut IRP,
 ) -> NTSTATUS {
-    // SAFETY: per the contract.
-    unsafe {
-        (*irp).IoStatus.Status = STATUS_INVALID_DEVICE_REQUEST;
-        complete(irp, 0);
-    }
+    // SAFETY: `irp` is a live IRP being dispatched per caller contract.
+    unsafe { (*irp).IoStatus.Status = STATUS_INVALID_DEVICE_REQUEST };
+    // SAFETY: `irp` is a live uncompleted IRP owned by this dispatch routine.
+    unsafe { complete(irp, 0) };
     STATUS_INVALID_DEVICE_REQUEST
 }
 
@@ -2183,26 +2407,34 @@ unsafe extern "C" fn completion_ex_trampoline(
         pinned: saved.pinned,
     };
     seh::drop_on_unwind(guard, |_| {
-        // SAFETY: `irp` is live during completion; `saved.device` and `saved.driver`
-        // were pinned by `IoSetCompletionRoutineEx`.
-        unsafe {
-            let wanted = completion_routine_wanted(
-                saved.control,
-                (*irp).IoStatus.Status,
-                (*irp).Cancel.load(Ordering::Acquire) != 0,
-            );
-            if wanted {
+        // SAFETY: `irp` is live during completion.
+        let status = unsafe { (*irp).IoStatus.Status };
+        // SAFETY: `irp` is live during completion; `Cancel` is atomic.
+        let cancelled = unsafe { (*irp).Cancel.load(Ordering::Acquire) } != 0;
+        let wanted = completion_routine_wanted(saved.control, status, cancelled);
+        if wanted {
+            // SAFETY: `saved.device` and `saved.driver` are pinned by `guard`; `saved.routine` was registered by the driver.
+            unsafe {
                 seh::call(
                     saved.routine as *const () as usize,
                     [device.addr(), irp.addr(), saved.context.addr(), 0],
                     &Guard::Nothing,
                 ) as u32 as NTSTATUS
-            } else {
-                if (*irp).PendingReturned != 0 && (*irp).CurrentLocation <= (*irp).StackCount {
-                    (*(*irp).CurrentStackLocation).Control |= SL_PENDING_RETURNED;
-                }
-                STATUS_SUCCESS
             }
+        } else {
+            // SAFETY: `irp` is live during completion.
+            let pending = unsafe { (*irp).PendingReturned };
+            // SAFETY: `irp` is live during completion.
+            let cur_loc = unsafe { (*irp).CurrentLocation };
+            // SAFETY: `irp` is live during completion.
+            let stack_count = unsafe { (*irp).StackCount };
+            if pending != 0 && cur_loc <= stack_count {
+                // SAFETY: `CurrentLocation <= StackCount` guarantees `CurrentStackLocation` is in-bounds.
+                let cur_stack = unsafe { (*irp).CurrentStackLocation };
+                // SAFETY: `cur_stack` is a live `IO_STACK_LOCATION` within `irp`.
+                unsafe { (*cur_stack).Control |= SL_PENDING_RETURNED };
+            }
+            STATUS_SUCCESS
         }
     })
 }
@@ -2216,13 +2448,13 @@ fn release_completion_ex_at(loc: &StackLoc<'_>) {
         let raw = loc.context().cast::<CompletionEx>();
         loc.clear_completion();
         // SAFETY: `raw` was allocated by `IoSetCompletionRoutineEx` and just detached.
-        unsafe {
-            let saved = raw.read();
-            pool::free(raw.cast()).ok();
-            crate::object::object::dereference(saved.device.cast());
-            if saved.pinned {
-                super::driver::unpin_completion(saved.driver);
-            }
+        let saved = unsafe { raw.read() };
+        // SAFETY: `raw` is uniquely owned after `clear_completion` detached it.
+        unsafe { pool::free(raw.cast()) }.ok();
+        // SAFETY: releasing the device OB reference taken in `IoSetCompletionRoutineEx`.
+        unsafe { crate::object::object::dereference(saved.device.cast()) };
+        if saved.pinned {
+            super::driver::unpin_completion(saved.driver);
         }
     }
 }
@@ -2232,11 +2464,11 @@ fn release_completion_ex_at(loc: &StackLoc<'_>) {
 /// block, device reference, or driver unload pin.
 fn release_all_completion_ex(irp: &DrvIrp<'_>) {
     let count = usize::try_from(irp.stack_count()).unwrap_or(0);
-    // SAFETY: stack locations immediately follow `IRP` for `StackCount` slots.
-    let base = unsafe { irp.as_ptr().add(1).cast::<IO_STACK_LOCATION>() };
+    let base = irp.as_ptr().wrapping_add(1).cast::<IO_STACK_LOCATION>();
     for i in 0..count {
-        // SAFETY: `i < count` lies within the IRP's stack array.
-        let loc = unsafe { StackLoc::from_raw(base.add(i)) };
+        let slot = base.wrapping_add(i);
+        // SAFETY: `i < count` lies within the IRP's trailing stack location array.
+        let loc = unsafe { StackLoc::from_raw(slot) };
         release_completion_ex_at(&loc);
     }
 }
@@ -2278,11 +2510,13 @@ pub(crate) unsafe extern "C" fn IoSetCompletionRoutineEx(
     if block.is_null() {
         return STATUS_INSUFFICIENT_RESOURCES;
     }
-    // SAFETY: per the contract; `block` is freshly allocated and `device` is live.
+    // SAFETY: `device` is a live `DEVICE_OBJECT` per caller contract.
+    let driver = unsafe { (*device).DriverObject };
+    // SAFETY: `device` is a live OB `DEVICE_TYPE` object per caller contract.
+    unsafe { crate::object::object::reference(device.cast()) };
+    let pinned = super::driver::pin_completion(driver);
+    // SAFETY: `block` is a freshly allocated writable `CompletionEx` pool block.
     unsafe {
-        let driver = (*device).DriverObject;
-        crate::object::object::reference(device.cast());
-        let pinned = super::driver::pin_completion(driver);
         block.write(CompletionEx {
             device,
             driver,
@@ -2291,19 +2525,25 @@ pub(crate) unsafe extern "C" fn IoSetCompletionRoutineEx(
             context,
             control,
         });
-        let irp_view = DrvIrp::from_driver(irp);
-        let Some(next) = irp_view.next_location() else {
-            pool::free(block.cast()).ok();
-            crate::object::object::dereference(device.cast());
-            if pinned {
-                super::driver::unpin_completion(driver);
-            }
-            return STATUS_INVALID_PARAMETER;
-        };
-        release_completion_ex_at(&next);
-        // Always invoke the trampoline so the wrapper, device reference, and
-        // driver unload pin are released even when the caller's condition does
-        // not match.
+    }
+    // SAFETY: `irp` is a live `IRP` per caller contract.
+    let irp_view = unsafe { DrvIrp::from_driver(irp) };
+    let Some(next) = irp_view.next_location() else {
+        // SAFETY: `block` was just allocated and never installed on `irp`.
+        unsafe { pool::free(block.cast()) }.ok();
+        // SAFETY: releasing the OB reference taken above on rollback.
+        unsafe { crate::object::object::dereference(device.cast()) };
+        if pinned {
+            super::driver::unpin_completion(driver);
+        }
+        return STATUS_INVALID_PARAMETER;
+    };
+    release_completion_ex_at(&next);
+    // Always invoke the trampoline so the wrapper, device reference, and
+    // driver unload pin are released even when the caller's condition does
+    // not match.
+    // SAFETY: `block` stays live in pool until `completion_ex_trampoline` or `release_completion_ex_at` frees it.
+    unsafe {
         next.set_completion_routine(
             DriverFn::some(completion_ex_trampoline),
             block.cast(),
@@ -2325,75 +2565,105 @@ pub(crate) unsafe extern "C" fn IoSetCompletionRoutineEx(
 /// # Safety
 /// `irp` must be a live IRP that the caller owns and has not completed.
 pub(crate) unsafe fn complete(irp: *mut IRP, priority_boost: i8) {
-    // SAFETY: caller guarantees `irp` is a live uncompleted IRP; each check
-    // below turns a broken contract into a named bugcheck instead of corruption.
-    unsafe {
-        if irp.is_null() || (*irp).Type != IO_TYPE_IRP {
-            debug::bugcheck(format_args!("IoCompleteRequest: {irp:p} is not an IRP"));
-        }
-        let top = (*irp).StackCount + 1;
-        if (*irp).CurrentLocation > top {
-            debug::bugcheck(format_args!(
-                "MULTIPLE_IRP_COMPLETE_REQUESTS: IRP {irp:p} completed twice"
-            ));
-        }
-        if (*irp).IoStatus.Status == STATUS_PENDING {
-            debug::bugcheck(format_args!(
-                "IoCompleteRequest: IRP {irp:p} completed with STATUS_PENDING"
-            ));
-        }
-        let cancel_routine = (*irp).CancelRoutine.load(Ordering::Acquire);
-        if !cancel_routine.is_null() {
-            debug::bugcheck(format_args!(
-                "CANCEL_STATE_IN_COMPLETED_IRP: IRP {irp:p} still has CancelRoutine {cancel_routine:p}"
-            ));
-        }
-
-        // Unwind the stack: each location's completion routine may run.
-        let mut location = (*irp).CurrentStackLocation;
-        (*irp).CurrentLocation += 1;
-        (*irp).CurrentStackLocation = location.add(1);
-        while (*irp).CurrentLocation <= top {
-            let loc_view = StackLoc::from_raw(location);
-            let control = loc_view.control();
-            (*irp).PendingReturned = control & SL_PENDING_RETURNED;
-            let status = (*irp).IoStatus.Status;
-            let wanted = completion_routine_wanted(
-                control,
-                status,
-                (*irp).Cancel.load(Ordering::Acquire) != 0,
-            );
-            let (routine, context) = (loc_view.completion_routine(), loc_view.context());
-            // Match Windows `IopfCompleteRequest`: clear MinorFunction, Flags,
-            // Control (except SL_ERROR_RETURNED = 0x02), Parameters[0..3],
-            // FileObject, CompletionRoutine, and Context, while preserving
-            // MajorFunction (drivers such as `kbdclass.sys` reuse the
-            // completing stack location's MajorFunction after returning
-            // STATUS_MORE_PROCESSING_REQUIRED).
-            loc_view.clear_for_completion(control & 0x02);
-            if wanted && routine.is_some() {
-                // The routine is told the device of the location above.
-                let device = if (*irp).CurrentLocation == top {
-                    core::ptr::null_mut()
-                } else {
-                    (*(*irp).CurrentStackLocation).DeviceObject
-                };
-                // Nothing is held across the routine: an unwind
-                // through it leaves the IRP as the routine left it.
-                if routine.call((device, irp, context), &Guard::Nothing)
-                    == Some(STATUS_MORE_PROCESSING_REQUIRED)
-                {
-                    return; // the routine took the IRP back
-                }
-            } else if (*irp).PendingReturned != 0 && (*irp).CurrentLocation <= (*irp).StackCount {
-                (*(*irp).CurrentStackLocation).Control |= SL_PENDING_RETURNED;
-            }
-            location = location.add(1);
-            (*irp).CurrentLocation += 1;
-            (*irp).CurrentStackLocation = (*irp).CurrentStackLocation.add(1);
-        }
-        finish(CompletingIrp::from_raw(irp), priority_boost);
+    // SAFETY: caller guarantees `irp` is a live uncompleted IRP when non-null.
+    if irp.is_null() || unsafe { (*irp).Type } != IO_TYPE_IRP {
+        debug::bugcheck(format_args!("IoCompleteRequest: {irp:p} is not an IRP"));
     }
+    // SAFETY: `irp` is a live `IRP` validated above.
+    let stack_count = unsafe { (*irp).StackCount };
+    let top = stack_count + 1;
+    // SAFETY: `irp` is a live `IRP`.
+    let mut cur_loc = unsafe { (*irp).CurrentLocation };
+    if cur_loc > top {
+        debug::bugcheck(format_args!(
+            "MULTIPLE_IRP_COMPLETE_REQUESTS: IRP {irp:p} completed twice"
+        ));
+    }
+    // SAFETY: `irp` is a live `IRP`.
+    if unsafe { (*irp).IoStatus.Status } == STATUS_PENDING {
+        debug::bugcheck(format_args!(
+            "IoCompleteRequest: IRP {irp:p} completed with STATUS_PENDING"
+        ));
+    }
+    // SAFETY: `irp` is a live `IRP`; `CancelRoutine` is atomic.
+    let cancel_routine = unsafe { (*irp).CancelRoutine.load(Ordering::Acquire) };
+    if !cancel_routine.is_null() {
+        debug::bugcheck(format_args!(
+            "CANCEL_STATE_IN_COMPLETED_IRP: IRP {irp:p} still has CancelRoutine {cancel_routine:p}"
+        ));
+    }
+
+    // Unwind the stack: each location's completion routine may run.
+    // SAFETY: `irp` is a live `IRP`.
+    let mut location = unsafe { (*irp).CurrentStackLocation };
+    cur_loc += 1;
+    // SAFETY: `irp` is uniquely owned by completion.
+    unsafe { (*irp).CurrentLocation = cur_loc };
+    let mut cur_stack = location.wrapping_add(1);
+    // SAFETY: `irp` is uniquely owned by completion.
+    unsafe { (*irp).CurrentStackLocation = cur_stack };
+    while cur_loc <= top {
+        // SAFETY: `location` is a valid `IO_STACK_LOCATION` slot within `irp`.
+        let loc_view = unsafe { StackLoc::from_raw(location) };
+        let control = loc_view.control();
+        let pending_bit = control & SL_PENDING_RETURNED;
+        // SAFETY: `irp` is uniquely owned by completion.
+        unsafe { (*irp).PendingReturned = pending_bit };
+        // SAFETY: `irp` is uniquely owned by completion.
+        let status = unsafe { (*irp).IoStatus.Status };
+        // SAFETY: `irp` is live; `Cancel` is atomic.
+        let cancelled = unsafe { (*irp).Cancel.load(Ordering::Acquire) } != 0;
+        let wanted = completion_routine_wanted(control, status, cancelled);
+        let (routine, context) = (loc_view.completion_routine(), loc_view.context());
+        // Match Windows `IopfCompleteRequest`: clear MinorFunction, Flags,
+        // Control (except SL_ERROR_RETURNED = 0x02), Parameters[0..3],
+        // FileObject, CompletionRoutine, and Context, while preserving
+        // MajorFunction (drivers such as `kbdclass.sys` reuse the
+        // completing stack location's MajorFunction after returning
+        // STATUS_MORE_PROCESSING_REQUIRED).
+        loc_view.clear_for_completion(control & 0x02);
+        if wanted && routine.is_some() {
+            // The routine is told the device of the location above.
+            let device = if cur_loc == top {
+                core::ptr::null_mut()
+            } else {
+                // SAFETY: `cur_loc < top` guarantees `cur_stack` lies within `irp`'s stack array.
+                unsafe { (*cur_stack).DeviceObject }
+            };
+            // Nothing is held across the routine: an unwind
+            // through it leaves the IRP as the routine left it.
+            // SAFETY: `routine` is the driver's registered completion callback for this stack slot.
+            if unsafe { routine.call((device, irp, context), &Guard::Nothing) }
+                == Some(STATUS_MORE_PROCESSING_REQUIRED)
+            {
+                return; // the routine took the IRP back
+            }
+            // Re-read stack cursor and pending flag in case the completion routine mutated them.
+            // SAFETY: `irp` is still live after the completion routine returned `STATUS_CONTINUE_COMPLETION`.
+            cur_loc = unsafe { (*irp).CurrentLocation };
+            // SAFETY: `irp` is still live after the completion routine returned.
+            cur_stack = unsafe { (*irp).CurrentStackLocation };
+        } else {
+            // SAFETY: `irp` is uniquely owned by completion.
+            let pending = unsafe { (*irp).PendingReturned };
+            // SAFETY: `irp` is uniquely owned by completion.
+            let count = unsafe { (*irp).StackCount };
+            if pending != 0 && cur_loc <= count {
+                // SAFETY: `cur_loc <= StackCount` guarantees `cur_stack` lies within `irp`'s stack array.
+                unsafe { (*cur_stack).Control |= SL_PENDING_RETURNED };
+            }
+        }
+        location = location.wrapping_add(1);
+        cur_loc += 1;
+        // SAFETY: `irp` is uniquely owned by completion.
+        unsafe { (*irp).CurrentLocation = cur_loc };
+        cur_stack = cur_stack.wrapping_add(1);
+        // SAFETY: `irp` is uniquely owned by completion.
+        unsafe { (*irp).CurrentStackLocation = cur_stack };
+    }
+    // SAFETY: all stack locations have unwound and `irp` is uniquely owned by final completion.
+    let completing = unsafe { CompletingIrp::from_raw(irp) };
+    finish(completing, priority_boost);
 }
 
 /// `IofCompleteRequest` (`IoCompleteRequest`): the driver is done with
@@ -2420,8 +2690,10 @@ unsafe extern "C" fn iop_complete_request(
     system_argument1: *mut *mut core::ffi::c_void,
     _system_argument2: *mut *mut core::ffi::c_void,
 ) {
+    // SAFETY: `ke::apc` passes a valid pointer to `system_argument1`.
+    let raw_irp = unsafe { *system_argument1 }.cast::<IRP>();
     // SAFETY: `finish` queued this APC with the live unwound IRP pointer in arg1.
-    let irp = unsafe { CompletingIrp::from_raw((*system_argument1).cast::<IRP>()) };
+    let irp = unsafe { CompletingIrp::from_raw(raw_irp) };
     complete_request(irp);
 }
 
@@ -2431,8 +2703,10 @@ unsafe extern "C" fn iop_complete_request(
 /// # Safety
 /// Called by `ke::apc::rundown` with `apc` inside a live `Private` block.
 unsafe extern "C" fn iop_complete_rundown(apc: *mut nk_ntabi::ke::KAPC) {
+    // SAFETY: `apc` lies inside the completing IRP's live `Private` block.
+    let raw_irp = unsafe { (*apc).NormalContext }.cast::<IRP>();
     // SAFETY: `finish` stored the unwound IRP pointer in `NormalContext`.
-    let irp = unsafe { CompletingIrp::from_raw((*apc).NormalContext.cast::<IRP>()) };
+    let irp = unsafe { CompletingIrp::from_raw(raw_irp) };
     complete_request(irp);
 }
 
@@ -2477,44 +2751,60 @@ fn finish(irp: CompletingIrp, priority_boost: i8) {
     let irql = kcore::irql::current();
     let at_dispatch = irql >= nk_ntabi::pcr::DISPATCH_LEVEL;
     // SAFETY: `irp` is uniquely owned by final completion.
-    unsafe {
-        let priv_opt = private(raw_irp);
-        if let Some(priv_block) = priv_opt {
-            (*priv_block).priority_boost = priority_boost;
-        }
-        // A synchronous kernel-mode request (`PendingReturned == 0`,
-        // `RequestorMode == KERNEL_MODE`, no user IOSB / async completion /
-        // completion APC) only touches non-paged kernel memory, pool, MDLs,
-        // and `KeSetEvent`, all of which are valid at `<= DISPATCH_LEVEL` on
-        // any CPU. Completing it inline guarantees `UserIosb`, buffered
-        // output, and `UserEvent` are updated before `IoCallDriver` returns
-        // even if the driver completed under a spinlock, inside a guarded
-        // region, while attached (`KeStackAttachProcess`), or from another
-        // CPU — preventing callers that do not wait on non-pending returns
-        // from popping stack-resident `KEVENT` / `IO_STATUS_BLOCK` before a
-        // deferred `IopCompleteRequest` APC runs.
-        let kernel_sync_inline = pending_returned == 0
-            && requestor_mode(raw_irp).is_kernel()
-            && priv_opt.is_none_or(|p| {
-                ((*p).flags & (USER_IOSB_IS_USER | ASYNC_COMPLETION)) == 0 && (*p).apc_routine == 0
-            });
-        let deferred_inline =
-            !at_dispatch && flags & IRP_DEFER_IO_COMPLETION != 0 && pending_returned == 0;
-        let same_thread_blocked = !at_dispatch
-            && !thread.is_null()
-            && pending_returned == 0
-            && thread == kcore::thread::current()
-            && (irql == nk_ntabi::pcr::APC_LEVEL
-                || kcore::apc::special_apcs_blocked(thread)
-                || apc_env != kcore::apc::current_environment(thread));
-        if !thread.is_null()
-            && !kernel_sync_inline
-            && !deferred_inline
-            && !same_thread_blocked
-            && let Some(priv_block) = priv_opt
-        {
-            let apc =
-                core::ptr::addr_of_mut!((*priv_block).deferred.apc).cast::<nk_ntabi::ke::KAPC>();
+    let priv_opt = unsafe { private(raw_irp) };
+    if let Some(priv_block) = priv_opt {
+        // SAFETY: `priv_block` is NK's trailing `Private` block for this completing IRP.
+        unsafe { (*priv_block).priority_boost = priority_boost };
+    }
+    // A synchronous kernel-mode request (`PendingReturned == 0`,
+    // `RequestorMode == KERNEL_MODE`, no user IOSB / async completion /
+    // completion APC) only touches non-paged kernel memory, pool, MDLs,
+    // and `KeSetEvent`, all of which are valid at `<= DISPATCH_LEVEL` on
+    // any CPU. Completing it inline guarantees `UserIosb`, buffered
+    // output, and `UserEvent` are updated before `IoCallDriver` returns
+    // even if the driver completed under a spinlock, inside a guarded
+    // region, while attached (`KeStackAttachProcess`), or from another
+    // CPU — preventing callers that do not wait on non-pending returns
+    // from popping stack-resident `KEVENT` / `IO_STATUS_BLOCK` before a
+    // deferred `IopCompleteRequest` APC runs.
+    // SAFETY: `raw_irp` is a live completing IRP.
+    let is_kernel_req = unsafe { requestor_mode(raw_irp) }.is_kernel();
+    let priv_sync_ok = priv_opt.is_none_or(|p| {
+        // SAFETY: `p` is NK's trailing `Private` block for this completing IRP.
+        let p_flags = unsafe { (*p).flags };
+        // SAFETY: `p` is NK's trailing `Private` block for this completing IRP.
+        let p_apc = unsafe { (*p).apc_routine };
+        (p_flags & (USER_IOSB_IS_USER | ASYNC_COMPLETION)) == 0 && p_apc == 0
+    });
+    let kernel_sync_inline = pending_returned == 0 && is_kernel_req && priv_sync_ok;
+    let deferred_inline =
+        !at_dispatch && flags & IRP_DEFER_IO_COMPLETION != 0 && pending_returned == 0;
+    let same_thread_blocked = !at_dispatch
+        && !thread.is_null()
+        && pending_returned == 0
+        && thread == kcore::thread::current()
+        && {
+            if irql == nk_ntabi::pcr::APC_LEVEL {
+                true
+            } else {
+                // SAFETY: `thread` equals the current running thread.
+                let blocked = unsafe { kcore::apc::special_apcs_blocked(thread) };
+                // SAFETY: `thread` equals the current running thread.
+                let cur_env = unsafe { kcore::apc::current_environment(thread) };
+                blocked || apc_env != cur_env
+            }
+        };
+    if !thread.is_null()
+        && !kernel_sync_inline
+        && !deferred_inline
+        && !same_thread_blocked
+        && let Some(priv_block) = priv_opt
+    {
+        let apc = priv_block
+            .wrapping_byte_add(core::mem::offset_of!(Private, deferred))
+            .cast::<nk_ntabi::ke::KAPC>();
+        // SAFETY: `apc` is the exclusive embedded `KAPC` slot inside `priv_block` and `thread` is live.
+        unsafe {
             kcore::apc::initialize_apc(
                 apc,
                 thread,
@@ -2525,34 +2815,45 @@ fn finish(irp: CompletingIrp, priority_boost: i8) {
                 crate::syscall::capture::PreviousMode::Kernel,
                 raw_irp.cast(),
             );
-            if kcore::apc::insert_queue_apc(
+        }
+        // SAFETY: `apc` was initialized above and `raw_irp` stays live until the APC runs or runs down.
+        let queued = unsafe {
+            kcore::apc::insert_queue_apc(
                 apc,
                 raw_irp.cast(),
                 core::ptr::null_mut(),
                 i32::from(priority_boost),
-            ) {
-                irp.leave_for_requestor();
-                return;
-            }
-        }
-        if at_dispatch
-            && !kernel_sync_inline
-            && let Some(priv_block) = priv_opt
-        {
-            // Never run Stage 2 `complete_request` (paged user copy-out, passive
-            // handles/objects) inline at DISPATCH_LEVEL, and never allocate
-            // from the pool here: reuse the embedded `WORK_QUEUE_ITEM` slot.
-            let item = core::ptr::addr_of_mut!((*priv_block).deferred.work_item)
-                .cast::<nk_ntabi::ex::WORK_QUEUE_ITEM>();
-            item.write_bytes(0, 1);
-            (*item).WorkerRoutine = DriverFn::some(deferred_complete_worker);
-            (*item).Parameter = raw_irp.cast();
-            crate::executive::work::queue_raw(item, 1 /* DelayedWorkQueue */);
+            )
+        };
+        if queued {
             irp.leave_for_requestor();
             return;
         }
-        complete_request(irp);
     }
+    if at_dispatch
+        && !kernel_sync_inline
+        && let Some(priv_block) = priv_opt
+    {
+        // Never run Stage 2 `complete_request` (paged user copy-out, passive
+        // handles/objects) inline at DISPATCH_LEVEL, and never allocate
+        // from the pool here: reuse the embedded `WORK_QUEUE_ITEM` slot.
+        let item = priv_block
+            .wrapping_byte_add(core::mem::offset_of!(Private, deferred))
+            .cast::<nk_ntabi::ex::WORK_QUEUE_ITEM>();
+        // SAFETY: `item` is the exclusive embedded `WORK_QUEUE_ITEM` slot inside `priv_block`.
+        unsafe { item.write_bytes(0, 1) };
+        // SAFETY: `item` is exclusively owned inside `priv_block`.
+        unsafe { (*item).WorkerRoutine = DriverFn::some(deferred_complete_worker) };
+        // SAFETY: `item` is exclusively owned inside `priv_block`.
+        unsafe { (*item).Parameter = raw_irp.cast() };
+        // SAFETY: `item` is initialized and `priv_block` stays live until `deferred_complete_worker` runs.
+        unsafe {
+            crate::executive::work::queue_raw(item, 1 /* DelayedWorkQueue */)
+        };
+        irp.leave_for_requestor();
+        return;
+    }
+    complete_request(irp);
 }
 
 /// Bind `irp` to the current thread and its active APC environment
@@ -2563,11 +2864,12 @@ fn finish(irp: CompletingIrp, priority_boost: i8) {
 /// `irp` is a live IRP.
 pub(crate) unsafe fn bind_current_thread(irp: *mut IRP) {
     let me = kcore::thread::current();
-    // SAFETY: per the contract; `me` is the live running thread.
-    unsafe {
-        (*irp).Thread = me.cast();
-        (*irp).ApcEnvironment = kcore::apc::current_environment(me) as i8;
-    }
+    // SAFETY: `irp` is a live IRP per caller contract.
+    unsafe { (*irp).Thread = me.cast() };
+    // SAFETY: `me` is the live current running thread.
+    let env = unsafe { kcore::apc::current_environment(me) } as i8;
+    // SAFETY: `irp` is a live IRP per caller contract.
+    unsafe { (*irp).ApcEnvironment = env };
 }
 
 /// [`IoQueueThreadIrp`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-ioqueuethreadirp):
@@ -2581,13 +2883,13 @@ pub(crate) unsafe extern "C" fn IoQueueThreadIrp(irp: *mut IRP) {
     if irp.is_null() {
         return;
     }
-    // SAFETY: per the contract.
-    unsafe {
-        if (*irp).Thread.is_null() {
-            bind_current_thread(irp);
-        }
-        enroll_thread_irp(irp, None);
+    // SAFETY: `irp` is a live IRP per caller contract.
+    if unsafe { (*irp).Thread }.is_null() {
+        // SAFETY: `irp` is a live IRP per caller contract.
+        unsafe { bind_current_thread(irp) };
     }
+    // SAFETY: `irp` is a live IRP whose `Thread` is bound.
+    unsafe { enroll_thread_irp(irp, None) };
 }
 
 /// Cancel all still-pending IRPs on `thread`'s intrusive `irp_list` (including
@@ -2600,17 +2902,19 @@ pub(crate) unsafe fn cancel_thread_irps(thread: *mut kcore::thread::Thread) {
         return;
     }
     let mut batch = CancelBatch::new();
-    // SAFETY: `thread` is live; `with_irp_list` guards its intrusive `irp_list`.
-    unsafe {
-        (&*thread).with_irp_list(|head| {
-            let mut at = (*head).Flink;
-            while !at.is_null() && at != head {
-                let irp = irp_from_thread_link(at);
-                batch.pin(irp);
-                at = (*at).Flink;
-            }
-        });
-    }
+    // SAFETY: `thread` is the live exiting `ETHREAD` per caller contract.
+    let thread_ref = unsafe { &*thread };
+    thread_ref.with_irp_list(|head| {
+        // SAFETY: `with_irp_list` guards `thread`'s intrusive `irp_list`.
+        let mut at = unsafe { (*head).Flink };
+        while !at.is_null() && at != head {
+            let irp = irp_from_thread_link(at);
+            // SAFETY: list lock keeps `irp` alive until `batch.pin` bumps `live_refs`.
+            unsafe { batch.pin(irp) };
+            // SAFETY: `at` is a live list node guarded by `with_irp_list`.
+            at = unsafe { (*at).Flink };
+        }
+    });
     let _ = batch.cancel_all();
 }
 
@@ -2639,12 +2943,14 @@ fn complete_request(completing: CompletingIrp) {
     let raw_iosb = view.user_iosb();
     let status = result.Status;
     // Read before the requestor is told: it may free the IRP then.
-    // SAFETY: `irp` is live until `free(irp)` below.
+    // SAFETY: `irp` is live until `completing.free()` below.
+    let req_is_user = unsafe { requestor_mode(irp) }.is_user();
+    // SAFETY: `irp` is live until `completing.free()` below.
+    let priv_opt = unsafe { private(irp) };
     let (
         room,
         keeps,
         user_iosb,
-        req_is_user,
         signal_file_event,
         async_completion,
         held_file,
@@ -2659,49 +2965,76 @@ fn complete_request(completing: CompletingIrp) {
         priv_user_iosb_raw,
         user_iosb_captured,
         target_proc,
-    ) = unsafe {
-        match private(irp) {
-            Some(private) => (
-                ((*private).flags & ROOM_KNOWN != 0).then_some((*private).room),
-                (*private).flags & REQUESTOR_KEEPS != 0,
-                (*private).flags & USER_IOSB_IS_USER != 0,
-                requestor_mode(irp).is_user(),
-                (*private).flags & SIGNAL_FILE_EVENT != 0,
-                (*private).flags & ASYNC_COMPLETION != 0,
-                (*private).held_file,
-                (*private).held_event,
-                (*private).held_thread,
-                (*private).apc_routine,
-                (*private).apc_context,
-                (*private).user_event_raw,
-                (*private).user_buffer,
-                (*private).flags & USER_BUF_CAPTURED != 0,
-                (*private).user_iosb.take(),
-                (*private).user_iosb_raw,
-                (*private).flags & USER_IOSB_CAPTURED != 0,
-                (*private).target_process.take(),
-            ),
-            None => (
-                None,
-                false,
-                false,
-                requestor_mode(irp).is_user(),
-                false,
-                false,
-                core::ptr::null_mut(),
-                core::ptr::null_mut(),
-                core::ptr::null_mut(),
-                0,
-                0,
-                0,
-                None,
-                false,
-                None,
-                core::ptr::null_mut(),
-                false,
-                None,
-            ),
+        boost,
+    ) = match priv_opt {
+        Some(p) => {
+            // SAFETY: `p` is NK's trailing `Private` block for this completing IRP.
+            let p_flags = unsafe { (*p).flags };
+            // SAFETY: `p` is NK's trailing `Private` block for this completing IRP.
+            let p_room = unsafe { (*p).room };
+            // SAFETY: `p` is NK's trailing `Private` block for this completing IRP.
+            let p_held_file = unsafe { (*p).held_file };
+            // SAFETY: `p` is NK's trailing `Private` block for this completing IRP.
+            let p_held_event = unsafe { (*p).held_event };
+            // SAFETY: `p` is NK's trailing `Private` block for this completing IRP.
+            let p_held_thread = unsafe { (*p).held_thread };
+            // SAFETY: `p` is NK's trailing `Private` block for this completing IRP.
+            let p_apc_routine = unsafe { (*p).apc_routine };
+            // SAFETY: `p` is NK's trailing `Private` block for this completing IRP.
+            let p_apc_context = unsafe { (*p).apc_context };
+            // SAFETY: `p` is NK's trailing `Private` block for this completing IRP.
+            let p_user_event_raw = unsafe { (*p).user_event_raw };
+            // SAFETY: `p` is NK's trailing `Private` block for this completing IRP.
+            let p_user_buf = unsafe { (*p).user_buffer };
+            // SAFETY: `user_iosb` is exclusively owned by final completion.
+            let p_user_iosb = unsafe { (*p).user_iosb.take() };
+            // SAFETY: `p` is NK's trailing `Private` block for this completing IRP.
+            let p_user_iosb_raw = unsafe { (*p).user_iosb_raw };
+            // SAFETY: `target_process` is exclusively owned by final completion.
+            let p_target_proc = unsafe { (*p).target_process.take() };
+            // SAFETY: `p` is NK's trailing `Private` block for this completing IRP.
+            let p_boost = i32::from(unsafe { (*p).priority_boost });
+            (
+                (p_flags & ROOM_KNOWN != 0).then_some(p_room),
+                p_flags & REQUESTOR_KEEPS != 0,
+                p_flags & USER_IOSB_IS_USER != 0,
+                p_flags & SIGNAL_FILE_EVENT != 0,
+                p_flags & ASYNC_COMPLETION != 0,
+                p_held_file,
+                p_held_event,
+                p_held_thread,
+                p_apc_routine,
+                p_apc_context,
+                p_user_event_raw,
+                p_user_buf,
+                p_flags & USER_BUF_CAPTURED != 0,
+                p_user_iosb,
+                p_user_iosb_raw,
+                p_flags & USER_IOSB_CAPTURED != 0,
+                p_target_proc,
+                p_boost,
+            )
         }
+        None => (
+            None,
+            false,
+            false,
+            false,
+            false,
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+            0,
+            0,
+            0,
+            None,
+            false,
+            None,
+            core::ptr::null_mut(),
+            false,
+            None,
+            0,
+        ),
     };
     // Keep any tracked thread reference alive until after user copy-out
     // and APC delivery so `irp_thread` cannot be freed mid-completion.
@@ -2766,14 +3099,9 @@ fn complete_request(completing: CompletingIrp) {
                     }
                     if !req_is_user {
                         if count > 0 {
+                            let dst = view.user_buffer().cast::<u8>();
                             // SAFETY: kernel-mode caller buffer is valid for `count` bytes.
-                            unsafe {
-                                core::ptr::copy_nonoverlapping(
-                                    buffer,
-                                    (*irp).UserBuffer.cast::<u8>(),
-                                    count,
-                                );
-                            }
+                            unsafe { core::ptr::copy_nonoverlapping(buffer, dst, count) };
                         }
                     } else if can_copy_user && count > 0 {
                         let dst_range = if user_buf_captured {
@@ -2862,99 +3190,108 @@ fn complete_request(completing: CompletingIrp) {
     } else {
         raw_iosb
     };
-    // SAFETY: `completing` owns final completion; signal completion and release `irp` and held refs.
-    unsafe {
-        let event = (*irp).UserEvent;
-        let orig_file = (*irp).OriginalFileObject;
-        let (fo_flags, comp_ctx) = if !orig_file.is_null() {
-            let ctx = (*orig_file)
-                .CompletionContext
-                .load(Ordering::Acquire)
-                .cast::<IO_COMPLETION_CONTEXT>();
-            let fl = (*orig_file).Flags.load(Ordering::Acquire);
-            (fl, ctx)
-        } else {
-            (0, core::ptr::null_mut())
-        };
-        let orig_file_ev = if !orig_file.is_null() {
-            &raw mut (*orig_file).Event
-        } else {
-            core::ptr::null_mut()
-        };
-        let file_event = if signal_file_event && (fo_flags & FO_SKIP_SET_EVENT) == 0 {
-            orig_file_ev
-        } else {
-            core::ptr::null_mut()
-        };
-        let boost = private(irp)
-            .map(|p| i32::from((*p).priority_boost))
-            .unwrap_or(0);
-        if !keeps {
-            completing.free();
-        } else {
-            completing.leave_for_requestor();
+    let event = view.user_event();
+    // SAFETY: `irp` is live until `completing.free()` below.
+    let orig_file = unsafe { (*irp).OriginalFileObject };
+    let (fo_flags, comp_ctx) = if !orig_file.is_null() {
+        // SAFETY: `orig_file` is kept live by `held_file` or caller until completion signals.
+        let ctx = unsafe { (*orig_file).CompletionContext.load(Ordering::Acquire) }
+            .cast::<IO_COMPLETION_CONTEXT>();
+        // SAFETY: `orig_file` is live; `Flags` is atomic.
+        let fl = unsafe { (*orig_file).Flags.load(Ordering::Acquire) };
+        (fl, ctx)
+    } else {
+        (0, core::ptr::null_mut())
+    };
+    let orig_file_ev = if !orig_file.is_null() {
+        orig_file
+            .wrapping_byte_add(core::mem::offset_of!(FILE_OBJECT, Event))
+            .cast::<KEVENT>()
+    } else {
+        core::ptr::null_mut()
+    };
+    let file_event = if signal_file_event && (fo_flags & FO_SKIP_SET_EVENT) == 0 {
+        orig_file_ev
+    } else {
+        core::ptr::null_mut()
+    };
+    if !keeps {
+        completing.free();
+    } else {
+        completing.leave_for_requestor();
+    }
+    // Post to the file object's associated I/O completion port when
+    // configured (no APC routine, non-null APC context, event low bit clear).
+    if !sync_error_async
+        && !comp_ctx.is_null()
+        && apc_routine == 0
+        && apc_context != 0
+        && (user_event_raw & 1) == 0
+        && (pending_returned || (fo_flags & FO_SKIP_COMPLETION_PORT) == 0)
+    {
+        // SAFETY: `comp_ctx` is a live `IO_COMPLETION_CONTEXT` attached to `orig_file`.
+        let port = unsafe { (*comp_ctx).Port };
+        // SAFETY: `comp_ctx` is a live `IO_COMPLETION_CONTEXT` attached to `orig_file`.
+        let key = unsafe { (*comp_ctx).Key };
+        // SAFETY: `port` came from `orig_file`'s `IO_COMPLETION_CONTEXT` and is verified by `borrow_verified`.
+        if let Some(iocp) = unsafe {
+            crate::object::object::ObRef::<super::completion::IoCompletion>::borrow_verified(
+                port.cast(),
+            )
+        } {
+            let _ = iocp.post(key.addr(), apc_context, result.Status, result.Information);
         }
-        // Post to the file object's associated I/O completion port when
-        // configured (no APC routine, non-null APC context, event low bit clear).
-        if !sync_error_async
-            && !comp_ctx.is_null()
-            && apc_routine == 0
-            && apc_context != 0
-            && (user_event_raw & 1) == 0
-            && (pending_returned || (fo_flags & FO_SKIP_COMPLETION_PORT) == 0)
-        {
-            let port = (*comp_ctx).Port;
-            let key = (*comp_ctx).Key;
-            if let Some(iocp) =
-                crate::object::object::ObRef::<super::completion::IoCompletion>::borrow_verified(
-                    port.cast(),
-                )
-            {
-                let _ = iocp.post(key.addr(), apc_context, result.Status, result.Information);
-            }
-        } else if !sync_error_async
-            && apc_routine != 0
-            && !irp_thread.is_null()
-            && !(&*irp_thread.cast::<kcore::thread::Thread>()).is_terminating()
-        {
+    } else if !sync_error_async && apc_routine != 0 && !irp_thread.is_null() {
+        // SAFETY: `irp_thread` stays pinned by `tracked_thread_ref` / `held_thread`.
+        let terminating = unsafe { &*irp_thread.cast::<kcore::thread::Thread>() }.is_terminating();
+        if !terminating {
             let (apc_mode, apc_boost) = if req_is_user {
                 (crate::syscall::capture::PreviousMode::User, 0)
             } else {
                 (crate::syscall::capture::PreviousMode::Kernel, boost)
             };
-            let _ = kcore::apc::queue_normal_apc_to_thread(
-                irp_thread.cast(),
-                core::ptr::with_exposed_provenance_mut(apc_routine),
-                core::ptr::with_exposed_provenance_mut(apc_context),
-                user_iosb_ptr.cast(),
-                core::ptr::null_mut(),
-                apc_mode,
-                apc_boost,
-            );
+            // SAFETY: `irp_thread` is live and pinned; `apc_routine` and `apc_context` were supplied by the requestor.
+            let _ = unsafe {
+                kcore::apc::queue_normal_apc_to_thread(
+                    irp_thread.cast(),
+                    core::ptr::with_exposed_provenance_mut(apc_routine),
+                    core::ptr::with_exposed_provenance_mut(apc_context),
+                    user_iosb_ptr.cast(),
+                    core::ptr::null_mut(),
+                    apc_mode,
+                    apc_boost,
+                )
+            };
         }
-        if !sync_error_async && !file_event.is_null() && file_event != event {
-            kcore::wait::set_event_raw(file_event, boost);
-        }
-        if !sync_error_async
-            && !event.is_null()
-            && (event != orig_file_ev || (fo_flags & FO_SKIP_SET_EVENT) == 0)
-        {
-            // Last: from here a requestor that keeps its IRP may free
-            // it, and one that does not may let go of the event.
-            kcore::wait::set_event_raw(event, boost);
-        }
-        if !tracked_thread_ref.is_null() {
-            crate::object::object::dereference(tracked_thread_ref);
-        }
-        if !held_thread.is_null() {
-            crate::object::object::dereference(held_thread);
-        }
-        if !held_event.is_null() {
-            crate::object::object::dereference(held_event);
-        }
-        if !held_file.is_null() {
-            crate::object::object::dereference(held_file.cast());
-        }
+    }
+    if !sync_error_async && !file_event.is_null() && file_event != event {
+        // SAFETY: `file_event` points to `orig_file`'s embedded `KEVENT`, kept live by `held_file`.
+        unsafe { kcore::wait::set_event_raw(file_event, boost) };
+    }
+    if !sync_error_async
+        && !event.is_null()
+        && (event != orig_file_ev || (fo_flags & FO_SKIP_SET_EVENT) == 0)
+    {
+        // Last: from here a requestor that keeps its IRP may free
+        // it, and one that does not may let go of the event.
+        // SAFETY: `event` is the requestor's live `KEVENT`, kept alive until signalled here.
+        unsafe { kcore::wait::set_event_raw(event, boost) };
+    }
+    if !tracked_thread_ref.is_null() {
+        // SAFETY: releasing the tracked thread OB reference returned by `untrack_irp_keep_thread`.
+        unsafe { crate::object::object::dereference(tracked_thread_ref) };
+    }
+    if !held_thread.is_null() {
+        // SAFETY: releasing the async `held_thread` OB reference taken in `set_async_completion`.
+        unsafe { crate::object::object::dereference(held_thread) };
+    }
+    if !held_event.is_null() {
+        // SAFETY: releasing the async `held_event` OB reference transferred to `set_async_completion`.
+        unsafe { crate::object::object::dereference(held_event) };
+    }
+    if !held_file.is_null() {
+        // SAFETY: releasing the async `held_file` OB reference transferred to `set_async_completion`.
+        unsafe { crate::object::object::dereference(held_file.cast()) };
     }
 }
 
@@ -2974,19 +3311,22 @@ fn complete_paging(irp: CompletingIrp) -> Result<(), CompletingIrp> {
     let status = view.io_status();
     let event = view.user_event();
     // SAFETY: `irp` is uniquely owned by final completion.
-    let keeps = unsafe { private(irp.as_ptr()).is_some_and(|p| (*p).flags & REQUESTOR_KEEPS != 0) };
+    let priv_opt = unsafe { private(irp.as_ptr()) };
+    let keeps = priv_opt.is_some_and(|p| {
+        // SAFETY: `p` is NK's trailing `Private` block for this completing IRP.
+        let p_flags = unsafe { (*p).flags };
+        p_flags & REQUESTOR_KEEPS != 0
+    });
     view.clear_mdl_address();
     if keeps {
         irp.leave_for_requestor();
     } else {
         irp.free();
     }
-    // SAFETY: a paging request's status block and event are the requestor's,
-    // live until the event is signalled.
-    unsafe {
-        iosb.write(status);
-        kcore::wait::set_event_raw(event, 0);
-    }
+    // SAFETY: a paging request's status block stays live until its completion event is signalled.
+    unsafe { iosb.write(status) };
+    // SAFETY: a paging request's event stays live until signalled here.
+    unsafe { kcore::wait::set_event_raw(event, 0) };
     Ok(())
 }
 
@@ -3002,13 +3342,12 @@ fn complete_associated(irp: CompletingIrp) -> Result<(), CompletingIrp> {
     }
     let master = view.system_buffer().cast::<IRP>();
     super::mdl::release_chain(&view);
-    // SAFETY: `irp` is uniquely owned by completion; `master` lives until its
-    // associated-IRP count reaches zero.
-    unsafe {
-        irp.free();
-        if irp_count(master).fetch_sub(1, Ordering::AcqRel) == 1 {
-            complete(master, 0);
-        }
+    irp.free();
+    // SAFETY: `master` stays live until its associated-IRP count reaches zero.
+    let prev = unsafe { irp_count(master) }.fetch_sub(1, Ordering::AcqRel);
+    if prev == 1 {
+        // SAFETY: this was the last associated IRP, so completion now owns `master`.
+        unsafe { complete(master, 0) };
     }
     Ok(())
 }
@@ -3019,9 +3358,11 @@ fn complete_associated(irp: CompletingIrp) -> Result<(), CompletingIrp> {
 /// # Safety
 /// `master` is a live IRP that is a master of associated requests.
 unsafe fn irp_count<'a>(master: *mut IRP) -> &'a core::sync::atomic::AtomicI32 {
-    // SAFETY: per the contract; drivers change the count with
-    // interlocked operations too.
-    unsafe { core::sync::atomic::AtomicI32::from_ptr((&raw mut (*master).SystemBuffer).cast()) }
+    let slot = master
+        .wrapping_byte_add(core::mem::offset_of!(IRP, SystemBuffer))
+        .cast::<i32>();
+    // SAFETY: `master` is a live master IRP; drivers also update `IrpCount` with interlocked ops.
+    unsafe { core::sync::atomic::AtomicI32::from_ptr(slot) }
 }
 
 fn make_associated_irp(master: &DrvIrp<'_>, stack_size: i8) -> *mut IRP {
@@ -3033,17 +3374,29 @@ fn make_associated_irp(master: &DrvIrp<'_>, stack_size: i8) -> *mut IRP {
         return irp;
     }
     let master_raw = master.as_ptr();
-    // SAFETY: `irp` is a fresh IRP and `master` is a live `DrvIrp`.
-    unsafe {
-        let view = DrvIrp::from_driver(irp);
-        view.set_flags(IRP_ASSOCIATED_IRP);
-        view.set_system_buffer(master_raw.cast());
-        (*irp).Thread = (*master_raw).Thread;
-        (*irp).ApcEnvironment = (*master_raw).ApcEnvironment;
-        (*irp).RequestorMode = (*master_raw).RequestorMode;
-        if let (Some(mp), Some(ap)) = (private(master_raw), private(irp)) {
-            (*ap).flags |= (*mp).flags & (REQUESTOR_MODE_SET | REQUESTOR_IS_USER);
-        }
+    // SAFETY: `irp` was just allocated by `alloc`.
+    let view = unsafe { DrvIrp::from_driver(irp) };
+    view.set_flags(IRP_ASSOCIATED_IRP);
+    // SAFETY: `master_raw` is a live master IRP for this associated IRP.
+    unsafe { view.set_system_buffer(master_raw.cast()) };
+    let master_thread = master.thread();
+    let master_env = master.apc_environment();
+    let master_mode = master.requestor_mode_raw();
+    // SAFETY: `irp` is freshly allocated and exclusively owned here.
+    unsafe { (*irp).Thread = master_thread };
+    // SAFETY: `irp` is freshly allocated and exclusively owned here.
+    unsafe { (*irp).ApcEnvironment = master_env };
+    // SAFETY: `irp` is freshly allocated and exclusively owned here.
+    unsafe { (*irp).RequestorMode = master_mode };
+    // SAFETY: `master_raw` is a live `IRP`.
+    let mp_opt = unsafe { private(master_raw) };
+    // SAFETY: `irp` is a live freshly allocated `IRP`.
+    let ap_opt = unsafe { private(irp) };
+    if let (Some(mp), Some(ap)) = (mp_opt, ap_opt) {
+        // SAFETY: `mp` is `master`'s live `Private` block.
+        let mode_bits = unsafe { (*mp).flags } & (REQUESTOR_MODE_SET | REQUESTOR_IS_USER);
+        // SAFETY: `ap` is the fresh exclusively owned `Private` block of `irp`.
+        unsafe { (*ap).flags |= mode_bits };
     }
     irp
 }
@@ -3094,22 +3447,24 @@ pub(crate) unsafe extern "C" fn IoMakeAssociatedIrpEx(
 /// # Safety
 /// `irp` must have no remaining references or cancellers.
 unsafe fn free_now(irp: *mut IRP) {
-    // SAFETY: per the contract; clearing Type makes a stale pointer fail
-    // the check in `IofCompleteRequest`. The IRP's extension block, if
-    // it has one, goes with it.
-    unsafe {
-        let view = DrvIrp::from_driver(irp);
-        if let Some(p) = private(irp) {
-            drop((
-                (*p).user_iosb.take(),
-                (*p).target_process.take(),
-                (*p).owned_mdl.take(),
-            ));
-        }
-        release_all_completion_ex(&view);
-        super::irpext::freed(&view);
-        (*irp).Type = 0;
+    // Clearing `Type` makes a stale pointer fail the check in `IofCompleteRequest`.
+    // The IRP's extension block, if it has one, goes with it.
+    // SAFETY: `irp` has no remaining references or cancellers.
+    let view = unsafe { DrvIrp::from_driver(irp) };
+    // SAFETY: `irp` is exclusively owned by `free_now`.
+    if let Some(p) = unsafe { private(irp) } {
+        // SAFETY: `p` is uniquely owned by `free_now`.
+        let user_iosb = unsafe { (*p).user_iosb.take() };
+        // SAFETY: `p` is uniquely owned by `free_now`.
+        let target_proc = unsafe { (*p).target_process.take() };
+        // SAFETY: `p` is uniquely owned by `free_now`.
+        let owned_mdl = unsafe { (*p).owned_mdl.take() };
+        drop((user_iosb, target_proc, owned_mdl));
     }
+    release_all_completion_ex(&view);
+    super::irpext::freed(&view);
+    // SAFETY: `irp` is exclusively owned and about to be freed.
+    unsafe { (*irp).Type = 0 };
     // SAFETY: pool block is uniquely owned and no longer referenced.
     if let Err(e) = unsafe { pool::free(irp.cast()) } {
         debug::bugcheck(format_args!("freeing IRP {irp:p}: {e:?}"));
@@ -3122,16 +3477,21 @@ unsafe fn free_now(irp: *mut IRP) {
 /// # Safety
 /// `irp` must be an NK-allocated IRP no longer used by its owner.
 pub(crate) unsafe fn free(irp: *mut IRP) {
-    // SAFETY: per the contract.
-    unsafe {
-        untrack_irp(irp);
-        let should_free = match private(irp) {
-            Some(p) => (*p).live_refs.fetch_sub(1, Ordering::AcqRel) <= 1,
-            None => true,
-        };
-        if should_free {
-            free_now(irp);
+    // SAFETY: `irp` is a live NK-allocated IRP no longer used by its owner.
+    unsafe { untrack_irp(irp) };
+    // SAFETY: `irp` is live until its last `live_refs` reference is dropped below.
+    let priv_opt = unsafe { private(irp) };
+    let should_free = match priv_opt {
+        Some(p) => {
+            // SAFETY: `live_refs` is an atomic field inside `p`.
+            let prev = unsafe { (*p).live_refs.fetch_sub(1, Ordering::AcqRel) };
+            prev <= 1
         }
+        None => true,
+    };
+    if should_free {
+        // SAFETY: all references on `irp` have been released.
+        unsafe { free_now(irp) };
     }
 }
 
@@ -3150,13 +3510,12 @@ pub(crate) extern "C" fn IoAllocateIrp(stack_size: i8, _charge_quota: u8) -> *mu
 /// # Safety
 /// `irp` is an IRP from `IoAllocateIrp` that no driver still holds.
 pub(crate) unsafe extern "C" fn IoFreeIrp(irp: *mut IRP) {
-    // SAFETY: per the contract.
-    unsafe {
-        if (*irp).Type != IO_TYPE_IRP {
-            debug::bugcheck(format_args!("IoFreeIrp: {irp:p} is not an IRP"));
-        }
-        free(irp);
+    // SAFETY: `irp` is a live IRP per caller contract.
+    if unsafe { (*irp).Type } != IO_TYPE_IRP {
+        debug::bugcheck(format_args!("IoFreeIrp: {irp:p} is not an IRP"));
     }
+    // SAFETY: `irp` is an NK-allocated IRP no longer held by any driver.
+    unsafe { free(irp) };
 }
 
 /// [`IoInitializeIrp`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-ioinitializeirp):
@@ -3193,8 +3552,10 @@ pub(crate) unsafe extern "C" fn IoReuseIrp(irp: *mut IRP, status: NTSTATUS) {
     let kept = view.allocation_flags() & REUSE_KEEPS;
     release_all_completion_ex(&view);
     let extension = super::irpext::before_reuse(&view);
-    // SAFETY: per the contract; `irp` is owned by caller for reuse.
-    unsafe { init(irp, (*irp).Size, view.stack_count(), true) };
+    // SAFETY: `irp` is a live IRP owned by caller for reuse.
+    let size = unsafe { (*irp).Size };
+    // SAFETY: `irp` is owned by caller for reuse and writable for `size` bytes.
+    unsafe { init(irp, size, view.stack_count(), true) };
     view.set_allocation_flags(kept);
     super::irpext::after_reuse(&view, extension);
     view.set_status(status);
@@ -3216,12 +3577,12 @@ pub(crate) unsafe extern "C" fn IoCleanupIrp(irp: *mut IRP) {
     if view.irp_type() != IO_TYPE_IRP {
         return;
     }
-    // SAFETY: per the contract; detaching from tracking lists and clearing `Private`.
-    unsafe {
-        untrack_irp(irp);
-        if let Some(p) = private(irp) {
-            (*p).clear_targets();
-        }
+    // SAFETY: `irp` is exclusively owned by caller during cleanup.
+    unsafe { untrack_irp(irp) };
+    // SAFETY: `irp` is exclusively owned by caller during cleanup.
+    if let Some(p) = unsafe { private(irp) } {
+        // SAFETY: `p` is NK's trailing `Private` block for this cleaned-up IRP.
+        unsafe { (*p).clear_targets() };
     }
     release_all_completion_ex(&view);
     super::irpext::freed(&view);
@@ -3239,25 +3600,28 @@ const REUSE_KEEPS: u8 = 0x6D;
 pub(crate) fn requestor_process(view: &DrvIrp<'_>) -> *mut crate::process::process::Process {
     use nk_ntabi::thread as thread_layout;
     let irp = view.as_ptr();
-    // SAFETY: `view` guarantees `irp` is a live IRP; its `Thread` (when non-null) is live.
-    unsafe {
-        if (*irp).Flags & IRP_ISSUING_PROCESS_IN_OVERLAY != 0 {
-            return ((*irp).Overlay[0] as usize & !7) as *mut crate::process::process::Process;
-        }
-        let thread = (*irp).Thread.cast::<u8>();
-        if thread.is_null() {
-            return core::ptr::null_mut();
-        }
-        let process = match (*irp).ApcEnvironment {
-            ORIGINAL_APC_ENVIRONMENT => thread_layout::PROCESS,
-            ATTACHED_APC_ENVIRONMENT => thread_layout::APC_STATE_PROCESS,
-            _ => return core::ptr::null_mut(),
-        };
-        thread
-            .add(process)
-            .cast::<*mut crate::process::process::Process>()
-            .read()
+    if view.flags() & IRP_ISSUING_PROCESS_IN_OVERLAY != 0 {
+        let ov_slot = irp
+            .wrapping_byte_add(core::mem::offset_of!(IRP, Overlay))
+            .cast::<u64>();
+        // SAFETY: `view` guarantees `irp` is a live `IRP`.
+        let word = unsafe { ov_slot.read() };
+        return (word as usize & !7) as *mut crate::process::process::Process;
     }
+    let thread = view.thread().cast::<u8>();
+    if thread.is_null() {
+        return core::ptr::null_mut();
+    }
+    let process = match view.apc_environment() {
+        ORIGINAL_APC_ENVIRONMENT => thread_layout::PROCESS,
+        ATTACHED_APC_ENVIRONMENT => thread_layout::APC_STATE_PROCESS,
+        _ => return core::ptr::null_mut(),
+    };
+    let proc_slot = thread
+        .wrapping_add(process)
+        .cast::<*mut crate::process::process::Process>();
+    // SAFETY: `thread` is a live `KTHREAD` whose `Process`/`ApcState.Process` slot is readable.
+    unsafe { proc_slot.read() }
 }
 
 /// [`IoGetRequestorProcess`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-iogetrequestorprocess):
@@ -3457,24 +3821,29 @@ pub(crate) unsafe fn install_cancel_routine(
     irp: *mut IRP,
     routine: DRIVER_CANCEL,
 ) -> CancelInstall {
-    // SAFETY: `irp` is a live IRP; `CancelRoutine` and `Cancel` are atomic fields.
+    // SeqCst: pairs with `IoCancelIrp`'s store(Cancel)/swap(CancelRoutine) Dekker.
+    // SAFETY: `irp` is a live IRP; `CancelRoutine` is atomic.
     unsafe {
-        // SeqCst: pairs with `IoCancelIrp`'s store(Cancel)/swap(CancelRoutine) Dekker.
         (*irp)
             .CancelRoutine
             .swap(routine as *mut core::ffi::c_void, Ordering::SeqCst);
+    }
+    // SeqCst: pairs with `IoCancelIrp`'s store(Cancel)/swap(CancelRoutine) Dekker.
+    // SAFETY: `irp` is a live IRP; `Cancel` is atomic.
+    let cancelled = unsafe { (*irp).Cancel.load(Ordering::SeqCst) } != 0;
+    if cancelled {
         // SeqCst: pairs with `IoCancelIrp`'s store(Cancel)/swap(CancelRoutine) Dekker.
-        if (*irp).Cancel.load(Ordering::SeqCst) != 0
-            && !(*irp)
+        // SAFETY: `irp` is a live IRP; `CancelRoutine` is atomic.
+        let prev = unsafe {
+            (*irp)
                 .CancelRoutine
                 .swap(core::ptr::null_mut(), Ordering::SeqCst)
-                .is_null()
-        {
-            CancelInstall::AlreadyCancelled
-        } else {
-            CancelInstall::Installed
+        };
+        if !prev.is_null() {
+            return CancelInstall::AlreadyCancelled;
         }
     }
+    CancelInstall::Installed
 }
 
 /// Atomically clear `irp`'s cancel routine to reclaim ownership for normal
@@ -3505,40 +3874,47 @@ pub(crate) unsafe fn clear_cancel_routine(irp: *mut IRP) -> bool {
 pub(crate) unsafe fn cancel_irp(irp: *mut IRP) -> bool {
     let call_target = {
         let lock = CancelLock::acquire();
-        // SAFETY: caller guarantees `irp` is live for the duration of the call.
-        unsafe {
-            // The flag, then the routine; whoever makes a request
-            // cancellable installs the routine, then reads the flag. Both
-            // orders must be seen by both sides: sequentially consistent
-            // operations (`doc/design/io.md`).
-            // SeqCst: pairs with cancel-routine installers' swap(CancelRoutine)/load(Cancel) Dekker.
-            (*irp).Cancel.store(1, Ordering::SeqCst);
-            // Taken out in one step: the driver takes it out the same way
-            // when it means to complete the request itself.
-            let routine = (*irp)
-                .CancelRoutine
-                .swap(core::ptr::null_mut(), Ordering::SeqCst);
-            if routine.is_null() {
-                drop(lock);
-                return false;
-            }
-            if (*irp).CurrentLocation > (*irp).StackCount + 1 {
-                debug::bugcheck(format_args!(
-                    "0x00000048 CANCEL_STATE_IN_COMPLETED_IRP: IRP {irp:p} was completed with its \
-                     cancel routine still set"
-                ));
-            }
-            (*irp).CancelIrql = lock.into_raw_irql();
-            // The cancel lock and the IRQL it raised are the routine's to
-            // give back; nothing else is held across it. Avoid reading past the
-            // stack location array if `CurrentLocation == StackCount + 1`.
-            let device = if (*irp).CurrentLocation <= (*irp).StackCount {
-                (*(*irp).CurrentStackLocation).DeviceObject
-            } else {
-                core::ptr::null_mut()
-            };
-            (routine.addr(), device.addr())
+        // The flag, then the routine; whoever makes a request
+        // cancellable installs the routine, then reads the flag. Both
+        // orders must be seen by both sides: sequentially consistent
+        // operations (`doc/design/io.md`).
+        // SeqCst: pairs with cancel-routine installers' swap(CancelRoutine)/load(Cancel) Dekker.
+        // SAFETY: `irp` is live for the duration of the call; `Cancel` is atomic.
+        unsafe { (*irp).Cancel.store(1, Ordering::SeqCst) };
+        // Taken out in one step: the driver takes it out the same way
+        // when it means to complete the request itself.
+        let null = core::ptr::null_mut();
+        // SeqCst: pairs with cancel-routine installers' swap(CancelRoutine)/load(Cancel) Dekker.
+        // SAFETY: `irp` is live for the duration of the call; `CancelRoutine` is atomic.
+        let routine = unsafe { (*irp).CancelRoutine.swap(null, Ordering::SeqCst) };
+        if routine.is_null() {
+            drop(lock);
+            return false;
         }
+        // SAFETY: `irp` is live for the duration of the call.
+        let cur_loc = unsafe { (*irp).CurrentLocation };
+        // SAFETY: `irp` is live for the duration of the call.
+        let stack_count = unsafe { (*irp).StackCount };
+        if cur_loc > stack_count + 1 {
+            debug::bugcheck(format_args!(
+                "0x00000048 CANCEL_STATE_IN_COMPLETED_IRP: IRP {irp:p} was completed with its \
+                 cancel routine still set"
+            ));
+        }
+        // SAFETY: `irp` is live and `lock` holds `CancelLock`.
+        unsafe { (*irp).CancelIrql = lock.into_raw_irql() };
+        // The cancel lock and the IRQL it raised are the routine's to
+        // give back; nothing else is held across it. Avoid reading past the
+        // stack location array if `CurrentLocation == StackCount + 1`.
+        let device = if cur_loc <= stack_count {
+            // SAFETY: `cur_loc <= stack_count` guarantees `CurrentStackLocation` is in-bounds.
+            let cur_stack = unsafe { (*irp).CurrentStackLocation };
+            // SAFETY: `cur_stack` is a live `IO_STACK_LOCATION` within `irp`.
+            unsafe { (*cur_stack).DeviceObject }
+        } else {
+            core::ptr::null_mut()
+        };
+        (routine.addr(), device.addr())
     };
     // SAFETY: `CancelLock` was transferred via `CancelIrql` above.
     unsafe {
