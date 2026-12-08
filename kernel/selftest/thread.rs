@@ -1247,13 +1247,26 @@ pub(super) fn system_affinity_test() -> Result<u32, &'static str> {
 /// Returns the processor it ran on.
 pub(super) fn steal_behind_test() -> Result<u32, &'static str> {
     use crate::kcore::wait;
+    // Run in the real-time band (`>= 16`) so anti-starvation priority aging
+    // (`age_starved_ready`, which skips `level >= 15`) cannot boost `pinned`
+    // out of the queue head and mask a broken non-head steal scan.
+    const WAIT_PRIO: u8 = 16;
+    static PINNED_RAN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+    struct RestorePriority(u8);
+    impl Drop for RestorePriority {
+        fn drop(&mut self) {
+            let _ = CurrentThread::current().set_priority(self.0);
+        }
+    }
     fn spinner(_: usize) {
         RUNNER_ON.store(pcr::current_processor(), Ordering::Release);
         while !STOP.load(Ordering::Acquire) {
             core::hint::spin_loop();
         }
     }
-    fn pinned(_: usize) {}
+    fn pinned(_: usize) {
+        PINNED_RAN.store(true, Ordering::Release);
+    }
     fn free(_: usize) {
         RAN.store(pcr::current_processor() + 1, Ordering::Release);
     }
@@ -1263,32 +1276,35 @@ pub(super) fn steal_behind_test() -> Result<u32, &'static str> {
         return Ok(0);
     }
     let before = count();
+    let _restore = RestorePriority(CurrentThread::current().set_priority(WAIT_PRIO));
     let me = pcr::current_processor() as usize;
     let there = (me + 1) % processors;
     STOP.store(false, Ordering::Release);
+    PINNED_RAN.store(false, Ordering::Release);
     RAN.store(0, Ordering::Release);
     RUNNER_ON.store(u32::MAX, Ordering::Release);
-    create(spinner, 0, NORMAL_PRIORITY + 1, 1 << there)?;
+    create(spinner, 0, WAIT_PRIO + 1, 1 << there)?;
     while RUNNER_ON.load(Ordering::Acquire) == u32::MAX {
         core::hint::spin_loop();
     }
     // Both wait behind the spinner, the pinned one first. The second
     // may run here as well, but this processor is busy with this
     // thread, so it is queued there, where it would rather be.
-    let made = create(pinned, 0, NORMAL_PRIORITY, 1 << there)
-        .and_then(|_| create_unstarted(free, 0, NORMAL_PRIORITY, 1 << there | 1 << me));
+    let made = create(pinned, 0, WAIT_PRIO, 1 << there)
+        .and_then(|_| create_unstarted(free, 0, WAIT_PRIO, 1 << there | 1 << me));
     let waited = match &made {
         Ok(thread) => {
             let _ = thread.set_ideal_processor(there as u32);
             thread.begin();
             let queued_there = queued_on_processor(thread) == Some(there);
             // SAFETY: `thread` owns a live thread reference.
-            let status = unsafe { wait::wait(Some(thread.as_ptr().cast()), Some(-100_000_000)) };
+            let status = unsafe { wait::wait(Some(thread.as_ptr().cast()), Some(-20_000_000)) };
             Ok((queued_there, status))
         }
         Err(e) => Err(*e),
     };
     let ran = RAN.load(Ordering::Acquire);
+    let pinned_ran_early = PINNED_RAN.load(Ordering::Acquire);
     STOP.store(true, Ordering::Release);
     if let Ok(thread) = made {
         // SAFETY: `thread` owns a live thread reference; it has run by now or
@@ -1302,6 +1318,9 @@ pub(super) fn steal_behind_test() -> Result<u32, &'static str> {
     let (queued_there, status) = waited?;
     if !queued_there {
         return Err("the thread was not queued behind the pinned one on the busy processor");
+    }
+    if pinned_ran_early {
+        return Err("the pinned thread ran before the spinner stopped");
     }
     if status != wait::STATUS_SUCCESS || ran != me as u32 + 1 {
         return Err("an idle processor left a thread it may run waiting behind one it may not run");

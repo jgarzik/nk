@@ -2,7 +2,8 @@
 # on a ready queue: it stays queued at the old priority, and a thread
 # raised above the running one does not get the processor.
 scenario: x86_64
-fails: thread.set-priority-other
+# The raised thread never gets the processor so `thread.set-priority-other` hangs until boot timeout.
+fails: scenario
 file: kernel/kcore/thread.rs
 replace:     if on != 0 {
 with:     if false {

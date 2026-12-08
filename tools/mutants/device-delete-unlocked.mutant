@@ -4,5 +4,4 @@
 scenario: x86_64
 fails: work.delete-race
 file: kernel/io/device.rs
-replace:         (unsafe { (*device).ReferenceCount } == 0).then_some(database)
-with:         (unsafe { (*device).ReferenceCount } == 0 && false).then_some(database)
+remove:         unsafe { (*ext).ExtensionFlags |= DOE_DELETE_PENDING };

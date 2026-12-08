@@ -2,7 +2,8 @@
 # key is still found by name, and only what enumerates subkeys by index
 # sees them in the order they were created, not Windows' order.
 scenario: x86_64
-fails: cm.enumerate.keys
+# Binary search in `lib/registry` breaks immediately at boot (`hal.description`) when subkeys are unsorted.
+fails: scenario
 file: lib/registry/lib.rs
 replace:         self.keys[key].children.insert(at, new);
 with:         self.keys[key].children.push(new);

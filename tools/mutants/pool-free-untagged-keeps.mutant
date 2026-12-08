@@ -3,4 +3,5 @@
 scenario: x86_64
 fails: ex.pool.variants
 file: kernel/memory/pool.rs
+occurrence: 2
 remove:     check_free_result(p.addr(), unsafe { free(p.cast()) });

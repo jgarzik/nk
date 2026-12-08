@@ -5,5 +5,6 @@ scenario: x86_64
 # arrives while such a lock is held and takes a lock ranked below it.
 fails: scenario
 file: kernel/kcore/spinlock.rs
+occurrence: 2
 replace:     let old_irql = irql::raise(rank.level());
 with:     let old_irql = irql::current();

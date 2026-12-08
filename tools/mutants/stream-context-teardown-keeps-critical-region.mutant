@@ -2,7 +2,9 @@
 # region: each FreeCallback runs with the thread's APCs disabled, and
 # the file system's thread is left one region deep for good.
 scenario: x86_64
-fails: fsrtl.teardown-stream-contexts
+# `seh::call(Guard::Nothing)` bugchecks immediately on the leaked
+# `CriticalRegionGuard` before `FreeCallback` runs.
+fails: scenario
 file: kernel/fsrtl/mod.rs
 replace:             let crit = mutex::CriticalRegionGuard::enter();
 with:             let crit = { core::mem::forget(mutex::CriticalRegionGuard::enter()); mutex::CriticalRegionGuard::enter() };

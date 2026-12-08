@@ -1,11 +1,12 @@
 //! Switching threads on x86-64.
 //!
-//! A thread that is not running has its callee-saved state on its own
-//! stack, and its stack pointer saved in its thread object. Switching is
-//! an ordinary call that returns in another thread: the caller-saved
-//! registers are dead across any call, so only the rest is kept. That is
-//! rbx, rbp, rdi, rsi, r12-r15, xmm6-xmm15 and the MXCSR control word,
-//! in the Microsoft convention NK is compiled to.
+//! A thread that is not running has its callee-saved GPR state (and SMAP
+//! `RFLAGS.AC`) on its own stack, and its stack pointer saved in its thread
+//! object. Switching is an ordinary call that returns in another thread:
+//! `rbx`, `rbp`, `rdi`, `rsi`, `r12`-`r15` live in [`SwitchFrame`], while
+//! x87/SSE/AVX/MXCSR (`xmm0`-`xmm15`, `ymm0`-`ymm15`, `mxcsr`) are saved and
+//! restored once per switch by [`super::xstate_save`] /
+//! [`super::xstate_restore`] around every [`context_switch`].
 
 use core::arch::global_asm;
 
@@ -14,9 +15,8 @@ use core::arch::global_asm;
 /// `call nk_context_switch`).
 #[repr(C)]
 struct SwitchFrame {
-    xmm: [[u64; 2]; 10],
-    mxcsr: u32,
     rflags_ac: u32,
+    _pad: u32,
     r15: u64,
     r14: u64,
     r13: u64,
@@ -29,15 +29,10 @@ struct SwitchFrame {
 }
 
 const _: () = {
-    assert!(core::mem::offset_of!(SwitchFrame, mxcsr) == 0xA0);
-    assert!(core::mem::offset_of!(SwitchFrame, rflags_ac) == 0xA4);
-    assert!(core::mem::offset_of!(SwitchFrame, r15) == 0xA8);
-    assert!(core::mem::offset_of!(SwitchFrame, return_address) == 0xE8);
+    assert!(core::mem::offset_of!(SwitchFrame, rflags_ac) == 0x00);
+    assert!(core::mem::offset_of!(SwitchFrame, r15) == 0x08);
+    assert!(core::mem::offset_of!(SwitchFrame, return_address) == 0x48);
 };
-
-/// MXCSR as a fresh thread gets it: every exception masked, round to
-/// nearest.
-const MXCSR_DEFAULT: u32 = 0x1F80;
 
 global_asm!(
     r#"
@@ -63,37 +58,15 @@ nk_context_switch:
     .seh_pushreg r14
     push r15
     .seh_pushreg r15
-    sub rsp, {sse}
-    .seh_stackalloc {sse}
-    movaps [rsp + 0x00], xmm6
-    .seh_savexmm xmm6, 0x00
-    movaps [rsp + 0x10], xmm7
-    .seh_savexmm xmm7, 0x10
-    movaps [rsp + 0x20], xmm8
-    .seh_savexmm xmm8, 0x20
-    movaps [rsp + 0x30], xmm9
-    .seh_savexmm xmm9, 0x30
-    movaps [rsp + 0x40], xmm10
-    .seh_savexmm xmm10, 0x40
-    movaps [rsp + 0x50], xmm11
-    .seh_savexmm xmm11, 0x50
-    movaps [rsp + 0x60], xmm12
-    .seh_savexmm xmm12, 0x60
-    movaps [rsp + 0x70], xmm13
-    .seh_savexmm xmm13, 0x70
-    movaps [rsp + 0x80], xmm14
-    .seh_savexmm xmm14, 0x80
-    movaps [rsp + 0x90], xmm15
-    .seh_savexmm xmm15, 0x90
+    sub rsp, {ac_slot}
+    .seh_stackalloc {ac_slot}
     .seh_endprologue
-    stmxcsr [rsp + {mxcsr}]
     pushfq
     pop rax
     and eax, 0x40000
     mov [rsp + {ac}], eax
     mov [rcx], rsp
     mov rsp, rdx
-    ldmxcsr [rsp + {mxcsr}]
     test byte ptr [rip + NK_SMAP_ENABLED], 1
     jz 1f
     test dword ptr [rsp + {ac}], 0x40000
@@ -103,17 +76,7 @@ nk_context_switch:
 2:
     clac
 1:
-    movaps xmm6, [rsp + 0x00]
-    movaps xmm7, [rsp + 0x10]
-    movaps xmm8, [rsp + 0x20]
-    movaps xmm9, [rsp + 0x30]
-    movaps xmm10, [rsp + 0x40]
-    movaps xmm11, [rsp + 0x50]
-    movaps xmm12, [rsp + 0x60]
-    movaps xmm13, [rsp + 0x70]
-    movaps xmm14, [rsp + 0x80]
-    movaps xmm15, [rsp + 0x90]
-    add rsp, {sse}
+    add rsp, {ac_slot}
     pop r15
     pop r14
     pop r13
@@ -610,8 +573,7 @@ nk_all_registers_check:
     ret
     .seh_endproc
 "#,
-    sse = const core::mem::offset_of!(SwitchFrame, r15),
-    mxcsr = const core::mem::offset_of!(SwitchFrame, mxcsr),
+    ac_slot = const core::mem::offset_of!(SwitchFrame, r15),
     ac = const core::mem::offset_of!(SwitchFrame, rflags_ac),
 );
 
@@ -649,9 +611,8 @@ pub(crate) fn new_context(
     let return_slot = stack.top() - 0x38;
     let sp = return_slot - core::mem::offset_of!(SwitchFrame, return_address) as u64;
     let frame = SwitchFrame {
-        xmm: [[0; 2]; 10],
-        mxcsr: MXCSR_DEFAULT,
         rflags_ac: 0,
+        _pad: 0,
         r15: 0,
         r14: 0,
         r13: 0,
