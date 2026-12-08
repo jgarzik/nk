@@ -13,7 +13,6 @@
 //! - [`attr`]: message attributes, port sections, reserves, security contexts.
 //! - [`lpc`]: legacy LPC wrappers delegated onto the shared ALPC cores.
 
-#![warn(clippy::cast_possible_truncation)]
 #![allow(non_snake_case)]
 
 mod attr;

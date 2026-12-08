@@ -275,43 +275,42 @@ pub(crate) unsafe extern "C" fn ExRegisterCallback(
     callback_context: *mut c_void,
 ) -> *mut Registration {
     let callback = callback_object;
-    let registration = pool::alloc(size_of::<Registration>(), TAG).cast::<Registration>();
-    if registration.is_null() {
+    let Ok(mut reg_box) = pool::PoolBox::try_new(
+        TAG,
+        Registration {
+            links: LIST_ENTRY {
+                Flink: core::ptr::null_mut(),
+                Blink: core::ptr::null_mut(),
+            },
+            callback,
+            function: callback_function.addr(),
+            context: callback_context.addr(),
+            busy: 0,
+            leaving: core::ptr::null_mut(),
+        },
+    ) else {
         return core::ptr::null_mut();
-    }
-    // SAFETY: per the contract; the block is fresh, and the list is
-    // changed under its lock.
-    let registered = unsafe {
-        object::reference(callback.cast());
-        let head = (*callback).registrations.as_ptr();
+    };
+    // SAFETY: caller guarantees `callback` is a live `Callback` object.
+    let cb_ref = unsafe { object::ObRef::<Callback>::new_typed(callback) };
+    let registered = {
+        let head = cb_ref.registrations.as_ptr();
         let _lock = LOCK.lock();
-        let last = (&raw const (*head).Blink).read();
-        if last != head && !(&raw const (*callback).allow_multiple).read() {
+        // SAFETY: `head` is an initialized circular `LIST_ENTRY` guarded by `LOCK`.
+        let last = unsafe { (&raw const (*head).Blink).read() };
+        if last != head && !cb_ref.allow_multiple {
             false
         } else {
-            registration.write(Registration {
-                links: LIST_ENTRY {
-                    Flink: head,
-                    Blink: last,
-                },
-                callback,
-                function: callback_function.addr(),
-                context: callback_context.addr(),
-                busy: 0,
-                leaving: core::ptr::null_mut(),
-            });
-            (&raw mut (*last).Flink).write(registration.cast());
-            (&raw mut (*head).Blink).write(registration.cast());
+            let reg_ptr = core::ptr::from_mut(&mut *reg_box);
+            // SAFETY: `head` is valid under `LOCK`; `reg_ptr` is unlinked and uniquely owned.
+            unsafe { super::list::insert_tail(head, reg_ptr.cast()) };
             true
         }
     };
     if registered {
-        return registration;
-    }
-    // SAFETY: the reference and the block taken above.
-    unsafe {
-        object::dereference(callback.cast());
-        pool::assert_free(registration.addr(), pool::free(registration.cast()));
+        // Transfer both the OB reference and the `PoolBox` to the registration handle.
+        let _ = cb_ref.into_typed_raw();
+        return reg_box.into_raw();
     }
     core::ptr::null_mut()
 }
@@ -335,9 +334,7 @@ pub(crate) unsafe extern "C" fn ExUnregisterCallback(callback_registration: *mut
             {
                 let _lock = LOCK.lock();
                 if (&raw const (*registration).busy).read() == 0 {
-                    let LIST_ENTRY { Flink, Blink } = (&raw const (*registration).links).read();
-                    (&raw mut (*Blink).Flink).write(Flink);
-                    (&raw mut (*Flink).Blink).write(Blink);
+                    super::list::remove_entry(&raw mut (*registration).links);
                     break;
                 }
                 // The frame stays until the last call under way sets
@@ -348,7 +345,7 @@ pub(crate) unsafe extern "C" fn ExUnregisterCallback(callback_registration: *mut
             wait::wait(Some(event.cast()), None);
         }
         object::dereference((&raw const (*registration).callback).read().cast());
-        pool::assert_free(registration.addr(), pool::free(registration.cast()));
+        drop(pool::PoolBox::from_raw(registration));
     }
 }
 

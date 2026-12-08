@@ -7,7 +7,6 @@
 //! decisions are in `doc/design/tracing.md`.
 
 #![allow(non_snake_case)]
-#![warn(clippy::cast_possible_truncation)]
 
 pub(crate) mod trace;
 

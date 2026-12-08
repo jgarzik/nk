@@ -455,9 +455,10 @@ pub(crate) fn power_information(
                         return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
                     }
                     let device = core::ptr::with_exposed_provenance_mut::<DEVICE_OBJECT>(
-                        u64::from_le_bytes([
+                        usize::try_from(u64::from_le_bytes([
                             raw[8], raw[9], raw[10], raw[11], raw[12], raw[13], raw[14], raw[15],
-                        ]) as usize,
+                        ]))
+                        .unwrap_or(0),
                     );
                     let flags = u32::from_le_bytes([raw[16], raw[17], raw[18], raw[19]]);
                     let st = if request == INTERNAL_DRIPS_SET_DEVICE_FLAGS {
@@ -553,7 +554,7 @@ pub(crate) fn test() -> Result<(), &'static str> {
             core::ptr::null_mut(),
             0,
             caps.as_mut_ptr().cast(),
-            caps.len() as u32,
+            u32::try_from(caps.len()).unwrap_or(0),
         )
     };
     if status != STATUS_SUCCESS

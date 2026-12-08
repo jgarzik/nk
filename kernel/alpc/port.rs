@@ -234,7 +234,7 @@ fn create_port_core(
                     kprintln!(
                         "alpc-miss: create(\"{}\") -> {:#x}",
                         alloc::string::String::from_utf16_lossy(&name),
-                        st as u32
+                        st.cast_unsigned()
                     );
                 }
                 return Err(st);
@@ -359,7 +359,7 @@ pub(super) fn connect_core(
                 kprintln!(
                     "alpc-miss: connect(\"{}\") -> {:#x}",
                     alloc::string::String::from_utf16_lossy(name),
-                    st as u32
+                    st.cast_unsigned()
                 );
             }
             return Err(st);

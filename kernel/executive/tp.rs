@@ -52,8 +52,8 @@ pub(crate) fn register_object_types() {
     }
 }
 
-/// `STATUS_ASSOCIATION_ALREADY_EXISTS` / `STATUS_INVALID_PARAMETER` when WCP already bound.
-const STATUS_CANCELLED_WCP: NTSTATUS = 0xC000_0120u32 as NTSTATUS;
+/// `SYNCHRONIZE` standard access right required on wait-completion target objects.
+const SYNCHRONIZE: u32 = 0x0010_0000;
 
 // ---- WaitCompletionPacket -------------------------------------------------
 
@@ -265,7 +265,7 @@ pub(crate) fn associate_wait_completion_packet(
         rq,
     )?
     .into_inner();
-    let (target_ref, _) = handle::reference_for(target_handle.as_u64(), None, 0x0010_0000, rq)?;
+    let (target_ref, _) = handle::reference_for(target_handle.as_u64(), None, SYNCHRONIZE, rq)?;
     let target_ty = target_ref.object_type();
     if !is_dispatcher_object(target_ty) {
         return Err(nk_ntabi::nt_err!(STATUS_OBJECT_TYPE_MISMATCH));
@@ -366,7 +366,7 @@ pub(crate) fn cancel_wait_completion_packet(
         let (target_ref, snap_gen): (Option<ObRef>, u64) = {
             let guard = wcp_ref.state.lock();
             if !guard.associated {
-                return Err(nk_ntabi::nt_err!(STATUS_CANCELLED_WCP));
+                return Err(nk_ntabi::nt_err!(STATUS_CANCELLED));
             }
             (guard.target.clone(), guard.generation)
         };

@@ -9,6 +9,7 @@ pub(crate) mod extension;
 pub(crate) mod firmware;
 pub(crate) mod license;
 pub(crate) mod lookaside;
+pub(crate) use spinlock::list;
 pub(crate) mod misc;
 pub(crate) mod pcw;
 pub(crate) mod pushlock;

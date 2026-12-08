@@ -136,6 +136,10 @@ impl FromSyscallArg for i64 {
 
 impl FromSyscallArg for u32 {
     #[inline(always)]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "NT x64/arm64 ABI passes 32-bit syscall arguments in the low 32 bits of a register"
+    )]
     fn from_arg(raw: usize) -> Self {
         raw as u32
     }
@@ -143,6 +147,10 @@ impl FromSyscallArg for u32 {
 
 impl FromSyscallArg for i32 {
     #[inline(always)]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "NT x64/arm64 ABI passes 32-bit syscall arguments in the low 32 bits of a register"
+    )]
     fn from_arg(raw: usize) -> Self {
         raw as i32
     }
@@ -150,6 +158,10 @@ impl FromSyscallArg for i32 {
 
 impl FromSyscallArg for u16 {
     #[inline(always)]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "NT x64/arm64 ABI passes 16-bit syscall arguments in the low 16 bits of a register"
+    )]
     fn from_arg(raw: usize) -> Self {
         raw as u16
     }
@@ -157,6 +169,10 @@ impl FromSyscallArg for u16 {
 
 impl FromSyscallArg for i16 {
     #[inline(always)]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "NT x64/arm64 ABI passes 16-bit syscall arguments in the low 16 bits of a register"
+    )]
     fn from_arg(raw: usize) -> Self {
         raw as i16
     }
@@ -164,6 +180,10 @@ impl FromSyscallArg for i16 {
 
 impl FromSyscallArg for u8 {
     #[inline(always)]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "NT x64/arm64 ABI passes 8-bit syscall arguments in the low 8 bits of a register"
+    )]
     fn from_arg(raw: usize) -> Self {
         raw as u8
     }
@@ -171,6 +191,10 @@ impl FromSyscallArg for u8 {
 
 impl FromSyscallArg for i8 {
     #[inline(always)]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "NT x64/arm64 ABI passes 8-bit syscall arguments in the low 8 bits of a register"
+    )]
     fn from_arg(raw: usize) -> Self {
         raw as i8
     }
@@ -3077,15 +3101,17 @@ pub(crate) fn self_test() -> Result<(), &'static str> {
         .iter()
         .position(Option::is_none)
         .ok_or("expected at least one unimplemented service slot for rate-limit check")?;
+    let oob_idx = u32::try_from(SERVICE_COUNT).map_err(|_| "SERVICE_COUNT overflows u32")?;
+    let unimpl_u32 = u32::try_from(unimpl_idx).map_err(|_| "unimpl_idx overflows u32")?;
     // SAFETY: out-of-range index returns STATUS_INVALID_SYSTEM_SERVICE without
     // invoking any service handler.
-    let oob = unsafe { dispatch(SERVICE_COUNT as u32, &zeros) };
+    let oob = unsafe { dispatch(oob_idx, &zeros) };
     let (unimpl1, unimpl2) = with_user_previous_mode(|| {
         // SAFETY: unimplemented UserMode index returns STATUS_NOT_IMPLEMENTED
         // without invoking any service handler.
-        let u1 = unsafe { dispatch(unimpl_idx as u32, &zeros) };
+        let u1 = unsafe { dispatch(unimpl_u32, &zeros) };
         // SAFETY: as above.
-        let u2 = unsafe { dispatch(unimpl_idx as u32, &zeros) };
+        let u2 = unsafe { dispatch(unimpl_u32, &zeros) };
         (u1, u2)
     });
     if oob != STATUS_INVALID_SYSTEM_SERVICE {
@@ -3123,7 +3149,7 @@ pub(crate) fn self_test() -> Result<(), &'static str> {
                 current,
                 5, // ThreadImpersonationToken
                 (&raw const null_tok).cast(),
-                size_of::<nk_ntabi::ob::Handle>() as u32,
+                u32::try_from(size_of::<nk_ntabi::ob::Handle>()).unwrap_or(0),
             )
         };
         if denied != Err(nk_ntabi::status::STATUS_ACCESS_DENIED) {
@@ -3153,14 +3179,14 @@ pub(crate) fn self_test() -> Result<(), &'static str> {
         // and closing named ALPC port, Job, and IoCompletion objects must not
         // double-dereference or trigger REFERENCE_BY_POINTER.
         let make_oa = |buf: &mut [u16], us: &mut UNICODE_STRING| -> OBJECT_ATTRIBUTES {
-            let bytes = (buf.len() * 2) as u16;
+            let bytes = u16::try_from(buf.len() * 2).unwrap_or(u16::MAX);
             *us = UNICODE_STRING {
                 Length: bytes,
                 MaximumLength: bytes,
                 Buffer: buf.as_mut_ptr(),
             };
             OBJECT_ATTRIBUTES {
-                Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+                Length: u32::try_from(size_of::<OBJECT_ATTRIBUTES>()).unwrap_or(u32::MAX),
                 RootDirectory: core::ptr::null_mut(),
                 ObjectName: core::ptr::from_mut(us),
                 Attributes: 0x40, // OBJ_CASE_INSENSITIVE

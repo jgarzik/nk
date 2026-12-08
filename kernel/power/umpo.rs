@@ -146,8 +146,9 @@ unsafe extern "C" fn umpo_server(_ctx: *mut c_void) {
                 let mut hdr = zero_port_message();
                 hdr.ClientId = recv_hdr.ClientId;
                 hdr.MessageId = recv_hdr.MessageId;
-                hdr.DataLength = data_len as u16;
-                hdr.TotalLength = (size_of::<PORT_MESSAGE>() + data_len) as u16;
+                hdr.DataLength = u16::try_from(data_len).unwrap_or(u16::MAX);
+                hdr.TotalLength =
+                    u16::try_from(size_of::<PORT_MESSAGE>() + data_len).unwrap_or(u16::MAX);
                 pending_reply = Some((hdr, vec![0u8; data_len]));
             }
             LPC_PORT_CLOSED | 8 => {

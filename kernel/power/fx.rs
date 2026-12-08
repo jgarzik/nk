@@ -385,7 +385,7 @@ unsafe extern "C" fn serve(_: *mut c_void) {
                 let fx = unsafe { &mut *fx_ptr.as_ptr() };
                 fx.queued = false;
                 fx.serving += 1;
-                Some((fx_ptr, fx.parts.len() as u32))
+                Some((fx_ptr, u32::try_from(fx.parts.len()).unwrap_or(u32::MAX)))
             }
         };
         let Some((fx_ptr, parts)) = next else {
@@ -1075,7 +1075,7 @@ pub(crate) unsafe extern "C" fn PoFxStartDevicePowerManagement(handle: *mut c_vo
         handle.addr(),
         |_, _, fx| {
             fx.started = true;
-            fx.parts.len() as u32
+            u32::try_from(fx.parts.len()).unwrap_or(u32::MAX)
         },
     );
     for index in 0..parts {

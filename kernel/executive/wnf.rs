@@ -459,18 +459,18 @@ pub(crate) unsafe extern "C" fn ExSubscribeWnfStateChange(
         );
         return STATUS_OBJECT_NAME_NOT_FOUND;
     }
-    let block = pool::alloc(size_of::<Subscription>(), TAG_WNF).cast::<Subscription>();
-    if block.is_null() {
-        return STATUS_INSUFFICIENT_RESOURCES;
-    }
-    // SAFETY: freshly allocated block; `subscription` checked non-null.
-    unsafe {
-        block.write(Subscription {
+    let Ok(block) = pool::PoolBox::try_new(
+        TAG_WNF,
+        Subscription {
             magic: SUB_MAGIC,
             state_name: name,
-        });
-        subscription.write_unaligned(block.cast());
-    }
+        },
+    ) else {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    };
+    let raw = block.into_raw();
+    // SAFETY: `subscription` checked non-null per caller contract.
+    unsafe { subscription.write_unaligned(raw.cast()) };
     STATUS_SUCCESS
 }
 
@@ -490,17 +490,16 @@ pub(crate) unsafe extern "C" fn ExUnsubscribeWnfStateChange(subscription: *mut c
             "ExUnsubscribeWnfStateChange: {subscription:p} is not a WNF subscription"
         ));
     }
-    // SAFETY: validated live pool allocation of `Subscription`.
-    let magic = unsafe { (&raw const (*subscription.cast::<Subscription>()).magic).read() };
-    if magic != SUB_MAGIC {
+    // SAFETY: validated live `PoolBox<Subscription>` owned exclusively by this unsubscribe.
+    let mut sub = unsafe { pool::PoolBox::from_raw(subscription.cast::<Subscription>()) };
+    if sub.magic != SUB_MAGIC {
+        let _ = sub.into_raw();
         crate::debug::bugcheck(format_args!(
             "ExUnsubscribeWnfStateChange: {subscription:p} is not a WNF subscription"
         ));
     }
-    // SAFETY: invalidate magic before freeing.
-    unsafe { (&raw mut (*subscription.cast::<Subscription>()).magic).write(0) };
-    // SAFETY: pool block is uniquely owned and no longer referenced.
-    unsafe { pool::free(subscription.cast()) }.ok();
+    sub.magic = 0;
+    drop(sub);
 }
 
 /// `ExQueryWnfStateData` (undocumented): read the data of a subscribed WNF

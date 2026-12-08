@@ -596,18 +596,15 @@ fn apply_overlay(
     time: u64,
 ) -> Result<(), Error> {
     fn starts_with_ci(path: &[u16], prefix: &str) -> bool {
-        let mut it = prefix.encode_utf16();
+        let mut it = prefix.bytes();
         for &u in path {
             let Some(p) = it.next() else {
                 return true;
             };
-            let ua = if u < 128 {
-                (u as u8).to_ascii_lowercase()
-            } else {
+            let Ok(ua) = u8::try_from(u) else {
                 return false;
             };
-            let pa = (p as u8).to_ascii_lowercase();
-            if ua != pa {
+            if ua >= 128 || !ua.eq_ignore_ascii_case(&p) {
                 return false;
             }
         }
@@ -1647,7 +1644,7 @@ fn open_key_core(
         kprintln!(
             "cm: open key {}: {:#x}",
             alloc::string::String::from_utf16_lossy(&asked),
-            status as u32
+            status.cast_unsigned()
         );
     } else if crate::debug::trace_miss()
         && (status == STATUS_OBJECT_NAME_NOT_FOUND
@@ -1679,13 +1676,13 @@ fn open_key_core(
             crate::debug::print(format_args!(
                 "cm-miss: open \"{}\" pid={pid} desired={desired_access:#x} opt={open_options:#x} u={u_sub} grps={n_grp} svc={n_svc} ({:#x})\n",
                 alloc::string::String::from_utf16_lossy(p),
-                status as u32
+                status.cast_unsigned()
             ));
         } else {
             let lossy = alloc::string::String::from_utf16_lossy(p);
             crate::debug::print(format_args!(
                 "cm-miss: open \"{lossy}\" desired={desired_access:#x} ({:#x})\n",
-                status as u32
+                status.cast_unsigned()
             ));
         }
     }
@@ -2073,7 +2070,7 @@ fn inform(
             out.resize(room, 0);
         }
     };
-    result_length.write(needed as u32)?;
+    result_length.write(u32::try_from(needed).unwrap_or(u32::MAX))?;
     if fit != Fit::Nothing
         && let Some(mut writer) = out_buf.or_else(|| in_buf.map(UserInOutBuf::into_out))
     {
@@ -2275,7 +2272,7 @@ pub(crate) fn query_value_key(
         kprintln!(
             "cm: query value {}: {:#x}",
             alloc::string::String::from_utf16_lossy(&name),
-            st as u32
+            st.cast_unsigned()
         );
     }
     res
@@ -2408,8 +2405,10 @@ pub(crate) fn query_multiple_value_key<'s>(
                 while !packed.len().is_multiple_of(4) {
                     packed.push(0);
                 }
-                entries[i].DataOffset = packed.len() as u32;
-                entries[i].DataLength = data.len() as u32;
+                entries[i].DataOffset = u32::try_from(packed.len())
+                    .map_err(|_| nk_ntabi::nt_err!(STATUS_BUFFER_OVERFLOW))?;
+                entries[i].DataLength = u32::try_from(data.len())
+                    .map_err(|_| nk_ntabi::nt_err!(STATUS_BUFFER_OVERFLOW))?;
                 entries[i].Type = kind;
                 packed.extend_from_slice(data);
             }
@@ -2427,7 +2426,7 @@ pub(crate) fn query_multiple_value_key<'s>(
     for (i, e) in entries.iter().enumerate() {
         entries_out.write_at(i * STRIDE, *e)?;
     }
-    buffer_length.write(needed as u32)?;
+    buffer_length.write(u32::try_from(needed).unwrap_or(u32::MAX))?;
     Ok(NtSuccess::SUCCESS)
 }
 

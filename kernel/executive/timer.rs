@@ -68,11 +68,11 @@ const LAST_EXPIRY: u8 = 2;
 #[repr(C)]
 pub(crate) struct ExTimer {
     /// First: a driver waits on the timer's address.
-    timer: KTIMER,
+    timer: crate::object::object::Opaque<KTIMER>,
     /// Queued by each expiry; calls `callback`.
-    dpc: KDPC,
+    dpc: crate::object::object::Opaque<KDPC>,
     /// Queued to a worker thread to retire the timer.
-    retirement: WORK_QUEUE_ITEM,
+    retirement: crate::object::object::Opaque<WORK_QUEUE_ITEM>,
     callback: DriverFn<ExtCallback>,
     context: *mut c_void,
     kind: Kind,
@@ -88,20 +88,6 @@ pub(crate) struct ExTimer {
 }
 
 const _: () = assert!(offset_of!(ExTimer, timer) == 0);
-
-/// # Safety
-/// `timer` points to a live `ExTimer`.
-unsafe fn state<'a>(timer: *mut ExTimer) -> &'a AtomicU8 {
-    // SAFETY: per the contract.
-    unsafe { &(*timer).state }
-}
-
-/// # Safety
-/// `timer` points to a live `ExTimer`.
-unsafe fn retiring<'a>(timer: *mut ExTimer) -> &'a AtomicBool {
-    // SAFETY: per the contract.
-    unsafe { &(*timer).retiring }
-}
 
 /// The timer's DPC: call the driver's callback.
 ///
@@ -120,7 +106,7 @@ unsafe extern "C" fn expired(_: *mut KDPC, timer: *mut c_void, _: *mut c_void, _
         // this is the promised last expiry. If `LAST_EXPIRY` is set during the
         // callback after a re-arm, `timer::pending` is true and retirement must
         // wait for that scheduled expiry to run.
-        let was_last = state(timer).load(Ordering::Acquire) == LAST_EXPIRY;
+        let was_last = (*timer).state.load(Ordering::Acquire) == LAST_EXPIRY;
         let callback = (&raw const (*timer).callback).read();
         let _ = callback.call(
             (timer, (&raw const (*timer).context).read()),
@@ -130,7 +116,7 @@ unsafe extern "C" fn expired(_: *mut KDPC, timer: *mut c_void, _: *mut c_void, _
         // `LAST_EXPIRY` and checking `timer::pending`.
         core::sync::atomic::fence(Ordering::SeqCst);
         if was_last
-            || (state(timer).load(Ordering::Acquire) == LAST_EXPIRY
+            || ((*timer).state.load(Ordering::Acquire) == LAST_EXPIRY
                 && !timer::pending(timer.cast()))
         {
             retire_later(timer);
@@ -162,8 +148,7 @@ unsafe fn retire(timer: *mut ExTimer) {
         dpc::flush();
         let callback = (&raw const (*timer).delete_callback).read();
         let context = (&raw const (*timer).delete_context).read();
-        let freed = pool::free(timer.cast());
-        debug_assert!(freed.is_ok());
+        drop(pool::PoolBox::from_raw(timer));
         // The timer is gone already: if the callback does not return,
         // nothing is owed.
         let _ = callback.call((context,), &Guard::Nothing);
@@ -184,10 +169,10 @@ unsafe fn retire_later(timer: *mut ExTimer) {
     // SAFETY: per the contract. The work item is the timer's own, on no
     // queue: only the one who sets `retiring` queues it.
     unsafe {
-        if retiring(timer).swap(true, Ordering::AcqRel) {
+        if (*timer).retiring.swap(true, Ordering::AcqRel) {
             return;
         }
-        let item = &raw mut (*timer).retirement;
+        let item = (*timer).retirement.as_ptr();
         (&raw mut (*item).List.Flink).write(core::ptr::null_mut());
         (&raw mut (*item).WorkerRoutine).write(DriverFn::some(run));
         (&raw mut (*item).Parameter).write(timer.cast());
@@ -219,26 +204,35 @@ pub(crate) unsafe extern "C" fn ExAllocateTimer(
              (attributes {attributes:#x})"
         )),
     };
-    let timer = pool::alloc_zeroed(size_of::<ExTimer>(), TAG).cast::<ExTimer>();
-    if timer.is_null() {
-        return timer;
-    }
-    // SAFETY: a fresh, zeroed block of the right size, which nothing
-    // else has yet. Zeroed, it is live, not retiring, with no delete
-    // callback.
+    let Ok(timer_box) = pool::PoolBox::try_new(
+        TAG,
+        ExTimer {
+            timer: crate::object::object::Opaque::zeroed(),
+            dpc: crate::object::object::Opaque::zeroed(),
+            retirement: crate::object::object::Opaque::zeroed(),
+            callback: DriverFn::new(callback),
+            context,
+            kind,
+            state: AtomicU8::new(LIVE),
+            retiring: AtomicBool::new(false),
+            delete_callback: DriverFn::new(None),
+            delete_context: core::ptr::null_mut(),
+        },
+    ) else {
+        return core::ptr::null_mut();
+    };
+    let timer = timer_box.into_raw();
+    // SAFETY: a fresh `PoolBox<ExTimer>` not yet published to any other thread.
     unsafe {
-        timer::KeInitializeTimer(&raw mut (*timer).timer);
+        let ktimer = (*timer).timer.as_ptr();
+        timer::KeInitializeTimer(ktimer);
         if !kind.notification {
-            (*timer)
-                .timer
+            (*ktimer)
                 .Header
                 .Type
                 .store(TIMER_SYNCHRONIZATION_OBJECT, Ordering::Relaxed);
         }
-        dpc::KeInitializeDpc(&raw mut (*timer).dpc, Some(expired), timer.cast());
-        (&raw mut (*timer).callback).write(DriverFn::new(callback));
-        (&raw mut (*timer).context).write(context);
-        (&raw mut (*timer).kind).write(kind);
+        dpc::KeInitializeDpc((*timer).dpc.as_ptr(), Some(expired), timer.cast());
     }
     timer
 }
@@ -334,10 +328,10 @@ pub(crate) unsafe extern "C" fn ExSetTimer(
                 "ExSetTimer: a high-resolution timer set for a system time ({due_time:#x})"
             ));
         }
-        if state(timer).load(Ordering::Acquire) != LIVE {
+        if (*timer).state.load(Ordering::Acquire) != LIVE {
             return 0;
         }
-        timer::KeSetTimerEx(timer.cast(), due_time, period_ms, &raw mut (*timer).dpc)
+        timer::KeSetTimerEx(timer.cast(), due_time, period_ms, (*timer).dpc.as_ptr())
     }
 }
 
@@ -388,7 +382,7 @@ pub(crate) unsafe extern "C" fn ExDeleteTimer(
             // flush cannot finish, nor the timer go, while this
             // processor's DPCs are held off.
             let _irql = irql::raise_to(irql::DISPATCH_LEVEL);
-            state(timer).store(LAST_EXPIRY, Ordering::Release);
+            (*timer).state.store(LAST_EXPIRY, Ordering::Release);
             // SeqCst: pairs with `expired`'s fence between clearing
             // `TIMER_PENDING` and checking `LAST_EXPIRY`.
             core::sync::atomic::fence(Ordering::SeqCst);
@@ -399,11 +393,11 @@ pub(crate) unsafe extern "C" fn ExDeleteTimer(
             }
             return 0;
         }
-        state(timer).store(DELETED, Ordering::Release);
+        (*timer).state.store(DELETED, Ordering::Release);
         let cancelled = timer::KeCancelTimer(timer.cast());
         if wait == 0 {
             retire_later(timer);
-        } else if !retiring(timer).swap(true, Ordering::AcqRel) {
+        } else if !(*timer).retiring.swap(true, Ordering::AcqRel) {
             retire(timer);
         }
         cancelled

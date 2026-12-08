@@ -1367,9 +1367,11 @@ fn flush_repinned_one(b: &Bcb) -> Option<IO_STATUS_BLOCK> {
     }
     // SAFETY: a BCB names its live map.
     let scm = unsafe { &*b.scm };
-    // SAFETY: a BCB names its live map and resource.
-    let res = uses_resource(scm)
-        .then(|| unsafe { resource::ResourceGuard::acquire_exclusive(b.resource(), true) });
+    let crit = uses_resource(scm).then(crate::kcore::mutex::CriticalRegionGuard::enter);
+    // SAFETY: a BCB names its live map and resource; `crit` enforces the critical region.
+    let res = crit
+        .as_ref()
+        .and_then(|c| unsafe { resource::ResourceGuard::acquire_exclusive(b.resource(), true, c) });
     crate::kcore::seh::drop_on_unwind(
         (
             DirtyGuard {
@@ -1377,8 +1379,9 @@ fn flush_repinned_one(b: &Bcb) -> Option<IO_STATUS_BLOCK> {
                 restore: Cell::new(None),
             },
             res,
+            crit,
         ),
-        |(dirty_guard, _res)| {
+        |(dirty_guard, _res, _crit)| {
             let (was_dirty, oldest, lsn) = set_clean(b);
             was_dirty.then(|| {
                 dirty_guard.restore.set(Some((oldest, lsn)));

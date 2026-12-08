@@ -453,8 +453,13 @@ pub(crate) unsafe extern "C" fn qsort(
     base: *mut core::ffi::c_void,
     num: usize,
     width: usize,
-    compare: unsafe extern "C" fn(*const core::ffi::c_void, *const core::ffi::c_void) -> i32,
+    compare: Option<
+        unsafe extern "C" fn(*const core::ffi::c_void, *const core::ffi::c_void) -> i32,
+    >,
 ) {
+    let Some(compare) = compare else {
+        return;
+    };
     if base.is_null() || num < 2 || width == 0 {
         return;
     }
@@ -510,8 +515,13 @@ pub(crate) unsafe extern "C" fn bsearch(
     base: *const core::ffi::c_void,
     num: usize,
     width: usize,
-    compare: unsafe extern "C" fn(*const core::ffi::c_void, *const core::ffi::c_void) -> i32,
+    compare: Option<
+        unsafe extern "C" fn(*const core::ffi::c_void, *const core::ffi::c_void) -> i32,
+    >,
 ) -> *mut core::ffi::c_void {
+    let Some(compare) = compare else {
+        return core::ptr::null_mut();
+    };
     if base.is_null() || width == 0 {
         return core::ptr::null_mut();
     }
@@ -546,13 +556,18 @@ pub(crate) unsafe extern "C" fn qsort_s(
     base: *mut core::ffi::c_void,
     num: usize,
     width: usize,
-    compare: unsafe extern "C" fn(
-        *mut core::ffi::c_void,
-        *const core::ffi::c_void,
-        *const core::ffi::c_void,
-    ) -> i32,
+    compare: Option<
+        unsafe extern "C" fn(
+            *mut core::ffi::c_void,
+            *const core::ffi::c_void,
+            *const core::ffi::c_void,
+        ) -> i32,
+    >,
     context: *mut core::ffi::c_void,
 ) {
+    let Some(compare) = compare else {
+        return;
+    };
     if base.is_null() || num < 2 || width == 0 {
         return;
     }
@@ -615,13 +630,18 @@ pub(crate) unsafe extern "C" fn bsearch_s(
     base: *const core::ffi::c_void,
     num: usize,
     width: usize,
-    compare: unsafe extern "C" fn(
-        *mut core::ffi::c_void,
-        *const core::ffi::c_void,
-        *const core::ffi::c_void,
-    ) -> i32,
+    compare: Option<
+        unsafe extern "C" fn(
+            *mut core::ffi::c_void,
+            *const core::ffi::c_void,
+            *const core::ffi::c_void,
+        ) -> i32,
+    >,
     context: *mut core::ffi::c_void,
 ) -> *mut core::ffi::c_void {
+    let Some(compare) = compare else {
+        return core::ptr::null_mut();
+    };
     if base.is_null() || width == 0 {
         return core::ptr::null_mut();
     }

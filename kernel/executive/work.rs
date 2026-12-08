@@ -113,14 +113,8 @@ pub(crate) fn init() -> Result<(), &'static str> {
         {
             let mut state = queue.state.lock();
             let head = &raw mut state.head;
-            // SAFETY: the head is this queue's own, under its lock. An
-            // empty list points at itself.
-            unsafe {
-                head.write(LIST_ENTRY {
-                    Flink: head,
-                    Blink: head,
-                });
-            }
+            // SAFETY: the head is this queue's own, under its lock.
+            unsafe { super::list::init_head(head) };
         }
         // SAFETY: static storage for a semaphore nothing waits on yet.
         unsafe { wait::KeInitializeSemaphore(queue.semaphore(), 0, i32::MAX) };
@@ -141,8 +135,7 @@ fn spawner(_: usize) {
     loop {
         SPAWN_EVENT.get().wait(None);
         loop {
-            // SAFETY: no object is involved.
-            unsafe { wait::wait(None, Some(SPAWN_GRACE)) };
+            wait::delay(SPAWN_GRACE);
             let mut spawned = false;
             for (index, queue) in QUEUE.iter().enumerate() {
                 if !queue.state.lock().pool.begin_spawn() {
@@ -192,10 +185,11 @@ fn worker(index: usize) {
             // not empty; queued items are live, and their list entries
             // belong to this lock.
             let (routine, parameter) = unsafe {
-                let entry = (*head).Flink;
-                let next = (*entry).Flink;
-                (&raw mut (*head).Flink).write(next);
-                (&raw mut (*next).Blink).write(head);
+                let Some(entry) = super::list::remove_head(head) else {
+                    crate::debug::bugcheck(format_args!(
+                        "0x000000E4 WORKER_INVALID: worker semaphore signalled with empty queue"
+                    ));
+                };
                 let item = entry.cast::<WORK_QUEUE_ITEM>();
                 let routine = (&raw const (*item).WorkerRoutine).read();
                 let parameter = (&raw const (*item).Parameter).read();
@@ -265,13 +259,7 @@ pub(crate) unsafe fn queue_raw(item: *mut WORK_QUEUE_ITEM, queue_type: u32) {
                     "0x000000E4 WORKER_INVALID: a work item queued while already queued"
                 ));
             }
-            let last = (*head).Blink;
-            entry.write(LIST_ENTRY {
-                Flink: head,
-                Blink: last,
-            });
-            (&raw mut (*last).Flink).write(entry);
-            (&raw mut (*head).Blink).write(entry);
+            super::list::insert_tail(head, entry);
         }
         state.pool.on_queue()
     };

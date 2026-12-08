@@ -456,18 +456,6 @@ unsafe fn word_at<'a>(block: *mut EX_RUNDOWN_REF_CACHE_AWARE, index: u32) -> &'a
     }
 }
 
-/// The word the calling thread uses now: its processor's.
-///
-/// # Safety
-/// As [`word_at`].
-unsafe fn word_here<'a>(block: *mut EX_RUNDOWN_REF_CACHE_AWARE) -> &'a AtomicUsize {
-    // SAFETY: per the contract.
-    unsafe {
-        let number = (&raw const (*block).Number).read();
-        word_at(block, rundown::word_of(pcr::current_processor(), number))
-    }
-}
-
 /// Fill in a cache-aware block's header and clear its words.
 ///
 /// # Safety
@@ -587,7 +575,11 @@ pub(crate) unsafe extern "C" fn ExAcquireRundownProtectionCacheAware(
     block: *mut EX_RUNDOWN_REF_CACHE_AWARE,
 ) -> u8 {
     // SAFETY: per the contract.
-    acquire(unsafe { word_here(block) })
+    let w = unsafe {
+        let number = (&raw const (*block).Number).read();
+        word_at(block, rundown::word_of(pcr::current_processor(), number))
+    };
+    acquire(w)
 }
 
 /// [`ExReleaseRundownProtectionCacheAware`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exreleaserundownprotectioncacheaware).
@@ -598,7 +590,11 @@ pub(crate) unsafe extern "C" fn ExReleaseRundownProtectionCacheAware(
     block: *mut EX_RUNDOWN_REF_CACHE_AWARE,
 ) {
     // SAFETY: per the contract.
-    release(unsafe { word_here(block) });
+    let w = unsafe {
+        let number = (&raw const (*block).Number).read();
+        word_at(block, rundown::word_of(pcr::current_processor(), number))
+    };
+    release(w);
 }
 
 /// [`ExAcquireRundownProtectionCacheAwareEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exacquirerundownprotectioncacheawareex).
@@ -610,7 +606,11 @@ pub(crate) unsafe extern "C" fn ExAcquireRundownProtectionCacheAwareEx(
     count: u32,
 ) -> u8 {
     // SAFETY: per the contract.
-    acquire_ex(unsafe { word_here(block) }, count)
+    let w = unsafe {
+        let number = (&raw const (*block).Number).read();
+        word_at(block, rundown::word_of(pcr::current_processor(), number))
+    };
+    acquire_ex(w, count)
 }
 
 /// [`ExReleaseRundownProtectionCacheAwareEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exreleaserundownprotectioncacheawareex).
@@ -622,7 +622,11 @@ pub(crate) unsafe extern "C" fn ExReleaseRundownProtectionCacheAwareEx(
     count: u32,
 ) {
     // SAFETY: per the contract.
-    release_ex(unsafe { word_here(block) }, count);
+    let w = unsafe {
+        let number = (&raw const (*block).Number).read();
+        word_at(block, rundown::word_of(pcr::current_processor(), number))
+    };
+    release_ex(w, count);
 }
 
 /// [`ExWaitForRundownProtectionReleaseCacheAware`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exwaitforrundownprotectionreleasecacheaware):

@@ -488,7 +488,6 @@ pub(crate) unsafe extern "C" fn RtlUTF8ToUnicodeN(
     };
     // SAFETY: per the contract.
     unsafe { actual_bytes.write_unaligned(out_bytes) };
-    const STATUS_SOME_NOT_MAPPED: NTSTATUS = 0x0000_0107;
     if unicode_dst.is_null() {
         if some_not_mapped {
             STATUS_SOME_NOT_MAPPED
@@ -559,7 +558,6 @@ pub(crate) unsafe extern "C" fn RtlUnicodeToUTF8N(
     };
     // SAFETY: per the contract.
     unsafe { actual_bytes.write_unaligned(out_bytes) };
-    const STATUS_SOME_NOT_MAPPED: NTSTATUS = 0x0000_0107;
     if utf8_dst.is_null() {
         if some_not_mapped {
             STATUS_SOME_NOT_MAPPED

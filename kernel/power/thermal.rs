@@ -51,7 +51,7 @@ pub(crate) unsafe extern "C" fn PoCreateThermalRequest(
     let target_pdo = unsafe { crate::pnp::node::Pdo::reference(target_device_object) };
 
     let mut iface = THERMAL_COOLING_INTERFACE {
-        Size: core::mem::size_of::<THERMAL_COOLING_INTERFACE>() as u16,
+        Size: u16::try_from(core::mem::size_of::<THERMAL_COOLING_INTERFACE>()).unwrap_or(u16::MAX),
         Version: 1,
         Context: core::ptr::null_mut(),
         InterfaceReference: core::ptr::null_mut(),

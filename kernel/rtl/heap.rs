@@ -19,6 +19,7 @@ use nk_ntabi::status::{NTSTATUS, nt_success};
 
 const HEAP_ZERO_MEMORY: u32 = 0x0000_0008;
 const HEAP_TAG: u32 = u32::from_le_bytes(*b"HpNK");
+const HEAP_MAGIC: u64 = 0x4E4B_4845_4150_4D47;
 const ALIGN: usize = 16;
 
 type CommitRoutine = unsafe extern "C" fn(
@@ -70,6 +71,7 @@ enum HeapBacking {
 }
 
 struct KernelHeap {
+    magic: u64,
     flags: u32,
     backing: PushLock<HeapBacking>,
 }
@@ -96,24 +98,40 @@ pub(crate) fn tear_down_session_heaps(heaps: &PushLock<Vec<(usize, usize)>>) {
     }
 }
 
-fn lookup_heap(
+/// Resolve `heap_handle` to a validated live [`KernelHeap`] pointer, checking
+/// session/global region-heap tables first and validating pool-backed handles
+/// against the pool allocator table and [`HEAP_MAGIC`].
+///
+/// # Safety
+/// `heap_handle` is not concurrently destroyed while the returned pointer is used.
+unsafe fn lookup_heap(
     heap_handle: *mut c_void,
     sess: Option<&crate::process::session::SessionRef>,
-) -> *const KernelHeap {
+) -> Option<*const KernelHeap> {
+    if heap_handle.is_null() {
+        return None;
+    }
     let addr = heap_handle.addr();
     if crate::memory::session::is_session_address(addr as u64)
         && let Some(s) = sess
     {
         let table = s.region_heaps.read();
         if let Some(&(_, meta)) = table.iter().find(|&&(base, _)| base == addr) {
-            return core::ptr::with_exposed_provenance(meta);
+            return Some(core::ptr::with_exposed_provenance(meta));
         }
     }
     let table = GLOBAL_REGION_HEAPS.read();
     if let Some(&(_, meta)) = table.iter().find(|&&(base, _)| base == addr) {
-        return core::ptr::with_exposed_provenance(meta);
+        return Some(core::ptr::with_exposed_provenance(meta));
     }
-    heap_handle.cast::<KernelHeap>()
+    if pool::info(heap_handle.cast()) != Some((size_of::<KernelHeap>(), HEAP_TAG)) {
+        return None;
+    }
+    let candidate = heap_handle.cast::<KernelHeap>();
+    // SAFETY: `pool::info` confirmed `candidate` is a live `HEAP_TAG` pool block
+    // of exact size `size_of::<KernelHeap>()`.
+    let magic = unsafe { (&raw const (*candidate).magic).read() };
+    (magic == HEAP_MAGIC).then_some(candidate)
 }
 
 /// Insert `[offset, offset + size)` into `free_list`, coalescing with any
@@ -217,6 +235,7 @@ pub(crate) unsafe extern "C" fn RtlCreateHeap(
     let Ok(heap) = PoolBox::try_new(
         HEAP_TAG,
         KernelHeap {
+            magic: HEAP_MAGIC,
             flags,
             backing: PushLock::ranked(
                 crate::executive::pushlock::PassiveRank::HeapBacking,
@@ -276,8 +295,13 @@ pub(crate) unsafe extern "C" fn RtlAllocateHeap(
         .then(crate::process::session::current_session_ref)
         .flatten();
     crate::kcore::seh::drop_on_unwind(sess, |sess| {
-        // SAFETY: per the contract; `sess` pins the session if `heap_handle` is in session space.
-        let heap = unsafe { &*lookup_heap(heap_handle, sess.as_ref()) };
+        // SAFETY: `lookup_heap` validates pool/region membership and magic; `sess`
+        // pins session-space heaps across the call.
+        let Some(heap_ptr) = (unsafe { lookup_heap(heap_handle, sess.as_ref()) }) else {
+            return core::ptr::null_mut();
+        };
+        // SAFETY: `heap_ptr` is a validated live `KernelHeap`.
+        let heap = unsafe { &*heap_ptr };
         let zero = ((heap.flags | flags) & HEAP_ZERO_MEMORY) != 0;
         let Some(alloc_size) = align_up(size.max(1), ALIGN) else {
             return core::ptr::null_mut();
@@ -445,8 +469,13 @@ pub(crate) unsafe extern "C" fn RtlFreeHeap(
     let _sess = crate::memory::session::is_session_address(heap_handle.addr() as u64)
         .then(crate::process::session::current_session_ref)
         .flatten();
-    // SAFETY: per the contract; `_sess` pins the session if `heap_handle` is in session space.
-    let heap = unsafe { &*lookup_heap(heap_handle, _sess.as_ref()) };
+    // SAFETY: `lookup_heap` validates pool/region membership and magic; `_sess`
+    // pins session-space heaps across the call.
+    let Some(heap_ptr) = (unsafe { lookup_heap(heap_handle, _sess.as_ref()) }) else {
+        return 0;
+    };
+    // SAFETY: `heap_ptr` is a validated live `KernelHeap`.
+    let heap = unsafe { &*heap_ptr };
     let mut guard = heap.backing.lock();
     match &mut *guard {
         HeapBacking::Pool(ptrs) => {
@@ -499,21 +528,30 @@ pub(crate) unsafe extern "C" fn RtlDestroyHeap(heap_handle: *mut c_void) -> *mut
                 found = Some(core::ptr::with_exposed_provenance_mut::<KernelHeap>(m));
             }
         }
-        found.unwrap_or_else(|| {
+        found.or_else(|| {
             let mut table = GLOBAL_REGION_HEAPS.lock();
             if let Some(pos) = table.iter().position(|&(base, _)| base == addr) {
                 let (_, m) = table.swap_remove(pos);
                 if table.is_empty() {
                     table.shrink_to_fit();
                 }
-                core::ptr::with_exposed_provenance_mut::<KernelHeap>(m)
+                Some(core::ptr::with_exposed_provenance_mut::<KernelHeap>(m))
+            } else if pool::info(heap_handle.cast()) == Some((size_of::<KernelHeap>(), HEAP_TAG)) {
+                let candidate = heap_handle.cast::<KernelHeap>();
+                // SAFETY: `pool::info` confirmed live `HEAP_TAG` allocation of `KernelHeap`.
+                let magic = unsafe { (&raw const (*candidate).magic).read() };
+                (magic == HEAP_MAGIC).then_some(candidate)
             } else {
-                heap_handle.cast::<KernelHeap>()
+                None
             }
         })
     };
-    // SAFETY: allocated via `PoolBox::into_raw` in `RtlCreateHeap`.
-    let heap = unsafe { PoolBox::from_raw(meta) };
+    let Some(meta) = meta else {
+        return heap_handle;
+    };
+    // SAFETY: validated `PoolBox<KernelHeap>` allocated via `PoolBox::into_raw` in `RtlCreateHeap`.
+    let mut heap = unsafe { PoolBox::from_raw(meta) };
+    heap.magic = 0;
     let ptrs = {
         let mut guard = heap.backing.lock();
         if let HeapBacking::Pool(ref mut v) = *guard {

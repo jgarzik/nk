@@ -76,7 +76,7 @@ pub(crate) unsafe extern "C" fn RtlRunOnceExecuteOnce(
                     return STATUS_SUCCESS;
                 }
                 Begin::Wait | Begin::Async => {
-                    wait::wait(None, Some(-10_000));
+                    wait::delay(-10_000);
                 }
                 Begin::Run => {
                     if word

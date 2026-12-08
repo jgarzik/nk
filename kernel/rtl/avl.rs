@@ -862,8 +862,7 @@ pub(crate) unsafe extern "C" fn RtlEnumerateGenericTableLikeADirectory(
     delete_count: *mut u32,
     buffer: *mut c_void,
 ) -> *mut c_void {
-    use nk_ntabi::status::{NTSTATUS, STATUS_SUCCESS};
-    const STATUS_NO_MATCH: NTSTATUS = 0xC000_0272_u32 as NTSTATUS;
+    use nk_ntabi::status::{NTSTATUS, STATUS_NO_MATCH, STATUS_SUCCESS};
 
     // SAFETY: per the contract.
     unsafe {
