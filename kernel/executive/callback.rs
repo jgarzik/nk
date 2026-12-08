@@ -390,29 +390,17 @@ unsafe fn abandoned(registration: *mut c_void) {
     }
 }
 
-/// [`ExNotifyCallback`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exnotifycallback):
-/// call every routine registered with the object, oldest first, each
-/// with its own context and these two arguments, at the caller's IRQL.
-///
-/// # Safety
-/// `callback_object` is null or a callback object the caller holds a
-/// reference to.
-pub(crate) unsafe extern "C" fn ExNotifyCallback(
-    callback_object: *mut Callback,
-    argument1: *mut c_void,
-    argument2: *mut c_void,
-) {
-    if callback_object.is_null() {
-        return;
-    }
-    let callback = callback_object;
+/// Notify every routine registered with `callback` (`argument1`,
+/// `argument2`), oldest first, at the caller's IRQL.
+pub(crate) fn notify(callback: &Callback, argument1: usize, argument2: usize) {
     // An event owed to a thread unregistering, set at the next moment
     // the lock is not held.
     let mut owed = core::ptr::null_mut::<KEVENT>();
-    // SAFETY: per the contract. A registration counted busy stays in
-    // the list, so the walk goes on from it once its routine returns.
+    let head = callback.registrations.as_ptr();
+    // SAFETY: `callback` is a live `CALLBACK_TYPE` object; `LOCK` guards the
+    // registration list, and a registration counted busy stays in the list
+    // across the unlocked driver call.
     unsafe {
-        let head = (*callback).registrations.as_ptr();
         let mut lock = LOCK.lock();
         let mut at = (&raw const (*head).Flink).read();
         while at != head {
@@ -431,7 +419,7 @@ pub(crate) unsafe extern "C" fn ExNotifyCallback(
                 // same.
                 seh::call(
                     function,
-                    [context, argument1.addr(), argument2.addr(), 0],
+                    [context, argument1, argument2, 0],
                     &Guard::Undo {
                         undo: abandoned,
                         context: registration.cast(),
@@ -447,6 +435,29 @@ pub(crate) unsafe extern "C" fn ExNotifyCallback(
             wait::set_event_raw(owed, 0);
         }
     }
+}
+
+/// [`ExNotifyCallback`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exnotifycallback):
+/// call every routine registered with the object, oldest first, each
+/// with its own context and these two arguments, at the caller's IRQL.
+///
+/// # Safety
+/// `callback_object` is null or a callback object the caller holds a
+/// reference to.
+pub(crate) unsafe extern "C" fn ExNotifyCallback(
+    callback_object: *mut Callback,
+    argument1: *mut c_void,
+    argument2: *mut c_void,
+) {
+    if callback_object.is_null() {
+        return;
+    }
+    // SAFETY: per the contract, `callback_object` is a live `Callback` (`SafeBody`).
+    notify(
+        unsafe { &*callback_object },
+        argument1.addr(),
+        argument2.addr(),
+    );
 }
 
 #[cfg(feature = "selftest")]

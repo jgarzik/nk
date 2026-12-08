@@ -1184,6 +1184,13 @@ impl CurrentThread {
         current()
     }
 
+    /// Acquire a counted [`object::object::ObRef<Thread>`] to the running thread.
+    #[inline]
+    pub(crate) fn reference(self) -> crate::object::object::ObRef<Thread> {
+        // SAFETY: `self` witnesses the live currently executing `Thread` (`TypedBody`).
+        unsafe { crate::object::object::ObRef::new_typed(self.ptr()) }
+    }
+
     /// Owned reference to the running thread's active impersonation token and
     /// its `SECURITY_IMPERSONATION_LEVEL`, if it is impersonating.
     pub(crate) fn impersonation_token(
@@ -2606,24 +2613,22 @@ fn age_starved_ready(dispatcher: &Dispatcher) {
     let now = super::time::interrupt_time();
     let candidate = {
         let ready = dispatcher.ready.lock();
-        // SAFETY: queued threads are live under `dispatcher.ready`.
-        unsafe {
-            ready
-                .queues
-                .first_where(|link| {
-                    let t = thread_of(link);
-                    let level = *(*t).queued_at.get(&ready);
-                    if level == 0 || level >= 15 {
-                        return false;
-                    }
-                    let since = *(*t).ready_since.get(&ready);
-                    since != 0 && now.saturating_sub(since) >= STARVE_THRESHOLD_100NS
-                })
-                .and_then(|(link, _)| {
-                    let t = thread_of(link);
-                    object::object::ObRef::<Thread>::try_new_typed(t)
-                })
-        }
+        let predicate = |link| {
+            // SAFETY: queued threads are live under `dispatcher.ready`.
+            let t = unsafe { &*thread_of(link) };
+            let level = *t.queued_at.get(&ready);
+            if level == 0 || level >= 15 {
+                return false;
+            }
+            let since = *t.ready_since.get(&ready);
+            since != 0 && now.saturating_sub(since) >= STARVE_THRESHOLD_100NS
+        };
+        // SAFETY: `dispatcher.ready` holds all links in `ready.queues` live.
+        let found = unsafe { ready.queues.first_where(predicate) };
+        found.and_then(|(link, _)| {
+            // SAFETY: `link` came from a live queued thread under `dispatcher.ready`.
+            unsafe { object::object::ObRef::<Thread>::try_new_typed(thread_of(link)) }
+        })
     };
     if let Some(tref) = candidate {
         tref.boost_to_floor(15);

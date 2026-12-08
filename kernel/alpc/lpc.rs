@@ -90,7 +90,7 @@ fn connect_port_inner(
     // so it is owned directly by the new client communication port.
     let (pv_opt, client_view_out) = client_view.read_opt_for_write()?;
     let mut mapped_view: Option<(PORT_VIEW, view::PendingProcessView)> = None;
-    let mut client_section: Option<(ObRef, u64, usize)> = None;
+    let mut client_section: Option<(ObRef<crate::memory::section::Section>, u64, usize)> = None;
     if let Some(mut pv) = pv_opt
         && !pv.SectionHandle.is_null()
         && pv.ViewSize > 0
@@ -111,7 +111,7 @@ fn connect_port_inner(
         pv.ViewSize = pending_view.size();
         let csize_usize = pending_view.size();
         mapped_view = Some((pv, pending_view));
-        client_section = Some((sec_ref.into_untyped(), sec_offset, csize_usize));
+        client_section = Some((sec_ref, sec_offset, csize_usize));
     }
 
     let connected = connect_core(

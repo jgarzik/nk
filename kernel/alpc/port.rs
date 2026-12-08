@@ -298,7 +298,7 @@ pub(super) struct ConnectRequest<'a> {
     /// Optional legacy `PORT_VIEW` backing section to register directly on the
     /// newly created client port (so it is owned and reclaimed with the client
     /// port and never leaked on `conn_id`).
-    pub(super) client_section: Option<(ObRef, u64, usize)>,
+    pub(super) client_section: Option<(ObRef<crate::memory::section::Section>, u64, usize)>,
     /// Optional server identity check (`RequiredServerSid` or `ServerSecurityRequirements`).
     pub(super) server_check: ServerIdentityCheck,
 }
@@ -813,13 +813,7 @@ fn finish_accept_server_port_handle(
             }
         };
         bind_port_body(srv_id, &srv_obj);
-        let pending = match reserve_port_handle(rq, &srv_obj, PORT_ALL_ACCESS, oa_attrs) {
-            Ok(p) => p,
-            Err(st) => {
-                ready_wake.fire();
-                return Err(st);
-            }
-        };
+        let pending = reserve_port_handle(rq, &srv_obj, PORT_ALL_ACCESS, oa_attrs)?;
         out = Some(pending);
     }
     ready_wake.fire();
@@ -1008,14 +1002,7 @@ pub(crate) fn alpc_set_information(
             drop(old_cb);
             assoc_res?;
             if let Some((cb_held, ctx)) = post_cb {
-                // SAFETY: `cb_held` keeps the `CALLBACK_TYPE` object alive; `STATE` is dropped.
-                unsafe {
-                    crate::executive::callback::ExNotifyCallback(
-                        cb_held.as_ptr(),
-                        core::ptr::with_exposed_provenance_mut(ctx),
-                        core::ptr::null_mut(),
-                    );
-                }
+                crate::executive::callback::notify(&cb_held, ctx, 0);
             }
             Ok(NtSuccess::SUCCESS)
         }

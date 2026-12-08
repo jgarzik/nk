@@ -28,7 +28,7 @@ pub(super) struct CapturedSendAttrs {
     /// When `from_security_context == true`, `impersonation_level` was already
     /// clamped at `NtAlpcCreateSecurityContext` time; otherwise it is an inline
     /// QoS override that must still be clamped by the caller's effective level.
-    pub(super) sec_override: Option<(Option<ObRef>, u32, bool)>,
+    pub(super) sec_override: Option<(Option<ObRef<crate::security::token::TokenBody>>, u32, bool)>,
 }
 
 /// Read a POD structure `T` from a single-fetched byte snapshot at `off`.
@@ -416,11 +416,8 @@ pub(super) fn map_alpc_section_into_current(
     } else {
         nk_memory::protect::PAGE_READONLY
     };
-    let sec_typed = sec_ref
-        .downcast::<crate::memory::section::Section>()
-        .map_err(|_| STATUS_OBJECT_TYPE_MISMATCH)?;
     let pending_view =
-        view::map_view_in_current_pending(&sec_typed, sec_offset, map_size as u64, protect)?;
+        view::map_view_in_current_pending(&sec_ref, sec_offset, map_size as u64, protect)?;
     Ok(AlpcPendingView {
         view: pending_view,
         owner_port,
@@ -477,18 +474,17 @@ pub(crate) fn alpc_create_port_section(
         )
     };
 
-    let sec_send = sec_ref.into_untyped();
-    let insert_res: Result<u64, (NTSTATUS, ObRef)> = {
+    let insert_res: Result<u64, (NTSTATUS, ObRef<crate::memory::section::Section>)> = {
         let mut st = STATE.lock();
         let next_id = st.next_section_id;
         match st.engine.port_meta_mut(port_id) {
             Some(meta) if meta.sections.len() < MAX_PORT_SECTIONS => {
                 if meta.sections.try_reserve(1).is_err() {
-                    Err((STATUS_INSUFFICIENT_RESOURCES, sec_send))
+                    Err((STATUS_INSUFFICIENT_RESOURCES, sec_ref))
                 } else {
                     meta.sections.push(AlpcSection {
                         id: next_id,
-                        section: sec_send,
+                        section: sec_ref,
                         offset: 0,
                         size,
                         writable,
@@ -498,8 +494,8 @@ pub(crate) fn alpc_create_port_section(
                     Ok(next_id)
                 }
             }
-            Some(_) => Err((STATUS_INSUFFICIENT_RESOURCES, sec_send)),
-            None => Err((STATUS_INVALID_PORT_HANDLE, sec_send)),
+            Some(_) => Err((STATUS_INSUFFICIENT_RESOURCES, sec_ref)),
+            None => Err((STATUS_INVALID_PORT_HANDLE, sec_ref)),
         }
     };
     let sec_id = match insert_res {
@@ -657,7 +653,7 @@ pub(crate) fn alpc_create_security_context<'s>(
     let captured = capture_current_sender();
     let imp_level = req_imp.min(captured.effective_level);
     let tok_ref = captured.token;
-    let insert_res: Result<usize, (NTSTATUS, Option<ObRef>)> = {
+    let insert_res: Result<usize, (NTSTATUS, Option<ObRef<crate::security::token::TokenBody>>)> = {
         let mut st = STATE.lock();
         let next_id = st.next_sec_id;
         match st.engine.port_meta_mut(port_id) {
