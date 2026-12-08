@@ -755,6 +755,7 @@ fn status(error: Error) -> NTSTATUS {
         Error::NoMemory => STATUS_INSUFFICIENT_RESOURCES,
         Error::Deleted => STATUS_KEY_DELETED,
         Error::HasSubkeys => STATUS_CANNOT_DELETE,
+        Error::QuotaExceeded => STATUS_REGISTRY_QUOTA_LIMIT,
     }
 }
 

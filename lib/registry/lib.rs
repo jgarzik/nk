@@ -66,6 +66,14 @@ impl KeyId {
     }
 }
 
+/// Maximum byte length of a single registry value's data payload (16 MiB).
+pub const MAX_VALUE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Default cumulative live payload byte quota for a [`Hive`] (256 MiB:
+/// comfortably above combined Windows 10 system/software/driver hives while
+/// preventing unbounded kernel pool exhaustion by writers with `KEY_SET_VALUE`).
+pub const DEFAULT_MAX_HIVE_BYTES: usize = 256 * 1024 * 1024;
+
 /// Why a request failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
@@ -78,6 +86,9 @@ pub enum Error {
     /// The key has subkeys and so cannot be deleted
     /// (`STATUS_CANNOT_DELETE`).
     HasSubkeys,
+    /// The write would exceed `MAX_VALUE_BYTES` or the hive's live byte quota
+    /// (`STATUS_REGISTRY_QUOTA_LIMIT`); nothing was changed.
+    QuotaExceeded,
 }
 
 struct Value {
@@ -222,6 +233,26 @@ pub struct Hive {
     /// (threaded through `Key::parent` with `usize::MAX` sentinel; zero extra
     /// heap allocations).
     free_head: Option<usize>,
+    /// Live payload bytes currently stored across all non-deleted keys
+    /// (key names, classes, security descriptors, value names, and value data).
+    live_bytes: usize,
+    /// Maximum allowed [`live_bytes`] before writes fail with [`Error::QuotaExceeded`].
+    max_bytes: usize,
+}
+
+fn key_payload_bytes(key: &Key) -> usize {
+    let mut total = key
+        .name
+        .len()
+        .saturating_mul(2)
+        .saturating_add(key.class.len())
+        .saturating_add(key.security.len());
+    for value in &key.values {
+        total = total
+            .saturating_add(value.name.len().saturating_mul(2))
+            .saturating_add(value.data.len());
+    }
+    total
 }
 
 /// The value a symbolic link keeps its target in, `SymbolicLinkValue`,
@@ -277,12 +308,38 @@ impl Default for Hive {
 }
 
 impl Hive {
-    /// An empty registry, without even a root.
+    /// An empty registry, without even a root, using [`DEFAULT_MAX_HIVE_BYTES`].
     pub const fn new() -> Self {
+        Self::with_quota(DEFAULT_MAX_HIVE_BYTES)
+    }
+
+    /// An empty registry with an explicit cumulative live payload byte quota.
+    pub const fn with_quota(max_bytes: usize) -> Self {
         Self {
             keys: KeySlab::new(),
             free_head: None,
+            live_bytes: 0,
+            max_bytes,
         }
+    }
+
+    /// Current live payload bytes accounted against this hive's quota.
+    pub const fn live_bytes(&self) -> usize {
+        self.live_bytes
+    }
+
+    /// Check whether replacing `old_bytes` with `new_bytes` stays within
+    /// `self.max_bytes`, returning the new [`live_bytes`] total on success.
+    pub(crate) fn check_quota(&self, old_bytes: usize, new_bytes: usize) -> Result<usize, Error> {
+        let after = self
+            .live_bytes
+            .saturating_sub(old_bytes)
+            .checked_add(new_bytes)
+            .ok_or(Error::QuotaExceeded)?;
+        if after > self.max_bytes {
+            return Err(Error::QuotaExceeded);
+        }
+        Ok(after)
     }
 
     /// Push a deleted slot with `open == 0` onto the intrusive O(1) free list.
@@ -310,6 +367,8 @@ impl Hive {
     }
 
     fn add(&mut self, name: &[u16], parent: usize) -> Result<usize, Error> {
+        let name_bytes = name.len().checked_mul(2).ok_or(Error::QuotaExceeded)?;
+        let after = self.check_quota(0, name_bytes)?;
         let key = Key {
             name: exact(name)?,
             parent,
@@ -325,14 +384,16 @@ impl Hive {
         };
         // Reuse a deleted key slot nobody has open any more in O(1), or
         // append a new slot to the slab.
-        if let Some(vacant) = self.free_head {
+        let idx = if let Some(vacant) = self.free_head {
             let next = self.keys[vacant].parent;
             self.free_head = (next != usize::MAX).then_some(next);
             self.keys[vacant] = key;
-            Ok(vacant)
+            vacant
         } else {
-            self.keys.push(key)
-        }
+            self.keys.push(key)?
+        };
+        self.live_bytes = after;
+        Ok(idx)
     }
 
     fn live(&self, key: KeyId) -> Result<usize, Error> {
@@ -386,15 +447,17 @@ impl Hive {
             above.longest.name = 0;
             above.longest.class = 0;
         }
-        let free_now = {
+        let (reclaimed, free_now) = {
             let gone = &mut self.keys[index];
+            let reclaimed = key_payload_bytes(gone);
             gone.deleted = true;
             gone.name = Vec::new();
             gone.values = Vec::new();
             gone.class = Vec::new();
             gone.security = Vec::new();
-            gone.open == 0
+            (reclaimed, gone.open == 0)
         };
+        self.live_bytes = self.live_bytes.saturating_sub(reclaimed);
         if free_now {
             self.push_free(index);
         }
@@ -469,17 +532,23 @@ impl Hive {
             above.longest.class = 0;
         }
         for idx in all {
-            let free_now = {
+            let (reclaimed, free_now) = {
                 let gone = &mut self.keys[idx];
                 let newly_deleted = !gone.deleted;
+                let reclaimed = if newly_deleted {
+                    key_payload_bytes(gone)
+                } else {
+                    0
+                };
                 gone.deleted = true;
                 gone.children = Vec::new();
                 gone.name = Vec::new();
                 gone.values = Vec::new();
                 gone.class = Vec::new();
                 gone.security = Vec::new();
-                newly_deleted && gone.open == 0
+                (reclaimed, newly_deleted && gone.open == 0)
             };
+            self.live_bytes = self.live_bytes.saturating_sub(reclaimed);
             if free_now {
                 self.push_free(idx);
             }
@@ -643,6 +712,23 @@ impl Hive {
         data: &[u8],
     ) -> Result<(), Error> {
         let index = self.live(key)?;
+        if data.len() > MAX_VALUE_BYTES {
+            return Err(Error::QuotaExceeded);
+        }
+        let existing_pos = self.keys[index]
+            .values
+            .iter()
+            .position(|value| same(&value.name, name));
+        let (old_bytes, new_bytes) = if let Some(pos) = existing_pos {
+            (self.keys[index].values[pos].data.len(), data.len())
+        } else {
+            let name_bytes = name.len().checked_mul(2).ok_or(Error::QuotaExceeded)?;
+            let added = name_bytes
+                .checked_add(data.len())
+                .ok_or(Error::QuotaExceeded)?;
+            (0, added)
+        };
+        let after = self.check_quota(old_bytes, new_bytes)?;
         let data = exact(data)?;
         let longest = Longest {
             value_name: name.len() as u32 * 2,
@@ -650,9 +736,9 @@ impl Hive {
             ..Longest::default()
         };
         let values = &mut self.keys[index].values;
-        if let Some(value) = values.iter_mut().find(|value| same(&value.name, name)) {
-            value.kind = kind;
-            value.data = data;
+        if let Some(pos) = existing_pos {
+            values[pos].kind = kind;
+            values[pos].data = data;
         } else {
             let name = exact(name)?;
             if values.len() < 8 {
@@ -662,6 +748,7 @@ impl Hive {
             }
             values.push(Value { name, kind, data });
         }
+        self.live_bytes = after;
         self.keys[index].longest.raise(longest);
         Ok(())
     }
@@ -1332,5 +1419,65 @@ mod tests {
             Err(Error::Deleted)
         );
         hive.closed(KeyId::from_index(999_999));
+    }
+
+    #[test]
+    fn live_hive_and_value_quotas_enforce_and_reclaim() {
+        // Root ("REGISTRY" = 16 bytes) + subkey ("Sub" = 6 bytes) = 22 bytes.
+        let mut hive = Hive::with_quota(100);
+        let root = hive.root().unwrap();
+        let base_root = hive.live_bytes();
+        assert_eq!(base_root, ROOT.len() * 2);
+
+        let (sub, _) = hive.create(root, &w("Sub")).unwrap();
+        assert_eq!(hive.live_bytes(), base_root + 6);
+
+        // Value name "V" (2 bytes) + 70 bytes data -> total 94 <= 100.
+        hive.set_value(sub, &w("V"), 3, &[0xAB; 70]).unwrap();
+        assert_eq!(hive.live_bytes(), base_root + 6 + 2 + 70);
+
+        // Second value pushing total past 100 fails without changing live_bytes or state.
+        assert_eq!(
+            hive.set_value(sub, &w("W"), 3, &[1; 10]),
+            Err(Error::QuotaExceeded)
+        );
+        assert_eq!(hive.live_bytes(), base_root + 6 + 2 + 70);
+        assert_eq!(hive.value(sub, &w("W")), Err(Error::NotFound));
+
+        // Overwriting "V" with same/smaller data succeeds and reclaims delta.
+        hive.set_value(sub, &w("V"), 3, &[0xCD; 20]).unwrap();
+        assert_eq!(hive.live_bytes(), base_root + 6 + 2 + 20);
+
+        // Class and security writes are also accounted and capped.
+        hive.set_class(sub, &[1; 30]).unwrap();
+        assert_eq!(hive.live_bytes(), base_root + 6 + 2 + 20 + 30);
+        assert_eq!(hive.set_security(sub, &[2; 40]), Err(Error::QuotaExceeded));
+        hive.set_security(sub, &[2; 10]).unwrap();
+        assert_eq!(hive.live_bytes(), base_root + 6 + 2 + 20 + 30 + 10);
+
+        // Deleting a value reclaims its name + data.
+        hive.delete_value(sub, &w("V")).unwrap();
+        assert_eq!(hive.live_bytes(), base_root + 6 + 30 + 10);
+
+        // Deleting the key reclaims its name, class, and security descriptor.
+        hive.delete(sub).unwrap();
+        assert_eq!(hive.live_bytes(), base_root);
+
+        // Subtree removal reclaims every descendant's payload bytes.
+        let (branch, _) = hive.create(root, &w("Branch")).unwrap();
+        let (leaf, _) = hive.create(branch, &w("Leaf")).unwrap();
+        hive.set_value(leaf, &w("X"), 3, &[9; 12]).unwrap();
+        assert!(hive.live_bytes() > base_root);
+        hive.remove_subtree(branch, true).unwrap();
+        assert_eq!(hive.live_bytes(), base_root);
+
+        // Single value above MAX_VALUE_BYTES fails regardless of hive quota.
+        let mut big = Hive::new();
+        let r = big.root().unwrap();
+        let oversized = alloc::vec![0u8; MAX_VALUE_BYTES + 1];
+        assert_eq!(
+            big.set_value(r, &w("Huge"), 3, &oversized),
+            Err(Error::QuotaExceeded)
+        );
     }
 }
