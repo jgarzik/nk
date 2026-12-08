@@ -776,11 +776,13 @@ pub(crate) unsafe extern "C" fn RtlCreateUnicodeString(
         len += 1;
     }
     let (byte_len, max_len) = nk_rtl::init_unicode_lengths(len);
-    let buf = crate::memory::pool::alloc(usize::from(max_len), u32::from_le_bytes(*b"Strg"))
-        .cast::<u16>();
-    if buf.is_null() {
+    let Ok(buf_block) = crate::memory::pool::PoolBlock::try_alloc(
+        usize::from(max_len),
+        u32::from_le_bytes(*b"Strg"),
+    ) else {
         return 0;
-    }
+    };
+    let buf = buf_block.into_raw().cast::<u16>();
     for i in 0..len {
         // SAFETY: `i < len`, before `source`'s NUL terminator.
         let ch = unsafe { source.wrapping_add(i).read_unaligned() };
@@ -918,11 +920,13 @@ pub(crate) unsafe extern "C" fn RtlIsNameLegalDOS8Dot3(
         // SAFETY: caller guarantees non-null `oem_name` is readable.
         let mut dest = unsafe { oem_name.read_unaligned() };
         if dest.Buffer.is_null() {
-            let buf = crate::memory::pool::alloc(oem_bytes.len() + 1, u32::from_le_bytes(*b"Oem8"));
-            if buf.is_null() {
+            let Ok(buf_block) = crate::memory::pool::PoolBlock::try_alloc(
+                oem_bytes.len() + 1,
+                u32::from_le_bytes(*b"Oem8"),
+            ) else {
                 return 0;
-            }
-            dest.Buffer = buf;
+            };
+            dest.Buffer = buf_block.into_raw();
             dest.MaximumLength = oem_len + 1;
         }
         if usize::from(dest.MaximumLength) < oem_bytes.len() {

@@ -1285,16 +1285,19 @@ pub(crate) unsafe extern "C" fn IoQueryFullDriverPath(
     let Ok(max_len) = u16::try_from(bytes) else {
         return STATUS_INSUFFICIENT_RESOURCES;
     };
-    let buf = pool::alloc(bytes, TAG_EXTENSION);
-    if buf.is_null() {
+    let Ok(mut block) = pool::PoolBlock::try_alloc(bytes, TAG_EXTENSION) else {
         return STATUS_INSUFFICIENT_RESOURCES;
-    }
-    // SAFETY: `buf` is a fresh pool allocation of `bytes` bytes and does not overlap `units`.
-    unsafe { buf.copy_from_nonoverlapping(units.as_ptr().cast(), bytes) };
+    };
+    // SAFETY: `block` is a fresh pool allocation of `bytes` bytes and does not overlap `units`.
+    unsafe {
+        block
+            .as_mut_ptr()
+            .copy_from_nonoverlapping(units.as_ptr().cast(), bytes)
+    };
     let out_us = UNICODE_STRING {
         Length: max_len - 2,
         MaximumLength: max_len,
-        Buffer: buf.cast(),
+        Buffer: block.into_raw().cast(),
     };
     // SAFETY: caller guarantees `full_path_information` is writable.
     unsafe { full_path_information.write_unaligned(out_us) };
@@ -1435,21 +1438,17 @@ pub(crate) unsafe extern "C" fn deleted(body: *mut c_void) {
             // SAFETY: `this` is an `IO_CLIENT_EXTENSION` allocated by `IoAllocateDriverObjectExtension`.
             next = unsafe { (*this).NextExtension };
             // SAFETY: `this` is uniquely owned during driver deletion.
-            unsafe { pool::free_checked(this.cast()) };
+            drop(unsafe { pool::PoolBlock::adopt(this.cast()) });
         }
         // SAFETY: `extension` belongs exclusively to `driver` during deletion.
         let callbacks = unsafe { (*extension).FsFilterCallbacks };
         // SAFETY: `extension` belongs exclusively to `driver` during deletion.
         unsafe { (*extension).FsFilterCallbacks = core::ptr::null_mut() };
-        if !callbacks.is_null() {
-            // SAFETY: `callbacks` was pool-allocated for this driver and is uniquely owned during deletion.
-            unsafe { pool::free_checked(callbacks.cast()) };
-        }
+        // SAFETY: `callbacks` is null or was pool-allocated for this driver and is uniquely owned during deletion.
+        drop(unsafe { pool::PoolBlock::adopt(callbacks.cast()) });
     }
-    if !name_buf.is_null() {
-        // SAFETY: `name_buf` came from `alloc_driver_name_strings` and is uniquely owned during deletion.
-        unsafe { pool::free_checked(name_buf.cast()) };
-    }
+    // SAFETY: `name_buf` is null or came from `alloc_driver_name_strings` and is uniquely owned during deletion.
+    drop(unsafe { pool::PoolBlock::adopt(name_buf.cast()) });
     // SAFETY: `DRIVER_TYPE` registered `own_front = DRIVER_EXT_FRONT`.
     let ext_ptr = unsafe { object::object::own_record(body.cast()) }.cast::<NkDriverExt>();
     // SAFETY: `ext_ptr` points to `driver`'s initialized `own_front` prefix.

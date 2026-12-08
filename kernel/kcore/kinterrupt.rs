@@ -40,9 +40,7 @@ use nk_ntabi::interrupt::{
 };
 use nk_ntabi::io::DEVICE_OBJECT;
 use nk_ntabi::ke::{KIRQL, KSPIN_LOCK, LIST_ENTRY};
-use nk_ntabi::status::{
-    NTSTATUS, STATUS_INSUFFICIENT_RESOURCES, STATUS_INVALID_PARAMETER, STATUS_SUCCESS,
-};
+use nk_ntabi::status::{NTSTATUS, STATUS_INVALID_PARAMETER, STATUS_SUCCESS};
 
 const TAG: u32 = u32::from_le_bytes(*b"Int ");
 const VECTORS: usize = 1024;
@@ -366,10 +364,8 @@ pub(crate) unsafe fn connect(connection: &Connection) -> Result<*mut KINTERRUPT,
         return Err(STATUS_INVALID_PARAMETER);
     }
     let size = size_of::<KINTERRUPT>();
-    let interrupt = pool::alloc_zeroed(size, TAG).cast::<KINTERRUPT>();
-    if interrupt.is_null() {
-        return Err(STATUS_INSUFFICIENT_RESOURCES);
-    }
+    let mut interrupt_block = pool::PoolBlock::try_alloc_zeroed(size, TAG)?;
+    let interrupt = interrupt_block.as_mut_ptr().cast::<KINTERRUPT>();
     let own_lock = interrupt
         .wrapping_byte_add(core::mem::offset_of!(KINTERRUPT, SpinLock))
         .cast::<KSPIN_LOCK>();
@@ -431,10 +427,9 @@ pub(crate) unsafe fn connect(connection: &Connection) -> Result<*mut KINTERRUPT,
     }
     // SAFETY: `interrupt` was just initialized above.
     if unsafe { activate(interrupt) } {
-        Ok(interrupt)
+        Ok(interrupt_block.into_raw().cast())
     } else {
-        // SAFETY: `interrupt` failed to activate and is not in any chain.
-        unsafe { free(interrupt) };
+        drop(interrupt_block);
         Err(STATUS_INVALID_PARAMETER)
     }
 }
@@ -445,7 +440,7 @@ pub(crate) unsafe fn connect(connection: &Connection) -> Result<*mut KINTERRUPT,
 /// `interrupt` came from [`connect`] and is not in a chain.
 unsafe fn free(interrupt: *mut KINTERRUPT) {
     // SAFETY: pool block is uniquely owned and no longer referenced.
-    unsafe { pool::free_checked(interrupt.cast()) };
+    drop(unsafe { pool::PoolBlock::adopt(interrupt.cast()) });
 }
 
 /// Link `interrupt` into its vector's chain, so its routine is called;

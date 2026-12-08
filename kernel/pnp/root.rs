@@ -45,12 +45,16 @@ pub(crate) fn root() -> *mut DEVICE_OBJECT {
 /// list), in a pool block the receiver frees. Null without memory.
 pub(crate) fn pool_string(units: &[u16]) -> usize {
     let bytes = units.len() * 2;
-    let block = pool::alloc(bytes, super::TAG);
-    if !block.is_null() {
-        // SAFETY: a fresh block of that many bytes.
-        unsafe { block.copy_from_nonoverlapping(units.as_ptr().cast(), bytes) };
+    let Ok(mut block) = pool::PoolBlock::try_alloc(bytes, super::TAG) else {
+        return 0;
+    };
+    // SAFETY: a fresh block of that many bytes.
+    unsafe {
+        block
+            .as_mut_ptr()
+            .copy_from_nonoverlapping(units.as_ptr().cast(), bytes);
     }
-    block as usize
+    block.into_raw() as usize
 }
 
 /// Complete `request` with `status` and `information`.
@@ -86,10 +90,10 @@ pub(crate) fn relations_of(devices: &[Pdo]) -> usize {
         return 0;
     };
     let size = device_relations_size(devices.len().max(1));
-    let block = pool::alloc_zeroed(size, super::TAG).cast::<DEVICE_RELATIONS>();
-    if block.is_null() {
+    let Ok(block_owner) = pool::PoolBlock::try_alloc_zeroed(size, super::TAG) else {
         return 0;
-    }
+    };
+    let block = block_owner.into_raw().cast::<DEVICE_RELATIONS>();
     let count_ptr = block
         .cast::<u8>()
         .wrapping_add(core::mem::offset_of!(DEVICE_RELATIONS, Count))
@@ -119,10 +123,10 @@ pub(crate) unsafe fn relations_of_raw(devices: &[*mut DEVICE_OBJECT]) -> usize {
         return 0;
     };
     let size = device_relations_size(devices.len().max(1));
-    let block = pool::alloc_zeroed(size, super::TAG).cast::<DEVICE_RELATIONS>();
-    if block.is_null() {
+    let Ok(block_owner) = pool::PoolBlock::try_alloc_zeroed(size, super::TAG) else {
         return 0;
-    }
+    };
+    let block = block_owner.into_raw().cast::<DEVICE_RELATIONS>();
     let count_ptr = block
         .cast::<u8>()
         .wrapping_add(core::mem::offset_of!(DEVICE_RELATIONS, Count))

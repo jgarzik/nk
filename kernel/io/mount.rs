@@ -186,7 +186,7 @@ pub(crate) unsafe fn release(vpb: *mut VPB) {
     unsafe { dismount(volume) };
     if free_vpb {
         // SAFETY: pool block is uniquely owned and no longer referenced.
-        unsafe { crate::memory::pool::free_checked(vpb.cast()) };
+        drop(unsafe { crate::memory::pool::PoolBlock::adopt(vpb.cast()) });
     }
 }
 
@@ -365,7 +365,7 @@ pub(crate) unsafe fn dismount_raw(vpb: *mut VPB) -> NTSTATUS {
     unsafe { dismount(volume) };
     if free_vpb {
         // SAFETY: pool block is uniquely owned and no longer referenced.
-        unsafe { crate::memory::pool::free_checked(vpb.cast()) };
+        drop(unsafe { crate::memory::pool::PoolBlock::adopt(vpb.cast()) });
     }
     STATUS_SUCCESS
 }
@@ -586,10 +586,8 @@ pub(crate) unsafe extern "C" fn IoVerifyVolume(
             drop(fresh_block);
             // SAFETY: `dismount_vol` is null or detached by `take_if_free`.
             unsafe { dismount(dismount_vol) };
-            if !free_old.is_null() {
-                // SAFETY: `free_old` was detached by `take_if_free` with zero remaining references.
-                unsafe { crate::memory::pool::free_checked(free_old.cast()) };
-            }
+            // SAFETY: `free_old` is null or was detached by `take_if_free` with zero remaining references.
+            drop(unsafe { crate::memory::pool::PoolBlock::adopt(free_old.cast()) });
             (st, true)
         } else {
             if let Some(v) = g.vpb.take() {

@@ -464,10 +464,12 @@ pub(crate) unsafe extern "C" fn RtlFormatCurrentUserKeyPath(
     let units: alloc::vec::Vec<u16> = PATH.encode_utf16().collect();
     let byte_len = units.len() * 2;
     let alloc_len = byte_len + 2;
-    let buf = crate::memory::pool::alloc(alloc_len, u32::from_le_bytes(*b"RtlU")).cast::<u16>();
-    if buf.is_null() {
+    let Ok(buf_block) =
+        crate::memory::pool::PoolBlock::try_alloc(alloc_len, u32::from_le_bytes(*b"RtlU"))
+    else {
         return nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES;
-    }
+    };
+    let buf = buf_block.into_raw().cast::<u16>();
     #[expect(
         clippy::cast_possible_truncation,
         reason = "fixed registry path length is 48 bytes"

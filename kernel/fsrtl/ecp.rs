@@ -117,10 +117,10 @@ pub(crate) unsafe extern "C" fn FsRtlAllocateExtraCreateParameterList(
     if ecp_list.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    let raw = pool::alloc_zeroed(size_of::<ECP_LIST>(), TAG_ECP).cast::<ECP_LIST>();
-    if raw.is_null() {
+    let Ok(block) = pool::PoolBlock::try_alloc_zeroed(size_of::<ECP_LIST>(), TAG_ECP) else {
         return STATUS_INSUFFICIENT_RESOURCES;
-    }
+    };
+    let raw = block.into_raw().cast::<ECP_LIST>();
     let head = raw
         .cast::<u8>()
         .wrapping_add(offset_of!(ECP_LIST, EcpList))
@@ -192,10 +192,9 @@ fn alloc_ecp(
         return Err(STATUS_INSUFFICIENT_RESOURCES);
     };
     let tag = if pool_tag == 0 { TAG_ECP } else { pool_tag };
-    let raw = pool::alloc_zeroed(total, tag).cast::<EcpHeader>();
-    if raw.is_null() {
-        return Err(STATUS_INSUFFICIENT_RESOURCES);
-    }
+    let raw = pool::PoolBlock::try_alloc_zeroed(total, tag)?
+        .into_raw()
+        .cast::<EcpHeader>();
     // SAFETY: `raw` is a freshly allocated, aligned pool block sized for `EcpHeader` + context.
     unsafe {
         raw.write(EcpHeader {

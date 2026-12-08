@@ -40,7 +40,7 @@ pub(crate) fn alloc(bytes: usize, lowest: u64, highest: u64, boundary: u64) -> *
 /// has no remaining live references or DMA accesses.
 pub(crate) unsafe fn free(base: *mut u8) {
     // SAFETY: per the contract.
-    unsafe { pool::free_checked(base.cast()) };
+    drop(unsafe { pool::PoolBlock::adopt(base) });
 }
 
 /// [`MmAllocateContiguousNodeMemory`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-mmallocatecontiguousnodememory).

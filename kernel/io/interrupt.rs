@@ -184,10 +184,10 @@ unsafe fn connect_messages(
     }
     let size = core::mem::offset_of!(IO_INTERRUPT_MESSAGE_INFO, MessageInfo)
         + messages.len() * size_of::<IO_INTERRUPT_MESSAGE_INFO_ENTRY>();
-    let table = pool::alloc_zeroed(size, TAG).cast::<IO_INTERRUPT_MESSAGE_INFO>();
-    if table.is_null() {
+    let Ok(block) = pool::PoolBlock::try_alloc_zeroed(size, TAG) else {
         return Err(STATUS_INSUFFICIENT_RESOURCES);
-    }
+    };
+    let table = block.into_raw().cast::<IO_INTERRUPT_MESSAGE_INFO>();
     // SAFETY: `table` is freshly allocated zeroed storage for `IO_INTERRUPT_MESSAGE_INFO`.
     unsafe { (*table).UnifiedIrql = synchronize };
     let entries = table
@@ -267,7 +267,7 @@ unsafe fn disconnect_messages(table: *mut IO_INTERRUPT_MESSAGE_INFO) {
         unsafe { kinterrupt::disconnect(interrupt) };
     }
     // SAFETY: `table` was pool-allocated by `connect_messages` and all its interrupts are disconnected.
-    unsafe { pool::free_checked(table.cast()) };
+    drop(unsafe { pool::PoolBlock::adopt(table.cast()) });
 }
 
 /// The interrupt objects of a message table.

@@ -141,10 +141,12 @@ unsafe fn write_base(base: *mut BASE_MCB, pairs: &[Pair]) -> bool {
         while room < pair_count {
             room = room.saturating_mul(2);
         }
-        let array = pool::alloc(room as usize * size_of::<Pair>(), TAG_PAIRS);
-        if array.is_null() {
+        let Ok(array_block) =
+            pool::PoolBlock::try_alloc(room as usize * size_of::<Pair>(), TAG_PAIRS)
+        else {
             return false;
-        }
+        };
+        let array = array_block.into_raw();
         if !old_mapping.is_null() {
             // SAFETY: `old_mapping` is a pool block owned by this MCB.
             unsafe { super::free_pool(old_mapping.cast()) };
@@ -229,32 +231,19 @@ unsafe fn put(to: *mut i64, value: Option<u32>) {
 /// RAII owner for a raw executive pool block during fallible `LARGE_MCB`
 /// initialization; frees the block on error before raising at the export edge.
 #[must_use]
-struct RawPoolBlock(*mut u8);
+struct RawPoolBlock(pool::PoolBlock);
 
 impl RawPoolBlock {
     fn alloc(size: usize, tag: u32) -> Result<Self, NTSTATUS> {
-        let ptr = pool::alloc(size, tag);
-        if ptr.is_null() {
-            Err(STATUS_INSUFFICIENT_RESOURCES)
-        } else {
-            Ok(Self(ptr))
-        }
+        pool::PoolBlock::try_alloc(size, tag).map(Self)
     }
 
     fn as_mut_ptr(&self) -> *mut u8 {
-        self.0
+        self.0.as_ptr().cast_mut()
     }
 
     fn into_raw(self) -> *mut u8 {
-        let this = core::mem::ManuallyDrop::new(self);
-        this.0
-    }
-}
-
-impl Drop for RawPoolBlock {
-    fn drop(&mut self) {
-        // SAFETY: `self.0` was allocated by `pool::alloc` in `Self::alloc` and is unshared.
-        unsafe { super::free_pool(self.0) };
+        self.0.into_raw()
     }
 }
 
@@ -535,10 +524,12 @@ pub(crate) unsafe extern "C" fn FsRtlNumberOfRunsInLargeMcb(mcb: *mut LARGE_MCB)
 // ---- BASE_MCB (caller-synchronized mapping control blocks) --------------
 
 fn init_base_mcb(mcb: &mut core::mem::MaybeUninit<BASE_MCB>, pool_type: u32, flags: u16) -> bool {
-    let array = pool::alloc(FIRST_PAIRS as usize * size_of::<Pair>(), TAG_PAIRS);
-    if array.is_null() {
+    let Ok(array_block) =
+        pool::PoolBlock::try_alloc(FIRST_PAIRS as usize * size_of::<Pair>(), TAG_PAIRS)
+    else {
         return false;
-    }
+    };
+    let array = array_block.into_raw();
     mcb.write(BASE_MCB {
         MaximumPairCount: FIRST_PAIRS,
         PairCount: 0,

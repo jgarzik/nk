@@ -284,19 +284,20 @@ unsafe fn grow(resource: *mut ERESOURCE, may_wait: bool) -> bool {
     };
     let size = if seen == 0 { FIRST_TABLE } else { seen * 2 };
     // Zeroed: every owner slot free.
-    let fresh =
-        pool::alloc_zeroed(size as usize * size_of::<OWNER_ENTRY>(), TAG).cast::<OWNER_ENTRY>();
-    if fresh.is_null() {
+    let Ok(mut fresh_block) =
+        pool::PoolBlock::try_alloc_zeroed(size as usize * size_of::<OWNER_ENTRY>(), TAG)
+    else {
         if !may_wait {
             return false;
         }
         wait::delay(-100_000);
         return true;
-    }
-    let stale = {
+    };
+    let stale: Option<pool::PoolBlock> = {
         // SAFETY: caller guarantees `resource` is an initialized `ERESOURCE`.
         let lock = unsafe { Locked::take(resource) };
         if lock.table_size() == seen {
+            let fresh = fresh_block.as_mut_ptr().cast::<OWNER_ENTRY>();
             // SAFETY: `fresh` is an exclusively owned zeroed pool allocation of `size` entries.
             unsafe { (*fresh).Bits = size };
             // SAFETY: `lock` holds `resource`'s spin lock exclusively.
@@ -308,16 +309,14 @@ unsafe fn grow(resource: *mut ERESOURCE, may_wait: bool) -> bool {
                 unsafe { core::ptr::copy_nonoverlapping(src, dst, seen as usize - 1) };
             }
             // SAFETY: `lock` holds `resource`'s spin lock exclusively.
-            unsafe { (*resource).OwnerTable = fresh };
-            old
+            unsafe { (*resource).OwnerTable = fresh_block.into_raw().cast() };
+            // SAFETY: `old` is null or the superseded `OwnerTable` pool block detached above.
+            unsafe { pool::PoolBlock::adopt(old.cast()) }
         } else {
-            fresh
+            Some(fresh_block)
         }
     };
-    if !stale.is_null() {
-        // SAFETY: `stale` is either the superseded `OwnerTable` or our unused `fresh` allocation.
-        unsafe { pool::free_checked(stale.cast()) };
-    }
+    drop(stale);
     true
 }
 
@@ -495,10 +494,8 @@ pub(crate) unsafe fn delete(resource: *mut ERESOURCE) -> NTSTATUS {
         // SAFETY: `_lock` holds `resource`'s spin lock exclusively.
         unsafe { slot.replace(core::ptr::null_mut()) }
     };
-    if !table.is_null() {
-        // SAFETY: `table` is the kernel-allocated `OwnerTable` just detached from `resource`.
-        unsafe { pool::free_checked(table.cast()) };
-    }
+    // SAFETY: `table` is null or the kernel-allocated `OwnerTable` just detached from `resource`.
+    drop(unsafe { pool::PoolBlock::adopt(table.cast()) });
     STATUS_SUCCESS
 }
 

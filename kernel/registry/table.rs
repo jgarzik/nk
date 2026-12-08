@@ -270,16 +270,12 @@ struct RunState {
     rows: Rows,
     query: Query,
     /// The block the routine being called was lent its value in.
-    lent: *mut u8,
+    lent: Option<pool::PoolBlock>,
 }
 
 impl RunState {
     fn free_lent(&mut self) {
-        let lent = core::mem::replace(&mut self.lent, core::ptr::null_mut());
-        if !lent.is_null() {
-            // SAFETY: pool block is uniquely owned and no longer referenced.
-            unsafe { pool::free_checked(lent.cast()) };
-        }
+        drop(self.lent.take());
     }
 }
 
@@ -309,16 +305,14 @@ struct RoutineCall {
 /// all the same), then the name and its terminator. Returns the block,
 /// which is where the data are, and where the name is. The routine is
 /// given the kernel's copies, never the registry's own memory.
-fn lend(name: &[u16], data: &[u8]) -> Option<(*mut u8, *mut u16)> {
+fn lend(name: &[u16], data: &[u8]) -> Option<(pool::PoolBlock, *mut u16)> {
     let name_at = (data.len() + 2).next_multiple_of(2);
     let size = name_at + 2 * (name.len() + 1);
-    let block = pool::alloc_zeroed(size, TAG);
-    if block.is_null() {
-        return None;
-    }
+    let mut block = pool::PoolBlock::try_alloc_zeroed(size, TAG).ok()?;
+    let raw = block.as_mut_ptr();
     // SAFETY: a fresh block of `size` bytes holds `data`.
-    unsafe { block.copy_from_nonoverlapping(data.as_ptr(), data.len()) };
-    let text = block.wrapping_add(name_at).cast::<u16>();
+    unsafe { raw.copy_from_nonoverlapping(data.as_ptr(), data.len()) };
+    let text = raw.wrapping_add(name_at).cast::<u16>();
     // SAFETY: `text` sits at aligned offset `name_at` inside the same fresh block.
     unsafe { text.copy_from_nonoverlapping(name.as_ptr(), name.len()) };
     Some((block, text))
@@ -360,10 +354,7 @@ unsafe fn store_string(target: *mut c_void, slot: usize, text: &[u8]) -> Result<
         let Ok(maximum) = u16::try_from(room) else {
             return Err(STATUS_BUFFER_TOO_SMALL);
         };
-        buffer = pool::alloc(room, TAG_STRING);
-        if buffer.is_null() {
-            return Err(STATUS_INSUFFICIENT_RESOURCES);
-        }
+        buffer = pool::PoolBlock::try_alloc(room, TAG_STRING)?.into_raw();
         // SAFETY: caller supplied a writable `UNICODE_STRING.Buffer` field.
         unsafe { buf_ptr.write_unaligned(buffer.cast()) };
         // SAFETY: caller supplied a writable `UNICODE_STRING.MaximumLength` field.
@@ -437,7 +428,7 @@ enum Rest {
 unsafe fn act(
     key: KeyId,
     rows: &Rows,
-    lent: &mut *mut u8,
+    lent: &mut Option<pool::PoolBlock>,
     context: *mut c_void,
     action: Action<'_>,
 ) -> Rest {
@@ -452,16 +443,19 @@ unsafe fn act(
             let (routine, entry_context) = (rows.0[entry].routine, target(entry));
             // The call that carries no value carries no pointers.
             let (block, name) = match name.map(|name| lend(name, data)) {
-                Some(Some(lent)) => lent,
+                Some(Some((blk, text))) => (Some(blk), text),
                 Some(None) => return Rest::Done(Err(STATUS_INSUFFICIENT_RESOURCES)),
-                None => (core::ptr::null_mut(), core::ptr::null_mut()),
+                None => (None, core::ptr::null_mut()),
             };
+            let data_ptr = block
+                .as_ref()
+                .map_or(core::ptr::null_mut(), |b| b.as_ptr().cast_mut().cast());
             *lent = block;
             return Rest::Call(RoutineCall {
                 routine,
                 name,
                 kind,
-                data: block.cast(),
+                data: data_ptr,
                 length: u32::try_from(data.len()).unwrap_or(u32::MAX),
                 context,
                 entry_context,
@@ -685,7 +679,7 @@ unsafe fn query_table(
         key,
         rows: Rows(rows),
         query: Query::new(),
-        lent: core::ptr::null_mut(),
+        lent: None,
     }));
     let call_work = |run: &Run| {
         // SAFETY: per the contract; `run` is owned by `drop_on_unwind`.

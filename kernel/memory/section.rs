@@ -70,33 +70,29 @@ impl core::fmt::Pointer for Sop {
 /// Owned pool-allocated subsection directory (`TAG_DIRECTORY`).
 ///
 /// # Invariants
-/// `ptr` points to a live pool allocation of `len` `*mut Subsection` slots.
+/// `block` points to a live pool allocation of `len` `*mut Subsection` slots.
 struct SubDir {
-    ptr: NonNull<*mut Subsection>,
+    block: pool::PoolBlock,
     len: usize,
 }
 
 impl SubDir {
     fn new(len: usize) -> Option<Self> {
         let bytes = len.checked_mul(size_of::<usize>())?;
-        let raw = pool::alloc_zeroed(bytes, TAG_DIRECTORY).cast::<*mut Subsection>();
-        NonNull::new(raw).map(|ptr| Self { ptr, len })
+        let block = pool::PoolBlock::try_alloc_zeroed(bytes, TAG_DIRECTORY).ok()?;
+        Some(Self { block, len })
     }
 
     fn for_size(size: u64) -> Option<Self> {
         Self::new(rule::subsections(size).max(1))
     }
 
-    fn into_raw(self) -> (*mut *mut Subsection, usize) {
-        let this = ManuallyDrop::new(self);
-        (this.ptr.as_ptr(), this.len)
+    fn as_ptr(&mut self) -> *mut *mut Subsection {
+        self.block.as_mut_ptr().cast()
     }
-}
 
-impl Drop for SubDir {
-    fn drop(&mut self) {
-        // SAFETY: `self.ptr` is a uniquely owned `TAG_DIRECTORY` pool block.
-        unsafe { pool::free_checked(self.ptr.as_ptr().cast()) };
+    fn into_raw(self) -> (*mut *mut Subsection, usize) {
+        (self.block.into_raw().cast(), self.len)
     }
 }
 
@@ -108,13 +104,12 @@ impl Drop for SubDir {
 /// # Invariants
 /// When `Some`, `0` points to a uniquely owned zeroed `TAG_SUBSECTION` block
 /// not yet published into any subsection directory.
-pub(crate) struct SpareSubsection(Option<NonNull<Subsection>>);
+pub(crate) struct SpareSubsection(Option<pool::PoolBlock>);
 
 impl SpareSubsection {
     /// Allocate a fresh zeroed spare subsection block, or an empty holder on OOM.
     pub(crate) fn alloc() -> Self {
-        let raw = pool::alloc_zeroed(size_of::<Subsection>(), TAG_SUBSECTION).cast::<Subsection>();
-        Self(NonNull::new(raw))
+        Self(pool::PoolBlock::try_alloc_zeroed(size_of::<Subsection>(), TAG_SUBSECTION).ok())
     }
 
     /// Empty holder with no allocated block.
@@ -128,16 +123,7 @@ impl SpareSubsection {
     }
 
     fn take(&mut self) -> Option<*mut Subsection> {
-        self.0.take().map(NonNull::as_ptr)
-    }
-}
-
-impl Drop for SpareSubsection {
-    fn drop(&mut self) {
-        if let Some(ptr) = self.0.take() {
-            // SAFETY: unused `TAG_SUBSECTION` pool block never published.
-            unsafe { pool::free_checked(ptr.as_ptr().cast()) };
-        }
+        self.0.take().map(|b| b.into_raw().cast())
     }
 }
 
@@ -535,9 +521,9 @@ impl ControlArea {
 
 /// Grow `ca` to `size` bytes with the directory `dir` made beforehand.
 /// Returns the directory now unused, to drop outside `pfn::lock()`.
-fn grow(g: &mut Guard, ca: &ControlArea, size: u64, dir: SubDir) -> SubDir {
+fn grow(g: &mut Guard, ca: &ControlArea, size: u64, dir: SubDir) -> Option<pool::PoolBlock> {
     if size <= ca.size.read(g) {
-        return dir;
+        return Some(dir.block);
     }
     let old = ca.dir.read(g);
     let old_len = ca.dir_len.read(g);
@@ -550,14 +536,11 @@ fn grow(g: &mut Guard, ca: &ControlArea, size: u64, dir: SubDir) -> SubDir {
         ca.dir.set(g, new_ptr);
         ca.dir_len.set(g, new_len);
         ca.size.set(g, size);
-        return SubDir {
-            // SAFETY: `old` was a live `TAG_DIRECTORY` allocation of `old_len` entries.
-            ptr: unsafe { NonNull::new_unchecked(old) },
-            len: old_len,
-        };
+        // SAFETY: `old` was a live `TAG_DIRECTORY` allocation of `old_len` entries.
+        return unsafe { pool::PoolBlock::adopt(old.cast()) };
     }
     ca.size.set(g, size);
-    dir
+    Some(dir.block)
 }
 
 /// Create a standalone backing `ControlArea` (no `FILE_OBJECT` / `SOP`) for
@@ -578,8 +561,8 @@ pub(super) fn create_backing_control_area(
     } else {
         rule::subsections(size).max(1)
     };
-    let dir = SubDir::new(dir_len).ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
-    let dir_ptr = dir.ptr.as_ptr();
+    let mut dir = SubDir::new(dir_len).ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
+    let dir_ptr = dir.as_ptr();
     let len = dir.len;
     let fresh = pool::PoolBox::try_new(
         TAG_CONTROL_AREA,
@@ -630,13 +613,10 @@ pub(super) fn ensure_dir_capacity(ca: &CaRef, needed: usize) -> Result<(), NTSTA
             }
             ca_ref.dir.set(&mut g, new_ptr);
             ca_ref.dir_len.set(&mut g, len);
-            SubDir {
-                // SAFETY: `old` was a live `TAG_DIRECTORY` allocation of `old_len` entries.
-                ptr: unsafe { NonNull::new_unchecked(old) },
-                len: old_len,
-            }
+            // SAFETY: `old` was a live `TAG_DIRECTORY` allocation of `old_len` entries.
+            unsafe { pool::PoolBlock::adopt(old.cast()) }
         } else {
-            new_dir
+            Some(new_dir.block)
         }
     };
     drop(unused);
@@ -755,17 +735,17 @@ pub(crate) fn attach_data_section(
     }
     let size = max_size.next_multiple_of(PAGE_SIZE as u64);
     let dir = SubDir::for_size(size).ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
-    let fresh =
-        pool::alloc_zeroed(size_of::<ControlArea>(), TAG_CONTROL_AREA).cast::<ControlArea>();
-    let Some(fresh_nn) = NonNull::new(fresh) else {
-        return Err(STATUS_INSUFFICIENT_RESOURCES);
-    };
+    let fresh_block =
+        pool::PoolBlock::try_alloc_zeroed(size_of::<ControlArea>(), TAG_CONTROL_AREA)?;
     let file_clone = file.clone();
     let (ca, unused_fresh, unused_dir, unused_file) = {
         let mut g = pfn::lock();
         // SAFETY: the lock guards `DataSectionObject`; `sop` is live via `file`.
         let existing = unsafe { (*sop.as_ptr()).DataSectionObject }.cast::<ControlArea>();
         if existing.is_null() {
+            let fresh = fresh_block.into_raw().cast::<ControlArea>();
+            // SAFETY: `PoolBlock::into_raw` is non-null.
+            let fresh_nn = unsafe { NonNull::new_unchecked(fresh) };
             let (dir_ptr, len) = dir.into_raw();
             let sop_slot = fresh
                 .wrapping_byte_add(core::mem::offset_of!(ControlArea, sop))
@@ -777,7 +757,7 @@ pub(crate) fn attach_data_section(
                 .cast::<Option<ObRef<FILE_OBJECT>>>();
             // SAFETY: `file_slot` is uninitialized inline field storage of `fresh`.
             unsafe { file_slot.write(Some(file_clone)) };
-            // SAFETY: all fields of `fresh` are now initialized (scalars zeroed by `alloc_zeroed`).
+            // SAFETY: all fields of `fresh` are now initialized (scalars zeroed by `try_alloc_zeroed`).
             let ca = unsafe { &*fresh };
             ca.size.set(&mut g, size);
             ca.dir.set(&mut g, dir_ptr);
@@ -796,18 +776,15 @@ pub(crate) fn attach_data_section(
             (
                 // SAFETY: `existing` was checked non-null above.
                 AreaRef(unsafe { NonNull::new_unchecked(existing) }),
-                Some(fresh_nn),
-                Some(old_dir),
+                Some(fresh_block),
+                old_dir,
                 Some(file_clone),
             )
         }
     };
     drop(unused_dir);
     drop(unused_file);
-    if let Some(block) = unused_fresh {
-        // SAFETY: `fresh` was never published.
-        unsafe { pool::free_checked(block.as_ptr().cast()) };
-    }
+    drop(unused_fresh);
     Ok(ca)
 }
 
@@ -930,17 +907,17 @@ pub(super) fn attach_image_section(
     let Some(sop) = (unsafe { Sop::from_driver(sop_ptr) }) else {
         return Ok((None, backing));
     };
-    let fresh =
-        pool::alloc_zeroed(size_of::<ImageControlArea>(), TAG_IMAGE_CA).cast::<ImageControlArea>();
-    let Some(fresh_nn) = NonNull::new(fresh) else {
-        return Err(STATUS_INSUFFICIENT_RESOURCES);
-    };
+    let fresh_block =
+        pool::PoolBlock::try_alloc_zeroed(size_of::<ImageControlArea>(), TAG_IMAGE_CA)?;
     let file_clone = file.clone();
     let (ica_ref, chosen_backing, unused_fresh, unused_file) = {
         let mut g = pfn::lock();
         // SAFETY: guarded by `pfn::PFN`.
         let existing = unsafe { (*sop.as_ptr()).ImageSectionObject }.cast::<ImageControlArea>();
         if existing.is_null() {
+            let fresh = fresh_block.into_raw().cast::<ImageControlArea>();
+            // SAFETY: `PoolBlock::into_raw` is non-null.
+            let fresh_nn = unsafe { NonNull::new_unchecked(fresh) };
             let stored_backing = backing.clone();
             let sop_slot = fresh
                 .wrapping_byte_add(core::mem::offset_of!(ImageControlArea, sop))
@@ -957,7 +934,7 @@ pub(super) fn attach_image_section(
                 .cast::<PoolArc<super::view::ImageBacking>>();
             // SAFETY: `backing_slot` is uninitialized inline field storage of `fresh`.
             unsafe { backing_slot.write(stored_backing) };
-            // SAFETY: all fields of `fresh` are now initialized (others zeroed by alloc_zeroed).
+            // SAFETY: all fields of `fresh` are now initialized (others zeroed by try_alloc_zeroed).
             let ica = unsafe { &*fresh };
             ica.section_refs.set(&mut g, 1);
             ica.mapped_views.set(&mut g, 0);
@@ -974,16 +951,13 @@ pub(super) fn attach_image_section(
                 // SAFETY: `existing` was checked non-null above.
                 AreaRef(unsafe { NonNull::new_unchecked(existing) }),
                 arc,
-                Some(fresh_nn),
+                Some(fresh_block),
                 Some(file_clone),
             )
         }
     };
     drop(unused_file);
-    if let Some(block) = unused_fresh {
-        // SAFETY: `fresh` was never published.
-        unsafe { pool::free_checked(block.as_ptr().cast()) };
-    }
+    drop(unused_fresh);
     Ok((Some(ica_ref), chosen_backing))
 }
 
@@ -1299,7 +1273,7 @@ pub(crate) fn reap() {
         // SAFETY: unused subsection detached from every list; exclusively owned here.
         let next = *unsafe { &mut *ss }.next.get_mut_unshared();
         // SAFETY: `ss` was allocated by this module and has no remaining references.
-        unsafe { pool::free_checked(ss.cast()) };
+        drop(unsafe { pool::PoolBlock::adopt(ss.cast()) });
         ss = next;
     }
     while !ca.is_null() {
@@ -1318,13 +1292,13 @@ pub(crate) fn reap() {
             (next, dir_ptr)
         };
         // SAFETY: `dir_ptr` was owned exclusively by this control area.
-        unsafe { pool::free_checked(dir_ptr.cast()) };
+        drop(unsafe { pool::PoolBlock::adopt(dir_ptr) });
         // SAFETY: `ca` is exclusively owned; obtain pointer to inline `file` field.
         let file_slot = unsafe { &raw mut (*ca).file };
         // SAFETY: drops the control area's `Option<ObRef<FILE_OBJECT>>` once.
         unsafe { core::ptr::drop_in_place(file_slot) };
         // SAFETY: `ca` was allocated by this module and all owned fields are dropped.
-        unsafe { pool::free_checked(ca.cast()) };
+        drop(unsafe { pool::PoolBlock::adopt(ca.cast()) });
         ca = next;
     }
     while !ica.is_null() {
@@ -1346,7 +1320,7 @@ pub(crate) fn reap() {
         // SAFETY: drops the image control area's `ObRef<FILE_OBJECT>` once.
         unsafe { core::ptr::drop_in_place(file_slot) };
         // SAFETY: `ica` was allocated by this module and all owned fields are dropped.
-        unsafe { pool::free_checked(ica.cast()) };
+        drop(unsafe { pool::PoolBlock::adopt(ica.cast()) });
         ica = next;
     }
 }

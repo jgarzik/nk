@@ -1513,10 +1513,8 @@ pub(crate) unsafe extern "C" fn ObAssignSecurity(
     }
     // SAFETY: `new_sd` is a pool block allocated by `assign_security_raw`.
     let copied = unsafe { crate::security::Copies::of(new_sd.cast()) };
-    if !new_sd.is_null() {
-        // SAFETY: free the temporary descriptor returned by `assign_security_raw`.
-        unsafe { pool::free_checked(new_sd) };
-    }
+    // SAFETY: free the temporary descriptor returned by `assign_security_raw`.
+    drop(unsafe { pool::PoolBlock::adopt(new_sd.cast()) });
     let Some(copies) = copied else {
         return STATUS_INSUFFICIENT_RESOURCES;
     };
@@ -1682,7 +1680,7 @@ pub(crate) unsafe extern "C" fn ObSetSecurityDescriptorInfo(
             let release_old = || {
                 if used_default {
                     // SAFETY: pool block is uniquely owned and no longer referenced.
-                    unsafe { pool::free_checked(old_ref.cast()) };
+                    drop(unsafe { pool::PoolBlock::adopt(old_ref) });
                 } else {
                     // SAFETY: matches `super::security::reference(body)` above.
                     unsafe { super::security::release_many(old_ref, 1) };
@@ -1703,7 +1701,7 @@ pub(crate) unsafe extern "C" fn ObSetSecurityDescriptorInfo(
             // SAFETY: `working` is a valid self-relative SD pool block from `SeSetSecurityDescriptorInfo`.
             let copied = unsafe { crate::security::Copies::of(working.cast()) };
             // SAFETY: `working` was allocated from pool by `SeSetSecurityDescriptorInfo`.
-            unsafe { pool::free_checked(working) };
+            drop(unsafe { pool::PoolBlock::adopt(working.cast()) });
             let Some(copies) = copied else {
                 release_old();
                 return STATUS_INSUFFICIENT_RESOURCES;
@@ -2211,10 +2209,9 @@ fn allocate(
     let name_bytes = u16::try_from(name.len() * 2).ok()?;
     // The name's characters follow the body.
     let characters = (front + OBJECT_BODY + size).next_multiple_of(align_of::<u16>());
-    let block = pool::alloc_zeroed(characters + usize::from(name_bytes), TAG);
-    if block.is_null() {
-        return None;
-    }
+    let block_owner =
+        pool::PoolBlock::try_alloc_zeroed(characters + usize::from(name_bytes), TAG).ok()?;
+    let block = block_owner.into_raw();
     let header = block.wrapping_add(front).cast::<OBJECT_HEADER>();
     // SAFETY: `block` is a fresh 16-byte-aligned zeroed allocation large enough for `header`.
     unsafe { (*header).PointerCount.store(1, Ordering::Relaxed) };
@@ -2523,7 +2520,7 @@ unsafe fn delete(body: *mut u8) {
     // SAFETY: `body` is uniquely owned with zero references.
     let blk = unsafe { block(body) };
     // SAFETY: `blk` is the pool allocation base of `body`, now unreferenced.
-    unsafe { pool::free_checked(blk.cast()) };
+    drop(unsafe { pool::PoolBlock::adopt(blk) });
 }
 
 /// Captured creation state attached to `OBJECT_HEADER.ObjectCreateInfo`
@@ -4294,7 +4291,7 @@ fn create_in_place_opt<T: SafeBody, I: ObInit<T>>(
             // SAFETY: `body` was never published (`Reserved` is still 0) and is uniquely owned.
             let blk = unsafe { block(body) };
             // SAFETY: `InitSlot` / `Initialized` dropped any placed value before returning `Err`.
-            unsafe { pool::free_checked(blk.cast()) };
+            drop(unsafe { pool::PoolBlock::adopt(blk) });
             Err(err)
         }
     }

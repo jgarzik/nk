@@ -49,16 +49,15 @@ fn new_request(device: &DevPtr<'_>) -> Option<FreshIrp> {
 /// # Safety
 /// `from` is null (when `copy == 0`) or readable for `copy` bytes (`copy <= len`).
 unsafe fn buffered(request: &DrvIrp<'_>, len: usize, from: *const u8, copy: usize) -> bool {
-    let system = pool::alloc_zeroed(len, TAG_IO_BUFFER);
-    if system.is_null() {
+    let Ok(mut block) = pool::PoolBlock::try_alloc_zeroed(len, TAG_IO_BUFFER) else {
         return false;
-    }
+    };
     if copy > 0 && !from.is_null() {
-        // SAFETY: caller guarantees `from` is readable for `copy <= len` bytes and does not overlap `system`.
-        unsafe { core::ptr::copy_nonoverlapping(from, system, copy) };
+        // SAFETY: caller guarantees `from` is readable for `copy <= len` bytes and does not overlap `block`.
+        unsafe { core::ptr::copy_nonoverlapping(from, block.as_mut_ptr(), copy) };
     }
-    // SAFETY: `system` is freshly allocated for `len` bytes and owned by `request`.
-    unsafe { request.set_system_buffer(system.cast()) };
+    // SAFETY: `block` is freshly allocated for `len` bytes and owned by `request`.
+    unsafe { request.set_system_buffer(block.into_raw().cast()) };
     true
 }
 

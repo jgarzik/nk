@@ -870,12 +870,7 @@ pub(crate) unsafe fn cached(file: *mut FILE_OBJECT, routine: &str) -> &'static S
 
 /// Make a block of pool for `value`, or null.
 fn alloc_in_pool<T>(value: T, tag: u32) -> *mut T {
-    let block = pool::alloc(size_of::<T>(), tag).cast::<T>();
-    if !block.is_null() {
-        // SAFETY: a fresh block of the right size, ours alone.
-        unsafe { block.write(value) };
-    }
-    block
+    pool::PoolBox::try_new(tag, value).map_or(core::ptr::null_mut(), pool::PoolBox::into_raw)
 }
 
 /// Drop and free a block [`alloc_in_pool`] made.
@@ -883,8 +878,6 @@ fn alloc_in_pool<T>(value: T, tag: u32) -> *mut T {
 /// # Safety
 /// `block` came from [`alloc_in_pool`] and nothing refers to it.
 unsafe fn free_in_pool<T>(block: *mut T) {
-    // SAFETY: per the contract.
-    unsafe { core::ptr::drop_in_place(block) };
-    // SAFETY: pool block is uniquely owned and no longer referenced.
-    unsafe { pool::free_checked(block.cast()) };
+    // SAFETY: per the contract, adopts and drops the `PoolBox<T>` allocation.
+    drop(unsafe { pool::PoolBox::from_raw(block) });
 }

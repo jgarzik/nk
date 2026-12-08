@@ -89,10 +89,11 @@ pub(crate) extern "C" fn HalAcpiGetAllTables() -> *mut c_void {
     let Ok(count_u32) = u32::try_from(count) else {
         return core::ptr::null_mut();
     };
-    let list = crate::memory::pool::alloc_zeroed(8 + count * 8, TAG).cast::<u64>();
-    if list.is_null() {
+    let Ok(mut list_block) = crate::memory::pool::PoolBlock::try_alloc_zeroed(8 + count * 8, TAG)
+    else {
         return core::ptr::null_mut();
-    }
+    };
+    let list = list_block.as_mut_ptr().cast::<u64>();
     // SAFETY: `list` is a freshly allocated `8 + count * 8`-byte pool block; offset 0 holds the table count.
     unsafe { list.cast::<u32>().write(count_u32) };
     for (n, span) in platform::acpi_table_spans().enumerate() {
@@ -102,11 +103,13 @@ pub(crate) extern "C" fn HalAcpiGetAllTables() -> *mut c_void {
         unsafe { slot.write(virt) };
     }
     match ALL_TABLES.try_init(list.cast()) {
-        Ok(made) => made,
+        Ok(made) => {
+            let _ = list_block.into_raw();
+            made
+        }
         Err(first) => {
             // Another caller made it meanwhile: theirs is the list.
-            // SAFETY: pool block is uniquely owned and no longer referenced.
-            unsafe { crate::memory::pool::free_checked(list.cast()) };
+            drop(list_block);
             first
         }
     }

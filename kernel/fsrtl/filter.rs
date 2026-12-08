@@ -33,10 +33,10 @@ pub(crate) unsafe extern "C" fn FsRtlRegisterFileSystemFilterCallbacks(
     }
     // SAFETY: `callbacks` is a valid `FS_FILTER_CALLBACKS` whose leading `ULONG` holds its size.
     let size = unsafe { callbacks.read_unaligned() } as usize;
-    let copy = pool::alloc(size, TAG);
-    if copy.is_null() {
+    let Ok(copy_block) = pool::PoolBlock::try_alloc(size, TAG) else {
         return STATUS_INSUFFICIENT_RESOURCES;
-    }
+    };
+    let copy = copy_block.into_raw();
     // SAFETY: `callbacks` is readable for `size` bytes and `copy` is a fresh `size`-byte pool block.
     unsafe { core::ptr::copy_nonoverlapping(callbacks.cast::<u8>(), copy, size) };
     // SAFETY: `driver` is a live `DRIVER_OBJECT` supplied by the caller.

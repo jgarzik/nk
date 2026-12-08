@@ -22,7 +22,8 @@ const TAG: u32 = u32::from_le_bytes(*b"Strg");
 /// memory. An empty string still gets a block, which the routines that
 /// free strings give back.
 pub(crate) fn buffer(bytes: usize) -> *mut u8 {
-    pool::alloc(bytes.max(1), TAG)
+    pool::PoolBlock::try_alloc(bytes.max(1), TAG)
+        .map_or(core::ptr::null_mut(), pool::PoolBlock::into_raw)
 }
 
 /// A driver's wide string, where it lies, scoped to the lifetime `'a` of the
@@ -414,10 +415,8 @@ pub(crate) unsafe extern "C" fn RtlFreeAnsiString(string: *mut ANSI_STRING) {
         .cast::<*mut u8>();
     // SAFETY: caller guarantees `string` points to a valid `ANSI_STRING`.
     let buffer = unsafe { buf_slot.read_unaligned() };
-    if !buffer.is_null() {
-        // SAFETY: caller guarantees `string.Buffer` came from the pool and is uniquely owned.
-        unsafe { pool::free_checked(buffer.cast()) };
-    }
+    // SAFETY: caller guarantees `string.Buffer` came from the pool and is uniquely owned.
+    drop(unsafe { pool::PoolBlock::adopt(buffer) });
     // SAFETY: caller guarantees `string` is writable.
     unsafe {
         string.write_unaligned(ANSI_STRING {

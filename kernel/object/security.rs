@@ -64,10 +64,8 @@ unsafe fn log(descriptor: *const u8, length: usize, bias: usize) -> Option<*mut 
         return None;
     }
     let total = size_of::<Entry>().checked_add(length)?;
-    let block = pool::alloc(total, TAG).cast::<Entry>();
-    if block.is_null() {
-        return None;
-    }
+    let mut block_owner = pool::PoolBlock::try_alloc(total, TAG).ok()?;
+    let block = block_owner.as_mut_ptr().cast::<Entry>();
     let copy = Entry::descriptor(block);
     // SAFETY: `copy` points to `length` writable bytes in fresh `block`;
     // `descriptor` is readable for `length` bytes.
@@ -79,9 +77,8 @@ unsafe fn log(descriptor: *const u8, length: usize, bias: usize) -> Option<*mut 
     unsafe { block.write(Entry::new(h, length, bias as isize)) };
     // SAFETY: `block` holds an initialized `Entry` followed by `length` descriptor bytes.
     let stored = unsafe { STORE.lock().log(block, bias) };
-    if stored != block {
-        // SAFETY: `block` was not stored and is uniquely owned by this call.
-        unsafe { pool::free_checked(block.cast()) };
+    if stored == block {
+        let _ = block_owner.into_raw();
     }
     Some(Entry::descriptor(stored))
 }
@@ -110,7 +107,7 @@ pub(super) unsafe fn release_many(descriptor: *mut u8, count: usize) {
         Released::Kept => {}
         Released::Last => {
             // SAFETY: `entry` left `STORE` on the last reference and is uniquely owned.
-            unsafe { pool::free_checked(entry.cast()) };
+            drop(unsafe { pool::PoolBlock::adopt(entry.cast()) });
         }
         Released::TooMany => corrupt(),
     }
@@ -532,14 +529,17 @@ pub(crate) unsafe extern "C" fn ObGetObjectSecurity(
         // SAFETY: `body` is a live referenced object compatible with `proc`.
         match unsafe { query_via_procedure(body, proc, ALL_SECURITY_INFORMATION) } {
             Ok(Some(copy)) => {
-                let block = pool::alloc(copy.len(), TAG);
-                if block.is_null() {
+                let Ok(mut block) = pool::PoolBlock::try_alloc(copy.len(), TAG) else {
                     return STATUS_INSUFFICIENT_RESOURCES;
-                }
+                };
                 // SAFETY: `block` is a fresh allocation of `copy.len()` bytes.
-                unsafe { block.copy_from_nonoverlapping(copy.as_ptr(), copy.len()) };
+                unsafe {
+                    block
+                        .as_mut_ptr()
+                        .copy_from_nonoverlapping(copy.as_ptr(), copy.len())
+                };
                 // SAFETY: caller guarantees `security_descriptor` is writable.
-                unsafe { security_descriptor.write_unaligned(block.cast()) };
+                unsafe { security_descriptor.write_unaligned(block.into_raw().cast()) };
                 // SAFETY: caller guarantees `memory_allocated` is writable.
                 unsafe { memory_allocated.write(1) };
                 return STATUS_SUCCESS;
@@ -585,7 +585,7 @@ pub(crate) unsafe extern "C" fn ObReleaseObjectSecurity(
     }
     if memory_allocated != 0 {
         // SAFETY: pool block is uniquely owned and no longer referenced.
-        unsafe { pool::free_checked(security_descriptor) };
+        drop(unsafe { pool::PoolBlock::adopt(security_descriptor.cast()) });
     } else {
         // SAFETY: per the contract, a reference from `reference`.
         unsafe { release(security_descriptor.cast()) };

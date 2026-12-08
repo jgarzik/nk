@@ -1098,11 +1098,13 @@ struct CacheAwarePushLock {
 /// [`ExAllocateCacheAwarePushLock`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exallocatecacheawarepushlock):
 /// allocate and initialize a cache-aware push lock (32 per-CPU slots).
 pub(crate) extern "C" fn ExAllocateCacheAwarePushLock(_flags: u32) -> *mut core::ffi::c_void {
-    let raw = crate::memory::pool::alloc_zeroed(size_of::<CacheAwarePushLock>(), TAG_CACHE_AWARE)
-        .cast::<CacheAwarePushLock>();
-    if raw.is_null() {
+    let Ok(mut block) = crate::memory::pool::PoolBlock::try_alloc_zeroed(
+        size_of::<CacheAwarePushLock>(),
+        TAG_CACHE_AWARE,
+    ) else {
         return core::ptr::null_mut();
-    }
+    };
+    let raw = block.as_mut_ptr().cast::<CacheAwarePushLock>();
     let slots_base = raw
         .wrapping_byte_add(core::mem::offset_of!(CacheAwarePushLock, slots))
         .cast::<PaddedPushLock>();
@@ -1118,7 +1120,7 @@ pub(crate) extern "C" fn ExAllocateCacheAwarePushLock(_flags: u32) -> *mut core:
         // SAFETY: fresh zeroed `CacheAwarePushLock` allocation; `i < CACHE_AWARE_SLOTS`.
         unsafe { lock_entry.write(slot_ptr) };
     }
-    raw.cast()
+    block.into_raw().cast()
 }
 
 /// [`ExFreeCacheAwarePushLock`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exfreecacheawarepushlock):
@@ -1128,10 +1130,8 @@ pub(crate) extern "C" fn ExAllocateCacheAwarePushLock(_flags: u32) -> *mut core:
 /// `lock` is null or was returned by `ExAllocateCacheAwarePushLock` and is no
 /// longer held.
 pub(crate) unsafe extern "C" fn ExFreeCacheAwarePushLock(lock: *mut core::ffi::c_void) {
-    if !lock.is_null() {
-        // SAFETY: pool block is uniquely owned and no longer referenced.
-        unsafe { crate::memory::pool::free_checked(lock.cast()) };
-    }
+    // SAFETY: pool block is uniquely owned and no longer referenced.
+    drop(unsafe { crate::memory::pool::PoolBlock::adopt(lock.cast()) });
 }
 
 /// [`ExAcquireCacheAwarePushLockExclusive`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exacquirecacheawarepushlockexclusive):

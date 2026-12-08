@@ -585,10 +585,8 @@ unsafe fn report(
     if predefined.contains(&event) || (name != -1 && name as isize > data as isize) {
         return Err(STATUS_INVALID_DEVICE_REQUEST);
     }
-    let block = pool::alloc(size_of::<Report>() + size, super::TAG);
-    if block.is_null() {
-        return Err(STATUS_INSUFFICIENT_RESOURCES);
-    }
+    let mut block_owner = pool::PoolBlock::try_alloc(size_of::<Report>() + size, super::TAG)?;
+    let block = block_owner.as_mut_ptr();
     #[expect(
         clippy::disallowed_methods,
         reason = "embedded WORK_QUEUE_ITEM initialized with WorkerRoutine and Parameter immediately below"
@@ -618,7 +616,7 @@ unsafe fn report(
             size,
         );
     }
-    Ok(block)
+    Ok(block_owner.into_raw())
 }
 
 /// [`IoReportTargetDeviceChangeAsynchronous`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-ioreporttargetdevicechangeasynchronous):
@@ -696,14 +694,7 @@ pub(crate) unsafe extern "C" fn IoReportTargetDeviceChange(
 /// target-device notification delivery and reporter completion callbacks.
 struct ReportGuard {
     _device: object::ObRef<nk_ntabi::io::DEVICE_OBJECT>,
-    block: *mut u8,
-}
-
-impl Drop for ReportGuard {
-    fn drop(&mut self) {
-        // SAFETY: `self.block` is the uniquely owned pool allocation.
-        unsafe { pool::free_checked(self.block.cast()) };
-    }
+    _block: Option<pool::PoolBlock>,
 }
 
 /// The worker's part of [`IoReportTargetDeviceChangeAsynchronous`].
@@ -712,6 +703,8 @@ impl Drop for ReportGuard {
 /// `parameter` is the report's block.
 unsafe extern "C" fn deliver(parameter: *mut c_void) {
     let block = parameter.cast::<u8>();
+    // SAFETY: `block` is the uniquely owned `Report` pool allocation from `report`.
+    let block_owner = unsafe { pool::PoolBlock::adopt(block) };
     let (device, callback, context) = {
         // SAFETY: `block` starts with an initialized `Report` owned by `deliver`.
         let report = unsafe { &*block.cast::<Report>() };
@@ -728,7 +721,7 @@ unsafe extern "C" fn deliver(parameter: *mut c_void) {
     let owner = (
         ReportGuard {
             _device: device_ref,
-            block,
+            _block: block_owner,
         },
         targets,
     );

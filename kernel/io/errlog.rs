@@ -66,11 +66,11 @@ pub(crate) unsafe extern "C" fn IoAllocateErrorLogEntry(
         OUTSTANDING.fetch_sub(total_u32, Ordering::AcqRel);
         return core::ptr::null_mut();
     }
-    let entry = pool::alloc_zeroed(total, TAG).cast::<ERROR_LOG_ENTRY>();
-    if entry.is_null() {
+    let Ok(mut block) = pool::PoolBlock::try_alloc_zeroed(total, TAG) else {
         OUTSTANDING.fetch_sub(total_u32, Ordering::AcqRel);
         return core::ptr::null_mut();
-    }
+    };
+    let entry = block.as_mut_ptr().cast::<ERROR_LOG_ENTRY>();
     let device_raw = if device.is_null() {
         core::ptr::null_mut()
     } else {
@@ -91,7 +91,11 @@ pub(crate) unsafe extern "C" fn IoAllocateErrorLogEntry(
     unsafe { (*entry).DeviceObject = device_raw };
     // SAFETY: `entry` is a fresh zeroed block of `total` bytes.
     unsafe { (*entry).DriverObject = driver_raw };
-    entry.wrapping_add(1).cast()
+    block
+        .into_raw()
+        .cast::<ERROR_LOG_ENTRY>()
+        .wrapping_add(1)
+        .cast()
 }
 
 /// A counted string, as text for the log.
@@ -203,7 +207,7 @@ pub(crate) unsafe extern "C" fn IoWriteErrorLogEntry(packet: *mut c_void) {
         drop(unsafe { object::object::ObRef::<DRIVER_OBJECT>::adopt_typed(driver) });
     }
     // SAFETY: `entry` was pool-allocated by `IoAllocateErrorLogEntry` and is no longer referenced.
-    unsafe { pool::free_checked(entry.cast()) };
+    drop(unsafe { pool::PoolBlock::adopt(entry.cast()) });
     OUTSTANDING.fetch_sub(total, Ordering::AcqRel);
 }
 
@@ -243,6 +247,6 @@ pub(crate) unsafe extern "C" fn IoFreeErrorLogEntry(packet: *mut c_void) {
         drop(unsafe { object::object::ObRef::<DRIVER_OBJECT>::adopt_typed(driver) });
     }
     // SAFETY: `entry` was pool-allocated by `IoAllocateErrorLogEntry` and is no longer referenced.
-    unsafe { pool::free_checked(entry.cast()) };
+    drop(unsafe { pool::PoolBlock::adopt(entry.cast()) });
     OUTSTANDING.fetch_sub(total, Ordering::AcqRel);
 }

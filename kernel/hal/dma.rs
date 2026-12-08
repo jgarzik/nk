@@ -175,13 +175,9 @@ pub(crate) fn get_adapter(description: &Description) -> Option<(*mut DMA_ADAPTER
     let limits = dma::limits(description)?;
     let version = u16::try_from(description.version).ok()?;
     let adapter_size = u16::try_from(size_of::<DMA_ADAPTER>()).ok()?;
-    let block = pool::alloc(size_of::<Block>(), TAG_ADAPTER).cast::<Block>();
-    if block.is_null() {
-        return None;
-    }
-    // SAFETY: `block` is a freshly allocated, aligned pool block of `size_of::<Block>()` bytes.
-    unsafe {
-        block.write(Block {
+    let block = pool::PoolBox::try_new(
+        TAG_ADAPTER,
+        Block {
             own: Own {
                 magic: ADAPTER_MAGIC,
                 limits,
@@ -199,8 +195,10 @@ pub(crate) fn get_adapter(description: &Description) -> Option<(*mut DMA_ADAPTER
                 Size: adapter_size,
                 DmaOperations: &raw const OPERATIONS.0,
             },
-        });
-    }
+        },
+    )
+    .ok()?
+    .into_raw();
     let adapter_ptr = block
         .wrapping_byte_add(core::mem::offset_of!(Block, adapter))
         .cast::<DMA_ADAPTER>();
@@ -277,10 +275,8 @@ unsafe extern "C" fn PutDmaAdapter(adapter: *mut DMA_ADAPTER) {
         .cast::<u32>();
     // SAFETY: `block` is uniquely owned by `PutDmaAdapter`; clearing `magic` marks it freed.
     unsafe { magic_slot.write(0) };
-    // SAFETY: `block` points to an initialized `Block` allocated by `get_adapter`.
-    unsafe { core::ptr::drop_in_place(block.cast::<Block>()) };
-    // SAFETY: `block` was allocated by `pool::alloc` in `get_adapter` and dropped above.
-    unsafe { pool::free_checked(block.cast()) };
+    // SAFETY: `block` points to an initialized `PoolBox<Block>` allocated by `get_adapter`.
+    drop(unsafe { pool::PoolBox::<Block>::from_raw(block.cast()) });
 }
 
 /// Contiguous memory the adapter's device reaches, between `lowest` and
@@ -1043,10 +1039,10 @@ unsafe extern "C" fn GetScatterGatherList(
         return STATUS_BUFFER_TOO_SMALL;
     };
     let bytes = list_bytes(pages);
-    let buffer = pool::alloc(bytes, TAG_LIST);
-    if buffer.is_null() {
+    let Ok(mut buffer_owner) = pool::PoolBlock::try_alloc(bytes, TAG_LIST) else {
         return STATUS_INSUFFICIENT_RESOURCES;
-    }
+    };
+    let buffer = buffer_owner.as_mut_ptr();
     // SAFETY: `adapter` and `mdl` are live per the driver call, and `buffer` is a freshly allocated `bytes`-byte pool block.
     let built = unsafe {
         build(
@@ -1062,6 +1058,7 @@ unsafe extern "C" fn GetScatterGatherList(
     };
     match built {
         Ok(list) => {
+            let _ = buffer_owner.into_raw();
             // SAFETY: `device` is null or a live `DEVICE_OBJECT` per the driver call.
             let irp = unsafe { current_irp(device) };
             // SAFETY: `routine` is the driver's `DRIVER_LIST_CONTROL` callback taking these 4 arguments.
@@ -1074,8 +1071,7 @@ unsafe extern "C" fn GetScatterGatherList(
             STATUS_SUCCESS
         }
         Err(status) => {
-            // SAFETY: `buffer` was allocated by `pool::alloc` above and `build` failed so it is unreferenced.
-            unsafe { pool::free_checked(buffer.cast()) };
+            drop(buffer_owner);
             status
         }
     }
@@ -1132,10 +1128,8 @@ unsafe extern "C" fn PutScatterGatherList(
     unsafe { unbounce(record, rec.bounces, write_to_device == 0) };
     // SAFETY: `record` is exclusively owned by `PutScatterGatherList`; clearing `magic` prevents double free.
     unsafe { (*record).magic = 0 };
-    if !rec.allocated.is_null() {
-        // SAFETY: `rec.allocated` was allocated by `pool::alloc` in `GetScatterGatherList`/`GetScatterGatherListEx`.
-        unsafe { pool::free_checked(rec.allocated.cast()) };
-    }
+    // SAFETY: `rec.allocated` is null or was allocated in `GetScatterGatherList`/`GetScatterGatherListEx`.
+    drop(unsafe { pool::PoolBlock::adopt(rec.allocated) });
 }
 
 /// `BuildMdlFromScatterGatherList`: an MDL for the memory the device is
@@ -1194,10 +1188,10 @@ unsafe extern "C" fn BuildMdlFromScatterGatherList(
     let Ok(mdl_size) = i16::try_from(mdl_bytes) else {
         return STATUS_INSUFFICIENT_RESOURCES;
     };
-    let raw = pool::alloc_zeroed(mdl_bytes, TAG_LIST);
-    if raw.is_null() {
+    let Ok(raw_block) = pool::PoolBlock::try_alloc_zeroed(mdl_bytes, TAG_LIST) else {
         return STATUS_INSUFFICIENT_RESOURCES;
-    }
+    };
+    let raw = raw_block.into_raw();
     let new_mdl = raw.cast::<MDL>();
     let (first_off, start_va) = if count > 0 {
         // SAFETY: `count > 0`, so element 0 of `list` is initialized.
@@ -2077,10 +2071,10 @@ unsafe extern "C" fn GetScatterGatherListEx(
         return STATUS_BUFFER_TOO_SMALL;
     };
     let bytes = list_bytes(pages);
-    let buffer = pool::alloc(bytes, TAG_LIST);
-    if buffer.is_null() {
+    let Ok(mut buffer_owner) = pool::PoolBlock::try_alloc(bytes, TAG_LIST) else {
         return STATUS_INSUFFICIENT_RESOURCES;
-    }
+    };
+    let buffer = buffer_owner.as_mut_ptr();
     // SAFETY: `adapter` and `mdl` are live per the driver call, and `buffer` is a freshly allocated `bytes`-byte pool block.
     let built = unsafe {
         build_offset(
@@ -2096,6 +2090,7 @@ unsafe extern "C" fn GetScatterGatherListEx(
     };
     match built {
         Ok(list) => {
+            let _ = buffer_owner.into_raw();
             if !sgl_out.is_null() {
                 // SAFETY: non-null `sgl_out` is writable per `GetScatterGatherListEx`'s contract.
                 unsafe { sgl_out.write(list) };
@@ -2114,8 +2109,7 @@ unsafe extern "C" fn GetScatterGatherListEx(
             STATUS_SUCCESS
         }
         Err(status) => {
-            // SAFETY: `buffer` was allocated by `pool::alloc` above and `build_offset` failed so it is unreferenced.
-            unsafe { pool::free_checked(buffer.cast()) };
+            drop(buffer_owner);
             status
         }
     }

@@ -99,13 +99,9 @@ const TAG_HANDLE_TABLE: u32 = u32::from_le_bytes(*b"ObHt");
 
 /// Allocate an empty per-process handle table in the pool.
 pub(crate) fn create_table() -> Option<*mut HandleTable> {
-    let raw = pool::alloc(size_of::<HandleTable>(), TAG_HANDLE_TABLE).cast::<HandleTable>();
-    if raw.is_null() {
-        return None;
-    }
-    // SAFETY: `raw` is a freshly allocated, aligned block of `HandleTable` size.
-    unsafe { raw.write(HandleTable::new()) };
-    Some(raw)
+    pool::PoolBox::try_new(TAG_HANDLE_TABLE, HandleTable::new())
+        .ok()
+        .map(pool::PoolBox::into_raw)
 }
 
 /// Close every handle in `table` (calling each object type's `CloseProcedure`
@@ -127,10 +123,8 @@ pub(crate) unsafe fn destroy_table(
         inner.closed = true;
         inner.handles.drain_all()
     };
-    // SAFETY: `table` is no longer reachable and was initialized by `create_table`.
-    unsafe { core::ptr::drop_in_place(table) };
-    // SAFETY: `table` was allocated from the pool in `create_table` and dropped above.
-    unsafe { pool::free_checked(table.cast()) };
+    // SAFETY: `table` is no longer reachable and was allocated by `PoolBox::try_new` in `create_table`.
+    drop(unsafe { pool::PoolBox::from_raw(table) });
     // SAFETY: `process` is a live `EPROCESS` and each drained entry owns a handle count and OB ref.
     unsafe { close_drained_entries(process, entries) };
 }

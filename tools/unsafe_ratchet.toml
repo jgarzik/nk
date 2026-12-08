@@ -15,7 +15,7 @@ io_raw_deref_allowlist = [
 
 [production]
 interior_unsafe_fn = 944
-unsafe_stmts = 9781
+unsafe_stmts = 9752
 safe_fn_raw_ptr = 211
 unsafe_impl_send_sync = 58
 missing_invariants = 0
@@ -72,7 +72,7 @@ raw_ob_ref_deref = 0
 
 [subsystems.cache]
 interior_unsafe_fn = 39
-unsafe_stmts = 508
+unsafe_stmts = 506
 safe_fn_raw_ptr = 7
 unsafe_impl_send_sync = 4
 missing_invariants = 0
@@ -106,7 +106,7 @@ raw_ob_ref_deref = 0
 
 [subsystems.executive]
 interior_unsafe_fn = 42
-unsafe_stmts = 554
+unsafe_stmts = 553
 safe_fn_raw_ptr = 20
 unsafe_impl_send_sync = 9
 missing_invariants = 0
@@ -140,7 +140,7 @@ raw_ob_ref_deref = 0
 
 [subsystems.fsrtl]
 interior_unsafe_fn = 62
-unsafe_stmts = 863
+unsafe_stmts = 857
 safe_fn_raw_ptr = 11
 unsafe_impl_send_sync = 4
 missing_invariants = 0
@@ -157,7 +157,7 @@ raw_ob_ref_deref = 0
 
 [subsystems.hal]
 interior_unsafe_fn = 29
-unsafe_stmts = 281
+unsafe_stmts = 276
 safe_fn_raw_ptr = 6
 unsafe_impl_send_sync = 1
 missing_invariants = 0
@@ -174,7 +174,7 @@ raw_ob_ref_deref = 0
 
 [subsystems.hwerror]
 interior_unsafe_fn = 3
-unsafe_stmts = 31
+unsafe_stmts = 29
 safe_fn_raw_ptr = 2
 unsafe_impl_send_sync = 0
 missing_invariants = 0
@@ -208,7 +208,7 @@ raw_ob_ref_deref = 0
 
 [subsystems.kcore]
 interior_unsafe_fn = 151
-unsafe_stmts = 1182
+unsafe_stmts = 1181
 safe_fn_raw_ptr = 19
 unsafe_impl_send_sync = 5
 missing_invariants = 0
@@ -242,7 +242,7 @@ raw_ob_ref_deref = 0
 
 [subsystems.memory]
 interior_unsafe_fn = 40
-unsafe_stmts = 433
+unsafe_stmts = 431
 safe_fn_raw_ptr = 11
 unsafe_impl_send_sync = 7
 missing_invariants = 0
@@ -259,7 +259,7 @@ raw_ob_ref_deref = 0
 
 [subsystems.object]
 interior_unsafe_fn = 79
-unsafe_stmts = 539
+unsafe_stmts = 536
 safe_fn_raw_ptr = 16
 unsafe_impl_send_sync = 13
 missing_invariants = 0
@@ -276,7 +276,7 @@ raw_ob_ref_deref = 0
 
 [subsystems.pnp]
 interior_unsafe_fn = 23
-unsafe_stmts = 226
+unsafe_stmts = 225
 safe_fn_raw_ptr = 3
 unsafe_impl_send_sync = 3
 missing_invariants = 0
@@ -310,7 +310,7 @@ raw_ob_ref_deref = 0
 
 [subsystems.process]
 interior_unsafe_fn = 22
-unsafe_stmts = 386
+unsafe_stmts = 383
 safe_fn_raw_ptr = 34
 unsafe_impl_send_sync = 2
 missing_invariants = 0
@@ -327,7 +327,7 @@ raw_ob_ref_deref = 0
 
 [subsystems.registry]
 interior_unsafe_fn = 15
-unsafe_stmts = 85
+unsafe_stmts = 83
 safe_fn_raw_ptr = 1
 unsafe_impl_send_sync = 0
 missing_invariants = 0
@@ -361,7 +361,7 @@ raw_ob_ref_deref = 0
 
 [subsystems.rtl]
 interior_unsafe_fn = 49
-unsafe_stmts = 1170
+unsafe_stmts = 1169
 safe_fn_raw_ptr = 11
 unsafe_impl_send_sync = 0
 missing_invariants = 0

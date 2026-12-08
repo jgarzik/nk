@@ -180,19 +180,21 @@ fn add(
     if kind > WHEA_ERR_SRC_TYPE_DEVICE_DRIVER {
         return (STATUS_INVALID_PARAMETER, none);
     }
-    let block = pool::alloc(size_of::<WHEA_ERROR_SOURCE_DESCRIPTOR>(), TAG_SOURCE)
-        .cast::<WHEA_ERROR_SOURCE_DESCRIPTOR>();
-    if block.is_null() {
+    let Ok(mut block_owner) =
+        pool::PoolBlock::try_alloc(size_of::<WHEA_ERROR_SOURCE_DESCRIPTOR>(), TAG_SOURCE)
+    else {
         return (STATUS_INSUFFICIENT_RESOURCES, none);
-    }
+    };
+    let block = block_owner
+        .as_mut_ptr()
+        .cast::<WHEA_ERROR_SOURCE_DESCRIPTOR>();
     let Some(id) = insert_source(
         kind,
         context,
         block.expose_provenance(),
         packets.map(|p| p.expose_provenance()),
     ) else {
-        // SAFETY: pool block is uniquely owned and no longer referenced.
-        unsafe { pool::free_checked(block.cast()) };
+        drop(block_owner);
         return (STATUS_INSUFFICIENT_RESOURCES, none);
     };
     // Keep the source in `WHEA_ERR_SRC_STATE_STOPPED` until `Initialize`
@@ -247,14 +249,16 @@ fn add(
     };
     kprintln!("whea: error source {id} of type {kind} added: status {status:#x}");
     if nt_success(status) {
-        // SAFETY: `block` is live and `Initialize` succeeded; publish as
+        let raw_block = block_owner
+            .into_raw()
+            .cast::<WHEA_ERROR_SOURCE_DESCRIPTOR>();
+        // SAFETY: `raw_block` is live and `Initialize` succeeded; publish as
         // `STARTED` under `SOURCES`.
-        unsafe { set_state(id, block, WHEA_ERR_SRC_STATE_STARTED) };
-        (status, block)
+        unsafe { set_state(id, raw_block, WHEA_ERR_SRC_STATE_STARTED) };
+        (status, raw_block)
     } else {
         SOURCES.lock().table.forget(id);
-        // SAFETY: pool block is uniquely owned and no longer referenced.
-        unsafe { pool::free_checked(block.cast()) };
+        drop(block_owner);
         (status, none)
     }
 }
@@ -272,6 +276,8 @@ fn add_device_driver(
             Ok(built) => built,
             Err(status) => return status,
         };
+    let (mut buffer_owner, mut states_owner): (Option<pool::PoolBlock>, Option<pool::PoolBlock>) =
+        (None, None);
     let (mut buffer, mut states) = (core::ptr::null_mut(), core::ptr::null_mut());
     if let Some(packets) = packets {
         let Some(bytes) = (packets.length as usize).checked_mul(packets.count as usize) else {
@@ -280,18 +286,27 @@ fn add_device_driver(
         let Some(state_bytes) = PACKET_STATE.checked_mul(packets.count as usize) else {
             return STATUS_INSUFFICIENT_RESOURCES;
         };
-        buffer = pool::alloc_zeroed(bytes, TAG_PACKETS);
-        states = pool::alloc_zeroed(state_bytes, TAG_PACKETS);
-        if buffer.is_null() || states.is_null() {
-            free_packets(buffer, states);
+        let Ok(mut buf_blk) = pool::PoolBlock::try_alloc_zeroed(bytes, TAG_PACKETS) else {
             return STATUS_INSUFFICIENT_RESOURCES;
-        }
+        };
+        let Ok(mut st_blk) = pool::PoolBlock::try_alloc_zeroed(state_bytes, TAG_PACKETS) else {
+            return STATUS_INSUFFICIENT_RESOURCES;
+        };
+        buffer = buf_blk.as_mut_ptr();
+        states = st_blk.as_mut_ptr();
+        buffer_owner = Some(buf_blk);
+        states_owner = Some(st_blk);
         descriptor.Info.DeviceDriverDescriptor.PacketBuffer = buffer;
         descriptor.Info.DeviceDriverDescriptor.PacketStateBuffer = states;
     }
     let (status, block) = add(&descriptor, context, [buffer, states]);
-    if block.is_null() {
-        free_packets(buffer, states);
+    if !block.is_null() {
+        if let Some(b) = buffer_owner {
+            let _ = b.into_raw();
+        }
+        if let Some(s) = states_owner {
+            let _ = s.into_raw();
+        }
     }
     status
 }
@@ -300,10 +315,8 @@ fn add_device_driver(
 /// which may be null.
 fn free_packets(buffer: *mut u8, states: *mut u8) {
     for block in [buffer, states] {
-        if !block.is_null() {
-            // SAFETY: pool block is uniquely owned and no longer referenced.
-            unsafe { pool::free_checked(block.cast()) };
-        }
+        // SAFETY: pool block is uniquely owned and no longer referenced.
+        drop(unsafe { pool::PoolBlock::adopt(block) });
     }
 }
 

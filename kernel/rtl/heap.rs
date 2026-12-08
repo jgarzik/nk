@@ -281,14 +281,19 @@ pub(crate) unsafe extern "C" fn RtlAllocateHeap(
                         if ptrs.try_reserve(1).is_err() {
                             return core::ptr::null_mut();
                         }
-                        let ptr = if zero {
-                            pool::alloc_zeroed(alloc_size, HEAP_TAG)
+                        let block = if zero {
+                            pool::PoolBlock::try_alloc_zeroed(alloc_size, HEAP_TAG)
                         } else {
-                            pool::alloc(alloc_size, HEAP_TAG)
+                            pool::PoolBlock::try_alloc(alloc_size, HEAP_TAG)
                         };
-                        if !ptr.is_null() {
-                            ptrs.push(ptr.addr());
-                        }
+                        let ptr = match block {
+                            Ok(b) => {
+                                let raw = b.into_raw();
+                                ptrs.push(raw.addr());
+                                raw
+                            }
+                            Err(_) => core::ptr::null_mut(),
+                        };
                         Step::Done(ptr.cast())
                     }
                     HeapBacking::Region(reg) => match reg.spans.try_alloc(alloc_size) {
@@ -386,7 +391,7 @@ pub(crate) unsafe extern "C" fn RtlFreeHeap(
                 ptrs.swap_remove(pos);
             }
             // SAFETY: pool block is uniquely owned and no longer referenced.
-            unsafe { pool::free_checked(base_address.cast()) };
+            drop(unsafe { pool::PoolBlock::adopt(base_address.cast()) });
             1
         }
         HeapBacking::Region(reg) => {
@@ -460,7 +465,7 @@ pub(crate) unsafe extern "C" fn RtlDestroyHeap(heap_handle: *mut c_void) -> *mut
     };
     for addr in ptrs {
         // SAFETY: pool block is uniquely owned and no longer referenced.
-        unsafe { pool::free_checked(core::ptr::with_exposed_provenance_mut(addr)) };
+        drop(unsafe { pool::PoolBlock::adopt(core::ptr::with_exposed_provenance_mut(addr)) });
     }
     core::ptr::null_mut()
 }

@@ -91,10 +91,11 @@ struct WorkEntry(NonNull<Entry>);
 
 impl WorkEntry {
     fn new(work: Work) -> Result<Self, Work> {
-        let block = pool::alloc(size_of::<Entry>(), TAG_WORK).cast::<Entry>();
-        let Some(ptr) = NonNull::new(block) else {
+        let Ok(block) = pool::PoolBlock::try_alloc(size_of::<Entry>(), TAG_WORK) else {
             return Err(work);
         };
+        let ptr = NonNull::new(block.into_raw().cast::<Entry>())
+            .expect("PoolBlock::into_raw is non-null");
         // SAFETY: `ptr` is a fresh `TAG_WORK` pool block of `size_of::<Entry>()`.
         unsafe {
             ptr.as_ptr().write(Entry {
@@ -114,10 +115,10 @@ impl WorkEntry {
         let work_ptr = ptr
             .wrapping_byte_add(core::mem::offset_of!(Entry, work))
             .cast::<Work>();
-        // SAFETY: `ptr` is uniquely owned; move `work` out before freeing the backing block.
+        // SAFETY: `ptr` is uniquely owned; move `work` out before dropping its backing block.
         let work = unsafe { core::ptr::read(work_ptr) };
         // SAFETY: pool block is uniquely owned and no longer referenced.
-        unsafe { pool::free_checked(ptr.cast()) };
+        drop(unsafe { pool::PoolBlock::adopt(ptr.cast()) });
         work
     }
 }

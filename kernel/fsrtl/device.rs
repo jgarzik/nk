@@ -50,10 +50,11 @@ pub(crate) unsafe fn io_control(
         return (STATUS_INVALID_PARAMETER, Vec::new());
     };
     let header = size_of::<Waiting>();
-    let block = pool::alloc(header + input.len() + output_length, TAG);
-    if block.is_null() {
+    let Ok(mut block_owner) = pool::PoolBlock::try_alloc(header + input.len() + output_length, TAG)
+    else {
         return (STATUS_INSUFFICIENT_RESOURCES, Vec::new());
-    }
+    };
+    let block = block_owner.as_mut_ptr();
     let done = block
         .wrapping_add(core::mem::offset_of!(Waiting, done))
         .cast::<KEVENT>();
@@ -93,8 +94,7 @@ pub(crate) unsafe fn io_control(
         )
     };
     if request.is_null() {
-        // SAFETY: `block` was allocated by `pool::alloc` and no IRP references it.
-        unsafe { super::free_pool(block) };
+        drop(block_owner);
         return (STATUS_INSUFFICIENT_RESOURCES, Vec::new());
     }
     // SAFETY: `request` is a valid freshly-built `IRP` with a next stack location.
@@ -113,6 +113,7 @@ pub(crate) unsafe fn io_control(
                  the request",
                 returned.cast_unsigned()
             ));
+            let _ = block_owner.into_raw();
             return (returned, Vec::new());
         }
     }
@@ -132,8 +133,7 @@ pub(crate) unsafe fn io_control(
     } else {
         Vec::new()
     };
-    // SAFETY: the IRP has completed and no other reference to `block` remains.
-    unsafe { super::free_pool(block) };
+    drop(block_owner);
     (status, answer)
 }
 

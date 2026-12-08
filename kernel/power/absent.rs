@@ -77,12 +77,11 @@ pub(crate) unsafe extern "C" fn PoDisableSleepStates(
     if handle_out.is_null() {
         return nk_ntabi::status::STATUS_INVALID_PARAMETER;
     }
-    let block = crate::memory::pool::alloc_zeroed(24, TAG_PO_SLEEP);
-    if block.is_null() {
+    let Ok(block) = crate::memory::pool::PoolBlock::try_alloc_zeroed(24, TAG_PO_SLEEP) else {
         return nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES;
-    }
+    };
     // SAFETY: per the contract.
-    unsafe { handle_out.write(block.cast()) };
+    unsafe { handle_out.write(block.into_raw().cast()) };
     nk_ntabi::status::STATUS_SUCCESS
 }
 
@@ -92,10 +91,8 @@ pub(crate) unsafe extern "C" fn PoDisableSleepStates(
 /// `handle` is null or a pointer previously returned by `PoDisableSleepStates`.
 #[allow(non_snake_case)]
 pub(crate) unsafe extern "C" fn PoReenableSleepStates(handle: *mut c_void) {
-    if !handle.is_null() {
-        // SAFETY: pool block is uniquely owned and no longer referenced.
-        unsafe { crate::memory::pool::free_checked(handle.cast()) };
-    }
+    // SAFETY: pool block is uniquely owned and no longer referenced.
+    drop(unsafe { crate::memory::pool::PoolBlock::adopt(handle.cast()) });
 }
 
 /// `PoNotifyVSyncChange`: display VSync power-policy hint (no-op on NK).
@@ -189,12 +186,13 @@ pub(crate) unsafe extern "C" fn PoCreatePowerRequest(
     if power_request.is_null() {
         return nk_ntabi::status::STATUS_INVALID_PARAMETER;
     }
-    let raw = crate::memory::pool::alloc_zeroed(size_of::<PowerRequestObj>(), TAG_PO_REQ);
-    if raw.is_null() {
+    let Ok(block) =
+        crate::memory::pool::PoolBlock::try_alloc_zeroed(size_of::<PowerRequestObj>(), TAG_PO_REQ)
+    else {
         return nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES;
-    }
+    };
     // SAFETY: per caller contract.
-    unsafe { power_request.write_unaligned(raw.cast()) };
+    unsafe { power_request.write_unaligned(block.into_raw().cast()) };
     nk_ntabi::status::STATUS_SUCCESS
 }
 
@@ -249,10 +247,8 @@ pub(crate) unsafe extern "C" fn PoClearPowerRequest(
 /// `power_request` is null or was returned by [`PoCreatePowerRequest`].
 #[allow(non_snake_case)]
 pub(crate) unsafe extern "C" fn PoDeletePowerRequest(power_request: *mut c_void) {
-    if !power_request.is_null() {
-        // SAFETY: pool block is uniquely owned and no longer referenced.
-        unsafe { crate::memory::pool::free_checked(power_request.cast()) };
-    }
+    // SAFETY: pool block is uniquely owned and no longer referenced.
+    drop(unsafe { crate::memory::pool::PoolBlock::adopt(power_request.cast()) });
 }
 
 /// Shared idle counter returned by [`PoRegisterDeviceForIdleDetection`].

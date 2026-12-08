@@ -110,7 +110,7 @@ unsafe fn finish_mini_packet(mini_packet: usize) {
         let _ = unsafe { cb.call((mp, ctx), &Guard::Nothing) };
     } else if alloc != 0 {
         // SAFETY: `mp` was pool-allocated by `IoAllocateMiniCompletionPacket` and has no callback to free it.
-        unsafe { crate::memory::pool::free_checked(mp.cast()) };
+        drop(unsafe { crate::memory::pool::PoolBlock::adopt(mp.cast()) });
     }
 }
 
@@ -669,14 +669,15 @@ pub(crate) unsafe extern "C" fn IoAllocateMiniCompletionPacket(
     callback: Option<nk_ntabi::io::PIO_MINI_COMPLETION_PACKET_CALLBACK>,
     context: *mut c_void,
 ) -> *mut nk_ntabi::io::IO_MINI_COMPLETION_PACKET_USER {
-    let mp = crate::memory::pool::alloc_zeroed(
+    let Ok(mut block) = crate::memory::pool::PoolBlock::try_alloc_zeroed(
         size_of::<nk_ntabi::io::IO_MINI_COMPLETION_PACKET_USER>(),
         TAG_MINI_PACKET,
-    )
-    .cast::<nk_ntabi::io::IO_MINI_COMPLETION_PACKET_USER>();
-    if mp.is_null() {
+    ) else {
         return core::ptr::null_mut();
-    }
+    };
+    let mp = block
+        .as_mut_ptr()
+        .cast::<nk_ntabi::io::IO_MINI_COMPLETION_PACKET_USER>();
     // SAFETY: `mp` is fresh zeroed pool storage of exact `IO_MINI_COMPLETION_PACKET_USER` size.
     unsafe { (*mp).PacketType = IO_MINI_COMPLETION_PACKET_TYPE };
     // SAFETY: `mp` is fresh zeroed pool storage of exact `IO_MINI_COMPLETION_PACKET_USER` size.
@@ -685,7 +686,9 @@ pub(crate) unsafe extern "C" fn IoAllocateMiniCompletionPacket(
     unsafe { (*mp).Context = context };
     // SAFETY: `mp` is fresh zeroed pool storage of exact `IO_MINI_COMPLETION_PACKET_USER` size.
     unsafe { (*mp).Allocated = 1 };
-    mp
+    block
+        .into_raw()
+        .cast::<nk_ntabi::io::IO_MINI_COMPLETION_PACKET_USER>()
 }
 
 /// `IoInitializeMiniCompletionPacket`: initialize a caller-embedded
@@ -728,6 +731,6 @@ pub(crate) unsafe extern "C" fn IoFreeMiniCompletionPacket(
     let allocated = unsafe { (*mini_packet).Allocated };
     if allocated != 0 {
         // SAFETY: `mini_packet` was pool-allocated by `IoAllocateMiniCompletionPacket` and is no longer referenced.
-        unsafe { crate::memory::pool::free_checked(mini_packet.cast()) };
+        drop(unsafe { crate::memory::pool::PoolBlock::adopt(mini_packet.cast()) });
     }
 }

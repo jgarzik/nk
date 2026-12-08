@@ -692,10 +692,8 @@ pub(crate) unsafe extern "C" fn deleted(body: *mut core::ffi::c_void) {
     let device = body.cast::<DEVICE_OBJECT>();
     // SAFETY: `device` is a device object being finalized with exclusive ownership.
     let descriptor = unsafe { (*device).SecurityDescriptor };
-    if !descriptor.is_null() {
-        // SAFETY: the descriptor is a kernel pool block placed by `create_device`/`replace_security`.
-        unsafe { pool::free_checked(descriptor.cast()) };
-    }
+    // SAFETY: the descriptor is null or a kernel pool block placed by `create_device`/`replace_security`.
+    drop(unsafe { pool::PoolBlock::adopt(descriptor.cast()) });
     // The block `IoCreateDevice` gave it, and only that: a block is
     // freed with the device it belongs to (`RealDevice`). A volume
     // mounted on it was dismounted before the device could go
@@ -707,7 +705,7 @@ pub(crate) unsafe extern "C" fn deleted(body: *mut core::ffi::c_void) {
         let real = unsafe { (*vpb).RealDevice };
         if real == device {
             // SAFETY: `vpb` belongs to this `device` (`RealDevice == device`) and is freed with it.
-            unsafe { pool::free_checked(vpb.cast()) };
+            drop(unsafe { pool::PoolBlock::adopt(vpb.cast()) });
         }
     }
     // SAFETY: `device` is being torn down; run down its power manager state.
@@ -872,10 +870,8 @@ pub(crate) unsafe fn replace_security(
         unsafe { (*device).SecurityDescriptor = new.cast() };
         old
     };
-    if !old.is_null() {
-        // SAFETY: `old` was replaced under `DATABASE` and is no longer reachable.
-        unsafe { pool::free_checked(old.cast()) };
-    }
+    // SAFETY: `old` is null or was replaced under `DATABASE` and is no longer reachable.
+    drop(unsafe { pool::PoolBlock::adopt(old.cast()) });
     Some(())
 }
 
@@ -1751,7 +1747,7 @@ unsafe fn destroy_timer(device: *mut DEVICE_OBJECT) {
         // SAFETY: caller owns exclusive teardown of `device`.
         unsafe { (*device).Timer = core::ptr::null_mut() };
         // SAFETY: timer is cancelled and DPCs flushed; `block` is uniquely owned here.
-        unsafe { pool::free_checked(block.cast()) };
+        drop(unsafe { pool::PoolBlock::adopt(block.cast()) });
     }
 }
 
@@ -1786,10 +1782,11 @@ pub(crate) unsafe extern "C" fn IoInitializeTimer(
         st.context = context;
         return STATUS_SUCCESS;
     }
-    let raw = pool::alloc_zeroed(size_of::<IoTimerBlock>(), TAG_IO_TIMER).cast::<IoTimerBlock>();
-    if raw.is_null() {
+    let Ok(mut block) = pool::PoolBlock::try_alloc_zeroed(size_of::<IoTimerBlock>(), TAG_IO_TIMER)
+    else {
         return STATUS_INSUFFICIENT_RESOURCES;
-    }
+    };
+    let raw = block.as_mut_ptr().cast::<IoTimerBlock>();
     let ktimer_uninit = raw
         .wrapping_byte_add(core::mem::offset_of!(IoTimerBlock, ktimer))
         .cast::<core::mem::MaybeUninit<nk_ntabi::ke::KTIMER>>();
@@ -1818,7 +1815,7 @@ pub(crate) unsafe extern "C" fn IoInitializeTimer(
         ));
     }
     // SAFETY: `device` is a live `DEVICE_OBJECT` per caller contract.
-    unsafe { (*device).Timer = raw.cast() };
+    unsafe { (*device).Timer = block.into_raw().cast() };
     STATUS_SUCCESS
 }
 

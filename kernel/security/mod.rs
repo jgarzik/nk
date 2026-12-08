@@ -1711,20 +1711,24 @@ pub(crate) unsafe extern "C" fn RtlNormalizeSecurityDescriptor(
     if !changed {
         return 0;
     }
-    let block = pool::alloc(canonical_len, TAG);
-    if block.is_null() {
+    let Ok(mut block) = pool::PoolBlock::try_alloc(canonical_len, TAG) else {
         return 0;
-    }
+    };
     // SAFETY: `block` is a fresh pool allocation of `canonical_len` bytes.
-    unsafe { block.copy_from_nonoverlapping(canonical.as_ptr(), canonical_len) };
+    unsafe {
+        block
+            .as_mut_ptr()
+            .copy_from_nonoverlapping(canonical.as_ptr(), canonical_len)
+    };
+    let raw = block.into_raw();
     if !new_sd.is_null() {
         // SAFETY: caller guarantees non-null `new_sd` is writable.
-        unsafe { new_sd.write_unaligned(block.cast()) };
+        unsafe { new_sd.write_unaligned(raw.cast()) };
     } else {
         // SAFETY: in-place replacement frees the old pool-allocated descriptor `*sd`.
-        unsafe { pool::free_checked(cur) };
+        drop(unsafe { pool::PoolBlock::adopt(cur.cast()) });
         // SAFETY: caller guarantees `sd` is writable.
-        unsafe { sd.write_unaligned(block.cast()) };
+        unsafe { sd.write_unaligned(raw.cast()) };
     }
     if !new_sd_length.is_null() {
         let len_u32 = u32::try_from(canonical_len).unwrap_or(u32::MAX);
@@ -2765,17 +2769,20 @@ pub(crate) unsafe extern "C" fn SeConvertStringSecurityDescriptorToSecurityDescr
     // Revision=1, Control=SE_SELF_RELATIVE|SE_DACL_PRESENT, zero offsets -> null DACL).
     const EMPTY_SD_SIZE: usize = 20;
     const EMPTY_SD_SIZE_U32: u32 = 20;
-    let buf = crate::memory::pool::alloc_zeroed(EMPTY_SD_SIZE, u32::from_le_bytes(*b"SdNK"));
-    if buf.is_null() {
+    let Ok(mut block) = crate::memory::pool::PoolBlock::try_alloc_zeroed(
+        EMPTY_SD_SIZE,
+        u32::from_le_bytes(*b"SdNK"),
+    ) else {
         return STATUS_INSUFFICIENT_RESOURCES;
-    }
+    };
+    let buf = block.as_mut_ptr();
     // SAFETY: `buf` is a freshly allocated 20-byte `SECURITY_DESCRIPTOR_RELATIVE`.
     unsafe { buf.write(1) }; // Revision = 1
     let control = nk_security::SE_SELF_RELATIVE | nk_security::SE_DACL_PRESENT;
     // SAFETY: `buf` is a 20-byte pool allocation; `Control` is at byte offset +2.
     unsafe { buf.wrapping_add(2).cast::<u16>().write_unaligned(control) };
     // SAFETY: caller guarantees `security_descriptor` is writable.
-    unsafe { security_descriptor.write_unaligned(buf.cast()) };
+    unsafe { security_descriptor.write_unaligned(block.into_raw().cast()) };
     if !security_descriptor_size.is_null() {
         // SAFETY: caller guarantees non-null `security_descriptor_size` is writable.
         unsafe { security_descriptor_size.write_unaligned(EMPTY_SD_SIZE_U32) };
@@ -2885,11 +2892,9 @@ pub(crate) unsafe extern "C" fn SeReleaseSecurityDescriptor(
     access_mode: i8,
     capture_if_kernel: u8,
 ) {
-    if !captured_sd.is_null()
-        && (access_mode != nk_ntabi::io::KERNEL_MODE || capture_if_kernel != 0)
-    {
-        // SAFETY: pool block is uniquely owned and no longer referenced.
-        unsafe { crate::memory::pool::free_checked(captured_sd.cast()) };
+    if access_mode != nk_ntabi::io::KERNEL_MODE || capture_if_kernel != 0 {
+        // SAFETY: pool block is null or uniquely owned and no longer referenced.
+        drop(unsafe { crate::memory::pool::PoolBlock::adopt(captured_sd.cast()) });
     }
 }
 
@@ -2899,9 +2904,7 @@ pub(crate) unsafe extern "C" fn SeReleaseSecurityDescriptor(
 /// # Safety
 /// `buffer` is null or a pool buffer allocated by kernel LSA.
 pub(crate) unsafe extern "C" fn LsaFreeReturnBuffer(buffer: *mut c_void) -> NTSTATUS {
-    if !buffer.is_null() {
-        // SAFETY: pool block is uniquely owned and no longer referenced.
-        unsafe { crate::memory::pool::free_checked(buffer.cast()) };
-    }
+    // SAFETY: pool block is null or uniquely owned and no longer referenced.
+    drop(unsafe { crate::memory::pool::PoolBlock::adopt(buffer.cast()) });
     STATUS_SUCCESS
 }

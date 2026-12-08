@@ -244,9 +244,9 @@ pub(crate) unsafe extern "C" fn IoFreeSfioStreamIdentifier(
     match removed {
         Some((_, data)) => {
             // SAFETY: pool block is uniquely owned and no longer referenced.
-            unsafe {
-                crate::memory::pool::free_checked(core::ptr::with_exposed_provenance_mut(data))
-            };
+            drop(unsafe {
+                crate::memory::pool::PoolBlock::adopt(core::ptr::with_exposed_provenance_mut(data))
+            });
             STATUS_SUCCESS
         }
         None => nk_ntabi::status::STATUS_NOT_FOUND,

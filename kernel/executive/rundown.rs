@@ -540,27 +540,26 @@ pub(crate) extern "C" fn ExAllocateCacheAwareRundownProtection(
     pool_type: u32,
     tag: u32,
 ) -> *mut EX_RUNDOWN_REF_CACHE_AWARE {
-    let header = pool::alloc_with_tag(pool_type, rundown::CACHE_AWARE_HEADER, tag)
-        .cast::<EX_RUNDOWN_REF_CACHE_AWARE>();
-    if header.is_null() {
-        return header;
-    }
+    let Ok(header_block) =
+        pool::PoolBlock::try_alloc_with_tag(pool_type, rundown::CACHE_AWARE_HEADER, tag)
+    else {
+        return core::ptr::null_mut();
+    };
     // The words alone, as a buffer of the caller's would hold them
     // after its header.
     let size = cache_aware_size() - rundown::CACHE_AWARE_HEADER;
-    let memory = pool::alloc_with_tag(pool_type, size, tag);
-    if memory.is_null() {
-        // SAFETY: the header was just allocated.
-        unsafe { pool::free_checked(header.cast()) };
+    let Ok(memory_block) = pool::PoolBlock::try_alloc_with_tag(pool_type, size, tag) else {
         return core::ptr::null_mut();
-    }
+    };
+    let header = header_block.into_raw().cast::<EX_RUNDOWN_REF_CACHE_AWARE>();
+    let memory = memory_block.into_raw();
     let words = rundown::cache_aware_words(
         memory.expose_provenance() - rundown::CACHE_AWARE_HEADER,
         size + rundown::CACHE_AWARE_HEADER,
         CACHE_LINE,
     );
     // SAFETY: both blocks are fresh; the words lie within the second.
-    unsafe { set_up(header, words, memory) };
+    unsafe { set_up(header, words, memory.cast()) };
     header
 }
 
@@ -575,9 +574,9 @@ pub(crate) unsafe extern "C" fn ExFreeCacheAwareRundownProtection(
     // SAFETY: caller guarantees `block` came from `ExAllocateCacheAwareRundownProtection`.
     let backing = unsafe { (*block).PoolToFree };
     // SAFETY: `backing` is the per-CPU backing pool block allocated alongside `block`.
-    unsafe { pool::free_checked(backing) };
+    drop(unsafe { pool::PoolBlock::adopt(backing.cast()) });
     // SAFETY: `block` is the header pool block returned by `ExAllocateCacheAwareRundownProtection`.
-    unsafe { pool::free_checked(block.cast()) };
+    drop(unsafe { pool::PoolBlock::adopt(block.cast()) });
 }
 
 /// [`ExReInitializeRundownProtectionCacheAware`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exreinitializerundownprotectioncacheaware):
@@ -876,10 +875,11 @@ pub(crate) fn self_test() -> Result<u32, &'static str> {
 
     // And in memory of the caller's.
     let size = ExSizeOfRundownProtectionCacheAware();
-    let buffer = pool::alloc(size, u32::from_le_bytes(*b"Test"));
-    if buffer.is_null() {
+    let Ok(mut buffer_block) = pool::PoolBlock::try_alloc(size, u32::from_le_bytes(*b"Test"))
+    else {
         return Err("no memory for a caller's cache-aware block");
-    }
+    };
+    let buffer = buffer_block.as_mut_ptr();
     let own = buffer.cast::<EX_RUNDOWN_REF_CACHE_AWARE>();
     // SAFETY: `buffer` is writable for `size` bytes returned by `ExSizeOfRundownProtectionCacheAware`.
     unsafe { ExInitializeRundownProtectionCacheAware(own, size) };
@@ -905,8 +905,7 @@ pub(crate) fn self_test() -> Result<u32, &'static str> {
     // SAFETY: `own` is an initialized `EX_RUNDOWN_REF_CACHE_AWARE`.
     let pool_to_free = unsafe { (*own).PoolToFree };
     let marked = pool_to_free.addr() == NOT_FROM_POOL && own_num == words;
-    // SAFETY: `buffer` was allocated via `pool::alloc` above and is no longer referenced.
-    unsafe { pool::free_checked(buffer.cast()) };
+    drop(buffer_block);
     if !(fits && works && shut && marked) {
         return Err("a cache-aware block in the caller's buffer is not laid out or run down");
     }

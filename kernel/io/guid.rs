@@ -198,16 +198,16 @@ pub(crate) unsafe extern "C" fn IoVolumeDeviceToGuidPath(
     let Ok(byte_len) = u16::try_from(link.len().saturating_mul(2)) else {
         return STATUS_NAME_TOO_LONG;
     };
-    let buffer = pool::alloc(link.len() * 2, TAG).cast::<u16>();
-    if buffer.is_null() {
+    let Ok(mut block) = pool::PoolBlock::try_alloc(link.len() * 2, TAG) else {
         return STATUS_INSUFFICIENT_RESOURCES;
-    }
+    };
+    let buffer = block.as_mut_ptr().cast::<u16>();
     // SAFETY: `buffer` is freshly allocated for `link.len()` UTF-16 units and does not overlap `link`.
     unsafe { core::ptr::copy_nonoverlapping(link.as_ptr(), buffer, link.len()) };
     let out = UNICODE_STRING {
         Length: byte_len,
         MaximumLength: byte_len,
-        Buffer: buffer,
+        Buffer: block.into_raw().cast::<u16>(),
     };
     // SAFETY: caller guarantees `path` points to writable `UNICODE_STRING` storage.
     unsafe { path.write(out) };
@@ -287,10 +287,10 @@ pub(crate) unsafe extern "C" fn IoVolumeDeviceToDosName(
     let Ok(max_u16) = u16::try_from(bytes) else {
         return STATUS_NAME_TOO_LONG;
     };
-    let buffer = pool::alloc(bytes, TAG).cast::<u16>();
-    if buffer.is_null() {
+    let Ok(mut block) = pool::PoolBlock::try_alloc(bytes, TAG) else {
         return STATUS_INSUFFICIENT_RESOURCES;
-    }
+    };
+    let buffer = block.as_mut_ptr().cast::<u16>();
     // SAFETY: `buffer` is freshly allocated for `chosen.len() + 1` UTF-16 units and does not overlap `chosen`.
     unsafe { core::ptr::copy_nonoverlapping(chosen.as_ptr(), buffer, chosen.len()) };
     let term = buffer.wrapping_add(chosen.len());
@@ -299,7 +299,7 @@ pub(crate) unsafe extern "C" fn IoVolumeDeviceToDosName(
     let out = UNICODE_STRING {
         Length: len_u16,
         MaximumLength: max_u16,
-        Buffer: buffer,
+        Buffer: block.into_raw().cast::<u16>(),
     };
     // SAFETY: caller guarantees non-null `dos_name` points to writable `UNICODE_STRING` storage.
     unsafe { dos_name.write(out) };

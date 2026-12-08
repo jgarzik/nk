@@ -76,7 +76,7 @@ unsafe fn take(address: usize) -> Option<Vec<u8>> {
     // SAFETY: per the contract.
     let bytes = unsafe { block(address) }?;
     // SAFETY: pool block is uniquely owned and no longer referenced.
-    unsafe { pool::free_checked(address as *mut core::ffi::c_void) };
+    drop(unsafe { pool::PoolBlock::adopt(address as *mut u8) });
     Some(bytes)
 }
 
@@ -245,13 +245,13 @@ pub(crate) fn filtered(pdo: &Pdo, list: &[u8]) -> Result<Vec<u8>, NTSTATUS> {
     let sent = if list.is_empty() {
         core::ptr::null_mut()
     } else {
-        let sent = pool::alloc(list.len(), super::TAG);
-        if sent.is_null() {
-            return Err(STATUS_INSUFFICIENT_RESOURCES);
-        }
+        let mut sent = pool::PoolBlock::try_alloc(list.len(), super::TAG)?;
         // SAFETY: a fresh block of the list's length.
-        unsafe { sent.copy_from_nonoverlapping(list.as_ptr(), list.len()) };
-        sent
+        unsafe {
+            sent.as_mut_ptr()
+                .copy_from_nonoverlapping(list.as_ptr(), list.len());
+        }
+        sent.into_raw()
     };
     let start = (!sent.is_null()).then_some((STATUS_SUCCESS, sent as usize));
     // SAFETY: `pdo` owns a live `DEVICE_OBJECT`; `sent` is a fresh pool block

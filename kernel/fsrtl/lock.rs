@@ -522,8 +522,9 @@ pub(crate) unsafe extern "C" fn FsRtlAllocateFileLock(
     complete: *mut c_void,
     unlock: *mut c_void,
 ) -> *mut FILE_LOCK {
-    let lock = crate::memory::pool::alloc_zeroed(size_of::<FILE_LOCK>(), TAG_FILE_LOCK)
-        .cast::<FILE_LOCK>();
+    let lock =
+        crate::memory::pool::PoolBlock::try_alloc_zeroed(size_of::<FILE_LOCK>(), TAG_FILE_LOCK)
+            .map_or(core::ptr::null_mut(), |b| b.into_raw().cast::<FILE_LOCK>());
     if !lock.is_null() {
         // SAFETY: `lock` is a freshly allocated, zeroed `FILE_LOCK`.
         unsafe { (*lock).CompleteLockIrpRoutine = complete };

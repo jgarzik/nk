@@ -652,27 +652,24 @@ pub(crate) unsafe extern "C" fn PsRegisterSiloMonitor(
     if !current_silo().is_null() {
         return STATUS_PRIVILEGE_NOT_HELD;
     }
-    let new = pool::alloc(size_of::<Monitor>(), MONITOR_TAG).cast::<Monitor>();
-    if new.is_null() {
-        return STATUS_INSUFFICIENT_RESOURCES;
-    }
     let Some(slot) = HOST.lock().slots.allocate() else {
-        // SAFETY: pool block is uniquely owned and no longer referenced.
-        unsafe { pool::free_checked(new.cast()) };
         return STATUS_INSUFFICIENT_RESOURCES;
     };
-    // SAFETY: `new` is a fresh pool block sized and aligned for `Monitor`.
-    unsafe {
-        new.write(Monitor {
+    let Ok(new) = pool::PoolBox::try_new(
+        MONITOR_TAG,
+        Monitor {
             started: false,
             monitor_host,
             slot,
             create,
             terminate,
-        });
-    }
+        },
+    ) else {
+        let _ = HOST.lock().slots.free(slot);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    };
     // SAFETY: caller guarantees `monitor` points to writable room for a pointer.
-    unsafe { monitor.write_unaligned(new.cast()) };
+    unsafe { monitor.write_unaligned(new.into_raw().cast()) };
     STATUS_SUCCESS
 }
 
@@ -778,7 +775,7 @@ pub(crate) unsafe extern "C" fn PsUnregisterSiloMonitor(monitor: *mut c_void) {
     let was_allocated = HOST.lock().slots.free(slot);
     debug_assert!(was_allocated);
     // SAFETY: pool block is uniquely owned and no longer referenced.
-    unsafe { pool::free_checked(monitor.cast()) };
+    drop(unsafe { pool::PoolBox::<Monitor>::from_raw(monitor.cast()) });
 }
 
 /// [`IoGetSiloParameters`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-iogetsiloparameters):
