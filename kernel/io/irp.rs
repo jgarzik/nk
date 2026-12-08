@@ -2483,7 +2483,7 @@ fn finish(irp: CompletingIrp, priority_boost: i8) {
             item.write_bytes(0, 1);
             (*item).WorkerRoutine = DriverFn::some(deferred_complete_worker);
             (*item).Parameter = raw_irp.cast();
-            crate::executive::work::ExQueueWorkItem(item, 1 /* DelayedWorkQueue */);
+            crate::executive::work::queue_raw(item, 1 /* DelayedWorkQueue */);
             irp.leave_for_requestor();
             return;
         }
@@ -2649,7 +2649,7 @@ fn complete_request(completing: CompletingIrp) {
         core::ptr::null_mut()
     } else {
         // SAFETY: `irp_thread` is live while `tracked_thread_ref` / `held_thread` holds it.
-        unsafe { crate::process::process::PsGetThreadProcess(irp_thread.cast()) }
+        crate::process::process::thread_process(unsafe { &*irp_thread.cast() })
     };
     let cur_proc = crate::process::process::current_ptr();
     let same_process = !req_proc.is_null() && req_proc == cur_proc;

@@ -6,7 +6,7 @@
 
 #![allow(non_snake_case)]
 
-use crate::kcore::bugcheck::KeBugCheckEx;
+use crate::kcore::bugcheck;
 use nk_hwerror::FatalSection;
 use nk_ntabi::whea::{
     NMI_SECTION_GUID, WHEA_ERROR_RECORD_HEADER, WHEA_ERROR_RECORD_SECTION_DESCRIPTOR,
@@ -62,13 +62,7 @@ pub(crate) unsafe extern "C" fn HalBugCheckSystem(
         }
     });
     let (code, parameters) = nk_hwerror::fatal_stop(kind, record.addr(), sections);
-    KeBugCheckEx(
-        code,
-        parameters[0],
-        parameters[1],
-        parameters[2],
-        parameters[3],
-    )
+    bugcheck::stop(code, parameters)
 }
 
 #[cfg(feature = "selftest")]

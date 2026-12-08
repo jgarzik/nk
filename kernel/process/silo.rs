@@ -834,7 +834,7 @@ mod embedded_tests {
         if !silo.is_null()
             || crate::kcore::irql::current() != crate::kcore::irql::PASSIVE_LEVEL
             || (!starter.is_null() && thread::current() != starter)
-            || mutex::KeAreApcsDisabled() == 0
+            || !mutex::apcs_disabled()
             || PsGetCurrentSilo() != silo
         {
             WRONG.fetch_add(1, Ordering::Relaxed);

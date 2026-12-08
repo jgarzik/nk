@@ -3,4 +3,4 @@
 scenario: x86_64
 fails: rtl.ansi-string
 file: kernel/rtl/string.rs
-remove:             pool::ExFreePoolWithTag(buffer.cast::<c_void>(), 0);
+remove:             pool::assert_free(buffer.addr(), pool::free(buffer.cast()));

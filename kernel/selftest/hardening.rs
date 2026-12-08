@@ -328,8 +328,8 @@ mod x64 {
             // SAFETY: valid user slots.
             unsafe {
                 cid_ptr.write(CLIENT_ID {
-                    UniqueProcess: nk_ntabi::ob::Handle::from_raw(process::PsGetCurrentProcessId()),
-                    UniqueThread: nk_ntabi::ob::Handle::from_raw(process::PsGetCurrentThreadId()),
+                    UniqueProcess: nk_ntabi::ob::Handle::from_usize(process::current_pid()),
+                    UniqueThread: nk_ntabi::ob::Handle::from_usize(process::current_tid()),
                 });
                 oa_ptr.write(OBJECT_ATTRIBUTES {
                     Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
@@ -4575,11 +4575,11 @@ nk_harden_ss_end:
                 unsafe {
                     info_ptr.write(nk_ntabi::sysinfo::SYSTEM_THREAD_CID_PRIORITY_INFORMATION {
                         ClientId: nk_ntabi::user::CLIENT_ID {
-                            UniqueProcess: nk_ntabi::ob::Handle::from_raw(
-                                crate::process::process::PsGetCurrentProcessId(),
+                            UniqueProcess: nk_ntabi::ob::Handle::from_usize(
+                                crate::process::process::current_pid(),
                             ),
-                            UniqueThread: nk_ntabi::ob::Handle::from_raw(
-                                crate::process::process::PsGetCurrentThreadId(),
+                            UniqueThread: nk_ntabi::ob::Handle::from_usize(
+                                crate::process::process::current_tid(),
                             ),
                         },
                         Priority: bad_prio,

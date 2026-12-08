@@ -13,7 +13,6 @@
 use super::counted::{Narrow, from_narrow};
 use super::string::{Wide, buffer};
 use crate::memory::pool;
-use core::ffi::c_void;
 use nk_ntabi::io::UNICODE_STRING;
 use nk_ntabi::rtl::STRING;
 use nk_ntabi::status::*;
@@ -196,7 +195,7 @@ unsafe fn to_counted_oem(
             }
         }
         if status != STATUS_SUCCESS && allocate {
-            pool::ExFreePoolWithTag(to.cast::<c_void>(), 0);
+            pool::assert_free(to.addr(), pool::free(to));
             (&raw mut (*destination).Buffer).write_unaligned(core::ptr::null_mut());
         }
         status

@@ -1844,7 +1844,7 @@ pub(crate) unsafe fn assign_process(thread: &Thread, process: &crate::process::p
             thread
                 .atomic_ptr(layout::field::APC_STATE_PROCESS)
                 .store(process_ptr.cast(), Ordering::Release);
-            let pid = crate::process::process::PsGetProcessId(process_ptr).addr() as u64;
+            let pid = (&*process_ptr).pid() as u64;
             thread
                 .field_ptr(layout::field::CID)
                 .cast::<u64>()

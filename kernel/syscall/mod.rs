@@ -3001,7 +3001,7 @@ pub(crate) unsafe fn dispatch(index: u32, args: &[usize; MAX_SYSCALL_ARGS]) -> N
     let Some(slot) = HANDLERS[index as usize] else {
         if capture::PreviousMode::current().is_user() && !debug::strict_svc() {
             if claim_unimplemented_log_slot(index as usize) {
-                let pid = crate::process::process::PsGetCurrentProcessId().addr();
+                let pid = crate::process::process::current_pid();
                 kprintln!(
                     "svc: pid={pid} unimplemented user service {} (#{:#x}) -> STATUS_NOT_IMPLEMENTED (further occurrences suppressed)",
                     entry.name,
@@ -3030,7 +3030,7 @@ pub(crate) unsafe fn dispatch(index: u32, args: &[usize; MAX_SYSCALL_ARGS]) -> N
         )
         && status != (0xC000_0353u32 as i32)
     {
-        let pid = crate::process::process::PsGetCurrentProcessId().addr();
+        let pid = crate::process::process::current_pid();
         kprintln!(
             "svc-miss: pid={pid} {}({:#x},{:#x},{:#x}) -> {status:#x}",
             entry.name,

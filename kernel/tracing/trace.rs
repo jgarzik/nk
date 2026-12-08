@@ -563,7 +563,7 @@ fn handle_logger_control<'s>(
         None
     };
 
-    let caller_pid = crate::process::process::PsGetCurrentProcessId() as u64;
+    let caller_pid = crate::process::process::current_pid() as u64;
     let is_admin = caller_can_control_etw(rq);
     if operation == ETW_START_LOGGER && !is_admin {
         return Err(nk_ntabi::nt_err!(STATUS_ACCESS_DENIED));
@@ -802,7 +802,7 @@ fn handle_realtime_connect(
     let disconnect_event = ref_event(disc_h)?;
     let data_available_event = ref_event(data_h)?;
 
-    let pid = crate::process::process::PsGetCurrentProcessId() as u64;
+    let pid = crate::process::process::current_pid() as u64;
     let is_admin = caller_can_control_etw(rq);
     // Validate session existence, ownership, and capacity before allocating a
     // consumer object or touching the caller's output buffer.
@@ -963,7 +963,7 @@ fn handle_realtime_disconnect(
     let delivery = Arc::clone(&obj.delivery);
     drop(obj);
 
-    let caller_pid = crate::process::process::PsGetCurrentProcessId() as u64;
+    let caller_pid = crate::process::process::current_pid() as u64;
     let is_user = rq.is_user();
     let authorized = !is_user || owner_pid == caller_pid;
     let (dropped, to_signal): (Vec<RealtimeConsumer>, Vec<ObRef<KEVENT>>) = {
@@ -1030,7 +1030,7 @@ fn handle_register_proc_event(
         rq,
     )?
     .into_inner();
-    let pid = crate::process::process::PsGetCurrentProcessId() as u64;
+    let pid = crate::process::process::current_pid() as u64;
     let reg_res = {
         let mut g = TRACE_STATE.lock();
         if let Some(pe) = g.try_proc_entry_mut(pid) {
@@ -1083,7 +1083,7 @@ fn handle_register_um_guid(
     let guid = in_hdr.Guid;
     let reg_index = in_hdr.RegIndex;
     let reg_id = NEXT_REG_ID.fetch_add(1, Ordering::Relaxed);
-    let pid = crate::process::process::PsGetCurrentProcessId() as u64;
+    let pid = crate::process::process::current_pid() as u64;
 
     let Some(obj_ref) = object::create_in_place(object::InitValue(EtwRegObject { reg_id })) else {
         return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
@@ -1218,7 +1218,7 @@ fn handle_receive_notification(
     out_len: u32,
     return_length: UserOut<'_, u32>,
 ) -> NtResult {
-    let pid = crate::process::process::PsGetCurrentProcessId() as u64;
+    let pid = crate::process::process::current_pid() as u64;
     enum Dequeue {
         Empty,
         TooSmall(u32),
@@ -1327,7 +1327,7 @@ fn handle_send_notification(
             raw_match_any
         };
 
-        let pid_caller = crate::process::process::PsGetCurrentProcessId() as u64;
+        let pid_caller = crate::process::process::current_pid() as u64;
         let is_admin = caller_can_control_etw(rq);
         let mut g = TRACE_STATE.lock();
         let Some(sess) = g.sessions.iter().find(|s| s.logger_id == logger_id) else {
@@ -1760,8 +1760,8 @@ pub(crate) fn trace_event<'s>(
         let aligned = (unaligned + 7) & !7;
         let mut rec = crate::rt::try_zeroed_bytes(aligned)?;
         let unaligned_u16 = u16::try_from(unaligned).map_err(|_| STATUS_INVALID_PARAMETER)?;
-        let tid = crate::process::process::PsGetCurrentThreadId() as u32;
-        let pid = crate::process::process::PsGetCurrentProcessId() as u32;
+        let tid = u32::try_from(crate::process::process::current_tid()).unwrap_or(0);
+        let pid = u32::try_from(crate::process::process::current_pid()).unwrap_or(0);
         let qpc = crate::kcore::time::performance_counter();
         let ev_hdr = ETW_EVENT_HEADER {
             Size: unaligned_u16,

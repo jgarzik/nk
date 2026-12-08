@@ -231,10 +231,10 @@ unsafe fn free(entry: EntryId) {
             let left = count.read_unaligned().wrapping_sub(1);
             count.write_unaligned(left);
             if left == 0 {
-                pool::ExFreePoolWithTag(data, 0);
+                pool::assert_free(data.addr(), pool::free(data.cast()));
             }
         }
-        pool::ExFreePoolWithTag(entry.cast(), TAG);
+        pool::assert_free(entry.addr(), pool::free(entry.cast()));
     }
 }
 

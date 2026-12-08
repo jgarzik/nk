@@ -866,7 +866,7 @@ pub(super) fn alloc_port_object(
     port_id: PortId,
     leaf_name: Option<&[u16]>,
 ) -> Result<ObRef<AlpcPort>, NTSTATUS> {
-    let pid = process::process::PsGetCurrentProcessId() as usize;
+    let pid = process::process::current_pid();
     let mut owner_sid = [0u8; nk_security::SID_MAX_SIZE];
     // Use the server process's primary token rather than any thread
     // impersonation token so an unprivileged server impersonating a client at
@@ -963,8 +963,8 @@ pub(crate) unsafe extern "C" fn deleted(body: *mut c_void) {
 
 pub(super) fn current_ids() -> (usize, usize) {
     (
-        process::process::PsGetCurrentProcessId() as usize,
-        process::process::PsGetCurrentThreadId() as usize,
+        process::process::current_pid(),
+        process::process::current_tid(),
     )
 }
 

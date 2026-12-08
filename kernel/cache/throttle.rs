@@ -195,7 +195,7 @@ pub(crate) unsafe extern "C" fn CcCanIWrite(
             return 0;
         }
         let safe_to_trim = crate::kcore::irql::current() == crate::kcore::irql::PASSIVE_LEVEL
-            && crate::kcore::mutex::KeAreApcsDisabled() == 0
+            && !crate::kcore::mutex::apcs_disabled()
             && crate::kcore::thread::passive_ranks_depth() == 0;
         if safe_to_trim {
             crate::memory::trim::ensure_free_frames(MIN_AVAIL_FRAMES);

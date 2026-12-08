@@ -120,7 +120,7 @@ unsafe fn tell(telling: Telling, status: NTSTATUS) {
     if telling.work_item != 0 {
         // SAFETY: queued last after status/event publication; caller owns the work item.
         unsafe {
-            work::ExQueueWorkItem(
+            work::queue_raw(
                 core::ptr::with_exposed_provenance_mut(telling.work_item),
                 telling.queue,
             );

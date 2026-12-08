@@ -102,7 +102,7 @@ pub(crate) struct Process {
     /// Process exit rundown protection (`PsAcquireProcessExitSynchronization` /
     /// `PsReleaseProcessExitSynchronization`), drained during `mark_process_terminated`
     /// before closing handles or tearing down user mappings.
-    exit_rundown: object::Opaque<nk_ntabi::ex::EX_RUNDOWN_REF>,
+    exit_rundown: crate::executive::rundown::Rundown,
     /// Mutable per-process flags, priority class, and mitigation policies.
     config: crate::kcore::SpinLock<ProcessConfig>,
 }
@@ -626,12 +626,7 @@ impl Process {
 
     /// Drain all active `PsAcquireProcessExitSynchronization` holders.
     pub(crate) fn wait_exit_rundown(&self) {
-        // SAFETY: `self.exit_rundown` was initialized in place before publication.
-        unsafe {
-            crate::executive::rundown::ExWaitForRundownProtectionRelease(
-                self.exit_rundown.as_ptr(),
-            );
-        }
+        self.exit_rundown.drain_exclusive();
     }
 
     /// Publish this process into `PspCidTable`.
@@ -733,7 +728,6 @@ fn init_eprocess_prefix(
     // SAFETY: `placed` points to the freshly allocated, unshared, 16-byte-aligned
     // `Process` at its final pinned OB address before header publication.
     unsafe {
-        crate::executive::rundown::ExInitializeRundownProtection(p.exit_rundown.as_ptr());
         p.field_ptr(layout::field::DIRECTORY_TABLE_BASE).write(dtb);
         p.token_slot()
             .store(token.into_typed_raw().cast(), Ordering::Relaxed);
@@ -797,7 +791,7 @@ pub(crate) fn init(time: u64, winpe: bool) -> Result<(), &'static str> {
             win32_callout_state: core::sync::atomic::AtomicU8::new(0),
             seq,
             session_id_plus_one: core::sync::atomic::AtomicU32::new(0),
-            exit_rundown: object::Opaque::zeroed(),
+            exit_rundown: crate::executive::rundown::Rundown::new(),
             config: crate::kcore::SpinLock::new(
                 crate::kcore::Rank::TableLeaf,
                 ProcessConfig::new(0),
@@ -892,7 +886,7 @@ pub(crate) fn create_minimal_unpublished(
             win32_callout_state: core::sync::atomic::AtomicU8::new(0),
             seq,
             session_id_plus_one: core::sync::atomic::AtomicU32::new(0),
-            exit_rundown: object::Opaque::zeroed(),
+            exit_rundown: crate::executive::rundown::Rundown::new(),
             config: crate::kcore::SpinLock::new(
                 crate::kcore::Rank::TableLeaf,
                 ProcessConfig::new(0),
@@ -1492,16 +1486,16 @@ fn current_client_id() -> [*mut c_void; 2] {
     }
 }
 
-/// [`PsGetCurrentProcessId`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-psgetcurrentprocessid):
-/// the id of the calling thread's process, from the thread's client id.
-pub(crate) extern "C" fn PsGetCurrentProcessId() -> *mut c_void {
-    current_client_id()[0]
+/// Process ID of the calling thread's process (`Cid.UniqueProcess`).
+#[inline]
+pub(crate) fn current_pid() -> usize {
+    current_client_id()[0].addr()
 }
 
-/// [`PsGetCurrentThreadId`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-psgetcurrentthreadid):
-/// the calling thread's id.
-pub(crate) extern "C" fn PsGetCurrentThreadId() -> *mut c_void {
-    current_client_id()[1]
+/// Thread ID of the calling thread (`Cid.UniqueThread`).
+#[inline]
+pub(crate) fn current_tid() -> usize {
+    current_client_id()[1].addr()
 }
 
 /// `PsGetProcessImageFileName` (undocumented): short ASCII image name of a
@@ -1521,6 +1515,7 @@ pub(crate) unsafe extern "C" fn PsGetProcessImageFileName(process: *mut Process)
 ///
 /// # Safety
 /// `process` is a process object.
+#[deprecated(note = "NT export shim; interior code must call `Process::pid()`")]
 pub(crate) unsafe extern "C" fn PsGetProcessId(process: *mut Process) -> *mut c_void {
     // SAFETY: per the contract; `Process` is a `SafeBody`.
     core::ptr::without_provenance_mut(unsafe { &*process }.pid() as usize)
@@ -1570,7 +1565,7 @@ static JOB_LINK_LOCK: crate::kcore::spinlock::SpinLock<()> =
 /// `thread` is a thread object.
 pub(crate) unsafe extern "C" fn PsGetThreadSessionId(thread: *mut thread::Thread) -> u32 {
     // SAFETY: per the contract.
-    unsafe { PsGetProcessSessionId(PsGetThreadProcess(thread)) }
+    unsafe { PsGetProcessSessionId(thread_process(&*thread)) }
 }
 
 /// `PsGetCurrentProcessSessionId`: session ID of the calling thread's current
@@ -1763,8 +1758,8 @@ pub(crate) unsafe extern "C" fn PsSetThreadWin32Thread(
     STATUS_SUCCESS
 }
 
-/// `PsGetCurrentThreadWin32Thread`: `KTHREAD.Win32Thread` of current thread.
-pub(crate) extern "C" fn PsGetCurrentThreadWin32Thread() -> *mut c_void {
+/// `KTHREAD.Win32Thread` of the calling thread.
+pub(crate) fn current_win32_thread() -> *mut c_void {
     // SAFETY: current thread is live.
     unsafe { PsGetThreadWin32Thread(crate::kcore::pcr::current_thread().cast()) }
 }
@@ -1780,10 +1775,10 @@ pub(crate) unsafe extern "C" fn PsGetCurrentThreadWin32ThreadAndEnterCriticalReg
 ) -> *mut c_void {
     if !out_process_id.is_null() {
         // SAFETY: per the contract.
-        unsafe { out_process_id.write(PsGetCurrentProcessId()) };
+        unsafe { out_process_id.write(nk_ntabi::ob::Handle::from_usize(current_pid()).as_raw()) };
     }
     crate::kcore::mutex::enter_critical_region();
-    PsGetCurrentThreadWin32Thread()
+    current_win32_thread()
 }
 
 /// `PsGetWin32KFilterSet`: Win32k syscall filter set for the current process
@@ -1818,7 +1813,7 @@ pub(crate) extern "C" fn PsIsWin32KFilterAuditEnabledForProcess(_process: *mut P
 /// the attached process).
 pub(crate) extern "C" fn PsGetCurrentThreadProcess() -> *mut Process {
     // SAFETY: current thread is live.
-    unsafe { PsGetThreadProcess(crate::kcore::pcr::current_thread().cast()) }
+    unsafe { thread_process(&*crate::kcore::pcr::current_thread().cast()) }
 }
 
 /// `PsGetCurrentThreadProcessId`: PID of the current thread's owning process.
@@ -1907,7 +1902,7 @@ pub(crate) unsafe extern "C" fn PsAcquireProcessExitSynchronization(
         if p.is_terminating() {
             return nk_ntabi::status::STATUS_PROCESS_IS_TERMINATING;
         }
-        if crate::executive::rundown::ExAcquireRundownProtection(p.exit_rundown.as_ptr()) == 0 {
+        if !p.exit_rundown.try_acquire_raw() {
             return nk_ntabi::status::STATUS_PROCESS_IS_TERMINATING;
         }
         // Pin an object reference until `PsReleaseProcessExitSynchronization`.
@@ -1923,9 +1918,9 @@ pub(crate) unsafe extern "C" fn PsAcquireProcessExitSynchronization(
 /// `process` matches a prior successful [`PsAcquireProcessExitSynchronization`].
 pub(crate) unsafe extern "C" fn PsReleaseProcessExitSynchronization(process: *mut Process) {
     if !process.is_null() {
-        // SAFETY: balances `ExAcquireRundownProtection` and `reference`.
+        // SAFETY: balances `try_acquire_raw` and `reference`.
         unsafe {
-            crate::executive::rundown::ExReleaseRundownProtection((*process).exit_rundown.as_ptr());
+            (*process).exit_rundown.release_raw();
             crate::object::object::dereference(process.cast());
         }
     }
@@ -1941,7 +1936,7 @@ pub(crate) unsafe extern "C" fn PsResumeProcess(process: *mut Process) -> NTSTAT
         return STATUS_INVALID_PARAMETER;
     }
     // SAFETY: per the contract.
-    let pid = unsafe { PsGetProcessId(process) }.addr() as u64;
+    let pid = unsafe { &*process }.pid();
     let threads = super::cid::snapshot_process_threads(pid);
     for th_ref in &threads {
         let _ = th_ref.resume();
@@ -2203,7 +2198,7 @@ pub(crate) unsafe extern "C" fn PsGetProcessStartKey(process: *mut Process) -> u
         return 0;
     }
     // SAFETY: per the contract.
-    let pid = unsafe { PsGetProcessId(process).addr() as u64 };
+    let pid = unsafe { &*process }.pid();
     (1u64 << 48) | pid
 }
 
@@ -2220,22 +2215,28 @@ pub(crate) unsafe extern "C" fn PsGetProcessJob(process: *mut Process) -> *mut c
     unsafe { &*process }.job_slot().load(Ordering::Acquire)
 }
 
+/// Return the owning [`Process`] pointer of a live [`thread::Thread`].
+pub(crate) fn thread_process(thread: &thread::Thread) -> *mut Process {
+    // SAFETY: `thread` is a live `Thread` (`SafeBody`); `PROCESS` is written once at creation.
+    unsafe {
+        core::ptr::from_ref(thread)
+            .cast::<u8>()
+            .add(thread_layout::PROCESS)
+            .cast::<*mut Process>()
+            .read()
+    }
+}
+
 /// [`PsGetThreadProcess`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-psgetthreadprocess):
 /// the process a thread belongs to (`KTHREAD.Process`), without a
 /// reference, as on Windows.
 ///
 /// # Safety
 /// `thread` is a thread object.
+#[deprecated(note = "NT export shim; interior code must call `process::thread_process`")]
 pub(crate) unsafe extern "C" fn PsGetThreadProcess(thread: *mut thread::Thread) -> *mut Process {
-    // SAFETY: per the contract: a thread names its process, which
-    // lives at least as long, at a pointer-aligned offset.
-    unsafe {
-        thread
-            .cast::<u8>()
-            .add(thread_layout::PROCESS)
-            .cast::<*mut Process>()
-            .read()
-    }
+    // SAFETY: per the contract; `Thread` is a `SafeBody`.
+    thread_process(unsafe { &*thread })
 }
 
 /// [`IoThreadToProcess`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iothreadtoprocess):
@@ -2244,8 +2245,8 @@ pub(crate) unsafe extern "C" fn PsGetThreadProcess(thread: *mut thread::Thread) 
 /// # Safety
 /// `thread` is a live thread object.
 pub(crate) unsafe extern "C" fn IoThreadToProcess(thread: *mut thread::Thread) -> *mut Process {
-    // SAFETY: per the contract.
-    unsafe { PsGetThreadProcess(thread) }
+    // SAFETY: per the contract; `Thread` is a `SafeBody`.
+    thread_process(unsafe { &*thread })
 }
 
 /// [`PsReferencePrimaryToken`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-psreferenceprimarytoken):
@@ -2613,12 +2614,14 @@ mod embedded_tests {
                 use nk_ntabi::user::{
                     CLIENT_ID, PROCESS_QUERY_INFORMATION, THREAD_QUERY_INFORMATION,
                 };
-                // SAFETY: `p2` is live.
-                let p2_pid = unsafe { PsGetProcessId(p2.as_ptr()) };
+                let p2_pid = p2.pid();
                 let mut looked: *mut Process = core::ptr::null_mut();
                 // SAFETY: `looked` is a local pointer slot.
                 let st = unsafe {
-                    super::super::cid::PsLookupProcessByProcessId(p2_pid, &raw mut looked)
+                    super::super::cid::PsLookupProcessByProcessId(
+                        core::ptr::without_provenance_mut(p2_pid as usize),
+                        &raw mut looked,
+                    )
                 };
                 if st != STATUS_SUCCESS || looked != p2.as_ptr() {
                     return Err("PsLookupProcessByProcessId did not find P2");
@@ -2634,7 +2637,7 @@ mod embedded_tests {
                     SecurityQualityOfService: core::ptr::null_mut(),
                 };
                 let cid_p2 = CLIENT_ID {
-                    UniqueProcess: nk_ntabi::ob::Handle::from_raw(p2_pid),
+                    UniqueProcess: nk_ntabi::ob::Handle::from_u64(p2_pid),
                     UniqueThread: nk_ntabi::ob::Handle::NULL,
                 };
                 let mut h_p2 = nk_ntabi::ob::Handle::NULL;
@@ -2652,8 +2655,8 @@ mod embedded_tests {
                 }
                 let _ = handle::close(h_p2.as_u64());
                 let cid_me = CLIENT_ID {
-                    UniqueProcess: nk_ntabi::ob::Handle::from_raw(PsGetCurrentProcessId()),
-                    UniqueThread: nk_ntabi::ob::Handle::from_raw(PsGetCurrentThreadId()),
+                    UniqueProcess: nk_ntabi::ob::Handle::from_usize(current_pid()),
+                    UniqueThread: nk_ntabi::ob::Handle::from_usize(current_tid()),
                 };
                 let mut h_th = nk_ntabi::ob::Handle::NULL;
                 // SAFETY: local pointers in kernel mode.
@@ -2706,23 +2709,16 @@ mod embedded_tests {
     /// questions asked.
     pub(crate) fn identity_test() -> Result<u32, &'static str> {
         fn peer(_: usize) {
-            PEER[0].store(PsGetCurrentProcessId().addr() as u64, Ordering::Release);
-            PEER[1].store(PsGetCurrentThreadId().addr() as u64, Ordering::Release);
+            PEER[0].store(current_pid() as u64, Ordering::Release);
+            PEER[1].store(current_tid() as u64, Ordering::Release);
             PEER[2].store(current_ptr().addr() as u64, Ordering::Release);
         }
         let process = system();
         let me = thread::current();
-        let (pid, tid) = (
-            PsGetCurrentProcessId().addr(),
-            PsGetCurrentThreadId().addr(),
-        );
+        let (pid, tid) = (current_pid(), current_tid());
         // SAFETY: the System process and the running thread.
-        let (of_process, of_thread) = unsafe {
-            (
-                PsGetProcessId(process).addr(),
-                PsGetThreadProcessId(me).addr(),
-            )
-        };
+        let (of_process, of_thread) =
+            unsafe { ((&*process).pid() as usize, PsGetThreadProcessId(me).addr()) };
         if pid as u64 != layout::SYSTEM_PROCESS_ID || of_process != pid || of_thread != pid {
             return Err("the System process's id is not 4 by every way of asking");
         }

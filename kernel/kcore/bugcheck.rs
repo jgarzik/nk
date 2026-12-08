@@ -39,20 +39,13 @@ pub(crate) fn record(data: [usize; 5]) {
     }
 }
 
-/// [`KeBugCheckEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kebugcheckex):
-/// stop the system, with a code and four parameters.
-pub(crate) extern "C" fn KeBugCheckEx(code: u32, p1: usize, p2: usize, p3: usize, p4: usize) -> ! {
-    let parameters = [p1, p2, p3, p4];
+/// Stop the system with a Windows bugcheck `code` and four `parameters`.
+pub(crate) fn stop(code: u32, parameters: [usize; 4]) -> ! {
+    let [p1, p2, p3, p4] = parameters;
     debug::bugcheck_with(
         [code as usize, p1, p2, p3, p4],
         format_args!("{}", rules::Stop { code, parameters }),
     )
-}
-
-/// [`KeBugCheck`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-kebugcheck):
-/// stop the system with a code and no parameters.
-pub(crate) extern "C" fn KeBugCheck(code: u32) -> ! {
-    KeBugCheckEx(code, 0, 0, 0, 0)
 }
 
 /// The head of the list of registered records. Its links are null until

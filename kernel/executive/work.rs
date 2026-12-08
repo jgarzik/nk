@@ -221,7 +221,7 @@ fn worker(index: usize) {
         // unhandled in a system thread.
         let _ = unsafe { routine.call((parameter,), &Guard::Base(Unhandled::SystemThread)) };
         let level = irql::current();
-        if level != irql::PASSIVE_LEVEL || mutex::KeAreApcsDisabled() != 0 {
+        if level != irql::PASSIVE_LEVEL || mutex::apcs_disabled() {
             crate::debug::bugcheck(format_args!(
                 "0x000000E1 WORKER_THREAD_RETURNED_AT_BAD_IRQL: a work routine returned at \
                  IRQL {level}{}",
@@ -243,7 +243,12 @@ fn worker(index: usize) {
 /// # Safety
 /// `item` was set up by `ExInitializeWorkItem`, is on no queue, and
 /// stays valid until its routine is called.
-pub(crate) unsafe extern "C" fn ExQueueWorkItem(item: *mut WORK_QUEUE_ITEM, queue_type: u32) {
+/// Queue `item` onto `queue_type` for a system worker thread.
+///
+/// # Safety
+/// `item` points to an initialized, unqueued `WORK_QUEUE_ITEM` that stays
+/// valid until its worker routine runs.
+pub(crate) unsafe fn queue_raw(item: *mut WORK_QUEUE_ITEM, queue_type: u32) {
     let Some(queue) = queue_of(queue_type) else {
         crate::debug::bugcheck(format_args!(
             "0x000000E4 WORKER_INVALID: a work item for queue {queue_type}"
@@ -277,6 +282,18 @@ pub(crate) unsafe extern "C" fn ExQueueWorkItem(item: *mut WORK_QUEUE_ITEM, queu
     }
 }
 
+/// [`ExQueueWorkItem`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exqueueworkitem):
+/// hand `item` to a worker thread on `queue_type`.
+///
+/// # Safety
+/// `item` is a work item initialised by `ExInitializeWorkItem` that
+/// stays valid until its routine is called.
+#[deprecated(note = "NT export shim; interior code must call `executive::work::queue_raw`")]
+pub(crate) unsafe extern "C" fn ExQueueWorkItem(item: *mut WORK_QUEUE_ITEM, queue_type: u32) {
+    // SAFETY: per the contract.
+    unsafe { queue_raw(item, queue_type) };
+}
+
 /// `ExTryQueueWorkItem` (exported, not documented): `ExQueueWorkItem`
 /// that says whether the item was queued. `TRUE` always: an item NK is
 /// handed is on its queue when this returns.
@@ -293,7 +310,7 @@ pub(crate) unsafe extern "C" fn ExTryQueueWorkItem(
     queue_type: u32,
 ) -> u8 {
     // SAFETY: per the contract.
-    unsafe { ExQueueWorkItem(item, queue_type) };
+    unsafe { queue_raw(item, queue_type) };
     1
 }
 
@@ -472,7 +489,7 @@ unsafe fn queue_io_item(
         if is_device(object) {
             device::reference(object.cast());
         }
-        ExQueueWorkItem(&raw mut (*item).WorkItem, queue_type);
+        queue_raw(&raw mut (*item).WorkItem, queue_type);
     }
 }
 
@@ -587,7 +604,7 @@ mod embedded_tests {
 
     fn queue(index: usize, queue_type: u32) {
         // SAFETY: a prepared static item that is on no queue.
-        unsafe { ExQueueWorkItem(WORK[index].ptr(), queue_type) };
+        unsafe { queue_raw(WORK[index].ptr(), queue_type) };
     }
 
     /// Sleep until `wanted` routines have run; `false` after five seconds.
@@ -885,7 +902,7 @@ mod embedded_tests {
                 (&raw mut (*item).WorkerRoutine).write(DriverFn::some(blocker));
                 (&raw mut (*item).Parameter).write(core::ptr::null_mut());
                 (&raw mut (*item).List.Flink).write(core::ptr::null_mut());
-                ExQueueWorkItem(item, 1);
+                queue_raw(item, 1);
             }
         }
         let deadline = time::interrupt_time() + 50_000_000;
@@ -905,7 +922,7 @@ mod embedded_tests {
             (&raw mut (*item).WorkerRoutine).write(DriverFn::some(extra));
             (&raw mut (*item).Parameter).write(core::ptr::null_mut());
             (&raw mut (*item).List.Flink).write(core::ptr::null_mut());
-            ExQueueWorkItem(item, 1);
+            queue_raw(item, 1);
         }
         // SAFETY: static event.
         let status = unsafe { wait::wait(Some(EXTRA_RAN.ptr().cast()), Some(-50_000_000)) };
@@ -947,7 +964,7 @@ mod embedded_tests {
             (&raw mut (*item).WorkerRoutine).write(DriverFn::some(raise));
             (&raw mut (*item).Parameter).write(core::ptr::null_mut());
             (&raw mut (*item).List.Flink).write(core::ptr::null_mut());
-            ExQueueWorkItem(item, 1);
+            queue_raw(item, 1);
             wait::wait(None, Some(-20_000_000));
         }
     }

@@ -152,7 +152,7 @@ pub(crate) unsafe fn invoke_callout(callout_type: u32, params: *mut c_void) -> N
 /// to a GUI thread on its first Win32k shadow system call (`PsConvertToGuiThread`).
 pub(crate) fn ensure_gui_thread() -> NTSTATUS {
     // Fast path: already converted.
-    if !super::process::PsGetCurrentThreadWin32Thread().is_null() {
+    if !super::process::current_win32_thread().is_null() {
         return STATUS_SUCCESS;
     }
     if current_callout_ptr().is_null() {

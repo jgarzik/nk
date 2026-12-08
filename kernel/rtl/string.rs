@@ -336,7 +336,7 @@ pub(crate) unsafe extern "C" fn RtlFreeAnsiString(string: *mut ANSI_STRING) {
     unsafe {
         let buffer = (&raw const (*string).Buffer).read_unaligned();
         if !buffer.is_null() {
-            pool::ExFreePoolWithTag(buffer.cast::<c_void>(), 0);
+            pool::assert_free(buffer.addr(), pool::free(buffer.cast()));
         }
         string.write_unaligned(ANSI_STRING {
             Length: 0,

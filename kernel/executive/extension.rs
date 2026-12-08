@@ -17,8 +17,9 @@
 
 #![allow(non_snake_case)]
 
+use super::rundown::{Rundown, RundownRef};
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicPtr, Ordering};
 use nk_ntabi::status::*;
 
 /// One host.
@@ -30,8 +31,7 @@ pub(crate) struct Host {
     // ATOMIC(protocol(Lock-Free Publication and Claims)): registered extension table pointer paired with rundown
     table: AtomicPtr<c_void>,
     /// Whoever is using the table holds this.
-    // ATOMIC(lock): rundown reference count protecting extension table lifetime
-    rundown: AtomicUsize,
+    rundown: Rundown,
     /// Told of a registration before (0) and after (1) it is made, and
     /// of an unregistration before (2) and after (3).
     notify: Option<fn(u32)>,
@@ -45,7 +45,7 @@ impl Host {
             functions,
             table: AtomicPtr::new(core::ptr::null_mut()),
             // Run down: no table to use yet.
-            rundown: AtomicUsize::new(nk_executive::rundown::ACTIVE),
+            rundown: Rundown::new_drained(),
             notify,
         }
     }
@@ -99,12 +99,12 @@ struct Registration {
 }
 
 /// RAII guard holding run-down protection on a registered extension [`Host`]'s
-/// routine table. Dropping the guard releases the protection.
+/// routine table. Wraps [`RundownRef`] so live guards are tracked by the SEH
+/// live-guard counter and released automatically on drop.
 #[must_use = "dropping ExtensionTable immediately releases rundown protection"]
 pub(crate) struct ExtensionTable<'h> {
-    host: &'h Host,
+    _rundown: RundownRef<'h>,
     ptr: *const *const c_void,
-    _not_send: core::marker::PhantomData<*mut ()>,
 }
 
 impl ExtensionTable<'_> {
@@ -114,31 +114,13 @@ impl ExtensionTable<'_> {
     }
 }
 
-impl Drop for ExtensionTable<'_> {
-    fn drop(&mut self) {
-        // SAFETY: `self` owns one run-down protection hold acquired in `table`.
-        unsafe {
-            super::rundown::ExReleaseRundownProtection(
-                core::ptr::from_ref(&self.host.rundown).cast_mut(),
-            )
-        };
-    }
-}
-
 /// The table registered with `host`, under an RAII run-down protection guard
 /// ([`ExtensionTable`]); `None` with no table (`ExGetExtensionTable`).
 pub(crate) fn table(host: &Host) -> Option<ExtensionTable<'_>> {
-    // SAFETY: the host's protection, which lives for ever.
-    if unsafe {
-        super::rundown::ExAcquireRundownProtection(core::ptr::from_ref(&host.rundown).cast_mut())
-    } == 0
-    {
-        return None;
-    }
+    let rundown = host.rundown.try_acquire()?;
     Some(ExtensionTable {
-        host,
+        _rundown: rundown,
         ptr: host.table.load(Ordering::Acquire).cast_const().cast(),
-        _not_send: core::marker::PhantomData,
     })
 }
 
@@ -208,10 +190,7 @@ pub(crate) unsafe extern "C" fn ExRegisterExtension(
         notify(0);
     }
     // The table may be used from now on.
-    // SAFETY: the host's protection, run down while it had no table.
-    unsafe {
-        super::rundown::ExInitializeRundownProtection(core::ptr::from_ref(&host.rundown).cast_mut())
-    };
+    host.rundown.reinit();
     if let Some(notify) = host.notify {
         notify(1);
     }
@@ -241,12 +220,7 @@ pub(crate) unsafe extern "C" fn ExUnregisterExtension(extension: *const Host) {
     if let Some(notify) = host.notify {
         notify(2);
     }
-    // SAFETY: the host's protection, which lives for ever.
-    unsafe {
-        super::rundown::ExWaitForRundownProtectionRelease(
-            core::ptr::from_ref(&host.rundown).cast_mut(),
-        )
-    };
+    host.rundown.drain_exclusive();
     host.table.store(core::ptr::null_mut(), Ordering::Release);
     if let Some(notify) = host.notify {
         notify(3);

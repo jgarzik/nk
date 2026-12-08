@@ -962,7 +962,7 @@ fn nt_control_file(
                     && !nk_ntabi::status::nt_success(r.status)
                     && r.status != STATUS_PENDING
                 {
-                    let pid = crate::process::process::PsGetCurrentProcessId().addr();
+                    let pid = crate::process::process::current_pid();
                     kprintln!(
                         "ioctl-miss: pid={pid} fast code={control_code:#x} in={input_buffer_length} out={output_buffer_length} -> {:#x}",
                         r.status
@@ -1013,7 +1013,7 @@ fn nt_control_file(
     };
     let log_ioctl_miss = |drv: &str, st: NTSTATUS| {
         if crate::debug::trace_miss() && !nk_ntabi::status::nt_success(st) && st != STATUS_PENDING {
-            let pid = crate::process::process::PsGetCurrentProcessId().addr();
+            let pid = crate::process::process::current_pid();
             kprintln!(
                 "ioctl-miss: pid={pid} drv=\"{drv}\" code={control_code:#x} in={input_buffer_length} out={output_buffer_length} -> {st:#x}"
             );

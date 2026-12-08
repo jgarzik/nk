@@ -687,16 +687,11 @@ fn prune_freezers(list: &mut Vec<FreezeHold>, now: u64) -> Option<u64> {
     list.iter().map(|h| h.expires_at).min()
 }
 
-/// PID of the active process (`IoGetCurrentProcess`, falling back to
-/// `PsGetCurrentProcessId`) used to scope KTM freeze holds per process.
+/// PID of the active process (`with_active_address_space`, falling back to
+/// `current_pid`) used to scope KTM freeze holds per process.
 fn current_owner_pid() -> usize {
-    let proc = crate::process::process::current_ptr();
-    if proc.is_null() {
-        crate::process::process::PsGetCurrentProcessId().addr()
-    } else {
-        // SAFETY: `IoGetCurrentProcess` returns the live current `EPROCESS`.
-        unsafe { crate::process::process::PsGetProcessId(proc) }.addr()
-    }
+    crate::process::process::with_active_address_space(|p| p.pid() as usize)
+        .unwrap_or_else(crate::process::process::current_pid)
 }
 
 /// Record a freeze hold for the calling process with optional `thaw_timeout`

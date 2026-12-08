@@ -615,12 +615,10 @@ mod embedded_tests {
                 let req_view = DrvIrp::from_driver(request);
                 req_view.bind_current_thread();
                 req_view.set_flags(2 << 17);
-                let system = crate::process::process::PsGetProcessId(
-                    crate::process::process::system().cast(),
-                );
+                let system = (&*crate::process::process::system()).pid();
                 if IoGetIoPriorityHint(request) != IO_PRIORITY_LOW
-                    || IoGetRequestorProcessId(request) as usize != system.addr()
-                    || system.addr() == 0
+                    || u64::from(IoGetRequestorProcessId(request)) != system
+                    || system == 0
                 {
                     return Err("a thread's request does not say its priority and its process");
                 }

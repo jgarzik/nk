@@ -7,7 +7,7 @@ impl unsafe KeReleaseInterruptSpinLock(*mut nk_ntabi::interrupt::KINTERRUPT, nk_
 impl unsafe KeSynchronizeExecution(*mut nk_ntabi::interrupt::KINTERRUPT, Option<nk_ntabi::interrupt::KSYNCHRONIZE_ROUTINE>, *mut core::ffi::c_void) -> u8 => kcore::kinterrupt::KeSynchronizeExecution
 impl unsafe KeAcquireSpinLockAtDpcLevel(*mut nk_ntabi::ke::KSPIN_LOCK) => kcore::kspin::KeAcquireSpinLockAtDpcLevel
 impl <=DISPATCH unsafe KeAcquireSpinLockRaiseToDpc(*mut nk_ntabi::ke::KSPIN_LOCK) -> nk_ntabi::ke::KIRQL => kcore::kspin::KeAcquireSpinLockRaiseToDpc
-impl safe KeBugCheckEx(u32, usize, usize, usize, usize) -> ! => kcore::bugcheck::KeBugCheckEx
+impl safe KeBugCheckEx(u32, usize, usize, usize, usize) -> ! => export::shims::KeBugCheckEx
 impl unsafe KeDeregisterBugCheckCallback(*mut nk_ntabi::ke::KBUGCHECK_CALLBACK_RECORD) -> u8 => kcore::bugcheck::KeDeregisterBugCheckCallback
 impl unsafe KeDeregisterBugCheckReasonCallback(*mut nk_ntabi::ke::KBUGCHECK_REASON_CALLBACK_RECORD) -> u8 => kcore::bugcheck::KeDeregisterBugCheckReasonCallback
 impl unsafe KeRegisterBugCheckCallback(*mut nk_ntabi::ke::KBUGCHECK_CALLBACK_RECORD, Option<nk_ntabi::ke::KBUGCHECK_CALLBACK_ROUTINE>, *mut core::ffi::c_void, u32, *mut u8) -> u8 => kcore::bugcheck::KeRegisterBugCheckCallback
@@ -66,7 +66,7 @@ impl unsafe ExAcquireFastMutexUnsafe(*mut nk_ntabi::ke::FAST_MUTEX) => kcore::mu
 impl <=APC unsafe ExReleaseFastMutex(*mut nk_ntabi::ke::FAST_MUTEX) => kcore::mutex::ExReleaseFastMutex
 impl unsafe ExReleaseFastMutexUnsafe(*mut nk_ntabi::ke::FAST_MUTEX) => kcore::mutex::ExReleaseFastMutexUnsafe
 impl <=APC unsafe ExTryToAcquireFastMutex(*mut nk_ntabi::ke::FAST_MUTEX) -> u8 => kcore::mutex::ExTryToAcquireFastMutex
-impl safe KeAreApcsDisabled() -> u8 => kcore::mutex::KeAreApcsDisabled
+impl safe KeAreApcsDisabled() -> u8 => export::shims::KeAreApcsDisabled
 impl safe KeAreAllApcsDisabled() -> u8 => kcore::apc::KeAreAllApcsDisabled
 impl safe KeEnterGuardedRegion() => kcore::apc::KeEnterGuardedRegion
 impl unsafe KeExpandKernelStackAndCalloutEx(crate::kcore::expand::ExpandStackCallout, *mut core::ffi::c_void, usize, u8, *mut core::ffi::c_void) -> nk_ntabi::status::NTSTATUS => kcore::expand::KeExpandKernelStackAndCalloutEx
@@ -141,7 +141,7 @@ impl unsafe KeQueryDpcWatchdogInformation(*mut nk_ntabi::ke::KDPC_WATCHDOG_INFOR
 partial safe_key KeCapturePersistentThreadState(*mut core::ffi::c_void, *mut crate::kcore::thread::Thread, u32, usize, usize, usize, usize, *mut core::ffi::c_void) -> u32 => kcore::unwind::KeCapturePersistentThreadState
 impl unsafe KeSetCoalescableTimer(*mut nk_ntabi::ke::KTIMER, i64, u32, u32, *mut nk_ntabi::ke::KDPC) -> u8 => kcore::timer::KeSetCoalescableTimer
 impl <=DISPATCH unsafe KeClearEvent(*mut nk_ntabi::ke::KEVENT) => kcore::wait::KeClearEvent
-impl safe KeBugCheck(u32) -> ! => kcore::bugcheck::KeBugCheck
+impl safe KeBugCheck(u32) -> ! => export::shims::KeBugCheck
 impl unsafe KeInitializeGuardedMutex(*mut nk_ntabi::ke::FAST_MUTEX) => kcore::mutex::KeInitializeGuardedMutex
 impl unsafe KeAcquireGuardedMutex(*mut nk_ntabi::ke::FAST_MUTEX) => kcore::mutex::KeAcquireGuardedMutex
 impl unsafe KeReleaseGuardedMutex(*mut nk_ntabi::ke::FAST_MUTEX) => kcore::mutex::KeReleaseGuardedMutex

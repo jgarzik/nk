@@ -545,7 +545,7 @@ pub(crate) fn raise_exception(
     let exc = exception_record.read()?;
     let ctx = context_record.read()?;
     if first_chance == 0 {
-        let pid = crate::process::process::PsGetCurrentProcessId().addr();
+        let pid = crate::process::process::current_pid();
         kprintln!(
             "user: unhandled exception {:#010x} at {:#x} in pid {pid}",
             exc.ExceptionCode,

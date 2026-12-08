@@ -13,8 +13,7 @@ use crate::executive::sysinfo::{
 };
 use crate::io::wmi::{IoWMIDeviceObjectToProviderId, IoWMIRegistrationControl, IoWMIWriteEvent};
 use crate::kcore::bugcheck::{
-    KeBugCheckEx, KeDeregisterBugCheckReasonCallback, KeRegisterBugCheckReasonCallback,
-    KiBugCheckData,
+    self, KeDeregisterBugCheckReasonCallback, KeRegisterBugCheckReasonCallback, KiBugCheckData,
 };
 use crate::syscall::nt::NtQuerySystemInformation;
 use crate::test::{Group, Report, Slot};
@@ -210,7 +209,7 @@ pub(super) static BUGCHECK_EX: Group = Group {
 
 fn bugcheck_ex(_: &mut Report, _: &BootInfo) {
     kprintln!("NK-NEG-ARMED neg.bugcheck-ex");
-    KeBugCheckEx(0xE2, 0x11, 0x22, 0x33, 0xFFFF_F880_0000_0044);
+    bugcheck::stop(0xE2, [0x11, 0x22, 0x33, 0xFFFF_F880_0000_0044]);
 }
 
 /// A stop must call the callbacks registered for the reasons Windows
@@ -352,7 +351,7 @@ fn bugcheck_callback(r: &mut Report, _: &BootInfo) {
         );
     }
     kprintln!("NK-NEG-ARMED neg.bugcheck-callback");
-    KeBugCheckEx(STOP[0] as u32, STOP[1], STOP[2], STOP[3], STOP[4]);
+    bugcheck::stop(STOP[0] as u32, [STOP[1], STOP[2], STOP[3], STOP[4]]);
 }
 
 // ---- questions about the system -------------------------------------------

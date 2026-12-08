@@ -244,14 +244,16 @@ unsafe extern "C" fn key_security_procedure(
                 unsafe { captured_length.write_unaligned(0) };
                 return STATUS_SUCCESS;
             };
-            let mut sd_ptr = copy.as_ptr().cast_mut().cast::<c_void>();
-            // SAFETY: per the contract; `copy` stays live across the query call.
+            let Some(parts) = nk_security::parse_relative(&copy) else {
+                return STATUS_INVALID_SECURITY_DESCR;
+            };
+            // SAFETY: `security_information`, `security_descriptor`, and `captured_length` satisfy the OB security query contract.
             unsafe {
-                crate::security::descriptor::SeQuerySecurityDescriptorInfo(
+                crate::security::descriptor::query_parts_raw(
+                    Some(&parts),
                     security_information,
                     security_descriptor.cast(),
                     captured_length,
-                    &raw mut sd_ptr,
                 )
             }
         }
@@ -1654,7 +1656,7 @@ fn open_key_core(
     {
         let p = if asked.is_empty() { &path } else { &asked };
         if status == nk_ntabi::status::STATUS_ACCESS_DENIED {
-            let pid = crate::process::process::PsGetCurrentProcessId() as usize;
+            let pid = crate::process::process::current_pid();
             let (u_sub, n_grp, n_svc) = crate::security::token::snapshot_current_effective()
                 .map_or((0u32, 0usize, 0usize), |tok| {
                     let u = if tok.user.sid.len() >= 12 {

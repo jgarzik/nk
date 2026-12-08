@@ -51,9 +51,11 @@ unsafe fn initialize_pool(
         (&raw mut (*list).Type).write(fields.pool_type);
         (&raw mut (*list).Tag).write(fields.tag);
         (&raw mut (*list).Size).write(fields.size);
+        #[allow(deprecated)]
         (&raw mut (*list).Allocate).write(DriverFn::some(
             allocate.unwrap_or(pool::ExAllocatePoolWithTag),
         ));
+        #[allow(deprecated)]
         (&raw mut (*list).Free).write(DriverFn::some(free.unwrap_or(pool::ExFreePool)));
         let entry = &raw mut (*list).ListEntry;
         entry.write(LIST_ENTRY {
@@ -483,7 +485,7 @@ mod embedded_tests {
         ASKED_TYPE.store(pool_type, Ordering::Release);
         ASKED_SIZE.store(size, Ordering::Release);
         ASKED_TAG.store(tag, Ordering::Release);
-        pool::ExAllocatePoolWithTag(pool_type, size, tag)
+        pool::alloc_with_tag(pool_type, size, tag)
     }
 
     /// # Safety
@@ -491,7 +493,7 @@ mod embedded_tests {
     unsafe extern "C" fn own_free(block: *mut c_void) {
         FREED.fetch_add(1, Ordering::AcqRel);
         // SAFETY: per the contract.
-        unsafe { pool::ExFreePoolWithTag(block, TAG) };
+        pool::assert_free(block.addr(), unsafe { pool::free(block.cast()) });
     }
 
     /// A list with routines of the driver's own: a miss calls its allocate

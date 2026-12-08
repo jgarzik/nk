@@ -1038,7 +1038,7 @@ pub(crate) fn query_system_information(
         }
         other if rq.is_user() => {
             if debug::trace_miss() {
-                let pid = crate::process::process::PsGetCurrentProcessId().addr();
+                let pid = crate::process::process::current_pid();
                 debug::print(format_args!(
                     "ex: NtQuerySystemInformation(class={other}, len={length}) unimplemented for user pid={pid}\n"
                 ));

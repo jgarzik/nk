@@ -1672,7 +1672,7 @@ pub(crate) unsafe extern "C" fn ObSetSecurityDescriptorInfo(
             // SAFETY: `working` is a valid self-relative SD pool block from `SeSetSecurityDescriptorInfo`.
             let copied = unsafe { crate::security::Copies::of(working.cast()) };
             // SAFETY: `working` was allocated from pool by `SeSetSecurityDescriptorInfo`.
-            unsafe { pool::ExFreePoolWithTag(working, 0) };
+            pool::assert_free(working.addr(), unsafe { pool::free(working.cast()) });
             let Some(copies) = copied else {
                 release_old();
                 return STATUS_INSUFFICIENT_RESOURCES;
@@ -2970,9 +2970,7 @@ unsafe fn schedule_deferred_work() {
     } else if !DEFERRED_QUEUED.swap(true, Ordering::SeqCst) {
         // SAFETY: `DEFERRED_QUEUED` flipped `false -> true`, so the static work
         // item is not currently on any queue.
-        unsafe {
-            crate::executive::work::ExQueueWorkItem(DEFERRED_WORK.0.get(), CRITICAL_WORK_QUEUE)
-        };
+        unsafe { crate::executive::work::queue_raw(DEFERRED_WORK.0.get(), CRITICAL_WORK_QUEUE) };
     }
 }
 
@@ -3031,9 +3029,7 @@ unsafe extern "C" fn deferred_dpc_cb(
     // SeqCst: pairs with `delete_deferred`'s store(DEFERRED_QUEUED=false)/has_deferred_work Dekker.
     if has_deferred_work() && !DEFERRED_QUEUED.swap(true, Ordering::SeqCst) {
         // SAFETY: `DEFERRED_QUEUED` flipped `false -> true`.
-        unsafe {
-            crate::executive::work::ExQueueWorkItem(DEFERRED_WORK.0.get(), CRITICAL_WORK_QUEUE)
-        };
+        unsafe { crate::executive::work::queue_raw(DEFERRED_WORK.0.get(), CRITICAL_WORK_QUEUE) };
     }
 }
 
@@ -3117,9 +3113,7 @@ unsafe extern "C" fn delete_deferred(_: *mut c_void) {
     DEFERRED_QUEUED.store(false, Ordering::SeqCst);
     if has_deferred_work() && !DEFERRED_QUEUED.swap(true, Ordering::SeqCst) {
         // SAFETY: `DEFERRED_QUEUED` flipped `false -> true`.
-        unsafe {
-            crate::executive::work::ExQueueWorkItem(DEFERRED_WORK.0.get(), CRITICAL_WORK_QUEUE)
-        };
+        unsafe { crate::executive::work::queue_raw(DEFERRED_WORK.0.get(), CRITICAL_WORK_QUEUE) };
     }
     if !name_body.is_null() {
         // Clear `NAME_CHECK_QUEUED` before running the check so a concurrent

@@ -245,9 +245,7 @@ pub(crate) unsafe extern "C" fn PsCreateSystemThread(
             if !client_id.is_null() {
                 let cid = client_id.cast::<CLIENT_ID>();
                 cid.write_unaligned(CLIENT_ID {
-                    UniqueProcess: nk_ntabi::ob::Handle::from_raw(process::PsGetProcessId(
-                        proc_body,
-                    )),
+                    UniqueProcess: nk_ntabi::ob::Handle::from_u64((&*proc_body).pid()),
                     UniqueThread: nk_ntabi::ob::Handle::from_raw(process::PsGetThreadId(
                         thread.cast(),
                     )),
@@ -417,7 +415,7 @@ pub(crate) fn open_process(
         // SAFETY: `th` holds a reference to a live `ETHREAD`, whose process stays
         // live at least as long as the thread.
         unsafe {
-            let p = process::PsGetThreadProcess(th.as_ptr());
+            let p = process::thread_process(&*th.as_ptr());
             object::ObRef::new_typed(p)
         }
     } else {

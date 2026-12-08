@@ -1626,7 +1626,7 @@ pub(crate) unsafe extern "C" fn RtlNormalizeSecurityDescriptor(
         unsafe { new_sd.write_unaligned(block.cast()) };
     } else {
         // SAFETY: in-place replacement frees the old pool-allocated descriptor `*sd`.
-        unsafe { pool::ExFreePoolWithTag(cur, 0) };
+        pool::assert_free(cur.addr(), unsafe { pool::free(cur.cast()) });
         // SAFETY: caller guarantees `sd` is writable.
         unsafe { sd.write_unaligned(block.cast()) };
     }

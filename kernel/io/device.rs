@@ -672,13 +672,15 @@ pub(crate) unsafe extern "C" fn security_procedure(
                     }
                     Err(st) => return st,
                 };
-                let mut sd_ptr = copy.as_ptr().cast_mut().cast::<core::ffi::c_void>();
-                crate::security::descriptor::SeQuerySecurityDescriptorInfo(
-                    security_information,
-                    security_descriptor.cast(),
-                    captured_length,
-                    &raw mut sd_ptr,
-                )
+                match nk_security::parse_relative(&copy) {
+                    Some(parts) => crate::security::descriptor::query_parts_raw(
+                        Some(&parts),
+                        security_information,
+                        security_descriptor.cast(),
+                        captured_length,
+                    ),
+                    None => STATUS_INVALID_SECURITY_DESCR,
+                }
             }
             DELETE_SECURITY_DESCRIPTOR => STATUS_SUCCESS,
             ASSIGN_SECURITY_DESCRIPTOR => {

@@ -669,7 +669,7 @@ extern "C" fn trap_handler(frame: &mut Frame) -> u8 {
                         .unwrap_or("?")
                         .trim_end_matches(['\r', '\n', '\0']);
                     if !text.is_empty() {
-                        let pid = crate::process::process::PsGetCurrentProcessId().addr();
+                        let pid = crate::process::process::current_pid();
                         crate::debug::print(format_args!("DbgPrint[pid={pid}]: {text}\n"));
                     }
                 }

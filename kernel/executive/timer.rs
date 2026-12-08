@@ -191,7 +191,7 @@ unsafe fn retire_later(timer: *mut ExTimer) {
         (&raw mut (*item).List.Flink).write(core::ptr::null_mut());
         (&raw mut (*item).WorkerRoutine).write(DriverFn::some(run));
         (&raw mut (*item).Parameter).write(timer.cast());
-        work::ExQueueWorkItem(item, DELAYED_WORK_QUEUE);
+        work::queue_raw(item, DELAYED_WORK_QUEUE);
     }
 }
 

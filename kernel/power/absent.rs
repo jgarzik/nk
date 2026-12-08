@@ -1,7 +1,7 @@
 //! What a machine that never hibernates and has nothing to shut down
 //! in order answers.
 
-use crate::kcore::bugcheck::KeBugCheckEx;
+use crate::kcore::bugcheck;
 use core::ffi::c_void;
 
 /// `INTERNAL_POWER_ERROR`.
@@ -35,7 +35,7 @@ pub(crate) extern "C" fn PoSetHiberRange(
              for one to belong to"
         ));
     }
-    KeBugCheckEx(INTERNAL_POWER_ERROR, 0x10B, 0xA, 0, 0)
+    bugcheck::stop(INTERNAL_POWER_ERROR, [0x10B, 0xA, 0, 0])
 }
 
 /// `PoShutdownBugCheck` (exported, not documented): stop the system with a bugcheck after
@@ -51,7 +51,7 @@ pub(crate) extern "C" fn PoShutdownBugCheck(
     p3: usize,
     p4: usize,
 ) -> ! {
-    KeBugCheckEx(code, p1, p2, p3, p4)
+    bugcheck::stop(code, [p1, p2, p3, p4])
 }
 
 /// `PoEnergyEstimationEnabled` (undocumented): whether the kernel

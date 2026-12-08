@@ -89,5 +89,5 @@ pub(crate) extern "C" fn SkIsSecureKernel() -> nk_ntabi::status::NTSTATUS {
 /// the system with bugcheck 0x123 and no parameters. A driver calls them
 /// only after `SkIsSecureKernel` said it runs there.
 pub(crate) extern "C" fn secure_kernel_only() -> ! {
-    crate::kcore::bugcheck::KeBugCheckEx(0x123, 0, 0, 0, 0)
+    crate::kcore::bugcheck::stop(0x123, [0, 0, 0, 0])
 }

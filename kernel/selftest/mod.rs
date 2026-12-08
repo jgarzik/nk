@@ -5,6 +5,8 @@
 //! not there (its fixture was not downloaded, or does not exist for this
 //! architecture) makes its tests SKIP.
 
+#![allow(deprecated)]
+
 mod absent;
 mod ahcibus;
 mod apc;

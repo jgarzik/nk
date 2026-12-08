@@ -20,7 +20,6 @@ use alloc::vec::Vec;
 use core::ffi::c_void;
 use nk_kcore::BootOnce;
 use nk_ntabi::alpc::PORT_MESSAGE;
-use nk_ntabi::ex::EX_RUNDOWN_REF;
 use nk_ntabi::ob::{OBJ_CASE_INSENSITIVE, OBJ_KERNEL_HANDLE, OBJ_PERMANENT};
 use nk_ntabi::se::LUID;
 use nk_ntabi::status::*;
@@ -82,33 +81,20 @@ pub(crate) struct LogonSession {
 struct RmCallbackSlot {
     callback: usize,
     context: usize,
-    rundown: EX_RUNDOWN_REF,
+    rundown: rundown::Rundown,
 }
 
 impl RmCallbackSlot {
-    fn rundown_ptr(&self) -> *mut EX_RUNDOWN_REF {
-        core::ptr::from_ref(&self.rundown).cast_mut()
-    }
-
     fn new(callback: usize, context: usize) -> Arc<Self> {
-        let slot = Arc::new(Self {
+        Arc::new(Self {
             callback,
             context,
-            rundown: EX_RUNDOWN_REF::new(0),
-        });
-        // SAFETY: `slot.rundown` is at its final heap address inside `Arc`.
-        unsafe { rundown::ExInitializeRundownProtection(slot.rundown_ptr()) };
-        slot
-    }
-
-    fn acquire(&self) -> Option<rundown::RundownGuard> {
-        // SAFETY: `self.rundown` was initialized by `new`.
-        unsafe { rundown::RundownGuard::acquire(self.rundown_ptr()) }
+            rundown: rundown::Rundown::new(),
+        })
     }
 
     fn wait_for_release(&self) {
-        // SAFETY: `self.rundown` was initialized by `new` and called at `PASSIVE_LEVEL`.
-        unsafe { rundown::ExWaitForRundownProtectionRelease(self.rundown_ptr()) };
+        self.rundown.drain_exclusive();
     }
 }
 
@@ -162,7 +148,7 @@ pub(crate) fn create_logon_session(luid: LUID) -> NTSTATUS {
 /// drops and the session was marked for notification.
 pub(crate) fn delete_logon_session(mut luid: LUID) -> NTSTATUS {
     let key = LuidKey(luid_key(luid));
-    let callbacks: Vec<Option<(rundown::RundownGuard, Arc<RmCallbackSlot>)>> = {
+    let callbacks: Vec<Option<rundown::OwnedRundownGuard<RmCallbackSlot>>> = {
         let mut table = LOGON_SESSIONS.lock();
         let notify = {
             let Some(sess) = table.sessions.get_mut(&key) else {
@@ -178,8 +164,10 @@ pub(crate) fn delete_logon_session(mut luid: LUID) -> NTSTATUS {
         if notify {
             let mut snap = Vec::new();
             for slot in &table.callbacks {
-                if let Some(guard) = slot.acquire() {
-                    snap.push(Some((guard, Arc::clone(slot))));
+                if let Some(guard) =
+                    rundown::OwnedRundownGuard::try_acquire(Arc::clone(slot), |s| &s.rundown)
+                {
+                    snap.push(Some(guard));
                 }
             }
             snap
@@ -193,7 +181,7 @@ pub(crate) fn delete_logon_session(mut luid: LUID) -> NTSTATUS {
             for idx in 0..count {
                 let Some((cb_addr, ctx_addr)) = callbacks.borrow()[idx]
                     .as_ref()
-                    .map(|(_, s)| (s.callback, s.context))
+                    .map(|s| (s.callback, s.context))
                 else {
                     continue;
                 };

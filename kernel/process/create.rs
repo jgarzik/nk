@@ -600,7 +600,7 @@ pub(crate) fn create_user_process<'s>(
     };
 
     if crate::debug::trace_miss() {
-        let caller_pid = process::PsGetCurrentProcessId().addr();
+        let caller_pid = process::current_pid();
         let cmd = captured_params
             .as_ref()
             .map(|p| alloc::string::String::from_utf16_lossy(&p.command_line))
@@ -764,20 +764,16 @@ pub(crate) fn create_user_process<'s>(
             thr_assigned_sd.as_deref(),
         )?;
 
-        // SAFETY: `proc_ref` and `th_ref` are live.
-        let (child_pid, child_tid, teb_va) = unsafe {
-            let pid = process::PsGetProcessId(proc_ref.as_ptr());
+        let child_pid = proc_ref.pid();
+        // SAFETY: `th_ref` is live.
+        let (child_tid, teb_va) = unsafe {
             let real_tid = crate::kcore::thread::object_field::<[u64; 2]>(
                 th_ref.as_ptr(),
                 nk_ntabi::thread::CID,
             )
             .read()[1];
             let teb = process::PsGetThreadTeb(th_ref.as_ptr());
-            (
-                pid,
-                core::ptr::with_exposed_provenance_mut::<c_void>(real_tid as usize),
-                teb,
-            )
+            (real_tid as usize, teb)
         };
 
         if let Some((dst, size, ret_len)) = out_client_id
@@ -785,8 +781,8 @@ pub(crate) fn create_user_process<'s>(
             && size >= size_of::<CLIENT_ID>()
         {
             let cid = CLIENT_ID {
-                UniqueProcess: nk_ntabi::ob::Handle::from_raw(child_pid),
-                UniqueThread: nk_ntabi::ob::Handle::from_raw(child_tid),
+                UniqueProcess: nk_ntabi::ob::Handle::from_u64(child_pid),
+                UniqueThread: nk_ntabi::ob::Handle::from_usize(child_tid),
             };
             dst.write(cid)?;
             ret_len.write_opt(size_of::<CLIENT_ID>())?;

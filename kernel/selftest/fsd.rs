@@ -384,7 +384,7 @@ unsafe extern "C" fn free_context(context: *mut FSRTL_PER_STREAM_CONTEXT) {
             found
         };
         if has_push_lock(stream) {
-            if u32::from(crate::kcore::mutex::KeAreApcsDisabled())
+            if u32::from(crate::kcore::mutex::apcs_disabled())
                 != APCS_DISABLED.load(Ordering::Acquire)
             {
                 wrong |= IN_CRITICAL_REGION;
@@ -531,7 +531,7 @@ impl Drop for Stream {
 fn stream_contexts() -> Result<u32, &'static str> {
     WRONG.store(0, Ordering::Release);
     ATTACH_LATE.store(0, Ordering::Release);
-    let apcs_disabled = u32::from(crate::kcore::mutex::KeAreApcsDisabled());
+    let apcs_disabled = u32::from(crate::kcore::mutex::apcs_disabled());
     APCS_DISABLED.store(apcs_disabled, Ordering::Release);
     let mut total = 0;
 
@@ -606,7 +606,7 @@ fn stream_contexts() -> Result<u32, &'static str> {
     if wrong & NO_MEMORY != 0 {
         return Err("no memory for a context attached during the teardown");
     }
-    if u32::from(crate::kcore::mutex::KeAreApcsDisabled()) != apcs_disabled {
+    if u32::from(crate::kcore::mutex::apcs_disabled()) != apcs_disabled {
         return Err("the routine did not leave the critical region it entered");
     }
     Ok(total)

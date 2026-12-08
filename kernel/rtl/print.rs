@@ -10,7 +10,6 @@
 
 #![allow(non_snake_case)]
 
-use core::ffi::c_void;
 use core::sync::atomic::{AtomicU32, Ordering};
 use nk_ntabi::status::{NTSTATUS, STATUS_SUCCESS};
 use nk_rtl::dbgfilter;
@@ -961,7 +960,10 @@ pub(crate) unsafe extern "C" fn RtlFreeUnicodeString(string: *mut nk_ntabi::io::
     unsafe {
         let buffer = (&raw const (*string).Buffer).read_unaligned();
         if !buffer.is_null() {
-            crate::memory::pool::ExFreePoolWithTag(buffer.cast::<c_void>(), 0);
+            crate::memory::pool::assert_free(
+                buffer.addr(),
+                crate::memory::pool::free(buffer.cast()),
+            );
         }
         string.write_unaligned(nk_ntabi::io::UNICODE_STRING {
             Length: 0,

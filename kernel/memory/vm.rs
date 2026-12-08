@@ -2487,7 +2487,7 @@ fn resolve_in_space(
     // on the modified-page writer (which could deadlock on FS resources/fast
     // mutexes or trigger a passive-lock rank violation).
     if crate::kcore::irql::current() == crate::kcore::irql::PASSIVE_LEVEL
-        && crate::kcore::mutex::KeAreApcsDisabled() == 0
+        && !crate::kcore::mutex::apcs_disabled()
         && crate::kcore::thread::passive_ranks_depth() == 0
     {
         super::trim::ensure_free_frames(super::trim::LOW_WATER_FRAMES);

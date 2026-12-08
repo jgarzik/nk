@@ -1151,7 +1151,7 @@ pub(crate) fn on_iocp_packet(wf_ref: ObRef<WorkerFactory>) {
                 (*item).List.Blink = core::ptr::null_mut();
                 (*item).WorkerRoutine = crate::kcore::seh::DriverFn::some(wf_deferred_create);
                 (*item).Parameter = raw.cast();
-                crate::executive::work::ExQueueWorkItem(item, 0 /* CriticalWorkQueue */);
+                crate::executive::work::queue_raw(item, 0 /* CriticalWorkQueue */);
             }
         }
     }
@@ -1329,8 +1329,7 @@ pub(crate) fn query_information_worker_factory(
         return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
     }
     let wf: &WorkerFactory = &held;
-    // SAFETY: `wf.process` is a live `EPROCESS`.
-    let pid = unsafe { crate::process::process::PsGetProcessId(wf.process.as_ptr()) };
+    let pid = wf.process.pid();
     let info = {
         let st = wf.state.lock();
         WorkerFactoryBasicInformation {
@@ -1356,7 +1355,7 @@ pub(crate) fn query_information_worker_factory(
             infinite_wait_goal: 0,
             start_routine: UserVa::from_u64(wf.start_routine),
             start_parameter: UserVa::from_u64(wf.start_param),
-            process_id: Handle::from_raw(pid),
+            process_id: Handle::from_u64(pid),
             stack_reserve: wf.stack_reserve as usize,
             stack_commit: wf.stack_commit as usize,
             last_thread_creation_status: st.last_thread_creation_status,

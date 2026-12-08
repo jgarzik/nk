@@ -522,7 +522,7 @@ pub(crate) fn self_test() -> Result<(), &'static str> {
         // `ExAllocatePool` is the pool under the tag `None`.
         let block = crate::memory::pool::ExAllocatePool(0, 40);
         let labelled = crate::memory::pool::info(block.cast());
-        crate::memory::pool::ExFreePool(block);
+        crate::memory::pool::assert_free(block.addr(), crate::memory::pool::free(block.cast()));
         if labelled.map(|(_, tag)| tag) != Some(u32::from_le_bytes(*b"None")) {
             return Err("ExAllocatePool did not allocate under the tag None");
         }

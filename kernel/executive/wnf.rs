@@ -187,7 +187,7 @@ pub(crate) fn get_or_create_power_setting_state(
 }
 
 fn caller_pid() -> u64 {
-    crate::process::process::PsGetCurrentProcessId() as u64
+    crate::process::process::current_pid() as u64
 }
 
 /// Windows WNF write access right (`WNF_STATE_NAME_WRITE_DATA`) checked against

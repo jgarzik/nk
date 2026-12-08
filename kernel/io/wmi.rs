@@ -10,7 +10,7 @@
 #![allow(non_snake_case)]
 
 use super::{device, irp};
-use crate::executive::work::ExQueueWorkItem;
+use crate::executive::work;
 use crate::kcore::{Rank, SpinLock, wait};
 use crate::memory::pool::{self, PoolBox};
 use crate::object::object::{ObRef, Opaque};
@@ -55,7 +55,7 @@ static WORKER: Opaque<WORK_QUEUE_ITEM> = Opaque::new(WORK_QUEUE_ITEM {
 fn start_worker() {
     // SAFETY: the item is on no queue: the registry starts a worker only
     // when none is at work or queued.
-    unsafe { ExQueueWorkItem(WORKER.as_ptr(), DELAYED_WORK_QUEUE) };
+    unsafe { work::queue_raw(WORKER.as_ptr(), DELAYED_WORK_QUEUE) };
 }
 
 /// Pool tag of the buffer a driver writes its registration into.
@@ -888,7 +888,7 @@ pub(crate) unsafe extern "C" fn IoWMIWriteEvent(event: *mut c_void) -> NTSTATUS 
     }
     // SAFETY: per the contract; anything but a pool block stops the
     // system, as freeing it does on Windows.
-    unsafe { pool::ExFreePoolWithTag(event, 0) };
+    pool::assert_free(event.addr(), unsafe { pool::free(event.cast()) });
     STATUS_SUCCESS
 }
 

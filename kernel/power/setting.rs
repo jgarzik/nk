@@ -6,7 +6,7 @@
 //! worker thread, at `PASSIVE_LEVEL`, with nothing held.
 
 use super::POWER;
-use crate::executive::work::ExQueueWorkItem;
+use crate::executive::work;
 use crate::kcore::seh::{self, Guard};
 use crate::kcore::{self, irql};
 use crate::object::object::Opaque;
@@ -125,7 +125,7 @@ pub(crate) unsafe extern "C" fn PoRegisterPowerSettingCallback(
     }
     if start {
         // SAFETY: `WORKER` is not queued (`Power::telling` transitioned false -> true).
-        unsafe { ExQueueWorkItem(WORKER.as_ptr(), DELAYED_WORK_QUEUE) };
+        unsafe { work::queue_raw(WORKER.as_ptr(), DELAYED_WORK_QUEUE) };
     }
     STATUS_SUCCESS
 }

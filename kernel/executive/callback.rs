@@ -311,7 +311,7 @@ pub(crate) unsafe extern "C" fn ExRegisterCallback(
     // SAFETY: the reference and the block taken above.
     unsafe {
         object::dereference(callback.cast());
-        pool::ExFreePoolWithTag(registration.cast(), TAG);
+        pool::assert_free(registration.addr(), pool::free(registration.cast()));
     }
     core::ptr::null_mut()
 }
@@ -348,7 +348,7 @@ pub(crate) unsafe extern "C" fn ExUnregisterCallback(callback_registration: *mut
             wait::wait(Some(event.cast()), None);
         }
         object::dereference((&raw const (*registration).callback).read().cast());
-        pool::ExFreePoolWithTag(registration.cast(), TAG);
+        pool::assert_free(registration.addr(), pool::free(registration.cast()));
     }
 }
 

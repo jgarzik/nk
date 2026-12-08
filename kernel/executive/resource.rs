@@ -511,7 +511,7 @@ pub(crate) unsafe extern "C" fn ExEnterCriticalRegionAndAcquireResourceExclusive
     crate::kcore::mutex::enter_critical_region();
     // SAFETY: per the contract.
     unsafe { acquire(resource, true, None) };
-    crate::process::process::PsGetCurrentThreadWin32Thread()
+    crate::process::process::current_win32_thread()
 }
 
 /// [`ExEnterCriticalRegionAndAcquireResourceShared`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exentercriticalregionandacquireresourceshared):
@@ -526,7 +526,7 @@ pub(crate) unsafe extern "C" fn ExEnterCriticalRegionAndAcquireResourceShared(
     crate::kcore::mutex::enter_critical_region();
     // SAFETY: per the contract.
     unsafe { acquire(resource, true, Some(Shared::Plain)) };
-    crate::process::process::PsGetCurrentThreadWin32Thread()
+    crate::process::process::current_win32_thread()
 }
 
 /// `ExEnterPriorityRegionAndAcquireResourceShared`: enter a priority/critical
@@ -540,7 +540,7 @@ pub(crate) unsafe extern "C" fn ExEnterPriorityRegionAndAcquireResourceShared(
     crate::kcore::mutex::enter_critical_region();
     // SAFETY: per the contract.
     unsafe { acquire(resource, true, Some(Shared::Plain)) };
-    crate::process::process::PsGetCurrentThreadWin32Thread()
+    crate::process::process::current_win32_thread()
 }
 
 /// [`ExReleaseResourceAndLeaveCriticalRegion`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exreleaseresourceandleavecriticalregion):

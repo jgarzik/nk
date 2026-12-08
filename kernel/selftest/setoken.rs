@@ -2,7 +2,7 @@
 //! drivers call: each test makes the calls a driver makes, with the
 //! driver's own structures, and reads back what a driver would read.
 
-use crate::kcore::mutex::KeAreApcsDisabled;
+use crate::kcore::mutex::apcs_disabled;
 use crate::memory::pool;
 use crate::object::object;
 use crate::process::process;
@@ -86,11 +86,11 @@ fn subject_context() -> Result<(), &'static str> {
         SeCaptureSubjectContext(subject);
         let captured = subject.read();
         let held = references(token);
-        let free = KeAreApcsDisabled();
+        let free = apcs_disabled();
         SeLockSubjectContext(subject);
-        let locked = KeAreApcsDisabled();
+        let locked = apcs_disabled();
         SeUnlockSubjectContext(subject);
-        let unlocked = KeAreApcsDisabled();
+        let unlocked = apcs_disabled();
         SeReleaseSubjectContext(subject);
         let released = subject.read();
         if !captured.ClientToken.is_null()
@@ -102,7 +102,7 @@ fn subject_context() -> Result<(), &'static str> {
             Err("a capture with no client wrote an impersonation level")
         } else if held != before + 1 || references(token) != before {
             Err("a captured subject did not hold its token exactly until released")
-        } else if free != 0 || locked == 0 || unlocked != 0 {
+        } else if free || !locked || unlocked {
             Err("a locked subject is not a critical region, or an unlocked one is")
         } else if !released.ClientToken.is_null() || !released.PrimaryToken.is_null() {
             Err("a released subject still names its tokens")
@@ -1787,7 +1787,7 @@ fn impersonating() -> Result<(), &'static str> {
         {
             return Err("a captured subject does not have the thread's client token");
         }
-        if regions != -2 || KeAreApcsDisabled() != 0 {
+        if regions != -2 || apcs_disabled() {
             return Err("locking a subject with a client is not two critical regions");
         }
         // Opened, the thread's token is that token itself.
