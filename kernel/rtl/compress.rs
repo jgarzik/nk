@@ -110,24 +110,17 @@ pub(crate) unsafe extern "system" fn RtlCompressBuffer(
     }
 }
 
-fn finish_decompress(
-    res: Result<usize, compress::CompressError>,
-    final_uncompressed_size: Option<&mut u32>,
-) -> NTSTATUS {
+fn finish_decompress(res: Result<usize, compress::CompressError>) -> Result<u32, NTSTATUS> {
     match res {
         Ok(written) => {
-            if let Some(slot) = final_uncompressed_size {
-                #[expect(
-                    clippy::cast_possible_truncation,
-                    reason = "written bytes cannot exceed u32 uncompressed_buffer_size"
-                )]
-                {
-                    *slot = written as u32;
-                }
-            }
-            STATUS_SUCCESS
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "written bytes cannot exceed u32 uncompressed_buffer_size"
+            )]
+            let written = written as u32;
+            Ok(written)
         }
-        Err(e) => map_err(e),
+        Err(e) => Err(map_err(e)),
     }
 }
 
@@ -159,12 +152,21 @@ pub(crate) unsafe extern "system" fn RtlDecompressBufferEx2(
     }) else {
         return STATUS_INVALID_PARAMETER;
     };
-    let res =
-        compress::decompress_buffer_io(compression_format, &src, &mut dst, uncompressed_chunk_size);
-    // SAFETY: caller-provided writable pointer when non-null.
-    let out =
-        (!final_uncompressed_size.is_null()).then(|| unsafe { &mut *final_uncompressed_size });
-    finish_decompress(res, out)
+    match finish_decompress(compress::decompress_buffer_io(
+        compression_format,
+        &src,
+        &mut dst,
+        uncompressed_chunk_size,
+    )) {
+        Ok(written) => {
+            if !final_uncompressed_size.is_null() {
+                // SAFETY: caller guarantees non-null `final_uncompressed_size` is writable.
+                unsafe { final_uncompressed_size.write_unaligned(written) };
+            }
+            STATUS_SUCCESS
+        }
+        Err(status) => status,
+    }
 }
 
 /// `RtlDecompressBufferEx`: decompress using default chunk size.
@@ -192,12 +194,21 @@ pub(crate) unsafe extern "system" fn RtlDecompressBufferEx(
     }) else {
         return STATUS_INVALID_PARAMETER;
     };
-    let res =
-        compress::decompress_buffer_io(compression_format, &src, &mut dst, DEFAULT_CHUNK_SIZE_U32);
-    // SAFETY: caller-provided writable pointer when non-null.
-    let out =
-        (!final_uncompressed_size.is_null()).then(|| unsafe { &mut *final_uncompressed_size });
-    finish_decompress(res, out)
+    match finish_decompress(compress::decompress_buffer_io(
+        compression_format,
+        &src,
+        &mut dst,
+        DEFAULT_CHUNK_SIZE_U32,
+    )) {
+        Ok(written) => {
+            if !final_uncompressed_size.is_null() {
+                // SAFETY: caller guarantees non-null `final_uncompressed_size` is writable.
+                unsafe { final_uncompressed_size.write_unaligned(written) };
+            }
+            STATUS_SUCCESS
+        }
+        Err(status) => status,
+    }
 }
 
 /// `RtlDecompressBuffer`: decompress without workspace argument.
@@ -224,12 +235,21 @@ pub(crate) unsafe extern "system" fn RtlDecompressBuffer(
     }) else {
         return STATUS_INVALID_PARAMETER;
     };
-    let res =
-        compress::decompress_buffer_io(compression_format, &src, &mut dst, DEFAULT_CHUNK_SIZE_U32);
-    // SAFETY: caller-provided writable pointer when non-null.
-    let out =
-        (!final_uncompressed_size.is_null()).then(|| unsafe { &mut *final_uncompressed_size });
-    finish_decompress(res, out)
+    match finish_decompress(compress::decompress_buffer_io(
+        compression_format,
+        &src,
+        &mut dst,
+        DEFAULT_CHUNK_SIZE_U32,
+    )) {
+        Ok(written) => {
+            if !final_uncompressed_size.is_null() {
+                // SAFETY: caller guarantees non-null `final_uncompressed_size` is writable.
+                unsafe { final_uncompressed_size.write_unaligned(written) };
+            }
+            STATUS_SUCCESS
+        }
+        Err(status) => status,
+    }
 }
 
 /// `RtlDecompressFragmentEx`: decompress a sub-range starting at
@@ -261,17 +281,22 @@ pub(crate) unsafe extern "system" fn RtlDecompressFragmentEx(
     }) else {
         return STATUS_INVALID_PARAMETER;
     };
-    let res = compress::decompress_fragment_io(
+    match finish_decompress(compress::decompress_fragment_io(
         compression_format,
         &src,
         &mut dst,
         fragment_offset,
         uncompressed_chunk_size,
-    );
-    // SAFETY: caller-provided writable pointer when non-null.
-    let out =
-        (!final_uncompressed_size.is_null()).then(|| unsafe { &mut *final_uncompressed_size });
-    finish_decompress(res, out)
+    )) {
+        Ok(written) => {
+            if !final_uncompressed_size.is_null() {
+                // SAFETY: caller guarantees non-null `final_uncompressed_size` is writable.
+                unsafe { final_uncompressed_size.write_unaligned(written) };
+            }
+            STATUS_SUCCESS
+        }
+        Err(status) => status,
+    }
 }
 
 /// `RtlDecompressFragment`: decompress a sub-range using default chunk size.
@@ -300,15 +325,20 @@ pub(crate) unsafe extern "system" fn RtlDecompressFragment(
     }) else {
         return STATUS_INVALID_PARAMETER;
     };
-    let res = compress::decompress_fragment_io(
+    match finish_decompress(compress::decompress_fragment_io(
         compression_format,
         &src,
         &mut dst,
         fragment_offset,
         DEFAULT_CHUNK_SIZE_U32,
-    );
-    // SAFETY: caller-provided writable pointer when non-null.
-    let out =
-        (!final_uncompressed_size.is_null()).then(|| unsafe { &mut *final_uncompressed_size });
-    finish_decompress(res, out)
+    )) {
+        Ok(written) => {
+            if !final_uncompressed_size.is_null() {
+                // SAFETY: caller guarantees non-null `final_uncompressed_size` is writable.
+                unsafe { final_uncompressed_size.write_unaligned(written) };
+            }
+            STATUS_SUCCESS
+        }
+        Err(status) => status,
+    }
 }

@@ -39,33 +39,39 @@ const FAST_IO_IS_QUESTIONABLE: u8 = 2;
 const WONT_FLUSH_LIMIT: u32 = 0x100_0000;
 
 /// The header of `file`.
-fn header(file: &FILE_OBJECT) -> *mut FSRTL_COMMON_FCB_HEADER {
-    file.FsContext.cast()
+///
+/// # Safety
+/// `file` is a live `FILE_OBJECT` of a file system.
+unsafe fn header(file: *const FILE_OBJECT) -> *mut FSRTL_COMMON_FCB_HEADER {
+    let slot = file
+        .wrapping_byte_add(core::mem::offset_of!(FILE_OBJECT, FsContext))
+        .cast::<*mut c_void>();
+    // SAFETY: `file` is a live `FILE_OBJECT` whose `FsContext` points to its FCB header.
+    unsafe { slot.read() }.cast()
 }
 
 /// Whether fast I/O may go ahead on `file` with its header's resource
 /// held: cached, and fast I/O neither impossible nor questionable.
-fn possible(file: &FILE_OBJECT) -> bool {
-    let h = header(file);
-    // SAFETY: `h` is the live `FSRTL_COMMON_FCB_HEADER` for `file`.
-    let state = unsafe { (*h).IsFastIoPossible };
-    !file.PrivateCacheMap.is_null()
-        && state != FAST_IO_IS_NOT_POSSIBLE
-        && state != FAST_IO_IS_QUESTIONABLE
-}
-
-/// Write a status block.
 ///
 /// # Safety
-/// `iosb` is writable.
-unsafe fn report(iosb: *mut IO_STATUS_BLOCK, status: NTSTATUS, information: usize) {
-    // SAFETY: per the contract.
-    unsafe {
-        iosb.write(IO_STATUS_BLOCK {
-            Status: status,
-            Information: information,
-        })
-    };
+/// `file` is a live `FILE_OBJECT` with a valid FCB header in `FsContext`.
+unsafe fn possible(file: *const FILE_OBJECT) -> bool {
+    // SAFETY: `file` is a live `FILE_OBJECT` with a valid FCB header.
+    let h = unsafe { header(file) };
+    let fast_io_slot = h
+        .wrapping_byte_add(core::mem::offset_of!(
+            FSRTL_COMMON_FCB_HEADER,
+            IsFastIoPossible
+        ))
+        .cast::<u8>();
+    // SAFETY: `h` is the live `FSRTL_COMMON_FCB_HEADER` for `file`.
+    let state = unsafe { fast_io_slot.read() };
+    let pcm_slot = file
+        .wrapping_byte_add(core::mem::offset_of!(FILE_OBJECT, PrivateCacheMap))
+        .cast::<*mut c_void>();
+    // SAFETY: `file` is a live `FILE_OBJECT`.
+    let cached = !unsafe { pcm_slot.read() }.is_null();
+    cached && state != FAST_IO_IS_NOT_POSSIBLE && state != FAST_IO_IS_QUESTIONABLE
 }
 
 /// Take `resource` shared or exclusive in a critical region; `None` (with the
@@ -129,18 +135,28 @@ unsafe fn read_path(
     match nk_fsrtl::fastio::check_read_request(start, length) {
         nk_fsrtl::fastio::ReadCheck::Zero => {
             // SAFETY: `iosb` is a caller-supplied writable `IO_STATUS_BLOCK`.
-            unsafe { report(iosb, STATUS_SUCCESS, 0) };
+            unsafe {
+                iosb.write(IO_STATUS_BLOCK {
+                    Status: STATUS_SUCCESS,
+                    Information: 0,
+                })
+            };
             return 1;
         }
         nk_fsrtl::fastio::ReadCheck::Invalid => {
             // SAFETY: `iosb` is a caller-supplied writable `IO_STATUS_BLOCK`.
-            unsafe { report(iosb, STATUS_INVALID_PARAMETER, 0) };
+            unsafe {
+                iosb.write(IO_STATUS_BLOCK {
+                    Status: STATUS_INVALID_PARAMETER,
+                    Information: 0,
+                })
+            };
             return 0;
         }
         nk_fsrtl::fastio::ReadCheck::Ok => {}
     }
     // SAFETY: `file` is a live `FILE_OBJECT` with a valid FCB header.
-    let h = header(unsafe { &*file });
+    let h = unsafe { header(file) };
     // SAFETY: `h` is the live `FSRTL_COMMON_FCB_HEADER` for `file`.
     let resource = unsafe { (*h).Resource };
     // SAFETY: `resource` is the initialized main `ERESOURCE` of `h`.
@@ -149,14 +165,19 @@ unsafe fn read_path(
     };
     let done = seh::drop_on_unwind(held, |_| {
         // SAFETY: `file` is a live `FILE_OBJECT` with its FCB header resource held.
-        if !possible(unsafe { &*file }) {
+        if !unsafe { possible(file) } {
             return false;
         }
         // SAFETY: `h` is the live FCB header for `file`, locked by `held`.
         let size = unsafe { (*h).FileSize };
         let Some(length) = nk_fsrtl::fastio::clamp_read(start, length, size) else {
             // SAFETY: `iosb` is a caller-supplied writable `IO_STATUS_BLOCK`.
-            unsafe { report(iosb, STATUS_END_OF_FILE, 0) };
+            unsafe {
+                iosb.write(IO_STATUS_BLOCK {
+                    Status: STATUS_END_OF_FILE,
+                    Information: 0,
+                })
+            };
             return true;
         };
         let Ok(start_u64) = u64::try_from(start) else {
@@ -165,7 +186,12 @@ unsafe fn read_path(
         match as_fast_io(|| read(start_u64, length)) {
             Ok(true) => {
                 // SAFETY: `iosb` is a caller-supplied writable `IO_STATUS_BLOCK`.
-                unsafe { report(iosb, STATUS_SUCCESS, length as usize) };
+                unsafe {
+                    iosb.write(IO_STATUS_BLOCK {
+                        Status: STATUS_SUCCESS,
+                        Information: length as usize,
+                    })
+                };
                 // SAFETY: `file` is a live `FILE_OBJECT`.
                 unsafe { crate::io::file::set_file_flags(file, FO_FILE_FAST_IO_READ) };
                 // SAFETY: `file` is a live `FILE_OBJECT` whose `CurrentByteOffset` is updated on read.
@@ -293,18 +319,26 @@ unsafe fn write_path(
         return 0;
     }
     let can_write = cache::throttle::can_i_write(length, wait, false);
-    // SAFETY: `file` is a live `FILE_OBJECT` whose `Flags` is an atomic field.
-    let file_flags = unsafe { &(*file).Flags }.load(core::sync::atomic::Ordering::Acquire);
+    let flags_slot = file
+        .wrapping_byte_add(core::mem::offset_of!(FILE_OBJECT, Flags))
+        .cast::<core::sync::atomic::AtomicU32>();
+    // SAFETY: `file` is a live `FILE_OBJECT` whose `Flags` is an aligned `AtomicU32`.
+    let file_flags = unsafe { &*flags_slot }.load(core::sync::atomic::Ordering::Acquire);
     if !can_write || file_flags & FO_WRITE_THROUGH != 0 || length >= WONT_FLUSH_LIMIT {
         return 0;
     }
     if length == 0 {
         // SAFETY: `iosb` is a caller-supplied writable `IO_STATUS_BLOCK`.
-        unsafe { report(iosb, STATUS_SUCCESS, 0) };
+        unsafe {
+            iosb.write(IO_STATUS_BLOCK {
+                Status: STATUS_SUCCESS,
+                Information: 0,
+            })
+        };
         return 1;
     }
     // SAFETY: `file` is a live `FILE_OBJECT` with a valid FCB header.
-    let h = header(unsafe { &*file });
+    let h = unsafe { header(file) };
     // SAFETY: `h` is the live `FSRTL_COMMON_FCB_HEADER` for `file`.
     let resource = unsafe { (*h).Resource };
     // SAFETY: `h` is the live `FSRTL_COMMON_FCB_HEADER` for `file`.
@@ -333,7 +367,7 @@ unsafe fn write_path(
         .cast::<i64>();
     let done = seh::drop_on_unwind(held, |(_res, crit)| {
         // SAFETY: `file` is a live `FILE_OBJECT` with its FCB header resource held.
-        if !possible(unsafe { &*file }) {
+        if !unsafe { possible(file) } {
             return false;
         }
         // SAFETY: `h` is the live FCB header for `file`, locked by `held`.
@@ -439,7 +473,12 @@ unsafe fn write_path(
         // SAFETY: `file` is a live `FILE_OBJECT` whose `CurrentByteOffset` is updated on write.
         unsafe { (*file).CurrentByteOffset = end };
         // SAFETY: `iosb` is a caller-supplied writable `IO_STATUS_BLOCK`.
-        unsafe { report(iosb, STATUS_SUCCESS, length as usize) };
+        unsafe {
+            iosb.write(IO_STATUS_BLOCK {
+                Status: STATUS_SUCCESS,
+                Information: length as usize,
+            })
+        };
         true
     });
     u8::from(done)

@@ -41,27 +41,25 @@ struct EofWaiter {
     event: KEVENT,
 }
 
-/// Atomically increment optional driver counter if non-null.
+/// Return the owning FCB header's `FastMutex` pointer (or null).
 ///
 /// # Safety
-/// `counter` is null or a valid 4-byte-aligned `i32` pointer.
+/// `eof` is a live initialized `FsRtlEofLock`.
 #[inline]
-unsafe fn inc_optional(counter: *mut i32) {
-    if !counter.is_null() {
-        // SAFETY: caller-supplied 4-byte aligned counter (e.g. NTFS SCB stats).
-        unsafe { AtomicI32::from_ptr(counter).fetch_add(1, Ordering::Relaxed) };
-    }
-}
-
-/// Return the owning FCB header's `FastMutex` pointer (or null).
-#[inline]
-fn header_mutex(eof: &FsRtlEofLock) -> *mut FAST_MUTEX {
-    let hdr = eof.header;
+unsafe fn header_mutex(eof: *const FsRtlEofLock) -> *mut FAST_MUTEX {
+    let header_slot = eof
+        .wrapping_byte_add(core::mem::offset_of!(FsRtlEofLock, header))
+        .cast::<*mut FSRTL_ADVANCED_FCB_HEADER>();
+    // SAFETY: `eof` was initialized by `FsRtlInitializeEofLock`; `header` is immutable after init.
+    let hdr = unsafe { header_slot.read() };
     if hdr.is_null() {
         core::ptr::null_mut()
     } else {
+        let fm_slot = hdr
+            .wrapping_byte_add(core::mem::offset_of!(FSRTL_ADVANCED_FCB_HEADER, FastMutex))
+            .cast::<*mut FAST_MUTEX>();
         // SAFETY: `hdr` is the live `FSRTL_ADVANCED_FCB_HEADER` referenced by `eof`.
-        unsafe { (*hdr).FastMutex }
+        unsafe { fm_slot.read() }
     }
 }
 
@@ -106,13 +104,15 @@ pub(crate) unsafe extern "C" fn FsRtlAcquireHeaderMutex(eof: *mut FsRtlEofLock, 
     if eof.is_null() {
         return;
     }
-    // SAFETY: per caller contract.
-    let fm = header_mutex(unsafe { &*eof });
+    // SAFETY: `eof` is a live initialized `FsRtlEofLock`.
+    let fm = unsafe { header_mutex(eof) };
     if !fm.is_null() {
         // SAFETY: valid `FAST_MUTEX`.
         unsafe { acquire_fast_mutex(fm, FastMutexMode::RaiseIrql) };
-        // SAFETY: optional counter.
-        unsafe { inc_optional(counter) };
+        if !counter.is_null() {
+            // SAFETY: `counter` is a caller-supplied 4-byte aligned `i32` counter.
+            unsafe { AtomicI32::from_ptr(counter) }.fetch_add(1, Ordering::Relaxed);
+        }
     }
 }
 
@@ -128,16 +128,16 @@ pub(crate) unsafe extern "C" fn FsRtlTryToAcquireHeaderMutex(
     if eof.is_null() {
         return 0;
     }
-    // SAFETY: per caller contract.
-    let fm = header_mutex(unsafe { &*eof });
+    // SAFETY: `eof` is a live initialized `FsRtlEofLock`.
+    let fm = unsafe { header_mutex(eof) };
     if fm.is_null() {
         return 0;
     }
     // SAFETY: valid `FAST_MUTEX`.
     let got = u8::from(unsafe { acquire_fast_mutex(fm, FastMutexMode::TryRaiseIrql) });
-    if got != 0 {
-        // SAFETY: optional counter.
-        unsafe { inc_optional(counter) };
+    if got != 0 && !counter.is_null() {
+        // SAFETY: `counter` is a caller-supplied 4-byte aligned `i32` counter.
+        unsafe { AtomicI32::from_ptr(counter) }.fetch_add(1, Ordering::Relaxed);
     }
     got
 }
@@ -151,10 +151,12 @@ pub(crate) unsafe extern "C" fn FsRtlReleaseHeaderMutex(eof: *mut FsRtlEofLock, 
     if eof.is_null() {
         return;
     }
-    // SAFETY: optional counter.
-    unsafe { inc_optional(counter) };
-    // SAFETY: per caller contract.
-    let fm = header_mutex(unsafe { &*eof });
+    if !counter.is_null() {
+        // SAFETY: `counter` is a caller-supplied 4-byte aligned `i32` counter.
+        unsafe { AtomicI32::from_ptr(counter) }.fetch_add(1, Ordering::Relaxed);
+    }
+    // SAFETY: `eof` is a live initialized `FsRtlEofLock`.
+    let fm = unsafe { header_mutex(eof) };
     if !fm.is_null() {
         // SAFETY: current thread holds `fm`.
         unsafe { release_fast_mutex(fm, true) };
@@ -231,7 +233,7 @@ pub(crate) unsafe extern "C" fn FsRtlAcquireEofLock(eof: *mut FsRtlEofLock, coun
         return;
     }
     // SAFETY: `eof` is an initialized `FsRtlEofLock`.
-    let fm = header_mutex(unsafe { &*eof });
+    let fm = unsafe { header_mutex(eof) };
     if fm.is_null() {
         return;
     }
@@ -246,8 +248,10 @@ pub(crate) unsafe extern "C" fn FsRtlAcquireEofLock(eof: *mut FsRtlEofLock, coun
     };
     // SAFETY: `eof` is initialized and `fm_guard` holds `eof->header->FastMutex`.
     unsafe { acquire_eof_under_mutex(eof, wait_cb) };
-    // SAFETY: `counter` is null or a caller-supplied 4-byte aligned `i32` counter.
-    unsafe { inc_optional(counter) };
+    if !counter.is_null() {
+        // SAFETY: `counter` is a caller-supplied 4-byte aligned `i32` counter.
+        unsafe { AtomicI32::from_ptr(counter) }.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 /// `FsRtlReleaseEofLock`: release one recursion level of EOF ownership on `eof`,
@@ -259,8 +263,8 @@ pub(crate) unsafe extern "C" fn FsRtlReleaseEofLock(eof: *mut FsRtlEofLock, coun
     if eof.is_null() {
         return;
     }
-    // SAFETY: per caller contract.
-    let fm = header_mutex(unsafe { &*eof });
+    // SAFETY: `eof` is a live initialized `FsRtlEofLock`.
+    let fm = unsafe { header_mutex(eof) };
     if fm.is_null() {
         return;
     }
@@ -268,8 +272,10 @@ pub(crate) unsafe extern "C" fn FsRtlReleaseEofLock(eof: *mut FsRtlEofLock, coun
     {
         // SAFETY: `fm` is the live `FAST_MUTEX` of `eof->header` at `<= APC_LEVEL`.
         let _fm = unsafe { crate::kcore::mutex::FastMutexGuard::acquire(fm) };
-        // SAFETY: `counter` is null or a caller-supplied 4-byte aligned `i32` counter.
-        unsafe { inc_optional(counter) };
+        if !counter.is_null() {
+            // SAFETY: `counter` is a caller-supplied 4-byte aligned `i32` counter.
+            unsafe { AtomicI32::from_ptr(counter) }.fetch_add(1, Ordering::Relaxed);
+        }
         // SAFETY: `_fm` holds `eof->header->FastMutex`, protecting `eof`.
         let count = unsafe { (*eof).recursion_count };
         if count > 1 {
@@ -368,7 +374,7 @@ pub(crate) unsafe extern "C" fn FsRtlGetIoAtEof(
         return STATUS_SUCCESS;
     }
     // SAFETY: `eof` is an initialized `FsRtlEofLock`.
-    let fm = header_mutex(unsafe { &*eof });
+    let fm = unsafe { header_mutex(eof) };
     if !fm.is_null() {
         let wait_cb = |event: *mut KEVENT| {
             // SAFETY: caller holds `fm` upon entering `FsRtlGetIoAtEof`.
@@ -380,8 +386,10 @@ pub(crate) unsafe extern "C" fn FsRtlGetIoAtEof(
         };
         // SAFETY: `eof` is initialized and caller holds `eof->header->FastMutex`.
         unsafe { acquire_eof_under_mutex(eof, wait_cb) };
-        // SAFETY: `counter` is null or a caller-supplied 4-byte aligned `i32` counter.
-        unsafe { inc_optional(counter) };
+        if !counter.is_null() {
+            // SAFETY: `counter` is a caller-supplied 4-byte aligned `i32` counter.
+            unsafe { AtomicI32::from_ptr(counter) }.fetch_add(1, Ordering::Relaxed);
+        }
         // SAFETY: `acquired` is a non-null writable output pointer supplied by the caller.
         unsafe { acquired.write(1) };
     } else {

@@ -34,8 +34,26 @@ pub(super) fn mapping_of_ref(mapping: &GENERIC_MAPPING) -> GenericMapping {
 
 /// The level at which a captured subject impersonates; `None` when it
 /// acts as itself.
-pub(super) fn impersonation_level(subject: &SECURITY_SUBJECT_CONTEXT) -> Option<u32> {
-    (!subject.ClientToken.is_null()).then_some(subject.ImpersonationLevel)
+///
+/// # Safety
+/// `subject` is a captured subject context.
+pub(super) unsafe fn impersonation_level(subject: *const SECURITY_SUBJECT_CONTEXT) -> Option<u32> {
+    let client_slot = subject
+        .wrapping_byte_add(core::mem::offset_of!(SECURITY_SUBJECT_CONTEXT, ClientToken))
+        .cast::<*mut c_void>();
+    // SAFETY: `subject` points to a readable captured `SECURITY_SUBJECT_CONTEXT`.
+    let client = unsafe { client_slot.read_unaligned() };
+    if client.is_null() {
+        return None;
+    }
+    let level_slot = subject
+        .wrapping_byte_add(core::mem::offset_of!(
+            SECURITY_SUBJECT_CONTEXT,
+            ImpersonationLevel
+        ))
+        .cast::<u32>();
+    // SAFETY: `ClientToken` is non-null, so `ImpersonationLevel` was initialized on capture.
+    Some(unsafe { level_slot.read_unaligned() })
 }
 
 /// Extract the low 32 bits of a 64-bit `Luid` for `LUID::LowPart`.
@@ -115,7 +133,7 @@ pub(crate) unsafe extern "C" fn SeAccessCheck(
     // SAFETY: per the contract.
     let snap = unsafe { token::effective_body(subject) }.map(token::TokenBody::snapshot);
     // SAFETY: per the contract.
-    let imp_level = impersonation_level(unsafe { &*subject });
+    let imp_level = unsafe { impersonation_level(subject) };
     // SAFETY: per the contract.
     unsafe {
         access_check_with_token(
@@ -425,7 +443,7 @@ pub(crate) unsafe fn check_subject_sd_slice(
         return Err(STATUS_NO_TOKEN);
     };
     // SAFETY: `subject` is a captured `SECURITY_SUBJECT_CONTEXT`.
-    let imp = impersonation_level(unsafe { &*subject });
+    let imp = unsafe { impersonation_level(subject) };
     let Outcome {
         granted, status, ..
     } = access_check(&Request {
@@ -514,40 +532,6 @@ fn luid_of(luid: LUID) -> Luid {
     u64::from(luid.LowPart) | u64::from(luid.HighPart.cast_unsigned()) << 32
 }
 
-/// The privileges of a driver's set, copied: the count, the control
-/// word and each privilege. `None` without memory for the copy.
-///
-/// # Safety
-/// `set` points to a privilege set with the entries its count says.
-unsafe fn copied_set(set: *const PRIVILEGE_SET) -> Option<(u32, Vec<Privilege>)> {
-    // SAFETY: per the contract, `set` points to a readable `PRIVILEGE_SET`.
-    let count = unsafe {
-        set.wrapping_byte_add(core::mem::offset_of!(PRIVILEGE_SET, PrivilegeCount))
-            .cast::<u32>()
-            .read_unaligned()
-    } as usize;
-    // SAFETY: `set` points to a readable `PRIVILEGE_SET`.
-    let control = unsafe {
-        set.wrapping_byte_add(core::mem::offset_of!(PRIVILEGE_SET, Control))
-            .cast::<u32>()
-            .read_unaligned()
-    };
-    let first = set
-        .wrapping_byte_add(core::mem::offset_of!(PRIVILEGE_SET, Privilege))
-        .cast::<LUID_AND_ATTRIBUTES>();
-    let mut privileges = Vec::new();
-    privileges.try_reserve_exact(count).ok()?;
-    for i in 0..count {
-        // SAFETY: `set` contains `count` readable `LUID_AND_ATTRIBUTES` entries.
-        let entry = unsafe { first.wrapping_add(i).read_unaligned() };
-        privileges.push(Privilege {
-            luid: luid_of(entry.Luid),
-            attributes: entry.Attributes,
-        });
-    }
-    Some((control, privileges))
-}
-
 /// [`SePrivilegeCheck`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-seprivilegecheck):
 /// whether the captured subject holds the privileges of the set,
 /// enabled, by the rules of `nk_security::privilege`. Each privilege's
@@ -564,21 +548,43 @@ pub(crate) unsafe extern "C" fn SePrivilegeCheck(
     if access_mode == KERNEL_MODE {
         return 1;
     }
-    // SAFETY: caller guarantees `required` points to a readable `PRIVILEGE_SET`.
-    let Some((control, mut privileges)) = (unsafe { copied_set(required) }) else {
-        return 0;
+    // SAFETY: per the contract, `required` points to a readable `PRIVILEGE_SET`.
+    let count = unsafe {
+        required
+            .wrapping_byte_add(core::mem::offset_of!(PRIVILEGE_SET, PrivilegeCount))
+            .cast::<u32>()
+            .read_unaligned()
+    } as usize;
+    // SAFETY: per the contract, `required` points to a readable `PRIVILEGE_SET`.
+    let control = unsafe {
+        required
+            .wrapping_byte_add(core::mem::offset_of!(PRIVILEGE_SET, Control))
+            .cast::<u32>()
+            .read_unaligned()
     };
+    let first = required
+        .wrapping_byte_add(core::mem::offset_of!(PRIVILEGE_SET, Privilege))
+        .cast::<LUID_AND_ATTRIBUTES>();
+    let mut privileges = Vec::new();
+    if privileges.try_reserve_exact(count).is_err() {
+        return 0;
+    }
+    for i in 0..count {
+        // SAFETY: per the contract, `required` contains `count` readable `LUID_AND_ATTRIBUTES` entries.
+        let entry = unsafe { first.wrapping_add(i).read_unaligned() };
+        privileges.push(Privilege {
+            luid: luid_of(entry.Luid),
+            attributes: entry.Attributes,
+        });
+    }
     // SAFETY: caller guarantees `subject` is a captured subject context.
     let Some(snap) = unsafe { token::effective_body(subject) }.map(token::TokenBody::snapshot)
     else {
         return 0;
     };
     // SAFETY: caller guarantees `subject` is a captured subject context.
-    let imp_level = impersonation_level(unsafe { &*subject });
+    let imp_level = unsafe { impersonation_level(subject) };
     let held = privilege_check(&snap, imp_level, control, &mut privileges, false);
-    let first = required
-        .wrapping_byte_add(core::mem::offset_of!(PRIVILEGE_SET, Privilege))
-        .cast::<LUID_AND_ATTRIBUTES>();
     for (i, privilege) in privileges.iter().enumerate() {
         let attr_ptr = first
             .wrapping_add(i)
@@ -672,10 +678,16 @@ pub(crate) unsafe extern "C" fn SeAppendPrivileges(
     state: *mut ACCESS_STATE,
     set: *const PRIVILEGE_SET,
 ) -> NTSTATUS {
-    // SAFETY: caller guarantees `state` is a valid aligned `ACCESS_STATE`.
-    let aux = unsafe { (*state).AuxData }.cast::<AUX_ACCESS_DATA>();
-    // SAFETY: `state.AuxData` points to a valid aligned `AUX_ACCESS_DATA`.
-    let used = unsafe { (*aux).PrivilegesUsed };
+    let aux_slot = state
+        .wrapping_byte_add(core::mem::offset_of!(ACCESS_STATE, AuxData))
+        .cast::<*mut c_void>();
+    // SAFETY: caller guarantees `state` is a readable `ACCESS_STATE`.
+    let aux = unsafe { aux_slot.read_unaligned() }.cast::<AUX_ACCESS_DATA>();
+    let used_slot = aux
+        .wrapping_byte_add(core::mem::offset_of!(AUX_ACCESS_DATA, PrivilegesUsed))
+        .cast::<*mut PRIVILEGE_SET>();
+    // SAFETY: `state.AuxData` points to a readable `AUX_ACCESS_DATA`.
+    let used = unsafe { used_slot.read_unaligned() };
     // SAFETY: `used` points to a valid `PRIVILEGE_SET`.
     let had = unsafe {
         used.wrapping_byte_add(core::mem::offset_of!(PRIVILEGE_SET, PrivilegeCount))
@@ -702,15 +714,18 @@ pub(crate) unsafe extern "C" fn SeAppendPrivileges(
                 .cast::<u8>()
                 .copy_from_nonoverlapping(used.cast(), set_size(had));
         }
-        // SAFETY: caller guarantees `state` is a valid aligned `ACCESS_STATE`.
-        if unsafe { (*state).PrivilegesAllocated } != 0 {
+        let alloc_slot = state
+            .wrapping_byte_add(core::mem::offset_of!(ACCESS_STATE, PrivilegesAllocated))
+            .cast::<u8>();
+        // SAFETY: caller guarantees `state` is a readable `ACCESS_STATE`.
+        if unsafe { alloc_slot.read() } != 0 {
             // SAFETY: `used` was previously pool-allocated by `SeAppendPrivileges`.
             unsafe { pool::free_checked(used.cast()) };
         }
-        // SAFETY: `aux` is a valid writable `AUX_ACCESS_DATA`.
-        unsafe { (*aux).PrivilegesUsed = moved };
-        // SAFETY: caller guarantees `state` is a valid writable `ACCESS_STATE`.
-        unsafe { (*state).PrivilegesAllocated = 1 };
+        // SAFETY: `aux` is a writable `AUX_ACCESS_DATA`.
+        unsafe { used_slot.write_unaligned(moved) };
+        // SAFETY: caller guarantees `state` is a writable `ACCESS_STATE`.
+        unsafe { alloc_slot.write(1) };
         moved
     } else {
         used
@@ -1030,7 +1045,7 @@ pub(crate) unsafe extern "C" fn SeAccessCheckWithHint(
     // SAFETY: per the contract.
     let snap = unsafe { token::effective_body(subject) }.map(token::TokenBody::snapshot);
     // SAFETY: per the contract.
-    let imp_level = impersonation_level(unsafe { &*subject });
+    let imp_level = unsafe { impersonation_level(subject) };
     // SAFETY: delegates with the exact same caller pointers.
     unsafe {
         access_check_with_token(
@@ -1158,7 +1173,7 @@ pub(crate) unsafe extern "C" fn SeAccessCheckEx(
     // SAFETY: caller guarantees `subject` is a captured subject context.
     let snap = unsafe { token::effective_body(subject) }.map(token::TokenBody::snapshot);
     // SAFETY: caller guarantees `subject` is a readable `SECURITY_SUBJECT_CONTEXT`.
-    let imp_level = impersonation_level(unsafe { &*subject });
+    let imp_level = unsafe { impersonation_level(subject) };
     // SAFETY: validated request/reply pointers forward to `access_check_with_token`.
     unsafe {
         access_check_with_token(

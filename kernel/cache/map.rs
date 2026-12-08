@@ -577,8 +577,8 @@ unsafe fn uninitialize_cache_map(
                 flush::purge_section(sop, Some((t.cast_unsigned(), 0)), false);
             }
             if !event.is_null() {
-                // SAFETY: the caller's event.
-                signal(unsafe { &mut *event });
+                // SAFETY: the caller's event is live until signalled.
+                unsafe { signal(event) };
             }
             false
         }
@@ -587,8 +587,8 @@ unsafe fn uninitialize_cache_map(
             // `&Scm` reference survives into `delete`.
             unsafe { delete(scm_ptr) };
             if !event.is_null() {
-                // SAFETY: the caller's event.
-                signal(unsafe { &mut *event });
+                // SAFETY: the caller's event is live until signalled.
+                unsafe { signal(event) };
             }
             true
         }
@@ -621,9 +621,14 @@ pub(crate) unsafe extern "C" fn CcUninitializeCacheMap(
 }
 
 /// Signal an uninitialize event.
-fn signal(event: &mut CACHE_UNINITIALIZE_EVENT) {
-    let ev = (&raw mut event.Event).cast();
-    // SAFETY: `event` is a live exclusive `CACHE_UNINITIALIZE_EVENT`.
+///
+/// # Safety
+/// `event` is a live `CACHE_UNINITIALIZE_EVENT` valid until signalled.
+unsafe fn signal(event: *mut CACHE_UNINITIALIZE_EVENT) {
+    let ev = event
+        .wrapping_byte_add(core::mem::offset_of!(CACHE_UNINITIALIZE_EVENT, Event))
+        .cast();
+    // SAFETY: `event` is a live `CACHE_UNINITIALIZE_EVENT` valid until signalled.
     unsafe { crate::kcore::wait::set_event_raw(ev, 0) };
 }
 
@@ -689,8 +694,7 @@ pub(crate) unsafe fn delete(scm_ptr: *mut Scm) {
             // SAFETY: `event` is a live `CACHE_UNINITIALIZE_EVENT` until signalled; read `Next` first.
             let next = unsafe { (*event).Next };
             // SAFETY: `event` is a live `CACHE_UNINITIALIZE_EVENT` detached from `scm.uninit_events`.
-            // SAFETY: caller's event is live until signalled.
-            signal(unsafe { &mut *event });
+            unsafe { signal(event) };
             event = next;
         }
         let file = scm.file_object.peek_acquire();

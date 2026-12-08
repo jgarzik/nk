@@ -208,16 +208,19 @@ unsafe fn insert_sorted(head: *mut LIST_ENTRY, entry: *mut RTL_DYNAMIC_HASH_TABL
     unsafe { list::insert_after(prev, entry.cast()) };
 }
 
-fn alloc_hash_table(
-    existing: Option<&mut core::mem::MaybeUninit<RTL_DYNAMIC_HASH_TABLE>>,
-    initial_size: u32,
+enum PreparedHashTable {
+    /// Pool-allocated header (caller passed `*hash_table == null`).
+    Allocated(*mut RTL_DYNAMIC_HASH_TABLE),
+    /// Initialised header value to write into caller-supplied `*hash_table`.
+    CallerHeader(RTL_DYNAMIC_HASH_TABLE),
+}
+
+fn prepare_hash_table(
+    allocate_header: bool,
+    layout: (u32, u32, usize),
     shift: u32,
-    flags: u32,
-) -> Option<*mut RTL_DYNAMIC_HASH_TABLE> {
-    if flags != 0 {
-        return None;
-    }
-    let (table_size, divisor_mask, chunk_count) = hashtable::initial_layout(initial_size)?;
+) -> Option<PreparedHashTable> {
+    let (table_size, divisor_mask, chunk_count) = layout;
     let mut chunks = Vec::new();
     if chunks.try_reserve_exact(chunk_count).is_err() {
         return None;
@@ -227,42 +230,30 @@ fn alloc_hash_table(
     }
     let dir = PoolBox::try_new(TAG, Directory { chunks }).ok()?;
     let dir_ptr = dir.into_raw().cast::<c_void>();
-    match existing {
-        Some(slot) => {
-            let hdr = slot.write(RTL_DYNAMIC_HASH_TABLE {
-                Flags: 0,
-                Shift: shift,
-                TableSize: table_size,
-                Pivot: 0,
-                DivisorMask: divisor_mask,
-                NumEntries: 0,
-                NonEmptyBuckets: 0,
-                NumEnumerators: 0,
-                Directory: dir_ptr,
-            });
-            Some(core::ptr::from_mut(hdr))
-        }
-        None => {
-            let Ok(raw_box) = PoolBox::try_new(
-                TAG,
-                RTL_DYNAMIC_HASH_TABLE {
-                    Flags: RTL_HASH_ALLOCATED_HEADER,
-                    Shift: shift,
-                    TableSize: table_size,
-                    Pivot: 0,
-                    DivisorMask: divisor_mask,
-                    NumEntries: 0,
-                    NonEmptyBuckets: 0,
-                    NumEnumerators: 0,
-                    Directory: dir_ptr,
-                },
-            ) else {
-                // SAFETY: `dir_ptr` came from `PoolBox::into_raw` above and was not published.
-                drop(unsafe { PoolBox::from_raw(dir_ptr.cast::<Directory>()) });
-                return None;
-            };
-            Some(raw_box.into_raw())
-        }
+    let header = RTL_DYNAMIC_HASH_TABLE {
+        Flags: if allocate_header {
+            RTL_HASH_ALLOCATED_HEADER
+        } else {
+            0
+        },
+        Shift: shift,
+        TableSize: table_size,
+        Pivot: 0,
+        DivisorMask: divisor_mask,
+        NumEntries: 0,
+        NonEmptyBuckets: 0,
+        NumEnumerators: 0,
+        Directory: dir_ptr,
+    };
+    if allocate_header {
+        let Ok(raw_box) = PoolBox::try_new(TAG, header) else {
+            // SAFETY: `dir_ptr` came from `PoolBox::into_raw` above and was not published.
+            drop(unsafe { PoolBox::from_raw(dir_ptr.cast::<Directory>()) });
+            return None;
+        };
+        Some(PreparedHashTable::Allocated(raw_box.into_raw()))
+    } else {
+        Some(PreparedHashTable::CallerHeader(header))
     }
 }
 
@@ -278,17 +269,22 @@ pub(crate) unsafe extern "C" fn RtlCreateHashTableEx(
     shift: u32,
     flags: u32,
 ) -> u8 {
-    if hash_table.is_null() {
+    if hash_table.is_null() || flags != 0 {
         return 0;
     }
-    // SAFETY: `hash_table` is non-null per check above.
-    let existing = unsafe { hash_table.read_unaligned() };
-    // SAFETY: non-null `existing` is caller-provided writable storage for a table header.
-    let slot = (!existing.is_null()).then(|| unsafe {
-        &mut *existing.cast::<core::mem::MaybeUninit<RTL_DYNAMIC_HASH_TABLE>>()
-    });
-    let Some(table) = alloc_hash_table(slot, initial_size, shift, flags) else {
+    let Some(layout) = hashtable::initial_layout(initial_size) else {
         return 0;
+    };
+    // SAFETY: `hash_table` is non-null per check above and readable per caller contract.
+    let existing = unsafe { hash_table.read_unaligned() };
+    let table = match prepare_hash_table(existing.is_null(), layout, shift) {
+        Some(PreparedHashTable::Allocated(ptr)) => ptr,
+        Some(PreparedHashTable::CallerHeader(header)) => {
+            // SAFETY: non-null `existing` is caller-provided writable storage for a table header.
+            unsafe { existing.write_unaligned(header) };
+            existing
+        }
+        None => return 0,
     };
     // SAFETY: caller guarantees `hash_table` is writable.
     unsafe { hash_table.write_unaligned(table) };
@@ -304,17 +300,22 @@ pub(crate) unsafe extern "C" fn RtlCreateHashTable(
     shift: u32,
     flags: u32,
 ) -> u8 {
-    if hash_table.is_null() {
+    if hash_table.is_null() || flags != 0 {
         return 0;
     }
-    // SAFETY: `hash_table` is non-null per check above.
-    let existing = unsafe { hash_table.read_unaligned() };
-    // SAFETY: non-null `existing` is caller-provided writable storage for a table header.
-    let slot = (!existing.is_null()).then(|| unsafe {
-        &mut *existing.cast::<core::mem::MaybeUninit<RTL_DYNAMIC_HASH_TABLE>>()
-    });
-    let Some(table) = alloc_hash_table(slot, hashtable::DEFAULT_SIZE, shift, flags) else {
+    let Some(layout) = hashtable::initial_layout(hashtable::DEFAULT_SIZE) else {
         return 0;
+    };
+    // SAFETY: `hash_table` is non-null per check above and readable per caller contract.
+    let existing = unsafe { hash_table.read_unaligned() };
+    let table = match prepare_hash_table(existing.is_null(), layout, shift) {
+        Some(PreparedHashTable::Allocated(ptr)) => ptr,
+        Some(PreparedHashTable::CallerHeader(header)) => {
+            // SAFETY: non-null `existing` is caller-provided writable storage for a table header.
+            unsafe { existing.write_unaligned(header) };
+            existing
+        }
+        None => return 0,
     };
     // SAFETY: caller guarantees `hash_table` is writable.
     unsafe { hash_table.write_unaligned(table) };

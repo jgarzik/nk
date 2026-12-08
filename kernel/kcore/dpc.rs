@@ -94,8 +94,11 @@ fn link_of(dpc: *mut KDPC) -> *mut Link {
 /// # Safety
 /// `dpc` points to a live `KDPC`.
 unsafe fn queue_word<'a>(dpc: *mut KDPC) -> &'a AtomicPtr<c_void> {
-    // SAFETY: per the contract; `KDPC.DpcData` is `AtomicPtr<c_void>`.
-    unsafe { &(*dpc).DpcData }
+    let slot = dpc
+        .wrapping_byte_add(offset_of!(KDPC, DpcData))
+        .cast::<AtomicPtr<c_void>>();
+    // SAFETY: `dpc` points to a live `KDPC`; `DpcData` is an aligned `AtomicPtr<c_void>`.
+    unsafe { &*slot }
 }
 
 /// Take the DPC interrupt, on the boot processor's DPC stack; read the
@@ -495,7 +498,7 @@ pub(crate) unsafe extern "C" fn KeGenericCallDpc(
                 set_importance(unsafe { &mut *dpc }, HIGH_IMPORTANCE);
                 let cpu_index = u32::try_from(cpu).unwrap_or(u32::MAX);
                 // SAFETY: `dpc` was just initialized and is not yet queued.
-                let _ = set_target_processor_index(unsafe { &*dpc }, cpu_index);
+                let _ = unsafe { set_target_processor_index(dpc, cpu_index) };
                 // SAFETY: `dpc` stays live until `frame.state.exited == 0`.
                 let _ = unsafe { insert_queue(dpc, core::ptr::null_mut(), core::ptr::null_mut()) };
             }
@@ -608,12 +611,20 @@ pub(crate) unsafe extern "C" fn KeQueryDpcWatchdogInformation(
 }
 
 /// Target `dpc` at processor `index` if valid and `dpc` is not currently queued.
-fn set_target_processor_index(dpc: &KDPC, index: u32) -> bool {
+///
+/// # Safety
+/// `dpc` points to a live initialized `KDPC`.
+unsafe fn set_target_processor_index(dpc: *mut KDPC, index: u32) -> bool {
     let Some(target) = topology::dpc_number(index) else {
         return false;
     };
-    if dpc.DpcData.load(Ordering::Acquire).is_null() {
-        dpc.Number.store(target, Ordering::Release);
+    // SAFETY: `dpc` points to a live initialized `KDPC`.
+    if unsafe { queue_word(dpc) }.load(Ordering::Acquire).is_null() {
+        let number_slot = dpc
+            .wrapping_byte_add(offset_of!(KDPC, Number))
+            .cast::<AtomicU16>();
+        // SAFETY: `dpc` points to a live initialized `KDPC`; `Number` is an aligned `AtomicU16`.
+        unsafe { &*number_slot }.store(target, Ordering::Release);
     }
     true
 }
@@ -635,8 +646,8 @@ pub(crate) unsafe extern "C" fn KeSetTargetProcessorDpc(dpc: *mut KDPC, number: 
         Number: number.cast_unsigned(),
         Reserved: 0,
     });
-    // SAFETY: per the contract.
-    let _ = set_target_processor_index(unsafe { &*dpc }, index);
+    // SAFETY: `dpc` points to a live initialized `KDPC` per caller contract.
+    let _ = unsafe { set_target_processor_index(dpc, index) };
 }
 
 /// [`KeSetTargetProcessorDpcEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kesettargetprocessordpcex):
@@ -658,8 +669,8 @@ pub(crate) unsafe extern "C" fn KeSetTargetProcessorDpcEx(
     // SAFETY: per the contract.
     let proc_number = unsafe { number.read_unaligned() };
     let index = super::smp::processor_index_from_number(proc_number);
-    // SAFETY: per the contract.
-    if set_target_processor_index(unsafe { &*dpc }, index) {
+    // SAFETY: `dpc` points to a live initialized `KDPC` per caller contract.
+    if unsafe { set_target_processor_index(dpc, index) } {
         STATUS_SUCCESS
     } else {
         STATUS_INVALID_PARAMETER

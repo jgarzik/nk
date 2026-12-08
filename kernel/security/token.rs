@@ -197,8 +197,9 @@ impl DriverToken {
                 Some(TokenKind::Real(unsafe { &*ptr.cast::<TokenBody>() }))
             }
             MAGIC_ACCESS_INFO => {
-                // SAFETY: `MAGIC_ACCESS_INFO` identifies an `AccessInfoToken` per contract.
-                let info_ptr = unsafe { &raw const (*ptr.cast::<AccessInfoToken>()).info };
+                let info_ptr = ptr
+                    .wrapping_byte_add(core::mem::offset_of!(AccessInfoToken, info))
+                    .cast::<TOKEN_ACCESS_INFORMATION>();
                 // SAFETY: per the contract, `info_ptr` points to a valid `TOKEN_ACCESS_INFORMATION`.
                 let pair = unsafe { from_access_info(info_ptr) }?;
                 Some(TokenKind::AccessInfo(alloc::boxed::Box::new(pair)))
@@ -1351,12 +1352,6 @@ impl SubjectContext {
     }
 }
 
-/// The two tokens of a subject context: the client's (null when the
-/// thread impersonated nobody) and the primary.
-fn tokens(context: &SECURITY_SUBJECT_CONTEXT) -> (*mut DriverToken, *mut DriverToken) {
-    (context.ClientToken.cast(), context.PrimaryToken.cast())
-}
-
 /// The live token object body a captured subject acts with: the client's if
 /// it has one, else the primary. Classifies via [`DriverToken::classify`] so
 /// pseudo-tokens or invalid pointers never materialize `&TokenBody`.
@@ -1367,9 +1362,23 @@ fn tokens(context: &SECURITY_SUBJECT_CONTEXT) -> (*mut DriverToken, *mut DriverT
 pub(crate) unsafe fn effective_body<'a>(
     context: *const SECURITY_SUBJECT_CONTEXT,
 ) -> Option<&'a TokenBody> {
-    // SAFETY: caller guarantees `context` is a readable captured subject context.
-    let (client, primary) = tokens(unsafe { &*context });
-    let ptr = if client.is_null() { primary } else { client };
+    let client_slot = context
+        .wrapping_byte_add(core::mem::offset_of!(SECURITY_SUBJECT_CONTEXT, ClientToken))
+        .cast::<*mut c_void>();
+    // SAFETY: `context` points to a readable captured `SECURITY_SUBJECT_CONTEXT`.
+    let client = unsafe { client_slot.read_unaligned() }.cast::<DriverToken>();
+    let ptr = if client.is_null() {
+        let primary_slot = context
+            .wrapping_byte_add(core::mem::offset_of!(
+                SECURITY_SUBJECT_CONTEXT,
+                PrimaryToken
+            ))
+            .cast::<*mut c_void>();
+        // SAFETY: `context` points to a readable captured `SECURITY_SUBJECT_CONTEXT`.
+        unsafe { primary_slot.read_unaligned() }.cast::<DriverToken>()
+    } else {
+        client
+    };
     // SAFETY: `ptr` is null or a token kept referenced by `context`.
     match unsafe { DriverToken::classify(ptr) }? {
         TokenKind::Real(tb) => Some(tb),
@@ -1377,38 +1386,65 @@ pub(crate) unsafe fn effective_body<'a>(
     }
 }
 
-/// Capture the subject context of `thread` (optional) and `process` (or the
-/// current process when `None`) into `context`.
-pub(crate) fn capture_subject_context(
-    thread: Option<&crate::kcore::thread::Thread>,
-    proc_ref: Option<&process::Process>,
-    context: &mut SECURITY_SUBJECT_CONTEXT,
-) {
-    let (audit_id, primary) = match proc_ref {
-        Some(proc) => (crate::rt::usize_from_u64(proc.pid()), proc.primary_token()),
-        None => {
-            let cur = process::current_ptr();
-            if cur.is_null() {
-                (0, None)
-            } else {
-                // SAFETY: `cur` is the live running `Process` (`SafeBody`).
-                let proc = unsafe { &*cur };
-                (crate::rt::usize_from_u64(proc.pid()), proc.primary_token())
+/// Captured subject metadata ready to be written into a
+/// `SECURITY_SUBJECT_CONTEXT` without forming a Rust reference over caller
+/// storage.
+struct CapturedSubject {
+    audit_id: usize,
+    primary: Option<object::ObRef<TokenBody>>,
+    client: Option<impersonate::Worn>,
+}
+
+impl CapturedSubject {
+    /// Capture the subject context of `thread` (optional) and `proc_ref` (or
+    /// the current process when `None`).
+    fn capture(
+        thread: Option<&crate::kcore::thread::Thread>,
+        proc_ref: Option<&process::Process>,
+    ) -> Self {
+        let (audit_id, primary) = match proc_ref {
+            Some(proc) => (crate::rt::usize_from_u64(proc.pid()), proc.primary_token()),
+            None => {
+                let cur = process::current_ptr();
+                if cur.is_null() {
+                    (0, None)
+                } else {
+                    // SAFETY: `cur` is the live running `Process` (`SafeBody`).
+                    let proc = unsafe { &*cur };
+                    (crate::rt::usize_from_u64(proc.pid()), proc.primary_token())
+                }
             }
+        };
+        let client = thread.and_then(impersonate::reference);
+        Self {
+            audit_id,
+            primary,
+            client,
         }
-    };
-    let client = thread.and_then(impersonate::reference);
-    let client_ptr = match client {
-        Some(worn) => {
-            context.ImpersonationLevel = worn.level;
-            worn.token.into_typed_raw().cast()
-        }
-        None => core::ptr::null_mut(),
-    };
-    let primary_ptr = primary.map_or(core::ptr::null_mut(), |tok| tok.into_typed_raw().cast());
-    context.ProcessAuditId = audit_id as *mut c_void;
-    context.ClientToken = client_ptr;
-    context.PrimaryToken = primary_ptr;
+    }
+
+    /// Whether the effective token holds `SeChangeNotifyPrivilege` enabled.
+    fn has_traverse_privilege(&self) -> bool {
+        self.client
+            .as_ref()
+            .map(|w| &w.token)
+            .or(self.primary.as_ref())
+            .is_some_and(|tb| tb.privilege_enabled(SE_CHANGE_NOTIFY_PRIVILEGE))
+    }
+
+    /// Convert into raw ABI field values `(client_ptr, impersonation_level,
+    /// primary_ptr, audit_id_ptr)`, transferring token reference ownership
+    /// to the caller's `SECURITY_SUBJECT_CONTEXT`.
+    fn into_raw_fields(self) -> (*mut c_void, Option<u32>, *mut c_void, *mut c_void) {
+        let (client_ptr, level) = match self.client {
+            Some(worn) => (worn.token.into_typed_raw().cast(), Some(worn.level)),
+            None => (core::ptr::null_mut(), None),
+        };
+        let primary_ptr = self
+            .primary
+            .map_or(core::ptr::null_mut(), |tok| tok.into_typed_raw().cast());
+        (client_ptr, level, primary_ptr, self.audit_id as *mut c_void)
+    }
 }
 
 /// [`SeCaptureSubjectContextEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-secapturesubjectcontextex):
@@ -1423,12 +1459,43 @@ pub(crate) unsafe extern "C" fn SeCaptureSubjectContextEx(
     process: *mut process::Process,
     context: *mut SECURITY_SUBJECT_CONTEXT,
 ) {
-    // SAFETY: per the contract, `thread`, `process`, and `context` are valid or null.
+    // SAFETY: per the contract, `thread` is null or a live `Thread`.
     let th = (!thread.is_null()).then(|| unsafe { &*thread });
-    // SAFETY: per the contract.
+    // SAFETY: per the contract, `process` is null or a live `Process`.
     let pr = (!process.is_null()).then(|| unsafe { &*process });
-    // SAFETY: per the contract; `ImpersonationLevel` is preserved when no client token.
-    capture_subject_context(th, pr, unsafe { &mut *context });
+    let (client_ptr, level, primary_ptr, audit_id) =
+        CapturedSubject::capture(th, pr).into_raw_fields();
+    if let Some(level) = level {
+        let level_slot = context
+            .wrapping_byte_add(core::mem::offset_of!(
+                SECURITY_SUBJECT_CONTEXT,
+                ImpersonationLevel
+            ))
+            .cast::<u32>();
+        // SAFETY: per the contract, `context` is writable for a `SECURITY_SUBJECT_CONTEXT`.
+        unsafe { level_slot.write_unaligned(level) };
+    }
+    let audit_slot = context
+        .wrapping_byte_add(core::mem::offset_of!(
+            SECURITY_SUBJECT_CONTEXT,
+            ProcessAuditId
+        ))
+        .cast::<*mut c_void>();
+    // SAFETY: per the contract, `context` is writable for a `SECURITY_SUBJECT_CONTEXT`.
+    unsafe { audit_slot.write_unaligned(audit_id) };
+    let client_slot = context
+        .wrapping_byte_add(core::mem::offset_of!(SECURITY_SUBJECT_CONTEXT, ClientToken))
+        .cast::<*mut c_void>();
+    // SAFETY: per the contract, `context` is writable for a `SECURITY_SUBJECT_CONTEXT`.
+    unsafe { client_slot.write_unaligned(client_ptr) };
+    let primary_slot = context
+        .wrapping_byte_add(core::mem::offset_of!(
+            SECURITY_SUBJECT_CONTEXT,
+            PrimaryToken
+        ))
+        .cast::<*mut c_void>();
+    // SAFETY: per the contract, `context` is writable for a `SECURITY_SUBJECT_CONTEXT`.
+    unsafe { primary_slot.write_unaligned(primary_ptr) };
 }
 
 /// [`SeCaptureSubjectContext`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-secapturesubjectcontext):
@@ -1444,18 +1511,64 @@ pub(crate) unsafe extern "C" fn SeCaptureSubjectContext(context: *mut SECURITY_S
     let cur = crate::kcore::thread::current();
     // SAFETY: `cur` is null only before threading starts; otherwise a live `Thread`.
     let th = (!cur.is_null()).then(|| unsafe { &*cur });
-    // SAFETY: per the contract.
-    capture_subject_context(th, None, unsafe { &mut *context });
+    let (client_ptr, level, primary_ptr, audit_id) =
+        CapturedSubject::capture(th, None).into_raw_fields();
+    if let Some(level) = level {
+        let level_slot = context
+            .wrapping_byte_add(core::mem::offset_of!(
+                SECURITY_SUBJECT_CONTEXT,
+                ImpersonationLevel
+            ))
+            .cast::<u32>();
+        // SAFETY: per the contract, `context` is writable for a `SECURITY_SUBJECT_CONTEXT`.
+        unsafe { level_slot.write_unaligned(level) };
+    }
+    let audit_slot = context
+        .wrapping_byte_add(core::mem::offset_of!(
+            SECURITY_SUBJECT_CONTEXT,
+            ProcessAuditId
+        ))
+        .cast::<*mut c_void>();
+    // SAFETY: per the contract, `context` is writable for a `SECURITY_SUBJECT_CONTEXT`.
+    unsafe { audit_slot.write_unaligned(audit_id) };
+    let client_slot = context
+        .wrapping_byte_add(core::mem::offset_of!(SECURITY_SUBJECT_CONTEXT, ClientToken))
+        .cast::<*mut c_void>();
+    // SAFETY: per the contract, `context` is writable for a `SECURITY_SUBJECT_CONTEXT`.
+    unsafe { client_slot.write_unaligned(client_ptr) };
+    let primary_slot = context
+        .wrapping_byte_add(core::mem::offset_of!(
+            SECURITY_SUBJECT_CONTEXT,
+            PrimaryToken
+        ))
+        .cast::<*mut c_void>();
+    // SAFETY: per the contract, `context` is writable for a `SECURITY_SUBJECT_CONTEXT`.
+    unsafe { primary_slot.write_unaligned(primary_ptr) };
 }
 
 /// Release token references held by a captured `SECURITY_SUBJECT_CONTEXT`.
 ///
 /// # Safety
-/// `context` was filled by [`capture_subject_context`] and not released since.
-pub(crate) unsafe fn release_subject_context(context: &mut SECURITY_SUBJECT_CONTEXT) {
-    let (client, primary) = tokens(context);
-    context.PrimaryToken = core::ptr::null_mut();
-    context.ClientToken = core::ptr::null_mut();
+/// `context` was filled by `SeCaptureSubjectContext` / `create_access_state`
+/// and not released since.
+unsafe fn release_subject_context(context: *mut SECURITY_SUBJECT_CONTEXT) {
+    let client_slot = context
+        .wrapping_byte_add(core::mem::offset_of!(SECURITY_SUBJECT_CONTEXT, ClientToken))
+        .cast::<*mut c_void>();
+    let primary_slot = context
+        .wrapping_byte_add(core::mem::offset_of!(
+            SECURITY_SUBJECT_CONTEXT,
+            PrimaryToken
+        ))
+        .cast::<*mut c_void>();
+    // SAFETY: `context` points to a readable captured `SECURITY_SUBJECT_CONTEXT`.
+    let client = unsafe { client_slot.read_unaligned() };
+    // SAFETY: `context` points to a readable captured `SECURITY_SUBJECT_CONTEXT`.
+    let primary = unsafe { primary_slot.read_unaligned() };
+    // SAFETY: `context` is writable; clears `PrimaryToken` before releasing its ref.
+    unsafe { primary_slot.write_unaligned(core::ptr::null_mut()) };
+    // SAFETY: `context` is writable; clears `ClientToken` before releasing its ref.
+    unsafe { client_slot.write_unaligned(core::ptr::null_mut()) };
     if !primary.is_null() {
         // SAFETY: releases the primary token reference held by `context`.
         unsafe { object::dereference(primary.cast()) };
@@ -1474,9 +1587,7 @@ pub(crate) unsafe fn release_subject_context(context: &mut SECURITY_SUBJECT_CONT
 /// released since.
 pub(crate) unsafe extern "C" fn SeReleaseSubjectContext(context: *mut SECURITY_SUBJECT_CONTEXT) {
     // SAFETY: per the contract.
-    let ctx = unsafe { &mut *context };
-    // SAFETY: per the contract.
-    unsafe { release_subject_context(ctx) };
+    unsafe { release_subject_context(context) };
 }
 
 /// [`SeLockSubjectContext`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-selocksubjectcontext):
@@ -1490,8 +1601,11 @@ pub(crate) unsafe extern "C" fn SeReleaseSubjectContext(context: *mut SECURITY_S
 /// `context` is a captured subject context.
 pub(crate) unsafe extern "C" fn SeLockSubjectContext(context: *mut SECURITY_SUBJECT_CONTEXT) {
     enter_critical_region();
-    // SAFETY: per the contract.
-    if !tokens(unsafe { &*context }).0.is_null() {
+    let client_slot = context
+        .wrapping_byte_add(core::mem::offset_of!(SECURITY_SUBJECT_CONTEXT, ClientToken))
+        .cast::<*mut c_void>();
+    // SAFETY: per the contract, `context` points to a readable `SECURITY_SUBJECT_CONTEXT`.
+    if !unsafe { client_slot.read_unaligned() }.is_null() {
         enter_critical_region();
     }
 }
@@ -1503,20 +1617,23 @@ pub(crate) unsafe extern "C" fn SeLockSubjectContext(context: *mut SECURITY_SUBJ
 /// `context` is a captured subject context the calling thread locked.
 pub(crate) unsafe extern "C" fn SeUnlockSubjectContext(context: *mut SECURITY_SUBJECT_CONTEXT) {
     leave_critical_region();
-    // SAFETY: per the contract.
-    if !tokens(unsafe { &*context }).0.is_null() {
+    let client_slot = context
+        .wrapping_byte_add(core::mem::offset_of!(SECURITY_SUBJECT_CONTEXT, ClientToken))
+        .cast::<*mut c_void>();
+    // SAFETY: per the contract, `context` points to a readable `SECURITY_SUBJECT_CONTEXT`.
+    if !unsafe { client_slot.read_unaligned() }.is_null() {
         leave_critical_region();
     }
 }
 
-/// Initialize an [`ACCESS_STATE`] and [`AUX_ACCESS_DATA`] pair for an open
-/// requesting `desired` access.
-pub(crate) fn create_access_state(
-    state: &mut core::mem::MaybeUninit<ACCESS_STATE>,
-    aux: &mut core::mem::MaybeUninit<AUX_ACCESS_DATA>,
+/// Populate all non-address-linked fields of zeroed `st` and `ax` for an open
+/// requesting `desired` access, capturing the calling thread's subject context.
+fn populate_access_state(
+    st: &mut ACCESS_STATE,
+    ax: &mut AUX_ACCESS_DATA,
     desired: u32,
     mapping: Option<GENERIC_MAPPING>,
-) -> NTSTATUS {
+) {
     let id = allocate_luid();
     let desired = match mapping {
         Some(mapping) => nk_security::access::map_generic(
@@ -1530,26 +1647,22 @@ pub(crate) fn create_access_state(
         ),
         None => desired,
     };
-    *state = core::mem::MaybeUninit::zeroed();
-    // SAFETY: all-zero `ACCESS_STATE` is a valid POD representation.
-    let st = unsafe { state.assume_init_mut() };
-    *aux = core::mem::MaybeUninit::zeroed();
-    // SAFETY: all-zero `AUX_ACCESS_DATA` is a valid POD representation.
-    let ax = unsafe { aux.assume_init_mut() };
-    st.AuxData = core::ptr::from_mut(ax).cast();
     let cur = crate::kcore::thread::current();
     // SAFETY: `cur` is null only before threading starts; otherwise a live `Thread`.
     let th = (!cur.is_null()).then(|| unsafe { &*cur });
-    capture_subject_context(th, None, &mut st.SubjectSecurityContext);
-    // SAFETY: `st.SubjectSecurityContext` was just captured above and holds live token refs.
-    let has_traverse = unsafe { effective_body(&raw const st.SubjectSecurityContext) }
-        .is_some_and(|tb| tb.privilege_enabled(SE_CHANGE_NOTIFY_PRIVILEGE));
-    if has_traverse {
+    let subject = CapturedSubject::capture(th, None);
+    if subject.has_traverse_privilege() {
         st.Flags = TOKEN_HAS_TRAVERSE_PRIVILEGE;
     }
+    let (client_ptr, level, primary_ptr, audit_id) = subject.into_raw_fields();
+    if let Some(level) = level {
+        st.SubjectSecurityContext.ImpersonationLevel = level;
+    }
+    st.SubjectSecurityContext.ProcessAuditId = audit_id;
+    st.SubjectSecurityContext.ClientToken = client_ptr;
+    st.SubjectSecurityContext.PrimaryToken = primary_ptr;
     st.RemainingDesiredAccess = desired;
     st.OriginalDesiredAccess = desired;
-    ax.PrivilegesUsed = (&raw mut st.Privileges).cast();
     #[expect(
         clippy::cast_possible_truncation,
         reason = "extracts low 32 bits of 64-bit operation LUID into LUID::LowPart"
@@ -1562,6 +1675,25 @@ pub(crate) fn create_access_state(
     if let Some(mapping) = mapping {
         ax.GenericMapping = mapping;
     }
+}
+
+/// Initialize an [`ACCESS_STATE`] and [`AUX_ACCESS_DATA`] pair for an open
+/// requesting `desired` access.
+pub(crate) fn create_access_state(
+    state: &mut core::mem::MaybeUninit<ACCESS_STATE>,
+    aux: &mut core::mem::MaybeUninit<AUX_ACCESS_DATA>,
+    desired: u32,
+    mapping: Option<GENERIC_MAPPING>,
+) -> NTSTATUS {
+    *state = core::mem::MaybeUninit::zeroed();
+    // SAFETY: all-zero `ACCESS_STATE` is a valid POD representation.
+    let st = unsafe { state.assume_init_mut() };
+    *aux = core::mem::MaybeUninit::zeroed();
+    // SAFETY: all-zero `AUX_ACCESS_DATA` is a valid POD representation.
+    let ax = unsafe { aux.assume_init_mut() };
+    populate_access_state(st, ax, desired, mapping);
+    st.AuxData = core::ptr::from_mut(ax).cast();
+    ax.PrivilegesUsed = (&raw mut st.Privileges).cast();
     STATUS_SUCCESS
 }
 
@@ -1591,13 +1723,26 @@ pub(crate) unsafe extern "C" fn SeCreateAccessState(
         // SAFETY: caller guarantees non-null `mapping` points to a readable `GENERIC_MAPPING`.
         unsafe { mapping.read_unaligned() }
     });
-    // SAFETY: per the contract.
-    create_access_state(
-        unsafe { &mut *state.cast::<core::mem::MaybeUninit<ACCESS_STATE>>() },
-        unsafe { &mut *aux.cast::<core::mem::MaybeUninit<AUX_ACCESS_DATA>>() },
-        desired,
-        mapping,
-    )
+    let mut local_state = core::mem::MaybeUninit::<ACCESS_STATE>::zeroed();
+    // SAFETY: all-zero `ACCESS_STATE` is a valid POD representation.
+    let st = unsafe { local_state.assume_init_mut() };
+    let mut local_aux = core::mem::MaybeUninit::<AUX_ACCESS_DATA>::zeroed();
+    // SAFETY: all-zero `AUX_ACCESS_DATA` is a valid POD representation.
+    let ax = unsafe { local_aux.assume_init_mut() };
+    populate_access_state(st, ax, desired, mapping);
+    st.AuxData = aux.cast();
+    ax.PrivilegesUsed = state
+        .wrapping_byte_add(core::mem::offset_of!(ACCESS_STATE, Privileges))
+        .cast();
+    // SAFETY: `local_state` is fully initialized above.
+    let st_val = unsafe { local_state.assume_init() };
+    // SAFETY: `local_aux` is fully initialized above.
+    let ax_val = unsafe { local_aux.assume_init() };
+    // SAFETY: per the contract, `state` is writable for an `ACCESS_STATE`.
+    unsafe { state.write_unaligned(st_val) };
+    // SAFETY: per the contract, `aux` is writable for an `AUX_ACCESS_DATA`.
+    unsafe { aux.write_unaligned(ax_val) };
+    STATUS_SUCCESS
 }
 
 /// Release resources and subject context owned by an initialized [`ACCESS_STATE`].
@@ -1606,9 +1751,12 @@ pub(crate) unsafe extern "C" fn SeCreateAccessState(
 /// `state` was initialized by [`create_access_state`] and not deleted since.
 pub(crate) unsafe fn delete_access_state(state: &mut ACCESS_STATE) {
     let aux = state.AuxData.cast::<AUX_ACCESS_DATA>();
-    if state.PrivilegesAllocated != 0 {
-        // SAFETY: `aux` is valid when `PrivilegesAllocated` is set.
-        let used = unsafe { (*aux).PrivilegesUsed };
+    if state.PrivilegesAllocated != 0 && !aux.is_null() {
+        let used_slot = aux
+            .wrapping_byte_add(core::mem::offset_of!(AUX_ACCESS_DATA, PrivilegesUsed))
+            .cast::<*mut nk_ntabi::se::PRIVILEGE_SET>();
+        // SAFETY: `aux` is readable when `PrivilegesAllocated` is set.
+        let used = unsafe { used_slot.read_unaligned() };
         // SAFETY: `used` is a pool block allocated for `state` when `PrivilegesAllocated` is set.
         unsafe { pool::free_checked(used.cast()) };
     }
@@ -1619,17 +1767,23 @@ pub(crate) unsafe fn delete_access_state(state: &mut ACCESS_STATE) {
         }
     }
     if !aux.is_null() {
-        // SAFETY: non-null `aux` is a valid `AUX_ACCESS_DATA`.
-        let new_sd = unsafe { (*aux).NewSecurityDescriptor };
+        let new_sd_slot = aux
+            .wrapping_byte_add(core::mem::offset_of!(
+                AUX_ACCESS_DATA,
+                NewSecurityDescriptor
+            ))
+            .cast::<*mut c_void>();
+        // SAFETY: non-null `aux` is a readable `AUX_ACCESS_DATA`.
+        let new_sd = unsafe { new_sd_slot.read_unaligned() };
         if !new_sd.is_null() {
             // SAFETY: non-null `NewSecurityDescriptor` is a pool block owned by `aux`.
             unsafe { pool::free_checked(new_sd) };
             // SAFETY: non-null `aux` is writable.
-            unsafe { (*aux).NewSecurityDescriptor = core::ptr::null_mut() };
+            unsafe { new_sd_slot.write_unaligned(core::ptr::null_mut()) };
         }
     }
     // SAFETY: `SubjectSecurityContext` was captured in `create_access_state` and not yet released.
-    unsafe { release_subject_context(&mut state.SubjectSecurityContext) };
+    unsafe { release_subject_context(&raw mut state.SubjectSecurityContext) };
 }
 
 /// `SeDeleteAccessState`: end an access state from
@@ -1645,10 +1799,59 @@ pub(crate) unsafe fn delete_access_state(state: &mut ACCESS_STATE) {
     note = "NT export shim; interior code must call `security::token::delete_access_state`"
 )]
 pub(crate) unsafe extern "C" fn SeDeleteAccessState(state: *mut ACCESS_STATE) {
-    // SAFETY: per the contract.
-    let st = unsafe { &mut *state };
-    // SAFETY: per the contract.
-    unsafe { delete_access_state(st) };
+    let aux_slot = state
+        .wrapping_byte_add(core::mem::offset_of!(ACCESS_STATE, AuxData))
+        .cast::<*mut c_void>();
+    // SAFETY: per the contract, `state` is a readable `ACCESS_STATE` from `SeCreateAccessState`.
+    let aux = unsafe { aux_slot.read_unaligned() }.cast::<AUX_ACCESS_DATA>();
+    let privs_alloc_slot = state
+        .wrapping_byte_add(core::mem::offset_of!(ACCESS_STATE, PrivilegesAllocated))
+        .cast::<u8>();
+    // SAFETY: per the contract, `state` is a readable `ACCESS_STATE`.
+    if unsafe { privs_alloc_slot.read() } != 0 && !aux.is_null() {
+        let used_slot = aux
+            .wrapping_byte_add(core::mem::offset_of!(AUX_ACCESS_DATA, PrivilegesUsed))
+            .cast::<*mut nk_ntabi::se::PRIVILEGE_SET>();
+        // SAFETY: `aux` is readable when `PrivilegesAllocated` is set.
+        let used = unsafe { used_slot.read_unaligned() };
+        // SAFETY: `used` is a pool block allocated for `state` when `PrivilegesAllocated` is set.
+        unsafe { pool::free_checked(used.cast()) };
+    }
+    for name_off in [
+        core::mem::offset_of!(ACCESS_STATE, ObjectName),
+        core::mem::offset_of!(ACCESS_STATE, ObjectTypeName),
+    ] {
+        let buf_slot = state
+            .wrapping_byte_add(name_off + core::mem::offset_of!(UNICODE_STRING, Buffer))
+            .cast::<*mut u16>();
+        // SAFETY: `buf_slot` points to `state.ObjectName.Buffer` or `state.ObjectTypeName.Buffer`.
+        let buffer = unsafe { buf_slot.read_unaligned() };
+        if !buffer.is_null() {
+            // SAFETY: non-null object/type name buffer is a pool block owned by `state`.
+            unsafe { pool::free_checked(buffer.cast()) };
+        }
+    }
+    if !aux.is_null() {
+        let new_sd_slot = aux
+            .wrapping_byte_add(core::mem::offset_of!(
+                AUX_ACCESS_DATA,
+                NewSecurityDescriptor
+            ))
+            .cast::<*mut c_void>();
+        // SAFETY: non-null `aux` is a readable `AUX_ACCESS_DATA`.
+        let new_sd = unsafe { new_sd_slot.read_unaligned() };
+        if !new_sd.is_null() {
+            // SAFETY: non-null `NewSecurityDescriptor` is a pool block owned by `aux`.
+            unsafe { pool::free_checked(new_sd) };
+            // SAFETY: non-null `aux` is writable.
+            unsafe { new_sd_slot.write_unaligned(core::ptr::null_mut()) };
+        }
+    }
+    let subject = state
+        .wrapping_byte_add(core::mem::offset_of!(ACCESS_STATE, SubjectSecurityContext))
+        .cast::<SECURITY_SUBJECT_CONTEXT>();
+    // SAFETY: `subject` was captured in `SeCreateAccessState` and has not been released.
+    unsafe { release_subject_context(subject) };
 }
 
 /// Pool tag of what a token query hands out, Windows' own (`Se  `).

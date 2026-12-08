@@ -386,19 +386,27 @@ unsafe extern "C" fn create(volume: *mut DEVICE_OBJECT, request: *mut IRP) -> NT
             drop(state);
             return complete(&req, STATUS_ACCESS_DENIED, 0);
         }
+        // SAFETY: `file` is live for the create request.
+        let Some(mut file_view) = (unsafe { share::SharePtr::try_from_raw(file) }) else {
+            drop(state);
+            return complete(&req, STATUS_INVALID_PARAMETER, 0);
+        };
         if state.open_count > 0 {
-            // SAFETY: `file` is uniquely owned by this create request while `Vcb::state` is locked.
-            let file_mut = unsafe { &mut *file };
-            let st =
-                share::check_share_access(desired, share_mode, file_mut, &mut state.share, true);
+            let mut counts_view = share::SharePtr::from_mut(&mut state.share);
+            let st = share::check_share_access(
+                desired,
+                share_mode,
+                &mut file_view,
+                &mut counts_view,
+                true,
+            );
             if !nt_success(st) {
                 drop(state);
                 return complete(&req, st, 0);
             }
         } else {
-            // SAFETY: `file` is uniquely owned by this create request while `Vcb::state` is locked.
-            let file_mut = unsafe { &mut *file };
-            share::set_share_access(desired, share_mode, file_mut, &mut state.share);
+            let mut counts_view = share::SharePtr::from_mut(&mut state.share);
+            share::set_share_access(desired, share_mode, &mut file_view, &mut counts_view);
         }
         state.open_count += 1;
     }
@@ -436,8 +444,10 @@ unsafe extern "C" fn cleanup(volume: *mut DEVICE_OBJECT, request: *mut IRP) -> N
         let mut state = unsafe { (*vcb).state.lock() };
         if state.open_count > 0 {
             // SAFETY: `file` is live for the cleanup request.
-            let file_ref = unsafe { &*file };
-            share::remove_share_access(file_ref, &mut state.share);
+            if let Some(file_view) = unsafe { share::SharePtr::try_from_raw(file) } {
+                let mut counts_view = share::SharePtr::from_mut(&mut state.share);
+                share::remove_share_access(&file_view, &mut counts_view);
+            }
             state.open_count -= 1;
         }
         if state.locked_by == file {

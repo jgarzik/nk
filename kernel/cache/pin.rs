@@ -478,15 +478,6 @@ fn with_clustering_off<R>(on: bool, f: impl FnOnce() -> R) -> R {
     crate::kcore::seh::drop_on_unwind(guard, |_| f())
 }
 
-/// The arguments a file system gives a map or pin: the file offset.
-///
-/// # Safety
-/// `offset` is readable.
-unsafe fn read_offset(offset: *const i64) -> u64 {
-    // SAFETY: per the contract.
-    unsafe { offset.read_unaligned() }.cast_unsigned()
-}
-
 /// What `CcMapData` is entered as: the fourth argument is the flags,
 /// the fifth where the handle goes, the sixth where the buffer does.
 ///
@@ -514,7 +505,7 @@ unsafe extern "C" fn nk_cc_map_data(
     // SAFETY: `file` is a live cached `FILE_OBJECT` from `CcMapData`.
     let scm = unsafe { cached(file, "CcMapData") };
     // SAFETY: `offset` is a readable `LARGE_INTEGER` pointer from `CcMapData`.
-    let off = unsafe { read_offset(offset) };
+    let off = unsafe { offset.read_unaligned() }.cast_unsigned();
     if flags & MAP_WAIT == 0 {
         // SAFETY: `buffer_out` is writable per contract (CcPinFileData clears it first).
         unsafe { buffer_out.write(0) };
@@ -942,7 +933,7 @@ unsafe extern "C" fn nk_cc_pin_read(
     // SAFETY: `file` is a live cached `FILE_OBJECT` from `CcPinRead`.
     let scm = unsafe { cached(file, "CcPinRead") };
     // SAFETY: `offset` is a readable `LARGE_INTEGER` pointer from `CcPinRead`.
-    let off = unsafe { read_offset(offset) };
+    let off = unsafe { offset.read_unaligned() }.cast_unsigned();
     let r = pin_range_any(scm, off, length, flags, Use::ReadWrite, "CcPinRead");
     // SAFETY: `context` is the live caller frame from `nk_with_caller_context`.
     match unsafe { or_raise(context, r) } {
@@ -1058,7 +1049,7 @@ unsafe extern "C" fn nk_cc_pin_mapped_data(
         ));
     }
     // SAFETY: `offset` is a readable `LARGE_INTEGER` pointer from `CcPinMappedData`.
-    let off = unsafe { read_offset(offset) };
+    let off = unsafe { offset.read_unaligned() }.cast_unsigned();
     let r = pin_range_any(scm, off, length, flags, Use::ReadWrite, "CcPinMappedData");
     // SAFETY: `context` is the live caller frame from `nk_with_caller_context`.
     match unsafe { or_raise(context, r) } {
@@ -1111,7 +1102,7 @@ unsafe extern "C" fn nk_cc_prepare_pin_write(
     // SAFETY: `file` is a live cached `FILE_OBJECT` from `CcPreparePinWrite`.
     let scm = unsafe { cached(file, "CcPreparePinWrite") };
     // SAFETY: `offset` is a readable `LARGE_INTEGER` pointer from `CcPreparePinWrite`.
-    let off = unsafe { read_offset(offset) };
+    let off = unsafe { offset.read_unaligned() }.cast_unsigned();
     if flags & PIN_CALLER_TRACKS_DIRTY_DATA != 0 {
         // Matching Windows `CcPreparePinWrite` (`flags & 0x20`): map the
         // range without creating a BCB or acquiring a BCB resource so the
@@ -1123,28 +1114,30 @@ unsafe extern "C" fn nk_cc_prepare_pin_write(
         let Some((mapped, buffer)) = (unsafe { or_raise(context, map_res) }) else {
             return 0;
         };
-        if flags & PIN_NO_READ == 0 {
-            let mode = if flags & PIN_WAIT != 0 {
-                Resident::WillOverwrite
-            } else {
-                Resident::NoIo
-            };
-            match cache::make_resident(buffer, length as usize, mode) {
-                Ok(true) => {}
-                Ok(false) => return 0,
-                Err(status) => {
-                    drop(mapped);
-                    // SAFETY: `context` is the live caller frame from `nk_with_caller_context`.
-                    unsafe { or_raise::<()>(context, Err(status)) };
-                    return 0;
+        let prep_res = seh::drop_on_unwind(Cell::new(Some(mapped)), |slot| {
+            if flags & PIN_NO_READ == 0 {
+                let mode = if flags & PIN_WAIT != 0 {
+                    Resident::WillOverwrite
+                } else {
+                    Resident::NoIo
+                };
+                match cache::make_resident(buffer, length as usize, mode) {
+                    Ok(true) => {}
+                    Ok(false) => return Ok(None),
+                    Err(status) => return Err(status),
                 }
             }
-        }
-        if zero {
-            // SAFETY: `buffer` is a mapped cache view of at least `length` writable bytes.
-            unsafe { core::ptr::write_bytes(buffer as *mut u8, 0, length as usize) };
-        }
-        let handle = mapped.into_driver_handle();
+            if zero {
+                // SAFETY: `buffer` is a mapped cache view of at least `length` writable bytes.
+                unsafe { core::ptr::write_bytes(buffer as *mut u8, 0, length as usize) };
+            }
+            let handle = slot.take().expect("MappedHandle held").into_driver_handle();
+            Ok(Some(handle))
+        });
+        // SAFETY: `context` is the live caller frame from `nk_with_caller_context`.
+        let Some(handle) = (unsafe { or_raise(context, prep_res) }) else {
+            return 0;
+        };
         // SAFETY: `bcb_out` is a writable output pointer from `CcPreparePinWrite`.
         unsafe { bcb_out.write(handle) };
         // SAFETY: `buffer_out` is a writable output pointer from `CcPreparePinWrite`.

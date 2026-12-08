@@ -261,41 +261,58 @@ impl FileLockGlobal {
 static FILE_LOCK_SPIN: SpinLock<FileLockGlobal> =
     SpinLock::new(Rank::TableLeaf, FileLockGlobal::new());
 
-/// Read `FILE_LOCK.LockInformation` as `Option<&LockRecord>`.
+/// Read `FILE_LOCK.LockInformation` as `Option<&'a LockRecord>`.
+///
+/// # Safety
+/// `lock` is a live initialized `FILE_LOCK` whose record stays live for `'a`.
 #[inline]
-fn record_of(lock: &FILE_LOCK) -> Option<&LockRecord> {
-    let raw = lock.LockInformation.load(Ordering::Acquire);
+unsafe fn record_of<'a>(lock: *const FILE_LOCK) -> Option<&'a LockRecord> {
+    let slot_ptr = lock
+        .wrapping_byte_add(core::mem::offset_of!(FILE_LOCK, LockInformation))
+        .cast::<AtomicPtr<c_void>>();
+    // SAFETY: `lock` is a live initialized `FILE_LOCK`; `LockInformation` is a
+    // pointer-aligned `AtomicPtr<c_void>`.
+    let raw = unsafe { &*slot_ptr }.load(Ordering::Acquire);
     // SAFETY: non-null `LockInformation` points to a `PoolBox`-allocated `LockRecord`
     // live while `lock` stays initialized.
     unsafe { raw.cast::<LockRecord>().as_ref() }
 }
 
 /// Return or lazily allocate the [`LockRecord`] for `lock`.
-fn ensure_record(lock: &FILE_LOCK) -> Result<&LockRecord, NTSTATUS> {
-    let slot = &lock.LockInformation;
+///
+/// # Safety
+/// `lock` is a live initialized `FILE_LOCK` whose record stays live for `'a`.
+unsafe fn ensure_record<'a>(lock: *mut FILE_LOCK) -> Result<&'a LockRecord, NTSTATUS> {
+    let slot_ptr = lock
+        .wrapping_byte_add(core::mem::offset_of!(FILE_LOCK, LockInformation))
+        .cast::<AtomicPtr<c_void>>();
+    // SAFETY: `lock` is a live initialized `FILE_LOCK`; `LockInformation` is a
+    // pointer-aligned `AtomicPtr<c_void>`.
+    let slot = unsafe { &*slot_ptr };
     let cur = slot.load(Ordering::Acquire);
-    if !cur.is_null() {
-        // SAFETY: `cur` points to a `PoolBox`-allocated `LockRecord` live while `lock` is initialized.
-        return Ok(unsafe { &*cur.cast::<LockRecord>() });
-    }
-    let fresh_box = PoolBox::try_new(TAG_FILE_LOCK, LockRecord::new())?;
-    let fresh = fresh_box.into_raw().cast::<c_void>();
-    match slot.compare_exchange(
-        core::ptr::null_mut(),
-        fresh,
-        Ordering::AcqRel,
-        Ordering::Acquire,
-    ) {
-        // SAFETY: `fresh` was just allocated by `PoolBox::try_new` and published into `lock`.
-        Ok(_) => Ok(unsafe { &*fresh.cast::<LockRecord>() }),
-        Err(existing) => {
-            // Lost the race; drop our extra allocation and use `existing`.
-            // SAFETY: `fresh` was never published.
-            drop(unsafe { PoolBox::from_raw(fresh.cast::<LockRecord>()) });
-            // SAFETY: `existing` was published by a concurrent `ensure_record` on `lock`.
-            Ok(unsafe { &*existing.cast::<LockRecord>() })
+    let rec_ptr = if !cur.is_null() {
+        cur
+    } else {
+        let fresh_box = PoolBox::try_new(TAG_FILE_LOCK, LockRecord::new())?;
+        let fresh = fresh_box.into_raw().cast::<c_void>();
+        match slot.compare_exchange(
+            core::ptr::null_mut(),
+            fresh,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => fresh,
+            Err(existing) => {
+                // Lost the race; drop our extra allocation and use `existing`.
+                // SAFETY: `fresh` was never published.
+                drop(unsafe { PoolBox::from_raw(fresh.cast::<LockRecord>()) });
+                existing
+            }
         }
-    }
+    };
+    // SAFETY: `rec_ptr` points to a published `PoolBox`-allocated `LockRecord`
+    // live while `lock` remains initialized.
+    Ok(unsafe { &*rec_ptr.cast::<LockRecord>() })
 }
 
 /// Atomically claim exclusive ownership of an armed waiting lock IRP.
@@ -310,42 +327,6 @@ unsafe fn claim_waiting_irp(g: &mut FileLockGlobal, irp_ptr: *mut IRP) -> bool {
     } else {
         false
     }
-}
-
-/// Mark `irp_ptr` pending and install [`cancel_lock_irp`].
-///
-/// # Safety
-/// Caller holds `FILE_LOCK_SPIN`; `irp_ptr` is live.
-unsafe fn arm_waiting_irp(
-    g: &mut FileLockGlobal,
-    lock_id: u64,
-    complete_cb: *mut c_void,
-    context: *mut c_void,
-    irp_ptr: *mut IRP,
-) -> Result<bool, NTSTATUS> {
-    g.insert_armed(ArmedLockIrp {
-        irp_addr: irp_ptr as usize,
-        lock_id,
-        complete_cb,
-        context,
-    })?;
-    // SAFETY: caller holds `FILE_LOCK_SPIN` and `irp_ptr` is a live IRP.
-    let loc = unsafe { (*irp_ptr).CurrentStackLocation };
-    if !loc.is_null() {
-        // SAFETY: `loc` is the non-null current `IO_STACK_LOCATION` of `irp_ptr`.
-        unsafe { (*loc).Control |= SL_PENDING_RETURNED };
-    }
-    // SAFETY: `irp_ptr` is live and `FILE_LOCK_SPIN` serializes arming with cancellation.
-    let installed = unsafe { crate::io::irp::install_cancel_routine(irp_ptr, cancel_lock_irp) };
-    if installed == crate::io::irp::CancelInstall::AlreadyCancelled {
-        if !loc.is_null() {
-            // SAFETY: `loc` is the non-null current `IO_STACK_LOCATION` of `irp_ptr`.
-            unsafe { (*loc).Control &= !SL_PENDING_RETURNED };
-        }
-        g.remove_armed(irp_ptr as usize);
-        return Ok(false);
-    }
-    Ok(true)
 }
 
 /// IRP cancel routine for blocked byte-range lock requests.
@@ -444,94 +425,6 @@ unsafe fn complete_lock_irp_raw(
     }
 }
 
-/// Promote any FIFO waiting locks on `rec_id` that no longer conflict with
-/// granted locks in `state.table`, returning them to be completed after
-/// releasing all spin locks.
-///
-/// # Safety
-/// Caller holds `rec.state` (`Rank::FsRtlLock`) and `lock` is live.
-unsafe fn promote_waiters(
-    lock: *mut FILE_LOCK,
-    rec_id: u64,
-    state: &mut LockState,
-) -> Vec<(WaitingLock, NTSTATUS)> {
-    let mut granted = Vec::new();
-    {
-        let mut g = FILE_LOCK_SPIN.lock();
-        let mut queue = g.take_waiters(rec_id);
-        let mut i = 0;
-        while i < queue.len() {
-            let w = queue[i];
-            if !state
-                .table
-                .conflicts(w.range.start, w.range.length, w.range.exclusive)
-            {
-                // SAFETY: `w.irp` was armed under `FILE_LOCK_SPIN`.
-                if unsafe { claim_waiting_irp(&mut g, w.irp) } {
-                    queue.remove(i);
-                    let st = match state.table.try_insert_unchecked(w.range) {
-                        Ok(()) => STATUS_SUCCESS,
-                        Err(_) => STATUS_INSUFFICIENT_RESOURCES,
-                    };
-                    if crate::rt::try_push(&mut granted, (w, st)).is_err() {
-                        // OOM pushing onto local completion batch: cannot hold
-                        // the claimed IRP; keep going (waiter already claimed).
-                        // Pre-reserving below prevents this in practice.
-                    }
-                    continue;
-                }
-            }
-            i += 1;
-        }
-        g.put_waiters(rec_id, queue);
-    }
-    // SAFETY: `lock` is live; keep `FastIoIsQuestionable` accurate.
-    unsafe { (*lock).FastIoIsQuestionable = u8::from(!state.table.is_empty()) };
-    granted
-}
-
-/// Invoke `FILE_LOCK.UnlockRoutine` (if registered) for each unlocked range, and
-/// complete any newly promoted waiting lock IRPs outside all spin locks.
-///
-/// # Safety
-/// `lock` is live; `promoted` IRPs are exclusively owned by caller.
-unsafe fn finish_unlock_and_wake(
-    lock: *const FILE_LOCK,
-    context: *mut c_void,
-    unlocked: &[RangeLock],
-    promoted: Vec<(WaitingLock, NTSTATUS)>,
-) {
-    // SAFETY: `lock` is a live initialized `FILE_LOCK`.
-    let unlock_cb = unsafe { (*lock).UnlockRoutine };
-    seh::drop_on_unwind(
-        core::cell::RefCell::new(promoted.into_iter()),
-        |promoted_iter| {
-            if !unlock_cb.is_null() {
-                for &r in unlocked {
-                    let mut info = FileLockInfo::from_range(r);
-                    // SAFETY: invoking driver's unlock notification outside spin locks through SEH.
-                    unsafe {
-                        seh::call(
-                            unlock_cb.addr(),
-                            [context.addr(), (&raw mut info).addr(), 0, 0],
-                            &Guard::Nothing,
-                        );
-                    }
-                }
-            }
-            loop {
-                let Some((w, st)) = promoted_iter.borrow_mut().next() else {
-                    break;
-                };
-                // SAFETY: `w.irp` was claimed under `FILE_LOCK_SPIN`; `w.complete_cb` was captured from `w.file_lock`.
-                unsafe {
-                    let _ = complete_lock_irp_raw(w.complete_cb, w.context, w.irp, st);
-                }
-            }
-        },
-    );
-}
-
 /// [`FsRtlInitializeFileLock`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtlinitializefilelock):
 /// initialize `FILE_LOCK` callbacks and clear its lock record.
 ///
@@ -565,12 +458,11 @@ unsafe fn uninit_file_lock(lock: *mut FILE_LOCK) {
     if lock.is_null() {
         return;
     }
+    let slot_ptr = lock
+        .wrapping_byte_add(core::mem::offset_of!(FILE_LOCK, LockInformation))
+        .cast::<AtomicPtr<c_void>>();
     // SAFETY: `lock` is a live initialized `FILE_LOCK` with exclusive teardown access.
-    let raw = unsafe {
-        (*lock)
-            .LockInformation
-            .swap(core::ptr::null_mut(), Ordering::AcqRel)
-    };
+    let raw = unsafe { &*slot_ptr }.swap(core::ptr::null_mut(), Ordering::AcqRel);
     if raw.is_null() {
         return;
     }
@@ -696,7 +588,7 @@ unsafe fn private_lock(
     }
 
     // SAFETY: `lock` is a live initialized `FILE_LOCK`.
-    let outcome = match ensure_record(unsafe { &*lock }) {
+    let outcome = match unsafe { ensure_record(lock) } {
         Err(st) => Outcome::Complete(st),
         Ok(rec) => {
             let mut st = rec.state.lock();
@@ -718,29 +610,46 @@ unsafe fn private_lock(
                     let mut g = FILE_LOCK_SPIN.lock();
                     if g.reserve_waiter(lock_id).is_err() {
                         Outcome::Complete(STATUS_INSUFFICIENT_RESOURCES)
+                    } else if let Err(oom) = g.insert_armed(ArmedLockIrp {
+                        irp_addr: irp_ptr as usize,
+                        lock_id,
+                        complete_cb,
+                        context,
+                    }) {
+                        Outcome::Complete(oom)
                     } else {
-                        // SAFETY: holding `FILE_LOCK_SPIN` and `irp_ptr` is owned by us.
-                        match unsafe {
-                            arm_waiting_irp(&mut g, lock_id, complete_cb, context, irp_ptr)
-                        } {
-                            Err(oom) => Outcome::Complete(oom),
-                            Ok(false) => Outcome::Complete(STATUS_CANCELLED),
-                            Ok(true) => {
-                                let w = WaitingLock {
-                                    range: entry,
-                                    irp: irp_ptr,
-                                    context,
-                                    complete_cb,
-                                };
-                                match g.push_waiter_reserved(lock_id, w) {
-                                    Ok(()) => Outcome::Pended,
-                                    Err(oom) => {
-                                        // SAFETY: `irp_ptr` was just armed above under `FILE_LOCK_SPIN`.
-                                        if unsafe { claim_waiting_irp(&mut g, irp_ptr) } {
-                                            Outcome::Complete(oom)
-                                        } else {
-                                            Outcome::Pended
-                                        }
+                        // SAFETY: holding `FILE_LOCK_SPIN` and `irp_ptr` is a live IRP.
+                        let loc = unsafe { (*irp_ptr).CurrentStackLocation };
+                        if !loc.is_null() {
+                            // SAFETY: `loc` is the non-null current `IO_STACK_LOCATION` of `irp_ptr`.
+                            unsafe { (*loc).Control |= SL_PENDING_RETURNED };
+                        }
+                        // SAFETY: `irp_ptr` is live and `FILE_LOCK_SPIN` serializes arming with cancellation.
+                        let installed = unsafe {
+                            crate::io::irp::install_cancel_routine(irp_ptr, cancel_lock_irp)
+                        };
+                        if installed == crate::io::irp::CancelInstall::AlreadyCancelled {
+                            if !loc.is_null() {
+                                // SAFETY: `loc` is the non-null current `IO_STACK_LOCATION` of `irp_ptr`.
+                                unsafe { (*loc).Control &= !SL_PENDING_RETURNED };
+                            }
+                            g.remove_armed(irp_ptr as usize);
+                            Outcome::Complete(STATUS_CANCELLED)
+                        } else {
+                            let w = WaitingLock {
+                                range: entry,
+                                irp: irp_ptr,
+                                context,
+                                complete_cb,
+                            };
+                            match g.push_waiter_reserved(lock_id, w) {
+                                Ok(()) => Outcome::Pended,
+                                Err(oom) => {
+                                    // SAFETY: `irp_ptr` was just armed above under `FILE_LOCK_SPIN`.
+                                    if unsafe { claim_waiting_irp(&mut g, irp_ptr) } {
+                                        Outcome::Complete(oom)
+                                    } else {
+                                        Outcome::Pended
                                     }
                                 }
                             }
@@ -885,13 +794,15 @@ pub(crate) unsafe extern "C" fn FsRtlProcessFileLock(
                 let len = unsafe { len_ptr.read_unaligned() }.cast_unsigned();
                 // SAFETY: `lock` is a live initialized `FILE_LOCK`.
                 unsafe {
-                    unlock_single(
+                    unlock(
                         lock,
-                        file_obj.addr(),
-                        byte_offset,
-                        len,
-                        process.addr(),
-                        key,
+                        UnlockOp::Single {
+                            file_addr: file_obj.addr(),
+                            start: byte_offset,
+                            length: len,
+                            proc_addr: process.addr(),
+                            key,
+                        },
                         context,
                     )
                 }
@@ -899,11 +810,31 @@ pub(crate) unsafe extern "C" fn FsRtlProcessFileLock(
         }
         IRP_MN_UNLOCK_ALL => {
             // SAFETY: `lock` is a live initialized `FILE_LOCK`.
-            unsafe { unlock_matching(lock, file_obj.addr(), process.addr(), None, context) }
+            unsafe {
+                unlock(
+                    lock,
+                    UnlockOp::Matching {
+                        file_addr: file_obj.addr(),
+                        proc_addr: process.addr(),
+                        key: None,
+                    },
+                    context,
+                )
+            }
         }
         IRP_MN_UNLOCK_ALL_BY_KEY => {
             // SAFETY: `lock` is a live initialized `FILE_LOCK`.
-            unsafe { unlock_matching(lock, file_obj.addr(), process.addr(), Some(key), context) }
+            unsafe {
+                unlock(
+                    lock,
+                    UnlockOp::Matching {
+                        file_addr: file_obj.addr(),
+                        proc_addr: process.addr(),
+                        key: Some(key),
+                    },
+                    context,
+                )
+            }
         }
         _ => STATUS_INVALID_PARAMETER,
     };
@@ -915,15 +846,19 @@ pub(crate) unsafe extern "C" fn FsRtlProcessFileLock(
 
 /// Check whether a read or write of `[start, start + length)` by `(proc_addr, key)`
 /// is allowed by `lock` (acquires only this file's per-record lock).
-fn check_access_range(
-    lock: &FILE_LOCK,
+///
+/// # Safety
+/// `lock` is a live initialized `FILE_LOCK`.
+unsafe fn check_access_range(
+    lock: *const FILE_LOCK,
     start: u64,
     length: u64,
     key: u32,
     proc_addr: usize,
     is_write: bool,
 ) -> bool {
-    let Some(rec) = record_of(lock) else {
+    // SAFETY: `lock` is a live initialized `FILE_LOCK`.
+    let Some(rec) = (unsafe { record_of(lock) }) else {
         return true;
     };
     if length == 0 {
@@ -953,14 +888,16 @@ pub(crate) unsafe extern "C" fn FsRtlCheckLockForReadAccess(
     let p = loc.parameters();
     let process = irp::requestor_process(&view);
     // SAFETY: `lock` is a live initialized `FILE_LOCK`.
-    u8::from(check_access_range(
-        unsafe { &*lock },
-        p[2],
-        u64::from(param_u32(p[0])),
-        param_u32(p[1]),
-        process.addr(),
-        false,
-    ))
+    u8::from(unsafe {
+        check_access_range(
+            lock,
+            p[2],
+            u64::from(param_u32(p[0])),
+            param_u32(p[1]),
+            process.addr(),
+            false,
+        )
+    })
 }
 
 /// [`FsRtlCheckLockForWriteAccess`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtlchecklockforwriteaccess).
@@ -982,14 +919,16 @@ pub(crate) unsafe extern "C" fn FsRtlCheckLockForWriteAccess(
     let p = loc.parameters();
     let process = irp::requestor_process(&view);
     // SAFETY: `lock` is a live initialized `FILE_LOCK`.
-    u8::from(check_access_range(
-        unsafe { &*lock },
-        p[2],
-        u64::from(param_u32(p[0])),
-        param_u32(p[1]),
-        process.addr(),
-        true,
-    ))
+    u8::from(unsafe {
+        check_access_range(
+            lock,
+            p[2],
+            u64::from(param_u32(p[0])),
+            param_u32(p[1]),
+            process.addr(),
+            true,
+        )
+    })
 }
 
 /// [`FsRtlCheckLockForOplockRequest`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtlchecklockforoplockrequest):
@@ -1004,8 +943,8 @@ pub(crate) unsafe extern "C" fn FsRtlCheckLockForOplockRequest(
     if lock.is_null() {
         return 1;
     }
-    // SAFETY: per the contract.
-    let Some(rec) = record_of(unsafe { &*lock }) else {
+    // SAFETY: `lock` is a live initialized `FILE_LOCK`.
+    let Some(rec) = (unsafe { record_of(lock) }) else {
         return 1;
     };
     let st = rec.state.lock();
@@ -1036,14 +975,7 @@ pub(crate) unsafe extern "C" fn FsRtlFastCheckLockForRead(
     // SAFETY: `length` is a non-null readable byte-length pointer from the caller.
     let l = unsafe { length.read_unaligned() }.cast_unsigned();
     // SAFETY: `lock` is a live initialized `FILE_LOCK`.
-    u8::from(check_access_range(
-        unsafe { &*lock },
-        s,
-        l,
-        key,
-        process.addr(),
-        false,
-    ))
+    u8::from(unsafe { check_access_range(lock, s, l, key, process.addr(), false) })
 }
 
 /// [`FsRtlFastCheckLockForWrite`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtlfastchecklockforwrite).
@@ -1066,14 +998,7 @@ pub(crate) unsafe extern "C" fn FsRtlFastCheckLockForWrite(
     // SAFETY: `length` is a non-null readable byte-length pointer from the caller.
     let l = unsafe { length.read_unaligned() }.cast_unsigned();
     // SAFETY: `lock` is a live initialized `FILE_LOCK`.
-    u8::from(check_access_range(
-        unsafe { &*lock },
-        s,
-        l,
-        key,
-        process.addr(),
-        true,
-    ))
+    u8::from(unsafe { check_access_range(lock, s, l, key, process.addr(), true) })
 }
 
 /// [`FsRtlAreThereWaitingFileLocks`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtlaretherewaitingfilelocks):
@@ -1085,8 +1010,8 @@ pub(crate) unsafe extern "C" fn FsRtlAreThereWaitingFileLocks(lock: *mut FILE_LO
     if lock.is_null() {
         return 0;
     }
-    // SAFETY: per the contract.
-    let Some(rec) = record_of(unsafe { &*lock }) else {
+    // SAFETY: `lock` is a live initialized `FILE_LOCK`.
+    let Some(rec) = (unsafe { record_of(lock) }) else {
         return 0;
     };
     let g = FILE_LOCK_SPIN.lock();
@@ -1108,8 +1033,8 @@ pub(crate) unsafe extern "C" fn FsRtlAreThereCurrentOrInProgressFileLocks(
     if unsafe { (*lock).LockRequestsInProgress } != 0 {
         return 1;
     }
-    // SAFETY: per the contract.
-    let Some(rec) = record_of(unsafe { &*lock }) else {
+    // SAFETY: `lock` is a live initialized `FILE_LOCK`.
+    let Some(rec) = (unsafe { record_of(lock) }) else {
         return 0;
     };
     let st = rec.state.lock();
@@ -1120,76 +1045,147 @@ pub(crate) unsafe extern "C" fn FsRtlAreThereCurrentOrInProgressFileLocks(
     u8::from(g.has_waiters(rec.id))
 }
 
-/// Unlock a single byte-range lock matching `(start, length, file_addr, proc_addr, key)`.
-///
-/// # Safety
-/// `lock` is a live initialized `FILE_LOCK`.
-unsafe fn unlock_single(
-    lock: *mut FILE_LOCK,
-    file_addr: usize,
-    start: u64,
-    length: u64,
-    proc_addr: usize,
-    key: u32,
-    context: *mut c_void,
-) -> NTSTATUS {
-    // SAFETY: `lock` is a non-null initialized `FILE_LOCK`.
-    let Some(rec) = record_of(unsafe { &*lock }) else {
-        return STATUS_RANGE_NOT_LOCKED;
-    };
-    let (removed, promoted) = {
-        let mut st = rec.state.lock();
-        let Some(removed) = st
-            .table
-            .unlock_single(start, length, file_addr, proc_addr, key)
-        else {
-            return STATUS_RANGE_NOT_LOCKED;
-        };
-        // SAFETY: holding `rec.state`.
-        let w = unsafe { promote_waiters(lock, rec.id, &mut st) };
-        (removed, w)
-    };
-    // SAFETY: outside all spin locks.
-    unsafe { finish_unlock_and_wake(lock, context, &[removed], promoted) };
-    STATUS_SUCCESS
+/// Byte-range unlock operation selector for [`unlock`].
+enum UnlockOp {
+    Single {
+        file_addr: usize,
+        start: u64,
+        length: u64,
+        proc_addr: usize,
+        key: u32,
+    },
+    Matching {
+        file_addr: usize,
+        proc_addr: usize,
+        key: Option<u32>,
+    },
 }
 
-/// Unlock all byte-range locks matching `(file_addr, proc_addr, key)`.
+/// Unlocked byte ranges to pass to `FILE_LOCK.UnlockRoutine` without heap
+/// allocation on the single-range path.
+enum UnlockedRanges {
+    One(RangeLock),
+    Many(Vec<RangeLock>),
+}
+
+impl UnlockedRanges {
+    fn as_slice(&self) -> &[RangeLock] {
+        match self {
+            Self::One(r) => core::slice::from_ref(r),
+            Self::Many(v) => v.as_slice(),
+        }
+    }
+}
+
+/// Unlock one or more byte-range locks, promote any unblocked FIFO waiting lock
+/// IRPs, invoke `FILE_LOCK.UnlockRoutine` (if registered), and complete promoted
+/// IRPs outside all spin locks.
 ///
 /// # Safety
 /// `lock` is a live initialized `FILE_LOCK`.
-unsafe fn unlock_matching(
-    lock: *mut FILE_LOCK,
-    file_addr: usize,
-    proc_addr: usize,
-    key: Option<u32>,
-    context: *mut c_void,
-) -> NTSTATUS {
+unsafe fn unlock(lock: *mut FILE_LOCK, op: UnlockOp, context: *mut c_void) -> NTSTATUS {
     // SAFETY: `lock` is a non-null initialized `FILE_LOCK`.
-    let Some(rec) = record_of(unsafe { &*lock }) else {
+    let Some(rec) = (unsafe { record_of(lock) }) else {
         return STATUS_RANGE_NOT_LOCKED;
     };
-    // SAFETY: `lock` is live; avoid allocating an unlocked-ranges vector when
-    // no `UnlockRoutine` callback is registered.
-    let has_unlock_cb = !unsafe { (*lock).UnlockRoutine }.is_null();
+    // SAFETY: `lock` is a live initialized `FILE_LOCK`.
+    let unlock_cb = unsafe { (*lock).UnlockRoutine };
     let (unlocked, promoted) = {
         let mut st = rec.state.lock();
-        let mut removed = Vec::new();
-        let any = st.table.unlock_matching(
-            file_addr,
-            proc_addr,
-            key,
-            has_unlock_cb.then_some(&mut removed),
-        );
-        if !any {
-            return STATUS_RANGE_NOT_LOCKED;
+        let unlocked = match op {
+            UnlockOp::Single {
+                file_addr,
+                start,
+                length,
+                proc_addr,
+                key,
+            } => {
+                let Some(removed) = st
+                    .table
+                    .unlock_single(start, length, file_addr, proc_addr, key)
+                else {
+                    return STATUS_RANGE_NOT_LOCKED;
+                };
+                UnlockedRanges::One(removed)
+            }
+            UnlockOp::Matching {
+                file_addr,
+                proc_addr,
+                key,
+            } => {
+                let mut removed = Vec::new();
+                let any = st.table.unlock_matching(
+                    file_addr,
+                    proc_addr,
+                    key,
+                    (!unlock_cb.is_null()).then_some(&mut removed),
+                );
+                if !any {
+                    return STATUS_RANGE_NOT_LOCKED;
+                }
+                UnlockedRanges::Many(removed)
+            }
+        };
+        let mut granted = Vec::new();
+        {
+            let mut g = FILE_LOCK_SPIN.lock();
+            let mut queue = g.take_waiters(rec.id);
+            let mut i = 0;
+            while i < queue.len() {
+                let w = queue[i];
+                if !st
+                    .table
+                    .conflicts(w.range.start, w.range.length, w.range.exclusive)
+                {
+                    // SAFETY: `w.irp` was armed under `FILE_LOCK_SPIN`.
+                    if unsafe { claim_waiting_irp(&mut g, w.irp) } {
+                        queue.remove(i);
+                        let status = match st.table.try_insert_unchecked(w.range) {
+                            Ok(()) => STATUS_SUCCESS,
+                            Err(_) => STATUS_INSUFFICIENT_RESOURCES,
+                        };
+                        if crate::rt::try_push(&mut granted, (w, status)).is_err() {
+                            // OOM pushing onto local completion batch: cannot hold
+                            // the claimed IRP; keep going (waiter already claimed).
+                        }
+                        continue;
+                    }
+                }
+                i += 1;
+            }
+            g.put_waiters(rec.id, queue);
         }
-        // SAFETY: holding `rec.state`.
-        let w = unsafe { promote_waiters(lock, rec.id, &mut st) };
-        (removed, w)
+        // SAFETY: `lock` is live; keep `FastIoIsQuestionable` accurate.
+        unsafe { (*lock).FastIoIsQuestionable = u8::from(!st.table.is_empty()) };
+        (unlocked, granted)
     };
-    // SAFETY: outside all spin locks.
-    unsafe { finish_unlock_and_wake(lock, context, &unlocked, promoted) };
+    seh::drop_on_unwind(
+        core::cell::RefCell::new(promoted.into_iter()),
+        |promoted_iter| {
+            if !unlock_cb.is_null() {
+                for &r in unlocked.as_slice() {
+                    let mut info = FileLockInfo::from_range(r);
+                    // SAFETY: invoking driver's unlock notification outside spin locks through SEH.
+                    unsafe {
+                        seh::call(
+                            unlock_cb.addr(),
+                            [context.addr(), (&raw mut info).addr(), 0, 0],
+                            &Guard::Nothing,
+                        );
+                    }
+                }
+            }
+            loop {
+                let Some((w, status)) = promoted_iter.borrow_mut().next() else {
+                    break;
+                };
+                // SAFETY: `w.irp` was claimed under `FILE_LOCK_SPIN`; `w.complete_cb` was captured from `lock`.
+                unsafe {
+                    let _ = complete_lock_irp_raw(w.complete_cb, w.context, w.irp, status);
+                }
+            }
+        },
+    );
     STATUS_SUCCESS
 }
 
@@ -1215,7 +1211,19 @@ pub(crate) unsafe extern "C" fn FsRtlFastUnlockSingle(
     // SAFETY: `length` is a non-null readable byte-length pointer from the caller.
     let l = unsafe { length.read_unaligned() }.cast_unsigned();
     // SAFETY: `lock` is a live initialized `FILE_LOCK`.
-    unsafe { unlock_single(lock, file.addr(), s, l, process.addr(), key, context) }
+    unsafe {
+        unlock(
+            lock,
+            UnlockOp::Single {
+                file_addr: file.addr(),
+                start: s,
+                length: l,
+                proc_addr: process.addr(),
+                key,
+            },
+            context,
+        )
+    }
 }
 
 /// [`FsRtlFastUnlockAll`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtlfastunlockall).
@@ -1232,7 +1240,17 @@ pub(crate) unsafe extern "C" fn FsRtlFastUnlockAll(
         return STATUS_RANGE_NOT_LOCKED;
     }
     // SAFETY: `lock` is a live initialized `FILE_LOCK`.
-    unsafe { unlock_matching(lock, file.addr(), process.addr(), None, context) }
+    unsafe {
+        unlock(
+            lock,
+            UnlockOp::Matching {
+                file_addr: file.addr(),
+                proc_addr: process.addr(),
+                key: None,
+            },
+            context,
+        )
+    }
 }
 
 /// [`FsRtlFastUnlockAllByKey`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtlfastunlockallbykey).
@@ -1250,7 +1268,17 @@ pub(crate) unsafe extern "C" fn FsRtlFastUnlockAllByKey(
         return STATUS_RANGE_NOT_LOCKED;
     }
     // SAFETY: `lock` is a live initialized `FILE_LOCK`.
-    unsafe { unlock_matching(lock, file.addr(), process.addr(), Some(key), context) }
+    unsafe {
+        unlock(
+            lock,
+            UnlockOp::Matching {
+                file_addr: file.addr(),
+                proc_addr: process.addr(),
+                key: Some(key),
+            },
+            context,
+        )
+    }
 }
 
 /// [`FsRtlGetNextFileLock`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtlgetnextfilelock):
@@ -1266,8 +1294,8 @@ pub(crate) unsafe extern "C" fn FsRtlGetNextFileLock(
     if lock.is_null() {
         return core::ptr::null_mut();
     }
-    // SAFETY: per caller contract.
-    let Some(rec) = record_of(unsafe { &*lock }) else {
+    // SAFETY: `lock` is a live initialized `FILE_LOCK`.
+    let Some(rec) = (unsafe { record_of(lock) }) else {
         return core::ptr::null_mut();
     };
     let mut st = rec.state.lock();

@@ -5,4 +5,4 @@ scenario: x86_64
 fails: io.close.cleanup-then-close
 file: kernel/io/file/parse.rs
 replace:         unsafe { cleanup(object.cast()) };
-with:         unsafe { cleanup(object.cast()) }; let _ = request(object.cast(), IRP_MJ_CLOSE, [0; 4]).and_then(|irp| submit(object.cast(), irp));
+with:         unsafe { cleanup(object.cast()) }; let _ = unsafe { request(object.cast(), IRP_MJ_CLOSE, [0; 4]) }.and_then(|irp| unsafe { submit(object.cast(), irp) });

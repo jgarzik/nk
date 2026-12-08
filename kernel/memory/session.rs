@@ -378,127 +378,112 @@ pub(crate) fn fault(va: u64, user_mode: bool) -> Option<Result<(), NTSTATUS>> {
 /// Map `section` into the calling process's session address space.
 fn map_view_in_session_space(
     section: &super::section::Section,
-    mapped_base: &mut core::mem::MaybeUninit<usize>,
-    view_size: &mut usize,
+    req_size: usize,
     offset: u64,
-) -> NTSTATUS {
-    let req_size = *view_size as u64;
-    let res = (|| -> Result<(u64, usize), NTSTATUS> {
-        if !arch::session_space_supported() {
-            return Err(STATUS_NOT_SUPPORTED);
-        }
-        let Some(sess) = crate::process::session::current_session_ref() else {
-            return Err(STATUS_NOT_MAPPED_VIEW);
-        };
-        let Some((max_size, initial_commit)) = view::section_info(section) else {
-            return Err(STATUS_INVALID_PARAMETER);
-        };
-        if offset >= max_size {
-            return Err(STATUS_INVALID_VIEW_SIZE);
-        }
-        let remaining = max_size - offset;
-        let map_bytes = if req_size == 0 {
-            remaining
-        } else {
-            let Some(aligned) = req_size.checked_next_multiple_of(PAGE_SIZE as u64) else {
-                return Err(STATUS_INVALID_VIEW_SIZE);
-            };
-            if aligned > remaining {
-                return Err(STATUS_INVALID_VIEW_SIZE);
-            }
-            aligned
-        };
-        let pages = crate::rt::usize_from_u64(map_bytes / PAGE_SIZE as u64);
-        if pages == 0 {
-            return Err(STATUS_INVALID_VIEW_SIZE);
-        }
-        let first_page = offset / PAGE_SIZE as u64;
-
-        // SAFETY: `section` is a live `SafeBody` `SECTION_TYPE` object; take a reference for the view.
-        let held_section = unsafe { ObRef::new_typed(core::ptr::from_ref(section).cast_mut()) };
-        let pdpt = sess.pdpt;
-        let base = {
-            let mut views = sess.views.lock();
-            let Some(base) = views.va.take(pages, PAGE_SIZE as u64) else {
-                return Err(STATUS_INSUFFICIENT_RESOURCES);
-            };
-            base
-        };
-
-        // Share and map initial committed pages outside `SessionViews` lock (`ARCH-C3`):
-        // `base` is privately reserved in `views.va` and not yet published.
-        let rollback_mapped = |count: usize| {
-            for j in 0..count {
-                if let Some(prev_pa) = unmap_session_page(pdpt, base + (j * PAGE_SIZE) as u64) {
-                    // SAFETY: freshly mapped unpublished view.
-                    unsafe {
-                        view::section_unshare_frame(
-                            held_section.as_ptr(),
-                            first_page + j as u64,
-                            prev_pa,
-                        );
-                    }
-                }
-            }
-            sess.views.lock().va.give_back(base, pages);
-        };
-
-        if initial_commit {
-            for i in 0..pages {
-                // SAFETY: `held_section` pins the section object.
-                let pa = match unsafe {
-                    view::section_share_frame(held_section.as_ptr(), first_page + i as u64)
-                } {
-                    Ok(pa) => pa,
-                    Err(st) => {
-                        rollback_mapped(i);
-                        return Err(st);
-                    }
-                };
-                if map_session_page(pdpt, base + (i * PAGE_SIZE) as u64, pa, Prot::RW).is_err() {
-                    // SAFETY: `pa` was just shared above and never mapped.
-                    unsafe {
-                        view::section_unshare_frame(
-                            held_section.as_ptr(),
-                            first_page + i as u64,
-                            pa,
-                        );
-                    }
-                    rollback_mapped(i);
-                    return Err(STATUS_INSUFFICIENT_RESOURCES);
-                }
-            }
-            arch::mapping_sync();
-        }
-
-        {
-            let mut views = sess.views.lock();
-            if views.mappings.try_reserve(1).is_err() {
-                drop(views);
-                if initial_commit {
-                    rollback_mapped(pages);
-                } else {
-                    sess.views.lock().va.give_back(base, pages);
-                }
-                return Err(STATUS_INSUFFICIENT_RESOURCES);
-            }
-            views.mappings.push(SessionView {
-                base,
-                pages,
-                section: held_section,
-                first_page,
-            });
-        }
-        Ok((base, pages * PAGE_SIZE))
-    })();
-    match res {
-        Ok((base, size)) => {
-            mapped_base.write(crate::rt::usize_from_u64(base));
-            *view_size = size;
-            STATUS_SUCCESS
-        }
-        Err(st) => st,
+) -> Result<(u64, usize), NTSTATUS> {
+    let req_size = req_size as u64;
+    if !arch::session_space_supported() {
+        return Err(STATUS_NOT_SUPPORTED);
     }
+    let Some(sess) = crate::process::session::current_session_ref() else {
+        return Err(STATUS_NOT_MAPPED_VIEW);
+    };
+    let Some((max_size, initial_commit)) = view::section_info(section) else {
+        return Err(STATUS_INVALID_PARAMETER);
+    };
+    if offset >= max_size {
+        return Err(STATUS_INVALID_VIEW_SIZE);
+    }
+    let remaining = max_size - offset;
+    let map_bytes = if req_size == 0 {
+        remaining
+    } else {
+        let Some(aligned) = req_size.checked_next_multiple_of(PAGE_SIZE as u64) else {
+            return Err(STATUS_INVALID_VIEW_SIZE);
+        };
+        if aligned > remaining {
+            return Err(STATUS_INVALID_VIEW_SIZE);
+        }
+        aligned
+    };
+    let pages = crate::rt::usize_from_u64(map_bytes / PAGE_SIZE as u64);
+    if pages == 0 {
+        return Err(STATUS_INVALID_VIEW_SIZE);
+    }
+    let first_page = offset / PAGE_SIZE as u64;
+
+    // SAFETY: `section` is a live `SafeBody` `SECTION_TYPE` object; take a reference for the view.
+    let held_section = unsafe { ObRef::new_typed(core::ptr::from_ref(section).cast_mut()) };
+    let pdpt = sess.pdpt;
+    let base = {
+        let mut views = sess.views.lock();
+        let Some(base) = views.va.take(pages, PAGE_SIZE as u64) else {
+            return Err(STATUS_INSUFFICIENT_RESOURCES);
+        };
+        base
+    };
+
+    // Share and map initial committed pages outside `SessionViews` lock (`ARCH-C3`):
+    // `base` is privately reserved in `views.va` and not yet published.
+    let rollback_mapped = |count: usize| {
+        for j in 0..count {
+            if let Some(prev_pa) = unmap_session_page(pdpt, base + (j * PAGE_SIZE) as u64) {
+                // SAFETY: freshly mapped unpublished view.
+                unsafe {
+                    view::section_unshare_frame(
+                        held_section.as_ptr(),
+                        first_page + j as u64,
+                        prev_pa,
+                    );
+                }
+            }
+        }
+        sess.views.lock().va.give_back(base, pages);
+    };
+
+    if initial_commit {
+        for i in 0..pages {
+            // SAFETY: `held_section` pins the section object.
+            let pa = match unsafe {
+                view::section_share_frame(held_section.as_ptr(), first_page + i as u64)
+            } {
+                Ok(pa) => pa,
+                Err(st) => {
+                    rollback_mapped(i);
+                    return Err(st);
+                }
+            };
+            if map_session_page(pdpt, base + (i * PAGE_SIZE) as u64, pa, Prot::RW).is_err() {
+                // SAFETY: `pa` was just shared above and never mapped.
+                unsafe {
+                    view::section_unshare_frame(held_section.as_ptr(), first_page + i as u64, pa);
+                }
+                rollback_mapped(i);
+                return Err(STATUS_INSUFFICIENT_RESOURCES);
+            }
+        }
+        arch::mapping_sync();
+    }
+
+    {
+        let mut views = sess.views.lock();
+        if views.mappings.try_reserve(1).is_err() {
+            drop(views);
+            if initial_commit {
+                rollback_mapped(pages);
+            } else {
+                sess.views.lock().va.give_back(base, pages);
+            }
+            return Err(STATUS_INSUFFICIENT_RESOURCES);
+        }
+        views.mappings.push(SessionView {
+            base,
+            pages,
+            section: held_section,
+            first_page,
+        });
+    }
+    Ok((base, pages * PAGE_SIZE))
 }
 
 /// [`MmMapViewInSessionSpaceEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-mmmapviewinsessionspaceex):
@@ -535,11 +520,18 @@ pub(crate) unsafe extern "C" fn MmMapViewInSessionSpaceEx(
     };
     // SAFETY: `section` is a live `SECTION_TYPE` body per caller contract.
     let sec = unsafe { &*section };
-    // SAFETY: `mapped_base` is a valid aligned writable output pointer per caller contract.
-    let base_out = unsafe { &mut *mapped_base.cast::<core::mem::MaybeUninit<usize>>() };
-    // SAFETY: `view_size` is a valid aligned readable/writable pointer per caller contract.
-    let size_inout = unsafe { &mut *view_size };
-    map_view_in_session_space(sec, base_out, size_inout, offset)
+    // SAFETY: `view_size` is a non-null readable kernel pointer per caller contract.
+    let req_size = unsafe { view_size.read_unaligned() };
+    match map_view_in_session_space(sec, req_size, offset) {
+        Ok((base, size)) => {
+            // SAFETY: `mapped_base` is a non-null writable kernel pointer per caller contract.
+            unsafe { mapped_base.write_unaligned(crate::rt::usize_from_u64(base) as *mut c_void) };
+            // SAFETY: `view_size` is a non-null writable kernel pointer per caller contract.
+            unsafe { view_size.write_unaligned(size) };
+            STATUS_SUCCESS
+        }
+        Err(st) => st,
+    }
 }
 
 /// [`MmMapViewInSessionSpace`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-mmmapviewinsessionspace).
@@ -559,11 +551,18 @@ pub(crate) unsafe extern "C" fn MmMapViewInSessionSpace(
     }
     // SAFETY: `section` is a live `SECTION_TYPE` body per caller contract.
     let sec = unsafe { &*section };
-    // SAFETY: `mapped_base` is a valid aligned writable output pointer per caller contract.
-    let base_out = unsafe { &mut *mapped_base.cast::<core::mem::MaybeUninit<usize>>() };
-    // SAFETY: `view_size` is a valid aligned readable/writable pointer per caller contract.
-    let size_inout = unsafe { &mut *view_size };
-    map_view_in_session_space(sec, base_out, size_inout, 0)
+    // SAFETY: `view_size` is a non-null readable kernel pointer per caller contract.
+    let req_size = unsafe { view_size.read_unaligned() };
+    match map_view_in_session_space(sec, req_size, 0) {
+        Ok((base, size)) => {
+            // SAFETY: `mapped_base` is a non-null writable kernel pointer per caller contract.
+            unsafe { mapped_base.write_unaligned(crate::rt::usize_from_u64(base) as *mut c_void) };
+            // SAFETY: `view_size` is a non-null writable kernel pointer per caller contract.
+            unsafe { view_size.write_unaligned(size) };
+            STATUS_SUCCESS
+        }
+        Err(st) => st,
+    }
 }
 
 /// [`MmUnmapViewInSessionSpace`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-mmunmapviewinsessionspace):
@@ -773,89 +772,78 @@ pub(crate) fn system_views_storage() -> (usize, usize) {
 /// Map `section` into global kernel system space.
 fn map_view_in_system_space(
     section: &super::section::Section,
-    mapped_base: &mut core::mem::MaybeUninit<usize>,
-    view_size: &mut usize,
-) -> NTSTATUS {
-    let req_size = *view_size as u64;
-    let res = (|| -> Result<(u64, usize), NTSTATUS> {
-        let Some((max_size, initial_commit)) = view::section_info(section) else {
-            return Err(STATUS_INVALID_PARAMETER);
+    req_size: usize,
+) -> Result<(u64, usize), NTSTATUS> {
+    let req_size = req_size as u64;
+    let Some((max_size, initial_commit)) = view::section_info(section) else {
+        return Err(STATUS_INVALID_PARAMETER);
+    };
+    let map_bytes = if req_size == 0 {
+        max_size
+    } else {
+        let Some(aligned) = req_size.checked_next_multiple_of(PAGE_SIZE as u64) else {
+            return Err(STATUS_INVALID_VIEW_SIZE);
         };
-        let map_bytes = if req_size == 0 {
-            max_size
-        } else {
-            let Some(aligned) = req_size.checked_next_multiple_of(PAGE_SIZE as u64) else {
-                return Err(STATUS_INVALID_VIEW_SIZE);
-            };
-            if aligned > max_size {
-                return Err(STATUS_INVALID_VIEW_SIZE);
-            }
-            aligned
-        };
-        let pages = crate::rt::usize_from_u64(map_bytes / PAGE_SIZE as u64);
-        if pages == 0 {
+        if aligned > max_size {
             return Err(STATUS_INVALID_VIEW_SIZE);
         }
-        // SAFETY: `section` is a live `SafeBody` kernel object.
-        let held_section = unsafe { ObRef::new_typed(core::ptr::from_ref(section).cast_mut()) };
-        let Some(base) = map::alloc_va(pages) else {
-            return Err(STATUS_INSUFFICIENT_RESOURCES);
-        };
-        for i in 0..pages {
-            let pa_opt = if initial_commit {
-                // SAFETY: `held_section` pins the section object.
-                match unsafe { view::section_share_frame(held_section.as_ptr(), i as u64) } {
-                    Ok(pa) => Some(pa),
-                    Err(st) => {
-                        // SAFETY: unpublished VA range with first `i` pages potentially mapped.
-                        unsafe {
-                            unmap_and_unshare_system_range(base, i, pages, held_section.as_ptr());
-                        }
-                        return Err(st);
-                    }
-                }
-            } else {
-                // `SEC_RESERVE`: map only pages already committed; leave the rest
-                // unmapped for demand resolution (`fault_system_view`).
-                view::section_share_if_committed(&held_section, i as u64)
-            };
-            if let Some(pa) = pa_opt
-                && map::map(base + (i * PAGE_SIZE) as u64, pa, 1, Prot::RW).is_err()
-            {
-                // SAFETY: `pa` was just shared above and never mapped.
-                unsafe { view::section_unshare_frame(held_section.as_ptr(), i as u64, pa) };
-                // SAFETY: unpublished VA range with `i` pages mapped so far.
-                unsafe { unmap_and_unshare_system_range(base, i, pages, held_section.as_ptr()) };
-                return Err(STATUS_INSUFFICIENT_RESOURCES);
-            }
-        }
-        {
-            let mut views = SYSTEM_VIEWS.lock();
-            if views.try_reserve(1).is_err() {
-                drop(views);
-                // SAFETY: unpublished VA range with `pages` pages potentially mapped.
-                unsafe {
-                    unmap_and_unshare_system_range(base, pages, pages, held_section.as_ptr());
-                }
-                return Err(STATUS_INSUFFICIENT_RESOURCES);
-            }
-            views.push(SystemView {
-                base,
-                pages,
-                section: held_section,
-            });
-            SYSTEM_VIEW_COUNT.store(views.len(), Ordering::Release);
-        }
-        Ok((base, pages * PAGE_SIZE))
-    })();
-    match res {
-        Ok((base, size)) => {
-            mapped_base.write(crate::rt::usize_from_u64(base));
-            *view_size = size;
-            STATUS_SUCCESS
-        }
-        Err(st) => st,
+        aligned
+    };
+    let pages = crate::rt::usize_from_u64(map_bytes / PAGE_SIZE as u64);
+    if pages == 0 {
+        return Err(STATUS_INVALID_VIEW_SIZE);
     }
+    // SAFETY: `section` is a live `SafeBody` kernel object.
+    let held_section = unsafe { ObRef::new_typed(core::ptr::from_ref(section).cast_mut()) };
+    let Some(base) = map::alloc_va(pages) else {
+        return Err(STATUS_INSUFFICIENT_RESOURCES);
+    };
+    for i in 0..pages {
+        let pa_opt = if initial_commit {
+            // SAFETY: `held_section` pins the section object.
+            match unsafe { view::section_share_frame(held_section.as_ptr(), i as u64) } {
+                Ok(pa) => Some(pa),
+                Err(st) => {
+                    // SAFETY: unpublished VA range with first `i` pages potentially mapped.
+                    unsafe {
+                        unmap_and_unshare_system_range(base, i, pages, held_section.as_ptr());
+                    }
+                    return Err(st);
+                }
+            }
+        } else {
+            // `SEC_RESERVE`: map only pages already committed; leave the rest
+            // unmapped for demand resolution (`fault_system_view`).
+            view::section_share_if_committed(&held_section, i as u64)
+        };
+        if let Some(pa) = pa_opt
+            && map::map(base + (i * PAGE_SIZE) as u64, pa, 1, Prot::RW).is_err()
+        {
+            // SAFETY: `pa` was just shared above and never mapped.
+            unsafe { view::section_unshare_frame(held_section.as_ptr(), i as u64, pa) };
+            // SAFETY: unpublished VA range with `i` pages mapped so far.
+            unsafe { unmap_and_unshare_system_range(base, i, pages, held_section.as_ptr()) };
+            return Err(STATUS_INSUFFICIENT_RESOURCES);
+        }
+    }
+    {
+        let mut views = SYSTEM_VIEWS.lock();
+        if views.try_reserve(1).is_err() {
+            drop(views);
+            // SAFETY: unpublished VA range with `pages` pages potentially mapped.
+            unsafe {
+                unmap_and_unshare_system_range(base, pages, pages, held_section.as_ptr());
+            }
+            return Err(STATUS_INSUFFICIENT_RESOURCES);
+        }
+        views.push(SystemView {
+            base,
+            pages,
+            section: held_section,
+        });
+        SYSTEM_VIEW_COUNT.store(views.len(), Ordering::Release);
+    }
+    Ok((base, pages * PAGE_SIZE))
 }
 
 /// [`MmMapViewInSystemSpace`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-mmmapviewinsystemspace):
@@ -874,11 +862,18 @@ pub(crate) unsafe extern "C" fn MmMapViewInSystemSpace(
     }
     // SAFETY: `section` is a live `SECTION_TYPE` body per caller contract.
     let sec = unsafe { &*section };
-    // SAFETY: `mapped_base` is a valid aligned writable output pointer per caller contract.
-    let base_out = unsafe { &mut *mapped_base.cast::<core::mem::MaybeUninit<usize>>() };
-    // SAFETY: `view_size` is a valid aligned readable/writable pointer per caller contract.
-    let size_inout = unsafe { &mut *view_size };
-    map_view_in_system_space(sec, base_out, size_inout)
+    // SAFETY: `view_size` is a non-null readable kernel pointer per caller contract.
+    let req_size = unsafe { view_size.read_unaligned() };
+    match map_view_in_system_space(sec, req_size) {
+        Ok((base, size)) => {
+            // SAFETY: `mapped_base` is a non-null writable kernel pointer per caller contract.
+            unsafe { mapped_base.write_unaligned(crate::rt::usize_from_u64(base) as *mut c_void) };
+            // SAFETY: `view_size` is a non-null writable kernel pointer per caller contract.
+            unsafe { view_size.write_unaligned(size) };
+            STATUS_SUCCESS
+        }
+        Err(st) => st,
+    }
 }
 
 /// `MmMapViewInSystemSpaceEx`: extended `MmMapViewInSystemSpace` accepting an
@@ -908,15 +903,23 @@ pub(crate) unsafe extern "C" fn MmMapViewInSystemSpaceEx(
     }
     // SAFETY: `section` is a live `SECTION_TYPE` body per caller contract.
     let sec = unsafe { &*section };
-    // SAFETY: `mapped_base` is a valid aligned writable output pointer per caller contract.
-    let base_out = unsafe { &mut *mapped_base.cast::<core::mem::MaybeUninit<usize>>() };
-    // SAFETY: `view_size` is a valid aligned readable/writable pointer per caller contract.
-    let size_inout = unsafe { &mut *view_size };
-    let st = map_view_in_system_space(sec, base_out, size_inout);
-    if !nk_ntabi::status::nt_success(st) && crate::debug::trace_miss() {
-        kprintln!("mm-miss: MmMapViewInSystemSpaceEx -> {st:#x}");
+    // SAFETY: `view_size` is a non-null readable kernel pointer per caller contract.
+    let req_size = unsafe { view_size.read_unaligned() };
+    match map_view_in_system_space(sec, req_size) {
+        Ok((base, size)) => {
+            // SAFETY: `mapped_base` is a non-null writable kernel pointer per caller contract.
+            unsafe { mapped_base.write_unaligned(crate::rt::usize_from_u64(base) as *mut c_void) };
+            // SAFETY: `view_size` is a non-null writable kernel pointer per caller contract.
+            unsafe { view_size.write_unaligned(size) };
+            STATUS_SUCCESS
+        }
+        Err(st) => {
+            if crate::debug::trace_miss() {
+                kprintln!("mm-miss: MmMapViewInSystemSpaceEx -> {st:#x}");
+            }
+            st
+        }
     }
-    st
 }
 
 /// Unmap `mapped_pages` pages starting at `base` in bounded 64-page chunks,

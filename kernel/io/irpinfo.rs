@@ -47,10 +47,10 @@ pub(crate) unsafe extern "C" fn IoGetPagingIoPriority(irp: *mut IRP) -> u32 {
     paging_io_priority(unsafe { DrvIrp::from_driver(irp) }.flags())
 }
 
-/// Compute `[base_prio, page, io]` priority info for `(view, file, thread)`.
+/// Compute `[base_prio, page, io]` priority info for `(view, file_has_ext, thread)`.
 fn retrieve_priority_info(
     view: Option<&DrvIrp<'_>>,
-    file: Option<&FILE_OBJECT>,
+    file_has_ext: impl FnOnce() -> bool,
     thread: Option<&crate::kcore::thread::Thread>,
 ) -> [u32; 3] {
     use nk_ntabi::thread::{
@@ -81,7 +81,7 @@ fn retrieve_priority_info(
         && view.flags() & IRP_PRIORITY != 0
     {
         io_priority_hint_of(view)
-    } else if file.is_some_and(|f| !f.FileObjectExtension.is_null()) {
+    } else if file_has_ext() {
         crate::debug::bugcheck(format_args!(
             "IoRetrievePriorityInfo: NK does not implement a file object's own priority"
         ));
@@ -145,11 +145,19 @@ pub(crate) unsafe extern "C" fn IoRetrievePriorityInfo(
 ) -> NTSTATUS {
     // SAFETY: per the contract.
     let view = unsafe { DrvIrp::try_from_driver(irp) };
-    // SAFETY: per the contract.
-    let file_ref = (!file.is_null()).then(|| unsafe { &*file });
+    let file_has_ext = || {
+        if file.is_null() {
+            return false;
+        }
+        let ext_slot = file
+            .wrapping_byte_add(core::mem::offset_of!(FILE_OBJECT, FileObjectExtension))
+            .cast::<*mut c_void>();
+        // SAFETY: caller guarantees non-null `file` is a live `FILE_OBJECT`.
+        !unsafe { ext_slot.read() }.is_null()
+    };
     // SAFETY: per the contract.
     let thread_ref = (!thread.is_null()).then(|| unsafe { &*thread });
-    let [base_prio, page, io] = retrieve_priority_info(view.as_ref(), file_ref, thread_ref);
+    let [base_prio, page, io] = retrieve_priority_info(view.as_ref(), file_has_ext, thread_ref);
     let base_slot = info.wrapping_add(1);
     // SAFETY: caller guarantees `info` points to a writable `IO_PRIORITY_INFO` (4 u32s).
     unsafe { base_slot.write_unaligned(base_prio) };
@@ -397,7 +405,7 @@ pub(crate) unsafe extern "C" fn IoApplyPriorityInfoThread(
     // SAFETY: `target` is null only before threading starts; otherwise a live `Thread`.
     let target_ref = (!target.is_null()).then(|| unsafe { &*target });
     if !output.is_null() {
-        let [base_prio, page, io] = retrieve_priority_info(None, None, target_ref);
+        let [base_prio, page, io] = retrieve_priority_info(None, || false, target_ref);
         // SAFETY: caller guarantees non-null `output` points to writable 16-byte `IO_PRIORITY_INFO`.
         unsafe { output.write_unaligned(16) };
         let base_slot = output.wrapping_add(1);
