@@ -612,11 +612,13 @@ fn hard_fault(
     // `block_owned` is intentionally not wrapped in `drop_on_unwind` across
     // `paging::page_read`: an in-flight read IRP references `(*block).mdl`,
     // `io_event`, and `iosb`, so freeing `block` on unwind would be a UAF.
-    let (io_event_ptr, iosb_ptr) = {
-        // SAFETY: `block_owned` keeps `block` live across the I/O wait below.
-        let b = unsafe { &mut *block };
-        (b.io_event.as_ptr(), &raw mut b.iosb)
-    };
+    // Never form `&mut *block` after publishing `block` in the PFN database:
+    // collided-fault waiters concurrently access `(*block).refs` and `(*block).event`.
+    // SAFETY: `block_owned` keeps `block` live; only this reader accesses `io_event`.
+    let io_event_ptr = unsafe { (*block).io_event.as_ptr() };
+    let iosb_ptr = block
+        .wrapping_byte_add(core::mem::offset_of!(InPage, iosb))
+        .cast::<IO_STATUS_BLOCK>();
     // SAFETY: the file is referenced by the control area; the MDL, event, and
     // status block live inside `block` until the event is signalled and seen.
     let sent = unsafe { paging::page_read(file, mdl_ptr, offset as i64, io_event_ptr, iosb_ptr) };
@@ -625,13 +627,14 @@ fn hard_fault(
         let io_event_ref = unsafe { &(*block).io_event };
         wait_for(io_event_ref);
     }
-    // SAFETY: I/O has completed; `block` is exclusively owned by this reader.
-    let b_done = unsafe { &mut *block };
-    b_done.mdl.unmap_system();
-    let iosb = b_done.iosb;
+    // SAFETY: I/O has completed; `mdl` is exclusively owned by this faulting reader.
+    let mdl_done = unsafe { &mut (*block).mdl };
+    mdl_done.unmap_system();
+    // SAFETY: I/O has completed; `iosb_ptr` was written by the IRP before signalling `io_event`.
+    let iosb = unsafe { iosb_ptr.read() };
     if !nt_error(iosb.Status) && iosb.Information < bytes {
         // What the file did not give is zero, using NK's authoritative PFN list.
-        for (k, &frame) in b_done.mdl.owned_pfns().iter().enumerate() {
+        for (k, &frame) in mdl_done.owned_pfns().iter().enumerate() {
             let start = (k * PAGE_SIZE).max(iosb.Information) - k * PAGE_SIZE;
             if start < PAGE_SIZE {
                 // SAFETY: `frame` is pinned by `READ_IN_PROGRESS`, `start < PAGE_SIZE`,

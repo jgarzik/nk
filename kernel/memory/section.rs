@@ -1058,10 +1058,11 @@ pub(crate) fn check_image(g: &mut Guard, ica: &ImageControlArea) -> bool {
     }
     ica.flags.update(g, |f| f | flag::BEING_DELETED);
     let me = core::ptr::from_ref(ica).cast_mut();
-    // SAFETY: `ica.sop` lives as long as the referenced `ica.file` and is guarded by `pfn::PFN`.
-    let sop_mut = unsafe { &mut *ica.sop.as_ptr() };
-    if sop_mut.ImageSectionObject == me.cast() {
-        sop_mut.ImageSectionObject = core::ptr::null_mut();
+    let sop = ica.sop.as_ptr();
+    // SAFETY: `ica.sop` lives as long as `ica.file`; `ImageSectionObject` is guarded by `pfn::PFN`.
+    if unsafe { (*sop).ImageSectionObject } == me.cast() {
+        // SAFETY: `ImageSectionObject` is guarded by `pfn::PFN`; never borrow `SharedCacheMap`.
+        unsafe { (*sop).ImageSectionObject = core::ptr::null_mut() };
     }
     push(g, &REAP_IMAGE_CONTROL_AREAS, ica, |c| &c.next);
     true
@@ -1248,11 +1249,11 @@ pub(crate) fn check(g: &mut Guard, ca: &ControlArea) -> bool {
     ca.flags.update(g, |f| f | flag::BEING_DELETED);
     let me = core::ptr::from_ref(ca).cast_mut();
     if let Some(sop) = ca.sop {
-        // SAFETY: the file system's block lives as long as the referenced `ca.file`
-        // and `DataSectionObject` is guarded by `pfn::PFN`.
-        let sop_mut = unsafe { &mut *sop.as_ptr() };
-        if sop_mut.DataSectionObject == me.cast() {
-            sop_mut.DataSectionObject = core::ptr::null_mut();
+        let sop = sop.as_ptr();
+        // SAFETY: `sop` lives as long as `ca.file`; `DataSectionObject` is guarded by `pfn::PFN`.
+        if unsafe { (*sop).DataSectionObject } == me.cast() {
+            // SAFETY: `DataSectionObject` is guarded by `pfn::PFN`; never borrow `SharedCacheMap`.
+            unsafe { (*sop).DataSectionObject = core::ptr::null_mut() };
         }
     }
     push(g, &REAP_CONTROL_AREAS, ca, |c| &c.next);

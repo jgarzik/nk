@@ -124,10 +124,11 @@ unsafe fn or_raise<T>(context: *mut Context, r: Result<T, NTSTATUS>) -> T {
 /// # Safety
 /// `base` is an initialized `BASE_MCB` synchronized by its caller.
 unsafe fn write_base(base: *mut BASE_MCB, pairs: &[Pair]) -> bool {
-    // SAFETY: `base` is an initialized `BASE_MCB` synchronized exclusively by its caller.
-    let base = unsafe { &mut *base };
-    let mut room = base.MaximumPairCount;
-    if pairs.len() > room as usize || base.Mapping.is_null() {
+    // SAFETY: `base` is an initialized `BASE_MCB` synchronized by its caller.
+    let mut room = unsafe { (*base).MaximumPairCount };
+    // SAFETY: `base` is an initialized `BASE_MCB` synchronized by its caller.
+    let old_mapping = unsafe { (*base).Mapping };
+    if pairs.len() > room as usize || old_mapping.is_null() {
         if room == 0 {
             room = FIRST_PAIRS;
         }
@@ -138,19 +139,23 @@ unsafe fn write_base(base: *mut BASE_MCB, pairs: &[Pair]) -> bool {
         if array.is_null() {
             return false;
         }
-        if !base.Mapping.is_null() {
-            // SAFETY: `base.Mapping` is a pool block owned by this MCB.
-            unsafe { super::free_pool(base.Mapping.cast()) };
+        if !old_mapping.is_null() {
+            // SAFETY: `old_mapping` is a pool block owned by this MCB.
+            unsafe { super::free_pool(old_mapping.cast()) };
         }
-        base.Mapping = array.cast();
-        base.MaximumPairCount = room;
+        // SAFETY: `base` is synchronized by its caller; publish the new pair array.
+        unsafe { (*base).Mapping = array.cast() };
+        // SAFETY: `base` is synchronized by its caller; record the new capacity.
+        unsafe { (*base).MaximumPairCount = room };
     }
-    let array = base.Mapping.cast::<Pair>();
+    // SAFETY: `base` is synchronized by its caller and `Mapping` is non-null above.
+    let array = unsafe { (*base).Mapping }.cast::<Pair>();
     for (i, pair) in pairs.iter().enumerate() {
-        // SAFETY: `i < pairs.len() <= base.MaximumPairCount` and `array` is valid for writes.
+        // SAFETY: `i < pairs.len() <= MaximumPairCount` and `array` is valid for writes.
         unsafe { array.wrapping_add(i).write(*pair) };
     }
-    base.PairCount = pairs.len() as u32;
+    // SAFETY: `base` is synchronized by its caller; publish the written pair count.
+    unsafe { (*base).PairCount = pairs.len() as u32 };
     true
 }
 
@@ -293,14 +298,25 @@ unsafe extern "C" fn nk_fsrtl_initialize_large_mcb(
 /// `mcb` is an initialised large MCB nothing else uses.
 #[allow(non_snake_case)]
 pub(crate) unsafe extern "C" fn FsRtlUninitializeLargeMcb(mcb: *mut LARGE_MCB) {
-    // SAFETY: `mcb` is an unshared initialized `LARGE_MCB` with exclusive teardown access.
-    let mcb = unsafe { &mut *mcb };
-    // SAFETY: `mcb.BaseMcb.Mapping` was allocated from pool by this module.
-    unsafe { super::free_pool(mcb.BaseMcb.Mapping.cast()) };
-    // SAFETY: `mcb.GuardedMutex` was allocated from pool by this module.
-    unsafe { super::free_pool(mcb.GuardedMutex.cast()) };
-    mcb.BaseMcb.Mapping = core::ptr::null_mut();
-    mcb.GuardedMutex = core::ptr::null_mut();
+    if mcb.is_null() {
+        return;
+    }
+    // SAFETY: `mcb` is an unshared `LARGE_MCB` being torn down by its caller.
+    let mapping = unsafe { (*mcb).BaseMcb.Mapping };
+    if !mapping.is_null() {
+        // SAFETY: `mapping` was allocated from pool by this module.
+        unsafe { super::free_pool(mapping.cast()) };
+        // SAFETY: `mcb` is unshared during teardown.
+        unsafe { (*mcb).BaseMcb.Mapping = core::ptr::null_mut() };
+    }
+    // SAFETY: `mcb` is an unshared `LARGE_MCB` being torn down by its caller.
+    let mutex = unsafe { (*mcb).GuardedMutex };
+    if !mutex.is_null() {
+        // SAFETY: `mutex` was allocated from pool by this module.
+        unsafe { super::free_pool(mutex.cast()) };
+        // SAFETY: `mcb` is unshared during teardown.
+        unsafe { (*mcb).GuardedMutex = core::ptr::null_mut() };
+    }
 }
 
 /// [`FsRtlResetLargeMcb`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtlresetlargemcb):
@@ -554,15 +570,18 @@ pub(crate) unsafe extern "C" fn FsRtlUninitializeBaseMcb(mcb: *mut BASE_MCB) {
     if mcb.is_null() {
         return;
     }
-    // SAFETY: `mcb` is a non-null initialized `BASE_MCB` with exclusive teardown access.
-    let mcb = unsafe { &mut *mcb };
-    if !mcb.Mapping.is_null() {
-        // SAFETY: `mcb.Mapping` is a pool block owned by this `BASE_MCB`.
-        unsafe { super::free_pool(mcb.Mapping.cast()) };
-        mcb.Mapping = core::ptr::null_mut();
+    // SAFETY: `mcb` is an unshared `BASE_MCB` being torn down by its caller.
+    let mapping = unsafe { (*mcb).Mapping };
+    if !mapping.is_null() {
+        // SAFETY: `mapping` is a pool block owned by this `BASE_MCB`.
+        unsafe { super::free_pool(mapping.cast()) };
+        // SAFETY: `mcb` is unshared during teardown.
+        unsafe { (*mcb).Mapping = core::ptr::null_mut() };
     }
-    mcb.PairCount = 0;
-    mcb.MaximumPairCount = 0;
+    // SAFETY: `mcb` is unshared during teardown.
+    unsafe { (*mcb).PairCount = 0 };
+    // SAFETY: `mcb` is unshared during teardown.
+    unsafe { (*mcb).MaximumPairCount = 0 };
 }
 
 /// [`FsRtlResetBaseMcb`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtlresetbasemcb).
