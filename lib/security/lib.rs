@@ -30,6 +30,8 @@ pub mod access;
 pub mod acl;
 pub mod assign;
 pub mod capability;
+pub mod ci;
+pub mod ci_roots;
 pub mod descriptor;
 pub mod information;
 pub mod privilege;
