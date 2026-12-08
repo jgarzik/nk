@@ -1672,7 +1672,7 @@ pub(crate) unsafe extern "C" fn ObSetSecurityDescriptorInfo(
             // SAFETY: `working` is a valid self-relative SD pool block from `SeSetSecurityDescriptorInfo`.
             let copied = unsafe { crate::security::Copies::of(working.cast()) };
             // SAFETY: `working` was allocated from pool by `SeSetSecurityDescriptorInfo`.
-            pool::assert_free(working.addr(), unsafe { pool::free(working.cast()) });
+            unsafe { pool::free_checked(working) };
             let Some(copies) = copied else {
                 release_old();
                 return STATUS_INSUFFICIENT_RESOURCES;

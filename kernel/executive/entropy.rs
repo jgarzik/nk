@@ -130,7 +130,12 @@ impl Csprng {
         // Stir the hardware counter into the nonce before generating output,
         // then rekey from the final half-block for backtracking resistance.
         let c = crate::arch::counter();
-        self.nonce[2] ^= (c as u32) ^ ((c >> 32) as u32);
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "folding 64-bit counter into 32-bit nonce word"
+        )]
+        let fold = (c as u32) ^ ((c >> 32) as u32);
+        self.nonce[2] ^= fold;
         let mut off = 0usize;
         while off < dst.len() {
             let out = self.block();

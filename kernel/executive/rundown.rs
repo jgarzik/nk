@@ -407,7 +407,7 @@ fn wait_word(word: &AtomicUsize) -> bool {
             unsafe {
                 (*mine)
                     .count
-                    .store(rundown::holders(old) as usize, Ordering::Relaxed)
+                    .store(rundown::holders(old).cast_unsigned(), Ordering::Relaxed)
             };
             rundown::waited_for(mine.addr())
         };
@@ -456,6 +456,18 @@ unsafe fn word_at<'a>(block: *mut EX_RUNDOWN_REF_CACHE_AWARE, index: u32) -> &'a
     }
 }
 
+/// The word the calling thread uses now: its processor's.
+///
+/// # Safety
+/// As [`word_at`].
+unsafe fn word_here<'a>(block: *mut EX_RUNDOWN_REF_CACHE_AWARE) -> &'a AtomicUsize {
+    // SAFETY: per the contract.
+    unsafe {
+        let number = (&raw const (*block).Number).read();
+        word_at(block, rundown::word_of(pcr::current_processor(), number))
+    }
+}
+
 /// Fill in a cache-aware block's header and clear its words.
 ///
 /// # Safety
@@ -481,7 +493,9 @@ unsafe fn set_up(
 
 /// [`ExSizeOfRundownProtectionCacheAware`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exsizeofrundownprotectioncacheaware).
 pub(crate) extern "C" fn ExSizeOfRundownProtectionCacheAware() -> usize {
-    rundown::cache_aware_size(smp::online_count() as u32, CACHE_LINE)
+    #[expect(clippy::cast_possible_truncation, reason = "CPU count is at most 64")]
+    let cpus = smp::online_count() as u32;
+    rundown::cache_aware_size(cpus, CACHE_LINE)
 }
 
 /// [`ExInitializeRundownProtectionCacheAware`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exinitializerundownprotectioncacheaware):
@@ -522,7 +536,7 @@ pub(crate) extern "C" fn ExAllocateCacheAwareRundownProtection(
     let memory = pool::alloc_with_tag(pool_type, size, tag);
     if memory.is_null() {
         // SAFETY: the header was just allocated.
-        pool::assert_free(header.addr(), unsafe { pool::free(header.cast()) });
+        unsafe { pool::free_checked(header.cast()) };
         return core::ptr::null_mut();
     }
     let words = rundown::cache_aware_words(
@@ -546,8 +560,8 @@ pub(crate) unsafe extern "C" fn ExFreeCacheAwareRundownProtection(
     // SAFETY: per the contract.
     unsafe {
         let backing = (&raw const (*block).PoolToFree).read();
-        pool::assert_free(backing.addr(), pool::free(backing.cast()));
-        pool::assert_free(block.addr(), pool::free(block.cast()));
+        pool::free_checked(backing);
+        pool::free_checked(block.cast());
     }
 }
 
@@ -575,11 +589,7 @@ pub(crate) unsafe extern "C" fn ExAcquireRundownProtectionCacheAware(
     block: *mut EX_RUNDOWN_REF_CACHE_AWARE,
 ) -> u8 {
     // SAFETY: per the contract.
-    let w = unsafe {
-        let number = (&raw const (*block).Number).read();
-        word_at(block, rundown::word_of(pcr::current_processor(), number))
-    };
-    acquire(w)
+    acquire(unsafe { word_here(block) })
 }
 
 /// [`ExReleaseRundownProtectionCacheAware`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exreleaserundownprotectioncacheaware).
@@ -590,11 +600,7 @@ pub(crate) unsafe extern "C" fn ExReleaseRundownProtectionCacheAware(
     block: *mut EX_RUNDOWN_REF_CACHE_AWARE,
 ) {
     // SAFETY: per the contract.
-    let w = unsafe {
-        let number = (&raw const (*block).Number).read();
-        word_at(block, rundown::word_of(pcr::current_processor(), number))
-    };
-    release(w);
+    release(unsafe { word_here(block) });
 }
 
 /// [`ExAcquireRundownProtectionCacheAwareEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exacquirerundownprotectioncacheawareex).
@@ -606,11 +612,7 @@ pub(crate) unsafe extern "C" fn ExAcquireRundownProtectionCacheAwareEx(
     count: u32,
 ) -> u8 {
     // SAFETY: per the contract.
-    let w = unsafe {
-        let number = (&raw const (*block).Number).read();
-        word_at(block, rundown::word_of(pcr::current_processor(), number))
-    };
-    acquire_ex(w, count)
+    acquire_ex(unsafe { word_here(block) }, count)
 }
 
 /// [`ExReleaseRundownProtectionCacheAwareEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exreleaserundownprotectioncacheawareex).
@@ -622,11 +624,7 @@ pub(crate) unsafe extern "C" fn ExReleaseRundownProtectionCacheAwareEx(
     count: u32,
 ) {
     // SAFETY: per the contract.
-    let w = unsafe {
-        let number = (&raw const (*block).Number).read();
-        word_at(block, rundown::word_of(pcr::current_processor(), number))
-    };
-    release_ex(w, count);
+    release_ex(unsafe { word_here(block) }, count);
 }
 
 /// [`ExWaitForRundownProtectionReleaseCacheAware`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exwaitforrundownprotectionreleasecacheaware):
@@ -692,8 +690,10 @@ pub(crate) unsafe extern "C" fn ExWaitForRundownProtectionReleaseCacheAware(
             }
         }
         if holders != 0 {
-            let before = (*mine).count.fetch_add(holders as usize, Ordering::AcqRel);
-            if before.wrapping_add(holders as usize) != 0 {
+            let before = (*mine)
+                .count
+                .fetch_add(holders.cast_unsigned(), Ordering::AcqRel);
+            if before.wrapping_add(holders.cast_unsigned()) != 0 {
                 sleep(mine);
             }
         }
@@ -809,7 +809,7 @@ pub(crate) fn self_test() -> Result<u32, &'static str> {
             return Err("no memory for a cache-aware block");
         }
         let words = (*block).Number;
-        if words != smp::online_count() as u32 || (*block).RunRefs.addr() % 8 != 0 {
+        if words as usize != smp::online_count() || (*block).RunRefs.addr() % 8 != 0 {
             ExFreeCacheAwareRundownProtection(block);
             return Err("a cache-aware block does not have a word a processor");
         }
@@ -864,7 +864,7 @@ pub(crate) fn self_test() -> Result<u32, &'static str> {
         ExWaitForRundownProtectionReleaseCacheAware(own);
         let shut = ExAcquireRundownProtectionCacheAware(own) == 0;
         let marked = (*own).PoolToFree.addr() == NOT_FROM_POOL && (*own).Number == words;
-        pool::assert_free(buffer.addr(), pool::free(buffer));
+        pool::free_checked(buffer.cast());
         if !(fits && works && shut && marked) {
             return Err("a cache-aware block in the caller's buffer is not laid out or run down");
         }

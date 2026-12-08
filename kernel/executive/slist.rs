@@ -94,6 +94,7 @@ pub(crate) unsafe extern "C" fn ExQueryDepthSList(header: *mut SLIST_HEADER) -> 
 pub(crate) unsafe extern "C" fn FirstEntrySList(header: *mut SLIST_HEADER) -> *mut SLIST_ENTRY {
     // SAFETY: per the contract.
     match slist::first(unsafe { load(header) }) {
+        #[expect(clippy::cast_possible_truncation, reason = "64-bit target")]
         Some(first) => core::ptr::with_exposed_provenance_mut(first as usize),
         None => core::ptr::null_mut(),
     }
@@ -229,6 +230,10 @@ mod embedded_tests {
     }
 
     /// The depth and the low 16 bits of the sequence number.
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "intentionally extracts low 32 bits of alignment"
+    )]
     fn low_half() -> u32 {
         // SAFETY: the static header.
         unsafe { load(LIST.ptr()) }.alignment as u32
@@ -241,12 +246,12 @@ mod embedded_tests {
                 .cast::<u8>()
                 .write_bytes(0xEE, size_of::<SLIST_HEADER>());
             InitializeSListHead(LIST.ptr());
-            for index in 0..ITEMS {
+            for (index, number) in (0..ITEMS).zip(1u32..) {
                 item(index).write(Item {
                     entry: SLIST_ENTRY {
                         Next: AtomicPtr::new(core::ptr::null_mut()),
                     },
-                    number: index as u32 + 1,
+                    number,
                     visits: 0,
                 });
             }
@@ -308,12 +313,12 @@ mod embedded_tests {
             {
                 return Err("an initialised list is not empty and zero");
             }
-            for index in 0..3 {
-                let was_first = ExpInterlockedPushEntrySList(list, item(index).cast());
-                if number(was_first) != index as u32 {
+            for index in 0u32..3 {
+                let was_first = ExpInterlockedPushEntrySList(list, item(index as usize).cast());
+                if number(was_first) != index {
                     return Err("a push did not return the entry that was first");
                 }
-                let count = index as u32 + 1;
+                let count = index + 1;
                 if u32::from(ExQueryDepthSList(list)) != count || low_half() != count << 16 | count
                 {
                     return Err("a push did not add one to the depth and to the sequence number");
@@ -370,7 +375,7 @@ mod embedded_tests {
             // SAFETY: the static list; an entry taken off is this thread's
             // alone until it is pushed back.
             unsafe {
-                let mut taken = if round % 97 == index as u32 {
+                let mut taken = if (round % 97) as usize == index {
                     ExpInterlockedFlushSList(list)
                 } else {
                     let one = ExpInterlockedPopEntrySList(list);

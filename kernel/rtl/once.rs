@@ -92,6 +92,10 @@ pub(crate) unsafe extern "C" fn RtlRunOnceExecuteOnce(
                     }
                     // The driver's routine, with nothing held but the
                     // word, which is given back if it does not return.
+                    #[expect(
+                        clippy::cast_possible_truncation,
+                        reason = "C-ABI LOGICAL return value is in the low 32 bits of the return register"
+                    )]
                     let succeeded = seh::call(
                         init_fn.addr(),
                         [run_once.addr(), parameter.addr(), context.addr(), 0],

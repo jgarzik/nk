@@ -493,7 +493,7 @@ mod embedded_tests {
     unsafe extern "C" fn own_free(block: *mut c_void) {
         FREED.fetch_add(1, Ordering::AcqRel);
         // SAFETY: per the contract.
-        pool::assert_free(block.addr(), unsafe { pool::free(block.cast()) });
+        unsafe { pool::free_checked(block) };
     }
 
     /// A list with routines of the driver's own: a miss calls its allocate

@@ -56,12 +56,13 @@ pub(crate) unsafe extern "C" fn RtlFindMessage(
         let Ok(headers) = nk_pe::image_headers(image) else {
             return Err(STATUS_RESOURCE_DATA_NOT_FOUND);
         };
-        let languages = resources::languages(
-            message_language_id as u16,
-            SYSTEM_LANGUAGE,
-            SYSTEM_LANGUAGE,
-            SYSTEM_LANGUAGE,
-        );
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "LANGID occupies the low 16 bits of message_language_id"
+        )]
+        let lang_id = message_language_id as u16;
+        let languages =
+            resources::languages(lang_id, SYSTEM_LANGUAGE, SYSTEM_LANGUAGE, SYSTEM_LANGUAGE);
         let data = match resources::find(
             image,
             headers.dir(resources::DIR_RESOURCE),
@@ -134,6 +135,10 @@ pub(crate) unsafe extern "C" fn RtlFindExportedRoutineByName(
     })
     .flatten();
     match found {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "kernel targets 64-bit UEFI only"
+        )]
         Some(addr) => core::ptr::with_exposed_provenance_mut(addr as usize),
         None => core::ptr::null_mut(),
     }
@@ -161,6 +166,11 @@ pub(crate) unsafe extern "C" fn LdrResFindResource(
     if type_ >= 0x10000 || name >= 0x10000 {
         return STATUS_RESOURCE_NAME_NOT_FOUND;
     }
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "type_ and name < 0x10000 checked above; LANGID occupies low 16 bits"
+    )]
+    let (lang_id, type_id, name_id) = (language as u16, type_ as u32, name as u32);
     let found = loader::with_module_view(base, |module, image| {
         if module.base != base {
             return Err(STATUS_RESOURCE_DATA_NOT_FOUND);
@@ -168,17 +178,13 @@ pub(crate) unsafe extern "C" fn LdrResFindResource(
         let Ok(headers) = nk_pe::image_headers(image) else {
             return Err(STATUS_RESOURCE_DATA_NOT_FOUND);
         };
-        let languages = resources::languages(
-            language as u16,
-            SYSTEM_LANGUAGE,
-            SYSTEM_LANGUAGE,
-            SYSTEM_LANGUAGE,
-        );
+        let languages =
+            resources::languages(lang_id, SYSTEM_LANGUAGE, SYSTEM_LANGUAGE, SYSTEM_LANGUAGE);
         match resources::find(
             image,
             headers.dir(resources::DIR_RESOURCE),
-            type_ as u32,
-            name as u32,
+            type_id,
+            name_id,
             &languages,
         ) {
             Ok(d) => Ok(d),
@@ -198,6 +204,10 @@ pub(crate) unsafe extern "C" fn LdrResFindResource(
     // SAFETY: per the contract.
     unsafe {
         if !resource_buffer.is_null() {
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "kernel targets 64-bit UEFI only"
+            )]
             resource_buffer.write_unaligned(core::ptr::with_exposed_provenance_mut(
                 (base + u64::from(data.rva)) as usize,
             ));
@@ -228,8 +238,14 @@ pub(crate) unsafe extern "C" fn LdrResFindResourceDirectory(
     if type_ >= 0x10000 || name >= 0x10000 {
         return STATUS_RESOURCE_NAME_NOT_FOUND;
     }
-    let type_id = (type_ != 0).then_some(type_ as u32);
-    let name_id = (type_ != 0 && name != 0).then_some(name as u32);
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "type_ and name < 0x10000 checked above"
+    )]
+    let (type_id, name_id) = (
+        (type_ != 0).then_some(type_ as u32),
+        (type_ != 0 && name != 0).then_some(name as u32),
+    );
     let found = loader::with_module_view(base, |module, image| {
         if module.base != base {
             return Err(STATUS_RESOURCE_DATA_NOT_FOUND);
@@ -258,11 +274,14 @@ pub(crate) unsafe extern "C" fn LdrResFindResourceDirectory(
         None => return STATUS_RESOURCE_DATA_NOT_FOUND,
     };
     if !resource_directory.is_null() {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "kernel targets 64-bit UEFI only"
+        )]
+        let addr = (base + u64::from(dir_rva)) as usize;
         // SAFETY: per the contract.
         unsafe {
-            resource_directory.write_unaligned(core::ptr::with_exposed_provenance_mut(
-                (base + u64::from(dir_rva)) as usize,
-            ));
+            resource_directory.write_unaligned(core::ptr::with_exposed_provenance_mut(addr));
         }
     }
     STATUS_SUCCESS
@@ -413,9 +432,14 @@ pub(crate) unsafe extern "C" fn RtlPcToFileName(
     for (to, from) in wide.iter_mut().zip(name) {
         *to = u16::from(*from);
     }
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "module name length is bounded by NAME_MAX"
+    )]
+    let byte_len = (name.len() * 2) as u16;
     let source = UNICODE_STRING {
-        Length: (name.len() * 2) as u16,
-        MaximumLength: (name.len() * 2) as u16,
+        Length: byte_len,
+        MaximumLength: byte_len,
         Buffer: wide.as_mut_ptr(),
     };
     // SAFETY: per the contract for the destination; the source is the
@@ -438,7 +462,8 @@ mod embedded_tests {
     /// first.
     fn message_image() -> (alloc::vec::Vec<u8>, [usize; 3]) {
         use alloc::vec::Vec;
-        const RSRC: usize = 0x1000;
+        const RSRC_RVA: u32 = 0x1000;
+        const RSRC: usize = RSRC_RVA as usize;
         let mut image = alloc::vec![0u8; 0x2000];
         let mut put = |at: usize, bytes: &[u8]| image[at..at + bytes.len()].copy_from_slice(bytes);
         put(0, b"MZ");
@@ -449,11 +474,15 @@ mod embedded_tests {
         put(opt, &0x20Bu16.to_le_bytes());
         put(opt + 60, &0x400u32.to_le_bytes());
         put(opt + 108, &16u32.to_le_bytes());
-        put(opt + 112 + 8 * 2, &(RSRC as u32).to_le_bytes());
+        put(opt + 112 + 8 * 2, &RSRC_RVA.to_le_bytes());
         put(opt + 116 + 8 * 2, &0x1000u32.to_le_bytes());
         // A directory of entries named by number.
         let directory = |entries: &[(u32, u32)]| -> Vec<u8> {
             let mut out = alloc::vec![0u8; 14];
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "test resource directory has at most 2 entries"
+            )]
             out.extend((entries.len() as u16).to_le_bytes());
             for (id, leads) in entries {
                 out.extend(id.to_le_bytes());
@@ -472,6 +501,10 @@ mod embedded_tests {
             out.extend(0x101u32.to_le_bytes());
             out.extend(16u32.to_le_bytes());
             for text in [first, second] {
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "test message entry fits in u16"
+                )]
                 out.extend(((4 + text.len()) as u16).to_le_bytes());
                 out.extend(0u16.to_le_bytes());
                 out.extend(text);
@@ -484,8 +517,13 @@ mod embedded_tests {
         );
         let (german_at, english_at) = (RSRC + 0x100, RSRC + 0x200);
         for (entry, at, bytes) in [(0x60, german_at, &german), (0x70, english_at, &english)] {
-            put(RSRC + entry, &(at as u32).to_le_bytes());
-            put(RSRC + entry + 4, &(bytes.len() as u32).to_le_bytes());
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "test image offsets and sizes are < 0x2000"
+            )]
+            let (rva, len) = (at as u32, bytes.len() as u32);
+            put(RSRC + entry, &rva.to_le_bytes());
+            put(RSRC + entry + 4, &len.to_le_bytes());
             put(at, bytes);
         }
         (image, [english_at + 16, english_at + 24, german_at + 16])
@@ -559,17 +597,23 @@ mod embedded_tests {
         if find(nk_bootinfo::KERNEL_BASE, 11, 0, 1) != untouched(STATUS_RESOURCE_DATA_NOT_FOUND) {
             return Err("the kernel's image, which has no resources, had a message");
         }
-        Ok(asked.len() as u32 + 2)
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "asked is a fixed 10-element test array"
+        )]
+        {
+            Ok(asked.len() as u32 + 2)
+        }
     }
 
     /// `RtlPcToFileName`: the kernel's own code is in `ntoskrnl.exe`; a
     /// short buffer takes what it holds; no image, no name.
     pub(crate) fn pc_to_file_name_test() -> Result<(), &'static str> {
-        let name_of = |pc: u64, room: usize| {
+        let name_of = |pc: u64, room: u16| {
             let mut buffer = [0xFFFFu16; 16];
             let mut name = UNICODE_STRING {
                 Length: 0x7777,
-                MaximumLength: (room * 2) as u16,
+                MaximumLength: room * 2,
                 Buffer: buffer.as_mut_ptr(),
             };
             // SAFETY: a counted string over a local of sixteen units, of

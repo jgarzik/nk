@@ -43,6 +43,10 @@ pub(crate) unsafe extern "C" fn RtlGenerate8dot3Name(
         for (at, &c) in out[..length].iter().enumerate() {
             buffer.add(at).write_unaligned(c);
         }
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "8.3 short name is at most 12 UTF-16 units (24 bytes)"
+        )]
         (&raw mut (*short).Length).write_unaligned((length * 2) as u16);
         match made {
             Ok(_) => STATUS_SUCCESS,

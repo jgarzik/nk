@@ -21,6 +21,7 @@ mod alpc;
 mod arch;
 #[deny(clippy::multiple_unsafe_ops_per_block)]
 mod cache;
+#[deny(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 mod executive;
 #[deny(clippy::multiple_unsafe_ops_per_block)]
 mod export;
@@ -54,6 +55,7 @@ mod process;
 mod registry;
 #[deny(clippy::multiple_unsafe_ops_per_block)]
 mod rt;
+#[deny(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 mod rtl;
 #[deny(clippy::multiple_unsafe_ops_per_block)]
 mod security;

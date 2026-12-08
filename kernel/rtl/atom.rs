@@ -388,6 +388,10 @@ pub(crate) unsafe extern "C" fn RtlQueryAtomInAtomTable(
         // SAFETY: per the contract.
         unsafe { pin_count.write_unaligned(pc) };
     }
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "atom names are at most 256 UTF-16 units (512 bytes)"
+    )]
     let byte_len = (name.len() * 2) as u32;
     if !atom_name.is_null() {
         if name_length.is_null() {
@@ -408,8 +412,13 @@ pub(crate) unsafe extern "C" fn RtlQueryAtomInAtomTable(
         }
         // SAFETY: NUL terminator fits within `cap_bytes`.
         unsafe { atom_name.add(copy_chars).write_unaligned(0) };
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "copy_chars <= name.len() <= 256"
+        )]
+        let copied_bytes = (copy_chars * 2) as u32;
         // SAFETY: per the contract, `NameLength` receives bytes copied (excluding NUL).
-        unsafe { name_length.write_unaligned((copy_chars * 2) as u32) };
+        unsafe { name_length.write_unaligned(copied_bytes) };
         if copy_chars < name.len() {
             return STATUS_BUFFER_TOO_SMALL;
         }
@@ -531,6 +540,10 @@ pub(crate) fn query_information_atom(
     let mut usage = 0u32;
     let mut flags = 0u32;
     let mut name_buf = [0u16; 256];
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "name_buf is 256 UTF-16 units (512 bytes)"
+    )]
     let mut name_bytes = (name_buf.len() * 2) as u32;
     // SAFETY: `global_atom_table()` and local buffers are valid.
     let st = unsafe {
@@ -553,9 +566,9 @@ pub(crate) fn query_information_atom(
         return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
     }
     let mut out = crate::rt::try_vec_with_capacity::<u8>(needed as usize)?;
-    out.extend_from_slice(&(usage as u16).to_le_bytes());
-    out.extend_from_slice(&(flags as u16).to_le_bytes());
-    out.extend_from_slice(&(name_bytes as u16).to_le_bytes());
+    out.extend_from_slice(&u16::try_from(usage).unwrap_or(u16::MAX).to_le_bytes());
+    out.extend_from_slice(&u16::try_from(flags).unwrap_or(u16::MAX).to_le_bytes());
+    out.extend_from_slice(&u16::try_from(name_bytes).unwrap_or(u16::MAX).to_le_bytes());
     let chars = (name_bytes as usize) / 2;
     for &ch in &name_buf[..chars] {
         out.extend_from_slice(&ch.to_le_bytes());

@@ -504,6 +504,10 @@ pub(crate) unsafe extern "C" fn RtlInsertElementGenericTableFull(
             _ => return null_mut(),
         };
         let alloc_fn = (*table).AllocateRoutine;
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "EntryHeader size fits in u32"
+        )]
         let Some(total) = buffer_size.checked_add(core::mem::size_of::<EntryHeader>() as u32)
         else {
             if !new_element.is_null() {

@@ -70,6 +70,10 @@ pub(crate) unsafe extern "C" fn RtlIpv4AddressToStringExW(
     // SAFETY: per the contract.
     unsafe {
         let (buf, len) = ip::format_ipv4(address.read_unaligned(), port);
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "formatted IPv4 string length fits in u32"
+        )]
         let needed = (len + 1) as u32;
         let avail = address_string_length.read_unaligned();
         address_string_length.write_unaligned(needed);
@@ -213,6 +217,10 @@ pub(crate) unsafe extern "C" fn RtlIpv6AddressToStringExW(
     // SAFETY: per the contract.
     unsafe {
         let (buf, len) = ip::format_ipv6(address.read_unaligned(), scope_id, port);
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "formatted IPv6 string length fits in u32"
+        )]
         let needed = (len + 1) as u32;
         let avail = address_string_length.read_unaligned();
         address_string_length.write_unaligned(needed);

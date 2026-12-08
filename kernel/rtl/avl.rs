@@ -91,12 +91,17 @@ mod adapter {
         /// Allocate a fresh node using `table`'s `AllocateRoutine`, returning
         /// its opaque [`AvlNode`] handle and element payload pointer.
         pub(super) fn alloc_node(&self, size: u32) -> Option<(AvlNode, *mut u8)> {
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "RTL_BALANCED_LINKS header size fits in u32"
+            )]
+            let header_bytes = HEADER as u32;
             // SAFETY: `Table::new` guarantees `self.0` is an initialised `RTL_AVL_TABLE`;
             // no NK RAII guards are held across the driver callback.
             unsafe {
                 let allocate = (*self.0).AllocateRoutine;
                 let ptr = allocate
-                    .call((self.0, size + HEADER as u32), &Guard::Nothing)
+                    .call((self.0, size + header_bytes), &Guard::Nothing)
                     .expect("an AVL table's allocate routine");
                 if ptr.is_null() {
                     return None;
@@ -298,7 +303,7 @@ mod adapter {
             if at == BalancedNode::HEAD {
                 return;
             }
-            let bits = (to as usize) & 3;
+            let bits = usize::from(to.cast_unsigned() & 3);
             // SAFETY: `at` is a live `RTL_BALANCED_NODE`.
             unsafe {
                 let parent_bits = (*Self::node(at)).ParentValue & !3;
@@ -914,6 +919,10 @@ pub(crate) unsafe extern "C" fn RtlEnumerateGenericTableLikeADirectory(
         while !node.is_null() {
             let elem = node.elem_ptr();
             if let Some(m) = match_addr {
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "NTSTATUS return value is in the low 32 bits of the C-ABI return register"
+                )]
                 let st = seh::call(
                     m,
                     [table.addr(), elem.addr(), match_data.addr(), 0],

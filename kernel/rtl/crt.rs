@@ -62,8 +62,9 @@ pub(crate) unsafe extern "C" fn wcsncmp(a: *const u16, b: *const u16, count: usi
 /// # Safety
 /// `string` is NUL-terminated.
 pub(crate) unsafe extern "C" fn strrchr(string: *const u8, character: i32) -> *mut u8 {
+    let target = u16::from(character.to_le_bytes()[0]);
     // SAFETY: per the contract.
-    match crt::strrchr(unsafe { characters(string) }, u16::from(character as u8)) {
+    match crt::strrchr(unsafe { characters(string) }, target) {
         Some(at) => string.wrapping_add(at).cast_mut(),
         None => core::ptr::null_mut(),
     }
@@ -113,7 +114,7 @@ pub(crate) unsafe extern "C" fn _strnicmp(a: *const u8, b: *const u8, count: usi
 /// `string` is NUL-terminated.
 pub(crate) unsafe extern "C" fn strchr(string: *const u8, character: i32) -> *mut u8 {
     // SAFETY: per the contract.
-    match crt::strchr(unsafe { characters(string) }, character as u8) {
+    match crt::strchr(unsafe { characters(string) }, character.to_le_bytes()[0]) {
         Some(at) => string.wrapping_add(at).cast_mut(),
         None => core::ptr::null_mut(),
     }
@@ -241,6 +242,10 @@ pub(crate) unsafe extern "C" fn strtok_s(
         } else {
             string
         };
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "characters(*const u8) yields u8 bytes widened to u16"
+        )]
         let delimiters = characters(delimiters).map(|c| c as u8);
         let token = crt::strtok(at(string), delimiters);
         if token.next != token.end {
@@ -469,6 +474,10 @@ pub(crate) unsafe extern "C" fn qsort(
     crt::heapsort(
         num,
         |a, b| {
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "C-ABI comparator returns i32 in the low 32 bits of the return register"
+            )]
             // SAFETY: `a` and `b` point to elements within `base`; no NK RAII guards are held.
             unsafe {
                 seh::call(
@@ -509,8 +518,14 @@ pub(crate) unsafe extern "C" fn bsearch(
     let bytes = base.cast::<u8>();
     let found = crt::bsearch(num, |mid| {
         let ptr = bytes.wrapping_add(mid * width);
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "C-ABI comparator returns i32 in the low 32 bits of the return register"
+        )]
         // SAFETY: per the contract; no NK RAII guards are held.
-        unsafe { seh::call(cmp_addr, [key.addr(), ptr.addr(), 0, 0], &Guard::Nothing) as i32 }
+        unsafe {
+            seh::call(cmp_addr, [key.addr(), ptr.addr(), 0, 0], &Guard::Nothing) as i32
+        }
     });
     match found {
         Some(idx) => bytes.wrapping_add(idx * width).cast_mut().cast(),
@@ -550,6 +565,10 @@ pub(crate) unsafe extern "C" fn qsort_s(
     crt::heapsort(
         num,
         |a, b| {
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "C-ABI comparator returns i32 in the low 32 bits of the return register"
+            )]
             // SAFETY: `a` and `b` point to elements within `base`; no NK RAII guards are held.
             unsafe {
                 seh::call(
@@ -596,6 +615,10 @@ pub(crate) unsafe extern "C" fn bsearch_s(
     let bytes = base.cast::<u8>();
     let found = crt::bsearch(num, |mid| {
         let ptr = bytes.wrapping_add(mid * width);
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "C-ABI comparator returns i32 in the low 32 bits of the return register"
+        )]
         // SAFETY: per the contract; no NK RAII guards are held.
         unsafe {
             seh::call(
@@ -685,7 +708,13 @@ pub(crate) unsafe extern "C" fn _wtoi(mut s: *const u16) -> i32 {
             s = s.add(1);
         }
         let signed = if neg { -acc } else { acc };
-        signed.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "clamped to i32::MIN..=i32::MAX"
+        )]
+        {
+            signed.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+        }
     }
 }
 
@@ -898,17 +927,17 @@ pub(crate) unsafe extern "C" fn wcstoul(s: *const u16, end: *mut *mut u16, mut b
         }
         return 0;
     }
-    let radix = base as u32;
+    let radix = base.cast_unsigned();
     let start_digits = i;
     let mut acc: u64 = 0;
     let mut overflow = false;
     loop {
         // SAFETY: per the contract.
         let c = unsafe { s.add(i).read_unaligned() };
-        let digit = match c as u8 {
-            b'0'..=b'9' if c < 128 => u32::from((c as u8) - b'0'),
-            b'a'..=b'z' if c < 128 => u32::from((c as u8) - b'a' + 10),
-            b'A'..=b'Z' if c < 128 => u32::from((c as u8) - b'A' + 10),
+        let digit = match u8::try_from(c) {
+            Ok(b @ b'0'..=b'9') => u32::from(b - b'0'),
+            Ok(b @ b'a'..=b'z') => u32::from(b - b'a' + 10),
+            Ok(b @ b'A'..=b'Z') => u32::from(b - b'A' + 10),
             _ => break,
         };
         if digit >= radix {
@@ -933,10 +962,13 @@ pub(crate) unsafe extern "C" fn wcstoul(s: *const u16, end: *mut *mut u16, mut b
     }
     if overflow {
         u32::MAX
-    } else if neg {
-        (acc as u32).wrapping_neg()
     } else {
-        acc as u32
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "acc <= u32::MAX when !overflow"
+        )]
+        let val = acc as u32;
+        if neg { val.wrapping_neg() } else { val }
     }
 }
 
@@ -1003,16 +1035,20 @@ pub(crate) unsafe extern "C" fn _itoa_s(value: i32, buf: *mut u8, size: usize, r
     if buf.is_null() || size == 0 || !(2..=36).contains(&radix) {
         return EINVAL;
     }
-    let radix_u = radix as u32;
+    let radix_u = radix.cast_unsigned();
     let neg = radix == 10 && value < 0;
     let mut n = if neg {
         value.unsigned_abs()
     } else {
-        value as u32
+        value.cast_unsigned()
     };
     let mut digits = [0u8; 34];
     let mut len = 0usize;
     loop {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "radix_u <= 36 so remainder fits in u8"
+        )]
         let d = (n % radix_u) as u8;
         digits[len] = if d < 10 { b'0' + d } else { b'a' + (d - 10) };
         len += 1;
@@ -1056,16 +1092,20 @@ pub(crate) unsafe extern "C" fn _i64tow_s(
     if buf.is_null() || size == 0 || !(2..=36).contains(&radix) {
         return EINVAL;
     }
-    let radix_u = radix as u64;
+    let radix_u = u64::from(radix.cast_unsigned());
     let neg = radix == 10 && value < 0;
     let mut n = if neg {
         value.unsigned_abs()
     } else {
-        value as u64
+        value.cast_unsigned()
     };
     let mut digits = [0u16; 66];
     let mut len = 0usize;
     loop {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "radix_u <= 36 so remainder fits in u8"
+        )]
         let d = (n % radix_u) as u8;
         digits[len] = u16::from(if d < 10 { b'0' + d } else { b'a' + (d - 10) });
         len += 1;
@@ -1201,7 +1241,7 @@ pub(crate) unsafe extern "C" fn memchr(
     }
     let bytes = buf.cast::<u8>();
     // SAFETY: per caller contract; stops at the first match or `count`.
-    let idx = unsafe { crate::arch::bytes::scan8(bytes, character as u8, count) };
+    let idx = unsafe { crate::arch::bytes::scan8(bytes, character.to_le_bytes()[0], count) };
     if idx < count {
         bytes.wrapping_add(idx).cast_mut().cast()
     } else {

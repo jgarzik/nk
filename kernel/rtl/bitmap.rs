@@ -766,7 +766,13 @@ pub(crate) unsafe extern "C" fn RtlFindClearRuns(
             });
         }
     }
-    found as u32
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "found is bounded by cap <= 4096"
+    )]
+    {
+        found as u32
+    }
 }
 
 /// [`RtlNumberOfSetBitsInRange`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-rtlnumberofsetbitsinrange).

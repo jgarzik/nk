@@ -856,24 +856,30 @@ struct WorkerFactoryState {
 
 impl WorkerFactoryState {
     fn total_workers(&self) -> u32 {
-        (self.workers.len() as u32).saturating_add(self.spawning)
+        u32::try_from(self.workers.len())
+            .unwrap_or(u32::MAX)
+            .saturating_add(self.spawning)
     }
 
     fn starting_workers(&self) -> u32 {
-        let starting = self
-            .workers
-            .iter()
-            .filter(|w| w.phase == WorkerPhase::Starting)
-            .count() as u32;
+        let starting = u32::try_from(
+            self.workers
+                .iter()
+                .filter(|w| w.phase == WorkerPhase::Starting)
+                .count(),
+        )
+        .unwrap_or(u32::MAX);
         self.spawning.saturating_add(starting)
     }
 
     fn waiting_workers(&self) -> u32 {
-        let member_waiting = self
-            .workers
-            .iter()
-            .filter(|w| w.phase == WorkerPhase::Waiting)
-            .count() as u32;
+        let member_waiting = u32::try_from(
+            self.workers
+                .iter()
+                .filter(|w| w.phase == WorkerPhase::Waiting)
+                .count(),
+        )
+        .unwrap_or(u32::MAX);
         member_waiting.saturating_add(self.external_waiters)
     }
 
@@ -1323,6 +1329,10 @@ pub(crate) fn query_information_worker_factory(
     if class != WORKER_FACTORY_BASIC_INFORMATION {
         return Err(nk_ntabi::nt_err!(STATUS_INVALID_INFO_CLASS));
     }
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "WorkerFactoryBasicInformation fits in u32"
+    )]
     let needed = size_of::<WorkerFactoryBasicInformation>() as u32;
     return_length.write_opt(needed)?;
     if length < needed {
@@ -1332,6 +1342,8 @@ pub(crate) fn query_information_worker_factory(
     let pid = wf.process.pid();
     let info = {
         let st = wf.state.lock();
+        #[expect(clippy::cast_possible_truncation, reason = "64-bit target")]
+        let (stack_reserve, stack_commit) = (wf.stack_reserve as usize, wf.stack_commit as usize);
         WorkerFactoryBasicInformation {
             timeout: st.timeout,
             retry_timeout: 0,
@@ -1356,8 +1368,8 @@ pub(crate) fn query_information_worker_factory(
             start_routine: UserVa::from_u64(wf.start_routine),
             start_parameter: UserVa::from_u64(wf.start_param),
             process_id: Handle::from_u64(pid),
-            stack_reserve: wf.stack_reserve as usize,
-            stack_commit: wf.stack_commit as usize,
+            stack_reserve,
+            stack_commit,
             last_thread_creation_status: st.last_thread_creation_status,
             _pad1: 0,
         }
@@ -1581,6 +1593,10 @@ pub(crate) fn wait_for_work_via_worker_factory(
             maybe_spawn_worker_for_backlog(&held);
             let src = FileIoCompletionInformation::as_bytes_slice(&entries[..popped]);
             mini_packets.copy_from_slice(src)?;
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "popped is bounded by capped <= 64"
+            )]
             packets_returned.write(popped as u32)?;
             return Ok(NtSuccess::SUCCESS);
         }

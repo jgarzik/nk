@@ -59,6 +59,16 @@ fn disabled_status() -> NTSTATUS {
     status
 }
 
+/// Narrow the low 32 bits of a `seh::call` return register to `NTSTATUS`.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "NTSTATUS is returned in the low 32 bits of the return register"
+)]
+#[inline]
+const fn ret_status(raw: usize) -> NTSTATUS {
+    raw as NTSTATUS
+}
+
 /// Call routine `index` of `pcw.sys`'s table with `args`, under the
 /// host's protection: what it returned, or `None` with no table.
 ///
@@ -78,7 +88,7 @@ unsafe fn forward(index: usize, args: [usize; 4]) -> Option<NTSTATUS> {
             )
         }
     });
-    Some(status as NTSTATUS)
+    Some(ret_status(status))
 }
 
 /// [`PcwRegister`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-pcwregister):
@@ -151,7 +161,7 @@ pub(crate) unsafe extern "C" fn PcwCreateInstance(
         // `drop_on_unwind` releases `table` on both normal return and unwind.
         unsafe {
             let routine = table.ptr().add(CREATE_INSTANCE).read_unaligned() as usize;
-            seh::call(
+            ret_status(seh::call(
                 routine,
                 [
                     instance.addr(),
@@ -161,7 +171,7 @@ pub(crate) unsafe extern "C" fn PcwCreateInstance(
                     data.addr(),
                 ],
                 &Guard::Nothing,
-            ) as NTSTATUS
+            ))
         }
     })
 }
@@ -186,7 +196,7 @@ pub(crate) unsafe extern "C" fn PcwAddInstance(
         // `drop_on_unwind` releases `table` on unwind.
         unsafe {
             let routine = table.ptr().add(ADD_INSTANCE).read_unaligned() as usize;
-            seh::call(
+            ret_status(seh::call(
                 routine,
                 [
                     buffer.addr(),
@@ -196,7 +206,7 @@ pub(crate) unsafe extern "C" fn PcwAddInstance(
                     data.addr(),
                 ],
                 &Guard::Nothing,
-            ) as NTSTATUS
+            ))
         }
     })
 }

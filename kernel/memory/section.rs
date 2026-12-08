@@ -96,7 +96,7 @@ impl SubDir {
 impl Drop for SubDir {
     fn drop(&mut self) {
         // SAFETY: `self.ptr` is a uniquely owned `TAG_DIRECTORY` pool block.
-        unsafe { free(self.ptr.as_ptr().cast()) };
+        unsafe { pool::free_checked(self.ptr.as_ptr().cast()) };
     }
 }
 
@@ -136,7 +136,7 @@ impl Drop for SpareSubsection {
     fn drop(&mut self) {
         if let Some(ptr) = self.0.take() {
             // SAFETY: unused `TAG_SUBSECTION` pool block never published.
-            unsafe { free(ptr.as_ptr().cast()) };
+            unsafe { pool::free_checked(ptr.as_ptr().cast()) };
         }
     }
 }
@@ -533,18 +533,6 @@ impl ControlArea {
     }
 }
 
-/// Free memory the pool gave, as this module's own.
-///
-/// # Safety
-/// `block` is a live, uniquely owned pool block allocated by this module with
-/// no remaining references.
-unsafe fn free(block: *mut u8) {
-    // SAFETY: per the contract.
-    if let Err(e) = unsafe { pool::free(block) } {
-        crate::debug::bugcheck(format_args!("mm: freeing a section block {block:p}: {e:?}"));
-    }
-}
-
 /// Grow `ca` to `size` bytes with the directory `dir` made beforehand.
 /// Returns the directory now unused, to drop outside `pfn::lock()`.
 fn grow(g: &mut Guard, ca: &ControlArea, size: u64, dir: SubDir) -> SubDir {
@@ -818,7 +806,7 @@ pub(crate) fn attach_data_section(
     drop(unused_file);
     if let Some(block) = unused_fresh {
         // SAFETY: `fresh` was never published.
-        unsafe { free(block.as_ptr().cast()) };
+        unsafe { pool::free_checked(block.as_ptr().cast()) };
     }
     Ok(ca)
 }
@@ -994,7 +982,7 @@ pub(super) fn attach_image_section(
     drop(unused_file);
     if let Some(block) = unused_fresh {
         // SAFETY: `fresh` was never published.
-        unsafe { free(block.as_ptr().cast()) };
+        unsafe { pool::free_checked(block.as_ptr().cast()) };
     }
     Ok((Some(ica_ref), chosen_backing))
 }
@@ -1311,7 +1299,7 @@ pub(crate) fn reap() {
         // SAFETY: unused subsection detached from every list; exclusively owned here.
         let next = *unsafe { &mut *ss }.next.get_mut_unshared();
         // SAFETY: `ss` was allocated by this module and has no remaining references.
-        unsafe { free(ss.cast()) };
+        unsafe { pool::free_checked(ss.cast()) };
         ss = next;
     }
     while !ca.is_null() {
@@ -1330,13 +1318,13 @@ pub(crate) fn reap() {
             (next, dir_ptr)
         };
         // SAFETY: `dir_ptr` was owned exclusively by this control area.
-        unsafe { free(dir_ptr) };
+        unsafe { pool::free_checked(dir_ptr.cast()) };
         // SAFETY: `ca` is exclusively owned; obtain pointer to inline `file` field.
         let file_slot = unsafe { &raw mut (*ca).file };
         // SAFETY: drops the control area's `Option<ObRef<FILE_OBJECT>>` once.
         unsafe { core::ptr::drop_in_place(file_slot) };
         // SAFETY: `ca` was allocated by this module and all owned fields are dropped.
-        unsafe { free(ca.cast()) };
+        unsafe { pool::free_checked(ca.cast()) };
         ca = next;
     }
     while !ica.is_null() {
@@ -1358,7 +1346,7 @@ pub(crate) fn reap() {
         // SAFETY: drops the image control area's `ObRef<FILE_OBJECT>` once.
         unsafe { core::ptr::drop_in_place(file_slot) };
         // SAFETY: `ica` was allocated by this module and all owned fields are dropped.
-        unsafe { free(ica.cast()) };
+        unsafe { pool::free_checked(ica.cast()) };
         ica = next;
     }
 }

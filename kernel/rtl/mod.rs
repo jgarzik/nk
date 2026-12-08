@@ -141,7 +141,7 @@ pub(crate) unsafe extern "C" fn RtlGetVersion(info: *mut RTL_OSVERSIONINFOEXW) -
 /// the Windows error code for `status`, by the pinned kernel's table
 /// (`nk_rtl::doserror`).
 pub(crate) extern "C" fn RtlNtStatusToDosErrorNoTeb(status: NTSTATUS) -> u32 {
-    nk_rtl::doserror::dos_error(status as u32)
+    nk_rtl::doserror::dos_error(status.cast_unsigned())
 }
 
 /// [`RtlNtStatusToDosError`](https://learn.microsoft.com/en-us/windows/win32/api/winternl/nf-winternl-rtlntstatustodoserror):
@@ -174,7 +174,7 @@ pub(crate) extern "C" fn RtlSetActiveConsoleId(session_id: u32) {
 /// `RtlSetConsoleSessionForegroundProcessId`: update the foreground process ID
 /// of the active console session in `KUSER_SHARED_DATA`.
 pub(crate) extern "C" fn RtlSetConsoleSessionForegroundProcessId(pid: i64) {
-    crate::process::session::set_console_foreground_pid(pid as u64);
+    crate::process::session::set_console_foreground_pid(pid.cast_unsigned());
 }
 
 /// `RtlGetCurrentServiceSessionId`: session ID of the services session (0 in
@@ -391,12 +391,12 @@ pub(crate) unsafe extern "C" fn RtlAppendStringToString(
     }
     // SAFETY: per the contract.
     unsafe {
-        let src_len = usize::from((*source).Length);
+        let src_len = (*source).Length;
         if src_len == 0 {
             return STATUS_SUCCESS;
         }
-        let dst_len = usize::from((*destination).Length);
-        let dst_max = usize::from((*destination).MaximumLength);
+        let dst_len = (*destination).Length;
+        let dst_max = (*destination).MaximumLength;
         let Some(new_len) = dst_len.checked_add(src_len) else {
             return nk_ntabi::status::STATUS_BUFFER_TOO_SMALL;
         };
@@ -405,9 +405,9 @@ pub(crate) unsafe extern "C" fn RtlAppendStringToString(
         }
         (*destination)
             .Buffer
-            .add(dst_len)
-            .copy_from_nonoverlapping((*source).Buffer, src_len);
-        (*destination).Length = new_len as u16;
+            .add(usize::from(dst_len))
+            .copy_from_nonoverlapping((*source).Buffer, usize::from(src_len));
+        (*destination).Length = new_len;
     }
     STATUS_SUCCESS
 }
@@ -431,13 +431,18 @@ pub(crate) unsafe extern "C" fn RtlFormatCurrentUserKeyPath(
     if buf.is_null() {
         return nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES;
     }
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "fixed registry path length is 48 bytes"
+    )]
+    let (length, max_length) = (byte_len as u16, alloc_len as u16);
     // SAFETY: freshly allocated pool block of `alloc_len` bytes.
     unsafe {
         buf.copy_from_nonoverlapping(units.as_ptr(), units.len());
         buf.add(units.len()).write(0);
         current_user_key_path.write_unaligned(UNICODE_STRING {
-            Length: byte_len as u16,
-            MaximumLength: alloc_len as u16,
+            Length: length,
+            MaximumLength: max_length,
             Buffer: buf,
         });
     }
@@ -521,6 +526,10 @@ pub(crate) unsafe extern "C" fn RtlInitUnicodeStringEx(
     // SAFETY: per the contract.
     let chars = unsafe { crate::arch::bytes::scan16(source, 0, 0x7FFF) };
     if chars <= 0x7FFE {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "chars <= 0x7FFE checked above"
+        )]
         let len = (chars * 2) as u16;
         // SAFETY: per the contract.
         unsafe {
@@ -561,6 +570,10 @@ pub(crate) unsafe extern "C" fn RtlIntegerToChar(
         n = 1;
     } else {
         while value > 0 {
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "radix <= 16 so remainder fits in u8"
+            )]
             let d = (value % radix) as u8;
             digits[n] = if d < 10 { b'0' + d } else { b'A' + (d - 10) };
             value /= radix;
@@ -805,15 +818,15 @@ pub(crate) unsafe extern "C" fn RtlCopyString(
             (&raw mut (*destination).Length).write_unaligned(0);
             return;
         }
-        let src_len = usize::from((&raw const (*source).Length).read_unaligned());
-        let dst_max = usize::from((&raw const (*destination).MaximumLength).read_unaligned());
+        let src_len = (&raw const (*source).Length).read_unaligned();
+        let dst_max = (&raw const (*destination).MaximumLength).read_unaligned();
         let src_buf = (&raw const (*source).Buffer).read_unaligned();
         let dst_buf = (&raw const (*destination).Buffer).read_unaligned();
         let copy = src_len.min(dst_max);
         if copy > 0 && !src_buf.is_null() && !dst_buf.is_null() {
-            core::ptr::copy(src_buf, dst_buf, copy);
+            core::ptr::copy(src_buf, dst_buf, usize::from(copy));
         }
-        (&raw mut (*destination).Length).write_unaligned(copy as u16);
+        (&raw mut (*destination).Length).write_unaligned(copy);
     }
 }
 
@@ -832,18 +845,18 @@ pub(crate) unsafe extern "C" fn RtlUpperString(
     }
     // SAFETY: per the contract.
     unsafe {
-        let src_len = usize::from((&raw const (*source).Length).read_unaligned());
-        let dst_max = usize::from((&raw const (*destination).MaximumLength).read_unaligned());
+        let src_len = (&raw const (*source).Length).read_unaligned();
+        let dst_max = (&raw const (*destination).MaximumLength).read_unaligned();
         let src_buf = (&raw const (*source).Buffer).read_unaligned();
         let dst_buf = (&raw const (*destination).Buffer).read_unaligned();
         let copy = src_len.min(dst_max);
         if copy > 0 && !src_buf.is_null() && !dst_buf.is_null() {
-            for i in 0..copy {
+            for i in 0..usize::from(copy) {
                 let b = src_buf.add(i).read();
                 dst_buf.add(i).write(b.to_ascii_uppercase());
             }
         }
-        (&raw mut (*destination).Length).write_unaligned(copy as u16);
+        (&raw mut (*destination).Length).write_unaligned(copy);
     }
 }
 
@@ -926,22 +939,31 @@ pub(crate) unsafe extern "C" fn RtlFormatMessage(
         return nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES;
     }
 
-    let need_bytes = if ansi != 0 {
-        out_units.len()
+    let Some(need_bytes_u32) = (if ansi != 0 {
+        Some(out_units.len())
     } else {
-        out_units.len() * 2
+        out_units.len().checked_mul(2)
+    })
+    .and_then(|n| u32::try_from(n).ok()) else {
+        return STATUS_BUFFER_OVERFLOW;
     };
     if !return_length.is_null() {
         // SAFETY: per the contract.
-        unsafe { return_length.write_unaligned(need_bytes as u32) };
+        unsafe { return_length.write_unaligned(need_bytes_u32) };
     }
-    if (length as usize) < need_bytes {
+    if length < need_bytes_u32 {
         return STATUS_BUFFER_OVERFLOW;
     }
     if ansi != 0 {
         for (idx, &u) in out_units.iter().enumerate() {
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "ANSI RtlFormatMessage writes the low byte of each formatted unit"
+            )]
             // SAFETY: `idx < need_bytes <= length`.
-            unsafe { buffer.add(idx).write(u as u8) };
+            unsafe {
+                buffer.add(idx).write(u as u8);
+            }
         }
     } else {
         let out_w = buffer.cast::<u16>();
@@ -1090,13 +1112,16 @@ pub(crate) unsafe extern "C" fn RtlCreateSystemVolumeInformationFolder(
         path.push(u16::from(b'\\'));
     }
     path.extend("System Volume Information".encode_utf16());
-    let byte_len = path.len().saturating_mul(2);
-    if byte_len > u16::MAX as usize {
+    let Some(byte_len) = path
+        .len()
+        .checked_mul(2)
+        .and_then(|n| u16::try_from(n).ok())
+    else {
         return STATUS_INVALID_PARAMETER;
-    }
+    };
     let mut name = UNICODE_STRING {
-        Length: byte_len as u16,
-        MaximumLength: byte_len as u16,
+        Length: byte_len,
+        MaximumLength: byte_len,
         Buffer: path.as_mut_ptr(),
     };
 
@@ -1112,13 +1137,18 @@ pub(crate) unsafe extern "C" fn RtlCreateSystemVolumeInformationFolder(
         Dacl: core::ptr::null_mut(),
     };
     let mut dacl = [0u8; 64];
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "dacl is a 64-byte stack buffer"
+    )]
+    let dacl_len = dacl.len() as u32;
     // SAFETY: local buffers and immutable `SeExports` SYSTEM SID.
     let sd_status = unsafe {
         let mut st = crate::security::RtlCreateSecurityDescriptor(&raw mut sd, 1);
         if st == STATUS_SUCCESS {
             st = crate::security::sid::RtlCreateAcl(
                 dacl.as_mut_ptr().cast(),
-                dacl.len() as u32,
+                dacl_len,
                 u32::from(nk_security::ACL_REVISION),
             );
         }
@@ -1146,8 +1176,13 @@ pub(crate) unsafe extern "C" fn RtlCreateSystemVolumeInformationFolder(
         return sd_status;
     }
 
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "OBJECT_ATTRIBUTES size fits in u32"
+    )]
+    let oa_len = core::mem::size_of::<OBJECT_ATTRIBUTES>() as u32;
     let oa = OBJECT_ATTRIBUTES {
-        Length: core::mem::size_of::<OBJECT_ATTRIBUTES>() as u32,
+        Length: oa_len,
         RootDirectory: core::ptr::null_mut(),
         ObjectName: &raw mut name,
         Attributes: OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE,

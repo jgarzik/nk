@@ -22,7 +22,11 @@ pub(crate) unsafe extern "C" fn RtlCmDecodeMemIoResource(
     unsafe {
         let generic = &raw const (*descriptor).u.Generic;
         if !start.is_null() {
-            start.write_unaligned((&raw const (*generic).Start).read_unaligned() as u64);
+            start.write_unaligned(
+                (&raw const (*generic).Start)
+                    .read_unaligned()
+                    .cast_unsigned(),
+            );
         }
         resource::cm_decode(
             (&raw const (*descriptor).Type).read(),
@@ -89,8 +93,12 @@ pub(crate) unsafe extern "C" fn RtlIoDecodeMemIoResource(
             (&raw const (*descriptor).Flags).read_unaligned(),
             (&raw const (*generic).Length).read_unaligned(),
             (&raw const (*generic).Alignment).read_unaligned(),
-            (&raw const (*generic).MinimumAddress).read_unaligned() as u64,
-            (&raw const (*generic).MaximumAddress).read_unaligned() as u64,
+            (&raw const (*generic).MinimumAddress)
+                .read_unaligned()
+                .cast_unsigned(),
+            (&raw const (*generic).MaximumAddress)
+                .read_unaligned()
+                .cast_unsigned(),
         )
     };
     let (length, aligned) = resource::io_decode(ty, flags, raw_len, raw_align);

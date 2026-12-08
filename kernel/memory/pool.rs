@@ -1004,10 +1004,15 @@ impl<T> IntoIterator for PoolVec<T> {
     }
 }
 
-/// Verify a [`free`] result, bugchecking with `BAD_POOL_CALLER` /
-/// `BAD_POOL_HEADER` on failure.
-pub(crate) fn assert_free(addr: usize, result: Result<(usize, u32), PoolError>) {
-    check_free_result(addr, result);
+/// Free a kernel pool allocation, bugchecking with `BAD_POOL_CALLER` /
+/// `BAD_POOL_HEADER` if `p` was not allocated or its guard bytes were overrun.
+///
+/// # Safety
+/// `p` came from a kernel pool allocation routine and is not used afterwards.
+#[inline]
+pub(crate) unsafe fn free_checked(p: *mut core::ffi::c_void) {
+    // SAFETY: caller guarantees `p` is a live, uniquely owned pool block.
+    check_free_result(p.addr(), unsafe { free(p.cast()) });
 }
 
 /// [`ExFreePoolWithTag`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exfreepoolwithtag).
@@ -1017,10 +1022,12 @@ pub(crate) fn assert_free(addr: usize, result: Result<(usize, u32), PoolError>) 
 /// # Safety
 /// `p` came from a pool allocation routine and is not used afterwards.
 #[allow(non_snake_case)]
-#[deprecated(note = "NT export shim; interior code must call `memory::pool::free` or `PoolBox`")]
+#[deprecated(
+    note = "NT export shim; interior code must call `memory::pool::free_checked` or `PoolBox`"
+)]
 pub(crate) unsafe extern "C" fn ExFreePoolWithTag(p: *mut core::ffi::c_void, _tag: u32) {
     // SAFETY: pool block is uniquely owned and no longer referenced.
-    assert_free(p.addr(), unsafe { free(p.cast()) });
+    unsafe { free_checked(p) };
 }
 
 /// [`ExFreePool`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-exfreepool):
@@ -1029,7 +1036,9 @@ pub(crate) unsafe extern "C" fn ExFreePoolWithTag(p: *mut core::ffi::c_void, _ta
 /// # Safety
 /// As `ExFreePoolWithTag`.
 #[allow(non_snake_case)]
-#[deprecated(note = "NT export shim; interior code must call `memory::pool::free` or `PoolBox`")]
+#[deprecated(
+    note = "NT export shim; interior code must call `memory::pool::free_checked` or `PoolBox`"
+)]
 pub(crate) unsafe extern "C" fn ExFreePool(p: *mut core::ffi::c_void) {
     // SAFETY: pool block is uniquely owned and no longer referenced.
     check_free_result(p.addr(), unsafe { free(p.cast()) });

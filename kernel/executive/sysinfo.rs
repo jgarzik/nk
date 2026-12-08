@@ -61,9 +61,9 @@ fn listed() -> Option<Vec<Listed>> {
             let (path, file_name) = rules::module_path(origin, name);
             list.push(Listed {
                 base: module.base,
-                size: module.size as u32,
+                size: u32::try_from(module.size).unwrap_or(u32::MAX),
                 load_count: if module.library {
-                    module.references.min(u32::from(u16::MAX)) as u16
+                    u16::try_from(module.references).unwrap_or(u16::MAX)
                 } else {
                     1
                 },
@@ -104,6 +104,20 @@ fn put_i64(buf: &mut [u8], off: usize, v: i64) {
 #[inline]
 fn put_usize(buf: &mut [u8], off: usize, v: usize) {
     buf[off..off + size_of::<usize>()].copy_from_slice(&v.to_le_bytes());
+}
+
+/// Narrow a compile-time struct/constant size to `u32`.
+#[expect(clippy::cast_possible_truncation, reason = "asserted to fit in u32")]
+const fn size_u32(n: usize) -> u32 {
+    assert!(n <= u32::MAX as usize);
+    n as u32
+}
+
+/// Convert a 64-bit virtual address to `usize` on this 64-bit kernel.
+#[expect(clippy::cast_possible_truncation, reason = "64-bit target")]
+#[inline]
+const fn u64_to_usize(v: u64) -> usize {
+    v as usize
 }
 
 /// Write a module's path as Windows does: its characters and the
@@ -225,11 +239,18 @@ fn process_list(out: &mut [u8], buffer_orig_addr: usize, length: u32) -> (NTSTAT
         };
         let thread_bytes = e.threads.len() * thread_sz;
         let entry_size = (proc_hdr + thread_bytes + name_bytes).next_multiple_of(8);
-        let next_off = if idx + 1 < entries.len() {
-            entry_size as u32
-        } else {
-            0
-        };
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "entry_size and thread count are bounded by checked total_needed <= u32::MAX"
+        )]
+        let (next_off, thread_count) = (
+            if idx + 1 < entries.len() {
+                entry_size as u32
+            } else {
+                0
+            },
+            e.threads.len() as u32,
+        );
         let p = &mut out[offset..offset + proc_hdr];
         put_u32(
             p,
@@ -239,52 +260,48 @@ fn process_list(out: &mut [u8], buffer_orig_addr: usize, length: u32) -> (NTSTAT
         put_u32(
             p,
             offset_of!(SYSTEM_PROCESS_INFORMATION, NumberOfThreads),
-            e.threads.len() as u32,
+            thread_count,
         );
         put_u32(
             p,
             offset_of!(SYSTEM_PROCESS_INFORMATION, NumberOfThreadsHighWatermark),
-            e.threads.len() as u32,
+            thread_count,
         );
         put_i32(
             p,
             offset_of!(SYSTEM_PROCESS_INFORMATION, BasePriority),
             e.base_priority,
         );
-        put_usize(
+        put_u64(
             p,
             offset_of!(SYSTEM_PROCESS_INFORMATION, UniqueProcessId),
-            e.pid as usize,
+            e.pid,
         );
-        put_usize(
+        put_u64(
             p,
             offset_of!(SYSTEM_PROCESS_INFORMATION, InheritedFromUniqueProcessId),
-            e.parent_pid as usize,
+            e.parent_pid,
         );
         put_u32(
             p,
             offset_of!(SYSTEM_PROCESS_INFORMATION, SessionId),
             e.session_id,
         );
-        put_usize(
+        put_u64(
             p,
             offset_of!(SYSTEM_PROCESS_INFORMATION, UniqueProcessKey),
-            e.pid as usize,
+            e.pid,
         );
 
         let threads_base = offset + proc_hdr;
         for (ti, &tid) in e.threads.iter().enumerate() {
             let t = &mut out[threads_base + ti * thread_sz..threads_base + (ti + 1) * thread_sz];
-            put_usize(
+            put_u64(
                 t,
                 offset_of!(SYSTEM_THREAD_INFORMATION, UniqueProcess),
-                e.pid as usize,
+                e.pid,
             );
-            put_usize(
-                t,
-                offset_of!(SYSTEM_THREAD_INFORMATION, UniqueThread),
-                tid as usize,
-            );
+            put_u64(t, offset_of!(SYSTEM_THREAD_INFORMATION, UniqueThread), tid);
             put_i32(
                 t,
                 offset_of!(SYSTEM_THREAD_INFORMATION, Priority),
@@ -303,8 +320,8 @@ fn process_list(out: &mut [u8], buffer_orig_addr: usize, length: u32) -> (NTSTAT
             let raw_name = nk_pod::as_bytes_slice(&e.name);
             out[name_off..name_off + raw_name.len()].copy_from_slice(raw_name);
             put_u16(out, name_off + raw_name.len(), 0);
-            let byte_len = (e.name.len() * 2).min(usize::from(u16::MAX)) as u16;
-            let max_len = ((e.name.len() + 1) * 2).min(usize::from(u16::MAX)) as u16;
+            let byte_len = u16::try_from(e.name.len() * 2).unwrap_or(u16::MAX);
+            let max_len = u16::try_from((e.name.len() + 1) * 2).unwrap_or(u16::MAX);
             let us_off = offset + offset_of!(SYSTEM_PROCESS_INFORMATION, ImageName);
             put_u16(out, us_off + offset_of!(UNICODE_STRING, Length), byte_len);
             put_u16(
@@ -330,18 +347,19 @@ fn process_list(out: &mut [u8], buffer_orig_addr: usize, length: u32) -> (NTSTAT
 fn modules(out: &mut [u8]) -> Option<(NTSTATUS, u32, usize)> {
     let list = listed()?;
     let length = u32::try_from(out.len()).unwrap_or(u32::MAX);
-    let plan = rules::module_list(list.len() as u32, length);
+    let count = u32::try_from(list.len()).unwrap_or(u32::MAX);
+    let plan = rules::module_list(count, length);
     if plan.count {
-        put_u32(out, 0, list.len() as u32);
+        put_u32(out, 0, count);
     }
     let entry_size = size_of::<RTL_PROCESS_MODULE_INFORMATION>();
     for (index, module) in list.iter().take(plan.entries as usize).enumerate() {
         let base = RTL_PROCESS_MODULES_HEADER + index * entry_size;
         let e = &mut out[base..base + entry_size];
-        put_usize(
+        put_u64(
             e,
             offset_of!(RTL_PROCESS_MODULE_INFORMATION, ImageBase),
-            module.base as usize,
+            module.base,
         );
         put_u32(
             e,
@@ -352,7 +370,7 @@ fn modules(out: &mut [u8]) -> Option<(NTSTATUS, u32, usize)> {
         put_u16(
             e,
             offset_of!(RTL_PROCESS_MODULE_INFORMATION, LoadOrderIndex),
-            index as u16,
+            u16::try_from(index).unwrap_or(u16::MAX),
         );
         put_u16(
             e,
@@ -403,19 +421,24 @@ fn modules_ex(out: &mut [u8], length: u32) -> Option<(NTSTATUS, u32)> {
     }
     out[..needed].fill(0);
     let base_info_off = offset_of!(RTL_PROCESS_MODULE_INFORMATION_EX, BaseInfo);
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "RTL_PROCESS_MODULE_INFORMATION_EX fits in u16"
+    )]
+    let next_offset = entry_size as u16;
     for (index, module) in list.iter().enumerate() {
         let off = index * entry_size;
         let e = &mut out[off..off + entry_size];
         put_u16(
             e,
             offset_of!(RTL_PROCESS_MODULE_INFORMATION_EX, NextOffset),
-            entry_size as u16,
+            next_offset,
         );
         let b = &mut e[base_info_off..base_info_off + size_of::<RTL_PROCESS_MODULE_INFORMATION>()];
-        put_usize(
+        put_u64(
             b,
             offset_of!(RTL_PROCESS_MODULE_INFORMATION, ImageBase),
-            module.base as usize,
+            module.base,
         );
         put_u32(
             b,
@@ -426,7 +449,7 @@ fn modules_ex(out: &mut [u8], length: u32) -> Option<(NTSTATUS, u32)> {
         put_u16(
             b,
             offset_of!(RTL_PROCESS_MODULE_INFORMATION, LoadOrderIndex),
-            index as u16,
+            u16::try_from(index).unwrap_or(u16::MAX),
         );
         put_u16(
             b,
@@ -448,10 +471,10 @@ fn modules_ex(out: &mut [u8], length: u32) -> Option<(NTSTATUS, u32)> {
             &mut b[path_off..path_off + MODULE_PATH_LENGTH],
             &module.path,
         );
-        put_usize(
+        put_u64(
             e,
             offset_of!(RTL_PROCESS_MODULE_INFORMATION_EX, DefaultBase),
-            module.base as usize,
+            module.base,
         );
     }
     // Final entry at `list.len()` already has `NextOffset == 0`.
@@ -463,7 +486,7 @@ fn modules_ex(out: &mut [u8], length: u32) -> Option<(NTSTATUS, u32)> {
 fn basic(to: &mut [u8]) {
     let (pages, lowest, highest) = memory::physical_memory();
     let processors = smp::online_count();
-    let clamp = |value: u64| value.min(u64::from(u32::MAX)) as u32;
+    let clamp = |value: u64| u32::try_from(value).unwrap_or(u32::MAX);
     put_u32(to, offset_of!(SYSTEM_BASIC_INFORMATION, Reserved), 0);
     put_u32(
         to,
@@ -473,7 +496,7 @@ fn basic(to: &mut [u8]) {
     put_u32(
         to,
         offset_of!(SYSTEM_BASIC_INFORMATION, PageSize),
-        memory::PAGE_SIZE as u32,
+        const { size_u32(memory::PAGE_SIZE) },
     );
     put_u32(
         to,
@@ -496,17 +519,17 @@ fn basic(to: &mut [u8]) {
         offset_of!(SYSTEM_BASIC_INFORMATION, AllocationGranularity),
         0x1_0000,
     );
-    put_usize(
+    put_u64(
         to,
         offset_of!(SYSTEM_BASIC_INFORMATION, MinimumUserModeAddress),
-        LOWEST_USER_ADDRESS as usize,
+        LOWEST_USER_ADDRESS,
     );
     // The last address below the 64 KiB no-access region that ends
     // the user range.
-    put_usize(
+    put_u64(
         to,
         offset_of!(SYSTEM_BASIC_INFORMATION, MaximumUserModeAddress),
-        USER_PROBE_ADDRESS as usize - 1,
+        USER_PROBE_ADDRESS - 1,
     );
     // One group of at most 64 processors, numbered from zero.
     put_usize(
@@ -514,7 +537,8 @@ fn basic(to: &mut [u8]) {
         offset_of!(SYSTEM_BASIC_INFORMATION, ActiveProcessorsAffinityMask),
         usize::MAX >> (usize::BITS as usize - processors),
     );
-    to[offset_of!(SYSTEM_BASIC_INFORMATION, NumberOfProcessors)] = processors as u8;
+    to[offset_of!(SYSTEM_BASIC_INFORMATION, NumberOfProcessors)] =
+        u8::try_from(processors).unwrap_or(u8::MAX);
 }
 
 /// `MaxSystemInfoClass` for Windows 10 19045.2006 (`ntkrnlmp.pdb`).
@@ -571,12 +595,12 @@ pub(crate) fn query_system_information(
     let (status, reported) = match class {
         SYSTEM_BASIC_INFORMATION_CLASS | 62 => fixed(
             &mut staged,
-            Fixed::Exactly(size_of::<SYSTEM_BASIC_INFORMATION>() as u32),
+            Fixed::Exactly(const { size_u32(size_of::<SYSTEM_BASIC_INFORMATION>()) }),
             &basic,
         ),
         SYSTEM_KERNEL_DEBUGGER_INFORMATION_CLASS => fixed(
             &mut staged,
-            Fixed::AtLeast(size_of::<SYSTEM_KERNEL_DEBUGGER_INFORMATION>() as u32),
+            Fixed::AtLeast(const { size_u32(size_of::<SYSTEM_KERNEL_DEBUGGER_INFORMATION>()) }),
             &|out| {
                 // Enabled and present go together: NK's debugger is
                 // either there and answering (`debug=on`) or not there.
@@ -587,7 +611,7 @@ pub(crate) fn query_system_information(
         ),
         SYSTEM_ISOLATED_USER_MODE_INFORMATION_CLASS => fixed(
             &mut staged,
-            Fixed::Exactly(SYSTEM_ISOLATED_USER_MODE_INFORMATION_SIZE as u32),
+            Fixed::Exactly(const { size_u32(SYSTEM_ISOLATED_USER_MODE_INFORMATION_SIZE) }),
             &|out| {
                 // No secure kernel, no hypervisor-enforced code
                 // integrity: every bit clear.
@@ -595,12 +619,13 @@ pub(crate) fn query_system_information(
             },
         ),
         SYSTEM_HYPERVISOR_INFORMATION_CLASS => {
+            const HV_SIZE: u32 = size_u32(SYSTEM_HYPERVISOR_INFORMATION_SIZE);
             if rq.is_user() {
                 (STATUS_ACCESS_DENIED, 0)
-            } else if length == SYSTEM_HYPERVISOR_INFORMATION_SIZE as u32 {
+            } else if length == HV_SIZE {
                 // No Hyper-V enlightenments active (`HvlQueryEnlightenmentInfo`).
                 staged[..SYSTEM_HYPERVISOR_INFORMATION_SIZE].fill(0);
-                (STATUS_SUCCESS, SYSTEM_HYPERVISOR_INFORMATION_SIZE as u32)
+                (STATUS_SUCCESS, HV_SIZE)
             } else {
                 (STATUS_INFO_LENGTH_MISMATCH, 0)
             }
@@ -632,7 +657,7 @@ pub(crate) fn query_system_information(
         // brand string queried by `acpi.sys` once `CentralProcessor\0` exists.
         105 => {
             let brand = crate::arch::PROCESSOR_BRAND;
-            let needed = brand.len() as u32;
+            let needed = const { size_u32(crate::arch::PROCESSOR_BRAND.len()) };
             if length < needed {
                 (STATUS_INFO_LENGTH_MISMATCH, needed)
             } else {
@@ -644,7 +669,7 @@ pub(crate) fn query_system_information(
             if let Err(st) = require_set_privilege(nk_security::token::SE_TCB_PRIVILEGE, rq) {
                 (st, 0)
             } else {
-                let size = SYSTEM_BOOT_GRAPHICS_INFORMATION_SIZE as u32;
+                let size = const { size_u32(SYSTEM_BOOT_GRAPHICS_INFORMATION_SIZE) };
                 if length != size {
                     (STATUS_INFO_LENGTH_MISMATCH, size)
                 } else if let Some(fb) = super::bootgfx::framebuffer() {
@@ -713,7 +738,7 @@ pub(crate) fn query_system_information(
             if rq.is_user() {
                 return Err(nk_ntabi::nt_err!(STATUS_ACCESS_DENIED));
             }
-            let size = SYSTEM_BOOT_ENTROPY_INFORMATION_SIZE as u32;
+            let size = const { size_u32(SYSTEM_BOOT_ENTROPY_INFORMATION_SIZE) };
             if let Ok(exact) =
                 <&mut [u8; SYSTEM_BOOT_ENTROPY_INFORMATION_SIZE]>::try_from(staged.as_mut_slice())
             {
@@ -742,7 +767,11 @@ pub(crate) fn query_system_information(
             put_u16(out, 0, crate::arch::PROCESSOR_ARCHITECTURE);
             put_u16(out, 2, 6); // ProcessorLevel
             put_u16(out, 4, 0); // ProcessorRevision
-            put_u16(out, 6, smp::online_count() as u16);
+            put_u16(
+                out,
+                6,
+                u16::try_from(smp::online_count()).unwrap_or(u16::MAX),
+            );
             put_u32(out, 8, 0);
         }),
         // `SystemNumaProcessorMap` (55): `HighestNodeNumber = 0`, 1 node with `smp::online()`.
@@ -763,7 +792,7 @@ pub(crate) fn query_system_information(
         210 | 211 => (STATUS_NOT_IMPLEMENTED, 0),
         // `SystemPerformanceInformation` (2): 312+ bytes (Windows 10 `SYSTEM_PERFORMANCE_INFORMATION`).
         2 => fixed(&mut staged, Fixed::AtLeast(312), &|out| {
-            let free = crate::memory::free_frame_count() as u32;
+            let free = u32::try_from(crate::memory::free_frame_count()).unwrap_or(u32::MAX);
             out.fill(0);
             put_u32(out, 0x2C, free); // AvailablePages
             put_u32(out, 0x34, free.max(0x10000)); // CommitLimit
@@ -771,14 +800,14 @@ pub(crate) fn query_system_information(
         // `SystemTimeOfDayInformation` (3): up to 48 bytes.
         3 => {
             let max = 48u32;
-            let n = length.min(max) as usize;
+            let n = length.min(max);
             let now = time::system_time();
             let boot = now.saturating_sub(time::interrupt_time());
             let mut raw = [0u8; 48];
             raw[0..8].copy_from_slice(&boot.to_le_bytes());
             raw[8..16].copy_from_slice(&now.to_le_bytes());
-            staged[..n].copy_from_slice(&raw[..n]);
-            (STATUS_SUCCESS, n as u32)
+            staged[..n as usize].copy_from_slice(&raw[..n as usize]);
+            (STATUS_SUCCESS, n)
         }
         // `SystemRangeStartInformation` (50): 8-byte canonical system start.
         50 => fixed(&mut staged, Fixed::Exactly(8), &|out| {
@@ -841,6 +870,10 @@ pub(crate) fn query_system_information(
                         let name_bytes = pf.name.len().saturating_mul(2);
                         let name_max_bytes = name_bytes.saturating_add(2);
                         let entry_size = (hdr_size + name_max_bytes).next_multiple_of(8);
+                        #[expect(
+                            clippy::cast_possible_truncation,
+                            reason = "entry_size is bounded by checked total_needed <= u32::MAX"
+                        )]
                         let next_off = if idx + 1 < files.len() {
                             entry_size as u32
                         } else {
@@ -877,12 +910,12 @@ pub(crate) fn query_system_information(
                         put_u16(
                             &mut staged,
                             us_off + offset_of!(UNICODE_STRING, Length),
-                            name_bytes.min(usize::from(u16::MAX)) as u16,
+                            u16::try_from(name_bytes).unwrap_or(u16::MAX),
                         );
                         put_u16(
                             &mut staged,
                             us_off + offset_of!(UNICODE_STRING, MaximumLength),
-                            name_max_bytes.min(usize::from(u16::MAX)) as u16,
+                            u16::try_from(name_max_bytes).unwrap_or(u16::MAX),
                         );
                         put_usize(
                             &mut staged,
@@ -946,40 +979,43 @@ pub(crate) fn query_system_information(
                             Vec::new()
                         };
                         drop(proc_ref);
-                        let byte_len = units.len() * 2;
-                        if byte_len > u16::MAX as usize {
-                            (STATUS_NAME_TOO_LONG, 0)
-                        } else if usize::from(max_len) < byte_len {
-                            // Windows reports required length in `ImageName.MaximumLength`
-                            // (offset +10) and zeroes `ImageName.Length` (offset +8).
-                            put_u16(&mut staged, 8, 0);
-                            put_u16(&mut staged, 10, byte_len as u16);
-                            (STATUS_INFO_LENGTH_MISMATCH, 24)
-                        } else if byte_len > 0 && dst_addr == 0 {
-                            (STATUS_INVALID_PARAMETER, 0)
-                        } else {
-                            let copy_res = if byte_len > 0 {
-                                let bytes = nk_pod::as_bytes_slice(&units);
-                                let dst_buf = core::ptr::with_exposed_provenance_mut(dst_addr);
-                                // SAFETY: fault-protected copy to caller's `ImageName.Buffer`
-                                // (validated against `max_len >= byte_len` above).
-                                unsafe {
-                                    crate::syscall::capture::UserOutBuf::new_result(
-                                        dst_buf,
-                                        Ok(byte_len),
-                                        rq,
-                                    )
+                        match u16::try_from(units.len().saturating_mul(2)) {
+                            Err(_) => (STATUS_NAME_TOO_LONG, 0),
+                            Ok(byte_len_u16) if max_len < byte_len_u16 => {
+                                // Windows reports required length in `ImageName.MaximumLength`
+                                // (offset +10) and zeroes `ImageName.Length` (offset +8).
+                                put_u16(&mut staged, 8, 0);
+                                put_u16(&mut staged, 10, byte_len_u16);
+                                (STATUS_INFO_LENGTH_MISMATCH, 24)
+                            }
+                            Ok(byte_len_u16) if byte_len_u16 > 0 && dst_addr == 0 => {
+                                (STATUS_INVALID_PARAMETER, 0)
+                            }
+                            Ok(byte_len_u16) => {
+                                let byte_len = usize::from(byte_len_u16);
+                                let copy_res = if byte_len > 0 {
+                                    let bytes = nk_pod::as_bytes_slice(&units);
+                                    let dst_buf = core::ptr::with_exposed_provenance_mut(dst_addr);
+                                    // SAFETY: fault-protected copy to caller's `ImageName.Buffer`
+                                    // (validated against `max_len >= byte_len` above).
+                                    unsafe {
+                                        crate::syscall::capture::UserOutBuf::new_result(
+                                            dst_buf,
+                                            Ok(byte_len),
+                                            rq,
+                                        )
+                                    }
+                                    .copy_from_slice(bytes)
+                                } else {
+                                    Ok(())
+                                };
+                                match copy_res {
+                                    Ok(()) => {
+                                        put_u16(&mut staged, 8, byte_len_u16);
+                                        (STATUS_SUCCESS, 24)
+                                    }
+                                    Err(err) => (err, 0),
                                 }
-                                .copy_from_slice(bytes)
-                            } else {
-                                Ok(())
-                            };
-                            match copy_res {
-                                Ok(()) => {
-                                    put_u16(&mut staged, 8, byte_len as u16);
-                                    (STATUS_SUCCESS, 24)
-                                }
-                                Err(err) => (err, 0),
                             }
                         }
                     }
@@ -1090,7 +1126,12 @@ pub(crate) unsafe extern "C" fn RtlQueryModuleInformation(
         // SAFETY: per the contract.
         unsafe { information_length.read_unaligned() }
     };
-    let answer = rules::aux_modules(list.len() as u32, size_per_module, buffer.addr(), given);
+    let answer = rules::aux_modules(
+        u32::try_from(list.len()).unwrap_or(u32::MAX),
+        size_per_module,
+        buffer.addr(),
+        given,
+    );
     let (status, length) = match answer {
         AuxAnswer::BadSize => return STATUS_INVALID_PARAMETER_2,
         AuxAnswer::Misaligned => return STATUS_INVALID_PARAMETER_3,
@@ -1406,7 +1447,11 @@ pub(crate) fn set_system_information(
                     .map(|h| module.base + u64::from(h.entry_rva));
                 let export_va = (module.exports.rva != 0 && module.exports.size != 0)
                     .then_some(module.base + u64::from(module.exports.rva));
-                Some((entry_va, export_va, module.size as u32))
+                Some((
+                    entry_va,
+                    export_va,
+                    u32::try_from(module.size).unwrap_or(u32::MAX),
+                ))
             })
             .flatten();
             // SAFETY: `info_ptr` is a writable kernel `SYSTEM_GDI_DRIVER_INFORMATION`.
@@ -1415,12 +1460,14 @@ pub(crate) fn set_system_information(
                 (&raw mut (*info_ptr).SectionPointer).write_unaligned(section);
                 if let Some((entry_va, export_va, img_len)) = meta {
                     if let Some(ev) = entry_va {
-                        (&raw mut (*info_ptr).EntryPoint)
-                            .write_unaligned(core::ptr::with_exposed_provenance_mut(ev as usize));
+                        (&raw mut (*info_ptr).EntryPoint).write_unaligned(
+                            core::ptr::with_exposed_provenance_mut(u64_to_usize(ev)),
+                        );
                     }
                     if let Some(xv) = export_va {
-                        (&raw mut (*info_ptr).ExportSectionPointer)
-                            .write_unaligned(core::ptr::with_exposed_provenance_mut(xv as usize));
+                        (&raw mut (*info_ptr).ExportSectionPointer).write_unaligned(
+                            core::ptr::with_exposed_provenance_mut(u64_to_usize(xv)),
+                        );
                     }
                     (&raw mut (*info_ptr).ImageLength).write_unaligned(img_len);
                 }
@@ -1462,7 +1509,10 @@ pub(crate) fn set_system_information(
             return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
         }
         let req = information.read::<SYSTEM_THREAD_CID_PRIORITY_INFORMATION>()?;
-        if !(1..=31).contains(&req.Priority) {
+        let Ok(priority) = u8::try_from(req.Priority) else {
+            return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
+        };
+        if !(1..=31).contains(&priority) {
             return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
         }
         let held = crate::process::cid::lookup_thread(req.ClientId.UniqueThread.as_u64())?;
@@ -1473,7 +1523,7 @@ pub(crate) fn set_system_information(
                 return Err(nk_ntabi::nt_err!(nk_ntabi::status::STATUS_INVALID_CID));
             }
         }
-        held.set_priority(req.Priority as u8);
+        held.set_priority(priority);
         return Ok(NtSuccess::SUCCESS);
     }
     // `SystemConsoleInformation` (132 / `0x84`): `kernelbase!ConsoleAllocate`

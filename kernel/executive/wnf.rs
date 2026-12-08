@@ -407,6 +407,10 @@ pub(crate) fn query_wnf_state_data(
         change_stamp.write_opt(stamp)?;
         if !buffer_size.is_null() {
             let cap = buffer.len_checked()?;
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "WNF payload is capped at MAX_WNF_DATA_SIZE (4 KiB)"
+            )]
             buffer_size.write(data.len() as u32)?;
             if cap < data.len() {
                 return Err(nk_ntabi::nt_err!(STATUS_BUFFER_TOO_SMALL));
@@ -1013,15 +1017,25 @@ pub(crate) fn get_complete_wnf_state_subscription(
             }
         }
     };
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "WNF payload is capped at MAX_WNF_DATA_SIZE (4 KiB)"
+    )]
+    let state_data_size = data.len() as u32;
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "WnfDeliveryDescriptor is 48 bytes"
+    )]
+    const DESC_SIZE: u32 = size_of::<WnfDeliveryDescriptor>() as u32;
     let desc = WnfDeliveryDescriptor {
         subscription_id: sub_id,
         state_name,
         change_stamp,
-        state_data_size: data.len() as u32,
+        state_data_size,
         event_mask,
         type_id,
         state_data_offset: if fits && !data.is_empty() {
-            size_of::<WnfDeliveryDescriptor>() as u32
+            DESC_SIZE
         } else {
             0
         },

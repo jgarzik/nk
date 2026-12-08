@@ -760,7 +760,7 @@ pub(crate) unsafe extern "C" fn SeAppendPrivileges(
         // SAFETY: caller guarantees `state` is a valid aligned `ACCESS_STATE`.
         if unsafe { (*state).PrivilegesAllocated } != 0 {
             // SAFETY: `used` was previously pool-allocated by `SeAppendPrivileges`.
-            pool::assert_free(used.addr(), unsafe { pool::free(used.cast()) });
+            unsafe { pool::free_checked(used.cast()) };
         }
         // SAFETY: `aux` is a valid writable `AUX_ACCESS_DATA`.
         unsafe { (*aux).PrivilegesUsed = moved };
@@ -1053,7 +1053,7 @@ pub(crate) fn nt_access_check_by_type_and_audit_alarm<'s>(
 /// since.
 pub(crate) unsafe extern "C" fn SeFreePrivileges(privileges: *mut PRIVILEGE_SET) {
     // SAFETY: per the contract: a pool block.
-    pool::assert_free(privileges.addr(), unsafe { pool::free(privileges.cast()) });
+    unsafe { pool::free_checked(privileges.cast()) };
 }
 
 /// [`SeAccessCheckWithHint`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-seaccesscheckwithhint):

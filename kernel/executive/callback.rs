@@ -479,18 +479,30 @@ pub(crate) fn self_test() -> Result<u32, &'static str> {
     use nk_ntabi::io::UNICODE_STRING;
     let none = core::ptr::null_mut::<c_void>();
     let number = |n: usize| core::ptr::without_provenance_mut::<c_void>(n);
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "OBJECT_ATTRIBUTES fits in u32"
+    )]
+    let attr_len = size_of::<OBJECT_ATTRIBUTES>() as u32;
     let attributes = |name: *const UNICODE_STRING| OBJECT_ATTRIBUTES {
-        Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+        Length: attr_len,
         RootDirectory: none,
         ObjectName: name,
         Attributes: 0x40,
         SecurityDescriptor: none,
         SecurityQualityOfService: none,
     };
-    let counted = |text: &mut [u16]| UNICODE_STRING {
-        Length: (text.len() * 2) as u16,
-        MaximumLength: (text.len() * 2) as u16,
-        Buffer: text.as_mut_ptr(),
+    let counted = |text: &mut [u16]| {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "test names are short UTF-16 literals"
+        )]
+        let byte_len = (text.len() * 2) as u16;
+        UNICODE_STRING {
+            Length: byte_len,
+            MaximumLength: byte_len,
+            Buffer: text.as_mut_ptr(),
+        }
     };
     TALLY.store(0, Ordering::Release);
     // `ExCreateCallback` with attributes that name `name`, or nothing.

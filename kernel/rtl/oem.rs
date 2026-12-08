@@ -144,6 +144,10 @@ pub(crate) unsafe extern "C" fn RtlOemStringToCountedUnicodeString(
     // units.
     unsafe {
         let from = Narrow::of(source);
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "counted STRING byte length is a u16"
+        )]
         let to = match counted_target(
             destination.cast(),
             from.bytes().len() as u32 * 2,
@@ -177,6 +181,10 @@ unsafe fn to_counted_oem(
     // SAFETY: per the contract; the target holds one byte per unit.
     unsafe {
         let from = Wide::of(source);
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "UNICODE_STRING unit count fits in u16"
+        )]
         let to = match counted_target(destination, from.len() as u32, allocate) {
             Ok(Some(to)) => to,
             Ok(None) => return STATUS_SUCCESS,
@@ -195,7 +203,7 @@ unsafe fn to_counted_oem(
             }
         }
         if status != STATUS_SUCCESS && allocate {
-            pool::assert_free(to.addr(), pool::free(to));
+            pool::free_checked(to.cast());
             (&raw mut (*destination).Buffer).write_unaligned(core::ptr::null_mut());
         }
         status
@@ -375,8 +383,13 @@ pub(crate) unsafe extern "C" fn RtlUpcaseUnicodeToOemN(
         unsafe { oem_out.add(i).write(b) };
     }
     if !oem_bytes_out.is_null() {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "count <= max_oem_bytes <= u32::MAX"
+        )]
+        let written_bytes = count as u32;
         // SAFETY: per the contract.
-        unsafe { oem_bytes_out.write_unaligned(count as u32) };
+        unsafe { oem_bytes_out.write_unaligned(written_bytes) };
     }
     STATUS_SUCCESS
 }
@@ -426,10 +439,13 @@ pub(crate) unsafe extern "C" fn RtlUTF8ToUnicodeN(
             unsafe { unicode_dst.add(idx).write_unaligned(unit) };
         },
     );
-    let out_bytes = if unicode_dst.is_null() {
-        (outcome.needed * 2) as u32
+    let units_out = if unicode_dst.is_null() {
+        outcome.needed
     } else {
-        (outcome.written * 2) as u32
+        outcome.written
+    };
+    let Some(out_bytes) = units_out.checked_mul(2).and_then(|b| u32::try_from(b).ok()) else {
+        return STATUS_BUFFER_OVERFLOW;
     };
     // SAFETY: per the contract.
     unsafe { actual_bytes.write_unaligned(out_bytes) };
@@ -480,10 +496,13 @@ pub(crate) unsafe extern "C" fn RtlUnicodeToUTF8N(
             }
         },
     );
-    let out_bytes = if utf8_dst.is_null() {
-        outcome.needed as u32
+    let bytes_out = if utf8_dst.is_null() {
+        outcome.needed
     } else {
-        outcome.written as u32
+        outcome.written
+    };
+    let Ok(out_bytes) = u32::try_from(bytes_out) else {
+        return STATUS_BUFFER_OVERFLOW;
     };
     // SAFETY: per the contract.
     unsafe { actual_bytes.write_unaligned(out_bytes) };

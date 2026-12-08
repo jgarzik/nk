@@ -888,7 +888,7 @@ pub(crate) unsafe extern "C" fn IoWMIWriteEvent(event: *mut c_void) -> NTSTATUS 
     }
     // SAFETY: per the contract; anything but a pool block stops the
     // system, as freeing it does on Windows.
-    pool::assert_free(event.addr(), unsafe { pool::free(event.cast()) });
+    unsafe { pool::free_checked(event) };
     STATUS_SUCCESS
 }
 

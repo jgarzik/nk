@@ -122,7 +122,7 @@ pub(crate) unsafe extern "C" fn SeDeassignSecurity(descriptor: *mut *mut c_void)
     let block = unsafe { descriptor.read_unaligned() };
     if !block.is_null() {
         // SAFETY: caller guarantees `*descriptor` was allocated by `SeAssignSecurity` and not freed.
-        pool::assert_free(block.addr(), unsafe { pool::free(block.cast()) });
+        unsafe { pool::free_checked(block) };
     }
     // SAFETY: caller guarantees `descriptor` is writable.
     unsafe { descriptor.write_unaligned(core::ptr::null_mut()) };

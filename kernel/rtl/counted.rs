@@ -136,7 +136,10 @@ pub(crate) unsafe fn from_narrow(
     allocate: bool,
     page: &CodePage,
 ) -> NTSTATUS {
-    let Some((length, needed)) = codepage::ansi_to_unicode_lengths(bytes.len() as u16) else {
+    let Some((length, needed)) = u16::try_from(bytes.len())
+        .ok()
+        .and_then(codepage::ansi_to_unicode_lengths)
+    else {
         return STATUS_INVALID_PARAMETER_2;
     };
     // SAFETY: per the contract; the buffer, the caller's or the fresh
@@ -230,11 +233,7 @@ pub(crate) unsafe extern "C" fn RtlIntegerToUnicode(
     let Some((text, count)) = convert::integer_text(value, base) else {
         return STATUS_INVALID_PARAMETER;
     };
-    let (pad, byte_len) = if length < 0 {
-        (true, length.unsigned_abs() as usize)
-    } else {
-        (false, length as usize)
-    };
+    let (pad, byte_len) = (length < 0, length.unsigned_abs() as usize);
     let max_chars = byte_len / 2;
     if count > max_chars {
         return STATUS_BUFFER_OVERFLOW;
@@ -535,7 +534,7 @@ pub(crate) unsafe extern "C" fn RtlTimeToTimeFields(time: *const i64, fields: *m
             second,
             milliseconds,
             weekday,
-        ] = convert::time_fields(time.read_unaligned() as u64);
+        ] = convert::time_fields(time.read_unaligned().cast_unsigned());
         fields.write_unaligned(TIME_FIELDS {
             Year: year,
             Month: month,
@@ -570,7 +569,7 @@ pub(crate) unsafe extern "C" fn RtlTimeToElapsedTimeFields(
             second,
             milliseconds,
             weekday,
-        ] = convert::elapsed_time_fields(time.read_unaligned() as u64);
+        ] = convert::elapsed_time_fields(time.read_unaligned().cast_unsigned());
         fields.write_unaligned(TIME_FIELDS {
             Year: year,
             Month: month,
@@ -769,7 +768,13 @@ pub(crate) unsafe extern "C" fn RtlInt64ToUnicodeString(
         if usize::from(header.MaximumLength) >= bytes + 2 {
             header.Buffer.add(count).write_unaligned(0);
         }
-        header.Length = bytes as u16;
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "bytes <= header.MaximumLength <= u16::MAX"
+        )]
+        {
+            header.Length = bytes as u16;
+        }
         string.write_unaligned(header);
     }
     STATUS_SUCCESS
@@ -798,6 +803,10 @@ pub(crate) unsafe extern "C" fn RtlCharToInteger(
         units.push(u16::from(b));
         p = p.wrapping_add(1);
     }
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "units.len() is bounded by u16::MAX / 2"
+    )]
     let byte_len = (units.len() * 2) as u16;
     match convert::unicode_to_integer(byte_len, units.into_iter(), base) {
         Some(v) => {
@@ -831,6 +840,7 @@ pub(crate) unsafe extern "C" fn RtlIsNameLegalDOS8Dot3(
         if u > 0x7F {
             return 0;
         }
+        #[expect(clippy::cast_possible_truncation, reason = "u <= 0x7F checked above")]
         oem_bytes.push((u as u8).to_ascii_uppercase());
     }
     let has_spaces = oem_bytes.contains(&b' ');
@@ -842,6 +852,11 @@ pub(crate) unsafe extern "C" fn RtlIsNameLegalDOS8Dot3(
         return 0;
     }
     if !oem_name.is_null() {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "FAT 8.3 name length is at most 12 bytes"
+        )]
+        let oem_len = oem_bytes.len() as u16;
         // SAFETY: per the contract.
         unsafe {
             let mut dest = oem_name.read_unaligned();
@@ -852,7 +867,7 @@ pub(crate) unsafe extern "C" fn RtlIsNameLegalDOS8Dot3(
                     return 0;
                 }
                 dest.Buffer = buf;
-                dest.MaximumLength = (oem_bytes.len() + 1) as u16;
+                dest.MaximumLength = oem_len + 1;
             }
             if usize::from(dest.MaximumLength) < oem_bytes.len() {
                 return 0;
@@ -860,7 +875,7 @@ pub(crate) unsafe extern "C" fn RtlIsNameLegalDOS8Dot3(
             for (i, &b) in oem_bytes.iter().enumerate() {
                 dest.Buffer.add(i).write(b);
             }
-            dest.Length = oem_bytes.len() as u16;
+            dest.Length = oem_len;
             oem_name.write_unaligned(dest);
         }
     }

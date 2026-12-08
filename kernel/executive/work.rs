@@ -328,7 +328,9 @@ const ITEM_ROUTINE: u32 = 0;
 /// how much memory a driver sets aside for a work item it initialises
 /// itself: Windows' `IO_WORKITEM`, which NK's is.
 pub(crate) extern "C" fn IoSizeofWorkItem() -> u32 {
-    size_of::<IO_WORKITEM>() as u32
+    #[expect(clippy::cast_possible_truncation, reason = "IO_WORKITEM fits in u32")]
+    const SIZE: u32 = size_of::<IO_WORKITEM>() as u32;
+    SIZE
 }
 
 /// [`IoInitializeWorkItem`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-ioinitializeworkitem):
@@ -622,6 +624,7 @@ mod embedded_tests {
     /// afterwards. Returns the routines run.
     pub(crate) fn runs_test() -> Result<u64, &'static str> {
         reset();
+        #[expect(clippy::cast_possible_truncation, reason = "QUEUES is 3")]
         for queue_type in 0..QUEUES as u32 {
             prepare(queue_type as usize);
             queue(queue_type as usize, queue_type);
@@ -652,7 +655,9 @@ mod embedded_tests {
         /// Queue the items `first..first + 32` from a thread.
         fn from_thread(first: usize) {
             for index in first..first + 32 {
-                queue(index, (index % QUEUES) as u32);
+                #[expect(clippy::cast_possible_truncation, reason = "index % QUEUES < 3")]
+                let queue_type = (index % QUEUES) as u32;
+                queue(index, queue_type);
             }
         }
         /// # Safety
