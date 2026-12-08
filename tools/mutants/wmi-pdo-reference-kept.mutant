@@ -3,4 +3,4 @@
 scenario: x86_64
 fails: wmi.pdo
 file: kernel/io/wmi.rs
-remove:                 unsafe { object::object::dereference(pdo as *mut u8) };
+remove:                 drop(unsafe { object::object::ObRef::adopt(pdo as *mut u8) });

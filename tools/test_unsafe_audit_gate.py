@@ -704,6 +704,9 @@ class UnsafeAuditGateTests(unittest.TestCase):
             prod, _ = gate.measure_metrics(repo)
             self.assertEqual(prod["foo"]["raw_ob_ref_deref"], 2)
             self.assertEqual(prod["object"]["raw_ob_ref_deref"], 0)
+            errs = gate.check_ob_ref_confinement(repo)
+            self.assertEqual(len(errs), 2)
+            self.assertTrue(all("ob-ref-confinement" in e for e in errs))
 
 
 if __name__ == "__main__":

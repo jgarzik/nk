@@ -15,7 +15,7 @@ io_raw_deref_allowlist = [
 
 [production]
 interior_unsafe_fn = 944
-unsafe_stmts = 9782
+unsafe_stmts = 9778
 safe_fn_raw_ptr = 212
 unsafe_impl_send_sync = 58
 missing_invariants = 0
@@ -28,7 +28,7 @@ ignored_user_params = 0
 atomics = 147
 seq_cst = 71
 interior_export_calls = 0
-raw_ob_ref_deref = 30
+raw_ob_ref_deref = 0
 
 [selftest]
 unsafe_stmts = 6204
@@ -191,7 +191,7 @@ raw_ob_ref_deref = 0
 
 [subsystems.io]
 interior_unsafe_fn = 192
-unsafe_stmts = 2219
+unsafe_stmts = 2215
 safe_fn_raw_ptr = 27
 unsafe_impl_send_sync = 4
 missing_invariants = 0
@@ -204,7 +204,7 @@ ignored_user_params = 0
 atomics = 9
 seq_cst = 20
 interior_export_calls = 0
-raw_ob_ref_deref = 30
+raw_ob_ref_deref = 0
 
 [subsystems.kcore]
 interior_unsafe_fn = 151
