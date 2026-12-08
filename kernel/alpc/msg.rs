@@ -1,6 +1,8 @@
 //! ALPC message transfer, cancellation, message queries, and client
 //! impersonation / sender-handle opening.
 
+#![forbid(unsafe_code)]
+
 use super::attr::{CapturedSendAttrs, capture_send_attrs, write_recv_attrs};
 use super::{
     AlpcPort, KernelMessage, KernelReplyOutcome, MAX_INLINE_MSG, ReadyWake, STATE, WaiterEvent,
@@ -749,21 +751,17 @@ pub(crate) fn alpc_impersonate_client_of_port(
         requested,
         rq,
     );
-    // SAFETY: current thread and send-time snapshotted `tok_ref` are live;
-    // `Worn` transfers a counted token ref into the thread slot. Pass
-    // `copy_on_open = true` so `NtOpenThreadToken` duplicates a captured primary
-    // token into a `TokenType::Impersonation` token (required by `NtAccessCheck`).
-    unsafe {
-        crate::security::impersonate::set(
-            cur_thread.ptr(),
-            Some(crate::security::impersonate::Worn {
-                token: tok_ref,
-                level,
-                effective_only: false,
-                copy_on_open: true,
-            }),
-        );
-    }
+    // Pass `copy_on_open = true` so `NtOpenThreadToken` duplicates a captured
+    // primary token into a `TokenType::Impersonation` token (required by `NtAccessCheck`).
+    crate::security::impersonate::set(
+        &cur_thread,
+        Some(crate::security::impersonate::Worn {
+            token: tok_ref,
+            level,
+            effective_only: false,
+            copy_on_open: true,
+        }),
+    );
     Ok(NtSuccess::SUCCESS)
 }
 

@@ -89,7 +89,7 @@ pub(crate) fn query_system_information_ex(
                 return fail_with_len(return_length, STATUS_INFO_LENGTH_MISMATCH, Some(2));
             }
             let node = input.read::<u16>()?;
-            let highest = crate::kcore::smp::KeQueryHighestNodeNumber();
+            let highest = crate::kcore::smp::highest_node_number();
             if node > highest {
                 return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
             }

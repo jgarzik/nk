@@ -56,11 +56,8 @@ fn call<R>(service: impl FnOnce() -> R) -> R {
 
     impl Drop for BspAffinityGuard {
         fn drop(&mut self) {
-            if let Some(mut prev) = self.0.take() {
-                // SAFETY: balances `KeSetSystemGroupAffinityThread` below.
-                unsafe {
-                    crate::kcore::thread::KeRevertToUserGroupAffinityThread(&raw mut prev);
-                }
+            if let Some(prev) = self.0.take() {
+                crate::kcore::thread::revert_to_user_group_affinity(prev);
             }
         }
     }
@@ -68,20 +65,12 @@ fn call<R>(service: impl FnOnce() -> R) -> R {
     crate::kcore::irql::expect_passive("UEFI runtime variable service");
     let one_at_a_time = FIRMWARE.lock();
     let pinned = if !crate::kcore::pcr::current_thread().is_null() {
-        let mut bsp = GROUP_AFFINITY {
+        let bsp = GROUP_AFFINITY {
             Mask: 1,
             Group: 0,
             Reserved: [0; 3],
         };
-        let mut prev = GROUP_AFFINITY {
-            Mask: 0,
-            Group: 0,
-            Reserved: [0; 3],
-        };
-        // SAFETY: local `GROUP_AFFINITY` structs at `PASSIVE_LEVEL`.
-        unsafe {
-            crate::kcore::thread::KeSetSystemGroupAffinityThread(&raw mut bsp, &raw mut prev);
-        }
+        let (_, prev) = crate::kcore::thread::set_system_group_affinity(bsp);
         BspAffinityGuard(Some(prev))
     } else {
         BspAffinityGuard(None)

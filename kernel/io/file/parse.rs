@@ -508,7 +508,12 @@ pub(crate) unsafe extern "C" fn parse_device(
         );
         (*file).IrpList.Flink = &raw mut (*file).IrpList;
         (*file).IrpList.Blink = &raw mut (*file).IrpList;
-        security::token::SeCreateAccessState(state, aux, desired, &FILE_GENERIC_MAPPING);
+        let _ = security::token::create_access_state(
+            &mut *state.cast::<core::mem::MaybeUninit<_>>(),
+            &mut *aux.cast::<core::mem::MaybeUninit<_>>(),
+            desired,
+            Some(FILE_GENERIC_MAPPING),
+        );
         let named = set_name(file, remainder);
         // SAFETY: `file` is freshly allocated and owned by this open path.
         if let Some(file_ext) = super::ext_raw(file) {
@@ -560,7 +565,7 @@ pub(crate) unsafe extern "C" fn parse_device(
         };
         let granted = (&raw const (*state).PreviouslyGrantedAccess).read()
             | (&raw const (*state).RemainingDesiredAccess).read();
-        security::token::SeDeleteAccessState(state);
+        security::token::delete_access_state(&mut *state);
         drop(crate::memory::pool::PoolBox::from_raw(ctx_raw));
         (*file).RelatedFileObject = core::ptr::null_mut();
         result.map(|r| (r, granted))

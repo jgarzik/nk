@@ -170,10 +170,7 @@ const SYSTEM_CLAIMS_HOLDER: usize = usize::MAX;
 /// Make the engine's mutex, seed machine-wide RAM/MMIO resource reservations,
 /// and start the PnP engine thread. Once, before anything else here is used.
 pub(crate) fn init() -> Result<(), &'static str> {
-    // SAFETY: the storage of the mutex, initialised once here before any use.
-    unsafe {
-        ENGINE.mutex.init();
-    }
+    ENGINE.mutex.init();
     let _ = ENGINE
         .wake
         .init(crate::kcore::EventKind::Synchronization, false);

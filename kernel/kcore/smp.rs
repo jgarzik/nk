@@ -8,7 +8,6 @@ use super::{irql, thread, time};
 use crate::executive::callback;
 use crate::hal::platform;
 use crate::memory::stack::{KernelStack, StackBounds};
-use crate::object::handle::OBJ_KERNEL_HANDLE;
 use crate::{arch, memory};
 use core::ffi::c_void;
 #[cfg(feature = "selftest")]
@@ -17,13 +16,11 @@ use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use nk_bootinfo::BootInfo;
 use nk_kcore::topology::{self, Record};
 use nk_ntabi::interrupt::GROUP_AFFINITY;
-use nk_ntabi::io::UNICODE_STRING;
 use nk_ntabi::ke::{
     KE_PROCESSOR_ADD_COMPLETE_NOTIFY, KE_PROCESSOR_ADD_FAILURE_NOTIFY,
     KE_PROCESSOR_ADD_START_NOTIFY, KE_PROCESSOR_CHANGE_ADD_EXISTING,
     KE_PROCESSOR_CHANGE_NOTIFY_CONTEXT, PROCESSOR_CALLBACK_FUNCTION, PROCESSOR_NUMBER,
 };
-use nk_ntabi::ob::OBJECT_ATTRIBUTES;
 use nk_ntabi::status::{NTSTATUS, STATUS_INVALID_PARAMETER, STATUS_SUCCESS};
 #[cfg(feature = "selftest")]
 use nk_ntabi::status::{STATUS_INFO_LENGTH_MISMATCH, STATUS_UNSUCCESSFUL};
@@ -87,10 +84,8 @@ const ALL_PROCESSOR_GROUPS: u16 = 0xFFFF;
 
 /// [`KeQueryActiveProcessorCountEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kequeryactiveprocessorcountex):
 /// the processors running in a group, or in all groups. There is one
-/// group, number 0, as on any Windows system of up to 64 processors;
-/// another group has none.
-#[allow(non_snake_case)]
-pub(crate) extern "C" fn KeQueryActiveProcessorCountEx(group: u16) -> u32 {
+/// Active processor count in `group` (`ALL_PROCESSOR_GROUPS` or group `0`).
+pub(crate) fn active_processor_count(group: u16) -> u32 {
     match group {
         ALL_PROCESSOR_GROUPS | 0 => online_count() as u32,
         _ => 0,
@@ -107,7 +102,7 @@ pub(crate) extern "C" fn KeQueryActiveProcessorCountEx(group: u16) -> u32 {
 #[allow(non_snake_case)]
 pub(crate) unsafe extern "C" fn KeQueryActiveProcessorCount(mask: *mut u64) -> u32 {
     if mask.is_null() {
-        return KeQueryActiveProcessorCountEx(ALL_PROCESSOR_GROUPS);
+        return active_processor_count(ALL_PROCESSOR_GROUPS);
     }
     let online = online();
     // SAFETY: per the contract.
@@ -179,9 +174,9 @@ pub(crate) fn self_test() -> Result<usize, &'static str> {
     if usize::from(KeNumberProcessors.0.load(Ordering::Acquire)) != online_count() {
         return Err("KeNumberProcessors does not match online processor count");
     }
-    if KeQueryActiveProcessorCountEx(ALL_PROCESSOR_GROUPS) as usize != online_count()
-        || KeQueryActiveProcessorCountEx(0) as usize != online_count()
-        || KeQueryActiveProcessorCountEx(1) != 0
+    if active_processor_count(ALL_PROCESSOR_GROUPS) as usize != online_count()
+        || active_processor_count(0) as usize != online_count()
+        || active_processor_count(1) != 0
     {
         return Err("the active processor count is not the processors running, all in group 0");
     }
@@ -222,22 +217,30 @@ pub(crate) unsafe extern "C" fn KeGetCurrentProcessorNumberEx(
     index
 }
 
-/// [`KeGetProcessorIndexFromNumber`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kegetprocessorindexfromnumber).
-///
-/// # Safety
-/// `number` is readable.
-#[allow(non_snake_case)]
-pub(crate) unsafe extern "C" fn KeGetProcessorIndexFromNumber(
-    number: *const PROCESSOR_NUMBER,
-) -> u32 {
-    // SAFETY: per the contract.
-    let number = unsafe { number.read_unaligned() };
+/// Convert a `PROCESSOR_NUMBER` into a zero-based system processor index (or
+/// `topology::INVALID_INDEX` if out of range).
+pub(crate) fn processor_index_from_number(number: PROCESSOR_NUMBER) -> u32 {
     topology::index_from_number(
         number.Group,
         number.Number,
         number.Reserved,
         online_count() as u32,
     )
+}
+
+/// [`KeGetProcessorIndexFromNumber`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kegetprocessorindexfromnumber).
+///
+/// # Safety
+/// `number` is readable.
+#[allow(non_snake_case)]
+#[deprecated(
+    note = "NT export shim; interior code must call `kcore::smp::processor_index_from_number`"
+)]
+pub(crate) unsafe extern "C" fn KeGetProcessorIndexFromNumber(
+    number: *const PROCESSOR_NUMBER,
+) -> u32 {
+    // SAFETY: per the contract.
+    processor_index_from_number(unsafe { number.read_unaligned() })
 }
 
 /// [`KeGetProcessorNumberFromIndex`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kegetprocessornumberfromindex).
@@ -312,9 +315,8 @@ pub(crate) extern "C" fn KeGetCurrentNodeNumber() -> u16 {
     0
 }
 
-/// [`KeQueryHighestNodeNumber`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kequeryhighestnodenumber).
-#[allow(non_snake_case)]
-pub(crate) extern "C" fn KeQueryHighestNodeNumber() -> u16 {
+/// Highest NUMA node number (`0`; NK runs a single NUMA node).
+pub(crate) const fn highest_node_number() -> u16 {
     0
 }
 
@@ -370,7 +372,7 @@ pub(crate) unsafe extern "C" fn KeQueryLogicalProcessorRelationship(
         let processor = if number.is_null() {
             None
         } else {
-            let index = KeGetProcessorIndexFromNumber(number);
+            let index = processor_index_from_number(number.read_unaligned());
             if index == topology::INVALID_INDEX {
                 return STATUS_INVALID_PARAMETER;
             }
@@ -443,34 +445,9 @@ const PROCESSOR_ADD: [u16; 22] = {
     }
     wide
 };
-/// `OBJ_CASE_INSENSITIVE`, with which Windows opens it.
-use nk_ntabi::ob::OBJ_CASE_INSENSITIVE;
-
-/// Open `\Callback\ProcessorAdd`: the object, referenced, or null.
-fn processor_add_object() -> *mut callback::Callback {
-    let mut text = PROCESSOR_ADD;
-    let name = UNICODE_STRING {
-        Length: size_of_val(&text) as u16,
-        MaximumLength: size_of_val(&text) as u16,
-        Buffer: (&raw mut text).cast(),
-    };
-    let attributes = OBJECT_ATTRIBUTES {
-        Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
-        RootDirectory: core::ptr::null_mut(),
-        ObjectName: &raw const name,
-        Attributes: OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE,
-        SecurityDescriptor: core::ptr::null_mut(),
-        SecurityQualityOfService: core::ptr::null_mut(),
-    };
-    let mut object = core::ptr::null_mut();
-    // SAFETY: the attributes are whole and name a local that outlives
-    // the call; `object` is a local.
-    let status =
-        unsafe { callback::ExCreateCallback(&raw mut object, &raw const attributes, 0, 0) };
-    if status < 0 {
-        return core::ptr::null_mut();
-    }
-    object
+/// Open `\Callback\ProcessorAdd`.
+fn processor_add_object() -> Option<crate::object::object::ObRef<callback::Callback>> {
+    callback::open_by_name(&PROCESSOR_ADD).ok()
 }
 
 /// Tell `function` of the processor at `index`: `state` and `status`
@@ -536,15 +513,14 @@ pub(crate) unsafe extern "C" fn KeRegisterProcessorChangeCallback(
     context: *mut c_void,
     flags: u32,
 ) -> *mut callback::Registration {
-    let object = processor_add_object();
-    if object.is_null() {
+    let Some(object) = processor_add_object() else {
         return core::ptr::null_mut();
-    }
-    // SAFETY: the object is referenced until it is let go below; the
-    // rest per the contract.
+    };
+    // SAFETY: per the contract; `object` stays alive through `register`.
     unsafe {
-        let registration = callback::ExRegisterCallback(object, function as *const c_void, context);
-        crate::object::object::dereference(object.cast());
+        let registration =
+            callback::register(&object, function as *const () as usize, context.addr());
+        drop(object);
         if registration.is_null() || flags & KE_PROCESSOR_CHANGE_ADD_EXISTING == 0 {
             return registration;
         }
@@ -561,7 +537,7 @@ pub(crate) unsafe extern "C" fn KeRegisterProcessorChangeCallback(
                 &mut operation,
             );
             if operation < 0 {
-                callback::ExUnregisterCallback(registration);
+                callback::unregister(registration);
                 let refused = operation;
                 for started in 0..index {
                     notify_processor(
@@ -680,6 +656,7 @@ unsafe extern "C" fn noted(
 }
 
 #[cfg(feature = "selftest")]
+#[allow(deprecated)]
 /// A processor-change routine is registered with
 /// `\Callback\ProcessorAdd`; asked to, it is told of each processor
 /// there is, start then completion; refusing one undoes it all.
@@ -822,6 +799,7 @@ fn relationships_test(processors: u32) -> Result<(), &'static str> {
 }
 
 #[cfg(feature = "selftest")]
+#[allow(deprecated)]
 /// The processor queries answer for one group and one node holding
 /// every running processor. Returns the processors.
 pub(crate) fn queries_test() -> Result<u32, &'static str> {
@@ -874,13 +852,13 @@ pub(crate) fn queries_test() -> Result<u32, &'static str> {
         KeQueryMaximumProcessorCountEx(0),
         KeQueryMaximumProcessorCountEx(0xFFFF),
         KeQueryMaximumProcessorCountEx(1),
-        KeQueryActiveProcessorCountEx(0),
+        active_processor_count(0),
     );
     if counts != (processors, processors, 0, processors) {
         return Err("the processor counts of group 0 are not the running processors");
     }
     if (KeQueryActiveGroupCount(), KeQueryMaximumGroupCount()) != (1, 1)
-        || (KeGetCurrentNodeNumber(), KeQueryHighestNodeNumber()) != (0, 0)
+        || (KeGetCurrentNodeNumber(), highest_node_number()) != (0, 0)
         || KeQueryGroupAffinity(0) as u64 != online()
         || KeQueryGroupAffinity(1) != 0
         || KeGetRecommendedSharedDataAlignment() != 64

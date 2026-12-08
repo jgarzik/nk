@@ -144,14 +144,6 @@ pub(crate) extern "C" fn RtlNtStatusToDosErrorNoTeb(status: NTSTATUS) -> u32 {
     nk_rtl::doserror::dos_error(status.cast_unsigned())
 }
 
-/// [`RtlNtStatusToDosError`](https://learn.microsoft.com/en-us/windows/win32/api/winternl/nf-winternl-rtlntstatustodoserror):
-/// the same. Windows also keeps `status` as the last status in the
-/// calling thread's TEB; NK's threads have no TEB, as Windows' system
-/// threads have none, and for those Windows keeps nothing either.
-pub(crate) extern "C" fn RtlNtStatusToDosError(status: NTSTATUS) -> u32 {
-    RtlNtStatusToDosErrorNoTeb(status)
-}
-
 /// [`RtlIsStateSeparationEnabled`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-rtlisstateseparationenabled):
 /// whether OS state separation is enabled. False on NK (and standard
 /// Windows 10 desktop installations).
@@ -667,15 +659,6 @@ pub(crate) unsafe extern "C" fn RtlRandomEx(seed: *mut u32) -> u32 {
     next
 }
 
-/// `RtlRandom`: identical LCG to [`RtlRandomEx`].
-///
-/// # Safety
-/// `seed` points to a readable/writable `u32`.
-pub(crate) unsafe extern "C" fn RtlRandom(seed: *mut u32) -> u32 {
-    // SAFETY: forwarded to `RtlRandomEx`.
-    unsafe { RtlRandomEx(seed) }
-}
-
 /// `RtlGetNtGlobalFlags`: return the system `NtGlobalFlag` mask (`0`).
 pub(crate) extern "C" fn RtlGetNtGlobalFlags() -> u32 {
     0
@@ -1127,54 +1110,34 @@ pub(crate) unsafe extern "C" fn RtlCreateSystemVolumeInformationFolder(
 
     // Build a SECURITY_DESCRIPTOR granting FILE_ALL_ACCESS (0x001F_01FF) to
     // NT AUTHORITY\SYSTEM with OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE (0x03).
-    let mut sd = SECURITY_DESCRIPTOR {
-        Revision: 0,
-        Sbz1: 0,
-        Control: 0,
-        Owner: core::ptr::null_mut(),
-        Group: core::ptr::null_mut(),
-        Sacl: core::ptr::null_mut(),
-        Dacl: core::ptr::null_mut(),
-    };
     let mut dacl = [0u8; 64];
+    dacl[0] = nk_security::ACL_REVISION;
     #[expect(
         clippy::cast_possible_truncation,
         reason = "dacl is a 64-byte stack buffer"
     )]
-    let dacl_len = dacl.len() as u32;
-    // SAFETY: local buffers and immutable `SeExports` SYSTEM SID.
-    let sd_status = unsafe {
-        let mut st = crate::security::RtlCreateSecurityDescriptor(&raw mut sd, 1);
-        if st == STATUS_SUCCESS {
-            st = crate::security::sid::RtlCreateAcl(
-                dacl.as_mut_ptr().cast(),
-                dacl_len,
-                u32::from(nk_security::ACL_REVISION),
-            );
-        }
-        if st == STATUS_SUCCESS {
-            let sys_sid = (*crate::security::SeExports.0.table()).SeLocalSystemSid;
-            st = crate::security::RtlAddAccessAllowedAceEx(
-                dacl.as_mut_ptr(),
-                u32::from(nk_security::ACL_REVISION),
-                0x03,
-                0x001F_01FF,
-                sys_sid,
-            );
-        }
-        if st == STATUS_SUCCESS {
-            st = crate::security::RtlSetDaclSecurityDescriptor(
-                &raw mut sd,
-                1,
-                dacl.as_mut_ptr().cast(),
-                0,
-            );
-        }
-        st
-    };
-    if sd_status != STATUS_SUCCESS {
-        return sd_status;
+    let dacl_size = dacl.len() as u16;
+    dacl[2..4].copy_from_slice(&dacl_size.to_le_bytes());
+    if nk_security::add_access_allowed_ex(
+        &mut dacl,
+        u32::from(nk_security::ACL_REVISION),
+        0x03,
+        0x001F_01FF,
+        &nk_security::token::LOCAL_SYSTEM,
+    )
+    .is_err()
+    {
+        return nk_ntabi::status::STATUS_INVALID_ACL;
     }
+    let mut sd = SECURITY_DESCRIPTOR {
+        Revision: nk_security::SECURITY_DESCRIPTOR_REVISION,
+        Sbz1: 0,
+        Control: nk_security::SE_DACL_PRESENT,
+        Owner: core::ptr::null_mut(),
+        Group: core::ptr::null_mut(),
+        Sacl: core::ptr::null_mut(),
+        Dacl: dacl.as_mut_ptr().cast(),
+    };
 
     #[expect(
         clippy::cast_possible_truncation,

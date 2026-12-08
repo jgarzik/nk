@@ -14,9 +14,7 @@
 #![allow(non_snake_case)]
 
 use crate::io::irp;
-use crate::kcore::mutex::{
-    ExAcquireFastMutexUnsafe, ExReleaseFastMutexUnsafe, KeInitializeGuardedMutex,
-};
+use crate::kcore::mutex::{acquire_fast_mutex_unsafe, init_fast_mutex, release_fast_mutex_unsafe};
 use crate::kcore::seh::{self, Guard};
 use crate::kcore::thread;
 use crate::kcore::{Rank, SpinLock, thread::Thread};
@@ -138,7 +136,7 @@ impl NotifySyncGuard {
                 .wrapping_byte_add(core::mem::offset_of!(Sync, mutex))
                 .cast::<FAST_MUTEX>();
             // SAFETY: `sync` is an initialized `REAL_NOTIFY_SYNC` at <= APC_LEVEL in a critical region.
-            unsafe { ExAcquireFastMutexUnsafe(mutex_ptr) };
+            unsafe { acquire_fast_mutex_unsafe(mutex_ptr) };
             owner.store(me, Ordering::Release);
         }
         // SAFETY: current thread owns `s.mutex`, giving exclusive access to `count`.
@@ -167,7 +165,7 @@ impl Drop for NotifySyncGuard {
                 .wrapping_byte_add(core::mem::offset_of!(Sync, mutex))
                 .cast::<FAST_MUTEX>();
             // SAFETY: current thread holds `s.mutex` and is releasing its final recursion level.
-            unsafe { ExReleaseFastMutexUnsafe(mutex_ptr) };
+            unsafe { release_fast_mutex_unsafe(mutex_ptr) };
             crate::kcore::mutex::leave_critical_region();
         }
     }
@@ -463,7 +461,7 @@ pub(crate) unsafe extern "C" fn FsRtlNotifyInitializeSync(sync: *mut *mut c_void
             .wrapping_byte_add(core::mem::offset_of!(Sync, mutex))
             .cast::<FAST_MUTEX>();
         // SAFETY: `object` is a freshly allocated, unshared `Sync` pool block.
-        unsafe { KeInitializeGuardedMutex(mutex_ptr) };
+        init_fast_mutex(unsafe { &mut *mutex_ptr.cast::<core::mem::MaybeUninit<FAST_MUTEX>>() });
         // SAFETY: `object` is a freshly allocated, unshared `Sync` pool block.
         unsafe { (*object).owner = core::ptr::null_mut() };
         // SAFETY: `object` is a freshly allocated, unshared `Sync` pool block.

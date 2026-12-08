@@ -31,7 +31,7 @@ static QUEUED_LOCKS: [KSPIN_LOCK; LOCK_QUEUE_MAX] = [const { KSPIN_LOCK::new(0) 
 ///
 /// # Safety
 /// `lock` points to a live, aligned `KSPIN_LOCK`.
-pub(super) unsafe fn word<'a>(lock: *mut KSPIN_LOCK) -> &'a AtomicUsize {
+pub(crate) unsafe fn word<'a>(lock: *mut KSPIN_LOCK) -> &'a AtomicUsize {
     // SAFETY: per the contract; `KSPIN_LOCK` is `AtomicUsize`.
     unsafe { &*lock }
 }
@@ -57,14 +57,14 @@ fn release_ref(lock: &KSPIN_LOCK, name: &'static str) {
 ///
 /// # Safety
 /// As `word`.
-pub(super) unsafe fn acquire(lock: *mut KSPIN_LOCK) {
+pub(crate) unsafe fn acquire(lock: *mut KSPIN_LOCK) {
     // SAFETY: per the contract.
     acquire_ref(unsafe { word(lock) });
 }
 
 /// Set the IRQL for a driver. A driver asking for a move in the wrong
 /// direction gets it, as on Windows, and a report.
-pub(super) fn set_irql(new: KIRQL, raising: bool) -> KIRQL {
+fn set_irql(new: KIRQL, raising: bool) -> KIRQL {
     let old = irql::current();
     if raising && new < old {
         crate::debug::verify(format_args!("IRQL raised from {old} down to {new}"));
@@ -74,6 +74,16 @@ pub(super) fn set_irql(new: KIRQL, raising: bool) -> KIRQL {
     // SAFETY: driver-facing `KeRaiseIrql`/`KeLowerIrql` already ran verify checks above.
     unsafe { crate::arch::set_irql(new) };
     old
+}
+
+/// Raise IRQL to `new` for an unscoped C-ABI driver spinlock export (`ExAcquireSpinLock*`).
+pub(crate) fn raise_driver_irql(new: KIRQL) -> KIRQL {
+    set_irql(new, true)
+}
+
+/// Lower IRQL to `old` for an unscoped C-ABI driver spinlock export (`ExReleaseSpinLock*`).
+pub(crate) fn lower_driver_irql(old: KIRQL) {
+    set_irql(old, false);
 }
 
 /// [`KfRaiseIrql`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-keraiseirql):
@@ -90,11 +100,6 @@ pub(crate) extern "C" fn KeLowerIrql(new_irql: KIRQL) {
 /// `KfLowerIrql`: the name arm64 drivers import `KeLowerIrql` under.
 pub(crate) extern "C" fn KfLowerIrql(new_irql: KIRQL) {
     set_irql(new_irql, false);
-}
-
-/// [`KeGetCurrentIrql`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kegetcurrentirql).
-pub(crate) extern "C" fn KeGetCurrentIrql() -> KIRQL {
-    irql::current()
 }
 
 /// Acquire a kernel-owned `KSPIN_LOCK` (such as the global IRP cancel lock),
@@ -411,16 +416,10 @@ pub(crate) extern "C" fn KeAcquireQueuedSpinLock(number: u32) -> KIRQL {
     const LOCK_QUEUE_IO_VPB_LOCK: usize = 9;
     let idx = number as usize;
     if idx == LOCK_QUEUE_IO_CANCEL_LOCK {
-        let mut old = 0u8;
-        // SAFETY: `&raw mut old` is valid for one `KIRQL`.
-        unsafe { crate::io::irp::IoAcquireCancelSpinLock(&raw mut old) };
-        return old;
+        return crate::io::irp::acquire_cancel_lock();
     }
     if idx == LOCK_QUEUE_IO_VPB_LOCK {
-        let mut old = 0u8;
-        // SAFETY: `&raw mut old` is valid for one `KIRQL`.
-        unsafe { crate::io::mount::IoAcquireVpbSpinLock(&raw mut old) };
-        return old;
+        return crate::io::mount::vpb_lock().acquire_split();
     }
     if idx >= LOCK_QUEUE_MAX {
         crate::debug::bugcheck(format_args!(
@@ -438,12 +437,12 @@ pub(crate) extern "C" fn KeReleaseQueuedSpinLock(number: u32, old_irql: KIRQL) {
     const LOCK_QUEUE_IO_VPB_LOCK: usize = 9;
     let idx = number as usize;
     if idx == LOCK_QUEUE_IO_CANCEL_LOCK {
-        crate::io::irp::IoReleaseCancelSpinLock(old_irql);
+        crate::io::irp::release_cancel_lock(old_irql);
         return;
     }
     if idx == LOCK_QUEUE_IO_VPB_LOCK {
         // SAFETY: caller acquired `LockQueueIoVpbLock` via `KeAcquireQueuedSpinLock` or `IoAcquireVpbSpinLock`.
-        unsafe { crate::io::mount::IoReleaseVpbSpinLock(old_irql) };
+        unsafe { crate::io::mount::vpb_lock().release_split(old_irql) };
         return;
     }
     if idx >= LOCK_QUEUE_MAX {

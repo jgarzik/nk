@@ -3,4 +3,4 @@
 scenario: x86_64
 fails: ex.slist.order
 file: kernel/executive/slist.rs
-remove:             (*entry).Next.store(next, Ordering::Relaxed);
+remove:         unsafe { (*entry).Next.store(next, Ordering::Relaxed) };

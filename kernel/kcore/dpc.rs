@@ -216,16 +216,17 @@ pub(crate) fn watchdog() {
     }
 }
 
-/// [`KeInitializeDpc`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-keinitializedpc).
+/// Initialize `dpc` as an ordinary `KDPC` with `deferred_routine` and
+/// `deferred_context`.
 ///
 /// # Safety
 /// `dpc` points to writable storage for a `KDPC`.
-pub(crate) unsafe extern "C" fn KeInitializeDpc(
+pub(crate) unsafe fn initialize(
     dpc: *mut KDPC,
     deferred_routine: Option<KDEFERRED_ROUTINE>,
     deferred_context: *mut c_void,
 ) {
-    // SAFETY: per the contract.
+    // SAFETY: caller guarantees `dpc` points to writable `KDPC` storage.
     unsafe {
         dpc.write(KDPC {
             Type: DPC_OBJECT,
@@ -244,6 +245,20 @@ pub(crate) unsafe extern "C" fn KeInitializeDpc(
     }
 }
 
+/// [`KeInitializeDpc`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-keinitializedpc).
+///
+/// # Safety
+/// `dpc` points to writable storage for a `KDPC`.
+#[deprecated(note = "NT export shim; interior code must call `kcore::dpc::initialize`")]
+pub(crate) unsafe extern "C" fn KeInitializeDpc(
+    dpc: *mut KDPC,
+    deferred_routine: Option<KDEFERRED_ROUTINE>,
+    deferred_context: *mut c_void,
+) {
+    // SAFETY: per the contract.
+    unsafe { initialize(dpc, deferred_routine, deferred_context) };
+}
+
 /// [`KeInitializeThreadedDpc`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-keinitializethreadeddpc):
 /// a DPC that Windows may run in a thread at `PASSIVE_LEVEL` and, with
 /// threaded DPCs turned off, runs as an ordinary one. NK always runs it
@@ -259,9 +274,14 @@ pub(crate) unsafe extern "C" fn KeInitializeThreadedDpc(
 ) {
     // SAFETY: per the contract.
     unsafe {
-        KeInitializeDpc(dpc, deferred_routine, deferred_context);
+        initialize(dpc, deferred_routine, deferred_context);
         (&raw mut (*dpc).Type).write(nk_ntabi::ke::THREADED_DPC_OBJECT);
     }
+}
+
+/// Record `importance` in `dpc`.
+pub(crate) fn set_importance(dpc: &mut KDPC, importance: u8) {
+    dpc.Importance = importance;
 }
 
 /// [`KeSetImportanceDpc`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kesetimportancedpc):
@@ -274,16 +294,10 @@ pub(crate) unsafe extern "C" fn KeInitializeThreadedDpc(
 ///
 /// # Safety
 /// `dpc` points to a `KDPC` set up by `KeInitializeDpc`.
+#[deprecated(note = "NT export shim; interior code must call `kcore::dpc::set_importance`")]
 pub(crate) unsafe extern "C" fn KeSetImportanceDpc(dpc: *mut KDPC, importance: u32) {
     // SAFETY: per the contract.
-    unsafe { (&raw mut (*dpc).Importance).write(importance as u8) };
-}
-
-/// [`KeFlushQueuedDpcs`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-keflushqueueddpcs):
-/// return once every DPC queued on any processor before the call has
-/// run. For below `DISPATCH_LEVEL`.
-pub(crate) extern "C" fn KeFlushQueuedDpcs() {
-    flush();
+    set_importance(unsafe { &mut *dpc }, importance as u8);
 }
 
 /// Serializes concurrent `PASSIVE_LEVEL`/`APC_LEVEL` `KeGenericCallDpc`
@@ -449,18 +463,18 @@ pub(crate) unsafe extern "C" fn KeGenericCallDpc(
             let dpc = unsafe { (*dpcs_base.add(cpu)).as_mut_ptr() };
             if cpu == me {
                 // SAFETY: local uninit `KDPC`.
-                unsafe { KeInitializeDpc(dpc, Some(routine), context) };
+                unsafe { initialize(dpc, Some(routine), context) };
             } else {
                 // SAFETY: local uninit `KDPC`, live until `frame.state.exited == 0`.
                 unsafe {
-                    KeInitializeDpc(
+                    initialize(
                         dpc,
                         Some(generic_call_trampoline),
                         (&raw const frame.state).cast_mut().cast(),
                     );
-                    KeSetImportanceDpc(dpc, u32::from(HIGH_IMPORTANCE));
-                    KeSetTargetProcessorDpc(dpc, cpu as i8);
-                    KeInsertQueueDpc(dpc, core::ptr::null_mut(), core::ptr::null_mut());
+                    set_importance(&mut *dpc, HIGH_IMPORTANCE);
+                    let _ = set_target_processor_index(&*dpc, cpu as u32);
+                    let _ = insert_queue(dpc, core::ptr::null_mut(), core::ptr::null_mut());
                 }
             }
         }
@@ -571,24 +585,36 @@ pub(crate) unsafe extern "C" fn KeQueryDpcWatchdogInformation(
     STATUS_SUCCESS
 }
 
+/// Target `dpc` at processor `index` if valid and `dpc` is not currently queued.
+fn set_target_processor_index(dpc: &KDPC, index: u32) -> bool {
+    let Some(target) = topology::dpc_number(index) else {
+        return false;
+    };
+    if dpc.DpcData.load(Ordering::Acquire).is_null() {
+        dpc.Number.store(target, Ordering::Release);
+    }
+    true
+}
+
 /// [`KeSetTargetProcessorDpc`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kesettargetprocessordpc):
 /// have the DPC run on processor `number` in group 0.
 ///
 /// # Safety
 /// `dpc` points to a `KDPC` set up by `KeInitializeDpc`.
+#[deprecated(
+    note = "NT export shim; interior code must call `kcore::dpc::set_target_processor_index`"
+)]
 pub(crate) unsafe extern "C" fn KeSetTargetProcessorDpc(dpc: *mut KDPC, number: i8) {
     if number < 0 {
         return;
     }
-    let proc_number = PROCESSOR_NUMBER {
+    let index = super::smp::processor_index_from_number(PROCESSOR_NUMBER {
         Group: 0,
         Number: number as u8,
         Reserved: 0,
-    };
-    // SAFETY: per the contract; `proc_number` is a valid local struct.
-    unsafe {
-        let _ = KeSetTargetProcessorDpcEx(dpc, &raw const proc_number);
-    }
+    });
+    // SAFETY: per the contract.
+    let _ = set_target_processor_index(unsafe { &*dpc }, index);
 }
 
 /// [`KeSetTargetProcessorDpcEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kesettargetprocessordpcex):
@@ -600,42 +626,41 @@ pub(crate) unsafe extern "C" fn KeSetTargetProcessorDpc(dpc: *mut KDPC, number: 
 /// # Safety
 /// `dpc` points to a `KDPC` set up by `KeInitializeDpc`; `number` is
 /// readable.
+#[deprecated(
+    note = "NT export shim; interior code must call `kcore::dpc::set_target_processor_index`"
+)]
 pub(crate) unsafe extern "C" fn KeSetTargetProcessorDpcEx(
     dpc: *mut KDPC,
     number: *const PROCESSOR_NUMBER,
 ) -> NTSTATUS {
     // SAFETY: per the contract.
-    unsafe {
-        let index = super::smp::KeGetProcessorIndexFromNumber(number);
-        let Some(target) = topology::dpc_number(index) else {
-            return STATUS_INVALID_PARAMETER;
-        };
-        if queue_word(dpc).load(Ordering::Acquire).is_null() {
-            (*dpc).Number.store(target, Ordering::Release);
-        }
+    let proc_number = unsafe { number.read_unaligned() };
+    let index = super::smp::processor_index_from_number(proc_number);
+    // SAFETY: per the contract.
+    if set_target_processor_index(unsafe { &*dpc }, index) {
+        STATUS_SUCCESS
+    } else {
+        STATUS_INVALID_PARAMETER
     }
-    STATUS_SUCCESS
 }
 
-/// [`KeInsertQueueDpc`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-keinsertqueuedpc):
-/// queue a DPC on its target processor, or on this one if it has none,
-/// and interrupt that processor to run it. `FALSE` if it is already
-/// queued. A DPC of high importance goes to the front of the queue.
+/// Queue `dpc` on its target processor (or the current processor if untargeted)
+/// and interrupt that processor to run it. Returns `false` if already queued.
 ///
 /// # Safety
-/// `dpc` points to a `KDPC` set up by `KeInitializeDpc` that stays valid
-/// until it has run or been removed.
-pub(crate) unsafe extern "C" fn KeInsertQueueDpc(
+/// `dpc` points to an initialized `KDPC` that stays valid until it has run or
+/// been removed.
+pub(crate) unsafe fn insert_queue(
     dpc: *mut KDPC,
     system_argument1: *mut c_void,
     system_argument2: *mut c_void,
-) -> u8 {
+) -> bool {
     // Stay on one processor from choosing its queue to asking for its
     // interrupt (may already be above `DISPATCH_LEVEL` when called from an ISR).
     let _irql =
         (irql::current() < irql::DISPATCH_LEVEL).then(|| irql::raise_to(irql::DISPATCH_LEVEL));
     let here = super::pcr::current_processor();
-    // SAFETY: per the contract.
+    // SAFETY: caller guarantees `dpc` is an initialized `KDPC`.
     let number = unsafe { (*dpc).Number.load(Ordering::Acquire) };
     let target = topology::dpc_target(number).unwrap_or(here);
     let Some(queue) = arch::percpu_of(target as usize).map(|p| p.dpcs()) else {
@@ -645,7 +670,7 @@ pub(crate) unsafe extern "C" fn KeInsertQueueDpc(
     };
     let queued = {
         let mut list = queue.list.lock();
-        // SAFETY: per the contract.
+        // SAFETY: caller guarantees `dpc` is an initialized `KDPC`.
         let free = unsafe { queue_word(dpc) }
             .compare_exchange(
                 core::ptr::null_mut(),
@@ -687,7 +712,25 @@ pub(crate) unsafe extern "C" fn KeInsertQueueDpc(
     // Dropping `_irql` restores the prior IRQL (if it drops below `DISPATCH_LEVEL`,
     // the self-interrupt DPC runs here).
     drop(_irql);
-    u8::from(queued)
+    queued
+}
+
+/// [`KeInsertQueueDpc`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-keinsertqueuedpc):
+/// queue a DPC on its target processor, or on this one if it has none,
+/// and interrupt that processor to run it. `FALSE` if it is already
+/// queued. A DPC of high importance goes to the front of the queue.
+///
+/// # Safety
+/// `dpc` points to a `KDPC` set up by `KeInitializeDpc` that stays valid
+/// until it has run or been removed.
+#[deprecated(note = "NT export shim; interior code must call `kcore::dpc::insert_queue`")]
+pub(crate) unsafe extern "C" fn KeInsertQueueDpc(
+    dpc: *mut KDPC,
+    system_argument1: *mut c_void,
+    system_argument2: *mut c_void,
+) -> u8 {
+    // SAFETY: per the contract.
+    u8::from(unsafe { insert_queue(dpc, system_argument1, system_argument2) })
 }
 
 /// [`KeRemoveQueueDpc`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-keremovequeuedpc):
@@ -733,12 +776,12 @@ fn plant(barrier: &Barrier) {
     // SAFETY: `barrier` outlives every processor's IPI and DPC; each processor
     // initializes and queues its own `dpcs[cpu]` slot exclusively.
     unsafe {
-        KeInitializeDpc(
+        initialize(
             dpc,
             Some(passed),
             (&raw const barrier.left).cast_mut().cast(),
         );
-        KeInsertQueueDpc(dpc, core::ptr::null_mut(), core::ptr::null_mut());
+        let _ = insert_queue(dpc, core::ptr::null_mut(), core::ptr::null_mut());
     }
 }
 
@@ -779,6 +822,7 @@ pub(crate) fn flush() {
 // ---- tests --------------------------------------------------------------
 
 #[cfg(feature = "selftest")]
+#[allow(deprecated)]
 mod embedded_tests {
     use super::*;
     use core::cell::UnsafeCell;

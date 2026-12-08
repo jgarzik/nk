@@ -261,7 +261,7 @@ pub(crate) unsafe extern "C" fn ExTryConvertSharedSpinLockExclusive(
 /// # Safety
 /// `lock` points to an initialised `EX_SPIN_LOCK`.
 pub(crate) unsafe extern "C" fn ExAcquireSpinLockShared(lock: *mut EX_SPIN_LOCK) -> KIRQL {
-    let old = kspin::KfRaiseIrql(irql::DISPATCH_LEVEL);
+    let old = kspin::raise_driver_irql(irql::DISPATCH_LEVEL);
     // SAFETY: per the contract.
     enter_shared(unsafe { &*lock });
     old
@@ -274,7 +274,7 @@ pub(crate) unsafe extern "C" fn ExAcquireSpinLockShared(lock: *mut EX_SPIN_LOCK)
 pub(crate) unsafe extern "C" fn ExReleaseSpinLockShared(lock: *mut EX_SPIN_LOCK, old_irql: KIRQL) {
     // SAFETY: per the contract.
     leave_shared(unsafe { &*lock });
-    kspin::KeLowerIrql(old_irql);
+    kspin::lower_driver_irql(old_irql);
 }
 
 /// [`ExAcquireSpinLockExclusive`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exacquirespinlockexclusive):
@@ -284,7 +284,7 @@ pub(crate) unsafe extern "C" fn ExReleaseSpinLockShared(lock: *mut EX_SPIN_LOCK,
 /// # Safety
 /// `lock` points to an initialised `EX_SPIN_LOCK`.
 pub(crate) unsafe extern "C" fn ExAcquireSpinLockExclusive(lock: *mut EX_SPIN_LOCK) -> KIRQL {
-    let old = kspin::KfRaiseIrql(irql::DISPATCH_LEVEL);
+    let old = kspin::raise_driver_irql(irql::DISPATCH_LEVEL);
     // SAFETY: per the contract.
     enter_exclusive(unsafe { &*lock });
     old
@@ -300,7 +300,7 @@ pub(crate) unsafe extern "C" fn ExReleaseSpinLockExclusive(
 ) {
     // SAFETY: per the contract.
     unsafe { &*lock }.store(0, Ordering::Release);
-    kspin::KeLowerIrql(old_irql);
+    kspin::lower_driver_irql(old_irql);
 }
 
 /// Run `change` with the driver's lock held and nothing able to
@@ -311,10 +311,10 @@ pub(crate) unsafe extern "C" fn ExReleaseSpinLockExclusive(
 unsafe fn interlocked<R>(lock: *mut KSPIN_LOCK, change: impl FnOnce() -> R) -> R {
     irql::at(irql::HIGH_LEVEL, || {
         // SAFETY: per the contract.
-        unsafe { kspin::KeAcquireSpinLockAtDpcLevel(lock) };
+        unsafe { kspin::acquire(lock) };
         let result = change();
         // SAFETY: taken above.
-        unsafe { kspin::KeReleaseSpinLockFromDpcLevel(lock) };
+        unsafe { kspin::word(lock) }.store(0, Ordering::Release);
         result
     })
 }
@@ -623,7 +623,7 @@ pub(crate) fn self_test() -> Result<(), &'static str> {
             &raw mut current,
         )
     };
-    let tick = crate::kcore::time::KeQueryTimeIncrement();
+    let tick = crate::kcore::time::time_increment();
     if [longest, shortest, current] != [tick; 3] || tick == 0 {
         return Err("ExQueryTimerResolution is not the clock's tick");
     }

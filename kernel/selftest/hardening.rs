@@ -3558,12 +3558,9 @@ nk_harden_ss_end:
                             )
                         };
                         if st_imp == STATUS_SUCCESS {
-                            // SAFETY: current thread is live.
-                            if let Some(worn) = unsafe {
-                                crate::security::impersonate::reference(
-                                    crate::kcore::thread::current(),
-                                )
-                            } {
+                            if let Some(worn) = crate::security::impersonate::reference(
+                                &crate::kcore::thread::CurrentThread::current(),
+                            ) {
                                 imp_ok = worn.level <= 1;
                             }
                             crate::security::impersonate::PsRevertToSelf();
@@ -4442,19 +4439,16 @@ nk_harden_ss_end:
             let anon_tok =
                 crate::security::token::create(nk_security::token::Token::anonymous())
                     .ok_or("failed to create anonymous token for duplicate escalation test")?;
-            let cur_thr = crate::kcore::thread::current();
-            // SAFETY: `cur_thr` is current thread; `Worn` transfers `anon_tok` ref.
-            unsafe {
-                crate::security::impersonate::set(
-                    cur_thr,
-                    Some(crate::security::impersonate::Worn {
-                        token: anon_tok.clone(),
-                        level: nk_security::token::SECURITY_IMPERSONATION,
-                        effective_only: false,
-                        copy_on_open: false,
-                    }),
-                );
-            }
+            let cur_thr = crate::kcore::thread::CurrentThread::current();
+            crate::security::impersonate::set(
+                &cur_thr,
+                Some(crate::security::impersonate::Worn {
+                    token: anon_tok.clone(),
+                    level: nk_security::token::SECURITY_IMPERSONATION,
+                    effective_only: false,
+                    copy_on_open: false,
+                }),
+            );
             let dup_slot = ubuf.wrapping_add(8).cast::<nk_ntabi::ob::Handle>();
             let st_esc = as_user_mode(|| {
                 // SAFETY: valid user pointer.
@@ -4470,10 +4464,7 @@ nk_harden_ss_end:
                     )
                 }
             });
-            // SAFETY: revert impersonation.
-            unsafe {
-                crate::security::impersonate::set(cur_thr, None);
-            }
+            crate::security::impersonate::set(&cur_thr, None);
             drop(anon_tok);
             let _ = as_user_mode(|| crate::syscall::nt::NtClose(ev_h));
             if st_esc != STATUS_ACCESS_DENIED {
@@ -5245,7 +5236,7 @@ nk_harden_ss_end:
                         );
                     }
                     crate::security::impersonate::set(
-                        cur_thr,
+                        &*cur_thr,
                         Some(crate::security::impersonate::Worn {
                             token: unpriv_tok.clone(),
                             level: nk_security::token::SECURITY_IMPERSONATION,
@@ -5357,9 +5348,7 @@ nk_harden_ss_end:
                     }
                 });
                 // SAFETY: revert impersonation.
-                unsafe {
-                    crate::security::impersonate::set(cur_thr, None);
-                }
+                crate::security::impersonate::set(unsafe { &*cur_thr }, None);
                 drop(unpriv_tok);
                 if st_tm_setup != STATUS_SUCCESS {
                     return Err("failed to create SYSTEM-only directory/link for TM log test");

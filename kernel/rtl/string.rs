@@ -121,8 +121,8 @@ pub(crate) extern "C" fn RtlUpcaseUnicodeChar(character: u16) -> u16 {
     nk_rtl::upcase_char(character)
 }
 
-/// BMP 1-to-1 lowercase conversion (`RtlDowncaseUnicodeChar`).
-pub(crate) extern "C" fn RtlDowncaseUnicodeChar(character: u16) -> u16 {
+/// BMP 1-to-1 lowercase conversion.
+pub(crate) fn downcase_unicode_char(character: u16) -> u16 {
     let Some(ch) = char::from_u32(u32::from(character)) else {
         return character;
     };
@@ -134,6 +134,11 @@ pub(crate) extern "C" fn RtlDowncaseUnicodeChar(character: u16) -> u16 {
         return character;
     }
     u16::try_from(u32::from(first)).unwrap_or(character)
+}
+
+/// BMP 1-to-1 lowercase conversion (`RtlDowncaseUnicodeChar`).
+pub(crate) extern "C" fn RtlDowncaseUnicodeChar(character: u16) -> u16 {
+    downcase_unicode_char(character)
 }
 
 /// [`RtlDowncaseUnicodeString`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtldowncaseunicodestring):
@@ -170,7 +175,7 @@ pub(crate) unsafe extern "C" fn RtlDowncaseUnicodeString(
         };
         for at in 0..from.len() {
             to.add(at)
-                .write_unaligned(RtlDowncaseUnicodeChar(from.unit(at)));
+                .write_unaligned(downcase_unicode_char(from.unit(at)));
         }
         (&raw mut (*destination).Length).write_unaligned(length);
     }

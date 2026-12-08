@@ -72,19 +72,6 @@ pub(crate) unsafe extern "C" fn RtlInitString(destination: *mut STRING, source: 
     }
 }
 
-/// [`RtlInitAnsiString`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-rtlinitansistring):
-/// [`RtlInitString`] under its other name.
-///
-/// # Safety
-/// As for [`RtlInitString`].
-pub(crate) unsafe extern "C" fn RtlInitAnsiString(
-    destination: *mut ANSI_STRING,
-    source: *const u8,
-) {
-    // SAFETY: per the contract.
-    unsafe { RtlInitString(destination, source) }
-}
-
 /// `RtlxAnsiStringToUnicodeSize`, which the WDK's
 /// [`RtlAnsiStringToUnicodeSize`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-rtlansistringtounicodesize)
 /// calls: the bytes the string takes in UTF-16, terminator included.

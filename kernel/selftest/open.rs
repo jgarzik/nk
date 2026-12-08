@@ -158,7 +158,7 @@ unsafe extern "C" fn create(device: *mut DEVICE_OBJECT, irp: *mut IRP) -> NTSTAT
             allocation: (*irp).Overlay[0],
             irp_flags: (*irp).Flags,
             requestor_mode: (*irp).RequestorMode,
-            previous_mode: crate::kcore::thread::ExGetPreviousMode(),
+            previous_mode: crate::kcore::thread::previous_mode().as_i8(),
             desired: (*context).DesiredAccess,
             full_options: (*context).FullCreateOptions,
             qos: !(*context).SecurityQos.is_null(),

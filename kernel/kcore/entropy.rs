@@ -88,7 +88,7 @@ impl Registry {
             // The driver's routine runs in the caller's context, as on
             // Windows. `Guard::Undo` clears `GATE_INITIALIZING` on SEH unwind.
             unsafe {
-                super::dpc::KeInitializeDpc(&raw mut (*state).Dpc, Some(deliver), state.cast());
+                super::dpc::initialize(&raw mut (*state).Dpc, Some(deliver), state.cast());
                 seh::call(
                     initialize,
                     [state.addr(), STATE_BYTES, context, 0],
@@ -177,7 +177,7 @@ impl Timing {
         if queue_dpc && full && routine.load(Ordering::Acquire) != 0 {
             // SAFETY: the DPC was set up before `routine` was published.
             unsafe {
-                super::dpc::KeInsertQueueDpc(
+                let _ = super::dpc::insert_queue(
                     &raw mut (*self.get()).Dpc,
                     core::ptr::null_mut(),
                     core::ptr::null_mut(),

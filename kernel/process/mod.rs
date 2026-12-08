@@ -177,15 +177,12 @@ pub(crate) fn terminate_thread(
     Ok(NtSuccess::SUCCESS)
 }
 
-/// [`PsCreateSystemThread`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-pscreatesystemthread).
-/// The handle is a kernel handle whatever the object attributes say:
-/// there is no other kind, and it is granted the access asked for.
-/// Attributes, process and client id are not looked at.
+/// Create a system thread and optionally write its handle and `CLIENT_ID`.
 ///
 /// # Safety
-/// `thread_handle` points to room for a handle; `start_routine` may be
-/// called with `start_context` in a new thread.
-pub(crate) unsafe extern "C" fn PsCreateSystemThread(
+/// `thread_handle`, `object_attributes`, `client_id` are null or valid kernel
+/// pointers; `start_routine` may be called with `start_context` in a new thread.
+pub(crate) unsafe fn create_system_thread_raw(
     thread_handle: *mut *mut c_void,
     desired_access: u32,
     object_attributes: *mut c_void,
@@ -197,7 +194,7 @@ pub(crate) unsafe extern "C" fn PsCreateSystemThread(
     let Some(routine) = start_routine else {
         return STATUS_INVALID_PARAMETER;
     };
-    // SAFETY: `PsCreateSystemThread` is a kernel DDI; `object_attributes` is
+    // SAFETY: `create_system_thread_raw` is kernel-mode; `object_attributes` is
     // null or a valid kernel-mode `OBJECT_ATTRIBUTES` pointer.
     let (rq, oa_attrs) = unsafe {
         (
@@ -225,7 +222,7 @@ pub(crate) unsafe extern "C" fn PsCreateSystemThread(
     } else {
         handle::is_kernel_handle_open(&rq, oa_attrs)
     };
-    // SAFETY: per the contract.
+    // SAFETY: caller upholds `thread_handle`, `object_attributes`, and `start_routine` contracts.
     unsafe {
         create_system_thread(routine, start_context, |thread| {
             let proc_body = if let Some(ref p) = target_proc {
@@ -246,8 +243,8 @@ pub(crate) unsafe extern "C" fn PsCreateSystemThread(
                 let cid = client_id.cast::<CLIENT_ID>();
                 cid.write_unaligned(CLIENT_ID {
                     UniqueProcess: nk_ntabi::ob::Handle::from_u64((&*proc_body).pid()),
-                    UniqueThread: nk_ntabi::ob::Handle::from_raw(process::PsGetThreadId(
-                        thread.cast(),
+                    UniqueThread: nk_ntabi::ob::Handle::from_usize(process::thread_tid(
+                        &*thread.cast::<thread::Thread>(),
                     )),
                 });
             }
@@ -273,10 +270,44 @@ pub(crate) unsafe extern "C" fn PsCreateSystemThread(
     }
 }
 
+/// [`PsCreateSystemThread`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-pscreatesystemthread).
+/// The handle is a kernel handle whatever the object attributes say:
+/// there is no other kind, and it is granted the access asked for.
+/// Attributes, process and client id are not looked at.
+///
+/// # Safety
+/// `thread_handle` points to room for a handle; `start_routine` may be
+/// called with `start_context` in a new thread.
+#[deprecated(
+    note = "NT export shim; interior code must call `process::create_system_thread_raw` or `create_system_thread`"
+)]
+pub(crate) unsafe extern "C" fn PsCreateSystemThread(
+    thread_handle: *mut *mut c_void,
+    desired_access: u32,
+    object_attributes: *mut c_void,
+    process_handle: *mut c_void,
+    client_id: *mut c_void,
+    start_routine: Option<StartRoutine>,
+    start_context: *mut c_void,
+) -> NTSTATUS {
+    // SAFETY: caller upholds `thread_handle`, `object_attributes`, and `start_routine` contracts.
+    unsafe {
+        create_system_thread_raw(
+            thread_handle,
+            desired_access,
+            object_attributes,
+            process_handle,
+            client_id,
+            start_routine,
+            start_context,
+        )
+    }
+}
+
 /// [`PsCreateSystemThreadEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-pscreatesystemthread):
 /// extended variant of [`PsCreateSystemThread`] (`vmbus.sys`). Optional
 /// `_attribute_list`, `_create_flags`, and `_silo` (NK runs only the host silo)
-/// are ignored; delegates directly to [`PsCreateSystemThread`].
+/// are ignored; delegates directly to [`create_system_thread_raw`].
 ///
 /// # Safety
 /// Same safety contract as [`PsCreateSystemThread`].
@@ -294,7 +325,7 @@ pub(crate) unsafe extern "C" fn PsCreateSystemThreadEx(
 ) -> NTSTATUS {
     // SAFETY: per caller contract.
     unsafe {
-        PsCreateSystemThread(
+        create_system_thread_raw(
             thread_handle,
             desired_access,
             object_attributes,
@@ -407,8 +438,7 @@ pub(crate) fn open_process(
     let tid = cid.UniqueThread.as_u64();
     let target = if tid != 0 {
         let th = cid::lookup_thread(tid)?;
-        // SAFETY: `th` holds a reference to a live `ETHREAD`.
-        let th_pid = unsafe { process::PsGetThreadProcessId(th.as_ptr()).addr() as u64 };
+        let th_pid = process::thread_pid(&th) as u64;
         if pid != 0 && th_pid != pid {
             return Err(nk_ntabi::nt_err!(STATUS_INVALID_CID));
         }
@@ -461,8 +491,7 @@ pub(crate) fn open_thread(
     let tid = cid.UniqueThread.as_u64();
     let target = cid::lookup_thread(tid)?;
     if pid != 0 {
-        // SAFETY: `target` holds a reference to a live `ETHREAD`.
-        let th_pid = unsafe { process::PsGetThreadProcessId(target.as_ptr()).addr() as u64 };
+        let th_pid = process::thread_pid(&target) as u64;
         if th_pid != pid {
             return Err(nk_ntabi::nt_err!(STATUS_INVALID_CID));
         }
@@ -813,17 +842,42 @@ pub(crate) fn thread_information_test() -> Result<u32, &'static str> {
 
 /// `ETHREAD.CrossThreadFlags` of `thread`, changed by atomic operations
 /// only, as Windows changes them.
-///
-/// # Safety
-/// `thread` is a live thread.
-unsafe fn cross_thread_flags<'a>(thread: *mut thread::Thread) -> &'a core::sync::atomic::AtomicU32 {
-    // SAFETY: per the contract: an aligned 32-bit field of its block.
+fn cross_thread_flags(thread: &thread::Thread) -> &core::sync::atomic::AtomicU32 {
+    // SAFETY: `thread` is a live `SafeBody` `Thread`; aligned 32-bit field.
     unsafe {
         core::sync::atomic::AtomicU32::from_ptr(thread::object_field(
-            thread,
+            core::ptr::from_ref(thread).cast_mut(),
             nk_ntabi::thread::CROSS_THREAD_FLAGS,
         ))
     }
+}
+
+/// Whether `thread` has `HARD_ERRORS_ARE_DISABLED` set.
+pub(crate) fn thread_hard_errors_disabled(thread: &thread::Thread) -> bool {
+    use core::sync::atomic::Ordering;
+    cross_thread_flags(thread).load(Ordering::Relaxed) & nk_ntabi::thread::HARD_ERRORS_ARE_DISABLED
+        != 0
+}
+
+/// Set or clear `HARD_ERRORS_ARE_DISABLED` on `thread`.
+pub(crate) fn set_thread_hard_errors_disabled(thread: &thread::Thread, disabled: bool) {
+    use core::sync::atomic::Ordering;
+    use nk_ntabi::thread::HARD_ERRORS_ARE_DISABLED;
+    let flags = cross_thread_flags(thread);
+    if disabled {
+        flags.fetch_or(HARD_ERRORS_ARE_DISABLED, Ordering::Relaxed);
+    } else {
+        flags.fetch_and(!HARD_ERRORS_ARE_DISABLED, Ordering::Relaxed);
+    }
+}
+
+/// Set whether the current thread's hard errors are enabled, returning the prior setting.
+pub(crate) fn set_thread_hard_error_mode(enable: bool) -> bool {
+    // SAFETY: the calling thread is a live `SafeBody`.
+    let current = unsafe { &*thread::current() };
+    let was = !thread_hard_errors_disabled(current);
+    set_thread_hard_errors_disabled(current, !enable);
+    was
 }
 
 /// `PsGetThreadHardErrorsAreDisabled` (`ntifs.h`): whether `thread`
@@ -831,13 +885,14 @@ unsafe fn cross_thread_flags<'a>(thread: *mut thread::Thread) -> &'a core::sync:
 ///
 /// # Safety
 /// `thread` is a live thread.
+#[deprecated(
+    note = "NT export shim; interior code must call `process::thread_hard_errors_disabled`"
+)]
 pub(crate) unsafe extern "C" fn PsGetThreadHardErrorsAreDisabled(
     thread: *mut thread::Thread,
 ) -> u8 {
-    use core::sync::atomic::Ordering;
-    // SAFETY: per the contract.
-    let flags = unsafe { cross_thread_flags(thread) }.load(Ordering::Relaxed);
-    u8::from(flags & nk_ntabi::thread::HARD_ERRORS_ARE_DISABLED != 0)
+    // SAFETY: per the contract; `Thread` is a `SafeBody`.
+    u8::from(thread_hard_errors_disabled(unsafe { &*thread }))
 }
 
 /// `PsSetThreadHardErrorsAreDisabled` (`ntifs.h`): set or clear the
@@ -845,33 +900,26 @@ pub(crate) unsafe extern "C" fn PsGetThreadHardErrorsAreDisabled(
 ///
 /// # Safety
 /// `thread` is a live thread.
+#[deprecated(
+    note = "NT export shim; interior code must call `process::set_thread_hard_errors_disabled`"
+)]
 pub(crate) unsafe extern "C" fn PsSetThreadHardErrorsAreDisabled(
     thread: *mut thread::Thread,
     disabled: u8,
 ) {
-    use core::sync::atomic::Ordering;
-    use nk_ntabi::thread::HARD_ERRORS_ARE_DISABLED;
-    // SAFETY: per the contract.
-    let flags = unsafe { cross_thread_flags(thread) };
-    if disabled != 0 {
-        flags.fetch_or(HARD_ERRORS_ARE_DISABLED, Ordering::Relaxed);
-    } else {
-        flags.fetch_and(!HARD_ERRORS_ARE_DISABLED, Ordering::Relaxed);
-    }
+    // SAFETY: per the contract; `Thread` is a `SafeBody`.
+    set_thread_hard_errors_disabled(unsafe { &*thread }, disabled != 0);
 }
 
 /// [`IoSetThreadHardErrorMode`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-iosetthreadharderrormode):
 /// whether the calling thread's hard errors are shown from now on;
 /// returns whether they were. NK shows none in any case: the flag is
 /// kept for whoever reads it.
+#[deprecated(
+    note = "NT export shim; interior code must call `process::set_thread_hard_error_mode`"
+)]
 pub(crate) extern "C" fn IoSetThreadHardErrorMode(enable: u8) -> u8 {
-    let current = thread::current();
-    // SAFETY: the calling thread is live.
-    unsafe {
-        let was = PsGetThreadHardErrorsAreDisabled(current) == 0;
-        PsSetThreadHardErrorsAreDisabled(current, u8::from(enable == 0));
-        u8::from(was)
-    }
+    u8::from(set_thread_hard_error_mode(enable != 0))
 }
 
 /// `PsGetHostSilo` (`ntddk.h`): the host silo, which NK's silo routines

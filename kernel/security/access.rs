@@ -32,38 +32,9 @@ pub(super) fn mapping_of_ref(mapping: &GENERIC_MAPPING) -> GenericMapping {
     }
 }
 
-/// A driver's generic mapping, or one that maps to nothing when the
-/// driver gave none.
-///
-/// # Safety
-/// `mapping` is null or points to a `GENERIC_MAPPING`.
-pub(super) unsafe fn mapping_of(mapping: *const GENERIC_MAPPING) -> GenericMapping {
-    if mapping.is_null() {
-        return GenericMapping {
-            read: 0,
-            write: 0,
-            execute: 0,
-            all: 0,
-        };
-    }
-    // SAFETY: per the contract.
-    let mapping = unsafe { mapping.read_unaligned() };
-    GenericMapping {
-        read: mapping.GenericRead,
-        write: mapping.GenericWrite,
-        execute: mapping.GenericExecute,
-        all: mapping.GenericAll,
-    }
-}
-
 /// The level at which a captured subject impersonates; `None` when it
 /// acts as itself.
-///
-/// # Safety
-/// `subject` is a captured subject context.
-pub(super) unsafe fn impersonation_level(subject: *const SECURITY_SUBJECT_CONTEXT) -> Option<u32> {
-    // SAFETY: per the contract.
-    let subject = unsafe { subject.read() };
+pub(super) fn impersonation_level(subject: &SECURITY_SUBJECT_CONTEXT) -> Option<u32> {
     (!subject.ClientToken.is_null()).then_some(subject.ImpersonationLevel)
 }
 
@@ -101,19 +72,7 @@ fn privilege_set(privileges: &[Luid]) -> *mut PRIVILEGE_SET {
 
 /// [`SeAccessCheck`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-seaccesscheck):
 /// whether the subject may have `desired` access to an object with
-/// this security descriptor, by the rules of `nk_security::access`. The
-/// subject is the client token of the captured context if it has one,
-/// else the primary token.
-///
-/// As Windows writes its answers: nothing granted and
-/// `STATUS_ACCESS_DENIED` until decided otherwise; the caller's
-/// privilege-set pointer null unless a privilege granted a right, when
-/// it names a pool block that [`SeFreePrivileges`] frees. For
-/// `KernelMode` the descriptor and the subject are not looked at. A
-/// null descriptor is a denial.
-///
-/// `SubjectContextLocked` changes nothing: NK's tokens never change, so
-/// there is nothing to hold still for the length of the check.
+/// this security descriptor, by the rules of `nk_security::access`.
 ///
 /// # Safety
 /// `sd` is null or a security descriptor whose parts are where it
@@ -132,76 +91,27 @@ pub(crate) unsafe extern "C" fn SeAccessCheck(
     granted: *mut u32,
     status: *mut NTSTATUS,
 ) -> u8 {
-    // SAFETY: caller guarantees `granted` is writable.
-    unsafe { granted.write_unaligned(0) };
-    // SAFETY: caller guarantees `status` is writable.
-    unsafe { status.write_unaligned(STATUS_ACCESS_DENIED) };
-    if !privileges.is_null() {
-        // SAFETY: caller guarantees non-null `privileges` is writable.
-        unsafe { privileges.write_unaligned(core::ptr::null_mut()) };
-    }
-    let kernel_mode = access_mode == KERNEL_MODE;
-    let copies = if kernel_mode {
-        // Not looked at: an empty descriptor stands in.
-        Copies::empty()
-    } else if sd.is_null() {
-        return 0;
-    } else {
-        // SAFETY: caller guarantees `sd` points to a readable security descriptor.
-        match unsafe { Copies::try_of_selected(sd.cast(), Copies::ALL_PARTS) } {
-            Ok(copies) => copies,
-            Err(STATUS_INSUFFICIENT_RESOURCES) => {
-                // SAFETY: caller guarantees `status` is writable.
-                unsafe { status.write_unaligned(STATUS_INSUFFICIENT_RESOURCES) };
-                return 0;
-            }
-            Err(_) => return 0,
-        }
-    };
-    // SAFETY: caller guarantees `subject` is a captured subject context.
-    let Some(snap) = unsafe { token::effective_body(subject) }.map(token::TokenBody::snapshot)
-    else {
-        // SAFETY: caller guarantees `status` is writable.
-        unsafe { status.write_unaligned(STATUS_NO_TOKEN) };
-        return 0;
-    };
-    // SAFETY: caller guarantees `mapping` points to a readable `GENERIC_MAPPING`.
-    let map = unsafe { mapping_of(mapping) };
-    // SAFETY: caller guarantees `subject` is a captured subject context.
-    let imp_level = unsafe { impersonation_level(subject) };
-    let Outcome {
-        granted: rights,
-        status: outcome,
-        privileges: used,
-    } = access_check(&Request {
-        token: &snap,
-        impersonation_level: imp_level,
-        descriptor: &copies.parts(),
-        desired,
-        previously_granted,
-        mapping: map,
-        kernel_mode,
-    });
-    // SAFETY: caller guarantees `granted` is writable.
-    unsafe { granted.write_unaligned(rights) };
-    // SAFETY: caller guarantees `status` is writable.
+    // SAFETY: per the contract.
+    let snap = unsafe { token::effective_body(subject) }.map(token::TokenBody::snapshot);
+    // SAFETY: per the contract.
+    let imp_level = impersonation_level(unsafe { &*subject });
+    // SAFETY: per the contract.
     unsafe {
-        status.write_unaligned(match outcome {
-            Status::Success => STATUS_SUCCESS,
-            Status::AccessDenied => STATUS_ACCESS_DENIED,
-            Status::PrivilegeNotHeld => STATUS_PRIVILEGE_NOT_HELD,
-            Status::BadImpersonationLevel => STATUS_BAD_IMPERSONATION_LEVEL,
-        });
+        access_check_with_token(
+            sd,
+            snap.as_ref(),
+            None,
+            imp_level,
+            STATUS_NO_TOKEN,
+            desired,
+            previously_granted,
+            privileges,
+            mapping,
+            crate::syscall::capture::PreviousMode::from_raw(access_mode),
+            granted,
+            status,
+        )
     }
-    if outcome != Status::Success {
-        return 0;
-    }
-    if !privileges.is_null() && !used.is_empty() {
-        let pset = privilege_set(&used);
-        // SAFETY: caller guarantees non-null `privileges` is writable.
-        unsafe { privileges.write_unaligned(pset) };
-    }
-    1
 }
 
 /// [`RtlMapGenericMask`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-rtlmapgenericmask):
@@ -219,7 +129,7 @@ pub(crate) unsafe extern "C" fn RtlMapGenericMask(
     // SAFETY: caller guarantees `access_mask` is readable.
     let mask = unsafe { access_mask.read_unaligned() };
     // SAFETY: caller guarantees `mapping` points to a readable `GENERIC_MAPPING`.
-    let map = unsafe { mapping_of(mapping) };
+    let map = mapping_of_ref(&unsafe { mapping.read_unaligned() });
     // SAFETY: caller guarantees `access_mask` is writable.
     unsafe { access_mask.write_unaligned(nk_security::access::map_generic(mask, &map)) };
 }
@@ -235,6 +145,7 @@ unsafe fn access_check_with_token(
     tok: Option<&Token>,
     restricted: Option<&Token>,
     impersonation: Option<u32>,
+    no_token_status: NTSTATUS,
     desired: u32,
     previously_granted: u32,
     privileges: *mut *mut PRIVILEGE_SET,
@@ -251,9 +162,6 @@ unsafe fn access_check_with_token(
         // SAFETY: caller guarantees non-null `privileges` is writable.
         unsafe { privileges.write_unaligned(core::ptr::null_mut()) };
     }
-    let Some(tok) = tok else {
-        return 0;
-    };
     let kernel_mode = access_mode.is_kernel();
     let copies = if kernel_mode {
         Copies::empty()
@@ -271,8 +179,22 @@ unsafe fn access_check_with_token(
             Err(_) => return 0,
         }
     };
-    // SAFETY: caller guarantees `mapping` points to a readable `GENERIC_MAPPING`.
-    let map = unsafe { mapping_of(mapping) };
+    let Some(tok) = tok else {
+        // SAFETY: caller guarantees `status` is writable.
+        unsafe { status.write_unaligned(no_token_status) };
+        return 0;
+    };
+    let map = if mapping.is_null() {
+        GenericMapping {
+            read: 0,
+            write: 0,
+            execute: 0,
+            all: 0,
+        }
+    } else {
+        // SAFETY: caller guarantees non-null `mapping` points to a readable `GENERIC_MAPPING`.
+        mapping_of_ref(&unsafe { mapping.read_unaligned() })
+    };
     let Outcome {
         granted: mut rights,
         status: mut outcome,
@@ -375,6 +297,7 @@ pub(crate) unsafe extern "C" fn SeAccessCheckFromState(
             tok.as_ref(),
             restricted.as_ref(),
             imp,
+            STATUS_ACCESS_DENIED,
             desired,
             previously_granted,
             privileges,
@@ -431,6 +354,7 @@ pub(crate) unsafe extern "C" fn SeAccessCheckFromStateEx(
             tok.as_ref(),
             restricted.as_ref(),
             imp,
+            STATUS_ACCESS_DENIED,
             desired,
             previously_granted,
             privileges,
@@ -480,7 +404,7 @@ pub(crate) unsafe fn check_subject_sd_slice(
         return Err(STATUS_NO_TOKEN);
     };
     // SAFETY: `subject` is a captured `SECURITY_SUBJECT_CONTEXT`.
-    let imp = unsafe { impersonation_level(subject) };
+    let imp = impersonation_level(unsafe { &*subject });
     let Outcome {
         granted, status, ..
     } = access_check(&Request {
@@ -629,7 +553,7 @@ pub(crate) unsafe extern "C" fn SePrivilegeCheck(
         return 0;
     };
     // SAFETY: caller guarantees `subject` is a captured subject context.
-    let imp_level = unsafe { impersonation_level(subject) };
+    let imp_level = impersonation_level(unsafe { &*subject });
     let held = privilege_check(&snap, imp_level, control, &mut privileges, false);
     let first = required
         .wrapping_byte_add(core::mem::offset_of!(PRIVILEGE_SET, Privilege))
@@ -1066,7 +990,7 @@ pub(crate) unsafe extern "C" fn SeAccessCheckWithHint(
     sd: *mut c_void,
     _desired_access_hint: u32,
     subject: *mut SECURITY_SUBJECT_CONTEXT,
-    subject_locked: u8,
+    _subject_locked: u8,
     desired: u32,
     previously_granted: u32,
     privileges: *mut *mut PRIVILEGE_SET,
@@ -1075,17 +999,23 @@ pub(crate) unsafe extern "C" fn SeAccessCheckWithHint(
     granted: *mut u32,
     status: *mut NTSTATUS,
 ) -> u8 {
+    // SAFETY: per the contract.
+    let snap = unsafe { token::effective_body(subject) }.map(token::TokenBody::snapshot);
+    // SAFETY: per the contract.
+    let imp_level = impersonation_level(unsafe { &*subject });
     // SAFETY: delegates with the exact same caller pointers.
     unsafe {
-        SeAccessCheck(
+        access_check_with_token(
             sd,
-            subject,
-            subject_locked,
+            snap.as_ref(),
+            None,
+            imp_level,
+            STATUS_NO_TOKEN,
             desired,
             previously_granted,
             privileges,
             mapping,
-            access_mode,
+            crate::syscall::capture::PreviousMode::from_raw(access_mode),
             granted,
             status,
         )
@@ -1132,7 +1062,7 @@ pub(crate) struct SE_ACCESS_REPLY {
 /// `subject`, `request`, and `reply` point to valid caller structures.
 pub(crate) unsafe extern "C" fn SeAccessCheckEx(
     subject: *mut SECURITY_SUBJECT_CONTEXT,
-    subject_locked: u8,
+    _subject_locked: u8,
     request: *const SE_ACCESS_REQUEST,
     reply: *mut SE_ACCESS_REPLY,
     _object_type_list: *const c_void,
@@ -1197,17 +1127,23 @@ pub(crate) unsafe extern "C" fn SeAccessCheckEx(
             .cast::<*mut *mut PRIVILEGE_SET>()
             .read_unaligned()
     };
-    // SAFETY: validated request/reply pointers forward to `SeAccessCheck` per caller contract.
+    // SAFETY: caller guarantees `subject` is a captured subject context.
+    let snap = unsafe { token::effective_body(subject) }.map(token::TokenBody::snapshot);
+    // SAFETY: caller guarantees `subject` is a readable `SECURITY_SUBJECT_CONTEXT`.
+    let imp_level = impersonation_level(unsafe { &*subject });
+    // SAFETY: validated request/reply pointers forward to `access_check_with_token`.
     unsafe {
-        SeAccessCheck(
+        access_check_with_token(
             sd,
-            subject,
-            subject_locked,
+            snap.as_ref(),
+            None,
+            imp_level,
+            STATUS_NO_TOKEN,
             req.desired_access,
             req.previously_granted_access,
             privs,
             req.generic_mapping,
-            access_mode,
+            crate::syscall::capture::PreviousMode::from_raw(access_mode),
             granted_ptr,
             status_ptr,
         )

@@ -84,8 +84,7 @@ fn new_scm(
             pcm_used: LockedCell::new(false),
         },
     )?;
-    // SAFETY: `scm` is uniquely owned at its stable heap address and not yet published.
-    unsafe { scm.bcb_lock.init() };
+    scm.bcb_lock.init();
     let raw = scm.as_mut_ptr();
     let pcm_ptr = raw
         .wrapping_byte_add(core::mem::offset_of!(Scm, pcm))

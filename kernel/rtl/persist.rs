@@ -176,6 +176,11 @@ pub(crate) unsafe extern "system" fn RtlGetPersistedStateLocation(
 /// `REG_SZ`.
 const REG_SZ: u32 = 1;
 
+fn flush_nv_fence() {
+    // SeqCst: full-barrier ABI required by `RtlFlushNonVolatileMemory` / `RtlWriteNonVolatileMemory`.
+    core::sync::atomic::fence(Ordering::SeqCst);
+}
+
 /// [`RtlFlushNonVolatileMemory`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-rtlflushnonvolatilememory):
 /// flush stores to a non-volatile memory region (`bttflt.sys`, `pmem.sys`).
 /// NK has no NVDIMM hardware; `_nv_token`, `_size`, and `_flags` are unused
@@ -190,8 +195,7 @@ pub(crate) extern "C" fn RtlFlushNonVolatileMemory(
     if nv_buffer.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    // SeqCst: full-barrier ABI required by `RtlFlushNonVolatileMemory`.
-    core::sync::atomic::fence(Ordering::SeqCst);
+    flush_nv_fence();
     STATUS_SUCCESS
 }
 
@@ -203,7 +207,7 @@ pub(crate) extern "C" fn RtlFlushNonVolatileMemory(
 /// `nv_destination` is writable and `source` is readable for `size` bytes.
 #[allow(non_snake_case)]
 pub(crate) unsafe extern "C" fn RtlWriteNonVolatileMemory(
-    nv_token: *mut core::ffi::c_void,
+    _nv_token: *mut core::ffi::c_void,
     nv_destination: *mut core::ffi::c_void,
     source: *const core::ffi::c_void,
     size: usize,
@@ -220,8 +224,7 @@ pub(crate) unsafe extern "C" fn RtlWriteNonVolatileMemory(
         }
     }
     if flags & RTL_NV_WRITE_NO_FLUSH == 0 {
-        RtlFlushNonVolatileMemory(nv_token, nv_destination, size, 0)
-    } else {
-        STATUS_SUCCESS
+        flush_nv_fence();
     }
+    STATUS_SUCCESS
 }

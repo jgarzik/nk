@@ -68,25 +68,24 @@ struct RawImpersonation {
     copy_on_open: bool,
 }
 
-fn client_security(thread: *mut Thread) -> *mut usize {
-    thread::object_field(thread, CLIENT_SECURITY)
+fn client_security(thread: &Thread) -> *mut usize {
+    thread::object_field(core::ptr::from_ref(thread).cast_mut(), CLIENT_SECURITY)
 }
 
-/// # Safety
-/// `thread` is a live thread.
-unsafe fn flags<'a>(thread: *mut Thread) -> &'a AtomicU32 {
-    // SAFETY: per the contract: an aligned 32-bit field of its block,
-    // changed by atomic operations only.
-    unsafe { AtomicU32::from_ptr(thread::object_field(thread, CROSS_THREAD_FLAGS)) }
+fn flags(thread: &Thread) -> &AtomicU32 {
+    // SAFETY: `thread` is a live `SafeBody` `Thread`; `CROSS_THREAD_FLAGS` is
+    // an aligned 32-bit interior-mutable field updated only by atomics.
+    unsafe {
+        AtomicU32::from_ptr(thread::object_field(
+            core::ptr::from_ref(thread).cast_mut(),
+            CROSS_THREAD_FLAGS,
+        ))
+    }
 }
 
 /// What `thread` impersonates, if anything. The caller holds `IMPERSONATION`.
-///
-/// # Safety
-/// `thread` is a live thread.
-unsafe fn current(thread: *mut Thread) -> Option<RawImpersonation> {
-    // SAFETY: `thread` is live.
-    let bits = unsafe { flags(thread) }.load(Ordering::Acquire);
+fn current(thread: &Thread) -> Option<RawImpersonation> {
+    let bits = flags(thread).load(Ordering::Acquire);
     if bits & ACTIVE_IMPERSONATION_INFO == 0 {
         return None;
     }
@@ -102,14 +101,9 @@ unsafe fn current(thread: *mut Thread) -> Option<RawImpersonation> {
 
 /// What `thread` impersonates, with a counted [`object::ObRef`] to the token
 /// owned by the returned [`Worn`]; `None` if it impersonates nobody.
-///
-/// # Safety
-/// `thread` is a thread the caller holds a reference to, or the
-/// running thread.
-pub(crate) unsafe fn reference(thread: *mut Thread) -> Option<Worn> {
+pub(crate) fn reference(thread: &Thread) -> Option<Worn> {
     let _lock = IMPERSONATION.lock();
-    // SAFETY: `thread` is live and `IMPERSONATION` serializes `ClientSecurity`.
-    let found = unsafe { current(thread) }?;
+    let found = current(thread)?;
     // SAFETY: `IMPERSONATION` keeps `found.token` alive until we increment its refcount.
     unsafe { object::reference(found.token.cast()) };
     // SAFETY: adopts the +1 reference just acquired above.
@@ -125,20 +119,15 @@ pub(crate) unsafe fn reference(thread: *mut Thread) -> Option<Worn> {
 /// Make `thread` impersonate `new` (transferring `new.token`'s reference into
 /// the thread slot), or revert to self when `new` is `None`. Any previously
 /// worn token reference is released outside the spinlock.
-///
-/// # Safety
-/// `thread` is a thread the caller holds a reference to, or the running thread.
-pub(crate) unsafe fn set(thread: *mut Thread, new: Option<Worn>) {
+pub(crate) fn set(thread: &Thread, new: Option<Worn>) {
     let old = {
         let _lock = IMPERSONATION.lock();
-        // SAFETY: `thread` is live and `IMPERSONATION` serializes `ClientSecurity`.
-        let old = unsafe { current(thread) }.map(|raw| {
+        let old = current(thread).map(|raw| {
             // SAFETY: transfer the thread slot's +1 reference into an RAII `ObRef`
             // so it is dropped outside `IMPERSONATION`.
             unsafe { object::ObRef::adopt_typed(raw.token) }
         });
-        // SAFETY: `thread` is live.
-        let bits = unsafe { flags(thread) };
+        let bits = flags(thread);
         match new {
             Some(new) => {
                 let raw_tok = new.token.into_typed_raw();
@@ -179,7 +168,7 @@ pub(crate) unsafe fn set(thread: *mut Thread, new: Option<Worn>) {
 /// `body` is a thread object nothing refers to any more.
 pub(crate) unsafe extern "C" fn thread_deleted(body: *mut c_void) {
     // SAFETY: thread is being deleted so no other reference exists to race `ClientSecurity`.
-    if let Some(left) = unsafe { current(body.cast()) } {
+    if let Some(left) = current(unsafe { &*body.cast::<Thread>() }) {
         // SAFETY: releases the thread slot's owned reference to its impersonation token.
         unsafe { object::dereference(left.token.cast()) };
     }
@@ -201,7 +190,7 @@ pub(crate) unsafe extern "C" fn PsReferenceImpersonationToken(
     level: *mut u32,
 ) -> *mut token::TokenBody {
     // SAFETY: caller guarantees `thread` is live.
-    let Some(found) = (unsafe { reference(thread) }) else {
+    let Some(found) = reference(unsafe { &*thread }) else {
         return core::ptr::null_mut();
     };
     // SAFETY: caller guarantees `copy_on_open` is writable.
@@ -229,8 +218,7 @@ pub(crate) unsafe extern "C" fn PsDereferenceImpersonationToken(token: *mut toke
 /// [`PsRevertToSelf`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-psreverttoself):
 /// end any client impersonation on the calling thread.
 pub(crate) extern "C" fn PsRevertToSelf() {
-    // SAFETY: `thread::current()` is the running thread.
-    unsafe { set(thread::current(), None) };
+    set(&thread::CurrentThread::current(), None);
 }
 
 /// [`PsImpersonateClient`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-psimpersonateclient):
@@ -265,7 +253,7 @@ pub(crate) unsafe extern "C" fn PsImpersonateClient(
         })
     };
     // SAFETY: per the contract.
-    unsafe { set(target_thread, imp) };
+    set(unsafe { &*target_thread }, imp);
     STATUS_SUCCESS
 }
 
@@ -309,7 +297,8 @@ pub(crate) unsafe extern "C" fn SeCreateClientSecurity(
         return STATUS_INVALID_PARAMETER;
     }
     // SAFETY: caller guarantees `thread` is live.
-    let (client, mut effective_only) = match unsafe { reference(thread) } {
+    let thread_ref = unsafe { &*thread };
+    let (client, mut effective_only) = match reference(thread_ref) {
         Some(worn) => {
             if worn.level < SECURITY_IMPERSONATION || asked.ImpersonationLevel > worn.level {
                 return STATUS_BAD_IMPERSONATION_LEVEL;
@@ -317,15 +306,17 @@ pub(crate) unsafe extern "C" fn SeCreateClientSecurity(
             (worn.token, worn.effective_only)
         }
         None => {
-            // SAFETY: caller guarantees `thread` is a live `ETHREAD`.
-            let proc = unsafe { crate::process::process::IoThreadToProcess(thread) };
-            // SAFETY: `proc` is the owning `EPROCESS` of `thread`.
-            let prim = unsafe { crate::process::process::PsReferencePrimaryToken(proc) };
-            if prim.is_null() {
+            let proc = crate::process::process::thread_process(thread_ref);
+            let prim = if proc.is_null() {
+                None
+            } else {
+                // SAFETY: `proc` is the live owning `Process` of `thread`.
+                unsafe { &*proc }.primary_token()
+            };
+            let Some(prim) = prim else {
                 return STATUS_NO_TOKEN;
-            }
-            // SAFETY: adopts the +1 reference returned by `PsReferencePrimaryToken`.
-            (unsafe { object::ObRef::adopt_typed(prim) }, false)
+            };
+            (prim, false)
         }
     };
     effective_only |= asked.EffectiveOnly != 0;
@@ -559,17 +550,15 @@ pub(crate) unsafe extern "C" fn SeImpersonateClientEx(
     // SAFETY: adopts the +1 reference just acquired above.
     let token = unsafe { object::ObRef::adopt_typed(tok_ptr) };
     // SAFETY: `thread` is a live `ETHREAD`; `token` owns its reference.
-    unsafe {
-        set(
-            thread,
-            Some(Worn {
-                token,
-                level: qos.ImpersonationLevel,
-                effective_only,
-                copy_on_open: true,
-            }),
-        );
-    }
+    set(
+        unsafe { &*thread },
+        Some(Worn {
+            token,
+            level: qos.ImpersonationLevel,
+            effective_only,
+            copy_on_open: true,
+        }),
+    );
     STATUS_SUCCESS
 }
 
@@ -600,19 +589,12 @@ pub(crate) fn cap_impersonation_level(
     if core::ptr::eq(core::ptr::from_ref(imp_token), token::anonymous()) {
         return requested_level;
     }
-    // SAFETY: `target_thread` is a live `Thread`.
-    let proc = unsafe {
-        crate::process::process::IoThreadToProcess(core::ptr::from_ref(target_thread).cast_mut())
-    };
+    let proc = crate::process::process::thread_process(target_thread);
     let prim = if proc.is_null() {
         None
     } else {
-        // SAFETY: `proc` is a live `EPROCESS`; returns a +1 referenced token or null.
-        let raw = unsafe { crate::process::process::PsReferencePrimaryToken(proc) };
-        (!raw.is_null()).then(|| {
-            // SAFETY: adopts the +1 reference returned by `PsReferencePrimaryToken`.
-            unsafe { object::ObRef::adopt_typed(raw) }
-        })
+        // SAFETY: `proc` is the live owning `Process` of `target_thread`.
+        unsafe { &*proc }.primary_token()
     };
     let allowed = prim.is_some_and(|prim| {
         let p = prim.token();
@@ -648,18 +630,15 @@ pub(crate) fn impersonate_anonymous_token(
     let thread =
         handle::lookup::<Thread, crate::kcore::thread::ThreadImpersonate>(thread_handle, rq)?;
     let anon = token::anonymous_ref().ok_or(STATUS_NO_TOKEN)?;
-    // SAFETY: `thread` keeps the target `Thread` alive; `anon` owns a token ref.
-    unsafe {
-        set(
-            thread.as_ptr(),
-            Some(Worn {
-                token: anon,
-                level: SECURITY_IMPERSONATION,
-                effective_only: false,
-                copy_on_open: true,
-            }),
-        );
-    }
+    set(
+        &thread,
+        Some(Worn {
+            token: anon,
+            level: SECURITY_IMPERSONATION,
+            effective_only: false,
+            copy_on_open: true,
+        }),
+    );
     Ok(NtSuccess::SUCCESS)
 }
 
@@ -674,10 +653,8 @@ pub(crate) fn set_thread_impersonation_token(
     thread: &Thread,
     token_handle: nk_ntabi::ob::Handle,
 ) -> NTSTATUS {
-    let thread_ptr = core::ptr::from_ref(thread).cast_mut();
     if token_handle.is_null() {
-        // SAFETY: `thread` is a live referenced `Thread`.
-        unsafe { set(thread_ptr, None) };
+        set(thread, None);
         return STATUS_SUCCESS;
     }
     let held = match handle::lookup::<token::TokenBody, token::TokenImpersonate>(token_handle, rq) {
@@ -693,8 +670,7 @@ pub(crate) fn set_thread_impersonation_token(
             effective_only: false,
             copy_on_open: false,
         };
-        // SAFETY: `thread` is live; `new` transfers ownership of `held` to the thread slot.
-        unsafe { set(thread_ptr, Some(new)) };
+        set(thread, Some(new));
         STATUS_SUCCESS
     } else {
         STATUS_BAD_TOKEN_TYPE
@@ -711,14 +687,12 @@ struct SuspendedImpersonation {
 
 impl SuspendedImpersonation {
     fn suspend_current() -> Self {
-        let thread = thread::current();
+        let cur = thread::CurrentThread::current();
+        let thread = cur.ptr();
         let saved = {
             let _lock = IMPERSONATION.lock();
-            // SAFETY: `thread` is the running thread and `IMPERSONATION` serializes `ClientSecurity`.
-            unsafe { current(thread) }.map(|raw| {
-                // SAFETY: `thread` is the running thread; clearing under `IMPERSONATION`
-                // atomically transfers ownership of the slot's token reference.
-                unsafe { flags(thread) }.fetch_and(!ACTIVE_IMPERSONATION_INFO, Ordering::AcqRel);
+            current(&cur).map(|raw| {
+                flags(&cur).fetch_and(!ACTIVE_IMPERSONATION_INFO, Ordering::AcqRel);
                 // SAFETY: adopts the thread slot's +1 token reference cleared above.
                 let token = unsafe { object::ObRef::adopt_typed(raw.token) };
                 Worn {
@@ -746,7 +720,7 @@ impl Drop for SuspendedImpersonation {
     fn drop(&mut self) {
         if let Some(worn) = self.saved.take() {
             // SAFETY: `self.thread` is the running thread; `worn` owns its token ref.
-            unsafe { set(self.thread, Some(worn)) };
+            set(unsafe { &*self.thread }, Some(worn));
         }
     }
 }
@@ -778,8 +752,7 @@ pub(crate) fn open_thread_token_ex(
     {
         guard.saved_clone()
     } else {
-        // SAFETY: `thread` is referenced by `lookup_any`.
-        unsafe { reference(thread.as_ptr()) }
+        reference(&thread)
     };
     match target_imp {
         None => Err(nk_ntabi::nt_err!(STATUS_NO_TOKEN)),
@@ -806,18 +779,15 @@ pub(crate) fn open_thread_token_ex(
                             && worn.copy_on_open
                             && !(open_as_self != 0 && core::ptr::eq(thread.as_ptr(), me))
                         {
-                            // SAFETY: `thread` is referenced; transfer `copy` into the thread slot.
-                            unsafe {
-                                set(
-                                    thread.as_ptr(),
-                                    Some(Worn {
-                                        token: copy,
-                                        level: worn.level,
-                                        effective_only: worn.effective_only,
-                                        copy_on_open: false,
-                                    }),
-                                );
-                            }
+                            set(
+                                &thread,
+                                Some(Worn {
+                                    token: copy,
+                                    level: worn.level,
+                                    effective_only: worn.effective_only,
+                                    copy_on_open: false,
+                                }),
+                            );
                         }
                         res
                     }
@@ -860,38 +830,32 @@ pub(crate) fn impersonate_thread(
         client_thread_handle,
         rq,
     )?;
-    // SAFETY: `client` keeps the client `ETHREAD` alive.
-    let (tok_ref, level) = if let Some(worn) = unsafe { reference(client.as_ptr()) } {
+    let (tok_ref, level) = if let Some(worn) = reference(&client) {
         let eff_level = worn.level.min(qos.ImpersonationLevel);
         (worn.token, eff_level)
     } else {
-        // SAFETY: `client` keeps the client `ETHREAD` alive.
-        let proc = unsafe { crate::process::process::IoThreadToProcess(client.as_ptr()) };
-        // SAFETY: `proc` is the live owning `EPROCESS` of `client`.
-        let raw = unsafe { crate::process::process::PsReferencePrimaryToken(proc) };
-        let prim = (!raw.is_null())
-            .then(|| {
-                // SAFETY: adopts the +1 reference returned by `PsReferencePrimaryToken`.
-                unsafe { object::ObRef::adopt_typed(raw) }
-            })
-            .ok_or(STATUS_NO_TOKEN)?;
+        let proc = crate::process::process::thread_process(&client);
+        let prim = if proc.is_null() {
+            None
+        } else {
+            // SAFETY: `proc` is the live owning `Process` of `client`.
+            unsafe { &*proc }.primary_token()
+        }
+        .ok_or(STATUS_NO_TOKEN)?;
         (prim, qos.ImpersonationLevel)
     };
     let level = cap_impersonation_level(&server, &tok_ref, level, rq);
     let imp_tok = tok_ref
         .duplicate(TokenType::Impersonation, level, qos.EffectiveOnly != 0)
         .ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
-    // SAFETY: `server` is live; `Worn` transfers ownership of `imp_tok` to the thread slot.
-    unsafe {
-        set(
-            server.as_ptr(),
-            Some(Worn {
-                token: imp_tok,
-                level,
-                effective_only: qos.EffectiveOnly != 0,
-                copy_on_open: false,
-            }),
-        );
-    }
+    set(
+        &server,
+        Some(Worn {
+            token: imp_tok,
+            level,
+            effective_only: qos.EffectiveOnly != 0,
+            copy_on_open: false,
+        }),
+    );
     Ok(NtSuccess::SUCCESS)
 }

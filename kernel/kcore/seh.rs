@@ -1618,7 +1618,7 @@ unsafe fn unhandled(
     let address = record.ExceptionAddress as u64;
     let regs = cpu::Registers(ctx_ref);
     let pid = crate::process::process::current_pid();
-    let sid = crate::process::process::PsGetCurrentProcessSessionId();
+    let sid = crate::process::process::current_session_id();
     debug::bugcheck(format_args!(
         "{number:#010X} {name}: {code:#010X} (parameter 1 {first:#018x}) at {address:#018x} \
          in {}: {why}\n\

@@ -381,7 +381,8 @@ pub(crate) fn wait_for_multiple_objects(
     let Ok(mut refs) = crate::rt::try_vec_with_capacity::<ObRef>(n) else {
         return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
     };
-    let Ok(mut ptrs) = crate::rt::try_vec_with_capacity::<*mut c_void>(n) else {
+    let Ok(mut ptrs) = crate::rt::try_vec_with_capacity::<*mut nk_ntabi::ke::DISPATCHER_HEADER>(n)
+    else {
         return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
     };
     for &h in &raw_handles[..n] {
@@ -389,35 +390,26 @@ pub(crate) fn wait_for_multiple_objects(
         let Some(p) = held.waitable_dispatcher() else {
             return Err(nk_ntabi::nt_err!(STATUS_INVALID_HANDLE));
         };
-        let p = p.cast::<c_void>();
+        let p = p.cast::<nk_ntabi::ke::DISPATCHER_HEADER>();
         if wait_type == 0 && ptrs.contains(&p) {
             return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER_2));
         }
         ptrs.push(p);
         refs.push(held);
     }
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "stack KWAIT_BLOCK array initialized by KeWaitForMultipleObjects"
-    )]
-    // SAFETY: `KWAIT_BLOCK` is all-zero valid.
-    let mut blocks: [nk_ntabi::ke::KWAIT_BLOCK; MAX_WAIT] = unsafe { core::mem::zeroed() };
-    let due_ptr = timeout_val
-        .as_ref()
-        .map_or(core::ptr::null(), core::ptr::from_ref);
+    let mut blocks =
+        [const { core::mem::MaybeUninit::<nk_ntabi::ke::KWAIT_BLOCK>::zeroed() }; MAX_WAIT];
     // SAFETY: `refs` keeps all dispatcher objects alive for the duration of the wait;
-    // `blocks` has `MAX_WAIT >= n` entries.
+    // `blocks` is zero-initialized and has `MAX_WAIT >= n` entries.
     let status = unsafe {
-        wait::KeWaitForMultipleObjects(
-            count,
-            ptrs.as_ptr(),
-            wait_type,
-            0,
-            rq.mode().as_i8(),
-            alertable,
-            due_ptr,
-            blocks.as_mut_ptr(),
-        )
+        wait::wait_objects_as(
+            &ptrs,
+            wait_type == 0,
+            timeout_val,
+            blocks.as_mut_ptr().cast(),
+            rq.mode(),
+            alertable != 0,
+        ) as i32
     };
     drop(refs);
     NtSuccess::from_status(status)
@@ -753,7 +745,11 @@ pub(crate) fn create_semaphore(
         return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
     };
     // SAFETY: fresh zeroed `KSEMAPHORE` storage.
-    unsafe { wait::KeInitializeSemaphore(body.cast(), initial_count, maximum_count) };
+    wait::init_semaphore(
+        unsafe { &mut *body.cast::<core::mem::MaybeUninit<nk_ntabi::ke::KSEMAPHORE>>() },
+        initial_count,
+        maximum_count,
+    );
     if let Some(ref bytes) = assigned_sd {
         // SAFETY: `body` is a freshly created semaphore not yet in the namespace.
         if !unsafe { super::security::set(body, bytes) } {

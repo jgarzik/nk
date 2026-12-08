@@ -355,7 +355,7 @@ pub(crate) fn init() -> Result<(), &'static str> {
     let mut th_handle: *mut c_void = core::ptr::null_mut();
     // SAFETY: kernel-mode thread creation with valid start routine.
     let st = unsafe {
-        crate::process::PsCreateSystemThread(
+        crate::process::create_system_thread_raw(
             &raw mut th_handle,
             0x001F_FFFF,
             core::ptr::null_mut(),

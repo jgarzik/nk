@@ -226,7 +226,7 @@ unsafe fn fire(timer_dpc: *mut KDPC) {
         let now = time::system_time();
         // SAFETY: per the contract.
         unsafe {
-            dpc::KeInsertQueueDpc(
+            let _ = dpc::insert_queue(
                 timer_dpc,
                 (now as u32 as usize) as *mut c_void,
                 ((now >> 32) as usize) as *mut c_void,
@@ -246,7 +246,7 @@ pub(crate) fn tick(now: u64) {
         // SAFETY: the expiry DPC is this processor's own, lives for
         // ever, and is only ever queued here.
         unsafe {
-            dpc::KeInsertQueueDpc(
+            let _ = dpc::insert_queue(
                 table.expiry.get(),
                 core::ptr::null_mut(),
                 core::ptr::null_mut(),
@@ -351,11 +351,46 @@ pub(crate) unsafe fn pending(timer: *mut KTIMER) -> bool {
 /// # Safety
 /// `timer` is a live `KTIMER` with no DPC, which nothing else sets.
 pub(crate) unsafe fn cancel_and_settle(timer: *mut KTIMER) {
-    // SAFETY: per the contract; `KeCancelTimer` now waits out any in-flight
+    // SAFETY: per the contract; `cancel` waits out any in-flight
     // expiry (`TIMER_EXPIRED`) before returning.
     unsafe {
-        let _ = KeCancelTimer(timer);
+        let _ = cancel(timer);
     }
+}
+
+/// Initialize `timer` as a notification (`timer_type == 0`) or synchronization
+/// (`timer_type != 0`) timer.
+pub(crate) fn initialize(timer: &mut core::mem::MaybeUninit<KTIMER>, timer_type: u32) {
+    let kind = if timer_type == 0 {
+        TIMER_NOTIFICATION_OBJECT
+    } else {
+        TIMER_SYNCHRONIZATION_OBJECT
+    };
+    let dst = timer.write(KTIMER {
+        Header: DISPATCHER_HEADER {
+            Type: AtomicU8::new(kind),
+            TimerControlFlags: 0,
+            Hand: 0,
+            TimerMiscFlags: AtomicU8::new(0),
+            SignalState: AtomicI32::new(0),
+            WaitListHead: LIST_ENTRY {
+                Flink: core::ptr::null_mut(),
+                Blink: core::ptr::null_mut(),
+            },
+        },
+        DueTime: 0,
+        TimerListEntry: LIST_ENTRY {
+            Flink: core::ptr::null_mut(),
+            Blink: core::ptr::null_mut(),
+        },
+        Dpc: core::ptr::null_mut(),
+        Processor: 0,
+        TimerType: 0,
+        Period: 0,
+    });
+    let waiters = &raw mut dst.Header.WaitListHead;
+    dst.Header.WaitListHead.Flink = waiters;
+    dst.Header.WaitListHead.Blink = waiters;
 }
 
 /// [`KeInitializeTimerEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-keinitializetimerex):
@@ -364,65 +399,42 @@ pub(crate) unsafe fn cancel_and_settle(timer: *mut KTIMER) {
 ///
 /// # Safety
 /// `timer` points to writable storage for a `KTIMER`.
+#[deprecated(note = "NT export shim; interior code must call `kcore::timer::initialize`")]
 pub(crate) unsafe extern "C" fn KeInitializeTimerEx(timer: *mut KTIMER, timer_type: u32) {
-    let kind = if timer_type == 0 {
-        TIMER_NOTIFICATION_OBJECT
-    } else {
-        TIMER_SYNCHRONIZATION_OBJECT
-    };
-    // SAFETY: per the contract. The wait list is empty: it points at
-    // itself.
-    unsafe {
-        let waiters = &raw mut (*timer).Header.WaitListHead;
-        object::init_wait_list(&raw mut (*timer).Header);
-        timer.write(KTIMER {
-            Header: DISPATCHER_HEADER {
-                Type: AtomicU8::new(kind),
-                TimerControlFlags: 0,
-                Hand: 0,
-                TimerMiscFlags: AtomicU8::new(0),
-                SignalState: AtomicI32::new(0),
-                WaitListHead: LIST_ENTRY {
-                    Flink: waiters,
-                    Blink: waiters,
-                },
-            },
-            DueTime: 0,
-            TimerListEntry: LIST_ENTRY {
-                Flink: core::ptr::null_mut(),
-                Blink: core::ptr::null_mut(),
-            },
-            Dpc: core::ptr::null_mut(),
-            Processor: 0,
-            TimerType: 0,
-            Period: 0,
-        });
-    }
+    // SAFETY: per the contract.
+    initialize(
+        unsafe { &mut *timer.cast::<core::mem::MaybeUninit<KTIMER>>() },
+        timer_type,
+    );
 }
 
 /// [`KeInitializeTimer`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-keinitializetimer).
 ///
 /// # Safety
 /// `timer` points to writable storage for a `KTIMER`.
+#[deprecated(note = "NT export shim; interior code must call `kcore::timer::initialize`")]
 pub(crate) unsafe extern "C" fn KeInitializeTimer(timer: *mut KTIMER) {
     // SAFETY: per the contract.
-    unsafe { KeInitializeTimerEx(timer, 0) };
+    initialize(
+        unsafe { &mut *timer.cast::<core::mem::MaybeUninit<KTIMER>>() },
+        0,
+    );
 }
 
-/// [`KeSetTimerEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kesettimerex).
-/// Returns whether the timer was already pending.
+/// Arm `timer` for `due_time` (with optional `period` ms and `timer_dpc`),
+/// returning whether it was already pending.
 ///
 /// # Safety
-/// `timer` was set up by `KeInitializeTimer` and stays valid while it is
-/// pending; `timer_dpc` is null or an initialised `KDPC` that stays valid
-/// as long as the timer can fire.
-pub(crate) unsafe extern "C" fn KeSetTimerEx(
+/// `timer` was initialized by [`initialize`] and stays valid while pending;
+/// `timer_dpc` is null or an initialized `KDPC` that stays valid while the
+/// timer can fire.
+pub(crate) unsafe fn set(
     timer: *mut KTIMER,
     due_time: i64,
     period: i32,
     timer_dpc: *mut KDPC,
-) -> u8 {
-    // SAFETY: per the contract throughout.
+) -> bool {
+    // SAFETY: caller guarantees `timer` and optional `timer_dpc` are initialized and live.
     unsafe {
         let mut was_pending = false;
         let timer_lock = loop {
@@ -431,7 +443,7 @@ pub(crate) unsafe extern "C" fn KeSetTimerEx(
             // Suppress signaling for any in-flight expiry that already popped
             // this timer before we took its lock, then wait out its lock(timer)
             // critical section outside the lock so it cannot touch the timer
-            // after a subsequent `KeCancelTimer` + free.
+            // after a subsequent `cancel` + free.
             misc_flags(timer).fetch_and(!TIMER_EXPIRED, Ordering::AcqRel);
             if misc_flags(timer).load(Ordering::Acquire) & TIMER_IN_FLIGHT_MASK == 0 {
                 break guard;
@@ -464,8 +476,26 @@ pub(crate) unsafe extern "C" fn KeSetTimerEx(
             woken.ready();
             fire(timer_dpc);
         }
-        u8::from(was_pending)
+        was_pending
     }
+}
+
+/// [`KeSetTimerEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kesettimerex).
+/// Returns whether the timer was already pending.
+///
+/// # Safety
+/// `timer` was set up by `KeInitializeTimer` and stays valid while it is
+/// pending; `timer_dpc` is null or an initialised `KDPC` that stays valid
+/// as long as the timer can fire.
+#[deprecated(note = "NT export shim; interior code must call `kcore::timer::set`")]
+pub(crate) unsafe extern "C" fn KeSetTimerEx(
+    timer: *mut KTIMER,
+    due_time: i64,
+    period: i32,
+    timer_dpc: *mut KDPC,
+) -> u8 {
+    // SAFETY: per the contract.
+    u8::from(unsafe { set(timer, due_time, period, timer_dpc) })
 }
 
 /// Check whether any active timer on any online processor has a DPC routine
@@ -516,33 +546,31 @@ pub(crate) unsafe extern "C" fn KeSetCoalescableTimer(
     timer_dpc: *mut KDPC,
 ) -> u8 {
     // SAFETY: per the contract.
-    unsafe { KeSetTimerEx(timer, due_time, period as i32, timer_dpc) }
+    u8::from(unsafe { set(timer, due_time, period as i32, timer_dpc) })
 }
 
 /// [`KeSetTimer`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kesettimer).
 ///
 /// # Safety
 /// As `KeSetTimerEx`.
+#[deprecated(note = "NT export shim; interior code must call `kcore::timer::set`")]
 pub(crate) unsafe extern "C" fn KeSetTimer(
     timer: *mut KTIMER,
     due_time: i64,
     timer_dpc: *mut KDPC,
 ) -> u8 {
     // SAFETY: per the contract.
-    unsafe { KeSetTimerEx(timer, due_time, 0, timer_dpc) }
+    u8::from(unsafe { set(timer, due_time, 0, timer_dpc) })
 }
 
-/// [`KeCancelTimer`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kecanceltimer).
-/// Returns whether the timer was pending. Waits out any in-flight expiry on
-/// another processor that already popped the timer from its bucket so a
-/// DPC-less timer's memory can be freed immediately upon return. Its
-/// DPC, if queued, may still be queued or running.
+/// Cancel `timer`, returning whether it was pending, and wait out any in-flight
+/// expiry on another processor.
 ///
 /// # Safety
-/// `timer` is a live `KTIMER` set up by `KeInitializeTimer`.
-pub(crate) unsafe extern "C" fn KeCancelTimer(timer: *mut KTIMER) -> u8 {
-    // SAFETY: per the contract. Checking `TIMER_EXPIRED` while holding
-    // `lock(timer)` guarantees we observe any expiry that already cleared
+/// `timer` is a live `KTIMER` initialized by [`initialize`].
+pub(crate) unsafe fn cancel(timer: *mut KTIMER) -> bool {
+    // SAFETY: caller guarantees `timer` is a live `KTIMER`. Checking `TIMER_EXPIRED`
+    // while holding `lock(timer)` guarantees we observe any expiry that already cleared
     // `TIMER_INSERTED` (or re-armed a periodic timer) and has not yet
     // finished its `lock(timer)` signaling critical section.
     let (was_pending, expiring) = unsafe {
@@ -553,9 +581,9 @@ pub(crate) unsafe extern "C" fn KeCancelTimer(timer: *mut KTIMER) -> u8 {
         (pending, expiring)
     };
     if expiring {
-        // SAFETY: per the contract; wait outside `lock(timer)` so every
-        // in-flight expiry DPC on another CPU can acquire `lock(timer)`,
-        // decrement `TIMER_IN_FLIGHT_MASK`, and finish before we acquire/drop it.
+        // SAFETY: caller guarantees `timer` stays live until `cancel` returns; wait
+        // outside `lock(timer)` so every in-flight expiry DPC on another CPU can
+        // acquire `lock(timer)`, decrement `TIMER_IN_FLIGHT_MASK`, and finish.
         unsafe {
             while misc_flags(timer).load(Ordering::Acquire) & (TIMER_EXPIRED | TIMER_IN_FLIGHT_MASK)
                 != 0
@@ -565,7 +593,21 @@ pub(crate) unsafe extern "C" fn KeCancelTimer(timer: *mut KTIMER) -> u8 {
             drop(lock(timer));
         }
     }
-    u8::from(was_pending)
+    was_pending
+}
+
+/// [`KeCancelTimer`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kecanceltimer).
+/// Returns whether the timer was pending. Waits out any in-flight expiry on
+/// another processor that already popped the timer from its bucket so a
+/// DPC-less timer's memory can be freed immediately upon return. Its
+/// DPC, if queued, may still be queued or running.
+///
+/// # Safety
+/// `timer` is a live `KTIMER` set up by `KeInitializeTimer`.
+#[deprecated(note = "NT export shim; interior code must call `kcore::timer::cancel`")]
+pub(crate) unsafe extern "C" fn KeCancelTimer(timer: *mut KTIMER) -> u8 {
+    // SAFETY: per the contract.
+    u8::from(unsafe { cancel(timer) })
 }
 
 /// [`KeReadStateTimer`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kereadstatetimer).
@@ -580,6 +622,7 @@ pub(crate) unsafe extern "C" fn KeReadStateTimer(timer: *mut KTIMER) -> u8 {
 // ---- tests --------------------------------------------------------------
 
 #[cfg(feature = "selftest")]
+#[allow(deprecated)]
 mod embedded_tests {
     use super::*;
 

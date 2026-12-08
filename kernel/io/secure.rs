@@ -157,7 +157,7 @@ pub(crate) unsafe extern "C" fn IoCreateDeviceSecure(
     // SAFETY: the device just made, referenced by its creation; the
     // descriptor is self-relative and whole.
     let status = unsafe {
-        crate::security::ObSetSecurityObjectByPointer(
+        crate::security::set_object_security_by_pointer(
             device.cast(),
             information,
             descriptor.as_ptr().cast::<c_void>(),

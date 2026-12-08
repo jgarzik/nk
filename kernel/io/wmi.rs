@@ -900,10 +900,7 @@ pub(crate) extern "C" fn WmiGetClock(clock_type: u32, _context: *mut c_void) -> 
         // WmiSystemTime / WmiClockSystemTime
         0 | 1 => crate::kcore::time::system_time(),
         // WmiClockPerformanceCounter
-        2 => {
-            // SAFETY: null frequency pointer is permitted.
-            unsafe { crate::kcore::time::KeQueryPerformanceCounter(core::ptr::null_mut()) as u64 }
-        }
+        2 => crate::kcore::time::read_performance_counter().0 as u64,
         // WmiClockCpuCycleCounter
         5 => crate::arch::counter(),
         _ => crate::kcore::time::system_time(),

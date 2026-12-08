@@ -1017,7 +1017,7 @@ impl CurrentProcess {
     #[inline]
     pub(crate) fn get() -> Option<Self> {
         let _ = thread::CurrentThread::get()?;
-        if PsGetCurrentThreadProcess().is_null() {
+        if current_thread_process().is_null() {
             None
         } else {
             Some(Self(core::marker::PhantomData))
@@ -1028,7 +1028,7 @@ impl CurrentProcess {
     /// (`KTHREAD.Process`).
     #[inline]
     pub(crate) fn ptr(self) -> *mut Process {
-        PsGetCurrentThreadProcess()
+        current_thread_process()
     }
 
     /// Owned reference to the current process's primary token.
@@ -1156,20 +1156,13 @@ unsafe fn move_apc_state(src: *mut KAPC_STATE, dst: *mut KAPC_STATE) {
     }
 }
 
-/// [`KeStackAttachProcess`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-kestackattachprocess):
-/// put the calling thread in `process`'s address space, supporting nested
-/// attaches. A thread already in `process` is left as it is and `apc_state`
-/// receives [`KAPC_STATE_NOT_ATTACHED`] in `Process` with nothing else
-/// written. From a DPC routine it stops as on Windows
-/// ([`INVALID_PROCESS_ATTACH_ATTEMPT`](https://learn.microsoft.com/en-us/windows-hardware/drivers/debugger/bug-check-0x5--invalid-process-attach-attempt)).
+/// Attach the calling thread to `process`'s address space, saving prior state
+/// into `apc_state` (to be restored via [`unstack_detach`]).
 ///
 /// # Safety
-/// `process` is a live process object; `apc_state` points to room for a
-/// `KAPC_STATE`.
-pub(crate) unsafe extern "C" fn KeStackAttachProcess(
-    process: *mut Process,
-    apc_state: *mut KAPC_STATE,
-) {
+/// `process` is a live process object; `apc_state` points to writable
+/// `KAPC_STATE` storage that stays pinned until [`unstack_detach`].
+unsafe fn stack_attach(process: *mut Process, apc_state: *mut KAPC_STATE) {
     let current = current_ptr();
     if crate::kcore::dpc::running() || process.is_null() {
         crate::debug::bugcheck(format_args!(
@@ -1211,6 +1204,25 @@ pub(crate) unsafe extern "C" fn KeStackAttachProcess(
     }
 }
 
+/// [`KeStackAttachProcess`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-kestackattachprocess):
+/// put the calling thread in `process`'s address space, supporting nested
+/// attaches. A thread already in `process` is left as it is and `apc_state`
+/// receives [`KAPC_STATE_NOT_ATTACHED`] in `Process` with nothing else
+/// written. From a DPC routine it stops as on Windows
+/// ([`INVALID_PROCESS_ATTACH_ATTEMPT`](https://learn.microsoft.com/en-us/windows-hardware/drivers/debugger/bug-check-0x5--invalid-process-attach-attempt)).
+///
+/// # Safety
+/// `process` is a live process object; `apc_state` points to room for a
+/// `KAPC_STATE`.
+#[deprecated(note = "NT export shim; interior code must call `process::with_attached_process`")]
+pub(crate) unsafe extern "C" fn KeStackAttachProcess(
+    process: *mut Process,
+    apc_state: *mut KAPC_STATE,
+) {
+    // SAFETY: per the contract.
+    unsafe { stack_attach(process, apc_state) };
+}
+
 /// [`KeIsAttachedProcess`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-keisattachedprocess):
 /// `TRUE` if the calling thread is currently attached to another process's
 /// address space via `KeStackAttachProcess`.
@@ -1221,15 +1233,11 @@ pub(crate) extern "C" fn KeIsAttachedProcess() -> u8 {
     u8::from(index != 0)
 }
 
-/// [`KeUnstackDetachProcess`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-keunstackdetachprocess):
-/// undo [`KeStackAttachProcess`]. A state marked as an attach that did
-/// nothing needs nothing undone. Any other state on an unattached thread
-/// stops the system
-/// ([`INVALID_PROCESS_DETACH_ATTEMPT`](https://learn.microsoft.com/en-us/windows-hardware/drivers/debugger/bug-check-0x6--invalid-process-detach-attempt)).
+/// Undo a prior [`stack_attach`], restoring the previous address space and APC state.
 ///
 /// # Safety
-/// `apc_state` is the state a `KeStackAttachProcess` filled in.
-pub(crate) unsafe extern "C" fn KeUnstackDetachProcess(apc_state: *mut KAPC_STATE) {
+/// `apc_state` was populated by a matching [`stack_attach`] on the current thread.
+unsafe fn unstack_detach(apc_state: *mut KAPC_STATE) {
     // SAFETY: per the contract.
     let saved_proc = unsafe { (&raw const (*apc_state).Process).read_unaligned() };
     if saved_proc.addr() == KAPC_STATE_NOT_ATTACHED {
@@ -1279,6 +1287,20 @@ pub(crate) unsafe extern "C" fn KeUnstackDetachProcess(apc_state: *mut KAPC_STAT
     }
 }
 
+/// [`KeUnstackDetachProcess`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-keunstackdetachprocess):
+/// undo [`KeStackAttachProcess`]. A state marked as an attach that did
+/// nothing needs nothing undone. Any other state on an unattached thread
+/// stops the system
+/// ([`INVALID_PROCESS_DETACH_ATTEMPT`](https://learn.microsoft.com/en-us/windows-hardware/drivers/debugger/bug-check-0x6--invalid-process-detach-attempt)).
+///
+/// # Safety
+/// `apc_state` is the state a `KeStackAttachProcess` filled in.
+#[deprecated(note = "NT export shim; interior code must call `process::with_attached_process`")]
+pub(crate) unsafe extern "C" fn KeUnstackDetachProcess(apc_state: *mut KAPC_STATE) {
+    // SAFETY: per the contract.
+    unsafe { unstack_detach(apc_state) };
+}
+
 /// SEH unwind callback for [`with_attached_process`].
 ///
 /// # Safety
@@ -1286,7 +1308,7 @@ pub(crate) unsafe extern "C" fn KeUnstackDetachProcess(apc_state: *mut KAPC_STAT
 /// stack frame.
 unsafe fn detach_process_unwind(ctx: *mut c_void) {
     // SAFETY: per the contract.
-    unsafe { KeUnstackDetachProcess(ctx.cast()) };
+    unsafe { unstack_detach(ctx.cast()) };
 }
 
 /// Scoped witness proving the calling thread is attached to `process`'s
@@ -1310,7 +1332,7 @@ impl<'a> Attached<'a> {
 
 /// Attach the calling thread to `process`'s address space for the duration of
 /// `f`, yielding an [`Attached`] witness and guaranteeing
-/// [`KeUnstackDetachProcess`] runs on normal return, early return, or SEH
+/// [`unstack_detach`] runs on normal return, early return, or SEH
 /// unwind without moving the pinned `KAPC_STATE`.
 pub(crate) fn with_attached_process<R>(process: &Process, f: impl FnOnce(&Attached<'_>) -> R) -> R {
     let mut apc_state = core::mem::MaybeUninit::<KAPC_STATE>::zeroed();
@@ -1320,9 +1342,9 @@ pub(crate) fn with_attached_process<R>(process: &Process, f: impl FnOnce(&Attach
     };
     // SAFETY: `process` is a live `&Process` for the entire duration of `f`;
     // `apc_state` remains pinned on this stack frame until
-    // `KeUnstackDetachProcess` runs on return or SEH unwind.
+    // `unstack_detach` runs on return or SEH unwind.
     unsafe {
-        KeStackAttachProcess(
+        stack_attach(
             core::ptr::from_ref(process).cast_mut(),
             apc_state.as_mut_ptr(),
         )
@@ -1333,8 +1355,8 @@ pub(crate) fn with_attached_process<R>(process: &Process, f: impl FnOnce(&Attach
             f(&witness)
         })
     };
-    // SAFETY: balances `KeStackAttachProcess` above on the normal return path.
-    unsafe { KeUnstackDetachProcess(apc_state.as_mut_ptr()) };
+    // SAFETY: balances `stack_attach` above on the normal return path.
+    unsafe { unstack_detach(apc_state.as_mut_ptr()) };
     result
 }
 
@@ -1522,21 +1544,29 @@ pub(crate) unsafe extern "C" fn PsGetProcessId(process: *mut Process) -> *mut c_
 }
 
 /// [`PsGetThreadProcessId`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-psgetthreadprocessid):
+/// Owning process ID (`ETHREAD.Cid.UniqueProcess`) of `thread`.
+pub(crate) fn thread_pid(thread: &thread::Thread) -> usize {
+    // SAFETY: `thread` is a live `SafeBody` `Thread`; `CID.UniqueProcess` is
+    // pointer-aligned and written once at creation.
+    unsafe {
+        core::ptr::from_ref(thread)
+            .cast::<u8>()
+            .add(thread_layout::CID)
+            .cast::<usize>()
+            .read()
+    }
+}
+
+/// [`PsGetThreadProcessId`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-psgetthreadprocessid):
 /// the id of the process `thread` belongs to, from the thread's client
 /// id.
 ///
 /// # Safety
 /// `thread` is a thread object.
+#[deprecated(note = "NT export shim; interior code must call `process::process::thread_pid`")]
 pub(crate) unsafe extern "C" fn PsGetThreadProcessId(thread: *mut thread::Thread) -> *mut c_void {
-    // SAFETY: per the contract; the field is pointer-aligned and
-    // written once.
-    unsafe {
-        thread
-            .cast::<u8>()
-            .add(thread_layout::CID)
-            .cast::<*mut c_void>()
-            .read()
-    }
+    // SAFETY: per the contract; `Thread` is a `SafeBody`.
+    nk_ntabi::ob::Handle::from_usize(thread_pid(unsafe { &*thread })).as_raw()
 }
 
 /// `PsGetProcessSessionId`: the id of the session `process` is in (`0` when
@@ -1564,13 +1594,18 @@ static JOB_LINK_LOCK: crate::kcore::spinlock::SpinLock<()> =
 /// # Safety
 /// `thread` is a thread object.
 pub(crate) unsafe extern "C" fn PsGetThreadSessionId(thread: *mut thread::Thread) -> u32 {
-    // SAFETY: per the contract.
-    unsafe { PsGetProcessSessionId(thread_process(&*thread)) }
+    // SAFETY: per the contract; `Thread` and its owning `Process` are `SafeBody`s.
+    let proc_ptr = thread_process(unsafe { &*thread });
+    if proc_ptr.is_null() {
+        0
+    } else {
+        // SAFETY: owning process stays live at least as long as `thread`.
+        unsafe { &*proc_ptr }.session_id_opt().unwrap_or(0)
+    }
 }
 
-/// `PsGetCurrentProcessSessionId`: session ID of the calling thread's current
-/// process (0 on NK's single-session kernel).
-pub(crate) extern "C" fn PsGetCurrentProcessSessionId() -> u32 {
+/// Session ID of the calling thread's active process (`0` when no session).
+pub(crate) fn current_session_id() -> u32 {
     with_active_address_space(|p| p.session_id_opt().unwrap_or(0)).unwrap_or(0)
 }
 
@@ -1631,8 +1666,12 @@ pub(crate) unsafe extern "C" fn PsSetProcessWin32Process(
 
 /// `PsGetCurrentProcessWin32Process`: `EPROCESS.Win32Process` of current process.
 pub(crate) extern "C" fn PsGetCurrentProcessWin32Process() -> *mut c_void {
-    // SAFETY: current process is live.
-    unsafe { PsGetProcessWin32Process(current_ptr()) }
+    let p = current_ptr();
+    if p.is_null() {
+        return core::ptr::null_mut();
+    }
+    // SAFETY: current process is a live `SafeBody`.
+    unsafe { &*p }.win32_process_slot().load(Ordering::Acquire)
 }
 
 /// `PsGetProcessWin32WindowStation`: read `EPROCESS.Win32WindowStation`.
@@ -1699,24 +1738,34 @@ pub(crate) unsafe extern "C" fn PsSetProcessDxgProcess(
         .store(dxg_process, Ordering::Release);
 }
 
-/// `PsGetThreadWin32Thread`: read `KTHREAD.Win32Thread`.
-///
-/// # Safety
-/// `thread` is null or a live `ETHREAD`.
-pub(crate) unsafe extern "C" fn PsGetThreadWin32Thread(thread: *mut thread::Thread) -> *mut c_void {
-    if thread.is_null() {
-        return core::ptr::null_mut();
-    }
-    // SAFETY: per the contract; offset `0x1C8` verified against `ntkrnlmp.pdb`.
+/// Read `KTHREAD.Win32Thread` of `thread`.
+pub(crate) fn thread_win32_thread(thread: &thread::Thread) -> *mut c_void {
+    // SAFETY: `thread` is a live `SafeBody` `Thread`; offset `0x1C8` verified against `ntkrnlmp.pdb`.
     unsafe {
         AtomicUsize::from_ptr(
-            thread
+            core::ptr::from_ref(thread)
                 .cast::<u8>()
                 .add(nk_ntabi::thread::WIN32_THREAD)
+                .cast_mut()
                 .cast(),
         )
         .load(Ordering::Acquire) as *mut c_void
     }
+}
+
+/// `PsGetThreadWin32Thread`: read `KTHREAD.Win32Thread`.
+///
+/// # Safety
+/// `thread` is null or a live `ETHREAD`.
+#[deprecated(
+    note = "NT export shim; interior code must call `process::process::thread_win32_thread`"
+)]
+pub(crate) unsafe extern "C" fn PsGetThreadWin32Thread(thread: *mut thread::Thread) -> *mut c_void {
+    if thread.is_null() {
+        return core::ptr::null_mut();
+    }
+    // SAFETY: per the contract; `Thread` is a `SafeBody`.
+    thread_win32_thread(unsafe { &*thread })
 }
 
 /// `PsSetThreadWin32Thread`: set `KTHREAD.Win32Thread` (with optional CAS).
@@ -1760,8 +1809,12 @@ pub(crate) unsafe extern "C" fn PsSetThreadWin32Thread(
 
 /// `KTHREAD.Win32Thread` of the calling thread.
 pub(crate) fn current_win32_thread() -> *mut c_void {
-    // SAFETY: current thread is live.
-    unsafe { PsGetThreadWin32Thread(crate::kcore::pcr::current_thread().cast()) }
+    let me = crate::kcore::pcr::current_thread().cast::<thread::Thread>();
+    if me.is_null() {
+        return core::ptr::null_mut();
+    }
+    // SAFETY: current thread is a live `SafeBody`.
+    thread_win32_thread(unsafe { &*me })
 }
 
 /// `PsGetCurrentThreadWin32ThreadAndEnterCriticalRegion`: write the current
@@ -1809,40 +1862,45 @@ pub(crate) extern "C" fn PsIsWin32KFilterAuditEnabledForProcess(_process: *mut P
     0
 }
 
-/// `PsGetCurrentThreadProcess`: owning `EPROCESS` of the current thread (not
-/// the attached process).
-pub(crate) extern "C" fn PsGetCurrentThreadProcess() -> *mut Process {
+/// Owning `EPROCESS` of the current thread (not the attached process).
+pub(crate) fn current_thread_process() -> *mut Process {
     // SAFETY: current thread is live.
     unsafe { thread_process(&*crate::kcore::pcr::current_thread().cast()) }
 }
 
 /// `PsGetCurrentThreadProcessId`: PID of the current thread's owning process.
 pub(crate) extern "C" fn PsGetCurrentThreadProcessId() -> *mut c_void {
-    // SAFETY: current thread is live.
-    unsafe { PsGetThreadProcessId(crate::kcore::pcr::current_thread().cast()) }
+    // SAFETY: current thread is a live `SafeBody`.
+    nk_ntabi::ob::Handle::from_usize(thread_pid(unsafe {
+        &*crate::kcore::pcr::current_thread().cast::<thread::Thread>()
+    }))
+    .as_raw()
 }
 
-/// `PsGetCurrentThreadPreviousMode`: `PreviousMode` of the current thread.
-pub(crate) extern "C" fn PsGetCurrentThreadPreviousMode() -> i8 {
-    crate::kcore::thread::ExGetPreviousMode()
+/// Unique thread ID (`ETHREAD.Cid.UniqueThread`) of `thread`.
+pub(crate) fn thread_tid(thread: &thread::Thread) -> usize {
+    // SAFETY: `thread` is a live `SafeBody` `Thread`; `UniqueThread` is the
+    // second field of `ETHREAD.Cid`.
+    unsafe {
+        core::ptr::from_ref(thread)
+            .cast::<u8>()
+            .add(nk_ntabi::thread::CID + size_of::<usize>())
+            .cast::<usize>()
+            .read()
+    }
 }
 
 /// `PsGetThreadId`: unique thread ID of `thread`.
 ///
 /// # Safety
 /// `thread` is null or a live `ETHREAD`.
+#[deprecated(note = "NT export shim; interior code must call `process::process::thread_tid`")]
 pub(crate) unsafe extern "C" fn PsGetThreadId(thread: *mut thread::Thread) -> *mut c_void {
     if thread.is_null() {
         return core::ptr::null_mut();
     }
-    // SAFETY: per the contract; `UniqueThread` is the second field of `ETHREAD.Cid`.
-    unsafe {
-        thread
-            .cast::<u8>()
-            .add(nk_ntabi::thread::CID + size_of::<usize>())
-            .cast::<usize>()
-            .read() as *mut c_void
-    }
+    // SAFETY: per the contract; `Thread` is a `SafeBody`.
+    nk_ntabi::ob::Handle::from_usize(thread_tid(unsafe { &*thread })).as_raw()
 }
 
 /// `PsGetProcessPeb`: `EPROCESS.Peb` (null for System process).
@@ -2020,25 +2078,8 @@ pub(crate) unsafe extern "C" fn PsIsThreadImpersonating(thread: *mut thread::Thr
     if thread.is_null() {
         return 0;
     }
-    let mut copy_on_open = 0u8;
-    let mut effective_only = 0u8;
-    let mut level = 0u32;
-    // SAFETY: per the contract.
-    let tok = unsafe {
-        crate::security::impersonate::PsReferenceImpersonationToken(
-            thread,
-            &raw mut copy_on_open,
-            &raw mut effective_only,
-            &raw mut level,
-        )
-    };
-    if tok.is_null() {
-        0
-    } else {
-        // SAFETY: balances `PsReferenceImpersonationToken`.
-        unsafe { crate::object::object::dereference(tok.cast()) };
-        1
-    }
+    // SAFETY: per the contract; `Worn` drops its token ref automatically.
+    u8::from(crate::security::impersonate::reference(unsafe { &*thread }).is_some())
 }
 
 /// `PsReferenceKernelStack`: pin `thread`'s kernel stack (no-op; NK never swaps stacks).
@@ -2086,18 +2127,6 @@ pub(crate) extern "C" fn PsUpdateComponentPower(
 ) {
 }
 
-/// `PsGetProcessSequenceNumber`: monotonic process sequence number.
-///
-/// # Safety
-/// `process` is null or a live `EPROCESS`.
-pub(crate) unsafe extern "C" fn PsGetProcessSequenceNumber(process: *mut Process) -> u64 {
-    if process.is_null() {
-        return 0;
-    }
-    // SAFETY: per the contract.
-    unsafe { PsGetProcessStartKey(process) }
-}
-
 /// `PsGetProcessExitStatus`: `EPROCESS.ExitStatus`.
 ///
 /// # Safety
@@ -2135,8 +2164,8 @@ pub(crate) unsafe extern "C" fn PsIsSystemThread(thread: *mut thread::Thread) ->
     if thread.is_null() {
         return 0;
     }
-    // SAFETY: per the contract.
-    u8::from(unsafe { PsGetThreadTeb(thread) }.is_null())
+    // SAFETY: per the contract; `Thread` is a `SafeBody`.
+    u8::from(thread_teb(unsafe { &*thread }).is_null())
 }
 
 /// `PsIsProtectedProcessLight`: NK runs no PPL processes yet (Phase 14).
@@ -2174,18 +2203,29 @@ pub(crate) extern "C" fn PsGetProcessServerSilo(_process: *mut Process) -> *mut 
     core::ptr::null_mut()
 }
 
-/// [`PsGetThreadTeb`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-psgetthreadteb):
-/// the user-mode `TEB` pointer of `thread` (`KTHREAD.Teb`), or null for a
-/// system thread.
+/// Read `KTHREAD.Teb` of `thread`, or null for a system thread.
+pub(crate) fn thread_teb(thread: &thread::Thread) -> *mut c_void {
+    // SAFETY: `thread` is a live `SafeBody` `Thread`.
+    unsafe {
+        thread::object_field::<*mut c_void>(
+            core::ptr::from_ref(thread).cast_mut(),
+            thread_layout::TEB,
+        )
+        .read()
+    }
+}
+
+/// `PsGetThreadTeb`: read `KTHREAD.Teb` of `thread` (null for system threads).
 ///
 /// # Safety
-/// `thread` is a live `ETHREAD`.
+/// `thread` is null or a live `ETHREAD`.
+#[deprecated(note = "NT export shim; interior code must call `process::process::thread_teb`")]
 pub(crate) unsafe extern "C" fn PsGetThreadTeb(thread: *mut thread::Thread) -> *mut c_void {
     if thread.is_null() {
         return core::ptr::null_mut();
     }
-    // SAFETY: per the contract.
-    unsafe { thread::object_field::<*mut c_void>(thread, thread_layout::TEB).read() }
+    // SAFETY: per the contract; `Thread` is a `SafeBody`.
+    thread_teb(unsafe { &*thread })
 }
 
 /// `PsGetProcessStartKey`: unique non-zero key identifying a process instance
@@ -2435,6 +2475,7 @@ pub(crate) unsafe extern "C" fn PsUpdateDiskCounters(
 // ---- tests --------------------------------------------------------------
 
 #[cfg(feature = "selftest")]
+#[allow(deprecated)]
 mod embedded_tests {
     use super::*;
 

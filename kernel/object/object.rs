@@ -1148,7 +1148,7 @@ pub(crate) fn init(seed: u64) {
     });
     // SAFETY: static `DEFERRED_DPC` initialized once before any object is created.
     unsafe {
-        crate::kcore::dpc::KeInitializeDpc(
+        crate::kcore::dpc::initialize(
             DEFERRED_DPC.0.get().cast(),
             Some(deferred_dpc_cb),
             core::ptr::null_mut(),
@@ -1467,28 +1467,29 @@ pub(crate) unsafe extern "C" fn ObAssignSecurity(
             SubjectSecurityContext
         ))
         .cast();
-    let is_dir = u8::from(core::ptr::eq(ty, &raw const DIRECTORY_TYPE));
+    let is_dir = core::ptr::eq(ty, &raw const DIRECTORY_TYPE);
     let mut new_sd = core::ptr::null_mut();
     // SAFETY: `parent_descriptor` and `explicit_sd` are null or valid security
     // descriptors; `subject_ctx` is a live subject security context.
     let st = unsafe {
-        crate::security::descriptor::SeAssignSecurity(
+        crate::security::descriptor::assign_security_raw(
             parent_descriptor,
             explicit_sd,
             &raw mut new_sd,
             is_dir,
             subject_ctx,
             ty.generic_mapping(),
-            1, // PagedPool
         )
     };
     if st != STATUS_SUCCESS {
         return st;
     }
-    // SAFETY: `new_sd` is a pool block allocated by `SeAssignSecurity`.
+    // SAFETY: `new_sd` is a pool block allocated by `assign_security_raw`.
     let copied = unsafe { crate::security::Copies::of(new_sd.cast()) };
-    // SAFETY: free the temporary descriptor returned by `SeAssignSecurity`.
-    unsafe { crate::security::descriptor::SeDeassignSecurity(&raw mut new_sd) };
+    if !new_sd.is_null() {
+        // SAFETY: free the temporary descriptor returned by `assign_security_raw`.
+        unsafe { pool::free_checked(new_sd) };
+    }
     let Some(copies) = copied else {
         return STATUS_INSUFFICIENT_RESOURCES;
     };
@@ -1605,7 +1606,7 @@ pub(crate) unsafe extern "C" fn ObSetSecurityDescriptorInfo(
     security_information: *const u32,
     security_descriptor: *mut c_void,
     objects_security_descriptor: *mut *mut c_void,
-    pool_type: u32,
+    _pool_type: u32,
     generic_mapping: *const GENERIC_MAPPING,
 ) -> NTSTATUS {
     if object.is_null()
@@ -1636,15 +1637,13 @@ pub(crate) unsafe extern "C" fn ObSetSecurityDescriptorInfo(
                 }
             };
             let mut working: *mut c_void = old_ref.cast();
-            // SAFETY: `working` points to a valid self-relative SD; `SeSetSecurityDescriptorInfo`
+            // SAFETY: `working` points to a valid self-relative SD; `set_security_info_raw`
             // allocates a new pool block in `working` on success without freeing `old_ref`.
             let st = unsafe {
-                crate::security::descriptor::SeSetSecurityDescriptorInfo(
-                    object,
+                crate::security::descriptor::set_security_info_raw(
                     security_information,
                     security_descriptor,
                     &raw mut working,
-                    pool_type,
                     generic_mapping,
                 )
             };
@@ -1657,7 +1656,7 @@ pub(crate) unsafe extern "C" fn ObSetSecurityDescriptorInfo(
                     unsafe { pool::free(old_ref) }.ok();
                 } else {
                     // SAFETY: matches `super::security::reference(body)` above.
-                    unsafe { super::security::ObDereferenceSecurityDescriptor(old_ref.cast(), 1) };
+                    unsafe { super::security::release_many(old_ref, 1) };
                 }
             };
             if st != STATUS_SUCCESS {
@@ -1698,15 +1697,13 @@ pub(crate) unsafe extern "C" fn ObSetSecurityDescriptorInfo(
         return STATUS_INSUFFICIENT_RESOURCES;
     }
     // Non-header descriptor slot (e.g. `DEVICE_OBJECT.SecurityDescriptor`):
-    // forward directly to `SeSetSecurityDescriptorInfo`.
+    // forward directly to `set_security_info_raw`.
     // SAFETY: per the contract.
     unsafe {
-        crate::security::descriptor::SeSetSecurityDescriptorInfo(
-            object,
+        crate::security::descriptor::set_security_info_raw(
             security_information,
             security_descriptor,
             objects_security_descriptor,
-            pool_type,
             generic_mapping,
         )
     }
@@ -1759,7 +1756,8 @@ pub(crate) unsafe extern "C" fn ObWaitForMultipleObjects(
     let Ok(mut held) = crate::rt::try_vec_with_capacity::<ObRef>(n) else {
         return STATUS_INSUFFICIENT_RESOURCES;
     };
-    let Ok(mut ptrs) = crate::rt::try_vec_with_capacity::<*mut c_void>(n) else {
+    let Ok(mut ptrs) = crate::rt::try_vec_with_capacity::<*mut nk_ntabi::ke::DISPATCHER_HEADER>(n)
+    else {
         return STATUS_INSUFFICIENT_RESOURCES;
     };
     // SAFETY: `ObWaitForMultipleObjects` is a kernel-mode export, matching
@@ -1775,31 +1773,29 @@ pub(crate) unsafe extern "C" fn ObWaitForMultipleObjects(
         let Some(disp) = obj.waitable_dispatcher() else {
             return STATUS_INVALID_HANDLE;
         };
+        let disp = disp.cast::<nk_ntabi::ke::DISPATCHER_HEADER>();
         if wait_type == 0 && ptrs.contains(&disp) {
             return STATUS_INVALID_PARAMETER_2;
         }
         ptrs.push(disp);
         held.push(obj);
     }
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "stack KWAIT_BLOCK array initialized by KeWaitForMultipleObjects"
-    )]
-    // SAFETY: `KWAIT_BLOCK` is all-zero valid.
-    let mut blocks: [nk_ntabi::ke::KWAIT_BLOCK; MAX_WAIT] = unsafe { core::mem::zeroed() };
-    // SAFETY: `ptrs[..n]` are live dispatcher headers pinned by `held`;
-    // `timeout` is null or a kernel-accessible `LARGE_INTEGER` per the contract.
+    let mut blocks =
+        [const { core::mem::MaybeUninit::<nk_ntabi::ke::KWAIT_BLOCK>::zeroed() }; MAX_WAIT];
+    let timeout_val = (!timeout.is_null()).then(|| {
+        // SAFETY: caller guarantees non-null `timeout` points to a readable `LARGE_INTEGER`.
+        unsafe { timeout.read_unaligned() }
+    });
+    // SAFETY: `ptrs[..n]` are live dispatcher headers pinned by `held`; `blocks` is zero-initialized.
     let st = unsafe {
-        crate::kcore::wait::KeWaitForMultipleObjects(
-            count,
-            ptrs.as_ptr(),
-            wait_type,
-            0,
-            wait_mode,
-            alertable,
-            timeout,
-            blocks.as_mut_ptr(),
-        )
+        crate::kcore::wait::wait_objects_as(
+            &ptrs,
+            wait_type == 0,
+            timeout_val,
+            blocks.as_mut_ptr().cast(),
+            crate::syscall::capture::PreviousMode::from_raw(wait_mode),
+            alertable != 0,
+        ) as i32
     };
     drop(held);
     st
@@ -2959,7 +2955,7 @@ unsafe fn schedule_deferred_work() {
             // SAFETY: `DEFERRED_DPC` was initialized in `init`; queueing an
             // already-queued DPC is a safe no-op.
             unsafe {
-                crate::kcore::dpc::KeInsertQueueDpc(
+                crate::kcore::dpc::insert_queue(
                     DEFERRED_DPC.0.get().cast(),
                     core::ptr::null_mut(),
                     core::ptr::null_mut(),
@@ -4034,7 +4030,9 @@ impl<'a, T: SafeBody> Pinned<'a, T> {
             "Pinned::init_resource called twice on the same ERESOURCE"
         );
         // SAFETY: `res` lies inside the unpublished, pinned OB slot and is not yet linked.
-        let st = unsafe { crate::executive::resource::ExInitializeResourceLite(res) };
+        let st = crate::executive::resource::init(unsafe {
+            &mut *res.cast::<core::mem::MaybeUninit<nk_ntabi::ex::ERESOURCE>>()
+        });
         if st == STATUS_SUCCESS
             && let Some(nn) = core::ptr::NonNull::new(res)
         {
@@ -4060,7 +4058,7 @@ impl<'a, T: SafeBody> Pinned<'a, T> {
         let t = self.field_ptr(field(self.inner));
         // SAFETY: `t` lies inside the unpublished, pinned OB slot.
         unsafe {
-            crate::kcore::timer2::KeInitializeTimer2(
+            crate::kcore::timer2::initialize(
                 t,
                 core::ptr::null_mut(),
                 core::ptr::null_mut(),
@@ -4141,8 +4139,7 @@ impl<'a, T: SafeBody> InitSlot<'a, T> {
                 let len = resources.len.get();
                 for res in ptrs[..len].iter().rev().flatten() {
                     // SAFETY: `res` was initialized by `Pinned::init_resource` in this unpublished slot.
-                    let _ =
-                        unsafe { crate::executive::resource::ExDeleteResourceLite(res.as_ptr()) };
+                    let _ = unsafe { crate::executive::resource::delete(res.as_ptr()) };
                 }
                 // SAFETY: `self.slot` was written above and is being cleaned up on `pin_init` error.
                 unsafe { self.slot.assume_init_drop() };

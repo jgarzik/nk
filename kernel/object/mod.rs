@@ -1140,31 +1140,21 @@ pub(crate) unsafe fn open_by_name_with_state(
         // Supply a live `ACCESS_STATE` to `ParseProcedure`: Windows parsers
         // (such as `win32kfull!ParseDesktop`) read and update
         // `AccessState->RemainingDesiredAccess`.
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "stack ACCESS_STATE and AUX_ACCESS_DATA initialized by SeCreateAccessState"
-        )]
-        // SAFETY: zeroed local storage initialized by `SeCreateAccessState` when used.
-        let (mut local_state, mut local_aux): (
-            nk_ntabi::se::ACCESS_STATE,
-            nk_ntabi::se::AUX_ACCESS_DATA,
-        ) = unsafe { core::mem::zeroed() };
+        let mut local_state = core::mem::MaybeUninit::<nk_ntabi::se::ACCESS_STATE>::uninit();
+        let mut local_aux = core::mem::MaybeUninit::<nk_ntabi::se::AUX_ACCESS_DATA>::uninit();
         let created_local = access_state.is_null();
         let state_ptr = if created_local {
-            let mapping = expected_type.unwrap_or(found_ty).generic_mapping();
-            // SAFETY: local stack `ACCESS_STATE` and `AUX_ACCESS_DATA` with valid mapping.
-            let cst = unsafe {
-                crate::security::token::SeCreateAccessState(
-                    &raw mut local_state,
-                    &raw mut local_aux,
-                    desired_access,
-                    mapping,
-                )
-            };
+            let mapping = expected_type.unwrap_or(found_ty).generic_mapping_copy();
+            let cst = crate::security::token::create_access_state(
+                &mut local_state,
+                &mut local_aux,
+                desired_access,
+                Some(mapping),
+            );
             if !nt_success(cst) {
                 return Err(cst);
             }
-            (&raw mut local_state).cast::<core::ffi::c_void>()
+            local_state.as_mut_ptr().cast::<core::ffi::c_void>()
         } else {
             access_state
         };
@@ -1172,12 +1162,14 @@ pub(crate) unsafe fn open_by_name_with_state(
         impl Drop for LocalAccessState {
             fn drop(&mut self) {
                 if let Some(ptr) = self.0.take() {
-                    // SAFETY: initialized by `SeCreateAccessState` above.
-                    unsafe { crate::security::token::SeDeleteAccessState(ptr) };
+                    // SAFETY: `ptr` points to the live stack `local_state` initialized by `create_access_state`.
+                    let st = unsafe { &mut *ptr };
+                    // SAFETY: initialized by `create_access_state` above and not deleted since.
+                    unsafe { crate::security::token::delete_access_state(st) };
                 }
             }
         }
-        let local_guard = LocalAccessState(created_local.then_some(&raw mut local_state));
+        let local_guard = LocalAccessState(created_local.then_some(local_state.as_mut_ptr()));
         let mut complete_buf = complete_buf;
         let mut remaining_buf = remaining_buf;
         let complete_ptr = complete_buf.as_mut_ptr();

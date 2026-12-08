@@ -145,8 +145,7 @@ fn drain_remove_module(base: u64) -> Option<Module> {
 /// in the table of loaded images.
 pub(crate) fn init(info: &'static BootInfo) -> Result<(), &'static str> {
     BOOT.init(info);
-    // SAFETY: static storage for a mutex nothing has yet.
-    unsafe { LOADER.mutex.init() };
+    LOADER.mutex.init();
     let zero = memory::alloc_frames(1).ok_or("no memory for the frame of zeros")?;
     ZERO_FRAME.init(zero);
     let kernel_phys = memory::Pa::new(info.kernel_phys);

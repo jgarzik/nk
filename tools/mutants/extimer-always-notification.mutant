@@ -4,5 +4,5 @@
 scenario: aarch64
 fails: ex.timer.wait
 file: kernel/executive/timer.rs
-replace:         if !kind.notification {
-with:         if false {
+replace:             u32::from(!kind.notification),
+with:             0,

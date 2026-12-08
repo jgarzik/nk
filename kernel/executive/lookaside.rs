@@ -71,7 +71,7 @@ unsafe fn initialize_pool(
 /// `list` points to writable storage for a `GENERAL_LOOKASIDE` nothing
 /// else is using; the routines, where given, are callable as their
 /// types say.
-unsafe fn initialize(
+pub(crate) unsafe fn initialize(
     list: *mut GENERAL_LOOKASIDE,
     allocate: Option<ALLOCATE_FUNCTION>,
     free: Option<FREE_FUNCTION>,
@@ -96,7 +96,7 @@ unsafe fn initialize(
 /// # Safety
 /// `list` points to an initialised `GENERAL_LOOKASIDE` that no thread
 /// allocates from or frees to any more.
-unsafe fn delete(list: *mut GENERAL_LOOKASIDE) {
+pub(crate) unsafe fn delete(list: *mut GENERAL_LOOKASIDE) {
     // SAFETY: per the contract. The blocks on the list are the list's
     // to free; each one's link is read before the block goes.
     unsafe {
@@ -107,7 +107,7 @@ unsafe fn delete(list: *mut GENERAL_LOOKASIDE) {
                  it was never initialised"
             ));
         }
-        let mut entry = slist::ExpInterlockedFlushSList(&raw mut (*list).ListHead);
+        let mut entry = slist::flush(&(*list).ListHead);
         // A routine of the driver's that raises is unwound through this
         // frame, which then owes nothing: the blocks not yet handed
         // over stay with nobody, as the driver chose.
@@ -254,7 +254,7 @@ pub(crate) unsafe extern "C" fn ExDeleteLookasideListEx(list: *mut LOOKASIDE_LIS
             seh::driver_fn_from_addr::<FreeEx>(
                 (&raw const (*list).L.Free).read().addr().unwrap_or(0),
             ),
-            slist::ExpInterlockedFlushSList(&raw mut (*list).L.ListHead),
+            slist::flush(&(*list).L.ListHead),
         )
     };
     while !entry.is_null() {

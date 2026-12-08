@@ -128,6 +128,15 @@ mod adapter {
             }
         }
 
+        /// Clear the header's `Flags` and `Count` fields (leaving `Stamp`).
+        pub(super) fn reset_header(&mut self) {
+            // SAFETY: `Driver::of` guarantees `self.0` is a live writable range list.
+            unsafe {
+                (&raw mut (*self.0).Flags).write(0);
+                (&raw mut (*self.0).Count).write(0);
+            }
+        }
+
         fn head(&self) -> *mut LIST_ENTRY {
             self.0.cast()
         }
@@ -257,6 +266,32 @@ pub(crate) unsafe extern "C" fn RtlInitializeRangeList(list: *mut RTL_RANGE_LIST
     }
 }
 
+fn clear_list(ranges: &mut Driver) {
+    ranges.reset_header();
+    while let Some(entry) = ranges.first() {
+        ranges.remove(entry);
+        // SAFETY: `entry` was unlinked from `ranges`, which exclusively owns its entries.
+        unsafe { free(entry) };
+    }
+}
+
+fn add_range_entry(ranges: &mut Driver, item: RTL_RANGE, flags: u32) -> NTSTATUS {
+    if item.End < item.Start {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let Some(entry) = Driver::alloc_entry(item) else {
+        // Windows' status for an entry it cannot allocate.
+        return STATUS_UNSUCCESSFUL;
+    };
+    if range::add(ranges, entry, flags & range::ADD_IF_CONFLICT != 0).is_err() {
+        // SAFETY: `entry` was just allocated above and not linked.
+        unsafe { free(entry) };
+        return STATUS_RANGE_LIST_CONFLICT;
+    }
+    ranges.changed(1);
+    STATUS_SUCCESS
+}
+
 /// `RtlFreeRangeList`: free every range of `list`, which is then empty.
 /// The stamp is left as it is, as on Windows.
 ///
@@ -264,27 +299,13 @@ pub(crate) unsafe extern "C" fn RtlInitializeRangeList(list: *mut RTL_RANGE_LIST
 /// `list` is an initialised range list.
 pub(crate) unsafe extern "C" fn RtlFreeRangeList(list: *mut RTL_RANGE_LIST) {
     // SAFETY: per the contract.
-    unsafe {
-        (&raw mut (*list).Flags).write(0);
-        (&raw mut (*list).Count).write(0);
-        let mut ranges = Driver::of(list);
-        while let Some(entry) = ranges.first() {
-            ranges.remove(entry);
-            free(entry);
-        }
-    }
+    let mut ranges = unsafe { Driver::of(list) };
+    clear_list(&mut ranges);
 }
 
 /// `RtlAddRange`: add `start..=end` to the list. `STATUS_RANGE_LIST_CONFLICT`
 /// if it overlaps a range it may not share with, unless the flags say
 /// to add it anyway.
-///
-/// With the flag 0x10, which no header declares and `acpi.sys`
-/// passes, `user_data` is a pool block of the caller's that starts
-/// with a `ULONG` count of the entries that point to it. The range is
-/// marked (0x10 in its flags); adding does not count, a copy of the
-/// entry counts one more, and an entry freed counts one less and
-/// frees the block at zero, an entry this call could not add included.
 ///
 /// # Safety
 /// `list` is an initialised range list; with the flag 0x10,
@@ -298,10 +319,7 @@ pub(crate) unsafe extern "C" fn RtlAddRange(
     user_data: *mut c_void,
     owner: *mut c_void,
 ) -> NTSTATUS {
-    if end < start {
-        return STATUS_INVALID_PARAMETER;
-    }
-    let Some(entry) = Driver::alloc_entry(RTL_RANGE {
+    let item = RTL_RANGE {
         Start: start,
         End: end,
         UserData: user_data,
@@ -316,20 +334,10 @@ pub(crate) unsafe extern "C" fn RtlAddRange(
         } else {
             0
         },
-    }) else {
-        // Windows' status for an entry it cannot allocate.
-        return STATUS_UNSUCCESSFUL;
     };
     // SAFETY: the list is the caller's, per the contract.
-    unsafe {
-        let mut ranges = Driver::of(list);
-        if range::add(&mut ranges, entry, flags & range::ADD_IF_CONFLICT != 0).is_err() {
-            free(entry);
-            return STATUS_RANGE_LIST_CONFLICT;
-        }
-        ranges.changed(1);
-    }
-    STATUS_SUCCESS
+    let mut ranges = unsafe { Driver::of(list) };
+    add_range_entry(&mut ranges, item, flags)
 }
 
 /// `RtlDeleteRange`: delete the range that starts and ends there and
@@ -399,7 +407,7 @@ pub(crate) unsafe extern "C" fn RtlCopyRangeList(
         let mut at = from.first();
         while let Some(entry) = at {
             let Some(twin) = from.clone_entry(entry) else {
-                RtlFreeRangeList(copy);
+                clear_list(&mut to);
                 return STATUS_INSUFFICIENT_RESOURCES;
             };
             to.insert(twin, None);
@@ -592,6 +600,24 @@ pub(crate) unsafe extern "C" fn RtlGetNextRange(
     }
 }
 
+fn invert_ranges(from: &Driver, to: &mut Driver, template: &RTL_RANGE) -> NTSTATUS {
+    for (start, end) in range::gaps(from) {
+        let item = RTL_RANGE {
+            Start: start,
+            End: end,
+            UserData: template.UserData,
+            Owner: template.Owner,
+            Attributes: template.Attributes,
+            Flags: template.Flags,
+        };
+        let status = add_range_entry(to, item, 0);
+        if !nt_success(status) {
+            return status;
+        }
+    }
+    STATUS_SUCCESS
+}
+
 /// `RtlInvertRangeListEx`: add to `inverted` a range for every gap
 /// between the ranges of `list`, each with these attributes, user data
 /// and owner.
@@ -605,17 +631,17 @@ pub(crate) unsafe extern "C" fn RtlInvertRangeListEx(
     user_data: *mut c_void,
     owner: *mut c_void,
 ) -> NTSTATUS {
+    let template = RTL_RANGE {
+        Start: 0,
+        End: 0,
+        UserData: user_data,
+        Owner: owner,
+        Attributes: attributes,
+        Flags: 0,
+    };
     // SAFETY: per the contract.
-    unsafe {
-        let ranges = Driver::of(list);
-        for (start, end) in range::gaps(&ranges) {
-            let status = RtlAddRange(inverted, start, end, attributes, 0, user_data, owner);
-            if !nt_success(status) {
-                return status;
-            }
-        }
-    }
-    STATUS_SUCCESS
+    let (ranges, mut out) = unsafe { (Driver::of(list), Driver::of(inverted)) };
+    invert_ranges(&ranges, &mut out, &template)
 }
 
 /// `RtlInvertRangeList`: [`RtlInvertRangeListEx`] with no attributes,
@@ -627,14 +653,15 @@ pub(crate) unsafe extern "C" fn RtlInvertRangeList(
     inverted: *mut RTL_RANGE_LIST,
     list: *mut RTL_RANGE_LIST,
 ) -> NTSTATUS {
+    let template = RTL_RANGE {
+        Start: 0,
+        End: 0,
+        UserData: core::ptr::null_mut(),
+        Owner: core::ptr::null_mut(),
+        Attributes: 0,
+        Flags: 0,
+    };
     // SAFETY: per the contract.
-    unsafe {
-        RtlInvertRangeListEx(
-            inverted,
-            list,
-            0,
-            core::ptr::null_mut(),
-            core::ptr::null_mut(),
-        )
-    }
+    let (ranges, mut out) = unsafe { (Driver::of(list), Driver::of(inverted)) };
+    invert_ranges(&ranges, &mut out, &template)
 }

@@ -166,6 +166,64 @@ unsafe fn insert_sorted(head: *mut LIST_ENTRY, entry: *mut RTL_DYNAMIC_HASH_TABL
     }
 }
 
+fn alloc_hash_table(
+    existing: Option<&mut core::mem::MaybeUninit<RTL_DYNAMIC_HASH_TABLE>>,
+    initial_size: u32,
+    shift: u32,
+    flags: u32,
+) -> Option<*mut RTL_DYNAMIC_HASH_TABLE> {
+    if flags != 0 {
+        return None;
+    }
+    let (table_size, divisor_mask, chunk_count) = hashtable::initial_layout(initial_size)?;
+    let mut chunks = Vec::new();
+    if chunks.try_reserve_exact(chunk_count).is_err() {
+        return None;
+    }
+    for _ in 0..chunk_count {
+        chunks.push(Chunk::try_new()?);
+    }
+    let dir = PoolBox::try_new(TAG, Directory { chunks }).ok()?;
+    let dir_ptr = dir.into_raw().cast::<c_void>();
+    match existing {
+        Some(slot) => {
+            let hdr = slot.write(RTL_DYNAMIC_HASH_TABLE {
+                Flags: 0,
+                Shift: shift,
+                TableSize: table_size,
+                Pivot: 0,
+                DivisorMask: divisor_mask,
+                NumEntries: 0,
+                NonEmptyBuckets: 0,
+                NumEnumerators: 0,
+                Directory: dir_ptr,
+            });
+            Some(core::ptr::from_mut(hdr))
+        }
+        None => {
+            let Ok(raw_box) = PoolBox::try_new(
+                TAG,
+                RTL_DYNAMIC_HASH_TABLE {
+                    Flags: RTL_HASH_ALLOCATED_HEADER,
+                    Shift: shift,
+                    TableSize: table_size,
+                    Pivot: 0,
+                    DivisorMask: divisor_mask,
+                    NumEntries: 0,
+                    NonEmptyBuckets: 0,
+                    NumEnumerators: 0,
+                    Directory: dir_ptr,
+                },
+            ) else {
+                // SAFETY: `dir_ptr` came from `PoolBox::into_raw` above and was not published.
+                drop(unsafe { PoolBox::from_raw(dir_ptr.cast::<Directory>()) });
+                return None;
+            };
+            Some(raw_box.into_raw())
+        }
+    }
+}
+
 /// [`RtlCreateHashTableEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-rtlcreatehashtableex):
 /// initialise a dynamic hash table, allocating the header if `*hash_table`
 /// is null. Returns `TRUE` on success, `FALSE` on invalid arguments or OOM.
@@ -178,65 +236,20 @@ pub(crate) unsafe extern "C" fn RtlCreateHashTableEx(
     shift: u32,
     flags: u32,
 ) -> u8 {
-    if hash_table.is_null() || flags != 0 {
+    if hash_table.is_null() {
         return 0;
     }
-    let Some((table_size, divisor_mask, chunk_count)) = hashtable::initial_layout(initial_size)
-    else {
-        return 0;
-    };
-    let mut chunks = Vec::new();
-    if chunks.try_reserve_exact(chunk_count).is_err() {
-        return 0;
-    }
-    for _ in 0..chunk_count {
-        let Some(chunk) = Chunk::try_new() else {
-            return 0;
-        };
-        chunks.push(chunk);
-    }
-    let Ok(dir) = PoolBox::try_new(TAG, Directory { chunks }) else {
-        return 0;
-    };
     // SAFETY: `hash_table` is non-null per check above.
     let existing = unsafe { hash_table.read_unaligned() };
-    let (table, table_flags) = if existing.is_null() {
-        let Ok(raw_box) = PoolBox::try_new(
-            TAG,
-            RTL_DYNAMIC_HASH_TABLE {
-                Flags: RTL_HASH_ALLOCATED_HEADER,
-                Shift: shift,
-                TableSize: table_size,
-                Pivot: 0,
-                DivisorMask: divisor_mask,
-                NumEntries: 0,
-                NonEmptyBuckets: 0,
-                NumEnumerators: 0,
-                Directory: null_mut(),
-            },
-        ) else {
-            return 0;
-        };
-        (raw_box.into_raw(), RTL_HASH_ALLOCATED_HEADER)
-    } else {
-        (existing, 0)
+    // SAFETY: non-null `existing` is caller-provided writable storage for a table header.
+    let slot = (!existing.is_null()).then(|| unsafe {
+        &mut *existing.cast::<core::mem::MaybeUninit<RTL_DYNAMIC_HASH_TABLE>>()
+    });
+    let Some(table) = alloc_hash_table(slot, initial_size, shift, flags) else {
+        return 0;
     };
-    let dir = dir.into_raw();
-    // SAFETY: `table` is writable (caller-supplied or just allocated); `hash_table` is writable.
-    unsafe {
-        table.write(RTL_DYNAMIC_HASH_TABLE {
-            Flags: table_flags,
-            Shift: shift,
-            TableSize: table_size,
-            Pivot: 0,
-            DivisorMask: divisor_mask,
-            NumEntries: 0,
-            NonEmptyBuckets: 0,
-            NumEnumerators: 0,
-            Directory: dir.cast::<c_void>(),
-        });
-        hash_table.write_unaligned(table);
-    }
+    // SAFETY: caller guarantees `hash_table` is writable.
+    unsafe { hash_table.write_unaligned(table) };
     1
 }
 
@@ -249,8 +262,21 @@ pub(crate) unsafe extern "C" fn RtlCreateHashTable(
     shift: u32,
     flags: u32,
 ) -> u8 {
-    // SAFETY: per the contract.
-    unsafe { RtlCreateHashTableEx(hash_table, hashtable::DEFAULT_SIZE, shift, flags) }
+    if hash_table.is_null() {
+        return 0;
+    }
+    // SAFETY: `hash_table` is non-null per check above.
+    let existing = unsafe { hash_table.read_unaligned() };
+    // SAFETY: non-null `existing` is caller-provided writable storage for a table header.
+    let slot = (!existing.is_null()).then(|| unsafe {
+        &mut *existing.cast::<core::mem::MaybeUninit<RTL_DYNAMIC_HASH_TABLE>>()
+    });
+    let Some(table) = alloc_hash_table(slot, hashtable::DEFAULT_SIZE, shift, flags) else {
+        return 0;
+    };
+    // SAFETY: caller guarantees `hash_table` is writable.
+    unsafe { hash_table.write_unaligned(table) };
+    1
 }
 
 /// [`RtlDeleteHashTable`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-rtldeletehashtable):
@@ -685,42 +711,6 @@ pub(crate) unsafe extern "C" fn RtlEndWeakEnumerationHashTable(
         let enums = (&raw const (*hash_table).NumEnumerators).read();
         (&raw mut (*hash_table).NumEnumerators).write(enums.wrapping_sub(1));
     }
-}
-
-/// [`RtlInitEnumerationHashTable`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-rtlinitenumerationhashtable).
-///
-/// # Safety
-/// As [`RtlInitWeakEnumerationHashTable`].
-pub(crate) unsafe extern "C" fn RtlInitEnumerationHashTable(
-    hash_table: *mut RTL_DYNAMIC_HASH_TABLE,
-    enumerator: *mut RTL_DYNAMIC_HASH_TABLE_ENUMERATOR,
-) -> u8 {
-    // SAFETY: per the contract.
-    unsafe { RtlInitWeakEnumerationHashTable(hash_table, enumerator) }
-}
-
-/// [`RtlEnumerateEntryHashTable`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-rtlenumerateentryhashtable).
-///
-/// # Safety
-/// As [`RtlWeaklyEnumerateEntryHashTable`].
-pub(crate) unsafe extern "C" fn RtlEnumerateEntryHashTable(
-    hash_table: *mut RTL_DYNAMIC_HASH_TABLE,
-    enumerator: *mut RTL_DYNAMIC_HASH_TABLE_ENUMERATOR,
-) -> *mut RTL_DYNAMIC_HASH_TABLE_ENTRY {
-    // SAFETY: per the contract.
-    unsafe { RtlWeaklyEnumerateEntryHashTable(hash_table, enumerator) }
-}
-
-/// [`RtlEndEnumerationHashTable`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-rtlendenumerationhashtable).
-///
-/// # Safety
-/// As [`RtlEndWeakEnumerationHashTable`].
-pub(crate) unsafe extern "C" fn RtlEndEnumerationHashTable(
-    hash_table: *mut RTL_DYNAMIC_HASH_TABLE,
-    enumerator: *mut RTL_DYNAMIC_HASH_TABLE_ENUMERATOR,
-) {
-    // SAFETY: per the contract.
-    unsafe { RtlEndWeakEnumerationHashTable(hash_table, enumerator) }
 }
 
 /// [`RtlInitStrongEnumerationHashTable`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-rtlinitstrongenumerationhashtable):

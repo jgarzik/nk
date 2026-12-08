@@ -135,6 +135,11 @@ pub(crate) unsafe fn mounted_by(
     super::fs::trace(format_args!("{real:p} mounted, volume device {volume:p}"));
 }
 
+/// Access the global VPB spin lock (`LockQueueIoVpbLock`).
+pub(crate) fn vpb_lock() -> &'static SpinLock<()> {
+    &VPB_LOCK
+}
+
 /// [`IoAcquireVpbSpinLock`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ioacquirevpbspinlock):
 /// take the lock every block's mount state is under.
 ///

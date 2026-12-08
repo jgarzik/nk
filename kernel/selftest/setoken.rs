@@ -2307,7 +2307,7 @@ fn acl_enforcement_on_thread() -> Result<(), &'static str> {
             crate::object::object::reference(user_tok);
             let tok_ref = crate::object::object::ObRef::adopt_typed(user_tok.cast());
             crate::security::impersonate::set(
-                cur_thread,
+                &*cur_thread,
                 Some(crate::security::impersonate::Worn {
                     token: tok_ref,
                     level: SECURITY_IMPERSONATION,
@@ -2319,7 +2319,7 @@ fn acl_enforcement_on_thread() -> Result<(), &'static str> {
     };
     let revert_system = || {
         // SAFETY: `cur_thread` is current thread.
-        unsafe { crate::security::impersonate::set(cur_thread, None) };
+        crate::security::impersonate::set(unsafe { &*cur_thread }, None);
     };
 
     let verdict = (|| -> Result<(), &'static str> {

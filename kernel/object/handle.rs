@@ -1585,6 +1585,36 @@ pub(crate) extern "C" fn ObIsKernelHandle(handle: nk_ntabi::ob::Handle) -> u8 {
     )
 }
 
+/// Look up `handle` in the current process and validate access for `mode`.
+fn reference_by_handle_inner(
+    handle: nk_ntabi::ob::Handle,
+    desired_access: u32,
+    wanted: Option<&ObjectType>,
+    mode: crate::syscall::capture::PreviousMode,
+) -> Result<(ObRef, [u32; 2]), NTSTATUS> {
+    let wanted_ptr = wanted.map(core::ptr::from_ref);
+    // SAFETY: `mode` is the caller-supplied `PreviousMode`.
+    let rq = unsafe { Requestor::from_mode(mode) };
+    // SAFETY: current process is live for the duration of the call.
+    let (body, information) = unsafe {
+        reference_in(
+            current_process(),
+            handle.as_u64(),
+            wanted_ptr,
+            desired_access,
+            &rq,
+        )
+    }?;
+    let mut attributes = 0;
+    if information.attributes.inherit {
+        attributes |= OBJ_INHERIT;
+    }
+    if information.attributes.protect_from_close {
+        attributes |= OBJ_PROTECT_CLOSE;
+    }
+    Ok((body, [attributes, information.granted]))
+}
+
 /// [`ObReferenceObjectByHandle`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-obreferenceobjectbyhandle).
 /// The desired access is checked against the handle's for `UserMode`
 /// and ignored for `KernelMode`.
@@ -1603,45 +1633,23 @@ pub(crate) unsafe extern "C" fn ObReferenceObjectByHandle(
     if object.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    let wanted = (!object_type.is_null()).then_some(object_type);
-    // SAFETY: `access_mode` is the caller-supplied `KPROCESSOR_MODE`.
-    let rq = unsafe {
-        Requestor::from_mode(crate::syscall::capture::PreviousMode::from_raw(access_mode))
+    // SAFETY: per the contract, `object_type` is null or a valid `ObjectType`.
+    let wanted = (!object_type.is_null()).then(|| unsafe { &*object_type });
+    let mode = crate::syscall::capture::PreviousMode::from_raw(access_mode);
+    let (ptr, info, status) = match reference_by_handle_inner(handle, desired_access, wanted, mode)
+    {
+        Ok((body, info)) => (body.into_raw().cast(), Some(info), STATUS_SUCCESS),
+        Err(status) => (core::ptr::null_mut(), None, status),
     };
-    // SAFETY: current process is live for the duration of the call.
-    match unsafe {
-        reference_in(
-            current_process(),
-            handle.as_u64(),
-            wanted,
-            desired_access,
-            &rq,
-        )
-    } {
-        Ok((body, information)) => {
-            let mut attributes = 0;
-            if information.attributes.inherit {
-                attributes |= OBJ_INHERIT;
-            }
-            if information.attributes.protect_from_close {
-                attributes |= OBJ_PROTECT_CLOSE;
-            }
-            // SAFETY: caller guarantees `object` is writable.
-            // The driver's reference now.
-            unsafe { object.write_unaligned(body.into_raw().cast()) };
-            if !handle_information.is_null() {
-                // SAFETY: caller guarantees non-null `handle_information` is writable.
-                // `HandleAttributes`, then `GrantedAccess`.
-                unsafe { handle_information.write_unaligned([attributes, information.granted]) };
-            }
-            STATUS_SUCCESS
-        }
-        Err(status) => {
-            // SAFETY: per the contract, `object` is writable.
-            unsafe { object.write_unaligned(core::ptr::null_mut()) };
-            status
-        }
+    // SAFETY: caller guarantees `object` is writable.
+    unsafe { object.write_unaligned(ptr) };
+    if let Some(info) = info
+        && !handle_information.is_null()
+    {
+        // SAFETY: caller guarantees non-null `handle_information` is writable.
+        unsafe { handle_information.write_unaligned(info) };
     }
+    status
 }
 
 /// [`ObReferenceObjectByHandleWithTag`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-obreferenceobjectbyhandlewithtag):
@@ -1659,17 +1667,26 @@ pub(crate) unsafe extern "C" fn ObReferenceObjectByHandleWithTag(
     object: *mut *mut c_void,
     handle_information: *mut [u32; 2],
 ) -> NTSTATUS {
-    // SAFETY: per the contract.
-    unsafe {
-        ObReferenceObjectByHandle(
-            handle,
-            desired_access,
-            object_type,
-            access_mode,
-            object,
-            handle_information,
-        )
+    if object.is_null() {
+        return STATUS_INVALID_PARAMETER;
     }
+    // SAFETY: per the contract, `object_type` is null or a valid `ObjectType`.
+    let wanted = (!object_type.is_null()).then(|| unsafe { &*object_type });
+    let mode = crate::syscall::capture::PreviousMode::from_raw(access_mode);
+    let (ptr, info, status) = match reference_by_handle_inner(handle, desired_access, wanted, mode)
+    {
+        Ok((body, info)) => (body.into_raw().cast(), Some(info), STATUS_SUCCESS),
+        Err(status) => (core::ptr::null_mut(), None, status),
+    };
+    // SAFETY: caller guarantees `object` is writable.
+    unsafe { object.write_unaligned(ptr) };
+    if let Some(info) = info
+        && !handle_information.is_null()
+    {
+        // SAFETY: caller guarantees non-null `handle_information` is writable.
+        unsafe { handle_information.write_unaligned(info) };
+    }
+    status
 }
 
 /// [`ObOpenObjectByPointer`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-obopenobjectbypointer):

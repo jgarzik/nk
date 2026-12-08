@@ -117,7 +117,7 @@ pub(crate) fn init() -> Result<(), &'static str> {
             unsafe { super::list::init_head(head) };
         }
         // SAFETY: static storage for a semaphore nothing waits on yet.
-        unsafe { wait::KeInitializeSemaphore(queue.semaphore(), 0, i32::MAX) };
+        wait::init_semaphore(unsafe { &mut *queue.waiting.get() }, 0, i32::MAX);
         let (min, _, priority) = WORKERS[index];
         for _ in 0..min {
             thread::create_uncounted(worker, index, priority, thread::ANYWHERE)?;
@@ -264,7 +264,12 @@ pub(crate) unsafe fn queue_raw(item: *mut WORK_QUEUE_ITEM, queue_type: u32) {
         state.pool.on_queue()
     };
     // SAFETY: the queue's semaphore; one more item waits.
-    unsafe { wait::KeReleaseSemaphore(queue.semaphore(), 0, 1, 0) };
+    if unsafe { wait::try_release_semaphore(queue.semaphore(), 1) }.is_err() {
+        crate::debug::bugcheck(format_args!(
+            "0x0000001E KMODE_EXCEPTION_NOT_HANDLED: STATUS_SEMAPHORE_LIMIT_EXCEEDED \
+             (worker queue semaphore overflow)"
+        ));
+    }
     if need_spawn {
         SPAWN_EVENT.get().set();
     }
@@ -333,6 +338,10 @@ pub(crate) extern "C" fn IoSizeofWorkItem() -> u32 {
     SIZE
 }
 
+/// Initialize `item` as an I/O work item bound to `io_object` (device or driver).
+///
+/// # Safety
+/// `io_object` is a live device or driver object; `item` is writable and unqueued.
 /// [`IoInitializeWorkItem`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-ioinitializeworkitem):
 /// make `IoSizeofWorkItem()` bytes of the driver's a work item for
 /// `io_object`, a device or a driver object. The fields the pinned
@@ -346,8 +355,7 @@ pub(crate) unsafe extern "C" fn IoInitializeWorkItem(
     io_object: *mut c_void,
     item: *mut IO_WORKITEM,
 ) {
-    // SAFETY: per the contract; both kinds of object begin with their
-    // type.
+    // SAFETY: per the contract; both kinds of object begin with their type.
     unsafe {
         let kind = io_object.cast::<i16>().read();
         if kind != nk_ntabi::io::IO_TYPE_DEVICE && kind != nk_ntabi::io::IO_TYPE_DRIVER {
@@ -386,12 +394,24 @@ pub(crate) unsafe extern "C" fn IoUninitializeWorkItem(item: *mut IO_WORKITEM) {
 /// # Safety
 /// `device` is a live device object, or a driver object.
 pub(crate) unsafe extern "C" fn IoAllocateWorkItem(device: *mut DEVICE_OBJECT) -> *mut IO_WORKITEM {
-    let item = pool::alloc_zeroed(size_of::<IO_WORKITEM>(), TAG).cast::<IO_WORKITEM>();
-    if !item.is_null() {
-        // SAFETY: a fresh block of the right size.
-        unsafe { IoInitializeWorkItem(device.cast(), item) };
+    // SAFETY: per the contract; device/driver objects begin with their `i16` type tag.
+    let kind = unsafe { device.cast::<i16>().read() };
+    if kind != nk_ntabi::io::IO_TYPE_DEVICE && kind != nk_ntabi::io::IO_TYPE_DRIVER {
+        crate::debug::bugcheck(format_args!(
+            "IoInitializeWorkItem: {device:p} is neither a device nor a driver object"
+        ));
     }
-    item
+    // SAFETY: all-zero `IO_WORKITEM` is a valid representation.
+    let mut initial = unsafe { core::mem::MaybeUninit::<IO_WORKITEM>::zeroed().assume_init() };
+    initial.Type = ITEM_ROUTINE_EX;
+    initial.IoObject = device.cast();
+    initial.WorkItem.WorkerRoutine = DriverFn::some(run_io_item);
+    let Ok(mut boxed) = pool::PoolBox::try_new(TAG, initial) else {
+        return core::ptr::null_mut();
+    };
+    let raw = core::ptr::from_mut(&mut *boxed);
+    boxed.WorkItem.Parameter = raw.cast();
+    boxed.into_raw()
 }
 
 /// [`IoFreeWorkItem`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iofreeworkitem).
@@ -544,13 +564,17 @@ pub(crate) unsafe extern "C" fn IoTryQueueWorkItem(
         return 0;
     }
     // SAFETY: per the contract.
-    unsafe { IoQueueWorkItemEx(item, routine, queue_type, context) };
+    unsafe {
+        let routine = core::mem::transmute::<Option<IoWorkRoutineEx>, *mut c_void>(routine);
+        queue_io_item(item, routine, queue_type, context);
+    }
     1
 }
 
 // ---- tests --------------------------------------------------------------
 
 #[cfg(feature = "selftest")]
+#[allow(deprecated)]
 mod embedded_tests {
     use super::*;
 

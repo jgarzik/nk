@@ -508,6 +508,31 @@ pub(crate) unsafe fn disconnect(interrupt: *mut KINTERRUPT) {
     }
 }
 
+/// Raise to `interrupt`'s `SynchronizeIrql` and acquire its spin lock.
+///
+/// # Safety
+/// `interrupt` is a connected interrupt object.
+unsafe fn acquire_spin_lock(interrupt: *mut KINTERRUPT) -> KIRQL {
+    // SAFETY: caller guarantees `interrupt` is a connected interrupt object.
+    unsafe {
+        let old = kspin::raise_driver_irql((&raw const (*interrupt).SynchronizeIrql).read());
+        kspin::acquire((&raw const (*interrupt).ActualLock).read());
+        old
+    }
+}
+
+/// Release `interrupt`'s spin lock and restore `old_irql`.
+///
+/// # Safety
+/// Caller holds `interrupt`'s lock from [`acquire_spin_lock`].
+unsafe fn release_spin_lock(interrupt: *mut KINTERRUPT, old_irql: KIRQL) {
+    // SAFETY: caller holds `interrupt`'s lock from `acquire_spin_lock`.
+    unsafe {
+        kspin::word((&raw const (*interrupt).ActualLock).read()).store(0, Ordering::Release);
+    }
+    kspin::lower_driver_irql(old_irql);
+}
+
 /// [`KeAcquireInterruptSpinLock`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-keacquireinterruptspinlock):
 /// raise to the interrupt's `SynchronizeIrql` and take its lock, which
 /// keeps its service routine out on every processor. Returns the IRQL
@@ -515,28 +540,23 @@ pub(crate) unsafe fn disconnect(interrupt: *mut KINTERRUPT) {
 ///
 /// # Safety
 /// `interrupt` is a connected interrupt object.
+#[deprecated(note = "NT export shim; interior code must call `kinterrupt::acquire_spin_lock`")]
 pub(crate) unsafe extern "C" fn KeAcquireInterruptSpinLock(interrupt: *mut KINTERRUPT) -> KIRQL {
     // SAFETY: per the contract.
-    unsafe {
-        let old = kspin::set_irql((&raw const (*interrupt).SynchronizeIrql).read(), true);
-        kspin::acquire((&raw const (*interrupt).ActualLock).read());
-        old
-    }
+    unsafe { acquire_spin_lock(interrupt) }
 }
 
 /// [`KeReleaseInterruptSpinLock`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kereleaseinterruptspinlock).
 ///
 /// # Safety
 /// The caller holds the interrupt's lock, taken with the routine above.
+#[deprecated(note = "NT export shim; interior code must call `kinterrupt::release_spin_lock`")]
 pub(crate) unsafe extern "C" fn KeReleaseInterruptSpinLock(
     interrupt: *mut KINTERRUPT,
     old_irql: KIRQL,
 ) {
     // SAFETY: per the contract.
-    unsafe {
-        kspin::word((&raw const (*interrupt).ActualLock).read()).store(0, Ordering::Release);
-    }
-    kspin::set_irql(old_irql, false);
+    unsafe { release_spin_lock(interrupt, old_irql) }
 }
 
 /// What `KeSynchronizeExecution` holds while the driver's routine runs.
@@ -553,7 +573,7 @@ unsafe fn let_go(held: *mut c_void) {
     // SAFETY: per the contract.
     unsafe {
         let held = held.cast::<Held>();
-        KeReleaseInterruptSpinLock((*held).interrupt, (*held).old_irql);
+        release_spin_lock((*held).interrupt, (*held).old_irql);
     }
 }
 
@@ -577,7 +597,7 @@ pub(crate) unsafe extern "C" fn KeSynchronizeExecution(
     unsafe {
         let mut held = Held {
             interrupt,
-            old_irql: KeAcquireInterruptSpinLock(interrupt),
+            old_irql: acquire_spin_lock(interrupt),
         };
         let guard = seh::Guard::Undo {
             undo: let_go,
@@ -588,7 +608,7 @@ pub(crate) unsafe extern "C" fn KeSynchronizeExecution(
             [context as usize, 0, 0, 0],
             &guard,
         ) as u8;
-        KeReleaseInterruptSpinLock(interrupt, held.old_irql);
+        release_spin_lock(interrupt, held.old_irql);
         result
     }
 }

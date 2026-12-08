@@ -139,11 +139,23 @@ unsafe fn init_sid_ex_inner(args: *const u64) -> NTSTATUS {
     if sid.is_null() || authority.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    // SAFETY: caller guarantees `sid` and `authority` meet `RtlInitializeSid`'s contract.
-    let st = unsafe { RtlInitializeSid(sid, authority, count) };
-    if st != STATUS_SUCCESS {
-        return st;
+    if usize::from(count) > nk_security::SID_MAX_SUB_AUTHORITIES {
+        return STATUS_INVALID_PARAMETER;
     }
+    // SAFETY: caller guarantees `authority` is readable for 6 bytes.
+    let auth = unsafe { authority.cast::<[u8; 6]>().read_unaligned() };
+    let hdr = [
+        nk_security::SID_REVISION,
+        count,
+        auth[0],
+        auth[1],
+        auth[2],
+        auth[3],
+        auth[4],
+        auth[5],
+    ];
+    // SAFETY: caller guarantees `sid` is writable for 8 bytes.
+    unsafe { sid.cast::<[u8; 8]>().write_unaligned(hdr) };
     for i in 0..usize::from(count) {
         // SAFETY: `nk_variadic` provides `count` variadic sub-authority slots starting at index 3.
         let val = unsafe { args.wrapping_add(3 + i).read() } as u32;

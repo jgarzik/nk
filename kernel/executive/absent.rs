@@ -98,7 +98,7 @@ pub(crate) extern "C" fn ExIsManufacturingModeEnabled() -> u8 {
 /// `EXCEPTION_EXECUTE_HANDLER` (`1`) when called on behalf of user mode,
 /// `EXCEPTION_CONTINUE_SEARCH` (`0`) for kernel mode.
 pub(crate) extern "C" fn ExSystemExceptionFilter() -> i32 {
-    i32::from(crate::kcore::thread::ExGetPreviousMode() == nk_ntabi::io::USER_MODE)
+    i32::from(crate::kcore::thread::previous_mode().is_user())
 }
 
 /// `ExShareAddressSpaceWithDevice`: SVM/PASID device address-space sharing is

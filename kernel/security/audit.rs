@@ -57,96 +57,28 @@ pub(crate) unsafe extern "C" fn SeOpenObjectAuditAlarm(
 /// # Safety
 /// Same as [`SeOpenObjectAuditAlarm`].
 pub(crate) unsafe extern "C" fn SeOpenObjectAuditAlarmWithTransaction(
-    object_type_name: *const UNICODE_STRING,
-    object: *mut c_void,
-    absolute_object_name: *const UNICODE_STRING,
+    _object_type_name: *const UNICODE_STRING,
+    _object: *mut c_void,
+    _absolute_object_name: *const UNICODE_STRING,
     security_descriptor: *mut c_void,
     access_state: *mut ACCESS_STATE,
-    object_created: u8,
-    access_granted: u8,
+    _object_created: u8,
+    _access_granted: u8,
     access_mode: i8,
     _transaction_id: *const c_void,
-    generate_on_close: *mut u8,
+    _generate_on_close: *mut u8,
 ) {
-    // SAFETY: delegates to `SeOpenObjectAuditAlarm`.
-    unsafe {
-        SeOpenObjectAuditAlarm(
-            object_type_name,
-            object,
-            absolute_object_name,
-            security_descriptor,
-            access_state,
-            object_created,
-            access_granted,
-            access_mode,
-            generate_on_close,
-        );
+    if access_mode == KERNEL_MODE {
+        return;
     }
-}
-
-/// `SeOpenObjectForDeleteAuditAlarm`: delete-intent variant of
-/// [`SeOpenObjectAuditAlarm`].
-///
-/// # Safety
-/// Same as [`SeOpenObjectAuditAlarm`].
-pub(crate) unsafe extern "C" fn SeOpenObjectForDeleteAuditAlarm(
-    object_type_name: *const UNICODE_STRING,
-    object: *mut c_void,
-    absolute_object_name: *const UNICODE_STRING,
-    security_descriptor: *mut c_void,
-    access_state: *mut ACCESS_STATE,
-    object_created: u8,
-    access_granted: u8,
-    access_mode: i8,
-    generate_on_close: *mut u8,
-) {
-    // SAFETY: delegates to `SeOpenObjectAuditAlarm`.
-    unsafe {
-        SeOpenObjectAuditAlarm(
-            object_type_name,
-            object,
-            absolute_object_name,
-            security_descriptor,
-            access_state,
-            object_created,
-            access_granted,
-            access_mode,
-            generate_on_close,
-        );
+    if !security_descriptor.is_null() {
+        // SAFETY: caller guarantees `access_state` is a valid, aligned `ACCESS_STATE`.
+        let aux = unsafe { (*access_state).AuxData }.cast::<AUX_ACCESS_DATA>();
+        // SAFETY: caller guarantees `access_state.AuxData` points to writable `AUX_ACCESS_DATA`.
+        unsafe { (*aux).GenerateStagingEvents = 0 };
     }
-}
-
-/// `SeOpenObjectForDeleteAuditAlarmWithTransaction`: transactional delete-intent
-/// variant of [`SeOpenObjectAuditAlarm`].
-///
-/// # Safety
-/// Same as [`SeOpenObjectAuditAlarm`].
-pub(crate) unsafe extern "C" fn SeOpenObjectForDeleteAuditAlarmWithTransaction(
-    object_type_name: *const UNICODE_STRING,
-    object: *mut c_void,
-    absolute_object_name: *const UNICODE_STRING,
-    security_descriptor: *mut c_void,
-    access_state: *mut ACCESS_STATE,
-    object_created: u8,
-    access_granted: u8,
-    access_mode: i8,
-    _transaction_id: *const c_void,
-    generate_on_close: *mut u8,
-) {
-    // SAFETY: delegates to `SeOpenObjectAuditAlarm`.
-    unsafe {
-        SeOpenObjectAuditAlarm(
-            object_type_name,
-            object,
-            absolute_object_name,
-            security_descriptor,
-            access_state,
-            object_created,
-            access_granted,
-            access_mode,
-            generate_on_close,
-        );
-    }
+    // SAFETY: caller guarantees `access_state` is a valid, writable `ACCESS_STATE`.
+    unsafe { (*access_state).GenerateAudit = 0 };
 }
 
 /// `SeDeleteObjectAuditAlarm`: no-op while auditing is off.
@@ -227,39 +159,6 @@ pub(crate) extern "C" fn SeAuditingHardLinkEventsWithContext(
     _subject_context: *mut c_void,
 ) -> u8 {
     0
-}
-
-/// [`SeOpenObjectAuditAlarmForNonObObject`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-seopenobjectauditalarmfornonobobject):
-/// non-Object-Manager variant of [`SeOpenObjectAuditAlarm`]. Under NK's
-/// auditing-off configuration it behaves identically to `SeOpenObjectAuditAlarm`.
-///
-/// # Safety
-/// Same as [`SeOpenObjectAuditAlarm`].
-pub(crate) unsafe extern "C" fn SeOpenObjectAuditAlarmForNonObObject(
-    object_type_name: *const UNICODE_STRING,
-    object: *mut c_void,
-    absolute_object_name: *const UNICODE_STRING,
-    security_descriptor: *mut c_void,
-    access_state: *mut ACCESS_STATE,
-    object_created: u8,
-    access_granted: u8,
-    access_mode: i8,
-    generate_on_close: *mut u8,
-) {
-    // SAFETY: delegates to `SeOpenObjectAuditAlarm`.
-    unsafe {
-        SeOpenObjectAuditAlarm(
-            object_type_name,
-            object,
-            absolute_object_name,
-            security_descriptor,
-            access_state,
-            object_created,
-            access_granted,
-            access_mode,
-            generate_on_close,
-        );
-    }
 }
 
 /// `SeAuditFipsCryptoSelftests`: audit a FIPS cryptographic self-test outcome
@@ -348,7 +247,7 @@ pub(crate) unsafe extern "C" fn SeSetAuditParameter(
                 return STATUS_INVALID_PARAMETER;
             }
             // SAFETY: caller passed a `PSID`.
-            let sid_len = unsafe { super::RtlLengthSid(data.cast()) };
+            let sid_len = unsafe { super::sid_length(data.cast()) } as u32;
             if sid_len == 0 {
                 return STATUS_INVALID_PARAMETER;
             }

@@ -607,7 +607,7 @@ pub(crate) unsafe fn copy_security(
         if sd.is_null() {
             return Ok(None);
         }
-        let len = crate::security::RtlLengthSecurityDescriptor(sd.cast()) as usize;
+        let len = crate::security::sd_length_raw(sd.cast()) as usize;
         crate::security::copied(sd, len)
             .map(Some)
             .ok_or(STATUS_INSUFFICIENT_RESOURCES)
@@ -1452,7 +1452,7 @@ unsafe fn destroy_timer(device: *mut DEVICE_OBJECT) {
         if !block.is_null() {
             (*block).state.lock().active = false;
             crate::kcore::timer::cancel_and_settle(&raw mut (*block).ktimer);
-            crate::kcore::dpc::KeFlushQueuedDpcs();
+            crate::kcore::dpc::flush();
             (*device).Timer = core::ptr::null_mut();
             pool::free(block.cast()).ok();
         }
@@ -1493,8 +1493,11 @@ pub(crate) unsafe extern "C" fn IoInitializeTimer(
     }
     // SAFETY: freshly allocated `IoTimerBlock`.
     unsafe {
-        crate::kcore::timer::KeInitializeTimer(&raw mut (*raw).ktimer);
-        crate::kcore::dpc::KeInitializeDpc(&raw mut (*raw).dpc, Some(io_timer_dpc), raw.cast());
+        crate::kcore::timer::initialize(
+            &mut *(&raw mut (*raw).ktimer).cast::<core::mem::MaybeUninit<_>>(),
+            0,
+        );
+        crate::kcore::dpc::initialize(&raw mut (*raw).dpc, Some(io_timer_dpc), raw.cast());
         (*raw).device = device;
         (&raw mut (*raw).state).write(SpinLock::new(
             Rank::TableLeaf,
@@ -1532,17 +1535,17 @@ pub(crate) unsafe extern "C" fn IoStartTimer(device: *mut DEVICE_OBJECT) {
             !was
         };
         if should_arm {
-            let _ = crate::kcore::timer::KeSetTimerEx(
+            let _ = crate::kcore::timer::set(
                 &raw mut (*block).ktimer,
                 -10_000_000, // 1 second relative
                 1000,        // 1000 ms period
                 &raw mut (*block).dpc,
             );
             // Re-check `active` under lock: if `IoStopTimer` raced after we
-            // dropped `state.lock()` and before `KeSetTimerEx` armed the timer,
+            // dropped `state.lock()` and before `timer::set` armed the timer,
             // cancel the newly armed timer now so it does not tick forever.
             if !(*block).state.lock().active {
-                let _ = crate::kcore::timer::KeCancelTimer(&raw mut (*block).ktimer);
+                let _ = crate::kcore::timer::cancel(&raw mut (*block).ktimer);
             }
         }
     }
@@ -1565,6 +1568,6 @@ pub(crate) unsafe extern "C" fn IoStopTimer(device: *mut DEVICE_OBJECT) {
             return;
         }
         (*block).state.lock().active = false;
-        let _ = crate::kcore::timer::KeCancelTimer(&raw mut (*block).ktimer);
+        let _ = crate::kcore::timer::cancel(&raw mut (*block).ktimer);
     }
 }

@@ -102,7 +102,7 @@ fn corrupt() -> ! {
 /// # Safety
 /// `descriptor` is a stored descriptor and the caller owns `count` of
 /// its references.
-unsafe fn release_many(descriptor: *mut u8, count: usize) {
+pub(super) unsafe fn release_many(descriptor: *mut u8, count: usize) {
     let entry = Entry::of(descriptor);
     // SAFETY: caller owns `count` references to stored descriptor `entry`.
     let released = unsafe { STORE.lock().release(entry, count) };
@@ -149,7 +149,7 @@ pub(crate) unsafe extern "C" fn ObLogSecurityDescriptor(
         return STATUS_INVALID_PARAMETER;
     }
     // SAFETY: caller guarantees `input` points to a self-relative security descriptor.
-    let length = unsafe { crate::security::RtlLengthSecurityDescriptor(input) } as usize;
+    let length = unsafe { crate::security::sd_length_raw(input) } as usize;
     if length == 0 {
         return STATUS_INVALID_PARAMETER;
     }

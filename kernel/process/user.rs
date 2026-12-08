@@ -1090,10 +1090,10 @@ pub(crate) fn notify_thread_exit(exit_status: NTSTATUS) {
     if proc_ptr.is_null() || proc_ptr == super::process::system() {
         return;
     }
-    // SAFETY: `me` is the exiting running thread.
+    // SAFETY: `me` is the exiting running thread (`SafeBody`).
     unsafe {
         crate::executive::tp::on_thread_exit(me);
-        super::win32::on_thread_exit(me);
+        super::win32::on_thread_exit(&*me);
     }
     crate::alpc::notify_thread_terminated(me.addr());
     super::notify::dispatch_thread(pid, tid, false);

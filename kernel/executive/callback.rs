@@ -260,21 +260,34 @@ pub(crate) unsafe extern "C" fn ExCreateCallback(
     }
 }
 
-/// [`ExRegisterCallback`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exregistercallback):
-/// have `callback_function(context, argument1, argument2)` called at
-/// every notification of the object. Returns what to unregister with;
-/// null if there is no memory, or the object takes one routine and has
-/// one.
+/// Open an existing named [`Callback`] object in the object namespace (kernel mode).
+pub(crate) fn open_by_name(path: &[u16]) -> Result<object::ObRef<Callback>, NTSTATUS> {
+    // SAFETY: kernel-mode interior open.
+    let rq = unsafe { crate::syscall::capture::Requestor::kernel() };
+    let (body, _) = crate::object::open_by_name(
+        nk_ntabi::ob::Handle::NULL,
+        path,
+        nk_ntabi::ob::OBJ_CASE_INSENSITIVE | nk_ntabi::ob::OBJ_KERNEL_HANDLE,
+        Some(&object::CALLBACK_TYPE),
+        0,
+        &rq,
+        crate::object::ParseContext::None,
+    )?;
+    // SAFETY: `open_by_name` enforced `CALLBACK_TYPE`.
+    Ok(unsafe { object::ObRef::adopt_typed(body.into_raw().cast()) })
+}
+
+/// Register `function(context, arg1, arg2)` on `callback`.
 ///
 /// # Safety
-/// `callback_object` is a callback object the caller holds a reference
-/// to; the routine may be called so until it is unregistered.
-pub(crate) unsafe extern "C" fn ExRegisterCallback(
-    callback_object: *mut Callback,
-    callback_function: *const c_void,
-    callback_context: *mut c_void,
+/// `function` must be a valid callback routine callable with `context` until
+/// unregistered via [`unregister`].
+pub(crate) unsafe fn register(
+    callback: &Callback,
+    function: usize,
+    context: usize,
 ) -> *mut Registration {
-    let callback = callback_object;
+    let cb_ptr = core::ptr::from_ref(callback).cast_mut();
     let Ok(mut reg_box) = pool::PoolBox::try_new(
         TAG,
         Registration {
@@ -282,17 +295,17 @@ pub(crate) unsafe extern "C" fn ExRegisterCallback(
                 Flink: core::ptr::null_mut(),
                 Blink: core::ptr::null_mut(),
             },
-            callback,
-            function: callback_function.addr(),
-            context: callback_context.addr(),
+            callback: cb_ptr,
+            function,
+            context,
             busy: 0,
             leaving: core::ptr::null_mut(),
         },
     ) else {
         return core::ptr::null_mut();
     };
-    // SAFETY: caller guarantees `callback` is a live `Callback` object.
-    let cb_ref = unsafe { object::ObRef::<Callback>::new_typed(callback) };
+    // SAFETY: `callback` is a live `Callback` OB body.
+    let cb_ref = unsafe { object::ObRef::<Callback>::new_typed(cb_ptr) };
     let registered = {
         let head = cb_ref.registrations.as_ptr();
         let _lock = LOCK.lock();
@@ -315,20 +328,16 @@ pub(crate) unsafe extern "C" fn ExRegisterCallback(
     core::ptr::null_mut()
 }
 
-/// [`ExUnregisterCallback`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exunregistercallback):
-/// stop the routine being called, waiting for any call of it that is
-/// under way. For below `DISPATCH_LEVEL`, and not for the routine
-/// itself.
+/// Unregister a callback registration created by [`register`], waiting for
+/// any in-flight invocation to complete.
 ///
 /// # Safety
-/// `callback_registration` came from `ExRegisterCallback` and is
-/// unregistered once.
-pub(crate) unsafe extern "C" fn ExUnregisterCallback(callback_registration: *mut Registration) {
-    let registration = callback_registration;
+/// `registration` came from [`register`] and is unregistered once.
+pub(crate) unsafe fn unregister(registration: *mut Registration) {
     let mut storage = MaybeUninit::<KEVENT>::uninit();
     let event = storage.as_mut_ptr();
-    // SAFETY: per the contract; the registration is live until this
-    // frees it, and its fields are read and written under the lock.
+    // SAFETY: caller guarantees `registration` came from `register` and is
+    // unregistered once; its fields are read and written under `LOCK`.
     unsafe {
         loop {
             {
@@ -347,6 +356,45 @@ pub(crate) unsafe extern "C" fn ExUnregisterCallback(callback_registration: *mut
         object::dereference((&raw const (*registration).callback).read().cast());
         drop(pool::PoolBox::from_raw(registration));
     }
+}
+
+/// [`ExRegisterCallback`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exregistercallback):
+/// have `callback_function(context, argument1, argument2)` called at
+/// every notification of the object. Returns what to unregister with;
+/// null if there is no memory, or the object takes one routine and has
+/// one.
+///
+/// # Safety
+/// `callback_object` is a callback object the caller holds a reference
+/// to; the routine may be called so until it is unregistered.
+#[deprecated(note = "NT export shim; interior code must call `executive::callback::register`")]
+pub(crate) unsafe extern "C" fn ExRegisterCallback(
+    callback_object: *mut Callback,
+    callback_function: *const c_void,
+    callback_context: *mut c_void,
+) -> *mut Registration {
+    // SAFETY: per the contract.
+    unsafe {
+        register(
+            &*callback_object,
+            callback_function.addr(),
+            callback_context.addr(),
+        )
+    }
+}
+
+/// [`ExUnregisterCallback`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exunregistercallback):
+/// stop the routine being called, waiting for any call of it that is
+/// under way. For below `DISPATCH_LEVEL`, and not for the routine
+/// itself.
+///
+/// # Safety
+/// `callback_registration` came from `ExRegisterCallback` and is
+/// unregistered once.
+#[deprecated(note = "NT export shim; interior code must call `executive::callback::unregister`")]
+pub(crate) unsafe extern "C" fn ExUnregisterCallback(callback_registration: *mut Registration) {
+    // SAFETY: per the contract.
+    unsafe { unregister(callback_registration) };
 }
 
 /// One call of a registration's routine is over: under the lock, count
@@ -470,6 +518,7 @@ extern "C" fn tally(context: *mut c_void, argument1: *mut c_void, argument2: *mu
 static TALLY: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
 #[cfg(feature = "selftest")]
+#[allow(deprecated)]
 /// Routines registered with an object are called with their contexts
 /// and the notification's arguments until unregistered; an object for
 /// one routine takes one; and the system's objects are found by name.

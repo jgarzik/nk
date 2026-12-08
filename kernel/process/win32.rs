@@ -252,18 +252,16 @@ pub(crate) fn query_global_atom_table() -> *mut c_void {
 
 /// Invoke Win32k thread-exit cleanup if `thread` was converted to a GUI thread.
 ///
-/// # Safety
-/// `thread` must be a live `ETHREAD` belonging to the exiting thread.
-pub(crate) unsafe fn on_thread_exit(thread: *mut crate::kcore::thread::Thread) {
-    if thread.is_null() || current_callout_ptr().is_null() {
+/// Invoke Win32k thread-exit cleanup if `thread` was converted to a Win32 thread.
+pub(crate) fn on_thread_exit(thread: &crate::kcore::thread::Thread) {
+    if current_callout_ptr().is_null() {
         return;
     }
-    // SAFETY: per the contract.
-    if unsafe { super::process::PsGetThreadWin32Thread(thread) }.is_null() {
+    if super::process::thread_win32_thread(thread).is_null() {
         return;
     }
     let mut tparams = Win32ThreadCalloutParams {
-        thread: thread.cast(),
+        thread: core::ptr::from_ref(thread).cast_mut().cast(),
         callout_type: 1, // PsW32ThreadCalloutExit
         _pad: 0,
     };
@@ -385,15 +383,6 @@ unsafe fn win32_close_common(
     let _ = unsafe { invoke_callout(callout, (&raw mut params).cast()) };
 }
 
-/// Dispatch an OB delete procedure for a Win32k object type.
-///
-/// # Safety
-/// Called by the object manager with a live object body pointer.
-unsafe fn win32_delete_common(callout: u32, mut object: *mut c_void) {
-    // SAFETY: `WIN32_DELETEMETHOD_PARAMETERS` is `{ PVOID Object; }`.
-    let _ = unsafe { invoke_callout(callout, (&raw mut object).cast()) };
-}
-
 /// Dispatch an OB okay-to-close procedure for a Win32k object type.
 ///
 /// # Safety
@@ -464,9 +453,9 @@ macro_rules! win32_ob_procs {
             }
             /// # Safety
             /// Invoked by OB on object deletion.
-            pub(crate) unsafe extern "C" fn delete(object: *mut c_void) {
-                // SAFETY: forwarded from OB.
-                unsafe { win32_delete_common($delete, object) }
+            pub(crate) unsafe extern "C" fn delete(mut object: *mut c_void) {
+                // SAFETY: `WIN32_DELETEMETHOD_PARAMETERS` is `{ PVOID Object; }`.
+                let _ = unsafe { invoke_callout($delete, (&raw mut object).cast()) };
             }
             /// # Safety
             /// Invoked by OB before closing a handle.

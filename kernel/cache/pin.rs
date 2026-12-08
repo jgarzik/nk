@@ -672,7 +672,7 @@ fn pin_file_data(
     // SAFETY: `fresh` is uniquely owned and not yet published.
     let fresh_res = unsafe { (*fresh).resource() };
     // SAFETY: `fresh_res` is the pinned `ERESOURCE` inside `fresh`.
-    unsafe { resource::ExInitializeResourceLite(fresh_res) };
+    let _ = resource::init(unsafe { &mut *fresh_res.cast::<core::mem::MaybeUninit<_>>() });
     let mut view_opt = Some(v);
     let (bcb_nn, used_fresh, takes_resource) = scm.with_bcbs(|bcbs, _| {
         let view = LiveBcbs(bcbs);
@@ -714,7 +714,7 @@ fn pin_file_data(
     });
     if !used_fresh {
         // SAFETY: `fresh` was never published to `bcbs`.
-        unsafe { resource::ExDeleteResourceLite(fresh_res) };
+        unsafe { resource::delete(fresh_res) };
         // SAFETY: `fresh` is uniquely owned and its resource was deleted above.
         unsafe { free_in_pool(fresh) };
     }
@@ -826,7 +826,7 @@ unsafe fn unpin(bcb: *mut Bcb, release_resource: bool) {
             b_mut.resource()
         };
         // SAFETY: `res` is the initialized `ERESOURCE` of unreferenced `bcb`.
-        unsafe { resource::ExDeleteResourceLite(res) };
+        unsafe { resource::delete(res) };
         // SAFETY: `bcb` is off the list, unpinned, and its resource was deleted above.
         unsafe { free_in_pool(bcb) };
     }
@@ -1371,7 +1371,7 @@ fn flush_repinned_one(b: &Bcb) -> Option<IO_STATUS_BLOCK> {
     // SAFETY: a BCB names its live map and resource; `crit` enforces the critical region.
     let res = crit
         .as_ref()
-        .and_then(|c| unsafe { resource::ResourceGuard::acquire_exclusive(b.resource(), true, c) });
+        .and_then(|c| unsafe { resource::ResourceGuard::acquire(b.resource(), true, None, c) });
     crate::kcore::seh::drop_on_unwind(
         (
             DirtyGuard {
@@ -1515,7 +1515,7 @@ pub(crate) fn delete_bcbs(scm: &Scm) {
             b.resource()
         };
         // SAFETY: `res` is the initialized `ERESOURCE` of unreferenced `bcb`.
-        unsafe { resource::ExDeleteResourceLite(res) };
+        unsafe { resource::delete(res) };
         // SAFETY: `bcb` is off the list and its resource was deleted above.
         unsafe { free_in_pool(bcb) };
     }
@@ -1656,7 +1656,7 @@ pub(crate) fn discard_range(scm: &Scm, from: u64, to: u64) {
             b_mut.resource()
         };
         // SAFETY: `res` is the initialized `ERESOURCE` of unreferenced `b`.
-        unsafe { resource::ExDeleteResourceLite(res) };
+        unsafe { resource::delete(res) };
         // SAFETY: `b` is off the list and its resource was deleted above.
         unsafe { free_in_pool(b) };
     }

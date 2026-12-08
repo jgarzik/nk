@@ -105,12 +105,12 @@ fn stack_pointer() -> usize {
     core::hint::black_box(&raw const here).addr()
 }
 
-/// [`KeExpandKernelStackAndCalloutEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-keexpandkernelstackandcalloutex):
-/// call `routine(parameter)` with at least `size` bytes of stack.
+/// Run `routine(parameter)` with at least `size` bytes of kernel stack.
 ///
 /// # Safety
-/// `routine` may be called with `parameter` now.
-pub(crate) unsafe extern "C" fn KeExpandKernelStackAndCalloutEx(
+/// `routine` may be called with `parameter` now; `context` is null or came from
+/// `KeAllocateCalloutStack{,Ex}`.
+pub(crate) unsafe fn expand_and_callout_ex(
     routine: ExpandStackCallout,
     parameter: *mut c_void,
     size: usize,
@@ -133,7 +133,7 @@ pub(crate) unsafe extern "C" fn KeExpandKernelStackAndCalloutEx(
             return STATUS_INVALID_PARAMETER_4;
         }
         if room >= size {
-            // SAFETY: per the contract.
+            // SAFETY: caller guarantees `routine` is callable with `parameter`.
             unsafe { routine(parameter) };
             return STATUS_SUCCESS;
         }
@@ -163,7 +163,7 @@ pub(crate) unsafe extern "C" fn KeExpandKernelStackAndCalloutEx(
     }
     let forced = size == KERNEL_STACK_SIZE as usize || size == FILE_SYSTEM_SIZE;
     if !forced && room >= size.saturating_add(0x2000) {
-        // SAFETY: per the contract.
+        // SAFETY: caller guarantees `routine` is callable with `parameter`.
         unsafe { routine(parameter) };
         return STATUS_SUCCESS;
     }
@@ -211,6 +211,25 @@ pub(crate) unsafe extern "C" fn KeExpandKernelStackAndCalloutEx(
         }
     }
     STATUS_SUCCESS
+}
+
+/// [`KeExpandKernelStackAndCalloutEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-keexpandkernelstackandcalloutex):
+/// call `routine(parameter)` with at least `size` bytes of stack.
+///
+/// # Safety
+/// `routine` may be called with `parameter` now.
+#[deprecated(
+    note = "NT export shim; interior code must call `kcore::expand::expand_and_callout_ex`"
+)]
+pub(crate) unsafe extern "C" fn KeExpandKernelStackAndCalloutEx(
+    routine: ExpandStackCallout,
+    parameter: *mut c_void,
+    size: usize,
+    wait: u8,
+    context: *mut c_void,
+) -> NTSTATUS {
+    // SAFETY: per the contract.
+    unsafe { expand_and_callout_ex(routine, parameter, size, wait, context) }
 }
 
 /// Large callout stack size (64 KiB + switch overhead, matching Windows `LargeStack`).
@@ -329,6 +348,7 @@ unsafe fn unwound(_: *mut c_void) {
 // ---- tests --------------------------------------------------------------
 
 #[cfg(feature = "selftest")]
+#[allow(deprecated)]
 mod embedded_tests {
     use super::*;
 

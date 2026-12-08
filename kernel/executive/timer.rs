@@ -48,7 +48,7 @@ use nk_executive::timer::{BadAttributes, Kind};
 use nk_ntabi::ex::{
     DELAYED_WORK_QUEUE, EXT_DELETE_CALLBACK, EXT_DELETE_PARAMETERS, WORK_QUEUE_ITEM,
 };
-use nk_ntabi::ke::{KDPC, KTIMER, TIMER_SYNCHRONIZATION_OBJECT};
+use nk_ntabi::ke::{KDPC, KTIMER};
 
 /// `EXT_CALLBACK`: a driver's routine for an expired timer: the timer
 /// and the context given to `ExAllocateTimer`.
@@ -141,9 +141,9 @@ unsafe fn retire(timer: *mut ExTimer) {
     // SAFETY: per the contract. Marked deleted, the timer is not set
     // again once the callbacks that predate the mark have returned.
     unsafe {
-        timer::KeCancelTimer(timer.cast());
+        let _ = timer::cancel(timer.cast());
         dpc::flush();
-        timer::KeCancelTimer(timer.cast());
+        let _ = timer::cancel(timer.cast());
         dpc::flush();
         dpc::flush();
         let callback = (&raw const (*timer).delete_callback).read();
@@ -180,18 +180,12 @@ unsafe fn retire_later(timer: *mut ExTimer) {
     }
 }
 
-/// [`ExAllocateTimer`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exallocatetimer):
-/// a new timer, not set. Null if there is no memory or the attributes
-/// have a bit Windows does not define. High resolution and no-wake
-/// together stop the system, as Microsoft documents.
-///
-/// Partial: a high-resolution timer expires on the clock tick like any
-/// other.
+/// Allocate an executive timer (`ExTimer`) with `callback`, `context`, and `attributes`.
 ///
 /// # Safety
 /// `callback`, if any, may be called with the timer and `context` at
-/// `DISPATCH_LEVEL` until the timer is deleted.
-pub(crate) unsafe extern "C" fn ExAllocateTimer(
+/// `DISPATCH_LEVEL` until deleted.
+unsafe fn allocate_timer(
     callback: Option<ExtCallback>,
     context: *mut c_void,
     attributes: u32,
@@ -225,16 +219,34 @@ pub(crate) unsafe extern "C" fn ExAllocateTimer(
     // SAFETY: a fresh `PoolBox<ExTimer>` not yet published to any other thread.
     unsafe {
         let ktimer = (*timer).timer.as_ptr();
-        timer::KeInitializeTimer(ktimer);
-        if !kind.notification {
-            (*ktimer)
-                .Header
-                .Type
-                .store(TIMER_SYNCHRONIZATION_OBJECT, Ordering::Relaxed);
-        }
-        dpc::KeInitializeDpc((*timer).dpc.as_ptr(), Some(expired), timer.cast());
+        timer::initialize(
+            &mut *ktimer.cast::<core::mem::MaybeUninit<nk_ntabi::ke::KTIMER>>(),
+            u32::from(!kind.notification),
+        );
+        dpc::initialize((*timer).dpc.as_ptr(), Some(expired), timer.cast());
     }
     timer
+}
+
+/// [`ExAllocateTimer`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exallocatetimer):
+/// a new timer, not set. Null if there is no memory or the attributes
+/// have a bit Windows does not define. High resolution and no-wake
+/// together stop the system, as Microsoft documents.
+///
+/// Partial: a high-resolution timer expires on the clock tick like any
+/// other.
+///
+/// # Safety
+/// `callback`, if any, may be called with the timer and `context` at
+/// `DISPATCH_LEVEL` until the timer is deleted.
+#[deprecated(note = "NT export shim; interior code must call `allocate_timer`")]
+pub(crate) unsafe extern "C" fn ExAllocateTimer(
+    callback: Option<ExtCallback>,
+    context: *mut c_void,
+    attributes: u32,
+) -> *mut ExTimer {
+    // SAFETY: per the contract.
+    unsafe { allocate_timer(callback, context, attributes) }
 }
 
 /// The attribute only `ExAllocateTimerInternal2` takes: an
@@ -267,7 +279,7 @@ pub(crate) unsafe extern "C" fn ExAllocateTimerInternal2(
         ));
     }
     // SAFETY: the caller's.
-    unsafe { ExAllocateTimer(callback, context, attributes & !IDLE_RESILIENT) }
+    unsafe { allocate_timer(callback, context, attributes & !IDLE_RESILIENT) }
 }
 
 #[cfg(feature = "selftest")]
@@ -331,7 +343,12 @@ pub(crate) unsafe extern "C" fn ExSetTimer(
         if (*timer).state.load(Ordering::Acquire) != LIVE {
             return 0;
         }
-        timer::KeSetTimerEx(timer.cast(), due_time, period_ms, (*timer).dpc.as_ptr())
+        u8::from(timer::set(
+            timer.cast(),
+            due_time,
+            period_ms,
+            (*timer).dpc.as_ptr(),
+        ))
     }
 }
 
@@ -343,7 +360,7 @@ pub(crate) unsafe extern "C" fn ExSetTimer(
 /// As `ExSetTimer`.
 pub(crate) unsafe extern "C" fn ExCancelTimer(timer: *mut ExTimer, _parameters: *mut c_void) -> u8 {
     // SAFETY: per the contract.
-    unsafe { timer::KeCancelTimer(timer.cast()) }
+    u8::from(unsafe { timer::cancel(timer.cast()) })
 }
 
 /// [`ExDeleteTimer`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exdeletetimer):
@@ -394,7 +411,7 @@ pub(crate) unsafe extern "C" fn ExDeleteTimer(
             return 0;
         }
         (*timer).state.store(DELETED, Ordering::Release);
-        let cancelled = timer::KeCancelTimer(timer.cast());
+        let cancelled = u8::from(timer::cancel(timer.cast()));
         if wait == 0 {
             retire_later(timer);
         } else if !(*timer).retiring.swap(true, Ordering::AcqRel) {
@@ -407,6 +424,7 @@ pub(crate) unsafe extern "C" fn ExDeleteTimer(
 // ---- tests --------------------------------------------------------------
 
 #[cfg(feature = "selftest")]
+#[allow(deprecated)]
 mod embedded_tests {
     use super::*;
 

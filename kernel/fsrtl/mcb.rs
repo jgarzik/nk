@@ -14,7 +14,7 @@
 //! up the mutex before raising.
 
 use crate::arch::seh::{Context, fourth_argument};
-use crate::kcore::mutex::{KeAcquireGuardedMutex, KeInitializeGuardedMutex, KeReleaseGuardedMutex};
+use crate::kcore::mutex::{FastMutexGuard, init_fast_mutex};
 use crate::kcore::seh::{EXCEPTION_NONCONTINUABLE, raise};
 use crate::memory::pool;
 use alloc::vec::Vec;
@@ -83,29 +83,6 @@ impl McbPairs for RawMcbPairs {
     }
 }
 
-/// RAII guard for a `LARGE_MCB`'s `GuardedMutex`.
-#[must_use]
-struct GuardedMutexGuard(*mut FAST_MUTEX);
-
-impl GuardedMutexGuard {
-    /// Acquire `mutex` as a guarded mutex; released on drop.
-    ///
-    /// # Safety
-    /// `mutex` is an initialized `FAST_MUTEX` and IRQL <= `APC_LEVEL`.
-    unsafe fn acquire(mutex: *mut FAST_MUTEX) -> Self {
-        // SAFETY: `mutex` is an initialized `LARGE_MCB` guarded mutex at <= APC_LEVEL.
-        unsafe { KeAcquireGuardedMutex(mutex) };
-        Self(mutex)
-    }
-}
-
-impl Drop for GuardedMutexGuard {
-    fn drop(&mut self) {
-        // SAFETY: `self.0` was acquired by `GuardedMutexGuard::acquire`.
-        unsafe { KeReleaseGuardedMutex(self.0) };
-    }
-}
-
 /// Return `Ok` or raise `status` in the driver's frame (the export edge, after
 /// all local RAII guards and buffers have been dropped).
 ///
@@ -168,7 +145,7 @@ unsafe fn locked<R>(mcb: *mut LARGE_MCB, f: impl FnOnce(&RawMcbPairs) -> R) -> R
     // SAFETY: `mcb` is an initialized `LARGE_MCB`; `GuardedMutex` is immutable after init.
     let mutex = unsafe { (*mcb).GuardedMutex };
     // SAFETY: `mutex` is the MCB's initialized guarded mutex; caller is at <= APC_LEVEL.
-    let _guard = unsafe { GuardedMutexGuard::acquire(mutex) };
+    let _guard = unsafe { FastMutexGuard::acquire(mutex) };
     let base = mcb
         .wrapping_byte_add(core::mem::offset_of!(LARGE_MCB, BaseMcb))
         .cast::<BASE_MCB>();
@@ -190,7 +167,7 @@ unsafe fn try_update<R>(
     // SAFETY: `mcb` is an initialized `LARGE_MCB`; `GuardedMutex` is immutable after init.
     let mutex = unsafe { (*mcb).GuardedMutex };
     // SAFETY: `mutex` is the MCB's initialized guarded mutex; caller is at <= APC_LEVEL.
-    let _guard = unsafe { GuardedMutexGuard::acquire(mutex) };
+    let _guard = unsafe { FastMutexGuard::acquire(mutex) };
     let base = mcb
         .wrapping_byte_add(core::mem::offset_of!(LARGE_MCB, BaseMcb))
         .cast::<BASE_MCB>();
@@ -269,7 +246,11 @@ unsafe extern "C" fn nk_fsrtl_initialize_large_mcb(
         let mutex = RawPoolBlock::alloc(size_of::<FAST_MUTEX>(), TAG_MUTEX)?;
         let array = RawPoolBlock::alloc(FIRST_PAIRS as usize * size_of::<Pair>(), TAG_PAIRS)?;
         // SAFETY: `mutex` is a fresh uniquely owned `FAST_MUTEX` pool block.
-        unsafe { KeInitializeGuardedMutex(mutex.as_mut_ptr().cast()) };
+        init_fast_mutex(unsafe {
+            &mut *mutex
+                .as_mut_ptr()
+                .cast::<core::mem::MaybeUninit<FAST_MUTEX>>()
+        });
         let mutex_ptr = mutex.into_raw().cast::<FAST_MUTEX>();
         let array_ptr = array.into_raw();
         // SAFETY: `mcb` is caller's writable `LARGE_MCB`; `mutex_ptr` and `array_ptr` are fresh blocks.
@@ -331,7 +312,7 @@ pub(crate) unsafe extern "C" fn FsRtlResetLargeMcb(mcb: *mut LARGE_MCB, self_syn
         // SAFETY: `mcb` is an initialized `LARGE_MCB`; `GuardedMutex` is immutable after init.
         let mutex = unsafe { (*mcb).GuardedMutex };
         // SAFETY: `mutex` is the MCB's initialized guarded mutex at <= APC_LEVEL.
-        unsafe { GuardedMutexGuard::acquire(mutex) }
+        unsafe { FastMutexGuard::acquire(mutex) }
     });
     // SAFETY: `mcb` is exclusively synchronized either by the caller or by `_guard`.
     unsafe { (*mcb).BaseMcb.PairCount = 0 };

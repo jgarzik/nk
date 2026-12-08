@@ -262,10 +262,14 @@ fn is_passive_held(id: usize) -> bool {
 /// `Thread::held_passive_ranks`; recursive re-entry by the owning thread is
 /// permitted without re-entering the rank stack and only leaves the rank stack
 /// when the outermost guard drops.
+const INIT_UNINIT: u8 = 0;
+const INIT_IN_PROGRESS: u8 = 1;
+const INIT_READY: u8 = 2;
+
 pub(crate) struct RankedMutex {
     mutant: UnsafeCell<MaybeUninit<KMUTANT>>,
-    // ATOMIC(lock): one-shot initialization gate for static PushLock wrapper
-    initialized: core::sync::atomic::AtomicBool,
+    // ATOMIC(lock): one-shot initialization state machine (`0=uninit, 1=initing, 2=ready`)
+    init_state: core::sync::atomic::AtomicU8,
     rank: PassiveRank,
 }
 
@@ -286,26 +290,38 @@ impl RankedMutex {
     pub(crate) const fn new_uninit(rank: PassiveRank) -> Self {
         Self {
             mutant: UnsafeCell::new(MaybeUninit::uninit()),
-            initialized: core::sync::atomic::AtomicBool::new(false),
+            init_state: core::sync::atomic::AtomicU8::new(INIT_UNINIT),
             rank,
         }
     }
 
-    /// Initialize the underlying `KMUTANT`.
-    ///
-    /// # Safety
-    /// Must be called once during subsystem initialization before any thread
-    /// calls [`Self::lock`].
-    pub(crate) unsafe fn init(&self) {
-        // SAFETY: per caller contract, single initialization before use.
-        unsafe { crate::kcore::mutex::KeInitializeMutex(self.mutant.get().cast(), 0) };
-        self.initialized.store(true, Ordering::Release);
+    /// Initialize the underlying `KMUTANT` once (idempotent and race-free).
+    pub(crate) fn init(&self) {
+        if self
+            .init_state
+            .compare_exchange(
+                INIT_UNINIT,
+                INIT_IN_PROGRESS,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+        {
+            // SAFETY: winning `0 -> 1` CAS grants exclusive access to `self.mutant`
+            // until `init_state` transitions to `INIT_READY`.
+            crate::kcore::mutex::init_kernel_mutex(unsafe { &mut *self.mutant.get() });
+            self.init_state.store(INIT_READY, Ordering::Release);
+            return;
+        }
+        while self.init_state.load(Ordering::Acquire) != INIT_READY {
+            core::hint::spin_loop();
+        }
     }
 
     /// Acquire the mutex (re-entrant for the current owner), checking
     /// [`PassiveRank`] on the outermost acquisition.
     pub(crate) fn lock(&self) -> RankedMutexGuard<'_> {
-        if !self.initialized.load(Ordering::Acquire) {
+        if self.init_state.load(Ordering::Acquire) != INIT_READY {
             crate::debug::bugcheck(format_args!(
                 "RankedMutex {:?} at {:p} locked before init()",
                 self.rank,
@@ -340,7 +356,14 @@ impl Drop for RankedMutexGuard<'_> {
     fn drop(&mut self) {
         crate::kcore::thread::guard_leave();
         // SAFETY: matching acquisition in `RankedMutex::lock`.
-        unsafe { crate::kcore::mutex::KeReleaseMutex(self.lock.mutant.get().cast(), 0) };
+        if unsafe { crate::kcore::mutex::try_release_mutant(self.lock.mutant.get().cast()) }
+            .is_err()
+        {
+            crate::debug::bugcheck(format_args!(
+                "0x0000001E KMODE_EXCEPTION_NOT_HANDLED: STATUS_MUTANT_NOT_OWNED \
+                 (RankedMutex released by non-owner)"
+            ));
+        }
         if self.entered_rank {
             leave_passive_rank(self.lock.mutant.get().addr());
         }
@@ -352,8 +375,8 @@ impl Drop for RankedMutexGuard<'_> {
 /// `Thread::held_passive_ranks` at a mandatory [`PassiveRank`].
 pub(crate) struct RankedGuardedMutex {
     mutex: UnsafeCell<MaybeUninit<FAST_MUTEX>>,
-    // ATOMIC(lock): one-shot initialization gate for static PushLock wrapper
-    initialized: core::sync::atomic::AtomicBool,
+    // ATOMIC(lock): one-shot initialization state machine (`0=uninit, 1=initing, 2=ready`)
+    init_state: core::sync::atomic::AtomicU8,
     rank: PassiveRank,
 }
 
@@ -379,19 +402,32 @@ impl RankedGuardedMutex {
     pub(crate) const fn new_zeroed(rank: PassiveRank) -> Self {
         Self {
             mutex: UnsafeCell::new(MaybeUninit::zeroed()),
-            initialized: core::sync::atomic::AtomicBool::new(false),
+            init_state: core::sync::atomic::AtomicU8::new(INIT_UNINIT),
             rank,
         }
     }
 
-    /// Initialize the underlying `FAST_MUTEX` for guarded-mutex use.
-    ///
-    /// # Safety
-    /// Must be called once before any thread calls [`Self::lock`].
-    pub(crate) unsafe fn init(&self) {
-        // SAFETY: per caller contract.
-        unsafe { crate::kcore::mutex::KeInitializeGuardedMutex(self.mutex.get().cast()) };
-        self.initialized.store(true, Ordering::Release);
+    /// Initialize the underlying `FAST_MUTEX` once (idempotent and race-free).
+    pub(crate) fn init(&self) {
+        if self
+            .init_state
+            .compare_exchange(
+                INIT_UNINIT,
+                INIT_IN_PROGRESS,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+        {
+            // SAFETY: winning `0 -> 1` CAS grants exclusive access to `self.mutex`
+            // until `init_state` transitions to `INIT_READY`.
+            crate::kcore::mutex::init_fast_mutex(unsafe { &mut *self.mutex.get() });
+            self.init_state.store(INIT_READY, Ordering::Release);
+            return;
+        }
+        while self.init_state.load(Ordering::Acquire) != INIT_READY {
+            core::hint::spin_loop();
+        }
     }
 
     /// Acquire the guarded mutex (raising to `APC_LEVEL`) after verifying
@@ -399,7 +435,7 @@ impl RankedGuardedMutex {
     /// lowering after leaving the rank ensures no pending kernel APC delivers
     /// while this lock is still on `Thread::held_passive_ranks`.
     pub(crate) fn lock(&self) -> RankedGuardedMutexGuard<'_> {
-        if !self.initialized.load(Ordering::Acquire) {
+        if self.init_state.load(Ordering::Acquire) != INIT_READY {
             crate::debug::bugcheck(format_args!(
                 "RankedGuardedMutex {:?} at {:p} locked before init()",
                 self.rank,
@@ -525,7 +561,7 @@ impl<T> PushLock<T> {
     #[inline]
     fn enter_region(&self) {
         if self.is_guarded() {
-            crate::kcore::apc::KeEnterGuardedRegion();
+            crate::kcore::apc::enter_guarded_region();
         } else {
             crate::kcore::mutex::enter_critical_region();
         }
@@ -534,7 +570,7 @@ impl<T> PushLock<T> {
     #[inline]
     fn leave_region(&self) {
         if self.is_guarded() {
-            crate::kcore::apc::KeLeaveGuardedRegion();
+            crate::kcore::apc::leave_guarded_region();
         } else {
             crate::kcore::mutex::leave_critical_region();
         }
@@ -1392,7 +1428,7 @@ pub(crate) unsafe extern "C" fn ExBlockOnAddressPushLock(
         // Forward one wake so a single-waiter `ExUnblockOnAddressPushLockEx(_, 1)`
         // cannot strand another sleeping waiter on the same address lock.
         // SAFETY: `lock` is a live `EX_PUSH_LOCK` per caller contract.
-        unsafe { ExUnblockOnAddressPushLockEx(lock, 1) };
+        unblock_on_address(unsafe { &*lock }, 1);
     }
     if st == STATUS_TIMEOUT {
         STATUS_TIMEOUT
@@ -1401,27 +1437,16 @@ pub(crate) unsafe extern "C" fn ExBlockOnAddressPushLock(
     }
 }
 
-/// [`ExUnblockOnAddressPushLockEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exunblockonaddresspushlockex):
-/// wake thread(s) blocked on `lock` via [`ExBlockOnAddressPushLock`] (`mup.sys`).
-///
-/// Exact Windows 10 ABI (`ntoskrnl!ExUnblockOnAddressPushLockEx`): two
-/// parameters `(PushLock, Flags)` where `Flags` is a reserved bitmask (`0..=3`,
-/// bit 0 unblocking one waiter vs. all).
-///
-/// # Safety
-/// `lock` is null or points to a live `EX_PUSH_LOCK`.
-pub(crate) unsafe extern "C" fn ExUnblockOnAddressPushLockEx(lock: *mut EX_PUSH_LOCK, flags: u32) {
-    if lock.is_null() {
-        return;
-    }
+/// Wake one (`flags & 1 != 0`) or all threads blocked on `lock` via
+/// `ExBlockOnAddressPushLock`.
+fn unblock_on_address(lock: &EX_PUSH_LOCK, flags: u32) {
     // Fast path matching Windows `ntoskrnl!ExUnblockOnAddressPushLockEx`:
     // SeqCst: pairs with `ExBlockOnAddressPushLock`'s Dekker fence before `*address` read.
     core::sync::atomic::fence(Ordering::SeqCst);
-    // SAFETY: `lock` is live per contract.
-    if unsafe { &*lock }.load(Ordering::Acquire) == 0 {
+    if lock.load(Ordering::Acquire) == 0 {
         return;
     }
-    let key = lock.addr();
+    let key = core::ptr::from_ref(lock).addr();
     let single = (flags & 1) != 0;
     let mut taken_head: *const AddrWaitSlot = core::ptr::null();
     {
@@ -1454,10 +1479,8 @@ pub(crate) unsafe extern "C" fn ExUnblockOnAddressPushLockEx(lock: *mut EX_PUSH_
             cur = next;
         }
         if unlinked_count > 0 {
-            // SAFETY: `lock` is live per contract.
-            let w = unsafe { &*lock };
-            let prev_cnt = w.load(Ordering::Relaxed);
-            w.store(prev_cnt.saturating_sub(unlinked_count), Ordering::Release);
+            let prev_cnt = lock.load(Ordering::Relaxed);
+            lock.store(prev_cnt.saturating_sub(unlinked_count), Ordering::Release);
         }
     }
     let mut cur = taken_head;
@@ -1469,6 +1492,23 @@ pub(crate) unsafe extern "C" fn ExUnblockOnAddressPushLockEx(lock: *mut EX_PUSH_
         drop(unsafe { crate::memory::pool::PoolArc::from_raw(cur) });
         cur = next;
     }
+}
+
+/// [`ExUnblockOnAddressPushLockEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exunblockonaddresspushlockex):
+/// wake thread(s) blocked on `lock` via [`ExBlockOnAddressPushLock`] (`mup.sys`).
+///
+/// Exact Windows 10 ABI (`ntoskrnl!ExUnblockOnAddressPushLockEx`): two
+/// parameters `(PushLock, Flags)` where `Flags` is a reserved bitmask (`0..=3`,
+/// bit 0 unblocking one waiter vs. all).
+///
+/// # Safety
+/// `lock` is null or points to a live `EX_PUSH_LOCK`.
+pub(crate) unsafe extern "C" fn ExUnblockOnAddressPushLockEx(lock: *mut EX_PUSH_LOCK, flags: u32) {
+    if lock.is_null() {
+        return;
+    }
+    // SAFETY: per the contract.
+    unblock_on_address(unsafe { &*lock }, flags);
 }
 
 // ---- tests --------------------------------------------------------------

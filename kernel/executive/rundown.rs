@@ -491,11 +491,16 @@ unsafe fn set_up(
     }
 }
 
-/// [`ExSizeOfRundownProtectionCacheAware`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exsizeofrundownprotectioncacheaware).
-pub(crate) extern "C" fn ExSizeOfRundownProtectionCacheAware() -> usize {
+/// Byte size required for a cache-aware rundown protection block on this machine.
+pub(crate) fn cache_aware_size() -> usize {
     #[expect(clippy::cast_possible_truncation, reason = "CPU count is at most 64")]
     let cpus = smp::online_count() as u32;
     rundown::cache_aware_size(cpus, CACHE_LINE)
+}
+
+/// [`ExSizeOfRundownProtectionCacheAware`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exsizeofrundownprotectioncacheaware).
+pub(crate) extern "C" fn ExSizeOfRundownProtectionCacheAware() -> usize {
+    cache_aware_size()
 }
 
 /// [`ExInitializeRundownProtectionCacheAware`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exinitializerundownprotectioncacheaware):
@@ -532,7 +537,7 @@ pub(crate) extern "C" fn ExAllocateCacheAwareRundownProtection(
     }
     // The words alone, as a buffer of the caller's would hold them
     // after its header.
-    let size = ExSizeOfRundownProtectionCacheAware() - rundown::CACHE_AWARE_HEADER;
+    let size = cache_aware_size() - rundown::CACHE_AWARE_HEADER;
     let memory = pool::alloc_with_tag(pool_type, size, tag);
     if memory.is_null() {
         // SAFETY: the header was just allocated.

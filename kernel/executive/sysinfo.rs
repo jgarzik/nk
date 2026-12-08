@@ -491,7 +491,7 @@ fn basic(to: &mut [u8]) {
     put_u32(
         to,
         offset_of!(SYSTEM_BASIC_INFORMATION, TimerResolution),
-        time::KeQueryTimeIncrement(),
+        time::time_increment(),
     );
     put_u32(
         to,
@@ -1416,8 +1416,6 @@ pub(crate) fn set_system_information(
             return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
         }
         let info_ptr = ptr.cast::<SYSTEM_GDI_DRIVER_INFORMATION>();
-        let mut section: *mut c_void = core::ptr::null_mut();
-        let mut base: *mut c_void = core::ptr::null_mut();
         // Class 26 (`SystemLoadGdiDriverInformation`) loads into session space;
         // class 54 (`SystemLoadGdiDriverInSystemSpace`) loads into system space.
         let load_flags = if class == 26 { 1 } else { 0 };
@@ -1425,16 +1423,9 @@ pub(crate) fn set_system_information(
         // accessed strictly via raw pointers.
         let driver_name_ptr = unsafe { &raw const (*info_ptr).DriverName };
         // SAFETY: `driver_name_ptr` points to a valid kernel `UNICODE_STRING`.
-        let st = unsafe {
-            crate::memory::MmLoadSystemImage(
-                driver_name_ptr,
-                core::ptr::null(),
-                core::ptr::null(),
-                load_flags,
-                &raw mut section,
-                &raw mut base,
-            )
-        };
+        let driver_wide = unsafe { crate::rtl::copy_unicode(driver_name_ptr) };
+        let (st, section, base) =
+            crate::memory::load_system_image(&driver_wide, None, load_flags, true);
         if !base.is_null() && (nt_success(st) || st == STATUS_IMAGE_ALREADY_LOADED) {
             let base_addr = base.addr() as u64;
             let meta = crate::loader::with_module_view(base_addr, |module, image| {
@@ -1495,8 +1486,14 @@ pub(crate) fn set_system_information(
             return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
         }
         let section = information.read::<*mut c_void>()?;
-        // SAFETY: `section` came from class 26 / 54 (or is null).
-        return NtSuccess::from_status(unsafe { crate::memory::MmUnloadSystemImage(section) });
+        if !section.is_null() {
+            // SAFETY: `section` came from `load_system_image` via class 26 / 54.
+            let image =
+                unsafe { alloc::boxed::Box::from_raw(section.cast::<crate::loader::Image>()) };
+            // SAFETY: caller contract guarantees no code or pointers into the image remain live.
+            unsafe { crate::loader::unload(*image) };
+        }
+        return Ok(NtSuccess::SUCCESS);
     }
     // `SystemThreadPriorityClientIdInformation` (82 / `0x52`): set a thread's
     // base priority by `CLIENT_ID` (used by `win32kbase`/`win32kfull` and
@@ -1517,9 +1514,8 @@ pub(crate) fn set_system_information(
         }
         let held = crate::process::cid::lookup_thread(req.ClientId.UniqueThread.as_u64())?;
         if !req.ClientId.UniqueProcess.is_null() {
-            // SAFETY: `held` owns a live reference to the thread object.
-            let owner_pid = unsafe { crate::process::process::PsGetThreadProcessId(held.as_ptr()) };
-            if owner_pid.addr() != req.ClientId.UniqueProcess.as_usize() {
+            let owner_pid = crate::process::process::thread_pid(&held);
+            if owner_pid != req.ClientId.UniqueProcess.as_usize() {
                 return Err(nk_ntabi::nt_err!(nk_ntabi::status::STATUS_INVALID_CID));
             }
         }

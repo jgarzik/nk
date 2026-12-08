@@ -110,6 +110,27 @@ pub(crate) unsafe extern "system" fn RtlCompressBuffer(
     }
 }
 
+fn finish_decompress(
+    res: Result<usize, compress::CompressError>,
+    final_uncompressed_size: Option<&mut u32>,
+) -> NTSTATUS {
+    match res {
+        Ok(written) => {
+            if let Some(slot) = final_uncompressed_size {
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "written bytes cannot exceed u32 uncompressed_buffer_size"
+                )]
+                {
+                    *slot = written as u32;
+                }
+            }
+            STATUS_SUCCESS
+        }
+        Err(e) => map_err(e),
+    }
+}
+
 /// `RtlDecompressBufferEx2`: decompress `compressed_buffer` into
 /// `uncompressed_buffer` with explicit chunk size and workspace.
 ///
@@ -138,26 +159,12 @@ pub(crate) unsafe extern "system" fn RtlDecompressBufferEx2(
     }) else {
         return STATUS_INVALID_PARAMETER;
     };
-    match compress::decompress_buffer_io(
-        compression_format,
-        &src,
-        &mut dst,
-        uncompressed_chunk_size,
-    ) {
-        Ok(written) => {
-            if !final_uncompressed_size.is_null() {
-                #[expect(
-                    clippy::cast_possible_truncation,
-                    reason = "written bytes cannot exceed u32 uncompressed_buffer_size"
-                )]
-                let written = written as u32;
-                // SAFETY: caller-provided writable pointer.
-                unsafe { final_uncompressed_size.write(written) };
-            }
-            STATUS_SUCCESS
-        }
-        Err(e) => map_err(e),
-    }
+    let res =
+        compress::decompress_buffer_io(compression_format, &src, &mut dst, uncompressed_chunk_size);
+    // SAFETY: caller-provided writable pointer when non-null.
+    let out =
+        (!final_uncompressed_size.is_null()).then(|| unsafe { &mut *final_uncompressed_size });
+    finish_decompress(res, out)
 }
 
 /// `RtlDecompressBufferEx`: decompress using default chunk size.
@@ -171,21 +178,26 @@ pub(crate) unsafe extern "system" fn RtlDecompressBufferEx(
     compressed_buffer: *const u8,
     compressed_buffer_size: u32,
     final_uncompressed_size: *mut u32,
-    work_space: *mut c_void,
+    _work_space: *mut c_void,
 ) -> NTSTATUS {
-    // SAFETY: delegates with the same caller pointers.
-    unsafe {
-        RtlDecompressBufferEx2(
-            compression_format,
-            uncompressed_buffer,
-            uncompressed_buffer_size,
-            compressed_buffer,
-            compressed_buffer_size,
-            DEFAULT_CHUNK_SIZE_U32,
-            final_uncompressed_size,
-            work_space,
-        )
-    }
+    // SAFETY: caller guarantees `compressed_buffer` is readable for `compressed_buffer_size` bytes.
+    let Some(src) =
+        (unsafe { ForeignSlice::from_raw(compressed_buffer, compressed_buffer_size as usize) })
+    else {
+        return STATUS_INVALID_PARAMETER;
+    };
+    // SAFETY: caller guarantees `uncompressed_buffer` is writable for `uncompressed_buffer_size` bytes.
+    let Some(mut dst) = (unsafe {
+        ForeignSliceMut::from_raw(uncompressed_buffer, uncompressed_buffer_size as usize)
+    }) else {
+        return STATUS_INVALID_PARAMETER;
+    };
+    let res =
+        compress::decompress_buffer_io(compression_format, &src, &mut dst, DEFAULT_CHUNK_SIZE_U32);
+    // SAFETY: caller-provided writable pointer when non-null.
+    let out =
+        (!final_uncompressed_size.is_null()).then(|| unsafe { &mut *final_uncompressed_size });
+    finish_decompress(res, out)
 }
 
 /// `RtlDecompressBuffer`: decompress without workspace argument.
@@ -200,19 +212,24 @@ pub(crate) unsafe extern "system" fn RtlDecompressBuffer(
     compressed_buffer_size: u32,
     final_uncompressed_size: *mut u32,
 ) -> NTSTATUS {
-    // SAFETY: delegates with the same caller pointers.
-    unsafe {
-        RtlDecompressBufferEx2(
-            compression_format,
-            uncompressed_buffer,
-            uncompressed_buffer_size,
-            compressed_buffer,
-            compressed_buffer_size,
-            DEFAULT_CHUNK_SIZE_U32,
-            final_uncompressed_size,
-            core::ptr::null_mut(),
-        )
-    }
+    // SAFETY: caller guarantees `compressed_buffer` is readable for `compressed_buffer_size` bytes.
+    let Some(src) =
+        (unsafe { ForeignSlice::from_raw(compressed_buffer, compressed_buffer_size as usize) })
+    else {
+        return STATUS_INVALID_PARAMETER;
+    };
+    // SAFETY: caller guarantees `uncompressed_buffer` is writable for `uncompressed_buffer_size` bytes.
+    let Some(mut dst) = (unsafe {
+        ForeignSliceMut::from_raw(uncompressed_buffer, uncompressed_buffer_size as usize)
+    }) else {
+        return STATUS_INVALID_PARAMETER;
+    };
+    let res =
+        compress::decompress_buffer_io(compression_format, &src, &mut dst, DEFAULT_CHUNK_SIZE_U32);
+    // SAFETY: caller-provided writable pointer when non-null.
+    let out =
+        (!final_uncompressed_size.is_null()).then(|| unsafe { &mut *final_uncompressed_size });
+    finish_decompress(res, out)
 }
 
 /// `RtlDecompressFragmentEx`: decompress a sub-range starting at
@@ -244,27 +261,17 @@ pub(crate) unsafe extern "system" fn RtlDecompressFragmentEx(
     }) else {
         return STATUS_INVALID_PARAMETER;
     };
-    match compress::decompress_fragment_io(
+    let res = compress::decompress_fragment_io(
         compression_format,
         &src,
         &mut dst,
         fragment_offset,
         uncompressed_chunk_size,
-    ) {
-        Ok(written) => {
-            if !final_uncompressed_size.is_null() {
-                #[expect(
-                    clippy::cast_possible_truncation,
-                    reason = "written bytes cannot exceed u32 uncompressed_buffer_size"
-                )]
-                let written = written as u32;
-                // SAFETY: caller-provided writable pointer.
-                unsafe { final_uncompressed_size.write(written) };
-            }
-            STATUS_SUCCESS
-        }
-        Err(e) => map_err(e),
-    }
+    );
+    // SAFETY: caller-provided writable pointer when non-null.
+    let out =
+        (!final_uncompressed_size.is_null()).then(|| unsafe { &mut *final_uncompressed_size });
+    finish_decompress(res, out)
 }
 
 /// `RtlDecompressFragment`: decompress a sub-range using default chunk size.
@@ -279,20 +286,29 @@ pub(crate) unsafe extern "system" fn RtlDecompressFragment(
     compressed_buffer_size: u32,
     fragment_offset: u32,
     final_uncompressed_size: *mut u32,
-    work_space: *mut c_void,
+    _work_space: *mut c_void,
 ) -> NTSTATUS {
-    // SAFETY: delegates with the same caller pointers.
-    unsafe {
-        RtlDecompressFragmentEx(
-            compression_format,
-            uncompressed_fragment,
-            uncompressed_fragment_size,
-            compressed_buffer,
-            compressed_buffer_size,
-            fragment_offset,
-            DEFAULT_CHUNK_SIZE_U32,
-            final_uncompressed_size,
-            work_space,
-        )
-    }
+    // SAFETY: caller guarantees `compressed_buffer` is readable for `compressed_buffer_size` bytes.
+    let Some(src) =
+        (unsafe { ForeignSlice::from_raw(compressed_buffer, compressed_buffer_size as usize) })
+    else {
+        return STATUS_INVALID_PARAMETER;
+    };
+    // SAFETY: caller guarantees `uncompressed_fragment` is writable for `uncompressed_fragment_size` bytes.
+    let Some(mut dst) = (unsafe {
+        ForeignSliceMut::from_raw(uncompressed_fragment, uncompressed_fragment_size as usize)
+    }) else {
+        return STATUS_INVALID_PARAMETER;
+    };
+    let res = compress::decompress_fragment_io(
+        compression_format,
+        &src,
+        &mut dst,
+        fragment_offset,
+        DEFAULT_CHUNK_SIZE_U32,
+    );
+    // SAFETY: caller-provided writable pointer when non-null.
+    let out =
+        (!final_uncompressed_size.is_null()).then(|| unsafe { &mut *final_uncompressed_size });
+    finish_decompress(res, out)
 }

@@ -33,17 +33,10 @@ use nk_executive::slist::{self, Header};
 use nk_ntabi::ex::{SLIST_ENTRY, SLIST_HEADER};
 
 /// The header as its two quadwords are now.
-///
-/// # Safety
-/// `header` points to a live `SLIST_HEADER`.
-unsafe fn load(header: *mut SLIST_HEADER) -> Header {
-    // SAFETY: per the contract; `SLIST_HEADER` fields are atomic since
-    // other processors swap the header concurrently.
-    unsafe {
-        Header {
-            alignment: (*header).Alignment.load(Ordering::Acquire),
-            region: (*header).Region.load(Ordering::Acquire),
-        }
+fn load(header: &SLIST_HEADER) -> Header {
+    Header {
+        alignment: header.Alignment.load(Ordering::Acquire),
+        region: header.Region.load(Ordering::Acquire),
     }
 }
 
@@ -52,12 +45,17 @@ const fn pair(header: Header) -> u128 {
 }
 
 /// Make the header `new` if it is `old`.
-///
-/// # Safety
-/// `header` points to a live `SLIST_HEADER`.
-unsafe fn swap(header: *mut SLIST_HEADER, old: Header, new: Header) -> bool {
-    // SAFETY: per the contract; a header is 16 aligned bytes.
-    unsafe { arch::swap_pair(header.cast(), pair(old), pair(new)) }
+fn swap(header: &SLIST_HEADER, old: Header, new: Header) -> bool {
+    // SAFETY: `SLIST_HEADER` is 16-byte aligned and consists solely of two
+    // `AtomicU64` (`UnsafeCell<u64>`) fields, so 16-byte atomic CAS through
+    // `&SLIST_HEADER` respects interior mutability and alignment.
+    unsafe {
+        arch::swap_pair(
+            core::ptr::from_ref(header).cast::<u128>().cast_mut(),
+            pair(old),
+            pair(new),
+        )
+    }
 }
 
 /// [`InitializeSListHead`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-initializeslisthead):
@@ -83,7 +81,7 @@ pub(crate) unsafe extern "C" fn InitializeSListHead(header: *mut SLIST_HEADER) {
 /// `header` points to a live `SLIST_HEADER`.
 pub(crate) unsafe extern "C" fn ExQueryDepthSList(header: *mut SLIST_HEADER) -> u16 {
     // SAFETY: per the contract.
-    slist::depth(unsafe { load(header) })
+    slist::depth(load(unsafe { &*header }))
 }
 
 /// `FirstEntrySList` (`wdm.h`): the entry the list would give next,
@@ -93,7 +91,7 @@ pub(crate) unsafe extern "C" fn ExQueryDepthSList(header: *mut SLIST_HEADER) -> 
 /// `header` points to a live `SLIST_HEADER`.
 pub(crate) unsafe extern "C" fn FirstEntrySList(header: *mut SLIST_HEADER) -> *mut SLIST_ENTRY {
     // SAFETY: per the contract.
-    match slist::first(unsafe { load(header) }) {
+    match slist::first(load(unsafe { &*header })) {
         #[expect(clippy::cast_possible_truncation, reason = "64-bit target")]
         Some(first) => core::ptr::with_exposed_provenance_mut(first as usize),
         None => core::ptr::null_mut(),
@@ -112,25 +110,24 @@ pub(crate) unsafe extern "C" fn ExpInterlockedPushEntrySList(
     header: *mut SLIST_HEADER,
     entry: *mut SLIST_ENTRY,
 ) -> *mut SLIST_ENTRY {
+    // SAFETY: per the contract.
+    let hdr = unsafe { &*header };
     loop {
-        // SAFETY: per the contract. Until the swap the entry is the
-        // caller's alone.
-        unsafe {
-            let old = load(header);
-            let Ok((new, next)) = slist::push(old, entry as u64) else {
-                crate::debug::bugcheck(format_args!(
-                    "0x0000001E KMODE_EXCEPTION_NOT_HANDLED: STATUS_DATATYPE_MISALIGNMENT \
-                     (the list entry {entry:p} is not 16-byte aligned)"
-                ));
-            };
-            let next = next as *mut SLIST_ENTRY;
-            // Atomic store pairs with the speculative relaxed load in
-            // `ExpInterlockedPopEntrySList`; the 16-byte CAS in `swap`
-            // publishes the link before another CPU can observe it.
-            (*entry).Next.store(next, Ordering::Relaxed);
-            if swap(header, old, new) {
-                return next;
-            }
+        let old = load(hdr);
+        let Ok((new, next)) = slist::push(old, entry as u64) else {
+            crate::debug::bugcheck(format_args!(
+                "0x0000001E KMODE_EXCEPTION_NOT_HANDLED: STATUS_DATATYPE_MISALIGNMENT \
+                 (the list entry {entry:p} is not 16-byte aligned)"
+            ));
+        };
+        let next = next as *mut SLIST_ENTRY;
+        // SAFETY: per the contract. Until the swap the entry is the caller's alone.
+        // Atomic store pairs with the speculative relaxed load in
+        // `ExpInterlockedPopEntrySList`; the 16-byte CAS in `swap`
+        // publishes the link before another CPU can observe it.
+        unsafe { (*entry).Next.store(next, Ordering::Relaxed) };
+        if swap(hdr, old, new) {
+            return next;
         }
     }
 }
@@ -146,22 +143,34 @@ pub(crate) unsafe extern "C" fn ExpInterlockedPushEntrySList(
 pub(crate) unsafe extern "C" fn ExpInterlockedPopEntrySList(
     header: *mut SLIST_HEADER,
 ) -> *mut SLIST_ENTRY {
+    // SAFETY: per the contract.
+    let hdr = unsafe { &*header };
     loop {
-        // SAFETY: per the contract.
-        unsafe {
-            let old = load(header);
-            let Some(first) = slist::first(old) else {
-                return core::ptr::null_mut();
-            };
-            let first = first as *mut SLIST_ENTRY;
-            // Perhaps no longer on the list, nor even an entry: see the
-            // top of the file. Entries are 16-byte aligned, so an atomic
-            // relaxed load avoids a Rust data race if another CPU pops and
-            // reuses `first` concurrently; the CAS below decides.
-            let next = (*first).Next.load(Ordering::Relaxed);
-            if swap(header, old, slist::pop(old, next as u64)) {
-                return first;
-            }
+        let old = load(hdr);
+        let Some(first) = slist::first(old) else {
+            return core::ptr::null_mut();
+        };
+        let first = first as *mut SLIST_ENTRY;
+        // SAFETY: per the contract. Entries are 16-byte aligned, so an atomic
+        // relaxed load avoids a Rust data race if another CPU pops and reuses
+        // `first` concurrently; the CAS below decides.
+        let next = unsafe { (*first).Next.load(Ordering::Relaxed) };
+        if swap(hdr, old, slist::pop(old, next as u64)) {
+            return first;
+        }
+    }
+}
+
+/// Atomically remove every entry from `header`, returning the first entry (or
+/// null if empty).
+pub(crate) fn flush(header: &SLIST_HEADER) -> *mut SLIST_ENTRY {
+    loop {
+        let old = load(header);
+        let Some(first) = slist::first(old) else {
+            return core::ptr::null_mut();
+        };
+        if swap(header, old, slist::flush(old)) {
+            return first as *mut SLIST_ENTRY;
         }
     }
 }
@@ -173,26 +182,18 @@ pub(crate) unsafe extern "C" fn ExpInterlockedPopEntrySList(
 ///
 /// # Safety
 /// `header` points to a live `SLIST_HEADER`.
+#[deprecated(note = "NT export shim; interior code must call `executive::slist::flush`")]
 pub(crate) unsafe extern "C" fn ExpInterlockedFlushSList(
     header: *mut SLIST_HEADER,
 ) -> *mut SLIST_ENTRY {
-    loop {
-        // SAFETY: per the contract.
-        unsafe {
-            let old = load(header);
-            let Some(first) = slist::first(old) else {
-                return core::ptr::null_mut();
-            };
-            if swap(header, old, slist::flush(old)) {
-                return first as *mut SLIST_ENTRY;
-            }
-        }
-    }
+    // SAFETY: per the contract.
+    flush(unsafe { &*header })
 }
 
 // ---- tests --------------------------------------------------------------
 
 #[cfg(feature = "selftest")]
+#[allow(deprecated)]
 mod embedded_tests {
     use super::*;
 
@@ -236,7 +237,7 @@ mod embedded_tests {
     )]
     fn low_half() -> u32 {
         // SAFETY: the static header.
-        unsafe { load(LIST.ptr()) }.alignment as u32
+        load(unsafe { &*LIST.ptr() }).alignment as u32
     }
 
     fn fresh() {
@@ -287,12 +288,12 @@ mod embedded_tests {
                 new,
             ] {
                 set(old);
-                if swap(list, wrong, new) || load(list) != old {
+                if swap(&*list, wrong, new) || load(&*list) != old {
                     return Err("a swap went through against a header that differs");
                 }
             }
             set(old);
-            if !swap(list, old, new) || load(list) != new {
+            if !swap(&*list, old, new) || load(&*list) != new {
                 return Err("a swap against the header as it is did not replace both quadwords");
             }
         }

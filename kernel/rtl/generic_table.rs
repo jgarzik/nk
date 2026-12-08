@@ -9,7 +9,6 @@
 
 #![allow(non_snake_case)]
 
-use super::splay::{RtlDelete, RtlSplay};
 use crate::kcore::seh::{DriverCall, DriverFn, Guard};
 use core::cmp::Ordering;
 use core::ffi::c_void;
@@ -192,7 +191,8 @@ pub(crate) unsafe extern "C" fn RtlInsertElementGenericTable(
     unsafe {
         let pos = find_node(table, buffer);
         if let Search::Found(existing) = pos {
-            (*table).TableRoot = RtlSplay(existing.as_ptr());
+            let (mut links, node, _) = RawSplayLinks::new(existing.as_ptr(), null_mut());
+            (*table).TableRoot = nk_rtl::splay::splay(&mut links, node).as_ptr();
             if !new_element.is_null() {
                 new_element.write(0);
             }
@@ -248,13 +248,15 @@ pub(crate) unsafe extern "C" fn RtlLookupElementGenericTable(
         return null_mut();
     }
     // SAFETY: per the contract.
-    unsafe {
-        if let Search::Found(node) = find_node(table, buffer) {
-            (*table).TableRoot = RtlSplay(node.as_ptr());
-            elem_ptr(node.as_ptr().cast::<EntryHeader>())
-        } else {
-            null_mut()
-        }
+    if let Search::Found(node) = unsafe { find_node(table, buffer) } {
+        // SAFETY: per the contract; `node` belongs to `table`'s splay tree.
+        let (mut links, splay_node, _) = unsafe { RawSplayLinks::new(node.as_ptr(), null_mut()) };
+        let new_root = nk_rtl::splay::splay(&mut links, splay_node).as_ptr();
+        // SAFETY: per the contract; `table` is writable.
+        unsafe { (*table).TableRoot = new_root };
+        elem_ptr(node.as_ptr().cast::<EntryHeader>())
+    } else {
+        null_mut()
     }
 }
 
@@ -276,7 +278,8 @@ pub(crate) unsafe extern "C" fn RtlDeleteElementGenericTable(
         };
         let splay_node = splay_node.as_ptr();
         let node = splay_node.cast::<EntryHeader>();
-        (*table).TableRoot = RtlDelete(splay_node);
+        let (mut links, del_node, _) = RawSplayLinks::new(splay_node, null_mut());
+        (*table).TableRoot = nk_rtl::splay::delete(&mut links, del_node).as_ptr();
         // Unlink from `InsertOrderList`.
         let entry = &raw mut (*node).list;
         let prev = (*entry).Blink;
@@ -367,7 +370,8 @@ pub(crate) unsafe extern "C" fn RtlEnumerateGenericTable(
         if next.is_null() {
             return null_mut();
         }
-        (*table).TableRoot = RtlSplay(next.as_ptr());
+        let (mut links, next_node, _) = RawSplayLinks::new(next.as_ptr(), null_mut());
+        (*table).TableRoot = nk_rtl::splay::splay(&mut links, next_node).as_ptr();
         elem_ptr(next.as_ptr().cast::<EntryHeader>())
     }
 }
@@ -438,7 +442,8 @@ pub(crate) unsafe extern "C" fn RtlLookupElementGenericTableFull(
             }
             Search::Found(node) => {
                 let node = node.as_ptr();
-                (*table).TableRoot = RtlSplay(node);
+                let (mut links, splay_node, _) = RawSplayLinks::new(node, null_mut());
+                (*table).TableRoot = nk_rtl::splay::splay(&mut links, splay_node).as_ptr();
                 if !node_or_parent.is_null() {
                     node_or_parent.write_unaligned(node.cast());
                 }
@@ -493,7 +498,8 @@ pub(crate) unsafe extern "C" fn RtlInsertElementGenericTableFull(
                 new_element.write(0);
             }
             let node = node_or_parent.cast::<RTL_SPLAY_LINKS>();
-            (*table).TableRoot = RtlSplay(node);
+            let (mut links, splay_node, _) = RawSplayLinks::new(node, null_mut());
+            (*table).TableRoot = nk_rtl::splay::splay(&mut links, splay_node).as_ptr();
             return elem_ptr(node.cast::<EntryHeader>());
         }
         let parent_ptr = match search_result {

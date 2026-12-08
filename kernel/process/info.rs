@@ -1005,8 +1005,7 @@ pub(crate) fn create_thread_ex<'s>(
         && !dst.is_null()
         && size >= size_of::<nk_ntabi::UserVa>()
     {
-        // SAFETY: `th_ref` is live.
-        let teb_va = unsafe { process::PsGetThreadTeb(th_ref.as_ptr()) };
+        let teb_va = process::thread_teb(&th_ref);
         if let Err(st) = dst.write(nk_ntabi::UserVa::from_usize(teb_va.addr())) {
             th_ref.request_terminate(STATUS_CANCELLED);
             return Err(st.into());

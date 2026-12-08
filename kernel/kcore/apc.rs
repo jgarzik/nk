@@ -88,11 +88,9 @@ fn user_queue(thread: *mut thread::Thread) -> *mut LIST_ENTRY {
     queue(apc_state(thread, 0), PreviousMode::User)
 }
 
-/// # Safety
-/// `thread` is a live thread.
-unsafe fn user_pending_slot<'a>(thread: *mut thread::Thread) -> &'a AtomicU8 {
-    // SAFETY: per the contract: `UserApcPendingAll` is `AtomicU8`.
-    unsafe { &(*apc_state(thread, 0)).UserApcPendingAll }
+fn user_pending_slot(thread: &thread::Thread) -> &AtomicU8 {
+    // SAFETY: `thread` is a live `SafeBody` `Thread`; `UserApcPendingAll` is `AtomicU8`.
+    unsafe { &(*apc_state(core::ptr::from_ref(thread).cast_mut(), 0)).UserApcPendingAll }
 }
 
 /// Whether the running thread has a user-mode APC marked pending for delivery
@@ -103,7 +101,7 @@ pub(crate) fn user_pending() -> bool {
         return false;
     }
     // SAFETY: `me` is the live running thread.
-    unsafe { user_pending_slot(me) }.load(Ordering::Acquire) != 0
+    user_pending_slot(unsafe { &*me }).load(Ordering::Acquire) != 0
 }
 
 /// Whether the running thread's user-mode APC queue is empty.
@@ -139,7 +137,7 @@ pub(super) unsafe fn claim_user_apc_wait(
             .wait_register()
             .claim(nk_ntabi::status::STATUS_USER_APC as u32);
         if claimed.is_some() {
-            user_pending_slot(target).fetch_or(1, Ordering::Release);
+            user_pending_slot(&*target).fetch_or(1, Ordering::Release);
         }
         claimed
     }
@@ -150,7 +148,7 @@ pub(crate) fn set_user_pending() {
     let me = thread::current();
     if !me.is_null() {
         // SAFETY: `me` is the live running thread.
-        unsafe { user_pending_slot(me) }.fetch_or(1, Ordering::Release);
+        user_pending_slot(unsafe { &*me }).fetch_or(1, Ordering::Release);
     }
 }
 
@@ -166,7 +164,7 @@ pub(crate) fn pop_user_apc() -> Option<(u64, u64, u64, u64)> {
             let head = user_queue(me);
             let _lock = (&*me).apc_lock().lock();
             if empty(head) {
-                user_pending_slot(me).store(0, Ordering::Release);
+                user_pending_slot(&*me).store(0, Ordering::Release);
                 None
             } else {
                 let entry = (*head).Flink;
@@ -182,7 +180,7 @@ pub(crate) fn pop_user_apc() -> Option<(u64, u64, u64, u64)> {
                 unlink(entry);
                 (*apc).Inserted = 0;
                 if empty(head) {
-                    user_pending_slot(me).store(0, Ordering::Release);
+                    user_pending_slot(&*me).store(0, Ordering::Release);
                 }
                 Some(fields)
             }
@@ -215,18 +213,14 @@ pub(crate) fn pop_user_apc() -> Option<(u64, u64, u64, u64)> {
     }
 }
 
-/// # Safety
-/// `thread` is a live thread.
-unsafe fn pending<'a>(thread: *mut thread::Thread) -> &'a AtomicU8 {
-    // SAFETY: per the contract: `KernelApcPending` is `AtomicU8`.
-    unsafe { &(*apc_state(thread, 0)).KernelApcPending }
+fn pending(thread: &thread::Thread) -> &AtomicU8 {
+    // SAFETY: `thread` is a live `SafeBody` `Thread`; `KernelApcPending` is `AtomicU8`.
+    unsafe { &(*apc_state(core::ptr::from_ref(thread).cast_mut(), 0)).KernelApcPending }
 }
 
-/// # Safety
-/// `thread` is a live thread.
-unsafe fn in_progress<'a>(thread: *mut thread::Thread) -> &'a AtomicU8 {
-    // SAFETY: as in `pending`; `InProgressFlags` is `AtomicU8`.
-    unsafe { &(*apc_state(thread, 0)).InProgressFlags }
+fn in_progress(thread: &thread::Thread) -> &AtomicU8 {
+    // SAFETY: `thread` is a live `SafeBody` `Thread`; `InProgressFlags` is `AtomicU8`.
+    unsafe { &(*apc_state(core::ptr::from_ref(thread).cast_mut(), 0)).InProgressFlags }
 }
 
 /// `KernelApcDisable`.
@@ -238,11 +232,14 @@ pub(crate) unsafe fn kernel_disable<'a>(thread: *mut thread::Thread) -> &'a Atom
     unsafe { AtomicI16::from_ptr(thread::object_field(thread, KERNEL_APC_DISABLE)) }
 }
 
-/// # Safety
-/// `thread` is a live thread.
-unsafe fn special_disable<'a>(thread: *mut thread::Thread) -> &'a AtomicI16 {
-    // SAFETY: as in `kernel_disable`.
-    unsafe { AtomicI16::from_ptr(thread::object_field(thread, SPECIAL_APC_DISABLE)) }
+fn special_disable(thread: &thread::Thread) -> &AtomicI16 {
+    // SAFETY: `thread` is a live `SafeBody` `Thread`; `SpecialApcDisable` is aligned `i16`.
+    unsafe {
+        AtomicI16::from_ptr(thread::object_field(
+            core::ptr::from_ref(thread).cast_mut(),
+            SPECIAL_APC_DISABLE,
+        ))
+    }
 }
 
 /// Whether special kernel APCs are currently blocked on `thread`
@@ -252,26 +249,27 @@ unsafe fn special_disable<'a>(thread: *mut thread::Thread) -> &'a AtomicI16 {
 /// `thread` is a live thread.
 pub(crate) unsafe fn special_apcs_blocked(thread: *mut thread::Thread) -> bool {
     // SAFETY: per the contract.
-    unsafe { special_disable(thread).load(Ordering::Acquire) != 0 }
+    special_disable(unsafe { &*thread }).load(Ordering::Acquire) != 0
 }
 
-/// # Safety
-/// `thread` is a live thread.
-unsafe fn misc_flags<'a>(thread: *mut thread::Thread) -> &'a AtomicU32 {
-    // SAFETY: as in `kernel_disable`.
-    unsafe { AtomicU32::from_ptr(thread::object_field(thread, MISC_FLAGS)) }
-}
-
-/// # Safety
-/// `thread` is a live thread.
-unsafe fn disables(thread: *mut thread::Thread) -> Disables {
-    // SAFETY: per the contract.
+fn misc_flags(thread: &thread::Thread) -> &AtomicU32 {
+    // SAFETY: `thread` is a live `SafeBody` `Thread`; `MiscFlags` is aligned `u32`.
     unsafe {
-        Disables {
-            kernel: kernel_disable(thread).load(Ordering::Relaxed),
-            special: special_disable(thread).load(Ordering::Relaxed),
-            in_progress: in_progress(thread).load(Ordering::Relaxed),
-        }
+        AtomicU32::from_ptr(thread::object_field(
+            core::ptr::from_ref(thread).cast_mut(),
+            MISC_FLAGS,
+        ))
+    }
+}
+
+fn disables(thread: &thread::Thread) -> Disables {
+    // SAFETY: `thread` is a live `SafeBody` `Thread`.
+    let kernel =
+        unsafe { kernel_disable(core::ptr::from_ref(thread).cast_mut()) }.load(Ordering::Relaxed);
+    Disables {
+        kernel,
+        special: special_disable(thread).load(Ordering::Relaxed),
+        in_progress: in_progress(thread).load(Ordering::Relaxed),
     }
 }
 
@@ -350,29 +348,27 @@ pub(crate) unsafe fn init_thread(thread: *mut thread::Thread) {
                 });
             }
         }
-        misc_flags(thread).fetch_or(MISC_FLAG_APC_QUEUEABLE, Ordering::Relaxed);
+        misc_flags(&*thread).fetch_or(MISC_FLAG_APC_QUEUEABLE, Ordering::Relaxed);
     }
 }
 
-/// `KeInitializeApc`, which no header declares and ntoskrnl exports:
-/// fill in `apc` for `thread`. An APC without a normal routine is a
-/// special kernel APC, whatever `mode` says.
+/// Initialize `apc` for `target`. An APC without a normal routine is a special
+/// kernel APC regardless of `mode`.
 ///
 /// # Safety
-/// `apc` points to writable storage for a `KAPC`; `thread` is a live
-/// thread.
+/// `apc` points to writable storage for a `KAPC`; `target` is a live thread.
 #[allow(clippy::too_many_arguments)]
-pub(crate) unsafe extern "C" fn KeInitializeApc(
+pub(crate) unsafe fn initialize_apc(
     apc: *mut KAPC,
     target: *mut thread::Thread,
     environment: u32,
     kernel: Option<PKKERNEL_ROUTINE>,
     rundown: Option<PKRUNDOWN_ROUTINE>,
     normal: Option<PKNORMAL_ROUTINE>,
-    mode: i8,
+    mode: PreviousMode,
     context: *mut c_void,
 ) {
-    // SAFETY: per the contract.
+    // SAFETY: caller guarantees `apc` is writable `KAPC` storage and `target` is a live `Thread`.
     unsafe {
         let index = if environment == u32::from(apc_environment::CURRENT) {
             thread::object_field::<u8>(target, APC_STATE_INDEX).read()
@@ -387,7 +383,7 @@ pub(crate) unsafe extern "C" fn KeInitializeApc(
         (&raw mut (*apc).RundownRoutine).write(DriverFn::new(rundown));
         (&raw mut (*apc).NormalRoutine).write(DriverFn::new(normal));
         let special = normal.is_none();
-        (&raw mut (*apc).ApcMode).write(if special { KERNEL_MODE } else { mode });
+        (&raw mut (*apc).ApcMode).write(if special { KERNEL_MODE } else { mode.as_i8() });
         (&raw mut (*apc).NormalContext).write(if special {
             core::ptr::null_mut()
         } else {
@@ -395,6 +391,40 @@ pub(crate) unsafe extern "C" fn KeInitializeApc(
         });
         (&raw mut (*apc).Inserted).write(0);
     }
+}
+
+/// `KeInitializeApc`, which no header declares and ntoskrnl exports:
+/// fill in `apc` for `thread`. An APC without a normal routine is a
+/// special kernel APC, whatever `mode` says.
+///
+/// # Safety
+/// `apc` points to writable storage for a `KAPC`; `thread` is a live
+/// thread.
+#[allow(clippy::too_many_arguments)]
+#[deprecated(note = "NT export shim; interior code must call `kcore::apc::initialize_apc`")]
+pub(crate) unsafe extern "C" fn KeInitializeApc(
+    apc: *mut KAPC,
+    target: *mut thread::Thread,
+    environment: u32,
+    kernel: Option<PKKERNEL_ROUTINE>,
+    rundown: Option<PKRUNDOWN_ROUTINE>,
+    normal: Option<PKNORMAL_ROUTINE>,
+    mode: i8,
+    context: *mut c_void,
+) {
+    // SAFETY: per the contract.
+    unsafe {
+        initialize_apc(
+            apc,
+            target,
+            environment,
+            kernel,
+            rundown,
+            normal,
+            PreviousMode::from_raw(mode),
+            context,
+        )
+    };
 }
 
 /// Link `apc` into its thread's queue, as `KiInsertQueueApc` does.
@@ -433,40 +463,40 @@ unsafe fn insert(apc: *mut KAPC) {
 }
 
 /// A byte of `target`'s block that other processors write.
-///
-/// # Safety
-/// `target` is a live thread.
-unsafe fn byte(target: *mut thread::Thread, offset: usize) -> u8 {
-    // SAFETY: per the contract.
-    unsafe { AtomicU8::from_ptr(thread::object_field(target, offset)).load(Ordering::Acquire) }
+fn byte(target: &thread::Thread, offset: usize) -> u8 {
+    // SAFETY: `target` is a live `SafeBody` `Thread`; `offset` is a valid byte field.
+    unsafe {
+        AtomicU8::from_ptr(thread::object_field(
+            core::ptr::from_ref(target).cast_mut(),
+            offset,
+        ))
+        .load(Ordering::Acquire)
+    }
 }
 
-/// [`KeInsertQueueApc`](https://learn.microsoft.com/en-us/windows-hardware/drivers/kernel/types-of-apcs):
-/// queue an initialised APC with its two system arguments, and have its
-/// thread run it as soon as the rules allow. `FALSE` if it is queued
-/// already or the thread takes no more APCs (it is ending). Applies
-/// `increment` as a dynamic priority boost to the target thread.
+/// Queue an initialized `KAPC` with `argument1`, `argument2`, and priority
+/// boost `increment`. Returns `true` if queued.
 ///
 /// # Safety
-/// `apc` was initialised by `KeInitializeApc` for a live thread and
-/// stays valid until it has run or been removed. At or below
-/// `DISPATCH_LEVEL`.
-pub(crate) unsafe extern "C" fn KeInsertQueueApc(
+/// `apc` was initialized by [`initialize_apc`] for a live thread and stays
+/// valid until it has run or been removed. Called at or below `DISPATCH_LEVEL`.
+pub(crate) unsafe fn insert_queue_apc(
     apc: *mut KAPC,
     argument1: *mut c_void,
     argument2: *mut c_void,
     increment: i32,
-) -> u8 {
-    // SAFETY: per the contract.
+) -> bool {
+    // SAFETY: caller guarantees `apc` was initialized by `initialize_apc` for a live thread.
     unsafe {
         let target: *mut thread::Thread = (*apc).Thread.cast();
+        let target_ref = &*target;
         let mut is_user_apc = false;
         let (signal, woken) = {
-            let _lock = (&*target).apc_lock().lock();
-            if misc_flags(target).load(Ordering::Relaxed) & MISC_FLAG_APC_QUEUEABLE == 0
+            let _lock = target_ref.apc_lock().lock();
+            if misc_flags(target_ref).load(Ordering::Relaxed) & MISC_FLAG_APC_QUEUEABLE == 0
                 || (*apc).Inserted != 0
             {
-                return 0;
+                return false;
             }
             (*apc).Inserted = 1;
             (*apc).SystemArgument1 = argument1;
@@ -475,7 +505,7 @@ pub(crate) unsafe extern "C" fn KeInsertQueueApc(
             let current = thread::object_field::<u8>(target, APC_STATE_INDEX).read();
             if (*apc).ApcStateIndex != current {
                 // Saved for when the thread detaches.
-                return 1;
+                return true;
             }
             if (*apc).ApcMode != KERNEL_MODE {
                 // Defer the `ALERTABLE`/`WAIT_MODE` check and `WaitRegister::claim`
@@ -488,20 +518,20 @@ pub(crate) unsafe extern "C" fn KeInsertQueueApc(
             } else {
                 let special = (*apc).NormalRoutine.is_none();
                 if target == thread::current() {
-                    let d = disables(target);
+                    let d = disables(target_ref);
                     let signal = rules::signal(d, special, Place::Current);
                     if signal != Signal::Nothing {
-                        pending(target).store(1, Ordering::Relaxed);
+                        pending(target_ref).store(1, Ordering::Relaxed);
                     }
                     (signal, false)
                 } else {
-                    pending(target).store(1, Ordering::Release);
+                    pending(target_ref).store(1, Ordering::Release);
                     // SeqCst: pairs with target's Dekker fences in `interrupts_wait`, `switched_in`, and region-leave.
                     fence(Ordering::SeqCst);
-                    let d = disables(target);
-                    let place = Place::Waiting(byte(target, WAIT_IRQL));
+                    let d = disables(target_ref);
+                    let place = Place::Waiting(byte(target_ref, WAIT_IRQL));
                     let claimed = if rules::signal(d, special, place) == Signal::Unwait {
-                        (&*target)
+                        target_ref
                             .wait_register()
                             .claim(super::wait::STATUS_KERNEL_APC)
                     } else {
@@ -509,7 +539,7 @@ pub(crate) unsafe extern "C" fn KeInsertQueueApc(
                     };
                     match claimed {
                         Some(claim) => (Signal::Unwait, claim.is_asleep()),
-                        None if byte(target, STATE) == state::RUNNING => {
+                        None if byte(target_ref, STATE) == state::RUNNING => {
                             (rules::signal(d, special, Place::Running), false)
                         }
                         None => (Signal::Pending, false),
@@ -523,20 +553,20 @@ pub(crate) unsafe extern "C" fn KeInsertQueueApc(
             fence(Ordering::SeqCst);
             let user_woken = super::wait::interrupt_for_user_apc(target);
             if boost > 0 {
-                (&*target).boost_priority(boost);
+                target_ref.boost_priority(boost);
             }
             if user_woken {
                 thread::make_ready(target);
             }
-            return 1;
+            return true;
         }
         if boost > 0 {
-            (&*target).boost_priority(boost);
+            target_ref.boost_priority(boost);
         }
         match signal {
             Signal::Interrupt => arch::self_interrupt(arch::APC.0),
             Signal::InterruptOther => {
-                let processor = (&*target).processor();
+                let processor = target_ref.processor();
                 if processor == super::pcr::current_processor() as usize {
                     arch::self_interrupt(arch::APC.0);
                 } else {
@@ -546,8 +576,29 @@ pub(crate) unsafe extern "C" fn KeInsertQueueApc(
             _ if woken => thread::make_ready(target),
             _ => {}
         }
-        1
+        true
     }
+}
+
+/// [`KeInsertQueueApc`](https://learn.microsoft.com/en-us/windows-hardware/drivers/kernel/types-of-apcs):
+/// queue an initialised APC with its two system arguments, and have its
+/// thread run it as soon as the rules allow. `FALSE` if it is queued
+/// already or the thread takes no more APCs (it is ending). Applies
+/// `increment` as a dynamic priority boost to the target thread.
+///
+/// # Safety
+/// `apc` was initialised by `KeInitializeApc` for a live thread and
+/// stays valid until it has run or been removed. At or below
+/// `DISPATCH_LEVEL`.
+#[deprecated(note = "NT export shim; interior code must call `kcore::apc::insert_queue_apc`")]
+pub(crate) unsafe extern "C" fn KeInsertQueueApc(
+    apc: *mut KAPC,
+    argument1: *mut c_void,
+    argument2: *mut c_void,
+    increment: i32,
+) -> u8 {
+    // SAFETY: per the contract.
+    u8::from(unsafe { insert_queue_apc(apc, argument1, argument2, increment) })
 }
 
 /// `KeRemoveQueueApc`: take a queued APC off its thread's queue before
@@ -571,7 +622,7 @@ pub(crate) unsafe extern "C" fn KeRemoveQueueApc(apc: *mut KAPC) -> u8 {
         let mode = PreviousMode::from_raw((*apc).ApcMode);
         let head = queue(apc_state(target, 0), mode);
         if mode.is_kernel() && empty(head) {
-            pending(target).store(0, Ordering::Relaxed);
+            pending(&*target).store(0, Ordering::Relaxed);
         }
         1
     }
@@ -585,20 +636,21 @@ pub(crate) fn deliver() {
     // SAFETY: the running thread, live while it runs this. The APCs
     // queued to it stay valid until they have run.
     unsafe {
-        if special_disable(me).load(Ordering::Relaxed) != 0 {
-            if pending(me).load(Ordering::Acquire) != 0 {
-                let _lock = (&*me).apc_lock().lock();
-                pending(me).store(0, Ordering::Relaxed);
+        let me_ref = &*me;
+        if special_disable(me_ref).load(Ordering::Relaxed) != 0 {
+            if pending(me_ref).load(Ordering::Acquire) != 0 {
+                let _lock = me_ref.apc_lock().lock();
+                pending(me_ref).store(0, Ordering::Relaxed);
             }
             return;
         }
         let head = kernel_queue(me);
         loop {
-            if empty(head) && pending(me).load(Ordering::Acquire) == 0 {
+            if empty(head) && pending(me_ref).load(Ordering::Acquire) == 0 {
                 return;
             }
-            let lock = (&*me).apc_lock().lock();
-            pending(me).store(0, Ordering::Relaxed);
+            let lock = me_ref.apc_lock().lock();
+            pending(me_ref).store(0, Ordering::Relaxed);
             if empty(head) {
                 return;
             }
@@ -609,7 +661,7 @@ pub(crate) fn deliver() {
             let mut context = (*apc).NormalContext;
             let mut argument1 = (*apc).SystemArgument1;
             let mut argument2 = (*apc).SystemArgument2;
-            let step = rules::step(disables(me), normal.is_none());
+            let step = rules::step(disables(me_ref), normal.is_none());
             if step == Step::Stop {
                 return;
             }
@@ -622,7 +674,7 @@ pub(crate) fn deliver() {
             } else {
                 KERNEL_APC_IN_PROGRESS
             };
-            in_progress(me).fetch_or(flag, Ordering::Relaxed);
+            in_progress(me_ref).fetch_or(flag, Ordering::Relaxed);
             // APC delivery is an asynchronous interrupt-like boundary: no
             // driver frame beneath it may unwind across the interrupted code's
             // held locks or IRQL, so unhandled APC exceptions bugcheck cleanly.
@@ -642,7 +694,7 @@ pub(crate) fn deliver() {
                 let _ = normal.call((context, argument1, argument2), &apc_guard);
                 irql::raise(APC_LEVEL);
             }
-            in_progress(me).fetch_and(!flag, Ordering::Relaxed);
+            in_progress(me_ref).fetch_and(!flag, Ordering::Relaxed);
         }
     }
 }
@@ -650,17 +702,13 @@ pub(crate) fn deliver() {
 /// `KiCheckForKernelApcDelivery`: the thread has left the region that
 /// held its kernel APCs back. At `PASSIVE_LEVEL` they run now; above,
 /// when the IRQL falls.
-///
-/// # Safety
-/// `me` must be the live running thread.
-unsafe fn check_delivery(me: *mut thread::Thread) {
+fn check_delivery(me: &thread::Thread) {
     if irql::current() == irql::PASSIVE_LEVEL {
         irql::raise(APC_LEVEL);
         deliver();
         irql::lower(irql::PASSIVE_LEVEL);
     } else {
-        // SAFETY: per caller contract, `me` is the running thread.
-        unsafe { pending(me).store(1, Ordering::Relaxed) };
+        pending(me).store(1, Ordering::Relaxed);
         arch::self_interrupt(arch::APC.0);
     }
 }
@@ -672,37 +720,38 @@ pub(crate) fn kernel_disable_raised(by: i16) {
     let me = thread::current();
     // SAFETY: the running thread.
     unsafe {
+        let me_ref = &*me;
         let now = kernel_disable(me)
             .fetch_add(by, Ordering::Release)
             .wrapping_add(by);
         if by != 0 && now == 0 {
-            // SeqCst: pairs with `KeInsertQueueApc`'s fence between pending store and disable-count load.
+            // SeqCst: pairs with `insert_queue_apc`'s fence between pending store and disable-count load.
             fence(Ordering::SeqCst);
-            if !empty(kernel_queue(me)) && special_disable(me).load(Ordering::Relaxed) == 0 {
-                check_delivery(me);
+            if !empty(kernel_queue(me)) && special_disable(me_ref).load(Ordering::Relaxed) == 0 {
+                check_delivery(me_ref);
             }
         }
     }
 }
 
-/// [`KeEnterGuardedRegion`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-keenterguardedregion):
-/// hold back every kernel APC of the running thread.
-pub(crate) extern "C" fn KeEnterGuardedRegion() {
+/// Enter a kernel guarded region, deferring all kernel APCs on the running thread.
+pub(crate) fn enter_guarded_region() {
     // SAFETY: the running thread.
-    unsafe { special_disable(thread::current()) }.fetch_sub(1, Ordering::Relaxed);
+    special_disable(unsafe { &*thread::current() }).fetch_sub(1, Ordering::Relaxed);
 }
 
-/// [`KeLeaveGuardedRegion`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-keleaveguardedregion):
-/// leaving the last guarded region lets the queued kernel APCs run.
-pub(crate) extern "C" fn KeLeaveGuardedRegion() {
+/// Leave a kernel guarded region, delivering pending kernel APCs once the
+/// outermost region exits.
+pub(crate) fn leave_guarded_region() {
     let me = thread::current();
     // SAFETY: the running thread.
     unsafe {
-        if special_disable(me).fetch_add(1, Ordering::Release) == -1 {
-            // SeqCst: pairs with `KeInsertQueueApc`'s fence between pending store and special-disable load.
+        let me_ref = &*me;
+        if special_disable(me_ref).fetch_add(1, Ordering::Release) == -1 {
+            // SeqCst: pairs with `insert_queue_apc`'s fence between pending store and special-disable load.
             fence(Ordering::SeqCst);
             if !empty(kernel_queue(me)) {
-                check_delivery(me);
+                check_delivery(me_ref);
             }
         }
     }
@@ -712,7 +761,7 @@ pub(crate) extern "C" fn KeLeaveGuardedRegion() {
 /// a guarded region, interrupts off, or an IRQL of `APC_LEVEL` or above.
 pub(crate) extern "C" fn KeAreAllApcsDisabled() -> u8 {
     // SAFETY: the running thread.
-    let special = unsafe { special_disable(thread::current()) }.load(Ordering::Relaxed);
+    let special = special_disable(unsafe { &*thread::current() }).load(Ordering::Relaxed);
     u8::from(rules::all_disabled(
         special,
         arch::interrupts_enabled(),
@@ -725,22 +774,22 @@ pub(crate) extern "C" fn KeAreAllApcsDisabled() -> u8 {
 /// pending that it must deliver first (`STATUS_KERNEL_APC`).
 pub(crate) fn interrupts_wait() -> bool {
     let me = thread::current();
-    // SeqCst: pairs with `KeInsertQueueApc`'s fence between pending store and wait-register claim.
+    // SeqCst: pairs with `insert_queue_apc`'s fence between pending store and wait-register claim.
     fence(Ordering::SeqCst);
     // SAFETY: the running thread.
-    unsafe {
-        pending(me).load(Ordering::Relaxed) != 0 && special_disable(me).load(Ordering::Relaxed) == 0
-    }
+    let me_ref = unsafe { &*me };
+    pending(me_ref).load(Ordering::Relaxed) != 0
+        && special_disable(me_ref).load(Ordering::Relaxed) == 0
 }
 
 /// The running thread has just been given a processor: if kernel APCs
 /// were queued for it meanwhile, interrupt this processor at
 /// `APC_LEVEL`; they run once the thread's IRQL is below that.
 pub(crate) fn switched_in() {
-    // SeqCst: pairs with `KeInsertQueueApc`'s fence between pending store and state/CPU inspection.
+    // SeqCst: pairs with `insert_queue_apc`'s fence between pending store and state/CPU inspection.
     fence(Ordering::SeqCst);
     // SAFETY: the running thread.
-    if unsafe { pending(thread::current()) }.load(Ordering::Acquire) != 0 {
+    if pending(unsafe { &*thread::current() }).load(Ordering::Acquire) != 0 {
         arch::self_interrupt(arch::APC.0);
     }
 }
@@ -754,9 +803,10 @@ pub(crate) fn rundown() {
     let me = thread::current();
     // SAFETY: the running thread; queued APCs are valid until run down.
     unsafe {
+        let me_ref = &*me;
         {
-            let _lock = (&*me).apc_lock().lock();
-            misc_flags(me).fetch_and(!MISC_FLAG_APC_QUEUEABLE, Ordering::Relaxed);
+            let _lock = me_ref.apc_lock().lock();
+            misc_flags(me_ref).fetch_and(!MISC_FLAG_APC_QUEUEABLE, Ordering::Relaxed);
         }
         if !empty(kernel_queue(me)) {
             irql::raise(APC_LEVEL);
@@ -897,14 +947,14 @@ pub(crate) unsafe fn queue_normal_apc_to_thread(
     // `apc_routine` satisfies `mode`'s dispatch contract.
     let inserted = unsafe {
         let normal = super::seh::driver_fn_from_addr(apc_routine.addr());
-        KeInitializeApc(
+        initialize_apc(
             apc,
             target,
             u32::from(apc_environment::ORIGINAL),
             Some(free_queued_user_apc),
             Some(free_queued_user_apc_rundown),
             None,
-            KERNEL_MODE,
+            PreviousMode::Kernel,
             core::ptr::null_mut(),
         );
         (&raw mut (*apc).NormalRoutine).write(normal);
@@ -914,9 +964,9 @@ pub(crate) unsafe fn queue_normal_apc_to_thread(
             KERNEL_MODE
         });
         (&raw mut (*apc).NormalContext).write(apc_arg1);
-        KeInsertQueueApc(apc, apc_arg2, apc_arg3, boost)
+        insert_queue_apc(apc, apc_arg2, apc_arg3, boost)
     };
-    if inserted == 0 {
+    if !inserted {
         // SAFETY: `apc` was never queued.
         unsafe { crate::memory::pool::free_checked(apc.cast()) };
         return STATUS_UNSUCCESSFUL;
@@ -957,6 +1007,7 @@ pub(crate) fn queue_apc_thread_ex(
 // ---- tests --------------------------------------------------------------
 
 #[cfg(feature = "selftest")]
+#[allow(deprecated)]
 mod embedded_tests {
     use super::*;
 
@@ -1071,7 +1122,7 @@ mod embedded_tests {
     pub(crate) fn order_test() -> Result<(), &'static str> {
         let me = thread::current();
         start(me);
-        KeEnterGuardedRegion();
+        enter_guarded_region();
         let queued = [
             queue_it(prepare(0, me, false), 0),
             queue_it(prepare(1, me, true), 1),
@@ -1080,7 +1131,7 @@ mod embedded_tests {
         ];
         let held = TRACE.load(Ordering::Acquire);
         let again = queue_it(APCS[1].ptr(), 1);
-        KeLeaveGuardedRegion();
+        leave_guarded_region();
         if queued != [1; 4] || again != 0 {
             return Err("an APC was not queued, or one queued already was queued again");
         }
@@ -1270,14 +1321,14 @@ mod embedded_tests {
     pub(crate) fn remove_test() -> Result<(), &'static str> {
         let me = thread::current();
         start(me);
-        KeEnterGuardedRegion();
+        enter_guarded_region();
         let apc = prepare(0, me, true);
         queue_it(apc, 1);
         // SAFETY: an initialised APC in static storage.
         let (first, second) = unsafe { (KeRemoveQueueApc(apc), KeRemoveQueueApc(apc)) };
         // SAFETY: the running thread.
-        let left = unsafe { pending(me).load(Ordering::Relaxed) };
-        KeLeaveGuardedRegion();
+        let left = pending(unsafe { &*me }).load(Ordering::Relaxed);
+        leave_guarded_region();
         if (first, second) != (1, 0) {
             return Err("a queued APC was not removed exactly once");
         }
@@ -1295,9 +1346,9 @@ mod embedded_tests {
         super::super::mutex::enter_critical_region();
         let critical = KeAreAllApcsDisabled();
         super::super::mutex::leave_critical_region();
-        KeEnterGuardedRegion();
+        enter_guarded_region();
         let guarded = KeAreAllApcsDisabled();
-        KeLeaveGuardedRegion();
+        leave_guarded_region();
         let raised = irql::at(APC_LEVEL, || KeAreAllApcsDisabled());
         let off = {
             let _irq = arch::InterruptsOff::new();

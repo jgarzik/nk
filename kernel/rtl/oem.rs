@@ -330,17 +330,6 @@ pub(crate) unsafe extern "C" fn RtlUpcaseUnicodeStringToOemString(
     unsafe { to_oem_terminated(destination, source, allocate != 0, true) }
 }
 
-/// [`RtlFreeOemString`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtlfreeoemstring):
-/// free a string's buffer, which a conversion routine allocated, and
-/// empty the string.
-///
-/// # Safety
-/// `string` is a counted string whose buffer is null or from the pool.
-pub(crate) unsafe extern "C" fn RtlFreeOemString(string: *mut STRING) {
-    // SAFETY: per the contract; an OEM string is an ANSI string.
-    unsafe { super::string::RtlFreeAnsiString(string.cast()) }
-}
-
 /// [`RtlxUnicodeStringToOemSize`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtlxunicodestringtooemsize):
 /// byte length (including terminating NUL) of `source` in the single-byte OEM
 /// code page (`bowser.sys`, `mrxsmb.sys`).

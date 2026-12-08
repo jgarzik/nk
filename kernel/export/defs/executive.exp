@@ -76,7 +76,7 @@ impl unsafe ExInitializeNPagedLookasideList(*mut nk_ntabi::ex::NPAGED_LOOKASIDE_
 impl unsafe ExInitializePagedLookasideList(*mut nk_ntabi::ex::PAGED_LOOKASIDE_LIST, Option<nk_ntabi::ex::ALLOCATE_FUNCTION>, Option<nk_ntabi::ex::FREE_FUNCTION>, u32, usize, u32, u16) => executive::lookaside::ExInitializePagedLookasideList
 impl unsafe ExInitializeResourceLite(*mut nk_ntabi::ex::ERESOURCE) -> nk_ntabi::status::NTSTATUS => executive::resource::ExInitializeResourceLite
 impl unsafe ExInitializeFastResource(*mut nk_ntabi::ex::ERESOURCE) -> nk_ntabi::status::NTSTATUS => executive::resource::ExInitializeFastResource
-impl unsafe ExDeleteFastResource(*mut nk_ntabi::ex::ERESOURCE) -> nk_ntabi::status::NTSTATUS => executive::resource::ExDeleteFastResource
+impl unsafe ExDeleteFastResource(*mut nk_ntabi::ex::ERESOURCE) -> nk_ntabi::status::NTSTATUS => executive::resource::ExDeleteResourceLite
 impl unsafe ExInitializeFastOwnerEntry(*mut u8) => executive::resource::ExInitializeFastOwnerEntry
 impl unsafe ExAcquireFastResourceExclusive(*mut nk_ntabi::ex::ERESOURCE, *mut u8, u8) -> u8 => executive::resource::ExAcquireFastResourceExclusive
 impl unsafe ExAcquireFastResourceShared(*mut nk_ntabi::ex::ERESOURCE, *mut u8, u8) -> u8 => executive::resource::ExAcquireFastResourceShared
@@ -106,7 +106,7 @@ impl unsafe IoQueueWorkItemEx(*mut nk_ntabi::ex::IO_WORKITEM, Option<crate::exec
 impl safe IoSizeofWorkItem() -> u32 => executive::work::IoSizeofWorkItem
 impl unsafe IoUninitializeWorkItem(*mut nk_ntabi::ex::IO_WORKITEM) => executive::work::IoUninitializeWorkItem
 impl safe_key DbgkWerCaptureLiveKernelDump(*const u16, u32, usize, usize, usize, usize, *mut core::ffi::c_void, *mut core::ffi::c_void, u32) -> nk_ntabi::status::NTSTATUS => executive::sysinfo::DbgkWerCaptureLiveKernelDump
-impl safe ExGetPreviousMode() -> i8 => kcore::thread::ExGetPreviousMode
+impl safe ExGetPreviousMode() -> i8 => export::shims::ExGetPreviousMode
 partial svc NtQuerySystemInformation => syscall::nt_export::NtQuerySystemInformation
 impl unsafe PsGetVersion(*mut u32, *mut u32, *mut u32, *mut nk_ntabi::io::UNICODE_STRING) -> u8 => executive::sysinfo::PsGetVersion
 partial svc ZwQuerySystemInformation => syscall::zw_export::ZwQuerySystemInformation

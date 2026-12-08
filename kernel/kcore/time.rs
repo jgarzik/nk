@@ -354,9 +354,8 @@ pub(crate) fn update_processor_count(count: usize) {
     }
 }
 
-/// [`KeQueryTimeIncrement`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kequerytimeincrement):
-/// the clock tick in 100 ns units.
-pub(crate) extern "C" fn KeQueryTimeIncrement() -> u32 {
+/// The clock tick increment in 100 ns units.
+pub(crate) const fn time_increment() -> u32 {
     TIME_INCREMENT as u32
 }
 
@@ -541,20 +540,6 @@ pub(crate) fn set_system_time(
     Ok(NtSuccess::SUCCESS)
 }
 
-/// [`KeQueryUnbiasedInterruptTimePrecise`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kequeryunbiasedinterrupttimeprecise):
-/// [`KeQueryInterruptTimePrecise`], which on a system that never sleeps
-/// is the same.
-///
-/// # Safety
-/// `qpc_time_stamp` is writable.
-#[allow(non_snake_case)]
-pub(crate) unsafe extern "C" fn KeQueryUnbiasedInterruptTimePrecise(
-    qpc_time_stamp: *mut u64,
-) -> u64 {
-    // SAFETY: per the contract.
-    unsafe { KeQueryInterruptTimePrecise(qpc_time_stamp) }
-}
-
 /// [`KeQuerySystemTimePrecise`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kequerysystemtimeprecise):
 /// write the current UTC system time (100 ns intervals since 1601-01-01)
 /// with counter precision into `current_time`.
@@ -567,16 +552,26 @@ pub(crate) unsafe extern "C" fn KeQuerySystemTimePrecise(current_time: *mut i64)
     unsafe { current_time.write_unaligned(system_time() as i64) };
 }
 
+/// Read the monotonic performance counter value and its tick frequency (Hz).
+pub(crate) fn read_performance_counter() -> (i64, i64) {
+    let value = arch::counter().wrapping_sub(CLOCK.try_get().map_or(0, |c| c.epoch)) as i64;
+    (value, frequency() as i64)
+}
+
 /// [`KeQueryPerformanceCounter`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kequeryperformancecounter).
 ///
 /// # Safety
 /// `performance_frequency` is null or points to an `i64` to fill in.
+#[deprecated(
+    note = "NT export shim; interior code must call `kcore::time::read_performance_counter`"
+)]
 pub(crate) unsafe extern "C" fn KeQueryPerformanceCounter(performance_frequency: *mut i64) -> i64 {
+    let (value, freq) = read_performance_counter();
     if !performance_frequency.is_null() {
         // SAFETY: per the contract.
-        unsafe { performance_frequency.write_unaligned(frequency() as i64) };
+        unsafe { performance_frequency.write_unaligned(freq) };
     }
-    arch::counter().wrapping_sub(CLOCK.try_get().map_or(0, |c| c.epoch)) as i64
+    value
 }
 
 /// [`KeStallExecutionProcessor`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kestallexecutionprocessor).

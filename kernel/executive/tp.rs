@@ -526,7 +526,7 @@ pub(crate) fn set_timer2(
     let held = handle::lookup::<UserTimer2, TimerModifyState>(timer_handle, rq)?;
     // SAFETY: `held` keeps the `KTIMER2` alive; `per` was validated above.
     unsafe {
-        timer2::KeSetTimer2(held.timer.as_ptr(), due, per, core::ptr::null_mut());
+        let _ = timer2::set(held.timer.as_ptr(), due, per);
     }
     Ok(NtSuccess::SUCCESS)
 }
@@ -541,7 +541,7 @@ pub(crate) fn cancel_timer2(
     let held = handle::lookup::<UserTimer2, TimerModifyState>(timer_handle, rq)?;
     // SAFETY: `held` keeps the `KTIMER2` alive.
     unsafe {
-        timer2::KeCancelTimer2(held.timer.as_ptr(), core::ptr::null_mut());
+        let _ = timer2::cancel(held.timer.as_ptr());
     }
     Ok(NtSuccess::SUCCESS)
 }
@@ -726,14 +726,14 @@ pub(crate) fn set_timer(
     // Call `KeSetTimerEx` directly with the millisecond `period` so the full
     // `0..=i32::MAX` ms legacy range is preserved without 100ns overflow.
     let prev = unsafe {
-        crate::kcore::timer::KeSetTimerEx(
+        crate::kcore::timer::set(
             held.timer.as_ptr().cast::<nk_ntabi::ke::KTIMER>(),
             due,
             period,
             core::ptr::null_mut(),
         )
     };
-    previous_state.write_opt(u8::from(prev != 0))?;
+    previous_state.write_opt(u8::from(prev))?;
     Ok(NtSuccess::SUCCESS)
 }
 
@@ -785,7 +785,7 @@ pub(crate) fn set_timer_ex<'s>(
     // Call `KeSetTimerEx` directly with the millisecond `period` so the full
     // `0..=i32::MAX` ms legacy range is preserved without 100ns overflow.
     let prev = unsafe {
-        crate::kcore::timer::KeSetTimerEx(
+        crate::kcore::timer::set(
             held.timer.as_ptr().cast::<nk_ntabi::ke::KTIMER>(),
             due,
             period,
@@ -793,8 +793,7 @@ pub(crate) fn set_timer_ex<'s>(
         )
     };
     let prev_field = crate::nested_out!(TimerSetCoalescableInfo, previous_state: *mut u8);
-    info.nested_user_out(prev_field)
-        .write_opt(u8::from(prev != 0))?;
+    info.nested_user_out(prev_field).write_opt(u8::from(prev))?;
     Ok(NtSuccess::SUCCESS)
 }
 
@@ -806,8 +805,8 @@ pub(crate) fn cancel_timer(
 ) -> NtResult {
     let held = handle::lookup::<UserTimer2, TimerModifyState>(timer_handle, rq)?;
     // SAFETY: `held` keeps the `KTIMER2` alive.
-    let was_set = unsafe { timer2::KeCancelTimer2(held.timer.as_ptr(), core::ptr::null_mut()) };
-    current_state.write_opt(u8::from(was_set != 0))?;
+    let was_set = unsafe { timer2::cancel(held.timer.as_ptr()) };
+    current_state.write_opt(u8::from(was_set))?;
     Ok(NtSuccess::SUCCESS)
 }
 
@@ -1121,7 +1120,7 @@ pub(crate) fn on_iocp_packet(wf_ref: ObRef<WorkerFactory>) {
         QueueWork,
     }
     // Sample caller IRQL before taking `wf_ref.state`, which raises to `DISPATCH_LEVEL`.
-    let at_passive = crate::kcore::kspin::KeGetCurrentIrql() == 0;
+    let at_passive = crate::kcore::irql::current() == 0;
     let action = {
         let mut st = wf_ref.state.lock();
         let limit = st.max_threads.clamp(1, MAX_WORKER_FACTORY_THREADS);

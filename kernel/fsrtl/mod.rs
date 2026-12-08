@@ -361,10 +361,10 @@ pub(crate) unsafe extern "C" fn FsRtlGetVirtualDiskNestingLevel(
         unsafe { free_pool(waiting.cast()) };
         return STATUS_INSUFFICIENT_RESOURCES;
     }
-    let was_enabled = crate::process::IoSetThreadHardErrorMode(0);
+    let was_enabled = crate::process::set_thread_hard_error_mode(false);
     // SAFETY: `top` is a referenced device and `request` is a freshly built `IRP`.
     let returned = unsafe { crate::io::irp::IofCallDriver(top, request) };
-    crate::process::IoSetThreadHardErrorMode(was_enabled);
+    let _ = crate::process::set_thread_hard_error_mode(was_enabled);
     if returned != STATUS_PENDING {
         // SAFETY: `done` is an initialized `KEVENT` in `waiting`.
         let signaled = unsafe { crate::kcore::wait::read_state_event_raw(done) };
@@ -443,18 +443,41 @@ pub(crate) unsafe extern "C" fn FsRtlCancellableWaitForMultipleObjects(
     wait_blocks: *mut nk_ntabi::ke::KWAIT_BLOCK,
     _irp: *mut nk_ntabi::io::IRP,
 ) -> nk_ntabi::status::NTSTATUS {
-    // SAFETY: per the contract.
+    let n = count as usize;
+    if !nk_kcore::wait::count_allowed(n, !wait_blocks.is_null()) {
+        crate::debug::bugcheck(format_args!(
+            "0x0000000C MAXIMUM_WAIT_OBJECTS_EXCEEDED: a wait on {n} objects"
+        ));
+    }
+    let mut ptrs = [core::ptr::null_mut::<nk_ntabi::ke::DISPATCHER_HEADER>();
+        nk_kcore::wait::MAXIMUM_WAIT_OBJECTS];
+    let all = wait_type == 0;
+    for (i, slot) in ptrs.iter_mut().enumerate().take(n) {
+        // SAFETY: per the contract, `objects` has `count` readable dispatcher pointers.
+        *slot = unsafe { objects.wrapping_add(i).read_unaligned() }.cast();
+    }
+    if all && nk_kcore::wait::repeated(&ptrs[..n]) {
+        return nk_ntabi::status::STATUS_INVALID_PARAMETER;
+    }
+    let timeout_val = (!timeout.is_null()).then(|| {
+        // SAFETY: per the contract, non-null `timeout` is readable.
+        unsafe { timeout.read_unaligned() }
+    });
+    let blocks = if wait_blocks.is_null() {
+        crate::kcore::thread::CurrentThread::current().wait_block(0)
+    } else {
+        wait_blocks
+    };
+    // SAFETY: per the contract, all `ptrs[..n]` stay valid until return.
     unsafe {
-        crate::kcore::wait::KeWaitForMultipleObjects(
-            count,
-            objects,
-            wait_type,
-            0,
-            nk_ntabi::io::KERNEL_MODE,
-            0,
-            timeout,
-            wait_blocks,
-        )
+        crate::kcore::wait::wait_objects_as(
+            &ptrs[..n],
+            all,
+            timeout_val,
+            blocks,
+            crate::syscall::capture::PreviousMode::Kernel,
+            false,
+        ) as i32
     }
 }
 

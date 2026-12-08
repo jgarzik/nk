@@ -320,14 +320,13 @@ pub(crate) fn init() -> Result<(), &'static str> {
     let limit = (2 + crate::kcore::smp::online_count() / 4).min(MAX_WORKERS);
     DIRTY.lock().queue.limit = limit;
     // SAFETY: `STATICS.timer` is initialized once during single-threaded cache init.
-    unsafe { crate::kcore::timer::KeInitializeTimer(STATICS.timer.as_ptr()) };
+    crate::kcore::timer::initialize(
+        unsafe { &mut *STATICS.timer.as_ptr().cast::<core::mem::MaybeUninit<_>>() },
+        0,
+    );
     // SAFETY: `STATICS.dpc` is initialized once during single-threaded cache init.
     unsafe {
-        crate::kcore::dpc::KeInitializeDpc(
-            STATICS.dpc.as_ptr(),
-            Some(scan_dpc),
-            core::ptr::null_mut(),
-        );
+        crate::kcore::dpc::initialize(STATICS.dpc.as_ptr(), Some(scan_dpc), core::ptr::null_mut());
     }
     for (slot, cell) in STATICS.items.iter().enumerate() {
         let item = cell.as_ptr();
@@ -408,16 +407,12 @@ fn sync_timer() {
             Some(delay) => {
                 // SAFETY: the static timer and DPC, initialised at start.
                 unsafe {
-                    crate::kcore::timer::KeSetTimer(
-                        STATICS.timer.as_ptr(),
-                        delay,
-                        STATICS.dpc.as_ptr(),
-                    )
+                    crate::kcore::timer::set(STATICS.timer.as_ptr(), delay, 0, STATICS.dpc.as_ptr())
                 };
             }
             None => {
                 // SAFETY: the static timer, initialised at start.
-                unsafe { crate::kcore::timer::KeCancelTimer(STATICS.timer.as_ptr()) };
+                unsafe { crate::kcore::timer::cancel(STATICS.timer.as_ptr()) };
             }
         }
         let mut d = DIRTY.lock();

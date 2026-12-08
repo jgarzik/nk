@@ -93,14 +93,10 @@ unsafe fn take(
     crate::kcore::mutex::CriticalRegionGuard,
 )> {
     let crit = crate::kcore::mutex::CriticalRegionGuard::enter();
-    let res = if exclusive {
-        // SAFETY: `resource` is an initialized `ERESOURCE` and `crit` witnesses the critical region.
-        unsafe {
-            crate::executive::resource::ResourceGuard::acquire_exclusive(resource, wait, &crit)
-        }
-    } else {
-        // SAFETY: `resource` is an initialized `ERESOURCE` and `crit` witnesses the critical region.
-        unsafe { crate::executive::resource::ResourceGuard::acquire_shared(resource, wait, &crit) }
+    let shared = (!exclusive).then_some(crate::executive::resource::Shared::Plain);
+    // SAFETY: `resource` is an initialized `ERESOURCE` and `crit` witnesses the critical region.
+    let res = unsafe {
+        crate::executive::resource::ResourceGuard::acquire(resource, wait, shared, &crit)
     }?;
     Some((res, crit))
 }
@@ -369,7 +365,7 @@ unsafe fn write_path(
             let _pg = (!paging.is_null()).then(|| {
                 // SAFETY: `paging` is the live `PagingIoResource` of `h`.
                 unsafe {
-                    crate::executive::resource::ResourceGuard::acquire_exclusive(paging, true, crit)
+                    crate::executive::resource::ResourceGuard::acquire(paging, true, None, crit)
                 }
             });
             // SAFETY: `field` points to a size field inside `h`, protected by `held` and `_pg`.
@@ -387,9 +383,10 @@ unsafe fn write_path(
                     let _pg = (!self.paging.is_null()).then(|| {
                         // SAFETY: `self.paging` is the live `PagingIoResource` under `held`.
                         unsafe {
-                            crate::executive::resource::ResourceGuard::acquire_exclusive(
+                            crate::executive::resource::ResourceGuard::acquire(
                                 self.paging,
                                 true,
+                                None,
                                 self.crit,
                             )
                         }

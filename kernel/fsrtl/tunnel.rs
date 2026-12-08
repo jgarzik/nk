@@ -12,7 +12,7 @@
 #![allow(non_snake_case)]
 
 use super::limits;
-use crate::kcore::mutex::KeInitializeGuardedMutex;
+use crate::kcore::mutex::init_fast_mutex;
 use crate::kcore::time;
 use crate::memory::pool;
 use crate::rtl::counted::RtlCopyUnicodeString;
@@ -94,9 +94,9 @@ pub(crate) unsafe extern "C" fn FsRtlInitializeTunnelCache(cache: *mut TUNNEL) {
     let base = cache.cast::<u8>();
     let mutex = base
         .wrapping_add(core::mem::offset_of!(TUNNEL, Mutex))
-        .cast();
+        .cast::<core::mem::MaybeUninit<nk_ntabi::ke::FAST_MUTEX>>();
     // SAFETY: `cache` is a caller-supplied writable `TUNNEL`.
-    unsafe { KeInitializeGuardedMutex(mutex) };
+    init_fast_mutex(unsafe { &mut *mutex });
     let slot = base
         .wrapping_add(core::mem::offset_of!(TUNNEL, Cache))
         .cast::<*mut core::ffi::c_void>();

@@ -451,14 +451,25 @@ pub(crate) unsafe extern "C" fn RtlPcToFileName(
         reason = "module name length is bounded by NAME_MAX"
     )]
     let byte_len = (name.len() * 2) as u16;
-    let source = UNICODE_STRING {
-        Length: byte_len,
-        MaximumLength: byte_len,
-        Buffer: wide.as_mut_ptr(),
-    };
-    // SAFETY: per the contract for the destination; the source is the
-    // local above.
-    unsafe { super::counted::RtlCopyUnicodeString(file_name, &raw const source) };
+    // SAFETY: caller guarantees `file_name` is a valid `UNICODE_STRING` with `MaximumLength` bytes in `Buffer`.
+    unsafe {
+        let max_len = (&raw const (*file_name).MaximumLength).read_unaligned();
+        let (copy_bytes, terminate) = nk_rtl::counted::copy(byte_len, max_len);
+        let dst = (&raw const (*file_name).Buffer).read_unaligned();
+        (&raw mut (*file_name).Length).write_unaligned(copy_bytes);
+        if !dst.is_null() {
+            if copy_bytes > 0 {
+                crate::arch::bytes::move_(
+                    dst.cast::<u8>(),
+                    wide.as_ptr().cast::<u8>(),
+                    usize::from(copy_bytes),
+                );
+            }
+            if terminate {
+                dst.add(usize::from(copy_bytes) / 2).write_unaligned(0);
+            }
+        }
+    }
     STATUS_SUCCESS
 }
 

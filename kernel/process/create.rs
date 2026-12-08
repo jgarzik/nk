@@ -765,16 +765,7 @@ pub(crate) fn create_user_process<'s>(
         )?;
 
         let child_pid = proc_ref.pid();
-        // SAFETY: `th_ref` is live.
-        let (child_tid, teb_va) = unsafe {
-            let real_tid = crate::kcore::thread::object_field::<[u64; 2]>(
-                th_ref.as_ptr(),
-                nk_ntabi::thread::CID,
-            )
-            .read()[1];
-            let teb = process::PsGetThreadTeb(th_ref.as_ptr());
-            (real_tid as usize, teb)
-        };
+        let (child_tid, teb_va) = (process::thread_tid(&th_ref), process::thread_teb(&th_ref));
 
         if let Some((dst, size, ret_len)) = out_client_id
             && !dst.is_null()

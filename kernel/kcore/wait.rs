@@ -38,15 +38,13 @@ use super::{dpc, irql, thread, time, timer};
 use crate::arch;
 use crate::syscall::capture::PreviousMode;
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicU8, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicI32, AtomicU8, Ordering};
 use nk_kcore::wait::MAXIMUM_WAIT_OBJECTS;
 use nk_ntabi::ke::{
     DISPATCHER_HEADER, EVENT_NOTIFICATION_OBJECT, EVENT_SYNCHRONIZATION_OBJECT, KEVENT, KSEMAPHORE,
-    KWAIT_BLOCK, SEMAPHORE_OBJECT, WAIT_BLOCK_INACTIVE,
+    KWAIT_BLOCK, LIST_ENTRY, SEMAPHORE_OBJECT, WAIT_BLOCK_INACTIVE,
 };
-use nk_ntabi::thread::{
-    ALERTED, MISC_FLAG_ALERTABLE, MISC_FLAGS, TIMER_WAIT_BLOCK, WAIT_IRQL, WAIT_MODE,
-};
+use nk_ntabi::thread::{ALERTED, MISC_FLAG_ALERTABLE, TIMER_WAIT_BLOCK, WAIT_IRQL, WAIT_MODE};
 
 pub(crate) const STATUS_SUCCESS: u32 = 0;
 /// The thread was alerted: an alertable wait returns this.
@@ -111,26 +109,15 @@ unsafe fn withdraw(object: *mut DISPATCHER_HEADER, block: *mut KWAIT_BLOCK) {
 }
 
 /// Whether an alert in `mode` is waiting for `thread`.
-///
-/// # Safety
-/// `thread` is a live thread.
-unsafe fn alerted<'a>(thread: *mut thread::Thread, mode: PreviousMode) -> &'a AtomicU8 {
-    // SAFETY: per the contract: a byte of the thread's block (`mode` is 0 or 1).
+fn alerted(thread: &thread::Thread, mode: PreviousMode) -> &AtomicU8 {
+    // SAFETY: `thread` is a live `SafeBody` `Thread`; `ALERTED + mode` is a
+    // valid byte field (`mode` is 0 or 1).
     unsafe {
         AtomicU8::from_ptr(thread::object_field(
-            thread,
+            core::ptr::from_ref(thread).cast_mut(),
             ALERTED + mode.as_i8() as usize,
         ))
     }
-}
-
-/// The thread's `MiscFlags`.
-///
-/// # Safety
-/// `thread` is a live thread.
-unsafe fn misc_flags<'a>(thread: *mut thread::Thread) -> &'a AtomicU32 {
-    // SAFETY: per the contract: an aligned field of the thread's block.
-    unsafe { AtomicU32::from_ptr(thread::object_field(thread, MISC_FLAGS)) }
 }
 
 /// The running thread begins a wait in `mode` that an alert may end.
@@ -139,41 +126,32 @@ unsafe fn misc_flags<'a>(thread: *mut thread::Thread) -> &'a AtomicU32 {
 /// mode ends a wait of either mode, one made in user mode a user-mode
 /// wait only, as on Windows. Otherwise the thread is marked as
 /// alertable until [`alertable_wait_over`].
-///
-/// # Safety
-/// `me` is the running thread, at `DISPATCH_LEVEL`, its wait begun and
-/// no object lock held.
-unsafe fn alertable_wait_begins(me: *mut thread::Thread, mode: PreviousMode) -> bool {
-    // SAFETY: per the contract; the thread's own lock covers its alert
-    // state.
-    unsafe {
-        let _lock = ObjectLock::take(me.cast());
-        if alerted(me, mode).swap(0, Ordering::Relaxed) != 0
-            || (!mode.is_kernel()
-                && alerted(me, PreviousMode::Kernel).swap(0, Ordering::Relaxed) != 0)
-        {
-            return true;
-        }
-        AtomicU8::from_ptr(thread::object_field::<u8>(me, WAIT_MODE))
-            .store(mode.as_i8() as u8, Ordering::Release);
-        misc_flags(me).fetch_or(MISC_FLAG_ALERTABLE, Ordering::Release);
-        // SeqCst: pairs with `KeInsertQueueApc`'s fence before `interrupt_for_user_apc`.
-        core::sync::atomic::fence(Ordering::SeqCst);
-        false
+fn alertable_wait_begins(me: &thread::Thread, mode: PreviousMode) -> bool {
+    let raw = core::ptr::from_ref(me).cast_mut();
+    // SAFETY: `me` is a live `Thread`; its own `ObjectLock` covers its alert state.
+    let _lock = unsafe { ObjectLock::take(raw.cast()) };
+    if alerted(me, mode).swap(0, Ordering::Relaxed) != 0
+        || (!mode.is_kernel() && alerted(me, PreviousMode::Kernel).swap(0, Ordering::Relaxed) != 0)
+    {
+        return true;
     }
+    // SAFETY: `WAIT_MODE` is an interior-mutable byte field inside `me`.
+    unsafe { AtomicU8::from_ptr(thread::object_field::<u8>(raw, WAIT_MODE)) }
+        .store(mode.as_i8() as u8, Ordering::Release);
+    me.misc_flags()
+        .fetch_or(MISC_FLAG_ALERTABLE, Ordering::Release);
+    // SeqCst: pairs with `KeInsertQueueApc`'s fence before `interrupt_for_user_apc`.
+    core::sync::atomic::fence(Ordering::SeqCst);
+    false
 }
 
 /// The running thread's alertable wait is over: an alert from now on
 /// is kept for its next one.
-///
-/// # Safety
-/// As [`alertable_wait_begins`].
-unsafe fn alertable_wait_over(me: *mut thread::Thread) {
-    // SAFETY: per the contract.
-    unsafe {
-        let _lock = ObjectLock::take(me.cast());
-        misc_flags(me).fetch_and(!MISC_FLAG_ALERTABLE, Ordering::Relaxed);
-    }
+fn alertable_wait_over(me: &thread::Thread) {
+    // SAFETY: `me` is a live `Thread`; its own `ObjectLock` covers its alert state.
+    let _lock = unsafe { ObjectLock::take(core::ptr::from_ref(me).cast_mut().cast()) };
+    me.misc_flags()
+        .fetch_and(!MISC_FLAG_ALERTABLE, Ordering::Relaxed);
 }
 
 /// Interrupt `target` for a newly queued user-mode APC if and only if it is
@@ -195,7 +173,7 @@ pub(super) unsafe fn interrupt_for_user_apc(target: *mut thread::Thread) -> bool
     // SAFETY: per the contract.
     unsafe {
         let _lock = ObjectLock::take(target.cast());
-        let flags = misc_flags(target).load(Ordering::Acquire);
+        let flags = (&*target).misc_flags().load(Ordering::Acquire);
         let wait_mode = AtomicU8::from_ptr(thread::object_field::<u8>(target, WAIT_MODE))
             .load(Ordering::Acquire) as i8;
         if (flags & MISC_FLAG_ALERTABLE) != 0 && wait_mode == nk_ntabi::io::USER_MODE {
@@ -226,19 +204,19 @@ pub(crate) unsafe fn alert(
     // state; a thread claimed asleep is made ready after the lock is
     // dropped, like any waiter.
     unsafe {
+        let th = &*thread;
         let (was, asleep) = {
             let _lock = ObjectLock::take(thread.cast());
-            let waiting = alerted(thread, mode);
+            let waiting = alerted(th, mode);
             if waiting.load(Ordering::Relaxed) != 0 {
                 (true, false)
             } else {
-                let alertable = misc_flags(thread).load(Ordering::Acquire) & MISC_FLAG_ALERTABLE
-                    != 0
+                let alertable = th.misc_flags().load(Ordering::Acquire) & MISC_FLAG_ALERTABLE != 0
                     && raw
                         <= AtomicU8::from_ptr(thread::object_field::<u8>(thread, WAIT_MODE))
                             .load(Ordering::Acquire) as i8;
                 let claimed = if alertable {
-                    (&*thread).wait_register().claim(STATUS_ALERTED)
+                    th.wait_register().claim(STATUS_ALERTED)
                 } else {
                     None
                 };
@@ -410,8 +388,7 @@ pub(crate) unsafe fn wait_objects_as(
         // until a block goes on a list below. Only blocks linked
         // here are looked at again afterwards: the rest of the
         // caller's array is whatever the caller left in it.
-        // SAFETY: `me` is the live running thread.
-        unsafe { set_wait_irql(me, old) };
+        set_wait_irql(&cur, old);
         register.begin();
         // Kernel APCs queued before the wait began, which no waker
         // will now interrupt it for, are delivered first.
@@ -431,8 +408,7 @@ pub(crate) unsafe fn wait_objects_as(
         if let Some(mode) = alert
             && register.status().is_none()
         {
-            // SAFETY: `me` is the running thread at `DISPATCH_LEVEL` with no object lock held.
-            if unsafe { alertable_wait_begins(me, mode) } {
+            if alertable_wait_begins(&cur, mode) {
                 let _ = register.claim_self(STATUS_ALERTED);
             } else if mode.is_user() && !super::apc::user_queue_empty() {
                 super::apc::set_user_pending();
@@ -517,7 +493,7 @@ pub(crate) unsafe fn wait_objects_as(
             // the wait here instead.
             // SAFETY: `my_timer` and `timer_block` belong to the running thread.
             unsafe {
-                timer::KeSetTimer(my_timer, due, core::ptr::null_mut());
+                let _ = timer::set(my_timer, due, 0, core::ptr::null_mut());
                 let header = &raw mut (*my_timer).Header;
                 let lock = ObjectLock::take(header);
                 if lock.signal_state() > 0 {
@@ -549,8 +525,7 @@ pub(crate) unsafe fn wait_objects_as(
             unsafe { withdraw(object, blocks.add(index)) };
         }
         if alert.is_some() {
-            // SAFETY: `me` is the running thread at `DISPATCH_LEVEL`.
-            unsafe { alertable_wait_over(me) };
+            alertable_wait_over(&cur);
         }
         register.finish();
         if status == STATUS_KERNEL_APC {
@@ -586,28 +561,31 @@ pub(crate) unsafe fn wait_objects_as(
 
 /// Record the IRQL the thread's wait was entered at (`WaitIrql`), which
 /// decides whether a kernel APC interrupts it.
-///
-/// # Safety
-/// `me` is the running thread.
-unsafe fn set_wait_irql(me: *mut thread::Thread, level: u8) {
-    // SAFETY: per the contract; a byte other processors read.
-    unsafe { AtomicU8::from_ptr(thread::object_field(me, WAIT_IRQL)) }
-        .store(level, Ordering::Relaxed);
+fn set_wait_irql(me: &thread::Thread, level: u8) {
+    // SAFETY: `me` is a live `Thread`; `WAIT_IRQL` is an interior-mutable byte field.
+    unsafe {
+        AtomicU8::from_ptr(thread::object_field(
+            core::ptr::from_ref(me).cast_mut(),
+            WAIT_IRQL,
+        ))
+    }
+    .store(level, Ordering::Relaxed);
 }
 
 /// Start the running thread's wait blocks off as unlinked. Once per
 /// thread, before its first wait.
-///
-/// # Safety
-/// `thread` is a thread being created.
-pub(crate) unsafe fn init_thread(thread: *mut thread::Thread) {
-    // SAFETY: `thread` is a live `Thread` being initialized.
+pub(crate) fn init_thread(th: &thread::Thread) {
+    // SAFETY: `th` is a newly created `Thread` before its first wait.
     unsafe {
-        let th = &*thread;
         for index in 0..=TIMER_WAIT_BLOCK {
             (&raw mut (*th.wait_block(index)).BlockState).write(WAIT_BLOCK_INACTIVE);
         }
-        timer::KeInitializeTimer(th.timer());
+        timer::initialize(
+            &mut *th
+                .timer()
+                .cast::<core::mem::MaybeUninit<nk_ntabi::ke::KTIMER>>(),
+            0,
+        );
     }
 }
 
@@ -1105,26 +1083,47 @@ pub(crate) unsafe extern "C" fn KeReadStateEvent(event: *mut KEVENT) -> i32 {
     unsafe { read_state_event_raw(event) }
 }
 
+/// Initialize a `KSEMAPHORE` with initial `count` and maximum `limit`.
+pub(crate) fn init_semaphore(
+    semaphore: &mut core::mem::MaybeUninit<KSEMAPHORE>,
+    count: i32,
+    limit: i32,
+) {
+    let dst = semaphore.write(KSEMAPHORE {
+        Header: DISPATCHER_HEADER {
+            Type: AtomicU8::new(SEMAPHORE_OBJECT),
+            TimerControlFlags: 0,
+            Hand: 0,
+            TimerMiscFlags: AtomicU8::new(0),
+            SignalState: AtomicI32::new(count),
+            WaitListHead: LIST_ENTRY {
+                Flink: core::ptr::null_mut(),
+                Blink: core::ptr::null_mut(),
+            },
+        },
+        Limit: limit,
+    });
+    let waiters = &raw mut dst.Header.WaitListHead;
+    dst.Header.WaitListHead.Flink = waiters;
+    dst.Header.WaitListHead.Blink = waiters;
+}
+
 /// [`KeInitializeSemaphore`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-keinitializesemaphore).
 ///
 /// # Safety
 /// `semaphore` points to writable storage for a `KSEMAPHORE`.
+#[deprecated(note = "NT export shim; interior code must call `kcore::wait::init_semaphore`")]
 pub(crate) unsafe extern "C" fn KeInitializeSemaphore(
     semaphore: *mut KSEMAPHORE,
     count: i32,
     limit: i32,
 ) {
     // SAFETY: per the contract.
-    unsafe {
-        let header = &raw mut (*semaphore).Header;
-        header
-            .cast::<u8>()
-            .write_bytes(0, size_of::<DISPATCHER_HEADER>());
-        (*header).Type.store(SEMAPHORE_OBJECT, Ordering::Relaxed);
-        (*header).SignalState.store(count, Ordering::Relaxed);
-        object::init_wait_list(header);
-        (&raw mut (*semaphore).Limit).write(limit);
-    }
+    init_semaphore(
+        unsafe { &mut *semaphore.cast::<core::mem::MaybeUninit<KSEMAPHORE>>() },
+        count,
+        limit,
+    );
 }
 
 /// [`KeReleaseSemaphore`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kereleasesemaphore).
@@ -1134,6 +1133,7 @@ pub(crate) unsafe extern "C" fn KeInitializeSemaphore(
 ///
 /// # Safety
 /// `semaphore` is a live, initialised `KSEMAPHORE`.
+#[deprecated(note = "NT export shim; interior code must call `kcore::wait::try_release_semaphore`")]
 pub(crate) unsafe extern "C" fn KeReleaseSemaphore(
     semaphore: *mut KSEMAPHORE,
     _increment: i32,
@@ -1241,6 +1241,7 @@ pub(crate) unsafe extern "C" fn KeWaitForSingleObject(
 /// `object` points to `count` pointers to live dispatcher objects that
 /// stay valid until this returns; `timeout` is null or points to a due
 /// time; `wait_block_array` is null or has room for `count` wait blocks.
+#[deprecated(note = "NT export shim; interior code must call `kcore::wait::wait_objects_as`")]
 pub(crate) unsafe extern "C" fn KeWaitForMultipleObjects(
     count: u32,
     object: *const *mut c_void,
@@ -1258,25 +1259,29 @@ pub(crate) unsafe extern "C" fn KeWaitForMultipleObjects(
         ));
     }
     let mut objects = [core::ptr::null_mut::<DISPATCHER_HEADER>(); MAXIMUM_WAIT_OBJECTS];
+    let all = wait_type == u32::from(WAIT_ALL);
     // SAFETY: per the contract.
     unsafe {
         for (index, slot) in objects.iter_mut().enumerate().take(count) {
             *slot = object.add(index).read_unaligned().cast();
         }
-        let objects = &objects[..count];
-        let all = wait_type == u32::from(WAIT_ALL);
-        if all && nk_kcore::wait::repeated(objects) {
-            // One object twice can never be taken twice at once.
+        if all && nk_kcore::wait::repeated(&objects[..count]) {
             return nk_ntabi::status::STATUS_INVALID_PARAMETER;
         }
+        let timeout = (!timeout.is_null()).then(|| timeout.read_unaligned());
         let blocks = if wait_block_array.is_null() {
             thread::CurrentThread::current().wait_block(0)
         } else {
             wait_block_array
         };
-        let timeout = (!timeout.is_null()).then(|| timeout.read_unaligned());
-        let mode = PreviousMode::from_raw(wait_mode);
-        wait_objects_as(objects, all, timeout, blocks, mode, alertable != 0) as i32
+        wait_objects_as(
+            &objects[..count],
+            all,
+            timeout,
+            blocks,
+            PreviousMode::from_raw(wait_mode),
+            alertable != 0,
+        ) as i32
     }
 }
 
@@ -1339,7 +1344,7 @@ mod embedded_tests {
     use super::super::{pcr, smp};
     use crate::test::Slot;
     use core::mem::MaybeUninit;
-    use core::sync::atomic::{AtomicBool, AtomicU64};
+    use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
     use nk_kcore::TIME_INCREMENT;
 
     static EVENT: Slot<KEVENT> = Slot::new();
@@ -1909,10 +1914,10 @@ mod embedded_tests {
             // With an empty user APC queue, `interrupt_for_user_apc` must NOT
             // claim an alertable UserMode wait or mark user APCs pending.
             reg.begin();
-            let _ = alertable_wait_begins(me, PreviousMode::User);
+            let _ = alertable_wait_begins(&cur, PreviousMode::User);
             let _ = interrupt_for_user_apc(me);
             let empty_unclaimed = reg.status().is_none() && !crate::kcore::apc::user_pending();
-            alertable_wait_over(me);
+            alertable_wait_over(&cur);
             reg.finish();
 
             // Queue a user APC while non-alertable, then verify `interrupt_for_user_apc`
@@ -1925,10 +1930,10 @@ mod embedded_tests {
                 0,
             ) != 0;
             reg.begin();
-            let _ = alertable_wait_begins(me, PreviousMode::Kernel);
+            let _ = alertable_wait_begins(&cur, PreviousMode::Kernel);
             let _ = interrupt_for_user_apc(me);
             let kern_alert_unclaimed = reg.status().is_none();
-            alertable_wait_over(me);
+            alertable_wait_over(&cur);
 
             let _ = interrupt_for_user_apc(me);
             let non_alert_unclaimed = reg.status().is_none();
@@ -1936,19 +1941,19 @@ mod embedded_tests {
             // If another waker already claimed the wait register before
             // `alertable_wait_over`, `interrupt_for_user_apc` loses the claim
             // race and must NOT spuriously set `UserApcPendingAll`.
-            let _ = alertable_wait_begins(me, PreviousMode::User);
+            let _ = alertable_wait_begins(&cur, PreviousMode::User);
             let _ = reg.claim_self(0);
             let _ = interrupt_for_user_apc(me);
             let lost_race_not_pending = !crate::kcore::apc::user_pending();
-            alertable_wait_over(me);
+            alertable_wait_over(&cur);
             reg.finish();
 
             reg.begin();
-            let _ = alertable_wait_begins(me, PreviousMode::User);
+            let _ = alertable_wait_begins(&cur, PreviousMode::User);
             let _ = interrupt_for_user_apc(me);
             let user_alert_claimed = reg.status() == Some(nk_ntabi::status::STATUS_USER_APC as u32)
                 && crate::kcore::apc::user_pending();
-            alertable_wait_over(me);
+            alertable_wait_over(&cur);
             reg.finish();
 
             // Remove the queued user APC and clear pending; a subsequent
@@ -1959,10 +1964,10 @@ mod embedded_tests {
             let _ = crate::kcore::apc::pop_user_apc();
             let old2 = irql::raise_to(irql::DISPATCH_LEVEL);
             reg.begin();
-            let _ = alertable_wait_begins(me, PreviousMode::User);
+            let _ = alertable_wait_begins(&cur, PreviousMode::User);
             let _ = interrupt_for_user_apc(me);
             let removed_unclaimed = reg.status().is_none() && !crate::kcore::apc::user_pending();
-            alertable_wait_over(me);
+            alertable_wait_over(&cur);
             reg.finish();
             drop(old2);
             // Clear pending if anything lingered before returning.

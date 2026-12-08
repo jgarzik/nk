@@ -2450,23 +2450,22 @@ fn finish(irp: CompletingIrp, priority_boost: i8) {
         {
             let apc =
                 core::ptr::addr_of_mut!((*priv_block).deferred.apc).cast::<nk_ntabi::ke::KAPC>();
-            kcore::apc::KeInitializeApc(
+            kcore::apc::initialize_apc(
                 apc,
                 thread,
                 u32::from(apc_env),
                 Some(iop_complete_request),
                 Some(iop_complete_rundown),
                 None,
-                KERNEL_MODE,
+                crate::syscall::capture::PreviousMode::Kernel,
                 raw_irp.cast(),
             );
-            if kcore::apc::KeInsertQueueApc(
+            if kcore::apc::insert_queue_apc(
                 apc,
                 raw_irp.cast(),
                 core::ptr::null_mut(),
                 i32::from(priority_boost),
-            ) != 0
-            {
+            ) {
                 irp.leave_for_requestor();
                 return;
             }
@@ -3320,6 +3319,17 @@ pub(crate) extern "C" fn PoStartNextPowerIrp(_irp: *mut IRP) {}
 // ATOMIC(lock): global driver-visible IRP cancel spin lock (IoAcquireCancelSpinLock)
 static CANCEL_LOCK: nk_ntabi::ke::KSPIN_LOCK = nk_ntabi::ke::KSPIN_LOCK::new(0);
 
+/// Acquire the global IRP cancel spin lock, raising IRQL to at least
+/// `DISPATCH_LEVEL` and returning the prior IRQL.
+pub(crate) fn acquire_cancel_lock() -> u8 {
+    kcore::kspin::acquire_global(&CANCEL_LOCK)
+}
+
+/// Release the global IRP cancel spin lock and restore `irql`.
+pub(crate) fn release_cancel_lock(irql: u8) {
+    kcore::kspin::release_global(&CANCEL_LOCK, irql, "the cancel spin lock");
+}
+
 /// [`IoAcquireCancelSpinLock`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-ioacquirecancelspinlock):
 /// take the cancel lock, raising the IRQL to `DISPATCH_LEVEL`; the level
 /// before goes to `*irql`.
@@ -3327,7 +3337,7 @@ static CANCEL_LOCK: nk_ntabi::ke::KSPIN_LOCK = nk_ntabi::ke::KSPIN_LOCK::new(0);
 /// # Safety
 /// `irql` points to room for a `KIRQL`.
 pub(crate) unsafe extern "C" fn IoAcquireCancelSpinLock(irql: *mut u8) {
-    let old = kcore::kspin::acquire_global(&CANCEL_LOCK);
+    let old = acquire_cancel_lock();
     // SAFETY: per the contract.
     unsafe { irql.write(old) };
 }
@@ -3335,7 +3345,7 @@ pub(crate) unsafe extern "C" fn IoAcquireCancelSpinLock(irql: *mut u8) {
 /// [`IoReleaseCancelSpinLock`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-ioreleasecancelspinlock):
 /// release the cancel lock and set the IRQL to `irql`.
 pub(crate) extern "C" fn IoReleaseCancelSpinLock(irql: u8) {
-    kcore::kspin::release_global(&CANCEL_LOCK, irql, "the cancel spin lock");
+    release_cancel_lock(irql);
 }
 
 /// Scoped RAII guard and witness for the global IRP cancel spin lock
@@ -3352,11 +3362,8 @@ pub(crate) struct CancelLock {
 impl CancelLock {
     /// Acquire the global cancel spin lock, raising IRQL to `DISPATCH_LEVEL`.
     pub(crate) fn acquire() -> Self {
-        let mut old_irql = 0u8;
-        // SAFETY: `old_irql` is a local writable byte.
-        unsafe { IoAcquireCancelSpinLock(&raw mut old_irql) };
         Self {
-            old_irql,
+            old_irql: acquire_cancel_lock(),
             _not_send: core::marker::PhantomData,
         }
     }
@@ -3384,7 +3391,7 @@ impl CancelLock {
 
 impl Drop for CancelLock {
     fn drop(&mut self) {
-        IoReleaseCancelSpinLock(self.old_irql);
+        release_cancel_lock(self.old_irql);
     }
 }
 

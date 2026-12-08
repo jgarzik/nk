@@ -1199,8 +1199,7 @@ impl CurrentThread {
         crate::object::object::ObRef<crate::security::token::TokenBody>,
         u32,
     )> {
-        // SAFETY: `self` witnesses the live currently executing thread.
-        let worn = unsafe { crate::security::impersonate::reference(self.ptr()) }?;
+        let worn = crate::security::impersonate::reference(&self)?;
         Some((worn.token, worn.level))
     }
 
@@ -1301,13 +1300,6 @@ pub(crate) unsafe fn with_kernel_previous_mode<R>(work: impl FnOnce() -> R) -> R
     // SAFETY: paired with `RestoreMode` drop on both normal return and SEH unwind.
     let saved = unsafe { set_previous_mode(crate::syscall::capture::PreviousMode::Kernel) };
     super::seh::drop_on_unwind(RestoreMode(saved), |_| work())
-}
-
-/// [`ExGetPreviousMode`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exgetpreviousmode):
-/// the current thread's `KTHREAD.PreviousMode`.
-#[allow(non_snake_case)]
-pub(crate) extern "C" fn ExGetPreviousMode() -> i8 {
-    previous_mode().as_i8()
 }
 
 #[cfg(feature = "selftest")]
@@ -1671,7 +1663,7 @@ fn allocate(
                 th.atomic_u32(layout::field::MISC_FLAGS)
                     .store(layout::MISC_FLAG_SYSTEM_THREAD, Ordering::Relaxed);
                 super::apc::init_thread(thread);
-                super::wait::init_thread(thread);
+                super::wait::init_thread(th);
                 super::mutex::init_thread(thread);
                 field::<u8>(thread, 0).write(layout::THREAD_OBJECT);
                 th.field_ptr(layout::field::INITIAL_STACK)
@@ -2026,13 +2018,7 @@ pub(crate) unsafe extern "C" fn KeExpandKernelStackAndCallout(
     // at `DISPATCH_LEVEL` run on the current stack instead of failing with
     // `STATUS_INVALID_PARAMETER_4`.
     unsafe {
-        super::expand::KeExpandKernelStackAndCalloutEx(
-            func,
-            parameter,
-            size,
-            wait,
-            core::ptr::null_mut(),
-        )
+        super::expand::expand_and_callout_ex(func, parameter, size, wait, core::ptr::null_mut())
     }
 }
 
@@ -3114,63 +3100,15 @@ fn set_affinity(affinity: u64, ideal: Option<u32>, old: u8) {
     unsafe { arch::set_irql(old) };
 }
 
-/// [`KeSetSystemAffinityThread`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kesetsystemaffinitythread):
-/// restrict the calling thread to the processors in group 0 named by `affinity`.
-#[allow(non_snake_case)]
-pub(crate) extern "C" fn KeSetSystemAffinityThread(affinity: usize) {
-    let mut group_affinity = GROUP_AFFINITY {
-        Mask: affinity,
-        Group: 0,
-        Reserved: [0; 3],
-    };
-    // SAFETY: local `GROUP_AFFINITY`, null `previous`.
-    unsafe { KeSetSystemGroupAffinityThread(&raw mut group_affinity, core::ptr::null_mut()) };
-}
-
-/// [`KeRevertToUserAffinityThread`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kereverttouseraffinitythread):
-/// restore the calling thread's user affinity after `KeSetSystemAffinityThread`.
-#[allow(non_snake_case)]
-pub(crate) extern "C" fn KeRevertToUserAffinityThread() {
-    let mut zero = GROUP_AFFINITY {
-        Mask: 0,
-        Group: 0,
-        Reserved: [0; 3],
-    };
-    // SAFETY: local zeroed `GROUP_AFFINITY` tells `KeRevertToUserGroupAffinityThread`
-    // to revert to the thread's original user affinity.
-    unsafe { KeRevertToUserGroupAffinityThread(&raw mut zero) };
-}
-
-/// [`KeSetSystemGroupAffinityThread`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kesetsystemgroupaffinitythread):
-/// have the calling thread run on the processors of `affinity` only,
-/// and say what system affinity it had before: none, a mask of zero,
-/// if it was running with its own.
-///
-/// As the pinned kernel does it: the caller's mask is cut down to the
-/// running processors; an affinity that names none, another group or
-/// has a reserved field set changes no affinity, but the thread still
-/// counts as in system affinity afterwards.
-///
-/// # Safety
-/// `affinity` is readable and writable; `previous` is null or
-/// writable.
-#[allow(non_snake_case)]
-pub(crate) unsafe extern "C" fn KeSetSystemGroupAffinityThread(
-    affinity: *mut GROUP_AFFINITY,
-    previous: *mut GROUP_AFFINITY,
-) {
-    // SAFETY: per the contract.
-    let given = unsafe { affinity.read_unaligned() };
+/// Restrict the calling thread's system affinity to `given`, returning
+/// `(effective_mask, previous_affinity)`.
+pub(crate) fn set_system_group_affinity(given: GROUP_AFFINITY) -> (Option<u64>, GROUP_AFFINITY) {
     let new = sched::system_affinity(
         given.Mask as u64,
         given.Group,
         given.Reserved,
         super::smp::online(),
     );
-    if let Some(mask) = new {
-        // SAFETY: per the contract.
-        unsafe { (&raw mut (*affinity).Mask).write_unaligned(mask as usize) };
-    }
     let old = hold_processor("KeSetSystemGroupAffinityThread");
     let me = current();
     // SAFETY: the running thread.
@@ -3194,27 +3132,16 @@ pub(crate) unsafe extern "C" fn KeSetSystemGroupAffinityThread(
         // SAFETY: restoring IRQL saved by `hold_processor` when affinity did not change.
         None => unsafe { arch::set_irql(old) },
     }
-    if !previous.is_null() {
-        // SAFETY: per the contract.
-        unsafe { previous.write_unaligned(before) };
-    }
+    (new, before)
 }
 
-/// [`KeRevertToUserGroupAffinityThread`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kereverttousergroupaffinitythread):
-/// put the calling thread's affinity back to what
-/// `KeSetSystemGroupAffinityThread` said it was before: its own, for a
-/// mask of zero, or that system affinity (`sched::revert_affinity`).
-///
-/// # Safety
-/// `previous` is readable and writable.
-#[allow(non_snake_case)]
-pub(crate) unsafe extern "C" fn KeRevertToUserGroupAffinityThread(previous: *mut GROUP_AFFINITY) {
+/// Restore the calling thread's affinity to `given` (zero mask reverts to
+/// user affinity), returning the effective mask if a system affinity was restored.
+pub(crate) fn revert_to_user_group_affinity(given: GROUP_AFFINITY) -> Option<u64> {
     let me = current();
     let active =
         // SAFETY: the running thread.
         unsafe { &*me }.misc_flags().load(Ordering::Acquire) & layout::MISC_FLAG_SYSTEM_AFFINITY_ACTIVE != 0;
-    // SAFETY: per the contract.
-    let given = unsafe { previous.read_unaligned() };
     let revert = sched::revert_affinity(
         active,
         given.Mask as u64,
@@ -3223,7 +3150,7 @@ pub(crate) unsafe extern "C" fn KeRevertToUserGroupAffinityThread(previous: *mut
         super::smp::online(),
     );
     match revert {
-        sched::Revert::Nothing => {}
+        sched::Revert::Nothing => None,
         sched::Revert::ToUser => {
             let old = hold_processor("KeRevertToUserGroupAffinityThread");
             // SAFETY: the running thread.
@@ -3239,14 +3166,90 @@ pub(crate) unsafe extern "C" fn KeRevertToUserGroupAffinityThread(previous: *mut
                 )
             };
             set_affinity(own, Some(ideal), old);
+            None
         }
         sched::Revert::To(mask) => {
-            // SAFETY: per the contract: as Windows cuts the caller's
-            // mask down to the running processors.
-            unsafe { (&raw mut (*previous).Mask).write_unaligned(mask as usize) };
             let old = hold_processor("KeRevertToUserGroupAffinityThread");
             set_affinity(mask, None, old);
+            Some(mask)
         }
+    }
+}
+
+/// [`KeSetSystemAffinityThread`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kesetsystemaffinitythread):
+/// restrict the calling thread to the processors in group 0 named by `affinity`.
+#[allow(non_snake_case)]
+pub(crate) extern "C" fn KeSetSystemAffinityThread(affinity: usize) {
+    let _ = set_system_group_affinity(GROUP_AFFINITY {
+        Mask: affinity,
+        Group: 0,
+        Reserved: [0; 3],
+    });
+}
+
+/// [`KeRevertToUserAffinityThread`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kereverttouseraffinitythread):
+/// restore the calling thread's user affinity after `KeSetSystemAffinityThread`.
+#[allow(non_snake_case)]
+pub(crate) extern "C" fn KeRevertToUserAffinityThread() {
+    let _ = revert_to_user_group_affinity(GROUP_AFFINITY {
+        Mask: 0,
+        Group: 0,
+        Reserved: [0; 3],
+    });
+}
+
+/// [`KeSetSystemGroupAffinityThread`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kesetsystemgroupaffinitythread):
+/// have the calling thread run on the processors of `affinity` only,
+/// and say what system affinity it had before: none, a mask of zero,
+/// if it was running with its own.
+///
+/// As the pinned kernel does it: the caller's mask is cut down to the
+/// running processors; an affinity that names none, another group or
+/// has a reserved field set changes no affinity, but the thread still
+/// counts as in system affinity afterwards.
+///
+/// # Safety
+/// `affinity` is readable and writable; `previous` is null or
+/// writable.
+#[allow(non_snake_case)]
+#[deprecated(
+    note = "NT export shim; interior code must call `kcore::thread::set_system_group_affinity`"
+)]
+pub(crate) unsafe extern "C" fn KeSetSystemGroupAffinityThread(
+    affinity: *mut GROUP_AFFINITY,
+    previous: *mut GROUP_AFFINITY,
+) {
+    // SAFETY: per the contract.
+    let given = unsafe { affinity.read_unaligned() };
+    let (new, before) = set_system_group_affinity(given);
+    if let Some(mask) = new {
+        // SAFETY: per the contract.
+        unsafe { (&raw mut (*affinity).Mask).write_unaligned(mask as usize) };
+    }
+    if !previous.is_null() {
+        // SAFETY: per the contract.
+        unsafe { previous.write_unaligned(before) };
+    }
+}
+
+/// [`KeRevertToUserGroupAffinityThread`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kereverttousergroupaffinitythread):
+/// put the calling thread's affinity back to what
+/// `KeSetSystemGroupAffinityThread` said it was before: its own, for a
+/// mask of zero, or that system affinity (`sched::revert_affinity`).
+///
+/// # Safety
+/// `previous` is readable and writable.
+#[allow(non_snake_case)]
+#[deprecated(
+    note = "NT export shim; interior code must call `kcore::thread::revert_to_user_group_affinity`"
+)]
+pub(crate) unsafe extern "C" fn KeRevertToUserGroupAffinityThread(previous: *mut GROUP_AFFINITY) {
+    // SAFETY: per the contract.
+    let given = unsafe { previous.read_unaligned() };
+    if let Some(mask) = revert_to_user_group_affinity(given) {
+        // SAFETY: per the contract: as Windows cuts the caller's
+        // mask down to the running processors.
+        unsafe { (&raw mut (*previous).Mask).write_unaligned(mask as usize) };
     }
 }
 
@@ -3505,17 +3508,6 @@ pub(crate) unsafe extern "C" fn KeQueryPriorityThread(thread: *mut Thread) -> i3
     }
     // SAFETY: caller guarantees `thread` is a live `Thread`.
     i32::from(unsafe { &*thread }.priority() as i8)
-}
-
-/// `KeQueryEffectivePriorityThread`: return the thread's effective scheduling
-/// priority (`fvevol.sys`).
-///
-/// # Safety
-/// `thread` is a live `KTHREAD`/`ETHREAD`.
-#[allow(non_snake_case)]
-pub(crate) unsafe extern "C" fn KeQueryEffectivePriorityThread(thread: *mut Thread) -> i32 {
-    // SAFETY: caller guarantees `thread` is a live `Thread`.
-    unsafe { KeQueryPriorityThread(thread) }
 }
 
 /// `KeSetActualBasePriorityThread`: set a thread's base and current priority,

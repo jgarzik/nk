@@ -27,7 +27,7 @@ use super::seh::{self, Guard, Unhandled};
 use super::{dpc, timer};
 use core::ffi::c_void;
 use core::mem::{offset_of, size_of};
-use nk_ntabi::ke::{KDPC, KTIMER, KTIMER2, TIMER_SYNCHRONIZATION_OBJECT};
+use nk_ntabi::ke::{KDPC, KTIMER, KTIMER2};
 
 /// `KE_TIMER2_NOTIFICATION`... the attribute bit, shared with
 /// `EX_TIMER_NOTIFICATION`, that makes a timer stay signalled until it
@@ -79,6 +79,29 @@ unsafe extern "C" fn expired(
     }
 }
 
+/// Initialize `timer` as a `KTIMER2` with optional `callback(timer, context)`
+/// and `attributes`.
+///
+/// # Safety
+/// `timer` is writable; `callback` is null or valid to call until cancelled.
+pub(crate) unsafe fn initialize(
+    timer: *mut KTIMER2,
+    callback: *mut c_void,
+    context: *mut c_void,
+    attributes: u32,
+) {
+    let timer = timer.cast::<Timer2>();
+    // SAFETY: caller guarantees `timer` is writable; `Timer2` fits a `KTIMER2`.
+    unsafe {
+        timer::initialize(
+            &mut *(&raw mut (*timer).timer).cast::<core::mem::MaybeUninit<KTIMER>>(),
+            u32::from(attributes & NOTIFICATION == 0),
+        );
+        dpc::initialize(&raw mut (*timer).dpc, Some(expired), callback);
+        (&raw mut (*timer).context).write(context);
+    }
+}
+
 /// `KeInitializeTimer2`: make the driver's storage a timer that calls
 /// `callback(timer, context)` at `DISPATCH_LEVEL` when it expires. The
 /// attributes are `ExAllocateTimer`'s; all but the notification bit ask
@@ -87,24 +110,39 @@ unsafe extern "C" fn expired(
 /// # Safety
 /// `timer` is writable; `callback` is null or may be called so until
 /// the timer is cancelled for good.
+#[deprecated(note = "NT export shim; interior code must call `kcore::timer2::initialize`")]
 pub(crate) unsafe extern "C" fn KeInitializeTimer2(
     timer: *mut KTIMER2,
     callback: *mut c_void,
     context: *mut c_void,
     attributes: u32,
 ) {
+    // SAFETY: per the contract.
+    unsafe { initialize(timer, callback, context, attributes) };
+}
+
+/// Arm `timer` (`KTIMER2`) for `due_time` and `period` (in 100 ns units).
+///
+/// # Safety
+/// `timer` was initialized by [`initialize`] and stays valid while pending.
+pub(crate) unsafe fn set(timer: *mut KTIMER2, due_time: i64, period: i64) -> bool {
+    let Ok(period_ms) = nk_executive::timer::period_ms(period) else {
+        crate::debug::bugcheck(format_args!(
+            "KeSetTimer2: a period of {period} is negative or more than MAXLONG"
+        ));
+    };
     let timer = timer.cast::<Timer2>();
-    // SAFETY: per the contract; `Timer2` fits a `KTIMER2`.
+    // SAFETY: caller guarantees `timer` was initialized by `initialize` and stays live.
+    // When no callback was registered (`UserTimer2` and callback-less `KTIMER2`), pass a
+    // null DPC so `ke::timer::expire` never touches `(*timer).dpc` after releasing the
+    // timer's lock, allowing `ke::timer::cancel_and_settle` to retire the object safely.
     unsafe {
-        timer::KeInitializeTimer(&raw mut (*timer).timer);
-        if attributes & NOTIFICATION == 0 {
-            (*timer).timer.Header.Type.store(
-                TIMER_SYNCHRONIZATION_OBJECT,
-                core::sync::atomic::Ordering::Relaxed,
-            );
-        }
-        dpc::KeInitializeDpc(&raw mut (*timer).dpc, Some(expired), callback);
-        (&raw mut (*timer).context).write(context);
+        let dpc = if (&raw const (*timer).dpc.DeferredContext).read().is_null() {
+            core::ptr::null_mut()
+        } else {
+            &raw mut (*timer).dpc
+        };
+        timer::set(&raw mut (*timer).timer, due_time, period_ms, dpc)
     }
 }
 
@@ -117,30 +155,24 @@ pub(crate) unsafe extern "C" fn KeInitializeTimer2(
 /// # Safety
 /// `timer` was set up by `KeInitializeTimer2` and stays valid while it
 /// can fire.
+#[deprecated(note = "NT export shim; interior code must call `kcore::timer2::set`")]
 pub(crate) unsafe extern "C" fn KeSetTimer2(
     timer: *mut KTIMER2,
     due_time: i64,
     period: i64,
     _parameters: *mut c_void,
 ) -> u8 {
-    let Ok(period_ms) = nk_executive::timer::period_ms(period) else {
-        crate::debug::bugcheck(format_args!(
-            "KeSetTimer2: a period of {period} is negative or more than MAXLONG"
-        ));
-    };
-    let timer = timer.cast::<Timer2>();
-    // SAFETY: per the contract. When no callback was registered (`UserTimer2`
-    // and callback-less `KTIMER2`), pass a null DPC so `ke::timer::expire`
-    // never touches `(*timer).dpc` after releasing the timer's lock, allowing
-    // `ke::timer::cancel_and_settle` to retire the object safely.
-    unsafe {
-        let dpc = if (&raw const (*timer).dpc.DeferredContext).read().is_null() {
-            core::ptr::null_mut()
-        } else {
-            &raw mut (*timer).dpc
-        };
-        timer::KeSetTimerEx(&raw mut (*timer).timer, due_time, period_ms, dpc)
-    }
+    // SAFETY: per the contract.
+    u8::from(unsafe { set(timer, due_time, period) })
+}
+
+/// Cancel `timer` (`KTIMER2`), returning whether it was set.
+///
+/// # Safety
+/// `timer` was initialized by [`initialize`].
+pub(crate) unsafe fn cancel(timer: *mut KTIMER2) -> bool {
+    // SAFETY: caller guarantees `timer` was initialized by `initialize`.
+    unsafe { timer::cancel(timer.cast()) }
 }
 
 /// `KeCancelTimer2`: returns whether the timer was set. A callback
@@ -148,15 +180,17 @@ pub(crate) unsafe extern "C" fn KeSetTimer2(
 ///
 /// # Safety
 /// `timer` was set up by `KeInitializeTimer2`.
+#[deprecated(note = "NT export shim; interior code must call `kcore::timer2::cancel`")]
 pub(crate) unsafe extern "C" fn KeCancelTimer2(
     timer: *mut KTIMER2,
     _parameters: *mut c_void,
 ) -> u8 {
     // SAFETY: per the contract.
-    unsafe { timer::KeCancelTimer(timer.cast()) }
+    u8::from(unsafe { cancel(timer) })
 }
 
 #[cfg(feature = "selftest")]
+#[allow(deprecated)]
 /// A timer in a driver's storage calls its callback with the timer and
 /// its context, once and periodically, and a cancelled one does not.
 /// Returns the callbacks counted.

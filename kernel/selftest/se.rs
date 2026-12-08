@@ -106,7 +106,7 @@ fn well_known() -> Result<(), &'static str> {
         }
         audit::SeAuditFipsCryptoSelftests(1);
         let mut gen_close = 1u8;
-        audit::SeOpenObjectAuditAlarmForNonObObject(
+        audit::SeOpenObjectAuditAlarm(
             core::ptr::null(),
             core::ptr::null_mut(),
             core::ptr::null(),

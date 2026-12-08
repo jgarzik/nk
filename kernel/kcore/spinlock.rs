@@ -733,8 +733,8 @@ mod embedded_tests {
         // SAFETY: static storage for a `KDPC` that is not queued.
         unsafe {
             let dpc = FLOOD_DPC.0.get().cast::<KDPC>();
-            super::super::dpc::KeInitializeDpc(dpc, Some(flood), core::ptr::null_mut());
-            super::super::dpc::KeInsertQueueDpc(dpc, core::ptr::null_mut(), core::ptr::null_mut());
+            super::super::dpc::initialize(dpc, Some(flood), core::ptr::null_mut());
+            super::super::dpc::insert_queue(dpc, core::ptr::null_mut(), core::ptr::null_mut());
         }
     }
 

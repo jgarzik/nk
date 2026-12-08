@@ -104,7 +104,8 @@ fn process_server_silo(routine: &str) -> *mut c_void {
 /// the silo the calling thread is attached to, or else the silo of its
 /// process's job. The System process is in no job, so that is the host
 /// silo: null.
-pub(crate) extern "C" fn PsGetCurrentSilo() -> *mut c_void {
+/// Return the current thread's active silo (null for the host silo).
+pub(crate) fn current_silo() -> *mut c_void {
     // SAFETY: as in `PsAttachSiloToCurrentThread`.
     let silo = unsafe { attached().read() };
     if silo.addr() != THREAD_NOT_ATTACHED {
@@ -113,6 +114,12 @@ pub(crate) extern "C" fn PsGetCurrentSilo() -> *mut c_void {
     // NK implements regular job objects (`EPROCESS.Job`), not container silos;
     // processes in a regular job belong to the host silo (null).
     core::ptr::null_mut()
+}
+
+/// `PsGetCurrentSilo`: return the current thread's active silo (null for host).
+#[deprecated(note = "NT export shim; interior code must call `process::silo::current_silo`")]
+pub(crate) extern "C" fn PsGetCurrentSilo() -> *mut c_void {
+    current_silo()
 }
 
 /// [`PsGetCurrentServerSilo`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-psgetcurrentserversilo):
@@ -198,16 +205,6 @@ pub(crate) unsafe extern "C" fn PsGetJobSilo(job: *mut c_void, silo: *mut *mut c
         unsafe { silo.write_unaligned(core::ptr::null_mut()) };
     }
     STATUS_SUCCESS
-}
-
-/// `PsGetJobSessionId`: return the session ID associated with `job`
-/// (`u32::MAX` for null).
-///
-/// # Safety
-/// `job` is null or a live `Job` (`EJOB`).
-pub(crate) unsafe extern "C" fn PsGetJobSessionId(job: *mut super::job::Job) -> u32 {
-    // SAFETY: per the contract.
-    unsafe { super::job::PsGetJobSessionId(job) }
 }
 
 /// `PsGetJobServerSilo`: the server silo a job belongs to (always null = host
@@ -607,8 +604,7 @@ static MONITORS: RankedMutex = RankedMutex::new_uninit(PassiveRank::SiloMonitors
 
 /// Make the monitors' mutex. Once, before the first driver.
 pub(crate) fn init() {
-    // SAFETY: static storage for a mutex nothing has yet.
-    unsafe { MONITORS.init() };
+    MONITORS.init();
 }
 
 /// Call a monitor's callback for the host silo while the caller holds
@@ -659,7 +655,7 @@ pub(crate) unsafe extern "C" fn PsRegisterSiloMonitor(
     if version == 0 || !named || (create == 0 && terminate == 0) {
         return STATUS_INVALID_PARAMETER;
     }
-    if PsIsHostSilo(PsGetCurrentSilo()) == 0 {
+    if !current_silo().is_null() {
         return STATUS_PRIVILEGE_NOT_HELD;
     }
     let new = pool::alloc(size_of::<Monitor>(), MONITOR_TAG).cast::<Monitor>();
@@ -809,6 +805,7 @@ pub(crate) extern "C" fn IoGetSiloParameters(
 // ---- tests --------------------------------------------------------------
 
 #[cfg(feature = "selftest")]
+#[allow(deprecated)]
 mod embedded_tests {
     use super::*;
     use crate::kcore::{mutex, wait};

@@ -327,7 +327,7 @@ pub(crate) unsafe extern "C" fn IoGetDeviceNumaNode(
     if device.is_null() || node::get(device as usize).is_none() {
         return STATUS_INVALID_PARAMETER;
     }
-    if crate::kcore::smp::KeQueryHighestNodeNumber() != 0 {
+    if crate::kcore::smp::highest_node_number() != 0 {
         return STATUS_NOT_FOUND;
     }
     // SAFETY: per the contract.

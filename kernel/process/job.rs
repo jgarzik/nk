@@ -355,7 +355,7 @@ pub(crate) unsafe extern "C" fn deleted(body: *mut c_void) {
     unsafe {
         crate::process::silo::clear_properties(body.addr());
         let job = body.cast::<Job>();
-        let _ = crate::executive::resource::ExDeleteResourceLite((*job).job_lock.as_ptr());
+        let _ = crate::executive::resource::delete((*job).job_lock.as_ptr());
         core::ptr::drop_in_place(job);
     }
 }
