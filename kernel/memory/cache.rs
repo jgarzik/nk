@@ -90,10 +90,9 @@ fn slot_index(va: u64) -> usize {
 fn entry(va: u64) -> &'static AtomicU64 {
     let table = Pa::new(TABLES[slot_index(va) / SLOTS_PER_TABLE].load(Ordering::Acquire));
     let index = (va >> 12 & 511) as usize;
-    // SAFETY: the table was made when the slot was reserved and is
-    // never freed; it is in the direct map; entries are read and written
-    // as atomics.
-    unsafe { AtomicU64::from_ptr(super::phys_to_virt(table).cast::<u64>().add(index)) }
+    // SAFETY: `table` is a live page-table frame in the direct map, `index < 512`,
+    // and entries are accessed atomically for the lifetime of the kernel.
+    unsafe { AtomicU64::from_ptr(super::phys_to_virt(table).cast::<u64>().wrapping_add(index)) }
 }
 
 /// The page-table entry of `va`, an address in a reserved slot, for
@@ -400,8 +399,10 @@ pub(crate) fn lock_page(va: u64) -> Result<Pfn, NTSTATUS> {
             crate::debug::bugcheck(format_args!("mm: locking a cache page: {}", e.0));
         }
         let (ss, _) = owner(va);
-        // SAFETY: a mapped view keeps its subsection and control area.
-        let ca = unsafe { &*(*ss).ca };
+        // SAFETY: a mapped view keeps its subsection alive.
+        let ca_ptr = unsafe { (*ss).ca };
+        // SAFETY: a live subsection keeps its control area alive.
+        let ca = unsafe { &*ca_ptr };
         ca.locked_pages.update(&mut g, |n| n + 1);
         return Ok(frame);
     }
@@ -439,8 +440,10 @@ pub(crate) unsafe fn lock_if_prototype(frame: Pfn) {
         return;
     };
     let (ss, _) = section::locate_proto(backing);
-    // SAFETY: a resident prototype page keeps its subsection and control area.
-    let ca = unsafe { &*(*ss).ca };
+    // SAFETY: a resident prototype page keeps its subsection alive.
+    let ca_ptr = unsafe { (*ss).ca };
+    // SAFETY: a live subsection keeps its control area alive.
+    let ca = unsafe { &*ca_ptr };
     ca.locked_pages.update(&mut g, |n| n + 1);
 }
 
@@ -468,8 +471,10 @@ pub(crate) unsafe fn unlock_page(frame: Pfn) -> bool {
         return false;
     };
     let (ss, _) = section::locate_proto(backing);
-    // SAFETY: a page in memory keeps its subsection and control area.
-    let ca = unsafe { &*(*ss).ca };
+    // SAFETY: a page in memory keeps its subsection alive.
+    let ca_ptr = unsafe { (*ss).ca };
+    // SAFETY: a live subsection keeps its control area alive.
+    let ca = unsafe { &*ca_ptr };
     ca.locked_pages.update(&mut g, |n| n - 1);
     let no_write = ca.no_write(&g);
     if let Err(e) = pfn::frames(&mut g).db.dereference(frame, no_write, false) {
@@ -593,7 +598,8 @@ pub(crate) fn set_section_range_modified(sop: section::Sop, offset: u64, len: us
             return false;
         };
         // SAFETY: `ca_ptr` is live under `pfn::lock()`.
-        let (size, no_write) = unsafe { ((*ca_ptr).size.read(&g), (*ca_ptr).no_write(&g)) };
+        let ca = unsafe { &*ca_ptr };
+        let (size, no_write) = (ca.size.read(&g), ca.no_write(&g));
         let stop = end.min(size);
         if stop <= offset {
             return false;
@@ -756,7 +762,7 @@ struct ReadList {
 pub(crate) unsafe extern "C" fn MmPrefetchPages(count: u32, lists: *const *const u8) -> NTSTATUS {
     for i in 0..count as usize {
         // SAFETY: `lists` holds `count` valid read-list pointers per caller contract.
-        let list = unsafe { lists.add(i).read() };
+        let list = unsafe { lists.wrapping_add(i).read() };
         // SAFETY: each read list begins with a `ReadList` header.
         let header = unsafe { list.cast::<ReadList>().read_unaligned() };
         // SAFETY: elements immediately follow the `ReadList` header.
@@ -774,7 +780,7 @@ pub(crate) unsafe extern "C" fn MmPrefetchPages(count: u32, lists: *const *const
             };
             for e in 0..header.entries as usize {
                 // SAFETY: `elements` holds `header.entries` valid `u64` offsets.
-                let offset = unsafe { elements.add(e).read_unaligned() };
+                let offset = unsafe { elements.wrapping_add(e).read_unaligned() };
                 img.prefetch_page((offset / PAGE_SIZE as u64) as usize);
             }
             continue;
@@ -786,7 +792,7 @@ pub(crate) unsafe extern "C" fn MmPrefetchPages(count: u32, lists: *const *const
         };
         for e in 0..header.entries as usize {
             // SAFETY: `elements` holds `header.entries` valid `u64` offsets.
-            let offset = unsafe { elements.add(e).read_unaligned() };
+            let offset = unsafe { elements.wrapping_add(e).read_unaligned() };
             if let Ok(p) = prefetch_for_cc(&s, offset, PAGE_SIZE as u32, 0) {
                 let _ = wait_prefetch(p);
             }

@@ -121,10 +121,9 @@ unsafe fn release(stack: KernelStack, mapped_pages: usize) {
         let va = base + (page * PAGE_SIZE) as u64;
         if let Some(frame) = map::translate(va) {
             // SAFETY: the stack's thread is gone, or never ran on it.
-            unsafe {
-                map::unmap(va, 1);
-                free_frames(frame, 1);
-            }
+            unsafe { map::unmap(va, 1) };
+            // SAFETY: `frame` was unmapped above and belongs exclusively to this stack.
+            unsafe { free_frames(frame, 1) };
         }
     }
     let stack_pages = ((top - base) as usize) / PAGE_SIZE;
@@ -168,14 +167,14 @@ pub(crate) fn self_test() -> Result<(), &'static str> {
         {
             return Err("two stacks overlap");
         }
-        // SAFETY: both ends are inside the stack just mapped, which
-        // nothing else uses.
-        unsafe {
-            ((stack.top() - 8) as *mut u64).write_volatile(0x1122_3344_5566_7788);
-            (stack.base() as *mut u64).write_volatile(!0x1122_3344_5566_7788);
-            if ((stack.top() - 8) as *const u64).read_volatile() != 0x1122_3344_5566_7788 {
-                return Err("a stack does not hold what was written to it");
-            }
+        // SAFETY: top word is inside the mapped stack owned exclusively by this test.
+        unsafe { ((stack.top() - 8) as *mut u64).write_volatile(0x1122_3344_5566_7788) };
+        // SAFETY: base word is inside the mapped stack owned exclusively by this test.
+        unsafe { (stack.base() as *mut u64).write_volatile(!0x1122_3344_5566_7788) };
+        // SAFETY: top word was written above and belongs exclusively to this test.
+        let top_val = unsafe { ((stack.top() - 8) as *const u64).read_volatile() };
+        if top_val != 0x1122_3344_5566_7788 {
+            return Err("a stack does not hold what was written to it");
         }
         let below = [stack.base() - 8, stack.base() - KERNEL_STACK_SIZE];
         if below.iter().any(|&va| map::translate(va).is_some()) {

@@ -90,9 +90,9 @@ pub(crate) fn init(
         } else {
             PfnEntry::IN_USE
         };
-        // SAFETY: the run just allocated holds `nframes` entries, is in
-        // the direct map, and nothing else will ever be given it.
-        unsafe { base.add(pfn.as_usize()).write(entry) };
+        // SAFETY: `pfn` is below `nframes` in the freshly allocated direct-map run
+        // owned exclusively by this boot initialization loop.
+        unsafe { base.wrapping_add(pfn.as_usize()).write(entry) };
     }
     #[expect(
         clippy::disallowed_methods,
@@ -220,8 +220,10 @@ fn pin_frame(pfn: Pfn, mark_dirty_if_proto: bool) -> Result<(), nk_ntabi::status
             db.mark_modified(pfn);
         }
         let (ss, _) = super::section::locate_proto(backing);
-        // SAFETY: a resident prototype frame keeps its subsection and control area live.
-        let ca = unsafe { &*(*ss).ca };
+        // SAFETY: a resident prototype frame keeps its subsection live.
+        let ca_ptr = unsafe { (*ss).ca };
+        // SAFETY: a live subsection keeps its control area live.
+        let ca = unsafe { &*ca_ptr };
         ca.locked_pages.update(&mut guard, |n| n + 1);
         Ok(())
     } else {
@@ -256,8 +258,10 @@ fn try_pin_if_unpinned(pfn: Pfn, mark_dirty_if_proto: bool) -> bool {
             db.mark_modified(pfn);
         }
         let (ss, _) = super::section::locate_proto(backing);
-        // SAFETY: a resident prototype frame keeps its subsection and control area live.
-        let ca = unsafe { &*(*ss).ca };
+        // SAFETY: a resident prototype frame keeps its subsection live.
+        let ca_ptr = unsafe { (*ss).ca };
+        // SAFETY: a live subsection keeps its control area live.
+        let ca = unsafe { &*ca_ptr };
         ca.locked_pages.update(&mut guard, |n| n + 1);
         true
     } else {
@@ -359,8 +363,10 @@ pub(crate) unsafe fn unpin_frame(pfn: Pfn) {
         };
         if let Some(backing) = e.proto_backing() {
             let (ss, _) = super::section::locate_proto(backing);
-            // SAFETY: a pinned prototype frame keeps its subsection and control area live.
-            let ca = unsafe { &*(*ss).ca };
+            // SAFETY: a pinned prototype frame keeps its subsection live.
+            let ca_ptr = unsafe { (*ss).ca };
+            // SAFETY: a live subsection keeps its control area live.
+            let ca = unsafe { &*ca_ptr };
             ca.locked_pages.update(&mut guard, |n| n.saturating_sub(1));
             let no_write = ca.no_write(&guard);
             match frames(&mut guard).db.dereference(pfn, no_write, false) {

@@ -196,43 +196,48 @@ fn write_one_cluster(mdl: &mut PagingMdl<WRITE_CLUSTER>) -> ClusterOutcome {
 
             let end_offset = (offset + (frames.len() * PAGE_SIZE) as u64) as i64;
             // SAFETY: `file` is pinned by `ca_hold_slot` for this write.
-            let write_status =
-                match unsafe { crate::fsrtl::acquire::acquire_for_mod_write(file, end_offset) } {
-                    Err(st) => st,
-                    Ok(resource) => {
-                        let mut event = MaybeUninit::<KEVENT>::zeroed();
-                        let mut iosb = IO_STATUS_BLOCK {
-                            Status: STATUS_PENDING,
-                            Information: 0,
-                        };
-                        mdl.prepare_write(0, frames);
-                        // SAFETY: `mdl` belongs exclusively to this writer thread and describes
-                        // frames pinned by `db.begin_write`; `event` and `iosb` live until wait.
-                        let st = unsafe {
-                            crate::kcore::wait::init_event_raw(
-                                event.as_mut_ptr(),
-                                crate::kcore::EventKind::Notification,
-                                false,
-                            );
-                            let sent = crate::io::paging::synchronous_page_write(
-                                file,
-                                mdl.as_mdl_ptr(),
-                                offset as i64,
-                                event.as_mut_ptr(),
-                                &raw mut iosb,
-                                0,
-                            );
-                            if sent == STATUS_PENDING {
-                                crate::kcore::wait::wait(Some(event.as_mut_ptr().cast()), None);
-                            }
-                            iosb.Status
-                        };
-                        mdl.unmap_system();
-                        // SAFETY: `file` and `resource` match the preceding `acquire_for_mod_write`.
-                        unsafe { crate::fsrtl::acquire::release_for_mod_write(file, resource) };
-                        st
+            let write_status = match unsafe {
+                crate::fsrtl::acquire::acquire_for_mod_write(file, end_offset)
+            } {
+                Err(st) => st,
+                Ok(resource) => {
+                    let mut event = MaybeUninit::<KEVENT>::zeroed();
+                    let mut iosb = IO_STATUS_BLOCK {
+                        Status: STATUS_PENDING,
+                        Information: 0,
+                    };
+                    mdl.prepare_write(0, frames);
+                    // SAFETY: `event` lives on this stack until the synchronous write completes.
+                    unsafe {
+                        crate::kcore::wait::init_event_raw(
+                            event.as_mut_ptr(),
+                            crate::kcore::EventKind::Notification,
+                            false,
+                        );
                     }
-                };
+                    // SAFETY: `mdl` belongs exclusively to this writer thread and describes
+                    // frames pinned by `db.begin_write`; `event` and `iosb` live until wait.
+                    let sent = unsafe {
+                        crate::io::paging::synchronous_page_write(
+                            file,
+                            mdl.as_mdl_ptr(),
+                            offset as i64,
+                            event.as_mut_ptr(),
+                            &raw mut iosb,
+                            0,
+                        )
+                    };
+                    if sent == STATUS_PENDING {
+                        // SAFETY: `event` was initialized above and will be signalled on IRP completion.
+                        unsafe { crate::kcore::wait::wait(Some(event.as_mut_ptr().cast()), None) };
+                    }
+                    let st = iosb.Status;
+                    mdl.unmap_system();
+                    // SAFETY: `file` and `resource` match the preceding `acquire_for_mod_write`.
+                    unsafe { crate::fsrtl::acquire::release_for_mod_write(file, resource) };
+                    st
+                }
+            };
 
             if !nt_error(write_status) {
                 CLUSTERS_WRITTEN.fetch_add(1, Ordering::Relaxed);

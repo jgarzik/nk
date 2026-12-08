@@ -27,6 +27,7 @@ mod io;
 mod kcore;
 #[deny(clippy::multiple_unsafe_ops_per_block)]
 mod loader;
+#[deny(clippy::multiple_unsafe_ops_per_block)]
 mod memory;
 #[deny(clippy::multiple_unsafe_ops_per_block)]
 mod object;

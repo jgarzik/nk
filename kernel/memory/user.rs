@@ -382,11 +382,10 @@ pub(crate) fn read_pod_user<T: crate::syscall::pod::FromBytes>(
     src: UserPtr<T>,
 ) -> Result<T, Fault> {
     let mut slot = core::mem::MaybeUninit::<T>::uninit();
-    // SAFETY: `slot` is writable kernel stack memory for `size_of::<T>()` bytes;
-    // `copy_from_user_raw` initializes every byte before `assume_init`.
-    unsafe {
-        copy_from_user_raw(slot.as_mut_ptr().cast::<u8>(), src.range).map(|()| slot.assume_init())
-    }
+    // SAFETY: `slot` is writable kernel stack memory for `size_of::<T>()` bytes.
+    unsafe { copy_from_user_raw(slot.as_mut_ptr().cast::<u8>(), src.range) }?;
+    // SAFETY: `copy_from_user_raw` initialized every byte of `slot` and `T: FromBytes`.
+    Ok(unsafe { slot.assume_init() })
 }
 
 /// Fault-protected write of a padding-free [`IntoBytes`](crate::syscall::pod::IntoBytes)
@@ -532,13 +531,10 @@ mod embedded_tests {
             {
                 return Err("writing mapped user pages failed");
             }
-            // SAFETY: `a` and `b` are the physical frames backing the mapped pages.
-            let (dm_a, dm_b) = unsafe {
-                (
-                    super::super::phys_to_virt(a).cast::<u64>().read_volatile(),
-                    super::super::phys_to_virt(b).cast::<u64>().read_volatile(),
-                )
-            };
+            // SAFETY: `a` is the physical frame backing the first mapped page.
+            let dm_a = unsafe { super::super::phys_to_virt(a).cast::<u64>().read_volatile() };
+            // SAFETY: `b` is the physical frame backing the second mapped page.
+            let dm_b = unsafe { super::super::phys_to_virt(b).cast::<u64>().read_volatile() };
             if read_pod_user(p0) != Ok(0x1122_3344_5566_7788)
                 || dm_a != 0x1122_3344_5566_7788
                 || dm_b != 0x99AA_BBCC_DDEE_FF00

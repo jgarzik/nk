@@ -124,12 +124,10 @@ pub(crate) fn verify_fsrtl_recognized() -> bool {
         return false;
     };
     let file_ptr = file_ref.as_ptr();
-    // SAFETY: `file_ref` keeps the `FILE_OBJECT` live across both checks.
-    let (a, b) = unsafe {
-        let r1 = crate::fsrtl::FsRtlIsPagingFile(file_ptr.cast());
-        let r2 = crate::fsrtl::FsRtlIsSystemPagingFile(file_ptr.cast());
-        (r1, r2)
-    };
+    // SAFETY: `file_ref` keeps the `FILE_OBJECT` live.
+    let a = unsafe { crate::fsrtl::FsRtlIsPagingFile(file_ptr.cast()) };
+    // SAFETY: `file_ref` keeps the `FILE_OBJECT` live.
+    let b = unsafe { crate::fsrtl::FsRtlIsSystemPagingFile(file_ptr.cast()) };
     a != 0 && b != 0
 }
 
@@ -148,7 +146,9 @@ pub(crate) unsafe fn is_paging_file(file_obj: *mut FILE_OBJECT) -> bool {
     let fsc = unsafe { (*file_obj).FsContext }.cast::<FSRTL_COMMON_FCB_HEADER>();
     if !fsc.is_null() {
         // SAFETY: `FsContext` points to a file system's common FCB header.
-        let flags2 = unsafe { (&raw const (*fsc).Flags2).read_unaligned() };
+        let flags2_ptr = unsafe { &raw const (*fsc).Flags2 };
+        // SAFETY: `flags2_ptr` points to a readable `Flags2` field in the common FCB header.
+        let flags2 = unsafe { flags2_ptr.read_unaligned() };
         if (flags2 & FSRTL_FLAG2_IS_PAGING_FILE) != 0 {
             return true;
         }
@@ -311,32 +311,36 @@ pub(crate) fn write_cluster(pf_index: u8, start_page: u32, pfns: &[Pfn]) -> NTST
         Information: 0,
     };
     let offset = u64::from(start_page) * PAGE_SIZE as u64;
-    // SAFETY: stack-owned `PagingMdl` with pinned PFN slots, stack-owned KEVENT/IOSB,
-    // and `file_ref` held live until completion.
-    let status = unsafe {
+    // SAFETY: `event` lives on this stack until the synchronous write completes.
+    unsafe {
         crate::kcore::wait::init_event_raw(
             event.as_mut_ptr(),
             crate::kcore::EventKind::Notification,
             false,
         );
-        let sent = paging::synchronous_page_write(
+    }
+    // SAFETY: stack-owned `PagingMdl` with pinned PFN slots, stack-owned KEVENT/IOSB,
+    // and `file_ref` held live until completion.
+    let sent = unsafe {
+        paging::synchronous_page_write(
             file_ptr,
             mdl.as_mdl_ptr(),
             offset as i64,
             event.as_mut_ptr(),
             &raw mut iosb,
             0,
-        );
-        if sent == STATUS_PENDING {
-            crate::kcore::wait::wait(Some(event.as_mut_ptr().cast()), None);
-        }
-        if nt_error(sent) && sent != STATUS_PENDING {
-            sent
-        } else if !nt_error(iosb.Status) && iosb.Information < pfns.len() * PAGE_SIZE {
-            STATUS_IO_DEVICE_ERROR
-        } else {
-            iosb.Status
-        }
+        )
+    };
+    if sent == STATUS_PENDING {
+        // SAFETY: `event` was initialized above and will be signalled on IRP completion.
+        unsafe { crate::kcore::wait::wait(Some(event.as_mut_ptr().cast()), None) };
+    }
+    let status = if nt_error(sent) && sent != STATUS_PENDING {
+        sent
+    } else if !nt_error(iosb.Status) && iosb.Information < pfns.len() * PAGE_SIZE {
+        STATUS_IO_DEVICE_ERROR
+    } else {
+        iosb.Status
     };
     drop(mdl);
     if !nt_error(status) {
@@ -362,30 +366,34 @@ pub(crate) fn read_page(pf_index: u8, page_offset: u32, pa: Pa) -> NTSTATUS {
         Information: 0,
     };
     let offset = u64::from(page_offset) * PAGE_SIZE as u64;
-    // SAFETY: stack-owned `PagingMdl` describing `pa`, `file_ref` held live until completion.
-    let status = unsafe {
+    // SAFETY: `event` lives on this stack until the synchronous read completes.
+    unsafe {
         crate::kcore::wait::init_event_raw(
             event.as_mut_ptr(),
             crate::kcore::EventKind::Notification,
             false,
         );
-        let sent = paging::page_read(
+    }
+    // SAFETY: stack-owned `PagingMdl` describing `pa`, `file_ref` held live until completion.
+    let sent = unsafe {
+        paging::page_read(
             file_ptr,
             mdl.as_mdl_ptr(),
             offset as i64,
             event.as_mut_ptr(),
             &raw mut iosb,
-        );
-        if sent == STATUS_PENDING {
-            crate::kcore::wait::wait(Some(event.as_mut_ptr().cast()), None);
-        }
-        if nt_error(sent) && sent != STATUS_PENDING {
-            sent
-        } else if !nt_error(iosb.Status) && iosb.Information < PAGE_SIZE {
-            STATUS_IO_DEVICE_ERROR
-        } else {
-            iosb.Status
-        }
+        )
+    };
+    if sent == STATUS_PENDING {
+        // SAFETY: `event` was initialized above and will be signalled on IRP completion.
+        unsafe { crate::kcore::wait::wait(Some(event.as_mut_ptr().cast()), None) };
+    }
+    let status = if nt_error(sent) && sent != STATUS_PENDING {
+        sent
+    } else if !nt_error(iosb.Status) && iosb.Information < PAGE_SIZE {
+        STATUS_IO_DEVICE_ERROR
+    } else {
+        iosb.Status
     };
     drop(mdl);
     if !nt_error(status) {

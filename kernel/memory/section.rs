@@ -500,15 +500,14 @@ impl ControlArea {
         if index >= self.dir_len.read(g) {
             return core::ptr::null_mut();
         }
-        // SAFETY: the directory holds `dir_len` entries; the lock guards
-        // them.
-        unsafe { self.dir.read(g).add(index).read() }
+        // SAFETY: `index < dir_len` and the directory is guarded by `pfn::lock()`.
+        unsafe { self.dir.read(g).wrapping_add(index).read() }
     }
 
     fn set_subsection(&self, g: &mut Guard, index: usize, ss: Option<&Subsection>) {
         let ptr = ss.map_or(core::ptr::null_mut(), |s| core::ptr::from_ref(s).cast_mut());
-        // SAFETY: as in `subsection`; callers pass an index below the length.
-        unsafe { self.dir.read(g).add(index).write(ptr) };
+        // SAFETY: `index < dir_len` and the directory is guarded by `pfn::lock()`.
+        unsafe { self.dir.read(g).wrapping_add(index).write(ptr) };
     }
 
     /// Whether the cache manager alone writes its pages.
@@ -557,9 +556,8 @@ fn grow(g: &mut Guard, ca: &ControlArea, size: u64, dir: SubDir) -> SubDir {
     if dir.len > old_len {
         let (new_ptr, new_len) = dir.into_raw();
         for i in 0..old_len {
-            // SAFETY: both directories hold the entries indexed; the new
-            // one is the caller's, not yet shared.
-            unsafe { new_ptr.add(i).write(ca.subsection(g, i)) };
+            // SAFETY: `i < old_len < new_len` inside the newly allocated directory.
+            unsafe { new_ptr.wrapping_add(i).write(ca.subsection(g, i)) };
         }
         ca.dir.set(g, new_ptr);
         ca.dir_len.set(g, new_len);
@@ -639,8 +637,8 @@ pub(super) fn ensure_dir_capacity(ca: &CaRef, needed: usize) -> Result<(), NTSTA
             let (new_ptr, len) = new_dir.into_raw();
             let old = ca_ref.dir.read(&g);
             for i in 0..old_len {
-                // SAFETY: both directories cover `0..ca.dir_len`.
-                unsafe { new_ptr.add(i).write(ca_ref.subsection(&g, i)) };
+                // SAFETY: `i < old_len < new_dir.len` inside the newly allocated directory.
+                unsafe { new_ptr.wrapping_add(i).write(ca_ref.subsection(&g, i)) };
             }
             ca_ref.dir.set(&mut g, new_ptr);
             ca_ref.dir_len.set(&mut g, len);
@@ -781,13 +779,12 @@ pub(crate) fn attach_data_section(
         let existing = unsafe { (*sop.as_ptr()).DataSectionObject }.cast::<ControlArea>();
         if existing.is_null() {
             let (dir_ptr, len) = dir.into_raw();
-            // SAFETY: `fresh` is newly allocated and exclusively owned until
-            // published into `sop.DataSectionObject`.
-            let ca = unsafe {
-                (&raw mut (*fresh).sop).write(Some(sop));
-                (&raw mut (*fresh).file).write(Some(file_clone));
-                &*fresh
-            };
+            // SAFETY: `fresh` is newly allocated and exclusively owned until published;
+            // `alloc_zeroed` left `sop` and `file` as `None` (zero niche).
+            let ca_mut = unsafe { &mut *fresh };
+            ca_mut.sop = Some(sop);
+            ca_mut.file = Some(file_clone);
+            let ca: &ControlArea = ca_mut;
             ca.size.set(&mut g, size);
             ca.dir.set(&mut g, dir_ptr);
             ca.dir_len.set(&mut g, len);
@@ -951,13 +948,20 @@ pub(super) fn attach_image_section(
         let existing = unsafe { (*sop.as_ptr()).ImageSectionObject }.cast::<ImageControlArea>();
         if existing.is_null() {
             let stored_backing = backing.clone();
-            // SAFETY: `fresh` is exclusively ours until published in `sop`.
-            let ica = unsafe {
-                (&raw mut (*fresh).sop).write(sop);
-                (&raw mut (*fresh).file).write(file_clone);
-                (&raw mut (*fresh).backing).write(stored_backing);
-                &*fresh
-            };
+            // SAFETY: `fresh` is newly allocated and exclusively owned until published.
+            let sop_slot = unsafe { &raw mut (*fresh).sop };
+            // SAFETY: `sop_slot` is uninitialized inline field storage of `fresh`.
+            unsafe { sop_slot.write(sop) };
+            // SAFETY: `fresh` is newly allocated and exclusively owned until published.
+            let file_slot = unsafe { &raw mut (*fresh).file };
+            // SAFETY: `file_slot` is uninitialized inline field storage of `fresh`.
+            unsafe { file_slot.write(file_clone) };
+            // SAFETY: `fresh` is newly allocated and exclusively owned until published.
+            let backing_slot = unsafe { &raw mut (*fresh).backing };
+            // SAFETY: `backing_slot` is uninitialized inline field storage of `fresh`.
+            unsafe { backing_slot.write(stored_backing) };
+            // SAFETY: all fields of `fresh` are now initialized (others zeroed by alloc_zeroed).
+            let ica = unsafe { &*fresh };
             ica.section_refs.set(&mut g, 1);
             ica.mapped_views.set(&mut g, 0);
             ica.flags.set(&mut g, flag::IMAGE);
@@ -1027,25 +1031,19 @@ pub(crate) fn with_image_control_area<R>(
     sop: Sop,
     f: impl FnOnce(&mut Guard, &ImageControlArea) -> R,
 ) -> Option<R> {
-    // SAFETY: guarded by `pfn::PFN` for the lifetime of `g`; `sop` is live.
-    let ica = unsafe {
-        (*sop.as_ptr())
-            .ImageSectionObject
-            .cast::<ImageControlArea>()
-            .as_ref()
-    }?;
+    // SAFETY: `sop` is live and `ImageSectionObject` is guarded by `pfn::PFN`.
+    let ica_ptr = unsafe { (*sop.as_ptr()).ImageSectionObject }.cast::<ImageControlArea>();
+    // SAFETY: `pfn::PFN` keeps any non-null `ImageControlArea` live for `g`.
+    let ica = unsafe { ica_ptr.as_ref() }?;
     Some(f(g, ica))
 }
 
 /// The image control area `sop` names, under the PFN lock.
 pub(crate) fn image_control_area(_: &Guard, sop: Sop) -> Option<&ImageControlArea> {
-    // SAFETY: guarded by `pfn::PFN` for the lifetime of `Guard`; `sop` is live.
-    unsafe {
-        (*sop.as_ptr())
-            .ImageSectionObject
-            .cast::<ImageControlArea>()
-            .as_ref()
-    }
+    // SAFETY: `sop` is live and `ImageSectionObject` is guarded by `pfn::PFN`.
+    let ica_ptr = unsafe { (*sop.as_ptr()).ImageSectionObject }.cast::<ImageControlArea>();
+    // SAFETY: `pfn::PFN` keeps any non-null `ImageControlArea` live for `Guard`.
+    unsafe { ica_ptr.as_ref() }
 }
 
 /// Check if an `ImageControlArea` is idle (`section_refs == 0 && mapped_views == 0`)
@@ -1060,11 +1058,10 @@ pub(crate) fn check_image(g: &mut Guard, ica: &ImageControlArea) -> bool {
     }
     ica.flags.update(g, |f| f | flag::BEING_DELETED);
     let me = core::ptr::from_ref(ica).cast_mut();
-    // SAFETY: `ica.sop` lives as long as the referenced `ica.file`.
-    unsafe {
-        if (*ica.sop.as_ptr()).ImageSectionObject == me.cast() {
-            (*ica.sop.as_ptr()).ImageSectionObject = core::ptr::null_mut();
-        }
+    // SAFETY: `ica.sop` lives as long as the referenced `ica.file` and is guarded by `pfn::PFN`.
+    let sop_mut = unsafe { &mut *ica.sop.as_ptr() };
+    if sop_mut.ImageSectionObject == me.cast() {
+        sop_mut.ImageSectionObject = core::ptr::null_mut();
     }
     push(g, &REAP_IMAGE_CONTROL_AREAS, ica, |c| &c.next);
     true
@@ -1120,27 +1117,19 @@ pub(crate) fn with_control_area<R>(
     sop: Sop,
     f: impl FnOnce(&mut Guard, &ControlArea) -> R,
 ) -> Option<R> {
-    // SAFETY: `sop` is live and `pfn::PFN` keeps what `DataSectionObject`
-    // names alive for the duration of `g`.
-    let ca = unsafe {
-        (*sop.as_ptr())
-            .DataSectionObject
-            .cast::<ControlArea>()
-            .as_ref()
-    }?;
+    // SAFETY: `sop` is live and `DataSectionObject` is guarded by `pfn::PFN`.
+    let ca_ptr = unsafe { (*sop.as_ptr()).DataSectionObject }.cast::<ControlArea>();
+    // SAFETY: `pfn::PFN` keeps any non-null `ControlArea` live for `g`.
+    let ca = unsafe { ca_ptr.as_ref() }?;
     Some(f(g, ca))
 }
 
 /// The control area `sop` names, tied to the PFN lock lifetime `'g`.
 pub(crate) fn control_area(_: &Guard, sop: Sop) -> Option<&ControlArea> {
-    // SAFETY: `sop` is live and `pfn::PFN` keeps what `DataSectionObject`
-    // names alive while the guard is held.
-    unsafe {
-        (*sop.as_ptr())
-            .DataSectionObject
-            .cast::<ControlArea>()
-            .as_ref()
-    }
+    // SAFETY: `sop` is live and `DataSectionObject` is guarded by `pfn::PFN`.
+    let ca_ptr = unsafe { (*sop.as_ptr()).DataSectionObject }.cast::<ControlArea>();
+    // SAFETY: `pfn::PFN` keeps any non-null `ControlArea` live for `Guard`.
+    unsafe { ca_ptr.as_ref() }
 }
 
 /// Register `SECTION_TYPE`'s delete procedure with the object manager.
@@ -1186,17 +1175,15 @@ pub(crate) fn subsection_or<'g>(
     }
     let ss = spare.take()?;
     let first_page = (index * SUBSECTION_PAGES) as u64;
-    // SAFETY: the spare is a zeroed block of the right size, ours until
-    // it is entered in the directory.
-    let ss_ref = unsafe {
-        (&raw mut (*ss).ca).write(core::ptr::from_ref(ca).cast_mut());
-        (&raw mut (*ss).first_page).write(first_page);
-        let raw_proto = Proto::Subsection(ss.addr() as u64).encode();
-        for proto in &mut (*ss).protos {
-            *proto.get_mut_unshared() = raw_proto;
-        }
-        &*ss
-    };
+    // SAFETY: `ss` is a zeroed `Subsection` block exclusively owned by us until published.
+    let ss_mut = unsafe { &mut *ss };
+    ss_mut.ca = core::ptr::from_ref(ca).cast_mut();
+    ss_mut.first_page = first_page;
+    let raw_proto = Proto::Subsection(ss.addr() as u64).encode();
+    for proto in &mut ss_mut.protos {
+        *proto.get_mut_unshared() = raw_proto;
+    }
+    let ss_ref: &Subsection = ss_mut;
     ca.set_subsection(g, index, Some(ss_ref));
     Some(ss_ref)
 }
@@ -1261,12 +1248,11 @@ pub(crate) fn check(g: &mut Guard, ca: &ControlArea) -> bool {
     ca.flags.update(g, |f| f | flag::BEING_DELETED);
     let me = core::ptr::from_ref(ca).cast_mut();
     if let Some(sop) = ca.sop {
-        // SAFETY: the file system's block lives as long as the file object
-        // the control area references.
-        unsafe {
-            if (*sop.as_ptr()).DataSectionObject == me.cast() {
-                (*sop.as_ptr()).DataSectionObject = core::ptr::null_mut();
-            }
+        // SAFETY: the file system's block lives as long as the referenced `ca.file`
+        // and `DataSectionObject` is guarded by `pfn::PFN`.
+        let sop_mut = unsafe { &mut *sop.as_ptr() };
+        if sop_mut.DataSectionObject == me.cast() {
+            sop_mut.DataSectionObject = core::ptr::null_mut();
         }
     }
     push(g, &REAP_CONTROL_AREAS, ca, |c| &c.next);
@@ -1312,44 +1298,58 @@ pub(crate) fn reap() {
         )
     };
     while !ss.is_null() {
-        // SAFETY: an unused subsection off every list but this one.
-        unsafe {
-            let next = *(*ss).next.get_mut_unshared();
-            free(ss.cast());
-            ss = next;
-        }
+        // SAFETY: unused subsection detached from every list; exclusively owned here.
+        let next = *unsafe { &mut *ss }.next.get_mut_unshared();
+        // SAFETY: `ss` was allocated by this module and has no remaining references.
+        unsafe { free(ss.cast()) };
+        ss = next;
     }
     while !ca.is_null() {
-        // SAFETY: a control area nothing names any more: every page and
-        // view is gone, so every subsection was reaped above or earlier.
-        unsafe {
-            let next = *(*ca).next.get_mut_unshared();
+        let (next, dir_ptr) = {
+            // SAFETY: idle control area detached from every list; exclusively owned here.
+            let ca_mut = unsafe { &mut *ca };
+            let next = *ca_mut.next.get_mut_unshared();
             trace(format_args!(
                 "delete control area {ca:p} of {:p}",
-                (*ca)
+                ca_mut
                     .file
                     .as_ref()
                     .map_or(core::ptr::null_mut(), ObRef::as_ptr)
             ));
-            free((*(*ca).dir.get_mut_unshared()).cast());
-            core::ptr::drop_in_place(&raw mut (*ca).file);
-            free(ca.cast());
-            ca = next;
-        }
+            let dir_ptr = (*ca_mut.dir.get_mut_unshared()).cast::<u8>();
+            (next, dir_ptr)
+        };
+        // SAFETY: `dir_ptr` was owned exclusively by this control area.
+        unsafe { free(dir_ptr) };
+        // SAFETY: `ca` is exclusively owned; obtain pointer to inline `file` field.
+        let file_slot = unsafe { &raw mut (*ca).file };
+        // SAFETY: drops the control area's `Option<ObRef<FILE_OBJECT>>` once.
+        unsafe { core::ptr::drop_in_place(file_slot) };
+        // SAFETY: `ca` was allocated by this module and all owned fields are dropped.
+        unsafe { free(ca.cast()) };
+        ca = next;
     }
     while !ica.is_null() {
-        // SAFETY: an idle image control area nothing names anymore.
-        unsafe {
-            let next = *(*ica).next.get_mut_unshared();
+        let next = {
+            // SAFETY: idle image control area detached from every list; exclusively owned here.
+            let ica_mut = unsafe { &mut *ica };
             trace(format_args!(
                 "delete image control area {ica:p} of {:p}",
-                (*ica).file.as_ptr()
+                ica_mut.file.as_ptr()
             ));
-            core::ptr::drop_in_place(&raw mut (*ica).backing);
-            core::ptr::drop_in_place(&raw mut (*ica).file);
-            free(ica.cast());
-            ica = next;
-        }
+            *ica_mut.next.get_mut_unshared()
+        };
+        // SAFETY: `ica` is exclusively owned; obtain pointer to inline `backing` field.
+        let backing_slot = unsafe { &raw mut (*ica).backing };
+        // SAFETY: drops the image control area's `PoolArc<ImageBacking>` once.
+        unsafe { core::ptr::drop_in_place(backing_slot) };
+        // SAFETY: `ica` is exclusively owned; obtain pointer to inline `file` field.
+        let file_slot = unsafe { &raw mut (*ica).file };
+        // SAFETY: drops the image control area's `ObRef<FILE_OBJECT>` once.
+        unsafe { core::ptr::drop_in_place(file_slot) };
+        // SAFETY: `ica` was allocated by this module and all owned fields are dropped.
+        unsafe { free(ica.cast()) };
+        ica = next;
     }
 }
 
@@ -1389,9 +1389,11 @@ pub(crate) fn trace(what: core::fmt::Arguments<'_>) {
 pub(crate) fn is_recursive_io_fault() -> bool {
     use nk_ntabi::thread::{CACHE_MANAGER_ACTIVE, DISABLE_PAGE_FAULT_CLUSTERING};
     let thread = crate::kcore::pcr::current_thread();
-    // SAFETY: the current thread's ETHREAD; the fields are its own bytes.
-    unsafe {
-        thread.add(DISABLE_PAGE_FAULT_CLUSTERING).read() != 0
-            || thread.add(CACHE_MANAGER_ACTIVE).read() == 1
+    // SAFETY: reads only the current thread's own `DisablePageFaultClustering` byte.
+    if unsafe { thread.wrapping_add(DISABLE_PAGE_FAULT_CLUSTERING).read() } != 0 {
+        return true;
     }
+    // SAFETY: reads only the current thread's own `CacheManagerActive` byte.
+    let active = unsafe { thread.wrapping_add(CACHE_MANAGER_ACTIVE).read() };
+    active == 1
 }

@@ -160,10 +160,9 @@ pub(crate) unsafe extern "C" fn MmFreeNonCachedMemory(
     super::map::check_held(va, pages);
     let pa = super::map::translate(va);
     // SAFETY: range verified held by `check_held` and caller releases it.
-    unsafe {
-        super::map::unmap(va, pages);
-        super::map::free_va(va, pages);
-    }
+    unsafe { super::map::unmap(va, pages) };
+    // SAFETY: VA range was unmapped above and belongs exclusively to this allocation.
+    unsafe { super::map::free_va(va, pages) };
     if let Some(pa) = pa {
         // SAFETY: physical frames are unmapped and no longer referenced.
         unsafe { super::free_frames(pa, pages) };

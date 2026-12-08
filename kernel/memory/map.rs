@@ -49,16 +49,14 @@ impl TableMem for Tables {
     }
 
     fn read(&self, table: Pa, index: usize) -> u64 {
-        // SAFETY: `table` is a page-table frame reachable through the
-        // direct map; `index` is below 512. Edits hold `NEXT_VA`; a read
-        // may be made without it (`physical`), so entries use Acquire/Release.
-        unsafe { AtomicU64::from_ptr(phys_to_virt(table).cast::<u64>().add(index)) }
+        // SAFETY: `table` is a live page-table frame in the direct map and `index < 512`.
+        unsafe { AtomicU64::from_ptr(phys_to_virt(table).cast::<u64>().wrapping_add(index)) }
             .load(Ordering::Acquire)
     }
 
     fn write(&mut self, table: Pa, index: usize, entry: u64) {
-        // SAFETY: as in `read`.
-        unsafe { AtomicU64::from_ptr(phys_to_virt(table).cast::<u64>().add(index)) }
+        // SAFETY: `table` is a live page-table frame in the direct map and `index < 512`.
+        unsafe { AtomicU64::from_ptr(phys_to_virt(table).cast::<u64>().wrapping_add(index)) }
             .store(entry, Ordering::Release);
     }
 }
@@ -129,11 +127,10 @@ pub(crate) unsafe fn free_reserved(va: u64, tag: u32) {
             "MmFreeMappingAddress: {va:#x} (tag {tag:#x}) is not a reserved mapping address"
         ));
     };
-    // SAFETY: per the contract.
-    unsafe {
-        unmap(va, pages);
-        free_va(va, pages);
-    }
+    // SAFETY: caller guarantees no code or driver holds pointers into `[va, va + pages)`.
+    unsafe { unmap(va, pages) };
+    // SAFETY: range was unmapped above and removed from `RESERVED`.
+    unsafe { free_va(va, pages) };
 }
 
 /// The ranges [`LIVE`] has room for from the start.
@@ -227,14 +224,13 @@ impl KernelMapping {
 
 impl Drop for KernelMapping {
     fn drop(&mut self) {
-        // SAFETY: `self` uniquely owns this dynamic kernel VA reservation and
-        // no live references remain once `self` is dropped.
-        unsafe {
-            if self.mapped_pages > 0 {
-                unmap(self.va, self.mapped_pages);
-            }
-            free_va(self.va, self.pages);
+        if self.mapped_pages > 0 {
+            // SAFETY: `self` uniquely owns this dynamic kernel VA reservation and
+            // no live references remain once `self` is dropped.
+            unsafe { unmap(self.va, self.mapped_pages) };
         }
+        // SAFETY: all mapped pages were unmapped above and `self` owns this VA range.
+        unsafe { free_va(self.va, self.pages) };
     }
 }
 
@@ -529,18 +525,21 @@ pub(crate) fn self_test() -> Result<(), &'static str> {
     if map(va, pa, 1, Prot::RW) != Err(MapError::AlreadyMapped) {
         return Err("double map was not refused");
     }
-    // SAFETY: `va` maps two frames we own, read-write; the direct map
-    // aliases the same frames.
+    let p = va as *mut u64;
+    // SAFETY: `va` maps two frames we own read-write.
+    unsafe { p.write_volatile(0x1122_3344_5566_7788) };
+    // SAFETY: second page is mapped read-write and owned by this test.
     unsafe {
-        let p = va as *mut u64;
-        p.write_volatile(0x1122_3344_5566_7788);
-        p.add(PAGE_SIZE / 8).write_volatile(0x99AA_BBCC_DDEE_FF00);
-        let d = phys_to_virt(pa).cast::<u64>();
-        if d.read_volatile() != 0x1122_3344_5566_7788
-            || d.add(PAGE_SIZE / 8).read_volatile() != 0x99AA_BBCC_DDEE_FF00
-        {
-            return Err("mapped view and direct map differ");
-        }
+        p.wrapping_add(PAGE_SIZE / 8)
+            .write_volatile(0x99AA_BBCC_DDEE_FF00)
+    };
+    let d = phys_to_virt(pa).cast::<u64>();
+    // SAFETY: direct map aliases the first frame owned by this test.
+    let d0 = unsafe { d.read_volatile() };
+    // SAFETY: direct map aliases the second frame owned by this test.
+    let d1 = unsafe { d.wrapping_add(PAGE_SIZE / 8).read_volatile() };
+    if d0 != 0x1122_3344_5566_7788 || d1 != 0x99AA_BBCC_DDEE_FF00 {
+        return Err("mapped view and direct map differ");
     }
     // SAFETY: the test's own two pages.
     unsafe { unmap(va, 2) };

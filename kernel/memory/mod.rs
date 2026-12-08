@@ -639,12 +639,11 @@ pub(crate) unsafe extern "C" fn MmUnloadSystemImage(
     section_object: *mut core::ffi::c_void,
 ) -> nk_ntabi::status::NTSTATUS {
     if !section_object.is_null() {
-        // SAFETY: allocated with `Box::into_raw` in `MmLoadSystemImage`; per the
-        // `MmUnloadSystemImage` contract, no code or pointers into the image remain live.
-        unsafe {
-            let image = alloc::boxed::Box::from_raw(section_object.cast::<crate::loader::Image>());
-            crate::loader::unload(*image);
-        }
+        // SAFETY: allocated with `Box::into_raw` in `MmLoadSystemImage`.
+        let image =
+            unsafe { alloc::boxed::Box::from_raw(section_object.cast::<crate::loader::Image>()) };
+        // SAFETY: caller contract guarantees no code or pointers into the image remain live.
+        unsafe { crate::loader::unload(*image) };
     }
     nk_ntabi::status::STATUS_SUCCESS
 }
@@ -668,14 +667,15 @@ pub(crate) fn frames_self_test() -> Result<(), &'static str> {
     if a == b || !a.is_page_aligned() || !b.is_page_aligned() {
         return Err("bad frame addresses");
     }
-    // SAFETY: both runs were just allocated to us and are in the direct map.
-    unsafe {
-        let p = phys_to_virt(b);
-        if (0..16 * PAGE_SIZE).any(|i| p.add(i).read() != 0) {
+    let p = phys_to_virt(b);
+    for i in 0..16 * PAGE_SIZE {
+        // SAFETY: `i` is within the 16-page contiguous direct-map run allocated above.
+        if unsafe { p.wrapping_add(i).read() } != 0 {
             return Err("frames are not zeroed");
         }
-        p.add(16 * PAGE_SIZE - 1).write(0xA5);
     }
+    // SAFETY: last byte is inside the 16-page contiguous run exclusively owned by this test.
+    unsafe { p.wrapping_add(16 * PAGE_SIZE - 1).write(0xA5) };
     if free_frame_count() != before - 17 {
         return Err("free count did not drop by 17");
     }

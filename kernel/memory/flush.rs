@@ -24,7 +24,7 @@ use nk_kcore::PeekPtr;
 use nk_memory::pfn::{Location, flag};
 use nk_memory::pt::Arch;
 use nk_memory::pte::{self, Proto};
-use nk_memory::section::{self as rule, SUBSECTION_PAGES};
+use nk_memory::section::{self as rule, GatherResult, GatherSlot};
 use nk_ntabi::io::{FILE_OBJECT, IO_STATUS_BLOCK, MDL, SECTION_OBJECT_POINTERS};
 use nk_ntabi::ke::KEVENT;
 use nk_ntabi::status::*;
@@ -34,19 +34,7 @@ use nk_ntabi::thread::CACHE_MANAGER_ACTIVE;
 /// section of `size` bytes, as `(subsection, first page, end page)`
 /// runs.
 fn runs(range: Option<(u64, u32)>, size: u64) -> impl Iterator<Item = (usize, usize, usize)> {
-    let (start, end) = match range {
-        Some((offset, 0)) => (offset, size),
-        Some((offset, len)) => (offset, offset.saturating_add(u64::from(len)).min(size)),
-        None => (0, size),
-    };
-    let first = start / PAGE_SIZE as u64;
-    let last = end.div_ceil(PAGE_SIZE as u64);
-    let per = SUBSECTION_PAGES as u64;
-    (first / per..last.div_ceil(per)).map(move |i| {
-        let lo = first.max(i * per) - i * per;
-        let hi = last.min((i + 1) * per) - i * per;
-        (i as usize, lo as usize, hi as usize)
-    })
+    rule::subsection_runs(range, size)
 }
 
 /// `MmPurgeSection`: discard the pages `range` covers of the file's data
@@ -220,13 +208,17 @@ pub(crate) fn flush_section(
     }
     impl Drop for CacheActiveGuard {
         fn drop(&mut self) {
-            // SAFETY: restores the current thread's own ETHREAD byte.
-            unsafe { self.thread.add(CACHE_MANAGER_ACTIVE).write(self.was) };
+            // SAFETY: restores the current thread's own `CacheManagerActive` byte.
+            unsafe {
+                self.thread
+                    .wrapping_add(CACHE_MANAGER_ACTIVE)
+                    .write(self.was)
+            };
         }
     }
     let thread = crate::kcore::pcr::current_thread();
-    // SAFETY: the current thread's own ETHREAD byte.
-    let was = unsafe { thread.add(CACHE_MANAGER_ACTIVE).replace(1) };
+    // SAFETY: updates only the current thread's own `CacheManagerActive` byte.
+    let was = unsafe { thread.wrapping_add(CACHE_MANAGER_ACTIVE).replace(1) };
     let active = CacheActiveGuard { thread, was };
     // Wrap `FlushHold` and `CacheActiveGuard` in `drop_on_unwind` so a driver
     // SEH unwind out of acquire/flush/release releases `ca.flushes` and
@@ -288,13 +280,15 @@ impl FlushWaiters {
     pub(super) fn wake(self) {
         let mut head = self.0;
         while !head.is_null() {
-            // SAFETY: each waiter lives on its sleeper's stack until signalled;
-            // read `next` before waking.
-            unsafe {
-                let next = (*head).next;
-                crate::kcore::wait::set_event_raw((*head).event, 0);
-                head = next;
-            }
+            let (next, event) = {
+                // SAFETY: each waiter lives on its sleeper's stack until signalled;
+                // read both fields before waking.
+                let w = unsafe { &*head };
+                (w.next, w.event)
+            };
+            // SAFETY: `event` was initialized on the sleeper's stack before linking.
+            unsafe { crate::kcore::wait::set_event_raw(event, 0) };
+            head = next;
         }
     }
 }
@@ -400,14 +394,12 @@ enum Gathered {
 /// modified pages, taken for writing.
 fn gather(
     ss_hold: &SubsectionHold,
-    mut j: usize,
+    j: usize,
     hi: usize,
     most: usize,
     event: &mut MaybeUninit<KEVENT>,
     waiter: &mut FlushWaiter,
 ) -> Gathered {
-    let mut frames = [Pfn::ZERO; WRITE_CLUSTER];
-    let mut nframes = 0usize;
     // Declared before `pfn::lock()` so LIFO drop always releases `pfn::lock()`
     // before issuing the cross-CPU TLB shootdown on every exit path.
     let mut tlb = super::TlbBatch::new();
@@ -415,13 +407,12 @@ fn gather(
     let mut g = pfn::lock();
     let ss = ss_hold.as_ref();
     let view = ss.view_va.read(&g);
-    let mut start = j;
-    while j < hi && nframes < most {
-        let frame = match Proto::decode(ss.protos[j].read(&g)) {
+    let selection = rule::select_write_cluster::<WRITE_CLUSTER>(j, hi, most, |idx| {
+        let frame = match Proto::decode(ss.protos[idx].read(&g)) {
             Proto::Valid(frame) => {
                 if view != 0 {
                     // The view's record of writes goes to the PFN entry.
-                    let va = view + (j * PAGE_SIZE) as u64;
+                    let va = view + (idx * PAGE_SIZE) as u64;
                     let entry = super::cache::entry_of(va);
                     let e = entry.load(Ordering::Acquire);
                     if a.present(e) && a.dirty(e) {
@@ -435,55 +426,56 @@ fn gather(
             Proto::Transition(frame) => Some(frame),
             _ => None,
         };
-        let e = frame.map(|f| *pfn::frames(&mut g).db.get(f));
-        match (frame, e) {
-            (Some(_), Some(e)) if e.has(flag::WRITE_IN_PROGRESS) => {
-                // Another flush took this page and cleared `MODIFIED`:
-                // stop our current cluster (if any) or wait for that write
-                // to finish so we neither return early nor miss a failure.
-                if nframes == 0 {
-                    let prev = FLUSH_WAITERS.get(&g);
-                    waiter.next = prev;
-                    // SAFETY: `event` and `waiter` live on the caller's stack
-                    // until signalled after `WRITE_IN_PROGRESS` clears.
-                    unsafe {
-                        crate::kcore::wait::init_event_raw(
-                            event.as_mut_ptr(),
-                            crate::kcore::EventKind::Notification,
-                            false,
-                        );
-                    }
-                    FLUSH_WAITERS.set(&mut g, core::ptr::from_mut(waiter));
-                    return Gathered::Busy(j);
-                }
-                break;
+        let Some(frame) = frame else {
+            return GatherSlot::Skip;
+        };
+        let e = *pfn::frames(&mut g).db.get(frame);
+        if e.has(flag::WRITE_IN_PROGRESS) {
+            GatherSlot::WriteInProgress
+        } else if e.has(flag::MODIFIED) && !e.has(flag::READ_IN_PROGRESS) {
+            GatherSlot::Dirty(frame)
+        } else {
+            GatherSlot::Skip
+        }
+    });
+    match selection {
+        GatherResult::Busy(at) => {
+            let prev = FLUSH_WAITERS.get(&g);
+            waiter.next = prev;
+            // SAFETY: `event` and `waiter` live on the caller's stack
+            // until signalled after `WRITE_IN_PROGRESS` clears.
+            unsafe {
+                crate::kcore::wait::init_event_raw(
+                    event.as_mut_ptr(),
+                    crate::kcore::EventKind::Notification,
+                    false,
+                );
             }
-            (Some(frame), Some(e)) if e.has(flag::MODIFIED) && !e.has(flag::READ_IN_PROGRESS) => {
-                let db = &mut pfn::frames(&mut g).db;
+            FLUSH_WAITERS.set(&mut g, core::ptr::from_mut(waiter));
+            drop(g);
+            drop(tlb);
+            Gathered::Busy(at)
+        }
+        GatherResult::Clean => {
+            drop(g);
+            drop(tlb);
+            Gathered::Clean
+        }
+        GatherResult::Run { start, frames, len } => {
+            let db = &mut pfn::frames(&mut g).db;
+            for &frame in &frames[..len] {
                 if let Err(e) = db.begin_write(frame, true) {
                     crate::debug::bugcheck(format_args!("mm: flushing a page: {}", e.0));
                 }
-                if nframes == 0 {
-                    start = j;
-                }
-                frames[nframes] = frame;
-                nframes += 1;
             }
-            _ if nframes == 0 => {}
-            _ => break,
-        }
-        j += 1;
-    }
-    drop(g);
-    drop(tlb);
-    if nframes == 0 {
-        Gathered::Clean
-    } else {
-        Gathered::Run {
-            start,
-            view_va: view,
-            frames,
-            len: nframes,
+            drop(g);
+            drop(tlb);
+            Gathered::Run {
+                start,
+                view_va: view,
+                frames,
+                len,
+            }
         }
     }
 }
@@ -511,27 +503,31 @@ fn write(
         frames.len()
     ));
     mdl_buf.prepare_write(view_va + (start * PAGE_SIZE) as u64, frames);
-    // SAFETY: the flush's own `PagingMdl` describes frames pinned by `begin_write`;
-    // the event and status block live on this stack until the event is signalled.
-    let status = unsafe {
+    // SAFETY: `event` lives on this stack until the synchronous write completes.
+    unsafe {
         crate::kcore::wait::init_event_raw(
             event.as_mut_ptr(),
             crate::kcore::EventKind::Notification,
             false,
         );
-        let sent = crate::io::paging::synchronous_page_write(
+    }
+    // SAFETY: the flush's own `PagingMdl` describes frames pinned by `begin_write`;
+    // the event and status block live on this stack until the event is signalled.
+    let sent = unsafe {
+        crate::io::paging::synchronous_page_write(
             file_ptr,
             mdl_buf.as_mdl_ptr(),
             offset as i64,
             event.as_mut_ptr(),
             &raw mut iosb,
             0,
-        );
-        if sent == STATUS_PENDING {
-            crate::kcore::wait::wait(Some(event.as_mut_ptr().cast()), None);
-        }
-        iosb.Status
+        )
     };
+    if sent == STATUS_PENDING {
+        // SAFETY: `event` was initialized above and will be signalled on IRP completion.
+        unsafe { crate::kcore::wait::wait(Some(event.as_mut_ptr().cast()), None) };
+    }
+    let status = iosb.Status;
     mdl_buf.unmap_system();
     let waiters = {
         let mut g = pfn::lock();
@@ -576,8 +572,10 @@ pub(crate) unsafe extern "C" fn MmCanFileBeTruncated(
     sop: *mut SECTION_OBJECT_POINTERS,
     new_size: *const i64,
 ) -> u8 {
-    // SAFETY: per the contract.
-    let (sop, size) = unsafe { (Sop::from_driver(sop), new_size.as_ref().map(|&s| s as u64)) };
+    // SAFETY: `sop` is null or a live `SECTION_OBJECT_POINTERS` per caller contract.
+    let sop = unsafe { Sop::from_driver(sop) };
+    // SAFETY: `new_size` is null or readable per caller contract.
+    let size = unsafe { new_size.as_ref() }.map(|&s| s as u64);
     let Some(sop) = sop else {
         return 1;
     };
@@ -801,16 +799,15 @@ pub(crate) extern "C" fn MmQuerySystemSize() -> u32 {
 #[allow(non_snake_case)]
 pub(crate) unsafe extern "C" fn MmMdlPageContentsState(mdl: *mut MDL, state: u32) -> u32 {
     const CONTENTS: i16 = 0x4000;
-    // SAFETY: per the contract.
-    unsafe {
-        if state == 2 {
-            return u32::from((*mdl).MdlFlags & CONTENTS != 0);
-        }
-        if state == 1 {
-            (*mdl).MdlFlags |= CONTENTS;
-        } else {
-            (*mdl).MdlFlags &= !CONTENTS;
-        }
+    // SAFETY: `mdl` is a live caller-owned `MDL` per caller contract.
+    let mdl_ref = unsafe { &mut *mdl };
+    if state == 2 {
+        return u32::from(mdl_ref.MdlFlags & CONTENTS != 0);
+    }
+    if state == 1 {
+        mdl_ref.MdlFlags |= CONTENTS;
+    } else {
+        mdl_ref.MdlFlags &= !CONTENTS;
     }
     state
 }

@@ -37,15 +37,14 @@ impl TableMem for UserTables {
     }
 
     fn read(&self, table: Pa, index: usize) -> u64 {
-        // SAFETY: `table` is a live page-table frame reachable through the
-        // direct map; `index` is below 512.
-        unsafe { AtomicU64::from_ptr(phys_to_virt(table).cast::<u64>().add(index)) }
+        // SAFETY: `table` is a live page-table frame in the direct map and `index < 512`.
+        unsafe { AtomicU64::from_ptr(phys_to_virt(table).cast::<u64>().wrapping_add(index)) }
             .load(Ordering::Acquire)
     }
 
     fn write(&mut self, table: Pa, index: usize, entry: u64) {
-        // SAFETY: as in `read`.
-        unsafe { AtomicU64::from_ptr(phys_to_virt(table).cast::<u64>().add(index)) }
+        // SAFETY: `table` is a live page-table frame in the direct map and `index < 512`.
+        unsafe { AtomicU64::from_ptr(phys_to_virt(table).cast::<u64>().wrapping_add(index)) }
             .store(entry, Ordering::Release);
     }
 }
@@ -792,9 +791,9 @@ fn leaf_atomic(root: Pa, va: u64) -> Option<&'static AtomicU64> {
         table = arch_pt.addr(entry);
     }
     let idx = ((va >> 12) & 0x1FF) as usize;
-    // SAFETY: `table` is a live page-table frame reachable through the direct
-    // map while the caller holds `AddressSpace::lock`; `idx` is below 512.
-    Some(unsafe { AtomicU64::from_ptr(phys_to_virt(table).cast::<u64>().add(idx)) })
+    // SAFETY: `table` is a live page-table frame in the direct map while `AddressSpace::lock`
+    // is held, and `idx < 512`.
+    Some(unsafe { AtomicU64::from_ptr(phys_to_virt(table).cast::<u64>().wrapping_add(idx)) })
 }
 
 impl AddressSpace {
@@ -1143,9 +1142,9 @@ fn walk_ptes_level(
     if level == 0 {
         let base_ptr = phys_to_virt(table).cast::<u64>();
         for idx in first_idx..=last_idx {
-            // SAFETY: `table` is a live page-table frame reachable through the
-            // direct map while the caller holds `AddressSpace::lock`; `idx < 512`.
-            let slot = unsafe { AtomicU64::from_ptr(base_ptr.add(idx)) };
+            // SAFETY: `table` is a live page-table frame in the direct map while
+            // `AddressSpace::lock` is held, and `idx < 512`.
+            let slot = unsafe { AtomicU64::from_ptr(base_ptr.wrapping_add(idx)) };
             if slot.load(Ordering::Relaxed) != 0 {
                 let va = table_base + (idx as u64) * span;
                 if !f(va, slot) {

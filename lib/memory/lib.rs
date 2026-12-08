@@ -18,6 +18,7 @@ pub mod addr;
 pub mod frames;
 #[allow(unsafe_code)]
 pub mod heap;
+pub mod image;
 pub mod pagefile;
 pub mod pfn;
 pub mod pooltab;

@@ -3075,10 +3075,9 @@ pub(crate) fn read_process_bytes(
         let (_pin, pa) =
             fault_and_pin(space, cur, false, is_cur).map_err(|_| STATUS_ACCESS_VIOLATION)?;
         let src_ptr = phys_to_virt(pa);
+        let dst_slice = &mut dst[off_dst..off_dst + chunk];
         // SAFETY: `_pin` pins `pa` for this iteration; `chunk` fits in one page.
-        unsafe {
-            core::ptr::copy_nonoverlapping(src_ptr, dst.as_mut_ptr().add(off_dst), chunk);
-        }
+        unsafe { core::ptr::copy_nonoverlapping(src_ptr, dst_slice.as_mut_ptr(), chunk) };
         drop(_pin);
         cur += chunk as u64;
         off_dst += chunk;
@@ -3112,10 +3111,9 @@ pub(crate) fn write_process_bytes(
         let (_pin, pa) =
             fault_and_pin(space, cur, true, is_cur).map_err(|_| STATUS_ACCESS_VIOLATION)?;
         let dst_ptr = phys_to_virt(pa);
+        let src_slice = &src[off_src..off_src + chunk];
         // SAFETY: `_pin` pins `pa` for this iteration; `chunk` fits in one page.
-        unsafe {
-            core::ptr::copy_nonoverlapping(src.as_ptr().add(off_src), dst_ptr, chunk);
-        }
+        unsafe { core::ptr::copy_nonoverlapping(src_slice.as_ptr(), dst_ptr, chunk) };
         drop(_pin);
         cur += chunk as u64;
         off_src += chunk;
@@ -3149,22 +3147,21 @@ pub(crate) fn atomic_push_slist_u64(
     let (_entry_pin, entry_pa) =
         fault_and_pin(space, entry_va, true, is_cur).map_err(|_| STATUS_ACCESS_VIOLATION)?;
     let mut prev_head = None;
-    // SAFETY: both addresses are 8-byte aligned, writable, and pinned in PFN.
-    unsafe {
-        let head_atom = &*phys_to_virt(head_pa).cast::<AtomicU64>();
-        let entry_atom = &*phys_to_virt(entry_pa).cast::<AtomicU64>();
-        for _ in 0..4096 {
-            let old = head_atom.load(Ordering::Acquire);
-            entry_atom.store(old, Ordering::Release);
-            if head_atom
-                .compare_exchange_weak(old, entry_va, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-            {
-                prev_head = Some(old);
-                break;
-            }
-            core::hint::spin_loop();
+    // SAFETY: `head_pa` is 8-byte aligned, writable, and pinned in PFN by `_head_pin`.
+    let head_atom = unsafe { &*phys_to_virt(head_pa).cast::<AtomicU64>() };
+    // SAFETY: `entry_pa` is 8-byte aligned, writable, and pinned in PFN by `_entry_pin`.
+    let entry_atom = unsafe { &*phys_to_virt(entry_pa).cast::<AtomicU64>() };
+    for _ in 0..4096 {
+        let old = head_atom.load(Ordering::Acquire);
+        entry_atom.store(old, Ordering::Release);
+        if head_atom
+            .compare_exchange_weak(old, entry_va, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            prev_head = Some(old);
+            break;
         }
+        core::hint::spin_loop();
     }
     prev_head.ok_or(STATUS_INSUFFICIENT_RESOURCES)
 }

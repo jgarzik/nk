@@ -139,7 +139,7 @@ pub(crate) fn tear_down_views(pdpt: Pa, views_lock: &PushLock<SessionViews>) {
 #[inline]
 fn pt_read_slot(table: Pa, idx: usize) -> u64 {
     // SAFETY: `table` is a live page-table frame reachable through HHDM; `idx < 512`.
-    unsafe { AtomicU64::from_ptr(phys_to_virt(table).cast::<u64>().add(idx)) }
+    unsafe { AtomicU64::from_ptr(phys_to_virt(table).cast::<u64>().wrapping_add(idx)) }
         .load(Ordering::Acquire)
 }
 
@@ -147,7 +147,7 @@ fn pt_read_slot(table: Pa, idx: usize) -> u64 {
 #[inline]
 fn pt_write_slot(table: Pa, idx: usize, val: u64) {
     // SAFETY: `table` is a live page-table frame reachable through HHDM; `idx < 512`.
-    unsafe { AtomicU64::from_ptr(phys_to_virt(table).cast::<u64>().add(idx)) }
+    unsafe { AtomicU64::from_ptr(phys_to_virt(table).cast::<u64>().wrapping_add(idx)) }
         .store(val, Ordering::Release);
 }
 
@@ -156,7 +156,7 @@ fn pt_write_slot(table: Pa, idx: usize, val: u64) {
 #[inline]
 fn pt_cas_slot(table: Pa, idx: usize, expected: u64, new: u64) -> Result<(), u64> {
     // SAFETY: `table` is a live page-table frame reachable through HHDM; `idx < 512`.
-    unsafe { AtomicU64::from_ptr(phys_to_virt(table).cast::<u64>().add(idx)) }
+    unsafe { AtomicU64::from_ptr(phys_to_virt(table).cast::<u64>().wrapping_add(idx)) }
         .compare_exchange(expected, new, Ordering::AcqRel, Ordering::Acquire)
         .map(|_| ())
 }
@@ -281,8 +281,8 @@ fn unmap_session_page(pdpt: Pa, va: u64) -> Option<Pa> {
     }
     let pt = arch_pt.addr(pt_e);
     let pt_idx = ((va >> 12) & 0x1FF) as usize;
-    // SAFETY: `pt` is a live leaf page-table frame reachable through HHDM.
-    let old = unsafe { AtomicU64::from_ptr(phys_to_virt(pt).cast::<u64>().add(pt_idx)) }
+    // SAFETY: `pt` is a live leaf page-table frame reachable through HHDM; `pt_idx < 512`.
+    let old = unsafe { AtomicU64::from_ptr(phys_to_virt(pt).cast::<u64>().wrapping_add(pt_idx)) }
         .swap(0, Ordering::AcqRel);
     arch_pt.present(old).then(|| arch_pt.addr(old))
 }
@@ -506,11 +506,10 @@ pub(crate) unsafe extern "C" fn MmMapViewInSessionSpaceEx(
             first_page,
         });
     }
-    // SAFETY: per the contract.
-    unsafe {
-        mapped_base.write(base as *mut c_void);
-        view_size.write(pages * PAGE_SIZE);
-    }
+    // SAFETY: `mapped_base` is a valid writable kernel pointer per caller contract.
+    unsafe { mapped_base.write(base as *mut c_void) };
+    // SAFETY: `view_size` is a valid writable kernel pointer per caller contract.
+    unsafe { view_size.write(pages * PAGE_SIZE) };
     STATUS_SUCCESS
 }
 
@@ -795,10 +794,9 @@ pub(crate) unsafe extern "C" fn MmMapViewInSystemSpace(
             && map::map(base + (i * PAGE_SIZE) as u64, pa, 1, Prot::RW).is_err()
         {
             // SAFETY: `pa` was just shared above and never mapped.
-            unsafe {
-                view::section_unshare_frame(held_section.as_ptr(), i as u64, pa);
-                unmap_and_unshare_system_range(base, i, pages, held_section.as_ptr());
-            }
+            unsafe { view::section_unshare_frame(held_section.as_ptr(), i as u64, pa) };
+            // SAFETY: unpublished VA range with `i` pages mapped so far.
+            unsafe { unmap_and_unshare_system_range(base, i, pages, held_section.as_ptr()) };
             return STATUS_INSUFFICIENT_RESOURCES;
         }
     }
@@ -819,11 +817,10 @@ pub(crate) unsafe extern "C" fn MmMapViewInSystemSpace(
         });
         SYSTEM_VIEW_COUNT.store(views.len(), Ordering::Release);
     }
-    // SAFETY: per the contract.
-    unsafe {
-        mapped_base.write(base as *mut c_void);
-        view_size.write(pages * PAGE_SIZE);
-    }
+    // SAFETY: `mapped_base` is a valid writable kernel pointer per caller contract.
+    unsafe { mapped_base.write(base as *mut c_void) };
+    // SAFETY: `view_size` is a valid writable kernel pointer per caller contract.
+    unsafe { view_size.write(pages * PAGE_SIZE) };
     STATUS_SUCCESS
 }
 
