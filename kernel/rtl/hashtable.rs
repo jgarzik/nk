@@ -55,7 +55,7 @@ impl Chunk {
 impl Drop for Chunk {
     fn drop(&mut self) {
         // SAFETY: `self.0` came from `pool::alloc` in `Chunk::try_new` and is uniquely owned.
-        unsafe { pool::free(self.0.as_ptr().cast()) }.ok();
+        unsafe { pool::free_checked(self.0.as_ptr().cast()) };
     }
 }
 
@@ -73,7 +73,7 @@ struct Directory {
 /// `table` is a live hash table created by `RtlCreateHashTable*`, with no
 /// concurrent mutable borrow of its `Directory`.
 unsafe fn with_dir<R>(table: *const RTL_DYNAMIC_HASH_TABLE, f: impl FnOnce(&Directory) -> R) -> R {
-    // SAFETY: per the contract, `Directory` is a live `Box<Directory>` pointer.
+    // SAFETY: per the contract, `Directory` is a live `PoolBox<Directory>` pointer.
     let dir = unsafe { &*(&raw const (*table).Directory).read().cast::<Directory>() };
     f(dir)
 }
@@ -86,7 +86,7 @@ unsafe fn with_dir_mut<R>(
     table: *mut RTL_DYNAMIC_HASH_TABLE,
     f: impl FnOnce(&mut Directory) -> R,
 ) -> R {
-    // SAFETY: per the contract, `Directory` is a live `Box<Directory>` pointer.
+    // SAFETY: per the contract, `Directory` is a live `PoolBox<Directory>` pointer.
     let dir = unsafe { &mut *(&raw const (*table).Directory).read().cast::<Directory>() };
     f(dir)
 }

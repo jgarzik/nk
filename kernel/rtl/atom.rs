@@ -44,10 +44,16 @@ unsafe fn validate_table<'a>(handle: *mut c_void) -> Option<&'a AtomTable> {
     if sz != size_of::<AtomTable>() {
         return None;
     }
-    // SAFETY: `pool::info` confirmed `handle` is a live kernel pool allocation
-    // of exact size `size_of::<AtomTable>()`.
-    let table = unsafe { &*handle.cast::<AtomTable>() };
-    (table.magic == ATOM_MAGIC).then_some(table)
+    let candidate = handle.cast::<AtomTable>();
+    // SAFETY: `pool::info` confirmed `candidate` is a live kernel pool allocation
+    // of exact size `size_of::<AtomTable>()`; verify `magic` via raw read before
+    // forming `&AtomTable` so non-table pool blocks are never aliased as `PushLock`.
+    let magic = unsafe { (&raw const (*candidate).magic).read() };
+    if magic != ATOM_MAGIC {
+        return None;
+    }
+    // SAFETY: validated live `AtomTable` allocation not concurrently destroyed.
+    Some(unsafe { &*candidate })
 }
 
 /// Read a NUL-terminated UTF-16 string up to `MAX_ATOM_CHARS` units.

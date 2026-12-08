@@ -287,6 +287,10 @@ pub(crate) unsafe extern "C" fn LdrResFindResourceDirectory(
     STATUS_SUCCESS
 }
 
+/// Maximum PE header span (`e_lfanew + COFF + Optional + section table`)
+/// copied when parsing a caller-supplied non-module buffer.
+const MAX_PE_HEADER_BYTES: usize = 1024 * 1024;
+
 /// [`RtlImageNtHeader`](https://learn.microsoft.com/en-us/windows/win32/api/winternl/nf-winternl-rtlimagentheader):
 /// locate the `IMAGE_NT_HEADERS` of a PE image mapped at `base`, or null.
 ///
@@ -309,15 +313,12 @@ pub(crate) unsafe extern "C" fn RtlImageNtHeader(base: *mut c_void) -> *mut c_vo
         };
     }
     let bytes = base.cast::<u8>();
-    // SAFETY: per the contract, DOS header is readable at `base`.
-    let b0 = unsafe { bytes.read() };
-    // SAFETY: per the contract, DOS header is readable at `base`.
-    let b1 = unsafe { bytes.add(1).read() };
-    if b0 != b'M' || b1 != b'Z' {
+    // SAFETY: per the contract, 64-byte DOS header is readable at `base`.
+    let dos = unsafe { bytes.cast::<[u8; 0x40]>().read_unaligned() };
+    if dos[0] != b'M' || dos[1] != b'Z' {
         return core::ptr::null_mut();
     }
-    // SAFETY: per the contract, `e_lfanew` lies at offset 0x3C of DOS header.
-    let lfanew = unsafe { bytes.add(0x3C).cast::<u32>().read_unaligned() } as usize;
+    let lfanew = u32::from_le_bytes([dos[0x3C], dos[0x3D], dos[0x3E], dos[0x3F]]) as usize;
     if !(0x40..0x1000_0000).contains(&lfanew) {
         return core::ptr::null_mut();
     }
@@ -370,20 +371,33 @@ pub(crate) unsafe extern "C" fn RtlImageDirectoryEntryToData(
     }
     // Caller-supplied non-module PE buffer: copy bounded headers into a local
     // buffer and delegate parsing + RVA translation to total `nk_pe`.
-    // SAFETY: per the contract.
-    let nt = unsafe { RtlImageNtHeader(base) }.cast::<u8>();
-    if nt.is_null() {
+    let bytes = base.cast::<u8>();
+    // SAFETY: per the contract, 64-byte DOS header is readable at `base`.
+    let dos = unsafe { bytes.cast::<[u8; 0x40]>().read_unaligned() };
+    if dos[0] != b'M' || dos[1] != b'Z' {
         return core::ptr::null_mut();
     }
-    let lfanew = nt.addr().wrapping_sub(base.addr());
-    // SAFETY: `nt` points to validated `PE\0\0` + COFF header.
-    let num_sections = unsafe { nt.add(6).cast::<u16>().read_unaligned() } as usize;
-    // SAFETY: `nt` points to validated `PE\0\0` + COFF header.
-    let opt_size = unsafe { nt.add(20).cast::<u16>().read_unaligned() } as usize;
+    let lfanew = u32::from_le_bytes([dos[0x3C], dos[0x3D], dos[0x3E], dos[0x3F]]) as usize;
+    if !(0x40..=MAX_PE_HEADER_BYTES).contains(&lfanew) {
+        return core::ptr::null_mut();
+    }
+    // SAFETY: `lfanew` points to COFF header (`PE\0\0` + 20-byte file header).
+    let coff = unsafe {
+        bytes
+            .wrapping_add(lfanew)
+            .cast::<[u8; 24]>()
+            .read_unaligned()
+    };
+    if &coff[..4] != b"PE\0\0" {
+        return core::ptr::null_mut();
+    }
+    let num_sections = u16::from_le_bytes([coff[6], coff[7]]) as usize;
+    let opt_size = u16::from_le_bytes([coff[20], coff[21]]) as usize;
     let Some(hdr_len) = lfanew
         .checked_add(24)
         .and_then(|v| v.checked_add(opt_size))
         .and_then(|v| v.checked_add(num_sections.checked_mul(40)?))
+        .filter(|&len| len <= MAX_PE_HEADER_BYTES)
     else {
         return core::ptr::null_mut();
     };
