@@ -150,6 +150,9 @@ pub(crate) fn init(info: &'static BootInfo) -> Result<(), &'static str> {
     BOOT.init(info);
     LOADER.mutex.init();
     let zero = memory::alloc_frames(1).ok_or("no memory for the frame of zeros")?;
+    map::set_direct_writable_range(zero, 1, false)
+        .map_err(|_| "cannot write-protect zero frame")?;
+    crate::testhooks::note_zero_frame(zero.raw());
     ZERO_FRAME.init(zero);
     let kernel_phys = memory::Pa::new(info.kernel_phys);
     #[expect(
@@ -1264,6 +1267,28 @@ fn load_image(
                 .map_err(|_| LoadError::NoMemory)?;
             }
         }
+        arch::sync_icache(memory::phys_to_virt(phys), pages * PAGE_SIZE);
+        // Write-protect direct-map aliases of non-writable driver pages
+        // (.text, .rdata, PE headers, .pdata) in coalesced contiguous runs;
+        // `release` restores the entire physical span to RW+NX before freeing.
+        let mut ro_run_start: Option<usize> = None;
+        for page in 0..=pages {
+            let is_ro = page < pages
+                && u32::try_from(page * PAGE_SIZE)
+                    .ok()
+                    .and_then(|rva| pe.page_flags(rva))
+                    .is_some_and(|flags| flags & nk_pe::SCN_MEM_WRITE == 0);
+            match (ro_run_start, is_ro) {
+                (None, true) => ro_run_start = Some(page),
+                (Some(start), false) => {
+                    let run_pa = phys.saturating_add((start * PAGE_SIZE) as u64);
+                    map::set_direct_writable_range(run_pa, page - start, false)
+                        .map_err(|_| LoadError::NoMemory)?;
+                    ro_run_start = None;
+                }
+                _ => {}
+            }
+        }
         Ok(())
     })();
     if let Err(e) = built {
@@ -1272,7 +1297,6 @@ fn load_image(
         unmap_view(view, pages);
         return Err(e);
     }
-    arch::sync_icache(memory::phys_to_virt(phys), pages * PAGE_SIZE);
     Ok(image)
 }
 
@@ -1712,6 +1736,15 @@ fn load_session_inner(
 
     memory::session::flush_session_image_range(base, pages);
     arch::sync_icache(memory::phys_to_virt(phys), pages * PAGE_SIZE);
+    // Write-protect direct-map aliases of shared read-only / executable
+    // session image pages (headers, .text, .rdata).
+    for page in &template {
+        if let SessionPage::Shared { pa, prot } = page
+            && !prot.write
+        {
+            map::set_direct_writable_range(*pa, 1, false).ok();
+        }
+    }
     phys_owned.into_pa();
     SESSION_IMAGES.lock().push(SessionImage {
         name: String::from(name),
@@ -1759,6 +1792,17 @@ fn release(mut image: Image, quarantine_va: bool) {
     } else {
         // SAFETY: unmapped above and no longer referenced.
         unsafe { map::free_va(image.base, image.pages) };
+    }
+    // Restore RW+NX on all direct-map aliases before returning physical frames
+    // to the frame allocator for reuse.
+    if image.pages != 0
+        && let Err(e) = map::set_direct_writable_range(image.phys, image.pages, true)
+    {
+        crate::debug::bugcheck(format_args!(
+            "0x0000001A MEMORY_MANAGEMENT: failed to restore direct-map RW for unloaded image {:#x} ({} pages): {e:?}",
+            image.phys.raw(),
+            image.pages
+        ));
     }
     // SAFETY: physical frames are unmapped and no longer referenced.
     unsafe { memory::free_frames(image.phys, image.pages) };

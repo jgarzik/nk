@@ -449,8 +449,86 @@ pub(crate) fn translate(va: u64) -> Option<Pa> {
 /// The physical address `va` maps to in the kernel address space, and
 /// whether the mapping may be written.
 pub(crate) fn lookup(va: u64) -> Option<(Pa, bool)> {
+    lookup_prot(va).map(|(pa, prot)| (pa, prot.write))
+}
+
+/// The physical address `va` maps to in the kernel address space together with
+/// its decoded leaf [`Prot`] (write, exec, user, and caching attributes).
+pub(crate) fn lookup_prot(va: u64) -> Option<(Pa, Prot)> {
     let _guard = NEXT_VA.lock();
-    pt::lookup(&Tables, &arch::pt_arch(), arch::pt_root_of(va), va)
+    pt::lookup_prot(&Tables, &arch::pt_arch(), arch::pt_root_of(va), va)
+}
+
+/// Update the write permission on the direct-map aliases of `pages` contiguous
+/// physical frames starting at page-aligned `pa`, splitting any enclosing 1 GiB
+/// or 2 MiB direct-map blocks on demand and shooting down TLBs across all CPUs.
+///
+/// On mid-range allocation failure while write-protecting (`writable == false`),
+/// any pages already flipped to read-only in this call are restored to writable
+/// before returning `Err`.
+pub(crate) fn set_direct_writable_range(
+    pa: Pa,
+    pages: usize,
+    writable: bool,
+) -> Result<(), MapError> {
+    if !pa.is_page_aligned() {
+        return Err(MapError::Unaligned);
+    }
+    if pages == 0 {
+        return Ok(());
+    }
+    let base_va = phys_to_virt(pa) as u64;
+    let _guard = NEXT_VA.lock();
+    let (root, arch_pt) = (arch::pt_root_of(base_va), arch::pt_arch());
+    let mut first_changed: Option<usize> = None;
+    let mut last_changed: usize = 0;
+    for i in 0..pages {
+        let va = base_va + (i * PAGE_SIZE) as u64;
+        match pt::set_page_writable(
+            &mut Tables,
+            &arch_pt,
+            root,
+            va,
+            writable,
+            arch::page_table_publish_barrier,
+        ) {
+            Ok(Some((old, did_split))) if old != writable || did_split => {
+                if first_changed.is_none() {
+                    first_changed = Some(i);
+                }
+                last_changed = i;
+            }
+            Ok(_) => {}
+            Err(err) => {
+                if !writable && let Some(first) = first_changed {
+                    for j in first..i {
+                        let rva = base_va + (j * PAGE_SIZE) as u64;
+                        pt::set_page_writable(
+                            &mut Tables,
+                            &arch_pt,
+                            root,
+                            rva,
+                            true,
+                            arch::page_table_publish_barrier,
+                        )
+                        .ok();
+                    }
+                    arch::flush_tlb_range(
+                        base_va + (first * PAGE_SIZE) as u64,
+                        last_changed - first + 1,
+                    );
+                }
+                return Err(err);
+            }
+        }
+    }
+    if let Some(first) = first_changed {
+        arch::flush_tlb_range(
+            base_va + (first * PAGE_SIZE) as u64,
+            last_changed - first + 1,
+        );
+    }
+    Ok(())
 }
 
 /// The memory caching attribute of the direct-map entry covering physical
