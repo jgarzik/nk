@@ -125,11 +125,13 @@ pub(super) unsafe fn start(
     mode: PreviousMode,
 ) -> Result<Pending, IoError> {
     // SAFETY: per the contract.
-    unsafe { start_with_iosb(file, irp, mode, 0) }
+    unsafe { start_with_iosb(file, irp, mode, 0, None) }
 }
 
 /// As [`start`], recording `caller_iosb` on the IRP's intrusive thread entry so
-/// `NtCancelSynchronousIoFile` can match an explicit `IoRequestToCancel`.
+/// `NtCancelSynchronousIoFile` can match an explicit `IoRequestToCancel`, and
+/// optionally transferring an owned `held_file` reference into `SyncSendOpts`
+/// so no uncovered `Drop` sits across the driver call.
 ///
 /// # Safety
 /// As [`start`].
@@ -138,6 +140,7 @@ unsafe fn start_with_iosb(
     irp: irp::FreshIrp,
     mode: PreviousMode,
     caller_iosb: usize,
+    held_file: Option<ObRef<FILE_OBJECT>>,
 ) -> Result<Pending, IoError> {
     let view = irp.as_view();
     // SAFETY: `file` is a live `FILE_OBJECT` kept alive until `Pending::wait`.
@@ -155,7 +158,7 @@ unsafe fn start_with_iosb(
     let opts = irp::SyncSendOpts {
         mode,
         held_device: None,
-        held_file: None,
+        held_file,
         enroll_sync_iosb: Some(caller_iosb),
         critical_region: true,
     };
@@ -266,12 +269,10 @@ unsafe fn send_referenced_with_iosb(
         build(file, &irp, granted)?;
         Ok(irp)
     });
-    let mut pending = built.and_then(|irp| {
-        // SAFETY: per the contract.
-        unsafe { start_with_iosb(file, irp, rq.mode(), caller_iosb) }
-    })?;
-    pending.wait.set_held_file(file_ref);
-    Ok(pending)
+    let irp = built?;
+    // SAFETY: transfers `file_ref` into `SyncSendOpts` so `send_sync` covers
+    // it across `call_driver` and releases it on error, unwind, or `Pending::wait`.
+    unsafe { start_with_iosb(file, irp, rq.mode(), caller_iosb, Some(file_ref)) }
 }
 
 /// Asynchronous completion target shared across async read/write and control
@@ -322,7 +323,7 @@ unsafe fn send_async_referenced_ex(
     let deferred_iosb = async_comp.iosb.into_user();
     // Keep an extra RAII pin for `sync_wait` before transferring `file_ref`
     // and optional `event_ref` into `irp`'s `IopCompleteRequest` APC.
-    let _sync_pin: Option<crate::object::object::ObRef> = sync_wait.then(|| match event_ref {
+    let sync_pin: Option<crate::object::object::ObRef> = sync_wait.then(|| match event_ref {
         Some(ref ev) => ev.clone_ref(),
         None => file_ref.clone_ref().into_untyped(),
     });
@@ -376,12 +377,12 @@ unsafe fn send_async_referenced_ex(
         );
     }
     let device_object = next.device_object();
-    let status = kcore::seh::drop_on_unwind(kcore::mutex::CriticalRegionGuard::enter(), |_| {
-        // SAFETY: `device_object` and `irp` are live and fully initialized for async dispatch.
-        unsafe { irp::call_driver(device_object, irp, &Guard::Nothing) }
-    });
-    if sync_wait {
-        if status == STATUS_PENDING {
+    let status = kcore::seh::drop_on_unwind(sync_pin, |_sync_pin| {
+        let status = kcore::seh::drop_on_unwind(kcore::mutex::CriticalRegionGuard::enter(), |_| {
+            // SAFETY: `device_object` and `irp` are live and fully initialized for async dispatch.
+            unsafe { irp::call_driver(device_object, irp, &Guard::Nothing) }
+        });
+        if sync_wait && status == STATUS_PENDING {
             let ev_ptr = if !held_event.is_null() {
                 held_event.cast()
             } else {
@@ -399,12 +400,12 @@ unsafe fn send_async_referenced_ex(
                 unsafe { kcore::wait::wait(Some(ev_ptr), None) };
             }
         }
-        drop(_sync_pin);
-        if status == STATUS_PENDING {
-            // SAFETY: `iosb_raw` is validated/probed according to `rq`.
-            let iosb_in = unsafe { crate::syscall::capture::UserIn::new(iosb_raw, rq) };
-            return NtSuccess::from_status(iosb_in.read()?.Status);
-        }
+        status
+    });
+    if sync_wait && status == STATUS_PENDING {
+        // SAFETY: `iosb_raw` is validated/probed according to `rq`.
+        let iosb_in = unsafe { crate::syscall::capture::UserIn::new(iosb_raw, rq) };
+        return NtSuccess::from_status(iosb_in.read()?.Status);
     }
     NtSuccess::from_status(status)
 }

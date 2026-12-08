@@ -154,9 +154,11 @@ fn tell(ids: &[u64], class: &[u8; 16], link: &str, arrived: bool) {
             SymbolicLinkName: string,
         });
     }
-    for &id in ids {
-        call(id, EVENT_CATEGORY_DEVICE_INTERFACE_CHANGE, structure.cast());
-    }
+    crate::kcore::seh::drop_on_unwind((name, block), |(_name, _block)| {
+        for &id in ids {
+            call(id, EVENT_CATEGORY_DEVICE_INTERFACE_CHANGE, structure.cast());
+        }
+    });
 }
 
 /// One queued asynchronous PnP notification delivered in strict FIFO order.

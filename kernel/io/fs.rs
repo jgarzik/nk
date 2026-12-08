@@ -33,9 +33,16 @@ const TAG_FS_NOTIFY: u32 = u32::from_le_bytes(*b"IoFn");
 /// waits on an event for in-flight `notify_fs_change` invocations before
 /// dropping the driver reference.
 struct FsNotification {
-    driver: ObRef<DRIVER_OBJECT>,
     callback: usize,
     rundown: crate::executive::rundown::Rundown,
+}
+
+/// Active registration stored under [`DATABASE`]: keeps the `ObRef<DRIVER_OBJECT>`
+/// outside `PoolArc<FsNotification>` so `IoUnregisterFsRegistrationChange` drops
+/// the driver reference synchronously after `rundown.wait_for_release()` returns.
+struct FsNotificationSlot {
+    driver: ObRef<DRIVER_OBJECT>,
+    entry: PoolArc<FsNotification>,
 }
 
 /// The registered file systems' control devices, each queue in the
@@ -47,7 +54,7 @@ struct Database {
     changes: u32,
     shut_down: bool,
     /// Entries registered via `IoRegisterFsRegistrationChangeMountAware`.
-    notifications: Vec<PoolArc<FsNotification>>,
+    notifications: Vec<FsNotificationSlot>,
 }
 
 /// Windows keeps this under `IopDatabaseResource`. NK holds its lock
@@ -140,9 +147,9 @@ unsafe fn notify_fs_change(device: *mut DEVICE_OBJECT, active: u8) {
         if out.try_reserve_exact(database.notifications.len()).is_err() {
             return;
         }
-        for entry in &database.notifications {
+        for slot in &database.notifications {
             if let Some(guard) =
-                crate::executive::rundown::ArcRundownGuard::try_acquire(entry.clone(), |e| {
+                crate::executive::rundown::ArcRundownGuard::try_acquire(slot.entry.clone(), |e| {
                     &e.rundown
                 })
             {
@@ -205,12 +212,15 @@ pub(crate) unsafe extern "C" fn IoRegisterFsRegistrationChangeMountAware(
     let Ok(entry) = PoolArc::try_new(
         TAG_FS_NOTIFY,
         FsNotification {
-            driver: driver_ref,
             callback: routine as *const () as usize,
             rundown: crate::executive::rundown::Rundown::new(),
         },
     ) else {
         return STATUS_INSUFFICIENT_RESOURCES;
+    };
+    let slot = FsNotificationSlot {
+        driver: driver_ref,
+        entry,
     };
     let mut existing: Vec<*mut DEVICE_OBJECT> = {
         let mut database = DATABASE.lock();
@@ -222,7 +232,7 @@ pub(crate) unsafe extern "C" fn IoRegisterFsRegistrationChangeMountAware(
             drop(database);
             return STATUS_INSUFFICIENT_RESOURCES;
         }
-        database.notifications.push(entry);
+        database.notifications.push(slot);
         for q in &database.queues {
             for &addr in q {
                 let dev = core::ptr::with_exposed_provenance_mut::<DEVICE_OBJECT>(addr);
@@ -284,23 +294,23 @@ pub(crate) unsafe extern "C" fn IoUnregisterFsRegistrationChange(
     }
     let removed = {
         let mut database = DATABASE.lock();
-        if let Some(pos) = database.notifications.iter().position(|e| {
-            e.driver.as_ptr() == driver && e.callback == routine as *const () as usize
+        if let Some(pos) = database.notifications.iter().position(|slot| {
+            slot.driver.as_ptr() == driver && slot.entry.callback == routine as *const () as usize
         }) {
-            let entry = database.notifications.remove(pos);
+            let slot = database.notifications.remove(pos);
             if database.notifications.is_empty() {
                 database.notifications.shrink_to_fit();
             }
-            Some(entry)
+            Some(slot)
         } else {
             None
         }
     };
-    if let Some(entry) = removed {
-        let _was_first = entry.rundown.wait_for_release();
-        // Dropping `entry` releases `FsNotification::driver` once all
-        // rundown-protected `notify_fs_change` callbacks finish.
-        drop(entry);
+    if let Some(slot) = removed {
+        let _was_first = slot.entry.rundown.wait_for_release();
+        // Dropping `slot` releases `slot.driver` synchronously now that all
+        // rundown-protected `notify_fs_change` callbacks have completed.
+        drop(slot);
     }
 }
 
@@ -326,8 +336,8 @@ pub(crate) unsafe extern "C" fn IoEnumerateRegisteredFiltersList(
         if out.try_reserve_exact(database.notifications.len()).is_err() {
             return STATUS_INSUFFICIENT_RESOURCES;
         }
-        for entry in &database.notifications {
-            out.push(entry.driver.clone_ref().into_untyped());
+        for slot in &database.notifications {
+            out.push(slot.driver.clone_ref().into_untyped());
         }
         out
     };

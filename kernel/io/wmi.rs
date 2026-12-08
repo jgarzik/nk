@@ -518,6 +518,22 @@ unsafe fn send_query(
     Some((outcome.iosb_status, outcome.information))
 }
 
+/// Reclaims a WMI query pool buffer after [`send_query`] completes normally.
+///
+/// While [`send_query`] is in flight (or if it returns `None` / unwinds via SEH),
+/// ownership is lowered to a raw pointer via `PoolBlock::into_raw()` so no
+/// uncovered destructor crosses the driver call and a tardy driver holding
+/// `IRP.SystemBuffer` never hits a UAF.
+struct CompletedWmiBuf(*mut u8);
+
+impl Drop for CompletedWmiBuf {
+    fn drop(&mut self) {
+        // SAFETY: `send_query` returned `Some(_)`, meaning the IRP completed
+        // and no driver references this uniquely owned pool block anymore.
+        unsafe { pool::free_checked(self.0.cast()) };
+    }
+}
+
 /// Snapshot and reference all active provider devices registered for `guid`.
 fn referenced_providers(guid: &[u8; 16]) -> Vec<(ObRef<DEVICE_OBJECT>, u32)> {
     let mut out = Vec::new();
@@ -718,23 +734,22 @@ pub(crate) unsafe extern "C" fn IoWMIQuerySingleInstance(
             core::ptr::copy_nonoverlapping(name_us.Buffer.cast::<u8>(), name_dst, name_bytes)
         };
         let dev = prov_ref.as_ptr();
-        // SAFETY: `dev` is held by `prov_ref`; `buf` is `buf_size` bytes of pool.
+        let buf = block.into_raw();
+        // SAFETY: `dev` is held by `prov_ref`; `buf` is `buf_size` bytes of pool
+        // kept live across `send_query` (and intentionally leaked on `None` or SEH unwind).
         let answered =
             unsafe { send_query(dev, IRP_MN_QUERY_SINGLE_INSTANCE, &guid, buf, buf_size) };
         let Some((status, written)) = answered else {
-            // `send_query` intentionally leaked the uncompleted IRP whose
-            // `SystemBuffer` points at `buf`; transfer ownership so a tardy
-            // driver touching `SystemBuffer` never hits a UAF.
-            let _ = block.into_raw();
             return STATUS_UNSUCCESSFUL;
         };
+        let _buf_guard = CompletedWmiBuf(buf);
         if status == STATUS_WMI_INSTANCE_NOT_FOUND || status == STATUS_WMI_GUID_NOT_FOUND {
             continue;
         }
         if status == STATUS_BUFFER_TOO_SMALL || written == NEEDED_ONLY {
             // SAFETY: `buf` holds at least 4 bytes.
             let needed = unsafe { buf.cast::<u32>().read_unaligned() };
-            drop(block);
+            drop(_buf_guard);
             // SAFETY: per the contract.
             unsafe { in_out_buffer_size.write_unaligned(needed) };
             return STATUS_BUFFER_TOO_SMALL;
@@ -743,7 +758,7 @@ pub(crate) unsafe extern "C" fn IoWMIQuerySingleInstance(
             let total = written.min(buf_size);
             let total_u32 = u32::try_from(total).unwrap_or(u32::MAX);
             if total > caller_size || out_buffer.is_null() {
-                drop(block);
+                drop(_buf_guard);
                 // SAFETY: per the contract.
                 unsafe { in_out_buffer_size.write_unaligned(total_u32) };
                 return STATUS_BUFFER_TOO_SMALL;
@@ -811,22 +826,21 @@ pub(crate) unsafe extern "C" fn IoWMIQueryAllData(
         // SAFETY: `0x30 + 4 <= buf_size`.
         unsafe { data_off_slot.write_unaligned(0x48) }; // DataBlockOffset
         let dev = prov_ref.as_ptr();
-        // SAFETY: `dev` is held by `prov_ref`; `buf` is `buf_size` bytes of pool.
+        let buf = block.into_raw();
+        // SAFETY: `dev` is held by `prov_ref`; `buf` is `buf_size` bytes of pool
+        // kept live across `send_query` (and intentionally leaked on `None` or SEH unwind).
         let answered = unsafe { send_query(dev, IRP_MN_QUERY_ALL_DATA, &guid, buf, buf_size) };
         let Some((status, written)) = answered else {
-            // `send_query` intentionally leaked the uncompleted IRP whose
-            // `SystemBuffer` points at `buf`; transfer ownership so a tardy
-            // driver touching `SystemBuffer` never hits a UAF.
-            let _ = block.into_raw();
             return STATUS_UNSUCCESSFUL;
         };
+        let _buf_guard = CompletedWmiBuf(buf);
         if status == STATUS_WMI_GUID_NOT_FOUND || status == STATUS_WMI_INSTANCE_NOT_FOUND {
             continue;
         }
         if status == STATUS_BUFFER_TOO_SMALL || written == NEEDED_ONLY {
             // SAFETY: `buf` holds at least 4 bytes.
             let needed = unsafe { buf.cast::<u32>().read_unaligned() };
-            drop(block);
+            drop(_buf_guard);
             // SAFETY: per the contract.
             unsafe { in_out_buffer_size.write_unaligned(needed) };
             return STATUS_BUFFER_TOO_SMALL;
@@ -835,7 +849,7 @@ pub(crate) unsafe extern "C" fn IoWMIQueryAllData(
             let total = written.min(buf_size);
             let total_u32 = u32::try_from(total).unwrap_or(u32::MAX);
             if total > caller_size || out_buffer.is_null() {
-                drop(block);
+                drop(_buf_guard);
                 // SAFETY: per the contract.
                 unsafe { in_out_buffer_size.write_unaligned(total_u32) };
                 return STATUS_BUFFER_TOO_SMALL;
@@ -1016,22 +1030,21 @@ pub(crate) unsafe extern "C" fn IoWMIExecuteMethod(
             }
         }
         let dev = prov_ref.as_ptr();
-        // SAFETY: `dev` is held by `prov_ref`; `buf` is `buf_size` bytes of pool.
+        let buf = block.into_raw();
+        // SAFETY: `dev` is held by `prov_ref`; `buf` is `buf_size` bytes of pool
+        // kept live across `send_query` (and intentionally leaked on `None` or SEH unwind).
         let answered = unsafe { send_query(dev, IRP_MN_EXECUTE_METHOD, &guid, buf, buf_size) };
         let Some((status, written)) = answered else {
-            // `send_query` intentionally leaked the uncompleted IRP whose
-            // `SystemBuffer` points at `buf`; transfer ownership so a tardy
-            // driver touching `SystemBuffer` never hits a UAF.
-            let _ = block.into_raw();
             return STATUS_UNSUCCESSFUL;
         };
+        let _buf_guard = CompletedWmiBuf(buf);
         if status == STATUS_WMI_INSTANCE_NOT_FOUND || status == STATUS_WMI_GUID_NOT_FOUND {
             continue;
         }
         if status == STATUS_BUFFER_TOO_SMALL || written == NEEDED_ONLY {
             // SAFETY: `buf` holds at least 4 bytes.
             let needed = unsafe { buf.cast::<u32>().read_unaligned() };
-            drop(block);
+            drop(_buf_guard);
             let out_need = needed.saturating_sub(data_off_u32);
             // SAFETY: per the contract.
             unsafe { out_buffer_size.write_unaligned(out_need) };
@@ -1046,7 +1059,7 @@ pub(crate) unsafe extern "C" fn IoWMIExecuteMethod(
             let out_len_u32 = unsafe { out_len_slot.read_unaligned() };
             let out_len = out_len_u32 as usize;
             if out_len > caller_out_size || (out_len > 0 && in_out_buffer.is_null()) {
-                drop(block);
+                drop(_buf_guard);
                 // SAFETY: per the contract.
                 unsafe { out_buffer_size.write_unaligned(out_len_u32) };
                 return STATUS_BUFFER_TOO_SMALL;

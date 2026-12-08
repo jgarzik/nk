@@ -151,9 +151,10 @@ unsafe fn notify_volume_event(
         unsafe { event_slot.write_unaligned(guid) };
         event_notification.cast_const()
     };
-    // SAFETY: `device` owns a referenced target device object and `notif_ptr` is valid for this call.
-    unsafe { notify::report_target_change(device.as_ptr(), notif_ptr, now, 0, 0) };
-    drop(device);
+    crate::kcore::seh::drop_on_unwind(device, |device| {
+        // SAFETY: `device` owns a referenced target device object and `notif_ptr` is valid for this call.
+        unsafe { notify::report_target_change(device.as_ptr(), notif_ptr, now, 0, 0) };
+    });
     STATUS_SUCCESS
 }
 

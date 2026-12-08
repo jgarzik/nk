@@ -1125,11 +1125,6 @@ impl SyncWait {
         unsafe { cancel_irp(self.irp.as_ptr()) }
     }
 
-    /// Attach a referenced `FILE_OBJECT` to keep alive until completion finishes.
-    pub(crate) fn set_held_file(&mut self, file: crate::object::object::ObRef<FILE_OBJECT>) {
-        self.held_file = Some(file);
-    }
-
     /// Consume without freeing (used only before an immediate bugcheck when a
     /// create driver returned non-pending without completing the IRP).
     pub(crate) fn leak_for_bugcheck(self) {
@@ -2522,10 +2517,8 @@ pub(crate) unsafe extern "C" fn IoSetCompletionRoutineEx(
             control,
         },
     ) else {
-        // `dev_ref` drops automatically; release the driver pin if we took it.
-        if pinned {
-            super::driver::unpin_completion(driver);
-        }
+        // `PoolBox::try_new` drops the moved `CompletionEx` value on OOM,
+        // releasing both `_device` and the driver completion pin via `Drop`.
         return STATUS_INSUFFICIENT_RESOURCES;
     };
     release_completion_ex_at(&next);

@@ -2111,10 +2111,10 @@ pub(crate) fn set_security_object(
     }
     let (body, _) = handle::reference_for(handle.as_u64(), None, req_access, rq)?;
     let kblock = Copies::block(&captured.parts()).ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
-    // SAFETY: `body` is referenced and `kblock` is a validated self-relative kernel SD.
-    let st =
-        unsafe { set_object_security_by_pointer(body.cast(), information, kblock.as_ptr().cast()) };
-    drop(kblock);
+    let st = crate::kcore::seh::drop_on_unwind(kblock, |kblock| {
+        // SAFETY: `body` is referenced and `kblock` is a validated self-relative kernel SD.
+        unsafe { set_object_security_by_pointer(body.cast(), information, kblock.as_ptr().cast()) }
+    });
     NtSuccess::from_status(st)
 }
 

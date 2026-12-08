@@ -1634,12 +1634,13 @@ unsafe fn call_reinitialize(entry: Reinitialize, flag: u32) {
     // SAFETY: `driver` is kept alive by `entry.driver`.
     unsafe { clear_driver_flags(driver, flag) };
     // SAFETY: `entry.routine` is the driver's registered `DRIVER_REINITIALIZE` routine,
-    // called at `PASSIVE_LEVEL` in a system thread where an exception is unhandled.
+    // called at `PASSIVE_LEVEL` in a system thread where an exception is unhandled;
+    // `call_base` isolates `entry`'s `Drop` from the guarded call frame (Rule 7).
     unsafe {
-        seh::call(
+        seh::call_base(
             entry.routine,
             [driver.addr(), entry.context, count as usize, 0],
-            &Guard::Base(Unhandled::SystemThread),
+            Unhandled::SystemThread,
         );
     }
     drop(entry);
@@ -1675,6 +1676,17 @@ pub(crate) unsafe fn drain_reinitialize(driver: *mut DRIVER_OBJECT) -> usize {
                 if queues.later.is_empty() {
                     queues.later.shrink_to_fit();
                 }
+                if removed != 0 {
+                    // Clear reinit flags INSIDE `REINITIALIZE` so a concurrent
+                    // `register_reinitialize` cannot have its flag wiped.
+                    // SAFETY: `driver` is a live `DRIVER_OBJECT` referenced by the caller.
+                    unsafe {
+                        clear_driver_flags(
+                            driver,
+                            DRVO_BOOTREINIT_REGISTERED | DRVO_REINIT_REGISTERED,
+                        );
+                    }
+                }
             }
             entry
         };
@@ -1683,10 +1695,6 @@ pub(crate) unsafe fn drain_reinitialize(driver: *mut DRIVER_OBJECT) -> usize {
         };
         removed += 1;
         drop(entry);
-    }
-    if removed != 0 {
-        // SAFETY: `driver` is a live `DRIVER_OBJECT` referenced by the caller.
-        unsafe { clear_driver_flags(driver, DRVO_BOOTREINIT_REGISTERED | DRVO_REINIT_REGISTERED) };
     }
     removed
 }

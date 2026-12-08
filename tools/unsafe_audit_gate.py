@@ -114,7 +114,11 @@ RAW_REGION_ALLOWED_FILES = frozenset(
         "kernel/fsrtl/acquire.rs",
     }
 )
-RAW_POOL_FREE_RE = re.compile(r"\bpool::free\s*\(")
+RAW_POOL_FREE_RE = re.compile(
+    r"(?:\bpool::free\s*\("
+    r"|\bpool::free\b(?=\s*(?:;|as\b))"
+    r"|\bpool::\{[^{}]*\bfree\b)"
+)
 RAW_POOL_FREE_ALLOWED_FILES = frozenset(
     {
         "kernel/memory/pool.rs",

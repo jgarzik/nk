@@ -677,14 +677,15 @@ class UnsafeAuditGateTests(unittest.TestCase):
                 {
                     "kernel/rt.rs": "fn dealloc(p: *mut u8) { let _ = unsafe { pool::free(p) }; }\n",
                     "kernel/foo/bar.rs": (
+                        "use crate::memory::pool::{free, free_checked};\n"
                         "fn bad(p: *mut u8) { unsafe { pool::free(p) }.ok(); }\n"
                         "fn good(p: *mut u8) { unsafe { pool::free_checked(p.cast()) }; }\n"
                     ),
                 },
             )
             errs = gate.check_pool_free_confinement(repo)
-            self.assertEqual(len(errs), 1)
-            self.assertIn("pool-free-confinement", errs[0])
+            self.assertEqual(len(errs), 2)
+            self.assertTrue(all("pool-free-confinement" in e for e in errs))
 
     def test_raw_ob_ref_deref_counts_outside_object(self) -> None:
         with scratch_dir() as tmp:
