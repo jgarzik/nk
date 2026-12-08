@@ -19,7 +19,7 @@
 use super::{device, irp};
 use crate::kcore::{self, Rank, SpinLock};
 use crate::memory::pool::PoolArc;
-use crate::object::object::{self, ObRef};
+use crate::object::object::ObRef;
 use alloc::vec::Vec;
 use nk_io::mount::{self as rules, Next, Offer, Queue};
 use nk_ntabi::io::*;
@@ -33,9 +33,16 @@ const TAG_FS_NOTIFY: u32 = u32::from_le_bytes(*b"IoFn");
 /// waits on an event for in-flight `notify_fs_change` invocations before
 /// dropping the driver reference.
 struct FsNotification {
-    driver: usize,
     callback: usize,
     rundown: crate::executive::rundown::Rundown,
+}
+
+/// Active registration stored under [`DATABASE`]: keeps the `ObRef<DRIVER_OBJECT>`
+/// outside `PoolArc<FsNotification>` so `IoUnregisterFsRegistrationChange` drops
+/// the driver reference synchronously after `rundown.wait_for_release()` returns.
+struct FsNotificationSlot {
+    driver: ObRef<DRIVER_OBJECT>,
+    entry: PoolArc<FsNotification>,
 }
 
 /// The registered file systems' control devices, each queue in the
@@ -47,7 +54,7 @@ struct Database {
     changes: u32,
     shut_down: bool,
     /// Entries registered via `IoRegisterFsRegistrationChangeMountAware`.
-    notifications: Vec<PoolArc<FsNotification>>,
+    notifications: Vec<FsNotificationSlot>,
 }
 
 /// Windows keeps this under `IopDatabaseResource`. NK holds its lock
@@ -140,9 +147,9 @@ unsafe fn notify_fs_change(device: *mut DEVICE_OBJECT, active: u8) {
         if out.try_reserve_exact(database.notifications.len()).is_err() {
             return;
         }
-        for entry in &database.notifications {
+        for slot in &database.notifications {
             if let Some(guard) =
-                crate::executive::rundown::ArcRundownGuard::try_acquire(entry.clone(), |e| {
+                crate::executive::rundown::ArcRundownGuard::try_acquire(slot.entry.clone(), |e| {
                     &e.rundown
                 })
             {
@@ -197,15 +204,23 @@ pub(crate) unsafe extern "C" fn IoRegisterFsRegistrationChangeMountAware(
     if driver.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
+    // Hold a reference on `driver` while the registration is active so
+    // concurrent `IoEnumerateRegisteredFiltersList` and `notify_fs_change`
+    // always observe a live `DRIVER_OBJECT` under `DATABASE`.
+    // SAFETY: `driver` is a live `DRIVER_OBJECT` per caller contract.
+    let driver_ref = unsafe { ObRef::<DRIVER_OBJECT>::new_typed(driver) };
     let Ok(entry) = PoolArc::try_new(
         TAG_FS_NOTIFY,
         FsNotification {
-            driver: driver.addr(),
             callback: routine as *const () as usize,
             rundown: crate::executive::rundown::Rundown::new(),
         },
     ) else {
         return STATUS_INSUFFICIENT_RESOURCES;
+    };
+    let slot = FsNotificationSlot {
+        driver: driver_ref,
+        entry,
     };
     let mut existing: Vec<*mut DEVICE_OBJECT> = {
         let mut database = DATABASE.lock();
@@ -214,14 +229,10 @@ pub(crate) unsafe extern "C" fn IoRegisterFsRegistrationChangeMountAware(
         if database.notifications.try_reserve(1).is_err()
             || devs.try_reserve_exact(total_devs).is_err()
         {
+            drop(database);
             return STATUS_INSUFFICIENT_RESOURCES;
         }
-        // Hold a reference on `driver` while the registration is active so
-        // concurrent `IoEnumerateRegisteredFiltersList` and `notify_fs_change`
-        // always observe a live `DRIVER_OBJECT` under `DATABASE`.
-        // SAFETY: `driver` is a live `DRIVER_OBJECT` per caller contract.
-        unsafe { object::reference(driver.cast()) };
-        database.notifications.push(entry);
+        database.notifications.push(slot);
         for q in &database.queues {
             for &addr in q {
                 let dev = core::ptr::with_exposed_provenance_mut::<DEVICE_OBJECT>(addr);
@@ -281,25 +292,25 @@ pub(crate) unsafe extern "C" fn IoUnregisterFsRegistrationChange(
     if driver.is_null() {
         return;
     }
-    let removed =
-        {
-            let mut database = DATABASE.lock();
-            if let Some(pos) = database.notifications.iter().position(|e| {
-                e.driver == driver.addr() && e.callback == routine as *const () as usize
-            }) {
-                let entry = database.notifications.remove(pos);
-                if database.notifications.is_empty() {
-                    database.notifications.shrink_to_fit();
-                }
-                Some(entry)
-            } else {
-                None
+    let removed = {
+        let mut database = DATABASE.lock();
+        if let Some(pos) = database.notifications.iter().position(|slot| {
+            slot.driver.as_ptr() == driver && slot.entry.callback == routine as *const () as usize
+        }) {
+            let slot = database.notifications.remove(pos);
+            if database.notifications.is_empty() {
+                database.notifications.shrink_to_fit();
             }
-        };
-    if let Some(entry) = removed {
-        let _was_first = entry.rundown.wait_for_release();
-        // SAFETY: matches `object::reference` taken in `IoRegisterFsRegistrationChangeMountAware`.
-        unsafe { object::dereference(driver.cast()) };
+            Some(slot)
+        } else {
+            None
+        }
+    };
+    if let Some(slot) = removed {
+        let _was_first = slot.entry.rundown.wait_for_release();
+        // Dropping `slot` releases `slot.driver` synchronously now that all
+        // rundown-protected `notify_fs_change` callbacks have completed.
+        drop(slot);
     }
 }
 
@@ -325,10 +336,8 @@ pub(crate) unsafe extern "C" fn IoEnumerateRegisteredFiltersList(
         if out.try_reserve_exact(database.notifications.len()).is_err() {
             return STATUS_INSUFFICIENT_RESOURCES;
         }
-        for entry in &database.notifications {
-            let drv = core::ptr::with_exposed_provenance_mut::<u8>(entry.driver);
-            // SAFETY: registration holds an OB reference on `drv` under `DATABASE`.
-            out.push(unsafe { ObRef::new(drv) });
+        for slot in &database.notifications {
+            out.push(slot.driver.clone_ref().into_untyped());
         }
         out
     };

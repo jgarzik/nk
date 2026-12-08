@@ -117,9 +117,7 @@ impl WorkEntry {
         // SAFETY: `ptr` is uniquely owned; move `work` out before freeing the backing block.
         let work = unsafe { core::ptr::read(work_ptr) };
         // SAFETY: pool block is uniquely owned and no longer referenced.
-        if let Err(e) = unsafe { pool::free(ptr.cast()) } {
-            crate::debug::bugcheck(format_args!("cc: freeing a work item: {e:?}"));
-        }
+        unsafe { pool::free_checked(ptr.cast()) };
         work
     }
 }

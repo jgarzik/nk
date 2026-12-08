@@ -886,7 +886,5 @@ unsafe fn free_in_pool<T>(block: *mut T) {
     // SAFETY: per the contract.
     unsafe { core::ptr::drop_in_place(block) };
     // SAFETY: pool block is uniquely owned and no longer referenced.
-    if let Err(e) = unsafe { pool::free(block.cast()) } {
-        crate::debug::bugcheck(format_args!("cc: freeing {block:p}: {e:?}"));
-    }
+    unsafe { pool::free_checked(block.cast()) };
 }

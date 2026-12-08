@@ -42,6 +42,19 @@ pub(crate) fn minimal_user_process_state()
 /// `FbSink` attaches (`(base_addr, total_pixels)`).
 static FBCON_MAPPED_VRAM: nk_kcore::BootOnce<(usize, usize)> = nk_kcore::BootOnce::new();
 
+/// Physical address of `loader::ZERO_FRAME`, recorded once in `loader::init`.
+static ZERO_FRAME_PA: nk_kcore::BootOnce<u64> = nk_kcore::BootOnce::new();
+
+/// Record the physical address of `loader::ZERO_FRAME` for selftest inspection.
+pub(crate) fn note_zero_frame(pa: u64) {
+    ZERO_FRAME_PA.init(pa);
+}
+
+/// Physical address of `loader::ZERO_FRAME`.
+pub(crate) fn zero_frame_pa() -> crate::memory::Pa {
+    crate::memory::Pa::new(*ZERO_FRAME_PA.get())
+}
+
 /// Record that the GOP framebuffer console sink attached to `kd::CONSOLE`.
 pub(crate) fn record_fbcon_attached(base_addr: usize, total_pixels: usize) {
     FBCON_MAPPED_VRAM.try_init((base_addr, total_pixels)).ok();

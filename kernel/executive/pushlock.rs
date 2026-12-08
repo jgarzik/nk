@@ -492,18 +492,27 @@ pub(crate) struct PushLock<T> {
 // access to `T`.
 unsafe impl<T: Send> Sync for PushLock<T> {}
 
+/// RAII region hold backing a [`PushLock`] acquisition: a critical region for
+/// lower passive ranks or a guarded region for `AddressSpace` and above.
+enum RegionGuard {
+    Critical(crate::kcore::mutex::CriticalRegionGuard),
+    Guarded(crate::kcore::apc::GuardedRegionGuard),
+}
+
 /// Shared (reader) guard for [`PushLock`].
 #[must_use = "dropping the guard immediately releases the push lock"]
 pub(crate) struct ReadGuard<'a, T> {
     lock: &'a PushLock<T>,
-    _not_send: core::marker::PhantomData<*mut ()>,
+    // Dropped after `Drop::drop` releases the push lock and passive rank.
+    _region: RegionGuard,
 }
 
 /// Exclusive (writer) guard for [`PushLock`].
 #[must_use = "dropping the guard immediately releases the push lock"]
 pub(crate) struct WriteGuard<'a, T> {
     lock: &'a PushLock<T>,
-    _not_send: core::marker::PhantomData<*mut ()>,
+    // Dropped after `Drop::drop` releases the push lock and passive rank.
+    _region: RegionGuard,
 }
 
 impl<T> PushLock<T> {
@@ -559,34 +568,24 @@ impl<T> PushLock<T> {
     }
 
     #[inline]
-    fn enter_region(&self) {
+    fn enter_region(&self) -> RegionGuard {
         if self.is_guarded() {
-            crate::kcore::apc::enter_guarded_region();
+            RegionGuard::Guarded(crate::kcore::apc::GuardedRegionGuard::enter())
         } else {
-            crate::kcore::mutex::enter_critical_region();
-        }
-    }
-
-    #[inline]
-    fn leave_region(&self) {
-        if self.is_guarded() {
-            crate::kcore::apc::leave_guarded_region();
-        } else {
-            crate::kcore::mutex::leave_critical_region();
+            RegionGuard::Critical(crate::kcore::mutex::CriticalRegionGuard::enter())
         }
     }
 
     /// Acquire exclusive access (writer), entering a critical or guarded region.
     pub(crate) fn lock(&self) -> WriteGuard<'_, T> {
         self.check_irql();
-        self.enter_region();
+        let _region = self.enter_region();
         self.enter_rank();
         // SAFETY: `self.lock` is a live `EX_PUSH_LOCK` and IRQL <= APC_LEVEL.
         acquire(unsafe { &*self.lock_ptr() }, Access::Exclusive);
-        crate::kcore::thread::guard_enter();
         WriteGuard {
             lock: self,
-            _not_send: core::marker::PhantomData,
+            _region,
         }
     }
 
@@ -596,14 +595,13 @@ impl<T> PushLock<T> {
         T: Sync,
     {
         self.check_irql();
-        self.enter_region();
+        let _region = self.enter_region();
         self.enter_rank();
         // SAFETY: `self.lock` is a live `EX_PUSH_LOCK` and IRQL <= APC_LEVEL.
         acquire(unsafe { &*self.lock_ptr() }, Access::Shared);
-        crate::kcore::thread::guard_enter();
         ReadGuard {
             lock: self,
-            _not_send: core::marker::PhantomData,
+            _region,
         }
     }
 
@@ -654,11 +652,9 @@ impl<T> Deref for ReadGuard<'_, T> {
 
 impl<T> Drop for ReadGuard<'_, T> {
     fn drop(&mut self) {
-        crate::kcore::thread::guard_leave();
         // SAFETY: matching shared acquire in `PushLock::read`.
         release(unsafe { &*self.lock.lock_ptr() }, pushlock::release_shared);
         self.lock.leave_rank();
-        self.lock.leave_region();
     }
 }
 
@@ -678,14 +674,12 @@ impl<T> DerefMut for WriteGuard<'_, T> {
 
 impl<T> Drop for WriteGuard<'_, T> {
     fn drop(&mut self) {
-        crate::kcore::thread::guard_leave();
         // SAFETY: matching exclusive acquire in `PushLock::lock`.
         release(
             unsafe { &*self.lock.lock_ptr() },
             pushlock::release_exclusive,
         );
         self.lock.leave_rank();
-        self.lock.leave_region();
     }
 }
 
@@ -1136,7 +1130,7 @@ pub(crate) extern "C" fn ExAllocateCacheAwarePushLock(_flags: u32) -> *mut core:
 pub(crate) unsafe extern "C" fn ExFreeCacheAwarePushLock(lock: *mut core::ffi::c_void) {
     if !lock.is_null() {
         // SAFETY: pool block is uniquely owned and no longer referenced.
-        unsafe { crate::memory::pool::free(lock.cast()) }.ok();
+        unsafe { crate::memory::pool::free_checked(lock.cast()) };
     }
 }
 

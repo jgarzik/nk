@@ -9,7 +9,6 @@
 
 #![allow(non_snake_case)]
 
-use crate::object::object;
 use crate::pnp::notify;
 use nk_ntabi::io::{DEVICE_OBJECT, FILE_OBJECT};
 use nk_ntabi::pnp::{TARGET_DEVICE_CUSTOM_HEADER, TARGET_DEVICE_CUSTOM_NOTIFICATION};
@@ -123,7 +122,7 @@ unsafe fn notify_volume_event(
     };
     // SAFETY: `file` is a live open `FILE_OBJECT` at `PASSIVE_LEVEL`.
     let device = match unsafe { notify::related_target(file) } {
-        Ok(device) => device as *mut DEVICE_OBJECT,
+        Ok(device) => device,
         Err(status) => return status,
     };
     #[expect(
@@ -152,10 +151,10 @@ unsafe fn notify_volume_event(
         unsafe { event_slot.write_unaligned(guid) };
         event_notification.cast_const()
     };
-    // SAFETY: `device` is a referenced target device object and `notif_ptr` is valid for this call.
-    unsafe { notify::report_target_change(device, notif_ptr, now, 0, 0) };
-    // SAFETY: `device` holds the reference obtained from `notify::related_target`.
-    unsafe { object::dereference(device.cast()) };
+    crate::kcore::seh::drop_on_unwind(device, |device| {
+        // SAFETY: `device` owns a referenced target device object and `notif_ptr` is valid for this call.
+        unsafe { notify::report_target_change(device.as_ptr(), notif_ptr, now, 0, 0) };
+    });
     STATUS_SUCCESS
 }
 

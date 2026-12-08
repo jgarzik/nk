@@ -76,7 +76,7 @@ unsafe fn take(address: usize) -> Option<Vec<u8>> {
     // SAFETY: per the contract.
     let bytes = unsafe { block(address) }?;
     // SAFETY: pool block is uniquely owned and no longer referenced.
-    unsafe { pool::free(address as *mut u8) }.ok();
+    unsafe { pool::free_checked(address as *mut core::ffi::c_void) };
     Some(bytes)
 }
 
@@ -142,11 +142,9 @@ pub(crate) fn capabilities(pdo: &Pdo) -> Result<(u32, u32, u32), NTSTATUS> {
     crate::kcore::irql::expect_passive("pnp::query::capabilities");
     // An all-zero structure is a valid value. It is the drivers' to
     // write: reached by pointer only.
-    let block = pool::alloc_zeroed(size_of::<DEVICE_CAPABILITIES>(), super::TAG)
-        .cast::<DEVICE_CAPABILITIES>();
-    if block.is_null() {
-        return Err(STATUS_INSUFFICIENT_RESOURCES);
-    }
+    let mut block_owner =
+        pool::PoolBlock::try_alloc_zeroed(size_of::<DEVICE_CAPABILITIES>(), super::TAG)?;
+    let block = block_owner.as_mut_ptr().cast::<DEVICE_CAPABILITIES>();
     {
         // SAFETY: `block` is a fresh, zeroed, uniquely owned `DEVICE_CAPABILITIES`.
         let caps = unsafe { &mut *block };
@@ -163,8 +161,7 @@ pub(crate) fn capabilities(pdo: &Pdo) -> Result<(u32, u32, u32), NTSTATUS> {
         let caps = unsafe { &*block };
         (caps.Flags, caps.Address, caps.UINumber)
     };
-    // SAFETY: `block` is uniquely owned and no longer referenced.
-    unsafe { pool::free(block.cast()) }.ok();
+    drop(block_owner);
     if nt_success(status) || status == STATUS_NOT_SUPPORTED {
         Ok(answer)
     } else {
@@ -356,17 +353,14 @@ pub(crate) fn device_state(pdo: &Pdo) -> u32 {
 /// INTx pin or does not support config reads.
 pub(crate) fn pci_interrupt_pin(pdo: &Pdo) -> Option<u8> {
     crate::kcore::irql::expect_passive("pnp::query::pci_interrupt_pin");
-    let block = pool::alloc_zeroed(4, super::TAG);
-    if block.is_null() {
-        return None;
-    }
+    let mut block_owner = pool::PoolBlock::try_alloc_zeroed(4, super::TAG).ok()?;
+    let block = block_owner.as_mut_ptr();
     let params = read_write_config_parameters(PCI_WHICHSPACE_CONFIG, block as u64, 0x3D, 1);
     // SAFETY: `pdo` is live and `block` stays allocated until `pnp` completes.
     let (status, info) = unsafe { pnp(pdo, IRP_MN_READ_CONFIG, params) };
     // SAFETY: the synchronous IRP completed; `block` is a live 4-byte allocation.
     let pin = unsafe { block.read() };
-    // SAFETY: `block` is uniquely owned and no longer referenced.
-    unsafe { pool::free(block) }.ok();
+    drop(block_owner);
     (nt_success(status) && info >= 1 && (1..=4).contains(&pin)).then_some(pin)
 }
 

@@ -130,7 +130,7 @@ pub(crate) unsafe fn destroy_table(
     // SAFETY: `table` is no longer reachable and was initialized by `create_table`.
     unsafe { core::ptr::drop_in_place(table) };
     // SAFETY: `table` was allocated from the pool in `create_table` and dropped above.
-    unsafe { pool::free(table.cast()) }.ok();
+    unsafe { pool::free_checked(table.cast()) };
     // SAFETY: `process` is a live `EPROCESS` and each drained entry owns a handle count and OB ref.
     unsafe { close_drained_entries(process, entries) };
 }

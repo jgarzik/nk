@@ -386,7 +386,7 @@ pub(crate) unsafe extern "C" fn RtlFreeHeap(
                 ptrs.swap_remove(pos);
             }
             // SAFETY: pool block is uniquely owned and no longer referenced.
-            unsafe { pool::free(base_address.cast()) }.ok();
+            unsafe { pool::free_checked(base_address.cast()) };
             1
         }
         HeapBacking::Region(reg) => {
@@ -460,7 +460,7 @@ pub(crate) unsafe extern "C" fn RtlDestroyHeap(heap_handle: *mut c_void) -> *mut
     };
     for addr in ptrs {
         // SAFETY: pool block is uniquely owned and no longer referenced.
-        unsafe { pool::free(core::ptr::with_exposed_provenance_mut(addr)) }.ok();
+        unsafe { pool::free_checked(core::ptr::with_exposed_provenance_mut(addr)) };
     }
     core::ptr::null_mut()
 }

@@ -79,10 +79,12 @@ pub(crate) unsafe extern "C" fn RtlRegisterFeatureConfigurationChangeNotificatio
 pub(crate) unsafe extern "C" fn RtlUnregisterFeatureConfigurationChangeNotification(
     registration: *mut c_void,
 ) -> NTSTATUS {
-    // SAFETY: pool block is uniquely owned and no longer referenced.
-    if registration.is_null() || unsafe { pool::free(registration.cast()) }.is_err() {
+    if registration.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
+    // SAFETY: per the contract, `registration` came from
+    // `RtlRegisterFeatureConfigurationChangeNotification` and is uniquely owned.
+    unsafe { pool::free_checked(registration) };
     STATUS_SUCCESS
 }
 

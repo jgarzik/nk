@@ -4,4 +4,5 @@
 scenario: x86_64
 fails: fsrtl.teardown-stream-contexts
 file: kernel/fsrtl/mod.rs
-remove:                 mutex::leave_critical_region();
+replace:             let crit = mutex::CriticalRegionGuard::enter();
+with:             let crit = { core::mem::forget(mutex::CriticalRegionGuard::enter()); mutex::CriticalRegionGuard::enter() };

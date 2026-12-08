@@ -78,6 +78,9 @@ pub mod testhooks {
     pub fn note_table_frame() {}
 
     #[inline(always)]
+    pub fn note_zero_frame(_pa: u64) {}
+
+    #[inline(always)]
     pub fn note_absent_lookup() {}
 
     #[inline(always)]

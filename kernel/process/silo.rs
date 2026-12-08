@@ -663,8 +663,7 @@ pub(crate) unsafe extern "C" fn PsRegisterSiloMonitor(
     }
     let Some(slot) = HOST.lock().slots.allocate() else {
         // SAFETY: pool block is uniquely owned and no longer referenced.
-        let freed = unsafe { pool::free(new.cast()) };
-        debug_assert!(freed.is_ok());
+        unsafe { pool::free_checked(new.cast()) };
         return STATUS_INSUFFICIENT_RESOURCES;
     };
     // SAFETY: `new` is a fresh pool block sized and aligned for `Monitor`.
@@ -789,8 +788,7 @@ pub(crate) unsafe extern "C" fn PsUnregisterSiloMonitor(monitor: *mut c_void) {
     let was_allocated = HOST.lock().slots.free(slot);
     debug_assert!(was_allocated);
     // SAFETY: pool block is uniquely owned and no longer referenced.
-    let freed = unsafe { pool::free(monitor.cast()) };
-    debug_assert!(freed.is_ok());
+    unsafe { pool::free_checked(monitor.cast()) };
 }
 
 /// [`IoGetSiloParameters`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-iogetsiloparameters):

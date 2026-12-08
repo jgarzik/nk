@@ -169,7 +169,7 @@ pub(crate) unsafe fn fire_wcp(wcp: *mut WaitCompletionPacket) {
     }
     // Release the self-reference taken when `wait_block` was linked.
     // SAFETY: matched with `wcp_ref.clone_ref().into_typed_raw()` in `NtAssociateWaitCompletionPacket`.
-    unsafe { object::dereference(wcp.cast()) };
+    drop(unsafe { ObRef::<WaitCompletionPacket>::adopt_typed(wcp) });
 }
 
 /// `WAIT_COMPLETION_PACKET_TYPE`'s delete procedure.
@@ -326,8 +326,7 @@ pub(crate) fn associate_wait_completion_packet(
                 unsafe { (*block).Object = target_hdr.cast() };
                 wcp_ref.wait_gen.store(assoc_gen, Ordering::Release);
                 // Self-reference keeps `wcp` alive while linked on `target_hdr`.
-                // SAFETY: `wcp_ref` holds a live reference to `WaitCompletionPacket`.
-                unsafe { object::reference(wcp_ref.as_ptr().cast()) };
+                let _ = wcp_ref.clone_ref().into_typed_raw();
                 // SAFETY: `block` is initialized, inactive, and pinned inside `wcp_ref`.
                 unsafe { lock.link(block) };
                 false
@@ -427,7 +426,7 @@ pub(crate) fn cancel_wait_completion_packet(
     drop(target_ref);
     if res {
         // SAFETY: balances the self-reference taken when `wait_block` was linked.
-        unsafe { object::dereference(wcp_ref.as_ptr().cast()) };
+        drop(unsafe { ObRef::<WaitCompletionPacket>::adopt_typed(wcp_ref.as_ptr()) });
         Ok(NtSuccess::SUCCESS)
     } else {
         Ok(NtSuccess::PENDING)

@@ -276,11 +276,9 @@ struct RunState {
 impl RunState {
     fn free_lent(&mut self) {
         let lent = core::mem::replace(&mut self.lent, core::ptr::null_mut());
-        if !lent.is_null()
+        if !lent.is_null() {
             // SAFETY: pool block is uniquely owned and no longer referenced.
-            && let Err(error) = unsafe { pool::free(lent) }
-        {
-            crate::debug::bugcheck(format_args!("a query routine's value: {error:?}"));
+            unsafe { pool::free_checked(lent.cast()) };
         }
     }
 }

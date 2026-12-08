@@ -113,7 +113,7 @@ pub(crate) unsafe extern "C" fn IoDeleteController(controller: *mut CONTROLLER_O
         return;
     }
     // SAFETY: pool block is uniquely owned and no longer referenced.
-    unsafe { pool::free(controller.cast()) }.ok();
+    unsafe { pool::free_checked(controller.cast()) };
 }
 
 /// Invoke `routine(device, device->CurrentIrp, null, context)` at

@@ -422,19 +422,14 @@ pub(crate) unsafe fn create_device(
     // Pre-allocate VPB and default SD before creating the `DEVICE_OBJECT` so
     // an OOM on either never leaks or tears down a half-initialized device.
     let vpb = if device_type_has_vpb(device_type) {
-        let vpb = pool::alloc_zeroed(size_of::<VPB>(), VPB_TAG).cast::<VPB>();
-        if vpb.is_null() {
-            return Err(STATUS_INSUFFICIENT_RESOURCES);
-        }
-        vpb
+        Some(pool::PoolBlock::try_alloc_zeroed(
+            size_of::<VPB>(),
+            VPB_TAG,
+        )?)
     } else {
-        core::ptr::null_mut()
+        None
     };
     let Some(default_sd) = crate::security::default_device_sd() else {
-        if !vpb.is_null() {
-            // SAFETY: pool block is uniquely owned and no longer referenced.
-            unsafe { pool::free(vpb.cast()) }.ok();
-        }
         return Err(STATUS_INSUFFICIENT_RESOURCES);
     };
     // A device with a name is an object with a name: `\Device\Null` is
@@ -449,16 +444,11 @@ pub(crate) unsafe fn create_device(
         )
     };
     let Some(body) = created else {
-        // SAFETY: pool block is uniquely owned and no longer referenced.
-        unsafe { pool::free(default_sd) }.ok();
-        if !vpb.is_null() {
-            // SAFETY: pool block is uniquely owned and no longer referenced.
-            unsafe { pool::free(vpb.cast()) }.ok();
-        }
         return Err(STATUS_INSUFFICIENT_RESOURCES);
     };
     let device = body.cast::<DEVICE_OBJECT>();
-    if !vpb.is_null() {
+    if let Some(vpb_block) = vpb {
+        let vpb = vpb_block.into_raw().cast::<VPB>();
         // SAFETY: `vpb` is a fresh zeroed block of a VPB's size owned by this device.
         unsafe { (*vpb).Type = IO_TYPE_VPB };
         // SAFETY: `vpb` is a fresh block owned by this device.
@@ -469,7 +459,7 @@ pub(crate) unsafe fn create_device(
         unsafe { (*device).Vpb = vpb.cast() };
     }
     // SAFETY: `device` is a fresh, exclusively owned 16-byte-aligned block of `total` bytes.
-    unsafe { (*device).SecurityDescriptor = default_sd.cast() };
+    unsafe { (*device).SecurityDescriptor = default_sd.into_raw().cast() };
     let extra = device
         .wrapping_byte_add(size_of::<DEVICE_OBJECT>() + ext)
         .cast::<DEVOBJ_EXTENSION>();
@@ -704,7 +694,7 @@ pub(crate) unsafe extern "C" fn deleted(body: *mut core::ffi::c_void) {
     let descriptor = unsafe { (*device).SecurityDescriptor };
     if !descriptor.is_null() {
         // SAFETY: the descriptor is a kernel pool block placed by `create_device`/`replace_security`.
-        unsafe { pool::free(descriptor.cast()) }.ok();
+        unsafe { pool::free_checked(descriptor.cast()) };
     }
     // The block `IoCreateDevice` gave it, and only that: a block is
     // freed with the device it belongs to (`RealDevice`). A volume
@@ -715,11 +705,9 @@ pub(crate) unsafe extern "C" fn deleted(body: *mut core::ffi::c_void) {
     if !vpb.is_null() {
         // SAFETY: `vpb` is a live VPB associated with `device`.
         let real = unsafe { (*vpb).RealDevice };
-        // SAFETY: `vpb` belongs to this `device` (`RealDevice == device`) and is freed with it.
-        if real == device && unsafe { pool::free(vpb.cast()) }.is_err() {
-            debug::bugcheck(format_args!(
-                "a device's volume parameter block {vpb:p} was freed before the device"
-            ));
+        if real == device {
+            // SAFETY: `vpb` belongs to this `device` (`RealDevice == device`) and is freed with it.
+            unsafe { pool::free_checked(vpb.cast()) };
         }
     }
     // SAFETY: `device` is being torn down; run down its power manager state.
@@ -886,7 +874,7 @@ pub(crate) unsafe fn replace_security(
     };
     if !old.is_null() {
         // SAFETY: `old` was replaced under `DATABASE` and is no longer reachable.
-        unsafe { pool::free(old.cast()) }.ok();
+        unsafe { pool::free_checked(old.cast()) };
     }
     Some(())
 }
@@ -1763,7 +1751,7 @@ unsafe fn destroy_timer(device: *mut DEVICE_OBJECT) {
         // SAFETY: caller owns exclusive teardown of `device`.
         unsafe { (*device).Timer = core::ptr::null_mut() };
         // SAFETY: timer is cancelled and DPCs flushed; `block` is uniquely owned here.
-        unsafe { pool::free(block.cast()) }.ok();
+        unsafe { pool::free_checked(block.cast()) };
     }
 }
 

@@ -8,7 +8,7 @@
 #![allow(non_snake_case)]
 
 use crate::kcore::spinlock::{Rank, SpinLock};
-use crate::object::object;
+use crate::object::object::ObRef;
 use core::ffi::c_void;
 use nk_executive::firmware::{Changed, Provider, Providers};
 use nk_ntabi::status::*;
@@ -44,29 +44,19 @@ pub(crate) unsafe fn register_provider(information: *mut c_void, length: u32) ->
             // Under the lock: the provider is never listed without
             // its reference.
             // SAFETY: per the contract, a live driver object.
-            unsafe { object::reference(request.DriverObject.cast()) };
+            let _ = unsafe { ObRef::new(request.DriverObject.cast()) }.into_raw();
         }
         changed
     };
     match changed {
         Ok(Changed::Registered) => STATUS_SUCCESS,
         Ok(Changed::Unregistered) => {
-            // SAFETY: the reference taken when it was registered.
-            unsafe { object::dereference(request.DriverObject.cast()) };
+            // SAFETY: adopts and releases the reference taken when it was registered.
+            drop(unsafe { ObRef::adopt(request.DriverObject.cast()) });
             STATUS_SUCCESS
         }
         Err(status) => status,
     }
-}
-
-/// SEH unwind cleanup for [`query_table`]: drop the driver reference held across
-/// the firmware-table callback if the provider raises an exception.
-///
-/// # Safety
-/// `context` is the `driver` `OBJECT` body pointer referenced before `seh::call`.
-unsafe fn query_table_unwind(context: *mut c_void) {
-    // SAFETY: releases the driver reference taken in `query_table`.
-    unsafe { object::dereference(context.cast()) };
 }
 
 #[cfg(feature = "selftest")]
@@ -106,31 +96,23 @@ pub(crate) fn query_table(buffer: &mut [u8]) -> (NTSTATUS, Option<u32>) {
             // Pin the provider's driver object while we invoke its callback
             // outside the lock.
             // SAFETY: registered providers hold a live driver object reference.
-            unsafe { object::reference(provider.driver as *mut u8) };
-            (provider.handler, provider.driver)
+            let driver_ref = unsafe { ObRef::new(provider.driver as *mut u8) };
+            (provider.handler, driver_ref)
         })
     };
-    let Some((handler, driver)) = found else {
+    let Some((handler, driver_ref)) = found else {
         return (STATUS_NOT_IMPLEMENTED, None);
     };
-    use crate::kcore::seh::{DriverCall, Guard, driver_fn_from_addr};
+    use crate::kcore::seh::{self, DriverCall, Guard, driver_fn_from_addr};
     type FirmwareTableHandler = unsafe extern "C" fn(*mut u8) -> NTSTATUS;
     // SAFETY: `handler` is a registered `PFNFTH` (`NTSTATUS (*)(PSYSTEM_FIRMWARE_TABLE_INFORMATION)`).
     let func = unsafe { driver_fn_from_addr::<FirmwareTableHandler>(handler) };
-    // SAFETY: `buffer` is 4-byte aligned, >= `HEADER` bytes, and not accessed through
-    // Rust references while the callback runs (`Reg::to_reg` exposes provenance).
-    let status = unsafe {
-        func.call(
-            (buffer.as_mut_ptr(),),
-            &Guard::Undo {
-                undo: query_table_unwind,
-                context: core::ptr::with_exposed_provenance_mut(driver),
-            },
-        )
-    }
-    .unwrap_or(STATUS_NOT_IMPLEMENTED);
-    // SAFETY: releases the reference taken above.
-    unsafe { object::dereference(driver as *mut u8) };
+    let buf_ptr = buffer.as_mut_ptr();
+    let status = seh::drop_on_unwind(driver_ref, |_| {
+        // SAFETY: `buffer` is 4-byte aligned, >= `HEADER` bytes, and not accessed through
+        // Rust references while the callback runs (`Reg::to_reg` exposes provenance).
+        unsafe { func.call((buf_ptr,), &Guard::Nothing) }.unwrap_or(STATUS_NOT_IMPLEMENTED)
+    });
     let written = u32::from_le_bytes([buffer[0xC], buffer[0xD], buffer[0xE], buffer[0xF]]);
     (status, Some(written.saturating_add(HEADER_U32)))
 }

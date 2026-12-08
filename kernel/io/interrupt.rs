@@ -267,11 +267,7 @@ unsafe fn disconnect_messages(table: *mut IO_INTERRUPT_MESSAGE_INFO) {
         unsafe { kinterrupt::disconnect(interrupt) };
     }
     // SAFETY: `table` was pool-allocated by `connect_messages` and all its interrupts are disconnected.
-    if unsafe { pool::free(table.cast()) }.is_err() {
-        crate::debug::bugcheck(format_args!(
-            "IoDisconnectInterruptEx: {table:p} is not a message table"
-        ));
-    }
+    unsafe { pool::free_checked(table.cast()) };
 }
 
 /// The interrupt objects of a message table.

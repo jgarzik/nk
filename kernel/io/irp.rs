@@ -1069,7 +1069,7 @@ impl Drop for FreshIrp {
             // SAFETY: `self.raw` is a fresh unsent NK-allocated IRP.
             unsafe { release_system_buffer_charge(self.raw.as_ptr()) };
             // SAFETY: `system` is uniquely owned by this unsent IRP.
-            unsafe { pool::free(system.cast()) }.ok();
+            unsafe { pool::free_checked(system.cast()) };
         }
         super::mdl::release_chain(&view);
         // SAFETY: `self.raw` was never handed to any driver.
@@ -1123,11 +1123,6 @@ impl SyncWait {
     pub(crate) fn cancel(&self) -> bool {
         // SAFETY: `self` owns this IRP until `wait_outcome` frees it.
         unsafe { cancel_irp(self.irp.as_ptr()) }
-    }
-
-    /// Attach a referenced `FILE_OBJECT` to keep alive until completion finishes.
-    pub(crate) fn set_held_file(&mut self, file: crate::object::object::ObRef<FILE_OBJECT>) {
-        self.held_file = Some(file);
     }
 
     /// Consume without freeing (used only before an immediate bugcheck when a
@@ -2361,8 +2356,12 @@ pub(crate) unsafe extern "C" fn IoAllocateIrpEx(
 }
 
 /// Context for a completion routine installed by [`IoSetCompletionRoutineEx`].
+///
+/// Owns the OB reference on `device` and the driver unload pin taken in
+/// [`IoSetCompletionRoutineEx`], releasing both automatically on `Drop`
+/// (including across SEH unwinds via [`seh::drop_on_unwind`]).
 struct CompletionEx {
-    device: *mut DEVICE_OBJECT,
+    _device: crate::object::object::ObRef<DEVICE_OBJECT>,
     driver: *mut DRIVER_OBJECT,
     pinned: bool,
     routine: IO_COMPLETION_ROUTINE,
@@ -2370,12 +2369,20 @@ struct CompletionEx {
     control: u8,
 }
 
+impl Drop for CompletionEx {
+    fn drop(&mut self) {
+        if self.pinned {
+            super::driver::unpin_completion(self.driver);
+        }
+    }
+}
+
 const TAG_COMPLETION_EX: u32 = u32::from_le_bytes(*b"IoCp");
 
 /// Trampoline invoked on every IRP completion for [`IoSetCompletionRoutineEx`]:
-/// frees the wrapper before calling the driver's routine (if the requested
-/// condition holds), releases the device reference, and unpins the driver
-/// image after it returns so the image cannot unload while its completion
+/// reclaims the `PoolBox<CompletionEx>` wrapper and keeps its device reference
+/// and driver unload pin live across the driver's completion routine via
+/// [`seh::drop_on_unwind`] so the image cannot unload while its completion
 /// routine executes or while the IRP is pending.
 ///
 /// # Safety
@@ -2386,37 +2393,17 @@ unsafe extern "C" fn completion_ex_trampoline(
     context: *mut core::ffi::c_void,
 ) -> NTSTATUS {
     let raw = context.cast::<CompletionEx>();
-    // SAFETY: allocated by `IoSetCompletionRoutineEx`; consumed once here.
-    let saved = unsafe { raw.read() };
-    // SAFETY: pool block is uniquely owned and no longer referenced.
-    unsafe { pool::free(raw.cast()) }.ok();
-    struct CompletionExGuard {
-        device: *mut DEVICE_OBJECT,
-        driver: *mut DRIVER_OBJECT,
-        pinned: bool,
-    }
-    impl Drop for CompletionExGuard {
-        fn drop(&mut self) {
-            // SAFETY: releases the reference and driver pin taken in `IoSetCompletionRoutineEx`.
-            unsafe { crate::object::object::dereference(self.device.cast()) };
-            if self.pinned {
-                super::driver::unpin_completion(self.driver);
-            }
-        }
-    }
-    let guard = CompletionExGuard {
-        device: saved.device,
-        driver: saved.driver,
-        pinned: saved.pinned,
-    };
-    seh::drop_on_unwind(guard, |_| {
+    // SAFETY: allocated via `PoolBox::try_new` in `IoSetCompletionRoutineEx` and
+    // detached from the stack location before this trampoline runs.
+    let saved = unsafe { pool::PoolBox::<CompletionEx>::from_raw(raw) };
+    seh::drop_on_unwind(saved, |saved| {
         // SAFETY: `irp` is live during completion.
         let status = unsafe { (*irp).IoStatus.Status };
         // SAFETY: `irp` is live during completion; `Cancel` is atomic.
         let cancelled = unsafe { (*irp).Cancel.load(Ordering::Acquire) } != 0;
         let wanted = completion_routine_wanted(saved.control, status, cancelled);
         if wanted {
-            // SAFETY: `saved.device` and `saved.driver` are pinned by `guard`; `saved.routine` was registered by the driver.
+            // SAFETY: `saved.device` and `saved.driver` are pinned by `saved`; `saved.routine` was registered by the driver.
             let raw = unsafe {
                 seh::call(
                     saved.routine as *const () as usize,
@@ -2456,15 +2443,9 @@ fn release_completion_ex_at(loc: &StackLoc<'_>) {
     {
         let raw = loc.context().cast::<CompletionEx>();
         loc.clear_completion();
-        // SAFETY: `raw` was allocated by `IoSetCompletionRoutineEx` and just detached.
-        let saved = unsafe { raw.read() };
-        // SAFETY: `raw` is uniquely owned after `clear_completion` detached it.
-        unsafe { pool::free(raw.cast()) }.ok();
-        // SAFETY: releasing the device OB reference taken in `IoSetCompletionRoutineEx`.
-        unsafe { crate::object::object::dereference(saved.device.cast()) };
-        if saved.pinned {
-            super::driver::unpin_completion(saved.driver);
-        }
+        // SAFETY: `raw` was allocated via `PoolBox::try_new` in
+        // `IoSetCompletionRoutineEx` and just detached by `clear_completion`.
+        drop(unsafe { pool::PoolBox::<CompletionEx>::from_raw(raw) });
     }
 }
 
@@ -2505,6 +2486,11 @@ pub(crate) unsafe extern "C" fn IoSetCompletionRoutineEx(
     if device.is_null() || irp.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
+    // SAFETY: `irp` is a live `IRP` per caller contract.
+    let irp_view = unsafe { DrvIrp::from_driver(irp) };
+    let Some(next) = irp_view.next_location() else {
+        return STATUS_INVALID_PARAMETER;
+    };
     let mut control = 0u8;
     if invoke_on_success != 0 {
         control |= SL_INVOKE_ON_SUCCESS;
@@ -2515,39 +2501,28 @@ pub(crate) unsafe extern "C" fn IoSetCompletionRoutineEx(
     if invoke_on_cancel != 0 {
         control |= SL_INVOKE_ON_CANCEL;
     }
-    let block = pool::alloc(size_of::<CompletionEx>(), TAG_COMPLETION_EX).cast::<CompletionEx>();
-    if block.is_null() {
-        return STATUS_INSUFFICIENT_RESOURCES;
-    }
     // SAFETY: `device` is a live `DEVICE_OBJECT` per caller contract.
     let driver = unsafe { (*device).DriverObject };
     // SAFETY: `device` is a live OB `DEVICE_TYPE` object per caller contract.
-    unsafe { crate::object::object::reference(device.cast()) };
+    let dev_ref = unsafe { crate::object::object::ObRef::<DEVICE_OBJECT>::new_typed(device) };
     let pinned = super::driver::pin_completion(driver);
-    // SAFETY: `block` is a freshly allocated writable `CompletionEx` pool block.
-    unsafe {
-        block.write(CompletionEx {
-            device,
+    let Ok(block) = pool::PoolBox::try_new(
+        TAG_COMPLETION_EX,
+        CompletionEx {
+            _device: dev_ref,
             driver,
             pinned,
             routine,
             context,
             control,
-        });
-    }
-    // SAFETY: `irp` is a live `IRP` per caller contract.
-    let irp_view = unsafe { DrvIrp::from_driver(irp) };
-    let Some(next) = irp_view.next_location() else {
-        // SAFETY: `block` was just allocated and never installed on `irp`.
-        unsafe { pool::free(block.cast()) }.ok();
-        // SAFETY: releasing the OB reference taken above on rollback.
-        unsafe { crate::object::object::dereference(device.cast()) };
-        if pinned {
-            super::driver::unpin_completion(driver);
-        }
-        return STATUS_INVALID_PARAMETER;
+        },
+    ) else {
+        // `PoolBox::try_new` drops the moved `CompletionEx` value on OOM,
+        // releasing both `_device` and the driver completion pin via `Drop`.
+        return STATUS_INSUFFICIENT_RESOURCES;
     };
     release_completion_ex_at(&next);
+    let block = block.into_raw();
     // Always invoke the trampoline so the wrapper, device reference, and
     // driver unload pin are released even when the caller's condition does
     // not match.
@@ -3141,9 +3116,7 @@ fn complete_request(completing: CompletingIrp) {
                     // SAFETY: `irp` is live and owns `buffer`.
                     unsafe { release_system_buffer_charge(irp) };
                     // SAFETY: `buffer` is uniquely owned by this completing IRP.
-                    if let Err(e) = unsafe { pool::free(buffer) } {
-                        debug::bugcheck(format_args!("freeing a request's system buffer: {e:?}"));
-                    }
+                    unsafe { pool::free_checked(buffer.cast()) };
                 }
             }
             super::mdl::release_chain(&view);
@@ -3475,9 +3448,7 @@ unsafe fn free_now(irp: *mut IRP) {
     // SAFETY: `irp` is exclusively owned and about to be freed.
     unsafe { (*irp).Type = 0 };
     // SAFETY: pool block is uniquely owned and no longer referenced.
-    if let Err(e) = unsafe { pool::free(irp.cast()) } {
-        debug::bugcheck(format_args!("freeing IRP {irp:p}: {e:?}"));
-    }
+    unsafe { pool::free_checked(irp.cast()) };
 }
 
 /// Release the owner's reference on `irp`, freeing it immediately unless a

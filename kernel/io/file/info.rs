@@ -30,7 +30,7 @@ pub(crate) unsafe fn query_information_object(
     let out = Buffer::of_mut(output);
     let out_len = u32::try_from(out.len).map_err(|_| IoError::Refused(STATUS_INVALID_PARAMETER))?;
     // SAFETY: take a reference on live `file` to be consumed by `send_referenced`.
-    unsafe { object::reference(file.cast()) };
+    let file = unsafe { object::ObRef::<FILE_OBJECT>::new_typed(file) }.into_typed_raw();
     // SAFETY: kernel-mode internal query on a referenced `FILE_OBJECT`.
     let rq = unsafe { Requestor::kernel() };
     let build = |_, irp: &super::super::irp::FreshIrp, _| {
@@ -72,7 +72,7 @@ pub(crate) unsafe fn set_information_object(
     let buf = Buffer::of(input);
     let buf_len = u32::try_from(buf.len).map_err(|_| IoError::Refused(STATUS_INVALID_PARAMETER))?;
     // SAFETY: take a reference on live `file` to be consumed by `send_referenced`.
-    unsafe { object::reference(file.cast()) };
+    let file = unsafe { object::ObRef::<FILE_OBJECT>::new_typed(file) }.into_typed_raw();
     // SAFETY: kernel-mode internal set-information on a referenced `FILE_OBJECT`.
     let rq = unsafe { Requestor::kernel() };
     let build = |_, irp: &super::super::irp::FreshIrp, _| {
@@ -266,13 +266,14 @@ pub(crate) fn query_volume_information_as(
             });
         }
         let (file, _) = file_for(handle, rq, Needs::All(0))?;
-        // SAFETY: `file` is live and referenced by `file_for`.
-        let dev_raw = unsafe { (*file).DeviceObject };
+        // SAFETY: adopts the OB reference returned by `file_for`.
+        let file = unsafe { object::ObRef::<FILE_OBJECT>::adopt_typed(file) };
+        // SAFETY: `file` is live and referenced by `ObRef`.
+        let dev_raw = unsafe { (*file.as_ptr()).DeviceObject };
         // SAFETY: `DeviceObject` stays live while `file` is referenced.
         let (dev_type, chars) = unsafe { super::super::device::DevPtr::try_from_raw(dev_raw) }
             .map_or((0u32, 0u32), |d| (d.device_type(), d.characteristics()));
-        // SAFETY: releases the OB reference returned by `file_for` above.
-        unsafe { object::dereference(file.cast()) };
+        drop(file);
         let payload = [dev_type, chars];
         if let Err(st) = output.write(payload) {
             return Err(IoError::Refused(st));

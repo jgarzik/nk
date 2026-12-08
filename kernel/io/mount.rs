@@ -186,7 +186,7 @@ pub(crate) unsafe fn release(vpb: *mut VPB) {
     unsafe { dismount(volume) };
     if free_vpb {
         // SAFETY: pool block is uniquely owned and no longer referenced.
-        unsafe { crate::memory::pool::free(vpb.cast()) }.ok();
+        unsafe { crate::memory::pool::free_checked(vpb.cast()) };
     }
 }
 
@@ -309,11 +309,12 @@ pub(crate) unsafe fn set_vpb_locked(vpb: *mut VPB, locked: bool) {
 /// # Safety
 /// `vpb` is a live `VPB` belonging to a RAW volume.
 pub(crate) unsafe fn dismount_raw(vpb: *mut VPB) -> NTSTATUS {
-    let fresh = crate::memory::pool::alloc_zeroed(size_of::<VPB>(), u32::from_le_bytes(*b"Vpb "))
-        .cast::<VPB>();
-    if fresh.is_null() {
+    let Ok(mut fresh_block) = crate::memory::pool::PoolBlock::try_alloc_zeroed(
+        size_of::<VPB>(),
+        u32::from_le_bytes(*b"Vpb "),
+    ) else {
         return STATUS_INSUFFICIENT_RESOURCES;
-    }
+    };
     let (swapped, volume, free_vpb) = {
         let _lock = VPB_LOCK.lock();
         // SAFETY: caller guarantees `vpb` is live and `VPB_LOCK` is held.
@@ -333,6 +334,7 @@ pub(crate) unsafe fn dismount_raw(vpb: *mut VPB) -> NTSTATUS {
                     size_of::<VPB>() as i16
                 }
             };
+            let fresh = fresh_block.as_mut_ptr().cast::<VPB>();
             // SAFETY: `fresh` is a fresh zeroed `VPB` pool allocation.
             unsafe { (*fresh).Type = IO_TYPE_VPB };
             // SAFETY: `fresh` is a fresh zeroed `VPB` pool allocation.
@@ -354,15 +356,16 @@ pub(crate) unsafe fn dismount_raw(vpb: *mut VPB) -> NTSTATUS {
             (false, core::ptr::null_mut(), false)
         }
     };
-    if !swapped {
-        // SAFETY: pool block is uniquely owned and no longer referenced.
-        unsafe { crate::memory::pool::free(fresh.cast()) }.ok();
+    if swapped {
+        let _ = fresh_block.into_raw();
+    } else {
+        drop(fresh_block);
     }
     // SAFETY: `volume` is null or a RAW volume device detached by `take_if_free`.
     unsafe { dismount(volume) };
     if free_vpb {
         // SAFETY: pool block is uniquely owned and no longer referenced.
-        unsafe { crate::memory::pool::free(vpb.cast()) }.ok();
+        unsafe { crate::memory::pool::free_checked(vpb.cast()) };
     }
     STATUS_SUCCESS
 }
@@ -440,14 +443,14 @@ pub(crate) unsafe extern "C" fn IoVerifyVolume(
             let _lock = VPB_LOCK.lock();
             let vpb = dev.vpb();
             if vpb.is_null() {
-                (core::ptr::null_mut(), core::ptr::null_mut())
+                (core::ptr::null_mut(), None)
             } else {
                 // SAFETY: `vpb` belongs to live `dev` and `VPB_LOCK` is held.
                 let vpb_flags = unsafe { (*vpb).Flags };
                 // SAFETY: `vpb` belongs to live `dev` and `VPB_LOCK` is held.
                 let fs = unsafe { (*vpb).DeviceObject };
                 if (vpb_flags & VPB_MOUNTED) == 0 || fs.is_null() {
-                    (vpb, core::ptr::null_mut())
+                    (vpb, None)
                 } else {
                     // Pin BOTH `fs_dev` (OB ref) AND `vpb` (`ReferenceCount`)
                     // across `VPB_LOCK` release so a concurrent `dismount_raw`
@@ -455,8 +458,10 @@ pub(crate) unsafe extern "C" fn IoVerifyVolume(
                     // SAFETY: `VPB_LOCK` serializes `ReferenceCount` on live `vpb`.
                     unsafe { (*vpb).ReferenceCount += 1 };
                     // SAFETY: `fs` is the live mounted volume `DEVICE_OBJECT` under `VPB_LOCK`.
-                    unsafe { object::reference(fs.cast()) };
-                    (vpb, fs)
+                    (
+                        vpb,
+                        Some(unsafe { object::ObRef::<DEVICE_OBJECT>::new_typed(fs) }),
+                    )
                 }
             }
         };
@@ -464,15 +469,14 @@ pub(crate) unsafe extern "C" fn IoVerifyVolume(
             dev.clear_flags(DO_VERIFY_VOLUME);
             return (STATUS_SUCCESS, false);
         }
-        if fs_dev.is_null() {
+        let Some(fs_ref) = fs_dev else {
             return (STATUS_SUCCESS, true);
-        }
+        };
         g.vpb.set(Some(vpb));
-        // SAFETY: `fs_dev` is pinned by the OB reference taken above.
-        let fs_dev_view = unsafe { iodev::DevPtr::from_raw(fs_dev) };
+        // SAFETY: `fs_ref` pins the mounted volume `DEVICE_OBJECT`.
+        let fs_dev_view = unsafe { iodev::DevPtr::from_raw(fs_ref.as_ptr()) };
         let target_ref = iodev::attached_device_ref(&fs_dev_view);
-        // SAFETY: releases the temporary OB reference taken above now that `target_ref` pins the stack.
-        unsafe { object::dereference(fs_dev.cast()) };
+        drop(fs_ref);
         let target_ptr = target_ref.as_ptr();
         // SAFETY: `target_ref` keeps `target_ptr` live until consumed by `send_sync`.
         let target_dev = unsafe { iodev::DevPtr::from_raw(target_ptr) };
@@ -516,9 +520,11 @@ pub(crate) unsafe extern "C" fn IoVerifyVolume(
         } else if st == STATUS_WRONG_VOLUME {
             // Swap in a fresh unmounted VPB under `VPB_LOCK` so existing
             // handles keep their old VPB while remount gets a clean VPB.
-            let fresh =
-                crate::memory::pool::alloc_zeroed(size_of::<VPB>(), u32::from_le_bytes(*b"Vpb "))
-                    .cast::<VPB>();
+            let mut fresh_block = crate::memory::pool::PoolBlock::try_alloc_zeroed(
+                size_of::<VPB>(),
+                u32::from_le_bytes(*b"Vpb "),
+            )
+            .ok();
             let mut swapped = false;
             let (dismount_vol, free_old) = {
                 let _lock = VPB_LOCK.lock();
@@ -531,7 +537,10 @@ pub(crate) unsafe extern "C" fn IoVerifyVolume(
                 let target = if !current_vpb.is_null() {
                     // SAFETY: `current_vpb` belongs to `dev` under `VPB_LOCK`.
                     unsafe { (*current_vpb).Flags &= !VPB_MOUNTED };
-                    if !fresh.is_null() && current_vpb == vpb {
+                    if let Some(ref mut fb) = fresh_block
+                        && current_vpb == vpb
+                    {
+                        let fresh = fb.as_mut_ptr().cast::<VPB>();
                         // SAFETY: `current_vpb` is live under `VPB_LOCK`.
                         unsafe { (*current_vpb).Flags |= VPB_REMOVE_PENDING };
                         const VPB_SIZE: i16 = {
@@ -571,15 +580,15 @@ pub(crate) unsafe extern "C" fn IoVerifyVolume(
                     },
                 )
             };
+            if swapped && let Some(fb) = fresh_block.take() {
+                let _ = fb.into_raw();
+            }
+            drop(fresh_block);
             // SAFETY: `dismount_vol` is null or detached by `take_if_free`.
             unsafe { dismount(dismount_vol) };
             if !free_old.is_null() {
                 // SAFETY: `free_old` was detached by `take_if_free` with zero remaining references.
-                unsafe { crate::memory::pool::free(free_old.cast()) }.ok();
-            }
-            if !fresh.is_null() && !swapped {
-                // SAFETY: `fresh` was never published and is uniquely owned.
-                unsafe { crate::memory::pool::free(fresh.cast()) }.ok();
+                unsafe { crate::memory::pool::free_checked(free_old.cast()) };
             }
             (st, true)
         } else {

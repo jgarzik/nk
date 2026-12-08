@@ -978,6 +978,29 @@ pub(crate) fn leave_guarded_region() {
     }
 }
 
+/// RAII guard for a kernel guarded region (`enter_guarded_region` /
+/// `leave_guarded_region`). `!Send` so it stays on the entering thread.
+#[must_use = "dropping the guard immediately leaves the guarded region"]
+pub(crate) struct GuardedRegionGuard(core::marker::PhantomData<*mut ()>);
+
+impl GuardedRegionGuard {
+    /// Enter a kernel guarded region; leaves automatically when dropped.
+    #[inline]
+    pub(crate) fn enter() -> Self {
+        enter_guarded_region();
+        thread::guard_enter();
+        Self(core::marker::PhantomData)
+    }
+}
+
+impl Drop for GuardedRegionGuard {
+    #[inline]
+    fn drop(&mut self) {
+        thread::guard_leave();
+        leave_guarded_region();
+    }
+}
+
 /// [`KeAreAllApcsDisabled`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-keareallapcsdisabled):
 /// a guarded region, interrupts off, or an IRQL of `APC_LEVEL` or above.
 pub(crate) extern "C" fn KeAreAllApcsDisabled() -> u8 {

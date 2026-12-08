@@ -49,10 +49,10 @@ static REGISTRATIONS: SpinLock<Registrations<object::ObRef<KEVENT>>> =
 unsafe fn release_refs(refs: ReleasedRefs) {
     if refs.target != 0 {
         // SAFETY: registration owns one live OB reference to `refs.target`.
-        unsafe { object::dereference(refs.target as *mut u8) };
+        drop(unsafe { object::ObRef::adopt(refs.target as *mut u8) });
     }
     // SAFETY: registration owns one live OB reference to `refs.driver`.
-    unsafe { object::dereference(refs.driver as *mut u8) };
+    drop(unsafe { object::ObRef::adopt(refs.driver as *mut u8) });
 }
 
 /// Drop one active callback invocation on `id` by thread `me`, finalizing any
@@ -123,11 +123,12 @@ fn tell(ids: &[u64], class: &[u8; 16], link: &str, arrived: bool) {
     };
     let str_len = max_len.saturating_sub(2);
     let bytes = size_of::<DEVICE_INTERFACE_CHANGE_NOTIFICATION>() + size_of::<UNICODE_STRING>();
-    let block = pool::alloc_zeroed(bytes, super::TAG);
-    if block.is_null() {
+    let Ok(mut block) = pool::PoolBlock::try_alloc_zeroed(bytes, super::TAG) else {
         return;
-    }
-    let structure = block.cast::<DEVICE_INTERFACE_CHANGE_NOTIFICATION>();
+    };
+    let structure = block
+        .as_mut_ptr()
+        .cast::<DEVICE_INTERFACE_CHANGE_NOTIFICATION>();
     let string = structure.wrapping_add(1).cast::<UNICODE_STRING>();
     // SAFETY: `string` lies inside the fresh zeroed pool block behind `structure`;
     // `name` outlives the synchronous callbacks below.
@@ -153,11 +154,11 @@ fn tell(ids: &[u64], class: &[u8; 16], link: &str, arrived: bool) {
             SymbolicLinkName: string,
         });
     }
-    for &id in ids {
-        call(id, EVENT_CATEGORY_DEVICE_INTERFACE_CHANGE, structure.cast());
-    }
-    // SAFETY: pool block is uniquely owned and no longer referenced.
-    unsafe { pool::free(block) }.ok();
+    crate::kcore::seh::drop_on_unwind((name, block), |(_name, _block)| {
+        for &id in ids {
+            call(id, EVENT_CATEGORY_DEVICE_INTERFACE_CHANGE, structure.cast());
+        }
+    });
 }
 
 /// One queued asynchronous PnP notification delivered in strict FIFO order.
@@ -231,10 +232,13 @@ unsafe extern "C" fn drain_queue(parameter: *mut c_void) {
                 tell(&ids, &class, &link, arrived);
             }
             NotifyEvent::TargetRemoval { targets } => {
-                let block =
-                    pool::alloc_zeroed(size_of::<TARGET_DEVICE_REMOVAL_NOTIFICATION>(), super::TAG);
-                if !block.is_null() {
-                    let notif = block.cast::<TARGET_DEVICE_REMOVAL_NOTIFICATION>();
+                if let Ok(mut block) = pool::PoolBlock::try_alloc_zeroed(
+                    size_of::<TARGET_DEVICE_REMOVAL_NOTIFICATION>(),
+                    super::TAG,
+                ) {
+                    let notif = block
+                        .as_mut_ptr()
+                        .cast::<TARGET_DEVICE_REMOVAL_NOTIFICATION>();
                     for &(id, file) in &targets {
                         // SAFETY: freshly allocated notification block.
                         unsafe {
@@ -249,8 +253,6 @@ unsafe extern "C" fn drain_queue(parameter: *mut c_void) {
                         }
                         call(id, EVENT_CATEGORY_TARGET_DEVICE_CHANGE, notif.cast());
                     }
-                    // SAFETY: pool block is uniquely owned and no longer referenced.
-                    unsafe { pool::free(block) }.ok();
                 }
             }
         }
@@ -392,38 +394,36 @@ pub(crate) unsafe extern "C" fn IoRegisterPlugPlayNotification(
     }
     // A device's changes are those of the device the file's stack says
     // it is (`TargetDeviceRelation`), as Windows asks.
-    let (target, file) = if category == EVENT_CATEGORY_TARGET_DEVICE_CHANGE {
+    let (target_ref, file) = if category == EVENT_CATEGORY_TARGET_DEVICE_CHANGE {
         // SAFETY: per the contract, `data` is an open file object.
         match unsafe { related_target(data.cast_mut().cast()) } {
-            Ok(target) => (target, data as usize),
+            Ok(target) => (Some(target), data as usize),
             Err(status) => return status,
         }
     } else {
-        (0, 0)
+        (None, 0)
     };
     // Reference `driver` BEFORE publishing the entry into `REGISTRATIONS`
     // so a concurrent callback/unregistration can never dereference `driver`
     // before the registration's reference is taken.
     // SAFETY: per the contract, `driver` is a live `DRIVER_OBJECT`.
-    unsafe { object::reference(driver.cast()) };
+    let driver_ref = unsafe { object::ObRef::<DRIVER_OBJECT>::new_typed(driver) };
     let spec = Spec {
         category,
         class,
-        target,
+        target: target_ref.as_ref().map_or(0, |t| t.as_ptr().addr()),
         file,
-        driver: driver as usize,
+        driver: driver_ref.as_ptr().addr(),
         callback,
         context,
     };
     let Some(id) = REGISTRATIONS.lock().register(spec) else {
-        // SAFETY: release reference taken above on allocation failure.
-        unsafe { object::dereference(driver.cast()) };
-        if target != 0 {
-            // SAFETY: `related_target` returned a referenced PDO.
-            unsafe { object::dereference(target as *mut u8) };
-        }
         return STATUS_INSUFFICIENT_RESOURCES;
     };
+    let _ = driver_ref.into_typed_raw();
+    if let Some(t) = target_ref {
+        let _ = t.into_raw();
+    }
     // SAFETY: per the contract: caller's place for the opaque handle value.
     unsafe {
         handle
@@ -504,7 +504,7 @@ pub(crate) unsafe extern "C" fn IoUnregisterPlugPlayNotificationEx(
 #[repr(C)]
 struct Report {
     item: nk_ntabi::ex::WORK_QUEUE_ITEM,
-    device: usize,
+    device: *mut nk_ntabi::io::DEVICE_OBJECT,
     callback: usize,
     context: usize,
 }
@@ -518,7 +518,7 @@ struct Report {
 /// `file` is an open file object. Called at `PASSIVE_LEVEL`.
 pub(crate) unsafe fn related_target(
     file: *mut nk_ntabi::io::FILE_OBJECT,
-) -> Result<usize, NTSTATUS> {
+) -> Result<super::node::Pdo, NTSTATUS> {
     // SAFETY: `file` is a live open `FILE_OBJECT` whose related device is valid.
     let related_raw = unsafe { crate::io::file::related_device(file) };
     // SAFETY: `related_raw` is a live `DEVICE_OBJECT` returned by `related_device`.
@@ -527,7 +527,7 @@ pub(crate) unsafe fn related_target(
         super::query::relations(&related, TARGET_DEVICE_RELATION)?.ok_or(STATUS_NOT_SUPPORTED)?;
     let first = reported.into_iter().next().ok_or(STATUS_NOT_SUPPORTED)?;
     // Any extra reported PDOs drop automatically with `reported`.
-    Ok(first.into_raw() as usize)
+    Ok(first)
 }
 
 /// A report of `notification` for `device`, copied into a block for
@@ -598,13 +598,14 @@ unsafe fn report(
     item.WorkerRoutine = crate::kcore::seh::DriverFn::some(deliver);
     item.Parameter = block.cast();
     // SAFETY: `device` is a live PDO referenced until `ReportGuard::drop`.
-    unsafe { object::reference(device.cast()) };
+    let dev_ptr =
+        unsafe { object::ObRef::<nk_ntabi::io::DEVICE_OBJECT>::new_typed(device) }.into_typed_raw();
     let record = block.cast::<Report>();
     // SAFETY: `record` points to the fresh `Report` prefix of `block`.
     unsafe {
         record.write(Report {
             item,
-            device: device as usize,
+            device: dev_ptr,
             callback,
             context,
         });
@@ -694,16 +695,14 @@ pub(crate) unsafe extern "C" fn IoReportTargetDeviceChange(
 /// RAII owner for a `Report` pool block and its referenced PDO across
 /// target-device notification delivery and reporter completion callbacks.
 struct ReportGuard {
+    _device: object::ObRef<nk_ntabi::io::DEVICE_OBJECT>,
     block: *mut u8,
-    device: usize,
 }
 
 impl Drop for ReportGuard {
     fn drop(&mut self) {
-        // SAFETY: `self.device` holds the +1 OB reference taken in `report`.
-        unsafe { object::dereference(self.device as *mut u8) };
         // SAFETY: `self.block` is the uniquely owned pool allocation.
-        unsafe { pool::free(self.block) }.ok();
+        unsafe { pool::free_checked(self.block.cast()) };
     }
 }
 
@@ -718,13 +717,21 @@ unsafe extern "C" fn deliver(parameter: *mut c_void) {
         let report = unsafe { &*block.cast::<Report>() };
         (report.device, report.callback, report.context)
     };
+    // SAFETY: `report.device` holds the +1 OB reference taken in `report`.
+    let device_ref = unsafe { object::ObRef::<nk_ntabi::io::DEVICE_OBJECT>::adopt_typed(device) };
     let copy = block
         .wrapping_add(size_of::<Report>())
         .cast::<TARGET_DEVICE_CUSTOM_NOTIFICATION>();
     let targets = REGISTRATIONS
         .lock()
-        .matching_target(EVENT_CATEGORY_TARGET_DEVICE_CHANGE, device);
-    let owner = (ReportGuard { block, device }, targets);
+        .matching_target(EVENT_CATEGORY_TARGET_DEVICE_CHANGE, device.addr());
+    let owner = (
+        ReportGuard {
+            _device: device_ref,
+            block,
+        },
+        targets,
+    );
     seh::drop_on_unwind(owner, |(_, targets)| {
         let file_slot = copy
             .cast::<u8>()

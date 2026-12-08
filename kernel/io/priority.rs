@@ -161,30 +161,30 @@ pub(crate) unsafe extern "C" fn IoAllocateSfioStreamIdentifier(
         set_status(STATUS_SUCCESS);
         return core::ptr::with_exposed_provenance_mut(data);
     }
-    let raw = crate::memory::pool::alloc_zeroed(length as usize, TAG_SFIO);
-    if raw.is_null() {
+    let Ok(mut block) = crate::memory::pool::PoolBlock::try_alloc_zeroed(length as usize, TAG_SFIO)
+    else {
         set_status(nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES);
         return core::ptr::null_mut();
-    }
+    };
+    let raw = block.as_mut_ptr();
     let addr = raw.expose_provenance();
     let mut table = ext.sfio.lock();
     if let Some(&(_, data)) = table.iter().find(|&&(s, _)| s == sig) {
         let ptr = core::ptr::with_exposed_provenance_mut(data);
         drop(table);
-        // SAFETY: pool block is uniquely owned and no longer referenced.
-        unsafe { crate::memory::pool::free(raw) }.ok();
+        drop(block);
         set_status(STATUS_SUCCESS);
         return ptr;
     }
     if table.try_reserve(1).is_err() {
         drop(table);
-        // SAFETY: pool block is uniquely owned and no longer referenced.
-        unsafe { crate::memory::pool::free(raw) }.ok();
+        drop(block);
         set_status(nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES);
         return core::ptr::null_mut();
     }
     table.push((sig, addr));
     drop(table);
+    let _ = block.into_raw();
     set_status(STATUS_SUCCESS);
     raw.cast()
 }
@@ -244,7 +244,9 @@ pub(crate) unsafe extern "C" fn IoFreeSfioStreamIdentifier(
     match removed {
         Some((_, data)) => {
             // SAFETY: pool block is uniquely owned and no longer referenced.
-            unsafe { crate::memory::pool::free(core::ptr::with_exposed_provenance_mut(data)) }.ok();
+            unsafe {
+                crate::memory::pool::free_checked(core::ptr::with_exposed_provenance_mut(data))
+            };
             STATUS_SUCCESS
         }
         None => nk_ntabi::status::STATUS_NOT_FOUND,

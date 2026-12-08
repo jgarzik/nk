@@ -1,6 +1,6 @@
 # Roadmap
 
-The remaining phases from NK's current state to a full Windows PE rescue disk, bare-metal PC bring-up, and production hardening.
+The remaining phases from NK's current state to bare-metal PC bring-up, full Windows NTFS boot, and production hardening.
 
 **Rule of this file:** a phase gets a detailed plan when it starts and leaves this file once proven. What already runs (Phases 0–12, including flat-boot Windows PE 19041.1 and untouched `boot.wim` RAM-disk boot with stock `wpeinit.exe` and live DHCP/ICMP networking on QEMU x86-64, plus items pulled forward from Phases 13 and 14) is summarized in [README.md](../README.md) and documented in [doc/design/](design/).
 
@@ -26,7 +26,7 @@ flowchart LR
 | --- | --- | --- |
 | **11b — Realtek NIC on OptiPlex** | Realtek NDIS miniport on physical Dell OptiPlex 3020 SFF (QEMU untouched `boot.wim` RAM-disk boot with `ramdisk.sys` + `ntfs.sys` + `fltmgr.sys` + `wimfsf.sys` + `fbwf.sys` + `wpeinit` + live DHCP/`ping` is proven via `x86_64-winpe-wim`) | Untouched `boot.wim` boots to `X:\windows\system32>` with live networking on OptiPlex |
 | **13 — Full Windows boot & PnP depth** | Normal NTFS system-volume boot to interactive logon; PnP eject/stop/rebalance (driver install via `DrvInst` + `NetSetupSvc` + `PiCMQueryRemove` + `Dev\Query` already runs in WinPE); KTM log records interleaved natively in `clfs.sys` BLF logs | Controlled Windows 10 install reaches logon; previously unseen supported hardware installs via Windows PnP |
-| **14 — Production security & hardening** | Code Integrity, Secure Boot integration, mandatory integrity labels & AppContainers, direct-map RO+NX, multi-group (>64 CPU) processor groups, and IOMMU isolation | Hardened boot across Intel and AMD PCs (`H2`) without hardware-specific NK patches |
+| **14 — Production security & hardening** | Code Integrity, Secure Boot integration, mandatory integrity labels & AppContainers, multi-group (>64 CPU) processor groups, and IOMMU isolation | Hardened boot across Intel and AMD PCs (`H2`) without hardware-specific NK patches |
 
 ### Parallel Bare-Metal Track (Decoupled from Phase 11)
 

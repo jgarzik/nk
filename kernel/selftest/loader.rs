@@ -97,9 +97,17 @@ fn driver_module() -> Result<(), &'static str> {
             u64::from((&raw const (*object).DriverSize).read()),
         )
     };
+    let header_pa =
+        crate::memory::map::translate(start).ok_or("the driver's header page is not mapped")?;
+    let header_direct = crate::memory::phys_to_virt(header_pa) as u64;
+    let direct_ro_while_loaded = crate::memory::map::lookup_prot(header_direct)
+        .is_some_and(|(_, prot)| !prot.write && !prot.exec);
     let verdict = match loader::module_containing(start + size - 1) {
         Some(m) if m.name() != b"sioctl.sys" => Err("the image has another name"),
         Some(m) if (m.base, m.size) != (start, size) => Err("the image has another range"),
+        Some(_) if !direct_ro_while_loaded => {
+            Err("loaded driver header direct-map alias is not RO+NX")
+        }
         Some(_) => Ok(()),
         None => Err("the driver's code is in no image"),
     };
@@ -107,6 +115,11 @@ fn driver_module() -> Result<(), &'static str> {
     verdict?;
     if loader::module_containing(start).is_some() {
         return Err("the image is still listed after its driver was unloaded");
+    }
+    let direct_rw_after_unload = crate::memory::map::lookup_prot(header_direct)
+        .is_some_and(|(_, prot)| prot.write && !prot.exec);
+    if !direct_rw_after_unload {
+        return Err("unloaded driver frame direct-map alias was not restored to RW+NX");
     }
     Ok(())
 }

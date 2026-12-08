@@ -309,8 +309,8 @@ pub(crate) unsafe fn discard(volume: *mut DEVICE_OBJECT) {
     let dev = unsafe { DevPtr::from_raw(volume) };
     // SAFETY: `vcb(&dev)` is initialized by `mount` and holds `target`.
     let target = unsafe { (*vcb(&dev)).target };
-    // SAFETY: releases the `target_ref` ownership transferred into `Vcb` by `mount`.
-    unsafe { object::dereference(target.cast()) };
+    // SAFETY: adopts and releases the `target_ref` ownership transferred into `Vcb` by `mount`.
+    drop(unsafe { object::ObRef::<DEVICE_OBJECT>::adopt_typed(target) });
     device::delete_device(&dev);
 }
 

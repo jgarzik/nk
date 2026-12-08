@@ -773,9 +773,83 @@ impl<T> Drop for PoolBox<T> {
         // SAFETY: `self` uniquely owns `raw`; drop `T` in place before freeing.
         unsafe { core::ptr::drop_in_place(raw) };
         if size_of::<T>() > 0 {
-            // SAFETY: `raw` came from `alloc` and is no longer referenced.
-            check_free_result(raw as usize, unsafe { free(raw.cast()) });
+            drop(PoolBlock {
+                ptr: self.ptr.cast(),
+                len: size_of::<T>(),
+            });
         }
+    }
+}
+
+/// Owned, fallibly allocated raw byte block in the executive pool under an
+/// explicit 4-byte NT pool tag.
+///
+/// Unlike `Vec<u8>` or `Box<[u8]>`, `PoolBlock` carries a raw `NonNull<u8>`
+/// pointer with no `noalias` slice reference, making it sound to pass
+/// [`Self::as_mut_ptr`] across driver/IRP boundaries while retaining RAII
+/// cleanup via [`free_checked`] on drop.
+///
+/// # Invariants
+/// `ptr` is a uniquely owned live allocation of at least `len` bytes from
+/// [`alloc`] (or [`alloc_zeroed`]) that has not been freed.
+#[must_use]
+pub(crate) struct PoolBlock {
+    ptr: NonNull<u8>,
+    len: usize,
+}
+
+impl PoolBlock {
+    /// Fallibly allocate an uninitialized `len`-byte pool block under `tag`.
+    pub(crate) fn try_alloc(len: usize, tag: u32) -> Result<Self, NTSTATUS> {
+        if crate::rt::pool_refused() {
+            return Err(STATUS_INSUFFICIENT_RESOURCES);
+        }
+        let ptr = NonNull::new(alloc(len.max(1), tag)).ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
+        Ok(Self { ptr, len })
+    }
+
+    /// Fallibly allocate a zero-initialized `len`-byte pool block under `tag`.
+    pub(crate) fn try_alloc_zeroed(len: usize, tag: u32) -> Result<Self, NTSTATUS> {
+        if crate::rt::pool_refused() {
+            return Err(STATUS_INSUFFICIENT_RESOURCES);
+        }
+        let ptr =
+            NonNull::new(alloc_zeroed(len.max(1), tag)).ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
+        Ok(Self { ptr, len })
+    }
+
+    /// Raw pointer to the owned byte block.
+    #[inline]
+    pub(crate) const fn as_ptr(&self) -> *const u8 {
+        self.ptr.as_ptr()
+    }
+
+    /// Raw mutable pointer to the owned byte block.
+    #[inline]
+    pub(crate) fn as_mut_ptr(&mut self) -> *mut u8 {
+        self.ptr.as_ptr()
+    }
+
+    /// Requested byte length of the block.
+    #[inline]
+    #[allow(dead_code)]
+    pub(crate) const fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Consume the owner without freeing, transferring ownership to the raw pointer.
+    #[inline]
+    pub(crate) fn into_raw(self) -> *mut u8 {
+        let this = ManuallyDrop::new(self);
+        this.ptr.as_ptr()
+    }
+}
+
+impl Drop for PoolBlock {
+    fn drop(&mut self) {
+        let raw = self.ptr.as_ptr();
+        // SAFETY: `self` uniquely owns the live pool allocation at `raw`.
+        check_free_result(raw as usize, unsafe { free(raw) });
     }
 }
 

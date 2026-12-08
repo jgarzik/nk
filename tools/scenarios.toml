@@ -266,6 +266,49 @@ cmdline = "test=neg.fault"
 expect = "bugcheck"
 match = "BUGCHECK: 0x00000050 PAGE_FAULT_IN_NONPAGED_AREA"
 
+[x86_64-neg-direct-ro]
+arch = "x86_64"
+tier = "gate"
+paths = [
+    "boot/",
+    "kernel/arch/x86_64/",
+    "kernel/memory/",
+    "lib/memory/",
+    "kernel/loader/",
+    "kernel/selftest/neg.rs",
+]
+cmdline = "test=neg.direct-ro"
+expect = "bugcheck"
+match = "BUGCHECK: 0x00000050 PAGE_FAULT_IN_NONPAGED_AREA"
+
+[aarch64-neg-direct-ro]
+arch = "aarch64"
+tier = "gate"
+cmdline = "test=neg.direct-ro"
+expect = "bugcheck"
+match = "BUGCHECK: 0x00000050 PAGE_FAULT_IN_NONPAGED_AREA"
+
+[x86_64-neg-direct-nx]
+arch = "x86_64"
+tier = "gate"
+paths = [
+    "boot/",
+    "kernel/arch/x86_64/",
+    "kernel/memory/",
+    "lib/memory/",
+    "kernel/selftest/neg.rs",
+]
+cmdline = "test=neg.direct-nx"
+expect = "bugcheck"
+match = "BUGCHECK: 0x00000050 PAGE_FAULT_IN_NONPAGED_AREA"
+
+[aarch64-neg-direct-nx]
+arch = "aarch64"
+tier = "gate"
+cmdline = "test=neg.direct-nx"
+expect = "bugcheck"
+match = "BUGCHECK: 0x00000050 PAGE_FAULT_IN_NONPAGED_AREA"
+
 # The memory manager's data sections, system-cache views and paging
 # I/O, driven as the cache manager drives them over nkfs, the test-only
 # file system: what each paging request looked like, and every page and

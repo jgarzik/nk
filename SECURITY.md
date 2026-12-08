@@ -17,12 +17,15 @@ NK is a research kernel, not a system to deploy.
   sections, events, directories, etc.), and `DIRECTORY_TRAVERSE` checks for
   NT compatibility, not as a production security boundary (full security
   hardening is Phase 14).
-- **Known weaknesses** in the memory layout are listed under "Known
-  limits" in `doc/BOOT.md`: for example, the direct map is a writable
-  alias of kernel text. Security cookies (driver stack cookies, KUSD
-  cookie, per-process cookies, and `ntdll` `RngData`) are drawn from an
-  in-kernel ChaCha20 CSPRNG seeded early from `BootInfo::entropy` without
-  consuming the loader's one-shot block for `cng.sys`.
+- **Known weaknesses** in the boot memory layout are listed under "Known
+  Limits" in `doc/BOOT.md` (UEFI runtime code regions mapped RWX and the
+  early boot stack prior to switching to a guarded kernel stack); the direct
+  physical map itself is NX everywhere and maps kernel/driver non-writable
+  sections, `BootInfo`, immutable boot modules, `ZERO_FRAME`, and wiped boot
+  entropy RO+NX on both x86-64 and arm64. Security cookies (driver stack
+  cookies, KUSD cookie, per-process cookies, and `ntdll` `RngData`) are drawn
+  from an in-kernel ChaCha20 CSPRNG seeded early from `BootInfo::entropy`
+  without consuming the loader's one-shot block for `cng.sys`.
 
 Checks such as pool guard bytes and bad-free detection exist to catch
 bugs during development. They are not security mitigations.

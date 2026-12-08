@@ -80,17 +80,17 @@ pub(super) static LOW_MEMORY: Group = Group {
 };
 
 fn low_memory(r: &mut Report, _: &BootInfo) {
-    let Some(frame) = memory::alloc_frames(1) else {
+    let Some(frame) = memory::OwnedFrame::alloc() else {
         return r.fail("neg.low-memory", format_args!("no frames"));
     };
+    let pa = frame.pa();
     kprintln!("NK-NEG-ARMED neg.low-memory");
     // SAFETY: not safe, by design: the read must fault.
-    let byte = unsafe { (frame.raw() as *const u8).read_volatile() };
-    // SAFETY: physical frames are unmapped and no longer referenced.
-    unsafe { memory::free_frames(frame, 1) };
+    let byte = unsafe { (pa.raw() as *const u8).read_volatile() };
+    drop(frame);
     r.fail(
         "neg.low-memory",
-        format_args!("read of memory at its physical address {frame:#x} returned {byte:#x}"),
+        format_args!("read of memory at its physical address {pa:#x} returned {byte:#x}"),
     );
 }
 
@@ -383,12 +383,10 @@ pub(super) static SMAP_VIOLATION: Group = Group {
 
 fn smap_violation(r: &mut Report, _: &BootInfo) {
     const VA: u64 = crate::memory::user::USER_PROBE_ADDRESS - 4 * crate::memory::PAGE_SIZE as u64;
-    let Some(frame) = crate::memory::alloc_frames(1) else {
+    let Some(frame) = crate::memory::OwnedFrame::alloc() else {
         return r.fail("neg.smap-violation", format_args!("cannot allocate frame"));
     };
-    if crate::memory::map::map(VA, frame, 1, nk_memory::pt::Prot::USER_RW).is_err() {
-        // SAFETY: unmapped frame.
-        unsafe { crate::memory::free_frames(frame, 1) };
+    if crate::memory::map::map(VA, frame.pa(), 1, nk_memory::pt::Prot::USER_RW).is_err() {
         return r.fail(
             "neg.smap-violation",
             format_args!("cannot map Prot::USER_RW page"),
@@ -398,11 +396,9 @@ fn smap_violation(r: &mut Report, _: &BootInfo) {
     // SAFETY: negative test intentionally dereferencing a USER_RW page from
     // kernel mode outside `mm::user` to verify SMAP/PAN enforcement.
     let val = unsafe { core::ptr::with_exposed_provenance::<u64>(VA as usize).read_volatile() };
-    // SAFETY: unmap and free if SMAP/PAN failed to trap.
-    unsafe {
-        crate::memory::map::unmap(VA, 1);
-        crate::memory::free_frames(frame, 1);
-    }
+    // SAFETY: unmap before `frame` drops if SMAP/PAN failed to trap.
+    unsafe { crate::memory::map::unmap(VA, 1) };
+    drop(frame);
     r.fail(
         "neg.smap-violation",
         format_args!("direct kernel read of USER_RW page succeeded (val={val:#x})"),
@@ -451,12 +447,64 @@ fn seh_raise_guard(r: &mut Report, _: &BootInfo) {
     );
 }
 
+/// Writing to kernel `.text` through its direct-map alias must hardware-fault
+/// with `PAGE_FAULT_IN_NONPAGED_AREA`.
+pub(super) static DIRECT_RO: Group = Group {
+    names: &["neg.direct-ro"],
+    run: direct_ro,
+    manual: true,
+};
+
+fn direct_ro(r: &mut Report, _: &BootInfo) {
+    let text_va = (direct_ro as fn(&mut Report, &BootInfo)) as *const () as usize as u64;
+    let Some(pa) = memory::map::translate(text_va) else {
+        return r.fail("neg.direct-ro", format_args!("kernel text not mapped"));
+    };
+    let alias = memory::phys_to_virt(pa);
+    kprintln!("NK-NEG-ARMED neg.direct-ro");
+    // SAFETY: deliberately unsound write to RO+NX direct-map alias of kernel
+    // `.text`; hardware must trap and bugcheck before returning here.
+    unsafe { alias.write_volatile(0x90) };
+    r.fail(
+        "neg.direct-ro",
+        format_args!("write to direct-map alias {alias:p} of kernel text did not fault"),
+    );
+}
+
+/// Executing code from the direct physical map must hardware-fault (NX / PXN).
+pub(super) static DIRECT_NX: Group = Group {
+    names: &["neg.direct-nx"],
+    run: direct_nx,
+    manual: true,
+};
+
+fn direct_nx(r: &mut Report, _: &BootInfo) {
+    let Some(frame) = memory::OwnedFrame::alloc() else {
+        return r.fail("neg.direct-nx", format_args!("no frames"));
+    };
+    let ptr = memory::phys_to_virt(frame.pa());
+    kprintln!("NK-NEG-ARMED neg.direct-nx");
+    crate::kcore::seh::drop_on_unwind(frame, |_frame| {
+        // SAFETY: deliberately unsound jump to NX direct-map address; hardware
+        // must trap on instruction fetch before decoding any instruction.
+        unsafe {
+            crate::kcore::seh::call(ptr.addr(), [0; 4], &crate::kcore::seh::Guard::Nothing);
+        }
+    });
+    r.fail(
+        "neg.direct-nx",
+        format_args!("executing direct-map page {ptr:p} did not fault"),
+    );
+}
+
 pub(super) static GROUPS: &[&Group] = &[
     &PANIC,
     &UNMAP_IO_SPACE,
     &SMAP_VIOLATION,
     &HARDWARE_ERROR,
     &FAULT,
+    &DIRECT_RO,
+    &DIRECT_NX,
     &NULL,
     &LOW_MEMORY,
     &STACK_OVERFLOW,
