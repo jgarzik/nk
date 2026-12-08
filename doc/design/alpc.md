@@ -56,7 +56,6 @@ sequenceDiagram
 | --- | --- |
 | Inline message & section limits | Inline payloads capped at 64 KiB; ALPC port sections capped at 64 MiB. |
 | Resource-reserve & indirect-handle exotic attributes | Rare optional ALPC message attributes unused by `smss`/`csrss`/`msrpc` are not implemented. |
-| Impersonation container/AppContainer tokens | Uses NK's token impersonation model ([security.md](security.md)); no AppContainer isolation. |
 
 ---
 
