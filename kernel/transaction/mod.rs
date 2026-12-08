@@ -687,16 +687,11 @@ fn prune_freezers(list: &mut Vec<FreezeHold>, now: u64) -> Option<u64> {
     list.iter().map(|h| h.expires_at).min()
 }
 
-/// PID of the active process (`IoGetCurrentProcess`, falling back to
-/// `PsGetCurrentProcessId`) used to scope KTM freeze holds per process.
+/// PID of the active process (`with_active_address_space`, falling back to
+/// `current_pid`) used to scope KTM freeze holds per process.
 fn current_owner_pid() -> usize {
-    let proc = crate::process::process::current_ptr();
-    if proc.is_null() {
-        crate::process::process::PsGetCurrentProcessId().addr()
-    } else {
-        // SAFETY: `IoGetCurrentProcess` returns the live current `EPROCESS`.
-        unsafe { crate::process::process::PsGetProcessId(proc) }.addr()
-    }
+    crate::process::process::with_active_address_space(|p| usize::try_from(p.pid()).unwrap_or(0))
+        .unwrap_or_else(crate::process::process::current_pid)
 }
 
 /// Record a freeze hold for the calling process with optional `thaw_timeout`
@@ -707,7 +702,7 @@ pub(crate) fn freeze_transactions(thaw_timeout: Option<i64>, user_mode: bool) {
     let now = kcore::time::system_time();
     let expires_at = match thaw_timeout {
         Some(t) if t < 0 => now.saturating_add(t.unsigned_abs()),
-        Some(t) if t > 0 => t as u64,
+        Some(t) if t > 0 => t.cast_unsigned(),
         Some(_) => now,
         None if user_mode => now.saturating_add(DEFAULT_USER_FREEZE_TICKS),
         None => u64::MAX,
@@ -1453,7 +1448,7 @@ unsafe fn invoke_rm_callback(
 ) -> NTSTATUS {
     // SAFETY: `ke::seh::call` forwards all 7 args to `callback` under
     // `Guard::Nothing`; callers wrap any live `Drop` locals in `drop_on_unwind`.
-    unsafe {
+    let raw = unsafe {
         kcore::seh::call(
             callback,
             [
@@ -1466,7 +1461,14 @@ unsafe fn invoke_rm_callback(
                 argument.addr(),
             ],
             &kcore::seh::Guard::Nothing,
-        ) as NTSTATUS
+        )
+    };
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "NT callback returns a 32-bit NTSTATUS in the low 32 bits of the return register"
+    )]
+    {
+        raw as NTSTATUS
     }
 }
 
@@ -1872,7 +1874,7 @@ impl ResourceManager {
                             (0, core::ptr::null_mut())
                         } else {
                             (
-                                entry.recovery_info.len() as u32,
+                                u32::try_from(entry.recovery_info.len()).unwrap_or(u32::MAX),
                                 entry.recovery_info.as_mut_ptr().cast(),
                             )
                         };

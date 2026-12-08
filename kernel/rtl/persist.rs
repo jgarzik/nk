@@ -43,7 +43,14 @@ unsafe fn wide(s: *const u16) -> Result<alloc::vec::Vec<u16>, NTSTATUS> {
 /// `target` is writable for `length` bytes; `needed` is null or
 /// writable.
 unsafe fn give(units: &[u16], target: *mut u16, length: u32, needed: *mut u32) -> NTSTATUS {
-    let bytes = (units.len() as u32 + 1) * 2;
+    let Some(bytes) = units
+        .len()
+        .checked_add(1)
+        .and_then(|n| n.checked_mul(2))
+        .and_then(|b| u32::try_from(b).ok())
+    else {
+        return STATUS_BUFFER_OVERFLOW;
+    };
     // SAFETY: per the contract.
     unsafe {
         if !needed.is_null() {

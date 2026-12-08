@@ -678,9 +678,6 @@ pub(crate) fn alpc_query_information_message(
             let Some(tok_ref) = sender.sender_token else {
                 return Err(nk_ntabi::nt_err!(STATUS_NO_TOKEN));
             };
-            let Ok(tok_ref) = tok_ref.downcast::<crate::security::token::TokenBody>() else {
-                return Err(nk_ntabi::nt_err!(STATUS_OBJECT_TYPE_MISMATCH));
-            };
             let sid = tok_ref.token().user.sid.clone();
             let sid_len = u32::try_from(sid.len()).unwrap_or(u32::MAX);
             return_length.write_opt(sid_len).ok();
@@ -741,9 +738,6 @@ pub(crate) fn alpc_impersonate_client_of_port(
     }
     let Some(tok_ref) = sender.sender_token else {
         return Err(nk_ntabi::nt_err!(STATUS_NO_TOKEN));
-    };
-    let Ok(tok_ref) = tok_ref.downcast::<crate::security::token::TokenBody>() else {
-        return Err(nk_ntabi::nt_err!(STATUS_OBJECT_TYPE_MISMATCH));
     };
     let requested = sender
         .impersonation_level
@@ -811,7 +805,7 @@ pub(crate) fn alpc_open_sender_process(
     };
     let granted = process::check_process_or_thread_access(&held, desired_access, rq)?;
     let kernel_handle = !rq.is_user();
-    let pending = handle::PendingHandle::reserve_untyped(
+    let pending = handle::PendingHandle::reserve_typed(
         &held,
         granted,
         Attributes {
@@ -851,7 +845,7 @@ pub(crate) fn alpc_open_sender_thread(
     };
     let granted = process::check_process_or_thread_access(&held, desired_access, rq)?;
     let kernel_handle = !rq.is_user();
-    let pending = handle::PendingHandle::reserve_untyped(
+    let pending = handle::PendingHandle::reserve_typed(
         &held,
         granted,
         Attributes {

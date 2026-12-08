@@ -14,19 +14,20 @@ io_raw_deref_allowlist = [
 ]
 
 [production]
-interior_unsafe_fn = 955
-unsafe_stmts = 11392
-safe_fn_raw_ptr = 214
+interior_unsafe_fn = 953
+unsafe_stmts = 11318
+safe_fn_raw_ptr = 213
 unsafe_impl_send_sync = 61
 missing_invariants = 0
 per_the_contract_safe = 0
-per_the_contract_interior = 506
+per_the_contract_interior = 496
 mode_lowering = 0
 dot_body = 0
-provenance = 189
+provenance = 185
 ignored_user_params = 0
-atomics = 148
+atomics = 147
 seq_cst = 71
+interior_export_calls = 473
 
 [selftest]
 unsafe_stmts = 6207
@@ -36,7 +37,7 @@ dot_body = 0
 
 [subsystems.alpc]
 interior_unsafe_fn = 0
-unsafe_stmts = 26
+unsafe_stmts = 23
 safe_fn_raw_ptr = 2
 unsafe_impl_send_sync = 0
 missing_invariants = 0
@@ -44,10 +45,11 @@ per_the_contract_safe = 0
 per_the_contract_interior = 0
 mode_lowering = 0
 dot_body = 0
-provenance = 2
+provenance = 0
 ignored_user_params = 0
 atomics = 0
 seq_cst = 0
+interior_export_calls = 0
 
 [subsystems.arch]
 interior_unsafe_fn = 86
@@ -63,6 +65,7 @@ provenance = 8
 ignored_user_params = 0
 atomics = 9
 seq_cst = 2
+interior_export_calls = 0
 
 [subsystems.cache]
 interior_unsafe_fn = 39
@@ -78,6 +81,7 @@ provenance = 0
 ignored_user_params = 0
 atomics = 3
 seq_cst = 0
+interior_export_calls = 38
 
 [subsystems.debug]
 interior_unsafe_fn = 2
@@ -93,21 +97,23 @@ provenance = 1
 ignored_user_params = 0
 atomics = 17
 seq_cst = 0
+interior_export_calls = 3
 
 [subsystems.executive]
-interior_unsafe_fn = 50
-unsafe_stmts = 667
+interior_unsafe_fn = 49
+unsafe_stmts = 641
 safe_fn_raw_ptr = 20
 unsafe_impl_send_sync = 9
 missing_invariants = 0
 per_the_contract_safe = 0
-per_the_contract_interior = 42
+per_the_contract_interior = 36
 mode_lowering = 0
 dot_body = 0
 provenance = 12
 ignored_user_params = 0
-atomics = 13
+atomics = 12
 seq_cst = 6
+interior_export_calls = 50
 
 [subsystems.export]
 interior_unsafe_fn = 0
@@ -123,6 +129,7 @@ provenance = 0
 ignored_user_params = 0
 atomics = 0
 seq_cst = 0
+interior_export_calls = 0
 
 [subsystems.fsrtl]
 interior_unsafe_fn = 62
@@ -138,6 +145,7 @@ provenance = 8
 ignored_user_params = 0
 atomics = 5
 seq_cst = 0
+interior_export_calls = 94
 
 [subsystems.hal]
 interior_unsafe_fn = 29
@@ -153,6 +161,7 @@ provenance = 2
 ignored_user_params = 0
 atomics = 3
 seq_cst = 0
+interior_export_calls = 6
 
 [subsystems.hwerror]
 interior_unsafe_fn = 3
@@ -168,10 +177,11 @@ provenance = 7
 ignored_user_params = 0
 atomics = 1
 seq_cst = 0
+interior_export_calls = 2
 
 [subsystems.io]
 interior_unsafe_fn = 192
-unsafe_stmts = 2654
+unsafe_stmts = 2653
 safe_fn_raw_ptr = 27
 unsafe_impl_send_sync = 6
 missing_invariants = 0
@@ -183,10 +193,11 @@ provenance = 31
 ignored_user_params = 0
 atomics = 9
 seq_cst = 20
+interior_export_calls = 82
 
 [subsystems.kcore]
 interior_unsafe_fn = 151
-unsafe_stmts = 1474
+unsafe_stmts = 1472
 safe_fn_raw_ptr = 19
 unsafe_impl_send_sync = 5
 missing_invariants = 0
@@ -198,6 +209,7 @@ provenance = 10
 ignored_user_params = 0
 atomics = 35
 seq_cst = 20
+interior_export_calls = 55
 
 [subsystems.loader]
 interior_unsafe_fn = 3
@@ -213,6 +225,7 @@ provenance = 0
 ignored_user_params = 0
 atomics = 0
 seq_cst = 0
+interior_export_calls = 0
 
 [subsystems.memory]
 interior_unsafe_fn = 40
@@ -221,13 +234,14 @@ safe_fn_raw_ptr = 11
 unsafe_impl_send_sync = 7
 missing_invariants = 0
 per_the_contract_safe = 0
-per_the_contract_interior = 15
+per_the_contract_interior = 14
 mode_lowering = 0
 dot_body = 0
 provenance = 8
 ignored_user_params = 0
 atomics = 13
 seq_cst = 0
+interior_export_calls = 8
 
 [subsystems.object]
 interior_unsafe_fn = 79
@@ -243,6 +257,7 @@ provenance = 0
 ignored_user_params = 0
 atomics = 4
 seq_cst = 14
+interior_export_calls = 17
 
 [subsystems.pnp]
 interior_unsafe_fn = 23
@@ -258,6 +273,7 @@ provenance = 5
 ignored_user_params = 0
 atomics = 3
 seq_cst = 0
+interior_export_calls = 12
 
 [subsystems.power]
 interior_unsafe_fn = 12
@@ -273,10 +289,11 @@ provenance = 3
 ignored_user_params = 0
 atomics = 3
 seq_cst = 0
+interior_export_calls = 6
 
 [subsystems.process]
 interior_unsafe_fn = 22
-unsafe_stmts = 475
+unsafe_stmts = 469
 safe_fn_raw_ptr = 34
 unsafe_impl_send_sync = 3
 missing_invariants = 0
@@ -284,10 +301,11 @@ per_the_contract_safe = 0
 per_the_contract_interior = 6
 mode_lowering = 0
 dot_body = 0
-provenance = 48
+provenance = 47
 ignored_user_params = 0
 atomics = 12
 seq_cst = 3
+interior_export_calls = 26
 
 [subsystems.registry]
 interior_unsafe_fn = 15
@@ -303,6 +321,7 @@ provenance = 2
 ignored_user_params = 0
 atomics = 2
 seq_cst = 0
+interior_export_calls = 0
 
 [subsystems.root]
 interior_unsafe_fn = 4
@@ -318,36 +337,39 @@ provenance = 0
 ignored_user_params = 0
 atomics = 0
 seq_cst = 0
+interior_export_calls = 0
 
 [subsystems.rtl]
-interior_unsafe_fn = 51
-unsafe_stmts = 1510
-safe_fn_raw_ptr = 12
+interior_unsafe_fn = 50
+unsafe_stmts = 1478
+safe_fn_raw_ptr = 11
 unsafe_impl_send_sync = 0
 missing_invariants = 0
 per_the_contract_safe = 0
-per_the_contract_interior = 36
+per_the_contract_interior = 34
 mode_lowering = 0
 dot_body = 0
-provenance = 25
+provenance = 24
 ignored_user_params = 0
 atomics = 4
 seq_cst = 6
+interior_export_calls = 35
 
 [subsystems.security]
 interior_unsafe_fn = 40
-unsafe_stmts = 542
+unsafe_stmts = 539
 safe_fn_raw_ptr = 13
 unsafe_impl_send_sync = 1
 missing_invariants = 0
 per_the_contract_safe = 0
-per_the_contract_interior = 33
+per_the_contract_interior = 32
 mode_lowering = 0
 dot_body = 0
 provenance = 3
 ignored_user_params = 0
 atomics = 3
 seq_cst = 0
+interior_export_calls = 38
 
 [subsystems.syscall]
 interior_unsafe_fn = 50
@@ -363,6 +385,7 @@ provenance = 8
 ignored_user_params = 0
 atomics = 1
 seq_cst = 0
+interior_export_calls = 0
 
 [subsystems.tracing]
 interior_unsafe_fn = 1
@@ -378,10 +401,11 @@ provenance = 3
 ignored_user_params = 0
 atomics = 3
 seq_cst = 0
+interior_export_calls = 0
 
 [subsystems.transaction]
 interior_unsafe_fn = 1
-unsafe_stmts = 61
+unsafe_stmts = 60
 safe_fn_raw_ptr = 1
 unsafe_impl_send_sync = 0
 missing_invariants = 0
@@ -393,3 +417,4 @@ provenance = 3
 ignored_user_params = 0
 atomics = 5
 seq_cst = 0
+interior_export_calls = 1

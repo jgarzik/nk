@@ -428,7 +428,7 @@ pub(super) fn call_noop_nothing() {
 
 /// What must hold again once a crossing is over, however it ended.
 fn restored() -> Result<(), &'static str> {
-    if mutex::KeAreApcsDisabled() != 0 {
+    if mutex::apcs_disabled() {
         return Err("the thread is still in the kernel frame's critical region");
     }
     if irql::current() != irql::PASSIVE_LEVEL {

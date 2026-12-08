@@ -109,7 +109,9 @@ fn write_query_payload(
     info_len: u32,
     return_len: UserOut<'_, u32>,
 ) -> NtResult {
-    return_len.write_opt(payload.len() as u32)?;
+    let payload_len =
+        u32::try_from(payload.len()).map_err(|_| nk_ntabi::nt_err!(STATUS_BUFFER_OVERFLOW))?;
+    return_len.write_opt(payload_len)?;
     if (info_len as usize) < payload.len() {
         return Err(nk_ntabi::nt_err!(STATUS_BUFFER_TOO_SMALL));
     }
@@ -190,7 +192,8 @@ pub(crate) fn query_information_transaction_manager(
         }
         TM_LOGPATH_INFO => {
             // `TRANSACTIONMANAGER_LOGPATH_INFORMATION`: LogPathLength(4) + UTF-16 chars.
-            let byte_len = (tm.log_file_name.len() * 2) as u32;
+            let byte_len = u32::try_from(tm.log_file_name.len() * 2)
+                .map_err(|_| nk_ntabi::nt_err!(STATUS_BUFFER_OVERFLOW))?;
             payload.extend_from_slice(&byte_len.to_le_bytes());
             for &ch in &tm.log_file_name {
                 payload.extend_from_slice(&ch.to_le_bytes());
@@ -321,7 +324,8 @@ pub(crate) fn query_information_resource_manager(
         RM_BASIC_INFO => {
             // `RESOURCEMANAGER_BASIC_INFORMATION`: GUID(16) + DescLen(4) + Desc UTF-16.
             payload.extend_from_slice(&guid_key(&rm.guid));
-            let blen = (rm.description.len() * 2) as u32;
+            let blen = u32::try_from(rm.description.len() * 2)
+                .map_err(|_| nk_ntabi::nt_err!(STATUS_BUFFER_OVERFLOW))?;
             payload.extend_from_slice(&blen.to_le_bytes());
             for &ch in &rm.description {
                 payload.extend_from_slice(&ch.to_le_bytes());
@@ -431,7 +435,8 @@ pub(crate) fn get_notification_resource_manager(
         rm.signal_notify();
     };
     let total = HDR_SIZE + n.argument.len();
-    if let Err(st) = return_length.write_opt(total as u32) {
+    let total_u32 = u32::try_from(total).unwrap_or(u32::MAX);
+    if let Err(st) = return_length.write_opt(total_u32) {
         requeue(n);
         return Err(st.into());
     }
@@ -450,7 +455,8 @@ pub(crate) fn get_notification_resource_manager(
     out.extend_from_slice(&n.notification.to_le_bytes());
     out.extend_from_slice(&0u32.to_le_bytes());
     out.extend_from_slice(&n.virtual_clock.to_le_bytes());
-    out.extend_from_slice(&(n.argument.len() as u32).to_le_bytes());
+    let arg_len = u32::try_from(n.argument.len()).unwrap_or(u32::MAX);
+    out.extend_from_slice(&arg_len.to_le_bytes());
     out.extend_from_slice(&0u32.to_le_bytes());
     out.extend_from_slice(&n.argument);
     if let Err(st) = transaction_notification.copy_from_slice(&out) {
@@ -678,7 +684,8 @@ pub(crate) fn query_information_transaction(
                 payload.extend_from_slice(&tx.isolation_flags.to_le_bytes());
                 payload.extend_from_slice(&s.timeout.to_le_bytes());
                 payload.extend_from_slice(&outcome_val.to_le_bytes());
-                let dlen = (s.description.len() * 2) as u32;
+                let dlen = u32::try_from(s.description.len() * 2)
+                    .map_err(|_| nk_ntabi::nt_err!(STATUS_BUFFER_OVERFLOW))?;
                 payload.extend_from_slice(&dlen.to_le_bytes());
                 for &ch in &s.description {
                     payload.extend_from_slice(&ch.to_le_bytes());
@@ -788,7 +795,9 @@ pub(crate) fn enumerate_transaction_object(
         _ => return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER)),
     };
     let needed = 20 + guids.len() * 16;
-    return_length.write_opt(needed as u32)?;
+    let needed_u32 =
+        u32::try_from(needed).map_err(|_| nk_ntabi::nt_err!(STATUS_BUFFER_OVERFLOW))?;
+    return_length.write_opt(needed_u32)?;
     if (cursor_length as usize) < 20 {
         return Err(nk_ntabi::nt_err!(STATUS_BUFFER_TOO_SMALL));
     }
@@ -798,7 +807,8 @@ pub(crate) fn enumerate_transaction_object(
         return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
     };
     out.extend_from_slice(&[0u8; 16]);
-    out.extend_from_slice(&(emit as u32).to_le_bytes());
+    let emit_u32 = u32::try_from(emit).map_err(|_| nk_ntabi::nt_err!(STATUS_BUFFER_OVERFLOW))?;
+    out.extend_from_slice(&emit_u32.to_le_bytes());
     for g in guids.iter().take(emit) {
         out.extend_from_slice(g);
     }

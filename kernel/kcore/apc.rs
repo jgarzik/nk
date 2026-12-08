@@ -781,7 +781,7 @@ pub(crate) fn rundown() {
                 if rundown.is_some() {
                     let _ = rundown.call((apc,), &Guard::Base(Unhandled::SystemThread));
                 } else {
-                    crate::memory::pool::ExFreePool(apc.cast());
+                    crate::memory::pool::free_checked(apc.cast());
                 }
             }
         }
@@ -807,7 +807,7 @@ unsafe extern "C" fn free_queued_user_apc(
     _arg2: *mut *mut c_void,
 ) {
     // SAFETY: per the contract.
-    unsafe { crate::memory::pool::ExFreePool(apc.cast()) };
+    unsafe { crate::memory::pool::free_checked(apc.cast()) };
 }
 
 /// Pool rundown routine for `NtQueueApcThread`.
@@ -816,7 +816,7 @@ unsafe extern "C" fn free_queued_user_apc(
 /// `apc` was allocated by `NtQueueApcThread` from the kernel pool.
 unsafe extern "C" fn free_queued_user_apc_rundown(apc: *mut KAPC) {
     // SAFETY: per the contract.
-    unsafe { crate::memory::pool::ExFreePool(apc.cast()) };
+    unsafe { crate::memory::pool::free_checked(apc.cast()) };
 }
 
 /// `NtTestAlert`: check whether the calling thread is alerted in its
@@ -918,7 +918,7 @@ pub(crate) unsafe fn queue_normal_apc_to_thread(
     };
     if inserted == 0 {
         // SAFETY: `apc` was never queued.
-        unsafe { crate::memory::pool::ExFreePool(apc.cast()) };
+        unsafe { crate::memory::pool::free_checked(apc.cast()) };
         return STATUS_UNSUCCESSFUL;
     }
     STATUS_SUCCESS

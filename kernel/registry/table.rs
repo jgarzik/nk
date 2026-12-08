@@ -381,8 +381,9 @@ unsafe fn store_string(target: *mut c_void, slot: usize, text: &[u8]) -> Result<
         // SAFETY: `buffer` has at least `room` writable bytes.
         unsafe { buffer.wrapping_add(i).write(byte) };
     }
+    let chars_len = u16::try_from(chars.len()).map_err(|_| STATUS_BUFFER_OVERFLOW)?;
     // SAFETY: caller supplied a writable `UNICODE_STRING.Length` field.
-    unsafe { len_ptr.write_unaligned(chars.len() as u16) };
+    unsafe { len_ptr.write_unaligned(chars_len) };
     Ok(())
 }
 
@@ -406,8 +407,9 @@ unsafe fn store_buffer(target: *mut c_void, kind: u32, data: &[u8]) -> Result<()
         return Err(STATUS_BUFFER_TOO_SMALL);
     };
     if offset != 0 {
+        let data_len = u32::try_from(data.len()).map_err(|_| STATUS_BUFFER_OVERFLOW)?;
         // SAFETY: declared size fits the 8-byte header + payload.
-        unsafe { buffer.cast::<u32>().write_unaligned(data.len() as u32) };
+        unsafe { buffer.cast::<u32>().write_unaligned(data_len) };
         // SAFETY: declared size fits the type word at +4.
         unsafe { buffer.wrapping_add(4).cast::<u32>().write_unaligned(kind) };
     }
@@ -462,7 +464,7 @@ unsafe fn act(
                 name,
                 kind,
                 data: block.cast(),
-                length: data.len() as u32,
+                length: u32::try_from(data.len()).unwrap_or(u32::MAX),
                 context,
                 entry_context,
             });

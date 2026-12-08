@@ -92,11 +92,17 @@ pub(crate) struct ResourceGuard {
 impl ResourceGuard {
     /// Acquire `resource` exclusively (`wait` = block until available).
     ///
+    /// Requiring `_crit: &CriticalRegionGuard` makes the NT critical-region
+    /// precondition compiler-enforced rather than prose.
+    ///
     /// # Safety
-    /// `resource` points to an initialized `ERESOURCE` that outlives the guard;
-    /// caller is in a critical region or at `APC_LEVEL`.
+    /// `resource` points to an initialized `ERESOURCE` that outlives the guard.
     #[inline]
-    pub(crate) unsafe fn acquire_exclusive(resource: *mut ERESOURCE, wait: bool) -> Option<Self> {
+    pub(crate) unsafe fn acquire_exclusive(
+        resource: *mut ERESOURCE,
+        wait: bool,
+        _crit: &crate::kcore::mutex::CriticalRegionGuard,
+    ) -> Option<Self> {
         // SAFETY: per the contract.
         let got = unsafe { ExAcquireResourceExclusiveLite(resource, u8::from(wait)) };
         (got != 0).then(|| {
@@ -110,11 +116,17 @@ impl ResourceGuard {
 
     /// Acquire `resource` shared (`wait` = block until available).
     ///
+    /// Requiring `_crit: &CriticalRegionGuard` makes the NT critical-region
+    /// precondition compiler-enforced rather than prose.
+    ///
     /// # Safety
-    /// `resource` points to an initialized `ERESOURCE` that outlives the guard;
-    /// caller is in a critical region or at `APC_LEVEL`.
+    /// `resource` points to an initialized `ERESOURCE` that outlives the guard.
     #[inline]
-    pub(crate) unsafe fn acquire_shared(resource: *mut ERESOURCE, wait: bool) -> Option<Self> {
+    pub(crate) unsafe fn acquire_shared(
+        resource: *mut ERESOURCE,
+        wait: bool,
+        _crit: &crate::kcore::mutex::CriticalRegionGuard,
+    ) -> Option<Self> {
         // SAFETY: per the contract.
         let got = unsafe { ExAcquireResourceSharedLite(resource, u8::from(wait)) };
         (got != 0).then(|| {
@@ -245,7 +257,7 @@ unsafe fn grow(resource: *mut ERESOURCE, may_wait: bool) -> bool {
             if !may_wait {
                 return false;
             }
-            wait::wait(None, Some(-100_000));
+            wait::delay(-100_000);
             return true;
         }
         let stale = {
@@ -511,7 +523,7 @@ pub(crate) unsafe extern "C" fn ExEnterCriticalRegionAndAcquireResourceExclusive
     crate::kcore::mutex::enter_critical_region();
     // SAFETY: per the contract.
     unsafe { acquire(resource, true, None) };
-    crate::process::process::PsGetCurrentThreadWin32Thread()
+    crate::process::process::current_win32_thread()
 }
 
 /// [`ExEnterCriticalRegionAndAcquireResourceShared`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exentercriticalregionandacquireresourceshared):
@@ -526,7 +538,7 @@ pub(crate) unsafe extern "C" fn ExEnterCriticalRegionAndAcquireResourceShared(
     crate::kcore::mutex::enter_critical_region();
     // SAFETY: per the contract.
     unsafe { acquire(resource, true, Some(Shared::Plain)) };
-    crate::process::process::PsGetCurrentThreadWin32Thread()
+    crate::process::process::current_win32_thread()
 }
 
 /// `ExEnterPriorityRegionAndAcquireResourceShared`: enter a priority/critical
@@ -540,7 +552,7 @@ pub(crate) unsafe extern "C" fn ExEnterPriorityRegionAndAcquireResourceShared(
     crate::kcore::mutex::enter_critical_region();
     // SAFETY: per the contract.
     unsafe { acquire(resource, true, Some(Shared::Plain)) };
-    crate::process::process::PsGetCurrentThreadWin32Thread()
+    crate::process::process::current_win32_thread()
 }
 
 /// [`ExReleaseResourceAndLeaveCriticalRegion`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exreleaseresourceandleavecriticalregion):

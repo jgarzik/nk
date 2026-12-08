@@ -71,7 +71,13 @@ static IDENTITY_MB_TO_W: [u16; 256] = {
     let mut t = [0u16; 256];
     let mut i = 0;
     while i < 256 {
-        t[i] = i as u16;
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "loop index i < 256 fits in u16"
+        )]
+        {
+            t[i] = i as u16;
+        }
         i += 1;
     }
     t
@@ -154,12 +160,12 @@ pub(crate) unsafe extern "C" fn RtlCustomCPToUnicodeN(
     };
     for i in 0..count {
         // SAFETY: per the contract.
-        let b = unsafe { custom_cp_string.add(i).read() } as usize;
+        let b = unsafe { custom_cp_string.add(i).read() };
         let w = if !table.is_null() {
             // SAFETY: `MultiByteTable` has 256 `u16` entries.
-            unsafe { table.add(b).read_unaligned() }
+            unsafe { table.add(usize::from(b)).read_unaligned() }
         } else {
-            b as u16
+            u16::from(b)
         };
         if !unicode_string.is_null() {
             // SAFETY: per the contract.
@@ -167,8 +173,13 @@ pub(crate) unsafe extern "C" fn RtlCustomCPToUnicodeN(
         }
     }
     if !bytes_in_unicode_string.is_null() {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "count * 2 <= max_bytes_in_unicode_string <= u32::MAX"
+        )]
+        let written_bytes = (count * 2) as u32;
         // SAFETY: per the contract.
-        unsafe { bytes_in_unicode_string.write_unaligned((count * 2) as u32) };
+        unsafe { bytes_in_unicode_string.write_unaligned(written_bytes) };
     }
     nk_ntabi::status::STATUS_SUCCESS
 }
@@ -191,15 +202,20 @@ pub(crate) unsafe extern "C" fn RtlUnicodeToCustomCPN(
     for i in 0..count {
         // SAFETY: per the contract.
         let w = unsafe { unicode_string.add(i).read_unaligned() };
-        let b = if w <= 0xFF { w as u8 } else { b'?' };
+        let b = u8::try_from(w).unwrap_or(b'?');
         if !custom_cp_string.is_null() {
             // SAFETY: per the contract.
             unsafe { custom_cp_string.add(i).write(b) };
         }
     }
     if !bytes_in_custom_cp_string.is_null() {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "count <= max_bytes_in_custom_cp_string <= u32::MAX"
+        )]
+        let written_bytes = count as u32;
         // SAFETY: per the contract.
-        unsafe { bytes_in_custom_cp_string.write_unaligned(count as u32) };
+        unsafe { bytes_in_custom_cp_string.write_unaligned(written_bytes) };
     }
     nk_ntabi::status::STATUS_SUCCESS
 }
@@ -259,21 +275,20 @@ pub(crate) unsafe extern "C" fn RtlUpcaseUnicodeToMultiByteN(
     for i in 0..count {
         // SAFETY: per the contract.
         let w = unsafe { unicode_string.add(i).read_unaligned() };
-        let b = if (u16::from(b'a')..=u16::from(b'z')).contains(&w) {
-            (w as u8) - 32
-        } else if w <= 0xFF {
-            w as u8
-        } else {
-            b'?'
-        };
+        let b = u8::try_from(w).map_or(b'?', |byte| byte.to_ascii_uppercase());
         if !multi_byte_string.is_null() {
             // SAFETY: per the contract.
             unsafe { multi_byte_string.add(i).write(b) };
         }
     }
     if !bytes_in_multi_byte_string.is_null() {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "count <= max_bytes_in_multi_byte_string <= u32::MAX"
+        )]
+        let written_bytes = count as u32;
         // SAFETY: per the contract.
-        unsafe { bytes_in_multi_byte_string.write_unaligned(count as u32) };
+        unsafe { bytes_in_multi_byte_string.write_unaligned(written_bytes) };
     }
     nk_ntabi::status::STATUS_SUCCESS
 }

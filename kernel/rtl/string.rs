@@ -53,6 +53,16 @@ impl<'a> Wide<'a> {
         self.length
     }
 
+    pub(crate) fn byte_len(&self) -> u16 {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "Wide::of sets length = usize::from(Length) / 2, so length * 2 <= u16::MAX"
+        )]
+        {
+            (self.length * 2) as u16
+        }
+    }
+
     pub(crate) fn unit(&self, at: usize) -> u16 {
         assert!(
             at < self.length,
@@ -142,7 +152,7 @@ pub(crate) unsafe extern "C" fn RtlDowncaseUnicodeString(
     // the same place is written, so the strings may share a buffer.
     unsafe {
         let from = Wide::of(source);
-        let length = (from.len() * 2) as u16;
+        let length = from.byte_len();
         let to = if allocate != 0 {
             let to = buffer(usize::from(length)).cast::<u16>();
             if to.is_null() {
@@ -185,7 +195,7 @@ pub(crate) unsafe extern "C" fn RtlUpcaseUnicodeString(
     // the same place is written, so the strings may share a buffer.
     unsafe {
         let from = Wide::of(source);
-        let length = (from.len() * 2) as u16;
+        let length = from.byte_len();
         let to = if allocate != 0 {
             let to = buffer(usize::from(length)).cast::<u16>();
             if to.is_null() {
@@ -290,7 +300,7 @@ pub(crate) unsafe extern "C" fn RtlUnicodeStringToAnsiString(
     // SAFETY: per the contract.
     unsafe {
         let from = Wide::of(source);
-        let (whole, needed) = codepage::unicode_to_ansi_lengths((from.len() * 2) as u16);
+        let (whole, needed) = codepage::unicode_to_ansi_lengths(from.byte_len());
         let (to, length, all) = if allocate != 0 {
             let to = buffer(usize::from(needed));
             if to.is_null() {
@@ -301,8 +311,7 @@ pub(crate) unsafe extern "C" fn RtlUnicodeStringToAnsiString(
             (to, whole, true)
         } else {
             let maximum = (&raw const (*destination).MaximumLength).read_unaligned();
-            let Some((length, all)) =
-                codepage::unicode_to_ansi_stored((from.len() * 2) as u16, maximum)
+            let Some((length, all)) = codepage::unicode_to_ansi_stored(from.byte_len(), maximum)
             else {
                 return STATUS_BUFFER_OVERFLOW;
             };
@@ -336,7 +345,7 @@ pub(crate) unsafe extern "C" fn RtlFreeAnsiString(string: *mut ANSI_STRING) {
     unsafe {
         let buffer = (&raw const (*string).Buffer).read_unaligned();
         if !buffer.is_null() {
-            pool::ExFreePoolWithTag(buffer.cast::<c_void>(), 0);
+            pool::free_checked(buffer.cast());
         }
         string.write_unaligned(ANSI_STRING {
             Length: 0,

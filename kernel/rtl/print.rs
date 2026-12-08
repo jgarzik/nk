@@ -10,7 +10,6 @@
 
 #![allow(non_snake_case)]
 
-use core::ffi::c_void;
 use core::sync::atomic::{AtomicU32, Ordering};
 use nk_ntabi::status::{NTSTATUS, STATUS_SUCCESS};
 use nk_rtl::dbgfilter;
@@ -247,6 +246,24 @@ pub(crate) fn enable_debug_print_all() {
     WIN2000_MASK.store(u32::MAX, Ordering::Relaxed);
 }
 
+/// Read a 32-bit variadic integer argument from the low 32 bits of a 64-bit ABI slot.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "32-bit C variadic arguments occupy the low 32 bits of each 64-bit slot"
+)]
+const fn slot_u32(slot: u64) -> u32 {
+    slot as u32
+}
+
+/// Read a `usize` variadic argument from a 64-bit ABI slot.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "kernel targets 64-bit UEFI only"
+)]
+const fn slot_usize(slot: u64) -> usize {
+    slot as usize
+}
+
 /// `DbgPrintEx`, entered from its stub: component, level, format, then
 /// the format's arguments. A message the filter stops is dropped; one
 /// it lets through goes where `DbgPrint`'s go.
@@ -258,7 +275,7 @@ unsafe extern "C" fn nk_dbg_print_ex(args: *const u64) -> u32 {
     // SAFETY: per the contract: three named arguments, then the
     // format's.
     unsafe {
-        if debug_filter_passes(args.read() as u32, args.add(1).read() as u32) {
+        if debug_filter_passes(slot_u32(args.read()), slot_u32(args.add(1).read())) {
             debug_message(
                 core::ptr::null(),
                 args.add(2).read() as *const u8,
@@ -336,7 +353,7 @@ unsafe extern "C" fn nk_snwprintf(args: *const u64) -> i32 {
     unsafe {
         _vsnwprintf(
             args.read() as *mut u16,
-            args.add(1).read() as usize,
+            slot_usize(args.add(1).read()),
             args.add(2).read() as *const u16,
             args.add(3),
         )
@@ -357,7 +374,7 @@ unsafe extern "C" fn nk_sprintf_s(args: *const u64) -> i32 {
     // SAFETY: per the contract, as in `nk_snwprintf`.
     unsafe {
         let buffer = args.read() as *mut u8;
-        let size = args.add(1).read() as usize;
+        let size = slot_usize(args.add(1).read());
         let format_string = args.add(2).read() as *const u8;
         if buffer.is_null() || size == 0 {
             return -1;
@@ -367,7 +384,7 @@ unsafe extern "C" fn nk_sprintf_s(args: *const u64) -> i32 {
             return -1;
         }
         match _vsnprintf(buffer, size, format_string, args.add(3)) {
-            written if written >= 0 && (written as usize) < size => written,
+            written if usize::try_from(written).is_ok_and(|w| w < size) => written,
             _ => {
                 buffer.write(0);
                 -1
@@ -398,7 +415,7 @@ pub(crate) unsafe extern "C" fn vsprintf_s(
     }
     // SAFETY: per the contract.
     match unsafe { _vsnprintf(buffer, size, format_string, args) } {
-        written if written >= 0 && (written as usize) < size => written,
+        written if usize::try_from(written).is_ok_and(|w| w < size) => written,
         _ => {
             // SAFETY: `buffer` has at least 1 writable byte.
             unsafe { buffer.write(0) };
@@ -468,7 +485,7 @@ unsafe fn print_s(
     });
     if produced <= limit {
         write(produced, 0);
-        return produced as i32;
+        return i32::try_from(produced).unwrap_or(-1);
     }
     if count == TRUNCATE || count < size {
         write(limit, 0);
@@ -488,15 +505,21 @@ unsafe extern "C" fn nk_snprintf_s(args: *const u64) -> i32 {
     // SAFETY: per the contract; the buffer holds `size` bytes.
     unsafe {
         let buffer = args.read() as *mut u8;
-        let size = args.add(1).read() as usize;
-        let count = args.add(2).read() as usize;
+        let size = slot_usize(args.add(1).read());
+        let count = slot_usize(args.add(2).read());
         let format_string = args.add(3).read() as *const u8;
         print_s(
             size,
             count,
             buffer.is_null(),
             format_string.is_null(),
-            |i, c| buffer.add(i).write(c as u8),
+            |i, c| {
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "narrow snprintf_s writes the low byte of each formatted character"
+                )]
+                buffer.add(i).write(c as u8)
+            },
             |sink| {
                 let mut passed = Passed::new(args.add(4));
                 format(&mut characters(format_string), false, &mut passed, sink);
@@ -515,8 +538,8 @@ unsafe extern "C" fn nk_snwprintf_s(args: *const u64) -> i32 {
     // SAFETY: per the contract; the buffer holds `size` characters.
     unsafe {
         let buffer = args.read() as *mut u16;
-        let size = args.add(1).read() as usize;
-        let count = args.add(2).read() as usize;
+        let size = slot_usize(args.add(1).read());
+        let count = slot_usize(args.add(2).read());
         let format_string = args.add(3).read() as *const u16;
         print_s(
             size,
@@ -542,7 +565,7 @@ unsafe extern "C" fn nk_swprintf_s(args: *const u64) -> i32 {
     // SAFETY: per the contract.
     unsafe {
         let buffer = args.read() as *mut u16;
-        let size = args.add(1).read() as usize;
+        let size = slot_usize(args.add(1).read());
         let format_string = args.add(2).read() as *const u16;
         print_s(
             size,
@@ -783,7 +806,7 @@ pub(crate) unsafe extern "C" fn vsprintf(
             },
         );
         buffer.add(produced).write(0);
-        produced as i32
+        i32::try_from(produced).unwrap_or(-1)
     }
 }
 
@@ -813,7 +836,7 @@ unsafe extern "C" fn nk_snprintf(args: *const u64) -> i32 {
     unsafe {
         _vsnprintf(
             args.read() as *mut u8,
-            args.add(1).read() as usize,
+            slot_usize(args.add(1).read()),
             args.add(2).read() as *const u8,
             args.add(3),
         )
@@ -847,7 +870,7 @@ unsafe extern "C" fn nk_swprintf(args: *const u64) -> i32 {
                 },
             );
             buffer.add(produced).write_unaligned(0);
-            produced as i32
+            i32::try_from(produced).unwrap_or(-1)
         }
     }
     // SAFETY: per caller contract.
@@ -900,6 +923,10 @@ unsafe extern "C" fn nk_sscanf_s(args: *const u64) -> i32 {
                         if dst == 0 {
                             return false;
                         }
+                        #[expect(
+                            clippy::cast_possible_truncation,
+                            reason = "sscanf integer conversion writes the target width's low bits"
+                        )]
                         match bits {
                             8 => (dst as *mut u8).write_unaligned(value as u8),
                             16 => (dst as *mut u16).write_unaligned(value as u16),
@@ -911,7 +938,7 @@ unsafe extern "C" fn nk_sscanf_s(args: *const u64) -> i32 {
                     nk_rtl::crt::ScanWrite::Bytes(bytes) => {
                         // Per MSVC/WDK ABI on x64/ARM64, `sscanf_s` takes a 32-bit
                         // `unsigned int` buffer size (upper 32 bits of the slot are undefined).
-                        let cap = (out_args.read() as u32) as usize;
+                        let cap = slot_u32(out_args.read()) as usize;
                         out_args = out_args.add(1);
                         let buf = dst as *mut u8;
                         if buf.is_null() || cap == 0 {
@@ -927,7 +954,7 @@ unsafe extern "C" fn nk_sscanf_s(args: *const u64) -> i32 {
                     }
                     nk_rtl::crt::ScanWrite::Chars(bytes) => {
                         // 32-bit `unsigned int` capacity per MSVC/WDK `sscanf_s` ABI.
-                        let cap = (out_args.read() as u32) as usize;
+                        let cap = slot_u32(out_args.read()) as usize;
                         out_args = out_args.add(1);
                         let buf = dst as *mut u8;
                         if buf.is_null() || cap < bytes.len() {
@@ -961,7 +988,7 @@ pub(crate) unsafe extern "C" fn RtlFreeUnicodeString(string: *mut nk_ntabi::io::
     unsafe {
         let buffer = (&raw const (*string).Buffer).read_unaligned();
         if !buffer.is_null() {
-            crate::memory::pool::ExFreePoolWithTag(buffer.cast::<c_void>(), 0);
+            crate::memory::pool::free_checked(buffer.cast());
         }
         string.write_unaligned(nk_ntabi::io::UNICODE_STRING {
             Length: 0,

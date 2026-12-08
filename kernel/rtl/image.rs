@@ -56,12 +56,13 @@ pub(crate) unsafe extern "C" fn RtlFindMessage(
         let Ok(headers) = nk_pe::image_headers(image) else {
             return Err(STATUS_RESOURCE_DATA_NOT_FOUND);
         };
-        let languages = resources::languages(
-            message_language_id as u16,
-            SYSTEM_LANGUAGE,
-            SYSTEM_LANGUAGE,
-            SYSTEM_LANGUAGE,
-        );
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "LANGID occupies the low 16 bits of message_language_id"
+        )]
+        let lang_id = message_language_id as u16;
+        let languages =
+            resources::languages(lang_id, SYSTEM_LANGUAGE, SYSTEM_LANGUAGE, SYSTEM_LANGUAGE);
         let data = match resources::find(
             image,
             headers.dir(resources::DIR_RESOURCE),
@@ -134,6 +135,10 @@ pub(crate) unsafe extern "C" fn RtlFindExportedRoutineByName(
     })
     .flatten();
     match found {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "kernel targets 64-bit UEFI only"
+        )]
         Some(addr) => core::ptr::with_exposed_provenance_mut(addr as usize),
         None => core::ptr::null_mut(),
     }
@@ -161,6 +166,11 @@ pub(crate) unsafe extern "C" fn LdrResFindResource(
     if type_ >= 0x10000 || name >= 0x10000 {
         return STATUS_RESOURCE_NAME_NOT_FOUND;
     }
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "type_ and name < 0x10000 checked above; LANGID occupies low 16 bits"
+    )]
+    let (lang_id, type_id, name_id) = (language as u16, type_ as u32, name as u32);
     let found = loader::with_module_view(base, |module, image| {
         if module.base != base {
             return Err(STATUS_RESOURCE_DATA_NOT_FOUND);
@@ -168,17 +178,13 @@ pub(crate) unsafe extern "C" fn LdrResFindResource(
         let Ok(headers) = nk_pe::image_headers(image) else {
             return Err(STATUS_RESOURCE_DATA_NOT_FOUND);
         };
-        let languages = resources::languages(
-            language as u16,
-            SYSTEM_LANGUAGE,
-            SYSTEM_LANGUAGE,
-            SYSTEM_LANGUAGE,
-        );
+        let languages =
+            resources::languages(lang_id, SYSTEM_LANGUAGE, SYSTEM_LANGUAGE, SYSTEM_LANGUAGE);
         match resources::find(
             image,
             headers.dir(resources::DIR_RESOURCE),
-            type_ as u32,
-            name as u32,
+            type_id,
+            name_id,
             &languages,
         ) {
             Ok(d) => Ok(d),
@@ -198,6 +204,10 @@ pub(crate) unsafe extern "C" fn LdrResFindResource(
     // SAFETY: per the contract.
     unsafe {
         if !resource_buffer.is_null() {
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "kernel targets 64-bit UEFI only"
+            )]
             resource_buffer.write_unaligned(core::ptr::with_exposed_provenance_mut(
                 (base + u64::from(data.rva)) as usize,
             ));
@@ -228,8 +238,14 @@ pub(crate) unsafe extern "C" fn LdrResFindResourceDirectory(
     if type_ >= 0x10000 || name >= 0x10000 {
         return STATUS_RESOURCE_NAME_NOT_FOUND;
     }
-    let type_id = (type_ != 0).then_some(type_ as u32);
-    let name_id = (type_ != 0 && name != 0).then_some(name as u32);
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "type_ and name < 0x10000 checked above"
+    )]
+    let (type_id, name_id) = (
+        (type_ != 0).then_some(type_ as u32),
+        (type_ != 0 && name != 0).then_some(name as u32),
+    );
     let found = loader::with_module_view(base, |module, image| {
         if module.base != base {
             return Err(STATUS_RESOURCE_DATA_NOT_FOUND);
@@ -258,15 +274,22 @@ pub(crate) unsafe extern "C" fn LdrResFindResourceDirectory(
         None => return STATUS_RESOURCE_DATA_NOT_FOUND,
     };
     if !resource_directory.is_null() {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "kernel targets 64-bit UEFI only"
+        )]
+        let addr = (base + u64::from(dir_rva)) as usize;
         // SAFETY: per the contract.
         unsafe {
-            resource_directory.write_unaligned(core::ptr::with_exposed_provenance_mut(
-                (base + u64::from(dir_rva)) as usize,
-            ));
+            resource_directory.write_unaligned(core::ptr::with_exposed_provenance_mut(addr));
         }
     }
     STATUS_SUCCESS
 }
+
+/// Maximum PE header span (`e_lfanew + COFF + Optional + section table`)
+/// copied when parsing a caller-supplied non-module buffer.
+const MAX_PE_HEADER_BYTES: usize = 1024 * 1024;
 
 /// [`RtlImageNtHeader`](https://learn.microsoft.com/en-us/windows/win32/api/winternl/nf-winternl-rtlimagentheader):
 /// locate the `IMAGE_NT_HEADERS` of a PE image mapped at `base`, or null.
@@ -277,22 +300,35 @@ pub(crate) unsafe extern "C" fn RtlImageNtHeader(base: *mut c_void) -> *mut c_vo
     if base.is_null() {
         return core::ptr::null_mut();
     }
-    let bytes = base.cast::<u8>();
-    // SAFETY: per the contract, DOS header is readable at `base`.
-    unsafe {
-        if bytes.read() != b'M' || bytes.add(1).read() != b'Z' {
-            return core::ptr::null_mut();
+    let base_addr = base.addr() as u64;
+    if let Some(found) = loader::with_module_view(base_addr, |module, image| {
+        if module.base != base_addr {
+            return None;
         }
-        let lfanew = bytes.add(0x3C).cast::<u32>().read_unaligned() as usize;
-        if !(0x40..0x1000_0000).contains(&lfanew) {
-            return core::ptr::null_mut();
-        }
-        let nt = bytes.add(lfanew);
-        if nt.cast::<u32>().read_unaligned() != 0x0000_4550 {
-            return core::ptr::null_mut();
-        }
-        nt.cast()
+        nk_pe::nt_header_offset(image)
+    }) {
+        return match found {
+            Some(off) => base.cast::<u8>().wrapping_add(off).cast(),
+            None => core::ptr::null_mut(),
+        };
     }
+    let bytes = base.cast::<u8>();
+    // SAFETY: per the contract, 64-byte DOS header is readable at `base`.
+    let dos = unsafe { bytes.cast::<[u8; 0x40]>().read_unaligned() };
+    if dos[0] != b'M' || dos[1] != b'Z' {
+        return core::ptr::null_mut();
+    }
+    let lfanew = u32::from_le_bytes([dos[0x3C], dos[0x3D], dos[0x3E], dos[0x3F]]) as usize;
+    if !(0x40..0x1000_0000).contains(&lfanew) {
+        return core::ptr::null_mut();
+    }
+    let nt = bytes.wrapping_add(lfanew);
+    // SAFETY: `lfanew` validated within caller's PE header.
+    let sig = unsafe { nt.cast::<u32>().read_unaligned() };
+    if sig != 0x0000_4550 {
+        return core::ptr::null_mut();
+    }
+    nt.cast()
 }
 
 /// [`RtlImageDirectoryEntryToData`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntimage/nf-ntimage-rtlimagedirectoryentrytodata):
@@ -312,53 +348,78 @@ pub(crate) unsafe extern "C" fn RtlImageDirectoryEntryToData(
         // SAFETY: per the contract.
         unsafe { size.write_unaligned(0) };
     }
-    // SAFETY: per the contract.
-    let nt = unsafe { RtlImageNtHeader(base) }.cast::<u8>();
-    if nt.is_null() {
+    if base.is_null() {
         return core::ptr::null_mut();
     }
-    // SAFETY: `nt` points to a validated PE header (`PE\0\0` + COFF + Optional).
-    unsafe {
-        let num_sections = nt.add(6).cast::<u16>().read_unaligned() as usize;
-        let opt_size = nt.add(20).cast::<u16>().read_unaligned() as usize;
-        let opt = nt.add(24);
-        let magic = opt.cast::<u16>().read_unaligned();
-        // PE32 (0x10B): NumberOfRvaAndSizes at opt+92, DataDirectory at opt+96.
-        // PE32+ (0x20B): NumberOfRvaAndSizes at opt+108, DataDirectory at opt+112.
-        let (count_off, dir_off) = match magic {
-            0x10B => (92usize, 96usize),
-            0x20B => (108usize, 112usize),
-            _ => return core::ptr::null_mut(),
-        };
-        let num_dirs = opt.add(count_off).cast::<u32>().read_unaligned();
-        if u32::from(directory_entry) >= num_dirs {
-            return core::ptr::null_mut();
+    let base_addr = base.addr() as u64;
+    if let Some(found) = loader::with_module_view(base_addr, |module, image| {
+        if module.base != base_addr {
+            return None;
         }
-        let entry = opt.add(dir_off + usize::from(directory_entry) * 8);
-        let rva = entry.cast::<u32>().read_unaligned();
-        let dir_size = entry.add(4).cast::<u32>().read_unaligned();
-        if rva == 0 || dir_size == 0 {
-            return core::ptr::null_mut();
-        }
-        if !size.is_null() {
-            size.write_unaligned(dir_size);
-        }
-        if mapped_as_image != 0 {
-            return base.cast::<u8>().add(rva as usize).cast();
-        }
-        // Raw file mapping: translate RVA via section headers.
-        let sections = opt.add(opt_size);
-        for i in 0..num_sections {
-            let sec = sections.add(i * 40);
-            let virt_addr = sec.add(12).cast::<u32>().read_unaligned();
-            let raw_size = sec.add(16).cast::<u32>().read_unaligned();
-            let raw_ptr = sec.add(20).cast::<u32>().read_unaligned();
-            if rva >= virt_addr && rva < virt_addr.saturating_add(raw_size) {
-                let offset = (rva - virt_addr) + raw_ptr;
-                return base.cast::<u8>().add(offset as usize).cast();
+        nk_pe::directory_entry_offset(image, mapped_as_image != 0, directory_entry)
+    }) {
+        return match found {
+            Some((off, dir_size)) => {
+                if !size.is_null() {
+                    // SAFETY: per the contract.
+                    unsafe { size.write_unaligned(dir_size) };
+                }
+                base.cast::<u8>().wrapping_add(off).cast()
             }
+            None => core::ptr::null_mut(),
+        };
+    }
+    // Caller-supplied non-module PE buffer: copy bounded headers into a local
+    // buffer and delegate parsing + RVA translation to total `nk_pe`.
+    let bytes = base.cast::<u8>();
+    // SAFETY: per the contract, 64-byte DOS header is readable at `base`.
+    let dos = unsafe { bytes.cast::<[u8; 0x40]>().read_unaligned() };
+    if dos[0] != b'M' || dos[1] != b'Z' {
+        return core::ptr::null_mut();
+    }
+    let lfanew = u32::from_le_bytes([dos[0x3C], dos[0x3D], dos[0x3E], dos[0x3F]]) as usize;
+    if !(0x40..=MAX_PE_HEADER_BYTES).contains(&lfanew) {
+        return core::ptr::null_mut();
+    }
+    // SAFETY: `lfanew` points to COFF header (`PE\0\0` + 20-byte file header).
+    let coff = unsafe {
+        bytes
+            .wrapping_add(lfanew)
+            .cast::<[u8; 24]>()
+            .read_unaligned()
+    };
+    if &coff[..4] != b"PE\0\0" {
+        return core::ptr::null_mut();
+    }
+    let num_sections = u16::from_le_bytes([coff[6], coff[7]]) as usize;
+    let opt_size = u16::from_le_bytes([coff[20], coff[21]]) as usize;
+    let Some(hdr_len) = lfanew
+        .checked_add(24)
+        .and_then(|v| v.checked_add(opt_size))
+        .and_then(|v| v.checked_add(num_sections.checked_mul(40)?))
+        .filter(|&len| len <= MAX_PE_HEADER_BYTES)
+    else {
+        return core::ptr::null_mut();
+    };
+    let Ok(mut hdrs) = crate::rt::try_zeroed_bytes(hdr_len) else {
+        return core::ptr::null_mut();
+    };
+    // SAFETY: caller's PE image has `hdr_len` readable header bytes.
+    let Some(view) =
+        (unsafe { crate::foreign::ForeignSlice::from_raw(base.cast::<u8>(), hdr_len) })
+    else {
+        return core::ptr::null_mut();
+    };
+    let _ = view.copy_elements_at(0, &mut hdrs);
+    match nk_pe::directory_entry_offset(&hdrs, mapped_as_image != 0, directory_entry) {
+        Some((off, dir_size)) => {
+            if !size.is_null() {
+                // SAFETY: per the contract.
+                unsafe { size.write_unaligned(dir_size) };
+            }
+            base.cast::<u8>().wrapping_add(off).cast()
         }
-        core::ptr::null_mut()
+        None => core::ptr::null_mut(),
     }
 }
 
@@ -385,9 +446,14 @@ pub(crate) unsafe extern "C" fn RtlPcToFileName(
     for (to, from) in wide.iter_mut().zip(name) {
         *to = u16::from(*from);
     }
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "module name length is bounded by NAME_MAX"
+    )]
+    let byte_len = (name.len() * 2) as u16;
     let source = UNICODE_STRING {
-        Length: (name.len() * 2) as u16,
-        MaximumLength: (name.len() * 2) as u16,
+        Length: byte_len,
+        MaximumLength: byte_len,
         Buffer: wide.as_mut_ptr(),
     };
     // SAFETY: per the contract for the destination; the source is the
@@ -410,7 +476,8 @@ mod embedded_tests {
     /// first.
     fn message_image() -> (alloc::vec::Vec<u8>, [usize; 3]) {
         use alloc::vec::Vec;
-        const RSRC: usize = 0x1000;
+        const RSRC_RVA: u32 = 0x1000;
+        const RSRC: usize = RSRC_RVA as usize;
         let mut image = alloc::vec![0u8; 0x2000];
         let mut put = |at: usize, bytes: &[u8]| image[at..at + bytes.len()].copy_from_slice(bytes);
         put(0, b"MZ");
@@ -421,11 +488,15 @@ mod embedded_tests {
         put(opt, &0x20Bu16.to_le_bytes());
         put(opt + 60, &0x400u32.to_le_bytes());
         put(opt + 108, &16u32.to_le_bytes());
-        put(opt + 112 + 8 * 2, &(RSRC as u32).to_le_bytes());
+        put(opt + 112 + 8 * 2, &RSRC_RVA.to_le_bytes());
         put(opt + 116 + 8 * 2, &0x1000u32.to_le_bytes());
         // A directory of entries named by number.
         let directory = |entries: &[(u32, u32)]| -> Vec<u8> {
             let mut out = alloc::vec![0u8; 14];
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "test resource directory has at most 2 entries"
+            )]
             out.extend((entries.len() as u16).to_le_bytes());
             for (id, leads) in entries {
                 out.extend(id.to_le_bytes());
@@ -444,6 +515,10 @@ mod embedded_tests {
             out.extend(0x101u32.to_le_bytes());
             out.extend(16u32.to_le_bytes());
             for text in [first, second] {
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "test message entry fits in u16"
+                )]
                 out.extend(((4 + text.len()) as u16).to_le_bytes());
                 out.extend(0u16.to_le_bytes());
                 out.extend(text);
@@ -456,8 +531,13 @@ mod embedded_tests {
         );
         let (german_at, english_at) = (RSRC + 0x100, RSRC + 0x200);
         for (entry, at, bytes) in [(0x60, german_at, &german), (0x70, english_at, &english)] {
-            put(RSRC + entry, &(at as u32).to_le_bytes());
-            put(RSRC + entry + 4, &(bytes.len() as u32).to_le_bytes());
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "test image offsets and sizes are < 0x2000"
+            )]
+            let (rva, len) = (at as u32, bytes.len() as u32);
+            put(RSRC + entry, &rva.to_le_bytes());
+            put(RSRC + entry + 4, &len.to_le_bytes());
             put(at, bytes);
         }
         (image, [english_at + 16, english_at + 24, german_at + 16])
@@ -531,17 +611,23 @@ mod embedded_tests {
         if find(nk_bootinfo::KERNEL_BASE, 11, 0, 1) != untouched(STATUS_RESOURCE_DATA_NOT_FOUND) {
             return Err("the kernel's image, which has no resources, had a message");
         }
-        Ok(asked.len() as u32 + 2)
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "asked is a fixed 10-element test array"
+        )]
+        {
+            Ok(asked.len() as u32 + 2)
+        }
     }
 
     /// `RtlPcToFileName`: the kernel's own code is in `ntoskrnl.exe`; a
     /// short buffer takes what it holds; no image, no name.
     pub(crate) fn pc_to_file_name_test() -> Result<(), &'static str> {
-        let name_of = |pc: u64, room: usize| {
+        let name_of = |pc: u64, room: u16| {
             let mut buffer = [0xFFFFu16; 16];
             let mut name = UNICODE_STRING {
                 Length: 0x7777,
-                MaximumLength: (room * 2) as u16,
+                MaximumLength: room * 2,
                 Buffer: buffer.as_mut_ptr(),
             };
             // SAFETY: a counted string over a local of sixteen units, of

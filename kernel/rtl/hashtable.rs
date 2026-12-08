@@ -15,10 +15,11 @@
 
 #![allow(non_snake_case)]
 
+use crate::executive::list;
 use crate::memory::pool::{self, PoolBox};
 use alloc::vec::Vec;
 use core::ffi::c_void;
-use core::ptr::null_mut;
+use core::ptr::{NonNull, null_mut};
 use nk_ntabi::ke::LIST_ENTRY;
 use nk_ntabi::rtl::{
     RTL_DYNAMIC_HASH_TABLE, RTL_DYNAMIC_HASH_TABLE_CONTEXT, RTL_DYNAMIC_HASH_TABLE_ENTRY,
@@ -28,40 +29,41 @@ use nk_rtl::hashtable::{self, CHUNK_SIZE};
 
 const TAG: u32 = u32::from_le_bytes(*b"RtlH");
 
+/// RAII owner for one pool-allocated chunk of `CHUNK_SIZE` `LIST_ENTRY` bucket
+/// heads at a stable address. Dropping a `Chunk` frees its backing pool block
+/// automatically, preventing OOM leaks during creation/expansion.
+struct Chunk(NonNull<LIST_ENTRY>);
+
+impl Chunk {
+    /// Allocate and initialise one chunk of `CHUNK_SIZE` empty `LIST_ENTRY` heads.
+    fn try_new() -> Option<Self> {
+        let bytes = CHUNK_SIZE * size_of::<LIST_ENTRY>();
+        let raw = NonNull::new(pool::alloc(bytes, TAG).cast::<LIST_ENTRY>())?;
+        for i in 0..CHUNK_SIZE {
+            // SAFETY: `raw` is a fresh pool block holding `CHUNK_SIZE` `LIST_ENTRY`s.
+            unsafe { list::init_head(raw.as_ptr().add(i)) };
+        }
+        Some(Self(raw))
+    }
+
+    #[inline]
+    fn as_ptr(&self) -> *mut LIST_ENTRY {
+        self.0.as_ptr()
+    }
+}
+
+impl Drop for Chunk {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` came from `pool::alloc` in `Chunk::try_new` and is uniquely owned.
+        unsafe { pool::free_checked(self.0.as_ptr().cast()) };
+    }
+}
+
 /// Opaque bucket directory stored in `RTL_DYNAMIC_HASH_TABLE.Directory`.
 /// Each chunk is a pool allocation of `CHUNK_SIZE` `LIST_ENTRY` bucket heads
 /// at a stable address.
 struct Directory {
-    chunks: Vec<*mut LIST_ENTRY>,
-}
-
-/// Allocate and initialise one chunk of `CHUNK_SIZE` empty `LIST_ENTRY` heads.
-fn alloc_chunk() -> Option<*mut LIST_ENTRY> {
-    let bytes = CHUNK_SIZE * size_of::<LIST_ENTRY>();
-    let raw = pool::alloc(bytes, TAG).cast::<LIST_ENTRY>();
-    if raw.is_null() {
-        return None;
-    }
-    // SAFETY: `raw` is a fresh pool block holding `CHUNK_SIZE` `LIST_ENTRY`s.
-    unsafe {
-        for i in 0..CHUNK_SIZE {
-            let head = raw.add(i);
-            head.write(LIST_ENTRY {
-                Flink: head,
-                Blink: head,
-            });
-        }
-    }
-    Some(raw)
-}
-
-/// Free one chunk allocated by [`alloc_chunk`].
-///
-/// # Safety
-/// `chunk` came from [`alloc_chunk`] and no list head inside it is referenced.
-unsafe fn free_chunk(chunk: *mut LIST_ENTRY) {
-    // SAFETY: pool block is uniquely owned and no longer referenced.
-    unsafe { pool::free(chunk.cast()) }.ok();
+    chunks: Vec<Chunk>,
 }
 
 /// Run `f` with a shared borrow of `table->Directory` scoped to this call so
@@ -71,7 +73,7 @@ unsafe fn free_chunk(chunk: *mut LIST_ENTRY) {
 /// `table` is a live hash table created by `RtlCreateHashTable*`, with no
 /// concurrent mutable borrow of its `Directory`.
 unsafe fn with_dir<R>(table: *const RTL_DYNAMIC_HASH_TABLE, f: impl FnOnce(&Directory) -> R) -> R {
-    // SAFETY: per the contract, `Directory` is a live `Box<Directory>` pointer.
+    // SAFETY: per the contract, `Directory` is a live `PoolBox<Directory>` pointer.
     let dir = unsafe { &*(&raw const (*table).Directory).read().cast::<Directory>() };
     f(dir)
 }
@@ -84,7 +86,7 @@ unsafe fn with_dir_mut<R>(
     table: *mut RTL_DYNAMIC_HASH_TABLE,
     f: impl FnOnce(&mut Directory) -> R,
 ) -> R {
-    // SAFETY: per the contract, `Directory` is a live `Box<Directory>` pointer.
+    // SAFETY: per the contract, `Directory` is a live `PoolBox<Directory>` pointer.
     let dir = unsafe { &mut *(&raw const (*table).Directory).read().cast::<Directory>() };
     f(dir)
 }
@@ -92,7 +94,7 @@ unsafe fn with_dir_mut<R>(
 /// Pointer to the `LIST_ENTRY` head of bucket `index` within `dir`.
 fn bucket_head_in(dir: &Directory, index: u32) -> *mut LIST_ENTRY {
     let (chunk, slot) = hashtable::chunk_coords(index);
-    dir.chunks[chunk].wrapping_add(slot)
+    dir.chunks[chunk].as_ptr().wrapping_add(slot)
 }
 
 /// Pointer to the `LIST_ENTRY` head of bucket `index`.
@@ -141,37 +143,6 @@ unsafe fn bucket_has_entries(head: *mut LIST_ENTRY) -> bool {
     false
 }
 
-/// Link `node` immediately after `prev` in a circular doubly-linked list.
-///
-/// # Safety
-/// `prev` is a linked `LIST_ENTRY` and `node` is writable and unlinked.
-unsafe fn link_after(prev: *mut LIST_ENTRY, node: *mut LIST_ENTRY) {
-    // SAFETY: per the contract.
-    unsafe {
-        let next = (&raw const (*prev).Flink).read();
-        (&raw mut (*node).Flink).write(next);
-        (&raw mut (*node).Blink).write(prev);
-        (&raw mut (*next).Blink).write(node);
-        (&raw mut (*prev).Flink).write(node);
-    }
-}
-
-/// Unlink `node` from its circular doubly-linked list.
-///
-/// # Safety
-/// `node` is linked in a valid circular doubly-linked list.
-unsafe fn unlink(node: *mut LIST_ENTRY) {
-    // SAFETY: per the contract.
-    unsafe {
-        let next = (&raw const (*node).Flink).read();
-        let prev = (&raw const (*node).Blink).read();
-        (&raw mut (*prev).Flink).write(next);
-        (&raw mut (*next).Blink).write(prev);
-        (&raw mut (*node).Flink).write(node);
-        (&raw mut (*node).Blink).write(node);
-    }
-}
-
 /// Insert `entry` into bucket `head` in ascending `Signature` order.
 ///
 /// # Safety
@@ -191,7 +162,7 @@ unsafe fn insert_sorted(head: *mut LIST_ENTRY, entry: *mut RTL_DYNAMIC_HASH_TABL
             prev = cur;
             cur = (&raw const (*cur).Flink).read();
         }
-        link_after(prev, entry.cast());
+        list::insert_after(prev, entry.cast());
     }
 }
 
@@ -219,11 +190,7 @@ pub(crate) unsafe extern "C" fn RtlCreateHashTableEx(
         return 0;
     }
     for _ in 0..chunk_count {
-        let Some(chunk) = alloc_chunk() else {
-            for c in chunks {
-                // SAFETY: freshly allocated chunks owned exclusively here.
-                unsafe { free_chunk(c) };
-            }
+        let Some(chunk) = Chunk::try_new() else {
             return 0;
         };
         chunks.push(chunk);
@@ -248,10 +215,6 @@ pub(crate) unsafe extern "C" fn RtlCreateHashTableEx(
                 Directory: null_mut(),
             },
         ) else {
-            for c in dir.chunks.iter().copied() {
-                // SAFETY: freshly allocated chunks owned exclusively here.
-                unsafe { free_chunk(c) };
-            }
             return 0;
         };
         (raw_box.into_raw(), RTL_HASH_ALLOCATED_HEADER)
@@ -307,10 +270,7 @@ pub(crate) unsafe extern "C" fn RtlDeleteHashTable(hash_table: *mut RTL_DYNAMIC_
             .cast::<Directory>();
         (&raw mut (*hash_table).Directory).write(null_mut());
         if !dir_ptr.is_null() {
-            let dir = PoolBox::from_raw(dir_ptr);
-            for chunk in dir.chunks.iter().copied() {
-                free_chunk(chunk);
-            }
+            drop(PoolBox::from_raw(dir_ptr));
         }
         let flags = (&raw const (*hash_table).Flags).read();
         if flags & RTL_HASH_ALLOCATED_HEADER != 0 {
@@ -346,7 +306,7 @@ pub(crate) unsafe extern "C" fn RtlExpandHashTable(hash_table: *mut RTL_DYNAMIC_
                 if dir.chunks.try_reserve_exact(1).is_err() {
                     return None;
                 }
-                let chunk = alloc_chunk()?;
+                let chunk = Chunk::try_new()?;
                 dir.chunks.push(chunk);
             }
             Some((
@@ -370,9 +330,9 @@ pub(crate) unsafe extern "C" fn RtlExpandHashTable(hash_table: *mut RTL_DYNAMIC_
                 let target =
                     hashtable::bucket_index(sig, shift, step.next_divisor_mask, step.next_pivot);
                 if target == step.new_bucket {
-                    unlink(cur);
+                    list::remove_entry(cur);
                     // Preserve ascending signature order by appending to new_head's tail.
-                    link_after((&raw const (*new_head).Blink).read(), cur);
+                    list::insert_tail(new_head, cur);
                 }
             }
             cur = next;
@@ -418,7 +378,7 @@ pub(crate) unsafe extern "C" fn RtlContractHashTable(
             let next = (&raw const (*cur).Flink).read();
             let entry = cur.cast::<RTL_DYNAMIC_HASH_TABLE_ENTRY>();
             if (&raw const (*entry).Signature).read() != RTL_HASH_RESERVED_SIGNATURE {
-                unlink(cur);
+                list::remove_entry(cur);
                 insert_sorted(dst_head, entry);
             }
             cur = next;
@@ -432,11 +392,7 @@ pub(crate) unsafe extern "C" fn RtlContractHashTable(
         (&raw mut (*hash_table).DivisorMask).write(step.next_divisor_mask);
 
         with_dir_mut(hash_table, |dir| {
-            while dir.chunks.len() > step.chunks_needed {
-                if let Some(chunk) = dir.chunks.pop() {
-                    free_chunk(chunk);
-                }
-            }
+            dir.chunks.truncate(step.chunks_needed);
         });
     }
     1
@@ -474,7 +430,7 @@ pub(crate) unsafe extern "C" fn RtlInsertEntryHashTable(
         };
         let was_empty = !bucket_has_entries(head);
         if let Some(prev) = prev_hint {
-            link_after(prev, entry.cast());
+            list::insert_after(prev, entry.cast());
         } else {
             insert_sorted(head, entry);
         }
@@ -522,7 +478,7 @@ pub(crate) unsafe extern "C" fn RtlRemoveEntryHashTable(
         } else {
             bucket_for(hash_table, sig)
         };
-        unlink(entry.cast());
+        list::remove_entry(entry.cast());
         let entries = (&raw const (*hash_table).NumEntries).read();
         (&raw mut (*hash_table).NumEntries).write(entries.wrapping_sub(1));
         if !bucket_has_entries(head) {
@@ -647,7 +603,7 @@ pub(crate) unsafe extern "C" fn RtlInitWeakEnumerationHashTable(
         (&raw mut (*sentinel).Signature).write(RTL_HASH_RESERVED_SIGNATURE);
         (&raw mut (*enumerator).ChainHead).write(head);
         (&raw mut (*enumerator).BucketIndex).write(0);
-        link_after(head, sentinel.cast());
+        list::insert_after(head, sentinel.cast());
         let enums = (&raw const (*hash_table).NumEnumerators).read();
         (&raw mut (*hash_table).NumEnumerators).write(enums.wrapping_add(1));
     }
@@ -680,20 +636,20 @@ pub(crate) unsafe extern "C" fn RtlWeaklyEnumerateEntryHashTable(
             while cur != head {
                 let entry = cur.cast::<RTL_DYNAMIC_HASH_TABLE_ENTRY>();
                 if (&raw const (*entry).Signature).read() != RTL_HASH_RESERVED_SIGNATURE {
-                    unlink(sentinel);
-                    link_after(cur, sentinel);
+                    list::remove_entry(sentinel);
+                    list::insert_after(cur, sentinel);
                     return entry;
                 }
                 cur = (&raw const (*cur).Flink).read();
             }
-            unlink(sentinel);
+            list::remove_entry(sentinel);
             let mut idx = (&raw const (*enumerator).BucketIndex).read() + 1;
             while idx < table_size {
                 let candidate = bucket_head(hash_table, idx);
                 if bucket_has_entries(candidate) {
                     (&raw mut (*enumerator).BucketIndex).write(idx);
                     (&raw mut (*enumerator).ChainHead).write(candidate);
-                    link_after(candidate, sentinel);
+                    list::insert_after(candidate, sentinel);
                     head = candidate;
                     break;
                 }
@@ -723,7 +679,7 @@ pub(crate) unsafe extern "C" fn RtlEndWeakEnumerationHashTable(
     unsafe {
         if !(&raw const (*enumerator).ChainHead).read().is_null() {
             let sentinel = (&raw mut (*enumerator).Entry.HashEntry).cast::<LIST_ENTRY>();
-            unlink(sentinel);
+            list::remove_entry(sentinel);
             (&raw mut (*enumerator).ChainHead).write(null_mut());
         }
         let enums = (&raw const (*hash_table).NumEnumerators).read();

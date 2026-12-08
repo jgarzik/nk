@@ -44,15 +44,6 @@ struct Block {
     event: KEVENT,
 }
 
-/// The word of a driver's run-down reference.
-///
-/// # Safety
-/// `reference` points to a live, aligned `EX_RUNDOWN_REF`.
-unsafe fn word<'a>(reference: *mut EX_RUNDOWN_REF) -> &'a AtomicUsize {
-    // SAFETY: per the contract; `EX_RUNDOWN_REF` is `AtomicUsize`.
-    unsafe { &*reference }
-}
-
 fn acquire(word: &AtomicUsize) -> u8 {
     acquire_ex(word, 1)
 }
@@ -137,9 +128,10 @@ unsafe fn sleep(block: *mut Block) {
 ///
 /// # Safety
 /// `reference` is writable and nothing else is using it.
+#[deprecated(note = "NT export shim; interior code must use `executive::rundown::Rundown`")]
 pub(crate) unsafe extern "C" fn ExInitializeRundownProtection(reference: *mut EX_RUNDOWN_REF) {
-    // SAFETY: per the contract.
-    unsafe { word(reference) }.store(0, Ordering::Release);
+    // SAFETY: per the contract; `EX_RUNDOWN_REF` is `AtomicUsize`.
+    unsafe { &*reference }.store(0, Ordering::Release);
 }
 
 /// [`ExAcquireRundownProtection`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exacquirerundownprotection):
@@ -147,9 +139,10 @@ pub(crate) unsafe extern "C" fn ExInitializeRundownProtection(reference: *mut EX
 ///
 /// # Safety
 /// `reference` points to initialised run-down protection.
+#[deprecated(note = "NT export shim; interior code must use `executive::rundown::Rundown`")]
 pub(crate) unsafe extern "C" fn ExAcquireRundownProtection(reference: *mut EX_RUNDOWN_REF) -> u8 {
-    // SAFETY: per the contract.
-    acquire(unsafe { word(reference) })
+    // SAFETY: per the contract; `EX_RUNDOWN_REF` is `AtomicUsize`.
+    acquire(unsafe { &*reference })
 }
 
 /// [`ExAcquireRundownProtectionEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exacquirerundownprotectionex).
@@ -160,54 +153,18 @@ pub(crate) unsafe extern "C" fn ExAcquireRundownProtectionEx(
     reference: *mut EX_RUNDOWN_REF,
     count: u32,
 ) -> u8 {
-    // SAFETY: per the contract.
-    acquire_ex(unsafe { word(reference) }, count)
+    // SAFETY: per the contract; `EX_RUNDOWN_REF` is `AtomicUsize`.
+    acquire_ex(unsafe { &*reference }, count)
 }
 
 /// [`ExReleaseRundownProtection`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exreleaserundownprotection).
 ///
 /// # Safety
 /// The caller holds the protection `reference` points to.
+#[deprecated(note = "NT export shim; interior code must use `executive::rundown::Rundown`")]
 pub(crate) unsafe extern "C" fn ExReleaseRundownProtection(reference: *mut EX_RUNDOWN_REF) {
-    // SAFETY: per the contract.
-    release(unsafe { word(reference) });
-}
-
-/// RAII guard holding one run-down protection reference on an `EX_RUNDOWN_REF`.
-#[must_use = "dropping the guard immediately releases rundown protection"]
-pub(crate) struct RundownGuard {
-    reference: *mut EX_RUNDOWN_REF,
-    _not_send: core::marker::PhantomData<*mut ()>,
-}
-
-impl RundownGuard {
-    /// Try to acquire run-down protection on `reference`; returns `None` if
-    /// rundown has already begun.
-    ///
-    /// # Safety
-    /// `reference` points to an initialized `EX_RUNDOWN_REF` that remains
-    /// valid for as long as the guard is held.
-    #[inline]
-    pub(crate) unsafe fn acquire(reference: *mut EX_RUNDOWN_REF) -> Option<Self> {
-        // SAFETY: per the contract.
-        let got = unsafe { ExAcquireRundownProtection(reference) };
-        (got != 0).then(|| {
-            crate::kcore::thread::guard_enter();
-            Self {
-                reference,
-                _not_send: core::marker::PhantomData,
-            }
-        })
-    }
-}
-
-impl Drop for RundownGuard {
-    #[inline]
-    fn drop(&mut self) {
-        crate::kcore::thread::guard_leave();
-        // SAFETY: acquired in `Self::acquire` and still valid.
-        unsafe { ExReleaseRundownProtection(self.reference) };
-    }
+    // SAFETY: per the contract; `EX_RUNDOWN_REF` is `AtomicUsize`.
+    release(unsafe { &*reference });
 }
 
 /// [`ExReleaseRundownProtectionEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exreleaserundownprotectionex).
@@ -218,8 +175,8 @@ pub(crate) unsafe extern "C" fn ExReleaseRundownProtectionEx(
     reference: *mut EX_RUNDOWN_REF,
     count: u32,
 ) {
-    // SAFETY: per the contract.
-    release_ex(unsafe { word(reference) }, count);
+    // SAFETY: per the contract; `EX_RUNDOWN_REF` is `AtomicUsize`.
+    release_ex(unsafe { &*reference }, count);
 }
 
 /// [`ExReInitializeRundownProtection`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exreinitializerundownprotection).
@@ -227,8 +184,8 @@ pub(crate) unsafe extern "C" fn ExReleaseRundownProtectionEx(
 /// # Safety
 /// `reference` points to a rundown-protection structure that has finished running down.
 pub(crate) unsafe extern "C" fn ExReInitializeRundownProtection(reference: *mut EX_RUNDOWN_REF) {
-    // SAFETY: per the contract.
-    unsafe { word(reference) }.store(0, Ordering::Release);
+    // SAFETY: per the contract; `EX_RUNDOWN_REF` is `AtomicUsize`.
+    unsafe { &*reference }.store(0, Ordering::Release);
 }
 
 /// [`ExRundownCompleted`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exrundowncompleted):
@@ -237,8 +194,8 @@ pub(crate) unsafe extern "C" fn ExReInitializeRundownProtection(reference: *mut 
 /// # Safety
 /// `reference` points to a rundown-protection structure whose run-down has completed.
 pub(crate) unsafe extern "C" fn ExRundownCompleted(reference: *mut EX_RUNDOWN_REF) {
-    // SAFETY: per the contract.
-    unsafe { word(reference) }.store(rundown::ACTIVE, Ordering::Release);
+    // SAFETY: per the contract; `EX_RUNDOWN_REF` is `AtomicUsize`.
+    unsafe { &*reference }.store(rundown::ACTIVE, Ordering::Release);
 }
 
 /// Owned kernel-internal run-down protection backed by one `AtomicUsize`
@@ -309,10 +266,82 @@ impl<T> Drop for ArcRundownGuard<T> {
     }
 }
 
+/// Owned RAII guard holding both an [`alloc::sync::Arc`] reference to `T`
+/// and one run-down protection reference on a [`Rundown`] field inside `T`.
+///
+/// The rundown reference is always released before the `Arc<T>` is dropped.
+#[must_use = "dropping the guard immediately releases rundown protection"]
+pub(crate) struct OwnedRundownGuard<T> {
+    owner: alloc::sync::Arc<T>,
+    field: fn(&T) -> &Rundown,
+    _not_send: core::marker::PhantomData<*mut ()>,
+}
+
+impl<T> OwnedRundownGuard<T> {
+    /// Try to acquire run-down protection on `field(&owner)`. Returns `None`
+    /// once rundown has begun.
+    #[inline]
+    pub(crate) fn try_acquire(
+        owner: alloc::sync::Arc<T>,
+        field: fn(&T) -> &Rundown,
+    ) -> Option<Self> {
+        (acquire(&field(&owner).0) != 0).then(|| {
+            crate::kcore::thread::guard_enter();
+            Self {
+                owner,
+                field,
+                _not_send: core::marker::PhantomData,
+            }
+        })
+    }
+}
+
+impl<T> core::ops::Deref for OwnedRundownGuard<T> {
+    type Target = T;
+
+    #[inline]
+    fn deref(&self) -> &T {
+        &self.owner
+    }
+}
+
+impl<T> Drop for OwnedRundownGuard<T> {
+    #[inline]
+    fn drop(&mut self) {
+        crate::kcore::thread::guard_leave();
+        release(&(self.field)(&self.owner).0);
+    }
+}
+
 impl Rundown {
     /// Create a live, un-drained run-down protection word with zero holders.
     pub(crate) const fn new() -> Self {
         Self(AtomicUsize::new(0))
+    }
+
+    /// Create a pre-drained run-down protection word (`ACTIVE` set, refusing
+    /// acquires until [`Self::reinit`]).
+    pub(crate) const fn new_drained() -> Self {
+        Self(AtomicUsize::new(rundown::ACTIVE))
+    }
+
+    /// Re-arm a previously drained run-down protection word with zero holders.
+    #[inline]
+    pub(crate) fn reinit(&self) {
+        self.0.store(0, Ordering::Release);
+    }
+
+    /// Acquire one unguarded hold for split C-ABI acquire/release pairs
+    /// (`PsAcquireProcessExitSynchronization`).
+    #[inline]
+    pub(crate) fn try_acquire_raw(&self) -> bool {
+        acquire(&self.0) != 0
+    }
+
+    /// Release one hold acquired by [`Self::try_acquire_raw`].
+    #[inline]
+    pub(crate) fn release_raw(&self) {
+        release(&self.0);
     }
 
     /// Try to acquire a lifetime-bound [`RundownRef`]; returns `None` once
@@ -346,6 +375,14 @@ impl Rundown {
     pub(crate) fn wait_for_release(&self) -> bool {
         wait_word(&self.0)
     }
+
+    /// Initiate rundown and wait at `<= APC_LEVEL` until every active holder
+    /// has been dropped, for callers that serialize teardown externally (e.g.
+    /// after exclusively unlinking the owning slot under a lock) so no second
+    /// caller can concurrently enter rundown.
+    pub(crate) fn drain_exclusive(&self) {
+        let _won = wait_word(&self.0);
+    }
 }
 
 /// Transition `word` into rundown (`ACTIVE`) and sleep until all holders
@@ -370,7 +407,7 @@ fn wait_word(word: &AtomicUsize) -> bool {
             unsafe {
                 (*mine)
                     .count
-                    .store(rundown::holders(old) as usize, Ordering::Relaxed)
+                    .store(rundown::holders(old).cast_unsigned(), Ordering::Relaxed)
             };
             rundown::waited_for(mine.addr())
         };
@@ -398,9 +435,10 @@ fn wait_word(word: &AtomicUsize) -> bool {
 /// # Safety
 /// `reference` points to initialised run-down protection that stays
 /// valid until this returns.
+#[deprecated(note = "NT export shim; interior code must use `executive::rundown::Rundown`")]
 pub(crate) unsafe extern "C" fn ExWaitForRundownProtectionRelease(reference: *mut EX_RUNDOWN_REF) {
-    // SAFETY: per the contract.
-    let _ = wait_word(unsafe { word(reference) });
+    // SAFETY: per the contract; `EX_RUNDOWN_REF` is `AtomicUsize`.
+    let _ = wait_word(unsafe { &*reference });
 }
 
 /// The word, of a cache-aware block, of the processor at `index`.
@@ -409,14 +447,12 @@ pub(crate) unsafe extern "C" fn ExWaitForRundownProtectionRelease(reference: *mu
 /// `block` points to an initialised cache-aware block with that many
 /// words.
 unsafe fn word_at<'a>(block: *mut EX_RUNDOWN_REF_CACHE_AWARE, index: u32) -> &'a AtomicUsize {
-    // SAFETY: per the contract.
+    // SAFETY: per the contract; `EX_RUNDOWN_REF` is `AtomicUsize`.
     unsafe {
         let stride = (&raw const (*block).RunRefSize).read() as usize;
-        word(
-            (&raw const (*block).RunRefs)
-                .read()
-                .byte_add(stride * index as usize),
-        )
+        &*(&raw const (*block).RunRefs)
+            .read()
+            .byte_add(stride * index as usize)
     }
 }
 
@@ -457,7 +493,9 @@ unsafe fn set_up(
 
 /// [`ExSizeOfRundownProtectionCacheAware`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exsizeofrundownprotectioncacheaware).
 pub(crate) extern "C" fn ExSizeOfRundownProtectionCacheAware() -> usize {
-    rundown::cache_aware_size(smp::online_count() as u32, CACHE_LINE)
+    #[expect(clippy::cast_possible_truncation, reason = "CPU count is at most 64")]
+    let cpus = smp::online_count() as u32;
+    rundown::cache_aware_size(cpus, CACHE_LINE)
 }
 
 /// [`ExInitializeRundownProtectionCacheAware`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exinitializerundownprotectioncacheaware):
@@ -487,7 +525,7 @@ pub(crate) extern "C" fn ExAllocateCacheAwareRundownProtection(
     pool_type: u32,
     tag: u32,
 ) -> *mut EX_RUNDOWN_REF_CACHE_AWARE {
-    let header = pool::ExAllocatePoolWithTag(pool_type, rundown::CACHE_AWARE_HEADER, tag)
+    let header = pool::alloc_with_tag(pool_type, rundown::CACHE_AWARE_HEADER, tag)
         .cast::<EX_RUNDOWN_REF_CACHE_AWARE>();
     if header.is_null() {
         return header;
@@ -495,10 +533,10 @@ pub(crate) extern "C" fn ExAllocateCacheAwareRundownProtection(
     // The words alone, as a buffer of the caller's would hold them
     // after its header.
     let size = ExSizeOfRundownProtectionCacheAware() - rundown::CACHE_AWARE_HEADER;
-    let memory = pool::ExAllocatePoolWithTag(pool_type, size, tag);
+    let memory = pool::alloc_with_tag(pool_type, size, tag);
     if memory.is_null() {
         // SAFETY: the header was just allocated.
-        unsafe { pool::ExFreePoolWithTag(header.cast(), tag) };
+        unsafe { pool::free_checked(header.cast()) };
         return core::ptr::null_mut();
     }
     let words = rundown::cache_aware_words(
@@ -521,8 +559,9 @@ pub(crate) unsafe extern "C" fn ExFreeCacheAwareRundownProtection(
 ) {
     // SAFETY: per the contract.
     unsafe {
-        pool::ExFreePool((&raw const (*block).PoolToFree).read());
-        pool::ExFreePool(block.cast());
+        let backing = (&raw const (*block).PoolToFree).read();
+        pool::free_checked(backing);
+        pool::free_checked(block.cast());
     }
 }
 
@@ -651,8 +690,10 @@ pub(crate) unsafe extern "C" fn ExWaitForRundownProtectionReleaseCacheAware(
             }
         }
         if holders != 0 {
-            let before = (*mine).count.fetch_add(holders as usize, Ordering::AcqRel);
-            if before.wrapping_add(holders as usize) != 0 {
+            let before = (*mine)
+                .count
+                .fetch_add(holders.cast_unsigned(), Ordering::AcqRel);
+            if before.wrapping_add(holders.cast_unsigned()) != 0 {
                 sleep(mine);
             }
         }
@@ -682,6 +723,7 @@ static SHARED_BLOCK: AtomicUsize = AtomicUsize::new(0);
 static RUN_DOWN: AtomicUsize = AtomicUsize::new(0);
 
 #[cfg(feature = "selftest")]
+#[allow(deprecated)]
 fn waiter(cache_aware: usize) {
     // SAFETY: the static reference, or the block the test allocated and
     // keeps until this thread has ended.
@@ -715,6 +757,7 @@ fn run_down(cache_aware: bool, closed: impl Fn() -> bool) -> Result<(), &'static
 }
 
 #[cfg(feature = "selftest")]
+#[allow(deprecated)]
 /// Holders are counted, nobody gets in once run-down has begun, and the
 /// thread that runs an object down sleeps until the last holder lets
 /// go; for the plain kind and the cache-aware one, allocated and in a
@@ -766,7 +809,7 @@ pub(crate) fn self_test() -> Result<u32, &'static str> {
             return Err("no memory for a cache-aware block");
         }
         let words = (*block).Number;
-        if words != smp::online_count() as u32 || (*block).RunRefs.addr() % 8 != 0 {
+        if words as usize != smp::online_count() || (*block).RunRefs.addr() % 8 != 0 {
             ExFreeCacheAwareRundownProtection(block);
             return Err("a cache-aware block does not have a word a processor");
         }
@@ -821,7 +864,7 @@ pub(crate) fn self_test() -> Result<u32, &'static str> {
         ExWaitForRundownProtectionReleaseCacheAware(own);
         let shut = ExAcquireRundownProtectionCacheAware(own) == 0;
         let marked = (*own).PoolToFree.addr() == NOT_FROM_POOL && (*own).Number == words;
-        pool::ExFreePool(buffer.cast());
+        pool::free_checked(buffer.cast());
         if !(fits && works && shut && marked) {
             return Err("a cache-aware block in the caller's buffer is not laid out or run down");
         }

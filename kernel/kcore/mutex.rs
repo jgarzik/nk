@@ -492,11 +492,9 @@ impl Drop for FastMutexUnsafeGuard {
     }
 }
 
-/// [`KeAreApcsDisabled`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-keareapcsdisabled):
-/// whether the thread is in a critical or guarded region.
-pub(crate) extern "C" fn KeAreApcsDisabled() -> u8 {
-    let combined = thread::CurrentThread::get().map_or(0, |me| me.thread().combined_apc_disable());
-    u8::from(combined != 0)
+/// Whether the running thread is currently in a critical or guarded region.
+pub(crate) fn apcs_disabled() -> bool {
+    thread::CurrentThread::get().is_some_and(|me| me.thread().combined_apc_disable() != 0)
 }
 
 /// # Safety
@@ -757,13 +755,13 @@ mod embedded_tests {
         }
         // SAFETY: static storage for a mutex nobody holds.
         unsafe { KeInitializeMutex(MUTEX.ptr(), 0) };
-        if read_mutex() != 1 || KeAreApcsDisabled() != 0 {
+        if read_mutex() != 1 || apcs_disabled() {
             return Err("a new mutex is not free, or APCs are off for no reason");
         }
         if take_mutex(false) != wait::STATUS_SUCCESS || read_mutex() != 0 {
             return Err("a free mutex was not taken");
         }
-        if KeAreApcsDisabled() != 1 {
+        if !apcs_disabled() {
             return Err("holding a mutex did not turn kernel APCs off");
         }
         if take_mutex(false) != wait::STATUS_SUCCESS || read_mutex() != -1 {
@@ -773,10 +771,10 @@ mod embedded_tests {
         if GOT.load(Ordering::Acquire) != wait::STATUS_TIMEOUT {
             return Err("another thread got a mutex that is held");
         }
-        if (release_mutex(), read_mutex(), KeAreApcsDisabled()) != (-1, 0, 1) {
+        if (release_mutex(), read_mutex(), apcs_disabled()) != (-1, 0, true) {
             return Err("the first of two releases freed the mutex");
         }
-        if (release_mutex(), read_mutex(), KeAreApcsDisabled()) != (0, 1, 0) {
+        if (release_mutex(), read_mutex(), apcs_disabled()) != (0, 1, false) {
             return Err("as many releases as takings did not free the mutex and turn APCs on");
         }
         in_another_thread(try_it)?;
@@ -942,18 +940,18 @@ mod embedded_tests {
     /// as the thread is inside one. Returns the depth tried.
     pub(crate) fn region_test() -> Result<u32, &'static str> {
         const DEPTH: u32 = 5;
-        if KeAreApcsDisabled() != 0 {
+        if apcs_disabled() {
             return Err("APCs are off outside any critical region");
         }
         for _ in 0..DEPTH {
             enter_critical_region();
-            if KeAreApcsDisabled() != 1 || irql::current() != irql::PASSIVE_LEVEL {
+            if !apcs_disabled() || irql::current() != irql::PASSIVE_LEVEL {
                 return Err("a critical region did not turn APCs off, or raised the IRQL");
             }
         }
         for left in (0..DEPTH).rev() {
             leave_critical_region();
-            if KeAreApcsDisabled() != u8::from(left != 0) {
+            if apcs_disabled() != (left != 0) {
                 return Err("critical regions did not nest");
             }
         }

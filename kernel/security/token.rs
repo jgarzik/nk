@@ -1592,7 +1592,7 @@ pub(crate) unsafe extern "C" fn SeDeleteAccessState(state: *mut ACCESS_STATE) {
         // SAFETY: `aux` is valid when `PrivilegesAllocated` is set.
         let used = unsafe { (*aux).PrivilegesUsed };
         // SAFETY: `used` is a pool block allocated for `state` when `PrivilegesAllocated` is set.
-        unsafe { pool::ExFreePoolWithTag(used.cast(), 0) };
+        unsafe { pool::free_checked(used.cast()) };
     }
     for name_off in [
         core::mem::offset_of!(ACCESS_STATE, ObjectName),
@@ -1603,7 +1603,7 @@ pub(crate) unsafe extern "C" fn SeDeleteAccessState(state: *mut ACCESS_STATE) {
         let buffer = unsafe { (*name).Buffer };
         if !buffer.is_null() {
             // SAFETY: non-null object/type name buffer is a pool block owned by `state`.
-            unsafe { pool::ExFreePoolWithTag(buffer.cast(), 0) };
+            unsafe { pool::free_checked(buffer.cast()) };
         }
     }
     if !aux.is_null() {
@@ -1611,7 +1611,7 @@ pub(crate) unsafe extern "C" fn SeDeleteAccessState(state: *mut ACCESS_STATE) {
         let new_sd = unsafe { (*aux).NewSecurityDescriptor };
         if !new_sd.is_null() {
             // SAFETY: non-null `NewSecurityDescriptor` is a pool block owned by `aux`.
-            unsafe { pool::ExFreePoolWithTag(new_sd, 0) };
+            unsafe { pool::free_checked(new_sd) };
             // SAFETY: non-null `aux` is writable.
             unsafe { (*aux).NewSecurityDescriptor = core::ptr::null_mut() };
         }

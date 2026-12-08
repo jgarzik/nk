@@ -840,8 +840,8 @@ pub(crate) fn raise_exception(
     }
     let exc = exception_record.read()?;
     if crate::debug::trace_miss() {
-        let pid = crate::process::process::PsGetCurrentProcessId().addr();
-        let tid = crate::process::process::PsGetCurrentThreadId().addr();
+        let pid = crate::process::process::current_pid();
+        let tid = crate::process::process::current_tid();
         kprintln!(
             "user-raise: pid={pid} tid={tid} code={:#010x} addr={:#x} first_chance={first_chance}",
             exc.ExceptionCode,
@@ -850,7 +850,7 @@ pub(crate) fn raise_exception(
     }
     let ctx = context_record.read()?;
     if first_chance == 0 {
-        let pid = crate::process::process::PsGetCurrentProcessId().addr();
+        let pid = crate::process::process::current_pid();
         kprintln!(
             "user: unhandled exception {:#010x} at {:#x} in pid {pid}",
             exc.ExceptionCode,
@@ -1520,8 +1520,8 @@ pub(crate) fn handle_user_exception(frame: &mut Frame, code: u32, parameters: &[
     // demand/guard-page faults resolve cleanly.
     unsafe { super::enable_interrupts() };
     if crate::debug::trace_miss() {
-        let pid = crate::process::process::PsGetCurrentProcessId().addr();
-        let tid = crate::process::process::PsGetCurrentThreadId().addr();
+        let pid = crate::process::process::current_pid();
+        let tid = crate::process::process::current_tid();
         let info0 = parameters.first().copied().unwrap_or(0);
         let info1 = parameters.get(1).copied().unwrap_or(0);
         let mut mod_off = 0u64;

@@ -522,13 +522,10 @@ fn raise_no_memory() -> ! {
     crate::debug::bugcheck(format_args!("ExRaiseStatus returned"))
 }
 
-/// [`ExAllocatePoolWithTag`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exallocatepoolwithtag).
-/// Every pool type gets non-paged memory, which is always a legal answer.
-/// When memory is exhausted: null, or with
-/// `POOL_RAISE_IF_ALLOCATION_FAILURE` in the pool type the exception
-/// `STATUS_INSUFFICIENT_RESOURCES`. The contents are unspecified.
-#[allow(non_snake_case)]
-pub(crate) extern "C" fn ExAllocatePoolWithTag(
+/// Interior helper for pool allocations matching `ExAllocatePoolWithTag`
+/// semantics (minimum 1 byte; raises `STATUS_INSUFFICIENT_RESOURCES` when
+/// `RAISE_IF_ALLOCATION_FAILURE` is set).
+pub(crate) fn alloc_with_tag(
     pool_type: u32,
     number_of_bytes: usize,
     tag: u32,
@@ -539,6 +536,21 @@ pub(crate) extern "C" fn ExAllocatePoolWithTag(
         raise_no_memory();
     }
     block.cast()
+}
+
+/// [`ExAllocatePoolWithTag`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddm/nf-wdm-exallocatepoolwithtag).
+/// Every pool type gets non-paged memory, which is always a legal answer.
+/// When memory is exhausted: null, or with
+/// `POOL_RAISE_IF_ALLOCATION_FAILURE` in the pool type the exception
+/// `STATUS_INSUFFICIENT_RESOURCES`. The contents are unspecified.
+#[allow(non_snake_case)]
+#[deprecated(note = "NT export shim; interior code must call `memory::pool::alloc` or `PoolBox`")]
+pub(crate) extern "C" fn ExAllocatePoolWithTag(
+    pool_type: u32,
+    number_of_bytes: usize,
+    tag: u32,
+) -> *mut core::ffi::c_void {
+    alloc_with_tag(pool_type, number_of_bytes, tag)
 }
 
 /// [`ExAllocatePool2`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exallocatepool2):
@@ -593,7 +605,7 @@ pub(crate) extern "C" fn ExAllocatePool(
     pool_type: u32,
     number_of_bytes: usize,
 ) -> *mut core::ffi::c_void {
-    ExAllocatePoolWithTag(pool_type, number_of_bytes, u32::from_le_bytes(*b"None"))
+    alloc_with_tag(pool_type, number_of_bytes, u32::from_le_bytes(*b"None"))
 }
 
 /// [`ExAllocatePoolWithQuotaTag`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exallocatepoolwithquotatag).
@@ -992,6 +1004,17 @@ impl<T> IntoIterator for PoolVec<T> {
     }
 }
 
+/// Free a kernel pool allocation, bugchecking with `BAD_POOL_CALLER` /
+/// `BAD_POOL_HEADER` if `p` was not allocated or its guard bytes were overrun.
+///
+/// # Safety
+/// `p` came from a kernel pool allocation routine and is not used afterwards.
+#[inline]
+pub(crate) unsafe fn free_checked(p: *mut core::ffi::c_void) {
+    // SAFETY: caller guarantees `p` is a live, uniquely owned pool block.
+    check_free_result(p.addr(), unsafe { free(p.cast()) });
+}
+
 /// [`ExFreePoolWithTag`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exfreepoolwithtag).
 /// Freeing what was not allocated, or a block written past its end, stops
 /// the system, as on Windows.
@@ -999,9 +1022,12 @@ impl<T> IntoIterator for PoolVec<T> {
 /// # Safety
 /// `p` came from a pool allocation routine and is not used afterwards.
 #[allow(non_snake_case)]
+#[deprecated(
+    note = "NT export shim; interior code must call `memory::pool::free_checked` or `PoolBox`"
+)]
 pub(crate) unsafe extern "C" fn ExFreePoolWithTag(p: *mut core::ffi::c_void, _tag: u32) {
     // SAFETY: pool block is uniquely owned and no longer referenced.
-    check_free_result(p as usize, unsafe { free(p.cast()) });
+    unsafe { free_checked(p) };
 }
 
 /// [`ExFreePool`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-exfreepool):
@@ -1010,9 +1036,12 @@ pub(crate) unsafe extern "C" fn ExFreePoolWithTag(p: *mut core::ffi::c_void, _ta
 /// # Safety
 /// As `ExFreePoolWithTag`.
 #[allow(non_snake_case)]
+#[deprecated(
+    note = "NT export shim; interior code must call `memory::pool::free_checked` or `PoolBox`"
+)]
 pub(crate) unsafe extern "C" fn ExFreePool(p: *mut core::ffi::c_void) {
-    // SAFETY: per the contract.
-    unsafe { ExFreePoolWithTag(p, 0) }
+    // SAFETY: pool block is uniquely owned and no longer referenced.
+    check_free_result(p.addr(), unsafe { free(p.cast()) });
 }
 
 /// [`ExAllocatePoolWithTagPriority`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exallocatepoolwithtagpriority).
@@ -1025,7 +1054,7 @@ pub(crate) extern "C" fn ExAllocatePoolWithTagPriority(
     tag: u32,
     _priority: u32,
 ) -> *mut core::ffi::c_void {
-    ExAllocatePoolWithTag(pool_type, number_of_bytes, tag)
+    alloc_with_tag(pool_type, number_of_bytes, tag)
 }
 
 #[cfg(feature = "selftest")]
@@ -1051,7 +1080,10 @@ pub(crate) fn variants_test() -> Result<u32, &'static str> {
             // SAFETY: fresh block of `size` bytes exclusively owned by this test.
             unsafe { block.cast::<u8>().write_bytes(0x5A, size) };
             // SAFETY: `block` was allocated above and is freed once.
-            unsafe { ExFreePool(block) };
+            #[allow(deprecated)]
+            unsafe {
+                ExFreePool(block);
+            }
             blocks += 1;
         }
     }

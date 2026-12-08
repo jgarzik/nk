@@ -26,7 +26,17 @@ use nk_ntabi::status::nt_success;
 /// Maximum supported entries in a shadow service table.
 const MAX_SHADOW_SERVICES: u32 = 4096;
 /// Maximum stack arguments (matches `MAX_SYSCALL_ARGS - 4`).
-const MAX_STACK_ARGS: u8 = (MAX_SYSCALL_ARGS - 4) as u8;
+const MAX_STACK_ARGS: u8 = {
+    let n = MAX_SYSCALL_ARGS - 4;
+    assert!(n <= u8::MAX as usize);
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "bounded by const assert above (MAX_SYSCALL_ARGS - 4 <= u8::MAX)"
+    )]
+    {
+        n as u8
+    }
+};
 
 /// Decoded entry in a registered shadow service table.
 #[derive(Clone, Copy)]
@@ -190,13 +200,14 @@ impl ShadowCall {
         ) -> usize {
             // SAFETY: `args` points to a live `[usize; MAX_SYSCALL_ARGS]` array.
             let args_ref = unsafe { &*args };
+            let stack_args = u8::try_from(stack_args).unwrap_or(MAX_STACK_ARGS);
             // SAFETY: `handler` is a valid Win32k service entry with `stack_args <= MAX_STACK_ARGS`.
-            unsafe { call_win32_service(handler, stack_args as u8, args_ref) }
+            unsafe { call_win32_service(handler, stack_args, args_ref) }
         }
         let ret = crate::kcore::seh::system_service(|| {
             let conv = crate::process::win32::ensure_gui_thread();
             if !nt_success(conv) {
-                return conv as u32 as usize;
+                return conv.cast_unsigned() as usize;
             }
             // SAFETY: `shadow_trampoline` runs inside `nk_guarded_call` so
             // `win32k.sys` executes at the driver SEH/SMAP boundary; the table
@@ -269,16 +280,16 @@ pub(crate) unsafe extern "C" fn KeAddSystemServiceTable(
         let handler = if let Some(ref m) = module {
             // Uncompacted PE `TABLERO` table: `raw` is a 32-bit RVA from image base.
             if u64::from(raw) < m.size {
-                (m.base + u64::from(raw)) as usize
+                usize::try_from(m.base + u64::from(raw)).unwrap_or(0)
             } else {
                 // Compacted signed `(delta << 4) | meta` relative to `base`.
                 let delta = (raw as i32) >> 4;
-                table_addr.wrapping_add_signed(i64::from(delta)) as usize
+                usize::try_from(table_addr.wrapping_add_signed(i64::from(delta))).unwrap_or(0)
             }
         } else {
             // Synthetic / standalone table (e.g. kernel self-test): signed `(delta << 4)`.
             let delta = (raw as i32) >> 4;
-            table_addr.wrapping_add_signed(i64::from(delta)) as usize
+            usize::try_from(table_addr.wrapping_add_signed(i64::from(delta))).unwrap_or(0)
         };
         entries.push(ShadowEntry {
             handler,

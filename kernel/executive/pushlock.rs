@@ -762,15 +762,6 @@ impl Queue {
     }
 }
 
-/// The lock's word.
-///
-/// # Safety
-/// `lock` points to a live, aligned `EX_PUSH_LOCK`.
-unsafe fn word<'a>(lock: *mut EX_PUSH_LOCK) -> &'a AtomicU64 {
-    // SAFETY: per the contract; `EX_PUSH_LOCK` is `AtomicU64`.
-    unsafe { &*lock }
-}
-
 /// Take the lock if `step` lets the caller in as the word stands; store
 /// nothing if it would have to wait.
 fn enter(word: &AtomicU64, step: fn(u64) -> (u64, Acquire)) -> bool {
@@ -797,7 +788,7 @@ unsafe fn acquire(lock: *mut EX_PUSH_LOCK, access: Access) {
         Access::Shared => pushlock::acquire_shared,
     };
     // SAFETY: per the contract.
-    let word = unsafe { word(lock) };
+    let word = unsafe { &*lock };
     while !enter(word, step) {
         let mut storage = MaybeUninit::<Waiter>::uninit();
         let me = storage.as_mut_ptr();
@@ -829,7 +820,7 @@ unsafe fn acquire(lock: *mut EX_PUSH_LOCK, access: Access) {
 /// `lock` points to a live push lock.
 unsafe fn release(lock: *mut EX_PUSH_LOCK, step: fn(u64) -> Result<(u64, Release), NotHeld>) {
     // SAFETY: per the contract.
-    let word = unsafe { word(lock) };
+    let word = unsafe { &*lock };
     let mut old = word.load(Ordering::Relaxed);
     let then = loop {
         let Ok((new, then)) = step(old) else {
@@ -897,7 +888,7 @@ pub(crate) unsafe extern "C" fn ExTryAcquirePushLockExclusiveEx(
     _flags: u32,
 ) -> u8 {
     // SAFETY: per the contract.
-    u8::from(enter(unsafe { word(lock) }, pushlock::acquire_exclusive))
+    u8::from(enter(unsafe { &*lock }, pushlock::acquire_exclusive))
 }
 
 /// `ExTryAcquirePushLockSharedEx`: take the lock shared if no exclusive holder
@@ -910,7 +901,7 @@ pub(crate) unsafe extern "C" fn ExTryAcquirePushLockSharedEx(
     _flags: u32,
 ) -> u8 {
     // SAFETY: per the contract.
-    u8::from(enter(unsafe { word(lock) }, pushlock::acquire_shared))
+    u8::from(enter(unsafe { &*lock }, pushlock::acquire_shared))
 }
 
 /// `ExTryConvertPushLockSharedToExclusiveEx`: upgrade the caller's sole shared
@@ -924,7 +915,7 @@ pub(crate) unsafe extern "C" fn ExTryConvertPushLockSharedToExclusiveEx(
     _flags: u32,
 ) -> u8 {
     // SAFETY: per the contract.
-    let w = unsafe { word(lock) };
+    let w = unsafe { &*lock };
     let mut cur = w.load(Ordering::Relaxed);
     loop {
         let Some(next) = pushlock::try_convert_shared_to_exclusive(cur) else {
@@ -962,7 +953,7 @@ pub(crate) unsafe extern "C" fn ExReleasePushLockSharedEx(lock: *mut EX_PUSH_LOC
 pub(crate) unsafe extern "C" fn ExInitializePushLock(lock: *mut EX_PUSH_LOCK) {
     if !lock.is_null() {
         // SAFETY: per the contract.
-        unsafe { word(lock) }.store(0, Ordering::Release);
+        unsafe { &*lock }.store(0, Ordering::Release);
     }
 }
 
@@ -1344,7 +1335,7 @@ pub(crate) unsafe extern "C" fn ExBlockOnAddressPushLock(
         // Publish waiter presence in `*lock` and link `list_ref` under
         // `ADDR_WAITERS`, then drop `ADDR_WAITERS` before reading `*address`.
         // SAFETY: `lock` is a live `EX_PUSH_LOCK` per contract.
-        let w = unsafe { word(lock) };
+        let w = unsafe { &*lock };
         let cur = w.load(Ordering::Relaxed);
         w.store(cur.saturating_add(1), Ordering::Release);
         // SAFETY: `list_ref` is not yet in any list; `ADDR_WAITERS` is held.
@@ -1382,7 +1373,7 @@ pub(crate) unsafe extern "C" fn ExBlockOnAddressPushLock(
                 // SAFETY: `cur` is unlinked under `ADDR_WAITERS`.
                 unsafe { (*cur).next.get().write(core::ptr::null()) };
                 // SAFETY: `lock` is live until `ExBlockOnAddressPushLock` returns.
-                let w = unsafe { word(lock) };
+                let w = unsafe { &*lock };
                 let prev_cnt = w.load(Ordering::Relaxed);
                 w.store(prev_cnt.saturating_sub(1), Ordering::Release);
                 found = true;
@@ -1427,7 +1418,7 @@ pub(crate) unsafe extern "C" fn ExUnblockOnAddressPushLockEx(lock: *mut EX_PUSH_
     // SeqCst: pairs with `ExBlockOnAddressPushLock`'s Dekker fence before `*address` read.
     core::sync::atomic::fence(Ordering::SeqCst);
     // SAFETY: `lock` is live per contract.
-    if unsafe { word(lock) }.load(Ordering::Acquire) == 0 {
+    if unsafe { &*lock }.load(Ordering::Acquire) == 0 {
         return;
     }
     let key = lock.addr();
@@ -1464,7 +1455,7 @@ pub(crate) unsafe extern "C" fn ExUnblockOnAddressPushLockEx(lock: *mut EX_PUSH_
         }
         if unlinked_count > 0 {
             // SAFETY: `lock` is live per contract.
-            let w = unsafe { word(lock) };
+            let w = unsafe { &*lock };
             let prev_cnt = w.load(Ordering::Relaxed);
             w.store(prev_cnt.saturating_sub(unlinked_count), Ordering::Release);
         }
@@ -1514,7 +1505,7 @@ mod embedded_tests {
 
     fn lock_word() -> u64 {
         // SAFETY: the static word.
-        unsafe { word(LOCK.ptr()) }.load(Ordering::Acquire)
+        unsafe { &*LOCK.ptr() }.load(Ordering::Acquire)
     }
 
     fn take(access: usize) {
@@ -1725,6 +1716,10 @@ mod embedded_tests {
         for (held, wanted) in pairs {
             hand_over(held, wanted)?;
         }
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "fixed 4-element test array"
+        )]
         Ok(pairs.len() as u32)
     }
 

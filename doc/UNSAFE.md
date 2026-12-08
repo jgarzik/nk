@@ -50,7 +50,8 @@ points to the design document that holds the mechanism.
      non-lowering APIs), single-source `SyscallArg` service table with exact
      `argc` verification against `kernel/syscall/services.tsv`,
      `tools/unsafe_audit_gate.py` (`mode_lowering` at 0,
-     `ignored_user_params` at 0), linear `#[must_use]` `User*` / `Unsupported`
+     `ignored_user_params` at 0, `interior_export_calls` monotonically
+     ratcheted down), linear `#[must_use]` `User*` / `Unsupported`
      handles, `doc/design/image.md`, and `doc/design/syscalls.md`.
 
 4. **Crossing values are plain data.** Values read from Ring 3 implement
@@ -80,7 +81,10 @@ points to the design document that holds the mechanism.
      zero-staging streaming compression in `lib/rtl/compress.rs` and
      `kernel/rtl/compress.rs`), `lib/ntabi` typed
      `Field<Prefix, T>` offset tokens (checked for offset and byte size against
-     PDB), workspace-root `clippy.toml` `disallowed-methods` (`core::slice::from_raw_parts{,_mut}`,
+     PDB) and `nk_ntabi::etw` `Pod` wire structs, `Opaque<...>` for
+     driver-shared inline storage (including `ExTimer` fields), shared
+     intrusive `LIST_ENTRY` helpers (`executive::list`), workspace-root
+     `clippy.toml` `disallowed-methods` (`core::slice::from_raw_parts{,_mut}`,
      `core::mem::zeroed`, preferring `nk_pod::zeroed()` / `Opaque::zeroed()`),
      role-typed I/O views and typestate (`FreshIrp`, `SyncWait`, `DrvIrp`,
      `CompletingIrp`, `StackLoc`, `DevPtr`, `DevExtPtr`) enforced by
@@ -128,6 +132,10 @@ points to the design document that holds the mechanism.
    `object::security::SdRef`, `object::ParseContext`,
    `fsrtl::acquire::{FileAcquired, ModWriteAcquired}`, `fsrtl::ContextLockGuard`,
    `fsrtl::NotifySyncGuard`, `cache::mdl::{MdlChain, OwnedMdl}`,
+   `executive::rundown::{Rundown, RundownRef, ArcRundownGuard, OwnedRundownGuard}`,
+   `executive::resource::ResourceGuard` (requiring a `&CriticalRegionGuard`
+   witness), `alpc::port::ReadyWake` (wake-first `Drop` guard),
+   `rtl::hashtable::Chunk`,
    `syscall::capture::{DeferredUserOut, DeferredIosb, DeferredUserRange}`), or
    typestates (`boot::efi::{Boot, Runtime}`) over manual acquire/release pairs.
    Domain-specific scalar newtypes (`nk_memory::{Pa, Pfn, PageCount, Pte, ProtoPte}`,
@@ -146,13 +154,15 @@ points to the design document that holds the mechanism.
    constructors on user-reachable paths).
    - *Enforcer:* workspace-root `clippy.toml` `disallowed-methods` forbidding
      infallible `Vec`/`VecDeque`/`String::with_capacity` across every crate in
-     the workspace, compiler totality lints (`clippy::unwrap_used`,
+     the workspace, live registry value and hive byte quotas in `lib/registry`,
+     compiler totality lints (`clippy::unwrap_used`,
      `expect_used`, `panic`, `indexing_slicing`, `arithmetic_side_effects`)
      denied on untrusted-input parsers (`lib/pe`, `lib/registry/regf.rs`,
-     `lib/memory/{probe,vad,reloc,image}.rs`, `kernel/syscall/capture.rs`), deterministic
-     host corruption sweeps in `make test`, hostile Ring 3 syscall storm in
-     `make gate-full`, and boundary mutants in `tools/mutants/`;
-     `doc/TESTING.md`.
+     `lib/memory/{probe,vad,reloc,image}.rs`,
+     `lib/rtl/{format,scan,message,version}.rs`, `kernel/syscall/capture.rs`),
+     deterministic host corruption sweeps in `make test`, hostile Ring 3
+     syscall storm in `make gate-full`, and boundary mutants in
+     `tools/mutants/`; `doc/TESTING.md`.
 
 10. **`unsafe impl` and `unsafe trait` carry a per-field argument.** Every
     `unsafe impl Send`/`Sync` justifies every field of the type; `unsafe trait`s
@@ -166,10 +176,13 @@ points to the design document that holds the mechanism.
     `extern` boundary edge forwarding a documented WDK/ABI precondition — never
     inside a safe function, and ratcheted down on interior `unsafe fn`s.
     - *Enforcer:* clippy (`undocumented_unsafe_blocks`, `missing_safety_doc`
-      with `check-private-items`, plus `#[deny(clippy::multiple_unsafe_ops_per_block)]`
+      with `check-private-items`, `#[deny(clippy::multiple_unsafe_ops_per_block)]`
       on `alpc`, `cache`, `debug`, `export`, `foreign`, `fsrtl`, `hwerror`,
       `loader`, `memory`, `object`, `pnp`, `power`, `registry`, `rt`,
-      `security`, `syscall`, `tracing`, `transaction`) and
+      `security`, `syscall`, `tracing`, `transaction`, and
+      `#[deny(clippy::cast_possible_truncation, clippy::cast_sign_loss)]` on
+      `alpc`, `executive`, `power`, `registry`, `rtl`, `syscall`, `tracing`,
+      `transaction`) and
       `tools/unsafe_audit_gate.py` (`per_the_contract_safe` locked at `0`).
 
 12. **`unsafe` lives in listed files.** Never use `static mut`. Hardware and

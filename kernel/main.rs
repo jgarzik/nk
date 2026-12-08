@@ -12,11 +12,16 @@ extern crate alloc;
 #[macro_use]
 #[deny(clippy::multiple_unsafe_ops_per_block)]
 mod debug;
-#[deny(clippy::multiple_unsafe_ops_per_block)]
+#[deny(
+    clippy::multiple_unsafe_ops_per_block,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss
+)]
 mod alpc;
 mod arch;
 #[deny(clippy::multiple_unsafe_ops_per_block)]
 mod cache;
+#[deny(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 mod executive;
 #[deny(clippy::multiple_unsafe_ops_per_block)]
 mod export;
@@ -35,26 +40,43 @@ mod memory;
 mod object;
 #[deny(clippy::multiple_unsafe_ops_per_block)]
 mod pnp;
-#[deny(clippy::multiple_unsafe_ops_per_block)]
+#[deny(
+    clippy::multiple_unsafe_ops_per_block,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss
+)]
 mod power;
 mod process;
-#[deny(clippy::multiple_unsafe_ops_per_block)]
+#[deny(
+    clippy::multiple_unsafe_ops_per_block,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss
+)]
 mod registry;
 #[deny(clippy::multiple_unsafe_ops_per_block)]
 mod rt;
+#[deny(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 mod rtl;
 #[deny(clippy::multiple_unsafe_ops_per_block)]
 mod security;
 #[cfg(feature = "selftest")]
 #[allow(clippy::disallowed_methods)]
 mod selftest;
-#[deny(clippy::multiple_unsafe_ops_per_block)]
+#[deny(
+    clippy::multiple_unsafe_ops_per_block,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss
+)]
 mod syscall;
 #[cfg(feature = "selftest")]
 mod test;
 #[cfg(feature = "selftest")]
 pub mod testhooks;
-#[deny(clippy::multiple_unsafe_ops_per_block)]
+#[deny(
+    clippy::multiple_unsafe_ops_per_block,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss
+)]
 mod tracing;
 #[cfg(not(feature = "selftest"))]
 pub mod testhooks {
@@ -133,7 +155,11 @@ mod test {
 }
 #[deny(clippy::multiple_unsafe_ops_per_block)]
 mod hwerror;
-#[deny(clippy::multiple_unsafe_ops_per_block)]
+#[deny(
+    clippy::multiple_unsafe_ops_per_block,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss
+)]
 mod transaction;
 
 use nk_bootinfo::BootInfo;

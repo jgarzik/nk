@@ -202,10 +202,10 @@ impl unsafe RtlFindClearBitsAndSetEx(*mut nk_ntabi::rtl::RTL_BITMAP_EX, u64, u64
 impl unsafe RtlLookupElementGenericTableFullAvl(*mut nk_ntabi::rtl::RTL_AVL_TABLE, *mut core::ffi::c_void, *mut *mut core::ffi::c_void, *mut u32) -> *mut core::ffi::c_void => rtl::avl::RtlLookupElementGenericTableFullAvl
 impl unsafe RtlEnumerateGenericTableLikeADirectory(*mut nk_ntabi::rtl::RTL_AVL_TABLE, *const core::ffi::c_void, *mut core::ffi::c_void, u32, *mut *mut core::ffi::c_void, *mut u32, *mut core::ffi::c_void) -> *mut core::ffi::c_void => rtl::avl::RtlEnumerateGenericTableLikeADirectory
 impl unsafe RtlDeleteNoSplay(*mut nk_ntabi::rtl::RTL_SPLAY_LINKS, *mut *mut nk_ntabi::rtl::RTL_SPLAY_LINKS) => rtl::splay::RtlDeleteNoSplay
-impl leaf unsafe qsort(*mut core::ffi::c_void, usize, usize, unsafe extern "C" fn(*const core::ffi::c_void, *const core::ffi::c_void) -> i32) => rtl::crt::qsort
-impl unsafe qsort_s(*mut core::ffi::c_void, usize, usize, unsafe extern "C" fn(*mut core::ffi::c_void, *const core::ffi::c_void, *const core::ffi::c_void) -> i32, *mut core::ffi::c_void) => rtl::crt::qsort_s
-impl leaf unsafe bsearch(*const core::ffi::c_void, *const core::ffi::c_void, usize, usize, unsafe extern "C" fn(*const core::ffi::c_void, *const core::ffi::c_void) -> i32) -> *mut core::ffi::c_void => rtl::crt::bsearch
-impl unsafe bsearch_s(*const core::ffi::c_void, *const core::ffi::c_void, usize, usize, unsafe extern "C" fn(*mut core::ffi::c_void, *const core::ffi::c_void, *const core::ffi::c_void) -> i32, *mut core::ffi::c_void) -> *mut core::ffi::c_void => rtl::crt::bsearch_s
+impl leaf unsafe qsort(*mut core::ffi::c_void, usize, usize, Option<unsafe extern "C" fn(*const core::ffi::c_void, *const core::ffi::c_void) -> i32>) => rtl::crt::qsort
+impl unsafe qsort_s(*mut core::ffi::c_void, usize, usize, Option<unsafe extern "C" fn(*mut core::ffi::c_void, *const core::ffi::c_void, *const core::ffi::c_void) -> i32>, *mut core::ffi::c_void) => rtl::crt::qsort_s
+impl leaf unsafe bsearch(*const core::ffi::c_void, *const core::ffi::c_void, usize, usize, Option<unsafe extern "C" fn(*const core::ffi::c_void, *const core::ffi::c_void) -> i32>) -> *mut core::ffi::c_void => rtl::crt::bsearch
+impl unsafe bsearch_s(*const core::ffi::c_void, *const core::ffi::c_void, usize, usize, Option<unsafe extern "C" fn(*mut core::ffi::c_void, *const core::ffi::c_void, *const core::ffi::c_void) -> i32>, *mut core::ffi::c_void) -> *mut core::ffi::c_void => rtl::crt::bsearch_s
 impl leaf unsafe strcmp(*const u8, *const u8) -> i32 => rtl::crt::strcmp
 impl leaf unsafe wcsnlen(*const u16, usize) -> usize => rtl::crt::wcsnlen
 impl unsafe _wtoi(*const u16) -> i32 => rtl::crt::_wtoi

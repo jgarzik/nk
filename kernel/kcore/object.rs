@@ -275,7 +275,7 @@ impl ObjectLock {
                     || entry.addr() < 0xffff_8000_0000_0000
                     || !entry.addr().is_multiple_of(8)
                 {
-                    let pid = crate::process::process::PsGetCurrentProcessId().addr();
+                    let pid = crate::process::process::current_pid();
                     crate::debug::bugcheck(format_args!(
                         "ke::object::satisfy: bad wait entry={entry:p} on obj={:p} kind={:#x} head={head:p} flink={:p} blink={:p} pid={pid}",
                         self.object,

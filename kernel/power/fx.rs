@@ -10,9 +10,9 @@
 //! platform extension (PEP) behind any of it (`doc/design/power.md`).
 
 use super::{POWER, Power, dope, existing_dope, has_device_node};
-use crate::executive::work::ExQueueWorkItem;
+use crate::executive::work;
 use crate::io::device;
-use crate::kcore::bugcheck::KeBugCheckEx;
+use crate::kcore::bugcheck;
 use crate::kcore::seh::{self, Guard};
 use crate::kcore::{self, irql};
 use crate::memory::pool::PoolBox;
@@ -165,7 +165,7 @@ static WORKER: Opaque<WORK_QUEUE_ITEM> = Opaque::new(WORK_QUEUE_ITEM {
 /// Stop the system as the pinned kernel does for a driver's misuse of
 /// the framework.
 fn misuse(code: usize, p2: usize, p3: usize, p4: usize) -> ! {
-    KeBugCheckEx(INTERNAL_POWER_ERROR, code, p2, p3, p4)
+    bugcheck::stop(INTERNAL_POWER_ERROR, [code, p2, p3, p4])
 }
 
 /// Run `f` on the device `handle_addr` names, under the lock. A handle that
@@ -242,7 +242,7 @@ fn enqueue(power: &mut Power, fx: &mut Fx, fx_ptr: FxPtr) -> bool {
 fn start_worker() {
     // SAFETY: the item is on no queue: a worker is started only when
     // none is at work or queued.
-    unsafe { ExQueueWorkItem(WORKER.as_ptr(), DELAYED_WORK_QUEUE) };
+    unsafe { work::queue_raw(WORKER.as_ptr(), DELAYED_WORK_QUEUE) };
 }
 
 /// Tell the driver what is owed about component `index`, one thing
@@ -385,7 +385,7 @@ unsafe extern "C" fn serve(_: *mut c_void) {
                 let fx = unsafe { &mut *fx_ptr.as_ptr() };
                 fx.queued = false;
                 fx.serving += 1;
-                Some((fx_ptr, fx.parts.len() as u32))
+                Some((fx_ptr, u32::try_from(fx.parts.len()).unwrap_or(u32::MAX)))
             }
         };
         let Some((fx_ptr, parts)) = next else {
@@ -1075,7 +1075,7 @@ pub(crate) unsafe extern "C" fn PoFxStartDevicePowerManagement(handle: *mut c_vo
         handle.addr(),
         |_, _, fx| {
             fx.started = true;
-            fx.parts.len() as u32
+            u32::try_from(fx.parts.len()).unwrap_or(u32::MAX)
         },
     );
     for index in 0..parts {

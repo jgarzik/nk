@@ -14,6 +14,12 @@ use nk_ntabi::status::{
 };
 use nk_rtl::compress::{self, CompressError};
 
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "DEFAULT_CHUNK_SIZE is 4096"
+)]
+const DEFAULT_CHUNK_SIZE_U32: u32 = compress::DEFAULT_CHUNK_SIZE as u32;
+
 fn map_err(e: CompressError) -> NTSTATUS {
     match e {
         CompressError::InvalidParameter => STATUS_INVALID_PARAMETER,
@@ -86,8 +92,13 @@ pub(crate) unsafe extern "system" fn RtlCompressBuffer(
     ) {
         Ok(outcome) => {
             if !final_compressed_size.is_null() {
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "written bytes cannot exceed u32 compressed_buffer_size"
+                )]
+                let written = outcome.written as u32;
                 // SAFETY: caller-provided writable pointer.
-                unsafe { final_compressed_size.write(outcome.written as u32) };
+                unsafe { final_compressed_size.write(written) };
             }
             if outcome.all_zeros {
                 STATUS_BUFFER_ALL_ZEROS
@@ -135,8 +146,13 @@ pub(crate) unsafe extern "system" fn RtlDecompressBufferEx2(
     ) {
         Ok(written) => {
             if !final_uncompressed_size.is_null() {
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "written bytes cannot exceed u32 uncompressed_buffer_size"
+                )]
+                let written = written as u32;
                 // SAFETY: caller-provided writable pointer.
-                unsafe { final_uncompressed_size.write(written as u32) };
+                unsafe { final_uncompressed_size.write(written) };
             }
             STATUS_SUCCESS
         }
@@ -165,7 +181,7 @@ pub(crate) unsafe extern "system" fn RtlDecompressBufferEx(
             uncompressed_buffer_size,
             compressed_buffer,
             compressed_buffer_size,
-            compress::DEFAULT_CHUNK_SIZE as u32,
+            DEFAULT_CHUNK_SIZE_U32,
             final_uncompressed_size,
             work_space,
         )
@@ -192,7 +208,7 @@ pub(crate) unsafe extern "system" fn RtlDecompressBuffer(
             uncompressed_buffer_size,
             compressed_buffer,
             compressed_buffer_size,
-            compress::DEFAULT_CHUNK_SIZE as u32,
+            DEFAULT_CHUNK_SIZE_U32,
             final_uncompressed_size,
             core::ptr::null_mut(),
         )
@@ -237,8 +253,13 @@ pub(crate) unsafe extern "system" fn RtlDecompressFragmentEx(
     ) {
         Ok(written) => {
             if !final_uncompressed_size.is_null() {
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "written bytes cannot exceed u32 uncompressed_buffer_size"
+                )]
+                let written = written as u32;
                 // SAFETY: caller-provided writable pointer.
-                unsafe { final_uncompressed_size.write(written as u32) };
+                unsafe { final_uncompressed_size.write(written) };
             }
             STATUS_SUCCESS
         }
@@ -269,7 +290,7 @@ pub(crate) unsafe extern "system" fn RtlDecompressFragment(
             compressed_buffer,
             compressed_buffer_size,
             fragment_offset,
-            compress::DEFAULT_CHUNK_SIZE as u32,
+            DEFAULT_CHUNK_SIZE_U32,
             final_uncompressed_size,
             work_space,
         )

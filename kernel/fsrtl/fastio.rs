@@ -94,11 +94,13 @@ unsafe fn take(
 )> {
     let crit = crate::kcore::mutex::CriticalRegionGuard::enter();
     let res = if exclusive {
-        // SAFETY: `resource` is an initialized `ERESOURCE` and caller is in a critical region.
-        unsafe { crate::executive::resource::ResourceGuard::acquire_exclusive(resource, wait) }
+        // SAFETY: `resource` is an initialized `ERESOURCE` and `crit` witnesses the critical region.
+        unsafe {
+            crate::executive::resource::ResourceGuard::acquire_exclusive(resource, wait, &crit)
+        }
     } else {
-        // SAFETY: `resource` is an initialized `ERESOURCE` and caller is in a critical region.
-        unsafe { crate::executive::resource::ResourceGuard::acquire_shared(resource, wait) }
+        // SAFETY: `resource` is an initialized `ERESOURCE` and `crit` witnesses the critical region.
+        unsafe { crate::executive::resource::ResourceGuard::acquire_shared(resource, wait, &crit) }
     }?;
     Some((res, crit))
 }
@@ -346,7 +348,7 @@ unsafe fn write_path(
             ValidDataLength
         ))
         .cast::<i64>();
-    let done = seh::drop_on_unwind(held, |_| {
+    let done = seh::drop_on_unwind(held, |(_res, crit)| {
         // SAFETY: `file` is a live `FILE_OBJECT` with its FCB header resource held.
         if !unsafe { possible(file) } {
             return false;
@@ -367,18 +369,19 @@ unsafe fn write_path(
             let _pg = (!paging.is_null()).then(|| {
                 // SAFETY: `paging` is the live `PagingIoResource` of `h`.
                 unsafe {
-                    crate::executive::resource::ResourceGuard::acquire_exclusive(paging, true)
+                    crate::executive::resource::ResourceGuard::acquire_exclusive(paging, true, crit)
                 }
             });
             // SAFETY: `field` points to a size field inside `h`, protected by `held` and `_pg`.
             unsafe { field.write(value) };
         };
-        struct FileSizeGuard {
+        struct FileSizeGuard<'a> {
             field: *mut i64,
             paging: *mut ERESOURCE,
+            crit: &'a crate::kcore::mutex::CriticalRegionGuard,
             restore: core::cell::Cell<Option<i64>>,
         }
-        impl Drop for FileSizeGuard {
+        impl Drop for FileSizeGuard<'_> {
             fn drop(&mut self) {
                 if let Some(old_size) = self.restore.take() {
                     let _pg = (!self.paging.is_null()).then(|| {
@@ -387,6 +390,7 @@ unsafe fn write_path(
                             crate::executive::resource::ResourceGuard::acquire_exclusive(
                                 self.paging,
                                 true,
+                                self.crit,
                             )
                         }
                     });
@@ -402,6 +406,7 @@ unsafe fn write_path(
             FileSizeGuard {
                 field: file_size_ptr,
                 paging,
+                crit,
                 restore: core::cell::Cell::new(grows.then_some(size)),
             },
             |fs_guard| {

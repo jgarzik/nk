@@ -25,20 +25,6 @@ use nk_security::descriptor::{SetError, query_security, set_security};
 /// Pool tag of the descriptors handed out, Windows' own (`SeSd`).
 const TAG: u32 = u32::from_le_bytes(*b"SeSd");
 
-/// Copies of the parts of a driver's descriptor; `Ok(None)` for a null
-/// pointer, or the validation/OOM `NTSTATUS` from `Copies::try_of_selected`.
-///
-/// # Safety
-/// `sd` is null or a security descriptor whose parts are where it
-/// says.
-unsafe fn optional(sd: *const c_void) -> Result<Option<Copies>, NTSTATUS> {
-    if sd.is_null() {
-        return Ok(None);
-    }
-    // SAFETY: per the contract.
-    unsafe { Copies::try_of_selected(sd.cast(), Copies::ALL_PARTS) }.map(Some)
-}
-
 /// `bytes` in a pool block of their own; null without memory.
 fn block(bytes: &[u8]) -> *mut c_void {
     let block = pool::alloc(bytes.len(), TAG);
@@ -76,15 +62,23 @@ pub(crate) unsafe extern "C" fn SeAssignSecurity(
 ) -> NTSTATUS {
     // SAFETY: caller guarantees `new` is writable.
     unsafe { new.write_unaligned(core::ptr::null_mut()) };
-    // SAFETY: caller guarantees `parent` is null or a valid security descriptor.
-    let parent = match unsafe { optional(parent) } {
-        Ok(parent) => parent,
-        Err(status) => return status,
+    let parent = if parent.is_null() {
+        None
+    } else {
+        // SAFETY: caller guarantees non-null `parent` points to a valid security descriptor.
+        match unsafe { Copies::try_of_selected(parent.cast(), Copies::ALL_PARTS) } {
+            Ok(parent) => Some(parent),
+            Err(status) => return status,
+        }
     };
-    // SAFETY: caller guarantees `explicit` is null or a valid security descriptor.
-    let explicit = match unsafe { optional(explicit) } {
-        Ok(explicit) => explicit,
-        Err(status) => return status,
+    let explicit = if explicit.is_null() {
+        None
+    } else {
+        // SAFETY: caller guarantees non-null `explicit` points to a valid security descriptor.
+        match unsafe { Copies::try_of_selected(explicit.cast(), Copies::ALL_PARTS) } {
+            Ok(explicit) => Some(explicit),
+            Err(status) => return status,
+        }
     };
     // SAFETY: caller guarantees `subject` is a captured subject context.
     let Some(snap) = unsafe { token::effective_body(subject) }.map(token::TokenBody::snapshot)
@@ -128,37 +122,26 @@ pub(crate) unsafe extern "C" fn SeDeassignSecurity(descriptor: *mut *mut c_void)
     let block = unsafe { descriptor.read_unaligned() };
     if !block.is_null() {
         // SAFETY: caller guarantees `*descriptor` was allocated by `SeAssignSecurity` and not freed.
-        unsafe { pool::ExFreePoolWithTag(block, 0) };
+        unsafe { pool::free_checked(block) };
     }
     // SAFETY: caller guarantees `descriptor` is writable.
     unsafe { descriptor.write_unaligned(core::ptr::null_mut()) };
     STATUS_SUCCESS
 }
 
-/// [`SeQuerySecurityDescriptorInfo`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-sequerysecuritydescriptorinfo):
-/// copy the parts of an object's descriptor that `information` names
-/// into the caller's buffer, self-relative. `*length` receives the
-/// length that takes either way; a buffer too short gets nothing
-/// (`STATUS_BUFFER_TOO_SMALL`). An object with no descriptor yields an
-/// empty one.
+/// Copy the requested `information` parts of `parts` into `*out`/`*length`,
+/// self-relative, following the `SeQuerySecurityDescriptorInfo` /
+/// `OB_SECURITY_METHOD` (`QUERY_SECURITY_DESCRIPTOR`) output contract.
 ///
 /// # Safety
-/// `information` and `length` point to a 32-bit value each; `out` is
-/// writable for `*length` bytes; `object` points to null or to a
-/// security descriptor whose parts are where it says.
-pub(crate) unsafe extern "C" fn SeQuerySecurityDescriptorInfo(
+/// `information` and `length` point to a 32-bit value each; `out` is writable
+/// for `*length` bytes.
+pub(crate) unsafe fn query_parts_raw(
+    parts: Option<&nk_security::Parts<'_>>,
     information: *const u32,
     out: *mut u8,
     length: *mut u32,
-    object: *mut *mut c_void,
 ) -> NTSTATUS {
-    // SAFETY: caller guarantees `object` points to a readable descriptor pointer.
-    let raw_obj = unsafe { object.read_unaligned() };
-    // SAFETY: caller guarantees `*object` is null or a valid security descriptor.
-    let object = match unsafe { optional(raw_obj) } {
-        Ok(object) => object,
-        Err(status) => return status,
-    };
     // SAFETY: caller guarantees `length` points to a readable `u32`.
     let room = unsafe { length.read_unaligned() } as usize;
     let mut answer = Vec::new();
@@ -168,11 +151,7 @@ pub(crate) unsafe extern "C" fn SeQuerySecurityDescriptorInfo(
     answer.resize(room, 0);
     // SAFETY: caller guarantees `information` points to a readable `u32`.
     let info = unsafe { information.read_unaligned() };
-    let written = query_security(
-        object.as_ref().map(Copies::parts).as_ref(),
-        info,
-        &mut answer,
-    );
+    let written = query_security(parts, info, &mut answer);
     match written {
         Ok(used) => {
             // SAFETY: caller guarantees `out` is writable for `*length` (`>= used`) bytes.
@@ -187,6 +166,42 @@ pub(crate) unsafe extern "C" fn SeQuerySecurityDescriptorInfo(
             STATUS_BUFFER_TOO_SMALL
         }
     }
+}
+
+/// [`SeQuerySecurityDescriptorInfo`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-sequerysecuritydescriptorinfo):
+/// copy the parts of an object's descriptor that `information` names
+/// into the caller's buffer, self-relative. `*length` receives the
+/// length that takes either way; a buffer too short gets nothing
+/// (`STATUS_BUFFER_TOO_SMALL`). An object with no descriptor yields an
+/// empty one.
+///
+/// # Safety
+/// `information` and `length` point to a 32-bit value each; `out` is
+/// writable for `*length` bytes; `object` points to null or to a
+/// security descriptor whose parts are where it says.
+#[deprecated(
+    note = "NT export shim; interior code must call `security::descriptor::query_parts_raw`"
+)]
+pub(crate) unsafe extern "C" fn SeQuerySecurityDescriptorInfo(
+    information: *const u32,
+    out: *mut u8,
+    length: *mut u32,
+    object: *mut *mut c_void,
+) -> NTSTATUS {
+    // SAFETY: caller guarantees `object` points to a readable descriptor pointer.
+    let raw_obj = unsafe { object.read_unaligned() };
+    let object = if raw_obj.is_null() {
+        None
+    } else {
+        // SAFETY: caller guarantees non-null `*object` points to a valid security descriptor.
+        match unsafe { Copies::try_of_selected(raw_obj.cast(), Copies::ALL_PARTS) } {
+            Ok(object) => Some(object),
+            Err(status) => return status,
+        }
+    };
+    let parts = object.as_ref().map(Copies::parts);
+    // SAFETY: `information`, `out`, and `length` satisfy the caller's contract.
+    unsafe { query_parts_raw(parts.as_ref(), information, out, length) }
 }
 
 /// [`SeSetSecurityDescriptorInfo`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-sesetsecuritydescriptorinfo):

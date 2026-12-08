@@ -628,13 +628,8 @@ pub(crate) fn delay_execution(
         thread::yield_now();
         return Ok(NtSuccess::SUCCESS);
     }
-    // SAFETY: no dispatcher object waited on; `interval` is a valid timeout.
-    let status = unsafe { wait_as(None, Some(interval), rq.mode(), alertable != 0) };
-    if status == STATUS_TIMEOUT {
-        Ok(NtSuccess::SUCCESS)
-    } else {
-        NtSuccess::from_status(status as nk_ntabi::status::NTSTATUS)
-    }
+    let status = delay_as(rq.mode(), alertable != 0, interval);
+    nk_ntabi::status::NtSuccess::from_status(status)
 }
 
 /// `NtYieldExecution`: yield the current processor timeslice.
@@ -1285,6 +1280,35 @@ pub(crate) unsafe extern "C" fn KeWaitForMultipleObjects(
     }
 }
 
+/// Delay the current thread in `wait_mode` (alertable when `alertable` is true)
+/// for `interval` (negative = relative 100 ns units from now, positive =
+/// absolute system time). Returns `STATUS_SUCCESS` when the interval elapses,
+/// or the alert/APC status if woken early.
+pub(crate) fn delay_as(
+    wait_mode: crate::syscall::capture::PreviousMode,
+    alertable: bool,
+    interval: i64,
+) -> i32 {
+    // SAFETY: no dispatcher object is waited on.
+    let status = unsafe { wait_as(None, Some(interval), wait_mode, alertable) };
+    if status == STATUS_TIMEOUT {
+        STATUS_SUCCESS as i32
+    } else {
+        status as i32
+    }
+}
+
+/// Non-alertable kernel-mode delay for `interval_100ns` (negative = relative
+/// 100 ns units from now, positive = absolute system time).
+#[inline]
+pub(crate) fn delay(interval_100ns: i64) {
+    let _ = delay_as(
+        crate::syscall::capture::PreviousMode::Kernel,
+        false,
+        interval_100ns,
+    );
+}
+
 /// [`KeDelayExecutionThread`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kedelayexecutionthread).
 /// An alertable delay ends early, with `STATUS_ALERTED`, when the
 /// thread is alerted.
@@ -1296,21 +1320,13 @@ pub(crate) unsafe extern "C" fn KeDelayExecutionThread(
     alertable: u8,
     interval: *const i64,
 ) -> i32 {
-    // SAFETY: per the contract; no object is involved.
-    let status = unsafe {
-        wait_as(
-            None,
-            Some(interval.read_unaligned()),
-            crate::syscall::capture::PreviousMode::from_raw(wait_mode),
-            alertable != 0,
-        )
-    };
-    // The time passing is how a delay succeeds; propagate alert/user-APC/error statuses.
-    if status == STATUS_TIMEOUT {
-        STATUS_SUCCESS as i32
-    } else {
-        status as i32
-    }
+    // SAFETY: caller guarantees `interval` points to a readable `i64`.
+    let due = unsafe { interval.read_unaligned() };
+    delay_as(
+        crate::syscall::capture::PreviousMode::from_raw(wait_mode),
+        alertable != 0,
+        due,
+    )
 }
 
 // ---- tests --------------------------------------------------------------

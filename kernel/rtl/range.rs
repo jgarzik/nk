@@ -231,10 +231,10 @@ unsafe fn free(entry: EntryId) {
             let left = count.read_unaligned().wrapping_sub(1);
             count.write_unaligned(left);
             if left == 0 {
-                pool::ExFreePoolWithTag(data, 0);
+                pool::free_checked(data);
             }
         }
-        pool::ExFreePoolWithTag(entry.cast(), TAG);
+        pool::free_checked(entry.cast());
     }
 }
 
@@ -426,7 +426,13 @@ unsafe fn asker(context: *mut c_void, callback: *const c_void) -> impl FnMut(Ent
         // SAFETY: per the contract.
         let answer = unsafe { seh::call(callback.addr(), arguments, &Guard::Nothing) };
         // A `BOOLEAN`: only the low byte is the answer.
-        answer as u8 != 0
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "C-ABI BOOLEAN return value is in the low byte of the return register"
+        )]
+        {
+            answer as u8 != 0
+        }
     }
 }
 

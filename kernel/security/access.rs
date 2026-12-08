@@ -760,7 +760,7 @@ pub(crate) unsafe extern "C" fn SeAppendPrivileges(
         // SAFETY: caller guarantees `state` is a valid aligned `ACCESS_STATE`.
         if unsafe { (*state).PrivilegesAllocated } != 0 {
             // SAFETY: `used` was previously pool-allocated by `SeAppendPrivileges`.
-            unsafe { pool::ExFreePoolWithTag(used.cast(), 0) };
+            unsafe { pool::free_checked(used.cast()) };
         }
         // SAFETY: `aux` is a valid writable `AUX_ACCESS_DATA`.
         unsafe { (*aux).PrivilegesUsed = moved };
@@ -876,7 +876,7 @@ fn nt_access_check_core<'s>(
     granted_access.write(outcome.granted)?;
     access_status.write(nt_status)?;
     if crate::debug::trace_miss() && nt_status != STATUS_SUCCESS {
-        let pid = crate::process::process::PsGetCurrentProcessId().addr();
+        let pid = crate::process::process::current_pid();
         kprintln!(
             "se-access: pid={pid} desired={desired_access:#x} granted={:#x} status={nt_status:#x} restr={} wr={} map=({:#x},{:#x},{:#x},{:#x})",
             outcome.granted,
@@ -1053,7 +1053,7 @@ pub(crate) fn nt_access_check_by_type_and_audit_alarm<'s>(
 /// since.
 pub(crate) unsafe extern "C" fn SeFreePrivileges(privileges: *mut PRIVILEGE_SET) {
     // SAFETY: per the contract: a pool block.
-    unsafe { pool::ExFreePoolWithTag(privileges.cast(), 0) };
+    unsafe { pool::free_checked(privileges.cast()) };
 }
 
 /// [`SeAccessCheckWithHint`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-seaccesscheckwithhint):

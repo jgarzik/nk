@@ -12,8 +12,8 @@
 #![allow(non_snake_case)]
 
 use crate::kcore::{Rank, SpinLock};
-use crate::memory::pool;
-use crate::object::object;
+use crate::memory::pool::PoolBox;
+use crate::object::object::ObRef;
 use alloc::vec::Vec;
 use core::ffi::c_void;
 use nk_executive::em::{self, Callback, Database, Entry};
@@ -32,16 +32,7 @@ static DATABASE: SpinLock<Database> = SpinLock::new(Rank::TableLeaf, Database::n
 /// reference to the provider's driver object.
 struct Provider {
     registration: u64,
-    driver: *mut nk_ntabi::io::DRIVER_OBJECT,
-}
-
-/// The GUID at `guid`, none for a null pointer.
-///
-/// # Safety
-/// `guid` is null or points to a GUID.
-unsafe fn guid_at(guid: *const GUID) -> Option<GUID> {
-    // SAFETY: per the contract.
-    (!guid.is_null()).then(|| unsafe { guid.read_unaligned() })
+    _driver: ObRef<nk_ntabi::io::DRIVER_OBJECT>,
 }
 
 /// A vector with room for `count` items, or none for want of memory.
@@ -89,49 +80,52 @@ pub(crate) unsafe extern "C" fn EmProviderRegister(
     };
     // Copies: the arrays and the GUIDs are the driver's memory.
     for i in 0..entry_count as usize {
-        // SAFETY: per the contract, within the array.
+        // SAFETY: caller guarantees `entries` holds `entry_count` readable entries.
         let entry = unsafe { entries.add(i).read_unaligned() };
+        let guid = (!entry.EntryGuid.is_null()).then(|| {
+            // SAFETY: caller guarantees non-null `EntryGuid` points to a readable `GUID`.
+            unsafe { entry.EntryGuid.read_unaligned() }
+        });
         wanted_entries.push(Entry {
-            // SAFETY: per the contract.
-            guid: unsafe { guid_at(entry.EntryGuid) },
+            guid,
             lazy_callback: entry.LazyEntryCallback.addr(),
             lazy_context: entry.LazyCallbackContext.addr(),
         });
     }
     for i in 0..callback_count as usize {
-        // SAFETY: per the contract, within the array.
+        // SAFETY: caller guarantees `callbacks` holds `callback_count` readable callbacks.
         let callback = unsafe { callbacks.add(i).read_unaligned() };
+        let guid = (!callback.CallbackGuid.is_null()).then(|| {
+            // SAFETY: caller guarantees non-null `CallbackGuid` points to a readable `GUID`.
+            unsafe { callback.CallbackGuid.read_unaligned() }
+        });
         wanted_callbacks.push(Callback {
-            // SAFETY: per the contract.
-            guid: unsafe { guid_at(callback.CallbackGuid) },
+            guid,
             function: callback.CallbackFunction.addr(),
             context: callback.Context.addr(),
         });
     }
-    let provider = pool::alloc(size_of::<Provider>(), TAG).cast::<Provider>();
-    if provider.is_null() {
+    // SAFETY: caller holds a live reference to `driver`.
+    let driver_ref = unsafe { ObRef::new_typed(driver) };
+    let Ok(mut provider) = PoolBox::try_new(
+        TAG,
+        Provider {
+            registration: 0,
+            _driver: driver_ref,
+        },
+    ) else {
         return STATUS_INSUFFICIENT_RESOURCES;
-    }
+    };
     let registered = DATABASE.lock().register(&wanted_entries, &wanted_callbacks);
     match registered {
         Ok(registration) => {
-            // SAFETY: the block just allocated; the caller's driver
-            // object, which it holds; the caller's place for the handle.
-            unsafe {
-                object::ObfReferenceObject(driver.cast());
-                provider.write(Provider {
-                    registration,
-                    driver,
-                });
-                handle.write_unaligned(provider.cast());
-            }
+            provider.registration = registration;
+            let raw = provider.into_raw();
+            // SAFETY: caller guarantees non-null `handle` is writable.
+            unsafe { handle.write_unaligned(raw.cast()) };
             STATUS_SUCCESS
         }
-        Err(status) => {
-            // SAFETY: pool block is uniquely owned and no longer referenced.
-            unsafe { pool::free(provider.cast()) }.ok();
-            status
-        }
+        Err(status) => status,
     }
 }
 
@@ -145,13 +139,10 @@ pub(crate) unsafe extern "C" fn EmProviderDeregister(handle: *mut c_void) {
     if handle.is_null() {
         return;
     }
-    // SAFETY: per the contract, a provider NK allocated.
-    let provider = unsafe { handle.cast::<Provider>().read() };
+    // SAFETY: caller guarantees `handle` came from `PoolBox::into_raw` in `EmProviderRegister`.
+    let provider = unsafe { PoolBox::from_raw(handle.cast::<Provider>()) };
     DATABASE.lock().deregister(provider.registration);
-    // SAFETY: the driver object the registration referenced.
-    unsafe { object::ObfDereferenceObject(provider.driver.cast()) };
-    // SAFETY: pool block is uniquely owned and no longer referenced.
-    unsafe { pool::free(handle.cast()) }.ok();
+    drop(provider);
 }
 
 /// Answer a client's question about `rule`, into `state`.

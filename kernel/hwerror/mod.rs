@@ -600,7 +600,7 @@ unsafe fn report_device_driver(report: &DriverReport) -> NTSTATUS {
     }
     if report.log_length > nk_hwerror::MAX_LOG_DATA {
         // Windows' routine copies the log data to nowhere then.
-        bugcheck::KeBugCheckEx(0x50, 0, 1, 0, 0);
+        bugcheck::stop(0x50, [0, 1, 0, 0]);
     }
     let block: *const u8 = core::ptr::with_exposed_provenance(source.descriptor);
     let driver_ptr = block
@@ -663,12 +663,14 @@ unsafe fn report_device_driver(report: &DriverReport) -> NTSTATUS {
                         SourceGuid
                     ),
             );
-            bugcheck::KeBugCheckEx(
+            bugcheck::stop(
                 0x124,
-                WHEA_ERR_SRC_TYPE_DEVICE_DRIVER as usize,
-                0,
-                guid.addr(),
-                context,
+                [
+                    WHEA_ERR_SRC_TYPE_DEVICE_DRIVER as usize,
+                    0,
+                    guid.addr(),
+                    context,
+                ],
             );
         }
         return STATUS_SUCCESS;
@@ -707,12 +709,14 @@ unsafe fn report_device_driver(report: &DriverReport) -> NTSTATUS {
             core::mem::offset_of!(WHEA_ERROR_SOURCE_DESCRIPTOR, Info)
                 + core::mem::offset_of!(nk_ntabi::whea::WHEA_DEVICE_DRIVER_DESCRIPTOR, SourceGuid),
         );
-        bugcheck::KeBugCheckEx(
+        bugcheck::stop(
             0x124,
-            WHEA_ERR_SRC_TYPE_DEVICE_DRIVER as usize,
-            record.as_ptr().addr(),
-            guid.addr(),
-            context,
+            [
+                WHEA_ERR_SRC_TYPE_DEVICE_DRIVER as usize,
+                record.as_ptr().addr(),
+                guid.addr(),
+                context,
+            ],
         );
     }
     STATUS_SUCCESS
@@ -818,13 +822,11 @@ pub(crate) unsafe extern "C" fn WheaReportHwError(packet: *const WHEA_ERROR_PACK
     let source = SOURCES.lock().table.started(id);
     match nk_hwerror::packet(head.ErrorSeverity, head.Flags, source.is_some()) {
         Packet::Status(status) => status,
-        Packet::NoSourceStop => {
-            bugcheck::KeBugCheckEx(0x122, 9, kind as i32 as usize, id as usize, 0)
-        }
+        Packet::NoSourceStop => bugcheck::stop(0x122, [9, kind as i32 as usize, id as usize, 0]),
         Packet::Record { severity } => {
             let src_kind = source.map_or(kind, |s| s.kind);
             if severity == WHEA_ERR_SEV_FATAL {
-                bugcheck::KeBugCheckEx(0x124, src_kind as usize, id as usize, 0, 0);
+                bugcheck::stop(0x124, [src_kind as usize, id as usize, 0, 0]);
             }
             crate::debug::print(format_args!(
                 "whea: non-fatal hardware error recorded (source={id} type={src_kind} severity={severity})\n"

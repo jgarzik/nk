@@ -66,13 +66,19 @@ impl Hive {
             .iter()
             .position(|value| same(&value.name, name))
             .ok_or(Error::NotFound)?;
-        values.remove(at);
+        let removed = values.remove(at);
+        let reclaimed = removed
+            .name
+            .len()
+            .saturating_mul(2)
+            .saturating_add(removed.data.len());
         values.shrink_to_fit();
         if values.is_empty() {
             let longest = &mut self.keys[index].longest;
             longest.value_name = 0;
             longest.value_data = 0;
         }
+        self.live_bytes = self.live_bytes.saturating_sub(reclaimed);
         Ok(())
     }
 
@@ -140,7 +146,9 @@ impl Hive {
     /// Give `key` a class.
     pub fn set_class(&mut self, key: KeyId, class: &[u8]) -> Result<(), Error> {
         let index = self.live(key)?;
+        let after = self.check_quota(self.keys[index].class.len(), class.len())?;
         self.keys[index].class = exact(class)?;
+        self.live_bytes = after;
         // The root is no key's subkey.
         if index != 0 {
             let parent = self.keys[index].parent;
@@ -155,7 +163,9 @@ impl Hive {
     /// Give `key` a self-relative security descriptor.
     pub fn set_security(&mut self, key: KeyId, descriptor: &[u8]) -> Result<(), Error> {
         let index = self.live(key)?;
+        let after = self.check_quota(self.keys[index].security.len(), descriptor.len())?;
         self.keys[index].security = exact(descriptor)?;
+        self.live_bytes = after;
         Ok(())
     }
 

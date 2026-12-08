@@ -276,7 +276,7 @@ fn enqueue_event(event: NotifyEvent) {
         // SAFETY: `item` is uniquely owned before queueing to the work queue.
         unsafe { (*item).Parameter = item.cast() };
         // SAFETY: `item` stays allocated until `drain_queue` frees it.
-        unsafe { crate::executive::work::ExQueueWorkItem(item, nk_ntabi::ex::DELAYED_WORK_QUEUE) };
+        unsafe { crate::executive::work::queue_raw(item, nk_ntabi::ex::DELAYED_WORK_QUEUE) };
     }
 }
 
@@ -646,7 +646,7 @@ pub(crate) unsafe extern "C" fn IoReportTargetDeviceChangeAsynchronous(
                 .cast::<nk_ntabi::ex::WORK_QUEUE_ITEM>();
             // SAFETY: `block` holds an initialized `Report` whose work item stays alive until `deliver`.
             unsafe {
-                crate::executive::work::ExQueueWorkItem(item, nk_ntabi::ex::DELAYED_WORK_QUEUE);
+                crate::executive::work::queue_raw(item, nk_ntabi::ex::DELAYED_WORK_QUEUE);
             }
             STATUS_PENDING
         }

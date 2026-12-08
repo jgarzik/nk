@@ -567,8 +567,8 @@ pub(crate) fn create_process_with_params_as(
         _pad0: 0,
         ParentProcessId: core::ptr::without_provenance_mut(parent_pid as usize),
         CreatingThreadId: CLIENT_ID {
-            UniqueProcess: nk_ntabi::ob::Handle::from_raw(super::process::PsGetCurrentProcessId()),
-            UniqueThread: nk_ntabi::ob::Handle::from_raw(super::process::PsGetCurrentThreadId()),
+            UniqueProcess: nk_ntabi::ob::Handle::from_usize(super::process::current_pid()),
+            UniqueThread: nk_ntabi::ob::Handle::from_usize(super::process::current_tid()),
         },
         FileObject: core::ptr::null_mut(),
         ImageFileName: &raw mut img_us,

@@ -209,7 +209,7 @@ pub(crate) fn raise_hard_error<'s>(
                 let capped = &u[..u.len().min(256)];
                 crate::rt::try_utf16_lossy(capped).ok()
             })
-    } else if ps[0] != 0 && error_status as u32 == 0xC000_021A {
+    } else if ps[0] != 0 && error_status.cast_unsigned() == 0xC000_021A {
         // `STATUS_SYSTEM_PROCESS_TERMINATED` passes an `ANSI_STRING*` in `p0`.
         #[repr(C)]
         #[derive(Clone, Copy)]
@@ -244,7 +244,7 @@ pub(crate) fn raise_hard_error<'s>(
     };
     kprintln!(
         "ex: NtRaiseHardError status={:#010x} nparams={} p0={:#x} p1={:#x} p2={:#x} p3={:#x} msg={:?}",
-        error_status as u32,
+        error_status.cast_unsigned(),
         number_of_parameters,
         ps[0],
         ps[1],

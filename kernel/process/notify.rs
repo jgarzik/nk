@@ -9,7 +9,6 @@ use crate::kcore::seh::{self, Guard};
 use crate::kcore::spinlock::{Rank, SpinLock};
 use alloc::sync::Arc;
 use core::ffi::c_void;
-use nk_ntabi::ex::EX_RUNDOWN_REF;
 use nk_ntabi::io::UNICODE_STRING;
 use nk_ntabi::status::*;
 use nk_ntabi::user::{IMAGE_INFO, PS_CREATE_NOTIFY_INFO};
@@ -33,46 +32,29 @@ struct Entry {
 /// caller's driver can unload.
 struct NotifySlot<T: Copy + PartialEq> {
     item: T,
-    rundown: EX_RUNDOWN_REF,
+    rundown: rundown::Rundown,
 }
 
 impl<T: Copy + PartialEq> NotifySlot<T> {
-    fn rundown_ptr(&self) -> *mut EX_RUNDOWN_REF {
-        core::ptr::from_ref(&self.rundown).cast_mut()
-    }
-
     fn new(item: T) -> Arc<Self> {
-        let slot = Arc::new(Self {
+        Arc::new(Self {
             item,
-            rundown: EX_RUNDOWN_REF::new(0),
-        });
-        // SAFETY: freshly initialized rundown reference.
-        unsafe { rundown::ExInitializeRundownProtection(slot.rundown_ptr()) };
-        slot
-    }
-
-    fn acquire(&self) -> bool {
-        // SAFETY: `self.rundown` is initialized for the lifetime of `NotifySlot`.
-        unsafe { rundown::ExAcquireRundownProtection(self.rundown_ptr()) != 0 }
-    }
-
-    fn release(&self) {
-        // SAFETY: balances a successful `acquire()`.
-        unsafe { rundown::ExReleaseRundownProtection(self.rundown_ptr()) };
+            rundown: rundown::Rundown::new(),
+        })
     }
 
     fn wait_for_release(&self) {
-        // SAFETY: `self.rundown` is initialized and detached from `TABLES`.
-        unsafe { rundown::ExWaitForRundownProtectionRelease(self.rundown_ptr()) };
+        self.rundown.drain_exclusive();
     }
 }
 
-/// RAII owner for a snapshot of rundown-acquired notify slots. Dropping it
-/// (either on normal return or via [`seh::drop_on_unwind`]) releases rundown
-/// protection on every un-released slot so `PsRemove*NotifyRoutine` can never
-/// hang on a leaked rundown count.
+/// RAII owner for a snapshot of rundown-acquired notify slots. Each slot is
+/// held by an [`rundown::OwnedRundownGuard`], so dropping this snapshot (on
+/// normal return or via [`seh::drop_on_unwind`]) tracks live guards in the SEH
+/// counter and releases rundown protection on every un-released slot so
+/// `PsRemove*NotifyRoutine` can never hang on a leaked rundown count.
 struct AcquiredSnapshot<T: Copy + PartialEq> {
-    slots: [core::cell::Cell<Option<Arc<NotifySlot<T>>>>; SLOTS],
+    slots: [core::cell::Cell<Option<rundown::OwnedRundownGuard<NotifySlot<T>>>>; SLOTS],
     count: usize,
 }
 
@@ -85,19 +67,7 @@ impl<T: Copy + PartialEq> AcquiredSnapshot<T> {
     }
 
     fn release(&self, index: usize) {
-        if let Some(slot) = self.slots[index].take() {
-            slot.release();
-        }
-    }
-}
-
-impl<T: Copy + PartialEq> Drop for AcquiredSnapshot<T> {
-    fn drop(&mut self) {
-        for slot in &mut self.slots[..self.count] {
-            if let Some(s) = slot.get_mut().take() {
-                s.release();
-            }
-        }
+        drop(self.slots[index].take());
     }
 }
 
@@ -317,12 +287,14 @@ pub(crate) extern "C" fn PsRemoveLoadImageNotifyRoutine(routine: *mut c_void) ->
 fn snapshot_acquired<T: Copy + PartialEq>(
     table: &[Option<Arc<NotifySlot<T>>>; SLOTS],
 ) -> AcquiredSnapshot<T> {
-    let slots: [core::cell::Cell<Option<Arc<NotifySlot<T>>>>; SLOTS] =
+    let slots: [core::cell::Cell<Option<rundown::OwnedRundownGuard<NotifySlot<T>>>>; SLOTS] =
         [const { core::cell::Cell::new(None) }; SLOTS];
     let mut count = 0usize;
     for slot in table.iter().flatten() {
-        if slot.acquire() {
-            slots[count].set(Some(Arc::clone(slot)));
+        if let Some(guard) =
+            rundown::OwnedRundownGuard::try_acquire(Arc::clone(slot), |s| &s.rundown)
+        {
+            slots[count].set(Some(guard));
             count += 1;
         }
     }

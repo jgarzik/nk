@@ -86,6 +86,8 @@ pub(crate) fn test_provider(signature: u32) -> Option<(usize, usize)> {
 /// (`PFNFTH`) receives it as `PSYSTEM_FIRMWARE_TABLE_INFORMATION`.
 pub(crate) fn query_table(buffer: &mut [u8]) -> (NTSTATUS, Option<u32>) {
     use nk_ntabi::sysinfo::SYSTEM_FIRMWARE_TABLE_INFORMATION_HEADER as HEADER;
+    #[expect(clippy::cast_possible_truncation, reason = "header size is 16 bytes")]
+    const HEADER_U32: u32 = HEADER as u32;
     let Ok(length) = u32::try_from(buffer.len()) else {
         return (STATUS_INFO_LENGTH_MISMATCH, None);
     };
@@ -95,7 +97,7 @@ pub(crate) fn query_table(buffer: &mut [u8]) -> (NTSTATUS, Option<u32>) {
     if !buffer.as_ptr().addr().is_multiple_of(4) {
         return (STATUS_DATATYPE_MISALIGNMENT, None);
     }
-    let payload = length - HEADER as u32;
+    let payload = length - HEADER_U32;
     buffer[0xC..0x10].copy_from_slice(&payload.to_le_bytes());
     let signature = u32::from_le_bytes([buffer[0], buffer[1], buffer[2], buffer[3]]);
     let found = {
@@ -130,7 +132,7 @@ pub(crate) fn query_table(buffer: &mut [u8]) -> (NTSTATUS, Option<u32>) {
     // SAFETY: releases the reference taken above.
     unsafe { object::dereference(driver as *mut u8) };
     let written = u32::from_le_bytes([buffer[0xC], buffer[0xD], buffer[0xE], buffer[0xF]]);
-    (status, Some(written.saturating_add(HEADER as u32)))
+    (status, Some(written.saturating_add(HEADER_U32)))
 }
 
 /// [`ExGetSystemFirmwareTable`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-exgetsystemfirmwaretable):
@@ -148,6 +150,8 @@ pub(crate) unsafe extern "C" fn ExGetSystemFirmwareTable(
     return_length: *mut u32,
 ) -> NTSTATUS {
     use nk_ntabi::sysinfo::SYSTEM_FIRMWARE_TABLE_INFORMATION_HEADER as HEADER;
+    #[expect(clippy::cast_possible_truncation, reason = "header size is 16 bytes")]
+    const HEADER_U32: u32 = HEADER as u32;
     const MAX_FIRMWARE_TABLE_BYTES: usize = 64 * 1024 * 1024;
     let Some(total) = HEADER.checked_add(buffer_length as usize) else {
         return STATUS_INVALID_PARAMETER;
@@ -169,9 +173,7 @@ pub(crate) unsafe extern "C" fn ExGetSystemFirmwareTable(
     scratch[12..16].copy_from_slice(&buffer_length.to_le_bytes());
 
     let (status, out_total) = query_table(&mut scratch);
-    let payload_len = out_total
-        .unwrap_or(HEADER as u32)
-        .saturating_sub(HEADER as u32);
+    let payload_len = out_total.unwrap_or(HEADER_U32).saturating_sub(HEADER_U32);
     if !return_length.is_null() {
         // SAFETY: per caller contract.
         unsafe { return_length.write_unaligned(payload_len) };

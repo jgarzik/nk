@@ -22,13 +22,117 @@ use nk_executive::spinlock;
 use nk_ntabi::ex::EX_SPIN_LOCK;
 use nk_ntabi::ke::{KIRQL, KSPIN_LOCK, LIST_ENTRY, SINGLE_LIST_ENTRY};
 
-/// The word of a driver's lock.
+/// Shared raw `LIST_ENTRY` circular doubly-linked list primitives.
 ///
-/// # Safety
-/// `lock` points to a live, aligned `EX_SPIN_LOCK`.
-unsafe fn word<'a>(lock: *mut EX_SPIN_LOCK) -> &'a AtomicU32 {
-    // SAFETY: per the contract; `EX_SPIN_LOCK` is `AtomicU32`.
-    unsafe { &*lock }
+/// All reads and writes go through raw pointers (`&raw const` / `&raw mut`)
+/// without forming Rust references over intrusive foreign nodes
+/// (`doc/UNSAFE.md` Rule 3b).
+pub(crate) mod list {
+    use nk_ntabi::ke::LIST_ENTRY;
+
+    /// Initialize `head` as an empty circular doubly-linked list (`Flink = Blink = head`).
+    ///
+    /// # Safety
+    /// `head` points to writable storage for a `LIST_ENTRY`.
+    #[inline]
+    pub(crate) unsafe fn init_head(head: *mut LIST_ENTRY) {
+        // SAFETY: caller guarantees `head` is writable.
+        unsafe {
+            head.write(LIST_ENTRY {
+                Flink: head,
+                Blink: head,
+            });
+        }
+    }
+
+    /// Link `entry` immediately after `prev` in a circular doubly-linked list
+    /// (inserting at the head when `prev` is the list head).
+    ///
+    /// # Safety
+    /// `prev` is linked in a valid circular `LIST_ENTRY` ring; `entry` is writable
+    /// and not currently linked.
+    #[inline]
+    pub(crate) unsafe fn insert_after(prev: *mut LIST_ENTRY, entry: *mut LIST_ENTRY) {
+        // SAFETY: caller guarantees `prev` is a linked `LIST_ENTRY`.
+        let next = unsafe { (&raw const (*prev).Flink).read() };
+        // SAFETY: caller guarantees `entry` is writable.
+        unsafe {
+            entry.write(LIST_ENTRY {
+                Flink: next,
+                Blink: prev,
+            });
+        }
+        // SAFETY: `next` is a live `LIST_ENTRY` in `prev`'s circular ring.
+        unsafe { (&raw mut (*next).Blink).write(entry) };
+        // SAFETY: caller guarantees `prev` is writable.
+        unsafe { (&raw mut (*prev).Flink).write(entry) };
+    }
+
+    /// Append `entry` immediately before `head` (at the tail of the list).
+    ///
+    /// # Safety
+    /// `head` is a valid circular `LIST_ENTRY` ring head; `entry` is writable and
+    /// not currently linked.
+    #[inline]
+    pub(crate) unsafe fn insert_tail(head: *mut LIST_ENTRY, entry: *mut LIST_ENTRY) {
+        // SAFETY: caller guarantees `head` is a valid circular `LIST_ENTRY` head.
+        let last = unsafe { (&raw const (*head).Blink).read() };
+        // SAFETY: caller guarantees `entry` is writable.
+        unsafe {
+            entry.write(LIST_ENTRY {
+                Flink: head,
+                Blink: last,
+            });
+        }
+        // SAFETY: `last` is a live `LIST_ENTRY` in `head`'s circular ring.
+        unsafe { (&raw mut (*last).Flink).write(entry) };
+        // SAFETY: caller guarantees `head` is writable.
+        unsafe { (&raw mut (*head).Blink).write(entry) };
+    }
+
+    /// Remove and return the first entry of `head`, or `None` if `head` is empty.
+    ///
+    /// # Safety
+    /// `head` is a valid circular `LIST_ENTRY` ring head.
+    #[inline]
+    pub(crate) unsafe fn remove_head(head: *mut LIST_ENTRY) -> Option<*mut LIST_ENTRY> {
+        // SAFETY: caller guarantees `head` is a valid circular `LIST_ENTRY` head.
+        let first = unsafe { (&raw const (*head).Flink).read() };
+        if first == head {
+            return None;
+        }
+        // SAFETY: `first` is a live `LIST_ENTRY` linked after `head`.
+        let second = unsafe { (&raw const (*first).Flink).read() };
+        // SAFETY: caller guarantees `head` is writable.
+        unsafe { (&raw mut (*head).Flink).write(second) };
+        // SAFETY: `second` is a live `LIST_ENTRY` in `head`'s circular ring.
+        unsafe { (&raw mut (*second).Blink).write(head) };
+        Some(first)
+    }
+
+    /// Unlink `entry` from its circular doubly-linked list and self-link it
+    /// (`Flink = Blink = entry`).
+    ///
+    /// # Safety
+    /// `entry` is linked in a valid circular `LIST_ENTRY` ring.
+    #[inline]
+    pub(crate) unsafe fn remove_entry(entry: *mut LIST_ENTRY) {
+        // SAFETY: caller guarantees `entry` is a linked `LIST_ENTRY`.
+        let next = unsafe { (&raw const (*entry).Flink).read() };
+        // SAFETY: caller guarantees `entry` is a linked `LIST_ENTRY`.
+        let prev = unsafe { (&raw const (*entry).Blink).read() };
+        // SAFETY: `prev` is a live `LIST_ENTRY` in `entry`'s circular ring.
+        unsafe { (&raw mut (*prev).Flink).write(next) };
+        // SAFETY: `next` is a live `LIST_ENTRY` in `entry`'s circular ring.
+        unsafe { (&raw mut (*next).Blink).write(prev) };
+        // SAFETY: caller guarantees `entry` is writable.
+        unsafe {
+            entry.write(LIST_ENTRY {
+                Flink: entry,
+                Blink: entry,
+            });
+        }
+    }
 }
 
 /// Leave the note that somebody is spinning, and spin once.
@@ -88,7 +192,7 @@ fn leave_shared(word: &AtomicU32) {
 /// `DISPATCH_LEVEL` or above.
 pub(crate) unsafe extern "C" fn ExAcquireSpinLockSharedAtDpcLevel(lock: *mut EX_SPIN_LOCK) {
     // SAFETY: per the contract.
-    enter_shared(unsafe { word(lock) });
+    enter_shared(unsafe { &*lock });
 }
 
 /// [`ExReleaseSpinLockSharedFromDpcLevel`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exreleasespinlocksharedfromdpclevel).
@@ -97,7 +201,7 @@ pub(crate) unsafe extern "C" fn ExAcquireSpinLockSharedAtDpcLevel(lock: *mut EX_
 /// The caller holds `lock` shared.
 pub(crate) unsafe extern "C" fn ExReleaseSpinLockSharedFromDpcLevel(lock: *mut EX_SPIN_LOCK) {
     // SAFETY: per the contract.
-    leave_shared(unsafe { word(lock) });
+    leave_shared(unsafe { &*lock });
 }
 
 /// [`ExAcquireSpinLockExclusiveAtDpcLevel`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exacquirespinlockexclusiveatdpclevel).
@@ -106,7 +210,7 @@ pub(crate) unsafe extern "C" fn ExReleaseSpinLockSharedFromDpcLevel(lock: *mut E
 /// As [`ExAcquireSpinLockSharedAtDpcLevel`].
 pub(crate) unsafe extern "C" fn ExAcquireSpinLockExclusiveAtDpcLevel(lock: *mut EX_SPIN_LOCK) {
     // SAFETY: per the contract.
-    enter_exclusive(unsafe { word(lock) });
+    enter_exclusive(unsafe { &*lock });
 }
 
 /// [`ExReleaseSpinLockExclusiveFromDpcLevel`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exreleasespinlockexclusivefromdpclevel).
@@ -115,7 +219,7 @@ pub(crate) unsafe extern "C" fn ExAcquireSpinLockExclusiveAtDpcLevel(lock: *mut 
 /// The caller holds `lock` exclusive.
 pub(crate) unsafe extern "C" fn ExReleaseSpinLockExclusiveFromDpcLevel(lock: *mut EX_SPIN_LOCK) {
     // SAFETY: per the contract.
-    unsafe { word(lock) }.store(0, Ordering::Release);
+    unsafe { &*lock }.store(0, Ordering::Release);
 }
 
 /// [`ExTryConvertSharedSpinLockExclusive`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-extryconvertsharedspinlockexclusive):
@@ -132,7 +236,7 @@ pub(crate) unsafe extern "C" fn ExTryConvertSharedSpinLockExclusive(
         return 0;
     }
     // SAFETY: per the contract.
-    let w = unsafe { word(lock) };
+    let w = unsafe { &*lock };
     let mut cur = w.load(Ordering::Relaxed);
     loop {
         if cur & !spinlock::CONTENDED != 1 {
@@ -159,7 +263,7 @@ pub(crate) unsafe extern "C" fn ExTryConvertSharedSpinLockExclusive(
 pub(crate) unsafe extern "C" fn ExAcquireSpinLockShared(lock: *mut EX_SPIN_LOCK) -> KIRQL {
     let old = kspin::KfRaiseIrql(irql::DISPATCH_LEVEL);
     // SAFETY: per the contract.
-    enter_shared(unsafe { word(lock) });
+    enter_shared(unsafe { &*lock });
     old
 }
 
@@ -169,7 +273,7 @@ pub(crate) unsafe extern "C" fn ExAcquireSpinLockShared(lock: *mut EX_SPIN_LOCK)
 /// The caller holds `lock` shared, taken with the routine above.
 pub(crate) unsafe extern "C" fn ExReleaseSpinLockShared(lock: *mut EX_SPIN_LOCK, old_irql: KIRQL) {
     // SAFETY: per the contract.
-    leave_shared(unsafe { word(lock) });
+    leave_shared(unsafe { &*lock });
     kspin::KeLowerIrql(old_irql);
 }
 
@@ -182,7 +286,7 @@ pub(crate) unsafe extern "C" fn ExReleaseSpinLockShared(lock: *mut EX_SPIN_LOCK,
 pub(crate) unsafe extern "C" fn ExAcquireSpinLockExclusive(lock: *mut EX_SPIN_LOCK) -> KIRQL {
     let old = kspin::KfRaiseIrql(irql::DISPATCH_LEVEL);
     // SAFETY: per the contract.
-    enter_exclusive(unsafe { word(lock) });
+    enter_exclusive(unsafe { &*lock });
     old
 }
 
@@ -195,7 +299,7 @@ pub(crate) unsafe extern "C" fn ExReleaseSpinLockExclusive(
     old_irql: KIRQL,
 ) {
     // SAFETY: per the contract.
-    unsafe { word(lock) }.store(0, Ordering::Release);
+    unsafe { &*lock }.store(0, Ordering::Release);
     kspin::KeLowerIrql(old_irql);
 }
 
@@ -231,12 +335,7 @@ pub(crate) unsafe extern "C" fn ExInterlockedInsertHeadList(
     unsafe {
         interlocked(lock, || {
             let first = (&raw const (*head).Flink).read();
-            entry.write(LIST_ENTRY {
-                Flink: first,
-                Blink: head,
-            });
-            (&raw mut (*first).Blink).write(entry);
-            (&raw mut (*head).Flink).write(entry);
+            super::list::insert_after(head, entry);
             if first == head {
                 core::ptr::null_mut()
             } else {
@@ -261,12 +360,7 @@ pub(crate) unsafe extern "C" fn ExInterlockedInsertTailList(
     unsafe {
         interlocked(lock, || {
             let last = (&raw const (*head).Blink).read();
-            entry.write(LIST_ENTRY {
-                Flink: head,
-                Blink: last,
-            });
-            (&raw mut (*last).Flink).write(entry);
-            (&raw mut (*head).Blink).write(entry);
+            super::list::insert_tail(head, entry);
             if last == head {
                 core::ptr::null_mut()
             } else {
@@ -288,14 +382,7 @@ pub(crate) unsafe extern "C" fn ExInterlockedRemoveHeadList(
     // SAFETY: per the contract; the list is changed with its lock held.
     unsafe {
         interlocked(lock, || {
-            let first = (&raw const (*head).Flink).read();
-            if first == head {
-                return core::ptr::null_mut();
-            }
-            let second = (&raw const (*first).Flink).read();
-            (&raw mut (*head).Flink).write(second);
-            (&raw mut (*second).Blink).write(head);
-            first
+            super::list::remove_head(head).unwrap_or(core::ptr::null_mut())
         })
     }
 }
@@ -522,7 +609,7 @@ pub(crate) fn self_test() -> Result<(), &'static str> {
         // `ExAllocatePool` is the pool under the tag `None`.
         let block = crate::memory::pool::ExAllocatePool(0, 40);
         let labelled = crate::memory::pool::info(block.cast());
-        crate::memory::pool::ExFreePool(block);
+        crate::memory::pool::free_checked(block);
         if labelled.map(|(_, tag)| tag) != Some(u32::from_le_bytes(*b"None")) {
             return Err("ExAllocatePool did not allocate under the tag None");
         }

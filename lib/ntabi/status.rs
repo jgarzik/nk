@@ -23,9 +23,12 @@ pub const STATUS_PENDING: NTSTATUS = 0x103;
 pub const STATUS_REPARSE: NTSTATUS = 0x104;
 pub const STATUS_MORE_ENTRIES: NTSTATUS = 0x105;
 pub const STATUS_NOT_ALL_ASSIGNED: NTSTATUS = 0x106;
+pub const STATUS_SOME_NOT_MAPPED: NTSTATUS = 0x107;
 pub const STATUS_NOTIFY_CLEANUP: NTSTATUS = 0x10B;
 pub const STATUS_NOTIFY_ENUM_DIR: NTSTATUS = 0x10C;
 pub const STATUS_OBJECT_NAME_EXISTS: NTSTATUS = 0x4000_0000;
+pub const STATUS_WAS_LOCKED: NTSTATUS = 0x4000_0017;
+pub const STATUS_NO_MATCH: NTSTATUS = err(0xC000_0272);
 pub const STATUS_DATATYPE_MISALIGNMENT: NTSTATUS = err(0x8000_0002);
 pub const STATUS_BUFFER_OVERFLOW: NTSTATUS = err(0x8000_0005);
 pub const STATUS_NO_MORE_ENTRIES: NTSTATUS = err(0x8000_001A);
@@ -243,6 +246,10 @@ pub const STATUS_UNEXPECTED_MM_EXTEND_ERR: NTSTATUS = err(0xC000_00EC);
 pub const STATUS_CACHE_MANAGER_CALLBACK_NEEDED: NTSTATUS = err(0xC000_A008);
 /// Page in cache is locked and cannot be purged (informational success).
 pub const STATUS_CACHE_PAGE_LOCKED: NTSTATUS = 0x0000_0115;
+/// The requested object, callback, or ETW notification event is already registered.
+pub const STATUS_ALREADY_REGISTERED: NTSTATUS = err(0xC000_0718);
+/// The registry has reached its maximum configured quota size.
+pub const STATUS_REGISTRY_QUOTA_LIMIT: NTSTATUS = err(0xC000_0256);
 
 /// A non-negative `NTSTATUS` (`NT_SUCCESS(status)` — Success or Informational
 /// band, `0x0000_0000..=0x7FFF_FFFF`).

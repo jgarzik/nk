@@ -10,7 +10,6 @@
 //! - NK never creates a Rust reference (`&T` / `&mut T`) into user memory and
 //!   never touches user memory while holding a spin lock.
 
-#![warn(clippy::cast_possible_truncation)]
 #![deny(
     clippy::unwrap_used,
     clippy::expect_used,

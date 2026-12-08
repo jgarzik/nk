@@ -16,10 +16,11 @@ use crate::memory::pool::{self, PoolBox};
 use alloc::vec::Vec;
 use core::ffi::c_void;
 use nk_ntabi::status::{NTSTATUS, nt_success};
+use nk_rtl::heap::{ALIGN, AllocAction, RegionSpans, align_up};
 
 const HEAP_ZERO_MEMORY: u32 = 0x0000_0008;
 const HEAP_TAG: u32 = u32::from_le_bytes(*b"HpNK");
-const ALIGN: usize = 16;
+const HEAP_MAGIC: u64 = 0x4E4B_4845_4150_4D47;
 
 type CommitRoutine = unsafe extern "C" fn(
     base: *mut c_void,
@@ -44,24 +45,10 @@ struct RtlHeapParametersPrefix {
     commit_routine: DriverFn<CommitRoutine>,
 }
 
-struct FreeSpan {
-    offset: usize,
-    size: usize,
-}
-
-struct AllocSpan {
-    offset: usize,
-    size: usize,
-}
-
 struct RegionHeap {
     base: usize,
-    reserved: usize,
-    committed: usize,
-    cursor: usize,
     commit_routine: DriverFn<CommitRoutine>,
-    free_list: Vec<FreeSpan>,
-    live: Vec<AllocSpan>,
+    spans: RegionSpans,
 }
 
 enum HeapBacking {
@@ -70,6 +57,7 @@ enum HeapBacking {
 }
 
 struct KernelHeap {
+    magic: u64,
     flags: u32,
     backing: PushLock<HeapBacking>,
 }
@@ -96,51 +84,40 @@ pub(crate) fn tear_down_session_heaps(heaps: &PushLock<Vec<(usize, usize)>>) {
     }
 }
 
-fn lookup_heap(
+/// Resolve `heap_handle` to a validated live [`KernelHeap`] pointer, checking
+/// session/global region-heap tables first and validating pool-backed handles
+/// against the pool allocator table and [`HEAP_MAGIC`].
+///
+/// # Safety
+/// `heap_handle` is not concurrently destroyed while the returned pointer is used.
+unsafe fn lookup_heap(
     heap_handle: *mut c_void,
     sess: Option<&crate::process::session::SessionRef>,
-) -> *const KernelHeap {
+) -> Option<*const KernelHeap> {
+    if heap_handle.is_null() {
+        return None;
+    }
     let addr = heap_handle.addr();
     if crate::memory::session::is_session_address(addr as u64)
         && let Some(s) = sess
     {
         let table = s.region_heaps.read();
         if let Some(&(_, meta)) = table.iter().find(|&&(base, _)| base == addr) {
-            return core::ptr::with_exposed_provenance(meta);
+            return Some(core::ptr::with_exposed_provenance(meta));
         }
     }
     let table = GLOBAL_REGION_HEAPS.read();
     if let Some(&(_, meta)) = table.iter().find(|&&(base, _)| base == addr) {
-        return core::ptr::with_exposed_provenance(meta);
+        return Some(core::ptr::with_exposed_provenance(meta));
     }
-    heap_handle.cast::<KernelHeap>()
-}
-
-/// Insert `[offset, offset + size)` into `free_list`, coalescing with any
-/// adjacent free spans so repeated alloc/free cycles do not fragment unboundedly.
-fn insert_free_span_coalesced(free_list: &mut Vec<FreeSpan>, mut offset: usize, mut size: usize) {
-    let mut i = 0;
-    while i < free_list.len() {
-        let f_offset = free_list[i].offset;
-        let f_size = free_list[i].size;
-        if f_offset.checked_add(f_size) == Some(offset) {
-            offset = f_offset;
-            size += f_size;
-            free_list.swap_remove(i);
-        } else if offset.checked_add(size) == Some(f_offset) {
-            size += f_size;
-            free_list.swap_remove(i);
-        } else {
-            i += 1;
-        }
+    if pool::info(heap_handle.cast()) != Some((size_of::<KernelHeap>(), HEAP_TAG)) {
+        return None;
     }
-    if free_list.try_reserve(1).is_ok() {
-        free_list.push(FreeSpan { offset, size });
-    }
-}
-
-fn align_up(v: usize, a: usize) -> Option<usize> {
-    v.checked_next_multiple_of(a)
+    let candidate = heap_handle.cast::<KernelHeap>();
+    // SAFETY: `pool::info` confirmed `candidate` is a live `HEAP_TAG` pool block
+    // of exact size `size_of::<KernelHeap>()`.
+    let magic = unsafe { (&raw const (*candidate).magic).read() };
+    (magic == HEAP_MAGIC).then_some(candidate)
 }
 
 /// [`RtlCreateHeap`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtlcreateheap):
@@ -205,18 +182,15 @@ pub(crate) unsafe extern "C" fn RtlCreateHeap(
         let cursor = 0x100usize.min(reserved);
         HeapBacking::Region(RegionHeap {
             base: heap_base.addr(),
-            reserved,
-            committed,
-            cursor,
             commit_routine,
-            free_list: Vec::new(),
-            live: Vec::new(),
+            spans: RegionSpans::new(reserved, committed, cursor, commit_routine.addr().is_some()),
         })
     };
 
     let Ok(heap) = PoolBox::try_new(
         HEAP_TAG,
         KernelHeap {
+            magic: HEAP_MAGIC,
             flags,
             backing: PushLock::ranked(
                 crate::executive::pushlock::PassiveRank::HeapBacking,
@@ -276,8 +250,13 @@ pub(crate) unsafe extern "C" fn RtlAllocateHeap(
         .then(crate::process::session::current_session_ref)
         .flatten();
     crate::kcore::seh::drop_on_unwind(sess, |sess| {
-        // SAFETY: per the contract; `sess` pins the session if `heap_handle` is in session space.
-        let heap = unsafe { &*lookup_heap(heap_handle, sess.as_ref()) };
+        // SAFETY: `lookup_heap` validates pool/region membership and magic; `sess`
+        // pins session-space heaps across the call.
+        let Some(heap_ptr) = (unsafe { lookup_heap(heap_handle, sess.as_ref()) }) else {
+            return core::ptr::null_mut();
+        };
+        // SAFETY: `heap_ptr` is a validated live `KernelHeap`.
+        let heap = unsafe { &*heap_ptr };
         let zero = ((heap.flags | flags) & HEAP_ZERO_MEMORY) != 0;
         let Some(alloc_size) = align_up(size.max(1), ALIGN) else {
             return core::ptr::null_mut();
@@ -309,81 +288,27 @@ pub(crate) unsafe extern "C" fn RtlAllocateHeap(
                         }
                         Step::Done(ptr.cast())
                     }
-                    HeapBacking::Region(reg) => {
-                        // 1. Check free list (first-fit).
-                        if let Some(pos) = reg.free_list.iter().position(|f| f.size >= alloc_size) {
-                            if reg.live.try_reserve(1).is_err() {
-                                return core::ptr::null_mut();
-                            }
-                            let span = reg.free_list.swap_remove(pos);
-                            if span.size > alloc_size {
-                                insert_free_span_coalesced(
-                                    &mut reg.free_list,
-                                    span.offset + alloc_size,
-                                    span.size - alloc_size,
-                                );
-                            }
-                            reg.live.push(AllocSpan {
-                                offset: span.offset,
-                                size: alloc_size,
-                            });
-                            let ptr = core::ptr::with_exposed_provenance_mut::<u8>(
-                                reg.base + span.offset,
-                            );
+                    HeapBacking::Region(reg) => match reg.spans.try_alloc(alloc_size) {
+                        AllocAction::Allocated(offset) => {
+                            let ptr =
+                                core::ptr::with_exposed_provenance_mut::<u8>(reg.base + offset);
                             if zero {
                                 // SAFETY: `[base+offset, base+offset+alloc_size)` is committed.
                                 unsafe { ptr.write_bytes(0, alloc_size) };
                             }
                             Step::Done(ptr.cast())
-                        } else {
-                            // 2. Bump from cursor; commit if crossing `committed`.
-                            let Some(offset) = align_up(reg.cursor, ALIGN) else {
-                                return core::ptr::null_mut();
-                            };
-                            let Some(end) = offset.checked_add(alloc_size) else {
-                                return core::ptr::null_mut();
-                            };
-                            if end > reg.reserved {
-                                return core::ptr::null_mut();
-                            }
-                            let need_commit = if end > reg.committed {
-                                let new_committed = align_up(end, 0x1000)
-                                    .map_or(reg.reserved, |n| n.min(reg.reserved));
-                                if reg.commit_routine.addr().is_some() {
-                                    Some(Step::Commit {
-                                        commit_fn: reg.commit_routine,
-                                        base_addr: reg.base,
-                                        old_committed: reg.committed,
-                                        new_committed,
-                                    })
-                                } else {
-                                    reg.committed = new_committed;
-                                    None
-                                }
-                            } else {
-                                None
-                            };
-                            if let Some(commit_step) = need_commit {
-                                commit_step
-                            } else {
-                                if reg.live.try_reserve(1).is_err() {
-                                    return core::ptr::null_mut();
-                                }
-                                reg.cursor = end;
-                                reg.live.push(AllocSpan {
-                                    offset,
-                                    size: alloc_size,
-                                });
-                                let ptr =
-                                    core::ptr::with_exposed_provenance_mut::<u8>(reg.base + offset);
-                                if zero {
-                                    // SAFETY: `[base+offset, base+offset+alloc_size)` is committed.
-                                    unsafe { ptr.write_bytes(0, alloc_size) };
-                                }
-                                Step::Done(ptr.cast())
-                            }
                         }
-                    }
+                        AllocAction::NeedCommit {
+                            old_committed,
+                            new_committed,
+                        } => Step::Commit {
+                            commit_fn: reg.commit_routine,
+                            base_addr: reg.base,
+                            old_committed,
+                            new_committed,
+                        },
+                        AllocAction::OutOfMemory => return core::ptr::null_mut(),
+                    },
                 }
             };
             match step {
@@ -414,10 +339,8 @@ pub(crate) unsafe extern "C" fn RtlAllocateHeap(
                         return core::ptr::null_mut();
                     }
                     let mut guard = heap.backing.lock();
-                    if let HeapBacking::Region(reg) = &mut *guard
-                        && new_committed > reg.committed
-                    {
-                        reg.committed = new_committed;
+                    if let HeapBacking::Region(reg) = &mut *guard {
+                        reg.spans.note_committed(new_committed);
                     }
                 }
             }
@@ -445,8 +368,13 @@ pub(crate) unsafe extern "C" fn RtlFreeHeap(
     let _sess = crate::memory::session::is_session_address(heap_handle.addr() as u64)
         .then(crate::process::session::current_session_ref)
         .flatten();
-    // SAFETY: per the contract; `_sess` pins the session if `heap_handle` is in session space.
-    let heap = unsafe { &*lookup_heap(heap_handle, _sess.as_ref()) };
+    // SAFETY: `lookup_heap` validates pool/region membership and magic; `_sess`
+    // pins session-space heaps across the call.
+    let Some(heap_ptr) = (unsafe { lookup_heap(heap_handle, _sess.as_ref()) }) else {
+        return 0;
+    };
+    // SAFETY: `heap_ptr` is a validated live `KernelHeap`.
+    let heap = unsafe { &*heap_ptr };
     let mut guard = heap.backing.lock();
     match &mut *guard {
         HeapBacking::Pool(ptrs) => {
@@ -460,17 +388,10 @@ pub(crate) unsafe extern "C" fn RtlFreeHeap(
         }
         HeapBacking::Region(reg) => {
             let addr = base_address.addr();
-            if addr < reg.base || addr >= reg.base + reg.reserved {
+            let Some(offset) = addr.checked_sub(reg.base) else {
                 return 0;
-            }
-            let offset = addr - reg.base;
-            if let Some(pos) = reg.live.iter().position(|a| a.offset == offset) {
-                let span = reg.live.swap_remove(pos);
-                insert_free_span_coalesced(&mut reg.free_list, span.offset, span.size);
-                1
-            } else {
-                1
-            }
+            };
+            u8::from(reg.spans.free_offset(offset))
         }
     }
 }
@@ -499,21 +420,30 @@ pub(crate) unsafe extern "C" fn RtlDestroyHeap(heap_handle: *mut c_void) -> *mut
                 found = Some(core::ptr::with_exposed_provenance_mut::<KernelHeap>(m));
             }
         }
-        found.unwrap_or_else(|| {
+        found.or_else(|| {
             let mut table = GLOBAL_REGION_HEAPS.lock();
             if let Some(pos) = table.iter().position(|&(base, _)| base == addr) {
                 let (_, m) = table.swap_remove(pos);
                 if table.is_empty() {
                     table.shrink_to_fit();
                 }
-                core::ptr::with_exposed_provenance_mut::<KernelHeap>(m)
+                Some(core::ptr::with_exposed_provenance_mut::<KernelHeap>(m))
+            } else if pool::info(heap_handle.cast()) == Some((size_of::<KernelHeap>(), HEAP_TAG)) {
+                let candidate = heap_handle.cast::<KernelHeap>();
+                // SAFETY: `pool::info` confirmed live `HEAP_TAG` allocation of `KernelHeap`.
+                let magic = unsafe { (&raw const (*candidate).magic).read() };
+                (magic == HEAP_MAGIC).then_some(candidate)
             } else {
-                heap_handle.cast::<KernelHeap>()
+                None
             }
         })
     };
-    // SAFETY: allocated via `PoolBox::into_raw` in `RtlCreateHeap`.
-    let heap = unsafe { PoolBox::from_raw(meta) };
+    let Some(meta) = meta else {
+        return heap_handle;
+    };
+    // SAFETY: validated `PoolBox<KernelHeap>` allocated via `PoolBox::into_raw` in `RtlCreateHeap`.
+    let mut heap = unsafe { PoolBox::from_raw(meta) };
+    heap.magic = 0;
     let ptrs = {
         let mut guard = heap.backing.lock();
         if let HeapBacking::Pool(ref mut v) = *guard {

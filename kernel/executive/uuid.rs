@@ -211,6 +211,10 @@ mod embedded_tests {
         if times.windows(2).any(|pair| pair[0] == pair[1]) {
             return Err("two UUIDs were given the same time");
         }
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "fixed test array length fits in u32"
+        )]
         Ok(times.len() as u32)
     }
 }

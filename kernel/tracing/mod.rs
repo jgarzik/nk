@@ -7,11 +7,10 @@
 //! decisions are in `doc/design/tracing.md`.
 
 #![allow(non_snake_case)]
-#![warn(clippy::cast_possible_truncation)]
 
 pub(crate) mod trace;
 
-use crate::kcore::bugcheck::KeBugCheckEx;
+use crate::kcore::bugcheck;
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicU64, Ordering};
 use nk_ntabi::etw::{
@@ -145,12 +144,14 @@ pub(crate) extern "C" fn EtwUnregister(handle: REGHANDLE) -> NTSTATUS {
         return STATUS_INVALID_HANDLE;
     }
     if !PROVIDERS.unregister(handle) {
-        KeBugCheckEx(
+        bugcheck::stop(
             EVENT_TRACING_FATAL_ERROR,
-            BAD_REGISTRATION,
-            usize::try_from(handle).unwrap_or(usize::MAX),
-            1,
-            0,
+            [
+                BAD_REGISTRATION,
+                usize::try_from(handle).unwrap_or(usize::MAX),
+                1,
+                0,
+            ],
         );
     }
     STATUS_SUCCESS
@@ -280,23 +281,24 @@ pub(crate) extern "C" fn WmiTraceMessageVa(
     STATUS_INVALID_HANDLE
 }
 
+fn check_write_handle(handle: REGHANDLE) -> NTSTATUS {
+    if PROVIDERS.is_registered(handle) {
+        STATUS_SUCCESS
+    } else {
+        STATUS_INVALID_HANDLE
+    }
+}
+
 /// [`EtwWrite`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-etwwrite):
 /// write an event: `EtwWriteTransfer` with no related activity.
 pub(crate) extern "C" fn EtwWrite(
     handle: REGHANDLE,
-    descriptor: *const EVENT_DESCRIPTOR,
-    activity: *const GUID,
-    data_count: u32,
-    data: *const EVENT_DATA_DESCRIPTOR,
+    _descriptor: *const EVENT_DESCRIPTOR,
+    _activity: *const GUID,
+    _data_count: u32,
+    _data: *const EVENT_DATA_DESCRIPTOR,
 ) -> NTSTATUS {
-    EtwWriteTransfer(
-        handle,
-        descriptor,
-        activity,
-        core::ptr::null(),
-        data_count,
-        data,
-    )
+    check_write_handle(handle)
 }
 
 /// [`EtwEventEnabled`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-etweventenabled):

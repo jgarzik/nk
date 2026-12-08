@@ -275,43 +275,42 @@ pub(crate) unsafe extern "C" fn ExRegisterCallback(
     callback_context: *mut c_void,
 ) -> *mut Registration {
     let callback = callback_object;
-    let registration = pool::alloc(size_of::<Registration>(), TAG).cast::<Registration>();
-    if registration.is_null() {
+    let Ok(mut reg_box) = pool::PoolBox::try_new(
+        TAG,
+        Registration {
+            links: LIST_ENTRY {
+                Flink: core::ptr::null_mut(),
+                Blink: core::ptr::null_mut(),
+            },
+            callback,
+            function: callback_function.addr(),
+            context: callback_context.addr(),
+            busy: 0,
+            leaving: core::ptr::null_mut(),
+        },
+    ) else {
         return core::ptr::null_mut();
-    }
-    // SAFETY: per the contract; the block is fresh, and the list is
-    // changed under its lock.
-    let registered = unsafe {
-        object::reference(callback.cast());
-        let head = (*callback).registrations.as_ptr();
+    };
+    // SAFETY: caller guarantees `callback` is a live `Callback` object.
+    let cb_ref = unsafe { object::ObRef::<Callback>::new_typed(callback) };
+    let registered = {
+        let head = cb_ref.registrations.as_ptr();
         let _lock = LOCK.lock();
-        let last = (&raw const (*head).Blink).read();
-        if last != head && !(&raw const (*callback).allow_multiple).read() {
+        // SAFETY: `head` is an initialized circular `LIST_ENTRY` guarded by `LOCK`.
+        let last = unsafe { (&raw const (*head).Blink).read() };
+        if last != head && !cb_ref.allow_multiple {
             false
         } else {
-            registration.write(Registration {
-                links: LIST_ENTRY {
-                    Flink: head,
-                    Blink: last,
-                },
-                callback,
-                function: callback_function.addr(),
-                context: callback_context.addr(),
-                busy: 0,
-                leaving: core::ptr::null_mut(),
-            });
-            (&raw mut (*last).Flink).write(registration.cast());
-            (&raw mut (*head).Blink).write(registration.cast());
+            let reg_ptr = core::ptr::from_mut(&mut *reg_box);
+            // SAFETY: `head` is valid under `LOCK`; `reg_ptr` is unlinked and uniquely owned.
+            unsafe { super::list::insert_tail(head, reg_ptr.cast()) };
             true
         }
     };
     if registered {
-        return registration;
-    }
-    // SAFETY: the reference and the block taken above.
-    unsafe {
-        object::dereference(callback.cast());
-        pool::ExFreePoolWithTag(registration.cast(), TAG);
+        // Transfer both the OB reference and the `PoolBox` to the registration handle.
+        let _ = cb_ref.into_typed_raw();
+        return reg_box.into_raw();
     }
     core::ptr::null_mut()
 }
@@ -335,9 +334,7 @@ pub(crate) unsafe extern "C" fn ExUnregisterCallback(callback_registration: *mut
             {
                 let _lock = LOCK.lock();
                 if (&raw const (*registration).busy).read() == 0 {
-                    let LIST_ENTRY { Flink, Blink } = (&raw const (*registration).links).read();
-                    (&raw mut (*Blink).Flink).write(Flink);
-                    (&raw mut (*Flink).Blink).write(Blink);
+                    super::list::remove_entry(&raw mut (*registration).links);
                     break;
                 }
                 // The frame stays until the last call under way sets
@@ -348,7 +345,7 @@ pub(crate) unsafe extern "C" fn ExUnregisterCallback(callback_registration: *mut
             wait::wait(Some(event.cast()), None);
         }
         object::dereference((&raw const (*registration).callback).read().cast());
-        pool::ExFreePoolWithTag(registration.cast(), TAG);
+        drop(pool::PoolBox::from_raw(registration));
     }
 }
 
@@ -390,29 +387,17 @@ unsafe fn abandoned(registration: *mut c_void) {
     }
 }
 
-/// [`ExNotifyCallback`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exnotifycallback):
-/// call every routine registered with the object, oldest first, each
-/// with its own context and these two arguments, at the caller's IRQL.
-///
-/// # Safety
-/// `callback_object` is null or a callback object the caller holds a
-/// reference to.
-pub(crate) unsafe extern "C" fn ExNotifyCallback(
-    callback_object: *mut Callback,
-    argument1: *mut c_void,
-    argument2: *mut c_void,
-) {
-    if callback_object.is_null() {
-        return;
-    }
-    let callback = callback_object;
+/// Notify every routine registered with `callback` (`argument1`,
+/// `argument2`), oldest first, at the caller's IRQL.
+pub(crate) fn notify(callback: &Callback, argument1: usize, argument2: usize) {
     // An event owed to a thread unregistering, set at the next moment
     // the lock is not held.
     let mut owed = core::ptr::null_mut::<KEVENT>();
-    // SAFETY: per the contract. A registration counted busy stays in
-    // the list, so the walk goes on from it once its routine returns.
+    let head = callback.registrations.as_ptr();
+    // SAFETY: `callback` is a live `CALLBACK_TYPE` object; `LOCK` guards the
+    // registration list, and a registration counted busy stays in the list
+    // across the unlocked driver call.
     unsafe {
-        let head = (*callback).registrations.as_ptr();
         let mut lock = LOCK.lock();
         let mut at = (&raw const (*head).Flink).read();
         while at != head {
@@ -431,7 +416,7 @@ pub(crate) unsafe extern "C" fn ExNotifyCallback(
                 // same.
                 seh::call(
                     function,
-                    [context, argument1.addr(), argument2.addr(), 0],
+                    [context, argument1, argument2, 0],
                     &Guard::Undo {
                         undo: abandoned,
                         context: registration.cast(),
@@ -447,6 +432,29 @@ pub(crate) unsafe extern "C" fn ExNotifyCallback(
             wait::set_event_raw(owed, 0);
         }
     }
+}
+
+/// [`ExNotifyCallback`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exnotifycallback):
+/// call every routine registered with the object, oldest first, each
+/// with its own context and these two arguments, at the caller's IRQL.
+///
+/// # Safety
+/// `callback_object` is null or a callback object the caller holds a
+/// reference to.
+pub(crate) unsafe extern "C" fn ExNotifyCallback(
+    callback_object: *mut Callback,
+    argument1: *mut c_void,
+    argument2: *mut c_void,
+) {
+    if callback_object.is_null() {
+        return;
+    }
+    // SAFETY: per the contract, `callback_object` is a live `Callback` (`SafeBody`).
+    notify(
+        unsafe { &*callback_object },
+        argument1.addr(),
+        argument2.addr(),
+    );
 }
 
 #[cfg(feature = "selftest")]
@@ -471,18 +479,30 @@ pub(crate) fn self_test() -> Result<u32, &'static str> {
     use nk_ntabi::io::UNICODE_STRING;
     let none = core::ptr::null_mut::<c_void>();
     let number = |n: usize| core::ptr::without_provenance_mut::<c_void>(n);
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "OBJECT_ATTRIBUTES fits in u32"
+    )]
+    let attr_len = size_of::<OBJECT_ATTRIBUTES>() as u32;
     let attributes = |name: *const UNICODE_STRING| OBJECT_ATTRIBUTES {
-        Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+        Length: attr_len,
         RootDirectory: none,
         ObjectName: name,
         Attributes: 0x40,
         SecurityDescriptor: none,
         SecurityQualityOfService: none,
     };
-    let counted = |text: &mut [u16]| UNICODE_STRING {
-        Length: (text.len() * 2) as u16,
-        MaximumLength: (text.len() * 2) as u16,
-        Buffer: text.as_mut_ptr(),
+    let counted = |text: &mut [u16]| {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "test names are short UTF-16 literals"
+        )]
+        let byte_len = (text.len() * 2) as u16;
+        UNICODE_STRING {
+            Length: byte_len,
+            MaximumLength: byte_len,
+            Buffer: text.as_mut_ptr(),
+        }
     };
     TALLY.store(0, Ordering::Release);
     // `ExCreateCallback` with attributes that name `name`, or nothing.

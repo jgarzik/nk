@@ -187,7 +187,7 @@ pub(crate) fn get_or_create_power_setting_state(
 }
 
 fn caller_pid() -> u64 {
-    crate::process::process::PsGetCurrentProcessId() as u64
+    crate::process::process::current_pid() as u64
 }
 
 /// Windows WNF write access right (`WNF_STATE_NAME_WRITE_DATA`) checked against
@@ -407,6 +407,10 @@ pub(crate) fn query_wnf_state_data(
         change_stamp.write_opt(stamp)?;
         if !buffer_size.is_null() {
             let cap = buffer.len_checked()?;
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "WNF payload is capped at MAX_WNF_DATA_SIZE (4 KiB)"
+            )]
             buffer_size.write(data.len() as u32)?;
             if cap < data.len() {
                 return Err(nk_ntabi::nt_err!(STATUS_BUFFER_TOO_SMALL));
@@ -459,18 +463,18 @@ pub(crate) unsafe extern "C" fn ExSubscribeWnfStateChange(
         );
         return STATUS_OBJECT_NAME_NOT_FOUND;
     }
-    let block = pool::alloc(size_of::<Subscription>(), TAG_WNF).cast::<Subscription>();
-    if block.is_null() {
-        return STATUS_INSUFFICIENT_RESOURCES;
-    }
-    // SAFETY: freshly allocated block; `subscription` checked non-null.
-    unsafe {
-        block.write(Subscription {
+    let Ok(block) = pool::PoolBox::try_new(
+        TAG_WNF,
+        Subscription {
             magic: SUB_MAGIC,
             state_name: name,
-        });
-        subscription.write_unaligned(block.cast());
-    }
+        },
+    ) else {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    };
+    let raw = block.into_raw();
+    // SAFETY: `subscription` checked non-null per caller contract.
+    unsafe { subscription.write_unaligned(raw.cast()) };
     STATUS_SUCCESS
 }
 
@@ -490,17 +494,16 @@ pub(crate) unsafe extern "C" fn ExUnsubscribeWnfStateChange(subscription: *mut c
             "ExUnsubscribeWnfStateChange: {subscription:p} is not a WNF subscription"
         ));
     }
-    // SAFETY: validated live pool allocation of `Subscription`.
-    let magic = unsafe { (&raw const (*subscription.cast::<Subscription>()).magic).read() };
-    if magic != SUB_MAGIC {
+    // SAFETY: validated live `PoolBox<Subscription>` owned exclusively by this unsubscribe.
+    let mut sub = unsafe { pool::PoolBox::from_raw(subscription.cast::<Subscription>()) };
+    if sub.magic != SUB_MAGIC {
+        let _ = sub.into_raw();
         crate::debug::bugcheck(format_args!(
             "ExUnsubscribeWnfStateChange: {subscription:p} is not a WNF subscription"
         ));
     }
-    // SAFETY: invalidate magic before freeing.
-    unsafe { (&raw mut (*subscription.cast::<Subscription>()).magic).write(0) };
-    // SAFETY: pool block is uniquely owned and no longer referenced.
-    unsafe { pool::free(subscription.cast()) }.ok();
+    sub.magic = 0;
+    drop(sub);
 }
 
 /// `ExQueryWnfStateData` (undocumented): read the data of a subscribed WNF
@@ -1014,15 +1017,25 @@ pub(crate) fn get_complete_wnf_state_subscription(
             }
         }
     };
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "WNF payload is capped at MAX_WNF_DATA_SIZE (4 KiB)"
+    )]
+    let state_data_size = data.len() as u32;
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "WnfDeliveryDescriptor is 48 bytes"
+    )]
+    const DESC_SIZE: u32 = size_of::<WnfDeliveryDescriptor>() as u32;
     let desc = WnfDeliveryDescriptor {
         subscription_id: sub_id,
         state_name,
         change_stamp,
-        state_data_size: data.len() as u32,
+        state_data_size,
         event_mask,
         type_id,
         state_data_offset: if fits && !data.is_empty() {
-            size_of::<WnfDeliveryDescriptor>() as u32
+            DESC_SIZE
         } else {
             0
         },

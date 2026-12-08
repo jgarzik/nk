@@ -3,4 +3,4 @@
 scenario: x86_64
 fails: wmi.event
 file: kernel/io/wmi.rs
-remove:     unsafe { pool::ExFreePoolWithTag(event, 0) };
+remove:     unsafe { pool::free_checked(event) };

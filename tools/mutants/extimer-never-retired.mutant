@@ -3,4 +3,4 @@
 scenario: x86_64
 fails: ex.timer.delete
 file: kernel/executive/timer.rs
-remove:         work::ExQueueWorkItem(item, DELAYED_WORK_QUEUE);
+remove:         work::queue_raw(item, DELAYED_WORK_QUEUE);

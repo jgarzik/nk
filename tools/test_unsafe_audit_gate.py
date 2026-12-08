@@ -620,6 +620,36 @@ class UnsafeAuditGateTests(unittest.TestCase):
             prod, _ = gate.measure_metrics(repo)
             self.assertEqual(prod["foo"]["ignored_user_params"], 3)
 
+    def test_interior_export_calls_counts_prod_and_skips_defs_and_export_dir(self) -> None:
+        with scratch_dir() as tmp:
+            repo = make_repo(
+                pathlib.Path(tmp),
+                {
+                    "kernel/export/defs/sample.exp": (
+                        "impl safe PsGetCurrentProcessId() -> usize => process::process::PsGetCurrentProcessId\n"
+                        "impl unsafe ExFreePoolWithTag(*mut u8, u32) => memory::pool::ExFreePoolWithTag\n"
+                        "impl svc ZwClose => syscall::zw_export::ZwClose\n"
+                    ),
+                    "kernel/export/shims.rs": (
+                        "pub(super) extern \"C\" fn PsGetCurrentProcessId() -> usize { 0 }\n"
+                    ),
+                    "kernel/foo/caller.rs": (
+                        "pub extern \"C\" fn PsGetCurrentProcessId() -> usize { 0 }\n"
+                        "fn interior() {\n"
+                        "    let _ = PsGetCurrentProcessId();\n"
+                        "    unsafe { crate::memory::pool::ExFreePoolWithTag(core::ptr::null_mut(), 0) };\n"
+                        "    // PsGetCurrentProcessId() in comment is ignored\n"
+                        "    let _ = x.PsGetCurrentProcessId();\n"
+                        "}\n"
+                        "#[cfg(feature = \"selftest\")]\n"
+                        "fn test_only() { let _ = PsGetCurrentProcessId(); }\n"
+                    ),
+                },
+            )
+            prod, _ = gate.measure_metrics(repo)
+            self.assertEqual(prod["foo"]["interior_export_calls"], 2)
+            self.assertEqual(prod["export"]["interior_export_calls"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

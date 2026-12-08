@@ -7,7 +7,7 @@
 use super::device::{DevPtr, IoMethod};
 use super::irp::{FreshIrp, SyncSendOpts};
 use super::mdl::IoLockedMdl;
-use crate::memory::pool::ExAllocatePoolWithTag;
+use crate::memory::pool;
 use crate::syscall::capture::PreviousMode;
 use alloc::boxed::Box;
 use alloc::vec;
@@ -211,7 +211,7 @@ pub(crate) unsafe extern "C" fn IoReadPartitionTableEx(
     };
 
     // Pool allocation freed by the caller with `ExFreePool`.
-    let out = ExAllocatePoolWithTag(0 /* NonPagedPool */, layout.len(), TAG_PARTITION);
+    let out = pool::alloc_with_tag(0 /* NonPagedPool */, layout.len(), TAG_PARTITION);
     if out.is_null() {
         return STATUS_INSUFFICIENT_RESOURCES;
     }

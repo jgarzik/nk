@@ -59,6 +59,7 @@ PROD_METRICS = (
     "ignored_user_params",
     "atomics",
     "seq_cst",
+    "interior_export_calls",
 )
 
 SELFTEST_METRICS = (
@@ -177,6 +178,8 @@ SEQCST_PARTNER_RE = re.compile(
 MD_HEADING_RE = re.compile(r"(?m)^#{1,6}\s+(.+?)\s*$")
 PER_CONTRACT_RE = re.compile(r"per the contract", re.IGNORECASE)
 PROVENANCE_RE = re.compile(r"\b(?:expose|with_exposed|without)_provenance(?:_mut)?\b")
+EXPORT_CALL_RE = re.compile(r"\b([A-Z][A-Za-z0-9_]+)\s*\(")
+EXPORT_CALL_SKIP_PREFIX_RE = re.compile(r"(?:\.|(?:^|\s)(?:fn|struct|enum))\s*$")
 REVIEW_ID_TAG_RE = re.compile(
     r"\b(?:ARCH|SEC|IO|SVC|KE|OB|MM|PS|PSSE|TM|CM|ETW|ALPC|FSCC|FSRTL|EXRTL|"
     r"PNP|PO|UB|ATOM|SEH|WHEA|PROTO|TOOL|ABI|PROC|SELFTEST|SYS|LIB|EXP|CC|"
@@ -661,6 +664,46 @@ def subsystem_of(rel_path: pathlib.Path) -> str:
     return "root"
 
 
+def load_exported_fn_names(repo: pathlib.Path) -> set[str]:
+    """Load PascalCase NT export target names from `kernel/export/defs/*.exp`.
+
+    Excludes `syscall::zw_export::*` and `syscall::nt_export::*`, which are
+    already strictly forbidden outside `kernel/export/` and selftest by
+    `check_no_interior_svc_thunks`.
+    """
+    names: set[str] = set()
+    defs_dir = repo / "kernel" / "export" / "defs"
+    if not defs_dir.exists():
+        return names
+    for path in sorted(defs_dir.glob("*.exp")):
+        for raw_line in path.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=>" not in line:
+                continue
+            rhs = line.split("=>", 1)[1].strip()
+            if rhs.startswith(("syscall::zw_export::", "syscall::nt_export::")):
+                continue
+            fn_name = rhs.split("::")[-1]
+            if fn_name and fn_name[0].isupper():
+                names.add(fn_name)
+    return names
+
+
+def count_interior_export_calls(code: str, exported_names: set[str]) -> int:
+    """Count calls to exported `extern \"C\"` functions in masked production code."""
+    if not exported_names:
+        return 0
+    total = 0
+    for m in EXPORT_CALL_RE.finditer(code):
+        if m.group(1) not in exported_names:
+            continue
+        pre = code[max(0, m.start() - 16) : m.start()]
+        if EXPORT_CALL_SKIP_PREFIX_RE.search(pre):
+            continue
+        total += 1
+    return total
+
+
 def measure_metrics(
     repo: pathlib.Path,
 ) -> tuple[dict[str, dict[str, int]], dict[str, int]]:
@@ -672,6 +715,7 @@ def measure_metrics(
     kernel_dir = repo / "kernel"
     if not kernel_dir.exists():
         return {}, {k: 0 for k in SELFTEST_METRICS}
+    exported_names = load_exported_fn_names(repo)
 
     for path in sorted(kernel_dir.rglob("*.rs")):
         rel = path.relative_to(repo)
@@ -705,6 +749,10 @@ def measure_metrics(
         atomic_matches = list(ATOMIC_DECL_RE.finditer(code))
         c["atomics"] += len(atomic_matches)
         c["seq_cst"] += len(SEQCST_RE.findall(_mask_use_stmts(code)))
+        if not rel_str.startswith("kernel/export/"):
+            c["interior_export_calls"] += count_interior_export_calls(
+                code, exported_names
+            )
 
         for idx_fn, (m, args, brace, body_end) in enumerate(fn_defs):
             is_unsafe = bool(m.group("unsafe"))

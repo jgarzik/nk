@@ -740,3 +740,30 @@ fn map_into_rejects_out_of_bounds_without_panicking() {
     };
     assert_eq!(truncated_sec.map_into(&mut img), Err(PeError::OutOfBounds));
 }
+
+#[test]
+fn directory_entry_offset_mapped_raw_and_corruption_sweep() {
+    let file = Builder::new().build();
+    assert_eq!(nt_header_offset(&file), Some(0x80));
+    let mapped_reloc = directory_entry_offset(&file, true, DIR_BASERELOC as u16);
+    assert_eq!(mapped_reloc.map(|(off, _)| off), Some(RELOC as usize));
+    let raw_reloc = directory_entry_offset(&file, false, DIR_BASERELOC as u16);
+    assert!(raw_reloc.is_some());
+    // Truncation sweep.
+    for len in 0..=file.len().min(1024) {
+        let _ = nt_header_offset(&file[..len]);
+        let _ = directory_entry_offset(&file[..len], true, DIR_BASERELOC as u16);
+        let _ = directory_entry_offset(&file[..len], false, DIR_BASERELOC as u16);
+    }
+    // Single-byte corruption sweep across headers.
+    let interesting = [0u8, 0x01, 0x0B, 0x02, 0x7F, 0xFF];
+    for pos in 0..file.len().min(512) {
+        for &b in &interesting {
+            let mut mutated = file.clone();
+            mutated[pos] = b;
+            let _ = nt_header_offset(&mutated);
+            let _ = directory_entry_offset(&mutated, true, DIR_BASERELOC as u16);
+            let _ = directory_entry_offset(&mutated, false, DIR_BASERELOC as u16);
+        }
+    }
+}

@@ -361,10 +361,7 @@ fn wake() {
         // SAFETY: `slot` is exclusively owned by this claim until
         // `worker_item` clears its bit in `active_mask`.
         unsafe {
-            crate::executive::work::ExQueueWorkItem(
-                STATICS.items[slot].as_ptr(),
-                CRITICAL_WORK_QUEUE,
-            )
+            crate::executive::work::queue_raw(STATICS.items[slot].as_ptr(), CRITICAL_WORK_QUEUE)
         };
     }
 }

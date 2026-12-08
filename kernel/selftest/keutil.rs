@@ -1,7 +1,7 @@
 //! The kernel core's smaller routines, through the exports: queued spin
 //! locks, guarded mutexes, the processor queries and the precise times.
 
-use crate::kcore::{bugcheck, dpc, irql, kspin, mutex, smp, time, timer, wait};
+use crate::kcore::{dpc, irql, kspin, mutex, smp, time, timer, wait};
 use crate::test::{Group, Report};
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicU32, Ordering};
@@ -110,7 +110,6 @@ fn small_routines() -> Result<(), &'static str> {
     }
     // `KeBugCheck` is `KeBugCheckEx` without parameters: it is exported,
     // and calling it would end the test.
-    let _: extern "C" fn(u32) -> ! = bugcheck::KeBugCheck;
     if crate::export::resolve(b"ntoskrnl.exe", b"KeBugCheck").is_none() {
         return Err("KeBugCheck is not exported");
     }

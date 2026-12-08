@@ -304,6 +304,154 @@ pub fn compare_string(
     lengths
 }
 
+/// Result of streaming UTF-8 <-> UTF-16 conversion (`RtlUTF8ToUnicodeN` /
+/// `RtlUnicodeToUTF8N`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UtfCodecOutcome {
+    /// Total output units/bytes required for the full input.
+    pub needed: usize,
+    /// Output units/bytes actually emitted before hitting capacity (if any).
+    pub written: usize,
+    /// `true` when output exceeded `max_out`.
+    pub overflow: bool,
+    /// `true` when at least one ill-formed sequence was replaced with `U+FFFD`.
+    pub some_not_mapped: bool,
+}
+
+/// Stream UTF-8 bytes supplied in chunks by `read_chunk(&mut buf) -> usize`
+/// (returning 0 at EOF) into UTF-16 code units, emitting up to `max_units`
+/// units via `emit` when `has_dst` is `true` (or sizing only when `false`).
+pub fn utf8_to_utf16(
+    has_dst: bool,
+    max_units: usize,
+    mut read_chunk: impl FnMut(&mut [u8]) -> usize,
+    mut emit: impl FnMut(usize, u16),
+) -> UtfCodecOutcome {
+    let mut written_units = 0usize;
+    let mut needed_units = 0usize;
+    let mut overflow = false;
+    let mut some_not_mapped = false;
+    let mut emit_char = |ch: char| {
+        let mut pair = [0u16; 2];
+        let enc = ch.encode_utf16(&mut pair);
+        needed_units = needed_units.saturating_add(enc.len());
+        if has_dst && !overflow {
+            if written_units.saturating_add(enc.len()) <= max_units {
+                for &u in enc.iter() {
+                    emit(written_units, u);
+                    written_units += 1;
+                }
+            } else {
+                overflow = true;
+            }
+        }
+    };
+    let mut chunk = [0u8; 64];
+    let mut carry = 0usize;
+    let mut eof = false;
+    while !eof || carry > 0 {
+        let take = if eof {
+            0
+        } else {
+            let n = read_chunk(&mut chunk[carry..]);
+            if n == 0 {
+                eof = true;
+            }
+            n
+        };
+        let filled = carry + take;
+        if filled == 0 {
+            break;
+        }
+        let mut pos = 0usize;
+        carry = 0;
+        while pos < filled {
+            match core::str::from_utf8(&chunk[pos..filled]) {
+                Ok(valid) => {
+                    for ch in valid.chars() {
+                        emit_char(ch);
+                    }
+                    pos = filled;
+                }
+                Err(err) => {
+                    let good = err.valid_up_to();
+                    if good > 0 {
+                        if let Ok(valid) = core::str::from_utf8(&chunk[pos..pos + good]) {
+                            for ch in valid.chars() {
+                                emit_char(ch);
+                            }
+                        }
+                        pos += good;
+                    }
+                    match err.error_len() {
+                        Some(bad) => {
+                            some_not_mapped = true;
+                            pos += bad.max(1);
+                            emit_char('\u{FFFD}');
+                        }
+                        None if !eof => {
+                            carry = filled - pos;
+                            chunk.copy_within(pos..filled, 0);
+                            break;
+                        }
+                        None => {
+                            some_not_mapped = true;
+                            pos = filled;
+                            emit_char('\u{FFFD}');
+                        }
+                    }
+                }
+            }
+        }
+    }
+    UtfCodecOutcome {
+        needed: needed_units,
+        written: written_units,
+        overflow,
+        some_not_mapped,
+    }
+}
+
+/// Stream UTF-16 code units from `units` into UTF-8 bytes, emitting up to
+/// `max_bytes` bytes via `emit(offset, bytes)` when `has_dst` is `true`.
+pub fn utf16_to_utf8(
+    has_dst: bool,
+    max_bytes: usize,
+    units: impl Iterator<Item = u16>,
+    mut emit: impl FnMut(usize, &[u8]),
+) -> UtfCodecOutcome {
+    let mut written = 0usize;
+    let mut needed = 0usize;
+    let mut overflow = false;
+    let mut some_not_mapped = false;
+    for res in core::char::decode_utf16(units) {
+        let ch = match res {
+            Ok(c) => c,
+            Err(_) => {
+                some_not_mapped = true;
+                '\u{FFFD}'
+            }
+        };
+        let mut buf = [0u8; 4];
+        let enc = ch.encode_utf8(&mut buf).as_bytes();
+        needed = needed.saturating_add(enc.len());
+        if has_dst && !overflow {
+            if written.saturating_add(enc.len()) <= max_bytes {
+                emit(written, enc);
+                written += enc.len();
+            } else {
+                overflow = true;
+            }
+        }
+    }
+    UtfCodecOutcome {
+        needed,
+        written,
+        overflow,
+        some_not_mapped,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]

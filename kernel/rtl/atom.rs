@@ -10,20 +10,50 @@
 #![allow(non_snake_case)]
 
 use crate::executive::pushlock::PushLock;
-use crate::memory::pool::PoolBox;
+use crate::memory::pool::{self, PoolBox};
 use alloc::vec::Vec;
 use core::ffi::c_void;
 
 const TAG_ATOM: u32 = u32::from_le_bytes(*b"RtAt");
+const ATOM_MAGIC: u64 = 0x4E4B_4154_4F4D_5442;
 use nk_ntabi::status::*;
 use nk_rtl::atom::{
     ATOM_FLAG_PINNED, AddError, AtomTable as CoreAtomTable, DeleteResult, MAX_ATOM_CHARS,
     MIN_STRING_ATOM, parse_integer_atom_addr, parse_integer_atom_str,
 };
 
-#[repr(transparent)]
 struct AtomTable {
+    magic: u64,
     inner: PushLock<CoreAtomTable>,
+}
+
+/// Validate that `handle` points to a live pool-allocated [`AtomTable`] with
+/// intact [`ATOM_MAGIC`].
+///
+/// # Safety
+/// `handle` is not concurrently destroyed by `RtlDestroyAtomTable` while the
+/// returned reference is live.
+unsafe fn validate_table<'a>(handle: *mut c_void) -> Option<&'a AtomTable> {
+    if handle.is_null() {
+        return None;
+    }
+    if handle.cast_const() == core::ptr::from_ref(&GLOBAL_ATOMS).cast() {
+        return Some(&GLOBAL_ATOMS);
+    }
+    let (sz, _) = pool::info(handle.cast())?;
+    if sz != size_of::<AtomTable>() {
+        return None;
+    }
+    let candidate = handle.cast::<AtomTable>();
+    // SAFETY: `pool::info` confirmed `candidate` is a live kernel pool allocation
+    // of exact size `size_of::<AtomTable>()`; verify `magic` via raw read before
+    // forming `&AtomTable` so non-table pool blocks are never aliased as `PushLock`.
+    let magic = unsafe { (&raw const (*candidate).magic).read() };
+    if magic != ATOM_MAGIC {
+        return None;
+    }
+    // SAFETY: validated live `AtomTable` allocation not concurrently destroyed.
+    Some(unsafe { &*candidate })
 }
 
 /// Read a NUL-terminated UTF-16 string up to `MAX_ATOM_CHARS` units.
@@ -104,6 +134,7 @@ pub(crate) unsafe extern "C" fn RtlCreateAtomTableEx(
     let Ok(table) = PoolBox::try_new(
         if tag != 0 { tag } else { TAG_ATOM },
         AtomTable {
+            magic: ATOM_MAGIC,
             inner: PushLock::ranked(
                 crate::executive::pushlock::PassiveRank::AtomTable,
                 CoreAtomTable::new(),
@@ -136,11 +167,17 @@ pub(crate) unsafe extern "C" fn RtlCreateAtomTable(
 /// `atom_table_handle` must be a live handle returned by `RtlCreateAtomTable{,Ex}`
 /// and not used afterwards.
 pub(crate) unsafe extern "C" fn RtlDestroyAtomTable(atom_table_handle: *mut c_void) -> NTSTATUS {
-    if atom_table_handle.is_null() {
+    if atom_table_handle.cast_const() == core::ptr::from_ref(&GLOBAL_ATOMS).cast() {
         return STATUS_INVALID_PARAMETER;
     }
-    // SAFETY: allocated with `PoolBox::into_raw` in `RtlCreateAtomTableEx`.
-    drop(unsafe { PoolBox::from_raw(atom_table_handle.cast::<AtomTable>()) });
+    // SAFETY: exclusive ownership at destroy time; validate pool block and magic first.
+    if unsafe { validate_table(atom_table_handle) }.is_none() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    // SAFETY: validated `PoolBox<AtomTable>` allocated in `RtlCreateAtomTableEx`.
+    let mut table = unsafe { PoolBox::from_raw(atom_table_handle.cast::<AtomTable>()) };
+    table.magic = 0;
+    drop(table);
     STATUS_SUCCESS
 }
 
@@ -171,8 +208,10 @@ pub(crate) unsafe extern "C" fn RtlAddAtomToAtomTableEx(
         return STATUS_INVALID_PARAMETER;
     };
     let added = {
-        // SAFETY: per the contract.
-        let table = unsafe { &*atom_table_handle.cast::<AtomTable>() };
+        // SAFETY: validated live `AtomTable` for the duration of this call.
+        let Some(table) = (unsafe { validate_table(atom_table_handle) }) else {
+            return STATUS_INVALID_HANDLE;
+        };
         let mut inner = table.inner.lock();
         inner.add(name, (flags & ATOM_FLAG_PINNED) != 0)
     };
@@ -231,8 +270,10 @@ pub(crate) unsafe extern "C" fn RtlLookupAtomInAtomTable(
         return STATUS_OBJECT_NAME_INVALID;
     }
     let found = {
-        // SAFETY: per the contract.
-        let table = unsafe { &*atom_table_handle.cast::<AtomTable>() };
+        // SAFETY: validated live `AtomTable` for the duration of this call.
+        let Some(table) = (unsafe { validate_table(atom_table_handle) }) else {
+            return STATUS_INVALID_HANDLE;
+        };
         let inner = table.inner.read();
         inner.lookup(&name)
     };
@@ -260,8 +301,10 @@ pub(crate) unsafe extern "C" fn RtlPinAtomInAtomTable(
     if atom_table_handle.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    // SAFETY: per the contract.
-    let table = unsafe { &*atom_table_handle.cast::<AtomTable>() };
+    // SAFETY: validated live `AtomTable` for the duration of this call.
+    let Some(table) = (unsafe { validate_table(atom_table_handle) }) else {
+        return STATUS_INVALID_HANDLE;
+    };
     let mut inner = table.inner.lock();
     if inner.pin(atom) {
         STATUS_SUCCESS
@@ -281,10 +324,11 @@ pub(crate) unsafe extern "C" fn RtlDeleteAtomFromAtomTable(
     if atom_table_handle.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    // SAFETY: per the contract.
-    let table = unsafe { &*atom_table_handle.cast::<AtomTable>() };
+    // SAFETY: validated live `AtomTable` for the duration of this call.
+    let Some(table) = (unsafe { validate_table(atom_table_handle) }) else {
+        return STATUS_INVALID_HANDLE;
+    };
     let mut inner = table.inner.lock();
-    const STATUS_WAS_LOCKED: NTSTATUS = 0x4000_0017_u32 as NTSTATUS;
     match inner.delete(atom) {
         DeleteResult::Deleted => STATUS_SUCCESS,
         DeleteResult::WasLocked => STATUS_WAS_LOCKED,
@@ -329,8 +373,10 @@ pub(crate) unsafe extern "C" fn RtlQueryAtomInAtomTable(
         }
         (1, 1, 1 + len)
     } else {
-        // SAFETY: per the contract.
-        let table = unsafe { &*atom_table_handle.cast::<AtomTable>() };
+        // SAFETY: validated live `AtomTable` for the duration of this call.
+        let Some(table) = (unsafe { validate_table(atom_table_handle) }) else {
+            return STATUS_INVALID_HANDLE;
+        };
         let inner = table.inner.read();
         let Some(info) = inner.query(atom) else {
             return STATUS_INVALID_HANDLE;
@@ -348,6 +394,10 @@ pub(crate) unsafe extern "C" fn RtlQueryAtomInAtomTable(
         // SAFETY: per the contract.
         unsafe { pin_count.write_unaligned(pc) };
     }
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "atom names are at most 256 UTF-16 units (512 bytes)"
+    )]
     let byte_len = (name.len() * 2) as u32;
     if !atom_name.is_null() {
         if name_length.is_null() {
@@ -368,8 +418,13 @@ pub(crate) unsafe extern "C" fn RtlQueryAtomInAtomTable(
         }
         // SAFETY: NUL terminator fits within `cap_bytes`.
         unsafe { atom_name.add(copy_chars).write_unaligned(0) };
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "copy_chars <= name.len() <= 256"
+        )]
+        let copied_bytes = (copy_chars * 2) as u32;
         // SAFETY: per the contract, `NameLength` receives bytes copied (excluding NUL).
-        unsafe { name_length.write_unaligned((copy_chars * 2) as u32) };
+        unsafe { name_length.write_unaligned(copied_bytes) };
         if copy_chars < name.len() {
             return STATUS_BUFFER_TOO_SMALL;
         }
@@ -384,6 +439,7 @@ pub(crate) unsafe extern "C" fn RtlQueryAtomInAtomTable(
 /// / `NtDeleteAtom` / `NtQueryInformationAtom` when win32k's per-window-station
 /// `GlobalAtomTable` callout returns null.
 static GLOBAL_ATOMS: AtomTable = AtomTable {
+    magic: ATOM_MAGIC,
     inner: PushLock::ranked(
         crate::executive::pushlock::PassiveRank::AtomTable,
         CoreAtomTable::new(),
@@ -490,6 +546,10 @@ pub(crate) fn query_information_atom(
     let mut usage = 0u32;
     let mut flags = 0u32;
     let mut name_buf = [0u16; 256];
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "name_buf is 256 UTF-16 units (512 bytes)"
+    )]
     let mut name_bytes = (name_buf.len() * 2) as u32;
     // SAFETY: `global_atom_table()` and local buffers are valid.
     let st = unsafe {
@@ -512,9 +572,9 @@ pub(crate) fn query_information_atom(
         return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
     }
     let mut out = crate::rt::try_vec_with_capacity::<u8>(needed as usize)?;
-    out.extend_from_slice(&(usage as u16).to_le_bytes());
-    out.extend_from_slice(&(flags as u16).to_le_bytes());
-    out.extend_from_slice(&(name_bytes as u16).to_le_bytes());
+    out.extend_from_slice(&u16::try_from(usage).unwrap_or(u16::MAX).to_le_bytes());
+    out.extend_from_slice(&u16::try_from(flags).unwrap_or(u16::MAX).to_le_bytes());
+    out.extend_from_slice(&u16::try_from(name_bytes).unwrap_or(u16::MAX).to_le_bytes());
     let chars = (name_bytes as usize) / 2;
     for &ch in &name_buf[..chars] {
         out.extend_from_slice(&ch.to_le_bytes());

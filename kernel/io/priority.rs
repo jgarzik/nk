@@ -11,10 +11,9 @@
 use crate::kcore::{Rank, SpinLock};
 use core::sync::atomic::Ordering;
 use nk_ntabi::io::DRIVER_OBJECT;
-use nk_ntabi::status::{NTSTATUS, STATUS_INVALID_PARAMETER, STATUS_SUCCESS};
-
-/// `STATUS_ALREADY_REGISTERED`.
-const STATUS_ALREADY_REGISTERED: NTSTATUS = 0xC000_0718u32 as NTSTATUS;
+use nk_ntabi::status::{
+    NTSTATUS, STATUS_ALREADY_REGISTERED, STATUS_INVALID_PARAMETER, STATUS_SUCCESS,
+};
 
 /// The driver-object flag Windows sets on a driver that has a routine
 /// registered.

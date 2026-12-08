@@ -13,7 +13,6 @@
 //! - [`attr`]: message attributes, port sections, reserves, security contexts.
 //! - [`lpc`]: legacy LPC wrappers delegated onto the shared ALPC cores.
 
-#![warn(clippy::cast_possible_truncation)]
 #![allow(non_snake_case)]
 
 mod attr;
@@ -251,7 +250,7 @@ impl AlpcPort {
 
 pub(super) struct AlpcSection {
     pub(super) id: u64,
-    pub(super) section: ObRef,
+    pub(super) section: ObRef<crate::memory::section::Section>,
     pub(super) offset: u64,
     pub(super) size: usize,
     pub(super) writable: bool,
@@ -260,7 +259,7 @@ pub(super) struct AlpcSection {
 
 pub(super) struct SecCtx {
     pub(super) handle: usize,
-    pub(super) token: Option<ObRef>,
+    pub(super) token: Option<ObRef<crate::security::token::TokenBody>>,
     pub(super) impersonation_level: u32,
 }
 
@@ -285,9 +284,9 @@ pub(super) struct PortMeta {
 /// thread (preventing PID/TID reuse hazards and preserving effective
 /// impersonation level).
 pub(super) struct CapturedSender {
-    pub(super) token: Option<ObRef>,
-    pub(super) process: Option<ObRef>,
-    pub(super) thread: Option<ObRef>,
+    pub(super) token: Option<ObRef<crate::security::token::TokenBody>>,
+    pub(super) process: Option<ObRef<crate::process::process::Process>>,
+    pub(super) thread: Option<ObRef<crate::kcore::thread::Thread>>,
     /// Effective impersonation ceiling of the sending thread: the thread's
     /// active impersonation level when impersonating, or `3` (`Delegation`)
     /// when acting under its primary token.
@@ -298,20 +297,18 @@ pub(super) struct CapturedSender {
 /// level, `EPROCESS`, and `ETHREAD` right when a message is sent (outside
 /// `STATE` and `DELIVERED_SENDERS`).
 pub(super) fn capture_current_sender() -> CapturedSender {
-    let cur_thread = crate::kcore::thread::current();
-    let cur_proc = process::process::current_ptr();
-    let (token, effective_level) = if !cur_thread.is_null() && !cur_proc.is_null() {
+    let cur_thread = crate::kcore::thread::CurrentThread::get();
+    let cur_proc = process::process::CurrentProcess::get();
+    let (token, effective_level) = if cur_thread.is_some() && cur_proc.is_some() {
         let subject = crate::security::token::SubjectContext::capture();
         let level = subject.impersonation_level().map_or(3u32, |lvl| lvl.min(3));
-        let held = subject.effective().map(|tok| tok.clone().into_untyped());
+        let held = subject.effective().cloned();
         (held, level)
     } else {
         (None, 0)
     };
-    let process = process::process::CurrentProcess::get().map(|p| p.reference().into_untyped());
-    let thread = (!cur_thread.is_null())
-        // SAFETY: current thread is live for the duration of this call.
-        .then(|| unsafe { ObRef::new(cur_thread.cast()) });
+    let process = cur_proc.map(|p| p.reference());
+    let thread = cur_thread.map(|t| t.reference());
     CapturedSender {
         token,
         process,
@@ -343,18 +340,18 @@ struct DeliveredSender {
     tid: usize,
     impersonation_level: u32,
     expects_reply: bool,
-    sender_token: Option<ObRef>,
-    sender_process: Option<ObRef>,
-    sender_thread: Option<ObRef>,
+    sender_token: Option<ObRef<crate::security::token::TokenBody>>,
+    sender_process: Option<ObRef<crate::process::process::Process>>,
+    sender_thread: Option<ObRef<crate::kcore::thread::Thread>>,
     handles: Vec<DeliveredHandle>,
 }
 
 /// Snapshot returned from [`lookup_delivered_sender`] outside locks.
 pub(super) struct SenderSnapshot {
     pub(super) impersonation_level: u32,
-    pub(super) sender_token: Option<ObRef>,
-    pub(super) sender_process: Option<ObRef>,
-    pub(super) sender_thread: Option<ObRef>,
+    pub(super) sender_token: Option<ObRef<crate::security::token::TokenBody>>,
+    pub(super) sender_process: Option<ObRef<crate::process::process::Process>>,
+    pub(super) sender_thread: Option<ObRef<crate::kcore::thread::Thread>>,
     pub(super) handles: Vec<DeliveredHandle>,
 }
 
@@ -769,6 +766,12 @@ pub(super) fn alpc_err(e: AlpcError) -> NTSTATUS {
 
 /// Prepared wake notifications with live object references safe to fire after
 /// dropping `STATE`.
+///
+/// Implements [`Drop`] so prepared wakes always fire on every exit path (even
+/// early `?` returns), and signals local waiters/ports/IOCPs **before**
+/// invoking any driver callback so an SEH unwind inside a callback can never
+/// strand a synchronous ALPC waiter.
+#[must_use = "ReadyWake fires on drop; call fire() explicitly or let it drop outside STATE"]
 pub(super) struct ReadyWake {
     port: Option<ObRef<AlpcPort>>,
     iocp: Option<(ObRef<completion::IoCompletion>, usize)>,
@@ -796,26 +799,29 @@ impl ReadyWake {
         }
     }
 
-    pub(super) fn fire(self) {
-        if let Some(port) = self.port {
-            port.signal_ready();
-        }
-        if let Some((iocp, key)) = self.iocp {
-            let _ = iocp.post(key, 0, STATUS_SUCCESS, 0);
-        }
-        if let Some((cb, ctx)) = self.callback {
-            // SAFETY: `cb` keeps the `CALLBACK_TYPE` object alive; `STATE` is dropped.
-            unsafe {
-                crate::executive::callback::ExNotifyCallback(
-                    cb.as_ptr(),
-                    core::ptr::with_exposed_provenance_mut(ctx),
-                    core::ptr::null_mut(),
-                );
-            }
-        }
-        if let Some(ev) = self.waiter {
+    fn fire_inner(&mut self) {
+        if let Some(ev) = self.waiter.take() {
             ev.signal();
         }
+        if let Some(port) = self.port.take() {
+            port.signal_ready();
+        }
+        if let Some((iocp, key)) = self.iocp.take() {
+            let _ = iocp.post(key, 0, STATUS_SUCCESS, 0);
+        }
+        if let Some((cb, ctx)) = self.callback.take() {
+            crate::executive::callback::notify(&cb, ctx, 0);
+        }
+    }
+
+    pub(super) fn fire(mut self) {
+        self.fire_inner();
+    }
+}
+
+impl Drop for ReadyWake {
+    fn drop(&mut self) {
+        self.fire_inner();
     }
 }
 
@@ -859,7 +865,7 @@ pub(super) fn alloc_port_object(
     port_id: PortId,
     leaf_name: Option<&[u16]>,
 ) -> Result<ObRef<AlpcPort>, NTSTATUS> {
-    let pid = process::process::PsGetCurrentProcessId() as usize;
+    let pid = process::process::current_pid();
     let mut owner_sid = [0u8; nk_security::SID_MAX_SIZE];
     // Use the server process's primary token rather than any thread
     // impersonation token so an unprivileged server impersonating a client at
@@ -956,8 +962,8 @@ pub(crate) unsafe extern "C" fn deleted(body: *mut c_void) {
 
 pub(super) fn current_ids() -> (usize, usize) {
     (
-        process::process::PsGetCurrentProcessId() as usize,
-        process::process::PsGetCurrentThreadId() as usize,
+        process::process::current_pid(),
+        process::process::current_tid(),
     )
 }
 

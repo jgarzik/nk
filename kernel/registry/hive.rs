@@ -174,10 +174,12 @@ fn read_nt_file_as(path: &str, rq: &Requestor<'_>) -> Result<Vec<u8>, NTSTATUS> 
     kf.query_information(FILE_STANDARD_INFORMATION, &mut std_info)
         .map_err(io_err)?;
     let eof = i64::from_le_bytes(std_info[8..16].try_into().unwrap_or([0; 8]));
-    if eof < 0 || eof as usize > MAX_HIVE_BYTES {
+    let Ok(total) = usize::try_from(eof) else {
+        return Err(STATUS_REGISTRY_CORRUPT);
+    };
+    if total > MAX_HIVE_BYTES {
         return Err(STATUS_REGISTRY_CORRUPT);
     }
-    let total = eof as usize;
     let mut buf = Vec::new();
     if buf.try_reserve_exact(total).is_err() {
         return Err(STATUS_INSUFFICIENT_RESOURCES);
