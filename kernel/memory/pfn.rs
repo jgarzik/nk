@@ -11,11 +11,11 @@
 //! The database is allocated once, at boot, from the bitmap: one entry
 //! per frame up to the highest usable one.
 
-use super::{PAGE_SIZE, phys_to_virt};
+use super::{Pa, PageCount, Pfn, phys_to_virt};
 use crate::kcore::spinlock::Guard as LockGuard;
 use crate::kcore::{Rank, SpinLock};
 use nk_memory::frames::{FrameBitmap, Within};
-use nk_memory::pfn::{Location, Pfn, PfnDb};
+use nk_memory::pfn::{Location, PfnDb, PfnEntry};
 use nk_memory::pt::Arch as _;
 
 /// The allocator and the database.
@@ -75,21 +75,24 @@ pub(crate) fn frames(guard: &mut Guard) -> &mut Frames {
 
 /// Build the database over the `nframes` frames `bitmap` tracks, in
 /// frames taken from `bitmap`, and put both behind the lock.
-pub(crate) fn init(mut bitmap: FrameBitmap<'static>, nframes: u64) -> Result<(), &'static str> {
-    let pages = (nframes as usize * size_of::<Pfn>()).div_ceil(PAGE_SIZE);
+pub(crate) fn init(
+    mut bitmap: FrameBitmap<'static>,
+    nframes: PageCount,
+) -> Result<(), &'static str> {
+    let pages = PageCount::from_bytes_ceil(nframes.raw() * size_of::<PfnEntry>() as u64);
     let first = bitmap
-        .alloc(pages as u64)
+        .alloc(pages)
         .ok_or("no room for the page-frame-number database")?;
-    let base = phys_to_virt(first * PAGE_SIZE as u64).cast::<Pfn>();
-    for pfn in 0..nframes {
+    let base = phys_to_virt(first.pa()).cast::<PfnEntry>();
+    for pfn in Pfn::ZERO.range(nframes) {
         let entry = if bitmap.is_free(pfn) {
-            Pfn::FREE
+            PfnEntry::FREE
         } else {
-            Pfn::IN_USE
+            PfnEntry::IN_USE
         };
         // SAFETY: the run just allocated holds `nframes` entries, is in
         // the direct map, and nothing else will ever be given it.
-        unsafe { base.add(pfn as usize).write(entry) };
+        unsafe { base.add(pfn.as_usize()).write(entry) };
     }
     #[expect(
         clippy::disallowed_methods,
@@ -97,7 +100,7 @@ pub(crate) fn init(mut bitmap: FrameBitmap<'static>, nframes: u64) -> Result<(),
     )]
     // SAFETY: every entry was written above; the storage is this
     // database's for good.
-    let entries = unsafe { core::slice::from_raw_parts_mut(base, nframes as usize) };
+    let entries = unsafe { core::slice::from_raw_parts_mut(base, nframes.as_usize()) };
     *PFN.lock() = Some(Frames {
         bitmap,
         db: PfnDb::new(entries),
@@ -110,10 +113,10 @@ pub(crate) fn init(mut bitmap: FrameBitmap<'static>, nframes: u64) -> Result<(),
 /// files ([`super::section::reclaim`]), oldest first, in batches until
 /// the run can be had or standby is empty. Returns the first frame
 /// number. Not zeroed.
-pub(crate) fn take(guard: &mut Guard, count: u64, within: Option<&Within>) -> Option<u64> {
-    if count == 1 && within.is_none() {
+pub(crate) fn take(guard: &mut Guard, count: PageCount, within: Option<&Within>) -> Option<Pfn> {
+    if count == PageCount::ONE && within.is_none() {
         let f = frames(guard);
-        if let Some(pfn) = f.bitmap.alloc(1) {
+        if let Some(pfn) = f.bitmap.alloc(PageCount::ONE) {
             f.db.kernel_allocate(pfn);
             return Some(pfn);
         }
@@ -123,7 +126,7 @@ pub(crate) fn take(guard: &mut Guard, count: u64, within: Option<&Within>) -> Op
         }
         return None;
     }
-    let batch = count.clamp(1, 64);
+    let batch = count.raw().clamp(1, 64);
     loop {
         let f = frames(guard);
         let run = match within {
@@ -131,7 +134,7 @@ pub(crate) fn take(guard: &mut Guard, count: u64, within: Option<&Within>) -> Op
             None => f.bitmap.alloc(count),
         };
         if let Some(first) = run {
-            for pfn in first..first + count {
+            for pfn in first.range(count) {
                 f.db.kernel_allocate(pfn);
             }
             return Some(first);
@@ -148,8 +151,8 @@ pub(crate) fn take(guard: &mut Guard, count: u64, within: Option<&Within>) -> Op
 
 /// Give back to the allocator a page of a section that the database
 /// has released (`PfnDb::release`).
-pub(crate) fn give_back_released(guard: &mut Guard, pfn: u64) {
-    let freed = frames(guard).bitmap.dealloc(pfn, 1);
+pub(crate) fn give_back_released(guard: &mut Guard, pfn: Pfn) {
+    let freed = frames(guard).bitmap.dealloc(pfn, PageCount::ONE);
     assert!(freed, "a released frame {pfn:#x} was not allocated");
 }
 
@@ -157,13 +160,13 @@ pub(crate) fn give_back_released(guard: &mut Guard, pfn: u64) {
 pub(crate) fn free_plus_standby() -> u64 {
     let mut guard = lock();
     let f = frames(&mut guard);
-    f.bitmap.free_frames() + f.db.count(Location::Standby)
+    f.bitmap.free_frames().raw() + f.db.count(Location::Standby).raw()
 }
 
 /// Number of unmapped dirty frames waiting on `Location::Modified`.
 pub(crate) fn modified_count() -> u64 {
     let mut guard = lock();
-    frames(&mut guard).db.count(Location::Modified)
+    frames(&mut guard).db.count(Location::Modified).raw()
 }
 
 /// How many frames are free, and on standby, modified and
@@ -172,22 +175,22 @@ pub(crate) fn counts() -> [u64; 4] {
     let mut guard = lock();
     let f = frames(&mut guard);
     [
-        f.bitmap.free_frames(),
-        f.db.count(Location::Standby),
-        f.db.count(Location::Modified),
-        f.db.count(Location::ModifiedNoWrite),
+        f.bitmap.free_frames().raw(),
+        f.db.count(Location::Standby).raw(),
+        f.db.count(Location::Modified).raw(),
+        f.db.count(Location::ModifiedNoWrite).raw(),
     ]
 }
 
 /// Give back frames [`take`] handed out. A double free is a kernel bug.
 /// Frames still pinned by an active MDL or cross-process copy remain in
 /// `Location::Transition` until [`unpin_frame`] drops the last reference.
-pub(crate) fn give_back(guard: &mut Guard, first: u64, count: u64) {
+pub(crate) fn give_back(guard: &mut Guard, first: Pfn, count: PageCount) {
     let f = frames(guard);
-    for pfn in first..first + count {
+    for pfn in first.range(count) {
         match f.db.kernel_free(pfn) {
             Ok(true) => {
-                let ok = f.bitmap.dealloc(pfn, 1);
+                let ok = f.bitmap.dealloc(pfn, PageCount::ONE);
                 assert!(ok, "free of frame not allocated: frame {pfn:#x}");
             }
             Ok(false) => {}
@@ -203,10 +206,10 @@ pub(crate) fn give_back(guard: &mut Guard, first: u64, count: u64) {
 /// until [`unpin_frame`]. When `mark_dirty_if_proto` is true and `pfn` is a
 /// prototype frame, sets `flag::MODIFIED` so direct-map or DMA writes are not
 /// lost when hardware PTE dirty bits are bypassed.
-fn pin_frame(pfn: u64, mark_dirty_if_proto: bool) -> Result<(), nk_ntabi::status::NTSTATUS> {
+fn pin_frame(pfn: Pfn, mark_dirty_if_proto: bool) -> Result<(), nk_ntabi::status::NTSTATUS> {
     let mut guard = lock();
     let db = &mut frames(&mut guard).db;
-    if pfn >= db.len() {
+    if pfn.raw() >= db.len().raw() {
         return Err(nk_ntabi::status::STATUS_ACCESS_VIOLATION);
     }
     let e = *db.get(pfn);
@@ -230,7 +233,7 @@ fn pin_frame(pfn: u64, mark_dirty_if_proto: bool) -> Result<(), nk_ntabi::status
 /// Selftest helper to pin a known test frame directly.
 #[cfg(feature = "selftest")]
 pub(crate) fn pin_frame_for_test(
-    pfn: u64,
+    pfn: Pfn,
     mark_dirty_if_proto: bool,
 ) -> Result<(), nk_ntabi::status::NTSTATUS> {
     pin_frame(pfn, mark_dirty_if_proto)
@@ -238,10 +241,10 @@ pub(crate) fn pin_frame_for_test(
 
 /// Atomically check that `pfn` is currently unpinned and pin it under a single
 /// `PFN` lock acquisition (eliminating check-then-pin races in `mm::trim`).
-fn try_pin_if_unpinned(pfn: u64, mark_dirty_if_proto: bool) -> bool {
+fn try_pin_if_unpinned(pfn: Pfn, mark_dirty_if_proto: bool) -> bool {
     let mut guard = lock();
     let db = &mut frames(&mut guard).db;
-    if pfn >= db.len() || db.is_pinned(pfn) {
+    if pfn.raw() >= db.len().raw() || db.is_pinned(pfn) {
         return false;
     }
     let e = *db.get(pfn);
@@ -268,7 +271,7 @@ fn try_pin_if_unpinned(pfn: u64, mark_dirty_if_proto: bool) -> bool {
 /// via [`Self::into_raw`]).
 #[must_use]
 pub(crate) struct FramePin {
-    pfn: u64,
+    pfn: Pfn,
 }
 
 impl FramePin {
@@ -280,14 +283,14 @@ impl FramePin {
         page_va: u64,
         require_write: bool,
         mark_dirty_if_proto: bool,
-    ) -> Result<Option<(Self, u64)>, nk_ntabi::status::NTSTATUS> {
+    ) -> Result<Option<(Self, Pa)>, nk_ntabi::status::NTSTATUS> {
         let arch_pt = crate::arch::pt_arch();
         let raw = inner.read_pte(page_va);
         if !arch_pt.present(raw) || (require_write && !arch_pt.writable(raw)) {
             return Ok(None);
         }
         let page_pa = arch_pt.addr(raw);
-        let pfn = page_pa / super::PAGE_SIZE as u64;
+        let pfn = page_pa.pfn();
         pin_frame(pfn, mark_dirty_if_proto)?;
         Ok(Some((Self { pfn }, page_pa)))
     }
@@ -304,23 +307,23 @@ impl FramePin {
         if !arch_pt.present(raw) {
             return None;
         }
-        let pfn = arch_pt.addr(raw) / super::PAGE_SIZE as u64;
+        let pfn = arch_pt.addr(raw).pfn();
         try_pin_if_unpinned(pfn, mark_dirty_if_proto).then_some(Self { pfn })
     }
 
     /// The pinned page frame number.
-    pub(crate) fn pfn(&self) -> u64 {
+    pub(crate) fn pfn(&self) -> Pfn {
         self.pfn
     }
 
     /// The page-aligned physical address of the pinned frame.
-    pub(crate) fn pa(&self) -> u64 {
-        self.pfn * super::PAGE_SIZE as u64
+    pub(crate) fn pa(&self) -> Pa {
+        self.pfn.pa()
     }
 
-    /// Consume the guard without unpinning, returning the raw PFN for hand-off
-    /// to an MDL array whose unlock path will call [`unpin_frame`].
-    pub(crate) fn into_raw(self) -> u64 {
+    /// Consume the guard without unpinning, returning the pinned PFN for
+    /// hand-off to an MDL array whose unlock path will call [`unpin_frame`].
+    pub(crate) fn into_raw(self) -> Pfn {
         let this = core::mem::ManuallyDrop::new(self);
         this.pfn
     }
@@ -328,8 +331,8 @@ impl FramePin {
 
 impl Drop for FramePin {
     fn drop(&mut self) {
-        // SAFETY: `self` owns one live pin acquired in `FramePin::new` or
-        // `FramePin::try_if_unpinned`.
+        // SAFETY: `self` owns one live pin acquired in `FramePin::of_present`
+        // or `FramePin::try_present_if_unpinned`.
         unsafe { unpin_frame(self.pfn) };
     }
 }
@@ -343,13 +346,13 @@ impl Drop for FramePin {
 /// The caller must own one live pin on `pfn` previously acquired by
 /// [`pin_frame`] or [`try_pin_if_unpinned`] (or extracted via
 /// [`FramePin::into_raw`]), and must not unpin the same pin more than once.
-pub(crate) unsafe fn unpin_frame(pfn: u64) {
+pub(crate) unsafe fn unpin_frame(pfn: Pfn) {
     let mut kick_writer = false;
     {
         let mut guard = lock();
         let e = {
             let f = frames(&mut guard);
-            if pfn >= f.db.len() {
+            if pfn.raw() >= f.db.len().raw() {
                 return;
             }
             *f.db.get(pfn)
@@ -374,7 +377,7 @@ pub(crate) unsafe fn unpin_frame(pfn: u64) {
             let f = frames(&mut guard);
             match f.db.unpin_kernel(pfn) {
                 Ok(true) => {
-                    let ok = f.bitmap.dealloc(pfn, 1);
+                    let ok = f.bitmap.dealloc(pfn, PageCount::ONE);
                     assert!(ok, "deferred free of frame {pfn:#x} was not allocated");
                 }
                 Ok(false) => {}
@@ -391,11 +394,11 @@ pub(crate) unsafe fn unpin_frame(pfn: u64) {
 
 /// Mark a prototype frame `MODIFIED` in the PFN database (no-op for private frames),
 /// relisting any `Standby` frame onto `Modified` so `PfnDb` invariants hold.
-pub(crate) fn mark_modified_if_prototype(pfn: u64) {
+pub(crate) fn mark_modified_if_prototype(pfn: Pfn) {
     let kick_writer = {
         let mut guard = lock();
         let db = &mut frames(&mut guard).db;
-        if pfn < db.len() && db.get(pfn).has(nk_memory::pfn::flag::PROTOTYPE) {
+        if pfn.raw() < db.len().raw() && db.get(pfn).has(nk_memory::pfn::flag::PROTOTYPE) {
             db.mark_modified_relist(pfn, false)
         } else {
             false
@@ -407,18 +410,18 @@ pub(crate) fn mark_modified_if_prototype(pfn: u64) {
 }
 
 /// True if physical frame `pfn` currently holds an external pin.
-pub(crate) fn is_pinned(pfn: u64) -> bool {
+pub(crate) fn is_pinned(pfn: Pfn) -> bool {
     let mut guard = lock();
     let db = &frames(&mut guard).db;
-    pfn < db.len() && db.is_pinned(pfn)
+    pfn.raw() < db.len().raw() && db.is_pinned(pfn)
 }
 
 #[cfg(feature = "selftest")]
 /// The state of the frame at physical address `pa`: where it is, and
 /// its reference and share counts.
-pub(crate) fn state(pa: u64) -> (Location, u16, u32) {
+pub(crate) fn state(pa: Pa) -> (Location, u16, u32) {
     let mut guard = lock();
-    let e = *frames(&mut guard).db.get(pa / PAGE_SIZE as u64);
+    let e = *frames(&mut guard).db.get(pa.pfn());
     (e.location(), e.ref_count(), e.share_count())
 }
 

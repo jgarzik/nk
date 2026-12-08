@@ -70,7 +70,7 @@ pub(crate) struct Session {
     process_refs: nk_kcore::LockedCell<u32, SessionsLock>,
     /// Physical address of this session's PDPT frame (installed at x86-64
     /// PML4 slot 498 for every process in this session).
-    pub pdpt: u64,
+    pub pdpt: crate::memory::Pa,
     /// Per-session virtual address allocator and live session views.
     pub views: PushLock<SessionViews>,
     /// Per-session Win32k shadow service tables (`[0]` = primary table 1,
@@ -432,7 +432,7 @@ pub(crate) fn set_process_session(proc: &super::process::Process, session_id: u3
         let prev = proc.session_slot().swap(sess.cast(), Ordering::AcqRel);
         proc.set_session_id_opt(Some(session_id));
         // SAFETY: `sess` was just acquired with a live `process_refs` pin.
-        unsafe { arch::set_session_pdpt(space.root_cap(), (*sess).pdpt) };
+        unsafe { arch::set_session_pdpt(space.root_cap(), Some((*sess).pdpt)) };
         prev
     } else {
         let prev = proc.session_slot().swap(sess.cast(), Ordering::AcqRel);
@@ -469,7 +469,7 @@ pub(crate) fn detach_process_session(proc: &super::process::Process) {
             .swap(core::ptr::null_mut(), Ordering::AcqRel);
         proc.set_session_id_opt(None);
         // SAFETY: `space.lock()` serializes PML4[498] updates.
-        unsafe { arch::set_session_pdpt(space.root_cap(), 0) };
+        unsafe { arch::set_session_pdpt(space.root_cap(), None) };
         prev
     } else {
         let prev = proc

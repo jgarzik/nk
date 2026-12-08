@@ -14,6 +14,7 @@
 
 extern crate alloc;
 
+pub mod addr;
 pub mod frames;
 #[allow(unsafe_code)]
 pub mod heap;
@@ -29,4 +30,5 @@ pub mod section;
 pub mod space;
 pub mod vad;
 
+pub use addr::{DecodedPte, Pa, PageCount, Pfn, ProtoPte, Pte};
 pub const PAGE_SIZE: u64 = 4096;

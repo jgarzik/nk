@@ -242,7 +242,8 @@ impl TestSource {
             nk_memory::protect::PAGE_READWRITE | nk_memory::protect::PAGE_NOCACHE,
         )?;
         // SAFETY: ACPI SPCR describes this PL011 MMIO register page.
-        let registers = unsafe { IoMapping::map_device(address, UART_PAGE, prot) }?;
+        let registers =
+            unsafe { IoMapping::map_device(crate::memory::Pa::new(address), UART_PAGE, prot) }?;
         let mut source = Self {
             registers,
             gsi,

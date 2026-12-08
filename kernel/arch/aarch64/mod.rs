@@ -220,7 +220,7 @@ const TCR_T0_MASK: u64 = 0xFFFF;
 const TCR_T0: u64 = 16 | 1 << 8 | 1 << 10 | 3 << 12;
 
 /// Physical address of the root of the low half's tables, once built.
-static LOW_ROOT: nk_kcore::BootOnce<u64> = nk_kcore::BootOnce::new();
+static LOW_ROOT: nk_kcore::BootOnce<nk_memory::Pa> = nk_kcore::BootOnce::new();
 
 /// Build NK's own low half and leave firmware's: a table holding only
 /// the regions firmware's runtime services use, each at its physical
@@ -251,7 +251,7 @@ pub(crate) unsafe fn low_half_init() -> Result<(), &'static str> {
             &arch_pt,
             root,
             region.phys,
-            region.phys,
+            nk_memory::Pa::new(region.phys),
             region.pages * 4096,
             0,
             prot,
@@ -273,9 +273,9 @@ pub(crate) fn kernel_address_space() -> Option<super::PageTableRoot> {
 }
 
 /// Physical address of the System process's low-half (`TTBR0_EL1`) root table,
-/// or `0` before [`low_half_init`].
-pub(crate) fn kernel_address_space_pa() -> u64 {
-    kernel_address_space().map_or(0, super::PageTableRoot::pa)
+/// or `Pa::ZERO` before [`low_half_init`].
+pub(crate) fn kernel_address_space_pa() -> nk_memory::Pa {
+    kernel_address_space().map_or(nk_memory::Pa::ZERO, super::PageTableRoot::pa)
 }
 
 /// Root page-table capability of the active low-half (`TTBR0_EL1`) root page table.
@@ -283,7 +283,7 @@ pub(crate) fn current_address_space() -> super::PageTableRoot {
     let ttbr: u64;
     // SAFETY: reading TTBR0_EL1 has no side effects.
     unsafe { core::arch::asm!("mrs {}, ttbr0_el1", out(reg) ttbr, options(nomem, nostack)) };
-    super::PageTableRoot::from_arch_phys(ttbr & 0x0000_FFFF_FFFF_F000)
+    super::PageTableRoot::from_arch_phys(nk_memory::Pa::new(ttbr & 0x0000_FFFF_FFFF_F000))
 }
 
 /// Switch this CPU's low half (`TTBR0_EL1`) to the root page table at `root`
@@ -312,7 +312,7 @@ pub(crate) unsafe fn switch_address_space(root: super::PageTableRoot) {
                 "isb",
                 "msr tcr_el1, {tcr}",
                 "isb",
-                root = in(reg) pa,
+                root = in(reg) pa.raw(),
                 tcr = out(reg) _,
                 tcr_off = out(reg) _,
                 options(nostack),
@@ -344,7 +344,7 @@ pub(crate) fn adopt_low_half() {
             "tlbi vmalle1",
             "dsb nsh",
             "isb",
-            root = in(reg) *LOW_ROOT.get(),
+            root = in(reg) LOW_ROOT.get().raw(),
             tcr = out(reg) _,
             mask = in(reg) TCR_T0_MASK,
             low = in(reg) TCR_T0,
@@ -355,7 +355,7 @@ pub(crate) fn adopt_low_half() {
 
 /// Physical address of the root of the table tree that translates `va`:
 /// each half of the address space has its own.
-pub(crate) fn pt_root_of(va: u64) -> u64 {
+pub(crate) fn pt_root_of(va: u64) -> nk_memory::Pa {
     if va >> 63 == 0 {
         current_address_space().pa()
     } else {
@@ -414,7 +414,7 @@ pub(crate) fn firmware_call<R>(call: impl FnOnce() -> R) -> R {
         unsafe { switch_address_space(system) };
     }
     let result = call();
-    if saved.pa() != 0 && current_address_space() != saved {
+    if !saved.pa().is_zero() && current_address_space() != saved {
         // SAFETY: `saved` was the live L0 root active on entry to `firmware_call`.
         unsafe { switch_address_space(saved) };
     }
@@ -458,7 +458,7 @@ pub(crate) const fn session_space_supported() -> bool {
 ///
 /// # Safety
 /// Mirrors x86-64's `set_session_pdpt` contract.
-pub(crate) unsafe fn set_session_pdpt(_root: super::PageTableRoot, _pdpt: u64) {}
+pub(crate) unsafe fn set_session_pdpt(_root: super::PageTableRoot, _pdpt: Option<nk_memory::Pa>) {}
 
 /// `KUSER_SHARED_DATA` `(ImageNumber, NativeProcessorArchitecture, TestRetInstruction)`.
 pub(crate) const KUSD_MACHINE_TUPLE: (u16, u16, u64) = (0xAA64, 12, 0);
@@ -623,11 +623,11 @@ pub(crate) fn pt_arch() -> nk_memory::pt::Aarch64 {
 }
 
 /// Physical address of the root of the kernel (TTBR1) page tables.
-pub(crate) fn pt_root() -> u64 {
+pub(crate) fn pt_root() -> nk_memory::Pa {
     let ttbr: u64;
     // SAFETY: reading TTBR1_EL1 has no side effects.
     unsafe { core::arch::asm!("mrs {}, ttbr1_el1", out(reg) ttbr, options(nomem, nostack)) };
-    ttbr & 0x0000_FFFF_FFFF_F000
+    nk_memory::Pa::new(ttbr & 0x0000_FFFF_FFFF_F000)
 }
 
 /// Mask for the 44-bit VA[55:12] operand of `tlbi vaae1is`, clearing upper
@@ -837,7 +837,7 @@ pub(crate) fn dma_alignment() -> u32 {
 /// clean (`dc cvac`) before write-to-device and clean+invalidate (`dc civac`)
 /// after read-from-device, followed by `dsb sy` for non-coherent DMA masters.
 /// Validates `mm::is_ram(pa, len)` before touching the direct map.
-pub(crate) fn dma_cache_sync_ram(pa: u64, len: usize, write_to_device: bool) {
+pub(crate) fn dma_cache_sync_ram(pa: nk_memory::Pa, len: usize, write_to_device: bool) {
     if len == 0 || !crate::memory::is_ram(pa, len as u64) {
         return;
     }

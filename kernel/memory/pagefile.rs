@@ -3,8 +3,8 @@
 //! performs synchronous cluster writes (`MiModifiedPageWriter`) and demand
 //! single-page reads (`mm::vm`) via `IRP_PAGING_IO | IRP_NOCACHE`.
 
-use super::PAGE_SIZE;
 use super::fault::PagingMdl;
+use super::{PAGE_SIZE, Pa, Pfn};
 use crate::executive::pushlock::PushLock;
 use crate::io::{file, paging};
 use crate::object::object::ObRef;
@@ -296,7 +296,7 @@ fn ref_pagefile_object(pf_index: u8) -> Option<ObRef<FILE_OBJECT>> {
 /// Write a contiguous cluster of physical frames (`pfns`, length `1..=SWAP_WRITE_CLUSTER`)
 /// to paging file `pf_index` starting at 4 KiB page `start_page` via synchronous
 /// `IRP_PAGING_IO | IRP_NOCACHE`.
-pub(crate) fn write_cluster(pf_index: u8, start_page: u32, pfns: &[u64]) -> NTSTATUS {
+pub(crate) fn write_cluster(pf_index: u8, start_page: u32, pfns: &[Pfn]) -> NTSTATUS {
     if pfns.is_empty() || pfns.len() > SWAP_WRITE_CLUSTER || start_page == 0 {
         return STATUS_INVALID_PARAMETER;
     }
@@ -347,7 +347,7 @@ pub(crate) fn write_cluster(pf_index: u8, start_page: u32, pfns: &[u64]) -> NTST
 
 /// Demand-read a single 4 KiB page from paging file `pf_index` at `page_offset`
 /// into physical frame `pa` via synchronous `IRP_PAGING_IO | IRP_NOCACHE`.
-pub(crate) fn read_page(pf_index: u8, page_offset: u32, pa: u64) -> NTSTATUS {
+pub(crate) fn read_page(pf_index: u8, page_offset: u32, pa: Pa) -> NTSTATUS {
     if page_offset == 0 {
         return STATUS_INVALID_PARAMETER;
     }
@@ -355,7 +355,7 @@ pub(crate) fn read_page(pf_index: u8, page_offset: u32, pa: u64) -> NTSTATUS {
         return STATUS_INVALID_PARAMETER;
     };
     let file_ptr = file_ref.as_ptr();
-    let mut mdl = PagingMdl::<1>::new_read(0, &[pa / PAGE_SIZE as u64]);
+    let mut mdl = PagingMdl::<1>::new_read(0, &[pa.pfn()]);
     let mut event = MaybeUninit::<KEVENT>::zeroed();
     let mut iosb = IO_STATUS_BLOCK {
         Status: STATUS_PENDING,

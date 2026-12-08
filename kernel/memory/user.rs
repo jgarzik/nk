@@ -15,7 +15,7 @@
 //! pointer with a small offset faults.
 
 #[cfg(feature = "selftest")]
-use super::{OwnedFrame, free_frames};
+use super::{OwnedFrame, Pa, free_frames};
 use super::{PAGE_SIZE, map};
 #[cfg(feature = "selftest")]
 use nk_memory::pt::{MapError, Prot};
@@ -149,7 +149,7 @@ fn release(va: u64, pages: usize) {
 /// The frame behind the page that holds `va`, an address in the user
 /// range, if one is mapped there. A page of firmware's is not a user
 /// page.
-pub(crate) fn frame_of(va: u64) -> Option<u64> {
+pub(crate) fn frame_of(va: u64) -> Option<super::Pa> {
     let page = va & !(PAGE_SIZE as u64 - 1);
     if !(LOWEST_USER_ADDRESS..USER_PROBE_ADDRESS).contains(&va) {
         return None;
@@ -159,7 +159,7 @@ pub(crate) fn frame_of(va: u64) -> Option<u64> {
     {
         return None;
     }
-    map::translate(va).map(|pa| pa & !(PAGE_SIZE as u64 - 1))
+    map::translate(va).map(super::Pa::page_floor)
 }
 
 /// Whether the `len` bytes at `address` lie in the user range: what
@@ -596,7 +596,7 @@ mod embedded_tests {
                 return Err("a range over firmware's memory was not refused");
             }
         }
-        if map::translate(region.phys) != Some(region.phys) {
+        if map::translate(region.phys) != Some(Pa::new(region.phys)) {
             return Err("firmware's memory is no longer mapped at its own address");
         }
 

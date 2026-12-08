@@ -3,10 +3,10 @@
 //! backing files in contiguous 16-page paging-write clusters, moving each
 //! cleaned frame onto `Location::Standby` for immediate reclaim.
 
-use super::PAGE_SIZE;
 use super::fault::PagingMdl;
 use super::pfn::{self, PfnLock};
 use super::section::{self, FlushHold, SubsectionHold};
+use super::{PAGE_SIZE, Pfn};
 use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicU64, Ordering};
 use nk_kcore::PeekU64;
@@ -89,7 +89,8 @@ pub(crate) fn flush_all() {
     for _ in 0..256 {
         let done = {
             let mut g = pfn::lock();
-            pfn::frames(&mut g).db.count(Location::Modified) == 0 && IN_FLIGHT_CLUSTERS.get(&g) == 0
+            pfn::frames(&mut g).db.count(Location::Modified).is_zero()
+                && IN_FLIGHT_CLUSTERS.get(&g) == 0
         };
         if done {
             break;
@@ -115,7 +116,7 @@ enum ClusterOutcome {
 fn write_one_cluster(mdl: &mut PagingMdl<WRITE_CLUSTER>) -> ClusterOutcome {
     let gathered = {
         let mut g = pfn::lock();
-        let max_scan = pfn::frames(&mut g).db.count(Location::Modified);
+        let max_scan = pfn::frames(&mut g).db.count(Location::Modified).raw();
         if max_scan == 0 {
             return ClusterOutcome::Empty;
         }
@@ -139,7 +140,7 @@ fn write_one_cluster(mdl: &mut PagingMdl<WRITE_CLUSTER>) -> ClusterOutcome {
             let ss_hold = SubsectionHold::from_locked(ss, &mut g);
 
             let hi = (first_idx + WRITE_CLUSTER).min(SUBSECTION_PAGES);
-            let mut frames = [0u64; WRITE_CLUSTER];
+            let mut frames = [Pfn::ZERO; WRITE_CLUSTER];
             let mut nframes = 0usize;
             for proto in ss.protos.iter().take(hi).skip(first_idx) {
                 let decoded = Proto::decode(proto.read(&g));

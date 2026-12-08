@@ -63,7 +63,7 @@ pub(crate) unsafe extern "C" fn HalAcpiGetTable(
         oem_table_id.as_ref(),
     )
     .map_or(core::ptr::null_mut(), |span| {
-        crate::memory::phys_to_virt(span.addr).cast()
+        crate::memory::phys_to_virt(crate::memory::Pa::new(span.addr)).cast()
     })
 }
 
@@ -94,7 +94,7 @@ pub(crate) extern "C" fn HalAcpiGetAllTables() -> *mut c_void {
         list.cast::<u32>().write(count as u32);
         for (n, span) in platform::acpi_table_spans().enumerate() {
             list.add(1 + n)
-                .write(crate::memory::phys_to_virt(span.addr) as u64);
+                .write(crate::memory::phys_to_virt(crate::memory::Pa::new(span.addr)) as u64);
         }
     }
     match ALL_TABLES.try_init(list.cast()) {

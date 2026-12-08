@@ -123,7 +123,12 @@ fn find_redistributor() -> Option<Mmio<'static>> {
         while frame + GICR_STRIDE <= region.address + region.length {
             // SAFETY: MADT-described GICv3 redistributor 128 KiB frame in the
             // permanent direct map.
-            let mmio = unsafe { Mmio::new(memory::phys_to_virt(frame), GICR_STRIDE as usize) }?;
+            let mmio = unsafe {
+                Mmio::new(
+                    memory::phys_to_virt(memory::Pa::new(frame)),
+                    GICR_STRIDE as usize,
+                )
+            }?;
             if mmio.read32(GICR_TYPER + 4) == me {
                 return Some(mmio);
             }
@@ -181,7 +186,7 @@ pub(crate) fn init() -> Result<(), &'static str> {
     // direct map.
     let distributor = unsafe {
         Mmio::new(
-            memory::phys_to_virt(controllers.distributor),
+            memory::phys_to_virt(memory::Pa::new(controllers.distributor)),
             GICD_FRAME_SIZE,
         )
     }

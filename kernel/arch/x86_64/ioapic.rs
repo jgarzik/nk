@@ -76,9 +76,12 @@ impl LineController {
             // SAFETY: MADT-described I/O APIC register block in the permanent
             // direct map, owned exclusively by `LineController` under
             // `hal::interrupt::STATE`.
-            let Some(mmio) =
-                (unsafe { Mmio::new(memory::phys_to_virt(io.address), IOAPIC_MMIO_LEN) })
-            else {
+            let Some(mmio) = (unsafe {
+                Mmio::new(
+                    memory::phys_to_virt(memory::Pa::new(io.address)),
+                    IOAPIC_MMIO_LEN,
+                )
+            }) else {
                 continue;
             };
             let mut entry = IoApicEntry {
@@ -315,7 +318,8 @@ impl TestSource {
             nk_memory::protect::PAGE_READWRITE | nk_memory::protect::PAGE_NOCACHE,
         )?;
         // SAFETY: ACPI HPET table describes this MMIO register block.
-        let registers = unsafe { IoMapping::map_device(address, HPET_PAGE, prot) }?;
+        let registers =
+            unsafe { IoMapping::map_device(memory::Pa::new(address), HPET_PAGE, prot) }?;
         let mut source = Self {
             registers,
             timer: 0,

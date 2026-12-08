@@ -25,7 +25,7 @@
 use super::cache::valid_entry;
 use super::pfn::{self, Guard, PfnLock};
 use super::section::{self, Subsection, SubsectionHold};
-use super::{PAGE_SIZE, phys_to_virt, pool};
+use super::{PAGE_SIZE, PageCount, Pfn, ProtoPte, phys_to_virt, pool};
 use crate::io::paging;
 use crate::kcore::wait;
 use crate::object::object::Opaque;
@@ -154,7 +154,7 @@ const _: () = {
 #[repr(C)]
 pub(crate) struct PagingMdl<const N: usize> {
     abi: AbiMdl<N>,
-    owned_pfns: [u64; N],
+    owned_pfns: [Pfn; N],
     count: usize,
 }
 
@@ -177,36 +177,36 @@ impl<const N: usize> PagingMdl<N> {
                 },
                 pfns: [0; N],
             },
-            owned_pfns: [0; N],
+            owned_pfns: [Pfn::ZERO; N],
             count: 0,
         }
     }
 
     /// Build a paging-read MDL (`MDL_PAGES_LOCKED | MDL_IO_PAGE_READ`) for `pfns`.
-    pub(crate) fn new_read(start_va: u64, pfns: &[u64]) -> Self {
+    pub(crate) fn new_read(start_va: u64, pfns: &[Pfn]) -> Self {
         let mut mdl = Self::new_zeroed();
         mdl.prepare_read(start_va, pfns);
         mdl
     }
 
     /// Build a paging-write MDL (`MDL_PAGES_LOCKED`) for `pfns`.
-    pub(crate) fn new_write(start_va: u64, pfns: &[u64]) -> Self {
+    pub(crate) fn new_write(start_va: u64, pfns: &[Pfn]) -> Self {
         let mut mdl = Self::new_zeroed();
         mdl.prepare_write(start_va, pfns);
         mdl
     }
 
     /// Reinitialize this MDL for a paging read of `pfns` at `start_va`.
-    pub(crate) fn prepare_read(&mut self, start_va: u64, pfns: &[u64]) {
+    pub(crate) fn prepare_read(&mut self, start_va: u64, pfns: &[Pfn]) {
         self.prepare_inner(start_va, MDL_PAGES_LOCKED | MDL_IO_PAGE_READ, pfns);
     }
 
     /// Reinitialize this MDL for a paging write of `pfns` at `start_va`.
-    pub(crate) fn prepare_write(&mut self, start_va: u64, pfns: &[u64]) {
+    pub(crate) fn prepare_write(&mut self, start_va: u64, pfns: &[Pfn]) {
         self.prepare_inner(start_va, MDL_PAGES_LOCKED, pfns);
     }
 
-    fn prepare_inner(&mut self, start_va: u64, flags: i16, pfns: &[u64]) {
+    fn prepare_inner(&mut self, start_va: u64, flags: i16, pfns: &[Pfn]) {
         assert!(
             pfns.len() <= N,
             "PagingMdl<{N}>: {} frames exceeds capacity",
@@ -226,7 +226,9 @@ impl<const N: usize> PagingMdl<N> {
             ByteOffset: 0,
         };
         self.abi.pfns = [0; N];
-        self.abi.pfns[..pfns.len()].copy_from_slice(pfns);
+        for (dst, &pfn) in self.abi.pfns.iter_mut().zip(pfns.iter()) {
+            *dst = pfn.raw();
+        }
         self.owned_pfns[..pfns.len()].copy_from_slice(pfns);
         self.count = pfns.len();
     }
@@ -237,7 +239,7 @@ impl<const N: usize> PagingMdl<N> {
     }
 
     /// Authoritative NK-owned PFN list (immune to driver edits of the ABI array).
-    pub(crate) fn owned_pfns(&self) -> &[u64] {
+    pub(crate) fn owned_pfns(&self) -> &[Pfn] {
         &self.owned_pfns[..self.count]
     }
 
@@ -339,7 +341,7 @@ enum ResolveTarget<'a> {
     /// Increment the frame's PFN share count and return its PFN atomically
     /// before releasing the PFN lock (eliminating the reclaim window for user
     /// data-file faults).
-    ShareFrame(&'a mut u64),
+    ShareFrame(&'a mut Pfn),
 }
 
 /// Make page `index` of subsection `ss` resident as `mode` asks and, with
@@ -361,8 +363,8 @@ pub(crate) fn resolve(
 /// Make page `index` of subsection `ss` resident (`Mode::FaultIn`) and
 /// atomically take a PFN share count under the PFN lock before returning its
 /// PFN, preventing concurrent standby reclaim between resolution and sharing.
-pub(crate) fn resolve_and_share(ss: &SubsectionHold, index: usize) -> Result<u64, NTSTATUS> {
-    let mut frame = 0u64;
+pub(crate) fn resolve_and_share(ss: &SubsectionHold, index: usize) -> Result<Pfn, NTSTATUS> {
+    let mut frame = Pfn::ZERO;
     resolve_inner(
         ss,
         index,
@@ -463,7 +465,7 @@ fn resolve_inner(
 
 /// Take a PFN share count on `frame` and mark `proto` valid without writing a
 /// system-cache PTE (used by user data-file faults).
-fn share_only(g: &mut Guard, frame: u64, proto: &LockedCell<u64, PfnLock>) {
+fn share_only(g: &mut Guard, frame: Pfn, proto: &LockedCell<ProtoPte, PfnLock>) {
     match pfn::frames(g).db.share(frame) {
         Ok(soft) => {
             if soft {
@@ -477,7 +479,7 @@ fn share_only(g: &mut Guard, frame: u64, proto: &LockedCell<u64, PfnLock>) {
 
 /// Map `frame`, which `proto` owns, at the view entry `v`: one more
 /// valid mapping, a soft fault if it was on a list.
-fn map(g: &mut Guard, frame: u64, proto: &LockedCell<u64, PfnLock>, v: &AtomicU64) {
+fn map(g: &mut Guard, frame: Pfn, proto: &LockedCell<ProtoPte, PfnLock>, v: &AtomicU64) {
     share_only(g, frame, proto);
     v.store(valid_entry(frame), Ordering::Release);
     crate::arch::mapping_sync();
@@ -501,8 +503,8 @@ fn wait_for(event: &Opaque<KEVENT>) {
 
 /// A frame for a page, from the allocator or standby; the lock stays
 /// held throughout.
-fn take_frame(g: &mut Guard) -> Option<u64> {
-    pfn::take(g, 1, None)
+fn take_frame(g: &mut Guard) -> Option<Pfn> {
+    pfn::take(g, PageCount::ONE, None)
 }
 
 /// A page in the file only becomes a zeroed frame, mapped at `view`.
@@ -517,7 +519,7 @@ fn zero_fill(
     };
     let frame = take_frame(g).ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
     // SAFETY: the frame is ours; the direct map covers it.
-    unsafe { core::ptr::write_bytes(phys_to_virt(frame * PAGE_SIZE as u64), 0, PAGE_SIZE) };
+    unsafe { core::ptr::write_bytes(phys_to_virt(frame.pa()), 0, PAGE_SIZE) };
     let proto = &ss.protos[index];
     let original = proto.read(g);
     // SAFETY: `proto` is a live prototype PTE inside `ss`, whose `original`
@@ -561,7 +563,7 @@ fn hard_fault(
         CLUSTER
     };
     let mut count = 0;
-    let mut pfns = [0u64; CLUSTER];
+    let mut pfns = [Pfn::ZERO; CLUSTER];
     while count < most && index + count < in_section {
         let proto = &ss.protos[index + count];
         let original = proto.read(&g);
@@ -636,7 +638,7 @@ fn hard_fault(
                 let start = (k * PAGE_SIZE).max(iosb.Information) - k * PAGE_SIZE;
                 if start < PAGE_SIZE {
                     core::ptr::write_bytes(
-                        phys_to_virt(frame * PAGE_SIZE as u64).add(start),
+                        phys_to_virt(frame.pa()).add(start),
                         0,
                         PAGE_SIZE - start,
                     );

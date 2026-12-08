@@ -11,7 +11,7 @@ use super::pool::PoolArc;
 use super::section::{self, CaRef, SubsectionHold};
 use super::space::{AddressSpace, valid_user_pte};
 use super::vm::{UserFault, resolve_target_process};
-use super::{OwnedFrame, PAGE_SIZE, free_frames, phys_to_virt};
+use super::{OwnedFrame, PAGE_SIZE, Pa, Pfn, ProtoPte, free_frames, phys_to_virt};
 use crate::arch;
 use crate::io::file;
 use crate::object::{handle, object};
@@ -80,7 +80,7 @@ impl PagefileBacking {
     /// and returning its physical address). When `alloc_if_missing` is `false`,
     /// returns `Ok(None)` if the page has not been committed yet; pages swapped
     /// to disk (`Proto::Pagefile`) are transparently paged back in.
-    fn share_page(&self, page_idx: u64, alloc_if_missing: bool) -> Result<Option<u64>, NTSTATUS> {
+    fn share_page(&self, page_idx: u64, alloc_if_missing: bool) -> Result<Option<Pa>, NTSTATUS> {
         if page_idx.saturating_mul(PAGE_SIZE as u64) >= self.max_size.peek_acquire() {
             return Err(STATUS_INVALID_VIEW_SIZE);
         }
@@ -100,7 +100,7 @@ impl PagefileBacking {
                 Proto::Valid(frame) | Proto::Transition(frame) => {
                     if pfn::frames(&mut g).db.share(frame).is_ok() {
                         proto.set(&mut g, Proto::Valid(frame).encode());
-                        return Ok(Some(frame * PAGE_SIZE as u64));
+                        return Ok(Some(frame.pa()));
                     }
                     return Err(STATUS_INSUFFICIENT_RESOURCES);
                 }
@@ -117,11 +117,11 @@ impl PagefileBacking {
         let ss_addr = ss_hold.as_ptr().addr() as u64;
         loop {
             enum Action {
-                Shared(u64),
+                Shared(Pa),
                 Missing,
                 AllocZero,
                 SwapIn {
-                    raw: u64,
+                    raw: ProtoPte,
                     pf_index: u8,
                     page_offset: u32,
                 },
@@ -134,7 +134,7 @@ impl PagefileBacking {
                     Proto::Valid(frame) | Proto::Transition(frame) => {
                         if pfn::frames(&mut g).db.share(frame).is_ok() {
                             proto.set(&mut g, Proto::Valid(frame).encode());
-                            Action::Shared(frame * PAGE_SIZE as u64)
+                            Action::Shared(frame.pa())
                         } else {
                             return Err(STATUS_INSUFFICIENT_RESOURCES);
                         }
@@ -479,7 +479,7 @@ impl ImageBacking {
     /// Return the shared preferred-base prototype frame for image page `idx`
     /// with a PFN share count held (balanced by [`release_proto_page`]),
     /// paging it in outside `pfn::lock()` on first access or after standby reclaim.
-    fn share_proto_frame(&self, idx: usize) -> Result<u64, NTSTATUS> {
+    fn share_proto_frame(&self, idx: usize) -> Result<Pa, NTSTATUS> {
         if idx >= self.pages.len() {
             return Err(STATUS_ACCESS_VIOLATION);
         }
@@ -497,7 +497,7 @@ impl ImageBacking {
                     Proto::Valid(frame) | Proto::Transition(frame) => {
                         if pfn::frames(&mut g).db.share(frame).is_ok() {
                             proto.set(&mut g, Proto::Valid(frame).encode());
-                            return Ok(frame * PAGE_SIZE as u64);
+                            return Ok(frame.pa());
                         }
                         return Err(STATUS_INSUFFICIENT_RESOURCES);
                     }
@@ -1770,7 +1770,7 @@ pub(super) fn unmap_vad_ptes(
     };
     let user_sec = section.user_section();
     let arch_pt = arch::pt_arch();
-    let do_flush = flush_tlb && inner.root() != 0;
+    let do_flush = flush_tlb && !inner.root().is_zero();
 
     if matches!(user_sec, Some(UserSection::PhysicalMemory)) {
         let mut tlb = super::TlbBatch::conditional(do_flush);
@@ -1789,12 +1789,12 @@ pub(super) fn unmap_vad_ptes(
         None => return,
     };
 
-    let mut batch = [(0u64, 0u64, false); 64];
+    let mut batch = [(0u64, Pa::ZERO, false); 64];
     let mut batch_len = 0usize;
     let mut tlb = super::TlbBatch::conditional(do_flush);
 
     let flush_and_release =
-        |batch: &[(u64, u64, bool)], len: &mut usize, tlb: &mut super::TlbBatch| {
+        |batch: &[(u64, Pa, bool)], len: &mut usize, tlb: &mut super::TlbBatch| {
             tlb.flush();
             for &(page_idx, pa, dirty) in &batch[..*len] {
                 // SAFETY: `section` is live while `inner` holds the VAD, keeping `ca`
@@ -1815,7 +1815,7 @@ pub(super) fn unmap_vad_ptes(
         } else if let UserSwPte::Transition { pfn, .. } = UserSwPte::decode(old) {
             Some((
                 (offset + (va - vad.start)) / PAGE_SIZE as u64,
-                pfn * PAGE_SIZE as u64,
+                pfn.pa(),
                 false,
             ))
         } else {
@@ -1869,13 +1869,13 @@ pub(super) fn finish_detached_view(
 pub(super) unsafe fn trim_proto_page(
     ca: Option<&CaRef>,
     page_idx: u64,
-    pa: u64,
+    pa: Pa,
     dirty: bool,
 ) -> bool {
     let Some(ca) = ca else {
         return false;
     };
-    let frame = pa / PAGE_SIZE as u64;
+    let frame = pa.pfn();
     let ss_idx = (page_idx / SUBSECTION_PAGES as u64) as usize;
     let pg_idx = (page_idx % SUBSECTION_PAGES as u64) as usize;
     let mut g = pfn::lock();
@@ -1919,13 +1919,13 @@ pub(super) unsafe fn trim_proto_page(
 /// # Safety
 /// `pa` must no longer be mapped by any live PTE (TLBs shot down) or must hold
 /// a share count exclusively owned by the caller.
-unsafe fn release_proto_page(ca: Option<&CaRef>, page_idx: u64, pa: u64, dirty: bool) {
+unsafe fn release_proto_page(ca: Option<&CaRef>, page_idx: u64, pa: Pa, dirty: bool) {
     let Some(ca) = ca else {
         // SAFETY: physical frames are unmapped and no longer referenced.
         unsafe { free_frames(pa, 1) };
         return;
     };
-    let frame = pa / PAGE_SIZE as u64;
+    let frame = pa.pfn();
     let ss_idx = (page_idx / SUBSECTION_PAGES as u64) as usize;
     let pg_idx = (page_idx % SUBSECTION_PAGES as u64) as usize;
     let (is_shared, kick_writer) = {
@@ -1992,7 +1992,7 @@ pub(crate) unsafe fn cow_released_frame(
     inner: &super::space::AddressSpaceInner,
     vad: Vad,
     page: u64,
-    old_pa: u64,
+    old_pa: Pa,
 ) {
     let VadKind::Mapped { offset, .. } = vad.kind else {
         return;
@@ -2021,7 +2021,7 @@ pub(crate) fn is_shared_frame(
     inner: &super::space::AddressSpaceInner,
     vad: Vad,
     page: u64,
-    pa: u64,
+    pa: Pa,
 ) -> bool {
     let VadKind::Mapped { offset, .. } = vad.kind else {
         return false;
@@ -2041,7 +2041,7 @@ pub(crate) fn is_shared_frame(
     let page_idx = (offset + (page - vad.start)) / PAGE_SIZE as u64;
     let ss_idx = (page_idx / SUBSECTION_PAGES as u64) as usize;
     let pg_idx = (page_idx % SUBSECTION_PAGES as u64) as usize;
-    let frame = pa / PAGE_SIZE as u64;
+    let frame = pa.pfn();
     let g = pfn::lock();
     let ss = ca.as_ref().subsection(&g, ss_idx);
     if ss.is_null() {
@@ -2307,7 +2307,7 @@ pub(crate) fn fault_mapped_page(
             let Some((hw_prot, _)) = mm_to_user_hw(mm_prot) else {
                 return UserFault::AccessViolation;
             };
-            let pa = (offset + (page - vad.start)) & !(PAGE_SIZE as u64 - 1);
+            let pa = Pa::new((offset + (page - vad.start)) & !(PAGE_SIZE as u64 - 1));
             let mut inner = space.lock();
             if !vad_still_expected(&inner, vad, page, expected_raw) {
                 return UserFault::Resolved;
@@ -2460,7 +2460,7 @@ pub(crate) fn fault_mapped_page(
                 Err(st) => return UserFault::InPageError(st),
             };
             drop(ss_hold);
-            let shared_pa = frame * PAGE_SIZE as u64;
+            let shared_pa = frame.pa();
 
             let file_page = file_offset / PAGE_SIZE as u64;
             let (priv_frame, install_pa, eff_prot) =
@@ -3143,7 +3143,7 @@ pub(crate) fn flush_virtual_memory(
                             pte
                         };
                         if arch_pt.present(observed) && arch_pt.dirty(observed) {
-                            let frame = arch_pt.addr(observed) / PAGE_SIZE as u64;
+                            let frame = arch_pt.addr(observed).pfn();
                             let mut g = pfn::lock();
                             pfn::frames(&mut g).db.mark_modified(frame);
                             tlb.note_page(va);
@@ -3404,7 +3404,7 @@ pub(super) fn section_commit_page(
 pub(super) fn section_share_if_committed(
     section: &section::Section,
     page_index: u64,
-) -> Option<u64> {
+) -> Option<Pa> {
     let user_sec = section.user_section()?;
     match user_sec {
         UserSection::Pagefile(pf) => pf.share_page(page_index, false).ok().flatten(),
@@ -3421,7 +3421,7 @@ pub(super) fn section_share_if_committed(
 pub(crate) unsafe fn section_share_frame(
     section_body: *const section::Section,
     page_index: u64,
-) -> Result<u64, NTSTATUS> {
+) -> Result<Pa, NTSTATUS> {
     // SAFETY: per the contract.
     let Some(user_sec) = (unsafe { section::user_section(section_body) }) else {
         return Err(STATUS_INVALID_PARAMETER);
@@ -3430,7 +3430,7 @@ pub(crate) unsafe fn section_share_frame(
         UserSection::Pagefile(pf) => pf
             .share_page(page_index, true)?
             .ok_or(STATUS_INSUFFICIENT_RESOURCES),
-        UserSection::PhysicalMemory => Ok(page_index.saturating_mul(PAGE_SIZE as u64)),
+        UserSection::PhysicalMemory => Ok(Pfn::new(page_index).pa()),
         _ => Err(STATUS_NOT_SUPPORTED),
     }
 }
@@ -3445,7 +3445,7 @@ pub(crate) unsafe fn section_share_frame(
 pub(crate) unsafe fn section_unshare_frame(
     section_body: *const section::Section,
     page_index: u64,
-    pa: u64,
+    pa: Pa,
 ) {
     // SAFETY: per the contract.
     if let Some(UserSection::Pagefile(pf)) = unsafe { section::user_section(section_body) } {

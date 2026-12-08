@@ -7,7 +7,7 @@
 use super::space::{AddressSpace, AddressSpaceInner};
 use super::view::{self, UserSection};
 use super::writer;
-use super::{PAGE_SIZE, free_frames, pagefile, pfn, section};
+use super::{PAGE_SIZE, Pa, Pfn, free_frames, pagefile, pfn, section};
 use crate::arch;
 use crate::process::cid;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -46,7 +46,7 @@ fn try_age_pte(inner: &AddressSpaceInner, va: u64, pte: u64) -> bool {
 struct EvictEntry<'a> {
     ca: Option<&'a section::CaRef>,
     page_idx: u64,
-    pa: u64,
+    pa: Pa,
     dirty: bool,
 }
 
@@ -92,7 +92,7 @@ fn trim_space(space: &AddressSpace, target_pages: usize, force_hot: bool) -> (us
     let mut batch = [EvictEntry {
         ca: None,
         page_idx: 0,
-        pa: 0,
+        pa: Pa::ZERO,
         dirty: false,
     }; 64];
     let mut batch_len = 0usize;
@@ -153,7 +153,7 @@ fn trim_space(space: &AddressSpace, target_pages: usize, force_hot: bool) -> (us
             // MDL-pinned, NtLockVirtualMemory-locked, relocated image, and
             // private CoW frames resident).
             if !inner.is_page_locked(va)
-                && !pfn::is_pinned(pa / PAGE_SIZE as u64)
+                && !pfn::is_pinned(pa.pfn())
                 && view::is_shared_frame(&inner, vad_copy, va, pa)
             {
                 // Preserve per-page protection in `UserSwPte::Prototype` (`M-06`)
@@ -266,7 +266,7 @@ pub(crate) fn swap_out_space(space: &AddressSpace, target_pages: usize, force_ho
                                 tlb.note_page(va);
                             } else {
                                 let pa = arch_pt.addr(pte);
-                                let pfn = pa / PAGE_SIZE as u64;
+                                let pfn = pa.pfn();
                                 if let Some(pin) =
                                     pfn::FramePin::try_present_if_unpinned(&inner, va, false)
                                 {
@@ -317,9 +317,9 @@ pub(crate) fn swap_out_space(space: &AddressSpace, target_pages: usize, force_ho
                 else {
                     break;
                 };
-                let mut pfns = [0u64; pagefile::SWAP_WRITE_CLUSTER];
+                let mut pfns = [Pfn::ZERO; pagefile::SWAP_WRITE_CLUSTER];
                 for k in 0..run_len {
-                    pfns[k] = cands[off + k].as_ref().map_or(0, |c| c.pin.pfn());
+                    pfns[k] = cands[off + k].as_ref().map_or(Pfn::ZERO, |c| c.pin.pfn());
                 }
                 let st = pagefile::write_cluster(pf_idx, first_page, &pfns[..run_len]);
                 if !nt_error(st) {
@@ -394,7 +394,7 @@ pub(crate) fn swap_out_pagefile_sections(target_pages: usize) -> usize {
         ca: section::FlushHold,
         ss: section::SubsectionHold,
         pg_idx: usize,
-        pfn: u64,
+        pfn: Pfn,
         slot: Option<(u8, u32)>,
     }
 
@@ -408,7 +408,10 @@ pub(crate) fn swap_out_pagefile_sections(target_pages: usize) -> usize {
         // Phase 1: gather unmapped `Pagefile` prototype frames under `pfn::lock()`.
         {
             let mut g = pfn::lock();
-            let max_scan = pfn::frames(&mut g).db.count(Location::ModifiedNoWrite);
+            let max_scan = pfn::frames(&mut g)
+                .db
+                .count(Location::ModifiedNoWrite)
+                .raw();
             for _ in 0..max_scan {
                 if ncands >= want {
                     break;
@@ -462,9 +465,9 @@ pub(crate) fn swap_out_pagefile_sections(target_pages: usize) -> usize {
             let Some((pf_idx, first_page, run_len)) = pagefile::alloc_cluster(ncands - off) else {
                 break;
             };
-            let mut pfns = [0u64; pagefile::SWAP_WRITE_CLUSTER];
+            let mut pfns = [Pfn::ZERO; pagefile::SWAP_WRITE_CLUSTER];
             for k in 0..run_len {
-                pfns[k] = cands[off + k].as_ref().map_or(0, |c| c.pfn);
+                pfns[k] = cands[off + k].as_ref().map_or(Pfn::ZERO, |c| c.pfn);
             }
             let st = pagefile::write_cluster(pf_idx, first_page, &pfns[..run_len]);
             if !nt_error(st) {

@@ -151,7 +151,7 @@ fn find_trampoline_page(info: &BootInfo) -> Option<u64> {
     // direct map covers.
     let map = unsafe {
         crate::foreign::ForeignSlice::from_raw(
-            memory::phys_to_virt(info.mmap_phys),
+            memory::phys_to_virt(memory::Pa::new(info.mmap_phys)),
             info.mmap_len as usize,
         )
     }?;
@@ -183,7 +183,7 @@ unsafe fn patch_u32(trampoline: u64, field: *const u8, value: u32) {
     // SAFETY: per caller contract.
     unsafe {
         let offset = field.offset_from(&raw const nk_ap_trampoline) as usize;
-        memory::phys_to_virt(trampoline + offset as u64)
+        memory::phys_to_virt(memory::Pa::new(trampoline + offset as u64))
             .cast::<u32>()
             .write_unaligned(value);
     }
@@ -195,12 +195,12 @@ pub(crate) fn prepare(info: &BootInfo) -> Result<(), &'static str> {
         return Err("no free page below 1 MiB for the start-up trampoline");
     };
     // The processor loads the page-table root while still in 32-bit mode.
-    if super::pt_root() > u64::from(u32::MAX) {
+    if super::pt_root().raw() > u64::from(u32::MAX) {
         return Err("the kernel's page tables lie above 4 GiB; cannot start processors");
     }
     // The trampoline turns paging on while running at its physical
     // address, so that address must be mapped to itself.
-    memory::map::map(trampoline, trampoline, 1, Prot::RWX)
+    memory::map::map(trampoline, memory::Pa::new(trampoline), 1, Prot::RWX)
         .map_err(|_| "cannot map the start-up trampoline")?;
     *TRAMPOLINE_PA.lock() = Some(trampoline);
     // SAFETY: the page is free low memory in the direct map, and the
@@ -209,7 +209,11 @@ pub(crate) fn prepare(info: &BootInfo) -> Result<(), &'static str> {
         let start = &raw const nk_ap_trampoline;
         let len = (&raw const nk_ap_trampoline_end).offset_from(start) as usize;
         assert!(len <= 4096);
-        core::ptr::copy_nonoverlapping(start, memory::phys_to_virt(trampoline), len);
+        core::ptr::copy_nonoverlapping(
+            start,
+            memory::phys_to_virt(memory::Pa::new(trampoline)),
+            len,
+        );
         let base32 = trampoline as u32;
         let off = |sym: *const u8| sym.offset_from(start) as u32;
         patch_u32(trampoline, &raw const nk_ap_base32, base32);
@@ -250,7 +254,7 @@ unsafe fn patch(trampoline: u64, field: *const u8, value: u64) {
     // page, at the same offset there.
     unsafe {
         let offset = field.offset_from(&raw const nk_ap_trampoline) as usize;
-        memory::phys_to_virt(trampoline + offset as u64)
+        memory::phys_to_virt(memory::Pa::new(trampoline + offset as u64))
             .cast::<u64>()
             .write_unaligned(value);
     }
@@ -268,7 +272,7 @@ pub(super) fn start(number: usize, apic_id: u64, stack_top: u64) {
         patch(
             trampoline,
             &raw const nk_ap_cr3,
-            super::kernel_address_space_pa(),
+            super::kernel_address_space_pa().raw(),
         );
         patch(trampoline, &raw const nk_ap_stack, stack_top);
         patch(

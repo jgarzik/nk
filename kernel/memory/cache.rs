@@ -19,7 +19,7 @@
 use super::fault::{self, Got, Mode};
 use super::pfn::{self, Guard, PfnLock};
 use super::section::{self, SectionRef, Subsection};
-use super::{PAGE_SIZE, map};
+use super::{PAGE_SIZE, Pa, Pfn, map};
 use crate::arch;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -88,7 +88,7 @@ fn slot_index(va: u64) -> usize {
 
 /// The page-table entry of `va`, an address in a reserved slot.
 fn entry(va: u64) -> &'static AtomicU64 {
-    let table = TABLES[slot_index(va) / SLOTS_PER_TABLE].load(Ordering::Acquire);
+    let table = Pa::new(TABLES[slot_index(va) / SLOTS_PER_TABLE].load(Ordering::Acquire));
     let index = (va >> 12 & 511) as usize;
     // SAFETY: the table was made when the slot was reserved and is
     // never freed; it is in the direct map; entries are read and written
@@ -111,8 +111,8 @@ fn owner(va: u64) -> (*mut Subsection, usize) {
 }
 
 /// The valid entry that maps frame `pfn` read-write.
-pub(super) fn valid_entry(pfn: u64) -> u64 {
-    arch::pt_arch().leaf(pfn * PAGE_SIZE as u64, 0, Prot::RW)
+pub(super) fn valid_entry(pfn: Pfn) -> u64 {
+    arch::pt_arch().leaf(pfn.pa(), 0, Prot::RW)
 }
 
 /// `MmReserveViewInSystemCache`, `count` times, once, as the cache
@@ -132,7 +132,7 @@ pub(crate) fn reserve_cache_slots(count: usize) -> Result<Vec<CacheSlot>, NTSTAT
         if table.load(Ordering::Acquire) == 0 {
             let va = BASE + (slot * VIEW_BYTES) as u64;
             let pa = map::leaf_table(va).map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
-            table.store(pa, Ordering::Release);
+            table.store(pa.raw(), Ordering::Release);
         }
         slots.push(CacheSlot {
             va: BASE as usize + slot * VIEW_BYTES,
@@ -245,7 +245,7 @@ pub(crate) fn unmap_cache_view(s: &SectionRef, slot: &mut CacheSlot, front_of_li
             let e = entry(va + (i * PAGE_SIZE) as u64).swap(0, Ordering::AcqRel);
             *slot_entry = e;
             if a.present(e) {
-                let frame = a.addr(e) / PAGE_SIZE as u64;
+                let frame = a.addr(e).pfn();
                 if a.dirty(e) {
                     db.mark_modified(frame);
                     dirty += 1;
@@ -275,7 +275,7 @@ pub(crate) fn unmap_cache_view(s: &SectionRef, slot: &mut CacheSlot, front_of_li
             if !a.present(e) {
                 continue;
             }
-            let frame = a.addr(e) / PAGE_SIZE as u64;
+            let frame = a.addr(e).pfn();
             let unshared = pfn::frames(&mut g)
                 .db
                 .unshare(frame, no_write, front_of_list);
@@ -386,7 +386,7 @@ pub(crate) fn fault(va: u64, access: pte::Access, user_mode: bool) -> Option<Res
 /// The frame behind `va`, a page of a mapped view, made valid and
 /// locked for I/O (`MmProbeAndLockPages`): the frame stays in memory
 /// until [`unlock_page`].
-pub(crate) fn lock_page(va: u64) -> Result<u64, NTSTATUS> {
+pub(crate) fn lock_page(va: u64) -> Result<Pfn, NTSTATUS> {
     loop {
         resolve(va & !(PAGE_SIZE as u64 - 1), Mode::FaultIn)?;
         let mut g = pfn::lock();
@@ -395,7 +395,7 @@ pub(crate) fn lock_page(va: u64) -> Result<u64, NTSTATUS> {
         if !a.present(e) {
             continue; // trimmed meanwhile: again
         }
-        let frame = a.addr(e) / PAGE_SIZE as u64;
+        let frame = a.addr(e).pfn();
         if let Err(e) = pfn::frames(&mut g).db.reference(frame) {
             crate::debug::bugcheck(format_args!("mm: locking a cache page: {}", e.0));
         }
@@ -416,11 +416,11 @@ pub(crate) fn lock_page(va: u64) -> Result<u64, NTSTATUS> {
 /// `frame` must name a currently resident frame whose mapping cannot be torn
 /// down concurrently without synchronization, and every call on a prototype
 /// frame must be paired with [`unlock_page`].
-pub(crate) unsafe fn lock_if_prototype(frame: u64) {
+pub(crate) unsafe fn lock_if_prototype(frame: Pfn) {
     let mut g = pfn::lock();
     let e = {
         let db = &mut pfn::frames(&mut g).db;
-        if frame >= db.len() {
+        if frame.raw() >= db.len().raw() {
             return;
         }
         let e = *db.get(frame);
@@ -451,11 +451,11 @@ pub(crate) unsafe fn lock_if_prototype(frame: u64) {
 /// If `frame` is a managed `PROTOTYPE` section page, the caller must own one
 /// live pin from [`lock_page`] or [`lock_if_prototype`], and must not unlock
 /// the same pin twice.
-pub(crate) unsafe fn unlock_page(frame: u64) -> bool {
+pub(crate) unsafe fn unlock_page(frame: Pfn) -> bool {
     let mut g = pfn::lock();
     let e = {
         let db = &pfn::frames(&mut g).db;
-        if frame >= db.len() {
+        if frame.raw() >= db.len().raw() {
             return false;
         }
         let e = *db.get(frame);
@@ -566,9 +566,7 @@ pub(crate) fn set_range_modified(va: usize, len: usize) -> bool {
         }
         let e = entry(page as u64).load(Ordering::Acquire);
         if a.present(e) {
-            pfn::frames(&mut g)
-                .db
-                .mark_modified(a.addr(e) / PAGE_SIZE as u64);
+            pfn::frames(&mut g).db.mark_modified(a.addr(e).pfn());
             marked = true;
         }
     }
@@ -679,9 +677,9 @@ pub(crate) extern "C" fn MmSetAddressRangeModified(
         while page < end {
             let e = guard.read_pte(page);
             if a.present(e) {
-                let pfn = a.addr(e) / PAGE_SIZE as u64;
+                let pfn = a.addr(e).pfn();
                 let db = &mut pfn::frames(&mut g).db;
-                if pfn < db.len() {
+                if pfn.raw() < db.len().raw() {
                     db.mark_modified(pfn);
                     marked = true;
                 }

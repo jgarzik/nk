@@ -359,7 +359,9 @@ mod embedded_tests {
         // SAFETY: two fresh frames in the direct map.
         unsafe {
             memory::phys_to_virt(frames).cast::<u64>().write(OLD);
-            memory::phys_to_virt(frames + 4096).cast::<u64>().write(NEW);
+            memory::phys_to_virt(frames.saturating_add(4096))
+                .cast::<u64>()
+                .write(NEW);
         }
         let check = || {
             map::map(va, frames, 1, Prot::RO).map_err(|_| "map failed")?;
@@ -375,7 +377,7 @@ mod embedded_tests {
             // SAFETY: the test's own page; the other processors only read it
             // when asked, and are not asked meanwhile.
             unsafe { map::unmap(va, 1) };
-            map::map(va, frames + 4096, 1, Prot::RO).map_err(|_| "remap failed")?;
+            map::map(va, frames.saturating_add(4096), 1, Prot::RO).map_err(|_| "remap failed")?;
             call_all(read_page, va as usize);
             if SLOT[..cpus]
                 .iter()

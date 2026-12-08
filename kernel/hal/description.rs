@@ -43,7 +43,7 @@ fn acpi_bios() -> Option<Vec<u8>> {
     // the direct map covers and nothing writes.
     let map = unsafe {
         crate::foreign::ForeignSlice::from_raw(
-            crate::memory::phys_to_virt(info.mmap_phys),
+            crate::memory::phys_to_virt(crate::memory::Pa::new(info.mmap_phys)),
             info.mmap_len as usize,
         )
     }?;

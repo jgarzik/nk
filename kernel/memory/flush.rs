@@ -11,11 +11,11 @@
 //! pages modified, and a write that failed for want of memory or over a
 //! bad sector is tried again page by page (`MiIsRetryIoStatus`).
 
-use super::PAGE_SIZE;
 use super::fault::PagingMdl;
 use super::pfn::{self, Guard, PfnLock};
 use super::pool::PoolBox;
 use super::section::{self, ControlArea, FlushHold, Sop, SubsectionHold};
+use super::{PAGE_SIZE, Pfn};
 use crate::arch;
 use crate::object::object::ObRef;
 use core::mem::MaybeUninit;
@@ -386,7 +386,7 @@ enum Gathered {
     Run {
         start: usize,
         view_va: u64,
-        frames: [u64; WRITE_CLUSTER],
+        frames: [Pfn; WRITE_CLUSTER],
         len: usize,
     },
     /// The page at this index is being written by another flush; the
@@ -406,7 +406,7 @@ fn gather(
     event: &mut MaybeUninit<KEVENT>,
     waiter: &mut FlushWaiter,
 ) -> Gathered {
-    let mut frames = [0u64; WRITE_CLUSTER];
+    let mut frames = [Pfn::ZERO; WRITE_CLUSTER];
     let mut nframes = 0usize;
     // Declared before `pfn::lock()` so LIFO drop always releases `pfn::lock()`
     // before issuing the cross-CPU TLB shootdown on every exit path.
@@ -496,7 +496,7 @@ fn write(
     first_page: u64,
     view_va: u64,
     start: usize,
-    frames: &[u64],
+    frames: &[Pfn],
     mdl_buf: &mut WriteMdl,
 ) -> NTSTATUS {
     let file_ptr = file.as_ptr();
@@ -747,7 +747,7 @@ pub(crate) enum FilePage {
     /// In memory: its frame, where it is, whether it is modified, and
     /// its references.
     Resident {
-        frame: u64,
+        frame: Pfn,
         location: Location,
         modified: bool,
         references: u16,

@@ -23,7 +23,7 @@
 
 use super::pfn::{self, Guard, PfnLock};
 use super::pool::PoolArc;
-use super::{PAGE_SIZE, pool};
+use super::{PAGE_SIZE, Pfn, ProtoPte, pool};
 use crate::object::object::{self, ObRef, SECTION_TYPE};
 use core::ffi::c_void;
 use core::mem::ManuallyDrop;
@@ -358,7 +358,7 @@ pub(crate) struct Subsection {
     /// The system-cache view that maps it, or 0.
     pub view_va: LockedCell<u64, PfnLock>,
     next: LockedCell<*mut Subsection, PfnLock>,
-    pub protos: [LockedCell<u64, PfnLock>; SUBSECTION_PAGES],
+    pub protos: [LockedCell<ProtoPte, PfnLock>; SUBSECTION_PAGES],
 }
 
 /// A file's data control area.
@@ -1208,7 +1208,7 @@ pub(super) fn locate_proto(backing: nk_memory::pfn::ProtoBacking) -> (*mut Subse
     let proto = backing.pte();
     let Proto::Subsection(ss) = Proto::decode(original) else {
         crate::debug::bugcheck(format_args!(
-            "mm: a page's original PTE {original:#x} is not in subsection format"
+            "mm: a page's original PTE {original:?} is not in subsection format"
         ));
     };
     let base = core::mem::offset_of!(Subsection, protos) as u64 + ss;
@@ -1356,7 +1356,7 @@ pub(crate) fn reap() {
 /// Pop the oldest standby page from its file, restore its prototype PTE, and
 /// return its PFN directly (leaving its bitmap bit allocated) so single-frame
 /// allocation (`pfn::take(1)`) finishes in O(1) without re-scanning the bitmap.
-pub(crate) fn reclaim_one(g: &mut Guard) -> Option<u64> {
+pub(crate) fn reclaim_one(g: &mut Guard) -> Option<Pfn> {
     let f = pfn::frames(g);
     let (frame, backing) = f.db.reclaim()?;
     let (ss, index) = locate_proto(backing);

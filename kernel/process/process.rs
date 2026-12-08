@@ -788,7 +788,7 @@ pub(crate) fn init(time: u64, winpe: bool) -> Result<(), &'static str> {
     let token_raw = token.as_ptr();
     crate::security::token::init()?;
     let seq = NEXT_PROCESS_SEQ.fetch_add(1, Ordering::Relaxed);
-    let dtb = arch::kernel_address_space_pa();
+    let dtb = arch::kernel_address_space_pa().raw();
     let sys_ref = object::create_in_place(object::InitPinned::infallible(
         Process {
             object: object::Opaque::zeroed(),
@@ -901,7 +901,7 @@ pub(crate) fn create_minimal_unpublished(
         |placed| {
             init_eprocess_prefix(
                 placed,
-                dtb,
+                dtb.raw(),
                 token,
                 Some(table_guard),
                 pid,

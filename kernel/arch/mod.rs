@@ -128,13 +128,13 @@ impl SmapSaved {
 /// arbitrary integer to [`switch_address_space`], [`copy_kernel_half`], or
 /// [`set_session_pdpt`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) struct PageTableRoot(u64);
+pub(crate) struct PageTableRoot(nk_memory::Pa);
 
 impl PageTableRoot {
     /// Mint a root capability from an architecture-verified non-zero,
     /// page-aligned root page-table physical address.
     #[inline]
-    pub(super) const fn from_arch_phys(pa: u64) -> Self {
+    pub(super) const fn from_arch_phys(pa: nk_memory::Pa) -> Self {
         Self(pa)
     }
 
@@ -147,10 +147,19 @@ impl PageTableRoot {
 
     /// Physical address of the root page-table frame (page-aligned, non-zero).
     #[inline]
-    pub(crate) const fn pa(self) -> u64 {
+    pub(crate) const fn pa(self) -> nk_memory::Pa {
         self.0
     }
 }
+
+/// Active target's page-table encoding type.
+#[cfg(target_arch = "x86_64")]
+pub(crate) type PtArch = nk_memory::pt::X86_64;
+#[cfg(target_arch = "aarch64")]
+pub(crate) type PtArch = nk_memory::pt::Aarch64;
+
+/// Architecture-typed page-table entry for the active target.
+pub(crate) type KernelPte = nk_memory::Pte<PtArch>;
 
 /// Single source of truth for exported routines entered through
 /// `nk_with_caller_context` across all architectures.

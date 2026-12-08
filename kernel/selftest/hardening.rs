@@ -2028,7 +2028,7 @@ nk_harden_ss_end:
 
     fn run_snippet(
         proc: *mut process::Process,
-        code_pa: u64,
+        code_pa: memory::Pa,
         start: *const u8,
         end: *const u8,
     ) -> Result<(), &'static str> {
@@ -2265,8 +2265,8 @@ nk_harden_ss_end:
                 return Err("probe_and_lock(user page) failed");
             }
             // SAFETY: `m` is locked; first PFN follows the MDL header.
-            let pfn = unsafe { m.add(1).cast::<u64>().read() };
-            let pa = pfn * memory::PAGE_SIZE as u64;
+            let pfn = memory::Pfn::new(unsafe { m.add(1).cast::<u64>().read() });
+            let pa = pfn.pa();
 
             // Release the user VA while the MDL is STILL locked!
             let mut free_base: *mut c_void = va.cast();

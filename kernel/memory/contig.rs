@@ -11,7 +11,7 @@
 
 #![allow(non_snake_case)]
 
-use super::{PAGE_SIZE, pool};
+use super::{PAGE_SIZE, Pa, pool};
 use core::ffi::c_void;
 use nk_memory::frames::Within;
 use nk_memory::protect;
@@ -22,7 +22,12 @@ const TAG: u32 = u32::from_le_bytes(*b"MmCm");
 /// address in `lowest..=highest`, not crossing a multiple of `boundary`
 /// (0: no boundary). Null if there is no such run free.
 pub(crate) fn alloc(bytes: usize, lowest: u64, highest: u64, boundary: u64) -> *mut u8 {
-    match Within::bytes(lowest, highest, boundary, PAGE_SIZE as u64) {
+    match Within::bytes(
+        Pa::new(lowest),
+        Pa::new(highest),
+        boundary,
+        PAGE_SIZE as u64,
+    ) {
         Some(within) if bytes != 0 => pool::alloc_contiguous(bytes, TAG, &within),
         _ => core::ptr::null_mut(),
     }

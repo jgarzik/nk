@@ -16,6 +16,8 @@
 //!   set, bits 16-63 the address of its subsection;
 //! - protection, in the invalid forms: bits 5-9.
 
+use crate::addr::{Pfn, ProtoPte};
+
 /// Windows' protection code for read-write pages (`MM_READWRITE`).
 pub const MM_READWRITE: u64 = 4;
 
@@ -62,7 +64,7 @@ pub enum UserSwPte {
     },
     /// Private frame held in a non-valid software PTE (e.g. `PAGE_NOACCESS`,
     /// `PAGE_GUARD`, or in-flight swap-out transition).
-    Transition { pfn: u64, mm_prot: u8 },
+    Transition { pfn: Pfn, mm_prot: u8 },
     /// Prototype pointer referencing a section's prototype PTE, with an
     /// optional per-page 5-bit `mm_prot` override (`0` = inherit VAD/image
     /// default; `1..=31` = explicit protection from `NtProtectVirtualMemory`,
@@ -88,7 +90,9 @@ impl UserSwPte {
                     | (((pf_index as u64) & 0xF) << PF_INDEX_SHIFT)
             }
             Self::Transition { pfn, mm_prot } => {
-                ((pfn << 12) & PFN_MASK) | TRANSITION | (((mm_prot as u64) & 0x1F) << PROT_SHIFT)
+                ((pfn.raw() << 12) & PFN_MASK)
+                    | TRANSITION
+                    | (((mm_prot as u64) & 0x1F) << PROT_SHIFT)
             }
             Self::Prototype { proto_va, mm_prot } => {
                 (proto_va << 16) | PROTOTYPE | (((mm_prot as u64) & 0x1F) << PROT_SHIFT)
@@ -107,7 +111,7 @@ impl UserSwPte {
             }
         } else if entry & TRANSITION != 0 {
             Self::Transition {
-                pfn: (entry & PFN_MASK) >> 12,
+                pfn: Pfn::new((entry & PFN_MASK) >> 12),
                 mm_prot: ((entry & PROT_MASK) >> PROT_SHIFT) as u8,
             }
         } else {
@@ -154,9 +158,9 @@ pub fn prototype_target(entry: u64) -> Option<u64> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Proto {
     /// In memory and mapped: the frame number.
-    Valid(u64),
+    Valid(Pfn),
     /// In memory, on a list or under I/O: the frame number.
-    Transition(u64),
+    Transition(Pfn),
     /// In the file only (or unallocated demand-zero for a pagefile section):
     /// the address of the subsection.
     Subsection(u64),
@@ -168,10 +172,10 @@ pub enum Proto {
 }
 
 impl Proto {
-    pub fn encode(self) -> u64 {
-        match self {
-            Self::Valid(pfn) => pfn << 12 | VALID,
-            Self::Transition(pfn) => pfn << 12 & PFN_MASK | TRANSITION | MM_READWRITE << 5,
+    pub fn encode(self) -> ProtoPte {
+        let raw = match self {
+            Self::Valid(pfn) => pfn.raw() << 12 | VALID,
+            Self::Transition(pfn) => pfn.raw() << 12 & PFN_MASK | TRANSITION | MM_READWRITE << 5,
             Self::Subsection(address) => pack(address) | PROTOTYPE | MM_READWRITE << 5,
             Self::Pagefile {
                 pf_index,
@@ -184,16 +188,18 @@ impl Proto {
                     | ((u64::from(pf_index) & 0xF) << PF_INDEX_SHIFT)
             }
             Self::Zero => 0,
-        }
+        };
+        ProtoPte::from_raw(raw)
     }
 
-    pub fn decode(entry: u64) -> Self {
+    pub fn decode(entry: ProtoPte) -> Self {
+        let entry = entry.raw();
         if entry & VALID != 0 {
-            Self::Valid((entry & PFN_MASK) >> 12)
+            Self::Valid(Pfn::new((entry & PFN_MASK) >> 12))
         } else if entry & PROTOTYPE != 0 {
             Self::Subsection(unpack(entry))
         } else if entry & TRANSITION != 0 {
-            Self::Transition((entry & PFN_MASK) >> 12)
+            Self::Transition(Pfn::new((entry & PFN_MASK) >> 12))
         } else {
             let page_offset = (entry >> 32) as u32;
             if page_offset != 0 {
@@ -280,8 +286,8 @@ mod tests {
     #[test]
     fn every_format_round_trips() {
         for p in [
-            Proto::Valid(0x12_3456),
-            Proto::Transition(0xF_FFFF_FFFF),
+            Proto::Valid(Pfn::new(0x12_3456)),
+            Proto::Transition(Pfn::new(0xF_FFFF_FFFF)),
             Proto::Subsection(0xFFFF_9100_0000_1238),
             Proto::Subsection(0x0000_7FFF_0000_0040),
             Proto::Pagefile {
@@ -300,12 +306,12 @@ mod tests {
 
     #[test]
     fn the_encodings_are_windows() {
-        let s = Proto::Subsection(0xFFFF_9100_0000_1238).encode();
+        let s = Proto::Subsection(0xFFFF_9100_0000_1238).encode().raw();
         assert_eq!(s & 1, 0);
         assert_eq!(s & 1 << 10, 1 << 10);
         assert_eq!(s >> 16, 0xFFFF_9100_0000_1238 & 0xFFFF_FFFF_FFFF);
         assert_eq!(s >> 5 & 0x1F, MM_READWRITE);
-        let t = Proto::Transition(0x1234).encode();
+        let t = Proto::Transition(Pfn::new(0x1234)).encode().raw();
         assert_eq!(t & (1 | 1 << 10 | 1 << 11), 1 << 11);
         assert_eq!(t >> 12 & 0xF_FFFF_FFFF, 0x1234);
     }
@@ -342,11 +348,11 @@ mod tests {
                 mm_prot: 6 | 0x10,
             },
             UserSwPte::Transition {
-                pfn: 0x12_3456,
+                pfn: Pfn::new(0x12_3456),
                 mm_prot: 8,
             },
             UserSwPte::Transition {
-                pfn: 0xAB_CDEF,
+                pfn: Pfn::new(0xAB_CDEF),
                 mm_prot: 4 | 0x10,
             },
             UserSwPte::Prototype {

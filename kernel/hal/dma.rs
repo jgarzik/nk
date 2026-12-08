@@ -122,7 +122,7 @@ fn dma_cache_sync(pa: u64, len: u32, write_to_device: bool) {
     if len == 0 {
         return;
     }
-    crate::arch::dma_cache_sync_ram(pa, len as usize, write_to_device);
+    crate::arch::dma_cache_sync_ram(memory::Pa::new(pa), len as usize, write_to_device);
 }
 
 /// An adapter: NK's state, then what the driver sees.
@@ -153,12 +153,12 @@ unsafe fn own<'a>(adapter: *mut DMA_ADAPTER) -> &'a Own {
 /// The frames a device of these limits can reach.
 fn reach(limits: &Limits) -> Within {
     Within {
-        lowest: 0,
+        lowest: memory::Pfn::ZERO,
         // The last frame that lies wholly at or below the highest
         // address.
-        highest: (limits.highest() - (PAGE - 1)) / PAGE,
-        align: 1,
-        boundary: 0,
+        highest: memory::Pfn::new((limits.highest() - (PAGE - 1)) / PAGE),
+        align: memory::PageCount::ONE,
+        boundary: memory::PageCount::ZERO,
     }
 }
 
@@ -296,7 +296,7 @@ unsafe fn common_buffer(
     let pa = memory::direct_to_phys(buffer);
     if crate::arch::DMA_NEEDS_UNCACHED_COMMON && !cache_enabled {
         let pages = (length as usize).div_ceil(PAGE_SIZE).max(1);
-        dma_cache_sync(pa, (pages * PAGE_SIZE) as u32, false);
+        dma_cache_sync(pa.raw(), (pages * PAGE_SIZE) as u32, false);
         let prot = nk_memory::pt::Prot {
             write: true,
             exec: false,
@@ -321,7 +321,7 @@ unsafe fn common_buffer(
             };
             if pushed.is_ok() {
                 // SAFETY: per the contract.
-                unsafe { logical_address.write(pa as i64) };
+                unsafe { logical_address.write(pa.raw() as i64) };
                 return core::ptr::with_exposed_provenance_mut(va as usize);
             }
             // `Err(alias)` drops outside the lock, unmapping and freeing `buffer`.
@@ -332,7 +332,7 @@ unsafe fn common_buffer(
         return core::ptr::null_mut();
     }
     // SAFETY: per the contract.
-    unsafe { logical_address.write(pa as i64) };
+    unsafe { logical_address.write(pa.raw() as i64) };
     buffer.cast()
 }
 
@@ -643,7 +643,10 @@ unsafe fn pages_of_offset(mdl: *mut MDL, offset: u64, length: u32) -> Option<u32
 /// # Safety
 /// Both are RAM NK may touch: a locked buffer's page, a bounce frame.
 unsafe fn copy(pa: u64, bounce: u64, length: u32, to_bounce: bool) {
-    let (memory, page) = (memory::phys_to_virt(pa), memory::phys_to_virt(bounce));
+    let (memory, page) = (
+        memory::phys_to_virt(memory::Pa::new(pa)),
+        memory::phys_to_virt(memory::Pa::new(bounce)),
+    );
     // SAFETY: per the contract; the two never overlap.
     unsafe {
         if to_bounce {
@@ -715,7 +718,7 @@ unsafe fn unbounce(record: *mut Record, count: u32, copy_back: bool) {
             if copy_back {
                 copy(b.memory, b.bounce, b.length, false);
             }
-            memory::free_frames(b.bounce & !(PAGE - 1), 1);
+            memory::free_frames(memory::Pa::new(b.bounce & !(PAGE - 1)), 1);
         }
     }
 }
@@ -809,7 +812,7 @@ unsafe fn build_offset(
             let Some(page) = memory::alloc_frames_within(1, &within) else {
                 return false;
             };
-            let bounce = page + pa % PAGE;
+            let bounce = page.raw() + pa % PAGE;
             if write_to_device {
                 copy(pa, bounce, len, true);
             }
@@ -1130,7 +1133,7 @@ unsafe extern "C" fn BuildMdlFromScatterGatherList(
             let first_pa = elements.read().Address as u64;
             (
                 (first_pa & (PAGE - 1)) as u32,
-                memory::phys_to_virt(first_pa & !(PAGE - 1)).cast::<c_void>(),
+                memory::phys_to_virt(memory::Pa::new(first_pa & !(PAGE - 1))).cast::<c_void>(),
             )
         } else {
             (0, core::ptr::null_mut())
@@ -1291,7 +1294,7 @@ unsafe fn register(base: *mut c_void, page: usize) -> u64 {
                 "a transfer needs map register {page}, which {base:p} does not have"
             ));
         }
-        regs.slots[page].bounce.pa()
+        regs.slots[page].bounce.pa().raw()
     }
 }
 
@@ -1319,7 +1322,7 @@ unsafe fn register_for_pa(base: *mut c_void, pa_page: u64) -> u64 {
         let mut free_idx: Option<usize> = None;
         for (i, slot) in regs.slots.iter().enumerate() {
             if slot.mapped_pa == pa_page {
-                return slot.bounce.pa();
+                return slot.bounce.pa().raw();
             }
             if slot.mapped_pa == 0 && free_idx.is_none() {
                 free_idx = Some(i);
@@ -1332,7 +1335,7 @@ unsafe fn register_for_pa(base: *mut c_void, pa_page: u64) -> u64 {
             ));
         };
         regs.slots[i].mapped_pa = pa_page;
-        regs.slots[i].bounce.pa()
+        regs.slots[i].bounce.pa().raw()
     }
 }
 
@@ -1355,7 +1358,7 @@ unsafe fn take_register_for_pa(base: *mut c_void, pa_page: u64) -> Option<u64> {
         }
         for slot in regs.slots.iter_mut() {
             if slot.mapped_pa == pa_page {
-                let bounce = slot.bounce.pa();
+                let bounce = slot.bounce.pa().raw();
                 slot.mapped_pa = 0;
                 return Some(bounce);
             }

@@ -264,7 +264,7 @@ fn run(verdicts: &mut Vec<(&'static str, Result<(), &'static str>)>) -> Result<(
     let hw_dirty = {
         use nk_memory::pt::{Arch, Prot};
         let a = crate::arch::pt_arch();
-        !a.dirty(a.leaf(0, 0, Prot::RW))
+        !a.dirty(a.leaf(crate::memory::Pa::ZERO, 0, Prot::RW))
     };
     let [_, standby, _, no_write] = pfn::counts();
     cache::unmap_cache_view(&s, slot, false);

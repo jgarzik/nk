@@ -27,6 +27,7 @@ use nk_bootinfo::{
     OVERLAY_MODULE, Ramdisk, Serial, block_ram_kind, has_firmware_mem, has_ram, ram_top, regions,
     stack_top_in, windows_time,
 };
+use nk_memory::Pa;
 use nk_memory::pt::{self, Prot, TableMem};
 use nk_pe::Pe;
 use nk_registry::regf::Regf;
@@ -62,19 +63,19 @@ static PANIC_SERIAL_BASE: AtomicU64 = AtomicU64::new(arch::DEFAULT_SERIAL.base);
 struct Tables<'a>(&'a efi::Boot);
 
 impl TableMem for Tables<'_> {
-    fn alloc_table(&mut self) -> Option<u64> {
-        self.0.alloc_pages(1)
+    fn alloc_table(&mut self) -> Option<Pa> {
+        self.0.alloc_pages(1).map(Pa::new)
     }
 
-    fn read(&self, table: u64, index: usize) -> u64 {
+    fn read(&self, table: Pa, index: usize) -> u64 {
         // SAFETY: `table` came from `alloc_table`: a live, identity-mapped
         // page of 512 entries; `index` is below 512.
-        unsafe { (table as *const u64).add(index).read() }
+        unsafe { (table.raw() as *const u64).add(index).read() }
     }
 
-    fn write(&mut self, table: u64, index: usize, entry: u64) {
+    fn write(&mut self, table: Pa, index: usize, entry: u64) {
         // SAFETY: as in `read`; nothing else references table pages.
-        unsafe { (table as *mut u64).add(index).write(entry) }
+        unsafe { (table.raw() as *mut u64).add(index).write(entry) }
     }
 }
 
@@ -432,15 +433,16 @@ fn build_tables(
     boot: &efi::Boot,
     arch: &arch::PtArch,
     pe: &Pe<'_>,
-    image_phys: u64,
+    image_phys: Pa,
     map: &[u8],
     desc_size: usize,
-) -> Result<u64, &'static str> {
+) -> Result<Pa, &'static str> {
     let mut t = Tables(boot);
     // Place the root page table below 4 GiB so x86-64 AP bootstrap can load
     // CR3 in 32-bit protected mode even on >4 GiB machines (BOOT-1).
     let root = boot
         .alloc_pages_below(1, u64::from(u32::MAX))
+        .map(Pa::new)
         .or_else(|| t.alloc_table())
         .ok_or("out of memory for page tables")?;
     let top = arch::map_top(ram_top(map, desc_size)).next_multiple_of(BLOCK_2M);
@@ -451,12 +453,15 @@ fn build_tables(
     // 4 KiB pages for mixed blocks so Reserved/NVS/Unusable ranges are never
     // mapped cached RW.
     for block in (0..top).step_by(BLOCK_2M as usize) {
+        let block_pa = Pa::new(block);
         match block_ram_kind(map, desc_size, block, BLOCK_2M) {
             BlockRam::AllRam => {
-                pt::map(&mut t, arch, root, HHDM_BASE + block, block, 1, Prot::RW).map_err(fail)?;
+                pt::map(&mut t, arch, root, HHDM_BASE + block, block_pa, 1, Prot::RW)
+                    .map_err(fail)?;
             }
             BlockRam::AllFirmwareMem => {
-                pt::map(&mut t, arch, root, HHDM_BASE + block, block, 1, Prot::WC).map_err(fail)?;
+                pt::map(&mut t, arch, root, HHDM_BASE + block, block_pa, 1, Prot::WC)
+                    .map_err(fail)?;
             }
             BlockRam::NoRam => {
                 pt::map(
@@ -464,7 +469,7 @@ fn build_tables(
                     arch,
                     root,
                     HHDM_BASE + block,
-                    block,
+                    block_pa,
                     1,
                     Prot::DEVICE,
                 )
@@ -482,7 +487,8 @@ fn build_tables(
                     } else {
                         Prot::DEVICE
                     };
-                    pt::map(&mut t, arch, root, HHDM_BASE + page, page, 0, prot).map_err(fail)?;
+                    pt::map(&mut t, arch, root, HHDM_BASE + page, Pa::new(page), 0, prot)
+                        .map_err(fail)?;
                 }
             }
         }
@@ -503,8 +509,17 @@ fn build_tables(
                 Some(FirmwareUse::RuntimeMmio) => Prot::DEVICE,
                 None => continue,
             };
-            pt::map_range(&mut t, arch, root, r.phys, r.phys, r.pages * 4096, 0, prot)
-                .map_err(fail)?;
+            pt::map_range(
+                &mut t,
+                arch,
+                root,
+                r.phys,
+                Pa::new(r.phys),
+                r.pages * 4096,
+                0,
+                prot,
+            )
+            .map_err(fail)?;
         }
     }
 
@@ -513,7 +528,8 @@ fn build_tables(
     }
     for rva in (0..pe.headers().size_of_image).step_by(4096) {
         if let Some(prot) = page_prot(pe, rva) {
-            let (va, pa) = (KERNEL_BASE + u64::from(rva), image_phys + u64::from(rva));
+            let va = KERNEL_BASE + u64::from(rva);
+            let pa = Pa::new(image_phys.raw() + u64::from(rva));
             pt::map(&mut t, arch, root, va, pa, 0, prot).map_err(fail)?;
         }
     }
@@ -538,9 +554,9 @@ fn serial(boot: &efi::Boot) -> Serial {
 /// `exit_boot_services` succeeds, no fallible operations remain.
 struct Prepared {
     info: BootInfo,
-    info_phys: u64,
+    info_phys: Pa,
     mmap: &'static mut [u8],
-    root: u64,
+    root: Pa,
     entry: u64,
     stack_top: u64,
 }
@@ -574,9 +590,10 @@ fn prepare(boot: &efi::Boot, image: efi::Handle) -> Result<Prepared, &'static st
         "nkload: kernel {size:#x} bytes at {image_phys:#x} -> {KERNEL_BASE:#x}"
     );
 
-    let info_phys = boot
-        .alloc_pages(size_of::<BootInfo>().div_ceil(4096))
-        .ok_or("out of memory")?;
+    let info_phys = Pa::new(
+        boot.alloc_pages(size_of::<BootInfo>().div_ceil(4096))
+            .ok_or("out of memory")?,
+    );
     let stack = boot.alloc_pages(STACK_PAGES).ok_or("out of memory")?;
     let stack_top = HHDM_BASE
         + stack_top_in(stack, (STACK_PAGES * 4096) as u64).ok_or("no room for the boot stack")?;
@@ -647,7 +664,14 @@ fn prepare(boot: &efi::Boot, image: efi::Handle) -> Result<Prepared, &'static st
 
     let pt_arch = arch::pt_arch(&mut info)?;
     let (len, desc_size, _) = boot.memory_map(mmap).ok_or("cannot read the memory map")?;
-    let root = build_tables(boot, &pt_arch, &pe, image_phys, &mmap[..len], desc_size)?;
+    let root = build_tables(
+        boot,
+        &pt_arch,
+        &pe,
+        Pa::new(image_phys),
+        &mmap[..len],
+        desc_size,
+    )?;
     println!(boot, "nkload: starting kernel");
 
     Ok(Prepared {
@@ -678,7 +702,7 @@ fn exit_and_enter(
                 prep.info.mmap_len = len as u64;
                 prep.info.mmap_desc_size = desc_size as u64;
                 // SAFETY: `info_phys` is a fresh allocation large enough for BootInfo.
-                unsafe { (prep.info_phys as *mut BootInfo).write(prep.info) };
+                unsafe { (prep.info_phys.raw() as *mut BootInfo).write(prep.info) };
                 // SAFETY: boot services are gone; `root` maps the kernel image,
                 // the direct map holding the stack and BootInfo, and (where the
                 // architecture needs it) the identity range this code runs from.
@@ -687,7 +711,7 @@ fn exit_and_enter(
                         prep.root,
                         prep.entry,
                         prep.stack_top,
-                        HHDM_BASE + prep.info_phys,
+                        HHDM_BASE + prep.info_phys.raw(),
                     )
                 }
             }

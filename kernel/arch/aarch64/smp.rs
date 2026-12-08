@@ -84,22 +84,22 @@ unsafe extern "C" {
 /// Physical addresses of the AP bootstrap stub and parameter frame.
 #[derive(Clone, Copy)]
 struct Bootstrap {
-    stub: u64,
-    parameters: u64,
+    stub: memory::Pa,
+    parameters: memory::Pa,
 }
 
 static BOOTSTRAP: BootOnce<Bootstrap> = BootOnce::new();
 
 /// The physical address behind kernel address `va`, as the processor
 /// translates it.
-fn physical(va: u64) -> Option<u64> {
+fn physical(va: u64) -> Option<memory::Pa> {
     let par: u64;
     // SAFETY: an address-translation query; it writes only `PAR_EL1`.
     unsafe {
         asm!("at s1e1r, {va}", "isb", "mrs {par}, par_el1", va = in(reg) va, par = out(reg) par, options(nostack));
     }
     // Bit 0 reports a failed translation.
-    (par & 1 == 0).then_some(par & 0x0000_FFFF_FFFF_F000 | va & 0xFFF)
+    (par & 1 == 0).then(|| memory::Pa::new((par & 0x0000_FFFF_FFFF_F000) | (va & 0xFFF)))
 }
 
 /// Build what every start needs. Done once.
@@ -111,12 +111,13 @@ pub(crate) fn prepare(_: &BootInfo) -> Result<(), &'static str> {
     let stub = physical(start).ok_or("the start-up stub has no physical address")?;
     // Tables that map the stub's page to itself, executable.
     let root = memory::alloc_frames(1).ok_or("no memory for the start-up tables")?;
+    let stub_page = stub.page_floor();
     pt::map(
         &mut Tables,
         &super::pt_arch(),
         root,
-        stub & !0xFFF,
-        stub & !0xFFF,
+        stub_page.raw(),
+        stub_page,
         0,
         Prot::RX,
     )
@@ -141,8 +142,8 @@ pub(crate) fn prepare(_: &BootInfo) -> Result<(), &'static str> {
         memory::phys_to_virt(parameters)
             .cast::<Parameters>()
             .write(Parameters {
-                ttbr0: root,
-                ttbr1: super::pt_root(),
+                ttbr0: root.raw(),
+                ttbr1: super::pt_root().raw(),
                 tcr,
                 mair,
                 sctlr,
@@ -207,7 +208,7 @@ pub(crate) unsafe fn start(number: usize, stack_top: u64) -> Result<(), &'static
         asm!("dsb sy", options(nostack));
     }
     let target = platform::get().cpus()[number].hw_id;
-    match cpu_on(conduit, target, boot.stub, boot.parameters) {
+    match cpu_on(conduit, target, boot.stub.raw(), boot.parameters.raw()) {
         0 => Ok(()),
         -2 => Err("firmware: CPU_ON invalid parameters"),
         -4 => Err("firmware: the processor is already on"),

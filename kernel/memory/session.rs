@@ -11,7 +11,7 @@
 
 #![allow(non_snake_case)]
 
-use super::{PAGE_SIZE, map, phys_to_virt, view};
+use super::{PAGE_SIZE, Pa, map, phys_to_virt, view};
 use crate::arch;
 use crate::executive::pushlock::PushLock;
 use crate::object::object::ObRef;
@@ -56,9 +56,9 @@ pub(crate) fn free_session_image_va(base: u64, pages: usize) {
 
 /// Map one 4 KiB session-image page (`va -> pa`, non-global) into `pdpt`.
 pub(crate) fn map_session_image_page(
-    pdpt: u64,
+    pdpt: Pa,
     va: u64,
-    pa: u64,
+    pa: Pa,
     prot: Prot,
 ) -> Result<(), MapError> {
     if !arch::session_space_supported() {
@@ -68,7 +68,7 @@ pub(crate) fn map_session_image_page(
 }
 
 /// Unmap `pages` 4 KiB session-image pages starting at `base` from `pdpt`.
-pub(crate) fn unmap_session_image_range(pdpt: u64, base: u64, pages: usize) {
+pub(crate) fn unmap_session_image_range(pdpt: Pa, base: u64, pages: usize) {
     let mut any = false;
     for i in 0..pages {
         let va = base + (i * PAGE_SIZE) as u64;
@@ -90,11 +90,11 @@ pub(crate) fn flush_session_image_range(base: u64, pages: usize) {
 
 /// Unmap all mapped pages of a [`SessionView`], shoot down TLBs across CPUs,
 /// and release their PFN share counts in fixed-size stack batches.
-fn unmap_and_unshare_session_view(pdpt: u64, entry: &SessionView) {
-    let mut batch = [(0u64, 0u64); 64];
+fn unmap_and_unshare_session_view(pdpt: Pa, entry: &SessionView) {
+    let mut batch = [(0u64, Pa::ZERO); 64];
     let mut len = 0usize;
     let mut tlb = super::TlbBatch::new();
-    let flush_batch = |batch: &[(u64, u64)], len: &mut usize, tlb: &mut super::TlbBatch| {
+    let flush_batch = |batch: &[(u64, Pa)], len: &mut usize, tlb: &mut super::TlbBatch| {
         tlb.flush();
         for &(sec_page, pa) in &batch[..*len] {
             // SAFETY: `entry.section` pins the section object; TLBs were shot down above.
@@ -119,7 +119,7 @@ fn unmap_and_unshare_session_view(pdpt: u64, entry: &SessionView) {
 /// Tear down any remaining session-space mapped views on session exit,
 /// dropping `SessionViews` lock BEFORE unmapping or dropping section
 /// references (section teardown may invoke `IRP_MJ_CLOSE`).
-pub(crate) fn tear_down_views(pdpt: u64, views_lock: &PushLock<SessionViews>) {
+pub(crate) fn tear_down_views(pdpt: Pa, views_lock: &PushLock<SessionViews>) {
     let drained: Vec<SessionView> = {
         let mut views = views_lock.lock();
         let mut out = Vec::new();
@@ -137,7 +137,7 @@ pub(crate) fn tear_down_views(pdpt: u64, views_lock: &PushLock<SessionViews>) {
 
 /// Read slot `idx` of a direct-mapped page-table frame.
 #[inline]
-fn pt_read_slot(table: u64, idx: usize) -> u64 {
+fn pt_read_slot(table: Pa, idx: usize) -> u64 {
     // SAFETY: `table` is a live page-table frame reachable through HHDM; `idx < 512`.
     unsafe { AtomicU64::from_ptr(phys_to_virt(table).cast::<u64>().add(idx)) }
         .load(Ordering::Acquire)
@@ -145,7 +145,7 @@ fn pt_read_slot(table: u64, idx: usize) -> u64 {
 
 /// Write slot `idx` of a direct-mapped page-table frame.
 #[inline]
-fn pt_write_slot(table: u64, idx: usize, val: u64) {
+fn pt_write_slot(table: Pa, idx: usize, val: u64) {
     // SAFETY: `table` is a live page-table frame reachable through HHDM; `idx < 512`.
     unsafe { AtomicU64::from_ptr(phys_to_virt(table).cast::<u64>().add(idx)) }
         .store(val, Ordering::Release);
@@ -154,7 +154,7 @@ fn pt_write_slot(table: u64, idx: usize, val: u64) {
 /// Atomically install `new` into slot `idx` of a direct-mapped page-table frame
 /// if it still holds `expected`, returning `Ok(())` or `Err(actual)`.
 #[inline]
-fn pt_cas_slot(table: u64, idx: usize, expected: u64, new: u64) -> Result<(), u64> {
+fn pt_cas_slot(table: Pa, idx: usize, expected: u64, new: u64) -> Result<(), u64> {
     // SAFETY: `table` is a live page-table frame reachable through HHDM; `idx < 512`.
     unsafe { AtomicU64::from_ptr(phys_to_virt(table).cast::<u64>().add(idx)) }
         .compare_exchange(expected, new, Ordering::AcqRel, Ordering::Acquire)
@@ -167,8 +167,8 @@ fn pt_cas_slot(table: u64, idx: usize, expected: u64, new: u64) -> Result<(), u6
 /// # Safety
 /// No live process PML4 still references `pdpt` and all session views/images
 /// have already been unmapped.
-pub(crate) unsafe fn free_session_pdpt(pdpt: u64) {
-    if pdpt == 0 {
+pub(crate) unsafe fn free_session_pdpt(pdpt: Pa) {
+    if pdpt.is_zero() {
         return;
     }
     let arch_pt = arch::pt_arch();
@@ -229,7 +229,7 @@ impl SessionViews {
 
 /// Walk `session_pdpt` (level 2 table at PML4 slot 498) and write a non-global
 /// supervisor leaf PTE for 4 KiB page `va -> pa`.
-fn map_session_page(pdpt: u64, va: u64, pa: u64, prot: Prot) -> Result<(), MapError> {
+fn map_session_page(pdpt: Pa, va: u64, pa: Pa, prot: Prot) -> Result<(), MapError> {
     let arch_pt = arch::pt_arch();
     let pdpt_idx = ((va >> 30) & 0x1FF) as usize;
     let pd_idx = ((va >> 21) & 0x1FF) as usize;
@@ -269,7 +269,7 @@ fn map_session_page(pdpt: u64, va: u64, pa: u64, prot: Prot) -> Result<(), MapEr
 
 /// Clear the leaf PTE for 4 KiB session page `va` in `session_pdpt`, returning
 /// its previously mapped physical address if present.
-fn unmap_session_page(pdpt: u64, va: u64) -> Option<u64> {
+fn unmap_session_page(pdpt: Pa, va: u64) -> Option<Pa> {
     let arch_pt = arch::pt_arch();
     let pd_e = pt_read_slot(pdpt, ((va >> 30) & 0x1FF) as usize);
     if !arch_pt.present(pd_e) {
@@ -288,7 +288,7 @@ fn unmap_session_page(pdpt: u64, va: u64) -> Option<u64> {
 }
 
 /// Whether 4 KiB session page `va` is currently mapped present in `pdpt`.
-fn is_session_page_mapped(pdpt: u64, va: u64) -> bool {
+fn is_session_page_mapped(pdpt: Pa, va: u64) -> bool {
     let arch_pt = arch::pt_arch();
     let pd_e = pt_read_slot(pdpt, ((va >> 30) & 0x1FF) as usize);
     if !arch_pt.present(pd_e) {
@@ -872,7 +872,7 @@ pub(crate) unsafe fn unmap_and_unshare_system_range(
 ) {
     let mut i = 0usize;
     while i < mapped_pages {
-        let mut batch = [(0u64, 0u64); 64];
+        let mut batch = [(0u64, Pa::ZERO); 64];
         let mut len = 0usize;
         let chunk_start = i;
         while i < mapped_pages && len < batch.len() {

@@ -99,7 +99,7 @@ pub(crate) fn runtime_services() -> RuntimeTable {
     if table == 0 {
         return RuntimeTable::default();
     }
-    let Some(rt_ptr) = crate::memory::try_phys_to_virt(table) else {
+    let Some(rt_ptr) = crate::memory::try_phys_to_virt(crate::memory::Pa::new(table)) else {
         return RuntimeTable::default();
     };
     // SAFETY: firmware's runtime services table, reachable via the HHDM direct

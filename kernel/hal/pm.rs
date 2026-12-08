@@ -52,7 +52,13 @@ pub(crate) fn init() {
                         cache: nk_memory::pt::Cache::Uncached,
                     };
                     // SAFETY: ACPI FADT describes this fixed-hardware MMIO block.
-                    match unsafe { IoMapping::map_device(at, mapped_len as usize, protection) } {
+                    match unsafe {
+                        IoMapping::map_device(
+                            crate::memory::Pa::new(at),
+                            mapped_len as usize,
+                            protection,
+                        )
+                    } {
                         Some(mapping) => Target::Memory(mapping),
                         None => continue,
                     }
@@ -173,7 +179,7 @@ pub(super) fn write_s5_control(
             }
         }
         RegisterSpace::Memory(pa) => {
-            if let Some(base) = crate::memory::try_phys_to_virt(pa)
+            if let Some(base) = crate::memory::try_phys_to_virt(crate::memory::Pa::new(pa))
                 // SAFETY: firmware-described ACPI PM1 control MMIO in direct map.
                 && let Some(mmio) = unsafe { crate::memory::io::Mmio::new(base, 2) }
             {
