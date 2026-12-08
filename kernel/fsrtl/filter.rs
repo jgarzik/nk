@@ -31,16 +31,17 @@ pub(crate) unsafe extern "C" fn FsRtlRegisterFileSystemFilterCallbacks(
     if driver.is_null() || callbacks.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    // SAFETY: per the contract, the structure's size is its first
-    // ULONG, and that many bytes are readable.
-    unsafe {
-        let size = callbacks.read_unaligned() as usize;
-        let copy = pool::alloc(size, TAG);
-        if copy.is_null() {
-            return STATUS_INSUFFICIENT_RESOURCES;
-        }
-        core::ptr::copy_nonoverlapping(callbacks.cast::<u8>(), copy, size);
-        (*(*driver).DriverExtension).FsFilterCallbacks = copy.cast();
+    // SAFETY: `callbacks` is a valid `FS_FILTER_CALLBACKS` whose leading `ULONG` holds its size.
+    let size = unsafe { callbacks.read_unaligned() } as usize;
+    let copy = pool::alloc(size, TAG);
+    if copy.is_null() {
+        return STATUS_INSUFFICIENT_RESOURCES;
     }
+    // SAFETY: `callbacks` is readable for `size` bytes and `copy` is a fresh `size`-byte pool block.
+    unsafe { core::ptr::copy_nonoverlapping(callbacks.cast::<u8>(), copy, size) };
+    // SAFETY: `driver` is a live `DRIVER_OBJECT` supplied by the caller.
+    let ext = unsafe { (*driver).DriverExtension };
+    // SAFETY: `ext` is the live `DRIVER_EXTENSION` belonging to `driver`.
+    unsafe { (*ext).FsFilterCallbacks = copy.cast() };
     STATUS_SUCCESS
 }

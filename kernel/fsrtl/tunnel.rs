@@ -22,6 +22,7 @@ use core::mem::size_of;
 use nk_fsrtl::tunnel::{Entry, Tunnel};
 use nk_ntabi::fsrtl::TUNNEL;
 use nk_ntabi::io::UNICODE_STRING;
+use nk_ntabi::ke::LIST_ENTRY;
 
 /// The pool tag of a long name handed back in a fresh buffer.
 const TAG_NAME: u32 = u32::from_le_bytes(*b"Tun4");
@@ -36,26 +37,40 @@ const TAG_RECORD: u32 = u32::from_le_bytes(*b"TunL");
 /// `cache` is an initialised tunnel cache; the caller is at or below
 /// `APC_LEVEL`.
 unsafe fn locked<R>(cache: *mut TUNNEL, f: impl FnOnce(&mut Tunnel) -> R) -> Option<R> {
-    // SAFETY: per the contract; `Cache` is null or the pool block this
-    // module made for this cache, a `Tunnel`, used only under its mutex.
-    unsafe {
-        let _fm = crate::kcore::mutex::FastMutexGuard::acquire(&raw mut (*cache).Mutex);
-        let slot = &raw mut (*cache).Cache;
-        if slot.read_unaligned().is_null() {
-            let record = pool::alloc(size_of::<Tunnel>(), TAG_RECORD).cast::<Tunnel>();
-            if !record.is_null() {
-                record.write(Tunnel::default());
-                slot.write_unaligned(record.cast());
-            }
+    let base = cache.cast::<u8>();
+    let mutex = base
+        .wrapping_add(core::mem::offset_of!(TUNNEL, Mutex))
+        .cast();
+    // SAFETY: `cache` is an initialized `TUNNEL` and caller is at or below `APC_LEVEL`.
+    let _fm = unsafe { crate::kcore::mutex::FastMutexGuard::acquire(mutex) };
+    let slot = base
+        .wrapping_add(core::mem::offset_of!(TUNNEL, Cache))
+        .cast::<*mut core::ffi::c_void>();
+    // SAFETY: `slot` points to `cache.Cache`, exclusively accessed under `cache.Mutex`.
+    let mut record = unsafe { slot.read_unaligned() }.cast::<Tunnel>();
+    if record.is_null() {
+        let fresh = pool::alloc(size_of::<Tunnel>(), TAG_RECORD).cast::<Tunnel>();
+        if !fresh.is_null() {
+            // SAFETY: `fresh` is a newly allocated, aligned `Tunnel`-sized pool block.
+            unsafe { fresh.write(Tunnel::default()) };
+            // SAFETY: `slot` points to `cache.Cache`, exclusively accessed under `cache.Mutex`.
+            unsafe { slot.write_unaligned(fresh.cast()) };
+            record = fresh;
         }
-        let record = slot.read_unaligned().cast::<Tunnel>();
-        (!record.is_null()).then(|| {
-            let tunnel = &mut *record;
-            let r = f(tunnel);
-            (&raw mut (*cache).NumEntries).write_unaligned(tunnel.len() as u16);
-            r
-        })
     }
+    if record.is_null() {
+        return None;
+    }
+    // SAFETY: `record` is a non-null `Tunnel` owned by `cache` and protected by `cache.Mutex`.
+    let tunnel = unsafe { &mut *record };
+    let r = f(tunnel);
+    let len = tunnel.len() as u16;
+    let num_entries = base
+        .wrapping_add(core::mem::offset_of!(TUNNEL, NumEntries))
+        .cast::<u16>();
+    // SAFETY: `num_entries` points to `cache.NumEntries`, exclusively accessed under `cache.Mutex`.
+    unsafe { num_entries.write_unaligned(len) };
+    Some(r)
 }
 
 /// `items` in a vector, or `None` without memory for it.
@@ -76,15 +91,32 @@ fn now() -> i64 {
 /// # Safety
 /// `cache` is the file system's writable `TUNNEL`.
 pub(crate) unsafe extern "C" fn FsRtlInitializeTunnelCache(cache: *mut TUNNEL) {
-    // SAFETY: per the contract.
+    let base = cache.cast::<u8>();
+    let mutex = base
+        .wrapping_add(core::mem::offset_of!(TUNNEL, Mutex))
+        .cast();
+    // SAFETY: `cache` is a caller-supplied writable `TUNNEL`.
+    unsafe { KeInitializeGuardedMutex(mutex) };
+    let slot = base
+        .wrapping_add(core::mem::offset_of!(TUNNEL, Cache))
+        .cast::<*mut core::ffi::c_void>();
+    // SAFETY: `slot` points to `cache.Cache` in a writable `TUNNEL`.
+    unsafe { slot.write_unaligned(core::ptr::null_mut()) };
+    let queue = base
+        .wrapping_add(core::mem::offset_of!(TUNNEL, TimerQueue))
+        .cast::<LIST_ENTRY>();
+    // SAFETY: `queue` points to `cache.TimerQueue` in a writable `TUNNEL`.
     unsafe {
-        KeInitializeGuardedMutex(&raw mut (*cache).Mutex);
-        (&raw mut (*cache).Cache).write_unaligned(core::ptr::null_mut());
-        let queue = &raw mut (*cache).TimerQueue;
-        (&raw mut (*queue).Flink).write_unaligned(queue);
-        (&raw mut (*queue).Blink).write_unaligned(queue);
-        (&raw mut (*cache).NumEntries).write_unaligned(0);
-    }
+        queue.write_unaligned(LIST_ENTRY {
+            Flink: queue,
+            Blink: queue,
+        })
+    };
+    let num_entries = base
+        .wrapping_add(core::mem::offset_of!(TUNNEL, NumEntries))
+        .cast::<u16>();
+    // SAFETY: `num_entries` points to `cache.NumEntries` in a writable `TUNNEL`.
+    unsafe { num_entries.write_unaligned(0) };
 }
 
 /// [`FsRtlDeleteTunnelCache`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtldeletetunnelcache):
@@ -97,17 +129,25 @@ pub(crate) unsafe extern "C" fn FsRtlDeleteTunnelCache(cache: *mut TUNNEL) {
     if limits().off() {
         return;
     }
-    // SAFETY: per the contract; the record is this module's box.
-    unsafe {
-        let slot = &raw mut (*cache).Cache;
-        let record = slot.read_unaligned();
-        if !record.is_null() {
-            core::ptr::drop_in_place(record.cast::<Tunnel>());
-            super::free_pool(record.cast());
-        }
-        slot.write_unaligned(core::ptr::null_mut());
-        (&raw mut (*cache).NumEntries).write_unaligned(0);
+    let base = cache.cast::<u8>();
+    let slot = base
+        .wrapping_add(core::mem::offset_of!(TUNNEL, Cache))
+        .cast::<*mut core::ffi::c_void>();
+    // SAFETY: `cache` is exclusively owned during deletion and `slot` points to `cache.Cache`.
+    let record = unsafe { slot.read_unaligned() };
+    if !record.is_null() {
+        // SAFETY: `record` is a live `Tunnel` allocated by `locked` with no remaining aliases.
+        unsafe { core::ptr::drop_in_place(record.cast::<Tunnel>()) };
+        // SAFETY: `record` was allocated by `pool::alloc` and has been dropped in place.
+        unsafe { super::free_pool(record.cast()) };
     }
+    // SAFETY: `slot` points to `cache.Cache` in an exclusively owned `TUNNEL`.
+    unsafe { slot.write_unaligned(core::ptr::null_mut()) };
+    let num_entries = base
+        .wrapping_add(core::mem::offset_of!(TUNNEL, NumEntries))
+        .cast::<u16>();
+    // SAFETY: `num_entries` points to `cache.NumEntries` in an exclusively owned `TUNNEL`.
+    unsafe { num_entries.write_unaligned(0) };
 }
 
 /// [`FsRtlAddToTunnelCache`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtladdtotunnelcache):
@@ -129,29 +169,33 @@ pub(crate) unsafe extern "C" fn FsRtlAddToTunnelCache(
     if limits.off() {
         return;
     }
-    // SAFETY: per the contract.
-    unsafe {
-        let Some(data_view) = crate::foreign::ForeignSlice::from_raw(data, data_length as usize)
-        else {
-            return;
-        };
-        let (Some(short), Some(long), Some(data)) = (
-            copied(Wide::of(short).units()),
-            copied(Wide::of(long).units()),
-            data_view.try_to_vec(),
-        ) else {
-            return;
-        };
-        let entry = Entry {
-            directory,
-            by_short: key_by_short != 0,
-            short,
-            long,
-            data,
-            time: 0,
-        };
-        locked(cache, |t| t.add(entry, now(), limits));
-    }
+    // SAFETY: `data` is readable for `data_length` bytes as supplied by the caller.
+    let Some(data_view) =
+        (unsafe { crate::foreign::ForeignSlice::from_raw(data, data_length as usize) })
+    else {
+        return;
+    };
+    // SAFETY: `short` is a caller-supplied counted `UNICODE_STRING`.
+    let short_wide = unsafe { Wide::of(short) };
+    // SAFETY: `long` is a caller-supplied counted `UNICODE_STRING`.
+    let long_wide = unsafe { Wide::of(long) };
+    let (Some(short), Some(long), Some(data)) = (
+        copied(short_wide.units()),
+        copied(long_wide.units()),
+        data_view.try_to_vec(),
+    ) else {
+        return;
+    };
+    let entry = Entry {
+        directory,
+        by_short: key_by_short != 0,
+        short,
+        long,
+        data,
+        time: 0,
+    };
+    // SAFETY: `cache` is an initialized `TUNNEL` and caller is at or below `APC_LEVEL`.
+    unsafe { locked(cache, |t| t.add(entry, now(), limits)) };
 }
 
 /// [`FsRtlFindInTunnelCache`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtlfindintunnelcache):
@@ -178,40 +222,56 @@ pub(crate) unsafe extern "C" fn FsRtlFindInTunnelCache(
     if limits.off() {
         return 0;
     }
-    // SAFETY: per the contract.
-    unsafe {
-        let Some(key) = copied(Wide::of(name).units()) else {
+    // SAFETY: `name` is a caller-supplied counted `UNICODE_STRING`.
+    let Some(key) = copied(unsafe { Wide::of(name) }.units()) else {
+        return 0;
+    };
+    // SAFETY: `cache` is an initialized `TUNNEL` and caller is at or below `APC_LEVEL`.
+    let Some(Some(found)) =
+        (unsafe { locked(cache, |t| t.find(directory, &key, now(), limits).cloned()) })
+    else {
+        return 0;
+    };
+    let counted = |units: &[u16]| UNICODE_STRING {
+        Length: (units.len() * 2) as u16,
+        MaximumLength: (units.len() * 2) as u16,
+        Buffer: units.as_ptr().cast_mut(),
+    };
+    let short_src = counted(&found.short);
+    // SAFETY: `short` is a writable caller-supplied `UNICODE_STRING` and `short_src` is valid.
+    unsafe { RtlCopyUnicodeString(short, &raw const short_src) };
+    let bytes = found.long.len() * 2;
+    let max_len_ptr = long
+        .cast::<u8>()
+        .wrapping_add(core::mem::offset_of!(UNICODE_STRING, MaximumLength))
+        .cast::<u16>();
+    // SAFETY: `long` is a readable/writable caller-supplied `UNICODE_STRING`.
+    let max_len = usize::from(unsafe { max_len_ptr.read_unaligned() });
+    if max_len >= bytes {
+        let long_src = counted(&found.long);
+        // SAFETY: `long` is a writable caller-supplied `UNICODE_STRING` and `long_src` is valid.
+        unsafe { RtlCopyUnicodeString(long, &raw const long_src) };
+    } else {
+        let buffer = pool::alloc(bytes, TAG_NAME).cast::<u16>();
+        if buffer.is_null() {
             return 0;
-        };
-        let Some(Some(found)) = locked(cache, |t| t.find(directory, &key, now(), limits).cloned())
-        else {
-            return 0;
-        };
-        let counted = |units: &[u16]| UNICODE_STRING {
-            Length: (units.len() * 2) as u16,
-            MaximumLength: (units.len() * 2) as u16,
-            Buffer: units.as_ptr().cast_mut(),
-        };
-        RtlCopyUnicodeString(short, &counted(&found.short));
-        let bytes = found.long.len() * 2;
-        if usize::from((&raw const (*long).MaximumLength).read_unaligned()) >= bytes {
-            RtlCopyUnicodeString(long, &counted(&found.long));
-        } else {
-            let buffer = pool::alloc(bytes, TAG_NAME).cast::<u16>();
-            if buffer.is_null() {
-                return 0;
-            }
-            core::ptr::copy_nonoverlapping(found.long.as_ptr(), buffer, found.long.len());
+        }
+        // SAFETY: `buffer` is a fresh allocation of `bytes` bytes for `found.long`.
+        unsafe { core::ptr::copy_nonoverlapping(found.long.as_ptr(), buffer, found.long.len()) };
+        // SAFETY: `long` is a writable caller-supplied `UNICODE_STRING`.
+        unsafe {
             long.write_unaligned(UNICODE_STRING {
                 Length: bytes as u16,
                 MaximumLength: bytes as u16,
                 Buffer: buffer,
-            });
-        }
-        core::ptr::copy_nonoverlapping(found.data.as_ptr(), data, found.data.len());
-        data_length.write_unaligned(found.data.len() as u32);
-        1
+            })
+        };
     }
+    // SAFETY: `data` is a caller-supplied writable buffer large enough for `found.data`.
+    unsafe { core::ptr::copy_nonoverlapping(found.data.as_ptr(), data, found.data.len()) };
+    // SAFETY: `data_length` is a caller-supplied writable `u32` pointer.
+    unsafe { data_length.write_unaligned(found.data.len() as u32) };
+    1
 }
 
 /// [`FsRtlDeleteKeyFromTunnelCache`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtldeletekeyfromtunnelcache):

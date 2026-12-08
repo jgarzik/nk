@@ -71,8 +71,8 @@ unsafe fn header_of(ctx: *const c_void) -> *mut EcpHeader {
         .wrapping_sub(size_of::<EcpHeader>())
         .cast::<EcpHeader>()
         .cast_mut();
-    // SAFETY: per caller contract, `hdr` points at the preceding `EcpHeader`.
-    let sig = unsafe { (&raw const (*hdr).signature).read() };
+    // SAFETY: `ctx` is an FsRtl-allocated ECP context immediately preceded by `EcpHeader`.
+    let sig = unsafe { (*hdr).signature };
     if sig != ECP_HEADER_SIGNATURE {
         crate::debug::bugcheck(format_args!(
             "fsrtl::ecp: invalid EcpHeader signature {sig:#x} for context {ctx:p}"
@@ -86,8 +86,8 @@ unsafe fn header_of(ctx: *const c_void) -> *mut EcpHeader {
 /// # Safety
 /// `ecp_list` is a non-null readable `ECP_LIST`.
 unsafe fn validate_ecp_list(ecp_list: *const ECP_LIST) {
-    // SAFETY: per caller contract.
-    let sig = unsafe { (&raw const (*ecp_list).Signature).read() };
+    // SAFETY: `ecp_list` is a non-null readable `ECP_LIST`.
+    let sig = unsafe { (*ecp_list).Signature };
     if sig != ECP_LIST_SIGNATURE {
         crate::debug::bugcheck(format_args!(
             "fsrtl::ecp: invalid ECP_LIST signature {sig:#x} at {ecp_list:p}"
@@ -126,17 +126,23 @@ pub(crate) unsafe extern "C" fn FsRtlAllocateExtraCreateParameterList(
     if raw.is_null() {
         return STATUS_INSUFFICIENT_RESOURCES;
     }
-    // SAFETY: freshly allocated `ECP_LIST`; per contract for `ecp_list`.
+    let head = raw
+        .cast::<u8>()
+        .wrapping_add(offset_of!(ECP_LIST, EcpList))
+        .cast::<LIST_ENTRY>();
+    // SAFETY: `raw` is a freshly allocated, aligned `ECP_LIST` pool block.
     unsafe {
-        let head = &raw mut (*raw).EcpList;
-        (&raw mut (*raw).Signature).write(ECP_LIST_SIGNATURE);
-        (&raw mut (*raw).Flags).write(flags);
-        head.write(LIST_ENTRY {
-            Flink: head,
-            Blink: head,
-        });
-        ecp_list.write_unaligned(raw);
-    }
+        raw.write(ECP_LIST {
+            Signature: ECP_LIST_SIGNATURE,
+            Flags: flags,
+            EcpList: LIST_ENTRY {
+                Flink: head,
+                Blink: head,
+            },
+        })
+    };
+    // SAFETY: `ecp_list` is a non-null caller-supplied writable output pointer.
+    unsafe { ecp_list.write_unaligned(raw) };
     STATUS_SUCCESS
 }
 
@@ -154,25 +160,28 @@ pub(crate) unsafe extern "C" fn FsRtlFreeExtraCreateParameterList(ecp_list: *mut
     struct EcpListFreeGuard(*mut ECP_LIST);
     impl Drop for EcpListFreeGuard {
         fn drop(&mut self) {
-            // SAFETY: `self.0` came from `pool::alloc` and is exclusively owned here.
-            unsafe {
-                (&raw mut (*self.0).Signature).write(0);
-                super::free_pool(self.0.cast());
-            }
+            // SAFETY: `self.0` came from `pool::alloc_zeroed` and is exclusively owned here.
+            unsafe { (*self.0).Signature = 0 };
+            // SAFETY: `self.0` came from `pool::alloc_zeroed` and has no remaining references.
+            unsafe { super::free_pool(self.0.cast()) };
         }
     }
     seh::drop_on_unwind(EcpListFreeGuard(ecp_list), |_| {
-        // SAFETY: per the contract.
-        unsafe {
-            let head = &raw mut (*ecp_list).EcpList;
-            let mut cur = (*head).Flink;
-            while !cur.is_null() && cur != head {
-                let next = (*cur).Flink;
-                let hdr = header_from_link(cur);
-                (*hdr).flags &= !ECP_FLAG_INSERTED;
-                FsRtlFreeExtraCreateParameter(context_of(hdr));
-                cur = next;
-            }
+        let head = ecp_list
+            .cast::<u8>()
+            .wrapping_add(offset_of!(ECP_LIST, EcpList))
+            .cast::<LIST_ENTRY>();
+        // SAFETY: `ecp_list` is exclusively owned during teardown.
+        let mut cur = unsafe { (*head).Flink };
+        while !cur.is_null() && cur != head {
+            // SAFETY: `cur` is a live `EcpHeader::list_entry` node in `ecp_list`.
+            let next = unsafe { (*cur).Flink };
+            let hdr = header_from_link(cur);
+            // SAFETY: `hdr` is exclusively owned while tearing down `ecp_list`.
+            unsafe { (*hdr).flags &= !ECP_FLAG_INSERTED };
+            // SAFETY: `hdr` is detached from `ecp_list` and ready to be freed.
+            unsafe { FsRtlFreeExtraCreateParameter(context_of(hdr)) };
+            cur = next;
         }
     });
 }
@@ -200,11 +209,12 @@ pub(crate) unsafe extern "C" fn FsRtlAllocateExtraCreateParameter(
     if raw.is_null() {
         return STATUS_INSUFFICIENT_RESOURCES;
     }
-    // SAFETY: freshly allocated block of `total` bytes; per contract.
     // Note: `_flags` holds allocation hints (`FSRTL_ALLOCATE_ECP_FLAG_CHARGE_QUOTA`
     // = 0x1, `..._NONPAGED_POOL` = 0x2), never user-mode origin.
+    // SAFETY: `ecp_type` is a non-null readable `GUID` supplied by the caller.
+    let guid = unsafe { ecp_type.read_unaligned() };
+    // SAFETY: `raw` is a freshly allocated, aligned pool block sized for `EcpHeader` + context.
     unsafe {
-        let guid = ecp_type.read_unaligned();
         raw.write(EcpHeader {
             signature: ECP_HEADER_SIGNATURE,
             _pad0: 0,
@@ -218,9 +228,10 @@ pub(crate) unsafe extern "C" fn FsRtlAllocateExtraCreateParameter(
             size: size_of_context,
             list_allocated_from: core::ptr::null_mut(),
             reserved: core::ptr::null_mut(),
-        });
-        ecp_context.write_unaligned(context_of(raw));
-    }
+        })
+    };
+    // SAFETY: `ecp_context` is a non-null caller-supplied writable output pointer.
+    unsafe { ecp_context.write_unaligned(context_of(raw)) };
     STATUS_SUCCESS
 }
 
@@ -235,16 +246,21 @@ pub(crate) unsafe extern "C" fn FsRtlInitializeExtraCreateParameterList(
     if ecp_list.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    // SAFETY: per caller contract.
+    let head = ecp_list
+        .cast::<u8>()
+        .wrapping_add(offset_of!(ECP_LIST, EcpList))
+        .cast::<LIST_ENTRY>();
+    // SAFETY: `ecp_list` is non-null writable `ECP_LIST` storage supplied by the caller.
     unsafe {
-        (&raw mut (*ecp_list).Signature).write(ECP_LIST_SIGNATURE);
-        (&raw mut (*ecp_list).Flags).write(0);
-        let head = &raw mut (*ecp_list).EcpList;
-        head.write(LIST_ENTRY {
-            Flink: head,
-            Blink: head,
-        });
-    }
+        ecp_list.write(ECP_LIST {
+            Signature: ECP_LIST_SIGNATURE,
+            Flags: 0,
+            EcpList: LIST_ENTRY {
+                Flink: head,
+                Blink: head,
+            },
+        })
+    };
     STATUS_SUCCESS
 }
 
@@ -265,9 +281,10 @@ pub(crate) unsafe extern "C" fn FsRtlInitializeExtraCreateParameter(
     if ecp.is_null() || ecp_type.is_null() {
         return;
     }
-    // SAFETY: per caller contract.
+    // SAFETY: `ecp_type` is a non-null readable `GUID` supplied by the caller.
+    let guid = unsafe { ecp_type.read_unaligned() };
+    // SAFETY: `ecp` points to writable `EcpHeader` storage supplied by the caller.
     unsafe {
-        let guid = ecp_type.read_unaligned();
         ecp.write(EcpHeader {
             signature: ECP_HEADER_SIGNATURE,
             _pad0: 0,
@@ -281,8 +298,8 @@ pub(crate) unsafe extern "C" fn FsRtlInitializeExtraCreateParameter(
             size: size_of_context,
             list_allocated_from,
             reserved: core::ptr::null_mut(),
-        });
-    }
+        })
+    };
 }
 
 /// [`FsRtlFreeExtraCreateParameter`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtlfreeextracreateparameter).
@@ -301,24 +318,22 @@ pub(crate) unsafe extern "C" fn FsRtlFreeExtraCreateParameter(ecp_context: *mut 
     impl Drop for EcpFreeGuard {
         fn drop(&mut self) {
             // SAFETY: `self.hdr` is owned exclusively here; poison signature before free.
-            unsafe {
-                (&raw mut (*self.hdr).signature).write(0);
-                if !self.caller_owned {
-                    super::free_pool(self.hdr.cast());
-                }
+            unsafe { (*self.hdr).signature = 0 };
+            if !self.caller_owned {
+                // SAFETY: `self.hdr` was allocated from executive pool and is exclusively owned.
+                unsafe { super::free_pool(self.hdr.cast()) };
             }
         }
     }
-    // SAFETY: per the contract.
+    // SAFETY: `ecp_context` is a non-null FsRtl-initialized ECP context.
     let hdr = unsafe { header_of(ecp_context) };
-    // SAFETY: per the contract.
-    let (caller_owned, cleanup, guid) = unsafe {
-        (
-            ((*hdr).flags & ECP_FLAG_CALLER_OWNED) != 0,
-            (*hdr).cleanup,
-            (*hdr).ecp_type,
-        )
-    };
+    // SAFETY: `hdr` is the validated `EcpHeader` of `ecp_context`.
+    let flags = unsafe { (*hdr).flags };
+    let caller_owned = (flags & ECP_FLAG_CALLER_OWNED) != 0;
+    // SAFETY: `hdr` is the validated `EcpHeader` of `ecp_context`.
+    let cleanup = unsafe { (*hdr).cleanup };
+    // SAFETY: `hdr` is the validated `EcpHeader` of `ecp_context`.
+    let guid = unsafe { (*hdr).ecp_type };
     seh::drop_on_unwind(EcpFreeGuard { hdr, caller_owned }, |_| {
         if let Some(cb) = cleanup {
             // SAFETY: driver-supplied ECP cleanup callback routed through SEH.
@@ -344,31 +359,51 @@ pub(crate) unsafe extern "C" fn FsRtlInsertExtraCreateParameter(
     if ecp_list.is_null() || ecp_context.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    // SAFETY: per the contract.
-    unsafe {
-        validate_ecp_list(ecp_list);
-        let hdr = header_of(ecp_context);
-        if (*hdr).flags & ECP_FLAG_INSERTED != 0 {
+    // SAFETY: `ecp_list` is a non-null live `ECP_LIST`.
+    unsafe { validate_ecp_list(ecp_list) };
+    // SAFETY: `ecp_context` is a non-null live ECP context.
+    let hdr = unsafe { header_of(ecp_context) };
+    // SAFETY: `hdr` is the validated `EcpHeader` of `ecp_context`.
+    if unsafe { (*hdr).flags } & ECP_FLAG_INSERTED != 0 {
+        return STATUS_INVALID_PARAMETER;
+    }
+    // SAFETY: `hdr` is the validated `EcpHeader` of `ecp_context`.
+    let target = unsafe { (*hdr).ecp_type };
+    let head = ecp_list
+        .cast::<u8>()
+        .wrapping_add(offset_of!(ECP_LIST, EcpList))
+        .cast::<LIST_ENTRY>();
+    // SAFETY: `ecp_list` is a validated `ECP_LIST`.
+    let mut cur = unsafe { (*head).Flink };
+    while cur != head {
+        let existing = header_from_link(cur);
+        // SAFETY: `existing` is a live `EcpHeader` linked in `ecp_list`.
+        let existing_type = unsafe { (*existing).ecp_type };
+        if guid_eq(&existing_type, &target) {
             return STATUS_INVALID_PARAMETER;
         }
-        let target = (*hdr).ecp_type;
-        let head = &raw mut (*ecp_list).EcpList;
-        let mut cur = (*head).Flink;
-        while cur != head {
-            let existing = header_from_link(cur);
-            if guid_eq(&(*existing).ecp_type, &target) {
-                return STATUS_INVALID_PARAMETER;
-            }
-            cur = (*cur).Flink;
-        }
-        let entry = &raw mut (*hdr).list_entry;
-        let tail = (*head).Blink;
-        (*entry).Flink = head;
-        (*entry).Blink = tail;
-        (*tail).Flink = entry;
-        (*head).Blink = entry;
-        (*hdr).flags |= ECP_FLAG_INSERTED;
+        // SAFETY: `cur` is a live `LIST_ENTRY` node in `ecp_list`.
+        cur = unsafe { (*cur).Flink };
     }
+    let entry = hdr
+        .cast::<u8>()
+        .wrapping_add(offset_of!(EcpHeader, list_entry))
+        .cast::<LIST_ENTRY>();
+    // SAFETY: `ecp_list` is a validated `ECP_LIST`.
+    let tail = unsafe { (*head).Blink };
+    // SAFETY: `entry` points to `hdr.list_entry` in an uninserted `EcpHeader`.
+    unsafe {
+        entry.write(LIST_ENTRY {
+            Flink: head,
+            Blink: tail,
+        })
+    };
+    // SAFETY: `tail` is the current last node (or sentinel) of `ecp_list`.
+    unsafe { (*tail).Flink = entry };
+    // SAFETY: `head` is `ecp_list.EcpList`.
+    unsafe { (*head).Blink = entry };
+    // SAFETY: `hdr` is now inserted into `ecp_list`.
+    unsafe { (*hdr).flags |= ECP_FLAG_INSERTED };
     STATUS_SUCCESS
 }
 
@@ -386,31 +421,44 @@ pub(crate) unsafe extern "C" fn FsRtlFindExtraCreateParameter(
     if ecp_list.is_null() || ecp_type.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    // SAFETY: per the contract.
-    unsafe {
-        validate_ecp_list(ecp_list);
-        if !ecp_context.is_null() {
-            ecp_context.write_unaligned(core::ptr::null_mut());
-        }
-        if !ecp_context_size.is_null() {
-            ecp_context_size.write_unaligned(0);
-        }
-        let target = ecp_type.read_unaligned();
-        let head = (&raw const (*ecp_list).EcpList).cast_mut();
-        let mut cur = (*head).Flink;
-        while !cur.is_null() && cur != head {
-            let hdr = header_from_link(cur);
-            if guid_eq(&(*hdr).ecp_type, &target) {
-                if !ecp_context.is_null() {
-                    ecp_context.write_unaligned(context_of(hdr));
-                }
-                if !ecp_context_size.is_null() {
-                    ecp_context_size.write_unaligned((*hdr).size);
-                }
-                return STATUS_SUCCESS;
+    // SAFETY: `ecp_list` is a non-null readable `ECP_LIST`.
+    unsafe { validate_ecp_list(ecp_list) };
+    if !ecp_context.is_null() {
+        // SAFETY: `ecp_context` is a non-null caller-supplied writable output pointer.
+        unsafe { ecp_context.write_unaligned(core::ptr::null_mut()) };
+    }
+    if !ecp_context_size.is_null() {
+        // SAFETY: `ecp_context_size` is a non-null caller-supplied writable output pointer.
+        unsafe { ecp_context_size.write_unaligned(0) };
+    }
+    // SAFETY: `ecp_type` is a non-null readable `GUID` supplied by the caller.
+    let target = unsafe { ecp_type.read_unaligned() };
+    let head = ecp_list
+        .cast::<u8>()
+        .wrapping_add(offset_of!(ECP_LIST, EcpList))
+        .cast::<LIST_ENTRY>()
+        .cast_mut();
+    // SAFETY: `ecp_list` is a validated `ECP_LIST`.
+    let mut cur = unsafe { (*head).Flink };
+    while !cur.is_null() && cur != head {
+        let hdr = header_from_link(cur);
+        // SAFETY: `hdr` is a live `EcpHeader` linked in `ecp_list`.
+        let entry_type = unsafe { (*hdr).ecp_type };
+        if guid_eq(&entry_type, &target) {
+            if !ecp_context.is_null() {
+                // SAFETY: `ecp_context` is a non-null caller-supplied writable output pointer.
+                unsafe { ecp_context.write_unaligned(context_of(hdr)) };
             }
-            cur = (*cur).Flink;
+            if !ecp_context_size.is_null() {
+                // SAFETY: `hdr` is a live `EcpHeader` linked in `ecp_list`.
+                let sz = unsafe { (*hdr).size };
+                // SAFETY: `ecp_context_size` is a non-null caller-supplied writable output pointer.
+                unsafe { ecp_context_size.write_unaligned(sz) };
+            }
+            return STATUS_SUCCESS;
         }
+        // SAFETY: `cur` is a live `LIST_ENTRY` node in `ecp_list`.
+        cur = unsafe { (*cur).Flink };
     }
     STATUS_NOT_FOUND
 }
@@ -429,38 +477,60 @@ pub(crate) unsafe extern "C" fn FsRtlRemoveExtraCreateParameter(
     if ecp_list.is_null() || ecp_type.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    // SAFETY: per the contract.
-    unsafe {
-        validate_ecp_list(ecp_list);
-        if !ecp_context.is_null() {
-            ecp_context.write_unaligned(core::ptr::null_mut());
-        }
-        if !ecp_context_size.is_null() {
-            ecp_context_size.write_unaligned(0);
-        }
-        let target = ecp_type.read_unaligned();
-        let head = &raw mut (*ecp_list).EcpList;
-        let mut cur = (*head).Flink;
-        while !cur.is_null() && cur != head {
-            let hdr = header_from_link(cur);
-            if guid_eq(&(*hdr).ecp_type, &target) {
-                let prev = (*cur).Blink;
-                let next = (*cur).Flink;
-                (*prev).Flink = next;
-                (*next).Blink = prev;
-                (*cur).Flink = core::ptr::null_mut();
-                (*cur).Blink = core::ptr::null_mut();
-                (*hdr).flags &= !ECP_FLAG_INSERTED;
-                if !ecp_context.is_null() {
-                    ecp_context.write_unaligned(context_of(hdr));
-                }
-                if !ecp_context_size.is_null() {
-                    ecp_context_size.write_unaligned((*hdr).size);
-                }
-                return STATUS_SUCCESS;
+    // SAFETY: `ecp_list` is a non-null writable `ECP_LIST`.
+    unsafe { validate_ecp_list(ecp_list) };
+    if !ecp_context.is_null() {
+        // SAFETY: `ecp_context` is a non-null caller-supplied writable output pointer.
+        unsafe { ecp_context.write_unaligned(core::ptr::null_mut()) };
+    }
+    if !ecp_context_size.is_null() {
+        // SAFETY: `ecp_context_size` is a non-null caller-supplied writable output pointer.
+        unsafe { ecp_context_size.write_unaligned(0) };
+    }
+    // SAFETY: `ecp_type` is a non-null readable `GUID` supplied by the caller.
+    let target = unsafe { ecp_type.read_unaligned() };
+    let head = ecp_list
+        .cast::<u8>()
+        .wrapping_add(offset_of!(ECP_LIST, EcpList))
+        .cast::<LIST_ENTRY>();
+    // SAFETY: `ecp_list` is a validated `ECP_LIST`.
+    let mut cur = unsafe { (*head).Flink };
+    while !cur.is_null() && cur != head {
+        let hdr = header_from_link(cur);
+        // SAFETY: `hdr` is a live `EcpHeader` linked in `ecp_list`.
+        let entry_type = unsafe { (*hdr).ecp_type };
+        if guid_eq(&entry_type, &target) {
+            // SAFETY: `cur` is a live `LIST_ENTRY` node in `ecp_list`.
+            let prev = unsafe { (*cur).Blink };
+            // SAFETY: `cur` is a live `LIST_ENTRY` node in `ecp_list`.
+            let next = unsafe { (*cur).Flink };
+            // SAFETY: `prev` is the predecessor node (or sentinel) in `ecp_list`.
+            unsafe { (*prev).Flink = next };
+            // SAFETY: `next` is the successor node (or sentinel) in `ecp_list`.
+            unsafe { (*next).Blink = prev };
+            // SAFETY: `cur` is now unlinked from `ecp_list`.
+            unsafe {
+                cur.write(LIST_ENTRY {
+                    Flink: core::ptr::null_mut(),
+                    Blink: core::ptr::null_mut(),
+                })
+            };
+            // SAFETY: `hdr` is the unlinked `EcpHeader`.
+            unsafe { (*hdr).flags &= !ECP_FLAG_INSERTED };
+            if !ecp_context.is_null() {
+                // SAFETY: `ecp_context` is a non-null caller-supplied writable output pointer.
+                unsafe { ecp_context.write_unaligned(context_of(hdr)) };
             }
-            cur = (*cur).Flink;
+            if !ecp_context_size.is_null() {
+                // SAFETY: `hdr` is the unlinked `EcpHeader`.
+                let sz = unsafe { (*hdr).size };
+                // SAFETY: `ecp_context_size` is a non-null caller-supplied writable output pointer.
+                unsafe { ecp_context_size.write_unaligned(sz) };
+            }
+            return STATUS_SUCCESS;
         }
+        // SAFETY: `cur` is a live `LIST_ENTRY` node in `ecp_list`.
+        cur = unsafe { (*cur).Flink };
     }
     STATUS_NOT_FOUND
 }
@@ -480,34 +550,49 @@ pub(crate) unsafe extern "C" fn FsRtlGetNextExtraCreateParameter(
     if ecp_list.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    // SAFETY: per the contract.
-    unsafe {
-        validate_ecp_list(ecp_list);
-        let head = (&raw const (*ecp_list).EcpList).cast_mut();
-        let next = if current.is_null() {
-            (*head).Flink
-        } else {
-            (*header_of(current)).list_entry.Flink
-        };
-        if next.is_null() || next == head {
-            if !ecp_context.is_null() {
-                ecp_context.write_unaligned(core::ptr::null_mut());
-            }
-            if !ecp_context_size.is_null() {
-                ecp_context_size.write_unaligned(0);
-            }
-            return STATUS_NOT_FOUND;
-        }
-        let hdr = header_from_link(next);
-        if !ecp_type.is_null() {
-            ecp_type.write_unaligned((*hdr).ecp_type);
-        }
+    // SAFETY: `ecp_list` is a non-null readable `ECP_LIST`.
+    unsafe { validate_ecp_list(ecp_list) };
+    let head = ecp_list
+        .cast::<u8>()
+        .wrapping_add(offset_of!(ECP_LIST, EcpList))
+        .cast::<LIST_ENTRY>()
+        .cast_mut();
+    let next = if current.is_null() {
+        // SAFETY: `ecp_list` is a validated `ECP_LIST`.
+        unsafe { (*head).Flink }
+    } else {
+        // SAFETY: `current` is a non-null ECP context belonging to `ecp_list`.
+        let cur_hdr = unsafe { header_of(current) };
+        // SAFETY: `cur_hdr` is a live `EcpHeader` linked in `ecp_list`.
+        unsafe { (*cur_hdr).list_entry.Flink }
+    };
+    if next.is_null() || next == head {
         if !ecp_context.is_null() {
-            ecp_context.write_unaligned(context_of(hdr));
+            // SAFETY: `ecp_context` is a non-null caller-supplied writable output pointer.
+            unsafe { ecp_context.write_unaligned(core::ptr::null_mut()) };
         }
         if !ecp_context_size.is_null() {
-            ecp_context_size.write_unaligned((*hdr).size);
+            // SAFETY: `ecp_context_size` is a non-null caller-supplied writable output pointer.
+            unsafe { ecp_context_size.write_unaligned(0) };
         }
+        return STATUS_NOT_FOUND;
+    }
+    let hdr = header_from_link(next);
+    if !ecp_type.is_null() {
+        // SAFETY: `hdr` is a live `EcpHeader` linked in `ecp_list`.
+        let ty = unsafe { (*hdr).ecp_type };
+        // SAFETY: `ecp_type` is a non-null caller-supplied writable `GUID` pointer.
+        unsafe { ecp_type.write_unaligned(ty) };
+    }
+    if !ecp_context.is_null() {
+        // SAFETY: `ecp_context` is a non-null caller-supplied writable output pointer.
+        unsafe { ecp_context.write_unaligned(context_of(hdr)) };
+    }
+    if !ecp_context_size.is_null() {
+        // SAFETY: `hdr` is a live `EcpHeader` linked in `ecp_list`.
+        let sz = unsafe { (*hdr).size };
+        // SAFETY: `ecp_context_size` is a non-null caller-supplied writable output pointer.
+        unsafe { ecp_context_size.write_unaligned(sz) };
     }
     STATUS_SUCCESS
 }
@@ -518,8 +603,10 @@ pub(crate) unsafe extern "C" fn FsRtlGetNextExtraCreateParameter(
 /// `ecp_context` is a live ECP context.
 pub(crate) unsafe extern "C" fn FsRtlAcknowledgeEcp(ecp_context: *mut c_void) {
     if !ecp_context.is_null() {
-        // SAFETY: per the contract.
-        unsafe { (*header_of(ecp_context)).flags |= ECP_FLAG_ACKNOWLEDGED };
+        // SAFETY: `ecp_context` is a non-null live ECP context.
+        let hdr = unsafe { header_of(ecp_context) };
+        // SAFETY: `hdr` is the validated `EcpHeader` of `ecp_context`.
+        unsafe { (*hdr).flags |= ECP_FLAG_ACKNOWLEDGED };
     }
 }
 
@@ -531,8 +618,11 @@ pub(crate) unsafe extern "C" fn FsRtlIsEcpAcknowledged(ecp_context: *const c_voi
     if ecp_context.is_null() {
         return 0;
     }
-    // SAFETY: per the contract.
-    u8::from(unsafe { (*header_of(ecp_context)).flags & ECP_FLAG_ACKNOWLEDGED != 0 })
+    // SAFETY: `ecp_context` is a non-null live ECP context.
+    let hdr = unsafe { header_of(ecp_context) };
+    // SAFETY: `hdr` is the validated `EcpHeader` of `ecp_context`.
+    let flags = unsafe { (*hdr).flags };
+    u8::from(flags & ECP_FLAG_ACKNOWLEDGED != 0)
 }
 
 /// [`FsRtlIsEcpFromUserMode`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtlisecpfromusermode).
@@ -543,8 +633,11 @@ pub(crate) unsafe extern "C" fn FsRtlIsEcpFromUserMode(ecp_context: *const c_voi
     if ecp_context.is_null() {
         return 0;
     }
-    // SAFETY: per the contract.
-    u8::from(unsafe { (*header_of(ecp_context)).flags & ECP_FLAG_USER_MODE != 0 })
+    // SAFETY: `ecp_context` is a non-null live ECP context.
+    let hdr = unsafe { header_of(ecp_context) };
+    // SAFETY: `hdr` is the validated `EcpHeader` of `ecp_context`.
+    let flags = unsafe { (*hdr).flags };
+    u8::from(flags & ECP_FLAG_USER_MODE != 0)
 }
 
 /// [`FsRtlPrepareToReuseEcp`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtlpreparetoreuseecp).
@@ -553,8 +646,10 @@ pub(crate) unsafe extern "C" fn FsRtlIsEcpFromUserMode(ecp_context: *const c_voi
 /// `ecp_context` is a live ECP context.
 pub(crate) unsafe extern "C" fn FsRtlPrepareToReuseEcp(ecp_context: *mut c_void) {
     if !ecp_context.is_null() {
-        // SAFETY: per the contract.
-        unsafe { (*header_of(ecp_context)).flags &= !ECP_FLAG_ACKNOWLEDGED };
+        // SAFETY: `ecp_context` is a non-null live ECP context.
+        let hdr = unsafe { header_of(ecp_context) };
+        // SAFETY: `hdr` is the validated `EcpHeader` of `ecp_context`.
+        unsafe { (*hdr).flags &= !ECP_FLAG_ACKNOWLEDGED };
     }
 }
 
@@ -571,13 +666,12 @@ pub(crate) unsafe extern "C" fn FsRtlSetEcpListIntoIrp(
     if irp.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    // SAFETY: per the contract.
-    unsafe {
-        if (*irp).Flags & IRP_CREATE_OPERATION == 0 {
-            return STATUS_INVALID_PARAMETER;
-        }
-        (*irp).UserBuffer = ecp_list.cast();
+    // SAFETY: `irp` is a non-null live `IRP`.
+    if unsafe { (*irp).Flags } & IRP_CREATE_OPERATION == 0 {
+        return STATUS_INVALID_PARAMETER;
     }
+    // SAFETY: `irp` is a live create `IRP` whose `UserBuffer` stores its `ECP_LIST`.
+    unsafe { (*irp).UserBuffer = ecp_list.cast() };
     STATUS_SUCCESS
 }
 
@@ -609,9 +703,9 @@ pub(crate) unsafe extern "C" fn FsRtlInitExtraCreateParameterLookasideList(
         return;
     }
     let total = size.saturating_add(size_of::<EcpHeader>());
-    // SAFETY: per the contract.
-    unsafe {
-        if flags & FSRTL_ECP_LOOKASIDE_FLAG_NONPAGED_POOL != 0 {
+    if flags & FSRTL_ECP_LOOKASIDE_FLAG_NONPAGED_POOL != 0 {
+        // SAFETY: `lookaside_ptr` points to caller-owned `NPAGED_LOOKASIDE_LIST` storage.
+        unsafe {
             lookaside::ExInitializeNPagedLookasideList(
                 lookaside_ptr.cast(),
                 None,
@@ -620,8 +714,11 @@ pub(crate) unsafe extern "C" fn FsRtlInitExtraCreateParameterLookasideList(
                 total,
                 tag,
                 0,
-            );
-        } else {
+            )
+        };
+    } else {
+        // SAFETY: `lookaside_ptr` points to caller-owned `PAGED_LOOKASIDE_LIST` storage.
+        unsafe {
             lookaside::ExInitializePagedLookasideList(
                 lookaside_ptr.cast(),
                 None,
@@ -630,8 +727,8 @@ pub(crate) unsafe extern "C" fn FsRtlInitExtraCreateParameterLookasideList(
                 total,
                 tag,
                 0,
-            );
-        }
+            )
+        };
     }
 }
 
@@ -647,13 +744,12 @@ pub(crate) unsafe extern "C" fn FsRtlDeleteExtraCreateParameterLookasideList(
     if lookaside_ptr.is_null() {
         return;
     }
-    // SAFETY: per the contract.
-    unsafe {
-        if flags & FSRTL_ECP_LOOKASIDE_FLAG_NONPAGED_POOL != 0 {
-            lookaside::ExDeleteNPagedLookasideList(lookaside_ptr.cast());
-        } else {
-            lookaside::ExDeletePagedLookasideList(lookaside_ptr.cast());
-        }
+    if flags & FSRTL_ECP_LOOKASIDE_FLAG_NONPAGED_POOL != 0 {
+        // SAFETY: `lookaside_ptr` was initialized as an `NPAGED_LOOKASIDE_LIST`.
+        unsafe { lookaside::ExDeleteNPagedLookasideList(lookaside_ptr.cast()) };
+    } else {
+        // SAFETY: `lookaside_ptr` was initialized as a `PAGED_LOOKASIDE_LIST`.
+        unsafe { lookaside::ExDeletePagedLookasideList(lookaside_ptr.cast()) };
     }
 }
 

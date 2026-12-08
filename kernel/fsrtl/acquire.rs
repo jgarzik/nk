@@ -40,15 +40,14 @@ unsafe fn routine(table: *const u8, offset: usize) -> Option<usize> {
     if table.is_null() {
         return None;
     }
-    // SAFETY: per the contract.
-    unsafe {
-        let size = table.cast::<u32>().read() as usize;
-        if size < offset + 8 {
-            return None;
-        }
-        let r = table.add(offset).cast::<usize>().read();
-        (r != 0).then_some(r)
+    // SAFETY: `table` is a non-null callback table whose leading `u32` gives its byte size.
+    let size = unsafe { table.cast::<u32>().read() } as usize;
+    if size < offset + 8 {
+        return None;
     }
+    // SAFETY: `size >= offset + 8` ensures the pointer slot at `offset` lies within `table`.
+    let r = unsafe { table.wrapping_add(offset).cast::<usize>().read() };
+    (r != 0).then_some(r)
 }
 
 /// What an operation is: its number, its pre-callback's offset, its
@@ -125,83 +124,100 @@ unsafe fn run(file: *mut FILE_OBJECT, op: &Operation, parameters: [u64; 5]) -> N
         undo: unwind_acquire,
         context: core::ptr::null_mut(),
     };
-    // SAFETY: `file` is a live open file object at <= APC_LEVEL; driver tables
-    // are read by their recorded sizes.
-    let status = unsafe {
-        let base = target_device(file);
-        let driver = (*base).DriverObject;
-        let ext = (*driver).DriverExtension;
-        let callbacks = if ext.is_null() {
-            core::ptr::null()
-        } else {
-            (*ext).FsFilterCallbacks.cast::<u8>().cast_const()
-        };
-        let fast_io = (*driver)
-            .FastIoDispatch
-            .cast::<FAST_IO_DISPATCH>()
-            .cast::<u8>();
-        let mut data = FS_FILTER_CALLBACK_DATA {
-            SizeOfFsFilterCallbackData: size_of::<FS_FILTER_CALLBACK_DATA>() as u32,
-            Operation: op.code,
-            Reserved: 0,
-            DeviceObject: base.cast(),
-            FileObject: file.cast(),
-            Parameters: parameters,
-        };
-        let mut context: *mut c_void = core::ptr::null_mut();
-        let pre = routine(callbacks, op.pre);
-        let post = routine(callbacks, op.pre + 8);
-        let mut status = STATUS_SUCCESS;
-        let mut done = false;
-        if let Some(pre) = pre {
-            status = seh::call(
+    // SAFETY: `file` is a live open `FILE_OBJECT` at `<= APC_LEVEL`.
+    let base = unsafe { target_device(file) };
+    // SAFETY: `base` is the live related `DEVICE_OBJECT` for `file`.
+    let driver = unsafe { (*base).DriverObject };
+    // SAFETY: `driver` is the live `DRIVER_OBJECT` owning `base`.
+    let ext = unsafe { (*driver).DriverExtension };
+    let callbacks = if ext.is_null() {
+        core::ptr::null()
+    } else {
+        // SAFETY: `ext` is the non-null `DRIVER_EXTENSION` of `driver`.
+        unsafe { (*ext).FsFilterCallbacks }
+            .cast::<u8>()
+            .cast_const()
+    };
+    // SAFETY: `driver` is the live `DRIVER_OBJECT` owning `base`.
+    let fast_io = unsafe { (*driver).FastIoDispatch }
+        .cast::<FAST_IO_DISPATCH>()
+        .cast::<u8>();
+    let mut data = FS_FILTER_CALLBACK_DATA {
+        SizeOfFsFilterCallbackData: size_of::<FS_FILTER_CALLBACK_DATA>() as u32,
+        Operation: op.code,
+        Reserved: 0,
+        DeviceObject: base.cast(),
+        FileObject: file.cast(),
+        Parameters: parameters,
+    };
+    let mut context: *mut c_void = core::ptr::null_mut();
+    // SAFETY: `callbacks` is null or a size-prefixed `FS_FILTER_CALLBACKS` table.
+    let pre = unsafe { routine(callbacks, op.pre) };
+    // SAFETY: `callbacks` is null or a size-prefixed `FS_FILTER_CALLBACKS` table.
+    let post = unsafe { routine(callbacks, op.pre + 8) };
+    let mut status = STATUS_SUCCESS;
+    let mut done = false;
+    if let Some(pre) = pre {
+        // SAFETY: `pre` is a registered driver pre-operation filter callback invoked via SEH.
+        status = unsafe {
+            seh::call(
                 pre,
                 [(&raw mut data).addr(), (&raw mut context).addr(), 0, 0],
                 &guard,
-            ) as i32;
-            if status == STATUS_FSFILTER_OP_COMPLETED_SUCCESSFULLY {
-                status = STATUS_SUCCESS;
-                done = true;
-            } else if matches!(
-                status,
-                STATUS_FILE_LOCKED_WITH_ONLY_READERS | STATUS_FILE_LOCKED_WITH_WRITERS
-            ) || nt_error(status)
-            {
-                done = true;
-            }
+            )
+        } as i32;
+        if status == STATUS_FSFILTER_OP_COMPLETED_SUCCESSFULLY {
+            status = STATUS_SUCCESS;
+            done = true;
+        } else if matches!(
+            status,
+            STATUS_FILE_LOCKED_WITH_ONLY_READERS | STATUS_FILE_LOCKED_WITH_WRITERS
+        ) || nt_error(status)
+        {
+            done = true;
         }
-        let mut acquired_default = false;
-        let pre_succeeded = pre.is_some() && !nt_error(status);
-        if !done {
-            status = STATUS_INVALID_DEVICE_REQUEST;
-            if let Some(fast) = routine(fast_io, op.fast_io) {
-                let returned = seh::call(fast, [file.addr(), base.addr(), 0, 0], &guard);
-                if op.fast_io_status {
-                    status = returned as i32;
-                } else {
-                    status = STATUS_SUCCESS;
-                }
-            }
-            if status == STATUS_INVALID_DEVICE_REQUEST {
-                (op.default)((*file).FsContext.cast());
-                acquired_default = true;
+    }
+    let mut acquired_default = false;
+    let pre_succeeded = pre.is_some() && !nt_error(status);
+    if !done {
+        status = STATUS_INVALID_DEVICE_REQUEST;
+        // SAFETY: `fast_io` is null or a size-prefixed `FAST_IO_DISPATCH` table.
+        if let Some(fast) = unsafe { routine(fast_io, op.fast_io) } {
+            // SAFETY: `fast` is a registered driver fast-I/O callback invoked via SEH.
+            let returned = unsafe { seh::call(fast, [file.addr(), base.addr(), 0, 0], &guard) };
+            if op.fast_io_status {
+                status = returned as i32;
+            } else {
                 status = STATUS_SUCCESS;
             }
         }
-        if pre_succeeded && let Some(post) = post {
-            let mut undo = AcquireUndo {
-                release_default: if op.acquire && acquired_default {
-                    op.release_default
-                } else {
-                    None
-                },
-                header: (*file).FsContext.cast(),
-                resource: core::ptr::null_mut(),
-            };
-            let post_guard = Guard::Undo {
-                undo: unwind_acquire,
-                context: (&raw mut undo).cast(),
-            };
+        if status == STATUS_INVALID_DEVICE_REQUEST {
+            // SAFETY: `file` is a live open `FILE_OBJECT`.
+            let header = unsafe { (*file).FsContext }.cast();
+            // SAFETY: `header` is `file`'s FCB common header for the default operation.
+            unsafe { (op.default)(header) };
+            acquired_default = true;
+            status = STATUS_SUCCESS;
+        }
+    }
+    if pre_succeeded && let Some(post) = post {
+        // SAFETY: `file` is a live open `FILE_OBJECT`.
+        let header = unsafe { (*file).FsContext }.cast();
+        let mut undo = AcquireUndo {
+            release_default: if op.acquire && acquired_default {
+                op.release_default
+            } else {
+                None
+            },
+            header,
+            resource: core::ptr::null_mut(),
+        };
+        let post_guard = Guard::Undo {
+            undo: unwind_acquire,
+            context: (&raw mut undo).cast(),
+        };
+        // SAFETY: `post` is a registered driver post-operation filter callback invoked via SEH.
+        unsafe {
             seh::call(
                 post,
                 [
@@ -211,10 +227,9 @@ unsafe fn run(file: *mut FILE_OBJECT, op: &Operation, parameters: [u64; 5]) -> N
                     0,
                 ],
                 &post_guard,
-            );
-        }
-        status
-    };
+            )
+        };
+    }
     if (op.acquire && nt_error(status)) || !op.acquire {
         leave_critical_region();
     }
@@ -232,20 +247,24 @@ unsafe fn take_for_flush(header: *mut FSRTL_COMMON_FCB_HEADER) {
     if header.is_null() {
         return;
     }
-    // SAFETY: per the contract; raw field reads avoid `&FSRTL_COMMON_FCB_HEADER`.
-    unsafe {
-        let resource = (&raw const (*header).Resource).read();
-        if !resource.is_null() {
-            if ExIsResourceAcquiredSharedLite(resource) != 0 {
-                ExAcquireResourceSharedLite(resource, 1);
-            } else {
-                ExAcquireResourceExclusiveLite(resource, 1);
-            }
+    // SAFETY: `header` is a non-null live `FSRTL_COMMON_FCB_HEADER`.
+    let resource = unsafe { (*header).Resource };
+    if !resource.is_null() {
+        // SAFETY: `resource` is the initialized main `ERESOURCE` of `header`.
+        let shared = unsafe { ExIsResourceAcquiredSharedLite(resource) } != 0;
+        if shared {
+            // SAFETY: `resource` is an initialized `ERESOURCE` at `<= APC_LEVEL`.
+            unsafe { ExAcquireResourceSharedLite(resource, 1) };
+        } else {
+            // SAFETY: `resource` is an initialized `ERESOURCE` at `<= APC_LEVEL`.
+            unsafe { ExAcquireResourceExclusiveLite(resource, 1) };
         }
-        let paging = (&raw const (*header).PagingIoResource).read();
-        if !paging.is_null() {
-            ExAcquireResourceSharedLite(paging, 1);
-        }
+    }
+    // SAFETY: `header` is a non-null live `FSRTL_COMMON_FCB_HEADER`.
+    let paging = unsafe { (*header).PagingIoResource };
+    if !paging.is_null() {
+        // SAFETY: `paging` is the initialized paging `ERESOURCE` of `header`.
+        unsafe { ExAcquireResourceSharedLite(paging, 1) };
     }
 }
 
@@ -258,16 +277,17 @@ unsafe fn give_for_flush(header: *mut FSRTL_COMMON_FCB_HEADER) {
     if header.is_null() {
         return;
     }
-    // SAFETY: per the contract; raw field reads avoid `&FSRTL_COMMON_FCB_HEADER`.
-    unsafe {
-        let paging = (&raw const (*header).PagingIoResource).read();
-        if !paging.is_null() {
-            ExReleaseResourceLite(paging);
-        }
-        let resource = (&raw const (*header).Resource).read();
-        if !resource.is_null() {
-            ExReleaseResourceLite(resource);
-        }
+    // SAFETY: `header` is a non-null live `FSRTL_COMMON_FCB_HEADER`.
+    let paging = unsafe { (*header).PagingIoResource };
+    if !paging.is_null() {
+        // SAFETY: `paging` was acquired by `take_for_flush`.
+        unsafe { ExReleaseResourceLite(paging) };
+    }
+    // SAFETY: `header` is a non-null live `FSRTL_COMMON_FCB_HEADER`.
+    let resource = unsafe { (*header).Resource };
+    if !resource.is_null() {
+        // SAFETY: `resource` was acquired by `take_for_flush`.
+        unsafe { ExReleaseResourceLite(resource) };
     }
 }
 
@@ -279,12 +299,11 @@ unsafe fn take_exclusive(header: *mut FSRTL_COMMON_FCB_HEADER) {
     if header.is_null() {
         return;
     }
-    // SAFETY: per the contract; raw field read avoids `&FSRTL_COMMON_FCB_HEADER`.
-    unsafe {
-        let resource = (&raw const (*header).Resource).read();
-        if !resource.is_null() {
-            crate::executive::resource::ExAcquireResourceExclusiveLite(resource, 1);
-        }
+    // SAFETY: `header` is a non-null live `FSRTL_COMMON_FCB_HEADER`.
+    let resource = unsafe { (*header).Resource };
+    if !resource.is_null() {
+        // SAFETY: `resource` is the initialized main `ERESOURCE` of `header`.
+        unsafe { crate::executive::resource::ExAcquireResourceExclusiveLite(resource, 1) };
     }
 }
 
@@ -296,12 +315,11 @@ unsafe fn give_exclusive(header: *mut FSRTL_COMMON_FCB_HEADER) {
     if header.is_null() {
         return;
     }
-    // SAFETY: per the contract; raw field read avoids `&FSRTL_COMMON_FCB_HEADER`.
-    unsafe {
-        let resource = (&raw const (*header).Resource).read();
-        if !resource.is_null() {
-            crate::executive::resource::ExReleaseResourceLite(resource);
-        }
+    // SAFETY: `header` is a non-null live `FSRTL_COMMON_FCB_HEADER`.
+    let resource = unsafe { (*header).Resource };
+    if !resource.is_null() {
+        // SAFETY: `resource` was acquired by `take_exclusive`.
+        unsafe { crate::executive::resource::ExReleaseResourceLite(resource) };
     }
 }
 
@@ -446,64 +464,76 @@ impl ModWriteAcquired {
             undo: unwind_acquire,
             context: core::ptr::null_mut(),
         };
-        // SAFETY: `file` owns a live `FILE_OBJECT` reference at <= APC_LEVEL.
-        let (status, resource) = unsafe {
-            let base = target_device(file_ptr);
-            let driver = (*base).DriverObject;
-            let ext = (*driver).DriverExtension;
-            let callbacks = if ext.is_null() {
-                core::ptr::null()
-            } else {
-                (*ext).FsFilterCallbacks.cast::<u8>().cast_const()
-            };
-            let fast_io = (*driver)
-                .FastIoDispatch
-                .cast::<FAST_IO_DISPATCH>()
-                .cast::<u8>();
-            let mut end_off = ending_offset;
-            let mut resource: *mut nk_ntabi::ex::ERESOURCE = core::ptr::null_mut();
-            let mut data = FS_FILTER_CALLBACK_DATA {
-                SizeOfFsFilterCallbackData: size_of::<FS_FILTER_CALLBACK_DATA>() as u32,
-                Operation: FS_FILTER_ACQUIRE_FOR_MODIFIED_PAGE_WRITER,
-                Reserved: 0,
-                DeviceObject: base.cast(),
-                FileObject: file_ptr.cast(),
-                Parameters: [
-                    (&raw mut end_off).addr() as u64,
-                    (&raw mut resource).addr() as u64,
-                    0,
-                    0,
-                    0,
-                ],
-            };
-            let mut context: *mut c_void = core::ptr::null_mut();
-            let pre = routine(callbacks, PRE_ACQUIRE_FOR_MODIFIED_PAGE_WRITER);
-            let post = routine(callbacks, PRE_ACQUIRE_FOR_MODIFIED_PAGE_WRITER + 8);
-            let mut status = STATUS_SUCCESS;
-            let mut done = false;
-            if let Some(pre_fn) = pre {
-                status = seh::call(
+        // SAFETY: `file` owns a live `FILE_OBJECT` reference at `<= APC_LEVEL`.
+        let base = unsafe { target_device(file_ptr) };
+        // SAFETY: `base` is the live related `DEVICE_OBJECT` for `file_ptr`.
+        let driver = unsafe { (*base).DriverObject };
+        // SAFETY: `driver` is the live `DRIVER_OBJECT` owning `base`.
+        let ext = unsafe { (*driver).DriverExtension };
+        let callbacks = if ext.is_null() {
+            core::ptr::null()
+        } else {
+            // SAFETY: `ext` is the non-null `DRIVER_EXTENSION` of `driver`.
+            unsafe { (*ext).FsFilterCallbacks }
+                .cast::<u8>()
+                .cast_const()
+        };
+        // SAFETY: `driver` is the live `DRIVER_OBJECT` owning `base`.
+        let fast_io = unsafe { (*driver).FastIoDispatch }
+            .cast::<FAST_IO_DISPATCH>()
+            .cast::<u8>();
+        let mut end_off = ending_offset;
+        let mut resource: *mut nk_ntabi::ex::ERESOURCE = core::ptr::null_mut();
+        let mut data = FS_FILTER_CALLBACK_DATA {
+            SizeOfFsFilterCallbackData: size_of::<FS_FILTER_CALLBACK_DATA>() as u32,
+            Operation: FS_FILTER_ACQUIRE_FOR_MODIFIED_PAGE_WRITER,
+            Reserved: 0,
+            DeviceObject: base.cast(),
+            FileObject: file_ptr.cast(),
+            Parameters: [
+                (&raw mut end_off).addr() as u64,
+                (&raw mut resource).addr() as u64,
+                0,
+                0,
+                0,
+            ],
+        };
+        let mut context: *mut c_void = core::ptr::null_mut();
+        // SAFETY: `callbacks` is null or a size-prefixed `FS_FILTER_CALLBACKS` table.
+        let pre = unsafe { routine(callbacks, PRE_ACQUIRE_FOR_MODIFIED_PAGE_WRITER) };
+        // SAFETY: `callbacks` is null or a size-prefixed `FS_FILTER_CALLBACKS` table.
+        let post = unsafe { routine(callbacks, PRE_ACQUIRE_FOR_MODIFIED_PAGE_WRITER + 8) };
+        let mut status = STATUS_SUCCESS;
+        let mut done = false;
+        if let Some(pre_fn) = pre {
+            // SAFETY: `pre_fn` is a registered driver pre-operation filter callback invoked via SEH.
+            status = unsafe {
+                seh::call(
                     pre_fn,
                     [(&raw mut data).addr(), (&raw mut context).addr(), 0, 0],
                     &guard,
-                ) as i32;
-                if status == STATUS_FSFILTER_OP_COMPLETED_SUCCESSFULLY {
-                    status = STATUS_SUCCESS;
-                    done = true;
-                } else if matches!(
-                    status,
-                    STATUS_FILE_LOCKED_WITH_ONLY_READERS | STATUS_FILE_LOCKED_WITH_WRITERS
-                ) || nt_error(status)
-                {
-                    done = true;
-                }
+                )
+            } as i32;
+            if status == STATUS_FSFILTER_OP_COMPLETED_SUCCESSFULLY {
+                status = STATUS_SUCCESS;
+                done = true;
+            } else if matches!(
+                status,
+                STATUS_FILE_LOCKED_WITH_ONLY_READERS | STATUS_FILE_LOCKED_WITH_WRITERS
+            ) || nt_error(status)
+            {
+                done = true;
             }
-            let pre_succeeded = pre.is_some() && !nt_error(status);
-            if !done {
-                status = STATUS_INVALID_DEVICE_REQUEST;
-                if let Some(fast) = routine(fast_io, fast_io_offset(FAST_IO_ACQUIRE_FOR_MOD_WRITE))
-                {
-                    status = seh::call(
+        }
+        let pre_succeeded = pre.is_some() && !nt_error(status);
+        if !done {
+            status = STATUS_INVALID_DEVICE_REQUEST;
+            // SAFETY: `fast_io` is null or a size-prefixed `FAST_IO_DISPATCH` table.
+            let fast = unsafe { routine(fast_io, fast_io_offset(FAST_IO_ACQUIRE_FOR_MOD_WRITE)) };
+            if let Some(fast) = fast {
+                // SAFETY: `fast` is a registered driver fast-I/O callback invoked via SEH.
+                status = unsafe {
+                    seh::call(
                         fast,
                         [
                             file_ptr.addr(),
@@ -512,39 +542,46 @@ impl ModWriteAcquired {
                             base.addr(),
                         ],
                         &guard,
-                    ) as i32;
-                }
-                if status == STATUS_INVALID_DEVICE_REQUEST {
-                    let header = (*file_ptr).FsContext.cast::<FSRTL_COMMON_FCB_HEADER>();
-                    if !header.is_null() {
-                        let paging = (&raw const (*header).PagingIoResource).read();
-                        let res = if !paging.is_null() {
-                            paging
-                        } else {
-                            (&raw const (*header).Resource).read()
-                        };
-                        if !res.is_null() {
-                            ExAcquireResourceSharedLite(res, 1);
-                            resource = res;
-                        }
-                    }
-                    status = STATUS_SUCCESS;
-                }
+                    )
+                } as i32;
             }
-            if pre_succeeded && let Some(post_fn) = post {
-                let mut undo = AcquireUndo {
-                    release_default: None,
-                    header: core::ptr::null_mut(),
-                    resource: if nt_error(status) {
-                        core::ptr::null_mut()
+            if status == STATUS_INVALID_DEVICE_REQUEST {
+                // SAFETY: `file_ptr` is a live `FILE_OBJECT`.
+                let header = unsafe { (*file_ptr).FsContext }.cast::<FSRTL_COMMON_FCB_HEADER>();
+                if !header.is_null() {
+                    // SAFETY: `header` is a non-null live `FSRTL_COMMON_FCB_HEADER`.
+                    let paging = unsafe { (*header).PagingIoResource };
+                    let res = if !paging.is_null() {
+                        paging
                     } else {
-                        resource
-                    },
-                };
-                let post_guard = Guard::Undo {
-                    undo: unwind_acquire,
-                    context: (&raw mut undo).cast(),
-                };
+                        // SAFETY: `header` is a non-null live `FSRTL_COMMON_FCB_HEADER`.
+                        unsafe { (*header).Resource }
+                    };
+                    if !res.is_null() {
+                        // SAFETY: `res` is an initialized `ERESOURCE` belonging to `header`.
+                        unsafe { ExAcquireResourceSharedLite(res, 1) };
+                        resource = res;
+                    }
+                }
+                status = STATUS_SUCCESS;
+            }
+        }
+        if pre_succeeded && let Some(post_fn) = post {
+            let mut undo = AcquireUndo {
+                release_default: None,
+                header: core::ptr::null_mut(),
+                resource: if nt_error(status) {
+                    core::ptr::null_mut()
+                } else {
+                    resource
+                },
+            };
+            let post_guard = Guard::Undo {
+                undo: unwind_acquire,
+                context: (&raw mut undo).cast(),
+            };
+            // SAFETY: `post_fn` is a registered driver post-operation filter callback invoked via SEH.
+            unsafe {
                 seh::call(
                     post_fn,
                     [
@@ -554,10 +591,9 @@ impl ModWriteAcquired {
                         0,
                     ],
                     &post_guard,
-                );
-            }
-            (status, resource)
-        };
+                )
+            };
+        }
         if nt_error(status) {
             leave_critical_region();
             Err(status)
@@ -576,69 +612,84 @@ impl Drop for ModWriteAcquired {
         let file = self.file.as_ptr();
         let resource = self.resource;
         // SAFETY: `self.file` owns the live `FILE_OBJECT` acquired by `ModWriteAcquired::acquire`.
-        unsafe {
-            let base = target_device(file);
-            let driver = (*base).DriverObject;
-            let ext = (*driver).DriverExtension;
-            let callbacks = if ext.is_null() {
-                core::ptr::null()
-            } else {
-                (*ext).FsFilterCallbacks.cast::<u8>().cast_const()
-            };
-            let fast_io = (*driver)
-                .FastIoDispatch
-                .cast::<FAST_IO_DISPATCH>()
-                .cast::<u8>();
-            let mut data = FS_FILTER_CALLBACK_DATA {
-                SizeOfFsFilterCallbackData: size_of::<FS_FILTER_CALLBACK_DATA>() as u32,
-                Operation: FS_FILTER_RELEASE_FOR_MODIFIED_PAGE_WRITER,
-                Reserved: 0,
-                DeviceObject: base.cast(),
-                FileObject: file.cast(),
-                Parameters: [resource.addr() as u64, 0, 0, 0, 0],
-            };
-            let mut context: *mut c_void = core::ptr::null_mut();
-            let pre = routine(callbacks, PRE_RELEASE_FOR_MODIFIED_PAGE_WRITER);
-            let post = routine(callbacks, PRE_RELEASE_FOR_MODIFIED_PAGE_WRITER + 8);
-            let mut status = STATUS_SUCCESS;
-            let mut done = false;
-            let guard = Guard::Undo {
-                undo: unwind_acquire,
-                context: core::ptr::null_mut(),
-            };
-            if let Some(pre_fn) = pre {
-                status = seh::call(
+        let base = unsafe { target_device(file) };
+        // SAFETY: `base` is the live related `DEVICE_OBJECT` for `file`.
+        let driver = unsafe { (*base).DriverObject };
+        // SAFETY: `driver` is the live `DRIVER_OBJECT` owning `base`.
+        let ext = unsafe { (*driver).DriverExtension };
+        let callbacks = if ext.is_null() {
+            core::ptr::null()
+        } else {
+            // SAFETY: `ext` is the non-null `DRIVER_EXTENSION` of `driver`.
+            unsafe { (*ext).FsFilterCallbacks }
+                .cast::<u8>()
+                .cast_const()
+        };
+        // SAFETY: `driver` is the live `DRIVER_OBJECT` owning `base`.
+        let fast_io = unsafe { (*driver).FastIoDispatch }
+            .cast::<FAST_IO_DISPATCH>()
+            .cast::<u8>();
+        let mut data = FS_FILTER_CALLBACK_DATA {
+            SizeOfFsFilterCallbackData: size_of::<FS_FILTER_CALLBACK_DATA>() as u32,
+            Operation: FS_FILTER_RELEASE_FOR_MODIFIED_PAGE_WRITER,
+            Reserved: 0,
+            DeviceObject: base.cast(),
+            FileObject: file.cast(),
+            Parameters: [resource.addr() as u64, 0, 0, 0, 0],
+        };
+        let mut context: *mut c_void = core::ptr::null_mut();
+        // SAFETY: `callbacks` is null or a size-prefixed `FS_FILTER_CALLBACKS` table.
+        let pre = unsafe { routine(callbacks, PRE_RELEASE_FOR_MODIFIED_PAGE_WRITER) };
+        // SAFETY: `callbacks` is null or a size-prefixed `FS_FILTER_CALLBACKS` table.
+        let post = unsafe { routine(callbacks, PRE_RELEASE_FOR_MODIFIED_PAGE_WRITER + 8) };
+        let mut status = STATUS_SUCCESS;
+        let mut done = false;
+        let guard = Guard::Undo {
+            undo: unwind_acquire,
+            context: core::ptr::null_mut(),
+        };
+        if let Some(pre_fn) = pre {
+            // SAFETY: `pre_fn` is a registered driver pre-operation filter callback invoked via SEH.
+            status = unsafe {
+                seh::call(
                     pre_fn,
                     [(&raw mut data).addr(), (&raw mut context).addr(), 0, 0],
                     &guard,
-                ) as i32;
-                if status == STATUS_FSFILTER_OP_COMPLETED_SUCCESSFULLY {
-                    status = STATUS_SUCCESS;
-                    done = true;
-                } else if matches!(
-                    status,
-                    STATUS_FILE_LOCKED_WITH_ONLY_READERS | STATUS_FILE_LOCKED_WITH_WRITERS
-                ) || nt_error(status)
-                {
-                    done = true;
-                }
+                )
+            } as i32;
+            if status == STATUS_FSFILTER_OP_COMPLETED_SUCCESSFULLY {
+                status = STATUS_SUCCESS;
+                done = true;
+            } else if matches!(
+                status,
+                STATUS_FILE_LOCKED_WITH_ONLY_READERS | STATUS_FILE_LOCKED_WITH_WRITERS
+            ) || nt_error(status)
+            {
+                done = true;
             }
-            let pre_succeeded = pre.is_some() && !nt_error(status);
-            if !done {
-                status = STATUS_INVALID_DEVICE_REQUEST;
-                if let Some(fast) = routine(fast_io, fast_io_offset(FAST_IO_RELEASE_FOR_MOD_WRITE))
-                {
-                    status = seh::call(fast, [file.addr(), resource.addr(), base.addr(), 0], &guard)
-                        as i32;
-                }
-                if status == STATUS_INVALID_DEVICE_REQUEST {
-                    if !resource.is_null() {
-                        ExReleaseResourceLite(resource);
-                    }
-                    status = STATUS_SUCCESS;
-                }
+        }
+        let pre_succeeded = pre.is_some() && !nt_error(status);
+        if !done {
+            status = STATUS_INVALID_DEVICE_REQUEST;
+            // SAFETY: `fast_io` is null or a size-prefixed `FAST_IO_DISPATCH` table.
+            let fast = unsafe { routine(fast_io, fast_io_offset(FAST_IO_RELEASE_FOR_MOD_WRITE)) };
+            if let Some(fast) = fast {
+                // SAFETY: `fast` is a registered driver fast-I/O callback invoked via SEH.
+                status = unsafe {
+                    seh::call(fast, [file.addr(), resource.addr(), base.addr(), 0], &guard)
+                } as i32;
             }
-            if pre_succeeded && let Some(post_fn) = post {
+            if status == STATUS_INVALID_DEVICE_REQUEST {
+                if !resource.is_null() {
+                    // SAFETY: `resource` was acquired by `ModWriteAcquired::acquire`.
+                    unsafe { ExReleaseResourceLite(resource) };
+                }
+                status = STATUS_SUCCESS;
+            }
+        }
+        if pre_succeeded && let Some(post_fn) = post {
+            // SAFETY: `post_fn` is a registered driver post-operation filter callback invoked via SEH.
+            unsafe {
                 seh::call(
                     post_fn,
                     [
@@ -648,9 +699,9 @@ impl Drop for ModWriteAcquired {
                         0,
                     ],
                     &guard,
-                );
-            }
-            leave_critical_region();
+                )
+            };
         }
+        leave_critical_region();
     }
 }

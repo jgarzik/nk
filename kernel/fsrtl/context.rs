@@ -31,11 +31,11 @@ unsafe fn stream_supported(header: *mut FSRTL_ADVANCED_FCB_HEADER) -> bool {
     if header.is_null() {
         return false;
     }
-    // SAFETY: caller contract for advanced FCB headers.
-    unsafe {
-        (*header).Common.Flags & FSRTL_FLAG_ADVANCED_HEADER != 0
-            && (*header).Common.Flags2 & FSRTL_FLAG2_SUPPORTS_FILTER_CONTEXTS != 0
-    }
+    // SAFETY: `header` is a non-null live `FSRTL_ADVANCED_FCB_HEADER`.
+    let flags = unsafe { (*header).Common.Flags };
+    // SAFETY: `header` is a non-null live `FSRTL_ADVANCED_FCB_HEADER`.
+    let flags2 = unsafe { (*header).Common.Flags2 };
+    flags & FSRTL_FLAG_ADVANCED_HEADER != 0 && flags2 & FSRTL_FLAG2_SUPPORTS_FILTER_CONTEXTS != 0
 }
 
 fn matches(
@@ -62,18 +62,32 @@ pub(crate) unsafe extern "C" fn FsRtlInsertPerStreamContext(
     if !unsafe { stream_supported(header) } || ctx.is_null() {
         return STATUS_INVALID_DEVICE_REQUEST;
     }
-    // SAFETY: `header` is a valid advanced FCB header supporting filter contexts,
-    // and `ctx` is caller-allocated per WDK contract.
+    // SAFETY: `header` is a valid advanced FCB header supporting filter contexts.
+    let _lock = unsafe { ContextLockGuard::acquire(header) };
+    let head = header
+        .cast::<u8>()
+        .wrapping_add(core::mem::offset_of!(
+            FSRTL_ADVANCED_FCB_HEADER,
+            FilterContexts
+        ))
+        .cast::<LIST_ENTRY>();
+    let entry = ctx
+        .cast::<u8>()
+        .wrapping_add(core::mem::offset_of!(FSRTL_PER_STREAM_CONTEXT, Links))
+        .cast::<LIST_ENTRY>();
+    // SAFETY: `_lock` exclusively protects `header.FilterContexts`.
+    let first = unsafe { (*head).Flink };
+    // SAFETY: `entry` points to `ctx.Links` in a caller-allocated `FSRTL_PER_STREAM_CONTEXT`.
     unsafe {
-        let _lock = ContextLockGuard::acquire(header);
-        let head = &raw mut (*header).FilterContexts;
-        let entry = &raw mut (*ctx).Links;
-        let first = (*head).Flink;
-        (*entry).Flink = first;
-        (*entry).Blink = head;
-        (*first).Blink = entry;
-        (*head).Flink = entry;
-    }
+        entry.write(LIST_ENTRY {
+            Flink: first,
+            Blink: head,
+        })
+    };
+    // SAFETY: `first` is the head node (or sentinel) of `header.FilterContexts` under `_lock`.
+    unsafe { (*first).Blink = entry };
+    // SAFETY: `_lock` exclusively protects `header.FilterContexts`.
+    unsafe { (*head).Flink = entry };
     STATUS_SUCCESS
 }
 
@@ -91,21 +105,31 @@ pub(crate) unsafe extern "C" fn FsRtlLookupPerStreamContextInternal(
         return core::ptr::null_mut();
     }
     // SAFETY: `header` is a valid advanced FCB header supporting filter contexts.
-    unsafe {
-        let _lock = ContextLockGuard::acquire(header);
-        let head = &raw mut (*header).FilterContexts;
-        let mut cur = (*head).Flink;
-        let mut found = core::ptr::null_mut();
-        while !cur.is_null() && cur != head {
-            let ctx = cur.cast::<FSRTL_PER_STREAM_CONTEXT>();
-            if matches((*ctx).OwnerId, (*ctx).InstanceId, owner_id, instance_id) {
-                found = ctx;
-                break;
-            }
-            cur = (*cur).Flink;
+    let _lock = unsafe { ContextLockGuard::acquire(header) };
+    let head = header
+        .cast::<u8>()
+        .wrapping_add(core::mem::offset_of!(
+            FSRTL_ADVANCED_FCB_HEADER,
+            FilterContexts
+        ))
+        .cast::<LIST_ENTRY>();
+    // SAFETY: `_lock` protects `header.FilterContexts`.
+    let mut cur = unsafe { (*head).Flink };
+    let mut found = core::ptr::null_mut();
+    while !cur.is_null() && cur != head {
+        let ctx = cur.cast::<FSRTL_PER_STREAM_CONTEXT>();
+        // SAFETY: `ctx` is a live `FSRTL_PER_STREAM_CONTEXT` linked into `header.FilterContexts`.
+        let ctx_owner = unsafe { (*ctx).OwnerId };
+        // SAFETY: `ctx` is a live `FSRTL_PER_STREAM_CONTEXT` linked into `header.FilterContexts`.
+        let ctx_inst = unsafe { (*ctx).InstanceId };
+        if matches(ctx_owner, ctx_inst, owner_id, instance_id) {
+            found = ctx;
+            break;
         }
-        found
+        // SAFETY: `cur` is a live node in `header.FilterContexts` under `_lock`.
+        cur = unsafe { (*cur).Flink };
     }
+    found
 }
 
 /// [`FsRtlRemovePerStreamContext`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtlremoveperstreamcontext).
@@ -122,27 +146,46 @@ pub(crate) unsafe extern "C" fn FsRtlRemovePerStreamContext(
         return core::ptr::null_mut();
     }
     // SAFETY: `header` is a valid advanced FCB header supporting filter contexts.
-    unsafe {
-        let _lock = ContextLockGuard::acquire(header);
-        let head = &raw mut (*header).FilterContexts;
-        let mut cur = (*head).Flink;
-        let mut removed = core::ptr::null_mut();
-        while !cur.is_null() && cur != head {
-            let ctx = cur.cast::<FSRTL_PER_STREAM_CONTEXT>();
-            if matches((*ctx).OwnerId, (*ctx).InstanceId, owner_id, instance_id) {
-                let prev = (*cur).Blink;
-                let next = (*cur).Flink;
-                (*prev).Flink = next;
-                (*next).Blink = prev;
-                (*cur).Flink = core::ptr::null_mut();
-                (*cur).Blink = core::ptr::null_mut();
-                removed = ctx;
-                break;
-            }
-            cur = (*cur).Flink;
+    let _lock = unsafe { ContextLockGuard::acquire(header) };
+    let head = header
+        .cast::<u8>()
+        .wrapping_add(core::mem::offset_of!(
+            FSRTL_ADVANCED_FCB_HEADER,
+            FilterContexts
+        ))
+        .cast::<LIST_ENTRY>();
+    // SAFETY: `_lock` exclusively protects `header.FilterContexts`.
+    let mut cur = unsafe { (*head).Flink };
+    let mut removed = core::ptr::null_mut();
+    while !cur.is_null() && cur != head {
+        let ctx = cur.cast::<FSRTL_PER_STREAM_CONTEXT>();
+        // SAFETY: `ctx` is a live `FSRTL_PER_STREAM_CONTEXT` linked under `_lock`.
+        let ctx_owner = unsafe { (*ctx).OwnerId };
+        // SAFETY: `ctx` is a live `FSRTL_PER_STREAM_CONTEXT` linked under `_lock`.
+        let ctx_inst = unsafe { (*ctx).InstanceId };
+        if matches(ctx_owner, ctx_inst, owner_id, instance_id) {
+            // SAFETY: `cur` is a live node in `header.FilterContexts` under `_lock`.
+            let prev = unsafe { (*cur).Blink };
+            // SAFETY: `cur` is a live node in `header.FilterContexts` under `_lock`.
+            let next = unsafe { (*cur).Flink };
+            // SAFETY: `prev` is the predecessor node (or sentinel) under `_lock`.
+            unsafe { (*prev).Flink = next };
+            // SAFETY: `next` is the successor node (or sentinel) under `_lock`.
+            unsafe { (*next).Blink = prev };
+            // SAFETY: `cur` is now unlinked from `header.FilterContexts`.
+            unsafe {
+                cur.write(LIST_ENTRY {
+                    Flink: core::ptr::null_mut(),
+                    Blink: core::ptr::null_mut(),
+                })
+            };
+            removed = ctx;
+            break;
         }
-        removed
+        // SAFETY: `cur` is a live node in `header.FilterContexts` under `_lock`.
+        cur = unsafe { (*cur).Flink };
     }
+    removed
 }
 
 /// Intrusive `LIST_ENTRY` head wrapper protected by [`PerFileControl::state`].
@@ -175,7 +218,7 @@ unsafe fn get_or_init_per_file(slot: *mut *mut c_void) -> Option<*mut PerFileCon
     if fresh.is_null() {
         return None;
     }
-    // SAFETY: newly allocated `PerFileControl`, uniquely owned until published.
+    // SAFETY: `fresh` is a newly allocated, aligned `PerFileControl`, uniquely owned until published.
     unsafe {
         fresh.write(PerFileControl {
             state: PushLock::ranked(
@@ -185,13 +228,18 @@ unsafe fn get_or_init_per_file(slot: *mut *mut c_void) -> Option<*mut PerFileCon
                     Blink: core::ptr::null_mut(),
                 }),
             ),
-        });
-        let head = &raw mut (*fresh).state.get_mut().0;
+        })
+    };
+    // SAFETY: `fresh` was just initialized and is uniquely owned before atomic publication.
+    let state = unsafe { &mut (*fresh).state };
+    let head = core::ptr::from_mut(&mut state.get_mut().0);
+    // SAFETY: `head` points to the uniquely owned `LIST_ENTRY` inside `fresh`.
+    unsafe {
         head.write(LIST_ENTRY {
             Flink: head,
             Blink: head,
-        });
-    }
+        })
+    };
     match atomic.compare_exchange(
         core::ptr::null_mut(),
         fresh.cast(),
@@ -223,17 +271,24 @@ pub(crate) unsafe extern "C" fn FsRtlInsertPerFileContext(
     let Some(ctrl) = (unsafe { get_or_init_per_file(per_file_ptr) }) else {
         return STATUS_INSUFFICIENT_RESOURCES;
     };
-    // SAFETY: `ctrl` is live; `ctx` is valid per contract.
+    // SAFETY: `ctrl` is a live `PerFileControl` obtained from `get_or_init_per_file`.
+    let mut guard = unsafe { &(*ctrl).state }.lock();
+    let head = core::ptr::from_mut(&mut guard.0);
+    let entry = ctx
+        .cast::<u8>()
+        .wrapping_add(core::mem::offset_of!(FSRTL_PER_FILE_CONTEXT, Links))
+        .cast::<LIST_ENTRY>();
+    let first = guard.0.Flink;
+    // SAFETY: `entry` points to `ctx.Links` in a caller-allocated `FSRTL_PER_FILE_CONTEXT`.
     unsafe {
-        let mut guard = (*ctrl).state.lock();
-        let head = &raw mut guard.0;
-        let entry = &raw mut (*ctx).Links;
-        let first = (*head).Flink;
-        (*entry).Flink = first;
-        (*entry).Blink = head;
-        (*first).Blink = entry;
-        (*head).Flink = entry;
-    }
+        entry.write(LIST_ENTRY {
+            Flink: first,
+            Blink: head,
+        })
+    };
+    // SAFETY: `first` is the head node (or sentinel) of `ctrl`'s list under `guard`.
+    unsafe { (*first).Blink = entry };
+    guard.0.Flink = entry;
     STATUS_SUCCESS
 }
 
@@ -255,22 +310,25 @@ pub(crate) unsafe extern "C" fn FsRtlLookupPerFileContext(
     if ctrl.is_null() {
         return core::ptr::null_mut();
     }
-    // SAFETY: `ctrl` is initialized and guarded by its ranked push lock.
-    unsafe {
-        let guard = (*ctrl).state.read();
-        let head = core::ptr::from_ref(&guard.0).cast_mut();
-        let mut cur = (*head).Flink;
-        let mut found = core::ptr::null_mut();
-        while !cur.is_null() && cur != head {
-            let ctx = cur.cast::<FSRTL_PER_FILE_CONTEXT>();
-            if matches((*ctx).OwnerId, (*ctx).InstanceId, owner_id, instance_id) {
-                found = ctx;
-                break;
-            }
-            cur = (*cur).Flink;
+    // SAFETY: `ctrl` is a live `PerFileControl` guarded by its ranked push lock.
+    let guard = unsafe { &(*ctrl).state }.read();
+    let head = core::ptr::from_ref(&guard.0).cast_mut();
+    let mut cur = guard.0.Flink;
+    let mut found = core::ptr::null_mut();
+    while !cur.is_null() && cur != head {
+        let ctx = cur.cast::<FSRTL_PER_FILE_CONTEXT>();
+        // SAFETY: `ctx` is a live `FSRTL_PER_FILE_CONTEXT` linked under `guard`.
+        let ctx_owner = unsafe { (*ctx).OwnerId };
+        // SAFETY: `ctx` is a live `FSRTL_PER_FILE_CONTEXT` linked under `guard`.
+        let ctx_inst = unsafe { (*ctx).InstanceId };
+        if matches(ctx_owner, ctx_inst, owner_id, instance_id) {
+            found = ctx;
+            break;
         }
-        found
+        // SAFETY: `cur` is a live node in `ctrl`'s list under `guard`.
+        cur = unsafe { (*cur).Flink };
     }
+    found
 }
 
 /// [`FsRtlRemovePerFileContext`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtlremoveperfilecontext).
@@ -291,28 +349,40 @@ pub(crate) unsafe extern "C" fn FsRtlRemovePerFileContext(
     if ctrl.is_null() {
         return core::ptr::null_mut();
     }
-    // SAFETY: `ctrl` is initialized and guarded by its ranked push lock.
-    unsafe {
-        let mut guard = (*ctrl).state.lock();
-        let head = &raw mut guard.0;
-        let mut cur = (*head).Flink;
-        let mut removed = core::ptr::null_mut();
-        while !cur.is_null() && cur != head {
-            let ctx = cur.cast::<FSRTL_PER_FILE_CONTEXT>();
-            if matches((*ctx).OwnerId, (*ctx).InstanceId, owner_id, instance_id) {
-                let prev = (*cur).Blink;
-                let next = (*cur).Flink;
-                (*prev).Flink = next;
-                (*next).Blink = prev;
-                (*cur).Flink = core::ptr::null_mut();
-                (*cur).Blink = core::ptr::null_mut();
-                removed = ctx;
-                break;
-            }
-            cur = (*cur).Flink;
+    // SAFETY: `ctrl` is a live `PerFileControl` guarded by its ranked push lock.
+    let mut guard = unsafe { &(*ctrl).state }.lock();
+    let head = core::ptr::from_mut(&mut guard.0);
+    let mut cur = guard.0.Flink;
+    let mut removed = core::ptr::null_mut();
+    while !cur.is_null() && cur != head {
+        let ctx = cur.cast::<FSRTL_PER_FILE_CONTEXT>();
+        // SAFETY: `ctx` is a live `FSRTL_PER_FILE_CONTEXT` linked under `guard`.
+        let ctx_owner = unsafe { (*ctx).OwnerId };
+        // SAFETY: `ctx` is a live `FSRTL_PER_FILE_CONTEXT` linked under `guard`.
+        let ctx_inst = unsafe { (*ctx).InstanceId };
+        if matches(ctx_owner, ctx_inst, owner_id, instance_id) {
+            // SAFETY: `cur` is a live node in `ctrl`'s list under `guard`.
+            let prev = unsafe { (*cur).Blink };
+            // SAFETY: `cur` is a live node in `ctrl`'s list under `guard`.
+            let next = unsafe { (*cur).Flink };
+            // SAFETY: `prev` is the predecessor node (or sentinel) under `guard`.
+            unsafe { (*prev).Flink = next };
+            // SAFETY: `next` is the successor node (or sentinel) under `guard`.
+            unsafe { (*next).Blink = prev };
+            // SAFETY: `cur` is now unlinked from `ctrl`'s list.
+            unsafe {
+                cur.write(LIST_ENTRY {
+                    Flink: core::ptr::null_mut(),
+                    Blink: core::ptr::null_mut(),
+                })
+            };
+            removed = ctx;
+            break;
         }
-        removed
+        // SAFETY: `cur` is a live node in `ctrl`'s list under `guard`.
+        cur = unsafe { (*cur).Flink };
     }
+    removed
 }
 
 /// [`FsRtlTeardownPerFileContexts`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtlteardownperfilecontexts):
@@ -333,25 +403,32 @@ pub(crate) unsafe extern "C" fn FsRtlTeardownPerFileContexts(per_file_ptr: *mut 
     }
     let ctrl = raw.cast::<PerFileControl>();
     let mut to_free = Vec::new();
-    // SAFETY: `ctrl` was detached exclusively from `per_file_ptr`.
-    unsafe {
-        {
-            let mut guard = (*ctrl).state.lock();
-            let head = &raw mut guard.0;
-            let mut cur = (*head).Flink;
-            while !cur.is_null() && cur != head {
-                let next = (*cur).Flink;
-                let ctx = cur.cast::<FSRTL_PER_FILE_CONTEXT>();
-                (*cur).Flink = cur;
-                (*cur).Blink = cur;
-                to_free.push((ctx, (*ctx).FreeCallback));
-                cur = next;
-            }
-            (*head).Flink = head;
-            (*head).Blink = head;
+    {
+        // SAFETY: `ctrl` was detached exclusively from `per_file_ptr`.
+        let mut guard = unsafe { &(*ctrl).state }.lock();
+        let head = core::ptr::from_mut(&mut guard.0);
+        let mut cur = guard.0.Flink;
+        while !cur.is_null() && cur != head {
+            // SAFETY: `cur` is a live node in `ctrl`'s list under `guard`.
+            let next = unsafe { (*cur).Flink };
+            let ctx = cur.cast::<FSRTL_PER_FILE_CONTEXT>();
+            // SAFETY: `cur` is being unlinked during teardown; self-link its `LIST_ENTRY`.
+            unsafe {
+                cur.write(LIST_ENTRY {
+                    Flink: cur,
+                    Blink: cur,
+                })
+            };
+            // SAFETY: `ctx` is a live `FSRTL_PER_FILE_CONTEXT` being torn down.
+            let cb = unsafe { (*ctx).FreeCallback };
+            to_free.push((ctx, cb));
+            cur = next;
         }
-        free_pool(ctrl.cast());
+        guard.0.Flink = head;
+        guard.0.Blink = head;
     }
+    // SAFETY: `ctrl` was allocated by `pool::alloc_zeroed`, detached exclusively, and unlocked.
+    unsafe { free_pool(ctrl.cast()) };
     seh::for_each_drop_on_unwind(to_free.into_iter(), |(ctx, cb)| {
         // SAFETY: driver-supplied `FreeCallback` invoked outside lock through SEH.
         let _ = unsafe { cb.call((ctx.cast(),), &Guard::Nothing) };
@@ -407,8 +484,11 @@ pub(crate) unsafe extern "C" fn FsRtlLookupPerFileObjectContext(
     let list = ext.contexts.lock();
     for &ctx_addr in list.iter() {
         let ctx = core::ptr::with_exposed_provenance_mut::<FSRTL_PER_FILEOBJECT_CONTEXT>(ctx_addr);
-        // SAFETY: inserted contexts stay valid until removed.
-        if unsafe { matches((*ctx).OwnerId, (*ctx).InstanceId, owner_id, instance_id) } {
+        // SAFETY: inserted contexts stay valid until removed from `ext.contexts`.
+        let ctx_owner = unsafe { (*ctx).OwnerId };
+        // SAFETY: inserted contexts stay valid until removed from `ext.contexts`.
+        let ctx_inst = unsafe { (*ctx).InstanceId };
+        if matches(ctx_owner, ctx_inst, owner_id, instance_id) {
             return ctx;
         }
     }
@@ -431,8 +511,11 @@ pub(crate) unsafe extern "C" fn FsRtlRemovePerFileObjectContext(
     let mut list = ext.contexts.lock();
     for i in 0..list.len() {
         let ctx = core::ptr::with_exposed_provenance_mut::<FSRTL_PER_FILEOBJECT_CONTEXT>(list[i]);
-        // SAFETY: inserted contexts stay valid until removed.
-        if unsafe { matches((*ctx).OwnerId, (*ctx).InstanceId, owner_id, instance_id) } {
+        // SAFETY: inserted contexts stay valid until removed from `ext.contexts`.
+        let ctx_owner = unsafe { (*ctx).OwnerId };
+        // SAFETY: inserted contexts stay valid until removed from `ext.contexts`.
+        let ctx_inst = unsafe { (*ctx).InstanceId };
+        if matches(ctx_owner, ctx_inst, owner_id, instance_id) {
             list.swap_remove(i);
             return ctx;
         }

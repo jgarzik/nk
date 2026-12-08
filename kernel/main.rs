@@ -15,12 +15,14 @@ mod debug;
 #[deny(clippy::multiple_unsafe_ops_per_block)]
 mod alpc;
 mod arch;
+#[deny(clippy::multiple_unsafe_ops_per_block)]
 mod cache;
 mod executive;
 #[deny(clippy::multiple_unsafe_ops_per_block)]
 mod export;
 #[deny(clippy::multiple_unsafe_ops_per_block)]
 pub(crate) mod foreign;
+#[deny(clippy::multiple_unsafe_ops_per_block)]
 mod fsrtl;
 mod hal;
 mod io;

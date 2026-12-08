@@ -60,13 +60,12 @@ unsafe fn inc_optional(counter: *mut i32) {
 #[inline]
 unsafe fn header_mutex(eof: *const FsRtlEofLock) -> *mut FAST_MUTEX {
     // SAFETY: `eof` was initialized by `FsRtlInitializeEofLock` with a live FCB header.
-    unsafe {
-        let hdr = (*eof).header;
-        if hdr.is_null() {
-            core::ptr::null_mut()
-        } else {
-            (*hdr).FastMutex
-        }
+    let hdr = unsafe { (*eof).header };
+    if hdr.is_null() {
+        core::ptr::null_mut()
+    } else {
+        // SAFETY: `hdr` is the live `FSRTL_ADVANCED_FCB_HEADER` referenced by `eof`.
+        unsafe { (*hdr).FastMutex }
     }
 }
 
@@ -82,17 +81,24 @@ pub(crate) unsafe extern "C" fn FsRtlInitializeEofLock(
     if eof.is_null() {
         return;
     }
-    // SAFETY: per caller contract.
+    let head = eof
+        .cast::<u8>()
+        .wrapping_add(core::mem::offset_of!(FsRtlEofLock, wait_list))
+        .cast::<LIST_ENTRY>();
+    // SAFETY: `eof` is a non-null writable `FsRtlEofLock` (0x28 bytes) supplied by the caller.
     unsafe {
-        (*eof).owner_thread = core::ptr::null_mut();
-        let head = &raw mut (*eof).wait_list;
-        (*head).Flink = head;
-        (*head).Blink = head;
-        (*eof).header = header;
-        (*eof).flags = 0;
-        (*eof).reserved = 0;
-        (*eof).recursion_count = 0;
-    }
+        eof.write(FsRtlEofLock {
+            owner_thread: core::ptr::null_mut(),
+            wait_list: LIST_ENTRY {
+                Flink: head,
+                Blink: head,
+            },
+            header,
+            flags: 0,
+            reserved: 0,
+            recursion_count: 0,
+        })
+    };
 }
 
 /// `FsRtlAcquireHeaderMutex`: acquire `eof->header->FastMutex` and optionally
@@ -175,35 +181,47 @@ unsafe fn acquire_eof_under_mutex(
         // SAFETY: caller holds `eof->header->FastMutex`.
         let owner = unsafe { (*eof).owner_thread };
         if owner.is_null() {
-            // SAFETY: caller holds `eof->header->FastMutex`.
-            unsafe {
-                (*eof).owner_thread = me;
-                (*eof).recursion_count = 1;
-            }
+            // SAFETY: caller holds `eof->header->FastMutex`, giving exclusive access to `eof`.
+            unsafe { (*eof).owner_thread = me };
+            // SAFETY: caller holds `eof->header->FastMutex`, giving exclusive access to `eof`.
+            unsafe { (*eof).recursion_count = 1 };
             return;
         }
         if owner == me {
-            // SAFETY: caller holds `eof->header->FastMutex`.
-            unsafe {
-                (*eof).recursion_count = (*eof).recursion_count.saturating_add(1);
-            }
+            // SAFETY: caller holds `eof->header->FastMutex`, giving exclusive access to `eof`.
+            let next_count = unsafe { (*eof).recursion_count }.saturating_add(1);
+            // SAFETY: caller holds `eof->header->FastMutex`, giving exclusive access to `eof`.
+            unsafe { (*eof).recursion_count = next_count };
             return;
         }
         // Enqueue a stack waiter on `eof->wait_list`, drop mutex, wait, and retry.
         let mut waiter = MaybeUninit::<EofWaiter>::zeroed();
-        let wptr = waiter.as_mut_ptr();
-        // SAFETY: stack-owned `EofWaiter` stays alive until signalled and unlinked.
-        let event = unsafe {
-            let ev = &raw mut (*wptr).event;
-            wait::init_event_raw(ev, crate::kcore::EventKind::Notification, false);
-            let head = &raw mut (*eof).wait_list;
-            let blink = (*head).Blink;
-            (*wptr).entry.Flink = head;
-            (*wptr).entry.Blink = blink;
-            (*blink).Flink = &raw mut (*wptr).entry;
-            (*head).Blink = &raw mut (*wptr).entry;
-            ev
+        let wbase = waiter.as_mut_ptr().cast::<u8>();
+        let event = wbase
+            .wrapping_add(core::mem::offset_of!(EofWaiter, event))
+            .cast::<KEVENT>();
+        // SAFETY: `event` points to the `KEVENT` inside stack-allocated `waiter`.
+        unsafe { wait::init_event_raw(event, crate::kcore::EventKind::Notification, false) };
+        let head = eof
+            .cast::<u8>()
+            .wrapping_add(core::mem::offset_of!(FsRtlEofLock, wait_list))
+            .cast::<LIST_ENTRY>();
+        // SAFETY: caller holds `eof->header->FastMutex`, protecting `eof->wait_list`.
+        let blink = unsafe { (*head).Blink };
+        let entry = wbase
+            .wrapping_add(core::mem::offset_of!(EofWaiter, entry))
+            .cast::<LIST_ENTRY>();
+        // SAFETY: `entry` points to the `LIST_ENTRY` inside stack-allocated `waiter`.
+        unsafe {
+            entry.write(LIST_ENTRY {
+                Flink: head,
+                Blink: blink,
+            })
         };
+        // SAFETY: `blink` is the current tail of `eof->wait_list` under `FastMutex`.
+        unsafe { (*blink).Flink = entry };
+        // SAFETY: `head` is `eof->wait_list`, exclusively mutated under `FastMutex`.
+        unsafe { (*head).Blink = entry };
         wait_on_event(event);
     }
 }
@@ -223,15 +241,17 @@ pub(crate) unsafe extern "C" fn FsRtlAcquireEofLock(eof: *mut FsRtlEofLock, coun
     }
     // SAFETY: `fm` is an initialized `FAST_MUTEX` at <= APC_LEVEL.
     let mut fm_guard = Some(unsafe { crate::kcore::mutex::FastMutexGuard::acquire(fm) });
+    let wait_cb = |event: *mut KEVENT| {
+        drop(fm_guard.take());
+        // SAFETY: `event` is the initialized stack `KEVENT` from `acquire_eof_under_mutex`.
+        unsafe { wait::wait(Some(event.cast()), None) };
+        // SAFETY: `fm` is the live `FAST_MUTEX` of `eof->header` at `<= APC_LEVEL`.
+        fm_guard = Some(unsafe { crate::kcore::mutex::FastMutexGuard::acquire(fm) });
+    };
     // SAFETY: `eof` is initialized and `fm_guard` holds `eof->header->FastMutex`.
-    unsafe {
-        acquire_eof_under_mutex(eof, |event| {
-            drop(fm_guard.take());
-            wait::wait(Some(event.cast()), None);
-            fm_guard = Some(crate::kcore::mutex::FastMutexGuard::acquire(fm));
-        });
-        inc_optional(counter);
-    }
+    unsafe { acquire_eof_under_mutex(eof, wait_cb) };
+    // SAFETY: `counter` is null or a caller-supplied 4-byte aligned `i32` counter.
+    unsafe { inc_optional(counter) };
 }
 
 /// `FsRtlReleaseEofLock`: release one recursion level of EOF ownership on `eof`,
@@ -249,25 +269,45 @@ pub(crate) unsafe extern "C" fn FsRtlReleaseEofLock(eof: *mut FsRtlEofLock, coun
         return;
     }
     let mut wake_event: *mut KEVENT = core::ptr::null_mut();
-    // SAFETY: valid `FAST_MUTEX`.
-    unsafe {
-        let _fm = crate::kcore::mutex::FastMutexGuard::acquire(fm);
-        inc_optional(counter);
-        if (*eof).recursion_count > 1 {
-            (*eof).recursion_count -= 1;
+    {
+        // SAFETY: `fm` is the live `FAST_MUTEX` of `eof->header` at `<= APC_LEVEL`.
+        let _fm = unsafe { crate::kcore::mutex::FastMutexGuard::acquire(fm) };
+        // SAFETY: `counter` is null or a caller-supplied 4-byte aligned `i32` counter.
+        unsafe { inc_optional(counter) };
+        // SAFETY: `_fm` holds `eof->header->FastMutex`, protecting `eof`.
+        let count = unsafe { (*eof).recursion_count };
+        if count > 1 {
+            // SAFETY: `_fm` holds `eof->header->FastMutex`, protecting `eof`.
+            unsafe { (*eof).recursion_count = count - 1 };
         } else {
-            (*eof).recursion_count = 0;
-            (*eof).owner_thread = core::ptr::null_mut();
-            let head = &raw mut (*eof).wait_list;
-            let first = (*head).Flink;
+            // SAFETY: `_fm` holds `eof->header->FastMutex`, protecting `eof`.
+            unsafe { (*eof).recursion_count = 0 };
+            // SAFETY: `_fm` holds `eof->header->FastMutex`, protecting `eof`.
+            unsafe { (*eof).owner_thread = core::ptr::null_mut() };
+            let head = eof
+                .cast::<u8>()
+                .wrapping_add(core::mem::offset_of!(FsRtlEofLock, wait_list))
+                .cast::<LIST_ENTRY>();
+            // SAFETY: `_fm` holds `eof->header->FastMutex`, protecting `eof->wait_list`.
+            let first = unsafe { (*head).Flink };
             if !first.is_null() && first != head {
-                let next = (*first).Flink;
-                (*head).Flink = next;
-                (*next).Blink = head;
-                (*first).Flink = first;
-                (*first).Blink = first;
-                let wptr = first.cast::<EofWaiter>();
-                wake_event = &raw mut (*wptr).event;
+                // SAFETY: `first` is a live waiter node linked into `eof->wait_list`.
+                let next = unsafe { (*first).Flink };
+                // SAFETY: `_fm` holds `eof->header->FastMutex`, protecting `eof->wait_list`.
+                unsafe { (*head).Flink = next };
+                // SAFETY: `next` is a live node (or `head`) in `eof->wait_list`.
+                unsafe { (*next).Blink = head };
+                // SAFETY: `first` is unlinked from `eof->wait_list`; reset its links to self.
+                unsafe {
+                    first.write(LIST_ENTRY {
+                        Flink: first,
+                        Blink: first,
+                    })
+                };
+                wake_event = first
+                    .cast::<u8>()
+                    .wrapping_add(core::mem::offset_of!(EofWaiter, event))
+                    .cast::<KEVENT>();
             }
         }
     }
@@ -296,53 +336,61 @@ pub(crate) unsafe extern "C" fn FsRtlGetIoAtEof(
         return STATUS_SUCCESS;
     }
     let me = thread::current();
-    // SAFETY: caller holds `eof->header->FastMutex` per `FsRtlGetIoAtEof` contract.
-    unsafe {
-        let owner = (*eof).owner_thread;
-        if owner == me {
-            (*eof).recursion_count = (*eof).recursion_count.saturating_add(1);
-            acquired.write(1);
-            return STATUS_SUCCESS;
-        }
-        let end_off = if starting_offset < 0 {
-            starting_offset
-        } else {
-            starting_offset.saturating_add(i64::try_from(length).unwrap_or(i64::MAX))
+    // SAFETY: caller holds `eof->header->FastMutex`, giving exclusive access to `eof`.
+    let owner = unsafe { (*eof).owner_thread };
+    if owner == me {
+        // SAFETY: caller holds `eof->header->FastMutex`, giving exclusive access to `eof`.
+        let next_count = unsafe { (*eof).recursion_count }.saturating_add(1);
+        // SAFETY: caller holds `eof->header->FastMutex`, giving exclusive access to `eof`.
+        unsafe { (*eof).recursion_count = next_count };
+        // SAFETY: `acquired` is a non-null writable output pointer supplied by the caller.
+        unsafe { acquired.write(1) };
+        return STATUS_SUCCESS;
+    }
+    // SAFETY: caller holds `eof->header->FastMutex`, giving exclusive access to `eof`.
+    let hdr = unsafe { (*eof).header };
+    let vdl = if hdr.is_null() {
+        0
+    } else {
+        // SAFETY: `hdr` is the live `FSRTL_ADVANCED_FCB_HEADER` referenced by `eof`.
+        unsafe { (*hdr).Common.ValidDataLength }
+    };
+    if owner.is_null() {
+        // Fast path: uncontended EOF lock — take it immediately.
+        // SAFETY: caller holds `eof->header->FastMutex`, giving exclusive access to `eof`.
+        unsafe { (*eof).owner_thread = me };
+        // SAFETY: caller holds `eof->header->FastMutex`, giving exclusive access to `eof`.
+        unsafe { (*eof).recursion_count = 1 };
+        // SAFETY: `acquired` is a non-null writable output pointer supplied by the caller.
+        unsafe { acquired.write(1) };
+        return STATUS_SUCCESS;
+    }
+    // Contended: if I/O stays strictly within existing ValidDataLength, no EOF lock needed.
+    if !nk_fsrtl::fastio::eof_needs_lock(starting_offset, length, vdl) || wait_flag == 0 {
+        // SAFETY: `acquired` is a non-null writable output pointer supplied by the caller.
+        unsafe { acquired.write(0) };
+        return STATUS_SUCCESS;
+    }
+    // SAFETY: `eof` is an initialized `FsRtlEofLock`.
+    let fm = unsafe { header_mutex(eof) };
+    if !fm.is_null() {
+        let wait_cb = |event: *mut KEVENT| {
+            // SAFETY: caller holds `fm` upon entering `FsRtlGetIoAtEof`.
+            unsafe { ExReleaseFastMutex(fm) };
+            // SAFETY: `event` is the initialized stack `KEVENT` from `acquire_eof_under_mutex`.
+            unsafe { wait::wait(Some(event.cast()), None) };
+            // SAFETY: `fm` is the live `FAST_MUTEX` of `eof->header` at `<= APC_LEVEL`.
+            unsafe { ExAcquireFastMutex(fm) };
         };
-        let hdr = (*eof).header;
-        let vdl = if hdr.is_null() {
-            0
-        } else {
-            (*hdr).Common.ValidDataLength
-        };
-        if owner.is_null() {
-            // Fast path: uncontended EOF lock — take it immediately.
-            (*eof).owner_thread = me;
-            (*eof).recursion_count = 1;
-            acquired.write(1);
-            return STATUS_SUCCESS;
-        }
-        // Contended: if I/O stays strictly within existing ValidDataLength, no EOF lock needed.
-        if starting_offset >= 0 && end_off <= vdl {
-            acquired.write(0);
-            return STATUS_SUCCESS;
-        }
-        if wait_flag == 0 {
-            acquired.write(0);
-            return STATUS_SUCCESS;
-        }
-        let fm = header_mutex(eof);
-        if !fm.is_null() {
-            acquire_eof_under_mutex(eof, |event| {
-                ExReleaseFastMutex(fm);
-                wait::wait(Some(event.cast()), None);
-                ExAcquireFastMutex(fm);
-            });
-            inc_optional(counter);
-            acquired.write(1);
-        } else {
-            acquired.write(0);
-        }
+        // SAFETY: `eof` is initialized and caller holds `eof->header->FastMutex`.
+        unsafe { acquire_eof_under_mutex(eof, wait_cb) };
+        // SAFETY: `counter` is null or a caller-supplied 4-byte aligned `i32` counter.
+        unsafe { inc_optional(counter) };
+        // SAFETY: `acquired` is a non-null writable output pointer supplied by the caller.
+        unsafe { acquired.write(1) };
+    } else {
+        // SAFETY: `acquired` is a non-null writable output pointer supplied by the caller.
+        unsafe { acquired.write(0) };
     }
     STATUS_SUCCESS
 }

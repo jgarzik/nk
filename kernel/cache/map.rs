@@ -84,12 +84,14 @@ fn new_scm(
             pcm_used: LockedCell::new(false),
         },
     )?;
-    let raw = scm.as_mut_ptr();
     // SAFETY: `scm` is uniquely owned at its stable heap address and not yet published.
-    unsafe {
-        (*raw).bcb_lock.init();
-        core::ptr::write(&raw mut (*raw).pcm, new_pcm(core::ptr::null_mut(), raw));
-    }
+    unsafe { scm.bcb_lock.init() };
+    let raw = scm.as_mut_ptr();
+    let pcm_ptr = raw
+        .wrapping_byte_add(core::mem::offset_of!(Scm, pcm))
+        .cast::<Pcm>();
+    // SAFETY: `scm` is uniquely owned and `pcm_ptr` points to its embedded `pcm` field.
+    unsafe { core::ptr::write(pcm_ptr, new_pcm(core::ptr::null_mut(), raw)) };
     Ok(scm)
 }
 
@@ -128,25 +130,25 @@ pub(crate) fn move_to_tail(m: &mut MasterGuard, scm: &Scm) {
         return;
     }
     let (prev, next) = (scm.prev.read(m), scm.next.read(m));
-    // SAFETY: maps on the list are live under the lock.
-    unsafe {
-        match prev.as_ref() {
-            Some(p) => p.next.set(m, next),
-            None => m.head = next,
-        }
-        if let Some(n) = next.as_ref() {
-            n.prev.set(m, prev);
-        }
-        let old_tail = m.tail;
-        if let Some(t) = old_tail.as_ref() {
-            t.next.set(m, ptr);
-        } else {
-            m.head = ptr;
-        }
-        scm.prev.set(m, old_tail);
-        scm.next.set(m, core::ptr::null_mut());
-        m.tail = ptr;
+    // SAFETY: `prev` is null or a live map on `MASTER`'s list.
+    match unsafe { prev.as_ref() } {
+        Some(p) => p.next.set(m, next),
+        None => m.head = next,
     }
+    // SAFETY: `next` is null or a live map on `MASTER`'s list.
+    if let Some(n) = unsafe { next.as_ref() } {
+        n.prev.set(m, prev);
+    }
+    let old_tail = m.tail;
+    // SAFETY: `old_tail` is null or a live map on `MASTER`'s list.
+    if let Some(t) = unsafe { old_tail.as_ref() } {
+        t.next.set(m, ptr);
+    } else {
+        m.head = ptr;
+    }
+    scm.prev.set(m, old_tail);
+    scm.next.set(m, core::ptr::null_mut());
+    m.tail = ptr;
 }
 
 /// Traverse every map currently on `m`'s list at most once, rotating any
@@ -175,16 +177,15 @@ pub(crate) fn scan_fair(m: &mut MasterGuard, mut f: impl FnMut(&mut MasterGuard,
 /// Take `scm` off the list.
 fn unlink(m: &mut MasterGuard, scm: &Scm) {
     let (prev, next) = (scm.prev.read(m), scm.next.read(m));
-    // SAFETY: as in `link`.
-    unsafe {
-        match prev.as_ref() {
-            Some(p) => p.next.set(m, next),
-            None => m.head = next,
-        }
-        match next.as_ref() {
-            Some(n) => n.prev.set(m, prev),
-            None => m.tail = prev,
-        }
+    // SAFETY: `prev` is null or a live map on `MASTER`'s list.
+    match unsafe { prev.as_ref() } {
+        Some(p) => p.next.set(m, next),
+        None => m.head = next,
+    }
+    // SAFETY: `next` is null or a live map on `MASTER`'s list.
+    match unsafe { next.as_ref() } {
+        Some(n) => n.prev.set(m, prev),
+        None => m.tail = prev,
     }
     scm.next.set(m, core::ptr::null_mut());
     scm.prev.set(m, core::ptr::null_mut());
@@ -228,14 +229,17 @@ unsafe extern "C" fn nk_cc_initialize_cache_map(
     pin_access: u8,
     context: *mut Context,
 ) {
-    // SAFETY: per the contract.
-    unsafe {
-        let callbacks = fourth_argument(&*context) as *const CACHE_MANAGER_CALLBACKS;
-        let lazy = stack_argument(&*context, 4) as *mut c_void;
-        let sizes = sizes.read_unaligned();
-        let r = initialize(file, &sizes, pin_access != 0, callbacks, lazy);
-        or_raise(context, r);
-    }
+    // SAFETY: `context` is the live caller frame from `nk_with_caller_context`.
+    let ctx = unsafe { &*context };
+    let callbacks = fourth_argument(ctx) as *const CACHE_MANAGER_CALLBACKS;
+    // SAFETY: `CcInitializeCacheMap` passes `LazyWriteContext` as the 5th argument on the caller stack.
+    let lazy = unsafe { stack_argument(ctx, 4) as *mut c_void };
+    // SAFETY: `sizes` is a readable `CC_FILE_SIZES` pointer from `CcInitializeCacheMap`.
+    let sizes = unsafe { sizes.read_unaligned() };
+    // SAFETY: `file` and `callbacks` are live `CcInitializeCacheMap` caller arguments.
+    let r = unsafe { initialize(file, &sizes, pin_access != 0, callbacks, lazy) };
+    // SAFETY: `context` is the live caller frame from `nk_with_caller_context`.
+    unsafe { or_raise(context, r) };
 }
 
 /// `CcInitializeCacheMap`.
@@ -254,9 +258,10 @@ unsafe fn initialize(
     if sizes.AllocationSize < 0 || sizes.FileSize < 0 || sizes.ValidDataLength < 0 {
         return Err(STATUS_INVALID_PARAMETER);
     }
-    // SAFETY: per the contract, `file` and its `SectionObjectPointer` are live.
-    let Some(sop) = (unsafe { section::Sop::from_driver((*file).SectionObjectPointer.cast()) })
-    else {
+    // SAFETY: `file` is a live `FILE_OBJECT` from the caller.
+    let sop_ptr = unsafe { (*file).SectionObjectPointer.cast() };
+    // SAFETY: `sop_ptr` is null or a live `SECTION_OBJECT_POINTERS` attached to `file`.
+    let Some(sop) = (unsafe { section::Sop::from_driver(sop_ptr) }) else {
         return Err(STATUS_INVALID_PARAMETER);
     };
     let mut fresh = Some(new_scm(sop, callbacks, lazy_context)?);
@@ -472,19 +477,17 @@ pub(crate) unsafe extern "C" fn CcUninitializeCacheMap(
     crate::kcore::irql::expect_passive("CcUninitializeCacheMap");
     // SAFETY: per the contract.
     let truncate = (!truncate.is_null()).then(|| unsafe { truncate.read_unaligned() });
-    // SAFETY: per the contract, `file` and its `SectionObjectPointer` are live.
-    let sop = unsafe { section::Sop::from_driver((*file).SectionObjectPointer.cast()) };
+    // SAFETY: `file` is a live `FILE_OBJECT` from `CcUninitializeCacheMap`.
+    let sop_ptr = unsafe { (*file).SectionObjectPointer.cast() };
+    // SAFETY: `sop_ptr` is null or a live `SECTION_OBJECT_POINTERS` attached to `file`.
+    let sop = unsafe { section::Sop::from_driver(sop_ptr) };
     let mut freed_pcm = core::ptr::null_mut();
     let outcome = loop {
         let mut m = MASTER.lock();
         let scm = match sop {
             None => core::ptr::null_mut(),
-            // SAFETY: as in `initialize`; raw field read avoids `&SECTION_OBJECT_POINTERS`.
-            Some(sop) => unsafe {
-                (&raw const (*sop.as_ptr()).SharedCacheMap)
-                    .read()
-                    .cast::<Scm>()
-            },
+            // SAFETY: `sop` is a live `SECTION_OBJECT_POINTERS` attached to `file`.
+            Some(sop) => unsafe { (*sop.as_ptr()).SharedCacheMap.cast::<Scm>() },
         };
         // SAFETY: as in `initialize`.
         match unsafe { scm.as_ref() } {
@@ -596,8 +599,11 @@ pub(crate) unsafe extern "C" fn CcUninitializeCacheMap(
 /// # Safety
 /// `event` is a live `CACHE_UNINITIALIZE_EVENT`.
 unsafe fn signal(event: *mut CACHE_UNINITIALIZE_EVENT) {
-    // SAFETY: per the contract.
-    unsafe { crate::kcore::wait::set_event_raw(&raw mut (*event).Event, 0) };
+    let ev = event
+        .wrapping_byte_add(core::mem::offset_of!(CACHE_UNINITIALIZE_EVENT, Event))
+        .cast();
+    // SAFETY: `event` is a live `CACHE_UNINITIALIZE_EVENT` from the caller.
+    unsafe { crate::kcore::wait::set_event_raw(ev, 0) };
 }
 
 /// Take `pcm` off `scm`'s list, under the lock.
@@ -659,13 +665,11 @@ pub(crate) unsafe fn delete(scm_ptr: *mut Scm) {
         };
         let mut event = events;
         while !event.is_null() {
-            // SAFETY: each event on the chain is its caller's, valid until
-            // signalled; its link is read before.
-            unsafe {
-                let next = (*event).Next;
-                signal(event);
-                event = next;
-            }
+            // SAFETY: `event` is a live `CACHE_UNINITIALIZE_EVENT` until signalled; read `Next` first.
+            let next = unsafe { (*event).Next };
+            // SAFETY: `event` is a live `CACHE_UNINITIALIZE_EVENT` detached from `scm.uninit_events`.
+            unsafe { signal(event) };
+            event = next;
         }
         let file = scm.file_object.peek_acquire();
         trace(format_args!("delete map {scm_ptr:p} of {file:p}"));

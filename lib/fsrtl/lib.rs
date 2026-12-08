@@ -15,6 +15,7 @@ extern crate alloc;
 pub mod fastio;
 pub mod lock;
 pub mod mcb;
+pub mod name;
 pub mod notify;
 pub mod oplock;
 pub mod status;

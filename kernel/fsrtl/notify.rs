@@ -27,7 +27,7 @@ use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 use nk_fsrtl::notify::{NotifyBuffer, match_watch_path};
-use nk_ntabi::io::{DEVICE_OBJECT, IRP, SL_PENDING_RETURNED, UNICODE_STRING};
+use nk_ntabi::io::{DEVICE_OBJECT, IO_STATUS_BLOCK, IRP, SL_PENDING_RETURNED, UNICODE_STRING};
 use nk_ntabi::ke::{FAST_MUTEX, LIST_ENTRY};
 use nk_ntabi::status::*;
 
@@ -126,18 +126,23 @@ impl NotifySyncGuard {
     unsafe fn acquire(sync: *mut c_void) -> Self {
         let s = sync.cast::<Sync>();
         let me = thread::current();
-        // SAFETY: `sync` is an initialized `REAL_NOTIFY_SYNC`; enter a kernel critical
-        // region on the outer 0->1 acquisition (matching WDK `FsRtlEnterFileSystem`)
-        // and access `owner` atomically so concurrent callers never race.
-        unsafe {
-            let owner = AtomicPtr::from_ptr(&raw mut (*s).owner);
-            if owner.load(Ordering::Acquire) != me {
-                crate::kcore::mutex::enter_critical_region();
-                ExAcquireFastMutexUnsafe(&raw mut (*s).mutex);
-                owner.store(me, Ordering::Release);
-            }
-            (&raw mut (*s).count).write((*s).count + 1);
+        let owner_ptr = s
+            .wrapping_byte_add(core::mem::offset_of!(Sync, owner))
+            .cast::<*mut Thread>();
+        // SAFETY: `sync` is an initialized `REAL_NOTIFY_SYNC`; `owner` is pointer-aligned
+        // and accessed atomically so concurrent callers never race.
+        let owner = unsafe { AtomicPtr::from_ptr(owner_ptr) };
+        if owner.load(Ordering::Acquire) != me {
+            crate::kcore::mutex::enter_critical_region();
+            let mutex_ptr = s
+                .wrapping_byte_add(core::mem::offset_of!(Sync, mutex))
+                .cast::<FAST_MUTEX>();
+            // SAFETY: `sync` is an initialized `REAL_NOTIFY_SYNC` at <= APC_LEVEL in a critical region.
+            unsafe { ExAcquireFastMutexUnsafe(mutex_ptr) };
+            owner.store(me, Ordering::Release);
         }
+        // SAFETY: current thread owns `s.mutex`, giving exclusive access to `count`.
+        unsafe { (*s).count += 1 };
         Self(sync)
     }
 }
@@ -145,16 +150,25 @@ impl NotifySyncGuard {
 impl Drop for NotifySyncGuard {
     fn drop(&mut self) {
         let s = self.0.cast::<Sync>();
-        // SAFETY: `self.0` was acquired by `NotifySyncGuard::acquire`.
-        unsafe {
-            let count = (*s).count.saturating_sub(1);
-            (&raw mut (*s).count).write(count);
-            if count == 0 {
-                AtomicPtr::from_ptr(&raw mut (*s).owner)
-                    .store(core::ptr::null_mut(), Ordering::Release);
-                ExReleaseFastMutexUnsafe(&raw mut (*s).mutex);
-                crate::kcore::mutex::leave_critical_region();
-            }
+        let count = {
+            // SAFETY: current thread owns `s.mutex`, giving exclusive access to `count`.
+            let c = unsafe { &mut (*s).count };
+            *c = c.saturating_sub(1);
+            *c
+        };
+        if count == 0 {
+            let owner_ptr = s
+                .wrapping_byte_add(core::mem::offset_of!(Sync, owner))
+                .cast::<*mut Thread>();
+            // SAFETY: `s.owner` is pointer-aligned and accessed atomically.
+            let owner = unsafe { AtomicPtr::from_ptr(owner_ptr) };
+            owner.store(core::ptr::null_mut(), Ordering::Release);
+            let mutex_ptr = s
+                .wrapping_byte_add(core::mem::offset_of!(Sync, mutex))
+                .cast::<FAST_MUTEX>();
+            // SAFETY: current thread holds `s.mutex` and is releasing its final recursion level.
+            unsafe { ExReleaseFastMutexUnsafe(mutex_ptr) };
+            crate::kcore::mutex::leave_critical_region();
         }
     }
 }
@@ -167,22 +181,22 @@ unsafe fn read_unicode(ustr: *const UNICODE_STRING) -> Vec<u16> {
     if ustr.is_null() {
         return Vec::new();
     }
-    // SAFETY: per caller contract.
-    unsafe {
-        let len_bytes = (*ustr).Length as usize;
-        let buf = (*ustr).Buffer;
-        if len_bytes == 0 || buf.is_null() {
-            return Vec::new();
-        }
-        let n = len_bytes / 2;
-        let Ok(mut out) = crate::rt::try_vec_with_capacity(n) else {
-            return Vec::new();
-        };
-        for i in 0..n {
-            out.push(buf.add(i).read_unaligned());
-        }
-        out
+    // SAFETY: `ustr` is a non-null readable kernel `UNICODE_STRING`.
+    let u = unsafe { &*ustr };
+    let len_bytes = u.Length as usize;
+    let buf = u.Buffer;
+    if len_bytes == 0 || buf.is_null() {
+        return Vec::new();
     }
+    let n = len_bytes / 2;
+    let Ok(mut out) = crate::rt::try_vec_with_capacity(n) else {
+        return Vec::new();
+    };
+    for i in 0..n {
+        // SAFETY: `buf` points to at least `n` readable `u16` code units per `UNICODE_STRING.Length`.
+        out.push(unsafe { buf.wrapping_add(i).read_unaligned() });
+    }
+    out
 }
 
 /// Mark `irp_ptr` pending, enqueue it under `watch_id` in [`ACTIVE_NOTIFY_IRPS`],
@@ -196,22 +210,22 @@ unsafe fn arm_notify_irp(watch_id: u64, irp_ptr: *mut IRP) -> bool {
     let mut table = ACTIVE_NOTIFY_IRPS.lock();
     table.armed.insert(irp_addr, watch_id);
     table.queues.entry(watch_id).or_default().push(irp_addr);
-    // SAFETY: matches `IoCancelIrp` SeqCst cancel protocol.
-    unsafe {
-        let loc = (*irp_ptr).CurrentStackLocation;
+    // SAFETY: `irp_ptr` is a live IRP owned by the caller.
+    let loc = unsafe { (*irp_ptr).CurrentStackLocation };
+    if !loc.is_null() {
+        // SAFETY: `loc` is the non-null current `IO_STACK_LOCATION` of `irp_ptr`.
+        unsafe { (*loc).Control |= SL_PENDING_RETURNED };
+    }
+    // SAFETY: matches `IoCancelIrp` SeqCst cancel protocol for live `irp_ptr`.
+    let installed = unsafe { crate::io::irp::install_cancel_routine(irp_ptr, cancel_notify_irp) };
+    if installed == crate::io::irp::CancelInstall::AlreadyCancelled {
         if !loc.is_null() {
-            (*loc).Control |= SL_PENDING_RETURNED;
+            // SAFETY: `loc` is the non-null current `IO_STACK_LOCATION` of `irp_ptr`.
+            unsafe { (*loc).Control &= !SL_PENDING_RETURNED };
         }
-        if crate::io::irp::install_cancel_routine(irp_ptr, cancel_notify_irp)
-            == crate::io::irp::CancelInstall::AlreadyCancelled
-        {
-            if !loc.is_null() {
-                (*loc).Control &= !SL_PENDING_RETURNED;
-            }
-            table.armed.remove(&irp_addr);
-            table.unlink_from_queue(watch_id, irp_addr);
-            return false;
-        }
+        table.armed.remove(&irp_addr);
+        table.unlink_from_queue(watch_id, irp_addr);
+        return false;
     }
     true
 }
@@ -239,10 +253,13 @@ unsafe extern "C" fn cancel_notify_irp(_device: *mut DEVICE_OBJECT, irp_ptr: *mu
     if owned {
         // SAFETY: we exclusively own `irp_ptr` and removed it from the queue.
         unsafe {
-            (*irp_ptr).IoStatus.Status = STATUS_CANCELLED;
-            (*irp_ptr).IoStatus.Information = 0;
-            irp::IofCompleteRequest(irp_ptr, 1);
+            (*irp_ptr).IoStatus = IO_STATUS_BLOCK {
+                Status: STATUS_CANCELLED,
+                Information: 0,
+            };
         }
+        // SAFETY: we exclusively own `irp_ptr` for completion.
+        unsafe { irp::IofCompleteRequest(irp_ptr, 1) };
     }
 }
 
@@ -254,38 +271,48 @@ unsafe extern "C" fn cancel_notify_irp(_device: *mut DEVICE_OBJECT, irp_ptr: *mu
 unsafe fn irp_output_view<'a>(
     irp_ptr: *mut IRP,
 ) -> Option<crate::foreign::ForeignSliceMut<'a, u8>> {
-    // SAFETY: per caller contract.
-    unsafe {
-        let loc = (*irp_ptr).CurrentStackLocation;
-        let len = if loc.is_null() {
-            0
-        } else {
-            (*loc).Parameters[0] as usize
-        };
-        if len == 0 {
-            return None;
-        }
-        let buf = if !(*irp_ptr).SystemBuffer.is_null() {
-            (*irp_ptr).SystemBuffer.cast::<u8>()
-        } else if !(*irp_ptr).MdlAddress.is_null() {
+    // SAFETY: `irp_ptr` is a live directory-control IRP owned by the caller.
+    let irp = unsafe { &*irp_ptr };
+    let (loc, sys_buf, mdl, user_buf) = (
+        irp.CurrentStackLocation,
+        irp.SystemBuffer,
+        irp.MdlAddress,
+        irp.UserBuffer,
+    );
+    let len = if loc.is_null() {
+        0
+    } else {
+        // SAFETY: `loc` is the non-null current `IO_STACK_LOCATION` of `irp_ptr`.
+        unsafe { (*loc).Parameters[0] as usize }
+    };
+    if len == 0 {
+        return None;
+    }
+    let buf = if !sys_buf.is_null() {
+        sys_buf.cast::<u8>()
+    } else if !mdl.is_null() {
+        // SAFETY: `mdl` is a non-null locked MDL attached to `irp_ptr`.
+        unsafe {
             crate::io::mdl::MmMapLockedPagesSpecifyCache(
-                (*irp_ptr).MdlAddress,
+                mdl,
                 0, // KernelMode
                 1, // MmCached
                 core::ptr::null_mut(),
                 0,
                 16, // NormalPagePriority
             )
-            .cast::<u8>()
-        } else if crate::io::irp::requestor_mode(irp_ptr).is_kernel()
-            && !(*irp_ptr).UserBuffer.is_null()
-        {
-            (*irp_ptr).UserBuffer.cast::<u8>()
-        } else {
-            core::ptr::null_mut()
-        };
-        crate::foreign::ForeignSliceMut::from_raw(buf, len)
-    }
+        }
+        .cast::<u8>()
+    } else if !user_buf.is_null()
+        // SAFETY: `irp_ptr` is a live IRP owned by the caller.
+        && unsafe { crate::io::irp::requestor_mode(irp_ptr) }.is_kernel()
+    {
+        user_buf.cast::<u8>()
+    } else {
+        core::ptr::null_mut()
+    };
+    // SAFETY: `buf` is null or a writable kernel buffer of at least `len` bytes for `irp_ptr`.
+    unsafe { crate::foreign::ForeignSliceMut::from_raw(buf, len) }
 }
 
 /// Complete a batch of notify IRPs outside `REAL_NOTIFY_SYNC`.
@@ -294,12 +321,15 @@ unsafe fn irp_output_view<'a>(
 /// Every IRP in `items` has been claimed and is exclusively owned by caller.
 unsafe fn complete_all(items: Vec<NotifyCompletion>) {
     seh::for_each_drop_on_unwind(items.into_iter(), |item| {
-        // SAFETY: caller owns `item.irp`.
+        // SAFETY: caller exclusively owns `item.irp`.
         unsafe {
-            (*item.irp).IoStatus.Status = item.status;
-            (*item.irp).IoStatus.Information = item.information;
-            irp::IofCompleteRequest(item.irp, 1);
+            (*item.irp).IoStatus = IO_STATUS_BLOCK {
+                Status: item.status,
+                Information: item.information,
+            };
         }
+        // SAFETY: caller exclusively owns `item.irp` for completion.
+        unsafe { irp::IofCompleteRequest(item.irp, 1) };
     });
 }
 
@@ -353,16 +383,16 @@ fn drain_watch_irps(watch_id: u64) -> Vec<*mut IRP> {
 /// # Safety
 /// Caller holds `REAL_NOTIFY_SYNC` and `list` is a valid doubly-linked `LIST_ENTRY` head.
 unsafe fn find_node(list: *mut LIST_ENTRY, fs_context: *mut c_void) -> Option<*mut NotifyChange> {
-    // SAFETY: per caller contract.
-    unsafe {
-        let mut cur = (*list).Flink;
-        while !cur.is_null() && cur != list {
-            let node = cur.cast::<NotifyChange>();
-            if (*node).fs_context == fs_context {
-                return Some(node);
-            }
-            cur = (*cur).Flink;
+    // SAFETY: caller holds `REAL_NOTIFY_SYNC` and `list` is a valid `LIST_ENTRY` head.
+    let mut cur = unsafe { (*list).Flink };
+    while !cur.is_null() && cur != list {
+        let node = cur.cast::<NotifyChange>();
+        // SAFETY: `node` is a live `NotifyChange` linked into `list` under `REAL_NOTIFY_SYNC`.
+        if unsafe { (*node).fs_context } == fs_context {
+            return Some(node);
         }
+        // SAFETY: `cur` is a live `LIST_ENTRY` on `list` under `REAL_NOTIFY_SYNC`.
+        cur = unsafe { (*cur).Flink };
     }
     None
 }
@@ -372,17 +402,26 @@ unsafe fn find_node(list: *mut LIST_ENTRY, fs_context: *mut c_void) -> Option<*m
 /// # Safety
 /// Caller holds `REAL_NOTIFY_SYNC`; `list` and `node` are valid and `node` is unlinked.
 unsafe fn insert_tail(list: *mut LIST_ENTRY, node: *mut NotifyChange) {
-    // SAFETY: standard doubly-linked circular `LIST_ENTRY` insertion; publish
-    // `(*blink).Flink` with `Release` so lock-free empty checks (`Acquire`)
-    // never observe a stale empty list on weakly ordered architectures.
+    let entry = node
+        .wrapping_byte_add(core::mem::offset_of!(NotifyChange, list_entry))
+        .cast::<LIST_ENTRY>();
+    // SAFETY: caller holds `REAL_NOTIFY_SYNC`; `list` is a valid circular `LIST_ENTRY` head.
+    let blink = unsafe { (*list).Blink };
+    // SAFETY: `node` is an unlinked `NotifyChange` owned under `REAL_NOTIFY_SYNC`.
     unsafe {
-        let entry = &raw mut (*node).list_entry;
-        let blink = (*list).Blink;
-        (*entry).Flink = list;
-        (*entry).Blink = blink;
-        (*list).Blink = entry;
-        AtomicPtr::from_ptr(&raw mut (*blink).Flink).store(entry, Ordering::Release);
+        entry.write(LIST_ENTRY {
+            Flink: list,
+            Blink: blink,
+        });
     }
+    // SAFETY: caller holds `REAL_NOTIFY_SYNC`; `list` is a valid circular `LIST_ENTRY` head.
+    unsafe { (*list).Blink = entry };
+    let blink_flink = blink
+        .wrapping_byte_add(core::mem::offset_of!(LIST_ENTRY, Flink))
+        .cast::<*mut LIST_ENTRY>();
+    // SAFETY: `blink` is a live `LIST_ENTRY` on `list`; publish `Flink` with `Release`
+    // so lock-free empty checks (`Acquire`) never observe a stale empty list.
+    unsafe { AtomicPtr::from_ptr(blink_flink) }.store(entry, Ordering::Release);
 }
 
 /// Remove `node` from its doubly-linked `LIST_ENTRY`.
@@ -390,15 +429,25 @@ unsafe fn insert_tail(list: *mut LIST_ENTRY, node: *mut NotifyChange) {
 /// # Safety
 /// Caller holds `REAL_NOTIFY_SYNC`; `node` is currently linked.
 unsafe fn remove_entry(node: *mut NotifyChange) {
-    // SAFETY: standard doubly-linked circular `LIST_ENTRY` unlink.
+    let entry = node
+        .wrapping_byte_add(core::mem::offset_of!(NotifyChange, list_entry))
+        .cast::<LIST_ENTRY>();
+    // SAFETY: caller holds `REAL_NOTIFY_SYNC`; `entry` is a live linked `LIST_ENTRY`.
+    let e = unsafe { &*entry };
+    let (flink, blink) = (e.Flink, e.Blink);
+    // SAFETY: `flink` is a live `LIST_ENTRY` on the same list under `REAL_NOTIFY_SYNC`.
+    unsafe { (*flink).Blink = blink };
+    let blink_flink = blink
+        .wrapping_byte_add(core::mem::offset_of!(LIST_ENTRY, Flink))
+        .cast::<*mut LIST_ENTRY>();
+    // SAFETY: `blink` is a live `LIST_ENTRY` on the same list; publish with `Release`.
+    unsafe { AtomicPtr::from_ptr(blink_flink) }.store(flink, Ordering::Release);
+    // SAFETY: `entry` is unlinked and exclusively owned under `REAL_NOTIFY_SYNC`.
     unsafe {
-        let entry = &raw mut (*node).list_entry;
-        let flink = (*entry).Flink;
-        let blink = (*entry).Blink;
-        (*flink).Blink = blink;
-        AtomicPtr::from_ptr(&raw mut (*blink).Flink).store(flink, Ordering::Release);
-        (*entry).Flink = entry;
-        (*entry).Blink = entry;
+        entry.write(LIST_ENTRY {
+            Flink: entry,
+            Blink: entry,
+        });
     }
 }
 
@@ -409,15 +458,19 @@ unsafe fn remove_entry(node: *mut NotifyChange) {
 /// `sync` is writable.
 pub(crate) unsafe extern "C" fn FsRtlNotifyInitializeSync(sync: *mut *mut c_void) {
     let object = pool::alloc(size_of::<Sync>(), TAG).cast::<Sync>();
-    // SAFETY: per caller contract; `object` is a fresh pool block.
-    unsafe {
-        if !object.is_null() {
-            KeInitializeGuardedMutex(&raw mut (*object).mutex);
-            (&raw mut (*object).owner).write(core::ptr::null_mut());
-            (&raw mut (*object).count).write(0);
-        }
-        sync.write_unaligned(object.cast());
+    if !object.is_null() {
+        let mutex_ptr = object
+            .wrapping_byte_add(core::mem::offset_of!(Sync, mutex))
+            .cast::<FAST_MUTEX>();
+        // SAFETY: `object` is a freshly allocated, unshared `Sync` pool block.
+        unsafe { KeInitializeGuardedMutex(mutex_ptr) };
+        // SAFETY: `object` is a freshly allocated, unshared `Sync` pool block.
+        unsafe { (*object).owner = core::ptr::null_mut() };
+        // SAFETY: `object` is a freshly allocated, unshared `Sync` pool block.
+        unsafe { (*object).count = 0 };
     }
+    // SAFETY: `sync` is a writable caller output pointer.
+    unsafe { sync.write_unaligned(object.cast()) };
 }
 
 /// [`FsRtlNotifyUninitializeSync`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtlnotifyuninitializesync):
@@ -426,13 +479,13 @@ pub(crate) unsafe extern "C" fn FsRtlNotifyInitializeSync(sync: *mut *mut c_void
 /// # Safety
 /// `sync` points to null or an unheld `REAL_NOTIFY_SYNC`.
 pub(crate) unsafe extern "C" fn FsRtlNotifyUninitializeSync(sync: *mut *mut c_void) {
-    // SAFETY: per caller contract.
-    unsafe {
-        let object = sync.read_unaligned();
-        if !object.is_null() {
-            super::free_pool(object.cast());
-            sync.write_unaligned(core::ptr::null_mut());
-        }
+    // SAFETY: `sync` is a readable caller pointer to `REAL_NOTIFY_SYNC`.
+    let object = unsafe { sync.read_unaligned() };
+    if !object.is_null() {
+        // SAFETY: `object` came from `FsRtlNotifyInitializeSync` and is unheld.
+        unsafe { super::free_pool(object.cast()) };
+        // SAFETY: `sync` is a writable caller pointer.
+        unsafe { sync.write_unaligned(core::ptr::null_mut()) };
     }
 }
 
@@ -494,12 +547,15 @@ pub(crate) unsafe extern "C" fn FsRtlNotifyFilterChangeDirectory(
 ) {
     if notify_sync.is_null() || notify_list.is_null() {
         if !notify_irp.is_null() {
-            // SAFETY: live IRP owned by caller.
+            // SAFETY: `notify_irp` is a live IRP exclusively owned by caller.
             unsafe {
-                (*notify_irp).IoStatus.Status = STATUS_INVALID_PARAMETER;
-                (*notify_irp).IoStatus.Information = 0;
-                irp::IofCompleteRequest(notify_irp, 1);
+                (*notify_irp).IoStatus = IO_STATUS_BLOCK {
+                    Status: STATUS_INVALID_PARAMETER,
+                    Information: 0,
+                };
             }
+            // SAFETY: `notify_irp` is exclusively owned by caller for completion.
+            unsafe { irp::IofCompleteRequest(notify_irp, 1) };
         }
         return;
     }
@@ -512,98 +568,56 @@ pub(crate) unsafe extern "C" fn FsRtlNotifyFilterChangeDirectory(
         // SAFETY: `notify_sync` is an initialized `REAL_NOTIFY_SYNC`.
         let _sync = unsafe { NotifySyncGuard::acquire(notify_sync) };
 
-        // SAFETY: holding `notify_sync`.
-        unsafe {
-            if let Some(node_ptr) = find_node(notify_list, fs_context) {
-                let node = &mut *node_ptr;
-                if !notify_irp.is_null() {
-                    if node.cleanup_seen {
+        // SAFETY: holding `notify_sync` and `notify_list` is a valid `LIST_ENTRY` head.
+        if let Some(node_ptr) = unsafe { find_node(notify_list, fs_context) } {
+            // SAFETY: `node_ptr` is a live `NotifyChange` synchronized by `notify_sync`.
+            let node = unsafe { &mut *node_ptr };
+            if !notify_irp.is_null() {
+                if node.cleanup_seen {
+                    immediate = Some(NotifyCompletion {
+                        irp: notify_irp,
+                        status: STATUS_NOTIFY_CLEANUP,
+                        information: 0,
+                    });
+                } else if node.buffer.has_pending() {
+                    if node.ignore_buffer || node.buffer.is_overflowed() {
+                        node.buffer.clear();
                         immediate = Some(NotifyCompletion {
                             irp: notify_irp,
-                            status: STATUS_NOTIFY_CLEANUP,
+                            status: STATUS_NOTIFY_ENUM_DIR,
                             information: 0,
                         });
-                    } else if node.buffer.has_pending() {
-                        if node.ignore_buffer || node.buffer.is_overflowed() {
-                            node.buffer.clear();
-                            immediate = Some(NotifyCompletion {
-                                irp: notify_irp,
-                                status: STATUS_NOTIFY_ENUM_DIR,
-                                information: 0,
-                            });
-                        } else if let Some(mut dst) = irp_output_view(notify_irp) {
-                            match node.buffer.drain_into(&mut dst) {
-                                Some(n) => {
-                                    immediate = Some(NotifyCompletion {
-                                        irp: notify_irp,
-                                        status: STATUS_SUCCESS,
-                                        information: n,
-                                    });
-                                }
-                                None => {
-                                    immediate = Some(NotifyCompletion {
-                                        irp: notify_irp,
-                                        status: STATUS_NOTIFY_ENUM_DIR,
-                                        information: 0,
-                                    });
-                                }
+                    } else if let Some(mut dst) = {
+                        // SAFETY: `notify_irp` is a live directory-control IRP owned by caller.
+                        unsafe { irp_output_view(notify_irp) }
+                    } {
+                        match node.buffer.drain_into(&mut dst) {
+                            Some(n) => {
+                                immediate = Some(NotifyCompletion {
+                                    irp: notify_irp,
+                                    status: STATUS_SUCCESS,
+                                    information: n,
+                                });
                             }
-                        } else {
-                            node.buffer.clear();
-                            immediate = Some(NotifyCompletion {
-                                irp: notify_irp,
-                                status: STATUS_NOTIFY_ENUM_DIR,
-                                information: 0,
-                            });
+                            None => {
+                                immediate = Some(NotifyCompletion {
+                                    irp: notify_irp,
+                                    status: STATUS_NOTIFY_ENUM_DIR,
+                                    information: 0,
+                                });
+                            }
                         }
-                    } else if arm_notify_irp(node.watch_id, notify_irp) {
-                        // Armed and queued under `ACTIVE_NOTIFY_IRPS`.
                     } else {
+                        node.buffer.clear();
                         immediate = Some(NotifyCompletion {
                             irp: notify_irp,
-                            status: STATUS_CANCELLED,
+                            status: STATUS_NOTIFY_ENUM_DIR,
                             information: 0,
                         });
                     }
-                }
-            } else if !notify_irp.is_null() {
-                // Create a new watch node and link it into `notify_list`.
-                let buf_limit = if ignore_buffer != 0 {
-                    0
-                } else {
-                    let loc = (*notify_irp).CurrentStackLocation;
-                    let irp_len = if loc.is_null() {
-                        0
-                    } else {
-                        (*loc).Parameters[0] as usize
-                    };
-                    if irp_len == 0 {
-                        0
-                    } else {
-                        irp_len.min(DEFAULT_BUFFER_LIMIT)
-                    }
-                };
-                let watch_id = NEXT_WATCH_ID.fetch_add(1, Ordering::Relaxed);
-                let node = Box::new(NotifyChange {
-                    list_entry: LIST_ENTRY {
-                        Flink: core::ptr::null_mut(),
-                        Blink: core::ptr::null_mut(),
-                    },
-                    watch_id,
-                    fs_context,
-                    full_dir_name: dir_name,
-                    watch_tree: watch_tree != 0,
-                    ignore_buffer: ignore_buffer != 0 || buf_limit == 0,
-                    completion_filter,
-                    buffer: NotifyBuffer::new(buf_limit),
-                    subject_context,
-                    traverse_callback,
-                    filter_callback,
-                    cleanup_seen: false,
-                });
-                if arm_notify_irp(watch_id, notify_irp) {
-                    let raw = Box::into_raw(node);
-                    insert_tail(notify_list, raw);
+                // SAFETY: `notify_irp` is a live IRP owned by caller.
+                } else if unsafe { arm_notify_irp(node.watch_id, notify_irp) } {
+                    // Armed and queued under `ACTIVE_NOTIFY_IRPS`.
                 } else {
                     immediate = Some(NotifyCompletion {
                         irp: notify_irp,
@@ -612,6 +626,55 @@ pub(crate) unsafe extern "C" fn FsRtlNotifyFilterChangeDirectory(
                     });
                 }
             }
+        } else if !notify_irp.is_null() {
+            // Create a new watch node and link it into `notify_list`.
+            let buf_limit = if ignore_buffer != 0 {
+                0
+            } else {
+                // SAFETY: `notify_irp` is a live IRP owned by caller.
+                let loc = unsafe { (*notify_irp).CurrentStackLocation };
+                let irp_len = if loc.is_null() {
+                    0
+                } else {
+                    // SAFETY: `loc` is the non-null current `IO_STACK_LOCATION` of `notify_irp`.
+                    unsafe { (*loc).Parameters[0] as usize }
+                };
+                if irp_len == 0 {
+                    0
+                } else {
+                    irp_len.min(DEFAULT_BUFFER_LIMIT)
+                }
+            };
+            let watch_id = NEXT_WATCH_ID.fetch_add(1, Ordering::Relaxed);
+            let node = Box::new(NotifyChange {
+                list_entry: LIST_ENTRY {
+                    Flink: core::ptr::null_mut(),
+                    Blink: core::ptr::null_mut(),
+                },
+                watch_id,
+                fs_context,
+                full_dir_name: dir_name,
+                watch_tree: watch_tree != 0,
+                ignore_buffer: ignore_buffer != 0 || buf_limit == 0,
+                completion_filter,
+                buffer: NotifyBuffer::new(buf_limit),
+                subject_context,
+                traverse_callback,
+                filter_callback,
+                cleanup_seen: false,
+            });
+            // SAFETY: `notify_irp` is a live IRP owned by caller.
+            if unsafe { arm_notify_irp(watch_id, notify_irp) } {
+                let raw = Box::into_raw(node);
+                // SAFETY: holding `notify_sync`; `notify_list` is valid and `raw` is unlinked.
+                unsafe { insert_tail(notify_list, raw) };
+            } else {
+                immediate = Some(NotifyCompletion {
+                    irp: notify_irp,
+                    status: STATUS_CANCELLED,
+                    information: 0,
+                });
+            }
         }
     }
 
@@ -619,14 +682,14 @@ pub(crate) unsafe extern "C" fn FsRtlNotifyFilterChangeDirectory(
         // File systems (e.g. `fastfat.sys`) always return `STATUS_PENDING` after
         // calling `FsRtlNotifyFullChangeDirectory`, so mark `SL_PENDING_RETURNED`
         // before completing even on immediate completions.
-        // SAFETY: `c.irp` is exclusively owned by us.
-        unsafe {
-            let loc = (*c.irp).CurrentStackLocation;
-            if !loc.is_null() {
-                (*loc).Control |= SL_PENDING_RETURNED;
-            }
-            complete_all(alloc::vec![c]);
+        // SAFETY: `c.irp` is a live IRP exclusively owned by us.
+        let loc = unsafe { (*c.irp).CurrentStackLocation };
+        if !loc.is_null() {
+            // SAFETY: `loc` is the non-null current `IO_STACK_LOCATION` of `c.irp`.
+            unsafe { (*loc).Control |= SL_PENDING_RETURNED };
         }
+        // SAFETY: `c.irp` is exclusively owned by us for completion.
+        unsafe { complete_all(alloc::vec![c]) };
     }
 }
 
@@ -657,23 +720,27 @@ pub(crate) unsafe extern "C" fn FsRtlNotifyFilterChangeDirectoryLite(
         {
             // SAFETY: `notify_sync` is initialized.
             let _sync = unsafe { NotifySyncGuard::acquire(notify_sync) };
-            // SAFETY: holding `notify_sync`.
-            unsafe {
-                let mut cur = (*notify_list).Flink;
-                while !cur.is_null() && cur != notify_list {
-                    let next = (*cur).Flink;
-                    let node_ptr = cur.cast::<NotifyChange>();
-                    for irp_ptr in drain_watch_irps((*node_ptr).watch_id) {
-                        to_complete.push(NotifyCompletion {
-                            irp: irp_ptr,
-                            status: STATUS_NOTIFY_CLEANUP,
-                            information: 0,
-                        });
-                    }
-                    remove_entry(node_ptr);
-                    drop(Box::from_raw(node_ptr));
-                    cur = next;
+            // SAFETY: holding `notify_sync` and `notify_list` is a valid `LIST_ENTRY` head.
+            let mut cur = unsafe { (*notify_list).Flink };
+            while !cur.is_null() && cur != notify_list {
+                let node_ptr = cur.cast::<NotifyChange>();
+                let (next, watch_id) = {
+                    // SAFETY: `cur` is a live `NotifyChange` node on `notify_list` under `notify_sync`.
+                    let node = unsafe { &*node_ptr };
+                    (node.list_entry.Flink, node.watch_id)
+                };
+                for irp_ptr in drain_watch_irps(watch_id) {
+                    to_complete.push(NotifyCompletion {
+                        irp: irp_ptr,
+                        status: STATUS_NOTIFY_CLEANUP,
+                        information: 0,
+                    });
                 }
+                // SAFETY: holding `notify_sync`; `node_ptr` is currently linked in `notify_list`.
+                unsafe { remove_entry(node_ptr) };
+                // SAFETY: `node_ptr` was allocated via `Box::into_raw` and is now unlinked.
+                drop(unsafe { Box::from_raw(node_ptr) });
+                cur = next;
             }
         }
         // SAFETY: claimed IRPs.
@@ -684,14 +751,13 @@ pub(crate) unsafe extern "C" fn FsRtlNotifyFilterChangeDirectoryLite(
     // Standard lite watch: delegate to `FsRtlNotifyFilterChangeDirectory` (with `watch_tree`
     // derived from `SL_WATCH_TREE = 0x01` in `notify_irp`'s current stack location).
     let watch_tree = if !notify_irp.is_null() {
-        // SAFETY: live IRP.
-        unsafe {
-            let loc = (*notify_irp).CurrentStackLocation;
-            if !loc.is_null() {
-                u8::from(((*loc).Flags & 0x01) != 0)
-            } else {
-                0
-            }
+        // SAFETY: `notify_irp` is a non-null live IRP.
+        let loc = unsafe { (*notify_irp).CurrentStackLocation };
+        if !loc.is_null() {
+            // SAFETY: `loc` is the non-null current `IO_STACK_LOCATION` of `notify_irp`.
+            u8::from((unsafe { (*loc).Flags } & 0x01) != 0)
+        } else {
+            0
         }
     } else {
         0
@@ -771,10 +837,11 @@ pub(crate) unsafe extern "C" fn FsRtlNotifyFilterReportChange(
     }
     // Fast lock-free empty check: avoid acquiring the mutex on every file op
     // when no directory watches are active on the volume.
-    // SAFETY: `notify_list` is a valid `LIST_ENTRY` head.
-    if unsafe {
-        AtomicPtr::from_ptr(&raw mut (*notify_list).Flink).load(Ordering::Acquire) == notify_list
-    } {
+    let flink_ptr = notify_list
+        .wrapping_byte_add(core::mem::offset_of!(LIST_ENTRY, Flink))
+        .cast::<*mut LIST_ENTRY>();
+    // SAFETY: `notify_list` is a valid `LIST_ENTRY` head whose `Flink` is pointer-aligned.
+    if unsafe { AtomicPtr::from_ptr(flink_ptr) }.load(Ordering::Acquire) == notify_list {
         return;
     }
 
@@ -823,8 +890,9 @@ pub(crate) unsafe extern "C" fn FsRtlNotifyFilterReportChange(
                 // SAFETY: holding `notify_sync`.
                 let mut cur = unsafe { (*notify_list).Flink };
                 while !cur.is_null() && cur != notify_list {
-                    // SAFETY: `cur` is a live `NotifyChange` node on `notify_list`.
-                    let (next, node) = unsafe { ((*cur).Flink, &*cur.cast::<NotifyChange>()) };
+                    // SAFETY: `cur` is a live `NotifyChange` node on `notify_list` under `notify_sync`.
+                    let node = unsafe { &*cur.cast::<NotifyChange>() };
+                    let next = node.list_entry.Flink;
                     if !node.cleanup_seen
                         && (filter_match == 0 || (node.completion_filter & filter_match) != 0)
                     {
@@ -870,10 +938,10 @@ pub(crate) unsafe extern "C" fn FsRtlNotifyFilterReportChange(
                     )
                 };
                 let mut allow = true;
-                // SAFETY: driver callbacks invoked via `seh::call` with `NotifyReportGuard` active.
-                unsafe {
-                    if !traverse_cb.is_null() && !target_context.is_null() {
-                        allow = (seh::call(
+                if !traverse_cb.is_null() && !target_context.is_null() {
+                    // SAFETY: driver traverse callback invoked via `seh::call` with `NotifyReportGuard` active.
+                    allow = (unsafe {
+                        seh::call(
                             traverse_cb.addr(),
                             [
                                 fs_context.addr(),
@@ -882,66 +950,71 @@ pub(crate) unsafe extern "C" fn FsRtlNotifyFilterReportChange(
                                 0,
                             ],
                             &Guard::Nothing,
-                        ) as u8)
-                            != 0;
-                    }
-                    if allow && !filter_cb.is_null() && !filter_context.is_null() {
-                        allow = (seh::call(
+                        )
+                    } as u8)
+                        != 0;
+                }
+                if allow && !filter_cb.is_null() && !filter_context.is_null() {
+                    // SAFETY: driver filter callback invoked via `seh::call` with `NotifyReportGuard` active.
+                    allow = (unsafe {
+                        seh::call(
                             filter_cb.addr(),
                             [fs_context.addr(), filter_context.addr(), 0, 0],
                             &Guard::Nothing,
-                        ) as u8)
-                            != 0;
-                    }
+                        )
+                    } as u8)
+                        != 0;
                 }
                 if allow {
                     let rel = core::mem::take(&mut g.candidates.borrow_mut()[idx].rel);
                     let mut completions = g.completions.borrow_mut();
                     // SAFETY: still holding `notify_sync`; re-find watch by `watch_id`
                     // in case a recursive callback mutated `notify_list`.
-                    unsafe {
-                        let mut cur = (*notify_list).Flink;
-                        while !cur.is_null() && cur != notify_list {
-                            let node_ptr = cur.cast::<NotifyChange>();
-                            let next = (*cur).Flink;
-                            if (*node_ptr).watch_id == watch_id && !(*node_ptr).cleanup_seen {
-                                let node = &mut *node_ptr;
-                                if let Some(irp_ptr) = pop_claimable_irp(node.watch_id) {
-                                    if node.ignore_buffer {
-                                        completions.push(NotifyCompletion {
+                    let mut cur = unsafe { (*notify_list).Flink };
+                    while !cur.is_null() && cur != notify_list {
+                        let node_ptr = cur.cast::<NotifyChange>();
+                        // SAFETY: `node_ptr` is a live `NotifyChange` on `notify_list` under `notify_sync`.
+                        let node = unsafe { &mut *node_ptr };
+                        let next = node.list_entry.Flink;
+                        if node.watch_id == watch_id && !node.cleanup_seen {
+                            if let Some(irp_ptr) = pop_claimable_irp(node.watch_id) {
+                                if node.ignore_buffer {
+                                    completions.push(NotifyCompletion {
+                                        irp: irp_ptr,
+                                        status: STATUS_NOTIFY_ENUM_DIR,
+                                        information: 0,
+                                    });
+                                } else if let Some(mut dst) = {
+                                    // SAFETY: `irp_ptr` is a live claimed notify IRP.
+                                    unsafe { irp_output_view(irp_ptr) }
+                                } {
+                                    match NotifyBuffer::pack_single(&mut dst, action, &rel) {
+                                        Some(n) => completions.push(NotifyCompletion {
+                                            irp: irp_ptr,
+                                            status: STATUS_SUCCESS,
+                                            information: n,
+                                        }),
+                                        None => completions.push(NotifyCompletion {
                                             irp: irp_ptr,
                                             status: STATUS_NOTIFY_ENUM_DIR,
                                             information: 0,
-                                        });
-                                    } else if let Some(mut dst) = irp_output_view(irp_ptr) {
-                                        match NotifyBuffer::pack_single(&mut dst, action, &rel) {
-                                            Some(n) => completions.push(NotifyCompletion {
-                                                irp: irp_ptr,
-                                                status: STATUS_SUCCESS,
-                                                information: n,
-                                            }),
-                                            None => completions.push(NotifyCompletion {
-                                                irp: irp_ptr,
-                                                status: STATUS_NOTIFY_ENUM_DIR,
-                                                information: 0,
-                                            }),
-                                        }
-                                    } else {
-                                        completions.push(NotifyCompletion {
-                                            irp: irp_ptr,
-                                            status: STATUS_NOTIFY_ENUM_DIR,
-                                            information: 0,
-                                        });
+                                        }),
                                     }
-                                } else if node.ignore_buffer {
-                                    node.buffer.mark_overflow();
                                 } else {
-                                    let _ = node.buffer.push_record(action, &rel);
+                                    completions.push(NotifyCompletion {
+                                        irp: irp_ptr,
+                                        status: STATUS_NOTIFY_ENUM_DIR,
+                                        information: 0,
+                                    });
                                 }
-                                break;
+                            } else if node.ignore_buffer {
+                                node.buffer.mark_overflow();
+                            } else {
+                                let _ = node.buffer.push_record(action, &rel);
                             }
-                            cur = next;
+                            break;
                         }
+                        cur = next;
                     }
                 }
             }
@@ -1002,10 +1075,11 @@ pub(crate) unsafe extern "C" fn FsRtlNotifyCleanup(
         return;
     }
     // Fast lock-free check if no watches exist.
-    // SAFETY: `notify_list` is a valid `LIST_ENTRY` head.
-    if unsafe {
-        AtomicPtr::from_ptr(&raw mut (*notify_list).Flink).load(Ordering::Acquire) == notify_list
-    } {
+    let flink_ptr = notify_list
+        .wrapping_byte_add(core::mem::offset_of!(LIST_ENTRY, Flink))
+        .cast::<*mut LIST_ENTRY>();
+    // SAFETY: `notify_list` is a valid `LIST_ENTRY` head whose `Flink` is pointer-aligned.
+    if unsafe { AtomicPtr::from_ptr(flink_ptr) }.load(Ordering::Acquire) == notify_list {
         return;
     }
 
@@ -1015,21 +1089,25 @@ pub(crate) unsafe extern "C" fn FsRtlNotifyCleanup(
         // SAFETY: `notify_sync` is initialized.
         let _sync = unsafe { NotifySyncGuard::acquire(notify_sync) };
 
-        // SAFETY: holding `notify_sync`.
-        unsafe {
-            if let Some(node_ptr) = find_node(notify_list, fs_context) {
-                let node = &mut *node_ptr;
+        // SAFETY: holding `notify_sync` and `notify_list` is a valid `LIST_ENTRY` head.
+        if let Some(node_ptr) = unsafe { find_node(notify_list, fs_context) } {
+            let watch_id = {
+                // SAFETY: `node_ptr` is a live `NotifyChange` synchronized by `notify_sync`.
+                let node = unsafe { &mut *node_ptr };
                 node.cleanup_seen = true;
-                for irp_ptr in drain_watch_irps(node.watch_id) {
-                    to_complete.push(NotifyCompletion {
-                        irp: irp_ptr,
-                        status: STATUS_NOTIFY_CLEANUP,
-                        information: 0,
-                    });
-                }
-                remove_entry(node_ptr);
-                drop(Box::from_raw(node_ptr));
+                node.watch_id
+            };
+            for irp_ptr in drain_watch_irps(watch_id) {
+                to_complete.push(NotifyCompletion {
+                    irp: irp_ptr,
+                    status: STATUS_NOTIFY_CLEANUP,
+                    information: 0,
+                });
             }
+            // SAFETY: holding `notify_sync`; `node_ptr` is currently linked in `notify_list`.
+            unsafe { remove_entry(node_ptr) };
+            // SAFETY: `node_ptr` was allocated via `Box::into_raw` and is now unlinked.
+            drop(unsafe { Box::from_raw(node_ptr) });
         }
     }
 
