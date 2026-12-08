@@ -779,12 +779,18 @@ pub(crate) fn attach_data_section(
         let existing = unsafe { (*sop.as_ptr()).DataSectionObject }.cast::<ControlArea>();
         if existing.is_null() {
             let (dir_ptr, len) = dir.into_raw();
-            // SAFETY: `fresh` is newly allocated and exclusively owned until published;
-            // `alloc_zeroed` left `sop` and `file` as `None` (zero niche).
-            let ca_mut = unsafe { &mut *fresh };
-            ca_mut.sop = Some(sop);
-            ca_mut.file = Some(file_clone);
-            let ca: &ControlArea = ca_mut;
+            let sop_slot = fresh
+                .wrapping_byte_add(core::mem::offset_of!(ControlArea, sop))
+                .cast::<Option<Sop>>();
+            // SAFETY: `sop_slot` is uninitialized inline field storage of `fresh`.
+            unsafe { sop_slot.write(Some(sop)) };
+            let file_slot = fresh
+                .wrapping_byte_add(core::mem::offset_of!(ControlArea, file))
+                .cast::<Option<ObRef<FILE_OBJECT>>>();
+            // SAFETY: `file_slot` is uninitialized inline field storage of `fresh`.
+            unsafe { file_slot.write(Some(file_clone)) };
+            // SAFETY: all fields of `fresh` are now initialized (scalars zeroed by `alloc_zeroed`).
+            let ca = unsafe { &*fresh };
             ca.size.set(&mut g, size);
             ca.dir.set(&mut g, dir_ptr);
             ca.dir_len.set(&mut g, len);
@@ -948,16 +954,19 @@ pub(super) fn attach_image_section(
         let existing = unsafe { (*sop.as_ptr()).ImageSectionObject }.cast::<ImageControlArea>();
         if existing.is_null() {
             let stored_backing = backing.clone();
-            // SAFETY: `fresh` is newly allocated and exclusively owned until published.
-            let sop_slot = unsafe { &raw mut (*fresh).sop };
+            let sop_slot = fresh
+                .wrapping_byte_add(core::mem::offset_of!(ImageControlArea, sop))
+                .cast::<Sop>();
             // SAFETY: `sop_slot` is uninitialized inline field storage of `fresh`.
             unsafe { sop_slot.write(sop) };
-            // SAFETY: `fresh` is newly allocated and exclusively owned until published.
-            let file_slot = unsafe { &raw mut (*fresh).file };
+            let file_slot = fresh
+                .wrapping_byte_add(core::mem::offset_of!(ImageControlArea, file))
+                .cast::<ObRef<FILE_OBJECT>>();
             // SAFETY: `file_slot` is uninitialized inline field storage of `fresh`.
             unsafe { file_slot.write(file_clone) };
-            // SAFETY: `fresh` is newly allocated and exclusively owned until published.
-            let backing_slot = unsafe { &raw mut (*fresh).backing };
+            let backing_slot = fresh
+                .wrapping_byte_add(core::mem::offset_of!(ImageControlArea, backing))
+                .cast::<PoolArc<super::view::ImageBacking>>();
             // SAFETY: `backing_slot` is uninitialized inline field storage of `fresh`.
             unsafe { backing_slot.write(stored_backing) };
             // SAFETY: all fields of `fresh` are now initialized (others zeroed by alloc_zeroed).
