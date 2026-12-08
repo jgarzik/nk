@@ -64,7 +64,7 @@ pub(crate) fn shared_data_frame() -> memory::Pa {
 
 /// Publish `KUSER_SHARED_DATA.TimeZoneBias` (100 ns units).
 pub(crate) fn set_time_zone_bias(bias_100ns: i64) {
-    publish(SHARED_TIME_ZONE_BIAS, bias_100ns as u64);
+    publish(SHARED_TIME_ZONE_BIAS, bias_100ns.cast_unsigned());
 }
 
 /// Update `KUSER_SHARED_DATA.ActiveConsoleId` (offset `0x2D8`, verified against
@@ -157,6 +157,10 @@ pub(crate) fn stall(micros: u64) {
 /// observe a torn 64-bit timestamp.
 fn publish(offset: usize, value: u64) {
     debug_assert!(offset.is_multiple_of(4));
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "KSYSTEM_TIME.LowPart is the low 32 bits of the 64-bit timestamp"
+    )]
     let lo = value as u32;
     let hi = (value >> 32) as u32;
     let field = (SHARED_DATA as *mut u8).wrapping_add(offset);
@@ -304,7 +308,7 @@ pub(crate) fn init(info: &BootInfo) -> Result<(), &'static str> {
     let (phys_pages, _, _) = memory::physical_memory();
     write_u32(
         SHARED_NUMBER_OF_PHYSICAL_PAGES,
-        phys_pages.min(u64::from(u32::MAX)) as u32,
+        u32::try_from(phys_pages).unwrap_or(u32::MAX),
     );
     write_u64(SHARED_TEST_RET_INSTRUCTION, test_ret);
     write_u64(SHARED_QPC_FREQUENCY, frequency);
@@ -338,18 +342,27 @@ pub(crate) fn update_processor_count(count: usize) {
     let active_slot = page
         .wrapping_add(SHARED_ACTIVE_PROCESSOR_COUNT)
         .cast::<u32>();
+    let active_u32 = u32::try_from(count).unwrap_or(u32::MAX);
     // SAFETY: the shared data page is mapped from `time::init` onward; aligned `u32` field.
-    unsafe { active_slot.write_volatile(count as u32) };
+    unsafe { active_slot.write_volatile(active_u32) };
     let unparked_slot = page
         .wrapping_add(SHARED_UNPARKED_PROCESSOR_COUNT)
         .cast::<u16>();
+    let unparked_u16 = u16::try_from(count).unwrap_or(u16::MAX);
     // SAFETY: the shared data page is mapped from `time::init` onward; aligned `u16` field.
-    unsafe { unparked_slot.write_volatile(count as u16) };
+    unsafe { unparked_slot.write_volatile(unparked_u16) };
 }
 
 /// The clock tick increment in 100 ns units.
 pub(crate) const fn time_increment() -> u32 {
-    TIME_INCREMENT as u32
+    const { assert!(TIME_INCREMENT <= u32::MAX as u64) };
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "TIME_INCREMENT (156_250) asserted <= u32::MAX"
+    )]
+    {
+        TIME_INCREMENT as u32
+    }
 }
 
 /// [`ExQueryTimerResolution`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exquerytimerresolution):
@@ -368,7 +381,7 @@ pub(crate) unsafe extern "C" fn ExQueryTimerResolution(
     // SAFETY: per the contract.
     unsafe {
         for time in [maximum_time, minimum_time, current_time] {
-            time.write_unaligned(TIME_INCREMENT as u32);
+            time.write_unaligned(time_increment());
         }
     }
 }
@@ -378,7 +391,7 @@ pub(crate) unsafe extern "C" fn ExQueryTimerResolution(
 /// and returns that active resolution.
 #[allow(non_snake_case)]
 pub(crate) extern "C" fn ExSetTimerResolution(_desired_time: u32, _set_resolution: u8) -> u32 {
-    TIME_INCREMENT as u32
+    time_increment()
 }
 
 /// `NtQueryTimerResolution`: return maximum, minimum, and current timer
@@ -389,7 +402,7 @@ pub(crate) fn query_timer_resolution(
     minimum_time: crate::syscall::capture::UserOut<'_, u32>,
     current_time: crate::syscall::capture::UserOut<'_, u32>,
 ) -> NtResult {
-    let res = TIME_INCREMENT as u32;
+    let res = time_increment();
     for out in [maximum_time, minimum_time, current_time] {
         out.write(res)?;
     }
@@ -404,7 +417,7 @@ pub(crate) fn set_timer_resolution(
     _set_resolution: u8,
     current_time: crate::syscall::capture::UserOut<'_, u32>,
 ) -> NtResult {
-    current_time.write(TIME_INCREMENT as u32)?;
+    current_time.write(time_increment())?;
     Ok(NtSuccess::SUCCESS)
 }
 
@@ -419,6 +432,10 @@ pub(crate) unsafe extern "C" fn ExGetCurrentProcessorCounts(
     kernel_and_user_count: *mut u32,
     index: *mut u32,
 ) {
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "ExGetCurrentProcessorCounts reports a wrapping 32-bit tick counter"
+    )]
     let ticks = (interrupt_time() / TIME_INCREMENT) as u32;
     let cpu = super::pcr::current_processor();
     if !idle_count.is_null() {
@@ -516,7 +533,7 @@ pub(crate) fn set_system_time(
     // Serialize `BOOT_TIME` + `SHARED_SYSTEM_TIME` update on CPU 0 at
     // `IPI_LEVEL` (> `CLOCK_LEVEL`) so it never races CPU 0's `tick()`
     // `update()` or concurrent `NtSetSystemTime` callers.
-    let target = requested as u64;
+    let target = requested.cast_unsigned();
     super::ipi::call(
         1u64 << 0,
         |arg| {
@@ -631,7 +648,7 @@ pub(crate) unsafe extern "C" fn KeSaveExtendedProcessorState(
             _pad: [0; 7],
             XStateContext: XSTATE_CONTEXT {
                 Mask: mask,
-                Length: area_size as u32,
+                Length: u32::try_from(area_size).unwrap_or(u32::MAX),
                 Reserved1: 0,
                 Area: ptr.cast(),
                 Buffer: ptr.cast(),

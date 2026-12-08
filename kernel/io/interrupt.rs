@@ -179,6 +179,9 @@ unsafe fn connect_messages(
         asked if asked >= unified => asked,
         _ => return Err(STATUS_INVALID_PARAMETER),
     };
+    if u32::try_from(messages.len()).is_err() {
+        return Err(STATUS_INVALID_PARAMETER);
+    }
     let size = core::mem::offset_of!(IO_INTERRUPT_MESSAGE_INFO, MessageInfo)
         + messages.len() * size_of::<IO_INTERRUPT_MESSAGE_INFO_ENTRY>();
     let table = pool::alloc_zeroed(size, TAG).cast::<IO_INTERRUPT_MESSAGE_INFO>();
@@ -199,6 +202,11 @@ unsafe fn connect_messages(
             vector,
             affinity,
         } = resource.translated;
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "index < messages.len() <= u32::MAX"
+        )]
+        let index_u32 = index as u32;
         let connected = match routing::message(vector) {
             Some(message) => {
                 let conn = Connection {
@@ -208,7 +216,7 @@ unsafe fn connect_messages(
                     trigger: Trigger::Edge,
                     polarity: Polarity::High,
                     share: resource.shared,
-                    routine: Routine::Message(routine, index as u32),
+                    routine: Routine::Message(routine, index_u32),
                     context: params.ServiceContext,
                     lock: params.SpinLock,
                     floating_save: params.FloatingSave != 0,
@@ -224,7 +232,7 @@ unsafe fn connect_messages(
                 let entry_slot = entries.wrapping_add(index);
                 let entry_val = IO_INTERRUPT_MESSAGE_INFO_ENTRY {
                     MessageAddress: message.address as i64,
-                    TargetProcessorSet: affinity as usize,
+                    TargetProcessorSet: crate::rt::usize_from_u64(affinity),
                     InterruptObject: interrupt,
                     MessageData: message.data,
                     Vector: vector,
@@ -235,7 +243,7 @@ unsafe fn connect_messages(
                 // SAFETY: `index < messages.len()` keeps `entry_slot` within the allocated `table`.
                 unsafe { entry_slot.write(entry_val) };
                 // SAFETY: `table` is uniquely owned by `connect_messages` until returned.
-                unsafe { (*table).MessageCount = index as u32 + 1 };
+                unsafe { (*table).MessageCount = index_u32 + 1 };
             }
             Err(status) => {
                 // SAFETY: `table` was allocated above with `MessageCount` connected entries.

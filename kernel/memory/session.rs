@@ -408,7 +408,7 @@ fn map_view_in_session_space(
             }
             aligned
         };
-        let pages = (map_bytes / PAGE_SIZE as u64) as usize;
+        let pages = crate::rt::usize_from_u64(map_bytes / PAGE_SIZE as u64);
         if pages == 0 {
             return Err(STATUS_INVALID_VIEW_SIZE);
         }
@@ -493,7 +493,7 @@ fn map_view_in_session_space(
     })();
     match res {
         Ok((base, size)) => {
-            mapped_base.write(base as usize);
+            mapped_base.write(crate::rt::usize_from_u64(base));
             *view_size = size;
             STATUS_SUCCESS
         }
@@ -525,10 +525,13 @@ pub(crate) unsafe extern "C" fn MmMapViewInSessionSpaceEx(
     } else {
         // SAFETY: per the contract.
         let raw = unsafe { section_offset.read() };
-        if raw < 0 || (raw as u64) % PAGE_SIZE as u64 != 0 {
+        let Ok(off) = u64::try_from(raw) else {
+            return STATUS_INVALID_PARAMETER;
+        };
+        if off % PAGE_SIZE as u64 != 0 {
             return STATUS_INVALID_PARAMETER;
         }
-        raw as u64
+        off
     };
     // SAFETY: `section` is a live `SECTION_TYPE` body per caller contract.
     let sec = unsafe { &*section };
@@ -621,8 +624,8 @@ pub(crate) extern "C" fn MmCommitSessionMappedView(
         else {
             return STATUS_NOT_MAPPED_VIEW;
         };
-        let first_idx = ((start - entry.base) / PAGE_SIZE as u64) as usize;
-        let last_idx = ((end - entry.base) / PAGE_SIZE as u64) as usize;
+        let first_idx = crate::rt::usize_from_u64((start - entry.base) / PAGE_SIZE as u64);
+        let last_idx = crate::rt::usize_from_u64((end - entry.base) / PAGE_SIZE as u64);
         let sec = entry.section.clone_ref();
         (entry.base, entry.first_page, sec, first_idx, last_idx)
     };
@@ -789,7 +792,7 @@ fn map_view_in_system_space(
             }
             aligned
         };
-        let pages = (map_bytes / PAGE_SIZE as u64) as usize;
+        let pages = crate::rt::usize_from_u64(map_bytes / PAGE_SIZE as u64);
         if pages == 0 {
             return Err(STATUS_INVALID_VIEW_SIZE);
         }
@@ -847,7 +850,7 @@ fn map_view_in_system_space(
     })();
     match res {
         Ok((base, size)) => {
-            mapped_base.write(base as usize);
+            mapped_base.write(crate::rt::usize_from_u64(base));
             *view_size = size;
             STATUS_SUCCESS
         }

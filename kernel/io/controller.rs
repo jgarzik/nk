@@ -61,16 +61,36 @@ pub(crate) extern "C" fn IoCreateController(size: u32) -> *mut CONTROLLER_OBJECT
     let head = q
         .wrapping_byte_add(offset_of!(KDEVICE_QUEUE, DeviceListHead))
         .cast::<nk_ntabi::io::LIST_ENTRY>();
+    const CONTROLLER_OBJECT_SIZE: i16 = {
+        const { assert!(size_of::<CONTROLLER_OBJECT>() <= i16::MAX as usize) };
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "size_of::<CONTROLLER_OBJECT>() is compile-time asserted to fit in i16"
+        )]
+        {
+            size_of::<CONTROLLER_OBJECT>() as i16
+        }
+    };
+    const KDEVICE_QUEUE_SIZE: i16 = {
+        const { assert!(size_of::<KDEVICE_QUEUE>() <= i16::MAX as usize) };
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "size_of::<KDEVICE_QUEUE>() is compile-time asserted to fit in i16"
+        )]
+        {
+            size_of::<KDEVICE_QUEUE>() as i16
+        }
+    };
     // SAFETY: `ctrl` is a fresh zeroed pool allocation of `total` bytes.
     unsafe { (*ctrl).Type = IO_TYPE_CONTROLLER };
     // SAFETY: `ctrl` is a fresh zeroed pool allocation of `total` bytes.
-    unsafe { (*ctrl).Size = size_of::<CONTROLLER_OBJECT>() as i16 };
+    unsafe { (*ctrl).Size = CONTROLLER_OBJECT_SIZE };
     // SAFETY: `ctrl` is a fresh zeroed pool allocation of `total` bytes.
     unsafe { (*ctrl).ControllerExtension = ext_ptr };
     // SAFETY: `q` points to `DeviceWaitQueue` inside the freshly allocated `CONTROLLER_OBJECT`.
     unsafe { (*q).Type = DEVICE_QUEUE_OBJECT };
     // SAFETY: `q` points to `DeviceWaitQueue` inside the freshly allocated `CONTROLLER_OBJECT`.
-    unsafe { (*q).Size = size_of::<KDEVICE_QUEUE>() as i16 };
+    unsafe { (*q).Size = KDEVICE_QUEUE_SIZE };
     // SAFETY: `head` points to `DeviceListHead` inside the freshly allocated `CONTROLLER_OBJECT`.
     unsafe { (*head).Flink = head };
     // SAFETY: `head` points to `DeviceListHead` inside the freshly allocated `CONTROLLER_OBJECT`.
@@ -110,12 +130,19 @@ unsafe fn run_control(device: *mut DEVICE_OBJECT, routine: usize, context: *mut 
     seh::drop_on_unwind(raised, |_| {
         // SAFETY: `DRIVER_CONTROL` executes at `DISPATCH_LEVEL` with no kernel
         // spinlock held; `drop_on_unwind` lowers IRQL if the callback raises SEH.
-        unsafe {
+        let raw = unsafe {
             seh::call(
                 routine,
                 [device.addr(), current_irp.addr(), 0, context.addr()],
                 &Guard::Nothing,
-            ) as u32
+            )
+        };
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "Windows ABI returns 32-bit IO_ALLOCATION_ACTION in the low 32 bits of the return register"
+        )]
+        {
+            raw as u32
         }
     })
 }

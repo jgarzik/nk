@@ -152,16 +152,17 @@ fn find_trampoline_page(info: &BootInfo) -> Option<u64> {
     let map = unsafe {
         crate::foreign::ForeignSlice::from_raw(
             memory::phys_to_virt(memory::Pa::new(info.mmap_phys)),
-            info.mmap_len as usize,
+            crate::rt::usize_from_u64(info.mmap_len),
         )
     }?;
+    let desc_size = crate::rt::usize_from_u64(info.mmap_desc_size);
     let is_usable = |kind: u32| matches!(kind, EFI_CONVENTIONAL | EFI_BOOT_CODE | EFI_BOOT_DATA);
-    if nk_bootinfo::regions_source(map, info.mmap_desc_size as usize)
+    if nk_bootinfo::regions_source(map, desc_size)
         .any(|r| is_usable(r.kind) && r.contains(PREFERRED_TRAMPOLINE, 4096))
     {
         return Some(PREFERRED_TRAMPOLINE);
     }
-    for r in nk_bootinfo::regions_source(map, info.mmap_desc_size as usize) {
+    for r in nk_bootinfo::regions_source(map, desc_size) {
         if !is_usable(r.kind) {
             continue;
         }
@@ -210,8 +211,12 @@ pub(crate) fn prepare(info: &BootInfo) -> Result<(), &'static str> {
     unsafe {
         core::ptr::copy_nonoverlapping(start, dst, len);
     }
-    let base32 = trampoline as u32;
-    let off = |sym: *const u8| (sym.addr() - start.addr()) as u32;
+    let Ok(base32) = u32::try_from(trampoline) else {
+        return Err("start-up trampoline address exceeds 32 bits");
+    };
+    let off = |sym: *const u8| {
+        u32::try_from(sym.addr() - start.addr()).expect("trampoline symbol offset fits in u32")
+    };
     // SAFETY: `trampoline` is mapped and `nk_ap_base32` lies within the trampoline blob.
     unsafe { patch_u32(trampoline, &raw const nk_ap_base32, base32) };
     // SAFETY: `trampoline` is mapped and `nk_ap_pm32_addr` lies within the trampoline blob.
@@ -280,15 +285,17 @@ pub(super) fn start(number: usize, apic_id: u64, stack_top: u64) {
     // SAFETY: `nk_ap_argument` is one of the trampoline's data words and `prepare` succeeded.
     unsafe { patch(trampoline, &raw const nk_ap_argument, number as u64) };
     BSP_START_TSC.store(super::counter(), Ordering::Release);
+    let apic_id = u32::try_from(apic_id).expect("x86-64 APIC ID exceeds u32");
+    let sipi_vector = u32::try_from(trampoline >> 12).expect("AP startup vector exceeds u32");
     // The sequence Intel specifies: INIT, a pause, then SIPI (skipping the
     // second SIPI if the AP already checked in).
-    apic::send_init(apic_id as u32);
+    apic::send_init(apic_id);
     time::stall(10_000);
     for attempt in 0..2 {
         if attempt > 0 && (smp::online() & (1u64 << number)) != 0 {
             break;
         }
-        apic::send_startup(apic_id as u32, (trampoline >> 12) as u32);
+        apic::send_startup(apic_id, sipi_vector);
         time::stall(200);
     }
 }
@@ -296,7 +303,7 @@ pub(super) fn start(number: usize, apic_id: u64, stack_top: u64) {
 /// Where a started processor enters the kernel, in long mode on its own
 /// stack with interrupts off.
 extern "C" fn entry(number: u64) -> ! {
-    cpu::init(number as u32);
+    cpu::init(u32::try_from(number).expect("processor number exceeds u32"));
     trap::load();
     apic::init_cpu();
     // Cross-CPU TSC skew check: compare AP's TSC against BSP's
@@ -313,7 +320,7 @@ extern "C" fn entry(number: u64) -> ! {
             );
         }
     }
-    smp::ap_main(number as usize)
+    smp::ap_main(crate::rt::usize_from_u64(number))
 }
 
 /// Local APIC id of each processor NK may start.

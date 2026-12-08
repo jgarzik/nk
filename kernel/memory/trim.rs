@@ -323,15 +323,15 @@ pub(crate) fn swap_out_space(space: &AddressSpace, target_pages: usize, force_ho
                 }
                 let st = pagefile::write_cluster(pf_idx, first_page, &pfns[..run_len]);
                 if !nt_error(st) {
-                    for k in 0..run_len {
-                        if let Some(c) = cands[off + k].as_mut() {
-                            c.slot = Some((pf_idx, first_page + k as u32));
+                    for (k, cand) in (0u32..).zip(&mut cands[off..off + run_len]) {
+                        if let Some(c) = cand.as_mut() {
+                            c.slot = Some((pf_idx, first_page + k));
                         }
                     }
                     written_any = true;
                 } else {
-                    for k in 0..run_len {
-                        pagefile::free_slot(pf_idx, first_page + k as u32);
+                    for (k, _) in (0u32..).zip(0..run_len) {
+                        pagefile::free_slot(pf_idx, first_page + k);
                     }
                 }
                 off += run_len;
@@ -471,15 +471,15 @@ pub(crate) fn swap_out_pagefile_sections(target_pages: usize) -> usize {
             }
             let st = pagefile::write_cluster(pf_idx, first_page, &pfns[..run_len]);
             if !nt_error(st) {
-                for k in 0..run_len {
-                    if let Some(c) = cands[off + k].as_mut() {
-                        c.slot = Some((pf_idx, first_page + k as u32));
+                for (k, cand) in (0u32..).zip(&mut cands[off..off + run_len]) {
+                    if let Some(c) = cand.as_mut() {
+                        c.slot = Some((pf_idx, first_page + k));
                     }
                 }
                 written_any = true;
             } else {
-                for k in 0..run_len {
-                    pagefile::free_slot(pf_idx, first_page + k as u32);
+                for (k, _) in (0u32..).zip(0..run_len) {
+                    pagefile::free_slot(pf_idx, first_page + k);
                 }
             }
             off += run_len;

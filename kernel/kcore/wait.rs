@@ -99,8 +99,9 @@ unsafe fn prepare(block: *mut KWAIT_BLOCK, object: *mut DISPATCHER_HEADER, key: 
         .cast::<*mut c_void>();
     // SAFETY: `block` is an unlinked wait block owned by the running thread.
     unsafe { type_slot.write(kind) };
+    let key_u16 = u16::try_from(key).unwrap_or(u16::MAX);
     // SAFETY: `block` is an unlinked wait block owned by the running thread.
-    unsafe { key_slot.write(key as u16) };
+    unsafe { key_slot.write(key_u16) };
     // SAFETY: `block` is an unlinked wait block owned by the running thread.
     unsafe { thread_slot.write(thread::current().cast()) };
     // SAFETY: `block` is an unlinked wait block owned by the running thread.
@@ -126,7 +127,7 @@ fn alerted(thread: &thread::Thread, mode: PreviousMode) -> &AtomicU8 {
     unsafe {
         AtomicU8::from_ptr(thread::object_field(
             core::ptr::from_ref(thread).cast_mut(),
-            ALERTED + mode.as_i8() as usize,
+            ALERTED + usize::from(mode.as_i8().cast_unsigned()),
         ))
     }
 }
@@ -148,7 +149,7 @@ fn alertable_wait_begins(me: &thread::Thread, mode: PreviousMode) -> bool {
     }
     // SAFETY: `WAIT_MODE` is an interior-mutable byte field inside `me`.
     unsafe { AtomicU8::from_ptr(thread::object_field::<u8>(raw, WAIT_MODE)) }
-        .store(mode.as_i8() as u8, Ordering::Release);
+        .store(mode.as_i8().cast_unsigned(), Ordering::Release);
     me.misc_flags()
         .fetch_or(MISC_FLAG_ALERTABLE, Ordering::Release);
     // SeqCst: pairs with `KeInsertQueueApc`'s fence before `interrupt_for_user_apc`.
@@ -465,15 +466,15 @@ pub(crate) unsafe fn wait_objects_as(
             }
         } else {
             for (index, &object) in objects.iter().enumerate() {
+                let index_u32 = u32::try_from(index).unwrap_or(u32::MAX);
                 // SAFETY: caller guarantees `object` stays live until wait returns.
                 let lock = unsafe { ObjectLock::take(object) };
                 // SAFETY: `me` is the live running thread.
                 if unsafe { lock.available(me) } {
                     let st = if lock.is_abandoned_mutant() {
-                        (nk_ntabi::status::STATUS_ABANDONED_WAIT_0 as u32)
-                            .wrapping_add(index as u32)
+                        (nk_ntabi::status::STATUS_ABANDONED_WAIT_0 as u32).wrapping_add(index_u32)
                     } else {
-                        index as u32
+                        index_u32
                     };
                     // Unless an object earlier in the list was
                     // signalled meanwhile and got in first.
@@ -485,7 +486,7 @@ pub(crate) unsafe fn wait_objects_as(
                 }
                 let block = blocks.wrapping_add(index);
                 // SAFETY: `blocks` has room for `objects.len()` unlinked wait blocks.
-                unsafe { prepare(block, object, index as u32, WAIT_ANY) };
+                unsafe { prepare(block, object, index_u32, WAIT_ANY) };
                 // SAFETY: `block` was just prepared and `lock` holds `object`'s `ObjectLock`.
                 unsafe { lock.link(block) };
                 linked = index + 1;
@@ -984,7 +985,7 @@ pub(crate) unsafe fn set_event_raw(event: *mut KEVENT, increment: i32) -> i32 {
         let previous = lock.set_signal_state(1);
         (previous, lock.satisfy())
     };
-    let boost = increment.clamp(0, i32::from(i8::MAX)) as i8;
+    let boost = i8::try_from(increment.clamp(0, i32::from(i8::MAX))).unwrap_or(i8::MAX);
     woken.ready_with_boost(boost);
     previous
 }
@@ -1005,7 +1006,7 @@ pub(crate) unsafe fn pulse_event_raw(event: *mut KEVENT, increment: i32) -> i32 
         lock.set_signal_state(0);
         (previous, woken)
     };
-    let boost = increment.clamp(0, i32::from(i8::MAX)) as i8;
+    let boost = i8::try_from(increment.clamp(0, i32::from(i8::MAX))).unwrap_or(i8::MAX);
     woken.ready_with_boost(boost);
     previous
 }
@@ -1558,10 +1559,11 @@ mod embedded_tests {
                 return Err("a wait on an unsignalled event did not time out");
             }
             let waited = time::interrupt_time() - asked;
-            if waited < ms as u64 * 10_000 {
+            let ms_u64 = ms.cast_unsigned();
+            if waited < ms_u64 * 10_000 {
                 return Err("a wait timed out early");
             }
-            if waited > ms as u64 * 10_000 + 20 * TIME_INCREMENT {
+            if waited > ms_u64 * 10_000 + 20 * TIME_INCREMENT {
                 return Err("a wait timed out more than twenty ticks late");
             }
         }
@@ -1618,7 +1620,7 @@ mod embedded_tests {
         if WRONG.load(Ordering::Relaxed) != 0 {
             return Err("a wait with a long time limit was not satisfied by its event");
         }
-        Ok(limits.len() as u32 + 1)
+        Ok(u32::try_from(limits.len()).unwrap_or(u32::MAX) + 1)
     }
 
     /// What is released to a semaphore is taken exactly once, by however
@@ -1665,8 +1667,9 @@ mod embedded_tests {
             while unsafe { KeReadStateSemaphore(sem) } > 32 {
                 thread::yield_now();
             }
+            let n_i32 = i32::try_from(n).unwrap_or(i32::MAX);
             // SAFETY: as above.
-            unsafe { KeReleaseSemaphore(sem, 0, n as i32, 0) };
+            unsafe { KeReleaseSemaphore(sem, 0, n_i32, 0) };
             released += n;
         }
         let deadline = time::interrupt_time() + 50_000_000;
@@ -1677,8 +1680,9 @@ mod embedded_tests {
         // SAFETY: as above.
         let left = unsafe { KeReadStateSemaphore(sem) };
         STOP.store(true, Ordering::Release);
+        let takers_i32 = i32::try_from(TAKERS).unwrap_or(i32::MAX);
         // SAFETY: as above. One unit each to let the takers see the stop.
-        unsafe { KeReleaseSemaphore(sem, 0, TAKERS as i32, 0) };
+        unsafe { KeReleaseSemaphore(sem, 0, takers_i32, 0) };
         settle(before);
         if taken != UNITS || left != 0 {
             return Err("units released to a semaphore were lost or taken twice");
@@ -1773,7 +1777,7 @@ mod embedded_tests {
         STOP.store(true, Ordering::Release);
         settle(before);
         // SAFETY: a static, initialised event.
-        let left = unsafe { KeReadStateEvent(EVENT.ptr()) } as u64;
+        let left = u64::try_from(unsafe { KeReadStateEvent(EVENT.ptr()) }).unwrap_or(0);
         if TAKEN.load(Ordering::Acquire) + left != effective {
             return Err("settings of an event were lost or taken twice");
         }
@@ -1875,7 +1879,7 @@ mod embedded_tests {
         // by the wait the alert ends.
         init_event(&EVENT, true, true);
         let own = [
-            alert_me() as u32,
+            alert_me().cast_unsigned(),
             wait_alertable(&EVENT, 0, Some(0)),
             wait_alertable(&EVENT, 0, Some(0)),
             wait_alertable(&EVENT, 0, Some(0)),
@@ -1883,8 +1887,8 @@ mod embedded_tests {
         // Two alerts are one; a wait that is not alertable sees none; a
         // kernel-mode alert ends a user-mode wait.
         let twice = [
-            alert_me() as u32,
-            alert_me() as u32,
+            alert_me().cast_unsigned(),
+            alert_me().cast_unsigned(),
             wait_event(&EVENT, Some(0)),
             wait_alertable(&EVENT, 1, Some(0)),
             wait_alertable(&EVENT, 1, Some(0)),
@@ -1894,12 +1898,12 @@ mod embedded_tests {
         let objects = [EVENT.ptr().cast::<c_void>(), NEVER.ptr().cast::<c_void>()];
         let none = 0i64;
         let asked = time::interrupt_time();
-        let a1 = alert_me() as u32;
+        let a1 = alert_me().cast_unsigned();
         // SAFETY: `interval` is a live local `i64`.
-        let d1 = unsafe { KeDelayExecutionThread(0, 1, &raw const interval) } as u32;
+        let d1 = unsafe { KeDelayExecutionThread(0, 1, &raw const interval) }.cast_unsigned();
         // SAFETY: `interval` is a live local `i64`.
-        let d2 = unsafe { KeDelayExecutionThread(0, 1, &raw const interval) } as u32;
-        let a2 = alert_me() as u32;
+        let d2 = unsafe { KeDelayExecutionThread(0, 1, &raw const interval) }.cast_unsigned();
+        let a2 = alert_me().cast_unsigned();
         // SAFETY: `objects` holds two static, initialized events and `none` is a local `i64`.
         let m1 = unsafe {
             KeWaitForMultipleObjects(
@@ -1912,8 +1916,9 @@ mod embedded_tests {
                 &raw const none,
                 core::ptr::null_mut(),
             )
-        } as u32;
-        let a3 = alert_me() as u32;
+        }
+        .cast_unsigned();
+        let a3 = alert_me().cast_unsigned();
         // SAFETY: `objects` holds two static, initialized events and `none` is a local `i64`.
         let m2 = unsafe {
             KeWaitForMultipleObjects(
@@ -1926,7 +1931,8 @@ mod embedded_tests {
                 &raw const none,
                 core::ptr::null_mut(),
             )
-        } as u32;
+        }
+        .cast_unsigned();
         let others = [a1, d1, d2, a2, m1, a3, m2];
         let delayed = time::interrupt_time() - asked;
         // What is not a thread cannot be alerted, and user-APC wait interruption
@@ -2194,16 +2200,17 @@ mod embedded_tests {
             // SAFETY: the interval is a local.
             let status = unsafe { KeDelayExecutionThread(0, 0, &raw const interval) };
             let waited = time::interrupt_time() - asked;
-            if status != 0 || waited < ms as u64 * 10_000 {
+            let ms_u64 = ms.cast_unsigned();
+            if status != 0 || waited < ms_u64 * 10_000 {
                 return Err("a delay returned early");
             }
-            if waited > ms as u64 * 10_000 + 20 * TIME_INCREMENT {
+            if waited > ms_u64 * 10_000 + 20 * TIME_INCREMENT {
                 return Err("a delay lasted more than twenty ticks too long");
             }
         }
         // No time at all is not a wait.
         delay_ms(0);
-        Ok(delays.len() as u32)
+        Ok(u32::try_from(delays.len()).unwrap_or(u32::MAX))
     }
 
     /// A wait that must block, at DISPATCH_LEVEL. The system must stop.
@@ -2281,11 +2288,12 @@ mod embedded_tests {
         }
         let due = ms.map(|ms| -ms * 10_000);
         let timeout = due.as_ref().map_or(core::ptr::null(), core::ptr::from_ref);
+        let count_u32 = u32::try_from(count).unwrap_or(u32::MAX);
         // SAFETY: static, initialised events; the due time and the blocks
         // are locals that outlive the call.
         unsafe {
             KeWaitForMultipleObjects(
-                count as u32,
+                count_u32,
                 objects.as_ptr(),
                 u32::from(!all),
                 0,
@@ -2293,8 +2301,9 @@ mod embedded_tests {
                 0,
                 timeout,
                 blocks.as_mut_ptr().cast(),
-            ) as u32
+            )
         }
+        .cast_unsigned()
     }
 
     fn init_events() {

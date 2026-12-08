@@ -107,6 +107,9 @@ unsafe fn fsd_request(
     starting_offset: *const i64,
     status_block: *mut IO_STATUS_BLOCK,
 ) -> *mut IRP {
+    let Ok(major_fn) = u8::try_from(major) else {
+        return core::ptr::null_mut();
+    };
     // SAFETY: `device` is a live `DEVICE_OBJECT` supplied by the export caller.
     let dev = unsafe { DevPtr::from_raw(device) };
     let Some(request) = new_request(&dev) else {
@@ -116,7 +119,7 @@ unsafe fn fsd_request(
     let location = view
         .next_location()
         .expect("fresh FSD IRP has a stack location");
-    location.set_major_function(major as u8);
+    location.set_major_function(major_fn);
     if !fsd_request_has_no_buffer(major) {
         let write = major == u32::from(IRP_MJ_WRITE);
         let built = match dev.io_method() {

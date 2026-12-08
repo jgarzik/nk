@@ -117,6 +117,28 @@ unsafe impl Sync for Shared {}
 
 /// The boot processor's area. It is needed before memory can be
 /// allocated; every other processor's is allocated.
+const TSS_IO_MAP_BASE: u16 = {
+    const { assert!(size_of::<Tss>() <= u16::MAX as usize) };
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "size_of::<Tss>() is compile-time asserted to fit in u16"
+    )]
+    {
+        size_of::<Tss>() as u16
+    }
+};
+
+const GDT_LIMIT: u16 = {
+    const { assert!(size_of::<[u64; 12]>() - 1 <= u16::MAX as usize) };
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "GDT byte limit (size_of::<[u64; 12]>() - 1) is compile-time asserted to fit in u16"
+    )]
+    {
+        (size_of::<[u64; 12]>() - 1) as u16
+    }
+};
+
 static BOOT_CPU: Shared = Shared(UnsafeCell::new(CpuArea {
     pcr: [0; PCR_SIZE],
     private: Private {
@@ -136,7 +158,7 @@ static BOOT_CPU: Shared = Shared(UnsafeCell::new(CpuArea {
         ist: [0; 7],
         reserved2: 0,
         reserved3: 0,
-        io_map_base: size_of::<Tss>() as u16,
+        io_map_base: TSS_IO_MAP_BASE,
     },
 }));
 
@@ -171,7 +193,7 @@ pub(crate) fn prepare(number: usize) -> bool {
         .cast::<u16>();
     // SAFETY: `io_map_slot` points to the unaligned `tss.io_map_base` field of
     // this newly allocated, exclusively owned `CpuArea`.
-    unsafe { io_map_slot.write_unaligned(size_of::<Tss>() as u16) };
+    unsafe { io_map_slot.write_unaligned(TSS_IO_MAP_BASE) };
     AREAS[number].store(area, Ordering::Release);
     true
 }
@@ -254,8 +276,9 @@ pub(super) fn init(number: u32) {
     unsafe { number_slot.write(number) };
     if let Some(legacy) = PCR.legacy_number {
         let legacy_slot = pcr.wrapping_add(legacy);
+        let legacy_num = u8::try_from(number).expect("processor number exceeds legacy KPCR u8");
         // SAFETY: one byte within this processor's PCR for the legacy processor number.
-        unsafe { legacy_slot.write(number as u8) };
+        unsafe { legacy_slot.write(legacy_num) };
     }
 
     // Drivers use SSE, and the trap entry saves it: make sure it is
@@ -307,7 +330,7 @@ pub(super) fn init(number: u32) {
     }
 
     let pointer = TablePointer {
-        limit: (size_of::<[u64; 12]>() - 1) as u16,
+        limit: GDT_LIMIT,
         base: gdt.as_ptr() as u64,
     };
     // Load the GDT, reload CS with a far return, then the data
@@ -471,7 +494,13 @@ pub(crate) fn irql() -> u8 {
     let level: u64;
     // SAFETY: reading CR8 has no side effects.
     unsafe { core::arch::asm!("mov {}, cr8", out(reg) level, options(nomem, nostack)) };
-    level as u8
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "x86-64 CR8 holds a 4-bit task priority (0..=15) in bits 3:0"
+    )]
+    {
+        level as u8
+    }
 }
 
 /// Set the IRQL. The caller has checked the change is legal. Not

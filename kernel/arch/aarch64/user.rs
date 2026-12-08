@@ -310,8 +310,13 @@ fn context_from_frame(frame: &Frame) -> CONTEXT {
     for (v, [low, high]) in c.V.iter_mut().zip(frame.q) {
         (v.Low, v.High) = (low, high as i64);
     }
-    c.Fpcr = frame.fpcr as u32;
-    c.Fpsr = frame.fpsr as u32;
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "ARM64 FPCR and FPSR are 32-bit architectural registers stored in 64-bit Frame slots"
+    )]
+    let (fpcr, fpsr) = (frame.fpcr as u32, frame.fpsr as u32);
+    c.Fpcr = fpcr;
+    c.Fpsr = fpsr;
     c
 }
 
@@ -360,7 +365,7 @@ impl<'a> UserFrame<'a> {
         }
         if (flags & (CONTEXT_FLOATING_POINT & 0xFF)) != 0 {
             for (slot, v) in self.0.q.iter_mut().zip(&c.V) {
-                *slot = [v.Low, v.High as u64];
+                *slot = [v.Low, v.High.cast_unsigned()];
             }
             self.0.fpcr = u64::from(c.Fpcr);
             self.0.fpsr = u64::from(c.Fpsr);
@@ -371,7 +376,8 @@ impl<'a> UserFrame<'a> {
 /// Push a `KiUserApcDispatcher` frame (`CONTEXT` + `KCONTINUE_ARGUMENT`) onto
 /// the EL0 stack below `sp`, returning the new aligned `SP_EL0`.
 fn push_apc_frame(sp: u64, ctx: &CONTEXT) -> Option<u64> {
-    let frame_bytes = USER_FRAME_EXTRA_OFFSET as usize + size_of::<KCONTINUE_ARGUMENT>();
+    let extra_offset = crate::rt::usize_from_u64(USER_FRAME_EXTRA_OFFSET);
+    let frame_bytes = extra_offset + size_of::<KCONTINUE_ARGUMENT>();
     let writer = crate::memory::user::UserStackWriter::reserve(sp, frame_bytes)?;
     let cont_arg = KCONTINUE_ARGUMENT {
         ContinueType: KCONTINUE_APC,
@@ -379,21 +385,18 @@ fn push_apc_frame(sp: u64, ctx: &CONTEXT) -> Option<u64> {
         Reserved: [0; 2],
     };
     writer.write_pod(0, ctx).ok()?;
-    writer
-        .write_pod(USER_FRAME_EXTRA_OFFSET as usize, &cont_arg)
-        .ok()?;
+    writer.write_pod(extra_offset, &cont_arg).ok()?;
     Some(writer.new_sp())
 }
 
 /// Push a `KiUserExceptionDispatcher` frame (`CONTEXT` + `USER_EXCEPTION_RECORD`)
 /// onto the EL0 stack below `sp`, returning the new aligned `SP_EL0`.
 fn push_exception_frame(sp: u64, ctx: &CONTEXT, exc: &USER_EXCEPTION_RECORD) -> Option<u64> {
-    let frame_bytes = USER_FRAME_EXTRA_OFFSET as usize + size_of::<USER_EXCEPTION_RECORD>();
+    let extra_offset = crate::rt::usize_from_u64(USER_FRAME_EXTRA_OFFSET);
+    let frame_bytes = extra_offset + size_of::<USER_EXCEPTION_RECORD>();
     let writer = crate::memory::user::UserStackWriter::reserve(sp, frame_bytes)?;
     writer.write_pod(0, ctx).ok()?;
-    writer
-        .write_pod(USER_FRAME_EXTRA_OFFSET as usize, exc)
-        .ok()?;
+    writer.write_pod(extra_offset, exc).ok()?;
     Some(writer.new_sp())
 }
 
@@ -461,7 +464,7 @@ pub(crate) fn handle_user_exception(frame: &mut Frame, code: u32, params: &[u64]
         ExceptionFlags: 0,
         ExceptionRecord: capture::UserVa::NULL,
         ExceptionAddress: capture::UserVa::from_u64(frame.elr),
-        NumberParameters: params.len().min(15) as u32,
+        NumberParameters: u32::try_from(params.len().min(15)).unwrap_or(15),
         __unusedAlignment: 0,
         ExceptionInformation: [0; 15],
     };
@@ -492,7 +495,9 @@ fn continue_with_context(rq: &capture::Requestor<'_>, ctx: &CONTEXT, test_alert:
     }
     // SAFETY: `tf_ptr` is the live mutable `Frame` belonging to this `svc` syscall.
     unsafe {
-        let frame = &mut *core::ptr::with_exposed_provenance_mut::<Frame>(tf_ptr as usize);
+        let frame = &mut *core::ptr::with_exposed_provenance_mut::<Frame>(
+            crate::rt::usize_from_u64(tf_ptr),
+        );
         UserFrame::new(frame).apply_context(ctx);
     }
     if test_alert {
@@ -579,7 +584,9 @@ pub(crate) fn raise_exception(
     };
     // SAFETY: `tf_ptr` is the live mutable `Frame` belonging to this `svc` syscall.
     unsafe {
-        let frame = &mut *core::ptr::with_exposed_provenance_mut::<Frame>(tf_ptr as usize);
+        let frame = &mut *core::ptr::with_exposed_provenance_mut::<Frame>(
+            crate::rt::usize_from_u64(tf_ptr),
+        );
         let mut uf = UserFrame::new(frame);
         uf.apply_context(&ctx);
         uf.redirect_to(sysdll.ki_user_exception_dispatcher, new_sp);
@@ -691,7 +698,8 @@ pub(crate) unsafe extern "C" fn KeUserModeCallback(
     // Use a raw pointer to the active syscall `Frame` (never `&mut Frame`)
     // because `syscall_dispatch` remains suspended on this thread's kernel stack
     // across `KeUserModeCallback` / `NtCallbackReturn`.
-    let frame: *mut Frame = core::ptr::with_exposed_provenance_mut(tf_ptr as usize);
+    let frame: *mut Frame =
+        core::ptr::with_exposed_provenance_mut(crate::rt::usize_from_u64(tf_ptr));
     // SAFETY: `frame` points to the live `Frame` on this thread's kernel stack;
     // no mutable reference to `frame` exists while reading these fields.
     let frame_ref = unsafe { &*frame };
@@ -836,7 +844,7 @@ pub(crate) fn finish_user_trap_exit(frame: &mut Frame) -> u8 {
     // callback frame is active we return `2` straight to `nk_trap_common`.
     if let Some(saved_sp) = unsafe { pop_callback_frame_masked(me) } {
         frame.x[0] = saved_sp;
-        frame.x[1] = u64::from(nk_ntabi::status::STATUS_THREAD_IS_TERMINATING as u32);
+        frame.x[1] = u64::from(nk_ntabi::status::STATUS_THREAD_IS_TERMINATING.cast_unsigned());
         return 2;
     }
     // SAFETY: terminating an EL0 thread at PASSIVE_LEVEL after trap entry.
@@ -935,7 +943,7 @@ pub(crate) unsafe fn syscall_dispatch(frame: *mut Frame) -> u8 {
     let frame_ref = unsafe { &*frame };
     let mut reg_args = [0usize; 8];
     for (i, slot) in reg_args.iter_mut().enumerate() {
-        *slot = frame_ref.x[i] as usize;
+        *slot = crate::rt::usize_from_u64(frame_ref.x[i]);
     }
     let nr = (frame_ref.esr & 0xFFFF) as u32;
     let user_sp = frame_ref.sp;
@@ -970,7 +978,9 @@ pub(crate) unsafe fn syscall_dispatch(frame: *mut Frame) -> u8 {
         let extra = total - 8;
         let bytes = extra * 8;
         let user_src = user_sp;
-        let Some(range) = crate::memory::user::UserRange::new(user_src as usize, bytes) else {
+        let Some(range) =
+            crate::memory::user::UserRange::new(crate::rt::usize_from_u64(user_src), bytes)
+        else {
             return false;
         };
         // SAFETY: `total <= MAX_SYSCALL_ARGS` guarantees `args[8..]` has room
@@ -1008,14 +1018,14 @@ pub(crate) unsafe fn syscall_dispatch(frame: *mut Frame) -> u8 {
                 }
             }
         };
-        u64::from(status as u32)
+        u64::from(status.cast_unsigned())
     } else if table_id == 1 {
         match syscall::shadow::lookup_shadow(nr) {
-            None => u64::from(STATUS_INVALID_SYSTEM_SERVICE as u32),
+            None => u64::from(STATUS_INVALID_SYSTEM_SERVICE.cast_unsigned()),
             Some(call) => {
                 if !copy_extra_stack_args(call.stack_args(), &mut args) {
                     drop(call);
-                    u64::from(STATUS_ACCESS_VIOLATION as u32)
+                    u64::from(STATUS_ACCESS_VIOLATION.cast_unsigned())
                 } else {
                     // SAFETY: `PreviousMode` is `UserMode`, arguments are copied,
                     // and `call` pins the `ShadowTable` snapshot through return.
@@ -1034,7 +1044,7 @@ pub(crate) unsafe fn syscall_dispatch(frame: *mut Frame) -> u8 {
             }
         }
     } else {
-        u64::from(STATUS_INVALID_SYSTEM_SERVICE as u32)
+        u64::from(STATUS_INVALID_SYSTEM_SERVICE.cast_unsigned())
     };
 
     // `NtCallbackReturn` path: all inner Rust frames (`svc::dispatch`,
@@ -1047,7 +1057,7 @@ pub(crate) unsafe fn syscall_dispatch(frame: *mut Frame) -> u8 {
             // SAFETY: `frame` is live on `nk_trap_common`'s stack.
             unsafe { (*frame).x[0] = saved_sp };
             // SAFETY: `frame` is live on `nk_trap_common`'s stack.
-            unsafe { (*frame).x[1] = u64::from(cb_status as u32) };
+            unsafe { (*frame).x[1] = u64::from(cb_status.cast_unsigned()) };
             return 2;
         }
     }
@@ -1075,7 +1085,8 @@ pub(crate) unsafe fn syscall_dispatch(frame: *mut Frame) -> u8 {
             unsafe { (*frame).x[0] = saved_sp };
             // SAFETY: `frame` is live on `nk_trap_common`'s stack.
             unsafe {
-                (*frame).x[1] = u64::from(nk_ntabi::status::STATUS_THREAD_IS_TERMINATING as u32)
+                (*frame).x[1] =
+                    u64::from(nk_ntabi::status::STATUS_THREAD_IS_TERMINATING.cast_unsigned())
             };
             return 2;
         }

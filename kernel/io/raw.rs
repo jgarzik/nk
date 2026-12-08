@@ -141,8 +141,8 @@ unsafe extern "C" fn file_system_control(
         if location.minor_function() != IRP_MN_MOUNT_VOLUME {
             return complete(&req, STATUS_INVALID_DEVICE_REQUEST, 0);
         }
-        let vpb = location.param(0) as usize as *mut VPB;
-        let target = location.param(1) as usize as *mut DEVICE_OBJECT;
+        let vpb = crate::rt::usize_from_u64(location.param(0)) as *mut VPB;
+        let target = crate::rt::usize_from_u64(location.param(1)) as *mut DEVICE_OBJECT;
         // SAFETY: per the mount contract, `target` and `vpb` are live at `PASSIVE_LEVEL`.
         let status = match unsafe { mount(target, vpb) } {
             Ok(volume) => {
@@ -164,6 +164,10 @@ unsafe extern "C" fn file_system_control(
     if location.minor_function() != IRP_MN_USER_FS_REQUEST {
         return complete(&req, STATUS_INVALID_DEVICE_REQUEST, 0);
     }
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "IO_STACK_LOCATION FsControlCode occupies the low 32 bits of param(2)"
+    )]
     let code = location.param(2) as u32;
     let file = location.file_object();
     let vcb = vcb(&dev);
@@ -242,16 +246,19 @@ pub(crate) unsafe fn mount(
         0x1F => FILE_DEVICE_TAPE_FILE_SYSTEM,
         _ => FILE_DEVICE_DISK_FILE_SYSTEM,
     };
+    const VCB_SIZE: u32 = {
+        const { assert!(size_of::<Vcb>() <= u32::MAX as usize) };
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "size_of::<Vcb>() is compile-time asserted to fit in u32"
+        )]
+        {
+            size_of::<Vcb>() as u32
+        }
+    };
     // SAFETY: RAW's driver object is live.
     let volume = unsafe {
-        device::create_device(
-            DRIVER.get_or_null(),
-            size_of::<Vcb>() as u32,
-            &[],
-            device_type,
-            0,
-            false,
-        )
+        device::create_device(DRIVER.get_or_null(), VCB_SIZE, &[], device_type, 0, false)
     }?;
     // SAFETY: `volume` was just created above.
     let vol_dev = unsafe { DevPtr::from_raw(volume) };
@@ -336,6 +343,10 @@ unsafe extern "C" fn create(volume: *mut DEVICE_OBJECT, request: *mut IRP) -> NT
         .current_location()
         .expect("RAW create IRP has a current stack location");
     let file = location.file_object();
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "IO_STACK_LOCATION Create.Options occupies the low 32 bits of param(1)"
+    )]
     let options = location.param(1) as u32;
     // SAFETY: `file` is live for the create request.
     let name_len = unsafe { (*file).FileName.Length };
@@ -348,14 +359,19 @@ unsafe extern "C" fn create(volume: *mut DEVICE_OBJECT, request: *mut IRP) -> NT
     if refused {
         return complete(&req, STATUS_INVALID_PARAMETER, 0);
     }
-    let sec = location.param(0) as usize as *const IO_SECURITY_CONTEXT;
+    let sec = crate::rt::usize_from_u64(location.param(0)) as *const IO_SECURITY_CONTEXT;
     let desired = if sec.is_null() {
         0
     } else {
         // SAFETY: `sec` is the create request's live security context.
         unsafe { (*sec).DesiredAccess }
     };
-    let share_mode = u32::from((location.param(2) >> 16) as u16);
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "IO_STACK_LOCATION Create.ShareAccess is a 16-bit USHORT in bits 16..32 of param(2)"
+    )]
+    let share_u16 = (location.param(2) >> 16) as u16;
+    let share_mode = u32::from(share_u16);
     let vcb = vcb(&vol);
     if vcb.is_null() {
         // Opening a RAW control device (`\Device\RawDisk`, `\Device\RawCdRom`,
@@ -465,7 +481,11 @@ unsafe extern "C" fn query_volume_information(
     let location = req
         .current_location()
         .expect("RAW query_volume_information IRP has a current stack location");
-    let length = location.param(0) as usize;
+    let length = crate::rt::usize_from_u64(location.param(0));
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "IO_STACK_LOCATION information class occupies the low 32 bits of param(1)"
+    )]
     let class = location.param(1) as u32;
     let out = req.system_buffer().cast::<u8>();
     if out.is_null() {
@@ -589,7 +609,11 @@ unsafe extern "C" fn query_information(_volume: *mut DEVICE_OBJECT, request: *mu
     let location = req
         .current_location()
         .expect("RAW query_information IRP has a current stack location");
-    let length = location.param(0) as usize;
+    let length = crate::rt::usize_from_u64(location.param(0));
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "IO_STACK_LOCATION information class occupies the low 32 bits of param(1)"
+    )]
     let class = location.param(1) as u32;
     let out = req.system_buffer().cast::<u8>();
     if out.is_null() {
@@ -634,7 +658,11 @@ unsafe extern "C" fn set_information(_volume: *mut DEVICE_OBJECT, request: *mut 
     let location = req
         .current_location()
         .expect("RAW set_information IRP has a current stack location");
-    let length = location.param(0) as usize;
+    let length = crate::rt::usize_from_u64(location.param(0));
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "IO_STACK_LOCATION information class occupies the low 32 bits of param(1)"
+    )]
     let class = location.param(1) as u32;
     let input = req.system_buffer().cast::<u8>();
     if class == FILE_POSITION_INFORMATION && !input.is_null() && length >= 8 {

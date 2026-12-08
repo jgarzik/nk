@@ -66,7 +66,7 @@ impl CalloutStackPool {
         let mut g = self.stacks.lock();
         let pos = g
             .iter()
-            .position(|s| (s.top() - s.base()) as usize >= min_bytes)?;
+            .position(|s| crate::rt::usize_from_u64(s.top() - s.base()) >= min_bytes)?;
         Some(g.swap_remove(pos))
     }
 
@@ -127,7 +127,7 @@ pub(crate) unsafe fn expand_and_callout_ex(
         ));
     }
     let room = super::unwind::stack_holding(stack_pointer() as u64)
-        .map_or(0, |on| stack_pointer() - on.base as usize);
+        .map_or(0, |on| stack_pointer() - crate::rt::usize_from_u64(on.base));
     if level == irql::DISPATCH_LEVEL {
         if wait != 0 {
             return STATUS_INVALID_PARAMETER_4;
@@ -161,7 +161,7 @@ pub(crate) unsafe fn expand_and_callout_ex(
         }
         return STATUS_INSUFFICIENT_RESOURCES;
     }
-    let forced = size == KERNEL_STACK_SIZE as usize || size == FILE_SYSTEM_SIZE;
+    let forced = size == crate::rt::usize_from_u64(KERNEL_STACK_SIZE) || size == FILE_SYSTEM_SIZE;
     if !forced && room >= size.saturating_add(0x2000) {
         // SAFETY: caller guarantees `routine` is callable with `parameter`.
         unsafe { routine(parameter) };
@@ -241,7 +241,7 @@ pub(crate) extern "C" fn KeAllocateCalloutStack(large_stack: u8) -> *mut c_void 
     let bytes = if large_stack != 0 {
         LARGE_CALLOUT_STACK_BYTES
     } else {
-        KERNEL_STACK_SIZE as usize
+        crate::rt::usize_from_u64(KERNEL_STACK_SIZE)
     };
     let Some(segment) = stack::alloc_sized(bytes) else {
         return core::ptr::null_mut();
@@ -270,7 +270,7 @@ pub(crate) unsafe extern "C" fn KeAllocateCalloutStackEx(
     let bytes = if stack_type != 0 {
         LARGE_CALLOUT_STACK_BYTES
     } else {
-        KERNEL_STACK_SIZE as usize
+        crate::rt::usize_from_u64(KERNEL_STACK_SIZE)
     };
     let Ok(mut stacks) = crate::rt::try_vec_with_capacity(stack_count as usize) else {
         return STATUS_INSUFFICIENT_RESOURCES;
@@ -391,7 +391,8 @@ mod embedded_tests {
     }
 
     fn on(stack: StackBounds, address: usize) -> bool {
-        (stack.base as usize..stack.top as usize).contains(&address)
+        (crate::rt::usize_from_u64(stack.base)..crate::rt::usize_from_u64(stack.top))
+            .contains(&address)
     }
 
     /// A file system's 0x6000 runs on a segment, which the thread's stack
@@ -411,7 +412,8 @@ mod embedded_tests {
         if on(own, sp) {
             return Err("a 0x6000 callout ran on the thread's own stack");
         }
-        if !(low..high).contains(&sp) || high - low != KERNEL_STACK_SIZE as usize {
+        if !(low..high).contains(&sp) || high - low != crate::rt::usize_from_u64(KERNEL_STACK_SIZE)
+        {
             return Err("IoGetStackLimits did not report the segment the callout ran on");
         }
         if SEEN_BASE.load(Ordering::Relaxed) != high as u64 {
@@ -461,8 +463,13 @@ mod embedded_tests {
         /// # Safety
         /// Takes any status.
         unsafe extern "C" fn raise(code: *mut c_void) {
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "selftest passes NTSTATUS (i32) in the low 32 bits of the callout context pointer"
+            )]
+            let status = code.addr() as i32;
             // SAFETY: the routine takes any status.
-            unsafe { arch::seh::nk_entry_ExRaiseStatus(code.addr() as i32) };
+            unsafe { arch::seh::nk_entry_ExRaiseStatus(status) };
         }
         // SAFETY: `raise` takes any status.
         unsafe {

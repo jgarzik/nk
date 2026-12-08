@@ -1565,7 +1565,7 @@ unsafe fn init(irp: *mut IRP, packet_size: u16, locations: i8, reset_private: bo
     let initial_stack = irp
         .wrapping_add(1)
         .cast::<IO_STACK_LOCATION>()
-        .wrapping_add(locations as usize);
+        .wrapping_add(usize::try_from(locations).unwrap_or(0));
     // SAFETY: `irp` is exclusively owned.
     unsafe { (*irp).CurrentStackLocation = initial_stack };
     let head = irp
@@ -1619,12 +1619,15 @@ pub(crate) fn alloc(stack_size: i8) -> *mut IRP {
     // The IRP and its stack locations, as large as Windows makes them,
     // then NK's own block.
     let (locations, size) = irp_size(stack_size);
+    let (Ok(size_u16), Ok(loc_i8)) = (u16::try_from(size), i8::try_from(locations)) else {
+        return core::ptr::null_mut();
+    };
     let irp = pool::alloc_zeroed(size + size_of::<Private>(), TAG_IRP).cast::<IRP>();
     if irp.is_null() {
         return irp;
     }
     // SAFETY: `irp` is a fresh zeroed block large enough for `size` bytes of IRP + stack locations.
-    unsafe { init(irp, size as u16, locations as i8, false) };
+    unsafe { init(irp, size_u16, loc_i8, false) };
     let priv_block = irp.wrapping_byte_add(size).cast::<Private>();
     // SAFETY: `priv_block` is the fresh exclusively owned `Private` tail of `irp`.
     unsafe { (*priv_block).irp_self = irp };
@@ -2414,13 +2417,19 @@ unsafe extern "C" fn completion_ex_trampoline(
         let wanted = completion_routine_wanted(saved.control, status, cancelled);
         if wanted {
             // SAFETY: `saved.device` and `saved.driver` are pinned by `guard`; `saved.routine` was registered by the driver.
-            unsafe {
+            let raw = unsafe {
                 seh::call(
                     saved.routine as *const () as usize,
                     [device.addr(), irp.addr(), saved.context.addr(), 0],
                     &Guard::Nothing,
-                ) as u32 as NTSTATUS
-            }
+                )
+            };
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "Windows ABI returns 32-bit NTSTATUS in the low 32 bits of the return register"
+            )]
+            let lo = raw as u32;
+            lo.cast_signed()
         } else {
             // SAFETY: `irp` is live during completion.
             let pending = unsafe { (*irp).PendingReturned };
@@ -2747,7 +2756,7 @@ fn finish(irp: CompletingIrp, priority_boost: i8) {
     let thread = view.thread().cast::<kcore::thread::Thread>();
     let flags = view.flags();
     let pending_returned = view.pending_returned();
-    let apc_env = view.apc_environment() as u8;
+    let apc_env = view.apc_environment().cast_unsigned();
     let irql = kcore::irql::current();
     let at_dispatch = irql >= nk_ntabi::pcr::DISPATCH_LEVEL;
     // SAFETY: `irp` is uniquely owned by final completion.
@@ -3606,7 +3615,7 @@ pub(crate) fn requestor_process(view: &DrvIrp<'_>) -> *mut crate::process::proce
             .cast::<u64>();
         // SAFETY: `view` guarantees `irp` is a live `IRP`.
         let word = unsafe { ov_slot.read() };
-        return (word as usize & !7) as *mut crate::process::process::Process;
+        return (crate::rt::usize_from_u64(word) & !7) as *mut crate::process::process::Process;
     }
     let thread = view.thread().cast::<u8>();
     if thread.is_null() {

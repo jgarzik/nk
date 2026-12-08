@@ -129,10 +129,18 @@ pub(crate) unsafe extern "C" fn MmCreateMdl(
     if size > MAX_MDL_BYTES {
         return core::ptr::null_mut();
     }
+    let Ok(size_i16) = i16::try_from(size) else {
+        return core::ptr::null_mut();
+    };
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "page offset masked with PAGE_SIZE - 1 (0xFFF) fits in u32"
+    )]
+    let byte_offset = (base as usize & (PAGE_SIZE - 1)) as u32;
     // SAFETY: `mdl` is writable for `MmSizeOfMdl(base, length)` bytes per caller contract.
     unsafe { (*mdl).Next = core::ptr::null_mut() };
     // SAFETY: `mdl` is writable per caller contract.
-    unsafe { (*mdl).Size = size as i16 };
+    unsafe { (*mdl).Size = size_i16 };
     // SAFETY: `mdl` is writable per caller contract.
     unsafe { (*mdl).MdlFlags = 0 };
     // SAFETY: `mdl` is writable per caller contract.
@@ -142,7 +150,7 @@ pub(crate) unsafe extern "C" fn MmCreateMdl(
     // SAFETY: `mdl` is writable per caller contract.
     unsafe { (*mdl).StartVa = (base as usize & !(PAGE_SIZE - 1)) as PVOID };
     // SAFETY: `mdl` is writable per caller contract.
-    unsafe { (*mdl).ByteOffset = (base as usize & (PAGE_SIZE - 1)) as u32 };
+    unsafe { (*mdl).ByteOffset = byte_offset };
     // SAFETY: `mdl` is writable per caller contract.
     unsafe { (*mdl).ByteCount = len32 };
     mdl
@@ -160,6 +168,14 @@ pub(crate) fn allocate_mdl(
     if size > MAX_MDL_BYTES {
         return core::ptr::null_mut();
     }
+    let Ok(size_i16) = i16::try_from(size) else {
+        return core::ptr::null_mut();
+    };
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "page offset masked with PAGE_SIZE - 1 (0xFFF) fits in u32"
+    )]
+    let byte_offset = (virtual_address & (PAGE_SIZE - 1)) as u32;
     // An MDL of up to seventeen pages is one of a fixed size, with
     // room for all seventeen, and says so in its flags: Windows takes
     // it from a list of such blocks. Its `Size` is still the buffer's
@@ -175,11 +191,11 @@ pub(crate) fn allocate_mdl(
         unsafe { (*mdl).MdlFlags = MDL_ALLOCATED_FIXED_SIZE };
     }
     // SAFETY: `mdl` is a fresh zeroed block of at least `size` bytes.
-    unsafe { (*mdl).Size = size as i16 };
+    unsafe { (*mdl).Size = size_i16 };
     // SAFETY: `mdl` is a fresh zeroed block of at least `size` bytes.
     unsafe { (*mdl).StartVa = (virtual_address & !(PAGE_SIZE - 1)) as PVOID };
     // SAFETY: `mdl` is a fresh zeroed block of at least `size` bytes.
-    unsafe { (*mdl).ByteOffset = (virtual_address & (PAGE_SIZE - 1)) as u32 };
+    unsafe { (*mdl).ByteOffset = byte_offset };
     // SAFETY: `mdl` is a fresh zeroed block of at least `size` bytes.
     unsafe { (*mdl).ByteCount = length };
     if let Some(view) = irp {
@@ -728,7 +744,14 @@ unsafe extern "C" fn nk_probe_and_lock_pages(
     };
     if let Err(status) = res {
         // SAFETY: `context` is the caller's live SEH dispatch context.
-        unsafe { seh::raise(context, status as u32, seh::EXCEPTION_NONCONTINUABLE, &[]) };
+        unsafe {
+            seh::raise(
+                context,
+                status.cast_unsigned(),
+                seh::EXCEPTION_NONCONTINUABLE,
+                &[],
+            )
+        };
     }
 }
 
@@ -801,7 +824,7 @@ pub(crate) unsafe extern "C" fn IoBuildPartialMdl(
         ));
     };
     // SAFETY: `target` is a live MDL per caller contract.
-    let target_size = unsafe { (*target).Size } as usize;
+    let target_size = usize::try_from(unsafe { (*target).Size }).unwrap_or(0);
     let room = target_size.saturating_sub(size_of::<MDL>()) / 8;
     if part.pages > room {
         debug::bugcheck(format_args!(
@@ -1075,28 +1098,35 @@ pub(crate) fn allocate_pages_for_mdl(
     if skip_bytes < 0 {
         return core::ptr::null_mut();
     }
-    let (skip, total) = (skip_bytes as u64, total_bytes.div_ceil(PAGE_SIZE));
+    let (skip, total) = (skip_bytes.cast_unsigned(), total_bytes.div_ceil(PAGE_SIZE));
     if skip != 0 && skip % page != 0 {
         return core::ptr::null_mut();
     }
-    let run = if skip == 0 { 1 } else { (skip / page) as usize };
+    let run = if skip == 0 {
+        1
+    } else {
+        crate::rt::usize_from_u64(skip / page)
+    };
     let within = Within::bytes(
-        memory::Pa::new(low_address as u64),
-        memory::Pa::new(high_address as u64),
+        memory::Pa::new(low_address.cast_unsigned()),
+        memory::Pa::new(high_address.cast_unsigned()),
         0,
         skip.max(page),
     );
     let (Some(within), Some(_)) = (within, protect::cache_type(cache_type)) else {
         return core::ptr::null_mut();
     };
-    if total == 0 || u32::try_from(total * PAGE_SIZE).is_err() {
+    let Ok(mdl_bytes) = u32::try_from(total * PAGE_SIZE) else {
+        return core::ptr::null_mut();
+    };
+    if total == 0 {
         return core::ptr::null_mut();
     }
     // A power of two is what the chunks flag is documented to require.
     if flags & MM_ALLOCATE_REQUIRE_CONTIGUOUS_CHUNKS != 0 && !skip.is_power_of_two() {
         return core::ptr::null_mut();
     }
-    let mdl = allocate_mdl(0, (total * PAGE_SIZE) as u32, false, None);
+    let mdl = allocate_mdl(0, mdl_bytes, false, None);
     if mdl.is_null() {
         return mdl;
     }
@@ -1527,7 +1557,7 @@ pub(crate) unsafe extern "C" fn MmProbeAndLockSelectedPages(
         raise_status(STATUS_INSUFFICIENT_RESOURCES);
     }
     for chunk in seg_bytes.as_chunks::<8>().0 {
-        segs.push(u64::from_le_bytes(*chunk) as usize);
+        segs.push(crate::rt::usize_from_u64(u64::from_le_bytes(*chunk)));
     }
     drop(seg_bytes);
     let mode = PreviousMode::from_raw(access_mode);
@@ -1692,6 +1722,10 @@ pub(crate) unsafe extern "C" fn MmAdvanceMdl(mdl: *mut MDL, number_of_bytes: u32
     let old_offset = unsafe { (*mdl).ByteOffset } as usize;
     let new_offset_total = old_offset + number_of_bytes as usize;
     let skip_pages = new_offset_total / PAGE_SIZE;
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "remainder modulo PAGE_SIZE (4096) fits in u32"
+    )]
     let rem_offset = (new_offset_total % PAGE_SIZE) as u32;
     let new_count = byte_count - number_of_bytes;
     // SAFETY: `mdl` is a live MDL per caller contract.

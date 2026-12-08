@@ -36,6 +36,10 @@ impl PciPorts {
     /// Read `width` bytes (1, 2 or 4) from byte `lane` of the register
     /// `address` selects.
     pub(crate) fn read(&mut self, address: u32, lane: u32, width: u8) -> u32 {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "PCI config byte lane is 0..=3 within a 32-bit register"
+        )]
         let port = DATA + lane as u16;
         // SAFETY: PC PCI config address port (`0xCF8`), exclusively borrowed via
         // `&mut self`; port access touches no memory.
@@ -76,6 +80,10 @@ impl PciPorts {
     /// Write `width` bytes of `value` to byte `lane` of the register
     /// `address` selects.
     pub(crate) fn write(&mut self, address: u32, lane: u32, width: u8, value: u32) {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "PCI config byte lane is 0..=3 within a 32-bit register"
+        )]
         let port = DATA + lane as u16;
         // SAFETY: PC PCI config address port (`0xCF8`), exclusively borrowed via
         // `&mut self`; port access touches no memory.
@@ -84,17 +92,27 @@ impl PciPorts {
         }
         match width {
             1 => {
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "8-bit PCI config write intentionally sends the low byte of value"
+                )]
+                let byte = value as u8;
                 // SAFETY: PC PCI config data port (`0xCFC..=0xCFF`), exclusively borrowed
                 // via `&mut self`; port access touches no memory.
                 unsafe {
-                    asm!("out dx, al", in("dx") port, in("al") value as u8, options(nomem, nostack));
+                    asm!("out dx, al", in("dx") port, in("al") byte, options(nomem, nostack));
                 }
             }
             2 => {
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "16-bit PCI config write intentionally sends the low 16 bits of value"
+                )]
+                let word = value as u16;
                 // SAFETY: PC PCI config data port (`0xCFC..=0xCFF`), exclusively borrowed
                 // via `&mut self`; port access touches no memory.
                 unsafe {
-                    asm!("out dx, ax", in("dx") port, in("ax") value as u16, options(nomem, nostack));
+                    asm!("out dx, ax", in("dx") port, in("ax") word, options(nomem, nostack));
                 }
             }
             _ => {
@@ -177,16 +195,30 @@ pub(crate) unsafe fn port_read(port: u16, bytes: u32) -> Option<u32> {
 /// As [`port_read`], for a write.
 pub(crate) unsafe fn port_write(port: u16, bytes: u32, value: u32) -> bool {
     match bytes {
-        // SAFETY: caller guarantees writing `port` has no memory-safety effect;
-        // port access touches no memory.
-        1 => unsafe {
-            asm!("out dx, al", in("dx") port, in("al") value as u8, options(nomem, nostack));
-        },
-        // SAFETY: caller guarantees writing `port` has no memory-safety effect;
-        // port access touches no memory.
-        2 => unsafe {
-            asm!("out dx, ax", in("dx") port, in("ax") value as u16, options(nomem, nostack));
-        },
+        1 => {
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "8-bit port write intentionally sends the low byte of value"
+            )]
+            let byte = value as u8;
+            // SAFETY: caller guarantees writing `port` has no memory-safety effect;
+            // port access touches no memory.
+            unsafe {
+                asm!("out dx, al", in("dx") port, in("al") byte, options(nomem, nostack));
+            }
+        }
+        2 => {
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "16-bit port write intentionally sends the low 16 bits of value"
+            )]
+            let word = value as u16;
+            // SAFETY: caller guarantees writing `port` has no memory-safety effect;
+            // port access touches no memory.
+            unsafe {
+                asm!("out dx, ax", in("dx") port, in("ax") word, options(nomem, nostack));
+            }
+        }
         // SAFETY: caller guarantees writing `port` has no memory-safety effect;
         // port access touches no memory.
         4 => unsafe {

@@ -82,12 +82,17 @@ pub(super) fn rdmsr(msr: u32) -> u64 {
 }
 
 pub(super) fn wrmsr(msr: u32, value: u64) {
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "wrmsr takes the low 32 bits of the 64-bit MSR value in EAX"
+    )]
+    let lo = value as u32;
     // SAFETY: as `rdmsr`; values written are valid for the target MSR.
     unsafe {
         core::arch::asm!(
             "wrmsr",
             in("ecx") msr,
-            in("eax") value as u32,
+            in("eax") lo,
             in("edx") (value >> 32) as u32,
             // Not `nomem`: MSR writes act as a compiler barrier.
             options(nostack),
@@ -102,6 +107,11 @@ pub(super) fn wrmsr(msr: u32, value: u64) {
 /// Emit `mfence; lfence` so remote CPUs receiving the IPI observe all stores
 /// published before this call (e.g. `ke::ipi` payloads, TLB/PTE updates).
 fn wrmsr_ordered(msr: u32, value: u64) {
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "wrmsr takes the low 32 bits of the 64-bit MSR value in EAX"
+    )]
+    let lo = value as u32;
     // SAFETY: `mfence; lfence` orders prior normal stores before the x2APIC
     // `wrmsr`; `msr` and `value` are valid x2APIC ICR/SELF_IPI operands.
     unsafe {
@@ -110,7 +120,7 @@ fn wrmsr_ordered(msr: u32, value: u64) {
             "lfence",
             "wrmsr",
             in("ecx") msr,
-            in("eax") value as u32,
+            in("eax") lo,
             in("edx") (value >> 32) as u32,
             options(nostack),
         );
@@ -119,6 +129,10 @@ fn wrmsr_ordered(msr: u32, value: u64) {
 
 fn read(reg: u32) -> u32 {
     match *MODE.get() {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "x2APIC general registers are 32-bit values in the low half of the 64-bit MSR"
+        )]
         Mode::X2Apic => rdmsr(x2apic_msr(reg)) as u32,
         Mode::XApic(mmio) => mmio.read32(reg as usize),
     }

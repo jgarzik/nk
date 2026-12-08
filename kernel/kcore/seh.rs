@@ -1030,10 +1030,13 @@ fn frame_of(
         offset,
         error,
     };
+    let Ok(rva) = u32::try_from(offset) else {
+        return Err(WalkError::NoEntry { module, offset });
+    };
     let step = frames::step(
         view.bytes(),
         module.pdata,
-        offset as u32,
+        rva,
         &regs,
         !interrupted,
         &mut read,
@@ -1395,7 +1398,7 @@ fn next_scope_entry(
         ));
     };
     let image_len = view.bytes().len();
-    let off = (address - view.module().base) as usize;
+    let off = crate::rt::usize_from_u64(address - view.module().base);
     Ok(scope::next(&view.bytes()[off..], pc, phase, index)?
         .map(|(idx, action)| (idx, action, image_len)))
 }
@@ -1533,7 +1536,14 @@ pub(crate) unsafe extern "C" fn __C_specific_handler(
             // call would have left its result.
             // SAFETY: this frame's function is on the stack beneath,
             // and `target_addr` lies within the image's bounds.
-            unsafe { unwind(frame, target_addr, record, code as i32 as u64) }
+            unsafe {
+                unwind(
+                    frame,
+                    target_addr,
+                    record,
+                    i64::from(code.cast_signed()).cast_unsigned(),
+                )
+            }
         }
     }
 }
@@ -1548,7 +1558,7 @@ fn new_record(code: u32, flags: u32, address: u64, parameters: &[u64]) -> EXCEPT
         ExceptionFlags: flags,
         ExceptionRecord: core::ptr::null_mut(),
         ExceptionAddress: address as *mut c_void,
-        NumberParameters: n as u32,
+        NumberParameters: u32::try_from(n).unwrap_or(u32::MAX),
         __unusedAlignment: 0,
         ExceptionInformation: information,
     }
@@ -1628,6 +1638,10 @@ impl fmt::Display for FaultStop {
             level,
             ..
         } = *self;
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "bugcheck summary intentionally formats the low 32 bits of the faulting address"
+        )]
         let low = address as u32;
         match self.verdict {
             MemoryFault::KernelAddress => {
@@ -1721,7 +1735,7 @@ unsafe fn unhandled(
     let ctx_ref = unsafe { &*context };
     let (pc, sp) = (cpu::pc(ctx_ref), cpu::sp(ctx_ref));
     let code = record.ExceptionCode;
-    let extended = i64::from(code as i32) as u64;
+    let extended = i64::from(code.cast_signed()).cast_unsigned();
     // Windows widens the code with its sign for two of the three.
     let (number, name, first) = match how {
         Unhandled::SystemService => (0x3Bu32, "SYSTEM_SERVICE_EXCEPTION", u64::from(code)),
@@ -1802,7 +1816,8 @@ unsafe extern "C" fn nk_rtl_raise_exception(
         Some(mut r) => {
             r.ExceptionAddress = caller_pc as *mut c_void;
             if r.NumberParameters as usize > EXCEPTION_MAXIMUM_PARAMETERS {
-                r.NumberParameters = EXCEPTION_MAXIMUM_PARAMETERS as u32;
+                r.NumberParameters =
+                    u32::try_from(EXCEPTION_MAXIMUM_PARAMETERS).unwrap_or(u32::MAX);
             }
             r
         }
@@ -1839,7 +1854,8 @@ unsafe extern "C" fn nk_raise_datatype_misalignment(
 }
 
 /// `MmUserProbeAddress`: the first address beyond user space.
-const USER_PROBE_ADDRESS: usize = crate::memory::user::USER_PROBE_ADDRESS as usize;
+const USER_PROBE_ADDRESS: usize =
+    crate::rt::usize_from_u64(crate::memory::user::USER_PROBE_ADDRESS);
 
 /// The checks `ProbeForRead` and `ProbeForWrite` share. A range of no
 /// bytes passes whatever it is. Alignment is looked at first, returning

@@ -332,8 +332,9 @@ pub(crate) unsafe extern "C" fn IoEnumerateRegisteredFiltersList(
         }
         out
     };
+    let count = u32::try_from(drivers.len()).unwrap_or(u32::MAX);
     // SAFETY: per the contract.
-    unsafe { actual_count.write_unaligned(drivers.len() as u32) };
+    unsafe { actual_count.write_unaligned(count) };
     let capacity = (list_size as usize) / size_of::<*mut DRIVER_OBJECT>();
     if driver_list.is_null() || capacity < drivers.len() {
         return if drivers.is_empty() {
@@ -562,17 +563,23 @@ unsafe fn mount_locked(real: *mut DEVICE_OBJECT, allow_raw: bool) -> NTSTATUS {
                 status = answer;
                 trace(format_args!(
                     "{real:p}: file system {cdo:p} answered {:#x}",
-                    answer as u32
+                    answer.cast_unsigned()
                 ));
                 let changed = DATABASE.lock().changes != changes;
-                match rules::next(answer as u32, information, changed, allow_raw, last) {
+                match rules::next(
+                    answer.cast_unsigned(),
+                    information,
+                    changed,
+                    allow_raw,
+                    last,
+                ) {
                     Next::Mounted => Step::Mounted,
                     Next::LoadFileSystem => {
                         // SAFETY: `cdo` is counted by `cdo_guard`.
                         let load_status = unsafe { load_file_system(cdo) };
                         trace(format_args!(
                             "{real:p}: recognizer {cdo:p} load_file_system -> {:#x}",
-                            load_status as u32
+                            load_status.cast_unsigned()
                         ));
                         if nt_success(load_status) || DATABASE.lock().changes != changes {
                             Step::Continue(0)

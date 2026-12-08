@@ -170,10 +170,13 @@ fn memory_map() -> impl Iterator<Item = MemRegion> {
     // loader-reserved memory, reachable through the direct map and never
     // written again.
     let map: crate::foreign::ForeignSlice<'static, u8> = unsafe {
-        crate::foreign::ForeignSlice::from_raw(phys_to_virt(bm.mmap_phys), bm.mmap_len as usize)
+        crate::foreign::ForeignSlice::from_raw(
+            phys_to_virt(bm.mmap_phys),
+            crate::rt::usize_from_u64(bm.mmap_len),
+        )
     }
     .unwrap_or_else(crate::foreign::ForeignSlice::empty);
-    nk_bootinfo::regions_source(map, bm.mmap_desc_size as usize)
+    nk_bootinfo::regions_source(map, crate::rt::usize_from_u64(bm.mmap_desc_size))
 }
 
 /// The memory firmware's runtime services use, code and data: what the
@@ -414,7 +417,7 @@ impl TlbBatch {
     #[inline]
     pub(crate) fn flush(&mut self) {
         if self.enabled && self.hi > self.lo {
-            let pages = ((self.hi - self.lo) / PAGE_SIZE as u64) as usize;
+            let pages = crate::rt::usize_from_u64((self.hi - self.lo) / PAGE_SIZE as u64);
             crate::arch::flush_tlb_range(self.lo, pages);
         }
         self.lo = u64::MAX;
@@ -502,10 +505,12 @@ pub(crate) extern "C" fn MmGetPhysicalMemoryRangesEx(_flags: u32) -> *mut Physic
 /// is actively mapped in system I/O space (imported by `dxgmms1.sys` / `dxgmms2.sys`).
 #[allow(non_snake_case)]
 pub(crate) extern "C" fn MmIsIoSpaceActive(start_address: i64, number_of_bytes: usize) -> u8 {
-    if start_address < 0 || number_of_bytes == 0 {
+    if number_of_bytes == 0 {
         return 0;
     }
-    let start = start_address as u64;
+    let Ok(start) = u64::try_from(start_address) else {
+        return 0;
+    };
     let Some(end) = start.checked_add(number_of_bytes as u64) else {
         return 0;
     };
@@ -571,7 +576,7 @@ pub(crate) fn load_system_image(
             Ok(res) => res,
             Err(e) => return (e.status(), core::ptr::null_mut(), core::ptr::null_mut()),
         };
-        let base = core::ptr::with_exposed_provenance_mut(image.base as usize);
+        let base = core::ptr::with_exposed_provenance_mut(crate::rt::usize_from_u64(image.base));
         if already_in_session {
             return (STATUS_IMAGE_ALREADY_LOADED, core::ptr::null_mut(), base);
         }
@@ -584,7 +589,7 @@ pub(crate) fn load_system_image(
         return (STATUS_SUCCESS, section, base);
     }
     if let Some(existing) = crate::loader::module_named(&reg_name) {
-        let base = core::ptr::with_exposed_provenance_mut(existing.base as usize);
+        let base = core::ptr::with_exposed_provenance_mut(crate::rt::usize_from_u64(existing.base));
         return (STATUS_IMAGE_ALREADY_LOADED, core::ptr::null_mut(), base);
     }
     let Some(bytes) = crate::loader::read_system_image_bytes(&path) else {
@@ -598,7 +603,7 @@ pub(crate) fn load_system_image(
         Ok(img) => img,
         Err(e) => return (e.status(), core::ptr::null_mut(), core::ptr::null_mut()),
     };
-    let base = core::ptr::with_exposed_provenance_mut(image.base as usize);
+    let base = core::ptr::with_exposed_provenance_mut(crate::rt::usize_from_u64(image.base));
     let section = if want_section {
         alloc::boxed::Box::into_raw(alloc::boxed::Box::new(image)).cast()
     } else {

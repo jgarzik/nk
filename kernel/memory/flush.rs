@@ -356,9 +356,10 @@ fn flush_subsection(
                 };
                 let frames = &frames_buf[..nframes];
                 let status = write(ca, file, first_page, view_va, start, frames, mdl);
-                let bytes = (frames.len() * PAGE_SIZE) as u64;
+                let bytes_usize = frames.len() * PAGE_SIZE;
+                let bytes = bytes_usize as u64;
                 if !nt_error(status) {
-                    result.Information += bytes as usize;
+                    result.Information += bytes_usize;
                 } else if frames.len() > 1 && rule::is_retry_status(status, bytes) {
                     alone_until = start + frames.len();
                     j = start;
@@ -575,7 +576,7 @@ pub(crate) unsafe extern "C" fn MmCanFileBeTruncated(
     // SAFETY: `sop` is null or a live `SECTION_OBJECT_POINTERS` per caller contract.
     let sop = unsafe { Sop::from_driver(sop) };
     // SAFETY: `new_size` is null or readable per caller contract.
-    let size = unsafe { new_size.as_ref() }.map(|&s| s as u64);
+    let size = unsafe { new_size.as_ref() }.map(|&s| s.cast_unsigned());
     let Some(sop) = sop else {
         return 1;
     };
@@ -738,7 +739,7 @@ pub(crate) fn only_system_cache_views(sop: Sop) -> bool {
 /// Frames the allocator can hand out now: free, or on standby.
 pub(crate) fn available_pages() -> usize {
     let [free, standby, _, _] = pfn::counts();
-    (free + standby) as usize
+    crate::rt::usize_from_u64(free + standby)
 }
 
 #[cfg(feature = "selftest")]

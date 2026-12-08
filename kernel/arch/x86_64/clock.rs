@@ -18,7 +18,17 @@ const SAMPLES: usize = 3;
 /// Window length in milliseconds for each calibration sample (3 x 20 ms = 60 ms).
 const WINDOW_MS: u64 = 20;
 /// PM timer ticks in one calibration window (20 ms).
-const PM_WINDOW: u32 = (PM_TIMER_HZ / (1000 / WINDOW_MS)) as u32;
+const PM_WINDOW: u32 = {
+    const TICKS: u64 = PM_TIMER_HZ / (1000 / WINDOW_MS);
+    const { assert!(TICKS <= u32::MAX as u64) };
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "PM_TIMER_HZ / (1000 / WINDOW_MS) is compile-time asserted to fit in u32"
+    )]
+    {
+        TICKS as u32
+    }
+};
 
 const HPET_PAGE: usize = 4096;
 const HPET_CAPABILITIES: usize = 0x00;
@@ -34,7 +44,7 @@ fn hpet_delta(now: u64, start: u64, is_64bit: bool) -> u64 {
     if is_64bit {
         now.wrapping_sub(start)
     } else {
-        u64::from((now as u32).wrapping_sub(start as u32))
+        now.wrapping_sub(start) & u64::from(u32::MAX)
     }
 }
 
@@ -157,11 +167,11 @@ fn calibrate_via_hpet(hpet_pa: u64) -> Result<u64, &'static str> {
         regs.write64(HPET_CONFIGURATION, was_cfg | HPET_ENABLE);
     }
     // 20 ms = 20_000_000_000_000 fs.
-    let target_ticks =
-        (u128::from(WINDOW_MS) * 1_000_000_000_000u128 / u128::from(period_fs)).max(1) as u64;
+    const WINDOW_FS: u64 = WINDOW_MS * 1_000_000_000_000;
+    let target_ticks = (WINDOW_FS / period_fs).max(1);
     let read_counter = || -> u64 {
         let v = regs.read64(HPET_COUNTER);
-        if is_64bit { v } else { u64::from(v as u32) }
+        if is_64bit { v } else { v & u64::from(u32::MAX) }
     };
     let mut tsc_samples = [0u64; SAMPLES];
     let mut apic_samples = [0u64; SAMPLES];

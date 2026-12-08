@@ -458,6 +458,10 @@ pub(crate) unsafe extern "C" fn parse_device(
     unsafe { sec_ctx_ptr.write(sec_ctx_val) };
     let sec_ctx_addr = sec_ctx_ptr as u64;
     let options = create_options(request.disposition, request.create_options);
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "IO_STACK_LOCATION.Parameters.Create.ShareAccess is a 16-bit USHORT taking the low 16 bits"
+    )]
     let share = request.share_access as u16;
     let pipe_ptr = ctx.wrapping_byte_add(core::mem::offset_of!(CreateContext, pipe));
     let mailslot_ptr = ctx.wrapping_byte_add(core::mem::offset_of!(CreateContext, mailslot));
@@ -471,7 +475,10 @@ pub(crate) unsafe extern "C" fn parse_device(
             create_pipe_parameters(sec_ctx_addr, options, share, mailslot_ptr as u64),
         ),
         Kind::File => {
-            let ea_len = extra.ea_buffer.as_ref().map_or(0, |b| b.len() as u32);
+            let ea_len = extra
+                .ea_buffer
+                .as_ref()
+                .map_or(0, |b| u32::try_from(b.len()).unwrap_or(u32::MAX));
             (
                 IRP_MJ_CREATE,
                 create_parameters(sec_ctx_addr, options, extra.file_attributes, share, ea_len),
@@ -481,10 +488,20 @@ pub(crate) unsafe extern "C" fn parse_device(
     // Disarm `PoolBox` drop across `call_driver` so an SEH unwind while a
     // driver still holds the create IRP leaves `CreateContext` pinned in pool.
     let ctx_raw = ctx_box.into_raw();
+    const FILE_OBJECT_SIZE: i16 = {
+        const { assert!(size_of::<FILE_OBJECT>() <= i16::MAX as usize) };
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "size_of::<FILE_OBJECT>() is compile-time asserted to fit in i16"
+        )]
+        {
+            size_of::<FILE_OBJECT>() as i16
+        }
+    };
     // SAFETY: `file` is a fresh zeroed `FILE_OBJECT` exclusively owned before dispatch.
     unsafe { (*file).Type = IO_TYPE_FILE };
     // SAFETY: `file` is a fresh zeroed `FILE_OBJECT` exclusively owned before dispatch.
-    unsafe { (*file).Size = size_of::<FILE_OBJECT>() as i16 };
+    unsafe { (*file).Size = FILE_OBJECT_SIZE };
     // SAFETY: `file` is a fresh zeroed `FILE_OBJECT` exclusively owned before dispatch.
     unsafe { (*file).DeviceObject = device };
     // SAFETY: `file` is a fresh zeroed `FILE_OBJECT` exclusively owned before dispatch.
@@ -557,7 +574,7 @@ pub(crate) unsafe extern "C" fn parse_device(
         unsafe { self::request(file, major, parameters) }.and_then(|irp| {
             let view = irp.as_view();
             view.set_flags(IRP_CREATE_OPERATION | IRP_SYNCHRONOUS_API | IRP_DEFER_IO_COMPLETION);
-            view.set_overlay(0, extra.allocation_size as u64);
+            view.set_overlay(0, extra.allocation_size.cast_unsigned());
             if extra.ecp_list != 0 {
                 let ecp_ptr = core::ptr::with_exposed_provenance_mut(extra.ecp_list);
                 // SAFETY: caller's `ecp_list` stays live across the create IRP.

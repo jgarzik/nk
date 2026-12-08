@@ -130,7 +130,7 @@ fn shutdown_file_systems() {
             unsafe { stack::send_synchronous(device, IRP_MJ_SHUTDOWN, 0, [0; 4], None) };
         super::fs::trace(format_args!(
             "file system {device:p} shut down: {:#x}",
-            status as u32
+            status.cast_unsigned()
         ));
         // SAFETY: as above.
         unsafe { super::device::dereference(device) };
@@ -175,7 +175,7 @@ pub(crate) fn shutdown_system() {
             if !nt_success(status) {
                 kprintln!(
                     "io: a device's shutdown request failed: {:#010x}",
-                    status as u32
+                    status.cast_unsigned()
                 );
             }
             // SAFETY: as above.

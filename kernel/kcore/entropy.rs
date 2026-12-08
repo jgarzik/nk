@@ -158,6 +158,10 @@ impl Timing {
                 .is_ok()
             {
                 let state = self.get();
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "entropy mixing intentionally takes the low 32 bits of the hardware counter"
+                )]
                 let time = arch::counter() as u32;
                 // SAFETY: exclusive ownership while `gate == GATE_RECORDING`
                 // with interrupts masked on this processor.

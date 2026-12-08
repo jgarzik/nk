@@ -285,7 +285,7 @@ pub(crate) unsafe extern "C" fn KeInitializeQueue(queue: *mut KQUEUE, count: u32
         .wrapping_byte_add(core::mem::offset_of!(KQUEUE, MaximumCount))
         .cast::<u32>();
     let max_count = if count == 0 {
-        super::smp::online_count().max(1) as u32
+        u32::try_from(super::smp::online_count().max(1)).unwrap_or(u32::MAX)
     } else {
         count
     };
@@ -293,8 +293,14 @@ pub(crate) unsafe extern "C" fn KeInitializeQueue(queue: *mut KQUEUE, count: u32
     unsafe { (*queue).Header.Type.store(QUEUE_OBJECT, Ordering::Relaxed) };
     // SAFETY: caller guarantees `queue` points to writable `KQUEUE` storage.
     unsafe { ctrl_slot.write(0) };
+    const { assert!(size_of::<KQUEUE>() / 4 <= u8::MAX as usize) };
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "KQUEUE dword size asserted <= u8::MAX"
+    )]
+    let hand_size = (size_of::<KQUEUE>() / 4) as u8;
     // SAFETY: caller guarantees `queue` points to writable `KQUEUE` storage.
-    unsafe { hand_slot.write((size_of::<KQUEUE>() / 4) as u8) };
+    unsafe { hand_slot.write(hand_size) };
     // SAFETY: caller guarantees `queue` points to writable `KQUEUE` storage.
     unsafe { (*queue).Header.TimerMiscFlags.store(0, Ordering::Relaxed) };
     // SAFETY: caller guarantees `queue` points to writable `KQUEUE` storage.

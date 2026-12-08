@@ -59,13 +59,16 @@ pub(crate) unsafe extern "C" fn IoAllocateErrorLogEntry(
     let Some(total) = error_log_allocation(entry_size) else {
         return core::ptr::null_mut();
     };
-    if OUTSTANDING.fetch_add(total as u32, Ordering::AcqRel) > ERROR_LOG_OUTSTANDING_LIMIT {
-        OUTSTANDING.fetch_sub(total as u32, Ordering::AcqRel);
+    let (Ok(total_i16), Ok(total_u32)) = (i16::try_from(total), u32::try_from(total)) else {
+        return core::ptr::null_mut();
+    };
+    if OUTSTANDING.fetch_add(total_u32, Ordering::AcqRel) > ERROR_LOG_OUTSTANDING_LIMIT {
+        OUTSTANDING.fetch_sub(total_u32, Ordering::AcqRel);
         return core::ptr::null_mut();
     }
     let entry = pool::alloc_zeroed(total, TAG).cast::<ERROR_LOG_ENTRY>();
     if entry.is_null() {
-        OUTSTANDING.fetch_sub(total as u32, Ordering::AcqRel);
+        OUTSTANDING.fetch_sub(total_u32, Ordering::AcqRel);
         return core::ptr::null_mut();
     }
     if !device.is_null() {
@@ -79,7 +82,7 @@ pub(crate) unsafe extern "C" fn IoAllocateErrorLogEntry(
     // SAFETY: `entry` is a fresh zeroed block of `total` bytes.
     unsafe { (*entry).Type = IO_TYPE_ERROR_LOG };
     // SAFETY: `entry` is a fresh zeroed block of `total` bytes.
-    unsafe { (*entry).Size = total as i16 };
+    unsafe { (*entry).Size = total_i16 };
     // SAFETY: `entry` is a fresh zeroed block of `total` bytes.
     unsafe { (*entry).DeviceObject = device };
     // SAFETY: `entry` is a fresh zeroed block of `total` bytes.
@@ -165,9 +168,9 @@ pub(crate) unsafe extern "C" fn IoWriteErrorLogEntry(packet: *mut c_void) {
         unsafe { text(dev_name) }
     };
     // SAFETY: `packet_ptr` points to the driver-filled `IO_ERROR_LOG_PACKET`.
-    let error_code = unsafe { (*packet_ptr).ErrorCode } as u32;
+    let error_code = unsafe { (*packet_ptr).ErrorCode }.cast_unsigned();
     // SAFETY: `packet_ptr` points to the driver-filled `IO_ERROR_LOG_PACKET`.
-    let final_status = unsafe { (*packet_ptr).FinalStatus } as u32;
+    let final_status = unsafe { (*packet_ptr).FinalStatus }.cast_unsigned();
     // SAFETY: `packet_ptr` points to the driver-filled `IO_ERROR_LOG_PACKET`.
     let unique_error = unsafe { (*packet_ptr).UniqueErrorValue };
     // SAFETY: `packet_ptr` points to the driver-filled `IO_ERROR_LOG_PACKET`.
@@ -184,7 +187,7 @@ pub(crate) unsafe extern "C" fn IoWriteErrorLogEntry(packet: *mut c_void) {
         },
     );
     // SAFETY: `entry` is a verified live `ERROR_LOG_ENTRY`.
-    let total = unsafe { (*entry).Size } as u32;
+    let total = u32::try_from(unsafe { (*entry).Size }).unwrap_or(0);
     // SAFETY: `entry` is uniquely owned and being retired.
     unsafe { (*entry).Type = 0 };
     if !device.is_null() {
@@ -226,7 +229,7 @@ pub(crate) unsafe extern "C" fn IoFreeErrorLogEntry(packet: *mut c_void) {
     // SAFETY: `entry` is a verified live `ERROR_LOG_ENTRY`.
     let driver = unsafe { (*entry).DriverObject };
     // SAFETY: `entry` is a verified live `ERROR_LOG_ENTRY`.
-    let total = unsafe { (*entry).Size } as u32;
+    let total = u32::try_from(unsafe { (*entry).Size }).unwrap_or(0);
     // SAFETY: `entry` is uniquely owned and being freed.
     unsafe { (*entry).Type = 0 };
     if !device.is_null() {

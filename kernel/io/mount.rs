@@ -323,10 +323,20 @@ pub(crate) unsafe fn dismount_raw(vpb: *mut VPB) -> NTSTATUS {
         if let Some(real_dev) = real_dev
             && real_dev.vpb() == vpb
         {
+            const VPB_SIZE: i16 = {
+                const { assert!(size_of::<VPB>() <= i16::MAX as usize) };
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "size_of::<VPB>() is compile-time asserted to fit in i16"
+                )]
+                {
+                    size_of::<VPB>() as i16
+                }
+            };
             // SAFETY: `fresh` is a fresh zeroed `VPB` pool allocation.
             unsafe { (*fresh).Type = IO_TYPE_VPB };
             // SAFETY: `fresh` is a fresh zeroed `VPB` pool allocation.
-            unsafe { (*fresh).Size = size_of::<VPB>() as i16 };
+            unsafe { (*fresh).Size = VPB_SIZE };
             // SAFETY: `fresh` is a fresh zeroed `VPB` pool allocation.
             unsafe { (*fresh).RealDevice = real };
             // SAFETY: `fresh` is an initialized `VPB` and `VPB_LOCK` serializes `Vpb` swap.
@@ -524,10 +534,20 @@ pub(crate) unsafe extern "C" fn IoVerifyVolume(
                     if !fresh.is_null() && current_vpb == vpb {
                         // SAFETY: `current_vpb` is live under `VPB_LOCK`.
                         unsafe { (*current_vpb).Flags |= VPB_REMOVE_PENDING };
+                        const VPB_SIZE: i16 = {
+                            const { assert!(size_of::<VPB>() <= i16::MAX as usize) };
+                            #[expect(
+                                clippy::cast_possible_truncation,
+                                reason = "size_of::<VPB>() is compile-time asserted to fit in i16"
+                            )]
+                            {
+                                size_of::<VPB>() as i16
+                            }
+                        };
                         // SAFETY: `fresh` is a fresh zeroed `VPB` pool allocation.
                         unsafe { (*fresh).Type = IO_TYPE_VPB };
                         // SAFETY: `fresh` is a fresh zeroed `VPB` pool allocation.
-                        unsafe { (*fresh).Size = size_of::<VPB>() as i16 };
+                        unsafe { (*fresh).Size = VPB_SIZE };
                         // SAFETY: `fresh` is a fresh zeroed `VPB` pool allocation.
                         unsafe { (*fresh).RealDevice = device };
                         // SAFETY: `fresh` is an initialized `VPB` and `VPB_LOCK` serializes `Vpb` swap.

@@ -524,7 +524,8 @@ pub(crate) fn cpu_description() -> (alloc::string::String, alloc::string::String
         _ => "ARM",
     };
     let ident = alloc::format!("ARMv8 (64-bit) Family {variant} Model {part:x} Revision {rev}");
-    let mhz = (crate::kcore::time::frequency() / 1_000_000).clamp(1, u64::from(u32::MAX)) as u32;
+    let mhz =
+        u32::try_from((crate::kcore::time::frequency() / 1_000_000).max(1)).unwrap_or(u32::MAX);
     (ident, alloc::string::String::from(vendor), mhz)
 }
 
@@ -833,7 +834,7 @@ pub(crate) const DMA_NEEDS_UNCACHED_COMMON: bool = true;
 /// adjacent allocations).
 #[inline]
 pub(crate) fn dma_alignment() -> u32 {
-    dcache_line_size() as u32
+    u32::try_from(dcache_line_size()).unwrap_or(u32::MAX)
 }
 
 /// Architecture cache maintenance for DMA transfers over physical RAM on ARM64:

@@ -721,7 +721,10 @@ fn allocate_vm(
                     inner.uncharge_commit(to_charge.saturating_sub(newly_committed));
                     inner.add_vad_committed_pages(start, newly_committed);
                     if flushed && va > start {
-                        arch::flush_tlb_range(start, ((va - start) / PAGE_SIZE as u64) as usize);
+                        arch::flush_tlb_range(
+                            start,
+                            crate::rt::usize_from_u64((va - start) / PAGE_SIZE as u64),
+                        );
                     }
                     return Err(STATUS_INSUFFICIENT_RESOURCES);
                 }
@@ -736,7 +739,7 @@ fn allocate_vm(
                         if flushed && va > start {
                             arch::flush_tlb_range(
                                 start,
-                                ((va - start) / PAGE_SIZE as u64) as usize,
+                                crate::rt::usize_from_u64((va - start) / PAGE_SIZE as u64),
                             );
                         }
                         return Err(st);
@@ -750,7 +753,10 @@ fn allocate_vm(
         }
         inner.add_vad_committed_pages(start, newly_committed);
         if flushed {
-            arch::flush_tlb_range(start, ((end - start) / PAGE_SIZE as u64) as usize);
+            arch::flush_tlb_range(
+                start,
+                crate::rt::usize_from_u64((end - start) / PAGE_SIZE as u64),
+            );
         }
         return Ok((start, end - start));
     }
@@ -886,7 +892,7 @@ pub(crate) fn allocate_virtual_memory(
         }
     };
     base_out.write(UserVa::from_u64(out_base))?;
-    size_out.write(out_size as usize)?;
+    size_out.write(crate::rt::usize_from_u64(out_size))?;
     Ok(NtSuccess::SUCCESS)
 }
 
@@ -930,7 +936,7 @@ pub(crate) fn allocate_virtual_memory_ex<'s>(
                 // single captured `param` snapshot.
                 let req = unsafe {
                     UserIn::<MEM_ADDRESS_REQUIREMENTS>::new(
-                        core::ptr::with_exposed_provenance(param.Value as usize),
+                        core::ptr::with_exposed_provenance(crate::rt::usize_from_u64(param.Value)),
                         rq,
                     )
                 }
@@ -974,7 +980,7 @@ pub(crate) fn allocate_virtual_memory_ex<'s>(
         }
     };
     base_out.write(UserVa::from_u64(out_base))?;
-    size_out.write(out_size as usize)?;
+    size_out.write(crate::rt::usize_from_u64(out_size))?;
     Ok(NtSuccess::SUCCESS)
 }
 
@@ -1118,7 +1124,7 @@ pub(crate) fn free_virtual_memory(
     let target = TargetProcess::resolve::<process::ProcessVmOperation>(rq, process_handle)?;
     let (out_base, out_size) = free_vm(&target, req_base, req_size, free_type)?;
     base_out.write(UserVa::from_u64(out_base))?;
-    size_out.write(out_size as usize)?;
+    size_out.write(crate::rt::usize_from_u64(out_size))?;
     Ok(NtSuccess::SUCCESS)
 }
 
@@ -1334,7 +1340,10 @@ pub(crate) fn protect_virtual_memory(
             Ok(v) => v,
             Err(st) => {
                 if flushed && va > start {
-                    arch::flush_tlb_range(start, ((va - start) / PAGE_SIZE as u64) as usize);
+                    arch::flush_tlb_range(
+                        start,
+                        crate::rt::usize_from_u64((va - start) / PAGE_SIZE as u64),
+                    );
                 }
                 return Err(st.into());
             }
@@ -1346,12 +1355,15 @@ pub(crate) fn protect_virtual_memory(
         va += PAGE_SIZE as u64;
     }
     if flushed {
-        arch::flush_tlb_range(start, ((end - start) / PAGE_SIZE as u64) as usize);
+        arch::flush_tlb_range(
+            start,
+            crate::rt::usize_from_u64((end - start) / PAGE_SIZE as u64),
+        );
     }
     drop(inner);
 
     base_out.write(UserVa::from_u64(start))?;
-    size_out.write((end - start) as usize)?;
+    size_out.write(crate::rt::usize_from_u64(end - start))?;
     old_protect.write(first_old)?;
     Ok(NtSuccess::SUCCESS)
 }
@@ -1600,9 +1612,14 @@ pub(crate) fn query_virtual_memory(
             else {
                 return Err(nk_ntabi::nt_err!(STATUS_ACCESS_VIOLATION));
             };
+            let (Ok(us_len), Ok(us_max_len)) =
+                (u16::try_from(byte_len), u16::try_from(byte_len + 2))
+            else {
+                return Err(nk_ntabi::nt_err!(STATUS_BUFFER_OVERFLOW));
+            };
             let hdr = nk_ntabi::io::UNICODE_STRING {
-                Length: byte_len as u16,
-                MaximumLength: (byte_len + 2) as u16,
+                Length: us_len,
+                MaximumLength: us_max_len,
                 Buffer: core::ptr::with_exposed_provenance_mut(buf_va),
             };
             let mut out = memory_information.into_out();
@@ -1701,7 +1718,7 @@ fn lock_or_unlock_range(
             if inner.torn_down {
                 return Err(nk_ntabi::nt_err!(STATUS_PROCESS_IS_TERMINATING));
             }
-            let pages_req = ((end - start) / PAGE_SIZE as u64) as usize;
+            let pages_req = crate::rt::usize_from_u64((end - start) / PAGE_SIZE as u64);
             if pages_req > max_locked {
                 return Err(nk_ntabi::nt_err!(STATUS_WORKING_SET_QUOTA));
             }
@@ -1722,7 +1739,7 @@ fn lock_or_unlock_range(
                 if inner.torn_down {
                     return Err(nk_ntabi::nt_err!(STATUS_PROCESS_IS_TERMINATING));
                 }
-                let pages_req = ((end - start) / PAGE_SIZE as u64) as usize;
+                let pages_req = crate::rt::usize_from_u64((end - start) / PAGE_SIZE as u64);
                 let already_locked = inner.locked_pages.range(start..end).count();
                 let new_entries = pages_req.saturating_sub(already_locked);
                 if inner.locked_pages.len().saturating_add(new_entries) > max_locked {
@@ -1835,7 +1852,7 @@ fn lock_or_unlock_range(
     }
 
     base_out.write(UserVa::from_u64(start))?;
-    size_out.write((end - start) as usize)?;
+    size_out.write(crate::rt::usize_from_u64(end - start))?;
     Ok(NtSuccess::SUCCESS)
 }
 
@@ -1993,7 +2010,13 @@ pub(crate) fn get_write_watch(
         user_address_array.write_at::<UserVa>(i * size_of::<UserVa>(), UserVa::from_u64(addr))?;
     }
     entries_in_user_address_array.write(collected.len())?;
-    granularity.write(PAGE_SIZE as u32)?;
+    const { assert!(PAGE_SIZE <= u32::MAX as usize) };
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "PAGE_SIZE (4096) fits in u32 (compile-time asserted)"
+    )]
+    let page_size = PAGE_SIZE as u32;
+    granularity.write(page_size)?;
     Ok(NtSuccess::SUCCESS)
 }
 
@@ -2307,11 +2330,13 @@ pub(crate) unsafe extern "C" fn MmCopyVirtualMemory(
 
         let src_ptr = match &src_pin {
             Some((_, pa)) => phys_to_virt(*pa).cast_const(),
-            None => core::ptr::with_exposed_provenance::<u8>(cur_src as usize),
+            None => core::ptr::with_exposed_provenance::<u8>(crate::rt::usize_from_u64(cur_src)),
         };
         let dst_ptr = match &dst_pin {
             Some((_, pa)) => phys_to_virt(*pa),
-            None => core::ptr::with_exposed_provenance_mut::<u8>(cur_dst as usize),
+            None => {
+                core::ptr::with_exposed_provenance_mut::<u8>(crate::rt::usize_from_u64(cur_dst))
+            }
         };
 
         // SAFETY: user endpoints are pinned in PFN database until `dst_pin`/`src_pin` drop;
@@ -2897,14 +2922,16 @@ pub(crate) fn create_paging_file(
         return Err(nk_ntabi::nt_err!(STATUS_PRIVILEGE_NOT_HELD));
     }
     let name = page_file_name.capture_unicode_string()?;
-    let min_val = match minimum_size.read()? {
-        v if v <= 0 => return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER_2)),
-        v => v as u64,
-    };
-    let max_val = match maximum_size.read()? {
-        v if v < min_val as i64 => return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER_3)),
-        v => v as u64,
-    };
+    let min_raw = minimum_size.read()?;
+    if min_raw <= 0 {
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER_2));
+    }
+    let max_raw = maximum_size.read()?;
+    if max_raw < min_raw {
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER_3));
+    }
+    let min_val = min_raw.cast_unsigned();
+    let max_val = max_raw.cast_unsigned();
     let st = super::pagefile::create_paging_file(&name, min_val, max_val, priority);
     NtSuccess::from_status(st)
 }
@@ -3229,7 +3256,7 @@ pub(crate) fn flush_instruction_cache(
     let Some(end) = start.checked_add(length as u64) else {
         return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     };
-    if crate::memory::user::UserRange::new(start as usize, length).is_none() {
+    if crate::memory::user::UserRange::new(base_address.addr(), length).is_none() {
         return Err(nk_ntabi::nt_err!(STATUS_ACCESS_VIOLATION));
     }
     if let Ok(space) = target.space() {
@@ -3244,7 +3271,7 @@ pub(crate) fn flush_instruction_cache(
                 let lo = va.max(start) - va;
                 let hi = (va + page_size).min(end) - va;
                 let kva = phys_to_virt(pa.saturating_add(lo));
-                crate::arch::sync_icache(kva, (hi - lo) as usize);
+                crate::arch::sync_icache(kva, crate::rt::usize_from_u64(hi - lo));
             }
             va = va.saturating_add(page_size);
         }

@@ -616,6 +616,9 @@ pub(crate) unsafe extern "C" fn IoWMIHandleToInstanceName(
     units.push(u16::from(b'0'));
     let byte_len = units.len() * 2;
     let max_len = byte_len + 2;
+    let (Ok(len_u16), Ok(max_u16)) = (u16::try_from(byte_len), u16::try_from(max_len)) else {
+        return STATUS_NAME_TOO_LONG;
+    };
     let buf = pool::alloc(max_len, TAG).cast::<u16>();
     if buf.is_null() {
         return STATUS_INSUFFICIENT_RESOURCES;
@@ -626,8 +629,8 @@ pub(crate) unsafe extern "C" fn IoWMIHandleToInstanceName(
     // SAFETY: `term` points to the trailing NUL slot within `buf`.
     unsafe { term.write(0) };
     let out_us = nk_ntabi::io::UNICODE_STRING {
-        Length: byte_len as u16,
-        MaximumLength: max_len as u16,
+        Length: len_u16,
+        MaximumLength: max_u16,
         Buffer: buf,
     };
     // SAFETY: caller guarantees non-null `instance_name` is writable.
@@ -664,9 +667,15 @@ pub(crate) unsafe extern "C" fn IoWMIQuerySingleInstance(
     }
     let name_bytes = usize::from(name_us.Length);
     // `WNODE_SINGLE_INSTANCE`: 0x40-byte header + 2-byte length + UTF-16 name, aligned to 8.
-    let offset_instance_name: usize = 0x40;
-    let data_block_offset = (offset_instance_name + 2 + name_bytes).next_multiple_of(8);
+    const OFFSET_INSTANCE_NAME: usize = 0x40;
+    const OFFSET_INSTANCE_NAME_U32: u32 = 0x40;
+    let data_block_offset = (OFFSET_INSTANCE_NAME + 2 + name_bytes).next_multiple_of(8);
     let buf_size = caller_size.max(data_block_offset + 64);
+    let (Ok(data_off_u32), Ok(buf_size_u32)) =
+        (u32::try_from(data_block_offset), u32::try_from(buf_size))
+    else {
+        return STATUS_INVALID_PARAMETER;
+    };
 
     let providers = referenced_providers(&guid);
     if providers.is_empty() {
@@ -681,7 +690,7 @@ pub(crate) unsafe extern "C" fn IoWMIQuerySingleInstance(
         // SAFETY: `guid` is a 16-byte `[u8; 16]` array matching `GUID`'s size.
         let guid_val = unsafe { guid.as_ptr().cast::<GUID>().read_unaligned() };
         // SAFETY: `buf` is freshly allocated zeroed storage of `buf_size >= data_block_offset + 64` bytes.
-        unsafe { (*hdr).BufferSize = buf_size as u32 };
+        unsafe { (*hdr).BufferSize = buf_size_u32 };
         // SAFETY: `buf` is freshly allocated zeroed storage of `buf_size >= data_block_offset + 64` bytes.
         unsafe { (*hdr).ProviderId = prov_id };
         // SAFETY: `buf` is freshly allocated zeroed storage of `buf_size >= data_block_offset + 64` bytes.
@@ -690,21 +699,21 @@ pub(crate) unsafe extern "C" fn IoWMIQuerySingleInstance(
         unsafe { (*hdr).Flags = WNODE_FLAG_SINGLE_INSTANCE };
         let off_name_slot = buf.wrapping_add(0x30).cast::<u32>();
         // SAFETY: `0x30 + 4 <= buf_size`.
-        unsafe { off_name_slot.write_unaligned(offset_instance_name as u32) };
+        unsafe { off_name_slot.write_unaligned(OFFSET_INSTANCE_NAME_U32) };
         let inst_idx_slot = buf.wrapping_add(0x34).cast::<u32>();
         // SAFETY: `0x34 + 4 <= buf_size`.
         unsafe { inst_idx_slot.write_unaligned(0) }; // InstanceIndex
         let data_off_slot = buf.wrapping_add(0x38).cast::<u32>();
         // SAFETY: `0x38 + 4 <= buf_size`.
-        unsafe { data_off_slot.write_unaligned(data_block_offset as u32) };
+        unsafe { data_off_slot.write_unaligned(data_off_u32) };
         let size_data_slot = buf.wrapping_add(0x3C).cast::<u32>();
         // SAFETY: `0x3C + 4 <= buf_size`.
         unsafe { size_data_slot.write_unaligned(0) }; // SizeDataBlock
-        let name_len_slot = buf.wrapping_add(offset_instance_name).cast::<u16>();
-        // SAFETY: `offset_instance_name + 2 <= buf_size`.
+        let name_len_slot = buf.wrapping_add(OFFSET_INSTANCE_NAME).cast::<u16>();
+        // SAFETY: `OFFSET_INSTANCE_NAME + 2 <= buf_size`.
         unsafe { name_len_slot.write_unaligned(name_us.Length) };
-        let name_dst = buf.wrapping_add(offset_instance_name + 2);
-        // SAFETY: `offset_instance_name + 2 + name_bytes <= buf_size` and `name_us.Buffer` is readable for `name_bytes`.
+        let name_dst = buf.wrapping_add(OFFSET_INSTANCE_NAME + 2);
+        // SAFETY: `OFFSET_INSTANCE_NAME + 2 + name_bytes <= buf_size` and `name_us.Buffer` is readable for `name_bytes`.
         unsafe {
             core::ptr::copy_nonoverlapping(name_us.Buffer.cast::<u8>(), name_dst, name_bytes)
         };
@@ -734,11 +743,12 @@ pub(crate) unsafe extern "C" fn IoWMIQuerySingleInstance(
         }
         if nt_success(status) {
             let total = written.min(buf_size);
+            let total_u32 = u32::try_from(total).unwrap_or(u32::MAX);
             if total > caller_size || out_buffer.is_null() {
                 // SAFETY: pool block is uniquely owned and no longer referenced.
                 unsafe { pool::free(buf) }.ok();
                 // SAFETY: per the contract.
-                unsafe { in_out_buffer_size.write_unaligned(total as u32) };
+                unsafe { in_out_buffer_size.write_unaligned(total_u32) };
                 return STATUS_BUFFER_TOO_SMALL;
             }
             // SAFETY: `out_buffer` is writable for `caller_size >= total` bytes and does not overlap `buf`.
@@ -746,7 +756,7 @@ pub(crate) unsafe extern "C" fn IoWMIQuerySingleInstance(
                 core::ptr::copy_nonoverlapping(buf.cast_const(), out_buffer.cast::<u8>(), total);
             }
             // SAFETY: caller guarantees non-null `in_out_buffer_size` is writable.
-            unsafe { in_out_buffer_size.write_unaligned(total as u32) };
+            unsafe { in_out_buffer_size.write_unaligned(total_u32) };
             // SAFETY: pool block is uniquely owned and no longer referenced.
             unsafe { pool::free(buf) }.ok();
             return STATUS_SUCCESS;
@@ -785,6 +795,9 @@ pub(crate) unsafe extern "C" fn IoWMIQueryAllData(
     }
     // `WNODE_ALL_DATA` fixed header is 0x48 bytes (WNODE_HEADER 0x30 + 6 u32s).
     let buf_size = caller_size.max(0x100);
+    let Ok(buf_size_u32) = u32::try_from(buf_size) else {
+        return STATUS_INVALID_PARAMETER;
+    };
     for (prov_ref, prov_id) in providers {
         let buf = pool::alloc_zeroed(buf_size, TAG);
         if buf.is_null() {
@@ -794,7 +807,7 @@ pub(crate) unsafe extern "C" fn IoWMIQueryAllData(
         // SAFETY: `guid` is a 16-byte `[u8; 16]` array matching `GUID`'s size.
         let guid_val = unsafe { guid.as_ptr().cast::<GUID>().read_unaligned() };
         // SAFETY: `buf` is freshly allocated zeroed storage of `buf_size >= 0x100` bytes.
-        unsafe { (*hdr).BufferSize = buf_size as u32 };
+        unsafe { (*hdr).BufferSize = buf_size_u32 };
         // SAFETY: `buf` is freshly allocated zeroed storage of `buf_size >= 0x100` bytes.
         unsafe { (*hdr).ProviderId = prov_id };
         // SAFETY: `buf` is freshly allocated zeroed storage of `buf_size >= 0x100` bytes.
@@ -829,11 +842,12 @@ pub(crate) unsafe extern "C" fn IoWMIQueryAllData(
         }
         if nt_success(status) {
             let total = written.min(buf_size);
+            let total_u32 = u32::try_from(total).unwrap_or(u32::MAX);
             if total > caller_size || out_buffer.is_null() {
                 // SAFETY: pool block is uniquely owned and no longer referenced.
                 unsafe { pool::free(buf) }.ok();
                 // SAFETY: per the contract.
-                unsafe { in_out_buffer_size.write_unaligned(total as u32) };
+                unsafe { in_out_buffer_size.write_unaligned(total_u32) };
                 return STATUS_BUFFER_TOO_SMALL;
             }
             // SAFETY: `out_buffer` is writable for `caller_size >= total` bytes and does not overlap `buf`.
@@ -841,7 +855,7 @@ pub(crate) unsafe extern "C" fn IoWMIQueryAllData(
                 core::ptr::copy_nonoverlapping(buf.cast_const(), out_buffer.cast::<u8>(), total);
             }
             // SAFETY: caller guarantees non-null `in_out_buffer_size` is writable.
-            unsafe { in_out_buffer_size.write_unaligned(total as u32) };
+            unsafe { in_out_buffer_size.write_unaligned(total_u32) };
             // SAFETY: pool block is uniquely owned and no longer referenced.
             unsafe { pool::free(buf) }.ok();
             return STATUS_SUCCESS;
@@ -906,7 +920,9 @@ pub(crate) extern "C" fn WmiGetClock(clock_type: u32, _context: *mut c_void) -> 
         // WmiSystemTime / WmiClockSystemTime
         0 | 1 => crate::kcore::time::system_time(),
         // WmiClockPerformanceCounter
-        2 => crate::kcore::time::read_performance_counter().0 as u64,
+        2 => crate::kcore::time::read_performance_counter()
+            .0
+            .cast_unsigned(),
         // WmiClockCpuCycleCounter
         5 => crate::arch::counter(),
         _ => crate::kcore::time::system_time(),
@@ -951,11 +967,17 @@ pub(crate) unsafe extern "C" fn IoWMIExecuteMethod(
 
     let name_bytes = usize::from(name_us.Length);
     // `WNODE_METHOD_ITEM`: 0x44-byte header + 2-byte length + UTF-16 name, aligned to 8.
-    let offset_instance_name: usize = 0x44;
-    let data_block_offset = (offset_instance_name + 2 + name_bytes).next_multiple_of(8);
+    const OFFSET_INSTANCE_NAME: usize = 0x44;
+    const OFFSET_INSTANCE_NAME_U32: u32 = 0x44;
+    let data_block_offset = (OFFSET_INSTANCE_NAME + 2 + name_bytes).next_multiple_of(8);
     let in_len = in_buffer_size as usize;
     let payload_room = in_len.max(caller_out_size).max(64);
     let buf_size = data_block_offset + payload_room;
+    let (Ok(data_off_u32), Ok(buf_size_u32)) =
+        (u32::try_from(data_block_offset), u32::try_from(buf_size))
+    else {
+        return STATUS_INVALID_PARAMETER;
+    };
 
     let providers = referenced_providers(&guid);
     if providers.is_empty() {
@@ -970,7 +992,7 @@ pub(crate) unsafe extern "C" fn IoWMIExecuteMethod(
         // SAFETY: `guid` is a 16-byte `[u8; 16]` array matching `GUID`'s size.
         let guid_val = unsafe { guid.as_ptr().cast::<GUID>().read_unaligned() };
         // SAFETY: `buf` is freshly allocated zeroed storage of `buf_size >= data_block_offset + in_len` bytes.
-        unsafe { (*hdr).BufferSize = buf_size as u32 };
+        unsafe { (*hdr).BufferSize = buf_size_u32 };
         // SAFETY: `buf` is freshly allocated zeroed storage of `buf_size >= data_block_offset + in_len` bytes.
         unsafe { (*hdr).ProviderId = prov_id };
         // SAFETY: `buf` is freshly allocated zeroed storage of `buf_size >= data_block_offset + in_len` bytes.
@@ -979,7 +1001,7 @@ pub(crate) unsafe extern "C" fn IoWMIExecuteMethod(
         unsafe { (*hdr).Flags = WNODE_FLAG_METHOD_ITEM };
         let off_name_slot = buf.wrapping_add(0x30).cast::<u32>();
         // SAFETY: `0x30 + 4 <= buf_size`.
-        unsafe { off_name_slot.write_unaligned(offset_instance_name as u32) };
+        unsafe { off_name_slot.write_unaligned(OFFSET_INSTANCE_NAME_U32) };
         let inst_idx_slot = buf.wrapping_add(0x34).cast::<u32>();
         // SAFETY: `0x34 + 4 <= buf_size`.
         unsafe { inst_idx_slot.write_unaligned(0) }; // InstanceIndex
@@ -988,15 +1010,15 @@ pub(crate) unsafe extern "C" fn IoWMIExecuteMethod(
         unsafe { method_id_slot.write_unaligned(method_id) };
         let data_off_slot = buf.wrapping_add(0x3C).cast::<u32>();
         // SAFETY: `0x3C + 4 <= buf_size`.
-        unsafe { data_off_slot.write_unaligned(data_block_offset as u32) };
+        unsafe { data_off_slot.write_unaligned(data_off_u32) };
         let in_sz_slot = buf.wrapping_add(0x40).cast::<u32>();
         // SAFETY: `0x40 + 4 <= buf_size`.
         unsafe { in_sz_slot.write_unaligned(in_buffer_size) };
-        let name_len_slot = buf.wrapping_add(offset_instance_name).cast::<u16>();
-        // SAFETY: `offset_instance_name + 2 <= buf_size`.
+        let name_len_slot = buf.wrapping_add(OFFSET_INSTANCE_NAME).cast::<u16>();
+        // SAFETY: `OFFSET_INSTANCE_NAME + 2 <= buf_size`.
         unsafe { name_len_slot.write_unaligned(name_us.Length) };
-        let name_dst = buf.wrapping_add(offset_instance_name + 2);
-        // SAFETY: `offset_instance_name + 2 + name_bytes <= buf_size` and `name_us.Buffer` is readable for `name_bytes`.
+        let name_dst = buf.wrapping_add(OFFSET_INSTANCE_NAME + 2);
+        // SAFETY: `OFFSET_INSTANCE_NAME + 2 + name_bytes <= buf_size` and `name_us.Buffer` is readable for `name_bytes`.
         unsafe {
             core::ptr::copy_nonoverlapping(name_us.Buffer.cast::<u8>(), name_dst, name_bytes)
         };
@@ -1026,9 +1048,9 @@ pub(crate) unsafe extern "C" fn IoWMIExecuteMethod(
             let needed = unsafe { buf.cast::<u32>().read_unaligned() };
             // SAFETY: pool block is uniquely owned and no longer referenced.
             unsafe { pool::free(buf) }.ok();
-            let out_need = (needed as usize).saturating_sub(data_block_offset);
+            let out_need = needed.saturating_sub(data_off_u32);
             // SAFETY: per the contract.
-            unsafe { out_buffer_size.write_unaligned(out_need as u32) };
+            unsafe { out_buffer_size.write_unaligned(out_need) };
             return STATUS_BUFFER_TOO_SMALL;
         }
         if nt_success(status) {
@@ -1037,12 +1059,13 @@ pub(crate) unsafe extern "C" fn IoWMIExecuteMethod(
             let out_off = unsafe { out_off_slot.read_unaligned() } as usize;
             let out_len_slot = buf.wrapping_add(0x40).cast::<u32>();
             // SAFETY: `buf` holds the returned `WNODE_METHOD_ITEM` (`0x40 + 4 <= buf_size`).
-            let out_len = unsafe { out_len_slot.read_unaligned() } as usize;
+            let out_len_u32 = unsafe { out_len_slot.read_unaligned() };
+            let out_len = out_len_u32 as usize;
             if out_len > caller_out_size || (out_len > 0 && in_out_buffer.is_null()) {
                 // SAFETY: pool block is uniquely owned and no longer referenced.
                 unsafe { pool::free(buf) }.ok();
                 // SAFETY: per the contract.
-                unsafe { out_buffer_size.write_unaligned(out_len as u32) };
+                unsafe { out_buffer_size.write_unaligned(out_len_u32) };
                 return STATUS_BUFFER_TOO_SMALL;
             }
             if out_len > 0 {
@@ -1057,7 +1080,7 @@ pub(crate) unsafe extern "C" fn IoWMIExecuteMethod(
                 unsafe { core::ptr::copy_nonoverlapping(src, in_out_buffer, out_len) };
             }
             // SAFETY: per the contract.
-            unsafe { out_buffer_size.write_unaligned(out_len as u32) };
+            unsafe { out_buffer_size.write_unaligned(out_len_u32) };
             // SAFETY: pool block is uniquely owned and no longer referenced.
             unsafe { pool::free(buf) }.ok();
             return STATUS_SUCCESS;

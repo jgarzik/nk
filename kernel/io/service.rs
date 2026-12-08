@@ -329,13 +329,20 @@ fn start_boot_ramdisk(info: &nk_bootinfo::BootInfo) {
     // +0x28 DiskOffset = PART offset inside SDI (0x2000)
     // +0x30 BasePage = physical PFN of SDI+WIM buffer
     // +0x38 DriveLetter = 'X'
+    let Ok(part_offset) = u32::try_from(rd.part_offset) else {
+        kprintln!(
+            "io: boot ramdisk part_offset {:#x} overflows 32-bit DiskOffset",
+            rd.part_offset
+        );
+        return;
+    };
     let mut input = [0u8; 0x40];
     input[0x00..0x04].copy_from_slice(&0x40u32.to_le_bytes());
     input[0x04..0x14].copy_from_slice(&BOOTDISK_GUID);
     input[0x14..0x18].copy_from_slice(&RAMDISK_TYPE_BOOT_DISK.to_le_bytes());
     input[0x18..0x1C].copy_from_slice(&0x02u32.to_le_bytes());
     input[0x20..0x28].copy_from_slice(&rd.part_size.to_le_bytes());
-    input[0x28..0x2C].copy_from_slice(&(rd.part_offset as u32).to_le_bytes());
+    input[0x28..0x2C].copy_from_slice(&part_offset.to_le_bytes());
     input[0x30..0x38].copy_from_slice(&(rd.phys >> 12).to_le_bytes());
     input[0x38..0x3A].copy_from_slice(&(u16::from(b'X')).to_le_bytes());
 

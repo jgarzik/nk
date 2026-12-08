@@ -31,7 +31,7 @@ struct CpuArea {
     overflow_stack: [u8; OVERFLOW_ROOM],
 }
 
-const OVERFLOW_ROOM: usize = 3 * KERNEL_STACK_SIZE as usize;
+const OVERFLOW_ROOM: usize = 3 * crate::rt::usize_from_u64(KERNEL_STACK_SIZE);
 /// Where exception entry finds `overflow_top`, from the PCR.
 pub(crate) const OVERFLOW_TOP: usize = offset_of!(CpuArea, overflow_top);
 

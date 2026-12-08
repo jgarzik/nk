@@ -126,7 +126,7 @@ fn find_redistributor() -> Option<Mmio<'static>> {
             let mmio = unsafe {
                 Mmio::new(
                     memory::phys_to_virt(memory::Pa::new(frame)),
-                    GICR_STRIDE as usize,
+                    crate::rt::usize_from_u64(GICR_STRIDE),
                 )
             }?;
             if mmio.read32(GICR_TYPER + 4) == me {
@@ -164,7 +164,12 @@ pub(super) fn mask_level() -> u8 {
     let mask: u64;
     // SAFETY: reading the priority mask has no side effects.
     unsafe { asm!("mrs {}, icc_pmr_el1", out(reg) mask, options(nomem, nostack)) };
-    level_of(mask as u8)
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "GICv3 ICC_PMR_EL1 holds an 8-bit interrupt priority mask in bits 7:0"
+    )]
+    let pmr = mask as u8;
+    level_of(pmr)
 }
 
 /// Turn on the system-register interface to the GIC. Needed before the
@@ -193,7 +198,8 @@ pub(crate) fn init() -> Result<(), &'static str> {
     .ok_or("invalid GIC distributor MMIO address")?;
     // Firmware may have left device interrupts enabled; nothing here
     // handles them yet.
-    let lines = distributor_lines(distributor.read32(GICD_TYPER)).min(INTERRUPTS as u32);
+    let lines = distributor_lines(distributor.read32(GICD_TYPER))
+        .min(u32::try_from(INTERRUPTS).unwrap_or(u32::MAX));
     DISTRIBUTOR.init(Distributor {
         mmio: distributor,
         lines,

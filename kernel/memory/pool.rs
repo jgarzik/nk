@@ -490,8 +490,8 @@ pub(crate) fn self_test() -> Result<(), &'static str> {
         }
         many.push(block);
     }
-    for (i, &block) in many.iter().enumerate() {
-        if info(block) != Some((PAGE_SIZE, TAG ^ i as u32)) {
+    for (i, &block) in (0u32..).zip(many.iter()) {
+        if info(block) != Some((PAGE_SIZE, TAG ^ i)) {
             return Err("a large block's record was lost as the table grew");
         }
     }

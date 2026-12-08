@@ -377,11 +377,17 @@ pub(crate) unsafe fn connect(connection: &Connection) -> Result<*mut KINTERRUPT,
         Routine::Line(routine) => (routine, DriverFn::NULL, 0),
         Routine::Message(routine, message) => (DriverFn::NULL, routine, message),
     };
+    const { assert!(size_of::<KINTERRUPT>() <= i16::MAX as usize) };
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "KINTERRUPT size asserted <= i16::MAX"
+    )]
+    let size_i16 = size as i16;
     // SAFETY: `interrupt` is a fresh, uniquely owned pool block of `size_of::<KINTERRUPT>()` bytes.
     unsafe {
         interrupt.write(KINTERRUPT {
             Type: INTERRUPT_OBJECT,
-            Size: size as i16,
+            Size: size_i16,
             InterruptListEntry: LIST_ENTRY {
                 Flink: core::ptr::null_mut(),
                 Blink: core::ptr::null_mut(),
@@ -730,13 +736,18 @@ pub(crate) unsafe extern "C" fn KeSynchronizeExecution(
         context: (&raw mut held).cast(),
     };
     // SAFETY: caller guarantees `routine` may be called with `context`; `guard` releases lock on unwind.
-    let result = unsafe {
+    let raw = unsafe {
         seh::call(
             routine as *const () as usize,
             [context as usize, 0, 0, 0],
             &guard,
         )
-    } as u8;
+    };
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "KSYNCHRONIZE_ROUTINE returns BOOLEAN in the low byte of the ABI return register"
+    )]
+    let result = raw as u8;
     // SAFETY: `acquire_spin_lock` succeeded above and `routine` returned normally.
     unsafe { release_spin_lock(interrupt, held.old_irql) };
     result

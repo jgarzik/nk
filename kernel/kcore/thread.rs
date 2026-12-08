@@ -733,10 +733,12 @@ impl Thread {
     pub(crate) fn combined_apc_disable(&self) -> u32 {
         let kernel = self
             .atomic_i16(layout::field::KERNEL_APC_DISABLE)
-            .load(Ordering::Relaxed) as u16;
+            .load(Ordering::Relaxed)
+            .cast_unsigned();
         let special = self
             .atomic_i16(layout::field::SPECIAL_APC_DISABLE)
-            .load(Ordering::Relaxed) as u16;
+            .load(Ordering::Relaxed)
+            .cast_unsigned();
         u32::from(kernel) | (u32::from(special) << 16)
     }
 
@@ -945,7 +947,7 @@ const fn pack_running_state(idling: bool, running_priority: u8) -> u16 {
 /// Unpack `(idling, running_priority)` from [`pack_running_state`].
 #[inline]
 const fn unpack_running_state(packed: u16) -> (bool, u8) {
-    ((packed >> 8) != 0, packed as u8)
+    ((packed >> 8) != 0, packed.to_le_bytes()[0])
 }
 
 /// One processor's dispatcher state.
@@ -1082,7 +1084,10 @@ unsafe fn enqueue(
     // SAFETY: caller guarantees `thread` is live and on no queue while `ready` is locked.
     let th = unsafe { &*thread };
     // SeqCst: pairs with `apply_priority`'s store(priority)/load(queued_on) Dekker.
-    th.queued_on.store(processor as u32 + 1, Ordering::SeqCst);
+    th.queued_on.store(
+        u32::try_from(processor).unwrap_or(u32::MAX - 1) + 1,
+        Ordering::SeqCst,
+    );
     th.ready_since.set(ready, super::time::interrupt_time());
     // SAFETY: `thread` is live while `ready` is locked.
     let level = unsafe { priority(thread) };
@@ -1540,7 +1545,7 @@ fn reap_stranded(
             dead.count += 1;
         }
     }
-    *stranded_count = kept as u8;
+    *stranded_count = u8::try_from(kept).unwrap_or(u8::MAX);
     dead
 }
 
@@ -1988,7 +1993,7 @@ pub(crate) fn callback_frame() -> *mut u8 {
 /// inner Rust frames have returned cleanly.
 pub(crate) fn set_pending_callback_return(status: nk_ntabi::status::NTSTATUS) {
     let irq = arch::InterruptsOff::new();
-    let encoded = (1u64 << 32) | u64::from(status as u32);
+    let encoded = (1u64 << 32) | u64::from(status.cast_unsigned());
     if let Some(me) = CurrentThread::get() {
         me.thread().pending_cb_return.set(&irq, encoded);
     }
@@ -1999,7 +2004,12 @@ pub(crate) fn take_pending_callback_return() -> Option<nk_ntabi::status::NTSTATU
     let me = CurrentThread::get()?;
     let irq = arch::InterruptsOff::new();
     let raw = me.thread().pending_cb_return.replace(&irq, 0);
-    (raw != 0).then_some((raw as u32) as nk_ntabi::status::NTSTATUS)
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "low 32 bits of pending_cb_return hold the encoded NTSTATUS"
+    )]
+    let status = (raw as u32).cast_signed();
+    (raw != 0).then_some(status)
 }
 
 /// Set the active `KeUserModeCallback` frame pointer on the running thread.
@@ -2372,10 +2382,11 @@ fn new_thread(
     unsafe { field::<u64>(thread, layout::AFFINITY).write(allowed) };
     // SAFETY: `thread` is exclusively owned unpublished `Thread` storage.
     unsafe { field::<u64>(thread, layout::USER_AFFINITY).write(allowed) };
+    let ideal_u32 = u32::try_from(ideal).unwrap_or(u32::MAX);
     // SAFETY: `thread` is exclusively owned unpublished `Thread` storage.
-    unsafe { field::<u32>(thread, layout::IDEAL_PROCESSOR).write(ideal as u32) };
+    unsafe { field::<u32>(thread, layout::IDEAL_PROCESSOR).write(ideal_u32) };
     // SAFETY: `thread` is exclusively owned unpublished `Thread` storage.
-    unsafe { field::<u32>(thread, layout::USER_IDEAL_PROCESSOR).write(ideal as u32) };
+    unsafe { field::<u32>(thread, layout::USER_IDEAL_PROCESSOR).write(ideal_u32) };
     // SAFETY: `thread` is exclusively owned unpublished `Thread` storage.
     unsafe { field::<u64>(thread, layout::KERNEL_STACK).write(initial_sp) };
     crate::testhooks::note_thread_created(counted);
@@ -2498,7 +2509,7 @@ fn steal() -> Option<*mut Thread> {
         unsafe { (*thread).queued_on.store(0, Ordering::SeqCst) };
         // SAFETY: `thread` is live and now owned by this processor.
         let next_proc = unsafe { next_processor(thread) };
-        next_proc.store(me as u32, Ordering::Release);
+        next_proc.store(u32::try_from(me).unwrap_or(u32::MAX), Ordering::Release);
         return Some(thread);
     }
     None
@@ -2572,7 +2583,10 @@ pub(crate) unsafe fn make_ready(thread: *mut Thread) {
     );
     // SAFETY: `thread` is live and on no queue.
     let next_proc = unsafe { next_processor(thread) };
-    next_proc.store(processor as u32, Ordering::Release);
+    next_proc.store(
+        u32::try_from(processor).unwrap_or(u32::MAX),
+        Ordering::Release,
+    );
     let dispatcher = arch::percpu_of(processor)
         .expect("a thread for a processor that is not running")
         .dispatcher();
@@ -3171,7 +3185,11 @@ fn set_affinity(affinity: u64, ideal: Option<u32>, old: u8) {
     // SAFETY: `me` is the running thread; `IDEAL_PROCESSOR` is an aligned `u32` field.
     let ideal_slot = unsafe { AtomicU32::from_ptr(field(me, layout::IDEAL_PROCESSOR)) };
     let ideal = ideal.unwrap_or_else(|| {
-        sched::ideal_within(affinity, ideal_slot.load(Ordering::Acquire) as usize) as u32
+        u32::try_from(sched::ideal_within(
+            affinity,
+            ideal_slot.load(Ordering::Acquire) as usize,
+        ))
+        .unwrap_or(u32::MAX)
     });
     // SAFETY: `me` is the running thread, which alone writes its affinity.
     unsafe { field::<u64>(me, layout::AFFINITY).write(affinity) };
@@ -3213,7 +3231,7 @@ pub(crate) fn set_system_group_affinity(given: GROUP_AFFINITY) -> (Option<u64>, 
     let before = GROUP_AFFINITY {
         Mask: if was_active {
             // SAFETY: the running thread's own field.
-            unsafe { field::<u64>(me, layout::AFFINITY).read() as usize }
+            crate::rt::usize_from_u64(unsafe { field::<u64>(me, layout::AFFINITY).read() })
         } else {
             0
         },
@@ -3316,7 +3334,7 @@ pub(crate) unsafe extern "C" fn KeSetSystemGroupAffinityThread(
             .wrapping_byte_add(core::mem::offset_of!(GROUP_AFFINITY, Mask))
             .cast::<usize>();
         // SAFETY: caller guarantees `affinity` is writable.
-        unsafe { mask_slot.write_unaligned(mask as usize) };
+        unsafe { mask_slot.write_unaligned(crate::rt::usize_from_u64(mask)) };
     }
     if !previous.is_null() {
         // SAFETY: per the contract.
@@ -3343,7 +3361,7 @@ pub(crate) unsafe extern "C" fn KeRevertToUserGroupAffinityThread(previous: *mut
             .wrapping_byte_add(core::mem::offset_of!(GROUP_AFFINITY, Mask))
             .cast::<usize>();
         // SAFETY: caller guarantees `previous` is writable; cut mask down to online CPUs.
-        unsafe { mask_slot.write_unaligned(mask as usize) };
+        unsafe { mask_slot.write_unaligned(crate::rt::usize_from_u64(mask)) };
     }
 }
 
@@ -3583,8 +3601,9 @@ pub(crate) unsafe extern "C" fn KeSetPriorityThread(thread: *mut Thread, new: i3
     if !(0..32).contains(&new) {
         crate::debug::bugcheck(format_args!("KeSetPriorityThread: {new} is not a priority"));
     }
+    let new_priority = u8::try_from(new).unwrap_or(0);
     // SAFETY: caller guarantees `thread` is a live `Thread`.
-    i32::from(unsafe { &*thread }.set_priority(new as u8))
+    i32::from(unsafe { &*thread }.set_priority(new_priority))
 }
 
 /// `KeQueryPriorityThread`: return the current scheduling priority of `thread`
@@ -3611,7 +3630,7 @@ pub(crate) unsafe extern "C" fn KeSetActualBasePriorityThread(
     thread: *mut Thread,
     new: i32,
 ) -> i32 {
-    let clamped = new.clamp(1, 31) as u8;
+    let clamped = u8::try_from(new.clamp(1, 31)).unwrap_or(1);
     // SAFETY: caller guarantees `thread` is a live `Thread`.
     let th = unsafe { &*thread };
     let _lock = th.lock_object();
@@ -3653,14 +3672,14 @@ pub(crate) unsafe extern "C" fn KeSetIdealProcessorThread(
     thread: *mut Thread,
     processor: i8,
 ) -> i8 {
-    let active = super::smp::online_count() as u32;
-    let target = if processor < 0 || (processor as u32) >= active {
-        0u32
-    } else {
-        processor as u32
-    };
+    let active = super::smp::online_count_u32();
+    let target = u32::try_from(processor)
+        .ok()
+        .filter(|&p| p < active)
+        .unwrap_or(0);
     // SAFETY: caller guarantees `thread` is a live `Thread`.
-    unsafe { &*thread }.set_ideal_processor(target) as i8
+    let prev = unsafe { &*thread }.set_ideal_processor(target);
+    i8::try_from(prev).unwrap_or(i8::MAX)
 }
 
 /// [`KeQueryTotalCycleTimeThread`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kequerytotalcycletimethread):

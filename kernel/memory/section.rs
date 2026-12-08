@@ -1219,7 +1219,7 @@ pub(crate) fn unused_subsection(g: &mut Guard, ss: &Subsection) {
     }
     // SAFETY: a subsection's control area outlives it.
     let ca = unsafe { &*ss.ca };
-    let index = (ss.first_page / SUBSECTION_PAGES as u64) as usize;
+    let index = crate::rt::usize_from_u64(ss.first_page / SUBSECTION_PAGES as u64);
     let me = core::ptr::from_ref(ss).cast_mut();
     if ca.subsection(g, index) == me {
         ca.set_subsection(g, index, None);

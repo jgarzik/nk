@@ -13,7 +13,7 @@ use super::{OwnedFrame, PAGE_SIZE, free_frames, map};
 use nk_bootinfo::KERNEL_STACK_SIZE;
 use nk_memory::pt::Prot;
 
-pub(crate) const STACK_PAGES: usize = KERNEL_STACK_SIZE as usize / PAGE_SIZE;
+pub(crate) const STACK_PAGES: usize = crate::rt::usize_from_u64(KERNEL_STACK_SIZE) / PAGE_SIZE;
 
 /// Read-only bounds snapshot of a mapped kernel stack: `[base, top)`.
 ///
@@ -76,7 +76,7 @@ impl KernelStack {
 /// Allocate and map a stack of default size (`KERNEL_STACK_SIZE`). `None` if
 /// memory or address space ran out; nothing is left allocated in that case.
 pub(crate) fn alloc() -> Option<KernelStack> {
-    alloc_sized(KERNEL_STACK_SIZE as usize)
+    alloc_sized(crate::rt::usize_from_u64(KERNEL_STACK_SIZE))
 }
 
 /// Allocate and map a kernel stack of at least `bytes` (rounded up to page
@@ -126,7 +126,7 @@ unsafe fn release(stack: KernelStack, mapped_pages: usize) {
             unsafe { free_frames(frame, 1) };
         }
     }
-    let stack_pages = ((top - base) as usize) / PAGE_SIZE;
+    let stack_pages = crate::rt::usize_from_u64(top - base) / PAGE_SIZE;
     // SAFETY: as above; the whole range the stack was given.
     unsafe { map::free_va(base - KERNEL_STACK_SIZE, STACK_PAGES + stack_pages) };
 }
@@ -137,7 +137,7 @@ unsafe fn release(stack: KernelStack, mapped_pages: usize) {
 /// # Safety
 /// Nothing may be running on or referencing `stack`.
 pub(crate) unsafe fn free(stack: KernelStack) {
-    let stack_pages = ((stack.top() - stack.base()) as usize) / PAGE_SIZE;
+    let stack_pages = crate::rt::usize_from_u64(stack.top() - stack.base()) / PAGE_SIZE;
     // SAFETY: per the contract.
     unsafe { release(stack, stack_pages) };
 }

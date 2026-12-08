@@ -652,7 +652,13 @@ pub(crate) unsafe fn release_fast_mutex(mutex: *mut FAST_MUTEX, restore_irql: bo
             .cast::<u32>();
         // SAFETY: caller guarantees `mutex` is a live `FAST_MUTEX` held by this thread.
         let prev = unsafe { old_irql_slot.read() };
-        prev as u8
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "FAST_MUTEX.OldIrql stores a KIRQL (u8) in a u32 ABI field"
+        )]
+        {
+            prev as u8
+        }
     });
     let owner_slot = mutex
         .wrapping_byte_add(core::mem::offset_of!(FAST_MUTEX, Owner))
@@ -920,11 +926,15 @@ mod embedded_tests {
         fn body(_: usize) {
             // SAFETY: `ENTER` holds the `fn()` pointer stored below.
             let enter: fn() = unsafe {
-                core::mem::transmute::<usize, fn()>(ENTER.load(Ordering::Acquire) as usize)
+                core::mem::transmute::<usize, fn()>(crate::rt::usize_from_u64(
+                    ENTER.load(Ordering::Acquire),
+                ))
             };
             // SAFETY: `LEAVE` holds the `fn()` pointer stored below.
             let leave: fn() = unsafe {
-                core::mem::transmute::<usize, fn()>(LEAVE.load(Ordering::Acquire) as usize)
+                core::mem::transmute::<usize, fn()>(crate::rt::usize_from_u64(
+                    LEAVE.load(Ordering::Acquire),
+                ))
             };
             for round in 0..ROUNDS {
                 enter();

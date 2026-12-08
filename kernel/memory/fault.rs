@@ -213,16 +213,30 @@ impl<const N: usize> PagingMdl<N> {
             pfns.len()
         );
         self.unmap_system();
+        const {
+            assert!(size_of::<MDL>() + N * 8 <= i16::MAX.cast_unsigned() as usize);
+            assert!(N * PAGE_SIZE <= u32::MAX as usize);
+        }
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "pfns.len() <= N and size_of::<MDL>() + N * 8 <= i16::MAX (compile-time asserted)"
+        )]
+        let size = (size_of::<MDL>() + pfns.len() * 8) as i16;
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "pfns.len() <= N and N * PAGE_SIZE <= u32::MAX (compile-time asserted)"
+        )]
+        let byte_count = (pfns.len() * PAGE_SIZE) as u32;
         self.abi.mdl = MDL {
             Next: core::ptr::null_mut(),
-            Size: (size_of::<MDL>() + pfns.len() * 8) as i16,
+            Size: size,
             MdlFlags: flags,
             AllocationProcessorNumber: 0,
             Reserved: 0,
             Process: core::ptr::null_mut(),
             MappedSystemVa: core::ptr::null_mut(),
             StartVa: start_va as *mut _,
-            ByteCount: (pfns.len() * PAGE_SIZE) as u32,
+            ByteCount: byte_count,
             ByteOffset: 0,
         };
         self.abi.pfns = [0; N];
@@ -555,8 +569,10 @@ fn hard_fault(
     let block = block_owned.as_ptr();
     // SAFETY: a subsection's control area outlives it.
     let ca = unsafe { &*ss.ca };
-    let in_section = ((ca.size.read(&g) / PAGE_SIZE as u64).saturating_sub(ss.first_page) as usize)
-        .min(SUBSECTION_PAGES);
+    let in_section = crate::rt::usize_from_u64(
+        (ca.size.read(&g) / PAGE_SIZE as u64).saturating_sub(ss.first_page),
+    )
+    .min(SUBSECTION_PAGES);
     let most = if section::is_recursive_io_fault() {
         1
     } else {
@@ -595,7 +611,13 @@ fn hard_fault(
         drop(block_owned);
         return Err(STATUS_INSUFFICIENT_RESOURCES);
     }
-    page_entered(&mut g, ss, count as u32);
+    const { assert!(CLUSTER <= u32::MAX as usize) };
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "count <= CLUSTER (compile-time asserted to fit in u32)"
+    )]
+    let entered = count as u32;
+    page_entered(&mut g, ss, entered);
     let file = ca
         .file_ref()
         .expect("file-backed hard_fault always has a FILE_OBJECT")

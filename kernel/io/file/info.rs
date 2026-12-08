@@ -28,6 +28,7 @@ pub(crate) unsafe fn query_information_object(
     output: &mut [u8],
 ) -> Result<IoResult, IoError> {
     let out = Buffer::of_mut(output);
+    let out_len = u32::try_from(out.len).map_err(|_| IoError::Refused(STATUS_INVALID_PARAMETER))?;
     // SAFETY: take a reference on live `file` to be consumed by `send_referenced`.
     unsafe { object::reference(file.cast()) };
     // SAFETY: kernel-mode internal query on a referenced `FILE_OBJECT`.
@@ -50,7 +51,7 @@ pub(crate) unsafe fn query_information_object(
             file,
             0,
             IRP_MJ_QUERY_INFORMATION,
-            |_| [u64::from(out.len as u32), u64::from(class), 0, 0],
+            |_| [u64::from(out_len), u64::from(class), 0, 0],
             &rq,
             build,
         )
@@ -69,6 +70,7 @@ pub(crate) unsafe fn set_information_object(
     input: &[u8],
 ) -> Result<IoResult, IoError> {
     let buf = Buffer::of(input);
+    let buf_len = u32::try_from(buf.len).map_err(|_| IoError::Refused(STATUS_INVALID_PARAMETER))?;
     // SAFETY: take a reference on live `file` to be consumed by `send_referenced`.
     unsafe { object::reference(file.cast()) };
     // SAFETY: kernel-mode internal set-information on a referenced `FILE_OBJECT`.
@@ -83,7 +85,7 @@ pub(crate) unsafe fn set_information_object(
             file,
             0,
             IRP_MJ_SET_INFORMATION,
-            |_| [u64::from(buf.len as u32), u64::from(class), 0, 0],
+            |_| [u64::from(buf_len), u64::from(class), 0, 0],
             &rq,
             build,
         )
@@ -213,6 +215,8 @@ pub(crate) unsafe fn set_information_as(
         Some(slice) => (Buffer::of(slice), PreviousMode::Kernel),
         None => (input, mode),
     };
+    let eff_len =
+        u32::try_from(eff_buf.len).map_err(|_| IoError::Refused(STATUS_INVALID_PARAMETER))?;
     let build = |_, irp: &super::super::irp::FreshIrp, _| {
         if eff_mode.is_user() {
             probe_read(eff_buf)?;
@@ -227,14 +231,7 @@ pub(crate) unsafe fn set_information_as(
             src_ob.into_raw().cast(),
             granted,
             IRP_MJ_SET_INFORMATION,
-            |_| {
-                [
-                    u64::from(eff_buf.len as u32),
-                    u64::from(class),
-                    param2,
-                    param3,
-                ]
-            },
+            |_| [u64::from(eff_len), u64::from(class), param2, param3],
             rq,
             build,
         )
@@ -286,6 +283,8 @@ pub(crate) fn query_volume_information_as(
         });
     }
     let out_buf = Buffer::from_user_out(output).map_err(IoError::Refused)?;
+    let out_len =
+        u32::try_from(out_buf.len).map_err(|_| IoError::Refused(STATUS_INVALID_PARAMETER))?;
     let build = |_, irp: &super::super::irp::FreshIrp, _| {
         if mode.is_user() {
             probe_write(out_buf)?;
@@ -306,7 +305,7 @@ pub(crate) fn query_volume_information_as(
         send(
             handle,
             IRP_MJ_QUERY_VOLUME_INFORMATION,
-            |_| [u64::from(out_buf.len as u32), u64::from(class), 0, 0],
+            |_| [u64::from(out_len), u64::from(class), 0, 0],
             rq,
             Needs::All(query_volume_info_access(class)),
             build,
@@ -359,8 +358,9 @@ pub(crate) unsafe extern "C" fn IoQueryFileInformation(
     match res {
         Ok(r) => {
             if !returned_length.is_null() {
+                let info_u32 = u32::try_from(r.information).unwrap_or(u32::MAX);
                 // SAFETY: per the contract.
-                unsafe { returned_length.write(r.information as u32) };
+                unsafe { returned_length.write(info_u32) };
             }
             r.status
         }
@@ -474,8 +474,9 @@ pub(crate) unsafe extern "C" fn IoCheckEaBufferValidity(
         Ok(()) => STATUS_SUCCESS,
         Err((status, off)) => {
             if !error_offset.is_null() {
+                let off_u32 = u32::try_from(off).unwrap_or(u32::MAX);
                 // SAFETY: per the contract.
-                unsafe { error_offset.write_unaligned(off as u32) };
+                unsafe { error_offset.write_unaligned(off_u32) };
             }
             status
         }
@@ -523,8 +524,9 @@ pub(crate) unsafe extern "C" fn IoCheckQuotaBufferValidity(
         Ok(()) => STATUS_SUCCESS,
         Err((status, off)) => {
             if !error_offset.is_null() {
+                let off_u32 = u32::try_from(off).unwrap_or(u32::MAX);
                 // SAFETY: per the contract.
-                unsafe { error_offset.write_unaligned(off as u32) };
+                unsafe { error_offset.write_unaligned(off_u32) };
             }
             status
         }
@@ -540,6 +542,8 @@ pub(crate) fn set_volume_information_as(
     let rq = input.requestor();
     let mode = rq.mode();
     let in_buf = Buffer::from_user_in(input).map_err(IoError::Refused)?;
+    let in_len =
+        u32::try_from(in_buf.len).map_err(|_| IoError::Refused(STATUS_INVALID_PARAMETER))?;
     let build = |_, irp: &super::super::irp::FreshIrp, _| {
         if mode.is_user() {
             probe_read(in_buf)?;
@@ -552,7 +556,7 @@ pub(crate) fn set_volume_information_as(
         send(
             handle,
             IRP_MJ_SET_VOLUME_INFORMATION,
-            |_| [u64::from(in_buf.len as u32), u64::from(class), 0, 0],
+            |_| [u64::from(in_len), u64::from(class), 0, 0],
             rq,
             Needs::All(set_volume_info_access(class)),
             build,
@@ -575,6 +579,8 @@ pub(crate) fn query_ea_as(
     let rq = output.requestor();
     let mode = rq.mode();
     let out_buf = Buffer::from_user_out(output).map_err(IoError::Refused)?;
+    let out_len =
+        u32::try_from(out_buf.len).map_err(|_| IoError::Refused(STATUS_INVALID_PARAMETER))?;
     let mut sl_flags = 0u8;
     if restart_scan {
         sl_flags |= SL_RESTART_SCAN;
@@ -586,7 +592,12 @@ pub(crate) fn query_ea_as(
         sl_flags |= SL_INDEX_SPECIFIED;
     }
     let ea_list_ptr = ea_list.map_or(0usize, |s| s.as_ptr().addr());
-    let ea_list_len = ea_list.map_or(0u32, |s| s.len() as u32);
+    let ea_list_len = match ea_list {
+        Some(s) => {
+            u32::try_from(s.len()).map_err(|_| IoError::Refused(STATUS_INVALID_PARAMETER))?
+        }
+        None => 0,
+    };
     let build = |_, irp: &super::super::irp::FreshIrp, _| {
         let next = irp
             .next_location()
@@ -605,7 +616,7 @@ pub(crate) fn query_ea_as(
             IRP_MJ_QUERY_EA,
             |_| {
                 [
-                    u64::from(out_buf.len as u32),
+                    u64::from(out_len),
                     ea_list_ptr as u64,
                     u64::from(ea_list_len),
                     u64::from(ea_index.unwrap_or(0)),
@@ -628,6 +639,8 @@ pub(crate) fn set_ea_captured(
 ) -> Result<IoResult, IoError> {
     const FILE_WRITE_EA: u32 = 0x0010;
     let input = Buffer::of(data);
+    let in_len =
+        u32::try_from(input.len).map_err(|_| IoError::Refused(STATUS_INVALID_PARAMETER))?;
     let build = |_, irp: &super::super::irp::FreshIrp, _| {
         let next = irp
             .next_location()
@@ -643,7 +656,7 @@ pub(crate) fn set_ea_captured(
         send(
             handle,
             IRP_MJ_SET_EA,
-            |_| [u64::from(input.len as u32), 0, 0, 0],
+            |_| [u64::from(in_len), 0, 0, 0],
             rq,
             Needs::All(FILE_WRITE_EA),
             build,
@@ -665,6 +678,8 @@ pub(crate) fn query_quota_as(
     let rq = output.requestor();
     let mode = rq.mode();
     let out_buf = Buffer::from_user_out(output).map_err(IoError::Refused)?;
+    let out_len =
+        u32::try_from(out_buf.len).map_err(|_| IoError::Refused(STATUS_INVALID_PARAMETER))?;
     let mut sl_flags = 0u8;
     if restart_scan {
         sl_flags |= SL_RESTART_SCAN;
@@ -673,7 +688,12 @@ pub(crate) fn query_quota_as(
         sl_flags |= SL_RETURN_SINGLE_ENTRY;
     }
     let sid_list_ptr = sid_list.map_or(0usize, |s| s.as_ptr().addr());
-    let sid_list_len = sid_list.map_or(0u32, |s| s.len() as u32);
+    let sid_list_len = match sid_list {
+        Some(s) => {
+            u32::try_from(s.len()).map_err(|_| IoError::Refused(STATUS_INVALID_PARAMETER))?
+        }
+        None => 0,
+    };
     let start_sid_ptr = start_sid.map_or(0usize, |s| s.as_ptr().addr());
     let build = |_, irp: &super::super::irp::FreshIrp, _| {
         let next = irp
@@ -693,7 +713,7 @@ pub(crate) fn query_quota_as(
             IRP_MJ_QUERY_QUOTA,
             |_| {
                 [
-                    u64::from(out_buf.len as u32),
+                    u64::from(out_len),
                     start_sid_ptr as u64,
                     sid_list_ptr as u64,
                     u64::from(sid_list_len),
@@ -715,6 +735,8 @@ pub(crate) fn set_quota_captured(
     rq: &Requestor<'_>,
 ) -> Result<IoResult, IoError> {
     let input = Buffer::of(data);
+    let in_len =
+        u32::try_from(input.len).map_err(|_| IoError::Refused(STATUS_INVALID_PARAMETER))?;
     let build = |_, irp: &super::super::irp::FreshIrp, _| {
         let next = irp
             .next_location()
@@ -730,7 +752,7 @@ pub(crate) fn set_quota_captured(
         send(
             handle,
             IRP_MJ_SET_QUOTA,
-            |_| [u64::from(input.len as u32), 0, 0, 0],
+            |_| [u64::from(in_len), 0, 0, 0],
             rq,
             Needs::All(FILE_WRITE_DATA),
             build,
@@ -765,9 +787,11 @@ pub(crate) unsafe fn query_directory_as(
         }
         None => Vec::new(),
     };
+    let name_bytes = u16::try_from(name_buf.len().saturating_mul(2))
+        .map_err(|_| IoError::Refused(STATUS_NAME_TOO_LONG))?;
     let mut name_us = UNICODE_STRING {
-        Length: (name_buf.len() * 2) as u16,
-        MaximumLength: (name_buf.len() * 2) as u16,
+        Length: name_bytes,
+        MaximumLength: name_bytes,
         Buffer: name_buf.as_mut_ptr(),
     };
     let name_ptr = if file_name.is_some() {
@@ -776,6 +800,7 @@ pub(crate) unsafe fn query_directory_as(
         0
     };
     let len = out_buf.len;
+    let len_u32 = u32::try_from(len).map_err(|_| IoError::Refused(STATUS_INVALID_PARAMETER))?;
     let build = |_, irp: &super::super::irp::FreshIrp, _| {
         let next = irp
             .next_location()
@@ -795,7 +820,7 @@ pub(crate) unsafe fn query_directory_as(
             IRP_MJ_DIRECTORY_CONTROL,
             |_| {
                 [
-                    u64::from(len as u32),
+                    u64::from(len_u32),
                     name_ptr,
                     u64::from(class),
                     u64::from(file_index),
@@ -833,6 +858,8 @@ pub(crate) unsafe fn query_information_as(
     rq: &Requestor<'_>,
 ) -> Result<IoResult, IoError> {
     let mode = rq.mode();
+    let out_len =
+        u32::try_from(output.len).map_err(|_| IoError::Refused(STATUS_INVALID_PARAMETER))?;
     let build = |_, irp: &super::super::irp::FreshIrp, _| {
         if mode.is_user() {
             probe_write(output)?;
@@ -853,7 +880,7 @@ pub(crate) unsafe fn query_information_as(
         send(
             handle,
             IRP_MJ_QUERY_INFORMATION,
-            |_| [u64::from(output.len as u32), u64::from(class), 0, 0],
+            |_| [u64::from(out_len), u64::from(class), 0, 0],
             rq,
             Needs::All(query_file_info_access(class)),
             build,

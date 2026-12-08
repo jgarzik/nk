@@ -42,7 +42,7 @@ pub(crate) static KeNumberProcessors: crate::debug::variables::Variable<AtomicU8
 /// the bitmask of currently active processors in group 0.
 #[allow(non_snake_case)]
 pub(crate) extern "C" fn KeQueryActiveProcessors() -> usize {
-    online() as usize
+    crate::rt::usize_from_u64(online())
 }
 
 /// How long a processor gets to report in: 100 ns units. Generous; an
@@ -79,6 +79,10 @@ pub(crate) fn online_count() -> usize {
     ONLINE.load(Ordering::Acquire).count_ones() as usize
 }
 
+pub(crate) fn online_count_u32() -> u32 {
+    ONLINE.load(Ordering::Acquire).count_ones()
+}
+
 /// `ALL_PROCESSOR_GROUPS`.
 const ALL_PROCESSOR_GROUPS: u16 = 0xFFFF;
 
@@ -87,7 +91,7 @@ const ALL_PROCESSOR_GROUPS: u16 = 0xFFFF;
 /// Active processor count in `group` (`ALL_PROCESSOR_GROUPS` or group `0`).
 pub(crate) fn active_processor_count(group: u16) -> u32 {
     match group {
-        ALL_PROCESSOR_GROUPS | 0 => online_count() as u32,
+        ALL_PROCESSOR_GROUPS | 0 => online_count_u32(),
         _ => 0,
     }
 }
@@ -209,7 +213,7 @@ pub(crate) unsafe extern "C" fn KeGetCurrentProcessorNumberEx(
         unsafe {
             number.write_unaligned(PROCESSOR_NUMBER {
                 Group: 0,
-                Number: index as u8,
+                Number: u8::try_from(index).unwrap_or(u8::MAX),
                 Reserved: 0,
             });
         }
@@ -224,7 +228,7 @@ pub(crate) fn processor_index_from_number(number: PROCESSOR_NUMBER) -> u32 {
         number.Group,
         number.Number,
         number.Reserved,
-        online_count() as u32,
+        online_count_u32(),
     )
 }
 
@@ -252,7 +256,7 @@ pub(crate) unsafe extern "C" fn KeGetProcessorNumberFromIndex(
     index: u32,
     number: *mut PROCESSOR_NUMBER,
 ) -> NTSTATUS {
-    let Some((group, in_group)) = topology::number_from_index(index, online_count() as u32) else {
+    let Some((group, in_group)) = topology::number_from_index(index, online_count_u32()) else {
         return STATUS_INVALID_PARAMETER;
     };
     // SAFETY: per the contract.
@@ -271,7 +275,7 @@ pub(crate) unsafe extern "C" fn KeGetProcessorNumberFromIndex(
 /// added while the system runs.
 #[allow(non_snake_case)]
 pub(crate) extern "C" fn KeQueryMaximumProcessorCountEx(group: u16) -> u32 {
-    topology::count_in_group(group, online_count() as u32)
+    topology::count_in_group(group, online_count_u32())
 }
 
 /// [`KeQueryNodeMaximumProcessorCount`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kequerynodemaximumprocessorcount):
@@ -280,7 +284,7 @@ pub(crate) extern "C" fn KeQueryMaximumProcessorCountEx(group: u16) -> u32 {
 #[allow(non_snake_case)]
 pub(crate) extern "C" fn KeQueryNodeMaximumProcessorCount(node_number: u16) -> u16 {
     if node_number == 0 {
-        online_count() as u16
+        u16::try_from(online_count_u32()).unwrap_or(u16::MAX)
     } else {
         0
     }
@@ -304,7 +308,7 @@ pub(crate) extern "C" fn KeQueryMaximumGroupCount() -> u16 {
 /// the running processors of a group, as a mask.
 #[allow(non_snake_case)]
 pub(crate) extern "C" fn KeQueryGroupAffinity(group: u16) -> usize {
-    topology::group_affinity(group, online()) as usize
+    crate::rt::usize_from_u64(topology::group_affinity(group, online()))
 }
 
 /// [`KeGetCurrentNodeNumber`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kegetcurrentnodenumber):
@@ -337,7 +341,7 @@ pub(crate) unsafe extern "C" fn KeQueryNodeActiveAffinity(
         // SAFETY: caller guarantees non-null `affinity` is writable.
         unsafe {
             affinity.write_unaligned(GROUP_AFFINITY {
-                Mask: mask as usize,
+                Mask: crate::rt::usize_from_u64(mask),
                 Group: 0,
                 Reserved: [0; 3],
             });
@@ -421,7 +425,7 @@ pub(crate) unsafe extern "C" fn KeProcessorGroupAffinity(
     affinity: *mut GROUP_AFFINITY,
     index: u32,
 ) {
-    let Some((group, in_group)) = topology::number_from_index(index, online_count() as u32) else {
+    let Some((group, in_group)) = topology::number_from_index(index, online_count_u32()) else {
         crate::debug::bugcheck(format_args!(
             "KeProcessorGroupAffinity for processor {index}, which there is not"
         ));
@@ -475,7 +479,7 @@ unsafe fn notify_processor(
     operation: &mut NTSTATUS,
 ) {
     let (group, in_group) =
-        topology::number_from_index(index, online_count() as u32).unwrap_or((0, 0));
+        topology::number_from_index(index, online_count_u32()).unwrap_or((0, 0));
     let mut change = KE_PROCESSOR_CHANGE_NOTIFY_CONTEXT {
         State: state,
         NtNumber: index,
@@ -534,7 +538,7 @@ pub(crate) unsafe extern "C" fn KeRegisterProcessorChangeCallback(
     if registration.is_null() || flags & KE_PROCESSOR_CHANGE_ADD_EXISTING == 0 {
         return registration;
     }
-    let processors = online_count() as u32;
+    let processors = online_count_u32();
     let mut operation = STATUS_SUCCESS;
     for index in 0..processors {
         operation = STATUS_SUCCESS;
@@ -666,7 +670,7 @@ unsafe extern "C" fn noted(
     let nth = notes.fetch_add(1, Ordering::Relaxed);
     let named = PROCESSOR_NUMBER {
         Group: 0,
-        Number: nth as u8,
+        Number: u8::try_from(nth).unwrap_or(u8::MAX),
         Reserved: 0,
     };
     let status = if change.State == KE_PROCESSOR_ADD_FAILURE_NOTIFY {
@@ -800,7 +804,7 @@ fn relationships_test(processors: u32) -> Result<(), &'static str> {
     // One processor: its core alone; a processor there is not.
     let mut number = PROCESSOR_NUMBER {
         Group: 0,
-        Number: (processors - 1) as u8,
+        Number: u8::try_from(processors - 1).unwrap_or(u8::MAX),
         Reserved: 0,
     };
     length = 0x30;
@@ -814,7 +818,7 @@ fn relationships_test(processors: u32) -> Result<(), &'static str> {
     if status != STATUS_SUCCESS || length != 0x30 || core.GroupMask.Mask != 1 << (processors - 1) {
         return Err("the core of one processor was not its own record");
     }
-    number.Number = processors as u8;
+    number.Number = u8::try_from(processors).unwrap_or(u8::MAX);
     length = 0x1234;
     // SAFETY: pointers are to locals; invalid processor returns before writing `information`.
     let status = unsafe {
@@ -838,7 +842,7 @@ fn relationships_test(processors: u32) -> Result<(), &'static str> {
 /// The processor queries answer for one group and one node holding
 /// every running processor. Returns the processors.
 pub(crate) fn queries_test() -> Result<u32, &'static str> {
-    let processors = online_count() as u32;
+    let processors = online_count_u32();
     let mut number = PROCESSOR_NUMBER {
         Group: 9,
         Number: 9,
@@ -934,8 +938,8 @@ pub(crate) fn queries_test() -> Result<u32, &'static str> {
         .cast::<u8>()
         .map_addr(|address| address & !0xFFF);
     mdl.StartVa = page.cast();
-    mdl.ByteOffset = ((&raw mut buffer).addr() & 0xFFF) as u32;
-    mdl.ByteCount = buffer.len() as u32;
+    mdl.ByteOffset = u32::try_from((&raw mut buffer).addr() & 0xFFF).unwrap_or(0);
+    mdl.ByteCount = u32::try_from(buffer.len()).unwrap_or(u32::MAX);
     // SAFETY: `mdl` describes the live stack `buffer` mapped in the address space.
     unsafe { KeFlushIoBuffers(&raw const mdl, 1, 1) };
     KeFlushWriteBuffer();

@@ -261,7 +261,7 @@ pub(crate) fn alloc_va_aligned(pages: usize, align: u64) -> Option<u64> {
 /// is a position in its allocation bitmap, which NK does not have.)
 pub(crate) fn check_held(va: u64, pages: usize) {
     if space::holder(&LIVE.lock(), va, pages).is_none() {
-        crate::kcore::bugcheck::stop(0xDA, [0x302, va as usize, pages, 0]);
+        crate::kcore::bugcheck::stop(0xDA, [0x302, crate::rt::usize_from_u64(va), pages, 0]);
     }
 }
 
@@ -296,7 +296,7 @@ pub(crate) unsafe fn free_va(va: u64, pages: usize) {
         }
     };
     let Some(whole) = outcome else {
-        crate::kcore::bugcheck::stop(0xDA, [0x302, va as usize, pages, 0]);
+        crate::kcore::bugcheck::stop(0xDA, [0x302, crate::rt::usize_from_u64(va), pages, 0]);
     };
     if whole {
         NEXT_VA.lock().give_back(va, pages);
@@ -332,7 +332,7 @@ pub(crate) fn map_device_for_good(pa: Pa, bytes: u64) -> Option<u64> {
     let align = if large { BLOCK } else { PAGE_SIZE as u64 };
     let va = {
         let mut space = NEXT_VA.lock();
-        let va = space.take((bytes / PAGE_SIZE as u64) as usize, align)?;
+        let va = space.take(crate::rt::usize_from_u64(bytes / PAGE_SIZE as u64), align)?;
         let (root, arch_pt) = (arch::pt_root_of(va), arch::pt_arch());
         pt::map_range(
             &mut Tables,

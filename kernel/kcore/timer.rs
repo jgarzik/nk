@@ -235,10 +235,12 @@ unsafe fn insert(table: &Table, buckets: &mut TimerBuckets, timer: *mut KTIMER, 
         .cast::<u8>();
     // SAFETY: `timer` is in no table and its fields belong to `buckets` lock.
     unsafe { due_slot.write(due) };
+    let proc_u16 = u16::try_from(pcr::current_processor()).unwrap_or(u16::MAX);
     // SAFETY: `timer` is in no table and its fields belong to `buckets` lock.
-    unsafe { proc_slot.write(pcr::current_processor() as u16) };
+    unsafe { proc_slot.write(proc_u16) };
+    let hand_u8 = u8::try_from(timer_hand(due)).unwrap_or(u8::MAX);
     // SAFETY: `timer` is in no table and its fields belong to `buckets` lock.
-    unsafe { hand_slot.write(timer_hand(due) as u8) };
+    unsafe { hand_slot.write(hand_u8) };
     let due_fn = |l| {
         // SAFETY: every link in `buckets` belongs to a live listed `KTIMER`.
         unsafe { due_of(l) }
@@ -263,7 +265,7 @@ unsafe fn fire(timer_dpc: *mut KDPC) {
         unsafe {
             let _ = dpc::insert_queue(
                 timer_dpc,
-                (now as u32 as usize) as *mut c_void,
+                crate::rt::usize_from_u64(now & u64::from(u32::MAX)) as *mut c_void,
                 ((now >> 32) as usize) as *mut c_void,
             );
         }
@@ -530,7 +532,7 @@ pub(crate) unsafe fn set(
         timer_lock.set_signal_state(1);
         let woken = timer_lock.satisfy();
         if period > 0 {
-            let next = now + period as u64 * 10_000;
+            let next = now + u64::from(period.cast_unsigned()) * 10_000;
             let mut buckets = table.buckets.lock();
             // SAFETY: `timer` is in no table and `timer_lock` is at `DISPATCH_LEVEL`.
             unsafe { insert(table, &mut buckets, timer, next) };
@@ -789,16 +791,17 @@ mod embedded_tests {
             if set(in_ms(ms), 0) {
                 return Err("an idle timer was reported pending");
             }
-            if await_fired(1, ms as u64 + 500) != 1 {
+            let ms_u64 = ms.cast_unsigned();
+            if await_fired(1, ms_u64 + 500) != 1 {
                 return Err("a timer did not fire");
             }
             let waited = FIRED_AT.load(Ordering::Relaxed) - asked;
-            if waited < ms as u64 * 10_000 {
+            if waited < ms_u64 * 10_000 {
                 return Err("a timer fired before its time");
             }
             // Due, the next tick, its DPC: two ticks is already generous on
             // real hardware; an emulated machine gets more.
-            if waited > ms as u64 * 10_000 + 20 * TIME_INCREMENT {
+            if waited > ms_u64 * 10_000 + 20 * TIME_INCREMENT {
                 return Err("a timer fired more than twenty ticks late");
             }
             if !signalled() {
@@ -809,7 +812,7 @@ mod embedded_tests {
                 return Err("a one-shot timer fired twice");
             }
         }
-        Ok(delays.len() as u32)
+        Ok(u32::try_from(delays.len()).unwrap_or(u32::MAX))
     }
 
     /// A second timer and DPC, for the test that needs two.
@@ -995,7 +998,7 @@ mod embedded_tests {
     /// A timer set on another processor fires there, and can be cancelled
     /// from here. Returns the processor used.
     pub(crate) fn other_cpu_test() -> Result<u32, &'static str> {
-        let target = super::super::smp::online_count() as u32 - 1;
+        let target = super::super::smp::online_count_u32() - 1;
         prepare();
         if !set_on(target as usize, 20) {
             return Err("the DPC that sets the timer did not run");

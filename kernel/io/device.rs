@@ -326,8 +326,41 @@ impl<'a> DevPtr<'a> {
 const DEVICE_QUEUE_OBJECT: i16 = 0x14;
 /// Pool tag of a volume parameter block, as Windows spells it.
 const VPB_TAG: u32 = u32::from_le_bytes(*b"Vpb ");
+/// Size of `DEVICE_OBJECT`, compile-time checked to fit in 16-bit `Size`.
+const DEVICE_OBJECT_SIZE: u32 = {
+    const { assert!(size_of::<DEVICE_OBJECT>() <= 0xFFFF) };
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "size_of::<DEVICE_OBJECT>() is compile-time asserted to fit in u16/u32"
+    )]
+    {
+        size_of::<DEVICE_OBJECT>() as u32
+    }
+};
 /// The object's `Size` field is 16 bits.
-const MAX_EXTENSION: u32 = 0xFFFF - size_of::<DEVICE_OBJECT>() as u32;
+const MAX_EXTENSION: u32 = 0xFFFF - DEVICE_OBJECT_SIZE;
+/// Size of `VPB`, compile-time checked to fit in `i16`.
+const VPB_SIZE: i16 = {
+    const { assert!(size_of::<VPB>() <= i16::MAX as usize) };
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "size_of::<VPB>() is compile-time asserted to fit in i16"
+    )]
+    {
+        size_of::<VPB>() as i16
+    }
+};
+/// Size of `KDEVICE_QUEUE`, compile-time checked to fit in `i16`.
+const KDEVICE_QUEUE_SIZE: i16 = {
+    const { assert!(size_of::<KDEVICE_QUEUE>() <= i16::MAX as usize) };
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "size_of::<KDEVICE_QUEUE>() is compile-time asserted to fit in i16"
+    )]
+    {
+        size_of::<KDEVICE_QUEUE>() as i16
+    }
+};
 
 /// Stop if `device` is not a device object: a driver passed garbage.
 ///
@@ -429,7 +462,7 @@ pub(crate) unsafe fn create_device(
         // SAFETY: `vpb` is a fresh zeroed block of a VPB's size owned by this device.
         unsafe { (*vpb).Type = IO_TYPE_VPB };
         // SAFETY: `vpb` is a fresh block owned by this device.
-        unsafe { (*vpb).Size = size_of::<VPB>() as i16 };
+        unsafe { (*vpb).Size = VPB_SIZE };
         // SAFETY: `vpb` is a fresh block owned by this device.
         unsafe { (*vpb).RealDevice = device };
         // SAFETY: `device` is a fresh, exclusively owned `DEVICE_OBJECT` block.
@@ -447,8 +480,13 @@ pub(crate) unsafe fn create_device(
     unsafe { (*extra).DeviceObject = device };
     // SAFETY: `device` is a fresh, exclusively owned `DEVICE_OBJECT` block.
     unsafe { (*device).Type = IO_TYPE_DEVICE };
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "extension_size <= MAX_EXTENSION guarantees DEVICE_OBJECT_SIZE + extension_size <= u16::MAX"
+    )]
+    let device_size = (DEVICE_OBJECT_SIZE + extension_size) as u16;
     // SAFETY: `device` is a fresh, exclusively owned `DEVICE_OBJECT` block.
-    unsafe { (*device).Size = (size_of::<DEVICE_OBJECT>() as u32 + extension_size) as u16 };
+    unsafe { (*device).Size = device_size };
     // SAFETY: `device` is a fresh, exclusively owned `DEVICE_OBJECT` block.
     unsafe { (*device).DriverObject = driver };
     // Hold an OB pointer reference on `DRIVER_OBJECT` for the
@@ -496,7 +534,7 @@ pub(crate) unsafe fn create_device(
     // SAFETY: `queue` points to the unexposed `DeviceQueue` inside the fresh `DEVICE_OBJECT`.
     unsafe { (*queue).Type = DEVICE_QUEUE_OBJECT };
     // SAFETY: `queue` points to the unexposed `DeviceQueue` inside the fresh `DEVICE_OBJECT`.
-    unsafe { (*queue).Size = size_of::<KDEVICE_QUEUE>() as i16 };
+    unsafe { (*queue).Size = KDEVICE_QUEUE_SIZE };
     let list_head = queue
         .wrapping_byte_add(core::mem::offset_of!(KDEVICE_QUEUE, DeviceListHead))
         .cast::<nk_ntabi::ke::LIST_ENTRY>();

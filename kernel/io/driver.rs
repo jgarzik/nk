@@ -108,6 +108,29 @@ pub(crate) enum DriverError {
 
 const TAG_DRIVER_NAME: u32 = u32::from_le_bytes(*b"IoDn");
 
+/// Size of `DRIVER_OBJECT`, compile-time checked to fit in `i16`.
+const DRIVER_OBJECT_SIZE: i16 = {
+    const { assert!(size_of::<DRIVER_OBJECT>() <= i16::MAX as usize) };
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "size_of::<DRIVER_OBJECT>() is compile-time asserted to fit in i16"
+    )]
+    {
+        size_of::<DRIVER_OBJECT>() as i16
+    }
+};
+
+/// Extract a 32-bit `NTSTATUS` from the low 32 bits of an `seh::call_base` return register.
+#[inline]
+const fn status_from_reg(raw: usize) -> NTSTATUS {
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "Windows ABI returns 32-bit NTSTATUS in the low 32 bits of the return register"
+    )]
+    let lo = raw as u32;
+    lo.cast_signed()
+}
+
 fn wide(prefix: &str, name: &str) -> Vec<u16> {
     prefix
         .encode_utf16()
@@ -119,8 +142,8 @@ fn wide(prefix: &str, name: &str) -> Vec<u16> {
 fn counted(s: &mut [u16]) -> UNICODE_STRING {
     let bytes = (s.len() - 1) * 2;
     UNICODE_STRING {
-        Length: bytes as u16,
-        MaximumLength: (bytes + 2) as u16,
+        Length: u16::try_from(bytes).unwrap_or(u16::MAX),
+        MaximumLength: u16::try_from(bytes + 2).unwrap_or(u16::MAX),
         Buffer: s.as_mut_ptr(),
     }
 }
@@ -134,6 +157,14 @@ fn alloc_driver_name_strings(
     service_offset: usize,
 ) -> Option<(UNICODE_STRING, UNICODE_STRING)> {
     let total_bytes = wide_name.len().checked_mul(2)?;
+    let full_bytes = (wide_name.len().saturating_sub(1)) * 2;
+    let svc_off = service_offset.min(wide_name.len().saturating_sub(1));
+    let svc_len = (wide_name.len().saturating_sub(1) - svc_off) * 2;
+    let svc_max = (wide_name.len() - svc_off) * 2;
+    let full_u16 = u16::try_from(full_bytes).ok()?;
+    let total_u16 = u16::try_from(total_bytes).ok()?;
+    let svc_len_u16 = u16::try_from(svc_len).ok()?;
+    let svc_max_u16 = u16::try_from(svc_max).ok()?;
     let raw = pool::alloc(total_bytes, TAG_DRIVER_NAME).cast::<u16>();
     if raw.is_null() {
         return None;
@@ -142,20 +173,16 @@ fn alloc_driver_name_strings(
     unsafe {
         core::ptr::copy_nonoverlapping(wide_name.as_ptr(), raw, wide_name.len());
     }
-    let full_bytes = (wide_name.len().saturating_sub(1)) * 2;
     let driver_us = UNICODE_STRING {
-        Length: full_bytes as u16,
-        MaximumLength: total_bytes as u16,
+        Length: full_u16,
+        MaximumLength: total_u16,
         Buffer: raw,
     };
-    let svc_off = service_offset.min(wide_name.len().saturating_sub(1));
-    let svc_len = (wide_name.len().saturating_sub(1) - svc_off) * 2;
-    let svc_max = (wide_name.len() - svc_off) * 2;
     // SAFETY: `svc_off < wide_name.len()`, so `raw.add(svc_off)` is in-bounds.
     let svc_buf = unsafe { raw.add(svc_off) };
     let svc_us = UNICODE_STRING {
-        Length: svc_len as u16,
-        MaximumLength: svc_max as u16,
+        Length: svc_len_u16,
+        MaximumLength: svc_max_u16,
         Buffer: svc_buf,
     };
     Some((driver_us, svc_us))
@@ -291,13 +318,13 @@ pub(crate) fn load_or_reinit_extended_service(path: &str) -> NTSTATUS {
         let mut reg = counted(&mut reg_path);
         // SAFETY: `entry_addr` is the loaded PE's `DriverEntry`; `obj` and `reg`
         // live through the SEH-guarded call.
-        let status = unsafe {
+        let status = status_from_reg(unsafe {
             seh::call_base(
-                entry_addr as usize,
+                crate::rt::usize_from_u64(entry_addr),
                 [obj.as_ptr().addr(), (&raw mut reg).addr(), 0, 0],
                 Unhandled::SystemThread,
-            ) as u32 as NTSTATUS
-        };
+            )
+        });
         if !nt_success(status)
             && !already_mapped
             && let Some(sess) = crate::process::session::current_session_ref()
@@ -349,22 +376,26 @@ pub(crate) fn load_or_reinit_extended_service(path: &str) -> NTSTATUS {
     let image_shared = image.shared;
     // SAFETY: `object` is a freshly created `DRIVER_OBJECT` not yet published.
     unsafe { attach_image(object, image) };
+    let entry_usize = crate::rt::usize_from_u64(entry_addr);
     // SAFETY: `entry_addr` is the mapped PE image's entry point.
-    let entry: DriverFn<DRIVER_INITIALIZE> =
-        unsafe { seh::driver_fn_from_addr(entry_addr as usize) };
+    let entry: DriverFn<DRIVER_INITIALIZE> = unsafe { seh::driver_fn_from_addr(entry_usize) };
     let extension = object.wrapping_add(1).cast::<DRIVER_EXTENSION>();
     // SAFETY: `extension` points to the fresh zeroed `DRIVER_EXTENSION` immediately after `object`.
     unsafe { (*extension).DriverObject = object };
     // SAFETY: `object` is a fresh zeroed `DRIVER_OBJECT`.
     unsafe { (*object).Type = IO_TYPE_DRIVER };
     // SAFETY: `object` is a fresh zeroed `DRIVER_OBJECT`.
-    unsafe { (*object).Size = size_of::<DRIVER_OBJECT>() as i16 };
+    unsafe { (*object).Size = DRIVER_OBJECT_SIZE };
     // SAFETY: `object` is a fresh zeroed `DRIVER_OBJECT`.
     unsafe { (*object).DriverExtension = extension };
     // SAFETY: `object` is a fresh zeroed `DRIVER_OBJECT`.
-    unsafe { (*object).DriverStart = core::ptr::with_exposed_provenance_mut(image_base as usize) };
+    unsafe {
+        (*object).DriverStart =
+            core::ptr::with_exposed_provenance_mut(crate::rt::usize_from_u64(image_base));
+    }
+    let driver_size = u32::try_from(image_size).unwrap_or(u32::MAX);
     // SAFETY: `object` is a fresh zeroed `DRIVER_OBJECT`.
-    unsafe { (*object).DriverSize = image_size as u32 };
+    unsafe { (*object).DriverSize = driver_size };
     // SAFETY: `object` is a fresh zeroed `DRIVER_OBJECT`.
     unsafe { (*object).DriverInit = entry };
     let default_dispatch: [DriverFn<DRIVER_DISPATCH>; IRP_MJ_MAXIMUM_FUNCTION + 1] =
@@ -373,13 +404,13 @@ pub(crate) fn load_or_reinit_extended_service(path: &str) -> NTSTATUS {
     unsafe { (*object).MajorFunction = default_dispatch };
 
     // SAFETY: SEH-guarded `DriverEntry(object, &reg)` call.
-    let status = unsafe {
+    let status = status_from_reg(unsafe {
         seh::call_base(
-            entry_addr as usize,
+            entry_usize,
             [object.addr(), (&raw mut reg).addr(), 0, 0],
             Unhandled::SystemThread,
-        ) as u32 as NTSTATUS
-    };
+        )
+    });
     if nt_success(status) {
         let duplicate = {
             let mut list = EXTENDED_SERVICES.lock();
@@ -405,7 +436,7 @@ pub(crate) fn load_or_reinit_extended_service(path: &str) -> NTSTATUS {
             crate::debug::verify(format_args!(
                 "{leaf}: DriverEntry failed ({:#010x}) and left device objects behind; the \
                  image stays mapped until they are deleted",
-                status as u32
+                status.cast_unsigned()
             ));
         }
         // Drop creator reference; `driver::deleted` unloads non-shared images
@@ -505,7 +536,7 @@ pub(super) fn load(
         name,
     );
     let mut registry = counted(&mut registry_path);
-    let entry_addr = image.entry as usize;
+    let entry_addr = crate::rt::usize_from_u64(image.entry);
     let image_base = image.base;
     let image_size = image.size;
     let image_shared = image.shared;
@@ -527,11 +558,12 @@ pub(super) fn load(
     // SAFETY: `object` is a fresh zeroed `DRIVER_OBJECT`.
     unsafe { (*object).Type = IO_TYPE_DRIVER };
     // SAFETY: `object` is a fresh zeroed `DRIVER_OBJECT`.
-    unsafe { (*object).Size = size_of::<DRIVER_OBJECT>() as i16 };
+    unsafe { (*object).Size = DRIVER_OBJECT_SIZE };
     // SAFETY: `object` is a fresh zeroed `DRIVER_OBJECT`.
     unsafe { (*object).DriverStart = image_base as PVOID };
+    let driver_size = u32::try_from(image_size).unwrap_or(u32::MAX);
     // SAFETY: `object` is a fresh zeroed `DRIVER_OBJECT`.
-    unsafe { (*object).DriverSize = image_size as u32 };
+    unsafe { (*object).DriverSize = driver_size };
     // SAFETY: `object` is a fresh zeroed `DRIVER_OBJECT`.
     unsafe { (*object).DriverExtension = extension };
     // SAFETY: `object` is a fresh zeroed `DRIVER_OBJECT`.
@@ -562,7 +594,7 @@ pub(super) fn load(
     }
     // SAFETY: `entry_addr` is the entry point of the mapped image; `object`
     // and `registry` live through the call.
-    let status = unsafe {
+    let status = status_from_reg(unsafe {
         // An exception the entry point lets out is unhandled in a
         // system thread, as on Windows, where one runs it. That holds
         // too when a driver started the service (`ZwLoadDriver`):
@@ -572,8 +604,8 @@ pub(super) fn load(
             entry_addr,
             [object.addr(), (&raw mut registry).addr(), 0, 0],
             Unhandled::SystemThread,
-        ) as u32 as NTSTATUS
-    };
+        )
+    });
     if !nt_success(status) {
         let record = {
             let mut drivers = DRIVERS.lock();
@@ -595,7 +627,7 @@ pub(super) fn load(
             crate::debug::verify(format_args!(
                 "{name}: DriverEntry failed ({:#010x}) and left device objects behind; \
                  device references keep the driver image mapped until deleted",
-                status as u32
+                status.cast_unsigned()
             ));
         }
         // Remove the namespace entry and drop the creator reference. If no
@@ -675,7 +707,7 @@ pub(crate) fn builtin_in(
     // SAFETY: `object` is a fresh zeroed `DRIVER_OBJECT` nothing else knows yet.
     unsafe { (*object).Type = IO_TYPE_DRIVER };
     // SAFETY: `object` is a fresh zeroed `DRIVER_OBJECT` nothing else knows yet.
-    unsafe { (*object).Size = size_of::<DRIVER_OBJECT>() as i16 };
+    unsafe { (*object).Size = DRIVER_OBJECT_SIZE };
     // SAFETY: `object` is a fresh zeroed `DRIVER_OBJECT` nothing else knows yet.
     unsafe { (*object).DriverExtension = extension };
     // SAFETY: `object` is a fresh zeroed `DRIVER_OBJECT` nothing else knows yet.
@@ -772,7 +804,7 @@ pub(crate) unsafe extern "C" fn IoCreateDriver(
     // SAFETY: `object` is a fresh zeroed `DRIVER_OBJECT`.
     unsafe { (*object).Type = IO_TYPE_DRIVER };
     // SAFETY: `object` is a fresh zeroed `DRIVER_OBJECT`.
-    unsafe { (*object).Size = size_of::<DRIVER_OBJECT>() as i16 };
+    unsafe { (*object).Size = DRIVER_OBJECT_SIZE };
     // SAFETY: `object` is a fresh zeroed `DRIVER_OBJECT`.
     unsafe { (*object).DriverExtension = extension };
     // SAFETY: `object` is a fresh zeroed `DRIVER_OBJECT`.
@@ -1096,7 +1128,7 @@ pub(crate) fn with_initializing_driver<R>(
     // SAFETY: `object` is a fresh zeroed `DRIVER_OBJECT`.
     unsafe { (*object).Type = IO_TYPE_DRIVER };
     // SAFETY: `object` is a fresh zeroed `DRIVER_OBJECT`.
-    unsafe { (*object).Size = size_of::<DRIVER_OBJECT>() as i16 };
+    unsafe { (*object).Size = DRIVER_OBJECT_SIZE };
     // SAFETY: `object` is a fresh zeroed `DRIVER_OBJECT`.
     unsafe { (*object).DriverExtension = extension };
     // SAFETY: `object` is a fresh zeroed `DRIVER_OBJECT`.

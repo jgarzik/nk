@@ -89,7 +89,7 @@ unsafe fn send(
         .expect("fresh paging IRP has a stack location");
     next.set_major_function(major);
     next.set_flags(sl_flags);
-    next.set_parameters([u64::from(mdl_bytes), 0, offset as u64, 0]);
+    next.set_parameters([u64::from(mdl_bytes), 0, offset.cast_unsigned(), 0]);
     // SAFETY: caller guarantees `mdl` stays live and locked until `event` is signalled.
     unsafe { view.set_mdl_address(mdl) };
     // SAFETY: caller guarantees `iosb` stays live until `event` is signalled.

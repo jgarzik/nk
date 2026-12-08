@@ -75,7 +75,7 @@ fn queue(state: *mut KAPC_STATE, mode: PreviousMode) -> *mut LIST_ENTRY {
     state
         .wrapping_byte_add(core::mem::offset_of!(KAPC_STATE, ApcListHead))
         .cast::<LIST_ENTRY>()
-        .wrapping_add(mode.as_i8() as usize & 1)
+        .wrapping_add(usize::from(mode.as_i8().cast_unsigned() & 1))
 }
 
 /// The current state's queue of kernel APCs.
@@ -419,7 +419,13 @@ pub(crate) unsafe fn initialize_apc(
         // SAFETY: caller guarantees `target` is a live `Thread`.
         unsafe { slot.read() }
     } else {
-        environment as u8
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "KAPC_ENVIRONMENT is a 0..=3 C enum stored in u8 ApcStateIndex"
+        )]
+        {
+            environment as u8
+        }
     };
     let special = normal.is_none();
     let type_slot = apc
@@ -454,8 +460,14 @@ pub(crate) unsafe fn initialize_apc(
         .cast::<u8>();
     // SAFETY: caller guarantees `apc` points to writable `KAPC` storage.
     unsafe { type_slot.write(APC_OBJECT) };
+    const { assert!(size_of::<KAPC>() <= u8::MAX as usize) };
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "KAPC size asserted <= u8::MAX"
+    )]
+    let apc_size = size_of::<KAPC>() as u8;
     // SAFETY: caller guarantees `apc` points to writable `KAPC` storage.
-    unsafe { size_slot.write(size_of::<KAPC>() as u8) };
+    unsafe { size_slot.write(apc_size) };
     // SAFETY: caller guarantees `apc` points to writable `KAPC` storage.
     unsafe { state_idx_slot.write(index) };
     // SAFETY: caller guarantees `apc` points to writable `KAPC` storage.
@@ -705,7 +717,7 @@ pub(crate) unsafe fn insert_queue_apc(
             }
         }
     };
-    let boost = increment.clamp(0, i32::from(i8::MAX)) as i8;
+    let boost = i8::try_from(increment.clamp(0, i32::from(i8::MAX))).unwrap_or(i8::MAX);
     if is_user_apc {
         // SeqCst: pairs with the `SeqCst` fence in `wait::alertable_wait_begins`.
         fence(Ordering::SeqCst);

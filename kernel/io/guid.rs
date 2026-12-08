@@ -24,6 +24,7 @@ const STATUS_BUFFER_OVERFLOW: NTSTATUS = 0x8000_0005_u32 as NTSTATUS;
 const TAG: u32 = u32::from_le_bytes(*b"IoVg");
 /// `MOUNTMGR_MOUNT_POINT`: three offset-and-length pairs.
 const MOUNT_POINT: usize = 0x18;
+const MOUNT_POINT_U32: u32 = 0x18;
 
 /// Send `METHOD_BUFFERED` control `code` to `dev` and wait: returns status and
 /// bytes written into `output`.
@@ -43,9 +44,12 @@ fn mount_point_of(
     let (file_ref, device) =
         super::file::get_device_object_pointer("\\Device\\MountPointManager", 0x80)?;
     let _hold_file = file_ref;
+    let Ok(name_bytes) = u16::try_from(name.len().saturating_mul(2)) else {
+        return Err(STATUS_NAME_TOO_LONG);
+    };
     let mut input = alloc::vec![0u8; MOUNT_POINT + name.len() * 2];
-    input[16..20].copy_from_slice(&(MOUNT_POINT as u32).to_le_bytes());
-    input[20..22].copy_from_slice(&((name.len() * 2) as u16).to_le_bytes());
+    input[16..20].copy_from_slice(&MOUNT_POINT_U32.to_le_bytes());
+    input[20..22].copy_from_slice(&name_bytes.to_le_bytes());
     for (i, c) in name.iter().enumerate() {
         input[MOUNT_POINT + 2 * i..MOUNT_POINT + 2 * i + 2].copy_from_slice(&c.to_le_bytes());
     }
@@ -191,6 +195,9 @@ pub(crate) unsafe extern "C" fn IoVolumeDeviceToGuidPath(
         Ok(link) => link,
         Err(status) => return status,
     };
+    let Ok(byte_len) = u16::try_from(link.len().saturating_mul(2)) else {
+        return STATUS_NAME_TOO_LONG;
+    };
     let buffer = pool::alloc(link.len() * 2, TAG).cast::<u16>();
     if buffer.is_null() {
         return STATUS_INSUFFICIENT_RESOURCES;
@@ -198,8 +205,8 @@ pub(crate) unsafe extern "C" fn IoVolumeDeviceToGuidPath(
     // SAFETY: `buffer` is freshly allocated for `link.len()` UTF-16 units and does not overlap `link`.
     unsafe { core::ptr::copy_nonoverlapping(link.as_ptr(), buffer, link.len()) };
     let out = UNICODE_STRING {
-        Length: (link.len() * 2) as u16,
-        MaximumLength: (link.len() * 2) as u16,
+        Length: byte_len,
+        MaximumLength: byte_len,
         Buffer: buffer,
     };
     // SAFETY: caller guarantees `path` points to writable `UNICODE_STRING` storage.
@@ -274,6 +281,12 @@ pub(crate) unsafe extern "C" fn IoVolumeDeviceToDosName(
         },
     };
     let bytes = (chosen.len() + 1) * 2;
+    let Ok(len_u16) = u16::try_from(chosen.len().saturating_mul(2)) else {
+        return STATUS_NAME_TOO_LONG;
+    };
+    let Ok(max_u16) = u16::try_from(bytes) else {
+        return STATUS_NAME_TOO_LONG;
+    };
     let buffer = pool::alloc(bytes, TAG).cast::<u16>();
     if buffer.is_null() {
         return STATUS_INSUFFICIENT_RESOURCES;
@@ -284,8 +297,8 @@ pub(crate) unsafe extern "C" fn IoVolumeDeviceToDosName(
     // SAFETY: `term` points to the trailing NUL slot within the freshly allocated `buffer`.
     unsafe { term.write(0) };
     let out = UNICODE_STRING {
-        Length: (chosen.len() * 2) as u16,
-        MaximumLength: bytes as u16,
+        Length: len_u16,
+        MaximumLength: max_u16,
         Buffer: buffer,
     };
     // SAFETY: caller guarantees non-null `dos_name` points to writable `UNICODE_STRING` storage.

@@ -87,7 +87,12 @@ fn cpuid(leaf: u32, subleaf: u32) -> (u32, u32, u32, u32) {
             options(nomem, nostack),
         );
     }
-    (eax, ebx_full as u32, ecx, edx)
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "cpuid writes a 32-bit value to EBX (zero-extended into the 64-bit scratch register)"
+    )]
+    let ebx = ebx_full as u32;
+    (eax, ebx, ecx, edx)
 }
 
 fn enable_cr4_osxsave() {
@@ -105,13 +110,18 @@ fn enable_cr4_osxsave() {
 }
 
 fn write_xcr0(mask: u64) {
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "xsetbv takes the low 32 bits of XCR0 in EAX"
+    )]
+    let lo = mask as u32;
     // SAFETY: called only after `CR4.OSXSAVE` is enabled and `mask` has been
     // masked against CPUID.0Dh.0 supported bits with x87 (bit 0) set.
     unsafe {
         core::arch::asm!(
             "xsetbv",
             in("ecx") 0u32,
-            in("eax") mask as u32,
+            in("eax") lo,
             in("edx") (mask >> 32) as u32,
             options(nomem, nostack),
         );
@@ -387,13 +397,18 @@ pub(crate) unsafe fn restore(area: *mut u8) {
 unsafe fn save_mask_raw(area: *mut u8, mask: u64) {
     let rf = mask & enabled_mask();
     if use_xsave() {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "xsave64 takes the low 32 bits of the RFBM mask in EAX"
+        )]
+        let lo = rf as u32;
         // SAFETY: caller guarantees `area` is 64-byte aligned and writable for `area_size()`
         // bytes; `use_xsave()` is only true when `CR4.OSXSAVE` is set.
         unsafe {
             core::arch::asm!(
                 "xsave64 [{p}]",
                 p = in(reg) area,
-                in("eax") rf as u32,
+                in("eax") lo,
                 in("edx") (rf >> 32) as u32,
                 options(nostack),
             );
@@ -417,13 +432,18 @@ unsafe fn save_mask_raw(area: *mut u8, mask: u64) {
 unsafe fn restore_mask_raw(area: *mut u8, mask: u64) {
     let rf = mask & enabled_mask();
     if use_xsave() {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "xrstor64 takes the low 32 bits of the RFBM mask in EAX"
+        )]
+        let lo = rf as u32;
         // SAFETY: caller guarantees `area` is 64-byte aligned with a valid XSAVE image;
         // `use_xsave()` is only true when `CR4.OSXSAVE` is set.
         unsafe {
             core::arch::asm!(
                 "xrstor64 [{p}]",
                 p = in(reg) area,
-                in("eax") rf as u32,
+                in("eax") lo,
                 in("edx") (rf >> 32) as u32,
                 options(nostack),
             );
@@ -461,7 +481,7 @@ pub(crate) unsafe fn write_kusd_features(page: *mut u8) {
 /// `page` points to the mapped `KUSER_SHARED_DATA` page.
 pub(crate) unsafe fn write_kusd_xstate(page: *mut u8) {
     let enabled = enabled_mask();
-    let size = area_size() as u32;
+    let size = u32::try_from(area_size()).unwrap_or(u32::MAX);
     let mut cfg = XSTATE_CONFIGURATION {
         EnabledFeatures: enabled,
         EnabledVolatileFeatures: enabled,

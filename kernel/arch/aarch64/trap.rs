@@ -726,13 +726,23 @@ pub(crate) fn fp_trap_test() -> Result<(), &'static str> {
 fn context_of(frame: &Frame) -> Context {
     let mut c = seh::empty_context();
     c.ContextFlags = CONTEXT_FULL;
-    c.Cpsr = frame.spsr as u32;
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "Windows ARM64 CONTEXT.Cpsr stores the low 32 bits of SPSR_EL1"
+    )]
+    let cpsr = frame.spsr as u32;
+    c.Cpsr = cpsr;
     c.X.copy_from_slice(&frame.x[..29]);
     (c.Fp, c.Lr, c.Sp, c.Pc) = (frame.x[29], frame.x[30], frame.sp, frame.elr);
     for (v, [low, high]) in c.V.iter_mut().zip(frame.q) {
         (v.Low, v.High) = (low, high as i64);
     }
-    (c.Fpcr, c.Fpsr) = (frame.fpcr as u32, frame.fpsr as u32);
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "ARM64 FPCR and FPSR are 32-bit architectural registers stored in 64-bit Frame slots"
+    )]
+    let (fpcr, fpsr) = (frame.fpcr as u32, frame.fpsr as u32);
+    (c.Fpcr, c.Fpsr) = (fpcr, fpsr);
     c
 }
 
@@ -744,7 +754,7 @@ fn resume_as(frame: &mut Frame, c: &Context) {
     (frame.x[29], frame.x[30], frame.sp, frame.elr) = (c.Fp, c.Lr, c.Sp, c.Pc);
     frame.spsr = frame.spsr & !SPSR_NZCV | u64::from(c.Cpsr) & SPSR_NZCV;
     for (slot, v) in frame.q.iter_mut().zip(&c.V) {
-        *slot = [v.Low, v.High as u64];
+        *slot = [v.Low, v.High.cast_unsigned()];
     }
     (frame.fpcr, frame.fpsr) = (u64::from(c.Fpcr), u64::from(c.Fpsr));
 }
@@ -819,12 +829,20 @@ extern "C" fn trap_handler(frame: &mut Frame, vector: u64) -> u8 {
             Some(EC_PC_ALIGNMENT | EC_SP_ALIGNMENT) => {
                 // SAFETY: EL0 synchronous exception at PASSIVE_LEVEL.
                 unsafe { super::enable_interrupts() };
-                super::user::handle_user_exception(frame, STATUS_DATATYPE_MISALIGNMENT as u32, &[])
+                super::user::handle_user_exception(
+                    frame,
+                    STATUS_DATATYPE_MISALIGNMENT.cast_unsigned(),
+                    &[],
+                )
             }
             Some(EC_DATA_ABORT_LOWER) if frame.esr & ABORT_STATUS == DFSC_ALIGNMENT => {
                 // SAFETY: EL0 alignment fault at PASSIVE_LEVEL.
                 unsafe { super::enable_interrupts() };
-                super::user::handle_user_exception(frame, STATUS_DATATYPE_MISALIGNMENT as u32, &[])
+                super::user::handle_user_exception(
+                    frame,
+                    STATUS_DATATYPE_MISALIGNMENT.cast_unsigned(),
+                    &[],
+                )
             }
             Some(abort @ (EC_DATA_ABORT_LOWER | EC_INSTRUCTION_ABORT_LOWER))
                 if frame.esr & ABORT_STATUS < ABORT_BY_TABLES =>
@@ -849,14 +867,14 @@ extern "C" fn trap_handler(frame: &mut Frame, vector: u64) -> u8 {
                         {
                             super::user::handle_user_exception(
                                 frame,
-                                status as u32,
+                                status.cast_unsigned(),
                                 &[access, frame.far],
                             )
                         } else {
                             super::user::handle_user_exception(
                                 frame,
                                 STATUS_IN_PAGE_ERROR,
-                                &[access, frame.far, u64::from(status as u32)],
+                                &[access, frame.far, u64::from(status.cast_unsigned())],
                             )
                         }
                     }
@@ -874,7 +892,11 @@ extern "C" fn trap_handler(frame: &mut Frame, vector: u64) -> u8 {
             Some(EC_SYSREG) => {
                 // SAFETY: EL0 privileged-instruction delivery at PASSIVE_LEVEL.
                 unsafe { super::enable_interrupts() };
-                super::user::handle_user_exception(frame, STATUS_PRIVILEGED_INSTRUCTION as u32, &[])
+                super::user::handle_user_exception(
+                    frame,
+                    STATUS_PRIVILEGED_INSTRUCTION.cast_unsigned(),
+                    &[],
+                )
             }
             Some(EC_UNKNOWN) => {
                 // SAFETY: EL0 illegal/privileged-instruction delivery at PASSIVE_LEVEL.
@@ -885,7 +907,7 @@ extern "C" fn trap_handler(frame: &mut Frame, vector: u64) -> u8 {
                     .and_then(|p| crate::memory::user::read_pod_user(p).ok())
                     .is_some_and(|insn| (insn & 0xFFC0_0000) == 0xD500_0000)
                 {
-                    STATUS_PRIVILEGED_INSTRUCTION as u32
+                    STATUS_PRIVILEGED_INSTRUCTION.cast_unsigned()
                 } else {
                     STATUS_ILLEGAL_INSTRUCTION
                 };
@@ -987,12 +1009,12 @@ extern "C" fn trap_handler(frame: &mut Frame, vector: u64) -> u8 {
                     nk_ntabi::status::STATUS_GUARD_PAGE_VIOLATION
                         | nk_ntabi::status::STATUS_STACK_OVERFLOW
                 ) {
-                    return deliver(frame, status as u32, &[access, frame.far]);
+                    return deliver(frame, status.cast_unsigned(), &[access, frame.far]);
                 }
                 return deliver(
                     frame,
                     STATUS_IN_PAGE_ERROR,
-                    &[access, frame.far, u64::from(status as u32)],
+                    &[access, frame.far, u64::from(status.cast_unsigned())],
                 );
             }
             stop = crate::kcore::seh::memory_fault(frame.far, access, frame.elr);

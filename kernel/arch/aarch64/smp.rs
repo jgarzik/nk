@@ -241,9 +241,10 @@ extern "C" fn entry(number: u64) -> ! {
     // exchanged for NK's low half: every processor has the same view.
     super::adopt_low_half();
     trap::init();
-    cpu::init(number as u32);
-    if let Err(why) = gic::init_cpu(number as usize) {
+    cpu::init(u32::try_from(number).expect("processor number exceeds u32"));
+    let cpu_idx = crate::rt::usize_from_u64(number);
+    if let Err(why) = gic::init_cpu(cpu_idx) {
         panic!("processor {number}: {why}");
     }
-    smp::ap_main(number as usize)
+    smp::ap_main(cpu_idx)
 }

@@ -271,7 +271,7 @@ impl IoCompletion {
 
     /// Current queue depth of `self`.
     pub(crate) fn depth(&self) -> u32 {
-        self.queue.lock().packets.len() as u32
+        u32::try_from(self.queue.lock().packets.len()).unwrap_or(u32::MAX)
     }
 
     /// Dispatcher header of `self`'s notification event (signaled while non-empty).
@@ -569,7 +569,12 @@ pub(crate) fn remove_io_completion_ex(
     )?;
     let src = FileIoCompletionInformation::as_bytes_slice(&entries[..n]);
     io_completion_information.copy_from_slice(src)?;
-    num_entries_removed.write(n as u32)?;
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "n <= entries.len() (64), fits in u32"
+    )]
+    let removed = n as u32;
+    num_entries_removed.write(removed)?;
     Ok(NtSuccess::SUCCESS)
 }
 

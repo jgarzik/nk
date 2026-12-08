@@ -435,13 +435,13 @@ impl UserStackWriter {
         loop {
             let mut probe_byte = [0u8; 1];
             let probe_addr = page.max(base);
-            let probe_range =
-                self.range
-                    .subrange((probe_addr - base) as usize, 1)
-                    .ok_or(Fault {
-                        address: probe_addr,
-                        access: crate::kcore::seh::ACCESS_READ,
-                    })?;
+            let probe_range = self
+                .range
+                .subrange(crate::rt::usize_from_u64(probe_addr - base), 1)
+                .ok_or(Fault {
+                    address: probe_addr,
+                    access: crate::kcore::seh::ACCESS_READ,
+                })?;
             copy_from_user(&mut probe_byte, probe_range)?;
             if page == bot_page {
                 break;
@@ -635,7 +635,7 @@ mod embedded_tests {
         unsafe { (HIGH as *mut u64).write_volatile(VALUE) };
         let target = smp::online_count() - 1;
         READ.store(0, Ordering::Release);
-        ipi::call_on(target, read_there, HIGH as usize);
+        ipi::call_on(target, read_there, crate::rt::usize_from_u64(HIGH));
         unmap_pages(HIGH, 1);
         if READ.load(Ordering::Acquire) != VALUE {
             return Err("another processor did not read what was written to a user page");
@@ -649,7 +649,7 @@ mod embedded_tests {
         use crate::kcore::seh::{ACCESS_READ, ACCESS_WRITE};
         let page = PAGE_SIZE as u64;
         map_pages(HIGH, 1).map_err(|_| "cannot map a user page")?;
-        let mapped = HIGH as usize;
+        let mapped = crate::rt::usize_from_u64(HIGH);
         let source = [0x5Au8; 32];
         let mut sink = [0u8; 32];
         let r0 = UserRange::new(mapped, 32).ok_or("mapped user range rejected")?;
@@ -685,7 +685,7 @@ mod embedded_tests {
         if !stack_ok {
             return Err("UserStackWriter alignment/write/rejection check failed");
         }
-        if UserRange::new(USER_PROBE_ADDRESS as usize, 1).is_some()
+        if UserRange::new(crate::rt::usize_from_u64(USER_PROBE_ADDRESS), 1).is_some()
             || UserRange::new(0xFFFF_8000_0000_0000usize, 8).is_some()
         {
             return Err("UserRange accepted kernel address");

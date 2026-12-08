@@ -587,6 +587,10 @@ pub(crate) unsafe fn run_callbacks() {
         // room for 32 MiB of ranges.
         Flags: 1,
         MaxVirtMemSize: 0x0200_0000,
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "KiBugCheckData[0] stores the u32 BugCheckCode widened to usize"
+        )]
         BugCheckCode: word(0) as u32,
         BugCheckParameter1: word(1),
         BugCheckParameter2: word(2),
@@ -611,12 +615,18 @@ pub(crate) unsafe fn run_callbacks() {
             BUFFER_INCOMPLETE
         }
     };
+    const { assert!(size_of::<KBUGCHECK_TRIAGE_DUMP_DATA>() <= u32::MAX as usize) };
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "KBUGCHECK_TRIAGE_DUMP_DATA size asserted <= u32::MAX"
+    )]
+    let triage_size = size_of::<KBUGCHECK_TRIAGE_DUMP_DATA>() as u32;
     // SAFETY: caller guarantees every other processor is stopped at HIGH_LEVEL.
     unsafe {
         call_reason(
             KB_CALLBACK_TRIAGE_DUMP_DATA,
             triage.cast(),
-            size_of::<KBUGCHECK_TRIAGE_DUMP_DATA>() as u32,
+            triage_size,
             finished,
         );
     }

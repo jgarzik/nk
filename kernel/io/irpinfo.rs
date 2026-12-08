@@ -123,7 +123,7 @@ fn retrieve_priority_info(
     }
     let base_slot = thread_raw.wrapping_add(BASE_PRIORITY).cast::<i8>();
     // SAFETY: `thread_raw` points to a live `SafeBody` `Thread`.
-    let base_prio = i32::from(unsafe { base_slot.read() }) as u32;
+    let base_prio = i32::from(unsafe { base_slot.read() }).cast_unsigned();
     let mut page = flags() >> THREAD_PAGE_PRIORITY_SHIFT & 7;
     if background() {
         page = page.min(NORMAL);
@@ -176,7 +176,14 @@ pub(crate) unsafe extern "C" fn IoGetRequestorProcessId(irp: *mut IRP) -> u32 {
         return 0;
     }
     // SAFETY: `process` is a live `SafeBody` `Process`.
-    unsafe { &*process }.pid() as u32
+    let pid = unsafe { &*process }.pid();
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "Windows IoGetRequestorProcessId returns the low 32 bits of the process ID"
+    )]
+    {
+        pid as u32
+    }
 }
 
 /// [`IoGetInitiatorProcess`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-iogetinitiatorprocess):
@@ -256,8 +263,12 @@ pub(crate) extern "C" fn IoIs32bitProcess(_irp: *mut IRP) -> u8 {
 /// Bounds `(low, high)` of the current kernel stack, or `(0, 0)` if unknown.
 fn current_stack_limits() -> (usize, usize) {
     let here = 0u8;
-    crate::kcore::unwind::stack_holding((&raw const here).addr() as u64)
-        .map_or((0, 0), |stack| (stack.base as usize, stack.top as usize))
+    crate::kcore::unwind::stack_holding((&raw const here).addr() as u64).map_or((0, 0), |stack| {
+        (
+            crate::rt::usize_from_u64(stack.base),
+            crate::rt::usize_from_u64(stack.top),
+        )
+    })
 }
 
 /// [`IoGetStackLimits`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iogetstacklimits):
@@ -576,7 +587,7 @@ pub(crate) unsafe extern "C" fn IoRaiseHardError(
     let st = view.status();
     kprintln!(
         "io: IoRaiseHardError irp={irp:p} dev={real_device:p} status={:#x}",
-        st as u32
+        st.cast_unsigned()
     );
     if view.flags() & IRP_SYNCHRONOUS_PAGING_IO != 0 {
         view.set_information(0);
@@ -598,7 +609,7 @@ pub(crate) unsafe extern "C" fn IoRaiseInformationalHardError(
 ) -> u8 {
     kprintln!(
         "io: IoRaiseInformationalHardError status={:#x}",
-        error_status as u32
+        error_status.cast_unsigned()
     );
     0
 }

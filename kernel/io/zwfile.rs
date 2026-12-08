@@ -81,8 +81,13 @@ fn create_file_inner(
         disposition: create_disposition,
         kind,
     };
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "IO_STACK_LOCATION.Parameters.Create.FileAttributes is a 16-bit USHORT taking the low 16 bits"
+    )]
+    let file_attributes_u16 = file_attributes as u16;
     let extra = Extra {
-        file_attributes: file_attributes as u16,
+        file_attributes: file_attributes_u16,
         allocation_size,
         location_flags,
         inherit: attributes & OBJ_INHERIT != 0,
@@ -710,7 +715,10 @@ unsafe fn io_create_file_impl(
             .cast::<i16>();
         // SAFETY: driver-writable `IO_DRIVER_CREATE_CONTEXT`; unaligned field read avoids creating a reference.
         let ctx_size = unsafe { size_slot.read_unaligned() };
-        if (ctx_size as usize) < size_of::<IO_DRIVER_CREATE_CONTEXT>() {
+        let Ok(ctx_size) = usize::try_from(ctx_size) else {
+            return STATUS_INVALID_PARAMETER;
+        };
+        if ctx_size < size_of::<IO_DRIVER_CREATE_CONTEXT>() {
             return STATUS_INVALID_PARAMETER;
         }
         let ecp_slot = ctx_ptr
@@ -809,8 +817,18 @@ pub(crate) unsafe extern "C" fn IoCreateFileSpecifyDeviceObjectHint(
     options: u32,
     device_object: *mut nk_ntabi::io::DEVICE_OBJECT,
 ) -> NTSTATUS {
+    const IO_DRIVER_CREATE_CONTEXT_SIZE: i16 = {
+        const { assert!(size_of::<IO_DRIVER_CREATE_CONTEXT>() <= i16::MAX as usize) };
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "size_of::<IO_DRIVER_CREATE_CONTEXT>() is compile-time asserted to fit in i16"
+        )]
+        {
+            size_of::<IO_DRIVER_CREATE_CONTEXT>() as i16
+        }
+    };
     let mut ctx = IO_DRIVER_CREATE_CONTEXT {
-        Size: size_of::<IO_DRIVER_CREATE_CONTEXT>() as i16,
+        Size: IO_DRIVER_CREATE_CONTEXT_SIZE,
         _pad: [0; 6],
         ExtraCreateParameter: core::ptr::null_mut(),
         DeviceObjectHint: device_object.cast(),
@@ -2246,7 +2264,7 @@ fn scatter_gather_io(
         return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
     };
     for &chunk in raw.as_chunks::<8>().0 {
-        let seg = u64::from_le_bytes(chunk) as usize;
+        let seg = crate::rt::usize_from_u64(u64::from_le_bytes(chunk));
         if seg == 0 || (seg & (PAGE - 1)) != 0 {
             return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
         }

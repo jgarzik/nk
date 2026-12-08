@@ -579,7 +579,7 @@ pub(crate) fn context_of(regs: &Regs) -> Context {
 pub(crate) fn regs(c: &Context) -> Regs {
     let mut xmm = [0u128; 10];
     for (out, x) in xmm.iter_mut().zip(&c.FltSave.XmmRegisters[6..]) {
-        *out = u128::from(x.High as u64) << 64 | u128::from(x.Low);
+        *out = u128::from(x.High.cast_unsigned()) << 64 | u128::from(x.Low);
     }
     Regs {
         gpr: [
@@ -601,8 +601,13 @@ pub(crate) fn set_regs(c: &mut Context, r: &Regs, _unwound_to_call: bool) {
     ] = r.gpr;
     c.Rip = r.rip;
     for (x, value) in c.FltSave.XmmRegisters[6..].iter_mut().zip(r.xmm) {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "M128A::Low holds the low 64 bits of the 128-bit XMM register"
+        )]
+        let low = value as u64;
         *x = M128A {
-            Low: value as u64,
+            Low: low,
             High: (value >> 64) as i64,
         };
     }

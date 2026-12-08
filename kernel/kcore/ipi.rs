@@ -315,7 +315,7 @@ mod embedded_tests {
         let cpus = smp::online_count();
         reset();
         for round in 0..ROUNDS * cpus as u64 {
-            call_on(round as usize % cpus, count, 0);
+            call_on(crate::rt::usize_from_u64(round) % cpus, count, 0);
         }
         if RUNS[..cpus]
             .iter()
@@ -366,7 +366,7 @@ mod embedded_tests {
             map::map(va, frames, 1, Prot::RO).map_err(|_| "map failed")?;
             // Every processor now holds the translation.
             reset();
-            call_all(read_page, va as usize);
+            call_all(read_page, crate::rt::usize_from_u64(va));
             if SLOT[..cpus]
                 .iter()
                 .any(|s| s.load(Ordering::Relaxed) != OLD)
@@ -377,7 +377,7 @@ mod embedded_tests {
             // when asked, and are not asked meanwhile.
             unsafe { map::unmap(va, 1) };
             map::map(va, frames.saturating_add(4096), 1, Prot::RO).map_err(|_| "remap failed")?;
-            call_all(read_page, va as usize);
+            call_all(read_page, crate::rt::usize_from_u64(va));
             if SLOT[..cpus]
                 .iter()
                 .any(|s| s.load(Ordering::Relaxed) != NEW)

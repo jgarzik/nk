@@ -10,6 +10,11 @@
 /// `target` points to 16 bytes, 16-byte aligned, valid for reads and
 /// writes.
 pub(crate) unsafe fn swap_pair(target: *mut u128, old: u128, new: u128) -> bool {
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "split 128-bit pair into low and high 64-bit register halves for ldaxp/stlxp"
+    )]
+    let (old_low, new_low) = (old as u64, new as u64);
     let swapped: u64;
     // SAFETY: per the contract; the sequence touches only the 16 bytes
     // and the registers named.
@@ -28,9 +33,9 @@ pub(crate) unsafe fn swap_pair(target: *mut u128, old: u128, new: u128) -> bool 
             "cset {swapped}, eq",
             "clrex",
             target = in(reg) target,
-            old_low = in(reg) old as u64,
+            old_low = in(reg) old_low,
             old_high = in(reg) (old >> 64) as u64,
-            new_low = in(reg) new as u64,
+            new_low = in(reg) new_low,
             new_high = in(reg) (new >> 64) as u64,
             low = out(reg) _,
             high = out(reg) _,

@@ -310,7 +310,7 @@ unsafe fn send_async_referenced_ex(
     build: impl FnOnce(*mut FILE_OBJECT, &irp::FreshIrp, u32) -> Result<(), IoError>,
 ) -> NtResult {
     let mode = rq.mode();
-    let event_raw = async_comp.event_handle.unwrap_or(0) as usize;
+    let event_raw = crate::rt::usize_from_u64(async_comp.event_handle.unwrap_or(0));
     let event_ref = match async_comp.event_handle {
         Some(eh) => {
             // Strip bit 0 when referencing the event handle (Windows allows low
@@ -514,6 +514,8 @@ unsafe fn setup_transfer_buffers(
         }
         super::super::device::IoMethod::Direct => {
             if len != 0 {
+                let len_u32 =
+                    u32::try_from(len).map_err(|_| IoError::Refused(STATUS_INVALID_PARAMETER))?;
                 let operation = if major == IRP_MJ_READ {
                     IO_WRITE_ACCESS
                 } else {
@@ -521,12 +523,7 @@ unsafe fn setup_transfer_buffers(
                 };
                 // SAFETY: `buffer` satisfies `mode` and stays valid until completion.
                 let locked = unsafe {
-                    mdl::IoLockedMdl::probe_and_lock(
-                        buffer.ptr().cast(),
-                        len as u32,
-                        mode,
-                        operation,
-                    )
+                    mdl::IoLockedMdl::probe_and_lock(buffer.ptr().cast(), len_u32, mode, operation)
                 }
                 .map_err(mdl_lock_error)?;
                 irp.attach_locked_mdl(locked);
@@ -558,9 +555,10 @@ unsafe fn transfer(
     rq: &Requestor<'_>,
 ) -> Result<Pending, IoError> {
     let len = buffer.len;
+    let len_u32 = u32::try_from(len).map_err(|_| IoError::Refused(STATUS_INVALID_PARAMETER))?;
     // SAFETY: `file` is an open file, referenced.
     let parameters = |file: *mut FILE_OBJECT| unsafe {
-        rw_parameters(len as u32, offset.unwrap_or((*file).CurrentByteOffset))
+        rw_parameters(len_u32, offset.unwrap_or((*file).CurrentByteOffset))
     };
     let build = |_, irp: &irp::FreshIrp, _| {
         // SAFETY: per the contract.
@@ -585,11 +583,12 @@ pub(crate) unsafe fn transfer_referenced_sync(
     rq: &Requestor<'_>,
     caller_iosb: usize,
 ) -> Result<IoResult, IoError> {
-    let file = file_ref.into_typed_raw();
     let len = buffer.len;
+    let len_u32 = u32::try_from(len).map_err(|_| IoError::Refused(STATUS_INVALID_PARAMETER))?;
+    let file = file_ref.into_typed_raw();
     // SAFETY: `file` is an open file, referenced.
     let parameters = |f: *mut FILE_OBJECT| unsafe {
-        rw_parameters(len as u32, offset.unwrap_or((*f).CurrentByteOffset))
+        rw_parameters(len_u32, offset.unwrap_or((*f).CurrentByteOffset))
     };
     let build = |_, irp: &irp::FreshIrp, _| {
         // SAFETY: per the contract.
@@ -615,11 +614,12 @@ pub(crate) unsafe fn transfer_referenced_async(
     rq: &Requestor<'_>,
     async_comp: AsyncCompletion,
 ) -> NtResult {
-    let file = file_ref.into_typed_raw();
     let len = buffer.len;
+    let len_u32 = u32::try_from(len).map_err(|_| nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER))?;
+    let file = file_ref.into_typed_raw();
     // SAFETY: `file` is an open file, referenced.
     let parameters = |f: *mut FILE_OBJECT| unsafe {
-        rw_parameters(len as u32, offset.unwrap_or((*f).CurrentByteOffset))
+        rw_parameters(len_u32, offset.unwrap_or((*f).CurrentByteOffset))
     };
     let build = |_, irp: &irp::FreshIrp, _| {
         // SAFETY: per the contract.
@@ -867,6 +867,8 @@ pub(crate) unsafe fn transfer_scatter_gather_async(
         apc_context,
         iosb,
     };
+    let total_len_u32 =
+        u32::try_from(total_len).map_err(|_| nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER))?;
     let build = |_, irp: &irp::FreshIrp, _| {
         if total_len != 0 {
             let first_va = segs.first().copied().unwrap_or(0);
@@ -877,7 +879,7 @@ pub(crate) unsafe fn transfer_scatter_gather_async(
             };
             // SAFETY: caller guarantees `segs` satisfy `mode` until completion.
             let locked = unsafe {
-                mdl::IoLockedMdl::probe_and_lock_scatter(segs, total_len as u32, mode, operation)
+                mdl::IoLockedMdl::probe_and_lock_scatter(segs, total_len_u32, mode, operation)
             }
             .map_err(mdl_lock_error)?;
             let view = irp.as_view();
@@ -911,7 +913,7 @@ pub(crate) unsafe fn transfer_scatter_gather_async(
             file_ref.into_typed_raw(),
             granted,
             major,
-            |_| rw_parameters(total_len as u32, off),
+            |_| rw_parameters(total_len_u32, off),
             rq,
             async_comp,
             sync,
@@ -940,7 +942,12 @@ fn prepare_control_params(
     } else {
         0
     };
-    let params = ioctl_parameters(output.len as u32, input.len as u32, code, type3);
+    let params = ioctl_parameters(
+        u32::try_from(output.len).unwrap_or(u32::MAX),
+        u32::try_from(input.len).unwrap_or(u32::MAX),
+        code,
+        type3,
+    );
     (input, output, params)
 }
 
@@ -1013,11 +1020,13 @@ unsafe fn setup_control_buffers(
             }
             buffered(input.len)?;
             if output.len != 0 {
+                let out_len_u32 = u32::try_from(output.len)
+                    .map_err(|_| IoError::Refused(STATUS_INVALID_PARAMETER))?;
                 // SAFETY: `output` satisfies `mode` and stays valid until completion.
                 let locked = unsafe {
                     mdl::IoLockedMdl::probe_and_lock(
                         output.ptr().cast(),
-                        output.len as u32,
+                        out_len_u32,
                         mode,
                         operation,
                     )
@@ -1198,6 +1207,7 @@ pub(crate) unsafe fn notify_directory_as(
         }
         Ok(())
     };
+    let len_u32 = u32::try_from(len).map_err(|_| IoError::Refused(STATUS_INVALID_PARAMETER))?;
     // SAFETY: `out_buf` stays live until synchronous `.wait()` returns.
     unsafe {
         send(
@@ -1205,7 +1215,7 @@ pub(crate) unsafe fn notify_directory_as(
             IRP_MJ_DIRECTORY_CONTROL,
             |_| {
                 [
-                    u64::from(len as u32),
+                    u64::from(len_u32),
                     u64::from(completion_filter),
                     u64::from(info_class),
                     0,
@@ -1242,8 +1252,9 @@ pub(crate) unsafe fn notify_directory_async(
     let mode = rq.mode();
     let (file_ref, granted) = reference_file_for_io(handle, rq, Needs::All(FILE_READ_DATA))?;
     let len = out_buf.len;
+    let len_u32 = u32::try_from(len).map_err(|_| nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER))?;
     let params = [
-        u64::from(len as u32),
+        u64::from(len_u32),
         u64::from(completion_filter),
         u64::from(info_class),
         0,
@@ -1319,7 +1330,7 @@ pub(crate) fn lock_control_as(
         send(
             handle,
             IRP_MJ_LOCK_CONTROL,
-            |_| [len_ptr, u64::from(key), byte_offset as u64, 0],
+            |_| [len_ptr, u64::from(key), byte_offset.cast_unsigned(), 0],
             rq,
             Needs::Any(FILE_READ_DATA | FILE_WRITE_DATA),
             |_, irp, _| {
@@ -1408,6 +1419,8 @@ pub(super) unsafe fn setup_device_buffer(
         }
     } else if dev_flags & DO_DIRECT_IO != 0 {
         if buf.len != 0 {
+            let len_u32 =
+                u32::try_from(buf.len).map_err(|_| IoError::Refused(STATUS_INVALID_PARAMETER))?;
             let access = if is_output {
                 IO_WRITE_ACCESS
             } else {
@@ -1415,7 +1428,7 @@ pub(super) unsafe fn setup_device_buffer(
             };
             // SAFETY: `buf` satisfies `mode` and stays valid until completion.
             let locked = unsafe {
-                mdl::IoLockedMdl::probe_and_lock(buf.ptr().cast(), buf.len as u32, mode, access)
+                mdl::IoLockedMdl::probe_and_lock(buf.ptr().cast(), len_u32, mode, access)
             }
             .map_err(mdl_lock_error)?;
             irp.attach_locked_mdl(locked);
@@ -1585,6 +1598,10 @@ pub(crate) unsafe fn try_fast_device_control(
         }
         None => None,
     };
+    let (Ok(in_len_u32), Ok(out_len_u32)) = (u32::try_from(input.len), u32::try_from(output.len))
+    else {
+        return Ok(Err(file_ref));
+    };
     let mut iosb = IO_STATUS_BLOCK {
         Status: STATUS_SUCCESS,
         Information: 0,
@@ -1595,23 +1612,28 @@ pub(crate) unsafe fn try_fast_device_control(
             // SAFETY: `ke::seh::call` establishes the SEH guard frame around the
             // driver's 9-argument `FastIoDeviceControl` callback; `drop_on_unwind`
             // releases both `ev_ref` and `file_ref` if the driver unwinds.
-            let handled = unsafe {
+            let handled_raw = unsafe {
                 kcore::seh::call(
                     raw.addr(),
                     [
                         file.addr(),
                         1,
                         input.ptr().addr(),
-                        input.len as u32 as usize,
+                        in_len_u32 as usize,
                         output.ptr().addr(),
-                        output.len as u32 as usize,
+                        out_len_u32 as usize,
                         code as usize,
                         (&raw mut iosb).addr(),
                         device.addr(),
                     ],
                     &Guard::Nothing,
                 )
-            } as u8;
+            };
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "Windows ABI returns BOOLEAN in the low 8 bits of the return register"
+            )]
+            let handled = handled_raw as u8;
             if handled == 0 {
                 return (false, file_slot.take());
             }

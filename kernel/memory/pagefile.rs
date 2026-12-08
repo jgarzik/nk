@@ -104,7 +104,10 @@ pub(crate) fn query_info() -> alloc::vec::Vec<PagefileInfo> {
     let state = PAGEFILES.read();
     let mut out = alloc::vec::Vec::new();
     for (idx, slot) in state.files.iter().enumerate() {
-        if let (Some(pf), Some(st)) = (slot.as_ref(), state.pool.entry_stats(idx as u8)) {
+        let Ok(pf_idx) = u8::try_from(idx) else {
+            continue;
+        };
+        if let (Some(pf), Some(st)) = (slot.as_ref(), state.pool.entry_stats(pf_idx)) {
             out.push(PagefileInfo {
                 total_pages: st.total_pages,
                 used_pages: st.used_pages,
@@ -394,8 +397,11 @@ pub(crate) fn close_idle_pagefiles() {
     {
         let mut state = PAGEFILES.lock();
         for idx in 0..MAX_PAGEFILES {
+            let Ok(pf_idx) = u8::try_from(idx) else {
+                continue;
+            };
             if state.files[idx].is_some()
-                && state.pool.remove_pagefile(idx as u8).is_ok()
+                && state.pool.remove_pagefile(pf_idx).is_ok()
                 && let Some(pf) = state.files[idx].take()
             {
                 to_close.push(pf);

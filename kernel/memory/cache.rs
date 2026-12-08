@@ -30,7 +30,7 @@ use nk_memory::section::{SUBSECTION_BYTES, SUBSECTION_PAGES};
 use nk_ntabi::status::*;
 
 /// A view's size.
-pub(crate) const VIEW_BYTES: usize = SUBSECTION_BYTES as usize;
+pub(crate) const VIEW_BYTES: usize = crate::rt::usize_from_u64(SUBSECTION_BYTES);
 /// The region, and how many slots it holds: 4 GiB of views.
 const BASE: u64 = 0xFFFF_F980_0000_0000;
 const MAX_SLOTS: usize = 16384;
@@ -83,7 +83,7 @@ pub(crate) fn is_cache_va(va: u64) -> bool {
 }
 
 fn slot_index(va: u64) -> usize {
-    ((va - BASE) / VIEW_BYTES as u64) as usize
+    crate::rt::usize_from_u64((va - BASE) / VIEW_BYTES as u64)
 }
 
 /// The page-table entry of `va`, an address in a reserved slot.
@@ -105,7 +105,7 @@ pub(super) fn entry_of(va: u64) -> &'static AtomicU64 {
 fn owner(va: u64) -> (*mut Subsection, usize) {
     (
         OWNER[slot_index(va)].peek_acquire(),
-        (va as usize % VIEW_BYTES) / PAGE_SIZE,
+        (crate::rt::usize_from_u64(va) % VIEW_BYTES) / PAGE_SIZE,
     )
 }
 
@@ -134,7 +134,7 @@ pub(crate) fn reserve_cache_slots(count: usize) -> Result<Vec<CacheSlot>, NTSTAT
             table.store(pa.raw(), Ordering::Release);
         }
         slots.push(CacheSlot {
-            va: BASE as usize + slot * VIEW_BYTES,
+            va: crate::rt::usize_from_u64(BASE) + slot * VIEW_BYTES,
         });
     }
     NEXT_SLOT.store(first + count, Ordering::Release);
@@ -157,10 +157,12 @@ pub(crate) fn map_cache_view(
     if offset % SUBSECTION_BYTES != 0 || size as usize > VIEW_BYTES || offset >= s.size() {
         return Err(STATUS_INVALID_PARAMETER);
     }
-    let pages = u64::from(size)
-        .min(s.size() - offset)
-        .div_ceil(PAGE_SIZE as u64) as usize;
-    let index = (offset / SUBSECTION_BYTES) as usize;
+    let pages = crate::rt::usize_from_u64(
+        u64::from(size)
+            .min(s.size() - offset)
+            .div_ceil(PAGE_SIZE as u64),
+    );
+    let index = crate::rt::usize_from_u64(offset / SUBSECTION_BYTES);
     let mut spare = section::SpareSubsection::empty();
     let ss_ptr = loop {
         let mut g = pfn::lock();
@@ -339,7 +341,7 @@ fn resolve(va: u64, mode: Mode) -> Result<Got, NTSTATUS> {
     if !is_cache_va(va) {
         crate::debug::bugcheck(format_args!("mm: {va:#x} is not in the system cache"));
     }
-    let index = ((va - BASE) as usize % VIEW_BYTES) / PAGE_SIZE;
+    let index = (crate::rt::usize_from_u64(va - BASE) % VIEW_BYTES) / PAGE_SIZE;
     let hold = {
         let mut g = pfn::lock();
         let ss = OWNER[slot_index(va)].get(&g);
@@ -610,13 +612,13 @@ pub(crate) fn set_section_range_modified(sop: section::Sop, offset: u64, len: us
         for ss_idx in (first_page / per)..last_page.div_ceil(per) {
             // SAFETY: `ca_ptr` is live under `pfn::lock()`, and non-null subsection
             // pointers remain valid for the duration of the PFN lock hold.
-            let ss_ptr = unsafe { (*ca_ptr).subsection(&g, ss_idx as usize) };
+            let ss_ptr = unsafe { (*ca_ptr).subsection(&g, crate::rt::usize_from_u64(ss_idx)) };
             // SAFETY: `ss_ptr` is either null or a live `Subsection` under `pfn::lock()`.
             let Some(ss) = (unsafe { ss_ptr.as_ref() }) else {
                 continue;
             };
-            let lo = (first_page.max(ss_idx * per) - ss_idx * per) as usize;
-            let hi = (last_page.min((ss_idx + 1) * per) - ss_idx * per) as usize;
+            let lo = crate::rt::usize_from_u64(first_page.max(ss_idx * per) - ss_idx * per);
+            let hi = crate::rt::usize_from_u64(last_page.min((ss_idx + 1) * per) - ss_idx * per);
             for proto in &ss.protos[lo..hi] {
                 match Proto::decode(proto.read(&g)) {
                     Proto::Valid(frame) => {
@@ -781,7 +783,7 @@ pub(crate) unsafe extern "C" fn MmPrefetchPages(count: u32, lists: *const *const
             for e in 0..header.entries as usize {
                 // SAFETY: `elements` holds `header.entries` valid `u64` offsets.
                 let offset = unsafe { elements.wrapping_add(e).read_unaligned() };
-                img.prefetch_page((offset / PAGE_SIZE as u64) as usize);
+                img.prefetch_page(crate::rt::usize_from_u64(offset / PAGE_SIZE as u64));
             }
             continue;
         }
@@ -793,7 +795,13 @@ pub(crate) unsafe extern "C" fn MmPrefetchPages(count: u32, lists: *const *const
         for e in 0..header.entries as usize {
             // SAFETY: `elements` holds `header.entries` valid `u64` offsets.
             let offset = unsafe { elements.wrapping_add(e).read_unaligned() };
-            if let Ok(p) = prefetch_for_cc(&s, offset, PAGE_SIZE as u32, 0) {
+            const { assert!(PAGE_SIZE <= u32::MAX as usize) };
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "PAGE_SIZE (4096) fits in u32 (compile-time asserted)"
+            )]
+            let page_bytes = PAGE_SIZE as u32;
+            if let Ok(p) = prefetch_for_cc(&s, offset, page_bytes, 0) {
                 let _ = wait_prefetch(p);
             }
         }

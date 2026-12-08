@@ -311,8 +311,13 @@ pub(crate) fn set_importance(dpc: &mut KDPC, importance: u8) {
 /// `dpc` points to a `KDPC` set up by `KeInitializeDpc`.
 #[deprecated(note = "NT export shim; interior code must call `kcore::dpc::set_importance`")]
 pub(crate) unsafe extern "C" fn KeSetImportanceDpc(dpc: *mut KDPC, importance: u32) {
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "KDPC_IMPORTANCE is a 0..=2 C enum stored in u8 KDPC.Importance"
+    )]
+    let importance = importance as u8;
     // SAFETY: per the contract.
-    set_importance(unsafe { &mut *dpc }, importance as u8);
+    set_importance(unsafe { &mut *dpc }, importance);
 }
 
 /// Serializes concurrent `PASSIVE_LEVEL`/`APC_LEVEL` `KeGenericCallDpc`
@@ -488,8 +493,9 @@ pub(crate) unsafe extern "C" fn KeGenericCallDpc(
                 }
                 // SAFETY: `dpc` was just initialized and is exclusively owned before queueing.
                 set_importance(unsafe { &mut *dpc }, HIGH_IMPORTANCE);
+                let cpu_index = u32::try_from(cpu).unwrap_or(u32::MAX);
                 // SAFETY: `dpc` was just initialized and is not yet queued.
-                let _ = set_target_processor_index(unsafe { &*dpc }, cpu as u32);
+                let _ = set_target_processor_index(unsafe { &*dpc }, cpu_index);
                 // SAFETY: `dpc` stays live until `frame.state.exited == 0`.
                 let _ = unsafe { insert_queue(dpc, core::ptr::null_mut(), core::ptr::null_mut()) };
             }
@@ -578,11 +584,12 @@ pub(crate) unsafe extern "C" fn KeQueryDpcWatchdogInformation(
         return STATUS_INVALID_PARAMETER;
     }
     let limit =
-        (TIME_LIMIT.load(Ordering::Relaxed) / TIME_INCREMENT).min(u64::from(u32::MAX)) as u32;
+        u32::try_from(TIME_LIMIT.load(Ordering::Relaxed) / TIME_INCREMENT).unwrap_or(u32::MAX);
     let running = super::percpu::PerCpu::dpc_running_since();
     let elapsed = if running != 0 {
-        (time::interrupt_time().saturating_sub(running) / TIME_INCREMENT).min(u64::from(limit))
-            as u32
+        u32::try_from(time::interrupt_time().saturating_sub(running) / TIME_INCREMENT)
+            .unwrap_or(limit)
+            .min(limit)
     } else {
         0
     };
@@ -625,7 +632,7 @@ pub(crate) unsafe extern "C" fn KeSetTargetProcessorDpc(dpc: *mut KDPC, number: 
     }
     let index = super::smp::processor_index_from_number(PROCESSOR_NUMBER {
         Group: 0,
-        Number: number as u8,
+        Number: number.cast_unsigned(),
         Reserved: 0,
     });
     // SAFETY: per the contract.
@@ -714,8 +721,9 @@ pub(crate) unsafe fn insert_queue(
             unsafe { arg2_slot.write(system_argument2) };
             if topology::dpc_target(number).is_none() {
                 // Where Windows notes the processor that queued it.
+                let here_u16 = u16::try_from(here).unwrap_or(u16::MAX);
                 // SAFETY: `dpc` is live and owned under the queue lock; `Number` is atomic.
-                unsafe { (*dpc).Number.store(here as u16, Ordering::Release) };
+                unsafe { (*dpc).Number.store(here_u16, Ordering::Release) };
             }
             // SAFETY: `dpc` is owned under the queue lock.
             let prev_history = unsafe { history_slot.read() };
@@ -958,7 +966,7 @@ mod embedded_tests {
         );
         TRACE
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |t| {
-                Some(t << 4 | context.addr() as u32)
+                Some(t << 4 | u32::try_from(context.addr()).unwrap_or(u32::MAX))
             })
             .ok();
         RUNS.fetch_add(1, Ordering::Release);
@@ -1088,7 +1096,7 @@ mod embedded_tests {
         fn queue(_: usize) {
             insert(0);
         }
-        let target = super::super::smp::online_count() as u32 - 1;
+        let target = u32::try_from(super::super::smp::online_count()).unwrap_or(u32::MAX) - 1;
         prepare();
         super::super::ipi::call_on(target as usize, queue, 0);
         if runs(1) != 1 {
@@ -1107,7 +1115,7 @@ mod embedded_tests {
     fn aim(n: usize, index: u32) -> NTSTATUS {
         let number = PROCESSOR_NUMBER {
             Group: 0,
-            Number: index as u8,
+            Number: u8::try_from(index).unwrap_or(u8::MAX),
             Reserved: 0,
         };
         // SAFETY: the test DPCs are static and initialised; the number is a
@@ -1142,10 +1150,10 @@ mod embedded_tests {
     /// a DPC waiting on another processor's queue can be removed from here.
     /// Returns the processors targeted.
     pub(crate) fn target_test() -> Result<u32, &'static str> {
-        let processors = super::super::smp::online_count() as u32;
+        let processors = u32::try_from(super::super::smp::online_count()).unwrap_or(u32::MAX);
         for target in 0..processors {
             prepare();
-            if aim(0, target) != STATUS_SUCCESS || number_of(0) != 0x500 + target as u16 {
+            if aim(0, target) != STATUS_SUCCESS || u32::from(number_of(0)) != 0x500 + target {
                 return Err("KeSetTargetProcessorDpcEx did not record a processor as the target");
             }
             if !insert(0) {
@@ -1170,7 +1178,7 @@ mod embedded_tests {
                 .cast::<usize>();
             // SAFETY: the test DPCs are static and initialised, and `flush()` completed above.
             let history = unsafe { history_slot.read() };
-            if number_of(0) != 0x500 + target as u16 || history != 1 << target {
+            if u32::from(number_of(0)) != 0x500 + target || history != 1 << target {
                 return Err("a DPC that ran on its target does not say so");
             }
         }
@@ -1205,7 +1213,7 @@ mod embedded_tests {
         if aimed != STATUS_SUCCESS || !queued || again != STATUS_SUCCESS {
             return Err("a DPC was not queued for its own processor, or its target was refused");
         }
-        if numbers != (0x500 + here as u16, here as u16) {
+        if (u32::from(numbers.0), u32::from(numbers.1)) != (0x500 + here, here) {
             return Err("a queued DPC's number is not its target or the processor that queued it");
         }
         if RUNS.load(Ordering::Acquire) != 2 || TRACE.load(Ordering::Relaxed) != 0x12 {
@@ -1337,7 +1345,7 @@ mod embedded_tests {
             return Err("after a DPC the thread was not on its own stack");
         }
 
-        let target = super::super::smp::online_count() as u32 - 1;
+        let target = u32::try_from(super::super::smp::online_count()).unwrap_or(u32::MAX) - 1;
         RUNS.store(0, Ordering::Relaxed);
         super::super::ipi::call_on(target as usize, queue, 0);
         if runs(1) != 1 {

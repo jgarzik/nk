@@ -685,10 +685,20 @@ unsafe fn create_stream_file_object(
     unsafe { device::reference(device) };
     // SAFETY: `device` is a live `DEVICE_OBJECT`.
     let vpb = unsafe { super::mount::reference_of_device(device) };
+    const FILE_OBJECT_SIZE: i16 = {
+        const { assert!(size_of::<FILE_OBJECT>() <= i16::MAX as usize) };
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "size_of::<FILE_OBJECT>() is compile-time asserted to fit in i16"
+        )]
+        {
+            size_of::<FILE_OBJECT>() as i16
+        }
+    };
     // SAFETY: `stream` is a freshly allocated, exclusively owned `FILE_OBJECT`.
     unsafe { (*stream).Type = IO_TYPE_FILE };
     // SAFETY: `stream` is a freshly allocated, exclusively owned `FILE_OBJECT`.
-    unsafe { (*stream).Size = size_of::<FILE_OBJECT>() as i16 };
+    unsafe { (*stream).Size = FILE_OBJECT_SIZE };
     // SAFETY: `stream` is a freshly allocated, exclusively owned `FILE_OBJECT`.
     unsafe { (*stream).DeviceObject = device };
     // SAFETY: `stream` is a freshly allocated, exclusively owned `FILE_OBJECT`.
@@ -730,7 +740,8 @@ unsafe fn create_stream_file_object(
         match unsafe { handle::open_with(body, 0, attributes, true) } {
             Ok(handle) => {
                 if !file_handle.is_null() {
-                    let h = core::ptr::with_exposed_provenance_mut(handle as usize);
+                    let h =
+                        core::ptr::with_exposed_provenance_mut(crate::rt::usize_from_u64(handle));
                     // SAFETY: caller guarantees non-null `file_handle` is writable.
                     unsafe { file_handle.write_unaligned(h) };
                 } else {
@@ -826,7 +837,9 @@ pub(crate) fn read_file_bytes_as(path: &str, rq: &Requestor<'_>) -> Result<Vec<u
     if eof <= 0 || eof > 64 * 1024 * 1024 {
         return Err(STATUS_INVALID_IMAGE_FORMAT);
     }
-    let total = eof as usize;
+    let Ok(total) = usize::try_from(eof) else {
+        return Err(STATUS_INVALID_IMAGE_FORMAT);
+    };
     let mut buf = Vec::new();
     if buf.try_reserve_exact(total).is_err() {
         return Err(STATUS_INSUFFICIENT_RESOURCES);

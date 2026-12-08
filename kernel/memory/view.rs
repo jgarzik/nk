@@ -87,8 +87,8 @@ impl PagefileBacking {
         if page_idx.saturating_mul(PAGE_SIZE as u64) >= self.max_size.peek_acquire() {
             return Err(STATUS_INVALID_VIEW_SIZE);
         }
-        let ss_idx = (page_idx / SUBSECTION_PAGES as u64) as usize;
-        let pg_idx = (page_idx % SUBSECTION_PAGES as u64) as usize;
+        let ss_idx = crate::rt::usize_from_u64(page_idx / SUBSECTION_PAGES as u64);
+        let pg_idx = crate::rt::usize_from_u64(page_idx % SUBSECTION_PAGES as u64);
         let ca = self.ca();
 
         if !alloc_if_missing {
@@ -336,7 +336,7 @@ unsafe fn paging_read_file_range(
     while done < dst.len() {
         let cur_off = offset + done as u64;
         let page_off = cur_off & !(PAGE_SIZE as u64 - 1);
-        let in_page = (cur_off - page_off) as usize;
+        let in_page = crate::rt::usize_from_u64(cur_off - page_off);
         let chunk = (dst.len() - done).min(PAGE_SIZE - in_page);
 
         // SAFETY: fresh frame in the direct map.
@@ -406,7 +406,7 @@ impl ImageSource {
         dst.fill(0);
         match self {
             Self::Memory(data) => {
-                let start = file_off as usize;
+                let start = crate::rt::usize_from_u64(file_off);
                 if start < data.len() {
                     let avail = (data.len() - start).min(dst.len());
                     dst[..avail].copy_from_slice(&data[start..start + avail]);
@@ -417,7 +417,7 @@ impl ImageSource {
                 if file_off >= *file_size {
                     return Ok(());
                 }
-                let avail = ((*file_size - file_off) as usize).min(dst.len());
+                let avail = crate::rt::usize_from_u64(*file_size - file_off).min(dst.len());
                 // SAFETY: `file` holds a live `FILE_OBJECT` reference.
                 unsafe { paging_read_file_range(file.as_ptr(), file_off, &mut dst[..avail]) }
             }
@@ -694,7 +694,7 @@ fn parse_image_backing_from_source(
     let ca =
         section::create_backing_control_area(image_size, nk_memory::section::flag::IMAGE, false)?;
 
-    let info = build_image_info(&h, file_size.min(u64::from(u32::MAX)) as u32);
+    let info = build_image_info(&h, u32::try_from(file_size).unwrap_or(u32::MAX));
     PoolArc::try_new(
         u32::from_le_bytes(*b"MmIb"),
         ImageBacking {
@@ -818,7 +818,7 @@ pub(crate) fn create_pagefile_section_from_bytes(
             Ok(None) => return Err(STATUS_NO_MEMORY),
             Err(st) => return Err(st),
         };
-        let off = (idx as usize) * PAGE_SIZE;
+        let off = crate::rt::usize_from_u64(idx) * PAGE_SIZE;
         let len = bytes.len().saturating_sub(off).min(PAGE_SIZE);
         if len > 0 {
             let dst = phys_to_virt(pa);
@@ -941,7 +941,7 @@ unsafe fn read_image_headers_object(
     if file_size == 0 || file_size > 256 * 1024 * 1024 {
         return Err(STATUS_INVALID_IMAGE_FORMAT);
     }
-    let init_len = (file_size as usize).min(PAGE_SIZE);
+    let init_len = crate::rt::usize_from_u64(file_size).min(PAGE_SIZE);
     let mut hdr_buf = Vec::new();
     if hdr_buf.try_reserve_exact(init_len).is_err() {
         return Err(STATUS_INSUFFICIENT_RESOURCES);
@@ -950,7 +950,8 @@ unsafe fn read_image_headers_object(
     // SAFETY: per the contract.
     unsafe { paging_read_file_range(file_obj, 0, &mut hdr_buf) }?;
     if let Ok(h) = nk_pe::image_headers(&hdr_buf) {
-        let want = (u64::from(h.size_of_headers).min(file_size) as usize).min(64 * 1024);
+        let want =
+            crate::rt::usize_from_u64(u64::from(h.size_of_headers).min(file_size)).min(64 * 1024);
         if want > hdr_buf.len() {
             let old_len = hdr_buf.len();
             if hdr_buf.try_reserve_exact(want - old_len).is_err() {
@@ -973,7 +974,7 @@ unsafe fn query_file_size_object(file_obj: *mut FILE_OBJECT) -> Result<u64, NTST
     // SAFETY: per the contract.
     unsafe { file::query_information_object(file_obj, 5, &mut std_info) }.map_err(io_err_status)?;
     let eof = i64::from_le_bytes(std_info[8..16].try_into().unwrap_or([0; 8]));
-    Ok(eof.max(0) as u64)
+    Ok(u64::try_from(eof).unwrap_or(0))
 }
 
 /// Create a file-backed `SECTION_TYPE` object (data or `SEC_IMAGE`) directly
@@ -1295,13 +1296,13 @@ impl PendingProcessView {
     /// Base virtual address as `usize`.
     #[inline]
     pub(crate) fn base_usize(&self) -> usize {
-        self.base as usize
+        crate::rt::usize_from_u64(self.base)
     }
 
     /// Byte size of the mapped view.
     #[inline]
     pub(crate) fn size(&self) -> usize {
-        self.size as usize
+        crate::rt::usize_from_u64(self.size)
     }
 
     /// Disarm rollback once output parameters have been copied out.
@@ -1776,8 +1777,8 @@ pub(super) unsafe fn trim_proto_page(
         return false;
     };
     let frame = pa.pfn();
-    let ss_idx = (page_idx / SUBSECTION_PAGES as u64) as usize;
-    let pg_idx = (page_idx % SUBSECTION_PAGES as u64) as usize;
+    let ss_idx = crate::rt::usize_from_u64(page_idx / SUBSECTION_PAGES as u64);
+    let pg_idx = crate::rt::usize_from_u64(page_idx % SUBSECTION_PAGES as u64);
     let mut g = pfn::lock();
     let ca_ref = ca.as_ref();
     let ss = ca_ref.subsection(&g, ss_idx);
@@ -1826,8 +1827,8 @@ unsafe fn release_proto_page(ca: Option<&CaRef>, page_idx: u64, pa: Pa, dirty: b
         return;
     };
     let frame = pa.pfn();
-    let ss_idx = (page_idx / SUBSECTION_PAGES as u64) as usize;
-    let pg_idx = (page_idx % SUBSECTION_PAGES as u64) as usize;
+    let ss_idx = crate::rt::usize_from_u64(page_idx / SUBSECTION_PAGES as u64);
+    let pg_idx = crate::rt::usize_from_u64(page_idx % SUBSECTION_PAGES as u64);
     let (is_shared, kick_writer) = {
         let mut g = pfn::lock();
         let ca_ref = ca.as_ref();
@@ -1939,8 +1940,8 @@ pub(crate) fn is_shared_frame(
         return false;
     };
     let page_idx = (offset + (page - vad.start)) / PAGE_SIZE as u64;
-    let ss_idx = (page_idx / SUBSECTION_PAGES as u64) as usize;
-    let pg_idx = (page_idx % SUBSECTION_PAGES as u64) as usize;
+    let ss_idx = crate::rt::usize_from_u64(page_idx / SUBSECTION_PAGES as u64);
+    let pg_idx = crate::rt::usize_from_u64(page_idx % SUBSECTION_PAGES as u64);
     let frame = pa.pfn();
     let g = pfn::lock();
     let ss = ca.as_ref().subsection(&g, ss_idx);
@@ -1999,7 +2000,7 @@ pub(crate) fn prototype_page_protect(
     };
     match section.user_section() {
         Some(UserSection::Image(img, no_exec)) => {
-            let idx = ((page - vad.start) / PAGE_SIZE as u64) as usize;
+            let idx = crate::rt::usize_from_u64((page - vad.start) / PAGE_SIZE as u64);
             img.pages.get(idx).map_or(PAGE_NOACCESS, |d| {
                 let p = if *no_exec {
                     strip_exec_prot(d.mm_prot)
@@ -2222,7 +2223,7 @@ pub(crate) fn fault_mapped_page(
             UserFault::Resolved
         }
         UserSection::Image(img, no_exec) => {
-            let idx = ((page - vad.start) / PAGE_SIZE as u64) as usize;
+            let idx = crate::rt::usize_from_u64((page - vad.start) / PAGE_SIZE as u64);
             let Some(&desc) = img.pages.get(idx) else {
                 return UserFault::AccessViolation;
             };
@@ -2249,7 +2250,9 @@ pub(crate) fn fault_mapped_page(
                 if let Err(st) = img.fill_page(idx, page_buf) {
                     return UserFault::InPageError(st);
                 }
-                let page_rva = (idx * PAGE_SIZE) as u32;
+                let Ok(page_rva) = u32::try_from(idx * PAGE_SIZE) else {
+                    return UserFault::InPageError(STATUS_INVALID_IMAGE_FORMAT);
+                };
                 if apply_page_relocs_indexed(
                     &img.relocs,
                     &img.reloc_index,
@@ -2434,8 +2437,9 @@ pub(crate) fn create_section(
     file_handle: nk_ntabi::ob::Handle,
 ) -> NtResult {
     let max_size_opt = match maximum_size.read_opt()? {
-        Some(v) if v < 0 => return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER_4)),
-        Some(v) => Some(v as u64),
+        Some(v) => {
+            Some(u64::try_from(v).map_err(|_| nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER_4))?)
+        }
         None => None,
     };
     let oa = object_attributes.capture_oa()?;
@@ -2744,8 +2748,7 @@ fn map_view_objects(
     let (req_offset_opt, offset_out) = io.section_offset.read_opt_for_write()?;
     let req_offset = match req_offset_opt {
         None => 0u64,
-        Some(v) if v < 0 => return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER_6)),
-        Some(v) => v as u64,
+        Some(v) => u64::try_from(v).map_err(|_| nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER_6))?,
     };
     let max_va = super::vm::zero_bits_ceiling(zero_bits)?;
 
@@ -2763,7 +2766,7 @@ fn map_view_objects(
     let out_base = pending.base();
     let out_size = pending.size();
     base_out.write(UserVa::from_u64(out_base))?;
-    size_out.write(out_size as usize)?;
+    size_out.write(crate::rt::usize_from_u64(out_size))?;
     if req_offset_opt.is_some() {
         let aligned_off = req_offset & !(ALLOC_GRANULARITY - 1);
         offset_out.write(aligned_off as i64)?;
@@ -2776,7 +2779,7 @@ fn map_view_objects(
             name_utf16: &img.file_name,
             pid: target_pid,
             base: out_base,
-            size: out_size as usize,
+            size: crate::rt::usize_from_u64(out_size),
             system_mode: false,
         });
     }
@@ -3092,12 +3095,12 @@ pub(crate) fn flush_virtual_memory(
     } else {
         IO_STATUS_BLOCK {
             Status: STATUS_SUCCESS,
-            Information: flush_len as usize,
+            Information: crate::rt::usize_from_u64(flush_len),
         }
     };
 
     base_out.write(UserVa::from_u64(flush_start)).ok();
-    size_out.write(flush_len as usize).ok();
+    size_out.write(crate::rt::usize_from_u64(flush_len)).ok();
     if !io_status.is_null() {
         io_status.write_iosb(iosb).ok();
     }
@@ -3115,10 +3118,7 @@ pub(crate) fn extend_section(
     new_section_size: UserInOut<'_, i64>,
 ) -> NtResult {
     let (req_raw, size_out) = new_section_size.read_for_write()?;
-    if req_raw < 0 {
-        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER_2));
-    }
-    let req = req_raw as u64;
+    let req = u64::try_from(req_raw).map_err(|_| nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER_2))?;
     let sec_ob =
         handle::lookup::<section::Section, section::SectionExtendSize>(section_handle, rq)?;
     let Some(user_sec) = sec_ob.user_section() else {
@@ -3263,8 +3263,8 @@ pub(super) fn section_is_page_committed(section: &section::Section, page_index: 
     if page_index.saturating_mul(PAGE_SIZE as u64) >= pf.max_size.peek_acquire() {
         return false;
     }
-    let ss_idx = (page_index / SUBSECTION_PAGES as u64) as usize;
-    let pg_idx = (page_index % SUBSECTION_PAGES as u64) as usize;
+    let ss_idx = crate::rt::usize_from_u64(page_index / SUBSECTION_PAGES as u64);
+    let pg_idx = crate::rt::usize_from_u64(page_index % SUBSECTION_PAGES as u64);
     let g = pfn::lock();
     let ss_ptr = pf.ca().as_ref().subsection(&g, ss_idx);
     if ss_ptr.is_null() {
@@ -3380,10 +3380,10 @@ pub(crate) unsafe extern "C" fn MmCreateSection(
         } else {
             // SAFETY: kernel-mode call per contract.
             let v = unsafe { maximum_size.read() };
-            if v < 0 {
+            let Ok(max_size) = u64::try_from(v) else {
                 return STATUS_INVALID_PARAMETER_4;
-            }
-            Some(v as u64)
+            };
+            Some(max_size)
         };
         let is_image = (allocation_attributes & SEC_IMAGE) != 0
             || (allocation_attributes & SEC_IMAGE_NO_EXECUTE) == SEC_IMAGE_NO_EXECUTE;

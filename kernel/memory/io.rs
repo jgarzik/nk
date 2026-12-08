@@ -136,7 +136,7 @@ fn span(address: u64, bytes: usize) -> Option<(u64, usize)> {
     let end = address.checked_add(u64::try_from(bytes).ok()?)?;
     let first = address & !(PAGE_SIZE as u64 - 1);
     let pages = (end.checked_next_multiple_of(PAGE_SIZE as u64)? - first) / PAGE_SIZE as u64;
-    (bytes != 0).then_some((first, pages as usize))
+    (bytes != 0).then_some((first, crate::rt::usize_from_u64(pages)))
 }
 
 /// Map `bytes` bytes of physical memory at `pa` into system space as
@@ -195,7 +195,10 @@ pub(crate) fn map_physical(pa: Pa, bytes: usize, protection: Protection) -> Opti
                 Ok(any_activated) => {
                     if any_activated {
                         arch::flush_tlb_range(direct_va, pages);
-                        arch::invalidate_cache_range(direct_va as usize, pages * PAGE_SIZE);
+                        arch::invalidate_cache_range(
+                            crate::rt::usize_from_u64(direct_va),
+                            pages * PAGE_SIZE,
+                        );
                     }
                     true
                 }
@@ -494,7 +497,13 @@ impl Drop for IoMapping {
 
 fn map_io_space(physical_address: i64, number_of_bytes: usize, protect: u32) -> *mut c_void {
     protect::protection(protect)
-        .and_then(|p| map_physical(Pa::new(physical_address as u64), number_of_bytes, p))
+        .and_then(|p| {
+            map_physical(
+                Pa::new(physical_address.cast_unsigned()),
+                number_of_bytes,
+                p,
+            )
+        })
         .map_or(core::ptr::null_mut(), |va| va.cast())
 }
 
@@ -572,7 +581,7 @@ pub(crate) extern "C" fn MmGetPhysicalAddress(base_address: *mut c_void) -> i64 
 /// memory was handed out at. An address that is not RAM has no such
 /// mapping: asking for one stops the system.
 pub(crate) extern "C" fn MmGetVirtualForPhysical(physical_address: i64) -> *mut c_void {
-    let pa = Pa::new(physical_address as u64);
+    let pa = Pa::new(physical_address.cast_unsigned());
     if !super::is_ram(pa, 1) {
         crate::debug::bugcheck(format_args!(
             "MmGetVirtualForPhysical: {pa:#x} is not memory"

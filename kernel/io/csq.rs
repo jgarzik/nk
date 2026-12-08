@@ -131,7 +131,13 @@ impl Callbacks {
         let status =
             unsafe { Self::call(self.insert, [csq.addr(), irp.addr(), context.addr(), 0]) };
         if self.ex {
-            status as NTSTATUS
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "Windows ABI returns 32-bit NTSTATUS in the low 32 bits of the return register"
+            )]
+            {
+                status as NTSTATUS
+            }
         } else {
             STATUS_SUCCESS
         }
