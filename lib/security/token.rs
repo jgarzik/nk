@@ -658,14 +658,18 @@ impl Token {
     }
 
     /// Effective mandatory integrity level for `SeAccessCheck` (MS-DTYP
-    /// 2.5.3.2): uses the token's `SE_GROUP_INTEGRITY` label when present,
-    /// defaulting to `SECURITY_MANDATORY_MEDIUM_RID` (`0x2000`) for legacy
-    /// tokens constructed without a mandatory label group.
+    /// 2.5.3.2): uses the token's enabled `SE_GROUP_INTEGRITY` `S-1-16-<rid>`
+    /// label when present, defaulting to `SECURITY_MANDATORY_MEDIUM_RID`
+    /// (`0x2000`) for legacy tokens constructed without a mandatory label.
     pub fn effective_integrity_level(&self) -> u32 {
+        const ENABLED_LABEL: u32 = SE_GROUP_INTEGRITY | SE_GROUP_INTEGRITY_ENABLED;
         self.groups
             .iter()
-            .find(|group| group.attributes & SE_GROUP_INTEGRITY != 0)
-            .and_then(|label| label.sid.sub_authorities().last())
+            .find_map(|group| {
+                ((group.attributes & ENABLED_LABEL) == ENABLED_LABEL)
+                    .then(|| mandatory_label_rid(&group.sid))
+                    .flatten()
+            })
             .unwrap_or(SECURITY_MANDATORY_MEDIUM_RID)
     }
 
@@ -680,7 +684,7 @@ impl Token {
             {
                 group.sid = sid;
                 group.attributes = SE_GROUP_INTEGRITY | SE_GROUP_INTEGRITY_ENABLED;
-            } else {
+            } else if self.groups.try_reserve(1).is_ok() {
                 self.groups.push(SidAndAttributes {
                     sid,
                     attributes: SE_GROUP_INTEGRITY | SE_GROUP_INTEGRITY_ENABLED,
@@ -688,6 +692,15 @@ impl Token {
             }
         }
     }
+}
+
+/// Extract `<rid>` from a valid `S-1-16-<rid>` mandatory label SID.
+fn mandatory_label_rid(sid: &Sid) -> Option<u32> {
+    let b = sid.as_slice();
+    if b.len() != 12 || b[0] != 1 || b[1] != 1 || b[2..8] != [0, 0, 0, 0, 0, 16] {
+        return None;
+    }
+    Some(u32::from_le_bytes([b[8], b[9], b[10], b[11]]))
 }
 
 #[cfg(test)]
@@ -934,5 +947,31 @@ mod tests {
             attributes: SE_GROUP_INTEGRITY,
         });
         assert_eq!(token.integrity_level(), 0);
+        // `effective_integrity_level` requires both SE_GROUP_INTEGRITY_ENABLED
+        // and a valid S-1-16-<rid> SID; disabled/non-label groups are ignored.
+        assert_eq!(
+            token.effective_integrity_level(),
+            SECURITY_MANDATORY_MEDIUM_RID
+        );
+        token.groups.push(SidAndAttributes {
+            sid: Sid::new(5, &[32, 0x5000]).unwrap(),
+            attributes: SE_GROUP_INTEGRITY | SE_GROUP_INTEGRITY_ENABLED,
+        });
+        token.groups.push(SidAndAttributes {
+            sid: Sid::new(16, &[SECURITY_MANDATORY_HIGH_RID]).unwrap(),
+            attributes: SE_GROUP_INTEGRITY, // disabled
+        });
+        assert_eq!(
+            token.effective_integrity_level(),
+            SECURITY_MANDATORY_MEDIUM_RID
+        );
+        token.groups.push(SidAndAttributes {
+            sid: Sid::new(16, &[SECURITY_MANDATORY_LOW_RID]).unwrap(),
+            attributes: SE_GROUP_INTEGRITY | SE_GROUP_INTEGRITY_ENABLED,
+        });
+        assert_eq!(
+            token.effective_integrity_level(),
+            SECURITY_MANDATORY_LOW_RID
+        );
     }
 }

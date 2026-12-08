@@ -707,6 +707,13 @@ class UnsafeAuditGateTests(unittest.TestCase):
             errs = gate.check_ob_ref_confinement(repo)
             self.assertEqual(len(errs), 2)
             self.assertTrue(all("ob-ref-confinement" in e for e in errs))
+            (repo / "kernel/foo/alias.rs").write_text(
+                "use crate::object::object::{reference, dereference};\n"
+                "use crate::object::object::dereference as drop_raw;\n",
+                encoding="utf-8",
+            )
+            errs_alias = gate.check_ob_ref_confinement(repo)
+            self.assertEqual(len(errs_alias), 4)
 
 
 if __name__ == "__main__":

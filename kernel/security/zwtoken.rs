@@ -837,11 +837,12 @@ pub(crate) fn create_low_box_token(
             if !is_capability_sid(&sid) {
                 return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
             }
-            let attrs = nk_security::token::SE_GROUP_ENABLED
-                | (entry.Attributes & nk_security::token::SE_GROUP_USE_FOR_DENY_ONLY);
+            if entry.Attributes != nk_security::token::SE_GROUP_ENABLED {
+                return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
+            }
             out.push(nk_security::token::SidAndAttributes {
                 sid,
-                attributes: attrs,
+                attributes: nk_security::token::SE_GROUP_ENABLED,
             });
         }
         out
@@ -867,6 +868,22 @@ pub(crate) fn create_low_box_token(
             nk_security::sid::AppContainerSidType::Parent
             | nk_security::sid::AppContainerSidType::Child => {}
             _ => return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER)),
+        }
+        if copy.is_appcontainer {
+            // An existing AppContainer token may only derive a child
+            // AppContainer of its own package SID with a subset of its
+            // already-enabled capabilities (preventing package pivot or
+            // capability minting).
+            let is_direct_child = copy.package_sid.as_ref().is_some_and(|cur_pkg| {
+                nk_security::sid::app_container_parent(pkg.as_slice())
+                    .is_some_and(|(parent, len)| &parent[..len] == cur_pkg.as_slice())
+            });
+            let caps_subset = captured_caps
+                .iter()
+                .all(|cap| copy.has_capability(cap.sid.as_slice()));
+            if !is_direct_child || !caps_subset {
+                return Err(nk_ntabi::nt_err!(STATUS_ACCESS_DENIED));
+            }
         }
         copy.is_appcontainer = true;
         copy.appcontainer_number = token::allocate_appcontainer_number();

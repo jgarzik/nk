@@ -1889,13 +1889,7 @@ pub(crate) fn query_security_object(
     }
     let (held, _) = ob_handle::reference_for(handle.as_u64(), None, req_access, rq)?;
     let encode_filtered = |c: &Copies| -> Option<Vec<u8>> {
-        let p = Parts::default().replaced(&c.parts(), security_information);
-        let needed = p.relative_length();
-        let mut out = Vec::new();
-        out.try_reserve_exact(needed).ok()?;
-        out.resize(needed, 0);
-        p.write_relative(&mut out).ok();
-        Some(out)
+        nk_security::descriptor::selected_relative(&c.parts(), security_information).ok()
     };
     let ty = held.object_type();
     let proc = ty.security_procedure();
@@ -2152,26 +2146,55 @@ pub(crate) fn set_security_object(
             return Err(nk_ntabi::nt_err!(STATUS_INVALID_OWNER));
         }
     }
-    if rq.is_user()
-        && (information & LABEL_SECURITY_INFORMATION) != 0
-        && let Some(sacl) = captured.parts().sacl()
-    {
+    let check_relabel_caller = if rq.is_user() && (information & LABEL_SECURITY_INFORMATION) != 0 {
         let tok = token::snapshot_current_effective();
         let caller_il = tok.as_ref().map_or(0, |t| t.effective_integrity_level());
         let can_relabel = tok
             .as_ref()
             .is_some_and(|t| t.privilege_enabled(nk_security::token::SE_RELABEL_PRIVILEGE));
-        if !can_relabel
-            && nk_security::acl::aces(sacl)
-                .filter_map(|a| a.mandatory_label())
-                .any(|(_, rid)| rid > caller_il)
-        {
-            return Err(nk_ntabi::nt_err!(STATUS_PRIVILEGE_NOT_HELD));
+        if !can_relabel {
+            if let Some(sacl) = captured.parts().sacl()
+                && nk_security::acl::aces(sacl)
+                    .filter_map(|a| a.mandatory_label())
+                    .any(|(_, rid)| rid > caller_il)
+            {
+                return Err(nk_ntabi::nt_err!(STATUS_PRIVILEGE_NOT_HELD));
+            }
+            Some(caller_il)
+        } else {
+            None
         }
-    }
+    } else {
+        None
+    };
     let (body, _) = handle::reference_for(handle.as_u64(), None, req_access, rq)?;
     let kblock = Copies::block(&captured.parts()).ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
-    let st = crate::kcore::seh::drop_on_unwind(kblock, |kblock| {
+    let st = crate::kcore::seh::drop_on_unwind((body, kblock), |(body, kblock)| {
+        if let Some(caller_il) = check_relabel_caller {
+            let existing_il = if let Some(sd) = body.security_descriptor() {
+                nk_security::parse_relative(sd.bytes())
+                    .map_or(nk_security::token::SECURITY_MANDATORY_MEDIUM_RID, |p| {
+                        nk_security::access::mandatory_label(&p.present()).0
+                    })
+            } else {
+                let proc = body.object_type().security_procedure();
+                if proc.is_some() {
+                    body.query_security_via_procedure(proc, LABEL_SECURITY_INFORMATION)
+                        .ok()
+                        .flatten()
+                        .and_then(|bytes| {
+                            nk_security::parse_relative(&bytes)
+                                .map(|p| nk_security::access::mandatory_label(&p.present()).0)
+                        })
+                        .unwrap_or(nk_security::token::SECURITY_MANDATORY_MEDIUM_RID)
+                } else {
+                    nk_security::token::SECURITY_MANDATORY_MEDIUM_RID
+                }
+            };
+            if existing_il > caller_il {
+                return STATUS_PRIVILEGE_NOT_HELD;
+            }
+        }
         // SAFETY: `body` is referenced and `kblock` is a validated self-relative kernel SD.
         unsafe { set_object_security_by_pointer(body.cast(), information, kblock.as_ptr().cast()) }
     });
@@ -2263,7 +2286,10 @@ pub(crate) unsafe fn set_default_object_security(
             },
         };
         nk_security::descriptor::replaced_relative(&old.parts(), &new.parts(), information)
-            .map_err(|_| STATUS_INVALID_ACL)?
+            .map_err(|e| match e {
+                nk_security::descriptor::SetError::NoMemory => STATUS_INSUFFICIENT_RESOURCES,
+                _ => STATUS_INVALID_ACL,
+            })?
     };
     drop(old_ref);
     let bytes = merged;

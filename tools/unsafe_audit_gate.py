@@ -125,7 +125,11 @@ RAW_POOL_FREE_ALLOWED_FILES = frozenset(
         "kernel/rt.rs",
     }
 )
-RAW_OB_REF_DEREF_RE = re.compile(r"\bobject::(?:reference|dereference)\s*\(")
+RAW_OB_REF_DEREF_RE = re.compile(
+    r"(?:\bobject::(?:reference|dereference)\s*\("
+    r"|\bobject::(?:reference|dereference)\b(?=\s*(?:;|as\b))"
+    r"|\bobject::\{[^{}]*\b(?:reference|dereference)\b)"
+)
 INTERIOR_SVC_THUNK_RE = re.compile(
     r"(?:\bsyscall::(?:zw|nt|zw_export|nt_export)\b"
     r"|\bsyscall::\{(?:\{[^{}]*\}|[^{}])*\b(?:zw|nt|zw_export|nt_export)\b)"

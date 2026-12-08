@@ -2236,6 +2236,9 @@ impl<'s> UserInBuf<'s> {
         count: usize,
     ) -> Result<Vec<Captured<'s, T>>, NTSTATUS> {
         let rq = self.rq;
+        if size_of::<T>() == 0 {
+            return Err(STATUS_INVALID_PARAMETER);
+        }
         if count == 0 {
             return Ok(Vec::new());
         }

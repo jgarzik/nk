@@ -546,10 +546,7 @@ impl<'a> Parts<'a> {
         if take(DACL_SECURITY_INFORMATION, dacl_bits) {
             merged.dacl = new.dacl;
         }
-        if take(
-            SACL_SECURITY_INFORMATION | LABEL_SECURITY_INFORMATION,
-            sacl_bits,
-        ) {
+        if take(SACL_SECURITY_INFORMATION, sacl_bits) {
             merged.sacl = new.sacl;
         }
         merged

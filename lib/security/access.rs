@@ -271,14 +271,31 @@ pub fn access_check(request: &Request<'_>) -> Outcome {
     }
 
     let descriptor = request.descriptor.present();
-    // Mandatory Integrity Control (MIC) evaluates before DACL/owner checks:
-    // any explicitly requested right blocked by MIC fails immediately.
-    let mic_allowed = mandatory_allowed_mask(token, &descriptor, mapping);
-    if explicit_wanted & !mic_allowed != 0 {
-        return refused(Status::AccessDenied);
-    }
     // NK's decision: a DACL that cannot be read protects the object.
     if descriptor.dacl.is_some_and(|dacl| acl_used(dacl).is_none()) {
+        return refused(Status::AccessDenied);
+    }
+    let mut priv_allowed = 0;
+    let mut privileges = Vec::new();
+    // `ACCESS_SYSTEM_SECURITY` is checked via `SeSecurityPrivilege` before MIC
+    // so callers lacking the privilege always receive `STATUS_PRIVILEGE_NOT_HELD`
+    // and callers holding it are not blocked by `NO_WRITE_UP`.
+    if wanted & ACCESS_SYSTEM_SECURITY != 0 {
+        if !token.privilege_enabled(SE_SECURITY_PRIVILEGE) {
+            return refused(Status::PrivilegeNotHeld);
+        }
+        priv_allowed |= ACCESS_SYSTEM_SECURITY;
+        wanted &= !ACCESS_SYSTEM_SECURITY;
+        privileges.push(SE_SECURITY_PRIVILEGE);
+        if !maximum && wanted == 0 {
+            return granted(priv_allowed, privileges);
+        }
+    }
+    // Mandatory Integrity Control (MIC) evaluates before DACL/owner checks:
+    // any explicitly requested right (other than `SeSecurityPrivilege`-granted
+    // `ACCESS_SYSTEM_SECURITY`) blocked by MIC fails immediately.
+    let mic_allowed = mandatory_allowed_mask(token, &descriptor, mapping);
+    if (explicit_wanted & !priv_allowed) & !mic_allowed != 0 {
         return refused(Status::AccessDenied);
     }
     // An entry of the DACL that takes part: (denies, mask, SID).
@@ -367,7 +384,8 @@ pub fn access_check(request: &Request<'_>) -> Outcome {
                 return refused(Status::AccessDenied);
             }
         }
-        let final_rights = (rights | priv_rights) & mic_allowed;
+        let mic_exempt = priv_rights & ACCESS_SYSTEM_SECURITY;
+        let final_rights = ((rights | priv_rights) & mic_allowed) | mic_exempt;
         if maximum && explicit_wanted & !(final_rights | request.previously_granted) != 0 {
             return refused(Status::AccessDenied);
         }
@@ -377,8 +395,6 @@ pub fn access_check(request: &Request<'_>) -> Outcome {
     // What ownership and privileges give, before any entry is read.
     // Each right given is no longer wanted of the DACL.
     let mut owner_allowed = 0;
-    let mut priv_allowed = 0;
-    let mut privileges = Vec::new();
     let owner = descriptor
         .owner
         .is_some_and(|owner| token.has_sid(owner, false));
@@ -393,20 +409,10 @@ pub fn access_check(request: &Request<'_>) -> Outcome {
             return finalize(owner_allowed, priv_allowed, privileges);
         }
     }
-    if wanted & ACCESS_SYSTEM_SECURITY != 0 {
-        if !token.privilege_enabled(SE_SECURITY_PRIVILEGE) {
-            return refused(Status::PrivilegeNotHeld);
-        }
-        priv_allowed |= ACCESS_SYSTEM_SECURITY;
-        wanted &= !ACCESS_SYSTEM_SECURITY;
-        privileges.push(SE_SECURITY_PRIVILEGE);
-        if !maximum && wanted == 0 {
-            return finalize(owner_allowed, priv_allowed, privileges);
-        }
-    }
     if descriptor.dacl.is_none() {
+        let mic_exempt = priv_allowed & ACCESS_SYSTEM_SECURITY;
         return granted(
-            (owner_allowed | priv_allowed | everything(wanted)) & mic_allowed,
+            ((owner_allowed | priv_allowed | everything(wanted)) & mic_allowed) | mic_exempt,
             privileges,
         );
     }
@@ -1669,6 +1675,23 @@ mod tests {
         assert_eq!(
             ask_sd(&med_tok, &io_sd, MAPPING.write, false),
             (MAPPING.write, OK)
+        );
+
+        // 6. ACCESS_SYSTEM_SECURITY checks SeSecurityPrivilege before MIC:
+        // lacking the privilege yields PrivilegeNotHeld, while holding it
+        // succeeds even at Low IL against a Medium/High object.
+        assert_eq!(
+            ask_sd(&low_tok, &high_sd, ACCESS_SYSTEM_SECURITY, false),
+            (0, Status::PrivilegeNotHeld)
+        );
+        let mut low_sec_priv = low_tok.clone();
+        low_sec_priv.privileges.push(Privilege {
+            luid: SE_SECURITY_PRIVILEGE,
+            attributes: SE_PRIVILEGE_ENABLED,
+        });
+        assert_eq!(
+            ask_sd(&low_sec_priv, &high_sd, ACCESS_SYSTEM_SECURITY, false),
+            (ACCESS_SYSTEM_SECURITY, OK)
         );
     }
 

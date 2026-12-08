@@ -623,14 +623,14 @@ impl TokenSetClass {
         use crate::token::{SE_CREATE_TOKEN_PRIVILEGE, SE_TCB_PRIVILEGE};
         match self {
             Self::SessionId
+            | Self::MandatoryPolicy
             | Self::UiAccess
             | Self::Origin
             | Self::VirtualizationAllowed
             | Self::SessionReference
             | Self::AuditPolicy => &[SE_TCB_PRIVILEGE],
             Self::LinkedToken => &[SE_CREATE_TOKEN_PRIVILEGE, SE_TCB_PRIVILEGE],
-            Self::MandatoryPolicy
-            | Self::VirtualizationEnabled
+            Self::VirtualizationEnabled
             | Self::IntegrityLevel
             | Self::Owner
             | Self::PrimaryGroup
@@ -1116,10 +1116,9 @@ mod tests {
             TokenSetClass::LinkedToken.required_any_privilege(),
             &[SE_CREATE_TOKEN_PRIVILEGE, SE_TCB_PRIVILEGE]
         );
-        assert!(
-            TokenSetClass::MandatoryPolicy
-                .required_any_privilege()
-                .is_empty()
+        assert_eq!(
+            TokenSetClass::MandatoryPolicy.required_any_privilege(),
+            &[SE_TCB_PRIVILEGE]
         );
         assert_eq!(TokenSetClass::from_raw(999), None);
 
