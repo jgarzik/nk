@@ -316,6 +316,32 @@ fn processor_block_matches_the_kernel() {
         l.legacy_number,
         Some(l.prcb + offset(&kprcb, "_KPRCB", "LegacyNumber"))
     );
+    assert_eq!(
+        l.group_set_member,
+        l.prcb + offset(&kprcb, "_KPRCB", "GroupSetMember")
+    );
+    assert_eq!(l.group, l.prcb + offset(&kprcb, "_KPRCB", "Group"));
+    assert_eq!(
+        l.group_index,
+        l.prcb + offset(&kprcb, "_KPRCB", "GroupIndex")
+    );
+    let aff_ex = types.layout("_KAFFINITY_EX").expect("_KAFFINITY_EX");
+    assert_eq!(
+        core::mem::size_of::<crate::ke::KAFFINITY_EX>(),
+        aff_ex.size as usize
+    );
+    assert_eq!(
+        core::mem::offset_of!(crate::ke::KAFFINITY_EX, Count),
+        offset(&aff_ex, "_KAFFINITY_EX", "Count")
+    );
+    assert_eq!(
+        core::mem::offset_of!(crate::ke::KAFFINITY_EX, Size),
+        offset(&aff_ex, "_KAFFINITY_EX", "Size")
+    );
+    assert_eq!(
+        core::mem::offset_of!(crate::ke::KAFFINITY_EX, Bitmap),
+        offset(&aff_ex, "_KAFFINITY_EX", "Bitmap")
+    );
     // The control region ends with the processor block.
     assert_eq!(l.size, kpcr.size as usize);
     assert_eq!(kpcr.size as usize, l.prcb + kprcb.size as usize);

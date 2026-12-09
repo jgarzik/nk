@@ -665,6 +665,16 @@ impl BootInfo {
         self.flags & BOOT_FLAG_RAMDISK != 0 && self.ramdisk.is_present()
     }
 
+    /// Maximum logical processors per Windows processor group, parsed from
+    /// `groupsize=<N>` on the kernel command line (`1..=64`, default `64`,
+    /// matching Windows' `bcdedit /set groupsize <N>`).
+    pub fn groupsize(&self) -> u8 {
+        self.option("groupsize")
+            .and_then(|v| v.parse::<u8>().ok())
+            .filter(|&n| (1..=64).contains(&n))
+            .unwrap_or(64)
+    }
+
     /// True when WinPE (`MININT`) semantics are active (`BOOT_FLAG_WINPE`,
     /// `winpe=1`, or `MININT` in the command line).
     pub fn is_winpe(&self) -> bool {
@@ -1443,6 +1453,24 @@ mod tests {
         assert_eq!(info.option("test"), Some("b"), "the last word wins");
         info.set_cmdline(b"test=").unwrap();
         assert_eq!(info.option("test"), Some(""));
+    }
+
+    #[test]
+    fn groupsize_option() {
+        let mut info = BootInfo::new();
+        assert_eq!(info.groupsize(), 64);
+        info.set_cmdline(b"groupsize=2").unwrap();
+        assert_eq!(info.groupsize(), 2);
+        info.set_cmdline(b"test=smp groupsize=16 cpus=32").unwrap();
+        assert_eq!(info.groupsize(), 16);
+        info.set_cmdline(b"groupsize=0").unwrap();
+        assert_eq!(info.groupsize(), 64);
+        info.set_cmdline(b"groupsize=65").unwrap();
+        assert_eq!(info.groupsize(), 64);
+        info.set_cmdline(b"groupsize=bogus").unwrap();
+        assert_eq!(info.groupsize(), 64);
+        info.set_cmdline(b"groupsize=1 groupsize=4").unwrap();
+        assert_eq!(info.groupsize(), 4);
     }
 
     #[test]
