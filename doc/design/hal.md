@@ -7,7 +7,7 @@ Part of NK's design ([DESIGN.md](../DESIGN.md)): the principles there apply.
 In Windows 10 19045, `hal.dll` is a forwarder shell into `ntoskrnl.exe`; NK serves both names from one image (`nkkrnl.exe`). `hal` mediates platform firmware, ACPI tables and fixed hardware registers, AML I/O port sandboxing, HAL dispatch tables (`HalDispatchTable`, `HalPrivateDispatchTable`, and the HAL ACPI table), interrupt-target queries, and UEFI runtime services (`GetVariable`/`SetVariable`, `ResetSystem`).
 
 - **Pure logic (`lib/acpi/`, `lib/hal/`):** ACPI table lookup (`lookup.rs`), FADT PM register-block decoding (`pm_registers.rs`), DMAR/IORT IOMMU table parsers (`dmar.rs`, `iort.rs`), x86 ACPI device interrupt rules (`nk_hal::x86`), and IOMMU core (`nk_hal::iommu`).
-- **Kernel glue (`kernel/hal/`, `kernel/executive/firmware.rs`):** `dispatch.rs`, `acpi.rs`, `pm.rs`, `bus.rs`, `sysinfo.rs`, `target.rs`, `query.rs`, `platform.rs`, `iommu.rs`, `firmware.rs`.
+- **Kernel glue (`kernel/hal/`, `kernel/executive/firmware.rs`):** `dispatch.rs`, `acpi.rs`, `pm.rs`, `bus.rs`, `sysinfo.rs`, `target.rs`, `query.rs`, `platform.rs`, `interrupt.rs`, `iommu.rs`, `firmware.rs`.
 
 ---
 
@@ -40,7 +40,7 @@ sequenceDiagram
   - `kernel/hal/pm.rs` exposes the FACS and FADT fixed PM register blocks in Windows' slot order (32-bit ports pre-rev 5, extended GAS addresses from rev 5+, none on hardware-reduced platforms), mapping the full FADT/GAS block length (minimum 8 bytes) and bounds-checking read/write offsets against the mapped length.
   - `HalQuerySystemInformation` supplies `acpi.sys` with the x86-64 AML-protected port list (PIC, PIT, RTC, DMA controllers) plus a HAL proxy routine intercepting AML accesses to PCI `0xCF8`/`0xCFC` so AML goes safely through NK's locked PCI config path (arm64 returns an empty port list).
 - **Interrupt & processor identity queries (`kernel/hal/{target,query}.rs`):**
-  - `HalGetInterruptTargetInformation`, `HalGetProcessorIdByNtNumber`, `HalConvertDeviceIdtToIrql`, and `HalGetMessageRoutingInfo` expose physical-destination APIC IDs (x86-64) or 32-bit `MPIDR` affinities (arm64) and direct unremapped MSI routing.
+  - `HalGetInterruptTargetInformation`, `HalGetProcessorIdByNtNumber`, `HalConvertDeviceIdtToIrql`, and `HalGetMessageRoutingInfo` expose physical-destination APIC IDs (x86-64) or 32-bit `MPIDR` affinities (arm64); MSI/MSI-X message addresses/data use Intel VT-d remappable-format IRTE routing with strict per-BDF SID verification when VT-d Interrupt Remapping is active, falling back to direct unremapped MSI routing otherwise.
   - Secondary interrupt controllers (e.g., GPIO behind another IRQ) are absent: `HalIsInterruptTypeSecondary` returns false and secondary-interrupt queries return Windows' absent failure status.
   - `HalGetMemoryCachingRequirements` reports an empty firmware caching table.
 - **UEFI runtime & firmware variables (`kernel/hal/variables.rs`, `kernel/executive/firmware.rs`):**
@@ -66,4 +66,4 @@ sequenceDiagram
 ## Pointers
 
 - Pure logic: `lib/acpi/`, `lib/hal/`, `lib/ntabi/hal.rs`
-- Kernel implementation: `kernel/hal/` (`dispatch.rs`, `acpi.rs`, `pm.rs`, `bus.rs`, `sysinfo.rs`, `target.rs`, `query.rs`, `platform.rs`, `iommu.rs`), `kernel/executive/firmware.rs`
+- Kernel implementation: `kernel/hal/` (`dispatch.rs`, `acpi.rs`, `pm.rs`, `bus.rs`, `sysinfo.rs`, `target.rs`, `query.rs`, `platform.rs`, `interrupt.rs`, `iommu.rs`), `kernel/arch/x86_64/vtd.rs`, `kernel/executive/firmware.rs`
