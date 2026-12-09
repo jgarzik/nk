@@ -57,14 +57,15 @@ pub(crate) unsafe extern "C" fn IoGetBootDiskInformationLite(
     if STARTED.is_initialized() {
         return STATUS_TOO_LATE;
     }
-    let block = crate::memory::pool::alloc(BOOT_DISK_HEADER, u32::from_le_bytes(*b"IoBd"));
-    if block.is_null() {
+    let Ok(mut block) =
+        crate::memory::pool::PoolBlock::try_alloc(BOOT_DISK_HEADER, u32::from_le_bytes(*b"IoBd"))
+    else {
         return STATUS_INSUFFICIENT_RESOURCES;
-    }
+    };
     // SAFETY: `block` is freshly allocated for `BOOT_DISK_HEADER` (>= 4) writable bytes.
-    unsafe { block.cast::<u32>().write_unaligned(0) };
+    unsafe { block.as_mut_ptr().cast::<u32>().write_unaligned(0) };
     // SAFETY: caller guarantees `information` points to writable `*mut u8` storage.
-    unsafe { information.write(block) };
+    unsafe { information.write(block.into_raw()) };
     STATUS_SUCCESS
 }
 

@@ -210,13 +210,14 @@ pub(crate) unsafe extern "C" fn IoReadPartitionTableEx(
     };
 
     // Pool allocation freed by the caller with `ExFreePool`.
-    let out = pool::alloc_with_tag(0 /* NonPagedPool */, layout.len(), TAG_PARTITION);
-    if out.is_null() {
+    let Ok(mut block) =
+        pool::PoolBlock::try_alloc_with_tag(0 /* NonPagedPool */, layout.len(), TAG_PARTITION)
+    else {
         return STATUS_INSUFFICIENT_RESOURCES;
-    }
-    // SAFETY: `out` is freshly allocated for `layout.len()` bytes and does not overlap `layout`.
-    unsafe { core::ptr::copy_nonoverlapping(layout.as_ptr(), out.cast::<u8>(), layout.len()) };
+    };
+    // SAFETY: `block` is freshly allocated for `layout.len()` bytes and does not overlap `layout`.
+    unsafe { core::ptr::copy_nonoverlapping(layout.as_ptr(), block.as_mut_ptr(), layout.len()) };
     // SAFETY: `partition_buffer` is validated non-null and writable per the caller's contract.
-    unsafe { partition_buffer.write_unaligned(out) };
+    unsafe { partition_buffer.write_unaligned(block.into_raw().cast()) };
     STATUS_SUCCESS
 }

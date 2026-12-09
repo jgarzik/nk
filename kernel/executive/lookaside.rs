@@ -585,7 +585,8 @@ mod embedded_tests {
         ASKED_TYPE.store(pool_type, Ordering::Release);
         ASKED_SIZE.store(size, Ordering::Release);
         ASKED_TAG.store(tag, Ordering::Release);
-        pool::alloc_with_tag(pool_type, size, tag)
+        pool::PoolBlock::try_alloc_with_tag(pool_type, size, tag)
+            .map_or(core::ptr::null_mut(), |b| b.into_raw().cast())
     }
 
     /// # Safety
@@ -593,7 +594,7 @@ mod embedded_tests {
     unsafe extern "C" fn own_free(block: *mut c_void) {
         FREED.fetch_add(1, Ordering::AcqRel);
         // SAFETY: per the contract.
-        unsafe { pool::free_checked(block) };
+        drop(unsafe { pool::PoolBlock::adopt(block.cast()) });
     }
 
     /// A list with routines of the driver's own: a miss calls its allocate

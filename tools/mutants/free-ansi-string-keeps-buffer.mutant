@@ -3,4 +3,5 @@
 scenario: x86_64
 fails: rtl.ansi-string
 file: kernel/rtl/string.rs
-remove:         unsafe { pool::free_checked(buffer.cast()) };
+replace:     drop(unsafe { pool::PoolBlock::adopt(buffer) });
+with:     let _ = buffer;

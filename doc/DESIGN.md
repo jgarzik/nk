@@ -26,7 +26,7 @@ NK replaces two binaries of Windows 10 — `ntoskrnl.exe` and `hal.dll` — plus
 
 1. **Binary transparency first:** an unmodified Windows 10 (2004–22H2) kernel driver cannot tell NK from Windows. Exports, calling conventions, structure layouts, IRQLs, and lifetime rules outrank internal elegance.
 2. **Windows-shaped at the boundary, Rust-native inside:** any structure a binary can read (documented or private) matches Windows 10 19045.2006 field offsets (`lib/ntabi`). NK's private metadata sits beside it, never embedded in an oversized replacement struct. Internal algorithms and tables are NK's to design.
-3. **No fake success:** missing imports reject the driver load and name the symbol; unimplemented routines fail per contract or bugcheck by name; absent subsystems (hypervisor, secure kernel, Code Integrity) report "not present" exactly as Windows does.
+3. **No fake success:** missing imports reject the driver load and name the symbol; unimplemented routines fail per contract or bugcheck by name; absent subsystems (hypervisor, secure kernel) report "not present" exactly as Windows does.
 4. **Windows is the oracle:** behaviour is proven when identical tests produce identical transcripts on reference Windows 10 19045.2006 and on NK.
 5. **Scope follows evidence:** exports exist because a binary in the pinned corpus (`ledger/`) imports them.
 6. **One pinned build:** user mode, syscall numbers (471 NT + 1,316 Win32k shadow), and private layouts target **10.0.19045.2006**.

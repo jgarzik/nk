@@ -228,7 +228,7 @@ unsafe fn to_counted_oem(
     }
     if status != STATUS_SUCCESS && allocate {
         // SAFETY: `to` was just allocated from the pool by `counted_target` and is uniquely owned.
-        unsafe { pool::free_checked(to.cast()) };
+        drop(unsafe { pool::PoolBlock::adopt(to) });
         let buf_slot = destination
             .wrapping_byte_add(offset_of!(STRING, Buffer))
             .cast::<*mut u8>();

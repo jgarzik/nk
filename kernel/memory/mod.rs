@@ -485,13 +485,13 @@ fn physical_memory_ranges() -> *mut PhysicalMemoryRange {
         number_of_bytes: 0,
     });
     let bytes = ranges.len() * size_of::<PhysicalMemoryRange>();
-    let buf = pool::alloc(bytes, TAG_PHYS_RANGES).cast::<PhysicalMemoryRange>();
-    if buf.is_null() {
+    let Ok(mut block) = pool::PoolBlock::try_alloc(bytes, TAG_PHYS_RANGES) else {
         return core::ptr::null_mut();
-    }
+    };
+    let buf = block.as_mut_ptr().cast::<PhysicalMemoryRange>();
     // SAFETY: `buf` is freshly allocated for `ranges.len()` entries.
     unsafe { buf.copy_from_nonoverlapping(ranges.as_ptr(), ranges.len()) };
-    buf
+    block.into_raw().cast::<PhysicalMemoryRange>()
 }
 
 /// `MmGetPhysicalMemoryRangesEx`: extended wrapper over

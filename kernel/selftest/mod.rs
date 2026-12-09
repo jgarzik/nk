@@ -14,6 +14,7 @@ mod base;
 mod bitmap;
 mod callback;
 mod cancel;
+mod ci;
 mod clock;
 mod cm;
 mod cmnotify;
@@ -277,6 +278,7 @@ pub(crate) static GROUPS: &[&[&Group]] = &[
     net_tcpip::GROUPS,
     user::GROUPS,
     hardening::GROUPS,
+    ci::GROUPS,
 ];
 
 /// Everything the kernel owns that a test or a driver can leak. Compared

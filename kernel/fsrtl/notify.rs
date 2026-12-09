@@ -460,7 +460,8 @@ unsafe fn remove_entry(node: *mut NotifyChange) {
 /// # Safety
 /// `sync` is writable.
 pub(crate) unsafe extern "C" fn FsRtlNotifyInitializeSync(sync: *mut *mut c_void) {
-    let object = pool::alloc(size_of::<Sync>(), TAG).cast::<Sync>();
+    let object = pool::PoolBlock::try_alloc(size_of::<Sync>(), TAG)
+        .map_or(core::ptr::null_mut(), |b| b.into_raw().cast::<Sync>());
     if !object.is_null() {
         let mutex_ptr = object
             .wrapping_byte_add(core::mem::offset_of!(Sync, mutex))

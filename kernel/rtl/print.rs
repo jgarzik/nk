@@ -997,10 +997,8 @@ pub(crate) unsafe extern "C" fn RtlFreeUnicodeString(string: *mut nk_ntabi::io::
         .cast::<*mut u16>();
     // SAFETY: caller guarantees `string` points to a readable `UNICODE_STRING`.
     let buffer = unsafe { buf_slot.read_unaligned() };
-    if !buffer.is_null() {
-        // SAFETY: caller guarantees non-null `string.Buffer` came from the pool and is uniquely owned.
-        unsafe { crate::memory::pool::free_checked(buffer.cast()) };
-    }
+    // SAFETY: caller guarantees non-null `string.Buffer` came from the pool and is uniquely owned.
+    drop(unsafe { crate::memory::pool::PoolBlock::adopt(buffer.cast()) });
     // SAFETY: caller guarantees `string` is writable.
     unsafe {
         string.write_unaligned(nk_ntabi::io::UNICODE_STRING {

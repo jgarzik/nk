@@ -84,29 +84,30 @@ fn privilege_set(privileges: &[Luid]) -> *mut PRIVILEGE_SET {
     };
     let size = size_of::<PRIVILEGE_SET>()
         + size_of::<LUID_AND_ATTRIBUTES>() * privileges.len().saturating_sub(1);
-    let set = pool::alloc(size, TAG_PRIVILEGES).cast::<PRIVILEGE_SET>();
-    if !set.is_null() {
-        // SAFETY: `set` is a fresh aligned pool block large enough for `PRIVILEGE_SET`.
-        unsafe { (*set).PrivilegeCount = priv_count };
-        // SAFETY: `set` is a fresh aligned pool block large enough for `PRIVILEGE_SET`.
-        unsafe { (*set).Control = 0 };
-        let first = set
-            .wrapping_byte_add(core::mem::offset_of!(PRIVILEGE_SET, Privilege))
-            .cast::<LUID_AND_ATTRIBUTES>();
-        for (i, &luid) in privileges.iter().enumerate() {
-            // SAFETY: pool block has room for `privileges.len()` `LUID_AND_ATTRIBUTES` entries.
-            unsafe {
-                first.wrapping_add(i).write(LUID_AND_ATTRIBUTES {
-                    Luid: LUID {
-                        LowPart: luid_low32(luid),
-                        HighPart: (luid >> 32) as i32,
-                    },
-                    Attributes: SE_PRIVILEGE_USED_FOR_ACCESS,
-                });
-            }
+    let Ok(mut block) = pool::PoolBlock::try_alloc(size, TAG_PRIVILEGES) else {
+        return core::ptr::null_mut();
+    };
+    let set = block.as_mut_ptr().cast::<PRIVILEGE_SET>();
+    // SAFETY: `set` is a fresh aligned pool block large enough for `PRIVILEGE_SET`.
+    unsafe { (*set).PrivilegeCount = priv_count };
+    // SAFETY: `set` is a fresh aligned pool block large enough for `PRIVILEGE_SET`.
+    unsafe { (*set).Control = 0 };
+    let first = set
+        .wrapping_byte_add(core::mem::offset_of!(PRIVILEGE_SET, Privilege))
+        .cast::<LUID_AND_ATTRIBUTES>();
+    for (i, &luid) in privileges.iter().enumerate() {
+        // SAFETY: pool block has room for `privileges.len()` `LUID_AND_ATTRIBUTES` entries.
+        unsafe {
+            first.wrapping_add(i).write(LUID_AND_ATTRIBUTES {
+                Luid: LUID {
+                    LowPart: luid_low32(luid),
+                    HighPart: (luid >> 32) as i32,
+                },
+                Attributes: SE_PRIVILEGE_USED_FOR_ACCESS,
+            });
         }
     }
-    set
+    block.into_raw().cast::<PRIVILEGE_SET>()
 }
 
 /// [`SeAccessCheck`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-seaccesscheck):
@@ -704,10 +705,10 @@ pub(crate) unsafe extern "C" fn SeAppendPrivileges(
         let Some(size) = set_size(had).checked_add(set_size(more)) else {
             return STATUS_INSUFFICIENT_RESOURCES;
         };
-        let moved = pool::alloc(size, TAG_PRIVILEGES).cast::<PRIVILEGE_SET>();
-        if moved.is_null() {
+        let Ok(mut moved_block) = pool::PoolBlock::try_alloc(size, TAG_PRIVILEGES) else {
             return STATUS_INSUFFICIENT_RESOURCES;
-        }
+        };
+        let moved = moved_block.as_mut_ptr().cast::<PRIVILEGE_SET>();
         // SAFETY: `moved` is a fresh pool block of at least `set_size(had)` bytes, disjoint from `used`.
         unsafe {
             moved
@@ -720,8 +721,9 @@ pub(crate) unsafe extern "C" fn SeAppendPrivileges(
         // SAFETY: caller guarantees `state` is a readable `ACCESS_STATE`.
         if unsafe { alloc_slot.read() } != 0 {
             // SAFETY: `used` was previously pool-allocated by `SeAppendPrivileges`.
-            unsafe { pool::free_checked(used.cast()) };
+            drop(unsafe { pool::PoolBlock::adopt(used.cast()) });
         }
+        let moved = moved_block.into_raw().cast::<PRIVILEGE_SET>();
         // SAFETY: `aux` is a writable `AUX_ACCESS_DATA`.
         unsafe { used_slot.write_unaligned(moved) };
         // SAFETY: caller guarantees `state` is a writable `ACCESS_STATE`.
@@ -1020,7 +1022,7 @@ pub(crate) fn nt_access_check_by_type_and_audit_alarm<'s>(
 /// since.
 pub(crate) unsafe extern "C" fn SeFreePrivileges(privileges: *mut PRIVILEGE_SET) {
     // SAFETY: per the contract: a pool block.
-    unsafe { pool::free_checked(privileges.cast()) };
+    pool::PoolBlock::free_or_bugcheck(unsafe { pool::PoolBlock::adopt(privileges.cast()) });
 }
 
 /// [`SeAccessCheckWithHint`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-seaccesscheckwithhint):

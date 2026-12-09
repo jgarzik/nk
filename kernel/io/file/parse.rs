@@ -875,16 +875,16 @@ unsafe fn set_name(file: *mut FILE_OBJECT, name: &[u16]) -> bool {
     let Some(room) = bytes.checked_add(2) else {
         return false;
     };
-    let buffer = pool::alloc_zeroed(usize::from(room), TAG_FILE_NAME).cast::<u16>();
-    if buffer.is_null() {
+    let Ok(mut block) = pool::PoolBlock::try_alloc_zeroed(usize::from(room), TAG_FILE_NAME) else {
         return false;
-    }
+    };
+    let buffer = block.as_mut_ptr().cast::<u16>();
     // SAFETY: `buffer` is freshly allocated for `name.len() + 1` UTF-16 units and does not overlap `name`.
     unsafe { buffer.copy_from_nonoverlapping(name.as_ptr(), name.len()) };
     let file_name = UNICODE_STRING {
         Length: bytes,
         MaximumLength: room,
-        Buffer: buffer,
+        Buffer: block.into_raw().cast::<u16>(),
     };
     // SAFETY: caller guarantees `file` is a fresh `FILE_OBJECT` nothing else has.
     unsafe { (*file).FileName = file_name };
@@ -1449,7 +1449,7 @@ pub(crate) unsafe extern "C" fn deleted(object: *mut c_void) {
         let sfio_entries = core::mem::take(&mut *unsafe { (*ext_ptr).sfio.lock() });
         for (_, data) in sfio_entries {
             // SAFETY: `data` was pool-allocated for this file's SFIO entry and is uniquely owned.
-            unsafe { pool::free_checked(core::ptr::with_exposed_provenance_mut(data)) };
+            drop(unsafe { pool::PoolBlock::adopt(core::ptr::with_exposed_provenance_mut(data)) });
         }
         // SAFETY: `ext_ptr` is exclusively owned during deletion.
         let hint = unsafe {
@@ -1481,14 +1481,12 @@ pub(crate) unsafe extern "C" fn deleted(object: *mut c_void) {
             drop(unsafe { ObRef::adopt(port.cast()) });
         }
         // SAFETY: `comp_ctx` was pool-allocated and is uniquely owned after swap.
-        unsafe { pool::free_checked(comp_ctx.cast()) };
+        drop(unsafe { pool::PoolBlock::adopt(comp_ctx.cast()) });
     }
     // SAFETY: `file` is exclusively owned during deletion.
     let name = unsafe { (*file).FileName.Buffer };
-    if !name.is_null() {
-        // SAFETY: `name` is the I/O manager's or driver's pool-allocated `FileName.Buffer`.
-        unsafe { pool::free_checked(name.cast()) };
-    }
+    // SAFETY: `name` is null or the I/O manager's or driver's pool-allocated `FileName.Buffer`.
+    drop(unsafe { pool::PoolBlock::adopt(name.cast()) });
     // SAFETY: `file` is exclusively owned during deletion.
     unsafe { (*file).Type = 0 };
 }
@@ -1513,13 +1511,16 @@ pub(crate) unsafe extern "C" fn IoReplaceFileObjectName(
     let buf = if len == 0 {
         core::ptr::null_mut()
     } else {
-        let raw = pool::alloc(len, u32::from_le_bytes(*b"IoNm"));
-        if raw.is_null() {
+        let Ok(mut block) = pool::PoolBlock::try_alloc(len, u32::from_le_bytes(*b"IoNm")) else {
             return STATUS_INSUFFICIENT_RESOURCES;
-        }
+        };
         // SAFETY: per the contract.
-        unsafe { raw.copy_from_nonoverlapping(new_file_name.cast::<u8>(), len) };
-        raw.cast::<u16>()
+        unsafe {
+            block
+                .as_mut_ptr()
+                .copy_from_nonoverlapping(new_file_name.cast::<u8>(), len)
+        };
+        block.into_raw().cast::<u16>()
     };
     // SAFETY: caller guarantees `file_object` is a live `FILE_OBJECT`.
     let old = unsafe { (*file_object).FileName.Buffer };
@@ -1530,10 +1531,8 @@ pub(crate) unsafe extern "C" fn IoReplaceFileObjectName(
     };
     // SAFETY: caller guarantees `file_object` is a live writable `FILE_OBJECT`.
     unsafe { (*file_object).FileName = new_us };
-    if !old.is_null() {
-        // SAFETY: `old` was the previous pool-allocated `FileName.Buffer` and is no longer referenced.
-        unsafe { pool::free_checked(old.cast()) };
-    }
+    // SAFETY: `old` is null or was the previous pool-allocated `FileName.Buffer` and is no longer referenced.
+    drop(unsafe { pool::PoolBlock::adopt(old.cast()) });
     STATUS_SUCCESS
 }
 

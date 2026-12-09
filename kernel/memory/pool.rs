@@ -288,7 +288,7 @@ pub(crate) fn alloc(size: usize, tag: u32) -> *mut u8 {
 /// Allocate `size` bytes labelled `tag` as whole, zeroed pages whose
 /// frames are one run where `within` allows. Null if there is no such
 /// run free. The block is freed like any other.
-pub(crate) fn alloc_contiguous(size: usize, tag: u32, within: &Within) -> *mut u8 {
+fn alloc_contiguous(size: usize, tag: u32, within: &Within) -> *mut u8 {
     alloc_large(&mut POOL.lock(), size.max(1), tag, Some(within))
 }
 
@@ -645,7 +645,7 @@ fn check_free_result(addr: usize, res: Result<(usize, u32), PoolError>) {
 /// Carries a raw `NonNull<T>` pointer (not `Box<T>`'s `noalias` pointer), so
 /// moving a `PoolBox<Opaque<U>>` while a driver writes through an exported raw
 /// pointer is sound; allocation failure returns `STATUS_INSUFFICIENT_RESOURCES`,
-/// and dropping verifies pool integrity via [`free_checked`].
+/// and dropping verifies pool integrity via [`check_free_result`].
 ///
 /// # Invariants
 /// - When `size_of::<T>() > 0`, `ptr` is a uniquely owned live allocation from
@@ -787,7 +787,7 @@ impl<T> Drop for PoolBox<T> {
 /// Unlike `Vec<u8>` or `Box<[u8]>`, `PoolBlock` carries a raw `NonNull<u8>`
 /// pointer with no `noalias` slice reference, making it sound to pass
 /// [`Self::as_mut_ptr`] across driver/IRP boundaries while retaining RAII
-/// cleanup via [`free_checked`] on drop.
+/// cleanup via [`check_free_result`] on drop.
 ///
 /// # Invariants
 /// `ptr` is a uniquely owned live allocation of at least `len` bytes from
@@ -818,6 +818,40 @@ impl PoolBlock {
         Ok(Self { ptr, len })
     }
 
+    /// Allocate a `len`-byte pool block matching `ExAllocatePoolWithTag`
+    /// semantics (raising `STATUS_INSUFFICIENT_RESOURCES` when
+    /// `RAISE_IF_ALLOCATION_FAILURE` is set in `pool_type`).
+    pub(crate) fn try_alloc_with_tag(
+        pool_type: u32,
+        len: usize,
+        tag: u32,
+    ) -> Result<Self, NTSTATUS> {
+        if crate::rt::pool_refused() {
+            if pool_type & RAISE_IF_ALLOCATION_FAILURE != 0 {
+                raise_no_memory();
+            }
+            return Err(STATUS_INSUFFICIENT_RESOURCES);
+        }
+        let ptr = NonNull::new(alloc_with_tag(pool_type, len, tag).cast::<u8>())
+            .ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
+        Ok(Self { ptr, len })
+    }
+
+    /// Fallibly allocate a zero-initialized, physically contiguous `len`-byte
+    /// pool block whose frames lie within `within`, under `tag`.
+    pub(crate) fn try_alloc_contiguous(
+        len: usize,
+        tag: u32,
+        within: &Within,
+    ) -> Result<Self, NTSTATUS> {
+        if crate::rt::pool_refused() {
+            return Err(STATUS_INSUFFICIENT_RESOURCES);
+        }
+        let ptr = NonNull::new(alloc_contiguous(len, tag, within))
+            .ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
+        Ok(Self { ptr, len })
+    }
+
     /// Raw pointer to the owned byte block.
     #[inline]
     pub(crate) const fn as_ptr(&self) -> *const u8 {
@@ -842,6 +876,30 @@ impl PoolBlock {
     pub(crate) fn into_raw(self) -> *mut u8 {
         let this = ManuallyDrop::new(self);
         this.ptr.as_ptr()
+    }
+
+    /// Adopt a nullable raw pool pointer into an RAII [`PoolBlock`], returning
+    /// `None` if `ptr` is null.
+    ///
+    /// # Safety
+    /// When non-null, `ptr` must be a uniquely owned live pool allocation
+    /// (from [`PoolBlock::try_alloc*`] or [`alloc`] / [`alloc_zeroed`] /
+    /// [`alloc_contiguous`]) not otherwise freed or aliased after adoption.
+    #[inline]
+    pub(crate) unsafe fn adopt(ptr: *mut u8) -> Option<Self> {
+        NonNull::new(ptr).map(|ptr| Self { ptr, len: 0 })
+    }
+
+    /// Drop an adopted pool block, or bugcheck `0xC2 BAD_POOL_CALLER` if
+    /// `block` is `None` (used on unconditional driver-export free paths such
+    /// as `MmFreeContiguousMemory`, `IoFreeWorkItem`, and `SeFreePrivileges`
+    /// where passing NULL must bugcheck as on Windows).
+    #[inline]
+    pub(crate) fn free_or_bugcheck(block: Option<Self>) {
+        match block {
+            Some(b) => drop(b),
+            None => check_free_result(0, Err(PoolError::NotAllocated)),
+        }
     }
 }
 
@@ -1078,17 +1136,6 @@ impl<T> IntoIterator for PoolVec<T> {
     }
 }
 
-/// Free a kernel pool allocation, bugchecking with `BAD_POOL_CALLER` /
-/// `BAD_POOL_HEADER` if `p` was not allocated or its guard bytes were overrun.
-///
-/// # Safety
-/// `p` came from a kernel pool allocation routine and is not used afterwards.
-#[inline]
-pub(crate) unsafe fn free_checked(p: *mut core::ffi::c_void) {
-    // SAFETY: caller guarantees `p` is a live, uniquely owned pool block.
-    check_free_result(p.addr(), unsafe { free(p.cast()) });
-}
-
 /// [`ExFreePoolWithTag`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exfreepoolwithtag).
 /// Freeing what was not allocated, or a block written past its end, stops
 /// the system, as on Windows.
@@ -1096,12 +1143,10 @@ pub(crate) unsafe fn free_checked(p: *mut core::ffi::c_void) {
 /// # Safety
 /// `p` came from a pool allocation routine and is not used afterwards.
 #[allow(non_snake_case)]
-#[deprecated(
-    note = "NT export shim; interior code must call `memory::pool::free_checked` or `PoolBox`"
-)]
+#[deprecated(note = "NT export shim; interior code must use `PoolBox` or `PoolBlock`")]
 pub(crate) unsafe extern "C" fn ExFreePoolWithTag(p: *mut core::ffi::c_void, _tag: u32) {
     // SAFETY: pool block is uniquely owned and no longer referenced.
-    unsafe { free_checked(p) };
+    check_free_result(p.addr(), unsafe { free(p.cast()) });
 }
 
 /// [`ExFreePool`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-exfreepool):
@@ -1110,9 +1155,7 @@ pub(crate) unsafe extern "C" fn ExFreePoolWithTag(p: *mut core::ffi::c_void, _ta
 /// # Safety
 /// As `ExFreePoolWithTag`.
 #[allow(non_snake_case)]
-#[deprecated(
-    note = "NT export shim; interior code must call `memory::pool::free_checked` or `PoolBox`"
-)]
+#[deprecated(note = "NT export shim; interior code must use `PoolBox` or `PoolBlock`")]
 pub(crate) unsafe extern "C" fn ExFreePool(p: *mut core::ffi::c_void) {
     // SAFETY: pool block is uniquely owned and no longer referenced.
     check_free_result(p.addr(), unsafe { free(p.cast()) });

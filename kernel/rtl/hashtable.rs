@@ -20,7 +20,7 @@ use crate::memory::pool::{self, PoolBox};
 use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::mem::offset_of;
-use core::ptr::{NonNull, null_mut};
+use core::ptr::null_mut;
 use nk_ntabi::ke::LIST_ENTRY;
 use nk_ntabi::rtl::{
     RTL_DYNAMIC_HASH_TABLE, RTL_DYNAMIC_HASH_TABLE_CONTEXT, RTL_DYNAMIC_HASH_TABLE_ENTRY,
@@ -33,30 +33,24 @@ const TAG: u32 = u32::from_le_bytes(*b"RtlH");
 /// RAII owner for one pool-allocated chunk of `CHUNK_SIZE` `LIST_ENTRY` bucket
 /// heads at a stable address. Dropping a `Chunk` frees its backing pool block
 /// automatically, preventing OOM leaks during creation/expansion.
-struct Chunk(NonNull<LIST_ENTRY>);
+struct Chunk(pool::PoolBlock);
 
 impl Chunk {
     /// Allocate and initialise one chunk of `CHUNK_SIZE` empty `LIST_ENTRY` heads.
     fn try_new() -> Option<Self> {
         let bytes = CHUNK_SIZE * size_of::<LIST_ENTRY>();
-        let raw = NonNull::new(pool::alloc(bytes, TAG).cast::<LIST_ENTRY>())?;
+        let mut block = pool::PoolBlock::try_alloc(bytes, TAG).ok()?;
+        let raw = block.as_mut_ptr().cast::<LIST_ENTRY>();
         for i in 0..CHUNK_SIZE {
             // SAFETY: `raw` is a fresh pool block holding `CHUNK_SIZE` `LIST_ENTRY`s.
-            unsafe { list::init_head(raw.as_ptr().wrapping_add(i)) };
+            unsafe { list::init_head(raw.wrapping_add(i)) };
         }
-        Some(Self(raw))
+        Some(Self(block))
     }
 
     #[inline]
     fn as_ptr(&self) -> *mut LIST_ENTRY {
-        self.0.as_ptr()
-    }
-}
-
-impl Drop for Chunk {
-    fn drop(&mut self) {
-        // SAFETY: `self.0` came from `pool::alloc` in `Chunk::try_new` and is uniquely owned.
-        unsafe { pool::free_checked(self.0.as_ptr().cast()) };
+        self.0.as_ptr().cast_mut().cast()
     }
 }
 

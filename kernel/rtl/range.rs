@@ -85,10 +85,10 @@ mod adapter {
 
         /// Allocate a fresh unlinked entry initialised with `range`.
         pub(super) fn alloc_entry(range: RTL_RANGE) -> Option<EntryId> {
-            let entry = pool::alloc(size_of::<Entry>(), TAG).cast::<Entry>();
-            if entry.is_null() {
-                return None;
-            }
+            let entry = pool::PoolBlock::try_alloc(size_of::<Entry>(), TAG)
+                .ok()?
+                .into_raw()
+                .cast::<Entry>();
             let slot = entry
                 .wrapping_byte_add(offset_of!(Entry, range))
                 .cast::<RTL_RANGE>();
@@ -100,10 +100,10 @@ mod adapter {
         /// Allocate a fresh unlinked entry copied from `src` (incrementing the
         /// counted user-data share count if `COUNTED` is set).
         pub(super) fn clone_entry(&self, src: EntryId) -> Option<EntryId> {
-            let twin = pool::alloc(size_of::<Entry>(), TAG).cast::<Entry>();
-            if twin.is_null() {
-                return None;
-            }
+            let twin = pool::PoolBlock::try_alloc(size_of::<Entry>(), TAG)
+                .ok()?
+                .into_raw()
+                .cast::<Entry>();
             let src_slot = src
                 .0
                 .wrapping_byte_add(offset_of!(Entry, range))
@@ -314,11 +314,11 @@ unsafe fn free(entry: EntryId) {
         unsafe { count.write_unaligned(left) };
         if left == 0 {
             // SAFETY: last share released; `data` is a pool block owned by the range list.
-            unsafe { pool::free_checked(data) };
+            drop(unsafe { pool::PoolBlock::adopt(data.cast()) });
         }
     }
     // SAFETY: `entry` is an unlinked pool block allocated by `Driver` and no longer referenced.
-    unsafe { pool::free_checked(entry.cast()) };
+    drop(unsafe { pool::PoolBlock::adopt(entry.cast()) });
 }
 
 /// `RtlInitializeRangeList`: make `list` an empty list.

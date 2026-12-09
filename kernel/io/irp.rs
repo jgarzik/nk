@@ -1069,7 +1069,7 @@ impl Drop for FreshIrp {
             // SAFETY: `self.raw` is a fresh unsent NK-allocated IRP.
             unsafe { release_system_buffer_charge(self.raw.as_ptr()) };
             // SAFETY: `system` is uniquely owned by this unsent IRP.
-            unsafe { pool::free_checked(system.cast()) };
+            drop(unsafe { pool::PoolBlock::adopt(system.cast()) });
         }
         super::mdl::release_chain(&view);
         // SAFETY: `self.raw` was never handed to any driver.
@@ -1287,11 +1287,10 @@ pub(crate) unsafe fn alloc_system_buffer(irp: *mut IRP, len: usize) -> *mut u8 {
     }
     // Zero the system buffer so METHOD_BUFFERED / DO_BUFFERED_IO never exposes
     // stale kernel pool bytes to user mode if a driver over-reports Information.
-    let block = pool::alloc_zeroed(len, TAG_IO_BUFFER);
-    if block.is_null() {
+    let Ok(block) = pool::PoolBlock::try_alloc_zeroed(len, TAG_IO_BUFFER) else {
         SYSTEM_BUFFER_BYTES.fetch_sub(len, Ordering::AcqRel);
         return core::ptr::null_mut();
-    }
+    };
     // SAFETY: per the contract; `irp` came from `alloc`.
     if let Some(priv_block) = unsafe { private(irp) } {
         // SAFETY: exclusive ownership of fresh IRP before send.
@@ -1299,7 +1298,7 @@ pub(crate) unsafe fn alloc_system_buffer(irp: *mut IRP, len: usize) -> *mut u8 {
     } else {
         SYSTEM_BUFFER_BYTES.fetch_sub(len, Ordering::AcqRel);
     }
-    block
+    block.into_raw()
 }
 
 /// Release any aggregate system-buffer budget charged to `irp`.
@@ -1617,10 +1616,11 @@ pub(crate) fn alloc(stack_size: i8) -> *mut IRP {
     let (Ok(size_u16), Ok(loc_i8)) = (u16::try_from(size), i8::try_from(locations)) else {
         return core::ptr::null_mut();
     };
-    let irp = pool::alloc_zeroed(size + size_of::<Private>(), TAG_IRP).cast::<IRP>();
-    if irp.is_null() {
-        return irp;
-    }
+    let Ok(mut block) = pool::PoolBlock::try_alloc_zeroed(size + size_of::<Private>(), TAG_IRP)
+    else {
+        return core::ptr::null_mut();
+    };
+    let irp = block.as_mut_ptr().cast::<IRP>();
     // SAFETY: `irp` is a fresh zeroed block large enough for `size` bytes of IRP + stack locations.
     unsafe { init(irp, size_u16, loc_i8, false) };
     let priv_block = irp.wrapping_byte_add(size).cast::<Private>();
@@ -1655,7 +1655,7 @@ pub(crate) fn alloc(stack_size: i8) -> *mut IRP {
         .cast::<Option<super::mdl::IoLockedMdl>>();
     // SAFETY: initializing `Option` field inside the fresh `Private` tail.
     unsafe { owned_mdl_slot.write(None) };
-    irp
+    block.into_raw().cast::<IRP>()
 }
 
 /// NK's block behind `irp`, if `irp` is an IRP NK allocated that is
@@ -3116,7 +3116,7 @@ fn complete_request(completing: CompletingIrp) {
                     // SAFETY: `irp` is live and owns `buffer`.
                     unsafe { release_system_buffer_charge(irp) };
                     // SAFETY: `buffer` is uniquely owned by this completing IRP.
-                    unsafe { pool::free_checked(buffer.cast()) };
+                    drop(unsafe { pool::PoolBlock::adopt(buffer.cast()) });
                 }
             }
             super::mdl::release_chain(&view);
@@ -3445,7 +3445,7 @@ unsafe fn free_now(irp: *mut IRP) {
     // SAFETY: `irp` is exclusively owned and about to be freed.
     unsafe { (*irp).Type = 0 };
     // SAFETY: pool block is uniquely owned and no longer referenced.
-    unsafe { pool::free_checked(irp.cast()) };
+    drop(unsafe { pool::PoolBlock::adopt(irp.cast()) });
 }
 
 /// Release the owner's reference on `irp`, freeing it immediately unless a

@@ -27,12 +27,16 @@ const TAG: u32 = u32::from_le_bytes(*b"SeSd");
 
 /// `bytes` in a pool block of their own; null without memory.
 fn block(bytes: &[u8]) -> *mut c_void {
-    let block = pool::alloc(bytes.len(), TAG);
-    if !block.is_null() {
-        // SAFETY: a fresh block of that many bytes.
-        unsafe { block.copy_from_nonoverlapping(bytes.as_ptr(), bytes.len()) };
-    }
-    block.cast()
+    let Ok(mut block) = pool::PoolBlock::try_alloc(bytes.len(), TAG) else {
+        return core::ptr::null_mut();
+    };
+    // SAFETY: a fresh block of that many bytes.
+    unsafe {
+        block
+            .as_mut_ptr()
+            .copy_from_nonoverlapping(bytes.as_ptr(), bytes.len())
+    };
+    block.into_raw().cast()
 }
 
 /// [`SeAssignSecurity`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-seassignsecurity):
@@ -158,10 +162,8 @@ pub(crate) unsafe extern "C" fn SeAssignSecurity(
 pub(crate) unsafe extern "C" fn SeDeassignSecurity(descriptor: *mut *mut c_void) -> NTSTATUS {
     // SAFETY: caller guarantees `descriptor` points to a readable pointer slot.
     let block = unsafe { descriptor.read_unaligned() };
-    if !block.is_null() {
-        // SAFETY: caller guarantees `*descriptor` was allocated by `SeAssignSecurity` and not freed.
-        unsafe { pool::free_checked(block) };
-    }
+    // SAFETY: caller guarantees `*descriptor` is null or was allocated by `SeAssignSecurity` and not freed.
+    drop(unsafe { pool::PoolBlock::adopt(block.cast()) });
     // SAFETY: caller guarantees `descriptor` is writable.
     unsafe { descriptor.write_unaligned(core::ptr::null_mut()) };
     STATUS_SUCCESS

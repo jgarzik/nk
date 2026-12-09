@@ -338,12 +338,12 @@ pub(crate) unsafe extern "C" fn PsCaptureUserProcessParameters(
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
-    let block = crate::memory::pool::alloc(total, u32::from_le_bytes(*b"PsPp"));
-    if block.is_null() {
+    let Ok(mut block_owner) =
+        crate::memory::pool::PoolBlock::try_alloc_zeroed(total, u32::from_le_bytes(*b"PsPp"))
+    else {
         return STATUS_INSUFFICIENT_RESOURCES;
-    }
-    // SAFETY: `block` is a fresh `total`-byte pool allocation.
-    unsafe { core::ptr::write_bytes(block, 0, total) };
+    };
+    let block = block_owner.as_mut_ptr();
     let pp_raw = block.cast::<RTL_USER_PROCESS_PARAMETERS>();
     // SAFETY: `block` is aligned and at least `size_of::<RTL_USER_PROCESS_PARAMETERS>()` bytes.
     unsafe { pp_raw.write(orig) };
@@ -411,7 +411,7 @@ pub(crate) unsafe extern "C" fn PsCaptureUserProcessParameters(
         pp.EnvironmentSize = 0;
     }
     // SAFETY: caller guarantees `out_params` is a valid writable pointer.
-    unsafe { out_params.write(block.cast()) };
+    unsafe { out_params.write(block_owner.into_raw().cast()) };
     STATUS_SUCCESS
 }
 

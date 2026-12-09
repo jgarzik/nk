@@ -17,7 +17,6 @@ use crate::kcore::time;
 use crate::memory::pool;
 use crate::rtl::string::Wide;
 use alloc::vec::Vec;
-use core::mem::size_of;
 use nk_fsrtl::tunnel::{Entry, Tunnel};
 use nk_ntabi::fsrtl::TUNNEL;
 use nk_ntabi::io::UNICODE_STRING;
@@ -47,15 +46,13 @@ unsafe fn locked<R>(cache: *mut TUNNEL, f: impl FnOnce(&mut Tunnel) -> R) -> Opt
         .cast::<*mut core::ffi::c_void>();
     // SAFETY: `slot` points to `cache.Cache`, exclusively accessed under `cache.Mutex`.
     let mut record = unsafe { slot.read_unaligned() }.cast::<Tunnel>();
-    if record.is_null() {
-        let fresh = pool::alloc(size_of::<Tunnel>(), TAG_RECORD).cast::<Tunnel>();
-        if !fresh.is_null() {
-            // SAFETY: `fresh` is a newly allocated, aligned `Tunnel`-sized pool block.
-            unsafe { fresh.write(Tunnel::default()) };
-            // SAFETY: `slot` points to `cache.Cache`, exclusively accessed under `cache.Mutex`.
-            unsafe { slot.write_unaligned(fresh.cast()) };
-            record = fresh;
-        }
+    if record.is_null()
+        && let Ok(fresh_box) = pool::PoolBox::try_new(TAG_RECORD, Tunnel::default())
+    {
+        let fresh = fresh_box.into_raw();
+        // SAFETY: `slot` points to `cache.Cache`, exclusively accessed under `cache.Mutex`.
+        unsafe { slot.write_unaligned(fresh.cast()) };
+        record = fresh;
     }
     if record.is_null() {
         return None;
@@ -260,10 +257,10 @@ unsafe fn find_in_tunnel_cache(
         let Ok(bytes_u16) = u16::try_from(bytes) else {
             return false;
         };
-        let buffer = pool::alloc(bytes, TAG_NAME).cast::<u16>();
-        if buffer.is_null() {
+        let Ok(buffer_block) = pool::PoolBlock::try_alloc(bytes, TAG_NAME) else {
             return false;
-        }
+        };
+        let buffer = buffer_block.into_raw().cast::<u16>();
         // SAFETY: `buffer` is a fresh allocation of `bytes` bytes for `found.long`.
         unsafe { core::ptr::copy_nonoverlapping(found.long.as_ptr(), buffer, found.long.len()) };
         long_val = UNICODE_STRING {

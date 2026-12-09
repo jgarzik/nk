@@ -6,8 +6,8 @@ Part of NK's design ([DESIGN.md](../DESIGN.md)): the principles there apply.
 
 `security` implements Windows security descriptors, SDDL parsing, capability SIDs, tokens and thread impersonation, privilege checking/adjustment, `SeAccessCheck`, and `ACCESS_STATE` capture for filesystems (`fastfat.sys`, `ntfs.sys`, `npfs.sys`), device security (`IoCreateDeviceSecure`), and Ring 3 object opens.
 
-- **Pure logic (`lib/security/`):** validated domain types (`types.rs`: `Sid`, `SidRef`, `Acl`, `AclRef`, `SecurityDescriptor`; `lib.rs`: `Parts` with crate-private fields), security-descriptor/ACL/SID validation & manipulation (`lib.rs`, `sid.rs`, `acl.rs`, `assign.rs`, `descriptor.rs`), SDDL compiler (`sddl.rs`), capability SID SHA-256 derivation (`capability.rs`), `Token` model & `SeAccessCheck` evaluation (`token.rs`, `access.rs`), token query/set info-class rules (`information.rs`: `TokenSetClass`, `TokenSet`).
-- **Kernel glue (`kernel/security/`):** `mod.rs`, `rm.rs`, `token.rs`, `access.rs`, `audit.rs`, `impersonate.rs`, `zwtoken.rs`, `kernel/object/security.rs`.
+- **Pure logic (`lib/security/`):** validated domain types (`types.rs`: `Sid`, `SidRef`, `Acl`, `AclRef`, `SecurityDescriptor`; `lib.rs`: `Parts` with crate-private fields), security-descriptor/ACL/SID validation & manipulation (`lib.rs`, `sid.rs`, `acl.rs`, `assign.rs`, `descriptor.rs`), SDDL compiler (`sddl.rs`), capability SID SHA-256 derivation (`capability.rs`), `Token` model & `SeAccessCheck` evaluation (`token.rs`, `access.rs`), token query/set info-class rules (`information.rs`: `TokenSetClass`, `TokenSet`), and pure-Rust zero-alloc Authenticode PE / X.509 v3 / PKCS#7 / RSA-PKCS#1 v1.5 / UEFI `db`/`dbx` verification (`ci.rs`, `ci_roots.rs`).
+- **Kernel glue (`kernel/security/`):** `mod.rs`, `ci.rs`, `rm.rs`, `token.rs`, `access.rs`, `audit.rs`, `impersonate.rs`, `zwtoken.rs`, `kernel/object/security.rs`.
 
 ---
 
@@ -29,6 +29,10 @@ Part of NK's design ([DESIGN.md](../DESIGN.md)): the principles there apply.
   - `NtSetSecurityObject` validates owner SIDs in `UserMode` via `Token::valid_owner`, maps generic access bits in newly supplied DACL/SACL entries against the object type's `GenericMapping` (`ObSetSecurityObjectByPointer` -> `nk_security::acl::applied`, matching `RtlpApplyAclToObject`), and `SeAssignSecurity` honors the caller's `PreviousMode`.
   - `RtlReplaceSidInSd` verifies `RtlLengthSid(owner/group) == old_len` before comparing slices to avoid OOB reads on shorter SIDs.
 - **SDDL & capability SIDs:** `IoCreateDeviceSecure` and internal security tests parse SDDL owner/group/DACL and SACL mandatory-label (`S:(ML;;NW|NR|NX;;;UN|LW|ME|MP|HI|SI)`) strings (`lib/security/sddl.rs`, stopping on unrecognized syntax rather than silently ignoring it). `RtlDeriveCapabilitySidsFromName` derives SHA-256 capability SIDs (`S-1-5-32-*` / `S-1-15-3-1024-*`) and preserves Windows 8's 12 legacy capability SIDs (`0x139` fast-fail on null output).
+- **Code Integrity & UEFI Secure Boot (`lib/security/{ci,ci_roots}.rs`, `kernel/security/ci.rs`, `boot/{efi,main}.rs`, `kernel/loader/mod.rs`):**
+  - `nkload` snapshots UEFI `EFI_GLOBAL_VARIABLE::{SecureBoot,SetupMode}` and bounded `EFI_IMAGE_SECURITY_DATABASE_GUID::{db,dbx}` (capped at 256 KiB, freeing pages on failed reads and flagging `dbx_failed` when `dbx` cannot be captured) into `BootInfo::secure_boot` (v12) and maps `db`/`dbx` pages RO+NX in the direct map. When `SecureBoot == 1`, `nkload` verifies `\NK\nkkrnl.exe` against UEFI `db`/`dbx` (`CiPolicy::UefiSecureBoot`) before mapping it and ignores unsigned `\NK\cmdline.txt`.
+  - `lib/security/ci.rs` (`#![forbid(unsafe_code)]`, zero-alloc, totality-linted) computes Authenticode PE32/PE32+ SHA-256/384/512 digests, enforces strict canonical DER (including no explicit defaults, exact inner/outer `AlgorithmIdentifier` match, unknown critical extension rejection, and no duplicate extension OIDs), parses PKCS#7 `SignedData` (`SPC_PE_IMAGE_DATAOBJ`, nested SHA-256 signatures `1.3.6.1.4.1.311.2.4.1`, full Certificate Table padding validation), validates X.509 v3 chains via bounded DFS with hard RSA budget propagation, verifies 2048/3072/4096-bit RSA-PKCS#1 v1.5 signatures on a stack-only `[u64; 64]` Montgomery engine, and parses UEFI `EFI_SIGNATURE_LIST` (`SHA256`/`SHA384`/`SHA512`, `X509`, and `X509_SHA256`/`384`/`512` TBS revocations).
+  - `kernel/security/ci.rs` (`#![deny(unsafe_code)]`) enforces Windows KMCS (`CiPolicy::Strict`) in `kernel/loader/mod.rs` whenever UEFI `SecureBoot == 1` or cmdline `ci=enforce` is set: drivers must chain to the built-in Microsoft Root CA 2010 anchor with Windows System Component (`1.3.6.1.4.1.311.10.3.6`) or WHQL (`1.3.6.1.4.1.311.10.3.5`) EKU (UEFI `db` third-party CAs/hashes are excluded from ring-0 kernel trust, and UEFI `dbx` cert revocations are not applied to kernel driver chains so KB5025885 PCA 2011 `dbx` updates do not brick Windows inbox drivers). Rejections return `STATUS_INVALID_IMAGE_HASH` (`0xC0000428`); `ci=testsigning` is honored only when `SecureBoot == 0`; `SystemCodeIntegrityInformation` (`0x67`) and `SystemSecureBootInformation` (`0x91`) report live state. Proven in host `nk-security` tests (109 tests including real Microsoft-signed `.sys` fixtures) and live QEMU `x86_64-ci` / `aarch64-ci` (`ci.verify`).
 
 ---
 
@@ -40,10 +44,11 @@ Part of NK's design ([DESIGN.md](../DESIGN.md)): the principles there apply.
 | Security auditing (SACLs) | SACLs are stored and preserved in descriptors, but no audit events are generated. |
 | Logon sessions | RM tracks active logon sessions and `lsass.exe` creates real service/logon tokens via `NtCreateToken*`, though interactive multi-user domain/Kerberos authentication is not yet exercised. |
 | `SE_EXPORTS` tail | Verified against WDK probe through `0x210`; trailing fields (`0x210..0x230`) unexercised. |
+| Code Integrity catalogs & HVCI | Embedded PE Authenticode signatures and UEFI `db`/`dbx` are enforced; external `.cat` catalog databases, OCSP/CRL revocation, and HVCI/ELAM policies are not yet implemented. |
 
 ---
 
 ## Pointers
 
-- Pure logic: `lib/security/` (`lib.rs`, `types.rs`, `sid.rs`, `acl.rs`, `assign.rs`, `descriptor.rs`, `sddl.rs`, `capability.rs`, `token.rs`, `access.rs`, `information.rs`)
-- Kernel implementation: `kernel/security/` (`mod.rs`, `rm.rs`, `token.rs`, `access.rs`, `audit.rs`, `impersonate.rs`, `zwtoken.rs`), `kernel/object/security.rs`
+- Pure logic: `lib/security/` (`lib.rs`, `types.rs`, `sid.rs`, `acl.rs`, `assign.rs`, `descriptor.rs`, `sddl.rs`, `capability.rs`, `token.rs`, `access.rs`, `information.rs`, `ci.rs`, `ci_roots.rs`)
+- Kernel implementation: `kernel/security/` (`mod.rs`, `ci.rs`, `rm.rs`, `token.rs`, `access.rs`, `audit.rs`, `impersonate.rs`, `zwtoken.rs`), `kernel/object/security.rs`

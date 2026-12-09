@@ -1091,7 +1091,7 @@ pub(crate) fn rundown() {
                 let _ = unsafe { rundown.call((apc,), &Guard::Base(Unhandled::SystemThread)) };
             } else {
                 // SAFETY: pool-allocated user APC with no rundown routine is freed here.
-                unsafe { crate::memory::pool::free_checked(apc.cast()) };
+                drop(unsafe { crate::memory::pool::PoolBlock::adopt(apc.cast()) });
             }
         }
     }
@@ -1121,7 +1121,7 @@ unsafe extern "C" fn free_queued_user_apc(
     _arg2: *mut *mut c_void,
 ) {
     // SAFETY: per the contract.
-    unsafe { crate::memory::pool::free_checked(apc.cast()) };
+    drop(unsafe { crate::memory::pool::PoolBlock::adopt(apc.cast()) });
 }
 
 /// Pool rundown routine for `NtQueueApcThread`.
@@ -1130,7 +1130,7 @@ unsafe extern "C" fn free_queued_user_apc(
 /// `apc` was allocated by `NtQueueApcThread` from the kernel pool.
 unsafe extern "C" fn free_queued_user_apc_rundown(apc: *mut KAPC) {
     // SAFETY: per the contract.
-    unsafe { crate::memory::pool::free_checked(apc.cast()) };
+    drop(unsafe { crate::memory::pool::PoolBlock::adopt(apc.cast()) });
 }
 
 /// `NtTestAlert`: check whether the calling thread is alerted in its
@@ -1205,10 +1205,12 @@ pub(crate) unsafe fn queue_normal_apc_to_thread(
     } else {
         u32::from_le_bytes(*b"ApcK")
     };
-    let apc = crate::memory::pool::alloc_zeroed(size_of::<KAPC>(), tag).cast::<KAPC>();
-    if apc.is_null() {
+    let Ok(mut apc_block) =
+        crate::memory::pool::PoolBlock::try_alloc_zeroed(size_of::<KAPC>(), tag)
+    else {
         return STATUS_INSUFFICIENT_RESOURCES;
-    }
+    };
+    let apc = apc_block.as_mut_ptr().cast::<KAPC>();
     // SAFETY: `apc_routine` satisfies `mode`'s dispatch contract.
     let normal = unsafe { super::seh::driver_fn_from_addr(apc_routine.addr()) };
     // SAFETY: `apc` is fresh pool storage and `target` is a live `ETHREAD`.
@@ -1245,11 +1247,13 @@ pub(crate) unsafe fn queue_normal_apc_to_thread(
     }
     // SAFETY: `apc` is uniquely owned pool storage not yet queued.
     unsafe { ctx_slot.write(apc_arg1) };
-    // SAFETY: `apc` was initialized above for the live `target` thread.
-    let inserted = unsafe { insert_queue_apc(apc, apc_arg2, apc_arg3, boost) };
+    // Transfer ownership to the APC queue before insertion and reclaim on failure.
+    let raw_apc = apc_block.into_raw().cast::<KAPC>();
+    // SAFETY: `raw_apc` is initialized for the live `target` thread.
+    let inserted = unsafe { insert_queue_apc(raw_apc, apc_arg2, apc_arg3, boost) };
     if !inserted {
-        // SAFETY: `apc` was never queued.
-        unsafe { crate::memory::pool::free_checked(apc.cast()) };
+        // SAFETY: `raw_apc` was never queued and remains uniquely owned here.
+        drop(unsafe { crate::memory::pool::PoolBlock::adopt(raw_apc.cast()) });
         return STATUS_UNSUCCESSFUL;
     }
     STATUS_SUCCESS

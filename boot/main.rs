@@ -589,6 +589,14 @@ fn build_tables(
         let pages = usize_from_u64(module.size.div_ceil(4096));
         protect_direct_ro(&mut t, module.phys, pages)?;
     }
+    if info.secure_boot.db_size != 0 {
+        let pages = usize_from_u64(info.secure_boot.db_size.div_ceil(4096));
+        protect_direct_ro(&mut t, info.secure_boot.db_phys, pages)?;
+    }
+    if info.secure_boot.dbx_size != 0 {
+        let pages = usize_from_u64(info.secure_boot.dbx_size.div_ceil(4096));
+        protect_direct_ro(&mut t, info.secure_boot.dbx_phys, pages)?;
+    }
     Ok(root)
 }
 
@@ -623,10 +631,62 @@ fn prepare(boot: &efi::Boot, image: efi::Handle) -> Result<Prepared, &'static st
     let root_dir = boot
         .boot_volume(image)
         .ok_or("cannot open the boot volume")?;
+    let secure_boot = boot.read_secure_boot();
+    if secure_boot.is_capable() {
+        println!(
+            boot,
+            "nkload: secure boot enabled={} setup={} db={}B dbx={}B",
+            secure_boot.secure_boot,
+            secure_boot.setup_mode,
+            secure_boot.db_size,
+            secure_boot.dbx_size,
+        );
+    }
     let file = root_dir
         .open(KERNEL_PATH)
         .and_then(|f| f.read_all())
         .ok_or("cannot read \\NK\\nkkrnl.exe")?;
+    if secure_boot.is_enabled() {
+        if secure_boot.dbx_failed != 0 {
+            return Err("Secure Boot: UEFI dbx capture failed");
+        }
+        let uefi_db: &[u8] = if secure_boot.db_phys != 0 && secure_boot.db_size != 0 {
+            // SAFETY: `db_phys..db_phys + db_size` is an immutable `alloc_pages` buffer.
+            unsafe { efi::page_slice(secure_boot.db_phys, usize_from_u64(secure_boot.db_size)) }
+        } else {
+            &[]
+        };
+        let uefi_dbx: &[u8] = if secure_boot.dbx_phys != 0 && secure_boot.dbx_size != 0 {
+            // SAFETY: `dbx_phys..dbx_phys + dbx_size` is an immutable `alloc_pages` buffer.
+            unsafe { efi::page_slice(secure_boot.dbx_phys, usize_from_u64(secure_boot.dbx_size)) }
+        } else {
+            &[]
+        };
+        let store = nk_security::ci::TrustStore {
+            builtin_roots: &[],
+            uefi_db,
+            uefi_dbx,
+        };
+        match nk_security::ci::verify_pe_image(
+            file,
+            &store,
+            nk_security::ci::CiPolicy::UefiSecureBoot,
+        ) {
+            Ok(v) => {
+                println!(
+                    boot,
+                    "nkload: Secure Boot verified \\NK\\nkkrnl.exe ({:?})", v.by
+                );
+            }
+            Err(err) => {
+                println!(
+                    boot,
+                    "nkload: Secure Boot rejected \\NK\\nkkrnl.exe: {err:?}"
+                );
+                return Err("Secure Boot: \\NK\\nkkrnl.exe failed signature verification");
+            }
+        }
+    }
     let pe = Pe::parse(file).map_err(|_| "kernel is not a PE32+ image")?;
     pe.check_machine(arch::MACHINE)
         .map_err(|_| "kernel is built for another machine")?;
@@ -692,7 +752,15 @@ fn prepare(boot: &efi::Boot, image: efi::Handle) -> Result<Prepared, &'static st
             fb.size
         );
     }
-    if let Some(file) = root_dir.open(CMDLINE_PATH) {
+    info.secure_boot = secure_boot;
+    if secure_boot.is_enabled() {
+        if root_dir.open(CMDLINE_PATH).is_some() {
+            println!(
+                boot,
+                "nkload: Secure Boot active; ignoring unsigned \\NK\\cmdline.txt"
+            );
+        }
+    } else if let Some(file) = root_dir.open(CMDLINE_PATH) {
         let text = file.read_all().ok_or("cannot read \\NK\\cmdline.txt")?;
         info.set_cmdline(text.trim_ascii())?;
         println!(boot, "nkload: command line: {}", info.cmdline());

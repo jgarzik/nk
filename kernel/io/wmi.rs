@@ -529,7 +529,7 @@ impl Drop for CompletedWmiBuf {
     fn drop(&mut self) {
         // SAFETY: `send_query` returned `Some(_)`, meaning the IRP completed
         // and no driver references this uniquely owned pool block anymore.
-        unsafe { pool::free_checked(self.0.cast()) };
+        drop(unsafe { pool::PoolBlock::adopt(self.0) });
     }
 }
 
@@ -634,10 +634,10 @@ pub(crate) unsafe extern "C" fn IoWMIHandleToInstanceName(
     let (Ok(len_u16), Ok(max_u16)) = (u16::try_from(byte_len), u16::try_from(max_len)) else {
         return STATUS_NAME_TOO_LONG;
     };
-    let buf = pool::alloc(max_len, TAG).cast::<u16>();
-    if buf.is_null() {
+    let Ok(mut block) = pool::PoolBlock::try_alloc(max_len, TAG) else {
         return STATUS_INSUFFICIENT_RESOURCES;
-    }
+    };
+    let buf = block.as_mut_ptr().cast::<u16>();
     // SAFETY: `buf` holds `max_len` bytes (`units.len() + 1` u16s) and does not overlap `units`.
     unsafe { core::ptr::copy_nonoverlapping(units.as_ptr(), buf, units.len()) };
     let term = buf.wrapping_add(units.len());
@@ -646,7 +646,7 @@ pub(crate) unsafe extern "C" fn IoWMIHandleToInstanceName(
     let out_us = nk_ntabi::io::UNICODE_STRING {
         Length: len_u16,
         MaximumLength: max_u16,
-        Buffer: buf,
+        Buffer: block.into_raw().cast::<u16>(),
     };
     // SAFETY: caller guarantees non-null `instance_name` is writable.
     unsafe { instance_name.write_unaligned(out_us) };
@@ -907,7 +907,7 @@ pub(crate) unsafe extern "C" fn IoWMIWriteEvent(event: *mut c_void) -> NTSTATUS 
     }
     // SAFETY: per the contract; anything but a pool block stops the
     // system, as freeing it does on Windows.
-    unsafe { pool::free_checked(event) };
+    drop(unsafe { pool::PoolBlock::adopt(event.cast()) });
     STATUS_SUCCESS
 }
 

@@ -214,10 +214,10 @@ unsafe fn get_or_init_per_file(slot: *mut *mut c_void) -> Option<*mut PerFileCon
     if !existing.is_null() {
         return Some(existing.cast());
     }
-    let fresh = pool::alloc_zeroed(size_of::<PerFileControl>(), TAG_PFCTX).cast::<PerFileControl>();
-    if fresh.is_null() {
-        return None;
-    }
+    let fresh = pool::PoolBlock::try_alloc_zeroed(size_of::<PerFileControl>(), TAG_PFCTX)
+        .ok()?
+        .into_raw()
+        .cast::<PerFileControl>();
     // SAFETY: `fresh` is a newly allocated, aligned `PerFileControl`, uniquely owned until published.
     unsafe {
         fresh.write(PerFileControl {

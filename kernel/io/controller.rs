@@ -45,10 +45,10 @@ pub(crate) extern "C" fn IoCreateController(size: u32) -> *mut CONTROLLER_OBJECT
     let Some(total) = size_of::<CONTROLLER_OBJECT>().checked_add(ext) else {
         return core::ptr::null_mut();
     };
-    let raw = pool::alloc_zeroed(total, TAG_CONTROLLER);
-    if raw.is_null() {
+    let Ok(mut block) = pool::PoolBlock::try_alloc_zeroed(total, TAG_CONTROLLER) else {
         return core::ptr::null_mut();
-    }
+    };
+    let raw = block.as_mut_ptr();
     let ctrl = raw.cast::<CONTROLLER_OBJECT>();
     let ext_ptr = if ext > 0 {
         raw.wrapping_add(size_of::<CONTROLLER_OBJECT>()).cast()
@@ -99,7 +99,7 @@ pub(crate) extern "C" fn IoCreateController(size: u32) -> *mut CONTROLLER_OBJECT
     unsafe { (*q).Lock.store(0, core::sync::atomic::Ordering::Relaxed) };
     // SAFETY: `q` points to `DeviceWaitQueue` inside the freshly allocated `CONTROLLER_OBJECT`.
     unsafe { (*q).Busy = 0 };
-    ctrl
+    block.into_raw().cast::<CONTROLLER_OBJECT>()
 }
 
 /// [`IoDeleteController`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-iodeletecontroller):
@@ -109,11 +109,8 @@ pub(crate) extern "C" fn IoCreateController(size: u32) -> *mut CONTROLLER_OBJECT
 /// `controller` is null or came from `IoCreateController` with no active
 /// holders or waiters.
 pub(crate) unsafe extern "C" fn IoDeleteController(controller: *mut CONTROLLER_OBJECT) {
-    if controller.is_null() {
-        return;
-    }
-    // SAFETY: pool block is uniquely owned and no longer referenced.
-    unsafe { pool::free_checked(controller.cast()) };
+    // SAFETY: pool block is null or uniquely owned and no longer referenced.
+    drop(unsafe { pool::PoolBlock::adopt(controller.cast()) });
 }
 
 /// Invoke `routine(device, device->CurrentIrp, null, context)` at

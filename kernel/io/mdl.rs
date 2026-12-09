@@ -182,10 +182,10 @@ pub(crate) fn allocate_mdl(
     // own. Storport counts on the room: it describes a longer buffer
     // with an MDL it allocated for a shorter one.
     let fixed = size <= FIXED_MDL_BYTES;
-    let mdl = pool::alloc_zeroed(size.max(FIXED_MDL_BYTES), TAG_MDL).cast::<MDL>();
-    if mdl.is_null() {
-        return mdl;
-    }
+    let Ok(block) = pool::PoolBlock::try_alloc_zeroed(size.max(FIXED_MDL_BYTES), TAG_MDL) else {
+        return core::ptr::null_mut();
+    };
+    let mdl = block.into_raw().cast::<MDL>();
     if fixed {
         // SAFETY: `mdl` is a fresh zeroed block of at least `size` bytes.
         unsafe { (*mdl).MdlFlags = MDL_ALLOCATED_FIXED_SIZE };
@@ -327,7 +327,7 @@ pub(crate) unsafe fn free_mdl(mdl: *mut MDL) {
         unsafe { unmap_locked_pages(None, mdl) };
     }
     // SAFETY: pool block is uniquely owned and no longer referenced.
-    unsafe { pool::free_checked(mdl.cast()) };
+    drop(unsafe { pool::PoolBlock::adopt(mdl.cast()) });
 }
 
 /// `IoFreeMdl`. The pages must have been unlocked first. A partial

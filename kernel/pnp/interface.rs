@@ -135,10 +135,10 @@ pub(crate) unsafe extern "C" fn IoRegisterDeviceInterface(
         return nk_ntabi::status::STATUS_NAME_TOO_LONG;
     };
     let len = max_len.saturating_sub(2);
-    let block = pool::alloc(bytes, super::TAG);
-    if block.is_null() {
+    let Ok(block_owner) = pool::PoolBlock::try_alloc(bytes, super::TAG) else {
         return STATUS_INSUFFICIENT_RESOURCES;
-    }
+    };
+    let block = block_owner.into_raw();
     // SAFETY: `block` is a freshly allocated buffer of `bytes` bytes.
     unsafe { block.copy_from_nonoverlapping(units.as_ptr().cast(), bytes) };
     // SAFETY: `link_name` is a caller-supplied writable `UNICODE_STRING`.
@@ -449,10 +449,10 @@ pub(crate) unsafe extern "C" fn IoGetDeviceInterfaces(
     }
     units.push(0);
     let bytes = units.len() * size_of::<u16>();
-    let buf = pool::alloc(bytes, super::TAG).cast::<u16>();
-    if buf.is_null() {
+    let Ok(buf_owner) = pool::PoolBlock::try_alloc(bytes, super::TAG) else {
         return STATUS_INSUFFICIENT_RESOURCES;
-    }
+    };
+    let buf = buf_owner.into_raw().cast::<u16>();
     // SAFETY: `buf` is a freshly allocated block of `units.len()` `u16` elements.
     unsafe { buf.copy_from_nonoverlapping(units.as_ptr(), units.len()) };
     // SAFETY: `symlink_list` is a non-null caller-supplied writable pointer.

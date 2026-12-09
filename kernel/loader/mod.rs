@@ -199,6 +199,35 @@ fn boot_info() -> Option<&'static BootInfo> {
     BOOT.try_get().copied()
 }
 
+/// Read an immutable RO+NX boot buffer handed off by `nkload` in reserved RAM.
+fn boot_ro_slice(phys: memory::Pa, size: u64) -> &'static [u8] {
+    if phys.raw() == 0 || size == 0 {
+        return &[];
+    }
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "immutable boot buffer in reserved loader RAM"
+    )]
+    // SAFETY: the loader placed this buffer into reserved RO+NX memory that stays
+    // mapped and unmodified for the life of the kernel.
+    unsafe {
+        core::slice::from_raw_parts(memory::phys_to_virt(phys), crate::rt::usize_from_u64(size))
+    }
+}
+
+/// Return the immutable UEFI Secure Boot `(db, dbx)` snapshots handed off by
+/// `nkload`, or empty slices when absent.
+pub(crate) fn secure_boot_databases() -> (&'static [u8], &'static [u8]) {
+    let Some(info) = boot_info() else {
+        return (&[], &[]);
+    };
+    let sb = info.secure_boot;
+    (
+        boot_ro_slice(memory::Pa::new(sb.db_phys), sb.db_size),
+        boot_ro_slice(memory::Pa::new(sb.dbx_phys), sb.dbx_size),
+    )
+}
+
 pub(crate) fn boot_file(name: &str) -> Option<&'static [u8]> {
     let info = boot_info()?;
     if info.option("without").is_some_and(|without| {
@@ -212,18 +241,7 @@ pub(crate) fn boot_file(name: &str) -> Option<&'static [u8]> {
         .modules()
         .iter()
         .find(|m| m.name().eq_ignore_ascii_case(name.as_bytes()))?;
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "immutable boot module bytes in reserved loader RAM"
-    )]
-    // SAFETY: the loader read the file into reserved memory that stays
-    // mapped and unmodified for the life of the kernel.
-    Some(unsafe {
-        core::slice::from_raw_parts(
-            memory::phys_to_virt(memory::Pa::new(m.phys)),
-            crate::rt::usize_from_u64(m.size),
-        )
-    })
+    Some(boot_ro_slice(memory::Pa::new(m.phys), m.size))
 }
 
 /// `IMAGE_SUBSYSTEM_NATIVE`: what a kernel driver is linked as.
@@ -405,6 +423,8 @@ pub(crate) enum LoadError {
     TooDeep {
         module: String,
     },
+    /// Rejected by Code Integrity / Authenticode verification.
+    CodeIntegrity(nk_security::ci::CiError),
 }
 
 impl LoadError {
@@ -426,6 +446,7 @@ impl LoadError {
             Self::NoLibrary { .. } => STATUS_OBJECT_NAME_NOT_FOUND,
             Self::LibraryFailed { status, .. } => *status,
             Self::NotALibrary { .. } => STATUS_NOT_SUPPORTED,
+            Self::CodeIntegrity(_) => STATUS_INVALID_IMAGE_HASH,
         }
     }
 }
@@ -1088,6 +1109,7 @@ fn load_image(
     pe.check_machine(nk_pe::MACHINE_NATIVE)
         .map_err(LoadError::Pe)?;
     let h = validate_headers(&pe)?;
+    crate::security::ci::enforce_driver_image(name, file).map_err(LoadError::CodeIntegrity)?;
     let size = h.size_of_image as usize;
     let pages = size.div_ceil(PAGE_SIZE);
     let phys_owned = memory::OwnedFrames::alloc(pages).ok_or(LoadError::NoMemory)?;
@@ -1497,6 +1519,7 @@ fn load_session_inner(
     pe.check_machine(nk_pe::MACHINE_NATIVE)
         .map_err(LoadError::Pe)?;
     let h = validate_headers(&pe)?;
+    crate::security::ci::enforce_driver_image(name, file).map_err(LoadError::CodeIntegrity)?;
     let size = h.size_of_image as usize;
     let pages = size.div_ceil(PAGE_SIZE);
     let phys_owned = memory::OwnedFrames::alloc(pages).ok_or(LoadError::NoMemory)?;

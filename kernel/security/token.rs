@@ -1764,13 +1764,11 @@ pub(crate) unsafe fn delete_access_state(state: &mut ACCESS_STATE) {
         // SAFETY: `aux` is readable when `PrivilegesAllocated` is set.
         let used = unsafe { used_slot.read_unaligned() };
         // SAFETY: `used` is a pool block allocated for `state` when `PrivilegesAllocated` is set.
-        unsafe { pool::free_checked(used.cast()) };
+        drop(unsafe { pool::PoolBlock::adopt(used.cast()) });
     }
     for buffer in [state.ObjectName.Buffer, state.ObjectTypeName.Buffer] {
-        if !buffer.is_null() {
-            // SAFETY: non-null object/type name buffer is a pool block owned by `state`.
-            unsafe { pool::free_checked(buffer.cast()) };
-        }
+        // SAFETY: non-null object/type name buffer is a pool block owned by `state`.
+        drop(unsafe { pool::PoolBlock::adopt(buffer.cast()) });
     }
     if !aux.is_null() {
         let new_sd_slot = aux
@@ -1783,7 +1781,7 @@ pub(crate) unsafe fn delete_access_state(state: &mut ACCESS_STATE) {
         let new_sd = unsafe { new_sd_slot.read_unaligned() };
         if !new_sd.is_null() {
             // SAFETY: non-null `NewSecurityDescriptor` is a pool block owned by `aux`.
-            unsafe { pool::free_checked(new_sd) };
+            drop(unsafe { pool::PoolBlock::adopt(new_sd.cast()) });
             // SAFETY: non-null `aux` is writable.
             unsafe { new_sd_slot.write_unaligned(core::ptr::null_mut()) };
         }
@@ -1821,7 +1819,7 @@ pub(crate) unsafe extern "C" fn SeDeleteAccessState(state: *mut ACCESS_STATE) {
         // SAFETY: `aux` is readable when `PrivilegesAllocated` is set.
         let used = unsafe { used_slot.read_unaligned() };
         // SAFETY: `used` is a pool block allocated for `state` when `PrivilegesAllocated` is set.
-        unsafe { pool::free_checked(used.cast()) };
+        drop(unsafe { pool::PoolBlock::adopt(used.cast()) });
     }
     for name_off in [
         core::mem::offset_of!(ACCESS_STATE, ObjectName),
@@ -1832,10 +1830,8 @@ pub(crate) unsafe extern "C" fn SeDeleteAccessState(state: *mut ACCESS_STATE) {
             .cast::<*mut u16>();
         // SAFETY: `buf_slot` points to `state.ObjectName.Buffer` or `state.ObjectTypeName.Buffer`.
         let buffer = unsafe { buf_slot.read_unaligned() };
-        if !buffer.is_null() {
-            // SAFETY: non-null object/type name buffer is a pool block owned by `state`.
-            unsafe { pool::free_checked(buffer.cast()) };
-        }
+        // SAFETY: non-null object/type name buffer is a pool block owned by `state`.
+        drop(unsafe { pool::PoolBlock::adopt(buffer.cast()) });
     }
     if !aux.is_null() {
         let new_sd_slot = aux
@@ -1848,7 +1844,7 @@ pub(crate) unsafe extern "C" fn SeDeleteAccessState(state: *mut ACCESS_STATE) {
         let new_sd = unsafe { new_sd_slot.read_unaligned() };
         if !new_sd.is_null() {
             // SAFETY: non-null `NewSecurityDescriptor` is a pool block owned by `aux`.
-            unsafe { pool::free_checked(new_sd) };
+            drop(unsafe { pool::PoolBlock::adopt(new_sd.cast()) });
             // SAFETY: non-null `aux` is writable.
             unsafe { new_sd_slot.write_unaligned(core::ptr::null_mut()) };
         }
@@ -1915,16 +1911,19 @@ pub(crate) unsafe extern "C" fn SeQueryInformationToken(
             return STATUS_INVALID_INFO_CLASS;
         }
     };
-    let block = pool::alloc(length, TAG_INFORMATION);
-    if block.is_null() {
+    let Ok(mut block) = pool::PoolBlock::try_alloc(length, TAG_INFORMATION) else {
         return STATUS_INSUFFICIENT_RESOURCES;
-    }
-    match token_information(&token, class, block as u64) {
+    };
+    match token_information(&token, class, block.as_ptr() as u64) {
         Ok(Information::Block(bytes)) if bytes.len() == length => {
             // SAFETY: `block` is a fresh pool allocation of `length` bytes.
-            unsafe { block.copy_from_nonoverlapping(bytes.as_ptr(), length) };
+            unsafe {
+                block
+                    .as_mut_ptr()
+                    .copy_from_nonoverlapping(bytes.as_ptr(), length)
+            };
             // SAFETY: caller guarantees `information` is writable.
-            unsafe { information.write_unaligned(block.cast()) };
+            unsafe { information.write_unaligned(block.into_raw().cast()) };
             STATUS_SUCCESS
         }
         // A token does not change between the two questions.
@@ -2074,27 +2073,25 @@ pub(crate) unsafe extern "C" fn SeLocateProcessImageName(
         return STATUS_NAME_TOO_LONG;
     };
     let total = size_of::<UNICODE_STRING>() + byte_len + 2;
-    let block = pool::alloc_zeroed(total, TAG_INFORMATION);
-    if block.is_null() {
+    let Ok(mut block) = pool::PoolBlock::try_alloc_zeroed(total, TAG_INFORMATION) else {
         return STATUS_INSUFFICIENT_RESOURCES;
-    }
-    let buf = block
-        .wrapping_add(size_of::<UNICODE_STRING>())
-        .cast::<u16>();
+    };
+    let raw = block.as_mut_ptr();
+    let buf = raw.wrapping_add(size_of::<UNICODE_STRING>()).cast::<u16>();
     if !units.is_empty() {
         // SAFETY: `block` has `byte_len + 2` bytes after the `UNICODE_STRING` header.
         unsafe { buf.copy_from_nonoverlapping(units.as_ptr(), units.len()) };
     }
     // SAFETY: `block` is an aligned fresh pool allocation of at least `size_of::<UNICODE_STRING>()` bytes.
     unsafe {
-        block.cast::<UNICODE_STRING>().write(UNICODE_STRING {
+        raw.cast::<UNICODE_STRING>().write(UNICODE_STRING {
             Length: len_u16,
             MaximumLength: max_len_u16,
             Buffer: buf,
         });
     }
     // SAFETY: caller guarantees `image_file_name` is writable.
-    unsafe { image_file_name.write_unaligned(block.cast()) };
+    unsafe { image_file_name.write_unaligned(block.into_raw().cast()) };
     STATUS_SUCCESS
 }
 

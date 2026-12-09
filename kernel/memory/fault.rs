@@ -302,10 +302,12 @@ struct InPageOwned(NonNull<InPage>);
 
 impl InPageOwned {
     fn new() -> Option<Self> {
-        let block = pool::alloc_zeroed(size_of::<InPage>(), TAG_IN_PAGE).cast::<InPage>();
-        let nn = NonNull::new(block)?;
-        // SAFETY: `block` is a fresh zeroed `InPage` block not yet shared.
-        let in_page = unsafe { &*block };
+        let block = pool::PoolBlock::try_alloc_zeroed(size_of::<InPage>(), TAG_IN_PAGE).ok()?;
+        let raw = block.into_raw().cast::<InPage>();
+        // SAFETY: `PoolBlock::into_raw` is non-null.
+        let nn = unsafe { NonNull::new_unchecked(raw) };
+        // SAFETY: `raw` is a fresh zeroed `InPage` block not yet shared.
+        let in_page = unsafe { &*raw };
         // SAFETY: `in_page.event` is uninitialized inline `KEVENT` storage.
         unsafe {
             wait::init_event_raw(
@@ -339,8 +341,8 @@ impl Drop for InPageOwned {
         if unsafe { (*block).refs.fetch_sub(1, Ordering::AcqRel) } == 1 {
             // SAFETY: last reference dropped; `block` is exclusively owned here.
             unsafe { &mut *block }.mdl.unmap_system();
-            // SAFETY: `block` was allocated via `pool::alloc_zeroed` and has no remaining refs.
-            unsafe { pool::free_checked(block.cast()) };
+            // SAFETY: `block` was allocated via `PoolBlock::try_alloc_zeroed` and has no remaining refs.
+            drop(unsafe { pool::PoolBlock::adopt(block.cast()) });
         }
     }
 }

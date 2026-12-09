@@ -125,12 +125,16 @@ fn child_resources() -> Option<ResourceList> {
 
 /// `bytes` in a pool block the receiver frees; zero without memory.
 fn pool_bytes(bytes: &[u8]) -> usize {
-    let block = pool::alloc(bytes.len(), crate::pnp::TAG);
-    if !block.is_null() {
-        // SAFETY: a fresh block of that length.
-        unsafe { block.copy_from_nonoverlapping(bytes.as_ptr(), bytes.len()) };
+    let Ok(mut block) = pool::PoolBlock::try_alloc(bytes.len(), crate::pnp::TAG) else {
+        return 0;
+    };
+    // SAFETY: a fresh block of that length.
+    unsafe {
+        block
+            .as_mut_ptr()
+            .copy_from_nonoverlapping(bytes.as_ptr(), bytes.len());
     }
-    block as usize
+    block.into_raw() as usize
 }
 
 /// Complete `request` with what `answer` allocated, or for want of

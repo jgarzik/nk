@@ -224,14 +224,17 @@ pub(crate) unsafe extern "C" fn SeConvertStringSidToSid(
     let Ok(bytes) = nk_security::sddl::parse_sid(&text) else {
         return STATUS_INVALID_SID;
     };
-    let raw = pool::alloc(bytes.len(), TAG);
-    if raw.is_null() {
+    let Ok(mut block) = pool::PoolBlock::try_alloc(bytes.len(), TAG) else {
         return STATUS_INSUFFICIENT_RESOURCES;
-    }
-    // SAFETY: `raw` is a fresh pool allocation of `bytes.len()` bytes.
-    unsafe { raw.copy_from_nonoverlapping(bytes.as_ptr(), bytes.len()) };
+    };
+    // SAFETY: `block` is a fresh pool allocation of `bytes.len()` bytes.
+    unsafe {
+        block
+            .as_mut_ptr()
+            .copy_from_nonoverlapping(bytes.as_ptr(), bytes.len())
+    };
     // SAFETY: caller guarantees `sid` is writable.
-    unsafe { sid.write_unaligned(raw) };
+    unsafe { sid.write_unaligned(block.into_raw()) };
     STATUS_SUCCESS
 }
 
@@ -416,14 +419,13 @@ pub(crate) unsafe extern "C" fn RtlGetAppContainerParent(sid: PSID, parent: *mut
     let Some((bytes, length)) = nk_security::sid::app_container_parent(sid) else {
         return STATUS_INVALID_PARAMETER;
     };
-    let block = pool::alloc(length, TAG);
-    if block.is_null() {
+    let Ok(mut block) = pool::PoolBlock::try_alloc(length, TAG) else {
         return STATUS_NO_MEMORY;
-    }
+    };
     // SAFETY: `block` is a fresh pool allocation of `length` bytes.
-    unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), block, length) };
+    unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), block.as_mut_ptr(), length) };
     // SAFETY: caller guarantees `parent` is writable.
-    unsafe { parent.write_unaligned(block) };
+    unsafe { parent.write_unaligned(block.into_raw()) };
     STATUS_SUCCESS
 }
 

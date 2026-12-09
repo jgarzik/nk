@@ -328,10 +328,10 @@ pub(crate) fn insert(mut node: Node) -> Option<usize> {
             return None;
         }
         let visible =
-            crate::memory::pool::alloc_zeroed(size_of::<DEVICE_NODE>(), TAG).cast::<DEVICE_NODE>();
-        if visible.is_null() {
-            return None;
-        }
+            crate::memory::pool::PoolBlock::try_alloc_zeroed(size_of::<DEVICE_NODE>(), TAG)
+                .ok()?
+                .into_raw()
+                .cast::<DEVICE_NODE>();
         {
             // SAFETY: `visible` is a fresh zeroed `DEVICE_NODE` uniquely owned here.
             let vis = unsafe { &mut *visible };
@@ -412,7 +412,7 @@ pub(crate) fn remove(pdo: usize) -> Option<Node> {
     // The block was the node's alone and is now unlinked; the device's
     // field was cleared by the caller.
     // SAFETY: pool block is uniquely owned and no longer referenced.
-    unsafe { crate::memory::pool::free_checked(visible.cast()) };
+    drop(unsafe { crate::memory::pool::PoolBlock::adopt(visible.cast()) });
     Some(*node)
 }
 

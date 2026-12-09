@@ -17,7 +17,11 @@ pub mod font8x16;
 pub mod sha512;
 
 pub const MAGIC: u64 = u64::from_le_bytes(*b"NKBOOT\0\0");
-pub const VERSION: u32 = 11;
+pub const VERSION: u32 = 12;
+
+/// Maximum byte size accepted for UEFI Secure Boot `db` or `dbx` variable
+/// snapshots handed off by `nkload`.
+pub const SECURE_BOOT_DB_MAX: u64 = 256 * 1024;
 
 /// Where the loader maps things. Fixed, so the kernel can be linked and
 /// debugged against known addresses.
@@ -425,6 +429,81 @@ impl Ramdisk {
     }
 }
 
+/// UEFI Secure Boot state and immutable `db`/`dbx` signature-database copies
+/// captured by `nkload` before `ExitBootServices`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SecureBootInfo {
+    /// UEFI `SecureBoot` global variable (`1` = enabled, `0` = disabled).
+    pub secure_boot: u8,
+    /// UEFI `SetupMode` global variable (`1` = setup mode, `0` = user/deployed).
+    pub setup_mode: u8,
+    /// `1` when firmware exposed `SecureBoot` (Secure Boot capable), else `0`.
+    pub capable: u8,
+    /// `1` when UEFI `dbx` existed in firmware but exceeded [`SECURE_BOOT_DB_MAX`]
+    /// or failed to read (signals kernel Code Integrity to fail closed).
+    pub dbx_failed: u8,
+    pub _pad: [u8; 4],
+    /// Page-aligned physical address of the immutable UEFI `db` copy, or `0`.
+    pub db_phys: u64,
+    /// Byte length of the UEFI `db` copy, or `0`.
+    pub db_size: u64,
+    /// Page-aligned physical address of the immutable UEFI `dbx` copy, or `0`.
+    pub dbx_phys: u64,
+    /// Byte length of the UEFI `dbx` copy, or `0`.
+    pub dbx_size: u64,
+}
+
+impl SecureBootInfo {
+    pub const NONE: Self = Self {
+        secure_boot: 0,
+        setup_mode: 0,
+        capable: 0,
+        dbx_failed: 0,
+        _pad: [0; 4],
+        db_phys: 0,
+        db_size: 0,
+        dbx_phys: 0,
+        dbx_size: 0,
+    };
+
+    pub const fn is_enabled(&self) -> bool {
+        self.secure_boot == 1
+    }
+
+    pub const fn is_capable(&self) -> bool {
+        self.capable == 1
+    }
+
+    pub const fn is_valid(&self) -> bool {
+        if self.secure_boot > 1 || self.setup_mode > 1 || self.capable > 1 || self.dbx_failed > 1 {
+            return false;
+        }
+        if self.secure_boot > self.capable {
+            return false;
+        }
+        if self.dbx_failed == 1 && (self.dbx_phys != 0 || self.dbx_size != 0) {
+            return false;
+        }
+        if !Self::valid_buf(self.db_phys, self.db_size)
+            || !Self::valid_buf(self.dbx_phys, self.dbx_size)
+        {
+            return false;
+        }
+        true
+    }
+
+    const fn valid_buf(phys: u64, size: u64) -> bool {
+        if size == 0 {
+            return phys == 0;
+        }
+        phys != 0
+            && (phys & 0xFFF) == 0
+            && size <= SECURE_BOOT_DB_MAX
+            && phys.checked_add(size).is_some()
+    }
+}
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct BootInfo {
@@ -466,6 +545,8 @@ pub struct BootInfo {
     pub framebuffer: Framebuffer,
     /// In-memory `$SDI0001` + `boot.wim` RAM-disk image, or [`Ramdisk::NONE`] if absent.
     pub ramdisk: Ramdisk,
+    /// UEFI Secure Boot state and `db`/`dbx` snapshots captured by `nkload`.
+    pub secure_boot: SecureBootInfo,
     /// The kernel command line: `key=value` words separated by spaces,
     /// NUL padded. Empty when the boot volume has no command-line file.
     pub cmdline: [u8; CMDLINE_LEN],
@@ -499,6 +580,7 @@ impl BootInfo {
             system_partition: SystemPartition::NONE,
             framebuffer: Framebuffer::NONE,
             ramdisk: Ramdisk::NONE,
+            secure_boot: SecureBootInfo::NONE,
             cmdline: [0; CMDLINE_LEN],
             modules: [Module::EMPTY; MAX_MODULES],
         }
@@ -561,6 +643,9 @@ impl BootInfo {
             return false;
         }
         if !self.ramdisk.is_valid() {
+            return false;
+        }
+        if !self.secure_boot.is_valid() {
             return false;
         }
         true
@@ -1176,11 +1261,13 @@ mod tests {
         assert_eq!(size_of::<SystemPartition>(), 32);
         assert_eq!(size_of::<Framebuffer>(), 32);
         assert_eq!(size_of::<Ramdisk>(), 48);
+        assert_eq!(size_of::<SecureBootInfo>(), 40);
         assert_eq!(
             size_of::<BootInfo>(),
             120 + size_of::<SystemPartition>()
                 + size_of::<Framebuffer>()
                 + size_of::<Ramdisk>()
+                + size_of::<SecureBootInfo>()
                 + CMDLINE_LEN
                 + 48 * MAX_MODULES
         );
@@ -1413,5 +1500,109 @@ mod tests {
         };
         assert!(!unaligned.is_valid());
         assert!(Ramdisk::NONE.is_valid());
+    }
+
+    #[test]
+    fn secure_boot_info_validation() {
+        assert!(SecureBootInfo::NONE.is_valid());
+        assert!(!SecureBootInfo::NONE.is_enabled());
+        assert!(!SecureBootInfo::NONE.is_capable());
+
+        let valid = SecureBootInfo {
+            secure_boot: 1,
+            setup_mode: 0,
+            capable: 1,
+            dbx_failed: 0,
+            _pad: [0; 4],
+            db_phys: 0x2000_0000,
+            db_size: 2048,
+            dbx_phys: 0x2000_2000,
+            dbx_size: 4096,
+        };
+        assert!(valid.is_valid());
+        assert!(valid.is_enabled());
+        assert!(valid.is_capable());
+
+        assert!(
+            !(SecureBootInfo {
+                capable: 0,
+                ..valid
+            })
+            .is_valid()
+        );
+        assert!(
+            !(SecureBootInfo {
+                dbx_failed: 2,
+                ..valid
+            })
+            .is_valid()
+        );
+        assert!(
+            !(SecureBootInfo {
+                dbx_failed: 1,
+                ..valid
+            })
+            .is_valid()
+        );
+        assert!(
+            (SecureBootInfo {
+                dbx_failed: 1,
+                dbx_phys: 0,
+                dbx_size: 0,
+                ..valid
+            })
+            .is_valid()
+        );
+
+        // Reject invalid flag values, unaligned addresses, oversized buffers, or orphan phys.
+        assert!(
+            !(SecureBootInfo {
+                secure_boot: 2,
+                ..valid
+            })
+            .is_valid()
+        );
+        assert!(
+            !(SecureBootInfo {
+                setup_mode: 2,
+                ..valid
+            })
+            .is_valid()
+        );
+        assert!(
+            !(SecureBootInfo {
+                capable: 2,
+                ..valid
+            })
+            .is_valid()
+        );
+        assert!(
+            !(SecureBootInfo {
+                db_phys: 0x2000_0004,
+                ..valid
+            })
+            .is_valid()
+        );
+        assert!(
+            !(SecureBootInfo {
+                db_size: SECURE_BOOT_DB_MAX + 1,
+                ..valid
+            })
+            .is_valid()
+        );
+        assert!(
+            !(SecureBootInfo {
+                dbx_size: 0,
+                ..valid
+            })
+            .is_valid()
+        );
+        assert!(
+            !(SecureBootInfo {
+                dbx_phys: 0,
+                ..valid
+            })
+            .is_valid()
+        );
     }
 }

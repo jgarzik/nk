@@ -1254,19 +1254,21 @@ fn fsrtl_proof() -> Result<(), &'static str> {
 
         // Live 2-page non-contiguous gather-write & scatter-read on C:\NOTIFYME.TXT
         // using two separately allocated page-aligned buffers and an async handle.
-        let p0 = crate::memory::pool::alloc_zeroed(4096, u32::from_le_bytes(*b"NkSg"));
-        let p1 = crate::memory::pool::alloc_zeroed(4096, u32::from_le_bytes(*b"NkSg"));
-        let r0 = crate::memory::pool::alloc_zeroed(4096, u32::from_le_bytes(*b"NkSg"));
-        let r1 = crate::memory::pool::alloc_zeroed(4096, u32::from_le_bytes(*b"NkSg"));
-        if p0.is_null() || p1.is_null() || r0.is_null() || r1.is_null() {
-            for p in [p0, p1, r0, r1] {
-                if !p.is_null() {
-                    // SAFETY: pool block is uniquely owned and no longer referenced.
-                    unsafe { crate::memory::pool::free(p) }.ok();
-                }
-            }
-            return Err("out of pool for scatter/gather test");
-        }
+        let tag = u32::from_le_bytes(*b"NkSg");
+        let mut p0_blk = crate::memory::pool::PoolBlock::try_alloc_zeroed(4096, tag)
+            .map_err(|_| "out of pool for scatter/gather test")?;
+        let mut p1_blk = crate::memory::pool::PoolBlock::try_alloc_zeroed(4096, tag)
+            .map_err(|_| "out of pool for scatter/gather test")?;
+        let mut r0_blk = crate::memory::pool::PoolBlock::try_alloc_zeroed(4096, tag)
+            .map_err(|_| "out of pool for scatter/gather test")?;
+        let mut r1_blk = crate::memory::pool::PoolBlock::try_alloc_zeroed(4096, tag)
+            .map_err(|_| "out of pool for scatter/gather test")?;
+        let (p0, p1, r0, r1) = (
+            p0_blk.as_mut_ptr(),
+            p1_blk.as_mut_ptr(),
+            r0_blk.as_mut_ptr(),
+            r1_blk.as_mut_ptr(),
+        );
         // SAFETY: page-aligned 4096-byte pool allocations (`size == 4096` is page-aligned).
         unsafe {
             core::slice::from_raw_parts_mut(p0, 4096).fill(0x3C);
@@ -1379,11 +1381,8 @@ fn fsrtl_proof() -> Result<(), &'static str> {
             let _ = zw::ZwClose(nk_ntabi::ob::Handle::from_raw(h_tr));
             Ok(())
         })();
-        for p in [p0, p1, r0, r1] {
-            // SAFETY: pool block is uniquely owned and no longer referenced.
-            unsafe { crate::memory::pool::free(p) }.ok();
-        }
         sg_res?;
+        drop((p0_blk, p1_blk, r0_blk, r1_blk));
     }
 
     // --- 3. Live fastfat.sys Blocking Byte-Range Lock wait + unlock wakeup ---

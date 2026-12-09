@@ -93,10 +93,8 @@ fn allocate(irp: &DrvIrp<'_>, kind: u32) -> Option<Place> {
         irp.or_allocation_flags(IRP_ALLOCATION_GENERIC_INLINE);
         return Some(Place::Field);
     }
-    let new = pool::alloc_zeroed(size_of::<IOP_IRP_EXTENSION>(), TAG).cast::<IOP_IRP_EXTENSION>();
-    if new.is_null() {
-        return None;
-    }
+    let mut block = pool::PoolBlock::try_alloc_zeroed(size_of::<IOP_IRP_EXTENSION>(), TAG).ok()?;
+    let new = block.as_mut_ptr().cast::<IOP_IRP_EXTENSION>();
     let ext_flags = new
         .wrapping_byte_add(core::mem::offset_of!(IOP_IRP_EXTENSION, ExtensionFlags))
         .cast::<u16>();
@@ -118,6 +116,7 @@ fn allocate(irp: &DrvIrp<'_>, kind: u32) -> Option<Place> {
         .cast::<u16>();
     // SAFETY: `new` is freshly allocated zeroed memory of `IOP_IRP_EXTENSION` size.
     unsafe { types_slot.write(types) };
+    let new = block.into_raw().cast::<IOP_IRP_EXTENSION>();
     // SAFETY: `new` is a freshly initialized `IOP_IRP_EXTENSION` owned by `irp`.
     unsafe { irp.set_irp_extension(new.cast()) };
     irp.set_allocation_flags(
@@ -163,7 +162,7 @@ fn release(irp: &DrvIrp<'_>, kind: Option<u32>, free_block: bool) {
     unsafe { types.write(left) };
     if left == 0 && free_block && irp.allocation_flags() & IRP_ALLOCATION_EXTENSION != 0 {
         // SAFETY: `block` was allocated by `allocate` and is being detached now.
-        unsafe { pool::free_checked(block.cast()) };
+        drop(unsafe { pool::PoolBlock::adopt(block.cast()) });
         irp.clear_allocation_flags(IRP_ALLOCATION_EXTENSION);
         irp.clear_irp_extension();
     }

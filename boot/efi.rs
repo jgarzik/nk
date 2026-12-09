@@ -13,6 +13,10 @@ pub(crate) type Handle = *mut c_void;
 pub(crate) type Status = usize;
 
 pub(crate) const SUCCESS: Status = 0;
+/// `EFI_BUFFER_TOO_SMALL` (top bit set | 5).
+const BUFFER_TOO_SMALL: Status = (1usize << (usize::BITS - 1)) | 5;
+/// `EFI_NOT_FOUND` (top bit set | 14).
+const NOT_FOUND: Status = (1usize << (usize::BITS - 1)) | 14;
 
 /// `EfiLoaderData`: memory the kernel must treat as in use.
 const LOADER_DATA: u32 = 2;
@@ -90,6 +94,20 @@ const GRAPHICS_OUTPUT: Guid = Guid(
     0x4A38,
     [0x96, 0xFB, 0x7A, 0xDE, 0xD0, 0x80, 0x51, 0x6A],
 );
+/// `EFI_GLOBAL_VARIABLE` (`{8BE4DF61-93CA-11D2-AA0D-00E098032B8C}`).
+const EFI_GLOBAL_VARIABLE: Guid = Guid(
+    0x8BE4DF61,
+    0x93CA,
+    0x11D2,
+    [0xAA, 0x0D, 0x00, 0xE0, 0x98, 0x03, 0x2B, 0x8C],
+);
+/// `EFI_IMAGE_SECURITY_DATABASE_GUID` (`{D719B2CB-3D3A-4596-A3BC-DAD00E67656F}`).
+const EFI_IMAGE_SECURITY_DATABASE: Guid = Guid(
+    0xD719B2CB,
+    0x3D3A,
+    0x4596,
+    [0xA3, 0xBC, 0xDA, 0xD0, 0x0E, 0x67, 0x65, 0x6F],
+);
 
 #[repr(C)]
 struct TableHeader {
@@ -134,7 +152,7 @@ struct BootServices {
     hdr: TableHeader,
     tpl: [usize; 2],
     allocate_pages: unsafe extern "efiapi" fn(u32, u32, usize, *mut u64) -> Status,
-    free_pages: usize,
+    free_pages: unsafe extern "efiapi" fn(u64, usize) -> Status,
     get_memory_map:
         unsafe extern "efiapi" fn(*mut usize, *mut u8, *mut usize, *mut usize, *mut u32) -> Status,
     allocate_pool: unsafe extern "efiapi" fn(u32, usize, *mut *mut u8) -> Status,
@@ -172,9 +190,24 @@ struct RngProto {
 pub(crate) struct RuntimeServices {
     hdr: TableHeader,
     get_time: unsafe extern "efiapi" fn(*mut Time, *mut c_void) -> Status,
-    time_and_variables: [usize; 9],
+    time_and_vm: [usize; 5],
+    get_variable: Option<
+        unsafe extern "efiapi" fn(
+            *const u16,
+            *const Guid,
+            *mut u32,
+            *mut usize,
+            *mut c_void,
+        ) -> Status,
+    >,
+    var_and_mono: [usize; 3],
     pub reset_system: Option<unsafe extern "efiapi" fn(u32, Status, usize, *const c_void)>,
 }
+
+const _: () = {
+    assert!(core::mem::offset_of!(RuntimeServices, get_variable) == 0x48);
+    assert!(core::mem::offset_of!(RuntimeServices, reset_system) == 0x68);
+};
 
 #[repr(C)]
 struct LoadedImage {
@@ -426,6 +459,178 @@ impl Boot {
         })
     }
 
+    /// Read a 1-byte UEFI variable, distinguishing `EFI_NOT_FOUND` (`Ok(None)`)
+    /// from firmware/size errors (`Err(())`) so security-critical queries fail closed.
+    fn get_variable_u8(&self, name: &[u16], guid: &Guid) -> Result<Option<u8>, ()> {
+        let rt = self.runtime();
+        if rt.is_null() {
+            return Err(());
+        }
+        // SAFETY: `rt` is firmware's live `EFI_RUNTIME_SERVICES` table.
+        let hdr_size = unsafe { (*rt).hdr.size } as usize;
+        if core::mem::offset_of!(RuntimeServices, get_variable) + size_of::<usize>() > hdr_size {
+            return Err(());
+        }
+        // SAFETY: `get_variable` lies within `rt.hdr.size`.
+        let Some(get_var) = (unsafe { (*rt).get_variable }) else {
+            return Err(());
+        };
+        let mut val = 0u8;
+        let mut size = 1usize;
+        // SAFETY: `name` is NUL-terminated UTF-16, `guid` is valid, and `val` is 1 writable byte.
+        let st = unsafe {
+            get_var(
+                name.as_ptr(),
+                guid,
+                core::ptr::null_mut(),
+                &raw mut size,
+                (&raw mut val).cast(),
+            )
+        };
+        if st == NOT_FOUND {
+            return Ok(None);
+        }
+        if st == SUCCESS && size == 1 {
+            return Ok(Some(val));
+        }
+        Err(())
+    }
+
+    /// Outcome of reading a UEFI variable into `EfiLoaderData` pages.
+    fn read_variable_pages(
+        &self,
+        name: &[u16],
+        guid: &Guid,
+        max_bytes: usize,
+    ) -> Result<Option<(u64, u64)>, ()> {
+        let rt = self.runtime();
+        if rt.is_null() {
+            return Ok(None);
+        }
+        // SAFETY: `rt` is firmware's live `EFI_RUNTIME_SERVICES` table.
+        let hdr_size = unsafe { (*rt).hdr.size } as usize;
+        if core::mem::offset_of!(RuntimeServices, get_variable) + size_of::<usize>() > hdr_size {
+            return Ok(None);
+        }
+        // SAFETY: `get_variable` lies within `rt.hdr.size`.
+        let Some(get_var) = (unsafe { (*rt).get_variable }) else {
+            return Ok(None);
+        };
+        let mut size = 0usize;
+        // SAFETY: size-probe call with null data buffer and zero size per UEFI spec.
+        let probe = unsafe {
+            get_var(
+                name.as_ptr(),
+                guid,
+                core::ptr::null_mut(),
+                &raw mut size,
+                core::ptr::null_mut(),
+            )
+        };
+        if probe == NOT_FOUND || (probe == SUCCESS && size == 0) {
+            return Ok(None);
+        }
+        if probe != BUFFER_TOO_SMALL || size == 0 || size > max_bytes {
+            return Err(());
+        }
+        let pages = size.div_ceil(4096);
+        let Some(phys) = self.alloc_pages(pages) else {
+            return Err(());
+        };
+        let mut out_size = size;
+        // SAFETY: `phys` points to `pages * 4096 >= size` writable identity-mapped bytes.
+        let st = unsafe {
+            get_var(
+                name.as_ptr(),
+                guid,
+                core::ptr::null_mut(),
+                &raw mut out_size,
+                phys as *mut c_void,
+            )
+        };
+        if st != SUCCESS || out_size == 0 || out_size > size {
+            // SAFETY: `phys` was just allocated with `self.alloc_pages(pages)`
+            // and is unused after this failed read.
+            unsafe { self.free_pages(phys, pages) };
+            return Err(());
+        }
+        Ok(Some((phys, out_size as u64)))
+    }
+
+    /// Snapshot UEFI Secure Boot state (`SecureBoot`, `SetupMode`) and bounded
+    /// immutable copies of `db` / `dbx` while boot services are active.
+    pub(crate) fn read_secure_boot(&self) -> nk_bootinfo::SecureBootInfo {
+        const NAME_SECURE_BOOT: [u16; 11] = [
+            b'S' as u16,
+            b'e' as u16,
+            b'c' as u16,
+            b'u' as u16,
+            b'r' as u16,
+            b'e' as u16,
+            b'B' as u16,
+            b'o' as u16,
+            b'o' as u16,
+            b't' as u16,
+            0,
+        ];
+        const NAME_SETUP_MODE: [u16; 10] = [
+            b'S' as u16,
+            b'e' as u16,
+            b't' as u16,
+            b'u' as u16,
+            b'p' as u16,
+            b'M' as u16,
+            b'o' as u16,
+            b'd' as u16,
+            b'e' as u16,
+            0,
+        ];
+        const NAME_DB: [u16; 3] = [b'd' as u16, b'b' as u16, 0];
+        const NAME_DBX: [u16; 4] = [b'd' as u16, b'b' as u16, b'x' as u16, 0];
+
+        let mut sb = nk_bootinfo::SecureBootInfo::NONE;
+        match self.get_variable_u8(&NAME_SECURE_BOOT, &EFI_GLOBAL_VARIABLE) {
+            Ok(Some(val)) => {
+                sb.capable = 1;
+                sb.secure_boot = u8::from(val != 0);
+            }
+            Ok(None) => return sb,
+            Err(()) => {
+                // Fail-closed: firmware returned an error (not `EFI_NOT_FOUND`)
+                // when querying `SecureBoot`. Treat Secure Boot as active with
+                // `dbx_failed = 1` so `nkload` refuses to boot an unverified kernel.
+                sb.capable = 1;
+                sb.secure_boot = 1;
+                sb.dbx_failed = 1;
+                return sb;
+            }
+        }
+        if let Ok(Some(setup)) = self.get_variable_u8(&NAME_SETUP_MODE, &EFI_GLOBAL_VARIABLE) {
+            sb.setup_mode = u8::from(setup != 0);
+        }
+        let max_db = usize::try_from(nk_bootinfo::SECURE_BOOT_DB_MAX).unwrap_or(usize::MAX);
+        if let Ok(Some((phys, size))) =
+            self.read_variable_pages(&NAME_DB, &EFI_IMAGE_SECURITY_DATABASE, max_db)
+        {
+            sb.db_phys = phys;
+            sb.db_size = size;
+        }
+        match self.read_variable_pages(&NAME_DBX, &EFI_IMAGE_SECURITY_DATABASE, max_db) {
+            Ok(Some((phys, size))) => {
+                sb.dbx_phys = phys;
+                sb.dbx_size = size;
+            }
+            Ok(None) => {}
+            Err(()) => {
+                // Fail-closed: `dbx` exists in firmware but could not be captured
+                // (e.g. exceeded `SECURE_BOOT_DB_MAX` or read error). Signal the
+                // kernel so Code Integrity never verifies without revocations.
+                sb.dbx_failed = 1;
+            }
+        }
+        sb
+    }
+
     /// Wait `microseconds`.
     pub(crate) fn stall(&self, microseconds: usize) {
         // SAFETY: per `Boot` invariants, `self.bs` is live `EFI_BOOT_SERVICES`.
@@ -480,6 +685,18 @@ impl Boot {
         // SAFETY: firmware just gave us `pages` pages at `addr`, identity mapped.
         unsafe { core::ptr::write_bytes(addr as *mut u8, 0, pages * 4096) };
         Some(addr)
+    }
+
+    /// Free `pages` 4 KiB pages previously returned by [`Self::alloc_pages`].
+    ///
+    /// # Safety
+    /// `phys` must be a live allocation of `pages` pages from `AllocatePages`
+    /// that is no longer referenced.
+    unsafe fn free_pages(&self, phys: u64, pages: usize) {
+        // SAFETY: per `Boot` invariants, `self.bs` is live `EFI_BOOT_SERVICES`.
+        let free_pages = unsafe { (*self.bs).free_pages };
+        // SAFETY: per caller contract, `phys..phys + pages*4096` is uniquely owned.
+        let _ = unsafe { free_pages(phys, pages) };
     }
 
     /// Allocate `pages` zeroed 4 KiB pages at or below physical address `max_addr`

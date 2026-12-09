@@ -255,6 +255,7 @@ dependencies = [
  "nk-ntabi",
  "nk-pe",
  "nk-registry",
+ "nk-security",
  "nk-wim",
 ]
 

@@ -442,7 +442,7 @@ pub(crate) unsafe extern "C" fn IoAllocateWorkItem(device: *mut DEVICE_OBJECT) -
 /// `item` came from `IoAllocateWorkItem` and is not queued.
 pub(crate) unsafe extern "C" fn IoFreeWorkItem(item: *mut IO_WORKITEM) {
     // SAFETY: pool block is uniquely owned and no longer referenced.
-    unsafe { pool::free_checked(item.cast()) };
+    pool::PoolBlock::free_or_bugcheck(unsafe { pool::PoolBlock::adopt(item.cast()) });
 }
 
 /// What a queued I/O work item owes its device if its routine is

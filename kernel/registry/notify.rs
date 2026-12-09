@@ -182,31 +182,28 @@ pub(crate) unsafe extern "C" fn CmRegisterMachineHiveLoadedNotification(
     if hive_name.is_null() || handle_out.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    let cookie = pool::alloc_zeroed(size_of::<u64>(), TAG_HIVE_NOTIFY);
-    if cookie.is_null() {
+    let Ok(cookie) = pool::PoolBlock::try_alloc_zeroed(size_of::<u64>(), TAG_HIVE_NOTIFY) else {
         return STATUS_INSUFFICIENT_RESOURCES;
-    }
+    };
     struct UnwindCookie {
-        cookie: core::cell::Cell<*mut u8>,
+        cookie: core::cell::Cell<Option<pool::PoolBlock>>,
         handle_out: *mut *mut c_void,
     }
     impl Drop for UnwindCookie {
         fn drop(&mut self) {
-            let ptr = self.cookie.replace(core::ptr::null_mut());
-            if !ptr.is_null() {
+            if let Some(block) = self.cookie.take() {
                 // SAFETY: callback unwound before returning; clear caller output handle.
                 unsafe { self.handle_out.write_unaligned(core::ptr::null_mut()) };
-                // SAFETY: pool cookie was allocated exclusively in `CmRegisterMachineHiveLoadedNotification`.
-                unsafe { pool::free_checked(ptr.cast()) };
+                drop(block);
             }
         }
     }
     let cb: DriverFn<unsafe extern "C" fn(*mut c_void)> = DriverFn::some(callback);
     // SAFETY: per the contract; `handle_out` is writable before invoking `cb`.
-    unsafe { handle_out.write_unaligned(cookie.cast()) };
+    unsafe { handle_out.write_unaligned(cookie.as_ptr().cast_mut().cast()) };
     crate::kcore::seh::drop_on_unwind(
         UnwindCookie {
-            cookie: core::cell::Cell::new(cookie),
+            cookie: core::cell::Cell::new(Some(cookie)),
             handle_out,
         },
         |guard| {
@@ -215,7 +212,9 @@ pub(crate) unsafe extern "C" fn CmRegisterMachineHiveLoadedNotification(
             unsafe {
                 let _ = cb.call((context,), &Guard::Nothing);
             }
-            guard.cookie.set(core::ptr::null_mut());
+            if let Some(block) = guard.cookie.take() {
+                let _ = block.into_raw();
+            }
         },
     );
     nk_ntabi::status::STATUS_SUCCESS
@@ -228,10 +227,8 @@ pub(crate) unsafe extern "C" fn CmRegisterMachineHiveLoadedNotification(
 /// `handle` is null or was returned by
 /// `CmRegisterMachineHiveLoadedNotification` and has not been unregistered.
 pub(crate) unsafe extern "C" fn CmUnregisterMachineHiveLoadedNotification(handle: *mut c_void) {
-    if !handle.is_null() {
-        // SAFETY: per the contract.
-        unsafe { pool::free_checked(handle.cast()) };
-    }
+    // SAFETY: per the contract.
+    drop(unsafe { pool::PoolBlock::adopt(handle.cast()) });
 }
 
 /// [`ZwNotifyChangeKey`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-zwnotifychangekey):

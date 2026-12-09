@@ -99,7 +99,9 @@ use nk_ntabi::fsrtl::*;
 /// `block` came from `crate::memory::pool::alloc*` and is no longer referenced.
 pub(super) unsafe fn free_pool(block: *mut u8) {
     // SAFETY: caller transfers sole ownership of a live executive pool block.
-    unsafe { crate::memory::pool::free_checked(block.cast()) };
+    crate::memory::pool::PoolBlock::free_or_bugcheck(unsafe {
+        crate::memory::pool::PoolBlock::adopt(block)
+    });
 }
 
 /// Which lock a stream header's `FilterContexts` uses, captured on acquisition
@@ -312,11 +314,12 @@ pub(crate) unsafe extern "C" fn FsRtlGetVirtualDiskNestingLevel(
         status_block: IO_STATUS_BLOCK,
         answer: [u8; 0x14],
     }
-    let waiting = crate::memory::pool::alloc(size_of::<Waiting>(), TAG_NESTING).cast::<Waiting>();
-    if waiting.is_null() {
+    let Ok(mut waiting_owner) =
+        crate::memory::pool::PoolBlock::try_alloc(size_of::<Waiting>(), TAG_NESTING)
+    else {
         return STATUS_INSUFFICIENT_RESOURCES;
-    }
-    let wbase = waiting.cast::<u8>();
+    };
+    let wbase = waiting_owner.as_mut_ptr();
     let done = wbase
         .wrapping_add(core::mem::offset_of!(Waiting, done))
         .cast::<KEVENT>();
@@ -357,8 +360,7 @@ pub(crate) unsafe extern "C" fn FsRtlGetVirtualDiskNestingLevel(
         )
     };
     if request.is_null() {
-        // SAFETY: `waiting` came from `pool::alloc` and no IRP references it.
-        unsafe { free_pool(waiting.cast()) };
+        drop(waiting_owner);
         return STATUS_INSUFFICIENT_RESOURCES;
     }
     let was_enabled = crate::process::set_thread_hard_error_mode(false);
@@ -379,6 +381,7 @@ pub(crate) unsafe extern "C" fn FsRtlGetVirtualDiskNestingLevel(
                 returned.cast_unsigned()
             ));
             let _ = held.into_typed_raw();
+            let _ = waiting_owner.into_raw();
             return returned;
         }
     }
@@ -389,8 +392,7 @@ pub(crate) unsafe extern "C" fn FsRtlGetVirtualDiskNestingLevel(
     let status = unsafe { status_block.read() }.Status;
     // SAFETY: `answer_ptr` points to the completed response buffer inside `waiting`.
     let answer = unsafe { answer_ptr.read() };
-    // SAFETY: the IRP has completed and no other reference to `waiting` remains.
-    unsafe { free_pool(waiting.cast()) };
+    drop(waiting_owner);
     if !nt_success(status) {
         return status;
     }

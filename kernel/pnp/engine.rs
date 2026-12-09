@@ -1099,30 +1099,26 @@ fn start_service(name: &str) -> Result<*mut DRIVER_OBJECT, u32> {
 }
 
 /// A resource list for a driver to read: a copy in the pool, freed
-/// when this goes. Null for an empty list.
-struct Handed(*mut u8);
+/// when this goes. `None` for an empty list.
+struct Handed(Option<crate::memory::pool::PoolBlock>);
 
 impl Handed {
     fn new(list: &[u8]) -> Option<Self> {
         if list.is_empty() {
-            return Some(Self(core::ptr::null_mut()));
+            return Some(Self(None));
         }
-        let block = crate::memory::pool::alloc(list.len(), super::TAG);
-        if block.is_null() {
-            return None;
-        }
+        let mut block = crate::memory::pool::PoolBlock::try_alloc(list.len(), super::TAG).ok()?;
         // SAFETY: a fresh block of the list's length.
-        unsafe { block.copy_from_nonoverlapping(list.as_ptr(), list.len()) };
-        Some(Self(block))
-    }
-}
-
-impl Drop for Handed {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            // SAFETY: pool block is uniquely owned and no longer referenced.
-            unsafe { crate::memory::pool::free_checked(self.0.cast()) };
+        unsafe {
+            block
+                .as_mut_ptr()
+                .copy_from_nonoverlapping(list.as_ptr(), list.len());
         }
+        Some(Self(Some(block)))
+    }
+
+    fn as_addr(&self) -> u64 {
+        self.0.as_ref().map_or(0, |b| b.as_ptr().addr() as u64)
     }
 }
 
@@ -1556,7 +1552,7 @@ fn start(eng: &EngineHeld, pdo: &Pdo) {
         );
     }
     kprintln!("pnp: {}: starting", found.instance);
-    let parameters = start_device_parameters(raw.0 as u64, translated.0 as u64);
+    let parameters = start_device_parameters(raw.as_addr(), translated.as_addr());
     // From here the device's drivers may register it with the runtime
     // power framework, as on Windows (`PnpStartDevice`).
     // SAFETY: `pdo` owns a live OB reference to the PDO.

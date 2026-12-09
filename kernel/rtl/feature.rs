@@ -59,10 +59,10 @@ pub(crate) unsafe extern "C" fn RtlRegisterFeatureConfigurationChangeNotificatio
     if callback.is_null() || registration.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    let handle = pool::alloc(size_of::<usize>(), TAG);
-    if handle.is_null() {
+    let Ok(handle_block) = pool::PoolBlock::try_alloc(size_of::<usize>(), TAG) else {
         return STATUS_INSUFFICIENT_RESOURCES;
-    }
+    };
+    let handle = handle_block.into_raw();
     if !change_stamp.is_null() {
         // SAFETY: caller guarantees non-null `change_stamp` points to 8 writable bytes.
         unsafe { change_stamp.write_unaligned(0) };
@@ -84,7 +84,7 @@ pub(crate) unsafe extern "C" fn RtlUnregisterFeatureConfigurationChangeNotificat
     }
     // SAFETY: per the contract, `registration` came from
     // `RtlRegisterFeatureConfigurationChangeNotification` and is uniquely owned.
-    unsafe { pool::free_checked(registration) };
+    drop(unsafe { pool::PoolBlock::adopt(registration.cast()) });
     STATUS_SUCCESS
 }
 
