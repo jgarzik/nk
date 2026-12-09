@@ -646,13 +646,13 @@ fn set_process_tls_information(
     let mut live_tebs: Vec<(usize, u64)> = Vec::new();
     for th_ref in &threads {
         let th = th_ref.as_ptr();
-        let state_slot = thread::object_field::<u8>(th, thread_layout::STATE);
+        let state_slot = thread::object_field!(th, thread_layout::STATE, u8);
         // SAFETY: `th_ref` keeps `th` alive for this `STATE` byte read.
         let state = unsafe { state_slot.read() };
-        let teb_slot = thread::object_field::<*mut TEB>(th, thread_layout::TEB);
+        let teb_slot = thread::object_field!(th, thread_layout::TEB, *mut TEB);
         // SAFETY: `th_ref` keeps `th` alive for this `TEB` pointer read.
         let teb = unsafe { teb_slot.read() };
-        let cid_slot = thread::object_field::<[u64; 2]>(th, thread_layout::CID);
+        let cid_slot = thread::object_field!(th, thread_layout::CID, [u64; 2]);
         // SAFETY: `th_ref` keeps `th` alive for this `CID` read.
         let tid = unsafe { cid_slot.read() }[1];
         if state != thread_layout::state::TERMINATED && !teb.is_null() {

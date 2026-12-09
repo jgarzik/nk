@@ -183,7 +183,11 @@ fn create_port_core(
         }
         None => (core::ptr::null_mut(), Vec::new(), 0, None),
     };
-    let start = crate::object::resolve_namespace_root(root, name.is_empty(), rq)?;
+    let start = crate::object::resolve_namespace_root(
+        nk_ntabi::ob::Handle::from_raw(root),
+        name.is_empty(),
+        rq,
+    )?;
     let parent_dir = crate::object::resolve_parent_dir_ref(start.as_ref(), &name);
     let explicit_copies = match explicit_sd.as_ref() {
         Some(o) => o.security_descriptor()?,

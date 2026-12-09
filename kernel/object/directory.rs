@@ -91,7 +91,11 @@ pub(crate) fn create_directory_object(
     );
     let (held, existed, granted) = match assigned_sd {
         Ok(sd_bytes) => {
-            let start = match super::resolve_namespace_root(root, name.is_empty(), rq) {
+            let start = match super::resolve_namespace_root(
+                nk_ntabi::ob::Handle::from_raw(root),
+                name.is_empty(),
+                rq,
+            ) {
                 Ok(start) => start,
                 Err(status) => {
                     directory_handle.write(Handle::NULL).ok();
@@ -99,7 +103,7 @@ pub(crate) fn create_directory_object(
                 }
             };
             let made = super::create_directory_with_sd_ref(
-                start.as_ref().map(|d| d.as_ptr().cast()),
+                start.as_ref(),
                 &name,
                 attributes & OBJ_PERMANENT != 0,
                 attributes & OBJ_OPENIF != 0,
@@ -530,7 +534,7 @@ pub(crate) fn create_symbolic_link_object(
         &object::SYMBOLIC_LINK_TYPE.generic_mapping_copy(),
         rq,
     )?;
-    let start = super::resolve_namespace_root(oa.root(), false, rq)?;
+    let start = super::resolve_namespace_root(oa.root_handle(), false, rq)?;
     let (pending_name, existed, granted) = match super::create_link_as(
         start.as_ref(),
         &name,

@@ -633,7 +633,11 @@ pub(crate) fn create_timer(
         &object::TIMER_TYPE.generic_mapping_copy(),
         rq,
     )?;
-    let start = crate::object::resolve_namespace_root(root, name.is_empty(), rq)?;
+    let start = crate::object::resolve_namespace_root(
+        nk_ntabi::ob::Handle::from_raw(root),
+        name.is_empty(),
+        rq,
+    )?;
     let t2_attrs = if timer_type == 0 {
         nk_executive::timer::NOTIFICATION
     } else {

@@ -54,7 +54,7 @@ fn no_such_silo(routine: &str, silo: usize) -> ! {
 
 /// The calling thread's `ETHREAD.Silo` (only in thread context).
 fn attached_for(cur: &thread::CurrentThread) -> *mut *mut c_void {
-    thread::object_field(cur.ptr(), thread_layout::SILO)
+    thread::object_field!(cur.ptr(), thread_layout::SILO)
 }
 
 /// The calling thread's `ETHREAD.Silo`.
@@ -90,8 +90,11 @@ pub(crate) unsafe extern "C" fn PsDetachSiloFromCurrentThread(previous: *mut c_v
 /// The calling thread's owning process's `EPROCESS.ServerSilo` (always null on
 /// NK). Anything else there is not NK's doing.
 fn process_server_silo(cur: &thread::CurrentThread, routine: &str) -> *mut c_void {
-    let proc_slot =
-        thread::object_field::<*mut super::process::Process>(cur.ptr(), thread_layout::PROCESS);
+    let proc_slot = thread::object_field!(
+        cur.ptr(),
+        thread_layout::PROCESS,
+        *mut super::process::Process
+    );
     // SAFETY: `cur` is the running thread; read its owning `Process` pointer.
     let proc_ptr = unsafe { proc_slot.read() };
     // SAFETY: the running thread's owning `Process` is live (`SafeBody`).

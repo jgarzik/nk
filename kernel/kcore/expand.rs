@@ -371,7 +371,7 @@ mod embedded_tests {
         unsafe { crate::io::irpinfo::IoGetStackLimits(&raw mut low, &raw mut high) };
         SEEN_LIMITS[0].store(low, Ordering::Relaxed);
         SEEN_LIMITS[1].store(high, Ordering::Relaxed);
-        let base = thread::object_field::<u64>(thread::current(), nk_ntabi::thread::STACK_BASE);
+        let base = thread::object_field!(thread::current(), nk_ntabi::thread::STACK_BASE, u64);
         // SAFETY: a field of the running thread's block.
         SEEN_BASE.store(unsafe { base.read() }, Ordering::Relaxed);
     }
@@ -488,7 +488,7 @@ mod embedded_tests {
     /// works and gives back the segment the unwind left behind.
     pub(crate) fn after_raise_test() -> Result<(), &'static str> {
         let own = thread::current_stacks().next();
-        let base = thread::object_field::<u64>(thread::current(), nk_ntabi::thread::STACK_BASE);
+        let base = thread::object_field!(thread::current(), nk_ntabi::thread::STACK_BASE, u64);
         // SAFETY: a field of the running thread's block.
         let base = unsafe { base.read() };
         if Some(thread::current_stack()) != own

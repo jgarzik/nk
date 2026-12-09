@@ -1752,7 +1752,7 @@ unsafe fn enroll_thread_irp(irp: *mut IRP, sync_iosb: Option<(usize, bool)>) {
     let thread_ref = unsafe { &*thread };
     thread_ref.with_irp_list(|head| {
         // SAFETY: `with_irp_list` holds `thread`'s IRP list lock and `entry` is unlinked.
-        unsafe { list_insert_tail(head, entry) };
+        unsafe { list_insert_tail(head.as_ptr(), entry) };
     });
 }
 
@@ -2209,6 +2209,7 @@ pub(crate) unsafe fn cancel_synchronous_irps(
     // SAFETY: `thread` is a live `Thread` object per caller contract.
     let thread_ref = unsafe { &*thread };
     thread_ref.with_irp_list(|head| {
+        let head = head.as_ptr();
         // SAFETY: `with_irp_list` guards `thread`'s `irp_list`.
         let mut at = unsafe { (*head).Flink };
         while !at.is_null() && at != head {
@@ -2875,6 +2876,7 @@ pub(crate) unsafe fn cancel_thread_irps(thread: *mut kcore::thread::Thread) {
     // SAFETY: `thread` is the live exiting `ETHREAD` per caller contract.
     let thread_ref = unsafe { &*thread };
     thread_ref.with_irp_list(|head| {
+        let head = head.as_ptr();
         // SAFETY: `with_irp_list` guards `thread`'s intrusive `irp_list`.
         let mut at = unsafe { (*head).Flink };
         while !at.is_null() && at != head {

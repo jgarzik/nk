@@ -1092,7 +1092,7 @@ fn on_stack(frame: u64) -> bool {
 fn dispatcher_for(
     frame: &Frame,
     handler: &FrameHandler,
-    context: *mut Context,
+    context: &mut Context,
     target: u64,
     scope_index: u32,
     interrupted: bool,
@@ -1194,7 +1194,7 @@ pub(crate) unsafe fn dispatch(
             let mut dispatcher = dispatcher_for(
                 &frame,
                 &handler,
-                &raw mut caller,
+                &mut caller,
                 0,
                 scope_index,
                 interrupted,
@@ -1306,7 +1306,7 @@ pub(crate) unsafe fn unwind(
             let mut dispatcher = dispatcher_for(
                 &frame,
                 &handler,
-                &raw mut current,
+                &mut current,
                 target_pc,
                 scope_index,
                 interrupted,

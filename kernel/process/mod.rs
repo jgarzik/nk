@@ -793,13 +793,13 @@ pub(crate) fn thread_information_test() -> Result<u32, &'static str> {
     // SAFETY: the referenced thread.
     let priority = |new: i32| unsafe { thread::KeSetPriorityThread(other.cast(), new) };
     let kept = || {
-        let prio_slot = thread::object_field::<u8>(other, PRIORITY);
+        let prio_slot = thread::object_field!(other, PRIORITY, u8);
         // SAFETY: `other` is kept alive by our reference; read its `PRIORITY` byte.
         let prio = unsafe { prio_slot.read() };
-        let base_slot = thread::object_field::<u8>(other, BASE_PRIORITY);
+        let base_slot = thread::object_field!(other, BASE_PRIORITY, u8);
         // SAFETY: `other` is kept alive by our reference; read its `BASE_PRIORITY` byte.
         let base = unsafe { base_slot.read() };
-        let sat_slot = thread::object_field::<i8>(other, SATURATION);
+        let sat_slot = thread::object_field!(other, SATURATION, i8);
         // SAFETY: `other` is kept alive by our reference; read its `SATURATION` byte.
         let sat = unsafe { sat_slot.read() };
         (prio, base, sat)
@@ -901,7 +901,7 @@ pub(crate) fn thread_information_test() -> Result<u32, &'static str> {
 fn cross_thread_flags(thread: &thread::Thread) -> &core::sync::atomic::AtomicU32 {
     // SAFETY: `thread` is a live `SafeBody` `Thread`; aligned 32-bit field.
     unsafe {
-        core::sync::atomic::AtomicU32::from_ptr(thread::object_field(
+        core::sync::atomic::AtomicU32::from_ptr(thread::object_field!(
             core::ptr::from_ref(thread).cast_mut(),
             nk_ntabi::thread::CROSS_THREAD_FLAGS,
         ))

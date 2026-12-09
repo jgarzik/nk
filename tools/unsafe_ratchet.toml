@@ -14,16 +14,16 @@ io_raw_deref_allowlist = [
 ]
 
 [production]
-interior_unsafe_fn = 925
-unsafe_stmts = 9640
-safe_fn_raw_ptr = 191
+interior_unsafe_fn = 924
+unsafe_stmts = 9639
+safe_fn_raw_ptr = 157
 unsafe_impl_send_sync = 58
 missing_invariants = 0
 per_the_contract_safe = 0
-per_the_contract_interior = 237
+per_the_contract_interior = 236
 mode_lowering = 0
 dot_body = 0
-provenance = 81
+provenance = 71
 ignored_user_params = 0
 atomics = 145
 seq_cst = 71
@@ -70,7 +70,7 @@ raw_resource_pushlock = 0
 [subsystems.arch]
 interior_unsafe_fn = 86
 unsafe_stmts = 394
-safe_fn_raw_ptr = 8
+safe_fn_raw_ptr = 6
 unsafe_impl_send_sync = 3
 missing_invariants = 0
 per_the_contract_safe = 0
@@ -286,14 +286,14 @@ raw_resource_pushlock = 0
 [subsystems.kcore]
 interior_unsafe_fn = 151
 unsafe_stmts = 1165
-safe_fn_raw_ptr = 19
+safe_fn_raw_ptr = 2
 unsafe_impl_send_sync = 5
 missing_invariants = 0
 per_the_contract_safe = 0
 per_the_contract_interior = 33
 mode_lowering = 0
 dot_body = 0
-provenance = 10
+provenance = 0
 ignored_user_params = 0
 atomics = 35
 seq_cst = 20
@@ -356,13 +356,13 @@ raw_handle_open = 0
 raw_resource_pushlock = 0
 
 [subsystems.object]
-interior_unsafe_fn = 77
-unsafe_stmts = 534
-safe_fn_raw_ptr = 16
+interior_unsafe_fn = 76
+unsafe_stmts = 533
+safe_fn_raw_ptr = 1
 unsafe_impl_send_sync = 13
 missing_invariants = 0
 per_the_contract_safe = 0
-per_the_contract_interior = 36
+per_the_contract_interior = 35
 mode_lowering = 0
 dot_body = 0
 provenance = 0

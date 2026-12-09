@@ -67,6 +67,43 @@ use nk_ntabi::thread as layout;
 /// What a thread runs.
 pub(crate) type Entry = fn(argument: usize);
 
+/// Pointer to a field at byte `offset` inside a thread's Windows-shaped block.
+macro_rules! object_field {
+    ($thread:expr, $offset:expr $(,)?) => {
+        ($thread).wrapping_byte_add($offset).cast()
+    };
+    ($thread:expr, $offset:expr, $ty:ty $(,)?) => {
+        ($thread).wrapping_byte_add($offset).cast::<$ty>()
+    };
+}
+pub(crate) use object_field;
+
+macro_rules! link_of {
+    ($thread:expr) => {
+        object_field!($thread, layout::WAIT_LIST_ENTRY, ListEntry)
+    };
+}
+
+macro_rules! thread_of {
+    ($link:expr) => {{
+        let link: *mut ListEntry = $link;
+        link.wrapping_byte_sub(layout::WAIT_LIST_ENTRY)
+            .cast::<Thread>()
+    }};
+}
+
+/// Guarded pointer to a thread's intrusive IRP list sentinel head
+/// (`IRP.ThreadListEntry`), passed into [`Thread::with_irp_list`] while its
+/// `Rank::ThreadIrps` spin lock is held.
+pub(crate) struct IrpListHead(*mut nk_ntabi::ke::LIST_ENTRY);
+
+impl IrpListHead {
+    #[inline]
+    pub(crate) fn as_ptr(&self) -> *mut nk_ntabi::ke::LIST_ENTRY {
+        self.0
+    }
+}
+
 /// The priority of an ordinary system thread, as on Windows.
 pub(crate) const NORMAL_PRIORITY: u8 = 8;
 
@@ -861,9 +898,9 @@ impl Thread {
 
     /// Run `f` with this thread's intrusive IRP list sentinel head
     /// (`IRP.ThreadListEntry`) while holding its `Rank::ThreadIrps` spin lock.
-    pub(crate) fn with_irp_list<R>(&self, f: impl FnOnce(*mut nk_ntabi::ke::LIST_ENTRY) -> R) -> R {
+    pub(crate) fn with_irp_list<R>(&self, f: impl FnOnce(IrpListHead) -> R) -> R {
         let guard = self.irp_list.lock();
-        f(guard.as_ptr())
+        f(IrpListHead(guard.as_ptr()))
     }
 
     /// Read `KTHREAD.CombinedApcDisable` (`KernelApcDisable | (SpecialApcDisable << 16)`)
@@ -1166,19 +1203,6 @@ pub(crate) fn uncounted_storage() -> (usize, usize, u64) {
     )
 }
 
-/// A field of the thread's Windows-shaped block.
-fn field<T>(thread: *mut Thread, offset: usize) -> *mut T {
-    thread.wrapping_byte_add(offset).cast()
-}
-
-fn link_of(thread: *mut Thread) -> *mut ListEntry {
-    field(thread, layout::WAIT_LIST_ENTRY)
-}
-
-fn thread_of(link: *mut ListEntry) -> *mut Thread {
-    link.wrapping_byte_sub(layout::WAIT_LIST_ENTRY).cast()
-}
-
 /// The thread's priority, where Windows keeps it. Another thread may
 /// change it at any moment (`set_priority`), so it is only ever read
 /// and written whole.
@@ -1187,7 +1211,7 @@ fn thread_of(link: *mut ListEntry) -> *mut Thread {
 /// `thread` is a live thread.
 unsafe fn priority_of<'a>(thread: *mut Thread) -> &'a AtomicU8 {
     // SAFETY: per the contract: a byte of the thread's block.
-    unsafe { AtomicU8::from_ptr(field(thread, layout::PRIORITY)) }
+    unsafe { AtomicU8::from_ptr(object_field!(thread, layout::PRIORITY)) }
 }
 
 /// # Safety
@@ -1205,7 +1229,7 @@ unsafe fn priority(thread: *mut Thread) -> u8 {
 /// `thread` is a live thread.
 unsafe fn next_processor<'a>(thread: *mut Thread) -> &'a AtomicU32 {
     // SAFETY: per the contract: an aligned field of the thread's block.
-    unsafe { AtomicU32::from_ptr(field(thread, layout::NEXT_PROCESSOR)) }
+    unsafe { AtomicU32::from_ptr(object_field!(thread, layout::NEXT_PROCESSOR)) }
 }
 
 /// Put `thread` on `ready`, the queues of processor `processor`, at
@@ -1240,7 +1264,7 @@ unsafe fn enqueue(
     let level = unsafe { priority(thread) };
     th.queued_at.set(ready, level);
     // SAFETY: `thread` is live and unlinked; `ready` lock is held.
-    unsafe { ready.queues.insert(link_of(thread), level, front) };
+    unsafe { ready.queues.insert(link_of!(thread), level, front) };
     level
 }
 
@@ -1251,7 +1275,7 @@ unsafe fn enqueue(
 unsafe fn dequeue(ready: &mut ReadyQueues, floor: u8) -> Option<*mut Thread> {
     // SAFETY: `ready` is locked and every queued thread is live.
     let (link, _) = unsafe { ready.take(floor) }?;
-    let thread = thread_of(link);
+    let thread = thread_of!(link);
     // SAFETY: `thread` was just popped from `ready` and is live.
     // SeqCst: pairs with `apply_priority`'s load(queued_on) Dekker check.
     unsafe { (*thread).queued_on.store(0, Ordering::SeqCst) };
@@ -1263,10 +1287,10 @@ unsafe fn dequeue(ready: &mut ReadyQueues, floor: u8) -> Option<*mut Thread> {
 unsafe fn set_state(thread: *mut Thread, state: u8) {
     // SAFETY: `thread` is live; other processors read `STATE` atomically
     // (`ke::apc`), and `Release` publishes `next_processor` before `RUNNING`.
-    let state_slot = unsafe { AtomicU8::from_ptr(field(thread, layout::STATE)) };
+    let state_slot = unsafe { AtomicU8::from_ptr(object_field!(thread, layout::STATE)) };
     state_slot.store(state, Ordering::Release);
     // SAFETY: `thread` is live; `RUNNING` is an interior-mutable byte field.
-    let running_slot = unsafe { AtomicU8::from_ptr(field(thread, layout::RUNNING)) };
+    let running_slot = unsafe { AtomicU8::from_ptr(object_field!(thread, layout::RUNNING)) };
     running_slot.store(u8::from(state == layout::state::RUNNING), Ordering::Relaxed);
 }
 
@@ -1431,7 +1455,7 @@ pub(crate) fn previous_mode() -> crate::syscall::capture::PreviousMode {
     }
     // SAFETY: `me` is the running thread; only this thread reads or
     // modifies its own `PreviousMode`.
-    let raw = unsafe { field::<i8>(me, layout::PREVIOUS_MODE).read() };
+    let raw = unsafe { object_field!(me, layout::PREVIOUS_MODE, i8).read() };
     crate::syscall::capture::PreviousMode::from_raw(raw)
 }
 
@@ -1450,7 +1474,7 @@ pub(crate) unsafe fn set_previous_mode(
     if me.is_null() {
         return crate::syscall::capture::PreviousMode::Kernel;
     }
-    let slot = field::<i8>(me, layout::PREVIOUS_MODE);
+    let slot = object_field!(me, layout::PREVIOUS_MODE, i8);
     // SAFETY: `me` is the running thread; only this thread reads its own `PreviousMode`.
     let old = crate::syscall::capture::PreviousMode::from_raw(unsafe { slot.read() });
     // SAFETY: `me` is the running thread; only this thread writes its own `PreviousMode`.
@@ -1740,11 +1764,11 @@ pub(crate) fn segments_in_use() -> usize {
 /// `me` is the running thread, at `DISPATCH_LEVEL`.
 unsafe fn publish_stack(me: *mut Thread, stack: StackBounds) {
     // SAFETY: `me` is the running thread at `DISPATCH_LEVEL`.
-    unsafe { field::<u64>(me, layout::INITIAL_STACK).write(stack.top) };
+    unsafe { object_field!(me, layout::INITIAL_STACK, u64).write(stack.top) };
     // SAFETY: `me` is the running thread at `DISPATCH_LEVEL`.
-    unsafe { field::<u64>(me, layout::STACK_BASE).write(stack.top) };
+    unsafe { object_field!(me, layout::STACK_BASE, u64).write(stack.top) };
     // SAFETY: `me` is the running thread at `DISPATCH_LEVEL`.
-    unsafe { field::<u64>(me, layout::STACK_LIMIT).write(stack.base) };
+    unsafe { object_field!(me, layout::STACK_LIMIT, u64).write(stack.base) };
     // SAFETY: `stack` is the running thread's live kernel stack.
     unsafe { arch::set_kernel_stack(stack) };
 }
@@ -1851,7 +1875,7 @@ fn allocate(
             // SAFETY: `thread` is exclusively owned unpublished `Thread` storage.
             unsafe { super::mutex::init_thread(thread) };
             // SAFETY: `thread` is exclusively owned unpublished `Thread` storage.
-            unsafe { field::<u8>(thread, 0).write(layout::THREAD_OBJECT) };
+            unsafe { object_field!(thread, 0, u8).write(layout::THREAD_OBJECT) };
             // SAFETY: `th` is exclusively owned unpublished `Thread` storage.
             unsafe {
                 th.field_ptr(layout::field::INITIAL_STACK)
@@ -1893,7 +1917,7 @@ fn allocate(
             let tid = crate::process::process::new_thread_id();
             // SAFETY: `thread` is exclusively owned unpublished `Thread` storage.
             unsafe {
-                field::<[u64; 2]>(thread, layout::CID)
+                object_field!(thread, layout::CID, [u64; 2])
                     .write([nk_ntabi::process::SYSTEM_PROCESS_ID, tid]);
             }
             th.atomic_u8(layout::field::STATE)
@@ -2605,7 +2629,7 @@ fn new_thread_in_group(
     unsafe { thread_ref.stack.get().write(Some(stack)) };
     // SAFETY: `thread` is exclusively owned unpublished `Thread` storage.
     unsafe {
-        field::<u64>(thread, layout::START_ADDRESS).write(entry as *const () as usize as u64);
+        object_field!(thread, layout::START_ADDRESS, u64).write(entry as *const () as usize as u64);
     }
     thread_ref.set_affinity_fields(clamped);
     thread_ref.set_user_affinity_fields(clamped);
@@ -2616,7 +2640,7 @@ fn new_thread_in_group(
         .unwrap_or((clamped.group, 0));
     thread_ref.set_user_ideal_processor_number(ideal_group, ideal_num);
     // SAFETY: `thread` is exclusively owned unpublished `Thread` storage.
-    unsafe { field::<u64>(thread, layout::KERNEL_STACK).write(initial_sp) };
+    unsafe { object_field!(thread, layout::KERNEL_STACK, u64).write(initial_sp) };
     crate::testhooks::note_thread_created(counted);
     Ok(thread)
 }
@@ -2744,7 +2768,7 @@ fn steal() -> Option<*mut Thread> {
         let mut ready = dispatcher.ready.lock();
         let affinity_matches = |link| {
             // SAFETY: queued threads are live and their affinity belongs to `ready`.
-            let ga = unsafe { &*thread_of(link) }.affinity();
+            let ga = unsafe { &*thread_of!(link) }.affinity();
             ga.group == my_group && (ga.mask & my_bit) != 0
         };
         // SAFETY: queued threads are live while `dispatcher.ready` is locked.
@@ -2754,7 +2778,7 @@ fn steal() -> Option<*mut Thread> {
         };
         // SAFETY: `link` was just returned by `first_where` under `ready`.
         unsafe { ready.queues.remove(link, level) };
-        let thread = thread_of(link);
+        let thread = thread_of!(link);
         // SAFETY: `thread` was just removed from `ready` and is live.
         // SeqCst: pairs with `apply_priority`'s load(queued_on) Dekker check.
         unsafe { (*thread).queued_on.store(0, Ordering::SeqCst) };
@@ -2766,19 +2790,13 @@ fn steal() -> Option<*mut Thread> {
     None
 }
 
-/// A field of the thread's Windows-shaped block, for the modules that
-/// keep their own facts there.
-pub(crate) fn object_field<T>(thread: *mut Thread, offset: usize) -> *mut T {
-    field(thread, offset)
-}
-
 /// Record what the thread's wait returned, where Windows keeps it.
 ///
 /// # Safety
 /// `thread` is the running thread.
 pub(crate) unsafe fn set_wait_status(thread: *mut Thread, status: u32) {
     // SAFETY: per the contract.
-    unsafe { field::<u64>(thread, layout::WAIT_STATUS).write(u64::from(status)) };
+    unsafe { object_field!(thread, layout::WAIT_STATUS, u64).write(u64::from(status)) };
 }
 
 /// Chain `thread`, just claimed asleep, in front of `next`.
@@ -2926,7 +2944,7 @@ fn age_starved_ready(dispatcher: &Dispatcher) {
         let ready = dispatcher.ready.lock();
         let predicate = |link| {
             // SAFETY: queued threads are live under `dispatcher.ready`.
-            let t = unsafe { &*thread_of(link) };
+            let t = unsafe { &*thread_of!(link) };
             let level = *t.queued_at.get(&ready);
             if level == 0 || level >= 15 {
                 return false;
@@ -2938,7 +2956,7 @@ fn age_starved_ready(dispatcher: &Dispatcher) {
         let found = unsafe { ready.queues.first_where(predicate) };
         found.and_then(|(link, _)| {
             // SAFETY: `link` came from a live queued thread under `dispatcher.ready`.
-            unsafe { object::object::ObRef::<Thread>::try_new_typed(thread_of(link)) }
+            unsafe { object::object::ObRef::<Thread>::try_new_typed(thread_of!(link)) }
         })
     };
     if let Some(tref) = candidate {
@@ -3197,11 +3215,21 @@ unsafe fn switch_to(me: *mut Thread, next: *mut Thread) {
     unsafe { arch::set_kernel_stack(next_stack) };
     // SAFETY: `me` is the live departing thread.
     let old_proc = unsafe {
-        field::<*mut crate::process::process::Process>(me, layout::APC_STATE_PROCESS).read()
+        object_field!(
+            me,
+            layout::APC_STATE_PROCESS,
+            *mut crate::process::process::Process
+        )
+        .read()
     };
     // SAFETY: `next` is the live incoming thread.
     let new_proc = unsafe {
-        field::<*mut crate::process::process::Process>(next, layout::APC_STATE_PROCESS).read()
+        object_field!(
+            next,
+            layout::APC_STATE_PROCESS,
+            *mut crate::process::process::Process
+        )
+        .read()
     };
     if old_proc != new_proc {
         // SAFETY: `new_proc` is `next`'s live owning `Process`.
@@ -3210,9 +3238,9 @@ unsafe fn switch_to(me: *mut Thread, next: *mut Thread) {
         unsafe { arch::switch_address_space(root) };
     }
     // SAFETY: `me` is the live departing thread.
-    let old_teb = unsafe { field::<u64>(me, layout::TEB).read() };
+    let old_teb = unsafe { object_field!(me, layout::TEB, u64).read() };
     // SAFETY: `next` is the live incoming thread.
-    let new_teb = unsafe { field::<u64>(next, layout::TEB).read() };
+    let new_teb = unsafe { object_field!(next, layout::TEB, u64).read() };
     // Always reload when switching to (or away from) a user thread: Ring 3
     // can zero its own GS/TPIDR_EL0 base, so `old_teb == new_teb` does not
     // guarantee the hardware register still holds `new_teb`.
@@ -3222,16 +3250,16 @@ unsafe fn switch_to(me: *mut Thread, next: *mut Thread) {
     dispatcher.previous.store(me, Ordering::Release);
     dispatcher.switches.fetch_add(1, Ordering::Relaxed);
     // SAFETY: `me` is live and its `StateSaveArea` was initialized at allocation.
-    let save_area = unsafe { field::<*mut u8>(me, layout::STATE_SAVE_AREA).read() };
+    let save_area = unsafe { object_field!(me, layout::STATE_SAVE_AREA, *mut u8).read() };
     // SAFETY: `save_area` is `me`'s aligned XSTATE save buffer.
     unsafe { arch::xstate_save(save_area) };
     // SAFETY: `next` is live and its saved kernel stack pointer is valid.
-    let next_sp = unsafe { field::<u64>(next, layout::KERNEL_STACK).read() };
+    let next_sp = unsafe { object_field!(next, layout::KERNEL_STACK, u64).read() };
     // SAFETY: switching from `me`'s kernel stack to `next_sp` with interrupts masked.
-    unsafe { arch::context_switch(field(me, layout::KERNEL_STACK), next_sp) };
+    unsafe { arch::context_switch(object_field!(me, layout::KERNEL_STACK), next_sp) };
     // Running again, on whatever processor took this thread.
     // SAFETY: `me` is live and its `StateSaveArea` was initialized at allocation.
-    let restore_area = unsafe { field::<*mut u8>(me, layout::STATE_SAVE_AREA).read() };
+    let restore_area = unsafe { object_field!(me, layout::STATE_SAVE_AREA, *mut u8).read() };
     // SAFETY: `restore_area` is `me`'s aligned XSTATE save buffer.
     unsafe { arch::xstate_restore(restore_area) };
     arch::interrupts_restore(saved);
@@ -3347,8 +3375,12 @@ pub(crate) unsafe extern "C" fn deleted(body: *mut core::ffi::c_void) {
         // SAFETY: `body` is a live `Thread` object being torn down by its delete procedure.
         unsafe { crate::security::impersonate::thread_deleted(body) };
         // SAFETY: `thread` is exclusively owned during teardown.
-        let tid = unsafe { field::<[u64; 2]>(thread, layout::CID).read() }[1];
-        let proc_slot = field::<*mut crate::process::process::Process>(thread, layout::PROCESS);
+        let tid = unsafe { object_field!(thread, layout::CID, [u64; 2]).read() }[1];
+        let proc_slot = object_field!(
+            thread,
+            layout::PROCESS,
+            *mut crate::process::process::Process
+        );
         // SAFETY: `thread` is exclusively owned during teardown.
         let proc_ptr = unsafe { proc_slot.read() };
         // SAFETY: `thread` is exclusively owned during teardown.
@@ -3372,7 +3404,7 @@ pub(crate) unsafe extern "C" fn deleted(body: *mut core::ffi::c_void) {
 /// Where a new thread begins.
 extern "C" fn start() -> ! {
     // SAFETY: `current()` is a live thread whose `StateSaveArea` was initialized at allocation.
-    let save_area = unsafe { field::<*mut u8>(current(), layout::STATE_SAVE_AREA).read() };
+    let save_area = unsafe { object_field!(current(), layout::STATE_SAVE_AREA, *mut u8).read() };
     // SAFETY: `save_area` is this thread's aligned XSTATE save buffer.
     unsafe { arch::xstate_restore(save_area) };
     // `switch_to` masked interrupts across the context switch; unmask now that
@@ -3800,10 +3832,10 @@ unsafe fn apply_priority(thread: *mut Thread, old: u8, new: u8) {
                 let level = unsafe { *(*thread).queued_at.get(&ready) };
                 if level != new {
                     // SAFETY: `thread` is live on `ready.queues` at `level`.
-                    unsafe { ready.queues.remove(link_of(thread), level) };
+                    unsafe { ready.queues.remove(link_of!(thread), level) };
                     thread_ref.queued_at.set(&mut ready, new);
                     // SAFETY: `thread` is live and unlinked under `ready`.
-                    unsafe { ready.queues.insert(link_of(thread), new, false) };
+                    unsafe { ready.queues.insert(link_of!(thread), new, false) };
                 }
             }
         }

@@ -2421,7 +2421,7 @@ pub(crate) fn probe_and_lock_user_pin(
 fn try_grow_user_stack(page: u64, vad: Vad, inner: &mut AddressSpaceInner) -> Option<UserFault> {
     let me = thread::CurrentThread::get()?.ptr();
     // SAFETY: `me` is the running thread.
-    let teb = unsafe { thread::object_field::<u64>(me, thread_layout::TEB).read() };
+    let teb = unsafe { thread::object_field!(me, thread_layout::TEB, u64).read() };
     if teb == 0 || teb >= USER_PROBE_VA {
         return None;
     }

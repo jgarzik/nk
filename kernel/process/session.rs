@@ -580,7 +580,11 @@ pub(crate) fn open_session(
                 return Err(nk_ntabi::nt_err!(STATUS_OBJECT_NAME_NOT_FOUND));
             }
             let sid = parse_session_id_from_name(&wide).ok_or(STATUS_OBJECT_NAME_NOT_FOUND)?;
-            let start = crate::object::resolve_namespace_root(root, false, rq)?;
+            let start = crate::object::resolve_namespace_root(
+                nk_ntabi::ob::Handle::from_raw(root),
+                false,
+                rq,
+            )?;
             let leaf = crate::object::leaf(&wide);
             let obj = crate::object::object::create_named_in_place(
                 leaf,

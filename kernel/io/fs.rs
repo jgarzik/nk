@@ -709,9 +709,10 @@ unsafe fn load_file_system(cdo: *mut DEVICE_OBJECT) -> NTSTATUS {
 /// Read the running thread's `ETHREAD.TopLevelIrp`.
 pub(crate) fn top_level_irp() -> *mut IRP {
     kcore::thread::with_running_thread(|t| {
-        let slot = kcore::thread::object_field::<*mut IRP>(
+        let slot = kcore::thread::object_field!(
             core::ptr::from_ref(t).cast_mut(),
             TOP_LEVEL_IRP,
+            *mut IRP
         );
         // SAFETY: a field of the running thread's block.
         unsafe { slot.read() }
@@ -724,7 +725,7 @@ pub(crate) fn top_level_irp() -> *mut IRP {
 pub(crate) fn set_top_level_irp(sentinel: usize) {
     let _ = kcore::thread::with_running_thread(|t| {
         let slot =
-            kcore::thread::object_field::<usize>(core::ptr::from_ref(t).cast_mut(), TOP_LEVEL_IRP);
+            kcore::thread::object_field!(core::ptr::from_ref(t).cast_mut(), TOP_LEVEL_IRP, usize);
         // SAFETY: a field of the running thread's block.
         unsafe { slot.write(sentinel) };
     });
@@ -744,9 +745,10 @@ pub(crate) extern "C" fn IoGetTopLevelIrp() -> *mut IRP {
 #[deprecated(note = "NT export shim; interior code must call `io::fs::set_top_level_irp`")]
 pub(crate) unsafe extern "C" fn IoSetTopLevelIrp(value: *mut IRP) {
     let _ = kcore::thread::with_running_thread(|t| {
-        let slot = kcore::thread::object_field::<*mut IRP>(
+        let slot = kcore::thread::object_field!(
             core::ptr::from_ref(t).cast_mut(),
             TOP_LEVEL_IRP,
+            *mut IRP
         );
         // SAFETY: a field of the running thread's block.
         unsafe { slot.write(value) };
@@ -762,7 +764,7 @@ pub(crate) unsafe extern "C" fn IoSetTopLevelIrp(value: *mut IRP) {
 pub(crate) unsafe extern "C" fn IoGetDeviceToVerify(
     thread: *mut kcore::thread::Thread,
 ) -> *mut DEVICE_OBJECT {
-    let slot = kcore::thread::object_field::<*mut DEVICE_OBJECT>(thread, DEVICE_TO_VERIFY);
+    let slot = kcore::thread::object_field!(thread, DEVICE_TO_VERIFY, *mut DEVICE_OBJECT);
     // SAFETY: per the contract.
     unsafe { slot.read() }
 }
@@ -775,7 +777,7 @@ pub(crate) unsafe extern "C" fn IoSetDeviceToVerify(
     thread: *mut kcore::thread::Thread,
     device: *mut DEVICE_OBJECT,
 ) {
-    let slot = kcore::thread::object_field::<*mut DEVICE_OBJECT>(thread, DEVICE_TO_VERIFY);
+    let slot = kcore::thread::object_field!(thread, DEVICE_TO_VERIFY, *mut DEVICE_OBJECT);
     // SAFETY: per the contract.
     unsafe { slot.write(device) };
 }
@@ -786,7 +788,7 @@ pub(crate) unsafe extern "C" fn IoSetDeviceToVerify(
 /// # Safety
 /// `thread` is a live thread.
 pub(crate) unsafe extern "C" fn IoIsSystemThread(thread: *mut kcore::thread::Thread) -> u8 {
-    let flags = kcore::thread::object_field::<u32>(thread, MISC_FLAGS);
+    let flags = kcore::thread::object_field!(thread, MISC_FLAGS, u32);
     // SAFETY: per the contract.
     u8::from(unsafe { flags.read() } & MISC_FLAG_SYSTEM_THREAD != 0)
 }

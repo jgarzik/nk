@@ -131,16 +131,21 @@ impl Table {
 }
 
 /// The timer a table link belongs to.
-fn timer_of(link: *mut ListEntry) -> *mut KTIMER {
-    link.wrapping_byte_sub(offset_of!(KTIMER, TimerListEntry))
-        .cast()
+macro_rules! timer_of {
+    ($link:expr) => {{
+        let link: *mut ListEntry = $link;
+        link.wrapping_byte_sub(offset_of!(KTIMER, TimerListEntry))
+            .cast::<KTIMER>()
+    }};
 }
 
-fn link_of(timer: *mut KTIMER) -> *mut ListEntry {
-    const { assert!(size_of::<ListEntry>() == size_of::<LIST_ENTRY>()) };
-    timer
-        .wrapping_byte_add(offset_of!(KTIMER, TimerListEntry))
-        .cast()
+macro_rules! link_of {
+    ($timer:expr) => {{
+        const { assert!(size_of::<ListEntry>() == size_of::<LIST_ENTRY>()) };
+        ($timer)
+            .wrapping_byte_add(offset_of!(KTIMER, TimerListEntry))
+            .cast::<ListEntry>()
+    }};
 }
 
 /// The due time of a listed timer, given its link.
@@ -148,7 +153,7 @@ fn link_of(timer: *mut KTIMER) -> *mut ListEntry {
 /// # Safety
 /// `link` must point to the `TimerListEntry` field of a live `KTIMER`.
 unsafe fn due_of(link: *mut ListEntry) -> u64 {
-    let due_slot = timer_of(link)
+    let due_slot = timer_of!(link)
         .wrapping_byte_add(offset_of!(KTIMER, DueTime))
         .cast::<u64>();
     // SAFETY: caller guarantees `link` points to `TimerListEntry` of a live `KTIMER`.
@@ -211,7 +216,7 @@ unsafe fn withdraw(timer: *mut KTIMER) -> bool {
         unsafe { due_of(l) }
     };
     // SAFETY: `timer` is listed in `buckets` and `buckets` lock is held.
-    let earliest = unsafe { buckets.remove(link_of(timer), due, due_fn) };
+    let earliest = unsafe { buckets.remove(link_of!(timer), due, due_fn) };
     table.earliest[timer_hand(due)].store(earliest, Ordering::Release);
     flags.fetch_and(!TIMER_INSERTED, Ordering::Release);
     true
@@ -246,7 +251,7 @@ unsafe fn insert(table: &Table, buckets: &mut TimerBuckets, timer: *mut KTIMER, 
         unsafe { due_of(l) }
     };
     // SAFETY: `timer` is unlinked and stays valid while in `buckets`.
-    let earliest = unsafe { buckets.insert(link_of(timer), due, due_fn) };
+    let earliest = unsafe { buckets.insert(link_of!(timer), due, due_fn) };
     table.earliest[timer_hand(due)].store(earliest, Ordering::Release);
     // SAFETY: `timer` is live and stays valid while listed.
     let flags = unsafe { misc_flags(timer) };
@@ -315,7 +320,7 @@ unsafe extern "C" fn expire(_: *mut KDPC, _: *mut c_void, _: *mut c_void, _: *mu
                     break;
                 };
                 table.earliest[hand].store(earliest, Ordering::Release);
-                let timer = timer_of(link);
+                let timer = timer_of!(link);
                 let dpc_slot = timer
                     .wrapping_byte_add(offset_of!(KTIMER, Dpc))
                     .cast::<*mut KDPC>();
@@ -573,7 +578,7 @@ pub(crate) fn check_range_unused(base: u64, end: u64) -> usize {
         };
         let buckets = table.buckets.lock();
         let mut visit = |link| {
-            let timer = timer_of(link);
+            let timer = timer_of!(link);
             let dpc_slot = timer
                 .wrapping_byte_add(offset_of!(KTIMER, Dpc))
                 .cast::<*mut KDPC>();

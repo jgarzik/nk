@@ -662,6 +662,12 @@ impl CapturedObjectAttributes {
         self.root
     }
 
+    /// Captured `RootDirectory` handle value as a typed [`Handle`].
+    #[inline]
+    pub(crate) fn root_handle(&self) -> nk_ntabi::ob::Handle {
+        nk_ntabi::ob::Handle::from_raw(self.root)
+    }
+
     /// Borrow the captured `ObjectName` UTF-16 slice, if present.
     #[inline]
     pub(crate) fn name(&self) -> Option<&[u16]> {

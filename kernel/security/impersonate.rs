@@ -75,14 +75,14 @@ struct RawImpersonation {
 }
 
 fn client_security(thread: &Thread) -> *mut usize {
-    thread::object_field(core::ptr::from_ref(thread).cast_mut(), CLIENT_SECURITY)
+    thread::object_field!(core::ptr::from_ref(thread).cast_mut(), CLIENT_SECURITY)
 }
 
 fn flags(thread: &Thread) -> &AtomicU32 {
     // SAFETY: `thread` is a live `SafeBody` `Thread`; `CROSS_THREAD_FLAGS` is
     // an aligned 32-bit interior-mutable field updated only by atomics.
     unsafe {
-        AtomicU32::from_ptr(thread::object_field(
+        AtomicU32::from_ptr(thread::object_field!(
             core::ptr::from_ref(thread).cast_mut(),
             CROSS_THREAD_FLAGS,
         ))

@@ -112,9 +112,13 @@ fn create_event_core(
     );
     let (held, existed, granted) = match assigned_sd {
         Ok(sd_bytes) => {
-            let start = super::resolve_namespace_root(root, name.is_empty(), rq)?;
+            let start = super::resolve_namespace_root(
+                nk_ntabi::ob::Handle::from_raw(root),
+                name.is_empty(),
+                rq,
+            )?;
             let made = super::create_event_with_sd_ref(
-                start.as_ref().map(|d| d.as_ptr().cast()),
+                start.as_ref(),
                 &name,
                 attributes & OBJ_PERMANENT != 0,
                 attributes & OBJ_EXCLUSIVE != 0,
@@ -479,7 +483,8 @@ pub(crate) fn create_mutant(
         }
         Err(st) => return Err(st.into()),
     };
-    let start = super::resolve_namespace_root(root, name.is_empty(), rq)?;
+    let start =
+        super::resolve_namespace_root(nk_ntabi::ob::Handle::from_raw(root), name.is_empty(), rq)?;
     let leaf_name = super::leaf(&name);
     let body = if name.is_empty() {
         object::create(&object::MUTANT_TYPE, size_of::<nk_ntabi::ke::KMUTANT>())
@@ -520,7 +525,7 @@ pub(crate) fn create_mutant(
         // `OBJ_OPENIF` match name-pinned through access check and handle open.
         match unsafe {
             super::insert_named_ref(
-                start.as_ref().map(|d| d.as_ptr().cast()),
+                start.as_ref(),
                 &name,
                 created.as_ptr().cast(),
                 &object::MUTANT_TYPE,
@@ -727,7 +732,8 @@ pub(crate) fn create_semaphore(
         }
         Err(st) => return Err(st.into()),
     };
-    let start = super::resolve_namespace_root(root, name.is_empty(), rq)?;
+    let start =
+        super::resolve_namespace_root(nk_ntabi::ob::Handle::from_raw(root), name.is_empty(), rq)?;
     let leaf_name = super::leaf(&name);
     let body = if name.is_empty() {
         object::create(

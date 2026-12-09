@@ -389,7 +389,8 @@ pub(crate) fn create_io_completion(
     }
 
     let inserted = if !name.is_empty() {
-        let start = crate::object::resolve_namespace_root(root, false, rq)?;
+        let start =
+            crate::object::resolve_namespace_root(nk_ntabi::ob::Handle::from_raw(root), false, rq)?;
         let permanent = (attrs & OBJ_PERMANENT) != 0;
         let open_if = (attrs & OBJ_OPENIF) != 0;
         crate::object::insert_named_typed(start.as_ref(), &name, held, permanent, open_if, rq)?

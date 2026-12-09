@@ -499,18 +499,18 @@ pub(crate) unsafe extern "C" fn KeRemoveQueue(
         match step {
             Step::Entry(entry) => return entry,
             Step::Abandoned => {
-                return core::ptr::without_provenance_mut(STATUS_ABANDONED_WAIT_0 as usize);
+                return status_sentinel(STATUS_ABANDONED_WAIT_0);
             }
             Step::Wait => {}
         }
         let step_timeout = match (raw_timeout, abs_deadline_interrupt) {
             (None, _) => None,
-            (Some(0), _) => return core::ptr::without_provenance_mut(STATUS_TIMEOUT as usize),
+            (Some(0), _) => return status_sentinel(STATUS_TIMEOUT),
             (Some(v), None) => Some(v), // absolute system time
             (Some(_), Some(due)) => {
                 let now = time::interrupt_time();
                 if now >= due {
-                    return core::ptr::without_provenance_mut(STATUS_TIMEOUT as usize);
+                    return status_sentinel(STATUS_TIMEOUT);
                 }
                 let rem = (due - now).min(i64::MAX as u64) as i64;
                 Some(-rem)
@@ -526,16 +526,23 @@ pub(crate) unsafe extern "C" fn KeRemoveQueue(
             )
         };
         if st == wait::STATUS_TIMEOUT {
-            return core::ptr::without_provenance_mut(STATUS_TIMEOUT as usize);
+            return status_sentinel(STATUS_TIMEOUT);
         }
         if st == STATUS_USER_APC as u32 || (wait_mode != KERNEL_MODE && st == STATUS_ALERTED as u32)
         {
-            return core::ptr::without_provenance_mut(STATUS_USER_APC as usize);
+            return status_sentinel(STATUS_USER_APC);
         }
         if st == STATUS_ABANDONED_WAIT_0 as u32 {
-            return core::ptr::without_provenance_mut(STATUS_ABANDONED_WAIT_0 as usize);
+            return status_sentinel(STATUS_ABANDONED_WAIT_0);
         }
     }
+}
+
+/// Encode a status sentinel (`STATUS_TIMEOUT`, `STATUS_USER_APC`,
+/// `STATUS_ABANDONED_WAIT_0`) as the NT `KeRemoveQueue` return pointer.
+#[inline]
+fn status_sentinel(status: i32) -> *mut LIST_ENTRY {
+    crate::syscall::capture::UserVa::from_usize(usize::try_from(status).unwrap_or(0)).as_mut_ptr()
 }
 
 /// [`KeReadStateQueue`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-kereadstatequeue):

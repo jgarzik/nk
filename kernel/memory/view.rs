@@ -2517,7 +2517,7 @@ pub(crate) fn create_section(
 
     // Resolve optional namespace root directory before allocating the section.
     let ns_root = if !name.is_empty() {
-        crate::object::resolve_namespace_root(root, false, rq)?
+        crate::object::resolve_namespace_root(nk_ntabi::ob::Handle::from_raw(root), false, rq)?
     } else {
         None
     };

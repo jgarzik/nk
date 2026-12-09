@@ -489,7 +489,7 @@ fn continue_with_context(rq: &capture::Requestor<'_>, ctx: &CONTEXT, test_alert:
     }
     let me = thread::CurrentThread::current().ptr();
     // SAFETY: active syscall trap frame lives on the current thread's kernel stack.
-    let tf_ptr = unsafe { thread::object_field::<u64>(me, thread_layout::TRAP_FRAME).read() };
+    let tf_ptr = unsafe { thread::object_field!(me, thread_layout::TRAP_FRAME, u64).read() };
     if tf_ptr == 0 {
         return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
@@ -565,7 +565,7 @@ pub(crate) fn raise_exception(
     };
     let me = thread::CurrentThread::current().ptr();
     // SAFETY: active syscall trap frame lives on the current thread's kernel stack.
-    let tf_ptr = unsafe { thread::object_field::<u64>(me, thread_layout::TRAP_FRAME).read() };
+    let tf_ptr = unsafe { thread::object_field!(me, thread_layout::TRAP_FRAME, u64).read() };
     if tf_ptr == 0 {
         return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
@@ -673,10 +673,10 @@ pub(crate) unsafe extern "C" fn KeUserModeCallback(
     let me = thread::CurrentThread::current().ptr();
     let apc_disable =
         thread::CurrentThread::get().map_or(0, |ct| ct.thread().combined_apc_disable());
-    let nest_slot = thread::object_field::<u8>(me, thread_layout::CALLBACK_NESTING_LEVEL);
+    let nest_slot = thread::object_field!(me, thread_layout::CALLBACK_NESTING_LEVEL, u8);
     // SAFETY: `me` is the running thread; read its callback nesting counter.
     let nesting = unsafe { nest_slot.read() };
-    let tf_slot = thread::object_field::<u64>(me, thread_layout::TRAP_FRAME);
+    let tf_slot = thread::object_field!(me, thread_layout::TRAP_FRAME, u64);
     // SAFETY: `me` is the running thread; read its active trap frame pointer.
     let tf_ptr = unsafe { tf_slot.read() };
     if apc_disable != 0 || tf_ptr == 0 {
@@ -769,7 +769,7 @@ pub(crate) unsafe extern "C" fn KeUserModeCallback(
     }
     // SAFETY: `frame` points to this thread's live syscall `Frame`; only this thread mutates it.
     unsafe { (*frame).sp = new_sp };
-    let nest_slot = thread::object_field::<u8>(me, thread_layout::CALLBACK_NESTING_LEVEL);
+    let nest_slot = thread::object_field!(me, thread_layout::CALLBACK_NESTING_LEVEL, u8);
     // SAFETY: `me` is the running thread; update its callback nesting counter.
     unsafe { nest_slot.write(nesting + 1) };
     // SAFETY: `kframe` stays pinned on this outer stack until `NtCallbackReturn`.
@@ -816,14 +816,14 @@ unsafe fn pop_callback_frame_masked(me: *mut thread::Thread) -> Option<u64> {
     // SAFETY: caller is at the `trap_handler` return boundary and returns disposition `2`
     // straight into `nk_callback_return` (which unmasks IRQs).
     unsafe { core::arch::asm!("msr daifset, #2", options(nostack)) };
-    let nest_slot = thread::object_field::<u8>(me, thread_layout::CALLBACK_NESTING_LEVEL);
+    let nest_slot = thread::object_field!(me, thread_layout::CALLBACK_NESTING_LEVEL, u8);
     // SAFETY: `me` is the running thread with IRQs masked.
     let nest = unsafe { nest_slot.read() };
     // SAFETY: `me` is the running thread with IRQs masked.
     unsafe { nest_slot.write(nest.saturating_sub(1)) };
     // SAFETY: `prev` was saved from `thread::callback_frame()` when this callback started.
     unsafe { thread::set_callback_frame(prev.cast::<u8>()) };
-    let tf_slot = thread::object_field::<u64>(me, thread_layout::TRAP_FRAME);
+    let tf_slot = thread::object_field!(me, thread_layout::TRAP_FRAME, u64);
     // SAFETY: `me` is the running thread; restore the suspended outer trap frame pointer.
     unsafe { tf_slot.write(saved_tf) };
     // SAFETY: restore the suspended outer `PreviousMode` on this thread.
@@ -948,15 +948,15 @@ pub(crate) unsafe fn syscall_dispatch(frame: *mut Frame) -> u8 {
     let nr = (frame_ref.esr & 0xFFFF) as u32;
     let user_sp = frame_ref.sp;
     let me = thread::CurrentThread::current().ptr();
-    let tf_slot = thread::object_field::<u64>(me, thread_layout::TRAP_FRAME);
+    let tf_slot = thread::object_field!(me, thread_layout::TRAP_FRAME, u64);
     // SAFETY: `me` is the running thread; read its previous `TrapFrame` pointer.
     let old_tf = unsafe { tf_slot.read() };
     // SAFETY: `me` is the running thread; publish the active syscall `Frame` pointer.
     unsafe { tf_slot.write(frame.addr() as u64) };
-    let nr_slot = thread::object_field::<u32>(me, thread_layout::SYSTEM_CALL_NUMBER);
+    let nr_slot = thread::object_field!(me, thread_layout::SYSTEM_CALL_NUMBER, u32);
     // SAFETY: `me` is the running thread; record its active system call number.
     unsafe { nr_slot.write(nr) };
-    let arg0_slot = thread::object_field::<u64>(me, thread_layout::FIRST_ARGUMENT);
+    let arg0_slot = thread::object_field!(me, thread_layout::FIRST_ARGUMENT, u64);
     // SAFETY: `me` is the running thread; record its active first syscall argument.
     unsafe { arg0_slot.write(reg_args[0] as u64) };
     // SAFETY: entering an EL0 syscall; set `PreviousMode` to `User` and save prior value.
@@ -1092,7 +1092,7 @@ pub(crate) unsafe fn syscall_dispatch(frame: *mut Frame) -> u8 {
         }
         // SAFETY: restore saved `PreviousMode` verbatim before exiting.
         unsafe { thread::set_previous_mode(old_mode) };
-        let tf_slot = thread::object_field::<u64>(me, thread_layout::TRAP_FRAME);
+        let tf_slot = thread::object_field!(me, thread_layout::TRAP_FRAME, u64);
         // SAFETY: restore saved trap frame pointer verbatim before exiting.
         unsafe { tf_slot.write(old_tf) };
         let exit_st = cur.exit_status();
@@ -1103,7 +1103,7 @@ pub(crate) unsafe fn syscall_dispatch(frame: *mut Frame) -> u8 {
 
     // SAFETY: restore saved `PreviousMode` verbatim.
     unsafe { thread::set_previous_mode(old_mode) };
-    let tf_slot = thread::object_field::<u64>(me, thread_layout::TRAP_FRAME);
+    let tf_slot = thread::object_field!(me, thread_layout::TRAP_FRAME, u64);
     // SAFETY: restore saved trap frame pointer verbatim.
     unsafe { tf_slot.write(old_tf) };
     0

@@ -199,7 +199,7 @@ pub(crate) unsafe extern "C" fn ObDereferenceSecurityDescriptor(
 /// `body` is a live object the caller holds a reference to; the IRQL
 /// is at most `DISPATCH_LEVEL`.
 unsafe fn locked<R>(body: *mut u8, f: impl FnOnce(*mut *mut c_void) -> R) -> R {
-    let header = object::header(body);
+    let header = object::header!(body);
     // SAFETY: `header` is live for the duration of this call; `Lock` lives in the header.
     let lock = unsafe { &(*header).Lock };
     let hold = Ranked::enter(lock.as_ptr().addr(), Rank::ObjectHeader);
@@ -367,7 +367,7 @@ pub(crate) unsafe fn reference(body: *mut u8) -> *mut u8 {
 /// # Safety
 /// `body` is an object nothing refers to any more.
 pub(super) unsafe fn object_freed(body: *mut u8) {
-    let header = object::header(body);
+    let header = object::header!(body);
     // SAFETY: nobody else can reach `body` during teardown.
     let descriptor = unsafe { (*header).SecurityDescriptor };
     if !descriptor.is_null() {

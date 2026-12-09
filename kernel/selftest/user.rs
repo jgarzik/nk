@@ -2954,7 +2954,7 @@ nk_user_stub_cb_end:
             let me = thread::CurrentThread::current().ptr();
             // SAFETY: `me` is the running thread; inside depth-1 callback, nesting must be 1.
             let nest = unsafe {
-                thread::object_field::<u8>(me, nk_ntabi::thread::CALLBACK_NESTING_LEVEL).read()
+                thread::object_field!(me, nk_ntabi::thread::CALLBACK_NESTING_LEVEL, u8).read()
             };
             DEPTH2_NESTING.store(u32::from(nest), Ordering::SeqCst);
             DEPTH2_STACK_BASE.store(thread::active_stack_bounds().0, Ordering::SeqCst);
