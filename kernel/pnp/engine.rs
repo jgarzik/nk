@@ -2415,7 +2415,6 @@ fn start(eng: &EngineHeld, pdo: &Pdo) {
 fn give_up(eng: &EngineHeld, pdo: &Pdo, problem: u32, why: core::fmt::Arguments<'_>) {
     let pdo_addr = pdo.addr();
     super::interface::device_stopped(pdo, false);
-    super::depend::forget(pdo_addr);
     query::pnp_simple(pdo, IRP_MN_REMOVE_DEVICE);
     // SAFETY: `pdo` owns a live OB reference to the PDO.
     unsafe { crate::power::fx::abandon_device(pdo.as_ptr()) };
