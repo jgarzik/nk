@@ -118,14 +118,18 @@ unsafe extern "C" fn key_query_name_procedure(
     if length < needed || object_name_info.is_null() {
         return STATUS_INFO_LENGTH_MISMATCH;
     }
-    let buf = object_name_info
-        .cast::<u8>()
-        .wrapping_add(hdr_size)
-        .cast::<u16>();
-    // SAFETY: `object_name_info` has at least `needed` writable bytes.
-    unsafe { buf.copy_from_nonoverlapping(units.as_ptr(), units.len()) };
-    // SAFETY: `needed` includes room for the trailing NUL UTF-16 code unit.
-    unsafe { buf.wrapping_add(units.len()).write(0) };
+    let buf_bytes = object_name_info.cast::<u8>().wrapping_add(hdr_size);
+    // SAFETY: `object_name_info` has at least `needed_usize` writable bytes;
+    // `ForeignSliceMut<u8>` writes byte-by-byte regardless of caller alignment.
+    let Some(mut out_slice) =
+        (unsafe { crate::foreign::ForeignSliceMut::from_raw(buf_bytes, byte_len + 2) })
+    else {
+        return STATUS_INVALID_PARAMETER;
+    };
+    for (i, &u) in units.iter().enumerate() {
+        out_slice.copy_from_at(i * 2, &u.to_le_bytes());
+    }
+    out_slice.copy_from_at(byte_len, &[0, 0]);
     // SAFETY: `object_name_info` starts with a writable `UNICODE_STRING`.
     unsafe {
         object_name_info
@@ -133,7 +137,7 @@ unsafe extern "C" fn key_query_name_procedure(
             .write_unaligned(UNICODE_STRING {
                 Length: us_len,
                 MaximumLength: us_max,
-                Buffer: buf,
+                Buffer: buf_bytes.cast::<u16>(),
             });
     }
     STATUS_SUCCESS
@@ -182,45 +186,26 @@ unsafe extern "C" fn key_security_procedure(
                 Ok(c) => c,
                 Err(st) => return st,
             };
-            let outcome = {
-                let mut hive = HIVE.lock();
-                let old_slice = match hive.security(key) {
-                    Ok(s) => s,
-                    Err(e) => return status(e),
-                };
+            match commit_hive(|hive| {
+                let old_slice = hive.security(key).map_err(status)?;
                 let old = if old_slice.is_empty() {
                     crate::security::Copies::empty()
                 } else {
-                    match crate::security::Copies::from_relative(old_slice) {
-                        Some(c) => c,
-                        None => return STATUS_INSUFFICIENT_RESOURCES,
-                    }
+                    crate::security::Copies::from_relative(old_slice)
+                        .ok_or(STATUS_INSUFFICIENT_RESOURCES)?
                 };
-                let merged = match nk_security::descriptor::replaced_relative(
-                    &old.parts(),
-                    &new.parts(),
-                    info,
-                ) {
-                    Ok(buf) => buf,
-                    Err(nk_security::descriptor::SetError::NoMemory) => {
-                        return STATUS_INSUFFICIENT_RESOURCES;
-                    }
-                    Err(_) => return STATUS_INVALID_ACL,
-                };
-                match hive.set_security(key, &merged) {
-                    Ok(()) => {
-                        hive.bump_write_seq();
-                        Ok(notify::changed(&hive, key, CHANGE_SECURITY))
-                    }
-                    Err(err) => Err(status(err)),
-                }
-            };
-            match outcome {
-                Ok(met) => {
-                    hive::mark_dirty(key);
-                    met.tell();
-                    STATUS_SUCCESS
-                }
+                let merged =
+                    nk_security::descriptor::replaced_relative(&old.parts(), &new.parts(), info)
+                        .map_err(|e| match e {
+                            nk_security::descriptor::SetError::NoMemory => {
+                                STATUS_INSUFFICIENT_RESOURCES
+                            }
+                            _ => STATUS_INVALID_ACL,
+                        })?;
+                hive.set_security(key, &merged).map_err(status)?;
+                Ok(((), key, CHANGE_SECURITY))
+            }) {
+                Ok(()) => STATUS_SUCCESS,
                 Err(st) => st,
             }
         }
@@ -273,22 +258,11 @@ unsafe extern "C" fn key_security_procedure(
                 Ok(bytes) => bytes,
                 Err(st) => return st,
             };
-            let outcome = {
-                let mut hive = HIVE.lock();
-                match hive.set_security(key, &bytes) {
-                    Ok(()) => {
-                        hive.bump_write_seq();
-                        Ok(notify::changed(&hive, key, CHANGE_SECURITY))
-                    }
-                    Err(err) => Err(status(err)),
-                }
-            };
-            match outcome {
-                Ok(met) => {
-                    hive::mark_dirty(key);
-                    met.tell();
-                    STATUS_SUCCESS
-                }
+            match commit_hive(|hive| {
+                hive.set_security(key, &bytes).map_err(status)?;
+                Ok(((), key, CHANGE_SECURITY))
+            }) {
+                Ok(()) => STATUS_SUCCESS,
                 Err(st) => st,
             }
         }
@@ -345,33 +319,171 @@ static HIVE: PushLock<HiveState> = PushLock::ranked(
     HiveState::new(),
 );
 
+/// RAII pin balancing [`Hive::opened`] / [`Hive::closed`] so a pinned [`KeyId`]
+/// cannot leak its open count on early return.
+///
+/// Must be dropped with [`HIVE`] unlocked (`Drop` acquires `HIVE.lock()`).
+#[must_use = "PinnedKey releases its Hive::opened count on drop"]
+pub(super) struct PinnedKey(KeyId);
+
+impl PinnedKey {
+    /// Pin `key` under an already-held `HIVE` write guard.
+    pub(super) fn pin(hive: &mut Hive, key: KeyId) -> Self {
+        hive.opened(key);
+        Self(key)
+    }
+
+    /// Open `path` below `start` and pin the resulting key under `HIVE.lock()`.
+    pub(super) fn open(start: KeyId, path: &[u16]) -> Result<Self, NTSTATUS> {
+        let mut hive = HIVE.lock();
+        let key = hive.open(start, path).map_err(status)?;
+        Ok(Self::pin(&mut hive, key))
+    }
+
+    #[inline]
+    pub(super) const fn id(&self) -> KeyId {
+        self.0
+    }
+
+    /// Transfer ownership of the `Hive::opened` count (e.g. into a newly
+    /// created `KeyBody` whose OB delete procedure calls `Hive::closed`).
+    #[inline]
+    pub(super) fn into_key(self) -> KeyId {
+        let this = core::mem::ManuallyDrop::new(self);
+        this.0
+    }
+}
+
+impl Drop for PinnedKey {
+    fn drop(&mut self) {
+        HIVE.lock().closed(self.0);
+    }
+}
+
+/// Run a mutation `f` under `HIVE.lock()`. On `Ok((result, dirty_key, change))`,
+/// bump `write_seq` and collect matching watches under the lock, then release
+/// `HIVE` before marking mounted hives dirty and notifying watchers.
+pub(super) fn commit_hive<T>(
+    f: impl FnOnce(&mut Hive) -> Result<(T, KeyId, u32), NTSTATUS>,
+) -> Result<T, NTSTATUS> {
+    let (value, dirty_key, met) = {
+        let mut hive = HIVE.lock();
+        let (value, dirty_key, change) = f(&mut hive)?;
+        hive.bump_write_seq();
+        let met = if change != 0 {
+            notify::changed(&hive, dirty_key, change)
+        } else {
+            notify::Met::empty()
+        };
+        (value, dirty_key, met)
+    };
+    hive::mark_dirty(dirty_key);
+    met.tell();
+    Ok(value)
+}
+
 /// `REG_CREATED_NEW_KEY`, `REG_OPENED_EXISTING_KEY`.
 const CREATED: u32 = 1;
 const OPENED: u32 = 2;
+
 /// `KEY_INFORMATION_CLASS`: the forms a key is described in.
-const KEY_BASIC: u32 = 0;
-const KEY_NODE: u32 = 1;
-const KEY_FULL: u32 = 2;
-const KEY_NAME: u32 = 3;
-const KEY_CACHED: u32 = 4;
-const KEY_FLAGS: u32 = 5;
-const KEY_VIRTUALIZATION: u32 = 6;
-const KEY_HANDLE_TAGS: u32 = 7;
-/// The last form this build of Windows has: `KeyLayerInformation`, the
-/// next in the header, is refused like a number that names none.
-const KEY_TRUST: u32 = 8;
-/// `KEY_VIRTUALIZATION_INFORMATION`: its five flags; 27 bits are
-/// reserved.
+/// `KeyLayerInformation` (9) and above are refused as on Windows 10.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum KeyInfoClass {
+    Basic,
+    Node,
+    Full,
+    Name,
+    Cached,
+    Flags,
+    Virtualization,
+    HandleTags,
+    Trust,
+}
+
+impl KeyInfoClass {
+    fn from_raw(raw: u32) -> Option<Self> {
+        match raw {
+            0 => Some(Self::Basic),
+            1 => Some(Self::Node),
+            2 => Some(Self::Full),
+            3 => Some(Self::Name),
+            4 => Some(Self::Cached),
+            5 => Some(Self::Flags),
+            6 => Some(Self::Virtualization),
+            7 => Some(Self::HandleTags),
+            8 => Some(Self::Trust),
+            _ => None,
+        }
+    }
+
+    fn is_enumerable(self) -> bool {
+        matches!(self, Self::Basic | Self::Node | Self::Full)
+    }
+
+    fn needs_query_value(self) -> bool {
+        !matches!(
+            self,
+            Self::Name | Self::Flags | Self::Virtualization | Self::HandleTags | Self::Trust
+        )
+    }
+}
+
+/// `KEY_VIRTUALIZATION_INFORMATION`: its five flags; 27 bits are reserved.
 const VIRTUALIZATION_FLAGS: u32 = 0x1F;
-/// `KEY_TRUST_INFORMATION.TrustedKey`: the key is in a hive the system
-/// trusts; 31 bits are reserved.
+/// `KEY_TRUST_INFORMATION.TrustedKey`: the key is in a hive the system trusts;
+/// 31 bits are reserved.
 const TRUSTED_KEY: u32 = 1;
+
 /// `KEY_VALUE_INFORMATION_CLASS`: the forms a value is described in.
-const VALUE_BASIC: u32 = 0;
-const FULL: u32 = 1;
-const PARTIAL: u32 = 2;
-const VALUE_FULL_ALIGN64: u32 = 3;
-const VALUE_PARTIAL_ALIGN64: u32 = 4;
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum KeyValueInfoClass {
+    Basic,
+    Full,
+    Partial,
+    FullAlign64,
+    PartialAlign64,
+}
+
+impl KeyValueInfoClass {
+    fn from_raw(raw: u32) -> Option<Self> {
+        match raw {
+            0 => Some(Self::Basic),
+            1 => Some(Self::Full),
+            2 => Some(Self::Partial),
+            3 => Some(Self::FullAlign64),
+            4 => Some(Self::PartialAlign64),
+            _ => None,
+        }
+    }
+
+    fn is_enumerable(self) -> bool {
+        matches!(self, Self::Basic | Self::Full | Self::Partial)
+    }
+}
+
+/// `KEY_SET_INFORMATION_CLASS` for `NtSetInformationKey`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum KeySetInfoClass {
+    WriteTime,
+    Wow64Flags,
+    ControlFlags,
+    SetLayer,
+    HandleTags,
+}
+
+impl KeySetInfoClass {
+    fn from_raw(raw: u32) -> Option<Self> {
+        match raw {
+            0 => Some(Self::WriteTime),
+            1 => Some(Self::Wow64Flags),
+            2 => Some(Self::ControlFlags),
+            4 => Some(Self::SetLayer),
+            5 => Some(Self::HandleTags),
+            _ => None,
+        }
+    }
+}
 
 /// `REG_DWORD`.
 const REG_DWORD: u32 = 4;
@@ -420,6 +532,20 @@ const CONTROL_SET: &[&str] = &["", "\\Control", "\\Control\\Class", "\\Services"
 
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().collect()
+}
+
+/// Fallible UTF-16 encoding of `text`, returning `STATUS_INSUFFICIENT_RESOURCES`
+/// on pool exhaustion instead of aborting.
+pub(super) fn try_wide(text: &str) -> Result<Vec<u16>, NTSTATUS> {
+    let mut out = Vec::new();
+    out.try_reserve(text.len())
+        .map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
+    for u in text.encode_utf16() {
+        out.try_reserve(1)
+            .map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
+        out.push(u);
+    }
+    Ok(out)
 }
 
 /// The time a change to the registry is stamped with: now. A key's
@@ -680,7 +806,7 @@ pub(crate) fn init(info: &nk_bootinfo::BootInfo) -> Result<(), &'static str> {
         None => Vec::new(),
     };
     let ramdisk = info.is_ramdisk().then_some(info.ramdisk);
-    let root = {
+    let root_pin = {
         let mut hive = HIVE.lock();
         let root = build(&mut hive, file, &laid, winpe, ramdisk)?;
         // Read `ObCaseInsensitive` if explicitly configured; otherwise default
@@ -700,9 +826,9 @@ pub(crate) fn init(info: &nk_bootinfo::BootInfo) -> Result<(), &'static str> {
             winpe,
             ob_case_insensitive: ob_ci,
         });
-        // The key object made below counts as an open of the root.
-        hive.opened(root);
-        root
+        // The key object made below counts as an open of the root; `PinnedKey`
+        // releases it cleanly if object creation fails before ownership transfers.
+        PinnedKey::pin(&mut hive, root)
     };
     kprintln!(
         "cm: registry {}",
@@ -717,9 +843,12 @@ pub(crate) fn init(info: &nk_bootinfo::BootInfo) -> Result<(), &'static str> {
     let path: Vec<u16> = "\\Registry".encode_utf16().collect();
     let root_obj = object::create_named_in_place(
         crate::object::leaf(&path),
-        object::InitValue(KeyBody::new(root.index())),
+        object::InitValue(KeyBody::new(root_pin.id().index())),
     )
     .ok_or(NO_MEMORY)?;
+    // `root_obj` now owns the `Hive::opened` count (its OB delete procedure
+    // `closed` calls `HIVE.lock().closed(root)` if `ob::insert` fails).
+    let _ = root_pin.into_key();
     // SAFETY: a fresh named key object made to be called `\Registry`; only
     // leak its reference once `ob::insert` succeeds so failure drops `root_obj`
     // cleanly (invoking `closed` -> `HIVE.lock().closed(root)`).
@@ -984,8 +1113,8 @@ fn parse_key_typed(
         asked.clear();
         crate::rt::try_extend_from_slice(asked, remaining).ok();
     }
-    let key = if ctx.create {
-        let (key, is_new) = create_below_id(
+    let pin = if ctx.create {
+        let (pin, is_new) = create_below_id(
             start_key,
             remaining,
             ctx.options,
@@ -995,18 +1124,13 @@ fn parse_key_typed(
             prev_mode,
         )?;
         ctx.is_new = is_new;
-        key
+        pin
     } else {
-        let mut hive = HIVE.lock();
-        let key = hive.open(start_key, remaining).map_err(status)?;
-        hive.opened(key);
-        key
+        PinnedKey::open(start_key, remaining)?
     };
-    let Some(created) = object::create_in_place(object::InitValue(KeyBody::new(key.index())))
-    else {
-        HIVE.lock().closed(key);
-        return Err(STATUS_INSUFFICIENT_RESOURCES);
-    };
+    let created = object::create_in_place(object::InitValue(KeyBody::new(pin.id().index())))
+        .ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
+    let _ = pin.into_key();
     let mut extra_prev = 0u32;
     let mut rem = object::KEY_TYPE.map_generic(desired_access);
     if ctx.is_new {
@@ -1158,7 +1282,7 @@ unsafe extern "C" fn parse_key(
 /// `body` is a key object nothing refers to any more.
 unsafe extern "C" fn closed(body: *mut c_void) {
     // The watches made through this object end with it.
-    notify::closed(body);
+    notify::closed(body.addr());
     // SAFETY: per the contract; exclusive access at final OB teardown of a `KeyBody`.
     let key = KeyId::from_index(unsafe { (*body.cast::<KeyBody>()).index() });
     HIVE.lock().closed(key);
@@ -1168,7 +1292,7 @@ unsafe extern "C" fn closed(body: *mut c_void) {
 /// exists) the `values`, each a name, a type and data, creating the key
 /// if it is not there. For the kernel's own use.
 pub(crate) fn write(path: &str, values: &[(&str, u32, &[u8])]) -> Result<(), NTSTATUS> {
-    let path: Vec<u16> = path.encode_utf16().collect();
+    let path = try_wide(path)?;
     let now = now();
     let mut hive = HIVE.lock();
     let root = hive.root().map_err(status)?;
@@ -1179,8 +1303,15 @@ pub(crate) fn write(path: &str, values: &[(&str, u32, &[u8])]) -> Result<(), NTS
         made = Some(new_key_seen(&hive, key));
     }
     let mut written = Ok(());
+    let mut wrote_any = false;
     for (name, kind, data) in values {
-        let name: Vec<u16> = name.encode_utf16().collect();
+        let name = match try_wide(name) {
+            Ok(w) => w,
+            Err(st) => {
+                written = Err(st);
+                break;
+            }
+        };
         written = hive
             .set_value(key, &name, *kind, data)
             .and_then(|()| hive.set_last_write(key, now))
@@ -1188,13 +1319,14 @@ pub(crate) fn write(path: &str, values: &[(&str, u32, &[u8])]) -> Result<(), NTS
         if written.is_err() {
             break;
         }
+        wrote_any = true;
     }
-    let set = (!values.is_empty()).then(|| notify::changed(&hive, key, CHANGE_LAST_SET));
-    if new || !values.is_empty() {
+    let set = wrote_any.then(|| notify::changed(&hive, key, CHANGE_LAST_SET));
+    if new || wrote_any {
         hive.bump_write_seq();
     }
     drop(hive);
-    if new || !values.is_empty() {
+    if new || wrote_any {
         hive::mark_dirty(key);
     }
     for met in [made, set].into_iter().flatten() {
@@ -1208,15 +1340,15 @@ pub(crate) fn write(path: &str, values: &[(&str, u32, &[u8])]) -> Result<(), NTS
 fn new_key_seen(hive: &Hive, key: KeyId) -> notify::Met {
     match hive.parent(key) {
         Ok(parent) => notify::changed(hive, parent, CHANGE_NAME),
-        Err(_) => notify::changed(hive, key, 0),
+        Err(_) => notify::Met::empty(),
     }
 }
 
 /// The type and data of the value `name` of the key at `path` (from
 /// the registry's root). For the kernel's own use.
 pub(crate) fn read(path: &str, name: &str) -> Result<(u32, Vec<u8>), NTSTATUS> {
-    let path: Vec<u16> = path.encode_utf16().collect();
-    let name: Vec<u16> = name.encode_utf16().collect();
+    let path = try_wide(path)?;
+    let name = try_wide(name)?;
     let hive = HIVE.read();
     let root = hive.root_id().ok_or(STATUS_OBJECT_NAME_NOT_FOUND)?;
     let key = hive.open(root, &path).map_err(status)?;
@@ -1235,7 +1367,7 @@ pub(crate) fn open_for_caller(
     create: bool,
 ) -> Result<handle::PendingHandle, NTSTATUS> {
     let oa = CapturedObjectAttributes::for_kernel_name(
-        full_path.encode_utf16().collect(),
+        try_wide(full_path)?,
         0x40, // OBJ_CASE_INSENSITIVE
     );
     if create {
@@ -1366,23 +1498,39 @@ pub(crate) fn values(path: &str) -> Vec<Value> {
     values
 }
 
+/// Join `base` and `child` with a `\` separator without panicking on OOM.
+fn try_join_path(base: &str, child: &str) -> Result<String, NTSTATUS> {
+    let with_sep = hive::try_concat_str(base, "\\")?;
+    hive::try_concat_str(&with_sep, child)
+}
+
 /// Copy the key at `from`, with its values and everything below it,
 /// over the key at `to` (both from the registry's root), making what
 /// is not there: values of the same name are replaced, others stay.
 /// For the kernel's own use: what installing a device copies from the
 /// driver database into the device's key.
 pub(crate) fn copy_tree(from: &str, to: &str) -> Result<(), NTSTATUS> {
-    let found = values(from);
-    let list: Vec<(&str, u32, &[u8])> = found
-        .iter()
-        .map(|(name, kind, data)| (name.as_str(), *kind, &data[..]))
-        .collect();
-    write_path(to, &list)?;
-    for child in subkeys(from) {
-        copy_tree(
-            &alloc::format!("{from}\\{child}"),
-            &alloc::format!("{to}\\{child}"),
-        )?;
+    let mut stack = Vec::new();
+    stack
+        .try_reserve(8)
+        .map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
+    stack.push((hive::try_string(from)?, hive::try_string(to)?));
+    while let Some((src, dst)) = stack.pop() {
+        let found = values(&src);
+        let mut list = crate::rt::try_vec_with_capacity::<(&str, u32, &[u8])>(found.len())?;
+        for (name, kind, data) in &found {
+            list.push((name.as_str(), *kind, &data[..]));
+        }
+        write_path(&dst, &list)?;
+        let children = subkeys(&src);
+        for child in children.into_iter().rev() {
+            let child_src = try_join_path(&src, &child)?;
+            let child_dst = try_join_path(&dst, &child)?;
+            stack
+                .try_reserve(1)
+                .map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
+            stack.push((child_src, child_dst));
+        }
     }
     Ok(())
 }
@@ -1391,37 +1539,60 @@ pub(crate) fn copy_tree(from: &str, to: &str) -> Result<(), NTSTATUS> {
 /// below it. A key that is not there is not an error. Watches on the parent
 /// key are notified (`CHANGE_NAME`). For the kernel's own use.
 pub(crate) fn delete_tree(path: &str) -> Result<(), NTSTATUS> {
-    for child in subkeys(path) {
-        delete_tree(&alloc::format!("{path}\\{child}"))?;
-    }
-    let wide = wide(path);
-    let now = now();
-    let key = {
-        let hive = HIVE.read();
-        let Some(root) = hive.root_id() else {
-            return Ok(());
-        };
-        match hive.open(root, &wide) {
-            Ok(k) => k,
-            Err(_) => return Ok(()),
+    // Iterative post-order traversal avoids kernel stack overflow on deep trees.
+    let mut stack = Vec::new();
+    stack
+        .try_reserve(8)
+        .map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
+    stack.push((hive::try_string(path)?, false));
+    while let Some((cur_path, children_pushed)) = stack.pop() {
+        if !children_pushed {
+            let children = subkeys(&cur_path);
+            stack
+                .try_reserve(1 + children.len())
+                .map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
+            let parent_copy = hive::try_string(&cur_path)?;
+            stack.push((parent_copy, true));
+            for child in children {
+                let child_path = try_join_path(&cur_path, &child)?;
+                stack.push((child_path, false));
+            }
+            continue;
         }
-    };
-    let (parent, met) = hive::guard_not_mounted(key, || {
-        let mut hive = HIVE.lock();
-        let parent = hive
-            .parent(key)
-            .and_then(|parent| {
-                hive.delete(key)?;
-                hive.set_last_write(parent, now)?;
-                Ok(parent)
-            })
-            .map_err(status)?;
-        let met = notify::changed(&hive, parent, CHANGE_NAME);
-        hive.bump_write_seq();
-        Ok((parent, met))
-    })?;
-    hive::mark_dirty(parent);
-    met.tell();
+        let wide_path = try_wide(&cur_path)?;
+        let now = now();
+        // Open, mount-check, and delete under one `MOUNTS.read() -> HIVE.lock()`
+        // scope so an unpinned `KeyId` can never alias across a lock drop.
+        let deleted = hive::with_mounts_read(|mounts| {
+            let mut hive = HIVE.lock();
+            let Some(root) = hive.root_id() else {
+                return Ok(None);
+            };
+            let key = match hive.open(root, &wide_path) {
+                Ok(k) => k,
+                Err(Error::NotFound) => return Ok(None),
+                Err(e) => return Err(status(e)),
+            };
+            if mounts.iter().any(|m| m.root == key) {
+                return Err(STATUS_CANNOT_DELETE);
+            }
+            let parent = hive
+                .parent(key)
+                .and_then(|parent| {
+                    hive.delete(key)?;
+                    hive.set_last_write(parent, now)?;
+                    Ok(parent)
+                })
+                .map_err(status)?;
+            let met = notify::changed(&hive, parent, CHANGE_NAME);
+            hive.bump_write_seq();
+            Ok(Some((parent, met)))
+        })?;
+        if let Some((parent, met)) = deleted {
+            hive::mark_dirty(parent);
+            met.tell();
+        }
+    }
     Ok(())
 }
 
@@ -1581,7 +1752,7 @@ pub(crate) fn open_or_create_key_for(
     rq: &Requestor<'_>,
 ) -> Result<Handle, NTSTATUS> {
     const ATTRS: u32 = nk_ntabi::ob::OBJ_CASE_INSENSITIVE | nk_ntabi::ob::OBJ_KERNEL_HANDLE;
-    let oa = CapturedObjectAttributes::for_kernel_name(path.to_vec(), ATTRS);
+    let oa = CapturedObjectAttributes::for_kernel_name(crate::rt::try_clone_slice(path)?, ATTRS);
     if create {
         create_key_core(rq, oa, desired_access, &[], 0).and_then(|(p, _)| p.publish())
     } else {
@@ -1709,16 +1880,9 @@ fn class_of(class: UserIn<'_, UNICODE_STRING>) -> Result<Vec<u8>, NTSTATUS> {
     Ok(bytes)
 }
 
-/// Open the key `path` below `start`, making it, with `class` and a security
-/// descriptor inherited from its nearest secured ancestor (via
-/// `nk_security::assign::assign_security`), if it is not there: returns the key
-/// (counted as open via `Hive::opened`), whether it is new, and its persisted
-/// self-relative security descriptor (newly assigned when `new`, or existing
-/// when already present). Computing and storing the SD while holding `HIVE`
-/// avoids any window where a concurrent open could observe the new key
-/// unprotected.
 /// Open `path` below `start`, creating it (with `class` and security via
-/// `nk_security::assign::assign_security`) if it is not there. Authorizes parent
+/// `nk_security::assign::assign_security`) if it is not there, returning a
+/// [`PinnedKey`] and whether the key was newly created. Authorizes parent
 /// `KEY_CREATE_SUB_KEY` and validates/assigns security **before** mutating
 /// [`HIVE`] so denied callers cannot touch parent metadata, and fails closed
 /// if a `UserMode` caller has no effective token.
@@ -1730,7 +1894,7 @@ fn create_below_id(
     explicit_sd: Result<Option<&crate::security::Copies>, NTSTATUS>,
     caller_token: Option<&nk_security::token::Token>,
     mode: PreviousMode,
-) -> Result<(KeyId, bool), NTSTATUS> {
+) -> Result<(PinnedKey, bool), NTSTATUS> {
     if mode.is_user() && caller_token.is_none() {
         return Err(STATUS_NO_TOKEN);
     }
@@ -1739,8 +1903,7 @@ fn create_below_id(
     // Fast path: if the target key already exists, open it without touching
     // creation SDs or parent metadata.
     if let Ok(existing) = hive.open(start, path) {
-        hive.opened(existing);
-        return Ok((existing, false));
+        return Ok((PinnedKey::pin(&mut hive, existing), false));
     }
     let explicit = explicit_sd?;
     // Split `path` into `(parent_path, leaf)` so we can authorize
@@ -1867,7 +2030,7 @@ fn create_below_id(
             return Err(status(error));
         }
     }
-    hive.opened(key);
+    let pin = PinnedKey::pin(&mut hive, key);
     let met = new.then(|| new_key_seen(&hive, key));
     if new {
         hive.bump_write_seq();
@@ -1879,32 +2042,20 @@ fn create_below_id(
     if let Some(met) = met {
         met.tell();
     }
-    Ok((key, new))
+    Ok((pin, new))
 }
 
 /// Set the value `name` of `key`, stamp the key, and tell whoever
 /// watches it.
 fn set_value(key: KeyId, name: &[u16], kind: u32, data: &[u8]) -> NTSTATUS {
-    let now = now();
-    let mut hive = HIVE.lock();
-    let set = hive.set_value(key, name, kind, data);
-    let set = set.and_then(|()| hive.set_last_write(key, now));
-    let met = set
-        .is_ok()
-        .then(|| notify::changed(&hive, key, CHANGE_LAST_SET));
-    if set.is_ok() {
-        hive.bump_write_seq();
-    }
-    drop(hive);
-    if set.is_ok() {
-        hive::mark_dirty(key);
-    }
-    if let Some(met) = met {
-        met.tell();
-    }
-    match set {
+    let stamp = now();
+    match commit_hive(|hive| {
+        hive.set_value(key, name, kind, data).map_err(status)?;
+        hive.set_last_write(key, stamp).map_err(status)?;
+        Ok(((), key, CHANGE_LAST_SET))
+    }) {
         Ok(()) => STATUS_SUCCESS,
-        Err(error) => status(error),
+        Err(st) => st,
     }
 }
 
@@ -1912,25 +2063,13 @@ fn set_value(key: KeyId, name: &[u16], kind: u32, data: &[u8]) -> NTSTATUS {
 /// whoever watches it.
 fn delete_value_of(key: KeyId, name: &[u16]) -> NTSTATUS {
     let now = now();
-    let mut hive = HIVE.lock();
-    let deleted = hive.delete_value(key, name);
-    let deleted = deleted.and_then(|()| hive.set_last_write(key, now));
-    let met = deleted
-        .is_ok()
-        .then(|| notify::changed(&hive, key, CHANGE_LAST_SET));
-    if deleted.is_ok() {
-        hive.bump_write_seq();
-    }
-    drop(hive);
-    if deleted.is_ok() {
-        hive::mark_dirty(key);
-    }
-    if let Some(met) = met {
-        met.tell();
-    }
-    match deleted {
+    match commit_hive(|hive| {
+        hive.delete_value(key, name).map_err(status)?;
+        hive.set_last_write(key, now).map_err(status)?;
+        Ok(((), key, CHANGE_LAST_SET))
+    }) {
         Ok(()) => STATUS_SUCCESS,
-        Err(error) => status(error),
+        Err(st) => st,
     }
 }
 
@@ -2087,31 +2226,39 @@ fn inform(
     }
 }
 
-/// Write a key in the form `class`, one of [`KEY_BASIC`], [`KEY_NODE`]
-/// and [`KEY_FULL`].
-fn key_information(class: u32, key: &nk_registry::KeyInfo<'_>, out: &mut [u8]) -> (Fit, usize) {
+/// Write a key in the basic, node, or full form.
+fn key_information(
+    class: KeyInfoClass,
+    key: &nk_registry::KeyInfo<'_>,
+    out: &mut [u8],
+) -> (Fit, usize) {
     match class {
-        KEY_BASIC => nk_registry::key_basic_information(key, out),
-        KEY_NODE => nk_registry::key_node_information(key, out),
+        KeyInfoClass::Basic => nk_registry::key_basic_information(key, out),
+        KeyInfoClass::Node => nk_registry::key_node_information(key, out),
+        KeyInfoClass::Full => nk_registry::key_full_information(key, out),
+        // Caller verified `class.is_enumerable()`.
         _ => nk_registry::key_full_information(key, out),
     }
 }
 
-/// Write a value in the form `class`, one of the five up to
-/// [`VALUE_PARTIAL_ALIGN64`]. The full form's data start at a multiple
-/// of eight bytes in either of its classes.
+/// Write a value in one of the five `KeyValueInfoClass` forms. The full form's
+/// data start at a multiple of eight bytes in either of its classes.
 fn value_information(
-    class: u32,
+    class: KeyValueInfoClass,
     name: &[u16],
     kind: u32,
     data: &[u8],
     out: &mut [u8],
 ) -> (Fit, usize) {
     match class {
-        VALUE_BASIC => nk_registry::value_basic_information(name, kind, out),
-        FULL | VALUE_FULL_ALIGN64 => nk_registry::full_information(name, kind, data, out),
-        PARTIAL => nk_registry::partial_information(kind, data, out),
-        _ => nk_registry::partial_align64_information(kind, data, out),
+        KeyValueInfoClass::Basic => nk_registry::value_basic_information(name, kind, out),
+        KeyValueInfoClass::Full | KeyValueInfoClass::FullAlign64 => {
+            nk_registry::full_information(name, kind, data, out)
+        }
+        KeyValueInfoClass::Partial => nk_registry::partial_information(kind, data, out),
+        KeyValueInfoClass::PartialAlign64 => {
+            nk_registry::partial_align64_information(kind, data, out)
+        }
     }
 }
 
@@ -2129,9 +2276,9 @@ pub(crate) fn enumerate_key(
     length: u32,
     result_length: UserOut<'_, u32>,
 ) -> NtResult {
-    if class > KEY_FULL {
-        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
-    }
+    let class = KeyInfoClass::from_raw(class)
+        .filter(|c| c.is_enumerable())
+        .ok_or(STATUS_INVALID_PARAMETER)?;
     // Held to the end of the call: longer than the registry's lock.
     let held = key_of::<KeyEnumerateSubKeys>(rq, key_handle)?;
     let key = held.key();
@@ -2174,9 +2321,7 @@ pub(crate) fn query_key(
     length: u32,
     result_length: UserOut<'_, u32>,
 ) -> NtResult {
-    if class > KEY_TRUST {
-        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
-    }
+    let class = KeyInfoClass::from_raw(class).ok_or(STATUS_INVALID_PARAMETER)?;
     // On Windows, `KeyNameInformation`, `KeyFlagsInformation`,
     // `KeyVirtualizationInformation`, `KeyHandleTagsInformation`, and
     // `KeyTrustInformation` query handle/key metadata without requiring
@@ -2184,25 +2329,30 @@ pub(crate) fn query_key(
     // `KeyHandleTagsInformation` on handles opened with only
     // `KEY_CREATE_SUB_KEY` or `KEY_SET_VALUE`).
     // Held to the end of the call: longer than the registry's lock.
-    let held = match class {
-        KEY_NAME | KEY_FLAGS | KEY_VIRTUALIZATION | KEY_HANDLE_TAGS | KEY_TRUST => {
-            key_of::<handle::NoAccess>(rq, key_handle)?
-        }
-        _ => key_of::<KeyQueryValue>(rq, key_handle)?,
+    let held = if class.needs_query_value() {
+        key_of::<KeyQueryValue>(rq, key_handle)?
+    } else {
+        key_of::<handle::NoAccess>(rq, key_handle)?
     };
     let key = held.key();
     let format = |out: &mut [u8]| {
         let hive = HIVE.read();
         let info = hive.info(key).map_err(status)?;
         Ok(match class {
-            KEY_BASIC | KEY_NODE | KEY_FULL => key_information(class, &info, out),
-            KEY_NAME => nk_registry::key_name_information(&hive.path(key).map_err(status)?, out),
-            KEY_CACHED => nk_registry::key_cached_information(&info, out),
+            KeyInfoClass::Basic | KeyInfoClass::Node | KeyInfoClass::Full => {
+                key_information(class, &info, out)
+            }
+            KeyInfoClass::Name => {
+                nk_registry::key_name_information(&hive.path(key).map_err(status)?, out)
+            }
+            KeyInfoClass::Cached => nk_registry::key_cached_information(&info, out),
             // `KEY_FLAGS_INFORMATION`: three words.
-            KEY_FLAGS => nk_registry::fixed_information(&[0, 0, 0], out),
-            KEY_VIRTUALIZATION => nk_registry::flag_information(0, VIRTUALIZATION_FLAGS, out),
-            KEY_HANDLE_TAGS => nk_registry::fixed_information(&[held.handle_tags()], out),
-            _ => nk_registry::flag_information(TRUSTED_KEY, TRUSTED_KEY, out),
+            KeyInfoClass::Flags => nk_registry::fixed_information(&[0, 0, 0], out),
+            KeyInfoClass::Virtualization => {
+                nk_registry::flag_information(0, VIRTUALIZATION_FLAGS, out)
+            }
+            KeyInfoClass::HandleTags => nk_registry::fixed_information(&[held.handle_tags()], out),
+            KeyInfoClass::Trust => nk_registry::flag_information(TRUSTED_KEY, TRUSTED_KEY, out),
         })
     };
     inform(information, length, result_length, format)
@@ -2223,9 +2373,9 @@ pub(crate) fn enumerate_value_key(
     length: u32,
     result_length: UserOut<'_, u32>,
 ) -> NtResult {
-    if class > PARTIAL {
-        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
-    }
+    let class = KeyValueInfoClass::from_raw(class)
+        .filter(|c| c.is_enumerable())
+        .ok_or(STATUS_INVALID_PARAMETER)?;
     // Held to the end of the call: longer than the registry's lock.
     let held = key_of::<KeyQueryValue>(rq, key_handle)?;
     let key = held.key();
@@ -2255,9 +2405,7 @@ pub(crate) fn query_value_key(
     length: u32,
     result_length: UserOut<'_, u32>,
 ) -> NtResult {
-    if class > VALUE_PARTIAL_ALIGN64 {
-        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
-    }
+    let class = KeyValueInfoClass::from_raw(class).ok_or(STATUS_INVALID_PARAMETER)?;
     // Held to the end of the call: longer than the registry's lock.
     let held = key_of::<KeyQueryValue>(rq, key_handle)?;
     let key = held.key();
@@ -2293,43 +2441,28 @@ pub(crate) fn set_information_key(
     key_set_information: UserInBuf<'_>,
     key_set_information_length: u32,
 ) -> NtResult {
+    let class = KeySetInfoClass::from_raw(key_set_information_class);
     // `KeySetHandleTagsInformation` (class 5) tags a caller's key handle and
     // works on read-only (`KEY_READ`) handles on Windows (used by `sxs.dll` and
     // `combase.dll`/`ole32.dll`).
-    let held = if key_set_information_class == 5 {
+    let held = if class == Some(KeySetInfoClass::HandleTags) {
         key_of::<handle::NoAccess>(rq, key_handle)?
     } else {
         key_of::<KeySetValue>(rq, key_handle)?
     };
-    match key_set_information_class {
-        // `KeyWriteTimeInformation`: update the key's `LastWriteTime` in the hive.
-        0 => {
+    match class {
+        Some(KeySetInfoClass::WriteTime) => {
             if key_set_information_length != 8 || key_set_information.is_null() {
                 return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
             }
             let raw = key_set_information.read::<u64>()?;
-            let outcome = {
-                let mut hive = HIVE.lock();
-                match hive.set_last_write(held.key(), raw) {
-                    Ok(()) => {
-                        hive.bump_write_seq();
-                        Ok(notify::changed(&hive, held.key(), CHANGE_ATTRIBUTES))
-                    }
-                    Err(err) => Err(status(err)),
-                }
-            };
-            match outcome {
-                Ok(met) => {
-                    hive::mark_dirty(held.key());
-                    met.tell();
-                    Ok(NtSuccess::SUCCESS)
-                }
-                Err(st) => Err(st.into()),
-            }
+            commit_hive(|hive| {
+                hive.set_last_write(held.key(), raw).map_err(status)?;
+                Ok(((), held.key(), CHANGE_ATTRIBUTES))
+            })?;
+            Ok(NtSuccess::SUCCESS)
         }
-        // `KeySetHandleTagsInformation`: record per-key handle tag bits
-        // returned by `NtQueryKey(KeyHandleTagsInformation)`.
-        5 => {
+        Some(KeySetInfoClass::HandleTags) => {
             if key_set_information_length != 4 || key_set_information.is_null() {
                 return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
             }
@@ -2337,10 +2470,10 @@ pub(crate) fn set_information_key(
             held.set_handle_tags(tags);
             Ok(NtSuccess::SUCCESS)
         }
-        // `KeyWow64FlagsInformation` (1), `KeyControlFlagsInformation` (2),
-        // `KeySetLayerInformation` (4): not implemented on NK.
-        1 | 2 | 4 => Err(nk_ntabi::nt_err!(STATUS_NOT_IMPLEMENTED)),
-        _ => Err(nk_ntabi::nt_err!(STATUS_INVALID_INFO_CLASS)),
+        Some(
+            KeySetInfoClass::Wow64Flags | KeySetInfoClass::ControlFlags | KeySetInfoClass::SetLayer,
+        ) => Err(nk_ntabi::nt_err!(STATUS_NOT_IMPLEMENTED)),
+        None => Err(nk_ntabi::nt_err!(STATUS_INVALID_INFO_CLASS)),
     }
 }
 
@@ -2508,7 +2641,7 @@ mod embedded_tests {
             p
         };
         let anon_tok = nk_security::token::Token::anonymous();
-        let create_res = create_below_id(
+        let create_err = match create_below_id(
             parent_id,
             &wide("Child"),
             0,
@@ -2516,16 +2649,18 @@ mod embedded_tests {
             Ok(None),
             Some(&anon_tok),
             PreviousMode::User,
-        );
-        {
-            let mut live = HIVE.lock();
-            if let Ok((child_id, _)) = create_res {
-                live.closed(child_id);
+        ) {
+            Ok((child_pin, _)) => {
+                let child_id = child_pin.id();
+                drop(child_pin);
+                let mut live = HIVE.lock();
                 live.delete(child_id).ok();
+                None
             }
-            live.delete(parent_id).ok();
-        }
-        if create_res.err() != Some(STATUS_ACCESS_DENIED) {
+            Err(st) => Some(st),
+        };
+        HIVE.lock().delete(parent_id).ok();
+        if create_err != Some(STATUS_ACCESS_DENIED) {
             return Err(
                 "UserMode subkey creation under unparsable ancestor SD did not fail closed",
             );

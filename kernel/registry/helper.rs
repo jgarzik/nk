@@ -11,7 +11,7 @@
 #![allow(non_snake_case)]
 
 use super::table::{by_handle, relative, terminated, wide_len, wide_list_len};
-use super::{HIVE, KeyId, create_below_id, delete_value_of, set_value, status};
+use super::{KeyId, PinnedKey, create_below_id, delete_value_of, set_value};
 use nk_ntabi::cm::{REG_EXPAND_SZ, REG_MULTI_SZ, REG_SZ};
 use nk_ntabi::status::*;
 
@@ -37,7 +37,7 @@ unsafe fn on_key(
         // Held to the end of the call: longer than the registry's lock.
         return with(start.key());
     }
-    let key = if create {
+    let pin = if create {
         create_below_id(
             start.key(),
             &rest,
@@ -47,23 +47,14 @@ unsafe fn on_key(
             None,
             crate::syscall::capture::PreviousMode::Kernel,
         )
-        .map(|(key, _)| key)
+        .map(|(pin, _)| pin)
     } else {
-        let mut hive = HIVE.lock();
-        let found = hive.open(start.key(), &rest).map_err(status);
-        if let Ok(key) = found {
-            hive.opened(key);
-        }
-        found
+        PinnedKey::open(start.key(), &rest)
     };
     // The key the path starts at is let go of with the lock released.
     drop(start);
-    match key {
-        Ok(key) => {
-            let status = with(key);
-            HIVE.lock().closed(key);
-            status
-        }
+    match pin {
+        Ok(pin) => with(pin.id()),
         Err(status) => status,
     }
 }

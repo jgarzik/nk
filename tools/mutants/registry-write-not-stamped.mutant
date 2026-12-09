@@ -3,5 +3,5 @@
 scenario: aarch64
 fails: cm.times
 file: kernel/registry/mod.rs
-replace:     let set = set.and_then(|()| hive.set_last_write(key, now));
-with:     let set = set.and_then(|()| Ok(()));
+replace:         hive.set_last_write(key, stamp).map_err(status)?;
+with:         let _ = stamp;
