@@ -68,6 +68,7 @@ name = "nk-hwerror"
 version = "0.10.0"
 dependencies = [
  "nk-ntabi",
+ "nk-pod",
 ]
 
 [[package]]

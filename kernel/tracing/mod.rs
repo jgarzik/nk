@@ -1,10 +1,11 @@
-//! Event tracing for a system on which nobody listens.
+//! Kernel ETW provider registration (`Etw*`), WMI trace query helpers
+//! (`WmiQueryTraceInformation`, `WmiTraceMessage*`), and user-mode ETW trace
+//! sessions/real-time delivery (`trace`).
 //!
-//! NK starts no trace session, so no provider is ever enabled: a
-//! registration is real and kept (`nk_tracing::provider`), its enable
-//! callback is never called, and an event written is dropped with
-//! Windows' answer for a provider no session has enabled. The
-//! decisions are in `doc/design/tracing.md`.
+//! Kernel-mode provider registrations live in the lock-free `PROVIDERS` table
+//! (`nk_tracing::provider`), while user-mode trace sessions, provider
+//! registrations, notifications, and real-time event buffers live in `trace`.
+//! See `doc/design/tracing.md`.
 
 #![allow(non_snake_case)]
 
@@ -62,47 +63,38 @@ const BAD_REGISTRATION: usize = 4;
 /// (`STATUS_NO_MEMORY`).
 ///
 /// # Safety
-/// `provider` points to a GUID and `handle` is writable.
+/// `provider` is null or points to a readable GUID; `handle` is null or writable.
 pub(crate) unsafe extern "C" fn EtwRegister(
     provider: *const GUID,
     callback: Option<ETW_ENABLE_CALLBACK>,
     context: *mut c_void,
     handle: *mut REGHANDLE,
 ) -> NTSTATUS {
-    let orphan_context = callback.is_none() && !context.is_null();
-    // SAFETY: per the contract.
-    unsafe { register(Kind::Manifest, provider, orphan_context, handle) }
-}
-
-/// What the two ways of registering share, in Windows' order: the
-/// handle is zeroed, the provider's GUID looked at, then
-/// `orphan_context`, a context given with no callback to hand it to.
-///
-/// # Safety
-/// `provider` points to a GUID and `handle` is writable.
-unsafe fn register(
-    kind: Kind,
-    provider: *const GUID,
-    orphan_context: bool,
-    handle: *mut REGHANDLE,
-) -> NTSTATUS {
-    // SAFETY: caller supplied a writable `REGHANDLE` output slot.
-    unsafe { handle.write_unaligned(0) };
-    // SAFETY: caller supplied a readable `GUID` pointer.
-    let provider = unsafe { provider.read_unaligned() };
-    if provider == SECURITY_PROVIDER {
-        return STATUS_ACCESS_DENIED;
-    }
-    if orphan_context {
+    if provider.is_null() || handle.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
+    // SAFETY: `provider` is non-null and readable per caller contract.
+    let provider_guid = unsafe { provider.read_unaligned() };
+    let orphan_context = callback.is_none() && !context.is_null();
+    let (status, reg_handle) = register(Kind::Manifest, provider_guid, orphan_context);
+    // SAFETY: `handle` is non-null and writable per caller contract; zeroed on failure.
+    unsafe { handle.write_unaligned(reg_handle) };
+    status
+}
+
+/// Shared kernel-provider registration logic in Windows' order: check the
+/// security auditing GUID, then `orphan_context`, then allocate a lock-free
+/// registration handle. Returns `(status, handle_to_write)` (`0` on failure).
+fn register(kind: Kind, provider: GUID, orphan_context: bool) -> (NTSTATUS, REGHANDLE) {
+    if provider == SECURITY_PROVIDER {
+        return (STATUS_ACCESS_DENIED, 0);
+    }
+    if orphan_context {
+        return (STATUS_INVALID_PARAMETER, 0);
+    }
     match PROVIDERS.register(kind) {
-        Some(registration) => {
-            // SAFETY: per the contract.
-            unsafe { handle.write_unaligned(registration) };
-            STATUS_SUCCESS
-        }
-        None => STATUS_NO_MEMORY,
+        Some(registration) => (STATUS_SUCCESS, registration),
+        None => (STATUS_NO_MEMORY, 0),
     }
 }
 
@@ -118,7 +110,7 @@ unsafe fn register(
 /// `EtwUnregister`.
 ///
 /// # Safety
-/// `provider` points to a GUID and `handle` is writable.
+/// `provider` is null or points to a readable GUID; `handle` is null or writable.
 pub(crate) unsafe extern "C" fn EtwRegisterClassicProvider(
     provider: *const GUID,
     _kind: u32,
@@ -129,8 +121,15 @@ pub(crate) unsafe extern "C" fn EtwRegisterClassicProvider(
     if callback.is_none() {
         return STATUS_INVALID_PARAMETER;
     }
-    // SAFETY: per the contract.
-    unsafe { register(Kind::Classic, provider, false, handle) }
+    if provider.is_null() || handle.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    // SAFETY: `provider` is non-null and readable per caller contract.
+    let provider_guid = unsafe { provider.read_unaligned() };
+    let (status, reg_handle) = register(Kind::Classic, provider_guid, false);
+    // SAFETY: `handle` is non-null and writable per caller contract; zeroed on failure.
+    unsafe { handle.write_unaligned(reg_handle) };
+    status
 }
 
 /// [`EtwUnregister`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-etwunregister).
@@ -241,11 +240,7 @@ pub(crate) extern "C" fn EtwWriteTransfer(
     _data_count: u32,
     _data: *const EVENT_DATA_DESCRIPTOR,
 ) -> NTSTATUS {
-    if PROVIDERS.is_registered(handle) {
-        STATUS_SUCCESS
-    } else {
-        STATUS_INVALID_HANDLE
-    }
+    check_write_handle(handle)
 }
 
 /// [`WmiTraceMessage`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-wmitracemessage):
@@ -324,7 +319,9 @@ static ACTIVITY_COUNT: AtomicU64 = AtomicU64::new(0);
 
 /// Generate a fresh boot-unique ETW activity ID.
 pub(crate) fn create_activity_id() -> GUID {
-    let count = ACTIVITY_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+    let count = ACTIVITY_COUNT
+        .fetch_add(1, Ordering::Relaxed)
+        .wrapping_add(1);
     activity::create(crate::kcore::time::boot_time(), count)
 }
 
@@ -332,12 +329,11 @@ pub(crate) fn create_activity_id() -> GUID {
 /// read, set or make an activity id. Making one
 /// (`EVENT_ACTIVITY_CTRL_CREATE_ID`) is real: the id is this boot's
 /// base and a count no other id has. The other codes work on the
-/// calling thread's id, which Windows keeps in the thread's TEB; a
-/// system thread has none, and every thread of NK is one:
-/// `STATUS_NOT_SUPPORTED`, as on Windows.
+/// calling kernel thread's TEB activity slot, which system threads lack
+/// (`STATUS_NOT_SUPPORTED`, as on Windows).
 ///
 /// # Safety
-/// `activity_id` points to room for a GUID.
+/// `activity_id` is null or points to writable room for a GUID.
 #[deprecated(note = "NT export shim; interior code must call `tracing::create_activity_id`")]
 pub(crate) unsafe extern "C" fn EtwActivityIdControl(
     code: u32,
@@ -346,15 +342,18 @@ pub(crate) unsafe extern "C" fn EtwActivityIdControl(
     if code != activity::CREATE_ID {
         return activity::without_teb(code);
     }
+    if activity_id.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
     let id = create_activity_id();
-    // SAFETY: per the contract.
+    // SAFETY: `activity_id` is non-null and writable per caller contract.
     unsafe { activity_id.write_unaligned(id) };
     STATUS_SUCCESS
 }
 
 /// [`WmiQueryTraceInformation`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-wmiquerytraceinformation):
 /// what a provider asks about the session that enabled it. With no
-/// session, the classes that only take a session's handle apart answer
+/// kernel session, the classes that only take a session's handle apart answer
 /// as ever, and the rest find nothing (`nk_tracing::logger`).
 ///
 /// # Safety
@@ -368,22 +367,22 @@ pub(crate) unsafe extern "C" fn WmiQueryTraceInformation(
     required: *mut u32,
     buffer: *mut c_void,
 ) -> NTSTATUS {
-    /// Where a `WNODE_HEADER` keeps its `HistoricalContext`.
-    const HISTORICAL_CONTEXT: usize = 8;
-    let read = (!buffer.is_null()).then(|| match logger::input(class) {
+    const HISTORICAL_CONTEXT: usize =
+        core::mem::offset_of!(nk_ntabi::etw::WNODE_HEADER, HistoricalContext);
+    let read = (!buffer.is_null()).then(|| match logger::input_for(class, length) {
         Input::Nothing | Input::Presence => 0,
-        // SAFETY: per the contract, `buffer` holds a readable `u32` logger ID.
+        // SAFETY: `length` passed the class check and `buffer` holds a readable `u32` logger ID.
         Input::LoggerId => u64::from(unsafe { buffer.cast::<u32>().read_unaligned() }),
         Input::HistoricalContext => {
             let ptr = buffer
                 .cast::<u8>()
                 .wrapping_add(HISTORICAL_CONTEXT)
                 .cast::<u64>();
-            // SAFETY: per the contract, `buffer` is a readable `WNODE_HEADER`.
+            // SAFETY: `length` passed the class check and `buffer` is a readable `WNODE_HEADER`.
             unsafe { ptr.read_unaligned() }
         }
         Input::Name => {
-            // SAFETY: per the contract, `buffer` is a readable `UNICODE_STRING`.
+            // SAFETY: `length` passed the class check and `buffer` is a readable `UNICODE_STRING`.
             let us = unsafe { buffer.cast::<UNICODE_STRING>().read_unaligned() };
             u64::from(!us.Buffer.is_null() && us.Length != 0)
         }

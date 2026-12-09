@@ -83,7 +83,7 @@ impl<const N: usize> Registrations<N> {
     /// Register a provider: its handle, never zero. `None` if every
     /// slot is taken.
     pub fn register(&self, kind: Kind) -> Option<u64> {
-        let serial = (self.made.fetch_add(1, Ordering::Relaxed) + 1) & SERIAL_MASK;
+        let serial = self.made.fetch_add(1, Ordering::Relaxed).wrapping_add(1) & SERIAL_MASK;
         let kind = match kind {
             Kind::Manifest => 0,
             Kind::Classic => CLASSIC,

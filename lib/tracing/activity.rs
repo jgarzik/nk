@@ -28,11 +28,10 @@ pub fn create(base: u64, count: u64) -> GUID {
     }
 }
 
-/// What a control code other than [`CREATE_ID`] comes to on a thread
-/// with no TEB, which is every thread NK has: the codes that read or
-/// set the thread's id have no thread's id to work on. Windows checks
-/// for the TEB before it looks at the code, so an unknown code is
-/// answered the same.
+/// What a control code other than [`CREATE_ID`] comes to on a kernel/system
+/// thread with no TEB: the codes that read or set the thread's id have no
+/// thread-local activity slot to work on. Windows checks for the TEB before
+/// looking at the code, so an unknown code is answered the same.
 pub fn without_teb(_code: u32) -> NTSTATUS {
     STATUS_NOT_SUPPORTED
 }

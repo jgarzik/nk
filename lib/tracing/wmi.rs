@@ -9,6 +9,17 @@
 //! provider id, which requests wait to be sent, and whether a worker is
 //! sending. The kernel wraps it in a lock and does the sending.
 
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::indexing_slicing,
+        clippy::arithmetic_side_effects,
+    )
+)]
+
 use alloc::vec::Vec;
 
 /// A device registered with WMI.
@@ -64,8 +75,8 @@ pub struct Registry {
     work: Vec<Work>,
     /// A worker is sending, or has been started to.
     working: bool,
-    /// How many provider ids were ever given out.
-    made: u32,
+    /// Next provider id to hand out (starts at 2, wrapping past 0 and 1).
+    next_id: u32,
 }
 
 impl Registry {
@@ -74,7 +85,7 @@ impl Registry {
             providers: Vec::new(),
             work: Vec::new(),
             working: false,
-            made: 0,
+            next_id: 2,
         }
     }
 
@@ -94,8 +105,11 @@ impl Registry {
         if self.find(device).is_some() {
             return Registered::Exists;
         }
-        self.made += 1;
-        let id = self.made + 1;
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1);
+        if self.next_id < 2 {
+            self.next_id = 2;
+        }
         self.providers.push(Provider {
             device,
             id,
@@ -234,34 +248,62 @@ fn string_fits(bytes: &[u8], offset: usize) -> bool {
     if offset == 0 {
         return true;
     }
-    if offset % 2 != 0 {
+    if offset & 1 != 0 {
         return false;
     }
-    let Some(length) = bytes.get(offset..offset + 2) else {
+    let Some(len_end) = offset.checked_add(2) else {
         return false;
     };
-    offset + 2 + usize::from(u16::from_le_bytes([length[0], length[1]])) <= bytes.len()
+    let Some(&[b0, b1]) = bytes
+        .get(offset..len_end)
+        .and_then(|s| s.first_chunk::<2>())
+    else {
+        return false;
+    };
+    let Some(str_end) = len_end.checked_add(usize::from(u16::from_le_bytes([b0, b1]))) else {
+        return false;
+    };
+    str_end <= bytes.len()
+}
+
+/// Validate a driver's `WMIREGINFOW` chain in a single pass, returning both
+/// the non-null physical device objects referenced for WMI (when `extended` is
+/// true) and the registered (non-removed) GUIDs.
+pub fn parse_registration(reply: &[u8], extended: bool) -> Option<(Vec<u64>, Vec<[u8; 16]>)> {
+    let entries = guid_entries(reply)?;
+    let mut pdos = Vec::new();
+    let mut guids = Vec::new();
+    for entry in entries {
+        let flags = u32_at(entry, ENTRY_FLAGS)?;
+        if extended && flags & WMIREG_FLAG_INSTANCE_PDO != 0 {
+            let pdo_end = ENTRY_PDO.checked_add(8)?;
+            let pdo = entry.get(ENTRY_PDO..pdo_end)?;
+            let addr = u64::from_le_bytes(pdo.try_into().ok()?);
+            if addr != 0 {
+                pdos.try_reserve(1).ok()?;
+                pdos.push(addr);
+            }
+        }
+        if flags & WMIREG_FLAG_REMOVE_GUID == 0 {
+            guids.try_reserve(1).ok()?;
+            guids.push(entry.get(..16)?.try_into().ok()?);
+        }
+    }
+    Some((pdos, guids))
 }
 
 /// Check a driver's answer to a registration request, `reply` being the
 /// bytes it reported as written, by Windows' rules: each `WMIREGINFOW`
 /// of the chain states a size within the reply, its strings and its
-/// GUID entries lie inside the reply. `None` for an answer that breaks
-/// them.
+/// GUID entries lie inside that `WMIREGINFOW`. `None` for an answer that
+/// breaks them.
 ///
-/// For a good answer, the physical device objects its GUID entries
+/// For a good answer, the non-null physical device objects its GUID entries
 /// point to. A driver answering `IRP_MN_REGINFO_EX` (`extended`) has
 /// referenced each for WMI, which owes the references back; answering
 /// the older request it has not, and the list is empty.
 pub fn registration_pdos(reply: &[u8], extended: bool) -> Option<Vec<u64>> {
-    let mut pdos = Vec::new();
-    for entry in guid_entries(reply)? {
-        if extended && u32_at(entry, ENTRY_FLAGS)? & WMIREG_FLAG_INSTANCE_PDO != 0 {
-            let pdo = entry.get(ENTRY_PDO..ENTRY_PDO + 8)?;
-            pdos.push(u64::from_le_bytes(pdo.try_into().ok()?));
-        }
-    }
-    Some(pdos)
+    parse_registration(reply, extended).map(|(pdos, _)| pdos)
 }
 
 /// The data blocks a driver's answer to a registration request
@@ -269,13 +311,7 @@ pub fn registration_pdos(reply: &[u8], extended: bool) -> Option<Vec<u64>> {
 /// away. `None` for an answer that breaks Windows' rules
 /// ([`registration_pdos`]).
 pub fn registration_guids(reply: &[u8]) -> Option<Vec<[u8; 16]>> {
-    let mut guids = Vec::new();
-    for entry in guid_entries(reply)? {
-        if u32_at(entry, ENTRY_FLAGS)? & WMIREG_FLAG_REMOVE_GUID == 0 {
-            guids.push(entry.get(..16)?.try_into().ok()?);
-        }
-    }
-    Some(guids)
+    parse_registration(reply, false).map(|(_, guids)| guids)
 }
 
 /// The GUID entries of every `WMIREGINFOW` of a good answer, in order.
@@ -283,27 +319,35 @@ fn guid_entries(reply: &[u8]) -> Option<Vec<&[u8]>> {
     let mut entries = Vec::new();
     let mut at = 0usize;
     loop {
-        let info = reply.get(at..)?;
-        let size = u32_at(info, 0)? as usize;
-        let next = u32_at(info, 4)? as usize;
-        let registry_path = u32_at(info, 8)? as usize;
-        let mof_resource = u32_at(info, 12)? as usize;
-        let guids = u32_at(info, 16)? as usize;
-        if size > info.len()
-            || !string_fits(info, registry_path)
+        let rem = reply.get(at..)?;
+        let size = u32_at(rem, 0)? as usize;
+        let next = u32_at(rem, 4)? as usize;
+        let registry_path = u32_at(rem, 8)? as usize;
+        let mof_resource = u32_at(rem, 12)? as usize;
+        let guids = u32_at(rem, 16)? as usize;
+        if size < HEADER {
+            return None;
+        }
+        let info = rem.get(..size)?;
+        if !string_fits(info, registry_path)
             || !string_fits(info, mof_resource)
-            || guids.checked_mul(ENTRY)?.checked_add(HEADER)? > info.len()
+            || guids.checked_mul(ENTRY)?.checked_add(HEADER)? > size
         {
             return None;
         }
         for index in 0..guids {
-            let entry = HEADER + index * ENTRY;
-            entries.push(info.get(entry..entry + ENTRY)?);
+            let entry = index.checked_mul(ENTRY)?.checked_add(HEADER)?;
+            let end = entry.checked_add(ENTRY)?;
+            entries.try_reserve(1).ok()?;
+            entries.push(info.get(entry..end)?);
         }
         if next == 0 {
             return Some(entries);
         }
-        // A chain goes forward only, so it ends.
+        if next < HEADER {
+            return None;
+        }
+        // A chain goes strictly forward by at least one header, so it ends linearly.
         at = at.checked_add(next)?;
     }
 }
@@ -550,5 +594,30 @@ mod tests {
         assert_eq!(registry.providers_for(&[1; 16]), vec![(A, id_a)]);
         assert_eq!(registry.providers_for(&[2; 16]), vec![(A, id_a), (B, id_b)]);
         assert!(registry.providers_for(&[3; 16]).is_empty());
+    }
+
+    #[test]
+    fn malformed_sizes_overlapping_next_and_null_pdos_are_handled() {
+        // BufferSize < HEADER is rejected.
+        let mut tiny = info(0x38, 0, 1);
+        tiny[0..4].copy_from_slice(&0u32.to_le_bytes());
+        assert_eq!(parse_registration(&tiny, true), None);
+
+        // NextWmiRegInfo < HEADER (overlapping chain) is rejected.
+        let mut overlap = info(0x38, 1, 1);
+        overlap.resize(0x80, 0);
+        assert_eq!(parse_registration(&overlap, true), None);
+
+        // GUIDs extending past `size` (even if within `reply.len()`) are rejected.
+        let mut oversize = info(0x38, 0, 2);
+        oversize.resize(0x80, 0);
+        oversize[0..4].copy_from_slice(&0x38u32.to_le_bytes());
+        assert_eq!(parse_registration(&oversize, true), None);
+
+        // Null PDO pointer with WMIREG_FLAG_INSTANCE_PDO is filtered out (never adopted).
+        let null_pdo = with_pdo(info(0x38, 0, 1), 0, 0, 0);
+        let (pdos, guids) = parse_registration(&null_pdo, true).unwrap();
+        assert!(pdos.is_empty());
+        assert_eq!(guids.len(), 1);
     }
 }
