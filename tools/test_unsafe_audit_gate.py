@@ -864,6 +864,35 @@ class UnsafeAuditGateTests(unittest.TestCase):
             self.assertEqual(len(errs), 3, errs)
             self.assertTrue(all("kernel-map-confinement" in e for e in errs))
 
+    def test_handle_open_confinement_rejects_raw_handle_open_outside_object(
+        self,
+    ) -> None:
+        with scratch_dir() as tmp:
+            repo = make_repo(
+                pathlib.Path(tmp),
+                {
+                    "kernel/object/ok.rs": (
+                        "fn ok() {\n"
+                        "    let _ = unsafe { handle::open_with(p, 0, a, true) };\n"
+                        "}\n"
+                    ),
+                    "kernel/foo/bad.rs": (
+                        "use crate::object::handle::{open_with, KernelHandle};\n"
+                        "fn bad() {\n"
+                        "    let _ = unsafe { handle::open(p, 0) };\n"
+                        "    let _ = unsafe { crate::object::handle::open_in_reason(pr, p, 0, a, true, 0) };\n"
+                        "    let _ = KernelHandle::open(&r, 0, a);\n"
+                        "}\n"
+                    ),
+                },
+            )
+            prod, _ = gate.measure_metrics(repo)
+            self.assertEqual(prod["foo"]["raw_handle_open"], 3)
+            self.assertEqual(prod["object"]["raw_handle_open"], 0)
+            errs = gate.check_handle_open_confinement(repo)
+            self.assertEqual(len(errs), 3, errs)
+            self.assertTrue(all("handle-open-confinement" in e for e in errs))
+
 
 if __name__ == "__main__":
     unittest.main()

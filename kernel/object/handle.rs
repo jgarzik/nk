@@ -394,6 +394,40 @@ mod selftest_api {
         unsafe { open_with(body, access, Attributes::default(), true) }
     }
 
+    /// Selftest wrapper opening a handle in the current process or kernel table.
+    ///
+    /// # Safety
+    /// `body` is a live object the caller holds a reference to.
+    pub(crate) unsafe fn open_with(
+        body: *mut u8,
+        access: u32,
+        attributes: Attributes,
+        kernel: bool,
+    ) -> Result<u64, NTSTATUS> {
+        // SAFETY: per the contract.
+        unsafe {
+            super::open_in_reason_inner(current_process(), body, access, attributes, kernel, 0)
+        }
+    }
+
+    /// Selftest re-export of [`super::open_in_reason_inner`].
+    ///
+    /// # Safety
+    /// As [`super::open_in_reason_inner`].
+    pub(crate) unsafe fn open_in_reason(
+        process: *mut crate::process::process::Process,
+        body: *mut u8,
+        access: u32,
+        attributes: Attributes,
+        kernel: bool,
+        open_reason: u32,
+    ) -> Result<u64, NTSTATUS> {
+        // SAFETY: per the contract.
+        unsafe {
+            super::open_in_reason_inner(process, body, access, attributes, kernel, open_reason)
+        }
+    }
+
     /// Safe selftest wrapper around [`open`] taking a live [`ObRef`].
     pub(crate) fn open_ref<T>(obj: &ObRef<T>, access: u32) -> Result<u64, NTSTATUS> {
         obj.open_handle_with_reason(access, Attributes::default(), true, 1)
@@ -467,30 +501,63 @@ pub(crate) fn is_kernel_handle_open(rq: &Requestor<'_>, attributes: u32) -> bool
     is_kernel_handle_open_raw(rq.is_kernel(), attributes)
 }
 
-/// As `open`, with the handle's attributes; `kernel` says whether to open
-/// in the kernel handle table (returning a kernel handle) or in the current
-/// process's handle table (returning a process handle).
+/// RAII owner of a handle in the kernel handle table (`KERNEL_HANDLE` bit set).
 ///
-/// # Safety
-/// `body` is an object from `object::create` that the caller holds a
-/// reference to.
-pub(crate) unsafe fn open_with(
-    body: *mut u8,
-    access: u32,
-    attributes: Attributes,
-    kernel: bool,
-) -> Result<u64, NTSTATUS> {
-    // SAFETY: per the contract.
-    unsafe { open_in_reason(current_process(), body, access, attributes, kernel, 0) }
+/// Automatically closes the handle in `&TABLE` on [`Drop`] unless ownership is
+/// explicitly transferred to a caller via [`Self::into_handle`].
+#[must_use = "dropping a KernelHandle immediately closes the handle"]
+pub(crate) struct KernelHandle(Option<nk_ntabi::ob::Handle>);
+
+impl KernelHandle {
+    /// Open a new kernel-table handle (`ObCreateHandle`) to `obj`.
+    pub(crate) fn open<T>(
+        obj: &ObRef<T>,
+        access: u32,
+        attributes: Attributes,
+    ) -> Result<Self, NTSTATUS> {
+        let raw = obj.open_handle_with_reason(access, attributes, true, 0)?;
+        Ok(Self(Some(nk_ntabi::ob::Handle::from_u64(raw))))
+    }
+
+    /// Adopt an existing kernel-table handle (for example from an internal
+    /// `PsCreateSystemThread`, `NtCreateSection`, or ALPC port helper) so it
+    /// closes automatically on [`Drop`].
+    #[inline]
+    pub(crate) fn adopt(handle: nk_ntabi::ob::Handle) -> Self {
+        Self(Some(handle))
+    }
+
+    /// Transfer ownership out of the RAII guard as an ABI `Handle`.
+    #[inline]
+    pub(crate) fn into_handle(mut self) -> nk_ntabi::ob::Handle {
+        self.0.take().unwrap_or(nk_ntabi::ob::Handle::NULL)
+    }
 }
 
-/// As [`open_with`], supplying an explicit `OB_OPEN_REASON` (`0 = ObCreateHandle`,
+impl Drop for KernelHandle {
+    fn drop(&mut self) {
+        if let Some(h) = self.0.take()
+            && !h.is_null()
+        {
+            let _ = close_in_table(
+                &TABLE,
+                None,
+                h,
+                crate::syscall::capture::PreviousMode::Kernel,
+            );
+        }
+    }
+}
+
+/// Open a handle in the current process (or kernel table when `kernel` is true),
+/// supplying an explicit `OB_OPEN_REASON` (`0 = ObCreateHandle`,
 /// `1 = ObOpenHandle`, `2 = ObDuplicateHandle`, `3 = ObInheritHandle`) to the
 /// object type's `OpenProcedure`.
 ///
 /// # Safety
-/// As [`open_with`].
-pub(crate) unsafe fn open_with_reason(
+/// `body` is an object from `object::create` that the caller holds a
+/// reference to.
+pub(in crate::object) unsafe fn open_with_reason(
     body: *mut u8,
     access: u32,
     attributes: Attributes,
@@ -499,7 +566,7 @@ pub(crate) unsafe fn open_with_reason(
 ) -> Result<u64, NTSTATUS> {
     // SAFETY: per the contract.
     unsafe {
-        open_in_reason(
+        open_in_reason_inner(
             current_process(),
             body,
             access,
@@ -994,7 +1061,7 @@ impl Drop for PendingHandle {
 /// # Safety
 /// `process` is null or a live `EPROCESS`; `body` is a live object the caller
 /// holds a reference to.
-pub(crate) unsafe fn open_in_reason(
+pub(in crate::object) unsafe fn open_in_reason_inner(
     process: *mut crate::process::process::Process,
     body: *mut u8,
     access: u32,
@@ -1446,20 +1513,41 @@ pub(crate) unsafe fn close_in(
     handle: u64,
     rq: &Requestor<'_>,
 ) -> NTSTATUS {
-    let Some(index) = handle_index(handle, rq.is_kernel()) else {
-        return STATUS_INVALID_HANDLE;
-    };
-    // SAFETY: per the contract.
-    let Some(handle_table) = (unsafe { table_for(process, handle) }) else {
-        return STATUS_INVALID_HANDLE;
-    };
-    let owner = if handle & nk_ntabi::ob::KERNEL_HANDLE == nk_ntabi::ob::KERNEL_HANDLE
+    let (handle_table, owner_proc) = if handle & nk_ntabi::ob::KERNEL_HANDLE
+        == nk_ntabi::ob::KERNEL_HANDLE
         || process.is_null()
+        || process == crate::process::process::system()
     {
-        crate::process::process::system()
+        (&TABLE, None)
     } else {
-        process
+        // SAFETY: caller guarantees `process` is a live `EPROCESS` (`SafeBody`).
+        let proc_ref = unsafe { &*process };
+        let Some(table) = proc_ref.object_table() else {
+            return STATUS_INVALID_HANDLE;
+        };
+        (table, Some(proc_ref))
     };
+    close_in_table(
+        handle_table,
+        owner_proc,
+        nk_ntabi::ob::Handle::from_u64(handle),
+        rq.mode(),
+    )
+}
+
+fn close_in_table(
+    handle_table: &HandleTable,
+    owner_proc: Option<&crate::process::process::Process>,
+    handle_val: nk_ntabi::ob::Handle,
+    mode: crate::syscall::capture::PreviousMode,
+) -> NTSTATUS {
+    let handle = handle_val.as_u64();
+    let Some(index) = handle_index(handle, mode.is_kernel()) else {
+        return STATUS_INVALID_HANDLE;
+    };
+    let owner = owner_proc.map_or_else(crate::process::process::system, |p| {
+        core::ptr::from_ref(p).cast_mut()
+    });
     let veto_check = {
         let table = handle_table.0.read();
         if let Some(open) = table.handles.get(index) {
@@ -1477,7 +1565,7 @@ pub(crate) unsafe fn close_in(
         }
     };
     let expected_body = if let Some((held, ty, okay_to_close)) = veto_check {
-        let prev = rq.mode().as_i8();
+        let prev = mode.as_i8();
         let (allowed, body_ptr) = crate::kcore::seh::drop_on_unwind(held, |held| {
             let body_ptr = held.cast::<u8>();
             // SAFETY: `held` keeps the object alive across `OkayToCloseProcedure`
@@ -1485,7 +1573,7 @@ pub(crate) unsafe fn close_in(
             let allowed = unsafe {
                 okay_to_close
                     .call(
-                        (owner.cast(), body_ptr.cast(), handle as *mut c_void, prev),
+                        (owner.cast(), body_ptr.cast(), handle_val.as_raw(), prev),
                         ty.procedure_guard(okay_to_close, &Guard::Nothing),
                     )
                     .unwrap_or(1)
@@ -1513,7 +1601,7 @@ pub(crate) unsafe fn close_in(
     let is_kernel_handle = handle & nk_ntabi::ob::KERNEL_HANDLE == nk_ntabi::ob::KERNEL_HANDLE;
     let body = match closed {
         Ok(Entry(body)) => body,
-        Err(HandleError::Protected) if rq.is_kernel() && is_kernel_handle => {
+        Err(HandleError::Protected) if mode.is_kernel() && is_kernel_handle => {
             crate::debug::bugcheck(format_args!(
                 "0x00000093 INVALID_KERNEL_HANDLE: kernel mode closed a handle protected \
                  from close (parameters {handle:#x}, 0, 0, 0)"

@@ -369,7 +369,9 @@ pub(crate) fn init() -> Result<(), &'static str> {
     if st != STATUS_SUCCESS {
         return Err("cannot spawn \\SeRmCommandPort server thread");
     }
-    let _ = handle::close_for(th_handle.addr() as u64, &rq);
+    drop(handle::KernelHandle::adopt(nk_ntabi::ob::Handle::from_raw(
+        th_handle,
+    )));
     Ok(())
 }
 
@@ -405,7 +407,7 @@ unsafe extern "C" fn rm_command_server(_ctx: *mut c_void) {
     // SAFETY: dedicated kernel-mode system thread servicing `\SeRmCommandPort`.
     let rq = unsafe { crate::syscall::capture::Requestor::kernel() };
     let mut pending_reply: Option<(PORT_MESSAGE, Vec<u8>)> = None;
-    let mut active_clients: Vec<(usize, usize)> = Vec::new();
+    let mut active_clients: Vec<(usize, handle::KernelHandle)> = Vec::new();
     let mut consecutive_errs: u32 = 0;
 
     loop {
@@ -452,6 +454,7 @@ unsafe extern "C" fn rm_command_server(_ctx: *mut c_void) {
                 let accept = active_clients.len() < MAX_RM_CLIENTS;
                 match alpc::accept_kernel_connect(&rq, None, &recv_hdr, recv_payload, accept) {
                     Ok(Some(comm_h)) if accept => {
+                        let owned = handle::KernelHandle::adopt(comm_h);
                         let comp = match alpc::complete_connect_port(&rq, comm_h) {
                             Ok(s) => s.as_raw(),
                             Err(e) => e.as_raw(),
@@ -460,10 +463,8 @@ unsafe extern "C" fn rm_command_server(_ctx: *mut c_void) {
                             kprintln!("se-rm: accepted h={comm_h:?} complete={comp:#x}");
                         }
                         if comp == STATUS_SUCCESS {
-                            active_clients.push((client_pid, comm_h.as_usize()));
+                            active_clients.push((client_pid, owned));
                             try_connect_lsa_port(&rq);
-                        } else {
-                            let _ = handle::close_for(comm_h.as_u64(), &rq);
                         }
                     }
                     Ok(_) => {}
@@ -557,9 +558,8 @@ unsafe extern "C" fn rm_command_server(_ctx: *mut c_void) {
                 if crate::debug::trace_miss() {
                     kprintln!("se-rm: client closed (type={msg_type}) pid={client_pid}");
                 }
-                if let Some(pos) = active_clients.iter().position(|&(p, _)| p == client_pid) {
-                    let (_, h) = active_clients.swap_remove(pos);
-                    let _ = handle::close_for(h as u64, &rq);
+                if let Some(pos) = active_clients.iter().position(|(p, _)| *p == client_pid) {
+                    drop(active_clients.swap_remove(pos));
                 }
             }
             _ => {

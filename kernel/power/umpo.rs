@@ -67,12 +67,12 @@ pub(crate) fn init() -> Result<(), &'static str> {
             core::ptr::null_mut(),
         )
     };
-    // SAFETY: kernel-internal helper closing the system thread handle.
-    let rq = unsafe { Requestor::kernel() };
     if st != STATUS_SUCCESS {
         return Err("cannot spawn \\PowerPort server thread");
     }
-    let _ = handle::close_for(th_handle.addr() as u64, &rq);
+    drop(handle::KernelHandle::adopt(nk_ntabi::ob::Handle::from_raw(
+        th_handle,
+    )));
     Ok(())
 }
 
@@ -86,7 +86,7 @@ unsafe extern "C" fn umpo_server(_ctx: *mut c_void) {
     // SAFETY: dedicated kernel-mode system thread servicing `\PowerPort`.
     let rq = unsafe { Requestor::kernel() };
     let mut pending_reply: Option<(PORT_MESSAGE, Vec<u8>)> = None;
-    let mut clients: Vec<(usize, usize)> = Vec::new();
+    let mut clients: Vec<(usize, handle::KernelHandle)> = Vec::new();
     const MAX_UMPO_CLIENTS: usize = 256;
     let mut consecutive_errs = 0u32;
 
@@ -123,7 +123,7 @@ unsafe extern "C" fn umpo_server(_ctx: *mut c_void) {
                 ) && accept
                     && !comm_h.is_null()
                 {
-                    clients.push((client_pid, comm_h.as_usize()));
+                    clients.push((client_pid, handle::KernelHandle::adopt(comm_h)));
                 }
             }
             LPC_REQUEST => {
@@ -152,9 +152,8 @@ unsafe extern "C" fn umpo_server(_ctx: *mut c_void) {
                 pending_reply = Some((hdr, vec![0u8; data_len]));
             }
             LPC_PORT_CLOSED | 8 => {
-                if let Some(pos) = clients.iter().position(|&(pid, _)| pid == client_pid) {
-                    let (_, h) = clients.swap_remove(pos);
-                    let _ = handle::close_for(h as u64, &rq);
+                if let Some(pos) = clients.iter().position(|(pid, _)| *pid == client_pid) {
+                    drop(clients.swap_remove(pos));
                 }
             }
             _ => {}

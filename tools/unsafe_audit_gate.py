@@ -66,6 +66,7 @@ PROD_METRICS = (
     "raw_thread_current",
     "raw_process_current",
     "raw_kernel_map",
+    "raw_handle_open",
 )
 
 SELFTEST_METRICS = (
@@ -163,6 +164,13 @@ RAW_KERNEL_MAP_RE = re.compile(
     r"|\bmemory::map::\{(?:\{[^{}]*\}|[^{}])*\bself\s+as\b"
     r"|\bmemory::map::\*"
     r"|\bmemory::map\s+as\b)"
+)
+RAW_HANDLE_OPEN_RE = re.compile(
+    r"(?:\bhandle::(?:open|open_with|open_with_reason|open_in_reason|open_in_at)\b"
+    r"|\bhandle::\{(?:\{[^{}]*\}|[^{}])*\b(?:open|open_with|open_with_reason|open_in_reason|open_in_at)\b"
+    r"|\bobject::handle::\{(?:\{[^{}]*\}|[^{}])*\bself\s+as\b"
+    r"|\bobject::handle::\*"
+    r"|\bobject::handle\s+as\b)"
 )
 RAW_OB_REF_DEREF_RE = re.compile(
     r"(?:\bobject::(?:reference|dereference)\s*\("
@@ -819,6 +827,7 @@ def measure_metrics(
             )
         if not rel_str.startswith("kernel/object/"):
             c["raw_ob_ref_deref"] += len(RAW_OB_REF_DEREF_RE.findall(code))
+            c["raw_handle_open"] += len(RAW_HANDLE_OPEN_RE.findall(code))
         if rel_str not in RAW_POOL_FREE_ALLOWED_FILES:
             c["raw_pool_alloc"] += len(RAW_POOL_ALLOC_RE.findall(code))
         if not rel_str.startswith("kernel/memory/"):
@@ -1366,6 +1375,28 @@ def check_kernel_map_confinement(repo: pathlib.Path) -> list[str]:
     return errors
 
 
+def check_handle_open_confinement(repo: pathlib.Path) -> list[str]:
+    """Confine raw-body `object::handle::{open,open_with,open_with_reason,open_in_reason,open_in_at}` to `kernel/object/`."""
+    errors: list[str] = []
+    kernel_dir = repo / "kernel"
+    if not kernel_dir.exists():
+        return errors
+    for path in sorted(kernel_dir.rglob("*.rs")):
+        rel = path.relative_to(repo)
+        rel_str = rel.as_posix()
+        if is_selftest_file(rel_str) or rel_str.startswith("kernel/object/"):
+            continue
+        raw = path.read_text(encoding="utf-8")
+        code = mask_cfg_test_items(raw, strip_comments_and_strings(raw))
+        for m in RAW_HANDLE_OPEN_RE.finditer(code):
+            lineno = code[: m.start()].count("\n") + 1
+            errors.append(
+                f"handle-open-confinement: `{rel_str}:{lineno}` references `{m.group(0).strip()}` "
+                "outside `kernel/object/` (use `KernelHandle::open` or `ObRef::open_handle_with_reason` instead)"
+            )
+    return errors
+
+
 def check_region_guard_confinement(repo: pathlib.Path) -> list[str]:
     """Confine raw `{enter,leave}_{critical,guarded}_region` calls to `kcore`, `fsrtl/acquire.rs` SEH-undo callbacks, and `extern \"C\"` WDK export edges."""
     errors: list[str] = []
@@ -1889,6 +1920,7 @@ def run_all_checks(
     errors.extend(check_thread_current_confinement(repo))
     errors.extend(check_process_current_confinement(repo))
     errors.extend(check_kernel_map_confinement(repo))
+    errors.extend(check_handle_open_confinement(repo))
     errors.extend(check_ob_ref_confinement(repo))
     errors.extend(check_no_interior_svc_thunks(repo))
     errors.extend(check_no_mode_escape_hatches(repo))

@@ -245,9 +245,7 @@ pub(crate) unsafe fn create_system_thread_raw(
     } else {
         handle::is_kernel_handle_open(&rq, oa_attrs)
     };
-    let setup = |thread: *mut u8| {
-        // SAFETY: `create_system_thread` passes the newly created, live `Thread` body.
-        let th = unsafe { &*thread.cast::<thread::Thread>() };
+    let setup = |th: &object::ObRef<thread::Thread>| {
         let proc_pid = if let Some(ref p) = target_proc {
             // SAFETY: `th` is an unstarted thread; assign it to `p` before scheduling.
             unsafe { thread::assign_process(th, p) };
@@ -274,18 +272,15 @@ pub(crate) unsafe fn create_system_thread_raw(
         if thread_handle.is_null() {
             return STATUS_SUCCESS;
         }
-        // SAFETY: `thread` is a live referenced object-manager thread body.
-        let open_res = unsafe {
-            handle::open_with(
-                thread,
-                desired_access,
-                nk_object::handles::Attributes {
-                    inherit: (oa_attrs & 0x2) != 0,
-                    protect_from_close: false,
-                },
-                kernel_handle,
-            )
-        };
+        let open_res = th.open_handle_with_reason(
+            desired_access,
+            nk_object::handles::Attributes {
+                inherit: (oa_attrs & 0x2) != 0,
+                protect_from_close: false,
+            },
+            kernel_handle,
+            0,
+        );
         match open_res {
             Ok(handle) => {
                 // SAFETY: caller guarantees non-null `thread_handle` is writable.
@@ -379,7 +374,7 @@ pub(crate) unsafe extern "C" fn PsCreateSystemThreadEx(
 pub(crate) unsafe fn create_system_thread(
     routine: StartRoutine,
     context: *mut c_void,
-    announce: impl FnOnce(*mut u8) -> NTSTATUS,
+    announce: impl FnOnce(&object::ObRef<thread::Thread>) -> NTSTATUS,
 ) -> NTSTATUS {
     let Ok(slot) = store_start(Start {
         routine,
@@ -397,7 +392,7 @@ pub(crate) unsafe fn create_system_thread(
         let _ = take_start(slot);
         return STATUS_INSUFFICIENT_RESOURCES;
     };
-    let status = announce(new.as_ptr().cast());
+    let status = announce(&new);
     if nt_success(status) {
         new.begin();
     } else {
