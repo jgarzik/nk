@@ -184,6 +184,12 @@ pub(crate) fn init() -> Result<(), &'static str> {
     Ok(())
 }
 
+/// True if the local APIC was initialized in x2APIC mode (used by VT-d to
+/// program `IRTA_REG.EIME` and 32-bit IRTE destination IDs).
+pub(super) fn is_x2apic() -> bool {
+    matches!(*MODE.get(), Mode::X2Apic)
+}
+
 /// Bring up the local APIC of the processor running this code.
 pub(super) fn init_cpu() {
     let mut base = rdmsr(MSR_APIC_BASE) | APIC_BASE_ENABLE;

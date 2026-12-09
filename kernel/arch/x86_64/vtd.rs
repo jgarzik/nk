@@ -6,7 +6,7 @@
 
 #![forbid(unsafe_code)]
 
-use crate::hal::iommu::{FrameTablePool, HwDomainId, HwFault, ReservedRegion};
+use crate::hal::iommu::{FrameTablePool, HwDomainId, HwFault, IrStatus, ReservedRegion};
 use crate::hal::pci;
 use crate::hal::platform;
 use crate::memory::{OwnedFrame, PAGE_SIZE, Pa, io::IoMapping};
@@ -16,9 +16,11 @@ use nk_acpi::dmar::{DeviceScope, DeviceScopeKind, parse_dmar};
 use nk_hal::iommu::{
     IommuMapError, IommuTableMem, PciBdf,
     vtd::{
-        self, CCMD_ICC, FSTS_PFO, FSTS_PPF, GCMD_SRTP, GCMD_TE, GSTS_RTPS, GSTS_TES, IOTLB_IVT,
-        REG_CAP, REG_CCMD, REG_ECAP, REG_FECTL, REG_FSTS, REG_GCMD, REG_GSTS, REG_RTADDR, VtdCaps,
-        VtdFaultRecord,
+        self, CCMD_ICC, FSTS_IQE, FSTS_PFO, FSTS_PPF, GCMD_CFI, GCMD_IRE, GCMD_QIE, GCMD_SIRTP,
+        GCMD_SRTP, GCMD_TE, GSTS_CFIS, GSTS_IRES, GSTS_IRTPS, GSTS_QIES, GSTS_RTPS, GSTS_TES,
+        IOTLB_IVT, IQ_ENTRIES, IQA_QS_256, IRT_ENTRIES, IRT_SIZE_256, IrteAllocator, IrteConfig,
+        IrteDeliveryMode, REG_CAP, REG_CCMD, REG_ECAP, REG_FECTL, REG_FSTS, REG_GCMD, REG_GSTS,
+        REG_IQA, REG_IQT, REG_IRTA, REG_RTADDR, SidVerify, VtdCaps, VtdFaultRecord,
     },
 };
 
@@ -75,33 +77,46 @@ fn bridge_bus_range(segment: u16, bus: u8, dev: u8, func: u8) -> Option<(u8, u8)
     (secondary != 0 && secondary <= subordinate).then_some((secondary, subordinate))
 }
 
+/// Queued Invalidation (QI) ring state for one VT-d unit.
+struct QiRing {
+    ring: OwnedFrame,
+    status: OwnedFrame,
+    tail: usize,
+    seq: u32,
+}
+
 /// One Intel VT-d DMA Remapping Hardware Unit (`DRHD`).
 struct VtdUnit {
     segment: u16,
     include_pci_all: bool,
     explicit_bdfs: Vec<(u8, u8, u8)>,
     bus_ranges: Vec<(u8, u8)>,
+    /// ACPI `DMAR` `DeviceScopeKind::IoApic` entries: `(ioapic_id, requester_sid)`.
+    ioapic_sids: Vec<(u8, u16)>,
     mmio: IoMapping,
     caps: VtdCaps,
     levels: u8,
     root_table: OwnedFrame,
     /// Per-bus 4 KiB Context Tables allocated on demand (indexed by PCI bus `0..=255`).
     context_tables: BTreeMap<u8, OwnedFrame>,
+    qi: Option<QiRing>,
+    qi_enabled: bool,
+    ir_enabled: bool,
     translation_enabled: bool,
 }
 
 impl Drop for VtdUnit {
     fn drop(&mut self) {
+        if self.ir_enabled {
+            self.clear_gcmd(GCMD_IRE, GSTS_IRES);
+            self.ir_enabled = false;
+        }
+        if self.qi_enabled {
+            self.clear_gcmd(GCMD_QIE, GSTS_QIES);
+            self.qi_enabled = false;
+        }
         if self.translation_enabled {
-            let mmio = self.mmio.mmio();
-            let base = mmio.read32(REG_GSTS) & 0x96FF_FFFF;
-            mmio.write32(REG_GCMD, base & !GCMD_TE);
-            for _ in 0..POLL_LIMIT {
-                if (mmio.read32(REG_GSTS) & GSTS_TES) == 0 {
-                    break;
-                }
-                core::hint::spin_loop();
-            }
+            self.clear_gcmd(GCMD_TE, GSTS_TES);
             self.translation_enabled = false;
         }
     }
@@ -142,7 +157,151 @@ impl VtdUnit {
         false
     }
 
-    fn invalidate_context(&self, domain_id: Option<u16>) {
+    fn clear_gcmd(&self, clear_bit: u32, wait_bit: u32) -> bool {
+        let mmio = self.mmio.mmio();
+        let base = mmio.read32(REG_GSTS) & 0x96FF_FFFF;
+        mmio.write32(REG_GCMD, base & !clear_bit);
+        for _ in 0..POLL_LIMIT {
+            if (mmio.read32(REG_GSTS) & wait_bit) == 0 {
+                return true;
+            }
+            core::hint::spin_loop();
+        }
+        false
+    }
+
+    fn enable_qi(&mut self) -> bool {
+        if !self.caps.qi {
+            return false;
+        }
+        let Some(ring) = OwnedFrame::alloc() else {
+            return false;
+        };
+        let Some(status) = OwnedFrame::alloc() else {
+            return false;
+        };
+        self.sync_table_frame(ring.pa());
+        self.sync_table_frame(status.pa());
+        let mmio = self.mmio.mmio();
+        mmio.write64(REG_IQT, 0);
+        mmio.write64(REG_IQA, vtd::iqa_reg(ring.pa().raw(), IQA_QS_256));
+        if !self.write_gcmd(GCMD_QIE, GSTS_QIES) {
+            return false;
+        }
+        self.qi = Some(QiRing {
+            ring,
+            status,
+            tail: 0,
+            seq: 0,
+        });
+        self.qi_enabled = true;
+        true
+    }
+
+    /// Submit one 128-bit Queued Invalidation descriptor followed by a fenced
+    /// Invalidation Wait Descriptor (`SW = 1, FN = 1`) and wait synchronously
+    /// for hardware to write the completion sequence number.
+    fn submit_qi(&mut self, desc: (u64, u64)) -> bool {
+        let coherent = self.caps.coherent_walk;
+        let Some(qi) = self.qi.as_mut() else {
+            return false;
+        };
+        qi.seq = qi.seq.wrapping_add(1);
+        if qi.seq == 0 {
+            qi.seq = 1;
+        }
+        let seq = qi.seq;
+        let wait = vtd::qi_wait(qi.status.pa().raw(), seq);
+
+        let idx0 = qi.tail * 2;
+        qi.ring.write_u64(idx0, desc.0);
+        qi.ring.write_u64(idx0 + 1, desc.1);
+        qi.tail = (qi.tail + 1) % IQ_ENTRIES;
+
+        let idx1 = qi.tail * 2;
+        qi.ring.write_u64(idx1, wait.0);
+        qi.ring.write_u64(idx1 + 1, wait.1);
+        qi.tail = (qi.tail + 1) % IQ_ENTRIES;
+
+        let ring_pa = qi.ring.pa();
+        let status_pa = qi.status.pa();
+        let new_tail = (qi.tail as u64) << 4;
+
+        if !coherent {
+            flush_vtd_page(ring_pa);
+        }
+        crate::arch::store_barrier();
+        self.mmio.mmio().write64(REG_IQT, new_tail);
+
+        let target = u64::from(seq);
+        for _ in 0..POLL_LIMIT {
+            if !coherent {
+                flush_vtd_page(status_pa);
+            }
+            if let Some(qi_ref) = self.qi.as_ref()
+                && (qi_ref.status.read_u64(0) & 0xFFFF_FFFF) == target
+            {
+                return true;
+            }
+            core::hint::spin_loop();
+        }
+        let fsts = self.mmio.mmio().read32(REG_FSTS);
+        kprintln!("iommu: VT-d QI wait timeout (seq={seq}, fsts={fsts:#x})");
+        if (fsts & FSTS_IQE) != 0 {
+            self.mmio.mmio().write32(REG_FSTS, FSTS_IQE);
+        }
+        false
+    }
+
+    fn enable_ir(&mut self, irt_pa: Pa, x2apic: bool) -> bool {
+        if !self.qi_enabled || !self.caps.ir || (x2apic && !self.caps.eim) {
+            return false;
+        }
+        let irta = vtd::irta_reg(irt_pa.raw(), x2apic, IRT_SIZE_256);
+        self.mmio.mmio().write64(REG_IRTA, irta);
+        if !self.write_gcmd(GCMD_SIRTP, GSTS_IRTPS) {
+            return false;
+        }
+        if !self.invalidate_iec_global() {
+            return false;
+        }
+        // Per Intel VT-d spec, change one GCMD bit at a time: ensure CFI=0
+        // (block compatibility-format interrupts), then assert IRE=1.
+        if (self.mmio.mmio().read32(REG_GSTS) & GSTS_CFIS) != 0
+            && !self.clear_gcmd(GCMD_CFI, GSTS_CFIS)
+        {
+            return false;
+        }
+        if !self.write_gcmd(GCMD_IRE, GSTS_IRES) {
+            return false;
+        }
+        if (self.mmio.mmio().read32(REG_GSTS) & GSTS_CFIS) != 0 {
+            self.clear_gcmd(GCMD_IRE, GSTS_IRES);
+            return false;
+        }
+        self.ir_enabled = true;
+        true
+    }
+
+    fn invalidate_iec_global(&mut self) -> bool {
+        self.submit_qi(vtd::qi_iec_invalidate_global())
+    }
+
+    fn invalidate_iec_index(&mut self, index: u16, index_mask: u8) -> bool {
+        self.submit_qi(vtd::qi_iec_invalidate_index(index, index_mask))
+    }
+
+    fn invalidate_context(&mut self, domain_id: Option<u16>) {
+        // Per Intel VT-d Spec §6.5.2, once QI is enabled, all invalidations
+        // must go through the Invalidation Queue rather than CCMD_REG.
+        if self.qi_enabled {
+            let desc = match domain_id {
+                Some(did) => vtd::qi_context_invalidate_domain(did),
+                None => vtd::qi_context_invalidate_global(),
+            };
+            let _ = self.submit_qi(desc);
+            return;
+        }
         let mmio = self.mmio.mmio();
         let cmd = match domain_id {
             Some(did) => vtd::ccmd_invalidate_domain(did),
@@ -157,7 +316,17 @@ impl VtdUnit {
         }
     }
 
-    fn invalidate_iotlb(&self, domain_id: Option<u16>) {
+    fn invalidate_iotlb(&mut self, domain_id: Option<u16>) {
+        // Per Intel VT-d Spec §6.5.2, once QI is enabled, all invalidations
+        // must go through the Invalidation Queue rather than IOTLB_REG.
+        if self.qi_enabled {
+            let desc = match domain_id {
+                Some(did) => vtd::qi_iotlb_invalidate_domain(did),
+                None => vtd::qi_iotlb_invalidate_global(),
+            };
+            let _ = self.submit_qi(desc);
+            return;
+        }
         let mmio = self.mmio.mmio();
         let reg = self.caps.iro_offset + 8;
         let cmd = match domain_id {
@@ -218,11 +387,20 @@ struct VtdDomain {
     attached: Vec<(usize, PciBdf)>,
 }
 
+/// Shared 256-entry (4 KiB) Interrupt Remapping Table programmed into every
+/// IR-capable VT-d unit.
+struct InterruptRemapState {
+    irt_frame: OwnedFrame,
+    allocator: IrteAllocator,
+    x2apic: bool,
+}
+
 /// Active Intel VT-d hardware IOMMU state across all ACPI `DRHD` units.
 pub(crate) struct HwIommu {
     units: Vec<VtdUnit>,
     reserved: Vec<ReservedRegion>,
     domains: BTreeMap<u32, VtdDomain>,
+    ir: Option<InterruptRemapState>,
     next_domain_handle: u32,
     next_did: u16,
     max_did: u16,
@@ -303,6 +481,7 @@ impl HwIommu {
             let root_table = OwnedFrame::alloc()?;
             let mut explicit_bdfs = Vec::new();
             let mut bus_ranges = Vec::new();
+            let mut ioapic_sids = Vec::new();
             for s in drhd.scopes() {
                 if matches!(
                     s.kind,
@@ -317,6 +496,14 @@ impl HwIommu {
                         bus_ranges.try_reserve(1).ok()?;
                         bus_ranges.push(range);
                     }
+                } else if s.kind == DeviceScopeKind::IoApic
+                    && let Some((bus, dev, func)) = resolve_scope_bdf(drhd.segment, &s)
+                    && dev < 32
+                    && func < 8
+                {
+                    let sid = (u16::from(bus) << 8) | (u16::from(dev) << 3) | u16::from(func);
+                    ioapic_sids.try_reserve(1).ok()?;
+                    ioapic_sids.push((s.enumeration_id, sid));
                 }
             }
 
@@ -325,11 +512,15 @@ impl HwIommu {
                 include_pci_all: drhd.include_pci_all(),
                 explicit_bdfs,
                 bus_ranges,
+                ioapic_sids,
                 mmio,
                 caps,
                 levels,
                 root_table,
                 context_tables: BTreeMap::new(),
+                qi: None,
+                qi_enabled: false,
+                ir_enabled: false,
                 translation_enabled: false,
             };
             unit.sync_table_frame(unit.root_table.pa());
@@ -359,13 +550,18 @@ impl HwIommu {
             u.levels = common_levels;
         }
 
-        // Enable translation across all units in a second pass; if any unit
-        // fails, `Drop for VtdUnit` disables translation on already-enabled
-        // units before freeing their root tables.
+        // Enable Queued Invalidation (when supported) and DMA translation
+        // across all units in a second pass; if any unit fails, `Drop for
+        // VtdUnit` disables translation/QI/IR on already-enabled units before
+        // freeing their tables.
         for (idx, unit) in units.iter_mut().enumerate() {
             unit.mmio.mmio().write32(REG_FECTL, 1 << 31);
             let mut discarded = Vec::new();
             unit.drain_faults(idx, &mut discarded);
+
+            if unit.caps.qi && !unit.enable_qi() {
+                kprintln!("iommu: VT-d unit {idx} failed to enable Queued Invalidation");
+            }
 
             unit.mmio
                 .mmio()
@@ -383,10 +579,54 @@ impl HwIommu {
             unit.translation_enabled = true;
         }
 
+        // Enable Interrupt Remapping (with CFI=0) when firmware advertises
+        // DMAR.INTR_REMAP and every DRHD unit supports QI + IR (+ EIM under x2APIC).
+        let x2apic = super::apic::is_x2apic();
+        let can_ir = dmar.interrupt_remapping_supported()
+            && units
+                .iter()
+                .all(|u| u.qi_enabled && u.caps.ir && (!x2apic || u.caps.eim));
+        let ir = if can_ir {
+            if let Some(irt_frame) = OwnedFrame::alloc() {
+                let irt_pa = irt_frame.pa();
+                for u in &units {
+                    u.sync_table_frame(irt_pa);
+                }
+                let mut ok = true;
+                for (idx, u) in units.iter_mut().enumerate() {
+                    if !u.enable_ir(irt_pa, x2apic) {
+                        kprintln!("iommu: VT-d unit {idx} failed to enable Interrupt Remapping");
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok {
+                    Some(InterruptRemapState {
+                        irt_frame,
+                        allocator: IrteAllocator::new(),
+                        x2apic,
+                    })
+                } else {
+                    for u in &mut units {
+                        if u.ir_enabled {
+                            u.clear_gcmd(GCMD_IRE, GSTS_IRES);
+                            u.ir_enabled = false;
+                        }
+                    }
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         Some(Self {
             units,
             reserved,
             domains: BTreeMap::new(),
+            ir,
             next_domain_handle: 1,
             next_did: 1,
             max_did,
@@ -589,7 +829,7 @@ impl HwIommu {
         let did = dom.did;
         let needs_cm_flush = self.units.iter().any(|u| u.caps.caching_mode);
         if needs_cm_flush {
-            for unit in &self.units {
+            for unit in &mut self.units {
                 if unit.caps.caching_mode {
                     unit.invalidate_iotlb(Some(did));
                 }
@@ -609,7 +849,7 @@ impl HwIommu {
         };
         let did = dom.did;
         if dom.attached.is_empty() {
-            for unit in &self.units {
+            for unit in &mut self.units {
                 unit.invalidate_iotlb(Some(did));
             }
         } else {
@@ -623,5 +863,204 @@ impl HwIommu {
         for (idx, unit) in self.units.iter().enumerate() {
             unit.drain_faults(idx, out);
         }
+    }
+
+    // --- Intel VT-d Interrupt Remapping (IRTE) ---
+
+    pub(crate) fn ir_active(&self) -> bool {
+        self.ir.is_some()
+    }
+
+    pub(crate) fn ir_status(&self) -> Option<IrStatus> {
+        let ir = self.ir.as_ref()?;
+        let ires = self
+            .units
+            .iter()
+            .all(|u| (u.mmio.mmio().read32(REG_GSTS) & GSTS_IRES) != 0);
+        let qies = self
+            .units
+            .iter()
+            .all(|u| (u.mmio.mmio().read32(REG_GSTS) & GSTS_QIES) != 0);
+        let cfis = self
+            .units
+            .iter()
+            .any(|u| (u.mmio.mmio().read32(REG_GSTS) & GSTS_CFIS) != 0);
+        let ioapic_count = self.units.iter().map(|u| u.ioapic_sids.len()).sum();
+        Some(IrStatus {
+            ires,
+            qies,
+            cfis,
+            eime: ir.x2apic,
+            active_irtes: ir.allocator.allocated_count(),
+            total_irtes: IRT_ENTRIES,
+            ioapic_count,
+        })
+    }
+
+    fn ioapic_sid(&self, ioapic_id: u8) -> Option<u16> {
+        self.units
+            .iter()
+            .flat_map(|u| u.ioapic_sids.iter())
+            .find_map(|&(id, sid)| (id == ioapic_id).then_some(sid))
+    }
+
+    fn sync_irt_and_invalidate(&mut self, base: u16, index_mask: u8) {
+        let Some(irt_pa) = self.ir.as_ref().map(|ir| ir.irt_frame.pa()) else {
+            return;
+        };
+        for u in &self.units {
+            u.sync_table_frame(irt_pa);
+        }
+        crate::arch::store_barrier();
+        for u in &mut self.units {
+            if u.ir_enabled {
+                let _ = u.invalidate_iec_index(base, index_mask);
+            }
+        }
+    }
+
+    fn write_irte_slot(&mut self, handle: u16, cfg: IrteConfig) {
+        let Some(ir) = self.ir.as_mut() else {
+            return;
+        };
+        let (lo, hi) = cfg.encode(ir.x2apic);
+        let idx = usize::from(handle) * 2;
+        if cfg.present {
+            ir.irt_frame.write_u64(idx + 1, hi);
+            crate::arch::store_barrier();
+            ir.irt_frame.write_u64(idx, lo);
+        } else {
+            ir.irt_frame.write_u64(idx, 0);
+            ir.irt_frame.write_u64(idx + 1, 0);
+        }
+    }
+
+    pub(crate) fn ir_alloc_ioapic(
+        &mut self,
+        ioapic_id: u8,
+        vector: u8,
+        dest_apic_id: u32,
+        level_triggered: bool,
+    ) -> Option<u16> {
+        let sid = self.ioapic_sid(ioapic_id)?;
+        let handle = self.ir.as_mut()?.allocator.alloc()?;
+        let cfg = IrteConfig {
+            present: true,
+            dest_apic_id,
+            vector,
+            level_triggered,
+            delivery_mode: IrteDeliveryMode::Fixed,
+            sid,
+            svt: SidVerify::AllBits,
+        };
+        self.write_irte_slot(handle, cfg);
+        self.sync_irt_and_invalidate(handle, 0);
+        Some(handle)
+    }
+
+    pub(crate) fn ir_alloc_msi(
+        &mut self,
+        bdf: Option<PciBdf>,
+        vector: u8,
+        dest_apic_id: u32,
+    ) -> Option<u16> {
+        let (sid, svt) = match bdf {
+            Some(b) => (b.requester_id(), SidVerify::AllBits),
+            None => (0, SidVerify::None),
+        };
+        self.ir_alloc_raw_sid(sid, svt, vector, dest_apic_id)
+    }
+
+    pub(crate) fn ir_alloc_msi_block(
+        &mut self,
+        bdf: Option<PciBdf>,
+        first_vector: u8,
+        count: usize,
+        dest_apic_id: u32,
+    ) -> Option<u16> {
+        if count == 0 || count > IRT_ENTRIES || usize::from(first_vector) + count > 256 {
+            return None;
+        }
+        let (sid, svt) = match bdf {
+            Some(b) => (b.requester_id(), SidVerify::AllBits),
+            None => (0, SidVerify::None),
+        };
+        let base = self.ir.as_mut()?.allocator.alloc_contiguous(count)?;
+        for i in 0..count {
+            let Ok(off) = u8::try_from(i) else {
+                break;
+            };
+            let cfg = IrteConfig {
+                present: true,
+                dest_apic_id,
+                vector: first_vector.wrapping_add(off),
+                level_triggered: false,
+                delivery_mode: IrteDeliveryMode::Fixed,
+                sid,
+                svt,
+            };
+            self.write_irte_slot(base + u16::from(off), cfg);
+        }
+        if count.is_power_of_two() {
+            let mask = u8::try_from(count.trailing_zeros()).unwrap_or(0);
+            self.sync_irt_and_invalidate(base, mask);
+        } else {
+            for i in 0..count {
+                if let Ok(off) = u16::try_from(i) {
+                    self.sync_irt_and_invalidate(base + off, 0);
+                }
+            }
+        }
+        Some(base)
+    }
+
+    pub(crate) fn ir_alloc_raw_sid(
+        &mut self,
+        sid: u16,
+        svt: SidVerify,
+        vector: u8,
+        dest_apic_id: u32,
+    ) -> Option<u16> {
+        let handle = self.ir.as_mut()?.allocator.alloc()?;
+        let cfg = IrteConfig {
+            present: true,
+            dest_apic_id,
+            vector,
+            level_triggered: false,
+            delivery_mode: IrteDeliveryMode::Fixed,
+            sid,
+            svt,
+        };
+        self.write_irte_slot(handle, cfg);
+        self.sync_irt_and_invalidate(handle, 0);
+        Some(handle)
+    }
+
+    pub(crate) fn ir_free(&mut self, handle: u16) {
+        let is_alloc = self
+            .ir
+            .as_ref()
+            .is_some_and(|ir| ir.allocator.is_allocated(handle));
+        if !is_alloc {
+            return;
+        }
+        let absent = IrteConfig {
+            present: false,
+            dest_apic_id: 0,
+            vector: 0,
+            level_triggered: false,
+            delivery_mode: IrteDeliveryMode::Fixed,
+            sid: 0,
+            svt: SidVerify::None,
+        };
+        self.write_irte_slot(handle, absent);
+        self.sync_irt_and_invalidate(handle, 0);
+        if let Some(ir) = self.ir.as_mut() {
+            let _ = ir.allocator.free(handle);
+        }
+    }
+
+    pub(crate) fn ir_find_unused_handle(&self) -> Option<u16> {
+        self.ir.as_ref()?.allocator.find_unused()
     }
 }

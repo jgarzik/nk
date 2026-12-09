@@ -49,7 +49,8 @@ impl DomainId {
     }
 }
 
-/// Hardware-recorded DMA fault event drained from VT-d `FRCD` or SMMUv3 EventQ.
+/// Hardware-recorded DMA or Interrupt Remapping fault event drained from VT-d
+/// `FRCD` or SMMUv3 EventQ.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct HwFault {
     pub unit: usize,
@@ -57,6 +58,20 @@ pub(crate) struct HwFault {
     pub is_read: bool,
     pub reason: u8,
     pub address: u64,
+}
+
+/// Live hardware Interrupt Remapping status snapshot (Intel VT-d `GSTS` + IRT
+/// accounting).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(crate) struct IrStatus {
+    pub ires: bool,
+    pub qies: bool,
+    pub cfis: bool,
+    pub eime: bool,
+    pub active_irtes: usize,
+    pub total_irtes: usize,
+    pub ioapic_count: usize,
 }
 
 /// Firmware-declared reserved DMA memory region (ACPI `DMAR` RMRR).
@@ -171,13 +186,22 @@ pub(crate) fn init(info: &BootInfo) {
     let backend = hw.backend_name();
     let units = hw.unit_count();
     let rmrrs = hw.reserved_regions().len();
+    let ir_on = crate::arch::iommu_ir_active(&hw);
     *IOMMU.lock() = Some(IommuState {
         hw,
         domains: BTreeMap::new(),
         default_domains: BTreeMap::new(),
         next_id: 1,
     });
-    kprintln!("iommu: {backend} active ({units} unit(s), {rmrrs} reserved region(s); strict IOVA)");
+    if ir_on {
+        kprintln!(
+            "iommu: {backend} active ({units} unit(s), {rmrrs} reserved region(s); strict IOVA, IRTE active, CFI=0)"
+        );
+    } else {
+        kprintln!(
+            "iommu: {backend} active ({units} unit(s), {rmrrs} reserved region(s); strict IOVA)"
+        );
+    }
 }
 
 /// True if at least one hardware IOMMU unit is active.
@@ -572,21 +596,33 @@ pub(crate) fn unmap_range(
     any
 }
 
-/// Drain any hardware DMA faults logged across all active IOMMU units.
+/// Drain any hardware DMA or Interrupt Remapping faults logged across all active IOMMU units.
 pub(crate) fn drain_faults() -> Vec<HwFault> {
     let mut out = Vec::new();
+    let mut ir_on = false;
     if let Some(st) = IOMMU.lock().as_mut() {
+        ir_on = crate::arch::iommu_ir_active(&st.hw);
         st.hw.drain_faults(&mut out);
     }
     for f in &out {
-        kprintln!(
-            "iommu: DMA fault unit={} src={:#06x} {} addr={:#x} reason={:#04x}",
-            f.unit,
-            f.source_id,
-            if f.is_read { "READ" } else { "WRITE" },
-            f.address,
-            f.reason
-        );
+        if ir_on && let Some(name) = nk_hal::iommu::vtd::ir_fault_reason_name(f.reason) {
+            kprintln!(
+                "iommu: IR fault unit={} src={:#06x} handle={} reason={:#04x} ({name})",
+                f.unit,
+                f.source_id,
+                f.address >> 48,
+                f.reason,
+            );
+        } else {
+            kprintln!(
+                "iommu: DMA fault unit={} src={:#06x} {} addr={:#x} reason={:#04x}",
+                f.unit,
+                f.source_id,
+                if f.is_read { "READ" } else { "WRITE" },
+                f.address,
+                f.reason
+            );
+        }
     }
     out
 }
@@ -736,4 +772,127 @@ pub(crate) fn query_input_mapping(bdf: PciBdf) -> Option<u32> {
     let guard = IOMMU.lock();
     let st = guard.as_ref()?;
     st.hw.input_mapping_id(bdf)
+}
+
+/// Borrowed handle to the active Interrupt Remapping hardware backend while
+/// holding `IOMMU` (`Rank::Iommu`, strictly outer to `Rank::InterruptRouting`).
+pub(crate) struct IrHandle<'a>(&'a mut HwIommu);
+
+impl IrHandle<'_> {
+    pub(crate) fn alloc_ioapic(
+        &mut self,
+        ioapic_id: u8,
+        vector: u8,
+        dest_apic_id: u32,
+        level_triggered: bool,
+    ) -> Option<u16> {
+        crate::arch::iommu_ir_alloc_ioapic(self.0, ioapic_id, vector, dest_apic_id, level_triggered)
+    }
+
+    pub(crate) fn alloc_msi(
+        &mut self,
+        bdf: Option<PciBdf>,
+        vector: u8,
+        dest_apic_id: u32,
+    ) -> Option<u16> {
+        crate::arch::iommu_ir_alloc_msi(self.0, bdf, vector, dest_apic_id)
+    }
+
+    pub(crate) fn alloc_msi_block(
+        &mut self,
+        bdf: Option<PciBdf>,
+        first_vector: u8,
+        count: usize,
+        dest_apic_id: u32,
+    ) -> Option<u16> {
+        crate::arch::iommu_ir_alloc_msi_block(self.0, bdf, first_vector, count, dest_apic_id)
+    }
+
+    pub(crate) fn free(&mut self, handle: u16) {
+        crate::arch::iommu_ir_free(self.0, handle);
+    }
+}
+
+/// Run `f` while holding `IOMMU` (`Rank::Iommu`), passing `Some(&mut IrHandle)`
+/// when hardware Interrupt Remapping is active.
+pub(crate) fn with_ir<R>(f: impl FnOnce(Option<&mut IrHandle<'_>>) -> R) -> R {
+    let mut guard = IOMMU.lock();
+    if let Some(st) = guard.as_mut()
+        && crate::arch::iommu_ir_active(&st.hw)
+    {
+        let mut handle = IrHandle(&mut st.hw);
+        f(Some(&mut handle))
+    } else {
+        drop(guard);
+        f(None)
+    }
+}
+
+/// True if hardware Interrupt Remapping (Intel VT-d IRTE) is active.
+#[allow(dead_code)]
+pub(crate) fn ir_active() -> bool {
+    IOMMU
+        .lock()
+        .as_ref()
+        .is_some_and(|s| crate::arch::iommu_ir_active(&s.hw))
+}
+
+/// Read live hardware Interrupt Remapping status (`GSTS.IRES/QIES/CFIS` and
+/// IRTE allocation accounting), or `None` if IR is inactive.
+#[allow(dead_code)]
+pub(crate) fn ir_status() -> Option<IrStatus> {
+    let guard = IOMMU.lock();
+    let st = guard.as_ref()?;
+    crate::arch::iommu_ir_status(&st.hw)
+}
+
+/// Allocate an IRTE for an I/O APIC line governed by `ioapic_id`.
+#[allow(dead_code)]
+pub(crate) fn ir_alloc_ioapic(
+    ioapic_id: u8,
+    vector: u8,
+    dest_apic_id: u32,
+    level_triggered: bool,
+) -> Option<u16> {
+    let mut guard = IOMMU.lock();
+    let st = guard.as_mut()?;
+    crate::arch::iommu_ir_alloc_ioapic(&mut st.hw, ioapic_id, vector, dest_apic_id, level_triggered)
+}
+
+/// Allocate an IRTE for a PCI MSI/MSI-X vector with strict BDF SID verification.
+#[allow(dead_code)]
+pub(crate) fn ir_alloc_msi(bdf: Option<PciBdf>, vector: u8, dest_apic_id: u32) -> Option<u16> {
+    let mut guard = IOMMU.lock();
+    let st = guard.as_mut()?;
+    crate::arch::iommu_ir_alloc_msi(&mut st.hw, bdf, vector, dest_apic_id)
+}
+
+/// Allocate an IRTE with an explicit Source-ID and verification mode.
+#[allow(dead_code)]
+pub(crate) fn ir_alloc_raw_sid(
+    sid: u16,
+    svt: nk_hal::iommu::vtd::SidVerify,
+    vector: u8,
+    dest_apic_id: u32,
+) -> Option<u16> {
+    let mut guard = IOMMU.lock();
+    let st = guard.as_mut()?;
+    crate::arch::iommu_ir_alloc_raw_sid(&mut st.hw, sid, svt, vector, dest_apic_id)
+}
+
+/// Clear and free a previously allocated IRTE handle with synchronous IEC invalidation.
+#[allow(dead_code)]
+pub(crate) fn ir_free(handle: u16) {
+    let mut guard = IOMMU.lock();
+    if let Some(st) = guard.as_mut() {
+        crate::arch::iommu_ir_free(&mut st.hw, handle);
+    }
+}
+
+/// Return any currently unallocated (`P = 0`) IRTE handle without allocating it.
+#[allow(dead_code)]
+pub(crate) fn ir_find_unused_handle() -> Option<u16> {
+    let guard = IOMMU.lock();
+    let st = guard.as_ref()?;
+    crate::arch::iommu_ir_find_unused_handle(&st.hw)
 }

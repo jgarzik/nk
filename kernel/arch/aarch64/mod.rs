@@ -32,6 +32,86 @@ pub(crate) use device::{
     InterruptVectors, LineController, acpi_device_interrupts, hal_hardware_id, interrupt_message,
     isa_line, level_line_polarity,
 };
+
+pub(crate) fn interrupt_message_remappable(
+    _handle: u16,
+    _shv: bool,
+    _subhandle: u16,
+) -> Option<(u64, u32)> {
+    None
+}
+
+pub(crate) fn processor_apic_id(_processor: usize) -> Option<u32> {
+    None
+}
+
+pub(crate) fn line_controller_ioapic_id(_ctrl: &LineController, _gsi: u32) -> Option<u8> {
+    None
+}
+
+pub(crate) fn line_controller_route(
+    ctrl: &mut LineController,
+    line: nk_hal::interrupt::Line,
+    vector: u32,
+    level: u8,
+    processor: usize,
+    _irte_handle: Option<u16>,
+) -> bool {
+    ctrl.line_route(line, vector, level, processor)
+}
+
+pub(crate) fn iommu_ir_active(_hw: &iommu::HwIommu) -> bool {
+    false
+}
+
+pub(crate) fn iommu_ir_status(_hw: &iommu::HwIommu) -> Option<crate::hal::iommu::IrStatus> {
+    None
+}
+
+pub(crate) fn iommu_ir_alloc_ioapic(
+    _hw: &mut iommu::HwIommu,
+    _ioapic_id: u8,
+    _vector: u8,
+    _dest_apic_id: u32,
+    _level_triggered: bool,
+) -> Option<u16> {
+    None
+}
+
+pub(crate) fn iommu_ir_alloc_msi(
+    _hw: &mut iommu::HwIommu,
+    _bdf: Option<nk_hal::iommu::PciBdf>,
+    _vector: u8,
+    _dest_apic_id: u32,
+) -> Option<u16> {
+    None
+}
+
+pub(crate) fn iommu_ir_alloc_msi_block(
+    _hw: &mut iommu::HwIommu,
+    _bdf: Option<nk_hal::iommu::PciBdf>,
+    _first_vector: u8,
+    _count: usize,
+    _dest_apic_id: u32,
+) -> Option<u16> {
+    None
+}
+
+pub(crate) fn iommu_ir_alloc_raw_sid(
+    _hw: &mut iommu::HwIommu,
+    _sid: u16,
+    _svt: nk_hal::iommu::vtd::SidVerify,
+    _vector: u8,
+    _dest_apic_id: u32,
+) -> Option<u16> {
+    None
+}
+
+pub(crate) fn iommu_ir_free(_hw: &mut iommu::HwIommu, _handle: u16) {}
+
+pub(crate) fn iommu_ir_find_unused_handle(_hw: &iommu::HwIommu) -> Option<u16> {
+    None
+}
 pub(crate) use pci::{AML_FORBIDDEN_PORTS, PciPorts, port_read, port_write};
 pub(crate) use user::{
     KeUserModeCallback, NtCallbackReturn, continue_ex, continue_thread, enter_user_mode,

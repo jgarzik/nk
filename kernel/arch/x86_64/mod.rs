@@ -40,8 +40,78 @@ pub(crate) use chkstk::nk_chkstk;
 pub(crate) use ioapic::TestSource as InterruptTestSource;
 pub(crate) use ioapic::{
     InterruptVectors, LineController, acpi_device_interrupts, hal_hardware_id, interrupt_message,
-    isa_line, level_line_polarity,
+    interrupt_message_remappable, isa_line, level_line_polarity, processor_apic_id,
 };
+
+pub(crate) fn line_controller_ioapic_id(ctrl: &LineController, gsi: u32) -> Option<u8> {
+    ctrl.ioapic_id_for_gsi(gsi)
+}
+
+pub(crate) fn line_controller_route(
+    ctrl: &mut LineController,
+    line: nk_hal::interrupt::Line,
+    vector: u32,
+    level: u8,
+    processor: usize,
+    irte_handle: Option<u16>,
+) -> bool {
+    ctrl.line_route_with_irte(line, vector, level, processor, irte_handle)
+}
+
+pub(crate) fn iommu_ir_active(hw: &iommu::HwIommu) -> bool {
+    hw.ir_active()
+}
+
+pub(crate) fn iommu_ir_status(hw: &iommu::HwIommu) -> Option<crate::hal::iommu::IrStatus> {
+    hw.ir_status()
+}
+
+pub(crate) fn iommu_ir_alloc_ioapic(
+    hw: &mut iommu::HwIommu,
+    ioapic_id: u8,
+    vector: u8,
+    dest_apic_id: u32,
+    level_triggered: bool,
+) -> Option<u16> {
+    hw.ir_alloc_ioapic(ioapic_id, vector, dest_apic_id, level_triggered)
+}
+
+pub(crate) fn iommu_ir_alloc_msi(
+    hw: &mut iommu::HwIommu,
+    bdf: Option<nk_hal::iommu::PciBdf>,
+    vector: u8,
+    dest_apic_id: u32,
+) -> Option<u16> {
+    hw.ir_alloc_msi(bdf, vector, dest_apic_id)
+}
+
+pub(crate) fn iommu_ir_alloc_msi_block(
+    hw: &mut iommu::HwIommu,
+    bdf: Option<nk_hal::iommu::PciBdf>,
+    first_vector: u8,
+    count: usize,
+    dest_apic_id: u32,
+) -> Option<u16> {
+    hw.ir_alloc_msi_block(bdf, first_vector, count, dest_apic_id)
+}
+
+pub(crate) fn iommu_ir_alloc_raw_sid(
+    hw: &mut iommu::HwIommu,
+    sid: u16,
+    svt: nk_hal::iommu::vtd::SidVerify,
+    vector: u8,
+    dest_apic_id: u32,
+) -> Option<u16> {
+    hw.ir_alloc_raw_sid(sid, svt, vector, dest_apic_id)
+}
+
+pub(crate) fn iommu_ir_free(hw: &mut iommu::HwIommu, handle: u16) {
+    hw.ir_free(handle);
+}
+
+pub(crate) fn iommu_ir_find_unused_handle(hw: &iommu::HwIommu) -> Option<u16> {
+    hw.ir_find_unused_handle()
+}
 pub(crate) use pci::{AML_FORBIDDEN_PORTS, PciPorts, port_read, port_write};
 
 pub(crate) use apic::{
