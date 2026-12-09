@@ -21,7 +21,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 use nk_ntabi::ob::{Handle, OBJECT_ATTRIBUTES};
 use nk_ntabi::status::*;
-use nk_registry::log::{self, LogError};
+use nk_registry::log::{self, LogError, LogSlot};
 use nk_registry::regf::{BASE_BLOCK, Regf, checksum};
 use nk_registry::save::{self, SaveError};
 use nk_registry::{ImportError, KeyId};
@@ -47,7 +47,7 @@ struct MountedHive {
     reg_path: String,
     file_path: String,
     sequence: u32,
-    next_log: u8,
+    next_log: LogSlot,
     dirty: bool,
     generation: u64,
     /// `HiveState::write_seq` snapshot captured under `HIVE.read()` when
@@ -498,7 +498,7 @@ fn create_path_under_root(rel_path: &str) -> Result<KeyId, NTSTATUS> {
 fn read_and_recover_hive(
     file_path: &str,
     rq: &Requestor<'_>,
-) -> Result<(Vec<u8>, u32, usize, Option<u8>), NTSTATUS> {
+) -> Result<(Vec<u8>, u32, usize, Option<LogSlot>), NTSTATUS> {
     let mut primary = read_nt_file_as(file_path, rq)?;
     let log1 = read_nt_file_as(&format!("{file_path}.LOG1"), rq).ok();
     let log2 = read_nt_file_as(&format!("{file_path}.LOG2"), rq).ok();
@@ -555,10 +555,7 @@ fn load_hive_internal(
         // file is still dirty: leave `last_flushed = None`, mark `dirty = true`, and
         // select the INACTIVE log slot for the next flush so we never overwrite the
         // sole valid recovery log before the primary is sealed.
-        let next_log = match active_slot {
-            Some(0) => 1,
-            _ => 0,
-        };
+        let next_log = active_slot.map_or(LogSlot::Log1, LogSlot::other);
         let (dirty, last_flushed) = if replayed > 0 {
             (true, None)
         } else {
@@ -620,7 +617,7 @@ fn flush_mount_locked(key: KeyId) -> Result<u64, NTSTATUS> {
         if !m.dirty && m.last_flushed.is_some() && m.flushed_write_seq == cur_write_seq {
             return Ok(cur_write_seq);
         }
-        let log_suffix = if m.next_log == 0 { ".LOG1" } else { ".LOG2" };
+        let log_suffix = m.next_log.suffix();
         let file_path = try_string(&m.file_path)?;
         let log_path = try_concat_str(&m.file_path, log_suffix)?;
         (
@@ -675,7 +672,7 @@ fn flush_mount_locked(key: KeyId) -> Result<u64, NTSTATUS> {
                 .find(|m| m.root == root && m.mount_id == mount_id)
             {
                 m.sequence = new_seq;
-                m.next_log ^= 1;
+                m.next_log = m.next_log.other();
                 m.last_flushed = None;
             }
         }
@@ -688,7 +685,7 @@ fn flush_mount_locked(key: KeyId) -> Result<u64, NTSTATUS> {
         .find(|m| m.root == root && m.mount_id == mount_id)
     {
         m.sequence = new_seq;
-        m.next_log ^= 1;
+        m.next_log = m.next_log.other();
         m.flushed_write_seq = ser_write_seq;
         // Only clear `dirty` if no concurrent mutation bumped `generation`
         // since we captured `snap_gen` before serializing `new_image`. Any
@@ -785,10 +782,7 @@ pub(crate) fn initialize_registry(rq: &Requestor<'_>, _boot_condition: u16) -> N
                                     }
                                 }
                             }
-                            let nl = match active_slot {
-                                Some(0) => 1,
-                                _ => 0,
-                            };
+                            let nl = active_slot.map_or(LogSlot::Log1, LogSlot::other);
                             let lf = if replayed > 0 {
                                 None
                             } else {
@@ -796,7 +790,7 @@ pub(crate) fn initialize_registry(rq: &Requestor<'_>, _boot_condition: u16) -> N
                             };
                             (seq, nl, lf)
                         }
-                        Err(_) => (1, 0, None),
+                        Err(_) => (1, LogSlot::Log1, None),
                     };
                     {
                         let mut mounts = MOUNTS.lock();
