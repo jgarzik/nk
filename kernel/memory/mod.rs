@@ -230,9 +230,8 @@ pub(crate) fn init(info: &BootInfo) -> Result<(), &'static str> {
     pfn::init(bitmap, layout.nframes)
 }
 
-/// Allocate `count` contiguous, zeroed frames. Returns the physical address.
-pub(in crate::memory) fn alloc_frames(count: usize) -> Option<Pa> {
-    let pfn = pfn::take(&mut pfn::lock(), PageCount::from_usize(count), None)?;
+fn alloc_frames_opt(count: usize, within: Option<&Within>) -> Option<Pa> {
+    let pfn = pfn::take(&mut pfn::lock(), PageCount::from_usize(count), within)?;
     let pa = pfn.pa();
     // SAFETY: the allocator just gave us exclusive ownership of these
     // frames, and the direct map covers all RAM.
@@ -240,14 +239,15 @@ pub(in crate::memory) fn alloc_frames(count: usize) -> Option<Pa> {
     Some(pa)
 }
 
+/// Allocate `count` contiguous, zeroed frames. Returns the physical address.
+pub(in crate::memory) fn alloc_frames(count: usize) -> Option<Pa> {
+    alloc_frames_opt(count, None)
+}
+
 /// Allocate `count` contiguous, zeroed frames where `within` allows.
 /// Returns the physical address.
 pub(in crate::memory) fn alloc_frames_within(count: usize, within: &Within) -> Option<Pa> {
-    let pfn = pfn::take(&mut pfn::lock(), PageCount::from_usize(count), Some(within))?;
-    let pa = pfn.pa();
-    // SAFETY: as in `alloc_frames`.
-    unsafe { core::ptr::write_bytes(phys_to_virt(pa), 0, count * PAGE_SIZE) };
-    Some(pa)
+    alloc_frames_opt(count, Some(within))
 }
 
 /// Whether the `bytes` bytes of physical memory at `pa` are all RAM, of
@@ -326,6 +326,22 @@ impl OwnedFrame {
         self.pa.pfn()
     }
 
+    /// Read the 64-bit word at `index` (`0..512`) inside this owned frame via
+    /// volatile access (suitable for hardware page tables and descriptor rings).
+    #[inline]
+    pub(crate) fn read_u64(&self, index: usize) -> u64 {
+        assert!(index < PAGE_SIZE / 8, "OwnedFrame::read_u64 out of bounds");
+        read_direct_u64(self.pa, index)
+    }
+
+    /// Write the 64-bit word at `index` (`0..512`) inside this owned frame via
+    /// volatile access (suitable for hardware page tables and descriptor rings).
+    #[inline]
+    pub(crate) fn write_u64(&mut self, index: usize, value: u64) {
+        assert!(index < PAGE_SIZE / 8, "OwnedFrame::write_u64 out of bounds");
+        write_direct_u64(self.pa, index, value);
+    }
+
     /// Disarm the guard and transfer ownership of the physical address.
     #[inline]
     pub(crate) fn into_pa(self) -> Pa {
@@ -389,6 +405,30 @@ impl OwnedFrames {
         self.pa
     }
 
+    /// Read the 64-bit word at `index` (`0..self.count * 512`) inside this
+    /// owned frame run via volatile access.
+    #[inline]
+    #[allow(dead_code)] // Used by arm64 SMMUv3 stream table / queues.
+    pub(crate) fn read_u64(&self, index: usize) -> u64 {
+        assert!(
+            index < self.count * (PAGE_SIZE / 8),
+            "OwnedFrames::read_u64 out of bounds"
+        );
+        read_direct_u64(self.pa, index)
+    }
+
+    /// Write the 64-bit word at `index` (`0..self.count * 512`) inside this
+    /// owned frame run via volatile access.
+    #[inline]
+    #[allow(dead_code)] // Used by arm64 SMMUv3 stream table / queues.
+    pub(crate) fn write_u64(&mut self, index: usize, value: u64) {
+        assert!(
+            index < self.count * (PAGE_SIZE / 8),
+            "OwnedFrames::write_u64 out of bounds"
+        );
+        write_direct_u64(self.pa, index, value);
+    }
+
     /// Disarm the guard and transfer ownership of the run's physical address.
     #[inline]
     pub(crate) fn into_pa(self) -> Pa {
@@ -402,6 +442,20 @@ impl Drop for OwnedFrames {
         // SAFETY: `self` uniquely owns this live frame run from `alloc_frames`.
         unsafe { free_frames(self.pa, self.count) };
     }
+}
+
+#[inline]
+fn read_direct_u64(base: Pa, index: usize) -> u64 {
+    let slot = phys_to_virt(base).cast::<u64>().wrapping_add(index);
+    // SAFETY: caller bounds-checked `index` against its exclusively owned direct-mapped frame run.
+    unsafe { slot.read_volatile() }
+}
+
+#[inline]
+fn write_direct_u64(base: Pa, index: usize, value: u64) {
+    let slot = phys_to_virt(base).cast::<u64>().wrapping_add(index);
+    // SAFETY: caller bounds-checked `index` against its exclusively owned direct-mapped frame run.
+    unsafe { slot.write_volatile(value) };
 }
 
 /// RAII TLB shootdown accumulator over a contiguous bounding range `[lo, hi)`.

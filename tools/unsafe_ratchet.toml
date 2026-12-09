@@ -15,12 +15,12 @@ io_raw_deref_allowlist = [
 
 [production]
 interior_unsafe_fn = 944
-unsafe_stmts = 9746
+unsafe_stmts = 9744
 safe_fn_raw_ptr = 211
 unsafe_impl_send_sync = 58
 missing_invariants = 0
 per_the_contract_safe = 0
-per_the_contract_interior = 257
+per_the_contract_interior = 256
 mode_lowering = 0
 dot_body = 0
 provenance = 182
@@ -181,12 +181,12 @@ raw_thread_current = 0
 
 [subsystems.hal]
 interior_unsafe_fn = 29
-unsafe_stmts = 276
+unsafe_stmts = 273
 safe_fn_raw_ptr = 6
 unsafe_impl_send_sync = 1
 missing_invariants = 0
 per_the_contract_safe = 0
-per_the_contract_interior = 11
+per_the_contract_interior = 10
 mode_lowering = 0
 dot_body = 0
 provenance = 2
@@ -281,7 +281,7 @@ raw_thread_current = 0
 
 [subsystems.memory]
 interior_unsafe_fn = 40
-unsafe_stmts = 430
+unsafe_stmts = 431
 safe_fn_raw_ptr = 11
 unsafe_impl_send_sync = 7
 missing_invariants = 0

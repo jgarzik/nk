@@ -512,3 +512,26 @@ pub(crate) fn is_at_or_above(ancestor: usize, pdo: usize) -> bool {
     }
     false
 }
+
+/// Resolve the governing PCI `(segment, bus, device, function)` for `pdo` (or
+/// its nearest PCI ancestor in the PnP device tree), if the device lives on a
+/// PCI bus (`INTERFACE_TYPE::PCIBus = 5`).
+pub(crate) fn pci_bdf_for_pdo(pdo: usize) -> Option<nk_hal::iommu::PciBdf> {
+    const PCI_BUS_TYPE: u32 = 5;
+    let tree = TREE.lock();
+    let mut at = pdo;
+    while at != 0 {
+        let node = tree.iter().find(|n| n.pdo.addr() == at)?;
+        if let Some(bus) = node.bus
+            && bus.legacy_bus_type == PCI_BUS_TYPE
+        {
+            let segment = u16::try_from(bus.bus_number >> 8).ok()?;
+            let bus_num = bus.bus_number & 0xFF;
+            if let Some(bdf) = nk_hal::iommu::PciBdf::from_pnp(segment, bus_num, node.address) {
+                return Some(bdf);
+            }
+        }
+        at = node.parent;
+    }
+    None
+}

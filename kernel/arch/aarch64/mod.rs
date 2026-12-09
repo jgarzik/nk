@@ -12,12 +12,15 @@ pub(crate) mod platform;
 pub(crate) mod seh;
 #[cfg(feature = "selftest")]
 pub(crate) mod seh_test;
+pub(crate) mod smmu;
 mod smp;
 mod switch;
 mod trap;
 pub(crate) mod unwind;
 pub(crate) mod user;
 mod variadic;
+
+pub(crate) use smmu as iommu;
 
 pub(crate) use atomic::swap_pair;
 #[cfg(feature = "selftest")]

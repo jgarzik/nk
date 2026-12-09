@@ -45,20 +45,7 @@ pub(crate) fn init() {
             let target = match register.space {
                 RegisterSpace::Port(port) => Target::Port(port),
                 RegisterSpace::Memory(at) => {
-                    let protection = nk_memory::protect::Protection {
-                        access: true,
-                        write: true,
-                        exec: false,
-                        cache: nk_memory::pt::Cache::Uncached,
-                    };
-                    // SAFETY: ACPI FADT describes this fixed-hardware MMIO block.
-                    match unsafe {
-                        IoMapping::map_device(
-                            crate::memory::Pa::new(at),
-                            mapped_len as usize,
-                            protection,
-                        )
-                    } {
+                    match platform::map_acpi_mmio(crate::memory::Pa::new(at), mapped_len as usize) {
                         Some(mapping) => Target::Memory(mapping),
                         None => continue,
                     }

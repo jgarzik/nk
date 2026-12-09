@@ -87,6 +87,13 @@ struct ChannelState {
 /// RAII owner of a contiguous allocation from `mm::contig`.
 struct ContigBuffer(usize);
 
+impl ContigBuffer {
+    fn into_raw(self) -> usize {
+        let this = core::mem::ManuallyDrop::new(self);
+        this.0
+    }
+}
+
 impl Drop for ContigBuffer {
     fn drop(&mut self) {
         // SAFETY: `self` uniquely owns this contiguous buffer; when embedded in
@@ -105,15 +112,53 @@ struct UncachedCommon {
     _backing: ContigBuffer,
 }
 
+/// Tracked IOMMU mapping for a common buffer allocated on an adapter.
+#[derive(Clone, Copy)]
+struct IommuCommonMap {
+    va: u64,
+    iova: u64,
+    pages: usize,
+    domain: super::iommu::DomainId,
+}
+
+/// Tracked IOMMU mapping for an active `MapTransfer` / `MapTransferEx` transfer.
+#[derive(Clone, Copy)]
+struct IommuTransferMap {
+    key: u64,
+    iova: u64,
+    pages: usize,
+    domain: super::iommu::DomainId,
+}
+
+/// Per-adapter IOMMU domain binding and active IOVA mappings.
+struct AdapterIommu {
+    /// Active IOMMU domain governing this adapter (default or joined).
+    current: Option<super::iommu::DomainId>,
+    /// Per-device default domain owned by this adapter (destroyed on `PutDmaAdapter`).
+    default_owned: Option<super::iommu::DomainId>,
+    common_maps: pool::PoolVec<IommuCommonMap>,
+    transfer_maps: pool::PoolVec<IommuTransferMap>,
+}
+
 /// NK's state of an adapter.
 struct Own {
     magic: u32,
     limits: Limits,
+    /// Governing PCI `(segment, bus, device, function)` resolved from the PDO, if any.
+    bdf: Option<nk_hal::iommu::PciBdf>,
+    /// Active IOMMU domain binding and tracked IOVA mappings.
+    iommu: SpinLock<AdapterIommu>,
     /// Synchronized adapter channel state and pending waiter queue.
     channel: SpinLock<ChannelState>,
     /// Non-cached common buffer aliases owned by this adapter on architectures
     /// where `CacheEnabled == FALSE` requires a non-cached alias.
     uncached_common: SpinLock<pool::PoolVec<UncachedCommon>>,
+}
+
+impl Own {
+    fn active_domain(&self) -> Option<super::iommu::DomainId> {
+        self.iommu.lock().current
+    }
 }
 
 /// Architecture cache maintenance for DMA transfers (delegated to `kernel/arch`).
@@ -167,20 +212,50 @@ fn may_bounce(limits: &Limits) -> bool {
     memory::direct_map_bytes() - 1 > limits.highest()
 }
 
-/// Make an adapter for the device a description describes, and say how
+/// Make an adapter for the device a description describes, optionally bound to
+/// a PCI `(segment, bus, dev, func)` for hardware IOMMU isolation, and say how
 /// many map registers it has: the pages a transfer may span, plus one.
 /// `None` for a description NK makes no adapter for (`nk_hal::dma`) or
 /// when there is no memory.
 pub(crate) fn get_adapter(description: &Description) -> Option<(*mut DMA_ADAPTER, u32)> {
+    get_adapter_for_bdf(description, None)
+}
+
+pub(crate) fn get_adapter_for_bdf(
+    description: &Description,
+    bdf: Option<nk_hal::iommu::PciBdf>,
+) -> Option<(*mut DMA_ADAPTER, u32)> {
     let limits = dma::limits(description)?;
     let version = u16::try_from(description.version).ok()?;
     let adapter_size = u16::try_from(size_of::<DMA_ADAPTER>()).ok()?;
-    let block = pool::PoolBox::try_new(
+    let mut default_dom = None;
+    if let Some(dev_bdf) = bdf
+        && super::iommu::is_active()
+        && super::iommu::covers_bdf(dev_bdf)
+    {
+        let dom = super::iommu::create_domain(limits.highest())?;
+        if !super::iommu::attach_bdf(dom, dev_bdf) {
+            super::iommu::destroy_domain(dom);
+            return None;
+        }
+        default_dom = Some(dom);
+    }
+    let Ok(block_box) = pool::PoolBox::try_new(
         TAG_ADAPTER,
         Block {
             own: Own {
                 magic: ADAPTER_MAGIC,
                 limits,
+                bdf,
+                iommu: SpinLock::new(
+                    Rank::TableLeaf,
+                    AdapterIommu {
+                        current: default_dom,
+                        default_owned: default_dom,
+                        common_maps: pool::PoolVec::new(),
+                        transfer_maps: pool::PoolVec::new(),
+                    },
+                ),
                 channel: SpinLock::new(
                     Rank::TableLeaf,
                     ChannelState {
@@ -196,25 +271,30 @@ pub(crate) fn get_adapter(description: &Description) -> Option<(*mut DMA_ADAPTER
                 DmaOperations: &raw const OPERATIONS.0,
             },
         },
-    )
-    .ok()?
-    .into_raw();
+    ) else {
+        if let Some(dom) = default_dom {
+            super::iommu::destroy_domain(dom);
+        }
+        return None;
+    };
+    let block = block_box.into_raw();
     let adapter_ptr = block
         .wrapping_byte_add(core::mem::offset_of!(Block, adapter))
         .cast::<DMA_ADAPTER>();
     Some((adapter_ptr, limits.map_registers))
 }
 
-/// `IoGetDmaAdapter`: an adapter for a device. NK asks no bus driver:
-/// on these machines every bus's addresses are physical addresses, so
-/// the physical device object is not looked at. Null for a device that
-/// is not a bus master, a description version above 3, or no memory.
+/// `IoGetDmaAdapter`: an adapter for a device. When a hardware IOMMU (Intel
+/// VT-d or ARM SMMUv3) is active and the PDO resolves to a PCI device, NK
+/// creates an isolated per-device IOVA domain and attaches the device to it.
+/// Null for a device that is not a bus master, a description version above 3,
+/// or no memory.
 ///
 /// # Safety
 /// `description` points to a `DEVICE_DESCRIPTION` of the version it
 /// states; `number_of_map_registers` is valid for a write.
 pub(crate) unsafe extern "C" fn IoGetDmaAdapter(
-    _physical_device_object: *mut DEVICE_OBJECT,
+    physical_device_object: *mut DEVICE_OBJECT,
     description: *const DEVICE_DESCRIPTION,
     number_of_map_registers: *mut u32,
 ) -> *mut DMA_ADAPTER {
@@ -242,7 +322,16 @@ pub(crate) unsafe extern "C" fn IoGetDmaAdapter(
             0
         },
     };
-    match get_adapter(&described) {
+    let bdf = if physical_device_object.is_null() {
+        None
+    } else {
+        crate::pnp::node::pci_bdf_for_pdo(physical_device_object.addr())
+    };
+    let result = match bdf {
+        Some(dev_bdf) => get_adapter_for_bdf(&described, Some(dev_bdf)),
+        None => get_adapter(&described),
+    };
+    match result {
         Some((adapter, registers)) => {
             // SAFETY: `number_of_map_registers` is writable per `IoGetDmaAdapter`'s contract.
             unsafe { number_of_map_registers.write(registers) };
@@ -260,15 +349,34 @@ pub(crate) unsafe extern "C" fn IoGetDmaAdapter(
 /// Called by a driver through its adapter's table, with this
 /// operation's arguments.
 unsafe extern "C" fn PutDmaAdapter(adapter: *mut DMA_ADAPTER) {
-    // Release any kept map registers and drop any queued waiters without
-    // invoking driver callbacks on an adapter that is being freed.
+    // Release any kept map registers, unmap any remaining IOMMU bindings, and
+    // drop queued waiters without invoking driver callbacks on a freed adapter.
+    // SAFETY: `adapter` is a live `DMA_ADAPTER` returned by `get_adapter`.
+    let adapter_own = unsafe { own(adapter) };
     let kept = {
-        // SAFETY: `adapter` is a live `DMA_ADAPTER` returned by `get_adapter`.
-        let mut st = unsafe { own(adapter) }.channel.lock();
+        let mut st = adapter_own.channel.lock();
         st.queue.reset();
         st.kept.take()
     };
     drop(kept);
+    {
+        let mut st = adapter_own.iommu.lock();
+        for m in st.common_maps.iter() {
+            super::iommu::unmap_range(m.domain, m.iova, m.pages, false);
+        }
+        st.common_maps.clear();
+        for m in st.transfer_maps.iter() {
+            super::iommu::unmap_range(m.domain, m.iova, m.pages, false);
+        }
+        st.transfer_maps.clear();
+        if let Some(bdf) = adapter_own.bdf {
+            let _ = super::iommu::detach_bdf(bdf);
+        }
+        if let Some(dom) = st.default_owned.take() {
+            let _ = super::iommu::destroy_domain(dom);
+        }
+        st.current = None;
+    }
     let block = adapter.wrapping_byte_sub(core::mem::offset_of!(Block, adapter));
     let magic_slot = block
         .wrapping_byte_add(core::mem::offset_of!(Own, magic))
@@ -280,8 +388,10 @@ unsafe extern "C" fn PutDmaAdapter(adapter: *mut DMA_ADAPTER) {
 }
 
 /// Contiguous memory the adapter's device reaches, between `lowest` and
-/// `highest` besides; its bus address goes to `logical_address`. On ARM64,
-/// honors `cache_enabled == false` by returning a non-cached mapping alias.
+/// `highest` besides; its bus address goes to `logical_address`. When an IOMMU
+/// domain is active on `adapter`, maps the contiguous RAM into a non-identity
+/// IOVA within `[lowest, highest.min(limits.highest())]`. On ARM64, honors
+/// `cache_enabled == false` by returning a non-cached mapping alias.
 ///
 /// # Safety
 /// As [`own`]; `logical_address` is valid for a write.
@@ -296,13 +406,35 @@ unsafe fn common_buffer(
     // SAFETY: per the contract.
     let adapter_own = unsafe { own(adapter) };
     let limits = adapter_own.limits;
-    let buffer = contig::alloc(length as usize, lowest, highest.min(limits.highest()), 0);
+    let domain = adapter_own.active_domain();
+    let max_bus = highest.min(limits.highest());
+    let (phys_lo, phys_hi) = if domain.is_some() {
+        (0, u64::MAX)
+    } else {
+        (lowest, max_bus)
+    };
+    let buffer = contig::alloc(length as usize, phys_lo, phys_hi, 0);
     if buffer.is_null() {
         return core::ptr::null_mut();
     }
     let pa = memory::direct_to_phys(buffer);
-    if crate::arch::DMA_NEEDS_UNCACHED_COMMON && !cache_enabled {
-        let pages = (length as usize).div_ceil(PAGE_SIZE).max(1);
+    let pages = (length as usize).div_ceil(PAGE_SIZE).max(1);
+    let backing = ContigBuffer(buffer.addr());
+    let mut iommu_entry = if let Some(dom) = domain {
+        let Some(iova) = super::iommu::map_contiguous(dom, pa, pages, max_bus, true, true) else {
+            return core::ptr::null_mut();
+        };
+        Some(IommuCommonMap {
+            va: buffer.addr() as u64,
+            iova,
+            pages,
+            domain: dom,
+        })
+    } else {
+        None
+    };
+
+    let (result_ptr, bus_addr) = if crate::arch::DMA_NEEDS_UNCACHED_COMMON && !cache_enabled {
         dma_cache_sync(
             pa.raw(),
             u32::try_from(pages * PAGE_SIZE).unwrap_or(u32::MAX),
@@ -315,36 +447,71 @@ unsafe fn common_buffer(
             // On aarch64, `Cache::WriteCombine` maps to MAIR Normal Non-Cacheable (0x44).
             cache: nk_memory::pt::Cache::WriteCombine,
         };
-        if let Some(mapping) = memory::map::KernelMapping::map_contiguous(pa, pages, prot) {
-            let va = mapping.va();
-            let alias = UncachedCommon {
-                mapping,
-                _backing: ContigBuffer(buffer.addr()),
-            };
-            let pushed = {
-                let mut list = adapter_own.uncached_common.lock();
-                if list.try_reserve(1).is_ok() {
-                    list.try_push(alias).ok();
-                    Ok(())
-                } else {
-                    Err(alias)
-                }
-            };
-            if pushed.is_ok() {
-                // SAFETY: per the contract.
-                unsafe { logical_address.write(pa.raw() as i64) };
-                return core::ptr::with_exposed_provenance_mut(crate::rt::usize_from_u64(va));
+        let Some(mapping) = memory::map::KernelMapping::map_contiguous(pa, pages, prot) else {
+            if let Some(m) = iommu_entry {
+                super::iommu::unmap_range(m.domain, m.iova, m.pages, false);
             }
-            // `Err(alias)` drops outside the lock, unmapping and freeing `buffer`.
+            return core::ptr::null_mut();
+        };
+        let va = mapping.va();
+        if let Some(ref mut m) = iommu_entry {
+            m.va = va;
+        }
+        let alias = UncachedCommon {
+            mapping,
+            _backing: backing,
+        };
+        let pushed = {
+            let mut list = adapter_own.uncached_common.lock();
+            if list.try_reserve(1).is_ok() {
+                list.try_push(alias).ok();
+                Ok(())
+            } else {
+                Err(alias)
+            }
+        };
+        if pushed.is_err() {
+            if let Some(m) = iommu_entry {
+                super::iommu::unmap_range(m.domain, m.iova, m.pages, false);
+            }
             return core::ptr::null_mut();
         }
-        // SAFETY: contiguous allocation is no longer referenced or used by DMA.
-        unsafe { contig::free(buffer) };
-        return core::ptr::null_mut();
-    }
+        let bus = iommu_entry.as_ref().map_or(pa.raw(), |m| m.iova);
+        if let Some(entry) = iommu_entry {
+            let mut st = adapter_own.iommu.lock();
+            if st.common_maps.try_reserve(1).is_err() || st.common_maps.try_push(entry).is_err() {
+                drop(st);
+                super::iommu::unmap_range(entry.domain, entry.iova, entry.pages, false);
+                let removed = {
+                    let mut list = adapter_own.uncached_common.lock();
+                    list.iter()
+                        .position(|e| e.mapping.va() == va)
+                        .map(|pos| list.swap_remove(pos))
+                };
+                drop(removed);
+                return core::ptr::null_mut();
+            }
+        }
+        (
+            core::ptr::with_exposed_provenance_mut(crate::rt::usize_from_u64(va)),
+            bus,
+        )
+    } else {
+        let bus = iommu_entry.as_ref().map_or(pa.raw(), |m| m.iova);
+        if let Some(entry) = iommu_entry {
+            let mut st = adapter_own.iommu.lock();
+            if st.common_maps.try_reserve(1).is_err() || st.common_maps.try_push(entry).is_err() {
+                drop(st);
+                super::iommu::unmap_range(entry.domain, entry.iova, entry.pages, false);
+                return core::ptr::null_mut();
+            }
+        }
+        let _ = backing.into_raw();
+        (buffer.cast(), bus)
+    };
     // SAFETY: per the contract.
-    unsafe { logical_address.write(pa.raw() as i64) };
-    buffer.cast()
+    unsafe { logical_address.write(bus_addr as i64) };
+    result_ptr
 }
 
 /// `AllocateCommonBuffer`: memory both the driver and the device use.
@@ -459,22 +626,37 @@ unsafe extern "C" fn AllocateCommonBufferWithBounds(
 unsafe extern "C" fn FreeCommonBuffer(
     adapter: *mut DMA_ADAPTER,
     _length: u32,
-    _logical_address: i64,
+    logical_address: i64,
     virtual_address: *mut c_void,
     _cache_enabled: u8,
 ) {
-    if crate::arch::DMA_NEEDS_UNCACHED_COMMON && !adapter.is_null() {
-        let addr = virtual_address.addr() as u64;
-        let uncached = {
-            // SAFETY: per the contract, `adapter` is a live `DMA_ADAPTER`.
-            let mut list = unsafe { own(adapter) }.uncached_common.lock();
-            list.iter()
-                .position(|entry| entry.mapping.va() == addr)
-                .map(|pos| list.swap_remove(pos))
+    if !adapter.is_null() {
+        let va = virtual_address.addr() as u64;
+        let iova = logical_address.cast_unsigned();
+        // SAFETY: per the contract, `adapter` is a live `DMA_ADAPTER`.
+        let adapter_own = unsafe { own(adapter) };
+        let mapped = {
+            let mut st = adapter_own.iommu.lock();
+            st.common_maps
+                .iter()
+                .position(|m| m.va == va || (iova != 0 && m.iova == iova))
+                .map(|pos| st.common_maps.swap_remove(pos))
         };
-        if let Some(alias) = uncached {
-            drop(alias);
-            return;
+        if let Some(m) = mapped {
+            // Unmap IOVA and synchronously flush IOTLB BEFORE freeing backing RAM.
+            super::iommu::unmap_range(m.domain, m.iova, m.pages, false);
+        }
+        if crate::arch::DMA_NEEDS_UNCACHED_COMMON {
+            let uncached = {
+                let mut list = adapter_own.uncached_common.lock();
+                list.iter()
+                    .position(|entry| entry.mapping.va() == va)
+                    .map(|pos| list.swap_remove(pos))
+            };
+            if let Some(alias) = uncached {
+                drop(alias);
+                return;
+            }
         }
     }
     // SAFETY: contiguous allocation is no longer referenced or used by DMA.
@@ -535,8 +717,9 @@ unsafe extern "C" fn GetDmaAdapterInfo(
         return STATUS_NOT_SUPPORTED;
     }
     // SAFETY: `adapter` is a live `DMA_ADAPTER` returned by `get_adapter`.
-    let limits = unsafe { own(adapter) }.limits;
-    let bypass = if may_bounce(&limits) {
+    let adapter_own = unsafe { own(adapter) };
+    let limits = adapter_own.limits;
+    let bypass = if adapter_own.active_domain().is_some() || may_bounce(&limits) {
         0
     } else {
         ADAPTER_INFO_API_BYPASS
@@ -703,6 +886,12 @@ struct Record {
     bounces: u32,
     /// The buffer's address if NK allocated it, else null.
     allocated: *mut u8,
+    /// Active IOMMU domain id (0 when direct physical DMA is used).
+    iommu_domain: u32,
+    /// Number of contiguous 4 KiB IOVA pages mapped for this transfer.
+    iommu_pages: u32,
+    /// Base IOVA mapped for this transfer.
+    iommu_iova: u64,
     // `Bounce` entries follow.
 }
 
@@ -806,7 +995,9 @@ unsafe fn build_offset(
     allocated: bool,
 ) -> Result<*mut SCATTER_GATHER_LIST, NTSTATUS> {
     // SAFETY: `adapter` is a live `DMA_ADAPTER` per `build_offset`'s contract.
-    let limits = unsafe { own(adapter) }.limits;
+    let adapter_own = unsafe { own(adapter) };
+    let limits = adapter_own.limits;
+    let domain = adapter_own.active_domain();
     // SAFETY: `mdl` is a live MDL chain per `build_offset`'s contract.
     let pages = unsafe { pages_of_offset(mdl, offset, length) }.ok_or(STATUS_BUFFER_TOO_SMALL)?;
     if buffer_bytes < list_bytes(pages) {
@@ -831,47 +1022,86 @@ unsafe fn build_offset(
         }
         count += 1;
     };
-    let mut runs = Runs::new();
-    let within = reach(&limits);
-    let mut visitor = |pa: u64, len: u32| {
-        if dma::reachable(pa, len, limits.highest()) {
-            // Clean before device reads, or clean+invalidate before device
-            // writes so dirty lines cannot evict over incoming DMA.
-            dma_cache_sync(pa, len, write_to_device);
-            runs.add(pa, len, false).map(&mut emit);
-            return true;
+    let (iommu_domain, iommu_pages, iommu_iova) = {
+        let mut phys_pages: alloc::vec::Vec<memory::Pa> = alloc::vec::Vec::new();
+        if domain.is_some() && phys_pages.try_reserve(pages as usize).is_err() {
+            return Err(STATUS_INSUFFICIENT_RESOURCES);
         }
-        let Some(page) = memory::OwnedFrame::alloc_within(&within) else {
-            return false;
+        let mut first_off: Option<u64> = None;
+        let mut runs = Runs::new();
+        let within = reach(&limits);
+        let mut visitor = |pa: u64, len: u32| {
+            if domain.is_some() {
+                dma_cache_sync(pa, len, write_to_device);
+                if first_off.is_none() {
+                    first_off = Some(pa & (PAGE - 1));
+                }
+                phys_pages.push(memory::Pa::new(pa & !(PAGE - 1)));
+                return true;
+            }
+            if dma::reachable(pa, len, limits.highest()) {
+                // Clean before device reads, or clean+invalidate before device
+                // writes so dirty lines cannot evict over incoming DMA.
+                dma_cache_sync(pa, len, write_to_device);
+                runs.add(pa, len, false).map(&mut emit);
+                return true;
+            }
+            let Some(page) = memory::OwnedFrame::alloc_within(&within) else {
+                return false;
+            };
+            let bounce = page.pa().raw() + pa % PAGE;
+            if write_to_device {
+                // SAFETY: `pa` is a locked MDL page and `bounce` is a freshly allocated bounce frame, valid for `len` bytes.
+                unsafe { copy(pa, bounce, len, true) };
+            }
+            dma_cache_sync(bounce, len, write_to_device);
+            let bounce_slot = bounces.wrapping_add(bounced as usize);
+            // SAFETY: `bounced < pages` and `buffer_bytes >= list_bytes(pages)`, so `bounce_slot` lies in `buffer`.
+            unsafe {
+                bounce_slot.write(Bounce {
+                    memory: pa,
+                    bounce,
+                    length: len,
+                });
+            }
+            let _ = page.into_pa();
+            bounced += 1;
+            runs.add(bounce, len, true).map(&mut emit);
+            true
         };
-        let bounce = page.pa().raw() + pa % PAGE;
-        if write_to_device {
-            // SAFETY: `pa` is a locked MDL page and `bounce` is a freshly allocated bounce frame, valid for `len` bytes.
-            unsafe { copy(pa, bounce, len, true) };
-        }
-        dma_cache_sync(bounce, len, write_to_device);
-        let bounce_slot = bounces.wrapping_add(bounced as usize);
-        // SAFETY: `bounced < pages` and `buffer_bytes >= list_bytes(pages)`, so `bounce_slot` lies in `buffer`.
-        unsafe {
-            bounce_slot.write(Bounce {
-                memory: pa,
-                bounce,
-                length: len,
+        // SAFETY: `mdl` is a live MDL chain per `build_offset`'s contract.
+        let whole = unsafe { walk_offset(mdl, offset, length, &mut visitor) };
+        if !whole {
+            if domain.is_none() {
+                // SAFETY: `bounced` bounce entries were written at `record + 1` above.
+                unsafe { unbounce(record, bounced, false) };
+            }
+            return Err(if domain.is_some() {
+                STATUS_BUFFER_TOO_SMALL
+            } else {
+                STATUS_INSUFFICIENT_RESOURCES
             });
         }
-        let _ = page.into_pa();
-        bounced += 1;
-        runs.add(bounce, len, true).map(&mut emit);
-        true
+        if let Some(dom) = domain {
+            if phys_pages.is_empty() {
+                (0, 0, 0)
+            } else {
+                let Some(base_iova) =
+                    super::iommu::map_pages(dom, &phys_pages, limits.highest(), true, true)
+                else {
+                    return Err(STATUS_INSUFFICIENT_RESOURCES);
+                };
+                emit(dma::Run {
+                    address: base_iova + first_off.unwrap_or(0),
+                    length,
+                });
+                (dom.0, pages, base_iova)
+            }
+        } else {
+            runs.finish().map(&mut emit);
+            (0, 0, 0)
+        }
     };
-    // SAFETY: `mdl` is a live MDL chain per `build_offset`'s contract.
-    let whole = unsafe { walk_offset(mdl, offset, length, &mut visitor) };
-    if !whole {
-        // SAFETY: `bounced` bounce entries were written at `record + 1` above.
-        unsafe { unbounce(record, bounced, false) };
-        return Err(STATUS_INSUFFICIENT_RESOURCES);
-    }
-    runs.finish().map(&mut emit);
     // SAFETY: `record` lies within `buffer` (`buffer_bytes >= list_bytes(pages)`).
     unsafe {
         record.write(Record {
@@ -882,6 +1112,9 @@ unsafe fn build_offset(
             } else {
                 core::ptr::null_mut()
             },
+            iommu_domain,
+            iommu_pages,
+            iommu_iova,
         });
     }
     // SAFETY: `list` is the aligned start of `buffer`, and `Elements` is zero-sized so writing the header does not overwrite elements.
@@ -1108,7 +1341,18 @@ unsafe extern "C" fn PutScatterGatherList(
 ) {
     // SAFETY: `list` came from `build` per `PutScatterGatherList`'s contract.
     let record = unsafe { record_of(list) };
-    if write_to_device == 0 {
+    // SAFETY: `record` is a live NK `Record` validated by `record_of`.
+    let rec = unsafe { record.read() };
+    if rec.iommu_domain != 0 && rec.iommu_pages != 0 {
+        // Unmap IOVA, synchronously flush IOTLB, and sync underlying physical
+        // pages if the device wrote to RAM (`write_to_device == 0`).
+        let _ = super::iommu::unmap_range(
+            super::iommu::DomainId(rec.iommu_domain),
+            rec.iommu_iova,
+            rec.iommu_pages as usize,
+            write_to_device == 0,
+        );
+    } else if write_to_device == 0 {
         // Invalidate caches for every run (both direct and bounced) before
         // copying bounce pages back to caller memory.
         // SAFETY: `list` is a live `SCATTER_GATHER_LIST` built by `build`.
@@ -1123,8 +1367,6 @@ unsafe extern "C" fn PutScatterGatherList(
             dma_cache_sync(elem.Address.cast_unsigned(), elem.Length, false);
         }
     }
-    // SAFETY: `record` is a live NK `Record` validated by `record_of`.
-    let rec = unsafe { record.read() };
     // SAFETY: `record` holds `rec.bounces` bounce entries written by `build`.
     unsafe { unbounce(record, rec.bounces, write_to_device == 0) };
     // SAFETY: `record` is exclusively owned by `PutScatterGatherList`; clearing `magic` prevents double free.
@@ -1681,15 +1923,29 @@ unsafe extern "C" fn MapTransfer(
     write_to_device: u8,
 ) -> i64 {
     // SAFETY: `adapter` is a live `DMA_ADAPTER` per the driver call.
-    let highest = unsafe { own(adapter) }.limits.highest();
+    let adapter_own = unsafe { own(adapter) };
+    let highest = adapter_own.limits.highest();
     // SAFETY: `length` is readable/writable per `MapTransfer`'s contract.
     let req_len = unsafe { length.read() };
-    // The first piece, and how far memory the device reaches runs
-    // on from it: the walk stops at the first piece that does not
-    // continue the run.
+    let domain = adapter_own.active_domain();
+    let mut phys_pages: alloc::vec::Vec<memory::Pa> = alloc::vec::Vec::new();
+    let mut first_off: Option<u64> = None;
+    let mut iommu_total = 0u32;
     let mut first = None;
     let (mut run, mut next) = (0u32, 0u64);
-    let mut scan_run = |pa: u64, len: u32| {
+    let mut scan = |pa: u64, len: u32| {
+        if domain.is_some() {
+            dma_cache_sync(pa, len, write_to_device != 0);
+            if first_off.is_none() {
+                first_off = Some(pa & (PAGE - 1));
+            }
+            if phys_pages.try_reserve(1).is_err() {
+                return false;
+            }
+            phys_pages.push(memory::Pa::new(pa & !(PAGE - 1)));
+            iommu_total = iommu_total.saturating_add(len);
+            return true;
+        }
         let reachable = dma::reachable(pa, len, highest);
         if first.is_none() {
             first = Some((pa, len, reachable));
@@ -1700,26 +1956,55 @@ unsafe extern "C" fn MapTransfer(
         reachable
     };
     // SAFETY: `mdl` is a live MDL chain per `MapTransfer`'s contract.
-    unsafe { walk(mdl, current_va, req_len, &mut scan_run) };
-    let Some((pa, len, reachable)) = first else {
-        return 0;
+    let walked = unsafe { walk(mdl, current_va, req_len, &mut scan) };
+    let (bus_addr, mapped_len) = if let Some(dom) = domain {
+        if !walked || phys_pages.is_empty() {
+            return 0;
+        }
+        let Some(base_iova) = super::iommu::map_pages(dom, &phys_pages, highest, true, true) else {
+            return 0;
+        };
+        let key = if base.is_null() {
+            mdl.addr() as u64
+        } else {
+            base.addr() as u64
+        };
+        let entry = IommuTransferMap {
+            key,
+            iova: base_iova,
+            pages: phys_pages.len(),
+            domain: dom,
+        };
+        let pushed = {
+            let mut st = adapter_own.iommu.lock();
+            st.transfer_maps.try_reserve(1).is_ok() && st.transfer_maps.try_push(entry).is_ok()
+        };
+        if !pushed {
+            super::iommu::unmap_range(dom, base_iova, phys_pages.len(), false);
+            return 0;
+        }
+        (base_iova + first_off.unwrap_or(0), iommu_total)
+    } else {
+        let Some((pa, len, reachable)) = first else {
+            return 0;
+        };
+        if reachable {
+            dma_cache_sync(pa, run, write_to_device != 0);
+            (pa, run)
+        } else {
+            // SAFETY: `base` is a live `MapRegisterBase` per `MapTransfer`'s contract.
+            let bounce = unsafe { register_for_pa(base, pa & !(PAGE - 1)) } + pa % PAGE;
+            if write_to_device != 0 {
+                // SAFETY: `pa` is a locked MDL page and `bounce` is a bounce frame, valid for `len` bytes.
+                unsafe { copy(pa, bounce, len, true) };
+            }
+            dma_cache_sync(bounce, len, write_to_device != 0);
+            (bounce, len)
+        }
     };
-    if reachable {
-        dma_cache_sync(pa, run, write_to_device != 0);
-        // SAFETY: `length` is writable per `MapTransfer`'s contract.
-        unsafe { length.write(run) };
-        return pa as i64;
-    }
-    // SAFETY: `base` is a live `MapRegisterBase` per `MapTransfer`'s contract.
-    let bounce = unsafe { register_for_pa(base, pa & !(PAGE - 1)) } + pa % PAGE;
-    if write_to_device != 0 {
-        // SAFETY: `pa` is a locked MDL page and `bounce` is a bounce frame, valid for `len` bytes.
-        unsafe { copy(pa, bounce, len, true) };
-    }
-    dma_cache_sync(bounce, len, write_to_device != 0);
     // SAFETY: `length` is writable per `MapTransfer`'s contract.
-    unsafe { length.write(len) };
-    bounce as i64
+    unsafe { length.write(mapped_len) };
+    bus_addr as i64
 }
 
 /// `FlushAdapterBuffers`: a transfer, or part of one, is over: what the
@@ -1737,7 +2022,24 @@ unsafe extern "C" fn FlushAdapterBuffers(
     write_to_device: u8,
 ) -> u8 {
     // SAFETY: `adapter` is a live `DMA_ADAPTER` per the driver call.
-    let highest = unsafe { own(adapter) }.limits.highest();
+    let adapter_own = unsafe { own(adapter) };
+    let key = if base.is_null() {
+        mdl.addr() as u64
+    } else {
+        base.addr() as u64
+    };
+    let mapped = {
+        let mut st = adapter_own.iommu.lock();
+        st.transfer_maps
+            .iter()
+            .position(|m| m.key == key)
+            .map(|pos| st.transfer_maps.swap_remove(pos))
+    };
+    if let Some(m) = mapped {
+        let _ = super::iommu::unmap_range(m.domain, m.iova, m.pages, write_to_device == 0);
+        return 1;
+    }
+    let highest = adapter_own.limits.highest();
     let mut visitor = |pa: u64, len: u32| {
         if !dma::reachable(pa, len, highest) {
             // SAFETY: `base` is a live `MapRegisterBase` per `FlushAdapterBuffers`'s contract.
@@ -1979,7 +2281,8 @@ unsafe extern "C" fn MapTransferEx(
         return STATUS_BUFFER_TOO_SMALL;
     }
     // SAFETY: `adapter` is a live `DMA_ADAPTER` per the driver call.
-    let highest = unsafe { own(adapter) }.limits.highest();
+    let adapter_own = unsafe { own(adapter) };
+    let highest = adapter_own.limits.highest();
     let elements = sgl
         .wrapping_byte_add(core::mem::offset_of!(SCATTER_GATHER_LIST, Elements))
         .cast::<SCATTER_GATHER_ELEMENT>();
@@ -1996,10 +2299,24 @@ unsafe extern "C" fn MapTransferEx(
         }
         count += 1;
     };
+    let domain = adapter_own.active_domain();
+    let mut phys_pages: alloc::vec::Vec<memory::Pa> = alloc::vec::Vec::new();
+    if domain.is_some() && phys_pages.try_reserve(pages as usize).is_err() {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    let mut first_off: Option<u64> = None;
     let mut runs = Runs::new();
     let mut page_idx = 0usize;
     let mut err = STATUS_SUCCESS;
     let mut visitor = |pa: u64, len: u32| {
+        if domain.is_some() {
+            dma_cache_sync(pa, len, write_to_device != 0);
+            if first_off.is_none() {
+                first_off = Some(pa & (PAGE - 1));
+            }
+            phys_pages.push(memory::Pa::new(pa & !(PAGE - 1)));
+            return true;
+        }
         let idx = page_idx;
         page_idx += 1;
         if dma::reachable(pa, len, highest) {
@@ -2030,7 +2347,39 @@ unsafe extern "C" fn MapTransferEx(
             STATUS_BUFFER_TOO_SMALL
         };
     }
-    runs.finish().map(&mut emit);
+    if let Some(dom) = domain {
+        if !phys_pages.is_empty() {
+            let Some(base_iova) = super::iommu::map_pages(dom, &phys_pages, highest, true, true)
+            else {
+                return STATUS_INSUFFICIENT_RESOURCES;
+            };
+            let key = if map_register_base.is_null() {
+                mdl.addr() as u64
+            } else {
+                map_register_base.addr() as u64
+            };
+            let entry = IommuTransferMap {
+                key,
+                iova: base_iova,
+                pages: phys_pages.len(),
+                domain: dom,
+            };
+            let pushed = {
+                let mut st = adapter_own.iommu.lock();
+                st.transfer_maps.try_reserve(1).is_ok() && st.transfer_maps.try_push(entry).is_ok()
+            };
+            if !pushed {
+                super::iommu::unmap_range(dom, base_iova, phys_pages.len(), false);
+                return STATUS_INSUFFICIENT_RESOURCES;
+            }
+            emit(dma::Run {
+                address: base_iova + first_off.unwrap_or(0),
+                length: req_len,
+            });
+        }
+    } else {
+        runs.finish().map(&mut emit);
+    }
     // SAFETY: `sgl` is non-null and writable for `min_bytes`; `Elements` is zero-sized so writing the header preserves elements.
     unsafe {
         sgl.write(SCATTER_GATHER_LIST {
@@ -2193,7 +2542,24 @@ unsafe extern "C" fn FlushAdapterBuffersEx(
         return STATUS_INVALID_PARAMETER;
     }
     // SAFETY: `adapter` is a live `DMA_ADAPTER` per the driver call.
-    let highest = unsafe { own(adapter) }.limits.highest();
+    let adapter_own = unsafe { own(adapter) };
+    let key = if base.is_null() {
+        mdl.addr() as u64
+    } else {
+        base.addr() as u64
+    };
+    let mapped = {
+        let mut st = adapter_own.iommu.lock();
+        st.transfer_maps
+            .iter()
+            .position(|m| m.key == key)
+            .map(|pos| st.transfer_maps.swap_remove(pos))
+    };
+    if let Some(m) = mapped {
+        let _ = super::iommu::unmap_range(m.domain, m.iova, m.pages, write_to_device == 0);
+        return STATUS_SUCCESS;
+    }
+    let highest = adapter_own.limits.highest();
     if write_to_device == 0 {
         let mut page_idx = 0usize;
         let mut visitor = |pa: u64, len: u32| {
