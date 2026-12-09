@@ -265,22 +265,33 @@ pub(super) fn init(number: u32) {
     gdt[usize::from(TSS_SELECTOR) / 8 + 1] = tss_base >> 32;
     gdt[usize::from(USER_TEB & !3) / 8] = 0x00CF_F300_0000_FFFF; // 0x50: TEB/data, ring 3
 
-    let self_ptr_slot = pcr.wrapping_add(PCR.self_ptr).cast::<u64>();
-    // SAFETY: `self_ptr_slot` is within this processor's exclusively initialized PCR.
-    unsafe { self_ptr_slot.write(pcr as u64) };
-    let prcb_ptr_slot = pcr.wrapping_add(PCR.current_prcb).cast::<u64>();
-    let prcb_addr = pcr.wrapping_add(PCR.prcb) as u64;
-    // SAFETY: `prcb_ptr_slot` is within this processor's exclusively initialized PCR.
-    unsafe { prcb_ptr_slot.write(prcb_addr) };
-    let number_slot = pcr.wrapping_add(PCR.number).cast::<u32>();
-    // SAFETY: `number_slot` is within this processor's exclusively initialized PCR.
-    unsafe { number_slot.write(number) };
+    let pcr_addr = pcr as u64;
+    let prcb_addr = pcr_addr + PCR.prcb as u64;
+    let (group, group_idx) = if number == 0 {
+        (0u16, 0u8)
+    } else {
+        crate::hal::platform::get()
+            .topology()
+            .number_from_index(number)
+            .expect("processor index outside platform GroupTopology")
+    };
+    let group_u8 = u8::try_from(group).expect("processor group exceeds KPRCB.Group u8");
+    let pcr_ptr = area
+        .wrapping_byte_add(offset_of!(CpuArea, pcr))
+        .cast::<[u8; PCR_SIZE]>();
+    // SAFETY: only this processor accesses its own `pcr` buffer during bring-up,
+    // before publishing GS_BASE.
+    let pcr_bytes = unsafe { &mut *pcr_ptr };
+    pcr_bytes[PCR.self_ptr..PCR.self_ptr + 8].copy_from_slice(&pcr_addr.to_le_bytes());
+    pcr_bytes[PCR.current_prcb..PCR.current_prcb + 8].copy_from_slice(&prcb_addr.to_le_bytes());
+    pcr_bytes[PCR.number..PCR.number + 4].copy_from_slice(&number.to_le_bytes());
     if let Some(legacy) = PCR.legacy_number {
-        let legacy_slot = pcr.wrapping_add(legacy);
-        let legacy_num = u8::try_from(number).expect("processor number exceeds legacy KPCR u8");
-        // SAFETY: one byte within this processor's PCR for the legacy processor number.
-        unsafe { legacy_slot.write(legacy_num) };
+        pcr_bytes[legacy] = group_idx;
     }
+    pcr_bytes[PCR.group_set_member..PCR.group_set_member + 8]
+        .copy_from_slice(&(1u64 << group_idx).to_le_bytes());
+    pcr_bytes[PCR.group] = group_u8;
+    pcr_bytes[PCR.group_index] = group_idx;
 
     // Drivers use SSE, and the trap entry saves it: make sure it is
     // on. CR0: no emulation, monitor the coprocessor, no lazy

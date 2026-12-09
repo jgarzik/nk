@@ -567,11 +567,7 @@ pub(crate) unsafe extern "C" fn KeSetTimerEx(
 /// pointing into `[base, end)` (driver-unload sweep).
 pub(crate) fn check_range_unused(base: u64, end: u64) -> usize {
     let mut hits = 0usize;
-    let online = super::smp::online();
-    for cpu in 0..u64::BITS as usize {
-        if online & (1u64 << cpu) == 0 {
-            continue;
-        }
+    for cpu in super::smp::online_set().iter() {
         let Some(table) = arch::percpu_of(cpu).map(|p| p.timers()) else {
             continue;
         };

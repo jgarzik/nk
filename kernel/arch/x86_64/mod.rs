@@ -563,7 +563,7 @@ pub(crate) fn flush_tlb_range(va: u64, pages: usize) {
         return;
     }
     let range = [va, pages as u64];
-    crate::kcore::ipi::call_ref(u64::MAX, &range, flush_range_local);
+    crate::kcore::ipi::call_ref(crate::kcore::smp::online_set(), &range, flush_range_local);
 }
 
 fn flush_range_local(&[va, pages]: &[u64; 2]) {

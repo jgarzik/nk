@@ -354,13 +354,14 @@ static STOPPER: AtomicU32 = AtomicU32::new(0);
 /// NMI waking a secondary CPU that already halted in `stop()` from counting
 /// that CPU twice and releasing the stopper prematurely.
 // ATOMIC(protocol(IPI and Cross-CPU Barriers)): per-CPU halt acknowledgement bitmask for kd::stop
-static STOPPED_MASK: AtomicU64 = AtomicU64::new(0);
+static STOPPED_MASK: [AtomicU64; nk_ntabi::ke::MAXIMUM_GROUPS] =
+    [const { AtomicU64::new(0) }; nk_ntabi::ke::MAXIMUM_GROUPS];
 
 /// Called by a non-stopping processor just before halting during system stop.
 pub(crate) fn note_stopped() {
-    let cpu = crate::kcore::pcr::current_processor();
-    if cpu < 64 {
-        STOPPED_MASK.fetch_or(1u64 << cpu, Ordering::Release);
+    let cpu = crate::kcore::pcr::current_processor() as usize;
+    if let Some(slot) = STOPPED_MASK.get(cpu / 64) {
+        slot.fetch_or(1u64 << (cpu % 64), Ordering::Release);
     }
 }
 
@@ -429,22 +430,25 @@ fn stop(data: Option<[usize; 5]>, why: fmt::Arguments<'_>) -> ! {
             arch::halt();
         }
     }
-    let me_bit = 1u64.checked_shl(here - 1).unwrap_or(0);
-    let expected_mask = crate::kcore::smp::online() & !me_bit;
-    let peers_settled = if expected_mask != 0 {
+    let expected = crate::kcore::smp::online_set().without((here - 1) as usize);
+    let all_stopped = || {
+        STOPPED_MASK
+            .iter()
+            .zip(expected.words())
+            .all(|(s, &e)| (s.load(Ordering::Acquire) & e) == e)
+    };
+    let peers_settled = if !expected.is_empty() {
         arch::stop_others();
         // Wait (with a bounded spin timeout) for every other online CPU to
         // enter its stop handler before calling `force_lock()` or firmware
         // reset, so a CPU briefly inside a Band 4 lock (`MODULES`, `CONSOLE`)
         // finishes and halts cleanly.
         let mut spins = 0u32;
-        while (STOPPED_MASK.load(Ordering::Acquire) & expected_mask) != expected_mask
-            && spins < 5_000_000
-        {
+        while !all_stopped() && spins < 5_000_000 {
             core::hint::spin_loop();
             spins += 1;
         }
-        (STOPPED_MASK.load(Ordering::Acquire) & expected_mask) == expected_mask
+        all_stopped()
     } else {
         true
     };

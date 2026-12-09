@@ -17,9 +17,25 @@ pub(crate) fn current_processor() -> u32 {
     unsafe { slot.read() }
 }
 
+/// Read the contiguous multi-group fields (`GroupSetMember`, `Group`,
+/// `GroupIndex`) from this processor's live KPRCB.
+pub(crate) fn current_group_info() -> nk_ntabi::pcr::KprcbGroupInfo {
+    let slot = arch::pcr()
+        .wrapping_add(PCR.group_set_member)
+        .cast::<nk_ntabi::pcr::KprcbGroupInfo>();
+    // SAFETY: `KprcbGroupInfo` covers contiguous `GroupSetMember`, `Group`, and
+    // `GroupIndex` initialized once on this CPU's live PCR.
+    unsafe { slot.read_unaligned() }
+}
+
+/// The Windows processor group (`KPRCB.Group`) of the running processor.
+pub(crate) fn current_group() -> u16 {
+    u16::from(current_group_info().group)
+}
+
 #[cfg(feature = "selftest")]
 /// Check the PCR fields a driver reads in line: self pointer, PRCB,
-/// thread, processor number.
+/// thread, processor number, and multi-group identity.
 pub(crate) fn self_test() -> Result<(), &'static str> {
     let pcr = arch::pcr();
     if pcr.is_null() || !(pcr as usize).is_multiple_of(4096) {
@@ -36,6 +52,10 @@ pub(crate) fn self_test() -> Result<(), &'static str> {
     }
     if current_processor() != 0 {
         return Err("the boot processor is not processor 0");
+    }
+    let info = current_group_info();
+    if info.group != 0 || info.group_index != 0 || info.group_set_member != 1 {
+        return Err("the boot processor's KPRCB group fields are wrong");
     }
     // Code built with older headers reads the number as one byte.
     let legacy_number = PCR.legacy_number.map(|at| {

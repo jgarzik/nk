@@ -337,7 +337,7 @@ pub(crate) fn init(info: &BootInfo) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Update `KUSER_SHARED_DATA` processor counts once APs have come online.
+/// Update `KUSER_SHARED_DATA` processor and group counts once APs have come online.
 pub(crate) fn update_processor_count(count: usize) {
     let page = SHARED_DATA as *mut u8;
     let active_slot = page
@@ -352,6 +352,10 @@ pub(crate) fn update_processor_count(count: usize) {
     let unparked_u16 = u16::try_from(count).unwrap_or(u16::MAX);
     // SAFETY: the shared data page is mapped from `time::init` onward; aligned `u16` field.
     unsafe { unparked_slot.write_volatile(unparked_u16) };
+    let groups_slot = page.wrapping_add(SHARED_ACTIVE_GROUP_COUNT);
+    let active_groups = u8::try_from(super::smp::active_group_count()).unwrap_or(u8::MAX);
+    // SAFETY: the shared data page is mapped from `time::init` onward.
+    unsafe { groups_slot.write_volatile(active_groups) };
 }
 
 /// The clock tick increment in 100 ns units.
@@ -535,19 +539,12 @@ pub(crate) fn set_system_time(
     // `IPI_LEVEL` (> `CLOCK_LEVEL`) so it never races CPU 0's `tick()`
     // `update()` or concurrent `NtSetSystemTime` callers.
     let target = requested.cast_unsigned();
-    super::ipi::call(
-        1u64 << 0,
-        |arg| {
-            // SAFETY: `arg` points to `target` on the caller's stack, which
-            // waits for `ipi::call` to complete before returning.
-            let wanted = unsafe { *(arg as *const u64) };
-            let elapsed = interrupt_time();
-            let mut clock = CLOCK_LOCK.lock();
-            BOOT_TIME.set(&mut clock, wanted.saturating_sub(elapsed));
-            publish(SHARED_SYSTEM_TIME, wanted);
-        },
-        core::ptr::from_ref(&target).addr(),
-    );
+    super::ipi::call_ref(nk_kcore::topology::CpuSet::single(0), &target, |&wanted| {
+        let elapsed = interrupt_time();
+        let mut clock = CLOCK_LOCK.lock();
+        BOOT_TIME.set(&mut clock, wanted.saturating_sub(elapsed));
+        publish(SHARED_SYSTEM_TIME, wanted);
+    });
     Ok(NtSuccess::SUCCESS)
 }
 

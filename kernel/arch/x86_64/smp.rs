@@ -297,7 +297,7 @@ pub(super) fn start(number: usize, apic_id: u64, stack_top: u64) {
     apic::send_init(apic_id);
     time::stall(10_000);
     for attempt in 0..2 {
-        if attempt > 0 && (smp::online() & (1u64 << number)) != 0 {
+        if attempt > 0 && smp::is_online(number) {
             break;
         }
         apic::send_startup(apic_id, sipi_vector);

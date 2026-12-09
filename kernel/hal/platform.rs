@@ -6,12 +6,15 @@
 
 use crate::arch::platform::{self as arch_platform, Controllers};
 use crate::memory;
+use alloc::boxed::Box;
 use nk_acpi::{CensusError, PhysMem};
 use nk_bootinfo::BootInfo;
 use nk_kcore::BootOnce;
+use nk_kcore::topology::GroupTopology;
 
-/// One processor group, as on Windows: at most 64 logical processors.
-pub(crate) const MAX_CPUS: usize = 64;
+/// Maximum logical processors NK supports (4 full 64-CPU groups; `CpuSet`
+/// covers all 20 Windows 10 ABI groups).
+pub(crate) const MAX_CPUS: usize = nk_kcore::topology::MAX_CPUS;
 
 /// How many stretches of memory-mapped PCI configuration space are kept.
 pub(crate) const MAX_ECAM: usize = 16;
@@ -19,8 +22,8 @@ pub(crate) const MAX_ECAM: usize = 16;
 pub(crate) use nk_acpi::Cpu;
 
 pub(crate) struct Platform {
-    cpus: [Cpu; MAX_CPUS],
-    ncpus: usize,
+    cpus: Box<[Cpu]>,
+    topology: GroupTopology,
     pub controllers: Controllers,
     /// What else firmware says that this architecture needs.
     pub firmware: arch_platform::Firmware,
@@ -31,7 +34,13 @@ pub(crate) struct Platform {
 impl Platform {
     /// Usable processors; index 0 is the boot processor.
     pub(crate) fn cpus(&self) -> &[Cpu] {
-        &self.cpus[..self.ncpus]
+        &self.cpus
+    }
+
+    /// Static Windows processor-group topology computed at boot from the MADT
+    /// census and `groupsize=` command-line option.
+    pub(crate) fn topology(&self) -> &GroupTopology {
+        &self.topology
     }
 
     /// The stretches of memory-mapped PCI configuration space.
@@ -230,6 +239,11 @@ pub(crate) fn get() -> &'static Platform {
     PLATFORM.get()
 }
 
+/// The platform description, or `None` before [`init`].
+pub(crate) fn try_get() -> Option<&'static Platform> {
+    PLATFORM.try_get()
+}
+
 /// Firmware tables through the direct map. Only addresses inside a region
 /// of the firmware memory map are mapped, so only those are readable.
 struct DirectMap<'a>(&'a BootInfo);
@@ -268,18 +282,21 @@ pub(crate) fn init(info: &'static BootInfo) -> Result<(), &'static str> {
     let madt_bytes = copy_table(madt_ref).ok_or("no memory for ACPI MADT")?;
     let madt = nk_acpi::madt(&madt_bytes).ok_or("the ACPI MADT is malformed")?;
 
-    let mut cpus = [Cpu { hw_id: 0, uid: 0 }; MAX_CPUS];
+    let mut cpus_buf = alloc::vec![Cpu { hw_id: 0, uid: 0 }; MAX_CPUS];
     let listed = madt.entries().filter_map(|e| arch_platform::usable_cpu(&e));
-    let (n, more) = nk_acpi::census(arch_platform::current_cpu_id(), listed, &mut cpus).map_err(
-        |e| match e {
+    let (n, more) = nk_acpi::census(arch_platform::current_cpu_id(), listed, &mut cpus_buf)
+        .map_err(|e| match e {
             CensusError::NoBootProcessor => "the MADT does not list the boot processor",
             CensusError::BootProcessorTwice => "the MADT lists the boot processor twice",
             CensusError::ProcessorTwice => "the MADT lists a processor twice",
-        },
-    )?;
+        })?;
     if more {
         kprintln!("hal: more than {MAX_CPUS} processors; the rest stay off");
     }
+    cpus_buf.truncate(n);
+    let cpus = cpus_buf.into_boxed_slice();
+    let groupsize = info.groupsize();
+    let topology = GroupTopology::new(n, groupsize);
     let mut ecam = [None; MAX_ECAM];
     if let Some(mcfg_ref) = nk_acpi::find_table(&mem, info.rsdp, b"MCFG")
         && let Some(mcfg_bytes) = copy_table(mcfg_ref)
@@ -303,14 +320,18 @@ pub(crate) fn init(info: &'static BootInfo) -> Result<(), &'static str> {
     ACPI_S5.try_init(s5).ok();
     let platform = PLATFORM.init(Platform {
         cpus,
-        ncpus: n,
+        topology,
         controllers: Controllers::from_madt(&madt),
         firmware: arch_platform::firmware(|signature| {
             nk_acpi::find_table(&mem, info.rsdp, signature).and_then(copy_table)
         }),
         ecam,
     });
-    kprintln!("hal: {n} processors; {}", platform.controllers);
+    kprintln!(
+        "hal: {n} processors in {} group(s) (groupsize={groupsize}); {}",
+        platform.topology.group_count(),
+        platform.controllers
+    );
     super::pm::init();
     Ok(())
 }

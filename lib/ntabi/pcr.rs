@@ -18,6 +18,23 @@
 //! public head of the KPCR. The arm64 offsets are the documented
 //! convention and are not yet confirmed; see `doc/ABI.md`.
 
+/// Contiguous group-identity triple in `_KPRCB` (`GroupSetMember` at `+0xC8`,
+/// `Group` at `+0xD0`, `GroupIndex` at `+0xD1`).
+#[repr(C, packed)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct KprcbGroupInfo {
+    pub group_set_member: u64,
+    pub group: u8,
+    pub group_index: u8,
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<KprcbGroupInfo>() == 10);
+    assert!(core::mem::offset_of!(KprcbGroupInfo, group_set_member) == 0);
+    assert!(core::mem::offset_of!(KprcbGroupInfo, group) == 8);
+    assert!(core::mem::offset_of!(KprcbGroupInfo, group_index) == 9);
+};
+
 /// Layout facts for one architecture.
 pub struct PcrLayout {
     /// Size of the KPCR, which ends with the embedded KPRCB.

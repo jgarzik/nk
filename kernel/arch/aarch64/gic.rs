@@ -10,7 +10,7 @@
 //! The distributor (shared) and a redistributor per processor are memory
 //! mapped; the processor's own interface is system registers.
 
-use crate::hal::platform::{self, MAX_CPUS};
+use crate::hal::platform;
 use crate::kcore::interrupt;
 use crate::kcore::irql::HIGH_LEVEL;
 use crate::memory::{self, io::Mmio};
@@ -73,14 +73,14 @@ const SGI_IPRIORITYR: usize = GICR_FRAME + 0x400;
 /// missed on that AP.
 struct PrivateState {
     enabled: u32,
-    redistributors: [Option<Mmio<'static>>; MAX_CPUS],
+    redistributors: alloc::vec::Vec<Option<Mmio<'static>>>,
 }
 
 static PRIVATE_STATE: crate::kcore::SpinLock<PrivateState> = crate::kcore::SpinLock::new(
     crate::kcore::Rank::GicPrivate,
     PrivateState {
         enabled: 1 << STOP,
-        redistributors: [None; MAX_CPUS],
+        redistributors: alloc::vec::Vec::new(),
     },
 );
 /// IRQL of each interrupt that has been enabled, by interrupt id.
@@ -263,6 +263,9 @@ pub(super) fn init_cpu(number: usize) -> Result<(), &'static str> {
     // interrupts atomically under `PRIVATE_STATE` so `interrupt_enable` cannot
     // race AP bring-up.
     let mut state = PRIVATE_STATE.lock();
+    if state.redistributors.len() <= number {
+        state.redistributors.resize(number + 1, None);
+    }
     state.redistributors[number] = Some(redistributor);
     for vector in (0..PRIVATE).filter(|v| state.enabled & 1 << v != 0) {
         enable_on(redistributor, vector);

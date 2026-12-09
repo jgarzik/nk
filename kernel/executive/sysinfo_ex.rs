@@ -10,14 +10,14 @@
 
 use crate::kcore::smp;
 use crate::syscall::capture::{Requestor, UserInBuf, UserOut, UserOutBuf};
-use nk_executive::sysinfo_ex::{self as rules, Answer, Relationship};
+use nk_executive::sysinfo_ex::{self as rules, Answer};
 use nk_ntabi::status::{
     NTSTATUS, NtResult, NtSuccess, STATUS_BUFFER_TOO_SMALL, STATUS_INFO_LENGTH_MISMATCH,
-    STATUS_INVALID_INFO_CLASS, STATUS_INVALID_PARAMETER, STATUS_NOT_IMPLEMENTED,
+    STATUS_INVALID_INFO_CLASS, STATUS_INVALID_PARAMETER, STATUS_NOT_IMPLEMENTED, STATUS_SUCCESS,
 };
 use nk_ntabi::sysinfo::{
-    GROUP_RELATIONSHIP_ENTRY, NUMA_NODE_RELATIONSHIP_ENTRY,
-    SYSTEM_INTERRUPT_STEERING_INFORMATION_CLASS, SYSTEM_INTERRUPT_STEERING_INFORMATION_INPUT,
+    RELATION_GROUP, RELATION_NUMA_NODE, SYSTEM_INTERRUPT_STEERING_INFORMATION_CLASS,
+    SYSTEM_INTERRUPT_STEERING_INFORMATION_INPUT,
     SYSTEM_LOGICAL_PROCESSOR_AND_GROUP_INFORMATION_CLASS,
 };
 
@@ -56,34 +56,49 @@ pub(crate) fn query_system_information_ex(
     rules::has_input(input.is_null(), input_length)?;
     match class {
         SYSTEM_LOGICAL_PROCESSOR_AND_GROUP_INFORMATION_CLASS => {
-            let relationship = if input_length >= 4 {
-                Some(input.read::<u32>()?)
-            } else {
-                None
-            };
-            match rules::relationship(relationship, input_length, smp::online(), output_length) {
-                Answer::Status(status, length) => fail_with_len(return_length, status, length),
-                Answer::Written(entry) => {
-                    match entry {
-                        Relationship::NumaNode(e) => {
-                            output.write::<NUMA_NODE_RELATIONSHIP_ENTRY>(e)?
-                        }
-                        Relationship::Group(e) => output.write::<GROUP_RELATIONSHIP_ENTRY>(e)?,
-                    }
-                    return_length.write_opt(entry.length())?;
-                    Ok(NtSuccess::SUCCESS)
-                }
-                Answer::NotImplemented if rq.is_user() => {
-                    Err(nk_ntabi::nt_err!(STATUS_NOT_IMPLEMENTED))
-                }
-                Answer::NotImplemented => crate::debug::bugcheck(format_args!(
-                    "NtQuerySystemInformationEx: NK does not implement processor relationship {}",
-                    relationship.unwrap_or(0)
-                )),
+            if input_length < 4 {
+                return fail_with_len(return_length, STATUS_INVALID_PARAMETER, None);
             }
+            let relationship = input.read::<u32>()?;
+            if relationship != RELATION_NUMA_NODE && relationship != RELATION_GROUP {
+                if rq.is_user() {
+                    return Err(nk_ntabi::nt_err!(STATUS_NOT_IMPLEMENTED));
+                }
+                crate::debug::bugcheck(format_args!(
+                    "NtQuerySystemInformationEx: NK does not implement processor relationship {relationship}"
+                ));
+            }
+            let topo = smp::topology();
+            let online = smp::online_set();
+            let mut staged = alloc::vec::Vec::new();
+            let (status, needed) = nk_kcore::topology::relationships_multi(
+                &topo,
+                &online,
+                None,
+                relationship,
+                output_length,
+                |_at, record| match *record {
+                    nk_kcore::topology::MultiRecord::NumaNode(e) => {
+                        staged.extend_from_slice(nk_pod::as_bytes_slice(core::slice::from_ref(&e)));
+                    }
+                    nk_kcore::topology::MultiRecord::Group { header, infos } => {
+                        staged.extend_from_slice(nk_pod::as_bytes_slice(core::slice::from_ref(
+                            &header,
+                        )));
+                        staged.extend_from_slice(nk_pod::as_bytes_slice(infos));
+                    }
+                    nk_kcore::topology::MultiRecord::Processor(_) => {}
+                },
+            );
+            if status != STATUS_SUCCESS {
+                return fail_with_len(return_length, status, Some(needed));
+            }
+            output.copy_from_slice(&staged)?;
+            return_length.write_opt(needed)?;
+            Ok(NtSuccess::SUCCESS)
         }
         // `SystemNodeDistanceInformation` (121): input is a `USHORT` NUMA node
-        // number; output is one `ULONG` SLIT distance per node (10 = local).
+        // number; output is one `ULONG` SLIT distance per node (10 = local, 20 = remote).
         121 => {
             if input_length < 2 {
                 return fail_with_len(return_length, STATUS_INFO_LENGTH_MISMATCH, Some(2));
@@ -93,11 +108,17 @@ pub(crate) fn query_system_information_ex(
             if node > highest {
                 return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
             }
-            let needed = (u32::from(highest) + 1) * 4;
+            let count = usize::from(highest) + 1;
+            let needed = u32::try_from(count * 4).unwrap_or(u32::MAX);
             if output_length < needed {
                 return fail_with_len(return_length, STATUS_INFO_LENGTH_MISMATCH, Some(needed));
             }
-            output.write::<u32>(10u32)?;
+            let mut staged = crate::rt::try_vec_with_capacity(count * 4)?;
+            for i in 0..=highest {
+                let dist: u32 = if i == node { 10 } else { 20 };
+                staged.extend_from_slice(&dist.to_le_bytes());
+            }
+            output.copy_from_slice(&staged)?;
             return_length.write_opt(needed)?;
             Ok(NtSuccess::SUCCESS)
         }
