@@ -296,12 +296,46 @@ pub mod vtd {
     pub const REG_CCMD: usize = 0x28;
     pub const REG_FSTS: usize = 0x34;
     pub const REG_FECTL: usize = 0x38;
+    pub const REG_IQH: usize = 0x80;
+    pub const REG_IQT: usize = 0x88;
+    pub const REG_IQA: usize = 0x90;
+    pub const REG_IRTA: usize = 0xB8;
+
+    // Extended Capability (`ECAP`) bits.
+    pub const ECAP_C: u64 = 1 << 0;
+    pub const ECAP_QI: u64 = 1 << 1;
+    pub const ECAP_IR: u64 = 1 << 3;
+    pub const ECAP_EIM: u64 = 1 << 4;
 
     // Global Command / Status bits.
+    pub const GCMD_CFI: u32 = 1 << 23;
+    pub const GCMD_SIRTP: u32 = 1 << 24;
+    pub const GCMD_IRE: u32 = 1 << 25;
+    pub const GCMD_QIE: u32 = 1 << 26;
     pub const GCMD_SRTP: u32 = 1 << 30;
     pub const GCMD_TE: u32 = 1 << 31;
+    pub const GSTS_CFIS: u32 = 1 << 23;
+    pub const GSTS_IRTPS: u32 = 1 << 24;
+    pub const GSTS_IRES: u32 = 1 << 25;
+    pub const GSTS_QIES: u32 = 1 << 26;
     pub const GSTS_RTPS: u32 = 1 << 30;
     pub const GSTS_TES: u32 = 1 << 31;
+
+    // Invalidation Queue Address (`IQA`) & Interrupt Remapping Table Address (`IRTA`) constants.
+    /// 4 KiB queue of 256 128-bit descriptors (`2^(QS + 8) = 256`, `DW = 0`).
+    pub const IQA_QS_256: u8 = 0;
+    pub const IQ_ENTRIES: usize = 256;
+    /// Extended Interrupt Mode Enable (`IRTA_REG[11]`, x2APIC 32-bit destination IDs).
+    pub const IRTA_EIME: u64 = 1 << 11;
+    /// 4 KiB table of 256 128-bit IRTEs (`2^(S + 1) = 256` -> `S = 7`).
+    pub const IRT_SIZE_256: u8 = 7;
+    pub const IRT_ENTRIES: usize = 256;
+
+    // Queued Invalidation (QI) 128-bit descriptor types (Intel VT-d Spec §6.5.2).
+    pub const QI_TYPE_CONTEXT: u64 = 0x1;
+    pub const QI_TYPE_IOTLB: u64 = 0x2;
+    pub const QI_TYPE_IEC: u64 = 0x4;
+    pub const QI_TYPE_WAIT: u64 = 0x5;
 
     // Context Command bits.
     pub const CCMD_ICC: u64 = 1 << 63;
@@ -318,6 +352,16 @@ pub mod vtd {
     // Fault Status bits.
     pub const FSTS_PFO: u32 = 1 << 0;
     pub const FSTS_PPF: u32 = 1 << 1;
+    pub const FSTS_IQE: u32 = 1 << 4;
+
+    // Interrupt Remapping fault reason codes (Intel VT-d Spec Table 7-1).
+    pub const FAULT_IR_REQ_RESERVED: u8 = 0x20;
+    pub const FAULT_IR_INDEX_OUT_OF_RANGE: u8 = 0x21;
+    pub const FAULT_IR_NOT_PRESENT: u8 = 0x22;
+    pub const FAULT_IR_ROOT_INVALID: u8 = 0x23;
+    pub const FAULT_IR_IRTE_RESERVED: u8 = 0x24;
+    pub const FAULT_IR_COMPAT_BLOCKED: u8 = 0x25;
+    pub const FAULT_IR_SID_MISMATCH: u8 = 0x26;
 
     // SLPT entry bits.
     pub const SLPT_R: u64 = 1 << 0;
@@ -337,6 +381,9 @@ pub mod vtd {
         pub caching_mode: bool,
         pub coherent_walk: bool,
         pub snoop_control: bool,
+        pub qi: bool,
+        pub ir: bool,
+        pub eim: bool,
     }
 
     impl VtdCaps {
@@ -352,7 +399,10 @@ pub mod vtd {
             let fro_offset = (((cap >> 24) & 0x3FF) as usize) * 16;
             let nro_faults = (((cap >> 40) & 0xFF) as usize) + 1;
             let caching_mode = ((cap >> 7) & 1) != 0;
-            let coherent_walk = (ecap & 1) != 0;
+            let coherent_walk = (ecap & ECAP_C) != 0;
+            let qi = (ecap & ECAP_QI) != 0;
+            let ir = (ecap & ECAP_IR) != 0;
+            let eim = (ecap & ECAP_EIM) != 0;
             let snoop_control = ((ecap >> 7) & 1) != 0;
             let iro_offset = (((ecap >> 8) & 0x3FF) as usize) * 16;
             Self {
@@ -365,6 +415,9 @@ pub mod vtd {
                 caching_mode,
                 coherent_walk,
                 snoop_control,
+                qi,
+                ir,
+                eim,
             }
         }
 
@@ -590,6 +643,289 @@ pub mod vtd {
         }
     }
 
+    /// Encode `IQA_REG` (`0x90`) for 128-bit descriptors (`DW = 0`) at
+    /// 4 KiB-aligned `iq_pa` with queue size encoding `qs` (`2^(qs + 8)` entries).
+    pub const fn iqa_reg(iq_pa: u64, qs: u8) -> u64 {
+        (iq_pa & PAGE_MASK) | ((qs & 0x7) as u64)
+    }
+
+    /// Encode `IRTA_REG` (`0xB8`) at 4 KiB-aligned `irt_pa` with Extended
+    /// Interrupt Mode (`eime`) and size encoding `size_enc` (`2^(size_enc + 1)`
+    /// IRTEs).
+    pub const fn irta_reg(irt_pa: u64, eime: bool, size_enc: u8) -> u64 {
+        (irt_pa & PAGE_MASK) | (if eime { IRTA_EIME } else { 0 }) | ((size_enc & 0xF) as u64)
+    }
+
+    /// 128-bit QI Context-Cache Invalidate Descriptor (Global, `G = 0b01`).
+    pub const fn qi_context_invalidate_global() -> (u64, u64) {
+        (QI_TYPE_CONTEXT | (0b01 << 4), 0)
+    }
+
+    /// 128-bit QI Context-Cache Invalidate Descriptor (Domain-selective, `G = 0b10`).
+    pub const fn qi_context_invalidate_domain(domain_id: u16) -> (u64, u64) {
+        (
+            QI_TYPE_CONTEXT | (0b10 << 4) | ((domain_id as u64) << 16),
+            0,
+        )
+    }
+
+    /// 128-bit QI IOTLB Invalidate Descriptor (Global, `G = 0b01`, `DW = 1`, `DR = 1`).
+    pub const fn qi_iotlb_invalidate_global() -> (u64, u64) {
+        (QI_TYPE_IOTLB | (0b01 << 4) | (1 << 6) | (1 << 7), 0)
+    }
+
+    /// 128-bit QI IOTLB Invalidate Descriptor (Domain-selective, `G = 0b10`, `DW = 1`, `DR = 1`).
+    pub const fn qi_iotlb_invalidate_domain(domain_id: u16) -> (u64, u64) {
+        (
+            QI_TYPE_IOTLB | (0b10 << 4) | (1 << 6) | (1 << 7) | ((domain_id as u64) << 16),
+            0,
+        )
+    }
+
+    /// 128-bit QI Interrupt-Entry-Cache (IEC) Global Invalidate Descriptor (`G = 0`).
+    pub const fn qi_iec_invalidate_global() -> (u64, u64) {
+        (QI_TYPE_IEC, 0)
+    }
+
+    /// 128-bit QI Interrupt-Entry-Cache (IEC) Index-Selective Invalidate Descriptor
+    /// (`G = 1`, invalidates `2^index_mask` entries starting at aligned `index`).
+    pub const fn qi_iec_invalidate_index(index: u16, index_mask: u8) -> (u64, u64) {
+        let lo =
+            QI_TYPE_IEC | (1 << 4) | (((index_mask & 0x1F) as u64) << 27) | ((index as u64) << 32);
+        (lo, 0)
+    }
+
+    /// 128-bit QI Invalidation Wait Descriptor (`SW = 1`, `FN = 1`, writes
+    /// `status_data` to 4-byte-aligned `status_pa` upon completion).
+    pub const fn qi_wait(status_pa: u64, status_data: u32) -> (u64, u64) {
+        let lo = QI_TYPE_WAIT | (1 << 5) | (1 << 6) | ((status_data as u64) << 32);
+        let hi = status_pa & !0x3;
+        (lo, hi)
+    }
+
+    /// VT-d IRTE Delivery Mode (`DLM`, bits `[7:5]` of low 64 bits).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[repr(u8)]
+    pub enum IrteDeliveryMode {
+        Fixed = 0,
+        LowestPriority = 1,
+        Smi = 2,
+        Nmi = 4,
+        Init = 5,
+        ExtInt = 7,
+    }
+
+    impl IrteDeliveryMode {
+        const fn from_raw(raw: u8) -> Self {
+            match raw & 0x7 {
+                1 => Self::LowestPriority,
+                2 => Self::Smi,
+                4 => Self::Nmi,
+                5 => Self::Init,
+                7 => Self::ExtInt,
+                _ => Self::Fixed,
+            }
+        }
+    }
+
+    /// VT-d IRTE Source-ID Validation Type (`SVT`, bits `[83:82]`).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum SidVerify {
+        /// No requester-ID verification (`SVT = 0b00, SQ = 0`).
+        None,
+        /// Exact 16-bit requester-ID verification (`SVT = 0b01, SQ = 0`).
+        AllBits,
+        /// Bus-range verification (`SVT = 0b10`, `StartBus = sid[15:8]`, `EndBus = sid[7:0]`).
+        BusRange,
+    }
+
+    /// 128-bit Intel VT-d Interrupt Remapping Table Entry (Remapped Mode,
+    /// Intel VT-d Architecture Spec §9.10 / Table 9-14).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct IrteConfig {
+        pub present: bool,
+        /// Physical Local APIC ID: 8-bit in xAPIC mode (`[47:40]`), 32-bit in
+        /// x2APIC mode (`[63:32]`).
+        pub dest_apic_id: u32,
+        pub vector: u8,
+        /// `false` = edge-triggered (`TM = 0`), `true` = level-triggered (`TM = 1`).
+        pub level_triggered: bool,
+        pub delivery_mode: IrteDeliveryMode,
+        /// 16-bit Source-ID (`(bus << 8) | (dev << 3) | func`) or `(start_bus << 8) | end_bus`.
+        pub sid: u16,
+        pub svt: SidVerify,
+    }
+
+    impl IrteConfig {
+        /// Encode this IRTE into `(lo, hi)` 64-bit words for `x2apic` (`IRTA.EIME`).
+        pub const fn encode(self, x2apic: bool) -> (u64, u64) {
+            if !self.present {
+                return (0, 0);
+            }
+            let dst = if x2apic {
+                (self.dest_apic_id as u64) << 32
+            } else {
+                ((self.dest_apic_id & 0xFF) as u64) << 40
+            };
+            let lo = 1u64
+                | ((self.level_triggered as u64) << 4)
+                | (((self.delivery_mode as u8) as u64) << 5)
+                | ((self.vector as u64) << 16)
+                | dst;
+            let svt_bits: u64 = match self.svt {
+                SidVerify::None => 0b00,
+                SidVerify::AllBits => 0b01,
+                SidVerify::BusRange => 0b10,
+            };
+            // SQ = 0 (bits [17:16] of hi) verifies all 16 SID bits when SVT = 0b01.
+            let hi = (self.sid as u64) | (svt_bits << 18);
+            (lo, hi)
+        }
+
+        /// Decode `(lo, hi)` 64-bit IRTE words under `x2apic` (`IRTA.EIME`).
+        pub const fn decode(lo: u64, hi: u64, x2apic: bool) -> Self {
+            let present = (lo & 1) != 0;
+            let level_triggered = ((lo >> 4) & 1) != 0;
+            let delivery_mode = IrteDeliveryMode::from_raw(((lo >> 5) & 0x7) as u8);
+            let vector = ((lo >> 16) & 0xFF) as u8;
+            let dest_apic_id = if x2apic {
+                (lo >> 32) as u32
+            } else {
+                ((lo >> 40) & 0xFF) as u32
+            };
+            let sid = (hi & 0xFFFF) as u16;
+            let svt = match (hi >> 18) & 0x3 {
+                0b01 => SidVerify::AllBits,
+                0b10 => SidVerify::BusRange,
+                _ => SidVerify::None,
+            };
+            Self {
+                present,
+                dest_apic_id,
+                vector,
+                level_triggered,
+                delivery_mode,
+                sid,
+                svt,
+            }
+        }
+    }
+
+    /// Encode a non-present IRTE (`P = 0`).
+    pub const fn irte_absent() -> (u64, u64) {
+        (0, 0)
+    }
+
+    /// Fixed-capacity bitmap allocator for 256 VT-d IRTE handles (`0..256`),
+    /// supporting both single-slot and aligned contiguous multi-vector MSI blocks
+    /// with zero heap allocation.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct IrteAllocator {
+        used: [u64; 4],
+    }
+
+    impl Default for IrteAllocator {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    impl IrteAllocator {
+        pub const fn new() -> Self {
+            Self { used: [0; 4] }
+        }
+
+        pub const fn capacity(&self) -> usize {
+            IRT_ENTRIES
+        }
+
+        pub fn is_allocated(&self, handle: u16) -> bool {
+            let idx = usize::from(handle);
+            if idx >= IRT_ENTRIES {
+                return false;
+            }
+            (self.used[idx / 64] & (1u64 << (idx % 64))) != 0
+        }
+
+        fn set(&mut self, idx: usize, allocated: bool) {
+            let mask = 1u64 << (idx % 64);
+            if allocated {
+                self.used[idx / 64] |= mask;
+            } else {
+                self.used[idx / 64] &= !mask;
+            }
+        }
+
+        /// Total number of currently allocated IRTE handles.
+        pub fn allocated_count(&self) -> usize {
+            self.used.iter().map(|w| w.count_ones() as usize).sum()
+        }
+
+        /// Allocate one free IRTE handle.
+        pub fn alloc(&mut self) -> Option<u16> {
+            self.alloc_contiguous(1)
+        }
+
+        /// Allocate `count` contiguous free IRTE handles. When `count` is a
+        /// power of two, the returned base handle is aligned to `count` so
+        /// classic multi-vector MSI and index-selective IEC invalidation
+        /// (`IM = log2(count)`) match naturally.
+        pub fn alloc_contiguous(&mut self, count: usize) -> Option<u16> {
+            if count == 0 || count > IRT_ENTRIES {
+                return None;
+            }
+            let step = if count.is_power_of_two() { count } else { 1 };
+            let mut base = 0usize;
+            while base + count <= IRT_ENTRIES {
+                if (base..base + count).all(|i| !self.is_allocated(i as u16)) {
+                    for i in base..base + count {
+                        self.set(i, true);
+                    }
+                    return Some(base as u16);
+                }
+                base += step;
+            }
+            None
+        }
+
+        /// Free one previously allocated IRTE handle. Returns `false` if out of
+        /// range or not currently allocated.
+        pub fn free(&mut self, handle: u16) -> bool {
+            let idx = usize::from(handle);
+            if idx >= IRT_ENTRIES || !self.is_allocated(handle) {
+                return false;
+            }
+            self.set(idx, false);
+            true
+        }
+
+        /// Find any currently unallocated (`P = 0`) IRTE handle without
+        /// allocating it.
+        pub fn find_unused(&self) -> Option<u16> {
+            (0..IRT_ENTRIES as u16).find(|&h| !self.is_allocated(h))
+        }
+    }
+
+    /// True if `reason` is an Intel VT-d Interrupt Remapping fault reason
+    /// (`0x20..=0x26`, Intel VT-d Spec Table 7-1).
+    pub const fn is_ir_fault_reason(reason: u8) -> bool {
+        reason >= FAULT_IR_REQ_RESERVED && reason <= FAULT_IR_SID_MISMATCH
+    }
+
+    /// Human-readable description of a VT-d Interrupt Remapping fault reason.
+    pub const fn ir_fault_reason_name(reason: u8) -> Option<&'static str> {
+        match reason {
+            FAULT_IR_REQ_RESERVED => Some("IR reserved field in interrupt request"),
+            FAULT_IR_INDEX_OUT_OF_RANGE => Some("IR index out of range"),
+            FAULT_IR_NOT_PRESENT => Some("IRTE not present"),
+            FAULT_IR_ROOT_INVALID => Some("IRT root access error"),
+            FAULT_IR_IRTE_RESERVED => Some("IRTE reserved field non-zero"),
+            FAULT_IR_COMPAT_BLOCKED => Some("compatibility-format interrupt blocked (CFI=0)"),
+            FAULT_IR_SID_MISMATCH => Some("IR Source-ID verification failure"),
+            _ => None,
+        }
+    }
+
     /// Decoded 128-bit VT-d Fault Recording Register (`FRCD`) entry.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub struct VtdFaultRecord {
@@ -612,6 +948,17 @@ pub mod vtd {
                 reason: ((hi >> 32) & 0xFF) as u8,
                 address: lo & PAGE_MASK,
             })
+        }
+
+        /// True if this fault record reports an Interrupt Remapping fault (`0x20..=0x26`).
+        pub const fn is_ir_fault(&self) -> bool {
+            is_ir_fault_reason(self.reason)
+        }
+
+        /// For an Interrupt Remapping fault, the 16-bit IRTE handle recorded in
+        /// `FRCD_REG[63:48]`.
+        pub const fn ir_fault_index(&self) -> u16 {
+            (self.address >> 48) as u16
         }
     }
 }
@@ -1130,7 +1477,7 @@ mod tests {
         // QEMU intel-iommu default: ND=2 (256 domains), SAGAW=0b00010 (39-bit),
         // FRO=0x22 -> 0x220, NRO=0 (1 reg), IRO=0x10 -> 0x100.
         let cap = 2u64 | (0b00010 << 8) | (0x22 << 24);
-        let ecap = 1u64 | (0x10 << 8);
+        let ecap = vtd::ECAP_C | vtd::ECAP_QI | vtd::ECAP_IR | vtd::ECAP_EIM | (0x10 << 8);
         let caps = vtd::VtdCaps::decode(cap, ecap);
         assert_eq!(caps.max_domains, 256);
         assert!(caps.sagaw_39);
@@ -1139,15 +1486,147 @@ mod tests {
         assert_eq!(caps.fro_offset, 0x220);
         assert_eq!(caps.iro_offset, 0x100);
         assert!(caps.coherent_walk);
+        assert!(caps.qi);
+        assert!(caps.ir);
+        assert!(caps.eim);
 
         let rec =
             vtd::VtdFaultRecord::decode(0x8000_4000, (1 << 63) | (1 << 62) | (0x06 << 32) | 0x00FA)
                 .unwrap();
         assert!(rec.is_read);
         assert_eq!(rec.reason, 0x06);
+        assert!(!rec.is_ir_fault());
         assert_eq!(rec.source_id, 0x00FA);
         assert_eq!(rec.address, 0x8000_4000);
         assert!(vtd::VtdFaultRecord::decode(0x8000_4000, 0).is_none());
+
+        // Interrupt remapping fault record carries handle in FRCD[63:48].
+        let ir_rec = vtd::VtdFaultRecord::decode(
+            0x002A_0000_0000_0000,
+            (1 << 63) | (u64::from(vtd::FAULT_IR_SID_MISMATCH) << 32) | 0x00FA,
+        )
+        .unwrap();
+        assert!(ir_rec.is_ir_fault());
+        assert_eq!(ir_rec.reason, vtd::FAULT_IR_SID_MISMATCH);
+        assert_eq!(ir_rec.ir_fault_index(), 0x002A);
+        assert_eq!(ir_rec.source_id, 0x00FA);
+        for reason in 0x20..=0x26 {
+            assert!(vtd::is_ir_fault_reason(reason));
+            assert!(vtd::ir_fault_reason_name(reason).is_some());
+        }
+        assert!(!vtd::is_ir_fault_reason(0x1F));
+        assert!(!vtd::is_ir_fault_reason(0x27));
+        assert!(vtd::ir_fault_reason_name(0x06).is_none());
+    }
+
+    #[test]
+    fn vtd_qi_descriptors_and_ir_registers() {
+        assert_eq!(vtd::iqa_reg(0x0012_3456, vtd::IQA_QS_256), 0x0012_3000);
+        assert_eq!(
+            vtd::irta_reg(0x0045_6789, false, vtd::IRT_SIZE_256),
+            0x0045_6007
+        );
+        assert_eq!(
+            vtd::irta_reg(0x0045_6000, true, vtd::IRT_SIZE_256),
+            0x0045_6807
+        );
+
+        assert_eq!(vtd::qi_context_invalidate_global(), (0x11, 0));
+        assert_eq!(vtd::qi_context_invalidate_domain(0x0015), (0x0015_0021, 0));
+        assert_eq!(vtd::qi_iotlb_invalidate_global(), (0xD2, 0));
+        assert_eq!(vtd::qi_iotlb_invalidate_domain(0x0007), (0x0007_00E2, 0));
+        assert_eq!(vtd::qi_iec_invalidate_global(), (0x4, 0));
+        assert_eq!(
+            vtd::qi_iec_invalidate_index(0x0042, 3),
+            (0x0000_0042_1800_0014, 0)
+        );
+        assert_eq!(
+            vtd::qi_wait(0x00AB_CD03, 0xDEAD_BEEF),
+            ((0xDEAD_BEEFu64 << 32) | 0x65, 0x00AB_CD00)
+        );
+    }
+
+    #[test]
+    fn vtd_irte_encode_decode_xapic_x2apic_and_sid_verify() {
+        // xAPIC mode: 8-bit dest in bits [47:40].
+        let cfg_xapic = vtd::IrteConfig {
+            present: true,
+            dest_apic_id: 0x05,
+            vector: 0x61,
+            level_triggered: true,
+            delivery_mode: vtd::IrteDeliveryMode::Fixed,
+            sid: 0x00FA,
+            svt: vtd::SidVerify::AllBits,
+        };
+        let (lo, hi) = cfg_xapic.encode(false);
+        assert_eq!(lo & 1, 1); // P=1
+        assert_eq!((lo >> 4) & 1, 1); // TM=Level
+        assert_eq!((lo >> 16) & 0xFF, 0x61); // Vector
+        assert_eq!((lo >> 40) & 0xFF, 0x05); // xAPIC dest [47:40]
+        assert_eq!((lo >> 32) & 0xFF, 0); // [39:32] reserved 0 in xAPIC
+        assert_eq!(hi & 0xFFFF, 0x00FA); // SID
+        assert_eq!((hi >> 16) & 0x3, 0); // SQ = 0
+        assert_eq!((hi >> 18) & 0x3, 0b01); // SVT = AllBits
+        assert_eq!(vtd::IrteConfig::decode(lo, hi, false), cfg_xapic);
+
+        // x2APIC mode: 32-bit dest in bits [63:32].
+        let cfg_x2apic = vtd::IrteConfig {
+            present: true,
+            dest_apic_id: 0x0001_0203,
+            vector: 0x94,
+            level_triggered: false,
+            delivery_mode: vtd::IrteDeliveryMode::Fixed,
+            sid: 0x0208,
+            svt: vtd::SidVerify::BusRange,
+        };
+        let (lo2, hi2) = cfg_x2apic.encode(true);
+        assert_eq!(lo2 >> 32, 0x0001_0203);
+        assert_eq!((lo2 >> 4) & 1, 0); // TM=Edge
+        assert_eq!((lo2 >> 16) & 0xFF, 0x94);
+        assert_eq!(hi2 & 0xFFFF, 0x0208);
+        assert_eq!((hi2 >> 18) & 0x3, 0b10); // SVT = BusRange
+        assert_eq!(vtd::IrteConfig::decode(lo2, hi2, true), cfg_x2apic);
+
+        // Non-present entry encodes to all zeroes.
+        let absent = vtd::IrteConfig {
+            present: false,
+            ..cfg_x2apic
+        };
+        assert_eq!(absent.encode(true), vtd::irte_absent());
+        assert!(!vtd::IrteConfig::decode(0, 0, true).present);
+    }
+
+    #[test]
+    fn vtd_irte_allocator_single_contiguous_and_edge_cases() {
+        let mut a = vtd::IrteAllocator::new();
+        assert_eq!(a.capacity(), 256);
+        assert_eq!(a.allocated_count(), 0);
+        assert_eq!(a.alloc_contiguous(0), None);
+        assert_eq!(a.alloc_contiguous(257), None);
+
+        let h0 = a.alloc().unwrap();
+        assert_eq!(h0, 0);
+        assert!(a.is_allocated(0));
+        // Power-of-two block of 4 must be aligned to 4 -> skips 0..4, returns 4.
+        let h4 = a.alloc_contiguous(4).unwrap();
+        assert_eq!(h4, 4);
+        assert_eq!(h4 % 4, 0);
+        assert_eq!(a.allocated_count(), 5);
+        // Single alloc fills gap at 1.
+        assert_eq!(a.alloc(), Some(1));
+        // Freeing unallocated or out-of-range returns false.
+        assert!(!a.free(2));
+        assert!(!a.free(256));
+        assert!(a.free(0));
+        assert!(!a.free(0)); // double free rejected
+        // Exhaust entire table cleanly.
+        while a.alloc().is_some() {}
+        assert_eq!(a.allocated_count(), 256);
+        assert_eq!(a.find_unused(), None);
+        assert_eq!(a.alloc(), None);
+        assert!(a.free(42));
+        assert_eq!(a.find_unused(), Some(42));
+        assert_eq!(a.alloc(), Some(42));
     }
 
     #[test]

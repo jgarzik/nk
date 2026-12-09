@@ -186,6 +186,33 @@ pub const fn redirection_target(apic_id: u64) -> Option<u32> {
     }
 }
 
+/// A 64-bit I/O APIC redirection-table entry `(lo, hi)` in Intel VT-d
+/// Remappable Format (Intel VT-d Architecture Spec §5.1.5.1):
+/// - `lo[7:0]`: `vector` (required for Local APIC EOI broadcast on level-triggered lines)
+/// - `lo[10:8]`: `0` (Delivery Mode = Fixed)
+/// - `lo[11]`: `handle[15]` (Interrupt Index MSB)
+/// - `lo[13]`: polarity (`1` = active low)
+/// - `lo[15]`: trigger mode (`1` = level)
+/// - `lo[16]`: mask (`1` = masked)
+/// - `hi[16]` (RTE bit `48`): `1` (Interrupt Format = Remappable)
+/// - `hi[31:17]` (RTE bits `[63:49]`): `handle[14:0]`
+pub const fn redirection_remappable(
+    vector: u32,
+    handle: u16,
+    trigger: Trigger,
+    polarity: Polarity,
+    masked: bool,
+) -> (u32, u32) {
+    let h = handle as u32;
+    let lo = (vector & 0xFF)
+        | (((h >> 15) & 1) << 11)
+        | ((matches!(polarity, Polarity::Low) as u32) << 13)
+        | ((matches!(trigger, Trigger::Level) as u32) << 15)
+        | ((masked as u32) << 16);
+    let hi = (1u32 << 16) | ((h & 0x7FFF) << 17);
+    (lo, hi)
+}
+
 /// How many inputs an I/O APIC has, from its version register.
 pub const fn io_apic_inputs(version: u32) -> u32 {
     (version >> 16 & 0xFF) + 1
@@ -202,6 +229,21 @@ pub const fn message(vector: u32, apic_id: u64) -> Option<(u64, u32)> {
     } else {
         None
     }
+}
+
+/// The MSI / MSI-X `(address, data)` pair in Intel VT-d Remappable Format
+/// (Intel VT-d Architecture Spec §5.1.2.2):
+/// - `address = 0xFEE0_0000 | (handle[14:0] << 5) | (1 << 4) | (shv << 3) | (handle[15] << 2)`
+/// - `data = if shv { subhandle } else { 0 }`
+pub const fn message_remappable(handle: u16, shv: bool, subhandle: u16) -> (u64, u32) {
+    let h = handle as u64;
+    let addr = 0xFEE0_0000u64
+        | ((h & 0x7FFF) << 5)
+        | (1u64 << 4)
+        | (if shv { 1u64 << 3 } else { 0 })
+        | (((h >> 15) & 1) << 2);
+    let data = if shv { subhandle as u32 } else { 0 };
+    (addr, data)
 }
 
 /// The vectors device interrupts may have: IRQL 3 to 11, sixteen each.
@@ -674,6 +716,48 @@ mod tests {
         assert_eq!(message(0xB0, 0xFE), Some((0xFEEF_E000, 0xB0)));
         assert_eq!(message(0x41, 0xFF), None);
         assert_eq!(message(0x41, 0x1_0000), None);
+    }
+
+    #[test]
+    fn a_remappable_redirection_entry_encodes_handle_format_and_vector() {
+        // Handle 0x0015 (MSB 0), level, active low, masked, vector 0x62.
+        let (lo, hi) = redirection_remappable(0x62, 0x0015, Trigger::Level, Polarity::Low, true);
+        assert_eq!(lo & 0xFF, 0x62);
+        assert_eq!((lo >> 8) & 0x7, 0);
+        assert_eq!((lo >> 11) & 1, 0); // handle[15]
+        assert_eq!((lo >> 13) & 1, 1); // active low
+        assert_eq!((lo >> 15) & 1, 1); // level
+        assert_eq!((lo >> 16) & 1, 1); // masked
+        assert_eq!((hi >> 16) & 1, 1); // bit 48 = Interrupt Format (Remappable)
+        assert_eq!(hi >> 17, 0x0015); // bits [63:49] = handle[14:0]
+
+        // Handle with MSB set (0x8003), edge, active high, unmasked, vector 0x44.
+        let (lo2, hi2) = redirection_remappable(0x44, 0x8003, Trigger::Edge, Polarity::High, false);
+        assert_eq!(lo2 & 0xFF, 0x44);
+        assert_eq!((lo2 >> 11) & 1, 1); // handle[15] = 1
+        assert_eq!((lo2 >> 13) & 1, 0);
+        assert_eq!((lo2 >> 15) & 1, 0);
+        assert_eq!((lo2 >> 16) & 1, 0);
+        assert_eq!((hi2 >> 16) & 1, 1);
+        assert_eq!(hi2 >> 17, 0x0003);
+    }
+
+    #[test]
+    fn a_remappable_message_encodes_handle_shv_and_subhandle() {
+        // Single MSI/MSI-X (SHV = 0): handle 0x000A.
+        let (addr, data) = message_remappable(0x000A, false, 0x1234);
+        assert_eq!(addr, 0xFEE0_0000 | (0x000A << 5) | (1 << 4));
+        assert_eq!(data, 0);
+
+        // Multi-vector MSI (SHV = 1): handle 0x0020, subhandle 3.
+        let (addr2, data2) = message_remappable(0x0020, true, 3);
+        assert_eq!(addr2, 0xFEE0_0000 | (0x0020 << 5) | (1 << 4) | (1 << 3));
+        assert_eq!(data2, 3);
+
+        // Handle bit 15 placed in address bit 2.
+        let (addr3, data3) = message_remappable(0x8001, false, 0);
+        assert_eq!(addr3, 0xFEE0_0000 | (1 << 5) | (1 << 4) | (1 << 2));
+        assert_eq!(data3, 0);
     }
 
     #[test]
