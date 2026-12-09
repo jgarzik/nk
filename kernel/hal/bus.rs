@@ -137,20 +137,6 @@ fn pool_bytes(bytes: &[u8]) -> usize {
     block.into_raw() as usize
 }
 
-/// Complete `request` with what `answer` allocated, or for want of
-/// memory.
-///
-/// # Safety
-/// `request` is an IRP its caller owns.
-unsafe fn complete_with(request: *mut IRP, answer: usize) -> NTSTATUS {
-    let (status, info) = match answer {
-        0 => (STATUS_INSUFFICIENT_RESOURCES, 0),
-        answer => (STATUS_SUCCESS, answer),
-    };
-    // SAFETY: `request` is an IRP owned by `complete_with`'s caller.
-    unsafe { complete(request, status, info) }
-}
-
 /// The child's answers. Windows' HAL also hands out three interfaces
 /// from here (`GUID_BUS_INTERFACE_STANDARD`, the ACPI CMOS interface,
 /// the DMA cache-coherency interface): NK's hands out none, and a
@@ -165,10 +151,12 @@ unsafe fn pdo_pnp(request: *mut IRP) -> NTSTATUS {
         Unchanged,
     }
     // SAFETY: `request` is a valid PnP IRP owned by `pdo_pnp`'s caller.
-    let location = unsafe { (*request).CurrentStackLocation };
-    // SAFETY: `location` is the active `IO_STACK_LOCATION` for `request`.
-    let loc = unsafe { location.read() };
-    let parameters = loc.Parameters;
+    let view = unsafe { irp::DrvIrp::from_driver(request) };
+    let Some(loc) = view.current_location() else {
+        // SAFETY: `request` is owned by `pdo_pnp` and has no active stack location.
+        return unsafe { complete_unchanged(request) };
+    };
+    let parameters = loc.parameters();
     let wide = |text: &str| {
         text.encode_utf16()
             .chain([0])
@@ -179,7 +167,7 @@ unsafe fn pdo_pnp(request: *mut IRP) -> NTSTATUS {
         reason = "IO_STACK_LOCATION.Parameters[0] carries a 32-bit PnP enum in its low 32 bits"
     )]
     let param0_u32 = parameters[0] as u32;
-    let action = match loc.MinorFunction {
+    let action = match loc.minor_function() {
         IRP_MN_QUERY_ID => match param0_u32 {
             // One string serves both: the device identifier is the
             // first of the hardware identifiers.
@@ -238,9 +226,7 @@ unsafe fn pdo_pnp(request: *mut IRP) -> NTSTATUS {
             _ => Action::Unchanged,
         },
         IRP_MN_START_DEVICE | IRP_MN_QUERY_PNP_DEVICE_STATE | IRP_MN_DEVICE_USAGE_NOTIFICATION => {
-            // SAFETY: `request` is a valid PnP IRP whose `IoStatus.Information` is initialized.
-            let information = unsafe { (*request).IoStatus.Information };
-            Action::Complete(STATUS_SUCCESS, information)
+            Action::Complete(STATUS_SUCCESS, view.information())
         }
         _ => Action::Unchanged,
     };
@@ -250,8 +236,12 @@ unsafe fn pdo_pnp(request: *mut IRP) -> NTSTATUS {
             unsafe { complete(request, status, information) }
         }
         Action::CompleteWith(answer) => {
+            let (status, info) = match answer {
+                0 => (STATUS_INSUFFICIENT_RESOURCES, 0),
+                answer => (STATUS_SUCCESS, answer),
+            };
             // SAFETY: `request` is owned by `pdo_pnp` and ready for completion.
-            unsafe { complete_with(request, answer) }
+            unsafe { complete(request, status, info) }
         }
         Action::Unchanged => {
             // SAFETY: `request` is owned by `pdo_pnp` and ready for unchanged completion.
@@ -274,15 +264,17 @@ unsafe extern "C" fn dispatch_pnp(device: *mut DEVICE_OBJECT, request: *mut IRP)
         return unsafe { pdo_pnp(request) };
     }
     // SAFETY: `request` is a live PnP IRP at the HAL function device's stack location.
-    let location = unsafe { (*request).CurrentStackLocation };
-    // SAFETY: `location` is the active `IO_STACK_LOCATION` for `request`.
-    let loc = unsafe { location.read() };
+    let view = unsafe { irp::DrvIrp::from_driver(request) };
+    let Some(loc) = view.current_location() else {
+        // SAFETY: `extension` is the HAL function device's extension and `request` is at its location.
+        return unsafe { pass_down(extension, request) };
+    };
     #[expect(
         clippy::cast_possible_truncation,
         reason = "IO_STACK_LOCATION.Parameters[0] carries a 32-bit PnP enum in its low 32 bits"
     )]
-    let param0_u32 = loc.Parameters[0] as u32;
-    let updated_info = match (loc.MinorFunction, param0_u32) {
+    let param0_u32 = loc.param(0) as u32;
+    let updated_info = match (loc.minor_function(), param0_u32) {
         (IRP_MN_QUERY_DEVICE_RELATIONS, BUS_RELATIONS) => {
             let child = CHILD.get_or_null();
             // SAFETY: `child` is the live HAL child `DEVICE_OBJECT` initialized by `init`.
@@ -310,13 +302,8 @@ unsafe extern "C" fn dispatch_pnp(device: *mut DEVICE_OBJECT, request: *mut IRP)
             return unsafe { complete(request, status, 0) };
         }
         Ok(Some(info)) => {
-            // SAFETY: `request` is a live PnP IRP exclusively owned by this dispatch routine.
-            unsafe {
-                (*request).IoStatus = IO_STATUS_BLOCK {
-                    Status: STATUS_SUCCESS,
-                    Information: info,
-                };
-            }
+            view.set_status(STATUS_SUCCESS);
+            view.set_information(info);
         }
         Ok(None) => {}
     }
@@ -421,12 +408,10 @@ pub(crate) fn init() -> Result<(), &'static str> {
     if lower.is_null() {
         return Err("the HAL's device could not be attached");
     }
-    // SAFETY: `function` is a live `DEVICE_OBJECT` whose extension was initialized by `make`.
-    let fn_ext = unsafe { (*function).DeviceExtension }.cast::<Extension>();
+    let fn_ext = fn_dev.device_extension().cast::<Extension>();
     // SAFETY: `fn_ext` is uniquely owned while `function` still has `DO_DEVICE_INITIALIZING` set.
     unsafe { (*fn_ext).lower = lower };
-    // SAFETY: `function` is a live `DEVICE_OBJECT` created above.
-    unsafe { device::clear_device_flags(function, DO_DEVICE_INITIALIZING) };
+    fn_dev.clear_flags(DO_DEVICE_INITIALIZING);
     // SAFETY: `child` is a live `DEVICE_OBJECT` created above.
     unsafe { device::clear_device_flags(child, DO_DEVICE_INITIALIZING) };
     REPORTED.init(reported);

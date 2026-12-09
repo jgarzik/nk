@@ -31,6 +31,20 @@ pub(crate) struct HwDomainId(pub(crate) u32);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct DomainId(pub(crate) u32);
 
+/// Non-zero opaque handle tag for `PIOMMU_DMA_DOMAIN` values handed to drivers
+/// (upper 28 bits; domain `u32` IDs occupy bits `4..=35`).
+const HANDLE_TAG: usize = 0xD000_0000_0000_0000;
+const HANDLE_TAG_MASK: usize = 0xFFFF_FFF0_0000_000F;
+
+impl DomainId {
+    /// Encode this domain identifier into a non-null opaque `PIOMMU_DMA_DOMAIN`
+    /// address key (never dereferenced; validated via [`lookup_handle`]).
+    #[inline]
+    pub(crate) const fn to_handle_addr(self) -> usize {
+        HANDLE_TAG | ((self.0 as usize) << 4)
+    }
+}
+
 /// Hardware-recorded DMA fault event drained from VT-d `FRCD` or SMMUv3 EventQ.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct HwFault {
@@ -100,6 +114,7 @@ struct ManagedDomain {
     hw: HwDomainId,
     iova: IovaAllocator,
     attached_bdfs: Vec<PciBdf>,
+    fault_reporting: bool,
 }
 
 struct IommuState {
@@ -171,6 +186,7 @@ pub(crate) fn create_domain(max_addr: u64) -> Option<DomainId> {
             hw,
             iova,
             attached_bdfs: Vec::new(),
+            fault_reporting: true,
         },
     );
     Some(DomainId(id))
@@ -409,4 +425,122 @@ pub(crate) fn drain_faults() -> Vec<HwFault> {
 
 fn log_pending_faults() {
     let _ = drain_faults();
+}
+
+/// Validate a driver-supplied `PIOMMU_DMA_DOMAIN` handle address against live
+/// domains in [`IOMMU`].
+pub(crate) fn lookup_handle(handle_addr: usize) -> Option<DomainId> {
+    if (handle_addr & HANDLE_TAG_MASK) != HANDLE_TAG {
+        return None;
+    }
+    let raw_id = u32::try_from((handle_addr & !HANDLE_TAG_MASK) >> 4).ok()?;
+    let guard = IOMMU.lock();
+    let st = guard.as_ref()?;
+    st.domains.contains_key(&raw_id).then_some(DomainId(raw_id))
+}
+
+/// Explicitly map a caller-chosen logical range `[logical_base, logical_base +
+/// phys_pages.len() * PAGE_SIZE)` into `domain` (`MapLogicalRange` / `MapIdentityRange`).
+pub(crate) fn map_explicit_pages(
+    domain: DomainId,
+    logical_base: u64,
+    phys_pages: &[Pa],
+    read: bool,
+    write: bool,
+) -> Result<(), IommuMapError> {
+    if phys_pages.is_empty() {
+        return Err(IommuMapError::OutOfRange);
+    }
+    if (logical_base & (PAGE_SIZE as u64 - 1)) != 0 {
+        return Err(IommuMapError::Unaligned);
+    }
+    let mut guard = IOMMU.lock();
+    let st = guard.as_mut().ok_or(IommuMapError::OutOfRange)?;
+    let hw_dom = {
+        let dom = st
+            .domains
+            .get_mut(&domain.0)
+            .ok_or(IommuMapError::OutOfRange)?;
+        let _ = dom.iova.reserve(logical_base, phys_pages.len());
+        dom.hw
+    };
+    for (i, &pa) in phys_pages.iter().enumerate() {
+        let iova = logical_base
+            .checked_add((i as u64) * (PAGE_SIZE as u64))
+            .ok_or(IommuMapError::OutOfRange)?;
+        if let Err(e) = st.hw.map_page(hw_dom, iova, pa, read, write) {
+            for j in 0..i {
+                let undo = logical_base + (j as u64) * (PAGE_SIZE as u64);
+                let _ = st.hw.unmap_page(hw_dom, undo);
+            }
+            st.hw.flush_domain(hw_dom);
+            return Err(e);
+        }
+    }
+    Ok(())
+}
+
+/// Explicitly unmap `[logical_base, logical_base + pages * PAGE_SIZE)` from
+/// `domain` and synchronously flush the IOTLB.
+pub(crate) fn unmap_explicit_range(domain: DomainId, logical_base: u64, pages: usize) -> bool {
+    if pages == 0 || (logical_base & (PAGE_SIZE as u64 - 1)) != 0 {
+        return false;
+    }
+    let mut guard = IOMMU.lock();
+    let Some(st) = guard.as_mut() else {
+        return false;
+    };
+    let Some(hw_dom) = st.domains.get(&domain.0).map(|d| d.hw) else {
+        return false;
+    };
+    let mut any = false;
+    for i in 0..pages {
+        let iova = logical_base + (i as u64) * (PAGE_SIZE as u64);
+        if st.hw.unmap_page(hw_dom, iova).is_some() {
+            any = true;
+        }
+    }
+    st.hw.flush_domain(hw_dom);
+    any
+}
+
+/// Synchronously flush IOTLB entries for `domain`.
+pub(crate) fn flush_domain(domain: DomainId) -> bool {
+    let mut guard = IOMMU.lock();
+    let Some(st) = guard.as_mut() else {
+        return false;
+    };
+    let Some(hw_dom) = st.domains.get(&domain.0).map(|d| d.hw) else {
+        return false;
+    };
+    st.hw.flush_domain(hw_dom);
+    true
+}
+
+/// Record whether fault reporting is enabled for `bdf`'s attached domain (or
+/// all domains if `bdf` is not currently attached).
+pub(crate) fn set_fault_reporting_for_bdf(bdf: PciBdf, enabled: bool) -> bool {
+    let mut guard = IOMMU.lock();
+    let Some(st) = guard.as_mut() else {
+        return false;
+    };
+    if !st.hw.covers_bdf(bdf) {
+        return false;
+    }
+    for dom in st.domains.values_mut() {
+        if dom.attached_bdfs.contains(&bdf) {
+            dom.fault_reporting = enabled;
+            let _ = dom.fault_reporting;
+        }
+    }
+    true
+}
+
+/// Query the IOMMU input mapping ID (PCI Requester ID) for `bdf`, if governed.
+pub(crate) fn query_input_mapping(bdf: PciBdf) -> Option<u32> {
+    let guard = IOMMU.lock();
+    let st = guard.as_ref()?;
+    st.hw
+        .covers_bdf(bdf)
+        .then_some(u32::from(bdf.requester_id()))
 }
