@@ -501,10 +501,12 @@ pub(crate) fn is_kernel_handle_open(rq: &Requestor<'_>, attributes: u32) -> bool
     is_kernel_handle_open_raw(rq.is_kernel(), attributes)
 }
 
-/// RAII owner of a handle in the kernel handle table (`KERNEL_HANDLE` bit set).
+/// RAII owner of a handle closed in kernel mode on [`Drop`].
 ///
-/// Automatically closes the handle in `&TABLE` on [`Drop`] unless ownership is
-/// explicitly transferred to a caller via [`Self::into_handle`].
+/// Automatically closes the handle (in the kernel handle table when
+/// `KERNEL_HANDLE` is set, or in the active process's handle table otherwise —
+/// matching `close_for(..., &Requestor::kernel())`) on [`Drop`] unless
+/// ownership is explicitly transferred via [`Self::into_handle`].
 #[must_use = "dropping a KernelHandle immediately closes the handle"]
 pub(crate) struct KernelHandle(Option<nk_ntabi::ob::Handle>);
 
@@ -539,13 +541,50 @@ impl Drop for KernelHandle {
         if let Some(h) = self.0.take()
             && !h.is_null()
         {
-            let _ = close_in_table(
+            let _ = close_current_kernel(h);
+        }
+    }
+}
+
+/// Close `handle` in kernel mode using the same table routing as `close_for`
+/// (`&TABLE` for `KERNEL_HANDLE` or the System process; the active process's
+/// `ObjectTable` for a non-kernel handle opened inside a user process).
+fn close_current_kernel(handle: nk_ntabi::ob::Handle) -> NTSTATUS {
+    if handle.as_u64() & nk_ntabi::ob::KERNEL_HANDLE == nk_ntabi::ob::KERNEL_HANDLE {
+        close_in_table(
+            &TABLE,
+            None,
+            handle,
+            crate::syscall::capture::PreviousMode::Kernel,
+        )
+    } else {
+        crate::process::process::with_active_address_space(|proc_ref| {
+            if proc_ref.is_system() {
+                close_in_table(
+                    &TABLE,
+                    None,
+                    handle,
+                    crate::syscall::capture::PreviousMode::Kernel,
+                )
+            } else if let Some(table) = proc_ref.object_table() {
+                close_in_table(
+                    table,
+                    Some(proc_ref),
+                    handle,
+                    crate::syscall::capture::PreviousMode::Kernel,
+                )
+            } else {
+                STATUS_INVALID_HANDLE
+            }
+        })
+        .unwrap_or_else(|| {
+            close_in_table(
                 &TABLE,
                 None,
-                h,
+                handle,
                 crate::syscall::capture::PreviousMode::Kernel,
-            );
-        }
+            )
+        })
     }
 }
 
@@ -2509,6 +2548,41 @@ mod embedded_tests {
         }
         if count() != before || blocks() != pool_before {
             return Err("handles or memory were left behind");
+        }
+        // Regression check: `KernelHandle::adopt` on a non-`KERNEL_HANDLE`
+        // process handle (e.g. `MmCreateSection` called in a user process)
+        // must close that process's handle and never clobber an unrelated
+        // kernel handle sharing the same slot index.
+        {
+            let proc = crate::process::process::create_minimal(
+                b"kh-test.exe",
+                crate::process::process::system_ref(),
+                false,
+            )
+            .map_err(|_| "create_minimal failed")?;
+            let k_h = KernelHandle::open(&proc, 0, Attributes::default())
+                .map_err(|_| "KernelHandle::open failed")?;
+            let proc_check = crate::process::process::with_attached_process(&proc, |_att| {
+                let p_raw = proc
+                    .open_handle_with_reason(0, Attributes::default(), false, 0)
+                    .map_err(|_| "open process handle failed")?;
+                if p_raw & nk_ntabi::ob::KERNEL_HANDLE != 0 {
+                    return Err("expected non-kernel process handle");
+                }
+                let p_h = nk_ntabi::ob::Handle::from_u64(p_raw);
+                drop(KernelHandle::adopt(p_h));
+                if process_handle_count(&proc) != 0 {
+                    return Err("KernelHandle::drop leaked non-kernel process handle");
+                }
+                Ok(())
+            });
+            let k_alive = reference(k_h.0.expect("live KernelHandle").as_u64(), None).is_ok();
+            drop(k_h);
+            proc_check?;
+            if !k_alive {
+                return Err("KernelHandle::drop on process handle clobbered kernel handle");
+            }
+            looked += 1;
         }
         Ok(looked)
     }
