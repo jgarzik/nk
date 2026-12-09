@@ -15,7 +15,7 @@ io_raw_deref_allowlist = [
 
 [production]
 interior_unsafe_fn = 942
-unsafe_stmts = 9727
+unsafe_stmts = 9721
 safe_fn_raw_ptr = 210
 unsafe_impl_send_sync = 58
 missing_invariants = 0
@@ -35,6 +35,7 @@ raw_thread_current = 0
 raw_process_current = 0
 raw_kernel_map = 0
 raw_handle_open = 0
+raw_resource_pushlock = 0
 
 [selftest]
 unsafe_stmts = 6189
@@ -64,6 +65,7 @@ raw_thread_current = 0
 raw_process_current = 0
 raw_kernel_map = 0
 raw_handle_open = 0
+raw_resource_pushlock = 0
 
 [subsystems.arch]
 interior_unsafe_fn = 86
@@ -87,10 +89,11 @@ raw_thread_current = 0
 raw_process_current = 0
 raw_kernel_map = 0
 raw_handle_open = 0
+raw_resource_pushlock = 0
 
 [subsystems.cache]
 interior_unsafe_fn = 39
-unsafe_stmts = 505
+unsafe_stmts = 501
 safe_fn_raw_ptr = 7
 unsafe_impl_send_sync = 4
 missing_invariants = 0
@@ -110,6 +113,7 @@ raw_thread_current = 0
 raw_process_current = 0
 raw_kernel_map = 0
 raw_handle_open = 0
+raw_resource_pushlock = 0
 
 [subsystems.debug]
 interior_unsafe_fn = 2
@@ -133,10 +137,11 @@ raw_thread_current = 0
 raw_process_current = 0
 raw_kernel_map = 0
 raw_handle_open = 0
+raw_resource_pushlock = 0
 
 [subsystems.executive]
 interior_unsafe_fn = 42
-unsafe_stmts = 553
+unsafe_stmts = 552
 safe_fn_raw_ptr = 20
 unsafe_impl_send_sync = 9
 missing_invariants = 0
@@ -156,6 +161,7 @@ raw_thread_current = 0
 raw_process_current = 0
 raw_kernel_map = 0
 raw_handle_open = 0
+raw_resource_pushlock = 0
 
 [subsystems.export]
 interior_unsafe_fn = 0
@@ -179,10 +185,11 @@ raw_thread_current = 0
 raw_process_current = 0
 raw_kernel_map = 0
 raw_handle_open = 0
+raw_resource_pushlock = 0
 
 [subsystems.fsrtl]
 interior_unsafe_fn = 62
-unsafe_stmts = 856
+unsafe_stmts = 855
 safe_fn_raw_ptr = 11
 unsafe_impl_send_sync = 4
 missing_invariants = 0
@@ -202,6 +209,7 @@ raw_thread_current = 0
 raw_process_current = 0
 raw_kernel_map = 0
 raw_handle_open = 0
+raw_resource_pushlock = 0
 
 [subsystems.hal]
 interior_unsafe_fn = 28
@@ -225,6 +233,7 @@ raw_thread_current = 0
 raw_process_current = 0
 raw_kernel_map = 0
 raw_handle_open = 0
+raw_resource_pushlock = 0
 
 [subsystems.hwerror]
 interior_unsafe_fn = 3
@@ -248,6 +257,7 @@ raw_thread_current = 0
 raw_process_current = 0
 raw_kernel_map = 0
 raw_handle_open = 0
+raw_resource_pushlock = 0
 
 [subsystems.io]
 interior_unsafe_fn = 192
@@ -271,6 +281,7 @@ raw_thread_current = 0
 raw_process_current = 0
 raw_kernel_map = 0
 raw_handle_open = 0
+raw_resource_pushlock = 0
 
 [subsystems.kcore]
 interior_unsafe_fn = 151
@@ -294,6 +305,7 @@ raw_thread_current = 0
 raw_process_current = 0
 raw_kernel_map = 0
 raw_handle_open = 0
+raw_resource_pushlock = 0
 
 [subsystems.loader]
 interior_unsafe_fn = 3
@@ -317,6 +329,7 @@ raw_thread_current = 0
 raw_process_current = 0
 raw_kernel_map = 0
 raw_handle_open = 0
+raw_resource_pushlock = 0
 
 [subsystems.memory]
 interior_unsafe_fn = 40
@@ -340,6 +353,7 @@ raw_thread_current = 0
 raw_process_current = 0
 raw_kernel_map = 0
 raw_handle_open = 0
+raw_resource_pushlock = 0
 
 [subsystems.object]
 interior_unsafe_fn = 78
@@ -363,6 +377,7 @@ raw_thread_current = 0
 raw_process_current = 0
 raw_kernel_map = 0
 raw_handle_open = 0
+raw_resource_pushlock = 0
 
 [subsystems.pnp]
 interior_unsafe_fn = 23
@@ -386,6 +401,7 @@ raw_thread_current = 0
 raw_process_current = 0
 raw_kernel_map = 0
 raw_handle_open = 0
+raw_resource_pushlock = 0
 
 [subsystems.power]
 interior_unsafe_fn = 11
@@ -409,6 +425,7 @@ raw_thread_current = 0
 raw_process_current = 0
 raw_kernel_map = 0
 raw_handle_open = 0
+raw_resource_pushlock = 0
 
 [subsystems.process]
 interior_unsafe_fn = 22
@@ -432,6 +449,7 @@ raw_thread_current = 0
 raw_process_current = 0
 raw_kernel_map = 0
 raw_handle_open = 0
+raw_resource_pushlock = 0
 
 [subsystems.registry]
 interior_unsafe_fn = 15
@@ -455,6 +473,7 @@ raw_thread_current = 0
 raw_process_current = 0
 raw_kernel_map = 0
 raw_handle_open = 0
+raw_resource_pushlock = 0
 
 [subsystems.root]
 interior_unsafe_fn = 4
@@ -478,6 +497,7 @@ raw_thread_current = 0
 raw_process_current = 0
 raw_kernel_map = 0
 raw_handle_open = 0
+raw_resource_pushlock = 0
 
 [subsystems.rtl]
 interior_unsafe_fn = 49
@@ -501,6 +521,7 @@ raw_thread_current = 0
 raw_process_current = 0
 raw_kernel_map = 0
 raw_handle_open = 0
+raw_resource_pushlock = 0
 
 [subsystems.security]
 interior_unsafe_fn = 40
@@ -524,6 +545,7 @@ raw_thread_current = 0
 raw_process_current = 0
 raw_kernel_map = 0
 raw_handle_open = 0
+raw_resource_pushlock = 0
 
 [subsystems.syscall]
 interior_unsafe_fn = 50
@@ -547,6 +569,7 @@ raw_thread_current = 0
 raw_process_current = 0
 raw_kernel_map = 0
 raw_handle_open = 0
+raw_resource_pushlock = 0
 
 [subsystems.tracing]
 interior_unsafe_fn = 1
@@ -570,6 +593,7 @@ raw_thread_current = 0
 raw_process_current = 0
 raw_kernel_map = 0
 raw_handle_open = 0
+raw_resource_pushlock = 0
 
 [subsystems.transaction]
 interior_unsafe_fn = 1
@@ -593,3 +617,4 @@ raw_thread_current = 0
 raw_process_current = 0
 raw_kernel_map = 0
 raw_handle_open = 0
+raw_resource_pushlock = 0

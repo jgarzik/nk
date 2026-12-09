@@ -5,6 +5,6 @@ scenario: x86_64
 # `seh::call(Guard::Nothing)` bugchecks immediately on the leaked
 # `CriticalRegionGuard` before `FreeCallback` runs.
 fails: scenario
-file: kernel/fsrtl/mod.rs
-replace:             let crit = mutex::CriticalRegionGuard::enter();
-with:             let crit = { core::mem::forget(mutex::CriticalRegionGuard::enter()); mutex::CriticalRegionGuard::enter() };
+file: kernel/executive/pushlock.rs
+replace:         let crit = crate::kcore::mutex::CriticalRegionGuard::enter();
+with:         let crit = { core::mem::forget(crate::kcore::mutex::CriticalRegionGuard::enter()); crate::kcore::mutex::CriticalRegionGuard::enter() };

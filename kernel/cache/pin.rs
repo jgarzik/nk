@@ -370,9 +370,12 @@ unsafe fn unpin_obcb(address: usize, release_resources: bool) {
                         // SAFETY: child BCBs stay live while `ob` is pinned.
                         let res = unsafe { (**b).resource() };
                         // SAFETY: `res` was acquired when `ob` pinned or promoted this child.
-                        unsafe {
-                            resource::release_for_thread(res, crate::kcore::thread::current_id())
-                        };
+                        drop(unsafe {
+                            resource::ResourceGuard::from_raw_for_thread(
+                                res,
+                                crate::kcore::thread::current_id(),
+                            )
+                        });
                     }
                 }
             } else if !ob.parent.is_null() {
@@ -383,9 +386,12 @@ unsafe fn unpin_obcb(address: usize, release_resources: bool) {
                     // SAFETY: root's child BCBs stay live while `ob` holds its parent ref.
                     let res = unsafe { (**b).resource() };
                     // SAFETY: `res` was acquired when `ob` was promoted.
-                    unsafe {
-                        resource::release_for_thread(res, crate::kcore::thread::current_id())
-                    };
+                    drop(unsafe {
+                        resource::ResourceGuard::from_raw_for_thread(
+                            res,
+                            crate::kcore::thread::current_id(),
+                        )
+                    });
                 }
             }
         }
@@ -780,11 +786,14 @@ fn pin_file_data(
             } else {
                 Some(nk_executive::resource::Shared::StarveExclusive)
             };
+            let crit = crate::kcore::mutex::CriticalRegionGuard::enter();
             // SAFETY: `b.resource()` was initialized when `b` was created.
-            let got = unsafe { resource::acquire(b.resource(), wait, how) };
-            if !got {
+            let Some(guard) =
+                (unsafe { resource::ResourceGuard::acquire(b.resource(), wait, how, &crit) })
+            else {
                 return Ok(None);
-            }
+            };
+            let _ = guard.into_raw();
             pinned.release_resource = true;
         }
         b.base() + crate::rt::usize_from_u64(offset - b.file_offset().raw())
@@ -828,9 +837,12 @@ unsafe fn unpin(bcb: *mut Bcb, release_resource: bool) {
         let b = unsafe { &*bcb };
         if release_resource {
             // SAFETY: the pin took it on this thread.
-            unsafe {
-                resource::release_for_thread(b.resource(), crate::kcore::thread::current_id())
-            };
+            drop(unsafe {
+                resource::ResourceGuard::from_raw_for_thread(
+                    b.resource(),
+                    crate::kcore::thread::current_id(),
+                )
+            });
         }
         // SAFETY: a BCB names its live map.
         let scm = unsafe { &*b.scm };
@@ -1000,9 +1012,9 @@ unsafe extern "C" fn nk_cc_pin_mapped_data(
             } else {
                 &ob.bcbs
             };
-            let n = targets.len();
-            for i in 0..n {
-                let child = targets[i].0;
+            let mut held: Vec<resource::ResourceGuard> = Vec::new();
+            let crit = crate::kcore::mutex::CriticalRegionGuard::enter();
+            for &(child, _) in targets {
                 // SAFETY: child BCBs stay live while `ob` is pinned.
                 let res = unsafe { (*child).resource() };
                 let how = if exclusive {
@@ -1011,28 +1023,26 @@ unsafe extern "C" fn nk_cc_pin_mapped_data(
                     Some(nk_executive::resource::Shared::StarveExclusive)
                 };
                 // SAFETY: `res` is the initialized `ERESOURCE` of live child BCB `child`.
-                let got = unsafe { resource::acquire(res, wait, how) };
-                if !got {
-                    let me = crate::kcore::thread::current_id();
-                    for item in targets.iter().take(i).rev() {
-                        // SAFETY: child BCBs stay live while `ob` is pinned.
-                        let res = unsafe { (*item.0).resource() };
-                        // SAFETY: we acquired `res` in an earlier iteration of this loop.
-                        unsafe { resource::release_for_thread(res, me) };
+                let Some(guard) =
+                    (unsafe { resource::ResourceGuard::acquire(res, wait, how, &crit) })
+                else {
+                    for g in held.into_iter().rev() {
+                        drop(g);
                     }
                     return 0;
-                }
+                };
+                held.push(guard);
             }
-            if !try_commit_obcb_promotion(ob, is_remapped) {
+            if try_commit_obcb_promotion(ob, is_remapped) {
+                for g in held {
+                    let _ = g.into_raw();
+                }
+            } else {
                 // Another thread promoted this `Obcb` while we were
                 // acquiring child resources; release our duplicate holds
                 // so `CcUnpinData` never leaks a shared acquisition.
-                let me = crate::kcore::thread::current_id();
-                for item in targets.iter().rev() {
-                    // SAFETY: child BCBs stay live while `ob` is pinned.
-                    let res = unsafe { (*item.0).resource() };
-                    // SAFETY: we acquired `res` above and lost the promotion race.
-                    unsafe { resource::release_for_thread(res, me) };
+                for g in held.into_iter().rev() {
+                    drop(g);
                 }
             }
         }
@@ -1635,8 +1645,13 @@ pub(crate) fn take_dirty_run(
         // SAFETY: held by the run's pin.
         let b = unsafe { &*ptr };
         if takes {
-            // SAFETY: the BCB's resource.
-            unsafe { resource::acquire(b.resource(), true, None) };
+            let crit = crate::kcore::mutex::CriticalRegionGuard::enter();
+            let guard =
+                // SAFETY: `b.resource()` is the initialized `ERESOURCE` of live BCB `b`.
+                unsafe { resource::ResourceGuard::acquire(b.resource(), true, None, &crit) };
+            if let Some(guard) = guard {
+                let _ = guard.into_raw();
+            }
         }
         if b.vacb.load(Ordering::Acquire) != NO_VACB {
             cache::set_range_modified(b.base(), b.byte_length() as usize);

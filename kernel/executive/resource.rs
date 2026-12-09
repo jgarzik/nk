@@ -225,11 +225,19 @@ impl Locked {
     }
 }
 
-/// RAII guard for a scoped [`ERESOURCE`] acquisition (`ExAcquireResource*Lite`
-/// / `ExReleaseResourceLite`).
+/// RAII guard for a scoped or transferred [`ERESOURCE`] acquisition
+/// (`ExAcquireResource*Lite` / `ExReleaseResourceLite`).
+///
+/// # Invariants
+/// - `resource` points to a live, initialized `ERESOURCE` owned by `owner_thread`
+///   for the lifetime of this guard.
+/// - When `tracked` is `true`, this guard incremented the thread's SEH guard
+///   depth in [`Self::acquire`] and decrements it on [`Drop`] or [`Self::into_raw`].
 #[must_use = "dropping the guard immediately releases the resource"]
 pub(crate) struct ResourceGuard {
     resource: *mut ERESOURCE,
+    owner_thread: usize,
+    tracked: bool,
     _not_send: core::marker::PhantomData<*mut ()>,
 }
 
@@ -255,18 +263,65 @@ impl ResourceGuard {
             crate::kcore::thread::guard_enter();
             Self {
                 resource,
+                owner_thread: thread::current_id(),
+                tracked: true,
                 _not_send: core::marker::PhantomData,
             }
         })
+    }
+
+    /// Disarm the guard and transfer lock ownership to a cross-export WDK owner
+    /// (e.g., `CcPinData` -> `CcUnpinData` or `FsRtlAcquireFile*` ->
+    /// `FsRtlReleaseFile*`), decrementing the thread's SEH guard depth so the
+    /// export frame can return cleanly.
+    #[inline]
+    pub(crate) fn into_raw(self) -> *mut ERESOURCE {
+        let this = core::mem::ManuallyDrop::new(self);
+        if this.tracked {
+            crate::kcore::thread::guard_leave();
+        }
+        this.resource
+    }
+
+    /// Adopt a previously transferred `ERESOURCE` acquisition owned by
+    /// `owner_thread` so dropping the returned guard releases it cleanly.
+    ///
+    /// # Safety
+    /// `resource` points to an initialized `ERESOURCE` with one active
+    /// acquisition owned by `owner_thread` transferred to the caller.
+    #[inline]
+    pub(crate) unsafe fn from_raw_for_thread(
+        resource: *mut ERESOURCE,
+        owner_thread: usize,
+    ) -> Self {
+        Self {
+            resource,
+            owner_thread,
+            tracked: false,
+            _not_send: core::marker::PhantomData,
+        }
     }
 }
 
 impl Drop for ResourceGuard {
     #[inline]
     fn drop(&mut self) {
-        crate::kcore::thread::guard_leave();
-        // SAFETY: acquired in `ResourceGuard::acquire`.
-        unsafe { release_for_thread(self.resource, thread::current_id()) };
+        if self.tracked {
+            crate::kcore::thread::guard_leave();
+        }
+        let waiters = {
+            // SAFETY: `self.resource` is an initialized `ERESOURCE` held by `self.owner_thread`.
+            let mut lock = unsafe { Locked::take(self.resource) };
+            let mut state = lock.read();
+            let Ok(then) = state.release(lock.owners(), self.owner_thread) else {
+                not_owned(self.resource, self.owner_thread);
+            };
+            let waiters = lock.grant(&mut state, then);
+            lock.write(&state);
+            waiters
+        };
+        // SAFETY: `waiters` came from `grant` and `lock` has been dropped.
+        unsafe { wake(waiters) };
     }
 }
 
@@ -326,7 +381,7 @@ unsafe fn grow(resource: *mut ERESOURCE, may_wait: bool) -> bool {
 /// # Safety
 /// `resource` points to an initialised `ERESOURCE` that stays valid
 /// until this returns.
-pub(crate) unsafe fn acquire(
+pub(in crate::executive) unsafe fn acquire(
     resource: *mut ERESOURCE,
     may_wait: bool,
     how: Option<Shared>,
@@ -587,7 +642,7 @@ pub(crate) unsafe extern "C" fn ExEnterPriorityRegionAndAcquireResourceShared(
 /// `resource` points to an initialised `ERESOURCE` owned by the caller.
 pub(crate) unsafe extern "C" fn ExReleaseResourceAndLeaveCriticalRegion(resource: *mut ERESOURCE) {
     // SAFETY: per the contract.
-    unsafe { release_for_thread(resource, thread::current_id()) };
+    drop(unsafe { ResourceGuard::from_raw_for_thread(resource, thread::current_id()) });
     crate::kcore::mutex::leave_critical_region();
 }
 
@@ -615,41 +670,19 @@ pub(crate) unsafe extern "C" fn ExAcquireSharedWaitForExclusive(
     u8::from(unsafe { acquire(resource, wait != 0, Some(Shared::WaitForExclusive)) })
 }
 
-/// Release one acquisition of `resource` held by `owner_thread`.
-///
-/// # Safety
-/// `resource` points to an initialized `ERESOURCE`.
-pub(crate) unsafe fn release_for_thread(resource: *mut ERESOURCE, owner_thread: usize) {
-    let waiters = {
-        // SAFETY: caller guarantees `resource` is an initialized `ERESOURCE`.
-        let mut lock = unsafe { Locked::take(resource) };
-        let mut state = lock.read();
-        let Ok(then) = state.release(lock.owners(), owner_thread) else {
-            not_owned(resource, owner_thread);
-        };
-        let waiters = lock.grant(&mut state, then);
-        lock.write(&state);
-        waiters
-    };
-    // SAFETY: `waiters` came from `grant` and `lock` has been dropped.
-    unsafe { wake(waiters) };
-}
-
 /// [`ExReleaseResourceForThreadLite`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exreleaseresourceforthreadlite):
 /// give up one acquisition by `thread`, which is what
 /// `ExGetCurrentResourceThread` returned to the thread that acquired.
 ///
 /// # Safety
 /// `resource` points to an initialised `ERESOURCE`.
-#[deprecated(
-    note = "NT export shim; interior code must call `executive::resource::release_for_thread`"
-)]
+#[deprecated(note = "NT export shim; interior code must use `ResourceGuard`")]
 pub(crate) unsafe extern "C" fn ExReleaseResourceForThreadLite(
     resource: *mut ERESOURCE,
     thread: usize,
 ) {
     // SAFETY: per the contract.
-    unsafe { release_for_thread(resource, thread) };
+    drop(unsafe { ResourceGuard::from_raw_for_thread(resource, thread) });
 }
 
 /// Transfer the calling thread's ownership of `resource` to `owner`.
@@ -710,7 +743,7 @@ pub(crate) unsafe extern "C" fn ExSetResourceOwnerPointerEx(
 /// `resource` points to an initialised `ERESOURCE`.
 pub(crate) unsafe extern "C" fn ExReleaseResourceLite(resource: *mut ERESOURCE) {
     // SAFETY: per the contract.
-    unsafe { release_for_thread(resource, thread::current_id()) };
+    drop(unsafe { ResourceGuard::from_raw_for_thread(resource, thread::current_id()) });
 }
 
 /// [`ExConvertExclusiveToSharedLite`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exconvertexclusivetosharedlite):
@@ -852,7 +885,7 @@ pub(crate) unsafe extern "C" fn ExReleaseFastResource(
     _owner_entry: *mut u8,
 ) {
     // SAFETY: per the contract.
-    unsafe { release_for_thread(resource, thread::current_id()) };
+    drop(unsafe { ResourceGuard::from_raw_for_thread(resource, thread::current_id()) });
 }
 
 // ---- tests --------------------------------------------------------------

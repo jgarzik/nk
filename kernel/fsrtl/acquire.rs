@@ -91,12 +91,12 @@ unsafe fn unwind_acquire(context: *mut c_void) {
         }
         if !undo.resource.is_null() {
             // SAFETY: `undo.resource` was acquired before the post-callback raised.
-            unsafe {
-                crate::executive::resource::release_for_thread(
+            drop(unsafe {
+                crate::executive::resource::ResourceGuard::from_raw_for_thread(
                     undo.resource,
                     crate::kcore::thread::current_id(),
-                );
-            }
+                )
+            });
         }
     }
     leave_critical_region();
@@ -267,11 +267,12 @@ unsafe fn run(file: *mut FILE_OBJECT, op: &Operation, parameters: [u64; 5]) -> N
 /// # Safety
 /// `header` is null or a file's FCB header.
 unsafe fn take_for_flush(header: *mut FSRTL_COMMON_FCB_HEADER) {
-    use crate::executive::resource;
+    use crate::executive::resource::{self, ResourceGuard};
     use nk_executive::resource::Shared;
     if header.is_null() {
         return;
     }
+    let crit = crate::kcore::mutex::CriticalRegionGuard::enter();
     // SAFETY: `header` is a non-null live `FSRTL_COMMON_FCB_HEADER`.
     let res = unsafe { (*header).Resource };
     if !res.is_null() {
@@ -279,13 +280,18 @@ unsafe fn take_for_flush(header: *mut FSRTL_COMMON_FCB_HEADER) {
         let shared = unsafe { resource::is_acquired_shared(res) } != 0;
         let how = shared.then_some(Shared::Plain);
         // SAFETY: `res` is an initialized `ERESOURCE` at `<= APC_LEVEL`.
-        unsafe { resource::acquire(res, true, how) };
+        if let Some(guard) = unsafe { ResourceGuard::acquire(res, true, how, &crit) } {
+            let _ = guard.into_raw();
+        }
     }
     // SAFETY: `header` is a non-null live `FSRTL_COMMON_FCB_HEADER`.
     let paging = unsafe { (*header).PagingIoResource };
     if !paging.is_null() {
         // SAFETY: `paging` is the initialized paging `ERESOURCE` of `header`.
-        unsafe { resource::acquire(paging, true, Some(Shared::Plain)) };
+        let guard = unsafe { ResourceGuard::acquire(paging, true, Some(Shared::Plain), &crit) };
+        if let Some(guard) = guard {
+            let _ = guard.into_raw();
+        }
     }
 }
 
@@ -302,13 +308,15 @@ unsafe fn give_for_flush(header: *mut FSRTL_COMMON_FCB_HEADER) {
     let paging = unsafe { (*header).PagingIoResource };
     if !paging.is_null() {
         // SAFETY: `paging` was acquired by `take_for_flush`.
-        unsafe { crate::executive::resource::release_for_thread(paging, me) };
+        drop(unsafe { crate::executive::resource::ResourceGuard::from_raw_for_thread(paging, me) });
     }
     // SAFETY: `header` is a non-null live `FSRTL_COMMON_FCB_HEADER`.
     let resource = unsafe { (*header).Resource };
     if !resource.is_null() {
         // SAFETY: `resource` was acquired by `take_for_flush`.
-        unsafe { crate::executive::resource::release_for_thread(resource, me) };
+        drop(unsafe {
+            crate::executive::resource::ResourceGuard::from_raw_for_thread(resource, me)
+        });
     }
 }
 
@@ -323,8 +331,13 @@ unsafe fn take_exclusive(header: *mut FSRTL_COMMON_FCB_HEADER) {
     // SAFETY: `header` is a non-null live `FSRTL_COMMON_FCB_HEADER`.
     let resource = unsafe { (*header).Resource };
     if !resource.is_null() {
+        let crit = crate::kcore::mutex::CriticalRegionGuard::enter();
         // SAFETY: `resource` is the initialized main `ERESOURCE` of `header`.
-        unsafe { crate::executive::resource::acquire(resource, true, None) };
+        if let Some(guard) = unsafe {
+            crate::executive::resource::ResourceGuard::acquire(resource, true, None, &crit)
+        } {
+            let _ = guard.into_raw();
+        }
     }
 }
 
@@ -340,12 +353,12 @@ unsafe fn give_exclusive(header: *mut FSRTL_COMMON_FCB_HEADER) {
     let resource = unsafe { (*header).Resource };
     if !resource.is_null() {
         // SAFETY: `resource` was acquired by `take_exclusive`.
-        unsafe {
-            crate::executive::resource::release_for_thread(
+        drop(unsafe {
+            crate::executive::resource::ResourceGuard::from_raw_for_thread(
                 resource,
                 crate::kcore::thread::current_id(),
-            );
-        }
+            )
+        });
     }
 }
 
@@ -583,15 +596,18 @@ impl ModWriteAcquired {
                         unsafe { (*header).Resource }
                     };
                     if !res.is_null() {
+                        let crit = crate::kcore::mutex::CriticalRegionGuard::enter();
                         // SAFETY: `res` is an initialized `ERESOURCE` belonging to `header`.
-                        unsafe {
-                            crate::executive::resource::acquire(
+                        if let Some(guard) = unsafe {
+                            crate::executive::resource::ResourceGuard::acquire(
                                 res,
                                 true,
                                 Some(nk_executive::resource::Shared::Plain),
-                            );
+                                &crit,
+                            )
+                        } {
+                            resource = guard.into_raw();
                         }
-                        resource = res;
                     }
                 }
                 status = STATUS_SUCCESS;
@@ -712,12 +728,12 @@ impl Drop for ModWriteAcquired {
             if status == STATUS_INVALID_DEVICE_REQUEST {
                 if !resource.is_null() {
                     // SAFETY: `resource` was acquired by `ModWriteAcquired::acquire`.
-                    unsafe {
-                        crate::executive::resource::release_for_thread(
+                    drop(unsafe {
+                        crate::executive::resource::ResourceGuard::from_raw_for_thread(
                             resource,
                             crate::kcore::thread::current_id(),
-                        );
-                    }
+                        )
+                    });
                 }
                 status = STATUS_SUCCESS;
             }

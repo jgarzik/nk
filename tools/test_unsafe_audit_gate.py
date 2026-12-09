@@ -893,6 +893,38 @@ class UnsafeAuditGateTests(unittest.TestCase):
             self.assertEqual(len(errs), 3, errs)
             self.assertTrue(all("handle-open-confinement" in e for e in errs))
 
+    def test_resource_pushlock_confinement_rejects_raw_ops_outside_executive(
+        self,
+    ) -> None:
+        with scratch_dir() as tmp:
+            repo = make_repo(
+                pathlib.Path(tmp),
+                {
+                    "kernel/executive/ok.rs": (
+                        "fn ok() {\n"
+                        "    unsafe { resource::acquire(r, true, None); }\n"
+                        "    pushlock::acquire_exclusive(p);\n"
+                        "    pushlock::release_any(p);\n"
+                        "}\n"
+                    ),
+                    "kernel/foo/bad.rs": (
+                        "use crate::executive::resource::{acquire, ResourceGuard};\n"
+                        "use crate::executive::pushlock::{acquire_exclusive, PushLockExclusiveGuard};\n"
+                        "fn bad() {\n"
+                        "    unsafe { resource::release_for_thread(r, 0); }\n"
+                        "    pushlock::release_any(p);\n"
+                        "    let _ = PushLockExclusiveGuard::acquire(p);\n"
+                        "}\n"
+                    ),
+                },
+            )
+            prod, _ = gate.measure_metrics(repo)
+            self.assertEqual(prod["foo"]["raw_resource_pushlock"], 4)
+            self.assertEqual(prod["executive"]["raw_resource_pushlock"], 0)
+            errs = gate.check_resource_pushlock_confinement(repo)
+            self.assertEqual(len(errs), 4, errs)
+            self.assertTrue(all("resource-pushlock-confinement" in e for e in errs))
+
 
 if __name__ == "__main__":
     unittest.main()
