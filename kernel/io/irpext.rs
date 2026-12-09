@@ -233,10 +233,14 @@ pub(crate) fn after_reuse(irp: &DrvIrp<'_>, kept: Kept) {
 /// Where the running thread keeps the activity id it works under: a
 /// pointer in its `ETHREAD`.
 fn thread_activity() -> *mut *const GUID {
-    thread::current()
-        .cast::<u8>()
-        .wrapping_add(ACTIVITY_ID)
-        .cast()
+    thread::with_running_thread(|t| {
+        core::ptr::from_ref(t)
+            .cast::<u8>()
+            .cast_mut()
+            .wrapping_add(ACTIVITY_ID)
+            .cast()
+    })
+    .expect("thread_activity before thread init")
 }
 
 /// Read the activity id attached to `view`, if any.
@@ -263,7 +267,7 @@ fn set_activity_id(view: &DrvIrp<'_>, guid: Option<GUID>) -> NTSTATUS {
         unsafe { slot.write(g) };
         return STATUS_SUCCESS;
     }
-    let status = if view.thread() == thread::current().cast() {
+    let status = if view.thread().addr() == thread::current_id() {
         nk_tracing::activity::without_teb(nk_tracing::activity::GET_ID)
     } else {
         STATUS_NOT_SUPPORTED

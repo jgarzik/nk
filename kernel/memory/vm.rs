@@ -2419,10 +2419,7 @@ pub(crate) fn probe_and_lock_user_pin(
 /// grew transparently, `Some(UserFault::StackOverflow)` if the stack hit its
 /// bottom limit, or `None` if `page` is not inside the current thread's stack.
 fn try_grow_user_stack(page: u64, vad: Vad, inner: &mut AddressSpaceInner) -> Option<UserFault> {
-    let me = thread::current();
-    if me.is_null() {
-        return None;
-    }
+    let me = thread::CurrentThread::get()?.ptr();
     // SAFETY: `me` is the running thread.
     let teb = unsafe { thread::object_field::<u64>(me, thread_layout::TEB).read() };
     if teb == 0 || teb >= USER_PROBE_VA {

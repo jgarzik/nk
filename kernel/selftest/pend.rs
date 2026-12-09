@@ -514,7 +514,7 @@ fn cancel_sync_io(opened: u64) -> Result<u32, &'static str> {
         unsafe {
             (*ctx)
                 .thread_ptr
-                .store(thread::current().addr(), Ordering::Release);
+                .store(thread::current_id(), Ordering::Release);
             let st = crate::syscall::nt::NtDeviceIoControlFile(
                 nk_ntabi::ob::Handle::from_u64((*ctx).handle),
                 nk_ntabi::ob::Handle::NULL,
@@ -625,7 +625,7 @@ fn file_lock_contention(_opened: u64) -> Result<u32, &'static str> {
         unsafe {
             (*ctx)
                 .alert_thread
-                .store(thread::current().addr(), Ordering::Release);
+                .store(thread::current_id(), Ordering::Release);
             let st = match file::FileObjectLock::acquire(
                 (*ctx).file,
                 crate::syscall::capture::PreviousMode::Kernel,

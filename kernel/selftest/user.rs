@@ -2951,7 +2951,7 @@ nk_user_stub_cb_end:
             a4: usize,
             a5: usize,
         ) -> usize {
-            let me = thread::current();
+            let me = thread::CurrentThread::current().ptr();
             // SAFETY: `me` is the running thread; inside depth-1 callback, nesting must be 1.
             let nest = unsafe {
                 thread::object_field::<u8>(me, nk_ntabi::thread::CALLBACK_NESTING_LEVEL).read()

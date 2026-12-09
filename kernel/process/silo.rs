@@ -54,7 +54,7 @@ fn no_such_silo(routine: &str, silo: *mut c_void) -> ! {
 
 /// The calling thread's `ETHREAD.Silo`.
 fn attached() -> *mut *mut c_void {
-    thread::object_field(thread::current(), thread_layout::SILO)
+    thread::object_field(thread::CurrentThread::current().ptr(), thread_layout::SILO)
 }
 
 /// [`PsAttachSiloToCurrentThread`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-psattachsilotocurrentthread):
@@ -86,10 +86,10 @@ pub(crate) unsafe extern "C" fn PsDetachSiloFromCurrentThread(previous: *mut c_v
 /// NK). Anything else there is not NK's doing.
 fn process_server_silo(routine: &str) -> *mut c_void {
     let proc_slot = thread::object_field::<*mut super::process::Process>(
-        thread::current(),
+        thread::CurrentThread::current().ptr(),
         thread_layout::PROCESS,
     );
-    // SAFETY: `thread::current()` is the running thread; read its owning `Process` pointer.
+    // SAFETY: `CurrentThread::current()` is the running thread; read its owning `Process` pointer.
     let proc_ptr = unsafe { proc_slot.read() };
     // SAFETY: the running thread's owning `Process` is live (`SafeBody`).
     let found = unsafe { &*proc_ptr }.server_silo();
@@ -816,7 +816,7 @@ mod embedded_tests {
         let starter = STARTER.load(Ordering::Acquire);
         if !silo.is_null()
             || crate::kcore::irql::current() != crate::kcore::irql::PASSIVE_LEVEL
-            || (!starter.is_null() && thread::current() != starter)
+            || (!starter.is_null() && starter.addr() != thread::current_id())
             || !mutex::apcs_disabled()
             || PsGetCurrentSilo() != silo
         {
@@ -1088,7 +1088,7 @@ mod embedded_tests {
         let empty = nk_ntabi::io::UNICODE_STRING { Length: 0, ..name };
         WRONG.store(0, Ordering::Relaxed);
         CREATE_STATUS.store(0, Ordering::Release);
-        STARTER.store(thread::current(), Ordering::Release);
+        STARTER.store(thread::CurrentThread::current().ptr(), Ordering::Release);
         let before = counts();
         let since = || {
             let now = counts();

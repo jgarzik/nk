@@ -1077,8 +1077,13 @@ mod embedded_tests {
                 .and_then(|held| held.downcast::<object::DirectoryBody>().ok())
                 .map_or(core::ptr::null_mut(), |held| held.as_ptr().cast());
             // SAFETY: the running thread, an object nothing is below.
-            let thread =
-                unsafe { handle::open(crate::kcore::thread::current().cast(), 0) }.unwrap_or(0);
+            let thread = unsafe {
+                handle::open(
+                    crate::kcore::thread::CurrentThread::current().ptr().cast(),
+                    0,
+                )
+            }
+            .unwrap_or(0);
             let refused = [
                 create("\\Device\\NkHarddisk7\\DR0\\x", 0, KERNEL).0,
                 create("\\Device\\NkHarddisk7\\DR0", 0, KERNEL | OBJ_OPENIF).0,

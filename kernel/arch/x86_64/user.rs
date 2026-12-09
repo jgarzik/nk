@@ -772,7 +772,7 @@ fn continue_with_context(rq: &capture::Requestor<'_>, ctx: &CONTEXT, test_alert:
     {
         return Err(nk_ntabi::nt_err!(STATUS_ACCESS_VIOLATION));
     }
-    let me = thread::current();
+    let me = thread::CurrentThread::current().ptr();
     // SAFETY: active syscall trap and exception frames live on the current thread's kernel stack.
     let (tf_ptr, ef_ptr) = unsafe {
         (
@@ -865,7 +865,7 @@ pub(crate) fn raise_exception(
         crate::process::user::request_terminate_current_process(exc.ExceptionCode as NTSTATUS);
         return Ok(NtSuccess::SUCCESS);
     };
-    let me = thread::current();
+    let me = thread::CurrentThread::current().ptr();
     // SAFETY: active syscall trap and exception frames live on the current thread's kernel stack.
     let (tf_ptr, ef_ptr) = unsafe {
         (
@@ -990,7 +990,7 @@ pub(crate) unsafe extern "C" fn KeUserModeCallback(
     if crate::kcore::irql::current() != crate::kcore::irql::PASSIVE_LEVEL {
         return STATUS_INVALID_PARAMETER;
     }
-    let me = thread::current();
+    let me = thread::CurrentThread::current().ptr();
     let apc_disable =
         thread::CurrentThread::get().map_or(0, |ct| ct.thread().combined_apc_disable());
     let nest_slot = thread::object_field::<u8>(me, thread_layout::CALLBACK_NESTING_LEVEL);
@@ -1175,7 +1175,7 @@ unsafe fn pop_callback_frame_cli(me: *mut thread::Thread) -> Option<u64> {
 /// directly to `nk_callback_return` once `trap_handler` has returned.
 /// Otherwise notifies thread exit and calls `thread::exit()`.
 pub(crate) fn finish_user_trap_exit(frame: &mut Frame) -> u8 {
-    let me = thread::current();
+    let me = thread::CurrentThread::current().ptr();
     // SAFETY: called at the end of `trap_handler` for a Ring 3 trap; if a
     // callback frame is active we return `2` straight to `nk_trap_common`.
     if let Some(saved_rsp) = unsafe { pop_callback_frame_cli(me) } {
@@ -1255,7 +1255,7 @@ unsafe extern "C" fn syscall_dispatch(tf: *mut KTRAP_FRAME, ef: *mut KEXCEPTION_
     let nr = tf_ref.Rax as u32;
     let (arg0, arg1, arg2, arg3, user_rsp) =
         (tf_ref.Rcx, tf_ref.Rdx, tf_ref.R8, tf_ref.R9, tf_ref.Rsp);
-    let me = thread::current();
+    let me = thread::CurrentThread::current().ptr();
     let tf_slot = thread::object_field::<u64>(me, thread_layout::TRAP_FRAME);
     // SAFETY: `me` is the running thread; read its previous `TrapFrame` pointer.
     let old_tf = unsafe { tf_slot.read() };

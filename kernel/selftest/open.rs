@@ -202,7 +202,7 @@ unsafe extern "C" fn cleanup_or_close(_: *mut DEVICE_OBJECT, irp: *mut IRP) -> N
             CLEANUP_AT.store(step, Ordering::Release);
         } else {
             CLOSE_IRQL.store(u32::from(irql::current()), Ordering::Release);
-            CLOSE_THREAD.store(thread::current().addr(), Ordering::Release);
+            CLOSE_THREAD.store(thread::current_id(), Ordering::Release);
             CLOSES.fetch_add(1, Ordering::AcqRel);
             CLOSED.store(file, Ordering::Release);
             CLOSE_AT.store(step, Ordering::Release);
@@ -684,7 +684,13 @@ fn relative(device: *mut DEVICE_OBJECT) -> Result<u32, &'static str> {
     let (directory, _) = crate::object::lookup(None, &path).map_err(|_| "no \\Device")?;
     let directory = handle::open_ref(&directory, 0).unwrap_or(0);
     // SAFETY: current thread is live while opening a handle to it.
-    let thread = unsafe { handle::open(crate::kcore::thread::current().cast(), 0).unwrap_or(0) };
+    let thread = unsafe {
+        handle::open(
+            crate::kcore::thread::CurrentThread::current().ptr().cast(),
+            0,
+        )
+        .unwrap_or(0)
+    };
     let verdict = (|| {
         let below = open_from("NkOpen\\below", directory)
             .map_err(|_| "an open relative to a directory failed")?;
@@ -1032,7 +1038,13 @@ fn fs_control(_: *mut DEVICE_OBJECT) -> Result<u32, &'static str> {
     let code = ctl_code(0x11, 0x803, METHOD_BUFFERED, 0);
     let opened = open(DEVICE).map_err(|_| "the device did not open")?;
     // SAFETY: a thread is an object; the handle is closed below.
-    let thread = unsafe { handle::open(crate::kcore::thread::current().cast(), 0) }.unwrap_or(0);
+    let thread = unsafe {
+        handle::open(
+            crate::kcore::thread::CurrentThread::current().ptr().cast(),
+            0,
+        )
+    }
+    .unwrap_or(0);
     let verdict = (|| {
         let kinds: [(u8, Control); 2] = [
             (IRP_MJ_FILE_SYSTEM_CONTROL, file::fs_control),
@@ -1209,7 +1221,7 @@ fn deferred_close(device: *mut DEVICE_OBJECT) -> Result<u32, &'static str> {
         return Err("the close request of a file let go at DISPATCH_LEVEL never arrived");
     }
     if CLOSE_IRQL.load(Ordering::Acquire) != u32::from(irql::PASSIVE_LEVEL)
-        || CLOSE_THREAD.load(Ordering::Acquire) == thread::current().addr()
+        || CLOSE_THREAD.load(Ordering::Acquire) == thread::current_id()
     {
         return Err("the deferred close did not arrive in a worker thread at PASSIVE_LEVEL");
     }

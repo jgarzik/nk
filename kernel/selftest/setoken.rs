@@ -1678,7 +1678,7 @@ fn wearing() -> (*mut c_void, u8, u8, u32) {
     // SAFETY: the running thread; the results are locals.
     unsafe {
         let token = PsReferenceImpersonationToken(
-            crate::kcore::thread::current().cast(),
+            crate::kcore::thread::CurrentThread::current().ptr().cast(),
             &raw mut copy_on_open,
             &raw mut effective_only,
             &raw mut level,
@@ -1770,7 +1770,7 @@ fn impersonating() -> Result<(), &'static str> {
             let captured = subject.read();
             SeLockSubjectContext(subject);
             let regions = crate::kcore::thread::object_field::<i16>(
-                crate::kcore::thread::current(),
+                crate::kcore::thread::CurrentThread::current().ptr(),
                 nk_ntabi::thread::KERNEL_APC_DISABLE,
             )
             .read();
@@ -1881,7 +1881,7 @@ fn client_of(level: u32, dynamic: bool) -> (i32, SECURITY_CLIENT_CONTEXT) {
     // SAFETY: the running thread and locals.
     let status = unsafe {
         SeCreateClientSecurity(
-            crate::kcore::thread::current().cast(),
+            crate::kcore::thread::CurrentThread::current().ptr().cast(),
             &raw const qos,
             0,
             &raw mut context,
@@ -2005,7 +2005,7 @@ fn client_security_on_thread() -> Result<(), &'static str> {
         // SAFETY: the running thread and locals.
         let status = unsafe {
             SeCreateClientSecurity(
-                crate::kcore::thread::current().cast(),
+                crate::kcore::thread::CurrentThread::current().ptr().cast(),
                 &raw const qos,
                 0,
                 &raw mut context,
@@ -2302,7 +2302,7 @@ fn acl_enforcement_on_thread() -> Result<(), &'static str> {
     const PAGE_READWRITE: u32 = 0x04;
 
     let user_tok = make_non_system_token()?;
-    let cur_thread = thread::current();
+    let cur_thread = thread::CurrentThread::current().ptr();
     let impersonate_user = || {
         // SAFETY: `cur_thread` is current thread; `user_tok` is live & referenced.
         unsafe {

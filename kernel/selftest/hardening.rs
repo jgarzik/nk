@@ -3483,7 +3483,7 @@ nk_harden_ss_end:
                     return Err("NtAlpcCreatePort(\\NkAlpcImpCapTest) failed");
                 }
                 // Impersonate at `SecurityIdentification` (1) before async connect.
-                let cur_thr = crate::kcore::thread::current();
+                let cur_thr = crate::kcore::thread::CurrentThread::current().ptr();
                 // SAFETY: `cur_thr` and System primary token are live.
                 let st_imp_set = unsafe {
                     let sys_tok = crate::process::process::PsReferencePrimaryToken(
@@ -4633,7 +4633,7 @@ nk_harden_ss_end:
             // SAFETY: current thread and `anon` are live.
             let st_imp = unsafe {
                 crate::security::impersonate::PsImpersonateClient(
-                    thread::current().cast(),
+                    thread::CurrentThread::current().ptr().cast(),
                     anon.cast(),
                     0,
                     0,
@@ -5072,7 +5072,7 @@ nk_harden_ss_end:
                 // `execute_flags`, and `cookie` are backed by real per-process state.
                 // SAFETY: `proc` is our freshly created minimal process with no user state yet.
                 unsafe { &*proc }.set_user_state(crate::testhooks::minimal_user_process_state());
-                let cur_thr = crate::kcore::thread::current();
+                let cur_thr = crate::kcore::thread::CurrentThread::current().ptr();
                 let unpriv_tok =
                     crate::security::token::create(nk_security::token::Token::anonymous())
                         .ok_or("failed to create anonymous token for hardening test")?;
@@ -5892,7 +5892,7 @@ nk_harden_ss_end:
                     let mut spoof_srv = nk_ntabi::ob::Handle::NULL;
                     let mut spoof_cli1 = nk_ntabi::ob::Handle::NULL;
                     let mut spoof_cli2 = nk_ntabi::ob::Handle::NULL;
-                    let cur_thr = crate::kcore::thread::current();
+                    let cur_thr = crate::kcore::thread::CurrentThread::current().ptr();
                     // SAFETY: local kernel buffers for connect calls with mismatched server SID.
                     let (st_bad_alpc, st_bad_ex, st_bad_lpc, st_spoof_sid, st_spoof_sd) = unsafe {
                         let s1 = crate::syscall::nt::NtAlpcConnectPort(

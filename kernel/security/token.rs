@@ -1321,7 +1321,6 @@ impl SubjectContext {
     /// Capture the calling thread's subject context (primary token plus active
     /// impersonation token and level, if any).
     pub(crate) fn capture() -> Self {
-        let cur_thread = crate::kcore::thread::current();
         let cur_proc = process::current_ptr();
         let primary = if cur_proc.is_null() {
             None
@@ -1329,12 +1328,10 @@ impl SubjectContext {
             // SAFETY: `cur_proc` is the live running `Process` (`SafeBody`).
             unsafe { &*cur_proc }.primary_token()
         };
-        let client = if cur_thread.is_null() {
-            None
-        } else {
-            // SAFETY: `cur_thread` is the live running `Thread` (`SafeBody`).
-            impersonate::reference(unsafe { &*cur_thread }).map(|worn| (worn.token, worn.level))
-        };
+        let client = crate::kcore::thread::with_running_thread(|th| {
+            impersonate::reference(th).map(|worn| (worn.token, worn.level))
+        })
+        .flatten();
         Self { primary, client }
     }
 
@@ -1514,11 +1511,11 @@ pub(crate) unsafe extern "C" fn SeCaptureSubjectContextEx(
 /// # Safety
 /// `context` is writable for a `SECURITY_SUBJECT_CONTEXT`.
 pub(crate) unsafe extern "C" fn SeCaptureSubjectContext(context: *mut SECURITY_SUBJECT_CONTEXT) {
-    let cur = crate::kcore::thread::current();
-    // SAFETY: `cur` is null only before threading starts; otherwise a live `Thread`.
-    let th = (!cur.is_null()).then(|| unsafe { &*cur });
     let (client_ptr, level, primary_ptr, audit_id) =
-        CapturedSubject::capture(th, None).into_raw_fields();
+        crate::kcore::thread::with_running_thread(|th| {
+            CapturedSubject::capture(Some(th), None).into_raw_fields()
+        })
+        .unwrap_or_else(|| CapturedSubject::capture(None, None).into_raw_fields());
     if let Some(level) = level {
         let level_slot = context
             .wrapping_byte_add(core::mem::offset_of!(
@@ -1653,10 +1650,9 @@ fn populate_access_state(
         ),
         None => desired,
     };
-    let cur = crate::kcore::thread::current();
-    // SAFETY: `cur` is null only before threading starts; otherwise a live `Thread`.
-    let th = (!cur.is_null()).then(|| unsafe { &*cur });
-    let subject = CapturedSubject::capture(th, None);
+    let subject =
+        crate::kcore::thread::with_running_thread(|th| CapturedSubject::capture(Some(th), None))
+            .unwrap_or_else(|| CapturedSubject::capture(None, None));
     if subject.has_traverse_privilege() {
         st.Flags = TOKEN_HAS_TRAVERSE_PRIVILEGE;
     }

@@ -780,6 +780,30 @@ class UnsafeAuditGateTests(unittest.TestCase):
             self.assertEqual(len(errs), 5, errs)
             self.assertTrue(all("frame-alloc-confinement" in e for e in errs))
 
+    def test_thread_current_confinement_rejects_raw_thread_current_outside_kcore(self) -> None:
+        with scratch_dir() as tmp:
+            repo = make_repo(
+                pathlib.Path(tmp),
+                {
+                    "kernel/kcore/wait.rs": "fn ok() { let _ = thread::current(); }\n",
+                    "kernel/foo/bad.rs": (
+                        "use crate::kcore::thread::{current, CurrentThread};\n"
+                        "fn bad() {\n"
+                        "    let _ = thread::current();\n"
+                        "    let _ = crate::kcore::thread::current();\n"
+                        "    let _ = CurrentThread::current();\n"
+                        "    let _ = thread::current_id();\n"
+                        "}\n"
+                    ),
+                },
+            )
+            prod, _ = gate.measure_metrics(repo)
+            self.assertEqual(prod["foo"]["raw_thread_current"], 3)
+            self.assertEqual(prod["kcore"]["raw_thread_current"], 0)
+            errs = gate.check_thread_current_confinement(repo)
+            self.assertEqual(len(errs), 3, errs)
+            self.assertTrue(all("thread-current-confinement" in e for e in errs))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -371,10 +371,7 @@ unsafe fn unpin_obcb(address: usize, release_resources: bool) {
                         let res = unsafe { (**b).resource() };
                         // SAFETY: `res` was acquired when `ob` pinned or promoted this child.
                         unsafe {
-                            resource::release_for_thread(
-                                res,
-                                crate::kcore::thread::current() as usize,
-                            )
+                            resource::release_for_thread(res, crate::kcore::thread::current_id())
                         };
                     }
                 }
@@ -387,7 +384,7 @@ unsafe fn unpin_obcb(address: usize, release_resources: bool) {
                     let res = unsafe { (**b).resource() };
                     // SAFETY: `res` was acquired when `ob` was promoted.
                     unsafe {
-                        resource::release_for_thread(res, crate::kcore::thread::current() as usize)
+                        resource::release_for_thread(res, crate::kcore::thread::current_id())
                     };
                 }
             }
@@ -834,7 +831,7 @@ unsafe fn unpin(bcb: *mut Bcb, release_resource: bool) {
         if release_resource {
             // SAFETY: the pin took it on this thread.
             unsafe {
-                resource::release_for_thread(b.resource(), crate::kcore::thread::current() as usize)
+                resource::release_for_thread(b.resource(), crate::kcore::thread::current_id())
             };
         }
         // SAFETY: a BCB names its live map.
@@ -1018,7 +1015,7 @@ unsafe extern "C" fn nk_cc_pin_mapped_data(
                 // SAFETY: `res` is the initialized `ERESOURCE` of live child BCB `child`.
                 let got = unsafe { resource::acquire(res, wait, how) };
                 if !got {
-                    let me = crate::kcore::thread::current() as usize;
+                    let me = crate::kcore::thread::current_id();
                     for item in targets.iter().take(i).rev() {
                         // SAFETY: child BCBs stay live while `ob` is pinned.
                         let res = unsafe { (*item.0).resource() };
@@ -1032,7 +1029,7 @@ unsafe extern "C" fn nk_cc_pin_mapped_data(
                 // Another thread promoted this `Obcb` while we were
                 // acquiring child resources; release our duplicate holds
                 // so `CcUnpinData` never leaks a shared acquisition.
-                let me = crate::kcore::thread::current() as usize;
+                let me = crate::kcore::thread::current_id();
                 for item in targets.iter().rev() {
                     // SAFETY: child BCBs stay live while `ob` is pinned.
                     let res = unsafe { (*item.0).resource() };

@@ -1517,7 +1517,7 @@ pub(crate) fn release_worker_factory_worker(rq: &Requestor<'_>, wf_handle: Handl
 /// `NtWorkerFactoryWorkerReady`: called by a newly spawned worker thread before waiting.
 pub(crate) fn worker_factory_worker_ready(rq: &Requestor<'_>, wf_handle: Handle) -> NtResult {
     let held = handle::lookup::<WorkerFactory, WfWait>(wf_handle, rq)?;
-    let me = crate::kcore::thread::current().addr();
+    let me = crate::kcore::thread::current_id();
     let mut st = held.state.lock();
     if let Some(member) = st.member_mut(me)
         && member.phase == WorkerPhase::Starting
@@ -1590,7 +1590,7 @@ pub(crate) fn wait_for_work_via_worker_factory(
     }
     let held = handle::lookup::<WorkerFactory, WfWait>(wf_handle, rq)?;
     let wf: &WorkerFactory = &held;
-    let me = crate::kcore::thread::current().addr();
+    let me = crate::kcore::thread::current_id();
     let capped = (count as usize).min(64);
     let mut entries = [FileIoCompletionInformation::ZERO; 64];
     let timeout = {

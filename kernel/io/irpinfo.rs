@@ -93,7 +93,7 @@ fn retrieve_priority_info(
         } else {
             flags() >> THREAD_IO_PRIORITY_SHIFT & 7
         };
-        if io < NORMAL && thread_raw == crate::kcore::thread::current().cast() {
+        if io < NORMAL && thread_raw.addr() == crate::kcore::thread::current_id() {
             let boost_slot = thread_raw.wrapping_add(IO_BOOST_COUNT).cast::<u32>();
             // SAFETY: `thread_raw` is the live current `Thread`.
             let boost = unsafe { boost_slot.read() };
@@ -397,38 +397,39 @@ pub(crate) unsafe extern "C" fn IoApplyPriorityInfoThread(
     output: *mut u32,
     thread: *mut crate::kcore::thread::Thread,
 ) -> NTSTATUS {
-    let target = if thread.is_null() {
-        crate::kcore::thread::current()
-    } else {
-        thread
-    };
-    // SAFETY: `target` is null only before threading starts; otherwise a live `Thread`.
-    let target_ref = (!target.is_null()).then(|| unsafe { &*target });
-    if !output.is_null() {
-        let [base_prio, page, io] = retrieve_priority_info(None, || false, target_ref);
-        // SAFETY: caller guarantees non-null `output` points to writable 16-byte `IO_PRIORITY_INFO`.
-        unsafe { output.write_unaligned(16) };
-        let base_slot = output.wrapping_add(1);
-        // SAFETY: caller guarantees non-null `output` points to writable 16-byte `IO_PRIORITY_INFO`.
-        unsafe { base_slot.write_unaligned(base_prio) };
-        let page_slot = output.wrapping_add(2);
-        // SAFETY: caller guarantees non-null `output` points to writable 16-byte `IO_PRIORITY_INFO`.
-        unsafe { page_slot.write_unaligned(page) };
-        let io_slot = output.wrapping_add(3);
-        // SAFETY: caller guarantees non-null `output` points to writable 16-byte `IO_PRIORITY_INFO`.
-        unsafe { io_slot.write_unaligned(io) };
-    }
-    if !input.is_null() {
-        let io_slot = input.wrapping_add(3);
-        // SAFETY: caller guarantees non-null `input` points to readable 16-byte `IO_PRIORITY_INFO`.
-        let io_prio = unsafe { io_slot.read_unaligned() };
-        if io_prio < 5
-            && let Some(t) = target_ref
-        {
-            let _ = set_thread_io_priority_hint(t, io_prio);
+    let apply = |target_ref: Option<&crate::kcore::thread::Thread>| {
+        if !output.is_null() {
+            let [base_prio, page, io] = retrieve_priority_info(None, || false, target_ref);
+            // SAFETY: caller guarantees non-null `output` points to writable 16-byte `IO_PRIORITY_INFO`.
+            unsafe { output.write_unaligned(16) };
+            let base_slot = output.wrapping_add(1);
+            // SAFETY: caller guarantees non-null `output` points to writable 16-byte `IO_PRIORITY_INFO`.
+            unsafe { base_slot.write_unaligned(base_prio) };
+            let page_slot = output.wrapping_add(2);
+            // SAFETY: caller guarantees non-null `output` points to writable 16-byte `IO_PRIORITY_INFO`.
+            unsafe { page_slot.write_unaligned(page) };
+            let io_slot = output.wrapping_add(3);
+            // SAFETY: caller guarantees non-null `output` points to writable 16-byte `IO_PRIORITY_INFO`.
+            unsafe { io_slot.write_unaligned(io) };
         }
+        if !input.is_null() {
+            let io_slot = input.wrapping_add(3);
+            // SAFETY: caller guarantees non-null `input` points to readable 16-byte `IO_PRIORITY_INFO`.
+            let io_prio = unsafe { io_slot.read_unaligned() };
+            if io_prio < 5
+                && let Some(t) = target_ref
+            {
+                let _ = set_thread_io_priority_hint(t, io_prio);
+            }
+        }
+        STATUS_SUCCESS
+    };
+    if thread.is_null() {
+        crate::kcore::thread::with_running_thread(|t| apply(Some(t))).unwrap_or_else(|| apply(None))
+    } else {
+        // SAFETY: caller guarantees non-null `thread` is a live `ETHREAD`.
+        apply(Some(unsafe { &*thread }))
     }
-    STATUS_SUCCESS
 }
 
 /// [`IoSetHardErrorOrVerifyDevice`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iosetharderrororverifydevice):
@@ -637,7 +638,7 @@ mod embedded_tests {
         if request.is_null() {
             return Err("no memory for an IRP");
         }
-        let me = thread::current().cast::<u8>();
+        let me = thread::CurrentThread::current().ptr().cast::<u8>();
         let mut device = 0u64;
         let device = (&raw mut device).cast::<DEVICE_OBJECT>();
         let verdict = (|| {

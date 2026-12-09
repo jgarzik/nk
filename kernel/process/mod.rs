@@ -911,10 +911,9 @@ pub(crate) fn set_thread_hard_errors_disabled(thread: &thread::Thread, disabled:
 
 /// Set whether the current thread's hard errors are enabled, returning the prior setting.
 pub(crate) fn set_thread_hard_error_mode(enable: bool) -> bool {
-    // SAFETY: the calling thread is a live `SafeBody`.
-    let current = unsafe { &*thread::current() };
-    let was = !thread_hard_errors_disabled(current);
-    set_thread_hard_errors_disabled(current, !enable);
+    let current = thread::CurrentThread::current();
+    let was = !thread_hard_errors_disabled(&current);
+    set_thread_hard_errors_disabled(&current, !enable);
     was
 }
 

@@ -266,7 +266,7 @@ impl Drop for ResourceGuard {
     fn drop(&mut self) {
         crate::kcore::thread::guard_leave();
         // SAFETY: acquired in `ResourceGuard::acquire`.
-        unsafe { release_for_thread(self.resource, thread::current() as usize) };
+        unsafe { release_for_thread(self.resource, thread::current_id()) };
     }
 }
 
@@ -331,7 +331,7 @@ pub(crate) unsafe fn acquire(
     may_wait: bool,
     how: Option<Shared>,
 ) -> bool {
-    let me = thread::current() as usize;
+    let me = thread::current_id();
     loop {
         let mut storage = MaybeUninit::<Waiter>::uninit();
         let waiter = storage.as_mut_ptr();
@@ -587,7 +587,7 @@ pub(crate) unsafe extern "C" fn ExEnterPriorityRegionAndAcquireResourceShared(
 /// `resource` points to an initialised `ERESOURCE` owned by the caller.
 pub(crate) unsafe extern "C" fn ExReleaseResourceAndLeaveCriticalRegion(resource: *mut ERESOURCE) {
     // SAFETY: per the contract.
-    unsafe { release_for_thread(resource, thread::current() as usize) };
+    unsafe { release_for_thread(resource, thread::current_id()) };
     crate::kcore::mutex::leave_critical_region();
 }
 
@@ -657,7 +657,7 @@ pub(crate) unsafe extern "C" fn ExReleaseResourceForThreadLite(
 /// # Safety
 /// `resource` points to an initialized non-fast `ERESOURCE` owned by the caller.
 unsafe fn set_owner_pointer(resource: *mut ERESOURCE, owner: usize) {
-    let me = thread::current() as usize;
+    let me = thread::current_id();
     // SAFETY: caller guarantees `resource` is an initialized `ERESOURCE` owned by this thread.
     let mut lock = unsafe { Locked::take(resource) };
     // SAFETY: `lock` holds `resource`'s spin lock.
@@ -710,7 +710,7 @@ pub(crate) unsafe extern "C" fn ExSetResourceOwnerPointerEx(
 /// `resource` points to an initialised `ERESOURCE`.
 pub(crate) unsafe extern "C" fn ExReleaseResourceLite(resource: *mut ERESOURCE) {
     // SAFETY: per the contract.
-    unsafe { release_for_thread(resource, thread::current() as usize) };
+    unsafe { release_for_thread(resource, thread::current_id()) };
 }
 
 /// [`ExConvertExclusiveToSharedLite`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exconvertexclusivetosharedlite):
@@ -720,7 +720,7 @@ pub(crate) unsafe extern "C" fn ExReleaseResourceLite(resource: *mut ERESOURCE) 
 /// # Safety
 /// `resource` points to an initialised `ERESOURCE`.
 pub(crate) unsafe extern "C" fn ExConvertExclusiveToSharedLite(resource: *mut ERESOURCE) {
-    let me = thread::current() as usize;
+    let me = thread::current_id();
     let waiters = {
         // SAFETY: caller guarantees `resource` is an initialized `ERESOURCE`.
         let mut lock = unsafe { Locked::take(resource) };
@@ -743,10 +743,7 @@ pub(crate) unsafe extern "C" fn ExConvertExclusiveToSharedLite(resource: *mut ER
 pub(crate) unsafe extern "C" fn ExIsResourceAcquiredExclusiveLite(resource: *mut ERESOURCE) -> u8 {
     // SAFETY: per the contract.
     let lock = unsafe { Locked::take(resource) };
-    u8::from(
-        lock.read()
-            .is_acquired_exclusive(thread::current() as usize),
-    )
+    u8::from(lock.read().is_acquired_exclusive(thread::current_id()))
 }
 
 /// Return how many times the current thread holds `resource` (shared or exclusive).
@@ -757,7 +754,7 @@ pub(crate) unsafe fn is_acquired_shared(resource: *mut ERESOURCE) -> u32 {
     // SAFETY: caller guarantees `resource` is an initialized `ERESOURCE`.
     let mut lock = unsafe { Locked::take(resource) };
     lock.read()
-        .is_acquired_shared(lock.owners(), thread::current() as usize)
+        .is_acquired_shared(lock.owners(), thread::current_id())
 }
 
 /// [`ExIsResourceAcquiredSharedLite`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exisresourceacquiredsharedlite):
@@ -855,7 +852,7 @@ pub(crate) unsafe extern "C" fn ExReleaseFastResource(
     _owner_entry: *mut u8,
 ) {
     // SAFETY: per the contract.
-    unsafe { release_for_thread(resource, thread::current() as usize) };
+    unsafe { release_for_thread(resource, thread::current_id()) };
 }
 
 // ---- tests --------------------------------------------------------------
@@ -983,7 +980,7 @@ mod embedded_tests {
         if release_by_name {
             // SAFETY: the static resource, owned by this thread, named as
             // `ExGetCurrentResourceThread` names it.
-            unsafe { ExReleaseResourceForThreadLite(res(), thread::current() as usize) };
+            unsafe { ExReleaseResourceForThreadLite(res(), thread::current_id()) };
         } else {
             let_go();
         }
@@ -1109,7 +1106,7 @@ mod embedded_tests {
             for take in [exclusive, shared] {
                 take(true);
                 // SAFETY: the static resource, owned by this thread.
-                unsafe { ExReleaseResourceForThreadLite(res(), thread::current() as usize) };
+                unsafe { ExReleaseResourceForThreadLite(res(), thread::current_id()) };
                 if held() != (false, 0, 0) {
                     return Err("a release that names the thread did not release");
                 }
@@ -1354,7 +1351,7 @@ mod embedded_tests {
                     yielding(true);
                     read_inside(round);
                     // SAFETY: the static resource, owned by this thread.
-                    unsafe { ExReleaseResourceForThreadLite(res(), thread::current() as usize) };
+                    unsafe { ExReleaseResourceForThreadLite(res(), thread::current_id()) };
                 }
             }
             leave_critical_region();

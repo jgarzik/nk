@@ -1106,13 +1106,18 @@ pub(crate) fn in_address_space(process: &Process) -> bool {
 /// the process whose address space the calling thread is in (`ApcState.Process`).
 #[inline]
 pub(crate) fn current_ptr() -> *mut Process {
-    let me = thread::current();
-    if me.is_null() {
-        return core::ptr::null_mut();
-    }
-    // SAFETY: the running thread's block; the field is pointer-aligned
-    // and only the thread itself changes it.
-    unsafe { thread::object_field::<*mut Process>(me, thread_layout::APC_STATE_PROCESS).read() }
+    thread::with_running_thread(|t| {
+        // SAFETY: the running thread's block; the field is pointer-aligned
+        // and only the thread itself changes it.
+        unsafe {
+            thread::object_field::<*mut Process>(
+                core::ptr::from_ref(t).cast_mut(),
+                thread_layout::APC_STATE_PROCESS,
+            )
+            .read()
+        }
+    })
+    .unwrap_or(core::ptr::null_mut())
 }
 
 /// Move the contents (including doubly-linked APC queues) of `KAPC_STATE`
@@ -1239,7 +1244,7 @@ unsafe fn stack_attach(process: *mut Process, apc_state: *mut KAPC_STATE) {
         }
         return;
     }
-    let me = thread::current();
+    let me = thread::CurrentThread::current().ptr();
     // SAFETY: `me` is the running thread (`SafeBody`); hold its APC lock so no
     // preemption or concurrent APC insertion observes a half-swapped state.
     let _lock = unsafe { &*me }.apc_lock().lock();
@@ -1299,10 +1304,7 @@ pub(crate) unsafe extern "C" fn KeStackAttachProcess(
 /// `TRUE` if the calling thread is currently attached to another process's
 /// address space via `KeStackAttachProcess`.
 pub(crate) extern "C" fn KeIsAttachedProcess() -> u8 {
-    let me = thread::current();
-    // SAFETY: `me` is the running thread and `APC_STATE_INDEX` is a byte field of KTHREAD.
-    let index = unsafe { thread::object_field::<u8>(me, thread_layout::APC_STATE_INDEX).read() };
-    u8::from(index != 0)
+    u8::from(thread::with_running_thread(thread::Thread::is_attached).unwrap_or(false))
 }
 
 /// Undo a prior [`stack_attach`], restoring the previous address space and APC state.
@@ -1318,7 +1320,7 @@ unsafe fn unstack_detach(apc_state: *mut KAPC_STATE) {
     if saved_proc.addr() == KAPC_STATE_NOT_ATTACHED {
         return;
     }
-    let me = thread::current();
+    let me = thread::CurrentThread::current().ptr();
     let deliver_apc = {
         // SAFETY: `me` is the running thread (`SafeBody`); hold its APC lock.
         let _lock = unsafe { &*me }.apc_lock().lock();
@@ -1467,7 +1469,7 @@ pub(crate) unsafe extern "C" fn KeAttachProcess(process: *mut Process) {
             u8::from(crate::kcore::dpc::running())
         ));
     }
-    let me = thread::current();
+    let me = thread::CurrentThread::current().ptr();
     // SAFETY: `me` is the running thread (`SafeBody`); hold its APC lock.
     let _lock = unsafe { &*me }.apc_lock().lock();
     let index_ptr = thread::object_field::<u8>(me, thread_layout::APC_STATE_INDEX);
@@ -1502,7 +1504,7 @@ pub(crate) unsafe extern "C" fn KeAttachProcess(process: *mut Process) {
 /// undo [`KeAttachProcess`]. Unlike [`KeUnstackDetachProcess`], detaching
 /// while not attached is a no-op (matching a prior `KeAttachProcess(current)`).
 pub(crate) extern "C" fn KeDetachProcess() {
-    let me = thread::current();
+    let me = thread::CurrentThread::current().ptr();
     let deliver_apc = {
         // SAFETY: `me` is the running thread (`SafeBody`); hold its APC lock.
         let _lock = unsafe { &*me }.apc_lock().lock();
@@ -1615,11 +1617,18 @@ pub(crate) unsafe extern "C" fn PsReturnProcessPagedPoolQuota(
 
 /// The running thread's client id: its process's id, then its own.
 fn current_client_id() -> [*mut c_void; 2] {
-    // SAFETY: the running thread's block; the field is pointer-aligned
-    // and written once, when the thread is made.
-    unsafe {
-        thread::object_field::<[*mut c_void; 2]>(thread::current(), thread_layout::CID).read()
-    }
+    thread::with_running_thread(|t| {
+        // SAFETY: the running thread's block; the field is pointer-aligned
+        // and written once, when the thread is made.
+        unsafe {
+            thread::object_field::<[*mut c_void; 2]>(
+                core::ptr::from_ref(t).cast_mut(),
+                thread_layout::CID,
+            )
+            .read()
+        }
+    })
+    .unwrap_or([core::ptr::null_mut(); 2])
 }
 
 /// Process ID of the calling thread's process (`Cid.UniqueProcess`).
@@ -2434,9 +2443,17 @@ pub(crate) fn new_thread_id() -> u64 {
 /// the user-mode `TEB` pointer of the calling thread (`KTHREAD.Teb`), or null
 /// for a system thread.
 pub(crate) extern "C" fn PsGetCurrentThreadTeb() -> *mut c_void {
-    let me = thread::current();
-    // SAFETY: `me` is the running thread.
-    unsafe { thread::object_field::<*mut c_void>(me, thread_layout::TEB).read() }
+    thread::with_running_thread(|t| {
+        // SAFETY: `t` is the running thread.
+        unsafe {
+            thread::object_field::<*mut c_void>(
+                core::ptr::from_ref(t).cast_mut(),
+                thread_layout::TEB,
+            )
+            .read()
+        }
+    })
+    .unwrap_or(core::ptr::null_mut())
 }
 
 /// [`PsGetProcessCreateTimeQuadPart`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-psgetprocesscreatetimequadpart):
@@ -2616,7 +2633,9 @@ mod embedded_tests {
         {
             return Err("the current process is not the System process");
         }
-        let thread = crate::kcore::thread::current().cast::<u8>();
+        let thread = crate::kcore::thread::CurrentThread::current()
+            .ptr()
+            .cast::<u8>();
         let proc_raw = process.cast::<u8>();
         // SAFETY: the System process lives forever; byte 0 is `DISPATCHER_HEADER.Type`.
         let kind = unsafe { proc_raw.read() };
@@ -2875,7 +2894,7 @@ mod embedded_tests {
             PEER[2].store(current_ptr().addr() as u64, Ordering::Release);
         }
         let process = system();
-        let me = thread::current();
+        let me = thread::CurrentThread::current().ptr();
         let (pid, tid) = (current_pid(), current_tid());
         // SAFETY: `process` is the forever-live System `Process` (`SafeBody`).
         let of_process = crate::rt::usize_from_u64(unsafe { &*process }.pid());

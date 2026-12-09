@@ -80,11 +80,6 @@ pub(super) extern "C" fn KeBugCheck(code: u32) -> ! {
     bugcheck::stop(code, [0; 4])
 }
 
-/// [`KeGetCurrentThread`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kegetcurrentthread).
-pub(super) extern "C" fn KeGetCurrentThread() -> *mut thread::Thread {
-    thread::current()
-}
-
 /// [`PsGetCurrentProcess`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-psgetcurrentprocess).
 pub(super) extern "C" fn PsGetCurrentProcess() -> *mut Process {
     process::current_ptr()
