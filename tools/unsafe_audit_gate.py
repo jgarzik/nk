@@ -137,11 +137,16 @@ RAW_POOL_FREE_ALLOWED_FILES = frozenset(
 RAW_FRAME_ALLOC_RE = re.compile(
     r"(?:\bmemory::(?:alloc_frames|alloc_frames_within|free_frames)\b"
     r"|\bmemory::\{(?:\{[^{}]*\}|[^{}])*\b(?:alloc_frames|alloc_frames_within|free_frames)\b"
-    r"|\b(?:alloc_frames|alloc_frames_within|free_frames)\s*\()"
+    r"|\bmemory::\{(?:\{[^{}]*\}|[^{}])*\bself\s+as\b"
+    r"|\bcrate::memory::\*"
+    r"|\bcrate::memory\s+as\b)"
 )
 RAW_THREAD_CURRENT_RE = re.compile(
     r"(?:\bthread::current\b"
-    r"|\bthread::\{(?:\{[^{}]*\}|[^{}])*\bcurrent\b)"
+    r"|\bthread::\{(?:\{[^{}]*\}|[^{}])*\bcurrent\b"
+    r"|\bkcore::thread::\{(?:\{[^{}]*\}|[^{}])*\bself\s+as\b"
+    r"|\bkcore::thread::\*"
+    r"|\bkcore::thread\s+as\b)"
 )
 RAW_OB_REF_DEREF_RE = re.compile(
     r"(?:\bobject::(?:reference|dereference)\s*\("

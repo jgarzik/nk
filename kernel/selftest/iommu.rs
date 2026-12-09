@@ -70,13 +70,14 @@ pub(super) static GROUPS: &[&Group] = &[&HW, &FAT, &OFF];
 struct V1Ops {
     Version: u32,
     _pad: u32,
-    CreateDomain: unsafe extern "C" fn(u32, *mut PIOMMU_DMA_DOMAIN) -> NTSTATUS,
+    CreateDomain: unsafe extern "C" fn(u8, *mut PIOMMU_DMA_DOMAIN) -> NTSTATUS,
     DeleteDomain: unsafe extern "C" fn(PIOMMU_DMA_DOMAIN) -> NTSTATUS,
     AttachDevice: unsafe extern "C" fn(PIOMMU_DMA_DOMAIN, *mut DEVICE_OBJECT, u32, u32) -> NTSTATUS,
     DetachDevice: unsafe extern "C" fn(PIOMMU_DMA_DOMAIN, *mut DEVICE_OBJECT, u32) -> NTSTATUS,
     FlushDomain: unsafe extern "C" fn(PIOMMU_DMA_DOMAIN) -> NTSTATUS,
     FlushDomainByVaList: unsafe extern "C" fn(PIOMMU_DMA_DOMAIN, u8, u32, *mut c_void) -> NTSTATUS,
-    QueryInputMappings: unsafe extern "C" fn(*mut DEVICE_OBJECT, *mut u32, *mut u32) -> NTSTATUS,
+    QueryInputMappings:
+        unsafe extern "C" fn(*mut DEVICE_OBJECT, *mut u32, u32, *mut u32) -> NTSTATUS,
     MapLogicalRange: unsafe extern "C" fn(PIOMMU_DMA_DOMAIN, u32, *mut MDL, u64) -> NTSTATUS,
     UnmapLogicalRange: unsafe extern "C" fn(PIOMMU_DMA_DOMAIN, u64, u64) -> NTSTATUS,
     MapIdentityRange: unsafe extern "C" fn(PIOMMU_DMA_DOMAIN, u32, *mut MDL) -> NTSTATUS,
@@ -102,7 +103,8 @@ type AllocDomainCommonBufFn = unsafe extern "C" fn(
     *const u32,
     u32,
     *mut i64,
-) -> *mut c_void;
+    *mut *mut c_void,
+) -> NTSTATUS;
 type FreeCommonBufFn = unsafe extern "C" fn(*mut DMA_ADAPTER, u32, i64, *mut c_void, u8);
 
 /// `HalQueryIommuReservedRegionsInformation` (`HAL_QUERY_INFORMATION_CLASS = 40`).
@@ -251,8 +253,9 @@ fn check_hw_interface() -> Result<(), &'static str> {
     let adapter = Adapter::get(DEVICE_DESCRIPTION_VERSION3, true, false, 0)
         .ok_or("IoGetDmaAdapter failed")?;
     let mut logical = 0i64;
+    let mut va: *mut c_void = core::ptr::null_mut();
     // SAFETY: `adapter` and `dom` are live; slots match WDK `DMA_OPERATIONS` signatures.
-    let (before_dom, st_join, joined_dom, va, st_leave, after_dom) = unsafe {
+    let (before_dom, st_join, joined_dom, st_alloc, st_leave, after_dom) = unsafe {
         let get_dom: GetDmaDomainFn = adapter.op(|o| o.GetDmaDomain);
         let join_dom: JoinDmaDomainFn = adapter.op(|o| o.JoinDmaDomain);
         let leave_dom: LeaveDmaDomainFn = adapter.op(|o| o.LeaveDmaDomain);
@@ -261,7 +264,7 @@ fn check_hw_interface() -> Result<(), &'static str> {
         let b = get_dom(adapter.adapter);
         let sj = join_dom(adapter.adapter, dom);
         let j = get_dom(adapter.adapter);
-        let v = alloc_cb(
+        let sa = alloc_cb(
             adapter.adapter,
             dom,
             core::ptr::null(),
@@ -270,13 +273,14 @@ fn check_hw_interface() -> Result<(), &'static str> {
             core::ptr::null(),
             0,
             &raw mut logical,
+            &raw mut va,
         );
-        if !v.is_null() {
-            free_cb(adapter.adapter, PAGE_SIZE as u32, logical, v, 1);
+        if sa == STATUS_SUCCESS && !va.is_null() {
+            free_cb(adapter.adapter, PAGE_SIZE as u32, logical, va, 1);
         }
         let sl = leave_dom(adapter.adapter);
         let a = get_dom(adapter.adapter);
-        (b, sj, j, v, sl, a)
+        (b, sj, j, sa, sl, a)
     };
     drop(adapter);
 
@@ -285,6 +289,7 @@ fn check_hw_interface() -> Result<(), &'static str> {
     if !before_dom.is_null()
         || st_join != STATUS_SUCCESS
         || joined_dom != dom
+        || st_alloc != STATUS_SUCCESS
         || va.is_null()
         || logical.cast_unsigned() < IOVA_BASE
         || st_leave != STATUS_SUCCESS
@@ -379,15 +384,16 @@ impl AhciHarness {
             iommu::destroy_domain(domain);
             return Err("iommu::attach_bdf failed for AHCI");
         }
-        let map_one =
-            |pa: Pa| iommu::map_contiguous(domain, pa, 1, u64::from(u32::MAX), true, true);
+        let map_one = |pa: Pa| {
+            iommu::map_contiguous_in_range(domain, pa, 1, 0, u64::from(u32::MAX), true, true)
+        };
         let (Some(cl_iova), Some(fb_iova), Some(ct_iova), Some(data_iova)) = (
             map_one(cl_frame.pa()),
             map_one(fb_frame.pa()),
             map_one(ct_frame.pa()),
             map_one(data_frame.pa()),
         ) else {
-            iommu::detach_bdf(bdf);
+            let _ = iommu::detach_bdf_from(domain, bdf);
             iommu::destroy_domain(domain);
             return Err("failed to map AHCI frames into IOMMU domain");
         };
@@ -399,7 +405,7 @@ impl AhciHarness {
             (data_iova, data_frame.pa().raw()),
         ] {
             if iova < IOVA_BASE || iova == pa {
-                iommu::detach_bdf(bdf);
+                let _ = iommu::detach_bdf_from(domain, bdf);
                 iommu::destroy_domain(domain);
                 return Err("IOMMU assigned an identity or low-RAM IOVA");
             }
@@ -524,7 +530,7 @@ impl AhciHarness {
 impl Drop for AhciHarness {
     fn drop(&mut self) {
         self.stop_port();
-        let _ = iommu::detach_bdf(self.bdf);
+        let _ = iommu::detach_bdf_from(self.domain, self.bdf);
         if let Some(iova) = self.data_iova.take() {
             let _ = iommu::unmap_range(self.domain, iova, 1, false);
         }
@@ -696,8 +702,13 @@ fn check_fat_domains() -> Result<(), &'static str> {
     // SAFETY: `ahci_pdo` is a live PnP PDO; local buffers are writable.
     let (st_sz, st_rid, st_rr) = unsafe {
         (
-            (ops.QueryInputMappings)(ahci_pdo, core::ptr::null_mut(), &raw mut len),
-            (ops.QueryInputMappings)(ahci_pdo, &raw mut rid, &raw mut len),
+            (ops.QueryInputMappings)(ahci_pdo, core::ptr::null_mut(), 0, &raw mut len),
+            (ops.QueryInputMappings)(
+                ahci_pdo,
+                &raw mut rid,
+                size_of::<u32>() as u32,
+                &raw mut len,
+            ),
             HalQuerySystemInformation(
                 HAL_QUERY_IOMMU_RESERVED_REGIONS,
                 size_of::<[u64; 2]>() as u32,
@@ -706,7 +717,7 @@ fn check_fat_domains() -> Result<(), &'static str> {
             ),
         )
     };
-    if st_sz != STATUS_BUFFER_TOO_SMALL || len != 1 || st_rid != STATUS_SUCCESS {
+    if st_sz != STATUS_BUFFER_TOO_SMALL || len != 4 || st_rid != STATUS_SUCCESS {
         return Err("QueryInputMappings failed for AHCI PDO");
     }
     if rid != u32::from(bdf.requester_id()) {

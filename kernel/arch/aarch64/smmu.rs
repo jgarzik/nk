@@ -29,8 +29,18 @@ use nk_memory::frames::Within;
 const SMMU_MMIO_BYTES: usize = 0x20000;
 /// Bounded poll iterations for SMMUv3 `CR0ACK` / `GBPA` / `CMDQ_CONS`.
 const POLL_LIMIT: u32 = 1_000_000;
-/// Maximum linear stream table size: `2^11 = 2048` StreamIDs (128 KiB, covers PCI buses 0..7).
-const MAX_STRTAB_LOG2: u8 = 11;
+/// Maximum linear stream table size: `2^11 = 2048` StreamIDs (128 KiB).
+const MAX_LINEAR_LOG2: u8 = 11;
+/// 2-level Stream Table split (`SPLIT = 8`: 256 STEs = 16 KiB per L2 table).
+const STRTAB_SPLIT: u8 = 8;
+const L2_ENTRIES: usize = 1 << STRTAB_SPLIT;
+const L2_BYTES: usize = L2_ENTRIES * 64;
+const L2_PAGES: usize = L2_BYTES / PAGE_SIZE;
+
+fn flush_smmu_page(pa: Pa) {
+    fence(Ordering::Release);
+    crate::arch::dma_cache_sync_ram(pa, PAGE_SIZE, true);
+}
 
 struct PciRoute {
     segment: u32,
@@ -38,24 +48,60 @@ struct PciRoute {
     unit_idx: usize,
 }
 
+enum StreamTable {
+    Linear {
+        table: OwnedFrames,
+        entries: u32,
+    },
+    TwoLevel {
+        l1: OwnedFrames,
+        l2: BTreeMap<usize, OwnedFrames>,
+        entries: u32,
+    },
+}
+
+impl StreamTable {
+    fn entries(&self) -> u32 {
+        match self {
+            Self::Linear { entries, .. } | Self::TwoLevel { entries, .. } => *entries,
+        }
+    }
+
+    fn base_pa(&self) -> Pa {
+        match self {
+            Self::Linear { table, .. } => table.pa(),
+            Self::TwoLevel { l1, .. } => l1.pa(),
+        }
+    }
+}
+
 struct SmmuUnit {
     mmio: IoMapping,
     caps: SmmuCaps,
-    strtab: OwnedFrames,
-    strtab_entries: u32,
+    strtab: StreamTable,
     cmdq: OwnedFrame,
     cmdq_log2: u8,
     cmdq_prod: u32,
     eventq: OwnedFrame,
     eventq_log2: u8,
     eventq_cons: u32,
+    enabled: bool,
+}
+
+impl Drop for SmmuUnit {
+    fn drop(&mut self) {
+        if self.enabled {
+            let _ = self.set_cr0(0);
+            self.enabled = false;
+        }
+    }
 }
 
 impl SmmuUnit {
-    fn sync_mem(&self, pa: Pa, bytes: usize) {
+    fn sync_mem(&self, pa: Pa, bytes: usize, to_device: bool) {
         fence(Ordering::Release);
         if !self.caps.coherent {
-            crate::arch::dma_cache_sync_ram(pa, bytes, true);
+            crate::arch::dma_cache_sync_ram(pa, bytes, to_device);
         }
     }
 
@@ -85,13 +131,27 @@ impl SmmuUnit {
 
     fn push_cmd(&mut self, cmd: [u64; 2]) {
         let entries = 1u32 << self.cmdq_log2;
-        let mask = entries - 1;
-        let idx = (self.cmdq_prod & mask) as usize;
+        let idx_mask = entries - 1;
+        let wrap_bit = entries;
+        let wrap_mask = (entries << 1) - 1;
+
+        // Wait for free space in the Command Queue (full when idx matches and
+        // wrap bits differ per ARM IHI 0070E §3.5.1).
+        let mmio = self.mmio.mmio();
+        for _ in 0..POLL_LIMIT {
+            let cons = mmio.read32(REG_CMDQ_CONS) & wrap_mask;
+            let full = (self.cmdq_prod & idx_mask) == (cons & idx_mask)
+                && (self.cmdq_prod & wrap_bit) != (cons & wrap_bit);
+            if !full {
+                break;
+            }
+            core::hint::spin_loop();
+        }
+
+        let idx = (self.cmdq_prod & idx_mask) as usize;
         self.cmdq.write_u64(idx * 2, cmd[0]);
         self.cmdq.write_u64(idx * 2 + 1, cmd[1]);
-        self.sync_mem(self.cmdq.pa(), PAGE_SIZE);
-        // Advance producer index with wrap bit at bit `cmdq_log2`.
-        let wrap_mask = (entries << 1) - 1;
+        self.sync_mem(self.cmdq.pa(), PAGE_SIZE, true);
         self.cmdq_prod = (self.cmdq_prod + 1) & wrap_mask;
         self.mmio.mmio().write32(REG_CMDQ_PROD, self.cmdq_prod);
     }
@@ -109,18 +169,119 @@ impl SmmuUnit {
         }
     }
 
-    fn write_ste(&mut self, stream_id: u32, ste: [u64; 8]) {
-        let base_word = (stream_id as usize) * 8;
-        // Write words 1..8 before word 0 (which carries Valid bit) for atomic STE publication.
+    fn ensure_l2_for_stream(&mut self, stream_id: u32) -> bool {
+        let StreamTable::TwoLevel { l1, l2, .. } = &mut self.strtab else {
+            return true;
+        };
+        let l1_idx = (stream_id as usize) >> STRTAB_SPLIT;
+        if l2.contains_key(&l1_idx) {
+            return true;
+        }
+        let within = Within {
+            lowest: Pfn::ZERO,
+            highest: Pfn::new(u64::MAX / (PAGE_SIZE as u64)),
+            align: PageCount::from_usize(L2_PAGES),
+            boundary: PageCount::ZERO,
+        };
+        let Some(mut fresh) = OwnedFrames::alloc_within(L2_PAGES, &within) else {
+            return false;
+        };
+        let abort_w0 = smmu::ste_abort()[0];
+        for i in 0..L2_ENTRIES {
+            fresh.write_u64(i * 8, abort_w0);
+        }
+        let fresh_pa = fresh.pa();
+        fence(Ordering::Release);
+        if !self.caps.coherent {
+            crate::arch::dma_cache_sync_ram(fresh_pa, L2_BYTES, true);
+        }
+        l1.write_u64(l1_idx, smmu::strtab_l1_desc(fresh_pa.raw(), STRTAB_SPLIT));
+        let l1_entry_pa = Pa::new(l1.pa().raw() + (l1_idx as u64) * 8);
+        fence(Ordering::Release);
+        if !self.caps.coherent {
+            crate::arch::dma_cache_sync_ram(l1_entry_pa, 8, true);
+        }
+        l2.insert(l1_idx, fresh);
+        true
+    }
+
+    fn ste_slot_mut(&mut self, stream_id: u32) -> Option<(&mut OwnedFrames, usize, Pa)> {
+        match &mut self.strtab {
+            StreamTable::Linear { table, entries } => {
+                if stream_id >= *entries {
+                    return None;
+                }
+                let pa = Pa::new(table.pa().raw() + u64::from(stream_id) * 64);
+                Some((table, (stream_id as usize) * 8, pa))
+            }
+            StreamTable::TwoLevel { l2, entries, .. } => {
+                if stream_id >= *entries {
+                    return None;
+                }
+                let l1_idx = (stream_id as usize) >> STRTAB_SPLIT;
+                let l2_idx = (stream_id as usize) & (L2_ENTRIES - 1);
+                let frame = l2.get_mut(&l1_idx)?;
+                let pa = Pa::new(frame.pa().raw() + (l2_idx as u64) * 64);
+                Some((frame, l2_idx * 8, pa))
+            }
+        }
+    }
+
+    /// Tear-free Abort -> Stage-1 STE publication: write words `1..8`, flush
+    /// to PoC, then publish `word0` (which arms `Config = 0b101`), then flush.
+    fn install_ste_stage1(&mut self, stream_id: u32, ste: [u64; 8]) {
+        let coherent = self.caps.coherent;
+        let Some((frame, base_word, ste_pa)) = self.ste_slot_mut(stream_id) else {
+            return;
+        };
         for (i, &w) in ste.iter().enumerate().skip(1) {
-            self.strtab.write_u64(base_word + i, w);
+            frame.write_u64(base_word + i, w);
         }
         fence(Ordering::Release);
-        self.strtab.write_u64(base_word, ste[0]);
-        self.sync_mem(
-            Pa::new(self.strtab.pa().raw() + u64::from(stream_id) * 64),
-            64,
-        );
+        if !coherent {
+            crate::arch::dma_cache_sync_ram(ste_pa, 64, true);
+        }
+        frame.write_u64(base_word, ste[0]);
+        fence(Ordering::Release);
+        if !coherent {
+            crate::arch::dma_cache_sync_ram(ste_pa, 64, true);
+        }
+    }
+
+    /// Tear-free Stage-1 -> Abort STE teardown: write `word0 = abort[0]` first,
+    /// flush, invalidate hardware STE cache (`CFGI_STE + SYNC`), then zero
+    /// words `1..8` and flush.
+    fn clear_ste_abort(&mut self, stream_id: u32, prev_asid: Option<u16>) {
+        let coherent = self.caps.coherent;
+        let abort_w0 = smmu::ste_abort()[0];
+        let Some(ste_pa) = ({
+            let Some((frame, base_word, ste_pa)) = self.ste_slot_mut(stream_id) else {
+                return;
+            };
+            frame.write_u64(base_word, abort_w0);
+            Some(ste_pa)
+        }) else {
+            return;
+        };
+        fence(Ordering::Release);
+        if !coherent {
+            crate::arch::dma_cache_sync_ram(ste_pa, 64, true);
+        }
+        self.push_cmd(smmu::cmd_cfgi_ste(stream_id, true));
+        if let Some(asid) = prev_asid {
+            self.push_cmd(smmu::cmd_tlbi_nh_asid(asid));
+        }
+        self.sync_cmdq();
+
+        if let Some((frame, base_word, ste_pa)) = self.ste_slot_mut(stream_id) {
+            for i in 1..8 {
+                frame.write_u64(base_word + i, 0);
+            }
+            fence(Ordering::Release);
+            if !coherent {
+                crate::arch::dma_cache_sync_ram(ste_pa, 64, true);
+            }
+        }
     }
 
     fn drain_events(&mut self, unit_idx: usize, out: &mut Vec<HwFault>) {
@@ -128,7 +289,12 @@ impl SmmuUnit {
         let entries = 1u32 << self.eventq_log2;
         let idx_mask = entries - 1;
         let wrap_mask = (entries << 1) - 1;
-        let prod = mmio.read32(REG_EVENTQ_PROD) & wrap_mask;
+        let raw_prod = mmio.read32(REG_EVENTQ_PROD);
+        let ovflg = raw_prod & (1u32 << 31);
+        let prod = raw_prod & wrap_mask;
+        if self.eventq_cons != prod && !self.caps.coherent {
+            crate::arch::dma_cache_sync_ram(self.eventq.pa(), PAGE_SIZE, false);
+        }
         while self.eventq_cons != prod {
             fence(Ordering::Acquire);
             let idx = (self.eventq_cons & idx_mask) as usize;
@@ -149,7 +315,12 @@ impl SmmuUnit {
                 });
             }
             self.eventq_cons = (self.eventq_cons + 1) & wrap_mask;
-            mmio.write32(REG_EVENTQ_CONS, self.eventq_cons);
+            // Mirror `OVFLG` into `OVACKFLG` (bit 31) per ARM IHI 0070E §7.4 so
+            // EventQ resumes recording after any overflow.
+            mmio.write32(REG_EVENTQ_CONS, self.eventq_cons | ovflg);
+        }
+        if ovflg != 0 {
+            mmio.write32(REG_EVENTQ_CONS, self.eventq_cons | ovflg);
         }
     }
 }
@@ -171,6 +342,7 @@ pub(crate) struct HwIommu {
     next_asid: u16,
     max_asid: u16,
     common_oas_enc: u8,
+    all_coherent: bool,
 }
 
 impl HwIommu {
@@ -184,6 +356,7 @@ impl HwIommu {
         let mut node_offsets: Vec<(usize, usize)> = Vec::new();
         let mut max_asid = u16::MAX;
         let mut common_oas_enc = 5u8;
+        let mut all_coherent = true;
 
         for node in iort.smmuv3_nodes() {
             let Some(mmio) = platform::map_acpi_mmio(Pa::new(node.base_address), SMMU_MMIO_BYTES)
@@ -201,44 +374,76 @@ impl HwIommu {
                 );
                 continue;
             }
-            let log2size = caps.sidsize.min(MAX_STRTAB_LOG2);
-            let strtab_entries = 1u32 << log2size;
-            let strtab_bytes = (strtab_entries as usize) * 64;
-            let strtab_pages = strtab_bytes.div_ceil(PAGE_SIZE);
-            // ARM IHI 0070E: linear stream table must be aligned to `max(64, strtab_bytes)`.
-            let within = Within {
-                lowest: Pfn::ZERO,
-                highest: Pfn::new(u64::MAX / (PAGE_SIZE as u64)),
-                align: PageCount::from_usize(strtab_pages.next_power_of_two()),
-                boundary: PageCount::ZERO,
+
+            let use_two_level = caps.two_level_strtab && caps.sidsize > MAX_LINEAR_LOG2;
+            let (strtab, strtab_cfg, strtab_sync_bytes) = if use_two_level {
+                let log2size = caps.sidsize.min(16);
+                let entries = 1u32 << log2size;
+                let l1_entries = 1usize << (log2size - STRTAB_SPLIT);
+                let l1_bytes = (l1_entries * 8).max(64);
+                let l1_pages = l1_bytes.div_ceil(PAGE_SIZE);
+                let within = Within {
+                    lowest: Pfn::ZERO,
+                    highest: Pfn::new(u64::MAX / (PAGE_SIZE as u64)),
+                    align: PageCount::from_usize(l1_pages.next_power_of_two()),
+                    boundary: PageCount::ZERO,
+                };
+                let l1 = OwnedFrames::alloc_within(l1_pages, &within)?;
+                // FMT = 0b01 (bits 17:16), SPLIT = 8 (bits 10:6), LOG2SIZE (bits 5:0).
+                let cfg = (0b01u32 << 16) | (u32::from(STRTAB_SPLIT) << 6) | u32::from(log2size);
+                (
+                    StreamTable::TwoLevel {
+                        l1,
+                        l2: BTreeMap::new(),
+                        entries,
+                    },
+                    cfg,
+                    l1_pages * PAGE_SIZE,
+                )
+            } else {
+                let log2size = caps.sidsize.min(MAX_LINEAR_LOG2);
+                let entries = 1u32 << log2size;
+                let strtab_bytes = (entries as usize) * 64;
+                let strtab_pages = strtab_bytes.div_ceil(PAGE_SIZE);
+                let within = Within {
+                    lowest: Pfn::ZERO,
+                    highest: Pfn::new(u64::MAX / (PAGE_SIZE as u64)),
+                    align: PageCount::from_usize(strtab_pages.next_power_of_two()),
+                    boundary: PageCount::ZERO,
+                };
+                let mut table = OwnedFrames::alloc_within(strtab_pages, &within)?;
+                let abort_ste = smmu::ste_abort();
+                for sid in 0..entries as usize {
+                    table.write_u64(sid * 8, abort_ste[0]);
+                }
+                (
+                    StreamTable::Linear { table, entries },
+                    u32::from(log2size),
+                    strtab_pages * PAGE_SIZE,
+                )
             };
-            let mut strtab = OwnedFrames::alloc_within(strtab_pages, &within)?;
-            // Initialize every STE to abort (`V=1, Config=0b000`).
-            let abort_ste = smmu::ste_abort();
-            for sid in 0..strtab_entries as usize {
-                strtab.write_u64(sid * 8, abort_ste[0]);
-            }
 
             let cmdq = OwnedFrame::alloc()?;
             let eventq = OwnedFrame::alloc()?;
-            let cmdq_log2 = caps.cmdq_log2.min(8); // up to 256 * 16B = 4 KiB
-            let eventq_log2 = caps.eventq_log2.min(7); // up to 128 * 32B = 4 KiB
+            let cmdq_log2 = caps.cmdq_log2.min(8);
+            let eventq_log2 = caps.eventq_log2.min(7);
 
-            let mut unit = SmmuUnit {
+            let unit = SmmuUnit {
                 mmio,
                 caps,
                 strtab,
-                strtab_entries,
                 cmdq,
                 cmdq_log2,
                 cmdq_prod: 0,
                 eventq,
                 eventq_log2,
                 eventq_cons: 0,
+                enabled: false,
             };
-            unit.sync_mem(unit.strtab.pa(), strtab_pages * PAGE_SIZE);
+            unit.sync_mem(unit.strtab.base_pa(), strtab_sync_bytes, true);
+            unit.sync_mem(unit.cmdq.pa(), PAGE_SIZE, true);
+            unit.sync_mem(unit.eventq.pa(), PAGE_SIZE, true);
 
-            // Disable SMMU cleanly while programming tables and queues.
             if !unit.set_cr0(0) || !unit.set_gbpa_abort() {
                 kprintln!("iommu: SMMUv3 @{:#x} failed reset/GBPA", node.base_address);
                 return None;
@@ -247,9 +452,8 @@ impl HwIommu {
                 let regs = unit.mmio.mmio();
                 regs.write32(REG_CR1, CR1_DEFAULT);
                 regs.write32(REG_CR2, CR2_PTM);
-                // Linear stream table: FMT=0 (bits 17:16), LOG2SIZE (bits 5:0), RA=1 (bit 62).
-                regs.write64(REG_STRTAB_BASE, unit.strtab.pa().raw() | (1u64 << 62));
-                regs.write32(REG_STRTAB_BASE_CFG, u32::from(log2size));
+                regs.write64(REG_STRTAB_BASE, unit.strtab.base_pa().raw() | (1u64 << 62));
+                regs.write32(REG_STRTAB_BASE_CFG, strtab_cfg);
                 regs.write64(
                     REG_CMDQ_BASE,
                     unit.cmdq.pa().raw() | (1u64 << 62) | u64::from(cmdq_log2),
@@ -263,30 +467,13 @@ impl HwIommu {
                 regs.write32(REG_EVENTQ_PROD, 0);
                 regs.write32(REG_EVENTQ_CONS, 0);
             }
-            if !unit.set_cr0(CR0_CMDQEN | CR0_EVENTQEN) {
-                kprintln!(
-                    "iommu: SMMUv3 @{:#x} timed out enabling queues",
-                    node.base_address
-                );
-                return None;
-            }
-            unit.push_cmd(smmu::cmd_cfgi_all());
-            unit.push_cmd(smmu::cmd_tlbi_nsnh_all());
-            unit.sync_cmdq();
-            if !unit.set_cr0(CR0_SMMUEN | CR0_CMDQEN | CR0_EVENTQEN) {
-                kprintln!(
-                    "iommu: SMMUv3 @{:#x} timed out enabling SMMUEN",
-                    node.base_address
-                );
-                return None;
-            }
 
             let unit_idx = units.len();
-            if units.try_reserve(1).is_err() || node_offsets.try_reserve(1).is_err() {
-                return None;
-            }
+            units.try_reserve(1).ok()?;
+            node_offsets.try_reserve(1).ok()?;
             max_asid = max_asid.min(if caps.asid16 { u16::MAX } else { 255 });
             common_oas_enc = common_oas_enc.min(caps.oas_enc);
+            all_coherent &= caps.coherent;
             units.push(unit);
             node_offsets.push((node.offset, unit_idx));
         }
@@ -295,13 +482,29 @@ impl HwIommu {
             return None;
         }
 
+        // Enable queues and translation in a final pass; `Drop for SmmuUnit`
+        // disables any already-enabled unit cleanly if a later unit fails.
+        for (idx, unit) in units.iter_mut().enumerate() {
+            if !unit.set_cr0(CR0_CMDQEN | CR0_EVENTQEN) {
+                kprintln!("iommu: SMMUv3 unit {idx} timed out enabling queues");
+                return None;
+            }
+            unit.enabled = true;
+            unit.push_cmd(smmu::cmd_cfgi_all());
+            unit.push_cmd(smmu::cmd_tlbi_nsnh_all());
+            unit.sync_cmdq();
+            if !unit.set_cr0(CR0_SMMUEN | CR0_CMDQEN | CR0_EVENTQEN) {
+                kprintln!("iommu: SMMUv3 unit {idx} timed out enabling SMMUEN");
+                return None;
+            }
+        }
+
         let mut routes = Vec::new();
         for rc in iort.pci_root_complexes() {
             for mapping in rc.id_mappings() {
                 let target = mapping.output_reference as usize;
-                if let Some(&(_, unit_idx)) = node_offsets.iter().find(|&&(off, _)| off == target)
-                    && routes.try_reserve(1).is_ok()
-                {
+                if let Some(&(_, unit_idx)) = node_offsets.iter().find(|&&(off, _)| off == target) {
+                    routes.try_reserve(1).ok()?;
                     routes.push(PciRoute {
                         segment: rc.segment,
                         mapping,
@@ -309,6 +512,9 @@ impl HwIommu {
                     });
                 }
             }
+        }
+        if routes.is_empty() {
+            return None;
         }
 
         Some(Self {
@@ -319,11 +525,12 @@ impl HwIommu {
             next_asid: 1,
             max_asid,
             common_oas_enc,
+            all_coherent,
         })
     }
 
     pub(crate) fn backend_name(&self) -> &'static str {
-        "ARM SMMUv3"
+        "ARM SMMUv3 (Stage-1)"
     }
 
     pub(crate) fn unit_count(&self) -> usize {
@@ -334,17 +541,19 @@ impl HwIommu {
         &[]
     }
 
+    pub(crate) fn max_iova_exclusive(&self) -> u64 {
+        1u64 << 48
+    }
+
     fn route_bdf(&self, bdf: PciBdf) -> Option<(usize, u32)> {
+        let rid = u32::from(bdf.requester_id());
         let seg = u32::from(bdf.segment);
-        let req = u32::from(bdf.requester_id());
-        for r in &self.routes {
-            if r.segment != seg {
-                continue;
-            }
-            if let Some((stream_id, _)) = r.mapping.map(req)
-                && stream_id < self.units[r.unit_idx].strtab_entries
+        for route in &self.routes {
+            if route.segment == seg
+                && let Some((stream_id, _)) = route.mapping.map(rid)
+                && stream_id < self.units[route.unit_idx].strtab.entries()
             {
-                return Some((r.unit_idx, stream_id));
+                return Some((route.unit_idx, stream_id));
             }
         }
         None
@@ -354,15 +563,15 @@ impl HwIommu {
         self.route_bdf(bdf).is_some()
     }
 
+    pub(crate) fn input_mapping_id(&self, bdf: PciBdf) -> Option<u32> {
+        self.route_bdf(bdf).map(|(_, sid)| sid)
+    }
+
     fn alloc_asid(&mut self) -> Option<u16> {
         let cap = self.max_asid.max(2);
         for _ in 1..cap {
             let candidate = self.next_asid;
-            self.next_asid = if candidate + 1 >= cap {
-                1
-            } else {
-                candidate + 1
-            };
+            self.next_asid = if candidate >= cap { 1 } else { candidate + 1 };
             if !self.domains.values().any(|d| d.asid == candidate) {
                 return Some(candidate);
             }
@@ -372,15 +581,17 @@ impl HwIommu {
 
     pub(crate) fn create_domain(&mut self) -> Option<HwDomainId> {
         let asid = self.alloc_asid()?;
-        let mut cd_frame = OwnedFrame::alloc()?;
-        let mut tables = FrameTablePool::new();
+        let sync = (!self.all_coherent).then_some(flush_smmu_page as fn(Pa));
+        let mut tables = FrameTablePool::new_with_sync(sync);
         let root_pa = tables.alloc_table()?;
+        let mut cd_frame = OwnedFrame::alloc()?;
         let cd = smmu::cd_stage1(root_pa, asid, self.common_oas_enc);
         for (i, &w) in cd.iter().enumerate() {
             cd_frame.write_u64(i, w);
         }
-        if let Some(u) = self.units.first() {
-            u.sync_mem(cd_frame.pa(), 64);
+        fence(Ordering::Release);
+        if !self.all_coherent {
+            flush_smmu_page(cd_frame.pa());
         }
         let id = self.next_domain_handle;
         self.next_domain_handle = self.next_domain_handle.checked_add(1)?;
@@ -400,8 +611,8 @@ impl HwIommu {
     pub(crate) fn destroy_domain(&mut self, domain: HwDomainId) {
         let attached = self
             .domains
-            .get(&domain.0)
-            .map(|d| d.attached.clone())
+            .get_mut(&domain.0)
+            .map(|d| core::mem::take(&mut d.attached))
             .unwrap_or_default();
         for (_, bdf, _) in attached {
             self.detach_bdf(bdf);
@@ -415,22 +626,33 @@ impl HwIommu {
         let Some((unit_idx, stream_id)) = self.route_bdf(bdf) else {
             return false;
         };
-        self.detach_bdf(bdf);
-        let Some(dom) = self.domains.get_mut(&domain.0) else {
-            return false;
+        // Pre-validate and pre-allocate before detaching any previous domain so
+        // OOM never strands a previously attached device in abort state.
+        let (asid, cd_pa) = {
+            let Some(dom) = self.domains.get_mut(&domain.0) else {
+                return false;
+            };
+            if dom.attached.try_reserve(1).is_err() {
+                return false;
+            }
+            (dom.asid, dom.cd_frame.pa().raw())
         };
-        if dom.attached.try_reserve(1).is_err() {
+        if !self.units[unit_idx].ensure_l2_for_stream(stream_id) {
             return false;
         }
-        let (cd_pa, asid) = (dom.cd_frame.pa(), dom.asid);
+
+        self.detach_bdf(bdf);
+
         let unit = &mut self.units[unit_idx];
-        unit.sync_mem(cd_pa, 64);
-        unit.write_ste(stream_id, smmu::ste_stage1(cd_pa.raw()));
+        let ste = smmu::ste_stage1(cd_pa);
+        unit.install_ste_stage1(stream_id, ste);
         unit.push_cmd(smmu::cmd_cfgi_ste(stream_id, true));
         unit.push_cmd(smmu::cmd_cfgi_cd(stream_id));
         unit.push_cmd(smmu::cmd_tlbi_nh_asid(asid));
         unit.sync_cmdq();
-        dom.attached.push((unit_idx, bdf, stream_id));
+        if let Some(dom) = self.domains.get_mut(&domain.0) {
+            dom.attached.push((unit_idx, bdf, stream_id));
+        }
         true
     }
 
@@ -447,12 +669,12 @@ impl HwIommu {
             }
         }
         let unit = &mut self.units[unit_idx];
-        unit.write_ste(stream_id, smmu::ste_abort());
-        unit.push_cmd(smmu::cmd_cfgi_ste(stream_id, true));
-        if let Some(asid) = prev_asid {
-            unit.push_cmd(smmu::cmd_tlbi_nh_asid(asid));
-        }
-        unit.sync_cmdq();
+        unit.clear_ste_abort(stream_id, prev_asid);
+    }
+
+    pub(crate) fn lookup_page(&self, domain: HwDomainId, iova: u64) -> Option<Pa> {
+        let dom = self.domains.get(&domain.0)?;
+        smmu::s1_lookup_4k(&dom.tables, dom.root_pa, iova).map(Pa::new)
     }
 
     pub(crate) fn map_page(
@@ -460,21 +682,23 @@ impl HwIommu {
         domain: HwDomainId,
         iova: u64,
         pa: Pa,
-        _read: bool,
+        read: bool,
         write: bool,
     ) -> Result<(), IommuMapError> {
         let dom = self
             .domains
             .get_mut(&domain.0)
             .ok_or(IommuMapError::OutOfRange)?;
-        smmu::s1_map_4k(&mut dom.tables, dom.root_pa, iova, pa.raw(), write)?;
+        smmu::s1_map_4k(&mut dom.tables, dom.root_pa, iova, pa.raw(), read, write)?;
         fence(Ordering::Release);
         Ok(())
     }
 
     pub(crate) fn unmap_page(&mut self, domain: HwDomainId, iova: u64) -> Option<Pa> {
         let dom = self.domains.get_mut(&domain.0)?;
-        smmu::s1_unmap_4k(&mut dom.tables, dom.root_pa, iova).map(Pa::new)
+        let out = smmu::s1_unmap_4k(&mut dom.tables, dom.root_pa, iova).map(Pa::new);
+        fence(Ordering::Release);
+        out
     }
 
     pub(crate) fn flush_domain(&mut self, domain: HwDomainId) {

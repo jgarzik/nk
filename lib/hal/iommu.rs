@@ -189,7 +189,19 @@ impl IovaAllocator {
     /// Allocate `pages` contiguous IOVA pages aligned to `align_pages` pages
     /// (power of two >= 1) such that the last byte is `<= max_addr`.
     pub fn alloc(&mut self, pages: usize, max_addr: u64, align_pages: usize) -> Option<u64> {
-        if pages == 0 || align_pages == 0 || !align_pages.is_power_of_two() {
+        self.alloc_in_range(pages, 0, max_addr, align_pages)
+    }
+
+    /// Allocate `pages` contiguous IOVA pages aligned to `align_pages` pages
+    /// (power of two >= 1) within `[min_addr, max_addr]` (inclusive).
+    pub fn alloc_in_range(
+        &mut self,
+        pages: usize,
+        min_addr: u64,
+        max_addr: u64,
+        align_pages: usize,
+    ) -> Option<u64> {
+        if pages == 0 || align_pages == 0 || !align_pages.is_power_of_two() || min_addr > max_addr {
             return None;
         }
         let bytes = (pages as u64).checked_mul(PAGE_SIZE)?;
@@ -197,7 +209,11 @@ impl IovaAllocator {
         let cap = max_addr.saturating_add(1);
         for i in 0..self.free.len() {
             let (s, e) = self.free[i];
-            let aligned = s.checked_add(align - 1)? & !(align - 1);
+            let floor = s.max(min_addr);
+            if floor >= e {
+                continue;
+            }
+            let aligned = floor.checked_add(align - 1)? & !(align - 1);
             let end = aligned.checked_add(bytes)?;
             if end <= e && end <= cap {
                 if aligned == s && end == e {
@@ -404,7 +420,7 @@ pub mod vtd {
         CCMD_ICC | CCMD_CIRG_GLOBAL
     }
 
-    fn max_iova_exclusive(levels: u8) -> Option<u64> {
+    pub fn max_iova_exclusive(levels: u8) -> Option<u64> {
         match levels {
             3 => Some(1u64 << 39),
             4 => Some(1u64 << 48),
@@ -444,6 +460,9 @@ pub mod vtd {
                 next
             };
         }
+        if !read && !write {
+            return Err(IommuMapError::OutOfRange);
+        }
         let leaf_idx = ((iova >> 12) & 0x1FF) as usize;
         let existing = mem.read_u64(table, leaf_idx);
         if (existing & (SLPT_R | SLPT_W)) != 0 {
@@ -461,6 +480,35 @@ pub mod vtd {
         }
         mem.write_u64(table, leaf_idx, pte);
         Ok(())
+    }
+
+    /// Look up the physical address mapped at `iova` in a VT-d SLPT, if present.
+    pub fn slpt_lookup_4k(
+        mem: &impl IommuTableMem,
+        root_pa: u64,
+        levels: u8,
+        iova: u64,
+    ) -> Option<u64> {
+        let max_va = max_iova_exclusive(levels)?;
+        if (iova & (PAGE_SIZE - 1)) != 0 || iova >= max_va {
+            return None;
+        }
+        let mut table = root_pa;
+        for level in (1..levels).rev() {
+            let shift = 12 + usize::from(level) * 9;
+            let idx = ((iova >> shift) & 0x1FF) as usize;
+            let entry = mem.read_u64(table, idx);
+            if (entry & (SLPT_R | SLPT_W)) == 0 {
+                return None;
+            }
+            table = entry & SLPT_ADDR_MASK;
+        }
+        let leaf_idx = ((iova >> 12) & 0x1FF) as usize;
+        let entry = mem.read_u64(table, leaf_idx);
+        if (entry & (SLPT_R | SLPT_W)) == 0 {
+            return None;
+        }
+        Some(entry & SLPT_ADDR_MASK)
     }
 
     /// Unmap a single 4 KiB page at `iova`, returning its previous `pa` if present.
@@ -638,6 +686,7 @@ pub mod smmu {
         pub s2p: bool,
         pub ttf_aa64: bool,
         pub coherent: bool,
+        pub two_level_strtab: bool,
         pub asid16: bool,
         pub sidsize: u8,
         pub oas_enc: u8,
@@ -653,6 +702,7 @@ pub mod smmu {
             let s1p = (idr0 & (1 << 1)) != 0;
             let ttf_aa64 = ((idr0 >> 2) & 0b10) != 0;
             let coherent = (idr0 & (1 << 4)) != 0;
+            let two_level_strtab = ((idr0 >> 27) & 0b11) == 0b01;
             let asid16 = (idr0 & (1 << 12)) != 0;
             let sidsize = (idr1 & 0x3F) as u8;
             let eventq_log2 = ((idr1 >> 16) & 0x1F) as u8;
@@ -672,6 +722,7 @@ pub mod smmu {
                 s2p,
                 ttf_aa64,
                 coherent,
+                two_level_strtab,
                 asid16,
                 sidsize,
                 oas_enc,
@@ -745,14 +796,24 @@ pub mod smmu {
         [w0, w1, 0, w3, 0, 0, 0, 0]
     }
 
+    /// Encode a 2-level Stream Table Level-1 descriptor (`L1STD`) pointing to
+    /// an L2 STE array at `l2_pa` covering `2^span_log2` StreamIDs (`span = span_log2 + 1`).
+    pub const fn strtab_l1_desc(l2_pa: u64, span_log2: u8) -> u64 {
+        (l2_pa & 0x000F_FFFF_FFFF_FFC0) | ((span_log2 as u64 + 1) & 0x1F)
+    }
+
     /// Map one 4 KiB page `iova -> pa` in a 4-level 48-bit AArch64 Stage-1 table.
     pub fn s1_map_4k(
         mem: &mut impl IommuTableMem,
         root_pa: u64,
         iova: u64,
         pa: u64,
+        read: bool,
         write: bool,
     ) -> Result<(), IommuMapError> {
+        if !read && !write {
+            return Err(IommuMapError::OutOfRange);
+        }
         if (iova & (PAGE_SIZE - 1)) != 0 || (pa & (PAGE_SIZE - 1)) != 0 {
             return Err(IommuMapError::Unaligned);
         }
@@ -792,6 +853,29 @@ pub mod smmu {
             | DESC_UXN;
         mem.write_u64(table, leaf_idx, pte);
         Ok(())
+    }
+
+    /// Look up the physical address mapped at `iova` in a 4-level AArch64 Stage-1 table.
+    pub fn s1_lookup_4k(mem: &impl IommuTableMem, root_pa: u64, iova: u64) -> Option<u64> {
+        if (iova & (PAGE_SIZE - 1)) != 0 || iova >= (1u64 << 48) {
+            return None;
+        }
+        let mut table = root_pa;
+        for level in (1..4u8).rev() {
+            let shift = 12 + usize::from(level) * 9;
+            let idx = ((iova >> shift) & 0x1FF) as usize;
+            let entry = mem.read_u64(table, idx);
+            if (entry & DESC_VALID) == 0 {
+                return None;
+            }
+            table = entry & DESC_ADDR_MASK;
+        }
+        let leaf_idx = ((iova >> 12) & 0x1FF) as usize;
+        let entry = mem.read_u64(table, leaf_idx);
+        if (entry & DESC_VALID) == 0 {
+            return None;
+        }
+        Some(entry & DESC_ADDR_MASK)
     }
 
     /// Unmap one 4 KiB page at `iova` from a 4-level AArch64 Stage-1 table.
@@ -1070,8 +1154,16 @@ mod tests {
     fn smmu_stage1_map_translate_unmap_free_and_descriptors() {
         let mut mem = MockTables::new();
         let root = mem.alloc_table().unwrap();
-        smmu::s1_map_4k(&mut mem, root, 0x8000_2000, 0x4123_4000, true).unwrap();
-        smmu::s1_map_4k(&mut mem, root, 0x8000_3000, 0x4123_5000, false).unwrap();
+        smmu::s1_map_4k(&mut mem, root, 0x8000_2000, 0x4123_4000, true, true).unwrap();
+        smmu::s1_map_4k(&mut mem, root, 0x8000_3000, 0x4123_5000, true, false).unwrap();
+        assert_eq!(
+            smmu::s1_map_4k(&mut mem, root, 0x8000_4000, 0x4123_6000, false, false),
+            Err(IommuMapError::OutOfRange)
+        );
+        assert_eq!(
+            smmu::s1_lookup_4k(&mem, root, 0x8000_2000),
+            Some(0x4123_4000)
+        );
         assert_eq!(
             smmu::s1_translate(&mem, root, 0x8000_2ABC),
             Some((0x4123_4ABC, true))
