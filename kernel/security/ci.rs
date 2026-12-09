@@ -37,8 +37,6 @@ struct CiState {
     enforced: bool,
     test_signing: bool,
     dbx_failed: bool,
-    db: &'static [u8],
-    dbx: &'static [u8],
 }
 
 static STATE: BootOnce<CiState> = BootOnce::new();
@@ -86,8 +84,6 @@ pub(crate) fn init(info: &'static BootInfo) {
         enforced,
         test_signing,
         dbx_failed,
-        db,
-        dbx: raw_dbx,
     });
 
     kprintln!(
@@ -141,17 +137,14 @@ pub(crate) fn secure_boot_info() -> (u8, u8) {
     )
 }
 
-/// Build the kernel's active trust store (built-in Microsoft Root CA 2010 +
-/// immutable UEFI `db` and `dbx` snapshots).
+/// Build the kernel's driver trust store (built-in Microsoft kernel root).
+///
+/// Matches Windows KMCS semantics: UEFI firmware `db` (which holds third-party
+/// UEFI CAs like Microsoft Corporation UEFI CA 2011) and UEFI `dbx` (which
+/// carries KB5025885 PCA 2011 boot revocations) are applied to UEFI boot images
+/// in `nkload`, NOT to ring-0 kernel drivers.
 pub(crate) fn trust_store() -> TrustStore<'static> {
-    let Some(s) = state() else {
-        return TrustStore::builtin_microsoft();
-    };
-    TrustStore {
-        builtin_roots: TrustStore::builtin_microsoft().builtin_roots,
-        uefi_db: s.db,
-        uefi_dbx: s.dbx,
-    }
+    TrustStore::builtin_microsoft()
 }
 
 /// Active verification policy when Code Integrity is enabled.
@@ -177,8 +170,8 @@ pub(crate) fn enforce_driver_image(name: &str, image: &[u8]) -> Result<(), CiErr
     if !s.enforced && !s.test_signing {
         return Ok(());
     }
-    if s.dbx_failed {
-        kprintln!("ci: rejected driver {name}: UEFI dbx unavailable (fail-closed)");
+    if s.secure_boot_enabled && s.dbx_failed {
+        kprintln!("ci: rejected driver {name}: UEFI dbx unavailable under Secure Boot");
         return Err(CiError::MalformedSignatureList);
     }
     let store = trust_store();
@@ -210,14 +203,16 @@ pub(crate) fn validate_image_header(image: &[u8]) -> Result<u8, NTSTATUS> {
     let Some(s) = state() else {
         return Err(STATUS_INVALID_IMAGE_HASH);
     };
-    if s.dbx_failed {
+    let ci_active = s.enforced || s.test_signing;
+    if ci_active && s.secure_boot_enabled && s.dbx_failed {
         return Err(STATUS_INVALID_IMAGE_HASH);
     }
     let store = trust_store();
     let policy = active_policy(s);
     match verify_pe_image(image, &store, policy) {
         Ok(v) => Ok(signing_level_of(v)),
-        Err(CiError::Unsigned) if !s.enforced && !s.test_signing => Ok(SE_SIGNING_LEVEL_UNSIGNED),
+        Err(CiError::Revoked) => Err(STATUS_INVALID_IMAGE_HASH),
+        Err(_) if !ci_active => Ok(SE_SIGNING_LEVEL_UNSIGNED),
         Err(_) => Err(STATUS_INVALID_IMAGE_HASH),
     }
 }

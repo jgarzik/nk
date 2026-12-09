@@ -37,6 +37,8 @@ const MAX_WIN_CERTS: usize = 8;
 const MAX_SIG_EVALS: usize = 16;
 /// Maximum RSA modular exponentiations per PE image (caps worst-case CPU).
 const MAX_RSA_OPS: usize = 32;
+/// Maximum X.509 v3 extensions accepted in a single certificate (for RFC 5280 duplicate-OID checks).
+const MAX_X509_EXTS: usize = 32;
 /// Maximum limbs for RSA big-integer arithmetic (`64 * 64 = 4096` bits).
 const RSA_MAX_LIMBS: usize = 64;
 /// Minimum RSA modulus size in bytes (2048 bits).
@@ -140,17 +142,34 @@ impl Digest {
     }
 }
 
-/// Policy controlling Code Integrity enforcement.
+/// Policy controlling Code Integrity and UEFI Secure Boot verification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CiPolicy {
-    /// Production enforcement: image must either chain to a trusted root /
-    /// UEFI `db` certificate or have its Authenticode SHA-256 hash in UEFI `db`,
-    /// and must not match any UEFI `dbx` revocation.
+    /// Kernel-mode driver enforcement (Windows KMCS semantics):
+    /// - Leaf MUST carry Windows System Component (`1.3.6.1.4.1.311.10.3.6`)
+    ///   or WHQL (`1.3.6.1.4.1.311.10.3.5`) EKU (`id-kp-codeSigning` alone is
+    ///   rejected so user-mode Microsoft products cannot load as ring-0 drivers).
+    /// - Chains ONLY to `store.builtin_roots` (UEFI `db` anchors, pinned leaves,
+    ///   and image hashes are NOT trusted for ring-0 kernel drivers).
+    /// - Checks image-hash revocations in `store.uefi_dbx`, but does NOT apply
+    ///   UEFI `dbx` X.509 / TBS certificate revocations to kernel driver chains
+    ///   (so KB5025885 BlackLotus PCA 2011 `dbx` entries do not brick Windows
+    ///   inbox drivers).
     Strict,
-    /// Test-signing mode (only permitted when UEFI Secure Boot is disabled):
-    /// still enforces Authenticode PE hash integrity, RSA cryptographic
-    /// validity, and UEFI `dbx` revocations, but permits validly self-signed
-    /// or test-CA driver signatures (such as WDK test certificates).
+    /// UEFI Secure Boot image verification (UEFI Spec §32.5, used by `nkload`
+    /// to verify `\NK\nkkrnl.exe` when `SecureBoot == 1`):
+    /// - Accepts `id-kp-codeSigning`, Windows System Component, or WHQL EKU.
+    /// - Trusts UEFI `db` X.509 anchors, exact-DER pinned leaves, and `db`
+    ///   image hashes (plus `store.builtin_roots` if supplied).
+    /// - Enforces full UEFI `dbx` image-hash and X.509 / X.509 TBS certificate
+    ///   revocations across every certificate in the chain.
+    UefiSecureBoot,
+    /// Kernel driver test-signing mode (only permitted when UEFI Secure Boot
+    /// is disabled):
+    /// - Enforces Authenticode PE hash integrity, RSA cryptographic validity,
+    ///   and `store.uefi_dbx` revocations, while permitting validly signed WDK
+    ///   test/self-signed or `codeSigning`-only driver signatures.
+    /// - Does NOT trust UEFI `db` anchors or `db` image hashes.
     TestSigning,
 }
 
@@ -218,6 +237,7 @@ pub enum CiError {
     Revoked,
     KeyTooSmall,
     ChainTooDeep,
+    BudgetExceeded,
 }
 
 // =========================================================================
@@ -240,6 +260,8 @@ const OID_SHA512_WITH_RSA: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0
 const OID_PKCS7_SIGNED_DATA: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x02];
 /// `1.3.6.1.4.1.311.2.1.4` (`SPC_INDIRECT_DATA_OBJID`).
 const OID_SPC_INDIRECT_DATA: &[u8] = &[0x2b, 0x06, 0x01, 0x04, 0x01, 0x82, 0x37, 0x02, 0x01, 0x04];
+/// `1.3.6.1.4.1.311.2.1.15` (`SPC_PE_IMAGE_DATAOBJ`).
+const OID_SPC_PE_IMAGE_DATA: &[u8] = &[0x2b, 0x06, 0x01, 0x04, 0x01, 0x82, 0x37, 0x02, 0x01, 0x0f];
 /// `1.2.840.113549.1.9.3` (`contentType`).
 const OID_CONTENT_TYPE: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x03];
 /// `1.2.840.113549.1.9.4` (`messageDigest`).
@@ -1652,8 +1674,10 @@ pub struct X509Cert<'a> {
     pub ku_key_cert_sign: bool,
     /// True if `ExtKeyUsage` extension is present.
     pub has_eku: bool,
-    /// True if EKU permits kernel/code signing (`codeSigning`, Windows System, or WHQL).
+    /// True if EKU permits general code signing (`codeSigning`, Windows System, or WHQL).
     pub eku_code_signing: bool,
+    /// True if EKU permits Windows kernel-mode drivers (Windows System Component or WHQL).
+    pub eku_kernel_driver: bool,
 }
 
 /// Parse a strict DER-encoded X.509 certificate.
@@ -1672,19 +1696,19 @@ pub fn parse_x509(der: &[u8]) -> Result<X509Cert<'_>, CiError> {
     }
     cert.expect_end().map_err(|_| CiError::MalformedX509)?;
 
-    // Optional `[0] EXPLICIT version` (default v1 = 0, v3 = 2).
+    // Optional `[0] EXPLICIT version` (DER forbids explicitly encoding DEFAULT v1 = 0).
     let version = if tbs.peek_tag() == Some(0xa0) {
         let v_tlv = tbs.read_tag(0xa0).map_err(|_| CiError::MalformedX509)?;
         let mut vr = tbs.child(v_tlv.value).map_err(|_| CiError::MalformedX509)?;
         let ver = vr.read_small_uint().map_err(|_| CiError::MalformedX509)?;
         vr.expect_end().map_err(|_| CiError::MalformedX509)?;
+        if ver == 0 || ver > 2 {
+            return Err(CiError::MalformedX509);
+        }
         ver
     } else {
         0
     };
-    if version > 2 {
-        return Err(CiError::MalformedX509);
-    }
 
     // serialNumber INTEGER (keep raw value octets for SignerInfo IssuerAndSerialNumber match).
     let serial = tbs
@@ -1750,12 +1774,14 @@ pub fn parse_x509(der: &[u8]) -> Result<X509Cert<'_>, CiError> {
 
     let mut is_ca = false;
     let mut path_len: Option<u32> = None;
-    let mut has_bc = false;
     let mut has_key_usage = false;
     let mut ku_digital_signature = false;
     let mut ku_key_cert_sign = false;
     let mut has_eku = false;
     let mut eku_code_signing = false;
+    let mut eku_kernel_driver = false;
+    let mut seen_ext_oids: [&[u8]; MAX_X509_EXTS] = [&[]; MAX_X509_EXTS];
+    let mut seen_ext_count = 0usize;
 
     if tbs.peek_tag() == Some(0xa3) {
         if version != 2 {
@@ -1771,8 +1797,29 @@ pub fn parse_x509(der: &[u8]) -> Result<X509Cert<'_>, CiError> {
         while !exts.is_empty() {
             let (_, mut ext) = exts.read_sequence().map_err(|_| CiError::MalformedX509)?;
             let ext_oid = ext.read_oid().map_err(|_| CiError::MalformedX509)?;
+            // RFC 5280 §4.2: a certificate must not include more than one
+            // instance of any particular extension OID.
+            let mut prev = 0usize;
+            while prev < seen_ext_count {
+                if seen_ext_oids.get(prev).copied() == Some(ext_oid) {
+                    return Err(CiError::MalformedX509);
+                }
+                prev = prev.wrapping_add(1);
+            }
+            if let Some(slot) = seen_ext_oids.get_mut(seen_ext_count) {
+                *slot = ext_oid;
+                seen_ext_count = seen_ext_count.wrapping_add(1);
+            } else {
+                return Err(CiError::MalformedX509);
+            }
+
             let critical = if ext.peek_tag() == Some(TAG_BOOLEAN) {
-                ext.read_boolean().map_err(|_| CiError::MalformedX509)?
+                let b = ext.read_boolean().map_err(|_| CiError::MalformedX509)?;
+                // DER forbids explicitly encoding `DEFAULT FALSE`.
+                if !b {
+                    return Err(CiError::MalformedX509);
+                }
+                true
             } else {
                 false
             };
@@ -1782,25 +1829,27 @@ pub fn parse_x509(der: &[u8]) -> Result<X509Cert<'_>, CiError> {
             ext.expect_end().map_err(|_| CiError::MalformedX509)?;
 
             if ext_oid == OID_EXT_BASIC_CONSTRAINTS {
-                if has_bc {
-                    return Err(CiError::MalformedX509);
-                }
-                has_bc = true;
                 let mut bcr = exts.child(ext_val).map_err(|_| CiError::MalformedX509)?;
                 let (_, mut bc) = bcr.read_sequence().map_err(|_| CiError::MalformedX509)?;
                 bcr.expect_end().map_err(|_| CiError::MalformedX509)?;
                 if bc.peek_tag() == Some(TAG_BOOLEAN) {
-                    is_ca = bc.read_boolean().map_err(|_| CiError::MalformedX509)?;
+                    let b = bc.read_boolean().map_err(|_| CiError::MalformedX509)?;
+                    // DER forbids explicitly encoding `cA DEFAULT FALSE`.
+                    if !b {
+                        return Err(CiError::MalformedX509);
+                    }
+                    is_ca = true;
                 }
                 if bc.peek_tag() == Some(TAG_INTEGER) {
+                    // RFC 5280 §4.2.1.9: `pathLenConstraint` is only valid when `cA` is TRUE.
+                    if !is_ca {
+                        return Err(CiError::MalformedX509);
+                    }
                     let pl = bc.read_small_uint().map_err(|_| CiError::MalformedX509)?;
                     path_len = Some(u32::try_from(pl).map_err(|_| CiError::MalformedX509)?);
                 }
                 bc.expect_end().map_err(|_| CiError::MalformedX509)?;
             } else if ext_oid == OID_EXT_KEY_USAGE {
-                if has_key_usage {
-                    return Err(CiError::MalformedX509);
-                }
                 has_key_usage = true;
                 let mut kur = exts.child(ext_val).map_err(|_| CiError::MalformedX509)?;
                 let (_u, bits) = kur.read_bit_string().map_err(|_| CiError::MalformedX509)?;
@@ -1809,19 +1858,16 @@ pub fn parse_x509(der: &[u8]) -> Result<X509Cert<'_>, CiError> {
                 ku_digital_signature = (first_byte & 0x80) != 0;
                 ku_key_cert_sign = (first_byte & 0x04) != 0;
             } else if ext_oid == OID_EXT_EKU {
-                if has_eku {
-                    return Err(CiError::MalformedX509);
-                }
                 has_eku = true;
                 let mut ekur = exts.child(ext_val).map_err(|_| CiError::MalformedX509)?;
                 let (_, mut seq) = ekur.read_sequence().map_err(|_| CiError::MalformedX509)?;
                 ekur.expect_end().map_err(|_| CiError::MalformedX509)?;
                 while !seq.is_empty() {
                     let oid = seq.read_oid().map_err(|_| CiError::MalformedX509)?;
-                    if oid == OID_EKU_CODE_SIGNING
-                        || oid == OID_EKU_WINDOWS_SYSTEM
-                        || oid == OID_EKU_WHQL
-                    {
+                    if oid == OID_EKU_WINDOWS_SYSTEM || oid == OID_EKU_WHQL {
+                        eku_kernel_driver = true;
+                        eku_code_signing = true;
+                    } else if oid == OID_EKU_CODE_SIGNING {
                         eku_code_signing = true;
                     }
                 }
@@ -1849,6 +1895,7 @@ pub fn parse_x509(der: &[u8]) -> Result<X509Cert<'_>, CiError> {
         ku_key_cert_sign,
         has_eku,
         eku_code_signing,
+        eku_kernel_driver,
     })
 }
 
@@ -1877,16 +1924,29 @@ fn consume_budget(budget: &mut usize, err: CiError) -> Result<(), CiError> {
     }
 }
 
-fn verify_cert_issued_by_budgeted(
+/// Outcome of attempting to verify that `issuer` signed `child`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IssuerMatch {
+    Matched,
+    Mismatch,
+}
+
+/// Check if `issuer` cryptographically signed `child`, propagating RSA budget
+/// exhaustion as a hard [`CiError::BudgetExceeded`] error rather than silently
+/// treating it as a non-match.
+fn check_cert_issued_by_budgeted(
     child: &X509Cert<'_>,
     issuer: &X509Cert<'_>,
     rsa_budget: &mut usize,
-) -> Result<(), CiError> {
+) -> Result<IssuerMatch, CiError> {
     if child.issuer_raw != issuer.subject_raw {
-        return Err(CiError::UntrustedChain);
+        return Ok(IssuerMatch::Mismatch);
     }
-    consume_budget(rsa_budget, CiError::SignatureInvalid)?;
-    verify_cert_issued_by(child, issuer)
+    consume_budget(rsa_budget, CiError::BudgetExceeded)?;
+    match verify_cert_issued_by(child, issuer) {
+        Ok(()) => Ok(IssuerMatch::Matched),
+        Err(_) => Ok(IssuerMatch::Mismatch),
+    }
 }
 
 // =========================================================================
@@ -2225,14 +2285,21 @@ fn is_leaf_pinned_in_uefi_db(leaf: &X509Cert<'_>, store: &TrustStore<'_>) -> Res
 }
 
 /// Check if `cert` (already past leaf constraints) matches or is signed by a
-/// trusted CA anchor in `store.builtin_roots` or `store.uefi_db`.
-/// Rejects with [`CiError::Revoked`] if the matching anchor is revoked in `dbx`.
+/// trusted CA anchor allowed under `policy`.
+///
+/// Under [`CiPolicy::Strict`] (kernel-mode drivers), ONLY `store.builtin_roots`
+/// are consulted and UEFI `dbx` cert revocations are NOT applied (preventing
+/// KB5025885 BlackLotus PCA 2011 `dbx` entries from bricking inbox drivers).
+/// Under [`CiPolicy::UefiSecureBoot`], both `store.builtin_roots` and UEFI `db`
+/// X.509 anchors are consulted and full UEFI `dbx` cert revocation is enforced.
 fn check_ca_anchors(
     cert: &X509Cert<'_>,
     intermediates_below: usize,
     store: &TrustStore<'_>,
+    policy: CiPolicy,
     rsa_budget: &mut usize,
 ) -> Result<Option<VerifiedBy>, CiError> {
+    let enforce_cert_dbx = matches!(policy, CiPolicy::UefiSecureBoot | CiPolicy::TestSigning);
     let mut check_anchor = |anchor_der: &[u8]| -> Result<bool, CiError> {
         let Ok(anchor) = parse_x509(anchor_der) else {
             return Ok(false);
@@ -2243,16 +2310,16 @@ fn check_ca_anchors(
             && anchor.is_ca
             && (!anchor.has_eku || anchor.eku_code_signing)
         {
-            if dbx_revokes_cert(store.uefi_dbx, &anchor)? {
+            if enforce_cert_dbx && dbx_revokes_cert(store.uefi_dbx, &anchor)? {
                 return Err(CiError::Revoked);
             }
             return Ok(true);
         }
         // Cryptographically issued by a valid CA trust anchor.
         if ca_constraints_ok(&anchor, intermediates_below)
-            && verify_cert_issued_by_budgeted(cert, &anchor, rsa_budget).is_ok()
+            && check_cert_issued_by_budgeted(cert, &anchor, rsa_budget)? == IssuerMatch::Matched
         {
-            if dbx_revokes_cert(store.uefi_dbx, &anchor)? {
+            if enforce_cert_dbx && dbx_revokes_cert(store.uefi_dbx, &anchor)? {
                 return Err(CiError::Revoked);
             }
             return Ok(true);
@@ -2265,25 +2332,26 @@ fn check_ca_anchors(
             return Ok(Some(VerifiedBy::MicrosoftRoot));
         }
     }
-    let mut matched = false;
-    for_each_efi_sig(store.uefi_db, |entry| {
-        if let EfiSigEntry::X509(der) = entry
-            && check_anchor(der)?
-        {
-            matched = true;
-            return Ok(true);
+    if policy == CiPolicy::UefiSecureBoot {
+        let mut matched = false;
+        for_each_efi_sig(store.uefi_db, |entry| {
+            if let EfiSigEntry::X509(der) = entry
+                && check_anchor(der)?
+            {
+                matched = true;
+                return Ok(true);
+            }
+            Ok(false)
+        })?;
+        if matched {
+            return Ok(Some(VerifiedBy::UefiDbAnchor));
         }
-        Ok(false)
-    })?;
-    if matched {
-        Ok(Some(VerifiedBy::UefiDbAnchor))
-    } else {
-        Ok(None)
     }
+    Ok(None)
 }
 
 /// Bounded DFS over `bag` intermediates searching for a valid chain to a CA trust
-/// anchor while enforcing `dbx` revocations on every visited issuer.
+/// anchor while enforcing `dbx` cert revocations when required by `policy`.
 #[allow(clippy::too_many_arguments)]
 fn dfs_cert_chain(
     current: &X509Cert<'_>,
@@ -2292,10 +2360,11 @@ fn dfs_cert_chain(
     visited_mask: u16,
     depth: usize,
     store: &TrustStore<'_>,
+    policy: CiPolicy,
     rsa_budget: &mut usize,
     saw_too_deep: &mut bool,
 ) -> Result<Option<VerifiedBy>, CiError> {
-    if let Some(by) = check_ca_anchors(current, depth, store, rsa_budget)? {
+    if let Some(by) = check_ca_anchors(current, depth, store, policy, rsa_budget)? {
         return Ok(Some(by));
     }
     if depth >= MAX_CHAIN_DEPTH {
@@ -2303,6 +2372,7 @@ fn dfs_cert_chain(
         return Ok(None);
     }
 
+    let enforce_cert_dbx = matches!(policy, CiPolicy::UefiSecureBoot | CiPolicy::TestSigning);
     let mut idx = 0usize;
     while idx < bag_len {
         let bit = 1u16
@@ -2314,9 +2384,9 @@ fn dfs_cert_chain(
             && cand.der != current.der
             && cand.subject_raw == current.issuer_raw
             && ca_constraints_ok(&cand, depth)
-            && verify_cert_issued_by_budgeted(current, &cand, rsa_budget).is_ok()
+            && check_cert_issued_by_budgeted(current, &cand, rsa_budget)? == IssuerMatch::Matched
         {
-            if dbx_revokes_cert(store.uefi_dbx, &cand)? {
+            if enforce_cert_dbx && dbx_revokes_cert(store.uefi_dbx, &cand)? {
                 return Err(CiError::Revoked);
             }
             if let Some(by) = dfs_cert_chain(
@@ -2326,6 +2396,7 @@ fn dfs_cert_chain(
                 visited_mask | bit,
                 depth.wrapping_add(1),
                 store,
+                policy,
                 rsa_budget,
                 saw_too_deep,
             )? {
@@ -2362,7 +2433,7 @@ fn check_test_signing_chain_dbx(
             && let Some(cand) = bag.get(idx).and_then(|o| *o)
             && cand.der != current.der
             && cand.subject_raw == current.issuer_raw
-            && verify_cert_issued_by_budgeted(current, &cand, rsa_budget).is_ok()
+            && check_cert_issued_by_budgeted(current, &cand, rsa_budget)? == IssuerMatch::Matched
         {
             if dbx_revokes_cert(dbx, &cand)? {
                 return Err(CiError::Revoked);
@@ -2383,8 +2454,7 @@ fn check_test_signing_chain_dbx(
 }
 
 /// Verify an X.509 certificate chain starting at `leaf` using intermediates in
-/// `bag` up to a trust anchor in `store`. Checks `dbx` revocations on every
-/// certificate in the chain.
+/// `bag` up to a trust anchor in `store`.
 fn verify_cert_chain(
     leaf: &X509Cert<'_>,
     bag: &[Option<X509Cert<'_>>; MAX_BAG_CERTS],
@@ -2393,26 +2463,32 @@ fn verify_cert_chain(
     policy: CiPolicy,
     rsa_budget: &mut usize,
 ) -> Result<VerifiedBy, CiError> {
-    if dbx_revokes_cert(store.uefi_dbx, leaf)? {
+    let enforce_cert_dbx = matches!(policy, CiPolicy::UefiSecureBoot | CiPolicy::TestSigning);
+    if enforce_cert_dbx && dbx_revokes_cert(store.uefi_dbx, leaf)? {
         return Err(CiError::Revoked);
     }
 
-    // Exact DER leaf pinning in UEFI `db` is allowed directly (never CA-issuer match!).
-    if is_leaf_pinned_in_uefi_db(leaf, store)? {
+    // Exact DER leaf pinning in UEFI `db` is allowed ONLY for UEFI Secure Boot images.
+    if policy == CiPolicy::UefiSecureBoot && is_leaf_pinned_in_uefi_db(leaf, store)? {
         return Ok(VerifiedBy::UefiDbAnchor);
     }
 
     // Enforce leaf code-signing constraints BEFORE checking any CA anchors or
-    // walking intermediates (prevents CA-signed non-code-signing / CA:TRUE
-    // leaves from passing strict Code Integrity).
-    // (WDK self-signed test certificates often set `BasicConstraints: CA:TRUE`
-    // or omit EKU, which is only accepted under `CiPolicy::TestSigning` after
-    // PE hash, PKCS#7 RSA signature, and `dbx` revocation checks have passed.)
+    // walking intermediates:
+    // - `Strict` (kernel drivers): requires Windows System Component or WHQL EKU
+    //   so ordinary user-mode `codeSigning` Microsoft certs cannot load in ring 0.
+    // - `UefiSecureBoot`: accepts `id-kp-codeSigning`, Windows System, or WHQL EKU.
+    // - `TestSigning`: permits WDK test / self-signed / `codeSigning`-only certs
+    //   after PE hash, PKCS#7 RSA signature, and `dbx` chain checks pass.
+    let eku_ok = match policy {
+        CiPolicy::Strict => leaf.eku_kernel_driver,
+        CiPolicy::UefiSecureBoot | CiPolicy::TestSigning => leaf.eku_code_signing,
+    };
     let leaf_constraints_ok =
-        !leaf.is_ca && (!leaf.has_key_usage || leaf.ku_digital_signature) && leaf.eku_code_signing;
+        !leaf.is_ca && (!leaf.has_key_usage || leaf.ku_digital_signature) && eku_ok;
     if !leaf_constraints_ok {
         return match policy {
-            CiPolicy::Strict => Err(CiError::UntrustedChain),
+            CiPolicy::Strict | CiPolicy::UefiSecureBoot => Err(CiError::UntrustedChain),
             CiPolicy::TestSigning => {
                 check_test_signing_chain_dbx(leaf, bag, bag_len, 0, 0, store.uefi_dbx, rsa_budget)?;
                 Ok(VerifiedBy::TestSigned)
@@ -2428,6 +2504,7 @@ fn verify_cert_chain(
         0,
         0,
         store,
+        policy,
         rsa_budget,
         &mut saw_too_deep,
     )? {
@@ -2439,7 +2516,7 @@ fn verify_cert_chain(
     }
 
     match policy {
-        CiPolicy::Strict => Err(CiError::UntrustedChain),
+        CiPolicy::Strict | CiPolicy::UefiSecureBoot => Err(CiError::UntrustedChain),
         CiPolicy::TestSigning => Ok(VerifiedBy::TestSigned),
     }
 }
@@ -2450,8 +2527,16 @@ fn verify_cert_chain(
 
 fn parse_spc_indirect_data(content: &[u8]) -> Result<(HashAlg, &[u8]), CiError> {
     let mut r = DerReader::new(content, 0).map_err(|_| CiError::MalformedPkcs7)?;
-    // SpcAttributeTypeAndOptionalValue (SEQUENCE)
-    let (_, _) = r.read_sequence().map_err(|_| CiError::MalformedPkcs7)?;
+    // SpcAttributeTypeAndOptionalValue ::= SEQUENCE { type OID(SPC_PE_IMAGE_DATAOBJ), value ANY OPTIONAL }
+    let (_, mut data_seq) = r.read_sequence().map_err(|_| CiError::MalformedPkcs7)?;
+    let data_oid = data_seq.read_oid().map_err(|_| CiError::MalformedPkcs7)?;
+    if data_oid != OID_SPC_PE_IMAGE_DATA {
+        return Err(CiError::MalformedPkcs7);
+    }
+    if !data_seq.is_empty() {
+        let _ = data_seq.read_tlv().map_err(|_| CiError::MalformedPkcs7)?;
+        data_seq.expect_end().map_err(|_| CiError::MalformedPkcs7)?;
+    }
     // DigestInfo ::= SEQUENCE { digestAlgorithm AlgorithmIdentifier, digest OCTET STRING }
     let (_, mut di) = r.read_sequence().map_err(|_| CiError::MalformedPkcs7)?;
     r.expect_end().map_err(|_| CiError::MalformedPkcs7)?;
@@ -2685,7 +2770,7 @@ fn verify_pkcs7_signed_data(
                 hash_one(si_alg, spc_tlv.value)
             };
 
-            consume_budget(rsa_budget, CiError::SignatureInvalid)?;
+            consume_budget(rsa_budget, CiError::BudgetExceeded)?;
             rsa_verify_pkcs1v15(
                 leaf_key.modulus,
                 leaf_key.exponent,
@@ -2700,7 +2785,7 @@ fn verify_pkcs7_signed_data(
 
         match primary_res {
             Ok(verified) => return Ok(verified),
-            Err(CiError::Revoked) => return Err(CiError::Revoked),
+            Err(e @ (CiError::Revoked | CiError::BudgetExceeded)) => return Err(e),
             Err(err) => {
                 last_err = err;
             }
@@ -2729,7 +2814,9 @@ fn verify_pkcs7_signed_data(
                             rsa_budget,
                         ) {
                             Ok(v) => return Ok(v),
-                            Err(CiError::Revoked) => return Err(CiError::Revoked),
+                            Err(e @ (CiError::Revoked | CiError::BudgetExceeded)) => {
+                                return Err(e);
+                            }
                             Err(err) => last_err = err,
                         }
                     }
@@ -2825,7 +2912,7 @@ pub fn verify_pe_image(
                             verified = Some(v);
                         }
                     }
-                    Err(CiError::Revoked) => return Err(CiError::Revoked),
+                    Err(e @ (CiError::Revoked | CiError::BudgetExceeded)) => return Err(e),
                     Err(err) => sig_err = Some(err),
                 }
             } else {
@@ -2840,8 +2927,11 @@ pub fn verify_pe_image(
         return Ok(Verification { by, pe_sha256, alg });
     }
 
-    // Fallback: explicit UEFI `db` image hash match (when not revoked in `dbx`).
-    if let Some(alg) = db_allows_image(store.uefi_db, &mut cache)? {
+    // Fallback: explicit UEFI `db` image hash match is consulted ONLY under
+    // `CiPolicy::UefiSecureBoot` (never for ring-0 kernel drivers).
+    if policy == CiPolicy::UefiSecureBoot
+        && let Some(alg) = db_allows_image(store.uefi_db, &mut cache)?
+    {
         return Ok(Verification {
             by: VerifiedBy::UefiDbHash,
             pe_sha256,
@@ -3044,14 +3134,21 @@ mod tests {
         pe_cksum[0x98 + 64..0x98 + 68].copy_from_slice(&0x1234_5678u32.to_le_bytes());
         assert_eq!(pe_authenticode_sha256(&pe_cksum).unwrap(), pe_hash);
 
-        // Allow via UEFI `db` SHA-256 entry.
+        // UEFI `db` SHA-256 entry MUST NOT allow an unsigned PE under `Strict`
+        // (kernel drivers cannot be allowlisted via UEFI `db`), MUST allow under
+        // `UefiSecureBoot`, and `dbx` MUST override `db`.
         let db = build_efi_sig_list(&EFI_CERT_SHA256_GUID, &[&pe_hash]);
         let store_db = TrustStore {
             builtin_roots: &[],
             uefi_db: &db,
             uefi_dbx: &[],
         };
-        let v = verify_pe_image(&pe, &store_db, CiPolicy::Strict).expect("db hash accepted");
+        assert_eq!(
+            verify_pe_image(&pe, &store_db, CiPolicy::Strict),
+            Err(CiError::Unsigned)
+        );
+        let v = verify_pe_image(&pe, &store_db, CiPolicy::UefiSecureBoot)
+            .expect("db hash accepted under UefiSecureBoot");
         assert_eq!(v.by, VerifiedBy::UefiDbHash);
         assert_eq!(v.pe_sha256, pe_hash);
 
@@ -3061,6 +3158,10 @@ mod tests {
             uefi_db: &db,
             uefi_dbx: &db,
         };
+        assert_eq!(
+            verify_pe_image(&pe, &store_revoked, CiPolicy::UefiSecureBoot),
+            Err(CiError::Revoked)
+        );
         assert_eq!(
             verify_pe_image(&pe, &store_revoked, CiPolicy::Strict),
             Err(CiError::Revoked)
@@ -3077,7 +3178,7 @@ mod tests {
         let fixtures = root_dir.join("target/fixtures");
         let acpi_path = fixtures.join("acpi.x64.sys");
         if !acpi_path.exists() {
-            // Skip cleanly when optional Windows fixtures have not been fetched.
+            eprintln!("SKIP: no Windows driver fixtures (target/fixtures/acpi.x64.sys)");
             return;
         }
 
@@ -3094,6 +3195,7 @@ mod tests {
         ] {
             let p = fixtures.join(name);
             if !p.exists() {
+                eprintln!("SKIP: missing Windows driver fixture (target/fixtures/{name})");
                 continue;
             }
             let bytes = std::fs::read(&p).unwrap();
@@ -3130,7 +3232,9 @@ mod tests {
             Err(CiError::Revoked)
         );
 
-        // 4. Revoking the MS Root CA 2010 TBS hash in `dbx` MUST reject the chain!
+        // 4. UEFI `dbx` X.509 TBS cert revocation revokes under `UefiSecureBoot`,
+        //    but does NOT brick inbox Windows drivers under `Strict` (KB5025885
+        //    BlackLotus PCA 2011 mitigation compatibility).
         let root_cert = parse_x509(crate::ci_roots::MS_ROOT_CA_2010_DER).unwrap();
         let mut tbs_entry = [0u8; 48];
         tbs_entry[..32].copy_from_slice(&sha256_bytes(root_cert.tbs_raw));
@@ -3141,9 +3245,12 @@ mod tests {
             uefi_dbx: &dbx_tbs,
         };
         assert_eq!(
-            verify_pe_image(&acpi, &store_revoked_root, CiPolicy::Strict),
+            verify_pe_image(&acpi, &store_revoked_root, CiPolicy::UefiSecureBoot),
             Err(CiError::Revoked)
         );
+        let v_strict = verify_pe_image(&acpi, &store_revoked_root, CiPolicy::Strict)
+            .expect("kernel driver Strict policy must ignore firmware dbx cert revocations");
+        assert_eq!(v_strict.by, VerifiedBy::MicrosoftRoot);
 
         // 5. WDK test-signed driver (`echo.x64.sys`) MUST fail Strict, pass TestSigning.
         let echo_path = fixtures.join("echo.x64.sys");
@@ -3156,6 +3263,8 @@ mod tests {
             let v = verify_pe_image(&echo, &store, CiPolicy::TestSigning)
                 .expect("echo.x64.sys should pass TestSigning");
             assert_eq!(v.by, VerifiedBy::TestSigned);
+        } else {
+            eprintln!("SKIP: missing WDK test fixture (target/fixtures/echo.x64.sys)");
         }
 
         // 6. Unsigned driver (`basicdisplay.x64.sys`) MUST fail both Strict and TestSigning.
@@ -3170,8 +3279,13 @@ mod tests {
                 verify_pe_image(&unsigned, &store, CiPolicy::TestSigning),
                 Err(CiError::Unsigned)
             );
+        } else {
+            eprintln!("SKIP: missing unsigned fixture (target/fixtures/basicdisplay.x64.sys)");
         }
-        // 7. UEFI `db` X.509 anchor works even with empty `builtin_roots`.
+
+        // 7. UEFI `db` X.509 anchor works under `UefiSecureBoot` (with empty
+        //    `builtin_roots`) and is REJECTED under `Strict` (UEFI third-party
+        //    CAs must never become ring-0 kernel driver trust anchors).
         let db_root = build_efi_sig_list(
             &EFI_CERT_X509_GUID,
             &[crate::ci_roots::MS_ROOT_CA_2010_DER.as_slice()],
@@ -3181,8 +3295,12 @@ mod tests {
             uefi_db: &db_root,
             uefi_dbx: &[],
         };
-        let v_db = verify_pe_image(&acpi, &store_uefi_only, CiPolicy::Strict)
-            .expect("UEFI db X.509 root must verify acpi.x64.sys");
+        assert_eq!(
+            verify_pe_image(&acpi, &store_uefi_only, CiPolicy::Strict),
+            Err(CiError::UntrustedChain)
+        );
+        let v_db = verify_pe_image(&acpi, &store_uefi_only, CiPolicy::UefiSecureBoot)
+            .expect("UEFI db X.509 root must verify acpi.x64.sys under UefiSecureBoot");
         assert_eq!(v_db.by, VerifiedBy::UefiDbAnchor);
 
         // 8. Empty trust store rejects even Microsoft-signed drivers in Strict mode.
@@ -3227,7 +3345,8 @@ mod tests {
             Err(CiError::MalformedPe)
         );
 
-        // 10. Revoking the MS Root CA 2010 TBS hash via SHA-384 and SHA-512 in `dbx` MUST reject!
+        // 10. Revoking the MS Root CA 2010 TBS hash via SHA-384 and SHA-512 in `dbx`
+        //     MUST reject under `UefiSecureBoot`!
         let mut tbs384_entry = [0u8; 64];
         tbs384_entry[..48].copy_from_slice(&sha384_bytes(root_cert.tbs_raw));
         let dbx_tbs384 = build_efi_sig_list(&EFI_CERT_X509_SHA384_GUID, &[&tbs384_entry]);
@@ -3237,7 +3356,7 @@ mod tests {
             uefi_dbx: &dbx_tbs384,
         };
         assert_eq!(
-            verify_pe_image(&acpi, &store_revoked_384, CiPolicy::Strict),
+            verify_pe_image(&acpi, &store_revoked_384, CiPolicy::UefiSecureBoot),
             Err(CiError::Revoked)
         );
 
@@ -3250,7 +3369,7 @@ mod tests {
             uefi_dbx: &dbx_tbs512,
         };
         assert_eq!(
-            verify_pe_image(&acpi, &store_revoked_512, CiPolicy::Strict),
+            verify_pe_image(&acpi, &store_revoked_512, CiPolicy::UefiSecureBoot),
             Err(CiError::Revoked)
         );
     }
@@ -3334,7 +3453,8 @@ mod tests {
             Err(CiError::UntrustedChain)
         );
 
-        // Explicitly pinning the cert in UEFI `db` is accepted as `UefiDbAnchor`
+        // Explicitly pinning the cert in UEFI `db` is rejected under `Strict`
+        // (kernel drivers) and accepted as `UefiDbAnchor` under `UefiSecureBoot`
         // unless revoked in `dbx`.
         let db = build_efi_sig_list(
             &EFI_CERT_X509_GUID,
@@ -3354,6 +3474,17 @@ mod tests {
                 CiPolicy::Strict,
                 &mut rsa_budget
             ),
+            Err(CiError::UntrustedChain)
+        );
+        assert_eq!(
+            verify_cert_chain(
+                &root,
+                &bag,
+                0,
+                &pinned_store,
+                CiPolicy::UefiSecureBoot,
+                &mut rsa_budget
+            ),
             Ok(VerifiedBy::UefiDbAnchor)
         );
         let revoked_store = TrustStore {
@@ -3367,11 +3498,152 @@ mod tests {
                 &bag,
                 0,
                 &revoked_store,
-                CiPolicy::Strict,
+                CiPolicy::UefiSecureBoot,
                 &mut rsa_budget
             ),
             Err(CiError::Revoked)
         );
+    }
+
+    #[test]
+    fn strict_rejects_code_signing_only_eku_and_budget_exhaustion_is_hard_error() {
+        // Synthetic leaf with ONLY `id-kp-codeSigning` (no Windows System / WHQL EKU):
+        // must fail `Strict` even if RSA budget is ample, while `UefiSecureBoot`
+        // proceeds past leaf constraints to anchor check.
+        let leaf_der = build_synthetic_x509(Some(&[TAG_NULL, 0x00]), false);
+        let mut leaf = parse_x509(&leaf_der).unwrap();
+        leaf.has_eku = true;
+        leaf.eku_code_signing = true;
+        leaf.eku_kernel_driver = false;
+        let store = TrustStore::builtin_microsoft();
+        let bag = [None; MAX_BAG_CERTS];
+        let mut budget = MAX_RSA_OPS;
+        assert_eq!(
+            verify_cert_chain(&leaf, &bag, 0, &store, CiPolicy::Strict, &mut budget),
+            Err(CiError::UntrustedChain)
+        );
+
+        // Exhausted RSA budget on a subject-matching candidate MUST return
+        // `BudgetExceeded` (never silently treated as non-match / `TestSigned`!).
+        let root = parse_x509(crate::ci_roots::MS_ROOT_CA_2010_DER).unwrap();
+        let mut fake_child = root;
+        fake_child.der = &leaf_der; // distinct DER, same issuer_raw == root.subject_raw
+        let mut bag_with_root = [None; MAX_BAG_CERTS];
+        bag_with_root[0] = Some(root);
+        let mut zero_budget = 0usize;
+        let dbx_dummy = build_efi_sig_list(&EFI_CERT_SHA256_GUID, &[&[0x11u8; 32]]);
+        let test_store = TrustStore {
+            builtin_roots: &[],
+            uefi_db: &[],
+            uefi_dbx: &dbx_dummy,
+        };
+        assert_eq!(
+            verify_cert_chain(
+                &fake_child,
+                &bag_with_root,
+                1,
+                &test_store,
+                CiPolicy::TestSigning,
+                &mut zero_budget
+            ),
+            Err(CiError::BudgetExceeded)
+        );
+    }
+
+    #[test]
+    fn spc_indirect_data_requires_pe_image_data_oid() {
+        let digest = [0x22u8; 32];
+        let build_spc = |data_oid: &[u8]| -> Vec<u8> {
+            let attr = der_tlv(TAG_SEQUENCE, &der_tlv(TAG_OID, data_oid));
+            let mut alg = der_tlv(TAG_OID, OID_SHA256);
+            alg.extend_from_slice(&[TAG_NULL, 0x00]);
+            let mut di = der_tlv(TAG_SEQUENCE, &alg);
+            di.extend_from_slice(&der_tlv(TAG_OCTET_STRING, &digest));
+            let mut body = attr;
+            body.extend_from_slice(&der_tlv(TAG_SEQUENCE, &di));
+            body
+        };
+        let good = build_spc(OID_SPC_PE_IMAGE_DATA);
+        assert_eq!(
+            parse_spc_indirect_data(&good),
+            Ok((HashAlg::Sha256, digest.as_slice()))
+        );
+        // Wrong SIP type OID (e.g. `1.3.6.1.4.1.311.2.1.25` SpcCabImageData) rejected!
+        let bad = build_spc(&[0x2b, 0x06, 0x01, 0x04, 0x01, 0x82, 0x37, 0x02, 0x01, 0x19]);
+        assert_eq!(parse_spc_indirect_data(&bad), Err(CiError::MalformedPkcs7));
+    }
+
+    #[test]
+    fn x509_rejects_non_canonical_der_defaults_and_duplicate_extensions() {
+        let alg_sha256_rsa_null = {
+            let mut inner = der_tlv(TAG_OID, OID_SHA256_WITH_RSA);
+            inner.extend_from_slice(&[TAG_NULL, 0x00]);
+            der_tlv(TAG_SEQUENCE, &inner)
+        };
+        let wrap_cert = |version_tlv: Option<Vec<u8>>, exts_items: &[Vec<u8>]| -> Vec<u8> {
+            let mut tbs = Vec::new();
+            if let Some(v) = version_tlv {
+                tbs.extend_from_slice(&v);
+            }
+            tbs.extend_from_slice(&der_tlv(TAG_INTEGER, &[0x01]));
+            tbs.extend_from_slice(&alg_sha256_rsa_null);
+            let name = der_tlv(TAG_SEQUENCE, &[]);
+            tbs.extend_from_slice(&name);
+            let mut val = der_tlv(0x17, b"260101000000Z");
+            val.extend_from_slice(&der_tlv(0x17, b"300101000000Z"));
+            tbs.extend_from_slice(&der_tlv(TAG_SEQUENCE, &val));
+            tbs.extend_from_slice(&name);
+            let mut spki = der_tlv(TAG_SEQUENCE, &der_tlv(TAG_OID, &[0x2a, 0x03]));
+            spki.extend_from_slice(&der_tlv(TAG_BIT_STRING, &[0x00, 0x01]));
+            tbs.extend_from_slice(&der_tlv(TAG_SEQUENCE, &spki));
+            if !exts_items.is_empty() {
+                let mut exts_body = Vec::new();
+                for e in exts_items {
+                    exts_body.extend_from_slice(e);
+                }
+                tbs.extend_from_slice(&der_tlv(0xa3, &der_tlv(TAG_SEQUENCE, &exts_body)));
+            }
+            let mut cert = der_tlv(TAG_SEQUENCE, &tbs);
+            cert.extend_from_slice(&alg_sha256_rsa_null);
+            cert.extend_from_slice(&der_tlv(TAG_BIT_STRING, &[0x00, 0xaa]));
+            der_tlv(TAG_SEQUENCE, &cert)
+        };
+        let v3 = || Some(der_tlv(0xa0, &der_tlv(TAG_INTEGER, &[0x02])));
+
+        // 1. Explicit version 0 (v1 is DEFAULT) -> rejected.
+        let explicit_v1 = wrap_cert(Some(der_tlv(0xa0, &der_tlv(TAG_INTEGER, &[0x00]))), &[]);
+        assert_eq!(parse_x509(&explicit_v1).err(), Some(CiError::MalformedX509));
+
+        // 2. Explicit critical=FALSE on extension -> rejected.
+        let mut ext_false_crit = der_tlv(TAG_OID, &[0x88, 0x37, 0x01]);
+        ext_false_crit.extend_from_slice(&der_tlv(TAG_BOOLEAN, &[0x00]));
+        ext_false_crit.extend_from_slice(&der_tlv(TAG_OCTET_STRING, &[0x05, 0x00]));
+        let c_false_crit = wrap_cert(v3(), &[der_tlv(TAG_SEQUENCE, &ext_false_crit)]);
+        assert_eq!(
+            parse_x509(&c_false_crit).err(),
+            Some(CiError::MalformedX509)
+        );
+
+        // 3. Explicit BasicConstraints cA=FALSE -> rejected.
+        let bc_false = der_tlv(TAG_SEQUENCE, &der_tlv(TAG_BOOLEAN, &[0x00]));
+        let mut ext_bc_false = der_tlv(TAG_OID, OID_EXT_BASIC_CONSTRAINTS);
+        ext_bc_false.extend_from_slice(&der_tlv(TAG_OCTET_STRING, &bc_false));
+        let c_bc_false = wrap_cert(v3(), &[der_tlv(TAG_SEQUENCE, &ext_bc_false)]);
+        assert_eq!(parse_x509(&c_bc_false).err(), Some(CiError::MalformedX509));
+
+        // 4. BasicConstraints pathLenConstraint without cA=TRUE -> rejected.
+        let bc_pl_no_ca = der_tlv(TAG_SEQUENCE, &der_tlv(TAG_INTEGER, &[0x00]));
+        let mut ext_bc_pl = der_tlv(TAG_OID, OID_EXT_BASIC_CONSTRAINTS);
+        ext_bc_pl.extend_from_slice(&der_tlv(TAG_OCTET_STRING, &bc_pl_no_ca));
+        let c_bc_pl = wrap_cert(v3(), &[der_tlv(TAG_SEQUENCE, &ext_bc_pl)]);
+        assert_eq!(parse_x509(&c_bc_pl).err(), Some(CiError::MalformedX509));
+
+        // 5. Duplicate unrecognized extension OID -> rejected.
+        let mut ext_u = der_tlv(TAG_OID, &[0x88, 0x37, 0x01]);
+        ext_u.extend_from_slice(&der_tlv(TAG_OCTET_STRING, &[0x05, 0x00]));
+        let ext_u_seq = der_tlv(TAG_SEQUENCE, &ext_u);
+        let c_dup = wrap_cert(v3(), &[ext_u_seq.clone(), ext_u_seq]);
+        assert_eq!(parse_x509(&c_dup).err(), Some(CiError::MalformedX509));
     }
 
     #[test]
@@ -3409,7 +3681,7 @@ mod tests {
             uefi_db: &db384,
             uefi_dbx: &[],
         };
-        let v384 = verify_pe_image(&pe, &store384, CiPolicy::Strict).unwrap();
+        let v384 = verify_pe_image(&pe, &store384, CiPolicy::UefiSecureBoot).unwrap();
         assert_eq!(v384.by, VerifiedBy::UefiDbHash);
         assert_eq!(v384.alg, HashAlg::Sha384);
 
@@ -3419,7 +3691,7 @@ mod tests {
             uefi_dbx: &db384,
         };
         assert_eq!(
-            verify_pe_image(&pe, &store384_rev, CiPolicy::Strict),
+            verify_pe_image(&pe, &store384_rev, CiPolicy::UefiSecureBoot),
             Err(CiError::Revoked)
         );
 
@@ -3430,7 +3702,7 @@ mod tests {
             uefi_db: &db512,
             uefi_dbx: &[],
         };
-        let v512 = verify_pe_image(&pe, &store512, CiPolicy::Strict).unwrap();
+        let v512 = verify_pe_image(&pe, &store512, CiPolicy::UefiSecureBoot).unwrap();
         assert_eq!(v512.by, VerifiedBy::UefiDbHash);
         assert_eq!(v512.alg, HashAlg::Sha512);
 
@@ -3440,7 +3712,7 @@ mod tests {
             uefi_dbx: &db512,
         };
         assert_eq!(
-            verify_pe_image(&pe, &store512_rev, CiPolicy::Strict),
+            verify_pe_image(&pe, &store512_rev, CiPolicy::UefiSecureBoot),
             Err(CiError::Revoked)
         );
     }

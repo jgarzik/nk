@@ -177,6 +177,8 @@ fn verify_ci() -> Result<(), &'static str> {
         }
     }
 
+    // UEFI `db` SHA-256 allowlist must NOT accept unsigned kernel drivers under
+    // `Strict`, MUST accept under `UefiSecureBoot`, and `dbx` MUST override `db`.
     let pe_hash = pe_authenticode_sha256(&unsigned_pe)
         .map_err(|_| "pe_authenticode_sha256 failed on synthetic PE")?;
     let db = build_efi_sha256_list(&pe_hash);
@@ -185,16 +187,20 @@ fn verify_ci() -> Result<(), &'static str> {
         uefi_db: &db,
         uefi_dbx: &[],
     };
-    match verify_pe_image(&unsigned_pe, &db_store, CiPolicy::Strict) {
+    if verify_pe_image(&unsigned_pe, &db_store, CiPolicy::Strict) != Err(CiError::Unsigned) {
+        return Err("Strict kernel policy must not allowlist unsigned driver via UEFI db");
+    }
+    match verify_pe_image(&unsigned_pe, &db_store, CiPolicy::UefiSecureBoot) {
         Ok(v) if v.by == VerifiedBy::UefiDbHash && v.pe_sha256 == pe_hash => {}
-        _ => return Err("UEFI db SHA-256 allowlist failed to accept matching PE"),
+        _ => return Err("UEFI db SHA-256 allowlist failed under UefiSecureBoot"),
     }
     let dbx_store = TrustStore {
         builtin_roots: store.builtin_roots,
         uefi_db: &db,
         uefi_dbx: &db,
     };
-    if verify_pe_image(&unsigned_pe, &dbx_store, CiPolicy::Strict) != Err(CiError::Revoked) {
+    if verify_pe_image(&unsigned_pe, &dbx_store, CiPolicy::UefiSecureBoot) != Err(CiError::Revoked)
+    {
         return Err("UEFI dbx SHA-256 revocation did not override db allowlist");
     }
 
