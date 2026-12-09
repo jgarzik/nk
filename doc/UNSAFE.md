@@ -139,6 +139,7 @@ points to the design document that holds the mechanism.
    `executive::resource::ResourceGuard` (requiring a `&CriticalRegionGuard`
    witness), `executive::pushlock::PushLockExclusiveGuard`,
    `alpc::port::ReadyWake` (wake-first `Drop` guard),
+   `pnp::engine::{QueryStopGuard, QueryRemoveGuard, LockGuard}`,
    `rtl::hashtable::Chunk`,
    `syscall::capture::{DeferredUserOut, DeferredIosb, DeferredUserRange}`), or
    typestates (`boot::efi::{Boot, Runtime}`) over manual acquire/release pairs.

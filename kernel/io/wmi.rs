@@ -1,6 +1,5 @@
-//! WMI, with no consumer: devices register as data providers, are asked
-//! for their registration as Windows asks, and after that nothing ever
-//! asks them anything. Events they fire are taken and dropped.
+//! WMI device registration, GUID tracking, and IRP_MJ_SYSTEM_CONTROL query
+//! delivery (`IoWMIRegistrationControl`, `IoWMI*`, `IoWMIWriteEvent`).
 //!
 //! The bookkeeping is `nk_tracing::wmi::Registry`, under one lock. The
 //! registration request is sent from a system worker thread through the
@@ -148,18 +147,18 @@ fn ask(device: &ObRef<DEVICE_OBJECT>, update: bool) {
             continue;
         }
         if nt_success(status)
-            && let Some(pdos) = rules::registration_pdos(&reply, minor == IRP_MN_REGINFO_EX)
+            && let Some((pdos, guids)) =
+                rules::parse_registration(&reply, minor == IRP_MN_REGINFO_EX)
         {
             // The driver referenced each physical device object for
             // WMI, which keeps only the names of the data blocks: the
             // references go back.
             for pdo in pdos {
-                // SAFETY: adopts and drops an object reference the driver took on WMI's behalf.
+                // SAFETY: `parse_registration` filtered out null pointers; adopts
+                // and drops an object reference the driver took on WMI's behalf.
                 drop(unsafe { object::object::ObRef::adopt(pdo as *mut u8) });
             }
-            if let Some(guids) = rules::registration_guids(&reply) {
-                WMI.lock().registry.set_guids(device.as_ptr().addr(), guids);
-            }
+            WMI.lock().registry.set_guids(device.as_ptr().addr(), guids);
         }
         return;
     }

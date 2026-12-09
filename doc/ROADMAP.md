@@ -16,7 +16,7 @@ Both a flat-boot FAT32 Windows PE volume ([Microsoft's flat-boot layout](https:/
 
 ```mermaid
 flowchart LR
-    NOW["Proven Today<br/>Phases 0–12 + 11b QEMU<br/>(FAT32, NTFS, Net, Win32, Flat &amp; boot.wim WinPE)"] --> P13["Phase 13<br/>Full Windows Boot &amp;<br/>Expanded PnP / CLFS KTM"]
+    NOW["Proven Today<br/>Phases 0–12 + 11b QEMU<br/>(FAT32, NTFS, Net, Win32, Flat &amp; boot.wim WinPE)"] --> P13["Phase 13<br/>Full Windows Boot &amp;<br/>CLFS-Native KTM"]
     NOW --> H1["Track H1<br/>Bare-Metal OptiPlex 3020<br/>(Real ACPI, PCI, AHCI, Realtek NIC)"]
     H1 --> H2["Track H2<br/>Second PC (AMD / NVMe)"]
     P13 & H2 --> P14["Phase 14<br/>Production Security &amp;<br/>Hardware Hardening"]
@@ -25,7 +25,7 @@ flowchart LR
 | Phase | Scope (What NK Gains) | Measurable Proof (Unmodified Binaries) |
 | --- | --- | --- |
 | **11b — Realtek NIC on OptiPlex** | Realtek NDIS miniport on physical Dell OptiPlex 3020 SFF (QEMU untouched `boot.wim` RAM-disk boot with `ramdisk.sys` + `ntfs.sys` + `fltmgr.sys` + `wimfsf.sys` + `fbwf.sys` + `wpeinit` + live DHCP/`ping` is proven via `x86_64-winpe-wim`) | Untouched `boot.wim` boots to `X:\windows\system32>` with live networking on OptiPlex |
-| **13 — Full Windows boot & PnP depth** | Normal NTFS system-volume boot to interactive logon; PnP eject/stop/rebalance (driver install via `DrvInst` + `NetSetupSvc` + `PiCMQueryRemove` + `Dev\Query` already runs in WinPE); KTM log records interleaved natively in `clfs.sys` BLF logs | Controlled Windows 10 install reaches logon; previously unseen supported hardware installs via Windows PnP |
+| **13 — Full Windows boot & CLFS KTM** | Normal NTFS system-volume boot to interactive logon; KTM log records interleaved natively in `clfs.sys` BLF logs (PnP stop, dynamic resource rebalance including PCI bridge-window expansion, and full eject/removal closures are proven via `x86_64-pnp-rebalance-eject`, `x86_64-pnp-pci-rebalance`, and `aarch64-pnp-rebalance-eject`; driver install via `DrvInst` + `NetSetupSvc` + `PiCMQueryRemove` + `Dev\Query` runs in WinPE) | Controlled Windows 10 install reaches logon; KTM records interleave natively in `clfs.sys` BLF logs |
 | **14 — Production security & hardening** | VT-d Interrupt Remapping (IRTE) and production hardware hardening (Code Integrity & UEFI Secure Boot are proven via `x86_64-ci` / `aarch64-ci`, Intel VT-d + ARM SMMUv3 strict per-device DMA remapping via `x86_64-iommu*` / `aarch64-iommu`, and multi-group >64 CPU processor groups via `x86_64-multigroup` / `aarch64-multigroup` / `x86_64-smp68`) | Hardened boot across Intel and AMD PCs (`H2`) without hardware-specific NK patches |
 
 ### Parallel Bare-Metal Track (Decoupled from Phase 11)

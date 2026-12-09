@@ -248,65 +248,83 @@ unsafe fn answer(request: *mut IRP, block: usize) -> NTSTATUS {
 /// # Safety
 /// `request` is a Plug and Play IRP at the child's location.
 unsafe fn child_pnp(device: *mut DEVICE_OBJECT, request: *mut IRP) -> NTSTATUS {
-    // SAFETY: per the contract.
-    unsafe {
-        let number = (*extension(device)).number;
-        let location = (*request).CurrentStackLocation;
-        let parameters = (*location).Parameters;
-        match (*location).MinorFunction {
-            IRP_MN_QUERY_ID => {
-                let text = match parameters[0] as u32 {
-                    BUS_QUERY_DEVICE_ID => wide(DEVICE_ID),
-                    // The third child's would name a key below another
-                    // device's: not an instance identifier.
-                    BUS_QUERY_INSTANCE_ID if number == 3 => wide("1\\Control"),
-                    BUS_QUERY_INSTANCE_ID => wide(&format!("{number}")),
-                    BUS_QUERY_HARDWARE_IDS => wide(HARDWARE_IDS),
-                    BUS_QUERY_COMPATIBLE_IDS => wide(COMPATIBLE_IDS),
-                    _ => return complete_unchanged(request),
-                };
-                answer(request, pool_string(&text))
-            }
-            IRP_MN_QUERY_DEVICE_TEXT => {
-                let text = match parameters[0] as u32 {
-                    DEVICE_TEXT_DESCRIPTION => wide(DESCRIPTION),
-                    DEVICE_TEXT_LOCATION_INFORMATION => wide(LOCATION),
-                    _ => return complete_unchanged(request),
-                };
-                answer(request, pool_string(&text))
-            }
-            IRP_MN_QUERY_CAPABILITIES => {
-                let capabilities = parameters[0] as *mut DEVICE_CAPABILITIES;
+    let (number, minor, parameters) = {
+        // SAFETY: `device` is a test child PDO and `request` is a live PnP IRP.
+        unsafe {
+            let number = (*extension(device)).number;
+            let location = (*request).CurrentStackLocation;
+            (number, (*location).MinorFunction, (*location).Parameters)
+        }
+    };
+    match minor {
+        IRP_MN_QUERY_ID => {
+            let text = match parameters[0] as u32 {
+                BUS_QUERY_DEVICE_ID => wide(DEVICE_ID),
+                // The third child's would name a key below another
+                // device's: not an instance identifier.
+                BUS_QUERY_INSTANCE_ID if number == 3 => wide("1\\Control"),
+                BUS_QUERY_INSTANCE_ID => wide(&format!("{number}")),
+                BUS_QUERY_HARDWARE_IDS => wide(HARDWARE_IDS),
+                BUS_QUERY_COMPATIBLE_IDS => wide(COMPATIBLE_IDS),
+                // SAFETY: `request` is a live IRP.
+                _ => return unsafe { complete_unchanged(request) },
+            };
+            // SAFETY: `request` is a live IRP.
+            unsafe { answer(request, pool_string(&text)) }
+        }
+        IRP_MN_QUERY_DEVICE_TEXT => {
+            let text = match parameters[0] as u32 {
+                DEVICE_TEXT_DESCRIPTION => wide(DESCRIPTION),
+                DEVICE_TEXT_LOCATION_INFORMATION => wide(LOCATION),
+                // SAFETY: `request` is a live IRP.
+                _ => return unsafe { complete_unchanged(request) },
+            };
+            // SAFETY: `request` is a live IRP.
+            unsafe { answer(request, pool_string(&text)) }
+        }
+        IRP_MN_QUERY_CAPABILITIES => {
+            let capabilities = parameters[0] as *mut DEVICE_CAPABILITIES;
+            // SAFETY: `capabilities` is writable per `IRP_MN_QUERY_CAPABILITIES`.
+            unsafe {
                 (&raw mut (*capabilities).Flags).write(DEVICE_CAPABILITY_SILENT_INSTALL);
                 (&raw mut (*capabilities).Address).write(number);
                 complete(request, STATUS_SUCCESS, 0)
             }
-            IRP_MN_QUERY_RESOURCE_REQUIREMENTS => {
-                let bytes = child_requirements(number, settings_installed(device)).to_bytes();
-                let block = crate::memory::pool::alloc(bytes.len(), pnp::TAG);
+        }
+        IRP_MN_QUERY_RESOURCE_REQUIREMENTS => {
+            let installed = settings_installed(device);
+            let bytes = child_requirements(number, installed).to_bytes();
+            let block = crate::memory::pool::alloc(bytes.len(), pnp::TAG);
+            // SAFETY: `block` is either null or sized for `bytes.len()`.
+            unsafe {
                 if !block.is_null() {
                     block.copy_from_nonoverlapping(bytes.as_ptr(), bytes.len());
                 }
                 answer(request, block as usize)
             }
-            IRP_MN_START_DEVICE => complete(request, STATUS_SUCCESS, 0),
-            IRP_MN_SURPRISE_REMOVAL => complete(request, STATUS_SUCCESS, 0),
-            IRP_MN_QUERY_DEVICE_RELATIONS if parameters[0] as u32 == TARGET_DEVICE_RELATION => {
-                // `relations_of_raw` references each reported device for the caller.
-                answer(request, relations_of_raw(&[device]))
-            }
-            IRP_MN_REMOVE_DEVICE => {
-                // A device the bus no longer has goes for good.
-                let gone = PRESENT.load(Ordering::Acquire) < number;
-                let status = complete(request, STATUS_SUCCESS, 0);
-                if gone {
-                    CHILDREN[number as usize - 1].store(core::ptr::null_mut(), Ordering::Release);
-                    device::IoDeleteDevice(device);
-                }
-                status
-            }
-            _ => complete_unchanged(request),
         }
+        // SAFETY: `request` is a live IRP.
+        IRP_MN_START_DEVICE | IRP_MN_SURPRISE_REMOVAL => unsafe {
+            complete(request, STATUS_SUCCESS, 0)
+        },
+        IRP_MN_QUERY_DEVICE_RELATIONS if parameters[0] as u32 == TARGET_DEVICE_RELATION => {
+            // SAFETY: `relations_of_raw` references each reported device for the caller.
+            unsafe { answer(request, relations_of_raw(&[device])) }
+        }
+        IRP_MN_REMOVE_DEVICE => {
+            // A device the bus no longer has goes for good.
+            let gone = PRESENT.load(Ordering::Acquire) < number;
+            // SAFETY: `request` is a live IRP.
+            let status = unsafe { complete(request, STATUS_SUCCESS, 0) };
+            if gone {
+                CHILDREN[number as usize - 1].store(core::ptr::null_mut(), Ordering::Release);
+                // SAFETY: `device` is no longer present on the bus.
+                unsafe { device::IoDeleteDevice(device) };
+            }
+            status
+        }
+        // SAFETY: `request` is a live IRP.
+        _ => unsafe { complete_unchanged(request) },
     }
 }
 
@@ -371,59 +389,87 @@ unsafe extern "C" fn dispatch_file(device: *mut DEVICE_OBJECT, request: *mut IRP
 /// # Safety
 /// Called as a dispatch routine.
 unsafe extern "C" fn dispatch(device: *mut DEVICE_OBJECT, request: *mut IRP) -> NTSTATUS {
-    // SAFETY: a live request at the location of a device of the test's.
-    unsafe {
-        let own = extension(device);
-        let location = (*request).CurrentStackLocation;
-        let minor = (*location).MinorFunction;
-        let parameters = (*location).Parameters;
-        let lower = (*own).lower;
-        match (*own).role {
-            Role::Child => child_pnp(device, request),
-            Role::BusFunction => {
-                if minor == IRP_MN_QUERY_DEVICE_RELATIONS && parameters[0] as u32 == BUS_RELATIONS {
-                    let present = PRESENT.load(Ordering::Acquire) as usize;
-                    let children: Vec<*mut DEVICE_OBJECT> = CHILDREN[..present]
-                        .iter()
-                        .map(|child| child.load(Ordering::Acquire))
-                        .collect();
-                    match relations_of_raw(&children) {
-                        0 => return complete(request, STATUS_INSUFFICIENT_RESOURCES, 0),
-                        list => {
-                            (*request).IoStatus.Status = STATUS_SUCCESS;
-                            (*request).IoStatus.Information = list;
-                        }
-                    }
+    let (role, number, lower, minor, parameters) = {
+        // SAFETY: a live request at the location of a device of the test's.
+        unsafe {
+            let own = extension(device);
+            let location = (*request).CurrentStackLocation;
+            (
+                (*own).role,
+                (*own).number,
+                (*own).lower,
+                (*location).MinorFunction,
+                (*location).Parameters,
+            )
+        }
+    };
+    match role {
+        // SAFETY: live child PDO and PnP request.
+        Role::Child => unsafe { child_pnp(device, request) },
+        Role::BusFunction => {
+            if minor == IRP_MN_QUERY_DEVICE_RELATIONS && parameters[0] as u32 == BUS_RELATIONS {
+                let present = PRESENT.load(Ordering::Acquire) as usize;
+                let children: Vec<*mut DEVICE_OBJECT> = CHILDREN[..present]
+                    .iter()
+                    .map(|child| child.load(Ordering::Acquire))
+                    .collect();
+                // SAFETY: `children` are live test child PDOs.
+                let list = unsafe { relations_of_raw(&children) };
+                if list == 0 {
+                    // SAFETY: live IRP.
+                    return unsafe { complete(request, STATUS_INSUFFICIENT_RESOURCES, 0) };
                 }
-                pass_down(lower, request)
+                // SAFETY: live IRP.
+                unsafe {
+                    (*request).IoStatus.Status = STATUS_SUCCESS;
+                    (*request).IoStatus.Information = list;
+                }
             }
-            Role::Layer => {
-                if minor == IRP_MN_START_DEVICE && (*own).number == 2 {
-                    let child = crate::object::object::ObRef::adopt(
-                        device::IoGetDeviceAttachmentBaseRef(device).cast(),
-                    );
-                    let number = (*extension(child.cast())).number;
-                    drop(child);
-                    if number == FAILING.load(Ordering::Acquire) {
-                        return complete(request, STATUS_DEVICE_NOT_READY, 0);
+            // SAFETY: passing down to `lower`.
+            unsafe { pass_down(lower, request) }
+        }
+        Role::Layer => {
+            if minor == IRP_MN_START_DEVICE && number == 2 {
+                let child_num = {
+                    // SAFETY: live attached device stack.
+                    unsafe {
+                        let child = crate::object::object::ObRef::adopt(
+                            device::IoGetDeviceAttachmentBaseRef(device).cast(),
+                        );
+                        (*extension(child.cast())).number
                     }
+                };
+                if child_num == FAILING.load(Ordering::Acquire) {
+                    // SAFETY: live IRP.
+                    return unsafe { complete(request, STATUS_DEVICE_NOT_READY, 0) };
+                }
+                // SAFETY: `parameters` from `IRP_MN_START_DEVICE`.
+                unsafe {
                     record_start(parameters);
                     (*request).IoStatus.Status = STATUS_SUCCESS;
                 }
-                if minor == IRP_MN_QUERY_PNP_DEVICE_STATE && (*own).number == 2 {
+            }
+            if minor == IRP_MN_QUERY_PNP_DEVICE_STATE && number == 2 {
+                let st = DEVICE_STATE.load(Ordering::Acquire) as usize;
+                // SAFETY: live IRP.
+                unsafe {
                     (*request).IoStatus.Status = STATUS_SUCCESS;
-                    (*request).IoStatus.Information = DEVICE_STATE.load(Ordering::Acquire) as usize;
+                    (*request).IoStatus.Information = st;
                 }
-                if minor == IRP_MN_REMOVE_DEVICE {
-                    REMOVED.fetch_add(1, Ordering::AcqRel);
+            }
+            if minor == IRP_MN_REMOVE_DEVICE {
+                REMOVED.fetch_add(1, Ordering::AcqRel);
+                // SAFETY: live IRP and attached layer device being torn down.
+                return unsafe {
                     (*request).IoStatus.Status = STATUS_SUCCESS;
                     let status = pass_down(lower, request);
                     device::IoDetachDevice(lower);
                     device::IoDeleteDevice(device);
-                    return status;
-                }
-                pass_down(lower, request)
+                    status
+                };
             }
+            // SAFETY: passing down to `lower`.
+            unsafe { pass_down(lower, request) }
         }
     }
 }
@@ -1052,27 +1098,35 @@ unsafe extern "C" fn notified(
     structure: *const DEVICE_INTERFACE_CHANGE_NOTIFICATION,
     context: usize,
 ) -> NTSTATUS {
-    // SAFETY: the structure of an interface change, valid during the
-    // call; the expected name is the test's, set before any call.
-    unsafe {
-        let name = crate::rtl::copy_unicode((*structure).SymbolicLinkName);
-        let expected = &*EXPECTED_LINK.load(Ordering::Acquire);
-        let class = ids::guid_from_text(CLASS);
-        if context != NOTIFY_CONTEXT
-            || name != *expected
-            || (*structure).Version != 1
-            || usize::from((*structure).Size) != size_of::<DEVICE_INTERFACE_CHANGE_NOTIFICATION>()
-            || Some((*structure).InterfaceClassGuid) != class
-            || crate::kcore::irql::current() != 0
-        {
-            NOTIFIED_WRONG.fetch_add(1, Ordering::AcqRel);
+    let (name, expected, version, size, guid, event) = {
+        // SAFETY: the structure of an interface change, valid during the
+        // call; the expected name is the test's, set before any call.
+        unsafe {
+            (
+                crate::rtl::copy_unicode((*structure).SymbolicLinkName),
+                (*EXPECTED_LINK.load(Ordering::Acquire)).clone(),
+                (*structure).Version,
+                (*structure).Size,
+                (*structure).InterfaceClassGuid,
+                (*structure).Event,
+            )
         }
-        match (*structure).Event {
-            GUID_DEVICE_INTERFACE_ARRIVAL => ARRIVALS.fetch_add(1, Ordering::AcqRel),
-            GUID_DEVICE_INTERFACE_REMOVAL => REMOVALS.fetch_add(1, Ordering::AcqRel),
-            _ => NOTIFIED_WRONG.fetch_add(1, Ordering::AcqRel),
-        };
+    };
+    let class = ids::guid_from_text(CLASS);
+    if context != NOTIFY_CONTEXT
+        || name != expected
+        || version != 1
+        || usize::from(size) != size_of::<DEVICE_INTERFACE_CHANGE_NOTIFICATION>()
+        || Some(guid) != class
+        || crate::kcore::irql::current() != 0
+    {
+        NOTIFIED_WRONG.fetch_add(1, Ordering::AcqRel);
     }
+    match event {
+        GUID_DEVICE_INTERFACE_ARRIVAL => ARRIVALS.fetch_add(1, Ordering::AcqRel),
+        GUID_DEVICE_INTERFACE_REMOVAL => REMOVALS.fetch_add(1, Ordering::AcqRel),
+        _ => NOTIFIED_WRONG.fetch_add(1, Ordering::AcqRel),
+    };
     STATUS_SUCCESS
 }
 
@@ -1793,21 +1847,20 @@ fn run(r: &mut Report, _: &BootInfo) {
             return Err("multi-node device with no recorded node did not return STATUS_NOT_FOUND");
         }
         // SAFETY: live device objects of the test's, and a number to write.
-        unsafe {
-            if pnp::export::IoGetDeviceNumaNode(bench.function, &raw mut numa)
-                != STATUS_INVALID_PARAMETER
-            {
-                return Err("a function device object was given a node");
-            }
-            // Nothing changed: the device stays.
-            pnp::export::IoInvalidateDeviceState(first);
-            pnp::settle();
-            if child(1).is_none_or(|node| node.state() != State::Started) {
-                return Err("a device whose state is unchanged did not stay started");
-            }
-            DEVICE_STATE.store(query::PNP_DEVICE_FAILED, Ordering::Release);
-            pnp::export::IoInvalidateDeviceState(first);
+        let bad_fn = unsafe { pnp::export::IoGetDeviceNumaNode(bench.function, &raw mut numa) };
+        if bad_fn != STATUS_INVALID_PARAMETER {
+            return Err("a function device object was given a node");
         }
+        // Nothing changed: the device stays.
+        // SAFETY: `first` is a live test child PDO.
+        unsafe { pnp::export::IoInvalidateDeviceState(first) };
+        pnp::settle();
+        if child(1).is_none_or(|node| node.state() != State::Started) {
+            return Err("a device whose state is unchanged did not stay started");
+        }
+        DEVICE_STATE.store(query::PNP_DEVICE_FAILED, Ordering::Release);
+        // SAFETY: `first` is a live test child PDO.
+        unsafe { pnp::export::IoInvalidateDeviceState(first) };
         pnp::settle();
         let found = child(1).ok_or("the first child has no node")?;
         if found.state() != State::Failed || found.problem != node::CM_PROB_FAILED_POST_START {

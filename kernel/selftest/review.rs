@@ -2846,17 +2846,31 @@ fn etw_trace_control() -> Result<(), &'static str> {
     let mut out = [0u8; 0xB0 + 24];
     reset_out(&mut out);
 
-    // SAFETY: local kernel buffers.
-    let st_start = unsafe {
-        NtTraceControl(
-            1,
-            buf.as_ptr().cast(),
-            total,
-            out.as_mut_ptr().cast(),
-            total,
-            &raw mut ret_len,
-        )
+    let ctrl = |op: u32, inp: &[u8], outp: &mut [u8], rl: &mut u32| -> nk_ntabi::status::NTSTATUS {
+        let in_ptr = if inp.is_empty() {
+            core::ptr::null()
+        } else {
+            inp.as_ptr().cast()
+        };
+        let out_ptr = if outp.is_empty() {
+            core::ptr::null_mut()
+        } else {
+            outp.as_mut_ptr().cast()
+        };
+        // SAFETY: `inp` and `outp` are live kernel slices of their stated lengths.
+        unsafe {
+            NtTraceControl(
+                op,
+                in_ptr,
+                inp.len() as u32,
+                out_ptr,
+                outp.len() as u32,
+                &raw mut *rl,
+            )
+        }
     };
+
+    let st_start = ctrl(1, &buf, &mut out, &mut ret_len);
     if st_start != STATUS_SUCCESS {
         return Err("NtTraceControl(StartLogger) failed");
     }
@@ -2865,36 +2879,26 @@ fn etw_trace_control() -> Result<(), &'static str> {
     // Duplicate session name must collide while active.
     let mut dup_out = [0u8; 0xB0 + 24];
     reset_out(&mut dup_out);
-    // SAFETY: local kernel buffers.
-    let st_dup = unsafe {
-        NtTraceControl(
-            1,
-            buf.as_ptr().cast(),
-            total,
-            dup_out.as_mut_ptr().cast(),
-            total,
-            &raw mut ret_len,
-        )
-    };
+    let st_dup = ctrl(1, &buf, &mut dup_out, &mut ret_len);
+
+    // UpdateLogger (op=4) and FlushLogger (op=5) must succeed on the active session.
+    reset_out(&mut out);
+    let st_update = ctrl(4, &buf, &mut out, &mut ret_len);
+    reset_out(&mut out);
+    let st_flush = ctrl(5, &buf, &mut out, &mut ret_len);
+    if st_update != STATUS_SUCCESS || st_flush != STATUS_SUCCESS {
+        let _ = ctrl(2, &buf, &mut out, &mut ret_len);
+        return Err("NtTraceControl(UpdateLogger/FlushLogger) failed");
+    }
 
     // Clear `out` before `QueryLogger` so we verify fresh output and matching logger ID.
     reset_out(&mut out);
-    // SAFETY: local kernel buffers.
-    let st_query = unsafe {
-        NtTraceControl(
-            3,
-            buf.as_ptr().cast(),
-            total,
-            out.as_mut_ptr().cast(),
-            total,
-            &raw mut ret_len,
-        )
-    };
+    let st_query = ctrl(3, &buf, &mut out, &mut ret_len);
     let queried_id = u16::from_le_bytes([out[8], out[9]]);
 
     // Verify ETW post-enable registration notification queueing, `STATUS_MORE_ENTRIES`
-    // on multi-packet dequeue, and real `ETW_CONSUMER_TYPE` handle teardown signaling
-    // `DisconnectEvent` when closed via `NtClose`.
+    // on multi-packet dequeue, `NtTraceEvent`, explicit disconnect (`op = 14`),
+    // and real `ETW_CONSUMER_TYPE` handle teardown signaling `DisconnectEvent`.
     let etw_proto_res: Result<(), &'static str> = (|| {
         use nk_ntabi::status::{STATUS_MORE_ENTRIES, STATUS_NO_MORE_ENTRIES};
         if logger_id == 0 {
@@ -2911,17 +2915,7 @@ fn etw_trace_control() -> Result<(), &'static str> {
         en_pkt[0x4C] = 4; // level
         en_pkt[0x4E..0x50].copy_from_slice(&logger_id.to_le_bytes());
         let mut en_out = [0u8; 0x48];
-        // SAFETY: local kernel buffers.
-        let st_en = unsafe {
-            NtTraceControl(
-                17,
-                en_pkt.as_ptr().cast(),
-                en_pkt.len() as u32,
-                en_out.as_mut_ptr().cast(),
-                en_out.len() as u32,
-                &raw mut ret_len,
-            )
-        };
+        let st_en = ctrl(17, &en_pkt, &mut en_out, &mut ret_len);
         if st_en != STATUS_SUCCESS {
             return Err("NtTraceControl(SendNotification/Enable) failed");
         }
@@ -2932,68 +2926,41 @@ fn etw_trace_control() -> Result<(), &'static str> {
         reg_in[20..24].copy_from_slice(&1u32.to_le_bytes());
         let mut reg_out1 = [0u8; 0xA0];
         let mut reg_out2 = [0u8; 0xA0];
-        // SAFETY: local kernel buffers.
-        let st_r1 = unsafe {
-            NtTraceControl(
-                15,
-                reg_in.as_ptr().cast(),
-                reg_in.len() as u32,
-                reg_out1.as_mut_ptr().cast(),
-                reg_out1.len() as u32,
-                &raw mut ret_len,
-            )
-        };
+        let st_r1 = ctrl(15, &reg_in, &mut reg_out1, &mut ret_len);
         reg_in[20..24].copy_from_slice(&2u32.to_le_bytes());
-        // SAFETY: local kernel buffers.
-        let st_r2 = unsafe {
-            NtTraceControl(
-                15,
-                reg_in.as_ptr().cast(),
-                reg_in.len() as u32,
-                reg_out2.as_mut_ptr().cast(),
-                reg_out2.len() as u32,
-                &raw mut ret_len,
-            )
-        };
+        let st_r2 = ctrl(15, &reg_in, &mut reg_out2, &mut ret_len);
         let reg_h1 = u64::from_le_bytes(reg_out1[0x18..0x20].try_into().unwrap());
         let reg_h2 = u64::from_le_bytes(reg_out2[0x18..0x20].try_into().unwrap());
         let reg_prop = u32::from_le_bytes(reg_out1[0x78..0x7C].try_into().unwrap());
 
+        // Emit one event via `NtTraceEvent` with a payload descriptor while `reg_h1` is live.
+        let mut st_ev = STATUS_SUCCESS;
+        if reg_h1 != 0 {
+            let payload_data = [0x11u8, 0x22, 0x33, 0x44];
+            let desc = nk_ntabi::etw::EVENT_DATA_DESCRIPTOR {
+                Ptr: payload_data.as_ptr().addr() as u64,
+                Size: payload_data.len() as u32,
+                Reserved: 0,
+            };
+            let mut ev_in = [0u8; 0x78];
+            ev_in[0x28..0x2C].copy_from_slice(&1u32.to_le_bytes()); // UserDataCount
+            ev_in[0x30..0x38].copy_from_slice(&((&raw const desc).addr() as u64).to_le_bytes());
+            // SAFETY: local kernel event descriptor and payload buffers.
+            st_ev = unsafe {
+                crate::syscall::nt::NtTraceEvent(
+                    nk_ntabi::ob::Handle::from_u64(reg_h1),
+                    0x300,
+                    ev_in.len() as u32,
+                    ev_in.as_ptr().cast(),
+                )
+            };
+        }
+
         // Drain the two queued notifications: 1st -> STATUS_MORE_ENTRIES, 2nd -> STATUS_SUCCESS.
         let mut nbuf = [0u8; 0x80];
-        // SAFETY: local kernel buffer.
-        let st_n1 = unsafe {
-            NtTraceControl(
-                16,
-                core::ptr::null(),
-                0,
-                nbuf.as_mut_ptr().cast(),
-                nbuf.len() as u32,
-                &raw mut ret_len,
-            )
-        };
-        // SAFETY: local kernel buffer.
-        let st_n2 = unsafe {
-            NtTraceControl(
-                16,
-                core::ptr::null(),
-                0,
-                nbuf.as_mut_ptr().cast(),
-                nbuf.len() as u32,
-                &raw mut ret_len,
-            )
-        };
-        // SAFETY: local kernel buffer.
-        let st_n3 = unsafe {
-            NtTraceControl(
-                16,
-                core::ptr::null(),
-                0,
-                nbuf.as_mut_ptr().cast(),
-                nbuf.len() as u32,
-                &raw mut ret_len,
-            )
-        };
+        let st_n1 = ctrl(16, &[], &mut nbuf, &mut ret_len);
+        let st_n2 = ctrl(16, &[], &mut nbuf, &mut ret_len);
+        let st_n3 = ctrl(16, &[], &mut nbuf, &mut ret_len);
         if reg_h1 != 0 {
             let _ = handle::close(reg_h1);
         }
@@ -3003,6 +2970,9 @@ fn etw_trace_control() -> Result<(), &'static str> {
         if st_r1 != STATUS_SUCCESS || st_r2 != STATUS_SUCCESS || (reg_prop & 0x40) == 0 {
             return Err("NtTraceControl(RegisterUmGuid) failed or missed enable flag 0x40");
         }
+        if st_ev != STATUS_SUCCESS {
+            return Err("NtTraceEvent failed for enabled user-mode provider");
+        }
         if st_n1 != STATUS_MORE_ENTRIES
             || st_n2 != STATUS_SUCCESS
             || st_n3 != STATUS_NO_MORE_ENTRIES
@@ -3011,7 +2981,7 @@ fn etw_trace_control() -> Result<(), &'static str> {
         }
 
         // Connect a real-time consumer backed by `ETW_CONSUMER_TYPE`, then close its
-        // handle and verify `DisconnectEvent` is signaled by `delete_etw_consumer`.
+        // handle and verify `DisconnectEvent` is signaled by `EtwConsumerObject::drop`.
         let mut disc_h = nk_ntabi::ob::Handle::NULL;
         // SAFETY: local output handle in kernel mode.
         if unsafe {
@@ -3027,17 +2997,7 @@ fn etw_trace_control() -> Result<(), &'static str> {
         conn_in[0x10..0x18].copy_from_slice(&0x0002_0000u64.to_le_bytes()); // bitmap_ptr
         conn_in[0x18..0x20].copy_from_slice(&disc_h.as_u64().to_le_bytes());
         let mut conn_out = [0u8; 0x60];
-        // SAFETY: local kernel buffers.
-        let st_conn = unsafe {
-            NtTraceControl(
-                11,
-                conn_in.as_ptr().cast(),
-                conn_in.len() as u32,
-                conn_out.as_mut_ptr().cast(),
-                conn_out.len() as u32,
-                &raw mut ret_len,
-            )
-        };
+        let st_conn = ctrl(11, &conn_in, &mut conn_out, &mut ret_len);
         let connect_h = u64::from_le_bytes(conn_out[0x48..0x50].try_into().unwrap());
         let mut disc_signaled_before = 0i32;
         let mut disc_signaled_after = 0i32;
@@ -3056,6 +3016,16 @@ fn etw_trace_control() -> Result<(), &'static str> {
                 let _ = handle::close(connect_h);
             }
         }
+        // Connect a second consumer and explicitly disconnect via `op = 14`.
+        let mut st_disc = STATUS_SUCCESS;
+        let mut conn_out2 = [0u8; 0x60];
+        let st_conn2 = ctrl(11, &conn_in, &mut conn_out2, &mut ret_len);
+        let connect_h2 = u64::from_le_bytes(conn_out2[0x48..0x50].try_into().unwrap());
+        if st_conn2 == STATUS_SUCCESS && connect_h2 != 0 {
+            let disc_in = connect_h2.to_le_bytes();
+            st_disc = ctrl(14, &disc_in, &mut [], &mut ret_len);
+            let _ = handle::close(connect_h2);
+        }
         let _ = handle::close(disc_h.as_u64());
         if st_conn != STATUS_SUCCESS || connect_h == 0 {
             return Err("NtTraceControl(RealtimeConnect) failed");
@@ -3063,36 +3033,40 @@ fn etw_trace_control() -> Result<(), &'static str> {
         if disc_signaled_before != 0 || disc_signaled_after == 0 {
             return Err("closing RealTimeConnectHandle did not signal DisconnectEvent");
         }
+        if st_conn2 != STATUS_SUCCESS || st_disc != STATUS_SUCCESS {
+            return Err("NtTraceControl(RealtimeDisconnectByHandle) failed");
+        }
         Ok(())
     })();
 
     // Always stop the session so no trace session leaks on any assertion failure.
     reset_out(&mut out);
-    // SAFETY: local kernel buffers.
-    let st_stop = unsafe {
-        NtTraceControl(
-            2,
-            buf.as_ptr().cast(),
-            total,
-            out.as_mut_ptr().cast(),
-            total,
-            &raw mut ret_len,
-        )
-    };
+    let st_stop = ctrl(2, &buf, &mut out, &mut ret_len);
 
     // Post-stop query must report `STATUS_WMI_INSTANCE_NOT_FOUND`.
     reset_out(&mut out);
-    // SAFETY: local kernel buffers.
-    let st_after_stop = unsafe {
-        NtTraceControl(
-            3,
-            buf.as_ptr().cast(),
-            total,
-            out.as_mut_ptr().cast(),
-            total,
-            &raw mut ret_len,
-        )
-    };
+    let st_after_stop = ctrl(3, &buf, &mut out, &mut ret_len);
+
+    // Rule 9 OOM sweep on `StartLogger`: every refused allocation must return
+    // `STATUS_INSUFFICIENT_RESOURCES` without panicking or leaking a session.
+    reset_out(&mut out);
+    crate::rt::watch(0);
+    let st_probe = ctrl(1, &buf, &mut out, &mut ret_len);
+    let allocs = crate::rt::unwatch();
+    if st_probe == STATUS_SUCCESS {
+        let _ = ctrl(2, &buf, &mut out, &mut ret_len);
+        for refuse in 1..=allocs {
+            reset_out(&mut out);
+            crate::rt::watch(refuse);
+            let st_oom = ctrl(1, &buf, &mut out, &mut ret_len);
+            crate::rt::unwatch();
+            if st_oom == STATUS_SUCCESS {
+                let _ = ctrl(2, &buf, &mut out, &mut ret_len);
+            } else if st_oom != nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES {
+                return Err("StartLogger under OOM returned unexpected status");
+            }
+        }
+    }
 
     etw_proto_res?;
     crate::tracing::trace::per_consumer_delivery_test()?;

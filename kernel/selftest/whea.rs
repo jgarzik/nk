@@ -1,11 +1,13 @@
 //! Hardware error sources, through the routines drivers import.
 
+use super::except;
 use crate::hwerror;
 use crate::memory::pool;
 use crate::test::{Group, Report};
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicI32, AtomicU32, AtomicUsize, Ordering};
 use nk_bootinfo::BootInfo;
+use nk_ntabi::driver_fn::DriverFn;
 use nk_ntabi::ex::GUID;
 use nk_ntabi::status::{
     NTSTATUS, STATUS_DEVICE_DOES_NOT_EXIST, STATUS_INSUFFICIENT_RESOURCES,
@@ -16,7 +18,8 @@ use nk_ntabi::whea::{
     WHEA_ERR_SRC_STATE_REMOVED, WHEA_ERR_SRC_STATE_STARTED, WHEA_ERR_SRC_TYPE_DEVICE_DRIVER,
     WHEA_ERROR_PACKET_V2, WHEA_ERROR_RECORD_HEADER, WHEA_ERROR_SOURCE_CONFIGURATION,
     WHEA_ERROR_SOURCE_CONFIGURATION_DEVICE_DRIVER_V1, WHEA_ERROR_SOURCE_DESCRIPTOR,
-    WHEA_EVENT_LOG_ENTRY_HEADER,
+    WHEA_EVENT_LOG_ENTRY_HEADER, WheaCorrectFn, WheaDeviceDriverInitFn, WheaSourceInitFn,
+    WheaUninitFn,
 };
 
 pub(super) static GROUP: Group = Group {
@@ -25,6 +28,7 @@ pub(super) static GROUP: Group = Group {
         "whea.report",
         "whea.configured-source",
         "whea.callers-packets",
+        "whea.unwind",
     ],
     run,
     manual: false,
@@ -61,34 +65,52 @@ fn config() -> WHEA_ERROR_SOURCE_CONFIGURATION_DEVICE_DRIVER_V1 {
         },
         LogTag: u16::from_le_bytes(*b"NK"),
         Reserved: [0; 6],
-        Initialize: initialize as *mut c_void,
-        Uninitialize: uninitialize as *mut c_void,
+        Initialize: DriverFn::some(initialize as WheaDeviceDriverInitFn),
+        Uninitialize: DriverFn::some(uninitialize as WheaUninitFn),
     }
+}
+
+/// Register with `config` (or null) and `max_data_length`.
+fn add_opt(
+    config: Option<&WHEA_ERROR_SOURCE_CONFIGURATION_DEVICE_DRIVER_V1>,
+    max_data_length: u32,
+) -> NTSTATUS {
+    INITIALIZED_ID.store(NO_ID, Ordering::Relaxed);
+    let context = core::ptr::without_provenance_mut(CONTEXT);
+    let ptr = config.map_or(core::ptr::null(), |c| &raw const *c);
+    // SAFETY: `ptr` is null or points to a readable version 1 configuration.
+    unsafe { hwerror::WheaAddErrorSourceDeviceDriverV1(context, ptr, 1, max_data_length) }
 }
 
 /// Register with `config`, as storport does: one report of 0x464
 /// bytes.
 fn add(config: &WHEA_ERROR_SOURCE_CONFIGURATION_DEVICE_DRIVER_V1) -> NTSTATUS {
-    INITIALIZED_ID.store(NO_ID, Ordering::Relaxed);
-    let context = core::ptr::without_provenance_mut(CONTEXT);
-    // SAFETY: a version 1 configuration in a local.
-    unsafe { hwerror::WheaAddErrorSourceDeviceDriverV1(context, config, 1, 0x464) }
+    add_opt(Some(config), 0x464)
 }
 
 fn device_driver_source() -> Result<(), &'static str> {
     // What Windows refuses, before anything is called.
+    if add_opt(None, 0x464) != STATUS_INVALID_PARAMETER {
+        return Err("a null configuration was not refused");
+    }
+    // Overflowing max_data_length must be refused instead of wrapping u32.
+    if add_opt(Some(&config()), 0x5555_5500) != STATUS_INVALID_PARAMETER
+        || add_opt(Some(&config()), 0x5555_5556) != STATUS_INVALID_PARAMETER
+    {
+        return Err("an overflowing max_data_length was not refused");
+    }
     let mut bad = config();
     bad.Version = 2;
     if add(&bad) != STATUS_INVALID_PARAMETER_2 {
         return Err("a configuration of another version was not refused");
     }
     let mut bad = config();
-    bad.Initialize = core::ptr::null_mut();
+    bad.Initialize = DriverFn::NULL;
     if add(&bad) != STATUS_INVALID_PARAMETER {
         return Err("a configuration without Initialize was not refused");
     }
     let mut bad = config();
-    bad.Uninitialize = core::ptr::null_mut();
+    bad.Uninitialize = DriverFn::NULL;
     if add(&bad) != STATUS_INVALID_PARAMETER || INITIALIZED_ID.load(Ordering::Relaxed) != NO_ID {
         return Err("a configuration without Uninitialize was not refused");
     }
@@ -129,7 +151,7 @@ fn device_driver_source() -> Result<(), &'static str> {
         || found.MaxSectionsPerRecord != 3
         || found.MaxRawDataLength != 3 * 0x464
         || driver.PacketCount != 1
-        || driver.PacketLength != nk_hwerror::packet_length(3 * 0x464, 3)
+        || driver.PacketLength != nk_hwerror::packet_length(3 * 0x464, 3).unwrap_or(0)
         || driver.PacketBuffer.is_null()
         || driver.PacketStateBuffer.is_null()
         || driver.LogTag != u16::from_le_bytes(*b"NK")
@@ -152,6 +174,19 @@ fn device_driver_source() -> Result<(), &'static str> {
     hwerror::WheaRemoveErrorSource(NO_ID);
     if UNINITIALIZED_WITH.load(Ordering::Relaxed) != 0 {
         return Err("Uninitialize was called for a source already removed");
+    }
+    // WheaRemoveErrorSourceDeviceDriver returns STATUS_SUCCESS once, then
+    // STATUS_INVALID_PARAMETER for already-removed or unknown ids.
+    if add(&config()) != STATUS_SUCCESS {
+        return Err("second device-driver source was not added");
+    }
+    let id2 = INITIALIZED_ID.load(Ordering::Relaxed);
+    if hwerror::WheaRemoveErrorSourceDeviceDriver(id2) != STATUS_SUCCESS
+        || UNINITIALIZED_WITH.swap(0, Ordering::Relaxed) != CONTEXT
+        || hwerror::WheaRemoveErrorSourceDeviceDriver(id2) != STATUS_INVALID_PARAMETER
+        || hwerror::WheaRemoveErrorSourceDeviceDriver(NO_ID) != STATUS_INVALID_PARAMETER
+    {
+        return Err("WheaRemoveErrorSourceDeviceDriver did not return expected statuses");
     }
     Ok(())
 }
@@ -288,7 +323,10 @@ const KIND: u32 = 12;
 static CORRECTED: AtomicUsize = AtomicUsize::new(0);
 static PHASE: AtomicU32 = AtomicU32::new(0);
 
-extern "C" fn correct(descriptor: *mut c_void, section_length: *mut u32) -> NTSTATUS {
+extern "C" fn correct(
+    descriptor: *mut WHEA_ERROR_SOURCE_DESCRIPTOR,
+    section_length: *mut u32,
+) -> NTSTATUS {
     CORRECTED.store(descriptor.addr(), Ordering::Relaxed);
     // SAFETY: the kernel passes room for the length.
     unsafe { section_length.write_unaligned(0x100) };
@@ -297,7 +335,7 @@ extern "C" fn correct(descriptor: *mut c_void, section_length: *mut u32) -> NTST
 
 extern "C" fn initialize_kind(
     phase: u32,
-    descriptor: *const WHEA_ERROR_SOURCE_DESCRIPTOR,
+    descriptor: *mut WHEA_ERROR_SOURCE_DESCRIPTOR,
     context: *mut c_void,
 ) -> NTSTATUS {
     PHASE.store(phase, Ordering::Relaxed);
@@ -311,11 +349,11 @@ extern "C" fn initialize_kind(
 fn configured_source() -> Result<(), &'static str> {
     let routines = WHEA_ERROR_SOURCE_CONFIGURATION {
         Flags: 0,
-        Correct: correct as *mut c_void,
-        Initialize: initialize_kind as *mut c_void,
+        Correct: DriverFn::some(correct as WheaCorrectFn),
+        Initialize: DriverFn::some(initialize_kind as WheaSourceInitFn),
         CreateRecord: core::ptr::null_mut(),
         Recover: core::ptr::null_mut(),
-        Uninitialize: uninitialize as *mut c_void,
+        Uninitialize: DriverFn::some(uninitialize as WheaUninitFn),
         Reserved: core::ptr::null_mut(),
     };
     // SAFETY: a configuration in a local.
@@ -387,7 +425,7 @@ fn configured_source() -> Result<(), &'static str> {
 fn callers_packets() -> Result<(), &'static str> {
     const TAG: u32 = u32::from_le_bytes(*b"NkWt");
     let v2 = nk_hwerror::v2_of_v1(&config(), 0x464).map_err(|_| "no configuration")?;
-    let (mut descriptor, _) = nk_hwerror::device_driver_descriptor(&v2, 1, core::ptr::null_mut())
+    let (mut descriptor, _) = nk_hwerror::device_driver_descriptor(&v2, 1, DriverFn::NULL)
         .map_err(|_| "no descriptor")?;
     let buffer = pool::alloc(0x40, TAG);
     let states = pool::alloc(0x40, TAG);
@@ -432,11 +470,65 @@ fn callers_packets() -> Result<(), &'static str> {
     Ok(())
 }
 
+extern "C" fn initialize_raises(_context: *mut c_void, id: u32) -> NTSTATUS {
+    INITIALIZED_ID.store(id, Ordering::Relaxed);
+    except::raise(0xE000_0042);
+    STATUS_SUCCESS
+}
+
+extern "C" fn uninitialize_raises(context: *mut c_void) {
+    UNINITIALIZED_WITH.store(context.addr(), Ordering::Relaxed);
+    except::raise(0xE000_0043);
+}
+
+extern "C" fn add_and_raise(_: usize) {
+    let mut cfg = config();
+    cfg.Initialize = DriverFn::some(initialize_raises as WheaDeviceDriverInitFn);
+    let _ = add(&cfg);
+}
+
+extern "C" fn remove_and_raise(id: usize) {
+    hwerror::WheaRemoveErrorSource(id as u32);
+}
+
+/// SEH unwind out of `Initialize` or `Uninitialize` must not leak pool blocks
+/// or strand entries in `SOURCES.table` (Rule 7).
+fn unwind() -> Result<(), &'static str> {
+    // 1. Unwind out of `Initialize`: descriptor + packet buffers freed, source forgotten.
+    except::raises(add_and_raise, 0, 0xE000_0042)?;
+    let failed_id = INITIALIZED_ID.load(Ordering::Relaxed);
+    if failed_id == NO_ID || !hwerror::WheaGetErrorSource(failed_id).is_null() {
+        return Err("a source whose Initialize unwound is still visible");
+    }
+
+    // 2. Unwind out of `Uninitialize`: source still transitions to REMOVED and frees packets.
+    let mut cfg = config();
+    cfg.Uninitialize = DriverFn::some(uninitialize_raises as WheaUninitFn);
+    ANSWER.store(STATUS_SUCCESS, Ordering::Relaxed);
+    if add(&cfg) != STATUS_SUCCESS {
+        return Err("source with raising Uninitialize was not added");
+    }
+    let id = INITIALIZED_ID.load(Ordering::Relaxed);
+    let desc = hwerror::WheaGetErrorSource(id);
+    if desc.is_null() {
+        return Err("started source not found before unwind removal");
+    }
+    except::raises(remove_and_raise, id as usize, 0xE000_0043)?;
+    if UNINITIALIZED_WITH.swap(0, Ordering::Relaxed) != CONTEXT {
+        return Err("raising Uninitialize was not invoked");
+    }
+    if !hwerror::WheaGetErrorSource(id).is_null() {
+        return Err("source whose Uninitialize unwound is still visible");
+    }
+    Ok(())
+}
+
 fn run(r: &mut Report, _: &BootInfo) {
     r.check("whea.device-driver-source", device_driver_source);
     r.check("whea.report", report);
     r.check("whea.configured-source", configured_source);
     r.check("whea.callers-packets", callers_packets);
+    r.check("whea.unwind", unwind);
 }
 
 /// This file's test groups, in the order they run.

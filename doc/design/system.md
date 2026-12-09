@@ -41,7 +41,7 @@ Covers kernel-wide queries (`NtQuery/SetSystemInformation`, `NtQuerySystemInform
 | --- | --- |
 | Crash dumps & kernel debugger | No dump files written (`KbCallbackSecondaryDumpData` / `DumpIo` / `AddPages` callbacks are never called) and no KD protocol (`DbgkWerCaptureLiveKernelDump` returns `STATUS_DEVICE_NOT_READY`). |
 | WHEA firmware sources & `pshed.dll` | No firmware/platform WHEA sources (driver IDs start at 0) and `PshedInitialize` is not called. |
-| `WheaReportHwError` generic `CreateRecord` | Stops naming the error-source kind if a started source triggers `CreateRecord`. |
+| `WheaReportHwError` generic packets | Fatal packets from a started source bugcheck `0x124` (`WHEA_UNCORRECTABLE_ERROR`); corrected, recoverable, and informational packets are logged and acknowledged (`STATUS_SUCCESS`) rather than invoking `CreateRecord`/`Recover`. |
 
 ---
 

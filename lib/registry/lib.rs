@@ -558,9 +558,74 @@ impl Hive {
 
     /// Overlay all keys, values, metadata, and security descriptors from a
     /// pre-validated staging hive `src` (rooted at `src_root`) onto `under`.
+    ///
+    /// Pre-checks quota across the entire overlay before mutating `self` so a
+    /// quota failure never leaves a half-grafted subtree behind.
     pub fn graft(&mut self, under: KeyId, src: &Hive, src_root: KeyId) -> Result<(), Error> {
-        let _ = self.live(under)?;
+        let under_idx = self.live(under)?;
         let src_start = src.live(src_root)?;
+
+        // Dry-run quota accounting across the full subtree (checking every
+        // intermediate peak as well as the final total) before any mutation.
+        {
+            let mut running = self.live_bytes;
+            let mut check_step = |old_bytes: usize, new_bytes: usize| -> Result<(), Error> {
+                running = running
+                    .saturating_sub(old_bytes)
+                    .checked_add(new_bytes)
+                    .ok_or(Error::QuotaExceeded)?;
+                if running > self.max_bytes {
+                    return Err(Error::QuotaExceeded);
+                }
+                Ok(())
+            };
+            let check_node = |dst_opt: Option<usize>,
+                              src_key: &Key,
+                              check_step: &mut dyn FnMut(usize, usize) -> Result<(), Error>|
+             -> Result<(), Error> {
+                let dst = dst_opt.map(|idx| &self.keys[idx]);
+                check_step(dst.map_or(0, |k| k.class.len()), src_key.class.len())?;
+                check_step(dst.map_or(0, |k| k.security.len()), src_key.security.len())?;
+                for val in &src_key.values {
+                    if let Some(existing) =
+                        dst.and_then(|k| k.values.iter().find(|v| same(&v.name, &val.name)))
+                    {
+                        check_step(existing.data.len(), val.data.len())?;
+                    } else {
+                        let added = val
+                            .name
+                            .len()
+                            .checked_mul(2)
+                            .and_then(|n| n.checked_add(val.data.len()))
+                            .ok_or(Error::QuotaExceeded)?;
+                        check_step(0, added)?;
+                    }
+                }
+                Ok(())
+            };
+
+            check_node(Some(under_idx), &src.keys[src_start], &mut check_step)?;
+            let mut dry = Vec::new();
+            dry.try_reserve(16).map_err(|_| Error::NoMemory)?;
+            dry.push((Some(under_idx), src_start));
+            while let Some((dst_parent, src_parent)) = dry.pop() {
+                for &src_child in &src.keys[src_parent].children {
+                    let child_key = &src.keys[src_child];
+                    let dst_child = dst_parent.and_then(|p| self.child(p, &child_key.name));
+                    if dst_child.is_none() {
+                        let name_bytes = child_key
+                            .name
+                            .len()
+                            .checked_mul(2)
+                            .ok_or(Error::QuotaExceeded)?;
+                        check_step(0, name_bytes)?;
+                    }
+                    check_node(dst_child, child_key, &mut check_step)?;
+                    dry.try_reserve(1).map_err(|_| Error::NoMemory)?;
+                    dry.push((dst_child, src_child));
+                }
+            }
+        }
 
         let copy_node = |dst_hive: &mut Hive, dst: KeyId, src_key: &Key| -> Result<(), Error> {
             dst_hive.set_class(dst, &src_key.class)?;
@@ -1479,5 +1544,25 @@ mod tests {
             big.set_value(r, &w("Huge"), 3, &oversized),
             Err(Error::QuotaExceeded)
         );
+    }
+
+    #[test]
+    fn graft_quota_failure_leaves_destination_untouched() {
+        let mut dst = Hive::with_quota(80);
+        let dst_root = dst.root().unwrap();
+        let (target, _) = dst.create(dst_root, &w("Target")).unwrap();
+        let before_bytes = dst.live_bytes();
+
+        let mut src = Hive::new();
+        let src_root = src.root().unwrap();
+        let (child_a, _) = src.create(src_root, &w("A")).unwrap();
+        src.set_value(child_a, &w("Small"), 3, &[1u8; 4]).unwrap();
+        let (child_b, _) = src.create(src_root, &w("B")).unwrap();
+        src.set_value(child_b, &w("TooBig"), 3, &[2u8; 64]).unwrap();
+
+        assert_eq!(dst.graft(target, &src, src_root), Err(Error::QuotaExceeded));
+        assert_eq!(dst.live_bytes(), before_bytes);
+        assert_eq!(dst.open(target, &w("A")), Err(Error::NotFound));
+        assert_eq!(dst.open(target, &w("B")), Err(Error::NotFound));
     }
 }

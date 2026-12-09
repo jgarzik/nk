@@ -91,7 +91,7 @@ pub fn held_by(partial: &Partial) -> Option<Option<Range>> {
 
 /// What every device of the machine holds. A holder is known by a
 /// number of the caller's choosing.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct Claims {
     /// The holder, the range, and whether the range is only kept for
     /// the holder (its boot configuration) rather than assigned to it.
@@ -167,6 +167,26 @@ impl Claims {
             .filter_map(|&(h, range, kept)| (h == holder && !kept).then_some(range))
             .collect()
     }
+
+    /// Unique non-exempt holders whose assigned or kept claims exclude `range`.
+    pub fn conflicting_holders(
+        &self,
+        range: &Range,
+        exempt: &dyn Fn(usize) -> bool,
+        over_kept: bool,
+    ) -> Vec<usize> {
+        let mut out = Vec::new();
+        for &(holder, held, kept) in &self.held {
+            if held.excludes(range)
+                && !exempt(holder)
+                && !(over_kept && kept)
+                && !out.contains(&holder)
+            {
+                out.push(holder);
+            }
+        }
+        out
+    }
 }
 
 /// Why a list of requirements could not be satisfied.
@@ -182,7 +202,7 @@ pub enum Failure {
 }
 
 /// What a device was given.
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Assignment {
     /// The partial descriptors of its raw resource list, in the order
     /// of the requirements.
@@ -513,6 +533,504 @@ fn place(
         })
     };
     found.map(|(start, range)| Placed::At(choice.partial(start), Some(range), false))
+}
+
+/// Candidate started device that may be stopped and assigned relocated
+/// resources during dynamic PnP resource rebalancing.
+#[derive(Debug, Clone)]
+pub struct RebalancePeer {
+    /// Device identifier (PDO address).
+    pub holder: usize,
+    /// Filtered alternative `IO_RESOURCE_LIST`s for this device.
+    pub lists: Vec<IoList>,
+    /// Firmware boot configuration (preferred only when conflict-free).
+    pub boot: Vec<Partial>,
+    /// Parent PCI/PCIe bridge forwarding windows constraining this device.
+    pub parent_windows: Vec<Range>,
+    /// Holders exempt from conflicting with this device (itself and ancestors).
+    pub exempt_holders: Vec<usize>,
+}
+
+/// One device's newly computed assignment inside a rebalance plan.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlannedAssignment {
+    pub holder: usize,
+    pub assignment: Assignment,
+}
+
+/// Conflict-free peer rebalance plan computed before sending any stop IRPs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RebalancePlan {
+    /// Existing started peers that must be stopped and restarted with updated
+    /// resources (only peers whose claims actually had to move).
+    pub moved_peers: Vec<PlannedAssignment>,
+    /// Newly computed assignment for the triggering device.
+    pub target: Assignment,
+}
+
+/// Conflict-free parent bridge-window expansion/relocation rebalance plan.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BridgeRebalancePlan {
+    /// Expanded/relocated assignment for the parent PCI-to-PCI bridge.
+    pub bridge: PlannedAssignment,
+    /// Any sibling peers of the bridge that had to relocate to make room for
+    /// the expanded bridge window.
+    pub moved_siblings: Vec<PlannedAssignment>,
+    /// Re-assigned resources for the bridge's existing started children inside
+    /// the bridge's new forwarding windows.
+    pub children: Vec<PlannedAssignment>,
+    /// Newly computed assignment for the triggering child device.
+    pub target: Assignment,
+}
+
+/// Assign the first satisfiable `IoList` of `peer` against `claims`, optionally
+/// overriding its `parent_windows`.
+fn assign_peer(
+    peer: &RebalancePeer,
+    claims: &Claims,
+    windows_override: Option<&[Range]>,
+) -> Option<Assignment> {
+    let windows = windows_override.unwrap_or(&peer.parent_windows);
+    let exempt = |h: usize| h == peer.holder || peer.exempt_holders.contains(&h);
+    peer.lists
+        .iter()
+        .find_map(|list| assign_in_windows(list, &peer.boot, claims, &exempt, windows).ok())
+}
+
+/// Heuristic tightness score for ordering peers during joint bin-packing:
+/// fixed/narrow-range or large-length devices are placed before flexible ones.
+fn peer_priority_key(peer: &RebalancePeer) -> (bool, u64, core::cmp::Reverse<u64>) {
+    let mut has_fixed = false;
+    let mut min_span = u64::MAX;
+    let mut max_len = 0u64;
+    if let Some(list) = peer.lists.first() {
+        for d in &list.descriptors {
+            if let Some(w) = d.wanted()
+                && w.length > 0
+                && space_of(d.kind).is_some_and(|s| s != Space::Interrupt)
+            {
+                let span = w.maximum.saturating_sub(w.minimum);
+                if span < w.length {
+                    has_fixed = true;
+                }
+                min_span = min_span.min(span);
+                max_len = max_len.max(w.length);
+            }
+        }
+    }
+    (!has_fixed, min_span, core::cmp::Reverse(max_len))
+}
+
+/// Collect all peers in `peers` whose current assigned claims overlap any
+/// requirement envelope of `list` (within `parent_windows`).
+fn overlapping_peers(
+    list: &IoList,
+    parent_windows: &[Range],
+    claims: &Claims,
+    peers: &[RebalancePeer],
+) -> Vec<usize> {
+    let mut out = Vec::new();
+    for d in &list.descriptors {
+        let Some(space) = space_of(d.kind) else {
+            continue;
+        };
+        if space == Space::Interrupt {
+            continue;
+        }
+        let Some(w) = d.wanted() else {
+            continue;
+        };
+        if w.length == 0 {
+            continue;
+        }
+        let wins = windows_for(parent_windows, space);
+        let envelopes: Vec<(u64, u64)> = if wins.is_empty() {
+            alloc::vec![(w.minimum, w.maximum)]
+        } else {
+            wins.into_iter()
+                .filter_map(|(ws, we)| {
+                    let lo = w.minimum.max(ws);
+                    let hi = w.maximum.min(we);
+                    (lo <= hi).then_some((lo, hi))
+                })
+                .collect()
+        };
+        for peer in peers {
+            if out.contains(&peer.holder) {
+                continue;
+            }
+            let held = claims.assigned_ranges(peer.holder);
+            let touches = held.iter().any(|r| {
+                r.space == space
+                    && envelopes
+                        .iter()
+                        .any(|&(lo, hi)| r.start <= hi && lo <= r.end)
+            });
+            if touches {
+                out.push(peer.holder);
+            }
+        }
+    }
+    out
+}
+
+/// Compute a minimal, conflict-free peer rebalance plan allowing `target` to
+/// claim its required resources alongside a displaced subset of `peers`.
+///
+/// Returns `None` if no valid conflict-free placement exists (in which case
+/// callers leave live claims and devices completely untouched).
+pub fn plan_rebalance(
+    target: &RebalancePeer,
+    claims: &Claims,
+    peers: &[RebalancePeer],
+) -> Option<RebalancePlan> {
+    if peers.is_empty() || target.lists.is_empty() {
+        return None;
+    }
+
+    let mut base_claims = claims.clone();
+    base_claims.release(target.holder);
+
+    // Fast path: try single-peer displacement first (minimal disruption).
+    let mut single_candidates = Vec::new();
+    for list in &target.lists {
+        for h in overlapping_peers(list, &target.parent_windows, &base_claims, peers) {
+            if !single_candidates.contains(&h) {
+                single_candidates.push(h);
+            }
+        }
+    }
+    for &cand in &single_candidates {
+        let Some(peer) = peers.iter().find(|p| p.holder == cand) else {
+            continue;
+        };
+        let mut trial = base_claims.clone();
+        trial.release(peer.holder);
+        let Some(target_assign) = assign_peer(target, &trial, None) else {
+            continue;
+        };
+        if !trial.claim(target.holder, &target_assign.ranges) {
+            continue;
+        }
+        if let Some(peer_assign) = assign_peer(peer, &trial, None) {
+            return Some(RebalancePlan {
+                moved_peers: alloc::vec![PlannedAssignment {
+                    holder: peer.holder,
+                    assignment: peer_assign,
+                }],
+                target: target_assign,
+            });
+        }
+    }
+
+    // Multi-peer path: release all overlapping relocatable peers to place
+    // `target`, then transitively expand the strictly minimal displaced set
+    // whose old claims collide with `target` or with relocated peers.
+    for list in &target.lists {
+        let overlap = overlapping_peers(list, &target.parent_windows, &base_claims, peers);
+        if overlap.len() < 2 {
+            continue;
+        }
+        let mut wide = base_claims.clone();
+        for &h in &overlap {
+            wide.release(h);
+        }
+        let target_exempt = |h: usize| h == target.holder || target.exempt_holders.contains(&h);
+        let Ok(target_assign) = assign_in_windows(
+            list,
+            &target.boot,
+            &wide,
+            &target_exempt,
+            &target.parent_windows,
+        ) else {
+            continue;
+        };
+
+        // Start displaced set with peers colliding directly with `target_assign`.
+        let mut displaced: Vec<usize> = Vec::new();
+        for r in &target_assign.ranges {
+            for h in base_claims.conflicting_holders(r, &target_exempt, false) {
+                if peers.iter().any(|p| p.holder == h) && !displaced.contains(&h) {
+                    displaced.push(h);
+                }
+            }
+        }
+
+        // Iteratively try to place all displaced peers; if one fails, widen
+        // `displaced` by one more overlapping peer (bounded by `overlap.len()`).
+        loop {
+            let mut ordered: Vec<&RebalancePeer> = displaced
+                .iter()
+                .filter_map(|&h| peers.iter().find(|p| p.holder == h))
+                .collect();
+            ordered.sort_by_key(|p| peer_priority_key(p));
+
+            let mut trial = base_claims.clone();
+            for &h in &displaced {
+                trial.release(h);
+            }
+            if !trial.claim(target.holder, &target_assign.ranges) {
+                break;
+            }
+
+            let mut placed = Vec::new();
+            let mut all_ok = true;
+            for peer in &ordered {
+                let Some(a) = assign_peer(peer, &trial, None) else {
+                    all_ok = false;
+                    break;
+                };
+                if !trial.claim(peer.holder, &a.ranges) {
+                    all_ok = false;
+                    break;
+                }
+                placed.push(PlannedAssignment {
+                    holder: peer.holder,
+                    assignment: a,
+                });
+            }
+            if all_ok {
+                return Some(RebalancePlan {
+                    moved_peers: placed,
+                    target: target_assign,
+                });
+            }
+
+            // Pull in one more overlapping peer that isn't displaced yet.
+            let Some(&next) = overlap.iter().find(|h| !displaced.contains(h)) else {
+                break;
+            };
+            displaced.push(next);
+        }
+    }
+
+    None
+}
+
+/// Minimum aggregate space needed in `space` for a list of devices.
+fn required_space_total(devices: &[&RebalancePeer], space: Space) -> (u64, u64) {
+    let mut total = 0u64;
+    let mut max_align = 1u64;
+    for dev in devices {
+        let Some(list) = dev.lists.first() else {
+            continue;
+        };
+        let mut at = 0;
+        while at < list.descriptors.len() {
+            let mut end = at + 1;
+            while end < list.descriptors.len() && list.descriptors[end].is_alternative() {
+                end += 1;
+            }
+            // Pick the smallest non-zero matching choice in this requirement group.
+            if let Some((len, align)) = list.descriptors[at..end]
+                .iter()
+                .filter_map(|d| {
+                    (space_of(d.kind) == Some(space))
+                        .then(|| d.wanted())
+                        .flatten()
+                        .filter(|w| w.length > 0)
+                        .map(|w| (w.length, w.alignment.max(1)))
+                })
+                .min_by_key(|&(len, _)| len)
+            {
+                total = total.saturating_add(len);
+                max_align = max_align.max(align);
+            }
+            at = end;
+        }
+    }
+    (total, max_align)
+}
+
+/// Build an expanded copy of `list` where non-fixed `Memory` / `Port` bridge
+/// window descriptors are grown to at least `(needed_mem, needed_port)`,
+/// aligned to each descriptor's own window alignment (e.g. 1 MiB for PCI
+/// memory windows, 4 KiB for PCI I/O windows).
+fn expanded_bridge_list(list: &IoList, needed_mem: u64, needed_port: u64) -> Option<IoList> {
+    let mut changed = false;
+    let mut descriptors = Vec::new();
+    for d in &list.descriptors {
+        let mut copy = d.clone();
+        if let Some(space) = space_of(d.kind)
+            && matches!(space, Space::Memory | Space::Port)
+            && let Some(w) = d.wanted()
+            && w.length > 0
+        {
+            let need = if space == Space::Memory {
+                needed_mem
+            } else {
+                needed_port
+            };
+            let is_fixed = w
+                .minimum
+                .checked_add(w.length - 1)
+                .is_some_and(|end| end == w.maximum);
+            let span = w.maximum.saturating_sub(w.minimum).saturating_add(1);
+            if !is_fixed && need > w.length {
+                let align = w.alignment.max(1);
+                if let Some(grown) = align_up(need, align)
+                    && grown <= span
+                    && grown <= u64::from(u32::MAX)
+                {
+                    copy = IoDescriptor::range(
+                        d.option & !OPTION_PREFERRED,
+                        d.kind,
+                        d.share,
+                        d.flags,
+                        Wanted {
+                            length: grown,
+                            alignment: align,
+                            minimum: w.minimum,
+                            maximum: w.maximum,
+                        },
+                    );
+                    changed = true;
+                }
+            }
+        }
+        descriptors.push(copy);
+    }
+    changed.then_some(IoList {
+        version: list.version,
+        revision: list.revision,
+        descriptors,
+    })
+}
+
+/// Plan a parent PCI-to-PCI bridge window expansion/relocation when `target`
+/// cannot fit inside `bridge`'s currently assigned forwarding windows.
+///
+/// Computes expanded/relocated bridge windows inside `bridge.parent_windows`
+/// (optionally relocating `bridge_siblings` if needed), then jointly places
+/// all `bridge_children` and `target` inside the bridge's new windows.
+pub fn plan_bridge_rebalance(
+    bridge: &RebalancePeer,
+    bridge_children: &[RebalancePeer],
+    target: &RebalancePeer,
+    claims: &Claims,
+    bridge_siblings: &[RebalancePeer],
+) -> Option<BridgeRebalancePlan> {
+    if bridge.lists.is_empty() || target.lists.is_empty() {
+        return None;
+    }
+
+    let mut all_children: Vec<&RebalancePeer> = bridge_children.iter().collect();
+    all_children.push(target);
+    let (needed_mem, mem_align) = required_space_total(&all_children, Space::Memory);
+    let (needed_port, port_align) = required_space_total(&all_children, Space::Port);
+    // Add one extra alignment quantum as headroom for alignment padding between
+    // differently sized child BARs (also try exact first, then padded).
+    let mem_candidates = [needed_mem, needed_mem.saturating_add(mem_align)];
+    let port_candidates = [needed_port, needed_port.saturating_add(port_align)];
+
+    // Base claims without bridge, its children, or target.
+    let mut base_claims = claims.clone();
+    base_claims.release(bridge.holder);
+    base_claims.release(target.holder);
+    for child in bridge_children {
+        base_claims.release(child.holder);
+    }
+
+    // Build candidate bridge requirement lists: first unmodified (in case
+    // bridge has a larger alternative), then expanded to exact/padded needs.
+    let mut candidate_lists: Vec<IoList> = bridge.lists.clone();
+    for &m in &mem_candidates {
+        for &p in &port_candidates {
+            for list in &bridge.lists {
+                if let Some(expanded) = expanded_bridge_list(list, m, p)
+                    && !candidate_lists.contains(&expanded)
+                {
+                    candidate_lists.push(expanded);
+                }
+            }
+        }
+    }
+
+    for cand_list in candidate_lists {
+        let expanded_bridge = RebalancePeer {
+            holder: bridge.holder,
+            lists: alloc::vec![cand_list],
+            boot: Vec::new(), // Do not stick to the too-small boot window.
+            parent_windows: bridge.parent_windows.clone(),
+            exempt_holders: bridge.exempt_holders.clone(),
+        };
+
+        // Try placing the expanded bridge directly, or by rebalancing its siblings.
+        let (bridge_assign, moved_siblings) =
+            if let Some(a) = assign_peer(&expanded_bridge, &base_claims, None) {
+                (a, Vec::new())
+            } else if let Some(sib_plan) =
+                plan_rebalance(&expanded_bridge, &base_claims, bridge_siblings)
+            {
+                (sib_plan.target, sib_plan.moved_peers)
+            } else {
+                continue;
+            };
+
+        let mut trial = base_claims.clone();
+        for sib in &moved_siblings {
+            trial.release(sib.holder);
+        }
+        if !trial.claim(bridge.holder, &bridge_assign.ranges) {
+            continue;
+        }
+        let mut sibs_ok = true;
+        for sib in &moved_siblings {
+            if !trial.claim(sib.holder, &sib.assignment.ranges) {
+                sibs_ok = false;
+                break;
+            }
+        }
+        if !sibs_ok {
+            continue;
+        }
+
+        let new_windows = bridge_assign.ranges.clone();
+        let mut ordered_children: Vec<&RebalancePeer> = bridge_children.iter().collect();
+        ordered_children.push(target);
+        ordered_children.sort_by_key(|p| peer_priority_key(p));
+
+        let mut child_assignments = Vec::new();
+        let mut target_assignment = None;
+        let mut all_fit = true;
+        for dev in ordered_children {
+            // Clear boot preference so children pack cleanly inside the new window.
+            let fresh = RebalancePeer {
+                boot: Vec::new(),
+                ..dev.clone()
+            };
+            let Some(a) = assign_peer(&fresh, &trial, Some(&new_windows)) else {
+                all_fit = false;
+                break;
+            };
+            if !trial.claim(dev.holder, &a.ranges) {
+                all_fit = false;
+                break;
+            }
+            if dev.holder == target.holder {
+                target_assignment = Some(a);
+            } else {
+                child_assignments.push(PlannedAssignment {
+                    holder: dev.holder,
+                    assignment: a,
+                });
+            }
+        }
+
+        if all_fit && let Some(target_assign) = target_assignment {
+            return Some(BridgeRebalancePlan {
+                bridge: PlannedAssignment {
+                    holder: bridge.holder,
+                    assignment: bridge_assign,
+                },
+                moved_siblings,
+                children: child_assignments,
+                target: target_assign,
+            });
+        }
+    }
+
+    None
 }
 
 #[cfg(test)]
@@ -1290,6 +1808,310 @@ mod tests {
         assert_eq!(
             assigned_acpi.partials[0].as_range(),
             Some((0xB000_0000, 0x1000_0000))
+        );
+    }
+
+    #[test]
+    fn peer_rebalance_relocates_overlapping_device_for_fixed_newcomer() {
+        let mut claims = Claims::new();
+        // Started peer 10 holds relocatable 1 MiB BAR at 0x8000_0000..0x800F_FFFF.
+        let peer_req = IoDescriptor::range(
+            0,
+            TYPE_MEMORY,
+            1,
+            0,
+            Wanted {
+                length: 0x10_0000,
+                alignment: 0x10_0000,
+                minimum: 0x8000_0000,
+                maximum: 0x80FF_FFFF,
+            },
+        );
+        let peer_first = assign(&list(vec![peer_req.clone()]), &[], &claims, NOBODY).unwrap();
+        assert!(claims.claim(10, &peer_first.ranges));
+        assert_eq!(
+            peer_first.partials[0].as_range(),
+            Some((0x8000_0000, 0x10_0000))
+        );
+
+        // Newcomer 20 requires a FIXED 1 MiB range at 0x8000_0000..0x800F_FFFF.
+        let newcomer_req = IoDescriptor::range(
+            0,
+            TYPE_MEMORY,
+            1,
+            0,
+            Wanted {
+                length: 0x10_0000,
+                alignment: 0x10_0000,
+                minimum: 0x8000_0000,
+                maximum: 0x800F_FFFF,
+            },
+        );
+        // Direct assignment fails with conflict.
+        assert_eq!(
+            assign(&list(vec![newcomer_req.clone()]), &[], &claims, NOBODY),
+            Err(Failure::Conflict(0))
+        );
+
+        let peer = RebalancePeer {
+            holder: 10,
+            lists: vec![list(vec![peer_req])],
+            boot: vec![],
+            parent_windows: vec![],
+            exempt_holders: vec![],
+        };
+        let target = RebalancePeer {
+            holder: 20,
+            lists: vec![list(vec![newcomer_req])],
+            boot: vec![],
+            parent_windows: vec![],
+            exempt_holders: vec![],
+        };
+
+        let plan = plan_rebalance(&target, &claims, &[peer]).unwrap();
+        assert_eq!(
+            plan.target.partials[0].as_range(),
+            Some((0x8000_0000, 0x10_0000))
+        );
+        assert_eq!(plan.moved_peers.len(), 1);
+        assert_eq!(plan.moved_peers[0].holder, 10);
+        assert_eq!(
+            plan.moved_peers[0].assignment.partials[0].as_range(),
+            Some((0x8010_0000, 0x10_0000))
+        );
+    }
+
+    #[test]
+    fn peer_rebalance_fails_cleanly_when_only_blocker_is_not_stoppable() {
+        let mut claims = Claims::new();
+        assert!(claims.claim(
+            10,
+            &[Range {
+                space: Space::Memory,
+                start: 0x8000_0000,
+                end: 0x800F_FFFF,
+                shared: false,
+            }]
+        ));
+        let newcomer_req = IoDescriptor::range(
+            0,
+            TYPE_MEMORY,
+            1,
+            0,
+            Wanted {
+                length: 0x10_0000,
+                alignment: 0x10_0000,
+                minimum: 0x8000_0000,
+                maximum: 0x800F_FFFF,
+            },
+        );
+        let target = RebalancePeer {
+            holder: 20,
+            lists: vec![list(vec![newcomer_req])],
+            boot: vec![],
+            parent_windows: vec![],
+            exempt_holders: vec![],
+        };
+        // Peer 10 is excluded (e.g. NOT_DISABLEABLE) -> no plan.
+        assert!(plan_rebalance(&target, &claims, &[]).is_none());
+    }
+
+    #[test]
+    fn bridge_rebalance_expands_forwarding_window_and_repacks_children() {
+        let root_bridge = 1usize;
+        let pci_bridge = 100usize;
+        let child_a = 101usize;
+        let child_b = 102usize;
+
+        let mut claims = Claims::new();
+        let root_win = Range {
+            space: Space::Memory,
+            start: 0x9000_0000,
+            end: 0x90FF_FFFF, // 16 MiB root window
+            shared: false,
+        };
+        assert!(claims.claim(root_bridge, &[root_win]));
+
+        // Bridge initially has a 1 MiB window at 0x9000_0000..0x900F_FFFF.
+        let bridge_req = IoDescriptor::range(
+            0,
+            TYPE_MEMORY,
+            1,
+            0,
+            Wanted {
+                length: 0x10_0000,
+                alignment: 0x10_0000,
+                minimum: 0x9000_0000,
+                maximum: 0x90FF_FFFF,
+            },
+        );
+        let bridge_init = Range {
+            space: Space::Memory,
+            start: 0x9000_0000,
+            end: 0x900F_FFFF,
+            shared: false,
+        };
+        assert!(claims.claim(pci_bridge, &[bridge_init]));
+
+        // Existing child A occupies the entire 1 MiB bridge window.
+        let child_bar = IoDescriptor::range(
+            0,
+            TYPE_MEMORY,
+            1,
+            0,
+            Wanted {
+                length: 0x10_0000,
+                alignment: 0x10_0000,
+                minimum: 0,
+                maximum: 0xFFFF_FFFF,
+            },
+        );
+        assert!(claims.claim(child_a, &[bridge_init]));
+
+        // New child B behind the same bridge also wants a 1 MiB BAR -> fails in 1 MiB window!
+        let exempt_b = |h: usize| h == child_b || h == pci_bridge || h == root_bridge;
+        assert_eq!(
+            assign_in_windows(
+                &list(vec![child_bar.clone()]),
+                &[],
+                &claims,
+                &exempt_b,
+                &[bridge_init],
+            ),
+            Err(Failure::Conflict(0))
+        );
+
+        let bridge_peer = RebalancePeer {
+            holder: pci_bridge,
+            lists: vec![list(vec![bridge_req])],
+            boot: vec![],
+            parent_windows: vec![root_win],
+            exempt_holders: vec![root_bridge],
+        };
+        let child_a_peer = RebalancePeer {
+            holder: child_a,
+            lists: vec![list(vec![child_bar.clone()])],
+            boot: vec![],
+            parent_windows: vec![bridge_init],
+            exempt_holders: vec![pci_bridge, root_bridge],
+        };
+        let child_b_peer = RebalancePeer {
+            holder: child_b,
+            lists: vec![list(vec![child_bar])],
+            boot: vec![],
+            parent_windows: vec![bridge_init],
+            exempt_holders: vec![pci_bridge, root_bridge],
+        };
+
+        let plan =
+            plan_bridge_rebalance(&bridge_peer, &[child_a_peer], &child_b_peer, &claims, &[])
+                .unwrap();
+        // Bridge window expanded to 2 MiB [0x9000_0000, 0x901F_FFFF].
+        assert_eq!(
+            plan.bridge.assignment.partials[0].as_range(),
+            Some((0x9000_0000, 0x20_0000))
+        );
+        assert_eq!(plan.children.len(), 1);
+        assert_eq!(plan.children[0].holder, child_a);
+        let a_range = plan.children[0].assignment.partials[0].as_range().unwrap();
+        let b_range = plan.target.partials[0].as_range().unwrap();
+        assert_ne!(a_range.0, b_range.0);
+        assert!(a_range.0 >= 0x9000_0000 && a_range.0 + a_range.1 <= 0x9020_0000);
+        assert!(b_range.0 >= 0x9000_0000 && b_range.0 + b_range.1 <= 0x9020_0000);
+    }
+
+    #[test]
+    fn bridge_rebalance_relocates_sibling_when_bridge_cannot_grow_in_place() {
+        let root_bridge = 1usize;
+        let pci_bridge = 100usize;
+        let sibling = 200usize;
+        let child_a = 101usize;
+        let child_b = 102usize;
+
+        let mut claims = Claims::new();
+        let root_win = Range {
+            space: Space::Memory,
+            start: 0x9000_0000,
+            end: 0x902F_FFFF, // 3 MiB total: tight!
+            shared: false,
+        };
+        assert!(claims.claim(root_bridge, &[root_win]));
+
+        // Bridge holds 1 MiB at 0x9000_0000, sibling sits right next to it at 0x9010_0000.
+        let bridge_init = Range {
+            space: Space::Memory,
+            start: 0x9000_0000,
+            end: 0x900F_FFFF,
+            shared: false,
+        };
+        let sib_init = Range {
+            space: Space::Memory,
+            start: 0x9010_0000,
+            end: 0x901F_FFFF,
+            shared: false,
+        };
+        assert!(claims.claim(pci_bridge, &[bridge_init]));
+        assert!(claims.claim(sibling, &[sib_init]));
+        assert!(claims.claim(child_a, &[bridge_init]));
+
+        let mem_1m = IoDescriptor::range(
+            0,
+            TYPE_MEMORY,
+            1,
+            0,
+            Wanted {
+                length: 0x10_0000,
+                alignment: 0x10_0000,
+                minimum: 0x9000_0000,
+                maximum: 0x902F_FFFF,
+            },
+        );
+        let bridge_peer = RebalancePeer {
+            holder: pci_bridge,
+            lists: vec![list(vec![mem_1m.clone()])],
+            boot: vec![],
+            parent_windows: vec![root_win],
+            exempt_holders: vec![root_bridge],
+        };
+        let sib_peer = RebalancePeer {
+            holder: sibling,
+            lists: vec![list(vec![mem_1m.clone()])],
+            boot: vec![],
+            parent_windows: vec![root_win],
+            exempt_holders: vec![root_bridge],
+        };
+        let child_a_peer = RebalancePeer {
+            holder: child_a,
+            lists: vec![list(vec![mem_1m.clone()])],
+            boot: vec![],
+            parent_windows: vec![bridge_init],
+            exempt_holders: vec![pci_bridge, root_bridge],
+        };
+        let child_b_peer = RebalancePeer {
+            holder: child_b,
+            lists: vec![list(vec![mem_1m])],
+            boot: vec![],
+            parent_windows: vec![bridge_init],
+            exempt_holders: vec![pci_bridge, root_bridge],
+        };
+
+        let plan = plan_bridge_rebalance(
+            &bridge_peer,
+            &[child_a_peer],
+            &child_b_peer,
+            &claims,
+            &[sib_peer],
+        )
+        .unwrap();
+        assert_eq!(
+            plan.bridge.assignment.partials[0].as_range(),
+            Some((0x9000_0000, 0x20_0000))
+        );
+        assert_eq!(plan.moved_siblings.len(), 1);
+        assert_eq!(plan.moved_siblings[0].holder, sibling);
+        assert_eq!(
+            plan.moved_siblings[0].assignment.partials[0].as_range(),
+            Some((0x9020_0000, 0x10_0000))
         );
     }
 }

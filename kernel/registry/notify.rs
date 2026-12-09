@@ -16,13 +16,12 @@
 use super::{HIVE, key_of};
 use crate::executive::work;
 use crate::kcore::seh::{DriverCall, DriverFn, Guard};
-use crate::kcore::{Rank, SpinLock, wait};
-use crate::memory::pool;
+use crate::kcore::{Rank, SpinLock};
+use crate::memory::pool::{self, PoolArc};
 use crate::object::{handle, object};
 use crate::syscall::capture::{
     DeferredUserOut, KernelOnlyPtr, Requestor, UserOut, UserOutBuf, UserVa,
 };
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicI32, Ordering};
@@ -38,6 +37,7 @@ use nk_registry::notify::{self, Watch, Watches};
 use nk_registry::{Hive, KeyId};
 
 const TAG_HIVE_NOTIFY: u32 = u32::from_le_bytes(*b"CmHn");
+const TAG_SYNC_NOTIFY: u32 = u32::from_le_bytes(*b"CmSn");
 
 /// Heap-allocated synchronous watch state shared between `WATCHES` and the
 /// waiting thread so early termination of the waiter can never leave `WATCHES`
@@ -49,15 +49,24 @@ struct SyncNotify {
 }
 
 impl SyncNotify {
-    fn new() -> Arc<Self> {
-        Arc::new(Self {
-            ev: crate::kcore::Event::boxed(crate::kcore::EventKind::Notification, false),
-            status: AtomicI32::new(STATUS_PENDING),
-        })
+    fn try_new() -> Result<PoolArc<Self>, NTSTATUS> {
+        let ev = crate::kcore::Event::try_boxed(crate::kcore::EventKind::Notification, false)?;
+        PoolArc::try_new(
+            TAG_SYNC_NOTIFY,
+            Self {
+                ev,
+                status: AtomicI32::new(STATUS_PENDING),
+            },
+        )
     }
 }
 
 /// How a watcher is told: each part may be absent (0 / None).
+///
+/// # Invariants
+/// - When `work_item != 0`, it was exposed from a caller-owned kernel
+///   `WORK_QUEUE_ITEM` pointer kept alive until the watch is signalled, and
+///   `queue` is a validated `WORK_QUEUE_TYPE`.
 struct Telling {
     /// Deferred user-mode `IO_STATUS_BLOCK` bound to the owning process.
     status_block: Option<DeferredUserOut<IO_STATUS_BLOCK>>,
@@ -68,7 +77,40 @@ struct Telling {
     queue: u32,
     /// Heap-allocated `KEVENT` and status slot for synchronous watches
     /// (`asynchronous == 0`).
-    sync: Option<Arc<SyncNotify>>,
+    sync: Option<PoolArc<SyncNotify>>,
+}
+
+impl Telling {
+    /// Tell one watcher with `status`.
+    fn tell(self, status: NTSTATUS) {
+        if let Some(ref sync) = self.sync {
+            sync.status.store(status, Ordering::Release);
+        }
+        if let Some(deferred_iosb) = self.status_block {
+            let iosb = IO_STATUS_BLOCK {
+                Status: status,
+                Information: 0,
+            };
+            deferred_iosb.complete_iosb(iosb).ok();
+        }
+        if let Some(ref event) = self.event {
+            crate::object::event::signal_event_ref(event);
+        }
+        if let Some(ref sync) = self.sync {
+            sync.ev.as_ref().set();
+        }
+        if self.work_item != 0 {
+            // SAFETY: per `Telling` invariants, `work_item` is a live caller-owned
+            // `WORK_QUEUE_ITEM` queued last after status/event publication with
+            // validated `queue`.
+            unsafe {
+                work::queue_raw(
+                    core::ptr::with_exposed_provenance_mut(self.work_item),
+                    self.queue,
+                );
+            }
+        }
+    }
 }
 
 static WATCHES: SpinLock<Watches<Telling>> = SpinLock::new(Rank::TableLeaf, Watches::new());
@@ -79,6 +121,11 @@ static WATCHES: SpinLock<Watches<Telling>> = SpinLock::new(Rank::TableLeaf, Watc
 pub(super) struct Met(Option<Vec<Watch<Telling>>>);
 
 impl Met {
+    /// No watches met.
+    pub(super) const fn empty() -> Self {
+        Self(None)
+    }
+
     /// Tell every watcher: the key changed.
     pub(super) fn tell(self) {
         tell_all(self.0, STATUS_NOTIFY_ENUM_DIR);
@@ -88,43 +135,7 @@ impl Met {
 /// Tell each of `watches` with `status`.
 fn tell_all(watches: Option<Vec<Watch<Telling>>>, status: NTSTATUS) {
     for watch in watches.into_iter().flatten() {
-        // SAFETY: what the watcher gave when it made the watch, which
-        // by the routine's contract stays valid until it is told.
-        unsafe { tell(watch.what, status) };
-    }
-}
-
-/// Tell one watcher.
-///
-/// # Safety
-/// The parts of `telling` are what `ZwNotifyChangeKey` was given, still
-/// valid, and the event is referenced.
-unsafe fn tell(telling: Telling, status: NTSTATUS) {
-    if let Some(ref sync) = telling.sync {
-        sync.status.store(status, Ordering::Release);
-    }
-    if let Some(deferred_iosb) = telling.status_block {
-        let iosb = IO_STATUS_BLOCK {
-            Status: status,
-            Information: 0,
-        };
-        deferred_iosb.complete_iosb(iosb).ok();
-    }
-    if let Some(ref event) = telling.event {
-        // SAFETY: `event` is a live referenced `KEVENT` captured at registration.
-        unsafe { wait::set_event_raw(event.as_ptr(), 0) };
-    }
-    if let Some(ref sync) = telling.sync {
-        sync.ev.as_ref().set();
-    }
-    if telling.work_item != 0 {
-        // SAFETY: queued last after status/event publication; caller owns the work item.
-        unsafe {
-            work::queue_raw(
-                core::ptr::with_exposed_provenance_mut(telling.work_item),
-                telling.queue,
-            );
-        }
+        watch.what.tell(status);
     }
 }
 
@@ -156,11 +167,47 @@ pub(super) fn changed(hive: &Hive, key: KeyId, change: u32) -> Met {
     Met(watches.changed(&chain, change))
 }
 
-/// The key object `body` is going: the watches made through it end,
-/// each told `STATUS_NOTIFY_CLEANUP`.
-pub(super) fn closed(body: *mut c_void) {
-    let ended = WATCHES.lock().closed(body.addr());
-    tell_all(ended, STATUS_NOTIFY_CLEANUP);
+/// The key object with address `owner` is going: the watches made through it
+/// end, each told `STATUS_NOTIFY_CLEANUP`.
+pub(super) fn closed(owner: usize) {
+    let ended = WATCHES.lock().closed(owner);
+    if let Some(ended) = ended {
+        tell_all(Some(ended), STATUS_NOTIFY_CLEANUP);
+        return;
+    }
+    // Zero-allocation fallback on OOM so a closing key handle never leaks watches.
+    loop {
+        let next = WATCHES.lock().remove_first(|w| w.owner == owner);
+        let Some(watch) = next else {
+            break;
+        };
+        watch.what.tell(STATUS_NOTIFY_CLEANUP);
+    }
+}
+
+/// Register `watch` on `key` if `key` is still live under `HIVE.read()` ->
+/// `WATCHES.lock()` (matching `changed()` lock order), dropping any rejected
+/// `Watch` strictly outside `WATCHES` so object teardown never runs at
+/// `DISPATCH_LEVEL`.
+fn register_watch(key: KeyId, watch: Watch<Telling>) -> Result<(), NTSTATUS> {
+    let reg_res = {
+        let hive = HIVE.read();
+        if !hive.is_live(key) {
+            Err((STATUS_KEY_DELETED, Some(watch)))
+        } else {
+            WATCHES
+                .lock()
+                .add(watch)
+                .map_err(|rejected| (STATUS_INSUFFICIENT_RESOURCES, Some(rejected)))
+        }
+    };
+    match reg_res {
+        Ok(()) => Ok(()),
+        Err((st, rejected)) => {
+            drop(rejected);
+            Err(st)
+        }
+    }
 }
 
 /// `CmRegisterMachineHiveLoadedNotification`: register for notification when a
@@ -300,7 +347,7 @@ pub(crate) fn notify_change_key(
         NotifyIosb::Kernel(status_block)
     };
     if asynchronous == 0 {
-        let sync = SyncNotify::new();
+        let sync = SyncNotify::try_new()?;
         if let Some(ref ev) = event {
             crate::object::event::reset_event_ref(ev);
         }
@@ -317,32 +364,18 @@ pub(crate) fn notify_change_key(
                 sync: Some(sync.clone()),
             },
         };
-        // Check key liveness under `HIVE.read()` -> `WATCHES.lock()` (matching
-        // `changed()` lock order) and bind any rejected `Watch` outside `WATCHES`
-        // so `ObRef`/`Arc` never drop at `DISPATCH_LEVEL`.
-        let reg_res = {
-            let hive = HIVE.read();
-            if !hive.is_live(held.key()) {
-                Err((STATUS_KEY_DELETED, Some(watch)))
-            } else {
-                WATCHES
-                    .lock()
-                    .add(watch)
-                    .map_err(|rejected| (STATUS_INSUFFICIENT_RESOURCES, Some(rejected)))
-            }
-        };
-        if let Err((st, rejected)) = reg_res {
-            drop(rejected);
-            return Err(st.into());
-        }
+        register_watch(held.key(), watch)?;
         let wait_st = sync.ev.as_ref().wait_as(None, rq.mode(), false);
         let final_status = sync.status.load(Ordering::Acquire);
         let final_status = if final_status == STATUS_PENDING {
             // Early wakeup (e.g. thread termination): unlink our watch so it
             // does not leak in `WATCHES` holding `ObRef<KEVENT>`.
-            let orphaned = WATCHES
-                .lock()
-                .remove_first(|w| w.what.sync.as_ref().is_some_and(|s| Arc::ptr_eq(s, &sync)));
+            let orphaned = WATCHES.lock().remove_first(|w| {
+                w.what
+                    .sync
+                    .as_ref()
+                    .is_some_and(|s| PoolArc::ptr_eq(s, &sync))
+            });
             drop(orphaned);
             let after = sync.status.load(Ordering::Acquire);
             if after == STATUS_PENDING && wait_st != 0 {
@@ -403,27 +436,8 @@ pub(crate) fn notify_change_key(
             sync: None,
         },
     };
-    // Check key liveness under `HIVE.read()` -> `WATCHES.lock()` and drop any
-    // rejected `Watch` outside `WATCHES` so object deletion never runs at
-    // `DISPATCH_LEVEL` under `Rank::TableLeaf`.
-    let reg_res = {
-        let hive = HIVE.read();
-        if !hive.is_live(held.key()) {
-            Err((STATUS_KEY_DELETED, Some(watch)))
-        } else {
-            WATCHES
-                .lock()
-                .add(watch)
-                .map_err(|rejected| (STATUS_INSUFFICIENT_RESOURCES, Some(rejected)))
-        }
-    };
-    match reg_res {
-        Ok(()) => Ok(NtSuccess::PENDING),
-        Err((st, rejected)) => {
-            drop(rejected);
-            Err(st.into())
-        }
-    }
+    register_watch(held.key(), watch)?;
+    Ok(NtSuccess::PENDING)
 }
 
 #[cfg(feature = "selftest")]

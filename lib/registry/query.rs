@@ -156,8 +156,9 @@ pub trait Reader {
 /// and type, 32 bits each. `None` if the buffer is too small
 /// (`STATUS_BUFFER_TOO_SMALL`): nothing is stored.
 pub fn buffer_data_offset(declared: i32, len: usize) -> Option<usize> {
-    let header = if declared < 0 { 0 } else { 8 };
-    (declared.unsigned_abs() as usize >= header + len).then_some(header)
+    let header: usize = if declared < 0 { 0 } else { 8 };
+    let needed = header.checked_add(len)?;
+    (declared.unsigned_abs() as usize >= needed).then_some(header)
 }
 
 /// The characters of an [`Action::StoreString`]'s text: whole 16-bit

@@ -304,7 +304,10 @@ pub(crate) fn look_later() {
 }
 
 /// Ask the started device `pdo` for its state: one its drivers now
-/// call failed, disabled or removed is taken down as after a start.
+/// call failed, disabled or removed is taken down as after a start;
+/// one reporting `PNP_DEVICE_RESOURCE_REQUIREMENTS_CHANGED` triggers
+/// dynamic resource rebalancing (`IRP_MN_QUERY_STOP_DEVICE` ->
+/// `IRP_MN_STOP_DEVICE` -> re-assign -> `IRP_MN_START_DEVICE`).
 fn requery(eng: &EngineHeld, pdo: &Pdo) {
     let state = query::device_state(pdo);
     if state & (query::PNP_DEVICE_FAILED | query::PNP_DEVICE_DISABLED | query::PNP_DEVICE_REMOVED)
@@ -322,6 +325,15 @@ fn requery(eng: &EngineHeld, pdo: &Pdo) {
             pdo,
             node::CM_PROB_FAILED_POST_START,
             format_args!("its drivers report it unusable (device state {state:#x})"),
+        );
+    } else if state & query::PNP_DEVICE_RESOURCE_REQUIREMENTS_CHANGED != 0
+        && let Err(status) = rebalance_self(eng, pdo)
+        && let Some(found) = node::get(pdo.addr())
+    {
+        kprintln!(
+            "pnp: {}: resource rebalance declined ({:#010x})",
+            found.instance,
+            status.cast_unsigned()
         );
     }
 }
@@ -356,79 +368,311 @@ pub(crate) fn retry_deferred_after_sysroot() {
     boot_drivers_loaded();
 }
 
-/// Collect all nodes with an active stack (`Started` or `Stacked`) in the
-/// subtree rooted at `pdo` in post-order (children before parents) so
-/// query-remove and remove run strictly bottom-up. Returns `Err` if any node
-/// in the subtree is already in a deferred-removal state (`SurpriseRemoved` or
-/// `RemovePending`), preventing `query_remove_subtree_locked` from clobbering
-/// pending removals or leaking the deferred-removal counter.
-fn collect_removable_subtree(
-    pdo: usize,
-    out: &mut Vec<(Pdo, bool)>,
-) -> Result<(), (NTSTATUS, u32)> {
-    let Some(found) = node::get(pdo) else {
-        return Ok(());
-    };
-    if found.state().is_deferred_removal() {
-        return Err((STATUS_UNSUCCESSFUL, 0));
-    }
-    for child in &found.children {
-        collect_removable_subtree(*child, out)?;
-    }
-    if found.state().needs_query_remove_teardown() {
-        out.push((found.pdo_ref().clone(), found.state() == State::Started));
-    }
-    Ok(())
+/// RAII rollback guard for two-phase PnP stop (`IRP_MN_QUERY_STOP_DEVICE`).
+///
+/// Tracks every device transitioned `Started -> QueryStopped` after
+/// `IRP_MN_QUERY_STOP_DEVICE` succeeded. Unless [`commit`](Self::commit) is
+/// called to proceed to `IRP_MN_STOP_DEVICE`, dropping this guard automatically
+/// sends `IRP_MN_CANCEL_STOP_DEVICE` in reverse order and restores every
+/// queried node back to `State::Started`.
+#[must_use]
+struct QueryStopGuard<'e> {
+    _eng: &'e EngineHeld,
+    queried: Vec<Pdo>,
+    committed: bool,
 }
 
-/// Recursively query-remove a device subtree (`PiCMQueryRemove` /
-/// `CM_Query_And_Remove_SubTree`) in two phases bottom-up:
-/// Phase 1 checks open references and sends `IRP_MN_QUERY_REMOVE_DEVICE` to
-/// every started node, cancelling all previously queried nodes in reverse
-/// order with `IRP_MN_CANCEL_REMOVE_DEVICE` if any node vetoes.
-/// Phase 2 commits `IRP_MN_REMOVE_DEVICE` and teardown bottom-up for every
-/// started or stacked node once the entire subtree has agreed.
+impl<'e> QueryStopGuard<'e> {
+    fn new(eng: &'e EngineHeld) -> Self {
+        Self {
+            _eng: eng,
+            queried: Vec::new(),
+            committed: false,
+        }
+    }
+
+    /// Ask `target` whether it can stop for dynamic resource rebalancing.
+    fn query(&mut self, target: &Pdo) -> Result<(), NTSTATUS> {
+        let Some(found) = node::get(target.addr()) else {
+            return Err(STATUS_NO_SUCH_DEVICE);
+        };
+        if found.state() != State::Started || found.reported || found.parent == 0 {
+            return Err(STATUS_UNSUCCESSFUL);
+        }
+        if query::device_state(target) & query::PNP_DEVICE_NOT_DISABLEABLE != 0 {
+            return Err(STATUS_UNSUCCESSFUL);
+        }
+        let (qst, _) = query::pnp_simple(target, IRP_MN_QUERY_STOP_DEVICE);
+        if !nt_success(qst) {
+            query::pnp_simple(target, IRP_MN_CANCEL_STOP_DEVICE);
+            return Err(qst);
+        }
+        let transitioned =
+            node::with(target.addr(), |n| n.transition(Event::QueryStop).is_ok()).unwrap_or(false);
+        if !transitioned {
+            query::pnp_simple(target, IRP_MN_CANCEL_STOP_DEVICE);
+            return Err(STATUS_UNSUCCESSFUL);
+        }
+        self.queried.push(target.clone());
+        Ok(())
+    }
+
+    /// Commit the query-stop phase and return all `QueryStopped` targets in
+    /// bottom-up order for immediate `IRP_MN_STOP_DEVICE` delivery.
+    fn commit(mut self) -> Vec<Pdo> {
+        self.committed = true;
+        core::mem::take(&mut self.queried)
+    }
+}
+
+impl Drop for QueryStopGuard<'_> {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        for prev in self.queried.iter().rev() {
+            query::pnp_simple(prev, IRP_MN_CANCEL_STOP_DEVICE);
+            node::with(prev.addr(), |n| {
+                let tr = n.transition(Event::CancelStop);
+                debug_assert!(tr.is_ok());
+            });
+        }
+    }
+}
+
+/// RAII rollback guard for two-phase orderly PnP removal / eject queries.
+///
+/// Tracks every target-device notification batch (`GUID_TARGET_DEVICE_QUERY_REMOVE`)
+/// and every stack that succeeded `IRP_MN_QUERY_REMOVE_DEVICE`. Unless
+/// [`commit`](Self::commit) is called after the entire closure agrees, dropping
+/// this guard automatically sends `IRP_MN_CANCEL_REMOVE_DEVICE` in reverse
+/// order and `GUID_TARGET_DEVICE_REMOVE_CANCELLED` to all previously notified
+/// subscribers.
+#[must_use]
+struct QueryRemoveGuard<'e> {
+    _eng: &'e EngineHeld,
+    notified: Vec<Vec<(u64, usize)>>,
+    queried: Vec<Pdo>,
+    committed: bool,
+}
+
+impl<'e> QueryRemoveGuard<'e> {
+    fn new(eng: &'e EngineHeld) -> Self {
+        Self {
+            _eng: eng,
+            notified: Vec::new(),
+            queried: Vec::new(),
+            committed: false,
+        }
+    }
+
+    /// Query `target` for orderly removal:
+    /// 1. Deliver `GUID_TARGET_DEVICE_QUERY_REMOVE` synchronously so subscribers
+    ///    can close open handles cleanly or veto.
+    /// 2. Check `PNP_DEVICE_NOT_DISABLEABLE` and open device-stack references.
+    /// 3. Send `IRP_MN_QUERY_REMOVE_DEVICE` (cancelling the local stack
+    ///    immediately if a lower driver in that stack vetoes).
+    fn query(&mut self, target: &Pdo) -> Result<(), (NTSTATUS, u32)> {
+        match super::notify::query_remove(target.addr()) {
+            Ok(batch) => {
+                if !batch.is_empty() {
+                    self.notified.push(batch);
+                }
+            }
+            Err((st, partial)) => {
+                if !partial.is_empty() {
+                    self.notified.push(partial);
+                }
+                // `PNP_VetoDriver = 3`.
+                return Err((st, 3));
+            }
+        }
+        if query::device_state(target) & query::PNP_DEVICE_NOT_DISABLEABLE != 0 {
+            // `PNP_VetoDevice = 5`.
+            return Err((STATUS_UNSUCCESSFUL, 5));
+        }
+        // SAFETY: `target` owns a live OB reference to the PDO; `_eng` proves
+        // `ENGINE.mutex` is held at `PASSIVE_LEVEL`.
+        if unsafe { device::stack_has_references(target.as_ptr()) } {
+            // `PNP_VetoOutstandingOpen = 6`.
+            return Err((STATUS_UNSUCCESSFUL, 6));
+        }
+        let (qst, _) = query::pnp_simple(target, IRP_MN_QUERY_REMOVE_DEVICE);
+        if !nt_success(qst) {
+            query::pnp_simple(target, IRP_MN_CANCEL_REMOVE_DEVICE);
+            // `PNP_VetoDriver = 3`.
+            return Err((qst, 3));
+        }
+        self.queried.push(target.clone());
+        Ok(())
+    }
+
+    fn commit(mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for QueryRemoveGuard<'_> {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        for prev in self.queried.iter().rev() {
+            query::pnp_simple(prev, IRP_MN_CANCEL_REMOVE_DEVICE);
+        }
+        for batch in self.notified.iter().rev() {
+            super::notify::cancel_remove(batch);
+        }
+    }
+}
+
+/// RAII rollback guard for `IRP_MN_SET_LOCK` hardware-slot unlocks during
+/// PnP eject.
+///
+/// Tracks every unlocked `LockSupported` PDO and automatically re-locks them
+/// (`IRP_MN_SET_LOCK(true)`) in reverse order on `Drop` unless
+/// [`commit`](Self::commit) is called after eject succeeds.
+#[must_use]
+struct LockGuard<'e> {
+    _eng: &'e EngineHeld,
+    unlocked: Vec<Pdo>,
+    committed: bool,
+}
+
+impl<'e> LockGuard<'e> {
+    fn new(eng: &'e EngineHeld) -> Self {
+        Self {
+            _eng: eng,
+            unlocked: Vec::new(),
+            committed: false,
+        }
+    }
+
+    /// Unlock `target` (`IRP_MN_SET_LOCK(false)`), recording it for automatic
+    /// re-lock if the eject aborts before [`commit`](Self::commit).
+    fn unlock(&mut self, target: &Pdo) -> Result<(), NTSTATUS> {
+        let st = query::set_lock(target, false);
+        if !nt_success(st) && st != STATUS_NOT_SUPPORTED {
+            return Err(st);
+        }
+        self.unlocked.push(target.clone());
+        Ok(())
+    }
+
+    fn commit(mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for LockGuard<'_> {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        for prev in self.unlocked.iter().rev() {
+            let _ = query::set_lock(prev, true);
+        }
+    }
+}
+
+/// Resolved transitive removal/eject closure in bottom-up teardown order.
+struct ResolvedClosure {
+    targets: Vec<(Pdo, bool)>,
+    eject_targets: Vec<(Pdo, u32)>,
+}
+
+/// Build the transitive bottom-up removal/eject closure for `root_pdo` across
+/// bus children, `RemovalRelations`, and (when `include_eject` is true)
+/// `EjectionRelations`.
+///
+/// Refuses with `Err` if any node in the closure is already in a deferred-
+/// removal state (`SurpriseRemoved` or `RemovePending`) so pending removals
+/// cannot be clobbered or double-counted.
+fn collect_removal_closure(
+    _eng: &EngineHeld,
+    root_pdo: usize,
+    include_eject: bool,
+) -> Result<ResolvedClosure, (NTSTATUS, u32)> {
+    let closure = relations::removal_closure(
+        &[root_pdo],
+        include_eject,
+        |addr| node::get(addr).map(|n| n.children).unwrap_or_default(),
+        |addr| {
+            let Some(n) = node::get(addr) else {
+                return Vec::new();
+            };
+            if n.state() != State::Started {
+                return Vec::new();
+            }
+            query::relations(n.pdo_ref(), REMOVAL_RELATIONS)
+                .ok()
+                .flatten()
+                .map(|pdos| pdos.into_iter().map(|p| p.addr()).collect())
+                .unwrap_or_default()
+        },
+        |addr| {
+            let Some(n) = node::get(addr) else {
+                return Vec::new();
+            };
+            if n.state() != State::Started {
+                return Vec::new();
+            }
+            query::relations(n.pdo_ref(), EJECTION_RELATIONS)
+                .ok()
+                .flatten()
+                .map(|pdos| pdos.into_iter().map(|p| p.addr()).collect())
+                .unwrap_or_default()
+        },
+    );
+
+    let mut targets = Vec::new();
+    for addr in &closure.teardown_order {
+        let Some(found) = node::get(*addr) else {
+            continue;
+        };
+        if found.state().is_deferred_removal() {
+            return Err((STATUS_UNSUCCESSFUL, 0));
+        }
+        if found.state().needs_query_remove_teardown() {
+            targets.push((found.pdo_ref().clone(), found.state() == State::Started));
+        }
+    }
+    let mut eject_targets = Vec::new();
+    for addr in &closure.eject_targets {
+        if let Some(found) = node::get(*addr) {
+            eject_targets.push((found.pdo_ref().clone(), found.capabilities));
+        }
+    }
+    Ok(ResolvedClosure {
+        targets,
+        eject_targets,
+    })
+}
+
+/// Recursively query-remove a device subtree and its transitive
+/// `RemovalRelations` (`PiCMQueryRemove` / `CM_Query_And_Remove_SubTree`) in
+/// two phases bottom-up under RAII [`QueryRemoveGuard`].
 fn query_remove_subtree_locked(eng: &EngineHeld, pdo: usize) -> Result<(), (NTSTATUS, u32)> {
     let Some(root) = node::get(pdo) else {
         return Err((STATUS_NO_SUCH_DEVICE, 0));
     };
-    if root.state().is_deferred_removal() {
+    if root.parent == 0 || root.state().is_deferred_removal() {
         return Err((STATUS_UNSUCCESSFUL, 0));
     }
-    let mut targets: Vec<(Pdo, bool)> = Vec::new();
-    collect_removable_subtree(pdo, &mut targets)?;
+    let ResolvedClosure { targets, .. } = collect_removal_closure(eng, pdo, false)?;
 
-    // Phase 1: query every started node bottom-up; roll back all queried nodes
-    // on any open-reference or driver veto before removing anything.
-    let mut queried: Vec<Pdo> = Vec::new();
+    // Phase 1: notify target-device subscribers, check open references, and
+    // query every started node bottom-up; `QueryRemoveGuard::drop` rolls back
+    // all queried nodes and notifications automatically on any veto.
+    let mut guard = QueryRemoveGuard::new(eng);
     for (target, is_started) in &targets {
-        if !*is_started {
-            continue;
+        if *is_started {
+            guard.query(target)?;
         }
-        // SAFETY: `target` owns a live OB reference to the PDO; `eng` proves
-        // `ENGINE.mutex` is held at `PASSIVE_LEVEL`.
-        let has_refs = unsafe { device::stack_has_references(target.as_ptr()) };
-        let veto = if has_refs {
-            // `PNP_VetoOutstandingOpen = 6`.
-            Some((STATUS_UNSUCCESSFUL, 6))
-        } else {
-            let (qst, _) = query::pnp_simple(target, IRP_MN_QUERY_REMOVE_DEVICE);
-            (!nt_success(qst)).then(|| {
-                query::pnp_simple(target, IRP_MN_CANCEL_REMOVE_DEVICE);
-                // `PNP_VetoDriver = 3`.
-                (STATUS_UNSUCCESSFUL, 3)
-            })
-        };
-        if let Some(err) = veto {
-            for prev in queried.iter().rev() {
-                query::pnp_simple(prev, IRP_MN_CANCEL_REMOVE_DEVICE);
-            }
-            return Err(err);
-        }
-        queried.push(target.clone());
     }
+    guard.commit();
 
-    // Phase 2: every started/stacked node in the subtree agreed — commit
+    // Phase 2: every started/stacked node in the closure agreed — commit
     // removal bottom-up.
     for (target, _) in &targets {
         let Some(found) = node::get(target.addr()) else {
@@ -439,6 +683,7 @@ fn query_remove_subtree_locked(eng: &EngineHeld, pdo: usize) -> Result<(), (NTST
         if !found.reported {
             query::pnp_simple(target, IRP_MN_REMOVE_DEVICE);
         }
+        super::notify::device_removed(target.addr());
         // SAFETY: `target` owns a live OB reference to the PDO.
         unsafe { crate::power::fx::abandon_device(target.as_ptr()) };
         take_back(eng, target);
@@ -462,6 +707,103 @@ fn query_remove_subtree_locked(eng: &EngineHeld, pdo: usize) -> Result<(), (NTST
         }
     });
     Ok(())
+}
+
+/// Execute orderly PnP eject (`IoRequestDeviceEject` / `IoRequestDeviceEjectEx`).
+///
+/// For a PnP tree node: expands descendants + `RemovalRelations` +
+/// `EjectionRelations` bottom-up, runs synchronous target-device query-remove
+/// notifications and `IRP_MN_QUERY_REMOVE_DEVICE` under [`QueryRemoveGuard`],
+/// unlocks any `LockSupported` slots under [`LockGuard`], commits removal
+/// bottom-up (`IRP_MN_REMOVE_DEVICE`), and delivers `IRP_MN_EJECT` once the
+/// closure is cleanly torn down. Any veto or unlock failure automatically
+/// rolls back locks, `IRP_MN_CANCEL_REMOVE_DEVICE`, and
+/// `GUID_TARGET_DEVICE_REMOVE_CANCELLED` in reverse order.
+///
+/// For a standalone non-tree PDO (not registered in `node::TREE`), sends
+/// `IRP_MN_QUERY_REMOVE_DEVICE` followed by `IRP_MN_CANCEL_REMOVE_DEVICE` on
+/// veto or `IRP_MN_EJECT` on success.
+fn eject_device_locked(eng: &EngineHeld, pdo: &Pdo) -> NTSTATUS {
+    let Some(root) = node::get(pdo.addr()) else {
+        let (qr_st, _) = query::pnp_simple(pdo, IRP_MN_QUERY_REMOVE_DEVICE);
+        if !nt_success(qr_st) && qr_st != STATUS_NOT_SUPPORTED {
+            let _ = query::pnp_simple(pdo, IRP_MN_CANCEL_REMOVE_DEVICE);
+            return qr_st;
+        }
+        let (ej_st, _) = query::pnp_simple(pdo, IRP_MN_EJECT);
+        return if ej_st == STATUS_NOT_SUPPORTED {
+            STATUS_SUCCESS
+        } else {
+            ej_st
+        };
+    };
+    if root.parent == 0 {
+        return STATUS_INVALID_DEVICE_REQUEST;
+    }
+    if root.state().is_deferred_removal() {
+        return STATUS_UNSUCCESSFUL;
+    }
+
+    let ResolvedClosure {
+        targets,
+        eject_targets,
+    } = match collect_removal_closure(eng, pdo.addr(), true) {
+        Ok(c) => c,
+        Err((st, _)) => return st,
+    };
+
+    // Phase 1: query-remove every started node bottom-up, then unlock any
+    // lockable eject targets. Drop order (`lock_guard` before `rm_guard`)
+    // guarantees slots are re-locked before `IRP_MN_CANCEL_REMOVE_DEVICE` and
+    // `GUID_TARGET_DEVICE_REMOVE_CANCELLED` run on any failure.
+    let mut rm_guard = QueryRemoveGuard::new(eng);
+    for (target, is_started) in &targets {
+        if *is_started && let Err((st, _)) = rm_guard.query(target) {
+            return st;
+        }
+    }
+    let mut lock_guard = LockGuard::new(eng);
+    for (ej, caps) in &eject_targets {
+        if caps & DEVICE_CAPABILITY_LOCK_SUPPORTED != 0
+            && let Err(st) = lock_guard.unlock(ej)
+        {
+            return st;
+        }
+    }
+
+    // Phase 2: every node agreed and slots unlocked — commit removal bottom-up.
+    rm_guard.commit();
+    for (target, _) in &targets {
+        remove(eng, target, false);
+    }
+
+    // Refuse to eject hardware if any target was deferred (a concurrent open
+    // raced in after Phase 1); `lock_guard` re-locks on drop.
+    for (ej, _) in &eject_targets {
+        if node::get(ej.addr()).is_some() {
+            return STATUS_UNSUCCESSFUL;
+        }
+    }
+
+    // Phase 3: send `IRP_MN_EJECT` to each ejectable target in bottom-up order.
+    let mut final_status = STATUS_SUCCESS;
+    for (ej, caps) in &eject_targets {
+        let should_eject = ej.addr() == pdo.addr()
+            || (caps
+                & (DEVICE_CAPABILITY_EJECT_SUPPORTED | DEVICE_CAPABILITY_WARM_EJECT_SUPPORTED)
+                != 0);
+        if !should_eject {
+            continue;
+        }
+        let (ej_st, _) = query::pnp_simple(ej, IRP_MN_EJECT);
+        if !nt_success(ej_st) && ej_st != STATUS_NOT_SUPPORTED && nt_success(final_status) {
+            final_status = ej_st;
+        }
+    }
+    if nt_success(final_status) {
+        lock_guard.commit();
+    }
+    final_status
 }
 
 /// Orderly query-remove and tear down a device stack (`PiCMQueryRemove` /
@@ -554,23 +896,8 @@ pub(crate) fn settle() {
                         callback,
                         context,
                     }) => {
-                        use nk_ntabi::pnp::{
-                            IRP_MN_CANCEL_REMOVE_DEVICE, IRP_MN_EJECT, IRP_MN_QUERY_REMOVE_DEVICE,
-                        };
                         let eject_status = if eject {
-                            let (qr_st, _) = query::pnp_simple(&pdo, IRP_MN_QUERY_REMOVE_DEVICE);
-                            if !nt_success(qr_st) && qr_st != STATUS_NOT_SUPPORTED {
-                                let _ = query::pnp_simple(&pdo, IRP_MN_CANCEL_REMOVE_DEVICE);
-                                qr_st
-                            } else {
-                                remove(eng, &pdo, false);
-                                let (ej_st, _) = query::pnp_simple(&pdo, IRP_MN_EJECT);
-                                if ej_st == STATUS_NOT_SUPPORTED {
-                                    STATUS_SUCCESS
-                                } else {
-                                    ej_st
-                                }
-                            }
+                            eject_device_locked(eng, &pdo)
                         } else {
                             remove(eng, &pdo, true);
                             STATUS_SUCCESS
@@ -635,7 +962,7 @@ fn advance(eng: &EngineHeld, pdo: &Pdo) -> bool {
             true
         }
         State::SurpriseRemoved | State::RemovePending => finish_remove_subtree(eng, pdo),
-        State::Started | State::Failed => false,
+        State::Started | State::QueryStopped | State::Stopped | State::Failed => false,
     }
 }
 
@@ -1142,10 +1469,46 @@ fn release_vectors(vectors: &[u32]) {
     }
 }
 
-/// Choose the device's resources out of its requirements (as its
-/// drivers filtered them) and translate them. The problem code and the
-/// reason if that cannot be done.
-fn give(eng: &EngineHeld, found: &Node, filtered: &[u8]) -> Result<Given, (u32, &'static str)> {
+/// Whether `parent_addr` acts as a PCI/PCIe bridge constraining `child_interface`
+/// allocations to its assigned forwarding windows.
+fn parent_bridge_windows(
+    eng: &EngineHeld,
+    parent_addr: usize,
+    child_interface: u32,
+) -> Vec<assign::Range> {
+    if parent_addr == 0 {
+        return Vec::new();
+    }
+    let Some(p) = node::get(parent_addr) else {
+        return Vec::new();
+    };
+    let is_pci_svc = p
+        .service
+        .as_deref()
+        .is_some_and(|svc| svc.eq_ignore_ascii_case("pci"));
+    let is_pci_node = p
+        .instance
+        .get(..4)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("PCI\\"));
+    let is_root_bridge = p.instance.get(..12).is_some_and(|prefix| {
+        prefix.eq_ignore_ascii_case("ACPI\\PNP0A08") || prefix.eq_ignore_ascii_case("ACPI\\PNP0A03")
+    });
+    let is_bridge = (is_pci_svc && (is_pci_node || is_root_bridge))
+        || child_interface == nk_pnp::prt::INTERFACE_TYPE_PCI_BUS;
+    if !is_bridge {
+        return Vec::new();
+    }
+    with_claims(eng, |claims| claims.assigned_ranges(parent_addr))
+}
+
+/// Translate `assignment` into a complete [`Given`] (interrupt vectors,
+/// connection data, and serialized raw/translated `CM_RESOURCE_LIST`s).
+fn finalize_given(
+    found: &Node,
+    requirements: &Requirements,
+    assignment: assign::Assignment,
+    pci_routed_irq: Option<nk_pnp::prt::PrtIrq>,
+) -> Result<Given, (u32, &'static str)> {
     let nothing = Given {
         raw: Vec::new(),
         translated: Vec::new(),
@@ -1154,68 +1517,6 @@ fn give(eng: &EngineHeld, found: &Node, filtered: &[u8]) -> Result<Given, (u32, 
         vectors: Vec::new(),
         connection: Vec::new(),
     };
-    if filtered.is_empty() {
-        return Ok(nothing);
-    }
-    let invalid = (
-        node::CM_PROB_INVALID_DATA,
-        "its resource requirements are malformed",
-    );
-    let requirements = Requirements::parse(filtered).ok_or(invalid)?;
-    let mut boot: Vec<Partial> = ResourceList::parse(&found.boot)
-        .map(|(list, _)| list.partials().cloned().collect())
-        .unwrap_or_default();
-    let wants_line_interrupt = requirements.lists.iter().any(|list| {
-        list.descriptors
-            .iter()
-            .any(|d| d.kind == TYPE_INTERRUPT && d.flags & INTERRUPT_MESSAGE == 0)
-    });
-    let pci_routed_irq =
-        if requirements.interface == nk_pnp::prt::INTERFACE_TYPE_PCI_BUS && wants_line_interrupt {
-            route_pci_interrupt(found)
-        } else {
-            None
-        };
-    if let Some(irq) = pci_routed_irq {
-        nk_pnp::prt::apply_routed_gsi(&mut boot, irq.gsi);
-    }
-    // Its ancestors do not stand in its way, nor what was kept for it.
-    // When the immediate parent is a PCIe/PCI root bridge (`ACPI\PNP0A08` /
-    // `ACPI\PNP0A03`) or a PCI-to-PCI bridge (`PCI\...`), constrain child
-    // Memory/Port/BusNumber allocations to lie inside the parent bridge's
-    // assigned forwarding windows.
-    let pdo = found.pdo();
-    let exempt = |holder: usize| node::is_at_or_above(holder, pdo);
-    let is_pci_bridge_parent = found.parent != 0
-        && node::get(found.parent).is_some_and(|p| {
-            let is_pci_svc = p
-                .service
-                .as_deref()
-                .is_some_and(|svc| svc.eq_ignore_ascii_case("pci"));
-            let is_pci_node = p
-                .instance
-                .get(..4)
-                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("PCI\\"));
-            let is_root_bridge = p.instance.get(..12).is_some_and(|prefix| {
-                prefix.eq_ignore_ascii_case("ACPI\\PNP0A08")
-                    || prefix.eq_ignore_ascii_case("ACPI\\PNP0A03")
-            });
-            is_pci_svc && (is_pci_node || is_root_bridge)
-        });
-    let assignment = with_claims(eng, |claims| {
-        let parent_windows = if is_pci_bridge_parent {
-            claims.assigned_ranges(found.parent)
-        } else {
-            Vec::new()
-        };
-        requirements.lists.iter().find_map(|list| {
-            assign::assign_in_windows(list, &boot, claims, &exempt, &parent_windows).ok()
-        })
-    })
-    .ok_or((
-        node::CM_PROB_NORMAL_CONFLICT,
-        "the resources it requires are not free",
-    ))?;
     if assignment.partials.is_empty() {
         return Ok(nothing);
     }
@@ -1277,6 +1578,67 @@ fn give(eng: &EngineHeld, found: &Node, filtered: &[u8]) -> Result<Given, (u32, 
     given.translated =
         ResourceList::of(requirements.interface, requirements.bus, translated).to_bytes();
     Ok(given)
+}
+
+/// Resolve PCI `_PRT` routing for `found` if `requirements` asks for a line
+/// interrupt on a PCI bus.
+fn pci_irq_for(found: &Node, requirements: &Requirements) -> Option<nk_pnp::prt::PrtIrq> {
+    let wants_line_interrupt = requirements.lists.iter().any(|list| {
+        list.descriptors
+            .iter()
+            .any(|d| d.kind == TYPE_INTERRUPT && d.flags & INTERRUPT_MESSAGE == 0)
+    });
+    if requirements.interface == nk_pnp::prt::INTERFACE_TYPE_PCI_BUS && wants_line_interrupt {
+        route_pci_interrupt(found)
+    } else {
+        None
+    }
+}
+
+/// Choose the device's resources out of its requirements (as its
+/// drivers filtered them) and translate them. The problem code and the
+/// reason if that cannot be done.
+fn give(eng: &EngineHeld, found: &Node, filtered: &[u8]) -> Result<Given, (u32, &'static str)> {
+    let nothing = Given {
+        raw: Vec::new(),
+        translated: Vec::new(),
+        ranges: Vec::new(),
+        interrupts: Vec::new(),
+        vectors: Vec::new(),
+        connection: Vec::new(),
+    };
+    if filtered.is_empty() {
+        return Ok(nothing);
+    }
+    let invalid = (
+        node::CM_PROB_INVALID_DATA,
+        "its resource requirements are malformed",
+    );
+    let requirements = Requirements::parse(filtered).ok_or(invalid)?;
+    let mut boot: Vec<Partial> = ResourceList::parse(&found.boot)
+        .map(|(list, _)| list.partials().cloned().collect())
+        .unwrap_or_default();
+    let pci_routed_irq = pci_irq_for(found, &requirements);
+    if let Some(irq) = pci_routed_irq {
+        nk_pnp::prt::apply_routed_gsi(&mut boot, irq.gsi);
+    }
+    // Its ancestors do not stand in its way, nor what was kept for it.
+    // When the immediate parent is a PCIe/PCI bridge with assigned forwarding
+    // windows, constrain child Memory/Port/BusNumber allocations to lie inside
+    // those windows.
+    let pdo = found.pdo();
+    let exempt = |holder: usize| node::is_at_or_above(holder, pdo);
+    let parent_windows = parent_bridge_windows(eng, found.parent, requirements.interface);
+    let assignment = with_claims(eng, |claims| {
+        requirements.lists.iter().find_map(|list| {
+            assign::assign_in_windows(list, &boot, claims, &exempt, &parent_windows).ok()
+        })
+    })
+    .ok_or((
+        node::CM_PROB_NORMAL_CONFLICT,
+        "the resources it requires are not free",
+    ))?;
+    finalize_given(found, &requirements, assignment, pci_routed_irq)
 }
 
 /// How a translated interrupt is delivered, for the device's
@@ -1501,6 +1863,511 @@ fn take_back(eng: &EngineHeld, pdo: &Pdo) {
     with_claims(eng, |claims| claims.release(pdo_addr));
 }
 
+/// Collect all ancestor PDO addresses of `pdo` (including `pdo` itself).
+fn ancestor_holders(pdo: usize) -> Vec<usize> {
+    let mut out = Vec::new();
+    let mut at = pdo;
+    while at != 0 {
+        out.push(at);
+        at = node::get(at).map_or(0, |n| n.parent);
+    }
+    out
+}
+
+/// Build a pure [`assign::RebalancePeer`] description for `found` using
+/// `filtered_override` (if given) or its cached filtered requirements.
+fn peer_descriptor(
+    eng: &EngineHeld,
+    found: &Node,
+    filtered_override: Option<&[u8]>,
+) -> Option<(assign::RebalancePeer, Requirements)> {
+    let req_bytes = filtered_override.unwrap_or_else(|| {
+        if found.filtered_requirements.is_empty() {
+            &found.requirements
+        } else {
+            &found.filtered_requirements
+        }
+    });
+    if req_bytes.is_empty() {
+        return None;
+    }
+    let requirements = Requirements::parse(req_bytes)?;
+    let mut boot: Vec<Partial> = ResourceList::parse(&found.boot)
+        .map(|(list, _)| list.partials().cloned().collect())
+        .unwrap_or_default();
+    if let Some(irq) = pci_irq_for(found, &requirements) {
+        nk_pnp::prt::apply_routed_gsi(&mut boot, irq.gsi);
+    }
+    let parent_windows = parent_bridge_windows(eng, found.parent, requirements.interface);
+    let peer = assign::RebalancePeer {
+        holder: found.pdo(),
+        lists: requirements.lists.clone(),
+        boot,
+        parent_windows,
+        exempt_holders: ancestor_holders(found.pdo()),
+    };
+    Some((peer, requirements))
+}
+
+/// Collect all `State::Started` nodes in `root`'s subtree in strictly
+/// bottom-up order (children before parents), deduplicated.
+fn collect_started_subtree_bottom_up(root: usize, out: &mut Vec<Pdo>) {
+    let Some(found) = node::get(root) else {
+        return;
+    };
+    for child in &found.children {
+        collect_started_subtree_bottom_up(*child, out);
+    }
+    if found.state() == State::Started && !out.iter().any(|p| p.addr() == root) {
+        out.push(found.pdo_ref().clone());
+    }
+}
+
+/// True if `root` and every started node in its subtree is eligible for
+/// stop/rebalance (no root devnode, no driver-reported node).
+fn subtree_stoppable(root: usize) -> bool {
+    let Some(found) = node::get(root) else {
+        return false;
+    };
+    if found.state() == State::Started && (found.reported || found.parent == 0) {
+        return false;
+    }
+    found.children.iter().all(|&c| subtree_stoppable(c))
+}
+
+/// Send `IRP_MN_STOP_DEVICE` to a `QueryStopped` node, release its hardware
+/// resources/interrupts, clear its `AllocConfig`, and transition it to
+/// `State::Stopped`.
+fn stop_one(eng: &EngineHeld, pdo: &Pdo) {
+    let pdo_addr = pdo.addr();
+    query::pnp_simple(pdo, IRP_MN_STOP_DEVICE);
+    take_back(eng, pdo);
+    if let Some(found) = node::get(pdo_addr) {
+        registry::clear_allocation(&found.instance);
+    }
+    node::with(pdo_addr, |n| {
+        let tr = n.transition(Event::Stop);
+        debug_assert!(tr.is_ok());
+    });
+}
+
+/// Claim `given`, write registry allocation/interrupt connection data, send
+/// `IRP_MN_START_DEVICE`, and transition the node to `State::Started`.
+///
+/// When `is_restart` is true, restarts a `State::Stopped` device without
+/// re-registering runtime power framework state or re-enabling interfaces.
+fn apply_and_start_one(
+    eng: &EngineHeld,
+    pdo: &Pdo,
+    found: &Node,
+    filtered: &[u8],
+    given: Given,
+    is_restart: bool,
+) -> Result<(), (u32, &'static str)> {
+    let pdo_addr = pdo.addr();
+    let recorded = with_claims(eng, |claims| {
+        claims.release(pdo_addr);
+        claims.claim(pdo_addr, &given.ranges)
+    }) && io::interrupt::assign(pdo.as_ptr(), &given.interrupts);
+    let lists = (Handed::new(&given.raw), Handed::new(&given.translated));
+    node::with(pdo_addr, |node| {
+        node.filtered_requirements = filtered.to_vec();
+        node.raw = given.raw.clone();
+        node.translated = given.translated.clone();
+        node.vectors = given.vectors.clone();
+    });
+    let (true, (Some(raw), Some(translated))) = (recorded, lists) else {
+        return Err((node::CM_PROB_OUT_OF_MEMORY, "no memory for its resources"));
+    };
+    registry::write_allocation(&found.instance, filtered, &given.raw).ok();
+    if !given.connection.is_empty()
+        && registry::write_connection(&found.instance, &given.connection).is_err()
+    {
+        return Err((
+            node::CM_PROB_OUT_OF_MEMORY,
+            "no memory for its interrupt connection data",
+        ));
+    }
+    if is_restart {
+        kprintln!("pnp: {}: restarting after rebalance", found.instance);
+    } else {
+        kprintln!("pnp: {}: starting", found.instance);
+    }
+    let parameters = start_device_parameters(raw.as_addr(), translated.as_addr());
+    if !is_restart {
+        // From here the device's drivers may register it with the runtime
+        // power framework, as on Windows (`PnpStartDevice`).
+        // SAFETY: `pdo` owns a live OB reference to the PDO.
+        unsafe { crate::power::fx::prepare_device(pdo.as_ptr()) };
+    }
+    // SAFETY: `pdo` owns a live OB reference to the PDO; `raw` and `translated`
+    // stay alive until `query::pnp` completes.
+    let (status, _) = unsafe { query::pnp(pdo, IRP_MN_START_DEVICE, parameters) };
+    if !nt_success(status) {
+        return Err((node::CM_PROB_FAILED_START, "its drivers failed to start it"));
+    }
+    let (capabilities, state) = (query::capabilities(pdo), query::device_state(pdo));
+    if state & (query::PNP_DEVICE_FAILED | query::PNP_DEVICE_DISABLED | query::PNP_DEVICE_REMOVED)
+        != 0
+    {
+        return Err((
+            node::CM_PROB_FAILED_POST_START,
+            "its drivers report it unusable",
+        ));
+    }
+    node::with(pdo_addr, |node| {
+        if let Ok((flags, address, number)) = capabilities {
+            node.capabilities = flags;
+            node.address = address;
+            node.ui_number = number;
+        }
+        let ev = if is_restart {
+            Event::Restarted
+        } else {
+            Event::Started
+        };
+        let tr = node.transition(ev);
+        debug_assert!(tr.is_ok());
+    });
+    if let Some(now) = node::get(pdo_addr) {
+        registry::write_identity(&now).ok();
+    }
+    if !is_restart {
+        if let Some(service) = &found.service {
+            registry::service_serves(service, &found.instance).ok();
+        }
+        // Engage the hardware slot lock for lockable ejectable devices on start.
+        if node::get(pdo_addr)
+            .is_some_and(|n| n.capabilities & DEVICE_CAPABILITY_LOCK_SUPPORTED != 0)
+        {
+            let _ = query::set_lock(pdo, true);
+        }
+        // The interfaces its drivers enabled while it started exist now.
+        super::interface::device_started(pdo);
+        let stack = if found.drivers.is_empty() {
+            String::from("no driver: a raw device")
+        } else {
+            found.drivers.join(", ")
+        };
+        kprintln!("pnp: {}: started ({stack})", found.instance);
+    }
+    super::devquery::notify_device_changed(&found.instance);
+    Ok(())
+}
+
+/// Tear down any `State::Stopped` descendants of `parent_addr` bottom-up when
+/// their ancestor fails `IRP_MN_START_DEVICE` after `IRP_MN_STOP_DEVICE`.
+fn fail_stopped_descendants(eng: &EngineHeld, parent_addr: usize) {
+    let Some(found) = node::get(parent_addr) else {
+        return;
+    };
+    for child in &found.children {
+        fail_stopped_descendants(eng, *child);
+        if let Some(child_node) = node::get(*child)
+            && child_node.state() == State::Stopped
+        {
+            give_up(
+                eng,
+                child_node.pdo_ref(),
+                node::CM_PROB_FAILED_START,
+                format_args!("parent failed to restart during rebalance"),
+            );
+        }
+    }
+}
+
+/// Restart a `State::Stopped` device with an explicit precomputed `planned`
+/// assignment (or freshly computed via [`give`] when `planned` is `None`).
+/// On failure, tears down the device and its stopped descendants via `give_up`.
+fn restart_stopped_one(
+    eng: &EngineHeld,
+    pdo: &Pdo,
+    planned: Option<assign::Assignment>,
+    filtered_override: Option<&[u8]>,
+) -> bool {
+    let Some(found) = node::get(pdo.addr()) else {
+        return false;
+    };
+    if found.state() != State::Stopped {
+        return found.state() == State::Started;
+    }
+    let filtered_buf = match filtered_override {
+        Some(f) => f.to_vec(),
+        None if !found.filtered_requirements.is_empty() => found.filtered_requirements.clone(),
+        None => found.requirements.clone(),
+    };
+    let given_res = match planned {
+        Some(assignment) => {
+            if filtered_buf.is_empty() {
+                give(eng, &found, &[])
+            } else if let Some(reqs) = Requirements::parse(&filtered_buf) {
+                let pci_irq = pci_irq_for(&found, &reqs);
+                finalize_given(&found, &reqs, assignment, pci_irq)
+            } else {
+                Err((
+                    node::CM_PROB_INVALID_DATA,
+                    "its resource requirements are malformed",
+                ))
+            }
+        }
+        None => give(eng, &found, &filtered_buf),
+    };
+    let ok = match given_res {
+        Ok(given) => apply_and_start_one(eng, pdo, &found, &filtered_buf, given, true),
+        Err(err) => Err(err),
+    };
+    if let Err((problem, why)) = ok {
+        fail_stopped_descendants(eng, pdo.addr());
+        give_up(eng, pdo, problem, format_args!("{why}"));
+        return false;
+    }
+    true
+}
+
+/// Stop and restart a set of `peers` (plus their started subtrees) according to
+/// `planned` assignments, strictly bottom-up for stop and top-down for restart.
+/// Returns `Err(status)` with zero side effects (via [`QueryStopGuard`]) if any
+/// device vetoes `IRP_MN_QUERY_STOP_DEVICE`.
+fn execute_stop_and_restart(
+    eng: &EngineHeld,
+    roots_to_stop: &[usize],
+    planned: &[(usize, assign::Assignment)],
+    filtered_overrides: &[(usize, Vec<u8>)],
+) -> Result<(), NTSTATUS> {
+    let mut stop_order = Vec::new();
+    for &root in roots_to_stop {
+        collect_started_subtree_bottom_up(root, &mut stop_order);
+    }
+    let mut guard = QueryStopGuard::new(eng);
+    for pdo in &stop_order {
+        guard.query(pdo)?;
+    }
+    let stopped = guard.commit();
+    for pdo in &stopped {
+        stop_one(eng, pdo);
+    }
+    // Restart strictly top-down (reverse of bottom-up stop order: parents before children).
+    for pdo in stopped.iter().rev() {
+        let addr = pdo.addr();
+        let plan = planned
+            .iter()
+            .find(|(h, _)| *h == addr)
+            .map(|(_, a)| a.clone());
+        let filt = filtered_overrides
+            .iter()
+            .find(|(h, _)| *h == addr)
+            .map(|(_, b)| b.as_slice());
+        let _ = restart_stopped_one(eng, pdo, plan, filt);
+    }
+    Ok(())
+}
+
+/// Rebalance a started device whose drivers reported
+/// `PNP_DEVICE_RESOURCE_REQUIREMENTS_CHANGED`.
+fn rebalance_self(eng: &EngineHeld, pdo: &Pdo) -> Result<(), NTSTATUS> {
+    let pdo_addr = pdo.addr();
+    let Some(mut found) = node::get(pdo_addr) else {
+        return Err(STATUS_NO_SUCH_DEVICE);
+    };
+    if found.state() != State::Started || !subtree_stoppable(pdo_addr) {
+        return Err(STATUS_UNSUCCESSFUL);
+    }
+    let new_reqs = query::requirements(pdo);
+    let new_filtered = query::filtered(pdo, &new_reqs)?;
+    found.requirements = new_reqs.clone();
+    found.filtered_requirements = new_filtered.clone();
+
+    // Compute conflict-free assignment(s) before sending any stop IRPs.
+    let (roots_to_stop, planned) = if new_filtered.is_empty() {
+        (alloc::vec![pdo_addr], Vec::new())
+    } else {
+        let Some((target_peer, _)) = peer_descriptor(eng, &found, Some(&new_filtered)) else {
+            return Err(STATUS_INVALID_PARAMETER);
+        };
+        let mut subtree_nodes = Vec::new();
+        collect_started_subtree_bottom_up(pdo_addr, &mut subtree_nodes);
+        let direct = with_claims(eng, |claims| {
+            let mut trial = claims.clone();
+            for sub in &subtree_nodes {
+                trial.release(sub.addr());
+            }
+            let exempt =
+                |h: usize| h == target_peer.holder || target_peer.exempt_holders.contains(&h);
+            target_peer.lists.iter().find_map(|list| {
+                assign::assign_in_windows(
+                    list,
+                    &target_peer.boot,
+                    &trial,
+                    &exempt,
+                    &target_peer.parent_windows,
+                )
+                .ok()
+            })
+        });
+        if let Some(a) = direct {
+            (alloc::vec![pdo_addr], alloc::vec![(pdo_addr, a)])
+        } else {
+            let peers = collect_relocatable_peers(eng, pdo_addr);
+            let Some(plan) = with_claims(eng, |claims| {
+                assign::plan_rebalance(&target_peer, claims, &peers)
+            }) else {
+                return Err(STATUS_UNSUCCESSFUL);
+            };
+            let mut roots = alloc::vec![pdo_addr];
+            let mut assignments = alloc::vec![(pdo_addr, plan.target)];
+            for mp in plan.moved_peers {
+                roots.push(mp.holder);
+                assignments.push((mp.holder, mp.assignment));
+            }
+            (roots, assignments)
+        }
+    };
+
+    let mut stop_order = Vec::new();
+    for &root in &roots_to_stop {
+        collect_started_subtree_bottom_up(root, &mut stop_order);
+    }
+    let mut guard = QueryStopGuard::new(eng);
+    for p in &stop_order {
+        guard.query(p)?;
+    }
+    let stopped = guard.commit();
+    node::with(pdo_addr, |n| {
+        n.requirements = new_reqs;
+        n.filtered_requirements = new_filtered.clone();
+    });
+    for p in &stopped {
+        stop_one(eng, p);
+    }
+    let overrides = alloc::vec![(pdo_addr, new_filtered)];
+    for p in stopped.iter().rev() {
+        let addr = p.addr();
+        let plan = planned
+            .iter()
+            .find(|(h, _)| *h == addr)
+            .map(|(_, a)| a.clone());
+        let filt = overrides
+            .iter()
+            .find(|(h, _)| *h == addr)
+            .map(|(_, b)| b.as_slice());
+        let _ = restart_stopped_one(eng, p, plan, filt);
+    }
+    Ok(())
+}
+
+/// Collect all started, stoppable peer devices eligible to relocate for
+/// `target_pdo` (excluding `target_pdo`, its ancestors, and its descendants).
+fn collect_relocatable_peers(eng: &EngineHeld, target_pdo: usize) -> Vec<assign::RebalancePeer> {
+    let mut peers = Vec::new();
+    for addr in node::all() {
+        if addr == target_pdo
+            || node::is_at_or_above(addr, target_pdo)
+            || node::is_at_or_above(target_pdo, addr)
+        {
+            continue;
+        }
+        let Some(n) = node::get(addr) else {
+            continue;
+        };
+        if n.state() != State::Started || !subtree_stoppable(addr) {
+            continue;
+        }
+        if let Some((peer, _)) = peer_descriptor(eng, &n, None) {
+            peers.push(peer);
+        }
+    }
+    peers
+}
+
+/// Attempt conflict-driven peer rebalance or parent PCI bridge-window
+/// expansion/rebalance when `start()` hits `CM_PROB_NORMAL_CONFLICT`.
+fn rebalance_for_start(eng: &EngineHeld, found: &Node, filtered: &[u8]) -> Option<Given> {
+    let pdo_addr = found.pdo();
+    let (target_peer, requirements) = peer_descriptor(eng, found, Some(filtered))?;
+    let pci_irq = pci_irq_for(found, &requirements);
+
+    // 1. Try relocating overlapping peers without resizing parent bridge windows.
+    let peers = collect_relocatable_peers(eng, pdo_addr);
+    if let Some(plan) = with_claims(eng, |claims| {
+        assign::plan_rebalance(&target_peer, claims, &peers)
+    }) {
+        let roots: Vec<usize> = plan.moved_peers.iter().map(|mp| mp.holder).collect();
+        let planned: Vec<(usize, assign::Assignment)> = plan
+            .moved_peers
+            .into_iter()
+            .map(|mp| (mp.holder, mp.assignment))
+            .collect();
+        if execute_stop_and_restart(eng, &roots, &planned, &[]).is_ok()
+            && let Ok(given) = finalize_given(found, &requirements, plan.target, pci_irq)
+        {
+            return Some(given);
+        }
+    }
+
+    // 2. If parent is a stoppable PCI bridge constraining this device with
+    // forwarding windows, try expanding/relocating its windows and repacking
+    // its started children + target.
+    if found.parent != 0
+        && !target_peer.parent_windows.is_empty()
+        && let Some(bridge_node) = node::get(found.parent)
+        && bridge_node.state() == State::Started
+        && subtree_stoppable(found.parent)
+        && let Some((bridge_peer, _)) = peer_descriptor(eng, &bridge_node, None)
+    {
+        let mut bridge_children = Vec::new();
+        for &child_addr in &bridge_node.children {
+            if child_addr == pdo_addr {
+                continue;
+            }
+            if let Some(cn) = node::get(child_addr)
+                && cn.state() == State::Started
+                && let Some((cp, _)) = peer_descriptor(eng, &cn, None)
+            {
+                bridge_children.push(cp);
+            }
+        }
+        let bridge_siblings = collect_relocatable_peers(eng, found.parent);
+        if let Some(bplan) = with_claims(eng, |claims| {
+            assign::plan_bridge_rebalance(
+                &bridge_peer,
+                &bridge_children,
+                &target_peer,
+                claims,
+                &bridge_siblings,
+            )
+        }) {
+            let mut roots = alloc::vec![found.parent];
+            let mut planned = alloc::vec![(bplan.bridge.holder, bplan.bridge.assignment)];
+            for sib in bplan.moved_siblings {
+                roots.push(sib.holder);
+                planned.push((sib.holder, sib.assignment));
+            }
+            for child in bplan.children {
+                planned.push((child.holder, child.assignment));
+            }
+            if execute_stop_and_restart(eng, &roots, &planned, &[]).is_ok()
+                && node::with(found.parent, |n| n.state() == State::Started) == Some(true)
+                && let Ok(given) = finalize_given(found, &requirements, bplan.target, pci_irq)
+            {
+                return Some(given);
+            }
+        }
+    }
+
+    None
+}
+
+/// Trigger a dynamic resource rebalance on a started device from selftests.
+#[cfg(feature = "selftest")]
+pub(crate) fn rebalance_now(pdo: usize) -> Result<(), NTSTATUS> {
+    serialised(|eng| {
+        let Some(held) = node::find_pdo(pdo) else {
+            return Err(STATUS_NO_SUCH_DEVICE);
+        };
+        rebalance_self(eng, &held)
+    })
+}
+
 /// Give the device its resources and start it.
 fn start(eng: &EngineHeld, pdo: &Pdo) {
     let pdo_addr = pdo.addr();
@@ -1523,94 +2390,23 @@ fn start(eng: &EngineHeld, pdo: &Pdo) {
     };
     let given = match give(eng, &found, &filtered) {
         Ok(given) => given,
+        Err((node::CM_PROB_NORMAL_CONFLICT, why)) => {
+            if let Some(rebalanced) = rebalance_for_start(eng, &found, &filtered) {
+                rebalanced
+            } else {
+                return give_up(
+                    eng,
+                    pdo,
+                    node::CM_PROB_NORMAL_CONFLICT,
+                    format_args!("{why}"),
+                );
+            }
+        }
         Err((problem, why)) => return give_up(eng, pdo, problem, format_args!("{why}")),
     };
-    // What was kept for the device from its boot configuration gives
-    // way to what it now holds.
-    let recorded = with_claims(eng, |claims| {
-        claims.release(pdo_addr);
-        claims.claim(pdo_addr, &given.ranges)
-    }) && io::interrupt::assign(pdo.as_ptr(), &given.interrupts);
-    let lists = (Handed::new(&given.raw), Handed::new(&given.translated));
-    node::with(pdo_addr, |node| {
-        node.raw = given.raw.clone();
-        node.translated = given.translated.clone();
-        node.vectors = given.vectors.clone();
-    });
-    let (true, (Some(raw), Some(translated))) = (recorded, lists) else {
-        return give_up(
-            eng,
-            pdo,
-            node::CM_PROB_OUT_OF_MEMORY,
-            format_args!("no memory for its resources"),
-        );
-    };
-    registry::write_allocation(&found.instance, &filtered, &given.raw).ok();
-    if !given.connection.is_empty()
-        && registry::write_connection(&found.instance, &given.connection).is_err()
-    {
-        return give_up(
-            eng,
-            pdo,
-            node::CM_PROB_OUT_OF_MEMORY,
-            format_args!("no memory for its interrupt connection data"),
-        );
+    if let Err((problem, why)) = apply_and_start_one(eng, pdo, &found, &filtered, given, false) {
+        give_up(eng, pdo, problem, format_args!("{why}"));
     }
-    kprintln!("pnp: {}: starting", found.instance);
-    let parameters = start_device_parameters(raw.as_addr(), translated.as_addr());
-    // From here the device's drivers may register it with the runtime
-    // power framework, as on Windows (`PnpStartDevice`).
-    // SAFETY: `pdo` owns a live OB reference to the PDO.
-    unsafe { crate::power::fx::prepare_device(pdo.as_ptr()) };
-    // SAFETY: `pdo` owns a live OB reference to the PDO; `raw` and `translated`
-    // stay alive until `query::pnp` completes.
-    let (status, _) = unsafe { query::pnp(pdo, IRP_MN_START_DEVICE, parameters) };
-    if !nt_success(status) {
-        return give_up(
-            eng,
-            pdo,
-            node::CM_PROB_FAILED_START,
-            format_args!(
-                "its drivers failed to start it ({:#010x})",
-                status.cast_unsigned()
-            ),
-        );
-    }
-    let (capabilities, state) = (query::capabilities(pdo), query::device_state(pdo));
-    if state & (query::PNP_DEVICE_FAILED | query::PNP_DEVICE_DISABLED | query::PNP_DEVICE_REMOVED)
-        != 0
-    {
-        return give_up(
-            eng,
-            pdo,
-            node::CM_PROB_FAILED_POST_START,
-            format_args!("its drivers report it unusable (device state {state:#x})"),
-        );
-    }
-    node::with(pdo_addr, |node| {
-        if let Ok((flags, address, number)) = capabilities {
-            node.capabilities = flags;
-            node.address = address;
-            node.ui_number = number;
-        }
-        let tr = node.transition(Event::Started);
-        debug_assert!(tr.is_ok());
-    });
-    if let Some(now) = node::get(pdo_addr) {
-        registry::write_identity(&now).ok();
-    }
-    if let Some(service) = &found.service {
-        registry::service_serves(service, &found.instance).ok();
-    }
-    // The interfaces its drivers enabled while it started exist now.
-    super::interface::device_started(pdo);
-    let stack = if found.drivers.is_empty() {
-        String::from("no driver: a raw device")
-    } else {
-        found.drivers.join(", ")
-    };
-    kprintln!("pnp: {}: started ({stack})", found.instance);
-    super::devquery::notify_device_changed(&found.instance);
 }
 
 /// The device's start failed after its drivers were added: tell them
@@ -1624,6 +2420,9 @@ fn give_up(eng: &EngineHeld, pdo: &Pdo, problem: u32, why: core::fmt::Arguments<
     unsafe { crate::power::fx::abandon_device(pdo.as_ptr()) };
     take_back(eng, pdo);
     if let Some(found) = node::get(pdo_addr) {
+        for svc in &found.drivers {
+            registry::service_stopped_serving(svc, &found.instance);
+        }
         registry::clear_allocation(&found.instance);
     }
     node::with(pdo_addr, |node| node.drivers = Vec::new());

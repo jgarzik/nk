@@ -1070,6 +1070,33 @@ fn registration_refused() -> Result<(), &'static str> {
     if status != STATUS_ACCESS_DENIED || handle != 0 {
         return Err("the security auditing provider was not refused");
     }
+    // Null provider or null handle pointers must fail cleanly without faulting.
+    let mut null_h = u64::from(FILLED);
+    // SAFETY: null pointer checks on `EtwRegister` and `EtwActivityIdControl`.
+    let (st_null_prov, st_null_h, st_null_act) = unsafe {
+        (
+            EtwRegister(
+                core::ptr::null(),
+                None,
+                core::ptr::null_mut(),
+                &raw mut null_h,
+            ),
+            EtwRegister(
+                &raw const PROVIDER,
+                None,
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+            ),
+            crate::tracing::EtwActivityIdControl(3, core::ptr::null_mut()),
+        )
+    };
+    if st_null_prov != STATUS_INVALID_PARAMETER
+        || null_h != u64::from(FILLED)
+        || st_null_h != STATUS_INVALID_PARAMETER
+        || st_null_act != STATUS_INVALID_PARAMETER
+    {
+        return Err("null provider, handle, or activity-id pointer was not refused");
+    }
     Ok(())
 }
 
@@ -1321,6 +1348,31 @@ fn classic_provider() -> Result<(), &'static str> {
     if status != STATUS_INVALID_PARAMETER || handle != u64::from(FILLED) {
         return Err("a classic provider without a callback was not refused, handle untouched");
     }
+    // SAFETY: null provider/handle checks on `EtwRegisterClassicProvider`.
+    let (st_null_prov, st_null_h) = unsafe {
+        (
+            EtwRegisterClassicProvider(
+                core::ptr::null(),
+                0,
+                Some(classic_enable),
+                core::ptr::null_mut(),
+                &raw mut handle,
+            ),
+            EtwRegisterClassicProvider(
+                &raw const PROVIDER,
+                0,
+                Some(classic_enable),
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+            ),
+        )
+    };
+    if st_null_prov != STATUS_INVALID_PARAMETER
+        || st_null_h != STATUS_INVALID_PARAMETER
+        || handle != u64::from(FILLED)
+    {
+        return Err("a classic provider with null provider or handle was not refused");
+    }
     // SAFETY: as above. The kind is not looked at.
     let status = unsafe {
         EtwRegisterClassicProvider(
@@ -1435,6 +1487,21 @@ fn trace_information() -> Result<(), &'static str> {
     };
     if (status, handle, needed) != (STATUS_SUCCESS, 5, 8) {
         return Err("a session's number did not become its handle");
+    }
+    // A missing information buffer for `TRACE_HANDLE` must be refused before any deref.
+    let mut needed_null = FILLED;
+    // SAFETY: null information buffer tested with `TRACE_HANDLE`.
+    let st_null_info = unsafe {
+        WmiQueryTraceInformation(
+            TRACE_HANDLE,
+            core::ptr::null_mut(),
+            8,
+            &raw mut needed_null,
+            (&raw mut id).cast(),
+        )
+    };
+    if st_null_info != STATUS_INVALID_PARAMETER {
+        return Err("TRACE_HANDLE with null information buffer was not refused");
     }
     // Every session's handle: none of them, and nothing written. No
     // length word either, which is allowed.

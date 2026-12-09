@@ -3,5 +3,5 @@
 scenario: aarch64
 fails: cm.namespace
 file: kernel/registry/mod.rs
-replace:         let key = hive.open(start_key, remaining).map_err(status)?;
-with:         let key = hive.open(start_key, &[]).map_err(status)?;
+replace:         PinnedKey::open(start_key, remaining)?
+with:         PinnedKey::open(start_key, &[])?

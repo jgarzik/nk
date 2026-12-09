@@ -9,7 +9,7 @@
 //! (`WheaAddErrorSourceDeviceDriver`, `WheapInitializeErrorSource`,
 //! `WheapAddErrorSource`, `WheaRemoveErrorSource`).
 //!
-//! `lib/whea` contains pure record/source logic with `#![forbid(unsafe_code)]`
+//! `lib/hwerror` contains pure record/source logic with `#![forbid(unsafe_code)]`
 //! for all production code.
 
 #![cfg_attr(not(test), no_std)]
@@ -18,7 +18,7 @@
 extern crate alloc;
 
 use alloc::vec::Vec;
-use core::ffi::c_void;
+use nk_ntabi::driver_fn::DriverFn;
 use nk_ntabi::ex::GUID;
 use nk_ntabi::status::{
     NTSTATUS, STATUS_DEVICE_DOES_NOT_EXIST, STATUS_INVALID_PARAMETER, STATUS_INVALID_PARAMETER_2,
@@ -26,13 +26,14 @@ use nk_ntabi::status::{
 };
 use nk_ntabi::whea::{
     WHEA_DEVICE_DRIVER_DESCRIPTOR, WHEA_ERR_SEV_FATAL, WHEA_ERR_SEV_INFORMATIONAL,
-    WHEA_ERR_SRC_STATE_REMOVE_PENDING, WHEA_ERR_SRC_STATE_REMOVED, WHEA_ERR_SRC_STATE_STARTED,
     WHEA_ERR_SRC_STATE_STOPPED, WHEA_ERR_SRC_TYPE_DEVICE_DRIVER, WHEA_ERROR_RECORD_HEADER,
     WHEA_ERROR_RECORD_SECTION_DESCRIPTOR, WHEA_ERROR_SOURCE_CONFIGURATION_DD,
     WHEA_ERROR_SOURCE_CONFIGURATION_DEVICE_DRIVER,
     WHEA_ERROR_SOURCE_CONFIGURATION_DEVICE_DRIVER_V1, WHEA_ERROR_SOURCE_DESCRIPTOR,
-    WHEA_ERROR_SOURCE_DESCRIPTOR_INFO, WHEA_ERROR_SOURCE_DESCRIPTOR_VERSION_11,
+    WHEA_ERROR_SOURCE_DESCRIPTOR_INFO, WHEA_ERROR_SOURCE_DESCRIPTOR_VERSION_11, WheaCorrectFn,
+    WheaSourceInitFn, WheaUninitFn,
 };
+use nk_pod::ByteSource;
 
 /// The creator of the records of a version 1 device driver source:
 /// `{57217C8D-5E66-44FB-8033-9B74CACEDF5B}`, the default creator.
@@ -87,29 +88,21 @@ pub fn v2_of_v1(
 
 /// The bytes of one report packet of a device driver source whose
 /// reports hold `sections` sections and `data_length` bytes of section
-/// data in all.
-pub fn packet_length(data_length: u32, sections: u32) -> u32 {
+/// data in all. Returns `None` on `u32` overflow.
+pub fn packet_length(data_length: u32, sections: u32) -> Option<u32> {
     let raw = sections
-        .wrapping_mul(72)
-        .wrapping_add(0x6C)
-        .wrapping_add(data_length);
-    raw.wrapping_sub(raw.wrapping_sub(1) & 7).wrapping_add(0x6F)
-}
-
-/// The bytes of one preallocated error record of a source whose records
-/// hold `sections` sections of `section_length` bytes each.
-pub fn record_length(section_length: u32, sections: u32) -> u32 {
-    section_length
-        .wrapping_add(0x48)
-        .wrapping_mul(sections)
-        .wrapping_add(0xAF)
-        & !7
+        .checked_mul(72)?
+        .checked_add(0x6C)?
+        .checked_add(data_length)?;
+    // `raw >= 0x6C`, so `raw - 1` cannot underflow.
+    let aligned = raw.checked_sub((raw - 1) & 7)?;
+    aligned.checked_add(0x6F)
 }
 
 /// What a device driver source's `Correct` answers: the bytes of one
 /// section of its records.
 pub fn device_driver_section_length(max_raw_data_length: u32) -> u32 {
-    max_raw_data_length.wrapping_add(0x50)
+    max_raw_data_length.saturating_add(0x50)
 }
 
 /// The packets a device driver source is to have preallocated: how many
@@ -128,21 +121,31 @@ pub struct Packets {
 pub fn device_driver_descriptor(
     config: &WHEA_ERROR_SOURCE_CONFIGURATION_DEVICE_DRIVER,
     buffers: u32,
-    correct: *mut c_void,
+    correct: DriverFn<WheaCorrectFn>,
 ) -> Result<(WHEA_ERROR_SOURCE_DESCRIPTOR, Option<Packets>), NTSTATUS> {
-    if config.Initialize.is_null() || config.Uninitialize.is_null() {
+    if !config.Initialize.is_some() || !config.Uninitialize.is_some() {
         return Err(STATUS_INVALID_PARAMETER);
     }
     if config.Version != 2 {
         return Err(STATUS_INVALID_PARAMETER_2);
     }
     // Two sections more than the driver's own: the kernel's.
-    let sections = config.MaxSectionsPerReport.wrapping_add(2);
-    let data_length = sections.wrapping_mul(config.MaxSectionDataLength);
-    let packets = (buffers != 0 && data_length != 0).then(|| Packets {
-        count: buffers,
-        length: packet_length(data_length, sections),
-    });
+    let sections = config
+        .MaxSectionsPerReport
+        .checked_add(2)
+        .ok_or(STATUS_INVALID_PARAMETER)?;
+    let data_length = sections
+        .checked_mul(config.MaxSectionDataLength)
+        .ok_or(STATUS_INVALID_PARAMETER)?;
+    let packets = if buffers != 0 && data_length != 0 {
+        let length = packet_length(data_length, sections).ok_or(STATUS_INVALID_PARAMETER)?;
+        Some(Packets {
+            count: buffers,
+            length,
+        })
+    } else {
+        None
+    };
     let driver = WHEA_DEVICE_DRIVER_DESCRIPTOR {
         Type: 0,
         Enabled: 0,
@@ -183,27 +186,44 @@ pub fn device_driver_descriptor(
     Ok((descriptor, packets))
 }
 
-/// One source in the table: the kernel's own record of it. What a
-/// driver can see of a source is its descriptor, a block of its own at
-/// `descriptor`.
+/// Lifecycle state of a registered WHEA error source in [`Table`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Source {
+pub enum SourceState {
+    /// Entered in the table; `Initialize` has not succeeded yet.
+    Stopped,
+    /// Published and eligible for lookups and reports.
+    Started,
+    /// Removal requested; no new lookups or reports may begin. Once `retired`
+    /// is true, all in-flight calls have drained (`active_calls == 0`).
+    RemovePending { retired: bool },
+}
+
+/// Why [`Table::insert_reserved`] refused a new entry.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum InsertError {
+    /// Backing storage is full; grow outside any `HIGH_LEVEL` lock and call
+    /// [`Table::swap_backing`].
+    NeedCapacity,
+    /// All `u32` error source IDs have been allocated (IDs are never reused).
+    Exhausted,
+}
+
+/// One source in the table: the kernel's own record of it plus caller-defined
+/// metadata `M` (dropped strictly outside `HIGH_LEVEL` locks via
+/// [`Table::remove`]).
+#[derive(Debug, PartialEq, Eq)]
+pub struct Source<M> {
     pub id: u32,
     /// `WHEA_ERROR_SOURCE_TYPE`.
     pub kind: u32,
-    /// `WHEA_ERROR_SOURCE_STATE`.
-    pub state: u32,
-    /// Calls into the source's routines in progress; -1 once it is
-    /// being removed and no more may begin.
-    pub busy: i32,
+    /// Lifecycle state of this source.
+    pub state: SourceState,
+    /// Calls into the source's report path currently in progress.
+    pub active_calls: u32,
     /// What the source's routines are called with.
     pub context: usize,
-    /// The address of the source's descriptor.
-    pub descriptor: usize,
-    /// The report packets and their states the kernel allocated for
-    /// the source, 0 for none. The descriptor names packets too, but
-    /// a descriptor may come from a driver: these are the ones to free.
-    pub packets: [usize; 2],
+    /// Kernel-private metadata associated with this source.
+    pub meta: M,
 }
 
 /// What removing a source finds.
@@ -215,23 +235,18 @@ pub enum Retire {
     Quiet,
 }
 
-/// The table of sources. Ids are not used again.
-pub struct Table {
-    next_id: u32,
-    sources: Vec<Source>,
+/// The table of sources. Ids are never reused.
+pub struct Table<M> {
+    next_id: Option<u32>,
+    sources: Vec<Source<M>>,
 }
 
-impl Table {
+impl<M> Table<M> {
     pub const fn new() -> Self {
         Self {
-            next_id: 0,
+            next_id: Some(0),
             sources: Vec::new(),
         }
-    }
-
-    /// Free slots available before `sources` must grow.
-    pub fn spare_capacity(&self) -> usize {
-        self.sources.capacity() - self.sources.len()
     }
 
     /// Capacity to pre-allocate outside any `HIGH_LEVEL` lock before calling
@@ -246,142 +261,132 @@ impl Table {
     }
 
     /// Replace the backing `Vec` with a larger caller-allocated buffer without
-    /// allocating or freeing under a `HIGH_LEVEL` lock. Returns the old buffer
-    /// so the caller can drop it after releasing the lock.
-    pub fn swap_backing(&mut self, mut grown: Vec<Source>) -> Vec<Source> {
+    /// allocating or freeing under a `HIGH_LEVEL` lock. Returns the empty old
+    /// buffer so the caller can drop it after releasing the lock.
+    pub fn swap_backing(&mut self, mut grown: Vec<Source<M>>) -> Vec<Source<M>> {
         if grown.capacity() <= self.sources.capacity() {
             return grown;
         }
         grown.clear();
-        grown.extend_from_slice(&self.sources);
+        grown.append(&mut self.sources);
         core::mem::replace(&mut self.sources, grown)
     }
 
-    /// Enter a source, stopped, without allocating (caller must ensure
-    /// [`Table::spare_capacity`] > 0).
+    /// Enter a source in [`SourceState::Stopped`] without allocating. On
+    /// failure, returns `meta` back to the caller so any `Drop` payload is
+    /// released outside the `HIGH_LEVEL` lock.
     pub fn insert_reserved(
         &mut self,
         kind: u32,
         context: usize,
-        descriptor: usize,
-        packets: [usize; 2],
-    ) -> Option<u32> {
+        meta: M,
+    ) -> Result<u32, (InsertError, M)> {
         if self.sources.len() == self.sources.capacity() {
-            return None;
+            return Err((InsertError::NeedCapacity, meta));
         }
-        let id = self.next_id;
-        self.next_id = self.next_id.wrapping_add(1);
+        let Some(id) = self.next_id else {
+            return Err((InsertError::Exhausted, meta));
+        };
+        self.next_id = id.checked_add(1);
         self.sources.push(Source {
             id,
             kind,
-            state: WHEA_ERR_SRC_STATE_STOPPED,
-            busy: 0,
+            state: SourceState::Stopped,
+            active_calls: 0,
             context,
-            descriptor,
-            packets,
+            meta,
         });
-        Some(id)
+        Ok(id)
     }
 
-    /// Enter a source, stopped, and give it the next id: ids count from
-    /// zero in the order sources are added. None, and no id is used,
-    /// when there is no memory for the entry.
-    pub fn insert(
-        &mut self,
-        kind: u32,
-        context: usize,
-        descriptor: usize,
-        packets: [usize; 2],
-    ) -> Option<u32> {
-        self.sources.try_reserve(1).ok()?;
-        self.insert_reserved(kind, context, descriptor, packets)
+    /// Test-only helper that reserves backing capacity before inserting.
+    #[cfg(test)]
+    fn insert(&mut self, kind: u32, context: usize, meta: M) -> Result<u32, (InsertError, M)> {
+        if self.sources.try_reserve(1).is_err() {
+            return Err((InsertError::NeedCapacity, meta));
+        }
+        self.insert_reserved(kind, context, meta)
     }
 
-    fn any(&mut self, id: u32) -> Option<&mut Source> {
+    fn any_mut(&mut self, id: u32) -> Option<&mut Source<M>> {
         self.sources.iter_mut().find(|s| s.id == id)
     }
 
-    /// The source `id`, if it is started: the only state in which a
-    /// source is found by its id.
-    pub fn started(&self, id: u32) -> Option<Source> {
+    /// The source `id`, if it is [`SourceState::Started`]: the only state in
+    /// which a source is found by its id.
+    pub fn started(&self, id: u32) -> Option<&Source<M>> {
         self.sources
             .iter()
-            .find(|s| s.id == id && s.state == WHEA_ERR_SRC_STATE_STARTED)
-            .copied()
+            .find(|s| s.id == id && s.state == SourceState::Started)
     }
 
-    /// Set the state of source `id`, whatever it is now.
-    pub fn set_state(&mut self, id: u32, state: u32) {
-        if let Some(source) = self.any(id) {
-            source.state = state;
+    /// Transition source `id` from [`SourceState::Stopped`] to
+    /// [`SourceState::Started`], returning a mutable reference to update its
+    /// published metadata atomically under lock.
+    pub fn start(&mut self, id: u32) -> Option<&mut Source<M>> {
+        let source = self.any_mut(id)?;
+        if source.state != SourceState::Stopped {
+            return None;
         }
+        source.state = SourceState::Started;
+        Some(source)
     }
 
-    /// Atomically look up started source `id` and increment its active-call
-    /// (`busy`) counter so `WheaRemoveErrorSource` waits until the caller
-    /// calls [`Table::leave`].
-    pub fn enter_started(&mut self, id: u32) -> Option<Source> {
+    /// Atomically look up started source `id` and increment its `active_calls`
+    /// counter so `WheaRemoveErrorSource` waits until [`Table::leave`].
+    pub fn enter_started(&mut self, id: u32) -> Option<&Source<M>> {
         let source = self
             .sources
             .iter_mut()
-            .find(|s| s.id == id && s.state == WHEA_ERR_SRC_STATE_STARTED && s.busy >= 0)?;
-        source.busy += 1;
-        Some(*source)
+            .find(|s| s.id == id && s.state == SourceState::Started)?;
+        source.active_calls = source.active_calls.checked_add(1)?;
+        Some(&*source)
     }
 
-    /// Begin a call into a routine of source `id`: false, and no call
-    /// is to be made, when the source is removed or being removed.
-    pub fn enter(&mut self, id: u32) -> bool {
-        match self.any(id) {
-            Some(source) if source.state != WHEA_ERR_SRC_STATE_REMOVED && source.busy >= 0 => {
-                source.busy += 1;
-                true
-            }
-            _ => false,
-        }
-    }
-
-    /// End a call begun with [`Table::enter`].
+    /// End a call begun with [`Table::enter_started`].
     pub fn leave(&mut self, id: u32) {
-        if let Some(source) = self.any(id) {
-            source.busy -= 1;
+        if let Some(source) = self.any_mut(id) {
+            source.active_calls = source.active_calls.saturating_sub(1);
         }
     }
 
-    /// Begin removing source `id`: it must be started and of a kind
-    /// that may be removed. It is then pending removal, and is no
-    /// longer found by its id.
-    pub fn begin_remove(&mut self, id: u32) -> Option<Source> {
-        let found = self.started(id)?;
-        if !is_non_hest(found.kind) {
+    /// Begin removing source `id`: it must be started and of a kind that may
+    /// be removed. It transitions to [`SourceState::RemovePending`] and is no
+    /// longer found by [`Table::started`] or [`Table::enter_started`].
+    pub fn begin_remove(&mut self, id: u32) -> Option<&Source<M>> {
+        let source = self
+            .sources
+            .iter_mut()
+            .find(|s| s.id == id && s.state == SourceState::Started)?;
+        if !is_non_hest(source.kind) {
             return None;
         }
-        self.set_state(id, WHEA_ERR_SRC_STATE_REMOVE_PENDING);
-        Some(found)
+        source.state = SourceState::RemovePending { retired: false };
+        Some(&*source)
     }
 
-    /// Close source `id`, pending removal, to new calls, if none is in
-    /// progress.
+    /// Close source `id`, pending removal, once no calls are in progress.
     pub fn retire(&mut self, id: u32) -> Retire {
-        match self.any(id) {
-            Some(source) if source.busy > 0 => Retire::Busy,
+        match self.any_mut(id) {
+            Some(source) if source.active_calls > 0 => Retire::Busy,
             Some(source) => {
-                source.busy = -1;
+                source.state = SourceState::RemovePending { retired: true };
                 Retire::Quiet
             }
             None => Retire::Quiet,
         }
     }
 
-    /// Drop the entry of source `id`, which nothing can reach any more:
-    /// one removed, or one whose start failed. Its id stays used.
-    pub fn forget(&mut self, id: u32) {
-        self.sources.retain(|s| s.id != id);
+    /// Remove and return source `id` so the caller drops any owned metadata
+    /// strictly outside `HIGH_LEVEL` locks. Its id stays used.
+    pub fn remove(&mut self, id: u32) -> Option<Source<M>> {
+        let pos = self.sources.iter().position(|s| s.id == id)?;
+        Some(self.sources.swap_remove(pos))
     }
 
     /// The bytes of memory the table itself holds.
     pub fn storage(&self) -> usize {
-        self.sources.capacity() * size_of::<Source>()
+        self.sources.capacity() * size_of::<Source<M>>()
     }
 }
 
@@ -485,26 +490,24 @@ pub fn device_driver_report_fits(
     data_length: u32,
     log_length: u32,
 ) -> bool {
-    let after_section = REPORT_OVERHEAD
+    let total = REPORT_OVERHEAD
         .checked_add(data_length)
-        .and_then(|used| used.checked_add(SECTION_OVERHEAD));
+        .and_then(|used| used.checked_add(SECTION_OVERHEAD))
+        .and_then(|used| used.checked_add(log_length));
     driver.MaxSectionsPerRecord != 0
         && data_length <= driver.MaxSectionDataLength
-        && REPORT_OVERHEAD.saturating_add(data_length) <= max_raw_data_length
-        && after_section
-            .and_then(|used| used.checked_add(log_length))
-            .is_some_and(|used| used <= max_raw_data_length)
+        && total.is_some_and(|used| used <= max_raw_data_length)
 }
 
 /// One report of a device driver source.
-pub struct Report<'a> {
+pub struct Report<'a, D: ByteSource + ?Sized = [u8]> {
     /// The source's descriptor, as registered.
     pub driver: &'a WHEA_DEVICE_DRIVER_DESCRIPTOR,
     pub severity: u32,
     pub section_type: GUID,
     /// The device's name, without a terminator; cut to 19 characters.
     pub device_name: &'a [u8],
-    pub data: &'a [u8],
+    pub data: &'a D,
     pub system_time: u64,
     pub record_id: u64,
 }
@@ -518,11 +521,12 @@ pub struct Report<'a> {
 /// section is the driver's, marked primary, its text the device name.
 /// Windows' record also carries sections of its own (the error packet,
 /// what the platform driver adds); NK's does not.
-pub fn device_driver_record(report: &Report<'_>) -> Option<Vec<u8>> {
+pub fn device_driver_record<D: ByteSource + ?Sized>(report: &Report<'_, D>) -> Option<Vec<u8>> {
     let header_length = size_of::<WHEA_ERROR_RECORD_HEADER>();
     let descriptor_length = size_of::<WHEA_ERROR_RECORD_SECTION_DESCRIPTOR>();
     let offset = header_length + descriptor_length;
-    let length = offset.checked_add(report.data.len())?;
+    let data_len = report.data.len();
+    let length = offset.checked_add(data_len)?;
     let mut header = record_header(report.system_time, report.record_id);
     header.SectionCount = 1;
     header.Severity = report.severity;
@@ -539,7 +543,7 @@ pub fn device_driver_record(report: &Report<'_>) -> Option<Vec<u8>> {
     }
     let section = WHEA_ERROR_RECORD_SECTION_DESCRIPTOR {
         SectionOffset: offset as u32,
-        SectionLength: report.data.len() as u32,
+        SectionLength: u32::try_from(data_len).ok()?,
         Revision: 0x300,
         ValidBits: SECTION_FRU_TEXT,
         Reserved: 0,
@@ -585,7 +589,10 @@ pub fn device_driver_record(report: &Report<'_>) -> Option<Vec<u8>> {
     record.extend_from_slice(&{ section.SectionSeverity }.to_le_bytes());
     record.extend_from_slice(&section.FRUText);
     debug_assert_eq!(record.len(), offset);
-    record.extend_from_slice(report.data);
+    record.resize(length, 0);
+    if !report.data.copy_at(0, &mut record[offset..]) {
+        return None;
+    }
     Some(record)
 }
 
@@ -688,14 +695,24 @@ pub fn fatal_stop(
     )
 }
 
-/// The routines of one kind of source, 0 for one not given: what
-/// `WheaConfigureErrorSource` records of a configuration, as far as NK
+/// The routines of one kind of source, [`DriverFn::NULL`] for one not given:
+/// what `WheaConfigureErrorSource` records of a configuration, as far as NK
 /// calls them.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Routines {
-    pub correct: usize,
-    pub initialize: usize,
-    pub uninitialize: usize,
+    pub correct: DriverFn<WheaCorrectFn>,
+    pub initialize: DriverFn<WheaSourceInitFn>,
+    pub uninitialize: DriverFn<WheaUninitFn>,
+}
+
+impl Default for Routines {
+    fn default() -> Self {
+        Self {
+            correct: DriverFn::NULL,
+            initialize: DriverFn::NULL,
+            uninitialize: DriverFn::NULL,
+        }
+    }
 }
 
 /// The configuration of every kind of source.
@@ -751,6 +768,26 @@ impl Configurations {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use core::ffi::c_void;
+    use nk_ntabi::whea::WheaDeviceDriverInitFn;
+
+    extern "C" fn stub_dd_init(_ctx: *mut c_void, _id: u32) -> NTSTATUS {
+        STATUS_SUCCESS
+    }
+    extern "C" fn stub_uninit(_ctx: *mut c_void) {}
+    extern "C" fn stub_correct(
+        _desc: *mut WHEA_ERROR_SOURCE_DESCRIPTOR,
+        _len: *mut u32,
+    ) -> NTSTATUS {
+        STATUS_SUCCESS
+    }
+    extern "C" fn stub_src_init(
+        _phase: u32,
+        _desc: *mut WHEA_ERROR_SOURCE_DESCRIPTOR,
+        _ctx: *mut c_void,
+    ) -> NTSTATUS {
+        STATUS_SUCCESS
+    }
 
     fn v1() -> WHEA_ERROR_SOURCE_CONFIGURATION_DEVICE_DRIVER_V1 {
         WHEA_ERROR_SOURCE_CONFIGURATION_DEVICE_DRIVER_V1 {
@@ -763,8 +800,8 @@ mod tests {
             },
             LogTag: 0x5453,
             Reserved: [0; 6],
-            Initialize: 0x1000 as *mut c_void,
-            Uninitialize: 0x2000 as *mut c_void,
+            Initialize: DriverFn::some(stub_dd_init as WheaDeviceDriverInitFn),
+            Uninitialize: DriverFn::some(stub_uninit as WheaUninitFn),
         }
     }
 
@@ -787,28 +824,36 @@ mod tests {
         assert_eq!({ v2.CreatorId }, DEFAULT_CREATOR);
         assert_eq!({ v2.PartitionId }, NO_PARTITION);
         assert_eq!({ v2.LogTag }, 0x5453);
-        assert_eq!({ v2.Initialize } as usize, 0x1000);
-        assert_eq!({ v2.Uninitialize } as usize, 0x2000);
+        assert_eq!(
+            { v2.Initialize },
+            DriverFn::some(stub_dd_init as WheaDeviceDriverInitFn)
+        );
+        assert_eq!(
+            { v2.Uninitialize },
+            DriverFn::some(stub_uninit as WheaUninitFn)
+        );
         let mut other = v1();
         other.Version = 2;
         assert_eq!(v2_of_v1(&other, 1).err(), Some(STATUS_INVALID_PARAMETER_2));
     }
 
     #[test]
-    fn lengths_are_those_of_windows() {
+    fn lengths_are_those_of_windows_and_overflow_is_rejected() {
         // storport's source: one section of 0x464 bytes, so three in a
         // record and 0xD2C bytes of data.
-        assert_eq!(packet_length(0xD2C, 3), 0xED8);
-        assert_eq!(packet_length(1, 1), 0x120);
+        assert_eq!(packet_length(0xD2C, 3), Some(0xED8));
+        assert_eq!(packet_length(1, 1), Some(0x120));
         assert_eq!(device_driver_section_length(0xD2C), 0xD7C);
-        assert_eq!(record_length(0xD7C, 3), 0x29F8);
-        assert_eq!(record_length(0, 0), 0xA8);
+        // Overflow cases must return None instead of wrapping to tiny lengths.
+        assert_eq!(packet_length(0xFFFF_FF00, 3), None);
+        assert_eq!(packet_length(0, u32::MAX), None);
+        assert_eq!(packet_length(u32::MAX, 1), None);
     }
 
     #[test]
     fn descriptor_of_a_device_driver() {
         let v2 = v2_of_v1(&v1(), 0x464).unwrap();
-        let correct = 0x3000 as *mut c_void;
+        let correct = DriverFn::some(stub_correct as WheaCorrectFn);
         let (d, packets) = device_driver_descriptor(&v2, 1, correct).unwrap();
         assert_eq!({ d.Length }, 0x3CC);
         assert_eq!({ d.Version }, 11);
@@ -830,9 +875,15 @@ mod tests {
         assert_eq!({ dd.LogTag }, 0x5453);
         assert_eq!({ dd.PacketLength }, 0xED8);
         assert_eq!({ dd.PacketCount }, 1);
-        assert_eq!({ dd.Config.Initialize } as usize, 0x1000);
-        assert_eq!({ dd.Config.Uninitialize } as usize, 0x2000);
-        assert_eq!({ dd.Config.Correct } as usize, 0x3000);
+        assert_eq!(
+            { dd.Config.Initialize },
+            DriverFn::some(stub_dd_init as WheaDeviceDriverInitFn)
+        );
+        assert_eq!(
+            { dd.Config.Uninitialize },
+            DriverFn::some(stub_uninit as WheaUninitFn)
+        );
+        assert_eq!({ dd.Config.Correct }, correct);
         assert_eq!({ dd.CreatorId }, DEFAULT_CREATOR);
         assert_eq!({ dd.MaxSectionDataLength }, 0x464);
         assert_eq!({ dd.MaxSectionsPerRecord }, 1);
@@ -850,17 +901,17 @@ mod tests {
     }
 
     #[test]
-    fn descriptor_refuses_what_windows_refuses() {
+    fn descriptor_refuses_what_windows_refuses_and_overflows() {
         let good = v2_of_v1(&v1(), 8).unwrap();
-        let correct = core::ptr::null_mut();
+        let correct = DriverFn::NULL;
         let mut bad = good;
-        bad.Initialize = core::ptr::null_mut();
+        bad.Initialize = DriverFn::NULL;
         assert_eq!(
             device_driver_descriptor(&bad, 1, correct).err(),
             Some(STATUS_INVALID_PARAMETER)
         );
         let mut bad = good;
-        bad.Uninitialize = core::ptr::null_mut();
+        bad.Uninitialize = DriverFn::NULL;
         assert_eq!(
             device_driver_descriptor(&bad, 1, correct).err(),
             Some(STATUS_INVALID_PARAMETER)
@@ -871,73 +922,100 @@ mod tests {
             device_driver_descriptor(&bad, 1, correct).err(),
             Some(STATUS_INVALID_PARAMETER_2)
         );
+        // Arithmetic wraparound in sections, data_length, and packet_length.
+        let mut bad = good;
+        bad.MaxSectionsPerReport = u32::MAX;
+        assert_eq!(
+            device_driver_descriptor(&bad, 1, correct).err(),
+            Some(STATUS_INVALID_PARAMETER)
+        );
+        let mut bad = good;
+        bad.MaxSectionDataLength = 0x5555_5556; // 3 * 0x5555_5556 wraps u32 to 2
+        assert_eq!(
+            device_driver_descriptor(&bad, 1, correct).err(),
+            Some(STATUS_INVALID_PARAMETER)
+        );
+        let mut bad = good;
+        bad.MaxSectionDataLength = 0x5555_5500; // 3 * 0x5555_5500 = 0xFFFF_FF00 wraps packet_length
+        assert_eq!(
+            device_driver_descriptor(&bad, 1, correct).err(),
+            Some(STATUS_INVALID_PARAMETER)
+        );
     }
 
     #[test]
     fn ids_count_from_zero_and_a_source_is_found_only_started() {
-        let mut table = Table::new();
+        let mut table: Table<usize> = Table::new();
         assert_eq!(table.storage(), 0);
-        assert_eq!(table.insert(16, 7, 0x100, [0x10, 0x20]), Some(0));
-        assert!(table.storage() >= size_of::<Source>());
-        assert_eq!(table.insert(4, 8, 0x200, [0; 2]), Some(1));
+        assert_eq!(table.insert(16, 7, 0x100), Ok(0));
+        assert!(table.storage() >= size_of::<Source<usize>>());
+        assert_eq!(table.insert(4, 8, 0x200), Ok(1));
         assert_eq!(table.started(0), None);
-        table.set_state(0, WHEA_ERR_SRC_STATE_STARTED);
+        assert!(table.start(0).is_some());
+        // Cannot start twice.
+        assert!(table.start(0).is_none());
         let found = table.started(0).unwrap();
-        assert_eq!(
-            (found.kind, found.context, found.descriptor),
-            (16, 7, 0x100)
-        );
+        assert_eq!((found.kind, found.context, found.meta), (16, 7, 0x100));
         assert_eq!(table.started(1), None);
         assert_eq!(table.started(2), None);
         // A state for a source that does not exist changes nothing.
-        table.set_state(9, WHEA_ERR_SRC_STATE_STARTED);
+        assert!(table.start(9).is_none());
         assert_eq!(table.started(9), None);
     }
 
     #[test]
     fn removal_waits_for_calls_and_closes_the_source() {
-        let mut table = Table::new();
-        let id = table.insert(16, 0, 0, [0; 2]).unwrap();
+        let mut table: Table<alloc::string::String> = Table::new();
+        let id = table
+            .insert(16, 0, alloc::string::String::from("pkt"))
+            .unwrap();
         // Not started: not removable.
         assert_eq!(table.begin_remove(id), None);
-        table.set_state(id, WHEA_ERR_SRC_STATE_STARTED);
-        assert!(table.enter(id));
+        assert!(table.start(id).is_some());
+        assert!(table.enter_started(id).is_some());
         assert_eq!(table.begin_remove(id).map(|s| s.id), Some(id));
-        // Pending: not found, and not removable twice.
+        // Pending: not found, not enterable, and not removable twice.
         assert_eq!(table.started(id), None);
+        assert_eq!(table.enter_started(id), None);
         assert_eq!(table.begin_remove(id), None);
         assert_eq!(table.retire(id), Retire::Busy);
         table.leave(id);
         assert_eq!(table.retire(id), Retire::Quiet);
-        assert!(!table.enter(id));
-        table.set_state(id, WHEA_ERR_SRC_STATE_REMOVED);
-        assert!(!table.enter(id));
-        table.forget(id);
-        table.set_state(id, WHEA_ERR_SRC_STATE_STARTED);
-        assert_eq!(table.started(id), None);
+        assert!(table.start(id).is_none());
+        let removed = table.remove(id).unwrap();
+        assert_eq!(removed.meta, "pkt");
+        assert!(table.remove(id).is_none());
         // The id is not used again.
-        assert_eq!(table.insert(16, 0, 0, [0; 2]), Some(1));
+        assert_eq!(
+            table.insert(16, 0, alloc::string::String::from("next")),
+            Ok(1)
+        );
         // Nothing to do for sources that do not exist.
-        assert!(!table.enter(77));
+        assert!(table.enter_started(77).is_none());
         table.leave(77);
         assert_eq!(table.retire(77), Retire::Quiet);
     }
 
     #[test]
     fn a_source_the_firmware_describes_is_not_removed() {
-        let mut table = Table::new();
-        let id = table.insert(0, 0, 0, [0; 2]).unwrap();
-        table.set_state(id, WHEA_ERR_SRC_STATE_STARTED);
+        let mut table: Table<()> = Table::new();
+        let id = table.insert(0, 0, ()).unwrap();
+        assert!(table.start(id).is_some());
         assert_eq!(table.begin_remove(id), None);
         assert!(table.started(id).is_some());
-        // A removed source takes no calls even with none in progress.
-        table.set_state(id, WHEA_ERR_SRC_STATE_REMOVED);
-        assert!(!table.enter(id));
+    }
+
+    #[test]
+    fn id_exhaustion_returns_error_without_wrapping() {
+        let mut table: Table<u32> = Table::new();
+        table.next_id = Some(u32::MAX);
+        assert_eq!(table.insert(16, 0, 11), Ok(u32::MAX));
+        assert_eq!(table.insert(16, 0, 22), Err((InsertError::Exhausted, 22)));
     }
 
     fn driver() -> WHEA_DEVICE_DRIVER_DESCRIPTOR {
         let v2 = v2_of_v1(&v1(), 0x464).unwrap();
-        let (d, _) = device_driver_descriptor(&v2, 1, core::ptr::null_mut()).unwrap();
+        let (d, _) = device_driver_descriptor(&v2, 1, DriverFn::NULL).unwrap();
         // SAFETY: the member the builder filled in.
         unsafe { d.Info.DeviceDriverDescriptor }
     }
@@ -1129,9 +1207,9 @@ mod tests {
     fn a_kind_is_configured_once() {
         let mut c = Configurations::new();
         let routines = Routines {
-            correct: 1,
-            initialize: 2,
-            uninitialize: 3,
+            correct: DriverFn::some(stub_correct as WheaCorrectFn),
+            initialize: DriverFn::some(stub_src_init as WheaSourceInitFn),
+            uninitialize: DriverFn::some(stub_uninit as WheaUninitFn),
         };
         assert_eq!(c.routines(4), Routines::default());
         assert_eq!(c.configure(4, routines), STATUS_SUCCESS);
@@ -1150,30 +1228,35 @@ mod tests {
 
     #[test]
     fn reserved_insert_and_enter_started_lifecycle() {
-        let mut t = Table::new();
-        assert_eq!(t.spare_capacity(), 0);
-        assert_eq!(t.insert_reserved(16, 1, 0x1000, [0, 0]), None);
+        let mut t: Table<alloc::string::String> = Table::new();
+        assert_eq!(
+            t.insert_reserved(16, 1, alloc::string::String::from("x")),
+            Err((InsertError::NeedCapacity, alloc::string::String::from("x")))
+        );
 
         let cap = t.next_capacity().unwrap();
         let mut backing = Vec::new();
         backing.try_reserve_exact(cap).unwrap();
         let old = t.swap_backing(backing);
         assert_eq!(old.capacity(), 0);
-        assert!(t.spare_capacity() >= 4);
 
-        let id = t.insert_reserved(16, 1, 0x1000, [0, 0]).unwrap();
+        let id = t
+            .insert_reserved(16, 1, alloc::string::String::from("live"))
+            .unwrap();
         // Stopped source is invisible to `started`, `enter_started`, and `begin_remove`.
         assert!(t.started(id).is_none());
         assert!(t.enter_started(id).is_none());
         assert!(t.begin_remove(id).is_none());
 
         // Starting exposes it and `enter_started` pins removal until `leave`.
-        t.set_state(id, WHEA_ERR_SRC_STATE_STARTED);
+        assert!(t.start(id).is_some());
         assert!(t.enter_started(id).is_some());
         assert!(t.begin_remove(id).is_some());
         assert!(t.enter_started(id).is_none());
         assert_eq!(t.retire(id), Retire::Busy);
         t.leave(id);
         assert_eq!(t.retire(id), Retire::Quiet);
+        let removed = t.remove(id).unwrap();
+        assert_eq!(removed.meta, "live");
     }
 }

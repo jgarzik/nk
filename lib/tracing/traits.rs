@@ -6,6 +6,17 @@
 //! terminator, then any number of chunks, each beginning with its own
 //! size in two bytes.
 
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::indexing_slicing,
+        clippy::arithmetic_side_effects,
+    )
+)]
+
 /// The lengths `EtwSetInformation` takes a traits blob at; any other is
 /// refused before the blob is looked at.
 pub const SHORTEST: usize = 3;
@@ -19,22 +30,39 @@ pub const LONGEST: usize = 0x7FFF;
 /// that state it is refused, since a walk can make no progress there.
 pub fn well_formed(blob: &[u8]) -> bool {
     let length = blob.len();
-    if length < SHORTEST || usize::from(u16::from_le_bytes([blob[0], blob[1]])) != length {
+    if !(SHORTEST..=LONGEST).contains(&length) {
         return false;
     }
-    let Some(name) = blob[2..].iter().position(|&b| b == 0) else {
+    let Some(&[b0, b1]) = blob.first_chunk::<2>() else {
         return false;
     };
-    let mut at = 2 + name + 1;
+    if usize::from(u16::from_le_bytes([b0, b1])) != length {
+        return false;
+    }
+    let Some(rest) = blob.get(2..) else {
+        return false;
+    };
+    let Some(name) = rest.iter().position(|&b| b == 0) else {
+        return false;
+    };
+    let Some(mut at) = name.checked_add(3) else {
+        return false;
+    };
     while at < length {
-        if at + 2 > length {
+        let Some(end) = at.checked_add(2) else {
             return false;
-        }
-        let size = usize::from(u16::from_le_bytes([blob[at], blob[at + 1]]));
+        };
+        let Some(&[c0, c1]) = blob.get(at..end).and_then(|s| s.first_chunk::<2>()) else {
+            return false;
+        };
+        let size = usize::from(u16::from_le_bytes([c0, c1]));
         if size < 2 {
             return false;
         }
-        at += size;
+        let Some(next) = at.checked_add(size) else {
+            return false;
+        };
+        at = next;
     }
     at == length
 }
@@ -60,9 +88,15 @@ mod tests {
     }
 
     #[test]
-    fn blobs_too_short_to_hold_a_name_are_refused() {
+    fn blobs_too_short_or_too_long_are_refused() {
         assert!(!well_formed(&[]));
         assert!(!well_formed(&[2, 0]));
+        let mut too_long = alloc::vec![b'a'; LONGEST + 1];
+        let hdr = ((LONGEST + 1) as u16).to_le_bytes();
+        too_long[0] = hdr[0];
+        too_long[1] = hdr[1];
+        too_long[LONGEST] = 0;
+        assert!(!well_formed(&too_long));
     }
 
     #[test]

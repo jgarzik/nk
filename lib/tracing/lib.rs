@@ -1,15 +1,11 @@
-//! Trace providers on a system where no trace session ever runs.
+//! Pure bookkeeping and validation for kernel ETW trace providers, WMI device
+//! registrations, provider traits, logger queries, and activity IDs
+//! (`doc/design/tracing.md`).
 //!
-//! NK starts no trace session and has no consumer of WMI data, so every
-//! answer here is the one Windows gives a provider nobody listens to
-//! (`doc/design/tracing.md`). What is left is bookkeeping and
-//! validation, which the host can test:
-//!
-//! [`provider`] is the table of registered providers. [`traits`] checks
-//! the blob a provider names itself with. [`logger`] answers questions
-//! about trace sessions when there are none. [`wmi`] is the record of
-//! devices registered with WMI and the check of a driver's
-//! registration. [`activity`] makes activity ids.
+//! [`provider`] is the lock-free table of registered kernel providers.
+//! [`traits`] validates provider traits blobs. [`logger`] answers kernel
+//! `WmiQueryTraceInformation` queries. [`wmi`] tracks WMI data-provider devices
+//! and validates registration replies. [`activity`] constructs activity IDs.
 
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]

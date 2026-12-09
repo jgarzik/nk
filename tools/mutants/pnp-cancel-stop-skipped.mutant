@@ -1,0 +1,7 @@
+# Dropping IRP_MN_CANCEL_STOP_DEVICE rollback in QueryStopGuard::drop leaves
+# previously queried descendants stuck in QueryStopped when a parent vetoes;
+# the multi-node bridge rebalance veto test must catch it.
+scenario: x86_64-pnp-rebalance-eject
+fails: pnp.rebalance.bridge
+file: kernel/pnp/engine.rs
+remove:             query::pnp_simple(prev, IRP_MN_CANCEL_STOP_DEVICE);

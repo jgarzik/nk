@@ -19,7 +19,6 @@ NK's core rule is **no fake success**: anything NK does not implement either ret
 | Secondary filesystems | FAT32, NTFS 3.1, RAW, `npfs`, `msfs`, `ramdisk`, `wimmount`, `wimfsf`, `fbwf` run; `exfat`/`udfs`/`cdfs`/network redirectors unexercised | [io.md](io.md) |
 | CLFS-native KTM logs | Log-backed TMs recover from NK's own compact WAL; KTM records interleaved in `clfs.sys` BLF logs are Phase 13 | [transactions.md](transactions.md) |
 | Dynamic clock tick | Fixed 64 Hz tick; no tickless idle or dynamic timer coalescing | [processors.md](processors.md) |
-| PnP eject, stop & rebalance | Surprise removal, orderly query-remove (`PiCMQueryRemove`), `\Device\DeviceApi` (`CMApi` + `Dev\Query`), and live `DrvInst`/`NetSetupSvc` INF installation work; eject/stop/rebalance are Phase 13 | [pnp.md](pnp.md) |
 
 ---
 

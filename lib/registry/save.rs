@@ -438,7 +438,7 @@ pub fn save(hive: &Hive, root: KeyId, sequence: u32) -> Result<Vec<u8>, SaveErro
     while let Some(top) = stack.last_mut() {
         if top.next_child < top.child_count {
             let idx = top.next_child;
-            top.next_child += 1;
+            top.next_child = top.next_child.checked_add(1).ok_or(SaveError::TooLarge)?;
             let parent_key = top.key;
             let parent_cell = top.cell;
             let Some(child_key) = hive.subkey(parent_key, idx as usize)? else {
@@ -451,12 +451,13 @@ pub fn save(hive: &Hive, root: KeyId, sequence: u32) -> Result<Vec<u8>, SaveErro
             let (child_cell, child_hash) =
                 write_key_node(hive, child_key, parent_cell, false, &mut builder, &mut sks)?;
             // Record child in parent's list (in Hive's sorted enumeration order).
-            let parent_frame = stack.last_mut().expect("stack non-empty");
-            parent_frame
-                .children
-                .try_reserve(1)
-                .map_err(|_| SaveError::NoMemory)?;
-            parent_frame.children.push((child_cell, child_hash));
+            if let Some(parent_frame) = stack.last_mut() {
+                parent_frame
+                    .children
+                    .try_reserve(1)
+                    .map_err(|_| SaveError::NoMemory)?;
+                parent_frame.children.push((child_cell, child_hash));
+            }
             if child_info.subkeys > 0 {
                 stack.try_reserve(1).map_err(|_| SaveError::NoMemory)?;
                 stack.push(Frame {
@@ -467,22 +468,25 @@ pub fn save(hive: &Hive, root: KeyId, sequence: u32) -> Result<Vec<u8>, SaveErro
                     children: Vec::new(),
                 });
             }
-        } else {
-            let frame = stack.pop().expect("stack non-empty");
-            if !frame.children.is_empty() {
-                let list_cell = write_subkey_index(&mut builder, &frame.children)?;
-                builder.patch_u32(frame.cell, 0x14, frame.children.len() as u32);
-                builder.patch_u32(frame.cell, 0x1C, list_cell);
-            }
+        } else if let Some(frame) = stack.pop()
+            && !frame.children.is_empty()
+        {
+            let list_cell = write_subkey_index(&mut builder, &frame.children)?;
+            let child_len = u32::try_from(frame.children.len()).map_err(|_| SaveError::TooLarge)?;
+            builder.patch_u32(frame.cell, 0x14, child_len);
+            builder.patch_u32(frame.cell, 0x1C, list_cell);
         }
     }
 
     sks.link_all(&mut builder);
     let bins = builder.finish();
     let bins_len = u32::try_from(bins.len()).map_err(|_| SaveError::TooLarge)?;
+    let total_len = BASE_BLOCK
+        .checked_add(bins.len())
+        .ok_or(SaveError::TooLarge)?;
 
     let mut file = Vec::new();
-    file.try_reserve_exact(BASE_BLOCK + bins.len())
+    file.try_reserve_exact(total_len)
         .map_err(|_| SaveError::NoMemory)?;
     file.resize(BASE_BLOCK, 0);
     file[0x00..0x04].copy_from_slice(b"regf");

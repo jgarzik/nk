@@ -18,6 +18,17 @@
 //!   - `0x28..`: `DirtyPagesCount` descriptors of `(Offset: u32, Size: u32)`,
 //!     followed by the concatenated dirty page bytes and zero-padding to `Size`.
 
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::indexing_slicing,
+        clippy::arithmetic_side_effects,
+    )
+)]
+
 use crate::regf::{BASE_BLOCK, checksum};
 use alloc::vec::Vec;
 
@@ -50,6 +61,62 @@ pub enum LogError {
     NoMemory,
 }
 
+/// Which transaction log file slot (`.LOG1` or `.LOG2`) an entry belongs to
+/// or should be targeted on the next flush.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogSlot {
+    /// Primary transaction log (`.LOG1`).
+    Log1,
+    /// Alternate transaction log (`.LOG2`).
+    Log2,
+}
+
+impl LogSlot {
+    /// Alternate to the other transaction log slot.
+    pub const fn other(self) -> Self {
+        match self {
+            Self::Log1 => Self::Log2,
+            Self::Log2 => Self::Log1,
+        }
+    }
+
+    /// File suffix for this log slot (`".LOG1"` or `".LOG2"`).
+    pub const fn suffix(self) -> &'static str {
+        match self {
+            Self::Log1 => ".LOG1",
+            Self::Log2 => ".LOG2",
+        }
+    }
+
+    const fn rank(self) -> u8 {
+        match self {
+            Self::Log1 => 0,
+            Self::Log2 => 1,
+        }
+    }
+}
+
+#[inline]
+fn read_u32_le(buf: &[u8], off: usize) -> Option<u32> {
+    let end = off.checked_add(4)?;
+    let bytes: [u8; 4] = buf.get(off..end)?.try_into().ok()?;
+    Some(u32::from_le_bytes(bytes))
+}
+
+#[inline]
+fn read_u64_le(buf: &[u8], off: usize) -> Option<u64> {
+    let end = off.checked_add(8)?;
+    let bytes: [u8; 8] = buf.get(off..end)?.try_into().ok()?;
+    Some(u64::from_le_bytes(bytes))
+}
+
+#[inline]
+fn write_slice(dst: &mut [u8], off: usize, src: &[u8]) -> Option<()> {
+    let end = off.checked_add(src.len())?;
+    dst.get_mut(off..end)?.copy_from_slice(src);
+    Some(())
+}
+
 #[inline]
 fn marvin32_mix(p: &mut u32, q: &mut u32) {
     *q ^= *p;
@@ -73,17 +140,13 @@ pub fn marvin32(data: &[u8], seed: u64) -> u64 {
         marvin32_mix(&mut lo, &mut hi);
     }
 
-    let final_word: u32 = match tail.len() {
-        0 => 0x0000_0080,
-        1 => 0x0000_8000 | u32::from(tail[0]),
-        2 => 0x0080_0000 | u32::from(tail[0]) | (u32::from(tail[1]) << 8),
-        3 => {
-            0x8000_0000
-                | u32::from(tail[0])
-                | (u32::from(tail[1]) << 8)
-                | (u32::from(tail[2]) << 16)
-        }
-        _ => unreachable!(),
+    let final_word: u32 = match *tail {
+        [] => 0x0000_0080,
+        [a] => 0x0000_8000 | u32::from(a),
+        [a, b] => 0x0080_0000 | u32::from(a) | (u32::from(b) << 8),
+        [a, b, c] => 0x8000_0000 | u32::from(a) | (u32::from(b) << 8) | (u32::from(c) << 16),
+        // `as_chunks::<4>()` guarantees `tail.len() < 4`.
+        _ => 0x0000_0080,
     };
     lo = lo.wrapping_add(final_word);
     marvin32_mix(&mut lo, &mut hi);
@@ -109,31 +172,36 @@ pub fn diff_dirty_pages(
     new_hive: &[u8],
 ) -> Result<Vec<DirtyRange>, LogError> {
     let new_bins = new_hive.get(BASE_BLOCK..).ok_or(LogError::BadPrimary)?;
-    if new_bins.is_empty() || new_bins.len() % PAGE_SIZE != 0 {
+    if new_bins.is_empty() || new_bins.len() & (PAGE_SIZE - 1) != 0 {
         return Err(LogError::BadPrimary);
     }
+    let _ = u32::try_from(new_bins.len()).map_err(|_| LogError::BadPrimary)?;
     let old_bins = old_hive.and_then(|o| o.get(BASE_BLOCK..));
     let mut ranges: Vec<DirtyRange> = Vec::new();
-    let page_count = new_bins.len() / PAGE_SIZE;
+    let page_u32 = PAGE_SIZE as u32;
 
-    for p in 0..page_count {
-        let off = p * PAGE_SIZE;
-        let new_page = &new_bins[off..off + PAGE_SIZE];
-        let dirty = match old_bins.and_then(|ob| ob.get(off..off + PAGE_SIZE)) {
-            Some(old_page) => old_page != new_page,
+    for (p, new_page) in new_bins.as_chunks::<PAGE_SIZE>().0.iter().enumerate() {
+        let off = p.checked_mul(PAGE_SIZE).ok_or(LogError::BadPrimary)?;
+        let off_end = off.checked_add(PAGE_SIZE).ok_or(LogError::BadPrimary)?;
+        let off_u32 = u32::try_from(off).map_err(|_| LogError::BadPrimary)?;
+        let dirty = match old_bins.and_then(|ob| ob.get(off..off_end)) {
+            Some(old_page) => old_page != new_page.as_slice(),
             None => true,
         };
         if dirty {
             if let Some(last) = ranges.last_mut()
-                && last.offset as usize + last.size as usize == off
+                && last.offset.checked_add(last.size) == Some(off_u32)
             {
-                last.size += PAGE_SIZE as u32;
+                last.size = last
+                    .size
+                    .checked_add(page_u32)
+                    .ok_or(LogError::BadPrimary)?;
                 continue;
             }
             ranges.try_reserve(1).map_err(|_| LogError::NoMemory)?;
             ranges.push(DirtyRange {
-                offset: off as u32,
-                size: PAGE_SIZE as u32,
+                offset: off_u32,
+                size: page_u32,
             });
         }
     }
@@ -149,9 +217,11 @@ pub fn build_log_file(
     dirty: &[DirtyRange],
 ) -> Result<Vec<u8>, LogError> {
     let new_bins = new_hive.get(BASE_BLOCK..).ok_or(LogError::BadPrimary)?;
-    if new_bins.is_empty() || new_bins.len() % PAGE_SIZE != 0 {
+    if new_bins.is_empty() || new_bins.len() & (PAGE_SIZE - 1) != 0 {
         return Err(LogError::BadPrimary);
     }
+    let timestamp = new_hive.get(0x0C..0x14).ok_or(LogError::BadPrimary)?;
+    let root_cell = new_hive.get(0x24..0x28).ok_or(LogError::BadPrimary)?;
     let bins_size = u32::try_from(new_bins.len()).map_err(|_| LogError::BadPrimary)?;
     let desc_bytes = dirty.len().checked_mul(8).ok_or(LogError::NoMemory)?;
     let mut payload_bytes = 0usize;
@@ -160,8 +230,8 @@ pub fn build_log_file(
             .checked_add(r.size as usize)
             .ok_or(LogError::BadPrimary)?;
         if end > new_bins.len()
-            || r.offset as usize % PAGE_SIZE != 0
-            || r.size as usize % PAGE_SIZE != 0
+            || (r.offset as usize) & (PAGE_SIZE - 1) != 0
+            || (r.size as usize) & (PAGE_SIZE - 1) != 0
         {
             return Err(LogError::BadPrimary);
         }
@@ -190,46 +260,57 @@ pub fn build_log_file(
     out.resize(total_size, 0);
 
     // 512-byte log base block (`FileType = 6`).
-    out[0x00..0x04].copy_from_slice(b"regf");
-    out[0x04..0x08].copy_from_slice(&sequence.to_le_bytes());
-    out[0x08..0x0C].copy_from_slice(&sequence.to_le_bytes());
-    out[0x0C..0x14].copy_from_slice(&new_hive[0x0C..0x14]); // timestamp
-    out[0x14..0x18].copy_from_slice(&1u32.to_le_bytes()); // Major = 1
-    out[0x18..0x1C].copy_from_slice(&5u32.to_le_bytes()); // Minor = 5
-    out[0x1C..0x20].copy_from_slice(&FILE_TYPE_LOG_NEW.to_le_bytes());
-    out[0x20..0x24].copy_from_slice(&1u32.to_le_bytes()); // Format = 1
-    out[0x24..0x28].copy_from_slice(&new_hive[0x24..0x28]); // RootCellOffset
-    out[0x28..0x2C].copy_from_slice(&bins_size.to_le_bytes());
-    out[0x2C..0x30].copy_from_slice(&1u32.to_le_bytes()); // ClusteringFactor
-    let hdr_sum = checksum(&out[..LOG_SECTOR]);
-    out[0x1FC..0x200].copy_from_slice(&hdr_sum.to_le_bytes());
+    write_slice(&mut out, 0x00, b"regf").ok_or(LogError::BadPrimary)?;
+    write_slice(&mut out, 0x04, &sequence.to_le_bytes()).ok_or(LogError::BadPrimary)?;
+    write_slice(&mut out, 0x08, &sequence.to_le_bytes()).ok_or(LogError::BadPrimary)?;
+    write_slice(&mut out, 0x0C, timestamp).ok_or(LogError::BadPrimary)?;
+    write_slice(&mut out, 0x14, &1u32.to_le_bytes()).ok_or(LogError::BadPrimary)?; // Major = 1
+    write_slice(&mut out, 0x18, &5u32.to_le_bytes()).ok_or(LogError::BadPrimary)?; // Minor = 5
+    write_slice(&mut out, 0x1C, &FILE_TYPE_LOG_NEW.to_le_bytes()).ok_or(LogError::BadPrimary)?;
+    write_slice(&mut out, 0x20, &1u32.to_le_bytes()).ok_or(LogError::BadPrimary)?; // Format = 1
+    write_slice(&mut out, 0x24, root_cell).ok_or(LogError::BadPrimary)?;
+    write_slice(&mut out, 0x28, &bins_size.to_le_bytes()).ok_or(LogError::BadPrimary)?;
+    write_slice(&mut out, 0x2C, &1u32.to_le_bytes()).ok_or(LogError::BadPrimary)?; // ClusteringFactor
+    let hdr_sum = checksum(out.get(..LOG_SECTOR).ok_or(LogError::BadPrimary)?);
+    write_slice(&mut out, 0x1FC, &hdr_sum.to_le_bytes()).ok_or(LogError::BadPrimary)?;
 
     // `HvLE` entry at offset 512.
-    let entry = &mut out[LOG_SECTOR..LOG_SECTOR + entry_size];
-    entry[0x00..0x04].copy_from_slice(b"HvLE");
-    entry[0x04..0x08].copy_from_slice(&entry_size_u32.to_le_bytes());
-    entry[0x08..0x0C].copy_from_slice(&0u32.to_le_bytes()); // Flags
-    entry[0x0C..0x10].copy_from_slice(&sequence.to_le_bytes());
-    entry[0x10..0x14].copy_from_slice(&bins_size.to_le_bytes());
-    entry[0x14..0x18].copy_from_slice(&dirty_len_u32.to_le_bytes());
+    let entry_end = LOG_SECTOR
+        .checked_add(entry_size)
+        .ok_or(LogError::NoMemory)?;
+    let entry = out
+        .get_mut(LOG_SECTOR..entry_end)
+        .ok_or(LogError::NoMemory)?;
+    write_slice(entry, 0x00, b"HvLE").ok_or(LogError::NoMemory)?;
+    write_slice(entry, 0x04, &entry_size_u32.to_le_bytes()).ok_or(LogError::NoMemory)?;
+    write_slice(entry, 0x08, &0u32.to_le_bytes()).ok_or(LogError::NoMemory)?; // Flags
+    write_slice(entry, 0x0C, &sequence.to_le_bytes()).ok_or(LogError::NoMemory)?;
+    write_slice(entry, 0x10, &bins_size.to_le_bytes()).ok_or(LogError::NoMemory)?;
+    write_slice(entry, 0x14, &dirty_len_u32.to_le_bytes()).ok_or(LogError::NoMemory)?;
 
     let mut pos = HVLE_HEADER;
     for r in dirty {
-        entry[pos..pos + 4].copy_from_slice(&r.offset.to_le_bytes());
-        entry[pos + 4..pos + 8].copy_from_slice(&r.size.to_le_bytes());
-        pos += 8;
+        write_slice(entry, pos, &r.offset.to_le_bytes()).ok_or(LogError::NoMemory)?;
+        let pos_sz = pos.checked_add(4).ok_or(LogError::NoMemory)?;
+        write_slice(entry, pos_sz, &r.size.to_le_bytes()).ok_or(LogError::NoMemory)?;
+        pos = pos.checked_add(8).ok_or(LogError::NoMemory)?;
     }
     for r in dirty {
         let off = r.offset as usize;
         let sz = r.size as usize;
-        entry[pos..pos + sz].copy_from_slice(&new_bins[off..off + sz]);
-        pos += sz;
+        let src_end = off.checked_add(sz).ok_or(LogError::BadPrimary)?;
+        let src = new_bins.get(off..src_end).ok_or(LogError::BadPrimary)?;
+        write_slice(entry, pos, src).ok_or(LogError::NoMemory)?;
+        pos = pos.checked_add(sz).ok_or(LogError::NoMemory)?;
     }
 
-    let hash1 = marvin32(&entry[HVLE_HEADER..], MARVIN32_SEED);
-    entry[0x18..0x20].copy_from_slice(&hash1.to_le_bytes());
-    let hash2 = marvin32(&entry[..0x20], MARVIN32_SEED);
-    entry[0x20..0x28].copy_from_slice(&hash2.to_le_bytes());
+    let hash1 = marvin32(
+        entry.get(HVLE_HEADER..).ok_or(LogError::NoMemory)?,
+        MARVIN32_SEED,
+    );
+    write_slice(entry, 0x18, &hash1.to_le_bytes()).ok_or(LogError::NoMemory)?;
+    let hash2 = marvin32(entry.get(..0x20).ok_or(LogError::NoMemory)?, MARVIN32_SEED);
+    write_slice(entry, 0x20, &hash2.to_le_bytes()).ok_or(LogError::NoMemory)?;
 
     Ok(out)
 }
@@ -245,50 +326,71 @@ struct ParsedEntry<'a> {
 }
 
 /// Parse all valid, Marvin32-verified `HvLE` entries from a `.LOG1`/`.LOG2` buffer.
-fn parse_log_entries<'a>(log: &'a [u8]) -> Vec<ParsedEntry<'a>> {
+fn parse_log_entries<'a>(log: &'a [u8]) -> Result<Vec<ParsedEntry<'a>>, LogError> {
     let mut out = Vec::new();
     let Some(base) = log.get(..LOG_SECTOR) else {
-        return out;
+        return Ok(out);
     };
-    if &base[0..4] != b"regf" {
-        return out;
+    if base.get(0..4) != Some(b"regf".as_slice()) {
+        return Ok(out);
     }
-    let stored_sum = u32::from_le_bytes([base[0x1FC], base[0x1FD], base[0x1FE], base[0x1FF]]);
+    let Some(stored_sum) = read_u32_le(base, 0x1FC) else {
+        return Ok(out);
+    };
     if stored_sum != checksum(base) {
-        return out;
+        return Ok(out);
     }
-    let file_type = u32::from_le_bytes([base[0x1C], base[0x1D], base[0x1E], base[0x1F]]);
-    if file_type != FILE_TYPE_LOG_NEW {
-        return out;
+    if read_u32_le(base, 0x1C) != Some(FILE_TYPE_LOG_NEW) {
+        return Ok(out);
     }
-    let root_cell_offset = u32::from_le_bytes([base[0x24], base[0x25], base[0x26], base[0x27]]);
+    let Some(root_cell_offset) = read_u32_le(base, 0x24) else {
+        return Ok(out);
+    };
 
     let mut off = LOG_SECTOR;
-    while off + HVLE_HEADER <= log.len() {
-        let hdr = &log[off..off + HVLE_HEADER];
-        if &hdr[0..4] != b"HvLE" {
+    while let Some(hdr_end) = off.checked_add(HVLE_HEADER)
+        && let Some(hdr) = log.get(off..hdr_end)
+    {
+        if hdr.get(0..4) != Some(b"HvLE".as_slice()) {
             break;
         }
-        let size = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as usize;
-        if size < HVLE_HEADER
-            || size % LOG_SECTOR != 0
-            || off.checked_add(size).is_none_or(|end| end > log.len())
-        {
+        let Some(size_u32) = read_u32_le(hdr, 4) else {
+            break;
+        };
+        let size = size_u32 as usize;
+        let Some(entry_end) = off.checked_add(size) else {
+            break;
+        };
+        if size < HVLE_HEADER || size & (LOG_SECTOR - 1) != 0 {
             break;
         }
-        let entry = &log[off..off + size];
-        let hash1 = u64::from_le_bytes(entry[0x18..0x20].try_into().unwrap());
-        let hash2 = u64::from_le_bytes(entry[0x20..0x28].try_into().unwrap());
-        if marvin32(&entry[..0x20], MARVIN32_SEED) != hash2 {
+        let Some(entry) = log.get(off..entry_end) else {
+            break;
+        };
+        let Some(hash1) = read_u64_le(entry, 0x18) else {
+            break;
+        };
+        let Some(hash2) = read_u64_le(entry, 0x20) else {
+            break;
+        };
+        let (Some(prefix), Some(body)) = (entry.get(..0x20), entry.get(HVLE_HEADER..)) else {
+            break;
+        };
+        if marvin32(prefix, MARVIN32_SEED) != hash2 {
             break;
         }
-        if marvin32(&entry[HVLE_HEADER..], MARVIN32_SEED) != hash1 {
+        if marvin32(body, MARVIN32_SEED) != hash1 {
             break;
         }
-        let sequence = u32::from_le_bytes(entry[0x0C..0x10].try_into().unwrap());
-        let bins_size = u32::from_le_bytes(entry[0x10..0x14].try_into().unwrap());
-        let dirty_count = u32::from_le_bytes(entry[0x14..0x18].try_into().unwrap()) as usize;
-        if bins_size == 0 || bins_size as usize % PAGE_SIZE != 0 {
+        let (Some(sequence), Some(bins_size), Some(dirty_u32)) = (
+            read_u32_le(entry, 0x0C),
+            read_u32_le(entry, 0x10),
+            read_u32_le(entry, 0x14),
+        ) else {
+            break;
+        };
+        let dirty_count = dirty_u32 as usize;
+        if bins_size == 0 || (bins_size as usize) & (PAGE_SIZE - 1) != 0 {
             break;
         }
         let Some(desc_bytes) = dirty_count.checked_mul(8) else {
@@ -297,18 +399,17 @@ fn parse_log_entries<'a>(log: &'a [u8]) -> Vec<ParsedEntry<'a>> {
         let Some(payload_start) = HVLE_HEADER.checked_add(desc_bytes) else {
             break;
         };
-        if payload_start > size {
+        let Some(descriptors) = entry.get(HVLE_HEADER..payload_start) else {
             break;
-        }
-        let descriptors = &entry[HVLE_HEADER..payload_start];
+        };
         let mut total_dirty = 0usize;
         let mut valid_descs = true;
         for d in descriptors.as_chunks::<8>().0 {
             let d_off = u32::from_le_bytes([d[0], d[1], d[2], d[3]]) as usize;
             let d_sz = u32::from_le_bytes([d[4], d[5], d[6], d[7]]) as usize;
-            if d_off % PAGE_SIZE != 0
+            if d_off & (PAGE_SIZE - 1) != 0
                 || d_sz == 0
-                || d_sz % PAGE_SIZE != 0
+                || d_sz & (PAGE_SIZE - 1) != 0
                 || d_off
                     .checked_add(d_sz)
                     .is_none_or(|e| e > bins_size as usize)
@@ -324,23 +425,27 @@ fn parse_log_entries<'a>(log: &'a [u8]) -> Vec<ParsedEntry<'a>> {
                 }
             }
         }
-        if !valid_descs || payload_start + total_dirty > size {
+        let Some(payload_end) = payload_start.checked_add(total_dirty) else {
+            break;
+        };
+        if !valid_descs || payload_end > size {
             break;
         }
-        if out.try_reserve(1).is_err() {
+        let Some(payload) = entry.get(payload_start..payload_end) else {
             break;
-        }
+        };
+        out.try_reserve(1).map_err(|_| LogError::NoMemory)?;
         out.push(ParsedEntry {
             sequence,
             bins_size,
             root_cell_offset,
             descriptors,
             dirty_count,
-            payload: &entry[payload_start..payload_start + total_dirty],
+            payload,
         });
-        off += size;
+        off = entry_end;
     }
-    out
+    Ok(out)
 }
 
 /// Replay valid `.LOG1`/`.LOG2` `HvLE` entries onto a dirty primary hive image.
@@ -361,14 +466,14 @@ pub fn replay(
 }
 
 /// Like [`replay`], additionally returning the active recovery log slot
-/// (`Some(0)` for `.LOG1`, `Some(1)` for `.LOG2`) that supplied the highest
-/// replayed sequence so the caller can target the inactive log slot on the
-/// next flush.
+/// (`Some(LogSlot::Log1)` for `.LOG1`, `Some(LogSlot::Log2)` for `.LOG2`)
+/// that supplied the highest replayed sequence so the caller can target the
+/// inactive log slot on the next flush.
 pub fn replay_with_slot(
     primary: &mut Vec<u8>,
     log1: Option<&[u8]>,
     log2: Option<&[u8]>,
-) -> Result<(u32, Option<u8>), LogError> {
+) -> Result<(u32, Option<LogSlot>), LogError> {
     replay_with_slot_capped(primary, log1, log2, MAX_HIVE_BYTES)
 }
 
@@ -379,24 +484,25 @@ pub fn replay_with_slot_capped(
     log1: Option<&[u8]>,
     log2: Option<&[u8]>,
     max_hive_bytes: usize,
-) -> Result<(u32, Option<u8>), LogError> {
-    if primary.len() < BASE_BLOCK || &primary[0..4] != b"regf" {
+) -> Result<(u32, Option<LogSlot>), LogError> {
+    let base = primary.get(..BASE_BLOCK).ok_or(LogError::BadPrimary)?;
+    if base.get(0..4) != Some(b"regf".as_slice()) {
         return Err(LogError::BadPrimary);
     }
-    let stored_sum = u32::from_le_bytes(primary[0x1FC..0x200].try_into().unwrap());
-    if stored_sum != checksum(&primary[..BASE_BLOCK]) {
+    let stored_sum = read_u32_le(base, 0x1FC).ok_or(LogError::BadPrimary)?;
+    if stored_sum != checksum(base) {
         return Err(LogError::BadPrimary);
     }
-    let primary_seq = u32::from_le_bytes(primary[0x04..0x08].try_into().unwrap());
-    let secondary_seq = u32::from_le_bytes(primary[0x08..0x0C].try_into().unwrap());
+    let primary_seq = read_u32_le(base, 0x04).ok_or(LogError::BadPrimary)?;
+    let secondary_seq = read_u32_le(base, 0x08).ok_or(LogError::BadPrimary)?;
     if primary_seq == secondary_seq {
         return Ok((0, None));
     }
 
-    let mut entries: Vec<(u8, ParsedEntry<'_>)> = Vec::new();
-    for (slot, maybe_log) in [(0u8, log1), (1u8, log2)] {
+    let mut entries: Vec<(LogSlot, ParsedEntry<'_>)> = Vec::new();
+    for (slot, maybe_log) in [(LogSlot::Log1, log1), (LogSlot::Log2, log2)] {
         if let Some(buf) = maybe_log {
-            let parsed = parse_log_entries(buf);
+            let parsed = parse_log_entries(buf)?;
             entries
                 .try_reserve(parsed.len())
                 .map_err(|_| LogError::NoMemory)?;
@@ -411,21 +517,43 @@ pub fn replay_with_slot_capped(
     };
 
     let mut expected = next_seq(secondary_seq);
+    // Sort once in-place (O(N log N), zero scratch allocation) by cyclic
+    // distance from `expected` (skipping 0), breaking ties deterministically
+    // by `.LOG1` before `.LOG2`.
+    let seq_distance = |seq: u32| -> u32 {
+        if seq == 0 {
+            u32::MAX
+        } else {
+            let mut d = seq.wrapping_sub(expected);
+            if expected > seq {
+                d = d.wrapping_sub(1);
+            }
+            d
+        }
+    };
+    entries.sort_unstable_by_key(|(slot, e)| (seq_distance(e.sequence), slot.rank()));
+
     let mut applied = 0u32;
     let mut last_seq = secondary_seq;
-    let mut last_slot: Option<u8> = None;
+    let mut last_slot: Option<LogSlot> = None;
 
-    while let Some((slot, entry)) = entries.iter().find(|(_, e)| e.sequence == expected) {
+    for (slot, entry) in &entries {
+        if entry.sequence != expected {
+            if applied > 0 && entry.sequence == last_seq {
+                continue;
+            }
+            break;
+        }
         let Some(target_len) = BASE_BLOCK.checked_add(entry.bins_size as usize) else {
             return Err(LogError::Corrupt);
         };
         if target_len > max_hive_bytes {
             return Err(LogError::Corrupt);
         }
-        if primary.len() < target_len {
-            primary
-                .try_reserve(target_len - primary.len())
-                .map_err(|_| LogError::NoMemory)?;
+        if let Some(grow) = target_len.checked_sub(primary.len())
+            && grow > 0
+        {
+            primary.try_reserve(grow).map_err(|_| LogError::NoMemory)?;
         }
         primary.resize(target_len, 0);
 
@@ -448,19 +576,23 @@ pub fn replay_with_slot_capped(
             let Some(src_end) = p_off.checked_add(d_sz) else {
                 return Err(LogError::Corrupt);
             };
-            if dst_end > primary.len() || src_end > entry.payload.len() {
+            let Some(src_slice) = entry.payload.get(p_off..src_end) else {
                 return Err(LogError::Corrupt);
-            }
-            primary[dst_start..dst_end].copy_from_slice(&entry.payload[p_off..src_end]);
+            };
+            let Some(dst_slice) = primary.get_mut(dst_start..dst_end) else {
+                return Err(LogError::Corrupt);
+            };
+            dst_slice.copy_from_slice(src_slice);
             p_off = src_end;
         }
         if entry.root_cell_offset != 0 {
-            primary[0x24..0x28].copy_from_slice(&entry.root_cell_offset.to_le_bytes());
+            write_slice(primary, 0x24, &entry.root_cell_offset.to_le_bytes())
+                .ok_or(LogError::Corrupt)?;
         }
-        primary[0x28..0x2C].copy_from_slice(&entry.bins_size.to_le_bytes());
+        write_slice(primary, 0x28, &entry.bins_size.to_le_bytes()).ok_or(LogError::Corrupt)?;
         last_seq = entry.sequence;
         last_slot = Some(*slot);
-        applied += 1;
+        applied = applied.checked_add(1).ok_or(LogError::Corrupt)?;
         expected = next_seq(expected);
     }
 
@@ -468,10 +600,10 @@ pub fn replay_with_slot_capped(
         return Err(LogError::MissingLog);
     }
 
-    primary[0x04..0x08].copy_from_slice(&last_seq.to_le_bytes());
-    primary[0x08..0x0C].copy_from_slice(&last_seq.to_le_bytes());
-    let new_sum = checksum(&primary[..BASE_BLOCK]);
-    primary[0x1FC..0x200].copy_from_slice(&new_sum.to_le_bytes());
+    write_slice(primary, 0x04, &last_seq.to_le_bytes()).ok_or(LogError::Corrupt)?;
+    write_slice(primary, 0x08, &last_seq.to_le_bytes()).ok_or(LogError::Corrupt)?;
+    let new_sum = checksum(primary.get(..BASE_BLOCK).ok_or(LogError::Corrupt)?);
+    write_slice(primary, 0x1FC, &new_sum.to_le_bytes()).ok_or(LogError::Corrupt)?;
     Ok((applied, last_slot))
 }
 
@@ -714,58 +846,58 @@ mod tests {
         };
 
         // Too short base block.
-        assert!(parse_log_entries(&[0u8; 64]).is_empty());
+        assert!(parse_log_entries(&[0u8; 64]).unwrap().is_empty());
 
         // Bad regf signature in log.
         let mut bad_sig = valid_log.clone();
         bad_sig[0..4].copy_from_slice(b"XXXX");
-        assert!(parse_log_entries(&bad_sig).is_empty());
+        assert!(parse_log_entries(&bad_sig).unwrap().is_empty());
 
         // Bad checksum in log base block.
         let mut bad_sum = valid_log.clone();
         bad_sum[0x1FC] ^= 0xFF;
-        assert!(parse_log_entries(&bad_sum).is_empty());
+        assert!(parse_log_entries(&bad_sum).unwrap().is_empty());
 
         // Wrong FileType in log base block.
         let mut bad_type = valid_log.clone();
         bad_type[0x1C..0x20].copy_from_slice(&0u32.to_le_bytes());
         let sum = checksum(&bad_type[..LOG_SECTOR]);
         bad_type[0x1FC..0x200].copy_from_slice(&sum.to_le_bytes());
-        assert!(parse_log_entries(&bad_type).is_empty());
+        assert!(parse_log_entries(&bad_type).unwrap().is_empty());
 
         // Bad HvLE signature.
         let mut bad_hvle = valid_log.clone();
         bad_hvle[LOG_SECTOR..LOG_SECTOR + 4].copy_from_slice(b"NOPE");
-        assert!(parse_log_entries(&bad_hvle).is_empty());
+        assert!(parse_log_entries(&bad_hvle).unwrap().is_empty());
 
         // Unaligned / out-of-bounds entry size.
         let mut bad_size = valid_log.clone();
         bad_size[LOG_SECTOR + 4..LOG_SECTOR + 8].copy_from_slice(&123u32.to_le_bytes());
-        assert!(parse_log_entries(&bad_size).is_empty());
+        assert!(parse_log_entries(&bad_size).unwrap().is_empty());
 
         // Bad Hash2.
         let mut bad_h2 = valid_log.clone();
         bad_h2[LOG_SECTOR + 0x20] ^= 1;
-        assert!(parse_log_entries(&bad_h2).is_empty());
+        assert!(parse_log_entries(&bad_h2).unwrap().is_empty());
 
         // Valid hashes, bad bins_size (0 or unaligned).
         let mut bad_bins = valid_log.clone();
         bad_bins[LOG_SECTOR + 0x10..LOG_SECTOR + 0x14].copy_from_slice(&0u32.to_le_bytes());
         resign(&mut bad_bins);
-        assert!(parse_log_entries(&bad_bins).is_empty());
+        assert!(parse_log_entries(&bad_bins).unwrap().is_empty());
 
         // Valid hashes, payload_start > size (dirty_count too large for entry).
         let mut bad_count = valid_log.clone();
         bad_count[LOG_SECTOR + 0x14..LOG_SECTOR + 0x18].copy_from_slice(&1000u32.to_le_bytes());
         resign(&mut bad_count);
-        assert!(parse_log_entries(&bad_count).is_empty());
+        assert!(parse_log_entries(&bad_count).unwrap().is_empty());
 
         // Valid hashes, invalid descriptor (unaligned offset).
         let mut bad_desc = valid_log.clone();
         bad_desc[LOG_SECTOR + HVLE_HEADER..LOG_SECTOR + HVLE_HEADER + 4]
             .copy_from_slice(&1u32.to_le_bytes());
         resign(&mut bad_desc);
-        assert!(parse_log_entries(&bad_desc).is_empty());
+        assert!(parse_log_entries(&bad_desc).unwrap().is_empty());
 
         // Valid hashes, valid descriptors whose total_dirty exceeds entry size.
         let mut over_dirty = valid_log.clone();
@@ -774,7 +906,7 @@ mod tests {
         over_dirty[LOG_SECTOR + HVLE_HEADER + 4..LOG_SECTOR + HVLE_HEADER + 8]
             .copy_from_slice(&((16 * PAGE_SIZE) as u32).to_le_bytes());
         resign(&mut over_dirty);
-        assert!(parse_log_entries(&over_dirty).is_empty());
+        assert!(parse_log_entries(&over_dirty).unwrap().is_empty());
     }
 
     #[test]
@@ -870,10 +1002,67 @@ mod tests {
         let sum = checksum(&torn[..BASE_BLOCK]);
         torn[0x1FC..0x200].copy_from_slice(&sum.to_le_bytes());
 
-        // Winning entry lives in `.LOG2` (slot 1), so caller must choose `.LOG1` (slot 0) next.
+        // Winning entry lives in `.LOG2` (`LogSlot::Log2`), so caller must choose `.LOG1` next.
         assert_eq!(
             replay_with_slot(&mut torn, None, Some(&log2)),
-            Ok((1, Some(1)))
+            Ok((1, Some(LogSlot::Log2)))
+        );
+        assert_eq!(LogSlot::Log2.other(), LogSlot::Log1);
+        assert_eq!(LogSlot::Log1.other(), LogSlot::Log2);
+        assert_eq!(LogSlot::Log1.suffix(), ".LOG1");
+        assert_eq!(LogSlot::Log2.suffix(), ".LOG2");
+    }
+
+    #[test]
+    fn replay_handles_out_of_order_duplicates_and_u32_wraparound() {
+        let mut h = Hive::new();
+        let root = h.root().unwrap();
+        let (sys, _) = h.create(root, &w("System")).unwrap();
+        let v0 = save(&h, sys, u32::MAX - 1).unwrap();
+
+        // Sequence u32::MAX
+        h.set_value(sys, &w("Step"), 4, &1u32.to_le_bytes())
+            .unwrap();
+        let v1 = save(&h, sys, u32::MAX).unwrap();
+        let e1 = build_log_file(&v1, u32::MAX, &diff_dirty_pages(Some(&v0), &v1).unwrap()).unwrap();
+
+        // Sequence 1 (wraps past u32::MAX, skipping 0)
+        h.set_value(sys, &w("Step"), 4, &2u32.to_le_bytes())
+            .unwrap();
+        let v2 = save(&h, sys, 1).unwrap();
+        let e2 = build_log_file(&v2, 1, &diff_dirty_pages(Some(&v1), &v2).unwrap()).unwrap();
+
+        // Sequence 2
+        h.set_value(sys, &w("Step"), 4, &3u32.to_le_bytes())
+            .unwrap();
+        let v3 = save(&h, sys, 2).unwrap();
+        let e3 = build_log_file(&v3, 2, &diff_dirty_pages(Some(&v2), &v3).unwrap()).unwrap();
+
+        // Pack entries in reverse order inside `.LOG1` (seq 2 then seq u32::MAX),
+        // plus seq 1 and duplicate seq u32::MAX in `.LOG2`.
+        let mut log1 = e3.clone();
+        log1.extend_from_slice(&e1[LOG_SECTOR..]);
+        let mut log2 = e2.clone();
+        log2.extend_from_slice(&e1[LOG_SECTOR..]);
+
+        let mut torn = v0.clone();
+        torn[0x04..0x08].copy_from_slice(&2u32.to_le_bytes());
+        torn[0x08..0x0C].copy_from_slice(&(u32::MAX - 1).to_le_bytes());
+        let sum = checksum(&torn[..BASE_BLOCK]);
+        torn[0x1FC..0x200].copy_from_slice(&sum.to_le_bytes());
+
+        assert_eq!(
+            replay_with_slot(&mut torn, Some(&log1), Some(&log2)),
+            Ok((3, Some(LogSlot::Log1)))
+        );
+        let parsed = Regf::parse(&torn).unwrap();
+        let mut h_rec = Hive::new();
+        let rr = h_rec.root().unwrap();
+        let (sys_r, _) = h_rec.create(rr, &w("System")).unwrap();
+        import(&mut h_rec, sys_r, &parsed).unwrap();
+        assert_eq!(
+            h_rec.value(sys_r, &w("Step")).unwrap().2,
+            &3u32.to_le_bytes()
         );
     }
 

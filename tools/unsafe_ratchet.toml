@@ -14,18 +14,18 @@ io_raw_deref_allowlist = [
 ]
 
 [production]
-interior_unsafe_fn = 942
-unsafe_stmts = 9700
-safe_fn_raw_ptr = 210
+interior_unsafe_fn = 927
+unsafe_stmts = 9664
+safe_fn_raw_ptr = 208
 unsafe_impl_send_sync = 58
 missing_invariants = 0
 per_the_contract_safe = 0
-per_the_contract_interior = 252
+per_the_contract_interior = 238
 mode_lowering = 0
 dot_body = 0
-provenance = 181
+provenance = 173
 ignored_user_params = 0
-atomics = 147
+atomics = 145
 seq_cst = 71
 interior_export_calls = 0
 raw_ob_ref_deref = 0
@@ -38,8 +38,8 @@ raw_handle_open = 0
 raw_resource_pushlock = 0
 
 [selftest]
-unsafe_stmts = 6185
-per_the_contract = 69
+unsafe_stmts = 6156
+per_the_contract = 68
 provenance = 96
 dot_body = 0
 
@@ -236,16 +236,16 @@ raw_handle_open = 0
 raw_resource_pushlock = 0
 
 [subsystems.hwerror]
-interior_unsafe_fn = 3
-unsafe_stmts = 29
-safe_fn_raw_ptr = 2
+interior_unsafe_fn = 0
+unsafe_stmts = 26
+safe_fn_raw_ptr = 1
 unsafe_impl_send_sync = 0
 missing_invariants = 0
 per_the_contract_safe = 0
-per_the_contract_interior = 2
+per_the_contract_interior = 0
 mode_lowering = 0
 dot_body = 0
-provenance = 7
+provenance = 2
 ignored_user_params = 0
 atomics = 1
 seq_cst = 0
@@ -381,7 +381,7 @@ raw_resource_pushlock = 0
 
 [subsystems.pnp]
 interior_unsafe_fn = 23
-unsafe_stmts = 225
+unsafe_stmts = 221
 safe_fn_raw_ptr = 3
 unsafe_impl_send_sync = 3
 missing_invariants = 0
@@ -452,13 +452,13 @@ raw_handle_open = 0
 raw_resource_pushlock = 0
 
 [subsystems.registry]
-interior_unsafe_fn = 15
-unsafe_stmts = 83
-safe_fn_raw_ptr = 1
+interior_unsafe_fn = 4
+unsafe_stmts = 59
+safe_fn_raw_ptr = 0
 unsafe_impl_send_sync = 0
 missing_invariants = 0
 per_the_contract_safe = 0
-per_the_contract_interior = 11
+per_the_contract_interior = 0
 mode_lowering = 0
 dot_body = 0
 provenance = 2
@@ -572,18 +572,18 @@ raw_handle_open = 0
 raw_resource_pushlock = 0
 
 [subsystems.tracing]
-interior_unsafe_fn = 1
-unsafe_stmts = 23
+interior_unsafe_fn = 0
+unsafe_stmts = 18
 safe_fn_raw_ptr = 5
 unsafe_impl_send_sync = 0
 missing_invariants = 0
 per_the_contract_safe = 0
-per_the_contract_interior = 1
+per_the_contract_interior = 0
 mode_lowering = 0
 dot_body = 0
-provenance = 3
+provenance = 0
 ignored_user_params = 0
-atomics = 3
+atomics = 1
 seq_cst = 0
 interior_export_calls = 0
 raw_ob_ref_deref = 0

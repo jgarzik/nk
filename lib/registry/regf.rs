@@ -586,20 +586,26 @@ impl<'a> Regf<'a> {
         };
         let cs_name = alloc::format!("ControlSet{current:03}");
         let root = self.root()?;
-        let Some(cs_key) = self
-            .subkeys(&root)?
-            .collect::<Result<alloc::vec::Vec<_>, _>>()?
-            .into_iter()
-            .find(|k| same_name(k.name, &cs_name))
-        else {
+        let mut cs_key = None;
+        for k in self.subkeys(&root)? {
+            let k = k?;
+            if same_name(k.name, &cs_name) {
+                cs_key = Some(k);
+                break;
+            }
+        }
+        let Some(cs_key) = cs_key else {
             return Ok(());
         };
-        let Some(svcs_key) = self
-            .subkeys(&cs_key)?
-            .collect::<Result<alloc::vec::Vec<_>, _>>()?
-            .into_iter()
-            .find(|k| same_name(k.name, "Services"))
-        else {
+        let mut svcs_key = None;
+        for k in self.subkeys(&cs_key)? {
+            let k = k?;
+            if same_name(k.name, "Services") {
+                svcs_key = Some(k);
+                break;
+            }
+        }
+        let Some(svcs_key) = svcs_key else {
             return Ok(());
         };
 
@@ -621,16 +627,16 @@ impl<'a> Regf<'a> {
                     for piece in self.data(&v)? {
                         raw_buf.extend_from_slice(piece?);
                     }
-                    if let Some(word) = raw_buf.first_chunk::<4>() {
-                        start = Some(u32::from_le_bytes(*word));
+                    if let Ok(word) = <[u8; 4]>::try_from(raw_buf.as_slice()) {
+                        start = Some(u32::from_le_bytes(word));
                     }
                 } else if same_name(v.name, "Type") && v.kind == 4 {
                     raw_buf.clear();
                     for piece in self.data(&v)? {
                         raw_buf.extend_from_slice(piece?);
                     }
-                    if let Some(word) = raw_buf.first_chunk::<4>() {
-                        kind = Some(u32::from_le_bytes(*word));
+                    if let Ok(word) = <[u8; 4]>::try_from(raw_buf.as_slice()) {
+                        kind = Some(u32::from_le_bytes(word));
                     }
                 } else if same_name(v.name, "ImagePath") && (v.kind == 1 || v.kind == 2) {
                     raw_buf.clear();

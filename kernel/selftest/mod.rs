@@ -65,6 +65,7 @@ mod pci;
 mod pend;
 mod phase5;
 mod pnp;
+mod pnp_rebalance;
 mod po;
 mod pofx;
 mod ps2_kbd;
@@ -239,6 +240,7 @@ pub(crate) static GROUPS: &[&[&Group]] = &[
     requestor::GROUPS,
     stack::GROUPS,
     pnp::GROUPS,
+    pnp_rebalance::GROUPS,
     request::GROUPS,
     iosupport::GROUPS,
     startio::GROUPS,

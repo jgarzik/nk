@@ -203,6 +203,10 @@ pub(crate) struct Node {
     /// What the device could use (`IRP_MN_QUERY_RESOURCE_REQUIREMENTS`),
     /// as an `IO_RESOURCE_REQUIREMENTS_LIST`'s bytes; empty for none.
     pub requirements: Vec<u8>,
+    /// Filtered resource requirements (`IRP_MN_FILTER_RESOURCE_REQUIREMENTS`)
+    /// cached at start so dynamic resource rebalancing can plan without
+    /// perturbing unrelated started stacks.
+    pub filtered_requirements: Vec<u8>,
     /// What the device was given, raw and translated, as
     /// `CM_RESOURCE_LIST`s' bytes; empty for none.
     pub raw: Vec<u8>,
@@ -285,6 +289,7 @@ impl Node {
             drivers: Vec::new(),
             boot: Vec::new(),
             requirements: Vec::new(),
+            filtered_requirements: Vec::new(),
             raw: Vec::new(),
             translated: Vec::new(),
             vectors: Vec::new(),

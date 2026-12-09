@@ -1428,6 +1428,13 @@ impl<'a> UserHalf<'a> {
     }
 }
 
+/// Convert a captured address ([`UserVa`]) into a `*const u8` with exposed
+/// provenance for passing to [`Requestor::nested_in_buf`].
+#[inline(always)]
+pub(crate) fn nested_va_ptr(va: UserVa) -> *const u8 {
+    UserHalf::va_mut::<u8>(va.addr()).cast_const()
+}
+
 impl DeferredUserOut<IO_STATUS_BLOCK> {
     /// Fault-copy `iosb` with zeroed inter-field padding while already running
     /// in `self.process()`'s address space (directly when unattached, or under

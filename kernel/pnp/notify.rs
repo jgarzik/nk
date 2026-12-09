@@ -84,11 +84,12 @@ unsafe fn undo_call(context: *mut c_void) {
 }
 
 /// Call `callback(structure, context)` for the registration `id` of `category`,
-/// if it is still registered.
-fn call(id: u64, category: u32, structure: *mut c_void) {
+/// if it is still registered, returning the callback's `NTSTATUS` (or
+/// `STATUS_SUCCESS` if the registration was removed before invocation).
+fn call(id: u64, category: u32, structure: *mut c_void) -> NTSTATUS {
     let me = crate::kcore::pcr::current_thread() as usize;
     let Some(active) = REGISTRATIONS.lock().begin_call(id, category, me) else {
-        return;
+        return STATUS_SUCCESS;
     };
     let mut unwind_ctx = (id, me);
     let guard = Guard::Undo {
@@ -99,7 +100,7 @@ fn call(id: u64, category: u32, structure: *mut c_void) {
     // category, called at `PASSIVE_LEVEL` with the structure of that
     // category and the driver's context; `Guard::Undo` releases `calls`
     // if the callback unwinds via SEH.
-    unsafe {
+    let raw = unsafe {
         seh::call(
             active.callback,
             [structure.addr(), active.context, 0, 0],
@@ -107,6 +108,13 @@ fn call(id: u64, category: u32, structure: *mut c_void) {
         )
     };
     finish_call(id, me);
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "Windows ABI returns 32-bit NTSTATUS in the low 32 bits of the return register"
+    )]
+    {
+        (raw as u32).cast_signed()
+    }
 }
 
 /// Tell `ids` that the interface `link` of `class` arrived or went.
@@ -156,7 +164,7 @@ fn tell(ids: &[u64], class: &[u8; 16], link: &str, arrived: bool) {
     }
     crate::kcore::seh::drop_on_unwind((name, block), |(_name, _block)| {
         for &id in ids {
-            call(id, EVENT_CATEGORY_DEVICE_INTERFACE_CHANGE, structure.cast());
+            let _ = call(id, EVENT_CATEGORY_DEVICE_INTERFACE_CHANGE, structure.cast());
         }
     });
 }
@@ -193,6 +201,29 @@ static DISPATCH_QUEUE: SpinLock<DispatchQueue> = SpinLock::new(
         waiters: Vec::new(),
     },
 );
+
+/// Write a `TARGET_DEVICE_REMOVAL_NOTIFICATION` for
+/// `target = (registration_id, file_addr)` and `event` into `block`, returning
+/// the raw pointer to pass to [`call`] after any `&mut PoolBlock` borrow ends.
+fn write_target_removal_event(
+    target: (u64, usize),
+    event: [u8; 16],
+    block: &mut pool::PoolBlock,
+) -> *mut c_void {
+    let (_, file) = target;
+    let payload = TARGET_DEVICE_REMOVAL_NOTIFICATION {
+        Version: 1,
+        Size: u16::try_from(size_of::<TARGET_DEVICE_REMOVAL_NOTIFICATION>()).unwrap_or(u16::MAX),
+        Event: event,
+        FileObject: file as *mut _,
+    };
+    let notif = block
+        .as_mut_ptr()
+        .cast::<TARGET_DEVICE_REMOVAL_NOTIFICATION>();
+    // SAFETY: `block` is uniquely owned and sized for `TARGET_DEVICE_REMOVAL_NOTIFICATION`.
+    unsafe { notif.write(payload) };
+    notif.cast()
+}
 
 /// Drain all queued PnP notification events sequentially on one worker thread.
 ///
@@ -236,22 +267,13 @@ unsafe extern "C" fn drain_queue(parameter: *mut c_void) {
                     size_of::<TARGET_DEVICE_REMOVAL_NOTIFICATION>(),
                     super::TAG,
                 ) {
-                    let notif = block
-                        .as_mut_ptr()
-                        .cast::<TARGET_DEVICE_REMOVAL_NOTIFICATION>();
-                    for &(id, file) in &targets {
-                        // SAFETY: freshly allocated notification block.
-                        unsafe {
-                            notif.write(TARGET_DEVICE_REMOVAL_NOTIFICATION {
-                                Version: 1,
-                                Size:
-                                    u16::try_from(size_of::<TARGET_DEVICE_REMOVAL_NOTIFICATION>())
-                                        .unwrap_or(u16::MAX),
-                                Event: GUID_TARGET_DEVICE_REMOVE_COMPLETE,
-                                FileObject: file as *mut _,
-                            });
-                        }
-                        call(id, EVENT_CATEGORY_TARGET_DEVICE_CHANGE, notif.cast());
+                    for &target in &targets {
+                        let ptr = write_target_removal_event(
+                            target,
+                            GUID_TARGET_DEVICE_REMOVE_COMPLETE,
+                            &mut block,
+                        );
+                        let _ = call(target.0, EVENT_CATEGORY_TARGET_DEVICE_CHANGE, ptr);
                     }
                 }
             }
@@ -332,6 +354,89 @@ pub(crate) fn device_removed(pdo: usize) {
         return;
     }
     enqueue_event(NotifyEvent::TargetRemoval { targets });
+}
+
+/// Target-device notification `(registration_id, file_object_addr)` batch
+/// collected by [`query_remove`] for potential [`cancel_remove`] rollback.
+pub(crate) type QueryRemoveBatch = Vec<(u64, usize)>;
+
+/// Synchronously deliver `GUID_TARGET_DEVICE_QUERY_REMOVE` to every
+/// `EVENT_CATEGORY_TARGET_DEVICE_CHANGE` registration targeting `pdo` at
+/// `PASSIVE_LEVEL` (no spinlock held).
+///
+/// Subscribers may close open handles to `pdo` and return `STATUS_SUCCESS`, or
+/// return a failing `NTSTATUS` to veto orderly removal/eject. On veto, returns
+/// `Err((status, notified))` listing every subscriber that had already returned
+/// success so the caller can deliver `GUID_TARGET_DEVICE_REMOVE_CANCELLED` to
+/// them.
+pub(crate) fn query_remove(pdo: usize) -> Result<QueryRemoveBatch, (NTSTATUS, QueryRemoveBatch)> {
+    crate::kcore::irql::expect_passive("pnp::notify::query_remove");
+    let targets = REGISTRATIONS
+        .lock()
+        .matching_target(EVENT_CATEGORY_TARGET_DEVICE_CHANGE, pdo);
+    if targets.is_empty() {
+        return Ok(Vec::new());
+    }
+    let Ok(block) = pool::PoolBlock::try_alloc_zeroed(
+        size_of::<TARGET_DEVICE_REMOVAL_NOTIFICATION>(),
+        super::TAG,
+    ) else {
+        return Err((STATUS_INSUFFICIENT_RESOURCES, Vec::new()));
+    };
+    let state = (
+        targets,
+        core::cell::RefCell::new(block),
+        core::cell::RefCell::new(QueryRemoveBatch::new()),
+    );
+    seh::drop_on_unwind(state, |(targets, block, notified)| {
+        let mut veto: Option<NTSTATUS> = None;
+        for &target in targets.iter() {
+            let ptr = write_target_removal_event(
+                target,
+                GUID_TARGET_DEVICE_QUERY_REMOVE,
+                &mut block.borrow_mut(),
+            );
+            let st = call(target.0, EVENT_CATEGORY_TARGET_DEVICE_CHANGE, ptr);
+            if !nt_success(st) {
+                veto = Some(st);
+                break;
+            }
+            let mut list = notified.borrow_mut();
+            if list.try_reserve(1).is_ok() {
+                list.push(target);
+            }
+        }
+        let out = core::mem::take(&mut *notified.borrow_mut());
+        match veto {
+            Some(st) => Err((st, out)),
+            None => Ok(out),
+        }
+    })
+}
+
+/// Synchronously deliver `GUID_TARGET_DEVICE_REMOVE_CANCELLED` in reverse
+/// order to registrations previously notified by [`query_remove`].
+pub(crate) fn cancel_remove(notified: &[(u64, usize)]) {
+    if notified.is_empty() {
+        return;
+    }
+    crate::kcore::irql::expect_passive("pnp::notify::cancel_remove");
+    let Ok(block) = pool::PoolBlock::try_alloc_zeroed(
+        size_of::<TARGET_DEVICE_REMOVAL_NOTIFICATION>(),
+        super::TAG,
+    ) else {
+        return;
+    };
+    seh::drop_on_unwind(core::cell::RefCell::new(block), |block| {
+        for &target in notified.iter().rev() {
+            let ptr = write_target_removal_event(
+                target,
+                GUID_TARGET_DEVICE_REMOVE_CANCELLED,
+                &mut block.borrow_mut(),
+            );
+            let _ = call(target.0, EVENT_CATEGORY_TARGET_DEVICE_CHANGE, ptr);
+        }
+    });
 }
 
 /// The interface `link` of `class` was enabled or disabled: queue delivery to
@@ -736,7 +841,7 @@ unsafe extern "C" fn deliver(parameter: *mut c_void) {
         for &(id, file) in targets {
             // SAFETY: `file_slot` points into the live `ReportGuard` pool block.
             unsafe { file_slot.write_unaligned(file as *mut _) };
-            call(id, EVENT_CATEGORY_TARGET_DEVICE_CHANGE, copy.cast());
+            let _ = call(id, EVENT_CATEGORY_TARGET_DEVICE_CHANGE, copy.cast());
         }
         if callback != 0 {
             // SAFETY: the reporter's routine, called at `PASSIVE_LEVEL` with

@@ -40,12 +40,18 @@ pub(crate) unsafe fn pnp(pdo: &Pdo, minor: u8, parameters: [u64; 4]) -> (NTSTATU
     unsafe { send_synchronous(pdo.as_ptr(), IRP_MJ_PNP, minor, parameters, None) }
 }
 
-/// Send a zero-parameter Plug and Play request (`minor`) to the stack of `pdo`.
-pub(crate) fn pnp_simple(pdo: &Pdo, minor: u8) -> (NTSTATUS, usize) {
-    crate::kcore::irql::expect_passive("pnp::query::pnp_simple");
+/// Send a Plug and Play request with scalar-only (pointer-free) `parameters`
+/// to the stack of `pdo` at `PASSIVE_LEVEL`.
+fn pnp_scalar(pdo: &Pdo, minor: u8, parameters: [u64; 4]) -> (NTSTATUS, usize) {
+    crate::kcore::irql::expect_passive("pnp::query::pnp_scalar");
     // SAFETY: `pdo` owns a live `DEVICE_OBJECT`, `parameters` carry no pointers,
     // and IRQL is `PASSIVE_LEVEL`.
-    unsafe { pnp(pdo, minor, [0; 4]) }
+    unsafe { pnp(pdo, minor, parameters) }
+}
+
+/// Send a zero-parameter Plug and Play request (`minor`) to the stack of `pdo`.
+pub(crate) fn pnp_simple(pdo: &Pdo, minor: u8) -> (NTSTATUS, usize) {
+    pnp_scalar(pdo, minor, [0; 4])
 }
 
 /// A copy of the pool block at `address`, as long as the block is.
@@ -98,9 +104,7 @@ fn text_of(bytes: &[u8], multi: bool) -> Option<Vec<u16>> {
 /// with: one identifier, or for the hardware and the compatible
 /// identifiers a list of them. `Ok(empty)` if no driver answers.
 pub(crate) fn id(pdo: &Pdo, kind: u32) -> Result<Vec<String>, NTSTATUS> {
-    crate::kcore::irql::expect_passive("pnp::query::id");
-    // SAFETY: `pdo` is a live `DEVICE_OBJECT` and `query_id_parameters` is scalar.
-    let (status, information) = unsafe { pnp(pdo, IRP_MN_QUERY_ID, query_id_parameters(kind)) };
+    let (status, information) = pnp_scalar(pdo, IRP_MN_QUERY_ID, query_id_parameters(kind));
     if !nt_success(status) || information == 0 {
         return if status == STATUS_NOT_SUPPORTED || nt_success(status) {
             Ok(Vec::new())
@@ -122,10 +126,8 @@ pub(crate) fn id(pdo: &Pdo, kind: u32) -> Result<Vec<String>, NTSTATUS> {
 
 /// What the stack answers `IRP_MN_QUERY_DEVICE_TEXT` with, if anything.
 pub(crate) fn text(pdo: &Pdo, kind: u32) -> Option<String> {
-    crate::kcore::irql::expect_passive("pnp::query::text");
     let parameters = query_device_text_parameters(kind, LOCALE);
-    // SAFETY: `pdo` is a live `DEVICE_OBJECT` and `parameters` is scalar.
-    let (status, information) = unsafe { pnp(pdo, IRP_MN_QUERY_DEVICE_TEXT, parameters) };
+    let (status, information) = pnp_scalar(pdo, IRP_MN_QUERY_DEVICE_TEXT, parameters);
     if !nt_success(status) || information == 0 {
         return None;
     }
@@ -287,10 +289,11 @@ pub(crate) fn filtered(pdo: &Pdo, list: &[u8]) -> Result<Vec<u8>, NTSTATUS> {
 /// owned [`Pdo`] reference from the driver's `DEVICE_RELATIONS` report.
 /// `Ok(None)` if no driver answers.
 pub(crate) fn relations(pdo: &Pdo, relation: u32) -> Result<Option<Vec<Pdo>>, NTSTATUS> {
-    crate::kcore::irql::expect_passive("pnp::query::relations");
-    let parameters = query_device_relations_parameters(relation);
-    // SAFETY: `pdo` is a live `DEVICE_OBJECT` and `parameters` is scalar.
-    let (status, information) = unsafe { pnp(pdo, IRP_MN_QUERY_DEVICE_RELATIONS, parameters) };
+    let (status, information) = pnp_scalar(
+        pdo,
+        IRP_MN_QUERY_DEVICE_RELATIONS,
+        query_device_relations_parameters(relation),
+    );
     if status == STATUS_NOT_SUPPORTED {
         return Ok(None);
     }
@@ -328,8 +331,17 @@ pub(crate) fn relations(pdo: &Pdo, relation: u32) -> Result<Option<Vec<Pdo>>, NT
 
 /// `PNP_DEVICE_STATE` bits.
 pub(crate) const PNP_DEVICE_DISABLED: u32 = 0x1;
+pub(crate) const PNP_DEVICE_NOT_DISABLEABLE: u32 = 0x2;
 pub(crate) const PNP_DEVICE_FAILED: u32 = 0x4;
 pub(crate) const PNP_DEVICE_REMOVED: u32 = 0x8;
+pub(crate) const PNP_DEVICE_RESOURCE_REQUIREMENTS_CHANGED: u32 = 0x10;
+
+/// Send `IRP_MN_SET_LOCK` (`Parameters.SetLock.Lock = lock`) to the stack of
+/// `pdo` to lock or unlock an ejectable hardware slot.
+pub(crate) fn set_lock(pdo: &Pdo, lock: bool) -> NTSTATUS {
+    let (status, _) = pnp_scalar(pdo, IRP_MN_SET_LOCK, set_lock_parameters(lock));
+    status
+}
 
 /// What the stack answers `IRP_MN_QUERY_PNP_DEVICE_STATE` with: the
 /// `PNP_DEVICE_STATE` bits, zero if no driver answers.

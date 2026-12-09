@@ -2483,3 +2483,44 @@ iommu = true
 disk = "ahci"
 disk_expect = "unchanged"
 cmdline = "test=iommu.hw.active"
+
+# Phase 13: PnP stop, dynamic resource rebalance (self, peer, PCI bridge window
+# expansion, live unmodified pci.sys on x86-64) and full eject closure
+# (descendants + RemovalRelations + EjectionRelations + target-device
+# QUERY_REMOVE/REMOVE_CANCELLED + SET_LOCK unlock/re-lock + IRP_MN_EJECT).
+
+[x86_64-pnp-rebalance-eject]
+arch = "x86_64"
+tier = "gate"
+cmdline = "test=pnp.rebalance.self"
+paths = [
+    "lib/pnp/lifecycle.rs",
+    "lib/pnp/relations.rs",
+    "lib/pnp/assign.rs",
+    "kernel/pnp/engine.rs",
+    "kernel/pnp/notify.rs",
+    "kernel/pnp/query.rs",
+    "kernel/pnp/node.rs",
+    "kernel/selftest/pnp_rebalance.rs",
+]
+
+[x86_64-pnp-pci-rebalance]
+arch = "x86_64"
+tier = "gate"
+cmdline = "test=pnp.rebalance.pci_live"
+registry = ["storage", "nvme"]
+disk = "nvme-bridge"
+disk_expect = "unchanged"
+paths = [
+    "lib/pnp/lifecycle.rs",
+    "lib/pnp/assign.rs",
+    "kernel/pnp/engine.rs",
+    "kernel/pnp/query.rs",
+    "kernel/pnp/node.rs",
+    "kernel/selftest/pnp_rebalance.rs",
+]
+
+[aarch64-pnp-rebalance-eject]
+arch = "aarch64"
+tier = "gate"
+cmdline = "test=pnp.rebalance.self"

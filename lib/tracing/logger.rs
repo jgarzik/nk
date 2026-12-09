@@ -55,6 +55,26 @@ pub fn input(class: u32) -> Input {
     }
 }
 
+/// What a class reads through `Buffer` ONLY if `length` satisfies the class's
+/// `TraceInformationLength` check, preventing callers from dereferencing
+/// `Buffer` on size-probe calls that fail with `STATUS_INFO_LENGTH_MISMATCH`.
+pub fn input_for(class: u32, length: u32) -> Input {
+    let valid_len = match class {
+        TRACE_ID => length == 4,
+        TRACE_HANDLE | TRACE_HANDLE_BY_NAME => length == 8,
+        TRACE_ENABLE_FLAGS | TRACE_ENABLE_LEVEL => length >= 4,
+        LOGGER_EVENTS_LOST => length == 4,
+        LOGGER_EVENTS_LOGGED => length == 8,
+        TRACE_SESSION_SETTINGS => true,
+        _ => false,
+    };
+    if valid_len {
+        input(class)
+    } else {
+        Input::Nothing
+    }
+}
+
 /// What is written to the caller's `TraceInformation`, if it gave one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Output {
@@ -114,6 +134,7 @@ pub fn query(q: &Query) -> Answer {
     match q.class {
         TRACE_ID => match buffer {
             _ if length != 4 => fail(STATUS_INFO_LENGTH_MISMATCH, 0),
+            _ if !q.has_information => fail(STATUS_INVALID_PARAMETER, 0),
             None => fail(STATUS_INVALID_PARAMETER_MIX, 0),
             Some(context) if !is_handle(context) || context & 0xFFFF >= MAX_LOGGERS => {
                 fail(STATUS_INVALID_HANDLE, 0)
@@ -122,6 +143,7 @@ pub fn query(q: &Query) -> Answer {
         },
         TRACE_HANDLE => match buffer {
             _ if length != 8 => fail(STATUS_INFO_LENGTH_MISMATCH, 0),
+            _ if !q.has_information => fail(STATUS_INVALID_PARAMETER, 0),
             None => fail(STATUS_INVALID_PARAMETER_MIX, 0),
             Some(id) if id >= MAX_LOGGERS => fail(STATUS_INVALID_HANDLE, 0),
             // Session zero, the kernel's own, goes by 0xFFFF.
@@ -130,6 +152,7 @@ pub fn query(q: &Query) -> Answer {
         },
         TRACE_ENABLE_FLAGS | TRACE_ENABLE_LEVEL => match buffer {
             _ if length < 4 => fail(STATUS_INFO_LENGTH_MISMATCH, 0),
+            _ if !q.has_information => fail(STATUS_INVALID_PARAMETER, 0),
             None => fail(STATUS_INVALID_PARAMETER_MIX, 0),
             Some(context) if !is_handle(context) => fail(STATUS_INVALID_HANDLE, 0),
             Some(context) if q.class == TRACE_ENABLE_FLAGS => {
@@ -417,5 +440,24 @@ mod tests {
         assert_eq!(input(LOGGER_EVENTS_LOST), Input::Presence);
         assert_eq!(input(GLOBAL_LOGGER_HANDLE), Input::Nothing);
         assert_eq!(input(ALL_LOGGER_HANDLES), Input::Nothing);
+        assert_eq!(input_for(TRACE_ENABLE_LEVEL, 2), Input::Nothing);
+        assert_eq!(input_for(TRACE_ENABLE_LEVEL, 4), Input::HistoricalContext);
+        assert_eq!(input_for(TRACE_HANDLE, 4), Input::Nothing);
+        assert_eq!(input_for(TRACE_HANDLE, 8), Input::LoggerId);
+        for (class, len) in [
+            (TRACE_ID, 4),
+            (TRACE_HANDLE, 8),
+            (TRACE_ENABLE_FLAGS, 4),
+            (TRACE_ENABLE_LEVEL, 4),
+        ] {
+            let null_info = query(&Query {
+                class,
+                length: len,
+                has_information: false,
+                has_required: true,
+                buffer: Some(HANDLE),
+            });
+            assert_eq!(null_info.status, STATUS_INVALID_PARAMETER);
+        }
     }
 }
