@@ -413,9 +413,7 @@ unsafe fn unpin_obcb(address: usize, release_resources: bool) {
     };
     if va_pages > 0 {
         // SAFETY: `va_base..va_base+va_pages` is this `Obcb`'s exclusive contiguous alias.
-        unsafe { map::unmap(va_base as u64, va_pages) };
-        // SAFETY: `va_base..va_base+va_pages` was unmapped above and belongs to this `Obcb`.
-        unsafe { map::free_va(va_base as u64, va_pages) };
+        drop(unsafe { map::KernelMapping::from_raw(va_base as u64, va_pages, true) });
     }
     let bcbs = {
         // SAFETY: `ref_count` reached 0 and all `&Obcb` borrows ended above.

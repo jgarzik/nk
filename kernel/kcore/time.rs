@@ -237,8 +237,9 @@ pub(crate) fn init(info: &BootInfo) -> Result<(), &'static str> {
     }
 
     let frame = memory::OwnedFrame::alloc().ok_or("no memory for the shared data page")?;
-    memory::map::map(SHARED_DATA, frame.pa(), 1, Prot::RW)
+    let shared_map = memory::map::KernelMapping::map_fixed_at(SHARED_DATA, frame.pa(), 1, Prot::RW)
         .map_err(|_| "cannot map the shared data page")?;
+    let _ = shared_map.into_raw();
     CLOCK.init(ClockConfig {
         shared_data_frame: frame.into_pa(),
         frequency,

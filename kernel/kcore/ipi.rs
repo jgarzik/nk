@@ -355,15 +355,18 @@ mod embedded_tests {
         const NEW: u64 = 0x2222_2222_2222_2222;
         let cpus = smp::online_count();
         let frames = memory::OwnedFrames::alloc(2).ok_or("no frames")?;
-        let va = map::alloc_va(1).ok_or("no address space")?;
         let first_frame = memory::phys_to_virt(frames.pa()).cast::<u64>();
         // SAFETY: first fresh frame in the direct map, uniquely owned by this test.
         unsafe { first_frame.write(OLD) };
         let second_frame = memory::phys_to_virt(frames.pa().saturating_add(4096)).cast::<u64>();
         // SAFETY: second fresh frame in the direct map, uniquely owned by this test.
         unsafe { second_frame.write(NEW) };
-        let check = || {
-            map::map(va, frames.pa(), 1, Prot::RO).map_err(|_| "map failed")?;
+        let mut mapping = map::KernelMapping::reserve(1).ok_or("no address space")?;
+        let va = mapping.va();
+        let verdict = (|| {
+            mapping
+                .map_page(0, frames.pa(), Prot::RO)
+                .map_err(|_| "map failed")?;
             // Every processor now holds the translation.
             reset();
             call_all(read_page, crate::rt::usize_from_u64(va));
@@ -375,8 +378,9 @@ mod embedded_tests {
             }
             // SAFETY: the test's own page; the other processors only read it
             // when asked, and are not asked meanwhile.
-            unsafe { map::unmap(va, 1) };
-            map::map(va, frames.pa().saturating_add(4096), 1, Prot::RO)
+            drop(unsafe { map::KernelMapping::from_raw(va, 1, false) });
+            mapping
+                .map_page(0, frames.pa().saturating_add(4096), Prot::RO)
                 .map_err(|_| "remap failed")?;
             call_all(read_page, crate::rt::usize_from_u64(va));
             if SLOT[..cpus]
@@ -386,12 +390,8 @@ mod embedded_tests {
                 return Err("a processor still sees a page that was unmapped");
             }
             Ok(())
-        };
-        let verdict = check();
-        // SAFETY: the test is done with the page and no other processor reads it.
-        unsafe { map::unmap(va, 1) };
-        // SAFETY: `va` was allocated by `map::alloc_va(1)` and is now unmapped.
-        unsafe { map::free_va(va, 1) };
+        })();
+        drop(mapping);
         drop(frames);
         verdict.map(|()| cpus)
     }

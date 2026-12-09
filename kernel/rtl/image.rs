@@ -575,7 +575,8 @@ mod embedded_tests {
         use crate::memory::map;
         let (image, [one, two, eins]) = message_image();
         let pages = image.len().div_ceil(crate::memory::PAGE_SIZE);
-        let base = map::alloc_va(pages).ok_or("no address space")?;
+        let mapping = map::KernelMapping::reserve(pages).ok_or("no address space")?;
+        let base = mapping.va();
         let find = |handle: u64, ty: u32, language: u32, id: u32| {
             let mut entry = 0x5A5A as *mut c_void;
             // SAFETY: a local for the entry; the test's image is entered
@@ -623,8 +624,7 @@ mod embedded_tests {
                 ]
             })
         };
-        // SAFETY: address space the test reserved and never mapped.
-        unsafe { map::free_va(base, pages) };
+        drop(mapping);
         let asked = asked.ok_or("the test's image could not be entered")?;
         if before != untouched(STATUS_RESOURCE_DATA_NOT_FOUND) {
             return Err("a message was found at an address where no image is loaded");

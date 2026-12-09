@@ -70,9 +70,7 @@ fn map_view(phys: memory::Pa, pages: usize, flags: impl Fn(u32) -> Option<u32>) 
 
 fn unmap_view(view: u64, pages: usize) {
     // SAFETY: the loader's own temporary view, which it is done with.
-    unsafe { map::unmap(view, pages) };
-    // SAFETY: the VA range was unmapped above and belongs exclusively to this view.
-    unsafe { map::free_va(view, pages) };
+    drop(unsafe { map::KernelMapping::from_raw(view, pages, true) });
 }
 
 /// Ref-pinned read-only view of a loaded image registered in [`MODULES`].
@@ -263,6 +261,7 @@ pub(crate) struct Image {
     pub entry: u64,
     phys: memory::Pa,
     pages: usize,
+    mapping: Option<map::KernelMapping>,
     /// The libraries it imports from, by base address: it counts as one
     /// importer of each until it is unloaded.
     libraries: Vec<u64>,
@@ -279,6 +278,9 @@ impl Image {
     /// kernel (e.g. `MmLoadSystemImage` called with a null `SectionObject`
     /// handle) so dropping `self` does not trigger the leaked-image bugcheck.
     pub(crate) fn keep_resident(mut self) {
+        if let Some(m) = self.mapping.take() {
+            let _ = m.into_raw();
+        }
         self.disarmed = true;
     }
 }
@@ -309,24 +311,24 @@ pub(crate) const MAX_IMAGE_SIZE: usize = 256 << 20;
 /// Fixed-size inline ring (zero pool allocations).
 const VA_QUARANTINE_SLOTS: usize = 8;
 
-/// Fixed-size ring of quarantined `(base, pages)` driver VA ranges.
+/// Fixed-size ring of quarantined driver VA ranges (unmapped `KernelMapping`s).
 struct VaQuarantine {
-    slots: [Option<(u64, usize)>; VA_QUARANTINE_SLOTS],
+    slots: [Option<map::KernelMapping>; VA_QUARANTINE_SLOTS],
     next: usize,
 }
 
 impl VaQuarantine {
     const fn new() -> Self {
         Self {
-            slots: [None; VA_QUARANTINE_SLOTS],
+            slots: [const { None }; VA_QUARANTINE_SLOTS],
             next: 0,
         }
     }
 
-    /// Quarantine `(base, pages)`, returning the oldest evicted range (if any)
-    /// to hand back to `mm::map::free_va`.
-    fn push(&mut self, base: u64, pages: usize) -> Option<(u64, usize)> {
-        let evicted = self.slots[self.next].replace((base, pages));
+    /// Quarantine an unmapped `KernelMapping`, returning the oldest evicted
+    /// range (if any) to drop outside `LOADER.state`.
+    fn push(&mut self, mapping: map::KernelMapping) -> Option<map::KernelMapping> {
+        let evicted = self.slots[self.next].replace(mapping);
         self.next = (self.next + 1) % VA_QUARANTINE_SLOTS;
         evicted
     }
@@ -984,6 +986,7 @@ pub(crate) fn load_boot(name: &str, file: &[u8]) -> Result<Image, LoadError> {
                     entry,
                     phys: memory::Pa::ZERO,
                     pages: 0,
+                    mapping: None,
                     libraries: Vec::new(),
                     shared: true,
                     disarmed: true,
@@ -1081,7 +1084,7 @@ pub(crate) fn discard_init(image: &Image) {
                     // are no longer executable or accessible. Their backing
                     // frames remain part of `image.phys` and are freed on
                     // unload.
-                    unsafe { map::unmap(va, 1) };
+                    drop(unsafe { map::KernelMapping::from_raw(va, 1, false) });
                 }
             }
         }
@@ -1114,7 +1117,8 @@ fn load_image(
     let size = h.size_of_image as usize;
     let pages = size.div_ceil(PAGE_SIZE);
     let phys_owned = memory::OwnedFrames::alloc(pages).ok_or(LoadError::NoMemory)?;
-    let base = map::alloc_va(pages).ok_or(LoadError::NoMemory)?;
+    let mapping = map::KernelMapping::reserve(pages).ok_or(LoadError::NoMemory)?;
+    let base = mapping.va();
     let phys = phys_owned.into_pa();
     let mut image = Image {
         base,
@@ -1122,6 +1126,7 @@ fn load_image(
         entry: base + u64::from(h.entry_rva),
         phys,
         pages,
+        mapping: Some(mapping),
         libraries: Vec::new(),
         shared: false,
         disarmed: false,
@@ -1273,7 +1278,11 @@ fn load_image(
             }
             (other, _) => LoadError::Pe(other),
         })?;
-        for rva in (0..h.size_of_image).step_by(PAGE_SIZE) {
+        let mapping = image
+            .mapping
+            .as_mut()
+            .expect("non-shared image owns mapping");
+        for (page_idx, rva) in (0..h.size_of_image).step_by(PAGE_SIZE).enumerate() {
             if let Some(flags) = pe.page_flags(rva) {
                 let prot = Prot {
                     write: flags & nk_pe::SCN_MEM_WRITE != 0,
@@ -1281,13 +1290,9 @@ fn load_image(
                     user: false,
                     cache: nk_memory::pt::Cache::Cached,
                 };
-                map::map(
-                    base + u64::from(rva),
-                    phys.saturating_add(u64::from(rva)),
-                    1,
-                    prot,
-                )
-                .map_err(|_| LoadError::NoMemory)?;
+                mapping
+                    .map_page(page_idx, phys.saturating_add(u64::from(rva)), prot)
+                    .map_err(|_| LoadError::NoMemory)?;
             }
         }
         arch::sync_icache(memory::phys_to_virt(phys), pages * PAGE_SIZE);
@@ -1461,6 +1466,7 @@ fn load_session_inner(
                 entry: rec.entry,
                 phys: memory::Pa::ZERO,
                 pages: 0,
+                mapping: None,
                 libraries: Vec::new(),
                 shared: true,
                 disarmed: true,
@@ -1832,6 +1838,7 @@ fn load_session_inner(
             entry,
             phys: memory::Pa::ZERO,
             pages: 0,
+            mapping: None,
             libraries: Vec::new(),
             shared: true,
             disarmed: true,
@@ -1846,18 +1853,14 @@ fn load_session_inner(
 /// quarantine ring before being returned to `mm::map` for reuse. Consumes
 /// `image` and disarms its drop guard.
 fn release(mut image: Image, quarantine_va: bool) {
-    // SAFETY: the image is unloaded or never ran: nothing runs in it or
-    // refers to it any more.
-    unsafe { map::unmap(image.base, image.pages) };
-    if quarantine_va && image.pages != 0 {
-        let evicted = LOADER.state.lock().quarantine.push(image.base, image.pages);
-        if let Some((old_base, old_pages)) = evicted {
-            // SAFETY: quarantined VA range was already unmapped and is no longer referenced.
-            unsafe { map::free_va(old_base, old_pages) };
+    if let Some(mapping) = image.mapping.take() {
+        if quarantine_va && image.pages != 0 {
+            let unmapped = mapping.unmap_keep_va();
+            let evicted = LOADER.state.lock().quarantine.push(unmapped);
+            drop(evicted);
+        } else {
+            drop(mapping);
         }
-    } else {
-        // SAFETY: unmapped above and no longer referenced.
-        unsafe { map::free_va(image.base, image.pages) };
     }
     // Restore RW+NX on all direct-map aliases before returning physical frames
     // to the frame allocator for reuse.

@@ -15,7 +15,7 @@ io_raw_deref_allowlist = [
 
 [production]
 interior_unsafe_fn = 943
-unsafe_stmts = 9743
+unsafe_stmts = 9731
 safe_fn_raw_ptr = 210
 unsafe_impl_send_sync = 58
 missing_invariants = 0
@@ -33,9 +33,10 @@ raw_pool_alloc = 0
 raw_frame_alloc = 0
 raw_thread_current = 0
 raw_process_current = 0
+raw_kernel_map = 0
 
 [selftest]
-unsafe_stmts = 6200
+unsafe_stmts = 6189
 per_the_contract = 69
 provenance = 96
 dot_body = 0
@@ -60,10 +61,11 @@ raw_pool_alloc = 0
 raw_frame_alloc = 0
 raw_thread_current = 0
 raw_process_current = 0
+raw_kernel_map = 0
 
 [subsystems.arch]
 interior_unsafe_fn = 86
-unsafe_stmts = 400
+unsafe_stmts = 399
 safe_fn_raw_ptr = 8
 unsafe_impl_send_sync = 3
 missing_invariants = 0
@@ -81,10 +83,11 @@ raw_pool_alloc = 0
 raw_frame_alloc = 0
 raw_thread_current = 0
 raw_process_current = 0
+raw_kernel_map = 0
 
 [subsystems.cache]
 interior_unsafe_fn = 39
-unsafe_stmts = 506
+unsafe_stmts = 505
 safe_fn_raw_ptr = 7
 unsafe_impl_send_sync = 4
 missing_invariants = 0
@@ -102,6 +105,7 @@ raw_pool_alloc = 0
 raw_frame_alloc = 0
 raw_thread_current = 0
 raw_process_current = 0
+raw_kernel_map = 0
 
 [subsystems.debug]
 interior_unsafe_fn = 2
@@ -123,6 +127,7 @@ raw_pool_alloc = 0
 raw_frame_alloc = 0
 raw_thread_current = 0
 raw_process_current = 0
+raw_kernel_map = 0
 
 [subsystems.executive]
 interior_unsafe_fn = 42
@@ -144,6 +149,7 @@ raw_pool_alloc = 0
 raw_frame_alloc = 0
 raw_thread_current = 0
 raw_process_current = 0
+raw_kernel_map = 0
 
 [subsystems.export]
 interior_unsafe_fn = 0
@@ -165,6 +171,7 @@ raw_pool_alloc = 0
 raw_frame_alloc = 0
 raw_thread_current = 0
 raw_process_current = 0
+raw_kernel_map = 0
 
 [subsystems.fsrtl]
 interior_unsafe_fn = 62
@@ -186,6 +193,7 @@ raw_pool_alloc = 0
 raw_frame_alloc = 0
 raw_thread_current = 0
 raw_process_current = 0
+raw_kernel_map = 0
 
 [subsystems.hal]
 interior_unsafe_fn = 28
@@ -207,6 +215,7 @@ raw_pool_alloc = 0
 raw_frame_alloc = 0
 raw_thread_current = 0
 raw_process_current = 0
+raw_kernel_map = 0
 
 [subsystems.hwerror]
 interior_unsafe_fn = 3
@@ -228,10 +237,11 @@ raw_pool_alloc = 0
 raw_frame_alloc = 0
 raw_thread_current = 0
 raw_process_current = 0
+raw_kernel_map = 0
 
 [subsystems.io]
 interior_unsafe_fn = 192
-unsafe_stmts = 2214
+unsafe_stmts = 2211
 safe_fn_raw_ptr = 27
 unsafe_impl_send_sync = 4
 missing_invariants = 0
@@ -249,6 +259,7 @@ raw_pool_alloc = 0
 raw_frame_alloc = 0
 raw_thread_current = 0
 raw_process_current = 0
+raw_kernel_map = 0
 
 [subsystems.kcore]
 interior_unsafe_fn = 151
@@ -270,10 +281,11 @@ raw_pool_alloc = 0
 raw_frame_alloc = 0
 raw_thread_current = 0
 raw_process_current = 0
+raw_kernel_map = 0
 
 [subsystems.loader]
 interior_unsafe_fn = 3
-unsafe_stmts = 27
+unsafe_stmts = 23
 safe_fn_raw_ptr = 0
 unsafe_impl_send_sync = 0
 missing_invariants = 0
@@ -291,10 +303,11 @@ raw_pool_alloc = 0
 raw_frame_alloc = 0
 raw_thread_current = 0
 raw_process_current = 0
+raw_kernel_map = 0
 
 [subsystems.memory]
 interior_unsafe_fn = 40
-unsafe_stmts = 431
+unsafe_stmts = 428
 safe_fn_raw_ptr = 11
 unsafe_impl_send_sync = 7
 missing_invariants = 0
@@ -312,6 +325,7 @@ raw_pool_alloc = 0
 raw_frame_alloc = 0
 raw_thread_current = 0
 raw_process_current = 0
+raw_kernel_map = 0
 
 [subsystems.object]
 interior_unsafe_fn = 79
@@ -333,6 +347,7 @@ raw_pool_alloc = 0
 raw_frame_alloc = 0
 raw_thread_current = 0
 raw_process_current = 0
+raw_kernel_map = 0
 
 [subsystems.pnp]
 interior_unsafe_fn = 23
@@ -354,6 +369,7 @@ raw_pool_alloc = 0
 raw_frame_alloc = 0
 raw_thread_current = 0
 raw_process_current = 0
+raw_kernel_map = 0
 
 [subsystems.power]
 interior_unsafe_fn = 11
@@ -375,6 +391,7 @@ raw_pool_alloc = 0
 raw_frame_alloc = 0
 raw_thread_current = 0
 raw_process_current = 0
+raw_kernel_map = 0
 
 [subsystems.process]
 interior_unsafe_fn = 22
@@ -396,6 +413,7 @@ raw_pool_alloc = 0
 raw_frame_alloc = 0
 raw_thread_current = 0
 raw_process_current = 0
+raw_kernel_map = 0
 
 [subsystems.registry]
 interior_unsafe_fn = 15
@@ -417,6 +435,7 @@ raw_pool_alloc = 0
 raw_frame_alloc = 0
 raw_thread_current = 0
 raw_process_current = 0
+raw_kernel_map = 0
 
 [subsystems.root]
 interior_unsafe_fn = 4
@@ -438,6 +457,7 @@ raw_pool_alloc = 0
 raw_frame_alloc = 0
 raw_thread_current = 0
 raw_process_current = 0
+raw_kernel_map = 0
 
 [subsystems.rtl]
 interior_unsafe_fn = 49
@@ -459,6 +479,7 @@ raw_pool_alloc = 0
 raw_frame_alloc = 0
 raw_thread_current = 0
 raw_process_current = 0
+raw_kernel_map = 0
 
 [subsystems.security]
 interior_unsafe_fn = 40
@@ -480,6 +501,7 @@ raw_pool_alloc = 0
 raw_frame_alloc = 0
 raw_thread_current = 0
 raw_process_current = 0
+raw_kernel_map = 0
 
 [subsystems.syscall]
 interior_unsafe_fn = 50
@@ -501,6 +523,7 @@ raw_pool_alloc = 0
 raw_frame_alloc = 0
 raw_thread_current = 0
 raw_process_current = 0
+raw_kernel_map = 0
 
 [subsystems.tracing]
 interior_unsafe_fn = 1
@@ -522,6 +545,7 @@ raw_pool_alloc = 0
 raw_frame_alloc = 0
 raw_thread_current = 0
 raw_process_current = 0
+raw_kernel_map = 0
 
 [subsystems.transaction]
 interior_unsafe_fn = 1
@@ -543,3 +567,4 @@ raw_pool_alloc = 0
 raw_frame_alloc = 0
 raw_thread_current = 0
 raw_process_current = 0
+raw_kernel_map = 0

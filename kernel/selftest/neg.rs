@@ -38,9 +38,10 @@ pub(super) static FAULT: Group = Group {
 
 fn fault(r: &mut Report, _: &BootInfo) {
     // Address space that is reserved but has nothing mapped in it.
-    let Some(va) = memory::map::alloc_va(1) else {
+    let Some(mapping) = memory::map::KernelMapping::reserve(1) else {
         return r.fail("neg.fault", format_args!("no kernel address space"));
     };
+    let va = mapping.va();
     kprintln!("NK-NEG-ARMED neg.fault");
     // SAFETY: not safe, by design: the read must fault. The kernel
     // bugchecks in the fault handler and never returns here.
@@ -386,18 +387,22 @@ fn smap_violation(r: &mut Report, _: &BootInfo) {
     let Some(frame) = crate::memory::OwnedFrame::alloc() else {
         return r.fail("neg.smap-violation", format_args!("cannot allocate frame"));
     };
-    if crate::memory::map::map(VA, frame.pa(), 1, nk_memory::pt::Prot::USER_RW).is_err() {
+    let Ok(mapping) = crate::memory::map::KernelMapping::map_fixed_at(
+        VA,
+        frame.pa(),
+        1,
+        nk_memory::pt::Prot::USER_RW,
+    ) else {
         return r.fail(
             "neg.smap-violation",
             format_args!("cannot map Prot::USER_RW page"),
         );
-    }
+    };
     kprintln!("NK-NEG-ARMED neg.smap-violation");
     // SAFETY: negative test intentionally dereferencing a USER_RW page from
     // kernel mode outside `mm::user` to verify SMAP/PAN enforcement.
     let val = unsafe { core::ptr::with_exposed_provenance::<u64>(VA as usize).read_volatile() };
-    // SAFETY: unmap before `frame` drops if SMAP/PAN failed to trap.
-    unsafe { crate::memory::map::unmap(VA, 1) };
+    drop(mapping);
     drop(frame);
     r.fail(
         "neg.smap-violation",

@@ -128,8 +128,10 @@ pub(crate) unsafe fn free(stack: KernelStack) {
             unsafe { free_frames(frame, 1) };
         }
     }
-    // SAFETY: as above; the whole range the stack was given.
-    unsafe { map::free_va(base - KERNEL_STACK_SIZE, STACK_PAGES + stack_pages) };
+    // SAFETY: as above; the whole range the stack was given (pages unmapped above).
+    drop(unsafe {
+        map::KernelMapping::from_raw(base - KERNEL_STACK_SIZE, STACK_PAGES + stack_pages, true)
+    });
 }
 
 #[allow(dead_code)]

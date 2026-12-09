@@ -835,6 +835,35 @@ class UnsafeAuditGateTests(unittest.TestCase):
             self.assertEqual(len(errs), 3, errs)
             self.assertTrue(all("process-current-confinement" in e for e in errs))
 
+    def test_kernel_map_confinement_rejects_raw_map_ops_outside_memory(self) -> None:
+        with scratch_dir() as tmp:
+            repo = make_repo(
+                pathlib.Path(tmp),
+                {
+                    "kernel/memory/ok.rs": (
+                        "fn ok() {\n"
+                        "    let _ = map::alloc_va(1);\n"
+                        "    let _ = map::map(0, Pa::ZERO, 1, Prot::RW);\n"
+                        "    unsafe { map::unmap(0, 1); map::free_va(0, 1); }\n"
+                        "}\n"
+                    ),
+                    "kernel/foo/bad.rs": (
+                        "use crate::memory::map::{alloc_va, KernelMapping};\n"
+                        "fn bad() {\n"
+                        "    let _ = map::map(0, Pa::ZERO, 1, Prot::RW);\n"
+                        "    unsafe { crate::memory::map::unmap(0, 1); }\n"
+                        "    let _ = KernelMapping::reserve(1);\n"
+                        "}\n"
+                    ),
+                },
+            )
+            prod, _ = gate.measure_metrics(repo)
+            self.assertEqual(prod["foo"]["raw_kernel_map"], 3)
+            self.assertEqual(prod["memory"]["raw_kernel_map"], 0)
+            errs = gate.check_kernel_map_confinement(repo)
+            self.assertEqual(len(errs), 3, errs)
+            self.assertTrue(all("kernel-map-confinement" in e for e in errs))
+
 
 if __name__ == "__main__":
     unittest.main()

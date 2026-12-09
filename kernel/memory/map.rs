@@ -75,7 +75,8 @@ static RESERVED: SpinLock<Vec<(u64, usize, u32)>> =
 
 /// Reserve `pages` pages of kernel VA for `MmMapLockedPagesWithReservedMapping`.
 pub(crate) fn alloc_reserved(pages: usize, tag: u32) -> Option<u64> {
-    let va = alloc_va(pages)?;
+    let mapping = KernelMapping::reserve(pages)?;
+    let va = mapping.va();
     let recorded = {
         let mut reserved = RESERVED.lock();
         let ok = reserved.try_reserve(1).is_ok();
@@ -85,11 +86,9 @@ pub(crate) fn alloc_reserved(pages: usize, tag: u32) -> Option<u64> {
         ok
     };
     if !recorded {
-        // SAFETY: `va` was just reserved and never mapped.
-        unsafe { free_va(va, pages) };
         return None;
     }
-    Some(va)
+    Some(mapping.into_raw())
 }
 
 /// Number of pages reserved at `va` with `tag`, or `None`.
@@ -127,10 +126,9 @@ pub(crate) unsafe fn free_reserved(va: u64, tag: u32) {
             "MmFreeMappingAddress: {va:#x} (tag {tag:#x}) is not a reserved mapping address"
         ));
     };
-    // SAFETY: caller guarantees no code or driver holds pointers into `[va, va + pages)`.
-    unsafe { unmap(va, pages) };
-    // SAFETY: range was unmapped above and removed from `RESERVED`.
-    unsafe { free_va(va, pages) };
+    // SAFETY: caller guarantees no code or driver holds pointers into `[va, va + pages)`,
+    // and the range was removed from `RESERVED` above.
+    drop(unsafe { KernelMapping::from_raw(va, pages, true) });
 }
 
 /// The ranges [`LIVE`] has room for from the start.
@@ -147,21 +145,31 @@ pub(crate) fn init() -> Result<(), &'static str> {
 
 /// Reserve `pages` pages of kernel address space. A gap page follows each
 /// reservation, so running off the end of one mapping faults.
-pub(crate) fn alloc_va(pages: usize) -> Option<u64> {
+pub(in crate::memory) fn alloc_va(pages: usize) -> Option<u64> {
     alloc_va_aligned(pages, PAGE_SIZE as u64)
 }
 
-/// Uniquely owned dynamic kernel virtual-address reservation and any pages
-/// mapped inside it.
+/// Uniquely owned kernel virtual-address mapping (either a dynamic kernel VA
+/// reservation or a fixed-VA boot/test mapping) and any pages mapped inside it.
 ///
-/// Automatically unmaps all mapped pages (with TLB shootdown) and returns the
-/// VA range to [`free_va`] on [`Drop`] unless ownership is explicitly
-/// transferred to a C-ABI owner via [`Self::into_raw`].
+/// Automatically unmaps all mapped pages (with TLB shootdown) and — for dynamic
+/// reservations — returns the VA range to `free_va` on [`Drop`] unless
+/// ownership is explicitly transferred via [`Self::into_raw`] or
+/// [`Self::unmap_only`].
+///
+/// # Invariants
+/// - `va` is page-aligned and covers `pages` pages.
+/// - `mapped_pages <= pages`.
+/// - When `dynamic_va` is `true`, `va..va + pages * PAGE_SIZE` is a uniquely
+///   owned live dynamic reservation from `alloc_va` that has not yet been freed.
+/// - When `dynamic_va` is `false`, `va..va + pages * PAGE_SIZE` is a fixed-VA
+///   range whose page-table entries belong exclusively to this guard.
 #[must_use = "dropping a KernelMapping immediately unmaps and frees its VA range"]
 pub(crate) struct KernelMapping {
     va: u64,
     pages: usize,
     mapped_pages: usize,
+    dynamic_va: bool,
 }
 
 impl KernelMapping {
@@ -172,6 +180,7 @@ impl KernelMapping {
             va,
             pages,
             mapped_pages: 0,
+            dynamic_va: true,
         })
     }
 
@@ -181,6 +190,62 @@ impl KernelMapping {
         let mut mapping = Self::reserve(pages)?;
         mapping.map_all(pa, prot).ok()?;
         Some(mapping)
+    }
+
+    /// Map `pages` contiguous pages at fixed virtual address `va` to `pa` with
+    /// protection `prot`. On [`Drop`], the pages are unmapped without freeing
+    /// `va` from the dynamic VA allocator.
+    pub(crate) fn map_fixed_at(
+        va: u64,
+        pa: Pa,
+        pages: usize,
+        prot: Prot,
+    ) -> Result<Self, MapError> {
+        let mut guard = Self {
+            va,
+            pages,
+            mapped_pages: pages,
+            dynamic_va: false,
+        };
+        if let Err(err) = map(va, pa, pages, prot) {
+            // `Drop` unmaps any partially installed PTEs cleanly.
+            drop(guard);
+            return Err(err);
+        }
+        guard.mapped_pages = pages;
+        Ok(guard)
+    }
+
+    /// Reconstruct an owning `KernelMapping` for a range previously detached
+    /// via [`Self::into_raw`] (`dynamic_va == true`) or for a fixed/subrange
+    /// unmap-only tear-down (`dynamic_va == false`, e.g. `MmUnmapReservedMapping`
+    /// or discarded `INIT` pages).
+    ///
+    /// # Safety
+    /// - `va..va + pages * PAGE_SIZE` must be page-aligned with no remaining
+    ///   live references, executing code, or other owners.
+    /// - When `dynamic_va` is `true`, the range must be a uniquely owned live
+    ///   dynamic reservation from `alloc_va` that has not yet been freed.
+    #[inline]
+    pub(crate) unsafe fn from_raw(va: u64, pages: usize, dynamic_va: bool) -> Self {
+        Self {
+            va,
+            pages,
+            mapped_pages: pages,
+            dynamic_va,
+        }
+    }
+
+    /// Unmap all mapped pages in this reservation while retaining ownership of
+    /// the dynamic VA reservation (e.g. for driver VA quarantine). Dropping the
+    /// returned `KernelMapping` later frees the VA range cleanly.
+    pub(crate) fn unmap_keep_va(mut self) -> Self {
+        if self.mapped_pages > 0 {
+            // SAFETY: `self` uniquely owns this mapping and consumes any live view.
+            unsafe { unmap(self.va, self.mapped_pages) };
+            self.mapped_pages = 0;
+        }
+        self
     }
 
     /// Base virtual address of this reservation.
@@ -225,18 +290,44 @@ impl KernelMapping {
 impl Drop for KernelMapping {
     fn drop(&mut self) {
         if self.mapped_pages > 0 {
-            // SAFETY: `self` uniquely owns this dynamic kernel VA reservation and
+            // SAFETY: `self` uniquely owns this kernel VA mapping and
             // no live references remain once `self` is dropped.
             unsafe { unmap(self.va, self.mapped_pages) };
         }
-        // SAFETY: all mapped pages were unmapped above and `self` owns this VA range.
-        unsafe { free_va(self.va, self.pages) };
+        if self.dynamic_va {
+            let outcome = {
+                let mut live = LIVE.lock();
+                match space::holder(&live, self.va, self.pages) {
+                    Some(at) => {
+                        let range = live[at];
+                        let (before, after) = space::remainder(range, self.va, self.pages);
+                        if before.is_none() || after.is_none() || live.try_reserve(1).is_ok() {
+                            live.remove(at);
+                            for piece in [after, before].into_iter().flatten() {
+                                live.insert(at, piece);
+                            }
+                        }
+                        Some(range == (self.va, self.pages))
+                    }
+                    None => None,
+                }
+            };
+            let Some(whole) = outcome else {
+                crate::kcore::bugcheck::stop(
+                    0xDA,
+                    [0x302, crate::rt::usize_from_u64(self.va), self.pages, 0],
+                );
+            };
+            if whole {
+                NEXT_VA.lock().give_back(self.va, self.pages);
+            }
+        }
     }
 }
 
 /// As `alloc_va`, at an address that is a multiple of `align` bytes (a
 /// power of two, at least a page).
-pub(crate) fn alloc_va_aligned(pages: usize, align: u64) -> Option<u64> {
+pub(in crate::memory) fn alloc_va_aligned(pages: usize, align: u64) -> Option<u64> {
     let va = NEXT_VA.lock().take(pages, align)?;
     let recorded = {
         let mut live = LIVE.lock();
@@ -265,46 +356,8 @@ pub(crate) fn check_held(va: u64, pages: usize) {
     }
 }
 
-/// Give back the `pages` pages at `va`, all of them held by one range
-/// `alloc_va` handed out ([`check_held`] stops the system otherwise).
-/// The pieces of a range given back one by one are not reused while
-/// any of it is still handed out, as the rest stays mapped beside them
-/// without a gap page; the piece given back last, whole by then, goes
-/// back for reuse, and the earlier pieces stay given up.
-///
-/// # Safety
-/// Nothing is mapped in the pages any more, and nothing refers to them.
-pub(crate) unsafe fn free_va(va: u64, pages: usize) {
-    let outcome = {
-        let mut live = LIVE.lock();
-        match space::holder(&live, va, pages) {
-            Some(at) => {
-                let range = live[at];
-                let (before, after) = space::remainder(range, va, pages);
-                // Splitting a range needs one more entry; without the
-                // room the range stays recorded whole, and what was
-                // given back is simply not handed out again.
-                if before.is_none() || after.is_none() || live.try_reserve(1).is_ok() {
-                    live.remove(at);
-                    for piece in [after, before].into_iter().flatten() {
-                        live.insert(at, piece);
-                    }
-                }
-                Some(range == (va, pages))
-            }
-            None => None,
-        }
-    };
-    let Some(whole) = outcome else {
-        crate::kcore::bugcheck::stop(0xDA, [0x302, crate::rt::usize_from_u64(va), pages, 0]);
-    };
-    if whole {
-        NEXT_VA.lock().give_back(va, pages);
-    }
-}
-
 /// Map `pages` pages at `va` to the physical range starting at `pa`.
-pub(crate) fn map(va: u64, pa: Pa, pages: usize, prot: Prot) -> Result<(), MapError> {
+pub(in crate::memory) fn map(va: u64, pa: Pa, pages: usize, prot: Prot) -> Result<(), MapError> {
     let _guard = NEXT_VA.lock();
     let (root, arch_pt) = (arch::pt_root_of(va), arch::pt_arch());
     pt::map_range(
@@ -357,7 +410,7 @@ pub(crate) fn map_device_for_good(pa: Pa, bytes: u64) -> Option<u64> {
 /// # Safety
 /// Nothing still uses the pages: no reference into them, and no driver
 /// that holds them.
-pub(crate) unsafe fn unmap(va: u64, pages: usize) {
+pub(in crate::memory) unsafe fn unmap(va: u64, pages: usize) {
     let _guard = NEXT_VA.lock();
     let (root, arch_pt) = (arch::pt_root_of(va), arch::pt_arch());
     let mut first_unmapped: Option<usize> = None;
@@ -664,12 +717,12 @@ pub(crate) fn self_test() -> Result<(), &'static str> {
     }
     // SAFETY: physical frames are unmapped and no longer referenced.
     unsafe { super::free_frames(pa, 2) };
-    // SAFETY: unmapped above; the test's own range.
-    unsafe { free_va(va, 2) };
-    if alloc_va(2) != Some(va) {
+    // SAFETY: unmapped above; the test's own dynamic range.
+    drop(unsafe { KernelMapping::from_raw(va, 2, true) });
+    let reused = KernelMapping::reserve(2).ok_or("freed address space was not reused")?;
+    if reused.va() != va {
         return Err("freed address space was not reused");
     }
-    // SAFETY: just reserved, never mapped.
-    unsafe { free_va(va, 2) };
+    drop(reused);
     Ok(())
 }

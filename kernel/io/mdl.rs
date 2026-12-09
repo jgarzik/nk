@@ -272,10 +272,8 @@ pub(crate) unsafe fn unmap_locked_pages(base_address: Option<*mut c_void>, mdl: 
             let page_count = unsafe { pages(mdl) };
             // Checked before anything is unmapped.
             map::check_held(va, page_count);
-            // SAFETY: `va` is the MDL's own system mapping verified by `check_held`.
-            unsafe { map::unmap(va, page_count) };
-            // SAFETY: `va` was just unmapped and belongs exclusively to this MDL.
-            unsafe { map::free_va(va, page_count) };
+            // SAFETY: `va` is the MDL's own dynamic system mapping verified by `check_held`.
+            drop(unsafe { map::KernelMapping::from_raw(va, page_count, true) });
             // SAFETY: `mdl` is a live MDL whose mapping has been torn down.
             unsafe { (*mdl).MappedSystemVa = core::ptr::null_mut() };
             // SAFETY: `mdl` is a live MDL whose mapping flags are now cleared.
@@ -293,7 +291,7 @@ pub(crate) unsafe fn unmap_locked_pages(base_address: Option<*mut c_void>, mdl: 
     let page_count = unsafe { pages(mdl) };
     if map::is_reserved(va) {
         // SAFETY: `va` is a reserved system mapping belonging to this MDL.
-        unsafe { map::unmap(va, page_count) };
+        drop(unsafe { map::KernelMapping::from_raw(va, page_count, false) });
         // SAFETY: `mdl` is a live MDL whose mapping was just unmapped.
         unsafe { (*mdl).MappedSystemVa = core::ptr::null_mut() };
         return;
@@ -301,10 +299,8 @@ pub(crate) unsafe fn unmap_locked_pages(base_address: Option<*mut c_void>, mdl: 
     // Checked before anything is unmapped: an MDL whose length has
     // changed must not take down a neighbour's pages.
     map::check_held(va, page_count);
-    // SAFETY: `va` is this MDL's system mapping verified by `check_held`.
-    unsafe { map::unmap(va, page_count) };
-    // SAFETY: `va` was just unmapped and belongs exclusively to this MDL.
-    unsafe { map::free_va(va, page_count) };
+    // SAFETY: `va` is this MDL's dynamic system mapping verified by `check_held`.
+    drop(unsafe { map::KernelMapping::from_raw(va, page_count, true) });
     // SAFETY: `mdl` is a live MDL whose mapping has been torn down.
     unsafe { (*mdl).MappedSystemVa = core::ptr::null_mut() };
 }
@@ -608,13 +604,11 @@ impl Drop for IoLockedMdl {
             let va = unsafe { (*mdl).MappedSystemVa } as u64 & !(PAGE_SIZE as u64 - 1);
             if map::is_reserved(va) {
                 // SAFETY: `va` is this MDL's reserved mapping covering `self.page_count` pages.
-                unsafe { map::unmap(va, self.page_count) };
+                drop(unsafe { map::KernelMapping::from_raw(va, self.page_count, false) });
             } else {
                 map::check_held(va, self.page_count);
                 // SAFETY: `va` is this MDL's dynamic mapping verified by `check_held`.
-                unsafe { map::unmap(va, self.page_count) };
-                // SAFETY: `va` was just unmapped and belongs exclusively to this MDL.
-                unsafe { map::free_va(va, self.page_count) };
+                drop(unsafe { map::KernelMapping::from_raw(va, self.page_count, true) });
             }
             // SAFETY: `self.mdl` is uniquely owned and its mapping has been torn down.
             unsafe { (*mdl).MappedSystemVa = core::ptr::null_mut() };
@@ -1457,7 +1451,7 @@ pub(crate) unsafe extern "C" fn MmUnmapReservedMapping(
     // SAFETY: `mdl` is a live MDL per caller contract.
     let count = unsafe { pages(mdl) }.min(reserved_pages);
     // SAFETY: `va` is a verified reserved mapping with at least `count` pages.
-    unsafe { map::unmap(va, count) };
+    drop(unsafe { map::KernelMapping::from_raw(va, count, false) });
 }
 
 /// [`MmProbeAndLockProcessPages`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-mmprobeandlockprocesspages):

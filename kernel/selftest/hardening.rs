@@ -6703,14 +6703,17 @@ nk_harden_ss_end:
             .map_err(|_| "reference 130-page section failed")?
             .downcast::<memory::section::Section>()
             .map_err(|_| "130-page section wrong type")?;
-        let base = memory::map::alloc_va(ROLLBACK_PAGES).ok_or("alloc_va(130) failed")?;
+        let mut mapping = memory::map::KernelMapping::reserve(ROLLBACK_PAGES)
+            .ok_or("KernelMapping::reserve(130) failed")?;
         for i in 0..ROLLBACK_PAGES {
             // SAFETY: `big_obj` pins the section object.
             let pa = unsafe { memory::view::section_share_frame(big_obj.as_ptr(), i as u64) }
                 .map_err(|_| "section_share_frame(rollback) failed")?;
-            memory::map::map(base + (i * memory::PAGE_SIZE) as u64, pa, 1, Prot::RW)
-                .map_err(|_| "map::map(rollback) failed")?;
+            mapping
+                .map_page(i, pa, Prot::RW)
+                .map_err(|_| "mapping.map_page(rollback) failed")?;
         }
+        let base = mapping.into_raw();
         // SAFETY: we exclusively own the unpublished `base` VA reservation and pin `big_obj`.
         unsafe {
             memory::session::unmap_and_unshare_system_range(
