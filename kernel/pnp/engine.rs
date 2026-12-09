@@ -635,7 +635,7 @@ fn advance(eng: &EngineHeld, pdo: &Pdo) -> bool {
             true
         }
         State::SurpriseRemoved | State::RemovePending => finish_remove_subtree(eng, pdo),
-        State::Started | State::Failed => false,
+        State::Started | State::QueryStopped | State::Stopped | State::Failed => false,
     }
 }
 

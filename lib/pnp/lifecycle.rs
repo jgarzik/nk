@@ -18,6 +18,12 @@ pub enum State {
     Stacked,
     /// Started.
     Started,
+    /// `IRP_MN_QUERY_STOP_DEVICE` succeeded; awaiting `IRP_MN_STOP_DEVICE` or
+    /// `IRP_MN_CANCEL_STOP_DEVICE` during dynamic resource rebalance.
+    QueryStopped,
+    /// `IRP_MN_STOP_DEVICE` succeeded; hardware resources released, awaiting
+    /// `IRP_MN_START_DEVICE` with rebalanced resources or teardown.
+    Stopped,
     /// Surprise-removed (`IRP_MN_SURPRISE_REMOVAL` delivered); awaiting
     /// closure of open file handles in its subtree before `IRP_MN_REMOVE_DEVICE`.
     SurpriseRemoved,
@@ -37,10 +43,16 @@ impl State {
     }
 
     /// True if this node has an active device stack that must be torn down by
-    /// `CM_Query_And_Remove_SubTree` (`Started` or `Stacked`).
+    /// `CM_Query_And_Remove_SubTree` (`Started`, `Stacked`, or `Stopped`).
     #[inline]
     pub const fn needs_query_remove_teardown(self) -> bool {
-        matches!(self, Self::Started | Self::Stacked)
+        matches!(self, Self::Started | Self::Stacked | Self::Stopped)
+    }
+
+    /// True if this node is in a stop/rebalance transition (`QueryStopped` or `Stopped`).
+    #[inline]
+    pub const fn is_stopping_or_stopped(self) -> bool {
+        matches!(self, Self::QueryStopped | Self::Stopped)
     }
 }
 
@@ -53,7 +65,15 @@ pub enum Event {
     DriversStacked,
     /// Device started (normal `Stacked -> Started` or driver-reported `Identified -> Started`).
     Started,
-    /// Start/install failed (`New | Identified | Stacked | Started -> Failed`).
+    /// `IRP_MN_QUERY_STOP_DEVICE` succeeded (`Started -> QueryStopped`).
+    QueryStop,
+    /// `IRP_MN_CANCEL_STOP_DEVICE` rolled back a pending stop (`QueryStopped -> Started`).
+    CancelStop,
+    /// `IRP_MN_STOP_DEVICE` stopped the device for resource rebalance (`QueryStopped -> Stopped`).
+    Stop,
+    /// `IRP_MN_START_DEVICE` restarted a stopped device (`Stopped -> Started`).
+    Restarted,
+    /// Start/install failed (`New | Identified | Stacked | Started | QueryStopped | Stopped -> Failed`).
     Fail,
     /// Retry installation or restart after failure (`Failed -> Identified`).
     RetryInstall,
@@ -147,10 +167,29 @@ impl Machine {
                     }
                     _ => return refused(),
                 },
+                Event::QueryStop => match from {
+                    State::Started => (State::QueryStopped, false, false, false, None),
+                    _ => return refused(),
+                },
+                Event::CancelStop => match from {
+                    State::QueryStopped => (State::Started, false, false, false, None),
+                    _ => return refused(),
+                },
+                Event::Stop => match from {
+                    State::QueryStopped => (State::Stopped, false, false, false, None),
+                    _ => return refused(),
+                },
+                Event::Restarted => match from {
+                    State::Stopped => (State::Started, false, false, false, None),
+                    _ => return refused(),
+                },
                 Event::Fail => match from {
-                    State::New | State::Identified | State::Stacked | State::Started => {
-                        (State::Failed, false, false, false, None)
-                    }
+                    State::New
+                    | State::Identified
+                    | State::Stacked
+                    | State::Started
+                    | State::QueryStopped
+                    | State::Stopped => (State::Failed, false, false, false, None),
                     State::Failed => (State::Failed, false, false, false, None),
                     State::SurpriseRemoved | State::RemovePending => return refused(),
                 },
@@ -163,13 +202,18 @@ impl Machine {
                     | State::Identified
                     | State::Stacked
                     | State::Started
+                    | State::Stopped
                     | State::Failed => (State::Failed, false, false, false, None),
-                    State::SurpriseRemoved | State::RemovePending => return refused(),
+                    State::SurpriseRemoved | State::RemovePending | State::QueryStopped => {
+                        return refused();
+                    }
                 },
                 Event::SurpriseRemove => match from {
                     State::SurpriseRemoved => (State::SurpriseRemoved, false, false, false, None),
                     State::RemovePending => (State::SurpriseRemoved, false, false, false, None),
-                    State::Started => (State::SurpriseRemoved, true, true, false, None),
+                    State::Started | State::QueryStopped | State::Stopped => {
+                        (State::SurpriseRemoved, true, true, false, None)
+                    }
                     State::New | State::Identified | State::Stacked | State::Failed => {
                         (State::SurpriseRemoved, true, false, false, None)
                     }
@@ -182,6 +226,8 @@ impl Machine {
                     | State::Identified
                     | State::Stacked
                     | State::Started
+                    | State::QueryStopped
+                    | State::Stopped
                     | State::Failed => (State::RemovePending, true, false, false, None),
                 },
                 Event::FinishRemove => {
@@ -307,5 +353,45 @@ mod tests {
         let t = started.on(Event::FinishRemove).unwrap();
         assert_eq!(t.pending_delta, 0);
         assert!(t.send_target_notify);
+    }
+
+    #[test]
+    fn stop_rebalance_lifecycle_transitions_and_guards() {
+        let mut m = Machine::started();
+
+        // CancelStop / Stop / Restarted are refused from Started.
+        assert!(m.on(Event::CancelStop).is_err());
+        assert!(m.on(Event::Stop).is_err());
+        assert!(m.on(Event::Restarted).is_err());
+
+        // Started -> QueryStopped -> Started (veto rollback).
+        let tq = m.on(Event::QueryStop).unwrap();
+        assert_eq!(tq.to, State::QueryStopped);
+        assert_eq!(tq.pending_delta, 0);
+        assert!(m.state().is_stopping_or_stopped());
+        assert!(m.on(Event::QueryRemoveComplete).is_err());
+        assert!(m.on(Event::Restarted).is_err());
+
+        let tc = m.on(Event::CancelStop).unwrap();
+        assert_eq!(tc.to, State::Started);
+        assert!(!m.state().is_stopping_or_stopped());
+
+        // Started -> QueryStopped -> Stopped -> Started (commit & restart).
+        assert_eq!(m.on(Event::QueryStop).unwrap().to, State::QueryStopped);
+        assert_eq!(m.on(Event::Stop).unwrap().to, State::Stopped);
+        assert!(m.state().is_stopping_or_stopped());
+        assert!(m.state().needs_query_remove_teardown());
+        assert!(m.on(Event::CancelStop).is_err());
+        assert_eq!(m.on(Event::Restarted).unwrap().to, State::Started);
+
+        // Post-stop restart failure transitions Stopped -> Failed cleanly.
+        assert_eq!(m.on(Event::QueryStop).unwrap().to, State::QueryStopped);
+        assert_eq!(m.on(Event::Stop).unwrap().to, State::Stopped);
+        assert_eq!(m.on(Event::Fail).unwrap().to, State::Failed);
+
+        // Deferred removal refuses QueryStop.
+        let mut sr = Machine::started();
+        sr.on(Event::SurpriseRemove).unwrap();
+        assert!(sr.on(Event::QueryStop).is_err());
     }
 }
