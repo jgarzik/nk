@@ -14,9 +14,13 @@ use crate::executive::pushlock::PushLock;
 use crate::kcore::seh::{DriverCall, DriverFn, Guard};
 use crate::memory::pool::{self, PoolBox};
 use alloc::vec::Vec;
+use core::cell::UnsafeCell;
 use core::ffi::c_void;
 use nk_ntabi::status::{NTSTATUS, nt_success};
 use nk_rtl::heap::{ALIGN, AllocAction, RegionSpans, align_up};
+
+const _: () = assert!(align_of::<UnsafeCell<u128>>() == ALIGN);
+const _: () = assert!(size_of::<UnsafeCell<u128>>() == ALIGN);
 
 const HEAP_ZERO_MEMORY: u32 = 0x0000_0008;
 const HEAP_TAG: u32 = u32::from_le_bytes(*b"HpNK");
@@ -52,20 +56,24 @@ struct RegionHeap {
 }
 
 enum HeapBacking {
-    Pool(Vec<usize>),
+    /// Each block is a 16-byte-aligned owned allocation whose interior is
+    /// handed out via raw pointer to callers (`UnsafeCell<u128>` preserves
+    /// interior mutability and `Send`, and `Vec` avoids `Box` `noalias`
+    /// hazards while dropping automatically on free/destroy).
+    Pool(Vec<Vec<UnsafeCell<u128>>>),
     Region(RegionHeap),
 }
 
-struct KernelHeap {
+pub(crate) struct KernelHeap {
     magic: u64,
     flags: u32,
     backing: PushLock<HeapBacking>,
 }
 
-/// Non-session region-backed heap metadata (`(heap_base, KernelHeap ptr)`).
+/// Non-session region-backed heap metadata (`(heap_base, owned KernelHeap)`).
 /// Session-space region heaps live directly on `ps::session::Session::region_heaps`
 /// so they are automatically torn down when their owning session exits.
-static GLOBAL_REGION_HEAPS: PushLock<Vec<(usize, usize)>> = PushLock::ranked(
+static GLOBAL_REGION_HEAPS: PushLock<Vec<(usize, PoolBox<KernelHeap>)>> = PushLock::ranked(
     crate::executive::pushlock::PassiveRank::RegionHeaps,
     Vec::new(),
 );
@@ -73,15 +81,9 @@ static GLOBAL_REGION_HEAPS: PushLock<Vec<(usize, usize)>> = PushLock::ranked(
 /// Free all out-of-band [`KernelHeap`] metadata boxes still registered on a
 /// session being torn down (their backing session views are torn down separately
 /// by `mm::session::tear_down_views`).
-pub(crate) fn tear_down_session_heaps(heaps: &PushLock<Vec<(usize, usize)>>) {
+pub(crate) fn tear_down_session_heaps(heaps: &PushLock<Vec<(usize, PoolBox<KernelHeap>)>>) {
     let entries = core::mem::take(&mut *heaps.lock());
-    for (_, meta_addr) in entries {
-        let meta = core::ptr::with_exposed_provenance_mut::<KernelHeap>(meta_addr);
-        // SAFETY: `meta` was allocated via `PoolBox::into_raw` in `RtlCreateHeap`
-        // and this session has zero remaining member processes or references.
-        let heap = unsafe { PoolBox::from_raw(meta) };
-        drop(heap);
-    }
+    drop(entries);
 }
 
 /// Resolve `heap_handle` to a validated live [`KernelHeap`] pointer, checking
@@ -102,13 +104,13 @@ unsafe fn lookup_heap(
         && let Some(s) = sess
     {
         let table = s.region_heaps.read();
-        if let Some(&(_, meta)) = table.iter().find(|&&(base, _)| base == addr) {
-            return Some(core::ptr::with_exposed_provenance(meta));
+        if let Some((_, meta)) = table.iter().find(|(base, _)| *base == addr) {
+            return Some(core::ptr::from_ref(&**meta));
         }
     }
     let table = GLOBAL_REGION_HEAPS.read();
-    if let Some(&(_, meta)) = table.iter().find(|&&(base, _)| base == addr) {
-        return Some(core::ptr::with_exposed_provenance(meta));
+    if let Some((_, meta)) = table.iter().find(|(base, _)| *base == addr) {
+        return Some(core::ptr::from_ref(&**meta));
     }
     if pool::info(heap_handle.cast()) != Some((size_of::<KernelHeap>(), HEAP_TAG)) {
         return None;
@@ -203,16 +205,14 @@ pub(crate) unsafe extern "C" fn RtlCreateHeap(
     ) else {
         return core::ptr::null_mut();
     };
-    let raw = heap.into_raw();
     if !heap_base.is_null() {
         let base_addr = heap_base.addr();
-        let meta_addr = raw.expose_provenance();
         let registered = if crate::memory::session::is_session_address(base_addr as u64)
             && let Some(sess) = crate::process::session::current_session_ref()
         {
             let mut table = sess.region_heaps.lock();
             if table.try_reserve(1).is_ok() {
-                table.push((base_addr, meta_addr));
+                table.push((base_addr, heap));
                 true
             } else {
                 false
@@ -220,20 +220,18 @@ pub(crate) unsafe extern "C" fn RtlCreateHeap(
         } else {
             let mut table = GLOBAL_REGION_HEAPS.lock();
             if table.try_reserve(1).is_ok() {
-                table.push((base_addr, meta_addr));
+                table.push((base_addr, heap));
                 true
             } else {
                 false
             }
         };
         if !registered {
-            // SAFETY: `raw` was just allocated by `PoolBox::into_raw` and never published.
-            unsafe { drop(PoolBox::from_raw(raw)) };
             return core::ptr::null_mut();
         }
         return heap_base;
     }
-    raw.cast::<c_void>()
+    heap.into_raw().cast::<c_void>()
 }
 
 /// [`RtlAllocateHeap`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtlallocateheap):
@@ -268,7 +266,6 @@ pub(crate) unsafe extern "C" fn RtlAllocateHeap(
             Done(*mut c_void),
             Commit {
                 commit_fn: DriverFn<CommitRoutine>,
-                base_addr: usize,
                 old_committed: usize,
                 new_committed: usize,
             },
@@ -277,31 +274,27 @@ pub(crate) unsafe extern "C" fn RtlAllocateHeap(
             let step = {
                 let mut guard = heap.backing.lock();
                 match &mut *guard {
-                    HeapBacking::Pool(ptrs) => {
-                        if ptrs.try_reserve(1).is_err() {
+                    HeapBacking::Pool(blocks) => {
+                        if blocks.try_reserve(1).is_err() {
                             return core::ptr::null_mut();
                         }
-                        let block = if zero {
-                            pool::PoolBlock::try_alloc_zeroed(alloc_size, HEAP_TAG)
+                        let words = alloc_size / ALIGN;
+                        let mut buf = Vec::new();
+                        let ptr = if buf.try_reserve_exact(words).is_ok() {
+                            buf.resize_with(words, || UnsafeCell::new(0));
+                            let raw = buf.as_mut_ptr().cast::<u8>();
+                            blocks.push(buf);
+                            raw
                         } else {
-                            pool::PoolBlock::try_alloc(alloc_size, HEAP_TAG)
-                        };
-                        let ptr = match block {
-                            Ok(b) => {
-                                let raw = b.into_raw();
-                                ptrs.push(raw.addr());
-                                raw
-                            }
-                            Err(_) => core::ptr::null_mut(),
+                            core::ptr::null_mut()
                         };
                         Step::Done(ptr.cast())
                     }
                     HeapBacking::Region(reg) => match reg.spans.try_alloc(alloc_size) {
                         AllocAction::Allocated(offset) => {
-                            let ptr =
-                                core::ptr::with_exposed_provenance_mut::<u8>(reg.base + offset);
+                            let ptr = heap_handle.cast::<u8>().wrapping_add(offset);
                             if zero {
-                                // SAFETY: `[base+offset, base+offset+alloc_size)` is committed.
+                                // SAFETY: `[heap_handle+offset, heap_handle+offset+alloc_size)` is committed.
                                 unsafe { ptr.write_bytes(0, alloc_size) };
                             }
                             Step::Done(ptr.cast())
@@ -311,7 +304,6 @@ pub(crate) unsafe extern "C" fn RtlAllocateHeap(
                             new_committed,
                         } => Step::Commit {
                             commit_fn: reg.commit_routine,
-                            base_addr: reg.base,
                             old_committed,
                             new_committed,
                         },
@@ -323,14 +315,11 @@ pub(crate) unsafe extern "C" fn RtlAllocateHeap(
                 Step::Done(ptr) => return ptr,
                 Step::Commit {
                     commit_fn,
-                    base_addr,
                     old_committed,
                     new_committed,
                 } => {
-                    let mut commit_addr =
-                        core::ptr::with_exposed_provenance_mut::<c_void>(base_addr + old_committed);
+                    let mut commit_addr = heap_handle.wrapping_byte_add(old_committed);
                     let mut commit_sz = new_committed - old_committed;
-                    let base_ptr = core::ptr::with_exposed_provenance_mut::<c_void>(base_addr);
                     // SAFETY: invoking caller-supplied `CommitRoutine` through SEH
                     // trampoline at caller IRQL; `heap.backing` lock was dropped
                     // before leaving the inner scope and `sess` is covered by
@@ -338,7 +327,7 @@ pub(crate) unsafe extern "C" fn RtlAllocateHeap(
                     let st = unsafe {
                         commit_fn
                             .call(
-                                (base_ptr, &raw mut commit_addr, &raw mut commit_sz),
+                                (heap_handle, &raw mut commit_addr, &raw mut commit_sz),
                                 &Guard::Nothing,
                             )
                             .unwrap_or(nk_ntabi::status::STATUS_SUCCESS)
@@ -385,14 +374,16 @@ pub(crate) unsafe extern "C" fn RtlFreeHeap(
     let heap = unsafe { &*heap_ptr };
     let mut guard = heap.backing.lock();
     match &mut *guard {
-        HeapBacking::Pool(ptrs) => {
+        HeapBacking::Pool(blocks) => {
             let addr = base_address.addr();
-            if let Some(pos) = ptrs.iter().position(|&p| p == addr) {
-                ptrs.swap_remove(pos);
+            if let Some(pos) = blocks.iter().position(|b| b.as_ptr().addr() == addr) {
+                let removed = blocks.swap_remove(pos);
+                drop(guard);
+                drop(removed);
+                1
+            } else {
+                0
             }
-            // SAFETY: pool block is uniquely owned and no longer referenced.
-            drop(unsafe { pool::PoolBlock::adopt(base_address.cast()) });
-            1
         }
         HeapBacking::Region(reg) => {
             let addr = base_address.addr();
@@ -414,28 +405,28 @@ pub(crate) unsafe extern "C" fn RtlDestroyHeap(heap_handle: *mut c_void) -> *mut
         return core::ptr::null_mut();
     }
     let addr = heap_handle.addr();
-    let meta = {
-        let mut found = None;
+    let heap = {
+        let mut found: Option<PoolBox<KernelHeap>> = None;
         if crate::memory::session::is_session_address(addr as u64)
             && let Some(sess) = crate::process::session::current_session_ref()
         {
             let mut table = sess.region_heaps.lock();
-            if let Some(pos) = table.iter().position(|&(base, _)| base == addr) {
-                let (_, m) = table.swap_remove(pos);
+            if let Some(pos) = table.iter().position(|(base, _)| *base == addr) {
+                let (_, owned) = table.swap_remove(pos);
                 if table.is_empty() {
                     table.shrink_to_fit();
                 }
-                found = Some(core::ptr::with_exposed_provenance_mut::<KernelHeap>(m));
+                found = Some(owned);
             }
         }
         found.or_else(|| {
             let mut table = GLOBAL_REGION_HEAPS.lock();
-            if let Some(pos) = table.iter().position(|&(base, _)| base == addr) {
-                let (_, m) = table.swap_remove(pos);
+            if let Some(pos) = table.iter().position(|(base, _)| *base == addr) {
+                let (_, owned) = table.swap_remove(pos);
                 if table.is_empty() {
                     table.shrink_to_fit();
                 }
-                Some(core::ptr::with_exposed_provenance_mut::<KernelHeap>(m))
+                Some(owned)
             } else if pool::info(heap_handle.cast()) == Some((size_of::<KernelHeap>(), HEAP_TAG)) {
                 let candidate = heap_handle.cast::<KernelHeap>();
                 let magic_slot = candidate
@@ -443,29 +434,20 @@ pub(crate) unsafe extern "C" fn RtlDestroyHeap(heap_handle: *mut c_void) -> *mut
                     .cast::<u64>();
                 // SAFETY: `pool::info` confirmed live `HEAP_TAG` allocation of `KernelHeap`.
                 let magic = unsafe { magic_slot.read() };
-                (magic == HEAP_MAGIC).then_some(candidate)
+                (magic == HEAP_MAGIC).then(|| {
+                    // SAFETY: validated `PoolBox<KernelHeap>` allocated via `PoolBox::into_raw` in `RtlCreateHeap`.
+                    unsafe { PoolBox::from_raw(candidate) }
+                })
             } else {
                 None
             }
         })
     };
-    let Some(meta) = meta else {
+    let Some(mut heap) = heap else {
         return heap_handle;
     };
-    // SAFETY: validated `PoolBox<KernelHeap>` allocated via `PoolBox::into_raw` in `RtlCreateHeap`.
-    let mut heap = unsafe { PoolBox::from_raw(meta) };
     heap.magic = 0;
-    let ptrs = {
-        let mut guard = heap.backing.lock();
-        if let HeapBacking::Pool(ref mut v) = *guard {
-            core::mem::take(v)
-        } else {
-            Vec::new()
-        }
-    };
-    for addr in ptrs {
-        // SAFETY: pool block is uniquely owned and no longer referenced.
-        drop(unsafe { pool::PoolBlock::adopt(core::ptr::with_exposed_provenance_mut(addr)) });
-    }
+    // Dropping `heap` automatically frees every block inside `HeapBacking::Pool`.
+    drop(heap);
     core::ptr::null_mut()
 }

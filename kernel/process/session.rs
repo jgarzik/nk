@@ -81,8 +81,13 @@ pub(crate) struct Session {
     /// or null if none is established for this session.
     // ATOMIC(protocol(Lock-Free Publication and Claims)): per-session Win32k callout routine published atomically
     win32_callout: AtomicPtr<c_void>,
-    /// Per-session region-backed kernel heaps (`(heap_base, KernelHeap meta ptr)`).
-    pub region_heaps: PushLock<Vec<(usize, usize)>>,
+    /// Per-session region-backed kernel heaps (`(heap_base, owned KernelHeap)`).
+    pub region_heaps: PushLock<
+        Vec<(
+            usize,
+            crate::memory::pool::PoolBox<crate::rtl::heap::KernelHeap>,
+        )>,
+    >,
 }
 
 impl Session {
@@ -325,7 +330,11 @@ pub(crate) fn storage() -> (usize, usize) {
         let rh_cap = sess.region_heaps.read().capacity();
         if rh_cap != 0 {
             blocks += 1;
-            bytes += rh_cap * size_of::<(usize, usize)>();
+            bytes += rh_cap
+                * size_of::<(
+                    usize,
+                    crate::memory::pool::PoolBox<crate::rtl::heap::KernelHeap>,
+                )>();
         }
     }
     let (sb, sbytes) = crate::memory::session::system_views_storage();
