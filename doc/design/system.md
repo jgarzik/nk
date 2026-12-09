@@ -16,7 +16,7 @@ Covers kernel-wide queries (`NtQuery/SetSystemInformation`, `NtQuerySystemInform
 - **System information queries & honest class policy (`kernel/executive/sysinfo.rs`, `sysinfo_ex.rs`, `firmware.rs`):**
   - `NtQuerySystemInformation` (Ring 3 and Ring 0, with `PreviousMode` capture) answers the classes reached by drivers and Windows 10 user mode (basic info, process/thread/handle snapshots, module lists, boot graphics, boot entropy, code integrity, hypervisor, isolated user mode, etc.).
   - **Policy (consistent with [syscalls.md](syscalls.md)):** classes `>= MAX_SYSTEM_INFO_CLASS` (`228`) return `STATUS_INVALID_INFO_CLASS` (matching Windows); unimplemented *defined* Windows classes `< 228` bugcheck naming the class so gaps never silently fail.
-  - `NtQuerySystemInformationEx` answers processor relationships (single NUMA node / single processor group) and interrupt steering (disabled), bugchecking on any other class.
+  - `NtQuerySystemInformationEx` answers multi-group processor relationships (`RelationNumaNode`, `RelationGroup`), `SystemNodeDistanceInformation` across all active NUMA nodes/groups, supported processor architectures, and interrupt steering (disabled), bugchecking on any other kernel class.
   - `NtSetSystemInformation` handles firmware table provider registration (`75`, `acpi.sys`), interrupt-entropy callback registration (`0x83`, `cng.sys`), GDI/session driver loading (`26`, `54`), crash-dump state (`34`), and extended service table loading (`38`, `win32k.sys`).
   - Module lists (`SystemModuleInformation`, `RtlQueryModuleInformation`) report `ntoskrnl.exe` and `hal.dll` first (both naming NK's range) followed by loaded drivers, copied outside the image-table lock.
 - **Hardware errors (`kernel/hwerror/`, `lib/hwerror/`):**

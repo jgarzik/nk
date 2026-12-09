@@ -55,7 +55,7 @@ flowchart LR
 
 | Area | NK Behavior vs. Windows 10 |
 | --- | --- |
-| IOMMU Interrupt Remapping & Stage-2 | Intel VT-d DMA remapping (SLPT) and ARM SMMUv3 Stage-1 DMA remapping are active whenever `DMAR`/`IORT` is present; VT-d Interrupt Remapping (IRTE) is deferred to multi-group (>64 CPU) support, and arm64 uses Stage-1 translation (matching QEMU SMMUv3 `S1P=1, S2P=0`). |
+| IOMMU Interrupt Remapping & Stage-2 | Intel VT-d DMA remapping (SLPT) and ARM SMMUv3 Stage-1 DMA remapping are active whenever `DMAR`/`IORT` is present; VT-d Interrupt Remapping (IRTE) is deferred to Phase 14, and arm64 uses Stage-1 translation (matching QEMU SMMUv3 `S1P=1, S2P=0`). |
 | arm64 MSI / I/O ports / active-low | No GIC ITS / GICv2m MSI driver, no active-low SPI support, and `HalTranslateBusAddress` fails for I/O ports on arm64. |
 | System DMA & common-buffer vectors | Legacy ISA system-DMA (`ReadDmaCounter`, `ConfigureAdapterChannel`) and common-buffer vectors (`AllocateCommonBufferVector`) trap by name (`DMA_OPERATIONS.<slot>`). |
 

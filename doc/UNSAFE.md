@@ -132,11 +132,13 @@ points to the design document that holds the mechanism.
    `hal::dma::{MapRegisters, UncachedCommon}`,
    `security::impersonate::{Worn, SuspendedImpersonation}`, `security::token::SubjectContext`,
    `object::security::SdRef`, `object::{ObRef, ParseContext}`,
+   `#[must_use]` `object::handle::KernelHandle`,
    `fsrtl::acquire::{FileAcquired, ModWriteAcquired}`, `fsrtl::ContextLockGuard`,
    `fsrtl::NotifySyncGuard`, `cache::pin::MappedHandle`, `cache::mdl::{MdlChain, OwnedMdl}`,
    `executive::rundown::{Rundown, RundownRef, ArcRundownGuard, OwnedRundownGuard}`,
    `executive::resource::ResourceGuard` (requiring a `&CriticalRegionGuard`
-   witness), `alpc::port::ReadyWake` (wake-first `Drop` guard),
+   witness), `executive::pushlock::PushLockExclusiveGuard`,
+   `alpc::port::ReadyWake` (wake-first `Drop` guard),
    `rtl::hashtable::Chunk`,
    `syscall::capture::{DeferredUserOut, DeferredIosb, DeferredUserRange}`), or
    typestates (`boot::efi::{Boot, Runtime}`) over manual acquire/release pairs.
@@ -146,10 +148,12 @@ points to the design document that holds the mechanism.
    `nk_fsrtl::mcb::McbPairs`) prevent unit confusion and hot-path copying.
    - *Enforcer:* workspace-wide `clippy::let_underscore_must_use = "deny"` and
      compiler `must_use` diagnostics, `arch::set_irql`, `region-guard`,
-     `pool-free`, `pool-alloc`, `frame-alloc`, `thread-current`, and `ob-ref`
-     confinement checks (with `raw_pool_alloc`, `raw_frame_alloc`,
-     `raw_thread_current`, and `raw_ob_ref_deref` all locked at `0`) in
-     `tools/unsafe_audit_gate.py`, and lock/IRQL rank checks;
+     `pool-free`, `pool-alloc`, `frame-alloc`, `thread-current`,
+     `process-current`, `kernel-map`, `handle-open`, `resource-pushlock`, and
+     `ob-ref` confinement checks (with `raw_pool_alloc`, `raw_frame_alloc`,
+     `raw_thread_current`, `raw_process_current`, `raw_kernel_map`,
+     `raw_handle_open`, `raw_resource_pushlock`, and `raw_ob_ref_deref` all
+     locked at `0`) in `tools/unsafe_audit_gate.py`, and lock/IRQL rank checks;
      `doc/LOCKING.md`.
 
 9. **User-reachable code does not panic and does not allocate infallibly.** A
