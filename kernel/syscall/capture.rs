@@ -2328,21 +2328,6 @@ impl<'s> UserOutBuf<'s> {
     #[inline(always)]
     pub(crate) const fn ignore(self, _reason: &'static str) {}
 
-    /// Safely wrap a uniquely borrowed writable kernel slice bound to `rq`.
-    #[cfg(feature = "selftest")]
-    #[inline(always)]
-    pub(crate) fn from_mut_slice(dst: &'s mut [u8], rq: &'s Requestor<'s>) -> Self {
-        Self {
-            ptr: if dst.is_empty() {
-                core::ptr::null_mut()
-            } else {
-                dst.as_mut_ptr()
-            },
-            len: Ok(dst.len()),
-            rq,
-        }
-    }
-
     #[inline(always)]
     pub(crate) fn is_null(&self) -> bool {
         self.ptr.is_null()
@@ -2506,17 +2491,6 @@ pub(crate) struct UserInOutBuf<'s> {
 }
 
 impl<'s> UserInOutBuf<'s> {
-    /// Safely wrap a uniquely borrowed kernel read/write byte slice bound to `rq`.
-    #[allow(dead_code)]
-    #[inline(always)]
-    pub(crate) fn from_mut_slice(buf: &'s mut [u8], rq: &'s Requestor<'s>) -> Self {
-        Self {
-            ptr: buf.as_mut_ptr(),
-            len: Ok(buf.len()),
-            rq,
-        }
-    }
-
     /// # Safety
     /// For `KernelMode`, if `len` is `Ok(n)`, `ptr` must be null or readable
     /// and writable for `n` bytes.
@@ -3032,6 +3006,39 @@ impl<'s> UserCounted<'s, ProcessParamsSpec> {
         full.extend_from_slice(&max_len.to_le_bytes());
         full.extend_from_slice(&tail);
         Ok(Some(full))
+    }
+}
+
+#[cfg(feature = "selftest")]
+mod selftest_buf_ctors {
+    use super::{Requestor, UserInOutBuf, UserOutBuf};
+
+    impl<'s> UserOutBuf<'s> {
+        /// Safely wrap a uniquely borrowed writable kernel slice bound to `rq`.
+        #[inline(always)]
+        pub(crate) fn from_mut_slice(dst: &'s mut [u8], rq: &'s Requestor<'s>) -> Self {
+            Self {
+                ptr: if dst.is_empty() {
+                    core::ptr::null_mut()
+                } else {
+                    dst.as_mut_ptr()
+                },
+                len: Ok(dst.len()),
+                rq,
+            }
+        }
+    }
+
+    impl<'s> UserInOutBuf<'s> {
+        /// Safely wrap a uniquely borrowed kernel read/write byte slice bound to `rq`.
+        #[inline(always)]
+        pub(crate) fn from_mut_slice(buf: &'s mut [u8], rq: &'s Requestor<'s>) -> Self {
+            Self {
+                ptr: buf.as_mut_ptr(),
+                len: Ok(buf.len()),
+                rq,
+            }
+        }
     }
 }
 

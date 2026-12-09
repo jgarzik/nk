@@ -17,10 +17,7 @@
 
 use crate::executive::sysinfo;
 use crate::loader::{self, LoadError};
-use crate::security::ci::{
-    self, CODEINTEGRITY_OPTION_ENABLED, SE_SIGNING_LEVEL_MICROSOFT, validate_image_data,
-    validate_image_header,
-};
+use crate::security::ci::{self, CODEINTEGRITY_OPTION_ENABLED};
 use crate::syscall::capture::{UserInOutBuf, UserOut};
 use crate::test::{Group, Report};
 use alloc::vec;
@@ -33,12 +30,22 @@ use nk_security::ci::{
 };
 
 pub(super) static GROUP: Group = Group {
-    names: &["ci.verify"],
-    run,
+    names: &["ci.verify", "ci.verify.test-signed"],
+    run: run_core,
     manual: true,
 };
 
-pub(super) static GROUPS: &[&Group] = &[&GROUP];
+pub(super) static GROUP_X64: Group = Group {
+    names: &[
+        "ci.verify.x64",
+        "ci.verify.ms-driver",
+        "ci.verify.x64.test-signed",
+    ],
+    run: run_with_ms_driver,
+    manual: true,
+};
+
+pub(super) static GROUPS: &[&Group] = &[&GROUP, &GROUP_X64];
 
 fn build_efi_sha256_list(hash: &[u8; 32]) -> Vec<u8> {
     let sig_size = (16 + 32) as u32;
@@ -94,8 +101,8 @@ fn synthetic_native_pe32_plus() -> Vec<u8> {
     pe
 }
 
-fn verify_ci() -> Result<(), &'static str> {
-    if !ci::is_enforced() {
+fn verify_ci_core() -> Result<(), &'static str> {
+    if (ci::code_integrity_options() & CODEINTEGRITY_OPTION_ENABLED) == 0 {
         return Err("ci.verify expects ci=enforce (or SecureBoot=1)");
     }
 
@@ -156,16 +163,12 @@ fn verify_ci() -> Result<(), &'static str> {
     }
 
     // 3. Synthetic unsigned PE: strict rejects Unsigned, loader::load rejects
-    //    STATUS_INVALID_IMAGE_HASH, UEFI db SHA-256 allows, dbx revokes.
+    //    STATUS_INVALID_IMAGE_HASH, UEFI db SHA-256 is ignored under Strict
+    //    and allowed under UefiSecureBoot, and dbx revokes.
     let unsigned_pe = synthetic_native_pe32_plus();
     let store = ci::trust_store();
     if verify_pe_image(&unsigned_pe, &store, CiPolicy::Strict) != Err(CiError::Unsigned) {
         return Err("unsigned PE was not rejected as Unsigned");
-    }
-    if validate_image_header(&unsigned_pe) != Err(STATUS_INVALID_IMAGE_HASH)
-        || validate_image_data(&unsigned_pe) != Err(STATUS_INVALID_IMAGE_HASH)
-    {
-        return Err("validate_image_header/data did not reject unsigned PE");
     }
     match loader::load("ci_unsigned.sys", &unsigned_pe) {
         Err(ref e @ LoadError::CodeIntegrity(CiError::Unsigned))
@@ -203,71 +206,89 @@ fn verify_ci() -> Result<(), &'static str> {
     {
         return Err("UEFI dbx SHA-256 revocation did not override db allowlist");
     }
-
-    // 4. If a real Microsoft-signed driver is present in boot modules (e.g.
-    //    `acpi.sys` or `fastfat.sys` on x86-64), verify live Authenticode
-    //    verification, 1-bit tamper rejection, and dbx revocation!
-    let mut verified_ms_driver = false;
-    for candidate in ["acpi.sys", "fastfat.sys", "disk.sys", "cng.sys"] {
-        if let Some(bytes) = loader::boot_file(candidate) {
-            let v = verify_pe_image(bytes, &store, CiPolicy::Strict)
-                .map_err(|_| "real Microsoft-signed driver failed strict CI")?;
-            if v.by != VerifiedBy::MicrosoftRoot {
-                return Err("real Microsoft-signed driver not verified via MicrosoftRoot");
-            }
-            if validate_image_header(bytes) != Ok(SE_SIGNING_LEVEL_MICROSOFT) {
-                return Err("validate_image_header did not return SE_SIGNING_LEVEL_MICROSOFT");
-            }
-            // Flip 1 bit in PE code -> MUST fail DigestMismatch and STATUS_INVALID_IMAGE_HASH.
-            let mut tampered = bytes.to_vec();
-            if tampered.len() > 0x1000 {
-                tampered[0x1000] ^= 0x01;
-                if verify_pe_image(&tampered, &store, CiPolicy::Strict)
-                    != Err(CiError::DigestMismatch)
-                {
-                    return Err("tampered Microsoft driver was not rejected with DigestMismatch");
-                }
-                if validate_image_data(&tampered) != Err(STATUS_INVALID_IMAGE_HASH) {
-                    return Err("validate_image_data did not reject tampered driver");
-                }
-            }
-            // Revoking the driver's Authenticode hash in dbx overrides valid MS signature.
-            let dbx = build_efi_sha256_list(&v.pe_sha256);
-            let revoked_store = TrustStore {
-                builtin_roots: store.builtin_roots,
-                uefi_db: store.uefi_db,
-                uefi_dbx: &dbx,
-            };
-            if verify_pe_image(bytes, &revoked_store, CiPolicy::Strict) != Err(CiError::Revoked) {
-                return Err("dbx revocation did not override Microsoft-signed driver");
-            }
-            verified_ms_driver = true;
-            break;
-        }
-    }
-
-    // 5. If a WDK test-signed driver (`echo.sys`) is present, verify strict
-    //    `loader::load` rejects it with `STATUS_INVALID_IMAGE_HASH` (`UntrustedChain`).
-    if let Some(echo_bytes) = loader::boot_file("echo.sys") {
-        match loader::load("ci_echo_test.sys", echo_bytes) {
-            Err(ref e @ LoadError::CodeIntegrity(CiError::UntrustedChain))
-                if e.status() == STATUS_INVALID_IMAGE_HASH => {}
-            _ => {
-                return Err(
-                    "loader::load did not reject WDK test-signed echo.sys under ci=enforce",
-                );
-            }
-        }
-    }
-
-    if verified_ms_driver {
-        kprintln!("ci.verify: enforced + MS-signed driver verified + tamper/dbx/unsigned rejected");
-    } else {
-        kprintln!("ci.verify: enforced + root/db/dbx/unsigned/test-signed verified");
-    }
     Ok(())
 }
 
-fn run(r: &mut Report, _info: &BootInfo) {
-    r.check("ci.verify", verify_ci);
+fn verify_ms_driver(r: &mut Report) {
+    let store = ci::trust_store();
+    let Some((name, bytes)) = ["acpi.sys", "fastfat.sys", "disk.sys", "cng.sys"]
+        .into_iter()
+        .find_map(|n| loader::boot_file(n).map(|b| (n, b)))
+    else {
+        r.skip(
+            "ci.verify.ms-driver",
+            format_args!("no Microsoft-signed boot driver fixture staged"),
+        );
+        return;
+    };
+
+    let res = (|| -> Result<(), &'static str> {
+        let v = verify_pe_image(bytes, &store, CiPolicy::Strict)
+            .map_err(|_| "real Microsoft-signed driver failed strict CI")?;
+        if v.by != VerifiedBy::MicrosoftRoot {
+            return Err("real Microsoft-signed driver not verified via MicrosoftRoot");
+        }
+        // Flip 1 bit in PE code -> MUST fail DigestMismatch.
+        let mut tampered = bytes.to_vec();
+        if tampered.len() > 0x1000 {
+            tampered[0x1000] ^= 0x01;
+            if verify_pe_image(&tampered, &store, CiPolicy::Strict) != Err(CiError::DigestMismatch)
+            {
+                return Err("tampered Microsoft driver was not rejected with DigestMismatch");
+            }
+        }
+        // Revoking the driver's Authenticode hash in dbx overrides valid MS signature.
+        let dbx = build_efi_sha256_list(&v.pe_sha256);
+        let revoked_store = TrustStore {
+            builtin_roots: store.builtin_roots,
+            uefi_db: store.uefi_db,
+            uefi_dbx: &dbx,
+        };
+        if verify_pe_image(bytes, &revoked_store, CiPolicy::Strict) != Err(CiError::Revoked) {
+            return Err("dbx image-hash revocation did not override Microsoft-signed driver");
+        }
+        Ok(())
+    })();
+    match res {
+        Ok(()) => r.ok_with("ci.verify.ms-driver", format_args!("verified {name}")),
+        Err(why) => r.fail("ci.verify.ms-driver", format_args!("{why}")),
+    }
+}
+
+fn verify_test_signed(r: &mut Report, verdict: &str) {
+    let Some((name, bytes)) = ["sioctl.sys", "cancel.sys", "kmdf-echo.sys"]
+        .into_iter()
+        .find_map(|n| loader::boot_file(n).map(|b| (n, b)))
+    else {
+        r.skip(
+            verdict,
+            format_args!("no WDK test-signed fixture staged (sioctl.sys/cancel.sys)"),
+        );
+        return;
+    };
+    match loader::load("ci_test_signed.sys", bytes) {
+        Err(ref e @ LoadError::CodeIntegrity(CiError::UntrustedChain))
+            if e.status() == STATUS_INVALID_IMAGE_HASH =>
+        {
+            r.ok_with(
+                verdict,
+                format_args!("rejected {name} with STATUS_INVALID_IMAGE_HASH"),
+            );
+        }
+        _ => r.fail(
+            verdict,
+            format_args!("loader::load did not reject WDK test-signed {name} under ci=enforce"),
+        ),
+    }
+}
+
+fn run_core(r: &mut Report, _info: &BootInfo) {
+    r.check("ci.verify", verify_ci_core);
+    verify_test_signed(r, "ci.verify.test-signed");
+}
+
+fn run_with_ms_driver(r: &mut Report, _info: &BootInfo) {
+    r.check("ci.verify.x64", verify_ci_core);
+    verify_ms_driver(r);
+    verify_test_signed(r, "ci.verify.x64.test-signed");
 }

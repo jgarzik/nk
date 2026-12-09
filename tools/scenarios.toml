@@ -2343,7 +2343,7 @@ match = "0x000000C2 BAD_POOL_CALLER"
 [x86_64-ci]
 arch = "x86_64"
 tier = "gate"
-cmdline = "test=ci.verify ci=enforce"
+cmdline = "test=ci.verify.x64 ci=enforce"
 paths = [
     "boot/efi.rs",
     "boot/main.rs",

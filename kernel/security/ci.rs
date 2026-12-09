@@ -2,33 +2,20 @@
 //!
 //! Pure cryptographic and format verification lives in `nk_security::ci`
 //! (host-tested, zero-dep, zero-alloc, totality-linted). This module owns the
-//! immutable boot-captured CI policy and UEFI `db`/`dbx` snapshots, enforces
-//! driver Authenticode signatures at `kernel/loader` load time, and answers
-//! `SystemCodeIntegrityInformation` (`0x67`), `SystemSecureBootInformation`
-//! (`0x91`), and `validate_image_header` / `validate_image_data`.
+//! immutable boot-captured CI policy, enforces driver Authenticode signatures
+//! at `kernel/loader` load time, and answers `SystemCodeIntegrityInformation`
+//! (`0x67`) and `SystemSecureBootInformation` (`0x91`).
 
 #![deny(unsafe_code)]
 
 use nk_bootinfo::BootInfo;
 use nk_kcore::BootOnce;
-use nk_ntabi::status::{NTSTATUS, STATUS_INVALID_IMAGE_HASH};
-use nk_security::ci::{
-    CiError, CiPolicy, TrustStore, Verification, VerifiedBy, verify_efi_signature_list,
-    verify_pe_image,
-};
+use nk_security::ci::{CiError, CiPolicy, TrustStore, verify_efi_signature_list, verify_pe_image};
 
 /// `CODEINTEGRITY_OPTION_ENABLED` (Windows `SYSTEM_CODEINTEGRITY_INFORMATION`).
 pub(crate) const CODEINTEGRITY_OPTION_ENABLED: u32 = 0x0000_0001;
 /// `CODEINTEGRITY_OPTION_TESTSIGN` (Windows `SYSTEM_CODEINTEGRITY_INFORMATION`).
 pub(crate) const CODEINTEGRITY_OPTION_TESTSIGN: u32 = 0x0000_0002;
-
-/// Windows `SE_SIGNING_LEVEL_*` constants.
-#[allow(dead_code)]
-pub(crate) const SE_SIGNING_LEVEL_UNSIGNED: u8 = 0x01;
-#[allow(dead_code)]
-pub(crate) const SE_SIGNING_LEVEL_AUTHENTICODE: u8 = 0x04;
-#[allow(dead_code)]
-pub(crate) const SE_SIGNING_LEVEL_MICROSOFT: u8 = 0x08;
 
 /// Immutable boot-time Code Integrity and UEFI Secure Boot configuration.
 struct CiState {
@@ -100,13 +87,6 @@ pub(crate) fn init(info: &'static BootInfo) {
 
 fn state() -> Option<&'static CiState> {
     STATE.try_get()
-}
-
-/// True when strict Code Integrity enforcement is active (`SecureBoot == 1` or
-/// `ci=enforce`).
-#[allow(dead_code)]
-pub(crate) fn is_enforced() -> bool {
-    state().is_some_and(|s| s.enforced)
 }
 
 /// Active `CodeIntegrityOptions` bitmask for `SystemCodeIntegrityInformation`
@@ -183,43 +163,4 @@ pub(crate) fn enforce_driver_image(name: &str, image: &[u8]) -> Result<(), CiErr
             Err(err)
         }
     }
-}
-
-#[allow(dead_code)]
-fn signing_level_of(v: Verification) -> u8 {
-    match v.by {
-        VerifiedBy::MicrosoftRoot => SE_SIGNING_LEVEL_MICROSOFT,
-        VerifiedBy::UefiDbAnchor | VerifiedBy::UefiDbHash | VerifiedBy::TestSigned => {
-            SE_SIGNING_LEVEL_AUTHENTICODE
-        }
-    }
-}
-
-/// Validate a PE image header and embedded Authenticode signature
-/// (`SeValidateImageHeader` semantics), returning the resulting
-/// `SE_SIGNING_LEVEL_*` or `STATUS_INVALID_IMAGE_HASH`.
-#[allow(dead_code)]
-pub(crate) fn validate_image_header(image: &[u8]) -> Result<u8, NTSTATUS> {
-    let Some(s) = state() else {
-        return Err(STATUS_INVALID_IMAGE_HASH);
-    };
-    let ci_active = s.enforced || s.test_signing;
-    if ci_active && s.secure_boot_enabled && s.dbx_failed {
-        return Err(STATUS_INVALID_IMAGE_HASH);
-    }
-    let store = trust_store();
-    let policy = active_policy(s);
-    match verify_pe_image(image, &store, policy) {
-        Ok(v) => Ok(signing_level_of(v)),
-        Err(CiError::Revoked) => Err(STATUS_INVALID_IMAGE_HASH),
-        Err(_) if !ci_active => Ok(SE_SIGNING_LEVEL_UNSIGNED),
-        Err(_) => Err(STATUS_INVALID_IMAGE_HASH),
-    }
-}
-
-/// Validate full PE image data integrity (`SeValidateImageData` semantics),
-/// returning the resulting `SE_SIGNING_LEVEL_*` or `STATUS_INVALID_IMAGE_HASH`.
-#[allow(dead_code)]
-pub(crate) fn validate_image_data(image: &[u8]) -> Result<u8, NTSTATUS> {
-    validate_image_header(image)
 }
