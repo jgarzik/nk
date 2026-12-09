@@ -334,6 +334,7 @@ pub fn place_preemptive_set(
     priority: u8,
     cpu_state: impl Fn(usize) -> (bool, u8),
 ) -> usize {
+    let ideal = ideal_within_set(allowed, ideal);
     let (ideal_idle, ideal_prio) = cpu_state(ideal);
     if ideal_idle {
         return ideal;
@@ -714,6 +715,9 @@ mod tests {
             place_preemptive_set(&high_set, 64, 10, |c| (c == 66, 12)),
             66
         );
+        // Out-of-affinity ideal (CPU 0 in Group 0) is clamped into `high_set`
+        // even when CPU 0 is idle and all `high_set` CPUs are busy.
+        assert_eq!(place_preemptive_set(&high_set, 0, 10, |c| (c == 0, 12)), 67);
         assert_eq!(idle_to_wake_set(&high_set, 64, |c| c == 67), Some(67));
     }
 }

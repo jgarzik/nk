@@ -155,7 +155,7 @@ pub(in crate::memory) fn alloc_va(pages: usize) -> Option<u64> {
 /// Automatically unmaps all mapped pages (with TLB shootdown) and — for dynamic
 /// reservations — returns the VA range to `free_va` on [`Drop`] unless
 /// ownership is explicitly transferred via [`Self::into_raw`] or
-/// [`Self::unmap_only`].
+/// [`Self::unmap_keep_va`].
 ///
 /// # Invariants
 /// - `va` is page-aligned and covers `pages` pages.
@@ -193,26 +193,30 @@ impl KernelMapping {
     }
 
     /// Map `pages` contiguous pages at fixed virtual address `va` to `pa` with
-    /// protection `prot`. On [`Drop`], the pages are unmapped without freeing
-    /// `va` from the dynamic VA allocator.
+    /// protection `prot`. On failure, only pages installed by this call are
+    /// rolled back (pre-existing PTEs at `va` are never unmapped). On [`Drop`],
+    /// the pages are unmapped without freeing `va` from the dynamic VA allocator.
     pub(crate) fn map_fixed_at(
         va: u64,
         pa: Pa,
         pages: usize,
         prot: Prot,
     ) -> Result<Self, MapError> {
+        if !va.is_multiple_of(PAGE_SIZE as u64) || !pa.raw().is_multiple_of(PAGE_SIZE as u64) {
+            return Err(MapError::Unaligned);
+        }
         let mut guard = Self {
             va,
             pages,
-            mapped_pages: pages,
+            mapped_pages: 0,
             dynamic_va: false,
         };
-        if let Err(err) = map(va, pa, pages, prot) {
-            // `Drop` unmaps any partially installed PTEs cleanly.
-            drop(guard);
-            return Err(err);
+        for i in 0..pages {
+            let page_pa = pa
+                .checked_add((i as u64).saturating_mul(PAGE_SIZE as u64))
+                .ok_or(MapError::Unaligned)?;
+            guard.map_page(i, page_pa, prot)?;
         }
-        guard.mapped_pages = pages;
         Ok(guard)
     }
 

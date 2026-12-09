@@ -685,19 +685,21 @@ pub(crate) fn set_information_thread(
             let cpu = information.read::<u32>()?;
             with_thread::<thread::ThreadSetInformation>(rq, thread_handle, |thread| {
                 let topo = crate::kcore::smp::topology();
-                let group = thread.affinity().group;
-                let max_in_group = u32::from(topo.group_size(group));
+                let ga = thread.affinity();
+                let max_in_group = u32::from(topo.group_size(ga.group));
                 if cpu == 64 {
                     return STATUS_SUCCESS;
                 }
                 let Ok(num) = u8::try_from(cpu) else {
                     return STATUS_INVALID_PARAMETER;
                 };
-                if cpu >= max_in_group {
+                if cpu >= max_in_group || (ga.mask & (1u64 << num)) == 0 {
                     return STATUS_INVALID_PARAMETER;
                 }
-                let flat = topo.index_from_number(group, num, 0);
-                if flat == nk_kcore::topology::INVALID_INDEX {
+                let flat = topo.index_from_number(ga.group, num, 0);
+                if flat == nk_kcore::topology::INVALID_INDEX
+                    || !crate::kcore::smp::is_online(flat as usize)
+                {
                     return STATUS_INVALID_PARAMETER;
                 }
                 let _ = thread.set_ideal_processor(flat);
@@ -731,6 +733,10 @@ pub(crate) fn set_information_thread(
                 return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
             }
             with_thread::<thread::ThreadSetInformation>(rq, thread_handle, |thread| {
+                let ga = thread.affinity();
+                if group != ga.group || cpu >= 64 || (ga.mask & (1u64 << cpu)) == 0 {
+                    return STATUS_INVALID_PARAMETER;
+                }
                 let _ = thread.set_ideal_processor(flat);
                 STATUS_SUCCESS
             })

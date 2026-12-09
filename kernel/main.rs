@@ -241,10 +241,11 @@ extern "C" fn on_kernel_stack(info: &'static BootInfo) -> ! {
             kprintln!("ke: {running} processors running");
         }
         Err(why) => {
-            // Non-fatal BSP-only fallback: keep booting on processor 0
-            // if secondary processor bring-up fails on unusual hardware.
-            kcore::time::update_processor_count(1);
-            kprintln!("ke: SMP bring-up failed ({why}); continuing BSP-only");
+            // Non-fatal fallback: keep booting with whichever processors came
+            // online if secondary processor bring-up fails on unusual hardware.
+            let running = kcore::smp::online_count();
+            kcore::time::update_processor_count(running);
+            kprintln!("ke: SMP bring-up failed ({why}); continuing with {running} processor(s)");
         }
     }
     // The rest runs in a thread, at PASSIVE_LEVEL, as drivers expect of

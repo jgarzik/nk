@@ -10,6 +10,7 @@
 //! logical processor is a core of its own in a package of its own, all
 //! of one efficiency class, and no cache is known.
 
+use core::sync::atomic::{AtomicU32, Ordering};
 use nk_ntabi::interrupt::GROUP_AFFINITY;
 use nk_ntabi::ke::MAXIMUM_GROUPS;
 use nk_ntabi::status::{
@@ -310,6 +311,66 @@ impl GroupAffinity {
     }
 }
 
+/// Four-byte lock-free sequence counter for tear-free reads of multi-field
+/// atomic records (such as `KTHREAD.Affinity.{Group, Mask}`).
+///
+/// Readers (`read`) never take a spinlock and are safe at any IRQL; writers
+/// (`write`) must be externally serialized (e.g., under the owning object's
+/// `ObjectLock`). The protected fields themselves must be accessed via
+/// atomic `Release` stores in `write` and atomic `Acquire` loads in `read`.
+pub struct AffinitySeq {
+    seq: AtomicU32,
+}
+
+impl AffinitySeq {
+    /// Create a sequence counter at even generation `0`.
+    #[inline]
+    pub const fn new() -> Self {
+        Self {
+            seq: AtomicU32::new(0),
+        }
+    }
+
+    /// Execute `read_fields` repeatedly until a consistent even-generation
+    /// snapshot is observed.
+    #[inline]
+    pub fn read<T>(&self, mut read_fields: impl FnMut() -> T) -> T {
+        loop {
+            let s1 = self.seq.load(Ordering::Acquire);
+            if s1 & 1 != 0 {
+                core::hint::spin_loop();
+                continue;
+            }
+            let value = read_fields();
+            let s2 = self.seq.load(Ordering::Acquire);
+            if s1 == s2 {
+                return value;
+            }
+            core::hint::spin_loop();
+        }
+    }
+
+    /// Bracket an externally serialized multi-field atomic update between an
+    /// odd transition (`AcqRel`) and the next even generation (`Release`).
+    #[inline]
+    pub fn write(&self, write_fields: impl FnOnce()) {
+        let prev = self.seq.fetch_add(1, Ordering::AcqRel);
+        debug_assert!(
+            prev & 1 == 0,
+            "AffinitySeq::write requires serialized writers"
+        );
+        write_fields();
+        self.seq.store(prev.wrapping_add(2), Ordering::Release);
+    }
+}
+
+impl Default for AffinitySeq {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Static Windows processor-group assignment computed once at boot from
 /// `(total_cpus, max_group_size)`.
 ///
@@ -577,6 +638,18 @@ pub fn relationships_multi(
             write(offset, &record);
         }
     };
+    let single_group = match processor {
+        Some(index) => {
+            if !online.contains(index as usize) {
+                return (STATUS_UNSUCCESSFUL, 0);
+            }
+            let Some((g, _)) = topology.number_from_index(index) else {
+                return (STATUS_UNSUCCESSFUL, 0);
+            };
+            Some(g)
+        }
+        None => None,
+    };
     let about = match processor {
         Some(index) => CpuSet::single(index as usize),
         None => *online,
@@ -610,8 +683,6 @@ pub fn relationships_multi(
         }
     }
     if wants(RELATION_NUMA_NODE) {
-        let single_group =
-            processor.and_then(|idx| topology.number_from_index(idx).map(|(g, _)| g));
         for g in 0..topology.group_count() {
             if let Some(only) = single_group
                 && only != g
@@ -632,35 +703,40 @@ pub fn relationships_multi(
         }
     }
     if relationship == RELATION_GROUP || relationship == RELATION_ALL && processor.is_none() {
-        let gcount = topology.group_count() as usize;
         let mut infos = [PROCESSOR_GROUP_INFO {
             MaximumProcessorCount: 0,
             ActiveProcessorCount: 0,
             Reserved: [0; 38],
             ActiveProcessorMask: 0,
         }; MAXIMUM_GROUPS];
-        for (g, slot) in infos.iter_mut().enumerate().take(gcount) {
-            let g_u16 = g as u16;
-            let mask = topology.group_affinity(g_u16, online);
-            *slot = PROCESSOR_GROUP_INFO {
-                MaximumProcessorCount: topology.group_size(g_u16),
+        let mut active_groups = 0usize;
+        for g in 0..topology.group_count() {
+            let mask = topology.group_affinity(g, online);
+            if mask == 0 {
+                continue;
+            }
+            infos[active_groups] = PROCESSOR_GROUP_INFO {
+                MaximumProcessorCount: topology.group_size(g),
                 ActiveProcessorCount: mask.count_ones() as u8,
                 Reserved: [0; 38],
                 ActiveProcessorMask: mask as usize,
             };
+            active_groups += 1;
         }
-        let total_size =
-            size_of::<GROUP_RELATIONSHIP_HEADER>() + gcount * size_of::<PROCESSOR_GROUP_INFO>();
-        add(MultiRecord::Group {
-            header: GROUP_RELATIONSHIP_HEADER {
-                Relationship: RELATION_GROUP,
-                Size: total_size as u32,
-                MaximumGroupCount: topology.group_count(),
-                ActiveGroupCount: topology.group_count(),
-                Reserved: [0; 20],
-            },
-            infos: &infos[..gcount],
-        });
+        if active_groups > 0 {
+            let total_size = size_of::<GROUP_RELATIONSHIP_HEADER>()
+                + active_groups * size_of::<PROCESSOR_GROUP_INFO>();
+            add(MultiRecord::Group {
+                header: GROUP_RELATIONSHIP_HEADER {
+                    Relationship: RELATION_GROUP,
+                    Size: total_size as u32,
+                    MaximumGroupCount: topology.group_count(),
+                    ActiveGroupCount: active_groups as u16,
+                    Reserved: [0; 20],
+                },
+                infos: &infos[..active_groups],
+            });
+        }
     }
     if status == STATUS_SUCCESS && needed == 0 {
         status = STATUS_UNSUCCESSFUL;
@@ -1202,5 +1278,72 @@ mod tests {
         assert_eq!(node_affinity(0, 0b1011), (0b1011, 3));
         assert_eq!(node_affinity(1, 0b1011), (0, 0));
         assert_eq!(node_affinity(0, u64::MAX), (u64::MAX, 64));
+    }
+
+    #[test]
+    fn affinity_seq_reads_and_writes_pairs_cleanly() {
+        use core::sync::atomic::{AtomicU16, AtomicU64};
+        let seq = AffinitySeq::new();
+        let group = AtomicU16::new(0);
+        let mask = AtomicU64::new(0b11);
+        let read = || {
+            seq.read(|| {
+                let g = group.load(Ordering::Acquire);
+                let m = mask.load(Ordering::Acquire);
+                GroupAffinity::new(g, m)
+            })
+        };
+        assert_eq!(read(), GroupAffinity::new(0, 0b11));
+        seq.write(|| {
+            group.store(3, Ordering::Release);
+            mask.store(0xA5A5_0001, Ordering::Release);
+        });
+        assert_eq!(read(), GroupAffinity::new(3, 0xA5A5_0001));
+        seq.write(|| {
+            group.store(19, Ordering::Release);
+            mask.store(1u64 << 63, Ordering::Release);
+        });
+        assert_eq!(read(), GroupAffinity::new(19, 1u64 << 63));
+    }
+
+    #[test]
+    fn relationships_multi_rejects_offline_processor_and_tracks_partial_groups() {
+        let topo = GroupTopology::new(4, 2); // 2 groups: {0,1} and {2,3}
+        // Only Group 0's CPUs are online (Group 1 failed AP bring-up).
+        let online = CpuSet::all_up_to(2);
+
+        // Querying an offline or out-of-range processor must fail cleanly without emitting NUMA records.
+        let mut emitted = 0usize;
+        assert_eq!(
+            relationships_multi(&topo, &online, Some(2), RELATION_ALL, 512, |_, _| {
+                emitted += 1
+            }),
+            (STATUS_UNSUCCESSFUL, 0)
+        );
+        assert_eq!(
+            relationships_multi(&topo, &online, Some(99), RELATION_NUMA_NODE, 512, |_, _| {
+                emitted += 1
+            }),
+            (STATUS_UNSUCCESSFUL, 0)
+        );
+        assert_eq!(emitted, 0);
+
+        // RELATION_GROUP must report MaximumGroupCount = 2, ActiveGroupCount = 1, and only Group 0's slot.
+        let mut got_group = None;
+        let (st, len) =
+            relationships_multi(&topo, &online, None, RELATION_GROUP, 512, |off, rec| {
+                if let MultiRecord::Group { header, infos } = rec {
+                    got_group = Some((
+                        off,
+                        header.MaximumGroupCount,
+                        header.ActiveGroupCount,
+                        infos.len(),
+                    ));
+                }
+            });
+        assert_eq!(st, STATUS_SUCCESS);
+        // Header (0x20) + 1 active PROCESSOR_GROUP_INFO (0x30) = 0x50.
+        assert_eq!(len, 0x50);
+        assert_eq!(got_group, Some((0, 2, 1, 1)));
     }
 }

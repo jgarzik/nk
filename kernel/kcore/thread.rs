@@ -210,6 +210,9 @@ pub(crate) struct Thread {
     /// initialized to `ES_CONTINUOUS` (`0x8000_0000`), accessed exclusively by
     /// the running thread itself.
     execution_state: nk_kcore::OwnerCell<u32, CurrentThread>,
+    /// Lock-free sequence counter bracketing `KTHREAD.Affinity.{Group, Mask}`
+    /// updates under `ObjectLock` so readers at any IRQL observe tear-free pairs.
+    affinity_seq: nk_kcore::topology::AffinitySeq,
     /// Per-thread LIFO stack of `APC_LEVEL` `ke::irql::Raised` guards (such as
     /// `FastMutexGuard`), which remain thread-affine across CPU migration.
     apc_irql_stack: core::cell::UnsafeCell<nk_kcore::IrqlStack<16>>,
@@ -255,14 +258,14 @@ pub(crate) struct Thread {
 // creation (`entry`, `argument`, `idle`, `counted`), a lock/atomic/
 // `LockedCell`/`PeekPtr` (`wait`, `queue`, `thread_name`, `ready_since`, `apc`,
 // `irp_lock`, `queued_on`, `object_state`, `swap_busy`, `quantum_reset`,
-// `queued_at`, `terminating`), owned exclusively by the `WaitClaim` waker
-// (`wake_link`), immutable while runnable and taken once at burial or discard
-// (`stack`), or accessed strictly by the running thread itself (and read once
-// by `after_switch` after `STATE == TERMINATED` and `swap_busy == false`:
-// `segments_state`, `active_ef`, `callback_frame`, `pending_cb_return`,
-// `held_passive_ranks`, `live_guards`, `unwind_covered`, `open_packet_head`,
-// `shadow_pin_head`, `execution_state`, `quantum`, `force_iret`,
-// `apc_irql_stack`).
+// `queued_at`, `terminating`, `affinity_seq`), owned exclusively by the
+// `WaitClaim` waker (`wake_link`), immutable while runnable and taken once at
+// burial or discard (`stack`), or accessed strictly by the running thread
+// itself (and read once by `after_switch` after `STATE == TERMINATED` and
+// `swap_busy == false`: `segments_state`, `active_ef`, `callback_frame`,
+// `pending_cb_return`, `held_passive_ranks`, `live_guards`, `unwind_covered`,
+// `open_packet_head`, `shadow_pin_head`, `execution_state`, `quantum`,
+// `force_iret`, `apc_irql_stack`).
 unsafe impl Send for Thread {}
 // SAFETY: per-field justification above; `&Thread` exposes only synchronized or
 // current-thread-verified operations.
@@ -449,22 +452,28 @@ impl Thread {
     /// Read `KTHREAD.Affinity` (`Mask` and `Group`) atomically.
     #[inline]
     pub(crate) fn affinity(&self) -> GroupAffinity {
-        let mask = self
-            .atomic_u64(layout::field::AFFINITY)
-            .load(Ordering::Acquire);
-        let group = self
-            .atomic_u16(layout::field::AFFINITY_GROUP)
-            .load(Ordering::Acquire);
-        GroupAffinity::new(group, mask)
+        self.affinity_seq.read(|| {
+            let group = self
+                .atomic_u16(layout::field::AFFINITY_GROUP)
+                .load(Ordering::Acquire);
+            let mask = self
+                .atomic_u64(layout::field::AFFINITY)
+                .load(Ordering::Acquire);
+            GroupAffinity::new(group, mask)
+        })
     }
 
-    /// Write `KTHREAD.Affinity` (`Group` and `Mask`).
+    /// Write `KTHREAD.Affinity` (`Group` and `Mask`) under the tear-free
+    /// sequence counter. Callers must hold this thread's `ObjectLock` (or hold
+    /// exclusive ownership prior to publication).
     #[inline]
     fn set_affinity_fields(&self, ga: GroupAffinity) {
-        self.atomic_u16(layout::field::AFFINITY_GROUP)
-            .store(ga.group, Ordering::Release);
-        self.atomic_u64(layout::field::AFFINITY)
-            .store(ga.mask, Ordering::Release);
+        self.affinity_seq.write(|| {
+            self.atomic_u16(layout::field::AFFINITY_GROUP)
+                .store(ga.group, Ordering::Release);
+            self.atomic_u64(layout::field::AFFINITY)
+                .store(ga.mask, Ordering::Release);
+        });
     }
 
     /// Read `KTHREAD.UserAffinity` (`Mask` and `Group`) atomically.
@@ -534,27 +543,32 @@ impl Thread {
             return Err(nk_ntabi::status::STATUS_INVALID_PARAMETER);
         };
         let allowed = topo.expand_group_affinity(clamped);
-        let new_ideal = u32::try_from(sched::ideal_within_set(
-            &allowed,
-            self.ideal_processor() as usize,
-        ))
-        .unwrap_or(0);
-        let (ideal_g, ideal_n) = topo
-            .number_from_index(new_ideal)
-            .unwrap_or((clamped.group, 0));
-        self.set_user_affinity_fields(clamped);
-        self.set_user_ideal_processor_number(ideal_g, ideal_n);
-        let sys_active = self.misc_flags().load(Ordering::Acquire)
-            & layout::MISC_FLAG_SYSTEM_AFFINITY_ACTIVE
-            != 0;
-        if !sys_active {
-            if core::ptr::eq(self, current()) {
-                let old = hold_processor("NtSetInformationThread(ThreadGroupInformation)");
-                set_affinity(clamped, Some(new_ideal), old);
-            } else {
+        let is_self = core::ptr::eq(self, current());
+        let old = is_self.then(|| hold_processor("NtSetInformationThread(ThreadGroupInformation)"));
+        let updated_active = self.with_object_state(|_| {
+            let new_ideal = u32::try_from(sched::ideal_within_set(
+                &allowed,
+                self.ideal_processor() as usize,
+            ))
+            .unwrap_or(0);
+            let (ideal_g, ideal_n) = topo
+                .number_from_index(new_ideal)
+                .unwrap_or((clamped.group, 0));
+            self.set_user_affinity_fields(clamped);
+            self.set_user_ideal_processor_number(ideal_g, ideal_n);
+            let sys_active = self.misc_flags().load(Ordering::Acquire)
+                & layout::MISC_FLAG_SYSTEM_AFFINITY_ACTIVE
+                != 0;
+            if !sys_active {
                 self.set_affinity_fields(clamped);
                 let _ = self.set_ideal_processor(new_ideal);
+                true
+            } else {
+                false
             }
+        });
+        if let Some(old) = old {
+            finish_affinity_change(updated_active.then(|| self.affinity()), old);
         }
         Ok(())
     }
@@ -1781,6 +1795,7 @@ fn allocate(
             wait: WaitRegister::new(),
             queued_on: AtomicU32::new(0),
             execution_state: nk_kcore::OwnerCell::new(0x8000_0000),
+            affinity_seq: nk_kcore::topology::AffinitySeq::new(),
             object_state: core::cell::UnsafeCell::new(ThreadObjectState::new()),
             swap_busy: AtomicBool::new(false),
             idle,
@@ -3397,45 +3412,33 @@ fn hold_processor(what: &str) -> u8 {
     old
 }
 
-/// Give the calling thread the affinity `affinity`, of running
-/// processors and not empty, and `ideal` as its ideal processor, or one
-/// its affinity allows if `None`; then go back to IRQL `old`. Called at
-/// `DISPATCH_LEVEL`.
+/// Migrate the calling thread if `affinity` is `Some` and no longer allows its
+/// current processor, then restore IRQL `old`. Called at `DISPATCH_LEVEL` with
+/// no dispatcher `ObjectLock` held.
 ///
 /// If the thread is on a processor the affinity does not allow, it
 /// moves: before this returns if `old` is below `DISPATCH_LEVEL`,
 /// otherwise as soon as its IRQL falls below that, as on Windows.
-fn set_affinity(affinity: GroupAffinity, ideal: Option<u32>, old: u8) {
-    let me = current();
-    // SAFETY: `me` is the running thread.
-    let me_ref = unsafe { &*me };
-    let allowed = super::smp::topology().expand_group_affinity(affinity);
-    let ideal = ideal.unwrap_or_else(|| {
-        u32::try_from(sched::ideal_within_set(
-            &allowed,
-            me_ref.ideal_processor() as usize,
-        ))
-        .unwrap_or(u32::MAX)
-    });
-    me_ref.set_affinity_fields(affinity);
-    let _ = me_ref.set_ideal_processor(ideal);
-    let my_info = pcr::current_group_info();
-    let allowed_here = affinity.group == u16::from(my_info.group)
-        && (affinity.mask & my_info.group_set_member) != 0;
-    if !allowed_here {
-        if old < irql::DISPATCH_LEVEL {
-            dispatch(Leaving::Yield);
-        } else {
-            // At the end of the DISPATCH-level interrupt, which arrives
-            // when the IRQL allows.
-            arch::percpu()
-                .dispatcher()
-                .switch_wanted
-                .store(true, Ordering::Release);
-            arch::self_interrupt(arch::DPC.0);
+fn finish_affinity_change(affinity: Option<GroupAffinity>, old: u8) {
+    if let Some(affinity) = affinity {
+        let my_info = pcr::current_group_info();
+        let allowed_here = affinity.group == u16::from(my_info.group)
+            && (affinity.mask & my_info.group_set_member) != 0;
+        if !allowed_here {
+            if old < irql::DISPATCH_LEVEL {
+                dispatch(Leaving::Yield);
+            } else {
+                // At the end of the DISPATCH-level interrupt, which arrives
+                // when the IRQL allows.
+                arch::percpu()
+                    .dispatcher()
+                    .switch_wanted
+                    .store(true, Ordering::Release);
+                arch::self_interrupt(arch::DPC.0);
+            }
         }
     }
-    // SAFETY: restoring IRQL saved by `hold_processor` after affinity migration.
+    // SAFETY: restoring IRQL saved by `hold_processor` after affinity transition.
     unsafe { arch::set_irql(old) };
 }
 
@@ -3453,25 +3456,34 @@ pub(crate) fn set_system_group_affinity(given: GROUP_AFFINITY) -> (Option<u64>, 
     let old = hold_processor("KeSetSystemGroupAffinityThread");
     // SAFETY: the running thread.
     let me_ref = unsafe { &*current() };
-    let was_active = me_ref
-        .misc_flags()
-        .fetch_or(layout::MISC_FLAG_SYSTEM_AFFINITY_ACTIVE, Ordering::AcqRel)
-        & layout::MISC_FLAG_SYSTEM_AFFINITY_ACTIVE
-        != 0;
-    let before = if was_active {
-        me_ref.affinity().to_abi()
-    } else {
-        GROUP_AFFINITY {
-            Mask: 0,
-            Group: 0,
-            Reserved: [0; 3],
+    let before = me_ref.with_object_state(|_| {
+        let was_active = me_ref
+            .misc_flags()
+            .fetch_or(layout::MISC_FLAG_SYSTEM_AFFINITY_ACTIVE, Ordering::AcqRel)
+            & layout::MISC_FLAG_SYSTEM_AFFINITY_ACTIVE
+            != 0;
+        let before = if was_active {
+            me_ref.affinity().to_abi()
+        } else {
+            GROUP_AFFINITY {
+                Mask: 0,
+                Group: 0,
+                Reserved: [0; 3],
+            }
+        };
+        if let Some(ga) = new {
+            let allowed = topo.expand_group_affinity(ga);
+            let ideal = u32::try_from(sched::ideal_within_set(
+                &allowed,
+                me_ref.ideal_processor() as usize,
+            ))
+            .unwrap_or(u32::MAX);
+            me_ref.set_affinity_fields(ga);
+            let _ = me_ref.set_ideal_processor(ideal);
         }
-    };
-    match new {
-        Some(ga) => set_affinity(ga, None, old),
-        // SAFETY: restoring IRQL saved by `hold_processor` when affinity did not change.
-        None => unsafe { arch::set_irql(old) },
-    }
+        before
+    });
+    finish_affinity_change(new.map(|_| me_ref.affinity()), old);
     (new.map(|ga| ga.mask), before)
 }
 
@@ -3480,35 +3492,49 @@ pub(crate) fn set_system_group_affinity(given: GROUP_AFFINITY) -> (Option<u64>, 
 pub(crate) fn revert_to_user_group_affinity(given: GROUP_AFFINITY) -> Option<u64> {
     // SAFETY: the running thread.
     let me_ref = unsafe { &*current() };
-    let active =
-        me_ref.misc_flags().load(Ordering::Acquire) & layout::MISC_FLAG_SYSTEM_AFFINITY_ACTIVE != 0;
+    if me_ref.misc_flags().load(Ordering::Acquire) & layout::MISC_FLAG_SYSTEM_AFFINITY_ACTIVE == 0 {
+        return None;
+    }
     let topo = super::smp::topology();
     let online = super::smp::online_set();
-    let revert = sched::revert_group_affinity(
-        active,
-        GroupAffinity::from_abi(given),
-        given.Reserved,
-        &topo,
-        &online,
-    );
-    match revert {
-        sched::GroupRevert::Nothing => None,
-        sched::GroupRevert::ToUser => {
-            let old = hold_processor("KeRevertToUserGroupAffinityThread");
-            me_ref
-                .misc_flags()
-                .fetch_and(!layout::MISC_FLAG_SYSTEM_AFFINITY_ACTIVE, Ordering::AcqRel);
-            let own = me_ref.user_affinity();
-            let ideal = me_ref.user_ideal_processor_index();
-            set_affinity(own, Some(ideal), old);
-            None
+    let old = hold_processor("KeRevertToUserGroupAffinityThread");
+    let (changed, ret) = me_ref.with_object_state(|_| {
+        let active = me_ref.misc_flags().load(Ordering::Acquire)
+            & layout::MISC_FLAG_SYSTEM_AFFINITY_ACTIVE
+            != 0;
+        match sched::revert_group_affinity(
+            active,
+            GroupAffinity::from_abi(given),
+            given.Reserved,
+            &topo,
+            &online,
+        ) {
+            sched::GroupRevert::Nothing => (false, None),
+            sched::GroupRevert::ToUser => {
+                me_ref
+                    .misc_flags()
+                    .fetch_and(!layout::MISC_FLAG_SYSTEM_AFFINITY_ACTIVE, Ordering::AcqRel);
+                let own = me_ref.user_affinity();
+                let ideal = me_ref.user_ideal_processor_index();
+                me_ref.set_affinity_fields(own);
+                let _ = me_ref.set_ideal_processor(ideal);
+                (true, None)
+            }
+            sched::GroupRevert::To(ga) => {
+                let allowed = topo.expand_group_affinity(ga);
+                let ideal = u32::try_from(sched::ideal_within_set(
+                    &allowed,
+                    me_ref.ideal_processor() as usize,
+                ))
+                .unwrap_or(u32::MAX);
+                me_ref.set_affinity_fields(ga);
+                let _ = me_ref.set_ideal_processor(ideal);
+                (true, Some(ga.mask))
+            }
         }
-        sched::GroupRevert::To(ga) => {
-            let old = hold_processor("KeRevertToUserGroupAffinityThread");
-            set_affinity(ga, None, old);
-            Some(ga.mask)
-        }
-    }
+    });
+    finish_affinity_change(changed.then(|| me_ref.affinity()), old);
+    ret
 }
 
 /// [`KeSetSystemAffinityThread`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kesetsystemaffinitythread):
@@ -3539,7 +3565,7 @@ pub(crate) extern "C" fn KeRevertToUserAffinityThread() {
 /// if it was running with its own.
 ///
 /// As the pinned kernel does it: the caller's mask is cut down to the
-/// running processors; an affinity that names none, another group or
+/// running processors; an affinity that names none, an out-of-range group, or
 /// has a reserved field set changes no affinity, but the thread still
 /// counts as in system affinity afterwards.
 ///
@@ -3903,12 +3929,16 @@ pub(crate) unsafe extern "C" fn KeSetIdealProcessorThread(
     // SAFETY: caller guarantees `thread` is a live `Thread`.
     let thread_ref = unsafe { &*thread };
     let topo = super::smp::topology();
-    let group = thread_ref.affinity().group;
+    let ga = thread_ref.affinity();
+    let allowed = topo.expand_group_affinity(ga);
     let target = u8::try_from(processor)
         .ok()
-        .map(|num| topo.index_from_number(group, num, 0))
-        .filter(|&idx| idx != nk_kcore::topology::INVALID_INDEX)
-        .unwrap_or_else(|| topo.group_start(group));
+        .filter(|&num| num < 64 && (ga.mask & (1u64 << num)) != 0)
+        .map(|num| topo.index_from_number(ga.group, num, 0))
+        .filter(|&idx| {
+            idx != nk_kcore::topology::INVALID_INDEX && super::smp::is_online(idx as usize)
+        })
+        .unwrap_or_else(|| u32::try_from(allowed.first().unwrap_or(0)).unwrap_or(0));
     let prev_flat = thread_ref.set_ideal_processor(target);
     let prev_in_group = topo.number_from_index(prev_flat).map_or(0, |(_, n)| n);
     i8::try_from(prev_in_group).unwrap_or(i8::MAX)

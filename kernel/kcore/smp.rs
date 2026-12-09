@@ -155,30 +155,47 @@ pub(crate) fn is_online(number: usize) -> bool {
 /// many are running; a processor that cannot be started is an error.
 pub(crate) fn start_all(info: &BootInfo) -> Result<usize, &'static str> {
     let cpus = platform::get().cpus().len();
-    if cpus > 1 {
-        arch::smp_prepare(info)?;
+    if cpus <= 1 {
+        return Ok(online_count());
     }
+    arch::smp_prepare(info)?;
+    let mut started_ok = Ok(());
     for number in 1..cpus {
         if !arch::cpu_prepare(number) {
-            return Err("no memory for a processor's state");
+            started_ok = Err("no memory for a processor's state");
+            break;
         }
-        super::dpc::prepare_cpu(number)?;
-        let stack = memory::stack::alloc().ok_or("no memory for a processor's stack")?;
+        if let Err(why) = super::dpc::prepare_cpu(number) {
+            started_ok = Err(why);
+            break;
+        }
+        let Some(stack) = memory::stack::alloc() else {
+            started_ok = Err("no memory for a processor's stack");
+            break;
+        };
         let bounds = set_stack(number, stack);
         // SAFETY: `smp_prepare` and `cpu_prepare(number)` succeeded and `bounds` is exclusively owned.
-        unsafe { arch::cpu_start(number, bounds.top) }?;
+        if let Err(why) = unsafe { arch::cpu_start(number, bounds.top) } {
+            started_ok = Err(why);
+            break;
+        }
         let deadline = time::interrupt_time() + START_TIMEOUT;
         while !is_online(number) {
             if time::interrupt_time() > deadline {
                 kprintln!("ke: processor {number} did not start");
-                return Err("a processor did not start");
+                started_ok = Err("a processor did not start");
+                break;
             }
             core::hint::spin_loop();
         }
+        if started_ok.is_err() {
+            break;
+        }
     }
-    if cpus > 1 {
-        arch::smp_finish();
-    }
+    // Always tear down the low-memory SMP trampoline before returning, even on
+    // partial AP bring-up failure.
+    arch::smp_finish();
+    started_ok?;
     Ok(online_count())
 }
 

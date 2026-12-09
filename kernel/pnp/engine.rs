@@ -1445,11 +1445,16 @@ fn translate_interrupt(
     for at in 0..messages {
         let vec = first.vector + at;
         let one = match hal::info(vec) {
-            Some(info) => hal::Translated {
-                level: info.level,
-                vector: vec,
-                affinity: 1u64 << info.processor,
-            },
+            Some(info) => {
+                let in_group = crate::kcore::smp::topology()
+                    .number_from_index(u32::from(info.processor))
+                    .map_or(0, |(_, idx)| idx);
+                hal::Translated {
+                    level: info.level,
+                    vector: vec,
+                    affinity: 1u64 << in_group,
+                }
+            }
             None => hal::Translated {
                 vector: vec,
                 ..first
