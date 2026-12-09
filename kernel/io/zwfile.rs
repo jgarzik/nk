@@ -40,9 +40,7 @@ fn create_file_inner(
     ea_length: u32,
     kind: Kind,
     extra_location_flags: u8,
-    ecp_list: usize,
-    device_object_hint: usize,
-    txn_parameters: usize,
+    driver_ctx: super::file::DriverCreateContext,
 ) -> NtResult {
     let oa = object_attributes
         .capture_oa()?
@@ -95,9 +93,7 @@ fn create_file_inner(
         force_kernel_handle: false,
         ea_buffer: ea_data,
         qos,
-        ecp_list,
-        device_object_hint,
-        txn_parameters,
+        driver_ctx,
     };
     match file::open_pending_as(&request, &name, &extra, rq) {
         Ok((pending, result)) => {
@@ -170,9 +166,7 @@ pub(crate) fn create_file(
         ea_length,
         Kind::File,
         0,
-        0,
-        0,
-        0,
+        super::file::DriverCreateContext::EMPTY,
     )
 }
 
@@ -692,8 +686,8 @@ unsafe fn io_create_file_impl(
     if options & IO_STOP_ON_SYMLINK != 0 {
         extra_sl |= SL_STOP_ON_SYMLINK;
     }
-    let (ecp_list, device_object_hint, txn_parameters) = if driver_context.is_null() {
-        (0, 0, 0)
+    let driver_ctx = if driver_context.is_null() {
+        super::file::DriverCreateContext::EMPTY
     } else {
         let ctx_ptr = driver_context.cast::<IO_DRIVER_CREATE_CONTEXT>();
         let size_slot = ctx_ptr
@@ -714,15 +708,15 @@ unsafe fn io_create_file_impl(
             ))
             .cast::<*mut c_void>();
         // SAFETY: `ctx_size` validated above; unaligned field read avoids creating a reference.
-        let ecp = unsafe { ecp_slot.read_unaligned() };
+        let ecp_list = unsafe { ecp_slot.read_unaligned() };
         let hint_slot = ctx_ptr
             .wrapping_byte_add(core::mem::offset_of!(
                 IO_DRIVER_CREATE_CONTEXT,
                 DeviceObjectHint
             ))
-            .cast::<*mut c_void>();
+            .cast::<*mut nk_ntabi::io::DEVICE_OBJECT>();
         // SAFETY: `ctx_size` validated above; unaligned field read avoids creating a reference.
-        let hint = unsafe { hint_slot.read_unaligned() };
+        let device_object_hint = unsafe { hint_slot.read_unaligned() };
         let txn_slot = ctx_ptr
             .wrapping_byte_add(core::mem::offset_of!(
                 IO_DRIVER_CREATE_CONTEXT,
@@ -730,12 +724,12 @@ unsafe fn io_create_file_impl(
             ))
             .cast::<*mut c_void>();
         // SAFETY: `ctx_size` validated above; unaligned field read avoids creating a reference.
-        let txn = unsafe { txn_slot.read_unaligned() };
-        (
-            ecp.expose_provenance(),
-            hint.expose_provenance(),
-            txn.expose_provenance(),
-        )
+        let txn_parameters = unsafe { txn_slot.read_unaligned() };
+        super::file::DriverCreateContext {
+            ecp_list,
+            device_object_hint,
+            txn_parameters,
+        }
     };
     let mode = if options & IO_NO_PARAMETER_CHECKING != 0 {
         PreviousMode::Kernel
@@ -771,9 +765,7 @@ unsafe fn io_create_file_impl(
         ea_length,
         kind,
         extra_sl,
-        ecp_list,
-        device_object_hint,
-        txn_parameters,
+        driver_ctx,
     ) {
         Ok(st) => st.as_raw(),
         Err(e) => e.as_raw(),
@@ -967,7 +959,7 @@ fn nt_control_file(
                 input,
                 output,
                 ev_opt,
-                event.as_raw().expose_provenance(),
+                event.as_raw().addr(),
                 apc_routine.addr(),
                 apc_context.addr(),
                 rq,
@@ -1952,9 +1944,7 @@ pub(crate) fn create_named_pipe_file(
         force_kernel_handle: false,
         ea_buffer: None,
         qos,
-        ecp_list: 0,
-        device_object_hint: 0,
-        txn_parameters: 0,
+        driver_ctx: super::file::DriverCreateContext::EMPTY,
     };
     let (pending, result) = file::open_pending_as(&req, &name, &extra, rq)?;
     let iosb = IO_STATUS_BLOCK {

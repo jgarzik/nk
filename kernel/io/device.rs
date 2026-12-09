@@ -291,11 +291,11 @@ impl<'a> DevPtr<'a> {
     /// Record controller callback and opaque context in `DEVICE_OBJECT.Queue`.
     ///
     /// # Safety
-    /// `routine_addr` is a valid `DRIVER_CONTROL` entry point and `context`
-    /// stays valid until the callback runs.
+    /// `routine` is a valid `DRIVER_CONTROL` entry point and `context` stays
+    /// valid until the callback runs.
     pub(crate) unsafe fn set_queue_callback(
         &self,
-        routine_addr: usize,
+        routine: *mut core::ffi::c_void,
         context: *mut core::ffi::c_void,
     ) {
         let routine_slot =
@@ -303,7 +303,7 @@ impl<'a> DevPtr<'a> {
         let context_slot =
             self.field::<PVOID>(core::mem::offset_of!(DEVICE_OBJECT, Queue.DeviceContext));
         // SAFETY: `self.raw` is live; caller guarantees callback validity.
-        unsafe { routine_slot.write(core::ptr::with_exposed_provenance_mut(routine_addr)) };
+        unsafe { routine_slot.write(routine) };
         // SAFETY: `self.raw` is live; caller guarantees context validity.
         unsafe { context_slot.write(context) };
     }

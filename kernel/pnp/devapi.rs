@@ -1483,12 +1483,10 @@ unsafe extern "C" fn ioctl(_dev: *mut DEVICE_OBJECT, req: *mut IRP) -> NTSTATUS 
 /// Register `\Driver\DeviceApi` and create `\Device\DeviceApi`.
 pub(crate) fn init() -> Result<(), &'static str> {
     let drv = driver::builtin_in("\\Driver\\", "DeviceApi", |obj| {
-        // SAFETY: fresh driver object being initialized.
-        let table = unsafe { &mut (*obj).MajorFunction };
-        table[usize::from(IRP_MJ_CREATE)] = crate::kcore::seh::DriverFn::some(complete_ok);
-        table[usize::from(IRP_MJ_CLEANUP)] = crate::kcore::seh::DriverFn::some(complete_ok);
-        table[usize::from(IRP_MJ_CLOSE)] = crate::kcore::seh::DriverFn::some(complete_ok);
-        table[usize::from(IRP_MJ_DEVICE_CONTROL)] = crate::kcore::seh::DriverFn::some(ioctl);
+        obj.set_dispatch(IRP_MJ_CREATE, complete_ok);
+        obj.set_dispatch(IRP_MJ_CLEANUP, complete_ok);
+        obj.set_dispatch(IRP_MJ_CLOSE, complete_ok);
+        obj.set_dispatch(IRP_MJ_DEVICE_CONTROL, ioctl);
     })
     .map_err(|_| "DeviceApi driver object could not be made")?;
 

@@ -151,15 +151,15 @@ pub(crate) unsafe extern "C" fn IoAllocateSfioStreamIdentifier(
     };
     let sig = signature.addr();
     let existing = {
-        let table = ext.sfio.lock();
+        let mut table = ext.sfio.lock();
         table
-            .iter()
-            .find(|&&(s, _)| s == sig)
-            .map(|&(_, data)| data)
+            .iter_mut()
+            .find(|(s, _)| *s == sig)
+            .map(|(_, block)| block.as_mut_ptr().cast())
     };
-    if let Some(data) = existing {
+    if let Some(ptr) = existing {
         set_status(STATUS_SUCCESS);
-        return core::ptr::with_exposed_provenance_mut(data);
+        return ptr;
     }
     let Ok(mut block) = crate::memory::pool::PoolBlock::try_alloc_zeroed(length as usize, TAG_SFIO)
     else {
@@ -167,10 +167,9 @@ pub(crate) unsafe extern "C" fn IoAllocateSfioStreamIdentifier(
         return core::ptr::null_mut();
     };
     let raw = block.as_mut_ptr();
-    let addr = raw.expose_provenance();
     let mut table = ext.sfio.lock();
-    if let Some(&(_, data)) = table.iter().find(|&&(s, _)| s == sig) {
-        let ptr = core::ptr::with_exposed_provenance_mut(data);
+    if let Some((_, existing_block)) = table.iter_mut().find(|(s, _)| *s == sig) {
+        let ptr = existing_block.as_mut_ptr().cast();
         drop(table);
         drop(block);
         set_status(STATUS_SUCCESS);
@@ -182,9 +181,8 @@ pub(crate) unsafe extern "C" fn IoAllocateSfioStreamIdentifier(
         set_status(nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES);
         return core::ptr::null_mut();
     }
-    table.push((sig, addr));
+    table.push((sig, block));
     drop(table);
-    let _ = block.into_raw();
     set_status(STATUS_SUCCESS);
     raw.cast()
 }
@@ -207,12 +205,12 @@ pub(crate) unsafe extern "C" fn IoGetSfioStreamIdentifier(
         return core::ptr::null_mut();
     };
     let sig = signature.addr();
-    let table = ext.sfio.lock();
+    let mut table = ext.sfio.lock();
     table
-        .iter()
-        .find(|&&(s, _)| s == sig)
-        .map_or(core::ptr::null_mut(), |&(_, data)| {
-            core::ptr::with_exposed_provenance_mut(data)
+        .iter_mut()
+        .find(|(s, _)| *s == sig)
+        .map_or(core::ptr::null_mut(), |(_, block)| {
+            block.as_mut_ptr().cast()
         })
 }
 
@@ -238,15 +236,12 @@ pub(crate) unsafe extern "C" fn IoFreeSfioStreamIdentifier(
         let mut table = ext.sfio.lock();
         table
             .iter()
-            .position(|&(s, _)| s == sig)
+            .position(|(s, _)| *s == sig)
             .map(|i| table.swap_remove(i))
     };
     match removed {
-        Some((_, data)) => {
-            // SAFETY: pool block is uniquely owned and no longer referenced.
-            drop(unsafe {
-                crate::memory::pool::PoolBlock::adopt(core::ptr::with_exposed_provenance_mut(data))
-            });
+        Some((_, block)) => {
+            drop(block);
             STATUS_SUCCESS
         }
         None => nk_ntabi::status::STATUS_NOT_FOUND,

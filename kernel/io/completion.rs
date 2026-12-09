@@ -114,14 +114,20 @@ unsafe fn finish_mini_packet(mini_packet: usize) {
     }
 }
 
-/// Inner queue and optional bound `WORKER_FACTORY_TYPE` pointer protected by
-/// `IoCompletion.queue` (`Rank::IoCompletion`).
+/// Inner queue and optional bound `WORKER_FACTORY_TYPE` weak reference
+/// protected by `IoCompletion.queue` (`Rank::IoCompletion`).
 struct QueueState {
     packets: VecDeque<Packet>,
-    /// Raw address of a bound `WorkerFactory` body (`0` if unbound). Cleared
-    /// in `wf_deleted` before the `WorkerFactory` drops its `iocp: ObRef`.
-    worker_factory: usize,
+    /// Lock-witnessed weak reference to a bound `WorkerFactory` (`None` if
+    /// unbound). Cleared in `wf_deleted` before `WorkerFactory` drops its
+    /// `iocp: ObRef`.
+    worker_factory: Option<object::Weak<crate::executive::tp::WorkerFactory, QueueState>>,
 }
+
+// SAFETY: `WorkerFactory`'s delete procedure (`wf_deleted`) calls
+// `wf.iocp.unbind_worker_factory(wf)` (acquiring `self.queue`) before
+// dropping `WorkerFactory` and its pool block.
+unsafe impl object::WeakGuarded<QueueState> for crate::executive::tp::WorkerFactory {}
 
 /// Body of an `IO_COMPLETION_TYPE` object.
 #[repr(C)]
@@ -174,7 +180,7 @@ impl IoCompletion {
                     Rank::IoCompletion,
                     QueueState {
                         packets: VecDeque::new(),
-                        worker_factory: 0,
+                        worker_factory: None,
                     },
                 ),
                 concurrency,
@@ -193,21 +199,18 @@ impl IoCompletion {
 
     /// Bind `wf` (`WORKER_FACTORY_TYPE`) to receive packet arrival
     /// notifications whenever a completion packet is posted to `self`.
-    ///
-    /// # Safety
-    /// `wf` is a live `WORKER_FACTORY_TYPE` object that calls
-    /// [`Self::unbind_worker_factory`] in its delete procedure before dropping
-    /// its reference to `self`.
-    pub(crate) unsafe fn bind_worker_factory(&self, wf: *mut crate::executive::tp::WorkerFactory) {
-        self.queue.lock().worker_factory = wf.expose_provenance();
+    pub(crate) fn bind_worker_factory(&self, wf: &crate::executive::tp::WorkerFactory) {
+        let mut guard = self.queue.lock();
+        let (q, witness) = guard.split_mut();
+        q.worker_factory = Some(object::Weak::from_ref(wf, witness));
     }
 
     /// Unbind `wf` from `self` during `WorkerFactory` teardown.
-    pub(crate) fn unbind_worker_factory(&self, wf: *mut crate::executive::tp::WorkerFactory) {
-        let addr = wf.addr();
+    pub(crate) fn unbind_worker_factory(&self, wf: &crate::executive::tp::WorkerFactory) {
+        let addr = core::ptr::from_ref(wf).addr();
         let mut q = self.queue.lock();
-        if q.worker_factory == addr {
-            q.worker_factory = 0;
+        if q.worker_factory.is_some_and(|w| w.matches_addr(addr)) {
+            q.worker_factory = None;
         }
     }
 
@@ -248,17 +251,11 @@ impl IoCompletion {
             information,
             mini_packet,
         });
-        let wf_ref = if q.worker_factory != 0 {
-            // SAFETY: `worker_factory` is cleared in `wf_deleted` before the
-            // `WorkerFactory` drops its reference to `self`.
-            unsafe {
-                object::ObRef::<crate::executive::tp::WorkerFactory>::try_new_typed(
-                    core::ptr::with_exposed_provenance_mut(q.worker_factory),
-                )
-            }
-        } else {
-            None
-        };
+        let wf_ref = q.worker_factory.and_then(|wf| {
+            // SAFETY: `worker_factory` was minted for `self.queue` and is
+            // cleared in `wf_deleted` under `self.queue` before teardown.
+            unsafe { wf.upgrade(q.witness()) }
+        });
         drop(q);
         // Signal waiters outside `queue` lock (ObjectLock is taken outside ranked locks).
         // SAFETY: `self.ready` is an initialized `KEVENT` inside `self`.
@@ -602,8 +599,8 @@ pub(crate) unsafe extern "C" fn IoSetIoCompletion(
         ));
     };
     iocp.post(
-        key_context.expose_provenance(),
-        apc_context.expose_provenance(),
+        key_context.addr(),
+        apc_context.addr(),
         io_status,
         io_status_information,
     )
@@ -650,8 +647,8 @@ pub(crate) unsafe extern "C" fn IoSetIoCompletionEx(
     // SAFETY: `iocp` is verified `IO_COMPLETION_TYPE` and `mp_addr` is live or 0.
     unsafe {
         iocp.post_with_mini(
-            key_context.expose_provenance(),
-            apc_context.expose_provenance(),
+            key_context.addr(),
+            apc_context.addr(),
             io_status,
             io_status_information,
             mp_addr,

@@ -354,9 +354,8 @@ pub(crate) unsafe extern "C" fn parse_device(
     };
     // Validate `DeviceObjectHint` (when provided) belongs to the target
     // device stack and take a counted OB reference on it before creating the file.
-    let hint_dev = if extra.device_object_hint != 0 {
-        let hint_ptr =
-            core::ptr::with_exposed_provenance_mut::<DEVICE_OBJECT>(extra.device_object_hint);
+    let hint_dev = if !extra.driver_ctx.device_object_hint.is_null() {
+        let hint_ptr = extra.driver_ctx.device_object_hint;
         let stack_base = if !vpb.is_null() {
             // SAFETY: `vpb` is referenced and live.
             let vpb_dev = unsafe { (*vpb).DeviceObject };
@@ -560,10 +559,11 @@ pub(crate) unsafe extern "C" fn parse_device(
                 core::sync::atomic::Ordering::Release,
             );
         }
-        if extra.txn_parameters != 0 {
-            file_ext
-                .txn_parameters
-                .store(extra.txn_parameters, core::sync::atomic::Ordering::Release);
+        if !extra.driver_ctx.txn_parameters.is_null() {
+            file_ext.txn_parameters.store(
+                extra.driver_ctx.txn_parameters,
+                core::sync::atomic::Ordering::Release,
+            );
         }
     }
     let result = if named {
@@ -572,10 +572,9 @@ pub(crate) unsafe extern "C" fn parse_device(
             let view = irp.as_view();
             view.set_flags(IRP_CREATE_OPERATION | IRP_SYNCHRONOUS_API | IRP_DEFER_IO_COMPLETION);
             view.set_overlay(0, extra.allocation_size.cast_unsigned());
-            if extra.ecp_list != 0 {
-                let ecp_ptr = core::ptr::with_exposed_provenance_mut(extra.ecp_list);
+            if !extra.driver_ctx.ecp_list.is_null() {
                 // SAFETY: caller's `ecp_list` stays live across the create IRP.
-                unsafe { view.set_user_buffer(ecp_ptr) };
+                unsafe { view.set_user_buffer(extra.driver_ctx.ecp_list) };
             }
             view.next_location()
                 .expect("create IRP has a next stack location")
@@ -1074,6 +1073,33 @@ impl Drop for KernelFile {
     }
 }
 
+/// Optional kernel driver create-context pointers (`IO_DRIVER_CREATE_CONTEXT`)
+/// passed from `IoCreateFileEx` / `IoCreateFileSpecifyDeviceObjectHint`.
+#[derive(Clone, Copy)]
+pub(crate) struct DriverCreateContext {
+    /// Optional `ECP_LIST` pointer (`IO_DRIVER_CREATE_CONTEXT.ExtraCreateParameter`),
+    /// stored in `Irp->UserBuffer` on `IRP_MJ_CREATE`.
+    pub ecp_list: *mut c_void,
+    /// Optional device-object hint (`IO_DRIVER_CREATE_CONTEXT.DeviceObjectHint`).
+    pub device_object_hint: *mut DEVICE_OBJECT,
+    /// Optional KTM transaction parameter block (`IO_DRIVER_CREATE_CONTEXT.TxnParameters`).
+    pub txn_parameters: *mut c_void,
+}
+
+impl Default for DriverCreateContext {
+    fn default() -> Self {
+        Self::EMPTY
+    }
+}
+
+impl DriverCreateContext {
+    pub(crate) const EMPTY: Self = Self {
+        ecp_list: core::ptr::null_mut(),
+        device_object_hint: core::ptr::null_mut(),
+        txn_parameters: core::ptr::null_mut(),
+    };
+}
+
 /// Extra create parameters carried by `NtCreateFile` / `IoCreateFileEx`
 /// beyond [`OpenRequest`].
 #[derive(Default)]
@@ -1099,13 +1125,8 @@ pub(crate) struct Extra {
     pub ea_buffer: Option<Vec<u8>>,
     /// Optional `SECURITY_QUALITY_OF_SERVICE` from `OBJECT_ATTRIBUTES`.
     pub qos: Option<nk_ntabi::se::SECURITY_QUALITY_OF_SERVICE>,
-    /// Optional `ECP_LIST` pointer (`IO_DRIVER_CREATE_CONTEXT.ExtraCreateParameter`),
-    /// stored in `Irp->UserBuffer` on `IRP_MJ_CREATE`.
-    pub ecp_list: usize,
-    /// Optional device-object hint (`IO_DRIVER_CREATE_CONTEXT.DeviceObjectHint`).
-    pub device_object_hint: usize,
-    /// Optional KTM transaction parameter block (`IO_DRIVER_CREATE_CONTEXT.TxnParameters`).
-    pub txn_parameters: usize,
+    /// Optional kernel driver create-context pointers.
+    pub driver_ctx: DriverCreateContext,
 }
 
 /// Open a `FILE_OBJECT` without inserting a handle into any handle table,
@@ -1447,10 +1468,7 @@ pub(crate) unsafe extern "C" fn deleted(object: *mut c_void) {
         // without allocating (no other references remain).
         // SAFETY: `ext_ptr` is exclusively owned during deletion.
         let sfio_entries = core::mem::take(&mut *unsafe { (*ext_ptr).sfio.lock() });
-        for (_, data) in sfio_entries {
-            // SAFETY: `data` was pool-allocated for this file's SFIO entry and is uniquely owned.
-            drop(unsafe { pool::PoolBlock::adopt(core::ptr::with_exposed_provenance_mut(data)) });
-        }
+        drop(sfio_entries);
         // SAFETY: `ext_ptr` is exclusively owned during deletion.
         let hint = unsafe {
             (*ext_ptr)

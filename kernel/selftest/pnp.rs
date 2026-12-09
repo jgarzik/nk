@@ -622,17 +622,14 @@ impl Bench {
         LINE.store(line, Ordering::Release);
         write_registry()?;
         for (number, name) in [(0, BUS), (1, LOWER), (2, FUNCTION), (3, UPPER)] {
-            let made = driver::builtin(name, |object| {
+            let made = driver::builtin(name, |init| {
+                init.set_dispatch(IRP_MJ_PNP, dispatch);
+                init.set_dispatch(IRP_MJ_CREATE, dispatch_file);
+                init.set_dispatch(IRP_MJ_CLEANUP, dispatch_file);
+                init.set_dispatch(IRP_MJ_CLOSE, dispatch_file);
+                let object = init.as_ptr();
                 // SAFETY: the driver object being set up.
                 unsafe {
-                    (*object).MajorFunction[usize::from(IRP_MJ_PNP)] =
-                        crate::kcore::seh::DriverFn::some(dispatch);
-                    (*object).MajorFunction[usize::from(IRP_MJ_CREATE)] =
-                        crate::kcore::seh::DriverFn::some(dispatch_file);
-                    (*object).MajorFunction[usize::from(IRP_MJ_CLEANUP)] =
-                        crate::kcore::seh::DriverFn::some(dispatch_file);
-                    (*object).MajorFunction[usize::from(IRP_MJ_CLOSE)] =
-                        crate::kcore::seh::DriverFn::some(dispatch_file);
                     let extension = (*object).DriverExtension;
                     (*extension).Count = number;
                     if number != 0 {

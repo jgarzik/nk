@@ -955,7 +955,7 @@ unsafe impl object::SafeBody for WorkerFactory {}
 pub(crate) unsafe extern "C" fn wf_deleted(body: *mut c_void) {
     // SAFETY: caller guarantees `body` is a live `WorkerFactory` with zero remaining refs.
     let wf = unsafe { &*body.cast::<WorkerFactory>() };
-    wf.iocp.unbind_worker_factory(body.cast());
+    wf.iocp.unbind_worker_factory(wf);
     // SAFETY: `wf` reference is no longer used and `body` has zero remaining refs.
     unsafe { core::ptr::drop_in_place(body.cast::<WorkerFactory>()) };
 }
@@ -1269,8 +1269,7 @@ pub(crate) fn create_worker_factory(
     pending.publish_to(wf_handle)?;
     // Bind to IOCP and spawn an initial worker only after handle write-back succeeds
     // so a faulting `wf_handle` never leaves a bound factory or orphan threads.
-    // SAFETY: `held` is a live `WorkerFactory` whose delete proc calls `unbind_worker_factory`.
-    unsafe { held.iocp.bind_worker_factory(held.as_ptr()) };
+    held.iocp.bind_worker_factory(&held);
     if held.iocp.depth() > 0 {
         ensure_workers(&held, 1);
     }

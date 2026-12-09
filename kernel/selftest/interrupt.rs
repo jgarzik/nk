@@ -303,7 +303,7 @@ fn line(source: &InterruptTestSource) -> Result<(u32, u8, usize), &'static str> 
     };
     let served = Served::new(Some(source), true);
     let check = || {
-        if !device::assign(pdo, &[resource]) {
+        if !device::assign(pdo.addr(), &[resource]) {
             return Err("no memory for the device's interrupts");
         }
         let mut interrupt: *mut KINTERRUPT = core::ptr::null_mut();
@@ -379,7 +379,7 @@ fn line(source: &InterruptTestSource) -> Result<(u32, u8, usize), &'static str> 
         Ok((translated.vector, translated.level, processor))
     };
     let verdict = check();
-    device::withdraw(pdo);
+    device::withdraw(pdo.addr());
     routing::release(translated.vector);
     verdict
 }
@@ -640,7 +640,7 @@ fn message(source: Option<&InterruptTestSource>) -> Result<Messages, &'static st
                 if translated.vector % 2 != 0 {
                     return Err("two messages' vectors do not begin at a multiple of two");
                 }
-                if !device::assign(pdo, &resources) {
+                if !device::assign(pdo.addr(), &resources) {
                     return Err("no memory for the device's interrupts");
                 }
                 let mut context = core::ptr::null_mut();
@@ -693,7 +693,7 @@ fn message(source: Option<&InterruptTestSource>) -> Result<Messages, &'static st
                 verdict
             };
             let verdict = check();
-            device::withdraw(pdo);
+            device::withdraw(pdo.addr());
             routing::release(translated.vector);
             verdict
         }
@@ -707,7 +707,7 @@ fn message(source: Option<&InterruptTestSource>) -> Result<Messages, &'static st
                 shared: true,
             };
             let check = || {
-                if !device::assign(pdo, &[resource]) {
+                if !device::assign(pdo.addr(), &[resource]) {
                     return Err("no memory for the device's interrupts");
                 }
                 let mut context = core::ptr::null_mut();
@@ -725,7 +725,7 @@ fn message(source: Option<&InterruptTestSource>) -> Result<Messages, &'static st
             };
             let verdict = check();
             source.quiet();
-            device::withdraw(pdo);
+            device::withdraw(pdo.addr());
             routing::release(translated.vector);
             verdict
         }

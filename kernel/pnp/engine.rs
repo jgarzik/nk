@@ -1855,7 +1855,7 @@ fn take_back(eng: &EngineHeld, pdo: &Pdo) {
         core::mem::take(&mut node.vectors)
     })
     .unwrap_or_default();
-    io::interrupt::withdraw(pdo.as_ptr());
+    io::interrupt::withdraw(pdo.as_ptr().addr());
     release_vectors(&vectors);
     if let Some(instance) = node::with(pdo_addr, |node| node.instance.clone()) {
         registry::clear_connection(&instance);
@@ -1968,7 +1968,7 @@ fn apply_and_start_one(
     let recorded = with_claims(eng, |claims| {
         claims.release(pdo_addr);
         claims.claim(pdo_addr, &given.ranges)
-    }) && io::interrupt::assign(pdo.as_ptr(), &given.interrupts);
+    }) && io::interrupt::assign(pdo.as_ptr().addr(), &given.interrupts);
     let lists = (Handed::new(&given.raw), Handed::new(&given.translated));
     node::with(pdo_addr, |node| {
         node.filtered_requirements = filtered.to_vec();

@@ -1489,22 +1489,6 @@ pub(crate) unsafe fn requestor_mode(irp: *const IRP) -> crate::syscall::capture:
     crate::syscall::capture::PreviousMode::from_raw(unsafe { mode_slot.read() })
 }
 
-/// Container-of for `IRP.ThreadListEntry`.
-fn irp_from_thread_link(entry: *mut LIST_ENTRY) -> *mut IRP {
-    entry
-        .cast::<u8>()
-        .wrapping_sub(core::mem::offset_of!(IRP, ThreadListEntry))
-        .cast::<IRP>()
-}
-
-/// Container-of for `Private.file_link`.
-fn private_from_file_link(entry: *mut LIST_ENTRY) -> *mut Private {
-    entry
-        .cast::<u8>()
-        .wrapping_sub(core::mem::offset_of!(Private, file_link))
-        .cast::<Private>()
-}
-
 /// Make `packet_size` bytes at `irp` an IRP with `locations` stack
 /// locations, positioned one past the first of them, so that the
 /// sender fills in the "next" location and `call_driver` steps onto
@@ -2182,7 +2166,10 @@ pub(crate) unsafe fn cancel_async_irps(
         // SAFETY: `file` is live and `irp_lock` guards `(*file).IrpList`.
         let mut at = unsafe { (*head).Flink };
         while !at.is_null() && at != head {
-            let p = private_from_file_link(at);
+            let p = at
+                .cast::<u8>()
+                .wrapping_sub(core::mem::offset_of!(Private, file_link))
+                .cast::<Private>();
             // SAFETY: `p` is a live `Private` node on `IrpList` guarded by `irp_lock`.
             let irp = unsafe { (*p).irp_self };
             let matches_thread = thread_filter.is_none_or(|t| {
@@ -2225,7 +2212,10 @@ pub(crate) unsafe fn cancel_synchronous_irps(
         // SAFETY: `with_irp_list` guards `thread`'s `irp_list`.
         let mut at = unsafe { (*head).Flink };
         while !at.is_null() && at != head {
-            let irp = irp_from_thread_link(at);
+            let irp = at
+                .cast::<u8>()
+                .wrapping_sub(core::mem::offset_of!(IRP, ThreadListEntry))
+                .cast::<IRP>();
             // SAFETY: `irp` is kept live on `thread`'s `irp_list` under the list lock.
             if let Some(p) = unsafe { private(irp) } {
                 // SAFETY: `p` is NK's `Private` block for `irp`, kept live under the list lock.
@@ -2368,7 +2358,7 @@ struct CompletionEx {
 impl Drop for CompletionEx {
     fn drop(&mut self) {
         if self.pinned {
-            super::driver::unpin_completion(self.driver);
+            super::driver::unpin_completion(self.driver.addr());
         }
     }
 }
@@ -2501,7 +2491,7 @@ pub(crate) unsafe extern "C" fn IoSetCompletionRoutineEx(
     let driver = unsafe { (*device).DriverObject };
     // SAFETY: `device` is a live OB `DEVICE_TYPE` object per caller contract.
     let dev_ref = unsafe { crate::object::object::ObRef::<DEVICE_OBJECT>::new_typed(device) };
-    let pinned = super::driver::pin_completion(driver);
+    let pinned = super::driver::pin_completion(driver.addr());
     let Ok(block) = pool::PoolBox::try_new(
         TAG_COMPLETION_EX,
         CompletionEx {
@@ -2888,7 +2878,10 @@ pub(crate) unsafe fn cancel_thread_irps(thread: *mut kcore::thread::Thread) {
         // SAFETY: `with_irp_list` guards `thread`'s intrusive `irp_list`.
         let mut at = unsafe { (*head).Flink };
         while !at.is_null() && at != head {
-            let irp = irp_from_thread_link(at);
+            let irp = at
+                .cast::<u8>()
+                .wrapping_sub(core::mem::offset_of!(IRP, ThreadListEntry))
+                .cast::<IRP>();
             // SAFETY: list lock keeps `irp` alive until `batch.pin` bumps `live_refs`.
             unsafe { batch.pin(irp) };
             // SAFETY: `at` is a live list node guarded by `with_irp_list`.
@@ -3232,8 +3225,12 @@ fn complete_request(completing: CompletingIrp) {
             let _ = unsafe {
                 kcore::apc::queue_normal_apc_to_thread(
                     irp_thread.cast(),
-                    core::ptr::with_exposed_provenance_mut(apc_routine),
-                    core::ptr::with_exposed_provenance_mut(apc_context),
+                    crate::syscall::capture::nested_va_ptr_mut(nk_ntabi::UserVa::from_usize(
+                        apc_routine,
+                    )),
+                    crate::syscall::capture::nested_va_ptr_mut(nk_ntabi::UserVa::from_usize(
+                        apc_context,
+                    )),
                     user_iosb_ptr.cast(),
                     core::ptr::null_mut(),
                     apc_mode,

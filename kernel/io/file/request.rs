@@ -849,7 +849,8 @@ pub(crate) unsafe fn transfer_scatter_gather_async(
             }
             .map_err(mdl_lock_error)?;
             let view = irp.as_view();
-            let user_va = core::ptr::with_exposed_provenance_mut(first_va);
+            let user_va =
+                crate::syscall::capture::nested_va_ptr_mut(nk_ntabi::UserVa::from_usize(first_va));
             // SAFETY: `first_va` is the first segment address for the scatter/gather transfer.
             unsafe { view.set_user_buffer(user_va) };
             let dev_raw = view
