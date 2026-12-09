@@ -8,6 +8,9 @@
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 
+pub mod dmar;
+pub mod iort;
+
 /// Read access to physical memory without forming Rust slice references over
 /// firmware-owned memory.
 pub trait PhysMem {
@@ -32,12 +35,19 @@ const SDT_HEADER: usize = 36;
 /// Sanity bound on a table length read from firmware.
 const MAX_TABLE: usize = 1 << 20;
 
-fn u32_at(b: &[u8], off: usize) -> Option<u32> {
-    Some(u32::from_le_bytes(b.get(off..off + 4)?.try_into().ok()?))
+pub(crate) fn u16_at(b: &[u8], off: usize) -> Option<u16> {
+    let end = off.checked_add(2)?;
+    Some(u16::from_le_bytes(b.get(off..end)?.try_into().ok()?))
 }
 
-fn u64_at(b: &[u8], off: usize) -> Option<u64> {
-    Some(u64::from_le_bytes(b.get(off..off + 8)?.try_into().ok()?))
+pub(crate) fn u32_at(b: &[u8], off: usize) -> Option<u32> {
+    let end = off.checked_add(4)?;
+    Some(u32::from_le_bytes(b.get(off..end)?.try_into().ok()?))
+}
+
+pub(crate) fn u64_at(b: &[u8], off: usize) -> Option<u64> {
+    let end = off.checked_add(8)?;
+    Some(u64::from_le_bytes(b.get(off..end)?.try_into().ok()?))
 }
 
 /// ACPI byte checksum: the unsigned sum of all bytes in `bytes` must be 0 mod 256.
