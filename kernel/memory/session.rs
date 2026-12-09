@@ -958,9 +958,7 @@ pub(crate) unsafe fn unmap_and_unshare_system_range(
         }
     }
     // SAFETY: all pages in `[base, base + total_pages * PAGE_SIZE)` were unmapped above.
-    unsafe {
-        map::free_va(base, total_pages);
-    }
+    drop(unsafe { map::KernelMapping::from_raw(base, total_pages, true) });
 }
 
 /// [`MmUnmapViewInSystemSpace`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-mmunmapviewinsystemspace):

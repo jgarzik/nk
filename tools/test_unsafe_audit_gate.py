@@ -804,6 +804,127 @@ class UnsafeAuditGateTests(unittest.TestCase):
             self.assertEqual(len(errs), 3, errs)
             self.assertTrue(all("thread-current-confinement" in e for e in errs))
 
+    def test_process_current_confinement_rejects_raw_process_current_outside_process(
+        self,
+    ) -> None:
+        with scratch_dir() as tmp:
+            repo = make_repo(
+                pathlib.Path(tmp),
+                {
+                    "kernel/process/ok.rs": (
+                        "fn ok() {\n"
+                        "    let _ = process::current_ptr();\n"
+                        "    let _ = process::current_thread_process();\n"
+                        "}\n"
+                    ),
+                    "kernel/foo/bad.rs": (
+                        "use crate::process::process::{current_ptr, CurrentProcess};\n"
+                        "fn bad() {\n"
+                        "    let _ = process::current_ptr();\n"
+                        "    let _ = crate::process::process::current_thread_process();\n"
+                        "    let _ = CurrentProcess::get();\n"
+                        "    let _ = process::active_address_space_id();\n"
+                        "}\n"
+                    ),
+                },
+            )
+            prod, _ = gate.measure_metrics(repo)
+            self.assertEqual(prod["foo"]["raw_process_current"], 3)
+            self.assertEqual(prod["process"]["raw_process_current"], 0)
+            errs = gate.check_process_current_confinement(repo)
+            self.assertEqual(len(errs), 3, errs)
+            self.assertTrue(all("process-current-confinement" in e for e in errs))
+
+    def test_kernel_map_confinement_rejects_raw_map_ops_outside_memory(self) -> None:
+        with scratch_dir() as tmp:
+            repo = make_repo(
+                pathlib.Path(tmp),
+                {
+                    "kernel/memory/ok.rs": (
+                        "fn ok() {\n"
+                        "    let _ = map::alloc_va(1);\n"
+                        "    let _ = map::map(0, Pa::ZERO, 1, Prot::RW);\n"
+                        "    unsafe { map::unmap(0, 1); map::free_va(0, 1); }\n"
+                        "}\n"
+                    ),
+                    "kernel/foo/bad.rs": (
+                        "use crate::memory::map::{alloc_va, KernelMapping};\n"
+                        "fn bad() {\n"
+                        "    let _ = map::map(0, Pa::ZERO, 1, Prot::RW);\n"
+                        "    unsafe { crate::memory::map::unmap(0, 1); }\n"
+                        "    let _ = KernelMapping::reserve(1);\n"
+                        "}\n"
+                    ),
+                },
+            )
+            prod, _ = gate.measure_metrics(repo)
+            self.assertEqual(prod["foo"]["raw_kernel_map"], 3)
+            self.assertEqual(prod["memory"]["raw_kernel_map"], 0)
+            errs = gate.check_kernel_map_confinement(repo)
+            self.assertEqual(len(errs), 3, errs)
+            self.assertTrue(all("kernel-map-confinement" in e for e in errs))
+
+    def test_handle_open_confinement_rejects_raw_handle_open_outside_object(
+        self,
+    ) -> None:
+        with scratch_dir() as tmp:
+            repo = make_repo(
+                pathlib.Path(tmp),
+                {
+                    "kernel/object/ok.rs": (
+                        "fn ok() {\n"
+                        "    let _ = unsafe { handle::open_with(p, 0, a, true) };\n"
+                        "}\n"
+                    ),
+                    "kernel/foo/bad.rs": (
+                        "use crate::object::handle::{open_with, KernelHandle};\n"
+                        "fn bad() {\n"
+                        "    let _ = unsafe { handle::open(p, 0) };\n"
+                        "    let _ = unsafe { crate::object::handle::open_in_reason(pr, p, 0, a, true, 0) };\n"
+                        "    let _ = KernelHandle::open(&r, 0, a);\n"
+                        "}\n"
+                    ),
+                },
+            )
+            prod, _ = gate.measure_metrics(repo)
+            self.assertEqual(prod["foo"]["raw_handle_open"], 3)
+            self.assertEqual(prod["object"]["raw_handle_open"], 0)
+            errs = gate.check_handle_open_confinement(repo)
+            self.assertEqual(len(errs), 3, errs)
+            self.assertTrue(all("handle-open-confinement" in e for e in errs))
+
+    def test_resource_pushlock_confinement_rejects_raw_ops_outside_executive(
+        self,
+    ) -> None:
+        with scratch_dir() as tmp:
+            repo = make_repo(
+                pathlib.Path(tmp),
+                {
+                    "kernel/executive/ok.rs": (
+                        "fn ok() {\n"
+                        "    unsafe { resource::acquire(r, true, None); }\n"
+                        "    pushlock::acquire_exclusive(p);\n"
+                        "    pushlock::release_any(p);\n"
+                        "}\n"
+                    ),
+                    "kernel/foo/bad.rs": (
+                        "use crate::executive::resource::{acquire, ResourceGuard};\n"
+                        "use crate::executive::pushlock::{acquire_exclusive, PushLockExclusiveGuard};\n"
+                        "fn bad() {\n"
+                        "    unsafe { resource::release_for_thread(r, 0); }\n"
+                        "    pushlock::release_any(p);\n"
+                        "    let _ = PushLockExclusiveGuard::acquire(p);\n"
+                        "}\n"
+                    ),
+                },
+            )
+            prod, _ = gate.measure_metrics(repo)
+            self.assertEqual(prod["foo"]["raw_resource_pushlock"], 4)
+            self.assertEqual(prod["executive"]["raw_resource_pushlock"], 0)
+            errs = gate.check_resource_pushlock_confinement(repo)
+            self.assertEqual(len(errs), 4, errs)
+            self.assertTrue(all("resource-pushlock-confinement" in e for e in errs))
+
 
 if __name__ == "__main__":
     unittest.main()

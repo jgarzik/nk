@@ -1,0 +1,7 @@
+# If x86-64 CPU bring-up leaves KPRCB.Group zero instead of writing the CPU's
+# real group, multi-group KPRCB/node verification must fail.
+scenario: x86_64-multigroup
+fails: scenario
+file: kernel/arch/x86_64/cpu.rs
+replace:     pcr_bytes[PCR.group] = group_u8;
+with:     pcr_bytes[PCR.group] = 0;

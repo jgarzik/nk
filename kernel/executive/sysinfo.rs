@@ -485,7 +485,6 @@ fn modules_ex(out: &mut [u8], length: u32) -> Option<(NTSTATUS, u32)> {
 /// fields stay the caller's.
 fn basic(to: &mut [u8]) {
     let (pages, lowest, highest) = memory::physical_memory();
-    let processors = smp::online_count();
     let clamp = |value: u64| u32::try_from(value).unwrap_or(u32::MAX);
     put_u32(to, offset_of!(SYSTEM_BASIC_INFORMATION, Reserved), 0);
     put_u32(
@@ -531,14 +530,16 @@ fn basic(to: &mut [u8]) {
         offset_of!(SYSTEM_BASIC_INFORMATION, MaximumUserModeAddress),
         USER_PROBE_ADDRESS - 1,
     );
-    // One group of at most 64 processors, numbered from zero.
+    // Group 0 processors and affinity mask (legacy Windows `SYSTEM_BASIC_INFORMATION`).
+    let g0_mask = smp::online_group(0);
+    let g0_count = smp::active_processor_count(0);
     put_usize(
         to,
         offset_of!(SYSTEM_BASIC_INFORMATION, ActiveProcessorsAffinityMask),
-        usize::MAX >> (usize::BITS as usize - processors),
+        crate::rt::usize_from_u64(g0_mask),
     );
     to[offset_of!(SYSTEM_BASIC_INFORMATION, NumberOfProcessors)] =
-        u8::try_from(processors).unwrap_or(u8::MAX);
+        u8::try_from(g0_count).unwrap_or(u8::MAX);
 }
 
 /// `MaxSystemInfoClass` for Windows 10 19045.2006 (`ntkrnlmp.pdb`).
@@ -778,16 +779,24 @@ pub(crate) fn query_system_information(
             );
             put_u32(out, 8, 0);
         }),
-        // `SystemNumaProcessorMap` (55): `HighestNodeNumber = 0`, 1 node with `smp::online()`.
+        // `SystemNumaProcessorMap` (55): `HighestNodeNumber` + one 64-bit
+        // within-group affinity mask per active NUMA node (1:1 with groups).
         55 => {
+            let highest = smp::highest_node_number();
+            let nodes = usize::from(highest) + 1;
+            let needed = u32::try_from(8 + nodes * 8).unwrap_or(u32::MAX);
             if length < 8 {
-                (STATUS_INFO_LENGTH_MISMATCH, 16)
+                (STATUS_INFO_LENGTH_MISMATCH, needed)
             } else {
                 staged.fill(0);
-                if staged.len() >= 16 {
-                    put_u64(&mut staged, 8, smp::online());
+                put_u32(&mut staged, 0, u32::from(highest));
+                for node in 0..=highest {
+                    let off = 8 + usize::from(node) * 8;
+                    if staged.len() >= off + 8 {
+                        put_u64(&mut staged, off, smp::online_group(node));
+                    }
                 }
-                (STATUS_SUCCESS, length.min(16))
+                (STATUS_SUCCESS, length.min(needed))
             }
         }
         // `SystemHypervisorSharedPageInformation` (197): no hypervisor shared page.

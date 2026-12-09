@@ -439,7 +439,7 @@ fn basic() -> Result<(), &'static str> {
     {
         return Err("page size, granularity or the user range is not Windows'");
     }
-    if usize::from(processors) != crate::kcore::smp::online_count()
+    if u32::from(processors) != crate::kcore::smp::active_processor_count(0)
         || u64_at(&buffer, 0x30).count_ones() != u32::from(processors)
     {
         return Err("the processors reported are not the ones running");

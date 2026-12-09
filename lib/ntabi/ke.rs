@@ -291,6 +291,28 @@ pub struct KTIMER {
     pub Period: u32,
 }
 
+/// Maximum processor groups on Windows 10 19045 x64 (`MAXIMUM_GROUPS`).
+pub const MAXIMUM_GROUPS: usize = 20;
+
+/// [`KAFFINITY_EX`](https://learn.microsoft.com/en-us/windows-hardware/drivers/kernel/):
+/// multi-group processor affinity bitmap (`_KAFFINITY_EX`, 20 × 64-bit masks on
+/// Windows 10 x64).
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct KAFFINITY_EX {
+    pub Count: u16,
+    pub Size: u16,
+    pub Reserved: u32,
+    pub Bitmap: [usize; MAXIMUM_GROUPS],
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<KAFFINITY_EX>() == 0xA8);
+    assert!(core::mem::offset_of!(KAFFINITY_EX, Count) == 0);
+    assert!(core::mem::offset_of!(KAFFINITY_EX, Size) == 2);
+    assert!(core::mem::offset_of!(KAFFINITY_EX, Bitmap) == 8);
+};
+
 /// [`PROCESSOR_NUMBER`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/miniport/ns-miniport-_processor_number):
 /// a processor by its group and its number in the group.
 #[repr(C)]

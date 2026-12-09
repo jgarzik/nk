@@ -248,7 +248,7 @@ fn translate(line: Line) -> Result<(u32, u8), &'static str> {
         if !(3..=11).contains(&first.level) {
             return Err("the IRQL is not a device IRQL");
         }
-        if first.affinity.count_ones() != 1 || first.affinity & kcore::smp::online() == 0 {
+        if first.affinity.count_ones() != 1 || first.affinity & kcore::smp::online_group(0) == 0 {
             return Err("the affinity is not one running processor");
         }
         let info = routing::info(first.vector).ok_or("the vector is not known")?;

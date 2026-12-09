@@ -94,6 +94,9 @@ pub(crate) struct Process {
     /// Monotonic, never-reused process creation sequence number (used by
     /// `OBJ_EXCLUSIVE` ownership checks so PID reuse cannot spoof ownership).
     seq: u64,
+    /// Primary Windows processor group assigned at creation (`0` for System;
+    /// round-robined across active groups for user processes).
+    primary_group: u16,
     /// Atomic `session_id + 1` (`0` = no session, `1` = Session 0, `2` = Session 1, ...),
     /// kept in sync with `EPROCESS.Session` so `PsGetProcessSessionId{,Ex}` are
     /// wait-free, callable at any IRQL, and immune to `Session` reclamation races.
@@ -127,6 +130,19 @@ const _: () = {
 };
 
 impl Process {
+    /// Primary processor group assigned to this process (`0..active_group_count`).
+    #[inline]
+    pub(crate) fn primary_group(&self) -> u16 {
+        self.primary_group
+    }
+
+    /// Default [`nk_kcore::topology::GroupAffinity`] for threads created in this process.
+    #[inline]
+    pub(crate) fn primary_group_affinity(&self) -> nk_kcore::topology::GroupAffinity {
+        let g = self.primary_group;
+        nk_kcore::topology::GroupAffinity::new(g, crate::kcore::smp::online_group(g))
+    }
+
     /// Take an owned [`object::ObRef<Process>`] on this live `Process`.
     #[inline]
     pub(crate) fn to_ref(&self) -> object::ObRef<Process> {
@@ -798,6 +814,7 @@ pub(crate) fn init(time: u64, winpe: bool) -> Result<(), &'static str> {
             user: nk_kcore::BootOnce::new(),
             win32_callout_state: core::sync::atomic::AtomicU8::new(0),
             seq,
+            primary_group: 0,
             session_id_plus_one: core::sync::atomic::AtomicU32::new(0),
             exit_rundown: crate::executive::rundown::Rundown::new(),
             config: crate::kcore::SpinLock::new(
@@ -886,6 +903,8 @@ pub(crate) fn create_minimal_unpublished(
     let pid = new_id();
     let now = crate::kcore::time::system_time();
     let seq = NEXT_PROCESS_SEQ.fetch_add(1, Ordering::Relaxed);
+    let groups = u64::from(crate::kcore::smp::active_group_count()).max(1);
+    let primary_group = u16::try_from(seq.saturating_sub(1) % groups).unwrap_or(0);
     let held = object::create_in_place(object::InitPinned::infallible(
         Process {
             object: object::Opaque::zeroed(),
@@ -893,6 +912,7 @@ pub(crate) fn create_minimal_unpublished(
             user: nk_kcore::BootOnce::new(),
             win32_callout_state: core::sync::atomic::AtomicU8::new(0),
             seq,
+            primary_group,
             session_id_plus_one: core::sync::atomic::AtomicU32::new(0),
             exit_rundown: crate::executive::rundown::Rundown::new(),
             config: crate::kcore::SpinLock::new(
@@ -1102,10 +1122,18 @@ pub(crate) fn in_address_space(process: &Process) -> bool {
     core::ptr::eq(current_ptr(), process)
 }
 
+/// Pointer-identity key for the process whose address space is currently active
+/// (`KTHREAD.ApcState.Process`), or `0` during early boot. Wait-free and valid
+/// at any IRQL.
+#[inline]
+pub(crate) fn active_address_space_id() -> usize {
+    current_ptr().addr()
+}
+
 /// Typed internal equivalent of `PsGetCurrentProcess` / `IoGetCurrentProcess`:
 /// the process whose address space the calling thread is in (`ApcState.Process`).
 #[inline]
-pub(crate) fn current_ptr() -> *mut Process {
+pub(in crate::process) fn current_ptr() -> *mut Process {
     thread::with_running_thread(|t| {
         // SAFETY: the running thread's block; the field is pointer-aligned
         // and only the thread itself changes it.
@@ -1978,9 +2006,34 @@ pub(crate) extern "C" fn PsIsWin32KFilterAuditEnabledForProcess(_process: *mut P
 }
 
 /// Owning `EPROCESS` of the current thread (not the attached process).
-pub(crate) fn current_thread_process() -> *mut Process {
+pub(in crate::process) fn current_thread_process() -> *mut Process {
     // SAFETY: current thread is live.
     unsafe { thread_process(&*crate::kcore::pcr::current_thread().cast()) }
+}
+
+/// [`PsGetCurrentProcess`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-psgetcurrentprocess).
+#[allow(non_snake_case)]
+#[deprecated(
+    note = "export edge only; use CurrentProcess, with_active_address_space, or active_address_space_id inside NK"
+)]
+pub(crate) extern "C" fn PsGetCurrentProcess() -> *mut Process {
+    current_ptr()
+}
+
+/// [`IoGetCurrentProcess`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iogetcurrentprocess).
+#[allow(non_snake_case)]
+#[deprecated(
+    note = "export edge only; use CurrentProcess, with_active_address_space, or active_address_space_id inside NK"
+)]
+pub(crate) extern "C" fn IoGetCurrentProcess() -> *mut Process {
+    current_ptr()
+}
+
+/// `PsGetCurrentThreadProcess`.
+#[allow(non_snake_case)]
+#[deprecated(note = "export edge only; use CurrentProcess inside NK")]
+pub(crate) extern "C" fn PsGetCurrentThreadProcess() -> *mut Process {
+    current_thread_process()
 }
 
 /// `PsGetCurrentThreadProcessId`: PID of the current thread's owning process.
@@ -3162,12 +3215,7 @@ mod embedded_tests {
         let processors = crate::kcore::smp::online_count();
         let threads = processors.max(2);
         for n in 0..threads {
-            thread::create(
-                body,
-                token.addr(),
-                thread::NORMAL_PRIORITY,
-                1 << (n % processors),
-            )?;
+            thread::create_on_cpu(body, token.addr(), thread::NORMAL_PRIORITY, n % processors)?;
         }
         thread::settle(threads_before);
         // SAFETY: `token` is still referenced above.

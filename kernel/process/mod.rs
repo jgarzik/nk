@@ -245,9 +245,7 @@ pub(crate) unsafe fn create_system_thread_raw(
     } else {
         handle::is_kernel_handle_open(&rq, oa_attrs)
     };
-    let setup = |thread: *mut u8| {
-        // SAFETY: `create_system_thread` passes the newly created, live `Thread` body.
-        let th = unsafe { &*thread.cast::<thread::Thread>() };
+    let setup = |th: &object::ObRef<thread::Thread>| {
         let proc_pid = if let Some(ref p) = target_proc {
             // SAFETY: `th` is an unstarted thread; assign it to `p` before scheduling.
             unsafe { thread::assign_process(th, p) };
@@ -274,18 +272,15 @@ pub(crate) unsafe fn create_system_thread_raw(
         if thread_handle.is_null() {
             return STATUS_SUCCESS;
         }
-        // SAFETY: `thread` is a live referenced object-manager thread body.
-        let open_res = unsafe {
-            handle::open_with(
-                thread,
-                desired_access,
-                nk_object::handles::Attributes {
-                    inherit: (oa_attrs & 0x2) != 0,
-                    protect_from_close: false,
-                },
-                kernel_handle,
-            )
-        };
+        let open_res = th.open_handle_with_reason(
+            desired_access,
+            nk_object::handles::Attributes {
+                inherit: (oa_attrs & 0x2) != 0,
+                protect_from_close: false,
+            },
+            kernel_handle,
+            0,
+        );
         match open_res {
             Ok(handle) => {
                 // SAFETY: caller guarantees non-null `thread_handle` is writable.
@@ -379,7 +374,7 @@ pub(crate) unsafe extern "C" fn PsCreateSystemThreadEx(
 pub(crate) unsafe fn create_system_thread(
     routine: StartRoutine,
     context: *mut c_void,
-    announce: impl FnOnce(*mut u8) -> NTSTATUS,
+    announce: impl FnOnce(&object::ObRef<thread::Thread>) -> NTSTATUS,
 ) -> NTSTATUS {
     let Ok(slot) = store_start(Start {
         routine,
@@ -397,7 +392,7 @@ pub(crate) unsafe fn create_system_thread(
         let _ = take_start(slot);
         return STATUS_INSUFFICIENT_RESOURCES;
     };
-    let status = announce(new.as_ptr().cast());
+    let status = announce(&new);
     if nt_success(status) {
         new.begin();
     } else {
@@ -688,19 +683,39 @@ pub(crate) fn set_information_thread(
                 return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
             }
             let cpu = information.read::<u32>()?;
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "online CPU count is at most 64"
-            )]
-            let online = crate::kcore::smp::online_count() as u32;
-            if cpu >= online && cpu != 64 {
-                return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
-            }
             with_thread::<thread::ThreadSetInformation>(rq, thread_handle, |thread| {
-                if cpu < online {
-                    let _ = thread.set_ideal_processor(cpu);
+                let topo = crate::kcore::smp::topology();
+                let ga = thread.affinity();
+                let max_in_group = u32::from(topo.group_size(ga.group));
+                if cpu == 64 {
+                    return STATUS_SUCCESS;
                 }
+                let Ok(num) = u8::try_from(cpu) else {
+                    return STATUS_INVALID_PARAMETER;
+                };
+                if cpu >= max_in_group || (ga.mask & (1u64 << num)) == 0 {
+                    return STATUS_INVALID_PARAMETER;
+                }
+                let flat = topo.index_from_number(ga.group, num, 0);
+                if flat == nk_kcore::topology::INVALID_INDEX
+                    || !crate::kcore::smp::is_online(flat as usize)
+                {
+                    return STATUS_INVALID_PARAMETER;
+                }
+                let _ = thread.set_ideal_processor(flat);
                 STATUS_SUCCESS
+            })
+        }
+        ThreadSet::GroupInformation => {
+            if length as usize != size_of::<nk_ntabi::interrupt::GROUP_AFFINITY>() {
+                return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
+            }
+            let ga = information.read::<nk_ntabi::interrupt::GROUP_AFFINITY>()?;
+            with_thread::<thread::ThreadSetInformation>(rq, thread_handle, |thread| {
+                match thread.set_group_affinity(ga) {
+                    Ok(()) => STATUS_SUCCESS,
+                    Err(st) => st,
+                }
             })
         }
         ThreadSet::IdealProcessorEx => {
@@ -709,17 +724,20 @@ pub(crate) fn set_information_thread(
             }
             let raw = information.read::<[u8; 4]>()?;
             let group = u16::from_le_bytes([raw[0], raw[1]]);
-            let cpu = u32::from(raw[2]);
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "online CPU count is at most 64"
-            )]
-            let online = crate::kcore::smp::online_count() as u32;
-            if group != 0 || cpu >= online {
+            let cpu = raw[2];
+            let reserved = raw[3];
+            let flat = crate::kcore::smp::topology().index_from_number(group, cpu, reserved);
+            if flat == nk_kcore::topology::INVALID_INDEX
+                || !crate::kcore::smp::is_online(flat as usize)
+            {
                 return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
             }
             with_thread::<thread::ThreadSetInformation>(rq, thread_handle, |thread| {
-                let _ = thread.set_ideal_processor(cpu);
+                let ga = thread.affinity();
+                if group != ga.group || cpu >= 64 || (ga.mask & (1u64 << cpu)) == 0 {
+                    return STATUS_INVALID_PARAMETER;
+                }
+                let _ = thread.set_ideal_processor(flat);
                 STATUS_SUCCESS
             })
         }

@@ -65,7 +65,9 @@ pub mod field {
     use crate::ke::{DISPATCHER_HEADER, KAPC_STATE, KTIMER, KWAIT_BLOCK, LIST_ENTRY};
     use crate::user::CLIENT_ID;
     use core::ffi::c_void;
-    use core::sync::atomic::{AtomicI16, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, AtomicUsize};
+    use core::sync::atomic::{
+        AtomicI16, AtomicPtr, AtomicU8, AtomicU16, AtomicU32, AtomicU64, AtomicUsize,
+    };
 
     /// `KTHREAD.Header`: dispatcher header at offset 0.
     pub const HEADER: Field<ETHREAD, DISPATCHER_HEADER> = Field::at(0x0);
@@ -130,6 +132,8 @@ pub mod field {
     pub const PROCESS: Field<ETHREAD, AtomicPtr<c_void>> = Field::at(0x220);
     /// `KTHREAD.UserAffinity.Mask`: the thread's own affinity mask (first 8 bytes of `GROUP_AFFINITY`).
     pub const USER_AFFINITY: Field<ETHREAD, AtomicU64> = Field::at(0x228);
+    /// `KTHREAD.UserAffinity.Group`: the thread's own processor group (bytes `8..10` of `GROUP_AFFINITY`).
+    pub const USER_AFFINITY_GROUP: Field<ETHREAD, AtomicU16> = Field::at(0x230);
     /// `KTHREAD.PreviousMode`: one signed byte (`0` = `KernelMode`, `1` = `UserMode`).
     pub const PREVIOUS_MODE: Field<ETHREAD, i8> = Field::at(0x232);
     /// `KTHREAD.BasePriority`: one signed byte.
@@ -138,6 +142,8 @@ pub mod field {
     pub const PRIORITY_DECREMENT: Field<ETHREAD, AtomicU8> = Field::at(0x234);
     /// `KTHREAD.Affinity.Mask`: the processors the thread may run on (first 8 bytes of `GROUP_AFFINITY`).
     pub const AFFINITY: Field<ETHREAD, AtomicU64> = Field::at(0x240);
+    /// `KTHREAD.Affinity.Group`: the processor group the thread may run in (bytes `8..10` of `GROUP_AFFINITY`).
+    pub const AFFINITY_GROUP: Field<ETHREAD, AtomicU16> = Field::at(0x248);
     /// `KTHREAD.ApcStateIndex`: one byte (`0` in own process, `1` while attached).
     pub const APC_STATE_INDEX: Field<ETHREAD, AtomicU8> = Field::at(0x24A);
     /// `KTHREAD.IdealProcessor`: the processor the thread is placed on by preference.

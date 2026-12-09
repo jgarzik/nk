@@ -3,5 +3,5 @@
 scenario: x86_64
 fails: scenario
 file: kernel/kcore/thread.rs
-replace:             affinity & (1 << me) != 0
+replace:             ga.group == my_group && (ga.mask & my_bit) != 0
 with:             !link.is_null()

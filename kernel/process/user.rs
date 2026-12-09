@@ -178,6 +178,7 @@ unsafe fn create_peb_in_attached(
     caller_params: Option<&super::create::CapturedParams>,
     session_id: u32,
     peb_bit_field: u8,
+    primary_group: u16,
 ) -> Result<(u64, u64), NTSTATUS> {
     let img_w = match caller_params.filter(|p| !p.image_path.is_empty()) {
         Some(p) => p.image_path.clone(),
@@ -350,12 +351,7 @@ unsafe fn create_peb_in_attached(
         core::ptr::with_exposed_provenance_mut(crate::rt::usize_from_u64(sysdll.oem_cp_va));
     peb.UnicodeCaseTableData =
         core::ptr::with_exposed_provenance_mut(crate::rt::usize_from_u64(sysdll.unicode_case_va));
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "online CPU count is at most 64"
-    )]
-    let num_procs = crate::kcore::smp::online_count() as u32;
-    peb.NumberOfProcessors = num_procs;
+    peb.NumberOfProcessors = crate::kcore::smp::active_processor_count(primary_group);
     peb.CriticalSectionTimeout = -25_920_000_000_000; // 30 days relative
     peb.HeapSegmentReserve = 0x10_0000;
     peb.HeapSegmentCommit = 0x2000;
@@ -368,7 +364,8 @@ unsafe fn create_peb_in_attached(
     peb.ImageSubsystem = image_info.SubSystemType;
     peb.ImageSubsystemMajorVersion = u32::from(image_info.SubSystemMajorVersion);
     peb.ImageSubsystemMinorVersion = u32::from(image_info.SubSystemMinorVersion);
-    peb.ActiveProcessAffinityMask = crate::rt::usize_from_u64(crate::kcore::smp::online());
+    peb.ActiveProcessAffinityMask =
+        crate::rt::usize_from_u64(crate::kcore::smp::online_group(primary_group));
     peb.SessionId = session_id;
     peb.MinimumStackCommit = 0;
 
@@ -522,6 +519,7 @@ pub(crate) fn create_process_with_params_as(
                 caller_params,
                 session_id,
                 peb_bit_field,
+                proc_ref.primary_group(),
             )
         }
     })?;
@@ -715,11 +713,11 @@ pub(crate) fn create_thread(
             ctx_va: 0,
             ntdll_base: sysdll.ntdll_base,
         })?;
-        let Ok(th) = thread::create_unstarted_unpublished(
+        let Ok(th) = thread::create_unstarted_unpublished_in_group(
             user_thread_trampoline,
             start_slot,
             thread::NORMAL_PRIORITY,
-            thread::ANYWHERE,
+            process.primary_group_affinity(),
         ) else {
             let _ = take_user_start(start_slot);
             return Err(STATUS_INSUFFICIENT_RESOURCES);

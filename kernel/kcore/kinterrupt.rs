@@ -59,10 +59,10 @@ struct Chain {
     /// Interrupts no service routine claimed.
     // ATOMIC(stat): unclaimed vector interrupt diagnostic counter
     unclaimed: AtomicU32,
-    /// Bitmask of logical CPUs (bit `1 << cpu`) on which this vector has been
-    /// serviced by hardware interrupt delivery.
+    /// Bitmask of flat logical CPUs (word `cpu / 64`, bit `cpu % 64`) on which
+    /// this vector has been serviced by hardware interrupt delivery.
     // ATOMIC(stat): diagnostic bitmask of CPUs that serviced this vector
-    delivered_cpus: AtomicU64,
+    delivered_cpus: [AtomicU64; 4],
 }
 
 static CHAINS: [Chain; VECTORS] = [const {
@@ -70,7 +70,7 @@ static CHAINS: [Chain; VECTORS] = [const {
         gate: AtomicU32::new(0),
         first: AtomicPtr::new(core::ptr::null_mut()),
         unclaimed: AtomicU32::new(0),
-        delivered_cpus: AtomicU64::new(0),
+        delivered_cpus: [const { AtomicU64::new(0) }; 4],
     }
 }; VECTORS];
 
@@ -224,11 +224,9 @@ unsafe fn serve(interrupt: *mut KINTERRUPT) -> bool {
 fn service(vector: u32) {
     super::entropy::record();
     let chain = &CHAINS[vector as usize];
-    let cpu = super::pcr::current_processor();
-    if cpu < 64 {
-        chain
-            .delivered_cpus
-            .fetch_or(1u64 << cpu, Ordering::Relaxed);
+    let cpu = super::pcr::current_processor() as usize;
+    if let Some(slot) = chain.delivered_cpus.get(cpu / 64) {
+        slot.fetch_or(1u64 << (cpu % 64), Ordering::Relaxed);
     }
     let claimed = chain.walking(|first| {
         if first.is_null() {
@@ -274,11 +272,11 @@ fn service(vector: u32) {
 }
 
 #[cfg(feature = "selftest")]
-/// Bitmask of logical processors (`1 << cpu`) on which `vector` has fired.
+/// Bitmask of logical processors in `0..64` (`1 << cpu`) on which `vector` has fired.
 pub(crate) fn delivered_cpus(vector: u32) -> u64 {
     CHAINS
         .get(vector as usize)
-        .map_or(0, |c| c.delivered_cpus.load(Ordering::Relaxed))
+        .map_or(0, |c| c.delivered_cpus[0].load(Ordering::Relaxed))
 }
 
 #[cfg(feature = "selftest")]
@@ -763,11 +761,14 @@ pub(crate) unsafe extern "C" fn IoGetAffinityInterrupt(
         .cast::<u32>();
     // SAFETY: caller guarantees non-null `interrupt` is a connected interrupt object.
     let number = unsafe { number_slot.read() };
+    let Some((group, in_group)) = super::smp::topology().number_from_index(number) else {
+        return STATUS_INVALID_PARAMETER;
+    };
     // SAFETY: caller guarantees non-null `affinity` is valid for writes.
     unsafe {
         affinity.write(GROUP_AFFINITY {
-            Mask: 1 << number,
-            Group: 0,
+            Mask: 1usize << in_group,
+            Group: group,
             Reserved: [0; 3],
         });
     }

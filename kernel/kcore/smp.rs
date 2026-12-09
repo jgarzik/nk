@@ -9,28 +9,32 @@ use crate::executive::callback;
 use crate::hal::platform;
 use crate::memory::stack::{KernelStack, StackBounds};
 use crate::{arch, memory};
+use alloc::vec::Vec;
 use core::ffi::c_void;
 #[cfg(feature = "selftest")]
 use core::sync::atomic::AtomicU32;
 use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use nk_bootinfo::BootInfo;
-use nk_kcore::topology::{self, Record};
+use nk_kcore::topology::{self, CpuSet, GroupTopology, MultiRecord};
 use nk_ntabi::interrupt::GROUP_AFFINITY;
 use nk_ntabi::ke::{
     KE_PROCESSOR_ADD_COMPLETE_NOTIFY, KE_PROCESSOR_ADD_FAILURE_NOTIFY,
     KE_PROCESSOR_ADD_START_NOTIFY, KE_PROCESSOR_CHANGE_ADD_EXISTING,
-    KE_PROCESSOR_CHANGE_NOTIFY_CONTEXT, PROCESSOR_CALLBACK_FUNCTION, PROCESSOR_NUMBER,
+    KE_PROCESSOR_CHANGE_NOTIFY_CONTEXT, MAXIMUM_GROUPS, PROCESSOR_CALLBACK_FUNCTION,
+    PROCESSOR_NUMBER,
 };
 use nk_ntabi::status::{NTSTATUS, STATUS_INVALID_PARAMETER, STATUS_SUCCESS};
 #[cfg(feature = "selftest")]
 use nk_ntabi::status::{STATUS_INFO_LENGTH_MISMATCH, STATUS_UNSUCCESSFUL};
-use nk_ntabi::sysinfo::{
-    GROUP_RELATIONSHIP_ENTRY, NUMA_NODE_RELATIONSHIP_ENTRY, PROCESSOR_RELATIONSHIP_ENTRY,
-};
 
-/// Bit `n` is set once processor `n` is running. The boot processor is.
+/// Bit `n % 64` in word `n / 64` is set once flat processor `n` is running.
+/// The boot processor (0) is online from the start.
 // ATOMIC(protocol(IPI and Cross-CPU Barriers)): monotonic online-CPU bitmask published on AP startup
-static ONLINE: AtomicU64 = AtomicU64::new(1);
+static ONLINE: [AtomicU64; MAXIMUM_GROUPS] = {
+    let mut words = [const { AtomicU64::new(0) }; MAXIMUM_GROUPS];
+    words[0] = AtomicU64::new(1);
+    words
+};
 
 /// [`KeNumberProcessors`](https://learn.microsoft.com/en-us/windows-hardware/drivers/kernel/kenumberprocessors):
 /// exported single-byte count of active processors in group 0.
@@ -38,11 +42,17 @@ static ONLINE: AtomicU64 = AtomicU64::new(1);
 pub(crate) static KeNumberProcessors: crate::debug::variables::Variable<AtomicU8> =
     crate::debug::variables::Variable::new(AtomicU8::new(1));
 
+/// Boot-discovered processor group topology. Falls back to the 1-CPU boot
+/// processor topology before `hal::platform::init`.
+pub(crate) fn topology() -> GroupTopology {
+    platform::try_get().map_or_else(|| GroupTopology::new(1, 64), |p| *p.topology())
+}
+
 /// [`KeQueryActiveProcessors`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kequeryactiveprocessors):
 /// the bitmask of currently active processors in group 0.
 #[allow(non_snake_case)]
 pub(crate) extern "C" fn KeQueryActiveProcessors() -> usize {
-    crate::rt::usize_from_u64(online())
+    crate::rt::usize_from_u64(online_group(0))
 }
 
 /// How long a processor gets to report in: 100 ns units. Generous; an
@@ -51,55 +61,77 @@ const START_TIMEOUT: u64 = 5 * 10_000_000;
 
 /// The stack each processor started on, handed off to its idle thread in
 /// [`super::thread::init_cpu`].
-static STACKS: [super::SpinLock<Option<KernelStack>>; platform::MAX_CPUS] =
-    [const { super::SpinLock::new(super::Rank::TableLeaf, None) }; platform::MAX_CPUS];
+static STACKS: super::SpinLock<Vec<Option<KernelStack>>> =
+    super::SpinLock::new(super::Rank::TableLeaf, Vec::new());
 
 /// Record the stack processor `number` starts on, returning its bounds.
 pub(crate) fn set_stack(number: usize, stack: KernelStack) -> StackBounds {
     let bounds = stack.bounds();
-    let prev = STACKS[number].lock().replace(stack);
+    let mut stacks = STACKS.lock();
+    if stacks.len() <= number {
+        stacks.resize_with(number + 1, || None);
+    }
+    let prev = stacks[number].replace(stack);
     debug_assert!(prev.is_none(), "CPU {number} boot stack set twice");
     bounds
 }
 
 /// Take ownership of the stack processor `number` started on for its idle thread.
 pub(crate) fn take_stack(number: usize) -> KernelStack {
-    STACKS[number]
+    STACKS
         .lock()
-        .take()
+        .get_mut(number)
+        .and_then(Option::take)
         .expect("CPU boot stack already taken or never set")
 }
 
-/// The mask of running processors.
-pub(crate) fn online() -> u64 {
-    ONLINE.load(Ordering::Acquire)
+/// The set of all currently running processors across every group.
+pub(crate) fn online_set() -> CpuSet {
+    let mut words = [0u64; MAXIMUM_GROUPS];
+    for (dst, src) in words.iter_mut().zip(&ONLINE) {
+        *dst = src.load(Ordering::Acquire);
+    }
+    CpuSet::from_words(words)
+}
+
+/// Bitmask of currently running processors in processor `group` (bits `0..group_size`).
+pub(crate) fn online_group(group: u16) -> u64 {
+    topology().group_affinity(group, &online_set())
 }
 
 pub(crate) fn online_count() -> usize {
-    ONLINE.load(Ordering::Acquire).count_ones() as usize
+    online_set().count() as usize
 }
 
 pub(crate) fn online_count_u32() -> u32 {
-    ONLINE.load(Ordering::Acquire).count_ones()
+    online_set().count()
+}
+
+/// Number of processor groups with at least one online processor (`1..=MAXIMUM_GROUPS`).
+pub(crate) fn active_group_count() -> u16 {
+    let topo = topology();
+    let online = online_set();
+    let mut count = 0u16;
+    for g in 0..topo.group_count() {
+        if topo.group_affinity(g, &online) != 0 {
+            count += 1;
+        }
+    }
+    count.max(1)
 }
 
 /// `ALL_PROCESSOR_GROUPS`.
-const ALL_PROCESSOR_GROUPS: u16 = 0xFFFF;
+const ALL_PROCESSOR_GROUPS: u16 = topology::ALL_GROUPS;
 
 /// [`KeQueryActiveProcessorCountEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kequeryactiveprocessorcountex):
-/// the processors running in a group, or in all groups. There is one
-/// Active processor count in `group` (`ALL_PROCESSOR_GROUPS` or group `0`).
+/// the processors running in `group`, or across all groups for `ALL_PROCESSOR_GROUPS`.
 pub(crate) fn active_processor_count(group: u16) -> u32 {
-    match group {
-        ALL_PROCESSOR_GROUPS | 0 => online_count_u32(),
-        _ => 0,
-    }
+    topology().active_count_in_group(group, &online_set())
 }
 
 /// [`KeQueryActiveProcessorCount`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kequeryactiveprocessorcount):
 /// the processors running in group 0, and, if asked, their mask. With
-/// no mask asked for, Windows counts every group's processors; there is
-/// only group 0.
+/// no mask asked for, Windows counts every group's processors.
 ///
 /// # Safety
 /// `mask` is null or writable.
@@ -108,44 +140,62 @@ pub(crate) unsafe extern "C" fn KeQueryActiveProcessorCount(mask: *mut u64) -> u
     if mask.is_null() {
         return active_processor_count(ALL_PROCESSOR_GROUPS);
     }
-    let online = online();
+    let g0 = online_group(0);
     // SAFETY: per the contract.
-    unsafe { mask.write_unaligned(online) };
-    online.count_ones()
+    unsafe { mask.write_unaligned(g0) };
+    g0.count_ones()
 }
 
 pub(crate) fn is_online(number: usize) -> bool {
-    ONLINE.load(Ordering::Acquire) & 1 << number != 0
+    let word = number / 64;
+    word < MAXIMUM_GROUPS && (ONLINE[word].load(Ordering::Acquire) & (1u64 << (number % 64))) != 0
 }
 
 /// Start every processor firmware listed besides this one. Returns how
 /// many are running; a processor that cannot be started is an error.
 pub(crate) fn start_all(info: &BootInfo) -> Result<usize, &'static str> {
     let cpus = platform::get().cpus().len();
-    if cpus > 1 {
-        arch::smp_prepare(info)?;
+    if cpus <= 1 {
+        return Ok(online_count());
     }
+    arch::smp_prepare(info)?;
+    let mut started_ok = Ok(());
     for number in 1..cpus {
         if !arch::cpu_prepare(number) {
-            return Err("no memory for a processor's state");
+            started_ok = Err("no memory for a processor's state");
+            break;
         }
-        super::dpc::prepare_cpu(number)?;
-        let stack = memory::stack::alloc().ok_or("no memory for a processor's stack")?;
+        if let Err(why) = super::dpc::prepare_cpu(number) {
+            started_ok = Err(why);
+            break;
+        }
+        let Some(stack) = memory::stack::alloc() else {
+            started_ok = Err("no memory for a processor's stack");
+            break;
+        };
         let bounds = set_stack(number, stack);
         // SAFETY: `smp_prepare` and `cpu_prepare(number)` succeeded and `bounds` is exclusively owned.
-        unsafe { arch::cpu_start(number, bounds.top) }?;
+        if let Err(why) = unsafe { arch::cpu_start(number, bounds.top) } {
+            started_ok = Err(why);
+            break;
+        }
         let deadline = time::interrupt_time() + START_TIMEOUT;
         while !is_online(number) {
             if time::interrupt_time() > deadline {
                 kprintln!("ke: processor {number} did not start");
-                return Err("a processor did not start");
+                started_ok = Err("a processor did not start");
+                break;
             }
             core::hint::spin_loop();
         }
+        if started_ok.is_err() {
+            break;
+        }
     }
-    if cpus > 1 {
-        arch::smp_finish();
-    }
+    // Always tear down the low-memory SMP trampoline before returning, even on
+    // partial AP bring-up failure.
+    arch::smp_finish();
+    started_ok?;
     Ok(online_count())
 }
 
@@ -160,8 +210,15 @@ pub(crate) fn ap_main(number: usize) -> ! {
     if let Err(why) = thread::init_cpu(take_stack(number)) {
         panic!("processor {number}: {why}");
     }
-    KeNumberProcessors.0.fetch_add(1, Ordering::AcqRel);
-    ONLINE.fetch_or(1 << number, Ordering::Release);
+    if let Some((0, _)) = u32::try_from(number)
+        .ok()
+        .and_then(|n| topology().number_from_index(n))
+    {
+        KeNumberProcessors.0.fetch_add(1, Ordering::AcqRel);
+    }
+    if let Some(word) = ONLINE.get(number / 64) {
+        word.fetch_or(1u64 << (number % 64), Ordering::Release);
+    }
     // SAFETY: AP bootstrap is complete and no masked-IRQ guard is held.
     unsafe { arch::enable_interrupts() };
     thread::idle_loop()
@@ -172,22 +229,29 @@ pub(crate) fn ap_main(number: usize) -> ! {
 /// clock interrupts. Returns the number running.
 pub(crate) fn self_test() -> Result<usize, &'static str> {
     let cpus = platform::get().cpus().len();
+    let topo = topology();
     if online_count() != cpus {
         return Err("not every processor firmware listed is running");
     }
-    if usize::from(KeNumberProcessors.0.load(Ordering::Acquire)) != online_count() {
-        return Err("KeNumberProcessors does not match online processor count");
+    let g0 = active_processor_count(0);
+    if u32::from(KeNumberProcessors.0.load(Ordering::Acquire)) != g0 {
+        return Err("KeNumberProcessors does not match group 0 active processor count");
     }
     if active_processor_count(ALL_PROCESSOR_GROUPS) as usize != online_count()
-        || active_processor_count(0) as usize != online_count()
-        || active_processor_count(1) != 0
+        || active_processor_count(topo.group_count()) != 0
     {
-        return Err("the active processor count is not the processors running, all in group 0");
+        return Err("active processor counts do not match the configured processor groups");
     }
-    let before: [u64; platform::MAX_CPUS] =
-        core::array::from_fn(|n| arch::percpu_of(n).map_or(0, |p| p.ticks()));
+    for g in 0..topo.group_count() {
+        if active_processor_count(g) != u32::from(topo.group_size(g)) {
+            return Err("a processor group does not have all its configured processors online");
+        }
+    }
+    let before: Vec<u64> = (0..cpus)
+        .map(|n| arch::percpu_of(n).map_or(0, |p| p.ticks()))
+        .collect();
     time::stall(250_000);
-    for (number, &was) in before.iter().enumerate().take(cpus) {
+    for (number, &was) in before.iter().enumerate() {
         let now = arch::percpu_of(number).map_or(0, |p| p.ticks());
         // 16 expected in a quarter second.
         if now - was < 8 {
@@ -209,11 +273,12 @@ pub(crate) unsafe extern "C" fn KeGetCurrentProcessorNumberEx(
 ) -> u32 {
     let index = super::pcr::current_processor();
     if !number.is_null() {
+        let info = super::pcr::current_group_info();
         // SAFETY: per the contract.
         unsafe {
             number.write_unaligned(PROCESSOR_NUMBER {
-                Group: 0,
-                Number: u8::try_from(index).unwrap_or(u8::MAX),
+                Group: u16::from(info.group),
+                Number: info.group_index,
                 Reserved: 0,
             });
         }
@@ -224,12 +289,12 @@ pub(crate) unsafe extern "C" fn KeGetCurrentProcessorNumberEx(
 /// Convert a `PROCESSOR_NUMBER` into a zero-based system processor index (or
 /// `topology::INVALID_INDEX` if out of range).
 pub(crate) fn processor_index_from_number(number: PROCESSOR_NUMBER) -> u32 {
-    topology::index_from_number(
-        number.Group,
-        number.Number,
-        number.Reserved,
-        online_count_u32(),
-    )
+    let idx = topology().index_from_number(number.Group, number.Number, number.Reserved);
+    if idx != topology::INVALID_INDEX && is_online(idx as usize) {
+        idx
+    } else {
+        topology::INVALID_INDEX
+    }
 }
 
 /// [`KeGetProcessorIndexFromNumber`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kegetprocessorindexfromnumber).
@@ -256,7 +321,10 @@ pub(crate) unsafe extern "C" fn KeGetProcessorNumberFromIndex(
     index: u32,
     number: *mut PROCESSOR_NUMBER,
 ) -> NTSTATUS {
-    let Some((group, in_group)) = topology::number_from_index(index, online_count_u32()) else {
+    if !is_online(index as usize) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let Some((group, in_group)) = topology().number_from_index(index) else {
         return STATUS_INVALID_PARAMETER;
     };
     // SAFETY: per the contract.
@@ -275,53 +343,48 @@ pub(crate) unsafe extern "C" fn KeGetProcessorNumberFromIndex(
 /// added while the system runs.
 #[allow(non_snake_case)]
 pub(crate) extern "C" fn KeQueryMaximumProcessorCountEx(group: u16) -> u32 {
-    topology::count_in_group(group, online_count_u32())
+    topology().max_count_in_group(group)
 }
 
 /// [`KeQueryNodeMaximumProcessorCount`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kequerynodemaximumprocessorcount):
-/// maximum processors in NUMA node `node_number` (`rdbss.sys`). NK runs a
-/// single NUMA node (`0`).
+/// maximum processors in NUMA node `node_number` (`rdbss.sys`). Each active
+/// processor group is its own NUMA node (matching Windows 10).
 #[allow(non_snake_case)]
 pub(crate) extern "C" fn KeQueryNodeMaximumProcessorCount(node_number: u16) -> u16 {
-    if node_number == 0 {
-        u16::try_from(online_count_u32()).unwrap_or(u16::MAX)
-    } else {
-        0
-    }
+    u16::from(topology().group_size(node_number))
 }
 
 /// [`KeQueryActiveGroupCount`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kequeryactivegroupcount):
-/// one.
+/// number of processor groups with at least one active processor.
 #[allow(non_snake_case)]
 pub(crate) extern "C" fn KeQueryActiveGroupCount() -> u16 {
-    1
+    active_group_count()
 }
 
 /// [`KeQueryMaximumGroupCount`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kequerymaximumgroupcount):
-/// one.
+/// maximum configured processor groups (static after boot).
 #[allow(non_snake_case)]
 pub(crate) extern "C" fn KeQueryMaximumGroupCount() -> u16 {
-    1
+    topology().group_count()
 }
 
 /// [`KeQueryGroupAffinity`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kequerygroupaffinity):
 /// the running processors of a group, as a mask.
 #[allow(non_snake_case)]
 pub(crate) extern "C" fn KeQueryGroupAffinity(group: u16) -> usize {
-    crate::rt::usize_from_u64(topology::group_affinity(group, online()))
+    crate::rt::usize_from_u64(online_group(group))
 }
 
 /// [`KeGetCurrentNodeNumber`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kegetcurrentnodenumber):
-/// the NUMA node of the processor running the caller. There is one
-/// node.
+/// the NUMA node of the processor running the caller (1:1 with group).
 #[allow(non_snake_case)]
 pub(crate) extern "C" fn KeGetCurrentNodeNumber() -> u16 {
-    0
+    super::pcr::current_group()
 }
 
-/// Highest NUMA node number (`0`; NK runs a single NUMA node).
-pub(crate) const fn highest_node_number() -> u16 {
-    0
+/// Highest active NUMA node number (`active_group_count() - 1`).
+pub(crate) fn highest_node_number() -> u16 {
+    active_group_count().saturating_sub(1)
 }
 
 /// [`KeQueryNodeActiveAffinity`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kequerynodeactiveaffinity):
@@ -336,16 +399,10 @@ pub(crate) unsafe extern "C" fn KeQueryNodeActiveAffinity(
     affinity: *mut GROUP_AFFINITY,
     count: *mut u16,
 ) {
-    let (mask, processors) = topology::node_affinity(node, online());
+    let (ga, processors) = topology().node_affinity(node, &online_set());
     if !affinity.is_null() {
         // SAFETY: caller guarantees non-null `affinity` is writable.
-        unsafe {
-            affinity.write_unaligned(GROUP_AFFINITY {
-                Mask: crate::rt::usize_from_u64(mask),
-                Group: 0,
-                Reserved: [0; 3],
-            });
-        }
+        unsafe { affinity.write_unaligned(ga.to_abi()) };
     }
     if !count.is_null() {
         // SAFETY: caller guarantees non-null `count` is writable.
@@ -355,7 +412,7 @@ pub(crate) unsafe extern "C" fn KeQueryNodeActiveAffinity(
 
 /// [`KeQueryLogicalProcessorRelationship`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kequerylogicalprocessorrelationship):
 /// the records of a relationship, for one processor or all
-/// (`topology::relationships`). `length` is that of the buffer on
+/// (`topology::relationships_multi`). `length` is that of the buffer on
 /// entry, and what the records take on return; a processor number
 /// that names no processor is `STATUS_INVALID_PARAMETER` and leaves it.
 ///
@@ -382,32 +439,34 @@ pub(crate) unsafe extern "C" fn KeQueryLogicalProcessorRelationship(
         }
         Some(index)
     };
-    let (status, needed) =
-        topology::relationships(processor, relationship, online(), given, |at, record| {
-            let to = information.wrapping_byte_add(at as usize);
-            match *record {
-                Record::Processor(entry) => {
-                    // SAFETY: `topology::relationships` bounds `at` within the caller's `*length` bytes.
-                    unsafe {
-                        to.cast::<PROCESSOR_RELATIONSHIP_ENTRY>()
-                            .write_unaligned(entry);
-                    }
-                }
-                Record::NumaNode(entry) => {
-                    // SAFETY: `topology::relationships` bounds `at` within the caller's `*length` bytes.
-                    unsafe {
-                        to.cast::<NUMA_NODE_RELATIONSHIP_ENTRY>()
-                            .write_unaligned(entry);
-                    }
-                }
-                Record::Group(entry) => {
-                    // SAFETY: `topology::relationships` bounds `at` within the caller's `*length` bytes.
-                    unsafe {
-                        to.cast::<GROUP_RELATIONSHIP_ENTRY>().write_unaligned(entry);
-                    }
-                }
+    let topo = topology();
+    let online = online_set();
+    let mut staged = Vec::new();
+    let (status, needed) = topology::relationships_multi(
+        &topo,
+        &online,
+        processor,
+        relationship,
+        given,
+        |_at, record| match *record {
+            MultiRecord::Processor(entry) => {
+                staged.extend_from_slice(nk_pod::as_bytes_slice(core::slice::from_ref(&entry)));
             }
-        });
+            MultiRecord::NumaNode(entry) => {
+                staged.extend_from_slice(nk_pod::as_bytes_slice(core::slice::from_ref(&entry)));
+            }
+            MultiRecord::Group { header, infos } => {
+                staged.extend_from_slice(nk_pod::as_bytes_slice(core::slice::from_ref(&header)));
+                staged.extend_from_slice(nk_pod::as_bytes_slice(infos));
+            }
+        },
+    );
+    if status == STATUS_SUCCESS && !staged.is_empty() {
+        // SAFETY: `topology::relationships_multi` only returns `STATUS_SUCCESS`
+        // when `staged.len() == needed <= given`, and caller guarantees
+        // `information` is writable for `*length` (`given`) bytes.
+        unsafe { core::ptr::copy_nonoverlapping(staged.as_ptr(), information, staged.len()) };
+    }
     // SAFETY: caller guarantees `length` is writable.
     unsafe { length.write_unaligned(needed) };
     status
@@ -425,7 +484,10 @@ pub(crate) unsafe extern "C" fn KeProcessorGroupAffinity(
     affinity: *mut GROUP_AFFINITY,
     index: u32,
 ) {
-    let Some((group, in_group)) = topology::number_from_index(index, online_count_u32()) else {
+    let Some((group, in_group)) = is_online(index as usize)
+        .then(|| topology().number_from_index(index))
+        .flatten()
+    else {
         crate::debug::bugcheck(format_args!(
             "KeProcessorGroupAffinity for processor {index}, which there is not"
         ));
@@ -478,8 +540,7 @@ unsafe fn notify_processor(
     status: NTSTATUS,
     operation: &mut NTSTATUS,
 ) {
-    let (group, in_group) =
-        topology::number_from_index(index, online_count_u32()).unwrap_or((0, 0));
+    let (group, in_group) = topology().number_from_index(index).unwrap_or((0, 0));
     let mut change = KE_PROCESSOR_CHANGE_NOTIFY_CONTEXT {
         State: state,
         NtNumber: index,
@@ -668,9 +729,10 @@ unsafe extern "C" fn noted(
         return;
     };
     let nth = notes.fetch_add(1, Ordering::Relaxed);
+    let (exp_group, exp_num) = topology().number_from_index(nth).unwrap_or((0, u8::MAX));
     let named = PROCESSOR_NUMBER {
-        Group: 0,
-        Number: u8::try_from(nth).unwrap_or(u8::MAX),
+        Group: exp_group,
+        Number: exp_num,
         Reserved: 0,
     };
     let status = if change.State == KE_PROCESSOR_ADD_FAILURE_NOTIFY {
@@ -737,16 +799,20 @@ fn processor_change_test(processors: u32) -> Result<(), &'static str> {
 
 #[cfg(feature = "selftest")]
 /// `KeQueryLogicalProcessorRelationship` tells the length first, then
-/// writes a package and a core for each processor, the node and the
-/// group, and nothing past the length.
+/// writes a package and a core for each processor, one NUMA node per group,
+/// the group record, and nothing past the length.
 fn relationships_test(processors: u32) -> Result<(), &'static str> {
+    use nk_ntabi::sysinfo::{
+        GROUP_RELATIONSHIP_HEADER, NUMA_NODE_RELATIONSHIP_ENTRY, PROCESSOR_GROUP_INFO,
+        PROCESSOR_RELATIONSHIP_ENTRY,
+    };
     const ALL: u32 = nk_ntabi::sysinfo::RELATION_ALL;
     const GUARD: u8 = 0xA5;
-    // A package and a core for each of up to 64 processors, a node, a
-    // group, and a byte that must stay as it is.
-    let mut buffer = [GUARD; 64 * 0x60 + 0x80 + 1];
-    let information = (&raw mut buffer).cast::<u8>();
-    let expected = processors * 0x60 + 0x80;
+    let topo = topology();
+    let group_count = u32::from(topo.group_count());
+    let expected = processors * 0x60 + group_count * 0x30 + 0x20 + group_count * 0x30;
+    let mut buffer = alloc::vec![GUARD; expected as usize + 1];
+    let information = buffer.as_mut_ptr();
     let mut length = 0u32;
     let null = core::ptr::null();
     // SAFETY: pointers are to locals; `length == 0` queries the required size.
@@ -761,50 +827,95 @@ fn relationships_test(processors: u32) -> Result<(), &'static str> {
     if status != STATUS_SUCCESS || length != expected {
         return Err("the records were not written into a buffer of their length");
     }
-    for processor in 0..processors as usize {
-        let package_ptr = information
-            .wrapping_add(processor * 0x60)
-            .cast::<PROCESSOR_RELATIONSHIP_ENTRY>();
-        // SAFETY: `package_ptr` lies within the `expected` bytes written to `buffer`.
-        let package = unsafe { package_ptr.read_unaligned() };
-        let core_ptr = information
-            .wrapping_add(processor * 0x60 + 0x30)
-            .cast::<PROCESSOR_RELATIONSHIP_ENTRY>();
-        // SAFETY: `core_ptr` lies within the `expected` bytes written to `buffer`.
-        let core = unsafe { core_ptr.read_unaligned() };
-        let own = 1usize << processor;
-        if (package.Relationship, package.Size, package.GroupMask.Mask) != (3, 0x30, own)
-            || (core.Relationship, core.Size, core.GroupMask.Mask) != (0, 0x30, own)
+    for processor in 0..processors {
+        let (exp_group, exp_num) = topo
+            .number_from_index(processor)
+            .ok_or("processor missing from topology")?;
+        let off = processor as usize * 0x60;
+        let package = <PROCESSOR_RELATIONSHIP_ENTRY as nk_pod::FromBytes>::read_from(
+            &buffer[off..off + 0x30],
+        )
+        .ok_or("package relationship record truncated")?;
+        let core = <PROCESSOR_RELATIONSHIP_ENTRY as nk_pod::FromBytes>::read_from(
+            &buffer[off + 0x30..off + 0x60],
+        )
+        .ok_or("core relationship record truncated")?;
+        let own = 1usize << exp_num;
+        if (
+            package.Relationship,
+            package.Size,
+            package.GroupMask.Group,
+            package.GroupMask.Mask,
+        ) != (3, 0x30, exp_group, own)
+            || (
+                core.Relationship,
+                core.Size,
+                core.GroupMask.Group,
+                core.GroupMask.Mask,
+            ) != (0, 0x30, exp_group, own)
             || (core.GroupCount, core.Flags) != (1, 0)
         {
             return Err("a processor is not a core of its own in a package of its own");
         }
     }
-    let node_ptr = information
-        .wrapping_add(processors as usize * 0x60)
-        .cast::<NUMA_NODE_RELATIONSHIP_ENTRY>();
-    // SAFETY: `node_ptr` lies within the `expected` bytes written to `buffer`.
-    let node = unsafe { node_ptr.read_unaligned() };
-    let group_ptr = information
-        .wrapping_add(processors as usize * 0x60 + 0x30)
-        .cast::<GROUP_RELATIONSHIP_ENTRY>();
-    // SAFETY: `group_ptr` lies within the `expected` bytes written to `buffer`.
-    let group = unsafe { group_ptr.read_unaligned() };
-    if (node.Relationship, node.Size, node.NodeNumber) != (1, 0x30, 0)
-        || node.GroupMask.Mask as u64 != online()
-        || (group.Relationship, group.Size) != (4, 0x50)
-        || u32::from(group.ActiveProcessorCount) != processors
-        || group.ActiveProcessorMask as u64 != online()
-    {
-        return Err("the node and the group records are not of every running processor");
+    let nodes_base = processors as usize * 0x60;
+    for g in 0..topo.group_count() {
+        let off = nodes_base + usize::from(g) * 0x30;
+        let node = <NUMA_NODE_RELATIONSHIP_ENTRY as nk_pod::FromBytes>::read_from(
+            &buffer[off..off + 0x30],
+        )
+        .ok_or("NUMA node record truncated")?;
+        if (
+            node.Relationship,
+            node.Size,
+            node.NodeNumber,
+            node.GroupMask.Group,
+        ) != (1, 0x30, u32::from(g), g)
+            || node.GroupMask.Mask as u64 != online_group(g)
+        {
+            return Err("a NUMA node record does not match its processor group");
+        }
+    }
+    let group_base = nodes_base + group_count as usize * 0x30;
+    let hdr = <GROUP_RELATIONSHIP_HEADER as nk_pod::FromBytes>::read_from(
+        &buffer[group_base..group_base + 0x20],
+    )
+    .ok_or("group relationship header truncated")?;
+    let expected_group_size = 0x20 + group_count * 0x30;
+    if (
+        hdr.Relationship,
+        hdr.Size,
+        hdr.MaximumGroupCount,
+        hdr.ActiveGroupCount,
+    ) != (
+        4,
+        expected_group_size,
+        topo.group_count(),
+        topo.group_count(),
+    ) {
+        return Err("the group relationship header does not match the configured groups");
+    }
+    for g in 0..topo.group_count() {
+        let off = group_base + 0x20 + usize::from(g) * 0x30;
+        let info = <PROCESSOR_GROUP_INFO as nk_pod::FromBytes>::read_from(&buffer[off..off + 0x30])
+            .ok_or("processor group info entry truncated")?;
+        if info.ActiveProcessorCount != topo.group_size(g)
+            || info.MaximumProcessorCount != topo.group_size(g)
+            || info.ActiveProcessorMask as u64 != online_group(g)
+        {
+            return Err("a processor group info entry does not match its online processors");
+        }
     }
     if buffer[expected as usize..].iter().any(|&b| b != GUARD) {
         return Err("the records were written past their length");
     }
     // One processor: its core alone; a processor there is not.
+    let (last_group, last_num) = topo
+        .number_from_index(processors - 1)
+        .ok_or("last processor missing from topology")?;
     let mut number = PROCESSOR_NUMBER {
-        Group: 0,
-        Number: u8::try_from(processors - 1).unwrap_or(u8::MAX),
+        Group: last_group,
+        Number: last_num,
         Reserved: 0,
     };
     length = 0x30;
@@ -812,13 +923,17 @@ fn relationships_test(processors: u32) -> Result<(), &'static str> {
     let status = unsafe {
         KeQueryLogicalProcessorRelationship(&raw const number, 0, information, &raw mut length)
     };
-    let core_ptr = information.cast::<PROCESSOR_RELATIONSHIP_ENTRY>();
-    // SAFETY: `core_ptr` lies within the `0x30` bytes written to `buffer`.
-    let core = unsafe { core_ptr.read_unaligned() };
-    if status != STATUS_SUCCESS || length != 0x30 || core.GroupMask.Mask != 1 << (processors - 1) {
+    let core = <PROCESSOR_RELATIONSHIP_ENTRY as nk_pod::FromBytes>::read_from(&buffer[..0x30])
+        .ok_or("single-processor core record truncated")?;
+    if status != STATUS_SUCCESS
+        || length != 0x30
+        || core.GroupMask.Group != last_group
+        || core.GroupMask.Mask != 1usize << last_num
+    {
         return Err("the core of one processor was not its own record");
     }
-    number.Number = u8::try_from(processors).unwrap_or(u8::MAX);
+    number.Group = topo.group_count();
+    number.Number = 0;
     length = 0x1234;
     // SAFETY: pointers are to locals; invalid processor returns before writing `information`.
     let status = unsafe {
@@ -839,10 +954,12 @@ fn relationships_test(processors: u32) -> Result<(), &'static str> {
 
 #[cfg(feature = "selftest")]
 #[allow(deprecated)]
-/// The processor queries answer for one group and one node holding
-/// every running processor. Returns the processors.
+/// The processor queries answer consistently across every active group and
+/// NUMA node. Returns the total online processors.
 pub(crate) fn queries_test() -> Result<u32, &'static str> {
     let processors = online_count_u32();
+    let topo = topology();
+    let group_count = topo.group_count();
     let mut number = PROCESSOR_NUMBER {
         Group: 9,
         Number: 9,
@@ -856,62 +973,73 @@ pub(crate) fn queries_test() -> Result<u32, &'static str> {
     let mut count = 0u16;
     let old = irql::raise(irql::DISPATCH_LEVEL);
     let here = super::pcr::current_processor();
+    let here_info = super::pcr::current_group_info();
+    let here_node = KeGetCurrentNodeNumber();
     // SAFETY: `&raw mut number` points to a local `PROCESSOR_NUMBER`.
     let index = unsafe { KeGetCurrentProcessorNumberEx(&raw mut number) };
     // SAFETY: null output pointer is explicitly permitted by `KeGetCurrentProcessorNumberEx`.
     let null = unsafe { KeGetCurrentProcessorNumberEx(core::ptr::null_mut()) };
     irql::lower(old);
-    if (index, null) != (here, here) || (number.Group, u32::from(number.Number)) != (0, here) {
-        return Err("KeGetCurrentProcessorNumberEx is not this processor in group 0");
+    if (index, null) != (here, here)
+        || (number.Group, number.Number) != (u16::from(here_info.group), here_info.group_index)
+        || here_node != u16::from(here_info.group)
+    {
+        return Err("KeGetCurrentProcessorNumberEx is not this processor's group and index");
     }
     // SAFETY: `&raw const number` points to a local `PROCESSOR_NUMBER`.
     let idx = unsafe { KeGetProcessorIndexFromNumber(&raw const number) };
     if idx != here {
         return Err("a processor's number did not lead back to its index");
     }
-    number.Group = 1;
+    number.Group = group_count;
     // SAFETY: `&raw const number` points to a local `PROCESSOR_NUMBER`.
     let bad_idx = unsafe { KeGetProcessorIndexFromNumber(&raw const number) };
     if bad_idx != topology::INVALID_INDEX {
-        return Err("a processor of group 1 has an index");
+        return Err("an out-of-range group has a processor index");
     }
+    let (exp_last_group, exp_last_num) = topo
+        .number_from_index(processors - 1)
+        .ok_or("last processor missing from topology")?;
     // SAFETY: `&raw mut number` points to a local `PROCESSOR_NUMBER`.
     let last_status = unsafe { KeGetProcessorNumberFromIndex(processors - 1, &raw mut number) };
-    let last_num = (number.Group, u32::from(number.Number), number.Reserved);
+    let last_num = (number.Group, number.Number, number.Reserved);
     // SAFETY: `&raw mut number` points to a local `PROCESSOR_NUMBER`.
     let oob_status = unsafe { KeGetProcessorNumberFromIndex(processors, &raw mut number) };
     if last_status != STATUS_SUCCESS
-        || last_num != (0, processors - 1, 0)
+        || last_num != (exp_last_group, exp_last_num, 0)
         || oob_status != STATUS_INVALID_PARAMETER
     {
         return Err("KeGetProcessorNumberFromIndex did not name the last processor only");
     }
-    // SAFETY: `&raw mut affinity` and `&raw mut count` point to locals.
-    unsafe { KeQueryNodeActiveAffinity(0, &raw mut affinity, &raw mut count) };
-    if (affinity.Mask as u64, affinity.Group, u32::from(count)) != (online(), 0, processors) {
-        return Err("node 0 does not have every running processor");
+    for g in 0..group_count {
+        // SAFETY: `&raw mut affinity` and `&raw mut count` point to locals.
+        unsafe { KeQueryNodeActiveAffinity(g, &raw mut affinity, &raw mut count) };
+        if (affinity.Mask as u64, affinity.Group, count)
+            != (online_group(g), g, u16::from(topo.group_size(g)))
+        {
+            return Err("a NUMA node does not match its group's running processors");
+        }
+        if KeQueryMaximumProcessorCountEx(g) != u32::from(topo.group_size(g))
+            || active_processor_count(g) != u32::from(topo.group_size(g))
+            || KeQueryGroupAffinity(g) as u64 != online_group(g)
+        {
+            return Err("group processor counts or affinity do not match topology");
+        }
     }
     // SAFETY: `&raw mut affinity` points to a local; null count is permitted.
-    unsafe { KeQueryNodeActiveAffinity(1, &raw mut affinity, core::ptr::null_mut()) };
+    unsafe { KeQueryNodeActiveAffinity(group_count, &raw mut affinity, core::ptr::null_mut()) };
     if affinity.Mask != 0 {
         return Err("a node there is not has processors");
     }
-    let counts = (
-        KeQueryMaximumProcessorCountEx(0),
-        KeQueryMaximumProcessorCountEx(0xFFFF),
-        KeQueryMaximumProcessorCountEx(1),
-        active_processor_count(0),
-    );
-    if counts != (processors, processors, 0, processors) {
-        return Err("the processor counts of group 0 are not the running processors");
-    }
-    if (KeQueryActiveGroupCount(), KeQueryMaximumGroupCount()) != (1, 1)
-        || (KeGetCurrentNodeNumber(), highest_node_number()) != (0, 0)
-        || KeQueryGroupAffinity(0) as u64 != online()
-        || KeQueryGroupAffinity(1) != 0
+    if KeQueryMaximumProcessorCountEx(ALL_PROCESSOR_GROUPS) != processors
+        || KeQueryMaximumProcessorCountEx(group_count) != 0
+        || KeQueryActiveGroupCount() != group_count
+        || KeQueryMaximumGroupCount() != group_count
+        || highest_node_number() != group_count - 1
+        || KeQueryGroupAffinity(group_count) != 0
         || KeGetRecommendedSharedDataAlignment() != 64
     {
-        return Err("the groups, nodes or cache line are not NK's one of each");
+        return Err("group counts, highest node, or cache line do not match topology");
     }
     relationships_test(processors)?;
     processor_change_test(processors)?;
@@ -922,7 +1050,7 @@ pub(crate) fn queries_test() -> Result<u32, &'static str> {
     };
     // SAFETY: a local.
     unsafe { KeProcessorGroupAffinity(&raw mut one, processors - 1) };
-    if (one.Mask, one.Group, one.Reserved) != (1 << (processors - 1), 0, [0; 3]) {
+    if (one.Mask, one.Group, one.Reserved) != (1usize << exp_last_num, exp_last_group, [0; 3]) {
         return Err("KeProcessorGroupAffinity is not the one processor asked for");
     }
     KeReportCacheIncoherentDevice();

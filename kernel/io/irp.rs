@@ -1794,11 +1794,7 @@ unsafe fn capture_user_targets(
     if pb.target_process.is_none() {
         // Capture the current (possibly attached) process whose address space
         // owns the probed `UserBuffer` / `UserIosb`.
-        let proc_ptr = crate::process::process::current_ptr();
-        if !proc_ptr.is_null() {
-            // SAFETY: `proc_ptr` is the live current `EPROCESS`.
-            pb.target_process = Some(unsafe { crate::object::object::ObRef::new_typed(proc_ptr) });
-        }
+        pb.target_process = crate::process::process::active_address_space_ref();
     }
     // Capture the caller's output user buffer whenever NK recorded its room
     // (covers both buffered requests and NEITHER-I/O requests that a file
@@ -3032,8 +3028,8 @@ fn complete_request(completing: CompletingIrp) {
         // SAFETY: `irp_thread` is live while `tracked_thread_ref` / `held_thread` holds it.
         crate::process::process::thread_process(unsafe { &*irp_thread.cast() })
     };
-    let cur_proc = crate::process::process::current_ptr();
-    let same_process = !req_proc.is_null() && req_proc == cur_proc;
+    let same_process = !req_proc.is_null()
+        && req_proc.addr() == crate::process::process::active_address_space_id();
     let needs_user_buf_copy = (flags & IRP_BUFFERED_IO != 0)
         && (flags & IRP_INPUT_OPERATION != 0)
         && !nt_error(status)

@@ -257,7 +257,7 @@ fn verify_bridge_and_msix() -> Result<(), &'static str> {
 
     // 3. Verify `Raw::MessagesSpread` distributes a multi-vector MSI-X block
     //    across distinct online CPUs with distinct LAPIC destination addresses.
-    let online = smp::online();
+    let online = smp::online_group(0);
     if online.count_ones() < 2 {
         return Err("pci.bridge_msix requires at least 2 online CPUs");
     }

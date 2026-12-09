@@ -2253,7 +2253,7 @@ pub(crate) unsafe extern "C" fn MmCopyVirtualMemory(
     if buffer_size == 0 {
         return STATUS_SUCCESS;
     }
-    let cur_proc = process::current_ptr();
+    let cur_proc_id = process::active_address_space_id();
     let src_proc = from_process;
     let dst_proc = to_process;
     let src_va = from_address.addr() as u64;
@@ -2280,8 +2280,8 @@ pub(crate) unsafe extern "C" fn MmCopyVirtualMemory(
     let mut rem = buffer_size;
     let mut cur_src = src_va;
     let mut cur_dst = dst_va;
-    let src_is_current = src_proc == cur_proc;
-    let dst_is_current = dst_proc == cur_proc;
+    let src_is_current = src_proc.addr() == cur_proc_id;
+    let dst_is_current = dst_proc.addr() == cur_proc_id;
 
     while rem > 0 {
         let src_off = (cur_src & PAGE_MASK) as usize;

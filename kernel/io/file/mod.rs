@@ -736,16 +736,14 @@ unsafe fn create_stream_file_object(
             inherit: false,
             protect_from_close: false,
         };
-        // SAFETY: `body` is a live `FILE_TYPE` object allocated above.
-        match unsafe { handle::open_with(body, 0, attributes, true) } {
+        // SAFETY: `stream` is the live `FILE_TYPE` object allocated above with 1 creation ref.
+        let file_ref = unsafe { object::ObRef::<FILE_OBJECT>::adopt_typed(stream) };
+        match handle::KernelHandle::open(&file_ref, 0, attributes) {
             Ok(handle) => {
                 if !file_handle.is_null() {
-                    let h =
-                        core::ptr::with_exposed_provenance_mut(crate::rt::usize_from_u64(handle));
+                    let h = handle.into_handle().as_raw();
                     // SAFETY: caller guarantees non-null `file_handle` is writable.
                     unsafe { file_handle.write_unaligned(h) };
-                } else {
-                    close_kernel_handle(handle);
                 }
             }
             Err(_) => {
@@ -757,6 +755,7 @@ unsafe fn create_stream_file_object(
                 }
             }
         }
+        let _ = file_ref.into_typed_raw();
     }
     let vol_dev = if vpb.is_null() {
         core::ptr::null_mut()

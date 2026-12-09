@@ -1306,7 +1306,7 @@ mod embedded_tests {
         )]
         let threads = processors.max(2) as u32;
         for n in 0..threads as usize {
-            thread::create(body, 0, thread::NORMAL_PRIORITY, 1 << (n % processors))?;
+            thread::create_on_cpu(body, 0, thread::NORMAL_PRIORITY, n % processors)?;
         }
         thread::settle(threads_before);
         let lived = threads * ROUNDS;

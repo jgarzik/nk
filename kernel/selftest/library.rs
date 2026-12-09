@@ -352,7 +352,8 @@ fn forwarder() -> Result<(), &'static str> {
         ],
     );
     let pages = image.len().div_ceil(crate::memory::PAGE_SIZE);
-    let base = map::alloc_va(pages).ok_or("no address space")?;
+    let mapping = map::KernelMapping::reserve(pages).ok_or("no address space")?;
+    let base = mapping.va();
     let symbols = [
         Symbol::Name(b"Alpha"),
         Symbol::Ordinal(BASE as u16 + 2),
@@ -372,8 +373,7 @@ fn forwarder() -> Result<(), &'static str> {
     // SAFETY: address space reserved above for nothing else.
     let bound =
         unsafe { loader::bind_for_test("nkt-forward.sys", base, &image, exports, &symbols) };
-    // SAFETY: as above; never mapped.
-    unsafe { map::free_va(base, pages) };
+    drop(mapping);
     let bound = bound.ok_or("the test's image could not be entered")?;
     let kernel = crate::export::resolve(b"ntoskrnl.exe", b"KeSetEvent");
     let expected = [

@@ -1713,8 +1713,8 @@ mod embedded_tests {
         init_event(&REPLY, true, false);
         TAKEN.store(0, Ordering::Relaxed);
         STOP.store(false, Ordering::Release);
-        let other = 1 << (smp::online_count() - 1);
-        thread::create(partner, 0, thread::NORMAL_PRIORITY, other)?;
+        let other = smp::online_count() - 1;
+        thread::create_on_cpu(partner, 0, thread::NORMAL_PRIORITY, other)?;
         let mut rounds = 0;
         let deadline = time::interrupt_time() + 100_000_000;
         while rounds < ROUNDS && time::interrupt_time() < deadline {
@@ -1754,8 +1754,8 @@ mod embedded_tests {
         init_event(&EVENT, true, false);
         TAKEN.store(0, Ordering::Relaxed);
         STOP.store(false, Ordering::Release);
-        let other = 1 << (smp::online_count() - 1);
-        thread::create(taker, 0, thread::NORMAL_PRIORITY, other)?;
+        let other = smp::online_count() - 1;
+        thread::create_on_cpu(taker, 0, thread::NORMAL_PRIORITY, other)?;
         let mut effective = 0u64;
         let until = time::interrupt_time() + 5_000_000;
         let mut round = 0u64;

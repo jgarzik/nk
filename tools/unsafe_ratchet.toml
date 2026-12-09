@@ -14,16 +14,16 @@ io_raw_deref_allowlist = [
 ]
 
 [production]
-interior_unsafe_fn = 943
-unsafe_stmts = 9747
+interior_unsafe_fn = 942
+unsafe_stmts = 9700
 safe_fn_raw_ptr = 210
 unsafe_impl_send_sync = 58
 missing_invariants = 0
 per_the_contract_safe = 0
-per_the_contract_interior = 254
+per_the_contract_interior = 252
 mode_lowering = 0
 dot_body = 0
-provenance = 182
+provenance = 181
 ignored_user_params = 0
 atomics = 147
 seq_cst = 71
@@ -32,9 +32,13 @@ raw_ob_ref_deref = 0
 raw_pool_alloc = 0
 raw_frame_alloc = 0
 raw_thread_current = 0
+raw_process_current = 0
+raw_kernel_map = 0
+raw_handle_open = 0
+raw_resource_pushlock = 0
 
 [selftest]
-unsafe_stmts = 6200
+unsafe_stmts = 6185
 per_the_contract = 69
 provenance = 96
 dot_body = 0
@@ -58,10 +62,14 @@ raw_ob_ref_deref = 0
 raw_pool_alloc = 0
 raw_frame_alloc = 0
 raw_thread_current = 0
+raw_process_current = 0
+raw_kernel_map = 0
+raw_handle_open = 0
+raw_resource_pushlock = 0
 
 [subsystems.arch]
 interior_unsafe_fn = 86
-unsafe_stmts = 400
+unsafe_stmts = 394
 safe_fn_raw_ptr = 8
 unsafe_impl_send_sync = 3
 missing_invariants = 0
@@ -78,10 +86,14 @@ raw_ob_ref_deref = 0
 raw_pool_alloc = 0
 raw_frame_alloc = 0
 raw_thread_current = 0
+raw_process_current = 0
+raw_kernel_map = 0
+raw_handle_open = 0
+raw_resource_pushlock = 0
 
 [subsystems.cache]
 interior_unsafe_fn = 39
-unsafe_stmts = 506
+unsafe_stmts = 501
 safe_fn_raw_ptr = 7
 unsafe_impl_send_sync = 4
 missing_invariants = 0
@@ -98,6 +110,10 @@ raw_ob_ref_deref = 0
 raw_pool_alloc = 0
 raw_frame_alloc = 0
 raw_thread_current = 0
+raw_process_current = 0
+raw_kernel_map = 0
+raw_handle_open = 0
+raw_resource_pushlock = 0
 
 [subsystems.debug]
 interior_unsafe_fn = 2
@@ -118,10 +134,14 @@ raw_ob_ref_deref = 0
 raw_pool_alloc = 0
 raw_frame_alloc = 0
 raw_thread_current = 0
+raw_process_current = 0
+raw_kernel_map = 0
+raw_handle_open = 0
+raw_resource_pushlock = 0
 
 [subsystems.executive]
 interior_unsafe_fn = 42
-unsafe_stmts = 553
+unsafe_stmts = 552
 safe_fn_raw_ptr = 20
 unsafe_impl_send_sync = 9
 missing_invariants = 0
@@ -138,6 +158,10 @@ raw_ob_ref_deref = 0
 raw_pool_alloc = 0
 raw_frame_alloc = 0
 raw_thread_current = 0
+raw_process_current = 0
+raw_kernel_map = 0
+raw_handle_open = 0
+raw_resource_pushlock = 0
 
 [subsystems.export]
 interior_unsafe_fn = 0
@@ -158,10 +182,14 @@ raw_ob_ref_deref = 0
 raw_pool_alloc = 0
 raw_frame_alloc = 0
 raw_thread_current = 0
+raw_process_current = 0
+raw_kernel_map = 0
+raw_handle_open = 0
+raw_resource_pushlock = 0
 
 [subsystems.fsrtl]
 interior_unsafe_fn = 62
-unsafe_stmts = 857
+unsafe_stmts = 855
 safe_fn_raw_ptr = 11
 unsafe_impl_send_sync = 4
 missing_invariants = 0
@@ -178,6 +206,10 @@ raw_ob_ref_deref = 0
 raw_pool_alloc = 0
 raw_frame_alloc = 0
 raw_thread_current = 0
+raw_process_current = 0
+raw_kernel_map = 0
+raw_handle_open = 0
+raw_resource_pushlock = 0
 
 [subsystems.hal]
 interior_unsafe_fn = 28
@@ -198,6 +230,10 @@ raw_ob_ref_deref = 0
 raw_pool_alloc = 0
 raw_frame_alloc = 0
 raw_thread_current = 0
+raw_process_current = 0
+raw_kernel_map = 0
+raw_handle_open = 0
+raw_resource_pushlock = 0
 
 [subsystems.hwerror]
 interior_unsafe_fn = 3
@@ -218,10 +254,14 @@ raw_ob_ref_deref = 0
 raw_pool_alloc = 0
 raw_frame_alloc = 0
 raw_thread_current = 0
+raw_process_current = 0
+raw_kernel_map = 0
+raw_handle_open = 0
+raw_resource_pushlock = 0
 
 [subsystems.io]
 interior_unsafe_fn = 192
-unsafe_stmts = 2215
+unsafe_stmts = 2211
 safe_fn_raw_ptr = 27
 unsafe_impl_send_sync = 4
 missing_invariants = 0
@@ -229,7 +269,7 @@ per_the_contract_safe = 0
 per_the_contract_interior = 48
 mode_lowering = 0
 dot_body = 0
-provenance = 30
+provenance = 29
 ignored_user_params = 0
 atomics = 9
 seq_cst = 20
@@ -238,10 +278,14 @@ raw_ob_ref_deref = 0
 raw_pool_alloc = 0
 raw_frame_alloc = 0
 raw_thread_current = 0
+raw_process_current = 0
+raw_kernel_map = 0
+raw_handle_open = 0
+raw_resource_pushlock = 0
 
 [subsystems.kcore]
 interior_unsafe_fn = 151
-unsafe_stmts = 1181
+unsafe_stmts = 1165
 safe_fn_raw_ptr = 19
 unsafe_impl_send_sync = 5
 missing_invariants = 0
@@ -258,10 +302,14 @@ raw_ob_ref_deref = 0
 raw_pool_alloc = 0
 raw_frame_alloc = 0
 raw_thread_current = 0
+raw_process_current = 0
+raw_kernel_map = 0
+raw_handle_open = 0
+raw_resource_pushlock = 0
 
 [subsystems.loader]
 interior_unsafe_fn = 3
-unsafe_stmts = 27
+unsafe_stmts = 23
 safe_fn_raw_ptr = 0
 unsafe_impl_send_sync = 0
 missing_invariants = 0
@@ -278,10 +326,14 @@ raw_ob_ref_deref = 0
 raw_pool_alloc = 0
 raw_frame_alloc = 0
 raw_thread_current = 0
+raw_process_current = 0
+raw_kernel_map = 0
+raw_handle_open = 0
+raw_resource_pushlock = 0
 
 [subsystems.memory]
 interior_unsafe_fn = 40
-unsafe_stmts = 431
+unsafe_stmts = 428
 safe_fn_raw_ptr = 11
 unsafe_impl_send_sync = 7
 missing_invariants = 0
@@ -298,15 +350,19 @@ raw_ob_ref_deref = 0
 raw_pool_alloc = 0
 raw_frame_alloc = 0
 raw_thread_current = 0
+raw_process_current = 0
+raw_kernel_map = 0
+raw_handle_open = 0
+raw_resource_pushlock = 0
 
 [subsystems.object]
-interior_unsafe_fn = 79
-unsafe_stmts = 536
+interior_unsafe_fn = 78
+unsafe_stmts = 535
 safe_fn_raw_ptr = 16
 unsafe_impl_send_sync = 13
 missing_invariants = 0
 per_the_contract_safe = 0
-per_the_contract_interior = 39
+per_the_contract_interior = 37
 mode_lowering = 0
 dot_body = 0
 provenance = 0
@@ -318,6 +374,10 @@ raw_ob_ref_deref = 0
 raw_pool_alloc = 0
 raw_frame_alloc = 0
 raw_thread_current = 0
+raw_process_current = 0
+raw_kernel_map = 0
+raw_handle_open = 0
+raw_resource_pushlock = 0
 
 [subsystems.pnp]
 interior_unsafe_fn = 23
@@ -338,10 +398,14 @@ raw_ob_ref_deref = 0
 raw_pool_alloc = 0
 raw_frame_alloc = 0
 raw_thread_current = 0
+raw_process_current = 0
+raw_kernel_map = 0
+raw_handle_open = 0
+raw_resource_pushlock = 0
 
 [subsystems.power]
 interior_unsafe_fn = 11
-unsafe_stmts = 133
+unsafe_stmts = 132
 safe_fn_raw_ptr = 13
 unsafe_impl_send_sync = 1
 missing_invariants = 0
@@ -358,10 +422,14 @@ raw_ob_ref_deref = 0
 raw_pool_alloc = 0
 raw_frame_alloc = 0
 raw_thread_current = 0
+raw_process_current = 0
+raw_kernel_map = 0
+raw_handle_open = 0
+raw_resource_pushlock = 0
 
 [subsystems.process]
 interior_unsafe_fn = 22
-unsafe_stmts = 381
+unsafe_stmts = 379
 safe_fn_raw_ptr = 34
 unsafe_impl_send_sync = 2
 missing_invariants = 0
@@ -378,6 +446,10 @@ raw_ob_ref_deref = 0
 raw_pool_alloc = 0
 raw_frame_alloc = 0
 raw_thread_current = 0
+raw_process_current = 0
+raw_kernel_map = 0
+raw_handle_open = 0
+raw_resource_pushlock = 0
 
 [subsystems.registry]
 interior_unsafe_fn = 15
@@ -398,6 +470,10 @@ raw_ob_ref_deref = 0
 raw_pool_alloc = 0
 raw_frame_alloc = 0
 raw_thread_current = 0
+raw_process_current = 0
+raw_kernel_map = 0
+raw_handle_open = 0
+raw_resource_pushlock = 0
 
 [subsystems.root]
 interior_unsafe_fn = 4
@@ -418,6 +494,10 @@ raw_ob_ref_deref = 0
 raw_pool_alloc = 0
 raw_frame_alloc = 0
 raw_thread_current = 0
+raw_process_current = 0
+raw_kernel_map = 0
+raw_handle_open = 0
+raw_resource_pushlock = 0
 
 [subsystems.rtl]
 interior_unsafe_fn = 49
@@ -438,10 +518,14 @@ raw_ob_ref_deref = 0
 raw_pool_alloc = 0
 raw_frame_alloc = 0
 raw_thread_current = 0
+raw_process_current = 0
+raw_kernel_map = 0
+raw_handle_open = 0
+raw_resource_pushlock = 0
 
 [subsystems.security]
 interior_unsafe_fn = 40
-unsafe_stmts = 512
+unsafe_stmts = 510
 safe_fn_raw_ptr = 11
 unsafe_impl_send_sync = 1
 missing_invariants = 0
@@ -458,6 +542,10 @@ raw_ob_ref_deref = 0
 raw_pool_alloc = 0
 raw_frame_alloc = 0
 raw_thread_current = 0
+raw_process_current = 0
+raw_kernel_map = 0
+raw_handle_open = 0
+raw_resource_pushlock = 0
 
 [subsystems.syscall]
 interior_unsafe_fn = 50
@@ -478,6 +566,10 @@ raw_ob_ref_deref = 0
 raw_pool_alloc = 0
 raw_frame_alloc = 0
 raw_thread_current = 0
+raw_process_current = 0
+raw_kernel_map = 0
+raw_handle_open = 0
+raw_resource_pushlock = 0
 
 [subsystems.tracing]
 interior_unsafe_fn = 1
@@ -498,6 +590,10 @@ raw_ob_ref_deref = 0
 raw_pool_alloc = 0
 raw_frame_alloc = 0
 raw_thread_current = 0
+raw_process_current = 0
+raw_kernel_map = 0
+raw_handle_open = 0
+raw_resource_pushlock = 0
 
 [subsystems.transaction]
 interior_unsafe_fn = 1
@@ -518,3 +614,7 @@ raw_ob_ref_deref = 0
 raw_pool_alloc = 0
 raw_frame_alloc = 0
 raw_thread_current = 0
+raw_process_current = 0
+raw_kernel_map = 0
+raw_handle_open = 0
+raw_resource_pushlock = 0

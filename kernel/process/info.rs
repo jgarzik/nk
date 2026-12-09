@@ -223,7 +223,9 @@ pub(crate) fn query_information_process(
                 ExitStatus: target.exit_status(),
                 _pad0: 0,
                 PebBaseAddress: nk_ntabi::UserVa::from_u64(target.peb()),
-                AffinityMask: crate::rt::usize_from_u64(crate::kcore::smp::online()),
+                AffinityMask: crate::rt::usize_from_u64(crate::kcore::smp::online_group(
+                    target.primary_group(),
+                )),
                 BasePriority: i32::from(target.base_priority() as i8),
                 _pad1: 0,
                 UniqueProcessId: crate::rt::usize_from_u64(target.pid()),
@@ -424,6 +426,10 @@ pub(crate) fn query_information_process(
             let payload_len = (length as usize - 4).min(8);
             buf[4..4 + payload_len].copy_from_slice(&stored.to_le_bytes()[..payload_len]);
             write_info_out(out_buf, length, return_length, &buf[..length as usize])
+        }
+        nk_process::info::ProcessQuery::GroupInformation => {
+            let group = target.primary_group().to_le_bytes();
+            write_info_out(information.into_out(), length, return_length, &group)
         }
         nk_process::info::ProcessQuery::ProtectionInformation => {
             if length != 1 {
@@ -862,8 +868,16 @@ pub(crate) fn query_information_thread(
             write_info_out(information, length, return_length, &val)
         }
         nk_process::info::ThreadQuery::IdealProcessor => {
-            let val = target.ideal_processor().to_le_bytes();
+            let flat = target.ideal_processor();
+            let in_group = crate::kcore::smp::topology()
+                .number_from_index(flat)
+                .map_or(0, |(_, n)| u32::from(n));
+            let val = in_group.to_le_bytes();
             write_info_out(information, length, return_length, &val)
+        }
+        nk_process::info::ThreadQuery::GroupInformation => {
+            let ga = target.affinity().to_abi();
+            write_info_struct(information, length, return_length, ga)
         }
         nk_process::info::ThreadQuery::NameInformation => {
             let name = target.name();

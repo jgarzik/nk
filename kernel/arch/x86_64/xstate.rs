@@ -611,17 +611,18 @@ pub(crate) fn self_test() -> Result<(), &'static str> {
         }
         // Spawn a thread pinned to our current processor so it MUST
         // context-switch on this CPU, clobber `ymm6`, and switch back.
-        let cpu_mask = 1u64 << crate::kcore::pcr::current_processor();
-        let other = crate::kcore::thread::create_referenced(
+        let info = crate::kcore::pcr::current_group_info();
+        let other = crate::kcore::thread::create_unstarted_unpublished_in_group(
             avx_clobber_thread,
             0,
             crate::kcore::thread::NORMAL_PRIORITY + 1,
-            cpu_mask,
+            nk_kcore::topology::GroupAffinity::single(u16::from(info.group), info.group_index),
         )?;
+        other.publish_cid();
+        other.begin();
         // SAFETY: `other` is a live referenced `KTHREAD` dispatcher object.
-        let _ = unsafe { crate::kcore::wait::wait(Some(other.cast()), None) };
-        // SAFETY: release the reference returned by `create_referenced`.
-        unsafe { crate::object::object::dereference(other.cast()) };
+        let _ = unsafe { crate::kcore::wait::wait(Some(other.as_ptr().cast()), None) };
+        drop(other);
         // SAFETY: AVX is enabled in XCR0; read back `ymm6` after context switch.
         unsafe {
             core::arch::asm!(

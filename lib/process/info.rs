@@ -161,6 +161,7 @@ pub enum ProcessQuery {
     Cookie,
     ImageInformation,
     ImageFileNameWin32,
+    GroupInformation,
     ConsoleHostProcess,
     MitigationPolicy,
     ProtectionInformation,
@@ -193,6 +194,7 @@ impl ProcessQuery {
             36 => Some(Self::Cookie),
             37 => Some(Self::ImageInformation),
             43 => Some(Self::ImageFileNameWin32),
+            45 => Some(Self::GroupInformation),
             49 => Some(Self::ConsoleHostProcess),
             52 => Some(Self::MitigationPolicy),
             61 => Some(Self::ProtectionInformation),
@@ -257,6 +259,7 @@ pub enum ThreadQuery {
     HideFromDebugger,
     IdealProcessor,
     IsTerminated,
+    GroupInformation,
     NameInformation,
 }
 
@@ -272,6 +275,7 @@ impl ThreadQuery {
             17 => Some(Self::HideFromDebugger),
             18 => Some(Self::IdealProcessor),
             20 => Some(Self::IsTerminated),
+            25 => Some(Self::GroupInformation),
             38 => Some(Self::NameInformation),
             _ => None,
         }
@@ -287,6 +291,7 @@ pub enum ThreadSet {
     ZeroTlsCell,
     HideFromDebugger,
     IdealProcessor,
+    GroupInformation,
     IdealProcessorEx,
     NameInformation,
 }
@@ -301,6 +306,7 @@ impl ThreadSet {
             10 => Some(Self::ZeroTlsCell),
             17 => Some(Self::HideFromDebugger),
             18 => Some(Self::IdealProcessor),
+            25 => Some(Self::GroupInformation),
             33 => Some(Self::IdealProcessorEx),
             38 => Some(Self::NameInformation),
             _ => None,

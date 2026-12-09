@@ -761,8 +761,7 @@ unsafe fn oplock_fsctrl(
         loc.FileObject,
     );
     let file_id = file_obj as usize as u64;
-    let current_proc = process::current_ptr();
-    let proc_id = current_proc as usize as u64;
+    let proc_id = process::active_address_space_id() as u64;
     let irp_id = irp_ptr as usize as u64;
 
     let complete_now = |st: NTSTATUS, info: usize| -> NTSTATUS {
@@ -944,13 +943,14 @@ unsafe fn oplock_fsctrl(
                         RequestOutcome::Granted => {
                             // SAFETY: `irp_ptr` is owned by us.
                             if unsafe { mark_pending_and_arm_cancel(irp_ptr) } {
-                                let proc_ptr = current_proc;
-                                if !proc_ptr.is_null()
-                                    && !obj.holder_procs.iter().any(|p| p.as_ptr() == proc_ptr)
+                                if proc_id != 0
+                                    && !obj
+                                        .holder_procs
+                                        .iter()
+                                        .any(|p| p.as_ptr().addr() as u64 == proc_id)
+                                    && let Some(proc_ref) = process::active_address_space_ref()
                                 {
-                                    // SAFETY: `PsGetCurrentProcess()` is a live `Process`; retain an
-                                    // `ObRef<Process>` while this process holds an oplock on `obj`.
-                                    obj.holder_procs.push(unsafe { ObRef::new_typed(proc_ptr) });
+                                    obj.holder_procs.push(proc_ref);
                                 }
                                 obj.pending_irps.push(PendingIrp { irp: irp_ptr });
                                 (Ok(()), Vec::new(), false)

@@ -26,7 +26,7 @@ flowchart LR
 | --- | --- | --- |
 | **11b — Realtek NIC on OptiPlex** | Realtek NDIS miniport on physical Dell OptiPlex 3020 SFF (QEMU untouched `boot.wim` RAM-disk boot with `ramdisk.sys` + `ntfs.sys` + `fltmgr.sys` + `wimfsf.sys` + `fbwf.sys` + `wpeinit` + live DHCP/`ping` is proven via `x86_64-winpe-wim`) | Untouched `boot.wim` boots to `X:\windows\system32>` with live networking on OptiPlex |
 | **13 — Full Windows boot & PnP depth** | Normal NTFS system-volume boot to interactive logon; PnP eject/stop/rebalance (driver install via `DrvInst` + `NetSetupSvc` + `PiCMQueryRemove` + `Dev\Query` already runs in WinPE); KTM log records interleaved natively in `clfs.sys` BLF logs | Controlled Windows 10 install reaches logon; previously unseen supported hardware installs via Windows PnP |
-| **14 — Production security & hardening** | Multi-group (>64 CPU) processor groups, VT-d Interrupt Remapping (IRTE), and production hardware hardening (Code Integrity & UEFI Secure Boot are proven via `x86_64-ci` / `aarch64-ci`, and Intel VT-d + ARM SMMUv3 strict per-device DMA remapping are proven via `x86_64-iommu*` / `aarch64-iommu`) | Hardened boot across Intel and AMD PCs (`H2`) without hardware-specific NK patches |
+| **14 — Production security & hardening** | VT-d Interrupt Remapping (IRTE) and production hardware hardening (Code Integrity & UEFI Secure Boot are proven via `x86_64-ci` / `aarch64-ci`, Intel VT-d + ARM SMMUv3 strict per-device DMA remapping via `x86_64-iommu*` / `aarch64-iommu`, and multi-group >64 CPU processor groups via `x86_64-multigroup` / `aarch64-multigroup` / `x86_64-smp68`) | Hardened boot across Intel and AMD PCs (`H2`) without hardware-specific NK patches |
 
 ### Parallel Bare-Metal Track (Decoupled from Phase 11)
 
@@ -64,7 +64,7 @@ Kernel export coverage across Microsoft's pinned Windows 10 19045.2006 corpus (`
 ## Open Risks
 
 - **Private layouts & undocumented HAL contracts:** `acpi.sys`, `pci.sys`, and `win32k*.sys` rely on undocumented structs and dispatch tables where public PDBs and observed binary behavior are the only specification.
-- **Physical PC & multiqueue NIC hardware depth:** PCIe root-port bridge-window arbitration and multi-queue MSI-X CPU affinity run on QEMU `q35` (`x86_64-pci-bridge-msix`); real hardware still stresses processor groups (>64 CPUs), cache coherency, and device power transitions.
+- **Physical PC & multiqueue NIC hardware depth:** PCIe root-port bridge-window arbitration, multi-queue MSI-X CPU affinity, and multi-group (>64 CPU) processor topologies run on QEMU (`x86_64-pci-bridge-msix`, `x86_64-multigroup`, `aarch64-multigroup`, `x86_64-smp68`); real hardware still stresses cache coherency, non-uniform ACPI SRAT topologies, and device power transitions.
 - **Userspace services & WinPE depth:** Unmodified `services.exe`, `lsass.exe`, `svchost.exe`, `winlogon.exe`, `winpeshl.exe`, `wpeinit.exe`, `DrvInst.exe`, `NetSetupSvc`, `ipconfig.exe`, `ping.exe`, `arp.exe`, `route.exe`, and `nslookup.exe` run end-to-end in both flat-boot WinPE (`x86_64-winpe-flat`) and untouched `boot.wim` RAM-disk WinPE (`x86_64-winpe-wim`); full Windows NTFS logon remains next.
 - **Pinned build coupling:** Syscall numbers shifted inside the 19041 family (471 at release, 473 later), so user mode and NK's tables must stay pinned to 10.0.19045.2006.
 - **No public arm64 Windows 10 binaries:** arm64 continues to be proven via WDK samples, NK conformance drivers, and architecture-independent Windows oracle transcripts.

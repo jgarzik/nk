@@ -897,13 +897,43 @@ fn release(word: &EX_PUSH_LOCK, step: fn(u64) -> Result<(u64, Release), NotHeld>
     }
 }
 
+/// RAII exclusive guard for a driver-shared [`EX_PUSH_LOCK`] acquired inside
+/// a critical region (released on [`Drop`] before leaving the critical region).
+#[must_use = "dropping the guard immediately releases the push lock"]
+pub(crate) struct PushLockExclusiveGuard<'a> {
+    lock: &'a EX_PUSH_LOCK,
+    _crit: crate::kcore::mutex::CriticalRegionGuard,
+    _not_send: core::marker::PhantomData<*mut ()>,
+}
+
+impl<'a> PushLockExclusiveGuard<'a> {
+    /// Enter a critical region and acquire `lock` exclusively.
+    #[inline]
+    pub(crate) fn acquire(lock: &'a EX_PUSH_LOCK) -> Self {
+        let crit = crate::kcore::mutex::CriticalRegionGuard::enter();
+        acquire_exclusive(lock);
+        Self {
+            lock,
+            _crit: crit,
+            _not_send: core::marker::PhantomData,
+        }
+    }
+}
+
+impl Drop for PushLockExclusiveGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        release_any(self.lock);
+    }
+}
+
 /// Acquire `lock` exclusively, sleeping until every other holder releases it.
-pub(crate) fn acquire_exclusive(lock: &EX_PUSH_LOCK) {
+pub(in crate::executive) fn acquire_exclusive(lock: &EX_PUSH_LOCK) {
     acquire(lock, Access::Exclusive);
 }
 
 /// Release the current thread's hold on `lock`, whether exclusive or shared.
-pub(crate) fn release_any(lock: &EX_PUSH_LOCK) {
+pub(in crate::executive) fn release_any(lock: &EX_PUSH_LOCK) {
     release(lock, pushlock::release);
 }
 

@@ -22,9 +22,10 @@ use nk_memory::pt::Prot;
 /// Preferred physical address for the start-up trampoline; if unavailable in
 /// the UEFI memory map, `find_trampoline_page` selects any free page below 1 MiB.
 const PREFERRED_TRAMPOLINE: u64 = 0x8000;
-/// Chosen physical address of the start-up trampoline page (set in `prepare`,
-/// cleared and unmapped in `finish`).
-static TRAMPOLINE_PA: SpinLock<Option<u64>> = SpinLock::new(Rank::TableLeaf, None);
+/// Chosen identity-mapped start-up trampoline page (mapped in `prepare`,
+/// dropped and unmapped in `finish`).
+static TRAMPOLINE: SpinLock<Option<memory::map::KernelMapping>> =
+    SpinLock::new(Rank::TableLeaf, None);
 /// BSP TSC snapshot recorded right before each AP start for cross-CPU TSC skew
 /// diagnostics.
 // ATOMIC(stat): diagnostic BSP TSC snapshot for AP skew reporting
@@ -199,9 +200,13 @@ pub(crate) fn prepare(info: &BootInfo) -> Result<(), &'static str> {
     }
     // The trampoline turns paging on while running at its physical
     // address, so that address must be mapped to itself.
-    memory::map::map(trampoline, memory::Pa::new(trampoline), 1, Prot::RWX)
-        .map_err(|_| "cannot map the start-up trampoline")?;
-    *TRAMPOLINE_PA.lock() = Some(trampoline);
+    let mapping = memory::map::KernelMapping::map_fixed_at(
+        trampoline,
+        memory::Pa::new(trampoline),
+        1,
+        Prot::RWX,
+    )
+    .map_err(|_| "cannot map the start-up trampoline")?;
     let start = &raw const nk_ap_trampoline;
     let len = (&raw const nk_ap_trampoline_end).addr() - start.addr();
     assert!(len <= 4096);
@@ -243,16 +248,14 @@ pub(crate) fn prepare(info: &BootInfo) -> Result<(), &'static str> {
             base32 + off(&raw const nk_ap_gdt),
         );
     }
+    *TRAMPOLINE.lock() = Some(mapping);
     Ok(())
 }
 
 /// Every processor is running: the trampoline's low mapping goes.
 pub(crate) fn finish() {
-    let trampoline = TRAMPOLINE_PA.lock().take();
-    if let Some(trampoline) = trampoline {
-        // SAFETY: every processor has left the trampoline for good.
-        unsafe { memory::map::unmap(trampoline, 1) };
-    }
+    let trampoline = TRAMPOLINE.lock().take();
+    drop(trampoline);
 }
 
 /// Store `value` in the copy of the trampoline's data word `field`.
@@ -271,9 +274,11 @@ unsafe fn patch(trampoline: u64, field: *const u8, value: u64) {
 /// ending at `stack_top`. Returns at once; the processor reports in by
 /// itself.
 pub(super) fn start(number: usize, apic_id: u64, stack_top: u64) {
-    let trampoline = TRAMPOLINE_PA
+    let trampoline = TRAMPOLINE
         .lock()
-        .expect("AP startup trampoline not prepared");
+        .as_ref()
+        .expect("AP startup trampoline not prepared")
+        .va();
     let cr3 = super::kernel_address_space_pa().raw();
     // SAFETY: `nk_ap_cr3` is one of the trampoline's data words and `prepare` succeeded.
     unsafe { patch(trampoline, &raw const nk_ap_cr3, cr3) };
@@ -292,7 +297,7 @@ pub(super) fn start(number: usize, apic_id: u64, stack_top: u64) {
     apic::send_init(apic_id);
     time::stall(10_000);
     for attempt in 0..2 {
-        if attempt > 0 && (smp::online() & (1u64 << number)) != 0 {
+        if attempt > 0 && smp::is_online(number) {
             break;
         }
         apic::send_startup(apic_id, sipi_vector);

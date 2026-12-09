@@ -14,7 +14,8 @@
 use super::{Rank, SpinLock, irql, pcr, seh, smp, time};
 use crate::arch;
 use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use nk_ntabi::ke::KIPI_BROADCAST_WORKER;
+use nk_kcore::topology::CpuSet;
+use nk_ntabi::ke::{KIPI_BROADCAST_WORKER, MAXIMUM_GROUPS};
 
 /// What a call runs on each processor.
 pub(crate) type Routine = fn(argument: usize);
@@ -29,16 +30,21 @@ static CALL: SpinLock<IpiCaller> = SpinLock::new(Rank::Ipi, IpiCaller);
 static ROUTINE: AtomicPtr<()> = AtomicPtr::new(core::ptr::null_mut());
 // ATOMIC(protocol(IPI and Cross-CPU Barriers)): IPI target argument published before setting PENDING bits
 static ARGUMENT: AtomicUsize = AtomicUsize::new(0);
-/// Bit `n`: processor `n` has yet to run the routine.
+/// Bit `n % 64` in word `n / 64`: flat processor `n` has yet to run the routine.
 // ATOMIC(protocol(IPI and Cross-CPU Barriers)): per-CPU pending IPI bitmask synchronized Release/Acquire
-static PENDING: AtomicU64 = AtomicU64::new(0);
+static PENDING: [AtomicU64; MAXIMUM_GROUPS] = [const { AtomicU64::new(0) }; MAXIMUM_GROUPS];
 
 /// How long a processor gets to answer, in 100 ns units.
 const TIMEOUT: u64 = 5 * 10_000_000;
 
 fn interrupt(_: u32) {
-    let me = 1 << pcr::current_processor();
-    if PENDING.load(Ordering::Acquire) & me == 0 {
+    let me = pcr::current_processor() as usize;
+    let word = me / 64;
+    let bit = 1u64 << (me % 64);
+    let Some(slot) = PENDING.get(word) else {
+        return;
+    };
+    if slot.load(Ordering::Acquire) & bit == 0 {
         return;
     }
     let routine = ROUTINE.load(Ordering::Acquire);
@@ -47,7 +53,7 @@ fn interrupt(_: u32) {
     let routine: unsafe fn(usize) = unsafe { core::mem::transmute(routine) };
     // SAFETY: `CALL` keeps `ARGUMENT` valid until this CPU clears its `PENDING` bit.
     unsafe { routine(ARGUMENT.load(Ordering::Acquire)) };
-    PENDING.fetch_and(!me, Ordering::Release);
+    slot.fetch_and(!bit, Ordering::Release);
 }
 
 /// Take the interprocessor interrupt. Before any other processor starts.
@@ -60,32 +66,40 @@ impl IpiCaller {
     /// # Safety
     /// `routine(argument)` must be safe to execute concurrently on every target
     /// processor at `IPI_LEVEL` until this method returns.
-    unsafe fn run(&mut self, processors: u64, routine: unsafe fn(usize), argument: usize) {
-        let me = pcr::current_processor();
-        let others = processors & smp::online() & !(1 << me);
+    unsafe fn run(&mut self, processors: CpuSet, routine: unsafe fn(usize), argument: usize) {
+        let me = pcr::current_processor() as usize;
+        let others = processors.intersection(smp::online_set()).without(me);
         ROUTINE.store(routine as *mut (), Ordering::Release);
         ARGUMENT.store(argument, Ordering::Release);
-        PENDING.store(others, Ordering::Release);
-        for number in (0..64).filter(|n| others & 1 << n != 0) {
+        for (dst, &w) in PENDING.iter().zip(others.words()) {
+            dst.store(w, Ordering::Release);
+        }
+        for number in others.iter() {
             arch::ipi_send(number);
         }
-        if processors & 1 << me != 0 {
+        if processors.contains(me) {
             // SAFETY: caller guarantees `routine(argument)` is sound at `IPI_LEVEL`.
             irql::at(arch::IPI.1, || unsafe { routine(argument) });
         }
-        if others == 0 {
+        if others.is_empty() {
             return;
         }
         let deadline = time::interrupt_time() + TIMEOUT;
         loop {
-            let pending = PENDING.load(Ordering::Acquire);
-            if pending == 0 {
-                return;
+            let mut first_pending = None;
+            for (word_idx, slot) in PENDING.iter().enumerate() {
+                let pending = slot.load(Ordering::Acquire);
+                if pending != 0 {
+                    first_pending = Some(word_idx * 64 + pending.trailing_zeros() as usize);
+                    break;
+                }
             }
+            let Some(stuck_cpu) = first_pending else {
+                return;
+            };
             if time::interrupt_time() > deadline {
                 crate::debug::bugcheck(format_args!(
-                    "processor {} did not answer an interprocessor interrupt",
-                    pending.trailing_zeros()
+                    "processor {stuck_cpu} did not answer an interprocessor interrupt",
                 ));
             }
             core::hint::spin_loop();
@@ -93,17 +107,16 @@ impl IpiCaller {
     }
 }
 
-/// Run `routine(argument)` on each running processor in the mask
-/// `processors`, this one included if it is named, and return when all
-/// have finished.
-pub(crate) fn call(processors: u64, routine: Routine, argument: usize) {
+/// Run `routine(argument)` on each running processor in `processors`,
+/// this one included if it is named, and return when all have finished.
+pub(crate) fn call(processors: CpuSet, routine: Routine, argument: usize) {
     // SAFETY: `routine` is a safe `fn(usize)`.
     unsafe { CALL.lock().run(processors, routine, argument) };
 }
 
 /// Run `routine(data)` on each running processor in `processors`, borrowing
 /// `data: &T` cleanly across the synchronous IPI barrier until all targets finish.
-pub(crate) fn call_ref<T: Sync>(processors: u64, data: &T, routine: fn(&T)) {
+pub(crate) fn call_ref<T: Sync>(processors: CpuSet, data: &T, routine: fn(&T)) {
     struct RefCall<'a, T> {
         data: &'a T,
         routine: fn(&T),
@@ -129,13 +142,13 @@ pub(crate) fn call_ref<T: Sync>(processors: u64, data: &T, routine: fn(&T)) {
 // Called from arch/x86_64 TLB/cache broadcast and selftests; unused on aarch64 OS builds.
 #[allow(dead_code)]
 pub(crate) fn call_all(routine: Routine, argument: usize) {
-    call(u64::MAX, routine, argument);
+    call(smp::online_set(), routine, argument);
 }
 
 #[cfg(feature = "selftest")]
 /// Run `routine(argument)` on processor `number`.
 pub(crate) fn call_on(number: usize, routine: Routine, argument: usize) {
-    call(1 << number, routine, argument);
+    call(CpuSet::single(number), routine, argument);
 }
 
 /// One `KeIpiGenericCall`: the driver's function and where the
@@ -217,17 +230,17 @@ pub(crate) unsafe extern "C" fn KeIpiGenericCall(
         ));
     }
     // On one processor from here to the end of the call. Snapshot the online
-    // mask once so `waiting` and `call`'s target mask agree.
+    // set once so `waiting` and `call_ref`'s target set agree.
     irql::at(irql::DISPATCH_LEVEL, || {
-        let mask = smp::online();
+        let online = smp::online_set();
         let packet = Broadcast {
             function,
             context,
             caller: pcr::current_processor(),
-            waiting: AtomicU32::new(mask.count_ones()),
+            waiting: AtomicU32::new(online.count()),
             result: AtomicUsize::new(0),
         };
-        call_ref(mask, &packet, broadcast);
+        call_ref(online, &packet, broadcast);
         packet.result.load(Ordering::Acquire)
     })
 }
@@ -243,7 +256,7 @@ mod embedded_tests {
     static SLOT: [AtomicU64; CPUS] = [const { AtomicU64::new(0) }; CPUS];
     /// How often each processor ran a test routine.
     static RUNS: [AtomicU64; CPUS] = [const { AtomicU64::new(0) }; CPUS];
-    /// Bit `n`: processor `n` ran a routine at the wrong IRQL.
+    /// Count of invocations that ran at the wrong IRQL.
     static WRONG_IRQL: AtomicU64 = AtomicU64::new(0);
 
     fn me() -> usize {
@@ -261,7 +274,7 @@ mod embedded_tests {
     fn count(_: usize) {
         RUNS[me()].fetch_add(1, Ordering::Relaxed);
         if irql::current() != arch::IPI.1 {
-            WRONG_IRQL.fetch_or(1 << me(), Ordering::Relaxed);
+            WRONG_IRQL.fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -355,15 +368,18 @@ mod embedded_tests {
         const NEW: u64 = 0x2222_2222_2222_2222;
         let cpus = smp::online_count();
         let frames = memory::OwnedFrames::alloc(2).ok_or("no frames")?;
-        let va = map::alloc_va(1).ok_or("no address space")?;
         let first_frame = memory::phys_to_virt(frames.pa()).cast::<u64>();
         // SAFETY: first fresh frame in the direct map, uniquely owned by this test.
         unsafe { first_frame.write(OLD) };
         let second_frame = memory::phys_to_virt(frames.pa().saturating_add(4096)).cast::<u64>();
         // SAFETY: second fresh frame in the direct map, uniquely owned by this test.
         unsafe { second_frame.write(NEW) };
-        let check = || {
-            map::map(va, frames.pa(), 1, Prot::RO).map_err(|_| "map failed")?;
+        let mut mapping = map::KernelMapping::reserve(1).ok_or("no address space")?;
+        let va = mapping.va();
+        let verdict = (|| {
+            mapping
+                .map_page(0, frames.pa(), Prot::RO)
+                .map_err(|_| "map failed")?;
             // Every processor now holds the translation.
             reset();
             call_all(read_page, crate::rt::usize_from_u64(va));
@@ -375,8 +391,9 @@ mod embedded_tests {
             }
             // SAFETY: the test's own page; the other processors only read it
             // when asked, and are not asked meanwhile.
-            unsafe { map::unmap(va, 1) };
-            map::map(va, frames.pa().saturating_add(4096), 1, Prot::RO)
+            drop(unsafe { map::KernelMapping::from_raw(va, 1, false) });
+            mapping
+                .map_page(0, frames.pa().saturating_add(4096), Prot::RO)
                 .map_err(|_| "remap failed")?;
             call_all(read_page, crate::rt::usize_from_u64(va));
             if SLOT[..cpus]
@@ -386,12 +403,8 @@ mod embedded_tests {
                 return Err("a processor still sees a page that was unmapped");
             }
             Ok(())
-        };
-        let verdict = check();
-        // SAFETY: the test is done with the page and no other processor reads it.
-        unsafe { map::unmap(va, 1) };
-        // SAFETY: `va` was allocated by `map::alloc_va(1)` and is now unmapped.
-        unsafe { map::free_va(va, 1) };
+        })();
+        drop(mapping);
         drop(frames);
         verdict.map(|()| cpus)
     }
@@ -428,10 +441,9 @@ mod embedded_tests {
             let old = irql::raise(arch::IPI.1);
             HOLDING.store(1, Ordering::Release);
             // Long after a call that did not wait for this processor would
-            // have begun on the others.
-            for _ in 0..2_000_000 {
-                core::hint::spin_loop();
-            }
+            // have begun on the others, bounded in real time so 68-vCPU TCG
+            // never outlives `TIMEOUT`.
+            time::stall(20_000);
             HELD_LONG_ENOUGH.store(1, Ordering::Release);
             irql::lower(old);
         }
@@ -459,7 +471,7 @@ mod embedded_tests {
         if cpus > 1 {
             let threads = thread::count();
             let other = (0..cpus).find(|&n| n != here).unwrap_or(0);
-            thread::create(hold, 0, thread::NORMAL_PRIORITY, 1 << other)?;
+            thread::create_on_cpu(hold, 0, thread::NORMAL_PRIORITY, other)?;
             while HOLDING.load(Ordering::Acquire) == 0 {
                 thread::yield_now();
             }
@@ -589,8 +601,8 @@ mod embedded_tests {
         interrupt::register(stray, stray_level, check_distractor);
 
         let threads = thread::count();
-        let started = thread::create(flood, sender, thread::NORMAL_PRIORITY, 1 << flooder)
-            .and_then(|_| thread::create(send, 0, thread::NORMAL_PRIORITY, 1 << sender));
+        let started = thread::create_on_cpu(flood, sender, thread::NORMAL_PRIORITY, flooder)
+            .and_then(|_| thread::create_on_cpu(send, 0, thread::NORMAL_PRIORITY, sender));
         if started.is_err() {
             FLOODING.store(false, Ordering::Release);
             READY.store(true, Ordering::Release);

@@ -71,8 +71,7 @@ pub(crate) fn flush_process_write_buffers(
     _rq: &crate::syscall::capture::Requestor<'_>,
 ) -> NtResult {
     if smp::online_count() > 1 {
-        ipi::call(
-            u64::MAX,
+        ipi::call_all(
             |_| {
                 // SeqCst: full-barrier ABI required by `NtFlushProcessWriteBuffers`.
                 core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);

@@ -1240,6 +1240,16 @@ impl_pod_struct!(nk_ntabi::mm::MEM_EXTENDED_PARAMETER {
     Value: u64,
 });
 
+impl_pod_struct!(nk_ntabi::sysinfo::PROCESSOR_RELATIONSHIP_ENTRY {
+    Relationship: u32,
+    Size: u32,
+    Flags: u8,
+    EfficiencyClass: u8,
+    Reserved: [u8; 20],
+    GroupCount: u16,
+    GroupMask: nk_ntabi::interrupt::GROUP_AFFINITY,
+});
+
 impl_pod_struct!(nk_ntabi::sysinfo::NUMA_NODE_RELATIONSHIP_ENTRY {
     Relationship: u32,
     Size: u32,
@@ -1257,6 +1267,21 @@ impl_pod_struct!(nk_ntabi::sysinfo::GROUP_RELATIONSHIP_ENTRY {
     MaximumProcessorCount: u8,
     ActiveProcessorCount: u8,
     Reserved2: [u8; 38],
+    ActiveProcessorMask: usize,
+});
+
+impl_pod_struct!(nk_ntabi::sysinfo::GROUP_RELATIONSHIP_HEADER {
+    Relationship: u32,
+    Size: u32,
+    MaximumGroupCount: u16,
+    ActiveGroupCount: u16,
+    Reserved: [u8; 20],
+});
+
+impl_pod_struct!(nk_ntabi::sysinfo::PROCESSOR_GROUP_INFO {
+    MaximumProcessorCount: u8,
+    ActiveProcessorCount: u8,
+    Reserved: [u8; 38],
     ActiveProcessorMask: usize,
 });
 

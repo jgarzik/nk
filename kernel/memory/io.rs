@@ -290,7 +290,7 @@ pub(crate) unsafe fn unmap_physical(va: *mut u8, bytes: usize) {
     drop(freed_overflow);
     drop(freed_overrides);
     // SAFETY: the pages were unmapped above and the caller gave them up.
-    unsafe { map::free_va(first, pages) };
+    drop(unsafe { map::KernelMapping::from_raw(first, pages, true) });
 }
 
 /// Bounded, lifetime-scoped capability for volatile MMIO register accesses

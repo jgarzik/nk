@@ -28,8 +28,8 @@
 use super::seh::{self, DriverCall, DriverFn, Guard, Unhandled};
 use super::{Rank, SpinLock, interrupt, irql, time};
 use crate::arch;
-use crate::hal::platform::MAX_CPUS;
 use crate::memory::stack::{self, StackBounds};
+use alloc::boxed::Box;
 use core::ffi::c_void;
 use core::mem::{MaybeUninit, offset_of};
 use core::sync::atomic::{AtomicPtr, AtomicU16, AtomicU32, AtomicU64, Ordering};
@@ -381,7 +381,7 @@ struct GenericCallState {
 /// releases `GENERIC_CALL_ACTIVE`, lowers IRQL, and finally drops `_serial`.
 struct GenericCallFrame<'a> {
     state: GenericCallState,
-    dpcs: core::cell::UnsafeCell<[MaybeUninit<KDPC>; MAX_CPUS]>,
+    dpcs: Box<[core::cell::UnsafeCell<MaybeUninit<KDPC>>]>,
     old_irql: core::cell::Cell<Option<u8>>,
     /// Declared after `state`/`dpcs`/`old_irql` so `Drop` releases
     /// `GENERIC_CALL_LOCK` only after IRQL has been lowered below DISPATCH.
@@ -453,7 +453,12 @@ pub(crate) unsafe extern "C" fn KeGenericCallDpc(
         ));
     }
     let serial = (caller_irql < irql::DISPATCH_LEVEL).then(|| GENERIC_CALL_LOCK.lock());
-    let active = super::smp::online_count();
+    let online = super::smp::online_set();
+    let active = online.count() as usize;
+    let total = (super::smp::topology().total_cpus() as usize).max(active);
+    let dpcs: Box<[core::cell::UnsafeCell<MaybeUninit<KDPC>>]> = (0..total)
+        .map(|_| core::cell::UnsafeCell::new(MaybeUninit::<KDPC>::uninit()))
+        .collect();
     let frame = GenericCallFrame {
         state: GenericCallState {
             routine: DriverFn::some(routine),
@@ -467,7 +472,7 @@ pub(crate) unsafe extern "C" fn KeGenericCallDpc(
                 aborted: core::sync::atomic::AtomicBool::new(false),
             },
         },
-        dpcs: core::cell::UnsafeCell::new([const { MaybeUninit::<KDPC>::uninit() }; MAX_CPUS]),
+        dpcs,
         old_irql: core::cell::Cell::new(None),
         _serial: serial,
     };
@@ -479,14 +484,13 @@ pub(crate) unsafe extern "C" fn KeGenericCallDpc(
         }
         frame.old_irql.set(Some(old_irql));
         let me = super::pcr::current_processor() as usize;
-        let dpcs_base = frame.dpcs.get().cast::<MaybeUninit<KDPC>>();
-        for cpu in 0..active {
-            let dpc = dpcs_base.wrapping_add(cpu).cast::<KDPC>();
+        for cpu in online.iter() {
+            let dpc = frame.dpcs[cpu].get().cast::<KDPC>();
             if cpu == me {
-                // SAFETY: `cpu < active <= MAX_CPUS`; local uninit `KDPC` in `drop_on_unwind`'s slot.
+                // SAFETY: `cpu < total`; uninit `KDPC` pinned in `frame.dpcs`.
                 unsafe { initialize(dpc, Some(routine), context) };
             } else {
-                // SAFETY: `cpu < active <= MAX_CPUS`; local uninit `KDPC`, live until `frame.state.exited == 0`.
+                // SAFETY: `cpu < total`; uninit `KDPC` pinned until `frame.state.exited == 0`.
                 unsafe {
                     initialize(
                         dpc,
@@ -503,7 +507,7 @@ pub(crate) unsafe extern "C" fn KeGenericCallDpc(
                 let _ = unsafe { insert_queue(dpc, core::ptr::null_mut(), core::ptr::null_mut()) };
             }
         }
-        let my_dpc = dpcs_base.wrapping_add(me).cast::<KDPC>();
+        let my_dpc = frame.dpcs[me].get().cast::<KDPC>();
         // SAFETY: local `KDPC` and `frame.state` stay pinned by `drop_on_unwind`
         // until `GenericCallFrame::drop` drains all remote CPUs.
         unsafe {
@@ -736,10 +740,13 @@ pub(crate) unsafe fn insert_queue(
                 // SAFETY: `dpc` is live and owned under the queue lock; `Number` is atomic.
                 unsafe { (*dpc).Number.store(here_u16, Ordering::Release) };
             }
+            let group_idx = super::smp::topology()
+                .number_from_index(target)
+                .map_or(0, |(_, idx)| idx);
             // SAFETY: `dpc` is owned under the queue lock.
             let prev_history = unsafe { history_slot.read() };
             // SAFETY: `dpc` is owned under the queue lock.
-            unsafe { history_slot.write(prev_history | (1 << target)) };
+            unsafe { history_slot.write(prev_history | (1usize << group_idx)) };
             // SAFETY: `dpc` is owned under the queue lock.
             let importance = unsafe { importance_slot.read() };
             if importance == HIGH_IMPORTANCE {
@@ -817,7 +824,7 @@ pub(crate) unsafe extern "C" fn KeRemoveQueueDpc(dpc: *mut KDPC) -> u8 {
 /// What one [`flush`] waits for: a DPC for each processor and the count
 /// of those that have yet to run.
 struct Barrier {
-    dpcs: [crate::object::object::Opaque<KDPC>; MAX_CPUS],
+    dpcs: Box<[crate::object::object::Opaque<KDPC>]>,
     // ATOMIC(protocol(IPI and Cross-CPU Barriers)): KeFlushQueuedDpcs per-CPU flush barrier countdown
     left: AtomicU32,
 }
@@ -861,12 +868,16 @@ pub(crate) fn flush() {
             "0x0000000A IRQL_NOT_LESS_OR_EQUAL: waiting for queued DPCs to run at IRQL {level}"
         ));
     }
-    let mask = super::smp::online();
+    let online = super::smp::online_set();
+    let total = (super::smp::topology().total_cpus() as usize).max(online.count() as usize);
+    let dpcs: Box<[crate::object::object::Opaque<KDPC>]> = (0..total)
+        .map(|_| crate::object::object::Opaque::zeroed())
+        .collect();
     let barrier = Barrier {
-        dpcs: [const { crate::object::object::Opaque::zeroed() }; MAX_CPUS],
-        left: AtomicU32::new(mask.count_ones()),
+        dpcs,
+        left: AtomicU32::new(online.count()),
     };
-    super::ipi::call_ref(mask, &barrier, plant);
+    super::ipi::call_ref(online, &barrier, plant);
     while barrier.left.load(Ordering::Acquire) != 0 {
         core::hint::spin_loop();
     }
@@ -878,6 +889,7 @@ pub(crate) fn flush() {
 #[allow(deprecated)]
 mod embedded_tests {
     use super::*;
+    use crate::hal::platform::MAX_CPUS;
     use core::cell::UnsafeCell;
 
     /// One slow DPC per processor, for the test of `flush`.
@@ -1124,9 +1136,12 @@ mod embedded_tests {
 
     /// Give test DPC `n` the processor at `index` as its target.
     fn aim(n: usize, index: u32) -> NTSTATUS {
+        let (group, num) = super::super::smp::topology()
+            .number_from_index(index)
+            .unwrap_or((0, u8::try_from(index).unwrap_or(u8::MAX)));
         let number = PROCESSOR_NUMBER {
-            Group: 0,
-            Number: u8::try_from(index).unwrap_or(u8::MAX),
+            Group: group,
+            Number: num,
             Reserved: 0,
         };
         // SAFETY: the test DPCs are static and initialised; the number is a
@@ -1189,20 +1204,23 @@ mod embedded_tests {
                 .cast::<usize>();
             // SAFETY: the test DPCs are static and initialised, and `flush()` completed above.
             let history = unsafe { history_slot.read() };
-            if u32::from(number_of(0)) != 0x500 + target || history != 1 << target {
+            let group_idx = super::super::smp::topology()
+                .number_from_index(target)
+                .map_or(0, |(_, idx)| idx);
+            if u32::from(number_of(0)) != 0x500 + target || history != 1usize << group_idx {
                 return Err("a DPC that ran on its target does not say so");
             }
         }
 
         prepare();
-        let group_1 = PROCESSOR_NUMBER {
-            Group: 1,
+        let bad_group = PROCESSOR_NUMBER {
+            Group: super::super::smp::KeQueryMaximumGroupCount(),
             Number: 0,
             Reserved: 0,
         };
         // SAFETY: the test DPCs are static and initialised; the number is a
         // local.
-        let refused = unsafe { KeSetTargetProcessorDpcEx(DPCS[0].ptr(), &raw const group_1) };
+        let refused = unsafe { KeSetTargetProcessorDpcEx(DPCS[0].ptr(), &raw const bad_group) };
         if aim(0, processors) != STATUS_INVALID_PARAMETER
             || refused != STATUS_INVALID_PARAMETER
             || number_of(0) != 0
@@ -1385,11 +1403,11 @@ mod embedded_tests {
         }
         // SAFETY: static storage for a `KDPC`, not queued.
         unsafe { KeInitializeDpc(DPCS[0].ptr(), Some(locate), WAKE.ptr().cast()) };
-        super::super::thread::create(
+        super::super::thread::create_on_cpu(
             waiter,
             0,
             super::super::thread::NORMAL_PRIORITY + 1,
-            1 << me,
+            me as usize,
         )?;
         let queued = insert(0);
         let woken = WOKEN.load(Ordering::Acquire);

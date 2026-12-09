@@ -1,0 +1,7 @@
+# If KeSetSystemGroupAffinityThread rejects groups other than 0, cross-group
+# thread migration in x86_64-multigroup must fail.
+scenario: x86_64-multigroup
+fails: scenario
+file: lib/kcore/sched.rs
+replace:     if reserved != [0; 3] || given.group >= topo.group_count() {
+with:     if reserved != [0; 3] || given.group != 0 {

@@ -874,9 +874,14 @@ fn smap_context_switch_test() -> Result<(), &'static str> {
     let Some(frame) = crate::memory::OwnedFrame::alloc() else {
         return Err("smap_context_switch_test: OwnedFrame::alloc failed");
     };
-    if crate::memory::map::map(VA, frame.pa(), 1, nk_memory::pt::Prot::USER_RW).is_err() {
+    let Ok(mapping) = crate::memory::map::KernelMapping::map_fixed_at(
+        VA,
+        frame.pa(),
+        1,
+        nk_memory::pt::Prot::USER_RW,
+    ) else {
         return Err("smap_context_switch_test: map USER_RW failed");
-    }
+    };
     let res = (|| -> Result<(), &'static str> {
         let ptr =
             crate::memory::user::UserPtr::<u64>::from_u64(VA).ok_or("smap test UserPtr invalid")?;
@@ -943,10 +948,7 @@ fn smap_context_switch_test() -> Result<(), &'static str> {
         }
         Ok(())
     })();
-    // SAFETY: test page is no longer accessed.
-    unsafe {
-        crate::memory::map::unmap(VA, 1);
-    }
+    drop(mapping);
     drop(frame);
     res
 }
@@ -1397,12 +1399,13 @@ pub(crate) static KERNEL_FAULT: Group = Group {
 
 fn kernel_fault(r: &mut Report, _: &BootInfo) {
     // Address space that is reserved but has nothing mapped in it.
-    let Some(va) = crate::memory::map::alloc_va(1) else {
+    let Some(mapping) = crate::memory::map::KernelMapping::reserve(1) else {
         return r.fail(
             "neg.seh-kernel-fault",
             format_args!("no kernel address space"),
         );
     };
+    let va = mapping.va();
     kprintln!("NK-NEG-ARMED neg.seh-kernel-fault");
     arm([ACCEPT, ACCEPT]);
     // SAFETY: the read is meant to fault.

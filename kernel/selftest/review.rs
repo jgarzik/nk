@@ -745,12 +745,11 @@ fn read_only_probe() -> Result<u32, &'static str> {
     use crate::memory::{self, map};
     use nk_memory::pt::Prot;
     let frame = memory::OwnedFrame::alloc().ok_or("no frames")?;
-    let Some(va) = map::alloc_va(1) else {
-        return Err("no address space");
-    };
     let mut probes = 0;
     let mut check = |prot: Prot, writable: bool| -> Result<(), &'static str> {
-        map::map(va, frame.pa(), 1, prot).map_err(|_| "map failed")?;
+        let mapping =
+            map::KernelMapping::map_contiguous(frame.pa(), 1, prot).ok_or("map failed")?;
+        let va = mapping.va();
         // SAFETY: a page mapped just above, and the MDL made for it
         // here, which is unlocked before it is freed.
         let verdict = unsafe {
@@ -785,13 +784,10 @@ fn read_only_probe() -> Result<u32, &'static str> {
                 verdict
             }
         };
-        // SAFETY: the test's own page, which its MDLs no longer map.
-        unsafe { map::unmap(va, 1) };
+        drop(mapping);
         verdict
     };
     let verdict = check(Prot::RO, false).and_then(|()| check(Prot::RW, true));
-    // SAFETY: unmapped above; the test's own range.
-    unsafe { map::free_va(va, 1) };
     drop(frame);
     verdict.map(|()| probes)
 }
@@ -1102,18 +1098,17 @@ fn mdl_advance_mapped() -> Result<(), &'static str> {
     let Some(f1) = memory::OwnedFrame::alloc() else {
         return Err("out of frames");
     };
-    let Some(va) = map::alloc_va(2) else {
+    let Some(mut mapping) = map::KernelMapping::reserve(2) else {
         return Err("out of kernel VA");
     };
+    if mapping.map_page(0, f0.pa(), Prot::RW).is_err()
+        || mapping.map_page(1, f1.pa(), Prot::RW).is_err()
+    {
+        return Err("map failed");
+    }
+    let va = mapping.va();
     // SAFETY: `va` is a fresh 2-page kernel VA range; `f0` and `f1` are our frames.
     unsafe {
-        if map::map(va, f0.pa(), 1, Prot::RW).is_err()
-            || map::map(va + PAGE as u64, f1.pa(), 1, Prot::RW).is_err()
-        {
-            map::unmap(va, 2);
-            map::free_va(va, 2);
-            return Err("map failed");
-        }
         (va as *mut u8).write(0xAA);
         ((va + PAGE as u64) as *mut u8).write(0x55);
 
@@ -1125,14 +1120,14 @@ fn mdl_advance_mapped() -> Result<(), &'static str> {
             core::ptr::null_mut(),
         );
         if mdl.is_null() {
-            map::unmap(va, 2);
-            map::free_va(va, 2);
             return Err("IoAllocateMdl failed");
         }
         // Lock pages via kernel-mode probe and map into system VA.
         crate::io::mdl::MmProbeAndLockProcessPages(
             mdl,
-            crate::process::process::current_ptr(),
+            crate::process::process::CurrentProcess::get()
+                .ok_or("no current process")?
+                .ptr(),
             KERNEL_MODE,
             IO_READ_ACCESS,
         );
@@ -1183,7 +1178,9 @@ fn mdl_advance_mapped() -> Result<(), &'static str> {
                 let pfns = umdl.add(1).cast::<u64>();
                 pfns.add(0).write(p0.raw());
                 pfns.add(1).write(p1.raw());
-                let proc_ptr = crate::process::process::current_ptr();
+                let proc_ptr = crate::process::process::CurrentProcess::get()
+                    .ok_or("no current process")?
+                    .ptr();
                 (*umdl).Process = proc_ptr.cast();
                 (*umdl).MdlFlags |= MDL_PAGES_LOCKED;
 
@@ -1204,8 +1201,7 @@ fn mdl_advance_mapped() -> Result<(), &'static str> {
             check
         };
 
-        map::unmap(va, 2);
-        map::free_va(va, 2);
+        drop(mapping);
         drop(f0);
         drop(f1);
         user_check
@@ -3257,7 +3253,7 @@ fn ke_sync_audit() -> Result<(), &'static str> {
         push_later,
         (&raw const push_ctx).addr(),
         thread::NORMAL_PRIORITY,
-        smp::online(),
+        smp::online_group(0),
     )
     .map_err(|_| "failed to spawn queue pusher thread")?;
     let inf_timeout: i64 = i64::MIN;

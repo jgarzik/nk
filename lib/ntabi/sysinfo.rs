@@ -312,6 +312,30 @@ pub struct NUMA_NODE_RELATIONSHIP_ENTRY {
     pub GroupMask: crate::interrupt::GROUP_AFFINITY,
 }
 
+/// [`PROCESSOR_GROUP_INFO`](https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-processor_group_info):
+/// one entry in `GROUP_RELATIONSHIP.GroupInfo[]`.
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct PROCESSOR_GROUP_INFO {
+    pub MaximumProcessorCount: u8,
+    pub ActiveProcessorCount: u8,
+    pub Reserved: [u8; 38],
+    pub ActiveProcessorMask: usize,
+}
+
+/// Header of a `SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX` `RelationGroup`
+/// record, followed by `ActiveGroupCount` contiguous [`PROCESSOR_GROUP_INFO`]
+/// entries.
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct GROUP_RELATIONSHIP_HEADER {
+    pub Relationship: u32,
+    pub Size: u32,
+    pub MaximumGroupCount: u16,
+    pub ActiveGroupCount: u16,
+    pub Reserved: [u8; 20],
+}
+
 /// `SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX` for the processor groups:
 /// the header and a `GROUP_RELATIONSHIP` of one `PROCESSOR_GROUP_INFO`.
 #[repr(C)]
@@ -350,6 +374,11 @@ const _: () = {
     assert!(size_of::<NUMA_NODE_RELATIONSHIP_ENTRY>() == 0x30);
     assert!(offset_of!(NUMA_NODE_RELATIONSHIP_ENTRY, NodeNumber) == 0x08);
     assert!(offset_of!(NUMA_NODE_RELATIONSHIP_ENTRY, GroupMask) == 0x20);
+    assert!(size_of::<PROCESSOR_GROUP_INFO>() == 0x30);
+    assert!(offset_of!(PROCESSOR_GROUP_INFO, ActiveProcessorMask) == 0x28);
+    assert!(size_of::<GROUP_RELATIONSHIP_HEADER>() == 0x20);
+    assert!(offset_of!(GROUP_RELATIONSHIP_HEADER, MaximumGroupCount) == 0x08);
+    assert!(offset_of!(GROUP_RELATIONSHIP_HEADER, ActiveGroupCount) == 0x0A);
     assert!(size_of::<GROUP_RELATIONSHIP_ENTRY>() == 0x50);
     assert!(offset_of!(GROUP_RELATIONSHIP_ENTRY, MaximumProcessorCount) == 0x20);
     assert!(offset_of!(GROUP_RELATIONSHIP_ENTRY, ActiveProcessorMask) == 0x48);

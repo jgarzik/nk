@@ -3445,15 +3445,11 @@ pub(crate) unsafe extern "C" fn MmCreateSection(
             }
             return st;
         }
-        let obj = match handle::lookup::<section::Section, handle::NoAccess>(handle_out, &rq) {
+        let _owned_handle = handle::KernelHandle::adopt(handle_out);
+        match handle::lookup::<section::Section, handle::NoAccess>(handle_out, &rq) {
             Ok(r) => r.into_inner(),
-            Err(e) => {
-                let _ = handle::close_for(handle_out.as_u64(), &rq);
-                return e;
-            }
-        };
-        let _ = handle::close_for(handle_out.as_u64(), &rq);
-        obj
+            Err(e) => return e,
+        }
     };
     // Transfer the single ObRef ownership to the caller (released via ObDereferenceObject).
     let raw = obj.into_typed_raw();

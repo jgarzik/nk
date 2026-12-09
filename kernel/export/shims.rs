@@ -3,7 +3,7 @@
 //! Keeping these shims private inside `crate::export` lets the Rust compiler
 //! enforce the interior/export boundary: kernel subsystems call the typed Rust
 //! entry points (`ke::mutex::enter_critical_region`,
-//! `ke::mutex::leave_critical_region`, `ps::process::current_ptr`), while
+//! `ke::mutex::leave_critical_region`, `ps::process::with_active_address_space`), while
 //! drivers resolve these shims through the generated SMAP/PAN-armed export
 //! thunks.
 
@@ -11,7 +11,7 @@
 #![allow(non_snake_case)]
 
 use crate::kcore::{apc, bugcheck, dpc, irql, mutex, smp, thread, time};
-use crate::process::process::{self, Process};
+use crate::process::process;
 use core::ffi::c_void;
 use nk_ntabi::ke::KIRQL;
 
@@ -80,16 +80,6 @@ pub(super) extern "C" fn KeBugCheck(code: u32) -> ! {
     bugcheck::stop(code, [0; 4])
 }
 
-/// [`PsGetCurrentProcess`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-psgetcurrentprocess).
-pub(super) extern "C" fn PsGetCurrentProcess() -> *mut Process {
-    process::current_ptr()
-}
-
-/// [`IoGetCurrentProcess`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iogetcurrentprocess).
-pub(super) extern "C" fn IoGetCurrentProcess() -> *mut Process {
-    process::current_ptr()
-}
-
 /// [`PsGetCurrentProcessId`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-psgetcurrentprocessid).
 pub(super) extern "C" fn PsGetCurrentProcessId() -> *mut c_void {
     nk_ntabi::ob::Handle::from_usize(process::current_pid()).as_raw()
@@ -108,9 +98,4 @@ pub(super) extern "C" fn PsGetCurrentThreadWin32Thread() -> *mut c_void {
 /// `PsGetCurrentProcessSessionId`.
 pub(super) extern "C" fn PsGetCurrentProcessSessionId() -> u32 {
     process::current_session_id()
-}
-
-/// `PsGetCurrentThreadProcess`.
-pub(super) extern "C" fn PsGetCurrentThreadProcess() -> *mut Process {
-    process::current_thread_process()
 }

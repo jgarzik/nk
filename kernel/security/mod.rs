@@ -1881,7 +1881,6 @@ pub(crate) fn query_security_object(
     length: u32,
     length_needed: crate::syscall::capture::UserOut<'_, u32>,
 ) -> NtResult {
-    use crate::object::handle as ob_handle;
     const READ_CONTROL: u32 = 0x0002_0000;
     const ACCESS_SYSTEM_SECURITY: u32 = 0x0100_0000;
     const SACL_SECURITY_INFORMATION: u32 = 0x0000_0008;
@@ -1892,7 +1891,7 @@ pub(crate) fn query_security_object(
     if (security_information & SACL_SECURITY_INFORMATION) != 0 {
         req_access |= ACCESS_SYSTEM_SECURITY;
     }
-    let (held, _) = ob_handle::reference_for(handle.as_u64(), None, req_access, rq)?;
+    let (held, _) = crate::object::handle::reference_for(handle.as_u64(), None, req_access, rq)?;
     let encode_filtered = |c: &Copies| -> Option<Vec<u8>> {
         nk_security::descriptor::selected_relative(&c.parts(), security_information).ok()
     };

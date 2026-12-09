@@ -112,6 +112,17 @@ pub const fn target(allowed: u64, seed: u32) -> Option<u8> {
 /// the local APIC's logical modes, which NK does not use.
 pub const DESTINATION_PHYSICAL: u32 = 1;
 
+/// Multi-group check for `HalGetMessageRoutingInfo`: whether a message of
+/// `kind` can be routed in physical destination mode to `mask` within a group
+/// whose active processors are `group_online`.
+pub const fn message_routable_in_group(kind: u32, mask: u64, mode: u32, group_online: u64) -> bool {
+    kind <= 1
+        && mode == DESTINATION_PHYSICAL
+        && group_online != 0
+        && mask & group_online != 0
+        && (mask.is_power_of_two() || mask == group_online)
+}
+
 /// Whether `HalGetMessageRoutingInfo` can route a message of `kind` to
 /// the processors `mask` of `group` in destination mode `mode`, where
 /// the processors `online` run. As the pinned kernel decides it for a
@@ -119,11 +130,7 @@ pub const DESTINATION_PHYSICAL: u32 = 1;
 /// it knows (0 or 1), the mode is physical, and the target is one
 /// running processor or all of them.
 pub const fn message_routable(kind: u32, mask: u64, group: u16, mode: u32, online: u64) -> bool {
-    kind <= 1
-        && mode == DESTINATION_PHYSICAL
-        && group == 0
-        && mask & online != 0
-        && (mask.is_power_of_two() || mask == online)
+    group == 0 && message_routable_in_group(kind, mask, mode, online)
 }
 
 /// What Windows' HAL answers `acpi.sys` for the version register of
@@ -200,6 +207,10 @@ mod tests {
         for kind in [2, 3, u32::MAX] {
             assert!(!message_routable(kind, 0b0100, 0, 1, online));
         }
+        // Multi-group physical routing checks against the target group's mask.
+        assert!(message_routable_in_group(0, 0b01, 1, 0b11));
+        assert!(message_routable_in_group(1, 0b11, 1, 0b11));
+        assert!(!message_routable_in_group(0, 0b01, 1, 0));
     }
 
     #[test]

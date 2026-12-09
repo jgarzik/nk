@@ -220,73 +220,89 @@ fn sysinfo_with_input() -> Result<(), &'static str> {
     use nk_ntabi::interrupt::GROUP_AFFINITY;
     use nk_ntabi::status::STATUS_INFO_LENGTH_MISMATCH;
     use nk_ntabi::sysinfo::{
-        GROUP_RELATIONSHIP_ENTRY, NUMA_NODE_RELATIONSHIP_ENTRY,
+        GROUP_RELATIONSHIP_HEADER, NUMA_NODE_RELATIONSHIP_ENTRY, PROCESSOR_GROUP_INFO,
         SYSTEM_INTERRUPT_STEERING_INFORMATION_INPUT,
     };
-    let online = crate::kcore::smp::online();
+    let topo = crate::kcore::smp::topology();
+    let group_count = u32::from(topo.group_count());
+    let expected_numa = group_count * 0x30;
+    let expected_group = 0x20 + group_count * 0x30;
     let mut length = 0u32;
     let numa = 1u32;
     let group = 4u32;
-    let mut entry = [0u8; 0x50];
-    // SAFETY: inputs, outputs and lengths in locals, of the sizes
-    // given.
-    unsafe {
-        // As pci.sys asks: the length first, then the entry.
-        if query(
+    let mut entry = alloc::vec![0u8; expected_group.max(expected_numa) as usize];
+    // As pci.sys asks: the length first, then the entry.
+    // SAFETY: inputs, outputs and lengths in locals, of the sizes given.
+    let numa_len_status = unsafe {
+        query(
             107,
             (&raw const numa).cast(),
             4,
             core::ptr::null_mut(),
             0,
             &raw mut length,
-        ) != STATUS_INFO_LENGTH_MISMATCH
-            || length != 0x30
-        {
-            return Err("the length of the NUMA node's entry was not reported");
-        }
-        if query(
+        )
+    };
+    if numa_len_status != STATUS_INFO_LENGTH_MISMATCH || length != expected_numa {
+        return Err("the length of the NUMA node's entry was not reported");
+    }
+    // SAFETY: inputs, outputs and lengths in locals, of the sizes given.
+    let numa_status = unsafe {
+        query(
             107,
             (&raw const numa).cast(),
             4,
             entry.as_mut_ptr().cast(),
-            0x30,
+            expected_numa,
             &raw mut length,
-        ) != STATUS_SUCCESS
+        )
+    };
+    if numa_status != STATUS_SUCCESS {
+        return Err("the NUMA node was not reported");
+    }
+    for g in 0..topo.group_count() {
+        let off = usize::from(g) * 0x30;
+        let node =
+            <NUMA_NODE_RELATIONSHIP_ENTRY as nk_pod::FromBytes>::read_from(&entry[off..off + 0x30])
+                .ok_or("the NUMA node record was truncated")?;
+        if (node.Relationship, node.Size, node.NodeNumber) != (1, 0x30, u32::from(g))
+            || node.GroupMask.Mask as u64 != crate::kcore::smp::online_group(g)
+            || node.GroupMask.Group != g
         {
-            return Err("the NUMA node was not reported");
+            return Err("the NUMA node does not match its processor group");
         }
-        let node = entry
-            .as_ptr()
-            .cast::<NUMA_NODE_RELATIONSHIP_ENTRY>()
-            .read_unaligned();
-        if (node.Relationship, node.Size, node.NodeNumber) != (1, 0x30, 0)
-            || node.GroupMask.Mask as u64 != online
-            || node.GroupMask.Group != 0
-        {
-            return Err("the NUMA node is not the one node of every running processor");
-        }
-        if query(
+    }
+    // SAFETY: inputs, outputs and lengths in locals, of the sizes given.
+    let group_status = unsafe {
+        query(
             107,
             (&raw const group).cast(),
             4,
             entry.as_mut_ptr().cast(),
-            0x50,
+            expected_group,
             &raw mut length,
-        ) != STATUS_SUCCESS
-            || length != 0x50
+        )
+    };
+    if group_status != STATUS_SUCCESS || length != expected_group {
+        return Err("the processor group was not reported");
+    }
+    let hdr = <GROUP_RELATIONSHIP_HEADER as nk_pod::FromBytes>::read_from(&entry[..0x20])
+        .ok_or("the group header was truncated")?;
+    if (hdr.ActiveGroupCount, hdr.MaximumGroupCount) != (topo.group_count(), topo.group_count()) {
+        return Err("the group header does not match the configured groups");
+    }
+    for g in 0..topo.group_count() {
+        let off = 0x20 + usize::from(g) * 0x30;
+        let info = <PROCESSOR_GROUP_INFO as nk_pod::FromBytes>::read_from(&entry[off..off + 0x30])
+            .ok_or("the group info entry was truncated")?;
+        if info.ActiveProcessorCount != topo.group_size(g)
+            || info.ActiveProcessorMask as u64 != crate::kcore::smp::online_group(g)
         {
-            return Err("the processor group was not reported");
+            return Err("the group info does not match its online processors");
         }
-        let groups = entry
-            .as_ptr()
-            .cast::<GROUP_RELATIONSHIP_ENTRY>()
-            .read_unaligned();
-        if (groups.ActiveGroupCount, groups.MaximumGroupCount) != (1, 1)
-            || u32::from(groups.ActiveProcessorCount) != online.count_ones()
-            || groups.ActiveProcessorMask as u64 != online
-        {
-            return Err("the group is not the one group of every running processor");
-        }
+    }
+    // SAFETY: inputs, outputs and lengths in locals, of the sizes given.
+    unsafe {
         if query(
             107,
             core::ptr::null(),
