@@ -32,7 +32,7 @@ raw_ob_ref_deref = 0
 raw_pool_alloc = 0
 
 [selftest]
-unsafe_stmts = 6201
+unsafe_stmts = 6200
 per_the_contract = 69
 provenance = 96
 dot_body = 0

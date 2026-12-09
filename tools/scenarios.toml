@@ -2325,6 +2325,21 @@ paths = [
 # SystemCodeIntegrityInformation (0x67), SystemSecureBootInformation (0x91),
 # and loader::load STATUS_INVALID_IMAGE_HASH enforcement on x86-64 and arm64.
 
+[x86_64-neg-null-free]
+arch = "x86_64"
+tier = "gate"
+paths = [
+    "kernel/memory/pool.rs",
+    "kernel/memory/contig.rs",
+    "kernel/executive/work.rs",
+    "kernel/security/access.rs",
+    "kernel/fsrtl/mod.rs",
+    "kernel/selftest/neg.rs",
+]
+cmdline = "test=neg.null-free"
+expect = "bugcheck"
+match = "0x000000C2 BAD_POOL_CALLER"
+
 [x86_64-ci]
 arch = "x86_64"
 tier = "gate"

@@ -99,7 +99,9 @@ use nk_ntabi::fsrtl::*;
 /// `block` came from `crate::memory::pool::alloc*` and is no longer referenced.
 pub(super) unsafe fn free_pool(block: *mut u8) {
     // SAFETY: caller transfers sole ownership of a live executive pool block.
-    drop(unsafe { crate::memory::pool::PoolBlock::adopt(block) });
+    crate::memory::pool::PoolBlock::free_or_bugcheck(unsafe {
+        crate::memory::pool::PoolBlock::adopt(block)
+    });
 }
 
 /// Which lock a stream header's `FilterContexts` uses, captured on acquisition

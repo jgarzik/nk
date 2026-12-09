@@ -826,6 +826,12 @@ impl PoolBlock {
         len: usize,
         tag: u32,
     ) -> Result<Self, NTSTATUS> {
+        if crate::rt::pool_refused() {
+            if pool_type & RAISE_IF_ALLOCATION_FAILURE != 0 {
+                raise_no_memory();
+            }
+            return Err(STATUS_INSUFFICIENT_RESOURCES);
+        }
         let ptr = NonNull::new(alloc_with_tag(pool_type, len, tag).cast::<u8>())
             .ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
         Ok(Self { ptr, len })
@@ -838,6 +844,9 @@ impl PoolBlock {
         tag: u32,
         within: &Within,
     ) -> Result<Self, NTSTATUS> {
+        if crate::rt::pool_refused() {
+            return Err(STATUS_INSUFFICIENT_RESOURCES);
+        }
         let ptr = NonNull::new(alloc_contiguous(len, tag, within))
             .ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
         Ok(Self { ptr, len })
@@ -879,6 +888,18 @@ impl PoolBlock {
     #[inline]
     pub(crate) unsafe fn adopt(ptr: *mut u8) -> Option<Self> {
         NonNull::new(ptr).map(|ptr| Self { ptr, len: 0 })
+    }
+
+    /// Drop an adopted pool block, or bugcheck `0xC2 BAD_POOL_CALLER` if
+    /// `block` is `None` (used on unconditional driver-export free paths such
+    /// as `MmFreeContiguousMemory`, `IoFreeWorkItem`, and `SeFreePrivileges`
+    /// where passing NULL must bugcheck as on Windows).
+    #[inline]
+    pub(crate) fn free_or_bugcheck(block: Option<Self>) {
+        match block {
+            Some(b) => drop(b),
+            None => check_free_result(0, Err(PoolError::NotAllocated)),
+        }
     }
 }
 

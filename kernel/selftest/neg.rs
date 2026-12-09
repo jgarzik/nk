@@ -497,6 +497,24 @@ fn direct_nx(r: &mut Report, _: &BootInfo) {
     );
 }
 
+/// Freeing a null pointer through a driver-export free path must bugcheck
+/// `0xC2 BAD_POOL_CALLER`, matching Windows.
+pub(super) static NULL_FREE: Group = Group {
+    names: &["neg.null-free"],
+    run: null_free,
+    manual: true,
+};
+
+fn null_free(r: &mut Report, _: &BootInfo) {
+    kprintln!("NK-NEG-ARMED neg.null-free");
+    // SAFETY: deliberately invalid null free; must bugcheck `BAD_POOL_CALLER`.
+    unsafe { memory::contig::MmFreeContiguousMemory(core::ptr::null_mut()) };
+    r.fail(
+        "neg.null-free",
+        format_args!("MmFreeContiguousMemory(NULL) returned instead of bugchecking"),
+    );
+}
+
 pub(super) static GROUPS: &[&Group] = &[
     &PANIC,
     &UNMAP_IO_SPACE,
@@ -506,6 +524,7 @@ pub(super) static GROUPS: &[&Group] = &[
     &DIRECT_RO,
     &DIRECT_NX,
     &NULL,
+    &NULL_FREE,
     &LOW_MEMORY,
     &STACK_OVERFLOW,
     &DPC_STACK_OVERFLOW,

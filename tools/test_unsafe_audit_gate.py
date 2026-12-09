@@ -704,6 +704,7 @@ class UnsafeAuditGateTests(unittest.TestCase):
                         "use crate::memory::{pool::alloc_contiguous, paging};\n"
                         "use crate::memory::pool::*;\n"
                         "use crate::memory::pool as raw_pool;\n"
+                        "use crate::memory::pool::{self as raw_self_pool};\n"
                         "fn bad() {\n"
                         "    let _ = pool::alloc(16, 0);\n"
                         "    let _ = crate::memory::pool::alloc_zeroed(16, 0);\n"
@@ -718,10 +719,10 @@ class UnsafeAuditGateTests(unittest.TestCase):
                 },
             )
             prod, _ = gate.measure_metrics(repo)
-            self.assertEqual(prod["foo"]["raw_pool_alloc"], 9)
+            self.assertEqual(prod["foo"]["raw_pool_alloc"], 10)
             self.assertEqual(prod["memory"]["raw_pool_alloc"], 0)
             errs = gate.check_pool_alloc_confinement(repo)
-            self.assertEqual(len(errs), 9, errs)
+            self.assertEqual(len(errs), 10, errs)
             self.assertTrue(all("pool-alloc-confinement" in e for e in errs))
 
     def test_raw_ob_ref_deref_counts_outside_object(self) -> None:

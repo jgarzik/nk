@@ -1022,7 +1022,7 @@ pub(crate) fn nt_access_check_by_type_and_audit_alarm<'s>(
 /// since.
 pub(crate) unsafe extern "C" fn SeFreePrivileges(privileges: *mut PRIVILEGE_SET) {
     // SAFETY: per the contract: a pool block.
-    drop(unsafe { pool::PoolBlock::adopt(privileges.cast()) });
+    pool::PoolBlock::free_or_bugcheck(unsafe { pool::PoolBlock::adopt(privileges.cast()) });
 }
 
 /// [`SeAccessCheckWithHint`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-seaccesscheckwithhint):

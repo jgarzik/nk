@@ -122,6 +122,7 @@ RAW_POOL_FREE_RE = re.compile(
 RAW_POOL_ALLOC_RE = re.compile(
     r"(?:\bpool::(?:alloc|alloc_zeroed|alloc_with_tag|alloc_contiguous|free_checked)\b"
     r"|\bpool::\{(?:\{[^{}]*\}|[^{}])*\b(?:alloc|alloc_zeroed|alloc_with_tag|alloc_contiguous|free_checked)\b"
+    r"|\bpool::\{(?:\{[^{}]*\}|[^{}])*\bself\s+as\b"
     r"|\bpool::\*"
     r"|\bpool\s+as\b)"
 )
