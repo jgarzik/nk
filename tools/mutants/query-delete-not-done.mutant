@@ -4,4 +4,4 @@
 scenario: x86_64
 fails: cm.table.direct
 file: kernel/registry/table.rs
-remove:                     hive.delete_value(key, name)?;
+remove:                 hive.delete_value(target, name).map_err(status)?;

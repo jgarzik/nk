@@ -12,7 +12,8 @@
 //! guard of that call gives back (`doc/design/exceptions.md`), and
 //! the frames of this file hold nothing else across it.
 
-use super::{HIVE, Held, absolute, now, status};
+use super::{HIVE, Held, PinnedKey, absolute, commit_hive, now, status};
+use crate::foreign::ForeignSliceMut;
 use crate::kcore::seh::{DriverCall, DriverFn, Guard};
 use crate::memory::pool;
 use alloc::vec::Vec;
@@ -27,6 +28,11 @@ use nk_ntabi::io::UNICODE_STRING;
 use nk_ntabi::status::*;
 use nk_registry::query::{self, Action, Entry, Query, QueryError, Reader, Table, Value};
 use nk_registry::{Error, Hive, KeyId};
+
+/// Upper bound on UTF-16 units scanned in a caller-supplied NUL-terminated
+/// registry string or multi-string (128 KiB), preventing unbounded scans or
+/// byte-length overflow on malformed inputs.
+const MAX_WIDE_UNITS: usize = 64 * 1024;
 
 /// The pool tag of a query's own blocks.
 const TAG: u32 = u32::from_le_bytes(*b"CmQt");
@@ -69,144 +75,307 @@ impl Table for Rows {
     }
 }
 
-/// How many units the string at `text` has before its terminator.
+/// Copy a nullable NUL-terminated UTF-16 string into an owned `Vec<u16>`
+/// (without the trailing NUL). Null yields an empty vector.
 ///
 /// # Safety
-/// `text` points to 16-bit units that end with a zero.
-pub(super) unsafe fn wide_len(text: *const u16) -> usize {
-    let mut len = 0;
-    // SAFETY: per the contract, every unit up to the zero is readable.
-    while unsafe { text.wrapping_add(len).read_unaligned() } != 0 {
-        len += 1;
+/// `text` must be null or point to readable UTF-16 code units terminated by `0`.
+pub(super) unsafe fn capture_wide_z(text: *const u16) -> Result<Vec<u16>, NTSTATUS> {
+    if text.is_null() {
+        return Ok(Vec::new());
     }
-    len
-}
-
-/// How many units the strings at `text` have, one after another, up to
-/// and with the empty string that ends them.
-///
-/// # Safety
-/// `text` points to terminated strings, the last of them empty.
-pub(super) unsafe fn wide_list_len(text: *const u16) -> usize {
-    let mut at = 0;
-    loop {
-        // SAFETY: per the contract, another string starts here.
-        let len = unsafe { wide_len(text.wrapping_add(at)) };
-        at += len + 1;
-        if len == 0 {
-            return at;
+    let mut out = Vec::new();
+    for i in 0..MAX_WIDE_UNITS {
+        // SAFETY: caller guarantees `text` is readable up to and including its NUL terminator.
+        let unit = unsafe { text.wrapping_add(i).read_unaligned() };
+        if unit == 0 {
+            return Ok(out);
         }
+        out.try_reserve(1)
+            .map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
+        out.push(unit);
     }
+    Err(STATUS_NAME_TOO_LONG)
 }
 
-/// A copy of `len` units at `text`; `None` without memory for it.
+/// Capture caller-supplied registry value bytes (`DefaultData` in a query table
+/// or `ValueData` in `RtlWriteRegistryValue`).
+///
+/// When `length == 0` and `kind` is a string type (`REG_SZ`, `REG_EXPAND_SZ`,
+/// `REG_MULTI_SZ`), measures the NUL- or double-NUL-terminated UTF-16 payload
+/// as documented by Microsoft. When `cap_scalars` is true (`DefaultData` rules),
+/// `REG_NONE` returns empty and `REG_DWORD`/`REG_QWORD` clamp to 4/8 bytes.
 ///
 /// # Safety
-/// `text` is readable for `len` units.
-unsafe fn units(text: *const u16, len: usize) -> Option<Vec<u16>> {
-    let mut copy = Vec::new();
-    copy.try_reserve_exact(len).ok()?;
-    // SAFETY: per the contract.
-    copy.extend((0..len).map(|i| unsafe { text.wrapping_add(i).read_unaligned() }));
-    Some(copy)
-}
-
-/// The default data of an entry whose default has the type `kind`. A
-/// string's length may be left for the kernel to measure, as Microsoft
-/// documents; the data are copied now, not when a value turns out to
-/// be missing. `None` without memory.
-///
-/// # Safety
-/// `data` is null or readable for `length` bytes, or, where `length`
-/// is zero and `kind` a string's, a string of that kind.
-unsafe fn default_data(kind: u32, data: *const u8, length: u32) -> Option<Vec<u8>> {
+/// `data` must be null, readable for `length` bytes, or (when `length == 0`)
+/// a readable NUL-terminated (`REG_SZ`/`REG_EXPAND_SZ`) or double-NUL-terminated
+/// (`REG_MULTI_SZ`) UTF-16 string, or (when `cap_scalars` is true and `length == 0`)
+/// a 4-byte (`REG_DWORD`) or 8-byte (`REG_QWORD`) scalar.
+pub(super) unsafe fn capture_value_bytes(
+    kind: u32,
+    data: *const u8,
+    length: u32,
+    cap_scalars: bool,
+) -> Result<Vec<u8>, NTSTATUS> {
     const REG_DWORD: u32 = 4;
     const REG_DWORD_BIG_ENDIAN: u32 = 5;
     const REG_QWORD: u32 = 11;
-    if data.is_null() || kind == REG_NONE {
-        return Some(Vec::new());
+    if data.is_null() || (cap_scalars && kind == REG_NONE) {
+        return Ok(Vec::new());
     }
-    let length = match (length, kind) {
-        // SAFETY: `data` is a NUL-terminated UTF-16 string supplied by the caller.
-        (0, REG_SZ | REG_EXPAND_SZ) => 2 * (unsafe { wide_len(data.cast()) } + 1),
-        // SAFETY: `data` is a double-NUL-terminated UTF-16 string list supplied by the caller.
-        (0, REG_MULTI_SZ) => 2 * unsafe { wide_list_len(data.cast()) },
-        (0, REG_DWORD | REG_DWORD_BIG_ENDIAN) => 4,
-        (n, REG_DWORD | REG_DWORD_BIG_ENDIAN) => (n as usize).min(4),
-        (0, REG_QWORD) => 8,
-        (n, REG_QWORD) => (n as usize).min(8),
-        (length, _) => length as usize,
+    let byte_len = match (length, kind) {
+        (0, REG_SZ | REG_EXPAND_SZ) => {
+            let mut units = 0usize;
+            loop {
+                if units >= MAX_WIDE_UNITS {
+                    return Err(STATUS_NAME_TOO_LONG);
+                }
+                // SAFETY: caller guarantees `data` is a NUL-terminated UTF-16 string.
+                let u = unsafe { data.cast::<u16>().wrapping_add(units).read_unaligned() };
+                units += 1;
+                if u == 0 {
+                    break;
+                }
+            }
+            units.checked_mul(2).ok_or(STATUS_NAME_TOO_LONG)?
+        }
+        (0, REG_MULTI_SZ) => {
+            let mut units = 0usize;
+            loop {
+                let mut part = 0usize;
+                loop {
+                    if units + part >= MAX_WIDE_UNITS {
+                        return Err(STATUS_NAME_TOO_LONG);
+                    }
+                    // SAFETY: caller guarantees `data` is a double-NUL-terminated UTF-16 list.
+                    let u = unsafe {
+                        data.cast::<u16>()
+                            .wrapping_add(units + part)
+                            .read_unaligned()
+                    };
+                    part += 1;
+                    if u == 0 {
+                        break;
+                    }
+                }
+                units += part;
+                if part == 1 {
+                    break;
+                }
+            }
+            units.checked_mul(2).ok_or(STATUS_NAME_TOO_LONG)?
+        }
+        (0, REG_DWORD | REG_DWORD_BIG_ENDIAN) if cap_scalars => 4,
+        (n, REG_DWORD | REG_DWORD_BIG_ENDIAN) if cap_scalars => (n as usize).min(4),
+        (0, REG_QWORD) if cap_scalars => 8,
+        (n, REG_QWORD) if cap_scalars => (n as usize).min(8),
+        (0, _) => return Ok(Vec::new()),
+        (n, _) => n as usize,
     };
-    // SAFETY: `data` is readable for `length` bytes as validated above.
-    unsafe { crate::security::copied(data, length) }
+    // SAFETY: `data` is readable for `byte_len` bytes as established above.
+    let Some(view) = (unsafe { crate::foreign::ForeignSlice::from_raw(data, byte_len) }) else {
+        return Err(STATUS_INVALID_PARAMETER);
+    };
+    view.try_to_vec().ok_or(STATUS_INSUFFICIENT_RESOURCES)
 }
 
-/// The caller's table, up to the entry that ends it. `None` without
-/// memory.
+/// Validated query table and caller context captured once at the
+/// `RtlQueryRegistryValues{,Ex}` `extern "C"` boundary.
 ///
-/// # Safety
-/// `table` points to entries, the last with neither routine nor name;
-/// each name is a terminated string and each default what
-/// [`default_data`] takes.
-unsafe fn rows(table: *const RTL_QUERY_REGISTRY_TABLE) -> Option<Vec<Row>> {
-    if table.is_null() {
-        return None;
-    }
-    let mut rows = Vec::new();
-    for index in 0.. {
-        // SAFETY: per the contract, no entry before this one ended the table.
-        let entry = unsafe { table.wrapping_add(index).read_unaligned() };
-        let (routine, flags, name, context, default_type, data, length) = (
-            entry.QueryRoutine,
-            entry.Flags,
-            entry.Name,
-            entry.EntryContext,
-            entry.DefaultType,
-            entry.DefaultData,
-            entry.DefaultLength,
-        );
-        if !routine.is_some() && name.is_null() {
-            break;
+/// # Invariants
+/// - Every [`Row`] in `rows` was captured from the caller's
+///   `RTL_QUERY_REGISTRY_TABLE`:
+///   - Non-null `routine` pointers are callable `RTL_QUERY_REGISTRY_ROUTINE`s
+///     accepting `self.context` and `row.context`.
+///   - For `DIRECT` rows with no routine, `row.context` points to the
+///     caller-owned output target documented by Microsoft for the value type
+///     (`UNICODE_STRING` array, small scalar buffer, or length-prefixed buffer).
+struct CapturedQuery {
+    rows: Rows,
+    context: *mut c_void,
+}
+
+impl CapturedQuery {
+    /// Capture the caller's `RTL_QUERY_REGISTRY_TABLE` up to its terminating
+    /// entry (where both `QueryRoutine` and `Name` are null).
+    ///
+    /// # Safety
+    /// `table` must be null or point to readable `RTL_QUERY_REGISTRY_TABLE`
+    /// entries terminated by a row with null `QueryRoutine` and null `Name`;
+    /// each row's `Name`, `DefaultData`, `QueryRoutine`, and `EntryContext`
+    /// must uphold the `RtlQueryRegistryValues` contract.
+    unsafe fn capture(
+        table: *const RTL_QUERY_REGISTRY_TABLE,
+        context: *mut c_void,
+    ) -> Result<Self, NTSTATUS> {
+        if table.is_null() {
+            return Err(STATUS_INVALID_PARAMETER);
         }
-        // Only read `DefaultData` / `DefaultLength` on rows that can actually
-        // fall back to a default value (`Name != NULL`, neither `SUBKEY` nor
-        // `REQUIRED` set, and `DefaultType & 0xFF != REG_NONE`). Windows
-        // drivers routinely leave default fields uninitialized on `SUBKEY`,
-        // `REQUIRED`, and unnamed enumeration/`NOVALUE` rows; clear the low
-        // byte of `default_type` on those rows (preserving the upper
-        // `TYPECHECK` byte) so `nk_registry::query::take` never mistakes an existing
-        // 0-byte value for a default fallback.
-        let name = if name.is_null() {
-            None
-        } else {
-            // SAFETY: `name` is a NUL-terminated UTF-16 string in the caller's table.
-            let n = unsafe { wide_len(name) };
-            // SAFETY: `name` is readable for `n` UTF-16 units measured above.
-            Some(unsafe { units(name, n) }?)
-        };
-        let uses_default = name.is_some()
-            && (flags & (nk_registry::query::SUBKEY | nk_registry::query::REQUIRED)) == 0
-            && (default_type & 0xFF) != REG_NONE;
-        let (default_type, default_data) = if uses_default {
-            (
+        let mut rows = Vec::new();
+        for index in 0.. {
+            // SAFETY: caller guarantees `table` is readable until its terminating row.
+            let entry = unsafe { table.wrapping_add(index).read_unaligned() };
+            let (routine, flags, name, entry_context, default_type, data, length) = (
+                entry.QueryRoutine,
+                entry.Flags,
+                entry.Name,
+                entry.EntryContext,
+                entry.DefaultType,
+                entry.DefaultData,
+                entry.DefaultLength,
+            );
+            if !routine.is_some() && name.is_null() {
+                break;
+            }
+            // Only read `DefaultData` / `DefaultLength` on rows that can actually
+            // fall back to a default value (`Name != NULL`, neither `SUBKEY` nor
+            // `REQUIRED` set, and `DefaultType & 0xFF != REG_NONE`). Windows
+            // drivers routinely leave default fields uninitialized on `SUBKEY`,
+            // `REQUIRED`, and unnamed enumeration/`NOVALUE` rows; clear the low
+            // byte of `default_type` on those rows (preserving the upper
+            // `TYPECHECK` byte) so `nk_registry::query::take` never mistakes an
+            // existing 0-byte value for a default fallback.
+            let name = if name.is_null() {
+                None
+            } else {
+                // SAFETY: `name` is a non-null NUL-terminated UTF-16 string in `table`.
+                Some(unsafe { capture_wide_z(name) }?)
+            };
+            let uses_default = name.is_some()
+                && (flags & (nk_registry::query::SUBKEY | nk_registry::query::REQUIRED)) == 0
+                && (default_type & 0xFF) != REG_NONE;
+            let (default_type, default_data) = if uses_default {
+                (
+                    default_type,
+                    // SAFETY: `data`/`length` describe this row's readable default payload.
+                    unsafe { capture_value_bytes(default_type & 0xFF, data.cast(), length, true) }?,
+                )
+            } else {
+                (default_type & !0xFF, Vec::new())
+            };
+            rows.try_reserve(1)
+                .map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
+            rows.push(Row {
+                routine,
+                flags,
+                name,
+                context: entry_context,
                 default_type,
-                // SAFETY: `data`/`length` describe this row's readable default payload.
-                unsafe { default_data(default_type & 0xFF, data.cast(), length) }?,
-            )
-        } else {
-            (default_type & !0xFF, Vec::new())
-        };
-        rows.try_reserve(1).ok()?;
-        rows.push(Row {
-            routine,
-            flags,
-            name,
+                default_data,
+            });
+        }
+        Ok(Self {
+            rows: Rows(rows),
             context,
-            default_type,
-            default_data,
-        });
+        })
     }
-    Some(rows)
+
+    /// Store a string in the `UNICODE_STRING` at `slot` past `row.context`.
+    fn store_string(&self, entry: usize, slot: usize, text: &[u8]) -> Result<(), NTSTATUS> {
+        let target = self.rows.0[entry].context;
+        if target.is_null() {
+            return Err(STATUS_INVALID_PARAMETER);
+        }
+        let chars = query::string_to_store(text);
+        let room = chars.len().checked_add(2).ok_or(STATUS_BUFFER_TOO_SMALL)?;
+        let chars_len = u16::try_from(chars.len()).map_err(|_| STATUS_BUFFER_OVERFLOW)?;
+        let string_base = target
+            .cast::<UNICODE_STRING>()
+            .wrapping_add(slot)
+            .cast::<u8>();
+        let buf_ptr = string_base
+            .wrapping_add(core::mem::offset_of!(UNICODE_STRING, Buffer))
+            .cast::<*mut u16>();
+        let max_ptr = string_base
+            .wrapping_add(core::mem::offset_of!(UNICODE_STRING, MaximumLength))
+            .cast::<u16>();
+        let len_ptr = string_base
+            .wrapping_add(core::mem::offset_of!(UNICODE_STRING, Length))
+            .cast::<u16>();
+        // SAFETY: per `CapturedQuery` invariants, `target[slot]` is a caller-owned `UNICODE_STRING`.
+        let existing = unsafe { buf_ptr.read_unaligned() }.cast::<u8>();
+        if existing.is_null() {
+            let Ok(maximum) = u16::try_from(room) else {
+                return Err(STATUS_BUFFER_TOO_SMALL);
+            };
+            let mut owned = pool::PoolBlock::try_alloc(room, TAG_STRING)?;
+            // SAFETY: `owned` is a freshly allocated writable block of `room` bytes.
+            let Some(mut dst) = (unsafe { ForeignSliceMut::from_raw(owned.as_mut_ptr(), room) })
+            else {
+                return Err(STATUS_INSUFFICIENT_RESOURCES);
+            };
+            dst.copy_from_at(0, chars);
+            dst.copy_from_at(chars.len(), &[0, 0]);
+            let raw = owned.into_raw();
+            // SAFETY: per `CapturedQuery` invariants, `target[slot]` is a writable `UNICODE_STRING`.
+            unsafe {
+                string_base
+                    .cast::<UNICODE_STRING>()
+                    .write_unaligned(UNICODE_STRING {
+                        Length: chars_len,
+                        MaximumLength: maximum,
+                        Buffer: raw.cast(),
+                    });
+            }
+        } else {
+            // SAFETY: per `CapturedQuery` invariants, `MaximumLength` is readable.
+            let maximum = usize::from(unsafe { max_ptr.read_unaligned() });
+            if maximum < room {
+                return Err(STATUS_BUFFER_TOO_SMALL);
+            }
+            // SAFETY: caller's `UNICODE_STRING.Buffer` has at least `maximum >= room` writable bytes.
+            let Some(mut dst) = (unsafe { ForeignSliceMut::from_raw(existing, room) }) else {
+                return Err(STATUS_INVALID_PARAMETER);
+            };
+            dst.copy_from_at(0, chars);
+            dst.copy_from_at(chars.len(), &[0, 0]);
+            // SAFETY: per `CapturedQuery` invariants, `Length` is writable.
+            unsafe { len_ptr.write_unaligned(chars_len) };
+        }
+        Ok(())
+    }
+
+    /// Store small scalar data directly at `row.context`.
+    fn store_small(&self, entry: usize, data: &[u8]) -> Result<(), NTSTATUS> {
+        let to = self.rows.0[entry].context.cast::<u8>();
+        if to.is_null() {
+            return Err(STATUS_INVALID_PARAMETER);
+        }
+        // SAFETY: per `CapturedQuery` invariants, `to` is writable for `data.len()` bytes.
+        let Some(mut dst) = (unsafe { ForeignSliceMut::from_raw(to, data.len()) }) else {
+            return Err(STATUS_INVALID_PARAMETER);
+        };
+        dst.copy_from_at(0, data);
+        Ok(())
+    }
+
+    /// Store data of more than four bytes in the length-prefixed buffer at `row.context`.
+    fn store_buffer(&self, entry: usize, kind: u32, data: &[u8]) -> Result<(), NTSTATUS> {
+        let target = self.rows.0[entry].context;
+        if target.is_null() {
+            return Err(STATUS_INVALID_PARAMETER);
+        }
+        let buffer = target.cast::<u8>();
+        // SAFETY: per `CapturedQuery` invariants, `target` begins with a 32-bit declared length.
+        let declared = unsafe { buffer.cast::<i32>().read_unaligned() };
+        let Some(offset) = query::buffer_data_offset(declared, data.len()) else {
+            return Err(STATUS_BUFFER_TOO_SMALL);
+        };
+        let total = offset
+            .checked_add(data.len())
+            .ok_or(STATUS_BUFFER_OVERFLOW)?;
+        // SAFETY: declared buffer size covers `offset + data.len()` writable bytes.
+        let Some(mut dst) = (unsafe { ForeignSliceMut::from_raw(buffer, total) }) else {
+            return Err(STATUS_INVALID_PARAMETER);
+        };
+        if offset != 0 {
+            let data_len = u32::try_from(data.len()).map_err(|_| STATUS_BUFFER_OVERFLOW)?;
+            dst.copy_from_at(0, &data_len.to_le_bytes());
+            dst.copy_from_at(4, &kind.to_le_bytes());
+        }
+        dst.copy_from_at(offset, data);
+        Ok(())
+    }
 }
 
 /// A copy of `items`.
@@ -264,10 +433,11 @@ impl Reader for Registry {
 
 /// Everything a query holds while a routine of the driver's runs.
 struct RunState {
-    /// The key the call names, counted as open: it stays the key it
-    /// is, whatever the routine does to it.
-    key: KeyId,
-    rows: Rows,
+    /// The key the call names, pinned via [`PinnedKey`] so it stays valid
+    /// whatever the routine does to it and unpins cleanly on normal return or
+    /// SEH unwind.
+    key: PinnedKey,
+    captured: CapturedQuery,
     query: Query,
     /// The block the routine being called was lent its value in.
     lent: Option<pool::PoolBlock>,
@@ -276,13 +446,6 @@ struct RunState {
 impl RunState {
     fn free_lent(&mut self) {
         drop(self.lent.take());
-    }
-}
-
-impl Drop for RunState {
-    fn drop(&mut self) {
-        self.free_lent();
-        HIVE.lock().closed(self.key);
     }
 }
 
@@ -306,107 +469,19 @@ struct RoutineCall {
 /// which is where the data are, and where the name is. The routine is
 /// given the kernel's copies, never the registry's own memory.
 fn lend(name: &[u16], data: &[u8]) -> Option<(pool::PoolBlock, *mut u16)> {
-    let name_at = (data.len() + 2).next_multiple_of(2);
-    let size = name_at + 2 * (name.len() + 1);
+    let name_at = data.len().checked_add(2)?.checked_next_multiple_of(2)?;
+    let name_bytes = name.len().checked_add(1)?.checked_mul(2)?;
+    let size = name_at.checked_add(name_bytes)?;
     let mut block = pool::PoolBlock::try_alloc_zeroed(size, TAG).ok()?;
     let raw = block.as_mut_ptr();
-    // SAFETY: a fresh block of `size` bytes holds `data`.
-    unsafe { raw.copy_from_nonoverlapping(data.as_ptr(), data.len()) };
+    // SAFETY: `block` is a freshly allocated zeroed block of `size` writable bytes.
+    let mut dst = unsafe { ForeignSliceMut::from_raw(raw, size) }?;
+    dst.copy_from_at(0, data);
+    for (i, &u) in name.iter().enumerate() {
+        dst.copy_from_at(name_at + i * 2, &u.to_le_bytes());
+    }
     let text = raw.wrapping_add(name_at).cast::<u16>();
-    // SAFETY: `text` sits at aligned offset `name_at` inside the same fresh block.
-    unsafe { text.copy_from_nonoverlapping(name.as_ptr(), name.len()) };
     Some((block, text))
-}
-
-/// Store a string in the counted string that is `slot` such structures
-/// past `target`: in its buffer if it has one, which must have room
-/// for the terminator too, or in a new one from the pool, which the
-/// caller frees. Without that room, or for a string longer than a
-/// counted string counts, nothing is stored
-/// (`STATUS_BUFFER_TOO_SMALL`, which does not end the query).
-///
-/// # Safety
-/// `target` points to at least `slot + 1` counted strings, each
-/// without a buffer or with one of its `MaximumLength` bytes.
-unsafe fn store_string(target: *mut c_void, slot: usize, text: &[u8]) -> Result<(), NTSTATUS> {
-    if target.is_null() {
-        return Err(STATUS_INVALID_PARAMETER);
-    }
-    let chars = query::string_to_store(text);
-    let room = chars.len() + 2;
-    let string_base = target
-        .cast::<UNICODE_STRING>()
-        .wrapping_add(slot)
-        .cast::<u8>();
-    let buf_ptr = string_base
-        .wrapping_add(core::mem::offset_of!(UNICODE_STRING, Buffer))
-        .cast::<*mut u16>();
-    let max_ptr = string_base
-        .wrapping_add(core::mem::offset_of!(UNICODE_STRING, MaximumLength))
-        .cast::<u16>();
-    let len_ptr = string_base
-        .wrapping_add(core::mem::offset_of!(UNICODE_STRING, Length))
-        .cast::<u16>();
-    // SAFETY: caller supplied a readable `UNICODE_STRING` at slot `slot`.
-    let mut buffer = unsafe { buf_ptr.read_unaligned() }.cast::<u8>();
-    if buffer.is_null() {
-        // A counted string counts in 16 bits.
-        let Ok(maximum) = u16::try_from(room) else {
-            return Err(STATUS_BUFFER_TOO_SMALL);
-        };
-        buffer = pool::PoolBlock::try_alloc(room, TAG_STRING)?.into_raw();
-        // SAFETY: caller supplied a writable `UNICODE_STRING.Buffer` field.
-        unsafe { buf_ptr.write_unaligned(buffer.cast()) };
-        // SAFETY: caller supplied a writable `UNICODE_STRING.MaximumLength` field.
-        unsafe { max_ptr.write_unaligned(maximum) };
-    } else {
-        // SAFETY: caller supplied a readable `UNICODE_STRING.MaximumLength` field.
-        let maximum = usize::from(unsafe { max_ptr.read_unaligned() });
-        if maximum < room {
-            return Err(STATUS_BUFFER_TOO_SMALL);
-        }
-    }
-    for (i, &byte) in chars.iter().chain(&[0, 0]).enumerate() {
-        // SAFETY: `buffer` has at least `room` writable bytes.
-        unsafe { buffer.wrapping_add(i).write(byte) };
-    }
-    let chars_len = u16::try_from(chars.len()).map_err(|_| STATUS_BUFFER_OVERFLOW)?;
-    // SAFETY: caller supplied a writable `UNICODE_STRING.Length` field.
-    unsafe { len_ptr.write_unaligned(chars_len) };
-    Ok(())
-}
-
-/// Store data of more than four bytes in the buffer at `target`, whose
-/// first 32 bits say how large it is and whether the data are to be
-/// preceded by their length and type (`query::buffer_data_offset`). A
-/// buffer too small is left as it is (`STATUS_BUFFER_TOO_SMALL`, which
-/// does not end the query).
-///
-/// # Safety
-/// `target` points to a buffer of the size its first 32 bits give,
-/// negated or not.
-unsafe fn store_buffer(target: *mut c_void, kind: u32, data: &[u8]) -> Result<(), NTSTATUS> {
-    if target.is_null() {
-        return Err(STATUS_INVALID_PARAMETER);
-    }
-    let buffer = target.cast::<u8>();
-    // SAFETY: caller supplied a readable buffer prefixed by a 32-bit declared length.
-    let declared = unsafe { buffer.cast::<i32>().read_unaligned() };
-    let Some(offset) = query::buffer_data_offset(declared, data.len()) else {
-        return Err(STATUS_BUFFER_TOO_SMALL);
-    };
-    if offset != 0 {
-        let data_len = u32::try_from(data.len()).map_err(|_| STATUS_BUFFER_OVERFLOW)?;
-        // SAFETY: declared size fits the 8-byte header + payload.
-        unsafe { buffer.cast::<u32>().write_unaligned(data_len) };
-        // SAFETY: declared size fits the type word at +4.
-        unsafe { buffer.wrapping_add(4).cast::<u32>().write_unaligned(kind) };
-    }
-    for (i, &byte) in data.iter().enumerate() {
-        // SAFETY: `offset + data.len()` fits inside the caller's declared buffer.
-        unsafe { buffer.wrapping_add(offset + i).write(byte) };
-    }
-    Ok(())
 }
 
 /// What is left to do for an action once the query's own memory is no
@@ -418,21 +493,13 @@ enum Rest {
     Call(RoutineCall),
 }
 
-/// Do `action`, but for calling a routine, which is left to the
-/// caller.
-///
-/// # Safety
-/// `rows` is the caller's table, whose entries point where the
-/// caller's table said: what an entry that stores directly points to
-/// is what Microsoft documents for the value's type.
-unsafe fn act(
+/// Do `action`, but for calling a routine, which is left to the caller.
+fn act(
     key: KeyId,
-    rows: &Rows,
+    captured: &CapturedQuery,
     lent: &mut Option<pool::PoolBlock>,
-    context: *mut c_void,
     action: Action<'_>,
 ) -> Rest {
-    let target = |entry: usize| rows.0[entry].context;
     Rest::Done(match action {
         Action::Call {
             entry,
@@ -440,7 +507,7 @@ unsafe fn act(
             kind,
             data,
         } => {
-            let (routine, entry_context) = (rows.0[entry].routine, target(entry));
+            let row = &captured.rows.0[entry];
             // The call that carries no value carries no pointers.
             let (block, name) = match name.map(|name| lend(name, data)) {
                 Some(Some((blk, text))) => (Some(blk), text),
@@ -452,82 +519,44 @@ unsafe fn act(
                 .map_or(core::ptr::null_mut(), |b| b.as_ptr().cast_mut().cast());
             *lent = block;
             return Rest::Call(RoutineCall {
-                routine,
+                routine: row.routine,
                 name,
                 kind,
                 data: data_ptr,
                 length: u32::try_from(data.len()).unwrap_or(u32::MAX),
-                context,
-                entry_context,
+                context: captured.context,
+                entry_context: row.context,
             });
         }
-        Action::StoreString { entry, slot, text } => {
-            // SAFETY: per caller contract.
-            unsafe { store_string(target(entry), slot, text) }
-        }
-        Action::StoreSmall { entry, data } => {
-            let to = target(entry).cast::<u8>();
-            if to.is_null() {
-                return Rest::Done(Err(STATUS_INVALID_PARAMETER));
-            }
-            for (i, &byte) in data.iter().enumerate() {
-                // SAFETY: per caller contract, `to` has room for `data.len()` bytes.
-                unsafe { to.wrapping_add(i).write(byte) };
-            }
-            Ok(())
-        }
-        Action::StoreBuffer { entry, kind, data } => {
-            // SAFETY: per caller contract.
-            unsafe { store_buffer(target(entry), kind, data) }
-        }
+        Action::StoreString { entry, slot, text } => captured.store_string(entry, slot, text),
+        Action::StoreSmall { entry, data } => captured.store_small(entry, data),
+        Action::StoreBuffer { entry, kind, data } => captured.store_buffer(entry, kind, data),
         Action::Delete { subkey, name } => {
-            let now = now();
-            let mut hive = HIVE.lock();
-            let deleted = hive
-                .open(key, subkey.unwrap_or(&[]))
-                .and_then(|key| {
-                    hive.delete_value(key, name)?;
-                    hive.set_last_write(key, now)?;
-                    Ok(key)
-                })
-                .map_err(status);
-            let met = deleted
-                .ok()
-                .map(|k| super::notify::changed(&hive, k, nk_registry::notify::CHANGE_LAST_SET));
-            if deleted.is_ok() {
-                hive.bump_write_seq();
-            }
-            drop(hive);
-            if let Ok(key) = deleted {
-                super::hive::mark_dirty(key);
-            }
-            if let Some(met) = met {
-                met.tell();
-            }
-            deleted.map(|_| ())
+            let stamp = now();
+            commit_hive(|hive| {
+                let target = hive.open(key, subkey.unwrap_or(&[])).map_err(status)?;
+                hive.delete_value(target, name).map_err(status)?;
+                hive.set_last_write(target, stamp).map_err(status)?;
+                Ok(((), target, nk_registry::notify::CHANGE_LAST_SET))
+            })
         }
     })
 }
 
-/// Work through the table of `run`.
-///
-/// # Safety
-/// `run`'s rows are a table as [`act`] takes it, their routines may be called
-/// now, and `run` is owned by an enclosing `seh::drop_on_unwind`.
-unsafe fn work(run: &Run, context: *mut c_void) -> NTSTATUS {
+/// Work through the table of `run`, which is owned by an enclosing
+/// `seh::drop_on_unwind`.
+fn work(run: &Run) -> NTSTATUS {
     let mut done = Ok(());
     loop {
         let rest = {
             // The `RefMut` borrow ends with this block, before any routine is
             // called, so no guard or borrow is live across `call.routine.call`.
             let state = &mut *run.0.borrow_mut();
-            let mut registry = Registry(state.key);
-            let next = state.query.next(&state.rows, &mut registry, done);
+            let key_id = state.key.id();
+            let mut registry = Registry(key_id);
+            let next = state.query.next(&state.captured.rows, &mut registry, done);
             match next {
-                // SAFETY: per the contract.
-                Ok(Some(action)) => unsafe {
-                    act(state.key, &state.rows, &mut state.lent, context, action)
-                },
+                Ok(Some(action)) => act(key_id, &state.captured, &mut state.lent, action),
                 Ok(None) => return STATUS_SUCCESS,
                 Err(QueryError::InvalidParameter) => return STATUS_INVALID_PARAMETER,
                 Err(QueryError::NotFound) => return STATUS_OBJECT_NAME_NOT_FOUND,
@@ -539,9 +568,10 @@ unsafe fn work(run: &Run, context: *mut c_void) -> NTSTATUS {
         done = match rest {
             Rest::Done(result) => result,
             Rest::Call(call) => {
-                // SAFETY: per the contract, the routine may be called with its
-                // six arguments. If the call is unwound the enclosing
-                // `drop_on_unwind` drops `Run` (freeing `lent` and closing `key`).
+                // SAFETY: per `CapturedQuery` invariants, `call.routine` is a valid
+                // driver query routine callable with these six arguments; the
+                // enclosing `drop_on_unwind` drops `Run` (freeing `lent` and
+                // unpinning `key`) if the routine raises an SEH exception.
                 let status = unsafe {
                     call.routine
                         .call(
@@ -574,118 +604,86 @@ pub(super) fn by_handle(relative_to: u32) -> bool {
     relative_to & RTL_REGISTRY_HANDLE != 0
 }
 
-/// The key `relative_to` and `path` start at and the path from there,
-/// for every routine that takes the pair (the query tables,
-/// `RtlWriteRegistryValue` and its kin): the key the handle names, or
-/// the key a path from the namespace's root starts at, which is the
-/// path itself after what `relative_to` stands for.
-///
-/// # Safety
-/// `path` is a key handle if `relative_to` says so, and else null or a
-/// terminated string.
-pub(super) unsafe fn relative(
-    relative_to: u32,
-    path: *const u16,
-) -> Result<(Held, Vec<u16>), NTSTATUS> {
-    // A key that is called optional is opened like any other.
-    let relative_to = relative_to & !RTL_REGISTRY_OPTIONAL;
-    if by_handle(relative_to) {
-        // SAFETY: `Rtl*RegistryValue*` is a kernel-mode DDI.
-        let rq = unsafe { crate::syscall::capture::Requestor::kernel() };
-        return Ok((
-            super::key_of::<crate::object::handle::NoAccess>(
-                &rq,
-                nk_ntabi::ob::Handle::from_raw(path.cast_mut().cast()),
-            )?,
-            Vec::new(),
-        ));
-    }
-    let prefix = match relative_to {
-        RTL_REGISTRY_ABSOLUTE => "",
-        RTL_REGISTRY_SERVICES => SERVICES,
-        RTL_REGISTRY_CONTROL => CONTROL,
-        RTL_REGISTRY_WINDOWS_NT => WINDOWS_NT,
-        RTL_REGISTRY_DEVICEMAP => DEVICEMAP,
-        RTL_REGISTRY_USER => USER,
-        _ => return Err(STATUS_INVALID_PARAMETER),
-    };
-    let mut full = crate::rt::try_vec_with_capacity::<u16>(prefix.len())?;
-    full.extend(prefix.encode_utf16());
-    if !path.is_null() {
-        // SAFETY: caller supplied a NUL-terminated UTF-16 registry path.
-        let n = unsafe { wide_len(path) };
-        // SAFETY: `path` is readable for `n` UTF-16 units measured above.
-        let path = unsafe { units(path, n) }.ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
-        crate::rt::try_extend_from_slice(&mut full, &path)?;
-    }
-    absolute(&full)
+/// Caller's `(RelativeTo, Path)` pair captured once at an `extern "C"` DDI
+/// boundary so all downstream key lookup and creation logic is safe Rust.
+pub(super) enum RelativeTarget {
+    Handle(nk_ntabi::ob::Handle),
+    Path(Vec<u16>),
 }
 
-/// A copy of the terminated string at `text`; empty for null. `None`
-/// without memory.
-///
-/// # Safety
-/// `text` is null or points to 16-bit units that end with a zero.
-pub(super) unsafe fn terminated(text: *const u16) -> Option<Vec<u16>> {
-    if text.is_null() {
-        return Some(Vec::new());
+impl RelativeTarget {
+    /// Capture `(relative_to, path)` from a kernel-mode `Rtl*Registry*` DDI call.
+    ///
+    /// # Safety
+    /// If `RTL_REGISTRY_HANDLE` is set in `relative_to`, `path` is a key handle
+    /// value; otherwise `path` must be null or a readable NUL-terminated UTF-16
+    /// string.
+    pub(super) unsafe fn capture(relative_to: u32, path: *const u16) -> Result<Self, NTSTATUS> {
+        // A key that is called optional is opened like any other.
+        let relative_to = relative_to & !RTL_REGISTRY_OPTIONAL;
+        if by_handle(relative_to) {
+            return Ok(Self::Handle(nk_ntabi::ob::Handle::from_raw(
+                path.cast_mut().cast(),
+            )));
+        }
+        let prefix = match relative_to {
+            RTL_REGISTRY_ABSOLUTE => "",
+            RTL_REGISTRY_SERVICES => SERVICES,
+            RTL_REGISTRY_CONTROL => CONTROL,
+            RTL_REGISTRY_WINDOWS_NT => WINDOWS_NT,
+            RTL_REGISTRY_DEVICEMAP => DEVICEMAP,
+            RTL_REGISTRY_USER => USER,
+            _ => return Err(STATUS_INVALID_PARAMETER),
+        };
+        let mut full = crate::rt::try_vec_with_capacity::<u16>(prefix.len())?;
+        full.extend(prefix.encode_utf16());
+        if !path.is_null() {
+            // SAFETY: caller guarantees `path` is a NUL-terminated UTF-16 registry path.
+            let tail = unsafe { capture_wide_z(path) }?;
+            crate::rt::try_extend_from_slice(&mut full, &tail)?;
+        }
+        Ok(Self::Path(full))
     }
-    // SAFETY: caller supplied a NUL-terminated UTF-16 string.
-    let n = unsafe { wide_len(text) };
-    // SAFETY: `text` is readable for `n` UTF-16 units measured above.
-    unsafe { units(text, n) }
+
+    /// Whether this target names an already-open key handle.
+    pub(super) fn is_handle(&self) -> bool {
+        matches!(self, Self::Handle(_))
+    }
+
+    /// Resolve this target into its starting [`Held`] key object and remaining
+    /// relative path below it.
+    pub(super) fn resolve(self) -> Result<(Held, Vec<u16>), NTSTATUS> {
+        match self {
+            Self::Handle(h) => {
+                // SAFETY: `Rtl*Registry*` are kernel-mode DDIs.
+                let rq = unsafe { crate::syscall::capture::Requestor::kernel() };
+                Ok((
+                    super::key_of::<crate::object::handle::NoAccess>(&rq, h)?,
+                    Vec::new(),
+                ))
+            }
+            Self::Path(full) => absolute(&full),
+        }
+    }
 }
 
-/// The key a query is about, counted as open (`Hive::opened`).
-///
-/// # Safety
-/// `path` is a key handle if `relative_to` says so, and else null or a
-/// terminated string.
-unsafe fn top_key(relative_to: u32, path: *const u16) -> Result<KeyId, NTSTATUS> {
-    // SAFETY: per the contract.
-    let (start, rest) = unsafe { relative(relative_to, path) }?;
-    // The key the path starts at is held until the key it leads to has
-    // been counted, and let go of after the lock.
-    let mut hive = HIVE.lock();
-    let key = hive.open(start.key(), &rest).map_err(status)?;
-    hive.opened(key);
-    Ok(key)
+/// Resolve `target` and open its top key, pinned via [`PinnedKey`].
+fn top_key(target: RelativeTarget) -> Result<PinnedKey, NTSTATUS> {
+    let (start, rest) = target.resolve()?;
+    // `start` stays held until `PinnedKey::open` pins the resolved key, then
+    // drops after `HIVE` is unlocked.
+    PinnedKey::open(start.key(), &rest)
 }
 
-/// Both exports.
-///
-/// # Safety
-/// As [`RtlQueryRegistryValues`].
-unsafe fn query_table(
-    relative_to: u32,
-    path: *const u16,
-    table: *const RTL_QUERY_REGISTRY_TABLE,
-    context: *mut c_void,
-) -> NTSTATUS {
-    if table.is_null() {
-        return STATUS_INVALID_PARAMETER;
-    }
-    // SAFETY: per the contract.
-    let key = match unsafe { top_key(relative_to, path) } {
-        Ok(key) => key,
-        Err(status) => return status,
-    };
-    // SAFETY: per the contract.
-    let Some(rows) = (unsafe { rows(table) }) else {
-        HIVE.lock().closed(key);
-        return STATUS_INSUFFICIENT_RESOURCES;
-    };
+/// Run a captured query against `key` inside `seh::drop_on_unwind`.
+fn run_query(key: PinnedKey, captured: CapturedQuery) -> NTSTATUS {
     let run = Run(core::cell::RefCell::new(RunState {
         key,
-        rows: Rows(rows),
+        captured,
         query: Query::new(),
         lent: None,
     }));
-    let call_work = |run: &Run| {
-        // SAFETY: per the contract; `run` is owned by `drop_on_unwind`.
-        unsafe { work(run, context) }
-    };
-    crate::kcore::seh::drop_on_unwind(run, call_work)
+    crate::kcore::seh::drop_on_unwind(run, work)
 }
 
 /// [`RtlQueryRegistryValues`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-rtlqueryregistryvalues):
@@ -724,8 +722,24 @@ pub(crate) unsafe extern "C" fn RtlQueryRegistryValues(
     context: *mut c_void,
     _environment: *const u16,
 ) -> NTSTATUS {
-    // SAFETY: per the contract.
-    unsafe { query_table(relative_to, path, table, context) }
+    if table.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    // SAFETY: caller upholds `RtlQueryRegistryValues` contract on `path`.
+    let target = match unsafe { RelativeTarget::capture(relative_to, path) } {
+        Ok(target) => target,
+        Err(st) => return st,
+    };
+    let key = match top_key(target) {
+        Ok(key) => key,
+        Err(st) => return st,
+    };
+    // SAFETY: caller upholds `RtlQueryRegistryValues` contract on `table` and `context`.
+    let captured = match unsafe { CapturedQuery::capture(table, context) } {
+        Ok(captured) => captured,
+        Err(st) => return st,
+    };
+    run_query(key, captured)
 }
 
 /// [`RtlQueryRegistryValuesEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-rtlqueryregistryvalues):
@@ -743,6 +757,22 @@ pub(crate) unsafe extern "C" fn RtlQueryRegistryValuesEx(
     context: *mut c_void,
     _environment: *const u16,
 ) -> NTSTATUS {
-    // SAFETY: per the contract.
-    unsafe { query_table(relative_to, path, table, context) }
+    if table.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    // SAFETY: caller upholds `RtlQueryRegistryValuesEx` contract on `path`.
+    let target = match unsafe { RelativeTarget::capture(relative_to, path) } {
+        Ok(target) => target,
+        Err(st) => return st,
+    };
+    let key = match top_key(target) {
+        Ok(key) => key,
+        Err(st) => return st,
+    };
+    // SAFETY: caller upholds `RtlQueryRegistryValuesEx` contract on `table` and `context`.
+    let captured = match unsafe { CapturedQuery::capture(table, context) } {
+        Ok(captured) => captured,
+        Err(st) => return st,
+    };
+    run_query(key, captured)
 }
