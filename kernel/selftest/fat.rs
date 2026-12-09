@@ -3016,9 +3016,9 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
             let seed_clfs_wal = |path_w: &[u16],
                                  recs: &[nk_transaction::log::Record]|
              -> Result<(), &'static str> {
-                let api = transaction::clfs::ClfsApi::resolve()
+                let (api, pin) = transaction::clfs::ClfsApi::resolve()
                     .ok_or("partial-fail test: clfs.sys exports unavailable")?;
-                let (log, _, _) = transaction::clfs::ClfsLog::open(api, None, path_w)
+                let (log, _, _) = transaction::clfs::ClfsLog::open(api, pin, None, path_w)
                     .map_err(|_| "partial-fail test: ClfsLog::open failed")?;
                 for rec in recs {
                     let frame = nk_transaction::log::encode_record(rec);
@@ -3331,8 +3331,6 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
                 STATUS_SUCCESS
             }
 
-            let api = transaction::clfs::ClfsApi::resolve()
-                .ok_or("mux CLFS test: clfs.sys exports unavailable")?;
             let mux_ktm_w: alloc::vec::Vec<u16> =
                 "LOG:\\??\\C:\\MIXED::KTM".encode_utf16().collect();
             let mux_rm_w: alloc::vec::Vec<u16> = "LOG:\\??\\C:\\MIXED::RM".encode_utf16().collect();
@@ -3389,7 +3387,9 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
                 }
             };
 
-            let (rm_stream, _, _) = transaction::clfs::ClfsLog::open(api, None, &mux_rm_w)
+            let (api1, pin1) = transaction::clfs::ClfsApi::resolve()
+                .ok_or("mux CLFS test: clfs.sys exports unavailable")?;
+            let (rm_stream, _, _) = transaction::clfs::ClfsLog::open(api1, pin1, None, &mux_rm_w)
                 .map_err(|_| "mux CLFS test: open MIXED::RM stream failed")?;
             if !open_mux_tm_rm(&mut mtm_h, &mut mrm_h, &mut mrm_obj) {
                 return Err("mux CLFS test: KTM TM/RM setup failed");
@@ -3530,7 +3530,9 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
                 return Err("mux CLFS test: KTM stream recovery mismatch");
             }
 
-            let (rm_stream2, _, _) = transaction::clfs::ClfsLog::open(api, None, &mux_rm_w)
+            let (api2, pin2) = transaction::clfs::ClfsApi::resolve()
+                .ok_or("mux CLFS test: clfs.sys exports unavailable")?;
+            let (rm_stream2, _, _) = transaction::clfs::ClfsLog::open(api2, pin2, None, &mux_rm_w)
                 .map_err(|_| "mux CLFS test: reopen MIXED::RM stream failed")?;
             let (rm_records, _, _) = rm_stream2
                 .read_all_records()

@@ -486,13 +486,11 @@ pub fn clfs_is_multiplexed(stream_name: &[u16]) -> bool {
     find_double_colon(rest).is_some()
 }
 
-/// Derive a physical CLFS container path (`<base>.cont<index>`) from a
-/// normalized or raw CLFS stream name.
-///
-/// Strips any leading `LOG:` prefix (case-insensitive), any `::stream`
-/// multiplexed suffix, and any trailing `.blf` suffix (case-insensitive), then
-/// appends `.cont<index>` in UTF-16.
-pub fn clfs_container_path(stream_name: &[u16], index: u32) -> Vec<u16> {
+/// Extract the physical base path (`\??\C:\KTM`) from a normalized or raw CLFS
+/// stream name by stripping any leading `LOG:` prefix (case-insensitive), any
+/// `::stream` multiplexed suffix, and any trailing `.blf` suffix
+/// (case-insensitive).
+pub fn clfs_base_path(stream_name: &[u16]) -> &[u16] {
     let without_prefix =
         if stream_name.len() >= 4 && eq_ascii_ignore_case(&stream_name[..4], b"LOG:") {
             &stream_name[4..]
@@ -503,13 +501,87 @@ pub fn clfs_container_path(stream_name: &[u16], index: u32) -> Vec<u16> {
         Some(pos) => &without_prefix[..pos],
         None => without_prefix,
     };
-    let base = if without_stream.len() >= 4
+    if without_stream.len() >= 4
         && eq_ascii_ignore_case(&without_stream[without_stream.len() - 4..], b".blf")
     {
         &without_stream[..without_stream.len() - 4]
     } else {
         without_stream
+    }
+}
+
+/// Derive the physical `.blf` base log file path (`<base>.blf`) from a
+/// normalized or raw CLFS stream name.
+pub fn clfs_blf_path(stream_name: &[u16]) -> Vec<u16> {
+    let base = clfs_base_path(stream_name);
+    let mut out = Vec::new();
+    out.try_reserve_exact(base.len() + 4).ok();
+    out.extend_from_slice(base);
+    for &b in b".blf" {
+        out.push(u16::from(b));
+    }
+    out
+}
+
+/// Validate a normalized CLFS stream name supplied by an untrusted caller
+/// (`UserMode`) before handing it to kernel-mode `ClfsCreateLogFile`.
+///
+/// Rejects embedded NULs, `..` traversal components, missing/empty base
+/// filenames, and malformed/empty `::stream` multiplexed suffixes.
+pub fn clfs_validate_stream_name(stream_name: &[u16]) -> bool {
+    if stream_name.is_empty() || stream_name.contains(&0u16) {
+        return false;
+    }
+    let without_prefix =
+        if stream_name.len() >= 4 && eq_ascii_ignore_case(&stream_name[..4], b"LOG:") {
+            &stream_name[4..]
+        } else {
+            stream_name
+        };
+    let (phys, stream_suffix) = match find_double_colon(without_prefix) {
+        Some(pos) => (&without_prefix[..pos], Some(&without_prefix[pos + 2..])),
+        None => (without_prefix, None),
     };
+    if let Some(sfx) = stream_suffix
+        && (sfx.is_empty()
+            || sfx
+                .iter()
+                .any(|&c| c == u16::from(b'\\') || c == u16::from(b'/') || c == u16::from(b':')))
+    {
+        return false;
+    }
+    let base = clfs_base_path(stream_name);
+    if base.is_empty() {
+        return false;
+    }
+    let Some(slash) = base.iter().rposition(|&c| c == u16::from(b'\\')) else {
+        return false;
+    };
+    let leaf = &base[slash + 1..];
+    if leaf.is_empty()
+        || leaf == [u16::from(b'.')]
+        || leaf == [u16::from(b'.'), u16::from(b'.')]
+        || leaf.contains(&u16::from(b'/'))
+    {
+        return false;
+    }
+    // Reject any `..` traversal component in the physical path.
+    for comp in phys.split(|&c| c == u16::from(b'\\') || c == u16::from(b'/')) {
+        if comp == [u16::from(b'.'), u16::from(b'.')] {
+            return false;
+        }
+    }
+    true
+}
+
+/// Derive a physical CLFS container path (`<base>.cont<index>`) from a
+/// normalized or raw CLFS stream name.
+///
+/// Strips any leading `LOG:` prefix (case-insensitive), any `::stream`
+/// multiplexed suffix, and any trailing `.blf` suffix (case-insensitive), then
+/// appends `.cont<index>` in UTF-16.
+pub fn clfs_container_path(stream_name: &[u16], index: u32) -> Vec<u16> {
+    let base = clfs_base_path(stream_name);
     let mut out = Vec::new();
     out.try_reserve_exact(base.len() + 16).ok();
     out.extend_from_slice(base);
@@ -919,6 +991,27 @@ mod tests {
             clfs_container_path(&utf16(r"\??\C:\KTM.BLF"), 2),
             utf16(r"\??\C:\KTM.cont2")
         );
+        assert_eq!(
+            clfs_blf_path(&utf16(r"LOG:\??\C:\SHARED::KTM")),
+            utf16(r"\??\C:\SHARED.blf")
+        );
+    }
+
+    #[test]
+    fn clfs_stream_name_validation_rejects_malformed_paths() {
+        assert!(clfs_validate_stream_name(&utf16(r"LOG:\??\C:\KTM")));
+        assert!(clfs_validate_stream_name(&utf16(r"LOG:\??\C:\MIXED::KTM")));
+        assert!(!clfs_validate_stream_name(&utf16("")));
+        assert!(!clfs_validate_stream_name(&utf16(r"LOG:\??\C:\")));
+        assert!(!clfs_validate_stream_name(&utf16(r"LOG:\??\C:\.blf")));
+        assert!(!clfs_validate_stream_name(&utf16(r"LOG:\??\C:\MIXED::")));
+        assert!(!clfs_validate_stream_name(&utf16(r"LOG:\??\C:\MIXED::A\B")));
+        assert!(!clfs_validate_stream_name(&utf16(r"LOG:\??\C:\MIXED::A:B")));
+        assert!(!clfs_validate_stream_name(&utf16(r"LOG:\??\C:\TMP\..\KTM")));
+        assert!(!clfs_validate_stream_name(&utf16(r"LOG:relative")));
+        let mut with_nul = utf16(r"LOG:\??\C:\KTM");
+        with_nul.push(0);
+        assert!(!clfs_validate_stream_name(&with_nul));
     }
 
     #[test]

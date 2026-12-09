@@ -760,7 +760,11 @@ fn verify_ahci_msi_ir_and_faults(harness: &mut AhciHarness) -> Result<(), &'stat
         return Err("AHCI MSI message address missing VT-d remappable format bit 4");
     }
 
-    let info = hal_int::info(tr.vector).ok_or("missing interrupt info for AHCI MSI vector")?;
+    let Some(info) = hal_int::info(tr.vector) else {
+        hal_int::release(tr.vector);
+        let _ = iommu::unmap_range(harness.domain, valid_iova, 1, false);
+        return Err("missing interrupt info for AHCI MSI vector");
+    };
     let apic_id = crate::arch::processor_apic_id(usize::from(info.processor)).unwrap_or(0);
 
     kint::register(tr.vector, tr.level, msi_ir_isr);

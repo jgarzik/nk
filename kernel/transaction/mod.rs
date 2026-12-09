@@ -50,14 +50,15 @@ pub(crate) struct QueuedNotification {
 const STATUS_LOG_START_OF_LOG: NTSTATUS = 0xC01A_001Bu32.cast_signed();
 
 /// Invoke a dynamically resolved `clfs.sys` routine returning `NTSTATUS`
-/// through [`kcore::seh::call`].
-///
-/// Callers must ensure no uncovered Rust `Drop` locals or NK RAII guards live
-/// above the caller's SEH unwind frame.
-pub(super) fn call_clfs_status(routine: usize, args: impl kcore::seh::CallArgs) -> NTSTATUS {
-    // SAFETY: `routine` is a resolved `clfs.sys` export invoked with ABI-checked
-    // register arguments under `Guard::Nothing`; callers cover live guards via `drop_on_unwind`.
-    let raw = unsafe { kcore::seh::call(routine, args, &kcore::seh::Guard::Nothing) };
+/// through [`kcore::seh::call`] under an explicit SEH [`kcore::seh::Guard`].
+fn call_clfs_status_guarded(
+    routine: usize,
+    args: impl kcore::seh::CallArgs,
+    guard: &kcore::seh::Guard,
+) -> NTSTATUS {
+    // SAFETY: `routine` is a resolved, module-pinned `clfs.sys` export invoked
+    // with ABI-checked register arguments under `guard`.
+    let raw = unsafe { kcore::seh::call(routine, args, guard) };
     #[expect(
         clippy::cast_possible_truncation,
         reason = "CLFS routines return a 32-bit NTSTATUS in the low 32 bits of the return register"
@@ -65,6 +66,27 @@ pub(super) fn call_clfs_status(routine: usize, args: impl kcore::seh::CallArgs) 
     {
         raw as NTSTATUS
     }
+}
+
+/// Invoke a dynamically resolved `clfs.sys` routine returning `NTSTATUS`
+/// through [`kcore::seh::call`].
+///
+/// Callers must ensure no uncovered Rust `Drop` locals or NK RAII guards live
+/// above the caller's SEH unwind frame.
+pub(super) fn call_clfs_status(routine: usize, args: impl kcore::seh::CallArgs) -> NTSTATUS {
+    call_clfs_status_guarded(routine, args, &kcore::seh::Guard::Nothing)
+}
+
+/// Invoke a `clfs.sys` teardown routine behind a non-unwinding `Guard::Base`
+/// barrier so `Drop` / `tm_deleted` / `object::delete` cleanup can never be
+/// skipped by an SEH unwind from `clfs.sys`.
+#[cfg_attr(feature = "unwind_audit", inline(never))]
+pub(super) fn call_clfs_status_base(routine: usize, args: impl kcore::seh::CallArgs) -> NTSTATUS {
+    call_clfs_status_guarded(
+        routine,
+        args,
+        &kcore::seh::Guard::Base(kcore::seh::Unhandled::KernelMode),
+    )
 }
 
 /// Invoke `clfs.sys!ClfsReadLogRecord`, copying the returned marshalling-area
@@ -108,7 +130,10 @@ pub(super) fn clfs_read_first(
     if len > MAX_LOG_BYTES {
         return Err(STATUS_LOG_FULL);
     }
-    let mut data = alloc::vec![0u8; len];
+    let mut data = Vec::new();
+    data.try_reserve_exact(len)
+        .map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
+    data.resize(len, 0);
     // SAFETY: `ClfsReadLogRecord` returned a valid marshalling read buffer of `len` bytes
     // disjoint from our freshly allocated `data` buffer.
     unsafe { core::ptr::copy_nonoverlapping(buf_ptr.cast::<u8>(), data.as_mut_ptr(), len) };
@@ -153,7 +178,10 @@ pub(super) fn clfs_read_next(
     if len > MAX_LOG_BYTES {
         return Err(STATUS_LOG_FULL);
     }
-    let mut data = alloc::vec![0u8; len];
+    let mut data = Vec::new();
+    data.try_reserve_exact(len)
+        .map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
+    data.resize(len, 0);
     // SAFETY: `ClfsReadNextLogRecord` returned a valid marshalling read buffer of `len` bytes
     // disjoint from our freshly allocated `data` buffer.
     unsafe { core::ptr::copy_nonoverlapping(buf_ptr.cast::<u8>(), data.as_mut_ptr(), len) };
@@ -164,7 +192,7 @@ pub(super) fn clfs_read_next(
 pub(super) enum TmLogBackend {
     None,
     Direct(crate::io::file::KernelFile),
-    Clfs(clfs::ClfsLog),
+    Clfs(alloc::boxed::Box<clfs::ClfsLog>),
 }
 
 impl TmLogBackend {
@@ -218,9 +246,12 @@ pub(super) fn open_tm_log(
     rq: &crate::syscall::capture::Requestor<'_>,
     log_name: &[u16],
 ) -> Result<(TmLogBackend, LogCursor), NTSTATUS> {
-    if let Some(api) = clfs::ClfsApi::resolve() {
-        let (log, base_lsn, last_lsn) = clfs::ClfsLog::open(api, Some(rq), log_name)?;
-        return Ok((TmLogBackend::Clfs(log), LogCursor { last_lsn, base_lsn }));
+    if let Some((api, pin)) = clfs::ClfsApi::resolve() {
+        let (log, base_lsn, last_lsn) = clfs::ClfsLog::open(api, pin, Some(rq), log_name)?;
+        return Ok((
+            TmLogBackend::Clfs(alloc::boxed::Box::new(log)),
+            LogCursor { last_lsn, base_lsn },
+        ));
     }
     let kf = open_direct_log_file(rq, log_name)?;
     Ok((TmLogBackend::Direct(kf), LogCursor::default()))
@@ -1322,10 +1353,10 @@ impl TransactionManager {
                 if self.state.lock().recovered {
                     return STATUS_SUCCESS;
                 }
-                match &self.log_backend {
+                let replayed = match &self.log_backend {
                     TmLogBackend::None => {
                         self.state.lock().recovered = true;
-                        STATUS_SUCCESS
+                        return STATUS_SUCCESS;
                     }
                     TmLogBackend::Clfs(clfs_log) => {
                         let (raw_records, mut base_lsn, last_lsn) =
@@ -1349,13 +1380,7 @@ impl TransactionManager {
                             cur.base_lsn = base_lsn;
                             cur.last_lsn = last_lsn;
                         }
-                        let _ = self
-                            .virtual_clock
-                            .fetch_max(replayed.max_virtual_clock, Ordering::AcqRel);
-                        let mut st = self.state.lock();
-                        st.recovered = true;
-                        st.recovered_enlistments = replayed.pending;
-                        STATUS_SUCCESS
+                        replayed
                     }
                     TmLogBackend::Direct(file) => {
                         let mut off = 0i64;
@@ -1409,15 +1434,16 @@ impl TransactionManager {
                             final_offset = outcome.next_offset;
                         }
                         cursor_cell.borrow_mut().last_lsn = final_offset;
-                        let _ = self
-                            .virtual_clock
-                            .fetch_max(replayed.max_virtual_clock, Ordering::AcqRel);
-                        let mut st = self.state.lock();
-                        st.recovered = true;
-                        st.recovered_enlistments = replayed.pending;
-                        STATUS_SUCCESS
+                        replayed
                     }
-                }
+                };
+                let _ = self
+                    .virtual_clock
+                    .fetch_max(replayed.max_virtual_clock, Ordering::AcqRel);
+                let mut st = self.state.lock();
+                st.recovered = true;
+                st.recovered_enlistments = replayed.pending;
+                STATUS_SUCCESS
             },
         )
     }

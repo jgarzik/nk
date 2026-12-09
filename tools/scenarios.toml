@@ -2415,7 +2415,7 @@ tier = "gate"
 cmdline = "test=ci.verify ci=enforce"
 
 # Hardware IOMMU & strict per-device DMA remapping proofs:
-# - Intel VT-d (`DMAR`) on x86-64 q35 (`-device intel-iommu,intremap=off`)
+# - Intel VT-d (`DMAR`) on x86-64 q35 (`-device intel-iommu,intremap=on`)
 # - ARM SMMUv3 Stage-1 (`IORT`) on arm64 virt (`iommu=smmuv3`)
 # Proves non-identity IOVA translation (`>= 0x8000_0000`), Intel VT-d Interrupt
 # Remapping (IRTE + Queued Invalidation + CFI=0 + SID verification), live

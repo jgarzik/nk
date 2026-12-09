@@ -154,11 +154,14 @@ pub const CLFS_FLAG_USE_RESERVATION: u32 = 0x04;
 pub const CLFS_FLAG_FILTER_INTERMEDIATE_LEVEL: u32 = 0x10;
 pub const CLFS_FLAG_FILTER_TOP_LEVEL: u32 = 0x20;
 
-/// Win32-style create dispositions accepted by `ClfsCreateLogFile`.
-pub const CLFS_CREATE_NEW: u32 = 1;
-pub const CLFS_CREATE_ALWAYS: u32 = 2;
-pub const CLFS_OPEN_EXISTING: u32 = 3;
-pub const CLFS_OPEN_ALWAYS: u32 = 4;
+/// NT create-disposition values accepted by kernel-mode `ClfsCreateLogFile`
+/// (`wdm.h`: `FILE_SUPERSEDE`..`FILE_OVERWRITE_IF`, NOT Win32 `CREATE_*`/`OPEN_*`).
+pub const CLFS_FILE_SUPERSEDE: u32 = 0;
+pub const CLFS_FILE_OPEN: u32 = 1;
+pub const CLFS_FILE_CREATE: u32 = 2;
+pub const CLFS_FILE_OPEN_IF: u32 = 3;
+pub const CLFS_FILE_OVERWRITE: u32 = 4;
+pub const CLFS_FILE_OVERWRITE_IF: u32 = 5;
 
 /// Canonical CLFS log name prefix (`LOG:`).
 pub const CLFS_LOG_NAME_PREFIX: &str = "LOG:";
@@ -247,6 +250,12 @@ mod tests {
         assert_eq!(CLFS_FLAG_USE_RESERVATION, 0x04);
         assert_eq!(CLFS_FLAG_FILTER_INTERMEDIATE_LEVEL, 0x10);
         assert_eq!(CLFS_FLAG_FILTER_TOP_LEVEL, 0x20);
+        assert_eq!(CLFS_FILE_SUPERSEDE, 0);
+        assert_eq!(CLFS_FILE_OPEN, 1);
+        assert_eq!(CLFS_FILE_CREATE, 2);
+        assert_eq!(CLFS_FILE_OPEN_IF, 3);
+        assert_eq!(CLFS_FILE_OVERWRITE, 4);
+        assert_eq!(CLFS_FILE_OVERWRITE_IF, 5);
         assert_eq!(CLFS_LOG_NAME_PREFIX, "LOG:");
     }
 }

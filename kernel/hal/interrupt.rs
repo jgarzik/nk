@@ -193,7 +193,7 @@ pub(crate) fn translate_group_for_device(
     let online = kcore::smp::online_set();
     let clamped = topo.clamp_group_affinity(affinity, &online);
     let allowed = topo.expand_group_affinity(clamped);
-    // Lock order: `Rank::Iommu` (22) strictly outer to `Rank::InterruptRouting` (37).
+    // Lock order: `Rank::Iommu` (56) strictly outer to `Rank::InterruptRouting` (219).
     crate::hal::iommu::with_ir(|mut ir| {
         let mut state = STATE.lock();
         let translated = |vector: u32, info: Info| {

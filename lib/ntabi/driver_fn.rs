@@ -100,7 +100,7 @@ impl<T> Ret for *const T {
 
 /// Sealed trait implemented exclusively for C/system-ABI function pointers
 /// (`extern "C" fn`, `unsafe extern "C" fn`, `extern "system" fn`, and
-/// `unsafe extern "system" fn`, arities 0..=10) whose parameter and return
+/// `unsafe extern "system" fn`, arities 0..=12) whose parameter and return
 /// types are register-marshalable ([`Reg`] / [`Ret`]), so uncallable
 /// [`DriverFn`] signatures cannot be constructed.
 pub trait DriverSig: sealed::Sealed + Copy {
@@ -152,6 +152,8 @@ impl_driver_sig!(A0, A1, A2, A3, A4, A5, A6);
 impl_driver_sig!(A0, A1, A2, A3, A4, A5, A6, A7);
 impl_driver_sig!(A0, A1, A2, A3, A4, A5, A6, A7, A8);
 impl_driver_sig!(A0, A1, A2, A3, A4, A5, A6, A7, A8, A9);
+impl_driver_sig!(A0, A1, A2, A3, A4, A5, A6, A7, A8, A9, A10);
+impl_driver_sig!(A0, A1, A2, A3, A4, A5, A6, A7, A8, A9, A10, A11);
 
 /// Opaque, non-callable wrapper around an optional driver-supplied C-ABI
 /// function pointer (`F`).

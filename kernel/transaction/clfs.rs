@@ -16,13 +16,16 @@ use crate::kcore::seh::Reg;
 use alloc::vec::Vec;
 use core::cell::{Cell, RefCell};
 use nk_ntabi::clfs::{
-    CLFS_FLAG_FORCE_APPEND, CLFS_FLAG_FORCE_FLUSH, CLFS_FLAG_NO_FLAGS, CLFS_INFORMATION, CLFS_LSN,
-    CLFS_RECORD_CLIENT, CLFS_RECORD_DATA, CLFS_WRITE_ENTRY, ClfsContextForward,
-    ClfsLogBasicInformation,
+    CLFS_FILE_OPEN_IF, CLFS_FLAG_FORCE_APPEND, CLFS_FLAG_FORCE_FLUSH, CLFS_FLAG_NO_FLAGS,
+    CLFS_INFORMATION, CLFS_LSN, CLFS_RECORD_CLIENT, CLFS_RECORD_DATA, CLFS_WRITE_ENTRY,
+    ClfsContextForward, ClfsLogBasicInformation,
 };
 use nk_ntabi::io::UNICODE_STRING;
 use nk_ntabi::status::*;
-use nk_transaction::log::{clfs_container_path, clfs_is_multiplexed, clfs_log_stream_name};
+use nk_transaction::log::{
+    clfs_blf_path, clfs_container_path, clfs_is_multiplexed, clfs_log_stream_name,
+    clfs_validate_stream_name,
+};
 
 /// Minimum container size for a dedicated CLFS log (512 KiB, per WDK).
 const DEDICATED_CONTAINER_BYTES: u64 = 512 * 1024;
@@ -54,17 +57,21 @@ pub(crate) struct ClfsApi {
 }
 
 impl ClfsApi {
-    /// Resolve all required `clfs.sys` exports when `clfs.sys` is loaded.
+    /// Resolve all required `clfs.sys` exports when `clfs.sys` is loaded,
+    /// pinning the image first via [`crate::loader::ModuleView`] so it cannot
+    /// unload while exports are resolved or invoked.
     ///
     /// Returns `None` on configurations where `clfs.sys` is not present (for
     /// example, minimal or non-CLFS boot scenarios), allowing KTM to fall back
     /// cleanly to its direct `KernelFile` WAL.
-    pub(crate) fn resolve() -> Option<Self> {
+    pub(crate) fn resolve() -> Option<(Self, crate::loader::ModuleView)> {
+        let module = crate::loader::module_named("clfs.sys")?;
+        let pin = crate::loader::pin_module(module.base)?;
         let sym = |name: &[u8]| -> Option<usize> {
             let addr = crate::loader::module_export("clfs.sys", name)?;
             usize::try_from(addr).ok().filter(|&v| v != 0)
         };
-        Some(Self {
+        let api = Self {
             create_log_file: sym(b"ClfsCreateLogFile")?,
             close_log_file_object: sym(b"ClfsCloseLogFileObject")?,
             add_log_container: sym(b"ClfsAddLogContainer")?,
@@ -78,21 +85,24 @@ impl ClfsApi {
             read_next_log_record: sym(b"ClfsReadNextLogRecord")?,
             terminate_read_log: sym(b"ClfsTerminateReadLog")?,
             advance_log_base: sym(b"ClfsAdvanceLogBase")?,
-        })
+        };
+        Some((api, pin))
     }
 }
 
 /// RAII owner of an open CLFS stream (`PLOG_FILE_OBJECT`) and marshalling area.
 ///
-/// Stores opaque `clfs.sys` handles as `usize` integers so `ClfsLog` is
-/// automatically `Send + Sync` without `unsafe impl Send`/`Sync` or provenance
-/// casts. Dropping `ClfsLog` deletes the marshalling area and closes the log
-/// file object.
+/// Stores opaque `clfs.sys` handles as `usize` integers alongside a pinned
+/// [`crate::loader::ModuleView`] keeping `clfs.sys` mapped until after
+/// [`ClfsLog::drop`] finishes closing the marshalling area and log file object.
+/// Automatically `Send + Sync` without `unsafe impl Send`/`Sync`.
 pub(crate) struct ClfsLog {
     api: ClfsApi,
     log_file: usize,
     marshal: usize,
     container_size: u64,
+    // Dropped *after* `ClfsLog::drop` finishes calling into `clfs.sys`.
+    _module_pin: crate::loader::ModuleView,
 }
 
 /// Helper guard holding partially initialized CLFS handles during [`ClfsLog::open`].
@@ -100,17 +110,19 @@ struct OpenGuard {
     api: ClfsApi,
     log_file: Cell<usize>,
     marshal: Cell<usize>,
+    // Dropped *after* `OpenGuard::drop` finishes calling into `clfs.sys`.
+    module_pin: RefCell<Option<crate::loader::ModuleView>>,
 }
 
 impl Drop for OpenGuard {
     fn drop(&mut self) {
         let marshal = self.marshal.replace(0);
         if marshal != 0 {
-            let _ = super::call_clfs_status(self.api.delete_marshalling_area, [marshal]);
+            let _ = super::call_clfs_status_base(self.api.delete_marshalling_area, [marshal]);
         }
         let log_file = self.log_file.replace(0);
         if log_file != 0 {
-            let _ = super::call_clfs_status(self.api.close_log_file_object, [log_file]);
+            let _ = super::call_clfs_status_base(self.api.close_log_file_object, [log_file]);
         }
     }
 }
@@ -125,7 +137,7 @@ impl Drop for ReadCursorGuard {
     fn drop(&mut self) {
         let ctx = self.ctx.replace(0);
         if ctx != 0 {
-            let _ = super::call_clfs_status(self.terminate_fn, [ctx]);
+            let _ = super::call_clfs_status_base(self.terminate_fn, [ctx]);
         }
     }
 }
@@ -134,11 +146,11 @@ impl Drop for ClfsLog {
     fn drop(&mut self) {
         let marshal = core::mem::replace(&mut self.marshal, 0);
         if marshal != 0 {
-            let _ = super::call_clfs_status(self.api.delete_marshalling_area, [marshal]);
+            let _ = super::call_clfs_status_base(self.api.delete_marshalling_area, [marshal]);
         }
         let log_file = core::mem::replace(&mut self.log_file, 0);
         if log_file != 0 {
-            let _ = super::call_clfs_status(self.api.close_log_file_object, [log_file]);
+            let _ = super::call_clfs_status_base(self.api.close_log_file_object, [log_file]);
         }
     }
 }
@@ -190,9 +202,10 @@ fn query_info_raw(api: &ClfsApi, log_file: usize) -> Result<CLFS_INFORMATION, NT
     if nt_success(st2) { Ok(info) } else { Err(st) }
 }
 
-/// Verify that a `UserMode` caller has access to the parent directory of the
-/// target CLFS physical log before kernel-mode `clfs.sys` creates/opens files
-/// on its behalf.
+/// Verify that a `UserMode` caller supplied a well-formed CLFS stream name and
+/// has access both to the parent directory and to any pre-existing `.blf` or
+/// container files before kernel-mode `clfs.sys` creates/opens them on its
+/// behalf.
 fn check_user_log_access(
     user_rq: Option<&crate::syscall::capture::Requestor<'_>>,
     stream_name: &[u16],
@@ -200,14 +213,15 @@ fn check_user_log_access(
     let Some(rq) = user_rq.filter(|r| r.is_user()) else {
         return Ok(());
     };
-    // Derive the base physical path (`\??\C:\KTM` from `LOG:\??\C:\KTM` or
-    // `LOG:\??\C:\MIXED::KTM`), then slice up to and including the last `\`.
-    let cont0 = clfs_container_path(stream_name, 0);
-    let Some(slash) = cont0.iter().rposition(|&c| c == u16::from(b'\\')) else {
+    if !clfs_validate_stream_name(stream_name) {
+        return Err(STATUS_OBJECT_NAME_INVALID);
+    }
+    let blf_path = clfs_blf_path(stream_name);
+    let Some(slash) = blf_path.iter().rposition(|&c| c == u16::from(b'\\')) else {
         return Err(STATUS_OBJECT_NAME_INVALID);
     };
-    let parent = &cont0[..=slash];
-    let req = crate::io::file::OpenRequest {
+    let parent = &blf_path[..=slash];
+    let dir_req = crate::io::file::OpenRequest {
         // FILE_LIST_DIRECTORY | FILE_ADD_FILE | SYNCHRONIZE
         desired_access: 0x0001 | 0x0002 | 0x0010_0000,
         share_access: 0x7,
@@ -220,8 +234,30 @@ fn check_user_log_access(
         force_kernel_handle: true,
         ..Default::default()
     };
-    let (dir_kf, _) = crate::io::file::KernelFile::open_wide(&req, parent, &extra, rq)?;
+    let (dir_kf, _) = crate::io::file::KernelFile::open_wide(&dir_req, parent, &extra, rq)?;
     drop(dir_kf);
+
+    // If the target `.blf` or default containers already exist in a shared
+    // directory, verify the caller's token is allowed read/write access on the
+    // existing files rather than letting kernel-mode `ClfsCreateLogFile` bypass
+    // their DACLs.
+    let file_req = crate::io::file::OpenRequest {
+        // GENERIC_READ | GENERIC_WRITE | SYNCHRONIZE
+        desired_access: 0x8000_0000 | 0x4000_0000 | 0x0010_0000,
+        share_access: 0x7,
+        disposition: 1,              // FILE_OPEN
+        create_options: 0x40 | 0x20, // FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT
+        ..crate::io::file::OpenRequest::new("")
+    };
+    let cont0 = clfs_container_path(stream_name, 0);
+    let cont1 = clfs_container_path(stream_name, 1);
+    for probe in [&blf_path, &cont0, &cont1] {
+        match crate::io::file::KernelFile::open_wide(&file_req, probe, &extra, rq) {
+            Ok((kf, _)) => drop(kf),
+            Err(STATUS_OBJECT_NAME_NOT_FOUND) => {}
+            Err(st) => return Err(st),
+        }
+    }
     Ok(())
 }
 
@@ -232,6 +268,7 @@ impl ClfsLog {
     /// Returns `(ClfsLog, initial_base_lsn, initial_last_lsn)`.
     pub(crate) fn open(
         api: ClfsApi,
+        module_pin: crate::loader::ModuleView,
         user_rq: Option<&crate::syscall::capture::Requestor<'_>>,
         raw_log_name: &[u16],
     ) -> Result<(Self, u64, u64), NTSTATUS> {
@@ -251,6 +288,7 @@ impl ClfsLog {
             api,
             log_file: Cell::new(0),
             marshal: Cell::new(0),
+            module_pin: RefCell::new(Some(module_pin)),
         };
         let cont_path_cell: RefCell<Vec<u16>> = RefCell::new(Vec::new());
 
@@ -263,8 +301,6 @@ impl ClfsLog {
                 const DESIRED_ACCESS: usize = 0x8000_0000 | 0x4000_0000 | 0x0010_0000;
                 // FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
                 const SHARE_ALL: usize = 0x7;
-                // NT `FILE_OPEN_IF` (3) and `FILE_ATTRIBUTE_NORMAL` (0x80).
-                const FILE_OPEN_IF: usize = 3;
                 const FILE_ATTRIBUTE_NORMAL: usize = 0x80;
                 let st = super::call_clfs_status(
                     api.create_log_file,
@@ -274,7 +310,7 @@ impl ClfsLog {
                         DESIRED_ACCESS,
                         SHARE_ALL,
                         0,
-                        FILE_OPEN_IF,
+                        CLFS_FILE_OPEN_IF as usize,
                         0,
                         FILE_ATTRIBUTE_NORMAL,
                         CLFS_FLAG_NO_FLAGS as usize,
@@ -298,8 +334,12 @@ impl ClfsLog {
                     default_container_bytes
                 };
                 if info.TotalContainers < MIN_CONTAINERS {
-                    for idx in info.TotalContainers..MIN_CONTAINERS {
-                        let path = clfs_container_path(stream_name, idx);
+                    let needed = MIN_CONTAINERS - info.TotalContainers;
+                    let mut added = 0u32;
+                    let mut next_idx = info.TotalContainers;
+                    let mut retries = 0u32;
+                    while added < needed {
+                        let path = clfs_container_path(stream_name, next_idx);
                         *cont_path_cell.borrow_mut() = path;
                         let cont_us = {
                             let borrow = cont_path_cell.borrow();
@@ -313,7 +353,13 @@ impl ClfsLog {
                                 core::ptr::from_ref(&cont_us).to_reg(),
                             ],
                         );
-                        if !nt_success(st_add) {
+                        if nt_success(st_add) {
+                            added += 1;
+                            next_idx = next_idx.saturating_add(1);
+                        } else if st_add == STATUS_OBJECT_NAME_COLLISION && retries < 16 {
+                            retries += 1;
+                            next_idx = next_idx.saturating_add(1);
+                        } else {
                             return Err(st_add);
                         }
                     }
@@ -359,15 +405,22 @@ impl ClfsLog {
                     cont_size
                 };
 
-                // Disarm `OpenGuard` and transfer ownership into `ClfsLog`.
+                // Disarm `OpenGuard` and transfer ownership (including the
+                // `clfs.sys` module pin) into `ClfsLog`.
                 let owned_log = guard.log_file.replace(0);
                 let owned_marshal = guard.marshal.replace(0);
+                let owned_pin = guard
+                    .module_pin
+                    .borrow_mut()
+                    .take()
+                    .ok_or(STATUS_UNSUCCESSFUL)?;
                 Ok((
                     Self {
                         api,
                         log_file: owned_log,
                         marshal: owned_marshal,
                         container_size,
+                        _module_pin: owned_pin,
                     },
                     base_lsn,
                     last_lsn,
@@ -458,6 +511,7 @@ impl ClfsLog {
                 // is CLFS's next-append tail LSN, one sector past the last written
                 // record). Fall back to `info_last_lsn` only if no record LSN was observed.
                 let mut max_lsn: u64 = 0;
+                let mut total_bytes: usize = 0;
                 match super::clfs_read_first(
                     self.api.read_log_record,
                     self.marshal,
@@ -470,7 +524,14 @@ impl ClfsLog {
                             cursor_guard.ctx.set(read_ctx);
                         }
                         if (rec_type & CLFS_RECORD_DATA) != 0 {
-                            records_cell.borrow_mut().push(data);
+                            total_bytes = total_bytes
+                                .checked_add(data.len())
+                                .filter(|&n| n <= super::MAX_LOG_BYTES)
+                                .ok_or(STATUS_LOG_FULL)?;
+                            let mut recs = records_cell.borrow_mut();
+                            recs.try_reserve(1)
+                                .map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
+                            recs.push(data);
                         }
                         if first_lsn.is_valid() {
                             max_lsn = max_lsn.max(first_lsn.Internal);
@@ -480,7 +541,12 @@ impl ClfsLog {
                         if read_ctx != 0 {
                             cursor_guard.ctx.set(read_ctx);
                         }
-                        return Ok((Vec::new(), base_lsn, 0));
+                        let empty_last = if base_lsn != 0 {
+                            base_lsn
+                        } else {
+                            info_last_lsn
+                        };
+                        return Ok((Vec::new(), base_lsn, empty_last));
                     }
                     Err(st) => {
                         if read_ctx != 0 {
@@ -502,7 +568,14 @@ impl ClfsLog {
                         ) {
                             Ok(Some(data)) => {
                                 if (rec_type & CLFS_RECORD_DATA) != 0 {
-                                    records_cell.borrow_mut().push(data);
+                                    total_bytes = total_bytes
+                                        .checked_add(data.len())
+                                        .filter(|&n| n <= super::MAX_LOG_BYTES)
+                                        .ok_or(STATUS_LOG_FULL)?;
+                                    let mut recs = records_cell.borrow_mut();
+                                    recs.try_reserve(1)
+                                        .map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
+                                    recs.push(data);
                                 }
                                 if cur_lsn.is_valid() {
                                     max_lsn = max_lsn.max(cur_lsn.Internal);
