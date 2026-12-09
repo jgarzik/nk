@@ -1,6 +1,8 @@
-# The block a query routine is lent its value in is not taken back when
-# the routine returns: every call but a query's last leaves one behind.
+# The block a query routine is lent its value in is leaked instead of freed
+# when the routine returns (since `lent` is now an RAII `Option<PoolBlock>`,
+# omitting `free_lent()` alone no longer leaks on overwrite).
 scenario: aarch64
 fails: cm.table.routine
 file: kernel/registry/table.rs
-remove:                 run.0.borrow_mut().free_lent();
+replace:         drop(self.lent.take());
+with:         core::mem::forget(self.lent.take());
