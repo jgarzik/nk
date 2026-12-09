@@ -356,38 +356,145 @@ pub(crate) fn retry_deferred_after_sysroot() {
     boot_drivers_loaded();
 }
 
-/// Collect all nodes with an active stack (`Started` or `Stacked`) in the
-/// subtree rooted at `pdo` in post-order (children before parents) so
-/// query-remove and remove run strictly bottom-up. Returns `Err` if any node
-/// in the subtree is already in a deferred-removal state (`SurpriseRemoved` or
-/// `RemovePending`), preventing `query_remove_subtree_locked` from clobbering
-/// pending removals or leaking the deferred-removal counter.
-fn collect_removable_subtree(
-    pdo: usize,
-    out: &mut Vec<(Pdo, bool)>,
-) -> Result<(), (NTSTATUS, u32)> {
-    let Some(found) = node::get(pdo) else {
-        return Ok(());
-    };
-    if found.state().is_deferred_removal() {
-        return Err((STATUS_UNSUCCESSFUL, 0));
-    }
-    for child in &found.children {
-        collect_removable_subtree(*child, out)?;
-    }
-    if found.state().needs_query_remove_teardown() {
-        out.push((found.pdo_ref().clone(), found.state() == State::Started));
-    }
-    Ok(())
+/// RAII rollback guard for two-phase orderly PnP removal / eject queries.
+///
+/// Tracks every target-device notification batch (`GUID_TARGET_DEVICE_QUERY_REMOVE`)
+/// and every stack that succeeded `IRP_MN_QUERY_REMOVE_DEVICE`. Unless
+/// [`commit`](Self::commit) is called after the entire closure agrees, dropping
+/// this guard automatically sends `IRP_MN_CANCEL_REMOVE_DEVICE` in reverse
+/// order and `GUID_TARGET_DEVICE_REMOVE_CANCELLED` to all previously notified
+/// subscribers.
+#[must_use]
+struct QueryRemoveGuard<'e> {
+    _eng: &'e EngineHeld,
+    notified: Vec<Vec<(u64, usize)>>,
+    queried: Vec<Pdo>,
+    committed: bool,
 }
 
-/// Recursively query-remove a device subtree (`PiCMQueryRemove` /
-/// `CM_Query_And_Remove_SubTree`) in two phases bottom-up:
-/// Phase 1 checks open references and sends `IRP_MN_QUERY_REMOVE_DEVICE` to
-/// every started node, cancelling all previously queried nodes in reverse
-/// order with `IRP_MN_CANCEL_REMOVE_DEVICE` if any node vetoes.
-/// Phase 2 commits `IRP_MN_REMOVE_DEVICE` and teardown bottom-up for every
-/// started or stacked node once the entire subtree has agreed.
+impl<'e> QueryRemoveGuard<'e> {
+    fn new(eng: &'e EngineHeld) -> Self {
+        Self {
+            _eng: eng,
+            notified: Vec::new(),
+            queried: Vec::new(),
+            committed: false,
+        }
+    }
+
+    /// Query `target` for orderly removal:
+    /// 1. Deliver `GUID_TARGET_DEVICE_QUERY_REMOVE` synchronously so subscribers
+    ///    can close open handles cleanly or veto.
+    /// 2. Check `PNP_DEVICE_NOT_DISABLEABLE` and open device-stack references.
+    /// 3. Send `IRP_MN_QUERY_REMOVE_DEVICE` (cancelling the local stack
+    ///    immediately if a lower driver in that stack vetoes).
+    fn query(&mut self, target: &Pdo) -> Result<(), (NTSTATUS, u32)> {
+        match super::notify::query_remove(target.addr()) {
+            Ok(batch) => {
+                if !batch.is_empty() {
+                    self.notified.push(batch);
+                }
+            }
+            Err((st, partial)) => {
+                if !partial.is_empty() {
+                    self.notified.push(partial);
+                }
+                // `PNP_VetoDriver = 3`.
+                return Err((st, 3));
+            }
+        }
+        if query::device_state(target) & query::PNP_DEVICE_NOT_DISABLEABLE != 0 {
+            // `PNP_VetoDevice = 5`.
+            return Err((STATUS_UNSUCCESSFUL, 5));
+        }
+        // SAFETY: `target` owns a live OB reference to the PDO; `_eng` proves
+        // `ENGINE.mutex` is held at `PASSIVE_LEVEL`.
+        if unsafe { device::stack_has_references(target.as_ptr()) } {
+            // `PNP_VetoOutstandingOpen = 6`.
+            return Err((STATUS_UNSUCCESSFUL, 6));
+        }
+        let (qst, _) = query::pnp_simple(target, IRP_MN_QUERY_REMOVE_DEVICE);
+        if !nt_success(qst) {
+            query::pnp_simple(target, IRP_MN_CANCEL_REMOVE_DEVICE);
+            // `PNP_VetoDriver = 3`.
+            return Err((qst, 3));
+        }
+        self.queried.push(target.clone());
+        Ok(())
+    }
+
+    fn commit(mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for QueryRemoveGuard<'_> {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        for prev in self.queried.iter().rev() {
+            query::pnp_simple(prev, IRP_MN_CANCEL_REMOVE_DEVICE);
+        }
+        for batch in self.notified.iter().rev() {
+            super::notify::cancel_remove(batch);
+        }
+    }
+}
+
+/// Resolved transitive removal closure in bottom-up teardown order.
+struct ResolvedClosure {
+    targets: Vec<(Pdo, bool)>,
+}
+
+/// Build the transitive bottom-up removal closure for `root_pdo` across bus
+/// children and `RemovalRelations`.
+///
+/// Refuses with `Err` if any node in the closure is already in a deferred-
+/// removal state (`SurpriseRemoved` or `RemovePending`) so pending removals
+/// cannot be clobbered or double-counted.
+fn collect_removal_closure(
+    _eng: &EngineHeld,
+    root_pdo: usize,
+) -> Result<ResolvedClosure, (NTSTATUS, u32)> {
+    let closure = relations::removal_closure(
+        &[root_pdo],
+        false,
+        |addr| node::get(addr).map(|n| n.children).unwrap_or_default(),
+        |addr| {
+            let Some(n) = node::get(addr) else {
+                return Vec::new();
+            };
+            if n.state() != State::Started {
+                return Vec::new();
+            }
+            query::relations(n.pdo_ref(), REMOVAL_RELATIONS)
+                .ok()
+                .flatten()
+                .map(|pdos| pdos.into_iter().map(|p| p.addr()).collect())
+                .unwrap_or_default()
+        },
+        |_| Vec::new(),
+    );
+
+    let mut targets = Vec::new();
+    for addr in &closure.teardown_order {
+        let Some(found) = node::get(*addr) else {
+            continue;
+        };
+        if found.state().is_deferred_removal() {
+            return Err((STATUS_UNSUCCESSFUL, 0));
+        }
+        if found.state().needs_query_remove_teardown() {
+            targets.push((found.pdo_ref().clone(), found.state() == State::Started));
+        }
+    }
+    Ok(ResolvedClosure { targets })
+}
+
+/// Recursively query-remove a device subtree and its transitive
+/// `RemovalRelations` (`PiCMQueryRemove` / `CM_Query_And_Remove_SubTree`) in
+/// two phases bottom-up under RAII [`QueryRemoveGuard`].
 fn query_remove_subtree_locked(eng: &EngineHeld, pdo: usize) -> Result<(), (NTSTATUS, u32)> {
     let Some(root) = node::get(pdo) else {
         return Err((STATUS_NO_SUCH_DEVICE, 0));
@@ -395,40 +502,20 @@ fn query_remove_subtree_locked(eng: &EngineHeld, pdo: usize) -> Result<(), (NTST
     if root.state().is_deferred_removal() {
         return Err((STATUS_UNSUCCESSFUL, 0));
     }
-    let mut targets: Vec<(Pdo, bool)> = Vec::new();
-    collect_removable_subtree(pdo, &mut targets)?;
+    let ResolvedClosure { targets } = collect_removal_closure(eng, pdo)?;
 
-    // Phase 1: query every started node bottom-up; roll back all queried nodes
-    // on any open-reference or driver veto before removing anything.
-    let mut queried: Vec<Pdo> = Vec::new();
+    // Phase 1: notify target-device subscribers, check open references, and
+    // query every started node bottom-up; `QueryRemoveGuard::drop` rolls back
+    // all queried nodes and notifications automatically on any veto.
+    let mut guard = QueryRemoveGuard::new(eng);
     for (target, is_started) in &targets {
-        if !*is_started {
-            continue;
+        if *is_started {
+            guard.query(target)?;
         }
-        // SAFETY: `target` owns a live OB reference to the PDO; `eng` proves
-        // `ENGINE.mutex` is held at `PASSIVE_LEVEL`.
-        let has_refs = unsafe { device::stack_has_references(target.as_ptr()) };
-        let veto = if has_refs {
-            // `PNP_VetoOutstandingOpen = 6`.
-            Some((STATUS_UNSUCCESSFUL, 6))
-        } else {
-            let (qst, _) = query::pnp_simple(target, IRP_MN_QUERY_REMOVE_DEVICE);
-            (!nt_success(qst)).then(|| {
-                query::pnp_simple(target, IRP_MN_CANCEL_REMOVE_DEVICE);
-                // `PNP_VetoDriver = 3`.
-                (STATUS_UNSUCCESSFUL, 3)
-            })
-        };
-        if let Some(err) = veto {
-            for prev in queried.iter().rev() {
-                query::pnp_simple(prev, IRP_MN_CANCEL_REMOVE_DEVICE);
-            }
-            return Err(err);
-        }
-        queried.push(target.clone());
     }
+    guard.commit();
 
-    // Phase 2: every started/stacked node in the subtree agreed — commit
+    // Phase 2: every started/stacked node in the closure agreed — commit
     // removal bottom-up.
     for (target, _) in &targets {
         let Some(found) = node::get(target.addr()) else {
@@ -439,6 +526,7 @@ fn query_remove_subtree_locked(eng: &EngineHeld, pdo: usize) -> Result<(), (NTST
         if !found.reported {
             query::pnp_simple(target, IRP_MN_REMOVE_DEVICE);
         }
+        super::notify::device_removed(target.addr());
         // SAFETY: `target` owns a live OB reference to the PDO.
         unsafe { crate::power::fx::abandon_device(target.as_ptr()) };
         take_back(eng, target);
