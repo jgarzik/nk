@@ -334,6 +334,7 @@ pub(crate) const PNP_DEVICE_DISABLED: u32 = 0x1;
 pub(crate) const PNP_DEVICE_NOT_DISABLEABLE: u32 = 0x2;
 pub(crate) const PNP_DEVICE_FAILED: u32 = 0x4;
 pub(crate) const PNP_DEVICE_REMOVED: u32 = 0x8;
+pub(crate) const PNP_DEVICE_RESOURCE_REQUIREMENTS_CHANGED: u32 = 0x10;
 
 /// What the stack answers `IRP_MN_QUERY_PNP_DEVICE_STATE` with: the
 /// `PNP_DEVICE_STATE` bits, zero if no driver answers.
