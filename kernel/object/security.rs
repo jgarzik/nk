@@ -761,7 +761,7 @@ mod embedded_tests {
         // The threads read `bytes`: whether or not all of them could be
         // made, those that were have ended before it goes.
         let made = (0..threads).try_for_each(|n| {
-            thread::create(body, 0, thread::NORMAL_PRIORITY, 1 << (n % processors)).map(|_| ())
+            thread::create_on_cpu(body, 0, thread::NORMAL_PRIORITY, n % processors).map(|_| ())
         });
         thread::settle(threads_before);
         LOG_BYTES.store(core::ptr::null_mut(), Ordering::Release);

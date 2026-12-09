@@ -283,7 +283,7 @@ pub(super) fn buried_test() -> Result<u32, &'static str> {
     fn body(_: usize) {}
     const ROUNDS: u32 = 600;
     let me = pcr::current_processor() as usize;
-    let processors = crate::kcore::smp::online_count();
+    let processors = crate::kcore::smp::active_processor_count(0) as usize;
     for round in 0..ROUNDS {
         // On another processor when there is one, so that its end and
         // this thread's look at it can happen at the same moment.
@@ -668,7 +668,7 @@ pub(super) fn raise_ready_test() -> Result<u32, &'static str> {
     const ROUNDS: u32 = 3000;
     let before = count();
     let me = pcr::current_processor() as usize;
-    let processors = crate::kcore::smp::online_count();
+    let processors = crate::kcore::smp::active_processor_count(0) as usize;
     RAN.store(0, Ordering::Release);
     let mut late = 0;
     for round in 0..ROUNDS {
@@ -853,7 +853,7 @@ pub(super) fn other_cpu_test() -> Result<u32, &'static str> {
     let before = count();
     let target = crate::kcore::smp::online_count() - 1;
     TRACE.store(0, Ordering::Relaxed);
-    create(body, 0, NORMAL_PRIORITY, 1 << target)?;
+    crate::kcore::thread::create_on_cpu(body, 0, NORMAL_PRIORITY, target)?;
     settle(before);
     if TRACE.load(Ordering::Acquire) != target as u64 + 1 {
         return Err("the thread did not run on the processor it was created for");
@@ -1036,7 +1036,7 @@ pub(super) fn migrate_test() -> Result<u64, &'static str> {
     }
     const CHASES: u64 = 8;
     let before = count();
-    let processors = crate::kcore::smp::online_count();
+    let processors = crate::kcore::smp::active_processor_count(0) as usize;
     WRONG.store(0, Ordering::Relaxed);
     SPINS[0].store(0, Ordering::Relaxed);
     STOP.store(false, Ordering::Release);
@@ -1295,9 +1295,9 @@ pub(super) fn steal_behind_test() -> Result<u32, &'static str> {
     fn free(_: usize) {
         RAN.store(pcr::current_processor() + 1, Ordering::Release);
     }
-    let processors = crate::kcore::smp::online_count();
+    let processors = crate::kcore::smp::active_processor_count(0) as usize;
     if processors < 2 {
-        // No other processor to take from.
+        // No other processor in group 0 to take from.
         return Ok(0);
     }
     let before = count();
@@ -1411,7 +1411,7 @@ pub(super) fn identity_test() -> Result<u64, &'static str> {
         }
     }
     let before = count();
-    let processors = crate::kcore::smp::online_count();
+    let processors = crate::kcore::smp::active_processor_count(0) as usize;
     WRONG.store(0, Ordering::Relaxed);
     SPINS[0].store(0, Ordering::Relaxed);
     for _ in 0..processors + 1 {

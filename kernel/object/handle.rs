@@ -2123,7 +2123,7 @@ mod embedded_tests {
         let processors = crate::kcore::smp::online_count();
         let threads = u32::try_from(processors.max(2)).unwrap_or(u32::MAX);
         for n in 0..threads as usize {
-            thread::create(body, 0, thread::NORMAL_PRIORITY, 1 << (n % processors))?;
+            thread::create_on_cpu(body, 0, thread::NORMAL_PRIORITY, n % processors)?;
         }
         thread::settle(threads_before);
         // SAFETY: the creating reference, which must be the last.

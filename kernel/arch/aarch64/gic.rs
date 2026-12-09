@@ -210,6 +210,11 @@ pub(crate) fn init() -> Result<(), &'static str> {
     distributor.write32(GICD_CTLR, GICD_CTLR_ARE_NS | GICD_CTLR_GROUP1NS);
     crate::hal::interrupt::init_line_controller();
 
+    // Pre-allocate redistributor slots for all boot-discovered CPUs before
+    // acquiring `PRIVATE_STATE` (`Rank::InterruptController` > `Rank::Pool`).
+    let slots = alloc::vec![None; platform::get().cpus().len()];
+    PRIVATE_STATE.lock().redistributors = slots;
+
     // Urgent enough to interrupt anything that has not masked interrupts.
     // `STOP` is pre-enabled in `PRIVATE_STATE.enabled` so `init_cpu` enables it.
     LEVELS[STOP as usize].store(HIGH_LEVEL, Ordering::Release);
@@ -263,10 +268,9 @@ pub(super) fn init_cpu(number: usize) -> Result<(), &'static str> {
     // interrupts atomically under `PRIVATE_STATE` so `interrupt_enable` cannot
     // race AP bring-up.
     let mut state = PRIVATE_STATE.lock();
-    if state.redistributors.len() <= number {
-        state.redistributors.resize(number + 1, None);
+    if let Some(slot) = state.redistributors.get_mut(number) {
+        *slot = Some(redistributor);
     }
-    state.redistributors[number] = Some(redistributor);
     for vector in (0..PRIVATE).filter(|v| state.enabled & 1 << v != 0) {
         enable_on(redistributor, vector);
     }

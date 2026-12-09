@@ -1939,16 +1939,15 @@ static NEXT_IDEAL: AtomicU32 = AtomicU32::new(0);
 pub(crate) const ANYWHERE: u64 = u64::MAX;
 
 /// Create a thread that runs `entry(argument)` at `thread_priority` on
-/// the processors in the mask `affinity`, and make it ready. With
-/// `keep`, the caller gets a reference of its own.
-fn create_thread(
+/// `affinity` in any active processor group, and make it ready.
+fn create_thread_in_group(
     entry: Entry,
     argument: usize,
     thread_priority: u8,
-    affinity: u64,
+    affinity: GroupAffinity,
     keep: bool,
 ) -> Result<*mut Thread, &'static str> {
-    let thread = new_thread(entry, argument, thread_priority, affinity, true)?;
+    let thread = new_thread_in_group(entry, argument, thread_priority, affinity, true)?;
     // Publish its CID and take the caller's reference before making it ready:
     // the thread may run and end at once.
     // SAFETY: `thread` is whole and exclusively owned prior to `make_ready`.
@@ -1960,6 +1959,25 @@ fn create_thread(
     // SAFETY: `thread` is live, whole, and on no queue.
     unsafe { make_ready(thread) };
     Ok(thread)
+}
+
+/// Create a thread that runs `entry(argument)` at `thread_priority` on
+/// the processors in the mask `affinity` (Group 0), and make it ready. With
+/// `keep`, the caller gets a reference of its own.
+fn create_thread(
+    entry: Entry,
+    argument: usize,
+    thread_priority: u8,
+    affinity: u64,
+    keep: bool,
+) -> Result<*mut Thread, &'static str> {
+    create_thread_in_group(
+        entry,
+        argument,
+        thread_priority,
+        GroupAffinity::new(0, affinity),
+        keep,
+    )
 }
 
 /// Create a thread as [`create_referenced`] does, but do not make it
@@ -2590,6 +2608,27 @@ pub(crate) fn create(
     affinity: u64,
 ) -> Result<*mut Thread, &'static str> {
     create_thread(entry, argument, thread_priority, affinity, false)
+}
+
+/// Create a thread pinned to flat processor index `cpu` (in any active group).
+#[allow(dead_code)]
+pub(crate) fn create_on_cpu(
+    entry: Entry,
+    argument: usize,
+    thread_priority: u8,
+    cpu: usize,
+) -> Result<*mut Thread, &'static str> {
+    let idx = u32::try_from(cpu).map_err(|_| "processor index out of range")?;
+    let (group, num) = super::smp::topology()
+        .number_from_index(idx)
+        .ok_or("a thread's affinity names no running processor")?;
+    create_thread_in_group(
+        entry,
+        argument,
+        thread_priority,
+        GroupAffinity::single(group, num),
+        false,
+    )
 }
 
 /// Create a thread as [`create`] does, one [`count`] does not count: an

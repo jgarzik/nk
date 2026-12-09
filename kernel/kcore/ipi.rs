@@ -441,10 +441,9 @@ mod embedded_tests {
             let old = irql::raise(arch::IPI.1);
             HOLDING.store(1, Ordering::Release);
             // Long after a call that did not wait for this processor would
-            // have begun on the others.
-            for _ in 0..2_000_000 {
-                core::hint::spin_loop();
-            }
+            // have begun on the others, bounded in real time so 68-vCPU TCG
+            // never outlives `TIMEOUT`.
+            time::stall(20_000);
             HELD_LONG_ENOUGH.store(1, Ordering::Release);
             irql::lower(old);
         }
@@ -472,7 +471,7 @@ mod embedded_tests {
         if cpus > 1 {
             let threads = thread::count();
             let other = (0..cpus).find(|&n| n != here).unwrap_or(0);
-            thread::create(hold, 0, thread::NORMAL_PRIORITY, 1 << other)?;
+            thread::create_on_cpu(hold, 0, thread::NORMAL_PRIORITY, other)?;
             while HOLDING.load(Ordering::Acquire) == 0 {
                 thread::yield_now();
             }
@@ -602,8 +601,8 @@ mod embedded_tests {
         interrupt::register(stray, stray_level, check_distractor);
 
         let threads = thread::count();
-        let started = thread::create(flood, sender, thread::NORMAL_PRIORITY, 1 << flooder)
-            .and_then(|_| thread::create(send, 0, thread::NORMAL_PRIORITY, 1 << sender));
+        let started = thread::create_on_cpu(flood, sender, thread::NORMAL_PRIORITY, flooder)
+            .and_then(|_| thread::create_on_cpu(send, 0, thread::NORMAL_PRIORITY, sender));
         if started.is_err() {
             FLOODING.store(false, Ordering::Release);
             READY.store(true, Ordering::Release);

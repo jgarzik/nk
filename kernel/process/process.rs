@@ -3215,12 +3215,7 @@ mod embedded_tests {
         let processors = crate::kcore::smp::online_count();
         let threads = processors.max(2);
         for n in 0..threads {
-            thread::create(
-                body,
-                token.addr(),
-                thread::NORMAL_PRIORITY,
-                1 << (n % processors),
-            )?;
+            thread::create_on_cpu(body, token.addr(), thread::NORMAL_PRIORITY, n % processors)?;
         }
         thread::settle(threads_before);
         // SAFETY: `token` is still referenced above.

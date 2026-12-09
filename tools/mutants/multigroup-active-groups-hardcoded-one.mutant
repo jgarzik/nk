@@ -1,0 +1,7 @@
+# If KeQueryActiveGroupCount always reports 1 instead of the configured groups,
+# multi-group verification must fail.
+scenario: x86_64-multigroup
+fails: scenario
+file: kernel/kcore/smp.rs
+replace:     active_group_count()
+with:     1

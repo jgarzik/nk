@@ -79,6 +79,59 @@ tier = "gate"
 smp = 1
 golden = "aarch64"
 
+# Multi-group processor topology (4 CPUs split into 2 groups x 2 CPUs via
+# Windows-style `groupsize=2`, plus a real >64 CPU 68-vCPU x86-64 boot split
+# into 2 groups x 34 CPUs with default `groupsize=64`).
+
+[x86_64-multigroup]
+arch = "x86_64"
+tier = "gate"
+paths = [
+    "kernel/kcore/smp.rs",
+    "kernel/kcore/ipi.rs",
+    "kernel/kcore/dpc.rs",
+    "kernel/kcore/pcr.rs",
+    "kernel/kcore/thread.rs",
+    "kernel/kcore/kinterrupt.rs",
+    "kernel/hal/platform.rs",
+    "kernel/hal/interrupt.rs",
+    "kernel/hal/query.rs",
+    "kernel/process/",
+    "kernel/executive/sysinfo.rs",
+    "kernel/executive/sysinfo_ex.rs",
+    "kernel/selftest/smp.rs",
+    "lib/kcore/topology.rs",
+    "lib/kcore/sched.rs",
+]
+smp = 4
+cmdline = "groupsize=2"
+golden = "x86_64"
+
+[aarch64-multigroup]
+arch = "aarch64"
+tier = "gate"
+smp = 4
+cmdline = "groupsize=2"
+golden = "aarch64"
+
+[x86_64-smp68]
+arch = "x86_64"
+tier = "gate"
+paths = [
+    "kernel/kcore/smp.rs",
+    "kernel/kcore/ipi.rs",
+    "kernel/kcore/dpc.rs",
+    "kernel/kcore/pcr.rs",
+    "kernel/kcore/thread.rs",
+    "kernel/hal/platform.rs",
+    "kernel/arch/x86_64/cpu.rs",
+    "kernel/arch/x86_64/smp.rs",
+    "kernel/selftest/smp.rs",
+    "lib/kcore/topology.rs",
+]
+smp = 68
+cmdline = "test=smp.*"
+
 # Kernel APCs on their own: the order of delivery, what holds it back,
 # and a wait interrupted for them and resumed; once on one processor,
 # where the busy thread is only ever ready, not running elsewhere.

@@ -1403,11 +1403,11 @@ mod embedded_tests {
         }
         // SAFETY: static storage for a `KDPC`, not queued.
         unsafe { KeInitializeDpc(DPCS[0].ptr(), Some(locate), WAKE.ptr().cast()) };
-        super::super::thread::create(
+        super::super::thread::create_on_cpu(
             waiter,
             0,
             super::super::thread::NORMAL_PRIORITY + 1,
-            1 << me,
+            me as usize,
         )?;
         let queued = insert(0);
         let woken = WOKEN.load(Ordering::Acquire);

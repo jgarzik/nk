@@ -1783,13 +1783,17 @@ fn run(r: &mut Report, _: &BootInfo) {
     r.check("pnp.invalidate-state", || {
         let first = CHILDREN[0].load(Ordering::Acquire);
         let mut numa = 0xEEEE;
-        // SAFETY: live device objects of the test's, and a number to
-        // write.
-        unsafe {
-            if pnp::export::IoGetDeviceNumaNode(first, &raw mut numa) != STATUS_SUCCESS || numa != 0
-            {
+        // SAFETY: live device object of the test's, and a number to write.
+        let numa_st = unsafe { pnp::export::IoGetDeviceNumaNode(first, &raw mut numa) };
+        if crate::kcore::smp::highest_node_number() == 0 {
+            if numa_st != STATUS_SUCCESS || numa != 0 {
                 return Err("the device is not on node 0");
             }
+        } else if numa_st != nk_ntabi::status::STATUS_NOT_FOUND {
+            return Err("multi-node device with no recorded node did not return STATUS_NOT_FOUND");
+        }
+        // SAFETY: live device objects of the test's, and a number to write.
+        unsafe {
             if pnp::export::IoGetDeviceNumaNode(bench.function, &raw mut numa)
                 != STATUS_INVALID_PARAMETER
             {
