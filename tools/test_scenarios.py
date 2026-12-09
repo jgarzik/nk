@@ -17,7 +17,7 @@ KEYS = {
     "arch", "tier", "smp", "accel", "cmdline", "cmdline2", "expect", "match", "then", "must_fail",
     "golden", "canonical", "disk", "disk_size", "disk_image", "disk_expect", "registry",
     "paths", "usb", "usb_kbd", "serial2", "hotplug", "nic", "net_peer", "memory",
-    "no_i8042", "vga", "kernel", "allow_skip", "tcg_no_smap",
+    "no_i8042", "vga", "kernel", "allow_skip", "tcg_no_smap", "iommu",
 }
 
 

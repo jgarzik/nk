@@ -8,6 +8,7 @@ pub(crate) mod dispatch;
 pub(crate) mod dma;
 pub(crate) mod fatal;
 pub(crate) mod interrupt;
+pub(crate) mod iommu;
 pub(crate) mod pci;
 pub(crate) mod platform;
 pub(crate) mod pm;

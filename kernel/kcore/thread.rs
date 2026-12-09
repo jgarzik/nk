@@ -1235,9 +1235,38 @@ impl core::ops::Deref for CurrentThread {
     }
 }
 
-/// The thread running on this processor.
-pub(crate) fn current() -> *mut Thread {
+/// The thread running on this processor (confined to `kernel/kcore/`).
+pub(in crate::kcore) fn current() -> *mut Thread {
     pcr::current_thread().cast()
+}
+
+/// [`KeGetCurrentThread`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kegetcurrentthread):
+/// return the running thread's `KTHREAD` pointer (valid at any IRQL).
+#[allow(non_snake_case)]
+#[deprecated(note = "NT export shim; interior code must use `kcore::thread::CurrentThread`")]
+pub(crate) extern "C" fn KeGetCurrentThread() -> *mut Thread {
+    current()
+}
+
+/// Opaque address of the thread assigned to this processor (safe at any IRQL,
+/// including DPCs, for `ERESOURCE_THREAD` owner keys and identity checks).
+#[inline]
+pub(crate) fn current_id() -> usize {
+    current().addr()
+}
+
+/// Borrow the thread currently assigned to this processor as `&Thread`
+/// (`SafeBody`), or `None` during early boot before the idle thread is
+/// installed. Wait-free and valid at any IRQL (including DPCs); prefer
+/// [`CurrentThread::get`] / [`CurrentThread::current`] whenever thread context
+/// is required.
+#[inline]
+pub(crate) fn with_running_thread<R>(f: impl FnOnce(&Thread) -> R) -> Option<R> {
+    if current().is_null() {
+        None
+    } else {
+        Some(f(CurrentThread::running_any_context().thread()))
+    }
 }
 
 /// Whether the running thread is currently attached to a foreign process's

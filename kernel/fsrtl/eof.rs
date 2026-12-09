@@ -174,7 +174,7 @@ unsafe fn acquire_eof_under_mutex(
     eof: *mut FsRtlEofLock,
     mut wait_on_event: impl FnMut(*mut KEVENT),
 ) {
-    let me = thread::current();
+    let me = thread::CurrentThread::current().ptr();
     loop {
         // SAFETY: caller holds `eof->header->FastMutex`.
         let owner = unsafe { (*eof).owner_thread };
@@ -337,7 +337,7 @@ pub(crate) unsafe extern "C" fn FsRtlGetIoAtEof(
     if eof.is_null() || acquired.is_null() {
         return STATUS_SUCCESS;
     }
-    let me = thread::current();
+    let me = thread::CurrentThread::current().ptr();
     // SAFETY: caller holds `eof->header->FastMutex`, giving exclusive access to `eof`.
     let owner = unsafe { (*eof).owner_thread };
     if owner == me {

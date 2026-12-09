@@ -62,6 +62,8 @@ PROD_METRICS = (
     "interior_export_calls",
     "raw_ob_ref_deref",
     "raw_pool_alloc",
+    "raw_frame_alloc",
+    "raw_thread_current",
 )
 
 SELFTEST_METRICS = (
@@ -131,6 +133,20 @@ RAW_POOL_FREE_ALLOWED_FILES = frozenset(
         "kernel/memory/pool.rs",
         "kernel/rt.rs",
     }
+)
+RAW_FRAME_ALLOC_RE = re.compile(
+    r"(?:\bmemory::(?:alloc_frames|alloc_frames_within|free_frames)\b"
+    r"|\bmemory::\{(?:\{[^{}]*\}|[^{}])*\b(?:alloc_frames|alloc_frames_within|free_frames)\b"
+    r"|\bmemory::\{(?:\{[^{}]*\}|[^{}])*\bself\s+as\b"
+    r"|\bcrate::memory::\*"
+    r"|\bcrate::memory\s+as\b)"
+)
+RAW_THREAD_CURRENT_RE = re.compile(
+    r"(?:\bthread::current\b"
+    r"|\bthread::\{(?:\{[^{}]*\}|[^{}])*\bcurrent\b"
+    r"|\bkcore::thread::\{(?:\{[^{}]*\}|[^{}])*\bself\s+as\b"
+    r"|\bkcore::thread::\*"
+    r"|\bkcore::thread\s+as\b)"
 )
 RAW_OB_REF_DEREF_RE = re.compile(
     r"(?:\bobject::(?:reference|dereference)\s*\("
@@ -789,6 +805,10 @@ def measure_metrics(
             c["raw_ob_ref_deref"] += len(RAW_OB_REF_DEREF_RE.findall(code))
         if rel_str not in RAW_POOL_FREE_ALLOWED_FILES:
             c["raw_pool_alloc"] += len(RAW_POOL_ALLOC_RE.findall(code))
+        if not rel_str.startswith("kernel/memory/"):
+            c["raw_frame_alloc"] += len(RAW_FRAME_ALLOC_RE.findall(code))
+        if not rel_str.startswith("kernel/kcore/"):
+            c["raw_thread_current"] += len(RAW_THREAD_CURRENT_RE.findall(code))
 
         for idx_fn, (m, args, brace, body_end) in enumerate(fn_defs):
             is_unsafe = bool(m.group("unsafe"))
@@ -1233,6 +1253,51 @@ def check_pool_alloc_confinement(repo: pathlib.Path) -> list[str]:
                 f"pool-alloc-confinement: `{rel_str}:{lineno}` references `{m.group(0).strip()}` "
                 "outside `kernel/memory/pool.rs` and `kernel/rt.rs` "
                 "(use RAII `PoolBox`/`PoolBlock`/`PoolVec` instead)"
+            )
+    return errors
+
+
+def check_frame_alloc_confinement(repo: pathlib.Path) -> list[str]:
+    """Confine raw `memory::{alloc_frames,alloc_frames_within,free_frames}` to `kernel/memory/`."""
+    errors: list[str] = []
+    kernel_dir = repo / "kernel"
+    if not kernel_dir.exists():
+        return errors
+    for path in sorted(kernel_dir.rglob("*.rs")):
+        rel = path.relative_to(repo)
+        rel_str = rel.as_posix()
+        if is_selftest_file(rel_str) or rel_str.startswith("kernel/memory/"):
+            continue
+        raw = path.read_text(encoding="utf-8")
+        code = mask_cfg_test_items(raw, strip_comments_and_strings(raw))
+        for m in RAW_FRAME_ALLOC_RE.finditer(code):
+            lineno = code[: m.start()].count("\n") + 1
+            errors.append(
+                f"frame-alloc-confinement: `{rel_str}:{lineno}` references `{m.group(0).strip()}` "
+                "outside `kernel/memory/` (use RAII `OwnedFrame`/`OwnedFrames` instead)"
+            )
+    return errors
+
+
+def check_thread_current_confinement(repo: pathlib.Path) -> list[str]:
+    """Confine raw `kcore::thread::current()` calls to `kernel/kcore/`."""
+    errors: list[str] = []
+    kernel_dir = repo / "kernel"
+    if not kernel_dir.exists():
+        return errors
+    for path in sorted(kernel_dir.rglob("*.rs")):
+        rel = path.relative_to(repo)
+        rel_str = rel.as_posix()
+        if is_selftest_file(rel_str) or rel_str.startswith("kernel/kcore/"):
+            continue
+        raw = path.read_text(encoding="utf-8")
+        code = mask_cfg_test_items(raw, strip_comments_and_strings(raw))
+        for m in RAW_THREAD_CURRENT_RE.finditer(code):
+            lineno = code[: m.start()].count("\n") + 1
+            errors.append(
+                f"thread-current-confinement: `{rel_str}:{lineno}` references `{m.group(0).strip()}` "
+                "outside `kernel/kcore/` (use `CurrentThread`, `with_running_thread`, "
+                "or `current_id` instead)"
             )
     return errors
 
@@ -1756,6 +1821,8 @@ def run_all_checks(
     errors.extend(check_region_guard_confinement(repo))
     errors.extend(check_pool_free_confinement(repo))
     errors.extend(check_pool_alloc_confinement(repo))
+    errors.extend(check_frame_alloc_confinement(repo))
+    errors.extend(check_thread_current_confinement(repo))
     errors.extend(check_ob_ref_confinement(repo))
     errors.extend(check_no_interior_svc_thunks(repo))
     errors.extend(check_no_mode_escape_hatches(repo))

@@ -188,7 +188,7 @@ fn requestor_process() -> Result<u32, &'static str> {
         (*request).Flags &= !IRP_ISSUING_PROCESS_IN_OVERLAY;
         (*request).Overlay[0] = 0;
         (*request).ApcEnvironment = ORIGINAL_APC_ENVIRONMENT;
-        (*request).Thread = crate::kcore::thread::current().cast();
+        (*request).Thread = crate::kcore::thread::CurrentThread::current().ptr().cast();
         let mine = ask();
         irp::IoFreeIrp(request);
         [

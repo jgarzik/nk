@@ -141,32 +141,32 @@ pub(crate) unsafe extern "C" fn HalQuerySystemInformation(
                 return STATUS_INFO_LENGTH_MISMATCH;
             }
             let list = buffer.cast::<BadIoAddress>();
-            for (n, &(begin, count, trigger, carried_out)) in ports.iter().enumerate() {
-                let entry = BadIoAddress {
-                    begin,
-                    size: count,
-                    os_version_trigger: trigger,
-                    reserved: 0,
-                    handler: if carried_out {
-                        aml_pci_ports as *const () as usize
-                    } else {
-                        0
-                    },
+            for n in 0..=ports.len() {
+                let entry = if let Some(&(begin, count, trigger, carried_out)) = ports.get(n) {
+                    BadIoAddress {
+                        begin,
+                        size: count,
+                        os_version_trigger: trigger,
+                        reserved: 0,
+                        handler: if carried_out {
+                            aml_pci_ports as *const () as usize
+                        } else {
+                            0
+                        },
+                    }
+                } else {
+                    BadIoAddress {
+                        begin: 0,
+                        size: 0,
+                        os_version_trigger: 0,
+                        reserved: 0,
+                        handler: 0,
+                    }
                 };
                 let slot = list.wrapping_add(n);
-                // SAFETY: `size >= needed` and `n < ports.len()`, so `slot` lies within the caller's writable buffer.
+                // SAFETY: `size >= needed` and `n <= ports.len()`, so `slot` lies within the caller's writable buffer.
                 unsafe { slot.write_unaligned(entry) };
             }
-            let end = BadIoAddress {
-                begin: 0,
-                size: 0,
-                os_version_trigger: 0,
-                reserved: 0,
-                handler: 0,
-            };
-            let end_slot = list.wrapping_add(ports.len());
-            // SAFETY: `size >= needed`, so `end_slot` is the final terminator entry within the caller's buffer.
-            unsafe { end_slot.write_unaligned(end) };
             give(needed);
             STATUS_SUCCESS
         }
@@ -182,12 +182,31 @@ pub(crate) unsafe extern "C" fn HalQuerySystemInformation(
             give(SECONDARY_INTERRUPT_SIZE);
             STATUS_UNSUCCESSFUL
         }
-        // NK drives no IOMMU. Windows' HAL looks for the device's
-        // among those it has and, having none, fails with this status;
-        // `pci.sys` then takes the device to have no reserved memory.
+        // Query whether the active IOMMU reserves firmware memory (ACPI DMAR
+        // RMRR) for the supplied PCI device object (`HAL_IOMMU_RESERVED_REGION`,
+        // 0x10 bytes: `PDEVICE_OBJECT` at offset 0, `BOOLEAN` out at offset 8).
         IOMMU_RESERVED_REGIONS => {
             if size < 0x10 {
+                give(0x10);
                 return STATUS_INFO_LENGTH_MISMATCH;
+            }
+            // SAFETY: caller provides at least 0x10 readable/writable bytes per class 40 contract.
+            let Some(mut view) =
+                (unsafe { crate::foreign::ForeignSliceMut::from_raw(buffer.cast::<u8>(), 0x10) })
+            else {
+                return STATUS_NOT_FOUND;
+            };
+            let mut raw_pdo = [0u8; 8];
+            let _ = view.as_readonly().copy_elements_at(0, &mut raw_pdo);
+            let pdo_addr = crate::rt::usize_from_u64(u64::from_le_bytes(raw_pdo));
+            if super::iommu::is_active()
+                && pdo_addr != 0
+                && let Some(bdf) = crate::pnp::node::pci_bdf_for_pdo(pdo_addr)
+                && super::iommu::has_reserved_regions(bdf)
+            {
+                let _ = view.copy_from_at(8, &[1u8]);
+                give(0x10);
+                return STATUS_SUCCESS;
             }
             STATUS_NOT_FOUND
         }

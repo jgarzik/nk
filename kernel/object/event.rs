@@ -978,7 +978,9 @@ pub(crate) fn query_mutant(
     }
     let held =
         handle::lookup::<nk_ntabi::ke::KMUTANT, object::MutantQueryState>(mutant_handle, rq)?;
-    let cur = crate::kcore::thread::current().cast::<c_void>();
+    let cur = crate::kcore::thread::CurrentThread::current()
+        .ptr()
+        .cast::<c_void>();
     let m = held.as_ptr();
     let hdr = m
         .wrapping_byte_add(core::mem::offset_of!(nk_ntabi::ke::KMUTANT, Header))

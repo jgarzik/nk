@@ -101,34 +101,13 @@ pub(crate) fn alloc_sized(bytes: usize) -> Option<KernelStack> {
             ok
         });
         if !mapped {
-            // SAFETY: `stack` was never returned or used by any thread.
-            unsafe { release(stack, page) };
+            // SAFETY: `stack` was never returned or used by any thread; `free`
+            // unmaps only pages that `map::translate` finds mapped.
+            unsafe { free(stack) };
             return None;
         }
     }
     Some(stack)
-}
-
-/// Unmap the first `mapped_pages` pages of `stack`, free their frames and give
-/// back the address space (including the `KERNEL_STACK_SIZE` guard below `base`).
-///
-/// # Safety
-/// Nothing is running on or referencing `stack`.
-unsafe fn release(stack: KernelStack, mapped_pages: usize) {
-    let base = stack.base();
-    let top = stack.top();
-    for page in 0..mapped_pages {
-        let va = base + (page * PAGE_SIZE) as u64;
-        if let Some(frame) = map::translate(va) {
-            // SAFETY: the stack's thread is gone, or never ran on it.
-            unsafe { map::unmap(va, 1) };
-            // SAFETY: `frame` was unmapped above and belongs exclusively to this stack.
-            unsafe { free_frames(frame, 1) };
-        }
-    }
-    let stack_pages = crate::rt::usize_from_u64(top - base) / PAGE_SIZE;
-    // SAFETY: as above; the whole range the stack was given.
-    unsafe { map::free_va(base - KERNEL_STACK_SIZE, STACK_PAGES + stack_pages) };
 }
 
 /// Free a stack from [`alloc`] or [`alloc_sized`]. Consumes `stack` by value so
@@ -137,9 +116,20 @@ unsafe fn release(stack: KernelStack, mapped_pages: usize) {
 /// # Safety
 /// Nothing may be running on or referencing `stack`.
 pub(crate) unsafe fn free(stack: KernelStack) {
-    let stack_pages = crate::rt::usize_from_u64(stack.top() - stack.base()) / PAGE_SIZE;
-    // SAFETY: per the contract.
-    unsafe { release(stack, stack_pages) };
+    let base = stack.base();
+    let top = stack.top();
+    let stack_pages = crate::rt::usize_from_u64(top - base) / PAGE_SIZE;
+    for page in 0..stack_pages {
+        let va = base + (page * PAGE_SIZE) as u64;
+        if let Some(frame) = map::translate(va) {
+            // SAFETY: the stack's thread is gone, or never ran on it.
+            unsafe { map::unmap(va, 1) };
+            // SAFETY: `frame` was unmapped above and belongs exclusively to this stack.
+            unsafe { free_frames(frame, 1) };
+        }
+    }
+    // SAFETY: as above; the whole range the stack was given.
+    unsafe { map::free_va(base - KERNEL_STACK_SIZE, STACK_PAGES + stack_pages) };
 }
 
 #[allow(dead_code)]

@@ -39,6 +39,7 @@ mod fsd;
 mod hal;
 mod hardening;
 mod interrupt;
+mod iommu;
 mod iosupport;
 mod keutil;
 mod library;
@@ -279,6 +280,7 @@ pub(crate) static GROUPS: &[&[&Group]] = &[
     user::GROUPS,
     hardening::GROUPS,
     ci::GROUPS,
+    iommu::GROUPS,
 ];
 
 /// Everything the kernel owns that a test or a driver can leak. Compared

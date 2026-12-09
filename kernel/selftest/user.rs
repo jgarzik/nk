@@ -1018,14 +1018,6 @@ nk_user_stub_cb_end:
         Ok(())
     }
 
-    struct OwnedTestFrame(memory::Pa);
-    impl Drop for OwnedTestFrame {
-        fn drop(&mut self) {
-            // SAFETY: unmapped frame exclusively owned by this test.
-            unsafe { memory::free_frames(self.0, 1) };
-        }
-    }
-
     pub(super) fn run() -> Result<(), &'static str> {
         let proc_ref = process::create_minimal(b"stub.exe", process::system_ref(), false)
             .map_err(|_| "failed to create stub user process")?;
@@ -1034,11 +1026,10 @@ nk_user_stub_cb_end:
             return Err("stub user process has no AddressSpace");
         };
         let code_frame =
-            OwnedTestFrame(memory::alloc_frames(1).ok_or("out of memory for user stub code page")?);
-        let data_frame = OwnedTestFrame(
-            memory::alloc_frames(1).ok_or("out of memory for user stub data/stack page")?,
-        );
-        let (code_pa, data_pa) = (code_frame.0, data_frame.0);
+            memory::OwnedFrame::alloc().ok_or("out of memory for user stub code page")?;
+        let data_frame =
+            memory::OwnedFrame::alloc().ok_or("out of memory for user stub data/stack page")?;
+        let (code_pa, data_pa) = (code_frame.pa(), data_frame.pa());
         // SAFETY: `code_pa` and `data_pa` are freshly allocated frames owned by
         // `code_frame`/`data_frame` and unmapped before those drop.
         let mapped = unsafe {
@@ -2960,7 +2951,7 @@ nk_user_stub_cb_end:
             a4: usize,
             a5: usize,
         ) -> usize {
-            let me = thread::current();
+            let me = thread::CurrentThread::current().ptr();
             // SAFETY: `me` is the running thread; inside depth-1 callback, nesting must be 1.
             let nest = unsafe {
                 thread::object_field::<u8>(me, nk_ntabi::thread::CALLBACK_NESTING_LEVEL).read()
@@ -3244,17 +3235,15 @@ nk_user_stub_cb_end:
         if memory::MmIsIoSpaceActive(-1, 4096) != 0 || memory::MmIsIoSpaceActive(0x1000, 0) != 0 {
             return Err("MmIsIoSpaceActive accepted invalid range");
         }
-        let test_pa = memory::alloc_frames(1).ok_or("no frame for MmIsIoSpaceActive test")?;
+        let test_frame =
+            memory::OwnedFrame::alloc().ok_or("no frame for MmIsIoSpaceActive test")?;
+        let test_pa = test_frame.pa();
         if memory::MmIsIoSpaceActive(test_pa.raw() as i64, memory::PAGE_SIZE) != 0 {
-            // SAFETY: physical frames are unmapped and no longer referenced.
-            unsafe { memory::free_frames(test_pa, 1) };
             return Err("MmIsIoSpaceActive reported unmapped PA as active");
         }
         let mapped_io =
             memory::io::MmMapIoSpaceEx(test_pa.raw() as i64, memory::PAGE_SIZE, PAGE_READWRITE);
         if mapped_io.is_null() {
-            // SAFETY: physical frames are unmapped and no longer referenced.
-            unsafe { memory::free_frames(test_pa, 1) };
             return Err("MmMapIoSpaceEx failed");
         }
         let active_while_mapped =
@@ -3262,8 +3251,7 @@ nk_user_stub_cb_end:
         // SAFETY: `mapped_io` came from `MmMapIoSpaceEx` for `PAGE_SIZE` bytes.
         unsafe { memory::io::MmUnmapIoSpace(mapped_io, memory::PAGE_SIZE) };
         let active_after_unmap = memory::MmIsIoSpaceActive(test_pa.raw() as i64, memory::PAGE_SIZE);
-        // SAFETY: physical frames are unmapped and no longer referenced.
-        unsafe { memory::free_frames(test_pa, 1) };
+        drop(test_frame);
         if active_while_mapped != 1 || active_after_unmap != 0 {
             return Err("MmIsIoSpaceActive did not reflect MmMapIoSpaceEx/MmUnmapIoSpace state");
         }

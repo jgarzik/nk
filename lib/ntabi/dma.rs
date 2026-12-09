@@ -163,6 +163,42 @@ pub struct DMA_TRANSFER_INFO {
     pub LogicalPageCount: u32,
 }
 
+/// `DMA_IOMMU_INTERFACE_VERSION` (v1, Windows 10 19041–19045).
+pub const DMA_IOMMU_INTERFACE_VERSION: u32 = 1;
+
+/// `IOMMU_DMA_DOMAIN` opaque driver handle pointer type.
+pub type PIOMMU_DMA_DOMAIN = PVOID;
+
+/// `DMA_IOMMU_INTERFACE` (v1, 112 bytes, checked against `ntkrnlmp.x64.pdb`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DMA_IOMMU_INTERFACE {
+    pub Version: u32,
+    pub _pad: u32,
+    pub CreateDomain: *const (),
+    pub DeleteDomain: *const (),
+    pub AttachDevice: *const (),
+    pub DetachDevice: *const (),
+    pub FlushDomain: *const (),
+    pub FlushDomainByVaList: *const (),
+    pub QueryInputMappings: *const (),
+    pub MapLogicalRange: *const (),
+    pub UnmapLogicalRange: *const (),
+    pub MapIdentityRange: *const (),
+    pub UnmapIdentityRange: *const (),
+    pub SetDeviceFaultReporting: *const (),
+    pub ConfigureDomain: *const (),
+}
+
+/// `DOMAIN_CONFIGURATION` (40 bytes, checked against `ntkrnlmp.x64.pdb`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DOMAIN_CONFIGURATION {
+    pub Type: u32,
+    pub _pad: u32,
+    pub Arm64: [u64; 4],
+}
+
 const _: () = {
     use core::mem::{offset_of, size_of};
     assert!(size_of::<DEVICE_DESCRIPTION>() == 0x40);
@@ -192,4 +228,22 @@ const _: () = {
     assert!(offset_of!(DMA_ADAPTER_INFO, MinimumTransferUnit) == 0x14);
     assert!(size_of::<DMA_TRANSFER_INFO>() == 0x14);
     assert!(offset_of!(DMA_TRANSFER_INFO, LogicalPageCount) == 0x10);
+    assert!(size_of::<DMA_IOMMU_INTERFACE>() == 112);
+    assert!(offset_of!(DMA_IOMMU_INTERFACE, Version) == 0);
+    assert!(offset_of!(DMA_IOMMU_INTERFACE, CreateDomain) == 8);
+    assert!(offset_of!(DMA_IOMMU_INTERFACE, DeleteDomain) == 16);
+    assert!(offset_of!(DMA_IOMMU_INTERFACE, AttachDevice) == 24);
+    assert!(offset_of!(DMA_IOMMU_INTERFACE, DetachDevice) == 32);
+    assert!(offset_of!(DMA_IOMMU_INTERFACE, FlushDomain) == 40);
+    assert!(offset_of!(DMA_IOMMU_INTERFACE, FlushDomainByVaList) == 48);
+    assert!(offset_of!(DMA_IOMMU_INTERFACE, QueryInputMappings) == 56);
+    assert!(offset_of!(DMA_IOMMU_INTERFACE, MapLogicalRange) == 64);
+    assert!(offset_of!(DMA_IOMMU_INTERFACE, UnmapLogicalRange) == 72);
+    assert!(offset_of!(DMA_IOMMU_INTERFACE, MapIdentityRange) == 80);
+    assert!(offset_of!(DMA_IOMMU_INTERFACE, UnmapIdentityRange) == 88);
+    assert!(offset_of!(DMA_IOMMU_INTERFACE, SetDeviceFaultReporting) == 96);
+    assert!(offset_of!(DMA_IOMMU_INTERFACE, ConfigureDomain) == 104);
+    assert!(size_of::<DOMAIN_CONFIGURATION>() == 40);
+    assert!(offset_of!(DOMAIN_CONFIGURATION, Type) == 0);
+    assert!(offset_of!(DOMAIN_CONFIGURATION, Arm64) == 8);
 };

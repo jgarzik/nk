@@ -76,7 +76,7 @@ unsafe extern "C" fn rank_special_apc_kernel(
 /// `IopCompleteRequest`) until drop so a special APC cannot preempt and copy to
 /// user memory while `AddressSpace`/`HandleTable` is held.
 fn pushlock_apc_rank_test() -> Result<(), &'static str> {
-    let me = thread::current();
+    let me = thread::CurrentThread::current().ptr();
     RANK_APC_RAN.store(0, Ordering::Release);
     *RANK_APC_LOCK.lock() = 0;
     let mut apc_obj = core::mem::MaybeUninit::<KAPC>::zeroed();

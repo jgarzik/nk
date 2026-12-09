@@ -707,17 +707,26 @@ unsafe fn load_file_system(cdo: *mut DEVICE_OBJECT) -> NTSTATUS {
 
 /// Read the running thread's `ETHREAD.TopLevelIrp`.
 pub(crate) fn top_level_irp() -> *mut IRP {
-    let slot = kcore::thread::object_field::<*mut IRP>(kcore::thread::current(), TOP_LEVEL_IRP);
-    // SAFETY: a field of the running thread's block.
-    unsafe { slot.read() }
+    kcore::thread::with_running_thread(|t| {
+        let slot = kcore::thread::object_field::<*mut IRP>(
+            core::ptr::from_ref(t).cast_mut(),
+            TOP_LEVEL_IRP,
+        );
+        // SAFETY: a field of the running thread's block.
+        unsafe { slot.read() }
+    })
+    .unwrap_or(core::ptr::null_mut())
 }
 
 /// Set the running thread's `ETHREAD.TopLevelIrp` slot to a sentinel value
 /// (`0` or a `FSRTL_*_TOP_LEVEL_IRP` constant).
 pub(crate) fn set_top_level_irp(sentinel: usize) {
-    let slot = kcore::thread::object_field::<usize>(kcore::thread::current(), TOP_LEVEL_IRP);
-    // SAFETY: a field of the running thread's block.
-    unsafe { slot.write(sentinel) };
+    let _ = kcore::thread::with_running_thread(|t| {
+        let slot =
+            kcore::thread::object_field::<usize>(core::ptr::from_ref(t).cast_mut(), TOP_LEVEL_IRP);
+        // SAFETY: a field of the running thread's block.
+        unsafe { slot.write(sentinel) };
+    });
 }
 
 /// [`IoGetTopLevelIrp`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-iogettoplevelirp):
@@ -733,9 +742,14 @@ pub(crate) extern "C" fn IoGetTopLevelIrp() -> *mut IRP {
 /// Any value: the slot is the file system's to interpret.
 #[deprecated(note = "NT export shim; interior code must call `io::fs::set_top_level_irp`")]
 pub(crate) unsafe extern "C" fn IoSetTopLevelIrp(value: *mut IRP) {
-    let slot = kcore::thread::object_field::<*mut IRP>(kcore::thread::current(), TOP_LEVEL_IRP);
-    // SAFETY: a field of the running thread's block.
-    unsafe { slot.write(value) };
+    let _ = kcore::thread::with_running_thread(|t| {
+        let slot = kcore::thread::object_field::<*mut IRP>(
+            core::ptr::from_ref(t).cast_mut(),
+            TOP_LEVEL_IRP,
+        );
+        // SAFETY: a field of the running thread's block.
+        unsafe { slot.write(value) };
+    });
 }
 
 /// [`IoGetDeviceToVerify`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-iogetdevicetoverify):

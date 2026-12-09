@@ -1289,7 +1289,9 @@ pub(crate) unsafe fn reference_in(
     let mode = to_mode(rq);
     let current = match handle {
         CURRENT_THREAD => Some((
-            crate::kcore::thread::current().cast::<u8>(),
+            crate::kcore::thread::CurrentThread::current()
+                .ptr()
+                .cast::<u8>(),
             &raw const object::THREAD_TYPE,
         )),
         CURRENT_PROCESS => Some((
@@ -2304,7 +2306,7 @@ mod embedded_tests {
             looked += 1;
             let (status, found, information) = by_handle(CURRENT_THREAD, SYNCHRONIZE, USER_MODE);
             if status != STATUS_SUCCESS
-                || found != crate::kcore::thread::current().cast()
+                || found.addr() != crate::kcore::thread::current_id()
                 || information != [0, ALL_ACCESS]
             {
                 return Err("NtCurrentThread() is not a handle with every access");

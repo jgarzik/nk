@@ -16,7 +16,7 @@ impl unsafe NtGetEnvironmentVariableEx(*const u16, *const crate::hal::EfiGuid, *
 impl unsafe NtQueryEnvironmentVariableInfoEx(u32, *mut u64, *mut u64, *mut u64) -> nk_ntabi::status::NTSTATUS => hal::variables::NtQueryEnvironmentVariableInfoEx
 impl unsafe HalEnumerateEnvironmentVariablesEx(u32, *mut u8, *mut u32) -> nk_ntabi::status::NTSTATUS => hal::variables::HalEnumerateEnvironmentVariablesEx
 impl unsafe HalSetEnvironmentVariableEx(*const u16, *const crate::hal::EfiGuid, *const core::ffi::c_void, u32, u32) -> nk_ntabi::status::NTSTATUS => hal::variables::HalSetEnvironmentVariableEx
-impl safe_key IoGetIommuInterface(u32, *mut core::ffi::c_void) -> nk_ntabi::status::NTSTATUS => hal::dma::IoGetIommuInterface
+impl unsafe IoGetIommuInterface(u32, *mut core::ffi::c_void) -> nk_ntabi::status::NTSTATUS => hal::dma::IoGetIommuInterface
 partial safe_key x86BiosAllocateBuffer(*mut u32, *mut u16, *mut u16) -> nk_ntabi::status::NTSTATUS => hal::x86bios::x86BiosAllocateBuffer
 partial safe x86BiosFreeBuffer(u16, u16) -> nk_ntabi::status::NTSTATUS => hal::x86bios::x86BiosFreeBuffer
 partial safe_key x86BiosReadMemory(u16, u16, *mut core::ffi::c_void, u32) -> nk_ntabi::status::NTSTATUS => hal::x86bios::x86BiosReadMemory

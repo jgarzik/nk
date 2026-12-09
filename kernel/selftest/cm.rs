@@ -272,7 +272,7 @@ fn values() -> Result<(), &'static str> {
         // below.
         unsafe {
             crate::object::handle::ObOpenObjectByPointer(
-                crate::kcore::thread::current().cast(),
+                crate::kcore::thread::CurrentThread::current().ptr().cast(),
                 0x200,
                 core::ptr::null_mut(),
                 0,

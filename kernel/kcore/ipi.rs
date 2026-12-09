@@ -354,16 +354,16 @@ mod embedded_tests {
         const OLD: u64 = 0x1111_1111_1111_1111;
         const NEW: u64 = 0x2222_2222_2222_2222;
         let cpus = smp::online_count();
-        let frames = memory::alloc_frames(2).ok_or("no frames")?;
+        let frames = memory::OwnedFrames::alloc(2).ok_or("no frames")?;
         let va = map::alloc_va(1).ok_or("no address space")?;
-        let first_frame = memory::phys_to_virt(frames).cast::<u64>();
+        let first_frame = memory::phys_to_virt(frames.pa()).cast::<u64>();
         // SAFETY: first fresh frame in the direct map, uniquely owned by this test.
         unsafe { first_frame.write(OLD) };
-        let second_frame = memory::phys_to_virt(frames.saturating_add(4096)).cast::<u64>();
+        let second_frame = memory::phys_to_virt(frames.pa().saturating_add(4096)).cast::<u64>();
         // SAFETY: second fresh frame in the direct map, uniquely owned by this test.
         unsafe { second_frame.write(NEW) };
         let check = || {
-            map::map(va, frames, 1, Prot::RO).map_err(|_| "map failed")?;
+            map::map(va, frames.pa(), 1, Prot::RO).map_err(|_| "map failed")?;
             // Every processor now holds the translation.
             reset();
             call_all(read_page, crate::rt::usize_from_u64(va));
@@ -376,7 +376,8 @@ mod embedded_tests {
             // SAFETY: the test's own page; the other processors only read it
             // when asked, and are not asked meanwhile.
             unsafe { map::unmap(va, 1) };
-            map::map(va, frames.saturating_add(4096), 1, Prot::RO).map_err(|_| "remap failed")?;
+            map::map(va, frames.pa().saturating_add(4096), 1, Prot::RO)
+                .map_err(|_| "remap failed")?;
             call_all(read_page, crate::rt::usize_from_u64(va));
             if SLOT[..cpus]
                 .iter()
@@ -391,8 +392,7 @@ mod embedded_tests {
         unsafe { map::unmap(va, 1) };
         // SAFETY: `va` was allocated by `map::alloc_va(1)` and is now unmapped.
         unsafe { map::free_va(va, 1) };
-        // SAFETY: physical frames are unmapped and no longer referenced.
-        unsafe { memory::free_frames(frames, 2) };
+        drop(frames);
         verdict.map(|()| cpus)
     }
 

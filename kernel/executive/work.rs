@@ -631,7 +631,7 @@ mod embedded_tests {
     /// Called as a work routine with an item's index as its parameter.
     unsafe extern "C" fn count(parameter: *mut c_void) {
         if irql::current() != irql::PASSIVE_LEVEL
-            || thread::current().addr() == QUEUER.load(Ordering::Acquire)
+            || thread::current_id() == QUEUER.load(Ordering::Acquire)
         {
             WRONG.fetch_add(1, Ordering::Relaxed);
         }
@@ -679,7 +679,7 @@ mod embedded_tests {
         }
         DONE.store(0, Ordering::Relaxed);
         WRONG.store(0, Ordering::Relaxed);
-        QUEUER.store(thread::current().addr(), Ordering::Release);
+        QUEUER.store(thread::current_id(), Ordering::Release);
     }
 
     /// A work item's routine runs once, at PASSIVE_LEVEL, in another thread,
@@ -786,7 +786,7 @@ mod embedded_tests {
     /// Called as an I/O work routine.
     unsafe extern "C" fn io_routine(device: *mut DEVICE_OBJECT, context: *mut c_void) {
         if irql::current() != irql::PASSIVE_LEVEL
-            || thread::current().addr() == QUEUER.load(Ordering::Acquire)
+            || thread::current_id() == QUEUER.load(Ordering::Acquire)
         {
             WRONG.fetch_add(1, Ordering::Relaxed);
         }

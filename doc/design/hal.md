@@ -6,8 +6,8 @@ Part of NK's design ([DESIGN.md](../DESIGN.md)): the principles there apply.
 
 In Windows 10 19045, `hal.dll` is a forwarder shell into `ntoskrnl.exe`; NK serves both names from one image (`nkkrnl.exe`). `hal` mediates platform firmware, ACPI tables and fixed hardware registers, AML I/O port sandboxing, HAL dispatch tables (`HalDispatchTable`, `HalPrivateDispatchTable`, and the HAL ACPI table), interrupt-target queries, and UEFI runtime services (`GetVariable`/`SetVariable`, `ResetSystem`).
 
-- **Pure logic (`lib/acpi/`, `lib/hal/`):** ACPI table lookup (`lookup.rs`), FADT PM register-block decoding (`pm_registers.rs`), x86 ACPI device interrupt rules (`nk_hal::x86`).
-- **Kernel glue (`kernel/hal/`, `kernel/executive/firmware.rs`):** `dispatch.rs`, `acpi.rs`, `pm.rs`, `bus.rs`, `sysinfo.rs`, `target.rs`, `query.rs`, `platform.rs`, `firmware.rs`.
+- **Pure logic (`lib/acpi/`, `lib/hal/`):** ACPI table lookup (`lookup.rs`), FADT PM register-block decoding (`pm_registers.rs`), DMAR/IORT IOMMU table parsers (`dmar.rs`, `iort.rs`), x86 ACPI device interrupt rules (`nk_hal::x86`), and IOMMU core (`nk_hal::iommu`).
+- **Kernel glue (`kernel/hal/`, `kernel/executive/firmware.rs`):** `dispatch.rs`, `acpi.rs`, `pm.rs`, `bus.rs`, `sysinfo.rs`, `target.rs`, `query.rs`, `platform.rs`, `iommu.rs`, `firmware.rs`.
 
 ---
 
@@ -27,7 +27,7 @@ sequenceDiagram
     ACPI->>HAL: HalAcpiMachineStateInit(sleep_states) -> returns APIC (x64) / GICv3 (arm64) for _PIC
     ACPI->>HAL: HalQuerySystemInformation -> AML blocked I/O port list + PCI 0xCF8/0xCFC proxy handler
     ACPI->>HAL: HalAddInterruptRemapping (FADT SCI placement) & HalGetInterruptTargetInformation
-    PCI->>HAL: HalPciInterfaceRead/WriteConfig, HalGetMessageRoutingInfo, IOMMU query (STATUS_NOT_FOUND)
+    PCI->>HAL: HalPciInterfaceRead/WriteConfig, HalGetMessageRoutingInfo, IOMMU reserved-regions query (class 40)
 ```
 
 ---
@@ -66,4 +66,4 @@ sequenceDiagram
 ## Pointers
 
 - Pure logic: `lib/acpi/`, `lib/hal/`, `lib/ntabi/hal.rs`
-- Kernel implementation: `kernel/hal/` (`dispatch.rs`, `acpi.rs`, `pm.rs`, `bus.rs`, `sysinfo.rs`, `target.rs`, `query.rs`, `platform.rs`), `kernel/executive/firmware.rs`
+- Kernel implementation: `kernel/hal/` (`dispatch.rs`, `acpi.rs`, `pm.rs`, `bus.rs`, `sysinfo.rs`, `target.rs`, `query.rs`, `platform.rs`, `iommu.rs`), `kernel/executive/firmware.rs`

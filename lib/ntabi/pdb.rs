@@ -523,6 +523,11 @@ fn dma_structures_match_the_kernel() {
         FreeCommonBufferFromVector, FreeCommonBufferVector);
     same!(SCATTER_GATHER_LIST, "_SCATTER_GATHER_LIST": NumberOfElements, Reserved, Elements);
     same!(SCATTER_GATHER_ELEMENT, "_SCATTER_GATHER_ELEMENT": Address, Length, Reserved);
+    same!(DMA_IOMMU_INTERFACE, "_DMA_IOMMU_INTERFACE":
+        Version, CreateDomain, DeleteDomain, AttachDevice, DetachDevice, FlushDomain,
+        FlushDomainByVaList, QueryInputMappings, MapLogicalRange, UnmapLogicalRange,
+        MapIdentityRange, UnmapIdentityRange, SetDeviceFaultReporting, ConfigureDomain);
+    same!(DOMAIN_CONFIGURATION, "_DOMAIN_CONFIGURATION": Type, Arm64);
     // The two info structures are a version and a union; NK declares
     // the union's largest member in line.
     let info = types

@@ -104,10 +104,10 @@ static AREAS: [AtomicPtr<CpuArea>; MAX_CPUS] =
 /// be started. `false` if memory ran out.
 pub(crate) fn prepare(number: usize) -> bool {
     let pages = size_of::<CpuArea>().div_ceil(memory::PAGE_SIZE);
-    let Some(frames) = memory::alloc_frames(pages) else {
+    let Some(frames) = memory::OwnedFrames::alloc(pages) else {
         return false;
     };
-    let area = memory::phys_to_virt(frames).cast::<CpuArea>();
+    let area = memory::phys_to_virt(frames.pa()).cast::<CpuArea>();
     let generic_slot = area
         .wrapping_byte_add(offset_of!(CpuArea, generic))
         .cast::<PerCpu>();
@@ -115,6 +115,7 @@ pub(crate) fn prepare(number: usize) -> bool {
     // nothing else references. Zero is a valid value for every other
     // field.
     unsafe { generic_slot.write(PerCpu::new()) };
+    let _ = frames.into_pa();
     AREAS[number].store(area, Ordering::Release);
     true
 }

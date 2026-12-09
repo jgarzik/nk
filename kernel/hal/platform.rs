@@ -153,6 +153,20 @@ fn copy_table(span: nk_acpi::TableRef) -> Option<alloc::vec::Vec<u8>> {
     .try_to_vec()
 }
 
+/// Map a validated ACPI-described hardware MMIO register block (such as FADT
+/// PM registers, VT-d `DRHD` units, or ARM `SMMUv3` blocks) uncached RW+NX.
+pub(crate) fn map_acpi_mmio(pa: memory::Pa, bytes: usize) -> Option<memory::io::IoMapping> {
+    let protection = nk_memory::protect::Protection {
+        access: true,
+        write: true,
+        exec: false,
+        cache: nk_memory::pt::Cache::Uncached,
+    };
+    // SAFETY: `pa` was validated from a checksummed firmware ACPI table and
+    // `IoMapping::map_device` refuses RAM ranges.
+    unsafe { memory::io::IoMapping::map_device(pa, bytes, protection) }
+}
+
 /// Machine-wide reserved physical `(start, length)` ranges collected from UEFI
 /// and ACPI tables to seed PnP resource arbitration.
 pub(crate) struct ReservedPhysicalRanges {
@@ -194,6 +208,20 @@ pub(crate) fn reserved_physical_ranges() -> ReservedPhysicalRanges {
         &p.controllers,
         &p.firmware,
     ));
+    if let Some(dmar_bytes) = acpi_table(b"DMAR", None, None)
+        && let Some(dmar) = nk_acpi::dmar::parse_dmar(&dmar_bytes)
+    {
+        for drhd in dmar.drhds() {
+            mmio.push((drhd.register_base, memory::PAGE_SIZE as u64));
+        }
+    }
+    if let Some(iort_bytes) = acpi_table(b"IORT", None, None)
+        && let Some(iort) = nk_acpi::iort::parse_iort(&iort_bytes)
+    {
+        for smmu in iort.smmuv3_nodes() {
+            mmio.push((smmu.base_address, 0x20000));
+        }
+    }
     ReservedPhysicalRanges { ram, mmio }
 }
 

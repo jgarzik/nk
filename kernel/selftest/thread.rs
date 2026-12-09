@@ -217,7 +217,7 @@ use crate::arch;
 use crate::kcore::thread::{
     ANYWHERE, CurrentThread, KeRevertToUserGroupAffinityThread, KeSetPriorityThread,
     KeSetSystemGroupAffinityThread, NORMAL_PRIORITY, Thread, active_stack_bounds, count, create,
-    create_referenced, create_unstarted, current, current_quantum, queued_on_processor,
+    create_referenced, create_unstarted, current_quantum, queued_on_processor,
     raise_ready_selftest, reconsider_selftest, settle, settle_within, switches_here, yield_now,
 };
 use crate::kcore::{irql, pcr};
@@ -409,7 +409,7 @@ pub(super) fn set_priority_test() -> Result<(), &'static str> {
     let before = count();
     TRACE.store(0, Ordering::Relaxed);
     let me = pcr::current_processor() as usize;
-    let this = current();
+    let this = CurrentThread::current().ptr();
     // SAFETY: the calling thread, here and below.
     let was = unsafe { KeSetPriorityThread(this, 16) };
     // Created below this thread, neither runs yet.
@@ -543,13 +543,18 @@ pub(super) fn set_other_priority_test() -> Result<u32, &'static str> {
             // A clock tick landed inside the preemption window; drop below the
             // driver so it loops and retries cleanly.
             // SAFETY: the calling thread is live.
-            unsafe { KeSetPriorityThread(current(), i32::from(NORMAL_PRIORITY + 1)) };
+            unsafe {
+                KeSetPriorityThread(
+                    CurrentThread::current().ptr(),
+                    i32::from(NORMAL_PRIORITY + 1),
+                )
+            };
         }
     }
     QUANTUM_AFTER.store(0, Ordering::Release);
     // SAFETY: static storage nothing waits on (SynchronizationEvent = 1).
     unsafe { wait::init_event_raw(OTHER.ptr(), crate::kcore::EventKind::Synchronization, false) };
-    let saved_prio = set(current(), NORMAL_PRIORITY + 2);
+    let saved_prio = set(CurrentThread::current().ptr(), NORMAL_PRIORITY + 2);
     let refilled = create_referenced(spend_then_signal, 0, NORMAL_PRIORITY + 1, 1 << me)?;
     for _ in 0..8 {
         // SAFETY: `OTHER` is an initialised static event.
@@ -560,7 +565,7 @@ pub(super) fn set_other_priority_test() -> Result<u32, &'static str> {
             break;
         }
     }
-    set(current(), saved_prio as u8);
+    set(CurrentThread::current().ptr(), saved_prio as u8);
 
     // Running on another processor with a lesser thread ready behind
     // it: lowered below that one, it gives way there.
@@ -1337,7 +1342,7 @@ pub(super) fn steal_behind_test() -> Result<u32, &'static str> {
 /// is the one it is running on. Returns the checks made.
 pub(super) fn identity_test() -> Result<u64, &'static str> {
     fn check(me: *mut Thread) {
-        if current() != me || irql::current() != irql::PASSIVE_LEVEL {
+        if CurrentThread::current().ptr() != me || irql::current() != irql::PASSIVE_LEVEL {
             WRONG.fetch_add(1, Ordering::Relaxed);
         }
         // At DISPATCH_LEVEL the thread cannot move: what the
@@ -1363,7 +1368,7 @@ pub(super) fn identity_test() -> Result<u64, &'static str> {
             .map(|n| n as u32)
     }
     fn spinner(_: usize) {
-        let me = current();
+        let me = CurrentThread::current().ptr();
         let mut checks = 0u64;
         let until = crate::kcore::time::interrupt_time() + 6_000_000;
         while crate::kcore::time::interrupt_time() < until {
@@ -1375,7 +1380,7 @@ pub(super) fn identity_test() -> Result<u64, &'static str> {
         SPINS[0].fetch_add(checks, Ordering::Relaxed);
     }
     fn sleeper(_: usize) {
-        let me = current();
+        let me = CurrentThread::current().ptr();
         let until = crate::kcore::time::interrupt_time() + 6_000_000;
         while crate::kcore::time::interrupt_time() < until {
             // SAFETY: no object is involved.

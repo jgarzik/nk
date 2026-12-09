@@ -955,7 +955,7 @@ pub(crate) fn terminate_other_threads(
         return true;
     }
     let pid = proc.pid();
-    let me = thread::current();
+    let me = thread::CurrentThread::current().ptr();
     let threads = super::cid::snapshot_process_threads(pid);
     for th_ref in &threads {
         if th_ref.as_ptr() != me {

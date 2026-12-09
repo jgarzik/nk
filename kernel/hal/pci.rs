@@ -457,7 +457,10 @@ pub(super) fn aml_port_access(
 /// `offset`. Returns how many were read: fewer than asked where the
 /// space ends, none for a bus that does not exist. A function that is
 /// not there reads as all ones, as the bus itself answers.
-#[cfg(feature = "selftest")]
+#[allow(
+    dead_code,
+    reason = "used by x86-64 VT-d bridge scope resolution and selftests"
+)]
 pub(crate) fn read(function: Function, offset: u32, buffer: &mut [u8]) -> usize {
     let mut state = CONFIG.lock();
     let space = state.space(function);

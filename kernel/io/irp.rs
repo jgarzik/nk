@@ -608,7 +608,7 @@ impl<'a> DrvIrp<'a> {
 
     /// Bind this IRP to the current thread and its active APC environment.
     pub(crate) fn bind_current_thread(&self) {
-        let me = kcore::thread::current();
+        let me = kcore::thread::CurrentThread::current().ptr();
         let thread_slot = self.field::<PVOID>(core::mem::offset_of!(IRP, Thread));
         // SAFETY: `self.raw` is live; `me` is the current running thread.
         unsafe { thread_slot.write(me.cast()) };
@@ -2766,7 +2766,7 @@ fn finish(irp: CompletingIrp, priority_boost: i8) {
     let same_thread_blocked = !at_dispatch
         && !thread.is_null()
         && pending_returned == 0
-        && thread == kcore::thread::current()
+        && thread.addr() == kcore::thread::current_id()
         && {
             if irql == nk_ntabi::pcr::APC_LEVEL {
                 true
@@ -2847,7 +2847,7 @@ fn finish(irp: CompletingIrp, priority_boost: i8) {
 /// # Safety
 /// `irp` is a live IRP.
 pub(crate) unsafe fn bind_current_thread(irp: *mut IRP) {
-    let me = kcore::thread::current();
+    let me = kcore::thread::CurrentThread::current().ptr();
     // SAFETY: `irp` is a live IRP per caller contract.
     unsafe { (*irp).Thread = me.cast() };
     // SAFETY: `me` is the live current running thread.

@@ -533,7 +533,7 @@ pub(crate) unsafe extern "C" fn SeImpersonateClientEx(
         qos.EffectiveOnly != 0
     };
     let thread = if server_thread.is_null() {
-        thread::current()
+        thread::CurrentThread::current().ptr()
     } else {
         server_thread
     };
@@ -741,7 +741,7 @@ pub(crate) fn open_thread_token_ex(
     handle_attributes: u32,
     token_handle: crate::syscall::capture::UserOut<'_, nk_ntabi::ob::Handle>,
 ) -> NtResult {
-    let me = thread::current();
+    let me = thread::CurrentThread::current().ptr();
     let suspended = (open_as_self != 0).then(SuspendedImpersonation::suspend_current);
     let thread =
         handle::lookup_any::<Thread, crate::kcore::thread::ThreadQueryAny>(thread_handle, rq)?;

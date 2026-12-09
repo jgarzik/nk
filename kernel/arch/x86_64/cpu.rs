@@ -171,10 +171,10 @@ static AREAS: [AtomicPtr<CpuArea>; MAX_CPUS] =
 /// be started. `false` if memory ran out.
 pub(crate) fn prepare(number: usize) -> bool {
     let pages = size_of::<CpuArea>().div_ceil(memory::PAGE_SIZE);
-    let Some(frames) = memory::alloc_frames(pages) else {
+    let Some(frames) = memory::OwnedFrames::alloc(pages) else {
         return false;
     };
-    let area = memory::phys_to_virt(frames).cast::<CpuArea>();
+    let area = memory::phys_to_virt(frames.pa()).cast::<CpuArea>();
     let private_slot = area
         .wrapping_byte_add(offset_of!(CpuArea, private))
         .cast::<Private>();
@@ -194,6 +194,7 @@ pub(crate) fn prepare(number: usize) -> bool {
     // SAFETY: `io_map_slot` points to the unaligned `tss.io_map_base` field of
     // this newly allocated, exclusively owned `CpuArea`.
     unsafe { io_map_slot.write_unaligned(TSS_IO_MAP_BASE) };
+    let _ = frames.into_pa();
     AREAS[number].store(area, Ordering::Release);
     true
 }

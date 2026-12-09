@@ -129,7 +129,7 @@ impl NotifySyncGuard {
     /// `sync` is an initialized `REAL_NOTIFY_SYNC` pointer; IRQL <= `APC_LEVEL`.
     unsafe fn acquire(sync: *mut c_void) -> Self {
         let s = sync.cast::<Sync>();
-        let me = thread::current();
+        let me = thread::CurrentThread::current().ptr();
         let owner_ptr = s
             .wrapping_byte_add(core::mem::offset_of!(Sync, owner))
             .cast::<*mut Thread>();

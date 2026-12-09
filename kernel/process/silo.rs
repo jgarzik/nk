@@ -52,9 +52,14 @@ fn no_such_silo(routine: &str, silo: *mut c_void) -> ! {
     ))
 }
 
+/// The calling thread's `ETHREAD.Silo` (only in thread context).
+fn attached_for(cur: &thread::CurrentThread) -> *mut *mut c_void {
+    thread::object_field(cur.ptr(), thread_layout::SILO)
+}
+
 /// The calling thread's `ETHREAD.Silo`.
 fn attached() -> *mut *mut c_void {
-    thread::object_field(thread::current(), thread_layout::SILO)
+    attached_for(&thread::CurrentThread::current())
 }
 
 /// [`PsAttachSiloToCurrentThread`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-psattachsilotocurrentthread):
@@ -84,12 +89,10 @@ pub(crate) unsafe extern "C" fn PsDetachSiloFromCurrentThread(previous: *mut c_v
 
 /// The calling thread's owning process's `EPROCESS.ServerSilo` (always null on
 /// NK). Anything else there is not NK's doing.
-fn process_server_silo(routine: &str) -> *mut c_void {
-    let proc_slot = thread::object_field::<*mut super::process::Process>(
-        thread::current(),
-        thread_layout::PROCESS,
-    );
-    // SAFETY: `thread::current()` is the running thread; read its owning `Process` pointer.
+fn process_server_silo(cur: &thread::CurrentThread, routine: &str) -> *mut c_void {
+    let proc_slot =
+        thread::object_field::<*mut super::process::Process>(cur.ptr(), thread_layout::PROCESS);
+    // SAFETY: `cur` is the running thread; read its owning `Process` pointer.
     let proc_ptr = unsafe { proc_slot.read() };
     // SAFETY: the running thread's owning `Process` is live (`SafeBody`).
     let found = unsafe { &*proc_ptr }.server_silo();
@@ -102,11 +105,14 @@ fn process_server_silo(routine: &str) -> *mut c_void {
 /// [`PsGetCurrentSilo`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-psgetcurrentsilo):
 /// the silo the calling thread is attached to, or else the silo of its
 /// process's job. The System process is in no job, so that is the host
-/// silo: null.
+/// silo: null. Outside thread context (DPC/ISR), Windows returns null.
 /// Return the current thread's active silo (null for the host silo).
 pub(crate) fn current_silo() -> *mut c_void {
-    // SAFETY: as in `PsAttachSiloToCurrentThread`.
-    let silo = unsafe { attached().read() };
+    let Some(cur) = thread::CurrentThread::get() else {
+        return core::ptr::null_mut();
+    };
+    // SAFETY: `cur` is the running thread; its `Silo` slot is thread-local.
+    let silo = unsafe { attached_for(&cur).read() };
     if silo.addr() != THREAD_NOT_ATTACHED {
         return silo;
     }
@@ -128,10 +134,13 @@ pub(crate) extern "C" fn PsGetCurrentSilo() -> *mut c_void {
 /// null from an interrupt or a DPC routine, where the thread is
 /// anybody's; that is the answer here in any case.
 pub(crate) extern "C" fn PsGetCurrentServerSilo() -> *mut c_void {
-    // SAFETY: as in `PsAttachSiloToCurrentThread`.
-    let silo = unsafe { attached().read() };
+    let Some(cur) = thread::CurrentThread::get() else {
+        return core::ptr::null_mut();
+    };
+    // SAFETY: `cur` is the running thread; its `Silo` slot is thread-local.
+    let silo = unsafe { attached_for(&cur).read() };
     if silo.addr() == THREAD_NOT_ATTACHED {
-        return process_server_silo("PsGetCurrentServerSilo");
+        return process_server_silo(&cur, "PsGetCurrentServerSilo");
     }
     if !silo.is_null() {
         no_such_silo("PsGetCurrentServerSilo", silo);
@@ -816,7 +825,7 @@ mod embedded_tests {
         let starter = STARTER.load(Ordering::Acquire);
         if !silo.is_null()
             || crate::kcore::irql::current() != crate::kcore::irql::PASSIVE_LEVEL
-            || (!starter.is_null() && thread::current() != starter)
+            || (!starter.is_null() && starter.addr() != thread::current_id())
             || !mutex::apcs_disabled()
             || PsGetCurrentSilo() != silo
         {
@@ -1088,7 +1097,7 @@ mod embedded_tests {
         let empty = nk_ntabi::io::UNICODE_STRING { Length: 0, ..name };
         WRONG.store(0, Ordering::Relaxed);
         CREATE_STATUS.store(0, Ordering::Release);
-        STARTER.store(thread::current(), Ordering::Release);
+        STARTER.store(thread::CurrentThread::current().ptr(), Ordering::Release);
         let before = counts();
         let since = || {
             let now = counts();

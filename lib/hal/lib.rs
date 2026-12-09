@@ -17,6 +17,7 @@ pub mod arm;
 pub mod description;
 pub mod dma;
 pub mod interrupt;
+pub mod iommu;
 pub mod pci;
 pub mod variables;
 pub mod x86;

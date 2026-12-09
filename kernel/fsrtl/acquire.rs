@@ -94,7 +94,7 @@ unsafe fn unwind_acquire(context: *mut c_void) {
             unsafe {
                 crate::executive::resource::release_for_thread(
                     undo.resource,
-                    crate::kcore::thread::current() as usize,
+                    crate::kcore::thread::current_id(),
                 );
             }
         }
@@ -297,7 +297,7 @@ unsafe fn give_for_flush(header: *mut FSRTL_COMMON_FCB_HEADER) {
     if header.is_null() {
         return;
     }
-    let me = crate::kcore::thread::current() as usize;
+    let me = crate::kcore::thread::current_id();
     // SAFETY: `header` is a non-null live `FSRTL_COMMON_FCB_HEADER`.
     let paging = unsafe { (*header).PagingIoResource };
     if !paging.is_null() {
@@ -343,7 +343,7 @@ unsafe fn give_exclusive(header: *mut FSRTL_COMMON_FCB_HEADER) {
         unsafe {
             crate::executive::resource::release_for_thread(
                 resource,
-                crate::kcore::thread::current() as usize,
+                crate::kcore::thread::current_id(),
             );
         }
     }
@@ -715,7 +715,7 @@ impl Drop for ModWriteAcquired {
                     unsafe {
                         crate::executive::resource::release_for_thread(
                             resource,
-                            crate::kcore::thread::current() as usize,
+                            crate::kcore::thread::current_id(),
                         );
                     }
                 }

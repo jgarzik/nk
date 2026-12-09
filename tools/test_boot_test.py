@@ -158,6 +158,12 @@ class Devices(unittest.TestCase):
             boot_test.disk_devices("aarch64", "nvme")
         with self.assertRaises(ValueError):
             boot_test.extra_devices("x86_64", usb_kbd=True)
+
+    def test_iommu_emits_expected_qemu_args(self):
+        x64 = boot_test.qemu_command("x86_64", 2, False, iommu=True)
+        self.assertIn("intel-iommu,intremap=off", x64)
+        arm = boot_test.qemu_command("aarch64", 2, False, iommu=True)
+        self.assertIn("virt,gic-version=3,iommu=smmuv3", arm)
         with self.assertRaises(ValueError):
             boot_test.extra_devices("aarch64", nic="e1000")
 

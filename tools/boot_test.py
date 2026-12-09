@@ -252,20 +252,24 @@ def _x86_cpu_args(tcg_no_smap=False):
 
 
 def qemu_command(arch, smp, interactive, disk=None, usb=None, usb_kbd=False, serial2=False,
-                 nic=None, memory=None, no_i8042=False, vga=None, tcg_no_smap=False):
+                 nic=None, memory=None, no_i8042=False, vga=None, tcg_no_smap=False,
+                 iommu=False):
     """The command line. Paths are relative to the scenario directory, where
     QEMU is started, so the QMP socket path stays short."""
     code, _ = FIRMWARE[arch]
     if arch == "x86_64":
         machine = "q35,i8042=off" if no_i8042 else "q35"
         cmd = ["qemu-system-x86_64", "-machine", machine] + _x86_cpu_args(tcg_no_smap)
+        if iommu:
+            cmd += ["-device", "intel-iommu,intremap=off"]
     else:
         if no_i8042:
             raise ValueError("no_i8042 is supported on x86_64 only")
         # gic-version=3 and ACPI are what Windows on arm64 expects of the
         # `virt` machine. Use KVM when running natively on a KVM-capable arm64
         # host; otherwise fall back to TCG neoverse-n1 emulation.
-        cmd = ["qemu-system-aarch64", "-machine", "virt,gic-version=3"]
+        machine = "virt,gic-version=3,iommu=smmuv3" if iommu else "virt,gic-version=3"
+        cmd = ["qemu-system-aarch64", "-machine", machine]
         cmd += ["-enable-kvm", "-cpu", "host"] if kvm_usable("aarch64") else ["-cpu", "neoverse-n1"]
     cmd += [
         "-m", memory or MEM, "-smp", str(smp),
@@ -1458,7 +1462,8 @@ def handle_qmp_marker(session, line, errors, actions, directory=None, console_no
 
 def boot(arch, smp, directory, interactive, disk=None, usb=None, usb_kbd=False,
          serial2=False, hotplug=False, nic=None, net_peer=None, memory=None,
-         no_i8042=False, vga=None, console_nonce=None, tcg_no_smap=False):
+         no_i8042=False, vga=None, console_nonce=None, tcg_no_smap=False,
+         iommu=False):
     """Run QEMU in `directory` (which holds esp.img, vars.fd and, for a
     scenario with a disk, data.img). Returns
     (timed_out, marks, host_errors)."""
@@ -1473,7 +1478,8 @@ def boot(arch, smp, directory, interactive, disk=None, usb=None, usb_kbd=False,
     qmp_actions = []
     cmd = qemu_command(arch, smp, interactive, disk=disk, usb=usb,
                        usb_kbd=usb_kbd, serial2=serial2, nic=nic, memory=memory,
-                       no_i8042=no_i8042, vga=vga, tcg_no_smap=tcg_no_smap)
+                       no_i8042=no_i8042, vga=vga, tcg_no_smap=tcg_no_smap,
+                       iommu=iommu)
     try:
         if interactive:
             proc = subprocess.Popen(cmd, cwd=directory)
@@ -2129,13 +2135,14 @@ def run_scenario(name, sc, image=None, interactive=False, bless=False, instance=
         no_i8042 = bool(sc.get("no_i8042", False))
         vga = sc.get("vga")
         tcg_no_smap = bool(sc.get("tcg_no_smap", False))
+        iommu = bool(sc.get("iommu", False))
         console_nonce = secrets.token_hex(3).upper() if sc.get("disk_expect") == "win32-console" else None
         timed_out, marks, host_errors = boot(
             arch, smp_of(sc), directory, interactive, disk=disk,
             usb=usb, usb_kbd=usb_kbd, serial2=serial2, hotplug=hotplug,
             nic=nic, net_peer=net_peer, memory=memory,
             no_i8042=no_i8042, vga=vga, console_nonce=console_nonce,
-            tcg_no_smap=tcg_no_smap,
+            tcg_no_smap=tcg_no_smap, iommu=iommu,
         )
         if interactive:
             passed = True
@@ -2158,7 +2165,7 @@ def run_scenario(name, sc, image=None, interactive=False, bless=False, instance=
                 usb=usb, usb_kbd=usb_kbd, serial2=serial2, hotplug=hotplug,
                 nic=nic, net_peer=net_peer, memory=memory,
                 no_i8042=no_i8042, vga=vga, console_nonce=console_nonce,
-                tcg_no_smap=tcg_no_smap,
+                tcg_no_smap=tcg_no_smap, iommu=iommu,
             )
             text = (directory / "serial.log").read_text(errors="replace")
         if "cmdline2" in sc and not image:
@@ -2201,7 +2208,7 @@ def run_scenario(name, sc, image=None, interactive=False, bless=False, instance=
                 usb=usb, usb_kbd=usb_kbd, serial2=serial2, hotplug=hotplug,
                 nic=nic, net_peer=net_peer, memory=memory,
                 no_i8042=no_i8042, vga=vga, console_nonce=console_nonce,
-                tcg_no_smap=tcg_no_smap,
+                tcg_no_smap=tcg_no_smap, iommu=iommu,
             )
             text = (directory / "serial.log").read_text(errors="replace")
             if judge.firmware_hung(text, timed_out):
@@ -2215,7 +2222,7 @@ def run_scenario(name, sc, image=None, interactive=False, bless=False, instance=
                     usb=usb, usb_kbd=usb_kbd, serial2=serial2, hotplug=hotplug,
                     nic=nic, net_peer=net_peer, memory=memory,
                     no_i8042=no_i8042, vga=vga, console_nonce=console_nonce,
-                    tcg_no_smap=tcg_no_smap,
+                    tcg_no_smap=tcg_no_smap, iommu=iommu,
                 )
                 text = (directory / "serial.log").read_text(errors="replace")
         log = judge.Log(text)

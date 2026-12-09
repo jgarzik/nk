@@ -230,9 +230,8 @@ pub(crate) fn init(info: &BootInfo) -> Result<(), &'static str> {
     pfn::init(bitmap, layout.nframes)
 }
 
-/// Allocate `count` contiguous, zeroed frames. Returns the physical address.
-pub(crate) fn alloc_frames(count: usize) -> Option<Pa> {
-    let pfn = pfn::take(&mut pfn::lock(), PageCount::from_usize(count), None)?;
+fn alloc_frames_opt(count: usize, within: Option<&Within>) -> Option<Pa> {
+    let pfn = pfn::take(&mut pfn::lock(), PageCount::from_usize(count), within)?;
     let pa = pfn.pa();
     // SAFETY: the allocator just gave us exclusive ownership of these
     // frames, and the direct map covers all RAM.
@@ -240,14 +239,15 @@ pub(crate) fn alloc_frames(count: usize) -> Option<Pa> {
     Some(pa)
 }
 
+/// Allocate `count` contiguous, zeroed frames. Returns the physical address.
+pub(in crate::memory) fn alloc_frames(count: usize) -> Option<Pa> {
+    alloc_frames_opt(count, None)
+}
+
 /// Allocate `count` contiguous, zeroed frames where `within` allows.
 /// Returns the physical address.
-pub(crate) fn alloc_frames_within(count: usize, within: &Within) -> Option<Pa> {
-    let pfn = pfn::take(&mut pfn::lock(), PageCount::from_usize(count), Some(within))?;
-    let pa = pfn.pa();
-    // SAFETY: as in `alloc_frames`.
-    unsafe { core::ptr::write_bytes(phys_to_virt(pa), 0, count * PAGE_SIZE) };
-    Some(pa)
+pub(in crate::memory) fn alloc_frames_within(count: usize, within: &Within) -> Option<Pa> {
+    alloc_frames_opt(count, Some(within))
 }
 
 /// Whether the `bytes` bytes of physical memory at `pa` are all RAM, of
@@ -283,7 +283,7 @@ pub(crate) fn direct_map_bytes() -> u64 {
 /// `[pa, pa + count * PAGE_SIZE)` must be a live allocation from
 /// [`alloc_frames`] or [`alloc_frames_within`] with no remaining references,
 /// page-table mappings, or DMA accesses.
-pub(crate) unsafe fn free_frames(pa: Pa, count: usize) {
+pub(in crate::memory) unsafe fn free_frames(pa: Pa, count: usize) {
     pfn::give_back(&mut pfn::lock(), pa.pfn(), PageCount::from_usize(count));
 }
 
@@ -292,6 +292,12 @@ pub(crate) unsafe fn free_frames(pa: Pa, count: usize) {
 /// Automatically returns the frame to the PFN database on [`Drop`] unless
 /// transferred via [`Self::into_pa`] when installed into a page table,
 /// prototype PTE, or driver structure.
+///
+/// # Invariants
+/// - `self.pa` is page-aligned and names a single live physical frame allocated
+///   by [`alloc_frames`] or [`alloc_frames_within`].
+/// - `self` uniquely owns the frame; when `self` drops, no references,
+///   page-table mappings, or active DMA accesses remain to `self.pa`.
 #[must_use = "dropping an OwnedFrame immediately frees the physical frame"]
 pub(crate) struct OwnedFrame {
     pa: Pa,
@@ -320,6 +326,22 @@ impl OwnedFrame {
         self.pa.pfn()
     }
 
+    /// Read the 64-bit word at `index` (`0..512`) inside this owned frame via
+    /// volatile access (suitable for hardware page tables and descriptor rings).
+    #[inline]
+    pub(crate) fn read_u64(&self, index: usize) -> u64 {
+        assert!(index < PAGE_SIZE / 8, "OwnedFrame::read_u64 out of bounds");
+        read_direct_u64(self.pa, index)
+    }
+
+    /// Write the 64-bit word at `index` (`0..512`) inside this owned frame via
+    /// volatile access (suitable for hardware page tables and descriptor rings).
+    #[inline]
+    pub(crate) fn write_u64(&mut self, index: usize, value: u64) {
+        assert!(index < PAGE_SIZE / 8, "OwnedFrame::write_u64 out of bounds");
+        write_direct_u64(self.pa, index, value);
+    }
+
     /// Disarm the guard and transfer ownership of the physical address.
     #[inline]
     pub(crate) fn into_pa(self) -> Pa {
@@ -336,10 +358,17 @@ impl Drop for OwnedFrame {
 }
 
 /// Uniquely owned contiguous run of zeroed physical frames allocated from
-/// [`alloc_frames`].
+/// [`alloc_frames`] or [`alloc_frames_within`].
 ///
 /// Automatically returns the run to the PFN database on [`Drop`] unless
 /// transferred via [`Self::into_pa`].
+///
+/// # Invariants
+/// - `self.pa` is page-aligned and `[self.pa, self.pa + self.count * PAGE_SIZE)`
+///   is a contiguous run of `self.count` live physical frames allocated by
+///   [`alloc_frames`] or [`alloc_frames_within`].
+/// - `self` uniquely owns the run; when `self` drops, no references,
+///   page-table mappings, or active DMA accesses remain to any frame in the run.
 #[must_use = "dropping an OwnedFrames immediately frees the physical frames"]
 pub(crate) struct OwnedFrames {
     pa: Pa,
@@ -352,10 +381,52 @@ impl OwnedFrames {
         alloc_frames(count).map(|pa| Self { pa, count })
     }
 
+    /// Allocate `count` contiguous zeroed physical frames within `within`.
+    pub(crate) fn alloc_within(count: usize, within: &Within) -> Option<Self> {
+        alloc_frames_within(count, within).map(|pa| Self { pa, count })
+    }
+
+    /// Adopt ownership of a contiguous run of `count` live physical frames
+    /// previously transferred out via [`Self::into_pa`].
+    ///
+    /// # Safety
+    /// `[pa, pa + count * PAGE_SIZE)` must be a live contiguous allocation from
+    /// the PFN allocator that is now uniquely owned by the caller, with no
+    /// remaining references, page-table mappings, or DMA accesses when the
+    /// returned `OwnedFrames` drops.
+    #[inline]
+    pub(crate) unsafe fn adopt(pa: Pa, count: usize) -> Self {
+        Self { pa, count }
+    }
+
     /// Page-aligned physical address of the first frame in the run.
     #[inline]
     pub(crate) const fn pa(&self) -> Pa {
         self.pa
+    }
+
+    /// Read the 64-bit word at `index` (`0..self.count * 512`) inside this
+    /// owned frame run via volatile access.
+    #[inline]
+    #[allow(dead_code)] // Used by arm64 SMMUv3 stream table / queues.
+    pub(crate) fn read_u64(&self, index: usize) -> u64 {
+        assert!(
+            index < self.count * (PAGE_SIZE / 8),
+            "OwnedFrames::read_u64 out of bounds"
+        );
+        read_direct_u64(self.pa, index)
+    }
+
+    /// Write the 64-bit word at `index` (`0..self.count * 512`) inside this
+    /// owned frame run via volatile access.
+    #[inline]
+    #[allow(dead_code)] // Used by arm64 SMMUv3 stream table / queues.
+    pub(crate) fn write_u64(&mut self, index: usize, value: u64) {
+        assert!(
+            index < self.count * (PAGE_SIZE / 8),
+            "OwnedFrames::write_u64 out of bounds"
+        );
+        write_direct_u64(self.pa, index, value);
     }
 
     /// Disarm the guard and transfer ownership of the run's physical address.
@@ -371,6 +442,20 @@ impl Drop for OwnedFrames {
         // SAFETY: `self` uniquely owns this live frame run from `alloc_frames`.
         unsafe { free_frames(self.pa, self.count) };
     }
+}
+
+#[inline]
+fn read_direct_u64(base: Pa, index: usize) -> u64 {
+    let slot = phys_to_virt(base).cast::<u64>().wrapping_add(index);
+    // SAFETY: caller bounds-checked `index` against its exclusively owned direct-mapped frame run.
+    unsafe { slot.read_volatile() }
+}
+
+#[inline]
+fn write_direct_u64(base: Pa, index: usize, value: u64) {
+    let slot = phys_to_virt(base).cast::<u64>().wrapping_add(index);
+    // SAFETY: caller bounds-checked `index` against its exclusively owned direct-mapped frame run.
+    unsafe { slot.write_volatile(value) };
 }
 
 /// RAII TLB shootdown accumulator over a contiguous bounding range `[lo, hi)`.

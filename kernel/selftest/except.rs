@@ -871,12 +871,10 @@ fn smap_context_switch_test() -> Result<(), &'static str> {
     if user_access_enabled() {
         return Err("NK kernel code ran with SMAP/PAN user access enabled");
     }
-    let Some(frame) = crate::memory::alloc_frames(1) else {
-        return Err("smap_context_switch_test: alloc_frames failed");
+    let Some(frame) = crate::memory::OwnedFrame::alloc() else {
+        return Err("smap_context_switch_test: OwnedFrame::alloc failed");
     };
-    if crate::memory::map::map(VA, frame, 1, nk_memory::pt::Prot::USER_RW).is_err() {
-        // SAFETY: unmapped frame.
-        unsafe { crate::memory::free_frames(frame, 1) };
+    if crate::memory::map::map(VA, frame.pa(), 1, nk_memory::pt::Prot::USER_RW).is_err() {
         return Err("smap_context_switch_test: map USER_RW failed");
     }
     let res = (|| -> Result<(), &'static str> {
@@ -948,8 +946,8 @@ fn smap_context_switch_test() -> Result<(), &'static str> {
     // SAFETY: test page is no longer accessed.
     unsafe {
         crate::memory::map::unmap(VA, 1);
-        crate::memory::free_frames(frame, 1);
     }
+    drop(frame);
     res
 }
 

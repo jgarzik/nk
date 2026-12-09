@@ -1132,7 +1132,7 @@ pub(crate) fn allocate_pages_for_mdl(
     let mut done = 0;
     while done < total {
         let count = run.min(total - done);
-        let Some(pa) = memory::alloc_frames_within(count, &within) else {
+        let Some(run_frames) = memory::OwnedFrames::alloc_within(count, &within) else {
             if crate::debug::trace_miss() {
                 kprintln!(
                     "mm-miss: MmAllocatePagesForMdlEx OOM total={total} done={done} low={low_address:#x} high={high_address:#x} skip={skip:#x}"
@@ -1143,13 +1143,13 @@ pub(crate) fn allocate_pages_for_mdl(
                 // SAFETY: the first `done` trailing PFN entries were written below.
                 let pa = memory::Pfn::new(unsafe { pfn_slot.read() }).pa();
                 // SAFETY: `pa` was allocated above and is being rolled back on OOM.
-                unsafe { memory::free_frames(pa, 1) };
+                drop(unsafe { memory::OwnedFrames::adopt(pa, 1) });
             }
             // SAFETY: `mdl` is the fresh unlocked MDL just allocated above.
             unsafe { free_mdl(mdl) };
             return core::ptr::null_mut();
         };
-        let base_pfn = pa.pfn().raw();
+        let base_pfn = run_frames.into_pa().pfn().raw();
         for i in 0..count {
             let pfn_slot = pfn_base.wrapping_add(done + i);
             // SAFETY: the MDL has room for `total` frame numbers and `done + i < total`.
@@ -1231,7 +1231,7 @@ pub(crate) unsafe extern "C" fn MmFreePagesFromMdl(mdl: *mut MDL) {
         // SAFETY: `mdl` holds `count` allocated trailing PFN entries.
         let pa = memory::Pfn::new(unsafe { pfn_slot.read() }).pa();
         // SAFETY: `pa` was allocated by `MmAllocatePagesForMdlEx` and is no longer used.
-        unsafe { memory::free_frames(pa, 1) };
+        drop(unsafe { memory::OwnedFrames::adopt(pa, 1) });
     }
     // SAFETY: `mdl` is live; clear locked flag now that its frames are freed.
     unsafe { (*mdl).MdlFlags &= !MDL_PAGES_LOCKED };

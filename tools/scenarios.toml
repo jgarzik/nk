@@ -2360,3 +2360,73 @@ paths = [
 arch = "aarch64"
 tier = "gate"
 cmdline = "test=ci.verify ci=enforce"
+
+# Hardware IOMMU & strict per-device DMA remapping proofs:
+# - Intel VT-d (`DMAR`) on x86-64 q35 (`-device intel-iommu,intremap=off`)
+# - ARM SMMUv3 Stage-1 (`IORT`) on arm64 virt (`iommu=smmuv3`)
+# Proves non-identity IOVA translation (`>= 0x8000_0000`), live hardware DMA
+# fault blocking (`FRCD` / Event Queue) on raw-PA bypass and unmapped stale
+# IOVAs, unmodified Microsoft storage + FAT32 stack DMA under VT-d,
+# `IoGetIommuInterface` v1 + `DMA_OPERATIONS` domains, and `iommu=off`.
+
+[x86_64-iommu-hw]
+arch = "x86_64"
+tier = "gate"
+iommu = true
+disk = "ahci"
+disk_expect = "unchanged"
+cmdline = "test=iommu.hw.active"
+paths = [
+    "lib/acpi/dmar.rs",
+    "lib/hal/iommu.rs",
+    "lib/ntabi/dma.rs",
+    "kernel/arch/x86_64/vtd.rs",
+    "kernel/hal/iommu.rs",
+    "kernel/hal/dma.rs",
+    "kernel/hal/sysinfo.rs",
+    "kernel/hal/platform.rs",
+    "kernel/selftest/iommu.rs",
+    "tools/boot_test.py",
+]
+
+[x86_64-iommu]
+arch = "x86_64"
+tier = "gate"
+iommu = true
+disk = "ahci"
+disk_image = "fat32-gpt"
+disk_expect = "fat-written"
+registry = ["storage", "volumes", "mount", "fat"]
+cmdline = "test=iommu.fat.active"
+paths = [
+    "lib/acpi/dmar.rs",
+    "lib/hal/iommu.rs",
+    "lib/ntabi/dma.rs",
+    "kernel/arch/x86_64/vtd.rs",
+    "kernel/hal/iommu.rs",
+    "kernel/hal/dma.rs",
+    "kernel/hal/sysinfo.rs",
+    "kernel/pnp/export.rs",
+    "kernel/pnp/node.rs",
+    "kernel/selftest/iommu.rs",
+]
+
+[x86_64-iommu-off]
+arch = "x86_64"
+tier = "gate"
+iommu = true
+cmdline = "test=iommu.off iommu=off"
+paths = [
+    "kernel/arch/x86_64/vtd.rs",
+    "kernel/hal/iommu.rs",
+    "kernel/hal/dma.rs",
+    "kernel/selftest/iommu.rs",
+]
+
+[aarch64-iommu]
+arch = "aarch64"
+tier = "gate"
+iommu = true
+disk = "ahci"
+disk_expect = "unchanged"
+cmdline = "test=iommu.hw.active"
