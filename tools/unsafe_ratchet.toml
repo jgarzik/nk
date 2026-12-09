@@ -15,12 +15,12 @@ io_raw_deref_allowlist = [
 
 [production]
 interior_unsafe_fn = 944
-unsafe_stmts = 9752
+unsafe_stmts = 9751
 safe_fn_raw_ptr = 211
 unsafe_impl_send_sync = 58
 missing_invariants = 0
 per_the_contract_safe = 0
-per_the_contract_interior = 258
+per_the_contract_interior = 257
 mode_lowering = 0
 dot_body = 0
 provenance = 182
@@ -30,9 +30,10 @@ seq_cst = 71
 interior_export_calls = 0
 raw_ob_ref_deref = 0
 raw_pool_alloc = 0
+raw_frame_alloc = 0
 
 [selftest]
-unsafe_stmts = 6200
+unsafe_stmts = 6185
 per_the_contract = 69
 provenance = 96
 dot_body = 0
@@ -54,6 +55,7 @@ seq_cst = 0
 interior_export_calls = 0
 raw_ob_ref_deref = 0
 raw_pool_alloc = 0
+raw_frame_alloc = 0
 
 [subsystems.arch]
 interior_unsafe_fn = 86
@@ -72,6 +74,7 @@ seq_cst = 2
 interior_export_calls = 0
 raw_ob_ref_deref = 0
 raw_pool_alloc = 0
+raw_frame_alloc = 0
 
 [subsystems.cache]
 interior_unsafe_fn = 39
@@ -90,6 +93,7 @@ seq_cst = 0
 interior_export_calls = 0
 raw_ob_ref_deref = 0
 raw_pool_alloc = 0
+raw_frame_alloc = 0
 
 [subsystems.debug]
 interior_unsafe_fn = 2
@@ -108,6 +112,7 @@ seq_cst = 0
 interior_export_calls = 0
 raw_ob_ref_deref = 0
 raw_pool_alloc = 0
+raw_frame_alloc = 0
 
 [subsystems.executive]
 interior_unsafe_fn = 42
@@ -126,6 +131,7 @@ seq_cst = 6
 interior_export_calls = 0
 raw_ob_ref_deref = 0
 raw_pool_alloc = 0
+raw_frame_alloc = 0
 
 [subsystems.export]
 interior_unsafe_fn = 0
@@ -144,6 +150,7 @@ seq_cst = 0
 interior_export_calls = 0
 raw_ob_ref_deref = 0
 raw_pool_alloc = 0
+raw_frame_alloc = 0
 
 [subsystems.fsrtl]
 interior_unsafe_fn = 62
@@ -162,6 +169,7 @@ seq_cst = 0
 interior_export_calls = 0
 raw_ob_ref_deref = 0
 raw_pool_alloc = 0
+raw_frame_alloc = 0
 
 [subsystems.hal]
 interior_unsafe_fn = 29
@@ -180,6 +188,7 @@ seq_cst = 0
 interior_export_calls = 0
 raw_ob_ref_deref = 0
 raw_pool_alloc = 0
+raw_frame_alloc = 0
 
 [subsystems.hwerror]
 interior_unsafe_fn = 3
@@ -198,6 +207,7 @@ seq_cst = 0
 interior_export_calls = 0
 raw_ob_ref_deref = 0
 raw_pool_alloc = 0
+raw_frame_alloc = 0
 
 [subsystems.io]
 interior_unsafe_fn = 192
@@ -216,6 +226,7 @@ seq_cst = 20
 interior_export_calls = 0
 raw_ob_ref_deref = 0
 raw_pool_alloc = 0
+raw_frame_alloc = 0
 
 [subsystems.kcore]
 interior_unsafe_fn = 151
@@ -234,6 +245,7 @@ seq_cst = 20
 interior_export_calls = 0
 raw_ob_ref_deref = 0
 raw_pool_alloc = 0
+raw_frame_alloc = 0
 
 [subsystems.loader]
 interior_unsafe_fn = 3
@@ -252,15 +264,16 @@ seq_cst = 0
 interior_export_calls = 0
 raw_ob_ref_deref = 0
 raw_pool_alloc = 0
+raw_frame_alloc = 0
 
 [subsystems.memory]
 interior_unsafe_fn = 40
-unsafe_stmts = 431
+unsafe_stmts = 430
 safe_fn_raw_ptr = 11
 unsafe_impl_send_sync = 7
 missing_invariants = 0
 per_the_contract_safe = 0
-per_the_contract_interior = 14
+per_the_contract_interior = 13
 mode_lowering = 0
 dot_body = 0
 provenance = 8
@@ -270,6 +283,7 @@ seq_cst = 0
 interior_export_calls = 0
 raw_ob_ref_deref = 0
 raw_pool_alloc = 0
+raw_frame_alloc = 0
 
 [subsystems.object]
 interior_unsafe_fn = 79
@@ -288,6 +302,7 @@ seq_cst = 14
 interior_export_calls = 0
 raw_ob_ref_deref = 0
 raw_pool_alloc = 0
+raw_frame_alloc = 0
 
 [subsystems.pnp]
 interior_unsafe_fn = 23
@@ -306,6 +321,7 @@ seq_cst = 0
 interior_export_calls = 0
 raw_ob_ref_deref = 0
 raw_pool_alloc = 0
+raw_frame_alloc = 0
 
 [subsystems.power]
 interior_unsafe_fn = 11
@@ -324,6 +340,7 @@ seq_cst = 0
 interior_export_calls = 0
 raw_ob_ref_deref = 0
 raw_pool_alloc = 0
+raw_frame_alloc = 0
 
 [subsystems.process]
 interior_unsafe_fn = 22
@@ -342,6 +359,7 @@ seq_cst = 3
 interior_export_calls = 0
 raw_ob_ref_deref = 0
 raw_pool_alloc = 0
+raw_frame_alloc = 0
 
 [subsystems.registry]
 interior_unsafe_fn = 15
@@ -360,6 +378,7 @@ seq_cst = 0
 interior_export_calls = 0
 raw_ob_ref_deref = 0
 raw_pool_alloc = 0
+raw_frame_alloc = 0
 
 [subsystems.root]
 interior_unsafe_fn = 4
@@ -378,6 +397,7 @@ seq_cst = 0
 interior_export_calls = 0
 raw_ob_ref_deref = 0
 raw_pool_alloc = 0
+raw_frame_alloc = 0
 
 [subsystems.rtl]
 interior_unsafe_fn = 49
@@ -396,6 +416,7 @@ seq_cst = 6
 interior_export_calls = 0
 raw_ob_ref_deref = 0
 raw_pool_alloc = 0
+raw_frame_alloc = 0
 
 [subsystems.security]
 interior_unsafe_fn = 40
@@ -414,6 +435,7 @@ seq_cst = 0
 interior_export_calls = 0
 raw_ob_ref_deref = 0
 raw_pool_alloc = 0
+raw_frame_alloc = 0
 
 [subsystems.syscall]
 interior_unsafe_fn = 50
@@ -432,6 +454,7 @@ seq_cst = 0
 interior_export_calls = 0
 raw_ob_ref_deref = 0
 raw_pool_alloc = 0
+raw_frame_alloc = 0
 
 [subsystems.tracing]
 interior_unsafe_fn = 1
@@ -450,6 +473,7 @@ seq_cst = 0
 interior_export_calls = 0
 raw_ob_ref_deref = 0
 raw_pool_alloc = 0
+raw_frame_alloc = 0
 
 [subsystems.transaction]
 interior_unsafe_fn = 1
@@ -468,3 +492,4 @@ seq_cst = 0
 interior_export_calls = 0
 raw_ob_ref_deref = 0
 raw_pool_alloc = 0
+raw_frame_alloc = 0

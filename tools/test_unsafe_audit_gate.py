@@ -753,6 +753,33 @@ class UnsafeAuditGateTests(unittest.TestCase):
             errs_alias = gate.check_ob_ref_confinement(repo)
             self.assertEqual(len(errs_alias), 4)
 
+    def test_frame_alloc_confinement_rejects_raw_frame_alloc_outside_memory(self) -> None:
+        with scratch_dir() as tmp:
+            repo = make_repo(
+                pathlib.Path(tmp),
+                {
+                    "kernel/memory/space.rs": (
+                        "fn ok() { let _ = alloc_frames(1); unsafe { free_frames(pa, 1) }; }\n"
+                    ),
+                    "kernel/foo/bad.rs": (
+                        "use crate::memory::{alloc_frames, free_frames, OwnedFrame};\n"
+                        "use crate::memory::alloc_frames_within as raw_within;\n"
+                        "fn bad() {\n"
+                        "    let _ = memory::alloc_frames(1);\n"
+                        "    let _ = crate::memory::alloc_frames_within(2, &w);\n"
+                        "    unsafe { memory::free_frames(pa, 1) };\n"
+                        "    let _ = OwnedFrame::alloc();\n"
+                        "}\n"
+                    ),
+                },
+            )
+            prod, _ = gate.measure_metrics(repo)
+            self.assertEqual(prod["foo"]["raw_frame_alloc"], 5)
+            self.assertEqual(prod["memory"]["raw_frame_alloc"], 0)
+            errs = gate.check_frame_alloc_confinement(repo)
+            self.assertEqual(len(errs), 5, errs)
+            self.assertTrue(all("frame-alloc-confinement" in e for e in errs))
+
 
 if __name__ == "__main__":
     unittest.main()

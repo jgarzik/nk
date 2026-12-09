@@ -2965,8 +2965,9 @@ mod embedded_tests {
             .map_err(|_| "F7: could not create process 1")?;
         let p2 = create_minimal(b"space2.exe", system_ref(), false)
             .map_err(|_| "F7: could not create process 2")?;
-        let f1 = memory::alloc_frames(1).ok_or("F7: no frame for p1")?;
-        let f2 = memory::alloc_frames(1).ok_or("F7: no frame for p2")?;
+        let f1 = memory::OwnedFrame::alloc().ok_or("F7: no frame for p1")?;
+        let f2 = memory::OwnedFrame::alloc().ok_or("F7: no frame for p2")?;
+        let (f1_pa, f2_pa) = (f1.pa(), f2.pa());
         let (s1, s2) = (
             p1.space().ok_or("F7: p1 has no address space")?,
             p2.space().ok_or("F7: p2 has no address space")?,
@@ -2974,15 +2975,15 @@ mod embedded_tests {
         if s1.root() == sys_root || s2.root() == sys_root || s1.root() == s2.root() {
             return Err("F7: processes do not have distinct root page tables");
         }
-        // SAFETY: `f1` is a freshly allocated, page-aligned frame owned by this
+        // SAFETY: `f1_pa` is a freshly allocated, page-aligned frame owned by this
         // selftest and mapped into `s1` at an unused user VA.
-        unsafe { s1.map_page(TEST_VA, f1, Prot::USER_RW) }
+        unsafe { s1.map_page(TEST_VA, f1_pa, Prot::USER_RW) }
             .map_err(|_| "F7: map_page failed for p1")?;
-        // SAFETY: `f2` is a freshly allocated, page-aligned frame owned by this
+        // SAFETY: `f2_pa` is a freshly allocated, page-aligned frame owned by this
         // selftest and mapped into `s2` at an unused user VA.
-        unsafe { s2.map_page(TEST_VA, f2, Prot::USER_RW) }
+        unsafe { s2.map_page(TEST_VA, f2_pa, Prot::USER_RW) }
             .map_err(|_| "F7: map_page failed for p2")?;
-        if s1.translate(TEST_VA) != Some(f1) || s2.translate(TEST_VA) != Some(f2) {
+        if s1.translate(TEST_VA) != Some(f1_pa) || s2.translate(TEST_VA) != Some(f2_pa) {
             return Err("F7: AddressSpace::translate did not return the mapped frame");
         }
 
@@ -3033,13 +3034,11 @@ mod embedded_tests {
         if !fw_ok {
             return Err("F7: firmware_enter/leave did not switch to System CR3 and back");
         }
-        if s1.unmap_page(TEST_VA) != Some(f1) || s2.unmap_page(TEST_VA) != Some(f2) {
+        if s1.unmap_page(TEST_VA) != Some(f1_pa) || s2.unmap_page(TEST_VA) != Some(f2_pa) {
             return Err("F7: unmap_page did not return the mapped frame");
         }
-        // SAFETY: physical frames are unmapped and no longer referenced.
-        unsafe { memory::free_frames(f1, 1) };
-        // SAFETY: physical frames are unmapped and no longer referenced.
-        unsafe { memory::free_frames(f2, 1) };
+        drop(f1);
+        drop(f2);
         drop(p2);
         drop(p1);
         if memory::free_frame_count() != frames_before {

@@ -231,7 +231,7 @@ fn acquire_session_for_process(session_id: u32) -> Result<*mut Session, NTSTATUS
     if table.0.try_reserve(1).is_err() {
         return Err(STATUS_INSUFFICIENT_RESOURCES);
     }
-    let Some(pdpt) = crate::memory::alloc_frames(1) else {
+    let Some(pdpt) = crate::memory::OwnedFrame::alloc() else {
         return Err(STATUS_INSUFFICIENT_RESOURCES);
     };
     let boxed = Box::new(Session {
@@ -239,7 +239,7 @@ fn acquire_session_for_process(session_id: u32) -> Result<*mut Session, NTSTATUS
         flags: 0,
         session_id,
         process_refs: nk_kcore::LockedCell::new(1),
-        pdpt,
+        pdpt: pdpt.into_pa(),
         views: PushLock::ranked(
             crate::executive::pushlock::PassiveRank::SessionViews,
             SessionViews::new(),

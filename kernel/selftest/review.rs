@@ -744,15 +744,13 @@ extern "C" fn probe_for(operation: usize) {
 fn read_only_probe() -> Result<u32, &'static str> {
     use crate::memory::{self, map};
     use nk_memory::pt::Prot;
-    let frame = memory::alloc_frames(1).ok_or("no frames")?;
+    let frame = memory::OwnedFrame::alloc().ok_or("no frames")?;
     let Some(va) = map::alloc_va(1) else {
-        // SAFETY: physical frames are unmapped and no longer referenced.
-        unsafe { memory::free_frames(frame, 1) };
         return Err("no address space");
     };
     let mut probes = 0;
     let mut check = |prot: Prot, writable: bool| -> Result<(), &'static str> {
-        map::map(va, frame, 1, prot).map_err(|_| "map failed")?;
+        map::map(va, frame.pa(), 1, prot).map_err(|_| "map failed")?;
         // SAFETY: a page mapped just above, and the MDL made for it
         // here, which is unlocked before it is freed.
         let verdict = unsafe {
@@ -794,8 +792,7 @@ fn read_only_probe() -> Result<u32, &'static str> {
     let verdict = check(Prot::RO, false).and_then(|()| check(Prot::RW, true));
     // SAFETY: unmapped above; the test's own range.
     unsafe { map::free_va(va, 1) };
-    // SAFETY: physical frames are unmapped and no longer referenced.
-    unsafe { memory::free_frames(frame, 1) };
+    drop(frame);
     verdict.map(|()| probes)
 }
 
@@ -1099,30 +1096,22 @@ fn mdl_advance_mapped() -> Result<(), &'static str> {
     use nk_ntabi::status::STATUS_SUCCESS;
 
     const PAGE: usize = 4096;
-    let Some(f0) = memory::alloc_frames(1) else {
+    let Some(f0) = memory::OwnedFrame::alloc() else {
         return Err("out of frames");
     };
-    let Some(f1) = memory::alloc_frames(1) else {
-        // SAFETY: physical frames are unmapped and no longer referenced.
-        unsafe { memory::free_frames(f0, 1) };
+    let Some(f1) = memory::OwnedFrame::alloc() else {
         return Err("out of frames");
     };
     let Some(va) = map::alloc_va(2) else {
-        // SAFETY: physical frames are unmapped and no longer referenced.
-        unsafe { memory::free_frames(f0, 1) };
-        // SAFETY: physical frames are unmapped and no longer referenced.
-        unsafe { memory::free_frames(f1, 1) };
         return Err("out of kernel VA");
     };
     // SAFETY: `va` is a fresh 2-page kernel VA range; `f0` and `f1` are our frames.
     unsafe {
-        if map::map(va, f0, 1, Prot::RW).is_err()
-            || map::map(va + PAGE as u64, f1, 1, Prot::RW).is_err()
+        if map::map(va, f0.pa(), 1, Prot::RW).is_err()
+            || map::map(va + PAGE as u64, f1.pa(), 1, Prot::RW).is_err()
         {
             map::unmap(va, 2);
             map::free_va(va, 2);
-            memory::free_frames(f0, 1);
-            memory::free_frames(f1, 1);
             return Err("map failed");
         }
         (va as *mut u8).write(0xAA);
@@ -1138,8 +1127,6 @@ fn mdl_advance_mapped() -> Result<(), &'static str> {
         if mdl.is_null() {
             map::unmap(va, 2);
             map::free_va(va, 2);
-            memory::free_frames(f0, 1);
-            memory::free_frames(f1, 1);
             return Err("IoAllocateMdl failed");
         }
         // Lock pages via kernel-mode probe and map into system VA.
@@ -1219,8 +1206,8 @@ fn mdl_advance_mapped() -> Result<(), &'static str> {
 
         map::unmap(va, 2);
         map::free_va(va, 2);
-        memory::free_frames(f0, 1);
-        memory::free_frames(f1, 1);
+        drop(f0);
+        drop(f1);
         user_check
     }
 }

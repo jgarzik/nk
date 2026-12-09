@@ -745,7 +745,7 @@ unsafe fn unbounce(record: *mut Record, count: u32, copy_back: bool) {
             unsafe { copy(b.memory, b.bounce, b.length, false) };
         }
         // SAFETY: `b.bounce` lies in a bounce frame exclusively allocated by `build_offset` and no longer used by DMA.
-        unsafe { memory::free_frames(memory::Pa::new(b.bounce & !(PAGE - 1)), 1) };
+        drop(unsafe { memory::OwnedFrames::adopt(memory::Pa::new(b.bounce & !(PAGE - 1)), 1) });
     }
 }
 
@@ -841,10 +841,10 @@ unsafe fn build_offset(
             runs.add(pa, len, false).map(&mut emit);
             return true;
         }
-        let Some(page) = memory::alloc_frames_within(1, &within) else {
+        let Some(page) = memory::OwnedFrame::alloc_within(&within) else {
             return false;
         };
-        let bounce = page.raw() + pa % PAGE;
+        let bounce = page.pa().raw() + pa % PAGE;
         if write_to_device {
             // SAFETY: `pa` is a locked MDL page and `bounce` is a freshly allocated bounce frame, valid for `len` bytes.
             unsafe { copy(pa, bounce, len, true) };
@@ -859,6 +859,7 @@ unsafe fn build_offset(
                 length: len,
             });
         }
+        let _ = page.into_pa();
         bounced += 1;
         runs.add(bounce, len, true).map(&mut emit);
         true

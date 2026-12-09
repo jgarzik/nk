@@ -231,7 +231,7 @@ pub(crate) fn init(info: &BootInfo) -> Result<(), &'static str> {
 }
 
 /// Allocate `count` contiguous, zeroed frames. Returns the physical address.
-pub(crate) fn alloc_frames(count: usize) -> Option<Pa> {
+pub(in crate::memory) fn alloc_frames(count: usize) -> Option<Pa> {
     let pfn = pfn::take(&mut pfn::lock(), PageCount::from_usize(count), None)?;
     let pa = pfn.pa();
     // SAFETY: the allocator just gave us exclusive ownership of these
@@ -242,7 +242,7 @@ pub(crate) fn alloc_frames(count: usize) -> Option<Pa> {
 
 /// Allocate `count` contiguous, zeroed frames where `within` allows.
 /// Returns the physical address.
-pub(crate) fn alloc_frames_within(count: usize, within: &Within) -> Option<Pa> {
+pub(in crate::memory) fn alloc_frames_within(count: usize, within: &Within) -> Option<Pa> {
     let pfn = pfn::take(&mut pfn::lock(), PageCount::from_usize(count), Some(within))?;
     let pa = pfn.pa();
     // SAFETY: as in `alloc_frames`.
@@ -283,7 +283,7 @@ pub(crate) fn direct_map_bytes() -> u64 {
 /// `[pa, pa + count * PAGE_SIZE)` must be a live allocation from
 /// [`alloc_frames`] or [`alloc_frames_within`] with no remaining references,
 /// page-table mappings, or DMA accesses.
-pub(crate) unsafe fn free_frames(pa: Pa, count: usize) {
+pub(in crate::memory) unsafe fn free_frames(pa: Pa, count: usize) {
     pfn::give_back(&mut pfn::lock(), pa.pfn(), PageCount::from_usize(count));
 }
 
@@ -292,6 +292,12 @@ pub(crate) unsafe fn free_frames(pa: Pa, count: usize) {
 /// Automatically returns the frame to the PFN database on [`Drop`] unless
 /// transferred via [`Self::into_pa`] when installed into a page table,
 /// prototype PTE, or driver structure.
+///
+/// # Invariants
+/// - `self.pa` is page-aligned and names a single live physical frame allocated
+///   by [`alloc_frames`] or [`alloc_frames_within`].
+/// - `self` uniquely owns the frame; when `self` drops, no references,
+///   page-table mappings, or active DMA accesses remain to `self.pa`.
 #[must_use = "dropping an OwnedFrame immediately frees the physical frame"]
 pub(crate) struct OwnedFrame {
     pa: Pa,
@@ -336,10 +342,17 @@ impl Drop for OwnedFrame {
 }
 
 /// Uniquely owned contiguous run of zeroed physical frames allocated from
-/// [`alloc_frames`].
+/// [`alloc_frames`] or [`alloc_frames_within`].
 ///
 /// Automatically returns the run to the PFN database on [`Drop`] unless
 /// transferred via [`Self::into_pa`].
+///
+/// # Invariants
+/// - `self.pa` is page-aligned and `[self.pa, self.pa + self.count * PAGE_SIZE)`
+///   is a contiguous run of `self.count` live physical frames allocated by
+///   [`alloc_frames`] or [`alloc_frames_within`].
+/// - `self` uniquely owns the run; when `self` drops, no references,
+///   page-table mappings, or active DMA accesses remain to any frame in the run.
 #[must_use = "dropping an OwnedFrames immediately frees the physical frames"]
 pub(crate) struct OwnedFrames {
     pa: Pa,
@@ -350,6 +363,24 @@ impl OwnedFrames {
     /// Allocate `count` contiguous zeroed physical frames.
     pub(crate) fn alloc(count: usize) -> Option<Self> {
         alloc_frames(count).map(|pa| Self { pa, count })
+    }
+
+    /// Allocate `count` contiguous zeroed physical frames within `within`.
+    pub(crate) fn alloc_within(count: usize, within: &Within) -> Option<Self> {
+        alloc_frames_within(count, within).map(|pa| Self { pa, count })
+    }
+
+    /// Adopt ownership of a contiguous run of `count` live physical frames
+    /// previously transferred out via [`Self::into_pa`].
+    ///
+    /// # Safety
+    /// `[pa, pa + count * PAGE_SIZE)` must be a live contiguous allocation from
+    /// the PFN allocator that is now uniquely owned by the caller, with no
+    /// remaining references, page-table mappings, or DMA accesses when the
+    /// returned `OwnedFrames` drops.
+    #[inline]
+    pub(crate) unsafe fn adopt(pa: Pa, count: usize) -> Self {
+        Self { pa, count }
     }
 
     /// Page-aligned physical address of the first frame in the run.

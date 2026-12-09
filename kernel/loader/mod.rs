@@ -149,11 +149,12 @@ fn drain_remove_module(base: u64) -> Option<Module> {
 pub(crate) fn init(info: &'static BootInfo) -> Result<(), &'static str> {
     BOOT.init(info);
     LOADER.mutex.init();
-    let zero = memory::alloc_frames(1).ok_or("no memory for the frame of zeros")?;
-    map::set_direct_writable_range(zero, 1, false)
+    let zero = memory::OwnedFrame::alloc().ok_or("no memory for the frame of zeros")?;
+    map::set_direct_writable_range(zero.pa(), 1, false)
         .map_err(|_| "cannot write-protect zero frame")?;
-    crate::testhooks::note_zero_frame(zero.raw());
-    ZERO_FRAME.init(zero);
+    let zero_pa = zero.into_pa();
+    crate::testhooks::note_zero_frame(zero_pa.raw());
+    ZERO_FRAME.init(zero_pa);
     let kernel_phys = memory::Pa::new(info.kernel_phys);
     #[expect(
         clippy::disallowed_methods,
@@ -1870,7 +1871,7 @@ fn release(mut image: Image, quarantine_va: bool) {
         ));
     }
     // SAFETY: physical frames are unmapped and no longer referenced.
-    unsafe { memory::free_frames(image.phys, image.pages) };
+    drop(unsafe { memory::OwnedFrames::adopt(image.phys, image.pages) });
     for &library in &image.libraries {
         drop_importer(library);
     }

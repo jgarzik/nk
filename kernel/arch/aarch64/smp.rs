@@ -110,19 +110,19 @@ pub(crate) fn prepare(_: &BootInfo) -> Result<(), &'static str> {
     assert!(len <= 256);
     let stub = physical(start).ok_or("the start-up stub has no physical address")?;
     // Tables that map the stub's page to itself, executable.
-    let root = memory::alloc_frames(1).ok_or("no memory for the start-up tables")?;
+    let root = memory::OwnedFrame::alloc().ok_or("no memory for the start-up tables")?;
     let stub_page = stub.page_floor();
     pt::map(
         &mut Tables,
         &super::pt_arch(),
-        root,
+        root.pa(),
         stub_page.raw(),
         stub_page,
         0,
         Prot::RX,
     )
     .map_err(|_| "cannot build the start-up tables")?;
-    let parameters = memory::alloc_frames(1).ok_or("no memory for the start-up parameters")?;
+    let parameters = memory::OwnedFrame::alloc().ok_or("no memory for the start-up parameters")?;
 
     // The boot processor's low half is in NK's table format already,
     // which is the stub table's too: its control register serves as is.
@@ -136,13 +136,15 @@ pub(crate) fn prepare(_: &BootInfo) -> Result<(), &'static str> {
             options(nomem, nostack),
         );
     }
+    let root_pa = root.into_pa();
+    let params_pa = parameters.into_pa();
     // SAFETY: a fresh frame in the direct map, written before any
     // processor is started on it.
     unsafe {
-        memory::phys_to_virt(parameters)
+        memory::phys_to_virt(params_pa)
             .cast::<Parameters>()
             .write(Parameters {
-                ttbr0: root.raw(),
+                ttbr0: root_pa.raw(),
                 ttbr1: super::pt_root().raw(),
                 tcr,
                 mair,
@@ -153,7 +155,10 @@ pub(crate) fn prepare(_: &BootInfo) -> Result<(), &'static str> {
                 number: 0,
             });
     }
-    BOOTSTRAP.init(Bootstrap { stub, parameters });
+    BOOTSTRAP.init(Bootstrap {
+        stub,
+        parameters: params_pa,
+    });
     Ok(())
 }
 
