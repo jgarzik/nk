@@ -526,13 +526,64 @@ impl Drop for QueryRemoveGuard<'_> {
     }
 }
 
-/// Resolved transitive removal closure in bottom-up teardown order.
-struct ResolvedClosure {
-    targets: Vec<(Pdo, bool)>,
+/// RAII rollback guard for `IRP_MN_SET_LOCK` hardware-slot unlocks during
+/// PnP eject.
+///
+/// Tracks every unlocked `LockSupported` PDO and automatically re-locks them
+/// (`IRP_MN_SET_LOCK(true)`) in reverse order on `Drop` unless
+/// [`commit`](Self::commit) is called after eject succeeds.
+#[must_use]
+struct LockGuard<'e> {
+    _eng: &'e EngineHeld,
+    unlocked: Vec<Pdo>,
+    committed: bool,
 }
 
-/// Build the transitive bottom-up removal closure for `root_pdo` across bus
-/// children and `RemovalRelations`.
+impl<'e> LockGuard<'e> {
+    fn new(eng: &'e EngineHeld) -> Self {
+        Self {
+            _eng: eng,
+            unlocked: Vec::new(),
+            committed: false,
+        }
+    }
+
+    /// Unlock `target` (`IRP_MN_SET_LOCK(false)`), recording it for automatic
+    /// re-lock if the eject aborts before [`commit`](Self::commit).
+    fn unlock(&mut self, target: &Pdo) -> Result<(), NTSTATUS> {
+        let st = query::set_lock(target, false);
+        if !nt_success(st) && st != STATUS_NOT_SUPPORTED {
+            return Err(st);
+        }
+        self.unlocked.push(target.clone());
+        Ok(())
+    }
+
+    fn commit(mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for LockGuard<'_> {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        for prev in self.unlocked.iter().rev() {
+            let _ = query::set_lock(prev, true);
+        }
+    }
+}
+
+/// Resolved transitive removal/eject closure in bottom-up teardown order.
+struct ResolvedClosure {
+    targets: Vec<(Pdo, bool)>,
+    eject_targets: Vec<(Pdo, u32)>,
+}
+
+/// Build the transitive bottom-up removal/eject closure for `root_pdo` across
+/// bus children, `RemovalRelations`, and (when `include_eject` is true)
+/// `EjectionRelations`.
 ///
 /// Refuses with `Err` if any node in the closure is already in a deferred-
 /// removal state (`SurpriseRemoved` or `RemovePending`) so pending removals
@@ -540,10 +591,11 @@ struct ResolvedClosure {
 fn collect_removal_closure(
     _eng: &EngineHeld,
     root_pdo: usize,
+    include_eject: bool,
 ) -> Result<ResolvedClosure, (NTSTATUS, u32)> {
     let closure = relations::removal_closure(
         &[root_pdo],
-        false,
+        include_eject,
         |addr| node::get(addr).map(|n| n.children).unwrap_or_default(),
         |addr| {
             let Some(n) = node::get(addr) else {
@@ -558,7 +610,19 @@ fn collect_removal_closure(
                 .map(|pdos| pdos.into_iter().map(|p| p.addr()).collect())
                 .unwrap_or_default()
         },
-        |_| Vec::new(),
+        |addr| {
+            let Some(n) = node::get(addr) else {
+                return Vec::new();
+            };
+            if n.state() != State::Started {
+                return Vec::new();
+            }
+            query::relations(n.pdo_ref(), EJECTION_RELATIONS)
+                .ok()
+                .flatten()
+                .map(|pdos| pdos.into_iter().map(|p| p.addr()).collect())
+                .unwrap_or_default()
+        },
     );
 
     let mut targets = Vec::new();
@@ -573,7 +637,16 @@ fn collect_removal_closure(
             targets.push((found.pdo_ref().clone(), found.state() == State::Started));
         }
     }
-    Ok(ResolvedClosure { targets })
+    let mut eject_targets = Vec::new();
+    for addr in &closure.eject_targets {
+        if let Some(found) = node::get(*addr) {
+            eject_targets.push((found.pdo_ref().clone(), found.capabilities));
+        }
+    }
+    Ok(ResolvedClosure {
+        targets,
+        eject_targets,
+    })
 }
 
 /// Recursively query-remove a device subtree and its transitive
@@ -586,7 +659,7 @@ fn query_remove_subtree_locked(eng: &EngineHeld, pdo: usize) -> Result<(), (NTST
     if root.state().is_deferred_removal() {
         return Err((STATUS_UNSUCCESSFUL, 0));
     }
-    let ResolvedClosure { targets } = collect_removal_closure(eng, pdo)?;
+    let ResolvedClosure { targets, .. } = collect_removal_closure(eng, pdo, false)?;
 
     // Phase 1: notify target-device subscribers, check open references, and
     // query every started node bottom-up; `QueryRemoveGuard::drop` rolls back
@@ -634,6 +707,100 @@ fn query_remove_subtree_locked(eng: &EngineHeld, pdo: usize) -> Result<(), (NTST
         }
     });
     Ok(())
+}
+
+/// Execute orderly PnP eject (`IoRequestDeviceEject` / `IoRequestDeviceEjectEx`).
+///
+/// For a PnP tree node: expands descendants + `RemovalRelations` +
+/// `EjectionRelations` bottom-up, runs synchronous target-device query-remove
+/// notifications and `IRP_MN_QUERY_REMOVE_DEVICE` under [`QueryRemoveGuard`],
+/// unlocks any `LockSupported` slots under [`LockGuard`], commits removal
+/// bottom-up (`IRP_MN_REMOVE_DEVICE`), and delivers `IRP_MN_EJECT` once the
+/// closure is cleanly torn down. Any veto or unlock failure automatically
+/// rolls back locks, `IRP_MN_CANCEL_REMOVE_DEVICE`, and
+/// `GUID_TARGET_DEVICE_REMOVE_CANCELLED` in reverse order.
+///
+/// For a standalone non-tree PDO (not registered in `node::TREE`), sends
+/// `IRP_MN_QUERY_REMOVE_DEVICE` followed by `IRP_MN_CANCEL_REMOVE_DEVICE` on
+/// veto or `IRP_MN_EJECT` on success.
+fn eject_device_locked(eng: &EngineHeld, pdo: &Pdo) -> NTSTATUS {
+    let Some(root) = node::get(pdo.addr()) else {
+        let (qr_st, _) = query::pnp_simple(pdo, IRP_MN_QUERY_REMOVE_DEVICE);
+        if !nt_success(qr_st) && qr_st != STATUS_NOT_SUPPORTED {
+            let _ = query::pnp_simple(pdo, IRP_MN_CANCEL_REMOVE_DEVICE);
+            return qr_st;
+        }
+        let (ej_st, _) = query::pnp_simple(pdo, IRP_MN_EJECT);
+        return if ej_st == STATUS_NOT_SUPPORTED {
+            STATUS_SUCCESS
+        } else {
+            ej_st
+        };
+    };
+    if root.state().is_deferred_removal() {
+        return STATUS_UNSUCCESSFUL;
+    }
+
+    let ResolvedClosure {
+        targets,
+        eject_targets,
+    } = match collect_removal_closure(eng, pdo.addr(), true) {
+        Ok(c) => c,
+        Err((st, _)) => return st,
+    };
+
+    // Phase 1: query-remove every started node bottom-up, then unlock any
+    // lockable eject targets. Drop order (`lock_guard` before `rm_guard`)
+    // guarantees slots are re-locked before `IRP_MN_CANCEL_REMOVE_DEVICE` and
+    // `GUID_TARGET_DEVICE_REMOVE_CANCELLED` run on any failure.
+    let mut rm_guard = QueryRemoveGuard::new(eng);
+    for (target, is_started) in &targets {
+        if *is_started && let Err((st, _)) = rm_guard.query(target) {
+            return st;
+        }
+    }
+    let mut lock_guard = LockGuard::new(eng);
+    for (ej, caps) in &eject_targets {
+        if caps & DEVICE_CAPABILITY_LOCK_SUPPORTED != 0
+            && let Err(st) = lock_guard.unlock(ej)
+        {
+            return st;
+        }
+    }
+
+    // Phase 2: every node agreed and slots unlocked — commit removal bottom-up.
+    rm_guard.commit();
+    for (target, _) in &targets {
+        remove(eng, target, false);
+    }
+
+    // Refuse to eject hardware if any target was deferred (a concurrent open
+    // raced in after Phase 1); `lock_guard` re-locks on drop.
+    for (ej, _) in &eject_targets {
+        if node::get(ej.addr()).is_some() {
+            return STATUS_UNSUCCESSFUL;
+        }
+    }
+
+    // Phase 3: send `IRP_MN_EJECT` to each ejectable target in bottom-up order.
+    let mut final_status = STATUS_SUCCESS;
+    for (ej, caps) in &eject_targets {
+        let should_eject = ej.addr() == pdo.addr()
+            || (caps
+                & (DEVICE_CAPABILITY_EJECT_SUPPORTED | DEVICE_CAPABILITY_WARM_EJECT_SUPPORTED)
+                != 0);
+        if !should_eject {
+            continue;
+        }
+        let (ej_st, _) = query::pnp_simple(ej, IRP_MN_EJECT);
+        if !nt_success(ej_st) && ej_st != STATUS_NOT_SUPPORTED && nt_success(final_status) {
+            final_status = ej_st;
+        }
+    }
+    if nt_success(final_status) {
+        lock_guard.commit();
+    }
+    final_status
 }
 
 /// Orderly query-remove and tear down a device stack (`PiCMQueryRemove` /
@@ -726,23 +893,8 @@ pub(crate) fn settle() {
                         callback,
                         context,
                     }) => {
-                        use nk_ntabi::pnp::{
-                            IRP_MN_CANCEL_REMOVE_DEVICE, IRP_MN_EJECT, IRP_MN_QUERY_REMOVE_DEVICE,
-                        };
                         let eject_status = if eject {
-                            let (qr_st, _) = query::pnp_simple(&pdo, IRP_MN_QUERY_REMOVE_DEVICE);
-                            if !nt_success(qr_st) && qr_st != STATUS_NOT_SUPPORTED {
-                                let _ = query::pnp_simple(&pdo, IRP_MN_CANCEL_REMOVE_DEVICE);
-                                qr_st
-                            } else {
-                                remove(eng, &pdo, false);
-                                let (ej_st, _) = query::pnp_simple(&pdo, IRP_MN_EJECT);
-                                if ej_st == STATUS_NOT_SUPPORTED {
-                                    STATUS_SUCCESS
-                                } else {
-                                    ej_st
-                                }
-                            }
+                            eject_device_locked(eng, &pdo)
                         } else {
                             remove(eng, &pdo, true);
                             STATUS_SUCCESS
@@ -1880,6 +2032,12 @@ fn apply_and_start_one(
     if !is_restart {
         if let Some(service) = &found.service {
             registry::service_serves(service, &found.instance).ok();
+        }
+        // Engage the hardware slot lock for lockable ejectable devices on start.
+        if node::get(pdo_addr)
+            .is_some_and(|n| n.capabilities & DEVICE_CAPABILITY_LOCK_SUPPORTED != 0)
+        {
+            let _ = query::set_lock(pdo, true);
         }
         // The interfaces its drivers enabled while it started exist now.
         super::interface::device_started(pdo);

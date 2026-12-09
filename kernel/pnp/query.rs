@@ -336,6 +336,13 @@ pub(crate) const PNP_DEVICE_FAILED: u32 = 0x4;
 pub(crate) const PNP_DEVICE_REMOVED: u32 = 0x8;
 pub(crate) const PNP_DEVICE_RESOURCE_REQUIREMENTS_CHANGED: u32 = 0x10;
 
+/// Send `IRP_MN_SET_LOCK` (`Parameters.SetLock.Lock = lock`) to the stack of
+/// `pdo` to lock or unlock an ejectable hardware slot.
+pub(crate) fn set_lock(pdo: &Pdo, lock: bool) -> NTSTATUS {
+    let (status, _) = pnp_scalar(pdo, IRP_MN_SET_LOCK, set_lock_parameters(lock));
+    status
+}
+
 /// What the stack answers `IRP_MN_QUERY_PNP_DEVICE_STATE` with: the
 /// `PNP_DEVICE_STATE` bits, zero if no driver answers.
 pub(crate) fn device_state(pdo: &Pdo) -> u32 {
