@@ -4,7 +4,7 @@ NK is a research kernel, not a system to deploy.
 
 ## What NK does not protect against
 
-- **Drivers run in kernel mode without HVCI/IOMMU isolation.** When UEFI
+- **Drivers run in kernel mode without HVCI confinement.** When UEFI
   Secure Boot is enabled, `nkload` verifies `\NK\nkkrnl.exe` against the
   firmware's UEFI `db`/`dbx` signature databases (`CiPolicy::UefiSecureBoot`)
   and ignores unsigned `\NK\cmdline.txt`. When Secure Boot is enabled or
@@ -14,10 +14,14 @@ NK is a research kernel, not a system to deploy.
   Component or WHQL EKU; UEFI `db` CAs are not trusted as ring-0 kernel roots
   and UEFI `dbx` cert revocations are not applied to inbox driver chains;
   `STATUS_INVALID_IMAGE_HASH` on unsigned, tampered, or untrusted images;
-  `ci=testsigning` is honored only when Secure Boot is disabled). In
-  default non-Secure-Boot development boots, signature enforcement is off;
-  once loaded, a driver runs in Ring 0 without IOMMU or HVCI confinement.
-  Load only drivers you trust, in a virtual machine.
+  `ci=testsigning` is honored only when Secure Boot is disabled). When
+  firmware advertises an IOMMU (ACPI `DMAR` Intel VT-d on x86-64 or ACPI
+  `IORT` ARM SMMUv3 on arm64), NK auto-enables strict per-device non-identity
+  IOVA DMA isolation with deny-all default and synchronous IOTLB invalidation
+  (disable with `iommu=off`). However, in default non-Secure-Boot development
+  boots signature enforcement is off, and once loaded a driver still executes
+  in Ring 0 without HVCI/VBS confinement. Load only drivers you trust, in a
+  virtual machine.
 - **Not hardened against untrusted user-mode code.** NK runs unmodified
   Windows 10 Ring 3 binaries (`ntdll.dll`, `smss.exe`, `csrss.exe`,
   `cmd.exe`, etc.) in per-process address spaces and enforces `PreviousMode`

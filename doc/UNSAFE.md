@@ -125,7 +125,7 @@ points to the design document that holds the mechanism.
    `kcore::thread::CurrentThread`, `process::process::CurrentProcess` refusing DPC/ISR),
    capability and explicit-commit owners (`arch::PageTableRoot`, non-`Copy`
    `memory::stack::KernelStack`, aligned `arch::XSaveArea`, `memory::io::IoMapping`,
-   `memory::map::KernelMapping`, `memory::TlbBatch`, non-`Copy` `memory::cache::CacheSlot`,
+   `memory::{OwnedFrame, OwnedFrames}`, `memory::map::KernelMapping`, `memory::TlbBatch`, non-`Copy` `memory::cache::CacheSlot`,
    `#[must_use]` `memory::space::DetachedView`, `#[must_use]` `loader::Image`,
    `memory::pool::{PoolBox, PoolBlock, PoolArc, PoolVec}`,
    `kcore::apc::{CriticalRegionGuard, GuardedRegionGuard}`,
@@ -146,8 +146,9 @@ points to the design document that holds the mechanism.
    `nk_fsrtl::mcb::McbPairs`) prevent unit confusion and hot-path copying.
    - *Enforcer:* workspace-wide `clippy::let_underscore_must_use = "deny"` and
      compiler `must_use` diagnostics, `arch::set_irql`, `region-guard`,
-     `pool-free`, `pool-alloc`, and `ob-ref` confinement checks (with
-     `raw_pool_alloc` and `raw_ob_ref_deref` both locked at `0`) in
+     `pool-free`, `pool-alloc`, `frame-alloc`, `thread-current`, and `ob-ref`
+     confinement checks (with `raw_pool_alloc`, `raw_frame_alloc`,
+     `raw_thread_current`, and `raw_ob_ref_deref` all locked at `0`) in
      `tools/unsafe_audit_gate.py`, and lock/IRQL rank checks;
      `doc/LOCKING.md`.
 
@@ -161,8 +162,8 @@ points to the design document that holds the mechanism.
      the workspace, live registry value and hive byte quotas in `lib/registry`,
      compiler totality lints (`clippy::unwrap_used`,
      `expect_used`, `panic`, `indexing_slicing`, `arithmetic_side_effects`)
-     denied on untrusted-input parsers (`lib/pe`, `lib/registry/regf.rs`,
-     `lib/security/ci.rs`, `lib/memory/{probe,vad,reloc,image}.rs`,
+     denied on untrusted-input parsers (`lib/pe`, `lib/acpi/{dmar,iort}.rs`,
+     `lib/registry/regf.rs`, `lib/security/ci.rs`, `lib/memory/{probe,vad,reloc,image}.rs`,
      `lib/rtl/{format,scan,message,version}.rs`, `kernel/syscall/capture.rs`),
      deterministic host corruption sweeps in `make test`, hostile Ring 3
      syscall storm in `make gate-full`, and boundary mutants in
