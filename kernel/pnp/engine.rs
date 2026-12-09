@@ -656,7 +656,7 @@ fn query_remove_subtree_locked(eng: &EngineHeld, pdo: usize) -> Result<(), (NTST
     let Some(root) = node::get(pdo) else {
         return Err((STATUS_NO_SUCH_DEVICE, 0));
     };
-    if root.state().is_deferred_removal() {
+    if root.parent == 0 || root.state().is_deferred_removal() {
         return Err((STATUS_UNSUCCESSFUL, 0));
     }
     let ResolvedClosure { targets, .. } = collect_removal_closure(eng, pdo, false)?;
@@ -737,6 +737,9 @@ fn eject_device_locked(eng: &EngineHeld, pdo: &Pdo) -> NTSTATUS {
             ej_st
         };
     };
+    if root.parent == 0 {
+        return STATUS_INVALID_DEVICE_REQUEST;
+    }
     if root.state().is_deferred_removal() {
         return STATUS_UNSUCCESSFUL;
     }
@@ -2181,9 +2184,13 @@ fn rebalance_self(eng: &EngineHeld, pdo: &Pdo) -> Result<(), NTSTATUS> {
         let Some((target_peer, _)) = peer_descriptor(eng, &found, Some(&new_filtered)) else {
             return Err(STATUS_INVALID_PARAMETER);
         };
+        let mut subtree_nodes = Vec::new();
+        collect_started_subtree_bottom_up(pdo_addr, &mut subtree_nodes);
         let direct = with_claims(eng, |claims| {
             let mut trial = claims.clone();
-            trial.release(pdo_addr);
+            for sub in &subtree_nodes {
+                trial.release(sub.addr());
+            }
             let exempt =
                 |h: usize| h == target_peer.holder || target_peer.exempt_holders.contains(&h);
             target_peer.lists.iter().find_map(|list| {
@@ -2297,9 +2304,11 @@ fn rebalance_for_start(eng: &EngineHeld, found: &Node, filtered: &[u8]) -> Optio
         }
     }
 
-    // 2. If parent is a stoppable PCI bridge, try expanding/relocating its
-    // forwarding windows and repacking its started children + target.
+    // 2. If parent is a stoppable PCI bridge constraining this device with
+    // forwarding windows, try expanding/relocating its windows and repacking
+    // its started children + target.
     if found.parent != 0
+        && !target_peer.parent_windows.is_empty()
         && let Some(bridge_node) = node::get(found.parent)
         && bridge_node.state() == State::Started
         && subtree_stoppable(found.parent)
@@ -2406,11 +2415,15 @@ fn start(eng: &EngineHeld, pdo: &Pdo) {
 fn give_up(eng: &EngineHeld, pdo: &Pdo, problem: u32, why: core::fmt::Arguments<'_>) {
     let pdo_addr = pdo.addr();
     super::interface::device_stopped(pdo, false);
+    super::depend::forget(pdo_addr);
     query::pnp_simple(pdo, IRP_MN_REMOVE_DEVICE);
     // SAFETY: `pdo` owns a live OB reference to the PDO.
     unsafe { crate::power::fx::abandon_device(pdo.as_ptr()) };
     take_back(eng, pdo);
     if let Some(found) = node::get(pdo_addr) {
+        for svc in &found.drivers {
+            registry::service_stopped_serving(svc, &found.instance);
+        }
         registry::clear_allocation(&found.instance);
     }
     node::with(pdo_addr, |node| node.drivers = Vec::new());
