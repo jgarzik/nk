@@ -1321,13 +1321,7 @@ impl SubjectContext {
     /// Capture the calling thread's subject context (primary token plus active
     /// impersonation token and level, if any).
     pub(crate) fn capture() -> Self {
-        let cur_proc = process::current_ptr();
-        let primary = if cur_proc.is_null() {
-            None
-        } else {
-            // SAFETY: `cur_proc` is the live running `Process` (`SafeBody`).
-            unsafe { &*cur_proc }.primary_token()
-        };
+        let primary = process::with_active_address_space(process::Process::primary_token).flatten();
         let client = crate::kcore::thread::with_running_thread(|th| {
             impersonate::reference(th).map(|worn| (worn.token, worn.level))
         })
@@ -1407,16 +1401,10 @@ impl CapturedSubject {
     ) -> Self {
         let (audit_id, primary) = match proc_ref {
             Some(proc) => (crate::rt::usize_from_u64(proc.pid()), proc.primary_token()),
-            None => {
-                let cur = process::current_ptr();
-                if cur.is_null() {
-                    (0, None)
-                } else {
-                    // SAFETY: `cur` is the live running `Process` (`SafeBody`).
-                    let proc = unsafe { &*cur };
-                    (crate::rt::usize_from_u64(proc.pid()), proc.primary_token())
-                }
-            }
+            None => process::with_active_address_space(|proc| {
+                (crate::rt::usize_from_u64(proc.pid()), proc.primary_token())
+            })
+            .unwrap_or((0, None)),
         };
         let client = thread.and_then(impersonate::reference);
         Self {

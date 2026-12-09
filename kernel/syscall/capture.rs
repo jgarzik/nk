@@ -85,10 +85,10 @@ impl PreviousMode {
 /// to bypass handle-access or pointer-probe checks.
 pub(crate) struct Requestor<'s> {
     mode: PreviousMode,
-    /// Address space (`ApcState.Process`) active when this `Requestor` was
-    /// minted (`null` for `const fn Requestor::user()`, which requires
-    /// `ApcStateIndex == 0`).
-    entry_process: *const crate::process::process::Process,
+    /// Pointer-identity key of the address space (`ApcState.Process`) active
+    /// when this `Requestor` was minted (`0` for `const fn Requestor::user()`,
+    /// which requires `ApcStateIndex == 0`).
+    entry_process: usize,
     _scope: PhantomData<&'s ()>,
     _not_send_sync: PhantomData<*const ()>,
 }
@@ -103,7 +103,7 @@ impl<'s> Requestor<'s> {
     pub(in crate::syscall) fn from_current_thread() -> Self {
         Self {
             mode: thread::previous_mode(),
-            entry_process: crate::process::process::current_ptr().cast_const(),
+            entry_process: crate::process::process::active_address_space_id(),
             _scope: PhantomData,
             _not_send_sync: PhantomData,
         }
@@ -120,7 +120,7 @@ impl<'s> Requestor<'s> {
     pub(crate) unsafe fn from_mode(mode: PreviousMode) -> Self {
         Self {
             mode,
-            entry_process: crate::process::process::current_ptr().cast_const(),
+            entry_process: crate::process::process::active_address_space_id(),
             _scope: PhantomData,
             _not_send_sync: PhantomData,
         }
@@ -136,7 +136,7 @@ impl<'s> Requestor<'s> {
     pub(crate) const fn user() -> Requestor<'static> {
         Requestor {
             mode: PreviousMode::User,
-            entry_process: core::ptr::null(),
+            entry_process: 0,
             _scope: PhantomData,
             _not_send_sync: PhantomData,
         }
@@ -152,7 +152,7 @@ impl<'s> Requestor<'s> {
     pub(crate) unsafe fn kernel() -> Self {
         Self {
             mode: PreviousMode::Kernel,
-            entry_process: core::ptr::null(),
+            entry_process: 0,
             _scope: PhantomData,
             _not_send_sync: PhantomData,
         }
@@ -171,11 +171,11 @@ impl<'s> Requestor<'s> {
     #[inline]
     pub(crate) fn access_mode(&self) -> Result<PreviousMode, NTSTATUS> {
         if self.mode.is_user() {
-            if self.entry_process.is_null() {
+            if self.entry_process == 0 {
                 if thread::is_attached() {
                     return Err(STATUS_ACCESS_VIOLATION);
                 }
-            } else if crate::process::process::current_ptr().cast_const() != self.entry_process {
+            } else if crate::process::process::active_address_space_id() != self.entry_process {
                 return Err(STATUS_ACCESS_VIOLATION);
             }
         }
@@ -1377,7 +1377,7 @@ impl<'a> UserHalf<'a> {
         Self {
             rq: Requestor {
                 mode: PreviousMode::User,
-                entry_process: core::ptr::from_ref(att.process()),
+                entry_process: core::ptr::from_ref(att.process()).addr(),
                 _scope: PhantomData,
                 _not_send_sync: PhantomData,
             },

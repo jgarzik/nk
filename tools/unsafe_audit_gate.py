@@ -64,6 +64,7 @@ PROD_METRICS = (
     "raw_pool_alloc",
     "raw_frame_alloc",
     "raw_thread_current",
+    "raw_process_current",
 )
 
 SELFTEST_METRICS = (
@@ -147,6 +148,13 @@ RAW_THREAD_CURRENT_RE = re.compile(
     r"|\bkcore::thread::\{(?:\{[^{}]*\}|[^{}])*\bself\s+as\b"
     r"|\bkcore::thread::\*"
     r"|\bkcore::thread\s+as\b)"
+)
+RAW_PROCESS_CURRENT_RE = re.compile(
+    r"(?:\bprocess::(?:current_ptr|current_thread_process)\b"
+    r"|\bprocess::\{(?:\{[^{}]*\}|[^{}])*\b(?:current_ptr|current_thread_process)\b"
+    r"|\bprocess::process::\{(?:\{[^{}]*\}|[^{}])*\bself\s+as\b"
+    r"|\bprocess::process::\*"
+    r"|\bprocess::process\s+as\b)"
 )
 RAW_OB_REF_DEREF_RE = re.compile(
     r"(?:\bobject::(?:reference|dereference)\s*\("
@@ -809,6 +817,8 @@ def measure_metrics(
             c["raw_frame_alloc"] += len(RAW_FRAME_ALLOC_RE.findall(code))
         if not rel_str.startswith("kernel/kcore/"):
             c["raw_thread_current"] += len(RAW_THREAD_CURRENT_RE.findall(code))
+        if not rel_str.startswith("kernel/process/"):
+            c["raw_process_current"] += len(RAW_PROCESS_CURRENT_RE.findall(code))
 
         for idx_fn, (m, args, brace, body_end) in enumerate(fn_defs):
             is_unsafe = bool(m.group("unsafe"))
@@ -1298,6 +1308,29 @@ def check_thread_current_confinement(repo: pathlib.Path) -> list[str]:
                 f"thread-current-confinement: `{rel_str}:{lineno}` references `{m.group(0).strip()}` "
                 "outside `kernel/kcore/` (use `CurrentThread`, `with_running_thread`, "
                 "or `current_id` instead)"
+            )
+    return errors
+
+
+def check_process_current_confinement(repo: pathlib.Path) -> list[str]:
+    """Confine raw `process::{current_ptr,current_thread_process}()` calls to `kernel/process/`."""
+    errors: list[str] = []
+    kernel_dir = repo / "kernel"
+    if not kernel_dir.exists():
+        return errors
+    for path in sorted(kernel_dir.rglob("*.rs")):
+        rel = path.relative_to(repo)
+        rel_str = rel.as_posix()
+        if is_selftest_file(rel_str) or rel_str.startswith("kernel/process/"):
+            continue
+        raw = path.read_text(encoding="utf-8")
+        code = mask_cfg_test_items(raw, strip_comments_and_strings(raw))
+        for m in RAW_PROCESS_CURRENT_RE.finditer(code):
+            lineno = code[: m.start()].count("\n") + 1
+            errors.append(
+                f"process-current-confinement: `{rel_str}:{lineno}` references `{m.group(0).strip()}` "
+                "outside `kernel/process/` (use `CurrentProcess`, `with_active_address_space`, "
+                "`active_address_space_ref`, or `active_address_space_id` instead)"
             )
     return errors
 
@@ -1823,6 +1856,7 @@ def run_all_checks(
     errors.extend(check_pool_alloc_confinement(repo))
     errors.extend(check_frame_alloc_confinement(repo))
     errors.extend(check_thread_current_confinement(repo))
+    errors.extend(check_process_current_confinement(repo))
     errors.extend(check_ob_ref_confinement(repo))
     errors.extend(check_no_interior_svc_thunks(repo))
     errors.extend(check_no_mode_escape_hatches(repo))

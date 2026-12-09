@@ -1,7 +1,7 @@
 # Exports implemented in `kernel/process`.
 
 impl safe KeGetCurrentThread() -> *mut crate::kcore::thread::Thread => kcore::thread::KeGetCurrentThread
-impl safe IoGetCurrentProcess() -> *mut crate::process::process::Process => export::shims::IoGetCurrentProcess
+impl safe IoGetCurrentProcess() -> *mut crate::process::process::Process => process::process::IoGetCurrentProcess
 impl unsafe IoThreadToProcess(*mut crate::kcore::thread::Thread) -> *mut crate::process::process::Process => process::process::IoThreadToProcess
 impl <=APC unsafe PsCreateSystemThread(*mut *mut core::ffi::c_void, u32, *mut core::ffi::c_void, *mut core::ffi::c_void, *mut core::ffi::c_void, Option<crate::process::StartRoutine>, *mut core::ffi::c_void) -> nk_ntabi::status::NTSTATUS => process::PsCreateSystemThread
 impl safe PsGetHostSilo() -> *mut core::ffi::c_void => process::PsGetHostSilo
@@ -33,7 +33,7 @@ impl unsafe PsDereferenceSiloContext(*mut core::ffi::c_void) => process::silo::P
 impl unsafe PsReferenceSiloContext(*mut core::ffi::c_void) => process::silo::PsReferenceSiloContext
 impl unsafe PsDetachSiloFromCurrentThread(*mut core::ffi::c_void) => process::silo::PsDetachSiloFromCurrentThread
 impl safe PsFreeSiloContextSlot(u32) -> nk_ntabi::status::NTSTATUS => process::silo::PsFreeSiloContextSlot
-impl safe PsGetCurrentProcess() -> *mut crate::process::process::Process => export::shims::PsGetCurrentProcess
+impl safe PsGetCurrentProcess() -> *mut crate::process::process::Process => process::process::PsGetCurrentProcess
 impl safe PsIsDiskCountersEnabled() -> u8 => process::process::PsIsDiskCountersEnabled
 impl unsafe PsUpdateDiskCounters(*mut crate::process::process::Process, u64, u64, u32, u32, u32) => process::process::PsUpdateDiskCounters
 impl unsafe PsGetThreadProcess(*mut crate::kcore::thread::Thread) -> *mut crate::process::process::Process => process::process::PsGetThreadProcess
@@ -106,7 +106,7 @@ impl safe_key PsIsWin32KFilterEnabledForProcess(*mut crate::process::process::Pr
 impl safe_key PsIsProcessCommitRelinquished(*mut crate::process::process::Process) -> u8 => process::process::PsIsProcessCommitRelinquished
 impl safe PsIsWin32KFilterAuditEnabled() -> u8 => process::process::PsIsWin32KFilterAuditEnabled
 impl safe_key PsIsWin32KFilterAuditEnabledForProcess(*mut crate::process::process::Process) -> u8 => process::process::PsIsWin32KFilterAuditEnabledForProcess
-impl safe PsGetCurrentThreadProcess() -> *mut crate::process::process::Process => export::shims::PsGetCurrentThreadProcess
+impl safe PsGetCurrentThreadProcess() -> *mut crate::process::process::Process => process::process::PsGetCurrentThreadProcess
 impl safe PsGetCurrentThreadProcessId() -> *mut core::ffi::c_void => process::process::PsGetCurrentThreadProcessId
 impl safe PsGetCurrentThreadPreviousMode() -> i8 => export::shims::ExGetPreviousMode
 impl unsafe PsGetThreadId(*mut crate::kcore::thread::Thread) -> *mut core::ffi::c_void => process::process::PsGetThreadId

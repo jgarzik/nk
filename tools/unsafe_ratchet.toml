@@ -15,7 +15,7 @@ io_raw_deref_allowlist = [
 
 [production]
 interior_unsafe_fn = 943
-unsafe_stmts = 9747
+unsafe_stmts = 9743
 safe_fn_raw_ptr = 210
 unsafe_impl_send_sync = 58
 missing_invariants = 0
@@ -32,6 +32,7 @@ raw_ob_ref_deref = 0
 raw_pool_alloc = 0
 raw_frame_alloc = 0
 raw_thread_current = 0
+raw_process_current = 0
 
 [selftest]
 unsafe_stmts = 6200
@@ -58,6 +59,7 @@ raw_ob_ref_deref = 0
 raw_pool_alloc = 0
 raw_frame_alloc = 0
 raw_thread_current = 0
+raw_process_current = 0
 
 [subsystems.arch]
 interior_unsafe_fn = 86
@@ -78,6 +80,7 @@ raw_ob_ref_deref = 0
 raw_pool_alloc = 0
 raw_frame_alloc = 0
 raw_thread_current = 0
+raw_process_current = 0
 
 [subsystems.cache]
 interior_unsafe_fn = 39
@@ -98,6 +101,7 @@ raw_ob_ref_deref = 0
 raw_pool_alloc = 0
 raw_frame_alloc = 0
 raw_thread_current = 0
+raw_process_current = 0
 
 [subsystems.debug]
 interior_unsafe_fn = 2
@@ -118,6 +122,7 @@ raw_ob_ref_deref = 0
 raw_pool_alloc = 0
 raw_frame_alloc = 0
 raw_thread_current = 0
+raw_process_current = 0
 
 [subsystems.executive]
 interior_unsafe_fn = 42
@@ -138,6 +143,7 @@ raw_ob_ref_deref = 0
 raw_pool_alloc = 0
 raw_frame_alloc = 0
 raw_thread_current = 0
+raw_process_current = 0
 
 [subsystems.export]
 interior_unsafe_fn = 0
@@ -158,10 +164,11 @@ raw_ob_ref_deref = 0
 raw_pool_alloc = 0
 raw_frame_alloc = 0
 raw_thread_current = 0
+raw_process_current = 0
 
 [subsystems.fsrtl]
 interior_unsafe_fn = 62
-unsafe_stmts = 857
+unsafe_stmts = 856
 safe_fn_raw_ptr = 11
 unsafe_impl_send_sync = 4
 missing_invariants = 0
@@ -178,6 +185,7 @@ raw_ob_ref_deref = 0
 raw_pool_alloc = 0
 raw_frame_alloc = 0
 raw_thread_current = 0
+raw_process_current = 0
 
 [subsystems.hal]
 interior_unsafe_fn = 28
@@ -198,6 +206,7 @@ raw_ob_ref_deref = 0
 raw_pool_alloc = 0
 raw_frame_alloc = 0
 raw_thread_current = 0
+raw_process_current = 0
 
 [subsystems.hwerror]
 interior_unsafe_fn = 3
@@ -218,10 +227,11 @@ raw_ob_ref_deref = 0
 raw_pool_alloc = 0
 raw_frame_alloc = 0
 raw_thread_current = 0
+raw_process_current = 0
 
 [subsystems.io]
 interior_unsafe_fn = 192
-unsafe_stmts = 2215
+unsafe_stmts = 2214
 safe_fn_raw_ptr = 27
 unsafe_impl_send_sync = 4
 missing_invariants = 0
@@ -238,6 +248,7 @@ raw_ob_ref_deref = 0
 raw_pool_alloc = 0
 raw_frame_alloc = 0
 raw_thread_current = 0
+raw_process_current = 0
 
 [subsystems.kcore]
 interior_unsafe_fn = 151
@@ -258,6 +269,7 @@ raw_ob_ref_deref = 0
 raw_pool_alloc = 0
 raw_frame_alloc = 0
 raw_thread_current = 0
+raw_process_current = 0
 
 [subsystems.loader]
 interior_unsafe_fn = 3
@@ -278,6 +290,7 @@ raw_ob_ref_deref = 0
 raw_pool_alloc = 0
 raw_frame_alloc = 0
 raw_thread_current = 0
+raw_process_current = 0
 
 [subsystems.memory]
 interior_unsafe_fn = 40
@@ -298,6 +311,7 @@ raw_ob_ref_deref = 0
 raw_pool_alloc = 0
 raw_frame_alloc = 0
 raw_thread_current = 0
+raw_process_current = 0
 
 [subsystems.object]
 interior_unsafe_fn = 79
@@ -318,6 +332,7 @@ raw_ob_ref_deref = 0
 raw_pool_alloc = 0
 raw_frame_alloc = 0
 raw_thread_current = 0
+raw_process_current = 0
 
 [subsystems.pnp]
 interior_unsafe_fn = 23
@@ -338,6 +353,7 @@ raw_ob_ref_deref = 0
 raw_pool_alloc = 0
 raw_frame_alloc = 0
 raw_thread_current = 0
+raw_process_current = 0
 
 [subsystems.power]
 interior_unsafe_fn = 11
@@ -358,6 +374,7 @@ raw_ob_ref_deref = 0
 raw_pool_alloc = 0
 raw_frame_alloc = 0
 raw_thread_current = 0
+raw_process_current = 0
 
 [subsystems.process]
 interior_unsafe_fn = 22
@@ -378,6 +395,7 @@ raw_ob_ref_deref = 0
 raw_pool_alloc = 0
 raw_frame_alloc = 0
 raw_thread_current = 0
+raw_process_current = 0
 
 [subsystems.registry]
 interior_unsafe_fn = 15
@@ -398,6 +416,7 @@ raw_ob_ref_deref = 0
 raw_pool_alloc = 0
 raw_frame_alloc = 0
 raw_thread_current = 0
+raw_process_current = 0
 
 [subsystems.root]
 interior_unsafe_fn = 4
@@ -418,6 +437,7 @@ raw_ob_ref_deref = 0
 raw_pool_alloc = 0
 raw_frame_alloc = 0
 raw_thread_current = 0
+raw_process_current = 0
 
 [subsystems.rtl]
 interior_unsafe_fn = 49
@@ -438,10 +458,11 @@ raw_ob_ref_deref = 0
 raw_pool_alloc = 0
 raw_frame_alloc = 0
 raw_thread_current = 0
+raw_process_current = 0
 
 [subsystems.security]
 interior_unsafe_fn = 40
-unsafe_stmts = 512
+unsafe_stmts = 510
 safe_fn_raw_ptr = 11
 unsafe_impl_send_sync = 1
 missing_invariants = 0
@@ -458,6 +479,7 @@ raw_ob_ref_deref = 0
 raw_pool_alloc = 0
 raw_frame_alloc = 0
 raw_thread_current = 0
+raw_process_current = 0
 
 [subsystems.syscall]
 interior_unsafe_fn = 50
@@ -478,6 +500,7 @@ raw_ob_ref_deref = 0
 raw_pool_alloc = 0
 raw_frame_alloc = 0
 raw_thread_current = 0
+raw_process_current = 0
 
 [subsystems.tracing]
 interior_unsafe_fn = 1
@@ -498,6 +521,7 @@ raw_ob_ref_deref = 0
 raw_pool_alloc = 0
 raw_frame_alloc = 0
 raw_thread_current = 0
+raw_process_current = 0
 
 [subsystems.transaction]
 interior_unsafe_fn = 1
@@ -518,3 +542,4 @@ raw_ob_ref_deref = 0
 raw_pool_alloc = 0
 raw_frame_alloc = 0
 raw_thread_current = 0
+raw_process_current = 0

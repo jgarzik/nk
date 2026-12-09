@@ -2887,7 +2887,7 @@ nk_harden_ss_end:
             create: u8,
         ) {
             if create == 0 && pid.addr() == EXIT_WATCH_PID.load(Ordering::Acquire) {
-                EXIT_CALLER_PROC.store(process::current_ptr().addr(), Ordering::Release);
+                EXIT_CALLER_PROC.store(process::active_address_space_id(), Ordering::Release);
             }
         }
         fn exit_ctx_child_thread(_: usize) {

@@ -1102,10 +1102,18 @@ pub(crate) fn in_address_space(process: &Process) -> bool {
     core::ptr::eq(current_ptr(), process)
 }
 
+/// Pointer-identity key for the process whose address space is currently active
+/// (`KTHREAD.ApcState.Process`), or `0` during early boot. Wait-free and valid
+/// at any IRQL.
+#[inline]
+pub(crate) fn active_address_space_id() -> usize {
+    current_ptr().addr()
+}
+
 /// Typed internal equivalent of `PsGetCurrentProcess` / `IoGetCurrentProcess`:
 /// the process whose address space the calling thread is in (`ApcState.Process`).
 #[inline]
-pub(crate) fn current_ptr() -> *mut Process {
+pub(in crate::process) fn current_ptr() -> *mut Process {
     thread::with_running_thread(|t| {
         // SAFETY: the running thread's block; the field is pointer-aligned
         // and only the thread itself changes it.
@@ -1978,9 +1986,34 @@ pub(crate) extern "C" fn PsIsWin32KFilterAuditEnabledForProcess(_process: *mut P
 }
 
 /// Owning `EPROCESS` of the current thread (not the attached process).
-pub(crate) fn current_thread_process() -> *mut Process {
+pub(in crate::process) fn current_thread_process() -> *mut Process {
     // SAFETY: current thread is live.
     unsafe { thread_process(&*crate::kcore::pcr::current_thread().cast()) }
+}
+
+/// [`PsGetCurrentProcess`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-psgetcurrentprocess).
+#[allow(non_snake_case)]
+#[deprecated(
+    note = "export edge only; use CurrentProcess, with_active_address_space, or active_address_space_id inside NK"
+)]
+pub(crate) extern "C" fn PsGetCurrentProcess() -> *mut Process {
+    current_ptr()
+}
+
+/// [`IoGetCurrentProcess`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iogetcurrentprocess).
+#[allow(non_snake_case)]
+#[deprecated(
+    note = "export edge only; use CurrentProcess, with_active_address_space, or active_address_space_id inside NK"
+)]
+pub(crate) extern "C" fn IoGetCurrentProcess() -> *mut Process {
+    current_ptr()
+}
+
+/// `PsGetCurrentThreadProcess`.
+#[allow(non_snake_case)]
+#[deprecated(note = "export edge only; use CurrentProcess inside NK")]
+pub(crate) extern "C" fn PsGetCurrentThreadProcess() -> *mut Process {
+    current_thread_process()
 }
 
 /// `PsGetCurrentThreadProcessId`: PID of the current thread's owning process.

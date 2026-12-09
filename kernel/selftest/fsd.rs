@@ -126,7 +126,7 @@ fn with_driver<T>(test: impl FnOnce() -> Result<T, &'static str>) -> Result<T, &
 /// that each field read is told apart. Returns the cases checked.
 fn requestor_process() -> Result<u32, &'static str> {
     let system = process::system().addr();
-    if system == 0 || process::current_ptr().addr() != system {
+    if system == 0 || process::active_address_space_id() != system {
         return Err("the current process is not the System process");
     }
     CREATE_REQUESTOR.store(0, Ordering::Release);

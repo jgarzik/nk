@@ -488,8 +488,12 @@ impl IoLockedMdl {
         let is_user_range =
             start < user::USER_PROBE_ADDRESS && (in_user_process || memory::vm::has_vad_at(start));
         if is_user_range {
+            let proc_abi = crate::process::process::with_active_address_space(|p| {
+                core::ptr::from_ref(p).cast_mut().cast()
+            })
+            .unwrap_or(core::ptr::null_mut());
             // SAFETY: `mdl` is freshly allocated and exclusively owned here.
-            unsafe { (*mdl).Process = crate::process::process::current_ptr().cast() };
+            unsafe { (*mdl).Process = proc_abi };
         }
         for i in 0..page_count {
             let Some(page_va) = start.checked_add((i * PAGE_SIZE) as u64) else {
@@ -552,8 +556,12 @@ impl IoLockedMdl {
         let mut pins = pool::PoolVec::try_with_capacity(page_count)
             .map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
         if is_user_range {
+            let proc_abi = crate::process::process::with_active_address_space(|p| {
+                core::ptr::from_ref(p).cast_mut().cast()
+            })
+            .unwrap_or(core::ptr::null_mut());
             // SAFETY: `mdl` is freshly allocated and exclusively owned here.
-            unsafe { (*mdl).Process = crate::process::process::current_ptr().cast() };
+            unsafe { (*mdl).Process = proc_abi };
         }
         for (i, &seg_va) in segs.iter().enumerate() {
             let (pin, frame) = lock_one_page(seg_va as u64, is_user_range, mode, operation)?;
@@ -652,8 +660,12 @@ pub(crate) unsafe fn probe_and_lock(
     let is_user_range =
         start < user::USER_PROBE_ADDRESS && (in_user_process || memory::vm::has_vad_at(start));
     if is_user_range {
+        let proc_abi = crate::process::process::with_active_address_space(|p| {
+            core::ptr::from_ref(p).cast_mut().cast()
+        })
+        .unwrap_or(core::ptr::null_mut());
         // SAFETY: `mdl` is a live unlocked MDL owned by this probe.
-        unsafe { (*mdl).Process = crate::process::process::current_ptr().cast() };
+        unsafe { (*mdl).Process = proc_abi };
     }
     let pfn_base = mdl.wrapping_add(1).cast::<u64>();
     for i in 0..page_count {
@@ -1580,8 +1592,12 @@ pub(crate) unsafe extern "C" fn MmProbeAndLockSelectedPages(
             ));
         }
         if is_user_range {
+            let proc_abi = crate::process::process::with_active_address_space(|p| {
+                core::ptr::from_ref(p).cast_mut().cast()
+            })
+            .unwrap_or(core::ptr::null_mut());
             // SAFETY: `mdl` is a live unlocked MDL owned by this probe.
-            unsafe { (*mdl).Process = crate::process::process::current_ptr().cast() };
+            unsafe { (*mdl).Process = proc_abi };
         }
         let pfn_base = mdl.wrapping_add(1).cast::<u64>();
         let mut result = Ok(());

@@ -1132,7 +1132,9 @@ fn mdl_advance_mapped() -> Result<(), &'static str> {
         // Lock pages via kernel-mode probe and map into system VA.
         crate::io::mdl::MmProbeAndLockProcessPages(
             mdl,
-            crate::process::process::current_ptr(),
+            crate::process::process::CurrentProcess::get()
+                .ok_or("no current process")?
+                .ptr(),
             KERNEL_MODE,
             IO_READ_ACCESS,
         );
@@ -1183,7 +1185,9 @@ fn mdl_advance_mapped() -> Result<(), &'static str> {
                 let pfns = umdl.add(1).cast::<u64>();
                 pfns.add(0).write(p0.raw());
                 pfns.add(1).write(p1.raw());
-                let proc_ptr = crate::process::process::current_ptr();
+                let proc_ptr = crate::process::process::CurrentProcess::get()
+                    .ok_or("no current process")?
+                    .ptr();
                 (*umdl).Process = proc_ptr.cast();
                 (*umdl).MdlFlags |= MDL_PAGES_LOCKED;
 

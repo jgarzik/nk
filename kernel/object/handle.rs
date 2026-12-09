@@ -323,12 +323,8 @@ pub(crate) fn duplicate_into_child_same_slot(
 
 /// The current thread's attached process (`EPROCESS`).
 fn current_process() -> *mut crate::process::process::Process {
-    let p = crate::process::process::current_ptr();
-    if p.is_null() {
-        crate::process::process::system()
-    } else {
-        p
-    }
+    crate::process::process::with_active_address_space(|p| core::ptr::from_ref(p).cast_mut())
+        .unwrap_or_else(crate::process::process::system)
 }
 
 /// The handle table belonging to `process` (`EPROCESS.ObjectTable`), or

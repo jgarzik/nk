@@ -804,6 +804,37 @@ class UnsafeAuditGateTests(unittest.TestCase):
             self.assertEqual(len(errs), 3, errs)
             self.assertTrue(all("thread-current-confinement" in e for e in errs))
 
+    def test_process_current_confinement_rejects_raw_process_current_outside_process(
+        self,
+    ) -> None:
+        with scratch_dir() as tmp:
+            repo = make_repo(
+                pathlib.Path(tmp),
+                {
+                    "kernel/process/ok.rs": (
+                        "fn ok() {\n"
+                        "    let _ = process::current_ptr();\n"
+                        "    let _ = process::current_thread_process();\n"
+                        "}\n"
+                    ),
+                    "kernel/foo/bad.rs": (
+                        "use crate::process::process::{current_ptr, CurrentProcess};\n"
+                        "fn bad() {\n"
+                        "    let _ = process::current_ptr();\n"
+                        "    let _ = crate::process::process::current_thread_process();\n"
+                        "    let _ = CurrentProcess::get();\n"
+                        "    let _ = process::active_address_space_id();\n"
+                        "}\n"
+                    ),
+                },
+            )
+            prod, _ = gate.measure_metrics(repo)
+            self.assertEqual(prod["foo"]["raw_process_current"], 3)
+            self.assertEqual(prod["process"]["raw_process_current"], 0)
+            errs = gate.check_process_current_confinement(repo)
+            self.assertEqual(len(errs), 3, errs)
+            self.assertTrue(all("process-current-confinement" in e for e in errs))
+
 
 if __name__ == "__main__":
     unittest.main()
