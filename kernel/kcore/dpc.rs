@@ -85,8 +85,12 @@ pub(crate) fn prepare_cpu(number: usize) -> Result<(), &'static str> {
 static TIME_LIMIT: AtomicU64 = AtomicU64::new(DPC_TIME_LIMIT_TICKS * TIME_INCREMENT);
 
 /// The link inside a driver's DPC.
-fn link_of(dpc: *mut KDPC) -> *mut Link {
-    dpc.wrapping_byte_add(offset_of!(KDPC, DpcListEntry)).cast()
+macro_rules! link_of {
+    ($dpc:expr) => {{
+        let dpc: *mut KDPC = $dpc;
+        dpc.wrapping_byte_add(offset_of!(KDPC, DpcListEntry))
+            .cast::<Link>()
+    }};
 }
 
 /// The word that says which queue a DPC is on.
@@ -751,10 +755,10 @@ pub(crate) unsafe fn insert_queue(
             let importance = unsafe { importance_slot.read() };
             if importance == HIGH_IMPORTANCE {
                 // SAFETY: `dpc` is exclusively owned under `queue.list` lock and unlinked.
-                unsafe { list.push_front(link_of(dpc)) };
+                unsafe { list.push_front(link_of!(dpc)) };
             } else {
                 // SAFETY: `dpc` is exclusively owned under `queue.list` lock and unlinked.
-                unsafe { list.push(link_of(dpc)) };
+                unsafe { list.push(link_of!(dpc)) };
             }
         }
         free
@@ -814,7 +818,7 @@ pub(crate) unsafe extern "C" fn KeRemoveQueueDpc(dpc: *mut KDPC) -> u8 {
             continue;
         }
         // SAFETY: the DPC is on this queue, whose lock is held.
-        let removed = unsafe { list.remove(link_of(dpc)) };
+        let removed = unsafe { list.remove(link_of!(dpc)) };
         debug_assert!(removed);
         word.store(core::ptr::null_mut(), Ordering::Release);
         return 1;

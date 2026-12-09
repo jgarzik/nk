@@ -84,13 +84,13 @@ impl Queue {
         unsafe { (*at).next = d };
     }
 
-    fn remove(&mut self, target: *mut Deferred) -> bool {
+    fn remove(&mut self, target_addr: usize) -> bool {
         let mut prev: *mut Deferred = core::ptr::null_mut();
         let mut cur = self.head;
         while !cur.is_null() {
             // SAFETY: entries are the queue's while on it.
             let next = unsafe { (*cur).next };
-            if cur == target {
+            if cur.addr() == target_addr {
                 if prev.is_null() {
                     self.head = next;
                 } else {
@@ -233,7 +233,7 @@ pub(crate) fn can_i_write(bytes: u32, wait_for_it: bool, retrying: bool) -> bool
             if !self.armed.replace(false) {
                 return;
             }
-            if !DIRTY.lock().deferred.remove(self.entry) {
+            if !DIRTY.lock().deferred.remove(self.entry.addr()) {
                 // Another thread already popped `entry` and will signal `event`.
                 // SAFETY: stack event initialized above.
                 unsafe { wait::wait(Some(self.event.cast()), None) };

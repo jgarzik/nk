@@ -190,12 +190,12 @@ pub(crate) struct NkFileExt {
     pub device_hint: core::sync::atomic::AtomicPtr<DEVICE_OBJECT>,
     /// KTM `TXN_PARAMETER_BLOCK` pointer (`IoGetTransactionParameterBlock`).
     // ATOMIC(protocol(Lock-Free Publication and Claims)): KTM TXN_PARAMETER_BLOCK pointer published atomically
-    pub txn_parameters: core::sync::atomic::AtomicUsize,
+    pub txn_parameters: core::sync::atomic::AtomicPtr<c_void>,
     /// Per-file-object filter contexts (`FsRtl{Insert,Lookup,Remove}PerFileObjectContext`).
     pub contexts: kcore::SpinLock<Vec<usize>>,
     /// Per-file-object SFIO stream identifiers (`Io{Allocate,Get,Free}SfioStreamIdentifier`),
-    /// storing `(signature_addr, pool_block_addr)` pairs freed in [`deleted`].
-    pub sfio: kcore::SpinLock<Vec<(usize, usize)>>,
+    /// storing `(signature_addr, owned PoolBlock)` pairs freed automatically in [`deleted`].
+    pub sfio: kcore::SpinLock<Vec<(usize, crate::memory::pool::PoolBlock)>>,
     /// Target oplock key extracted from `IRP_MJ_CREATE` ECPs; synchronized by
     /// `fsrtl::oplock::OPLOCK_LOCK` and torn down in [`deleted`].
     oplock_key: core::cell::UnsafeCell<Option<[u8; 16]>>,
@@ -217,7 +217,7 @@ impl NkFileExt {
         Self {
             magic: NK_FILE_EXT_MAGIC,
             device_hint: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
-            txn_parameters: core::sync::atomic::AtomicUsize::new(0),
+            txn_parameters: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
             contexts: kcore::SpinLock::new(kcore::Rank::TableLeaf, Vec::new()),
             sfio: kcore::SpinLock::new(kcore::Rank::TableLeaf, Vec::new()),
             oplock_key: core::cell::UnsafeCell::new(None),
@@ -282,14 +282,8 @@ pub(crate) unsafe fn txn_parameter_block(file: *mut FILE_OBJECT) -> *mut c_void 
     let Some(ext) = (unsafe { ext_raw(file) }) else {
         return core::ptr::null_mut();
     };
-    let addr = ext
-        .txn_parameters
-        .load(core::sync::atomic::Ordering::Acquire);
-    if addr == 0 {
-        core::ptr::null_mut()
-    } else {
-        core::ptr::with_exposed_provenance_mut(addr)
-    }
+    ext.txn_parameters
+        .load(core::sync::atomic::Ordering::Acquire)
 }
 
 crate::define_right!(FILE_OBJECT =>

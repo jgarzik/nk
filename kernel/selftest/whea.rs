@@ -452,7 +452,7 @@ fn callers_packets() -> Result<(), &'static str> {
     }
     // The caller's blocks are still the caller's, and still named by
     // the descriptor.
-    let kept = pool::info(buffer).is_some() && pool::info(states).is_some();
+    let kept = pool::info(buffer.addr()).is_some() && pool::info(states.addr()).is_some();
     // SAFETY: a removed source's descriptor stays.
     let named = unsafe {
         let driver = (&raw const (*found).Info.DeviceDriverDescriptor).read_unaligned();

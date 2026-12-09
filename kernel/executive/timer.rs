@@ -493,7 +493,7 @@ mod embedded_tests {
         // The owner is told once the timer is gone: its block is no longer
         // a timer's.
         let timer = EXPECTED.load(Ordering::Acquire);
-        if pool::info(timer.cast()).is_some_and(|(_, tag)| tag == TAG) {
+        if pool::info(timer.addr()).is_some_and(|(_, tag)| tag == TAG) {
             TOLD_EARLY.fetch_add(1, Ordering::AcqRel);
         }
         if context.addr() == CONTEXT {

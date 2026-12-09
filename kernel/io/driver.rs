@@ -412,8 +412,7 @@ pub(crate) fn load_or_reinit_extended_service(path: &str) -> NTSTATUS {
     unsafe { (*object).DriverExtension = extension };
     // SAFETY: `object` is a fresh zeroed `DRIVER_OBJECT`.
     unsafe {
-        (*object).DriverStart =
-            core::ptr::with_exposed_provenance_mut(crate::rt::usize_from_u64(image_base));
+        (*object).DriverStart = image_base as PVOID;
     }
     let driver_size = u32::try_from(image_size).unwrap_or(u32::MAX);
     // SAFETY: `object` is a fresh zeroed `DRIVER_OBJECT`.
@@ -474,11 +473,15 @@ pub(crate) fn load_or_reinit_extended_service(path: &str) -> NTSTATUS {
     status
 }
 
-/// Pin `driver` for an installed `IoSetCompletionRoutineEx` so [`unload`] waits
-/// for the completion trampoline to finish before unmapping its image.
-pub(super) fn pin_completion(driver: *mut DRIVER_OBJECT) -> bool {
+/// Pin the driver at `driver_addr` for an installed `IoSetCompletionRoutineEx`
+/// so [`unload`] waits for the completion trampoline to finish before unmapping
+/// its image.
+pub(super) fn pin_completion(driver_addr: usize) -> bool {
     let mut drivers = DRIVERS.lock();
-    if let Some(record) = drivers.iter_mut().find(|r| r.object.as_ptr() == driver) {
+    if let Some(record) = drivers
+        .iter_mut()
+        .find(|r| r.object.as_ptr().addr() == driver_addr)
+    {
         record.active_completions += 1;
         true
     } else {
@@ -488,9 +491,12 @@ pub(super) fn pin_completion(driver: *mut DRIVER_OBJECT) -> bool {
 
 /// Release a pin taken by [`pin_completion`] after the completion trampoline
 /// has finished.
-pub(super) fn unpin_completion(driver: *mut DRIVER_OBJECT) {
+pub(super) fn unpin_completion(driver_addr: usize) {
     let mut drivers = DRIVERS.lock();
-    if let Some(record) = drivers.iter_mut().find(|r| r.object.as_ptr() == driver) {
+    if let Some(record) = drivers
+        .iter_mut()
+        .find(|r| r.object.as_ptr().addr() == driver_addr)
+    {
         record.active_completions = record.active_completions.saturating_sub(1);
     }
 }
@@ -673,6 +679,44 @@ pub(super) fn load(
     Ok(object)
 }
 
+/// Exclusive initialization handle passed to [`builtin`] / [`builtin_in`]
+/// callbacks while a freshly created built-in `DRIVER_OBJECT` is not yet
+/// published to any other thread.
+///
+/// # Invariants
+/// `self.raw` points to a freshly allocated, uniquely owned `DRIVER_OBJECT`
+/// valid for the duration of `'a`.
+pub(crate) struct BuiltinDriverInit<'a> {
+    raw: core::ptr::NonNull<DRIVER_OBJECT>,
+    _scope: core::marker::PhantomData<&'a mut DRIVER_OBJECT>,
+}
+
+impl BuiltinDriverInit<'_> {
+    /// Install a `MajorFunction[major]` IRP dispatch routine.
+    pub(crate) fn set_dispatch(&mut self, major: u8, routine: DRIVER_DISPATCH) {
+        assert!(
+            usize::from(major) <= IRP_MJ_MAXIMUM_FUNCTION,
+            "builtin driver major function out of range"
+        );
+        let slot = self
+            .raw
+            .as_ptr()
+            .wrapping_byte_add(core::mem::offset_of!(DRIVER_OBJECT, MajorFunction))
+            .cast::<DriverFn<DRIVER_DISPATCH>>()
+            .wrapping_add(usize::from(major));
+        // SAFETY: per `BuiltinDriverInit` invariants, `self.raw` is uniquely
+        // owned during initialization and `major <= IRP_MJ_MAXIMUM_FUNCTION`.
+        unsafe { slot.write(DriverFn::some(routine)) };
+    }
+
+    /// Raw pointer to the `DRIVER_OBJECT` under initialization (for test
+    /// harnesses populating `DriverExtension` fields).
+    #[allow(dead_code)]
+    pub(crate) fn as_ptr(&self) -> *mut DRIVER_OBJECT {
+        self.raw.as_ptr()
+    }
+}
+
 /// Make the driver object `\Driver\<name>` of a driver that is part of
 /// the kernel: the Plug and Play manager's own, the HAL's, a test's.
 /// It has no image and no service key; `setup` gives it its dispatch
@@ -680,7 +724,7 @@ pub(super) fn load(
 /// name like any running driver ([`running`]).
 pub(crate) fn builtin(
     name: &str,
-    setup: impl FnOnce(*mut DRIVER_OBJECT),
+    setup: impl FnOnce(&mut BuiltinDriverInit<'_>),
 ) -> Result<*mut DRIVER_OBJECT, DriverError> {
     builtin_in("\\Driver\\", name, setup)
 }
@@ -690,7 +734,7 @@ pub(crate) fn builtin(
 pub(crate) fn builtin_in(
     prefix: &str,
     name: &str,
-    setup: impl FnOnce(*mut DRIVER_OBJECT),
+    setup: impl FnOnce(&mut BuiltinDriverInit<'_>),
 ) -> Result<*mut DRIVER_OBJECT, DriverError> {
     let driver_name = wide(prefix, name);
     let service_off = prefix.encode_utf16().count();
@@ -731,7 +775,11 @@ pub(crate) fn builtin_in(
         [DriverFn::some(irp::invalid_device_request); IRP_MJ_MAXIMUM_FUNCTION + 1];
     // SAFETY: `object` is a fresh zeroed `DRIVER_OBJECT` nothing else knows yet.
     unsafe { (*object).MajorFunction = default_dispatch };
-    setup(object);
+    let mut init = BuiltinDriverInit {
+        raw: core::ptr::NonNull::new(object).expect("newly created DRIVER_OBJECT is non-null"),
+        _scope: core::marker::PhantomData,
+    };
+    setup(&mut init);
     let mut drivers = DRIVERS.lock();
     drivers.reserve_exact(1);
     drivers.push(Record {

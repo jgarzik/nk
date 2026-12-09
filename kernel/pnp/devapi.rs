@@ -156,7 +156,7 @@ impl<'s> Caller<'s> {
         if !(2..=4096).contains(&len) || (len & 1) != 0 {
             return Err(STATUS_INVALID_PARAMETER);
         }
-        let src = core::ptr::with_exposed_provenance::<u8>(crate::rt::usize_from_u64(ptr));
+        let src = capture::nested_va_ptr(capture::UserVa::from_u64(ptr));
         // SAFETY: `ptr` and `byte_len` come exclusively from `self.in_buf`,
         // single-fetched from the IOCTL input block under `self.rq`.
         let raw = unsafe { self.rq.nested_in_buf(src, len) }.capture_all()?;
@@ -387,10 +387,7 @@ fn find_node(instance: &str) -> Option<(Node, crate::object::object::ObRef)> {
         node::by_instance(instance)?
     };
     node::with(pdo, |n| {
-        let ptr = core::ptr::with_exposed_provenance_mut::<u8>(pdo);
-        // SAFETY: `node::TREE` holds a reference to `pdo` while locked.
-        let held = unsafe { crate::object::object::ObRef::new(ptr) };
-        (n.clone(), held)
+        (n.clone(), n.pdo_ref().as_ob_ref().clone().into_untyped())
     })
 }
 
@@ -1054,7 +1051,7 @@ fn handle_set_object_property(caller: Caller<'_>) -> (NTSTATUS, usize) {
         // IOCTL input block; probed/fault-copied for `UserMode`.
         match unsafe {
             caller.rq.nested_in_buf(
-                core::ptr::with_exposed_provenance(crate::rt::usize_from_u64(data_ptr)),
+                capture::nested_va_ptr(capture::UserVa::from_u64(data_ptr)),
                 data_len as usize,
             )
         }
@@ -1355,7 +1352,7 @@ unsafe extern "C" fn ioctl(_dev: *mut DEVICE_OBJECT, req: *mut IRP) -> NTSTATUS 
                 code,
                 in_len,
                 out_len,
-                core::ptr::with_exposed_provenance::<u8>(crate::rt::usize_from_u64(params[3])),
+                capture::nested_va_ptr(capture::UserVa::from_u64(params[3])),
                 loc.file_object() as usize,
             )
         }
@@ -1483,12 +1480,10 @@ unsafe extern "C" fn ioctl(_dev: *mut DEVICE_OBJECT, req: *mut IRP) -> NTSTATUS 
 /// Register `\Driver\DeviceApi` and create `\Device\DeviceApi`.
 pub(crate) fn init() -> Result<(), &'static str> {
     let drv = driver::builtin_in("\\Driver\\", "DeviceApi", |obj| {
-        // SAFETY: fresh driver object being initialized.
-        let table = unsafe { &mut (*obj).MajorFunction };
-        table[usize::from(IRP_MJ_CREATE)] = crate::kcore::seh::DriverFn::some(complete_ok);
-        table[usize::from(IRP_MJ_CLEANUP)] = crate::kcore::seh::DriverFn::some(complete_ok);
-        table[usize::from(IRP_MJ_CLOSE)] = crate::kcore::seh::DriverFn::some(complete_ok);
-        table[usize::from(IRP_MJ_DEVICE_CONTROL)] = crate::kcore::seh::DriverFn::some(ioctl);
+        obj.set_dispatch(IRP_MJ_CREATE, complete_ok);
+        obj.set_dispatch(IRP_MJ_CLEANUP, complete_ok);
+        obj.set_dispatch(IRP_MJ_CLOSE, complete_ok);
+        obj.set_dispatch(IRP_MJ_DEVICE_CONTROL, ioctl);
     })
     .map_err(|_| "DeviceApi driver object could not be made")?;
 

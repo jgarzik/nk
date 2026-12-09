@@ -18,7 +18,6 @@ use crate::syscall::capture::{
     UserSelfDelimited, UserVa,
 };
 use alloc::vec::Vec;
-use core::ffi::c_void;
 use core::mem::size_of;
 use nk_alpc::{MessageId, PortId, ViewTransfer};
 use nk_ntabi::alpc::*;
@@ -84,7 +83,7 @@ pub(crate) fn connect_kernel_port(
     let connected = connect_core(
         rq,
         ConnectRequest {
-            root: core::ptr::null_mut(),
+            root: Handle::NULL,
             name,
             oa_attrs: 0,
             port_flags: 0,
@@ -183,7 +182,11 @@ fn create_port_core(
         }
         None => (core::ptr::null_mut(), Vec::new(), 0, None),
     };
-    let start = crate::object::resolve_namespace_root(root, name.is_empty(), rq)?;
+    let start = crate::object::resolve_namespace_root(
+        nk_ntabi::ob::Handle::from_raw(root),
+        name.is_empty(),
+        rq,
+    )?;
     let parent_dir = crate::object::resolve_parent_dir_ref(start.as_ref(), &name);
     let explicit_copies = match explicit_sd.as_ref() {
         Some(o) => o.security_descriptor()?,
@@ -282,7 +285,7 @@ pub(super) enum ServerIdentityCheck {
 /// Parameters for [`connect_core`], shared between `NtAlpcConnectPort(Ex)` and
 /// legacy `NtConnectPort`.
 pub(super) struct ConnectRequest<'a> {
-    pub(super) root: *mut c_void,
+    pub(super) root: Handle,
     pub(super) name: &'a [u16],
     pub(super) oa_attrs: u32,
     pub(super) port_flags: u32,
@@ -346,25 +349,21 @@ pub(super) fn connect_core(
         return Err(STATUS_OBJECT_NAME_INVALID);
     }
     // Connecting requires `PORT_CONNECT`.
-    let (conn_obj, _) = match crate::object::open_by_name_typed::<AlpcPort>(
-        nk_ntabi::ob::Handle::from_raw(root),
-        name,
-        oa_attrs,
-        PORT_CONNECT,
-        rq,
-    ) {
-        Ok(found) => found,
-        Err(st) => {
-            if crate::debug::trace_miss() {
-                kprintln!(
-                    "alpc-miss: connect(\"{}\") -> {:#x}",
-                    alloc::string::String::from_utf16_lossy(name),
-                    st.cast_unsigned()
-                );
+    let (conn_obj, _) =
+        match crate::object::open_by_name_typed::<AlpcPort>(root, name, oa_attrs, PORT_CONNECT, rq)
+        {
+            Ok(found) => found,
+            Err(st) => {
+                if crate::debug::trace_miss() {
+                    kprintln!(
+                        "alpc-miss: connect(\"{}\") -> {:#x}",
+                        alloc::string::String::from_utf16_lossy(name),
+                        st.cast_unsigned()
+                    );
+                }
+                return Err(st);
             }
-            return Err(st);
-        }
-    };
+        };
     match &server_check {
         ServerIdentityCheck::None => {}
         ServerIdentityCheck::Sid(req_sid) => {
@@ -519,7 +518,7 @@ pub(super) fn connect_core(
 fn connect_port_common<'s>(
     rq: &'s Requestor<'s>,
     port_handle: UserOut<'s, Handle>,
-    root: *mut c_void,
+    root: Handle,
     name: &[u16],
     oa_attrs: u32,
     port_attributes: UserIn<'s, ALPC_PORT_ATTRIBUTES>,
@@ -563,13 +562,8 @@ fn connect_port_common<'s>(
     let (view_tx, msg_ctx) = if out_message_attributes.is_null() {
         (None, 0usize)
     } else {
-        let (conn_obj, _) = crate::object::open_by_name_typed::<AlpcPort>(
-            nk_ntabi::ob::Handle::from_raw(root),
-            name,
-            oa_attrs,
-            PORT_CONNECT,
-            rq,
-        )?;
+        let (conn_obj, _) =
+            crate::object::open_by_name_typed::<AlpcPort>(root, name, oa_attrs, PORT_CONNECT, rq)?;
         let conn_id = conn_obj.id;
         let CapturedSendAttrs { view, msg_ctx, .. } =
             capture_send_attrs(rq, conn_id, out_message_attributes)?;
@@ -709,8 +703,8 @@ pub(crate) fn alpc_connect_port<'s>(
 ) -> NtResult {
     let name = port_name.capture_unicode_string()?;
     let (root, oa_attrs) = match object_attributes.capture_oa()? {
-        Some(o) => (o.root(), o.attributes()),
-        None => (core::ptr::null_mut(), 0),
+        Some(o) => (o.root_handle(), o.attributes()),
+        None => (Handle::NULL, 0),
     };
     let server_check = if required_server_sid.is_null() {
         ServerIdentityCheck::None
@@ -762,7 +756,7 @@ pub(crate) fn alpc_connect_port_ex<'s>(
     } else {
         ServerIdentityCheck::SecurityDescriptor(server_security_requirements.capture_sd()?)
     };
-    let root = conn_oa.root();
+    let root = conn_oa.root_handle();
     let name = conn_oa.into_name().unwrap_or_default();
     connect_port_common(
         rq,

@@ -41,12 +41,15 @@ impl<'a> Driver<'a> {
 }
 
 /// The entry a link points into, if any: links point at `Links`.
-fn linked(links: *mut RTL_SPLAY_LINKS) -> Option<Entry> {
-    (!links.is_null()).then(|| {
-        links
-            .wrapping_byte_sub(offset_of!(UNICODE_PREFIX_TABLE_ENTRY, Links))
-            .cast()
-    })
+macro_rules! linked {
+    ($links:expr) => {{
+        let links: *mut RTL_SPLAY_LINKS = $links;
+        (!links.is_null()).then(|| {
+            links
+                .wrapping_byte_sub(offset_of!(UNICODE_PREFIX_TABLE_ENTRY, Links))
+                .cast::<UNICODE_PREFIX_TABLE_ENTRY>()
+        })
+    }};
 }
 
 /// The link that points at `entry`; null for none.
@@ -108,19 +111,19 @@ impl<'a> Nodes for Driver<'a> {
     fn parent(&self, entry: Entry) -> Entry {
         // A sound entry's parent link is never null: a root's is its
         // own.
-        linked(field!(entry, Links.Parent)).unwrap_or(entry)
+        linked!(field!(entry, Links.Parent)).unwrap_or(entry)
     }
     fn set_parent(&mut self, entry: Entry, parent: Entry) {
         field!(entry, Links.Parent = link(Some(parent)));
     }
     fn left(&self, entry: Entry) -> Option<Entry> {
-        linked(field!(entry, Links.LeftChild))
+        linked!(field!(entry, Links.LeftChild))
     }
     fn set_left(&mut self, entry: Entry, child: Option<Entry>) {
         field!(entry, Links.LeftChild = link(child));
     }
     fn right(&self, entry: Entry) -> Option<Entry> {
-        linked(field!(entry, Links.RightChild))
+        linked!(field!(entry, Links.RightChild))
     }
     fn set_right(&mut self, entry: Entry, child: Option<Entry>) {
         field!(entry, Links.RightChild = link(child));

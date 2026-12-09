@@ -75,8 +75,9 @@ impl<'a> InFlightHold<'a> {
         }
     }
 
-    fn unlink_and_wake(scm: &Scm, node: NonNull<InFlight>, fatal: Option<NTSTATUS>) {
-        let node_ptr = node.as_ptr();
+    fn unlink_and_wake(&self, fatal: Option<NTSTATUS>) {
+        let scm = self.scm;
+        let node_ptr = self.node.as_ptr();
         let woken = {
             let mut m = MASTER.lock();
             // SAFETY: `node` is on `scm.inflight`, guarded by `MASTER`.
@@ -146,13 +147,13 @@ impl<'a> InFlightHold<'a> {
     /// propagating `fatal` if the write failed fatally without redirtying.
     fn finish(self, fatal: Option<NTSTATUS>) {
         let this = ManuallyDrop::new(self);
-        Self::unlink_and_wake(this.scm, this.node, fatal);
+        this.unlink_and_wake(fatal);
     }
 }
 
 impl Drop for InFlightHold<'_> {
     fn drop(&mut self) {
-        Self::unlink_and_wake(self.scm, self.node, None);
+        self.unlink_and_wake(None);
     }
 }
 

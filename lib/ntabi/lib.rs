@@ -52,6 +52,16 @@ pub mod user;
 pub use user::UserVa;
 pub mod whea;
 
+/// Construct a non-dereferenceable NT ABI sentinel pointer (such as
+/// `STATUS_TIMEOUT` from `KeRemoveQueue`, `KAPC_STATE_NOT_ATTACHED`,
+/// `NOT_FROM_POOL`, or `RtlGetNonVolatileToken`).
+///
+/// The returned pointer carries no provenance and must never be dereferenced.
+#[inline]
+pub const fn sentinel_ptr<T>(value: usize) -> *mut T {
+    core::ptr::without_provenance_mut(value)
+}
+
 #[cfg(test)]
 mod pdb;
 #[cfg(test)]

@@ -776,7 +776,7 @@ fn continue_with_context(rq: &capture::Requestor<'_>, ctx: &CONTEXT, test_alert:
     // SAFETY: active syscall trap and exception frames live on the current thread's kernel stack.
     let (tf_ptr, ef_ptr) = unsafe {
         (
-            thread::object_field::<u64>(me, thread_layout::TRAP_FRAME).read(),
+            thread::object_field!(me, thread_layout::TRAP_FRAME, u64).read(),
             thread::active_ef(),
         )
     };
@@ -869,7 +869,7 @@ pub(crate) fn raise_exception(
     // SAFETY: active syscall trap and exception frames live on the current thread's kernel stack.
     let (tf_ptr, ef_ptr) = unsafe {
         (
-            thread::object_field::<u64>(me, thread_layout::TRAP_FRAME).read(),
+            thread::object_field!(me, thread_layout::TRAP_FRAME, u64).read(),
             thread::active_ef(),
         )
     };
@@ -993,10 +993,10 @@ pub(crate) unsafe extern "C" fn KeUserModeCallback(
     let me = thread::CurrentThread::current().ptr();
     let apc_disable =
         thread::CurrentThread::get().map_or(0, |ct| ct.thread().combined_apc_disable());
-    let nest_slot = thread::object_field::<u8>(me, thread_layout::CALLBACK_NESTING_LEVEL);
+    let nest_slot = thread::object_field!(me, thread_layout::CALLBACK_NESTING_LEVEL, u8);
     // SAFETY: `me` is the running thread; read its callback nesting counter.
     let nesting = unsafe { nest_slot.read() };
-    let tf_slot = thread::object_field::<u64>(me, thread_layout::TRAP_FRAME);
+    let tf_slot = thread::object_field!(me, thread_layout::TRAP_FRAME, u64);
     // SAFETY: `me` is the running thread; read its active trap frame pointer.
     let tf_ptr = unsafe { tf_slot.read() };
     let ef_ptr = thread::active_ef();
@@ -1097,7 +1097,7 @@ pub(crate) unsafe extern "C" fn KeUserModeCallback(
     }
     // SAFETY: `tf` points to this thread's live syscall trap frame; only this thread mutates it.
     unsafe { (*tf).Rsp = new_rsp };
-    let nest_slot = thread::object_field::<u8>(me, thread_layout::CALLBACK_NESTING_LEVEL);
+    let nest_slot = thread::object_field!(me, thread_layout::CALLBACK_NESTING_LEVEL, u8);
     // SAFETY: `me` is the running thread; update its callback nesting counter.
     unsafe { nest_slot.write(nesting + 1) };
     // SAFETY: `kframe` stays pinned on this outer stack until `NtCallbackReturn`.
@@ -1150,14 +1150,14 @@ unsafe fn pop_callback_frame_cli(me: *mut thread::Thread) -> Option<u64> {
     // SAFETY: caller is at an assembly-return boundary that exits with disposition `2`
     // straight into `nk_callback_return` (which executes `sti`).
     unsafe { core::arch::asm!("cli", options(nostack)) };
-    let nest_slot = thread::object_field::<u8>(me, thread_layout::CALLBACK_NESTING_LEVEL);
+    let nest_slot = thread::object_field!(me, thread_layout::CALLBACK_NESTING_LEVEL, u8);
     // SAFETY: `me` is the running thread with interrupts disabled.
     let nest = unsafe { nest_slot.read() };
     // SAFETY: `me` is the running thread with interrupts disabled.
     unsafe { nest_slot.write(nest.saturating_sub(1)) };
     // SAFETY: `prev` was saved from `thread::callback_frame()` when this callback started.
     unsafe { thread::set_callback_frame(prev.cast::<u8>()) };
-    let tf_slot = thread::object_field::<u64>(me, thread_layout::TRAP_FRAME);
+    let tf_slot = thread::object_field!(me, thread_layout::TRAP_FRAME, u64);
     // SAFETY: `me` is the running thread; restore the suspended outer trap frame pointer.
     unsafe { tf_slot.write(saved_tf) };
     // SAFETY: restore the suspended outer exception frame pointer on this thread.
@@ -1256,17 +1256,17 @@ unsafe extern "C" fn syscall_dispatch(tf: *mut KTRAP_FRAME, ef: *mut KEXCEPTION_
     let (arg0, arg1, arg2, arg3, user_rsp) =
         (tf_ref.Rcx, tf_ref.Rdx, tf_ref.R8, tf_ref.R9, tf_ref.Rsp);
     let me = thread::CurrentThread::current().ptr();
-    let tf_slot = thread::object_field::<u64>(me, thread_layout::TRAP_FRAME);
+    let tf_slot = thread::object_field!(me, thread_layout::TRAP_FRAME, u64);
     // SAFETY: `me` is the running thread; read its previous `TrapFrame` pointer.
     let old_tf = unsafe { tf_slot.read() };
     // SAFETY: `me` is the running thread; publish the active syscall `TrapFrame` pointer.
     unsafe { tf_slot.write(tf.addr() as u64) };
     // SAFETY: `ef` points to the live exception frame on this thread's kernel stack.
     let old_ef = unsafe { thread::swap_active_ef(ef.addr() as u64) };
-    let nr_slot = thread::object_field::<u32>(me, thread_layout::SYSTEM_CALL_NUMBER);
+    let nr_slot = thread::object_field!(me, thread_layout::SYSTEM_CALL_NUMBER, u32);
     // SAFETY: `me` is the running thread; record its active system call number.
     unsafe { nr_slot.write(nr) };
-    let arg0_slot = thread::object_field::<u64>(me, thread_layout::FIRST_ARGUMENT);
+    let arg0_slot = thread::object_field!(me, thread_layout::FIRST_ARGUMENT, u64);
     // SAFETY: `me` is the running thread; record its active first syscall argument.
     unsafe { arg0_slot.write(arg0) };
     // SAFETY: entering a Ring 3 syscall; set `PreviousMode` to `User` and save prior value.
@@ -1457,7 +1457,7 @@ unsafe extern "C" fn syscall_dispatch(tf: *mut KTRAP_FRAME, ef: *mut KEXCEPTION_
         unsafe { thread::set_previous_mode(old_mode) };
         // SAFETY: restore prior exception frame pointer verbatim before exiting.
         unsafe { thread::swap_active_ef(old_ef) };
-        let tf_slot = thread::object_field::<u64>(me, thread_layout::TRAP_FRAME);
+        let tf_slot = thread::object_field!(me, thread_layout::TRAP_FRAME, u64);
         // SAFETY: restore prior trap frame pointer verbatim before exiting.
         unsafe { tf_slot.write(old_tf) };
         let exit_st = cur.exit_status();
@@ -1470,7 +1470,7 @@ unsafe extern "C" fn syscall_dispatch(tf: *mut KTRAP_FRAME, ef: *mut KEXCEPTION_
     unsafe { thread::set_previous_mode(old_mode) };
     // SAFETY: restore prior exception frame pointer verbatim.
     unsafe { thread::swap_active_ef(old_ef) };
-    let tf_slot = thread::object_field::<u64>(me, thread_layout::TRAP_FRAME);
+    let tf_slot = thread::object_field!(me, thread_layout::TRAP_FRAME, u64);
     // SAFETY: restore prior trap frame pointer verbatim.
     unsafe { tf_slot.write(old_tf) };
     u8::from(force_iret)

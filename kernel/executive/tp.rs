@@ -633,7 +633,11 @@ pub(crate) fn create_timer(
         &object::TIMER_TYPE.generic_mapping_copy(),
         rq,
     )?;
-    let start = crate::object::resolve_namespace_root(root, name.is_empty(), rq)?;
+    let start = crate::object::resolve_namespace_root(
+        nk_ntabi::ob::Handle::from_raw(root),
+        name.is_empty(),
+        rq,
+    )?;
     let t2_attrs = if timer_type == 0 {
         nk_executive::timer::NOTIFICATION
     } else {
@@ -928,6 +932,11 @@ impl WorkerFactory {
         // SAFETY: `self.wake` is an initialized `KEVENT` inside a live `WorkerFactory`.
         unsafe { crate::kcore::wait::set_event_raw(self.wake.as_ptr(), 0) };
     }
+    /// Borrow the `IoCompletion` port owned by this worker factory.
+    #[inline]
+    pub(crate) fn iocp_ref(&self) -> &ObRef<crate::io::completion::IoCompletion> {
+        &self.iocp
+    }
 }
 
 // SAFETY: `WORKER_FACTORY_TYPE` bodies are `WorkerFactory` initialized before publication.
@@ -955,7 +964,7 @@ unsafe impl object::SafeBody for WorkerFactory {}
 pub(crate) unsafe extern "C" fn wf_deleted(body: *mut c_void) {
     // SAFETY: caller guarantees `body` is a live `WorkerFactory` with zero remaining refs.
     let wf = unsafe { &*body.cast::<WorkerFactory>() };
-    wf.iocp.unbind_worker_factory(body.cast());
+    wf.iocp.unbind_worker_factory(wf);
     // SAFETY: `wf` reference is no longer used and `body` has zero remaining refs.
     unsafe { core::ptr::drop_in_place(body.cast::<WorkerFactory>()) };
 }
@@ -1269,8 +1278,7 @@ pub(crate) fn create_worker_factory(
     pending.publish_to(wf_handle)?;
     // Bind to IOCP and spawn an initial worker only after handle write-back succeeds
     // so a faulting `wf_handle` never leaves a bound factory or orphan threads.
-    // SAFETY: `held` is a live `WorkerFactory` whose delete proc calls `unbind_worker_factory`.
-    unsafe { held.iocp.bind_worker_factory(held.as_ptr()) };
+    held.iocp.bind_worker_factory(&held);
     if held.iocp.depth() > 0 {
         ensure_workers(&held, 1);
     }

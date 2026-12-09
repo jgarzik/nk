@@ -1001,7 +1001,7 @@ nk_user_stub_cb_end:
             let dst = memory::phys_to_virt(code_pa);
             core::ptr::write_bytes(dst, 0xCC, memory::PAGE_SIZE);
             core::ptr::copy_nonoverlapping(start, dst, len);
-            arch::sync_icache(dst, memory::PAGE_SIZE);
+            arch::sync_icache(dst.addr(), memory::PAGE_SIZE);
         }
 
         let t =
@@ -1011,7 +1011,7 @@ nk_user_stub_cb_end:
             thread::assign_process(&t, &*proc);
             thread::set_teb(&t, teb);
         }
-        t.begin();
+        thread::Thread::begin(&t);
         // SAFETY: `t` owns a live thread reference.
         unsafe { wait::wait(Some(t.as_ptr().cast()), None) };
         drop(t);
@@ -1216,7 +1216,7 @@ nk_user_stub_cb_end:
                     core::ptr::write_bytes(dst, 0xCC, memory::PAGE_SIZE);
                     core::ptr::copy_nonoverlapping(w_start, dst, w_len);
                     core::ptr::copy_nonoverlapping(c_start, dst.add(CLOBBER_OFF), c_len);
-                    arch::sync_icache(dst, memory::PAGE_SIZE);
+                    arch::sync_icache(dst.addr(), memory::PAGE_SIZE);
                     let data = memory::phys_to_virt(data_pa);
                     data.add(0x48).cast::<u64>().write(0);
                     data.add(0x50).cast::<u64>().write(0);
@@ -1240,14 +1240,14 @@ nk_user_stub_cb_end:
                     thread::set_teb(&waiter, TEB_VA);
                     thread::assign_process(&clobber, &*proc);
                     thread::set_teb(&clobber, TEB_VA);
-                    waiter.begin();
+                    thread::Thread::begin(&waiter);
                     let ev_slot = memory::phys_to_virt(data_pa)
                         .add(0x48)
                         .cast::<core::sync::atomic::AtomicU64>();
                     while (*ev_slot).load(core::sync::atomic::Ordering::Acquire) == 0 {
                         thread::yield_now();
                     }
-                    clobber.begin();
+                    thread::Thread::begin(&clobber);
                     wait::wait(Some(clobber.as_ptr().cast()), None);
                     wait::wait(Some(waiter.as_ptr().cast()), None);
                     drop(clobber);
@@ -1384,7 +1384,7 @@ nk_user_stub_cb_end:
                         as usize;
                     let dst = memory::phys_to_virt(code_pa);
                     core::ptr::copy_nonoverlapping(&raw const nk_user_stub_spin, dst, len);
-                    arch::sync_icache(dst, memory::PAGE_SIZE);
+                    arch::sync_icache(dst.addr(), memory::PAGE_SIZE);
                     memory::phys_to_virt(data_pa)
                         .cast::<u32>()
                         .write_volatile(0);
@@ -1398,7 +1398,7 @@ nk_user_stub_cb_end:
                 // SAFETY: `t` is unstarted and `proc` is live.
                 let exited = unsafe {
                     thread::assign_process(&t, &*proc);
-                    t.begin();
+                    thread::Thread::begin(&t);
                     // Wait up to 200 ms for EL0 to enter the spin loop.
                     for _ in 0..200 {
                         if memory::phys_to_virt(data_pa).cast::<u32>().read_volatile() != 0 {
@@ -2954,7 +2954,7 @@ nk_user_stub_cb_end:
             let me = thread::CurrentThread::current().ptr();
             // SAFETY: `me` is the running thread; inside depth-1 callback, nesting must be 1.
             let nest = unsafe {
-                thread::object_field::<u8>(me, nk_ntabi::thread::CALLBACK_NESTING_LEVEL).read()
+                thread::object_field!(me, nk_ntabi::thread::CALLBACK_NESTING_LEVEL, u8).read()
             };
             DEPTH2_NESTING.store(u32::from(nest), Ordering::SeqCst);
             DEPTH2_STACK_BASE.store(thread::active_stack_bounds().0, Ordering::SeqCst);
@@ -5054,7 +5054,7 @@ fn run_svc_trap(r: &mut Report, _info: &BootInfo) {
     unsafe {
         let dst = memory::phys_to_virt(code_pa);
         core::ptr::copy_nonoverlapping(STUB.as_ptr(), dst, STUB.len());
-        arch::sync_icache(dst, STUB.len());
+        arch::sync_icache(dst.addr(), STUB.len());
         memory::phys_to_virt(stack_pa)
             .add(STACK_OFF)
             .cast::<i32>()
@@ -5074,7 +5074,7 @@ fn run_svc_trap(r: &mut Report, _info: &BootInfo) {
     // SAFETY: `t` is unstarted and `proc` is live.
     unsafe {
         thread::assign_process(&t, &*proc);
-        t.begin();
+        thread::Thread::begin(&t);
         wait::wait(Some(t.as_ptr().cast()), None);
     }
     drop(t);

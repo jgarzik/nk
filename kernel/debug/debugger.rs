@@ -79,7 +79,7 @@ pub(crate) unsafe extern "C" fn KdRegisterPowerHandler(
         Some(number) => {
             // SAFETY: per the contract. The handle is the
             // registration's number: it is opaque to the driver.
-            unsafe { handle.write_unaligned(core::ptr::without_provenance_mut(number)) };
+            unsafe { handle.write_unaligned(nk_ntabi::ob::Handle(number).as_raw()) };
             STATUS_SUCCESS
         }
         None => STATUS_INSUFFICIENT_RESOURCES,

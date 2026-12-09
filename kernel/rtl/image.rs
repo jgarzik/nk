@@ -129,17 +129,13 @@ pub(crate) unsafe extern "C" fn RtlFindExportedRoutineByName(
         let dir = headers.dir(nk_pe::DIR_EXPORT);
         let exports = nk_pe::exports::Exports::parse(image, dir).ok()??;
         match exports.by_name(name) {
-            Ok(Some(nk_pe::exports::Export::Rva(rva))) => Some(base + u64::from(rva)),
+            Ok(Some(nk_pe::exports::Export::Rva(rva))) => Some(rva),
             _ => None,
         }
     })
     .flatten();
     match found {
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "kernel targets 64-bit UEFI only"
-        )]
-        Some(addr) => core::ptr::with_exposed_provenance_mut(addr as usize),
+        Some(rva) => dll_base.wrapping_byte_add(rva as usize),
         None => core::ptr::null_mut(),
     }
 }
@@ -202,11 +198,7 @@ pub(crate) unsafe extern "C" fn LdrResFindResource(
         None => return STATUS_RESOURCE_DATA_NOT_FOUND,
     };
     if !resource_buffer.is_null() {
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "kernel targets 64-bit UEFI only"
-        )]
-        let ptr = core::ptr::with_exposed_provenance_mut((base + u64::from(data.rva)) as usize);
+        let ptr = dll_handle.wrapping_byte_add(data.rva as usize);
         // SAFETY: caller guarantees non-null `resource_buffer` is writable.
         unsafe { resource_buffer.write_unaligned(ptr) };
     }
@@ -272,14 +264,10 @@ pub(crate) unsafe extern "C" fn LdrResFindResourceDirectory(
         None => return STATUS_RESOURCE_DATA_NOT_FOUND,
     };
     if !resource_directory.is_null() {
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "kernel targets 64-bit UEFI only"
-        )]
-        let addr = (base + u64::from(dir_rva)) as usize;
+        let ptr = dll_handle.wrapping_byte_add(dir_rva as usize);
         // SAFETY: per the contract.
         unsafe {
-            resource_directory.write_unaligned(core::ptr::with_exposed_provenance_mut(addr));
+            resource_directory.write_unaligned(ptr);
         }
     }
     STATUS_SUCCESS

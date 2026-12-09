@@ -1295,7 +1295,7 @@ fn load_image(
                     .map_err(|_| LoadError::NoMemory)?;
             }
         }
-        arch::sync_icache(memory::phys_to_virt(phys), pages * PAGE_SIZE);
+        arch::sync_icache(memory::phys_to_virt(phys).addr(), pages * PAGE_SIZE);
         // Write-protect direct-map aliases of non-writable driver pages
         // (.text, .rdata, PE headers, .pdata) in coalesced contiguous runs;
         // `release` restores the entire physical span to RW+NX before freeing.
@@ -1752,7 +1752,7 @@ fn load_session_inner(
             return Err(e);
         }
     };
-    arch::sync_icache(memory::phys_to_virt(phys), pages * PAGE_SIZE);
+    arch::sync_icache(memory::phys_to_virt(phys).addr(), pages * PAGE_SIZE);
     // Write-protect direct-map aliases of shared read-only / executable
     // session image pages (headers, .text, .rdata) in coalesced contiguous
     // runs before committing dependent libraries.

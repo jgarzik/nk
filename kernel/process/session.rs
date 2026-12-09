@@ -25,9 +25,10 @@ use crate::syscall::shadow::ShadowTable;
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::ffi::c_void;
 use core::mem::offset_of;
 use core::ops::Deref;
-use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
 use nk_ntabi::status::*;
 
 /// Zero-sized lock tag for fields guarded by [`SESSIONS`].
@@ -35,7 +36,7 @@ struct SessionsLock;
 
 /// Newtype for [`SESSIONS`]'s table so [`LockRead`] / [`LockWrite`] are bound
 /// directly to [`SESSIONS`]'s push-lock guards.
-struct SessionsTable(Vec<(u32, usize)>);
+struct SessionsTable(Vec<(u32, SessionRef)>);
 
 // SAFETY: `SESSIONS` is the singleton `PushLock<SessionsTable>` for `SessionsLock`.
 unsafe impl nk_kcore::LockRead<SessionsLock>
@@ -77,28 +78,33 @@ pub(crate) struct Session {
     /// `[1]` = filtered table 2).
     pub shadow_tables: PushLock<[Option<Arc<ShadowTable>>; 2]>,
     /// Per-session registered Win32k callout routine (`PsEstablishWin32Callouts`),
-    /// or `0` if none is established for this session.
+    /// or null if none is established for this session.
     // ATOMIC(protocol(Lock-Free Publication and Claims)): per-session Win32k callout routine published atomically
-    win32_callout: AtomicUsize,
-    /// Per-session region-backed kernel heaps (`(heap_base, KernelHeap meta ptr)`).
-    pub region_heaps: PushLock<Vec<(usize, usize)>>,
+    win32_callout: AtomicPtr<c_void>,
+    /// Per-session region-backed kernel heaps (`(heap_base, owned KernelHeap)`).
+    pub region_heaps: PushLock<
+        Vec<(
+            usize,
+            crate::memory::pool::PoolBox<crate::rtl::heap::KernelHeap>,
+        )>,
+    >,
 }
 
 impl Session {
-    /// Read the registered Win32k callout routine address for this session (`0` if none).
+    /// Read the registered Win32k callout routine pointer for this session (null if none).
     #[inline]
-    pub(crate) fn win32_callout(&self) -> usize {
+    pub(crate) fn win32_callout(&self) -> *mut c_void {
         self.win32_callout.load(Ordering::Acquire)
     }
 
-    /// Install the Win32k callout routine address for this session.
+    /// Install the Win32k callout routine pointer for this session.
     ///
     /// # Safety
-    /// `addr` must be `0` or a valid `Win32CalloutFn` code address that remains
-    /// mapped for as long as it is registered.
+    /// `routine` must be null or a valid `Win32CalloutFn` code pointer that
+    /// remains mapped for as long as it is registered.
     #[inline]
-    pub(crate) unsafe fn set_win32_callout(&self, addr: usize) {
-        self.win32_callout.store(addr, Ordering::Release);
+    pub(crate) unsafe fn set_win32_callout(&self, routine: *mut c_void) {
+        self.win32_callout.store(routine, Ordering::Release);
     }
 }
 
@@ -130,20 +136,20 @@ impl Deref for SessionRef {
 }
 
 impl SessionRef {
-    /// Convert into a raw non-zero provenance address without decrementing
+    /// Convert into a raw non-null `*mut Session` without decrementing
     /// `reference_count` (paired with [`SessionRef::from_raw`]).
-    pub(crate) fn into_raw(self) -> usize {
+    pub(crate) fn into_raw(self) -> *mut Session {
         let this = core::mem::ManuallyDrop::new(self);
-        this.0.expose_provenance()
+        this.0
     }
 
     /// Reconstruct a [`SessionRef`] previously converted via [`SessionRef::into_raw`].
     ///
     /// # Safety
-    /// `raw` must be a non-zero address returned by [`SessionRef::into_raw`]
+    /// `raw` must be a non-null pointer returned by [`SessionRef::into_raw`]
     /// and not yet reconstructed.
-    pub(crate) unsafe fn from_raw(raw: usize) -> Self {
-        Self(core::ptr::with_exposed_provenance_mut(raw))
+    pub(crate) unsafe fn from_raw(raw: *mut Session) -> Self {
+        Self(raw)
     }
 }
 
@@ -177,7 +183,8 @@ unsafe fn teardown_and_free(dead: *mut Session) {
     let dead = unsafe { Box::from_raw(dead) };
     let sid = dead.session_id;
     let pdpt = dead.pdpt;
-    dead.win32_callout.store(0, Ordering::Release);
+    dead.win32_callout
+        .store(core::ptr::null_mut(), Ordering::Release);
     crate::syscall::shadow::drain_session_tables(&dead.shadow_tables);
     crate::rtl::heap::tear_down_session_heaps(&dead.region_heaps);
     crate::loader::on_session_exit(sid, pdpt);
@@ -222,9 +229,9 @@ pub(crate) fn set_console_foreground_pid(pid: u64) {
 /// before the caller publishes `EPROCESS.Session`.
 fn acquire_session_for_process(session_id: u32) -> Result<*mut Session, NTSTATUS> {
     let mut table = SESSIONS.lock();
-    if let Some(&(_, ptr)) = table.0.iter().find(|&&(id, _)| id == session_id) {
-        let raw: *mut Session = core::ptr::with_exposed_provenance_mut(ptr);
-        // SAFETY: `raw` is live while `SESSIONS` is locked.
+    if let Some((_, sess)) = table.0.iter().find(|(id, _)| *id == session_id) {
+        let raw = sess.0;
+        // SAFETY: `raw` is kept live by `sess` while `SESSIONS` is locked.
         unsafe { (*raw).process_refs.update(&mut table, |n| n + 1) };
         return Ok(raw);
     }
@@ -248,14 +255,14 @@ fn acquire_session_for_process(session_id: u32) -> Result<*mut Session, NTSTATUS
             crate::executive::pushlock::PassiveRank::ShadowTables,
             [None, None],
         ),
-        win32_callout: AtomicUsize::new(0),
+        win32_callout: AtomicPtr::new(core::ptr::null_mut()),
         region_heaps: PushLock::ranked(
             crate::executive::pushlock::PassiveRank::RegionHeaps,
             Vec::new(),
         ),
     });
     let raw = Box::into_raw(boxed);
-    table.0.push((session_id, raw.expose_provenance()));
+    table.0.push((session_id, SessionRef(raw)));
     Ok(raw)
 }
 
@@ -270,7 +277,7 @@ unsafe fn release_session_for_process(sess: *mut Session) {
     if sess.is_null() {
         return;
     }
-    let detached: Option<*mut Session> = {
+    let detached: Option<SessionRef> = {
         let mut table = SESSIONS.lock();
         // SAFETY: `sess` is kept alive by our `process_refs` count while `SESSIONS` is locked.
         let sess_ref = unsafe { &*sess };
@@ -278,17 +285,16 @@ unsafe fn release_session_for_process(sess: *mut Session) {
         sess_ref.process_refs.set(&mut table, prev - 1);
         let sid = sess_ref.session_id;
         if sid != 0 && prev == 1 {
-            let addr = sess.addr();
             if let Some(pos) = table
                 .0
                 .iter()
-                .position(|&(id, ptr)| id == sid && ptr == addr)
+                .position(|(id, entry)| *id == sid && entry.0 == sess)
             {
-                table.0.swap_remove(pos);
+                let (_, owned) = table.0.swap_remove(pos);
                 if table.0.is_empty() {
                     table.0.shrink_to_fit();
                 }
-                Some(sess)
+                Some(owned)
             } else {
                 None
             }
@@ -296,16 +302,9 @@ unsafe fn release_session_for_process(sess: *mut Session) {
             None
         }
     };
-    if let Some(dead) = detached {
-        // Drop the table's `reference_count`; if any `SessionRef` is still
-        // alive, its `Drop` will run `teardown_and_free(dead)` instead.
-        // SAFETY: `dead` was just removed from `SESSIONS` which owned 1 ref.
-        let prev_ref = unsafe { (*dead).reference_count.fetch_sub(1, Ordering::AcqRel) };
-        if prev_ref == 1 {
-            // SAFETY: zero references remain.
-            unsafe { teardown_and_free(dead) };
-        }
-    }
+    // Drop the table's `SessionRef` outside `SESSIONS`; if this was the final
+    // reference, `SessionRef::drop` runs `teardown_and_free`.
+    drop(detached);
 }
 
 /// Return the session ID of the current (or attached) process, or `None` if it
@@ -321,20 +320,21 @@ pub(crate) fn current_session_id() -> Option<u32> {
 pub(crate) fn storage() -> (usize, usize) {
     let table = SESSIONS.read();
     let mut blocks = usize::from(table.0.capacity() != 0);
-    let mut bytes = table.0.capacity() * size_of::<(u32, usize)>();
-    for &(_, ptr) in table.0.iter() {
+    let mut bytes = table.0.capacity() * size_of::<(u32, SessionRef)>();
+    for (_, sess) in &table.0 {
         blocks += 1;
         bytes += size_of::<Session>();
-        let sess: *const Session = core::ptr::with_exposed_provenance(ptr);
-        // SAFETY: `sess` is live while `SESSIONS` is read-locked.
-        let (vb, vbytes) = unsafe { (*sess).views.lock().storage() };
+        let (vb, vbytes) = sess.views.lock().storage();
         blocks += vb;
         bytes += vbytes;
-        // SAFETY: as above.
-        let rh_cap = unsafe { (*sess).region_heaps.read().capacity() };
+        let rh_cap = sess.region_heaps.read().capacity();
         if rh_cap != 0 {
             blocks += 1;
-            bytes += rh_cap * size_of::<(usize, usize)>();
+            bytes += rh_cap
+                * size_of::<(
+                    usize,
+                    crate::memory::pool::PoolBox<crate::rtl::heap::KernelHeap>,
+                )>();
         }
     }
     let (sb, sbytes) = crate::memory::session::system_views_storage();
@@ -345,18 +345,11 @@ pub(crate) fn storage() -> (usize, usize) {
 /// currently live, or `None` otherwise.
 pub(crate) fn session_ref(session_id: u32) -> Option<SessionRef> {
     let table = SESSIONS.read();
-    let &(_, ptr) = table.0.iter().find(|&&(id, _)| id == session_id)?;
-    let raw: *mut Session = core::ptr::with_exposed_provenance_mut(ptr);
-    // SAFETY: `raw` is live while `SESSIONS.read()` is held.
-    let bumped = unsafe {
-        (*raw)
-            .reference_count
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |c| {
-                (c > 0).then_some(c + 1)
-            })
-            .is_ok()
-    };
-    bumped.then_some(SessionRef(raw))
+    table
+        .0
+        .iter()
+        .find(|(id, _)| *id == session_id)
+        .map(|(_, sess)| sess.clone())
 }
 
 /// Acquire a counted [`SessionRef`] for the current (or attached) process's
@@ -390,10 +383,9 @@ pub(crate) fn current_session_ref() -> Option<SessionRef> {
 #[cfg(feature = "selftest")]
 pub(super) fn clear_all_win32_callouts_for_test() {
     let table = SESSIONS.read();
-    for &(_, ptr) in table.0.iter() {
-        let sess: *const Session = core::ptr::with_exposed_provenance(ptr);
-        // SAFETY: `sess` is live while `SESSIONS.read()` is held.
-        unsafe { (*sess).win32_callout.store(0, Ordering::Release) };
+    for (_, sess) in &table.0 {
+        sess.win32_callout
+            .store(core::ptr::null_mut(), Ordering::Release);
     }
 }
 
@@ -588,7 +580,11 @@ pub(crate) fn open_session(
                 return Err(nk_ntabi::nt_err!(STATUS_OBJECT_NAME_NOT_FOUND));
             }
             let sid = parse_session_id_from_name(&wide).ok_or(STATUS_OBJECT_NAME_NOT_FOUND)?;
-            let start = crate::object::resolve_namespace_root(root, false, rq)?;
+            let start = crate::object::resolve_namespace_root(
+                nk_ntabi::ob::Handle::from_raw(root),
+                false,
+                rq,
+            )?;
             let leaf = crate::object::leaf(&wide);
             let obj = crate::object::object::create_named_in_place(
                 leaf,

@@ -1769,9 +1769,10 @@ fn impersonating() -> Result<(), &'static str> {
             SeCaptureSubjectContext(subject);
             let captured = subject.read();
             SeLockSubjectContext(subject);
-            let regions = crate::kcore::thread::object_field::<i16>(
+            let regions = crate::kcore::thread::object_field!(
                 crate::kcore::thread::CurrentThread::current().ptr(),
                 nk_ntabi::thread::KERNEL_APC_DISABLE,
+                i16
             )
             .read();
             SeUnlockSubjectContext(subject);

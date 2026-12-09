@@ -1035,7 +1035,7 @@ pub(crate) fn check_image(g: &mut Guard, ica: &ImageControlArea) -> bool {
         // SAFETY: `ImageSectionObject` is guarded by `pfn::PFN`; never borrow `SharedCacheMap`.
         unsafe { (*sop).ImageSectionObject = core::ptr::null_mut() };
     }
-    push(g, &REAP_IMAGE_CONTROL_AREAS, ica, |c| &c.next);
+    push(g, &REAP_IMAGE_CONTROL_AREAS, ica);
     true
 }
 
@@ -1197,7 +1197,7 @@ pub(crate) fn unused_subsection(g: &mut Guard, ss: &Subsection) {
     let me = core::ptr::from_ref(ss).cast_mut();
     if ca.subsection(g, index) == me {
         ca.set_subsection(g, index, None);
-        push(g, &REAP_SUBSECTIONS, ss, |s| &s.next);
+        push(g, &REAP_SUBSECTIONS, ss);
     }
 }
 
@@ -1227,7 +1227,7 @@ pub(crate) fn check(g: &mut Guard, ca: &ControlArea) -> bool {
             unsafe { (*sop).DataSectionObject = core::ptr::null_mut() };
         }
     }
-    push(g, &REAP_CONTROL_AREAS, ca, |c| &c.next);
+    push(g, &REAP_CONTROL_AREAS, ca);
     true
 }
 
@@ -1236,14 +1236,31 @@ static REAP_CONTROL_AREAS: PeekPtr<ControlArea, PfnLock> = PeekPtr::new(core::pt
 static REAP_IMAGE_CONTROL_AREAS: PeekPtr<ImageControlArea, PfnLock> =
     PeekPtr::new(core::ptr::null_mut());
 
-fn push<T>(
-    g: &mut Guard,
-    list: &PeekPtr<T, PfnLock>,
-    item: &T,
-    link: impl Fn(&T) -> &LockedCell<*mut T, PfnLock>,
-) {
+trait ReapNode: Sized {
+    fn next_link(&self) -> &LockedCell<*mut Self, PfnLock>;
+}
+
+impl ReapNode for Subsection {
+    fn next_link(&self) -> &LockedCell<*mut Self, PfnLock> {
+        &self.next
+    }
+}
+
+impl ReapNode for ControlArea {
+    fn next_link(&self) -> &LockedCell<*mut Self, PfnLock> {
+        &self.next
+    }
+}
+
+impl ReapNode for ImageControlArea {
+    fn next_link(&self) -> &LockedCell<*mut Self, PfnLock> {
+        &self.next
+    }
+}
+
+fn push<T: ReapNode>(g: &mut Guard, list: &PeekPtr<T, PfnLock>, item: &T) {
     let head = list.get(g);
-    link(item).set(g, head);
+    item.next_link().set(g, head);
     list.set(g, core::ptr::from_ref(item).cast_mut());
 }
 

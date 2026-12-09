@@ -91,15 +91,23 @@ fn validate_ecp_list(sig: u32, addr: usize) {
 }
 
 /// Convert an [`EcpHeader`] to its driver-visible ECP context pointer.
-fn context_of(hdr: *mut EcpHeader) -> *mut c_void {
-    hdr.cast::<u8>().wrapping_add(size_of::<EcpHeader>()).cast()
+macro_rules! context_of {
+    ($hdr:expr) => {{
+        let hdr: *mut EcpHeader = $hdr;
+        hdr.cast::<u8>()
+            .wrapping_add(size_of::<EcpHeader>())
+            .cast::<c_void>()
+    }};
 }
 
 /// Convert a `LIST_ENTRY` pointer back to its owning [`EcpHeader`].
-fn header_from_link(link: *mut LIST_ENTRY) -> *mut EcpHeader {
-    link.cast::<u8>()
-        .wrapping_sub(offset_of!(EcpHeader, list_entry))
-        .cast::<EcpHeader>()
+macro_rules! header_from_link {
+    ($link:expr) => {{
+        let link: *mut LIST_ENTRY = $link;
+        link.cast::<u8>()
+            .wrapping_sub(offset_of!(EcpHeader, list_entry))
+            .cast::<EcpHeader>()
+    }};
 }
 
 fn guid_eq(a: &GUID, b: &GUID) -> bool {
@@ -171,11 +179,11 @@ pub(crate) unsafe extern "C" fn FsRtlFreeExtraCreateParameterList(ecp_list: *mut
         while !cur.is_null() && cur != head {
             // SAFETY: `cur` is a live `EcpHeader::list_entry` node in `ecp_list`.
             let next = unsafe { (*cur).Flink };
-            let hdr = header_from_link(cur);
+            let hdr = header_from_link!(cur);
             // SAFETY: `hdr` is exclusively owned while tearing down `ecp_list`.
             unsafe { (*hdr).flags &= !ECP_FLAG_INSERTED };
             // SAFETY: `hdr` is detached from `ecp_list` and ready to be freed.
-            unsafe { free_ecp(context_of(hdr)) };
+            unsafe { free_ecp(context_of!(hdr)) };
             cur = next;
         }
     });
@@ -212,7 +220,7 @@ fn alloc_ecp(
             reserved: core::ptr::null_mut(),
         })
     };
-    Ok(context_of(raw))
+    Ok(context_of!(raw))
 }
 
 /// [`FsRtlAllocateExtraCreateParameter`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtlallocateextracreateparameter).
@@ -394,7 +402,7 @@ pub(crate) unsafe extern "C" fn FsRtlInsertExtraCreateParameter(
     // SAFETY: `ecp_list` is a validated `ECP_LIST`.
     let mut cur = unsafe { (*head).Flink };
     while cur != head {
-        let existing = header_from_link(cur);
+        let existing = header_from_link!(cur);
         // SAFETY: `existing` is a live `EcpHeader` linked in `ecp_list`.
         let existing_type = unsafe { (*existing).ecp_type };
         if guid_eq(&existing_type, &target) {
@@ -431,13 +439,13 @@ pub(crate) fn find_ecp(ecp_list: &ECP_LIST, target: &GUID) -> Option<(*mut c_voi
     let head = (&raw const ecp_list.EcpList).cast_mut();
     let mut cur = ecp_list.EcpList.Flink;
     while !cur.is_null() && cur != head {
-        let hdr = header_from_link(cur);
+        let hdr = header_from_link!(cur);
         // SAFETY: `hdr` is a live `EcpHeader` linked in `ecp_list`.
         let entry_type = unsafe { (*hdr).ecp_type };
         if guid_eq(&entry_type, target) {
             // SAFETY: `hdr` is a live `EcpHeader` linked in `ecp_list`.
             let sz = unsafe { (*hdr).size };
-            return Some((context_of(hdr), sz));
+            return Some((context_of!(hdr), sz));
         }
         // SAFETY: `cur` is a live `LIST_ENTRY` node in `ecp_list`.
         cur = unsafe { (*cur).Flink };
@@ -518,7 +526,7 @@ pub(crate) unsafe extern "C" fn FsRtlRemoveExtraCreateParameter(
     // SAFETY: `ecp_list` is a validated `ECP_LIST`.
     let mut cur = unsafe { (*head).Flink };
     while !cur.is_null() && cur != head {
-        let hdr = header_from_link(cur);
+        let hdr = header_from_link!(cur);
         // SAFETY: `hdr` is a live `EcpHeader` linked in `ecp_list`.
         let entry_type = unsafe { (*hdr).ecp_type };
         if guid_eq(&entry_type, &target) {
@@ -541,7 +549,7 @@ pub(crate) unsafe extern "C" fn FsRtlRemoveExtraCreateParameter(
             unsafe { (*hdr).flags &= !ECP_FLAG_INSERTED };
             if !ecp_context.is_null() {
                 // SAFETY: `ecp_context` is a non-null caller-supplied writable output pointer.
-                unsafe { ecp_context.write_unaligned(context_of(hdr)) };
+                unsafe { ecp_context.write_unaligned(context_of!(hdr)) };
             }
             if !ecp_context_size.is_null() {
                 // SAFETY: `hdr` is the unlinked `EcpHeader`.
@@ -599,7 +607,7 @@ pub(crate) unsafe extern "C" fn FsRtlGetNextExtraCreateParameter(
         }
         return STATUS_NOT_FOUND;
     }
-    let hdr = header_from_link(next);
+    let hdr = header_from_link!(next);
     if !ecp_type.is_null() {
         // SAFETY: `hdr` is a live `EcpHeader` linked in `ecp_list`.
         let ty = unsafe { (*hdr).ecp_type };
@@ -608,7 +616,7 @@ pub(crate) unsafe extern "C" fn FsRtlGetNextExtraCreateParameter(
     }
     if !ecp_context.is_null() {
         // SAFETY: `ecp_context` is a non-null caller-supplied writable output pointer.
-        unsafe { ecp_context.write_unaligned(context_of(hdr)) };
+        unsafe { ecp_context.write_unaligned(context_of!(hdr)) };
     }
     if !ecp_context_size.is_null() {
         // SAFETY: `hdr` is a live `EcpHeader` linked in `ecp_list`.

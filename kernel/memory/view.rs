@@ -2310,7 +2310,7 @@ pub(crate) fn fault_mapped_page(
             if hw_prot.exec {
                 // Ensure freshly loaded/relocated image code pages are visible
                 // to the instruction cache on weakly-ordered architectures (arm64).
-                arch::sync_icache(phys_to_virt(install_pa), PAGE_SIZE);
+                arch::sync_icache(phys_to_virt(install_pa).addr(), PAGE_SIZE);
             }
             let mut inner = space.lock();
             if !vad_still_expected(&inner, vad, page, expected_raw) {
@@ -2517,7 +2517,7 @@ pub(crate) fn create_section(
 
     // Resolve optional namespace root directory before allocating the section.
     let ns_root = if !name.is_empty() {
-        crate::object::resolve_namespace_root(root, false, rq)?
+        crate::object::resolve_namespace_root(nk_ntabi::ob::Handle::from_raw(root), false, rq)?
     } else {
         None
     };

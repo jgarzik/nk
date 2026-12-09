@@ -195,8 +195,8 @@ fn multigroup_test() -> Result<u16, &'static str> {
             thread::NORMAL_PRIORITY,
             GroupAffinity::new(1, g1_mask),
         )?;
-        th.publish_cid();
-        th.begin();
+        thread::Thread::publish_cid(&th);
+        thread::Thread::begin(&th);
         drop(th);
         thread::settle(before);
         if SEEN_GROUP.load(Ordering::Acquire) != 1 {

@@ -159,7 +159,7 @@ unsafe fn write_user_unicode(cursor: &mut u64, units: &[u16]) -> Result<UNICODE_
     Ok(UNICODE_STRING {
         Length: length,
         MaximumLength: max_length,
-        Buffer: core::ptr::with_exposed_provenance_mut(crate::rt::usize_from_u64(addr)),
+        Buffer: nk_ntabi::UserVa::from_u64(addr).as_mut_ptr(),
     })
 }
 
@@ -310,7 +310,7 @@ unsafe fn create_peb_in_attached(
     copy_us(&mut params.DesktopInfo, desk_us);
     copy_us(&mut params.ShellInfo, shell_us);
     copy_us(&mut params.RuntimeData, rt_us);
-    params.Environment = core::ptr::with_exposed_provenance_mut(crate::rt::usize_from_u64(env_va));
+    params.Environment = nk_ntabi::UserVa::from_u64(env_va).as_mut_ptr();
     params.EnvironmentSize = env_bytes;
     if let Some(cp) = caller_params {
         params.StandardInput = cp.std_input;
@@ -339,18 +339,12 @@ unsafe fn create_peb_in_attached(
     let mut peb: PEB = unsafe { core::mem::zeroed() };
     peb.BitField = peb_bit_field;
     peb.Mutant = (-1isize) as *mut c_void;
-    peb.ImageBaseAddress =
-        core::ptr::with_exposed_provenance_mut(crate::rt::usize_from_u64(image_base));
-    peb.ProcessParameters =
-        core::ptr::with_exposed_provenance_mut(crate::rt::usize_from_u64(params_va));
-    peb.ApiSetMap =
-        core::ptr::with_exposed_provenance_mut(crate::rt::usize_from_u64(sysdll.apiset_va));
-    peb.AnsiCodePageData =
-        core::ptr::with_exposed_provenance_mut(crate::rt::usize_from_u64(sysdll.ansi_cp_va));
-    peb.OemCodePageData =
-        core::ptr::with_exposed_provenance_mut(crate::rt::usize_from_u64(sysdll.oem_cp_va));
-    peb.UnicodeCaseTableData =
-        core::ptr::with_exposed_provenance_mut(crate::rt::usize_from_u64(sysdll.unicode_case_va));
+    peb.ImageBaseAddress = nk_ntabi::UserVa::from_u64(image_base).as_mut_ptr();
+    peb.ProcessParameters = nk_ntabi::UserVa::from_u64(params_va).as_mut_ptr();
+    peb.ApiSetMap = nk_ntabi::UserVa::from_u64(sysdll.apiset_va).as_mut_ptr();
+    peb.AnsiCodePageData = nk_ntabi::UserVa::from_u64(sysdll.ansi_cp_va).as_mut_ptr();
+    peb.OemCodePageData = nk_ntabi::UserVa::from_u64(sysdll.oem_cp_va).as_mut_ptr();
+    peb.UnicodeCaseTableData = nk_ntabi::UserVa::from_u64(sysdll.unicode_case_va).as_mut_ptr();
     peb.NumberOfProcessors = crate::kcore::smp::active_processor_count(primary_group);
     peb.CriticalSectionTimeout = -25_920_000_000_000; // 30 days relative
     peb.HeapSegmentReserve = 0x10_0000;
@@ -559,7 +553,7 @@ pub(crate) fn create_process_with_params_as(
     proc_ref.set_user_state(state);
     // Publish into `PspCidTable` only after all process fields (`Session`,
     // `PEB`, `SectionObject`, `UserProcessState`) are initialized.
-    proc_ref.publish_cid();
+    super::process::Process::publish_cid(&proc_ref);
 
     // Dispatch process-creation notify routines (`cng.sys`, etc.).
     let pid = proc_ref.pid();
@@ -578,7 +572,7 @@ pub(crate) fn create_process_with_params_as(
         Size: size_of::<PS_CREATE_NOTIFY_INFO>(),
         Flags: 0,
         _pad0: 0,
-        ParentProcessId: core::ptr::without_provenance_mut(crate::rt::usize_from_u64(parent_pid)),
+        ParentProcessId: nk_ntabi::ob::Handle::from_u64(parent_pid).as_raw(),
         CreatingThreadId: CLIENT_ID {
             UniqueProcess: nk_ntabi::ob::Handle::from_usize(super::process::current_pid()),
             UniqueThread: nk_ntabi::ob::Handle::from_usize(super::process::current_tid()),
@@ -782,22 +776,16 @@ pub(crate) fn create_thread(
                     // SAFETY: `TEB` is an all-zero-valid C ABI struct.
                     let mut teb: TEB = unsafe { core::mem::zeroed() };
                     teb.NtTib.ExceptionList = core::ptr::null_mut();
-                    teb.NtTib.StackBase = core::ptr::with_exposed_provenance_mut(
-                        crate::rt::usize_from_u64(stack_top),
-                    );
-                    teb.NtTib.StackLimit = core::ptr::with_exposed_provenance_mut(
-                        crate::rt::usize_from_u64(commit_lo),
-                    );
-                    teb.NtTib.SelfPtr =
-                        core::ptr::with_exposed_provenance_mut(crate::rt::usize_from_u64(teb_va));
+                    teb.NtTib.StackBase = nk_ntabi::UserVa::from_u64(stack_top).as_mut_ptr();
+                    teb.NtTib.StackLimit = nk_ntabi::UserVa::from_u64(commit_lo).as_mut_ptr();
+                    teb.NtTib.SelfPtr = nk_ntabi::UserVa::from_u64(teb_va).as_mut_ptr();
                     let cid = CLIENT_ID {
                         UniqueProcess: nk_ntabi::ob::Handle::from_u64(pid),
                         UniqueThread: nk_ntabi::ob::Handle::from_u64(tid),
                     };
                     teb.ClientId = cid;
                     teb.RealClientId = cid;
-                    teb.ProcessEnvironmentBlock =
-                        core::ptr::with_exposed_provenance_mut(crate::rt::usize_from_u64(peb_va));
+                    teb.ProcessEnvironmentBlock = nk_ntabi::UserVa::from_u64(peb_va).as_mut_ptr();
                     teb.CurrentLocale = 0x0409; // en-US
                     let act_va = teb_va + core::mem::offset_of!(TEB, ActivationStack) as u64;
                     let flc_va = act_va
@@ -806,29 +794,23 @@ pub(crate) fn create_thread(
                             FrameListCache
                         ) as u64;
                     teb.ActivationStack.FrameListCache = nk_ntabi::ke::LIST_ENTRY {
-                        Flink: core::ptr::with_exposed_provenance_mut(crate::rt::usize_from_u64(
-                            flc_va,
-                        )),
-                        Blink: core::ptr::with_exposed_provenance_mut(crate::rt::usize_from_u64(
-                            flc_va,
-                        )),
+                        Flink: nk_ntabi::UserVa::from_u64(flc_va).as_mut_ptr(),
+                        Blink: nk_ntabi::UserVa::from_u64(flc_va).as_mut_ptr(),
                     };
                     // `ACTIVATION_CONTEXT_STACK_FLAG_STATIC` (2): embedded inside TEB,
                     // so `RtlFreeActivationContextStack` must not pass it to `RtlFreeHeap`.
                     teb.ActivationStack.Flags = 2;
                     teb.ActivationStack.NextCookieSequenceNumber = 1;
                     teb.ActivationContextStackPointer =
-                        core::ptr::with_exposed_provenance_mut(crate::rt::usize_from_u64(act_va));
+                        nk_ntabi::UserVa::from_u64(act_va).as_mut_ptr();
                     let static_buf_va =
                         teb_va + core::mem::offset_of!(TEB, StaticUnicodeBuffer) as u64;
                     teb.StaticUnicodeString.Length = 0;
                     teb.StaticUnicodeString.MaximumLength = 522;
-                    teb.StaticUnicodeString.Buffer = core::ptr::with_exposed_provenance_mut(
-                        crate::rt::usize_from_u64(static_buf_va),
-                    );
-                    teb.DeallocationStack = core::ptr::with_exposed_provenance_mut(
-                        crate::rt::usize_from_u64(stack_reserve_lo),
-                    );
+                    teb.StaticUnicodeString.Buffer =
+                        nk_ntabi::UserVa::from_u64(static_buf_va).as_mut_ptr();
+                    teb.DeallocationStack =
+                        nk_ntabi::UserVa::from_u64(stack_reserve_lo).as_mut_ptr();
                     if initial_thread {
                         teb.SameTebFlags = TEB_SAME_INITIAL_THREAD;
                     }
@@ -928,14 +910,14 @@ pub(crate) fn create_thread(
         process
             .active_threads_atomic()
             .fetch_add(1, Ordering::AcqRel);
-        th.publish_cid();
+        thread::Thread::publish_cid(&th);
 
         super::notify::dispatch_thread(pid, tid, true);
 
         if suspended {
             th.mark_suspended();
         } else {
-            th.begin();
+            thread::Thread::begin(&th);
         }
         Ok(th)
     })

@@ -286,11 +286,11 @@ fn range_list() -> Result<(), &'static str> {
             return Err("a copy of a range did not count its user data once more");
         }
         RtlFreeRangeList(copy);
-        if data.read() != 1 || crate::memory::pool::info(data.cast()).is_none() {
+        if data.read() != 1 || crate::memory::pool::info(data.addr()).is_none() {
             return Err("freeing the copy did not give up one share of the user data");
         }
         if RtlDeleteRange(list, 0x10, 0x1F, owner(1)) != STATUS_SUCCESS
-            || crate::memory::pool::info(data.cast()).is_some()
+            || crate::memory::pool::info(data.addr()).is_some()
         {
             return Err("the last range freed did not free its counted user data");
         }

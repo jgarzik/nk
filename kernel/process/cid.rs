@@ -1,46 +1,44 @@
 //! Global client-ID table (`PspCidTable`): maps every live process ID and
 //! thread ID to its `EPROCESS` or `ETHREAD` object.
 //!
-//! Entries do not hold object references (otherwise a process or thread could
-//! never drop to zero references). Instead, every `EPROCESS`/`ETHREAD`
-//! unregisters its ID in its `DeleteProcedure` under [`CID_TABLE`]'s exclusive
-//! lock before its pool block is freed, and lookups take a reference via
-//! [`object::try_reference`] while holding [`CID_TABLE`]'s shared lock.
+//! Entries hold lock-witnessed [`object::Weak`] references rather than strong
+//! object references (otherwise a process or thread could never drop to zero
+//! references). Every `EPROCESS`/`ETHREAD` unregisters its ID in its
+//! `DeleteProcedure` under [`CID_TABLE`]'s lock before its pool block is freed,
+//! and lookups upgrade via [`object::Weak::upgrade`] while holding [`CID_TABLE`].
 
 #![allow(non_snake_case)]
 
 use crate::kcore::spinlock::{Rank, SpinLock};
-use crate::object::object::{self, ObRef};
+use crate::kcore::thread::Thread;
+use crate::object::object::{self, ObRef, Weak};
 use alloc::collections::BTreeMap;
 use core::ffi::c_void;
 use nk_ntabi::status::*;
+
+use super::process::Process;
 
 /// Inline hash slots (zero pool allocations under normal concurrency).
 const INLINE_SLOTS: usize = 1024;
 
 #[derive(Clone, Copy)]
-struct CidSlot {
+struct CidSlot<V: Copy> {
     /// `0` = empty, otherwise a live PID/TID.
     id: u64,
-    body: usize,
-    is_process: bool,
+    value: Option<V>,
 }
 
-impl CidSlot {
-    const EMPTY: Self = Self {
-        id: 0,
-        body: 0,
-        is_process: false,
-    };
+impl<V: Copy> CidSlot<V> {
+    const EMPTY: Self = Self { id: 0, value: None };
 }
 
-struct CidTable {
-    slots: [CidSlot; INLINE_SLOTS],
+struct CidMap<V: Copy> {
+    slots: [CidSlot<V>; INLINE_SLOTS],
     count: usize,
-    overflow: BTreeMap<u64, (usize, bool)>,
+    overflow: BTreeMap<u64, V>,
 }
 
-impl CidTable {
+impl<V: Copy> CidMap<V> {
     const fn new() -> Self {
         Self {
             slots: [CidSlot::EMPTY; INLINE_SLOTS],
@@ -53,7 +51,7 @@ impl CidTable {
         ((id >> 2) as usize) & (INLINE_SLOTS - 1)
     }
 
-    fn insert(&mut self, id: u64, body: usize, is_process: bool) {
+    fn insert(&mut self, id: u64, value: V) {
         if id == 0 {
             return;
         }
@@ -65,26 +63,24 @@ impl CidTable {
                 if s == id {
                     self.slots[idx] = CidSlot {
                         id,
-                        body,
-                        is_process,
+                        value: Some(value),
                     };
                     return;
                 }
                 if s == 0 {
                     self.slots[idx] = CidSlot {
                         id,
-                        body,
-                        is_process,
+                        value: Some(value),
                     };
                     self.count += 1;
                     return;
                 }
             }
         }
-        self.overflow.insert(id, (body, is_process));
+        self.overflow.insert(id, value);
     }
 
-    fn get(&self, id: u64) -> Option<(usize, bool)> {
+    fn get(&self, id: u64) -> Option<V> {
         if id == 0 {
             return None;
         }
@@ -93,7 +89,7 @@ impl CidTable {
             let idx = (start + step) & (INLINE_SLOTS - 1);
             let slot = self.slots[idx];
             if slot.id == id {
-                return Some((slot.body, slot.is_process));
+                return slot.value;
             }
             if slot.id == 0 {
                 break;
@@ -133,10 +129,10 @@ impl CidTable {
                 self.count = self.count.saturating_sub(1);
                 // Promote one overflow entry inline if space opened up (no alloc).
                 if self.count * 4 < INLINE_SLOTS * 3
-                    && let Some((&ov_id, &(ov_body, ov_proc))) = self.overflow.iter().next()
+                    && let Some((&ov_id, &ov_val)) = self.overflow.iter().next()
                 {
                     self.overflow.remove(&ov_id);
-                    self.insert(ov_id, ov_body, ov_proc);
+                    self.insert(ov_id, ov_val);
                 }
                 return;
             }
@@ -148,16 +144,36 @@ impl CidTable {
     }
 }
 
+#[derive(Clone, Copy)]
+enum CidEntry {
+    Process(Weak<Process, CidTable>),
+    Thread {
+        owner_pid: u64,
+        weak: Weak<Thread, CidTable>,
+    },
+}
+
+struct CidTable(CidMap<CidEntry>);
+
+// SAFETY: `process::deleted` calls `cid::remove(pid)` (acquiring `CID_TABLE`)
+// before the `EPROCESS` pool block is freed.
+unsafe impl object::WeakGuarded<CidTable> for Process {}
+
+// SAFETY: `thread::deleted` calls `cid::remove(tid)` (acquiring `CID_TABLE`)
+// before the `ETHREAD` pool block is freed.
+unsafe impl object::WeakGuarded<CidTable> for Thread {}
+
 #[cfg(feature = "selftest")]
 /// Verify that heavy PID/TID churn compacts inline slots in place without
 /// tombstones or heap allocation.
 pub(crate) fn verify_tombstone_rehash() -> Result<(), &'static str> {
-    let mut tbl = crate::rt::try_box(CidTable::new()).map_err(|_| "cid table alloc failed")?;
-    tbl.insert(4, 0x1000, true);
+    let mut tbl =
+        crate::rt::try_box(CidMap::<(usize, bool)>::new()).map_err(|_| "cid table alloc failed")?;
+    tbl.insert(4, (0x1000, true));
     for i in 1..=2000u64 {
         let id = (i + 1) * 4;
         let val = crate::rt::usize_from_u64(id) << 4;
-        tbl.insert(id, val, false);
+        tbl.insert(id, (val, false));
         if tbl.get(id) != Some((val, false)) {
             return Err("cid lookup failed right after insert");
         }
@@ -172,75 +188,84 @@ pub(crate) fn verify_tombstone_rehash() -> Result<(), &'static str> {
     Ok(())
 }
 
-static CID_TABLE: SpinLock<CidTable> = SpinLock::new(Rank::TableLeaf, CidTable::new());
+static CID_TABLE: SpinLock<CidTable> = SpinLock::new(Rank::TableLeaf, CidTable(CidMap::new()));
 
 /// Register a newly allocated `EPROCESS` under `pid`.
-pub(crate) fn insert_process(pid: u64, process: &super::process::Process) {
-    CID_TABLE.lock().insert(pid, process.addr(), true);
+pub(crate) fn insert_process(pid: u64, process: &ObRef<Process>) {
+    let mut guard = CID_TABLE.lock();
+    let (table, witness) = guard.split_mut();
+    let weak = Weak::new(process, witness);
+    table.0.insert(pid, CidEntry::Process(weak));
 }
 
 /// Register a newly allocated `ETHREAD` under `tid`.
-pub(crate) fn insert_thread(tid: u64, thread: *mut crate::kcore::thread::Thread) {
-    CID_TABLE.lock().insert(tid, thread.addr(), false);
+pub(crate) fn insert_thread(tid: u64, owner_pid: u64, thread: &ObRef<Thread>) {
+    let mut guard = CID_TABLE.lock();
+    let (table, witness) = guard.split_mut();
+    let weak = Weak::new(thread, witness);
+    table.0.insert(tid, CidEntry::Thread { owner_pid, weak });
 }
 
 /// Remove a process or thread ID when its object is being deleted.
 pub(crate) fn remove(id: u64) {
-    CID_TABLE.lock().remove(id);
+    CID_TABLE.lock().0.remove(id);
 }
 
 /// Visit every live non-System `EPROCESS` in ascending PID order using a fixed
 /// stack-buffered chunk so OOM working-set trimming (`mm::trim`) performs zero
 /// heap allocation. Stops early when `f` returns `false`.
-pub(crate) fn for_each_user_process(mut f: impl FnMut(&ObRef<super::process::Process>) -> bool) {
+pub(crate) fn for_each_user_process(mut f: impl FnMut(&ObRef<Process>) -> bool) {
     const CHUNK: usize = 16;
-    let sys = super::process::system();
+    let sys_addr = super::process::system().addr();
     let mut cursor: u64 = 0;
     loop {
-        let mut refs: [Option<ObRef<super::process::Process>>; CHUNK] =
-            core::array::from_fn(|_| None);
+        let mut refs: [Option<ObRef<Process>>; CHUNK] = core::array::from_fn(|_| None);
         let mut nrefs = 0usize;
         let mut max_pid = cursor;
         {
-            let table = CID_TABLE.lock();
+            let guard = CID_TABLE.lock();
+            let witness = guard.witness();
             // Collect up to `CHUNK` smallest live user-process PIDs > `cursor`
             // before taking any `ObRef` so no `ObRef` is ever dropped under lock.
-            let mut chosen = [(u64::MAX, 0usize); CHUNK];
+            let mut chosen: [Option<(u64, Weak<Process, CidTable>)>; CHUNK] = [None; CHUNK];
             let mut len = 0usize;
-            let mut consider = |pid: u64, body: usize| {
-                if pid <= cursor || body == sys.addr() {
+            let mut consider = |pid: u64, weak: Weak<Process, CidTable>| {
+                if pid <= cursor || weak.matches_addr(sys_addr) {
                     return;
                 }
-                if len == CHUNK && pid >= chosen[CHUNK - 1].0 {
+                if len == CHUNK
+                    && let Some((last_pid, _)) = chosen[CHUNK - 1]
+                    && pid >= last_pid
+                {
                     return;
                 }
-                let pos = chosen[..len].partition_point(|&(p, _)| p < pid);
-                if pos < len && chosen[pos].0 == pid {
+                let pos = chosen[..len].partition_point(|e| e.is_some_and(|(p, _)| p < pid));
+                if pos < len && chosen[pos].is_some_and(|(p, _)| p == pid) {
                     return;
                 }
                 if len < CHUNK {
                     len += 1;
                 }
                 chosen.copy_within(pos..len - 1, pos + 1);
-                chosen[pos] = (pid, body);
+                chosen[pos] = Some((pid, weak));
             };
-            for slot in &table.slots {
-                if slot.id != 0 && slot.is_process {
-                    consider(slot.id, slot.body);
+            for slot in &guard.0.slots {
+                if slot.id != 0
+                    && let Some(CidEntry::Process(weak)) = slot.value
+                {
+                    consider(slot.id, weak);
                 }
             }
-            for (&pid, &(body, is_proc)) in &table.overflow {
-                if is_proc {
-                    consider(pid, body);
+            for (&pid, &entry) in &guard.0.overflow {
+                if let CidEntry::Process(weak) = entry {
+                    consider(pid, weak);
                 }
             }
-            for &(pid, body) in &chosen[..len] {
+            for &(pid, weak) in chosen[..len].iter().flatten() {
                 max_pid = pid;
-                let ptr = core::ptr::with_exposed_provenance_mut::<super::process::Process>(body);
-                // SAFETY: `CID_TABLE` is held so `ptr` cannot be freed concurrently.
-                if unsafe { object::try_reference(ptr.cast()) } {
-                    // SAFETY: `try_reference` took a new reference.
-                    refs[nrefs] = Some(unsafe { ObRef::adopt_typed(ptr) });
+                // SAFETY: `weak` resides in `CID_TABLE` and `witness` proves `CID_TABLE` is held.
+                if let Some(ob) = unsafe { weak.upgrade(witness) } {
+                    refs[nrefs] = Some(ob);
                     nrefs += 1;
                 }
             }
@@ -259,133 +284,117 @@ pub(crate) fn for_each_user_process(mut f: impl FnMut(&ObRef<super::process::Pro
 
 /// Snapshot an [`ObRef<Thread>`] for every live `ETHREAD` belonging to `pid` in
 /// `PspCidTable`. Used by `NtTerminateProcess` to terminate sibling threads.
-pub(crate) fn snapshot_process_threads(
-    pid: u64,
-) -> alloc::vec::Vec<ObRef<crate::kcore::thread::Thread>> {
-    let table = CID_TABLE.lock();
+pub(crate) fn snapshot_process_threads(pid: u64) -> alloc::vec::Vec<ObRef<Thread>> {
     let mut out = alloc::vec::Vec::new();
-    let mut maybe_push = |body: usize| {
-        let ptr = core::ptr::with_exposed_provenance_mut::<crate::kcore::thread::Thread>(body);
-        // SAFETY: `CID_TABLE` is held so `ptr` cannot be freed concurrently;
-        // `CID[0]` holds the thread's immutable owning PID.
-        let th_pid =
-            unsafe { crate::kcore::thread::object_field::<u64>(ptr, nk_ntabi::thread::CID).read() };
-        // SAFETY: `CID_TABLE` is held.
-        if th_pid == pid && unsafe { object::try_reference(ptr.cast()) } {
-            // SAFETY: `try_reference` took a new reference.
-            out.push(unsafe { ObRef::adopt_typed(ptr) });
+    let guard = CID_TABLE.lock();
+    let witness = guard.witness();
+    let mut maybe_push = |entry: CidEntry| {
+        if let CidEntry::Thread { owner_pid, weak } = entry
+            && owner_pid == pid
+            // SAFETY: `weak` resides in `CID_TABLE` and `witness` proves `CID_TABLE` is held.
+            && let Some(ob) = unsafe { weak.upgrade(witness) }
+        {
+            out.push(ob);
         }
     };
-    for slot in &table.slots {
-        if slot.id != 0 && !slot.is_process {
-            maybe_push(slot.body);
+    for slot in &guard.0.slots {
+        if slot.id != 0
+            && let Some(entry) = slot.value
+        {
+            maybe_push(entry);
         }
     }
-    for &(body, is_proc) in table.overflow.values() {
-        if !is_proc {
-            maybe_push(body);
-        }
+    for &entry in guard.0.overflow.values() {
+        maybe_push(entry);
     }
     out
 }
 
 /// Look up a live `EPROCESS` by `pid` and return a referenced handle to it.
-pub(crate) fn lookup_process(pid: u64) -> Result<ObRef<super::process::Process>, NTSTATUS> {
-    let table = CID_TABLE.lock();
-    let Some((body, true)) = table.get(pid) else {
+pub(crate) fn lookup_process(pid: u64) -> Result<ObRef<Process>, NTSTATUS> {
+    let guard = CID_TABLE.lock();
+    let Some(CidEntry::Process(weak)) = guard.0.get(pid) else {
         return Err(STATUS_INVALID_CID);
     };
-    let ptr = core::ptr::with_exposed_provenance_mut::<super::process::Process>(body);
-    // SAFETY: `ptr` remains allocated while `CID_TABLE` is held because
-    // `process::deleted` acquires `CID_TABLE` before pool free.
-    if !unsafe { object::try_reference(ptr.cast()) } {
-        return Err(STATUS_INVALID_CID);
-    }
-    // SAFETY: `try_reference` just incremented `PointerCount`.
-    Ok(unsafe { ObRef::adopt_typed(ptr) })
+    // SAFETY: `weak` resides in `CID_TABLE` and `guard.witness()` proves `CID_TABLE` is held.
+    unsafe { weak.upgrade(guard.witness()) }.ok_or(STATUS_INVALID_CID)
 }
 
 /// Look up a live `ETHREAD` by `tid` and return a referenced handle to it.
-pub(crate) fn lookup_thread(tid: u64) -> Result<ObRef<crate::kcore::thread::Thread>, NTSTATUS> {
-    let table = CID_TABLE.lock();
-    let Some((body, false)) = table.get(tid) else {
+pub(crate) fn lookup_thread(tid: u64) -> Result<ObRef<Thread>, NTSTATUS> {
+    let guard = CID_TABLE.lock();
+    let Some(CidEntry::Thread { weak, .. }) = guard.0.get(tid) else {
         return Err(STATUS_INVALID_CID);
     };
-    let ptr = core::ptr::with_exposed_provenance_mut::<crate::kcore::thread::Thread>(body);
-    // SAFETY: `ptr` remains allocated while `CID_TABLE` is held shared because
-    // `thread::deleted` acquires `CID_TABLE` exclusively before pool free.
-    if !unsafe { object::try_reference(ptr.cast()) } {
-        return Err(STATUS_INVALID_CID);
-    }
-    // SAFETY: `try_reference` just incremented `PointerCount`.
-    Ok(unsafe { ObRef::adopt_typed(ptr) })
+    // SAFETY: `weak` resides in `CID_TABLE` and `guard.witness()` proves `CID_TABLE` is held.
+    unsafe { weak.upgrade(guard.witness()) }.ok_or(STATUS_INVALID_CID)
 }
 
 /// Look up a live `ETHREAD` by its object body address and return a referenced
 /// handle to it (`None` if `body` is not a live thread in `PspCidTable`, e.g.
 /// a synthetic `ERESOURCE` owner tag).
-pub(crate) fn try_reference_thread_by_body(
-    body: usize,
-) -> Option<ObRef<crate::kcore::thread::Thread>> {
+pub(crate) fn try_reference_thread_by_body(body: usize) -> Option<ObRef<Thread>> {
     if body == 0 || body & 3 != 0 {
         return None;
     }
-    let table = CID_TABLE.lock();
-    let stored_body = table
+    let guard = CID_TABLE.lock();
+    let weak = guard
+        .0
         .slots
         .iter()
-        .find(|s| s.id != 0 && !s.is_process && s.body == body)
-        .map(|s| s.body)
+        .find_map(|s| {
+            if s.id != 0
+                && let Some(CidEntry::Thread { weak, .. }) = s.value
+                && weak.matches_addr(body)
+            {
+                Some(weak)
+            } else {
+                None
+            }
+        })
         .or_else(|| {
-            table
-                .overflow
-                .values()
-                .find(|&&(b, is_proc)| !is_proc && b == body)
-                .map(|&(b, _)| b)
+            guard.0.overflow.values().find_map(|&e| match e {
+                CidEntry::Thread { weak, .. } if weak.matches_addr(body) => Some(weak),
+                _ => None,
+            })
         })?;
-    let ptr = core::ptr::with_exposed_provenance_mut::<crate::kcore::thread::Thread>(stored_body);
-    // SAFETY: `ptr` remains allocated while `CID_TABLE` is held because
-    // `thread::deleted` acquires `CID_TABLE` before pool free.
-    if !unsafe { object::try_reference(ptr.cast()) } {
-        return None;
-    }
-    // SAFETY: `try_reference` just incremented `PointerCount`.
-    Some(unsafe { ObRef::adopt_typed(ptr) })
+    // SAFETY: `weak` resides in `CID_TABLE` and `guard.witness()` proves `CID_TABLE` is held.
+    unsafe { weak.upgrade(guard.witness()) }
 }
 
 /// Snapshot referenced handles to all live processes and threads currently
 /// registered in `PspCidTable`.
 pub(crate) fn snapshot_all() -> (
-    alloc::vec::Vec<ObRef<super::process::Process>>,
-    alloc::vec::Vec<ObRef<crate::kcore::thread::Thread>>,
+    alloc::vec::Vec<ObRef<Process>>,
+    alloc::vec::Vec<ObRef<Thread>>,
 ) {
     let mut procs = alloc::vec::Vec::new();
     let mut threads = alloc::vec::Vec::new();
-    let table = CID_TABLE.lock();
-    let mut collect = |body: usize, is_process: bool| {
-        if body == 0 {
-            return;
+    let guard = CID_TABLE.lock();
+    let witness = guard.witness();
+    let mut collect = |entry: CidEntry| match entry {
+        CidEntry::Process(weak) => {
+            // SAFETY: `weak` resides in `CID_TABLE` and `witness` proves `CID_TABLE` is held.
+            if let Some(ob) = unsafe { weak.upgrade(witness) } {
+                procs.push(ob);
+            }
         }
-        let ptr = core::ptr::with_exposed_provenance_mut::<u8>(body);
-        // SAFETY: `ptr` remains allocated while `CID_TABLE` is held because
-        // process/thread `DeleteProcedure` acquires `CID_TABLE` before pool free.
-        if unsafe { object::try_reference(ptr) } {
-            if is_process {
-                // SAFETY: `try_reference` just incremented `PointerCount`.
-                procs.push(unsafe { ObRef::adopt_typed(ptr.cast()) });
-            } else {
-                // SAFETY: `try_reference` just incremented `PointerCount`.
-                threads.push(unsafe { ObRef::adopt_typed(ptr.cast()) });
+        CidEntry::Thread { weak, .. } => {
+            // SAFETY: `weak` resides in `CID_TABLE` and `witness` proves `CID_TABLE` is held.
+            if let Some(ob) = unsafe { weak.upgrade(witness) } {
+                threads.push(ob);
             }
         }
     };
-    for s in &table.slots {
-        if s.id != 0 {
-            collect(s.body, s.is_process);
+    for s in &guard.0.slots {
+        if s.id != 0
+            && let Some(entry) = s.value
+        {
+            collect(entry);
         }
     }
-    for &(body, is_process) in table.overflow.values() {
-        collect(body, is_process);
+    for &entry in guard.0.overflow.values() {
+        collect(entry);
     }
     (procs, threads)
 }

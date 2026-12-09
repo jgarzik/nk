@@ -354,16 +354,8 @@ unsafe extern "C" fn dispatch_power(device: *mut DEVICE_OBJECT, request: *mut IR
 /// any driver starts.
 pub(crate) fn init() -> Result<(), &'static str> {
     let driver = driver::builtin(SERVICE, |object| {
-        // SAFETY: `object` is the freshly created `DRIVER_OBJECT` being initialized by `driver::builtin`.
-        unsafe {
-            (*object).MajorFunction[usize::from(IRP_MJ_PNP)] =
-                crate::kcore::seh::DriverFn::some(dispatch_pnp);
-        }
-        // SAFETY: `object` is the freshly created `DRIVER_OBJECT` being initialized by `driver::builtin`.
-        unsafe {
-            (*object).MajorFunction[usize::from(IRP_MJ_POWER)] =
-                crate::kcore::seh::DriverFn::some(dispatch_power);
-        }
+        object.set_dispatch(IRP_MJ_PNP, dispatch_pnp);
+        object.set_dispatch(IRP_MJ_POWER, dispatch_power);
     })
     .map_err(|_| "the HAL's driver object could not be made")?;
     let reported = crate::pnp::report_detected_device(SERVICE, Some("Internal"))

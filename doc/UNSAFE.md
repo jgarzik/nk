@@ -14,8 +14,12 @@ points to the design document that holds the mechanism.
    - *Enforcer:* Rust type safety, `clippy::not_unsafe_ptr_arg_deref`, build-time
      `.exp` export validation in `lib/export` (`kernel/build.rs`, rejecting
      unannotated `safe` exports with raw pointer parameters unless marked
-     `unsafe` or explicit `safe_key`), and the widened S1-shape detector
-     (`s1_allowlist`, empty at zero entries) in `tools/unsafe_audit_gate.py`.
+     `unsafe` or explicit `safe_key`), the widened S1-shape detector
+     (`s1_allowlist`, empty at zero entries), and `safe_fn_raw_ptr` /
+     `provenance` ratchets in `tools/unsafe_audit_gate.py` (zero interior
+     `safe_fn_raw_ptr` across `kernel/` — only `extern "C"` ABI exports remain;
+     `provenance` confined to irreducible hardware/syscall/tagged-pointer/driver
+     edges).
 
 2. **Types carry invariants.** Every type with an `unsafe` constructor or
    ownership invariant documents an `# Invariants` section next to the type,
@@ -129,10 +133,12 @@ points to the design document that holds the mechanism.
    `#[must_use]` `memory::space::DetachedView`, `#[must_use]` `loader::Image`,
    `memory::pool::{PoolBox, PoolBlock, PoolArc, PoolVec}`,
    `kcore::apc::{CriticalRegionGuard, GuardedRegionGuard}`,
-   `hal::dma::{MapRegisters, UncachedCommon}`,
+   `hal::dma::{MapRegisters, UncachedCommon, ContigBuffer}` (`Pa`-owned),
    `security::impersonate::{Worn, SuspendedImpersonation}`, `security::token::SubjectContext`,
-   `object::security::SdRef`, `object::{ObRef, ParseContext}`,
+   `object::security::SdRef`, `object::{ObRef, Weak, ParseContext}`,
    `#[must_use]` `object::handle::KernelHandle`,
+   `process::session::SessionRef`, `rtl::heap::KernelHeap` (RAII `PoolBox`
+   metadata and 16-byte-aligned `Vec<UnsafeCell<u128>>` blocks),
    `fsrtl::acquire::{FileAcquired, ModWriteAcquired}`, `fsrtl::ContextLockGuard`,
    `fsrtl::NotifySyncGuard`, `cache::pin::MappedHandle`, `cache::mdl::{MdlChain, OwnedMdl}`,
    `executive::rundown::{Rundown, RundownRef, ArcRundownGuard, OwnedRundownGuard}`,

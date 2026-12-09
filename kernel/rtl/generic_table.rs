@@ -107,12 +107,18 @@ const _: () = {
     assert!(LIST_OFF == 24);
 };
 
-fn elem_ptr(header: *mut EntryHeader) -> *mut c_void {
-    header.wrapping_byte_add(HEADER_SIZE).cast()
+macro_rules! elem_ptr {
+    ($header:expr) => {{
+        let h: *mut EntryHeader = $header;
+        h.wrapping_byte_add(HEADER_SIZE).cast::<c_void>()
+    }};
 }
 
-fn header_from_list(list: *mut LIST_ENTRY) -> *mut EntryHeader {
-    list.wrapping_byte_sub(LIST_OFF).cast()
+macro_rules! header_from_list {
+    ($list:expr) => {{
+        let l: *mut LIST_ENTRY = $list;
+        l.wrapping_byte_sub(LIST_OFF).cast::<EntryHeader>()
+    }};
 }
 
 /// [`RtlInitializeGenericTable`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-rtlinitializegenerictable).
@@ -169,7 +175,11 @@ unsafe fn find_node(table: *mut RTL_GENERIC_TABLE, buffer: *mut c_void) -> Searc
         // SAFETY: `CompareRoutine` was installed in `table` by the caller for comparing elements.
         let res = unsafe {
             compare.call(
-                (table, buffer, elem_ptr(node.as_ptr().cast::<EntryHeader>())),
+                (
+                    table,
+                    buffer,
+                    elem_ptr!(node.as_ptr().cast::<EntryHeader>()),
+                ),
                 &Guard::Nothing,
             )
         }
@@ -207,7 +217,7 @@ pub(crate) unsafe extern "C" fn RtlInsertElementGenericTable(
             // SAFETY: caller guarantees non-null `new_element` is writable.
             unsafe { new_element.write(0) };
         }
-        return elem_ptr(existing.as_ptr().cast::<EntryHeader>());
+        return elem_ptr!(existing.as_ptr().cast::<EntryHeader>());
     }
     // SAFETY: caller guarantees `table` is an initialized `RTL_GENERIC_TABLE`.
     let alloc_fn = unsafe { (*table).AllocateRoutine };
@@ -229,7 +239,7 @@ pub(crate) unsafe extern "C" fn RtlInsertElementGenericTable(
     if buffer_size > 0 && !buffer.is_null() {
         // SAFETY: `raw` holds `HEADER_SIZE + buffer_size` writable bytes; `buffer` is readable.
         unsafe {
-            elem_ptr(raw)
+            elem_ptr!(raw)
                 .cast::<u8>()
                 .copy_from_nonoverlapping(buffer.cast::<u8>(), buffer_size as usize);
         }
@@ -268,7 +278,7 @@ pub(crate) unsafe extern "C" fn RtlInsertElementGenericTable(
         // SAFETY: caller guarantees non-null `new_element` is writable.
         unsafe { new_element.write(1) };
     }
-    elem_ptr(raw)
+    elem_ptr!(raw)
 }
 
 /// [`RtlLookupElementGenericTable`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-rtllookupelementgenerictable).
@@ -289,7 +299,7 @@ pub(crate) unsafe extern "C" fn RtlLookupElementGenericTable(
         let new_root = nk_rtl::splay::splay(&mut links, splay_node).as_ptr();
         // SAFETY: per the contract; `table` is writable.
         unsafe { (*table).TableRoot = new_root };
-        elem_ptr(node.as_ptr().cast::<EntryHeader>())
+        elem_ptr!(node.as_ptr().cast::<EntryHeader>())
     } else {
         null_mut()
     }
@@ -396,7 +406,7 @@ pub(crate) unsafe extern "C" fn RtlGetElementGenericTable(
     unsafe { (*table).OrderedPointer = cur };
     // SAFETY: caller guarantees `table` is writable.
     unsafe { (*table).WhichOrderedElement = i + 1 };
-    elem_ptr(header_from_list(cur))
+    elem_ptr!(header_from_list!(cur))
 }
 
 /// [`RtlEnumerateGenericTable`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-rtlenumerategenerictable):
@@ -428,7 +438,7 @@ pub(crate) unsafe extern "C" fn RtlEnumerateGenericTable(
     let new_root = nk_rtl::splay::splay(&mut links, next_node).as_ptr();
     // SAFETY: caller guarantees `table` is writable.
     unsafe { (*table).TableRoot = new_root };
-    elem_ptr(next.as_ptr().cast::<EntryHeader>())
+    elem_ptr!(next.as_ptr().cast::<EntryHeader>())
 }
 
 /// [`RtlEnumerateGenericTableWithoutSplaying`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-rtlenumerategenerictablewithoutsplaying):
@@ -460,7 +470,7 @@ pub(crate) unsafe extern "C" fn RtlEnumerateGenericTableWithoutSplaying(
     if next.is_null() {
         null_mut()
     } else {
-        elem_ptr(next.as_ptr().cast::<EntryHeader>())
+        elem_ptr!(next.as_ptr().cast::<EntryHeader>())
     }
 }
 
@@ -499,7 +509,7 @@ pub(crate) unsafe extern "C" fn RtlLookupElementGenericTableFull(
             (
                 node.cast(),
                 TABLE_FOUND_NODE,
-                elem_ptr(node.cast::<EntryHeader>()),
+                elem_ptr!(node.cast::<EntryHeader>()),
             )
         }
         Search::InsertLeft(parent) => (parent.as_ptr().cast(), TABLE_INSERT_AS_LEFT, null_mut()),
@@ -544,7 +554,7 @@ pub(crate) unsafe extern "C" fn RtlInsertElementGenericTableFull(
         let new_root = nk_rtl::splay::splay(&mut links, splay_node).as_ptr();
         // SAFETY: caller guarantees `table` is writable.
         unsafe { (*table).TableRoot = new_root };
-        return elem_ptr(node.cast::<EntryHeader>());
+        return elem_ptr!(node.cast::<EntryHeader>());
     }
     let parent_ptr = match search_result {
         TABLE_EMPTY_TREE => null_mut(),
@@ -578,7 +588,7 @@ pub(crate) unsafe extern "C" fn RtlInsertElementGenericTableFull(
     if buffer_size > 0 && !buffer.is_null() {
         // SAFETY: `raw` holds `HEADER_SIZE + buffer_size` writable bytes; `buffer` is readable.
         unsafe {
-            elem_ptr(raw)
+            elem_ptr!(raw)
                 .cast::<u8>()
                 .copy_from_nonoverlapping(buffer.cast::<u8>(), buffer_size as usize);
         }
@@ -622,7 +632,7 @@ pub(crate) unsafe extern "C" fn RtlInsertElementGenericTableFull(
         // SAFETY: caller guarantees non-null `new_element` is writable.
         unsafe { new_element.write(1) };
     }
-    elem_ptr(raw)
+    elem_ptr!(raw)
 }
 
 #[allow(dead_code)]

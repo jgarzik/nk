@@ -66,31 +66,23 @@ const FILE_DEVICE_TAPE_FILE_SYSTEM: u32 = 0x20;
 /// Make RAW's driver object. Once, at boot.
 pub(crate) fn init() -> Result<(), &'static str> {
     let made = driver::builtin_in("\\FileSystem\\", "RAW", |object| {
-        let table = object
-            .wrapping_byte_add(core::mem::offset_of!(DRIVER_OBJECT, MajorFunction))
-            .cast::<crate::kcore::seh::DriverFn<DRIVER_DISPATCH>>();
-        let set = |major: u8, routine: DRIVER_DISPATCH| {
-            let slot = table.wrapping_add(usize::from(major));
-            // SAFETY: `object` is the freshly allocated `DRIVER_OBJECT` being initialized and `major` is within `MajorFunction`.
-            unsafe { slot.write(crate::kcore::seh::DriverFn::some(routine)) };
-        };
-        set(IRP_MJ_CREATE, create);
-        set(IRP_MJ_CLEANUP, cleanup);
-        set(IRP_MJ_CLOSE, close);
+        object.set_dispatch(IRP_MJ_CREATE, create);
+        object.set_dispatch(IRP_MJ_CLEANUP, cleanup);
+        object.set_dispatch(IRP_MJ_CLOSE, close);
         for major in [
             IRP_MJ_READ,
             IRP_MJ_WRITE,
             IRP_MJ_DEVICE_CONTROL,
             IRP_MJ_FLUSH_BUFFERS,
         ] {
-            set(major, pass_down);
+            object.set_dispatch(major, pass_down);
         }
-        set(IRP_MJ_QUERY_INFORMATION, query_information);
-        set(IRP_MJ_SET_INFORMATION, set_information);
-        set(IRP_MJ_QUERY_VOLUME_INFORMATION, query_volume_information);
-        set(IRP_MJ_FILE_SYSTEM_CONTROL, file_system_control);
-        set(IRP_MJ_PNP, pnp);
-        set(IRP_MJ_SHUTDOWN, shutdown);
+        object.set_dispatch(IRP_MJ_QUERY_INFORMATION, query_information);
+        object.set_dispatch(IRP_MJ_SET_INFORMATION, set_information);
+        object.set_dispatch(IRP_MJ_QUERY_VOLUME_INFORMATION, query_volume_information);
+        object.set_dispatch(IRP_MJ_FILE_SYSTEM_CONTROL, file_system_control);
+        object.set_dispatch(IRP_MJ_PNP, pnp);
+        object.set_dispatch(IRP_MJ_SHUTDOWN, shutdown);
     })
     .map_err(|_| "RAW's driver object could not be made")?;
     DRIVER.init(made);

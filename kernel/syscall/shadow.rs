@@ -77,18 +77,16 @@ struct ActiveShadowGuard {
 impl Drop for ActiveShadowGuard {
     fn drop(&mut self) {
         // SAFETY: `self.node` is the stack node pushed in `ShadowCall::invoke`.
-        if let Some((raw, session_raw)) = unsafe { crate::kcore::thread::pop_shadow_pin(self.node) }
-        {
+        if let Some(pin) = unsafe { crate::kcore::thread::pop_shadow_pin(self.node) } {
             // Drop `Arc<ShadowTable>` BEFORE `SessionRef` so if `SessionRef`
             // is the last reference and runs `drain_session_tables`, it never
             // self-deadlocks waiting on our own `Arc<ShadowTable>`.
-            // SAFETY: `raw` was produced by `Arc::into_raw` in `ShadowCall::invoke`.
-            let table =
-                unsafe { Arc::from_raw(core::ptr::with_exposed_provenance::<ShadowTable>(raw)) };
+            // SAFETY: `pin.raw` was produced by `Arc::into_raw` in `ShadowCall::invoke`.
+            let table = unsafe { Arc::from_raw(pin.raw) };
             drop(table);
-            if session_raw != 0 {
-                // SAFETY: `session_raw` was produced by `SessionRef::into_raw`.
-                let sess = unsafe { crate::process::session::SessionRef::from_raw(session_raw) };
+            if !pin.session.is_null() {
+                // SAFETY: `pin.session` was produced by `SessionRef::into_raw`.
+                let sess = unsafe { crate::process::session::SessionRef::from_raw(pin.session) };
                 drop(sess);
             }
         }
@@ -99,14 +97,13 @@ impl Drop for ActiveShadowGuard {
 /// [`KeRemoveSystemServiceTable`] cannot hang if a Win32k service terminates
 /// the thread mid-callout. Lock-free and zero-allocation.
 pub(crate) fn on_thread_exit() {
-    crate::kcore::thread::drain_shadow_pins(|raw, session_raw| {
-        // SAFETY: `raw` was produced by `Arc::into_raw` in `ShadowCall::invoke`.
-        let table =
-            unsafe { Arc::from_raw(core::ptr::with_exposed_provenance::<ShadowTable>(raw)) };
+    crate::kcore::thread::drain_shadow_pins(|pin| {
+        // SAFETY: `pin.raw` was produced by `Arc::into_raw` in `ShadowCall::invoke`.
+        let table = unsafe { Arc::from_raw(pin.raw) };
         drop(table);
-        if session_raw != 0 {
-            // SAFETY: `session_raw` was produced by `SessionRef::into_raw`.
-            let sess = unsafe { crate::process::session::SessionRef::from_raw(session_raw) };
+        if !pin.session.is_null() {
+            // SAFETY: `pin.session` was produced by `SessionRef::into_raw`.
+            let sess = unsafe { crate::process::session::SessionRef::from_raw(pin.session) };
             drop(sess);
         }
     });
@@ -162,8 +159,11 @@ impl ShadowCall {
             entry,
             _session,
         } = self;
-        let raw = Arc::into_raw(table).expose_provenance();
-        let session_raw = _session.map_or(0, crate::process::session::SessionRef::into_raw);
+        let raw = Arc::into_raw(table);
+        let session_raw = _session.map_or(
+            core::ptr::null_mut(),
+            crate::process::session::SessionRef::into_raw,
+        );
         let mut node = crate::kcore::thread::ShadowPinNode {
             raw,
             session: session_raw,
@@ -173,7 +173,7 @@ impl ShadowCall {
         // drops or `thread::exit()` drains `shadow_pin_head` before switching
         // off this stack.
         let pushed = unsafe { crate::kcore::thread::push_shadow_pin(&raw mut node) };
-        let _fallback_session = (!pushed && session_raw != 0).then(|| {
+        let _fallback_session = (!pushed && !session_raw.is_null()).then(|| {
             // SAFETY: `session_raw` came from `SessionRef::into_raw` above.
             unsafe { crate::process::session::SessionRef::from_raw(session_raw) }
         });
@@ -181,7 +181,7 @@ impl ShadowCall {
             // Threading not active: reconstruct `Arc` on stack as fallback
             // (declared after `_fallback_session` so `Arc` drops first).
             // SAFETY: `raw` came from `Arc::into_raw` above and was not pushed.
-            unsafe { Arc::from_raw(core::ptr::with_exposed_provenance::<ShadowTable>(raw)) }
+            unsafe { Arc::from_raw(raw) }
         });
         let _pin_guard = pushed.then_some(ActiveShadowGuard {
             node: &raw mut node,

@@ -230,7 +230,7 @@ pub(crate) unsafe extern "C" fn HalQuerySystemInformation(
 pub(crate) fn init() {
     HalDispatchTable.provide(
         public_slot("HalQuerySystemInformation"),
-        HalQuerySystemInformation as *const (),
+        super::dispatch::HalRoutine(HalQuerySystemInformation as *const ()),
     );
 }
 

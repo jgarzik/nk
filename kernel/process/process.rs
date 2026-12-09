@@ -646,8 +646,8 @@ impl Process {
     }
 
     /// Publish this process into `PspCidTable`.
-    pub(crate) fn publish_cid(&self) {
-        super::cid::insert_process(self.pid(), self);
+    pub(crate) fn publish_cid(this: &object::ObRef<Self>) {
+        super::cid::insert_process(this.pid(), this);
     }
 }
 
@@ -837,15 +837,15 @@ pub(crate) fn init(time: u64, winpe: bool) -> Result<(), &'static str> {
         },
     ))
     .ok_or("no memory for the System process")?;
-    let process = sys_ref.into_typed_raw();
+    let process = sys_ref.as_ptr();
     PsInitialSystemProcess.0.store(process, Ordering::Release);
     // SAFETY: `PsInitialSystemProcess` is live; assign its default security descriptor.
     let _ = unsafe { crate::security::assign_default_sd(process.cast(), false) };
     // SAFETY: System primary token is live; assign its default security descriptor.
     let _ = unsafe { crate::security::assign_default_sd(token_raw.cast(), false) };
-    // SAFETY: `PsInitialSystemProcess` is initialized and lives forever.
-    let process_ref = unsafe { &*process };
-    super::cid::insert_process(layout::SYSTEM_PROCESS_ID, process_ref);
+    super::cid::insert_process(layout::SYSTEM_PROCESS_ID, &sys_ref);
+    // System process lives forever; intentionally retain its creation reference.
+    let _ = sys_ref.into_typed_raw();
     super::silo::init();
     Ok(())
 }
@@ -861,7 +861,7 @@ pub(crate) fn create_minimal(
     inherit: bool,
 ) -> Result<object::ObRef<Process>, NTSTATUS> {
     let held = create_minimal_unpublished(name, parent, inherit, None, None)?;
-    held.publish_cid();
+    Process::publish_cid(&held);
     Ok(held)
 }
 
@@ -1138,9 +1138,10 @@ pub(in crate::process) fn current_ptr() -> *mut Process {
         // SAFETY: the running thread's block; the field is pointer-aligned
         // and only the thread itself changes it.
         unsafe {
-            thread::object_field::<*mut Process>(
+            thread::object_field!(
                 core::ptr::from_ref(t).cast_mut(),
                 thread_layout::APC_STATE_PROCESS,
+                *mut Process
             )
             .read()
         }
@@ -1266,9 +1267,10 @@ unsafe fn stack_attach(process: *mut Process, apc_state: *mut KAPC_STATE) {
         let proc_slot = apc_state
             .wrapping_byte_add(core::mem::offset_of!(KAPC_STATE, Process))
             .cast::<*mut c_void>();
+        let sentinel = nk_ntabi::sentinel_ptr(KAPC_STATE_NOT_ATTACHED);
         // SAFETY: caller guarantees `apc_state` points to writable `KAPC_STATE` storage.
         unsafe {
-            proc_slot.write_unaligned(core::ptr::without_provenance_mut(KAPC_STATE_NOT_ATTACHED));
+            proc_slot.write_unaligned(sentinel);
         }
         return;
     }
@@ -1276,9 +1278,9 @@ unsafe fn stack_attach(process: *mut Process, apc_state: *mut KAPC_STATE) {
     // SAFETY: `me` is the running thread (`SafeBody`); hold its APC lock so no
     // preemption or concurrent APC insertion observes a half-swapped state.
     let _lock = unsafe { &*me }.apc_lock().lock();
-    let active = thread::object_field::<KAPC_STATE>(me, thread_layout::APC_STATE);
-    let saved = thread::object_field::<KAPC_STATE>(me, thread_layout::SAVED_APC_STATE);
-    let index_ptr = thread::object_field::<u8>(me, thread_layout::APC_STATE_INDEX);
+    let active = thread::object_field!(me, thread_layout::APC_STATE, KAPC_STATE);
+    let saved = thread::object_field!(me, thread_layout::SAVED_APC_STATE, KAPC_STATE);
+    let index_ptr = thread::object_field!(me, thread_layout::APC_STATE_INDEX, u8);
     // SAFETY: `me` is the running thread with its APC lock held.
     let index = unsafe { index_ptr.read() };
     if index == 0 {
@@ -1352,7 +1354,7 @@ unsafe fn unstack_detach(apc_state: *mut KAPC_STATE) {
     let deliver_apc = {
         // SAFETY: `me` is the running thread (`SafeBody`); hold its APC lock.
         let _lock = unsafe { &*me }.apc_lock().lock();
-        let index_ptr = thread::object_field::<u8>(me, thread_layout::APC_STATE_INDEX);
+        let index_ptr = thread::object_field!(me, thread_layout::APC_STATE_INDEX, u8);
         // SAFETY: `me` is the running thread with its APC lock held.
         if unsafe { index_ptr.read() } == 0 {
             crate::debug::bugcheck(format_args!(
@@ -1360,7 +1362,7 @@ unsafe fn unstack_detach(apc_state: *mut KAPC_STATE) {
                  attached (saved process {saved_proc:p})"
             ));
         }
-        let active = thread::object_field::<KAPC_STATE>(me, thread_layout::APC_STATE);
+        let active = thread::object_field!(me, thread_layout::APC_STATE, KAPC_STATE);
         let kernel_head = active
             .wrapping_byte_add(core::mem::offset_of!(KAPC_STATE, ApcListHead))
             .cast::<LIST_ENTRY>();
@@ -1377,7 +1379,7 @@ unsafe fn unstack_detach(apc_state: *mut KAPC_STATE) {
             ));
         }
         if saved_proc.is_null() {
-            let saved = thread::object_field::<KAPC_STATE>(me, thread_layout::SAVED_APC_STATE);
+            let saved = thread::object_field!(me, thread_layout::SAVED_APC_STATE, KAPC_STATE);
             // SAFETY: `saved` and `active` are valid `KAPC_STATE`s on `me` under the APC lock.
             unsafe { move_apc_state(saved, active) };
             // SAFETY: `me` is the running thread with its APC lock held.
@@ -1500,7 +1502,7 @@ pub(crate) unsafe extern "C" fn KeAttachProcess(process: *mut Process) {
     let me = thread::CurrentThread::current().ptr();
     // SAFETY: `me` is the running thread (`SafeBody`); hold its APC lock.
     let _lock = unsafe { &*me }.apc_lock().lock();
-    let index_ptr = thread::object_field::<u8>(me, thread_layout::APC_STATE_INDEX);
+    let index_ptr = thread::object_field!(me, thread_layout::APC_STATE_INDEX, u8);
     // SAFETY: `me` is the running thread with its APC lock held.
     if unsafe { index_ptr.read() } != 0 {
         crate::debug::bugcheck(format_args!(
@@ -1511,8 +1513,8 @@ pub(crate) unsafe extern "C" fn KeAttachProcess(process: *mut Process) {
     if process == current {
         return;
     }
-    let active = thread::object_field::<KAPC_STATE>(me, thread_layout::APC_STATE);
-    let saved = thread::object_field::<KAPC_STATE>(me, thread_layout::SAVED_APC_STATE);
+    let active = thread::object_field!(me, thread_layout::APC_STATE, KAPC_STATE);
+    let saved = thread::object_field!(me, thread_layout::SAVED_APC_STATE, KAPC_STATE);
     // SAFETY: `active` and `saved` are valid `KAPC_STATE`s on `me` under the APC lock.
     unsafe { move_apc_state(active, saved) };
     // SAFETY: `me` is the running thread with its APC lock held.
@@ -1536,12 +1538,12 @@ pub(crate) extern "C" fn KeDetachProcess() {
     let deliver_apc = {
         // SAFETY: `me` is the running thread (`SafeBody`); hold its APC lock.
         let _lock = unsafe { &*me }.apc_lock().lock();
-        let index_ptr = thread::object_field::<u8>(me, thread_layout::APC_STATE_INDEX);
+        let index_ptr = thread::object_field!(me, thread_layout::APC_STATE_INDEX, u8);
         // SAFETY: `me` is the running thread with its APC lock held.
         if unsafe { index_ptr.read() } == 0 {
             return;
         }
-        let active = thread::object_field::<KAPC_STATE>(me, thread_layout::APC_STATE);
+        let active = thread::object_field!(me, thread_layout::APC_STATE, KAPC_STATE);
         let kernel_head = active
             .wrapping_byte_add(core::mem::offset_of!(KAPC_STATE, ApcListHead))
             .cast::<LIST_ENTRY>();
@@ -1557,7 +1559,7 @@ pub(crate) extern "C" fn KeDetachProcess() {
                 "0x00000006 INVALID_PROCESS_DETACH_ATTEMPT: attached APC state not empty on detach"
             ));
         }
-        let saved = thread::object_field::<KAPC_STATE>(me, thread_layout::SAVED_APC_STATE);
+        let saved = thread::object_field!(me, thread_layout::SAVED_APC_STATE, KAPC_STATE);
         // SAFETY: `saved` and `active` are valid `KAPC_STATE`s on `me` under the APC lock.
         unsafe { move_apc_state(saved, active) };
         // SAFETY: `me` is the running thread with its APC lock held.
@@ -1649,9 +1651,10 @@ fn current_client_id() -> [*mut c_void; 2] {
         // SAFETY: the running thread's block; the field is pointer-aligned
         // and written once, when the thread is made.
         unsafe {
-            thread::object_field::<[*mut c_void; 2]>(
+            thread::object_field!(
                 core::ptr::from_ref(t).cast_mut(),
                 thread_layout::CID,
+                [*mut c_void; 2]
             )
             .read()
         }
@@ -1691,7 +1694,7 @@ pub(crate) unsafe extern "C" fn PsGetProcessImageFileName(process: *mut Process)
 #[deprecated(note = "NT export shim; interior code must call `Process::pid()`")]
 pub(crate) unsafe extern "C" fn PsGetProcessId(process: *mut Process) -> *mut c_void {
     // SAFETY: per the contract; `Process` is a `SafeBody`.
-    core::ptr::without_provenance_mut(crate::rt::usize_from_u64(unsafe { &*process }.pid()))
+    nk_ntabi::ob::Handle::from_u64(unsafe { &*process }.pid()).as_raw()
 }
 
 /// [`PsGetThreadProcessId`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-psgetthreadprocessid):
@@ -2078,7 +2081,7 @@ pub(crate) unsafe extern "C" fn PsGetProcessPeb(process: *mut Process) -> *mut c
         return core::ptr::null_mut();
     }
     // SAFETY: per the contract; `Process` is a `SafeBody`.
-    core::ptr::without_provenance_mut(crate::rt::usize_from_u64(unsafe { &*process }.peb()))
+    nk_ntabi::UserVa::from_u64(unsafe { &*process }.peb()).as_mut_ptr()
 }
 
 /// `PsGetProcessSectionBaseAddress`: `EPROCESS.SectionBaseAddress`.
@@ -2092,9 +2095,7 @@ pub(crate) unsafe extern "C" fn PsGetProcessSectionBaseAddress(
         return core::ptr::null_mut();
     }
     // SAFETY: per the contract; `Process` is a `SafeBody`.
-    core::ptr::without_provenance_mut(crate::rt::usize_from_u64(
-        unsafe { &*process }.section_base_address(),
-    ))
+    nk_ntabi::UserVa::from_u64(unsafe { &*process }.section_base_address()).as_mut_ptr()
 }
 
 /// `PsGetProcessInheritedFromUniqueProcessId`: parent PID of `process`.
@@ -2108,7 +2109,7 @@ pub(crate) unsafe extern "C" fn PsGetProcessInheritedFromUniqueProcessId(
         return core::ptr::null_mut();
     }
     // SAFETY: per the contract; `Process` is a `SafeBody`.
-    core::ptr::without_provenance_mut(crate::rt::usize_from_u64(unsafe { &*process }.parent_pid()))
+    nk_ntabi::ob::Handle::from_u64(unsafe { &*process }.parent_pid()).as_raw()
 }
 
 /// `PsAcquireProcessExitSynchronization`: acquire process rundown protection so
@@ -2373,9 +2374,10 @@ pub(crate) extern "C" fn PsGetProcessServerSilo(_process: *mut Process) -> *mut 
 pub(crate) fn thread_teb(thread: &thread::Thread) -> *mut c_void {
     // SAFETY: `thread` is a live `SafeBody` `Thread`.
     unsafe {
-        thread::object_field::<*mut c_void>(
+        thread::object_field!(
             core::ptr::from_ref(thread).cast_mut(),
             thread_layout::TEB,
+            *mut c_void
         )
         .read()
     }
@@ -2499,9 +2501,10 @@ pub(crate) extern "C" fn PsGetCurrentThreadTeb() -> *mut c_void {
     thread::with_running_thread(|t| {
         // SAFETY: `t` is the running thread.
         unsafe {
-            thread::object_field::<*mut c_void>(
+            thread::object_field!(
                 core::ptr::from_ref(t).cast_mut(),
                 thread_layout::TEB,
+                *mut c_void
             )
             .read()
         }

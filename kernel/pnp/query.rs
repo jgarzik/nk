@@ -61,7 +61,7 @@ pub(crate) fn pnp_simple(pdo: &Pdo, minor: u8) -> (NTSTATUS, usize) {
 /// # Safety
 /// If `address` is a pool block, nothing frees it during the call.
 pub(crate) unsafe fn block(address: usize) -> Option<Vec<u8>> {
-    let (size, _) = pool::info(address as *const u8)?;
+    let (size, _) = pool::info(address)?;
     if size > LONGEST {
         return None;
     }
@@ -303,24 +303,35 @@ pub(crate) fn relations(pdo: &Pdo, relation: u32) -> Result<Option<Vec<Pdo>>, NT
     if information == 0 {
         return Ok(Some(Vec::new()));
     }
-    // SAFETY: a successful `IRP_MN_QUERY_DEVICE_RELATIONS` answer is a pool `DEVICE_RELATIONS`.
-    let bytes = unsafe { take(information) }.ok_or(STATUS_INVALID_PARAMETER)?;
-    // The count, padded to a pointer, then that many pointers: as
-    // many as the block holds.
-    let count = bytes
-        .get(..4)
-        .map(|count| u32::from_le_bytes(count.try_into().unwrap()) as usize)
-        .ok_or(STATUS_INVALID_PARAMETER)?;
-    let objects = bytes.get(8..).unwrap_or(&[]).as_chunks::<8>().0;
-    if count > objects.len() {
+    let (size, _) = pool::info(information).ok_or(STATUS_INVALID_PARAMETER)?;
+    if size > LONGEST {
+        return Err(STATUS_INVALID_PARAMETER);
+    }
+    // SAFETY: a successful `IRP_MN_QUERY_DEVICE_RELATIONS` answer is a live pool
+    // `DEVICE_RELATIONS` block whose ownership the driver transferred to PnP.
+    let Some(block) = (unsafe { pool::PoolBlock::adopt(information as *mut u8) }) else {
+        return Err(STATUS_INVALID_PARAMETER);
+    };
+    if size < 4 {
+        return Err(STATUS_INVALID_PARAMETER);
+    }
+    let base = block.as_ptr();
+    // SAFETY: `size >= 4` verified above.
+    let count = unsafe { base.cast::<u32>().read_unaligned() } as usize;
+    let slots = size.saturating_sub(8) / size_of::<*mut DEVICE_OBJECT>();
+    if count > slots {
         return Err(STATUS_INVALID_PARAMETER);
     }
     let mut out = Vec::new();
     out.try_reserve_exact(count)
         .map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
-    for object in &objects[..count] {
-        let ptr =
-            core::ptr::with_exposed_provenance_mut::<DEVICE_OBJECT>(usize::from_le_bytes(*object));
+    for i in 0..count {
+        // SAFETY: `8 + i * 8 + 8 <= size` verified by `count <= slots`.
+        let ptr = unsafe {
+            base.wrapping_add(8 + i * size_of::<*mut DEVICE_OBJECT>())
+                .cast::<*mut DEVICE_OBJECT>()
+                .read_unaligned()
+        };
         if !ptr.is_null() {
             // SAFETY: each entry in `DEVICE_RELATIONS` carries one OB reference for the manager.
             out.push(unsafe { Pdo::adopt(ptr) });

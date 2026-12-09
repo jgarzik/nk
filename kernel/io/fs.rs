@@ -50,7 +50,7 @@ struct FsNotificationSlot {
 /// been, which tells a mount walk the queues changed under it; and
 /// whether the system has shut its file systems down.
 struct Database {
-    queues: [Vec<usize>; 4],
+    queues: [Vec<ObRef<DEVICE_OBJECT>>; 4],
     changes: u32,
     shut_down: bool,
     /// Entries registered via `IoRegisterFsRegistrationChangeMountAware`.
@@ -105,7 +105,9 @@ pub(crate) fn register_file_system(dev: &device::DevPtr<'_>) {
             // always see a referenced device (`IoDatabase` -> `ObjectHeader`).
             // SAFETY: `dev` is a live `DEVICE_OBJECT`.
             unsafe { device::reference(device) };
-            list.insert(at, device.addr());
+            // SAFETY: `dev` is a live `DEVICE_OBJECT` (`DEVICE_TYPE`).
+            let dev_ref = unsafe { ObRef::<DEVICE_OBJECT>::new_typed(device) };
+            list.insert(at, dev_ref);
         }
         database.changes = database.changes.wrapping_add(1);
     }
@@ -234,8 +236,8 @@ pub(crate) unsafe extern "C" fn IoRegisterFsRegistrationChangeMountAware(
         }
         database.notifications.push(slot);
         for q in &database.queues {
-            for &addr in q {
-                let dev = core::ptr::with_exposed_provenance_mut::<DEVICE_OBJECT>(addr);
+            for dev_ref in q {
+                let dev = dev_ref.as_ptr();
                 // SAFETY: registered control device is alive under `DATABASE`.
                 unsafe { device::reference(dev) };
                 devs.push(dev);
@@ -366,24 +368,24 @@ pub(crate) unsafe extern "C" fn IoEnumerateRegisteredFiltersList(
 pub(crate) fn unregister_file_system(dev: &device::DevPtr<'_>) {
     kcore::irql::expect_passive("IoUnregisterFileSystem");
     let device = dev.as_ptr();
-    let removed = {
+    let removed_ref = {
         let mut database = DATABASE.lock();
-        let mut removed = false;
+        let mut removed = None;
         for list in &mut database.queues {
-            if let Some(at) = list.iter().position(|&d| d == device.addr()) {
-                list.remove(at);
-                removed = true;
+            if let Some(at) = list.iter().position(|d| d.as_ptr() == device) {
+                removed = Some(list.remove(at));
             }
         }
         database.changes = database.changes.wrapping_add(1);
         removed
     };
-    if removed {
+    if let Some(ob_ref) = removed_ref {
         // SAFETY: `device` is still alive until our `IoRegisterFileSystem`
         // reference is released below.
         unsafe { notify_fs_change(device, 0) };
         // SAFETY: releases the reference taken when `device` was registered.
         unsafe { device::dereference(device) };
+        drop(ob_ref);
     }
     trace(format_args!("unregistered {device:p}"));
 }
@@ -418,13 +420,13 @@ pub(crate) fn stop_mounting() {
 /// not in `sent`, counted: the next base file system to send its
 /// shutdown request. The queues are looked at afresh each time, as
 /// Windows walks them, since a file system unregisters as it shuts down.
-pub(crate) fn next_base(sent: &[*mut DEVICE_OBJECT]) -> Option<*mut DEVICE_OBJECT> {
+pub(crate) fn next_base(sent: &[usize]) -> Option<*mut DEVICE_OBJECT> {
     let database = DATABASE.lock();
     let device = database.queues[..3]
         .iter()
         .flatten()
-        .map(|&d| core::ptr::with_exposed_provenance_mut::<DEVICE_OBJECT>(d))
-        .find(|d| !sent.contains(d))?;
+        .map(ObRef::as_ptr)
+        .find(|d| !sent.contains(&d.addr()))?;
     // SAFETY: a registered device is counted, so live; the lock keeps it
     // registered while it is counted again.
     unsafe { device::reference(device) };
@@ -527,14 +529,13 @@ unsafe fn mount_locked(real: *mut DEVICE_OBJECT, allow_raw: bool) -> NTSTATUS {
                 let list = &database.queues[queue];
                 match list.get(at) {
                     None => Pick::Stop,
-                    Some(&addr) => {
+                    Some(dev_ref) => {
                         let len = list.len();
                         match rules::offer(at, len, allow_raw, raw_block) {
                             Offer::Stop => Pick::Stop,
                             Offer::Skip => Pick::Skip,
                             Offer::Ask => {
-                                let cdo =
-                                    core::ptr::with_exposed_provenance_mut::<DEVICE_OBJECT>(addr);
+                                let cdo = dev_ref.as_ptr();
                                 // Take the device reference while `DATABASE`
                                 // still holds the registration entry, so an
                                 // unregister + delete on another CPU cannot
@@ -708,9 +709,10 @@ unsafe fn load_file_system(cdo: *mut DEVICE_OBJECT) -> NTSTATUS {
 /// Read the running thread's `ETHREAD.TopLevelIrp`.
 pub(crate) fn top_level_irp() -> *mut IRP {
     kcore::thread::with_running_thread(|t| {
-        let slot = kcore::thread::object_field::<*mut IRP>(
+        let slot = kcore::thread::object_field!(
             core::ptr::from_ref(t).cast_mut(),
             TOP_LEVEL_IRP,
+            *mut IRP
         );
         // SAFETY: a field of the running thread's block.
         unsafe { slot.read() }
@@ -723,7 +725,7 @@ pub(crate) fn top_level_irp() -> *mut IRP {
 pub(crate) fn set_top_level_irp(sentinel: usize) {
     let _ = kcore::thread::with_running_thread(|t| {
         let slot =
-            kcore::thread::object_field::<usize>(core::ptr::from_ref(t).cast_mut(), TOP_LEVEL_IRP);
+            kcore::thread::object_field!(core::ptr::from_ref(t).cast_mut(), TOP_LEVEL_IRP, usize);
         // SAFETY: a field of the running thread's block.
         unsafe { slot.write(sentinel) };
     });
@@ -743,9 +745,10 @@ pub(crate) extern "C" fn IoGetTopLevelIrp() -> *mut IRP {
 #[deprecated(note = "NT export shim; interior code must call `io::fs::set_top_level_irp`")]
 pub(crate) unsafe extern "C" fn IoSetTopLevelIrp(value: *mut IRP) {
     let _ = kcore::thread::with_running_thread(|t| {
-        let slot = kcore::thread::object_field::<*mut IRP>(
+        let slot = kcore::thread::object_field!(
             core::ptr::from_ref(t).cast_mut(),
             TOP_LEVEL_IRP,
+            *mut IRP
         );
         // SAFETY: a field of the running thread's block.
         unsafe { slot.write(value) };
@@ -761,7 +764,7 @@ pub(crate) unsafe extern "C" fn IoSetTopLevelIrp(value: *mut IRP) {
 pub(crate) unsafe extern "C" fn IoGetDeviceToVerify(
     thread: *mut kcore::thread::Thread,
 ) -> *mut DEVICE_OBJECT {
-    let slot = kcore::thread::object_field::<*mut DEVICE_OBJECT>(thread, DEVICE_TO_VERIFY);
+    let slot = kcore::thread::object_field!(thread, DEVICE_TO_VERIFY, *mut DEVICE_OBJECT);
     // SAFETY: per the contract.
     unsafe { slot.read() }
 }
@@ -774,7 +777,7 @@ pub(crate) unsafe extern "C" fn IoSetDeviceToVerify(
     thread: *mut kcore::thread::Thread,
     device: *mut DEVICE_OBJECT,
 ) {
-    let slot = kcore::thread::object_field::<*mut DEVICE_OBJECT>(thread, DEVICE_TO_VERIFY);
+    let slot = kcore::thread::object_field!(thread, DEVICE_TO_VERIFY, *mut DEVICE_OBJECT);
     // SAFETY: per the contract.
     unsafe { slot.write(device) };
 }
@@ -785,7 +788,7 @@ pub(crate) unsafe extern "C" fn IoSetDeviceToVerify(
 /// # Safety
 /// `thread` is a live thread.
 pub(crate) unsafe extern "C" fn IoIsSystemThread(thread: *mut kcore::thread::Thread) -> u8 {
-    let flags = kcore::thread::object_field::<u32>(thread, MISC_FLAGS);
+    let flags = kcore::thread::object_field!(thread, MISC_FLAGS, u32);
     // SAFETY: per the contract.
     u8::from(unsafe { flags.read() } & MISC_FLAG_SYSTEM_THREAD != 0)
 }

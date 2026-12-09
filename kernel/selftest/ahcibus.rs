@@ -996,13 +996,8 @@ impl Bus {
         }
         PLACE.store(pack(function), Ordering::Release);
         let made = driver::builtin(BUS, |object| {
-            // SAFETY: the driver object being set up.
-            unsafe {
-                (*object).MajorFunction[usize::from(IRP_MJ_PNP)] =
-                    crate::kcore::seh::DriverFn::some(dispatch_pnp);
-                (*object).MajorFunction[usize::from(IRP_MJ_POWER)] =
-                    crate::kcore::seh::DriverFn::some(dispatch_power);
-            }
+            object.set_dispatch(IRP_MJ_PNP, dispatch_pnp);
+            object.set_dispatch(IRP_MJ_POWER, dispatch_power);
         })
         .map_err(|_| "the bus's driver object could not be made")?;
         DRIVER.store(made, Ordering::Release);

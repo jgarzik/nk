@@ -139,7 +139,7 @@ fn shutdown_file_systems() {
     super::fs::stop_mounting();
     let mut sent = Vec::new();
     while let Some(device) = super::fs::next_base(&sent) {
-        sent.push(device);
+        sent.push(device.addr());
         // SAFETY: `next_base` counted the device for this.
         let (status, _) =
             unsafe { stack::send_synchronous(device, IRP_MJ_SHUTDOWN, 0, [0; 4], None) };

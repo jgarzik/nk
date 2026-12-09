@@ -40,7 +40,7 @@ unsafe fn validate_table<'a>(handle: *mut c_void) -> Option<&'a AtomTable> {
     if handle.cast_const() == core::ptr::from_ref(&GLOBAL_ATOMS).cast() {
         return Some(&GLOBAL_ATOMS);
     }
-    let (sz, _) = pool::info(handle.cast())?;
+    let (sz, _) = pool::info(handle.addr())?;
     if sz != size_of::<AtomTable>() {
         return None;
     }

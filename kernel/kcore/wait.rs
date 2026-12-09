@@ -125,7 +125,7 @@ fn alerted(thread: &thread::Thread, mode: PreviousMode) -> &AtomicU8 {
     // SAFETY: `thread` is a live `SafeBody` `Thread`; `ALERTED + mode` is a
     // valid byte field (`mode` is 0 or 1).
     unsafe {
-        AtomicU8::from_ptr(thread::object_field(
+        AtomicU8::from_ptr(thread::object_field!(
             core::ptr::from_ref(thread).cast_mut(),
             ALERTED + usize::from(mode.as_i8().cast_unsigned()),
         ))
@@ -148,7 +148,7 @@ fn alertable_wait_begins(me: &thread::Thread, mode: PreviousMode) -> bool {
         return true;
     }
     // SAFETY: `WAIT_MODE` is an interior-mutable byte field inside `me`.
-    unsafe { AtomicU8::from_ptr(thread::object_field::<u8>(raw, WAIT_MODE)) }
+    unsafe { AtomicU8::from_ptr(thread::object_field!(raw, WAIT_MODE, u8)) }
         .store(mode.as_i8().cast_unsigned(), Ordering::Release);
     me.misc_flags()
         .fetch_or(MISC_FLAG_ALERTABLE, Ordering::Release);
@@ -189,7 +189,7 @@ pub(super) unsafe fn interrupt_for_user_apc(target: *mut thread::Thread) -> bool
     let flags = target_ref.misc_flags().load(Ordering::Acquire);
     // SAFETY: `WAIT_MODE` is an interior-mutable byte field inside live `target`.
     let wait_mode_slot =
-        unsafe { AtomicU8::from_ptr(thread::object_field::<u8>(target, WAIT_MODE)) };
+        unsafe { AtomicU8::from_ptr(thread::object_field!(target, WAIT_MODE, u8)) };
     let wait_mode = wait_mode_slot.load(Ordering::Acquire) as i8;
     if (flags & MISC_FLAG_ALERTABLE) != 0 && wait_mode == nk_ntabi::io::USER_MODE {
         // SAFETY: `target`'s `ObjectLock` is held and `target` is in an alertable `UserMode` wait.
@@ -228,7 +228,7 @@ pub(crate) unsafe fn alert(
         } else {
             // SAFETY: `WAIT_MODE` is an interior-mutable byte field inside live `thread`.
             let wait_mode_slot =
-                unsafe { AtomicU8::from_ptr(thread::object_field::<u8>(thread, WAIT_MODE)) };
+                unsafe { AtomicU8::from_ptr(thread::object_field!(thread, WAIT_MODE, u8)) };
             let alertable = th.misc_flags().load(Ordering::Acquire) & MISC_FLAG_ALERTABLE != 0
                 && raw <= wait_mode_slot.load(Ordering::Acquire) as i8;
             let claimed = if alertable {
@@ -582,7 +582,7 @@ pub(crate) unsafe fn wait_objects_as(
 fn set_wait_irql(me: &thread::Thread, level: u8) {
     // SAFETY: `me` is a live `Thread`; `WAIT_IRQL` is an interior-mutable byte field.
     unsafe {
-        AtomicU8::from_ptr(thread::object_field(
+        AtomicU8::from_ptr(thread::object_field!(
             core::ptr::from_ref(me).cast_mut(),
             WAIT_IRQL,
         ))

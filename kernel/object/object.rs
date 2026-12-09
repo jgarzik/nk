@@ -44,6 +44,30 @@ use nk_object::header::{FIRST_TYPE_INDEX, type_index};
 /// Pool tag of object-manager allocations.
 const TAG: u32 = u32::from_le_bytes(*b"ObNK");
 
+/// Compute the `OBJECT_HEADER` pointer preceding an object body pointer.
+macro_rules! header {
+    ($body:expr) => {{
+        let body: *mut u8 = $body;
+        body.wrapping_byte_sub(nk_ntabi::ob::OBJECT_BODY)
+            .cast::<nk_ntabi::ob::OBJECT_HEADER>()
+    }};
+}
+pub(super) use header;
+
+/// Where an object waiting to be deleted names the next one (`NextToFree`
+/// shares storage with `HandleCount`).
+macro_rules! next_to_free {
+    ($body:expr) => {{
+        let body: *mut u8 = $body;
+        header!(body)
+            .wrapping_byte_add(core::mem::offset_of!(
+                nk_ntabi::ob::OBJECT_HEADER,
+                HandleCount
+            ))
+            .cast::<*mut u8>()
+    }};
+}
+
 /// A kind of object. Wrapped in `UnsafeCell` so static types live in writable
 /// `.data`: `win32kbase.sys` updates `TypeInfo.{GenericMapping,ValidAccessMask,
 /// Default*PoolCharge}` in place on `ExWindowStationObjectType`,
@@ -1578,12 +1602,12 @@ pub(crate) unsafe extern "C" fn ObQueryNameInfo(
     }
     let body = object.cast::<u8>();
     // SAFETY: per the contract, `body` is a live OB object body.
-    let info_mask = unsafe { (*header(body)).InfoMask.load(Ordering::Relaxed) };
+    let info_mask = unsafe { (*header!(body)).InfoMask.load(Ordering::Relaxed) };
     if info_mask & OB_INFOMASK_NAME == 0 {
         return core::ptr::null_mut();
     }
     // SAFETY: `OBJECT_HEADER_NAME_INFO` sits immediately before `OBJECT_HEADER`.
-    unsafe { header(body).cast::<OBJECT_HEADER_NAME_INFO>().sub(1) }
+    unsafe { header!(body).cast::<OBJECT_HEADER_NAME_INFO>().sub(1) }
 }
 
 /// `ObSetHandleAttributes`: update inherit/protect flags on a handle.
@@ -1646,7 +1670,7 @@ pub(crate) unsafe extern "C" fn ObSetSecurityDescriptorInfo(
     }
     let body = object.cast::<u8>();
     // SAFETY: `body` is a live OB object body.
-    let hdr_sd_field = unsafe { &raw mut (*header(body)).SecurityDescriptor };
+    let hdr_sd_field = unsafe { &raw mut (*header!(body)).SecurityDescriptor };
     if core::ptr::eq(objects_security_descriptor, hdr_sd_field) {
         // CAS retry loop so concurrent updates to disjoint security-descriptor
         // components (e.g. Owner vs DACL) merge cleanly instead of clobbering.
@@ -1913,22 +1937,18 @@ pub(crate) fn compare_objects(
     }
 }
 
-pub(super) fn header(body: *mut u8) -> *mut OBJECT_HEADER {
-    body.wrapping_sub(OBJECT_BODY).cast()
-}
-
 /// # Safety
 /// `body` is a live object from [`create`].
 pub(crate) unsafe fn pointer_count<'a>(body: *mut u8) -> &'a AtomicI64 {
     // SAFETY: per the contract; `OBJECT_HEADER.PointerCount` is `AtomicI64`.
-    unsafe { &(*header(body)).PointerCount }
+    unsafe { &(*header!(body)).PointerCount }
 }
 
 /// # Safety
 /// `body` is a live object from [`create`].
 pub(crate) unsafe fn handle_count<'a>(body: *mut u8) -> &'a AtomicI64 {
     // SAFETY: per the contract; `OBJECT_HEADER.HandleCount` is `AtomicI64`.
-    unsafe { &(*header(body)).HandleCount }
+    unsafe { &(*header!(body)).HandleCount }
 }
 
 /// The name information in front of an object's header, or null for an
@@ -1937,7 +1957,7 @@ pub(crate) unsafe fn handle_count<'a>(body: *mut u8) -> &'a AtomicI64 {
 /// # Safety
 /// `body` is a live object from [`create`] or [`create_named`].
 pub(crate) unsafe fn name_info(body: *mut u8) -> *mut OBJECT_HEADER_NAME_INFO {
-    let header = header(body);
+    let header = header!(body);
     // SAFETY: per the contract; the mask was written when the object
     // was made and never changes.
     if unsafe { (*header).InfoMask.load(Ordering::Relaxed) } & OB_INFOMASK_NAME == 0 {
@@ -2056,7 +2076,7 @@ unsafe fn block(body: *mut u8) -> *mut u8 {
     // SAFETY: `body` is a live OB object.
     let info = unsafe { name_info(body) };
     let headers: *mut u8 = if info.is_null() {
-        header(body).cast()
+        header!(body).cast()
     } else {
         info.cast::<u8>().wrapping_sub(size_of::<NameCheckLink>())
     };
@@ -2320,7 +2340,7 @@ pub(crate) unsafe fn left(body: *mut u8) -> Option<*mut u8> {
 pub(crate) unsafe fn permanent(body: *mut u8) -> bool {
     // SAFETY: per the contract; atomic Acquire pairs with `set_permanent`/`set_exclusive`.
     unsafe {
-        (*header(body)).Flags.load(Ordering::Acquire) & nk_ntabi::ob::OB_FLAG_PERMANENT_OBJECT != 0
+        (*header!(body)).Flags.load(Ordering::Acquire) & nk_ntabi::ob::OB_FLAG_PERMANENT_OBJECT != 0
     }
 }
 
@@ -2338,7 +2358,7 @@ static EXCLUSIVE_OWNERS: crate::kcore::SpinLock<Option<alloc::collections::BTree
 pub(crate) unsafe fn set_exclusive(body: *mut u8, owner_seq: u64) {
     // SAFETY: per the contract; atomic RMW avoids racing with `set_permanent`.
     unsafe {
-        (*header(body))
+        (*header!(body))
             .Flags
             .fetch_or(nk_ntabi::ob::OB_FLAG_EXCLUSIVE_OBJECT, Ordering::AcqRel);
     }
@@ -2362,7 +2382,7 @@ pub(crate) unsafe fn check_exclusive(
     }
     // SAFETY: per the contract.
     let is_excl = unsafe {
-        (*header(body)).Flags.load(Ordering::Acquire) & nk_ntabi::ob::OB_FLAG_EXCLUSIVE_OBJECT != 0
+        (*header!(body)).Flags.load(Ordering::Acquire) & nk_ntabi::ob::OB_FLAG_EXCLUSIVE_OBJECT != 0
     };
     if !is_excl {
         return Ok(());
@@ -2386,7 +2406,7 @@ pub(crate) unsafe fn check_exclusive(
 pub(crate) unsafe fn set_permanent(body: *mut u8, permanent: bool) {
     // SAFETY: per the contract; atomic RMW avoids racing with `set_exclusive`.
     unsafe {
-        let flags = &(*header(body)).Flags;
+        let flags = &(*header!(body)).Flags;
         if permanent {
             flags.fetch_or(nk_ntabi::ob::OB_FLAG_PERMANENT_OBJECT, Ordering::AcqRel);
         } else {
@@ -2400,7 +2420,7 @@ pub(crate) unsafe fn set_permanent(body: *mut u8, permanent: bool) {
 /// # Safety
 /// `body` is a live object from [`create`].
 pub(crate) unsafe fn type_of(body: *mut u8) -> &'static ObjectType {
-    let header = header(body);
+    let header = header!(body);
     // SAFETY: per the contract; the byte was written by `create`.
     let stored = unsafe { (*header).TypeIndex.load(Ordering::Relaxed) };
     let index = type_index(stored, type_cookie(), header as u64);
@@ -2456,35 +2476,13 @@ pub(crate) unsafe fn reference(body: *mut u8) -> i64 {
     prev + 1
 }
 
-/// Atomically take a reference if `PointerCount > 0`, returning `true` on
-/// success and `false` if the object is already being deleted.
-///
-/// # Safety
-/// `body` must point to an allocated object whose storage cannot be freed
-/// while this call runs (e.g. caller holds the table lock that `delete`
-/// acquires to unlink `body` before freeing it).
-pub(crate) unsafe fn try_reference(body: *mut u8) -> bool {
-    // SAFETY: per the contract.
-    let count = unsafe { pointer_count(body) };
-    let mut cur = count.load(Ordering::Acquire);
-    loop {
-        if cur <= 0 {
-            return false;
-        }
-        match count.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
-            Ok(_) => return true,
-            Err(now) => cur = now,
-        }
-    }
-}
-
 /// Delete an object: its type's procedure releases what it owns, then
 /// its memory goes.
 ///
 /// # Safety
 /// `body` is an object from [`create`] that nothing refers to any more.
 unsafe fn delete(body: *mut u8) {
-    let hdr = header(body);
+    let hdr = header!(body);
     let create_info_ptr = hdr
         .wrapping_byte_add(core::mem::offset_of!(OBJECT_HEADER, ObjectCreateInfo))
         .cast::<*mut c_void>();
@@ -2620,7 +2618,7 @@ pub(crate) unsafe extern "C" fn ObCreateObject(
         unsafe { dereference(body) };
         return STATUS_INSUFFICIENT_RESOURCES;
     };
-    let hdr = header(body);
+    let hdr = header!(body);
     // SAFETY: fresh object owned exclusively by this call.
     unsafe { (*hdr).ObjectCreateInfo = alloc::boxed::Box::into_raw(pending).cast() };
     // SAFETY: caller guarantees `object` is writable.
@@ -2652,7 +2650,7 @@ pub(crate) unsafe extern "C" fn ObInsertObject(
     // SAFETY: `object` is a live object from `ObCreateObject`; adopt the
     // creator's reference into `ObRef` so every exit path consumes it.
     let creator_ref = unsafe { ObRef::adopt(body) };
-    let create_info_ptr = header(body)
+    let create_info_ptr = header!(body)
         .wrapping_byte_add(core::mem::offset_of!(OBJECT_HEADER, ObjectCreateInfo))
         .cast::<*mut c_void>();
     // SAFETY: `creator_ref` keeps `body` alive.
@@ -2677,7 +2675,7 @@ pub(crate) unsafe extern "C" fn ObInsertObject(
         // SAFETY: `probe_mode` was recorded from `ObCreateObject`'s validated `probe_mode`.
         let res = unsafe {
             super::resolve_namespace_root(
-                root,
+                nk_ntabi::ob::Handle::from_raw(root),
                 false,
                 &crate::syscall::capture::Requestor::from_mode(probe_mode),
             )
@@ -2745,7 +2743,7 @@ pub(crate) unsafe extern "C" fn ObInsertObject(
         // name-pinned through access checking and handle insertion.
         let inserted = unsafe {
             super::insert_named_ref(
-                start.as_ref().map(|d| d.as_ptr().cast()),
+                start.as_ref(),
                 &path,
                 body,
                 ty,
@@ -2914,14 +2912,6 @@ static DEFERRED_WORK: DeferredWork = DeferredWork(UnsafeCell::new(WORK_QUEUE_ITE
     Parameter: core::ptr::null_mut(),
 }));
 
-/// Where an object waiting to be deleted names the next one.
-fn next_to_free(body: *mut u8) -> *mut *mut u8 {
-    // `NextToFree` is a union with `HandleCount`.
-    header(body)
-        .wrapping_byte_add(core::mem::offset_of!(OBJECT_HEADER, HandleCount))
-        .cast()
-}
-
 /// Whether `DEFERRED_WORK` is currently queued (prevents double-queueing while
 /// allowing a worker to re-queue immediately after popping one item so a
 /// blocking delete never stalls subsequent deferred objects).
@@ -3074,7 +3064,7 @@ unsafe fn defer(body: *mut u8) {
     loop {
         // SAFETY: per the contract: the header is this function's alone
         // until the object is on the list.
-        unsafe { next_to_free(body).write(head) };
+        unsafe { next_to_free!(body).write(head) };
         // SeqCst: pairs with `delete_deferred`'s clear(DEFERRED_QUEUED)/load(DEFERRED) Dekker.
         match DEFERRED.compare_exchange_weak(head, body, Ordering::SeqCst, Ordering::Acquire) {
             Ok(_) => break,
@@ -3102,7 +3092,7 @@ unsafe extern "C" fn delete_deferred(_: *mut c_void) {
         // SAFETY: `head` is a deferred unreferenced object; we read its link
         // while still owning the pop attempt (re-verified by CAS).
         // SeqCst: pairs with `defer`'s push CAS and `DEFERRED_QUEUED` Dekker.
-        let next = unsafe { next_to_free(head).read() };
+        let next = unsafe { next_to_free!(head).read() };
         if DEFERRED
             .compare_exchange_weak(head, next, Ordering::SeqCst, Ordering::Acquire)
             .is_ok()
@@ -3776,8 +3766,10 @@ pub(crate) unsafe trait WeakGuarded<L>: TypedBody {}
 ///   live [`ObRef<T>`] under the lock instance `lock_id`.
 /// - By [`WeakGuarded<L>`], `T::TYPE`'s delete procedure acquires lock
 ///   `lock_id` and removes/drops this weak entry from its registry before
-///   freeing `ptr`. `Weak` is deliberately non-`Copy` and non-`Clone` so an
-///   entry cannot be casually duplicated out of its guarded registry.
+///   freeing `ptr`. `Weak` is `Copy` so inline fixed-slot registries (such as
+///   `PspCidTable`) can store and compact entries by value, while upgrading is
+///   `unsafe` and requires both a live [`nk_kcore::LockWitness<L>`] matching
+///   `lock_id` and residency in that guarded registry.
 pub(crate) struct Weak<T: TypedBody, L> {
     ptr: core::ptr::NonNull<T>,
     lock_id: usize,
@@ -3790,6 +3782,15 @@ pub(crate) struct Weak<T: TypedBody, L> {
 unsafe impl<T: TypedBody, L> Send for Weak<T, L> {}
 // SAFETY: as above.
 unsafe impl<T: TypedBody, L> Sync for Weak<T, L> {}
+
+impl<T: TypedBody, L> Clone for Weak<T, L> {
+    #[inline]
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T: TypedBody, L> Copy for Weak<T, L> {}
 
 impl<T: TypedBody, L> PartialEq for Weak<T, L> {
     #[inline]
@@ -4279,7 +4280,7 @@ fn create_in_place_opt<T: SafeBody, I: ObInit<T>>(
         Ok(witness) => {
             // Ownership of the initialized `T` now passes to the published OB object.
             witness.disarm();
-            let hdr = header(body);
+            let hdr = header!(body);
             let tag = header_tag(hdr as u64, T::TYPE.index());
             // SAFETY: `Initialized` proves `slot_ptr` now holds a valid `T`;
             // publish the header authentication tag only after body init.
@@ -4580,17 +4581,17 @@ mod embedded_tests {
                 return None;
             }
             // SAFETY: a live object made above.
-            let byte = unsafe { (*header(body)).TypeIndex.load(Ordering::Relaxed) };
+            let byte = unsafe { (*header!(body)).TypeIndex.load(Ordering::Relaxed) };
             #[expect(
                 clippy::cast_possible_truncation,
                 reason = "extracting bits 8..16 of header address for TypeIndex obfuscation check"
             )]
-            let addr_byte = ((header(body) as u64) >> 8) as u8;
+            let addr_byte = ((header!(body) as u64) >> 8) as u8;
             Some((byte, addr_byte))
         });
         for (body, stored) in bodies.iter().zip(stored) {
             let Some((byte, _)) = stored else { continue };
-            let expected = type_index(EVENT_TYPE.index(), cookie, header(*body) as u64);
+            let expected = type_index(EVENT_TYPE.index(), cookie, header!(*body) as u64);
             // SAFETY: a live object made above.
             if byte != expected || !core::ptr::eq(unsafe { type_of(*body) }, &raw const EVENT_TYPE)
             {

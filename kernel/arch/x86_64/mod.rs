@@ -665,12 +665,12 @@ pub(crate) fn flush_icache_all() {}
 
 /// Make freshly written code executable. x86 keeps instruction and data
 /// caches coherent by itself.
-pub(crate) fn sync_icache(_start: *const u8, _len: usize) {}
+pub(crate) fn sync_icache(_start: usize, _len: usize) {}
 
 /// Make memory hold what the data cache holds of a range, for a
 /// device that reads or writes it behind the processor's back. A
 /// device's access on this architecture goes through the caches.
-pub(crate) fn sync_dcache(_start: *const u8, _len: usize) {}
+pub(crate) fn sync_dcache(_start: usize, _len: usize) {}
 
 /// Read the current stack pointer for diagnostic stack scans.
 pub(crate) fn stack_pointer() -> usize {

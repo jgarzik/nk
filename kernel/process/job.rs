@@ -538,7 +538,11 @@ pub(crate) fn create_job_object(
         &object::JOB_TYPE.generic_mapping_copy(),
         rq,
     )?;
-    let start = crate::object::resolve_namespace_root(root, name.is_empty(), rq)?;
+    let start = crate::object::resolve_namespace_root(
+        nk_ntabi::ob::Handle::from_raw(root),
+        name.is_empty(),
+        rq,
+    )?;
     let creator_sid = super::process::CurrentProcess::get()
         .map_or(0, |cp| cp.with(|p| p.session_id_opt().unwrap_or(0)));
     let held = Job::create(&name, creator_sid).ok_or(STATUS_INSUFFICIENT_RESOURCES)?;

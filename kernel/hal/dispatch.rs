@@ -31,6 +31,10 @@ pub(crate) struct Table<const N: usize> {
     slots: [AtomicPtr<()>; N],
 }
 
+/// Function pointer installed into a HAL dispatch table slot.
+#[derive(Clone, Copy)]
+pub(crate) struct HalRoutine(pub(crate) *const ());
+
 impl<const N: usize> Table<N> {
     /// The address drivers import.
     pub(crate) const fn address(&'static self) -> *const () {
@@ -45,8 +49,8 @@ impl<const N: usize> Table<N> {
     }
 
     /// Put NK's routine in the slot at `offset`.
-    pub(crate) fn provide(&self, offset: usize, routine: *const ()) {
-        self.slots[(offset - FIRST_SLOT) / 8].store(routine.cast_mut(), Ordering::Release);
+    pub(crate) fn provide(&self, offset: usize, routine: HalRoutine) {
+        self.slots[(offset - FIRST_SLOT) / 8].store(routine.0.cast_mut(), Ordering::Release);
     }
 
     /// The version drivers read.
@@ -193,9 +197,9 @@ pub(crate) fn layout_test() -> Result<(), &'static str> {
     // A routine NK provides is what a driver then reads from the slot.
     let spare = public_slot("Spare1");
     let trap = HalDispatchTable.routine(spare);
-    HalDispatchTable.provide(spare, layout_test as *const ());
+    HalDispatchTable.provide(spare, HalRoutine(layout_test as *const ()));
     let provided = slot(HalDispatchTable.address(), spare);
-    HalDispatchTable.provide(spare, trap);
+    HalDispatchTable.provide(spare, HalRoutine(trap));
     if provided != layout_test as *mut () {
         return Err("a routine NK provided is not what the slot holds");
     }

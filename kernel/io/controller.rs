@@ -164,15 +164,14 @@ pub(crate) unsafe extern "C" fn IoAllocateController(
     let Some(routine) = execution_routine else {
         return;
     };
-    let routine_addr = routine as *const () as usize;
 
     // Store callback and context in `device_object->Queue` (`WAIT_CONTEXT_BLOCK`)
     // before queueing, matching Windows `ntoskrnl!IoAllocateController` (zero
     // heap allocation at `DISPATCH_LEVEL`).
     // SAFETY: caller guarantees `device_object` is a live `DEVICE_OBJECT`.
     let dev = unsafe { DevPtr::from_raw(device_object) };
-    // SAFETY: `routine_addr` and `context` are valid driver callback arguments per contract.
-    unsafe { dev.set_queue_callback(routine_addr, context) };
+    // SAFETY: `routine` and `context` are valid driver callback arguments per contract.
+    unsafe { dev.set_queue_callback((routine as *const ()).cast_mut().cast(), context) };
     let acquired = {
         let q = controller
             .wrapping_byte_add(offset_of!(CONTROLLER_OBJECT, DeviceWaitQueue))
@@ -217,7 +216,7 @@ pub(crate) unsafe extern "C" fn IoAllocateController(
 
     if acquired {
         // SAFETY: controller is exclusively owned; no spinlock is held.
-        let action = unsafe { run_control(device_object, routine_addr, context) };
+        let action = unsafe { run_control(device_object, routine as *const () as usize, context) };
         if action == DEALLOCATE_OBJECT {
             // SAFETY: balances the exclusive acquisition above.
             unsafe { free_controller(controller) };

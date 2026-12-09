@@ -46,16 +46,6 @@ use object::ObRef;
 #[derive(Clone, Copy)]
 struct Entry(*mut u8, bool);
 
-impl Entry {
-    const fn borrowed(body: *mut u8) -> Self {
-        Self(body, false)
-    }
-
-    const fn owned(body: *mut u8) -> Self {
-        Self(body, true)
-    }
-}
-
 impl PartialEq for Entry {
     fn eq(&self, other: &Self) -> bool {
         self.0 == other.0
@@ -81,7 +71,7 @@ static NAMESPACE: PushLock<Namespace> = PushLock::ranked(
     crate::executive::pushlock::PassiveRank::Namespace,
     Namespace {
         tree: Tree::new(),
-        root: Entry::borrowed(core::ptr::null_mut()),
+        root: Entry(core::ptr::null_mut(), false),
         directories: Vec::new(),
     },
 );
@@ -135,30 +125,17 @@ pub(crate) fn leaf(path: &[u16]) -> &[u16] {
     &path[start..]
 }
 
-/// Safe wrapper around [`resolve_parent_dir`] accepting an optional [`ObRef`].
+/// Look up the parent object directory for a new object named `path` relative
+/// to `start`, for inheriting security descriptor ACEs at creation time.
 pub(crate) fn resolve_parent_dir_ref(
     start: Option<&ObRef<object::DirectoryBody>>,
     path: &[u16],
 ) -> Option<ObRef> {
-    // SAFETY: `start` (when `Some`) owns a live OB reference to a directory.
-    unsafe { resolve_parent_dir(start.map(|d| d.as_ptr().cast()), path) }
-}
-
-/// Look up the parent object directory for a new object named `path` relative
-/// to `start`, for inheriting security descriptor ACEs at creation time.
-///
-/// # Safety
-/// If `start` is `Some(p)`, `p` must be a live referenced directory object.
-pub(crate) unsafe fn resolve_parent_dir(start: Option<*mut u8>, path: &[u16]) -> Option<ObRef> {
     if path.is_empty() {
         return None;
     }
     match path.iter().rposition(|&c| c == u16::from(b'\\')) {
-        None => {
-            let s = start?;
-            // SAFETY: per the contract, `s` is a live referenced directory object.
-            Some(unsafe { ObRef::new(s) })
-        }
+        None => start.map(|s| s.clone().into_untyped()),
         Some(0) => {
             let (dir, rest) = lookup_with(start, &[u16::from(b'\\')], false).ok()?;
             rest.is_empty().then_some(dir)
@@ -181,25 +158,25 @@ fn directory(ns: &Namespace, dir: DirId) -> *mut u8 {
         .map_or(core::ptr::null_mut(), |(_, object)| object.0)
 }
 
-/// The directory the object `object` is, if it is one of the tree's.
-fn dir_of(ns: &Namespace, object: *mut u8) -> Option<DirId> {
-    if object == ns.root.0 {
+/// The directory the object at `object_addr` is, if it is one of the tree's.
+fn dir_of(ns: &Namespace, object_addr: usize) -> Option<DirId> {
+    if object_addr == ns.root.0.addr() {
         return Some(DirId::ROOT);
     }
     ns.directories
         .iter()
-        .find(|(_, directory)| directory.0 == object)
+        .find(|(_, directory)| directory.0.addr() == object_addr)
         .map(|(id, _)| *id)
 }
 
-/// Record that the object `body` is directory `dir`. The table holds
+/// Record that `entry` is directory `dir`. The table holds
 /// what it needs and no more, so that a directory made and removed
 /// leaves the memory in use as it was. `false` without memory.
-fn record(ns: &mut Namespace, dir: DirId, body: *mut u8) -> bool {
+fn record(ns: &mut Namespace, dir: DirId, entry: Entry) -> bool {
     if ns.directories.try_reserve_exact(1).is_err() {
         return false;
     }
-    ns.directories.push((dir, Entry::borrowed(body)));
+    ns.directories.push((dir, entry));
     true
 }
 
@@ -219,7 +196,7 @@ pub(crate) fn init() -> Result<(), &'static str> {
     if !unsafe { security::set(root, &public_sd) } {
         return Err(NO_MEMORY);
     }
-    NAMESPACE.lock().root = Entry::borrowed(root);
+    NAMESPACE.lock().root = Entry(root, false);
     for dir_name in DIRECTORIES {
         let name = wide(dir_name);
         let path: Vec<u16> = core::iter::once(u16::from(b'\\'))
@@ -246,7 +223,7 @@ pub(crate) fn init() -> Result<(), &'static str> {
             .tree
             .create_directory(None, &path, OPTIONS)
             .map_err(|_| NO_MEMORY)?;
-        if !record(&mut ns, dir, body) {
+        if !record(&mut ns, dir, Entry(body, false)) {
             return Err(NO_MEMORY);
         }
         // SAFETY: `body` is a newly created named directory object.
@@ -284,7 +261,7 @@ pub(crate) fn init() -> Result<(), &'static str> {
             .tree
             .create_directory(None, &path, OPTIONS)
             .map_err(|_| NO_MEMORY)?;
-        if !record(&mut ns, dir, body) {
+        if !record(&mut ns, dir, Entry(body, false)) {
             return Err(NO_MEMORY);
         }
         // SAFETY: `body` is a newly created directory object.
@@ -332,7 +309,7 @@ pub(crate) unsafe fn insert(path: &[u16], body: *mut u8) -> NTSTATUS {
     let mut ns = NAMESPACE.lock();
     match ns
         .tree
-        .insert_object(None, path, OPTIONS, Entry::borrowed(body))
+        .insert_object(None, path, OPTIONS, Entry(body, false))
     {
         Ok(dir) => {
             // SAFETY: `body` is a live named kernel-managed object; mark permanent so
@@ -396,7 +373,7 @@ pub(crate) unsafe fn insert_alias(path: &[u16], body: *mut u8) -> NTSTATUS {
     let mut ns = NAMESPACE.lock();
     match ns
         .tree
-        .insert_object(None, path, OPTIONS, Entry::borrowed(body))
+        .insert_object(None, path, OPTIONS, Entry(body, false))
     {
         Ok(_) => STATUS_SUCCESS,
         Err(error) => status(error),
@@ -459,8 +436,7 @@ pub(super) fn create_link_as(
     sd: Option<&[u8]>,
     rq: &crate::syscall::capture::Requestor<'_>,
 ) -> Result<*mut u8, NTSTATUS> {
-    let start_ptr = start.map(|d| d.as_ptr().cast::<u8>());
-    check_namespace_create(start_ptr, path, false, permanent, false, rq.mode())?;
+    check_namespace_create(start, path, false, permanent, false, rq.mode())?;
     let Some(raw) = new_link(leaf(path), target) else {
         return Err(STATUS_INSUFFICIENT_RESOURCES);
     };
@@ -476,13 +452,13 @@ pub(super) fn create_link_as(
         }
     }
     let mut ns = NAMESPACE.lock();
-    let start_dir = match start_ptr {
-        Some(dir_body) => Some(dir_of(&ns, dir_body).ok_or(STATUS_INVALID_HANDLE)?),
+    let start_dir = match start {
+        Some(dir) => Some(dir_of(&ns, dir.as_ptr().addr()).ok_or(STATUS_INVALID_HANDLE)?),
         None => None,
     };
     let dir = ns
         .tree
-        .insert_link(start_dir, path, OPTIONS, target, Entry::owned(link_raw))
+        .insert_link(start_dir, path, OPTIONS, target, Entry(link_raw, true))
         .map_err(status)?;
     // SAFETY: `link_raw` is a newly created named symbolic link object.
     unsafe { object::set_permanent(link_raw, permanent) };
@@ -521,7 +497,7 @@ pub(crate) fn list_directory_page(
     single_entry: bool,
 ) -> Result<DirectoryPage, NTSTATUS> {
     let ns = NAMESPACE.read();
-    let Some(dir_id) = dir_of(&ns, dir.as_ptr().cast()) else {
+    let Some(dir_id) = dir_of(&ns, dir.as_ptr().addr()) else {
         return Err(STATUS_INVALID_HANDLE);
     };
     let Some(iter) = ns.tree.entries(dir_id) else {
@@ -665,7 +641,7 @@ pub(crate) fn insert_link(path: &[u16], target: &[u16]) -> NTSTATUS {
         let mut ns = NAMESPACE.lock();
         let inserted = ns
             .tree
-            .insert_link(None, path, OPTIONS, target, Entry::owned(link));
+            .insert_link(None, path, OPTIONS, target, Entry(link, true));
         if let Ok(dir) = inserted {
             // SAFETY: `link` is a newly created named symbolic link; kernel-created
             // symlinks are permanent until explicitly removed or made temporary.
@@ -724,14 +700,17 @@ pub(crate) fn remove_link(path: &[u16]) -> NTSTATUS {
 ///
 /// The path is absolute, or relative to the directory object `start`
 /// (the `RootDirectory` of `OBJECT_ATTRIBUTES`).
-pub(crate) fn lookup(start: Option<*mut u8>, path: &[u16]) -> Result<(ObRef, Vec<u16>), NTSTATUS> {
+pub(crate) fn lookup(
+    start: Option<&ObRef<object::DirectoryBody>>,
+    path: &[u16],
+) -> Result<(ObRef, Vec<u16>), NTSTATUS> {
     lookup_with(start, path, false)
 }
 
 /// As [`lookup`], stopping at a trailing symbolic link when `open_link` is
 /// set (`OBJ_OPENLINK`).
 pub(crate) fn lookup_with(
-    start: Option<*mut u8>,
+    start: Option<&ObRef<object::DirectoryBody>>,
     path: &[u16],
     open_link: bool,
 ) -> Result<(ObRef, Vec<u16>), NTSTATUS> {
@@ -739,7 +718,7 @@ pub(crate) fn lookup_with(
     let ns = NAMESPACE.read();
     let start = match start {
         None => None,
-        Some(object) => Some(dir_of(&ns, object).ok_or(STATUS_OBJECT_TYPE_MISMATCH)?),
+        Some(dir) => Some(dir_of(&ns, dir.as_ptr().addr()).ok_or(STATUS_OBJECT_TYPE_MISMATCH)?),
     };
     let outcome = ns.tree.lookup(start, path, options).map_err(status)?;
     let body = match outcome.found {
@@ -761,7 +740,7 @@ pub(crate) fn lookup_with(
 /// `STATUS_OBJECT_NAME_NOT_FOUND` so a traverse-denied directory hides whether
 /// its children exist.
 fn lookup_with_access(
-    start: Option<*mut u8>,
+    start: Option<&ObRef<object::DirectoryBody>>,
     path: &[u16],
     open_link: bool,
     mode: crate::syscall::capture::PreviousMode,
@@ -778,7 +757,7 @@ fn lookup_with_access(
         let ns = NAMESPACE.read();
         let start = match start {
             None => None,
-            Some(object) => Some(dir_of(&ns, object).ok_or(STATUS_OBJECT_TYPE_MISMATCH)?),
+            Some(dir) => Some(dir_of(&ns, dir.as_ptr().addr()).ok_or(STATUS_OBJECT_TYPE_MISMATCH)?),
         };
         let mut visited_ids = Vec::new();
         let outcome = ns
@@ -819,14 +798,14 @@ fn lookup_with_access(
 /// has a `ParseProcedure` (device, file, key), or `STATUS_INVALID_HANDLE`
 /// otherwise.
 pub(crate) fn resolve_namespace_root(
-    root: *mut core::ffi::c_void,
+    root: nk_ntabi::ob::Handle,
     name_empty: bool,
     rq: &crate::syscall::capture::Requestor<'_>,
 ) -> Result<Option<ObRef<object::DirectoryBody>>, NTSTATUS> {
     if root.is_null() || name_empty {
         return Ok(None);
     }
-    let (start, _) = handle::reference_for(root as u64, None, 0, rq)?;
+    let (start, _) = handle::reference_for(root.as_u64(), None, 0, rq)?;
     match start.downcast::<object::DirectoryBody>() {
         Ok(dir) => Ok(Some(dir)),
         Err(other) => {
@@ -1060,7 +1039,7 @@ pub(crate) unsafe fn open_by_name_with_state(
         let (root_ref, _) = handle::reference_for(root as u64, None, 0, &rq)?;
         match root_ref.downcast::<object::DirectoryBody>() {
             Ok(dir_ref) => lookup_with_access(
-                Some(dir_ref.as_ptr().cast()),
+                Some(&dir_ref),
                 path,
                 open_link,
                 prev_mode,
@@ -1304,7 +1283,7 @@ pub(crate) unsafe fn open_by_name_with_state(
 /// `DIRECTORY_TRAVERSE`, and parent `DIRECTORY_CREATE_OBJECT` /
 /// `DIRECTORY_CREATE_SUBDIRECTORY` checks for `UserMode` namespace insertions.
 fn check_namespace_create(
-    start: Option<*mut u8>,
+    start: Option<&ObRef<object::DirectoryBody>>,
     path: &[u16],
     is_directory: bool,
     permanent: bool,
@@ -1337,7 +1316,7 @@ fn check_namespace_create(
         let ns = NAMESPACE.read();
         let start_id = match start {
             None => None,
-            Some(object) => Some(dir_of(&ns, object).ok_or(STATUS_OBJECT_TYPE_MISMATCH)?),
+            Some(dir) => Some(dir_of(&ns, dir.as_ptr().addr()).ok_or(STATUS_OBJECT_TYPE_MISMATCH)?),
         };
         let mut visited_ids = Vec::new();
         let outcome = ns
@@ -1355,13 +1334,16 @@ fn check_namespace_create(
             }
         }
         let exists = matches!(&outcome, Ok(o) if o.remainder.is_empty());
-        let parent_body = visited_ids
-            .last()
-            .map(|&id| directory(&ns, id))
-            .or(start)
-            .unwrap_or(ns.root.0);
-        // SAFETY: `parent_body` is live while `ns` read lock is held.
-        let parent_ref = unsafe { ObRef::new(parent_body) };
+        let parent_ref = if let Some(&id) = visited_ids.last() {
+            let parent_body = directory(&ns, id);
+            // SAFETY: directory is live while `ns` read lock is held.
+            unsafe { ObRef::new(parent_body) }
+        } else if let Some(dir) = start {
+            dir.clone().into_untyped()
+        } else {
+            // SAFETY: root directory is live while `ns` read lock is held.
+            unsafe { ObRef::new(ns.root.0) }
+        };
         (visited_refs, parent_ref, exists)
     };
     for dir_ref in &visited_refs {
@@ -1383,7 +1365,7 @@ fn check_namespace_create(
 /// and parent `DIRECTORY_CREATE_SUBDIRECTORY` / `DIRECTORY_TRAVERSE` checks for
 /// `UserMode` callers.
 pub(crate) fn create_directory_with_sd_ref(
-    start: Option<*mut u8>,
+    start: Option<&ObRef<object::DirectoryBody>>,
     path: &[u16],
     permanent: bool,
     open_if: bool,
@@ -1394,7 +1376,7 @@ pub(crate) fn create_directory_with_sd_ref(
 }
 
 fn create_directory_with_sd_inner(
-    start: Option<*mut u8>,
+    start: Option<&ObRef<object::DirectoryBody>>,
     path: &[u16],
     permanent: bool,
     open_if: bool,
@@ -1422,7 +1404,7 @@ fn create_directory_with_sd_inner(
     let mut ns = NAMESPACE.lock();
     if path.is_empty() {
         let dir = ns.tree.new_directory().map_err(status)?;
-        if !record(&mut ns, dir, body) {
+        if !record(&mut ns, dir, Entry(body, false)) {
             ns.tree.release(dir).ok();
             return Err(STATUS_INSUFFICIENT_RESOURCES);
         }
@@ -1432,11 +1414,11 @@ fn create_directory_with_sd_inner(
     }
     let start = match start {
         None => None,
-        Some(object) => Some(dir_of(&ns, object).ok_or(STATUS_OBJECT_TYPE_MISMATCH)?),
+        Some(dir) => Some(dir_of(&ns, dir.as_ptr().addr()).ok_or(STATUS_OBJECT_TYPE_MISMATCH)?),
     };
     match ns.tree.create_directory(start, path, OPTIONS) {
         Ok(dir) => {
-            if !record(&mut ns, dir, body) {
+            if !record(&mut ns, dir, Entry(body, false)) {
                 ns.tree.detach(dir);
                 ns.tree.release(dir).ok();
                 return Err(STATUS_INSUFFICIENT_RESOURCES);
@@ -1607,11 +1589,11 @@ pub(crate) fn insert_named_typed<T: object::TypedBody>(
     open_if: bool,
     rq: &crate::syscall::capture::Requestor<'_>,
 ) -> Result<Inserted<T>, NTSTATUS> {
-    // SAFETY: `obj` is a live `T::TYPE` object and `start` (if `Some`) is a live
-    // OB directory object; `insert_named_ref` enforces `T::TYPE` and pins existing entries.
+    // SAFETY: `obj` is a live `T::TYPE` object; `insert_named_ref` enforces `T::TYPE`
+    // and pins existing entries.
     match unsafe {
         insert_named_ref(
-            start.map(|d| d.as_ptr().cast()),
+            start,
             path,
             obj.as_ptr().cast(),
             T::TYPE,
@@ -1638,7 +1620,7 @@ pub(crate) fn insert_named_typed<T: object::TypedBody>(
 /// `body` is a live object of type `ty` allocated via `object::create` or
 /// `object::create_named`.
 pub(super) unsafe fn insert_named_ref(
-    start: Option<*mut u8>,
+    start: Option<&ObRef<object::DirectoryBody>>,
     path: &[u16],
     body: *mut u8,
     ty: &object::ObjectType,
@@ -1656,11 +1638,11 @@ pub(super) unsafe fn insert_named_ref(
     let mut ns = NAMESPACE.lock();
     let start = match start {
         None => None,
-        Some(object) => Some(dir_of(&ns, object).ok_or(STATUS_OBJECT_TYPE_MISMATCH)?),
+        Some(dir) => Some(dir_of(&ns, dir.as_ptr().addr()).ok_or(STATUS_OBJECT_TYPE_MISMATCH)?),
     };
     match ns
         .tree
-        .insert_object(start, path, OPTIONS, Entry::owned(body))
+        .insert_object(start, path, OPTIONS, Entry(body, true))
     {
         Ok(dir) => {
             let parent = directory(&ns, dir);
@@ -1702,7 +1684,7 @@ pub(super) unsafe fn insert_named_ref(
 /// and parent directory DACL checks when `rq.is_user()`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn create_event_with_sd_ref(
-    start: Option<*mut u8>,
+    start: Option<&ObRef<object::DirectoryBody>>,
     path: &[u16],
     permanent: bool,
     exclusive: bool,
@@ -1745,7 +1727,7 @@ pub(crate) fn create_notification_event_ref() -> Option<ObRef<KEVENT>> {
 
 #[allow(clippy::too_many_arguments)]
 fn create_event_with_sd_inner(
-    start: Option<*mut u8>,
+    start: Option<&ObRef<object::DirectoryBody>>,
     path: &[u16],
     permanent: bool,
     exclusive: bool,
@@ -1789,11 +1771,11 @@ fn create_event_with_sd_inner(
     let mut ns = NAMESPACE.lock();
     let start = match start {
         None => None,
-        Some(object) => Some(dir_of(&ns, object).ok_or(STATUS_OBJECT_TYPE_MISMATCH)?),
+        Some(dir) => Some(dir_of(&ns, dir.as_ptr().addr()).ok_or(STATUS_OBJECT_TYPE_MISMATCH)?),
     };
     match ns
         .tree
-        .insert_object(start, path, OPTIONS, Entry::owned(body))
+        .insert_object(start, path, OPTIONS, Entry(body, true))
     {
         Ok(dir) => {
             let parent = directory(&ns, dir);
@@ -1858,7 +1840,7 @@ unsafe fn delete_name_check(body: *mut u8) {
         if keeps {
             return;
         }
-        let Some(dir) = dir_of(&ns, body) else {
+        let Some(dir) = dir_of(&ns, body.addr()) else {
             return;
         };
         if !ns.tree.detach(dir) {

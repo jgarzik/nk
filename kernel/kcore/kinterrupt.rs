@@ -82,9 +82,20 @@ struct ConnectLock;
 /// order.
 static CONNECT: SpinLock<ConnectLock> = SpinLock::new(Rank::InterruptConnect, ConnectLock);
 
+/// Head pointer passed into [`Chain::walking`] while the chain's reader gate
+/// is held.
+struct ChainHead(*mut KINTERRUPT);
+
+impl ChainHead {
+    #[inline]
+    fn as_ptr(&self) -> *mut KINTERRUPT {
+        self.0
+    }
+}
+
 impl Chain {
-    /// Walk the chain: `walk` is given the first object, or null.
-    fn walking<R>(&self, walk: impl FnOnce(*mut KINTERRUPT) -> R) -> R {
+    /// Walk the chain: `walk` is given the first object (or null inside [`ChainHead`]).
+    fn walking<R>(&self, walk: impl FnOnce(ChainHead) -> R) -> R {
         loop {
             let gate = self.gate.load(Ordering::Relaxed);
             if gate & CHANGING == 0
@@ -97,7 +108,7 @@ impl Chain {
             }
             core::hint::spin_loop();
         }
-        let result = walk(self.first.load(Ordering::Acquire));
+        let result = walk(ChainHead(self.first.load(Ordering::Acquire)));
         self.gate.fetch_sub(1, Ordering::Release);
         result
     }
@@ -127,10 +138,13 @@ impl Chain {
 }
 
 /// The object whose `InterruptListEntry` is `entry`.
-fn object_of(entry: *mut LIST_ENTRY) -> *mut KINTERRUPT {
-    entry
-        .wrapping_byte_sub(core::mem::offset_of!(KINTERRUPT, InterruptListEntry))
-        .cast()
+macro_rules! object_of {
+    ($entry:expr) => {{
+        let entry: *mut LIST_ENTRY = $entry;
+        entry
+            .wrapping_byte_sub(core::mem::offset_of!(KINTERRUPT, InterruptListEntry))
+            .cast::<KINTERRUPT>()
+    }};
 }
 
 /// The object after `interrupt` in its ring.
@@ -146,7 +160,7 @@ unsafe fn next(interrupt: *mut KINTERRUPT) -> *mut KINTERRUPT {
         )
         .cast::<*mut LIST_ENTRY>();
     // SAFETY: `interrupt` is linked in a chain currently being walked or changed.
-    object_of(unsafe { flink_slot.read() })
+    object_of!(unsafe { flink_slot.read() })
 }
 
 /// Call one object's service routine: at its `SynchronizeIrql`, with
@@ -228,7 +242,8 @@ fn service(vector: u32) {
     if let Some(slot) = chain.delivered_cpus.get(cpu / 64) {
         slot.fetch_or(1u64 << (cpu % 64), Ordering::Relaxed);
     }
-    let claimed = chain.walking(|first| {
+    let claimed = chain.walking(|head| {
+        let first = head.as_ptr();
         if first.is_null() {
             return false;
         }
@@ -295,7 +310,8 @@ pub(crate) fn served(vector: u32) -> (u32, u32) {
     let Some(chain) = CHAINS.get(vector as usize) else {
         return (0, 0);
     };
-    chain.walking(|first| {
+    chain.walking(|head| {
+        let first = head.as_ptr();
         let (mut objects, mut calls) = (0, 0u32);
         if first.is_null() {
             return (objects, calls);
@@ -595,7 +611,7 @@ pub(crate) unsafe fn deactivate(interrupt: *mut KINTERRUPT) {
             // SAFETY: chain gate is held exclusively; `after` is a live ring node.
             unsafe { after_blink.write(before) };
             if head.load(Ordering::Relaxed) == interrupt {
-                head.store(object_of(after), Ordering::Release);
+                head.store(object_of!(after), Ordering::Release);
             }
         }
     });

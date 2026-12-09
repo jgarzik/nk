@@ -1320,7 +1320,7 @@ pub(super) fn steal_behind_test() -> Result<u32, &'static str> {
     let waited = match &made {
         Ok(thread) => {
             let _ = thread.set_ideal_processor(there as u32);
-            thread.begin();
+            crate::kcore::thread::Thread::begin(thread);
             let queued_there = queued_on_processor(thread) == Some(there);
             // SAFETY: `thread` owns a live thread reference.
             let status = unsafe { wait::wait(Some(thread.as_ptr().cast()), Some(-20_000_000)) };

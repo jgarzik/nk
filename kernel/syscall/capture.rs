@@ -662,6 +662,12 @@ impl CapturedObjectAttributes {
         self.root
     }
 
+    /// Captured `RootDirectory` handle value as a typed [`Handle`].
+    #[inline]
+    pub(crate) fn root_handle(&self) -> nk_ntabi::ob::Handle {
+        nk_ntabi::ob::Handle::from_raw(self.root)
+    }
+
     /// Borrow the captured `ObjectName` UTF-16 slice, if present.
     #[inline]
     pub(crate) fn name(&self) -> Option<&[u16]> {
@@ -1433,6 +1439,13 @@ impl<'a> UserHalf<'a> {
 #[inline(always)]
 pub(crate) fn nested_va_ptr(va: UserVa) -> *const u8 {
     UserHalf::va_mut::<u8>(va.addr()).cast_const()
+}
+
+/// Convert a captured address ([`UserVa`]) into a `*mut T` with exposed
+/// provenance for passing to nested user output wrappers.
+#[inline(always)]
+pub(crate) fn nested_va_ptr_mut<T>(va: UserVa) -> *mut T {
+    UserHalf::va_mut::<T>(va.addr())
 }
 
 impl DeferredUserOut<IO_STATUS_BLOCK> {

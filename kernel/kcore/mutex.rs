@@ -102,11 +102,14 @@ unsafe fn apc_disable<'a>(thread: *mut thread::Thread) -> &'a AtomicI16 {
     // SAFETY: per the contract; an aligned 16-bit field of the thread's
     // block. The thread itself changes it, and so does whoever hands it
     // a mutex while it sleeps.
-    unsafe { AtomicI16::from_ptr(thread::object_field(thread, KERNEL_APC_DISABLE)) }
+    unsafe { AtomicI16::from_ptr(thread::object_field!(thread, KERNEL_APC_DISABLE)) }
 }
 
-fn mutant_list(thread: *mut thread::Thread) -> *mut LIST_ENTRY {
-    thread::object_field(thread, MUTANT_LIST_HEAD)
+macro_rules! mutant_list {
+    ($thread:expr) => {{
+        let thread: *mut thread::Thread = $thread;
+        thread::object_field!(thread, MUTANT_LIST_HEAD, LIST_ENTRY)
+    }};
 }
 
 /// A new thread holds no mutexes.
@@ -114,7 +117,7 @@ fn mutant_list(thread: *mut thread::Thread) -> *mut LIST_ENTRY {
 /// # Safety
 /// `thread` is a thread being created.
 pub(crate) unsafe fn init_thread(thread: *mut thread::Thread) {
-    let head = mutant_list(thread);
+    let head = mutant_list!(thread);
     // SAFETY: per the contract. An empty list points at itself.
     unsafe {
         head.write(LIST_ENTRY {
@@ -131,7 +134,7 @@ pub(crate) unsafe fn init_thread(thread: *mut thread::Thread) {
 /// # Safety
 /// `thread` is a thread that has ended and not yet been freed.
 pub(crate) unsafe fn check_none_held(thread: *mut thread::Thread) {
-    let head = mutant_list(thread);
+    let head = mutant_list!(thread);
     let head_flink = head
         .wrapping_byte_add(core::mem::offset_of!(LIST_ENTRY, Flink))
         .cast::<*mut LIST_ENTRY>();
@@ -319,7 +322,7 @@ pub(crate) unsafe fn taken(mutant: *mut KMUTANT, thread: *mut thread::Thread) ->
     unsafe {
         MUTANT_LIST_LOCK
             .lock()
-            .link(mutant_list(thread), list_entry)
+            .link(mutant_list!(thread), list_entry)
     };
     abandoned
 }

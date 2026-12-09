@@ -149,7 +149,7 @@ fn spawner(_: usize) {
                         // `pool.workers()` already includes it when it
                         // begins executing.
                         queue.state.lock().pool.spawn_succeeded();
-                        thread.begin();
+                        thread::Thread::begin(&thread);
                         spawned = true;
                     }
                     Err(_) => {

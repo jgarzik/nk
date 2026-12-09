@@ -303,11 +303,6 @@ struct DriverContext(*mut c_void);
 
 impl DriverContext {
     #[inline]
-    fn new(ptr: *mut c_void) -> Self {
-        Self(ptr)
-    }
-
-    #[inline]
     fn as_ptr(self) -> *mut c_void {
         self.0
     }
@@ -502,7 +497,7 @@ pub(crate) unsafe extern "C" fn WheaAddErrorSourceDeviceDriverV1(
     // SAFETY: `config` is non-null and readable per caller contract; copy by value.
     let v1 = unsafe { config.read_unaligned() };
     match nk_hwerror::v2_of_v1(&v1, max_data_length) {
-        Ok(v2) => add_device_driver(DriverContext::new(context), &v2, num_buffers),
+        Ok(v2) => add_device_driver(DriverContext(context), &v2, num_buffers),
         Err(status) => status,
     }
 }
@@ -624,7 +619,7 @@ pub(crate) unsafe extern "C" fn WheaAddErrorSource(
     // SAFETY: `descriptor` is non-null and readable per caller contract; copy by value.
     let descriptor = unsafe { descriptor.read_unaligned() };
     // The descriptor's packets, if it names any, are the caller's.
-    add(&descriptor, DriverContext::new(context), None)
+    add(&descriptor, DriverContext(context), None)
 }
 
 /// [`WheaConfigureErrorSource`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-wheaconfigureerrorsource):

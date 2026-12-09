@@ -1489,22 +1489,6 @@ pub(crate) unsafe fn requestor_mode(irp: *const IRP) -> crate::syscall::capture:
     crate::syscall::capture::PreviousMode::from_raw(unsafe { mode_slot.read() })
 }
 
-/// Container-of for `IRP.ThreadListEntry`.
-fn irp_from_thread_link(entry: *mut LIST_ENTRY) -> *mut IRP {
-    entry
-        .cast::<u8>()
-        .wrapping_sub(core::mem::offset_of!(IRP, ThreadListEntry))
-        .cast::<IRP>()
-}
-
-/// Container-of for `Private.file_link`.
-fn private_from_file_link(entry: *mut LIST_ENTRY) -> *mut Private {
-    entry
-        .cast::<u8>()
-        .wrapping_sub(core::mem::offset_of!(Private, file_link))
-        .cast::<Private>()
-}
-
 /// Make `packet_size` bytes at `irp` an IRP with `locations` stack
 /// locations, positioned one past the first of them, so that the
 /// sender fills in the "next" location and `call_driver` steps onto
@@ -1528,7 +1512,7 @@ unsafe fn init(irp: *mut IRP, packet_size: u16, locations: i8, reset_private: bo
                  stack locations"
             ));
         }
-        match pool::info(irp.cast()) {
+        match pool::info(irp.addr()) {
             Some((block, TAG_IRP))
                 if block >= size_of::<IRP>() + size_of::<Private>()
                     && usize::from(packet_size) <= block - size_of::<Private>() =>
@@ -1666,7 +1650,7 @@ pub(crate) fn alloc(stack_size: i8) -> *mut IRP {
 unsafe fn private(irp: *mut IRP) -> Option<*mut Private> {
     // SAFETY: per the contract.
     let size = usize::from(unsafe { (*irp).Size });
-    match pool::info(irp.cast()) {
+    match pool::info(irp.addr()) {
         Some((block, TAG_IRP)) if block >= size_of::<IRP>() + size_of::<Private>() => {
             let expected = block - size_of::<Private>();
             if size > expected {
@@ -1768,7 +1752,7 @@ unsafe fn enroll_thread_irp(irp: *mut IRP, sync_iosb: Option<(usize, bool)>) {
     let thread_ref = unsafe { &*thread };
     thread_ref.with_irp_list(|head| {
         // SAFETY: `with_irp_list` holds `thread`'s IRP list lock and `entry` is unlinked.
-        unsafe { list_insert_tail(head, entry) };
+        unsafe { list_insert_tail(head.as_ptr(), entry) };
     });
 }
 
@@ -2182,7 +2166,10 @@ pub(crate) unsafe fn cancel_async_irps(
         // SAFETY: `file` is live and `irp_lock` guards `(*file).IrpList`.
         let mut at = unsafe { (*head).Flink };
         while !at.is_null() && at != head {
-            let p = private_from_file_link(at);
+            let p = at
+                .cast::<u8>()
+                .wrapping_sub(core::mem::offset_of!(Private, file_link))
+                .cast::<Private>();
             // SAFETY: `p` is a live `Private` node on `IrpList` guarded by `irp_lock`.
             let irp = unsafe { (*p).irp_self };
             let matches_thread = thread_filter.is_none_or(|t| {
@@ -2222,10 +2209,14 @@ pub(crate) unsafe fn cancel_synchronous_irps(
     // SAFETY: `thread` is a live `Thread` object per caller contract.
     let thread_ref = unsafe { &*thread };
     thread_ref.with_irp_list(|head| {
+        let head = head.as_ptr();
         // SAFETY: `with_irp_list` guards `thread`'s `irp_list`.
         let mut at = unsafe { (*head).Flink };
         while !at.is_null() && at != head {
-            let irp = irp_from_thread_link(at);
+            let irp = at
+                .cast::<u8>()
+                .wrapping_sub(core::mem::offset_of!(IRP, ThreadListEntry))
+                .cast::<IRP>();
             // SAFETY: `irp` is kept live on `thread`'s `irp_list` under the list lock.
             if let Some(p) = unsafe { private(irp) } {
                 // SAFETY: `p` is NK's `Private` block for `irp`, kept live under the list lock.
@@ -2368,7 +2359,7 @@ struct CompletionEx {
 impl Drop for CompletionEx {
     fn drop(&mut self) {
         if self.pinned {
-            super::driver::unpin_completion(self.driver);
+            super::driver::unpin_completion(self.driver.addr());
         }
     }
 }
@@ -2501,7 +2492,7 @@ pub(crate) unsafe extern "C" fn IoSetCompletionRoutineEx(
     let driver = unsafe { (*device).DriverObject };
     // SAFETY: `device` is a live OB `DEVICE_TYPE` object per caller contract.
     let dev_ref = unsafe { crate::object::object::ObRef::<DEVICE_OBJECT>::new_typed(device) };
-    let pinned = super::driver::pin_completion(driver);
+    let pinned = super::driver::pin_completion(driver.addr());
     let Ok(block) = pool::PoolBox::try_new(
         TAG_COMPLETION_EX,
         CompletionEx {
@@ -2885,10 +2876,14 @@ pub(crate) unsafe fn cancel_thread_irps(thread: *mut kcore::thread::Thread) {
     // SAFETY: `thread` is the live exiting `ETHREAD` per caller contract.
     let thread_ref = unsafe { &*thread };
     thread_ref.with_irp_list(|head| {
+        let head = head.as_ptr();
         // SAFETY: `with_irp_list` guards `thread`'s intrusive `irp_list`.
         let mut at = unsafe { (*head).Flink };
         while !at.is_null() && at != head {
-            let irp = irp_from_thread_link(at);
+            let irp = at
+                .cast::<u8>()
+                .wrapping_sub(core::mem::offset_of!(IRP, ThreadListEntry))
+                .cast::<IRP>();
             // SAFETY: list lock keeps `irp` alive until `batch.pin` bumps `live_refs`.
             unsafe { batch.pin(irp) };
             // SAFETY: `at` is a live list node guarded by `with_irp_list`.
@@ -3055,7 +3050,7 @@ fn complete_request(completing: CompletingIrp) {
                     // than the buffer it was given means it overran it.
                     // Allow non-pool caller-supplied `SystemBuffer` when
                     // `ROOM_KNOWN` supplies the explicit bound below.
-                    match pool::info(buffer) {
+                    match pool::info(buffer.addr()) {
                         Some((size, _)) if count <= size => {}
                         Some(_) => debug::bugcheck(format_args!(
                             "driver completed a buffered request with Information={count:#x}, larger than its buffer"
@@ -3223,17 +3218,31 @@ fn complete_request(completing: CompletingIrp) {
         // SAFETY: `irp_thread` stays pinned by `tracked_thread_ref` / `held_thread`.
         let terminating = unsafe { &*irp_thread.cast::<kcore::thread::Thread>() }.is_terminating();
         if !terminating {
-            let (apc_mode, apc_boost) = if req_is_user {
-                (crate::syscall::capture::PreviousMode::User, 0)
+            let (apc_mode, apc_boost, apc_routine_ptr, apc_context_ptr) = if req_is_user {
+                (
+                    crate::syscall::capture::PreviousMode::User,
+                    0,
+                    crate::syscall::capture::nested_va_ptr_mut(nk_ntabi::UserVa::from_usize(
+                        apc_routine,
+                    )),
+                    crate::syscall::capture::nested_va_ptr_mut(nk_ntabi::UserVa::from_usize(
+                        apc_context,
+                    )),
+                )
             } else {
-                (crate::syscall::capture::PreviousMode::Kernel, boost)
+                (
+                    crate::syscall::capture::PreviousMode::Kernel,
+                    boost,
+                    apc_routine as *mut core::ffi::c_void,
+                    apc_context as *mut core::ffi::c_void,
+                )
             };
             // SAFETY: `irp_thread` is live and pinned; `apc_routine` and `apc_context` were supplied by the requestor.
             let _ = unsafe {
                 kcore::apc::queue_normal_apc_to_thread(
                     irp_thread.cast(),
-                    core::ptr::with_exposed_provenance_mut(apc_routine),
-                    core::ptr::with_exposed_provenance_mut(apc_context),
+                    apc_routine_ptr,
+                    apc_context_ptr,
                     user_iosb_ptr.cast(),
                     core::ptr::null_mut(),
                     apc_mode,

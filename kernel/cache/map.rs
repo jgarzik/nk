@@ -31,22 +31,34 @@ use nk_ntabi::status::*;
 /// The read-ahead granularity a private map starts with, minus one.
 const READ_AHEAD_MASK: u32 = 0xFFFF;
 
-fn new_pcm(file: *mut FILE_OBJECT, scm: *mut Scm) -> Pcm {
+struct PcmInit {
+    file: *mut FILE_OBJECT,
+    scm: *mut Scm,
+}
+
+fn new_pcm(init: PcmInit) -> Pcm {
     Pcm {
-        file_object: LockedCell::new(file),
-        scm: LockedCell::new(scm),
+        file_object: LockedCell::new(init.file),
+        scm: LockedCell::new(init.scm),
         next: LockedCell::new(core::ptr::null_mut()),
         history: LockedCell::new(nk_cache::readahead::History::default()),
         read_ahead_mask: LockedCell::new(READ_AHEAD_MASK),
     }
 }
 
-/// A fresh shared cache map for `sop`, being created, owned by a [`PoolBox`].
-fn new_scm(
+struct ScmInit {
     sop: section::Sop,
     callbacks: *const CACHE_MANAGER_CALLBACKS,
     context: *mut c_void,
-) -> Result<PoolBox<Scm>, NTSTATUS> {
+}
+
+/// A fresh shared cache map for `init.sop`, being created, owned by a [`PoolBox`].
+fn new_scm(init: ScmInit) -> Result<PoolBox<Scm>, NTSTATUS> {
+    let ScmInit {
+        sop,
+        callbacks,
+        context,
+    } = init;
     let mut scm = PoolBox::try_new(
         TAG_SCM,
         Scm {
@@ -80,7 +92,10 @@ fn new_scm(
             ),
             bcbs: UnsafeCell::new(alloc::vec::Vec::new()),
             mbcb: UnsafeCell::new(Mbcb::new()),
-            pcm: new_pcm(core::ptr::null_mut(), core::ptr::null_mut()),
+            pcm: new_pcm(PcmInit {
+                file: core::ptr::null_mut(),
+                scm: core::ptr::null_mut(),
+            }),
             pcm_used: LockedCell::new(false),
         },
     )?;
@@ -90,7 +105,15 @@ fn new_scm(
         .wrapping_byte_add(core::mem::offset_of!(Scm, pcm))
         .cast::<Pcm>();
     // SAFETY: `scm` is uniquely owned and `pcm_ptr` points to its embedded `pcm` field.
-    unsafe { core::ptr::write(pcm_ptr, new_pcm(core::ptr::null_mut(), raw)) };
+    unsafe {
+        core::ptr::write(
+            pcm_ptr,
+            new_pcm(PcmInit {
+                file: core::ptr::null_mut(),
+                scm: raw,
+            }),
+        )
+    };
     Ok(scm)
 }
 
@@ -263,10 +286,17 @@ unsafe fn initialize(
     let Some(sop) = (unsafe { section::Sop::from_driver(sop_ptr) }) else {
         return Err(STATUS_INVALID_PARAMETER);
     };
-    let mut fresh = Some(new_scm(sop, callbacks, lazy_context)?);
+    let mut fresh = Some(new_scm(ScmInit {
+        sop,
+        callbacks,
+        context: lazy_context,
+    })?);
     let mut spare = Some(PoolBox::try_new(
         TAG_PCM,
-        new_pcm(file, core::ptr::null_mut()),
+        new_pcm(PcmInit {
+            file,
+            scm: core::ptr::null_mut(),
+        }),
     )?);
     // Find the map, or install the fresh one, holding a reference.
     let (scm_ptr, created) = loop {
@@ -520,7 +550,7 @@ unsafe fn uninitialize_cache_map(
                             "the private cache map of {file:p} is not its file's (0x994)"
                         ));
                     }
-                    unlink_pcm(&mut m, scm, pcm);
+                    unlink_pcm(&mut m, scm, pcm.addr());
                     // SAFETY: as above.
                     unsafe { (*file).PrivateCacheMap = core::ptr::null_mut() };
                     scm.open_count.update(&mut m, |c| c - 1);
@@ -632,12 +662,12 @@ unsafe fn signal(event: *mut CACHE_UNINITIALIZE_EVENT) {
     unsafe { crate::kcore::wait::set_event_raw(ev, 0) };
 }
 
-/// Take `pcm` off `scm`'s list, under the lock.
-fn unlink_pcm(m: &mut MasterGuard, scm: &Scm, pcm: *mut Pcm) {
+/// Take the private cache map at `pcm_addr` off `scm`'s list, under the lock.
+fn unlink_pcm(m: &mut MasterGuard, scm: &Scm, pcm_addr: usize) {
     let mut at = &scm.privates;
     // SAFETY: private maps on the list are live under the lock.
     while let Some(p) = unsafe { at.read(m).as_ref() } {
-        if core::ptr::eq(p, pcm) {
+        if core::ptr::from_ref(p).addr() == pcm_addr {
             let next = p.next.read(m);
             at.set(m, next);
             return;

@@ -57,28 +57,28 @@ pub(crate) struct Resource {
 /// address of its physical device object.
 static DEVICES: SpinLock<Vec<(usize, Vec<Resource>)>> = SpinLock::new(Rank::TableLeaf, Vec::new());
 
-/// Record the translated interrupts of the device `device`, replacing
+/// Record the translated interrupts of the device at `device_addr`, replacing
 /// any recorded before. Called by the Plug and Play manager when it
 /// gives a device its resources. `false` if there is no memory.
-pub(crate) fn assign(device: *mut DEVICE_OBJECT, resources: &[Resource]) -> bool {
+pub(crate) fn assign(device_addr: usize, resources: &[Resource]) -> bool {
     let mut own = Vec::new();
     if own.try_reserve_exact(resources.len()).is_err() {
         return false;
     }
     own.extend_from_slice(resources);
     let mut devices = DEVICES.lock();
-    devices.retain(|(d, _)| *d != device as usize);
+    devices.retain(|(d, _)| *d != device_addr);
     if devices.try_reserve(1).is_err() {
         return false;
     }
-    devices.push((device as usize, own));
+    devices.push((device_addr, own));
     true
 }
 
-/// Forget the interrupts of `device`: it has stopped.
-pub(crate) fn withdraw(device: *mut DEVICE_OBJECT) {
+/// Forget the interrupts of the device at `device_addr`: it has stopped.
+pub(crate) fn withdraw(device_addr: usize) {
     let mut devices = DEVICES.lock();
-    devices.retain(|(d, _)| *d != device as usize);
+    devices.retain(|(d, _)| *d != device_addr);
     if devices.is_empty() {
         // Give the list's own storage back too.
         *devices = Vec::new();
@@ -86,18 +86,18 @@ pub(crate) fn withdraw(device: *mut DEVICE_OBJECT) {
 }
 
 /// Return the translated message-signalled interrupt resources currently
-/// assigned to `device` by the PnP manager.
+/// assigned to `device_addr` by the PnP manager.
 #[cfg(feature = "selftest")]
-pub(crate) fn device_messages(device: *mut DEVICE_OBJECT) -> Vec<Resource> {
-    of(device, true)
+pub(crate) fn device_messages(device_addr: usize) -> Vec<Resource> {
+    of(device_addr, true)
 }
 
-/// The interrupts of `device` that are messages, or that are lines.
-fn of(device: *mut DEVICE_OBJECT, messages: bool) -> Vec<Resource> {
+/// The interrupts of `device_addr` that are messages, or that are lines.
+fn of(device_addr: usize, messages: bool) -> Vec<Resource> {
     let devices = DEVICES.lock();
     devices
         .iter()
-        .find(|(d, _)| *d == device as usize)
+        .find(|(d, _)| *d == device_addr)
         .map(|(_, resources)| {
             resources
                 .iter()
@@ -374,7 +374,7 @@ unsafe fn connect_first_line(
     synchronize_irql: KIRQL,
     floating_save: u8,
 ) -> Result<*mut KINTERRUPT, NTSTATUS> {
-    let (vector, level, shared) = match of(device, false).first() {
+    let (vector, level, shared) = match of(device.addr(), false).first() {
         // Where the line is now: the interrupt arbiter may have moved
         // it since it was translated (`hal::interrupt::assign_line`).
         Some(line) => {
@@ -541,7 +541,7 @@ pub(crate) unsafe extern "C" fn IoConnectInterruptEx(
             let p_ptr = union.cast::<IO_CONNECT_INTERRUPT_MESSAGE_BASED_PARAMETERS>();
             // SAFETY: `Version` selects the `MessageBased` union member of `parameters`.
             let p = unsafe { p_ptr.read_unaligned() };
-            let messages = of(p.PhysicalDeviceObject, true);
+            let messages = of(p.PhysicalDeviceObject.addr(), true);
             if messages.is_empty() {
                 // No messages: the device's line, with the routine
                 // given for that case, and the caller is told.

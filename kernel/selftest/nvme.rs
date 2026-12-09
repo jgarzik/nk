@@ -139,7 +139,6 @@ fn verify_bridge_and_msix() -> Result<(), &'static str> {
     use crate::kcore::{kinterrupt, smp, thread};
     use crate::pnp::engine;
     use nk_hal::pci::BridgeWindows;
-    use nk_ntabi::io::DEVICE_OBJECT;
     use nk_pnp::assign::Space;
 
     load()?;
@@ -283,7 +282,7 @@ fn verify_bridge_and_msix() -> Result<(), &'static str> {
     // 4. Verify live unmodified stornvme.sys multi-queue MSI-X vectors target
     //    >= 2 distinct CPUs, and execute FAT32 I/O pinned across CPUs to prove
     //    live hardware MSI-X delivery across >= 2 distinct processors.
-    let msgs = io_int::device_messages(nvme.pdo() as *mut DEVICE_OBJECT);
+    let msgs = io_int::device_messages(nvme.pdo());
     if msgs.len() < 2 {
         kprintln!(
             "pci-bridge: NVMe only received {} MSI-X message(s)",

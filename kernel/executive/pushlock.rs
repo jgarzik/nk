@@ -718,11 +718,11 @@ static WAITERS: [SpinLock<Queue>; QUEUES] = [const {
     )
 }; QUEUES];
 
-/// The queue the waiters of `lock` are on.
-fn queue_of(lock: *mut EX_PUSH_LOCK) -> &'static SpinLock<Queue> {
+/// The queue the waiters of the lock at `lock_addr` are on.
+fn queue_of(lock_addr: usize) -> &'static SpinLock<Queue> {
     // Locks are words inside structures: the low bits say nothing, and
     // the multiplication spreads what is left over the top six.
-    let mixed = ((lock as usize as u64) >> 3).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    let mixed = ((lock_addr as u64) >> 3).wrapping_mul(0x9E37_79B9_7F4A_7C15);
     &WAITERS[(mixed >> 58) as usize]
 }
 
@@ -832,7 +832,7 @@ fn acquire(word: &EX_PUSH_LOCK, access: Access) {
             .wrapping_byte_add(core::mem::offset_of!(Waiter, event))
             .cast::<KEVENT>();
         {
-            let mut queue = queue_of(lock).lock();
+            let mut queue = queue_of(lock.addr()).lock();
             // Again, now that no waker can come between the look
             // and the queueing. Refused here, the word says WAITING.
             if pushlock::update(word, step) == Acquire::Acquired {
@@ -876,7 +876,7 @@ fn release(word: &EX_PUSH_LOCK, step: fn(u64) -> Result<(u64, Release), NotHeld>
     };
     if then == Release::Wake {
         let mut woken = {
-            let mut queue = queue_of(lock).lock();
+            let mut queue = queue_of(lock.addr()).lock();
             let (woken, left) = queue.take(lock.addr());
             // The duty is done, and WAITING goes with the last waiter,
             // before another thread can queue.

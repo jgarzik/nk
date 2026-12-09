@@ -498,17 +498,10 @@ impl TestBench {
     fn new() -> Result<Self, &'static str> {
         STATE.lock().reset();
         let drv = driver::builtin(BUS_NAME, |obj| {
-            // SAFETY: freshly created builtin test driver.
-            unsafe {
-                (*obj).MajorFunction[usize::from(IRP_MJ_PNP)] =
-                    crate::kcore::seh::DriverFn::some(dispatch_pnp);
-                (*obj).MajorFunction[usize::from(IRP_MJ_CREATE)] =
-                    crate::kcore::seh::DriverFn::some(dispatch_file);
-                (*obj).MajorFunction[usize::from(IRP_MJ_CLEANUP)] =
-                    crate::kcore::seh::DriverFn::some(dispatch_file);
-                (*obj).MajorFunction[usize::from(IRP_MJ_CLOSE)] =
-                    crate::kcore::seh::DriverFn::some(dispatch_file);
-            }
+            obj.set_dispatch(IRP_MJ_PNP, dispatch_pnp);
+            obj.set_dispatch(IRP_MJ_CREATE, dispatch_file);
+            obj.set_dispatch(IRP_MJ_CLEANUP, dispatch_file);
+            obj.set_dispatch(IRP_MJ_CLOSE, dispatch_file);
         })
         .map_err(|_| "could not create NkRebBus driver")?;
         let reported = pnp::report_detected_device(BUS_NAME, Some("Internal"))

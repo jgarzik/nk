@@ -167,8 +167,19 @@ mod adapter {
             self.0.cast()
         }
 
-        /// The entry whose links are at `links`, unless that is the head.
-        fn entry(&self, links: *mut LIST_ENTRY) -> Option<EntryId> {
+        /// Follow the `Flink`/`Blink` slot at `link_offset` from either the
+        /// list head (`base == None`) or `id`'s embedded `Entry::links`.
+        fn follow_link(&self, base: Option<EntryId>, link_offset: usize) -> Option<EntryId> {
+            let slot = match base {
+                None => self.head().wrapping_byte_add(link_offset),
+                Some(id) => {
+                    id.0.wrapping_byte_add(offset_of!(Entry, links) + link_offset)
+                        .cast::<LIST_ENTRY>()
+                }
+            }
+            .cast::<*mut LIST_ENTRY>();
+            // SAFETY: `Driver::of` guarantees the list head and all live entries are valid.
+            let links = unsafe { slot.read() };
             (links != self.head())
                 .then(|| EntryId(links.wrapping_byte_sub(offset_of!(Entry, links)).cast()))
         }
@@ -178,37 +189,19 @@ mod adapter {
         type Id = EntryId;
 
         fn first(&self) -> Option<EntryId> {
-            let slot = self
-                .head()
-                .wrapping_byte_add(offset_of!(LIST_ENTRY, Flink))
-                .cast::<*mut LIST_ENTRY>();
-            // SAFETY: `Driver::of` guarantees the list head is live.
-            self.entry(unsafe { slot.read() })
+            self.follow_link(None, offset_of!(LIST_ENTRY, Flink))
         }
 
         fn last(&self) -> Option<EntryId> {
-            let slot = self
-                .head()
-                .wrapping_byte_add(offset_of!(LIST_ENTRY, Blink))
-                .cast::<*mut LIST_ENTRY>();
-            // SAFETY: `Driver::of` guarantees the list head is live.
-            self.entry(unsafe { slot.read() })
+            self.follow_link(None, offset_of!(LIST_ENTRY, Blink))
         }
 
         fn next(&self, id: EntryId) -> Option<EntryId> {
-            let slot =
-                id.0.wrapping_byte_add(offset_of!(Entry, links.Flink))
-                    .cast::<*mut LIST_ENTRY>();
-            // SAFETY: `Driver::of` guarantees `id` is a live entry of this list.
-            self.entry(unsafe { slot.read() })
+            self.follow_link(Some(id), offset_of!(LIST_ENTRY, Flink))
         }
 
         fn previous(&self, id: EntryId) -> Option<EntryId> {
-            let slot =
-                id.0.wrapping_byte_add(offset_of!(Entry, links.Blink))
-                    .cast::<*mut LIST_ENTRY>();
-            // SAFETY: `Driver::of` guarantees `id` is a live entry of this list.
-            self.entry(unsafe { slot.read() })
+            self.follow_link(Some(id), offset_of!(LIST_ENTRY, Blink))
         }
 
         fn range(&self, id: EntryId) -> Range {

@@ -134,9 +134,9 @@ pub(crate) fn try_phys_to_virt(pa: Pa) -> Option<*mut u8> {
     BOOT_MAP.try_get().map(|m| (m.hhdm + pa.raw()) as *mut u8)
 }
 
-/// The physical address behind a direct-map pointer.
-pub(crate) fn direct_to_phys(ptr: *const u8) -> Pa {
-    Pa::new(ptr as u64 - BOOT_MAP.get().hhdm)
+/// The physical address behind a direct-map virtual address.
+pub(crate) fn direct_to_phys(addr: usize) -> Pa {
+    Pa::new(addr as u64 - BOOT_MAP.get().hhdm)
 }
 
 /// Lock-free range check: whether `[addr, addr + len)` lies entirely within

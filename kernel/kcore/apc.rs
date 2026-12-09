@@ -57,40 +57,62 @@ pub(crate) fn init() {
     arch::interrupt_enable(vector, level);
 }
 
-/// The thread's `KAPC_STATE`, its current one or (`index` 1) the saved
-/// one.
-fn apc_state(thread: *mut thread::Thread, index: u8) -> *mut KAPC_STATE {
-    thread::object_field(
-        thread,
-        if index == 0 {
-            APC_STATE
-        } else {
-            SAVED_APC_STATE
-        },
-    )
+/// The thread's `KAPC_STATE`, its current one (`0`) or the saved one (`1`).
+macro_rules! apc_state {
+    ($thread:expr, $index:expr) => {{
+        let thread: *mut thread::Thread = $thread;
+        let index: u8 = $index;
+        thread::object_field!(
+            thread,
+            if index == 0 {
+                APC_STATE
+            } else {
+                SAVED_APC_STATE
+            },
+            KAPC_STATE
+        )
+    }};
 }
 
 /// The head of the queue of APCs of processor mode `mode` in `state`.
-fn queue(state: *mut KAPC_STATE, mode: PreviousMode) -> *mut LIST_ENTRY {
-    state
-        .wrapping_byte_add(core::mem::offset_of!(KAPC_STATE, ApcListHead))
-        .cast::<LIST_ENTRY>()
-        .wrapping_add(usize::from(mode.as_i8().cast_unsigned() & 1))
+macro_rules! apc_queue {
+    ($state:expr, $mode:expr) => {{
+        let state: *mut KAPC_STATE = $state;
+        let mode: PreviousMode = $mode;
+        state
+            .wrapping_byte_add(core::mem::offset_of!(KAPC_STATE, ApcListHead))
+            .cast::<LIST_ENTRY>()
+            .wrapping_add(usize::from(mode.as_i8().cast_unsigned() & 1))
+    }};
 }
 
 /// The current state's queue of kernel APCs.
-fn kernel_queue(thread: *mut thread::Thread) -> *mut LIST_ENTRY {
-    queue(apc_state(thread, 0), PreviousMode::Kernel)
+macro_rules! kernel_queue {
+    ($thread:expr) => {
+        apc_queue!(apc_state!($thread, 0), PreviousMode::Kernel)
+    };
 }
 
 /// The current state's queue of user-mode APCs.
-fn user_queue(thread: *mut thread::Thread) -> *mut LIST_ENTRY {
-    queue(apc_state(thread, 0), PreviousMode::User)
+macro_rules! user_queue {
+    ($thread:expr) => {
+        apc_queue!(apc_state!($thread, 0), PreviousMode::User)
+    };
+}
+
+/// The `KAPC` containing `ApcListEntry`.
+macro_rules! apc_of {
+    ($entry:expr) => {{
+        let entry: *mut LIST_ENTRY = $entry;
+        entry
+            .wrapping_byte_sub(core::mem::offset_of!(KAPC, ApcListEntry))
+            .cast::<KAPC>()
+    }};
 }
 
 fn user_pending_slot(thread: &thread::Thread) -> &AtomicU8 {
     // SAFETY: `thread` is a live `SafeBody` `Thread`; `UserApcPendingAll` is `AtomicU8`.
-    unsafe { &(*apc_state(core::ptr::from_ref(thread).cast_mut(), 0)).UserApcPendingAll }
+    unsafe { &(*apc_state!(core::ptr::from_ref(thread).cast_mut(), 0)).UserApcPendingAll }
 }
 
 /// Whether the running thread has a user-mode APC marked pending for delivery
@@ -111,7 +133,7 @@ pub(crate) fn user_queue_empty() -> bool {
         return true;
     }
     // SAFETY: `me` is the live running thread.
-    unsafe { empty(user_queue(me)) }
+    unsafe { empty(user_queue!(me)) }
 }
 
 /// Under `target`'s `apc_lock` (`Rank::Apc`), verify that `target`'s active
@@ -130,7 +152,7 @@ pub(super) unsafe fn claim_user_apc_wait(
     let target_ref = unsafe { &*target };
     let _apc_lock = target_ref.apc_lock().lock();
     // SAFETY: `apc_lock` serializes `user_queue(target)` with insert/remove/pop.
-    if unsafe { empty(user_queue(target)) } {
+    if unsafe { empty(user_queue!(target)) } {
         return None;
     }
     let claimed = target_ref
@@ -157,7 +179,7 @@ pub(crate) fn set_user_pending() {
 pub(crate) fn pop_user_apc() -> Option<(u64, u64, u64, u64)> {
     let me = thread::current();
     loop {
-        let head = user_queue(me);
+        let head = user_queue!(me);
         // SAFETY: `me` is the live running thread at `PASSIVE_LEVEL`.
         let me_ref = unsafe { &*me };
         let popped = {
@@ -172,7 +194,7 @@ pub(crate) fn pop_user_apc() -> Option<(u64, u64, u64, u64)> {
                     .cast::<*mut LIST_ENTRY>();
                 // SAFETY: `head` is non-empty under `apc_lock`.
                 let entry = unsafe { head_flink.read() };
-                let apc = apc_of(entry);
+                let apc = apc_of!(entry);
                 let kernel_slot = apc
                     .wrapping_byte_add(core::mem::offset_of!(KAPC, KernelRoutine))
                     .cast::<DriverFn<PKKERNEL_ROUTINE>>();
@@ -243,12 +265,12 @@ pub(crate) fn pop_user_apc() -> Option<(u64, u64, u64, u64)> {
 
 fn pending(thread: &thread::Thread) -> &AtomicU8 {
     // SAFETY: `thread` is a live `SafeBody` `Thread`; `KernelApcPending` is `AtomicU8`.
-    unsafe { &(*apc_state(core::ptr::from_ref(thread).cast_mut(), 0)).KernelApcPending }
+    unsafe { &(*apc_state!(core::ptr::from_ref(thread).cast_mut(), 0)).KernelApcPending }
 }
 
 fn in_progress(thread: &thread::Thread) -> &AtomicU8 {
     // SAFETY: `thread` is a live `SafeBody` `Thread`; `InProgressFlags` is `AtomicU8`.
-    unsafe { &(*apc_state(core::ptr::from_ref(thread).cast_mut(), 0)).InProgressFlags }
+    unsafe { &(*apc_state!(core::ptr::from_ref(thread).cast_mut(), 0)).InProgressFlags }
 }
 
 /// `KernelApcDisable`.
@@ -257,15 +279,15 @@ fn in_progress(thread: &thread::Thread) -> &AtomicU8 {
 /// `thread` is a live thread.
 pub(crate) unsafe fn kernel_disable<'a>(thread: *mut thread::Thread) -> &'a AtomicI16 {
     // SAFETY: per the contract: an aligned field of the thread's block.
-    unsafe { AtomicI16::from_ptr(thread::object_field(thread, KERNEL_APC_DISABLE)) }
+    unsafe { AtomicI16::from_ptr(thread::object_field!(thread, KERNEL_APC_DISABLE)) }
 }
 
 fn special_disable(thread: &thread::Thread) -> &AtomicI16 {
     // SAFETY: `thread` is a live `SafeBody` `Thread`; `SpecialApcDisable` is aligned `i16`.
     unsafe {
-        AtomicI16::from_ptr(thread::object_field(
+        AtomicI16::from_ptr(thread::object_field!(
             core::ptr::from_ref(thread).cast_mut(),
-            SPECIAL_APC_DISABLE,
+            SPECIAL_APC_DISABLE
         ))
     }
 }
@@ -283,9 +305,9 @@ pub(crate) unsafe fn special_apcs_blocked(thread: *mut thread::Thread) -> bool {
 fn misc_flags(thread: &thread::Thread) -> &AtomicU32 {
     // SAFETY: `thread` is a live `SafeBody` `Thread`; `MiscFlags` is aligned `u32`.
     unsafe {
-        AtomicU32::from_ptr(thread::object_field(
+        AtomicU32::from_ptr(thread::object_field!(
             core::ptr::from_ref(thread).cast_mut(),
-            MISC_FLAGS,
+            MISC_FLAGS
         ))
     }
 }
@@ -360,19 +382,13 @@ unsafe fn unlink(entry: *mut LIST_ENTRY) {
     unsafe { flink_blink.write(Blink) };
 }
 
-fn apc_of(entry: *mut LIST_ENTRY) -> *mut KAPC {
-    entry
-        .wrapping_byte_sub(core::mem::offset_of!(KAPC, ApcListEntry))
-        .cast()
-}
-
 /// Read `thread`'s current `ApcStateIndex` (`0` = original, `1` = attached).
 ///
 /// # Safety
 /// `thread` is a live thread.
 pub(crate) unsafe fn current_environment(thread: *mut thread::Thread) -> u8 {
     // SAFETY: per the contract.
-    unsafe { thread::object_field::<u8>(thread, APC_STATE_INDEX).read() }
+    unsafe { thread::object_field!(thread, APC_STATE_INDEX, u8).read() }
 }
 
 /// Start a new thread's APC states off empty, and let APCs be queued
@@ -383,7 +399,7 @@ pub(crate) unsafe fn current_environment(thread: *mut thread::Thread) -> u8 {
 pub(crate) unsafe fn init_thread(thread: *mut thread::Thread) {
     for index in 0..2 {
         for mode in [PreviousMode::Kernel, PreviousMode::User] {
-            let head = queue(apc_state(thread, index), mode);
+            let head = apc_queue!(apc_state!(thread, index), mode);
             // SAFETY: `thread` is being created exclusively and `head` is writable.
             unsafe {
                 head.write(LIST_ENTRY {
@@ -415,7 +431,7 @@ pub(crate) unsafe fn initialize_apc(
     context: *mut c_void,
 ) {
     let index = if environment == u32::from(apc_environment::CURRENT) {
-        let slot = thread::object_field::<u8>(target, APC_STATE_INDEX);
+        let slot = thread::object_field!(target, APC_STATE_INDEX, u8);
         // SAFETY: caller guarantees `target` is a live `Thread`.
         unsafe { slot.read() }
     } else {
@@ -545,7 +561,7 @@ unsafe fn insert(apc: *mut KAPC) {
         .cast::<DriverFn<PKNORMAL_ROUTINE>>();
     // SAFETY: caller holds `target`'s APC lock and `apc` is initialized.
     let target: *mut thread::Thread = unsafe { thread_slot.read() }.cast();
-    let current_slot = thread::object_field::<u8>(target, APC_STATE_INDEX);
+    let current_slot = thread::object_field!(target, APC_STATE_INDEX, u8);
     // SAFETY: `target` is a live thread whose APC lock is held.
     let current = unsafe { current_slot.read() };
     // The original environment of a thread that is attached is its
@@ -561,7 +577,7 @@ unsafe fn insert(apc: *mut KAPC) {
     };
     // SAFETY: `apc` is owned under the thread's APC lock.
     let apc_mode = unsafe { mode_slot.read() };
-    let head = queue(apc_state(target, index), PreviousMode::from_raw(apc_mode));
+    let head = apc_queue!(apc_state!(target, index), PreviousMode::from_raw(apc_mode));
     let entry = apc
         .wrapping_byte_add(core::mem::offset_of!(KAPC, ApcListEntry))
         .cast::<LIST_ENTRY>();
@@ -580,7 +596,7 @@ unsafe fn insert(apc: *mut KAPC) {
         // SAFETY: `head` is a live queue head under the thread's APC lock.
         let mut at = unsafe { head_blink.read() };
         while at != head {
-            let at_normal_slot = apc_of(at)
+            let at_normal_slot = apc_of!(at)
                 .wrapping_byte_add(core::mem::offset_of!(KAPC, NormalRoutine))
                 .cast::<DriverFn<PKNORMAL_ROUTINE>>();
             // SAFETY: every linked APC stays valid under the thread's APC lock.
@@ -602,9 +618,9 @@ unsafe fn insert(apc: *mut KAPC) {
 fn byte(target: &thread::Thread, offset: usize) -> u8 {
     // SAFETY: `target` is a live `SafeBody` `Thread`; `offset` is a valid byte field.
     unsafe {
-        AtomicU8::from_ptr(thread::object_field(
+        AtomicU8::from_ptr(thread::object_field!(
             core::ptr::from_ref(target).cast_mut(),
-            offset,
+            offset
         ))
         .load(Ordering::Acquire)
     }
@@ -665,7 +681,7 @@ pub(crate) unsafe fn insert_queue_apc(
         unsafe { arg2_slot.write(argument2) };
         // SAFETY: `apc` is initialized, not queued, and `target`'s APC lock is held.
         unsafe { insert(apc) };
-        let current_slot = thread::object_field::<u8>(target, APC_STATE_INDEX);
+        let current_slot = thread::object_field!(target, APC_STATE_INDEX, u8);
         // SAFETY: `target` is live under its APC lock.
         let current = unsafe { current_slot.read() };
         // SAFETY: `apc` is queued under `target`'s APC lock.
@@ -808,7 +824,7 @@ pub(crate) unsafe extern "C" fn KeRemoveQueueApc(apc: *mut KAPC) -> u8 {
     // The last kernel APC gone: none are pending.
     // SAFETY: `apc` is live under `target`'s APC lock.
     let mode = PreviousMode::from_raw(unsafe { mode_slot.read() });
-    let head = queue(apc_state(target, 0), mode);
+    let head = apc_queue!(apc_state!(target, 0), mode);
     // SAFETY: `head` is `target`'s live queue head under `apc_lock`.
     if mode.is_kernel() && unsafe { empty(head) } {
         pending(target_ref).store(0, Ordering::Relaxed);
@@ -830,7 +846,7 @@ pub(crate) fn deliver() {
         }
         return;
     }
-    let head = kernel_queue(me);
+    let head = kernel_queue!(me);
     let head_flink = head
         .wrapping_byte_add(core::mem::offset_of!(LIST_ENTRY, Flink))
         .cast::<*mut LIST_ENTRY>();
@@ -847,7 +863,7 @@ pub(crate) fn deliver() {
         }
         // SAFETY: `head` is non-empty under `apc_lock`.
         let entry = unsafe { head_flink.read() };
-        let apc = apc_of(entry);
+        let apc = apc_of!(entry);
         let kernel_slot = apc
             .wrapping_byte_add(core::mem::offset_of!(KAPC, KernelRoutine))
             .cast::<DriverFn<PKKERNEL_ROUTINE>>();
@@ -949,7 +965,7 @@ pub(crate) fn kernel_disable_raised(by: i16) {
         // SeqCst: pairs with `insert_queue_apc`'s fence between pending store and disable-count load.
         fence(Ordering::SeqCst);
         // SAFETY: `me` is the live running thread.
-        let has_pending = !unsafe { empty(kernel_queue(me)) };
+        let has_pending = !unsafe { empty(kernel_queue!(me)) };
         if has_pending && special_disable(me_ref).load(Ordering::Relaxed) == 0 {
             check_delivery(me_ref);
         }
@@ -972,7 +988,7 @@ pub(crate) fn leave_guarded_region() {
         // SeqCst: pairs with `insert_queue_apc`'s fence between pending store and special-disable load.
         fence(Ordering::SeqCst);
         // SAFETY: `me` is the live running thread.
-        if !unsafe { empty(kernel_queue(me)) } {
+        if !unsafe { empty(kernel_queue!(me)) } {
             check_delivery(me_ref);
         }
     }
@@ -1052,13 +1068,13 @@ pub(crate) fn rundown() {
         misc_flags(me_ref).fetch_and(!MISC_FLAG_APC_QUEUEABLE, Ordering::Relaxed);
     }
     // SAFETY: `me` is the live running thread.
-    if !unsafe { empty(kernel_queue(me)) } {
+    if !unsafe { empty(kernel_queue!(me)) } {
         irql::raise(APC_LEVEL);
         deliver();
         irql::lower(irql::PASSIVE_LEVEL);
     }
     for index in 0..2 {
-        let head = queue(apc_state(me, index), PreviousMode::User);
+        let head = apc_queue!(apc_state!(me, index), PreviousMode::User);
         let head_flink = head
             .wrapping_byte_add(core::mem::offset_of!(LIST_ENTRY, Flink))
             .cast::<*mut LIST_ENTRY>();
@@ -1073,7 +1089,7 @@ pub(crate) fn rundown() {
                 let entry = unsafe { head_flink.read() };
                 // SAFETY: `entry` is linked on `head` under `apc_lock`.
                 unsafe { unlink(entry) };
-                let apc = apc_of(entry);
+                let apc = apc_of!(entry);
                 let inserted_slot = apc
                     .wrapping_byte_add(core::mem::offset_of!(KAPC, Inserted))
                     .cast::<u8>();
@@ -1096,9 +1112,9 @@ pub(crate) fn rundown() {
         }
     }
     // SAFETY: `me` is the live running thread.
-    let kern_nonempty = !unsafe { empty(kernel_queue(me)) };
+    let kern_nonempty = !unsafe { empty(kernel_queue!(me)) };
     // SAFETY: `me` is the live running thread.
-    let saved_nonempty = !unsafe { empty(queue(apc_state(me, 1), PreviousMode::Kernel)) };
+    let saved_nonempty = !unsafe { empty(apc_queue!(apc_state!(me, 1), PreviousMode::Kernel)) };
     if kern_nonempty || saved_nonempty {
         // SAFETY: `me` is the live running thread.
         let disables = unsafe { kernel_disable(me) }.load(Ordering::Relaxed);
@@ -1143,9 +1159,9 @@ pub(crate) fn test_alert(rq: &crate::syscall::capture::Requestor<'_>) -> NtResul
         // SAFETY: `me` is the running thread; lock its header for `Alerted`.
         let _lock = unsafe { super::object::ObjectLock::take(me.cast()) };
         // SAFETY: `me` is the live running thread; `Alerted[mode_idx]` is a byte field.
-        let a_mode = unsafe { AtomicU8::from_ptr(thread::object_field(me, ALERTED + mode_idx)) };
+        let a_mode = unsafe { AtomicU8::from_ptr(thread::object_field!(me, ALERTED + mode_idx)) };
         // SAFETY: `me` is the live running thread; `Alerted[0]` is a byte field.
-        let a_kern = unsafe { AtomicU8::from_ptr(thread::object_field(me, ALERTED)) };
+        let a_kern = unsafe { AtomicU8::from_ptr(thread::object_field!(me, ALERTED)) };
         a_mode.swap(0, Ordering::AcqRel) != 0
             || (rq.is_user() && a_kern.swap(0, Ordering::AcqRel) != 0)
     };
@@ -1279,10 +1295,10 @@ pub(crate) fn queue_apc_thread_ex(
     NtSuccess::from_status(unsafe {
         queue_normal_apc_to_thread(
             target.as_ptr(),
-            core::ptr::with_exposed_provenance_mut(apc_routine.addr()),
-            core::ptr::with_exposed_provenance_mut(apc_arg1.addr()),
-            core::ptr::with_exposed_provenance_mut(apc_arg2.addr()),
-            core::ptr::with_exposed_provenance_mut(apc_arg3.addr()),
+            apc_routine.as_mut_ptr(),
+            apc_arg1.as_mut_ptr(),
+            apc_arg2.as_mut_ptr(),
+            apc_arg3.as_mut_ptr(),
             crate::syscall::capture::PreviousMode::User,
             0,
         )
@@ -1518,7 +1534,7 @@ mod embedded_tests {
         let target =
             thread::create_unstarted(waiter, 0, thread::NORMAL_PRIORITY, thread::ANYWHERE)?;
         start(target.as_ptr());
-        target.begin();
+        thread::Thread::begin(&target);
         let asleep = || {
             let state = target.state();
             READY.load(Ordering::Acquire) && state == state::WAITING
@@ -1579,7 +1595,7 @@ mod embedded_tests {
             let target =
                 thread::create_unstarted(busy, 0, thread::NORMAL_PRIORITY, thread::ANYWHERE)?;
             start(target.as_ptr());
-            target.begin();
+            thread::Thread::begin(&target);
             let queued = queue_it(prepare(0, target.as_ptr(), false), 5);
             while queued == 1 && TRACE.load(Ordering::Acquire) != 0x58 {
                 thread::yield_now();

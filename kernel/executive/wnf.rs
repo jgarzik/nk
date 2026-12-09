@@ -489,7 +489,7 @@ pub(crate) unsafe extern "C" fn ExUnsubscribeWnfStateChange(subscription: *mut c
     if subscription.is_null() {
         return;
     }
-    if pool::info(subscription.cast()) != Some((size_of::<Subscription>(), TAG_WNF)) {
+    if pool::info(subscription.addr()) != Some((size_of::<Subscription>(), TAG_WNF)) {
         crate::debug::bugcheck(format_args!(
             "ExUnsubscribeWnfStateChange: {subscription:p} is not a WNF subscription"
         ));
@@ -521,7 +521,7 @@ pub(crate) unsafe extern "C" fn ExQueryWnfStateData(
     if subscription.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    if pool::info(subscription.cast()) != Some((size_of::<Subscription>(), TAG_WNF)) {
+    if pool::info(subscription.addr()) != Some((size_of::<Subscription>(), TAG_WNF)) {
         crate::debug::bugcheck(format_args!(
             "ExQueryWnfStateData: {subscription:p} is not a WNF subscription"
         ));

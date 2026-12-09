@@ -313,7 +313,10 @@ fn file_ext_test() -> Result<(), &'static str> {
         let req = file::OpenRequest::new("\\Device\\NkFileExtTest");
         // 1. Invalid off-stack DeviceObjectHint must be rejected.
         let bad_extra = file::Extra {
-            device_object_hint: stray_dev.addr(),
+            driver_ctx: file::DriverCreateContext {
+                device_object_hint: stray_dev,
+                ..file::DriverCreateContext::EMPTY
+            },
             ..Default::default()
         };
         // SAFETY: kernel-mode test request.
@@ -324,8 +327,11 @@ fn file_ext_test() -> Result<(), &'static str> {
         // 2. Valid lower-device hint bypasses upper filter AND preserves
         //    per-file context + txn block through IRP_MJ_CLOSE.
         let good_extra = file::Extra {
-            device_object_hint: lower_dev.addr(),
-            txn_parameters: FAKE_TXN,
+            driver_ctx: file::DriverCreateContext {
+                device_object_hint: lower_dev,
+                txn_parameters: nk_ntabi::sentinel_ptr(FAKE_TXN),
+                ..file::DriverCreateContext::EMPTY
+            },
             ..Default::default()
         };
         let good = file::open_pending_as(&req, &name_u16, &good_extra, &krq)

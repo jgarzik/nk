@@ -341,10 +341,11 @@ impl XSaveArea {
     }
 }
 
-/// Align a buffer pointer of length [`AREA_BUF_SIZE`] up to a 64-byte boundary.
-pub(crate) fn align_area(buf: *mut u8) -> *mut u8 {
-    let addr = buf.addr();
-    buf.with_addr((addr + 63) & !63)
+/// Align a buffer of length [`AREA_BUF_SIZE`] up to a 64-byte boundary.
+pub(crate) fn align_area(buf: &crate::object::object::Opaque<[u8; AREA_BUF_SIZE]>) -> *mut u8 {
+    let raw = buf.as_ptr().cast::<u8>();
+    let addr = raw.addr();
+    raw.with_addr((addr + 63) & !63)
 }
 
 /// Initialize a 64-byte-aligned thread save area to Windows x64 defaults.
@@ -618,8 +619,8 @@ pub(crate) fn self_test() -> Result<(), &'static str> {
             crate::kcore::thread::NORMAL_PRIORITY + 1,
             nk_kcore::topology::GroupAffinity::single(u16::from(info.group), info.group_index),
         )?;
-        other.publish_cid();
-        other.begin();
+        crate::kcore::thread::Thread::publish_cid(&other);
+        crate::kcore::thread::Thread::begin(&other);
         // SAFETY: `other` is a live referenced `KTHREAD` dispatcher object.
         let _ = unsafe { crate::kcore::wait::wait(Some(other.as_ptr().cast()), None) };
         drop(other);

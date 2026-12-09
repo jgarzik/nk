@@ -461,7 +461,13 @@ pub(crate) fn notify_image_load(load: ImageLoadInfo<'_>) {
     const IMAGE_ADDRESSING_MODE_32BIT: usize = 3;
     let info = IMAGE_INFO {
         Properties: IMAGE_ADDRESSING_MODE_32BIT | if load.system_mode { 1 << 8 } else { 0 },
-        ImageBase: core::ptr::with_exposed_provenance_mut(crate::rt::usize_from_u64(load.base)),
+        ImageBase: if load.system_mode {
+            // System-mode driver image base mapped in kernel VA space;
+            // `PLOAD_IMAGE_NOTIFY_ROUTINE` callbacks legally dereference it.
+            crate::rt::usize_from_u64(load.base) as *mut core::ffi::c_void
+        } else {
+            nk_ntabi::UserVa::from_u64(load.base).as_mut_ptr()
+        },
         ImageSelector: 0,
         ImageSize: load.size,
         ImageSectionNumber: 0,
