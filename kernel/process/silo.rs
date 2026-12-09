@@ -46,9 +46,9 @@ const PAGED_POOL: u32 = 1;
 const NON_PAGED_POOL_NX: u32 = 0x200;
 
 /// Stop: `silo` is not null, and there is no silo but the host.
-fn no_such_silo(routine: &str, silo: *mut c_void) -> ! {
+fn no_such_silo(routine: &str, silo: usize) -> ! {
     crate::debug::bugcheck(format_args!(
-        "{routine}: {silo:p} is not a silo: there is none but the host silo, which is null"
+        "{routine}: {silo:#x} is not a silo: there is none but the host silo, which is null"
     ))
 }
 
@@ -97,7 +97,7 @@ fn process_server_silo(cur: &thread::CurrentThread, routine: &str) -> *mut c_voi
     // SAFETY: the running thread's owning `Process` is live (`SafeBody`).
     let found = unsafe { &*proc_ptr }.server_silo();
     if !found.is_null() {
-        no_such_silo(routine, found);
+        no_such_silo(routine, found.addr());
     }
     found
 }
@@ -143,7 +143,7 @@ pub(crate) extern "C" fn PsGetCurrentServerSilo() -> *mut c_void {
         return process_server_silo(&cur, "PsGetCurrentServerSilo");
     }
     if !silo.is_null() {
-        no_such_silo("PsGetCurrentServerSilo", silo);
+        no_such_silo("PsGetCurrentServerSilo", silo.addr());
     }
     silo
 }
@@ -157,7 +157,7 @@ pub(crate) extern "C" fn PsIsHostSilo(silo: *mut c_void) -> u8 {
 /// `PsGetSiloIdentifier`: numeric identifier of `silo` (0 for the host silo).
 pub(crate) extern "C" fn PsGetSiloIdentifier(silo: *mut c_void) -> u32 {
     if !silo.is_null() {
-        no_such_silo("PsGetSiloIdentifier", silo);
+        no_such_silo("PsGetSiloIdentifier", silo.addr());
     }
     0
 }
@@ -166,7 +166,7 @@ pub(crate) extern "C" fn PsGetSiloIdentifier(silo: *mut c_void) -> u32 {
 /// (`rdbss.sys`). NK has only the host silo (`null`).
 pub(crate) extern "C" fn PsGetEffectiveServerSilo(silo: *mut c_void) -> *mut c_void {
     if !silo.is_null() {
-        no_such_silo("PsGetEffectiveServerSilo", silo);
+        no_such_silo("PsGetEffectiveServerSilo", silo.addr());
     }
     core::ptr::null_mut()
 }
@@ -186,7 +186,7 @@ static HOST_CONTAINER_ID: [u8; 16] = [0; 16];
 /// the host silo's container GUID is all zeros).
 pub(crate) extern "C" fn PsGetSiloContainerId(silo: *mut c_void) -> *const [u8; 16] {
     if !silo.is_null() {
-        no_such_silo("PsGetSiloContainerId", silo);
+        no_such_silo("PsGetSiloContainerId", silo.addr());
     }
     &raw const HOST_CONTAINER_ID
 }
@@ -506,7 +506,7 @@ pub(crate) unsafe extern "C" fn PsInsertPermanentSiloContext(
     context: *mut c_void,
 ) -> NTSTATUS {
     if !silo.is_null() {
-        no_such_silo("PsInsertPermanentSiloContext", silo);
+        no_such_silo("PsInsertPermanentSiloContext", silo.addr());
     }
     let body = context.cast::<u8>();
     // SAFETY: caller guarantees `context` is a live OB-managed object.
@@ -564,7 +564,7 @@ pub(crate) unsafe extern "C" fn PsGetPermanentSiloContext(
     context: *mut *mut c_void,
 ) -> NTSTATUS {
     if !silo.is_null() {
-        no_such_silo("PsGetPermanentSiloContext", silo);
+        no_such_silo("PsGetPermanentSiloContext", silo.addr());
     }
     // SAFETY: per the contract.
     unsafe { context.write_unaligned(core::ptr::null_mut()) };

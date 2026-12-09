@@ -1266,9 +1266,10 @@ unsafe fn stack_attach(process: *mut Process, apc_state: *mut KAPC_STATE) {
         let proc_slot = apc_state
             .wrapping_byte_add(core::mem::offset_of!(KAPC_STATE, Process))
             .cast::<*mut c_void>();
+        let sentinel = nk_ntabi::UserVa::from_usize(KAPC_STATE_NOT_ATTACHED).as_mut_ptr();
         // SAFETY: caller guarantees `apc_state` points to writable `KAPC_STATE` storage.
         unsafe {
-            proc_slot.write_unaligned(core::ptr::without_provenance_mut(KAPC_STATE_NOT_ATTACHED));
+            proc_slot.write_unaligned(sentinel);
         }
         return;
     }
@@ -1691,7 +1692,7 @@ pub(crate) unsafe extern "C" fn PsGetProcessImageFileName(process: *mut Process)
 #[deprecated(note = "NT export shim; interior code must call `Process::pid()`")]
 pub(crate) unsafe extern "C" fn PsGetProcessId(process: *mut Process) -> *mut c_void {
     // SAFETY: per the contract; `Process` is a `SafeBody`.
-    core::ptr::without_provenance_mut(crate::rt::usize_from_u64(unsafe { &*process }.pid()))
+    nk_ntabi::ob::Handle::from_u64(unsafe { &*process }.pid()).as_raw()
 }
 
 /// [`PsGetThreadProcessId`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-psgetthreadprocessid):
@@ -2078,7 +2079,7 @@ pub(crate) unsafe extern "C" fn PsGetProcessPeb(process: *mut Process) -> *mut c
         return core::ptr::null_mut();
     }
     // SAFETY: per the contract; `Process` is a `SafeBody`.
-    core::ptr::without_provenance_mut(crate::rt::usize_from_u64(unsafe { &*process }.peb()))
+    nk_ntabi::UserVa::from_u64(unsafe { &*process }.peb()).as_mut_ptr()
 }
 
 /// `PsGetProcessSectionBaseAddress`: `EPROCESS.SectionBaseAddress`.
@@ -2092,9 +2093,7 @@ pub(crate) unsafe extern "C" fn PsGetProcessSectionBaseAddress(
         return core::ptr::null_mut();
     }
     // SAFETY: per the contract; `Process` is a `SafeBody`.
-    core::ptr::without_provenance_mut(crate::rt::usize_from_u64(
-        unsafe { &*process }.section_base_address(),
-    ))
+    nk_ntabi::UserVa::from_u64(unsafe { &*process }.section_base_address()).as_mut_ptr()
 }
 
 /// `PsGetProcessInheritedFromUniqueProcessId`: parent PID of `process`.
@@ -2108,7 +2107,7 @@ pub(crate) unsafe extern "C" fn PsGetProcessInheritedFromUniqueProcessId(
         return core::ptr::null_mut();
     }
     // SAFETY: per the contract; `Process` is a `SafeBody`.
-    core::ptr::without_provenance_mut(crate::rt::usize_from_u64(unsafe { &*process }.parent_pid()))
+    nk_ntabi::ob::Handle::from_u64(unsafe { &*process }.parent_pid()).as_raw()
 }
 
 /// `PsAcquireProcessExitSynchronization`: acquire process rundown protection so

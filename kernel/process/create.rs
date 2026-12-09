@@ -198,9 +198,13 @@ fn capture_process_params_bytes(
             let bytes_len = pp.EnvironmentSize & !1;
             // SAFETY: `pp.Environment` and `pp.EnvironmentSize` come from the
             // single-fetched `RTL_USER_PROCESS_PARAMETERS` snapshot.
-            let raw =
-                unsafe { rq.nested_in_buf(core::ptr::with_exposed_provenance(env_raw), bytes_len) }
-                    .capture_all()?;
+            let raw = unsafe {
+                rq.nested_in_buf(
+                    capture::nested_va_ptr(nk_ntabi::UserVa::from_usize(env_raw)),
+                    bytes_len,
+                )
+            }
+            .capture_all()?;
             nk_process::params::decode_environment_bytes(&raw).map_err(map_params_err)?
         } else {
             // Scan until double-NUL (up to 64 KiB) from caller memory.
@@ -214,7 +218,10 @@ fn capture_process_params_bytes(
                 // SAFETY: `UserMode` reads are probed/fault-protected per `u16`;
                 // `KernelMode` contract requires double-NUL termination.
                 let ch = unsafe {
-                    rq.nested_in_buf(core::ptr::with_exposed_provenance(addr), size_of::<u16>())
+                    rq.nested_in_buf(
+                        capture::nested_va_ptr(nk_ntabi::UserVa::from_usize(addr)),
+                        size_of::<u16>(),
+                    )
                 }
                 .read::<u16>()?;
                 crate::rt::try_push(&mut env, ch)?;
@@ -489,7 +496,7 @@ pub(crate) fn create_user_process<'s>(
                         // captured `PsAttribute` snapshot `attr` with tag `PS_ATTR_IMAGE_NAME`.
                         let bytes = unsafe {
                             attr.nested_user_in_buf(
-                                core::ptr::with_exposed_provenance(attr.value),
+                                capture::nested_va_ptr(nk_ntabi::UserVa::from_usize(attr.value)),
                                 attr.size,
                             )
                         }
@@ -523,7 +530,7 @@ pub(crate) fn create_user_process<'s>(
                         // captured `PsAttribute` snapshot `attr` with tag `PS_ATTR_HANDLE_LIST`.
                         let raw = unsafe {
                             attr.nested_user_in_buf(
-                                core::ptr::with_exposed_provenance(attr.value),
+                                capture::nested_va_ptr(nk_ntabi::UserVa::from_usize(attr.value)),
                                 byte_len,
                             )
                         }
@@ -544,7 +551,7 @@ pub(crate) fn create_user_process<'s>(
                         // captured `PsAttribute` snapshot `attr` with tag `PS_ATTR_JOB_LIST`.
                         let raw = unsafe {
                             attr.nested_user_in_buf(
-                                core::ptr::with_exposed_provenance(attr.value),
+                                capture::nested_va_ptr(nk_ntabi::UserVa::from_usize(attr.value)),
                                 byte_len,
                             )
                         }
@@ -560,9 +567,9 @@ pub(crate) fn create_user_process<'s>(
                 PS_ATTR_CLIENT_ID => {
                     // SAFETY: tag `PS_ATTR_CLIENT_ID` selects `attr.value` as `*mut CLIENT_ID`.
                     let dst = unsafe {
-                        attr.nested_user_out_union::<CLIENT_ID>(
-                            core::ptr::with_exposed_provenance_mut(attr.value),
-                        )
+                        attr.nested_user_out_union::<CLIENT_ID>(capture::nested_va_ptr_mut(
+                            nk_ntabi::UserVa::from_usize(attr.value),
+                        ))
                     };
                     let ret = attr.nested_user_out(ret_field);
                     out_client_id = Some((dst, attr.size, ret));
@@ -570,9 +577,9 @@ pub(crate) fn create_user_process<'s>(
                 PS_ATTR_TEB_ADDRESS => {
                     // SAFETY: tag `PS_ATTR_TEB_ADDRESS` selects `attr.value` as `*mut UserVa`.
                     let dst = unsafe {
-                        attr.nested_user_out_union::<nk_ntabi::UserVa>(
-                            core::ptr::with_exposed_provenance_mut(attr.value),
-                        )
+                        attr.nested_user_out_union::<nk_ntabi::UserVa>(capture::nested_va_ptr_mut(
+                            nk_ntabi::UserVa::from_usize(attr.value),
+                        ))
                     };
                     let ret = attr.nested_user_out(ret_field);
                     out_teb_addr = Some((dst, attr.size, ret));
@@ -581,7 +588,7 @@ pub(crate) fn create_user_process<'s>(
                     // SAFETY: tag `PS_ATTR_IMAGE_INFO` selects `attr.value` as `*mut SECTION_IMAGE_INFORMATION`.
                     let dst = unsafe {
                         attr.nested_user_out_union::<nk_ntabi::mm::SECTION_IMAGE_INFORMATION>(
-                            core::ptr::with_exposed_provenance_mut(attr.value),
+                            capture::nested_va_ptr_mut(nk_ntabi::UserVa::from_usize(attr.value)),
                         )
                     };
                     let ret = attr.nested_user_out(ret_field);

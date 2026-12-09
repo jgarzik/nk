@@ -966,9 +966,9 @@ pub(crate) fn create_thread_ex<'s>(
                 PS_ATTR_CLIENT_ID => {
                     // SAFETY: tag `PS_ATTR_CLIENT_ID` selects `attr.value` as `*mut CLIENT_ID`.
                     let dst = unsafe {
-                        attr.nested_user_out_union::<CLIENT_ID>(
-                            core::ptr::with_exposed_provenance_mut(attr.value),
-                        )
+                        attr.nested_user_out_union::<CLIENT_ID>(capture::nested_va_ptr_mut(
+                            nk_ntabi::UserVa::from_usize(attr.value),
+                        ))
                     };
                     let ret = attr.nested_user_out(ret_field);
                     out_client_id = Some((dst, attr.size, ret));
@@ -976,9 +976,9 @@ pub(crate) fn create_thread_ex<'s>(
                 PS_ATTR_TEB_ADDRESS => {
                     // SAFETY: tag `PS_ATTR_TEB_ADDRESS` selects `attr.value` as `*mut UserVa`.
                     let dst = unsafe {
-                        attr.nested_user_out_union::<nk_ntabi::UserVa>(
-                            core::ptr::with_exposed_provenance_mut(attr.value),
-                        )
+                        attr.nested_user_out_union::<nk_ntabi::UserVa>(capture::nested_va_ptr_mut(
+                            nk_ntabi::UserVa::from_usize(attr.value),
+                        ))
                     };
                     let ret = attr.nested_user_out(ret_field);
                     out_teb_addr = Some((dst, attr.size, ret));

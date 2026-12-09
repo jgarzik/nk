@@ -461,7 +461,7 @@ pub(crate) fn notify_image_load(load: ImageLoadInfo<'_>) {
     const IMAGE_ADDRESSING_MODE_32BIT: usize = 3;
     let info = IMAGE_INFO {
         Properties: IMAGE_ADDRESSING_MODE_32BIT | if load.system_mode { 1 << 8 } else { 0 },
-        ImageBase: core::ptr::with_exposed_provenance_mut(crate::rt::usize_from_u64(load.base)),
+        ImageBase: nk_ntabi::UserVa::from_u64(load.base).as_mut_ptr(),
         ImageSelector: 0,
         ImageSize: load.size,
         ImageSectionNumber: 0,

@@ -689,8 +689,8 @@ impl Thread {
         if !self.claim_cid_publish() {
             return;
         }
-        let tid = self.cid()[1];
-        crate::process::cid::insert_thread(tid, core::ptr::from_ref(self).cast_mut());
+        let [pid, tid] = self.cid();
+        crate::process::cid::insert_thread(tid, pid, self);
     }
 
     /// Start an unstarted thread from [`create_unstarted`]. Publishes it into
@@ -1022,9 +1022,16 @@ impl Thread {
 /// Stack-allocated node linking an in-flight Win32k shadow syscall's pinned
 /// `Arc<ShadowTable>` onto the running thread's `shadow_pin_head` chain.
 #[repr(C)]
+/// Pinned `(Arc<ShadowTable>, Option<SessionRef>)` raw pointers carried on
+/// [`ShadowPinNode`].
+pub(crate) struct ShadowPin {
+    pub raw: *const crate::syscall::shadow::ShadowTable,
+    pub session: *mut crate::process::session::Session,
+}
+
 pub(crate) struct ShadowPinNode {
-    pub raw: usize,
-    pub session: usize,
+    pub raw: *const crate::syscall::shadow::ShadowTable,
+    pub session: *mut crate::process::session::Session,
     pub prev: *mut ShadowPinNode,
 }
 
@@ -2289,7 +2296,7 @@ pub(crate) unsafe fn push_shadow_pin(node: *mut ShadowPinNode) -> bool {
 ///
 /// # Safety
 /// `node` must be the node pushed by the matching [`push_shadow_pin`] call.
-pub(crate) unsafe fn pop_shadow_pin(node: *mut ShadowPinNode) -> Option<(usize, usize)> {
+pub(crate) unsafe fn pop_shadow_pin(node: *mut ShadowPinNode) -> Option<ShadowPin> {
     let me = current();
     if me.is_null() {
         return None;
@@ -2305,10 +2312,10 @@ pub(crate) unsafe fn pop_shadow_pin(node: *mut ShadowPinNode) -> Option<(usize, 
         .cast::<*mut ShadowPinNode>();
     let raw_slot = node
         .wrapping_byte_add(core::mem::offset_of!(ShadowPinNode, raw))
-        .cast::<usize>();
+        .cast::<*const crate::syscall::shadow::ShadowTable>();
     let session_slot = node
         .wrapping_byte_add(core::mem::offset_of!(ShadowPinNode, session))
-        .cast::<usize>();
+        .cast::<*mut crate::process::session::Session>();
     // SAFETY: `node` is the top live stack node pushed by `push_shadow_pin`.
     let prev = unsafe { prev_slot.read() };
     // SAFETY: only the running thread accesses `shadow_pin_head`.
@@ -2319,13 +2326,13 @@ pub(crate) unsafe fn pop_shadow_pin(node: *mut ShadowPinNode) -> Option<(usize, 
     let raw = unsafe { raw_slot.read() };
     // SAFETY: `node` is live stack storage on this thread.
     let session = unsafe { session_slot.read() };
-    Some((raw, session))
+    Some(ShadowPin { raw, session })
 }
 
 /// Drain every remaining raw `(Arc<ShadowTable>, SessionRef)` pair from the
 /// current thread's intrusive shadow-syscall pin list (called during thread
 /// exit before the thread switches off its stack).
-pub(crate) fn drain_shadow_pins(mut f: impl FnMut(usize, usize)) {
+pub(crate) fn drain_shadow_pins(mut f: impl FnMut(ShadowPin)) {
     let me = current();
     if me.is_null() {
         return;
@@ -2338,7 +2345,7 @@ pub(crate) fn drain_shadow_pins(mut f: impl FnMut(usize, usize)) {
         // SAFETY: `cur` is a live stack `ShadowPinNode` on this thread's stack.
         let ShadowPinNode { raw, session, prev } = unsafe { cur.read() };
         cur = prev;
-        f(raw, session);
+        f(ShadowPin { raw, session });
     }
 }
 

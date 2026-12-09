@@ -1435,6 +1435,13 @@ pub(crate) fn nested_va_ptr(va: UserVa) -> *const u8 {
     UserHalf::va_mut::<u8>(va.addr()).cast_const()
 }
 
+/// Convert a captured address ([`UserVa`]) into a `*mut T` with exposed
+/// provenance for passing to nested user output wrappers.
+#[inline(always)]
+pub(crate) fn nested_va_ptr_mut<T>(va: UserVa) -> *mut T {
+    UserHalf::va_mut::<T>(va.addr())
+}
+
 impl DeferredUserOut<IO_STATUS_BLOCK> {
     /// Fault-copy `iosb` with zeroed inter-field padding while already running
     /// in `self.process()`'s address space (directly when unattached, or under

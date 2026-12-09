@@ -2456,28 +2456,6 @@ pub(crate) unsafe fn reference(body: *mut u8) -> i64 {
     prev + 1
 }
 
-/// Atomically take a reference if `PointerCount > 0`, returning `true` on
-/// success and `false` if the object is already being deleted.
-///
-/// # Safety
-/// `body` must point to an allocated object whose storage cannot be freed
-/// while this call runs (e.g. caller holds the table lock that `delete`
-/// acquires to unlink `body` before freeing it).
-pub(crate) unsafe fn try_reference(body: *mut u8) -> bool {
-    // SAFETY: per the contract.
-    let count = unsafe { pointer_count(body) };
-    let mut cur = count.load(Ordering::Acquire);
-    loop {
-        if cur <= 0 {
-            return false;
-        }
-        match count.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
-            Ok(_) => return true,
-            Err(now) => cur = now,
-        }
-    }
-}
-
 /// Delete an object: its type's procedure releases what it owns, then
 /// its memory goes.
 ///
@@ -3791,6 +3769,15 @@ unsafe impl<T: TypedBody, L> Send for Weak<T, L> {}
 // SAFETY: as above.
 unsafe impl<T: TypedBody, L> Sync for Weak<T, L> {}
 
+impl<T: TypedBody, L> Clone for Weak<T, L> {
+    #[inline]
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T: TypedBody, L> Copy for Weak<T, L> {}
+
 impl<T: TypedBody, L> PartialEq for Weak<T, L> {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
@@ -3807,6 +3794,16 @@ impl<T: WeakGuarded<L>, L> Weak<T, L> {
         let ptr = core::ptr::NonNull::new(obj.as_ptr()).expect("ObRef body is non-null");
         Self {
             ptr,
+            lock_id: witness.lock_id(),
+            _marker: core::marker::PhantomData,
+        }
+    }
+
+    /// Mint a weak reference from a borrowed `&T` whose object is live in `T::TYPE`.
+    #[inline]
+    pub(crate) fn from_ref(obj: &T, witness: nk_kcore::LockWitness<'_, L>) -> Self {
+        Self {
+            ptr: core::ptr::NonNull::from(obj),
             lock_id: witness.lock_id(),
             _marker: core::marker::PhantomData,
         }

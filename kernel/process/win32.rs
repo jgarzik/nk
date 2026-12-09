@@ -14,7 +14,7 @@
 #![allow(non_snake_case)]
 
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicPtr, Ordering};
 use nk_ntabi::status::*;
 
 /// Callout 0 (`PsW32CalloutProcess`): process creation / GUI conversion / exit.
@@ -46,7 +46,7 @@ pub(crate) struct Win32ThreadCalloutParams {
 /// callers outside any session; session-scoped callouts live directly on
 /// `ps::session::Session::win32_callout`.
 // ATOMIC(protocol(Lock-Free Publication and Claims)): fallback Win32k callout table published atomically
-static GLOBAL_WIN32_CALLOUT: AtomicUsize = AtomicUsize::new(0);
+static GLOBAL_WIN32_CALLOUT: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
 
 /// Look up the Win32k callout dispatcher for the current session (falling back
 /// to a non-session global registration or Session 0's `win32k.sys` callout,
@@ -55,33 +55,26 @@ static GLOBAL_WIN32_CALLOUT: AtomicUsize = AtomicUsize::new(0);
 /// session before calling any session-space address).
 fn current_callout_ptr() -> *mut c_void {
     let cur = super::session::current_session_ref();
-    let addr = if let Some(ref sess) = cur {
+    if let Some(ref sess) = cur {
         let a = sess.win32_callout();
-        if a != 0 {
-            a
-        } else {
-            let g = GLOBAL_WIN32_CALLOUT.load(Ordering::Acquire);
-            if g != 0 {
-                g
-            } else if sess.session_id != 0 {
-                super::session::session_ref(0)
-                    .map(|s0| s0.win32_callout())
-                    .unwrap_or(0)
-            } else {
-                0
-            }
+        if !a.is_null() {
+            return a;
         }
-    } else {
         let g = GLOBAL_WIN32_CALLOUT.load(Ordering::Acquire);
-        if g != 0 {
-            g
-        } else {
-            super::session::session_ref(0)
-                .map(|s0| s0.win32_callout())
-                .unwrap_or(0)
+        if !g.is_null() {
+            return g;
         }
-    };
-    core::ptr::with_exposed_provenance_mut(addr)
+        if sess.session_id != 0 {
+            return super::session::session_ref(0)
+                .map_or(core::ptr::null_mut(), |s0| s0.win32_callout());
+        }
+        return core::ptr::null_mut();
+    }
+    let g = GLOBAL_WIN32_CALLOUT.load(Ordering::Acquire);
+    if !g.is_null() {
+        return g;
+    }
+    super::session::session_ref(0).map_or(core::ptr::null_mut(), |s0| s0.win32_callout())
 }
 
 /// [`PsEstablishWin32Callouts`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/):
@@ -92,23 +85,19 @@ fn current_callout_ptr() -> *mut c_void {
 /// (`unsafe extern "C" fn(*mut c_void, u32, *mut c_void) -> NTSTATUS`)
 /// code pointer that remains live for as long as it is registered.
 pub(crate) unsafe extern "C" fn PsEstablishWin32Callouts(routine: *const c_void) {
-    let addr = if routine.is_null() {
-        0
-    } else {
-        routine.expose_provenance()
-    };
+    let ptr = routine.cast_mut();
     if let Some(sess) = super::session::current_session_ref() {
         // SAFETY: per `PsEstablishWin32Callouts`'s contract.
-        unsafe { sess.set_win32_callout(addr) };
+        unsafe { sess.set_win32_callout(ptr) };
     } else {
-        GLOBAL_WIN32_CALLOUT.store(addr, Ordering::Release);
+        GLOBAL_WIN32_CALLOUT.store(ptr, Ordering::Release);
     }
 }
 
 #[cfg(feature = "selftest")]
 /// Clear any registered Win32 callout (for kernel self-tests only).
 pub(crate) fn clear_for_test() {
-    GLOBAL_WIN32_CALLOUT.store(0, Ordering::Release);
+    GLOBAL_WIN32_CALLOUT.store(core::ptr::null_mut(), Ordering::Release);
     super::session::clear_all_win32_callouts_for_test();
 }
 
