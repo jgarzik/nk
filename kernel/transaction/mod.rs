@@ -5,14 +5,17 @@
 
 #![allow(non_snake_case)]
 
+pub(crate) mod clfs;
 pub(crate) mod syscalls;
 
+use crate::kcore::seh::Reg;
 use crate::kcore::{self, Rank, SpinLock};
 use crate::object::{handle, object};
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use nk_ntabi::clfs::{CLFS_CONTEXT_MODE, CLFS_LSN};
 use nk_ntabi::etw::GUID;
 use nk_ntabi::ke::KEVENT;
 use nk_ntabi::ob::OBJECT_ATTRIBUTES;
@@ -43,11 +46,149 @@ pub(crate) struct QueuedNotification {
     pub argument: Vec<u8>,
 }
 
+/// `STATUS_LOG_START_OF_LOG` (`0xC01A_001B`, `ntstatus.h`).
+const STATUS_LOG_START_OF_LOG: NTSTATUS = 0xC01A_001Bu32.cast_signed();
+
+/// Invoke a dynamically resolved `clfs.sys` routine returning `NTSTATUS`
+/// through [`kcore::seh::call`].
+///
+/// Callers must ensure no uncovered Rust `Drop` locals or NK RAII guards live
+/// above the caller's SEH unwind frame.
+pub(super) fn call_clfs_status(routine: usize, args: impl kcore::seh::CallArgs) -> NTSTATUS {
+    // SAFETY: `routine` is a resolved `clfs.sys` export invoked with ABI-checked
+    // register arguments under `Guard::Nothing`; callers cover live guards via `drop_on_unwind`.
+    let raw = unsafe { kcore::seh::call(routine, args, &kcore::seh::Guard::Nothing) };
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "CLFS routines return a 32-bit NTSTATUS in the low 32 bits of the return register"
+    )]
+    {
+        raw as NTSTATUS
+    }
+}
+
+/// Invoke `clfs.sys!ClfsReadLogRecord`, copying the returned marshalling-area
+/// record buffer into an owned `Vec<u8>` before returning.
+pub(super) fn clfs_read_first(
+    routine: usize,
+    marshal: usize,
+    first_lsn: &mut CLFS_LSN,
+    context_mode: CLFS_CONTEXT_MODE,
+    read_ctx_out: &mut usize,
+) -> Result<Option<(u8, Vec<u8>)>, NTSTATUS> {
+    let mut buf_ptr: *mut c_void = core::ptr::null_mut();
+    let mut buf_len: u32 = 0;
+    let mut rec_type: u8 = 0;
+    let mut undo_next = CLFS_LSN::NULL;
+    let mut prev = CLFS_LSN::NULL;
+    let st = call_clfs_status(
+        routine,
+        [
+            marshal,
+            core::ptr::from_mut(first_lsn).to_reg(),
+            context_mode as usize,
+            core::ptr::from_mut(&mut buf_ptr).to_reg(),
+            core::ptr::from_mut(&mut buf_len).to_reg(),
+            core::ptr::from_mut(&mut rec_type).to_reg(),
+            core::ptr::from_mut(&mut undo_next).to_reg(),
+            core::ptr::from_mut(&mut prev).to_reg(),
+            core::ptr::from_mut(read_ctx_out).to_reg(),
+        ],
+    );
+    if st == STATUS_END_OF_FILE || st == STATUS_NO_MORE_ENTRIES || st == STATUS_LOG_START_OF_LOG {
+        return Ok(None);
+    }
+    if !nt_success(st) {
+        return Err(st);
+    }
+    let len = buf_len as usize;
+    if buf_ptr.is_null() || len == 0 {
+        return Ok(Some((rec_type, Vec::new())));
+    }
+    if len > MAX_LOG_BYTES {
+        return Err(STATUS_LOG_FULL);
+    }
+    let mut data = alloc::vec![0u8; len];
+    // SAFETY: `ClfsReadLogRecord` returned a valid marshalling read buffer of `len` bytes
+    // disjoint from our freshly allocated `data` buffer.
+    unsafe { core::ptr::copy_nonoverlapping(buf_ptr.cast::<u8>(), data.as_mut_ptr(), len) };
+    Ok(Some((rec_type, data)))
+}
+
+/// Invoke `clfs.sys!ClfsReadNextLogRecord`, copying the returned record buffer
+/// into an owned `Vec<u8>` before returning.
+pub(super) fn clfs_read_next(
+    routine: usize,
+    read_ctx: usize,
+    record_type: &mut u8,
+    record_lsn: &mut CLFS_LSN,
+) -> Result<Option<Vec<u8>>, NTSTATUS> {
+    let mut buf_ptr: *mut c_void = core::ptr::null_mut();
+    let mut buf_len: u32 = 0;
+    let mut undo_next = CLFS_LSN::NULL;
+    let mut prev = CLFS_LSN::NULL;
+    let st = call_clfs_status(
+        routine,
+        [
+            read_ctx,
+            core::ptr::from_mut(&mut buf_ptr).to_reg(),
+            core::ptr::from_mut(&mut buf_len).to_reg(),
+            core::ptr::from_mut(record_type).to_reg(),
+            0,
+            core::ptr::from_mut(&mut undo_next).to_reg(),
+            core::ptr::from_mut(&mut prev).to_reg(),
+            core::ptr::from_mut(record_lsn).to_reg(),
+        ],
+    );
+    if st == STATUS_END_OF_FILE || st == STATUS_NO_MORE_ENTRIES || st == STATUS_LOG_START_OF_LOG {
+        return Ok(None);
+    }
+    if !nt_success(st) {
+        return Err(st);
+    }
+    let len = buf_len as usize;
+    if buf_ptr.is_null() || len == 0 {
+        return Ok(Some(Vec::new()));
+    }
+    if len > MAX_LOG_BYTES {
+        return Err(STATUS_LOG_FULL);
+    }
+    let mut data = alloc::vec![0u8; len];
+    // SAFETY: `ClfsReadNextLogRecord` returned a valid marshalling read buffer of `len` bytes
+    // disjoint from our freshly allocated `data` buffer.
+    unsafe { core::ptr::copy_nonoverlapping(buf_ptr.cast::<u8>(), data.as_mut_ptr(), len) };
+    Ok(Some(data))
+}
+
+/// Backing persistent WAL storage for a [`TransactionManager`].
+pub(super) enum TmLogBackend {
+    None,
+    Direct(crate::io::file::KernelFile),
+    Clfs(clfs::ClfsLog),
+}
+
+impl TmLogBackend {
+    fn is_persistent(&self) -> bool {
+        !matches!(self, Self::None)
+    }
+}
+
+/// Durable log cursor guarded by [`TransactionManager::log_lock`].
+///
+/// For `TmLogBackend::Direct`, `last_lsn` holds the append byte offset; for
+/// `TmLogBackend::Clfs`, `base_lsn` and `last_lsn` hold CLFS `CLFS_LSN.Internal`
+/// values.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct LogCursor {
+    pub(crate) last_lsn: u64,
+    pub(crate) base_lsn: u64,
+}
+
 /// Open a persistent TM's backing WAL file once using the caller's `Requestor`
 /// (enforcing `rq`'s mode and forcing access checks for `UserMode`) and
 /// bind the resulting `FILE_OBJECT` to a private [`KernelFile`] so Ring 3
 /// cannot close or tamper with it while later WAL I/O never re-opens by name.
-pub(super) fn open_log_file(
+fn open_direct_log_file(
     rq: &crate::syscall::capture::Requestor<'_>,
     log_name: &[u16],
 ) -> Result<crate::io::file::KernelFile, NTSTATUS> {
@@ -71,6 +212,20 @@ pub(super) fn open_log_file(
     Ok(kf)
 }
 
+/// Open a persistent TM's log backend: uses `clfs.sys` natively whenever
+/// `clfs.sys` is loaded, falling back to a direct [`KernelFile`] WAL otherwise.
+pub(super) fn open_tm_log(
+    rq: &crate::syscall::capture::Requestor<'_>,
+    log_name: &[u16],
+) -> Result<(TmLogBackend, LogCursor), NTSTATUS> {
+    if let Some(api) = clfs::ClfsApi::resolve() {
+        let (log, base_lsn, last_lsn) = clfs::ClfsLog::open(api, Some(rq), log_name)?;
+        return Ok((TmLogBackend::Clfs(log), LogCursor { last_lsn, base_lsn }));
+    }
+    let kf = open_direct_log_file(rq, log_name)?;
+    Ok((TmLogBackend::Direct(kf), LogCursor::default()))
+}
+
 /// Body of a `TM_TYPE` (`\ObjectTypes\TmTm`) object.
 #[repr(C)]
 pub(crate) struct TransactionManager {
@@ -84,10 +239,10 @@ pub(crate) struct TransactionManager {
     // ATOMIC(lock): pin count preventing premature WAL truncation while enlistments recover
     pub persisted_pins: AtomicUsize,
     pub log_file_name: Vec<u16>,
-    /// Private kernel-table handle to the WAL file, authorized at TM creation.
-    pub(super) log_file: Option<crate::io::file::KernelFile>,
-    /// WAL append lock owning the durable append byte offset (`log_offset`).
-    pub log_lock: crate::executive::pushlock::PushLock<AtomicU64>,
+    /// Private persistent WAL backend (`clfs.sys` stream or direct `KernelFile`).
+    pub(super) log_backend: TmLogBackend,
+    /// WAL serializer owning the durable LSN / append-offset cursor.
+    pub log_lock: crate::executive::pushlock::PushLock<LogCursor>,
     pub state: SpinLock<TmInner>,
 }
 
@@ -340,7 +495,8 @@ pub(super) fn create_tm(
     guid: GUID,
     log_file_name: Vec<u16>,
     volatile: bool,
-    log_file: Option<crate::io::file::KernelFile>,
+    log_backend: TmLogBackend,
+    initial_cursor: LogCursor,
 ) -> Option<object::ObRef<TransactionManager>> {
     object::create_in_place(object::InitValue(TransactionManager {
         guid,
@@ -348,10 +504,10 @@ pub(super) fn create_tm(
         virtual_clock: AtomicI64::new(0),
         persisted_pins: AtomicUsize::new(0),
         log_file_name,
-        log_file,
+        log_backend,
         log_lock: crate::executive::pushlock::PushLock::ranked(
             crate::executive::pushlock::PassiveRank::TmLog,
-            AtomicU64::new(0),
+            initial_cursor,
         ),
         state: SpinLock::new(
             Rank::TmManager,
@@ -1065,76 +1221,92 @@ pub(crate) unsafe extern "C" fn en_deleted(body: *mut c_void) {
 const MAX_LOG_BYTES: usize = 4 * 1024 * 1024;
 
 impl TransactionManager {
-    /// Append `record` to this TM's WAL while the caller already holds `self.log_lock`.
+    /// Append `record` to this TM's WAL while the caller already holds `self.log_lock`
+    /// inside a [`core::cell::RefCell`] covered by [`kcore::seh::drop_on_unwind`].
     fn persist_record_locked(
         &self,
-        log_offset: &AtomicU64,
-        file: &crate::io::file::KernelFile,
+        cursor_cell: &core::cell::RefCell<crate::executive::pushlock::WriteGuard<'_, LogCursor>>,
         record: &Record,
     ) -> Result<(), NTSTATUS> {
         if !self.state.lock().recovered {
             return Err(STATUS_TRANSACTIONMANAGER_NOT_ONLINE);
         }
         let frame = log::encode_record(record);
-        let off = log_offset.load(Ordering::Acquire);
-        let Some(end) = off.checked_add(frame.len() as u64) else {
-            return Err(STATUS_LOG_FULL);
-        };
-        if end > MAX_LOG_BYTES as u64 {
-            return Err(STATUS_LOG_FULL);
-        }
-        let write_res = match file.write_at(off as i64, &frame) {
-            Ok(res) if res.status == STATUS_SUCCESS && res.information == frame.len() => Ok(()),
-            Ok(res) if res.status != STATUS_SUCCESS => Err(res.status),
-            Ok(_) => Err(STATUS_IO_DEVICE_ERROR),
-            Err(_) => Err(STATUS_IO_DEVICE_ERROR),
-        };
-        write_res?;
-        let flush_res = match file.flush() {
-            Ok(res) if res.status == STATUS_SUCCESS => Ok(()),
-            Ok(res) => Err(res.status),
-            Err(_) => Err(STATUS_IO_DEVICE_ERROR),
-        };
-        flush_res?;
-        // Advance `log_offset` only after both write and flush succeeded durably.
-        log_offset.store(end, Ordering::Release);
-        Ok(())
+        kcore::seh::drop_on_unwind(frame, |frame| match &self.log_backend {
+            TmLogBackend::None => Ok(()),
+            TmLogBackend::Clfs(clfs_log) => {
+                let new_lsn = clfs_log.append_bytes(frame)?;
+                let mut guard = cursor_cell.borrow_mut();
+                guard.last_lsn = new_lsn;
+                if guard.base_lsn == 0 {
+                    guard.base_lsn = new_lsn;
+                }
+                Ok(())
+            }
+            TmLogBackend::Direct(file) => {
+                let off = cursor_cell.borrow().last_lsn;
+                let Some(end) = off.checked_add(frame.len() as u64) else {
+                    return Err(STATUS_LOG_FULL);
+                };
+                if end > MAX_LOG_BYTES as u64 {
+                    return Err(STATUS_LOG_FULL);
+                }
+                let write_res = match file.write_at(off as i64, frame) {
+                    Ok(res) if res.status == STATUS_SUCCESS && res.information == frame.len() => {
+                        Ok(())
+                    }
+                    Ok(res) if res.status != STATUS_SUCCESS => Err(res.status),
+                    Ok(_) => Err(STATUS_IO_DEVICE_ERROR),
+                    Err(_) => Err(STATUS_IO_DEVICE_ERROR),
+                };
+                write_res?;
+                let flush_res = match file.flush() {
+                    Ok(res) if res.status == STATUS_SUCCESS => Ok(()),
+                    Ok(res) => Err(res.status),
+                    Err(_) => Err(STATUS_IO_DEVICE_ERROR),
+                };
+                flush_res?;
+                // Advance `last_lsn` (byte offset) only after both write and flush succeeded durably.
+                cursor_cell.borrow_mut().last_lsn = end;
+                Ok(())
+            }
+        })
     }
 
-    /// Append a checksummed KTM write-ahead log record to this TM's backing file at
+    /// Append a checksummed KTM write-ahead log record to this TM's backing log at
     /// `PASSIVE_LEVEL`, serialized by `self.log_lock`.
     ///
     /// No-op (`Ok(())`) for volatile TMs. For persistent TMs, fails cleanly
-    /// without advancing `log_offset` if the TM is offline, IRQL is above
+    /// without advancing `last_lsn` if the TM is offline, IRQL is above
     /// `PASSIVE_LEVEL`, the log would exceed `MAX_LOG_BYTES`, or write/flush fails.
     fn persist_record(&self, record: &Record) -> Result<(), NTSTATUS> {
-        let Some(file) = (!self.volatile).then_some(self.log_file.as_ref()).flatten() else {
+        if self.volatile || !self.log_backend.is_persistent() {
             return Ok(());
-        };
+        }
         if kcore::irql::current() > kcore::irql::PASSIVE_LEVEL {
             return Err(STATUS_UNSUCCESSFUL);
         }
         // Serialize WAL appends against concurrent appends and recovery.
-        // Wrap `log_lock` in `drop_on_unwind` so an SEH unwind inside the
-        // underlying filesystem driver stack releases the lock cleanly.
+        // Wrap `log_lock` in `drop_on_unwind` so an SEH unwind inside `clfs.sys`
+        // or the underlying filesystem driver stack releases the lock cleanly.
         let log_guard = self.log_lock.lock();
-        kcore::seh::drop_on_unwind(log_guard, |log_offset| {
-            self.persist_record_locked(log_offset, file, record)
+        kcore::seh::drop_on_unwind(core::cell::RefCell::new(log_guard), |cursor_cell| {
+            self.persist_record_locked(cursor_cell, record)
         })
     }
 
-    /// Read and replay this TM's persistent disk-backed log file once, restoring
-    /// `log_offset`, `virtual_clock`, and pending unforgotten enlistments for
-    /// subsequent `TmRecoverResourceManager` delivery (`NtRecoverTransactionManager`).
+    /// Read and replay this TM's persistent disk-backed log once, restoring
+    /// `last_lsn`, `base_lsn`, `virtual_clock`, and pending unforgotten enlistments
+    /// for subsequent `TmRecoverResourceManager` delivery (`NtRecoverTransactionManager`).
     ///
     /// Idempotent once `self` is already online: repeated recovery or rollforward
     /// calls return `STATUS_SUCCESS` without re-reading the log, modifying
-    /// `log_offset`, or repopulating already-drained `recovered_enlistments`.
+    /// the cursor, or repopulating already-drained `recovered_enlistments`.
     pub(crate) fn recover_log(&self) -> NTSTATUS {
-        let Some(file) = (!self.volatile).then_some(self.log_file.as_ref()).flatten() else {
+        if self.volatile || !self.log_backend.is_persistent() {
             self.state.lock().recovered = true;
             return STATUS_SUCCESS;
-        };
+        }
         if kcore::irql::current() > kcore::irql::PASSIVE_LEVEL {
             return STATUS_UNSUCCESSFUL;
         }
@@ -1142,89 +1314,135 @@ impl TransactionManager {
         let log_guard = self.log_lock.lock();
         kcore::seh::drop_on_unwind(
             (
-                log_guard,
+                core::cell::RefCell::new(log_guard),
                 core::cell::RefCell::new(Vec::new()),
                 core::cell::RefCell::new(alloc::vec![0u8; 4096]),
             ),
-            |(log_offset, data, chunk)| {
+            |(cursor_cell, data, chunk)| {
                 if self.state.lock().recovered {
                     return STATUS_SUCCESS;
                 }
-                let mut off = 0i64;
-                loop {
-                    let read_res = {
-                        let mut chunk_buf = chunk.borrow_mut();
-                        file.read_at(off, &mut chunk_buf)
-                    };
-                    match read_res {
-                        Ok(res) if res.status == STATUS_SUCCESS && res.information > 0 => {
-                            let chunk_buf = chunk.borrow();
-                            let n = res.information.min(chunk_buf.len());
-                            let mut data_buf = data.borrow_mut();
-                            if data_buf.len().saturating_add(n) > MAX_LOG_BYTES {
-                                return STATUS_LOG_FULL;
-                            }
-                            data_buf.extend_from_slice(&chunk_buf[..n]);
-                            off += n as i64;
-                            if n < chunk_buf.len() {
-                                break;
+                match &self.log_backend {
+                    TmLogBackend::None => {
+                        self.state.lock().recovered = true;
+                        STATUS_SUCCESS
+                    }
+                    TmLogBackend::Clfs(clfs_log) => {
+                        let (raw_records, mut base_lsn, last_lsn) =
+                            match clfs_log.read_all_records() {
+                                Ok(v) => v,
+                                Err(st) => return st,
+                            };
+                        let decoded = raw_records
+                            .iter()
+                            .filter_map(|buf| log::decode_record(buf).map(|(rec, _)| rec));
+                        let replayed = log::replay_records(decoded);
+                        if replayed.pending.is_empty()
+                            && last_lsn > base_lsn
+                            && (CLFS_LSN { Internal: last_lsn }).is_valid()
+                            && clfs_log.advance_base(last_lsn).is_ok()
+                        {
+                            base_lsn = last_lsn;
+                        }
+                        {
+                            let mut cur = cursor_cell.borrow_mut();
+                            cur.base_lsn = base_lsn;
+                            cur.last_lsn = last_lsn;
+                        }
+                        let _ = self
+                            .virtual_clock
+                            .fetch_max(replayed.max_virtual_clock, Ordering::AcqRel);
+                        let mut st = self.state.lock();
+                        st.recovered = true;
+                        st.recovered_enlistments = replayed.pending;
+                        STATUS_SUCCESS
+                    }
+                    TmLogBackend::Direct(file) => {
+                        let mut off = 0i64;
+                        loop {
+                            let read_res = {
+                                let mut chunk_buf = chunk.borrow_mut();
+                                file.read_at(off, &mut chunk_buf)
+                            };
+                            match read_res {
+                                Ok(res) if res.status == STATUS_SUCCESS && res.information > 0 => {
+                                    let chunk_buf = chunk.borrow();
+                                    let n = res.information.min(chunk_buf.len());
+                                    let mut data_buf = data.borrow_mut();
+                                    if data_buf.len().saturating_add(n) > MAX_LOG_BYTES {
+                                        return STATUS_LOG_FULL;
+                                    }
+                                    data_buf.extend_from_slice(&chunk_buf[..n]);
+                                    off += n as i64;
+                                    if n < chunk_buf.len() {
+                                        break;
+                                    }
+                                }
+                                Ok(res)
+                                    if res.status == STATUS_END_OF_FILE || res.information == 0 =>
+                                {
+                                    break;
+                                }
+                                Ok(res) => return res.status,
+                                Err(_) => return STATUS_UNSUCCESSFUL,
                             }
                         }
-                        Ok(res) if res.status == STATUS_END_OF_FILE || res.information == 0 => {
-                            break;
+                        let replayed = log::replay(&data.borrow());
+                        // Compact a fully drained WAL (zero pending enlistments) back to 0 bytes so
+                        // long-running persistent TMs do not hit `STATUS_LOG_FULL` across restarts.
+                        let mut final_offset = replayed.valid_bytes as u64;
+                        if replayed.pending.is_empty() && replayed.valid_bytes > 0 {
+                            let eof_bytes = 0i64.to_le_bytes();
+                            let outcome = log::compact_empty_log(
+                                final_offset,
+                                || {
+                                    matches!(
+                                        file.set_information(
+                                            20, /* FileEndOfFileInformation */
+                                            &eof_bytes
+                                        ),
+                                        Ok(r) if nt_success(r.status)
+                                    )
+                                },
+                                || matches!(file.flush(), Ok(r) if nt_success(r.status)),
+                            );
+                            final_offset = outcome.next_offset;
                         }
-                        Ok(res) => return res.status,
-                        Err(_) => return STATUS_UNSUCCESSFUL,
+                        cursor_cell.borrow_mut().last_lsn = final_offset;
+                        let _ = self
+                            .virtual_clock
+                            .fetch_max(replayed.max_virtual_clock, Ordering::AcqRel);
+                        let mut st = self.state.lock();
+                        st.recovered = true;
+                        st.recovered_enlistments = replayed.pending;
+                        STATUS_SUCCESS
                     }
                 }
-                let replayed = log::replay(&data.borrow());
-                // Compact a fully drained WAL (zero pending enlistments) back to 0 bytes so
-                // long-running persistent TMs do not hit `STATUS_LOG_FULL` across restarts.
-                let mut final_offset = replayed.valid_bytes as u64;
-                if replayed.pending.is_empty() && replayed.valid_bytes > 0 {
-                    let eof_bytes = 0i64.to_le_bytes();
-                    let outcome = log::compact_empty_log(
-                        final_offset,
-                        || {
-                            matches!(
-                                file.set_information(20 /* FileEndOfFileInformation */, &eof_bytes),
-                                Ok(r) if nt_success(r.status)
-                            )
-                        },
-                        || matches!(file.flush(), Ok(r) if nt_success(r.status)),
-                    );
-                    final_offset = outcome.next_offset;
-                }
-                log_offset.store(final_offset, Ordering::Release);
-                let _ = self
-                    .virtual_clock
-                    .fetch_max(replayed.max_virtual_clock, Ordering::AcqRel);
-                let mut st = self.state.lock();
-                st.recovered = true;
-                st.recovered_enlistments = replayed.pending;
-                STATUS_SUCCESS
             },
         )
     }
 
-    /// Compact this TM's WAL file if its length has grown past half of `MAX_LOG_BYTES`
-    /// and no active unforgotten enlistments remain for this TM.
+    /// Compact or advance base LSN on this TM's log when no active unforgotten
+    /// enlistments remain for this TM.
     fn maybe_compact_log(&self) {
         if kcore::irql::current() > kcore::irql::PASSIVE_LEVEL
             || self.volatile
-            || self.log_lock.read().load(Ordering::Acquire) < (MAX_LOG_BYTES / 2) as u64
+            || !self.log_backend.is_persistent()
+            || self.persisted_pins.load(Ordering::Acquire) != 0
         {
             return;
         }
-        let Some(h) = self.log_file.as_ref() else {
-            return;
-        };
-        let log_guard = self.log_lock.lock();
-        kcore::seh::drop_on_unwind(log_guard, |log_offset| {
-            let cur_offset = log_offset.load(Ordering::Acquire);
-            if cur_offset < (MAX_LOG_BYTES / 2) as u64 {
-                return;
+        {
+            let cur = *self.log_lock.read();
+            match &self.log_backend {
+                TmLogBackend::None => return,
+                TmLogBackend::Direct(_) if cur.last_lsn < (MAX_LOG_BYTES / 2) as u64 => return,
+                TmLogBackend::Clfs(_) if cur.last_lsn <= cur.base_lsn => return,
+                _ => {}
             }
+        }
+        let log_guard = self.log_lock.lock();
+        kcore::seh::drop_on_unwind(core::cell::RefCell::new(log_guard), |cursor_cell| {
             // Re-check under `log_lock` that there are no pending recovered enlistments
             // or in-flight/live persisted enlistments pinning this TM's WAL.
             if !self.state.lock().recovered_enlistments.is_empty() {
@@ -1236,19 +1454,39 @@ impl TransactionManager {
             if self.persisted_pins.load(Ordering::Acquire) != 0 {
                 return;
             }
-            let eof_bytes = 0i64.to_le_bytes();
-            let outcome = log::compact_empty_log(
-                cur_offset,
-                || {
-                    matches!(
-                        h.set_information(20 /* FileEndOfFileInformation */, &eof_bytes),
-                        Ok(r) if nt_success(r.status)
-                    )
-                },
-                || matches!(h.flush(), Ok(r) if nt_success(r.status)),
-            );
-            if outcome.truncated {
-                log_offset.store(outcome.next_offset, Ordering::Release);
+            let cur = **cursor_cell.borrow();
+            match &self.log_backend {
+                TmLogBackend::None => {}
+                TmLogBackend::Clfs(clfs_log) => {
+                    if cur.last_lsn > cur.base_lsn
+                        && (CLFS_LSN {
+                            Internal: cur.last_lsn,
+                        })
+                        .is_valid()
+                        && clfs_log.advance_base(cur.last_lsn).is_ok()
+                    {
+                        cursor_cell.borrow_mut().base_lsn = cur.last_lsn;
+                    }
+                }
+                TmLogBackend::Direct(h) => {
+                    if cur.last_lsn < (MAX_LOG_BYTES / 2) as u64 {
+                        return;
+                    }
+                    let eof_bytes = 0i64.to_le_bytes();
+                    let outcome = log::compact_empty_log(
+                        cur.last_lsn,
+                        || {
+                            matches!(
+                                h.set_information(20 /* FileEndOfFileInformation */, &eof_bytes),
+                                Ok(r) if nt_success(r.status)
+                            )
+                        },
+                        || matches!(h.flush(), Ok(r) if nt_success(r.status)),
+                    );
+                    if outcome.truncated {
+                        cursor_cell.borrow_mut().last_lsn = outcome.next_offset;
+                    }
+                }
             }
         });
     }
@@ -1481,21 +1719,24 @@ impl Enlistment {
     pub(crate) fn set_recovery_info(&self, bytes: Vec<u8>) -> NTSTATUS {
         if let Some(tm) = self.tm()
             && !tm.volatile
-            && let Some(h) = tm.log_file.as_ref()
+            && tm.log_backend.is_persistent()
         {
             if kcore::irql::current() > kcore::irql::PASSIVE_LEVEL {
                 return STATUS_UNSUCCESSFUL;
             }
             let log_guard = tm.log_lock.lock();
             return kcore::seh::drop_on_unwind(
-                (log_guard, core::cell::RefCell::new(bytes)),
-                |(log_offset, bytes)| {
+                (
+                    core::cell::RefCell::new(log_guard),
+                    core::cell::RefCell::new(bytes),
+                ),
+                |(cursor_cell, bytes)| {
                     if self.state.lock().persisted {
                         let rec = Record::RecoveryInfo {
                             en_guid: guid_key(&self.guid),
                             recovery_info: bytes.borrow().clone(),
                         };
-                        if let Err(st) = tm.persist_record_locked(log_offset, h, &rec) {
+                        if let Err(st) = tm.persist_record_locked(cursor_cell, &rec) {
                             return st;
                         }
                     }
@@ -1520,10 +1761,10 @@ impl Enlistment {
             self.state.lock().persisted = false;
             return STATUS_SUCCESS;
         };
-        let Some(h) = (!tm.volatile).then_some(tm.log_file.as_ref()).flatten() else {
+        if tm.volatile || !tm.log_backend.is_persistent() {
             self.state.lock().persisted = false;
             return STATUS_SUCCESS;
-        };
+        }
         if kcore::irql::current() > kcore::irql::PASSIVE_LEVEL {
             return STATUS_UNSUCCESSFUL;
         }
@@ -1531,28 +1772,28 @@ impl Enlistment {
         // `log_lock` so a failed Forget never transiently clears `persisted`
         // for a concurrent caller (`NtSetInformationEnlistment` or retry).
         let log_guard = tm.log_lock.lock();
-        let persisted_cleared = match kcore::seh::drop_on_unwind(log_guard, |log_offset| {
-            if !self.state.lock().persisted {
-                Ok(false)
-            } else {
-                match tm.persist_record_locked(
-                    log_offset,
-                    h,
-                    &Record::Forget {
-                        en_guid: guid_key(&self.guid),
-                    },
-                ) {
-                    Ok(()) => {
-                        self.state.lock().persisted = false;
-                        Ok(true)
+        let persisted_cleared =
+            match kcore::seh::drop_on_unwind(core::cell::RefCell::new(log_guard), |cursor_cell| {
+                if !self.state.lock().persisted {
+                    Ok(false)
+                } else {
+                    match tm.persist_record_locked(
+                        cursor_cell,
+                        &Record::Forget {
+                            en_guid: guid_key(&self.guid),
+                        },
+                    ) {
+                        Ok(()) => {
+                            self.state.lock().persisted = false;
+                            Ok(true)
+                        }
+                        Err(st) => Err(st),
                     }
-                    Err(st) => Err(st),
                 }
-            }
-        }) {
-            Ok(cleared) => cleared,
-            Err(st) => return st,
-        };
+            }) {
+                Ok(cleared) => cleared,
+                Err(st) => return st,
+            };
         if !persisted_cleared {
             return STATUS_SUCCESS;
         }
@@ -2215,137 +2456,62 @@ pub(crate) unsafe extern "C" fn TmEnableCallbacks(
     STATUS_SUCCESS
 }
 
-/// [`TmPrePrepareComplete`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-tmprepreparecomplete).
-///
-/// # Safety
-/// `enlistment` is a live `EN_TYPE` object; `tm_virtual_clock` is null or readable.
-pub(crate) unsafe extern "C" fn TmPrePrepareComplete(
-    enlistment: *mut Enlistment,
-    tm_virtual_clock: *const i64,
-) -> NTSTATUS {
-    if enlistment.is_null() {
-        return STATUS_INVALID_PARAMETER;
-    }
-    let clk = if tm_virtual_clock.is_null() {
-        None
-    } else {
-        // SAFETY: `tm_virtual_clock` is readable per caller contract.
-        Some(unsafe { tm_virtual_clock.read_unaligned() })
+macro_rules! tm_complete_export {
+    ($doc:literal, $name:ident, $op:expr) => {
+        #[doc = $doc]
+        ///
+        /// # Safety
+        /// `enlistment` is a live `EN_TYPE` object; `tm_virtual_clock` is null or readable.
+        pub(crate) unsafe extern "C" fn $name(
+            enlistment: *mut Enlistment,
+            tm_virtual_clock: *const i64,
+        ) -> NTSTATUS {
+            if enlistment.is_null() {
+                return STATUS_INVALID_PARAMETER;
+            }
+            let clk = if tm_virtual_clock.is_null() {
+                None
+            } else {
+                // SAFETY: `tm_virtual_clock` is readable per caller contract.
+                Some(unsafe { tm_virtual_clock.read_unaligned() })
+            };
+            // SAFETY: `enlistment` is a live `EN_TYPE` object per caller contract.
+            let en = unsafe { object::ObRef::new_typed(enlistment) };
+            kcore::seh::drop_on_unwind(en, |en| en.complete($op, clk))
+        }
     };
-    // SAFETY: `enlistment` is a live `EN_TYPE` object per caller contract.
-    let en = unsafe { object::ObRef::new_typed(enlistment) };
-    kcore::seh::drop_on_unwind(en, |en| en.complete(EnlistmentOp::PrePrepare, clk))
 }
 
-/// [`TmPrepareComplete`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-tmpreparecomplete).
-///
-/// # Safety
-/// `enlistment` is a live `EN_TYPE` object; `tm_virtual_clock` is null or readable.
-pub(crate) unsafe extern "C" fn TmPrepareComplete(
-    enlistment: *mut Enlistment,
-    tm_virtual_clock: *const i64,
-) -> NTSTATUS {
-    if enlistment.is_null() {
-        return STATUS_INVALID_PARAMETER;
-    }
-    let clk = if tm_virtual_clock.is_null() {
-        None
-    } else {
-        // SAFETY: `tm_virtual_clock` is readable per caller contract.
-        Some(unsafe { tm_virtual_clock.read_unaligned() })
-    };
-    // SAFETY: `enlistment` is a live `EN_TYPE` object per caller contract.
-    let en = unsafe { object::ObRef::new_typed(enlistment) };
-    kcore::seh::drop_on_unwind(en, |en| en.complete(EnlistmentOp::Prepare, clk))
-}
-
-/// [`TmCommitComplete`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-tmcommitcomplete).
-///
-/// # Safety
-/// `enlistment` is a live `EN_TYPE` object; `tm_virtual_clock` is null or readable.
-pub(crate) unsafe extern "C" fn TmCommitComplete(
-    enlistment: *mut Enlistment,
-    tm_virtual_clock: *const i64,
-) -> NTSTATUS {
-    if enlistment.is_null() {
-        return STATUS_INVALID_PARAMETER;
-    }
-    let clk = if tm_virtual_clock.is_null() {
-        None
-    } else {
-        // SAFETY: `tm_virtual_clock` is readable per caller contract.
-        Some(unsafe { tm_virtual_clock.read_unaligned() })
-    };
-    // SAFETY: `enlistment` is a live `EN_TYPE` object per caller contract.
-    let en = unsafe { object::ObRef::new_typed(enlistment) };
-    kcore::seh::drop_on_unwind(en, |en| en.complete(EnlistmentOp::Commit, clk))
-}
-
-/// [`TmRollbackComplete`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-tmrollbackcomplete).
-///
-/// # Safety
-/// `enlistment` is a live `EN_TYPE` object; `tm_virtual_clock` is null or readable.
-pub(crate) unsafe extern "C" fn TmRollbackComplete(
-    enlistment: *mut Enlistment,
-    tm_virtual_clock: *const i64,
-) -> NTSTATUS {
-    if enlistment.is_null() {
-        return STATUS_INVALID_PARAMETER;
-    }
-    let clk = if tm_virtual_clock.is_null() {
-        None
-    } else {
-        // SAFETY: `tm_virtual_clock` is readable per caller contract.
-        Some(unsafe { tm_virtual_clock.read_unaligned() })
-    };
-    // SAFETY: `enlistment` is a live `EN_TYPE` object per caller contract.
-    let en = unsafe { object::ObRef::new_typed(enlistment) };
-    kcore::seh::drop_on_unwind(en, |en| en.complete(EnlistmentOp::Rollback, clk))
-}
-
-/// [`TmRollbackEnlistment`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-tmrollbackenlistment).
-///
-/// # Safety
-/// `enlistment` is a live `EN_TYPE` object; `tm_virtual_clock` is null or readable.
-pub(crate) unsafe extern "C" fn TmRollbackEnlistment(
-    enlistment: *mut Enlistment,
-    tm_virtual_clock: *const i64,
-) -> NTSTATUS {
-    if enlistment.is_null() {
-        return STATUS_INVALID_PARAMETER;
-    }
-    let clk = if tm_virtual_clock.is_null() {
-        None
-    } else {
-        // SAFETY: `tm_virtual_clock` is readable per caller contract.
-        Some(unsafe { tm_virtual_clock.read_unaligned() })
-    };
-    // SAFETY: `enlistment` is a live `EN_TYPE` object per caller contract.
-    let en = unsafe { object::ObRef::new_typed(enlistment) };
-    kcore::seh::drop_on_unwind(en, |en| en.complete(EnlistmentOp::RollbackEnlistment, clk))
-}
-
-/// [`TmReadOnlyEnlistment`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-tmreadonlyenlistment).
-///
-/// # Safety
-/// `enlistment` is a live `EN_TYPE` object; `tm_virtual_clock` is null or readable.
-pub(crate) unsafe extern "C" fn TmReadOnlyEnlistment(
-    enlistment: *mut Enlistment,
-    tm_virtual_clock: *const i64,
-) -> NTSTATUS {
-    if enlistment.is_null() {
-        return STATUS_INVALID_PARAMETER;
-    }
-    let clk = if tm_virtual_clock.is_null() {
-        None
-    } else {
-        // SAFETY: `tm_virtual_clock` is readable per caller contract.
-        Some(unsafe { tm_virtual_clock.read_unaligned() })
-    };
-    // SAFETY: `enlistment` is a live `EN_TYPE` object per caller contract.
-    let en = unsafe { object::ObRef::new_typed(enlistment) };
-    kcore::seh::drop_on_unwind(en, |en| en.complete(EnlistmentOp::ReadOnly, clk))
-}
+tm_complete_export!(
+    "[`TmPrePrepareComplete`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-tmprepreparecomplete).",
+    TmPrePrepareComplete,
+    EnlistmentOp::PrePrepare
+);
+tm_complete_export!(
+    "[`TmPrepareComplete`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-tmpreparecomplete).",
+    TmPrepareComplete,
+    EnlistmentOp::Prepare
+);
+tm_complete_export!(
+    "[`TmCommitComplete`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-tmcommitcomplete).",
+    TmCommitComplete,
+    EnlistmentOp::Commit
+);
+tm_complete_export!(
+    "[`TmRollbackComplete`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-tmrollbackcomplete).",
+    TmRollbackComplete,
+    EnlistmentOp::Rollback
+);
+tm_complete_export!(
+    "[`TmRollbackEnlistment`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-tmrollbackenlistment).",
+    TmRollbackEnlistment,
+    EnlistmentOp::RollbackEnlistment
+);
+tm_complete_export!(
+    "[`TmReadOnlyEnlistment`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-tmreadonlyenlistment).",
+    TmReadOnlyEnlistment,
+    EnlistmentOp::ReadOnly
+);
 
 /// [`TmRecoverResourceManager`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-tmrecoverresourcemanager):
 /// complete RM recovery and deliver `TRANSACTION_NOTIFY_LAST_RECOVER`.

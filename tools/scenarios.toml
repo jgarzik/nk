@@ -1533,7 +1533,7 @@ disk_expect = "fat-unchanged"
 [x86_64-clfs-ktm]
 arch = "x86_64"
 tier = "gate"
-paths = ["kernel/transaction/", "lib/transaction/", "kernel/kcore/queue.rs", "kernel/rtl/avl.rs", "fixtures/registry-clfs.txt", "kernel/selftest/fat.rs", "tools/fatdisk.py"]
+paths = ["kernel/transaction/", "lib/transaction/", "lib/ntabi/clfs.rs", "kernel/kcore/seh.rs", "kernel/kcore/queue.rs", "kernel/rtl/avl.rs", "fixtures/registry-clfs.txt", "kernel/selftest/fat.rs", "tools/fatdisk.py"]
 cmdline = "test=fat.clfs_ktm"
 registry = ["storage", "volumes", "mount", "fat", "clfs"]
 disk = "ahci"

@@ -2431,6 +2431,24 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
             return Err("persistent TX_C/TX_D commit failed");
         }
 
+        // Verify `clfs.sys` materialized real physical BLF + container files on `C:`.
+        for clfs_path in [
+            "\\??\\C:\\KTM.BLF",
+            "\\??\\C:\\KTM.cont0",
+            "\\??\\C:\\KTM.cont1",
+        ] {
+            let check_req = OpenRequest {
+                desired_access: 0x8000_0000 | 0x0010_0000, // GENERIC_READ | SYNCHRONIZE
+                share_access: 0x7,
+                disposition: 1,       // FILE_OPEN
+                create_options: 0x20, // FILE_SYNCHRONOUS_IO_NONALERT
+                ..OpenRequest::new(clfs_path)
+            };
+            let (h, _) =
+                file::open(&check_req).map_err(|_| "clfs.sys did not create KTM BLF/containers")?;
+            file::close(h);
+        }
+
         // Force a real volume flush + lock + dismount of C: so fastfat.sys
         // drops its in-memory volume state and remounts fresh from AHCI disk.
         let mounts_before = crate::io::mount::mount_count();
@@ -2478,18 +2496,22 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
         }
         let st_rec2 = zw::ZwRecoverTransactionManager(ptm2_h);
         let mounts_after = crate::io::mount::mount_count();
-        let mut rec_lsn = 0u64;
-        let mut rec_ret = 0u32;
-        // SAFETY: query `TransactionManagerRecoveryInformation` (class 4).
-        let st_qrec = unsafe {
-            zw::ZwQueryInformationTransactionManager(
-                ptm2_h,
-                4,
-                (&raw mut rec_lsn).cast(),
-                8,
-                &raw mut rec_ret,
-            )
+        let query_tm_lsn = |h: nk_ntabi::ob::Handle| -> (NTSTATUS, u64) {
+            let mut lsn = 0u64;
+            let mut ret = 0u32;
+            // SAFETY: query `TransactionManagerRecoveryInformation` (class 4).
+            let st = unsafe {
+                zw::ZwQueryInformationTransactionManager(
+                    h,
+                    4,
+                    (&raw mut lsn).cast(),
+                    8,
+                    &raw mut ret,
+                )
+            };
+            (st, lsn)
         };
+        let (st_qrec, rec_lsn) = query_tm_lsn(ptm2_h);
         if !nt_success(st_rec2)
             || !nt_success(st_qrec)
             || rec_lsn == 0
@@ -2555,17 +2577,7 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
 
         // `TmRecoverResourceManager` durably logs `Record::Forget` for each
         // completed recovery enlistment, advancing `log_offset` past `rec_lsn`.
-        let mut lsn_before_rf = 0u64;
-        // SAFETY: query `TransactionManagerRecoveryInformation` (class 4).
-        let _ = unsafe {
-            zw::ZwQueryInformationTransactionManager(
-                ptm2_h,
-                4,
-                (&raw mut lsn_before_rf).cast(),
-                8,
-                &raw mut rec_ret,
-            )
-        };
+        let (_, lsn_before_rf) = query_tm_lsn(ptm2_h);
 
         // Rollforward on an already-online TM must advance virtual_clock
         // without re-replaying the log, shrinking log_offset, or redelivering
@@ -2586,17 +2598,7 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
             )
         };
         let got_clk = i64::from_le_bytes(basic_tm[16..24].try_into().unwrap_or([0; 8]));
-        let mut lsn_after_rf = 0u64;
-        // SAFETY: query `TransactionManagerRecoveryInformation` (class 4).
-        let _ = unsafe {
-            zw::ZwQueryInformationTransactionManager(
-                ptm2_h,
-                4,
-                (&raw mut lsn_after_rf).cast(),
-                8,
-                &raw mut rec_ret,
-            )
-        };
+        let (_, lsn_after_rf) = query_tm_lsn(ptm2_h);
         // SAFETY: second RM recovery must NOT redeliver already-recovered enlistments.
         let st_rm_rec2 = unsafe { transaction::TmRecoverResourceManager(prm2_obj.cast()) };
         if !nt_success(st_rf)
@@ -2672,17 +2674,7 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
             close_ptm2();
             return Err("TmCreateEnlistment (TX_E) failed");
         }
-        let mut lsn_before_err = 0u64;
-        // SAFETY: query `log_offset` after TX_E enlistment.
-        let _ = unsafe {
-            zw::ZwQueryInformationTransactionManager(
-                ptm2_h,
-                4,
-                (&raw mut lsn_before_err).cast(),
-                8,
-                &raw mut rec_ret,
-            )
-        };
+        let (_, lsn_before_err) = query_tm_lsn(ptm2_h);
         let dismount_req = OpenRequest {
             desired_access: 0x8000_0000 | 0x4000_0000 | 0x0010_0000, // GENERIC_READ | GENERIC_WRITE | SYNCHRONIZE
             share_access: 0x7,
@@ -2713,17 +2705,7 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
         COMMIT_DELIVERED.store(0, Ordering::Release);
         let st_commit_err = zw::ZwCommitTransaction(tx_e, 1);
         let commit_delivered = COMMIT_DELIVERED.load(Ordering::Acquire);
-        let mut lsn_after_err = 0u64;
-        // SAFETY: query `log_offset` after failed commit.
-        let _ = unsafe {
-            zw::ZwQueryInformationTransactionManager(
-                ptm2_h,
-                4,
-                (&raw mut lsn_after_err).cast(),
-                8,
-                &raw mut rec_ret,
-            )
-        };
+        let (_, lsn_after_err) = query_tm_lsn(ptm2_h);
         // Record TX_E's enlistment GUID before closing so we can verify
         // polling + async crash recovery on `C:\KTM.BLF`.
         let mut en_e_basic = [0u8; 48];
@@ -2772,17 +2754,7 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
             let _ = zw::ZwClose(ptm3_h);
             return Err("ZwRecoverTransactionManager (ptm3) failed");
         }
-        let mut lsn3_before = 0u64;
-        // SAFETY: query `TransactionManagerRecoveryInformation`.
-        let _ = unsafe {
-            zw::ZwQueryInformationTransactionManager(
-                ptm3_h,
-                4,
-                (&raw mut lsn3_before).cast(),
-                8,
-                &raw mut rec_ret,
-            )
-        };
+        let (_, lsn3_before) = query_tm_lsn(ptm3_h);
         let mut prm3_h = nk_ntabi::ob::Handle::NULL;
         // SAFETY: polling RM (no callbacks registered).
         if !nt_success(unsafe {
@@ -2800,17 +2772,7 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
             return Err("ZwCreateResourceManager (prm3) failed");
         }
         let st_poll_rec = zw::ZwRecoverResourceManager(prm3_h);
-        let mut lsn3_after = 0u64;
-        // SAFETY: query `TransactionManagerRecoveryInformation`.
-        let _ = unsafe {
-            zw::ZwQueryInformationTransactionManager(
-                ptm3_h,
-                4,
-                (&raw mut lsn3_after).cast(),
-                8,
-                &raw mut rec_ret,
-            )
-        };
+        let (_, lsn3_after) = query_tm_lsn(ptm3_h);
         let mut poll_en_h = nk_ntabi::ob::Handle::NULL;
         // SAFETY: polling RM must be able to open the recovered enlistment by GUID.
         let st_open_en = unsafe {
@@ -2898,17 +2860,7 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
             let _ = zw::ZwClose(ptm4_h);
             return Err("ZwRecoverTransactionManager (ptm4) failed");
         }
-        let mut lsn4_before = 0u64;
-        // SAFETY: query `TransactionManagerRecoveryInformation`.
-        let _ = unsafe {
-            zw::ZwQueryInformationTransactionManager(
-                ptm4_h,
-                4,
-                (&raw mut lsn4_before).cast(),
-                8,
-                &raw mut rec_ret,
-            )
-        };
+        let (_, lsn4_before) = query_tm_lsn(ptm4_h);
         let mut prm4_h = nk_ntabi::ob::Handle::NULL;
         // SAFETY: valid kernel pointers.
         if !nt_success(unsafe {
@@ -2947,17 +2899,7 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
         };
         // SAFETY: deliver recovered TX_E to async callback.
         let st_async_rec = unsafe { transaction::TmRecoverResourceManager(prm4_obj.cast()) };
-        let mut lsn4_mid = 0u64;
-        // SAFETY: query `log_offset` right after `STATUS_PENDING` callback returned.
-        let _ = unsafe {
-            zw::ZwQueryInformationTransactionManager(
-                ptm4_h,
-                4,
-                (&raw mut lsn4_mid).cast(),
-                8,
-                &raw mut rec_ret,
-            )
-        };
+        let (_, lsn4_mid) = query_tm_lsn(ptm4_h);
         let saved_en = core::ptr::with_exposed_provenance_mut::<transaction::Enlistment>(
             ASYNC_EN_PTR.load(Ordering::Acquire),
         );
@@ -2970,17 +2912,7 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
         } else {
             nk_ntabi::status::STATUS_UNSUCCESSFUL
         };
-        let mut lsn4_after = 0u64;
-        // SAFETY: query `log_offset` after async `TmRollbackComplete`.
-        let _ = unsafe {
-            zw::ZwQueryInformationTransactionManager(
-                ptm4_h,
-                4,
-                (&raw mut lsn4_after).cast(),
-                8,
-                &raw mut rec_ret,
-            )
-        };
+        let (_, lsn4_after) = query_tm_lsn(ptm4_h);
         // SAFETY: release RM object ref.
         unsafe { object::dereference(prm4_obj.cast()) };
         let _ = zw::ZwClose(prm4_h);
@@ -3030,50 +2962,43 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
             let tx_b1 = [0xB1u8; 16];
             let tx_b2 = [0xB2u8; 16];
 
-            let mut wal_a =
-                nk_transaction::log::encode_record(&nk_transaction::log::Record::Enlist {
+            let recs_a = [
+                nk_transaction::log::Record::Enlist {
                     rm_guid: guid_bytes(&RM_A_GUID),
                     tx_guid: tx_a,
                     en_guid: en_shared,
                     notification_mask: TRANSACTION_NOTIFY_COMMIT | TRANSACTION_NOTIFY_ROLLBACK,
                     recovery_info: b"A".to_vec(),
-                });
-            wal_a.extend_from_slice(&nk_transaction::log::encode_record(
-                &nk_transaction::log::Record::Commit {
+                },
+                nk_transaction::log::Record::Commit {
                     tx_guid: tx_a,
                     virtual_clock: 1,
                 },
-            ));
-
-            let mut wal_b =
-                nk_transaction::log::encode_record(&nk_transaction::log::Record::Enlist {
+            ];
+            let recs_b = [
+                nk_transaction::log::Record::Enlist {
                     rm_guid: guid_bytes(&RM_B_GUID),
                     tx_guid: tx_b1,
                     en_guid: en_first,
                     notification_mask: TRANSACTION_NOTIFY_COMMIT | TRANSACTION_NOTIFY_ROLLBACK,
                     recovery_info: b"B1".to_vec(),
-                });
-            wal_b.extend_from_slice(&nk_transaction::log::encode_record(
-                &nk_transaction::log::Record::Commit {
+                },
+                nk_transaction::log::Record::Commit {
                     tx_guid: tx_b1,
                     virtual_clock: 2,
                 },
-            ));
-            wal_b.extend_from_slice(&nk_transaction::log::encode_record(
-                &nk_transaction::log::Record::Enlist {
+                nk_transaction::log::Record::Enlist {
                     rm_guid: guid_bytes(&RM_B_GUID),
                     tx_guid: tx_b2,
                     en_guid: en_shared,
                     notification_mask: TRANSACTION_NOTIFY_COMMIT | TRANSACTION_NOTIFY_ROLLBACK,
                     recovery_info: b"B2".to_vec(),
                 },
-            ));
-            wal_b.extend_from_slice(&nk_transaction::log::encode_record(
-                &nk_transaction::log::Record::Commit {
+                nk_transaction::log::Record::Commit {
                     tx_guid: tx_b2,
                     virtual_clock: 3,
                 },
-            ));
+            ];
 
             let log_a_w: alloc::vec::Vec<u16> = "\\??\\C:\\KTMA.BLF".encode_utf16().collect();
             let log_b_w: alloc::vec::Vec<u16> = "\\??\\C:\\KTMB.BLF".encode_utf16().collect();
@@ -3087,6 +3012,23 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
                 MaximumLength: (log_b_w.len() * 2) as u16,
                 Buffer: log_b_w.as_ptr().cast_mut(),
             };
+
+            let seed_clfs_wal = |path_w: &[u16],
+                                 recs: &[nk_transaction::log::Record]|
+             -> Result<(), &'static str> {
+                let api = transaction::clfs::ClfsApi::resolve()
+                    .ok_or("partial-fail test: clfs.sys exports unavailable")?;
+                let (log, _, _) = transaction::clfs::ClfsLog::open(api, None, path_w)
+                    .map_err(|_| "partial-fail test: ClfsLog::open failed")?;
+                for rec in recs {
+                    let frame = nk_transaction::log::encode_record(rec);
+                    log.append_bytes(&frame)
+                        .map_err(|_| "partial-fail test: ClfsLog::append_bytes failed")?;
+                }
+                Ok(())
+            };
+            seed_clfs_wal(&log_a_w, &recs_a)?;
+            seed_clfs_wal(&log_b_w, &recs_b)?;
 
             static CB_GOOD: AtomicU32 = AtomicU32::new(0);
             static CB_NULL: AtomicU32 = AtomicU32::new(0);
@@ -3145,47 +3087,6 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
 
             // SAFETY: valid kernel handles and pointers throughout this test scope.
             let check_res: Result<(), &'static str> = unsafe {
-                let write_wal =
-                    |us: &nk_ntabi::io::UNICODE_STRING, data: &[u8]| -> Result<(), &'static str> {
-                        let mut h = nk_ntabi::ob::Handle::NULL;
-                        let mut iosb = nk_ntabi::io::IO_STATUS_BLOCK {
-                            Status: 0,
-                            Information: 0,
-                        };
-                        let mut foa = OBJECT_ATTRIBUTES {
-                            Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
-                            RootDirectory: core::ptr::null_mut(),
-                            ObjectName: core::ptr::from_ref(us).cast_mut(),
-                            Attributes: 0x0240, // OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE
-                            SecurityDescriptor: core::ptr::null_mut(),
-                            SecurityQualityOfService: core::ptr::null_mut(),
-                        };
-                        let st = zw::ZwCreateFile(
-                            &raw mut h,
-                            0x4000_0000 | 0x0010_0000, // GENERIC_WRITE | SYNCHRONIZE
-                            &raw mut foa,
-                            &raw mut iosb,
-                            core::ptr::null_mut(),
-                            0x80,
-                            0x7,
-                            5, // FILE_OVERWRITE_IF
-                            0x20,
-                            core::ptr::null_mut(),
-                            0,
-                        );
-                        if !nt_success(st) {
-                            return Err("partial-fail test: ZwCreateFile WAL failed");
-                        }
-                        let wr = crate::io::file::write_at(h.as_u64(), 0, data);
-                        crate::io::file::flush(h.as_u64()).ok();
-                        let _ = zw::ZwClose(h);
-                        match wr {
-                            Ok(r) if nt_success(r.status) && r.information == data.len() => Ok(()),
-                            _ => Err("partial-fail test: write WAL file failed"),
-                        }
-                    };
-                write_wal(&log_a_us, &wal_a)?;
-                write_wal(&log_b_us, &wal_b)?;
                 let mut tma_h = nk_ntabi::ob::Handle::NULL;
                 let mut rma_h = nk_ntabi::ob::Handle::NULL;
                 let mut tmb_h = nk_ntabi::ob::Handle::NULL;
@@ -3336,6 +3237,312 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
                 }
             };
             check_res?;
+        }
+
+        // 5. Multiplexed BLF interleaving proof: TWO CLFS streams sharing one
+        //    physical BLF (`C:\MIXED.BLF` + `MIXED.cont0`/`MIXED.cont1`):
+        //    - Stream 1: KTM persistent TM on `LOG:\??\C:\MIXED::KTM`
+        //    - Stream 2: independent RM client stream on `LOG:\??\C:\MIXED::RM`
+        //    Interleave writes from both, dismount & remount `C:`, and verify
+        //    both KTM 2PC recovery and exact RM client LSN-ordered replay.
+        {
+            static MUX_RM_GUID: GUID = GUID {
+                Data1: 0x4D55_5831,
+                Data2: 0xCAFE,
+                Data3: 0xBEEF,
+                Data4: [0xA1, 0xB2, 0xC3, 0xD4, 0xE5, 0xF6, 0x07, 0x18],
+            };
+            static MUX_SKIP_COMMIT: AtomicU32 = AtomicU32::new(0);
+            static MUX_REC_COMMIT: AtomicU32 = AtomicU32::new(0);
+            static MUX_REC_ROLLBACK: AtomicU32 = AtomicU32::new(0);
+            static MUX_REC_LEAK: AtomicU32 = AtomicU32::new(0);
+            static MUX_REC_LAST: AtomicU32 = AtomicU32::new(0);
+            MUX_SKIP_COMMIT.store(0, Ordering::Release);
+            MUX_REC_COMMIT.store(0, Ordering::Release);
+            MUX_REC_ROLLBACK.store(0, Ordering::Release);
+            MUX_REC_LEAK.store(0, Ordering::Release);
+            MUX_REC_LAST.store(0, Ordering::Release);
+
+            /// # Safety
+            /// Invoked by KTM during multiplexed 2PC commit/rollback/recovery.
+            unsafe extern "C" fn mux_rm_cb(
+                enlistment: *mut transaction::Enlistment,
+                _rm_ctx: *mut core::ffi::c_void,
+                _tx_ctx: *mut core::ffi::c_void,
+                notification: u32,
+                tm_virtual_clock: *mut i64,
+                arg_len: u32,
+                arg: *mut core::ffi::c_void,
+            ) -> NTSTATUS {
+                if notification == TRANSACTION_NOTIFY_LAST_RECOVER {
+                    if enlistment.is_null() {
+                        MUX_REC_LAST.fetch_add(1, Ordering::AcqRel);
+                    }
+                    return STATUS_SUCCESS;
+                }
+                if !arg.is_null() && arg_len > 0 {
+                    if enlistment.is_null() {
+                        return STATUS_INVALID_PARAMETER;
+                    }
+                    // SAFETY: kernel buffer owned by `TmRecoverResourceManager` for callback duration.
+                    let payload =
+                        unsafe { core::slice::from_raw_parts(arg.cast::<u8>(), arg_len as usize) };
+                    if notification == TRANSACTION_NOTIFY_COMMIT && payload == b"mux-tx1-commit" {
+                        // SAFETY: live materialized recovery enlistment.
+                        if nt_success(unsafe {
+                            transaction::TmCommitComplete(enlistment, tm_virtual_clock)
+                        }) {
+                            MUX_REC_COMMIT.fetch_add(1, Ordering::AcqRel);
+                        }
+                    } else if notification == TRANSACTION_NOTIFY_ROLLBACK
+                        && payload == b"mux-tx2-indoubt"
+                    {
+                        // SAFETY: live materialized recovery enlistment.
+                        if nt_success(unsafe {
+                            transaction::TmRollbackComplete(enlistment, tm_virtual_clock)
+                        }) {
+                            MUX_REC_ROLLBACK.fetch_add(1, Ordering::AcqRel);
+                        }
+                    } else {
+                        MUX_REC_LEAK.fetch_add(1, Ordering::AcqRel);
+                    }
+                    return STATUS_SUCCESS;
+                }
+                // SAFETY: live enlistment object from KTM dispatch.
+                unsafe {
+                    match notification {
+                        TRANSACTION_NOTIFY_PREPREPARE => {
+                            let _ = transaction::TmPrePrepareComplete(enlistment, tm_virtual_clock);
+                        }
+                        TRANSACTION_NOTIFY_PREPARE => {
+                            let _ = transaction::TmPrepareComplete(enlistment, tm_virtual_clock);
+                        }
+                        TRANSACTION_NOTIFY_COMMIT => {
+                            if MUX_SKIP_COMMIT.load(Ordering::Acquire) == 0 {
+                                let _ = transaction::TmCommitComplete(enlistment, tm_virtual_clock);
+                            }
+                        }
+                        TRANSACTION_NOTIFY_ROLLBACK => {
+                            let _ = transaction::TmRollbackComplete(enlistment, tm_virtual_clock);
+                        }
+                        _ => {}
+                    }
+                }
+                STATUS_SUCCESS
+            }
+
+            let api = transaction::clfs::ClfsApi::resolve()
+                .ok_or("mux CLFS test: clfs.sys exports unavailable")?;
+            let mux_ktm_w: alloc::vec::Vec<u16> =
+                "LOG:\\??\\C:\\MIXED::KTM".encode_utf16().collect();
+            let mux_rm_w: alloc::vec::Vec<u16> = "LOG:\\??\\C:\\MIXED::RM".encode_utf16().collect();
+            let mux_ktm_us = nk_ntabi::io::UNICODE_STRING {
+                Length: (mux_ktm_w.len() * 2) as u16,
+                MaximumLength: (mux_ktm_w.len() * 2) as u16,
+                Buffer: mux_ktm_w.as_ptr().cast_mut(),
+            };
+
+            let mut mtm_h = nk_ntabi::ob::Handle::NULL;
+            let mut mrm_h = nk_ntabi::ob::Handle::NULL;
+            let mut mrm_obj = core::ptr::null_mut();
+            let rm_rec1 = b"RM-APP-REC-001:begin";
+            let rm_rec2 = b"RM-APP-REC-002:mid";
+            let rm_rec3 = b"RM-APP-REC-003:end";
+
+            let open_mux_tm_rm = |tm_out: &mut nk_ntabi::ob::Handle,
+                                  rm_out: &mut nk_ntabi::ob::Handle,
+                                  rm_obj_out: &mut *mut c_void|
+             -> bool {
+                // SAFETY: valid kernel pointers and live KTM handles.
+                unsafe {
+                    nt_success(zw::ZwCreateTransactionManager(
+                        tm_out,
+                        ALL_ACCESS,
+                        &raw const oa,
+                        &raw const mux_ktm_us,
+                        0,
+                        0,
+                    )) && nt_success(zw::ZwRecoverTransactionManager(*tm_out))
+                        && nt_success(zw::ZwCreateResourceManager(
+                            rm_out,
+                            ALL_ACCESS,
+                            *tm_out,
+                            &raw const MUX_RM_GUID,
+                            &raw const oa,
+                            0,
+                            core::ptr::null(),
+                        ))
+                        && nt_success(handle::ObReferenceObjectByHandle(
+                            *rm_out,
+                            0,
+                            &raw const object::RM_TYPE,
+                            0,
+                            rm_obj_out,
+                            core::ptr::null_mut(),
+                        ))
+                        && nt_success(transaction::TmEnableCallbacks(
+                            (*rm_obj_out).cast(),
+                            Some(mux_rm_cb),
+                            core::ptr::null_mut(),
+                        ))
+                        && nt_success(transaction::TmRecoverResourceManager((*rm_obj_out).cast()))
+                }
+            };
+
+            let (rm_stream, _, _) = transaction::clfs::ClfsLog::open(api, None, &mux_rm_w)
+                .map_err(|_| "mux CLFS test: open MIXED::RM stream failed")?;
+            if !open_mux_tm_rm(&mut mtm_h, &mut mrm_h, &mut mrm_obj) {
+                return Err("mux CLFS test: KTM TM/RM setup failed");
+            }
+            let make_mux_tx =
+                |payload: &[u8]| -> Result<(nk_ntabi::ob::Handle, *mut c_void), &'static str> {
+                    let mut txh = nk_ntabi::ob::Handle::NULL;
+                    let mut tx_obj = core::ptr::null_mut();
+                    let mut enh = core::ptr::null_mut();
+                    // SAFETY: valid kernel handles and pointers for KTM enlist + recovery info.
+                    let ok = unsafe {
+                        let got = nt_success(zw::ZwCreateTransaction(
+                            &raw mut txh,
+                            ALL_ACCESS,
+                            &raw const oa,
+                            core::ptr::null(),
+                            mtm_h,
+                            0,
+                            0,
+                            0,
+                            core::ptr::null(),
+                            core::ptr::null(),
+                        )) && nt_success(handle::ObReferenceObjectByHandle(
+                            txh,
+                            0,
+                            &raw const object::TX_TYPE,
+                            0,
+                            &raw mut tx_obj,
+                            core::ptr::null_mut(),
+                        )) && nt_success(transaction::TmCreateEnlistment(
+                            &raw mut enh,
+                            0,
+                            ALL_ACCESS,
+                            &raw const oa,
+                            mrm_obj.cast(),
+                            tx_obj.cast(),
+                            0,
+                            FULL_MASK,
+                            core::ptr::null_mut(),
+                        )) && nt_success(zw::ZwSetInformationEnlistment(
+                            nk_ntabi::ob::Handle::from_raw(enh),
+                            1,
+                            payload.as_ptr().cast(),
+                            payload.len() as u32,
+                        ));
+                        if !tx_obj.is_null() {
+                            object::dereference(tx_obj.cast());
+                        }
+                        got
+                    };
+                    if !ok {
+                        return Err("mux CLFS test: create/enlist TX failed");
+                    }
+                    Ok((txh, enh))
+                };
+
+            // Interleave RM client record 1 -> KTM TX1 (committed, unforgotten) ->
+            // RM client record 2 -> KTM TX2 (in-doubt) -> RM client record 3 ->
+            // KTM TX3 (committed + forgotten).
+            let lsn1 = rm_stream
+                .append_bytes(rm_rec1)
+                .map_err(|_| "mux CLFS test: RM append #1 failed")?;
+            MUX_SKIP_COMMIT.store(1, Ordering::Release);
+            let (tx1, en1) = make_mux_tx(b"mux-tx1-commit")?;
+            let _ = zw::ZwCommitTransaction(tx1, 0);
+
+            let lsn2 = rm_stream
+                .append_bytes(rm_rec2)
+                .map_err(|_| "mux CLFS test: RM append #2 failed")?;
+            let (tx2, en2) = make_mux_tx(b"mux-tx2-indoubt")?;
+
+            let lsn3 = rm_stream
+                .append_bytes(rm_rec3)
+                .map_err(|_| "mux CLFS test: RM append #3 failed")?;
+            MUX_SKIP_COMMIT.store(0, Ordering::Release);
+            let (tx3, en3) = make_mux_tx(b"mux-tx3-done")?;
+            let st_t3 = zw::ZwCommitTransaction(tx3, 1);
+
+            // Close all pre-crash handles for both multiplexed streams.
+            drop(rm_stream);
+            let _ = zw::ZwClose(nk_ntabi::ob::Handle::from_raw(en3));
+            let _ = zw::ZwClose(tx3);
+            let _ = zw::ZwClose(nk_ntabi::ob::Handle::from_raw(en2));
+            let _ = zw::ZwClose(tx2);
+            let _ = zw::ZwClose(nk_ntabi::ob::Handle::from_raw(en1));
+            let _ = zw::ZwClose(tx1);
+            // SAFETY: release RM object ref obtained above.
+            unsafe { object::dereference(mrm_obj.cast()) };
+            let _ = zw::ZwClose(mrm_h);
+            let _ = zw::ZwClose(mtm_h);
+            if !nt_success(st_t3) || !(lsn1 < lsn2 && lsn2 < lsn3) {
+                return Err("mux CLFS test: interleaved commit or LSN ordering failed");
+            }
+
+            // Dismount and remount `C:` before multiplexed recovery.
+            let mux_dm_req = OpenRequest {
+                desired_access: 0x8000_0000 | 0x4000_0000 | 0x0010_0000,
+                share_access: 0x7,
+                disposition: 1,
+                create_options: 0x20,
+                ..OpenRequest::new("\\??\\C:")
+            };
+            let (mux_vol_h, _) = file::open(&mux_dm_req)
+                .map_err(|_| "mux CLFS test: open C: for dismount failed")?;
+            file::flush(mux_vol_h).ok();
+            let mux_dm = file::fs_control(mux_vol_h, 0x0009_0020, &[], &mut []);
+            file::close(mux_vol_h);
+            if !matches!(mux_dm, Ok(r) if nt_success(r.status)) {
+                return Err("mux CLFS test: C: dismount failed");
+            }
+
+            // Re-open BOTH streams after remount and verify independent recovery.
+            MUX_REC_COMMIT.store(0, Ordering::Release);
+            MUX_REC_ROLLBACK.store(0, Ordering::Release);
+            MUX_REC_LEAK.store(0, Ordering::Release);
+            MUX_REC_LAST.store(0, Ordering::Release);
+
+            let mut mtm2_h = nk_ntabi::ob::Handle::NULL;
+            let mut mrm2_h = nk_ntabi::ob::Handle::NULL;
+            let mut mrm2_obj = core::ptr::null_mut();
+            let ktm_rec_ok = open_mux_tm_rm(&mut mtm2_h, &mut mrm2_h, &mut mrm2_obj);
+            if !mrm2_obj.is_null() {
+                // SAFETY: release RM object ref obtained by `open_mux_tm_rm`.
+                unsafe { object::dereference(mrm2_obj.cast()) };
+            }
+            if !mrm2_h.is_null() {
+                let _ = zw::ZwClose(mrm2_h);
+            }
+            if !mtm2_h.is_null() {
+                let _ = zw::ZwClose(mtm2_h);
+            }
+            if !ktm_rec_ok
+                || MUX_REC_COMMIT.load(Ordering::Acquire) != 1
+                || MUX_REC_ROLLBACK.load(Ordering::Acquire) != 1
+                || MUX_REC_LEAK.load(Ordering::Acquire) != 0
+                || MUX_REC_LAST.load(Ordering::Acquire) != 1
+            {
+                return Err("mux CLFS test: KTM stream recovery mismatch");
+            }
+
+            let (rm_stream2, _, _) = transaction::clfs::ClfsLog::open(api, None, &mux_rm_w)
+                .map_err(|_| "mux CLFS test: reopen MIXED::RM stream failed")?;
+            let (rm_records, _, _) = rm_stream2
+                .read_all_records()
+                .map_err(|_| "mux CLFS test: read MIXED::RM records failed")?;
+            drop(rm_stream2);
+            if rm_records.len() != 3
+                || rm_records[0].as_slice() != rm_rec1
+                || rm_records[1].as_slice() != rm_rec2
+                || rm_records[2].as_slice() != rm_rec3
+            {
+                return Err("mux CLFS test: RM stream records mismatch after remount");
+            }
         }
 
         // Set/Query TransactionPropertiesInformation and unsupported class rejection.
