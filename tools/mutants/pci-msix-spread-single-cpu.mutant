@@ -3,5 +3,5 @@
 scenario: x86_64-pci-bridge-msix
 fails: pci.bridge_msix
 file: kernel/hal/interrupt.rs
-replace:                 let processor = nk_hal::interrupt::target(allowed, base_seed.wrapping_add(i))
-with:                 let processor = nk_hal::interrupt::target(allowed, base_seed)
+replace:                     target_in_set(&allowed, base_seed.wrapping_add(i)).unwrap_or(fallback);
+with:                     target_in_set(&allowed, base_seed).unwrap_or(fallback);

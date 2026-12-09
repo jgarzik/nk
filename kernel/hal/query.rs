@@ -9,7 +9,7 @@
 use super::platform;
 use crate::arch::InterruptVectors;
 use crate::kcore::smp;
-use nk_hal::interrupt::message_routable;
+use nk_hal::interrupt::message_routable_in_group;
 use nk_ntabi::interrupt::{
     HAL_MESSAGE_KIND_MESSAGE, HAL_MESSAGE_ROUTING, HAL_MESSAGE_ROUTING_REQUEST,
     HAL_ROUTING_MESSAGE, HAL_ROUTING_REQUEST,
@@ -69,12 +69,12 @@ pub(crate) unsafe extern "C" fn HalGetMessageRoutingInfo(
 ) -> NTSTATUS {
     // SAFETY: `request` is a readable `HAL_MESSAGE_ROUTING_REQUEST` per `HalGetMessageRoutingInfo`'s contract.
     let req = unsafe { request.read_unaligned() };
-    if !message_routable(
+    let group_online = smp::online_group(req.Target.Group);
+    if !message_routable_in_group(
         req.Kind,
         req.Target.Mask as u64,
-        req.Target.Group,
         req.DestinationMode,
-        smp::online(),
+        group_online,
     ) {
         return STATUS_INVALID_PARAMETER;
     }
@@ -168,12 +168,15 @@ pub(crate) fn test() -> Result<(), &'static str> {
         return Err("a processor there is not has an identifier");
     }
 
+    let (last_group, last_num) = smp::topology()
+        .number_from_index(processors - 1)
+        .ok_or("last processor missing from topology")?;
     let mut request = HAL_MESSAGE_ROUTING_REQUEST {
         Kind: HAL_MESSAGE_KIND_MESSAGE,
         Unread: [0; 3],
         Target: nk_ntabi::interrupt::GROUP_AFFINITY {
-            Mask: 1 << (processors - 1),
-            Group: 0,
+            Mask: 1usize << last_num,
+            Group: last_group,
             Reserved: [0; 3],
         },
         DestinationMode: nk_hal::interrupt::DESTINATION_PHYSICAL,
@@ -208,17 +211,19 @@ pub(crate) fn test() -> Result<(), &'static str> {
         }
     }
     request.Kind = nk_ntabi::interrupt::HAL_MESSAGE_KIND_REQUEST;
-    request.Target.Mask = crate::rt::usize_from_u64(smp::online());
+    request.Target.Group = 0;
+    request.Target.Mask = crate::rt::usize_from_u64(smp::online_group(0));
     if route(&request, &mut routing) != STATUS_SUCCESS
         || (routing[2], routing[20]) != (HAL_ROUTING_REQUEST, 1)
     {
-        return Err("a request for every processor was not answered with its mode");
+        return Err("a request for every processor in group 0 was not answered with its mode");
     }
     let before = routing;
     request.DestinationMode = 2;
     let logical = route(&request, &mut routing);
     request.DestinationMode = 1;
-    request.Target.Mask = 1usize.checked_shl(processors).unwrap_or(0);
+    let g0_size = u32::from(smp::topology().group_size(0));
+    request.Target.Mask = 1usize.checked_shl(g0_size).unwrap_or(0);
     let absent = route(&request, &mut routing);
     if (logical, absent) != (STATUS_INVALID_PARAMETER, STATUS_INVALID_PARAMETER)
         || routing != before

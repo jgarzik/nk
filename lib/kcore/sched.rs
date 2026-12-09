@@ -3,6 +3,8 @@
 //! on. The kernel supplies the facts (the thread's priority, which
 //! processors are idle) and acts on the answers.
 
+use crate::topology::{CpuSet, GroupAffinity, GroupTopology};
+
 /// Why the running thread is calling the dispatcher.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Leaving {
@@ -258,6 +260,110 @@ pub fn place_preemptive(
 /// idle one among `allowed`, other than `me`.
 pub fn idle_to_wake(allowed: u64, me: usize, idling: impl Fn(usize) -> bool) -> Option<usize> {
     processors(allowed).find(|&n| n != me && idling(n))
+}
+
+/// Multi-group [`KeSetSystemGroupAffinityThread`]: validate `given` and
+/// `reserved` against `topo`/`online`, returning the clamped [`GroupAffinity`]
+/// (`None` if `reserved != [0; 3]`, `group` is out of range, or no online
+/// processor in `group` is named).
+pub fn system_group_affinity(
+    given: GroupAffinity,
+    reserved: [u16; 3],
+    topo: &GroupTopology,
+    online: &CpuSet,
+) -> Option<GroupAffinity> {
+    if reserved != [0; 3] || given.group >= topo.group_count() {
+        return None;
+    }
+    let clamped = topo.clamp_group_affinity(given, online);
+    (!clamped.is_empty()).then_some(clamped)
+}
+
+/// Multi-group outcome of [`KeRevertToUserGroupAffinityThread`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GroupRevert {
+    /// Leave the thread's affinity unchanged.
+    Nothing,
+    /// Restore the thread's own `UserAffinity` and `UserIdealProcessor`,
+    /// clearing `SystemAffinityActive`.
+    ToUser,
+    /// Stay in system affinity with this clamped [`GroupAffinity`].
+    To(GroupAffinity),
+}
+
+/// Multi-group [`KeRevertToUserGroupAffinityThread`] decision.
+pub fn revert_group_affinity(
+    active: bool,
+    given: GroupAffinity,
+    reserved: [u16; 3],
+    topo: &GroupTopology,
+    online: &CpuSet,
+) -> GroupRevert {
+    if !active || reserved != [0; 3] {
+        GroupRevert::Nothing
+    } else if given.mask == 0 {
+        GroupRevert::ToUser
+    } else {
+        system_group_affinity(given, reserved, topo, online)
+            .map_or(GroupRevert::Nothing, GroupRevert::To)
+    }
+}
+
+/// Multi-group ideal processor within flat [`CpuSet`] `allowed`: keeps `ideal`
+/// if present, otherwise picks the highest processor in `allowed` (matching
+/// Windows).
+pub fn ideal_within_set(allowed: &CpuSet, ideal: usize) -> usize {
+    if allowed.contains(ideal) {
+        ideal
+    } else {
+        allowed.last().unwrap_or(0)
+    }
+}
+
+/// Multi-group ideal processor for a new thread, round-robined across `allowed`.
+pub fn ideal_processor_set(allowed: &CpuSet, turn: u32) -> Option<usize> {
+    let count = allowed.count();
+    let idx = turn.checked_rem(count)?;
+    allowed.iter().nth(idx as usize)
+}
+
+/// Multi-group preemptive processor placement across flat [`CpuSet`] `allowed`.
+pub fn place_preemptive_set(
+    allowed: &CpuSet,
+    ideal: usize,
+    priority: u8,
+    cpu_state: impl Fn(usize) -> (bool, u8),
+) -> usize {
+    let (ideal_idle, ideal_prio) = cpu_state(ideal);
+    if ideal_idle {
+        return ideal;
+    }
+    let mut best_busy: Option<(usize, u8)> = None;
+    for n in allowed.iter() {
+        if n == ideal {
+            continue;
+        }
+        let (idle, p) = cpu_state(n);
+        if idle {
+            return n;
+        }
+        if p < priority && best_busy.is_none_or(|(_, bp)| p < bp) {
+            best_busy = Some((n, p));
+        }
+    }
+    if ideal_prio < priority {
+        return ideal;
+    }
+    best_busy.map_or(ideal, |(cpu, _)| cpu)
+}
+
+/// Multi-group idle processor to wake among `allowed`, other than `me`.
+pub fn idle_to_wake_set(
+    allowed: &CpuSet,
+    me: usize,
+    idling: impl Fn(usize) -> bool,
+) -> Option<usize> {
+    allowed.iter().find(|&n| n != me && idling(n))
 }
 
 /// The order in which processor `me`, with nothing to run, looks at the
@@ -567,5 +673,47 @@ mod tests {
         assert_eq!(place_preemptive(0b1111, 0, 2, |c| (false, prios[c])), 0);
         // Idle CPU still beats busy lower-priority CPUs.
         assert_eq!(place_preemptive(0b1111, 0, 15, |c| (c == 3, prios[c])), 3);
+    }
+
+    #[test]
+    fn multi_group_affinity_and_placement_span_over_64_cpus() {
+        // 68 CPUs with groupsize=64 -> 2 groups of 34 CPUs each (0..34, 34..68).
+        let topo = GroupTopology::new(68, 64);
+        let online = CpuSet::all_up_to(68);
+        let g1_mask = (1u64 << 34) - 1;
+        assert_eq!(
+            system_group_affinity(GroupAffinity::new(1, u64::MAX), [0; 3], &topo, &online),
+            Some(GroupAffinity::new(1, g1_mask))
+        );
+        assert_eq!(
+            system_group_affinity(GroupAffinity::new(2, 1), [0; 3], &topo, &online),
+            None
+        );
+        assert_eq!(
+            system_group_affinity(GroupAffinity::new(1, 1), [1, 0, 0], &topo, &online),
+            None
+        );
+        assert_eq!(
+            revert_group_affinity(true, GroupAffinity::new(1, 0), [0; 3], &topo, &online),
+            GroupRevert::ToUser
+        );
+        assert_eq!(
+            revert_group_affinity(true, GroupAffinity::new(1, 0b101), [0; 3], &topo, &online),
+            GroupRevert::To(GroupAffinity::new(1, 0b101))
+        );
+        // High CPUs in group 1 (flat 64..68): Group 1 indices 30..34.
+        let high_ga = GroupAffinity::new(1, 0b1111u64 << 30);
+        let high_set = topo.expand_group_affinity(high_ga);
+        assert_eq!(high_set.first(), Some(64));
+        assert_eq!(high_set.last(), Some(67));
+        assert_eq!(ideal_within_set(&high_set, 0), 67);
+        assert_eq!(ideal_within_set(&high_set, 65), 65);
+        assert_eq!(ideal_processor_set(&high_set, 0), Some(64));
+        assert_eq!(ideal_processor_set(&high_set, 3), Some(67));
+        assert_eq!(
+            place_preemptive_set(&high_set, 64, 10, |c| (c == 66, 12)),
+            66
+        );
+        assert_eq!(idle_to_wake_set(&high_set, 64, |c| c == 67), Some(67));
     }
 }

@@ -1092,19 +1092,20 @@ pub(super) fn affinity_test() -> Result<u64, &'static str> {
         }
     }
     let before = count();
-    let processors = crate::kcore::smp::online_count();
+    let g0_mask = crate::kcore::smp::online_group(0);
+    let g0_count = g0_mask.count_ones() as usize;
     WRONG.store(0, Ordering::Relaxed);
     SPINS[0].store(0, Ordering::Relaxed);
-    // Two threads per processor, each allowed only there, and two
+    // Two threads per group-0 processor, each allowed only there, and two
     // allowed on the last pair only.
-    let pair = 0b11u64 << processors.saturating_sub(2) & crate::kcore::smp::online();
-    for n in 0..processors {
+    let pair = 0b11u64 << g0_count.saturating_sub(2) & g0_mask;
+    for n in 0..g0_count {
         create(body, 1 << n, NORMAL_PRIORITY, 1 << n)?;
         create(body, 1 << n, NORMAL_PRIORITY, 1 << n)?;
     }
     create(body, pair as usize, NORMAL_PRIORITY, pair)?;
     create(body, pair as usize, NORMAL_PRIORITY, pair)?;
-    if create(body, 0, NORMAL_PRIORITY, 1 << 63).is_ok() {
+    if g0_count < 64 && create(body, 0, NORMAL_PRIORITY, 1 << 63).is_ok() {
         return Err("a thread was created for a processor that does not exist");
     }
     settle(before);
@@ -1115,23 +1116,23 @@ pub(super) fn affinity_test() -> Result<u64, &'static str> {
 }
 
 /// A thread that sets its system affinity is on a processor of it when
-/// the call returns, for every processor, and stays there; the call
-/// says what system affinity it had; at `DISPATCH_LEVEL` the move waits
-/// for the IRQL to come down; reverting goes back by the same steps to
-/// the thread's own affinity; an affinity of no processor changes
-/// none. Returns the processors the thread was moved to.
+/// the call returns, for every processor across all active groups, and stays
+/// there; the call says what system affinity it had; at `DISPATCH_LEVEL` the
+/// move waits for the IRQL to come down; reverting goes back by the same steps
+/// to the thread's own affinity; an affinity of no processor changes none.
+/// Returns the processors the thread was moved to.
 pub(super) fn system_affinity_test() -> Result<u32, &'static str> {
-    fn group_0(mask: u64) -> GROUP_AFFINITY {
+    fn ga(group: u16, mask: u64) -> GROUP_AFFINITY {
         GROUP_AFFINITY {
             Mask: mask as usize,
-            Group: 0,
+            Group: group,
             Reserved: [0; 3],
         }
     }
-    /// Set the calling thread's system affinity to `mask`: what the
+    /// Set the calling thread's system affinity to `(group, mask)`: what the
     /// call left in the caller's mask, and the previous affinity.
-    fn set(mask: u64) -> (u64, GROUP_AFFINITY) {
-        let mut affinity = group_0(mask);
+    fn set(group: u16, mask: u64) -> (u64, GROUP_AFFINITY) {
+        let mut affinity = ga(group, mask);
         let mut previous = GROUP_AFFINITY {
             Mask: 0x5A5A,
             Group: 9,
@@ -1146,68 +1147,82 @@ pub(super) fn system_affinity_test() -> Result<u32, &'static str> {
         unsafe { KeRevertToUserGroupAffinityThread(&raw mut previous) };
     }
     let cur = CurrentThread::current();
-    let affinity = || {
-        cur.atomic_u64(layout::field::AFFINITY)
-            .load(Ordering::Acquire)
-    };
     let active =
         || cur.misc_flags().load(Ordering::Acquire) & layout::MISC_FLAG_SYSTEM_AFFINITY_ACTIVE != 0;
-    let processors = crate::kcore::smp::online_count() as u32;
-    let online = crate::kcore::smp::online();
-    let own = affinity();
+    let topo = crate::kcore::smp::topology();
+    let processors = crate::kcore::smp::online_count_u32();
+    let own = cur.affinity();
     if active() {
         return Err("the thread is in system affinity before it set one");
     }
 
+    let mut prev_expected = ga(0, 0);
     for target in 0..processors {
+        let (group, num) = topo
+            .number_from_index(target)
+            .ok_or("target processor missing from topology")?;
+        let group_online = crate::kcore::smp::online_group(group);
         // With a processor that does not run, which is cut from the
         // caller's mask.
-        let absent = !online & 1 << 63;
-        let (left, previous) = set(1 << target | absent);
-        if pcr::current_processor() != target {
+        let absent = !group_online & (1u64 << 63);
+        let bit = 1u64 << num;
+        let (left, previous) = set(group, bit | absent);
+        let info = pcr::current_group_info();
+        if pcr::current_processor() != target
+            || u16::from(info.group) != group
+            || info.group_index != num
+            || info.group_set_member != bit
+        {
             return Err(
                 "a thread was not on a processor of its new affinity when the call returned",
             );
         }
-        if left != 1 << target || affinity() != 1 << target || !active() {
+        if left != bit || cur.affinity().to_abi() != ga(group, bit) || !active() {
             return Err("the affinity set is not the running processors asked for");
         }
-        let expected = if target == 0 { 0 } else { 1 << (target - 1) };
-        if previous != group_0(expected) {
+        if previous != prev_expected {
             return Err("the previous affinity is not the system affinity the thread had");
         }
         yield_now();
         if pcr::current_processor() != target {
             return Err("a thread left the processor of its system affinity");
         }
+        prev_expected = ga(group, bit);
     }
     let last = processors - 1;
+    let (last_group, last_num) = topo
+        .number_from_index(last)
+        .ok_or("last processor missing from topology")?;
+    let last_ga = ga(last_group, 1u64 << last_num);
 
     // No such processors: nothing changes.
-    let mut refused = group_0(1);
-    refused.Group = 1;
-    let mut previous = group_0(0);
+    let mut refused = ga(topo.group_count(), 1);
+    let mut previous = ga(0, 0);
     // SAFETY: both are locals.
     unsafe { KeSetSystemGroupAffinityThread(&raw mut refused, &raw mut previous) };
-    let (_, none) = if online == u64::MAX {
-        (0, group_0(1 << last))
+    let last_group_online = crate::kcore::smp::online_group(last_group);
+    let (_, none) = if last_group_online == u64::MAX {
+        (0, last_ga)
     } else {
-        set(!online)
+        set(last_group, !last_group_online)
     };
-    if previous != group_0(1 << last)
-        || none != group_0(1 << last)
-        || affinity() != 1 << last
+    if previous != last_ga
+        || none != last_ga
+        || cur.affinity().to_abi() != last_ga
         || pcr::current_processor() != last
     {
-        return Err("an affinity of no running processor of group 0 changed the thread's");
+        return Err("an affinity of no running processor changed the thread's");
     }
 
     if processors > 1 {
         // At DISPATCH_LEVEL the thread stays where it is until the IRQL
         // comes down.
         let other = last - 1;
+        let (other_group, other_num) = topo
+            .number_from_index(other)
+            .ok_or("other processor missing from topology")?;
         let during = irql::at(irql::DISPATCH_LEVEL, || {
-            let _ = set(1 << other);
+            let _ = set(other_group, 1u64 << other_num);
             pcr::current_processor()
         });
         // The move is made by an interrupt this lowering lets in.
@@ -1218,26 +1233,31 @@ pub(super) fn system_affinity_test() -> Result<u32, &'static str> {
             return Err("a move asked for at DISPATCH_LEVEL was not made when the IRQL came down");
         }
         // Back to the system affinity before that one.
-        revert(group_0(1 << last));
-        if pcr::current_processor() != last || affinity() != 1 << last || !active() {
+        revert(last_ga);
+        if pcr::current_processor() != last || cur.affinity().to_abi() != last_ga || !active() {
             return Err("reverting to a system affinity did not move the thread to it");
         }
     }
 
     // A reserved field: nothing. Then the thread's own affinity.
-    let mut bad = group_0(0);
+    let mut bad = ga(0, 0);
     bad.Reserved[2] = 1;
     revert(bad);
-    if affinity() != 1 << last || !active() {
+    if cur.affinity().to_abi() != last_ga || !active() {
         return Err("a revert with a reserved field set changed the affinity");
     }
-    revert(group_0(0));
-    if affinity() != own || active() || own & 1 << pcr::current_processor() == 0 {
+    revert(ga(0, 0));
+    let after_info = pcr::current_group_info();
+    if cur.affinity() != own
+        || active()
+        || u16::from(after_info.group) != own.group
+        || (own.mask & after_info.group_set_member) == 0
+    {
         return Err("reverting did not put the thread back on its own affinity");
     }
     // Not in system affinity: a revert changes nothing.
-    revert(group_0(online));
-    if affinity() != own || active() {
+    revert(ga(0, crate::kcore::smp::online_group(0)));
+    if cur.affinity() != own || active() {
         return Err("a revert changed the affinity of a thread not in system affinity");
     }
     Ok(processors)

@@ -24,6 +24,7 @@
 use crate::arch::{self, InterruptVectors};
 use crate::kcore::{self, Rank, SpinLock};
 pub(crate) use nk_hal::interrupt::{Line, Polarity, Trigger};
+use nk_kcore::topology::{CpuSet, GroupAffinity};
 use nk_ntabi::interrupt::{INTERRUPT_CONNECTION_CONTROLLER_INPUT, INTERRUPT_VECTOR_DATA};
 use nk_ntabi::status::{
     NTSTATUS, STATUS_INSUFFICIENT_RESOURCES, STATUS_INVALID_PARAMETER, STATUS_NO_SUCH_DEVICE,
@@ -60,8 +61,8 @@ pub(crate) struct Translated {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Info {
     pub level: u8,
-    /// The processor the interrupt is sent to.
-    pub processor: u8,
+    /// The flat system processor index the interrupt is sent to.
+    pub processor: u16,
     /// The line, or `None` for a message.
     pub line: Option<Line>,
 }
@@ -128,10 +129,29 @@ fn spread(vector: u32) -> u32 {
     vector / 16 + vector % 16
 }
 
+/// Pick one allowed flat processor from `allowed` using `seed`.
+fn target_in_set(allowed: &CpuSet, seed: u32) -> Option<u16> {
+    let count = allowed.count();
+    if count == 0 {
+        return None;
+    }
+    let idx = (seed % count) as usize;
+    allowed
+        .iter()
+        .nth(idx)
+        .and_then(|cpu| u16::try_from(cpu).ok())
+}
+
 /// Give an interrupt source a vector, an IRQL and a processor among
-/// those `affinity` allows. A line that already has a vector keeps it:
-/// devices that share a line share the vector. The line stays masked
-/// until an interrupt object is connected. Undone by [`release`].
+/// those `affinity` allows in Group 0 (legacy single-group mask wrapper).
+pub(crate) fn translate(raw: Raw, affinity: u64) -> Result<Translated, NTSTATUS> {
+    translate_group(raw, GroupAffinity::new(0, affinity))
+}
+
+/// Give an interrupt source a vector, an IRQL and a processor among
+/// those `affinity` allows in any active processor group. A line that already
+/// has a vector keeps it: devices that share a line share the vector. The line
+/// stays masked until an interrupt object is connected. Undone by [`release`].
 ///
 /// - `STATUS_INVALID_PARAMETER`: no running processor is allowed; the
 ///   line already has a vector and signals differently; a message
@@ -139,13 +159,21 @@ fn spread(vector: u32) -> u32 {
 /// - `STATUS_NO_SUCH_DEVICE`: no interrupt controller has such a line.
 /// - `STATUS_NOT_SUPPORTED`: messages, where NK cannot deliver them.
 /// - `STATUS_INSUFFICIENT_RESOURCES`: no vector is free.
-pub(crate) fn translate(raw: Raw, affinity: u64) -> Result<Translated, NTSTATUS> {
-    let allowed = affinity & kcore::smp::online();
+pub(crate) fn translate_group(raw: Raw, affinity: GroupAffinity) -> Result<Translated, NTSTATUS> {
+    let topo = kcore::smp::topology();
+    let online = kcore::smp::online_set();
+    let clamped = topo.clamp_group_affinity(affinity, &online);
+    let allowed = topo.expand_group_affinity(clamped);
     let mut state = STATE.lock();
-    let translated = |vector: u32, info: Info| Translated {
-        level: info.level,
-        vector,
-        affinity: 1 << info.processor,
+    let translated = |vector: u32, info: Info| {
+        let in_group = topo
+            .number_from_index(u32::from(info.processor))
+            .map_or(0, |(_, idx)| idx);
+        Translated {
+            level: info.level,
+            vector,
+            affinity: 1u64 << in_group,
+        }
     };
     match raw {
         Raw::Line(line) => {
@@ -166,7 +194,7 @@ pub(crate) fn translate(raw: Raw, affinity: u64) -> Result<Translated, NTSTATUS>
                 .vectors
                 .line(line.gsi)
                 .ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
-            let Some(processor) = nk_hal::interrupt::target(allowed, spread(vector)) else {
+            let Some(processor) = target_in_set(&allowed, spread(vector)) else {
                 state.vectors.release(vector, 1);
                 return Err(STATUS_INVALID_PARAMETER);
             };
@@ -199,7 +227,7 @@ pub(crate) fn translate(raw: Raw, affinity: u64) -> Result<Translated, NTSTATUS>
             if !count.is_power_of_two() || count > 16 {
                 return Err(STATUS_INVALID_PARAMETER);
             }
-            let Some(processor) = nk_hal::interrupt::target(allowed, 0) else {
+            let Some(processor) = target_in_set(&allowed, 0) else {
                 return Err(STATUS_INVALID_PARAMETER);
             };
             // Whether a message can be composed at all, for any vector.
@@ -210,7 +238,7 @@ pub(crate) fn translate(raw: Raw, affinity: u64) -> Result<Translated, NTSTATUS>
                 .vectors
                 .messages(count)
                 .ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
-            let processor = nk_hal::interrupt::target(allowed, spread(first)).unwrap_or(processor);
+            let processor = target_in_set(&allowed, spread(first)).unwrap_or(processor);
             let info = Info {
                 level,
                 processor,
@@ -231,7 +259,7 @@ pub(crate) fn translate(raw: Raw, affinity: u64) -> Result<Translated, NTSTATUS>
             if count == 0 {
                 return Err(STATUS_INVALID_PARAMETER);
             }
-            let Some(fallback) = nk_hal::interrupt::target(allowed, 0) else {
+            let Some(fallback) = target_in_set(&allowed, 0) else {
                 return Err(STATUS_INVALID_PARAMETER);
             };
             if arch::interrupt_message(0, usize::from(fallback)).is_none() {
@@ -261,8 +289,8 @@ pub(crate) fn translate(raw: Raw, affinity: u64) -> Result<Translated, NTSTATUS>
                 } else {
                     arch::InterruptVectors::device_irql(vector)
                 };
-                let processor = nk_hal::interrupt::target(allowed, base_seed.wrapping_add(i))
-                    .unwrap_or(fallback);
+                let processor =
+                    target_in_set(&allowed, base_seed.wrapping_add(i)).unwrap_or(fallback);
                 let info = Info {
                     level,
                     processor,
@@ -354,10 +382,13 @@ pub(crate) fn assign_line(
     line: Line,
     vector: u32,
     level: u8,
-    affinity: u64,
+    affinity: GroupAffinity,
 ) -> Result<(), NTSTATUS> {
-    let allowed = affinity & kcore::smp::online();
-    let Some(processor) = nk_hal::interrupt::target(allowed, spread(vector)) else {
+    let topo = kcore::smp::topology();
+    let online = kcore::smp::online_set();
+    let clamped = topo.clamp_group_affinity(affinity, &online);
+    let allowed = topo.expand_group_affinity(clamped);
+    let Some(processor) = target_in_set(&allowed, spread(vector)) else {
         return Err(STATUS_INVALID_PARAMETER);
     };
     let mut state = STATE.lock();
@@ -466,10 +497,7 @@ pub(crate) unsafe extern "C" fn HalAddInterruptRemapping(
         else {
             return STATUS_INVALID_PARAMETER;
         };
-        if data.TargetProcessors.Group != 0 {
-            return STATUS_INVALID_PARAMETER;
-        }
-        let affinity = data.TargetProcessors.Mask as u64;
+        let affinity = GroupAffinity::from_abi(data.TargetProcessors);
         if let Err(status) = assign_line(line, data.Vector, data.Irql, affinity) {
             return status;
         }

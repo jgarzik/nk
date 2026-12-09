@@ -683,19 +683,37 @@ pub(crate) fn set_information_thread(
                 return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
             }
             let cpu = information.read::<u32>()?;
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "online CPU count is at most 64"
-            )]
-            let online = crate::kcore::smp::online_count() as u32;
-            if cpu >= online && cpu != 64 {
-                return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
-            }
             with_thread::<thread::ThreadSetInformation>(rq, thread_handle, |thread| {
-                if cpu < online {
-                    let _ = thread.set_ideal_processor(cpu);
+                let topo = crate::kcore::smp::topology();
+                let group = thread.affinity().group;
+                let max_in_group = u32::from(topo.group_size(group));
+                if cpu == 64 {
+                    return STATUS_SUCCESS;
                 }
+                let Ok(num) = u8::try_from(cpu) else {
+                    return STATUS_INVALID_PARAMETER;
+                };
+                if cpu >= max_in_group {
+                    return STATUS_INVALID_PARAMETER;
+                }
+                let flat = topo.index_from_number(group, num, 0);
+                if flat == nk_kcore::topology::INVALID_INDEX {
+                    return STATUS_INVALID_PARAMETER;
+                }
+                let _ = thread.set_ideal_processor(flat);
                 STATUS_SUCCESS
+            })
+        }
+        ThreadSet::GroupInformation => {
+            if length as usize != size_of::<nk_ntabi::interrupt::GROUP_AFFINITY>() {
+                return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
+            }
+            let ga = information.read::<nk_ntabi::interrupt::GROUP_AFFINITY>()?;
+            with_thread::<thread::ThreadSetInformation>(rq, thread_handle, |thread| {
+                match thread.set_group_affinity(ga) {
+                    Ok(()) => STATUS_SUCCESS,
+                    Err(st) => st,
+                }
             })
         }
         ThreadSet::IdealProcessorEx => {
@@ -704,17 +722,16 @@ pub(crate) fn set_information_thread(
             }
             let raw = information.read::<[u8; 4]>()?;
             let group = u16::from_le_bytes([raw[0], raw[1]]);
-            let cpu = u32::from(raw[2]);
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "online CPU count is at most 64"
-            )]
-            let online = crate::kcore::smp::online_count() as u32;
-            if group != 0 || cpu >= online {
+            let cpu = raw[2];
+            let reserved = raw[3];
+            let flat = crate::kcore::smp::topology().index_from_number(group, cpu, reserved);
+            if flat == nk_kcore::topology::INVALID_INDEX
+                || !crate::kcore::smp::is_online(flat as usize)
+            {
                 return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
             }
             with_thread::<thread::ThreadSetInformation>(rq, thread_handle, |thread| {
-                let _ = thread.set_ideal_processor(cpu);
+                let _ = thread.set_ideal_processor(flat);
                 STATUS_SUCCESS
             })
         }

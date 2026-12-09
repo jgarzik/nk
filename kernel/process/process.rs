@@ -94,6 +94,9 @@ pub(crate) struct Process {
     /// Monotonic, never-reused process creation sequence number (used by
     /// `OBJ_EXCLUSIVE` ownership checks so PID reuse cannot spoof ownership).
     seq: u64,
+    /// Primary Windows processor group assigned at creation (`0` for System;
+    /// round-robined across active groups for user processes).
+    primary_group: u16,
     /// Atomic `session_id + 1` (`0` = no session, `1` = Session 0, `2` = Session 1, ...),
     /// kept in sync with `EPROCESS.Session` so `PsGetProcessSessionId{,Ex}` are
     /// wait-free, callable at any IRQL, and immune to `Session` reclamation races.
@@ -127,6 +130,19 @@ const _: () = {
 };
 
 impl Process {
+    /// Primary processor group assigned to this process (`0..active_group_count`).
+    #[inline]
+    pub(crate) fn primary_group(&self) -> u16 {
+        self.primary_group
+    }
+
+    /// Default [`nk_kcore::topology::GroupAffinity`] for threads created in this process.
+    #[inline]
+    pub(crate) fn primary_group_affinity(&self) -> nk_kcore::topology::GroupAffinity {
+        let g = self.primary_group;
+        nk_kcore::topology::GroupAffinity::new(g, crate::kcore::smp::online_group(g))
+    }
+
     /// Take an owned [`object::ObRef<Process>`] on this live `Process`.
     #[inline]
     pub(crate) fn to_ref(&self) -> object::ObRef<Process> {
@@ -798,6 +814,7 @@ pub(crate) fn init(time: u64, winpe: bool) -> Result<(), &'static str> {
             user: nk_kcore::BootOnce::new(),
             win32_callout_state: core::sync::atomic::AtomicU8::new(0),
             seq,
+            primary_group: 0,
             session_id_plus_one: core::sync::atomic::AtomicU32::new(0),
             exit_rundown: crate::executive::rundown::Rundown::new(),
             config: crate::kcore::SpinLock::new(
@@ -886,6 +903,8 @@ pub(crate) fn create_minimal_unpublished(
     let pid = new_id();
     let now = crate::kcore::time::system_time();
     let seq = NEXT_PROCESS_SEQ.fetch_add(1, Ordering::Relaxed);
+    let groups = u64::from(crate::kcore::smp::active_group_count()).max(1);
+    let primary_group = u16::try_from(seq.saturating_sub(1) % groups).unwrap_or(0);
     let held = object::create_in_place(object::InitPinned::infallible(
         Process {
             object: object::Opaque::zeroed(),
@@ -893,6 +912,7 @@ pub(crate) fn create_minimal_unpublished(
             user: nk_kcore::BootOnce::new(),
             win32_callout_state: core::sync::atomic::AtomicU8::new(0),
             seq,
+            primary_group,
             session_id_plus_one: core::sync::atomic::AtomicU32::new(0),
             exit_rundown: crate::executive::rundown::Rundown::new(),
             config: crate::kcore::SpinLock::new(

@@ -3253,7 +3253,7 @@ fn ke_sync_audit() -> Result<(), &'static str> {
         push_later,
         (&raw const push_ctx).addr(),
         thread::NORMAL_PRIORITY,
-        smp::online(),
+        smp::online_group(0),
     )
     .map_err(|_| "failed to spawn queue pusher thread")?;
     let inf_timeout: i64 = i64::MIN;

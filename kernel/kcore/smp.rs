@@ -99,11 +99,6 @@ pub(crate) fn online_group(group: u16) -> u64 {
     topology().group_affinity(group, &online_set())
 }
 
-/// The mask of running processors in group 0 (legacy single-group view).
-pub(crate) fn online() -> u64 {
-    online_group(0)
-}
-
 pub(crate) fn online_count() -> usize {
     online_set().count() as usize
 }

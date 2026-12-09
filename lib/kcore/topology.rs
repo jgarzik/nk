@@ -160,6 +160,20 @@ impl CpuSet {
         None
     }
 
+    /// Highest flat processor index in this set, if non-empty.
+    #[inline]
+    pub const fn last(&self) -> Option<usize> {
+        let mut i = MAXIMUM_GROUPS;
+        while i > 0 {
+            i -= 1;
+            let w = self.0[i];
+            if w != 0 {
+                return Some(i * 64 + (63 - w.leading_zeros() as usize));
+            }
+        }
+        None
+    }
+
     /// Set union (`self | other`).
     #[inline]
     pub const fn union(self, other: Self) -> Self {
