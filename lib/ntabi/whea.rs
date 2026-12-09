@@ -4,8 +4,28 @@
 //!
 //! Every structure here is packed to one byte, as `whea.h`'s are.
 
+use crate::driver_fn::DriverFn;
 use crate::ex::GUID;
+use crate::status::NTSTATUS;
 use core::ffi::c_void;
+
+/// `WHEA_ERROR_SOURCE_INITIALIZE_DEVICE_DRIVER`:
+/// `NTSTATUS Initialize(PVOID Context, ULONG ErrorSourceId)`.
+pub type WheaDeviceDriverInitFn = unsafe extern "C" fn(*mut c_void, u32) -> NTSTATUS;
+
+/// `WHEA_ERROR_SOURCE_UNINITIALIZE_DEVICE_DRIVER` / `WHEA_ERROR_SOURCE_UNINITIALIZE`:
+/// `VOID Uninitialize(PVOID Context)`.
+pub type WheaUninitFn = unsafe extern "C" fn(*mut c_void);
+
+/// `WHEA_ERROR_SOURCE_CORRECT`:
+/// `NTSTATUS Correct(PWHEA_ERROR_SOURCE_DESCRIPTOR, PULONG)`.
+pub type WheaCorrectFn =
+    unsafe extern "C" fn(*mut WHEA_ERROR_SOURCE_DESCRIPTOR, *mut u32) -> NTSTATUS;
+
+/// `WHEA_ERROR_SOURCE_INITIALIZE`:
+/// `NTSTATUS Initialize(ULONG Phase, PWHEA_ERROR_SOURCE_DESCRIPTOR, PVOID Context)`.
+pub type WheaSourceInitFn =
+    unsafe extern "C" fn(u32, *mut WHEA_ERROR_SOURCE_DESCRIPTOR, *mut c_void) -> NTSTATUS;
 
 /// `WHEA_ERROR_SOURCE_TYPE`: what kind of source a descriptor is of.
 pub const WHEA_ERR_SRC_TYPE_MCE: u32 = 0;
@@ -35,8 +55,8 @@ pub struct WHEA_ERROR_SOURCE_CONFIGURATION_DEVICE_DRIVER_V1 {
     pub SourceGuid: GUID,
     pub LogTag: u16,
     pub Reserved: [u8; 6],
-    pub Initialize: *mut c_void,
-    pub Uninitialize: *mut c_void,
+    pub Initialize: DriverFn<WheaDeviceDriverInitFn>,
+    pub Uninitialize: DriverFn<WheaUninitFn>,
 }
 
 /// [`WHEA_ERROR_SOURCE_CONFIGURATION_DEVICE_DRIVER`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/ns-ntddk-_whea_error_source_configuration_device_driver):
@@ -48,8 +68,8 @@ pub struct WHEA_ERROR_SOURCE_CONFIGURATION_DEVICE_DRIVER {
     pub SourceGuid: GUID,
     pub LogTag: u16,
     pub Reserved: [u8; 6],
-    pub Initialize: *mut c_void,
-    pub Uninitialize: *mut c_void,
+    pub Initialize: DriverFn<WheaDeviceDriverInitFn>,
+    pub Uninitialize: DriverFn<WheaUninitFn>,
     pub MaxSectionDataLength: u32,
     pub MaxSectionsPerReport: u32,
     pub CreatorId: GUID,
@@ -61,9 +81,9 @@ pub struct WHEA_ERROR_SOURCE_CONFIGURATION_DEVICE_DRIVER {
 #[repr(C, packed)]
 #[derive(Clone, Copy)]
 pub struct WHEA_ERROR_SOURCE_CONFIGURATION_DD {
-    pub Initialize: *mut c_void,
-    pub Uninitialize: *mut c_void,
-    pub Correct: *mut c_void,
+    pub Initialize: DriverFn<WheaDeviceDriverInitFn>,
+    pub Uninitialize: DriverFn<WheaUninitFn>,
+    pub Correct: DriverFn<WheaCorrectFn>,
 }
 
 /// `WHEA_DEVICE_DRIVER_DESCRIPTOR`: the part of a descriptor that is
@@ -169,11 +189,11 @@ const _: () = {
 #[derive(Clone, Copy)]
 pub struct WHEA_ERROR_SOURCE_CONFIGURATION {
     pub Flags: u32,
-    pub Correct: *mut c_void,
-    pub Initialize: *mut c_void,
+    pub Correct: DriverFn<WheaCorrectFn>,
+    pub Initialize: DriverFn<WheaSourceInitFn>,
     pub CreateRecord: *mut c_void,
     pub Recover: *mut c_void,
-    pub Uninitialize: *mut c_void,
+    pub Uninitialize: DriverFn<WheaUninitFn>,
     pub Reserved: *mut c_void,
 }
 
