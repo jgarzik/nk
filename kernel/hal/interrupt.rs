@@ -24,6 +24,7 @@
 use crate::arch::{self, InterruptVectors};
 use crate::kcore::{self, Rank, SpinLock};
 pub(crate) use nk_hal::interrupt::{Line, Polarity, Trigger};
+use nk_hal::iommu::PciBdf;
 use nk_kcore::topology::{CpuSet, GroupAffinity};
 use nk_ntabi::interrupt::{INTERRUPT_CONNECTION_CONTROLLER_INPUT, INTERRUPT_VECTOR_DATA};
 use nk_ntabi::status::{
@@ -78,6 +79,12 @@ struct Entry {
     users: u32,
     /// Whether the line is unmasked: an interrupt object is connected.
     enabled: bool,
+    /// Allocated Intel VT-d IRTE handle for this vector when interrupt
+    /// remapping is active.
+    irte_handle: Option<u16>,
+    /// Pre-composed VT-d remappable MSI/MSI-X `(address, data)` when interrupt
+    /// remapping is active for a message vector.
+    msi_message: Option<Message>,
 }
 
 const VECTORS: usize = 1024;
@@ -144,8 +151,20 @@ fn target_in_set(allowed: &CpuSet, seed: u32) -> Option<u16> {
 
 /// Give an interrupt source a vector, an IRQL and a processor among
 /// those `affinity` allows in Group 0 (legacy single-group mask wrapper).
+#[allow(dead_code)]
 pub(crate) fn translate(raw: Raw, affinity: u64) -> Result<Translated, NTSTATUS> {
-    translate_group(raw, GroupAffinity::new(0, affinity))
+    translate_group_for_device(raw, GroupAffinity::new(0, affinity), None)
+}
+
+/// Like [`translate`], associating the allocated interrupt(s) with PCI device
+/// `device` so VT-d Interrupt Remapping enforces strict Requester-ID (`SVT=1`)
+/// validation on MSI/MSI-X delivery.
+pub(crate) fn translate_for_device(
+    raw: Raw,
+    affinity: u64,
+    device: Option<PciBdf>,
+) -> Result<Translated, NTSTATUS> {
+    translate_group_for_device(raw, GroupAffinity::new(0, affinity), device)
 }
 
 /// Give an interrupt source a vector, an IRQL and a processor among
@@ -159,193 +178,323 @@ pub(crate) fn translate(raw: Raw, affinity: u64) -> Result<Translated, NTSTATUS>
 /// - `STATUS_NO_SUCH_DEVICE`: no interrupt controller has such a line.
 /// - `STATUS_NOT_SUPPORTED`: messages, where NK cannot deliver them.
 /// - `STATUS_INSUFFICIENT_RESOURCES`: no vector is free.
+#[allow(dead_code)]
 pub(crate) fn translate_group(raw: Raw, affinity: GroupAffinity) -> Result<Translated, NTSTATUS> {
+    translate_group_for_device(raw, affinity, None)
+}
+
+/// Like [`translate_group`], optionally binding MSI/MSI-X IRTEs to PCI device `device`.
+pub(crate) fn translate_group_for_device(
+    raw: Raw,
+    affinity: GroupAffinity,
+    device: Option<PciBdf>,
+) -> Result<Translated, NTSTATUS> {
     let topo = kcore::smp::topology();
     let online = kcore::smp::online_set();
     let clamped = topo.clamp_group_affinity(affinity, &online);
     let allowed = topo.expand_group_affinity(clamped);
-    let mut state = STATE.lock();
-    let translated = |vector: u32, info: Info| {
-        let in_group = topo
-            .number_from_index(u32::from(info.processor))
-            .map_or(0, |(_, idx)| idx);
-        Translated {
-            level: info.level,
-            vector,
-            affinity: 1u64 << in_group,
-        }
-    };
-    match raw {
-        Raw::Line(line) => {
-            let existing = state.entries.iter_mut().enumerate().find_map(|(v, e)| {
-                let entry = e
-                    .as_mut()
-                    .filter(|e| e.info.line.is_some_and(|l| l.gsi == line.gsi))?;
-                Some((u32::try_from(v).ok()?, entry))
-            });
-            if let Some((vector, entry)) = existing {
-                if entry.info.line != Some(line) {
-                    return Err(STATUS_INVALID_PARAMETER);
+    // Lock order: `Rank::Iommu` (56) strictly outer to `Rank::InterruptRouting` (219).
+    crate::hal::iommu::with_ir(|mut ir| {
+        let mut state = STATE.lock();
+        let translated = |vector: u32, info: Info| {
+            let in_group = topo
+                .number_from_index(u32::from(info.processor))
+                .map_or(0, |(_, idx)| idx);
+            Translated {
+                level: info.level,
+                vector,
+                affinity: 1u64 << in_group,
+            }
+        };
+        match raw {
+            Raw::Line(line) => {
+                let existing = state.entries.iter_mut().enumerate().find_map(|(v, e)| {
+                    let entry = e
+                        .as_mut()
+                        .filter(|e| e.info.line.is_some_and(|l| l.gsi == line.gsi))?;
+                    Some((u32::try_from(v).ok()?, entry))
+                });
+                if let Some((vector, entry)) = existing {
+                    if entry.info.line != Some(line) {
+                        return Err(STATUS_INVALID_PARAMETER);
+                    }
+                    entry.users += 1;
+                    return Ok(translated(vector, entry.info));
                 }
-                entry.users += 1;
-                return Ok(translated(vector, entry.info));
-            }
-            let (vector, level) = state
-                .vectors
-                .line(line.gsi)
-                .ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
-            let Some(processor) = target_in_set(&allowed, spread(vector)) else {
-                state.vectors.release(vector, 1);
-                return Err(STATUS_INVALID_PARAMETER);
-            };
-            if !state
-                .controller
-                .line_route(line, vector, level, usize::from(processor))
-            {
-                state.vectors.release(vector, 1);
-                return Err(STATUS_NO_SUCH_DEVICE);
-            }
-            let info = Info {
-                level,
-                processor,
-                line: Some(line),
-            };
-            state.entries[vector as usize] = Some(Entry {
-                info,
-                first: vector,
-                count: 1,
-                users: 1,
-                enabled: false,
-            });
-            Ok(translated(vector, info))
-        }
-        Raw::Messages(count) => {
-            // Classic PCI MSI requires a power-of-two aligned vector block
-            // (1..=16) because hardware ORs the message index into the low
-            // bits of `MessageData`. Arbitrary non-power-of-two counts belong
-            // to MSI-X (`Raw::MessagesSpread`).
-            if !count.is_power_of_two() || count > 16 {
-                return Err(STATUS_INVALID_PARAMETER);
-            }
-            let Some(processor) = target_in_set(&allowed, 0) else {
-                return Err(STATUS_INVALID_PARAMETER);
-            };
-            // Whether a message can be composed at all, for any vector.
-            if arch::interrupt_message(0, usize::from(processor)).is_none() {
-                return Err(STATUS_NOT_SUPPORTED);
-            }
-            let (first, level) = state
-                .vectors
-                .messages(count)
-                .ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
-            let processor = target_in_set(&allowed, spread(first)).unwrap_or(processor);
-            let info = Info {
-                level,
-                processor,
-                line: None,
-            };
-            for vector in first..first + count {
+                let (vector, level) = state
+                    .vectors
+                    .line(line.gsi)
+                    .ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
+                let Some(processor) = target_in_set(&allowed, spread(vector)) else {
+                    state.vectors.release(vector, 1);
+                    return Err(STATUS_INVALID_PARAMETER);
+                };
+                let irte_handle = if let Some(ir_handle) = ir.as_deref_mut() {
+                    let Some(ioapic_id) =
+                        arch::line_controller_ioapic_id(&state.controller, line.gsi)
+                    else {
+                        state.vectors.release(vector, 1);
+                        return Err(STATUS_NO_SUCH_DEVICE);
+                    };
+                    let (Some(apic_id), Ok(vec_u8)) = (
+                        arch::processor_apic_id(usize::from(processor)),
+                        u8::try_from(vector),
+                    ) else {
+                        state.vectors.release(vector, 1);
+                        return Err(STATUS_INVALID_PARAMETER);
+                    };
+                    let Some(handle) = ir_handle.alloc_ioapic(
+                        ioapic_id,
+                        vec_u8,
+                        apic_id,
+                        line.trigger == Trigger::Level,
+                    ) else {
+                        state.vectors.release(vector, 1);
+                        return Err(STATUS_INSUFFICIENT_RESOURCES);
+                    };
+                    Some(handle)
+                } else {
+                    None
+                };
+                if !arch::line_controller_route(
+                    &mut state.controller,
+                    line,
+                    vector,
+                    level,
+                    usize::from(processor),
+                    irte_handle,
+                ) {
+                    if let (Some(handle), Some(ir_handle)) = (irte_handle, ir.as_deref_mut()) {
+                        ir_handle.free(handle);
+                    }
+                    state.vectors.release(vector, 1);
+                    return Err(STATUS_NO_SUCH_DEVICE);
+                }
+                let info = Info {
+                    level,
+                    processor,
+                    line: Some(line),
+                };
                 state.entries[vector as usize] = Some(Entry {
                     info,
-                    first,
-                    count,
+                    first: vector,
+                    count: 1,
                     users: 1,
                     enabled: false,
+                    irte_handle,
+                    msi_message: None,
                 });
+                Ok(translated(vector, info))
             }
-            Ok(translated(first, info))
-        }
-        Raw::MessagesSpread(count) => {
-            if count == 0 {
-                return Err(STATUS_INVALID_PARAMETER);
-            }
-            let Some(fallback) = target_in_set(&allowed, 0) else {
-                return Err(STATUS_INVALID_PARAMETER);
-            };
-            if arch::interrupt_message(0, usize::from(fallback)).is_none() {
-                return Err(STATUS_NOT_SUPPORTED);
-            }
-            let (first, first_level) = if count.is_power_of_two() && count <= 16 {
-                state
+            Raw::Messages(count) => {
+                // Classic PCI MSI requires a power-of-two aligned vector block
+                // (1..=16) because hardware ORs the message index into the low
+                // bits of `MessageData`. Arbitrary non-power-of-two counts belong
+                // to MSI-X (`Raw::MessagesSpread`).
+                if !count.is_power_of_two() || count > 16 {
+                    return Err(STATUS_INVALID_PARAMETER);
+                }
+                let Some(processor) = target_in_set(&allowed, 0) else {
+                    return Err(STATUS_INVALID_PARAMETER);
+                };
+                // Whether a message can be composed at all, for any vector.
+                let msg_supported = if ir.is_some() {
+                    arch::interrupt_message_remappable(0, false, 0).is_some()
+                        && arch::processor_apic_id(usize::from(processor)).is_some()
+                } else {
+                    arch::interrupt_message(0, usize::from(processor)).is_some()
+                };
+                if !msg_supported {
+                    return Err(STATUS_NOT_SUPPORTED);
+                }
+                let (first, level) = state
                     .vectors
                     .messages(count)
-                    .ok_or(STATUS_INSUFFICIENT_RESOURCES)?
-            } else {
-                state
-                    .vectors
-                    .messages_contiguous(count)
-                    .ok_or(STATUS_INSUFFICIENT_RESOURCES)?
-            };
-            let base_seed = spread(first);
-            let mut first_info = Info {
-                level: first_level,
-                processor: fallback,
-                line: None,
-            };
-            for i in 0..count {
-                let vector = first + i;
-                let level = if i == 0 {
-                    first_level
-                } else {
-                    arch::InterruptVectors::device_irql(vector)
-                };
-                let processor =
-                    target_in_set(&allowed, base_seed.wrapping_add(i)).unwrap_or(fallback);
+                    .ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
+                let processor = target_in_set(&allowed, spread(first)).unwrap_or(processor);
                 let info = Info {
                     level,
                     processor,
                     line: None,
                 };
-                if i == 0 {
-                    first_info = info;
+                let base_irte = if let Some(ir_handle) = ir.as_deref_mut() {
+                    let (Some(apic_id), Ok(first_u8)) = (
+                        arch::processor_apic_id(usize::from(processor)),
+                        u8::try_from(first),
+                    ) else {
+                        state.vectors.release(first, count);
+                        return Err(STATUS_INVALID_PARAMETER);
+                    };
+                    let Some(base) =
+                        ir_handle.alloc_msi_block(device, first_u8, count as usize, apic_id)
+                    else {
+                        state.vectors.release(first, count);
+                        return Err(STATUS_INSUFFICIENT_RESOURCES);
+                    };
+                    Some(base)
+                } else {
+                    None
+                };
+                for i in 0..count {
+                    let vector = first + i;
+                    let (irte_handle, msi_message) = if let Some(base) = base_irte {
+                        let Ok(i_u16) = u16::try_from(i) else {
+                            continue;
+                        };
+                        let handle = base + i_u16;
+                        let shv = count > 1;
+                        let msg_handle = if shv { base } else { handle };
+                        let subhandle = if shv { i_u16 } else { 0 };
+                        let msg = arch::interrupt_message_remappable(msg_handle, shv, subhandle)
+                            .map(|(address, data)| Message { address, data });
+                        (Some(handle), msg)
+                    } else {
+                        (None, None)
+                    };
+                    state.entries[vector as usize] = Some(Entry {
+                        info,
+                        first,
+                        count,
+                        users: 1,
+                        enabled: false,
+                        irte_handle,
+                        msi_message,
+                    });
                 }
-                state.entries[vector as usize] = Some(Entry {
-                    info,
-                    first,
-                    count,
-                    users: 1,
-                    enabled: false,
-                });
+                Ok(translated(first, info))
             }
-            Ok(translated(first, first_info))
+            Raw::MessagesSpread(count) => {
+                if count == 0 {
+                    return Err(STATUS_INVALID_PARAMETER);
+                }
+                let Some(fallback) = target_in_set(&allowed, 0) else {
+                    return Err(STATUS_INVALID_PARAMETER);
+                };
+                let msg_supported = if ir.is_some() {
+                    arch::interrupt_message_remappable(0, false, 0).is_some()
+                        && arch::processor_apic_id(usize::from(fallback)).is_some()
+                } else {
+                    arch::interrupt_message(0, usize::from(fallback)).is_some()
+                };
+                if !msg_supported {
+                    return Err(STATUS_NOT_SUPPORTED);
+                }
+                let (first, first_level) = if count.is_power_of_two() && count <= 16 {
+                    state
+                        .vectors
+                        .messages(count)
+                        .ok_or(STATUS_INSUFFICIENT_RESOURCES)?
+                } else {
+                    state
+                        .vectors
+                        .messages_contiguous(count)
+                        .ok_or(STATUS_INSUFFICIENT_RESOURCES)?
+                };
+                let base_seed = spread(first);
+                let mut first_info = Info {
+                    level: first_level,
+                    processor: fallback,
+                    line: None,
+                };
+                for i in 0..count {
+                    let vector = first + i;
+                    let level = if i == 0 {
+                        first_level
+                    } else {
+                        arch::InterruptVectors::device_irql(vector)
+                    };
+                    let processor =
+                        target_in_set(&allowed, base_seed.wrapping_add(i)).unwrap_or(fallback);
+                    let info = Info {
+                        level,
+                        processor,
+                        line: None,
+                    };
+                    if i == 0 {
+                        first_info = info;
+                    }
+                    let (irte_handle, msi_message) = if let Some(ir_handle) = ir.as_deref_mut() {
+                        let allocated = arch::processor_apic_id(usize::from(processor))
+                            .zip(u8::try_from(vector).ok())
+                            .and_then(|(apic_id, vec_u8)| {
+                                ir_handle.alloc_msi(device, vec_u8, apic_id)
+                            })
+                            .and_then(|handle| {
+                                arch::interrupt_message_remappable(handle, false, 0)
+                                    .map(|(address, data)| (handle, Message { address, data }))
+                            });
+                        let Some((handle, msg)) = allocated else {
+                            for prev in first..vector {
+                                if let Some(h) = state.entries[prev as usize]
+                                    .take()
+                                    .and_then(|e| e.irte_handle)
+                                {
+                                    ir_handle.free(h);
+                                }
+                            }
+                            state.vectors.release(first, count);
+                            return Err(STATUS_INSUFFICIENT_RESOURCES);
+                        };
+                        (Some(handle), Some(msg))
+                    } else {
+                        (None, None)
+                    };
+                    state.entries[vector as usize] = Some(Entry {
+                        info,
+                        first,
+                        count,
+                        users: 1,
+                        enabled: false,
+                        irte_handle,
+                        msi_message,
+                    });
+                }
+                Ok(translated(first, first_info))
+            }
         }
-    }
+    })
 }
 
 /// Undo one [`translate`] that returned `vector`. When the last is
 /// undone the vector is free again, and a line masked.
 pub(crate) fn release(vector: u32) {
-    let mut state = STATE.lock();
-    let vector = state.current(vector);
-    let Some(entry) = state
-        .entries
-        .get_mut(vector as usize)
-        .and_then(Option::as_mut)
-    else {
-        return;
-    };
-    let (first, count) = (entry.first, entry.count);
-    let Some(Some(head)) = state.entries.get_mut(first as usize) else {
-        return;
-    };
-    head.users -= 1;
-    if head.users != 0 {
-        return;
-    }
-    if let Some(line) = head.info.line {
-        state.controller.line_enable(line.gsi, false);
-    }
-    for v in first..first + count {
-        state.entries[v as usize] = None;
-    }
-    state.vectors.release(first, count);
-    // The vectors its translations named before the arbiter moved it.
-    for at in 0..MOVED {
-        if let Some((old, _)) = state.moved[at].filter(|moved| moved.1 == first) {
-            state.vectors.release(old, 1);
-            state.moved[at] = None;
+    crate::hal::iommu::with_ir(|mut ir| {
+        let mut state = STATE.lock();
+        let vector = state.current(vector);
+        let Some(entry) = state
+            .entries
+            .get_mut(vector as usize)
+            .and_then(Option::as_mut)
+        else {
+            return;
+        };
+        let (first, count) = (entry.first, entry.count);
+        let Some(Some(head)) = state.entries.get_mut(first as usize) else {
+            return;
+        };
+        head.users -= 1;
+        if head.users != 0 {
+            return;
         }
-    }
+        if let Some(line) = head.info.line {
+            state.controller.line_enable(line.gsi, false);
+        }
+        for v in first..first + count {
+            if let Some(handle) = state.entries[v as usize].take().and_then(|e| e.irte_handle)
+                && let Some(ir_handle) = ir.as_deref_mut()
+            {
+                ir_handle.free(handle);
+            }
+        }
+        state.vectors.release(first, count);
+        // The vectors its translations named before the arbiter moved it.
+        for at in 0..MOVED {
+            if let Some((old, _)) = state.moved[at].filter(|moved| moved.1 == first) {
+                state.vectors.release(old, 1);
+                state.moved[at] = None;
+            }
+        }
+    });
 }
 
 /// Where the interrupt translated as `vector` arrives now, and what is
@@ -391,63 +540,100 @@ pub(crate) fn assign_line(
     let Some(processor) = target_in_set(&allowed, spread(vector)) else {
         return Err(STATUS_INVALID_PARAMETER);
     };
-    let mut state = STATE.lock();
-    let existing = state.entries.iter().enumerate().find_map(|(v, e)| {
-        let entry = e
-            .as_ref()
-            .filter(|e| e.info.line.is_some_and(|l| l.gsi == line.gsi))?;
-        Some((u32::try_from(v).ok()?, *entry))
-    });
-    let mut slot = None;
-    if let Some((at, entry)) = existing {
-        if at == vector {
-            return if entry.info.line == Some(line) && entry.info.level == level {
-                Ok(())
-            } else {
-                Err(STATUS_INVALID_PARAMETER)
-            };
+    crate::hal::iommu::with_ir(|mut ir| {
+        let mut state = STATE.lock();
+        let existing = state.entries.iter().enumerate().find_map(|(v, e)| {
+            let entry = e
+                .as_ref()
+                .filter(|e| e.info.line.is_some_and(|l| l.gsi == line.gsi))?;
+            Some((u32::try_from(v).ok()?, *entry))
+        });
+        let mut slot = None;
+        if let Some((at, entry)) = existing {
+            if at == vector {
+                return if entry.info.line == Some(line) && entry.info.level == level {
+                    Ok(())
+                } else {
+                    Err(STATUS_INVALID_PARAMETER)
+                };
+            }
+            slot = state.moved.iter().position(Option::is_none);
+            if entry.enabled || slot.is_none() {
+                return Err(STATUS_UNSUCCESSFUL);
+            }
         }
-        slot = state.moved.iter().position(Option::is_none);
-        if entry.enabled || slot.is_none() {
+        if vector as usize >= VECTORS {
             return Err(STATUS_UNSUCCESSFUL);
         }
-    }
-    if vector as usize >= VECTORS {
-        return Err(STATUS_UNSUCCESSFUL);
-    }
-    match state.vectors.claim(vector, line.gsi) {
-        None => return Err(STATUS_UNSUCCESSFUL),
-        Some(own) if own != level => {
-            state.vectors.release(vector, 1);
-            return Err(STATUS_INVALID_PARAMETER);
+        match state.vectors.claim(vector, line.gsi) {
+            None => return Err(STATUS_UNSUCCESSFUL),
+            Some(own) if own != level => {
+                state.vectors.release(vector, 1);
+                return Err(STATUS_INVALID_PARAMETER);
+            }
+            Some(_) => {}
         }
-        Some(_) => {}
-    }
-    if !state
-        .controller
-        .line_route(line, vector, level, usize::from(processor))
-    {
-        state.vectors.release(vector, 1);
-        return Err(STATUS_NO_SUCH_DEVICE);
-    }
-    let mut users = 1;
-    if let (Some((at, entry)), Some(slot)) = (existing, slot) {
-        state.entries[at as usize] = None;
-        state.moved[slot] = Some((at, vector));
-        users = entry.users;
-    }
-    state.entries[vector as usize] = Some(Entry {
-        info: Info {
+        let irte_handle = if let Some(ir_handle) = ir.as_deref_mut() {
+            let Some(ioapic_id) = arch::line_controller_ioapic_id(&state.controller, line.gsi)
+            else {
+                state.vectors.release(vector, 1);
+                return Err(STATUS_NO_SUCH_DEVICE);
+            };
+            let (Some(apic_id), Ok(vec_u8)) = (
+                arch::processor_apic_id(usize::from(processor)),
+                u8::try_from(vector),
+            ) else {
+                state.vectors.release(vector, 1);
+                return Err(STATUS_INVALID_PARAMETER);
+            };
+            let Some(handle) =
+                ir_handle.alloc_ioapic(ioapic_id, vec_u8, apic_id, line.trigger == Trigger::Level)
+            else {
+                state.vectors.release(vector, 1);
+                return Err(STATUS_INSUFFICIENT_RESOURCES);
+            };
+            Some(handle)
+        } else {
+            None
+        };
+        if !arch::line_controller_route(
+            &mut state.controller,
+            line,
+            vector,
             level,
-            processor,
-            line: Some(line),
-        },
-        first: vector,
-        count: 1,
-        users,
-        enabled: false,
-    });
-    Ok(())
+            usize::from(processor),
+            irte_handle,
+        ) {
+            if let (Some(handle), Some(ir_handle)) = (irte_handle, ir.as_deref_mut()) {
+                ir_handle.free(handle);
+            }
+            state.vectors.release(vector, 1);
+            return Err(STATUS_NO_SUCH_DEVICE);
+        }
+        let mut users = 1;
+        if let (Some((at, entry)), Some(slot)) = (existing, slot) {
+            if let (Some(old_handle), Some(ir_handle)) = (entry.irte_handle, ir) {
+                ir_handle.free(old_handle);
+            }
+            state.entries[at as usize] = None;
+            state.moved[slot] = Some((at, vector));
+            users = entry.users;
+        }
+        state.entries[vector as usize] = Some(Entry {
+            info: Info {
+                level,
+                processor,
+                line: Some(line),
+            },
+            first: vector,
+            count: 1,
+            users,
+            enabled: false,
+            irte_handle,
+            msi_message: None,
+        });
+        Ok(())
+    })
 }
 
 /// `HalPrivateDispatchTable.HalAddInterruptRemapping`: the interrupt
@@ -532,8 +718,17 @@ pub(crate) struct Message {
 /// The message for `vector`, one a translation of messages gave out.
 /// The bus driver programs it into the device.
 pub(crate) fn message(vector: u32) -> Option<Message> {
-    let info = info(vector).filter(|i| i.line.is_none())?;
-    arch::interrupt_message(vector, usize::from(info.processor))
+    let entry = {
+        let state = STATE.lock();
+        *state.entries.get(vector as usize)?.as_ref()?
+    };
+    if entry.info.line.is_some() {
+        return None;
+    }
+    if let Some(remapped) = entry.msi_message {
+        return Some(remapped);
+    }
+    arch::interrupt_message(vector, usize::from(entry.info.processor))
         .map(|(address, data)| Message { address, data })
 }
 

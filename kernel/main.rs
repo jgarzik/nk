@@ -199,10 +199,10 @@ extern "C" fn on_kernel_stack(info: &'static BootInfo) -> ! {
         test::abort("hal.platform", format_args!("{why}"));
     }
     hal::pci::init();
-    hal::iommu::init(info);
     if let Err(why) = arch::interrupts_init() {
         test::abort("hal.interrupts", format_args!("{why}"));
     }
+    hal::iommu::init(info);
     // Threads are objects: the object manager comes first, followed by
     // subsystem-owned ObjectType procedure registrations.
     object::object::init(executive::entropy::random_u64());

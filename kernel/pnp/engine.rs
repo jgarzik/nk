@@ -1543,7 +1543,8 @@ fn finalize_given(
             None
         };
         let spread = assignment.spread_interrupts.contains(&idx);
-        match translate_interrupt(partial, pci_irq, spread) {
+        let pci_bdf = node::pci_bdf_for_pdo(found.pdo());
+        match translate_interrupt(partial, pci_irq, spread, pci_bdf) {
             Ok((resources, partials, vector)) => {
                 given.interrupts.extend(resources);
                 given.vectors.push(vector);
@@ -1751,6 +1752,7 @@ fn translate_interrupt(
     partial: &Partial,
     pci_irq: Option<nk_pnp::prt::PrtIrq>,
     spread: bool,
+    pci_bdf: Option<nk_hal::iommu::PciBdf>,
 ) -> Result<(Vec<io::interrupt::Resource>, Vec<Partial>, u32), NTSTATUS> {
     use crate::hal::interrupt::{self as hal, Line, Polarity, Raw, Trigger};
     let (_, count, number, raw_affinity) =
@@ -1800,7 +1802,7 @@ fn translate_interrupt(
     } else {
         u64::MAX
     };
-    let first = hal::translate(raw, affinity)?;
+    let first = hal::translate_for_device(raw, affinity, pci_bdf)?;
     let messages = if message { u32::from(count) } else { 1 };
     let mut resources = Vec::new();
     let mut partials = Vec::new();

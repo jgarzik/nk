@@ -21,7 +21,8 @@ use nk_hal::interrupt::Line;
 use nk_hal::interrupt::{Polarity, Trigger};
 use nk_hal::x86::{
     DEVICE_VECTORS, MAX_IO_APICS, REDIRECTION_MASKED, VectorMap, device_irql_of_vector,
-    io_apic_inputs, irql_of_vector, message, redirection, redirection_target,
+    io_apic_inputs, irql_of_vector, message, message_remappable, redirection,
+    redirection_remappable, redirection_target,
 };
 
 const INDEX: usize = 0x00;
@@ -32,6 +33,7 @@ const REG_REDIRECTION: u32 = 0x10;
 
 #[derive(Clone, Copy)]
 struct IoApicEntry {
+    id: u8,
     mmio: Mmio<'static>,
     gsi_base: u32,
     inputs: u32,
@@ -85,6 +87,7 @@ impl LineController {
                 continue;
             };
             let mut entry = IoApicEntry {
+                id: io.id,
                 mmio,
                 gsi_base: io.gsi_base,
                 inputs: 0,
@@ -118,20 +121,34 @@ impl LineController {
         })
     }
 
+    /// MADT I/O APIC identifier for global system interrupt `gsi`, if any.
+    pub(crate) fn ioapic_id_for_gsi(&self, gsi: u32) -> Option<u8> {
+        self.input(gsi).map(|(io, _)| io.id)
+    }
+
     /// Have `line` raise `vector` on processor `processor`, masked for now.
-    /// `false` if no I/O APIC has that input or the processor cannot be
-    /// named in a redirection register.
-    pub(crate) fn line_route(
+    /// When `irte_handle` is `Some(handle)`, programs the RTE in Intel VT-d
+    /// Remappable Format (`bit 48 = 1`, `vector` in `[7:0]` for level EOI).
+    pub(crate) fn line_route_with_irte(
         &mut self,
         line: Line,
         vector: u32,
         _level: u8,
         processor: usize,
+        irte_handle: Option<u16>,
     ) -> bool {
-        let (Some((io, register)), Some(target)) = (
-            self.input(line.gsi),
-            redirection_target(smp::hardware_id(processor)),
-        ) else {
+        let Some((io, register)) = self.input(line.gsi) else {
+            return false;
+        };
+        if let Some(handle) = irte_handle {
+            let (lo, hi) =
+                redirection_remappable(vector, handle, line.trigger, line.polarity, true);
+            // Masked first, so the input never fires half written.
+            io.write(register, lo);
+            io.write(register + 1, hi);
+            return true;
+        }
+        let Some(target) = redirection_target(smp::hardware_id(processor)) else {
             return false;
         };
         // Masked first, so the input never fires half written.
@@ -189,6 +206,20 @@ pub(crate) fn acpi_device_interrupts() -> &'static [(u32, u32)] {
 /// `vector`.
 pub(crate) fn interrupt_message(vector: u32, processor: usize) -> Option<(u64, u32)> {
     message(vector, smp::hardware_id(processor))
+}
+
+/// The address and data a device writes in Intel VT-d Remappable MSI format.
+pub(crate) fn interrupt_message_remappable(
+    handle: u16,
+    shv: bool,
+    subhandle: u16,
+) -> Option<(u64, u32)> {
+    Some(message_remappable(handle, shv, subhandle))
+}
+
+/// Hardware APIC ID of `processor`, if it fits in 32 bits.
+pub(crate) fn processor_apic_id(processor: usize) -> Option<u32> {
+    u32::try_from(smp::hardware_id(processor)).ok()
 }
 
 /// Which vectors device interrupts have. A line gets any free vector;

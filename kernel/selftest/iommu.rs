@@ -18,19 +18,30 @@
 
 use super::dma::Adapter;
 use crate::hal::dma::IoGetIommuInterface;
+#[cfg(target_arch = "x86_64")]
+use crate::hal::interrupt::{self as hal_int, Raw};
 use crate::hal::iommu::{self, DomainId};
 use crate::hal::pci;
 use crate::hal::platform::map_acpi_mmio;
 use crate::hal::sysinfo::HalQuerySystemInformation;
 use crate::io::mdl::{IoFreeMdl, MmAllocatePagesForMdlEx, MmFreePagesFromMdl};
 use crate::kcore::time::stall;
+#[cfg(target_arch = "x86_64")]
+use crate::kcore::{Rank, SpinLock, interrupt as kint};
 use crate::memory::{OwnedFrame, PAGE_SIZE, Pa, io::IoMapping};
 use crate::test::{Group, Report};
 use core::ffi::c_void;
 use core::mem::{MaybeUninit, size_of};
+#[cfg(target_arch = "x86_64")]
+use core::sync::atomic::{AtomicU32, Ordering};
 use nk_bootinfo::BootInfo;
 use nk_disk::pattern::{self, ORIGINAL, SECTOR};
 use nk_hal::iommu::PciBdf;
+#[cfg(target_arch = "x86_64")]
+use nk_hal::iommu::vtd::{
+    FAULT_IR_INDEX_OUT_OF_RANGE, FAULT_IR_NOT_PRESENT, FAULT_IR_SID_MISMATCH, IRT_ENTRIES,
+    SidVerify,
+};
 use nk_memory::protect::MM_CACHED;
 use nk_ntabi::dma::*;
 use nk_ntabi::io::{DEVICE_OBJECT, MDL};
@@ -120,6 +131,129 @@ fn find_ahci_bdf() -> Option<(pci::Function, PciBdf)> {
     Some((f, PciBdf::new(f.segment, f.bus, f.device, f.function)?))
 }
 
+#[cfg(target_arch = "x86_64")]
+static TEST_HPET: SpinLock<Option<crate::arch::InterruptTestSource>> =
+    SpinLock::new(Rank::Clock, None);
+#[cfg(target_arch = "x86_64")]
+static IOAPIC_IR_HITS: AtomicU32 = AtomicU32::new(0);
+#[cfg(target_arch = "x86_64")]
+static MSI_IR_HITS: AtomicU32 = AtomicU32::new(0);
+
+#[cfg(target_arch = "x86_64")]
+fn ioapic_ir_isr(_vector: u32) {
+    if let Some(src) = TEST_HPET.lock().as_ref() {
+        src.quiet();
+    }
+    IOAPIC_IR_HITS.fetch_add(1, Ordering::Release);
+}
+
+#[cfg(target_arch = "x86_64")]
+fn msi_ir_isr(_vector: u32) {
+    MSI_IR_HITS.fetch_add(1, Ordering::Release);
+}
+
+#[cfg(target_arch = "x86_64")]
+fn verify_live_ioapic_ir() -> Result<(), &'static str> {
+    if !iommu::ir_active() {
+        return Err("VT-d Interrupt Remapping is not active");
+    }
+    let st = iommu::ir_status().ok_or("iommu::ir_status returned None")?;
+    if !st.ires || !st.qies || st.cfis || st.total_irtes == 0 || st.ioapic_count == 0 {
+        kprintln!("iommu.hw: unexpected IR status: {st:?}");
+        return Err("VT-d IR hardware status invalid (want IRES=1, QIES=1, CFIS=0)");
+    }
+    let src = crate::arch::InterruptTestSource::find()
+        .ok_or("no HPET InterruptTestSource for IOAPIC IRTE proof")?;
+    let line = src.line();
+    let tr = hal_int::translate(Raw::Line(line), u64::MAX)
+        .map_err(|_| "failed to translate IOAPIC line under VT-d IR")?;
+    let _ = iommu::drain_faults();
+    IOAPIC_IR_HITS.store(0, Ordering::Release);
+    *TEST_HPET.lock() = Some(src);
+    kint::register(tr.vector, tr.level, ioapic_ir_isr);
+    hal_int::enable(tr.vector, true);
+
+    // Fire twice in a row: first proves IOAPIC remappable RTE + VT-d IRTE +
+    // IOAPIC SID verification; second proves level-triggered EOI broadcast
+    // cleared Remote IRR cleanly.
+    let mut delivered = true;
+    for want in 1u32..=2 {
+        if let Some(s) = TEST_HPET.lock().as_ref() {
+            s.fire();
+        }
+        let mut arrived = false;
+        for _ in 0..500 {
+            if IOAPIC_IR_HITS.load(Ordering::Acquire) >= want {
+                arrived = true;
+                break;
+            }
+            stall(100);
+        }
+        if !arrived {
+            delivered = false;
+            break;
+        }
+    }
+
+    hal_int::enable(tr.vector, false);
+    kint::unregister(tr.vector);
+    hal_int::release(tr.vector);
+    let hpet = TEST_HPET.lock().take();
+    drop(hpet);
+
+    let faults = iommu::drain_faults();
+    if !delivered {
+        return Err("live IOAPIC level interrupt did not arrive twice via VT-d IRTE");
+    }
+    if !faults.is_empty() {
+        kprintln!("iommu.hw: unexpected faults during IOAPIC IRTE delivery: {faults:?}");
+        return Err("unexpected VT-d fault during live IOAPIC IRTE delivery");
+    }
+    Ok(())
+}
+
+#[cfg(target_arch = "x86_64")]
+fn find_pci_msi_cap(func: pci::Function) -> Option<u32> {
+    let mut status_bytes = [0u8; 2];
+    pci::read(func, 0x06, &mut status_bytes);
+    if (u16::from_le_bytes(status_bytes) & (1 << 4)) == 0 {
+        return None;
+    }
+    let mut ptr_byte = [0u8; 1];
+    pci::read(func, 0x34, &mut ptr_byte);
+    let mut cap = u32::from(ptr_byte[0] & !0x3);
+    for _ in 0..48 {
+        if cap < 0x40 {
+            return None;
+        }
+        let mut hdr = [0u8; 2];
+        pci::read(func, cap, &mut hdr);
+        if hdr[0] == 0x05 {
+            return Some(cap);
+        }
+        cap = u32::from(hdr[1] & !0x3);
+    }
+    None
+}
+
+#[cfg(target_arch = "x86_64")]
+fn read_pci_msi_addr(func: pci::Function, cap: u32) -> (bool, u64) {
+    let mut ctl_b = [0u8; 2];
+    pci::read(func, cap + 2, &mut ctl_b);
+    let ctl = u16::from_le_bytes(ctl_b);
+    let mut lo_b = [0u8; 4];
+    pci::read(func, cap + 4, &mut lo_b);
+    let lo = u32::from_le_bytes(lo_b);
+    let hi = if (ctl & 0x0080) != 0 {
+        let mut hi_b = [0u8; 4];
+        pci::read(func, cap + 8, &mut hi_b);
+        u32::from_le_bytes(hi_b)
+    } else {
+        0
+    };
+    ((ctl & 1) != 0, (u64::from(hi) << 32) | u64::from(lo))
+}
+
 fn get_v1_ops() -> Result<V1Ops, &'static str> {
     let mut iface: MaybeUninit<DMA_IOMMU_INTERFACE> = MaybeUninit::zeroed();
     // SAFETY: `iface` provides writable storage for `DMA_IOMMU_INTERFACE`.
@@ -191,6 +325,8 @@ fn check_hw_active() -> Result<(), &'static str> {
     if st_small != STATUS_INFO_LENGTH_MISMATCH || st_ok != STATUS_NOT_FOUND {
         return Err("HalQuerySystemInformation(IOMMU_RESERVED_REGIONS) failed");
     }
+    #[cfg(target_arch = "x86_64")]
+    verify_live_ioapic_ir()?;
     Ok(())
 }
 
@@ -305,8 +441,12 @@ fn check_hw_interface() -> Result<(), &'static str> {
 // --- Minimal bare-metal AHCI HBA driver for live hardware IOVA & fault proofs ---
 
 const AHCI_GHC: usize = 0x04;
+#[cfg(target_arch = "x86_64")]
+const AHCI_IS: usize = 0x08;
 const AHCI_PI: usize = 0x0C;
 const AHCI_GHC_AE: u32 = 1 << 31;
+#[cfg(target_arch = "x86_64")]
+const AHCI_GHC_IE: u32 = 1 << 1;
 
 const PORT_BASE: usize = 0x100;
 const PORT_STRIDE: usize = 0x80;
@@ -315,6 +455,8 @@ const PX_CLBU: usize = 0x04;
 const PX_FB: usize = 0x08;
 const PX_FBU: usize = 0x0C;
 const PX_IS: usize = 0x10;
+#[cfg(target_arch = "x86_64")]
+const PX_IE: usize = 0x14;
 const PX_CMD: usize = 0x18;
 const PX_TFD: usize = 0x20;
 const PX_SSTS: usize = 0x28;
@@ -327,6 +469,8 @@ const PX_CMD_FR: u32 = 1 << 14;
 const PX_CMD_CR: u32 = 1 << 15;
 
 struct AhciHarness {
+    #[cfg(target_arch = "x86_64")]
+    func: pci::Function,
     bdf: PciBdf,
     mmio: IoMapping,
     port_off: usize,
@@ -412,6 +556,8 @@ impl AhciHarness {
         }
 
         let harness = Self {
+            #[cfg(target_arch = "x86_64")]
+            func,
             bdf,
             mmio,
             port_off,
@@ -525,6 +671,208 @@ impl AhciHarness {
         }
         out
     }
+
+    #[cfg(target_arch = "x86_64")]
+    fn program_msi(&self, cap: u32, addr: u64, data: u32) {
+        let mut cmd_b = [0u8; 2];
+        pci::read(self.func, 0x04, &mut cmd_b);
+        let cmd = u16::from_le_bytes(cmd_b) | (1 << 10); // INTx Disable
+        pci::write(self.func, 0x04, &cmd.to_le_bytes());
+
+        let mut ctl_b = [0u8; 2];
+        pci::read(self.func, cap + 2, &mut ctl_b);
+        let ctl = u16::from_le_bytes(ctl_b) & !0x0071; // clear MSI Enable + Multiple Message Enable
+        pci::write(self.func, cap + 2, &ctl.to_le_bytes());
+        pci::write(self.func, cap + 4, &(addr as u32).to_le_bytes());
+        if (ctl & 0x0080) != 0 {
+            pci::write(self.func, cap + 8, &((addr >> 32) as u32).to_le_bytes());
+            pci::write(self.func, cap + 12, &(data as u16).to_le_bytes());
+        } else {
+            pci::write(self.func, cap + 8, &(data as u16).to_le_bytes());
+        }
+        pci::write(self.func, cap + 2, &(ctl | 1).to_le_bytes());
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn disable_msi(&self, cap: u32) {
+        let regs = self.mmio.mmio();
+        regs.write32(self.port_off + PX_IE, 0);
+        regs.write32(AHCI_GHC, regs.read32(AHCI_GHC) & !AHCI_GHC_IE);
+        regs.write32(self.port_off + PX_IS, u32::MAX);
+        regs.write32(AHCI_IS, u32::MAX);
+
+        let mut ctl_b = [0u8; 2];
+        pci::read(self.func, cap + 2, &mut ctl_b);
+        let ctl = u16::from_le_bytes(ctl_b) & !0x0071;
+        pci::write(self.func, cap + 2, &ctl.to_le_bytes());
+
+        let mut cmd_b = [0u8; 2];
+        pci::read(self.func, 0x04, &mut cmd_b);
+        let cmd = u16::from_le_bytes(cmd_b) & !(1 << 10);
+        pci::write(self.func, 0x04, &cmd.to_le_bytes());
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn read_sector_with_irq(&mut self, dma_target: u64) -> bool {
+        {
+            let regs = self.mmio.mmio();
+            regs.write32(self.port_off + PX_IS, u32::MAX);
+            regs.write32(AHCI_IS, u32::MAX);
+            regs.write32(self.port_off + PX_IE, 1); // DHRS interrupt enable
+            regs.write32(AHCI_GHC, regs.read32(AHCI_GHC) | AHCI_GHC_AE | AHCI_GHC_IE);
+        }
+        let ok = self.read_sector_into_bus_addr(dma_target);
+        let regs = self.mmio.mmio();
+        regs.write32(self.port_off + PX_IS, u32::MAX);
+        regs.write32(AHCI_IS, u32::MAX);
+        ok
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn verify_ahci_msi_ir_and_faults(harness: &mut AhciHarness) -> Result<(), &'static str> {
+    let cap = find_pci_msi_cap(harness.func).ok_or("AHCI controller has no PCI MSI capability")?;
+    let want_rid = u32::from(harness.bdf.requester_id());
+
+    // Re-map data_frame to a fresh valid IOVA so AHCI commands succeed cleanly
+    // and trigger PCI MSI writes without any DMA fault interference.
+    let valid_iova = iommu::map_contiguous_in_range(
+        harness.domain,
+        harness.data_frame.pa(),
+        1,
+        0,
+        u64::from(u32::MAX),
+        true,
+        true,
+    )
+    .ok_or("failed to re-map AHCI data IOVA for MSI IR proof")?;
+
+    let tr = hal_int::translate_for_device(Raw::Messages(1), u64::MAX, Some(harness.bdf))
+        .map_err(|_| "failed to translate remapped MSI for AHCI")?;
+    let Some(msg) = hal_int::message(tr.vector) else {
+        hal_int::release(tr.vector);
+        let _ = iommu::unmap_range(harness.domain, valid_iova, 1, false);
+        return Err("hal::interrupt::message returned None for remapped AHCI MSI");
+    };
+    if (msg.address & (1 << 4)) == 0 {
+        hal_int::release(tr.vector);
+        let _ = iommu::unmap_range(harness.domain, valid_iova, 1, false);
+        return Err("AHCI MSI message address missing VT-d remappable format bit 4");
+    }
+
+    let Some(info) = hal_int::info(tr.vector) else {
+        hal_int::release(tr.vector);
+        let _ = iommu::unmap_range(harness.domain, valid_iova, 1, false);
+        return Err("missing interrupt info for AHCI MSI vector");
+    };
+    let apic_id = crate::arch::processor_apic_id(usize::from(info.processor)).unwrap_or(0);
+
+    kint::register(tr.vector, tr.level, msi_ir_isr);
+    let result = (|| {
+        // 1. Live valid remapped MSI delivery (SVT=AllBits with AHCI BDF SID).
+        let _ = iommu::drain_faults();
+        MSI_IR_HITS.store(0, Ordering::Release);
+        harness.program_msi(cap, msg.address, msg.data);
+        if !harness.read_sector_with_irq(valid_iova) {
+            return Err("AHCI read with valid remapped MSI did not complete");
+        }
+        let mut arrived = false;
+        for _ in 0..200 {
+            if MSI_IR_HITS.load(Ordering::Acquire) >= 1 {
+                arrived = true;
+                break;
+            }
+            stall(100);
+        }
+        let ok_faults = iommu::drain_faults();
+        if !arrived {
+            return Err("valid remapped AHCI MSI was not delivered through VT-d IRTE");
+        }
+        if !ok_faults.is_empty() {
+            kprintln!("iommu.hw: unexpected faults during valid remapped MSI: {ok_faults:?}");
+            return Err("unexpected VT-d fault during valid remapped AHCI MSI");
+        }
+
+        // 2. Non-present IRTE (P=0) must be blocked and logged with reason 0x22.
+        let unused = iommu::ir_find_unused_handle()
+            .ok_or("no unused IRTE handle available for non-present fault proof")?;
+        let (np_addr, np_data) = nk_hal::x86::message_remappable(unused, false, 0);
+        let _ = iommu::drain_faults();
+        MSI_IR_HITS.store(0, Ordering::Release);
+        harness.program_msi(cap, np_addr, np_data);
+        let _ = harness.read_sector_with_irq(valid_iova);
+        stall(2000);
+        let np_faults = iommu::drain_faults();
+        if MSI_IR_HITS.load(Ordering::Acquire) != 0 {
+            return Err("non-present IRTE MSI unexpectedly delivered");
+        }
+        if !np_faults
+            .iter()
+            .any(|f| f.source_id == want_rid && f.reason == FAULT_IR_NOT_PRESENT)
+        {
+            kprintln!(
+                "iommu.hw: non-present IRTE did not record fault 0x22 (want rid={want_rid:#x}, got {np_faults:?})"
+            );
+            return Err("non-present IRTE MSI did not record VT-d fault reason 0x22");
+        }
+
+        // 3. Wrong SID (SVT=AllBits) must be blocked and logged with reason 0x26.
+        let wrong_sid = harness.bdf.requester_id() ^ 0x0001;
+        let wrong_handle =
+            iommu::ir_alloc_raw_sid(wrong_sid, SidVerify::AllBits, tr.vector as u8, apic_id)
+                .ok_or("ir_alloc_raw_sid failed for SID mismatch proof")?;
+        let (sid_addr, sid_data) = nk_hal::x86::message_remappable(wrong_handle, false, 0);
+        let _ = iommu::drain_faults();
+        MSI_IR_HITS.store(0, Ordering::Release);
+        harness.program_msi(cap, sid_addr, sid_data);
+        let _ = harness.read_sector_with_irq(valid_iova);
+        stall(2000);
+        let sid_faults = iommu::drain_faults();
+        iommu::ir_free(wrong_handle);
+        if MSI_IR_HITS.load(Ordering::Acquire) != 0 {
+            return Err("SID-mismatched IRTE MSI unexpectedly delivered");
+        }
+        if !sid_faults
+            .iter()
+            .any(|f| f.source_id == want_rid && f.reason == FAULT_IR_SID_MISMATCH)
+        {
+            kprintln!(
+                "iommu.hw: SID mismatch did not record fault 0x26 (want rid={want_rid:#x}, got {sid_faults:?})"
+            );
+            return Err("SID-mismatched MSI did not record VT-d fault reason 0x26");
+        }
+
+        // 4. Out-of-range IRTE handle (>= IRT_ENTRIES) must be blocked and logged with reason 0x21.
+        //    (GSTS.CFIS=0 is also verified in `iommu.hw.active`; QEMU's `intel-iommu`
+        //    strictly enforces 0x21/0x22/0x26 while bypassing CFIS on compat MSIs.)
+        let oob_handle = IRT_ENTRIES as u16 + 7;
+        let (oob_addr, oob_data) = nk_hal::x86::message_remappable(oob_handle, false, 0);
+        let _ = iommu::drain_faults();
+        MSI_IR_HITS.store(0, Ordering::Release);
+        harness.program_msi(cap, oob_addr, oob_data);
+        let _ = harness.read_sector_with_irq(valid_iova);
+        stall(2000);
+        let oob_faults = iommu::drain_faults();
+        if MSI_IR_HITS.load(Ordering::Acquire) != 0 {
+            return Err("out-of-range IRTE MSI unexpectedly delivered");
+        }
+        if !oob_faults
+            .iter()
+            .any(|f| f.source_id == want_rid && f.reason == FAULT_IR_INDEX_OUT_OF_RANGE)
+        {
+            kprintln!(
+                "iommu.hw: out-of-range IRTE did not record fault 0x21 (want rid={want_rid:#x}, got {oob_faults:?})"
+            );
+            return Err("out-of-range IRTE MSI did not record VT-d fault reason 0x21");
+        }
+        Ok(())
+    })();
+
+    harness.disable_msi(cap);
+    kint::unregister(tr.vector);
+    hal_int::release(tr.vector);
+    let _ = iommu::unmap_range(harness.domain, valid_iova, 1, false);
+    result
 }
 
 impl Drop for AhciHarness {
@@ -649,14 +997,22 @@ fn run_hw(r: &mut Report, _: &BootInfo) {
             ),
         );
     } else {
-        r.ok_with(
-            "iommu.hw.fault_block",
-            format_args!(
-                "rid={want_rid:#x} raw_faults={} stale_faults={}",
-                raw_faults.len(),
-                stale_faults.len()
+        #[cfg(target_arch = "x86_64")]
+        let ir_res = verify_ahci_msi_ir_and_faults(&mut harness);
+        #[cfg(not(target_arch = "x86_64"))]
+        let ir_res: Result<(), &'static str> = Ok(());
+
+        match ir_res {
+            Ok(()) => r.ok_with(
+                "iommu.hw.fault_block",
+                format_args!(
+                    "rid={want_rid:#x} raw_faults={} stale_faults={}",
+                    raw_faults.len(),
+                    stale_faults.len()
+                ),
             ),
-        );
+            Err(why) => r.fail("iommu.hw.fault_block", format_args!("{why}")),
+        }
     }
     drop(harness);
 }
@@ -664,6 +1020,19 @@ fn run_hw(r: &mut Report, _: &BootInfo) {
 fn check_fat_active() -> Result<(), &'static str> {
     if !iommu::is_active() {
         return Err("Intel VT-d IOMMU is not active");
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if !iommu::ir_active() {
+            return Err("Intel VT-d Interrupt Remapping is not active in FAT32 boot");
+        }
+        let st = iommu::ir_status().ok_or("iommu::ir_status returned None")?;
+        if !st.ires || !st.qies || st.cfis || st.active_irtes == 0 {
+            kprintln!("iommu.fat: unexpected IR status: {st:?}");
+            return Err(
+                "VT-d IR status invalid in FAT32 boot (want IRES=1, QIES=1, CFIS=0, IRTEs>0)",
+            );
+        }
     }
     if !crate::io::service::running("storahci") || !crate::io::service::running("fastfat") {
         return Err("storahci or fastfat is not running");
@@ -726,6 +1095,22 @@ fn check_fat_domains() -> Result<(), &'static str> {
     if st_rr != STATUS_NOT_FOUND && st_rr != STATUS_SUCCESS {
         return Err("HalQuerySystemInformation failed for AHCI PDO");
     }
+    #[cfg(target_arch = "x86_64")]
+    {
+        let func = pci::Function {
+            segment: bdf.segment,
+            bus: bdf.bus,
+            device: bdf.device,
+            function: bdf.function,
+        };
+        if let Some(cap) = find_pci_msi_cap(func) {
+            let (msi_enabled, msi_addr) = read_pci_msi_addr(func, cap);
+            if msi_enabled && (msi_addr & (1 << 4)) == 0 {
+                kprintln!("iommu.fat: AHCI MSI addr {msi_addr:#x} missing VT-d remappable bit");
+                return Err("pci.sys did not program VT-d remappable MSI format into AHCI");
+            }
+        }
+    }
     Ok(())
 }
 
@@ -744,6 +1129,9 @@ fn run_off(r: &mut Report, _: &BootInfo) {
     r.check("iommu.off", || {
         if iommu::is_active() {
             return Err("iommu=off did not disable hardware IOMMU");
+        }
+        if iommu::ir_active() || iommu::ir_status().is_some() {
+            return Err("iommu=off did not disable VT-d Interrupt Remapping");
         }
         let mut iface: MaybeUninit<DMA_IOMMU_INTERFACE> = MaybeUninit::zeroed();
         // SAFETY: verifying `STATUS_NOT_SUPPORTED` when IOMMU is disabled.

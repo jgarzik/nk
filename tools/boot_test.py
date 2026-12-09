@@ -258,10 +258,14 @@ def qemu_command(arch, smp, interactive, disk=None, usb=None, usb_kbd=False, ser
     QEMU is started, so the QMP socket path stays short."""
     code, _ = FIRMWARE[arch]
     if arch == "x86_64":
-        machine = "q35,i8042=off" if no_i8042 else "q35"
-        cmd = ["qemu-system-x86_64", "-machine", machine] + _x86_cpu_args(tcg_no_smap)
+        machine_opts = ["q35"]
+        if no_i8042:
+            machine_opts.append("i8042=off")
+        if iommu and kvm_usable("x86_64"):
+            machine_opts.append("kernel-irqchip=split")
+        cmd = ["qemu-system-x86_64", "-machine", ",".join(machine_opts)] + _x86_cpu_args(tcg_no_smap)
         if iommu:
-            cmd += ["-device", "intel-iommu,intremap=off"]
+            cmd += ["-device", "intel-iommu,intremap=on"]
     else:
         if no_i8042:
             raise ValueError("no_i8042 is supported on x86_64 only")

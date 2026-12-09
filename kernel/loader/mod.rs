@@ -2012,7 +2012,6 @@ pub(crate) fn module_named(name: &str) -> Option<Module> {
     MODULES.lock().named(name.as_bytes())
 }
 
-#[cfg(feature = "selftest")]
 /// Resolve an exported symbol by name from a loaded driver/library image
 /// (following forwarders to already-loaded modules or the kernel).
 pub(crate) fn module_export(module_name: &str, name: &[u8]) -> Option<u64> {

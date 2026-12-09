@@ -135,12 +135,13 @@ pub(crate) fn create_transaction_manager(
     let log_name = log_file_name.capture_unicode_string()?;
     let guid = new_guid();
     let volatile = (create_options & TRANSACTION_MANAGER_VOLATILE) != 0 || log_name.is_empty();
-    let log_file = if volatile {
-        None
+    let (log_backend, initial_cursor) = if volatile {
+        (super::TmLogBackend::None, super::LogCursor::default())
     } else {
-        Some(super::open_log_file(rq, &log_name)?)
+        super::open_tm_log(rq, &log_name)?
     };
-    let tm = create_tm(guid, log_name, volatile, log_file).ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
+    let tm = create_tm(guid, log_name, volatile, log_backend, initial_cursor)
+        .ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
     finish_ktm_create(rq, tm, desired_access, oa.as_ref(), tm_handle, register_tm)
 }
 
@@ -201,7 +202,7 @@ pub(crate) fn query_information_transaction_manager(
         }
         TM_RECOVERY_INFO => {
             // `TRANSACTIONMANAGER_RECOVERY_INFORMATION`: LastRecoveredLsn(8).
-            let lsn = tm.log_lock.read().load(Ordering::Acquire);
+            let lsn = tm.log_lock.read().last_lsn;
             payload.extend_from_slice(&lsn.to_le_bytes());
         }
         _ => return Err(nk_ntabi::nt_err!(STATUS_INVALID_INFO_CLASS)),

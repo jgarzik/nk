@@ -1533,7 +1533,7 @@ disk_expect = "fat-unchanged"
 [x86_64-clfs-ktm]
 arch = "x86_64"
 tier = "gate"
-paths = ["kernel/transaction/", "lib/transaction/", "kernel/kcore/queue.rs", "kernel/rtl/avl.rs", "fixtures/registry-clfs.txt", "kernel/selftest/fat.rs", "tools/fatdisk.py"]
+paths = ["kernel/transaction/", "lib/transaction/", "lib/ntabi/clfs.rs", "kernel/kcore/seh.rs", "kernel/kcore/queue.rs", "kernel/rtl/avl.rs", "fixtures/registry-clfs.txt", "kernel/selftest/fat.rs", "tools/fatdisk.py"]
 cmdline = "test=fat.clfs_ktm"
 registry = ["storage", "volumes", "mount", "fat", "clfs"]
 disk = "ahci"
@@ -2415,11 +2415,13 @@ tier = "gate"
 cmdline = "test=ci.verify ci=enforce"
 
 # Hardware IOMMU & strict per-device DMA remapping proofs:
-# - Intel VT-d (`DMAR`) on x86-64 q35 (`-device intel-iommu,intremap=off`)
+# - Intel VT-d (`DMAR`) on x86-64 q35 (`-device intel-iommu,intremap=on`)
 # - ARM SMMUv3 Stage-1 (`IORT`) on arm64 virt (`iommu=smmuv3`)
-# Proves non-identity IOVA translation (`>= 0x8000_0000`), live hardware DMA
-# fault blocking (`FRCD` / Event Queue) on raw-PA bypass and unmapped stale
-# IOVAs, unmodified Microsoft storage + FAT32 stack DMA under VT-d,
+# Proves non-identity IOVA translation (`>= 0x8000_0000`), Intel VT-d Interrupt
+# Remapping (IRTE + Queued Invalidation + CFI=0 + SID verification), live
+# hardware DMA and IR fault blocking (`FRCD` / Event Queue) on raw-PA bypass,
+# unmapped stale IOVAs, and spoofed/non-present/compatibility interrupts,
+# unmodified Microsoft storage + FAT32 stack DMA + IRTE interrupts under VT-d,
 # `IoGetIommuInterface` v1 + `DMA_OPERATIONS` domains, and `iommu=off`.
 
 [x86_64-iommu-hw]
@@ -2432,9 +2434,13 @@ cmdline = "test=iommu.hw.active"
 paths = [
     "lib/acpi/dmar.rs",
     "lib/hal/iommu.rs",
+    "lib/hal/x86.rs",
     "lib/ntabi/dma.rs",
     "kernel/arch/x86_64/vtd.rs",
+    "kernel/arch/x86_64/ioapic.rs",
+    "kernel/arch/x86_64/apic.rs",
     "kernel/hal/iommu.rs",
+    "kernel/hal/interrupt.rs",
     "kernel/hal/dma.rs",
     "kernel/hal/sysinfo.rs",
     "kernel/hal/platform.rs",
@@ -2454,11 +2460,16 @@ cmdline = "test=iommu.fat.active"
 paths = [
     "lib/acpi/dmar.rs",
     "lib/hal/iommu.rs",
+    "lib/hal/x86.rs",
     "lib/ntabi/dma.rs",
     "kernel/arch/x86_64/vtd.rs",
+    "kernel/arch/x86_64/ioapic.rs",
+    "kernel/arch/x86_64/apic.rs",
     "kernel/hal/iommu.rs",
+    "kernel/hal/interrupt.rs",
     "kernel/hal/dma.rs",
     "kernel/hal/sysinfo.rs",
+    "kernel/pnp/engine.rs",
     "kernel/pnp/export.rs",
     "kernel/pnp/node.rs",
     "kernel/selftest/iommu.rs",

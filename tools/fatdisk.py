@@ -774,15 +774,34 @@ def verify(path, expect, console_nonce=None):
         return problems
     if expect == "fat-clfs-ktm":
         volume = _volume(path)
-        try:
-            ktm_log = _mtools("mtype", "-i", volume, "::KTM.BLF")
-        except subprocess.CalledProcessError:
-            problems.append("FAT disk: KTM.BLF persistent log was not written")
-            return problems
-        if len(ktm_log) < 64 or ktm_log[:4] != b"NKTM":
-            problems.append(
-                f"FAT disk: KTM.BLF is truncated or missing NKTM magic ({len(ktm_log)} bytes)"
-            )
+        for blf_name, min_cont_size, prefix in (
+            ("KTM.BLF", 512 * 1024, "KTM"),
+            ("MIXED.BLF", 1024 * 1024, "MIXED"),
+        ):
+            try:
+                blf_bytes = _mtools("mtype", "-i", volume, f"::{blf_name}")
+            except subprocess.CalledProcessError:
+                problems.append(f"FAT disk: {blf_name} CLFS base log file was not written")
+                continue
+            if len(blf_bytes) < 64 * 1024 or not any(blf_bytes[:512]):
+                problems.append(
+                    f"FAT disk: {blf_name} is truncated or uninitialized ({len(blf_bytes)} bytes)"
+                )
+            elif blf_bytes[:4] == b"NKTM":
+                problems.append(
+                    f"FAT disk: {blf_name} has raw NKTM fallback header instead of CLFS BLF"
+                )
+            for idx in (0, 1):
+                cname = f"{prefix}.cont{idx}"
+                try:
+                    cdata = _mtools("mtype", "-i", volume, f"::{cname}")
+                except subprocess.CalledProcessError:
+                    problems.append(f"FAT disk: CLFS container {cname} was not created")
+                    continue
+                if len(cdata) < min_cont_size:
+                    problems.append(
+                        f"FAT disk: CLFS container {cname} length {len(cdata)} < {min_cont_size}"
+                    )
         return problems
     if expect == "smss-hive":
         volume = _volume(path)

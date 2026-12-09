@@ -160,8 +160,20 @@ class Devices(unittest.TestCase):
             boot_test.extra_devices("x86_64", usb_kbd=True)
 
     def test_iommu_emits_expected_qemu_args(self):
-        x64 = boot_test.qemu_command("x86_64", 2, False, iommu=True)
-        self.assertIn("intel-iommu,intremap=off", x64)
+        from unittest import mock
+
+        with mock.patch.object(boot_test, "kvm_usable", return_value=True):
+            x64_kvm = boot_test.qemu_command("x86_64", 2, False, iommu=True)
+            self.assertIn("q35,kernel-irqchip=split", x64_kvm)
+            self.assertIn("intel-iommu,intremap=on", x64_kvm)
+            x64_noi8042 = boot_test.qemu_command("x86_64", 2, False, no_i8042=True, iommu=True)
+            self.assertIn("q35,i8042=off,kernel-irqchip=split", x64_noi8042)
+            self.assertIn("intel-iommu,intremap=on", x64_noi8042)
+        with mock.patch.object(boot_test, "kvm_usable", return_value=False):
+            x64_tcg = boot_test.qemu_command("x86_64", 2, False, iommu=True)
+            self.assertIn("q35", x64_tcg)
+            self.assertNotIn("q35,kernel-irqchip=split", x64_tcg)
+            self.assertIn("intel-iommu,intremap=on", x64_tcg)
         arm = boot_test.qemu_command("aarch64", 2, False, iommu=True)
         self.assertIn("virt,gic-version=3,iommu=smmuv3", arm)
         with self.assertRaises(ValueError):
