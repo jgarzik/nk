@@ -297,28 +297,16 @@ struct PendingEntry {
     recovery_info: Vec<u8>,
 }
 
-/// Replay a persistent KTM log stream from byte 0, stopping cleanly at EOF or
-/// the first torn/corrupt tail frame.
-///
-/// Per 2PC crash-recovery semantics:
-/// - Transactions with a durable `Commit` record resolve to `Outcome::Committed`.
-/// - Transactions with a durable `Rollback` record OR in-doubt transactions
-///   (enlisted/prepared without a durable `Commit`) resolve to `Outcome::Aborted`.
-/// - Enlistments with a durable `Forget` record (`CommitComplete` or
-///   `RollbackComplete`) are excluded from `pending`.
-pub fn replay(bytes: &[u8]) -> ReplayResult {
-    let mut offset = 0usize;
+fn replay_inner(records: impl IntoIterator<Item = (Record, usize)>) -> ReplayResult {
+    let mut valid_bytes = 0usize;
     let mut records_replayed = 0usize;
     let mut max_virtual_clock = 0i64;
     let mut tx_outcomes: BTreeMap<[u8; 16], (Outcome, i64)> = BTreeMap::new();
     let mut enlistments: BTreeMap<[u8; 16], PendingEntry> = BTreeMap::new();
     let mut next_order = 0usize;
 
-    while offset < bytes.len() {
-        let Some((rec, consumed)) = decode_record(&bytes[offset..]) else {
-            break;
-        };
-        offset += consumed;
+    for (rec, consumed) in records {
+        valid_bytes += consumed;
         records_replayed += 1;
         match rec {
             Record::Enlist {
@@ -407,11 +395,143 @@ pub fn replay(bytes: &[u8]) -> ReplayResult {
         .collect();
 
     ReplayResult {
-        valid_bytes: offset,
+        valid_bytes,
         records_replayed,
         max_virtual_clock,
         pending,
     }
+}
+
+/// Replay a sequence of already-decoded KTM [`Record`]s (for example, records
+/// read sequentially from a CLFS log stream via `ClfsReadLogRecord` /
+/// `ClfsReadNextLogRecord`).
+pub fn replay_records(records: impl IntoIterator<Item = Record>) -> ReplayResult {
+    replay_inner(records.into_iter().map(|r| (r, 0)))
+}
+
+/// Replay a persistent KTM log stream from byte 0, stopping cleanly at EOF or
+/// the first torn/corrupt tail frame.
+///
+/// Per 2PC crash-recovery semantics:
+/// - Transactions with a durable `Commit` record resolve to `Outcome::Committed`.
+/// - Transactions with a durable `Rollback` record OR in-doubt transactions
+///   (enlisted/prepared without a durable `Commit`) resolve to `Outcome::Aborted`.
+/// - Enlistments with a durable `Forget` record (`CommitComplete` or
+///   `RollbackComplete`) are excluded from `pending`.
+pub fn replay(bytes: &[u8]) -> ReplayResult {
+    let mut offset = 0usize;
+    replay_inner(core::iter::from_fn(|| {
+        if offset >= bytes.len() {
+            return None;
+        }
+        let (rec, consumed) = decode_record(&bytes[offset..])?;
+        offset += consumed;
+        Some((rec, consumed))
+    }))
+}
+
+/// Return `true` if `units` equals ASCII `ascii` case-insensitively.
+fn eq_ascii_ignore_case(units: &[u16], ascii: &[u8]) -> bool {
+    units.len() == ascii.len()
+        && units
+            .iter()
+            .zip(ascii.iter())
+            .all(|(&u, &b)| u <= 0x7F && (u as u8).eq_ignore_ascii_case(&b))
+}
+
+/// Return the index of the first `::` multiplexed stream separator in `units`.
+fn find_double_colon(units: &[u16]) -> Option<usize> {
+    units
+        .windows(2)
+        .position(|w| w[0] == u16::from(b':') && w[1] == u16::from(b':'))
+}
+
+/// Normalize a KTM log file path into a CLFS stream name suitable for
+/// `ClfsCreateLogFile`.
+///
+/// - If `raw` already starts with `LOG:` (ASCII case-insensitive), preserve it
+///   verbatim (including any `::stream` multiplexed suffix).
+/// - Otherwise, strip a trailing `.blf` suffix (ASCII case-insensitive, only if
+///   no `::` multiplexed stream suffix is present) and prepend `LOG:`.
+pub fn clfs_log_stream_name(raw: &[u16]) -> Vec<u16> {
+    if raw.len() >= 4 && eq_ascii_ignore_case(&raw[..4], b"LOG:") {
+        return raw.to_vec();
+    }
+    let has_stream_sep = find_double_colon(raw).is_some();
+    let base = if !has_stream_sep
+        && raw.len() >= 4
+        && eq_ascii_ignore_case(&raw[raw.len() - 4..], b".blf")
+    {
+        &raw[..raw.len() - 4]
+    } else {
+        raw
+    };
+    let mut out = Vec::new();
+    out.try_reserve_exact(4 + base.len()).ok();
+    for &b in b"LOG:" {
+        out.push(u16::from(b));
+    }
+    out.extend_from_slice(base);
+    out
+}
+
+/// Return `true` when `stream_name` names a multiplexed CLFS stream
+/// (`LOG:<path>::<stream>`).
+pub fn clfs_is_multiplexed(stream_name: &[u16]) -> bool {
+    let rest = if stream_name.len() >= 4 && eq_ascii_ignore_case(&stream_name[..4], b"LOG:") {
+        &stream_name[4..]
+    } else {
+        stream_name
+    };
+    find_double_colon(rest).is_some()
+}
+
+/// Derive a physical CLFS container path (`<base>.cont<index>`) from a
+/// normalized or raw CLFS stream name.
+///
+/// Strips any leading `LOG:` prefix (case-insensitive), any `::stream`
+/// multiplexed suffix, and any trailing `.blf` suffix (case-insensitive), then
+/// appends `.cont<index>` in UTF-16.
+pub fn clfs_container_path(stream_name: &[u16], index: u32) -> Vec<u16> {
+    let without_prefix =
+        if stream_name.len() >= 4 && eq_ascii_ignore_case(&stream_name[..4], b"LOG:") {
+            &stream_name[4..]
+        } else {
+            stream_name
+        };
+    let without_stream = match find_double_colon(without_prefix) {
+        Some(pos) => &without_prefix[..pos],
+        None => without_prefix,
+    };
+    let base = if without_stream.len() >= 4
+        && eq_ascii_ignore_case(&without_stream[without_stream.len() - 4..], b".blf")
+    {
+        &without_stream[..without_stream.len() - 4]
+    } else {
+        without_stream
+    };
+    let mut out = Vec::new();
+    out.try_reserve_exact(base.len() + 16).ok();
+    out.extend_from_slice(base);
+    for &b in b".cont" {
+        out.push(u16::from(b));
+    }
+    // Format `index` in decimal without `alloc::format!` overhead.
+    let mut digits = [0u8; 10];
+    let mut n = index;
+    let mut len = 0usize;
+    loop {
+        digits[len] = b'0' + (n % 10) as u8;
+        len += 1;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    for &d in digits[..len].iter().rev() {
+        out.push(u16::from(d));
+    }
+    out
 }
 
 /// Outcome of truncating and flushing a drained WAL file back to 0 bytes.
@@ -735,5 +855,106 @@ mod tests {
         assert!(!out_fail.flushed);
         assert!(!flush_called);
         assert_eq!(out_fail.next_offset, old_offset);
+    }
+
+    fn utf16(s: &str) -> Vec<u16> {
+        s.encode_utf16().collect()
+    }
+
+    #[test]
+    fn clfs_stream_name_normalization() {
+        assert_eq!(
+            clfs_log_stream_name(&utf16(r"\??\C:\KTM.BLF")),
+            utf16(r"LOG:\??\C:\KTM")
+        );
+        assert_eq!(
+            clfs_log_stream_name(&utf16(r"\??\C:\ktm.blf")),
+            utf16(r"LOG:\??\C:\ktm")
+        );
+        assert_eq!(
+            clfs_log_stream_name(&utf16(r"\??\C:\KTM")),
+            utf16(r"LOG:\??\C:\KTM")
+        );
+        // Existing `LOG:` prefix (any case) is preserved verbatim, including `::stream`.
+        assert_eq!(
+            clfs_log_stream_name(&utf16(r"LOG:\??\C:\MIXED::KTM")),
+            utf16(r"LOG:\??\C:\MIXED::KTM")
+        );
+        assert_eq!(
+            clfs_log_stream_name(&utf16(r"log:\??\C:\MIXED::RM")),
+            utf16(r"log:\??\C:\MIXED::RM")
+        );
+        assert_eq!(
+            clfs_log_stream_name(&utf16(r"Log:\??\C:\KEEP.BLF")),
+            utf16(r"Log:\??\C:\KEEP.BLF")
+        );
+        // Multiplexed suffix prevents `.blf` stripping.
+        assert_eq!(
+            clfs_log_stream_name(&utf16(r"\??\C:\SHARED::S.BLF")),
+            utf16(r"LOG:\??\C:\SHARED::S.BLF")
+        );
+        assert!(clfs_is_multiplexed(&utf16(r"LOG:\??\C:\MIXED::KTM")));
+        assert!(!clfs_is_multiplexed(&utf16(r"LOG:\??\C:\KTM")));
+    }
+
+    #[test]
+    fn clfs_container_path_derivation() {
+        assert_eq!(
+            clfs_container_path(&utf16(r"LOG:\??\C:\KTM"), 0),
+            utf16(r"\??\C:\KTM.cont0")
+        );
+        assert_eq!(
+            clfs_container_path(&utf16(r"LOG:\??\C:\KTM"), 1),
+            utf16(r"\??\C:\KTM.cont1")
+        );
+        assert_eq!(
+            clfs_container_path(&utf16(r"LOG:\??\C:\SHARED::KTM"), 0),
+            utf16(r"\??\C:\SHARED.cont0")
+        );
+        assert_eq!(
+            clfs_container_path(&utf16(r"log:\??\C:\SHARED::RM"), 12),
+            utf16(r"\??\C:\SHARED.cont12")
+        );
+        assert_eq!(
+            clfs_container_path(&utf16(r"\??\C:\KTM.BLF"), 2),
+            utf16(r"\??\C:\KTM.cont2")
+        );
+    }
+
+    #[test]
+    fn replay_records_matches_byte_stream_replay() {
+        let recs = vec![
+            Record::Enlist {
+                rm_guid: guid(1),
+                tx_guid: guid(2),
+                en_guid: guid(3),
+                notification_mask: 0x3F,
+                recovery_info: b"clfs-commit".to_vec(),
+            },
+            Record::Commit {
+                tx_guid: guid(2),
+                virtual_clock: 77,
+            },
+            Record::Enlist {
+                rm_guid: guid(1),
+                tx_guid: guid(4),
+                en_guid: guid(5),
+                notification_mask: 0x3F,
+                recovery_info: b"clfs-indoubt".to_vec(),
+            },
+            Record::Prepare {
+                tx_guid: guid(4),
+                virtual_clock: 88,
+            },
+        ];
+        let mut raw = Vec::new();
+        for r in &recs {
+            raw.extend_from_slice(&encode_record(r));
+        }
+        let from_bytes = replay(&raw);
+        let from_recs = replay_records(recs);
+        assert_eq!(from_recs.records_replayed, from_bytes.records_replayed);
+        assert_eq!(from_recs.max_virtual_clock, from_bytes.max_virtual_clock);
+        assert_eq!(from_recs.pending, from_bytes.pending);
     }
 }

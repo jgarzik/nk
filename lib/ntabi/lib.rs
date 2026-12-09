@@ -19,6 +19,7 @@
 
 pub mod alpc;
 pub mod cc;
+pub mod clfs;
 pub mod cm;
 pub mod disk;
 pub mod dma;

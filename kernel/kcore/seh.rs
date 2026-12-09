@@ -91,15 +91,15 @@ pub(crate) enum Guard {
 }
 
 /// Argument list accepted by [`call`]: fixed-length arrays `[usize; N]`
-/// (`N <= 10`) or an internal [`PackedArgs`] from [`DriverCall`], enforcing
-/// the 10-argument ceiling at compile time.
+/// (`N <= 12`) or an internal [`PackedArgs`] from [`DriverCall`], enforcing
+/// the 12-argument ceiling at compile time.
 pub(crate) trait CallArgs: sealed::Sealed {
     fn as_args(&self) -> &[usize];
 }
 
 /// Internal fixed-capacity argument packet produced by [`DriverCall`].
 struct PackedArgs {
-    args: [usize; 10],
+    args: [usize; 12],
     len: usize,
 }
 
@@ -125,17 +125,17 @@ macro_rules! impl_call_args_array {
     };
 }
 
-impl_call_args_array!(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10);
+impl_call_args_array!(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12);
 
 /// Stack packet forwarded through `cpu::guarded_call` to [`dispatch_many`].
 #[repr(C)]
 struct ManyArgs {
     routine: usize,
     len: usize,
-    args: [usize; 10],
+    args: [usize; 12],
 }
 
-/// Trampoline invoking `pkt.routine` with `pkt.len` (0..=10) register-sized
+/// Trampoline invoking `pkt.routine` with `pkt.len` (0..=12) register-sized
 /// arguments using the platform C calling convention.
 ///
 /// # Safety
@@ -145,154 +145,53 @@ struct ManyArgs {
 unsafe extern "C" fn dispatch_many(pkt: &ManyArgs) -> usize {
     let routine = pkt.routine;
     let a = &pkt.args;
+    macro_rules! invoke_arity {
+        ($($idx:literal : $ty:ty),*) => {{
+            // SAFETY: caller guarantees `routine` accepts this exact arity of
+            // register-sized C-ABI arguments and returns a register-sized value.
+            unsafe {
+                let f = core::mem::transmute::<usize, unsafe extern "C" fn($($ty),*) -> usize>(
+                    routine,
+                );
+                f($(a[$idx]),*)
+            }
+        }};
+    }
     // Every scalar/pointer parameter up to 8 bytes occupies one 64-bit register
     // or 8-byte stack slot on Windows x64 and ARM64.
     match pkt.len {
-        0 => {
-            // SAFETY: caller guarantees `routine` accepts 0 register-sized arguments.
-            let f =
-                unsafe { core::mem::transmute::<usize, unsafe extern "C" fn() -> usize>(routine) };
-            // SAFETY: invoking driver `routine` with 0 arguments.
-            unsafe { f() }
-        }
-        1 => {
-            // SAFETY: caller guarantees `routine` accepts 1 register-sized argument.
-            let f = unsafe {
-                core::mem::transmute::<usize, unsafe extern "C" fn(usize) -> usize>(routine)
-            };
-            // SAFETY: invoking driver `routine` with 1 argument.
-            unsafe { f(a[0]) }
-        }
-        2 => {
-            // SAFETY: caller guarantees `routine` accepts 2 register-sized arguments.
-            let f = unsafe {
-                core::mem::transmute::<usize, unsafe extern "C" fn(usize, usize) -> usize>(routine)
-            };
-            // SAFETY: invoking driver `routine` with 2 arguments.
-            unsafe { f(a[0], a[1]) }
-        }
-        3 => {
-            // SAFETY: caller guarantees `routine` accepts 3 register-sized arguments.
-            let f = unsafe {
-                core::mem::transmute::<usize, unsafe extern "C" fn(usize, usize, usize) -> usize>(
-                    routine,
-                )
-            };
-            // SAFETY: invoking driver `routine` with 3 arguments.
-            unsafe { f(a[0], a[1], a[2]) }
-        }
-        4 => {
-            // SAFETY: caller guarantees `routine` accepts 4 register-sized arguments.
-            let f = unsafe {
-                core::mem::transmute::<
-                    usize,
-                    unsafe extern "C" fn(usize, usize, usize, usize) -> usize,
-                >(routine)
-            };
-            // SAFETY: invoking driver `routine` with 4 arguments.
-            unsafe { f(a[0], a[1], a[2], a[3]) }
-        }
-        5 => {
-            // SAFETY: caller guarantees `routine` accepts 5 register-sized arguments.
-            let f = unsafe {
-                core::mem::transmute::<
-                    usize,
-                    unsafe extern "C" fn(usize, usize, usize, usize, usize) -> usize,
-                >(routine)
-            };
-            // SAFETY: invoking driver `routine` with 5 arguments.
-            unsafe { f(a[0], a[1], a[2], a[3], a[4]) }
-        }
-        6 => {
-            // SAFETY: caller guarantees `routine` accepts 6 register-sized arguments.
-            let f = unsafe {
-                core::mem::transmute::<
-                    usize,
-                    unsafe extern "C" fn(usize, usize, usize, usize, usize, usize) -> usize,
-                >(routine)
-            };
-            // SAFETY: invoking driver `routine` with 6 arguments.
-            unsafe { f(a[0], a[1], a[2], a[3], a[4], a[5]) }
-        }
-        7 => {
-            // SAFETY: caller guarantees `routine` accepts 7 register-sized arguments.
-            let f = unsafe {
-                core::mem::transmute::<
-                    usize,
-                    unsafe extern "C" fn(usize, usize, usize, usize, usize, usize, usize) -> usize,
-                >(routine)
-            };
-            // SAFETY: invoking driver `routine` with 7 arguments.
-            unsafe { f(a[0], a[1], a[2], a[3], a[4], a[5], a[6]) }
-        }
-        8 => {
-            // SAFETY: caller guarantees `routine` accepts 8 register-sized arguments.
-            let f = unsafe {
-                core::mem::transmute::<
-                    usize,
-                    unsafe extern "C" fn(
-                        usize,
-                        usize,
-                        usize,
-                        usize,
-                        usize,
-                        usize,
-                        usize,
-                        usize,
-                    ) -> usize,
-                >(routine)
-            };
-            // SAFETY: invoking driver `routine` with 8 arguments.
-            unsafe { f(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]) }
-        }
-        9 => {
-            // SAFETY: caller guarantees `routine` accepts 9 register-sized arguments.
-            let f = unsafe {
-                core::mem::transmute::<
-                    usize,
-                    unsafe extern "C" fn(
-                        usize,
-                        usize,
-                        usize,
-                        usize,
-                        usize,
-                        usize,
-                        usize,
-                        usize,
-                        usize,
-                    ) -> usize,
-                >(routine)
-            };
-            // SAFETY: invoking driver `routine` with 9 arguments.
-            unsafe { f(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8]) }
-        }
-        10 => {
-            // SAFETY: caller guarantees `routine` accepts 10 register-sized arguments.
-            let f = unsafe {
-                core::mem::transmute::<
-                    usize,
-                    unsafe extern "C" fn(
-                        usize,
-                        usize,
-                        usize,
-                        usize,
-                        usize,
-                        usize,
-                        usize,
-                        usize,
-                        usize,
-                        usize,
-                    ) -> usize,
-                >(routine)
-            };
-            // SAFETY: invoking driver `routine` with 10 arguments.
-            unsafe { f(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9]) }
-        }
+        0 => invoke_arity!(),
+        1 => invoke_arity!(0: usize),
+        2 => invoke_arity!(0: usize, 1: usize),
+        3 => invoke_arity!(0: usize, 1: usize, 2: usize),
+        4 => invoke_arity!(0: usize, 1: usize, 2: usize, 3: usize),
+        5 => invoke_arity!(0: usize, 1: usize, 2: usize, 3: usize, 4: usize),
+        6 => invoke_arity!(0: usize, 1: usize, 2: usize, 3: usize, 4: usize, 5: usize),
+        7 => invoke_arity!(0: usize, 1: usize, 2: usize, 3: usize, 4: usize, 5: usize, 6: usize),
+        8 => invoke_arity!(
+            0: usize, 1: usize, 2: usize, 3: usize, 4: usize, 5: usize, 6: usize, 7: usize
+        ),
+        9 => invoke_arity!(
+            0: usize, 1: usize, 2: usize, 3: usize, 4: usize, 5: usize, 6: usize, 7: usize,
+            8: usize
+        ),
+        10 => invoke_arity!(
+            0: usize, 1: usize, 2: usize, 3: usize, 4: usize, 5: usize, 6: usize, 7: usize,
+            8: usize, 9: usize
+        ),
+        11 => invoke_arity!(
+            0: usize, 1: usize, 2: usize, 3: usize, 4: usize, 5: usize, 6: usize, 7: usize,
+            8: usize, 9: usize, 10: usize
+        ),
+        12 => invoke_arity!(
+            0: usize, 1: usize, 2: usize, 3: usize, 4: usize, 5: usize, 6: usize, 7: usize,
+            8: usize, 9: usize, 10: usize, 11: usize
+        ),
         n => debug::bugcheck(format_args!("seh::dispatch_many unsupported arity {n}")),
     }
 }
 
-/// Call `routine`, a driver's, with up to ten register-sized arguments. Every
+/// Call `routine`, a driver's, with up to twelve register-sized arguments. Every
 /// call NK makes into a driver goes through here: the frame between is one the
 /// dispatcher knows, and `guard` says what it is to do there.
 ///
@@ -313,8 +212,8 @@ pub(crate) unsafe fn call(routine: usize, args: impl CallArgs, guard: &Guard) ->
                 "seh::call(Guard::Builtin) target {routine:#x} lies outside ntoskrnl.exe"
             ));
         }
-        assert!(slice.len() <= 10, "seh::call supports at most 10 arguments");
-        let mut padded = [0usize; 10];
+        assert!(slice.len() <= 12, "seh::call supports at most 12 arguments");
+        let mut padded = [0usize; 12];
         padded[..slice.len()].copy_from_slice(slice);
         let pkt = ManyArgs {
             routine,
@@ -343,7 +242,7 @@ pub(crate) unsafe fn call(routine: usize, args: impl CallArgs, guard: &Guard) ->
             unsafe { cpu::guarded_call(routine, buf, core::ptr::from_ref(guard).cast(), true) }
         });
     }
-    let mut padded = [0usize; 10];
+    let mut padded = [0usize; 12];
     padded[..slice.len()].copy_from_slice(slice);
     let pkt = ManyArgs {
         routine,
@@ -483,7 +382,7 @@ pub(crate) trait DriverAbi: DriverSig {
     type Args;
     type Out: Ret;
     const ARITY: usize;
-    fn pack(args: Self::Args) -> [usize; 10];
+    fn pack(args: Self::Args) -> [usize; 12];
 }
 
 macro_rules! impl_driver_abi {
@@ -493,9 +392,9 @@ macro_rules! impl_driver_abi {
             type Out = R;
             const ARITY: usize = $arity;
             #[inline(always)]
-            fn pack(args: Self::Args) -> [usize; 10] {
+            fn pack(args: Self::Args) -> [usize; 12] {
                 #[allow(unused_mut)]
-                let mut out = [0usize; 10];
+                let mut out = [0usize; 12];
                 $(out[$idx] = args.$idx.to_reg();)*
                 let _ = args;
                 out
@@ -506,9 +405,9 @@ macro_rules! impl_driver_abi {
             type Out = R;
             const ARITY: usize = $arity;
             #[inline(always)]
-            fn pack(args: Self::Args) -> [usize; 10] {
+            fn pack(args: Self::Args) -> [usize; 12] {
                 #[allow(unused_mut)]
-                let mut out = [0usize; 10];
+                let mut out = [0usize; 12];
                 $(out[$idx] = args.$idx.to_reg();)*
                 let _ = args;
                 out
@@ -519,9 +418,9 @@ macro_rules! impl_driver_abi {
             type Out = R;
             const ARITY: usize = $arity;
             #[inline(always)]
-            fn pack(args: Self::Args) -> [usize; 10] {
+            fn pack(args: Self::Args) -> [usize; 12] {
                 #[allow(unused_mut)]
-                let mut out = [0usize; 10];
+                let mut out = [0usize; 12];
                 $(out[$idx] = args.$idx.to_reg();)*
                 let _ = args;
                 out
@@ -532,9 +431,9 @@ macro_rules! impl_driver_abi {
             type Out = R;
             const ARITY: usize = $arity;
             #[inline(always)]
-            fn pack(args: Self::Args) -> [usize; 10] {
+            fn pack(args: Self::Args) -> [usize; 12] {
                 #[allow(unused_mut)]
-                let mut out = [0usize; 10];
+                let mut out = [0usize; 12];
                 $(out[$idx] = args.$idx.to_reg();)*
                 let _ = args;
                 out
