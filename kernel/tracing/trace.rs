@@ -751,13 +751,15 @@ fn handle_logger_control<'s>(
         if let Some((id, sid)) = started_session {
             {
                 let mut g = TRACE_STATE.lock();
-                g.sessions.retain(|s| s.session_id != sid);
-                g.enables.retain(|e| e.logger_id != id);
-                if g.sessions.is_empty() {
-                    g.sessions.shrink_to_fit();
-                }
-                if g.enables.is_empty() {
-                    g.enables.shrink_to_fit();
+                if let Some(pos) = g.sessions.iter().position(|s| s.session_id == sid) {
+                    g.sessions.swap_remove(pos);
+                    g.enables.retain(|e| e.logger_id != id);
+                    if g.sessions.is_empty() {
+                        g.sessions.shrink_to_fit();
+                    }
+                    if g.enables.is_empty() {
+                        g.enables.shrink_to_fit();
+                    }
                 }
             }
             drain_consumers_for_session(sid);

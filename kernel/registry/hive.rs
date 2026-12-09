@@ -578,23 +578,54 @@ fn load_hive_internal(
             let stamp = now();
             let mut hive = HIVE.lock();
             let mut cur = hive.root().map_err(status)?;
-            let mut created_any = false;
+            let mut first_created: Option<KeyId> = None;
+            let rollback_created = |hive: &mut super::HiveState,
+                                    mounts: &mut [MountedHive],
+                                    first: Option<KeyId>,
+                                    cur: KeyId| {
+                if let Some(first) = first
+                    && hive.remove_subtree(first, true).is_err()
+                {
+                    // Under extreme OOM `remove_subtree` may fail; keep
+                    // `write_seq` and enclosing parent mounts consistent
+                    // with the remaining intermediate subkeys.
+                    hive.bump_write_seq();
+                    for m in mounts.iter_mut() {
+                        if hive.is_descendant(m.root, cur) {
+                            m.dirty = true;
+                            m.generation = m.generation.wrapping_add(1);
+                        }
+                    }
+                }
+            };
             for part in &parts_wide {
-                let (child, created) = hive.create(cur, part).map_err(status)?;
+                let (child, created) = match hive.create(cur, part) {
+                    Ok(res) => res,
+                    Err(e) => {
+                        rollback_created(&mut hive, &mut mounts, first_created, cur);
+                        return Err(status(e));
+                    }
+                };
                 if created {
                     hive.set_last_write(child, stamp).ok();
                     hive.set_last_write(cur, stamp).ok();
-                    created_any = true;
+                    if first_created.is_none() {
+                        first_created = Some(child);
+                    }
                 }
                 cur = child;
             }
             if mounts.iter().any(|m| m.root == cur) {
+                rollback_created(&mut hive, &mut mounts, first_created, cur);
                 return Err(STATUS_OBJECT_NAME_COLLISION);
             }
-            hive.graft(cur, &staged, staged_root).map_err(status)?;
+            if let Err(e) = hive.graft(cur, &staged, staged_root) {
+                rollback_created(&mut hive, &mut mounts, first_created, cur);
+                return Err(status(e));
+            }
             hive.opened(cur);
             let graft_write_seq = hive.bump_write_seq();
-            if created_any {
+            if first_created.is_some() {
                 // Any pre-existing enclosing parent mount is now dirty because
                 // we created intermediate subkeys under it.
                 for m in mounts.iter_mut() {

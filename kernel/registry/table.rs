@@ -278,7 +278,8 @@ impl CapturedQuery {
         }
         let chars = query::string_to_store(text);
         let room = chars.len().checked_add(2).ok_or(STATUS_BUFFER_TOO_SMALL)?;
-        let chars_len = u16::try_from(chars.len()).map_err(|_| STATUS_BUFFER_OVERFLOW)?;
+        let room_u16 = u16::try_from(room).map_err(|_| STATUS_BUFFER_TOO_SMALL)?;
+        let chars_len = room_u16 - 2;
         let string_base = target
             .cast::<UNICODE_STRING>()
             .wrapping_add(slot)
@@ -295,9 +296,7 @@ impl CapturedQuery {
         // SAFETY: per `CapturedQuery` invariants, `target[slot]` is a caller-owned `UNICODE_STRING`.
         let existing = unsafe { buf_ptr.read_unaligned() }.cast::<u8>();
         if existing.is_null() {
-            let Ok(maximum) = u16::try_from(room) else {
-                return Err(STATUS_BUFFER_TOO_SMALL);
-            };
+            let maximum = room_u16;
             let mut owned = pool::PoolBlock::try_alloc(room, TAG_STRING)?;
             // SAFETY: `owned` is a freshly allocated writable block of `room` bytes.
             let Some(mut dst) = (unsafe { ForeignSliceMut::from_raw(owned.as_mut_ptr(), room) })
