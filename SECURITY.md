@@ -5,11 +5,16 @@ NK is a research kernel, not a system to deploy.
 ## What NK does not protect against
 
 - **Drivers run in kernel mode without HVCI/IOMMU isolation.** When UEFI
-  Secure Boot is enabled or `ci=enforce` is set on the kernel command line,
-  NK enforces Authenticode PE signature verification against the built-in
-  Microsoft Root CA 2010 anchor and UEFI `db`/`dbx` signature databases
-  (`STATUS_INVALID_IMAGE_HASH` on unsigned, tampered, untrusted, or revoked
-  images; `ci=testsigning` is honored only when Secure Boot is disabled). In
+  Secure Boot is enabled, `nkload` verifies `\NK\nkkrnl.exe` against the
+  firmware's UEFI `db`/`dbx` signature databases (`CiPolicy::UefiSecureBoot`)
+  and ignores unsigned `\NK\cmdline.txt`. When Secure Boot is enabled or
+  `ci=enforce` is set on the kernel command line, `nkkrnl` enforces Windows
+  KMCS driver verification (`CiPolicy::Strict`: Authenticode PE signature
+  chaining to the built-in Microsoft Root CA 2010 anchor with Windows System
+  Component or WHQL EKU; UEFI `db` CAs are not trusted as ring-0 kernel roots
+  and UEFI `dbx` cert revocations are not applied to inbox driver chains;
+  `STATUS_INVALID_IMAGE_HASH` on unsigned, tampered, or untrusted images;
+  `ci=testsigning` is honored only when Secure Boot is disabled). In
   default non-Secure-Boot development boots, signature enforcement is off;
   once loaded, a driver runs in Ring 0 without IOMMU or HVCI confinement.
   Load only drivers you trust, in a virtual machine.
