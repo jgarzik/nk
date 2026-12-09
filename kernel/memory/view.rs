@@ -2310,7 +2310,7 @@ pub(crate) fn fault_mapped_page(
             if hw_prot.exec {
                 // Ensure freshly loaded/relocated image code pages are visible
                 // to the instruction cache on weakly-ordered architectures (arm64).
-                arch::sync_icache(phys_to_virt(install_pa), PAGE_SIZE);
+                arch::sync_icache(phys_to_virt(install_pa).addr(), PAGE_SIZE);
             }
             let mut inner = space.lock();
             if !vad_still_expected(&inner, vad, page, expected_raw) {

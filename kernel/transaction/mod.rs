@@ -208,6 +208,10 @@ pub(super) struct EnlistmentState {
     pub(super) recovery_info: Vec<u8>,
 }
 
+/// Caller-supplied opaque KTM enlistment key pointer (preserved without
+/// provenance exposure across `TmCreateEnlistment` / `TmReferenceEnlistmentKey`).
+struct EnlistmentKey(*mut c_void);
+
 /// Body of an `EN_TYPE` (`\ObjectTypes\TmEn`) object.
 #[repr(C)]
 pub(crate) struct Enlistment {
@@ -220,7 +224,7 @@ pub(crate) struct Enlistment {
     pub(super) notification_mask: u32,
     pub(super) create_options: u32,
     // ATOMIC(protocol(Lock-Free Publication and Claims)): enlistment key pointer published/cleared atomically
-    pub(super) enlistment_key: AtomicUsize,
+    pub(super) enlistment_key: core::sync::atomic::AtomicPtr<c_void>,
     // ATOMIC(lock): KTM enlistment key reference count
     pub(super) key_refs: AtomicU32,
     /// Stored outcome & virtual clock for WAL-recovered enlistments (`tx.is_none()`),
@@ -460,7 +464,9 @@ pub(super) fn create_enlistment_handle(
         created_sd,
         create_options,
         notification_mask,
-        enlistment_key_addr,
+        EnlistmentKey(
+            crate::syscall::capture::UserVa::from_usize(enlistment_key_addr).as_mut_ptr(),
+        ),
     )
 }
 
@@ -1574,7 +1580,7 @@ impl Enlistment {
     /// Deliver a single 2PC notification (`mask`) to this enlistment's resource
     /// manager (either via its registered callback or by queueing on `rm.notifications`).
     fn deliver_notification(&self, mask: u32, vclock: i64) {
-        let en_key = self.enlistment_key.load(Ordering::Acquire);
+        let en_key = self.enlistment_key.load(Ordering::Acquire).addr();
         let (cb, rm_key) = {
             let mut rm_st = self.rm.state.lock();
             if let Some(cb_addr) = rm_st.callback.addr() {
@@ -1778,7 +1784,7 @@ impl ResourceManager {
                 id: AtomicU64::new(0),
                 notification_mask: entry.notification_mask,
                 create_options: 0,
-                enlistment_key: AtomicUsize::new(0),
+                enlistment_key: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
                 key_refs: AtomicU32::new(1),
                 recovered_outcome: entry.outcome,
                 recovered_vclock: entry.virtual_clock,
@@ -1980,7 +1986,7 @@ fn create_enlistment_inner(
     created_sd: Option<Vec<u8>>,
     create_options: u32,
     notification_mask: u32,
-    enlistment_key_addr: usize,
+    enlistment_key: EnlistmentKey,
 ) -> Result<handle::PendingHandle, NTSTATUS> {
     // Persistent TMs must complete `NtRecoverTransactionManager` before accepting
     // enlistments so WAL appends never overwrite unrecovered log records.
@@ -1996,7 +2002,7 @@ fn create_enlistment_inner(
         id: AtomicU64::new(0),
         notification_mask,
         create_options,
-        enlistment_key: AtomicUsize::new(enlistment_key_addr),
+        enlistment_key: core::sync::atomic::AtomicPtr::new(enlistment_key.0),
         key_refs: AtomicU32::new(1),
         recovered_outcome: Outcome::Undetermined,
         recovered_vclock: 0,
@@ -2174,7 +2180,7 @@ pub(crate) unsafe extern "C" fn TmCreateEnlistment(
             created_sd,
             create_options,
             notification_mask,
-            enlistment_key.expose_provenance(),
+            EnlistmentKey(enlistment_key),
         )
         .and_then(handle::PendingHandle::publish)
     });
@@ -2205,7 +2211,7 @@ pub(crate) unsafe extern "C" fn TmEnableCallbacks(
     let rm = unsafe { &*resource_manager };
     let mut st = rm.state.lock();
     st.callback = kcore::seh::DriverFn::new(callback_routine);
-    st.rm_key = rm_key.expose_provenance();
+    st.rm_key = rm_key.addr();
     STATUS_SUCCESS
 }
 
@@ -2373,7 +2379,7 @@ pub(crate) unsafe extern "C" fn TmReferenceEnlistmentKey(
     en.key_refs.fetch_add(1, Ordering::AcqRel);
     let k = en.enlistment_key.load(Ordering::Acquire);
     // SAFETY: `key` is writable per caller contract.
-    unsafe { key.write_unaligned(core::ptr::with_exposed_provenance_mut(k)) };
+    unsafe { key.write_unaligned(k) };
     STATUS_SUCCESS
 }
 

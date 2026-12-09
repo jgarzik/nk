@@ -1858,7 +1858,7 @@ fn allocate(
             }
             // SAFETY: `thread` is exclusively owned unpublished `Thread` storage.
             unsafe { super::object::init_wait_list(thread.cast()) };
-            let xstate_area = arch::xstate_align_area(th.xstate_buf.as_ptr().cast());
+            let xstate_area = arch::xstate_align_area(&th.xstate_buf);
             // SAFETY: `xstate_area` lies inside `th.xstate_buf`, exclusively owned here.
             unsafe { arch::xstate_init_area(xstate_area) };
             // SAFETY: `th` is exclusively owned unpublished `Thread` storage.

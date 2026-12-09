@@ -727,14 +727,14 @@ pub(crate) fn counter() -> u64 {
 /// Make freshly written code executable: clean the data cache to the
 /// point of unification for mapped pages in `[start, start + len)`, then drop
 /// every cached instruction. Unmapped pages are skipped safely.
-pub(crate) fn sync_icache(start: *const u8, len: usize) {
+pub(crate) fn sync_icache(start: usize, len: usize) {
     const PAGE: usize = crate::memory::PAGE_SIZE;
     if len == 0 {
         return;
     }
     let line = dcache_line_size();
-    let end = (start as usize).saturating_add(len);
-    let mut cur = start as usize;
+    let end = start.saturating_add(len);
+    let mut cur = start;
     while cur < end {
         let page_va = cur & !(PAGE - 1);
         let page_end = page_va.saturating_add(PAGE);
@@ -773,8 +773,10 @@ impl XSaveArea {
 /// Size of the per-thread extended-state inline buffer (unused on arm64).
 pub(crate) const XSTATE_BUF_SIZE: usize = 64;
 
-pub(crate) fn xstate_align_area(buf: *mut u8) -> *mut u8 {
-    buf
+pub(crate) fn xstate_align_area(
+    buf: &crate::object::object::Opaque<[u8; XSTATE_BUF_SIZE]>,
+) -> *mut u8 {
+    buf.as_ptr().cast()
 }
 
 pub(crate) fn xstate_area_size() -> usize {
@@ -824,8 +826,8 @@ pub(crate) fn xstate_self_test() -> Result<(), &'static str> {
 /// Make memory hold what the data cache holds of mapped pages in
 /// `[start, start + len)`, and drop the cached lines, for a device that reads
 /// or writes the range behind the processor's back. Unmapped pages are skipped.
-pub(crate) fn sync_dcache(start: *const u8, len: usize) {
-    invalidate_cache_range(start as usize, len);
+pub(crate) fn sync_dcache(start: usize, len: usize) {
+    invalidate_cache_range(start, len);
 }
 
 /// Whether DMA common buffers allocated with `CacheEnabled == FALSE` require

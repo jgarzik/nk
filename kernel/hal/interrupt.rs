@@ -584,15 +584,15 @@ pub(crate) fn init() {
     use super::dispatch::{HalAcpiDispatchTable, HalPrivateDispatchTable, acpi_slot, private_slot};
     HalPrivateDispatchTable.provide(
         private_slot("HalIsInterruptTypeSecondary"),
-        HalIsInterruptTypeSecondary as *const (),
+        super::dispatch::HalRoutine(HalIsInterruptTypeSecondary as *const ()),
     );
     HalPrivateDispatchTable.provide(
         private_slot("HalAddInterruptRemapping"),
-        HalAddInterruptRemapping as *const (),
+        super::dispatch::HalRoutine(HalAddInterruptRemapping as *const ()),
     );
     HalAcpiDispatchTable.provide(
         acpi_slot("HalInterruptGetApicVersion"),
-        HalInterruptGetApicVersion as *const (),
+        super::dispatch::HalRoutine(HalInterruptGetApicVersion as *const ()),
     );
 }
 

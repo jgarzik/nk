@@ -688,7 +688,7 @@ pub(crate) unsafe extern "C" fn KeFlushIoBuffers(
     // SAFETY: caller guarantees `mdl` is a readable MDL.
     let byte_count = unsafe { byte_count_slot.read() };
     let start = start_va.cast::<u8>().wrapping_add(byte_offset as usize);
-    arch::sync_dcache(start, byte_count as usize);
+    arch::sync_dcache(start.addr(), byte_count as usize);
 }
 
 /// [`KeFlushWriteBuffer`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-keflushwritebuffer):

@@ -53,11 +53,16 @@ const MAGIC_ACCESS_INFO: u64 = 0x4E4B_544F_4B4E_4149;
 /// so `TokenLinkedToken` can pair tokens (including mutual UAC pairs) without
 /// creating strong `ObRef` reference cycles. Entries are inserted on creation
 /// and removed in `TokenBody::drop` before the pool block is freed.
-static TOKEN_REGISTRY: crate::kcore::SpinLock<alloc::collections::BTreeMap<u64, usize>> =
-    crate::kcore::SpinLock::new(
-        crate::kcore::Rank::TableLeaf,
-        alloc::collections::BTreeMap::new(),
-    );
+struct TokenRegistry(alloc::collections::BTreeMap<u64, object::Weak<TokenBody, Self>>);
+
+// SAFETY: `TokenBody::drop` removes this token's `TokenId` entry under
+// `TOKEN_REGISTRY` before the OB pool block is freed.
+unsafe impl object::WeakGuarded<TokenRegistry> for TokenBody {}
+
+static TOKEN_REGISTRY: crate::kcore::SpinLock<TokenRegistry> = crate::kcore::SpinLock::new(
+    crate::kcore::Rank::TableLeaf,
+    TokenRegistry(alloc::collections::BTreeMap::new()),
+);
 
 /// Mutable default-SD overrides (`TokenOwner`, `TokenPrimaryGroup`,
 /// `TokenDefaultDacl`) stored behind `Arc<Vec<u8>>` so `snapshot()` clones only
@@ -137,8 +142,12 @@ impl Drop for TokenBody {
     fn drop(&mut self) {
         if self.token.token_id != 0 {
             let mut reg = TOKEN_REGISTRY.lock();
-            if reg.get(&self.token.token_id).copied() == Some(core::ptr::from_mut(self).addr()) {
-                reg.remove(&self.token.token_id);
+            if reg
+                .0
+                .get(&self.token.token_id)
+                .is_some_and(|w| w.ptr_addr() == core::ptr::from_mut(self).addr())
+            {
+                reg.0.remove(&self.token.token_id);
             }
         }
     }
@@ -283,7 +292,9 @@ pub(crate) fn create(mut token: Token) -> Option<object::ObRef<TokenBody>> {
     }))?;
     let tid = held.token.token_id;
     if tid != 0 {
-        TOKEN_REGISTRY.lock().insert(tid, held.as_ptr().addr());
+        let mut reg = TOKEN_REGISTRY.lock();
+        let (table, witness) = reg.split_mut();
+        table.0.insert(tid, object::Weak::from_ref(&held, witness));
     }
     // SAFETY: `held` owns a live freshly created `TOKEN_TYPE` object.
     unsafe {
@@ -624,16 +635,12 @@ impl TokenBody {
     /// it is still live.
     pub(crate) fn linked_token(&self) -> Option<object::ObRef<TokenBody>> {
         let id = self.defaults.lock().linked_token_id?;
-        let untyped = {
-            let reg = TOKEN_REGISTRY.lock();
-            let addr = *reg.get(&id)?;
-            // SAFETY: `addr` is registered in `TOKEN_REGISTRY` and removed in
-            // `TokenBody::drop` before its pool memory is freed; `ObRef::try_new`
-            // atomically bumps the refcount only if still > 0 while `TOKEN_REGISTRY`
-            // prevents teardown from freeing the block.
-            unsafe { object::ObRef::try_new(core::ptr::with_exposed_provenance_mut::<u8>(addr)) }?
-        };
-        untyped.downcast::<TokenBody>().ok()
+        let mut reg = TOKEN_REGISTRY.lock();
+        let (table, witness) = reg.split_mut();
+        // SAFETY: `TokenBody::drop` removes this `TokenId` entry under
+        // `TOKEN_REGISTRY` before freeing the pool block; `witness` proves the
+        // lock is held while `upgrade` atomically bumps the refcount.
+        unsafe { table.0.get(&id)?.upgrade(witness) }
     }
 
     /// Update the token's per-token audit policy blob (`TokenAuditPolicy`),

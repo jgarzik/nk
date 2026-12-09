@@ -733,7 +733,7 @@ fn pin_file_data(
                 if bcbs.try_reserve(1).is_err() {
                     return (None, false, false);
                 }
-                let slot = super::BcbSlot::new(fresh_nn);
+                let slot = super::BcbSlot(fresh_nn);
                 bcbs.insert(at, slot);
                 (slot, true)
             }

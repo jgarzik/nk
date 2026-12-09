@@ -314,7 +314,7 @@ impl Drop for ResourceGuard {
             let mut lock = unsafe { Locked::take(self.resource) };
             let mut state = lock.read();
             let Ok(then) = state.release(lock.owners(), self.owner_thread) else {
-                not_owned(self.resource, self.owner_thread);
+                not_owned(self.resource.addr(), self.owner_thread);
             };
             let waiters = lock.grant(&mut state, then);
             lock.write(&state);
@@ -487,9 +487,9 @@ unsafe fn wake(mut waiters: *mut Waiter) {
     }
 }
 
-fn not_owned(resource: *mut ERESOURCE, thread: usize) -> ! {
+fn not_owned(resource_addr: usize, thread: usize) -> ! {
     crate::debug::bugcheck(format_args!(
-        "0x000000E3 RESOURCE_NOT_OWNED: the resource at {resource:p} is not owned by \
+        "0x000000E3 RESOURCE_NOT_OWNED: the resource at {resource_addr:#x} is not owned by \
          thread {thread:#x} in the way it gives it up"
     ))
 }
@@ -702,7 +702,7 @@ unsafe fn set_owner_pointer(resource: *mut ERESOURCE, owner: usize) {
     }
     let mut state = lock.read();
     if state.set_owner(lock.owners(), me, owner).is_err() {
-        not_owned(resource, me);
+        not_owned(resource.addr(), me);
     }
     lock.write(&state);
 }
@@ -759,7 +759,7 @@ pub(crate) unsafe extern "C" fn ExConvertExclusiveToSharedLite(resource: *mut ER
         let mut lock = unsafe { Locked::take(resource) };
         let mut state = lock.read();
         let Ok(then) = state.convert_exclusive_to_shared(me) else {
-            not_owned(resource, me);
+            not_owned(resource.addr(), me);
         };
         let waiters = lock.grant(&mut state, then);
         lock.write(&state);

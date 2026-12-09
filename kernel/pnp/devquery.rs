@@ -101,8 +101,8 @@ impl PendedIrp {
         Self(core::ptr::NonNull::new(req).expect("pended IRP is non-null"))
     }
 
-    fn matches(&self, req: *mut IRP) -> bool {
-        core::ptr::eq(self.0.as_ptr(), req)
+    fn matches(&self, req_addr: usize) -> bool {
+        self.0.as_ptr().addr() == req_addr
     }
 
     /// Atomically clear `CancelRoutine` and detach the IRP for completion.
@@ -351,7 +351,7 @@ unsafe extern "C" fn cancel_wait_irp(_dev: *mut DEVICE_OBJECT, req: *mut IRP) {
     {
         let mut sessions = SESSIONS.lock();
         for s in sessions.iter_mut() {
-            if s.wait_irp.as_ref().is_some_and(|p| p.matches(req)) {
+            if s.wait_irp.as_ref().is_some_and(|p| p.matches(req.addr())) {
                 s.wait_irp = None;
             }
         }

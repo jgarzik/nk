@@ -2047,10 +2047,10 @@ pub(crate) unsafe fn capture_sd(
             for (i, slot) in ptrs.iter_mut().enumerate() {
                 let off = u32::from_le_bytes(rel_hdr[4 + i * 4..8 + i * 4].try_into().unwrap());
                 if off != 0 {
-                    let Some(addr) = base.checked_add(off as usize) else {
+                    if base.checked_add(off as usize).is_none() {
                         return Err(STATUS_ACCESS_VIOLATION);
-                    };
-                    *slot = core::ptr::with_exposed_provenance(addr);
+                    }
+                    *slot = descriptor.cast::<u8>().wrapping_add(off as usize);
                 }
             }
             ptrs
@@ -2071,7 +2071,7 @@ pub(crate) unsafe fn capture_sd(
             let mut ptrs = [core::ptr::null(); 4];
             for (i, slot) in ptrs.iter_mut().enumerate() {
                 let raw = usize::from_le_bytes(abs_hdr[8 + i * 8..16 + i * 8].try_into().unwrap());
-                *slot = core::ptr::with_exposed_provenance(raw);
+                *slot = capture::nested_va_ptr(crate::syscall::capture::UserVa::from_usize(raw));
             }
             ptrs
         };

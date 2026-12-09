@@ -119,14 +119,9 @@ pub(crate) type DirtyPageRoutine = unsafe extern "C" fn(
 
 /// Typed entry in [`Scm`]'s BCB list (`Scm::bcbs`).
 #[derive(Clone, Copy)]
-pub(crate) struct BcbSlot(NonNull<pin::Bcb>);
+pub(crate) struct BcbSlot(pub(super) NonNull<pin::Bcb>);
 
 impl BcbSlot {
-    #[inline]
-    pub(super) fn new(ptr: NonNull<pin::Bcb>) -> Self {
-        Self(ptr)
-    }
-
     #[inline]
     pub(super) fn as_ptr(self) -> *mut pin::Bcb {
         self.0.as_ptr()

@@ -936,7 +936,10 @@ pub(crate) fn allocate_virtual_memory_ex<'s>(
                 // single captured `param` snapshot.
                 let req = unsafe {
                     UserIn::<MEM_ADDRESS_REQUIREMENTS>::new(
-                        core::ptr::with_exposed_provenance(crate::rt::usize_from_u64(param.Value)),
+                        crate::syscall::capture::nested_va_ptr(
+                            crate::syscall::capture::UserVa::from_u64(param.Value),
+                        )
+                        .cast(),
                         rq,
                     )
                 }
@@ -1620,7 +1623,9 @@ pub(crate) fn query_virtual_memory(
             let hdr = nk_ntabi::io::UNICODE_STRING {
                 Length: us_len,
                 MaximumLength: us_max_len,
-                Buffer: core::ptr::with_exposed_provenance_mut(buf_va),
+                Buffer: crate::syscall::capture::nested_va_ptr_mut(
+                    crate::syscall::capture::UserVa::from_usize(buf_va),
+                ),
             };
             let mut out = memory_information.into_out();
             out.write_unicode_string(hdr)?;
@@ -2330,13 +2335,11 @@ pub(crate) unsafe extern "C" fn MmCopyVirtualMemory(
 
         let src_ptr = match &src_pin {
             Some((_, pa)) => phys_to_virt(*pa).cast_const(),
-            None => core::ptr::with_exposed_provenance::<u8>(crate::rt::usize_from_u64(cur_src)),
+            None => from_address.cast::<u8>().wrapping_add(copied),
         };
         let dst_ptr = match &dst_pin {
             Some((_, pa)) => phys_to_virt(*pa),
-            None => {
-                core::ptr::with_exposed_provenance_mut::<u8>(crate::rt::usize_from_u64(cur_dst))
-            }
+            None => to_address.cast::<u8>().wrapping_add(copied),
         };
 
         // SAFETY: user endpoints are pinned in PFN database until `dst_pin`/`src_pin` drop;
@@ -2582,7 +2585,7 @@ fn resolve_in_space(
                 return UserFault::AccessViolation;
             };
             if executable {
-                arch::sync_icache(phys_to_virt(new_pa), PAGE_SIZE);
+                arch::sync_icache(phys_to_virt(new_pa).addr(), PAGE_SIZE);
             }
             let new_pte = valid_user_pte(new_pa, hw_prot, false);
             match inner.replace_pte_bbm(page, new_pte) {
@@ -3268,7 +3271,7 @@ pub(crate) fn flush_instruction_cache(
                 let lo = va.max(start) - va;
                 let hi = (va + page_size).min(end) - va;
                 let kva = phys_to_virt(pa.saturating_add(lo));
-                crate::arch::sync_icache(kva, crate::rt::usize_from_u64(hi - lo));
+                crate::arch::sync_icache(kva.addr(), crate::rt::usize_from_u64(hi - lo));
             }
             va = va.saturating_add(page_size);
         }

@@ -81,10 +81,10 @@ struct ChannelState {
 /// the alias and frees both its VA reservation and backing contiguous buffer
 /// on [`Drop`].
 /// RAII owner of a contiguous allocation from `mm::contig`.
-struct ContigBuffer(usize);
+struct ContigBuffer(memory::Pa);
 
 impl ContigBuffer {
-    fn into_raw(self) -> usize {
+    fn into_raw(self) -> memory::Pa {
         let this = core::mem::ManuallyDrop::new(self);
         this.0
     }
@@ -95,7 +95,7 @@ impl Drop for ContigBuffer {
         // SAFETY: `self` uniquely owns this contiguous buffer; when embedded in
         // `UncachedCommon`, `mapping` is declared first so its uncached alias
         // is unmapped and freed before this physical buffer is released.
-        unsafe { contig::free(core::ptr::with_exposed_provenance_mut(self.0)) };
+        unsafe { contig::free(memory::phys_to_virt(self.0)) };
     }
 }
 
@@ -471,9 +471,9 @@ unsafe fn common_buffer(
     if buffer.is_null() {
         return core::ptr::null_mut();
     }
-    let pa = memory::direct_to_phys(buffer);
+    let pa = memory::direct_to_phys(buffer.addr());
     let pages = (length as usize).div_ceil(PAGE_SIZE).max(1);
-    let backing = ContigBuffer(buffer.addr());
+    let backing = ContigBuffer(pa);
     let mut iommu_entry = if let Some(dom) = domain {
         let Some(iova) =
             super::iommu::map_contiguous_in_range(dom, pa, pages, lowest, max_bus, true, true)

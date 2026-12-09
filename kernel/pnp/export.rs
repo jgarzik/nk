@@ -46,8 +46,8 @@ pub(crate) unsafe extern "C" fn IoInvalidateDeviceRelations(
 /// The node of `device`, which must be a physical device object the
 /// manager knows: Windows refuses any other device
 /// (`STATUS_INVALID_DEVICE_REQUEST`).
-fn node_of(device: *mut DEVICE_OBJECT) -> Result<Node, NTSTATUS> {
-    node::get(device as usize).ok_or(STATUS_INVALID_DEVICE_REQUEST)
+fn node_of(device_addr: usize) -> Result<Node, NTSTATUS> {
+    node::get(device_addr).ok_or(STATUS_INVALID_DEVICE_REQUEST)
 }
 
 /// `DEVICE_REGISTRY_PROPERTY`.
@@ -187,7 +187,7 @@ pub(crate) unsafe extern "C" fn IoGetDeviceProperty(
     }
     // SAFETY: `device` is a non-null `DEVICE_OBJECT` supplied by the driver.
     unsafe { crate::io::device::check(device, "IoGetDeviceProperty") };
-    let found = match node_of(device) {
+    let found = match node_of(device.addr()) {
         Ok(found) => found,
         Err(status) => return status,
     };
@@ -242,7 +242,7 @@ pub(crate) unsafe extern "C" fn IoOpenDeviceRegistryKey(
     }
     // SAFETY: per the contract.
     unsafe { crate::io::device::check(device, "IoOpenDeviceRegistryKey") };
-    let found = match node_of(device) {
+    let found = match node_of(device.addr()) {
         Ok(found) => found,
         Err(status) => return status,
     };
@@ -378,7 +378,7 @@ pub(crate) unsafe extern "C" fn IoSetDevicePropertyData(
     }
     // SAFETY: `device` is a non-null `DEVICE_OBJECT` supplied by the driver.
     unsafe { crate::io::device::check(device, "IoSetDevicePropertyData") };
-    let found = match node_of(device) {
+    let found = match node_of(device.addr()) {
         Ok(found) => found,
         Err(status) => return status,
     };
@@ -427,7 +427,7 @@ pub(crate) fn read_device_property_data(
     key: &DEVPROPKEY,
 ) -> Result<(u32, alloc::vec::Vec<u8>), NTSTATUS> {
     let device = dev.as_ptr();
-    let found = node_of(device)?;
+    let found = node_of(device.addr())?;
     let (stored, value) = match crate::registry::read(&property_key(&found, key), "") {
         Ok(set) => set,
         Err(_) => match computed(&found, key) {
@@ -472,7 +472,7 @@ pub(crate) unsafe extern "C" fn IoGetDevicePropertyData(
     // SAFETY: `dev` is live; validate device before parameter errors as before.
     unsafe { crate::io::device::check(device, "IoGetDevicePropertyData") };
     if lcid != 0 || key.is_null() {
-        if let Err(status) = node_of(device) {
+        if let Err(status) = node_of(device.addr()) {
             return status;
         }
         return STATUS_INVALID_PARAMETER;

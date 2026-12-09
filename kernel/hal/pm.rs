@@ -62,19 +62,19 @@ pub(crate) fn init() {
     let table = &HalAcpiDispatchTable;
     table.provide(
         acpi_slot("HalAcpiPmRegisterAvailable"),
-        HalAcpiPmRegisterAvailable as *const (),
+        super::dispatch::HalRoutine(HalAcpiPmRegisterAvailable as *const ()),
     );
     table.provide(
         acpi_slot("HalAcpiPmRegisterRead"),
-        HalAcpiPmRegisterRead as *const (),
+        super::dispatch::HalRoutine(HalAcpiPmRegisterRead as *const ()),
     );
     table.provide(
         acpi_slot("HalAcpiPmRegisterWrite"),
-        HalAcpiPmRegisterWrite as *const (),
+        super::dispatch::HalRoutine(HalAcpiPmRegisterWrite as *const ()),
     );
     table.provide(
         acpi_slot("HalAcpiGetFacsMapping"),
-        HalAcpiGetFacsMapping as *const (),
+        super::dispatch::HalRoutine(HalAcpiGetFacsMapping as *const ()),
     );
 }
 

@@ -680,7 +680,7 @@ pub(super) fn attach_delivered_handles(msg_id: u32, handles: Vec<DeliveredHandle
 }
 
 /// Map an NK kernel [`object::ObjectType`] to its Windows ALPC `ObjectTypeCode`.
-pub(super) fn alpc_object_type_code(ty: *const object::ObjectType) -> u32 {
+pub(super) fn alpc_object_type_code(ty: &object::ObjectType) -> u32 {
     if core::ptr::eq(ty, &raw const object::FILE_TYPE) {
         0x0001
     } else if core::ptr::eq(ty, &raw const object::THREAD_TYPE) {

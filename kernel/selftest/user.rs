@@ -1001,7 +1001,7 @@ nk_user_stub_cb_end:
             let dst = memory::phys_to_virt(code_pa);
             core::ptr::write_bytes(dst, 0xCC, memory::PAGE_SIZE);
             core::ptr::copy_nonoverlapping(start, dst, len);
-            arch::sync_icache(dst, memory::PAGE_SIZE);
+            arch::sync_icache(dst.addr(), memory::PAGE_SIZE);
         }
 
         let t =
@@ -1216,7 +1216,7 @@ nk_user_stub_cb_end:
                     core::ptr::write_bytes(dst, 0xCC, memory::PAGE_SIZE);
                     core::ptr::copy_nonoverlapping(w_start, dst, w_len);
                     core::ptr::copy_nonoverlapping(c_start, dst.add(CLOBBER_OFF), c_len);
-                    arch::sync_icache(dst, memory::PAGE_SIZE);
+                    arch::sync_icache(dst.addr(), memory::PAGE_SIZE);
                     let data = memory::phys_to_virt(data_pa);
                     data.add(0x48).cast::<u64>().write(0);
                     data.add(0x50).cast::<u64>().write(0);
@@ -1384,7 +1384,7 @@ nk_user_stub_cb_end:
                         as usize;
                     let dst = memory::phys_to_virt(code_pa);
                     core::ptr::copy_nonoverlapping(&raw const nk_user_stub_spin, dst, len);
-                    arch::sync_icache(dst, memory::PAGE_SIZE);
+                    arch::sync_icache(dst.addr(), memory::PAGE_SIZE);
                     memory::phys_to_virt(data_pa)
                         .cast::<u32>()
                         .write_volatile(0);
@@ -5054,7 +5054,7 @@ fn run_svc_trap(r: &mut Report, _info: &BootInfo) {
     unsafe {
         let dst = memory::phys_to_virt(code_pa);
         core::ptr::copy_nonoverlapping(STUB.as_ptr(), dst, STUB.len());
-        arch::sync_icache(dst, STUB.len());
+        arch::sync_icache(dst.addr(), STUB.len());
         memory::phys_to_virt(stack_pa)
             .add(STACK_OFF)
             .cast::<i32>()

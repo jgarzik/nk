@@ -38,14 +38,9 @@ unsafe fn stream_supported(header: *mut FSRTL_ADVANCED_FCB_HEADER) -> bool {
     flags & FSRTL_FLAG_ADVANCED_HEADER != 0 && flags2 & FSRTL_FLAG2_SUPPORTS_FILTER_CONTEXTS != 0
 }
 
-fn matches(
-    ctx_owner: *mut c_void,
-    ctx_inst: *mut c_void,
-    owner: *mut c_void,
-    inst: *mut c_void,
-) -> bool {
-    let owner_ok = owner.is_null() || ctx_owner == owner;
-    let inst_ok = inst.is_null() || ctx_inst == inst;
+fn matches(ctx_owner: usize, ctx_inst: usize, owner: usize, inst: usize) -> bool {
+    let owner_ok = owner == 0 || ctx_owner == owner;
+    let inst_ok = inst == 0 || ctx_inst == inst;
     owner_ok && inst_ok
 }
 
@@ -122,7 +117,12 @@ pub(crate) unsafe extern "C" fn FsRtlLookupPerStreamContextInternal(
         let ctx_owner = unsafe { (*ctx).OwnerId };
         // SAFETY: `ctx` is a live `FSRTL_PER_STREAM_CONTEXT` linked into `header.FilterContexts`.
         let ctx_inst = unsafe { (*ctx).InstanceId };
-        if matches(ctx_owner, ctx_inst, owner_id, instance_id) {
+        if matches(
+            ctx_owner.addr(),
+            ctx_inst.addr(),
+            owner_id.addr(),
+            instance_id.addr(),
+        ) {
             found = ctx;
             break;
         }
@@ -163,7 +163,12 @@ pub(crate) unsafe extern "C" fn FsRtlRemovePerStreamContext(
         let ctx_owner = unsafe { (*ctx).OwnerId };
         // SAFETY: `ctx` is a live `FSRTL_PER_STREAM_CONTEXT` linked under `_lock`.
         let ctx_inst = unsafe { (*ctx).InstanceId };
-        if matches(ctx_owner, ctx_inst, owner_id, instance_id) {
+        if matches(
+            ctx_owner.addr(),
+            ctx_inst.addr(),
+            owner_id.addr(),
+            instance_id.addr(),
+        ) {
             // SAFETY: `cur` is a live node in `header.FilterContexts` under `_lock`.
             let prev = unsafe { (*cur).Blink };
             // SAFETY: `cur` is a live node in `header.FilterContexts` under `_lock`.
@@ -321,7 +326,12 @@ pub(crate) unsafe extern "C" fn FsRtlLookupPerFileContext(
         let ctx_owner = unsafe { (*ctx).OwnerId };
         // SAFETY: `ctx` is a live `FSRTL_PER_FILE_CONTEXT` linked under `guard`.
         let ctx_inst = unsafe { (*ctx).InstanceId };
-        if matches(ctx_owner, ctx_inst, owner_id, instance_id) {
+        if matches(
+            ctx_owner.addr(),
+            ctx_inst.addr(),
+            owner_id.addr(),
+            instance_id.addr(),
+        ) {
             found = ctx;
             break;
         }
@@ -360,7 +370,12 @@ pub(crate) unsafe extern "C" fn FsRtlRemovePerFileContext(
         let ctx_owner = unsafe { (*ctx).OwnerId };
         // SAFETY: `ctx` is a live `FSRTL_PER_FILE_CONTEXT` linked under `guard`.
         let ctx_inst = unsafe { (*ctx).InstanceId };
-        if matches(ctx_owner, ctx_inst, owner_id, instance_id) {
+        if matches(
+            ctx_owner.addr(),
+            ctx_inst.addr(),
+            owner_id.addr(),
+            instance_id.addr(),
+        ) {
             // SAFETY: `cur` is a live node in `ctrl`'s list under `guard`.
             let prev = unsafe { (*cur).Blink };
             // SAFETY: `cur` is a live node in `ctrl`'s list under `guard`.
@@ -488,7 +503,12 @@ pub(crate) unsafe extern "C" fn FsRtlLookupPerFileObjectContext(
         let ctx_owner = unsafe { (*ctx).OwnerId };
         // SAFETY: inserted contexts stay valid until removed from `ext.contexts`.
         let ctx_inst = unsafe { (*ctx).InstanceId };
-        if matches(ctx_owner, ctx_inst, owner_id, instance_id) {
+        if matches(
+            ctx_owner.addr(),
+            ctx_inst.addr(),
+            owner_id.addr(),
+            instance_id.addr(),
+        ) {
             return ctx;
         }
     }
@@ -515,7 +535,12 @@ pub(crate) unsafe extern "C" fn FsRtlRemovePerFileObjectContext(
         let ctx_owner = unsafe { (*ctx).OwnerId };
         // SAFETY: inserted contexts stay valid until removed from `ext.contexts`.
         let ctx_inst = unsafe { (*ctx).InstanceId };
-        if matches(ctx_owner, ctx_inst, owner_id, instance_id) {
+        if matches(
+            ctx_owner.addr(),
+            ctx_inst.addr(),
+            owner_id.addr(),
+            instance_id.addr(),
+        ) {
             list.swap_remove(i);
             return ctx;
         }

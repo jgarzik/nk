@@ -482,13 +482,14 @@ unsafe fn word_here<'a>(block: *mut EX_RUNDOWN_REF_CACHE_AWARE) -> &'a AtomicUsi
 /// `block` is writable, and the words named are too.
 unsafe fn set_up(
     block: *mut EX_RUNDOWN_REF_CACHE_AWARE,
+    run_refs: *mut EX_RUNDOWN_REF,
     words: rundown::Words,
     pool_to_free: *mut c_void,
 ) {
     // SAFETY: caller guarantees `block` is writable `EX_RUNDOWN_REF_CACHE_AWARE` storage.
     unsafe {
         block.write(EX_RUNDOWN_REF_CACHE_AWARE {
-            RunRefs: core::ptr::with_exposed_provenance_mut(words.first),
+            RunRefs: run_refs,
             PoolToFree: pool_to_free,
             RunRefSize: words.stride,
             Number: words.number,
@@ -523,13 +524,18 @@ pub(crate) unsafe extern "C" fn ExInitializeRundownProtectionCacheAware(
     block: *mut EX_RUNDOWN_REF_CACHE_AWARE,
     size: usize,
 ) {
-    let words = rundown::cache_aware_words(block.expose_provenance(), size, CACHE_LINE);
+    let base = block.addr();
+    let words = rundown::cache_aware_words(base, size, CACHE_LINE);
+    let run_refs = block
+        .wrapping_byte_add(words.first.wrapping_sub(base))
+        .cast::<EX_RUNDOWN_REF>();
     // SAFETY: per the contract; the words lie within the buffer.
     unsafe {
         set_up(
             block,
+            run_refs,
             words,
-            core::ptr::without_provenance_mut(NOT_FROM_POOL),
+            nk_ntabi::ob::Handle(NOT_FROM_POOL).as_raw(),
         )
     };
 }
@@ -553,13 +559,17 @@ pub(crate) extern "C" fn ExAllocateCacheAwareRundownProtection(
     };
     let header = header_block.into_raw().cast::<EX_RUNDOWN_REF_CACHE_AWARE>();
     let memory = memory_block.into_raw();
+    let mem_addr = memory.addr();
     let words = rundown::cache_aware_words(
-        memory.expose_provenance() - rundown::CACHE_AWARE_HEADER,
+        mem_addr - rundown::CACHE_AWARE_HEADER,
         size + rundown::CACHE_AWARE_HEADER,
         CACHE_LINE,
     );
+    let run_refs = memory
+        .wrapping_add(words.first.wrapping_sub(mem_addr))
+        .cast::<EX_RUNDOWN_REF>();
     // SAFETY: both blocks are fresh; the words lie within the second.
-    unsafe { set_up(header, words, memory.cast()) };
+    unsafe { set_up(header, run_refs, words, memory.cast()) };
     header
 }
 

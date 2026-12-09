@@ -153,23 +153,26 @@ pub(crate) unsafe extern "C" fn HalAcpiMachineStateInit(
 pub(crate) fn init() {
     HalDispatchTable.provide(
         public_slot("HalInitPowerManagement"),
-        HalInitPowerManagement as *const (),
+        super::dispatch::HalRoutine(HalInitPowerManagement as *const ()),
     );
     HalAcpiDispatchTable.provide(
         acpi_slot("HalAcpiMachineStateInit"),
-        HalAcpiMachineStateInit as *const (),
+        super::dispatch::HalRoutine(HalAcpiMachineStateInit as *const ()),
     );
-    HalAcpiDispatchTable.provide(acpi_slot("HalAcpiGetTable"), HalAcpiGetTable as *const ());
+    HalAcpiDispatchTable.provide(
+        acpi_slot("HalAcpiGetTable"),
+        super::dispatch::HalRoutine(HalAcpiGetTable as *const ()),
+    );
     // Windows' HAL puts the same routine in the public table, for
     // those that are not the ACPI driver: `pshed.dll` looks for the
     // boot error record table through it.
     HalDispatchTable.provide(
         public_slot("HalGetCachedAcpiTable"),
-        HalAcpiGetTable as *const (),
+        super::dispatch::HalRoutine(HalAcpiGetTable as *const ()),
     );
     HalAcpiDispatchTable.provide(
         acpi_slot("HalAcpiGetAllTables"),
-        HalAcpiGetAllTables as *const (),
+        super::dispatch::HalRoutine(HalAcpiGetAllTables as *const ()),
     );
 }
 

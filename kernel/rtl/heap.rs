@@ -112,7 +112,7 @@ unsafe fn lookup_heap(
     if let Some((_, meta)) = table.iter().find(|(base, _)| *base == addr) {
         return Some(core::ptr::from_ref(&**meta));
     }
-    if pool::info(heap_handle.cast()) != Some((size_of::<KernelHeap>(), HEAP_TAG)) {
+    if pool::info(heap_handle.addr()) != Some((size_of::<KernelHeap>(), HEAP_TAG)) {
         return None;
     }
     let candidate = heap_handle.cast::<KernelHeap>();
@@ -427,7 +427,7 @@ pub(crate) unsafe extern "C" fn RtlDestroyHeap(heap_handle: *mut c_void) -> *mut
                     table.shrink_to_fit();
                 }
                 Some(owned)
-            } else if pool::info(heap_handle.cast()) == Some((size_of::<KernelHeap>(), HEAP_TAG)) {
+            } else if pool::info(heap_handle.addr()) == Some((size_of::<KernelHeap>(), HEAP_TAG)) {
                 let candidate = heap_handle.cast::<KernelHeap>();
                 let magic_slot = candidate
                     .wrapping_byte_add(core::mem::offset_of!(KernelHeap, magic))

@@ -86,7 +86,7 @@ unsafe fn undo_call(context: *mut c_void) {
 /// Call `callback(structure, context)` for the registration `id` of `category`,
 /// if it is still registered, returning the callback's `NTSTATUS` (or
 /// `STATUS_SUCCESS` if the registration was removed before invocation).
-fn call(id: u64, category: u32, structure: *mut c_void) -> NTSTATUS {
+fn call(id: u64, category: u32, structure_addr: usize) -> NTSTATUS {
     let me = crate::kcore::pcr::current_thread() as usize;
     let Some(active) = REGISTRATIONS.lock().begin_call(id, category, me) else {
         return STATUS_SUCCESS;
@@ -103,7 +103,7 @@ fn call(id: u64, category: u32, structure: *mut c_void) -> NTSTATUS {
     let raw = unsafe {
         seh::call(
             active.callback,
-            [structure.addr(), active.context, 0, 0],
+            [structure_addr, active.context, 0, 0],
             &guard,
         )
     };
@@ -164,7 +164,7 @@ fn tell(ids: &[u64], class: &[u8; 16], link: &str, arrived: bool) {
     }
     crate::kcore::seh::drop_on_unwind((name, block), |(_name, _block)| {
         for &id in ids {
-            let _ = call(id, EVENT_CATEGORY_DEVICE_INTERFACE_CHANGE, structure.cast());
+            let _ = call(id, EVENT_CATEGORY_DEVICE_INTERFACE_CHANGE, structure.addr());
         }
     });
 }
@@ -273,7 +273,7 @@ unsafe extern "C" fn drain_queue(parameter: *mut c_void) {
                             GUID_TARGET_DEVICE_REMOVE_COMPLETE,
                             &mut block,
                         );
-                        let _ = call(target.0, EVENT_CATEGORY_TARGET_DEVICE_CHANGE, ptr);
+                        let _ = call(target.0, EVENT_CATEGORY_TARGET_DEVICE_CHANGE, ptr.addr());
                     }
                 }
             }
@@ -396,7 +396,7 @@ pub(crate) fn query_remove(pdo: usize) -> Result<QueryRemoveBatch, (NTSTATUS, Qu
                 GUID_TARGET_DEVICE_QUERY_REMOVE,
                 &mut block.borrow_mut(),
             );
-            let st = call(target.0, EVENT_CATEGORY_TARGET_DEVICE_CHANGE, ptr);
+            let st = call(target.0, EVENT_CATEGORY_TARGET_DEVICE_CHANGE, ptr.addr());
             if !nt_success(st) {
                 veto = Some(st);
                 break;
@@ -434,7 +434,7 @@ pub(crate) fn cancel_remove(notified: &[(u64, usize)]) {
                 GUID_TARGET_DEVICE_REMOVE_CANCELLED,
                 &mut block.borrow_mut(),
             );
-            let _ = call(target.0, EVENT_CATEGORY_TARGET_DEVICE_CHANGE, ptr);
+            let _ = call(target.0, EVENT_CATEGORY_TARGET_DEVICE_CHANGE, ptr.addr());
         }
     });
 }
@@ -841,7 +841,7 @@ unsafe extern "C" fn deliver(parameter: *mut c_void) {
         for &(id, file) in targets {
             // SAFETY: `file_slot` points into the live `ReportGuard` pool block.
             unsafe { file_slot.write_unaligned(file as *mut _) };
-            let _ = call(id, EVENT_CATEGORY_TARGET_DEVICE_CHANGE, copy.cast());
+            let _ = call(id, EVENT_CATEGORY_TARGET_DEVICE_CHANGE, copy.addr());
         }
         if callback != 0 {
             // SAFETY: the reporter's routine, called at `PASSIVE_LEVEL` with

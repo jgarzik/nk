@@ -117,7 +117,7 @@ fn connect_port_inner(
     let connected = connect_core(
         rq,
         ConnectRequest {
-            root: core::ptr::null_mut(),
+            root: Handle::NULL,
             name: &name,
             oa_attrs: 0,
             port_flags: 0,

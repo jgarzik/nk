@@ -245,7 +245,7 @@ pub(crate) fn query(buffer: Option<&mut [u8; SYSTEM_BOOT_ENTROPY_INFORMATION_SIZ
     }
     let pages = size_of::<BOOT_ENTROPY_LDR_RESULT>().div_ceil(crate::memory::PAGE_SIZE);
     crate::memory::map::set_direct_writable_range(
-        crate::memory::direct_to_phys(head),
+        crate::memory::direct_to_phys(head.addr()),
         pages,
         false,
     )

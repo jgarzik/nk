@@ -202,13 +202,21 @@ pub(crate) fn raise_hard_error<'s>(
     let msg_str = if (unicode_string_parameter_mask & 1) != 0 && ps[0] != 0 {
         // SAFETY: `unicode_string_parameter_mask` bit 0 designates `ps[0]` as a
         // caller `*const UNICODE_STRING`; `capture_unicode_string` probes/fault-copies.
-        unsafe { UserIn::<UNICODE_STRING>::new(core::ptr::with_exposed_provenance(ps[0]), rq) }
-            .capture_unicode_string()
-            .ok()
-            .and_then(|u| {
-                let capped = &u[..u.len().min(256)];
-                crate::rt::try_utf16_lossy(capped).ok()
-            })
+        unsafe {
+            UserIn::<UNICODE_STRING>::new(
+                crate::syscall::capture::nested_va_ptr(
+                    crate::syscall::capture::UserVa::from_usize(ps[0]),
+                )
+                .cast(),
+                rq,
+            )
+        }
+        .capture_unicode_string()
+        .ok()
+        .and_then(|u| {
+            let capped = &u[..u.len().min(256)];
+            crate::rt::try_utf16_lossy(capped).ok()
+        })
     } else if ps[0] != 0 && error_status.cast_unsigned() == 0xC000_021A {
         // `STATUS_SYSTEM_PROCESS_TERMINATED` passes an `ANSI_STRING*` in `p0`.
         #[repr(C)]
@@ -227,18 +235,26 @@ pub(crate) fn raise_hard_error<'s>(
         });
         // SAFETY: `STATUS_SYSTEM_PROCESS_TERMINATED` passes `*const ANSI_STRING`
         // in `ps[0]`; `capture` probes and fault-copies for `UserMode`.
-        unsafe { UserIn::<AnsiStr>::new(core::ptr::with_exposed_provenance(ps[0]), rq) }
-            .capture()
-            .ok()
-            .and_then(|s| {
-                let n = usize::from(s.length).min(256);
-                // SAFETY: `s.length` (`n`) and `s.buffer` come from the single
-                // captured `AnsiStr` snapshot `s`.
-                unsafe { s.nested_user_in_buf(s.buffer, n) }
-                    .capture_all()
-                    .ok()
-                    .map(|b| String::from_utf8_lossy(&b).into_owned())
-            })
+        unsafe {
+            UserIn::<AnsiStr>::new(
+                crate::syscall::capture::nested_va_ptr(
+                    crate::syscall::capture::UserVa::from_usize(ps[0]),
+                )
+                .cast(),
+                rq,
+            )
+        }
+        .capture()
+        .ok()
+        .and_then(|s| {
+            let n = usize::from(s.length).min(256);
+            // SAFETY: `s.length` (`n`) and `s.buffer` come from the single
+            // captured `AnsiStr` snapshot `s`.
+            unsafe { s.nested_user_in_buf(s.buffer, n) }
+                .capture_all()
+                .ok()
+                .map(|b| String::from_utf8_lossy(&b).into_owned())
+        })
     } else {
         None
     };

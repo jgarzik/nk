@@ -314,15 +314,15 @@ pub(crate) fn provide() {
     use super::dispatch::{HalAcpiDispatchTable, acpi_slot};
     HalAcpiDispatchTable.provide(
         acpi_slot("HalPciInterfaceReadConfig"),
-        HalPciInterfaceReadConfig as *const (),
+        super::dispatch::HalRoutine(HalPciInterfaceReadConfig as *const ()),
     );
     HalAcpiDispatchTable.provide(
         acpi_slot("HalPciInterfaceWriteConfig"),
-        HalPciInterfaceWriteConfig as *const (),
+        super::dispatch::HalRoutine(HalPciInterfaceWriteConfig as *const ()),
     );
     HalAcpiDispatchTable.provide(
         acpi_slot("HalSetMaxLegacyPciBusNumber"),
-        HalSetMaxLegacyPciBusNumber as *const (),
+        super::dispatch::HalRoutine(HalSetMaxLegacyPciBusNumber as *const ()),
     );
 }
 

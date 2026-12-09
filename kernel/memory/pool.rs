@@ -75,7 +75,7 @@ impl<T> FrameVec<T> {
             // SAFETY: fresh, zeroed frames for `cap` elements; copy `len` elements bitwise.
             unsafe { core::ptr::copy_nonoverlapping(self.ptr, fresh, self.len) };
             // SAFETY: old array was copied into `fresh` and is no longer referenced.
-            unsafe { free_frames(direct_to_phys(self.ptr.cast()), Self::pages(self.cap)) };
+            unsafe { free_frames(direct_to_phys(self.ptr.addr()), Self::pages(self.cap)) };
         }
         self.ptr = fresh;
         self.cap = PAGE_SIZE * Self::pages(cap) / size_of::<T>();
@@ -183,7 +183,7 @@ impl Pool {
             // SAFETY: physical frames are unmapped and no longer referenced.
             unsafe {
                 free_frames(
-                    direct_to_phys(old.ptr.cast()),
+                    direct_to_phys(old.ptr.addr()),
                     FrameVec::<Entry>::pages(old.cap),
                 )
             };
@@ -304,7 +304,7 @@ pub(crate) unsafe fn free(ptr: *mut u8) -> Result<(usize, u32), PoolError> {
     if let Some(l) = pooltab::remove(pool.slots(), addr) {
         pool.large.len -= 1;
         // SAFETY: `l.pages` frames were allocated exclusively for `ptr`.
-        unsafe { free_frames(direct_to_phys(ptr), l.pages) };
+        unsafe { free_frames(direct_to_phys(ptr.addr()), l.pages) };
         return Ok((l.size, l.tag));
     }
     let (base, arena) = pool.arena_of(addr).ok_or(PoolError::NotAllocated)?;
@@ -314,9 +314,8 @@ pub(crate) unsafe fn free(ptr: *mut u8) -> Result<(usize, u32), PoolError> {
     })
 }
 
-/// Size and tag of the live allocation at `ptr`, if it is one.
-pub(crate) fn info(ptr: *const u8) -> Option<(usize, u32)> {
-    let addr = ptr as usize;
+/// Size and tag of the live allocation at `addr`, if it is one.
+pub(crate) fn info(addr: usize) -> Option<(usize, u32)> {
     let mut pool = POOL.lock();
     if let Some(at) = pooltab::find(pool.slots(), addr) {
         let l = pool.slots()[at];
@@ -343,7 +342,7 @@ pub(crate) unsafe extern "C" fn ExQueryPoolBlockSize(
     if pool_block.is_null() {
         return 0;
     }
-    info(pool_block.cast()).map_or(0, |(size, _)| size)
+    info(pool_block.addr()).map_or(0, |(size, _)| size)
 }
 
 /// Allocate `size` zeroed bytes. Null if memory is exhausted.
@@ -491,7 +490,7 @@ pub(crate) fn self_test() -> Result<(), &'static str> {
         many.push(block);
     }
     for (i, &block) in (0u32..).zip(many.iter()) {
-        if info(block) != Some((PAGE_SIZE, TAG ^ i)) {
+        if info(block.addr()) != Some((PAGE_SIZE, TAG ^ i)) {
             return Err("a large block's record was lost as the table grew");
         }
     }

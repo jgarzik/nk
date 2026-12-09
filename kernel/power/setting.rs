@@ -121,7 +121,7 @@ pub(crate) unsafe extern "C" fn PoRegisterPowerSettingCallback(
     };
     if !handle.is_null() {
         // SAFETY: per the contract.
-        unsafe { handle.write(core::ptr::without_provenance_mut(registered)) };
+        unsafe { handle.write(nk_ntabi::ob::Handle(registered).as_raw()) };
     }
     if start {
         // SAFETY: `WORKER` is not queued (`Power::telling` transitioned false -> true).
@@ -208,7 +208,7 @@ pub(crate) unsafe extern "C" fn PoRegisterCoalescingCallback(
     // Write caller output outside `POWER` spinlock so a paged-pool output
     // address cannot fault at `DISPATCH_LEVEL`.
     // SAFETY: per the contract.
-    unsafe { handle.write(core::ptr::without_provenance_mut(registered)) };
+    unsafe { handle.write(nk_ntabi::ob::Handle(registered).as_raw()) };
     STATUS_SUCCESS
 }
 

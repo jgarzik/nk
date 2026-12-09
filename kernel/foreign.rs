@@ -16,22 +16,27 @@ use core::marker::PhantomData;
 use core::ptr::NonNull;
 use nk_pod::{ByteSink, ByteSource, FromBytes, Pod};
 
-/// Validate `(ptr, len)` for a slice of `T` elements without dereferencing.
+/// Validate `(ptr, len)` for a slice of `$ty` elements without dereferencing.
 /// Returns a normalized non-null pointer (dangling when `len == 0`) on success,
 /// or `None` if `ptr` is null for `len > 0` or the byte extent overflows
 /// `isize::MAX` or wraps the address space.
-#[inline]
-fn validate_raw<T>(ptr: *const T, len: usize) -> Option<NonNull<T>> {
-    if len == 0 {
-        return Some(NonNull::dangling());
-    }
-    let nn = NonNull::new(ptr.cast_mut())?;
-    let byte_len = len.checked_mul(core::mem::size_of::<T>())?;
-    if byte_len > isize::MAX as usize {
-        return None;
-    }
-    ptr.addr().checked_add(byte_len)?;
-    Some(nn)
+macro_rules! validate_raw {
+    ($ptr:expr, $len:expr, $ty:ty) => {{
+        let ptr: *const $ty = $ptr;
+        let len: usize = $len;
+        if len == 0 {
+            Some(NonNull::<$ty>::dangling())
+        } else {
+            NonNull::new(ptr.cast_mut()).and_then(|nn| {
+                let byte_len = len.checked_mul(core::mem::size_of::<$ty>())?;
+                if byte_len > isize::MAX as usize {
+                    return None;
+                }
+                ptr.addr().checked_add(byte_len)?;
+                Some(nn)
+            })
+        }
+    }};
 }
 
 /// Read-only raw view over `len` contiguous `T` elements in foreign memory,
@@ -80,7 +85,7 @@ impl<'a, T: FromBytes> ForeignSlice<'a, T> {
     /// `len * size_of::<T>()` bytes for the entire lifetime `'a`.
     #[inline]
     pub(crate) unsafe fn from_raw(ptr: *const T, len: usize) -> Option<Self> {
-        let ptr = validate_raw(ptr, len)?;
+        let ptr = validate_raw!(ptr, len, T)?;
         Some(Self {
             ptr,
             len,
@@ -288,7 +293,7 @@ impl<'a, T: Pod> ForeignSliceMut<'a, T> {
     /// `len * size_of::<T>()` bytes for the entire lifetime `'a`.
     #[inline]
     pub(crate) unsafe fn from_raw(ptr: *mut T, len: usize) -> Option<Self> {
-        let ptr = validate_raw(ptr.cast_const(), len)?;
+        let ptr = validate_raw!(ptr.cast_const(), len, T)?;
         Some(Self {
             ptr,
             len,

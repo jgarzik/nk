@@ -1008,7 +1008,9 @@ pub(crate) fn query_system_information(
                                 let byte_len = usize::from(byte_len_u16);
                                 let copy_res = if byte_len > 0 {
                                     let bytes = nk_pod::as_bytes_slice(&units);
-                                    let dst_buf = core::ptr::with_exposed_provenance_mut(dst_addr);
+                                    let dst_buf = crate::syscall::capture::nested_va_ptr_mut(
+                                        crate::syscall::capture::UserVa::from_usize(dst_addr),
+                                    );
                                     // SAFETY: fault-protected copy to caller's `ImageName.Buffer`
                                     // (validated against `max_len >= byte_len` above).
                                     unsafe {
@@ -1506,9 +1508,8 @@ pub(crate) fn set_system_information(
                         .cast::<*mut c_void>();
                     // SAFETY: `info_ptr` is a writable kernel `SYSTEM_GDI_DRIVER_INFORMATION`.
                     unsafe {
-                        ep_slot.write_unaligned(core::ptr::with_exposed_provenance_mut(
-                            u64_to_usize(ev),
-                        ));
+                        ep_slot
+                            .write_unaligned(base.wrapping_byte_add(u64_to_usize(ev - base_addr)));
                     }
                 }
                 if let Some(xv) = export_va {
@@ -1520,9 +1521,8 @@ pub(crate) fn set_system_information(
                         .cast::<*mut c_void>();
                     // SAFETY: `info_ptr` is a writable kernel `SYSTEM_GDI_DRIVER_INFORMATION`.
                     unsafe {
-                        exp_slot.write_unaligned(core::ptr::with_exposed_provenance_mut(
-                            u64_to_usize(xv),
-                        ));
+                        exp_slot
+                            .write_unaligned(base.wrapping_byte_add(u64_to_usize(xv - base_addr)));
                     }
                 }
                 let len_slot = info_ptr

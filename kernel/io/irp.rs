@@ -1512,7 +1512,7 @@ unsafe fn init(irp: *mut IRP, packet_size: u16, locations: i8, reset_private: bo
                  stack locations"
             ));
         }
-        match pool::info(irp.cast()) {
+        match pool::info(irp.addr()) {
             Some((block, TAG_IRP))
                 if block >= size_of::<IRP>() + size_of::<Private>()
                     && usize::from(packet_size) <= block - size_of::<Private>() =>
@@ -1650,7 +1650,7 @@ pub(crate) fn alloc(stack_size: i8) -> *mut IRP {
 unsafe fn private(irp: *mut IRP) -> Option<*mut Private> {
     // SAFETY: per the contract.
     let size = usize::from(unsafe { (*irp).Size });
-    match pool::info(irp.cast()) {
+    match pool::info(irp.addr()) {
         Some((block, TAG_IRP)) if block >= size_of::<IRP>() + size_of::<Private>() => {
             let expected = block - size_of::<Private>();
             if size > expected {
@@ -3050,7 +3050,7 @@ fn complete_request(completing: CompletingIrp) {
                     // than the buffer it was given means it overran it.
                     // Allow non-pool caller-supplied `SystemBuffer` when
                     // `ROOM_KNOWN` supplies the explicit bound below.
-                    match pool::info(buffer) {
+                    match pool::info(buffer.addr()) {
                         Some((size, _)) if count <= size => {}
                         Some(_) => debug::bugcheck(format_args!(
                             "driver completed a buffered request with Information={count:#x}, larger than its buffer"
