@@ -507,6 +507,14 @@ const INSTANCE_CATEGORY: [u8; 16] = [
     0xC8, 0x4F, 0xC3, 0x78, 0x4A, 0x10, 0xCA, 0x4A, 0x9E, 0xA4, 0x52, 0x4D, 0x52, 0x99, 0x6E, 0x57,
 ];
 
+/// `DEVPKEY_Device_DmaRemappingPolicy` (`{83da6326-97a6-4088-9453-a1923f573b29}`, pid 18).
+const PNP_EXT_CATEGORY: [u8; 16] = [
+    0x26, 0x63, 0xDA, 0x83, 0xA6, 0x97, 0x88, 0x40, 0x94, 0x53, 0xA1, 0x92, 0x3F, 0x57, 0x3B, 0x29,
+];
+/// `DmaRemappingPolicyCompatible` (`2`): device drivers must use DMA APIs /
+/// common buffers for hardware IOMMU remapping.
+const DMA_REMAPPING_POLICY_COMPATIBLE: u32 = 2;
+
 /// `DEVPROP_TYPE_UINT32`, `DEVPROP_TYPE_GUID` and `DEVPROP_TYPE_STRING`.
 const DEVPROP_TYPE_UINT32: u32 = 0x07;
 const DEVPROP_TYPE_GUID: u32 = 0x0D;
@@ -538,6 +546,15 @@ pub(super) fn computed(found: &Node, key: &DEVPROPKEY) -> Option<(u32, Vec<u8>)>
             Some((DEVPROP_TYPE_STRING, wide_bytes(&parent.instance)))
         }
         (INSTANCE_CATEGORY, 256) => Some((DEVPROP_TYPE_STRING, wide_bytes(&found.instance))),
+        (PNP_EXT_CATEGORY, 18) => {
+            let bdf = node::pci_bdf_for_pdo(found.pdo())?;
+            crate::hal::iommu::covers_bdf(bdf).then(|| {
+                (
+                    DEVPROP_TYPE_UINT32,
+                    DMA_REMAPPING_POLICY_COMPATIBLE.to_le_bytes().to_vec(),
+                )
+            })
+        }
         _ => None,
     }
 }

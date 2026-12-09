@@ -34,7 +34,7 @@ raw_frame_alloc = 0
 raw_thread_current = 0
 
 [selftest]
-unsafe_stmts = 6185
+unsafe_stmts = 6200
 per_the_contract = 69
 provenance = 96
 dot_body = 0

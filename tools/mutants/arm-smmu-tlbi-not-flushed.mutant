@@ -1,0 +1,6 @@
+# Skipping ARM SMMUv3 CMD_TLBI_NH_ASID leaves stale Stage-1 translations
+# cached after unmap; the live stale-IOVA fault-blocking proof must catch it.
+scenario: aarch64-iommu
+fails: iommu.hw.fault_block
+file: kernel/arch/aarch64/smmu.rs
+remove:                 self.units[unit_idx].push_cmd(smmu::cmd_tlbi_nh_asid(asid));
