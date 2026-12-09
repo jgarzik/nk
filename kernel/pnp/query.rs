@@ -304,7 +304,7 @@ pub(crate) fn relations(pdo: &Pdo, relation: u32) -> Result<Option<Vec<Pdo>>, NT
         return Ok(Some(Vec::new()));
     }
     let (size, _) = pool::info(information).ok_or(STATUS_INVALID_PARAMETER)?;
-    if !(4..=LONGEST).contains(&size) {
+    if size > LONGEST {
         return Err(STATUS_INVALID_PARAMETER);
     }
     // SAFETY: a successful `IRP_MN_QUERY_DEVICE_RELATIONS` answer is a live pool
@@ -312,6 +312,9 @@ pub(crate) fn relations(pdo: &Pdo, relation: u32) -> Result<Option<Vec<Pdo>>, NT
     let Some(block) = (unsafe { pool::PoolBlock::adopt(information as *mut u8) }) else {
         return Err(STATUS_INVALID_PARAMETER);
     };
+    if size < 4 {
+        return Err(STATUS_INVALID_PARAMETER);
+    }
     let base = block.as_ptr();
     // SAFETY: `size >= 4` verified above.
     let count = unsafe { base.cast::<u32>().read_unaligned() } as usize;

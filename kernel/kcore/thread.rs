@@ -69,19 +69,22 @@ pub(crate) type Entry = fn(argument: usize);
 
 /// Pointer to a field at byte `offset` inside a thread's Windows-shaped block.
 macro_rules! object_field {
-    ($thread:expr, $offset:expr $(,)?) => {
-        ($thread).wrapping_byte_add($offset).cast()
-    };
-    ($thread:expr, $offset:expr, $ty:ty $(,)?) => {
-        ($thread).wrapping_byte_add($offset).cast::<$ty>()
-    };
+    ($thread:expr, $offset:expr $(,)?) => {{
+        let thread: *mut $crate::kcore::thread::Thread = $thread;
+        thread.wrapping_byte_add($offset).cast()
+    }};
+    ($thread:expr, $offset:expr, $ty:ty $(,)?) => {{
+        let thread: *mut $crate::kcore::thread::Thread = $thread;
+        thread.wrapping_byte_add($offset).cast::<$ty>()
+    }};
 }
 pub(crate) use object_field;
 
 macro_rules! link_of {
-    ($thread:expr) => {
-        object_field!($thread, layout::WAIT_LIST_ENTRY, ListEntry)
-    };
+    ($thread:expr) => {{
+        let thread: *mut Thread = $thread;
+        object_field!(thread, layout::WAIT_LIST_ENTRY, ListEntry)
+    }};
 }
 
 macro_rules! thread_of {
@@ -662,7 +665,7 @@ impl Thread {
                 )
                 .is_ok();
             if claimed {
-                self.begin();
+                self.ready_unstarted();
             }
         }
         prev
@@ -698,7 +701,7 @@ impl Thread {
                 )
                 .is_ok()
             {
-                self.begin();
+                self.ready_unstarted();
             }
             return;
         }
@@ -722,25 +725,36 @@ impl Thread {
 
     /// Publish this thread into `PspCidTable` once its owning process (`CID[0]`),
     /// TEB, and start address are initialized. Idempotent.
-    pub(crate) fn publish_cid(&self) {
-        if !self.claim_cid_publish() {
+    pub(crate) fn publish_cid(this: &object::object::ObRef<Self>) {
+        if !this.claim_cid_publish() {
             return;
         }
-        let [pid, tid] = self.cid();
-        crate::process::cid::insert_thread(tid, pid, self);
+        let [pid, tid] = this.cid();
+        crate::process::cid::insert_thread(tid, pid, this);
+    }
+
+    /// Ready an unstarted thread whose CID has already been published (used by
+    /// `resume` and `request_terminate` on `CREATE_SUSPENDED` threads).
+    fn ready_unstarted(&self) {
+        if !self.claim_start() {
+            return;
+        }
+        // SAFETY: `claim_start()` won the unique `0 -> 1` transition on this
+        // unstarted thread, so it is whole and on no ready queue.
+        unsafe { make_ready(core::ptr::from_ref(self).cast_mut()) };
     }
 
     /// Start an unstarted thread from [`create_unstarted`]. Publishes it into
     /// `PspCidTable` (if not already published) and readies it atomically.
     /// Idempotent (subsequent calls or calls after [`Self::discard`] are no-ops).
-    pub(crate) fn begin(&self) {
-        if !self.claim_start() {
+    pub(crate) fn begin(this: &object::object::ObRef<Self>) {
+        if !this.claim_start() {
             return;
         }
-        self.publish_cid();
+        Self::publish_cid(this);
         // SAFETY: `claim_start()` won the unique `0 -> 1` transition on this
         // unstarted thread, so it is whole and on no ready queue.
-        unsafe { make_ready(core::ptr::from_ref(self).cast_mut()) };
+        unsafe { make_ready(this.as_ptr()) };
     }
 
     /// Take back an unstarted thread that will never run: frees its stack,
@@ -1056,9 +1070,6 @@ impl Thread {
     }
 }
 
-/// Stack-allocated node linking an in-flight Win32k shadow syscall's pinned
-/// `Arc<ShadowTable>` onto the running thread's `shadow_pin_head` chain.
-#[repr(C)]
 /// Pinned `(Arc<ShadowTable>, Option<SessionRef>)` raw pointers carried on
 /// [`ShadowPinNode`].
 pub(crate) struct ShadowPin {
@@ -1066,6 +1077,9 @@ pub(crate) struct ShadowPin {
     pub session: *mut crate::process::session::Session,
 }
 
+/// Stack-allocated node linking an in-flight Win32k shadow syscall's pinned
+/// `Arc<ShadowTable>` onto the running thread's `shadow_pin_head` chain.
+#[repr(C)]
 pub(crate) struct ShadowPinNode {
     pub raw: *const crate::syscall::shadow::ShadowTable,
     pub session: *mut crate::process::session::Session,
@@ -1966,7 +1980,7 @@ pub(crate) fn init_cpu(stack: KernelStack) -> Result<(), &'static str> {
     };
     // SAFETY: `held` is unpublished and exclusively owned here.
     unsafe { *held.stack.get() = Some(stack) };
-    held.publish_cid();
+    Thread::publish_cid(&held);
     let thread = held.into_typed_raw();
     arch::percpu()
         .dispatcher()
@@ -1993,15 +2007,14 @@ fn create_thread_in_group(
     affinity: GroupAffinity,
     keep: bool,
 ) -> Result<*mut Thread, &'static str> {
-    let thread = new_thread_in_group(entry, argument, thread_priority, affinity, true)?;
+    let held = new_thread_in_group(entry, argument, thread_priority, affinity, true)?;
     // Publish its CID and take the caller's reference before making it ready:
     // the thread may run and end at once.
-    // SAFETY: `thread` is whole and exclusively owned prior to `make_ready`.
-    unsafe { &*thread }.publish_cid();
+    Thread::publish_cid(&held);
     if keep {
-        // SAFETY: `thread` is a live `Thread` object; hand the caller's counted ref out.
-        let _ = unsafe { object::object::ObRef::<Thread>::new_typed(thread) }.into_typed_raw();
+        let _ = held.clone().into_typed_raw();
     }
+    let thread = held.into_typed_raw();
     // SAFETY: `thread` is live, whole, and on no queue.
     unsafe { make_ready(thread) };
     Ok(thread)
@@ -2064,9 +2077,11 @@ pub(crate) fn create_unstarted_unpublished_in_group(
     thread_priority: u8,
     affinity: GroupAffinity,
 ) -> Result<object::object::ObRef<Thread>, &'static str> {
-    let thread = new_thread_in_group(entry, argument, thread_priority, affinity, true)?;
-    // SAFETY: `thread` is a live `Thread` nothing else has; take the caller's RAII reference.
-    Ok(unsafe { object::object::ObRef::new_typed(thread) })
+    let self_ref = new_thread_in_group(entry, argument, thread_priority, affinity, true)?;
+    let caller_ref = self_ref.clone();
+    // Retain the thread's creation self-reference until `bury()` / `discard()`.
+    let _ = self_ref.into_typed_raw();
+    Ok(caller_ref)
 }
 
 /// Assign an unstarted thread to non-System `process`, taking an object
@@ -2574,7 +2589,7 @@ fn new_thread(
     thread_priority: u8,
     affinity: u64,
     counted: bool,
-) -> Result<*mut Thread, &'static str> {
+) -> Result<object::object::ObRef<Thread>, &'static str> {
     new_thread_in_group(
         entry,
         argument,
@@ -2591,7 +2606,7 @@ fn new_thread_in_group(
     thread_priority: u8,
     affinity: GroupAffinity,
     counted: bool,
-) -> Result<*mut Thread, &'static str> {
+) -> Result<object::object::ObRef<Thread>, &'static str> {
     let topo = super::smp::topology();
     let online = super::smp::online_set();
     let clamped = topo.clamp_group_affinity(affinity, &online);
@@ -2621,28 +2636,26 @@ fn new_thread_in_group(
     if !counted {
         held.mark_uncounted_tracked();
     }
-    let thread = held.into_typed_raw();
+    let thread = held.as_ptr();
     // Nothing else has the thread yet; the stack is fresh.
-    // SAFETY: `thread` is exclusively owned unpublished `Thread` storage.
-    let thread_ref = unsafe { &*thread };
-    // SAFETY: `thread` is exclusively owned unpublished `Thread` storage.
-    unsafe { thread_ref.stack.get().write(Some(stack)) };
+    // SAFETY: `held` is exclusively owned unpublished `Thread` storage.
+    unsafe { held.stack.get().write(Some(stack)) };
     // SAFETY: `thread` is exclusively owned unpublished `Thread` storage.
     unsafe {
         object_field!(thread, layout::START_ADDRESS, u64).write(entry as *const () as usize as u64);
     }
-    thread_ref.set_affinity_fields(clamped);
-    thread_ref.set_user_affinity_fields(clamped);
+    held.set_affinity_fields(clamped);
+    held.set_user_affinity_fields(clamped);
     let ideal_u32 = u32::try_from(ideal).unwrap_or(u32::MAX);
-    let _ = thread_ref.set_ideal_processor(ideal_u32);
+    let _ = held.set_ideal_processor(ideal_u32);
     let (ideal_group, ideal_num) = topo
         .number_from_index(ideal_u32)
         .unwrap_or((clamped.group, 0));
-    thread_ref.set_user_ideal_processor_number(ideal_group, ideal_num);
+    held.set_user_ideal_processor_number(ideal_group, ideal_num);
     // SAFETY: `thread` is exclusively owned unpublished `Thread` storage.
     unsafe { object_field!(thread, layout::KERNEL_STACK, u64).write(initial_sp) };
     crate::testhooks::note_thread_created(counted);
-    Ok(thread)
+    Ok(held)
 }
 
 /// Create a thread and forget it: it frees itself when it ends. The
@@ -2687,7 +2700,7 @@ pub(crate) fn create_uncounted(
     affinity: u64,
 ) -> Result<*mut Thread, &'static str> {
     let thread = create_uncounted_unstarted(entry, argument, thread_priority, affinity)?;
-    thread.begin();
+    Thread::begin(&thread);
     Ok(thread.as_ptr())
 }
 
@@ -2700,9 +2713,11 @@ pub(crate) fn create_uncounted_unstarted(
     thread_priority: u8,
     affinity: u64,
 ) -> Result<object::object::ObRef<Thread>, &'static str> {
-    let thread = new_thread(entry, argument, thread_priority, affinity, false)?;
-    // SAFETY: `thread` is a live `Thread` nothing else has; take the caller's RAII reference.
-    Ok(unsafe { object::object::ObRef::new_typed(thread) })
+    let self_ref = new_thread(entry, argument, thread_priority, affinity, false)?;
+    let caller_ref = self_ref.clone();
+    // Retain the thread's creation self-reference until `bury()` / `discard()`.
+    let _ = self_ref.into_typed_raw();
+    Ok(caller_ref)
 }
 
 #[cfg(feature = "selftest")]

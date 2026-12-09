@@ -294,7 +294,7 @@ pub(crate) fn create(mut token: Token) -> Option<object::ObRef<TokenBody>> {
     if tid != 0 {
         let mut reg = TOKEN_REGISTRY.lock();
         let (table, witness) = reg.split_mut();
-        table.0.insert(tid, object::Weak::from_ref(&held, witness));
+        table.0.insert(tid, object::Weak::new(&held, witness));
     }
     // SAFETY: `held` owns a live freshly created `TOKEN_TYPE` object.
     unsafe {

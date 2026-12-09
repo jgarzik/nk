@@ -3218,21 +3218,31 @@ fn complete_request(completing: CompletingIrp) {
         // SAFETY: `irp_thread` stays pinned by `tracked_thread_ref` / `held_thread`.
         let terminating = unsafe { &*irp_thread.cast::<kcore::thread::Thread>() }.is_terminating();
         if !terminating {
-            let (apc_mode, apc_boost) = if req_is_user {
-                (crate::syscall::capture::PreviousMode::User, 0)
-            } else {
-                (crate::syscall::capture::PreviousMode::Kernel, boost)
-            };
-            // SAFETY: `irp_thread` is live and pinned; `apc_routine` and `apc_context` were supplied by the requestor.
-            let _ = unsafe {
-                kcore::apc::queue_normal_apc_to_thread(
-                    irp_thread.cast(),
+            let (apc_mode, apc_boost, apc_routine_ptr, apc_context_ptr) = if req_is_user {
+                (
+                    crate::syscall::capture::PreviousMode::User,
+                    0,
                     crate::syscall::capture::nested_va_ptr_mut(nk_ntabi::UserVa::from_usize(
                         apc_routine,
                     )),
                     crate::syscall::capture::nested_va_ptr_mut(nk_ntabi::UserVa::from_usize(
                         apc_context,
                     )),
+                )
+            } else {
+                (
+                    crate::syscall::capture::PreviousMode::Kernel,
+                    boost,
+                    apc_routine as *mut core::ffi::c_void,
+                    apc_context as *mut core::ffi::c_void,
+                )
+            };
+            // SAFETY: `irp_thread` is live and pinned; `apc_routine` and `apc_context` were supplied by the requestor.
+            let _ = unsafe {
+                kcore::apc::queue_normal_apc_to_thread(
+                    irp_thread.cast(),
+                    apc_routine_ptr,
+                    apc_context_ptr,
                     user_iosb_ptr.cast(),
                     core::ptr::null_mut(),
                     apc_mode,

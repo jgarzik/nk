@@ -199,10 +199,21 @@ impl IoCompletion {
 
     /// Bind `wf` (`WORKER_FACTORY_TYPE`) to receive packet arrival
     /// notifications whenever a completion packet is posted to `self`.
-    pub(crate) fn bind_worker_factory(&self, wf: &crate::executive::tp::WorkerFactory) {
+    ///
+    /// Asserts that `self` is the exact `IoCompletion` owned by `wf.iocp` so
+    /// `wf_deleted` is guaranteed to acquire `self.queue` and unlink the weak
+    /// back-pointer before `wf` is freed.
+    pub(crate) fn bind_worker_factory(
+        &self,
+        wf: &object::ObRef<crate::executive::tp::WorkerFactory>,
+    ) {
+        assert!(
+            core::ptr::eq(core::ptr::from_ref(self), wf.iocp_ref().as_ptr()),
+            "WorkerFactory bound to foreign IoCompletion"
+        );
         let mut guard = self.queue.lock();
         let (q, witness) = guard.split_mut();
-        q.worker_factory = Some(object::Weak::from_ref(wf, witness));
+        q.worker_factory = Some(object::Weak::new(wf, witness));
     }
 
     /// Unbind `wf` from `self` during `WorkerFactory` teardown.

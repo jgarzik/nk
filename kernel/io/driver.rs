@@ -412,8 +412,7 @@ pub(crate) fn load_or_reinit_extended_service(path: &str) -> NTSTATUS {
     unsafe { (*object).DriverExtension = extension };
     // SAFETY: `object` is a fresh zeroed `DRIVER_OBJECT`.
     unsafe {
-        (*object).DriverStart =
-            crate::syscall::capture::nested_va_ptr_mut(nk_ntabi::UserVa::from_u64(image_base));
+        (*object).DriverStart = image_base as PVOID;
     }
     let driver_size = u32::try_from(image_size).unwrap_or(u32::MAX);
     // SAFETY: `object` is a fresh zeroed `DRIVER_OBJECT`.

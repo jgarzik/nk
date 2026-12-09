@@ -2046,7 +2046,7 @@ nk_harden_ss_end:
         let t = thread::create_unstarted(enter, 0, thread::NORMAL_PRIORITY, thread::ANYWHERE)?;
         // SAFETY: `t` is unstarted and `proc` is live.
         unsafe { thread::assign_process(&t, &*proc) };
-        t.begin();
+        thread::Thread::begin(&t);
         // SAFETY: `t` owns a live thread reference.
         unsafe { wait::wait(Some(t.as_ptr().cast()), None) };
         drop(t);
@@ -2845,7 +2845,7 @@ nk_harden_ss_end:
         )?;
         // SAFETY: `sib` is unstarted and `child` is live.
         unsafe { thread::assign_process(&sib, &*child) };
-        sib.begin();
+        thread::Thread::begin(&sib);
         while !SIBLING_READY.load(Ordering::Acquire) {
             thread::yield_now();
         }
@@ -2938,7 +2938,7 @@ nk_harden_ss_end:
                 exit_ctx_notify as *const () as *mut c_void,
                 0,
             );
-            child2_th.begin();
+            thread::Thread::begin(&child2_th);
             while !EXIT_THREAD_READY.load(Ordering::Acquire) {
                 thread::yield_now();
             }

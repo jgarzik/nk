@@ -329,7 +329,7 @@ fn file_ext_test() -> Result<(), &'static str> {
         let good_extra = file::Extra {
             driver_ctx: file::DriverCreateContext {
                 device_object_hint: lower_dev,
-                txn_parameters: nk_ntabi::UserVa::from_usize(FAKE_TXN).as_mut_ptr(),
+                txn_parameters: nk_ntabi::sentinel_ptr(FAKE_TXN),
                 ..file::DriverCreateContext::EMPTY
             },
             ..Default::default()

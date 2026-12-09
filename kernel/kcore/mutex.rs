@@ -106,9 +106,10 @@ unsafe fn apc_disable<'a>(thread: *mut thread::Thread) -> &'a AtomicI16 {
 }
 
 macro_rules! mutant_list {
-    ($thread:expr) => {
-        thread::object_field!($thread, MUTANT_LIST_HEAD, LIST_ENTRY)
-    };
+    ($thread:expr) => {{
+        let thread: *mut thread::Thread = $thread;
+        thread::object_field!(thread, MUTANT_LIST_HEAD, LIST_ENTRY)
+    }};
 }
 
 /// A new thread holds no mutexes.

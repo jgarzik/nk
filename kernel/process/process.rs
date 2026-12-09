@@ -646,8 +646,8 @@ impl Process {
     }
 
     /// Publish this process into `PspCidTable`.
-    pub(crate) fn publish_cid(&self) {
-        super::cid::insert_process(self.pid(), self);
+    pub(crate) fn publish_cid(this: &object::ObRef<Self>) {
+        super::cid::insert_process(this.pid(), this);
     }
 }
 
@@ -837,15 +837,15 @@ pub(crate) fn init(time: u64, winpe: bool) -> Result<(), &'static str> {
         },
     ))
     .ok_or("no memory for the System process")?;
-    let process = sys_ref.into_typed_raw();
+    let process = sys_ref.as_ptr();
     PsInitialSystemProcess.0.store(process, Ordering::Release);
     // SAFETY: `PsInitialSystemProcess` is live; assign its default security descriptor.
     let _ = unsafe { crate::security::assign_default_sd(process.cast(), false) };
     // SAFETY: System primary token is live; assign its default security descriptor.
     let _ = unsafe { crate::security::assign_default_sd(token_raw.cast(), false) };
-    // SAFETY: `PsInitialSystemProcess` is initialized and lives forever.
-    let process_ref = unsafe { &*process };
-    super::cid::insert_process(layout::SYSTEM_PROCESS_ID, process_ref);
+    super::cid::insert_process(layout::SYSTEM_PROCESS_ID, &sys_ref);
+    // System process lives forever; intentionally retain its creation reference.
+    let _ = sys_ref.into_typed_raw();
     super::silo::init();
     Ok(())
 }
@@ -861,7 +861,7 @@ pub(crate) fn create_minimal(
     inherit: bool,
 ) -> Result<object::ObRef<Process>, NTSTATUS> {
     let held = create_minimal_unpublished(name, parent, inherit, None, None)?;
-    held.publish_cid();
+    Process::publish_cid(&held);
     Ok(held)
 }
 
@@ -1267,7 +1267,7 @@ unsafe fn stack_attach(process: *mut Process, apc_state: *mut KAPC_STATE) {
         let proc_slot = apc_state
             .wrapping_byte_add(core::mem::offset_of!(KAPC_STATE, Process))
             .cast::<*mut c_void>();
-        let sentinel = nk_ntabi::UserVa::from_usize(KAPC_STATE_NOT_ATTACHED).as_mut_ptr();
+        let sentinel = nk_ntabi::sentinel_ptr(KAPC_STATE_NOT_ATTACHED);
         // SAFETY: caller guarantees `apc_state` points to writable `KAPC_STATE` storage.
         unsafe {
             proc_slot.write_unaligned(sentinel);

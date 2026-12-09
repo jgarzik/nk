@@ -191,18 +191,18 @@ pub(crate) fn verify_tombstone_rehash() -> Result<(), &'static str> {
 static CID_TABLE: SpinLock<CidTable> = SpinLock::new(Rank::TableLeaf, CidTable(CidMap::new()));
 
 /// Register a newly allocated `EPROCESS` under `pid`.
-pub(crate) fn insert_process(pid: u64, process: &Process) {
+pub(crate) fn insert_process(pid: u64, process: &ObRef<Process>) {
     let mut guard = CID_TABLE.lock();
     let (table, witness) = guard.split_mut();
-    let weak = Weak::from_ref(process, witness);
+    let weak = Weak::new(process, witness);
     table.0.insert(pid, CidEntry::Process(weak));
 }
 
 /// Register a newly allocated `ETHREAD` under `tid`.
-pub(crate) fn insert_thread(tid: u64, owner_pid: u64, thread: &Thread) {
+pub(crate) fn insert_thread(tid: u64, owner_pid: u64, thread: &ObRef<Thread>) {
     let mut guard = CID_TABLE.lock();
     let (table, witness) = guard.split_mut();
-    let weak = Weak::from_ref(thread, witness);
+    let weak = Weak::new(thread, witness);
     table.0.insert(tid, CidEntry::Thread { owner_pid, weak });
 }
 

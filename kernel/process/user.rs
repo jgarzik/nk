@@ -553,7 +553,7 @@ pub(crate) fn create_process_with_params_as(
     proc_ref.set_user_state(state);
     // Publish into `PspCidTable` only after all process fields (`Session`,
     // `PEB`, `SectionObject`, `UserProcessState`) are initialized.
-    proc_ref.publish_cid();
+    super::process::Process::publish_cid(&proc_ref);
 
     // Dispatch process-creation notify routines (`cng.sys`, etc.).
     let pid = proc_ref.pid();
@@ -910,14 +910,14 @@ pub(crate) fn create_thread(
         process
             .active_threads_atomic()
             .fetch_add(1, Ordering::AcqRel);
-        th.publish_cid();
+        thread::Thread::publish_cid(&th);
 
         super::notify::dispatch_thread(pid, tid, true);
 
         if suspended {
             th.mark_suspended();
         } else {
-            th.begin();
+            thread::Thread::begin(&th);
         }
         Ok(th)
     })

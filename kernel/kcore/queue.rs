@@ -542,7 +542,7 @@ pub(crate) unsafe extern "C" fn KeRemoveQueue(
 /// `STATUS_ABANDONED_WAIT_0`) as the NT `KeRemoveQueue` return pointer.
 #[inline]
 fn status_sentinel(status: i32) -> *mut LIST_ENTRY {
-    crate::syscall::capture::UserVa::from_usize(usize::try_from(status).unwrap_or(0)).as_mut_ptr()
+    nk_ntabi::sentinel_ptr(status.cast_unsigned() as usize)
 }
 
 /// [`KeReadStateQueue`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-kereadstatequeue):

@@ -535,7 +535,7 @@ pub(crate) unsafe extern "C" fn ExInitializeRundownProtectionCacheAware(
             block,
             run_refs,
             words,
-            nk_ntabi::ob::Handle(NOT_FROM_POOL).as_raw(),
+            nk_ntabi::sentinel_ptr(NOT_FROM_POOL),
         )
     };
 }

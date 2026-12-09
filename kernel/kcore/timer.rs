@@ -142,7 +142,8 @@ macro_rules! timer_of {
 macro_rules! link_of {
     ($timer:expr) => {{
         const { assert!(size_of::<ListEntry>() == size_of::<LIST_ENTRY>()) };
-        ($timer)
+        let timer: *mut KTIMER = $timer;
+        timer
             .wrapping_byte_add(offset_of!(KTIMER, TimerListEntry))
             .cast::<ListEntry>()
     }};

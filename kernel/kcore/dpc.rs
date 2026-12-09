@@ -86,11 +86,11 @@ static TIME_LIMIT: AtomicU64 = AtomicU64::new(DPC_TIME_LIMIT_TICKS * TIME_INCREM
 
 /// The link inside a driver's DPC.
 macro_rules! link_of {
-    ($dpc:expr) => {
-        ($dpc)
-            .wrapping_byte_add(offset_of!(KDPC, DpcListEntry))
+    ($dpc:expr) => {{
+        let dpc: *mut KDPC = $dpc;
+        dpc.wrapping_byte_add(offset_of!(KDPC, DpcListEntry))
             .cast::<Link>()
-    };
+    }};
 }
 
 /// The word that says which queue a DPC is on.

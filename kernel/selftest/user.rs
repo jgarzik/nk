@@ -1011,7 +1011,7 @@ nk_user_stub_cb_end:
             thread::assign_process(&t, &*proc);
             thread::set_teb(&t, teb);
         }
-        t.begin();
+        thread::Thread::begin(&t);
         // SAFETY: `t` owns a live thread reference.
         unsafe { wait::wait(Some(t.as_ptr().cast()), None) };
         drop(t);
@@ -1240,14 +1240,14 @@ nk_user_stub_cb_end:
                     thread::set_teb(&waiter, TEB_VA);
                     thread::assign_process(&clobber, &*proc);
                     thread::set_teb(&clobber, TEB_VA);
-                    waiter.begin();
+                    thread::Thread::begin(&waiter);
                     let ev_slot = memory::phys_to_virt(data_pa)
                         .add(0x48)
                         .cast::<core::sync::atomic::AtomicU64>();
                     while (*ev_slot).load(core::sync::atomic::Ordering::Acquire) == 0 {
                         thread::yield_now();
                     }
-                    clobber.begin();
+                    thread::Thread::begin(&clobber);
                     wait::wait(Some(clobber.as_ptr().cast()), None);
                     wait::wait(Some(waiter.as_ptr().cast()), None);
                     drop(clobber);
@@ -1398,7 +1398,7 @@ nk_user_stub_cb_end:
                 // SAFETY: `t` is unstarted and `proc` is live.
                 let exited = unsafe {
                     thread::assign_process(&t, &*proc);
-                    t.begin();
+                    thread::Thread::begin(&t);
                     // Wait up to 200 ms for EL0 to enter the spin loop.
                     for _ in 0..200 {
                         if memory::phys_to_virt(data_pa).cast::<u32>().read_volatile() != 0 {
@@ -5074,7 +5074,7 @@ fn run_svc_trap(r: &mut Report, _info: &BootInfo) {
     // SAFETY: `t` is unstarted and `proc` is live.
     unsafe {
         thread::assign_process(&t, &*proc);
-        t.begin();
+        thread::Thread::begin(&t);
         wait::wait(Some(t.as_ptr().cast()), None);
     }
     drop(t);

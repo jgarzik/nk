@@ -1020,7 +1020,7 @@ pub(crate) unsafe extern "C" fn RtlGetNonVolatileToken(
         return STATUS_INVALID_PARAMETER;
     }
     // SAFETY: per the contract; opaque non-volatile token with validity bit 0 set.
-    unsafe { nv_token.write_unaligned(nk_ntabi::UserVa::from_usize(1).as_mut_ptr()) };
+    unsafe { nv_token.write_unaligned(nk_ntabi::sentinel_ptr(1)) };
     STATUS_SUCCESS
 }
 

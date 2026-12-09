@@ -46,25 +46,26 @@ const TAG: u32 = u32::from_le_bytes(*b"ObNK");
 
 /// Compute the `OBJECT_HEADER` pointer preceding an object body pointer.
 macro_rules! header {
-    ($body:expr) => {
-        ($body)
-            .wrapping_sub(nk_ntabi::ob::OBJECT_BODY)
+    ($body:expr) => {{
+        let body: *mut u8 = $body;
+        body.wrapping_byte_sub(nk_ntabi::ob::OBJECT_BODY)
             .cast::<nk_ntabi::ob::OBJECT_HEADER>()
-    };
+    }};
 }
 pub(super) use header;
 
 /// Where an object waiting to be deleted names the next one (`NextToFree`
 /// shares storage with `HandleCount`).
 macro_rules! next_to_free {
-    ($body:expr) => {
-        header!($body)
+    ($body:expr) => {{
+        let body: *mut u8 = $body;
+        header!(body)
             .wrapping_byte_add(core::mem::offset_of!(
                 nk_ntabi::ob::OBJECT_HEADER,
                 HandleCount
             ))
             .cast::<*mut u8>()
-    };
+    }};
 }
 
 /// A kind of object. Wrapped in `UnsafeCell` so static types live in writable
@@ -3765,8 +3766,10 @@ pub(crate) unsafe trait WeakGuarded<L>: TypedBody {}
 ///   live [`ObRef<T>`] under the lock instance `lock_id`.
 /// - By [`WeakGuarded<L>`], `T::TYPE`'s delete procedure acquires lock
 ///   `lock_id` and removes/drops this weak entry from its registry before
-///   freeing `ptr`. `Weak` is deliberately non-`Copy` and non-`Clone` so an
-///   entry cannot be casually duplicated out of its guarded registry.
+///   freeing `ptr`. `Weak` is `Copy` so inline fixed-slot registries (such as
+///   `PspCidTable`) can store and compact entries by value, while upgrading is
+///   `unsafe` and requires both a live [`nk_kcore::LockWitness<L>`] matching
+///   `lock_id` and residency in that guarded registry.
 pub(crate) struct Weak<T: TypedBody, L> {
     ptr: core::ptr::NonNull<T>,
     lock_id: usize,
@@ -3805,16 +3808,6 @@ impl<T: WeakGuarded<L>, L> Weak<T, L> {
         let ptr = core::ptr::NonNull::new(obj.as_ptr()).expect("ObRef body is non-null");
         Self {
             ptr,
-            lock_id: witness.lock_id(),
-            _marker: core::marker::PhantomData,
-        }
-    }
-
-    /// Mint a weak reference from a borrowed `&T` whose object is live in `T::TYPE`.
-    #[inline]
-    pub(crate) fn from_ref(obj: &T, witness: nk_kcore::LockWitness<'_, L>) -> Self {
-        Self {
-            ptr: core::ptr::NonNull::from(obj),
             lock_id: witness.lock_id(),
             _marker: core::marker::PhantomData,
         }

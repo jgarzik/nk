@@ -932,6 +932,11 @@ impl WorkerFactory {
         // SAFETY: `self.wake` is an initialized `KEVENT` inside a live `WorkerFactory`.
         unsafe { crate::kcore::wait::set_event_raw(self.wake.as_ptr(), 0) };
     }
+    /// Borrow the `IoCompletion` port owned by this worker factory.
+    #[inline]
+    pub(crate) fn iocp_ref(&self) -> &ObRef<crate::io::completion::IoCompletion> {
+        &self.iocp
+    }
 }
 
 // SAFETY: `WORKER_FACTORY_TYPE` bodies are `WorkerFactory` initialized before publication.

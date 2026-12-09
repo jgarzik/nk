@@ -59,27 +59,31 @@ pub(crate) fn init() {
 
 /// The thread's `KAPC_STATE`, its current one (`0`) or the saved one (`1`).
 macro_rules! apc_state {
-    ($thread:expr, $index:expr) => {
+    ($thread:expr, $index:expr) => {{
+        let thread: *mut thread::Thread = $thread;
+        let index: u8 = $index;
         thread::object_field!(
-            $thread,
-            if $index == 0 {
+            thread,
+            if index == 0 {
                 APC_STATE
             } else {
                 SAVED_APC_STATE
             },
             KAPC_STATE
         )
-    };
+    }};
 }
 
 /// The head of the queue of APCs of processor mode `mode` in `state`.
 macro_rules! apc_queue {
-    ($state:expr, $mode:expr) => {
-        ($state)
+    ($state:expr, $mode:expr) => {{
+        let state: *mut KAPC_STATE = $state;
+        let mode: PreviousMode = $mode;
+        state
             .wrapping_byte_add(core::mem::offset_of!(KAPC_STATE, ApcListHead))
             .cast::<LIST_ENTRY>()
-            .wrapping_add(usize::from($mode.as_i8().cast_unsigned() & 1))
-    };
+            .wrapping_add(usize::from(mode.as_i8().cast_unsigned() & 1))
+    }};
 }
 
 /// The current state's queue of kernel APCs.
@@ -98,11 +102,12 @@ macro_rules! user_queue {
 
 /// The `KAPC` containing `ApcListEntry`.
 macro_rules! apc_of {
-    ($entry:expr) => {
-        ($entry)
+    ($entry:expr) => {{
+        let entry: *mut LIST_ENTRY = $entry;
+        entry
             .wrapping_byte_sub(core::mem::offset_of!(KAPC, ApcListEntry))
             .cast::<KAPC>()
-    };
+    }};
 }
 
 fn user_pending_slot(thread: &thread::Thread) -> &AtomicU8 {
@@ -1529,7 +1534,7 @@ mod embedded_tests {
         let target =
             thread::create_unstarted(waiter, 0, thread::NORMAL_PRIORITY, thread::ANYWHERE)?;
         start(target.as_ptr());
-        target.begin();
+        thread::Thread::begin(&target);
         let asleep = || {
             let state = target.state();
             READY.load(Ordering::Acquire) && state == state::WAITING
@@ -1590,7 +1595,7 @@ mod embedded_tests {
             let target =
                 thread::create_unstarted(busy, 0, thread::NORMAL_PRIORITY, thread::ANYWHERE)?;
             start(target.as_ptr());
-            target.begin();
+            thread::Thread::begin(&target);
             let queued = queue_it(prepare(0, target.as_ptr(), false), 5);
             while queued == 1 && TRACE.load(Ordering::Acquire) != 0x58 {
                 thread::yield_now();

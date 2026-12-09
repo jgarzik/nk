@@ -394,7 +394,7 @@ pub(crate) unsafe fn create_system_thread(
     };
     let status = announce(&new);
     if nt_success(status) {
-        new.begin();
+        thread::Thread::begin(&new);
     } else {
         new.discard();
         let _ = take_start(slot);

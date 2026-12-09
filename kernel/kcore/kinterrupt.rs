@@ -139,11 +139,12 @@ impl Chain {
 
 /// The object whose `InterruptListEntry` is `entry`.
 macro_rules! object_of {
-    ($entry:expr) => {
-        ($entry)
+    ($entry:expr) => {{
+        let entry: *mut LIST_ENTRY = $entry;
+        entry
             .wrapping_byte_sub(core::mem::offset_of!(KINTERRUPT, InterruptListEntry))
             .cast::<KINTERRUPT>()
-    };
+    }};
 }
 
 /// The object after `interrupt` in its ring.
