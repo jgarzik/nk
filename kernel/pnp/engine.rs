@@ -2348,6 +2348,17 @@ fn rebalance_for_start(eng: &EngineHeld, found: &Node, filtered: &[u8]) -> Optio
     None
 }
 
+/// Trigger a dynamic resource rebalance on a started device from selftests.
+#[cfg(feature = "selftest")]
+pub(crate) fn rebalance_now(pdo: usize) -> Result<(), NTSTATUS> {
+    serialised(|eng| {
+        let Some(held) = node::find_pdo(pdo) else {
+            return Err(STATUS_NO_SUCH_DEVICE);
+        };
+        rebalance_self(eng, &held)
+    })
+}
+
 /// Give the device its resources and start it.
 fn start(eng: &EngineHeld, pdo: &Pdo) {
     let pdo_addr = pdo.addr();

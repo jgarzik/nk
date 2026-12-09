@@ -1,0 +1,7 @@
+# Skipping IRP_MN_SET_LOCK(true) re-lock in LockGuard::drop leaves an earlier
+# ejection-relation slot unlocked when a subsequent slot unlock fails; the
+# eject closure rollback test must catch it.
+scenario: x86_64-pnp-rebalance-eject
+fails: pnp.eject.closure
+file: kernel/pnp/engine.rs
+remove:             let _ = query::set_lock(prev, true);

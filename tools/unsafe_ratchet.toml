@@ -38,8 +38,8 @@ raw_handle_open = 0
 raw_resource_pushlock = 0
 
 [selftest]
-unsafe_stmts = 6185
-per_the_contract = 69
+unsafe_stmts = 6163
+per_the_contract = 68
 provenance = 96
 dot_body = 0
 

@@ -1,0 +1,7 @@
+# Skipping GUID_TARGET_DEVICE_REMOVE_CANCELLED delivery in QueryRemoveGuard::drop
+# leaves target-device subscribers unnotified after a removal veto; the eject
+# closure test must catch it.
+scenario: x86_64-pnp-rebalance-eject
+fails: pnp.eject.closure
+file: kernel/pnp/engine.rs
+remove:             super::notify::cancel_remove(batch);
