@@ -23,6 +23,7 @@ pub(super) static GROUP: Group = Group {
         "kd.no-debugger",
         "ex.sysinfo.with-input",
         "ex.sysinfo.firmware-provider",
+        "ex.sysinfo.no-hsti",
         "etw.nobody-listens",
         "ex.no-notification-states",
     ],
@@ -211,6 +212,28 @@ fn no_debugger() -> Result<(), &'static str> {
         || debugger::KdDeregisterPowerHandler(handle) != STATUS_NOT_FOUND
     {
         return Err("a power handler was not deregistered once");
+    }
+    Ok(())
+}
+
+/// `SystemHardwareSecurityTestInterfaceResultsInformation` (166), as
+/// `fvevol.sys` asks: the boot loader handed over no HSTI results, so,
+/// as Windows' `SeQueryHSTIResults` answers then, none are found and
+/// their size is 0.
+fn no_hsti() -> Result<(), &'static str> {
+    let mut results = [0u8; 64];
+    let mut length = u32::MAX;
+    // SAFETY: an output buffer and a length in locals, of the sizes given.
+    let status = unsafe {
+        crate::syscall::nt::NtQuerySystemInformation(
+            166,
+            results.as_mut_ptr().cast(),
+            64,
+            &raw mut length,
+        )
+    };
+    if status != STATUS_NOT_FOUND || length != 0 {
+        return Err("HSTI results were reported without a boot loader that gave any");
     }
     Ok(())
 }
@@ -573,6 +596,7 @@ fn run(r: &mut Report, _: &BootInfo) {
     r.check("kd.no-debugger", no_debugger);
     r.check("ex.sysinfo.with-input", sysinfo_with_input);
     r.check("ex.sysinfo.firmware-provider", firmware_provider);
+    r.check("ex.sysinfo.no-hsti", no_hsti);
     r.check("etw.nobody-listens", etw_nobody_listens);
     r.check("ex.no-notification-states", no_notification_states);
 }

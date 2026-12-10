@@ -1086,6 +1086,10 @@ pub(crate) fn query_system_information(
         // `SystemSecureBootPolicyInformation`, `SystemBootMetadataInformation`,
         // `SystemVmGenerationCountInformation`, `SystemWriteConstraintInformation`: not present on NK.
         66 | 67 | 95 | 133 | 138 | 143 | 150 | 161 | 195 => (STATUS_NOT_SUPPORTED, 0),
+        // `SystemHardwareSecurityTestInterfaceResultsInformation`: the HSTI
+        // results the boot loader handed over. NK's hands over none, so, as
+        // Windows' `SeQueryHSTIResults` answers then, none are found.
+        166 => (STATUS_NOT_FOUND, 0),
         c if c >= MAX_SYSTEM_INFO_CLASS => {
             return Err(nk_ntabi::nt_err!(STATUS_INVALID_INFO_CLASS));
         }
