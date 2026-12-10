@@ -269,6 +269,7 @@ pub(crate) fn init() -> Result<(), &'static str> {
         // SAFETY: `body` is a named directory object just inserted under `\FileSystem`.
         unsafe { object::entered(body, parent_dir) };
     }
+    let memory_sd = nk_security::sddl::parse(MEMORY_EVENT_SDDL).map_err(|_| NO_MEMORY)?;
     // The memory manager's notification events in `\KernelObjects`, all of
     // `MiMemoryEventNames` (`MiInitializeMemoryEvents`), opened by name by
     // `tcpip.sys`, services and `CreateMemoryResourceNotification`. They
@@ -295,7 +296,7 @@ pub(crate) fn init() -> Result<(), &'static str> {
             false,
             0,
             signaled,
-            None,
+            Some(&memory_sd),
             crate::syscall::capture::PreviousMode::Kernel,
         )
         .map_err(|_| NO_MEMORY)?;
@@ -305,6 +306,12 @@ pub(crate) fn init() -> Result<(), &'static str> {
         _ => Err(NO_MEMORY),
     }
 }
+
+/// The access list Windows gives the memory manager's notification events
+/// (`MiCreateMemoryEventSD`): anyone, app containers included, may wait
+/// on and query them; only SYSTEM and administrators may set them.
+pub(crate) const MEMORY_EVENT_SDDL: &str = "D:(A;;0x120001;;;WD)(A;;0x1F0003;;;BA)(A;;0x1F0003;;;SY)\
+     (A;;0x120001;;;AC)(A;;0x120001;;;S-1-15-2-2)";
 
 /// Give `body` the name `path`. Fails if the path is malformed, leads
 /// through something that is not there, or is taken.

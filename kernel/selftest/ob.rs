@@ -47,13 +47,22 @@ fn counted(r: &mut Report, name: &str, what: &str, result: Result<u32, &'static 
 /// The memory notification events Windows' memory manager makes in
 /// `\KernelObjects` (`MiMemoryEventNames`), opened by name as services
 /// and drivers open them, each in the state of a machine with memory and
-/// commit to spare.
+/// commit to spare, and with Windows' access list (`MiCreateMemoryEventSD`):
+/// anyone may wait on and query them, only SYSTEM and administrators set
+/// them.
 fn memory_events() -> Result<(), &'static str> {
-    use crate::syscall::zw::{ZwOpenEvent, ZwWaitForSingleObject};
+    use crate::syscall::zw::{ZwOpenEvent, ZwQuerySecurityObject, ZwWaitForSingleObject};
     use nk_ntabi::io::UNICODE_STRING;
     use nk_ntabi::ob::{Handle, OBJ_KERNEL_HANDLE, OBJECT_ATTRIBUTES};
     use nk_ntabi::status::STATUS_SUCCESS;
-    const SYNCHRONIZE_QUERY: u32 = 0x0010_0001;
+    const SYNCHRONIZE_QUERY_READ_CONTROL: u32 = 0x0012_0001;
+    const DACL_SECURITY_INFORMATION: u32 = 4;
+    let want = nk_security::sddl::parse(crate::object::MEMORY_EVENT_SDDL)
+        .map_err(|_| "the SDDL does not parse")?;
+    let want = nk_security::parse_relative(&want)
+        .and_then(|p| p.dacl())
+        .ok_or("no DACL")?
+        .to_vec();
     for (name, signalled) in [
         ("LowPagedPoolCondition", false),
         ("HighPagedPoolCondition", true),
@@ -87,14 +96,37 @@ fn memory_events() -> Result<(), &'static str> {
         let mut event = Handle::NULL;
         let now = 0i64;
         // SAFETY: the attributes, the name and the outputs are locals.
-        let opened = unsafe { ZwOpenEvent(&raw mut event, SYNCHRONIZE_QUERY, &raw const oa) };
+        let opened = unsafe {
+            ZwOpenEvent(
+                &raw mut event,
+                SYNCHRONIZE_QUERY_READ_CONTROL,
+                &raw const oa,
+            )
+        };
         if opened != STATUS_SUCCESS {
             kprintln!("selftest: \\KernelObjects\\{name}: {opened:#x}");
             return Err("a memory notification event is missing");
         }
         // SAFETY: a handle just opened; the timeout is a local.
         let waited = unsafe { ZwWaitForSingleObject(event, 0, &raw const now) };
+        let mut sd = [0u8; 256];
+        let mut needed = 0u32;
+        // SAFETY: a handle just opened; the buffer and length are locals.
+        let queried = unsafe {
+            ZwQuerySecurityObject(
+                event,
+                DACL_SECURITY_INFORMATION,
+                sd.as_mut_ptr().cast(),
+                256,
+                &raw mut needed,
+            )
+        };
         let _ = handle::close(event.as_u64());
+        let dacl = nk_security::parse_relative(&sd).and_then(|p| p.dacl());
+        if queried != STATUS_SUCCESS || dacl != Some(want.as_slice()) {
+            kprintln!("selftest: \\KernelObjects\\{name}: security {queried:#x}");
+            return Err("a memory notification event's access list is not Windows'");
+        }
         if (waited == STATUS_SUCCESS) != signalled {
             kprintln!("selftest: \\KernelObjects\\{name}: wait {waited:#x}");
             return Err("a memory notification event is in the wrong state");
