@@ -29,6 +29,7 @@ Part of NK's design ([DESIGN.md](../DESIGN.md)): the principles there apply.
 | `ExUuidCreate` (`uuid.rs`) | Monotonic RFC 4122 v1 UUIDs with random multicast node (always returns `RPC_NT_UUID_LOCAL_ONLY`, never `STATUS_RETRY`). |
 | Callback objects (`callback.rs`) | Named `\Callback\*` objects (`SetSystemTime`, `PowerState`, `ProcessorAdd` created at boot) with busy-counted unregistration; callbacks run outside the list lock. |
 | `RtlRunOnceExecuteOnce` | Uses Windows' word bits; contending threads sleep 1 ms and retry instead of queueing on a waiter chain. |
+| Licence values (`license.rs`) | `ZwQueryLicenseValue` answers from the SYSTEM hive's `Control\ProductOptions\ProductPolicy`, read once after the registry is up and parsed by `nk_executive::license`; argument checks, sizes and statuses as in the pinned kernel. A hive without a policy (WinPE) knows no names. |
 | Time zone (`timezone.rs`) | Always UTC (zero bias); a registry hive configuring a non-zero `Control\TimeZoneInformation` bias fails loudly at boot. |
 
 ---
@@ -39,6 +40,7 @@ Part of NK's design ([DESIGN.md](../DESIGN.md)): the principles there apply.
 | --- | --- |
 | `EX_TIMER` period & high-res | Periods round up to whole milliseconds (kernel timer granularity); high-resolution timers fire on the standard 64 Hz tick (`ExSetTimer` / `ExAllocateTimer` are `Partial`). |
 | `ERESOURCE` priority inheritance & deadlock detection | No priority boosting of resource owners and no built-in deadlock watchdog; `SystemResourcesList` links each resource to itself. |
+| Licence values | Only the names in the hive's policy blob are known; Windows also computes a few names itself and takes later policy changes from the licensing service, which NK does not run. |
 | `ExRegisterExtension` hosts 2, 3, 4, 6 | Tables for `ksecdd.sys`, `cng.sys`, `tcpip.sys` and `iorate.sys` validate and register under rundown protection; nothing in NK invokes their slots yet. Host 6's interface implements `IoIsProcessAntiMalware`, `IoIsIoPriorityBoostActive` and `IoIsKernelPagingRead`; its job I/O rate control routines are traps. |
 
 ---

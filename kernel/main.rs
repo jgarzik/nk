@@ -289,6 +289,7 @@ fn system_thread(_: usize) {
     if let Err(why) = registry::init(info) {
         test::abort("cm", format_args!("{why}"));
     }
+    executive::license::init();
     fsrtl::init();
     if let Err(why) = cache::init() {
         test::abort("cc.init", format_args!("{why}"));

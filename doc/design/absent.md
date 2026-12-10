@@ -28,7 +28,6 @@ Where Windows itself has a defined answer for a service that is absent, disabled
 | Absent Service | NK's Contract Answer | Source |
 | --- | --- | --- |
 | **Feature configuration** | Every feature reports unconfigured; change notifications register and never fire. | `kernel/rtl/feature.rs` |
-| **Product policy / licensing** | Every license value reports unknown; each queried name is logged once. | `kernel/executive/license.rs` |
 | **Application shim engine** | Registration fails as when Windows' shim engine is stopped. | `kernel/executive/shim.rs` |
 | **Errata manager (`errata.inf`)** | Accepts provider registrations (`pci.sys`), logs each queried rule once, and answers `STATUS_SUCCESS` / rule-does-not-apply (`false`); callbacks never run. | `kernel/executive/em.rs` |
 | **Driver Verifier** | Reports nothing verifying (`MmIsDriverVerifying = false`); verifier reports are no-ops. | `kernel/executive/absent.rs` |
