@@ -34,6 +34,7 @@ pub(super) static GROUP: Group = Group {
         "ex.uuid.fields",
         "ex.uuid.unique",
         "ex.licence-values",
+        "ex.wer-start-callout",
     ],
     run,
     manual: false,
@@ -179,6 +180,36 @@ fn run(r: &mut Report, _: &BootInfo) {
     r.check("ex.uuid.fields", uuid::fields_test);
     counted(r, "ex.uuid.unique", "UUIDs:", uuid::unique_test());
     r.check("ex.licence-values", licence_values);
+    r.check("ex.wer-start-callout", wer_start_callout);
+}
+
+/// `SystemWin32WerStartCallout` (177), as the pinned kernel takes it: no
+/// buffer means the caller, an 8-byte buffer holds a process handle, any
+/// other length is wrong. The System process is in no session, so there is
+/// no Win32 subsystem to tell, and the answer is success.
+fn wer_start_callout() -> Result<(), &'static str> {
+    use crate::syscall::zw::ZwSetSystemInformation;
+    use nk_ntabi::status::{STATUS_INFO_LENGTH_MISMATCH, STATUS_INVALID_HANDLE, STATUS_SUCCESS};
+    const CLASS: u32 = 177;
+    let set = |buffer: *mut core::ffi::c_void, length: u32| {
+        // SAFETY: `buffer` is null or holds `length` bytes on this stack.
+        unsafe { ZwSetSystemInformation(CLASS, buffer, length) }
+    };
+    if set(core::ptr::null_mut(), 0) != STATUS_SUCCESS {
+        return Err("the caller's own start was refused");
+    }
+    let mut handle: u64 = u64::MAX;
+    if set((&raw mut handle).cast(), 8) != STATUS_SUCCESS {
+        return Err("a start for the current process's handle was refused");
+    }
+    if set((&raw mut handle).cast(), 4) != STATUS_INFO_LENGTH_MISMATCH {
+        return Err("a 4-byte buffer was taken");
+    }
+    let mut bogus: u64 = 0x7ff0;
+    if set((&raw mut bogus).cast(), 8) != STATUS_INVALID_HANDLE {
+        return Err("a handle that names nothing was taken");
+    }
+    Ok(())
 }
 
 /// More than any pool holds.

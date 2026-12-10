@@ -1,4 +1,5 @@
 ex.licence-values ok
+ex.wer-start-callout ok
 ex.shim-engine ok
 ex.secure-kernel ok
 ex.verifier-off ok

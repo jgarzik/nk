@@ -1663,6 +1663,29 @@ pub(crate) fn set_system_information(
         }
         return Ok(NtSuccess::SUCCESS);
     }
+    // `SystemWin32WerStartCallout` (177 / `0xB1`): error reporting starts for
+    // the caller (no buffer) or, for a caller holding the TCB privilege, for
+    // the process whose handle the 8-byte buffer holds.
+    if class == 177 {
+        return match length {
+            0 => {
+                let process = crate::process::process::CurrentProcess::get()
+                    .ok_or(STATUS_INVALID_HANDLE)?
+                    .reference();
+                NtSuccess::from_status(crate::process::win32::wer_start(&process))
+            }
+            8 => {
+                require_set_privilege(nk_security::token::SE_TCB_PRIVILEGE, rq)?;
+                let handle = information.read::<nk_ntabi::ob::Handle>()?;
+                let process = crate::object::handle::lookup_any::<
+                    crate::process::process::Process,
+                    crate::process::process::ProcessQueryAny,
+                >(handle, rq)?;
+                NtSuccess::from_status(crate::process::win32::wer_start(&process))
+            }
+            _ => Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH)),
+        };
+    }
     // `SystemSuperfetchInformation` (79 / `0x4F`): Superfetch/ReadyBoost is
     // not active on NK.
     if class == 79 {
