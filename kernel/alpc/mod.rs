@@ -330,6 +330,9 @@ pub(super) struct DeliveredHandle {
 /// `receiving_port` (never trusted from caller-supplied `ClientId`).
 struct DeliveredSender {
     receiving_port: PortId,
+    /// The port the message came from: a reply to a request whose sender
+    /// stopped waiting fails only if this port is disconnected.
+    source_port: PortId,
     /// Owning process PID that received this message (used to bind legacy
     /// `NtAcceptConnectPort` to the server process that received the
     /// `LPC_CONNECTION_REQUEST`).
@@ -410,8 +413,10 @@ static DELIVERED_SENDERS: PushLock<DeliveredSenderTable> = PushLock::ranked(
 
 /// Record an authenticated delivered message in [`DELIVERED_SENDERS`], using
 /// the sender identity captured at send time.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn record_delivered_sender(
     receiving_port: PortId,
+    source_port: PortId,
     msg_id: u32,
     pid: usize,
     tid: usize,
@@ -479,6 +484,7 @@ pub(super) fn record_delivered_sender(
             msg_id,
             DeliveredSender {
                 receiving_port,
+                source_port,
                 receiving_pid,
                 pid,
                 tid,
@@ -564,23 +570,24 @@ pub(super) fn release_delivered_reply(caller_port: PortId, msg_id: u32) -> bool 
 
 /// Remove a sender record on a failed reply only if `msg_id` belongs to
 /// `caller_port`'s server group (never holding `DELIVERED_SENDERS` and `STATE`
-/// simultaneously).
-pub(super) fn remove_delivered_sender_if_owned(caller_port: PortId, msg_id: u32) {
+/// simultaneously). Returns the port a removed request came from.
+pub(super) fn remove_delivered_sender_if_owned(caller_port: PortId, msg_id: u32) -> Option<PortId> {
     if msg_id == 0 {
-        return;
+        return None;
     }
     let recv_port = DELIVERED_SENDERS
         .read()
         .entries
         .get(&msg_id)
         .map(|d| d.receiving_port);
-    let Some(recv_port) = recv_port else {
-        return;
-    };
-    if STATE
+    let recv_port = recv_port?;
+    if !STATE
         .read()
         .engine
         .same_server_group(caller_port, recv_port)
+    {
+        return None;
+    }
     {
         let removed = {
             let mut tbl = DELIVERED_SENDERS.lock();
@@ -594,7 +601,11 @@ pub(super) fn remove_delivered_sender_if_owned(caller_port: PortId, msg_id: u32)
                 None
             }
         };
+        let request_from = removed
+            .as_ref()
+            .and_then(|d| d.expects_reply.then_some(d.source_port));
         drop(removed);
+        request_from
     }
 }
 

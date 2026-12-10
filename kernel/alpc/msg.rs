@@ -19,7 +19,7 @@ use crate::syscall::capture::{
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::mem::size_of;
-use nk_alpc::{MessageId, PortId};
+use nk_alpc::{AlpcError, MessageId, PortId};
 use nk_ntabi::alpc::*;
 use nk_ntabi::ob::{Handle, OBJECT_ATTRIBUTES};
 use nk_ntabi::status::*;
@@ -337,7 +337,13 @@ pub(super) fn send_wait_receive_core<'s>(
             && handle_tx.is_none()
             && extra_handles_tx.is_empty()
             && release_delivered_reply(port_id, hdr.MessageId);
-        let explicit_reply = low_type == LPC_REPLY || (flags & ALPC_MSGFLG_REPLY_MESSAGE) != 0;
+        // As Windows types a message: outside LPC mode, a release of a
+        // message the caller was sent is its reply.
+        let explicit_reply = low_type == LPC_REPLY
+            || (flags & ALPC_MSGFLG_REPLY_MESSAGE) != 0
+            || (hdr.MessageId != 0
+                && flags & (ALPC_MSGFLG_RELEASE_MESSAGE | ALPC_MSGFLG_LPC_MODE)
+                    == ALPC_MSGFLG_RELEASE_MESSAGE);
         let is_reply = !is_release_delivered
             && (explicit_reply
                 || (hdr.MessageId != 0
@@ -382,7 +388,16 @@ pub(super) fn send_wait_receive_core<'s>(
             let ready_wake = match reply_res {
                 Ok(rw) => rw,
                 Err(e) => {
-                    remove_delivered_sender_if_owned(port_id, hdr.MessageId);
+                    let request_from = remove_delivered_sender_if_owned(port_id, hdr.MessageId);
+                    // The requester stopped waiting (it timed out, or its
+                    // port closed). As in Windows, the reply fails only if
+                    // the requester's port is disconnected; NK drops it.
+                    if let (AlpcError::ReplyMismatch, Some(from)) = (e, request_from) {
+                        if STATE.read().engine.is_disconnected(from) {
+                            return Err(nk_ntabi::nt_err!(STATUS_PORT_DISCONNECTED));
+                        }
+                        return Ok(NtSuccess::SUCCESS);
+                    }
                     return Err(alpc_err(e).into());
                 }
             };
@@ -569,6 +584,7 @@ pub(super) fn send_wait_receive_core<'s>(
     let cap = delivered.sender.take();
     record_delivered_sender(
         port_id,
+        delivered.source_port,
         delivered.id.0,
         delivered.client_pid,
         delivered.client_tid,
