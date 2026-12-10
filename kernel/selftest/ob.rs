@@ -44,12 +44,13 @@ fn counted(r: &mut Report, name: &str, what: &str, result: Result<u32, &'static 
     }
 }
 
-/// The memory notification events Windows' memory manager makes in
+/// The notification events Windows' memory manager makes in
 /// `\KernelObjects` (`MiMemoryEventNames`), opened by name as services
 /// and drivers open them, each in the state of a machine with memory and
 /// commit to spare, and with Windows' access list (`MiCreateMemoryEventSD`):
 /// anyone may wait on and query them, only SYSTEM and administrators set
-/// them.
+/// them. Also the debugger subsystem's `SystemErrorPortReady`, with its own
+/// access list (`DbgkpCreateNotificationEvent`).
 fn memory_events() -> Result<(), &'static str> {
     use crate::syscall::zw::{ZwOpenEvent, ZwQuerySecurityObject, ZwWaitForSingleObject};
     use nk_ntabi::io::UNICODE_STRING;
@@ -57,24 +58,27 @@ fn memory_events() -> Result<(), &'static str> {
     use nk_ntabi::status::STATUS_SUCCESS;
     const SYNCHRONIZE_QUERY_READ_CONTROL: u32 = 0x0012_0001;
     const DACL_SECURITY_INFORMATION: u32 = 4;
-    let want = nk_security::sddl::parse(crate::object::MEMORY_EVENT_SDDL)
-        .map_err(|_| "the SDDL does not parse")?;
-    let want = nk_security::parse_relative(&want)
-        .and_then(|p| p.dacl())
-        .ok_or("no DACL")?
-        .to_vec();
-    for (name, signalled) in [
-        ("LowPagedPoolCondition", false),
-        ("HighPagedPoolCondition", true),
-        ("LowNonPagedPoolCondition", false),
-        ("HighNonPagedPoolCondition", true),
-        ("LowMemoryCondition", false),
-        ("HighMemoryCondition", true),
-        ("LowCommitCondition", true),
-        ("HighCommitCondition", false),
-        ("MaximumCommitCondition", false),
-        ("MemoryErrors", false),
-        ("PhysicalMemoryChange", false),
+    let dacl_of = |sddl: &str| -> Result<alloc::vec::Vec<u8>, &'static str> {
+        let sd = nk_security::sddl::parse(sddl).map_err(|_| "the SDDL does not parse")?;
+        let parts = nk_security::parse_relative(&sd).ok_or("no descriptor")?;
+        Ok(parts.dacl().ok_or("no DACL")?.to_vec())
+    };
+    let memory = dacl_of(crate::object::MEMORY_EVENT_SDDL)?;
+    let error_port = dacl_of(&crate::object::error_port_ready_sddl())?;
+    for (name, signalled, want) in [
+        ("LowPagedPoolCondition", false, &memory),
+        ("HighPagedPoolCondition", true, &memory),
+        ("LowNonPagedPoolCondition", false, &memory),
+        ("HighNonPagedPoolCondition", true, &memory),
+        ("LowMemoryCondition", false, &memory),
+        ("HighMemoryCondition", true, &memory),
+        ("LowCommitCondition", true, &memory),
+        ("HighCommitCondition", false, &memory),
+        ("MaximumCommitCondition", false, &memory),
+        ("MemoryErrors", false, &memory),
+        ("PhysicalMemoryChange", false, &memory),
+        // No error port is registered yet when the tests run.
+        ("SystemErrorPortReady", false, &error_port),
     ] {
         let path: alloc::vec::Vec<u16> = alloc::format!("\\KernelObjects\\{name}")
             .encode_utf16()

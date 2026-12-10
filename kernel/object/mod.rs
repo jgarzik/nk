@@ -301,6 +301,23 @@ pub(crate) fn init() -> Result<(), &'static str> {
         )
         .map_err(|_| NO_MEMORY)?;
     }
+    // The event the debugger subsystem signals once an error port (WER's)
+    // is registered (`DbgkpInitializePhase1SiloState`): permanent, not
+    // signalled, with `DbgkpCreateNotificationEvent`'s access list.
+    let error_port_sd =
+        nk_security::sddl::parse(&error_port_ready_sddl()).map_err(|_| NO_MEMORY)?;
+    create_event_with_sd_inner(
+        None,
+        &wide("\\KernelObjects\\SystemErrorPortReady"),
+        true,
+        false,
+        false,
+        0,
+        0,
+        Some(&error_port_sd),
+        crate::syscall::capture::PreviousMode::Kernel,
+    )
+    .map_err(|_| NO_MEMORY)?;
     match insert_link(&wide("\\DosDevices"), &wide("\\??")) {
         STATUS_SUCCESS => Ok(()),
         _ => Err(NO_MEMORY),
@@ -312,6 +329,23 @@ pub(crate) fn init() -> Result<(), &'static str> {
 /// on and query them; only SYSTEM and administrators may set them.
 pub(crate) const MEMORY_EVENT_SDDL: &str = "D:(A;;0x120001;;;WD)(A;;0x1F0003;;;BA)(A;;0x1F0003;;;SY)\
      (A;;0x120001;;;AC)(A;;0x120001;;;S-1-15-2-2)";
+
+/// The access list Windows gives `\\KernelObjects\\SystemErrorPortReady`
+/// (`DbgkpCreateNotificationEvent`), in its order: LOCAL, app containers,
+/// the `lpacInstrumentation` capability and everyone may wait on and query
+/// it; only SYSTEM may set it.
+pub(crate) fn error_port_ready_sddl() -> alloc::string::String {
+    let name: Vec<u16> = "lpacInstrumentation"
+        .encode_utf16()
+        .map(nk_rtl::upcase::upcase_char)
+        .collect();
+    let (_, capability) = nk_security::capability::derive(&name);
+    let capability = nk_security::sddl::sid_string(&capability).unwrap_or_default();
+    alloc::format!(
+        "D:(A;;0x120001;;;S-1-2-0)(A;;0x120001;;;AC)(A;;0x120001;;;{capability})\
+         (A;;0x1F0003;;;SY)(A;;0x120001;;;WD)"
+    )
+}
 
 /// Give `body` the name `path`. Fails if the path is malformed, leads
 /// through something that is not there, or is taken.
