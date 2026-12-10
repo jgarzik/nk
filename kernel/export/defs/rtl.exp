@@ -290,6 +290,7 @@ impl leaf unsafe vDbgPrintEx(u32, u32, *const u8, *const u64) -> nk_ntabi::statu
 impl leaf unsafe vsprintf_s(*mut u8, usize, *const u8, *const u64) -> i32 => rtl::print::vsprintf_s
 impl leaf entry sqrtf => rtl::crt::nk_sqrtf
 impl leaf safe iswdigit(u16) -> i32 => rtl::crt::iswdigit
+impl leaf safe iswspace(u16) -> i32 => rtl::crt::iswspace
 impl leaf unsafe wcscspn(*const u16, *const u16) -> usize => rtl::crt::wcscspn
 impl leaf unsafe wcsspn(*const u16, *const u16) -> usize => rtl::crt::wcsspn
 impl leaf unsafe wcstoul(*const u16, *mut *mut u16, i32) -> u32 => rtl::crt::wcstoul

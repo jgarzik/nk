@@ -8,6 +8,7 @@ impl <=PASSIVE unsafe EtwRegisterClassicProvider(*const nk_ntabi::etw::GUID, u32
 impl <=PASSIVE unsafe EtwSetInformation(nk_ntabi::etw::REGHANDLE, u32, *const core::ffi::c_void, u32) -> nk_ntabi::status::NTSTATUS => tracing::EtwSetInformation
 impl <=PASSIVE safe EtwUnregister(nk_ntabi::etw::REGHANDLE) -> nk_ntabi::status::NTSTATUS => tracing::EtwUnregister
 impl safe_key EtwWrite(nk_ntabi::etw::REGHANDLE, *const nk_ntabi::etw::EVENT_DESCRIPTOR, *const nk_ntabi::etw::GUID, u32, *const nk_ntabi::etw::EVENT_DATA_DESCRIPTOR) -> nk_ntabi::status::NTSTATUS => tracing::EtwWrite
+impl safe_key EtwWriteEx(nk_ntabi::etw::REGHANDLE, *const nk_ntabi::etw::EVENT_DESCRIPTOR, u64, u32, *const nk_ntabi::etw::GUID, *const nk_ntabi::etw::GUID, u32, *const nk_ntabi::etw::EVENT_DATA_DESCRIPTOR) -> nk_ntabi::status::NTSTATUS => tracing::EtwWriteEx
 impl safe_key EtwWriteTransfer(nk_ntabi::etw::REGHANDLE, *const nk_ntabi::etw::EVENT_DESCRIPTOR, *const nk_ntabi::etw::GUID, *const nk_ntabi::etw::GUID, u32, *const nk_ntabi::etw::EVENT_DATA_DESCRIPTOR) -> nk_ntabi::status::NTSTATUS => tracing::EtwWriteTransfer
 impl unsafe WmiQueryTraceInformation(u32, *mut core::ffi::c_void, u32, *mut u32, *mut core::ffi::c_void) -> nk_ntabi::status::NTSTATUS => tracing::WmiQueryTraceInformation
 impl safe_key WmiTraceMessage(u64, u32, *const nk_ntabi::etw::GUID, u16) -> nk_ntabi::status::NTSTATUS => tracing::WmiTraceMessage

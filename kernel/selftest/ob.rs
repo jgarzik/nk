@@ -15,6 +15,7 @@ pub(super) static GROUP: Group = Group {
         "ps.identity",
         "ps.attach",
         "ps.thread-information",
+        "ps.next-process",
         "ps.quota",
         "ps.token",
         "ob.namespace.paths",
@@ -72,6 +73,7 @@ fn run(r: &mut Report, _: &BootInfo) {
         "calls:",
         crate::process::thread_information_test(),
     );
+    r.check("ps.next-process", next_process_test);
     r.check("ps.quota", crate::process::process::quota_test);
     counted(
         r,
@@ -483,3 +485,65 @@ fn token_pseudo_handle_type_gating() -> Result<(), &'static str> {
 
 /// This file's test groups, in the order they run.
 pub(super) static GROUPS: &[&Group] = &[&GROUP];
+
+/// `ps.next-process`: `ZwGetNextProcess` as a driver calls it. A flag bit
+/// other than reverse is `STATUS_INVALID_PARAMETER`; forward from no
+/// process opens the first (System), and nothing comes before the first.
+fn next_process_test() -> Result<(), &'static str> {
+    use crate::syscall::zw;
+    use nk_ntabi::ob::{Handle, OBJ_KERNEL_HANDLE};
+    use nk_ntabi::status::{STATUS_INVALID_PARAMETER, STATUS_NO_MORE_ENTRIES, STATUS_SUCCESS};
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    let mut first = Handle::NULL;
+    let mut before = Handle::NULL;
+    // SAFETY: kernel-mode `ZwGetNextProcess` writing to a local.
+    let bad = unsafe {
+        zw::ZwGetNextProcess(
+            Handle::NULL,
+            PROCESS_QUERY_LIMITED_INFORMATION,
+            OBJ_KERNEL_HANDLE,
+            2,
+            &raw mut before,
+        )
+    };
+    // SAFETY: kernel-mode `ZwGetNextProcess` writing to a local.
+    let fwd = unsafe {
+        zw::ZwGetNextProcess(
+            Handle::NULL,
+            PROCESS_QUERY_LIMITED_INFORMATION,
+            OBJ_KERNEL_HANDLE,
+            0,
+            &raw mut first,
+        )
+    };
+    if bad != STATUS_INVALID_PARAMETER {
+        return Err("ZwGetNextProcess accepted an unknown flag");
+    }
+    if fwd != STATUS_SUCCESS || first.is_null() {
+        return Err("ZwGetNextProcess found no first process");
+    }
+    // SAFETY: kernel-mode `ZwGetNextProcess` with the handle opened above.
+    let back = unsafe {
+        zw::ZwGetNextProcess(
+            first,
+            PROCESS_QUERY_LIMITED_INFORMATION,
+            OBJ_KERNEL_HANDLE,
+            1,
+            &raw mut before,
+        )
+    };
+    // SAFETY: a kernel-internal look-up of the kernel handle opened above.
+    let rq = unsafe { crate::syscall::capture::Requestor::kernel() };
+    let first_pid =
+        handle::lookup::<crate::process::process::Process, handle::NoAccess>(first, &rq)
+            .ok()
+            .map(|p| p.pid());
+    let _ = zw::ZwClose(first);
+    if back != STATUS_NO_MORE_ENTRIES {
+        return Err("ZwGetNextProcess walked back past the first process");
+    }
+    if first_pid != Some(4) {
+        return Err("the first process is not System");
+    }
+    Ok(())
+}

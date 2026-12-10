@@ -296,6 +296,25 @@ pub(crate) extern "C" fn EtwWrite(
     check_write_handle(handle)
 }
 
+/// [`EtwWriteEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-etwwriteex):
+/// write an event with a session filter and flags (`iorate.sys`,
+/// `rdyboost.sys`, `mssecflt.sys`). As [`EtwWriteTransfer`]: no session
+/// has the provider enabled, so the event goes nowhere and a registered
+/// handle gets success; any other is `STATUS_INVALID_HANDLE`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) extern "C" fn EtwWriteEx(
+    handle: REGHANDLE,
+    _descriptor: *const EVENT_DESCRIPTOR,
+    _filter: u64,
+    _flags: u32,
+    _activity: *const GUID,
+    _related_activity: *const GUID,
+    _data_count: u32,
+    _data: *const EVENT_DATA_DESCRIPTOR,
+) -> NTSTATUS {
+    check_write_handle(handle)
+}
+
 /// [`EtwEventEnabled`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-etweventenabled):
 /// whether a session would take the event. No session has any
 /// provider enabled: false, which is also Windows' answer for no

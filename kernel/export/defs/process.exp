@@ -85,6 +85,7 @@ impl unsafe KeUnstackDetachProcess(*mut nk_ntabi::ke::KAPC_STATE) => process::pr
 impl svc NtClose => syscall::nt_export::NtClose
 impl svc ZwAllocateLocallyUniqueId => syscall::zw_export::ZwAllocateLocallyUniqueId
 partial svc ZwQueryInformationProcess => syscall::zw_export::ZwQueryInformationProcess
+impl svc ZwGetNextProcess => syscall::zw_export::ZwGetNextProcess
 impl unsafe PsQueryProcessCommandLine(*mut crate::process::process::Process, *mut nk_ntabi::io::UNICODE_STRING, u32, u8, *mut u32) -> nk_ntabi::status::NTSTATUS => process::process::PsQueryProcessCommandLine
 partial svc ZwUpdateWnfStateData => syscall::zw_export::ZwUpdateWnfStateData
 impl unsafe PsCaptureUserProcessParameters(*mut *mut core::ffi::c_void, *const core::ffi::c_void) -> nk_ntabi::status::NTSTATUS => process::create::PsCaptureUserProcessParameters

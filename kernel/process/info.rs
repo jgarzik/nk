@@ -95,20 +95,31 @@ pub(crate) fn terminate_process(
     Ok(NtSuccess::SUCCESS)
 }
 
-/// `NtGetNextProcess`: enumerate live processes in PID order.
+/// `NtGetNextProcess` flag: walk towards older processes.
+const GET_NEXT_PROCESS_REVERSE: u32 = 1;
+
+/// `NtGetNextProcess`: open the live process after `process_handle`'s (the
+/// first if null) in creation (PID) order, or before it with
+/// `GET_NEXT_PROCESS_REVERSE` (the last if null), skipping processes the
+/// caller may not open. Any other flag bit is `STATUS_INVALID_PARAMETER`,
+/// as in the pinned kernel.
 pub(crate) fn get_next_process(
     rq: &capture::Requestor<'_>,
     process_handle: nk_ntabi::ob::Handle,
     desired_access: u32,
     handle_attributes: u32,
-    _flags: u32,
+    flags: u32,
     new_process_handle: capture::UserOut<'_, nk_ntabi::ob::Handle>,
 ) -> NtResult {
-    let after_pid: u64 = if process_handle.is_null() {
-        0
+    if flags & !GET_NEXT_PROCESS_REVERSE != 0 {
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
+    }
+    let reverse = flags & GET_NEXT_PROCESS_REVERSE != 0;
+    let from_pid: Option<u64> = if process_handle.is_null() {
+        None
     } else {
         let prev = handle::lookup::<process::Process, handle::NoAccess>(process_handle, rq)?;
-        prev.pid()
+        Some(prev.pid())
     };
     let (procs, _) = super::cid::snapshot_all();
     let mut candidates: alloc::vec::Vec<(u64, usize)> = procs
@@ -116,10 +127,18 @@ pub(crate) fn get_next_process(
         .enumerate()
         .filter_map(|(idx, p)| {
             let pid = p.pid();
-            (pid > after_pid).then_some((pid, idx))
+            let next = match (from_pid, reverse) {
+                (None, _) => true,
+                (Some(from), false) => pid > from,
+                (Some(from), true) => pid < from,
+            };
+            next.then_some((pid, idx))
         })
         .collect();
     candidates.sort_unstable_by_key(|&(pid, _)| pid);
+    if reverse {
+        candidates.reverse();
+    }
     for (_, idx) in candidates {
         let next = &procs[idx];
         let pending = match handle::PendingHandle::reserve_by_ref(
