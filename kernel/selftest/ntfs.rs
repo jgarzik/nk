@@ -8,7 +8,9 @@
 //!   volume attribute info (`NTFS`).
 //! - `ntfs.write`: create subdirectory + child file, write/extend/overwrite/truncate
 //!   `NKWRITE.BIN`, create hard link `HARDLINK.BIN` (`FileLinkInformation`),
-//!   rename `EMPTY.TXT` -> `RENAMED.TXT`, delete `HELLO.TXT`, set & query EAs,
+//!   rename `EMPTY.TXT` -> `RENAMED.TXT`, make and delete a new `EMPTY.TXT`
+//!   that inherits the renamed file's creation time through the tunnel
+//!   cache, delete `HELLO.TXT`, set & query EAs,
 //!   flush & dismount cleanly; host `ntfsfix -n` + `fls` + `ntfscat` verifies.
 //! - `ntfs.recovery`: write + flush `COMMITTED.TXT` alongside live `clfs.sys`,
 //!   verify `FSCTL_LOCK_VOLUME` + `FSCTL_DISMOUNT_VOLUME`, force and verify a
@@ -90,6 +92,8 @@ const FILE_DIRECTORY_FILE: u32 = 0x0000_0001;
 const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x0000_0020;
 const FILE_NON_DIRECTORY_FILE: u32 = 0x0000_0040;
 
+const FILE_READ_ATTRIBUTES: u32 = 0x0000_0080;
+const FILE_BASIC_INFORMATION: u32 = 4;
 const FILE_RENAME_INFORMATION: u32 = 10;
 const FILE_LINK_INFORMATION: u32 = 11;
 const FILE_DISPOSITION_INFORMATION: u32 = 13;
@@ -452,6 +456,18 @@ fn write_proof() -> Result<(), &'static str> {
         return Err("rename EMPTY.TXT returned error");
     }
 
+    // 3b. A file made under the name just renamed away gets the renamed
+    // file's creation time back from the tunnel cache (ntfs.sys's
+    // FsRtlAddToTunnelCacheEx / FsRtlFindInTunnelCacheEx). Delete it again.
+    let renamed = creation_time("\\??\\C:\\RENAMED.TXT", FILE_OPEN)?;
+    let tunnelled = creation_time("\\??\\C:\\EMPTY.TXT", FILE_CREATE)?;
+    if tunnelled != renamed {
+        kprintln!("ntfs: tunnelled creation time {tunnelled:#x}, renamed file's {renamed:#x}");
+        return Err(
+            "a new EMPTY.TXT did not get RENAMED.TXT's creation time from the tunnel cache",
+        );
+    }
+
     // 4. Delete HELLO.TXT.
     let del_req = OpenRequest {
         desired_access: DELETE_ACCESS | SYNCHRONIZE,
@@ -471,6 +487,39 @@ fn write_proof() -> Result<(), &'static str> {
     // Flush & cleanly dismount volume C: so host ntfsfix -n sees a clean volume.
     lock_and_dismount_c()?;
     Ok(())
+}
+
+/// The creation time of `path`, opened with `disposition`; a file this
+/// makes is deleted again when the handle closes.
+fn creation_time(path: &str, disposition: u32) -> Result<u64, &'static str> {
+    let req = OpenRequest {
+        desired_access: FILE_READ_ATTRIBUTES | DELETE_ACCESS | SYNCHRONIZE,
+        share_access: SHARE_ALL,
+        disposition,
+        create_options: FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
+        ..OpenRequest::new(path)
+    };
+    let (h, _) = file::open(&req).map_err(|st| {
+        kprintln!("ntfs: open {path} failed: {st:#x}");
+        "open for the creation time failed"
+    })?;
+    let mut basic = [0u8; 40];
+    let res = file::query_information(h, FILE_BASIC_INFORMATION, &mut basic);
+    let deleted = disposition != FILE_CREATE
+        || file::set_information(h, FILE_DISPOSITION_INFORMATION, &[1u8])
+            .is_ok_and(|r| r.status == STATUS_SUCCESS);
+    file::close(h);
+    if !deleted {
+        return Err("deleting the file made for the creation time failed");
+    }
+    match res {
+        Ok(r) if r.status == STATUS_SUCCESS => Ok(u64::from_le_bytes(
+            *basic
+                .first_chunk::<8>()
+                .ok_or("short FileBasicInformation")?,
+        )),
+        _ => Err("FileBasicInformation query failed"),
+    }
 }
 
 fn recovery_proof() -> Result<(), &'static str> {

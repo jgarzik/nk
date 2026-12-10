@@ -112,6 +112,13 @@ pub struct FILE_LOCK {
     pub LockRequestsInProgress: i32,
 }
 
+/// `FsRtlAddToTunnelCacheEx` / `FsRtlFindInTunnelCacheEx` flag, as the
+/// pinned kernel reads it: names must match in case too.
+pub const TUNNEL_FLAG_MATCH_CASE: u32 = 0x1;
+/// `FsRtlAddToTunnelCacheEx` flag, as the pinned kernel reads it: the
+/// entry is keyed by its short name, else by its long name.
+pub const TUNNEL_FLAG_KEY_SHORT: u32 = 0x2;
+
 /// `TUNNEL` (`ntifs.h`): a volume's tunnel cache, which a file system
 /// embeds in its volume control block. The public symbols do not
 /// describe it; the offsets are those the pinned kernel's routines use.
