@@ -135,17 +135,25 @@ fn well_known() -> Result<(), &'static str> {
         if token::SeSetSessionIdTokenWithLinked(core::ptr::null_mut(), 1) == 0 {
             return Err("SeSetSessionIdTokenWithLinked accepted null token");
         }
+        // As partmgr.sys and volmgr.sys call it: the trust label type and
+        // SID, and the access mask after them.
+        let mut trust_sid = [1u8, 2, 0, 0, 0, 0, 0, 19, 0, 2, 0, 0, 0, 0x10, 0, 0];
+        let trust = trust_sid.as_mut_ptr().cast();
+        let label = nk_security::SYSTEM_PROCESS_TRUST_LABEL_ACE;
+        let rev = u32::from(nk_security::ACL_REVISION);
         let mut trust_acl = empty_acl(ACL_ROOM);
-        if RtlAddProcessTrustLabelAce(
-            trust_acl.as_mut_ptr(),
-            u32::from(nk_security::ACL_REVISION),
-            0,
-            sys_sid,
-            0x0002_0000,
-        ) != 0
-            || trust_acl[8] != nk_security::SYSTEM_PROCESS_TRUST_LABEL_ACE
+        let added =
+            RtlAddProcessTrustLabelAce(trust_acl.as_mut_ptr(), rev, 0, trust, label, 0x0002_0000);
+        if added != 0 || trust_acl[8] != label || trust_acl[12..16] != 0x0002_0000u32.to_le_bytes()
         {
             return Err("RtlAddProcessTrustLabelAce did not append trust label ACE");
+        }
+        if RtlAddProcessTrustLabelAce(trust_acl.as_mut_ptr(), rev, 0, sys_sid, label, 1)
+            != nk_ntabi::status::STATUS_INVALID_PARAMETER
+            || RtlAddProcessTrustLabelAce(trust_acl.as_mut_ptr(), rev, 0, trust, 0x11, 1)
+                != nk_ntabi::status::STATUS_INVALID_PARAMETER
+        {
+            return Err("RtlAddProcessTrustLabelAce took a SID or type that is not a trust label");
         }
         if crate::rtl::RtlMapSecurityErrorToNtStatus(0x8009_030Cu32 as i32) != 0xC000_006Du32 as i32
         {

@@ -6,7 +6,7 @@ impl safe PsRevertToSelf() => security::impersonate::PsRevertToSelf
 impl unsafe RtlAbsoluteToSelfRelativeSD(*const core::ffi::c_void, *mut u8, *mut u32) -> nk_ntabi::status::NTSTATUS => security::RtlAbsoluteToSelfRelativeSD
 impl unsafe RtlAddAccessAllowedAce(*mut u8, u32, u32, nk_ntabi::se::PSID) -> nk_ntabi::status::NTSTATUS => security::RtlAddAccessAllowedAce
 impl unsafe RtlAddAccessAllowedAceEx(*mut u8, u32, u32, u32, nk_ntabi::se::PSID) -> nk_ntabi::status::NTSTATUS => security::RtlAddAccessAllowedAceEx
-impl unsafe RtlAddProcessTrustLabelAce(*mut u8, u32, u32, nk_ntabi::se::PSID, u32) -> nk_ntabi::status::NTSTATUS => security::RtlAddProcessTrustLabelAce
+impl unsafe RtlAddProcessTrustLabelAce(*mut u8, u32, u32, nk_ntabi::se::PSID, u8, u32) -> nk_ntabi::status::NTSTATUS => security::RtlAddProcessTrustLabelAce
 impl unsafe RtlConvertSidToUnicodeString(*mut nk_ntabi::io::UNICODE_STRING, nk_ntabi::se::PSID, u8) -> nk_ntabi::status::NTSTATUS => security::sid::RtlConvertSidToUnicodeString
 impl unsafe SeConvertSidToStringSid(nk_ntabi::se::PSID, *mut *mut u16) -> nk_ntabi::status::NTSTATUS => security::sid::SeConvertSidToStringSid
 trap SeConvertSecurityDescriptorToStringSecurityDescriptor

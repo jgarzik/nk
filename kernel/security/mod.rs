@@ -881,10 +881,7 @@ unsafe fn add_access_allowed_ace_raw(
             unsafe { core::ptr::copy_nonoverlapping(list.as_ptr(), acl, list.len()) };
             STATUS_SUCCESS
         }
-        Err(AclError::InvalidSid) => STATUS_INVALID_SID,
-        Err(AclError::RevisionMismatch) => STATUS_REVISION_MISMATCH,
-        Err(AclError::InvalidAcl) => STATUS_INVALID_ACL,
-        Err(AclError::NoRoom) => STATUS_ALLOTTED_SPACE_EXCEEDED,
+        Err(e) => acl_status(e),
     }
 }
 
@@ -919,22 +916,41 @@ pub(crate) unsafe extern "C" fn RtlAddAccessAllowedAceEx(
     unsafe { add_access_allowed_ace_raw(acl, revision, flags, mask, sid) }
 }
 
+/// The status an ACL edit's refusal is reported as.
+fn acl_status(e: AclError) -> NTSTATUS {
+    match e {
+        AclError::InvalidSid => STATUS_INVALID_SID,
+        AclError::RevisionMismatch => STATUS_REVISION_MISMATCH,
+        AclError::InvalidAcl => STATUS_INVALID_ACL,
+        AclError::NoRoom => STATUS_ALLOTTED_SPACE_EXCEEDED,
+        AclError::InvalidParameter => STATUS_INVALID_PARAMETER,
+    }
+}
+
 /// [`RtlAddProcessTrustLabelAce`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtladdprocesstrustlabelace):
 /// append a `SYSTEM_PROCESS_TRUST_LABEL_ACE` entry to `acl` (`partmgr.sys`,
-/// `volmgr.sys`).
+/// `volmgr.sys`), with the pinned kernel's checks
+/// (`nk_security::add_process_trust_label_ace`).
 ///
 /// # Safety
-/// `acl` points to an initialized `ACL`; `sid` points to a valid `SID`.
+/// `acl` is null or points to an `ACL`; `sid` is null or points to a `SID`.
 #[allow(non_snake_case)]
 pub(crate) unsafe extern "C" fn RtlAddProcessTrustLabelAce(
     acl: *mut u8,
     revision: u32,
     flags: u32,
     sid: PSID,
+    ace_type: u8,
     mask: u32,
 ) -> NTSTATUS {
-    if acl.is_null() || sid.is_null() {
+    if acl.is_null() {
+        return STATUS_INVALID_ACL;
+    }
+    if ace_type != nk_security::SYSTEM_PROCESS_TRUST_LABEL_ACE {
         return STATUS_INVALID_PARAMETER;
+    }
+    if sid.is_null() {
+        return STATUS_INVALID_SID;
     }
     // SAFETY: caller guarantees `acl` points to a readable ACL header.
     let room = unsafe { acl_length(acl) }.max(nk_security::ACL_HEADER);
@@ -948,21 +964,14 @@ pub(crate) unsafe extern "C" fn RtlAddProcessTrustLabelAce(
     let Some(who) = (unsafe { copied(sid, sid_len) }) else {
         return STATUS_INSUFFICIENT_RESOURCES;
     };
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "ACE_HEADER::AceFlags is 8-bit; NT DDI passes AceFlags in a ULONG"
-    )]
-    let ace_flags = flags as u8;
-    match nk_security::add_process_trust_label_ace(&mut list, revision, ace_flags, &who, mask) {
+    match nk_security::add_process_trust_label_ace(&mut list, revision, flags, &who, ace_type, mask)
+    {
         Ok(()) => {
             // SAFETY: caller guarantees `acl` is writable for `list.len() == room` bytes.
             unsafe { core::ptr::copy_nonoverlapping(list.as_ptr(), acl, list.len()) };
             STATUS_SUCCESS
         }
-        Err(AclError::InvalidSid) => STATUS_INVALID_SID,
-        Err(AclError::RevisionMismatch) => STATUS_REVISION_MISMATCH,
-        Err(AclError::InvalidAcl) => STATUS_INVALID_ACL,
-        Err(AclError::NoRoom) => STATUS_ALLOTTED_SPACE_EXCEEDED,
+        Err(e) => acl_status(e),
     }
 }
 
