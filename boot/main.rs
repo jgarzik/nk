@@ -41,8 +41,12 @@ const DRIVER_DIR: &str = "\\NK\\drivers";
 /// Optional: the SYSTEM registry hive, handed over as one more module.
 const HIVE_PATH: &str = "\\NK\\SYSTEM";
 const OVERLAY_PATH: &str = "\\NK\\OVERLAY";
-/// Flat-boot Windows/WinPE SYSTEM hive path on the boot volume.
+/// Flat-boot Windows/WinPE SYSTEM hive path, relative to a flat root.
 const FLAT_HIVE_PATH: &str = "\\Windows\\System32\\config\\SYSTEM";
+/// Boot bundle root: a `\Windows\...` mirror of an installed system's SYSTEM
+/// hive and boot-start driver closure, for a system volume UEFI cannot read
+/// (`doc/BOOT.md`).
+const BUNDLE_ROOT: &str = "\\NK\\boot";
 /// Untouched WinPE/Setup WIM image and System Deployment Image paths.
 const WIM_PATH: &str = "\\sources\\boot.wim";
 const SDI_PATH: &str = "\\boot\\boot.sdi";
@@ -166,17 +170,17 @@ fn basename(path: &str) -> &str {
 }
 
 /// Open a Windows-relative image path (`System32\drivers\foo.sys` or a bare
-/// DLL name) on the flat-boot volume.
-fn open_flat_image(root: &efi::File<'_>, rel_or_name: &str) -> Option<&'static [u8]> {
+/// DLL name) below `prefix` (empty for the volume root) on the boot volume.
+fn open_flat_image(root: &efi::File<'_>, prefix: &str, rel_or_name: &str) -> Option<&'static [u8]> {
     if rel_or_name.contains('\\') {
-        let full = format!("\\Windows\\{rel_or_name}");
+        let full = format!("{prefix}\\Windows\\{rel_or_name}");
         if let Some(f) = root.open(&full) {
             return f.read_all().map(|s| s as &[u8]);
         }
     }
     let leaf = basename(rel_or_name);
     for dir in ["\\Windows\\System32\\drivers", "\\Windows\\System32"] {
-        let full = format!("{dir}\\{leaf}");
+        let full = format!("{prefix}{dir}\\{leaf}");
         if let Some(f) = root.open(&full) {
             return f.read_all().map(|s| s as &[u8]);
         }
@@ -184,13 +188,16 @@ fn open_flat_image(root: &efi::File<'_>, rel_or_name: &str) -> Option<&'static [
     None
 }
 
-/// Flat-boot module loader: reads `\Windows\System32\config\SYSTEM`, enumerates
-/// `Start=0` boot-start drivers from the active control set, adds `fastfat.sys`
-/// (the boot volume's FS driver, which is `Start=3` in WinPE hives), and loads
-/// the transitive PE import closure from `\Windows\...`.
+/// Flat-boot module loader: reads `<prefix>\Windows\System32\config\SYSTEM`,
+/// enumerates `Start=0` boot-start drivers from the active control set, adds
+/// `fastfat.sys` and `ntfs.sys` (boot-volume FS drivers, `Start=3` in Windows
+/// hives), and loads the transitive PE import closure from
+/// `<prefix>\Windows\...`. `prefix` is empty for a flat Windows volume and
+/// [`BUNDLE_ROOT`] for a boot bundle.
 fn load_flat_modules(
     boot: &efi::Boot,
     root: &efi::File<'_>,
+    prefix: &str,
     hive_file: efi::File<'_>,
     info: &mut BootInfo,
 ) -> Result<(), &'static str> {
@@ -223,7 +230,7 @@ fn load_flat_modules(
         if leaf.is_empty() || is_virtual_kernel_import(leaf) || has_module_ci(info, leaf) {
             continue;
         }
-        let Some(bytes) = open_flat_image(root, &spec) else {
+        let Some(bytes) = open_flat_image(root, prefix, &spec) else {
             continue;
         };
         add_module(boot, info, leaf, bytes)?;
@@ -242,7 +249,8 @@ fn load_flat_modules(
     }
     println!(
         boot,
-        "nkload: flat boot loaded {loaded} boot-start images (flags={:#x})", info.flags
+        "nkload: flat boot from '{prefix}\\' loaded {loaded} boot-start images (flags={:#x})",
+        info.flags
     );
     Ok(())
 }
@@ -403,8 +411,9 @@ fn load_wim_modules(
 }
 
 /// Read every file in `\NK\drivers` as a boot module (plus `\NK\SYSTEM` and
-/// `\NK\OVERLAY`), or auto-detect a flat Windows/WinPE boot volume when
-/// `\NK\drivers` is absent and `\Windows\System32\config\SYSTEM` exists, or
+/// `\NK\OVERLAY`), or, when `\NK\drivers` is absent, load a boot bundle
+/// (`\NK\boot\Windows\System32\config\SYSTEM`) or auto-detect a flat
+/// Windows/WinPE boot volume (`\Windows\System32\config\SYSTEM`), or
 /// an untouched `\sources\boot.wim` + `\boot\boot.sdi` RAM-disk boot image.
 fn load_modules(
     boot: &efi::Boot,
@@ -413,8 +422,11 @@ fn load_modules(
 ) -> Result<(), &'static str> {
     let dir = root.open(DRIVER_DIR);
     if dir.is_none() && root.open(HIVE_PATH).is_none() {
+        if let Some(bundle_hive) = root.open(&format!("{BUNDLE_ROOT}{FLAT_HIVE_PATH}")) {
+            return load_flat_modules(boot, root, BUNDLE_ROOT, bundle_hive, info);
+        }
         if let Some(flat_hive) = root.open(FLAT_HIVE_PATH) {
-            return load_flat_modules(boot, root, flat_hive, info);
+            return load_flat_modules(boot, root, "", flat_hive, info);
         }
         if let Some(wim_file) = root.open(WIM_PATH) {
             return load_wim_modules(boot, root, wim_file, info);

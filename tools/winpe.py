@@ -104,6 +104,11 @@ def _export_fuse(args, mountpoint: Path):
         stdout=subprocess.DEVNULL,
         stderr=subprocess.PIPE,
     )
+    return wait_fuse(proc, mountpoint)
+
+
+def wait_fuse(proc: subprocess.Popen, mountpoint: Path):
+    """Wait until `proc`'s FUSE export at `mountpoint` serves data; return `proc`."""
     for _ in range(100):
         rc = proc.poll()
         if rc is not None:
