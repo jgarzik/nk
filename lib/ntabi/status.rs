@@ -229,6 +229,7 @@ pub const STATUS_BAD_COMPRESSION_BUFFER: NTSTATUS = err(0xC000_0242);
 pub const STATUS_UNSUPPORTED_COMPRESSION: NTSTATUS = err(0xC000_025F);
 /// A requested byte-range lock could not be granted immediately.
 pub const STATUS_LOCK_NOT_GRANTED: NTSTATUS = err(0xC000_0055);
+pub const STATUS_DELETE_PENDING: NTSTATUS = err(0xC000_0056);
 /// Reparse point data buffer is malformed.
 pub const STATUS_IO_REPARSE_DATA_INVALID: NTSTATUS = err(0xC000_0275);
 /// Reparse point tag does not match or is invalid.
