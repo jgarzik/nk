@@ -823,12 +823,12 @@ note = "Windows-driver-samples d49bb7d7 general/cancel/sys"
 name = "system-hive"
 arch = "any"
 file = "system.hiv"
-url = "https://github.com/jgarzik/nk-fixtures/releases/download/v8/system.hiv"
-sha256 = "253c9e65fc97b816bbb299c42febea1b4d34e9953583693cb3b3ca012e3ffd96"
+url = "https://github.com/jgarzik/nk-fixtures/releases/download/v10/system.hiv"
+sha256 = "8c19fdcf1d6744f0601e04f7ff6dd5d9851c1273c6977c0dda1a04406cf3e686"
 status = "windows-written"
 kind = "hive"
 boot = false
-note = "nk-fixtures v8 hive/system.hive.txt, saved by the registry of the Windows build runner"
+note = "nk-fixtures v10 hive/system.hive.txt, saved by the registry of the Windows build runner"
 
 # An export driver and what imports from it (nk-fixtures nkc/nkc-lib*.c).
 # nkc-lib.sys is a library: loaded when a driver that imports from it is
