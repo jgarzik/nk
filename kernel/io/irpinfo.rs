@@ -8,7 +8,7 @@ use super::irp::{self, DrvIrp};
 use core::ffi::c_void;
 use nk_ntabi::io::*;
 use nk_ntabi::status::*;
-use nk_ntabi::thread::{DEVICE_TO_VERIFY, IO_BOOST_COUNT};
+use nk_ntabi::thread::{DEVICE_TO_VERIFY, IO_BOOST_COUNT, IO_QOS_BOOST_COUNT};
 
 /// [`IoGetIoPriorityHint`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iogetiopriorityhint):
 /// the request's I/O priority, read out of the IRP's flags as the
@@ -852,3 +852,19 @@ mod embedded_tests {
 }
 #[cfg(feature = "selftest")]
 pub(crate) use embedded_tests::*;
+
+/// `IoIsIoPriorityBoostActive` (not exported; slot 3 of the I/O rate
+/// control host's interface, which `iorate.sys` calls): nonzero while
+/// `thread` holds an I/O quality-of-service boost, read from
+/// `ETHREAD.IoQoSBoostCount` as the pinned kernel reads it.
+///
+/// # Safety
+/// `thread` is a live thread.
+pub(crate) unsafe extern "C" fn IoIsIoPriorityBoostActive(thread: *const c_void) -> u8 {
+    let slot = thread
+        .cast::<u8>()
+        .wrapping_add(IO_QOS_BOOST_COUNT)
+        .cast::<u32>();
+    // SAFETY: per the contract, `thread` is a live `ETHREAD`.
+    u8::from(unsafe { slot.read() } != 0)
+}

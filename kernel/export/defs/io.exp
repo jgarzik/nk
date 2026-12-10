@@ -103,6 +103,7 @@ partial svc ZwCreateFile => syscall::zw_export::ZwCreateFile
 partial svc ZwOpenFile => syscall::zw_export::ZwOpenFile
 partial svc ZwReadFile => syscall::zw_export::ZwReadFile
 partial svc ZwWriteFile => syscall::zw_export::ZwWriteFile
+partial svc NtReadFile => syscall::nt_export::NtReadFile
 partial svc NtWriteFile => syscall::nt_export::NtWriteFile
 impl svc ZwDeviceIoControlFile => syscall::zw_export::ZwDeviceIoControlFile
 impl svc ZwQueryInformationFile => syscall::zw_export::ZwQueryInformationFile

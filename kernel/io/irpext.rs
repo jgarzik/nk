@@ -1033,3 +1033,27 @@ mod embedded_tests {
 }
 #[cfg(feature = "selftest")]
 pub(crate) use embedded_tests::*;
+
+/// The bit of an IRP's driver flags (`IRP_EXTENSION_DRIVER_FLAGS`) that
+/// says a paging read is not the kernel's.
+const DRIVER_FLAG_NOT_KERNEL_PAGING_READ: u64 = 1 << 32;
+
+/// `IoIsKernelPagingRead` (not exported; slot 7 of the I/O rate control
+/// host's interface, which `iorate.sys` calls): whether `irp` counts as
+/// the kernel's own paging read. As the pinned kernel answers: yes,
+/// unless the IRP carries driver flags with bit 32 set.
+///
+/// # Safety
+/// `irp` is a live IRP.
+pub(crate) unsafe extern "C" fn IoIsKernelPagingRead(irp: *mut IRP) -> u8 {
+    // SAFETY: per the contract.
+    let irp = unsafe { DrvIrp::from_driver(irp) };
+    if !has(&irp, IRP_EXTENSION_DRIVER_FLAGS) {
+        return 1;
+    }
+    let flags = block(&irp)
+        .wrapping_byte_add(core::mem::offset_of!(IOP_IRP_EXTENSION, DriverFlags))
+        .cast::<u64>();
+    // SAFETY: `has` found the IRP's live extension block.
+    u8::from(unsafe { flags.read() } & DRIVER_FLAG_NOT_KERNEL_PAGING_READ == 0)
+}
