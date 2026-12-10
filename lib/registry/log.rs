@@ -42,11 +42,13 @@ pub const PAGE_SIZE: usize = 4096;
 pub const FILE_TYPE_LOG_NEW: u32 = 6;
 /// Size of the fixed `HvLE` entry header.
 pub const HVLE_HEADER: usize = 40;
-/// Intentional NK kernel-pool hardening ceiling on hive image size (base block
-/// and bins) during `HvLE` log replay (64 MiB). Hive images or replay growth
-/// beyond this limit are rejected with [`LogError::Corrupt`] rather than
-/// attempting unbounded kernel-pool allocations from untrusted on-disk metadata.
-pub const MAX_HIVE_BYTES: usize = 64 * 1024 * 1024;
+/// The largest hive image (base block and bins) the format can address: a
+/// stable cell index has 31 bits, so the bins hold at most 2 GiB. A hive
+/// file or `HvLE` replay growth beyond it is [`LogError::Corrupt`]; within
+/// it, memory for the image is reserved fallibly, so a size the system
+/// cannot hold fails for want of memory rather than by fiat. (An installed
+/// Windows 10's SOFTWARE hive is past 64 MiB.)
+pub const MAX_HIVE_BYTES: usize = BASE_BLOCK + (1 << 31);
 
 /// Why log construction or replay failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1067,16 +1069,47 @@ mod tests {
     }
 
     #[test]
+    fn hvle_growth_past_64_mib_is_replayed() {
+        // An installed Windows 10's SOFTWARE hive is already past 64 MiB;
+        // growth within the format's 2 GiB of cells is replayed.
+        let mut h = Hive::new();
+        let root = h.root().unwrap();
+        let (sys, _) = h.create(root, &w("System")).unwrap();
+        let v1 = save(&h, sys, 1).unwrap();
+
+        let mut log1 = build_log_file(&v1, 2, &[]).unwrap();
+        let grown: u32 = 65 * 1024 * 1024;
+        let entry = &mut log1[LOG_SECTOR..LOG_SECTOR * 2];
+        entry[0x10..0x14].copy_from_slice(&grown.to_le_bytes());
+        let h1 = marvin32(&entry[HVLE_HEADER..], MARVIN32_SEED);
+        entry[0x18..0x20].copy_from_slice(&h1.to_le_bytes());
+        let h2 = marvin32(&entry[..0x20], MARVIN32_SEED);
+        entry[0x20..0x28].copy_from_slice(&h2.to_le_bytes());
+
+        let mut torn = v1.clone();
+        torn[0x04..0x08].copy_from_slice(&2u32.to_le_bytes());
+        torn[0x08..0x0C].copy_from_slice(&1u32.to_le_bytes());
+        let sum = checksum(&torn[..BASE_BLOCK]);
+        torn[0x1FC..0x200].copy_from_slice(&sum.to_le_bytes());
+
+        assert_eq!(
+            replay_with_slot(&mut torn, Some(&log1), None),
+            Ok((1, Some(LogSlot::Log1)))
+        );
+        assert_eq!(torn.len(), BASE_BLOCK + grown as usize);
+    }
+
+    #[test]
     fn hvle_bins_size_above_cap_is_refused() {
         let mut h = Hive::new();
         let root = h.root().unwrap();
         let (sys, _) = h.create(root, &w("System")).unwrap();
         let v1 = save(&h, sys, 1).unwrap();
 
-        // Craft a valid-hash 512-byte HvLE entry claiming 128 MiB HiveBinsDataSize
-        // (well above the 64 MiB cap) with zero dirty pages.
+        // Craft a valid-hash 512-byte HvLE entry claiming a HiveBinsDataSize
+        // past the format's 2 GiB of cell space, with zero dirty pages.
         let mut log1 = build_log_file(&v1, 2, &[]).unwrap();
-        let oversized: u32 = 128 * 1024 * 1024;
+        let oversized: u32 = 0x8000_1000;
         let entry = &mut log1[LOG_SECTOR..LOG_SECTOR * 2];
         entry[0x10..0x14].copy_from_slice(&oversized.to_le_bytes());
         let h1 = marvin32(&entry[HVLE_HEADER..], MARVIN32_SEED);
