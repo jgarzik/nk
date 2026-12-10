@@ -696,6 +696,14 @@ pub(crate) fn invalidate_all_caches() {
     }
 }
 
+/// `KeSweepLocalCaches` on this processor: the inner-shareable broadcast
+/// invalidation of [`invalidate_all_caches`] covers it and is one
+/// instruction sequence, with no lock and no interprocessor interrupt, so it
+/// is sound at any IRQL, `HIGH_LEVEL` in a bugcheck callback included.
+pub(crate) fn sweep_local_caches() {
+    invalidate_all_caches();
+}
+
 /// Page-table entry encoding for this CPU.
 pub(crate) fn pt_arch() -> nk_memory::pt::Aarch64 {
     let a = PT_ARCH.get();

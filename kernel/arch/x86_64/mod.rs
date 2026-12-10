@@ -533,7 +533,14 @@ pub(crate) fn invalidate_all_caches() {
 }
 
 fn wbinvd_local(_: usize) {
-    // SAFETY: ring-0 cache write-back and invalidation per `KeInvalidateAllCaches`.
+    sweep_local_caches();
+}
+
+/// Write back and invalidate this processor's caches only: no lock, no
+/// interprocessor interrupt, so it is sound at any IRQL, `HIGH_LEVEL`
+/// in a bugcheck callback included (`KeSweepLocalCaches` is `wbinvd`).
+pub(crate) fn sweep_local_caches() {
+    // SAFETY: ring-0 cache write-back and invalidation of this processor.
     unsafe { core::arch::asm!("wbinvd", options(nostack, preserves_flags)) };
 }
 
