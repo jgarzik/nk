@@ -38,7 +38,7 @@ Part of NK's design ([DESIGN.md](../DESIGN.md)): the principles there apply.
 | --- | --- |
 | `EX_TIMER` period & high-res | Periods round up to whole milliseconds (kernel timer granularity); high-resolution timers fire on the standard 64 Hz tick (`ExSetTimer` / `ExAllocateTimer` are `Partial`). |
 | `ERESOURCE` priority inheritance & deadlock detection | No priority boosting of resource owners and no built-in deadlock watchdog; `SystemResourcesList` links each resource to itself. |
-| `ExRegisterExtension` hosts 2, 3, 4, 6 | Tables for `ksecdd.sys`, `cng.sys`, `tcpip.sys` and `iorate.sys` validate and register under rundown protection; nothing in NK invokes their slots yet. Host 6's interface implements `IoIsIoPriorityBoostActive` and `IoIsKernelPagingRead`; its job I/O rate control routines are traps. |
+| `ExRegisterExtension` hosts 2, 3, 4, 6 | Tables for `ksecdd.sys`, `cng.sys`, `tcpip.sys` and `iorate.sys` validate and register under rundown protection; nothing in NK invokes their slots yet. Host 6's interface implements `IoIsProcessAntiMalware`, `IoIsIoPriorityBoostActive` and `IoIsKernelPagingRead`; its job I/O rate control routines are traps. |
 
 ---
 

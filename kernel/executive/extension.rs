@@ -98,7 +98,6 @@ macro_rules! host_traps {
 host_traps!(
     IoGetIoRateControl,
     IoReleaseIoRateControl,
-    IoIsProcessAntiMalware,
     IoUpdateThreadIoRateThrottle,
     IoUpdateIrpIoAttributionHandle,
     IoNotifyQuotaState,
@@ -114,7 +113,7 @@ host_traps!(
 struct IoRateInterface {
     get_io_rate_control: Trap,
     release_io_rate_control: Trap,
-    is_process_anti_malware: Trap,
+    is_process_anti_malware: unsafe extern "C" fn(*mut crate::process::process::Process) -> u8,
     is_io_priority_boost_active: unsafe extern "C" fn(*const c_void) -> u8,
     update_thread_io_rate_throttle: Trap,
     update_irp_io_attribution_handle: Trap,
@@ -131,7 +130,7 @@ const _: () = assert!(core::mem::size_of::<IoRateInterface>() == 12 * 8);
 static IO_RATE_INTERFACE: IoRateInterface = IoRateInterface {
     get_io_rate_control: traps::IoGetIoRateControl,
     release_io_rate_control: traps::IoReleaseIoRateControl,
-    is_process_anti_malware: traps::IoIsProcessAntiMalware,
+    is_process_anti_malware: crate::process::process::IoIsProcessAntiMalware,
     is_io_priority_boost_active: crate::io::irpinfo::IoIsIoPriorityBoostActive,
     update_thread_io_rate_throttle: traps::IoUpdateThreadIoRateThrottle,
     update_irp_io_attribution_handle: traps::IoUpdateIrpIoAttributionHandle,

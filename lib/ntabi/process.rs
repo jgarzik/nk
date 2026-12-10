@@ -24,6 +24,35 @@ impl Prefix for EPROCESS {
 /// `KPROCESS.Header.Type` of a process: `ProcessObject`.
 pub const PROCESS_OBJECT: u8 = 3;
 
+/// [`PS_PROTECTION`](https://learn.microsoft.com/en-us/windows/win32/procthread/zwqueryinformationprocess):
+/// a process's protection, one byte: the type in bits 0-2, the audit
+/// flag in bit 3, the signer in bits 4-7 (the pinned kernel's
+/// `_PS_PROTECTION`).
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PS_PROTECTION(pub u8);
+
+/// `PS_PROTECTED_TYPE`: not protected.
+pub const PS_PROTECTED_TYPE_NONE: u8 = 0;
+/// `PS_PROTECTED_TYPE`: protected process light (PPL).
+pub const PS_PROTECTED_TYPE_LIGHT: u8 = 1;
+/// `PS_PROTECTED_TYPE`: protected process.
+pub const PS_PROTECTED_TYPE_PROTECTED: u8 = 2;
+/// `PS_PROTECTED_SIGNER`: the antimalware signer.
+pub const PS_PROTECTED_SIGNER_ANTIMALWARE: u8 = 3;
+
+impl PS_PROTECTION {
+    /// The protection type (`PS_PROTECTED_TYPE_*`).
+    pub const fn kind(self) -> u8 {
+        self.0 & 0x7
+    }
+
+    /// The signer (`PS_PROTECTED_SIGNER_*`).
+    pub const fn signer(self) -> u8 {
+        self.0 >> 4
+    }
+}
+
 /// `EPROCESS.ImageFileName` length in bytes (15 bytes, zero padded).
 pub const IMAGE_FILE_NAME_LEN: usize = 15;
 
@@ -31,7 +60,7 @@ pub const IMAGE_FILE_NAME_LEN: usize = 15;
 /// maintains. Every token's offset and byte size is checked against the pinned
 /// Windows kernel's public PDB (`lib/ntabi/pdb.rs`).
 pub mod field {
-    use super::{EPROCESS, IMAGE_FILE_NAME_LEN};
+    use super::{EPROCESS, IMAGE_FILE_NAME_LEN, PS_PROTECTION};
     use crate::field::Field;
     use crate::ke::LIST_ENTRY;
     use core::ffi::c_void;
@@ -87,6 +116,8 @@ pub mod field {
     pub const EXIT_TIME: Field<EPROCESS, AtomicI64> = Field::at(0x840);
     /// `ServerSilo`: the server silo the process is in, or null.
     pub const SERVER_SILO: Field<EPROCESS, AtomicPtr<c_void>> = Field::at(0x870);
+    /// `Protection`: the process's `PS_PROTECTION`, fixed at creation.
+    pub const PROTECTION: Field<EPROCESS, PS_PROTECTION> = Field::at(0x87A);
     /// `DiskCounters`: `PROCESS_DISK_COUNTERS` pointer, or null.
     pub const DISK_COUNTERS: Field<EPROCESS, *mut c_void> = Field::at(0x8B8);
     /// `DxgProcess`: pointer to `dxgkrnl` per-process state (`DXGPROCESS`).

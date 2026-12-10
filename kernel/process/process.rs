@@ -310,6 +310,15 @@ impl Process {
         unsafe { self.field_ptr(layout::field::IMAGE_FILE_NAME).read() }
     }
 
+    /// The process's protection (`EPROCESS.Protection`). Written once
+    /// before the process is published, then only read.
+    #[inline]
+    pub(crate) fn protection(&self) -> nk_ntabi::process::PS_PROTECTION {
+        // SAFETY: `PROTECTION` lies inside the `EPROCESS` prefix and is
+        // written only before the process is published.
+        unsafe { self.field_ptr(layout::field::PROTECTION).read() }
+    }
+
     /// Atomic `KPROCESS.BasePriority` byte.
     #[inline]
     pub(crate) fn base_priority_atomic(&self) -> &core::sync::atomic::AtomicU8 {
@@ -1772,6 +1781,32 @@ pub(crate) unsafe extern "C" fn PsGetProcessSessionIdEx(process: *mut Process) -
     }
     // SAFETY: per the contract; `Process` is a `SafeBody`.
     unsafe { &*process }.session_id_opt().unwrap_or(u32::MAX)
+}
+
+/// `PsGetProcessProtection` (exported, not documented; `SgrmAgent.sys`,
+/// `ahcache.sys`, `mssecflt.sys`): the process's `PS_PROTECTION`, read
+/// from `EPROCESS.Protection` as the pinned kernel reads it.
+///
+/// # Safety
+/// `process` is a live `EPROCESS`.
+pub(crate) unsafe extern "C" fn PsGetProcessProtection(
+    process: *mut Process,
+) -> nk_ntabi::process::PS_PROTECTION {
+    // SAFETY: per the contract; `Process` is a `SafeBody`.
+    unsafe { &*process }.protection()
+}
+
+/// `IoIsProcessAntiMalware` (not exported; slot 2 of the I/O rate
+/// control host's interface, which `iorate.sys` calls): whether the
+/// process's protection signer is the antimalware signer, whatever the
+/// protection type, as the pinned kernel tests it.
+///
+/// # Safety
+/// `process` is a live `EPROCESS`.
+pub(crate) unsafe extern "C" fn IoIsProcessAntiMalware(process: *mut Process) -> u8 {
+    // SAFETY: per the contract; `Process` is a `SafeBody`.
+    let protection = unsafe { &*process }.protection();
+    u8::from(protection.signer() == nk_ntabi::process::PS_PROTECTED_SIGNER_ANTIMALWARE)
 }
 
 /// `PsGetProcessWin32Process`: read `EPROCESS.Win32Process`.

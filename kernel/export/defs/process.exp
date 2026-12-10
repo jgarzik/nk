@@ -90,6 +90,7 @@ impl unsafe PsQueryProcessCommandLine(*mut crate::process::process::Process, *mu
 partial svc ZwUpdateWnfStateData => syscall::zw_export::ZwUpdateWnfStateData
 impl unsafe PsCaptureUserProcessParameters(*mut *mut core::ffi::c_void, *const core::ffi::c_void) -> nk_ntabi::status::NTSTATUS => process::create::PsCaptureUserProcessParameters
 impl svc ZwCreateUserProcess => syscall::zw_export::ZwCreateUserProcess
+impl unsafe PsGetProcessProtection(*mut crate::process::process::Process) -> nk_ntabi::process::PS_PROTECTION => process::process::PsGetProcessProtection
 impl unsafe PsGetProcessWin32Process(*mut crate::process::process::Process) -> *mut core::ffi::c_void => process::process::PsGetProcessWin32Process
 impl unsafe PsSetProcessWin32Process(*mut crate::process::process::Process, *mut core::ffi::c_void, *mut core::ffi::c_void) -> nk_ntabi::status::NTSTATUS => process::process::PsSetProcessWin32Process
 impl safe PsGetCurrentProcessWin32Process() -> *mut core::ffi::c_void => process::process::PsGetCurrentProcessWin32Process

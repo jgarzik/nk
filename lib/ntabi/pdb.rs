@@ -1170,6 +1170,12 @@ fn process_matches_the_kernel() {
     check(
         &eprocess,
         "_EPROCESS",
+        "Protection",
+        pair(field::PROTECTION),
+    );
+    check(
+        &eprocess,
+        "_EPROCESS",
         "DiskCounters",
         pair(field::DISK_COUNTERS),
     );
