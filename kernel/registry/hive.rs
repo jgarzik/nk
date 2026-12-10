@@ -943,10 +943,37 @@ pub(crate) fn initialize_registry(rq: &Requestor<'_>, _boot_condition: u16) -> N
                 }
             }
             load_drivers_hive();
+            // The links the pinned kernel's `CmpFinishSystemHivesLoad`
+            // makes once the SECURITY and DEFAULT hives are loaded
+            // (`CmpLinkKeyToHive`); `lsass.exe` opens SAM by the first.
+            link_key_to_hive("Machine\\Security\\SAM", "\\Registry\\Machine\\SAM\\SAM");
+            link_key_to_hive("User\\S-1-5-18", "\\Registry\\User\\.Default");
         });
     }
 
     Ok(NtSuccess::SUCCESS)
+}
+
+/// `CmpLinkKeyToHive`: make `link` (below `\Registry`) a volatile symbolic
+/// link to the key `target` names, as `ZwCreateKey` with
+/// `REG_OPTION_VOLATILE | REG_OPTION_CREATE_LINK` and a `SymbolicLinkValue`
+/// do. Nothing is made if the key above `link` is not there; a key already
+/// there is left as it is.
+fn link_key_to_hive(link: &str, target: &str) {
+    let mut hive = HIVE.lock();
+    let made = hive.root().and_then(|root| {
+        let (key, new) = hive.create_with(root, &wide(link), true)?;
+        if new {
+            hive.set_last_write(key, now())?;
+            hive.link_to(key, &wide(target))?;
+        }
+        Ok(())
+    });
+    if let Err(error) = made
+        && error != nk_registry::Error::NotFound
+    {
+        kprintln!("cm: could not link {link} to {target}: {error:?}");
+    }
 }
 
 /// [`NtFlushKey`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-zwflushkey):
