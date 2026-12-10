@@ -114,6 +114,13 @@ pub(crate) fn create_directory_object(
             let (held, existed) = match made {
                 Ok(made) => made,
                 Err(status) => {
+                    if crate::debug::trace_miss() {
+                        kprintln!(
+                            "ob-miss: NtCreateDirectoryObject(\"{}\", root={root:p}) -> {:#x}",
+                            alloc::string::String::from_utf16_lossy(&name),
+                            status.cast_unsigned()
+                        );
+                    }
                     directory_handle.write(Handle::NULL).ok();
                     return Err(status.into());
                 }

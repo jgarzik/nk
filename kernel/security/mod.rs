@@ -2419,6 +2419,16 @@ pub(crate) unsafe fn assign_created_sd_with_parent(
     )
 }
 
+/// `SeAssignSecurity` for an object the kernel itself creates, with no
+/// parent descriptor to inherit from.
+pub(crate) fn assign_created_sd_for_kernel(
+    explicit: Option<&Copies>,
+    is_directory: bool,
+    mapping: &nk_ntabi::ob::GENERIC_MAPPING,
+) -> Result<Option<Vec<u8>>, NTSTATUS> {
+    assign_created_sd_inner(None, explicit, is_directory, mapping, true)
+}
+
 fn assign_created_sd_inner(
     parent_sd: Option<crate::object::security::SdRef>,
     explicit: Option<&Copies>,

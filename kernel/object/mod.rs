@@ -1382,6 +1382,26 @@ pub(crate) fn create_directory_with_sd_ref(
     create_directory_with_sd_inner(start, path, permanent, open_if, sd, rq.mode())
 }
 
+/// Make the permanent directory `path` as the kernel itself would with
+/// `NtCreateDirectoryObject` in kernel mode: `explicit` is the descriptor
+/// asked for, completed by `SeAssignSecurity` from the current token.
+pub(crate) fn create_kernel_directory(
+    path: &[u16],
+    explicit: &crate::security::Copies,
+) -> Result<(), NTSTATUS> {
+    let mapping = object::DIRECTORY_TYPE.generic_mapping_copy();
+    let sd = crate::security::assign_created_sd_for_kernel(Some(explicit), true, &mapping)?;
+    create_directory_with_sd_inner(
+        None,
+        path,
+        true,
+        false,
+        sd.as_deref(),
+        crate::syscall::capture::PreviousMode::Kernel,
+    )
+    .map(drop)
+}
+
 fn create_directory_with_sd_inner(
     start: Option<&ObRef<object::DirectoryBody>>,
     path: &[u16],
