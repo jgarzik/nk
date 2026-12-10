@@ -51,6 +51,11 @@ pub enum OplockKind {
     Filter,
     /// Windows 7+ granular oplock (`R`, `RH`, `RW`, or `RWH`).
     Granular(u32),
+    /// The reservation a create with `FILE_OPEN_REQUIRING_OPLOCK` takes,
+    /// atomically with the open, for the oplock its file object then
+    /// requests (`FSCTL_REQUEST_OPLOCK`). It caches nothing, so it breaks
+    /// for nothing, and no IRP waits on it.
+    Atomic,
 }
 
 impl OplockKind {
@@ -61,6 +66,7 @@ impl OplockKind {
             Self::Level2 => LEVEL_R,
             Self::Batch | Self::Filter => LEVEL_RWH,
             Self::Granular(b) => b,
+            Self::Atomic => LEVEL_NONE,
         }
     }
 
@@ -157,6 +163,8 @@ pub enum RequestOutcome {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RejectReason {
     NotGranted,
+    /// Granting would break another holder's oplock (`STATUS_CANNOT_BREAK_OPLOCK`).
+    CannotBreak,
     InvalidProtocol,
     InvalidParameter,
 }
@@ -248,7 +256,7 @@ impl OplockMachine {
 
     /// True if any oplock is currently held (including one in the middle of breaking).
     pub fn has_any(&self) -> bool {
-        !self.holders.is_empty()
+        self.holders.iter().any(|h| h.kind != OplockKind::Atomic)
     }
 
     /// True if a Batch, Filter, or RWH oplock is currently held.
@@ -283,7 +291,7 @@ impl OplockMachine {
     /// possible (`true`). Returning `false` whenever ANY oplock is held is always safe
     /// and forces `fastfat`/`ntfs` through the IRP path where `FsRtlCheckOplock` runs!)
     pub fn is_fast_io_possible(&self) -> bool {
-        self.holders.is_empty()
+        !self.has_any()
     }
 
     /// True if any holder is currently waiting for a break acknowledgement.
@@ -309,7 +317,7 @@ impl OplockMachine {
     pub fn uninitialize(&mut self) -> Vec<BreakCompletion> {
         let mut out = Vec::new();
         for h in self.holders.drain(..) {
-            if h.breaking_to.is_none() {
+            if h.breaking_to.is_none() && h.kind != OplockKind::Atomic {
                 out.push(BreakCompletion {
                     id: h.id,
                     original_level: h.kind.bits(),
@@ -342,6 +350,38 @@ impl OplockMachine {
         }
     }
 
+    /// Reserve an oplock for `file_id` atomically with its open
+    /// (`FILE_OPEN_REQUIRING_OPLOCK`), where `op` is that open. The open
+    /// must not break anyone: if it would, nothing changes and the answer
+    /// is [`RejectReason::CannotBreak`] (`STATUS_CANNOT_BREAK_OPLOCK`).
+    pub fn reserve_atomic(
+        &mut self,
+        file_id: u64,
+        process_id: u64,
+        key: Option<OplockKey>,
+        op: CheckOp,
+    ) -> Result<(), RejectReason> {
+        if self.holders.iter().any(|h| h.file_id == file_id) {
+            return Err(RejectReason::InvalidProtocol);
+        }
+        let mut trial = OplockMachine {
+            holders: self.holders.clone(),
+        };
+        if trial.check(op, file_id, key, 0) != CheckOutcome::Proceed {
+            return Err(RejectReason::CannotBreak);
+        }
+        self.holders.push(Holder {
+            id: 0,
+            file_id,
+            process_id,
+            key,
+            kind: OplockKind::Atomic,
+            breaking_to: None,
+            ack_on_close: false,
+        });
+        Ok(())
+    }
+
     /// Handle an oplock request (`FSCTL_REQUEST_OPLOCK*`).
     pub fn request(&mut self, req: RequestParams) -> RequestOutcome {
         if let OplockKind::Granular(bits) = req.kind
@@ -349,6 +389,10 @@ impl OplockMachine {
         {
             return RequestOutcome::Rejected(RejectReason::InvalidParameter);
         }
+
+        // The file object's own reservation becomes the oplock it asks for.
+        self.holders
+            .retain(|h| !(h.file_id == req.file_id && h.kind == OplockKind::Atomic));
 
         // Reject if this exact file object already holds an unbroken oplock.
         if self
@@ -365,7 +409,7 @@ impl OplockMachine {
             if req.open_count > 1 && !req.all_keys_match {
                 return RequestOutcome::Rejected(RejectReason::NotGranted);
             }
-            if !self.holders.is_empty() {
+            if self.has_any() {
                 // Another oplock is already held (or breaking).
                 return RequestOutcome::Rejected(RejectReason::NotGranted);
             }
@@ -524,6 +568,12 @@ impl OplockMachine {
         if self.holders.is_empty() || (flags & FLAG_OPLOCK_KEY_CHECK_ONLY) != 0 {
             return CheckOutcome::Proceed;
         }
+        // The create that took a reservation failed: give it back.
+        if (flags & FLAG_BACK_OUT_ATOMIC_OPLOCK) != 0 {
+            self.holders
+                .retain(|h| !(h.file_id == caller_file_id && h.kind == OplockKind::Atomic));
+            return CheckOutcome::Proceed;
+        }
 
         // Cleanup of a file object removes only that file object's own oplock
         // (and breaks nothing else, unless delete-on-close).
@@ -533,7 +583,7 @@ impl OplockMachine {
             while i < self.holders.len() {
                 if self.holders[i].file_id == caller_file_id {
                     let h = self.holders.remove(i);
-                    if h.breaking_to.is_none() {
+                    if h.breaking_to.is_none() && h.kind != OplockKind::Atomic {
                         breaks.push(BreakCompletion {
                             id: h.id,
                             original_level: h.kind.bits(),
@@ -562,7 +612,9 @@ impl OplockMachine {
         let mut to_remove = Vec::new();
 
         for (idx, h) in self.holders.iter_mut().enumerate() {
-            if Self::keys_match(h, caller_file_id, caller_key, flags) {
+            if h.kind == OplockKind::Atomic
+                || Self::keys_match(h, caller_file_id, caller_key, flags)
+            {
                 continue;
             }
 
@@ -666,6 +718,102 @@ impl OplockMachine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const READ_CREATE: CheckOp = CheckOp::Create {
+        is_write_or_delete: false,
+        is_overwrite_or_supersede: false,
+        is_share_conflict: false,
+    };
+
+    fn granular(id: u64, file_id: u64, level: u32) -> RequestParams {
+        RequestParams {
+            id,
+            file_id,
+            process_id: 10,
+            key: None,
+            kind: OplockKind::Granular(level),
+            open_count: 1,
+            all_keys_match: false,
+        }
+    }
+
+    #[test]
+    fn atomic_reservation_caches_nothing_and_breaks_for_nothing() {
+        let mut m = OplockMachine::new();
+        assert_eq!(m.reserve_atomic(100, 10, None, READ_CREATE), Ok(()));
+        assert!(!m.has_any());
+        assert!(m.is_fast_io_possible());
+        assert_eq!(m.check(CheckOp::Write, 200, None, 0), CheckOutcome::Proceed);
+        assert_eq!(
+            m.check(CheckOp::BreakToNone, 200, None, 0),
+            CheckOutcome::Proceed
+        );
+        assert_eq!(m.uninitialize(), alloc::vec![]);
+    }
+
+    #[test]
+    fn atomic_reservation_is_replaced_by_the_same_file_objects_request() {
+        let mut m = OplockMachine::new();
+        assert_eq!(m.reserve_atomic(100, 10, None, READ_CREATE), Ok(()));
+        assert_eq!(
+            m.request(granular(1, 100, LEVEL_RWH)),
+            RequestOutcome::Granted
+        );
+        assert!(m.has_batch());
+        // A second request on that file object is a protocol error, as before.
+        assert_eq!(
+            m.request(granular(2, 100, LEVEL_R)),
+            RequestOutcome::Rejected(RejectReason::InvalidProtocol)
+        );
+    }
+
+    #[test]
+    fn atomic_reservation_refuses_to_break_and_changes_nothing() {
+        let mut m = OplockMachine::new();
+        assert_eq!(
+            m.request(granular(1, 100, LEVEL_RW)),
+            RequestOutcome::Granted
+        );
+        // A read open from another file object would break RW to R.
+        assert_eq!(
+            m.reserve_atomic(200, 10, None, READ_CREATE),
+            Err(RejectReason::CannotBreak)
+        );
+        assert!(!m.is_breaking());
+        // A shared holder that the open does not break is no obstacle.
+        let mut m = OplockMachine::new();
+        assert_eq!(
+            m.request(granular(1, 100, LEVEL_R)),
+            RequestOutcome::Granted
+        );
+        assert_eq!(m.reserve_atomic(200, 10, None, READ_CREATE), Ok(()));
+    }
+
+    #[test]
+    fn atomic_reservation_is_backed_out_and_cleaned_up() {
+        let mut m = OplockMachine::new();
+        assert_eq!(m.reserve_atomic(100, 10, None, READ_CREATE), Ok(()));
+        assert_eq!(
+            m.check(READ_CREATE, 100, None, FLAG_BACK_OUT_ATOMIC_OPLOCK),
+            CheckOutcome::Proceed
+        );
+        // Gone: another file object may now take an exclusive oplock.
+        assert_eq!(
+            m.request(granular(1, 200, LEVEL_RW)),
+            RequestOutcome::Granted
+        );
+
+        let mut m = OplockMachine::new();
+        assert_eq!(m.reserve_atomic(100, 10, None, READ_CREATE), Ok(()));
+        assert_eq!(
+            m.check(CheckOp::Cleanup, 100, None, 0),
+            CheckOutcome::Proceed
+        );
+        assert_eq!(
+            m.request(granular(1, 200, LEVEL_RW)),
+            RequestOutcome::Granted
+        );
+    }
 
     #[test]
     fn level1_grant_break_to_level2_and_ack() {

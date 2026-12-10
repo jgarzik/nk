@@ -14,8 +14,8 @@ io_raw_deref_allowlist = [
 ]
 
 [production]
-interior_unsafe_fn = 926
-unsafe_stmts = 9620
+interior_unsafe_fn = 928
+unsafe_stmts = 9625
 safe_fn_raw_ptr = 130
 unsafe_impl_send_sync = 58
 missing_invariants = 0
@@ -188,8 +188,8 @@ raw_handle_open = 0
 raw_resource_pushlock = 0
 
 [subsystems.fsrtl]
-interior_unsafe_fn = 62
-unsafe_stmts = 854
+interior_unsafe_fn = 64
+unsafe_stmts = 859
 safe_fn_raw_ptr = 8
 unsafe_impl_send_sync = 4
 missing_invariants = 0

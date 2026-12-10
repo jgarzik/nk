@@ -754,6 +754,10 @@ unsafe fn oplock_fsctrl(
     }
     // SAFETY: `loc_ptr` is the non-null current `IO_STACK_LOCATION` of `irp_ptr`.
     let loc = unsafe { &*loc_ptr };
+    if loc.MajorFunction == IRP_MJ_CREATE {
+        // SAFETY: per caller contract; `loc` is `irp_ptr`'s current location.
+        return unsafe { oplock_create(oplock, irp_ptr, loc) };
+    }
     let (fsctl, in_len, out_len, file_obj) = (
         param_u32(loc.Parameters[2]),
         crate::rt::usize_from_u64(loc.Parameters[1]),
@@ -962,6 +966,7 @@ unsafe fn oplock_fsctrl(
                         RequestOutcome::Rejected(reason) => {
                             let st = match reason {
                                 RejectReason::NotGranted => STATUS_OPLOCK_NOT_GRANTED,
+                                RejectReason::CannotBreak => STATUS_CANNOT_BREAK_OPLOCK,
                                 RejectReason::InvalidProtocol => STATUS_INVALID_OPLOCK_PROTOCOL,
                                 RejectReason::InvalidParameter => STATUS_INVALID_PARAMETER,
                             };
@@ -1078,6 +1083,76 @@ unsafe fn enqueue_async_waiter(
     }
 }
 
+/// What a create IRP's open does to oplocks, from its stack location.
+///
+/// # Safety
+/// `loc` is the current stack location of a live `IRP_MJ_CREATE` IRP.
+unsafe fn create_check_op(loc: &IO_STACK_LOCATION) -> CheckOp {
+    let sec_ctx = loc.Parameters[0] as *const IO_SECURITY_CONTEXT;
+    let desired = if sec_ctx.is_null() {
+        0
+    } else {
+        // SAFETY: `sec_ctx` is the non-null `IO_SECURITY_CONTEXT` for `IRP_MJ_CREATE`.
+        unsafe { (*sec_ctx).DesiredAccess }
+    };
+    let options = param_u32(loc.Parameters[1]);
+    let disp = options >> 24;
+    let is_overwrite = matches!(disp, 0 | 4 | 5); // SUPERSEDE, OVERWRITE, OVERWRITE_IF
+    let is_write = (desired & 0x4001_0006) != 0; // WRITE_DATA | APPEND | DELETE | GENERIC_WRITE
+    CheckOp::Create {
+        is_write_or_delete: is_write,
+        is_overwrite_or_supersede: is_overwrite,
+        is_share_conflict: false,
+    }
+}
+
+/// `FsRtlOplockFsctrl{,Ex}` on a create IRP, as the pinned kernel takes it.
+/// The IRP belongs to the file system, which completes it: this only
+/// answers. Without `FILE_OPEN_REQUIRING_OPLOCK` or `FILE_RESERVE_OPFILTER`
+/// there is nothing to do. With `FILE_OPEN_REQUIRING_OPLOCK` the open takes
+/// an oplock reservation if it breaks no one's oplock, and otherwise fails
+/// with `STATUS_CANNOT_BREAK_OPLOCK`. NK grants no filter oplock at create
+/// (`FILE_RESERVE_OPFILTER`): `STATUS_OPLOCK_NOT_GRANTED`, the answer
+/// Windows gives when the open does not qualify.
+///
+/// # Safety
+/// `oplock` is a valid oplock pointer; `irp_ptr` is a live create IRP whose
+/// current stack location is `loc`.
+unsafe fn oplock_create(
+    oplock: *mut *mut c_void,
+    irp_ptr: *mut IRP,
+    loc: &IO_STACK_LOCATION,
+) -> NTSTATUS {
+    const FILE_OPEN_REQUIRING_OPLOCK: u32 = 0x0001_0000;
+    const FILE_RESERVE_OPFILTER: u32 = 0x0010_0000;
+    let options = param_u32(loc.Parameters[1]);
+    if options & FILE_RESERVE_OPFILTER != 0 {
+        return STATUS_OPLOCK_NOT_GRANTED;
+    }
+    if options & FILE_OPEN_REQUIRING_OPLOCK == 0 {
+        return STATUS_SUCCESS;
+    }
+    // SAFETY: per caller contract.
+    let op = unsafe { create_check_op(loc) };
+    let file_obj = loc.FileObject;
+    let proc_id = process::active_address_space_id() as u64;
+    let mut g = OPLOCK_LOCK.lock();
+    // SAFETY: holding `OPLOCK_LOCK`; `irp_ptr` is the live create IRP.
+    let key = unsafe { resolve_oplock_key(&mut g, irp_ptr, file_obj, false) };
+    // SAFETY: holding `OPLOCK_LOCK`.
+    let obj = unsafe { get_or_create_object(&mut g, oplock) };
+    match obj
+        .machine
+        .reserve_atomic(file_obj as usize as u64, proc_id, key, op)
+    {
+        Ok(()) => STATUS_SUCCESS,
+        Err(RejectReason::CannotBreak) => STATUS_CANNOT_BREAK_OPLOCK,
+        Err(RejectReason::InvalidProtocol) => STATUS_INVALID_OPLOCK_PROTOCOL,
+        Err(RejectReason::NotGranted) => STATUS_OPLOCK_NOT_GRANTED,
+        Err(RejectReason::InvalidParameter) => STATUS_INVALID_PARAMETER,
+    }
+}
+
 /// Core implementation shared by `FsRtlCheckOplock{,Ex,Ex2}` and `FsRtlOplockBreak{H,ToNone,ToNoneEx}`.
 ///
 /// # Safety
@@ -1125,24 +1200,8 @@ unsafe fn check_or_break_impl(
             let loc = unsafe { &*loc_ptr };
             let fo = loc.FileObject;
             let op = match loc.MajorFunction {
-                IRP_MJ_CREATE => {
-                    let sec_ctx = loc.Parameters[0] as *const IO_SECURITY_CONTEXT;
-                    let desired = if sec_ctx.is_null() {
-                        0
-                    } else {
-                        // SAFETY: `sec_ctx` is the non-null `IO_SECURITY_CONTEXT` for `IRP_MJ_CREATE`.
-                        unsafe { (*sec_ctx).DesiredAccess }
-                    };
-                    let options = param_u32(loc.Parameters[1]);
-                    let disp = options >> 24;
-                    let is_overwrite = matches!(disp, 0 | 4 | 5); // SUPERSEDE, OVERWRITE, OVERWRITE_IF
-                    let is_write = (desired & 0x4001_0006) != 0; // WRITE_DATA | APPEND | DELETE | GENERIC_WRITE
-                    CheckOp::Create {
-                        is_write_or_delete: is_write,
-                        is_overwrite_or_supersede: is_overwrite,
-                        is_share_conflict: false,
-                    }
-                }
+                // SAFETY: `loc` is the current stack location of a live create IRP.
+                IRP_MJ_CREATE => unsafe { create_check_op(loc) },
                 IRP_MJ_READ => CheckOp::Read,
                 IRP_MJ_WRITE => CheckOp::Write,
                 IRP_MJ_SET_INFORMATION => {
