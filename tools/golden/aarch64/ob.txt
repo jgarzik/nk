@@ -21,3 +21,4 @@ ob.partition-type ok
 ob.wait-multiple-abi ok
 ob.reference-by-pointer ok
 ob.audit ok
+ob.memory-events ok
