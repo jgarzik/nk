@@ -2302,11 +2302,14 @@ pub(crate) unsafe fn query_name(body: *mut u8) -> Option<Vec<u16>> {
             .cast::<UNICODE_STRING>();
         // SAFETY: `info` is valid for named objects.
         let comp = unsafe { crate::rtl::copy_unicode(name_ptr) };
-        if comp.is_empty() || dir.is_null() {
+        if comp.is_empty() {
             break;
         }
         crate::rt::try_push(&mut parts, comp).ok()?;
-        if dir == ns.root.0 {
+        // As Windows' `ObQueryNameString`, the walk ends at the root or at
+        // an object in no directory (a desktop, named by its window
+        // station's parse procedure), which is then named below the root.
+        if dir.is_null() || dir == ns.root.0 {
             break;
         }
         cur = dir;
@@ -2831,6 +2834,12 @@ mod embedded_tests {
             // SAFETY: `named` is a live named object held by this test.
             if unsafe { read_name(named) } != Some((core::ptr::null_mut(), "NkNamed".into(), 1)) {
                 return Err("a named object not yet in a directory does not say so");
+            }
+            // As Windows' `ObQueryNameString`: the name of an object in no
+            // directory is its own, below the root (a desktop's is `\Default`).
+            // SAFETY: `named` is a live named object held by this test.
+            if unsafe { query_name(named) } != Some(wide("\\NkNamed")) {
+                return Err("a named object in no directory has no name to query");
             }
             // SAFETY: `named` is a live named object held by this test.
             if unsafe { insert(&wide(AT), named) } != STATUS_SUCCESS {
