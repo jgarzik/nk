@@ -2261,6 +2261,31 @@ fn volatile_link() -> Result<(), &'static str> {
         key_as("NkLink", top, true, VOLATILE | CREATE_LINK, OPEN_LINK);
     let (collided, _, _) = key_with("NkLink", top, true, VOLATILE | CREATE_LINK);
     let gone = ZwDeleteKey(nk_ntabi::ob::Handle::from_raw(itself));
+    // A create through a chain of links to nothing makes the last name.
+    let aim_at = |handle: *mut c_void, path: &str| {
+        let bytes: Vec<u8> = path.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        set(handle, "SymbolicLinkValue", 6, &bytes)
+    };
+    let (_, first, _) = key_with("NkFirst", top, true, VOLATILE | CREATE_LINK);
+    let (_, second, _) = key_with("NkSecond", top, true, VOLATILE | CREATE_LINK);
+    let aimed_chain = (
+        aim_at(first, "\\Registry\\Machine\\System\\NkVolatile\\NkSecond"),
+        aim_at(second, "\\Registry\\Machine\\System\\NkVolatile\\NkEnd"),
+    );
+    let (chained, end, chain_disposition) = key_with("NkFirst", top, true, VOLATILE);
+    let (found_end, by_name, _) = key("NkEnd", top, false);
+    for handle in [end, by_name] {
+        if !handle.is_null() {
+            ZwDeleteKey(nk_ntabi::ob::Handle::from_raw(handle));
+            ZwClose(nk_ntabi::ob::Handle::from_raw(handle));
+        }
+    }
+    for handle in [first, second] {
+        if !handle.is_null() {
+            ZwDeleteKey(nk_ntabi::ob::Handle::from_raw(handle));
+            ZwClose(nk_ntabi::ob::Handle::from_raw(handle));
+        }
+    }
     let (select, kept, _) = key("\\Registry\\Machine\\System\\Select", null, false);
     for handle in [stray, through, itself, again, kept] {
         if !handle.is_null() {
@@ -2288,6 +2313,9 @@ fn volatile_link() -> Result<(), &'static str> {
     }
     if (gone, select) != (0, 0) {
         return Err("deleting a link opened as itself did not leave its target");
+    }
+    if aimed_chain != (0, 0) || (chained, chain_disposition, found_end) != (0, 1, 0) {
+        return Err("a create through links to nothing did not make the last name");
     }
     Ok(())
 }

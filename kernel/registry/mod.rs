@@ -1025,6 +1025,9 @@ fn absolute(path: &[u16]) -> Result<(Held, Vec<u16>), NTSTATUS> {
 /// `REG_OPTION_BACKUP_RESTORE` (`winnt.h`): bypass DACL checks for rights
 /// covered by enabled `SeBackupPrivilege` / `SeRestorePrivilege`.
 const REG_OPTION_BACKUP_RESTORE: u32 = 0x0000_0004;
+/// How many links one key create is reparsed through before it is given
+/// up as leading nowhere.
+const MAX_REPARSE: usize = 16;
 /// `REG_OPTION_VOLATILE` (`winnt.h`): a new key lives in memory only.
 const REG_OPTION_VOLATILE: u32 = 0x0000_0001;
 /// `REG_OPTION_CREATE_LINK` (`winnt.h`): a new key is a symbolic link,
@@ -1944,14 +1947,26 @@ fn create_below_id(
     if let Ok(existing) = hive.open(start, path) {
         return Ok((PinnedKey::pin(&mut hive, existing), false));
     }
-    // A path that ends at a link to nothing is reparsed to the link's
-    // target, which is then made: checked, and its descriptor inherited,
-    // below the target's parent.
-    let reparsed = hive.reparse(start, path).map_err(status)?;
-    let (start, path) = match reparsed.as_deref() {
-        Some(target) => (hive.root().map_err(status)?, target),
-        None => (start, path),
-    };
+    // A path that ends at a link to nothing is reparsed to the name the
+    // link holds, and that is made instead: checked, and its descriptor
+    // inherited, below its own parent. Each link of a chain is a reparse
+    // of its own, as on Windows, to at most `MAX_REPARSE` of them.
+    let mut start = start;
+    let mut reparsed: Option<Vec<u16>> = None;
+    for hop in 0..=MAX_REPARSE {
+        let Some(target) = hive
+            .reparse(start, reparsed.as_deref().unwrap_or(path))
+            .map_err(status)?
+        else {
+            break;
+        };
+        if hop == MAX_REPARSE {
+            return Err(STATUS_OBJECT_NAME_NOT_FOUND);
+        }
+        start = hive.root().map_err(status)?;
+        reparsed = Some(target);
+    }
+    let path = reparsed.as_deref().unwrap_or(path);
     let explicit = explicit_sd?;
     // Split `path` into `(parent_path, leaf)` so we can authorize
     // `KEY_CREATE_SUB_KEY` on the parent and compute the assigned SD BEFORE
