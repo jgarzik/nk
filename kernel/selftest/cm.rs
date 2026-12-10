@@ -65,13 +65,24 @@ fn key(path: &str, root: *mut c_void, create: bool) -> (u32, *mut c_void, u32) {
 
 /// [`key`], creating with the `REG_OPTION_*` bits `options`.
 fn key_with(path: &str, root: *mut c_void, create: bool, options: u32) -> (u32, *mut c_void, u32) {
+    key_as(path, root, create, options, 0x240)
+}
+
+/// [`key_with`], with the object attributes `attributes`.
+fn key_as(
+    path: &str,
+    root: *mut c_void,
+    create: bool,
+    options: u32,
+    attributes: u32,
+) -> (u32, *mut c_void, u32) {
     let text: Vec<u16> = path.encode_utf16().collect();
     let name = counted(&text);
     let attributes = OBJECT_ATTRIBUTES {
         Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
         RootDirectory: root,
         ObjectName: &raw const name,
-        Attributes: 0x240,
+        Attributes: attributes,
         SecurityDescriptor: core::ptr::null_mut(),
         SecurityQualityOfService: core::ptr::null_mut(),
     };
@@ -2241,7 +2252,17 @@ fn volatile_link() -> Result<(), &'static str> {
     let aimed = set(link, "SymbolicLinkValue", 6, &target);
     let (followed, through, _) = key("NkLink", top, false);
     let (current, _, _) = query(through, "Current", 2, 32);
-    for handle in [stray, through] {
+    // `OBJ_OPENLINK` opens the link itself, whose value names the target;
+    // asking again for a link where one is, without it, is a collision.
+    const OPEN_LINK: u32 = 0x240 | 0x100;
+    let (as_link, itself, _) = key_as("NkLink", top, false, 0, OPEN_LINK);
+    let (aim, _, _) = query(itself, "SymbolicLinkValue", 2, 32);
+    let (reopened, again, disposition) =
+        key_as("NkLink", top, true, VOLATILE | CREATE_LINK, OPEN_LINK);
+    let (collided, _, _) = key_with("NkLink", top, true, VOLATILE | CREATE_LINK);
+    let gone = ZwDeleteKey(nk_ntabi::ob::Handle::from_raw(itself));
+    let (select, kept, _) = key("\\Registry\\Machine\\System\\Select", null, false);
+    for handle in [stray, through, itself, again, kept] {
         if !handle.is_null() {
             ZwClose(nk_ntabi::ob::Handle::from_raw(handle));
         }
@@ -2257,6 +2278,16 @@ fn volatile_link() -> Result<(), &'static str> {
     }
     if (linked, aimed, followed, current) != (0, 0, 0, 0) {
         return Err("a key made as a link did not lead to its target");
+    }
+    // Too little room for the value still reports it is there.
+    if as_link != 0 || !matches!(aim, 0 | 0x8000_0005) || (reopened, disposition) != (0, 2) {
+        return Err("OBJ_OPENLINK did not open the link key itself");
+    }
+    if collided != 0xC000_0035 {
+        return Err("a link asked for where one is was not a name collision");
+    }
+    if (gone, select) != (0, 0) {
+        return Err("deleting a link opened as itself did not leave its target");
     }
     Ok(())
 }

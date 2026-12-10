@@ -31,6 +31,7 @@ fn on_key(target: RelativeTarget, create: bool, with: impl FnOnce(KeyId) -> NTST
         create_below_id(
             start.key(),
             &rest,
+            false,
             0,
             &[],
             Ok(None),

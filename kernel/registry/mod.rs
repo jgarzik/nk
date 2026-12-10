@@ -333,6 +333,14 @@ impl PinnedKey {
         Self(key)
     }
 
+    /// [`PinnedKey::open`] for `OBJ_OPENLINK`: a link at the end of `path`
+    /// is the key pinned, not followed.
+    pub(super) fn open_link(start: KeyId, path: &[u16]) -> Result<Self, NTSTATUS> {
+        let mut hive = HIVE.lock();
+        let key = hive.open_link(start, path).map_err(status)?;
+        Ok(Self::pin(&mut hive, key))
+    }
+
     /// Open `path` below `start` and pin the resulting key under `HIVE.lock()`.
     pub(super) fn open(start: KeyId, path: &[u16]) -> Result<Self, NTSTATUS> {
         let mut hive = HIVE.lock();
@@ -1027,6 +1035,9 @@ const REG_OPTION_CREATE_LINK: u32 = 0x0000_0002;
 /// [`parse_key_typed`].
 struct KeyParseContext<'a> {
     create: bool,
+    /// `OBJ_OPENLINK`: a symbolic link at the end of the path is opened
+    /// as itself, not followed.
+    open_link: bool,
     options: u32,
     class: &'a [u8],
     explicit_sd: Result<Option<&'a crate::security::Copies>, NTSTATUS>,
@@ -1128,6 +1139,7 @@ fn parse_key_typed(
         let (pin, is_new) = create_below_id(
             start_key,
             remaining,
+            ctx.open_link,
             ctx.options,
             ctx.class,
             ctx.explicit_sd,
@@ -1136,6 +1148,8 @@ fn parse_key_typed(
         )?;
         ctx.is_new = is_new;
         pin
+    } else if ctx.open_link {
+        PinnedKey::open_link(start_key, remaining)?
     } else {
         PinnedKey::open(start_key, remaining)?
     };
@@ -1182,7 +1196,7 @@ unsafe extern "C" fn parse_key(
     object_type: *mut c_void,
     access_state: *mut c_void,
     access_mode: i8,
-    _attributes: u32,
+    attributes: u32,
     _complete_name: *mut UNICODE_STRING,
     remaining_name: *mut UNICODE_STRING,
     context: *mut c_void,
@@ -1227,6 +1241,7 @@ unsafe extern "C" fn parse_key(
     };
     let mut ctx = KeyParseContext {
         create: false,
+        open_link: attributes & nk_ntabi::ob::OBJ_OPENLINK != 0,
         options: 0,
         class: &[],
         explicit_sd: Ok(None),
@@ -1798,6 +1813,7 @@ fn open_key_core(
     let mut asked = Vec::new();
     let mut ctx = KeyParseContext {
         create: false,
+        open_link: oa_attrs & nk_ntabi::ob::OBJ_OPENLINK != 0,
         options: open_options,
         class: &[],
         explicit_sd: Ok(None),
@@ -1897,9 +1913,11 @@ fn class_of(class: UserIn<'_, UNICODE_STRING>) -> Result<Vec<u8>, NTSTATUS> {
 /// `KEY_CREATE_SUB_KEY` and validates/assigns security **before** mutating
 /// [`HIVE`] so denied callers cannot touch parent metadata, and fails closed
 /// if a `UserMode` caller has no effective token.
+#[allow(clippy::too_many_arguments)]
 fn create_below_id(
     start: KeyId,
     path: &[u16],
+    open_link: bool,
     options: u32,
     class: &[u8],
     explicit_sd: Result<Option<&crate::security::Copies>, NTSTATUS>,
@@ -1912,7 +1930,17 @@ fn create_below_id(
     let now = now();
     let mut hive = HIVE.lock();
     // Fast path: if the target key already exists, open it without touching
-    // creation SDs or parent metadata.
+    // creation SDs or parent metadata. As in Windows' `CmpDoParseKey`, a
+    // link at the end of the path is opened as itself under `OBJ_OPENLINK`;
+    // without it, asking for a link where one is collides with it.
+    if let Ok(last) = hive.open_link(start, path) {
+        if open_link {
+            return Ok((PinnedKey::pin(&mut hive, last), false));
+        }
+        if options & REG_OPTION_CREATE_LINK != 0 && hive.is_link(last).unwrap_or(false) {
+            return Err(STATUS_OBJECT_NAME_COLLISION);
+        }
+    }
     if let Ok(existing) = hive.open(start, path) {
         return Ok((PinnedKey::pin(&mut hive, existing), false));
     }
@@ -2141,6 +2169,7 @@ fn create_key_core(
     // Windows' rule that `NtCreateKey` ignores creation SDs on existing keys.
     let mut ctx = KeyParseContext {
         create: true,
+        open_link: oa_attrs & nk_ntabi::ob::OBJ_OPENLINK != 0,
         options: create_options,
         class,
         explicit_sd: oa.security_descriptor(),
@@ -2670,6 +2699,7 @@ mod embedded_tests {
         let create_err = match create_below_id(
             parent_id,
             &wide("Child"),
+            false,
             0,
             &[],
             Ok(None),

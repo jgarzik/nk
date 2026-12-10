@@ -968,6 +968,7 @@ fn link_key_to_hive(link: &str, target: &str) {
     let made = super::create_below_id(
         root,
         &wide(link),
+        false,
         super::REG_OPTION_VOLATILE | super::REG_OPTION_CREATE_LINK,
         &[],
         Ok(None),
@@ -987,7 +988,9 @@ fn link_key_to_hive(link: &str, target: &str) {
                 &bytes,
             )
         }
-        Ok((_, false)) | Err(STATUS_OBJECT_NAME_NOT_FOUND) => STATUS_SUCCESS,
+        Ok((_, false)) | Err(STATUS_OBJECT_NAME_NOT_FOUND | STATUS_OBJECT_NAME_COLLISION) => {
+            STATUS_SUCCESS
+        }
         Err(st) => st,
     };
     if st != STATUS_SUCCESS {
