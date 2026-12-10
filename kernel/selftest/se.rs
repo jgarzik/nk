@@ -56,8 +56,21 @@ fn capture_user_address() -> Result<(), &'static str> {
     let ptr = core::ptr::with_exposed_provenance::<core::ffi::c_void>(VA as usize);
     // SAFETY: `ptr` is a mapped, readable user page holding a descriptor.
     let captured = unsafe { crate::security::capture_sd(ptr, &rq) };
+    // The exports that take a driver's descriptor copy it the same way;
+    // asking for the owner alone gives the owner alone.
+    // SAFETY: as above.
+    let owner_only = unsafe {
+        crate::security::Copies::try_of_selected(
+            ptr.cast(),
+            nk_security::OWNER_SECURITY_INFORMATION,
+        )
+    };
     drop(mapping);
     drop(frame);
+    let owner_only = owner_only.map_err(|_| "the owner was refused")?;
+    if owner_only.parts().owner().is_none() || owner_only.parts().dacl().is_some() {
+        return Err("selecting the owner did not give the owner alone");
+    }
     let copies = captured.map_err(|_| "the descriptor was refused")?;
     let parts = copies.parts();
     let mut got = alloc::vec![0u8; parts.relative_length()];

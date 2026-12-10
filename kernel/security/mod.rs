@@ -298,10 +298,20 @@ impl Copies {
     /// Copy and validate the parts of `sd` selected by `info_mask`
     /// (`OWNER | GROUP | DACL | SACL` `SECURITY_INFORMATION` bits).
     ///
+    /// A descriptor at a user-range address (a driver may pass one it has
+    /// probed) is copied fault-safely, as [`capture_sd`] copies it.
+    ///
     /// # Safety
     /// `sd` points to a security descriptor whose selected parts are readable
     /// where the header says.
     pub(crate) unsafe fn try_of_selected(sd: *const u8, info_mask: u32) -> Result<Self, NTSTATUS> {
+        if (sd.addr() as u64) < crate::memory::user::USER_PROBE_ADDRESS {
+            // SAFETY: `Requestor::kernel` names the kernel-mode caller this is.
+            let rq = unsafe { crate::syscall::capture::Requestor::kernel() };
+            // SAFETY: `capture_sd` copies a user-range descriptor fault-safely.
+            let all = unsafe { capture_sd(sd.cast(), &rq) }?;
+            return Ok(all.selected(info_mask));
+        }
         const PART_BITS: [u32; 4] = [
             nk_security::OWNER_SECURITY_INFORMATION,
             nk_security::GROUP_SECURITY_INFORMATION,
@@ -355,6 +365,27 @@ impl Copies {
             sacl,
             dacl,
         })
+    }
+
+    /// These copies with only the parts `info_mask` selects.
+    fn selected(self, info_mask: u32) -> Self {
+        let has = |bits: u32| info_mask & bits != 0;
+        Self {
+            control: self.control,
+            owner: self
+                .owner
+                .filter(|_| has(nk_security::OWNER_SECURITY_INFORMATION)),
+            group: self
+                .group
+                .filter(|_| has(nk_security::GROUP_SECURITY_INFORMATION)),
+            sacl: self.sacl.filter(|_| {
+                has(nk_security::SACL_SECURITY_INFORMATION
+                    | nk_security::LABEL_SECURITY_INFORMATION)
+            }),
+            dacl: self
+                .dacl
+                .filter(|_| has(nk_security::DACL_SECURITY_INFORMATION)),
+        }
     }
 
     /// All four `SECURITY_INFORMATION` component bits (`OWNER | GROUP | SACL | DACL`).
