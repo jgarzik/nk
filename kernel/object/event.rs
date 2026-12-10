@@ -312,6 +312,12 @@ pub(crate) fn signal_event_ref(ev: &ObRef<nk_ntabi::ke::KEVENT>) -> i32 {
     unsafe { wait::set_event_raw(ev.as_ptr(), 0) }
 }
 
+/// Whether a live [`KEVENT`] held by an [`ObRef`] is signalled.
+pub(crate) fn event_ref_signaled(ev: &ObRef<nk_ntabi::ke::KEVENT>) -> bool {
+    // SAFETY: `ev` holds a reference keeping the initialized `KEVENT` alive.
+    unsafe { wait::read_state_event_raw(ev.as_ptr()) != 0 }
+}
+
 /// Reset a live [`KEVENT`] held by an [`ObRef`], returning its previous state.
 pub(crate) fn reset_event_ref(ev: &ObRef<nk_ntabi::ke::KEVENT>) -> i32 {
     // SAFETY: `ev` holds a reference keeping the initialized `KEVENT` alive.

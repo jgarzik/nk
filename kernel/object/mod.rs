@@ -1750,6 +1750,25 @@ pub(crate) fn create_event_with_sd_ref(
     )
 }
 
+/// Create the permanent notification event `path`, not signalled, with the
+/// kernel's default security (or open it, if it is there), as a kernel
+/// component makes an event for user mode to signal. Returns the event with
+/// a reference for the caller.
+pub(crate) fn create_permanent_event(path: &str) -> Result<ObRef<KEVENT>, NTSTATUS> {
+    create_event_with_sd_inner(
+        None,
+        &wide(path),
+        true,
+        false,
+        true,
+        0,
+        0,
+        None,
+        crate::syscall::capture::PreviousMode::Kernel,
+    )
+    .map(|(event, _)| event)
+}
+
 /// Create an unnamed kernel `NotificationEvent` (initially unsignaled) owned
 /// by an [`ObRef`].
 pub(crate) fn create_notification_event_ref() -> Option<ObRef<KEVENT>> {
