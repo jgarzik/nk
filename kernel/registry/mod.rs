@@ -1916,6 +1916,14 @@ fn create_below_id(
     if let Ok(existing) = hive.open(start, path) {
         return Ok((PinnedKey::pin(&mut hive, existing), false));
     }
+    // A path that ends at a link to nothing is reparsed to the link's
+    // target, which is then made: checked, and its descriptor inherited,
+    // below the target's parent.
+    let reparsed = hive.reparse(start, path).map_err(status)?;
+    let (start, path) = match reparsed.as_deref() {
+        Some(target) => (hive.root().map_err(status)?, target),
+        None => (start, path),
+    };
     let explicit = explicit_sd?;
     // Split `path` into `(parent_path, leaf)` so we can authorize
     // `KEY_CREATE_SUB_KEY` on the parent and compute the assigned SD BEFORE
