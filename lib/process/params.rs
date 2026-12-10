@@ -29,20 +29,6 @@ pub enum ParamsError {
     NoMemory,
 }
 
-/// The environment the first user process (`smss.exe`) starts with, for a
-/// system root such as `C:\\Windows`, as Windows' host silo builds it
-/// (`PspInitializeProtectedProcessParameters`): the system directory as
-/// `Path`, the root's drive as `SystemDrive`, then `SystemRoot`, each
-/// NUL-terminated, the block ending in a second NUL.
-pub fn first_process_environment(system_root: &str) -> Vec<u16> {
-    let drive: alloc::string::String = system_root.chars().take(2).collect();
-    alloc::format!(
-        "Path={system_root}\\System32\0SystemDrive={drive}\0SystemRoot={system_root}\0\0"
-    )
-    .encode_utf16()
-    .collect()
-}
-
 /// Validate a `UNICODE_STRING.Length` byte count for a process-parameter string
 /// and return `(utf16_units, even_byte_len)`.
 pub const fn validated_string_len(byte_len: u16) -> Result<(usize, usize), ParamsError> {
@@ -151,19 +137,6 @@ pub fn ensure_double_nul(env: &mut Vec<u16>) -> Result<(), ParamsError> {
 
 #[cfg(test)]
 mod tests {
-
-    #[test]
-    fn first_process_environment_is_windows_order() {
-        let env: alloc::string::String =
-            char::decode_utf16(first_process_environment("C:\\Windows"))
-                .map(|c| c.unwrap())
-                .collect();
-        assert_eq!(
-            env,
-            "Path=C:\\Windows\\System32\0SystemDrive=C:\0SystemRoot=C:\\Windows\0\0"
-        );
-    }
-
     use super::*;
     use alloc::vec;
 

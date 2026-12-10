@@ -216,11 +216,13 @@ unsafe fn create_peb_in_attached(
         .unwrap_or_default();
     let env_w: Vec<u16> = match caller_params.filter(|p| !p.environment.is_empty()) {
         Some(p) => p.environment.clone(),
-        None => nk_process::params::first_process_environment(if winpe {
-            "X:\\Windows"
+        None => (if winpe {
+            "SystemRoot=X:\\Windows\0Path=X:\\Windows\\System32\0\0"
         } else {
-            "C:\\Windows"
-        }),
+            "SystemRoot=C:\\Windows\0Path=C:\\Windows\\System32\0\0"
+        })
+        .encode_utf16()
+        .collect(),
     };
 
     let extra_bytes = (img_w.len()
