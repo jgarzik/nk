@@ -251,6 +251,7 @@ pub const STATUS_CACHE_PAGE_LOCKED: NTSTATUS = 0x0000_0115;
 pub const STATUS_ALREADY_REGISTERED: NTSTATUS = err(0xC000_0718);
 /// The registry has reached its maximum configured quota size.
 pub const STATUS_REGISTRY_QUOTA_LIMIT: NTSTATUS = err(0xC000_0256);
+pub const STATUS_CHILD_MUST_BE_VOLATILE: NTSTATUS = err(0xC000_0181);
 
 /// A non-negative `NTSTATUS` (`NT_SUCCESS(status)` — Success or Informational
 /// band, `0x0000_0000..=0x7FFF_FFFF`).

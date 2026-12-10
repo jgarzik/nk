@@ -138,6 +138,11 @@ impl Hive {
         Ok(&self.keys[self.live(key)?].security)
     }
 
+    /// Whether `key` is volatile: kept in memory only.
+    pub fn is_volatile(&self, key: KeyId) -> Result<bool, Error> {
+        Ok(self.keys[self.live(key)?].volatile)
+    }
+
     /// Whether `key` is a symbolic link to another key.
     pub fn is_link(&self, key: KeyId) -> Result<bool, Error> {
         Ok(self.keys[self.live(key)?].link)

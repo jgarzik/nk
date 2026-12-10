@@ -3,5 +3,5 @@
 scenario: x86_64
 fails: cm.enumerate.keys
 file: kernel/registry/mod.rs
-replace:         let classed = hive.set_class(key, class);
-with:         let classed = Ok(());
+replace:         let classed = linked.and_then(|()| hive.set_class(key, class));
+with:         let classed = linked;

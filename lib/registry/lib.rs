@@ -89,6 +89,9 @@ pub enum Error {
     /// The write would exceed `MAX_VALUE_BYTES` or the hive's live byte quota
     /// (`STATUS_REGISTRY_QUOTA_LIMIT`); nothing was changed.
     QuotaExceeded,
+    /// A key that is not volatile cannot be made under a volatile one
+    /// (`STATUS_CHILD_MUST_BE_VOLATILE`).
+    ChildMustBeVolatile,
 }
 
 struct Value {
@@ -116,6 +119,9 @@ struct Key {
     last_write: u64,
     /// It is a symbolic link to another key.
     link: bool,
+    /// Volatile (`REG_OPTION_VOLATILE`): kept in memory only, never
+    /// written to its hive's file. Its subkeys are volatile too.
+    volatile: bool,
     /// How many handles are open to it.
     open: u32,
     /// Deleted: gone from its parent, empty, and refusing every
@@ -379,6 +385,7 @@ impl Hive {
             security: Vec::new(),
             last_write: 0,
             link: false,
+            volatile: false,
             open: 0,
             deleted: false,
         };
@@ -722,6 +729,19 @@ impl Hive {
     /// as [`Hive::open`] follows them, so a key made below a link is
     /// made below the link's target.
     pub fn create(&mut self, start: KeyId, path: &[u16]) -> Result<(KeyId, bool), Error> {
+        self.create_with(start, path, false)
+    }
+
+    /// [`Hive::create`], making a new key volatile if `volatile` says so
+    /// (`REG_OPTION_VOLATILE`). A key that exists is opened as it is. As on
+    /// Windows, a key that is not volatile cannot be made under one that
+    /// is: [`Error::ChildMustBeVolatile`].
+    pub fn create_with(
+        &mut self,
+        start: KeyId,
+        path: &[u16],
+        volatile: bool,
+    ) -> Result<(KeyId, bool), Error> {
         let mut links = MAX_LINKS;
         let mut key = self.live(start)?;
         let mut parts = components(path).peekable();
@@ -729,7 +749,14 @@ impl Hive {
             key = match self.child(key, name) {
                 Some(child) => self.target(child, &mut links)?,
                 None if parts.peek().is_some() => return Err(Error::NotFound),
-                None => return Ok((KeyId(self.add_child(key, name)?), true)),
+                None if self.keys[key].volatile && !volatile => {
+                    return Err(Error::ChildMustBeVolatile);
+                }
+                None => {
+                    let new = self.add_child(key, name)?;
+                    self.keys[new].volatile = volatile;
+                    return Ok((KeyId(new), true));
+                }
             };
         }
         Ok((KeyId(key), false))
@@ -1564,5 +1591,30 @@ mod tests {
         assert_eq!(dst.live_bytes(), before_bytes);
         assert_eq!(dst.open(target, &w("A")), Err(Error::NotFound));
         assert_eq!(dst.open(target, &w("B")), Err(Error::NotFound));
+    }
+
+    #[test]
+    fn a_volatile_key_takes_only_volatile_children() {
+        let mut hive = Hive::new();
+        let root = hive.root().unwrap();
+        let (stable, _) = hive.create(root, &w("Stable")).unwrap();
+        let (fleeting, new) = hive.create_with(stable, &w("Fleeting"), true).unwrap();
+        assert!(new);
+        assert_eq!(hive.is_volatile(stable), Ok(false));
+        assert_eq!(hive.is_volatile(fleeting), Ok(true));
+        assert_eq!(
+            hive.create(fleeting, &w("Stays")),
+            Err(Error::ChildMustBeVolatile)
+        );
+        assert_eq!(hive.open(fleeting, &w("Stays")), Err(Error::NotFound));
+        let (child, _) = hive.create_with(fleeting, &w("Also"), true).unwrap();
+        assert_eq!(hive.is_volatile(child), Ok(true));
+        // An existing key is opened as it is, whatever is asked.
+        assert_eq!(
+            hive.create_with(root, &w("Stable"), true),
+            Ok((stable, false))
+        );
+        assert_eq!(hive.create(stable, &w("Fleeting")), Ok((fleeting, false)));
+        assert_eq!(hive.is_volatile(stable), Ok(false));
     }
 }

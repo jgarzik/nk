@@ -706,7 +706,12 @@ fn build(
             .map_err(|_| NO_MEMORY)?;
         }
     }
-    let link = make(hive, system, "CurrentControlSet").map_err(|_| NO_MEMORY)?;
+    // Volatile, as Windows makes it at every boot: never written to the
+    // SYSTEM hive's file.
+    let (link, _) = hive
+        .create_with(system, &wide("CurrentControlSet"), true)
+        .map_err(|_| NO_MEMORY)?;
+    stamp_new(hive, link, now).map_err(|_| NO_MEMORY)?;
     hive.link_to(
         link,
         &wide(&alloc::format!("\\Registry\\Machine\\System\\{set}")),
@@ -888,6 +893,7 @@ fn status(error: Error) -> NTSTATUS {
         Error::Deleted => STATUS_KEY_DELETED,
         Error::HasSubkeys => STATUS_CANNOT_DELETE,
         Error::QuotaExceeded => STATUS_REGISTRY_QUOTA_LIMIT,
+        Error::ChildMustBeVolatile => STATUS_CHILD_MUST_BE_VOLATILE,
     }
 }
 
@@ -1011,6 +1017,11 @@ fn absolute(path: &[u16]) -> Result<(Held, Vec<u16>), NTSTATUS> {
 /// `REG_OPTION_BACKUP_RESTORE` (`winnt.h`): bypass DACL checks for rights
 /// covered by enabled `SeBackupPrivilege` / `SeRestorePrivilege`.
 const REG_OPTION_BACKUP_RESTORE: u32 = 0x0000_0004;
+/// `REG_OPTION_VOLATILE` (`winnt.h`): a new key lives in memory only.
+const REG_OPTION_VOLATILE: u32 = 0x0000_0001;
+/// `REG_OPTION_CREATE_LINK` (`winnt.h`): a new key is a symbolic link,
+/// whose `SymbolicLinkValue` names its target.
+const REG_OPTION_CREATE_LINK: u32 = 0x0000_0002;
 
 /// Parse context passed through [`crate::object::ParseContext::Typed`] into
 /// [`parse_key_typed`].
@@ -2016,9 +2027,16 @@ fn create_below_id(
         None
     };
 
-    let (key, new) = hive.create(parent_key, leaf).map_err(status)?;
+    let (key, new) = hive
+        .create_with(parent_key, leaf, options & REG_OPTION_VOLATILE != 0)
+        .map_err(status)?;
     if new {
-        let classed = hive.set_class(key, class);
+        let linked = if options & REG_OPTION_CREATE_LINK != 0 {
+            hive.set_link(key, true)
+        } else {
+            Ok(())
+        };
+        let classed = linked.and_then(|()| hive.set_class(key, class));
         let secured = classed.and_then(|()| match assigned_bytes.as_deref() {
             Some(bytes) => hive.set_security(key, bytes),
             None => Ok(()),
