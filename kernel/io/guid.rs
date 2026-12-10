@@ -238,7 +238,10 @@ pub(crate) unsafe extern "C" fn IoVolumeDeviceToGuid(
 
 /// [`IoVolumeDeviceToDosName`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-iovolumedevicetodosname):
 /// resolve a volume device object to its MS-DOS drive letter (e.g. `"C:"`) or
-/// volume GUID path in pool memory freed by the caller.
+/// volume GUID path in pool memory freed by the caller. Also exported as
+/// [`RtlVolumeDeviceToDosName`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtlvolumedevicetodosname),
+/// its obsolete name, which Microsoft documents as doing the same
+/// (`filecrypt.sys`).
 ///
 /// # Safety
 /// `volume` is a live `DEVICE_OBJECT`; `dos_name` is writable. At `PASSIVE_LEVEL`.

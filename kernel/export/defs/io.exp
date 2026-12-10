@@ -107,6 +107,7 @@ partial svc NtReadFile => syscall::nt_export::NtReadFile
 partial svc NtWriteFile => syscall::nt_export::NtWriteFile
 impl svc ZwDeviceIoControlFile => syscall::zw_export::ZwDeviceIoControlFile
 impl svc ZwQueryInformationFile => syscall::zw_export::ZwQueryInformationFile
+impl svc NtQueryInformationFile => syscall::nt_export::NtQueryInformationFile
 impl svc ZwSetInformationFile => syscall::zw_export::ZwSetInformationFile
 impl svc ZwQueryDirectoryFile => syscall::zw_export::ZwQueryDirectoryFile
 partial svc ZwLoadDriver => syscall::zw_export::ZwLoadDriver
@@ -213,6 +214,7 @@ impl unsafe IoComputeRedirectionTrustLevel(*mut nk_ntabi::io::IRP, i8, *const nk
 impl unsafe IoRaiseHardError(*mut nk_ntabi::io::IRP, *mut nk_ntabi::io::VPB, *mut nk_ntabi::io::DEVICE_OBJECT) => io::irpinfo::IoRaiseHardError
 impl unsafe IoRaiseInformationalHardError(nk_ntabi::status::NTSTATUS, *const nk_ntabi::io::UNICODE_STRING, *mut crate::kcore::thread::Thread) -> u8 => io::irpinfo::IoRaiseInformationalHardError
 impl unsafe IoVerifyVolume(*mut nk_ntabi::io::DEVICE_OBJECT, u8) -> nk_ntabi::status::NTSTATUS => io::mount::IoVerifyVolume
+impl unsafe RtlVolumeDeviceToDosName(*mut nk_ntabi::io::DEVICE_OBJECT, *mut nk_ntabi::io::UNICODE_STRING) -> nk_ntabi::status::NTSTATUS => io::guid::IoVolumeDeviceToDosName
 impl unsafe IoVolumeDeviceToDosName(*mut nk_ntabi::io::DEVICE_OBJECT, *mut nk_ntabi::io::UNICODE_STRING) -> nk_ntabi::status::NTSTATUS => io::guid::IoVolumeDeviceToDosName
 impl unsafe IoSetIoCompletion(*mut crate::io::completion::IoCompletion, *mut core::ffi::c_void, *mut core::ffi::c_void, nk_ntabi::status::NTSTATUS, usize, u8) -> nk_ntabi::status::NTSTATUS => io::completion::IoSetIoCompletion
 impl unsafe IoSetIoCompletionEx(*mut crate::io::completion::IoCompletion, *mut core::ffi::c_void, *mut core::ffi::c_void, nk_ntabi::status::NTSTATUS, usize, u8, *mut nk_ntabi::io::IO_MINI_COMPLETION_PACKET_USER) -> nk_ntabi::status::NTSTATUS => io::completion::IoSetIoCompletionEx
