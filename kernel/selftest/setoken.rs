@@ -2191,6 +2191,12 @@ static KEY_DACL: [Ace; 2] = [
     (ALLOW, 0, GENERIC_ALL, &SYSTEM),
     (ALLOW, 0, 0x0002_0019, &TEST_USER),
 ];
+/// Key DACL granting SYSTEM all and TEST_USER read plus
+/// `KEY_CREATE_SUB_KEY`, but not `KEY_CREATE_LINK`.
+static LINK_PARENT_DACL: [Ace; 2] = [
+    (ALLOW, 0, GENERIC_ALL, &SYSTEM),
+    (ALLOW, 0, 0x0002_001D, &TEST_USER),
+];
 /// Restrictive DACL granting SYSTEM all and TEST_USER nothing.
 static SYSTEM_ONLY_DACL: [Ace; 1] = [(ALLOW, 0, 0x001F_01FF, &SYSTEM)];
 /// Secure device DACL: SYSTEM gets FILE_ALL; TEST_USER gets FILE_READ_DATA | SYNCHRONIZE.
@@ -2753,7 +2759,9 @@ fn acl_enforcement_on_thread() -> Result<(), &'static str> {
             return Err("se.acl: recreated key inherited stale DACL from deleted slot");
         }
 
-        // Creating a key below another, with the access check forced.
+        // Creating a key below another, with the access check forced. A link
+        // needs `KEY_CREATE_LINK` on the parent as well as `KEY_CREATE_SUB_KEY`
+        // (Windows' `CmpCheckCreateAccess`).
         let create_as = |path: &str, options: u32, force: bool, dacl: &'static [Ace]| {
             let name_w: Vec<u16> = path.encode_utf16().collect();
             let us = UNICODE_STRING {
@@ -2832,6 +2840,13 @@ fn acl_enforcement_on_thread() -> Result<(), &'static str> {
         let (st_no_right, _) = user_creates_below(&KEY_DACL)?;
         if st_no_right != STATUS_ACCESS_DENIED {
             return Err("se.acl: a forced-check create skipped the parent's KEY_CREATE_SUB_KEY");
+        }
+        let (st_plain, st_link) = user_creates_below(&LINK_PARENT_DACL)?;
+        if st_plain != STATUS_SUCCESS {
+            return Err("se.acl: KEY_CREATE_SUB_KEY did not let a user create a subkey");
+        }
+        if st_link != STATUS_ACCESS_DENIED {
+            return Err("se.acl: a user made a link key without KEY_CREATE_LINK");
         }
         // The new key's owner is still checked against the thread's previous
         // mode, as Windows' `RtlpNewSecurityObject` does: a kernel caller

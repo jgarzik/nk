@@ -982,6 +982,7 @@ impl Held {
 const KEY_QUERY_VALUE: u32 = 0x0001;
 const KEY_SET_VALUE: u32 = 0x0002;
 const KEY_CREATE_SUB_KEY: u32 = 0x0004;
+const KEY_CREATE_LINK: u32 = 0x0020;
 const KEY_ENUMERATE_SUB_KEYS: u32 = 0x0008;
 const KEY_NOTIFY: u32 = 0x0010;
 const DELETE: u32 = 0x0001_0000;
@@ -1983,6 +1984,13 @@ fn create_below_id(
         None => (&[][..], trimmed),
     };
     let parent_key = hive.open(start, parent_path).map_err(status)?;
+    // As Windows' `CmpCheckCreateAccess`: the rights asked of the parent,
+    // and no link made by a sandboxed user-mode caller.
+    let link = options & REG_OPTION_CREATE_LINK != 0;
+    let create_rights = KEY_CREATE_SUB_KEY | if link { KEY_CREATE_LINK } else { 0 };
+    if link && mode.is_user() && caller_token.is_some_and(nk_security::token::Token::is_sandboxed) {
+        return Err(STATUS_ACCESS_DENIED);
+    }
     let assigned_bytes = if let Some(tok) = caller_token {
         // Walk up ancestors from `parent_key` to inherit the nearest persisted
         // key SD, as Windows' `CmpAssignSecurityToKcb` does via `SeAssignSecurity`.
@@ -2009,9 +2017,9 @@ fn create_below_id(
                     // closed for UserMode callers (unless SeRestorePrivilege
                     // backup/restore bypass applies).
                     if mode.is_user()
-                        && (backup_restore_rights(options, KEY_CREATE_SUB_KEY, mode, Some(tok))
-                            & KEY_CREATE_SUB_KEY)
-                            == 0
+                        && (backup_restore_rights(options, create_rights, mode, Some(tok))
+                            & create_rights)
+                            != create_rights
                     {
                         return Err(STATUS_ACCESS_DENIED);
                     }
@@ -2026,14 +2034,13 @@ fn create_below_id(
             execute: gm.GenericExecute,
             all: gm.GenericAll,
         };
-        // User-mode subkey creation requires `KEY_CREATE_SUB_KEY` on the
-        // parent key's SD (unless bypassed by `REG_OPTION_BACKUP_RESTORE`
-        // with `SeRestorePrivilege`).
+        // User-mode subkey creation requires `KEY_CREATE_SUB_KEY`, and for a
+        // link also `KEY_CREATE_LINK`, on the parent key's SD (unless
+        // bypassed by `REG_OPTION_BACKUP_RESTORE` with `SeRestorePrivilege`).
         if mode.is_user()
             && let Some(ref pparts) = parent_parts
-            && (backup_restore_rights(options, KEY_CREATE_SUB_KEY, mode, Some(tok))
-                & KEY_CREATE_SUB_KEY)
-                == 0
+            && (backup_restore_rights(options, create_rights, mode, Some(tok)) & create_rights)
+                != create_rights
         {
             let imp_level = (tok.token_type == nk_security::token::TokenType::Impersonation)
                 .then_some(tok.impersonation_level);
@@ -2041,7 +2048,7 @@ fn create_below_id(
                 token: tok,
                 impersonation_level: imp_level,
                 descriptor: pparts,
-                desired: KEY_CREATE_SUB_KEY,
+                desired: create_rights,
                 previously_granted: 0,
                 mapping,
                 kernel_mode: false,
@@ -2085,7 +2092,7 @@ fn create_below_id(
         .create_with(parent_key, leaf, options & REG_OPTION_VOLATILE != 0)
         .map_err(status)?;
     if new {
-        let linked = if options & REG_OPTION_CREATE_LINK != 0 {
+        let linked = if link {
             hive.set_link(key, true)
         } else {
             Ok(())
