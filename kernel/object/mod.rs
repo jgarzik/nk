@@ -1077,14 +1077,7 @@ pub(crate) unsafe fn open_by_name_with_state(
         {
             return Err(STATUS_OBJECT_TYPE_MISMATCH);
         }
-        // As Windows' `ObpLookupObjectName`: a forced access check parses
-        // as `UserMode`, so the parser checks what it creates as well.
-        let parse_mode = if force_access_check {
-            crate::syscall::capture::PreviousMode::User
-        } else {
-            prev_mode
-        };
-        let (parsed, extra_prev, rem) = parser.parse(found, &rest, desired_access, parse_mode)?;
+        let (parsed, extra_prev, rem) = parser.parse(found, &rest, desired_access, prev_mode)?;
         if let Some(expected) = expected_type
             && !core::ptr::eq(parsed.object_type(), expected)
         {
