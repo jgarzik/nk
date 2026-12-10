@@ -1100,6 +1100,16 @@ pub(crate) unsafe extern "C" fn RtlAddAce(
     STATUS_SUCCESS
 }
 
+/// Whether `sid` is an enabled SID of `token` and, for a restricted
+/// token that is not write-restricted, also an enabled restricting SID
+/// (`RtlCheckTokenMembership`'s answer).
+pub(crate) fn token_is_member(token: &nk_security::token::Token, sid: &[u8]) -> bool {
+    token.has_sid(sid, false)
+        && (!token.is_restricted()
+            || token.write_restricted
+            || token.has_restricted_sid(sid, false))
+}
+
 /// [`RtlCheckTokenMembership`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/):
 /// check whether `sid` is enabled in `token_handle` (or the current effective
 /// token when null). NK's SYSTEM token is a member of SYSTEM, Administrators,
@@ -1142,19 +1152,12 @@ pub(crate) unsafe extern "C" fn RtlCheckTokenMembership(
             Ok(r) => r,
             Err(st) => return st,
         };
-        let snap = tok_ref.snapshot();
-        snap.has_sid(sid_slice, false)
-            && (!snap.is_restricted()
-                || snap.write_restricted
-                || snap.has_restricted_sid(sid_slice, false))
+        token_is_member(&tok_ref.snapshot(), sid_slice)
     } else {
         let Some(snap) = token::snapshot_current_effective() else {
             return STATUS_NO_TOKEN;
         };
-        snap.has_sid(sid_slice, false)
-            && (!snap.is_restricted()
-                || snap.write_restricted
-                || snap.has_restricted_sid(sid_slice, false))
+        token_is_member(&snap, sid_slice)
     };
     // SAFETY: per the contract.
     unsafe { is_member.write(u8::from(member)) };

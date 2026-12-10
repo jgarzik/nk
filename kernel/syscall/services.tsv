@@ -172,7 +172,7 @@
 168	NtCreateEnclave	5	yes	9
 169	NtCreateEnlistment	4	yes	8
 170	NtCreateEventPair	0	yes	-
-171	NtCreateIRTimer	0	yes	2
+171	NtCreateIRTimer	0	yes	3
 172	NtCreateIoCompletion	0	yes	4
 173	NtCreateJobObject	0	yes	3
 174	NtCreateJobSet	0	yes	-

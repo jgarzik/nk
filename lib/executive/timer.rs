@@ -74,9 +74,126 @@ pub const fn due_time_allowed(kind: Kind, due_time: i64) -> bool {
     !kind.high_resolution || due_time < 0
 }
 
+/// A kind of interrupt-relative (IR) timer, which `NtCreateIRTimer`'s
+/// caller names by a `ULONG` identifier: the kind's index in [`IR_TIMERS`]
+/// in the low word, and which of its instances in the high word.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct IrTimerKind {
+    pub name: &'static str,
+    /// The service SID a user-mode creator must hold (as a member of its
+    /// token), if any; without one, user mode needs wake-timer access.
+    pub service_sid: Option<&'static str>,
+    /// How many instances the kind has.
+    pub instances: u16,
+}
+
+const fn ir(name: &'static str, service_sid: Option<&'static str>, instances: u16) -> IrTimerKind {
+    IrTimerKind {
+        name,
+        service_sid,
+        instances,
+    }
+}
+
+/// The IR timer kinds of the pinned Windows kernel (`ExpIRTimerDescs`),
+/// in identifier order. Index 0 is not an identifier a creator may use.
+pub const IR_TIMERS: [IrTimerKind; 16] = [
+    ir("Unknown", None, 1),
+    ir("TestIdentifier", None, 1),
+    ir(
+        "BrokerInfrastructure",
+        Some("S-1-5-80-1988685059-1921232356-378231328-2704142597-890457928"),
+        1,
+    ),
+    ir(
+        "TimeBrokerSvc",
+        Some("S-1-5-80-410965207-2550896871-1717734767-2321332215-3755966139"),
+        1,
+    ),
+    ir(
+        "LfSvc",
+        Some("S-1-5-80-3704025948-1094794811-1175534343-2088422159-783153058"),
+        9,
+    ),
+    ir("WinLogon", None, 1),
+    ir(
+        "Power",
+        Some("S-1-5-80-2343416411-2961288913-598565901-392633850-2111459193"),
+        2,
+    ),
+    ir(
+        "SensorService",
+        Some("S-1-5-80-869152694-422618349-3448047118-1397179936-2828741493"),
+        1,
+    ),
+    ir("NtosPo", None, 6),
+    ir("Acpi", None, 1),
+    ir("Button", None, 1),
+    ir("MsGpioClx", None, 2),
+    ir("ButtonConverter", None, 1),
+    ir("MsGpioWin32", None, 2),
+    ir("KNetPwrDepBroker", None, 2),
+    ir("Cmbatt", None, 1),
+];
+
+/// The descriptor user mode is checked against (for access 1, with the
+/// timer type's mapping) for an IR timer kind with no service SID: SYSTEM
+/// and two service SIDs may set wake timers (`ExpCheckWakeTimerAccess`).
+pub const WAKE_TIMER_SDDL: &str = "D:(A;;0x1;;;SY)\
+    (A;;0x1;;;S-1-5-80-3557709225-3446934100-2592608561-3401846376-4273827271)\
+    (A;;0x1;;;S-1-5-80-3704025948-1094794811-1175534343-2088422159-783153058)";
+
+/// An IR timer identifier that names no kind, or an instance past the
+/// kind's count (`STATUS_INVALID_PARAMETER`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct BadIrTimerId;
+
+/// The identifier `id`, read: its kind, and whether its instance is one
+/// the kind has. As Windows' `ExpCheckIRTimerAccess`, an instance equal
+/// to the count passes this first check; such a timer may still be made
+/// only by a holder of the kind's service SID.
+pub fn ir_timer(id: u32) -> Result<(&'static IrTimerKind, bool), BadIrTimerId> {
+    let (index, instance) = ((id & 0xFFFF) as usize, (id >> 16) as u16);
+    if !(1..IR_TIMERS.len()).contains(&index) {
+        return Err(BadIrTimerId);
+    }
+    let kind = &IR_TIMERS[index];
+    if instance > kind.instances {
+        return Err(BadIrTimerId);
+    }
+    Ok((kind, instance < kind.instances))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_ir_timer_id_is_a_kind_and_an_instance() {
+        let (kind, ok) = ir_timer(5).unwrap();
+        assert_eq!((kind.name, kind.service_sid, ok), ("WinLogon", None, true));
+        let (kind, ok) = ir_timer(4 | (8 << 16)).unwrap();
+        assert_eq!((kind.name, ok), ("LfSvc", true));
+        assert!(kind.service_sid.is_some());
+        // The last kind, and its one instance.
+        assert_eq!(
+            ir_timer(15).map(|(k, ok)| (k.name, ok)),
+            Ok(("Cmbatt", true))
+        );
+    }
+
+    #[test]
+    fn an_ir_timer_id_outside_the_table_is_refused() {
+        for id in [0, 16, 0xFFFF, 0x1_0000] {
+            assert_eq!(ir_timer(id), Err(BadIrTimerId), "{id:#x}");
+        }
+        // One past the count is refused; the count itself passes the first
+        // check but is not an instance the kind has.
+        assert_eq!(ir_timer(5 | (2 << 16)), Err(BadIrTimerId));
+        assert_eq!(ir_timer(5 | (1 << 16)).map(|(_, ok)| ok), Ok(false));
+        assert_eq!(ir_timer(8 | (6 << 16)).map(|(_, ok)| ok), Ok(false));
+        assert_eq!(ir_timer(8 | (5 << 16)).map(|(_, ok)| ok), Ok(true));
+    }
 
     #[test]
     fn the_attribute_bits_are_the_headers() {

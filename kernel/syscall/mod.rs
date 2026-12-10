@@ -2517,6 +2517,7 @@ register_services! {
     );
     typed Implemented, NtCreateIRTimer => crate::executive::tp::create_ir_timer, ZwCreateIRTimer(
         timer_handle: UserOut<'_, Handle>,
+        reserved: UserIn<'_, u32>,
         desired_access: u32,
     );
     typed Implemented, NtSetIRTimer => crate::executive::tp::set_ir_timer, ZwSetIRTimer(
@@ -3123,6 +3124,34 @@ pub(crate) fn self_test() -> Result<(), &'static str> {
     }
     if claim_unimplemented_log_slot(unimpl_idx) {
         return Err("unimplemented UserMode service did not suppress duplicate log lines");
+    }
+    // A service's arguments are taken from the slots its callers fill:
+    // `NtCreateIRTimer(TimerHandle, Reserved, DesiredAccess)`, so the
+    // access asked for is the third slot; the second points to the timer's
+    // identifier (WinLogon's, 5).
+    {
+        const TIMER_QUERY_STATE_SYNC: usize = 0x0010_0001;
+        let winlogon_timer: u32 = 5;
+        let mut timer = nk_ntabi::ob::Handle::NULL;
+        let mut args = [0usize; MAX_SYSCALL_ARGS];
+        args[0] = (&raw mut timer).addr();
+        args[1] = (&raw const winlogon_timer).addr();
+        args[2] = TIMER_QUERY_STATE_SYNC;
+        // SAFETY: kernel-mode dispatch; slot 0 is a writable local handle.
+        let st = unsafe { dispatch(u32::from(nr::NtCreateIRTimer), &args) };
+        if st != nk_ntabi::status::STATUS_SUCCESS {
+            return Err("NtCreateIRTimer failed");
+        }
+        let mut basic = [0u8; 56];
+        let mut len = 0u32;
+        // SAFETY: valid kernel buffers.
+        let qst =
+            unsafe { zw::ZwQueryObject(timer, 0, basic.as_mut_ptr().cast(), 56, &raw mut len) };
+        zw::ZwClose(timer);
+        let granted = u32::from_le_bytes([basic[4], basic[5], basic[6], basic[7]]);
+        if qst != nk_ntabi::status::STATUS_SUCCESS || granted as usize != TIMER_QUERY_STATE_SYNC {
+            return Err("NtCreateIRTimer took its access from the wrong argument");
+        }
     }
     capture::self_test()?;
     // Unified `ob::open_by_name` + `ob::check_access` on a boot device's default SD
