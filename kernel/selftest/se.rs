@@ -16,6 +16,7 @@ pub(super) static GROUP: Group = Group {
         "se.capture",
         "se.device",
         "se.token",
+        "se.capture-user-address",
     ],
     run,
     manual: false,
@@ -30,6 +31,43 @@ fn empty_acl(room: usize) -> Vec<u8> {
     acl[0] = nk_security::ACL_REVISION;
     acl[2..4].copy_from_slice(&(room as u16).to_le_bytes());
     acl
+}
+
+/// A kernel-mode caller may hand over a descriptor at a user-mode address
+/// (win32k creates window stations with the descriptor its caller passed,
+/// already probed, and `KernelMode` as the probe mode). Windows reads it
+/// in place; NK copies it with the fault-safe user copy, and the copy is
+/// the descriptor written there.
+fn capture_user_address() -> Result<(), &'static str> {
+    const VA: u64 = crate::memory::user::USER_PROBE_ADDRESS - 6 * crate::memory::PAGE_SIZE as u64;
+    let want = nk_security::sddl::parse("O:SYD:(A;;GA;;;WD)").map_err(|_| "SDDL")?;
+    let frame = crate::memory::OwnedFrame::alloc().ok_or("no frame")?;
+    let mapping = crate::memory::map::KernelMapping::map_fixed_at(
+        VA,
+        frame.pa(),
+        1,
+        nk_memory::pt::Prot::USER_RW,
+    )
+    .map_err(|_| "cannot map a user page")?;
+    let range = crate::memory::user::UserRange::from_allocation(VA, want.len()).ok_or("range")?;
+    crate::memory::user::copy_to_user(range, &want).map_err(|_| "cannot write the page")?;
+    // SAFETY: `Requestor::kernel` names a kernel-mode caller.
+    let rq = unsafe { crate::syscall::capture::Requestor::kernel() };
+    let ptr = core::ptr::with_exposed_provenance::<core::ffi::c_void>(VA as usize);
+    // SAFETY: `ptr` is a mapped, readable user page holding a descriptor.
+    let captured = unsafe { crate::security::capture_sd(ptr, &rq) };
+    drop(mapping);
+    drop(frame);
+    let copies = captured.map_err(|_| "the descriptor was refused")?;
+    let parts = copies.parts();
+    let mut got = alloc::vec![0u8; parts.relative_length()];
+    parts
+        .write_relative(&mut got)
+        .map_err(|_| "cannot rebuild")?;
+    if got != want {
+        return Err("the captured descriptor differs");
+    }
+    Ok(())
 }
 
 /// The table drivers reach through `SeExports` holds real SIDs.
@@ -636,6 +674,7 @@ fn run(r: &mut Report, _: &BootInfo) {
     r.check("se.capture", capture);
     r.check("se.device", device);
     r.check("se.token", token::token_test);
+    r.check("se.capture-user-address", capture_user_address);
 }
 
 /// This file's test groups, in the order they run.

@@ -2024,8 +2024,9 @@ pub(crate) unsafe fn capture_acl(
 /// validating its revision, SIDs, and ACLs.
 ///
 /// # Safety
-/// For `KernelMode`, `descriptor` must point to a valid security descriptor.
-/// For `UserMode`, every pointer is probed and copied fault-safely.
+/// For `KernelMode`, `descriptor` must point to a valid security descriptor;
+/// one at a user-mode address is copied fault-safely without a probe. For
+/// `UserMode`, every pointer is probed and copied fault-safely.
 pub(crate) unsafe fn capture_sd(
     descriptor: *const c_void,
     rq: &crate::syscall::capture::Requestor<'_>,
@@ -2034,7 +2035,11 @@ pub(crate) unsafe fn capture_sd(
     if descriptor.is_null() {
         return Err(STATUS_INVALID_PARAMETER);
     }
-    if !rq.is_user() {
+    // A kernel-mode caller may still pass a descriptor at a user-mode address
+    // (win32k does, after probing it): that one is copied fault-safely, below,
+    // where only the probe depends on `rq`.
+    let in_user_range = (descriptor.addr() as u64) < crate::memory::user::USER_PROBE_ADDRESS;
+    if !rq.is_user() && !in_user_range {
         // SAFETY: kernel-mode contract guarantees `descriptor` points to a readable SD header.
         if !unsafe { known_revision(descriptor.cast()) } {
             return Err(STATUS_UNKNOWN_REVISION);

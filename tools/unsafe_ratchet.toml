@@ -38,9 +38,9 @@ raw_handle_open = 0
 raw_resource_pushlock = 0
 
 [selftest]
-unsafe_stmts = 6163
+unsafe_stmts = 6165
 per_the_contract = 68
-provenance = 96
+provenance = 97
 dot_body = 0
 
 [subsystems.alpc]
