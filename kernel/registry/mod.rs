@@ -2063,7 +2063,10 @@ fn create_below_id(
             token: tok,
             is_directory: true,
             mapping,
-            kernel_mode: mode.is_kernel(),
+            // As Windows' `RtlpNewSecurityObject`: the owner and SACL are
+            // checked by the thread's previous mode, not by `mode`, which
+            // a forced access check makes `UserMode` for a kernel caller.
+            kernel_mode: crate::kcore::thread::previous_mode().is_kernel(),
         }) {
             Ok(bytes) => Some(bytes),
             Err(assign_err) => {
