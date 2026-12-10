@@ -6,6 +6,7 @@ use nk_bootinfo::BootInfo;
 
 pub(super) static GROUP: Group = Group {
     names: &[
+        "ob.memory-events",
         "ob.types",
         "ob.references",
         "ob.references-smp",
@@ -43,7 +44,67 @@ fn counted(r: &mut Report, name: &str, what: &str, result: Result<u32, &'static 
     }
 }
 
+/// The memory notification events Windows' memory manager makes in
+/// `\KernelObjects` (`MiMemoryEventNames`), opened by name as services
+/// and drivers open them, each in the state of a machine with memory and
+/// commit to spare.
+fn memory_events() -> Result<(), &'static str> {
+    use crate::syscall::zw::{ZwOpenEvent, ZwWaitForSingleObject};
+    use nk_ntabi::io::UNICODE_STRING;
+    use nk_ntabi::ob::{Handle, OBJ_KERNEL_HANDLE, OBJECT_ATTRIBUTES};
+    use nk_ntabi::status::STATUS_SUCCESS;
+    const SYNCHRONIZE_QUERY: u32 = 0x0010_0001;
+    for (name, signalled) in [
+        ("LowPagedPoolCondition", false),
+        ("HighPagedPoolCondition", true),
+        ("LowNonPagedPoolCondition", false),
+        ("HighNonPagedPoolCondition", true),
+        ("LowMemoryCondition", false),
+        ("HighMemoryCondition", true),
+        ("LowCommitCondition", true),
+        ("HighCommitCondition", false),
+        ("MaximumCommitCondition", false),
+        ("MemoryErrors", false),
+        ("PhysicalMemoryChange", false),
+    ] {
+        let path: alloc::vec::Vec<u16> = alloc::format!("\\KernelObjects\\{name}")
+            .encode_utf16()
+            .collect();
+        let bytes = u16::try_from(path.len() * 2).map_err(|_| "name too long")?;
+        let text = UNICODE_STRING {
+            Length: bytes,
+            MaximumLength: bytes,
+            Buffer: path.as_ptr().cast_mut(),
+        };
+        let oa = OBJECT_ATTRIBUTES {
+            Length: u32::try_from(size_of::<OBJECT_ATTRIBUTES>()).unwrap_or(u32::MAX),
+            RootDirectory: core::ptr::null_mut(),
+            ObjectName: &raw const text,
+            Attributes: OBJ_KERNEL_HANDLE,
+            SecurityDescriptor: core::ptr::null_mut(),
+            SecurityQualityOfService: core::ptr::null_mut(),
+        };
+        let mut event = Handle::NULL;
+        let now = 0i64;
+        // SAFETY: the attributes, the name and the outputs are locals.
+        let opened = unsafe { ZwOpenEvent(&raw mut event, SYNCHRONIZE_QUERY, &raw const oa) };
+        if opened != STATUS_SUCCESS {
+            kprintln!("selftest: \\KernelObjects\\{name}: {opened:#x}");
+            return Err("a memory notification event is missing");
+        }
+        // SAFETY: a handle just opened; the timeout is a local.
+        let waited = unsafe { ZwWaitForSingleObject(event, 0, &raw const now) };
+        let _ = handle::close(event.as_u64());
+        if (waited == STATUS_SUCCESS) != signalled {
+            kprintln!("selftest: \\KernelObjects\\{name}: wait {waited:#x}");
+            return Err("a memory notification event is in the wrong state");
+        }
+    }
+    Ok(())
+}
+
 fn run(r: &mut Report, _: &BootInfo) {
+    r.check("ob.memory-events", memory_events);
     r.check("ob.types", object::type_test);
     counted(
         r,

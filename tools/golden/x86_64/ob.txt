@@ -1,3 +1,4 @@
+ob.memory-events ok
 ob.types ok
 ob.references ok
 ob.references-smp ok
@@ -19,5 +20,5 @@ ob.signal-wait.full-sem ok
 ob.auth.access-and-assign ok
 ob.partition-type ok
 ob.wait-multiple-abi ok
-ob.reference-by-pointer ok
 ob.audit ok
+ob.reference-by-pointer ok

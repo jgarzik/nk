@@ -269,15 +269,23 @@ pub(crate) fn init() -> Result<(), &'static str> {
         // SAFETY: `body` is a named directory object just inserted under `\FileSystem`.
         unsafe { object::entered(body, parent_dir) };
     }
-    // Standard Windows memory-condition notification events in `\KernelObjects`
-    // (created by `MmInitSystem`; opened by `tcpip.sys` and other kernel drivers).
+    // The memory manager's notification events in `\KernelObjects`, all of
+    // `MiMemoryEventNames` (`MiInitializeMemoryEvents`), opened by name by
+    // `tcpip.sys`, services and `CreateMemoryResourceNotification`. They
+    // stand in the state of a machine with memory and commit to spare, and
+    // no memory errors or hot-added memory.
     for (path, signaled) in [
-        ("\\KernelObjects\\LowMemoryCondition", 0u8),
-        ("\\KernelObjects\\HighMemoryCondition", 1u8),
         ("\\KernelObjects\\LowPagedPoolCondition", 0u8),
         ("\\KernelObjects\\HighPagedPoolCondition", 1u8),
         ("\\KernelObjects\\LowNonPagedPoolCondition", 0u8),
         ("\\KernelObjects\\HighNonPagedPoolCondition", 1u8),
+        ("\\KernelObjects\\LowMemoryCondition", 0u8),
+        ("\\KernelObjects\\HighMemoryCondition", 1u8),
+        ("\\KernelObjects\\LowCommitCondition", 1u8),
+        ("\\KernelObjects\\HighCommitCondition", 0u8),
+        ("\\KernelObjects\\MaximumCommitCondition", 0u8),
+        ("\\KernelObjects\\MemoryErrors", 0u8),
+        ("\\KernelObjects\\PhysicalMemoryChange", 0u8),
     ] {
         let _ = create_event_with_sd_inner(
             None,
