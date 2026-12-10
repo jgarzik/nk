@@ -110,7 +110,10 @@ fn create_file_inner(
         Err(status) => {
             if crate::debug::trace_miss() {
                 let s = alloc::string::String::from_utf16_lossy(&name);
-                kprintln!("file-miss: NtCreateFile({s:?}) -> {status:#x}");
+                kprintln!(
+                    "file-miss: pid={} NtCreateFile({s:?}) -> {status:#x}",
+                    crate::process::process::current_pid()
+                );
             }
             Err(status.into())
         }

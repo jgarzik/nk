@@ -784,6 +784,12 @@ pub(crate) fn create_user_process<'s>(
 
         let child_pid = proc_ref.pid();
         let (child_tid, teb_va) = (process::thread_tid(&th_ref), process::thread_teb(&th_ref));
+        if crate::debug::trace_miss() {
+            crate::debug::print(format_args!(
+                "ps-new: pid={child_pid} caller={} image=\"{image_path}\"\n",
+                process::current_pid()
+            ));
+        }
 
         if let Some((dst, size, ret_len)) = out_client_id
             && !dst.is_null()

@@ -1025,7 +1025,8 @@ pub(crate) unsafe fn open_by_name_with_state(
             Err(st) => {
                 if crate::debug::trace_miss() && prev_mode.is_kernel() {
                     kprintln!(
-                        "ob-miss: open_by_name({:?}) -> {:#x}",
+                        "ob-miss: pid={} open_by_name({:?}) -> {:#x}",
+                        crate::process::process::current_pid(),
                         alloc::string::String::from_utf16_lossy(path),
                         st.cast_unsigned()
                     );

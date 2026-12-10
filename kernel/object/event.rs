@@ -213,7 +213,8 @@ pub(crate) fn open_event(
         Err(status) => {
             if crate::debug::trace_miss() {
                 kprintln!(
-                    "ob-miss: NtOpenEvent(\"{}\") -> {:#x}",
+                    "ob-miss: pid={} NtOpenEvent(\"{}\") -> {:#x}",
+                    crate::process::process::current_pid(),
                     alloc::string::String::from_utf16_lossy(&wide),
                     status.cast_unsigned()
                 );
@@ -629,7 +630,8 @@ pub(crate) fn open_mutant(
         Err(st) => {
             if crate::debug::trace_miss() {
                 kprintln!(
-                    "ob-miss: NtOpenMutant(\"{}\") -> {:#x}",
+                    "ob-miss: pid={} NtOpenMutant(\"{}\") -> {:#x}",
+                    crate::process::process::current_pid(),
                     alloc::string::String::from_utf16_lossy(&wide),
                     st.cast_unsigned()
                 );
@@ -834,7 +836,8 @@ pub(crate) fn open_semaphore(
         Err(st) => {
             if crate::debug::trace_miss() {
                 kprintln!(
-                    "ob-miss: NtOpenSemaphore(\"{}\") -> {:#x}",
+                    "ob-miss: pid={} NtOpenSemaphore(\"{}\") -> {:#x}",
+                    crate::process::process::current_pid(),
                     alloc::string::String::from_utf16_lossy(&wide),
                     st.cast_unsigned()
                 );

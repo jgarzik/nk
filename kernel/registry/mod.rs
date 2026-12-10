@@ -1887,7 +1887,8 @@ fn open_key_core(
         } else {
             let lossy = alloc::string::String::from_utf16_lossy(p);
             crate::debug::print(format_args!(
-                "cm-miss: open \"{lossy}\" desired={desired_access:#x} ({:#x})\n",
+                "cm-miss: pid={} open \"{lossy}\" desired={desired_access:#x} ({:#x})\n",
+                crate::process::process::current_pid(),
                 status.cast_unsigned()
             ));
         }
