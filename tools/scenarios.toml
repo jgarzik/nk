@@ -2325,7 +2325,8 @@ paths = [
 # AHCI + xHCI USB keyboard + e1000 user-mode NAT. Verifies live RAM-disk
 # overlay writes (`X:\nk-witness.txt` -> `C:\nk-witness.txt`), `wpeinit` ->
 # `E1G6032E.sys`, DHCP `10.0.2.15`, `ping 10.0.2.2`, GOP output, and clean
-# `wpeutil shutdown`. Skips cleanly when untouched `boot.wim`+`boot.sdi` are
+# `wpeutil shutdown`. On Setup media the host opens the Shift+F10 prompt and
+# runs the stock `startnet.cmd`. Skips when untouched `boot.wim`+`boot.sdi` are
 # absent unless `NK_REQUIRE_WINPE=1`.
 
 [x86_64-winpe-wim]
@@ -2335,7 +2336,7 @@ kernel = "os"
 tcg_no_smap = true
 expect = "winpe-wim"
 allow_skip = "winpe"
-cmdline = "winpe=1"
+cmdline = "winpe=1 trace=miss"
 smp = 2
 memory = "2560M"
 vga = "std"
@@ -2354,6 +2355,8 @@ paths = [
     "kernel/io/irp.rs",
     "kernel/tracing/trace.rs",
     "kernel/executive/tp.rs",
+    "tools/boot_test.py",
+    "tools/judge.py",
     "tools/winpe.py",
 ]
 

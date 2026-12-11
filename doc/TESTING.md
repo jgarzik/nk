@@ -73,7 +73,15 @@ Each scenario declaratively configures:
   - **Networking (`-netdev stream`):** offline host Python peers (`ndis-echo`, `tcpip-peer`, `winsock-peer`) validating raw Ethernet, ARP/ICMP, and TCP/UDP traffic.
   - **Hotplug, Serial, Display & Input (QMP):** COM2 Unix-socket loopback, QMP xHCI USB keyboard hot-attach/surprise-remove/reattach, and QMP `send-key` + `screendump` calibrated 8×16 glyph verification (`tools/screendump.py`) for interactive `conhost.exe` + `cmd.exe`.
 
+The untouched WinPE WIM scenario supports Windows Setup media. If
+`winpeshl.exe` launches Setup, the harness opens its Shift+F10 diagnostic
+prompt and runs the WIM's stock `startnet.cmd`. On media that starts the
+script itself, the harness waits for the NIC. It verifies the installed
+driver, DHCP and ICMP, a RAM-disk write, and guest power-off.
+[Windows Setup command-line options](https://learn.microsoft.com/windows-hardware/manufacture/desktop/windows-setup-command-line-options?view=windows-10)
+
 ### Hang Detection & Diagnostics
+
 QEMU runs in its own session and is killed on every exit path. Passing runs delete their temporary directory (keep with `KEEP=1`); failing runs preserve `target/qemu/<scenario>/serial.log` and, on timeout, dump every CPU's registers (`hang-registers.txt`) and inject an x86-64 NMI so the kernel prints its live state. If emulated UEFI firmware hangs before `nkload` prints its first line, the harness archives `firmware-hang.*` and retries once; any hang after `nkload` starts is an immediate failure.
 
 Harness knobs: `BOOT_TEST_TIMEOUT`, `QEMU_SMP`, `QEMU_MEM`, `NO_KVM=1`, `JOBS`, `KEEP=1`. Run a single scenario with `python3 tools/boot_test.py <scenario>`.

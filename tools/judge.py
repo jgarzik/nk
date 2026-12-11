@@ -294,6 +294,8 @@ def judge_winpe_wim(
         problems.append("self-test lines emitted during a self-test-free WinPE OS boot")
     if "nkload: WIM ramdisk boot loaded " not in text:
         problems.append("missing nkload WIM ramdisk boot marker")
+    if log.lines.count("NK-OS-BOOT shutdown=2") != 1:
+        problems.append("expected one WinPE WIM guest power-off marker (NK-OS-BOOT shutdown=2)")
     if "io: boot ramdisk created (" not in text:
         problems.append("missing kernel FSCTL_CREATE_RAM_DISK boot ramdisk marker")
     if not any(l.startswith("NK-OS-BOOT started ") for l in log.lines):

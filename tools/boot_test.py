@@ -1922,6 +1922,8 @@ def run_winpe_wim_scenario(name, sc, directory, interactive=False):
 
         serial_path = directory / "serial.log"
         e1g_ready = threading.Event()
+        setup_started = threading.Event()
+        setup_prompt = threading.Event()
         fatal_seen = threading.Event()
         stop_event = threading.Event()
         host_errors = []
@@ -1938,6 +1940,27 @@ def run_winpe_wim_scenario(name, sc, directory, interactive=False):
             )
 
         def reader_fn():
+            setup_pid = None
+
+            def observe(raw_line):
+                nonlocal setup_pid
+                line = raw_line.decode("utf-8", errors="replace").rstrip("\r")
+                if "started (E1G60)" in line:
+                    e1g_ready.set()
+                if "BUGCHECK" in line or "NK-VERIFY" in line or "KERNEL PANIC" in line:
+                    fatal_seen.set()
+                process = re.fullmatch(
+                    r'ps-new: pid=(\d+) caller=(\d+) image="([^"]+)"', line
+                )
+                if process:
+                    pid, caller, image = process.groups()
+                    name = image.rsplit("\\", 1)[-1].lower()
+                    if name == "setup.exe" and setup_pid is None:
+                        setup_pid = pid
+                        setup_started.set()
+                    elif name == "cmd.exe" and caller == setup_pid:
+                        setup_prompt.set()
+
             pending = b""
             with open(serial_path, "wb") as sink:
                 while True:
@@ -1949,17 +1972,9 @@ def run_winpe_wim_scenario(name, sc, directory, interactive=False):
                     pending += chunk
                     while b"\n" in pending:
                         raw_line, pending = pending.split(b"\n", 1)
-                        line = raw_line.decode("utf-8", errors="replace")
-                        if "started (E1G60)" in line:
-                            e1g_ready.set()
-                        if "BUGCHECK" in line or "NK-VERIFY" in line or "KERNEL PANIC" in line:
-                            fatal_seen.set()
+                        observe(raw_line)
                 if pending:
-                    line = pending.decode("utf-8", errors="replace")
-                    if "started (E1G60)" in line:
-                        e1g_ready.set()
-                    if "BUGCHECK" in line or "NK-VERIFY" in line or "KERNEL PANIC" in line:
-                        fatal_seen.set()
+                    observe(pending)
 
         reader = threading.Thread(target=reader_fn, daemon=True)
         reader.start()
@@ -1968,19 +1983,59 @@ def run_winpe_wim_scenario(name, sc, directory, interactive=False):
         boot_timeout = int(max(TIMEOUT, 150) * tcg_scale)
         deadline = time.monotonic() + boot_timeout
         timed_out = 0
-        while not e1g_ready.is_set() and not fatal_seen.is_set():
-            if proc.poll() is not None:
-                break
+
+        def guest_alive():
+            return proc.poll() is None and not fatal_seen.is_set()
+
+        def sleep_while_alive(seconds):
+            end = time.monotonic() + seconds * tcg_scale
+            while time.monotonic() < end and guest_alive():
+                time.sleep(min(0.25, max(0.0, end - time.monotonic())))
+            return guest_alive()
+
+        # Setup media opens setup.exe once SystemDrive expands. Use Setup's
+        # diagnostic prompt to run the same stock script as the default shell.
+        while (guest_alive() and time.monotonic() < deadline
+               and not (setup_started.is_set() or e1g_ready.is_set())):
+            time.sleep(0.25)
+        if setup_started.is_set() and guest_alive():
+            try:
+                session = QmpSession(directory, stop_event=stop_event)
+                try:
+                    while not setup_prompt.is_set() and guest_alive():
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            break
+                        session.execute("send-key", {
+                            "keys": [{"type": "qcode", "data": key} for key in ("shift", "f10")],
+                            "hold-time": 100,
+                        })
+                        setup_prompt.wait(min(4.0 * tcg_scale, remaining))
+                    if not setup_prompt.is_set():
+                        host_errors.append("Windows Setup did not open its Shift+F10 command prompt")
+                    else:
+                        # cmd.exe creation precedes conhost drawing its banner
+                        # and prompt. Wait for both rows before typing.
+                        prompt_ppm = directory / "frame_winpe_setup_prompt.ppm"
+                        while guest_alive() and time.monotonic() < deadline:
+                            session.execute("screendump", {"filename": str(prompt_ppm.resolve())})
+                            lines = screendump.decode_console_lines(*screendump.read_ppm(prompt_ppm))
+                            if sum(bool(line.strip()) for line in lines) >= 2:
+                                _qmp_type_ascii(session, "X:\\Windows\\System32\\startnet.cmd\n")
+                                break
+                            time.sleep(0.5)
+                        else:
+                            host_errors.append("Windows Setup command prompt did not become visible")
+                finally:
+                    session.close()
+            except (OSError, RuntimeError, ValueError) as exc:
+                host_errors.append(f"QMP Windows Setup prompt failed: {exc}")
+
+        while not e1g_ready.is_set() and guest_alive():
             if time.monotonic() >= deadline:
                 timed_out = boot_timeout
                 break
             time.sleep(0.25)
-
-        def sleep_while_alive(seconds):
-            end = time.monotonic() + seconds * tcg_scale
-            while time.monotonic() < end and proc.poll() is None and not fatal_seen.is_set():
-                time.sleep(min(0.25, max(0.0, end - time.monotonic())))
-            return proc.poll() is None and not fatal_seen.is_set()
 
         nonce = secrets.token_hex(4).upper()
         frame_ppm = directory / "frame_winpe_wim.ppm"
@@ -2009,6 +2064,7 @@ def run_winpe_wim_scenario(name, sc, directory, interactive=False):
                         while proc.poll() is None and time.monotonic() < shut_deadline:
                             time.sleep(0.25)
                     if proc.poll() is None:
+                        host_errors.append("WinPE WIM did not power off after wpeutil shutdown")
                         try:
                             session.execute("quit")
                         except (OSError, RuntimeError, ValueError):
@@ -2017,6 +2073,8 @@ def run_winpe_wim_scenario(name, sc, directory, interactive=False):
                             proc.wait(timeout=5)
                         except subprocess.TimeoutExpired:
                             pass
+                    elif proc.returncode != 0:
+                        host_errors.append(f"WinPE WIM QEMU exited with status {proc.returncode}")
                 finally:
                     session.close()
             except Exception as exc:
