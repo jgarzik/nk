@@ -24,6 +24,9 @@ pub(crate) const CALLOUT_THREAD: u32 = 1;
 /// Callout 2 (`PsW32CalloutGlobalAtomTable`): query the current window
 /// station's `RTL_ATOM_TABLE` handle (`params: *mut *mut c_void`).
 pub(crate) const CALLOUT_GLOBAL_ATOM_TABLE: u32 = 2;
+/// Callout `0x20`: error reporting starts for a
+/// process; the parameter is the `EPROCESS` itself.
+const CALLOUT_WER_START: u32 = 0x20;
 
 /// Parameter block for [`CALLOUT_PROCESS`].
 #[repr(C)]
@@ -103,28 +106,37 @@ pub(crate) fn clear_for_test() {
 
 /// Invoke the registered Win32k callout dispatcher if one is established,
 /// pinning the current [`super::session::SessionRef`] across the callout and
-/// releasing it via an SEH undo guard on exception unwind.
+/// releasing it via an SEH undo guard on exception unwind. Without a
+/// dispatcher there is nothing to tell, and the answer is success.
 ///
 /// # Safety
 /// `params` must match the parameter layout expected for `callout_type`.
 pub(crate) unsafe fn invoke_callout(callout_type: u32, params: *mut c_void) -> NTSTATUS {
+    // SAFETY: forwarded caller contract.
+    unsafe { try_invoke_callout(callout_type, params) }.unwrap_or(STATUS_SUCCESS)
+}
+
+/// As [`invoke_callout`], but `None` when no dispatcher is established for
+/// the current session (none registered, or `win32k.sys` not mapped in it).
+///
+/// # Safety
+/// `params` must match the parameter layout expected for `callout_type`.
+unsafe fn try_invoke_callout(callout_type: u32, params: *mut c_void) -> Option<NTSTATUS> {
     let raw = current_callout_ptr();
     if raw.is_null() {
-        return STATUS_SUCCESS;
+        return None;
     }
     let sess_slot: Option<super::session::SessionRef> =
         if crate::memory::session::is_session_address(raw.addr() as u64) {
-            let Some(sess) = super::session::current_session_ref() else {
-                return STATUS_SUCCESS;
-            };
+            let sess = super::session::current_session_ref()?;
             if !crate::loader::is_session_image_mapped("win32k.sys", sess.session_id) {
-                return STATUS_SUCCESS;
+                return None;
             }
             Some(sess)
         } else {
             None
         };
-    crate::kcore::seh::drop_on_unwind(sess_slot, |_| {
+    Some(crate::kcore::seh::drop_on_unwind(sess_slot, |_| {
         // SAFETY: `raw` is a registered `Win32CalloutFn`; any `SessionRef` pin
         // is owned by `drop_on_unwind` across the callout.
         let ret = unsafe {
@@ -140,7 +152,32 @@ pub(crate) unsafe fn invoke_callout(callout_type: u32, params: *mut c_void) -> N
         )]
         let status = ret as NTSTATUS;
         status
-    })
+    }))
+}
+
+/// `NtSetSystemInformation(SystemWin32WerStartCallout)`: tell the Win32
+/// subsystem of `process`'s session that error reporting is starting for
+/// `process` (`PsInvokeWin32Callout(0x20, process)`, run in
+/// that session). A process in no session has no one to tell: success. A
+/// session without a Win32 subsystem answers `STATUS_INVALID_PARAMETER`, as
+/// Windows' empty callback block does.
+pub(crate) fn wer_start(process: &super::process::Process) -> NTSTATUS {
+    let Some(session) = process.session_id_opt() else {
+        return STATUS_SUCCESS;
+    };
+    if super::session::current_session_id() != Some(session) {
+        // Windows attaches to the target's session to call its Win32
+        // subsystem; NK cannot yet run code attached to another session.
+        if crate::debug::trace_miss() {
+            crate::debug::print(format_args!(
+                "ex: WER start callout for a process in session {session}, not the caller's\n"
+            ));
+        }
+        return STATUS_NOT_IMPLEMENTED;
+    }
+    let target = core::ptr::from_ref(process).cast_mut().cast();
+    // SAFETY: `CALLOUT_WER_START` takes the `EPROCESS` itself as its parameter.
+    unsafe { try_invoke_callout(CALLOUT_WER_START, target) }.unwrap_or(STATUS_INVALID_PARAMETER)
 }
 
 /// Convert the current thread (and its owning process, if not yet converted)

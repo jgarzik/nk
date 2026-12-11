@@ -174,6 +174,8 @@ pub mod field {
     pub const DISABLE_PAGE_FAULT_CLUSTERING: Field<ETHREAD, u8> = Field::at(0x51D);
     /// `ETHREAD.IoBoostCount`: current I/O priority boost nesting count.
     pub const IO_BOOST_COUNT: Field<ETHREAD, AtomicU32> = Field::at(0x550);
+    /// `ETHREAD.IoQoSBoostCount`: current I/O quality-of-service boost nesting count.
+    pub const IO_QOS_BOOST_COUNT: Field<ETHREAD, AtomicU32> = Field::at(0x554);
     /// `ETHREAD.ActivityId`: pointer to the active ETW/I/O activity GUID, or null.
     pub const ACTIVITY_ID: Field<ETHREAD, AtomicPtr<c_void>> = Field::at(0x5A0);
     /// `ETHREAD.Silo`: attached silo pointer or `silo::THREAD_NOT_ATTACHED`.
@@ -190,6 +192,8 @@ pub const CACHE_MANAGER_ACTIVE: usize = field::CACHE_MANAGER_ACTIVE.offset();
 pub const DISABLE_PAGE_FAULT_CLUSTERING: usize = field::DISABLE_PAGE_FAULT_CLUSTERING.offset();
 /// `ETHREAD.IoBoostCount` byte offset.
 pub const IO_BOOST_COUNT: usize = field::IO_BOOST_COUNT.offset();
+/// `ETHREAD.IoQoSBoostCount` byte offset.
+pub const IO_QOS_BOOST_COUNT: usize = field::IO_QOS_BOOST_COUNT.offset();
 /// `ETHREAD.ActivityId` byte offset.
 pub const ACTIVITY_ID: usize = field::ACTIVITY_ID.offset();
 /// `KTHREAD.InitialStack` byte offset.

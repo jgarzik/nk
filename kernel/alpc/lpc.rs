@@ -297,6 +297,7 @@ pub(crate) fn listen_port<'s>(
             )?;
             record_delivered_sender(
                 port_id,
+                msg.source_port,
                 msg.id.0,
                 msg.client_pid,
                 msg.client_tid,

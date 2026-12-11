@@ -1,0 +1,18 @@
+[package]
+name = "bootset"
+description = "Print the boot-start drivers nkload reads from a SYSTEM hive"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "bootset"
+path = "main.rs"
+
+[dependencies]
+nk-registry = { path = "../../lib/registry" }
+
+[lints]
+workspace = true

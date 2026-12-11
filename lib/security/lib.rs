@@ -132,6 +132,8 @@ pub enum AclError {
     InvalidAcl,
     /// `STATUS_ALLOTTED_SPACE_EXCEEDED`
     NoRoom,
+    /// `STATUS_INVALID_PARAMETER`
+    InvalidParameter,
 }
 
 /// An ACL's size and entry count, if its header is sound and it fits in
@@ -203,30 +205,56 @@ pub fn add_access_allowed_ex(
 /// `SYSTEM_PROCESS_TRUST_LABEL_ACE_TYPE` (`winnt.h`).
 pub const SYSTEM_PROCESS_TRUST_LABEL_ACE: u8 = 0x14;
 
+/// Whether `sid` (a valid SID) is a process trust label,
+/// `S-1-19-<type>-<level>`, as Windows' `RtlIsValidProcessTrustLabelSid`
+/// has it: two subauthorities, and a level only with a type.
+pub fn is_process_trust_label_sid(sid: &[u8]) -> bool {
+    let sub = |i: usize| {
+        sid.get(8 + 4 * i..12 + 4 * i)
+            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    };
+    sid.len() >= 16
+        && sid[0] == 1
+        && sid[1] == 2
+        && sid[2..8] == [0, 0, 0, 0, 0, 19]
+        && (sub(0) != Some(0) || sub(1) == Some(0))
+}
+
 /// Append a `SYSTEM_PROCESS_TRUST_LABEL_ACE` entry to `acl`
-/// (`RtlAddProcessTrustLabelAce`).
+/// (`RtlAddProcessTrustLabelAce`), refusing in the pinned kernel's order:
+/// a list that is not one, an ACE type other than the trust label's, a
+/// SID that is not one, one that is not a trust label, a revision past
+/// 4, ACE flags that do not exist, generic or reserved access bits, and
+/// a list with no room.
 pub fn add_process_trust_label_ace(
     acl: &mut [u8],
     revision: u32,
-    ace_flags: u8,
+    ace_flags: u32,
     sid: &[u8],
+    ace_type: u8,
     mask: u32,
 ) -> Result<(), AclError> {
+    let (size, count) = acl_header(acl).ok_or(AclError::InvalidAcl)?;
+    if ace_type != SYSTEM_PROCESS_TRUST_LABEL_ACE {
+        return Err(AclError::InvalidParameter);
+    }
     let sid_len = valid_sid(sid).ok_or(AclError::InvalidSid)?;
-    if acl.first().is_none_or(|&r| r > ACL_REVISION4)
-        || revision < u32::from(ACL_REVISION)
-        || revision > u32::from(ACL_REVISION4)
-    {
+    if !is_process_trust_label_sid(&sid[..sid_len]) {
+        return Err(AclError::InvalidParameter);
+    }
+    if acl[0] > ACL_REVISION4 || revision > u32::from(ACL_REVISION4) {
         return Err(AclError::RevisionMismatch);
     }
-    let (size, count) = acl_header(acl).ok_or(AclError::InvalidAcl)?;
+    if ace_flags & !0x1F != 0 || mask & 0xFF00_0000 != 0 {
+        return Err(AclError::InvalidParameter);
+    }
     let at = acl_used(acl).ok_or(AclError::InvalidAcl)?;
     let entry = 8 + sid_len;
     if at + entry > size {
         return Err(AclError::NoRoom);
     }
     acl[at] = SYSTEM_PROCESS_TRUST_LABEL_ACE;
-    acl[at + 1] = ace_flags;
+    acl[at + 1] = ace_flags as u8;
     acl[at + 2..at + 4].copy_from_slice(&(entry as u16).to_le_bytes());
     acl[at + 4..at + 8].copy_from_slice(&mask.to_le_bytes());
     acl[at + 8..at + entry].copy_from_slice(&sid[..sid_len]);
@@ -1009,36 +1037,81 @@ mod tests {
         assert!(!valid_relative_sd(&buf[..buf.len() - 4], 0));
     }
 
+    fn trust_sid(level: u32, kind: u32) -> Vec<u8> {
+        let mut sid = vec![1u8, 2, 0, 0, 0, 0, 0, 19];
+        sid.extend_from_slice(&level.to_le_bytes());
+        sid.extend_from_slice(&kind.to_le_bytes());
+        sid
+    }
+
     #[test]
     fn process_trust_label_ace_appends_and_validates() {
         // S-1-19-512-4096 (protected process light / Windows trust label SID).
-        let mut sid = vec![1u8, 2, 0, 0, 0, 0, 0, 19];
-        sid.extend_from_slice(&512u32.to_le_bytes());
-        sid.extend_from_slice(&4096u32.to_le_bytes());
-        let mut acl = empty_acl(64);
-        add_process_trust_label_ace(&mut acl, u32::from(ACL_REVISION), 0x02, &sid, 0x0002_0000)
-            .unwrap();
+        let sid = trust_sid(512, 4096);
+        let t = SYSTEM_PROCESS_TRUST_LABEL_ACE;
+        let rev = u32::from(ACL_REVISION);
+        let mut acl = empty_acl(128);
+        add_process_trust_label_ace(&mut acl, rev, 0x02, &sid, t, 0x0002_0000).unwrap();
         assert_eq!(acl[4..6], 1u16.to_le_bytes());
         assert_eq!(acl[8], SYSTEM_PROCESS_TRUST_LABEL_ACE);
         assert_eq!(acl[9], 0x02);
         assert_eq!(acl[10..12], ((8 + sid.len()) as u16).to_le_bytes());
         assert_eq!(acl[12..16], 0x0002_0000u32.to_le_bytes());
         assert_eq!(&acl[16..16 + sid.len()], sid.as_slice());
+        // Any revision up to 4 is taken; the list keeps the higher.
+        add_process_trust_label_ace(&mut acl, 1, 0, &sid, t, 0).unwrap();
+        assert_eq!(acl[0], ACL_REVISION);
+        // S-1-19-0-0 (no trust) is a trust label too.
+        add_process_trust_label_ace(&mut acl, rev, 0, &trust_sid(0, 0), t, 0).unwrap();
+    }
 
-        // Error paths: bad revision, invalid SID, insufficient room.
+    #[test]
+    fn process_trust_label_ace_refuses_as_windows_does() {
+        let sid = trust_sid(512, 4096);
+        let t = SYSTEM_PROCESS_TRUST_LABEL_ACE;
+        let rev = u32::from(ACL_REVISION);
+        let mut acl = empty_acl(64);
+        let add = |acl: &mut [u8], rev, flags, sid: &[u8], kind, mask| {
+            add_process_trust_label_ace(acl, rev, flags, sid, kind, mask)
+        };
         let mut small = empty_acl(12);
+        assert_eq!(add(&mut small, rev, 0, &sid, t, 0), Err(AclError::NoRoom));
         assert_eq!(
-            add_process_trust_label_ace(&mut small, u32::from(ACL_REVISION), 0, &sid, 0),
-            Err(AclError::NoRoom)
-        );
-        assert_eq!(
-            add_process_trust_label_ace(&mut acl, 1, 0, &sid, 0),
+            add(&mut acl, 5, 0, &sid, t, 0),
             Err(AclError::RevisionMismatch)
         );
         assert_eq!(
-            add_process_trust_label_ace(&mut acl, u32::from(ACL_REVISION), 0, &[0, 0], 0),
+            add(&mut acl, rev, 0, &[0, 0], t, 0),
             Err(AclError::InvalidSid)
         );
+        // Only the trust label type, a trust label SID, the ACE flags
+        // that exist, and a mask with no generic bits.
+        assert_eq!(
+            add(&mut acl, rev, 0, &sid, 0x11, 0),
+            Err(AclError::InvalidParameter)
+        );
+        assert_eq!(
+            add(&mut acl, rev, 0, &system(), t, 0),
+            Err(AclError::InvalidParameter)
+        );
+        assert_eq!(
+            add(&mut acl, rev, 0, &trust_sid(0, 1), t, 0),
+            Err(AclError::InvalidParameter)
+        );
+        assert_eq!(
+            add(&mut acl, rev, 0x20, &sid, t, 0),
+            Err(AclError::InvalidParameter)
+        );
+        assert_eq!(
+            add(&mut acl, rev, 0, &sid, t, 0x1000_0000),
+            Err(AclError::InvalidParameter)
+        );
+        // A list that is not one is refused before anything else.
+        assert_eq!(
+            add(&mut [0u8; 4], rev, 0, &sid, 0x11, 0),
+            Err(AclError::InvalidAcl)
+        );
+        assert_eq!(acl[4..6], 0u16.to_le_bytes());
     }
 
     #[test]
@@ -1047,8 +1120,15 @@ mod tests {
             .expect("sample SDDL parses");
         let base_parts = parse_relative(&base_sd).expect("parsed SDDL parts");
         let mut sacl = empty_acl(64);
-        add_process_trust_label_ace(&mut sacl, u32::from(ACL_REVISION), 0, &system(), 0x0001)
-            .expect("trust label ACE");
+        add_process_trust_label_ace(
+            &mut sacl,
+            u32::from(ACL_REVISION),
+            0,
+            &trust_sid(512, 4096),
+            SYSTEM_PROCESS_TRUST_LABEL_ACE,
+            0x0001,
+        )
+        .expect("trust label ACE");
         let full_parts = Parts {
             control: base_parts.control | SE_SACL_PRESENT,
             owner: base_parts.owner,

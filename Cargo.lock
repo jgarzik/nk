@@ -3,6 +3,13 @@
 version = 4
 
 [[package]]
+name = "bootset"
+version = "0.10.0"
+dependencies = [
+ "nk-registry",
+]
+
+[[package]]
 name = "nk-acpi"
 version = "0.10.0"
 

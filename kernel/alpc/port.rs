@@ -235,7 +235,8 @@ fn create_port_core(
             Err(st) => {
                 if crate::debug::trace_miss() {
                     kprintln!(
-                        "alpc-miss: create(\"{}\") -> {:#x}",
+                        "alpc-miss: pid={} create(\"{}\") -> {:#x}",
+                        crate::process::process::current_pid(),
                         alloc::string::String::from_utf16_lossy(&name),
                         st.cast_unsigned()
                     );
@@ -356,7 +357,8 @@ pub(super) fn connect_core(
             Err(st) => {
                 if crate::debug::trace_miss() {
                     kprintln!(
-                        "alpc-miss: connect(\"{}\") -> {:#x}",
+                        "alpc-miss: pid={} connect(\"{}\") -> {:#x}",
+                        crate::process::process::current_pid(),
                         alloc::string::String::from_utf16_lossy(name),
                         st.cast_unsigned()
                     );

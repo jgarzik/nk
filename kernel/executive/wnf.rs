@@ -11,7 +11,6 @@
 #![allow(non_snake_case)]
 
 use crate::executive::pushlock::PushLock;
-use crate::kcore::wait;
 use crate::memory::pool;
 use crate::object::object::ObRef;
 use crate::registry;
@@ -143,8 +142,7 @@ static NEXT_WNF_SEQ: AtomicU64 = AtomicU64::new(1);
 
 fn signal_events(events: &[ObRef<KEVENT>]) {
     for ev in events {
-        // SAFETY: `ev` is a live referenced `EVENT_TYPE` whose body is `KEVENT`.
-        unsafe { wait::set_event_raw(ev.as_ptr(), 0) };
+        crate::object::event::signal_event_ref(ev);
     }
 }
 
@@ -340,8 +338,7 @@ pub(crate) fn on_process_exit(pid: u64) {
             let Some(ev) = next_ev else {
                 break;
             };
-            // SAFETY: `ev` is a live referenced `EVENT_TYPE` whose body is `KEVENT`.
-            unsafe { wait::set_event_raw(ev.as_ptr(), 0) };
+            crate::object::event::signal_event_ref(&ev);
         }
     }
 }

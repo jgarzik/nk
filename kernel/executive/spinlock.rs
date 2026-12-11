@@ -213,6 +213,26 @@ pub(crate) unsafe extern "C" fn ExAcquireSpinLockExclusiveAtDpcLevel(lock: *mut 
     enter_exclusive(unsafe { &*lock });
 }
 
+/// `ExTryAcquireSpinLockExclusiveAtDpcLevel` (declared in the WDK's
+/// `wdm.h`): take `lock` exclusive only if it is wholly free, without
+/// waiting (`iorate.sys`, `rdyboost.sys`). Returns nonzero if taken. The
+/// pinned kernel claims the word with one compare-exchange from zero, so a
+/// reader, a writer or a waiting writer's contention mark all make it fail.
+///
+/// # Safety
+/// `lock` points to a live `EX_SPIN_LOCK`; the caller is at
+/// `DISPATCH_LEVEL`.
+pub(crate) unsafe extern "C" fn ExTryAcquireSpinLockExclusiveAtDpcLevel(
+    lock: *mut EX_SPIN_LOCK,
+) -> u32 {
+    // SAFETY: per the contract.
+    let word = unsafe { &*lock };
+    u32::from(
+        word.compare_exchange(0, spinlock::EXCLUSIVE, Ordering::Acquire, Ordering::Relaxed)
+            .is_ok(),
+    )
+}
+
 /// [`ExReleaseSpinLockExclusiveFromDpcLevel`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exreleasespinlockexclusivefromdpclevel).
 ///
 /// # Safety

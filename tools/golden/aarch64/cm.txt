@@ -14,6 +14,7 @@ cm.table.roots ok
 cm.table.raise ok
 cm.namespace ok
 cm.control-set ok
+cm.volatile-link ok
 cm.hive.values ok
 cm.hive.names ok
 cm.hive.refused ok

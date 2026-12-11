@@ -16,6 +16,7 @@ pub(super) static GROUP: Group = Group {
         "se.capture",
         "se.device",
         "se.token",
+        "se.capture-user-address",
     ],
     run,
     manual: false,
@@ -30,6 +31,56 @@ fn empty_acl(room: usize) -> Vec<u8> {
     acl[0] = nk_security::ACL_REVISION;
     acl[2..4].copy_from_slice(&(room as u16).to_le_bytes());
     acl
+}
+
+/// A kernel-mode caller may hand over a descriptor at a user-mode address
+/// (win32k creates window stations with the descriptor its caller passed,
+/// already probed, and `KernelMode` as the probe mode). Windows reads it
+/// in place; NK copies it with the fault-safe user copy, and the copy is
+/// the descriptor written there.
+fn capture_user_address() -> Result<(), &'static str> {
+    const VA: u64 = crate::memory::user::USER_PROBE_ADDRESS - 6 * crate::memory::PAGE_SIZE as u64;
+    let want = nk_security::sddl::parse("O:SYD:(A;;GA;;;WD)").map_err(|_| "SDDL")?;
+    let frame = crate::memory::OwnedFrame::alloc().ok_or("no frame")?;
+    let mapping = crate::memory::map::KernelMapping::map_fixed_at(
+        VA,
+        frame.pa(),
+        1,
+        nk_memory::pt::Prot::USER_RW,
+    )
+    .map_err(|_| "cannot map a user page")?;
+    let range = crate::memory::user::UserRange::from_allocation(VA, want.len()).ok_or("range")?;
+    crate::memory::user::copy_to_user(range, &want).map_err(|_| "cannot write the page")?;
+    // SAFETY: `Requestor::kernel` names a kernel-mode caller.
+    let rq = unsafe { crate::syscall::capture::Requestor::kernel() };
+    let ptr = core::ptr::with_exposed_provenance::<core::ffi::c_void>(VA as usize);
+    // SAFETY: `ptr` is a mapped, readable user page holding a descriptor.
+    let captured = unsafe { crate::security::capture_sd(ptr, &rq) };
+    // The exports that take a driver's descriptor copy it the same way;
+    // asking for the owner alone gives the owner alone.
+    // SAFETY: as above.
+    let owner_only = unsafe {
+        crate::security::Copies::try_of_selected(
+            ptr.cast(),
+            nk_security::OWNER_SECURITY_INFORMATION,
+        )
+    };
+    drop(mapping);
+    drop(frame);
+    let owner_only = owner_only.map_err(|_| "the owner was refused")?;
+    if owner_only.parts().owner().is_none() || owner_only.parts().dacl().is_some() {
+        return Err("selecting the owner did not give the owner alone");
+    }
+    let copies = captured.map_err(|_| "the descriptor was refused")?;
+    let parts = copies.parts();
+    let mut got = alloc::vec![0u8; parts.relative_length()];
+    parts
+        .write_relative(&mut got)
+        .map_err(|_| "cannot rebuild")?;
+    if got != want {
+        return Err("the captured descriptor differs");
+    }
+    Ok(())
 }
 
 /// The table drivers reach through `SeExports` holds real SIDs.
@@ -135,17 +186,25 @@ fn well_known() -> Result<(), &'static str> {
         if token::SeSetSessionIdTokenWithLinked(core::ptr::null_mut(), 1) == 0 {
             return Err("SeSetSessionIdTokenWithLinked accepted null token");
         }
+        // As partmgr.sys and volmgr.sys call it: the trust label type and
+        // SID, and the access mask after them.
+        let mut trust_sid = [1u8, 2, 0, 0, 0, 0, 0, 19, 0, 2, 0, 0, 0, 0x10, 0, 0];
+        let trust = trust_sid.as_mut_ptr().cast();
+        let label = nk_security::SYSTEM_PROCESS_TRUST_LABEL_ACE;
+        let rev = u32::from(nk_security::ACL_REVISION);
         let mut trust_acl = empty_acl(ACL_ROOM);
-        if RtlAddProcessTrustLabelAce(
-            trust_acl.as_mut_ptr(),
-            u32::from(nk_security::ACL_REVISION),
-            0,
-            sys_sid,
-            0x0002_0000,
-        ) != 0
-            || trust_acl[8] != nk_security::SYSTEM_PROCESS_TRUST_LABEL_ACE
+        let added =
+            RtlAddProcessTrustLabelAce(trust_acl.as_mut_ptr(), rev, 0, trust, label, 0x0002_0000);
+        if added != 0 || trust_acl[8] != label || trust_acl[12..16] != 0x0002_0000u32.to_le_bytes()
         {
             return Err("RtlAddProcessTrustLabelAce did not append trust label ACE");
+        }
+        if RtlAddProcessTrustLabelAce(trust_acl.as_mut_ptr(), rev, 0, sys_sid, label, 1)
+            != nk_ntabi::status::STATUS_INVALID_PARAMETER
+            || RtlAddProcessTrustLabelAce(trust_acl.as_mut_ptr(), rev, 0, trust, 0x11, 1)
+                != nk_ntabi::status::STATUS_INVALID_PARAMETER
+        {
+            return Err("RtlAddProcessTrustLabelAce took a SID or type that is not a trust label");
         }
         if crate::rtl::RtlMapSecurityErrorToNtStatus(0x8009_030Cu32 as i32) != 0xC000_006Du32 as i32
         {
@@ -628,6 +687,7 @@ fn run(r: &mut Report, _: &BootInfo) {
     r.check("se.capture", capture);
     r.check("se.device", device);
     r.check("se.token", token::token_test);
+    r.check("se.capture-user-address", capture_user_address);
 }
 
 /// This file's test groups, in the order they run.

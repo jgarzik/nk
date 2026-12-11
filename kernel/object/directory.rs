@@ -114,6 +114,14 @@ pub(crate) fn create_directory_object(
             let (held, existed) = match made {
                 Ok(made) => made,
                 Err(status) => {
+                    if crate::debug::trace_miss() {
+                        kprintln!(
+                            "ob-miss: pid={} NtCreateDirectoryObject(\"{}\", root={root:p}) -> {:#x}",
+                            crate::process::process::current_pid(),
+                            alloc::string::String::from_utf16_lossy(&name),
+                            status.cast_unsigned()
+                        );
+                    }
                     directory_handle.write(Handle::NULL).ok();
                     return Err(status.into());
                 }
@@ -301,7 +309,8 @@ pub(crate) fn open_directory_object(
         Err(st) => {
             if crate::debug::trace_miss() {
                 kprintln!(
-                    "ob-miss: NtOpenDirectoryObject(\"{}\") -> {:#x}",
+                    "ob-miss: pid={} NtOpenDirectoryObject(\"{}\") -> {:#x}",
+                    crate::process::process::current_pid(),
                     alloc::string::String::from_utf16_lossy(&name),
                     st.cast_unsigned()
                 );
@@ -351,7 +360,8 @@ pub(crate) fn open_symbolic_link_object(
         Err(st) => {
             if crate::debug::trace_miss() {
                 kprintln!(
-                    "ob-miss: NtOpenSymbolicLinkObject(\"{}\") -> {:#x}",
+                    "ob-miss: pid={} NtOpenSymbolicLinkObject(\"{}\") -> {:#x}",
+                    crate::process::process::current_pid(),
                     alloc::string::String::from_utf16_lossy(&name),
                     st.cast_unsigned()
                 );
@@ -566,7 +576,8 @@ pub(crate) fn create_symbolic_link_object(
         Err(st) => {
             if crate::debug::trace_miss() {
                 kprintln!(
-                    "ob-miss: NtCreateSymbolicLinkObject(name={:?}, target={:?}, attrs={:#x}) -> {:#x}",
+                    "ob-miss: pid={} NtCreateSymbolicLinkObject(name={:?}, target={:?}, attrs={:#x}) -> {:#x}",
+                    crate::process::process::current_pid(),
                     alloc::string::String::from_utf16_lossy(&name),
                     alloc::string::String::from_utf16_lossy(&target),
                     oa.attributes(),

@@ -242,6 +242,33 @@ fn start_service_list(services: &[(String, u32)], boot: bool) -> Result<(), &'st
     Ok(())
 }
 
+/// The SID Windows' `IopCreateUmdfDirectory` grants, with SYSTEM, full
+/// access to `\UMDFCommunicationPorts` (a service SID, `S-1-5-80-...`).
+const UMDF_PORTS_SDDL: &str = "D:(A;CI;GA;;;SY)\
+    (A;CI;GA;;;S-1-5-80-2652678385-582572993-1835434367-1344795993-749280709)";
+
+/// Make `\UMDFCommunicationPorts`, as Windows' `IopCreateUmdfDirectory`
+/// does from `IopCreateRootDirectories` before any driver starts: a
+/// permanent directory whose DACL is [`UMDF_PORTS_SDDL`], created as a
+/// kernel-mode `NtCreateDirectoryObject` so its owner and group are
+/// assigned as for any other kernel creation. `services.exe` makes
+/// `\UMDFCommunicationPorts\WUDF` in it and exits if it cannot.
+fn create_umdf_directory() -> Result<(), &'static str> {
+    const FAILED: &str = "the UMDF ports directory could not be made";
+    let explicit = nk_security::sddl::parse(UMDF_PORTS_SDDL)
+        .ok()
+        .and_then(|bytes| crate::security::Copies::from_relative(&bytes))
+        .ok_or(FAILED)?;
+    let path: Vec<u16> = "\\UMDFCommunicationPorts".encode_utf16().collect();
+    crate::object::create_kernel_directory(&path, &explicit).map_err(|st| {
+        kprintln!(
+            "io: \\UMDFCommunicationPorts not made: {:#010x}",
+            st.cast_unsigned()
+        );
+        FAILED
+    })
+}
+
 /// Start the drivers the registry says start at boot: `Start` 0 (boot)
 /// and 1 (system), in the order `cm::boot_start` gives.
 ///
@@ -252,6 +279,7 @@ fn start_service_list(services: &[(String, u32)], boot: bool) -> Result<(), &'st
 /// including `DriverStore\FileRepository\...`). Legacy `\NK\drivers` images
 /// keep the single-pass boot order before any volume is mounted.
 pub(crate) fn start_boot_services(info: &nk_bootinfo::BootInfo) -> Result<(), &'static str> {
+    create_umdf_directory()?;
     if info.is_flat() {
         let phase0 = registry::boot_start_phase(0)?;
         start_service_list(&phase0, true)?;

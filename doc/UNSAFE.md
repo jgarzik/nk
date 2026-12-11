@@ -44,7 +44,12 @@ points to the design document that holds the mechanism.
      never `&T` over driver-writable memory. Generated export thunks arm
      SMAP/PAN on entry (`arch::smap_enter` / `arch::smap_exit`, SMAP Stage 2)
      except for explicit `leaf` CRT/RTL routines, and assert declared WDK IRQL
-     ceilings under `selftest`.
+     ceilings under `selftest`. A driver may hand a `KernelMode` request a
+     pointer into user space that it has already probed, as Windows allows,
+     so captures copy any user-range address with the fault-safe user copy
+     whatever the mode (`copy_from_caller_raw`, `security::capture_sd`,
+     `security::Copies::try_of_selected`);
+     the mode decides only whether to probe.
    - **Interior (`CONSTRUCTED`):** invariants hold by type construction;
      ordinary safe Rust. Interior code calls interior functions, never
      `syscall::nt::*` / `syscall::zw::*` or separated export shims.

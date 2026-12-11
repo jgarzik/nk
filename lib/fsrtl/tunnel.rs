@@ -5,7 +5,9 @@
 //!
 //! An entry is keyed by its directory and one of its names, the short
 //! or the long as the file system says when it adds it, compared
-//! without regard to case. Adding replaces the entry with the same key
+//! without regard to case or, when the file system asks
+//! (`FsRtlAddToTunnelCacheEx` / `FsRtlFindInTunnelCacheEx`, flag bit 0),
+//! also matching case. Adding replaces the entry with the same key
 //! and dates the new one with the system time. Every addition and
 //! look-up first prunes: the oldest entries go while they are older than
 //! the maximum age (or dated after now, the clock having gone back),
@@ -64,11 +66,21 @@ impl Limits {
     }
 }
 
-fn same_name(a: &[u16], b: &[u16]) -> bool {
+/// How names are compared.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Case {
+    /// Without regard to case.
+    Ignore,
+    /// Equal without regard to case, and then equal in case too.
+    Match,
+}
+
+fn same_name(a: &[u16], b: &[u16], case: Case) -> bool {
     a.len() == b.len()
         && a.iter()
             .zip(b)
             .all(|(&x, &y)| upcase_char(x) == upcase_char(y))
+        && (case == Case::Ignore || a == b)
 }
 
 /// One directory's or volume's cache, oldest entry first.
@@ -103,12 +115,12 @@ impl Tunnel {
 
     /// `FsRtlAddToTunnelCache`. Without memory for the entry nothing is
     /// added, as on Windows.
-    pub fn add(&mut self, entry: Entry, now: i64, limits: Limits) {
+    pub fn add(&mut self, entry: Entry, now: i64, limits: Limits, case: Case) {
         if limits.off() {
             return;
         }
         self.entries
-            .retain(|e| !(e.directory == entry.directory && same_name(e.key(), entry.key())));
+            .retain(|e| !(e.directory == entry.directory && same_name(e.key(), entry.key(), case)));
         if self.entries.try_reserve(1).is_ok() {
             self.entries.push(Entry { time: now, ..entry });
         }
@@ -123,6 +135,7 @@ impl Tunnel {
         name: &[u16],
         now: i64,
         limits: Limits,
+        case: Case,
     ) -> Option<&Entry> {
         if limits.off() {
             return None;
@@ -130,7 +143,7 @@ impl Tunnel {
         self.prune(now, limits);
         self.entries
             .iter()
-            .find(|e| e.directory == directory && same_name(e.key(), name))
+            .find(|e| e.directory == directory && same_name(e.key(), name, case))
     }
 
     /// `FsRtlDeleteKeyFromTunnelCache`: forget every entry of
@@ -174,35 +187,67 @@ mod tests {
             entry(7, "LONGFI~1.TXT", "Long File.txt", false),
             0,
             limits(),
+            Case::Ignore,
         );
-        assert!(t.find(7, &w("long FILE.TXT"), SECOND, limits()).is_some());
-        assert!(t.find(7, &w("LONGFI~1.TXT"), SECOND, limits()).is_none());
-        assert!(t.find(8, &w("Long File.txt"), SECOND, limits()).is_none());
+        assert!(
+            t.find(7, &w("long FILE.TXT"), SECOND, limits(), Case::Ignore)
+                .is_some()
+        );
+        assert!(
+            t.find(7, &w("LONGFI~1.TXT"), SECOND, limits(), Case::Ignore)
+                .is_none()
+        );
+        assert!(
+            t.find(8, &w("Long File.txt"), SECOND, limits(), Case::Ignore)
+                .is_none()
+        );
         // Found again: a look-up keeps the entry.
-        assert!(t.find(7, &w("Long File.txt"), SECOND, limits()).is_some());
+        assert!(
+            t.find(7, &w("Long File.txt"), SECOND, limits(), Case::Ignore)
+                .is_some()
+        );
     }
 
     #[test]
     fn the_same_key_replaces() {
         let mut t = Tunnel::default();
-        t.add(entry(1, "A", "x", true), 0, limits());
+        t.add(entry(1, "A", "x", true), 0, limits(), Case::Ignore);
         let mut again = entry(1, "a", "y", true);
         again.data = std::vec![9];
-        t.add(again, SECOND, limits());
+        t.add(again, SECOND, limits(), Case::Ignore);
         assert_eq!(t.len(), 1);
-        assert_eq!(t.find(1, &w("A"), SECOND, limits()).unwrap().data, [9]);
+        assert_eq!(
+            t.find(1, &w("A"), SECOND, limits(), Case::Ignore)
+                .unwrap()
+                .data,
+            [9]
+        );
     }
 
     #[test]
     fn old_entries_go() {
         let mut t = Tunnel::default();
-        t.add(entry(1, "A", "a", true), 0, limits());
-        assert!(t.find(1, &w("A"), 15 * SECOND, limits()).is_some());
-        assert!(t.find(1, &w("A"), 15 * SECOND + 1, limits()).is_none());
+        t.add(entry(1, "A", "a", true), 0, limits(), Case::Ignore);
+        assert!(
+            t.find(1, &w("A"), 15 * SECOND, limits(), Case::Ignore)
+                .is_some()
+        );
+        assert!(
+            t.find(1, &w("A"), 15 * SECOND + 1, limits(), Case::Ignore)
+                .is_none()
+        );
         assert!(t.is_empty());
         // An entry from the future goes too.
-        t.add(entry(1, "B", "b", true), 10 * SECOND, limits());
-        assert!(t.find(1, &w("B"), 5 * SECOND, limits()).is_none());
+        t.add(
+            entry(1, "B", "b", true),
+            10 * SECOND,
+            limits(),
+            Case::Ignore,
+        );
+        assert!(
+            t.find(1, &w("B"), 5 * SECOND, limits(), Case::Ignore)
+                .is_none()
+        );
     }
 
     #[test]
@@ -210,29 +255,59 @@ mod tests {
         let few = Limits::from_registry(15, 2);
         let mut t = Tunnel::default();
         for (i, n) in ["A", "B", "C"].iter().enumerate() {
-            t.add(entry(1, n, n, true), i as i64, few);
+            t.add(entry(1, n, n, true), i as i64, few, Case::Ignore);
         }
         assert_eq!(t.len(), 2);
-        assert!(t.find(1, &w("A"), 3, few).is_none());
-        assert!(t.find(1, &w("C"), 3, few).is_some());
+        assert!(t.find(1, &w("A"), 3, few, Case::Ignore).is_none());
+        assert!(t.find(1, &w("C"), 3, few, Case::Ignore).is_some());
     }
 
     #[test]
     fn delete_key_forgets_a_directory() {
         let mut t = Tunnel::default();
-        t.add(entry(1, "A", "a", true), 0, limits());
-        t.add(entry(2, "B", "b", true), 0, limits());
+        t.add(entry(1, "A", "a", true), 0, limits(), Case::Ignore);
+        t.add(entry(2, "B", "b", true), 0, limits(), Case::Ignore);
         t.delete_key(1, limits());
         assert_eq!(t.len(), 1);
-        assert!(t.find(2, &w("B"), 0, limits()).is_some());
+        assert!(t.find(2, &w("B"), 0, limits(), Case::Ignore).is_some());
     }
 
     #[test]
     fn age_zero_turns_it_off() {
         let off = Limits::from_registry(0, 256);
         let mut t = Tunnel::default();
-        t.add(entry(1, "A", "a", true), 0, off);
+        t.add(entry(1, "A", "a", true), 0, off, Case::Ignore);
         assert!(t.is_empty());
-        assert!(t.find(1, &w("A"), 0, off).is_none());
+        assert!(t.find(1, &w("A"), 0, off, Case::Ignore).is_none());
+    }
+
+    #[test]
+    fn matching_case_finds_only_the_exact_name() {
+        let mut t = Tunnel::default();
+        t.add(entry(1, "A", "Name.txt", false), 0, limits(), Case::Ignore);
+        assert!(
+            t.find(1, &w("NAME.TXT"), 0, limits(), Case::Match)
+                .is_none()
+        );
+        assert!(
+            t.find(1, &w("Name.txt"), 0, limits(), Case::Match)
+                .is_some()
+        );
+        assert!(
+            t.find(1, &w("NAME.TXT"), 0, limits(), Case::Ignore)
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn matching_case_replaces_only_the_exact_name() {
+        let mut t = Tunnel::default();
+        t.add(entry(1, "A", "Name.txt", false), 0, limits(), Case::Ignore);
+        t.add(entry(1, "B", "NAME.TXT", false), 0, limits(), Case::Match);
+        assert_eq!(t.len(), 2);
+        t.add(entry(1, "C", "NAME.TXT", false), 0, limits(), Case::Match);
+        assert_eq!(t.len(), 2);
+        let found = t.find(1, &w("NAME.TXT"), 0, limits(), Case::Match).unwrap();
+        assert_eq!(found.short, w("C"));
     }
 }

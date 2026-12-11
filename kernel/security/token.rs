@@ -2012,8 +2012,9 @@ pub(crate) unsafe extern "C" fn SeTokenImpersonationLevel(token: *mut DriverToke
 }
 
 /// [`RtlIsSandboxedToken`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtlissandboxedtoken):
-/// report whether the subject's token is a sandboxed (AppContainer/LowBox or
-/// restricted) token. Returns `0` for `KernelMode` and standard tokens.
+/// whether the subject's token is sandboxed ([`Token::is_sandboxed`]).
+/// A null `subject_context` means the calling thread's subject, as on
+/// Windows. Returns `0` for `KernelMode`.
 ///
 /// # Safety
 /// `subject_context` is null or a valid `SECURITY_SUBJECT_CONTEXT`.
@@ -2022,14 +2023,17 @@ pub(crate) unsafe extern "C" fn RtlIsSandboxedToken(
     subject_context: *const SECURITY_SUBJECT_CONTEXT,
     access_mode: i8,
 ) -> u8 {
-    if access_mode == nk_ntabi::io::KERNEL_MODE || subject_context.is_null() {
+    if access_mode == nk_ntabi::io::KERNEL_MODE {
         return 0;
     }
-    // SAFETY: per the contract, `subject_context` is a captured subject context.
+    if subject_context.is_null() {
+        return u8::from(snapshot_current_effective().is_some_and(|tok| tok.is_sandboxed()));
+    }
+    // SAFETY: the caller passes a captured subject context (`# Safety`).
     let Some(tb) = (unsafe { effective_body(subject_context) }) else {
         return 0;
     };
-    u8::from(tb.token().is_restricted())
+    u8::from(tb.token().is_sandboxed())
 }
 
 /// [`SeLocateProcessImageName`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-selocateprocessimagename):

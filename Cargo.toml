@@ -1,9 +1,9 @@
 [workspace]
 resolver = "2"
-members = ["lib/pe", "lib/pdb", "lib/unwind", "lib/oracle", "lib/kcore", "lib/selftest", "lib/bootinfo", "lib/acpi", "lib/hal", "lib/memory", "lib/ntabi", "lib/pod", "lib/rtl", "lib/security", "lib/registry", "lib/object", "lib/executive", "lib/tracing", "lib/process", "lib/hwerror", "lib/pnp", "lib/power", "lib/disk", "lib/fsrtl", "lib/io", "lib/nls", "lib/apiset", "lib/alpc", "lib/transaction", "lib/wim", "lib/export", "tools/peinfo", "tools/pdbinfo", "boot", "kernel", "user/nkt", "user/nkwin", "user/nkws", "user/nkgui", "user/nkcon", "lib/cache"]
+members = ["lib/pe", "lib/pdb", "lib/unwind", "lib/oracle", "lib/kcore", "lib/selftest", "lib/bootinfo", "lib/acpi", "lib/hal", "lib/memory", "lib/ntabi", "lib/pod", "lib/rtl", "lib/security", "lib/registry", "lib/object", "lib/executive", "lib/tracing", "lib/process", "lib/hwerror", "lib/pnp", "lib/power", "lib/disk", "lib/fsrtl", "lib/io", "lib/nls", "lib/apiset", "lib/alpc", "lib/transaction", "lib/wim", "lib/export", "tools/peinfo", "tools/pdbinfo", "tools/bootset", "boot", "kernel", "user/nkt", "user/nkwin", "user/nkws", "user/nkgui", "user/nkcon", "lib/cache"]
 # Bare `cargo test` / `cargo clippy` cover the host-testable crates. The
 # loader and kernel only build for the UEFI targets: use the Makefile.
-default-members = ["lib/pe", "lib/pdb", "lib/unwind", "lib/oracle", "lib/kcore", "lib/selftest", "lib/bootinfo", "lib/acpi", "lib/hal", "lib/memory", "lib/ntabi", "lib/pod", "lib/rtl", "lib/security", "lib/registry", "lib/object", "lib/executive", "lib/tracing", "lib/process", "lib/hwerror", "lib/pnp", "lib/power", "lib/disk", "lib/fsrtl", "lib/io", "lib/nls", "lib/apiset", "lib/alpc", "lib/transaction", "lib/wim", "lib/export", "tools/peinfo", "tools/pdbinfo", "boot", "kernel", "lib/cache"]
+default-members = ["lib/pe", "lib/pdb", "lib/unwind", "lib/oracle", "lib/kcore", "lib/selftest", "lib/bootinfo", "lib/acpi", "lib/hal", "lib/memory", "lib/ntabi", "lib/pod", "lib/rtl", "lib/security", "lib/registry", "lib/object", "lib/executive", "lib/tracing", "lib/process", "lib/hwerror", "lib/pnp", "lib/power", "lib/disk", "lib/fsrtl", "lib/io", "lib/nls", "lib/apiset", "lib/alpc", "lib/transaction", "lib/wim", "lib/export", "tools/peinfo", "tools/pdbinfo", "tools/bootset", "boot", "kernel", "lib/cache"]
 
 [workspace.package]
 version = "0.10.0"

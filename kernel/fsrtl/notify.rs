@@ -66,6 +66,9 @@ struct NotifyChange {
     traverse_callback: *mut c_void,
     filter_callback: *mut c_void,
     cleanup_seen: bool,
+    /// The directory is being deleted (`FsRtlNotifyFilterChangeDirectoryLite`
+    /// with no IRP): a new IRP on the watch fails with `STATUS_DELETE_PENDING`.
+    deleted: bool,
 }
 
 // ATOMIC(stat): monotonic directory-notify watch ID generator
@@ -460,6 +463,12 @@ unsafe fn remove_entry(node: *mut NotifyChange) {
 /// # Safety
 /// `sync` is writable.
 pub(crate) unsafe extern "C" fn FsRtlNotifyInitializeSync(sync: *mut *mut c_void) {
+    // SAFETY: `sync` is a writable caller output pointer.
+    unsafe { sync.write_unaligned(new_sync()) };
+}
+
+/// A new, unheld `REAL_NOTIFY_SYNC`; null without memory.
+fn new_sync() -> *mut c_void {
     let object = pool::PoolBlock::try_alloc(size_of::<Sync>(), TAG)
         .map_or(core::ptr::null_mut(), |b| b.into_raw().cast::<Sync>());
     if !object.is_null() {
@@ -473,8 +482,7 @@ pub(crate) unsafe extern "C" fn FsRtlNotifyInitializeSync(sync: *mut *mut c_void
         // SAFETY: `object` is a freshly allocated, unshared `Sync` pool block.
         unsafe { (*object).count = 0 };
     }
-    // SAFETY: `sync` is a writable caller output pointer.
-    unsafe { sync.write_unaligned(object.cast()) };
+    object.cast()
 }
 
 /// [`FsRtlNotifyUninitializeSync`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtlnotifyuninitializesync):
@@ -525,6 +533,7 @@ pub(crate) unsafe extern "C" fn FsRtlNotifyFullChangeDirectory(
             traverse_callback,
             subject_context,
             core::ptr::null_mut(),
+            STATUS_SUCCESS,
         );
     }
 }
@@ -547,27 +556,26 @@ unsafe fn notify_filter_change_directory(
     traverse_callback: *mut c_void,
     subject_context: *mut c_void,
     filter_callback: *mut c_void,
+    refuse: NTSTATUS,
 ) {
-    if notify_sync.is_null() || notify_list.is_null() {
-        if !notify_irp.is_null() {
-            // SAFETY: `notify_irp` is a live IRP exclusively owned by caller.
-            unsafe {
-                (*notify_irp).IoStatus = IO_STATUS_BLOCK {
-                    Status: STATUS_INVALID_PARAMETER,
-                    Information: 0,
-                };
-            }
-            // SAFETY: `notify_irp` is exclusively owned by caller for completion.
-            unsafe { irp::complete(notify_irp, 1) };
-        }
-        return;
-    }
-
-    // SAFETY: caller's `full_directory_name` is readable before acquiring lock.
-    let dir_name = unsafe { read_unicode(full_directory_name) };
+    let refuse = if notify_sync.is_null() || notify_list.is_null() {
+        STATUS_INVALID_PARAMETER
+    } else {
+        refuse
+    };
     let mut immediate: Option<NotifyCompletion> = None;
-
-    {
+    if refuse != STATUS_SUCCESS {
+        if notify_irp.is_null() {
+            return;
+        }
+        immediate = Some(NotifyCompletion {
+            irp: notify_irp,
+            status: refuse,
+            information: 0,
+        });
+    } else {
+        // SAFETY: caller's `full_directory_name` is readable before acquiring lock.
+        let dir_name = unsafe { read_unicode(full_directory_name) };
         // SAFETY: `notify_sync` is an initialized `REAL_NOTIFY_SYNC`.
         let _sync = unsafe { NotifySyncGuard::acquire(notify_sync) };
 
@@ -580,6 +588,12 @@ unsafe fn notify_filter_change_directory(
                     immediate = Some(NotifyCompletion {
                         irp: notify_irp,
                         status: STATUS_NOTIFY_CLEANUP,
+                        information: 0,
+                    });
+                } else if node.deleted {
+                    immediate = Some(NotifyCompletion {
+                        irp: notify_irp,
+                        status: STATUS_DELETE_PENDING,
                         information: 0,
                     });
                 } else if node.buffer.has_pending() {
@@ -665,6 +679,7 @@ unsafe fn notify_filter_change_directory(
                 traverse_callback,
                 filter_callback,
                 cleanup_seen: false,
+                deleted: false,
             });
             // SAFETY: `notify_irp` is a live IRP owned by caller.
             if unsafe { arm_notify_irp(watch_id, notify_irp) } {
@@ -730,93 +745,141 @@ pub(crate) unsafe extern "C" fn FsRtlNotifyFilterChangeDirectory(
             traverse_callback,
             subject_context,
             filter_callback,
+            STATUS_SUCCESS,
         );
     }
 }
 
-/// `FsRtlNotifyFilterChangeDirectoryLite` (9 args, used by Win10 `ntfs.sys` for
-/// lightweight / extended directory change notifications and dismount flush).
+/// The `REAL_NOTIFY_SYNC` in a Lite routine's `NotifySync` variable.
+/// Unlike the documented routines, the Lite ones take the address of the
+/// file system's `PNOTIFY_SYNC` and make the sync on first use, as Windows'
+/// `FsRtlNotifyFilterChangeDirectoryLite` does (a new sync, then a
+/// compare-and-swap into the caller's variable). Null without memory.
+fn lite_sync(slot: &AtomicPtr<c_void>) -> *mut c_void {
+    let current = slot.load(Ordering::Acquire);
+    if !current.is_null() {
+        return current;
+    }
+    let fresh = new_sync();
+    if fresh.is_null() {
+        return fresh;
+    }
+    match slot.compare_exchange(
+        core::ptr::null_mut(),
+        fresh,
+        Ordering::AcqRel,
+        Ordering::Acquire,
+    ) {
+        Ok(_) => fresh,
+        Err(winner) => {
+            // SAFETY: `fresh` came from `new_sync`, was never published, and is unheld.
+            unsafe { super::free_pool(fresh.cast()) };
+            winner
+        }
+    }
+}
+
+/// `FsRtlNotifyFilterChangeDirectoryLite` (undocumented; Win10 `ntfs.sys`):
+/// the Lite form of [`FsRtlNotifyFilterChangeDirectory`], whose
+/// `notify_list` belongs to one directory. Its arguments, as the pinned
+/// kernel reads them:
+/// - `notify_sync`: the address of the file system's `PNOTIFY_SYNC`
+///   ([`lite_sync`])
+/// - `flags`: bit 0 watch the tree; bit 1 ignore the buffer; bit 2
+///   extended (`FILE_NOTIFY_EXTENDED_INFORMATION`) records, which NK does
+///   not make (`STATUS_NOT_SUPPORTED`)
+/// - `completion_filter`; then `notify_irp`, `traverse_callback`,
+///   `subject_context`, `filter_callback`
+///
+/// No IRP means the directory is being deleted (Windows'
+/// `FsRtlCheckNotifyForDeleteLite`): every watch on the list is marked, and
+/// its pending and later IRPs complete with `STATUS_DELETE_PENDING`. The
+/// watches stay on the list until cleanup.
 ///
 /// # Safety
-/// Caller supplies valid `notify_sync`, `notify_list`, and optional `notify_irp`.
+/// `notify_sync` is the address of a pointer-aligned `PNOTIFY_SYNC` that
+/// only `FsRtlNotify*` routines write; `notify_list` is the file system's;
+/// `notify_irp` is null or a directory-control IRP the caller owns.
 #[allow(clippy::too_many_arguments)]
 pub(crate) unsafe extern "C" fn FsRtlNotifyFilterChangeDirectoryLite(
-    notify_sync: *mut c_void,
+    notify_sync: *mut *mut c_void,
     notify_list: *mut LIST_ENTRY,
     fs_context: *mut c_void,
-    full_directory_name: *const UNICODE_STRING,
+    flags: u32,
     completion_filter: u32,
     notify_irp: *mut IRP,
-    filter_callback: *mut c_void,
+    traverse_callback: *mut c_void,
     subject_context: *mut c_void,
-    _filter_context: *mut c_void,
+    filter_callback: *mut c_void,
 ) {
+    const LITE_WATCH_TREE: u32 = 1;
+    const LITE_IGNORE_BUFFER: u32 = 2;
+    const LITE_EXTENDED: u32 = 4;
     if notify_sync.is_null() || notify_list.is_null() {
         return;
     }
-    // When `ntfs.sys` calls with `fs_context == null && notify_irp == null`,
-    // complete all watches on `notify_list` with `STATUS_NOTIFY_CLEANUP` (volume dismount).
-    if fs_context.is_null() && notify_irp.is_null() {
-        let mut to_complete = Vec::new();
+    // SAFETY: `notify_sync` is a pointer-aligned variable only these routines write.
+    let sync = lite_sync(unsafe { AtomicPtr::from_ptr(notify_sync) });
+    if notify_irp.is_null() {
+        if sync.is_null() {
+            return;
+        }
+        let mut deleted = Vec::new();
         {
-            // SAFETY: `notify_sync` is initialized.
-            let _sync = unsafe { NotifySyncGuard::acquire(notify_sync) };
-            // SAFETY: holding `notify_sync` and `notify_list` is a valid `LIST_ENTRY` head.
+            // SAFETY: `sync` is an initialized `REAL_NOTIFY_SYNC`.
+            let _sync = unsafe { NotifySyncGuard::acquire(sync) };
+            // SAFETY: holding `sync`; `notify_list` is a valid head of NK watches.
             let mut cur = unsafe { (*notify_list).Flink };
             while !cur.is_null() && cur != notify_list {
-                let node_ptr = cur.cast::<NotifyChange>();
-                let (next, watch_id) = {
-                    // SAFETY: `cur` is a live `NotifyChange` node on `notify_list` under `notify_sync`.
-                    let node = unsafe { &*node_ptr };
-                    (node.list_entry.Flink, node.watch_id)
-                };
-                for irp_ptr in drain_watch_irps(watch_id) {
-                    to_complete.push(NotifyCompletion {
-                        irp: irp_ptr,
-                        status: STATUS_NOTIFY_CLEANUP,
+                // SAFETY: `cur` is a live `NotifyChange` on `notify_list` under `sync`.
+                let node = unsafe { &mut *cur.cast::<NotifyChange>() };
+                node.deleted = true;
+                deleted.extend(drain_watch_irps(node.watch_id).into_iter().map(|irp| {
+                    NotifyCompletion {
+                        irp,
+                        status: STATUS_DELETE_PENDING,
                         information: 0,
-                    });
-                }
-                // SAFETY: holding `notify_sync`; `node_ptr` is currently linked in `notify_list`.
-                unsafe { remove_entry(node_ptr) };
-                // SAFETY: `node_ptr` was allocated via `Box::into_raw` and is now unlinked.
-                drop(unsafe { Box::from_raw(node_ptr) });
-                cur = next;
+                    }
+                }));
+                cur = node.list_entry.Flink;
             }
         }
-        // SAFETY: claimed IRPs.
-        unsafe { complete_all(to_complete) };
+        // SAFETY: IRPs claimed from their watches.
+        unsafe { complete_all(deleted) };
         return;
     }
-
-    // Standard lite watch: delegate to `FsRtlNotifyFilterChangeDirectory` (with `watch_tree`
-    // derived from `SL_WATCH_TREE = 0x01` in `notify_irp`'s current stack location).
-    let watch_tree = if !notify_irp.is_null() {
-        // SAFETY: `notify_irp` is a non-null live IRP.
-        let loc = unsafe { (*notify_irp).CurrentStackLocation };
-        if !loc.is_null() {
-            // SAFETY: `loc` is the non-null current `IO_STACK_LOCATION` of `notify_irp`.
-            u8::from((unsafe { (*loc).Flags } & 0x01) != 0)
-        } else {
-            0
-        }
+    // SAFETY: `notify_irp` is a non-null IRP the caller owns.
+    let file = unsafe { crate::io::irp::DrvIrp::from_driver(notify_irp) }
+        .current_location()
+        .map_or(core::ptr::null_mut(), |loc| loc.file_object());
+    // SAFETY: a directory-control IRP's file object is live while the IRP is.
+    let cleaned_up = !file.is_null()
+        && unsafe { (*file).Flags.load(Ordering::Acquire) } & nk_ntabi::io::FO_CLEANUP_COMPLETE
+            != 0;
+    let refuse = if sync.is_null() {
+        STATUS_INSUFFICIENT_RESOURCES
+    } else if flags & LITE_EXTENDED != 0 {
+        STATUS_NOT_SUPPORTED
+    } else if cleaned_up {
+        STATUS_NOTIFY_CLEANUP
     } else {
-        0
+        STATUS_SUCCESS
     };
-    // SAFETY: per caller contract.
+    // SAFETY: per caller contract; a Lite watch has no directory name.
     unsafe {
         notify_filter_change_directory(
-            notify_sync,
+            sync,
             notify_list,
             fs_context,
-            full_directory_name,
-            watch_tree,
-            0,
+            core::ptr::null(),
+            u8::from(flags & LITE_WATCH_TREE != 0),
+            u8::from(flags & LITE_IGNORE_BUFFER != 0),
             completion_filter,
             notify_irp,
-            core::ptr::null_mut(),
+            traverse_callback,
             subject_context,
             filter_callback,
+            refuse,
         );
     }
 }
@@ -850,6 +913,7 @@ pub(crate) unsafe extern "C" fn FsRtlNotifyFullReportChange(
             action,
             target_context,
             core::ptr::null_mut(),
+            None,
         );
     }
 }
@@ -871,6 +935,7 @@ unsafe fn notify_filter_report_change(
     action: u32,
     target_context: *mut c_void,
     filter_context: *mut c_void,
+    lite: Option<bool>,
 ) {
     if notify_sync.is_null() || notify_list.is_null() {
         return;
@@ -936,7 +1001,19 @@ unsafe fn notify_filter_report_change(
                     if !node.cleanup_seen
                         && (filter_match == 0 || (node.completion_filter & filter_match) != 0)
                     {
-                        let rel = if node.full_dir_name.is_empty() && !g.target.is_empty() {
+                        let rel = if let Some(direct) = lite {
+                            // A Lite list is one directory's: the record names
+                            // the target (and `:stream`), and a change below a
+                            // child reaches only a watch of the tree.
+                            (direct || node.watch_tree).then(|| {
+                                let mut rel = g.target.clone();
+                                if !g.stream.is_empty() {
+                                    rel.push(u16::from(b':'));
+                                    rel.extend_from_slice(&g.stream);
+                                }
+                                rel
+                            })
+                        } else if node.full_dir_name.is_empty() && !g.target.is_empty() {
                             Some(g.target.clone())
                         } else {
                             let stream_opt = (!g.stream.is_empty()).then_some(g.stream.as_slice());
@@ -978,7 +1055,8 @@ unsafe fn notify_filter_report_change(
                     )
                 };
                 let mut allow = true;
-                if !traverse_cb.is_null() && !target_context.is_null() {
+                // Lite: the traverse check is for a change below a child only.
+                if !traverse_cb.is_null() && !target_context.is_null() && lite != Some(true) {
                     // SAFETY: driver traverse callback invoked via `seh::call` with `NotifyReportGuard` active.
                     allow = (unsafe {
                         seh::call(
@@ -1098,40 +1176,58 @@ pub(crate) unsafe extern "C" fn FsRtlNotifyFilterReportChange(
             action,
             target_context,
             filter_context,
+            None,
         );
     }
 }
 
-/// `FsRtlNotifyFilterReportChangeLiteEx` (10 args, used by Win10 `ntfs.sys`).
+/// `FsRtlNotifyFilterReportChangeLiteEx` (undocumented; Win10 `ntfs.sys`):
+/// report a change to the watches on one directory's Lite list. Its
+/// arguments, as the pinned kernel reads them: the address of the file
+/// system's `PNOTIFY_SYNC` ([`lite_sync`]), the list, the target's own name
+/// and its stream name (records carry `name[:stream]`), `filter_match`,
+/// `action`, `target_context`, `filter_context`, `flags` (bit 0: the target
+/// is in this directory, not below a child), and extended information that
+/// only extended watches use; NK makes none
+/// ([`FsRtlNotifyFilterChangeDirectoryLite`]).
 ///
 /// # Safety
-/// Caller supplies valid `notify_sync`, `notify_list`, and `full_target_name`.
+/// `notify_sync` is the address of a pointer-aligned `PNOTIFY_SYNC` that
+/// only `FsRtlNotify*` routines write; `notify_list` is the file system's;
+/// the names are readable `UNICODE_STRING`s (`stream_name` may be null).
 #[allow(clippy::too_many_arguments)]
 pub(crate) unsafe extern "C" fn FsRtlNotifyFilterReportChangeLiteEx(
-    notify_sync: *mut c_void,
+    notify_sync: *mut *mut c_void,
     notify_list: *mut LIST_ENTRY,
-    full_target_name: *const UNICODE_STRING,
-    target_name_offset: u16,
+    target_name: *const UNICODE_STRING,
+    stream_name: *const UNICODE_STRING,
     filter_match: u32,
     action: u32,
     target_context: *mut c_void,
     filter_context: *mut c_void,
-    _flags: u32,
+    flags: u32,
     _extended_info: *mut c_void,
 ) {
+    const LITE_DIRECT: u32 = 1;
+    if notify_sync.is_null() {
+        return;
+    }
+    // SAFETY: `notify_sync` is a pointer-aligned variable only these routines write.
+    let sync = lite_sync(unsafe { AtomicPtr::from_ptr(notify_sync) });
     // SAFETY: per caller contract.
     unsafe {
         notify_filter_report_change(
-            notify_sync,
+            sync,
             notify_list,
-            full_target_name,
-            target_name_offset,
-            core::ptr::null(),
+            target_name,
+            0,
+            stream_name,
             core::ptr::null(),
             filter_match,
             action,
             target_context,
             filter_context,
+            Some(flags & LITE_DIRECT != 0),
         );
     }
 }

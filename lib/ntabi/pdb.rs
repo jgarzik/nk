@@ -904,6 +904,12 @@ fn thread_matches_the_kernel() {
         "IoBoostCount",
         pair(field::IO_BOOST_COUNT),
     );
+    check(
+        &ethread,
+        "_ETHREAD",
+        "IoQoSBoostCount",
+        pair(field::IO_QOS_BOOST_COUNT),
+    );
     check(&ethread, "_ETHREAD", "ActivityId", pair(field::ACTIVITY_ID));
     check(&ethread, "_ETHREAD", "Silo", pair(field::SILO));
     let impersonating = ethread
@@ -1160,6 +1166,12 @@ fn process_matches_the_kernel() {
         "_EPROCESS",
         "ServerSilo",
         pair(field::SERVER_SILO),
+    );
+    check(
+        &eprocess,
+        "_EPROCESS",
+        "Protection",
+        pair(field::PROTECTION),
     );
     check(
         &eprocess,

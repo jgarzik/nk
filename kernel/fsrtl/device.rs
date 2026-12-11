@@ -8,7 +8,9 @@
 
 use crate::debug;
 use crate::memory::pool;
+use crate::object::object::ObRef;
 use alloc::vec::Vec;
+use nk_kcore::BootOnce;
 use nk_ntabi::io::{DEVICE_OBJECT, IO_STATUS_BLOCK, IRP, KEVENT};
 use nk_ntabi::status::*;
 
@@ -206,12 +208,41 @@ pub(crate) unsafe extern "C" fn FsRtlGetEcpListFromIrp(
     }
 }
 
-/// `FsRtlAreVolumeStartupApplicationsComplete`: whether the programs
-/// Windows runs on volumes at start-up (`autochk`) have finished. User
-/// mode tells the kernel; NK runs none, so as on Windows before then,
-/// false.
+/// `\Device\VolumesSafeForWriteAccess`: the event smss signals once the
+/// programs it runs on the volumes at start-up (`autochk`) are done. As
+/// Windows' `FsRtlInitializeSmssEvent` makes it: permanent, a notification
+/// event, not signalled, with the kernel's default security.
+static SMSS_EVENT: BootOnce<ObRef<KEVENT>> = BootOnce::new();
+
+/// Set once the event has been seen signalled: Windows' flag
+/// (`FsRtlpVolumeStartupApplicationsComplete`) is set once, by a work item
+/// that waits for the event, and never cleared.
+static STARTUP_DONE: BootOnce<()> = BootOnce::new();
+
+/// Make the event smss signals.
+pub(crate) fn init_smss_event() -> Result<(), NTSTATUS> {
+    let event = crate::object::create_permanent_event("\\Device\\VolumesSafeForWriteAccess")?;
+    SMSS_EVENT.init(event);
+    Ok(())
+}
+
+/// `FsRtlAreVolumeStartupApplicationsComplete`: whether smss has said
+/// that the programs it runs on volumes at start-up (`autochk`) are done,
+/// by signalling `\Device\VolumesSafeForWriteAccess`. Windows learns it
+/// from a work item that waits for the event; NK reads the event's state
+/// when asked, and remembers once it is signalled.
 pub(crate) extern "C" fn FsRtlAreVolumeStartupApplicationsComplete() -> u8 {
-    0
+    if STARTUP_DONE.try_get().is_some() {
+        return 1;
+    }
+    match SMSS_EVENT.try_get() {
+        Some(event) if crate::object::event::event_ref_signaled(event) => {
+            // Another caller may have latched it first: either way, done.
+            STARTUP_DONE.get_or_init(|| ());
+            1
+        }
+        _ => 0,
+    }
 }
 
 /// [`FsRtlUpdateDiskCounters`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtlupdatediskcounters):

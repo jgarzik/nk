@@ -28,7 +28,6 @@ Where Windows itself has a defined answer for a service that is absent, disabled
 | Absent Service | NK's Contract Answer | Source |
 | --- | --- | --- |
 | **Feature configuration** | Every feature reports unconfigured; change notifications register and never fire. | `kernel/rtl/feature.rs` |
-| **Product policy / licensing** | Every license value reports unknown; each queried name is logged once. | `kernel/executive/license.rs` |
 | **Application shim engine** | Registration fails as when Windows' shim engine is stopped. | `kernel/executive/shim.rs` |
 | **Errata manager (`errata.inf`)** | Accepts provider registrations (`pci.sys`), logs each queried rule once, and answers `STATUS_SUCCESS` / rule-does-not-apply (`false`); callbacks never run. | `kernel/executive/em.rs` |
 | **Driver Verifier** | Reports nothing verifying (`MmIsDriverVerifying = false`); verifier reports are no-ops. | `kernel/executive/absent.rs` |
@@ -37,6 +36,7 @@ Where Windows itself has a defined answer for a service that is absent, disabled
 | **Kernel-owned PCW counter sets** | `pcw.sys` hosts driver counter sets; NK registers none of the kernel's own counter sets with it. | `kernel/executive/pcw.rs` |
 | **Hypervisor** | Reports only what CPUID advertises (`HviIsAnyHypervisorPresent`; always none on arm64). | `kernel/executive/sysinfo.rs` |
 | **Quiescent WNF states** | Permanent states listed in `Control\Notifications` exist as empty quiescent states (`sleepstudyhelper.sys`); unlisted states return `STATUS_OBJECT_NAME_NOT_FOUND`. | `kernel/executive/wnf.rs` |
+| **HSTI results** | The boot loader hands over none, so `SystemHardwareSecurityTestInterfaceResultsInformation` (166) answers `STATUS_NOT_FOUND` with length 0, as Windows does without them. | `kernel/executive/sysinfo.rs` |
 | **TPM & arm64 HW RNG** | Reported absent/unsupported in `BootInfo::entropy` per `winload` status codes. | [BOOT.md](../BOOT.md) |
 | **ARC disk names** | `IoCreateArcName` returns `STATUS_NOT_SUPPORTED` (UEFI provides no ARC table). | `kernel/io/` |
 | **Missing PnP filter images** | Filters without a boot image (`EhStorClass`, `volsnap`) are logged and omitted from the device stack rather than failing device start. | [pnp.md](pnp.md) |

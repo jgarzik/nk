@@ -316,6 +316,70 @@ pub(crate) extern "C" fn RtlSubAuthorityCountSid(sid: PSID) -> *mut u8 {
     sid.wrapping_add(1).cast_mut()
 }
 
+/// A SID's text, `S-1-5-18`, unterminated, and its length in characters;
+/// `None` for an invalid SID.
+///
+/// # Safety
+/// `sid` points to a readable SID.
+unsafe fn text_of(sid: PSID) -> Option<([u16; nk_rtl::string::SID_TEXT_MAX], usize)> {
+    // SAFETY: the caller guarantees `sid` points to a readable SID.
+    let (bytes, length) = unsafe { copy(sid) }?;
+    let sid = &bytes[..length];
+    let mut subs = [0u32; nk_security::SID_MAX_SUB_AUTHORITIES];
+    let count = usize::from(sid[1]);
+    for (slot, sub) in subs.iter_mut().zip(nk_security::sid::sub_authorities(sid)) {
+        *slot = sub;
+    }
+    let mut out = [0u16; nk_rtl::string::SID_TEXT_MAX];
+    let chars = nk_rtl::string::sid_text(
+        sid[0],
+        &nk_security::sid::authority(sid),
+        &subs[..count],
+        &mut out,
+    )?;
+    Some((out, chars))
+}
+
+/// The pool tag of `SeConvertSidToStringSid`'s strings, Windows' own.
+const SDDL_TAG: u32 = u32::from_le_bytes(*b"SeSd");
+
+/// `SeConvertSidToStringSid` (exported, not documented; `filecrypt.sys`):
+/// a SID's text, `S-1-5-18`, terminated, in paged pool the caller frees
+/// with `ExFreePool`. As the pinned kernel: a null argument is
+/// `STATUS_INVALID_PARAMETER`, an invalid SID `STATUS_INVALID_SID`, and
+/// with no memory `*string_sid` is null and the status `STATUS_NO_MEMORY`.
+///
+/// # Safety
+/// `sid` is null or points to a readable SID; `string_sid` is null or
+/// writable.
+pub(crate) unsafe extern "C" fn SeConvertSidToStringSid(
+    sid: PSID,
+    string_sid: *mut *mut u16,
+) -> NTSTATUS {
+    if sid.is_null() || string_sid.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    // SAFETY: per the contract, non-null `sid` points to a readable SID.
+    let Some((text, chars)) = (unsafe { text_of(sid) }) else {
+        return STATUS_INVALID_SID;
+    };
+    let Ok(mut block) =
+        pool::PoolBlock::try_alloc_with_tag(1 /* PagedPool */, (chars + 1) * 2, SDDL_TAG)
+    else {
+        // SAFETY: per the contract, non-null `string_sid` is writable.
+        unsafe { string_sid.write_unaligned(core::ptr::null_mut()) };
+        return STATUS_NO_MEMORY;
+    };
+    let buffer = block.as_mut_ptr().cast::<u16>();
+    for (at, &unit) in text[..chars].iter().chain(&[0]).enumerate() {
+        // SAFETY: `buffer` holds `chars + 1` UTF-16 units.
+        unsafe { buffer.wrapping_add(at).write_unaligned(unit) };
+    }
+    // SAFETY: per the contract, non-null `string_sid` is writable.
+    unsafe { string_sid.write_unaligned(block.into_raw().cast()) };
+    STATUS_SUCCESS
+}
+
 /// [`RtlConvertSidToUnicodeString`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtlconvertsidtounicodestring):
 /// a SID's text, `S-1-5-18`, terminated, in the string's buffer or in
 /// one allocated for it.
@@ -329,22 +393,7 @@ pub(crate) unsafe extern "C" fn RtlConvertSidToUnicodeString(
     allocate: u8,
 ) -> NTSTATUS {
     // SAFETY: caller guarantees `sid` points to a readable SID.
-    let Some((bytes, length)) = (unsafe { copy(sid) }) else {
-        return STATUS_INVALID_SID;
-    };
-    let sid = &bytes[..length];
-    let mut subs = [0u32; nk_security::SID_MAX_SUB_AUTHORITIES];
-    let count = usize::from(sid[1]);
-    for (slot, sub) in subs.iter_mut().zip(nk_security::sid::sub_authorities(sid)) {
-        *slot = sub;
-    }
-    let mut out = [0u16; nk_rtl::string::SID_TEXT_MAX];
-    let Some(chars) = nk_rtl::string::sid_text(
-        sid[0],
-        &nk_security::sid::authority(sid),
-        &subs[..count],
-        &mut out,
-    ) else {
+    let Some((out, chars)) = (unsafe { text_of(sid) }) else {
         return STATUS_INVALID_SID;
     };
     if allocate != 0 {

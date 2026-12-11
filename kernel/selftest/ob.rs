@@ -6,6 +6,7 @@ use nk_bootinfo::BootInfo;
 
 pub(super) static GROUP: Group = Group {
     names: &[
+        "ob.memory-events",
         "ob.types",
         "ob.references",
         "ob.references-smp",
@@ -15,6 +16,7 @@ pub(super) static GROUP: Group = Group {
         "ps.identity",
         "ps.attach",
         "ps.thread-information",
+        "ps.next-process",
         "ps.quota",
         "ps.token",
         "ob.namespace.paths",
@@ -42,7 +44,103 @@ fn counted(r: &mut Report, name: &str, what: &str, result: Result<u32, &'static 
     }
 }
 
+/// The notification events Windows' memory manager makes in
+/// `\KernelObjects` (`MiMemoryEventNames`), opened by name as services
+/// and drivers open them, each in the state of a machine with memory and
+/// commit to spare, and with Windows' access list (`MiCreateMemoryEventSD`):
+/// anyone may wait on and query them, only SYSTEM and administrators set
+/// them. Also the debugger subsystem's `SystemErrorPortReady`, with its own
+/// access list (`DbgkpCreateNotificationEvent`).
+fn memory_events() -> Result<(), &'static str> {
+    use crate::syscall::zw::{ZwOpenEvent, ZwQuerySecurityObject, ZwWaitForSingleObject};
+    use nk_ntabi::io::UNICODE_STRING;
+    use nk_ntabi::ob::{Handle, OBJ_KERNEL_HANDLE, OBJECT_ATTRIBUTES};
+    use nk_ntabi::status::STATUS_SUCCESS;
+    const SYNCHRONIZE_QUERY_READ_CONTROL: u32 = 0x0012_0001;
+    const DACL_SECURITY_INFORMATION: u32 = 4;
+    let dacl_of = |sddl: &str| -> Result<alloc::vec::Vec<u8>, &'static str> {
+        let sd = nk_security::sddl::parse(sddl).map_err(|_| "the SDDL does not parse")?;
+        let parts = nk_security::parse_relative(&sd).ok_or("no descriptor")?;
+        Ok(parts.dacl().ok_or("no DACL")?.to_vec())
+    };
+    let memory = dacl_of(crate::object::MEMORY_EVENT_SDDL)?;
+    let error_port = dacl_of(&crate::object::error_port_ready_sddl())?;
+    for (name, signalled, want) in [
+        ("LowPagedPoolCondition", false, &memory),
+        ("HighPagedPoolCondition", true, &memory),
+        ("LowNonPagedPoolCondition", false, &memory),
+        ("HighNonPagedPoolCondition", true, &memory),
+        ("LowMemoryCondition", false, &memory),
+        ("HighMemoryCondition", true, &memory),
+        ("LowCommitCondition", true, &memory),
+        ("HighCommitCondition", false, &memory),
+        ("MaximumCommitCondition", false, &memory),
+        ("MemoryErrors", false, &memory),
+        ("PhysicalMemoryChange", false, &memory),
+        // No error port is registered yet when the tests run.
+        ("SystemErrorPortReady", false, &error_port),
+    ] {
+        let path: alloc::vec::Vec<u16> = alloc::format!("\\KernelObjects\\{name}")
+            .encode_utf16()
+            .collect();
+        let bytes = u16::try_from(path.len() * 2).map_err(|_| "name too long")?;
+        let text = UNICODE_STRING {
+            Length: bytes,
+            MaximumLength: bytes,
+            Buffer: path.as_ptr().cast_mut(),
+        };
+        let oa = OBJECT_ATTRIBUTES {
+            Length: u32::try_from(size_of::<OBJECT_ATTRIBUTES>()).unwrap_or(u32::MAX),
+            RootDirectory: core::ptr::null_mut(),
+            ObjectName: &raw const text,
+            Attributes: OBJ_KERNEL_HANDLE,
+            SecurityDescriptor: core::ptr::null_mut(),
+            SecurityQualityOfService: core::ptr::null_mut(),
+        };
+        let mut event = Handle::NULL;
+        let now = 0i64;
+        // SAFETY: the attributes, the name and the outputs are locals.
+        let opened = unsafe {
+            ZwOpenEvent(
+                &raw mut event,
+                SYNCHRONIZE_QUERY_READ_CONTROL,
+                &raw const oa,
+            )
+        };
+        if opened != STATUS_SUCCESS {
+            kprintln!("selftest: \\KernelObjects\\{name}: {opened:#x}");
+            return Err("a memory notification event is missing");
+        }
+        // SAFETY: a handle just opened; the timeout is a local.
+        let waited = unsafe { ZwWaitForSingleObject(event, 0, &raw const now) };
+        let mut sd = [0u8; 256];
+        let mut needed = 0u32;
+        // SAFETY: a handle just opened; the buffer and length are locals.
+        let queried = unsafe {
+            ZwQuerySecurityObject(
+                event,
+                DACL_SECURITY_INFORMATION,
+                sd.as_mut_ptr().cast(),
+                256,
+                &raw mut needed,
+            )
+        };
+        let _ = handle::close(event.as_u64());
+        let dacl = nk_security::parse_relative(&sd).and_then(|p| p.dacl());
+        if queried != STATUS_SUCCESS || dacl != Some(want.as_slice()) {
+            kprintln!("selftest: \\KernelObjects\\{name}: security {queried:#x}");
+            return Err("a memory notification event's access list is not Windows'");
+        }
+        if (waited == STATUS_SUCCESS) != signalled {
+            kprintln!("selftest: \\KernelObjects\\{name}: wait {waited:#x}");
+            return Err("a memory notification event is in the wrong state");
+        }
+    }
+    Ok(())
+}
+
 fn run(r: &mut Report, _: &BootInfo) {
+    r.check("ob.memory-events", memory_events);
     r.check("ob.types", object::type_test);
     counted(
         r,
@@ -72,6 +170,7 @@ fn run(r: &mut Report, _: &BootInfo) {
         "calls:",
         crate::process::thread_information_test(),
     );
+    r.check("ps.next-process", next_process_test);
     r.check("ps.quota", crate::process::process::quota_test);
     counted(
         r,
@@ -483,3 +582,65 @@ fn token_pseudo_handle_type_gating() -> Result<(), &'static str> {
 
 /// This file's test groups, in the order they run.
 pub(super) static GROUPS: &[&Group] = &[&GROUP];
+
+/// `ps.next-process`: `ZwGetNextProcess` as a driver calls it. A flag bit
+/// other than reverse is `STATUS_INVALID_PARAMETER`; forward from no
+/// process opens the first (System), and nothing comes before the first.
+fn next_process_test() -> Result<(), &'static str> {
+    use crate::syscall::zw;
+    use nk_ntabi::ob::{Handle, OBJ_KERNEL_HANDLE};
+    use nk_ntabi::status::{STATUS_INVALID_PARAMETER, STATUS_NO_MORE_ENTRIES, STATUS_SUCCESS};
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    let mut first = Handle::NULL;
+    let mut before = Handle::NULL;
+    // SAFETY: kernel-mode `ZwGetNextProcess` writing to a local.
+    let bad = unsafe {
+        zw::ZwGetNextProcess(
+            Handle::NULL,
+            PROCESS_QUERY_LIMITED_INFORMATION,
+            OBJ_KERNEL_HANDLE,
+            2,
+            &raw mut before,
+        )
+    };
+    // SAFETY: kernel-mode `ZwGetNextProcess` writing to a local.
+    let fwd = unsafe {
+        zw::ZwGetNextProcess(
+            Handle::NULL,
+            PROCESS_QUERY_LIMITED_INFORMATION,
+            OBJ_KERNEL_HANDLE,
+            0,
+            &raw mut first,
+        )
+    };
+    if bad != STATUS_INVALID_PARAMETER {
+        return Err("ZwGetNextProcess accepted an unknown flag");
+    }
+    if fwd != STATUS_SUCCESS || first.is_null() {
+        return Err("ZwGetNextProcess found no first process");
+    }
+    // SAFETY: kernel-mode `ZwGetNextProcess` with the handle opened above.
+    let back = unsafe {
+        zw::ZwGetNextProcess(
+            first,
+            PROCESS_QUERY_LIMITED_INFORMATION,
+            OBJ_KERNEL_HANDLE,
+            1,
+            &raw mut before,
+        )
+    };
+    // SAFETY: a kernel-internal look-up of the kernel handle opened above.
+    let rq = unsafe { crate::syscall::capture::Requestor::kernel() };
+    let first_pid =
+        handle::lookup::<crate::process::process::Process, handle::NoAccess>(first, &rq)
+            .ok()
+            .map(|p| p.pid());
+    let _ = zw::ZwClose(first);
+    if back != STATUS_NO_MORE_ENTRIES {
+        return Err("ZwGetNextProcess walked back past the first process");
+    }
+    if first_pid != Some(4) {
+        return Err("the first process is not System");
+    }
+    Ok(())
+}

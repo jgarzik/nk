@@ -35,6 +35,7 @@ pub(super) static GROUP: Group = Group {
         "cm.table.raise",
         "cm.namespace",
         "cm.control-set",
+        "cm.volatile-link",
         "cm.hive.values",
         "cm.hive.names",
         "cm.hive.refused",
@@ -59,13 +60,29 @@ fn counted(text: &[u16]) -> UNICODE_STRING {
 /// Open (or create) the key `path`, relative to `root` if that is not
 /// null: the status, the handle, and for a creation what it reports.
 fn key(path: &str, root: *mut c_void, create: bool) -> (u32, *mut c_void, u32) {
+    key_with(path, root, create, 0)
+}
+
+/// [`key`], creating with the `REG_OPTION_*` bits `options`.
+fn key_with(path: &str, root: *mut c_void, create: bool, options: u32) -> (u32, *mut c_void, u32) {
+    key_as(path, root, create, options, 0x240)
+}
+
+/// [`key_with`], with the object attributes `attributes`.
+fn key_as(
+    path: &str,
+    root: *mut c_void,
+    create: bool,
+    options: u32,
+    attributes: u32,
+) -> (u32, *mut c_void, u32) {
     let text: Vec<u16> = path.encode_utf16().collect();
     let name = counted(&text);
     let attributes = OBJECT_ATTRIBUTES {
         Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
         RootDirectory: root,
         ObjectName: &raw const name,
-        Attributes: 0x240,
+        Attributes: attributes,
         SecurityDescriptor: core::ptr::null_mut(),
         SecurityQualityOfService: core::ptr::null_mut(),
     };
@@ -80,7 +97,7 @@ fn key(path: &str, root: *mut c_void, create: bool) -> (u32, *mut c_void, u32) {
                 &raw const attributes,
                 0,
                 core::ptr::null(),
-                0,
+                options,
                 &raw mut disposition,
             )
         } else {
@@ -2208,6 +2225,101 @@ fn utf16(text: &str) -> Vec<u8> {
 /// `CurrentControlSet` is the control set `Select` names, by a
 /// symbolic link: what is made through one name is there through the
 /// other. The keys every system has are there, hive or no hive.
+/// `REG_OPTION_VOLATILE` and `REG_OPTION_CREATE_LINK`, as the kernel's
+/// own `CmpLinkKeyToHive` uses them: a volatile key takes only volatile
+/// subkeys, and a key made as a link with a `SymbolicLinkValue` leads to
+/// its target when opened.
+fn volatile_link() -> Result<(), &'static str> {
+    const VOLATILE: u32 = 1;
+    const CREATE_LINK: u32 = 2;
+    const CHILD_MUST_BE_VOLATILE: u32 = 0xC000_0181;
+    let null = core::ptr::null_mut();
+    let (made, top, disposition) = key_with(
+        "\\Registry\\Machine\\System\\NkVolatile",
+        null,
+        true,
+        VOLATILE,
+    );
+    if (made, disposition) != (0, 1) {
+        return Err("a volatile key could not be made");
+    }
+    let (stable, stray, _) = key_with("NkStable", top, true, 0);
+    let (linked, link, _) = key_with("NkLink", top, true, VOLATILE | CREATE_LINK);
+    let target: Vec<u8> = "\\Registry\\Machine\\System\\Select"
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let aimed = set(link, "SymbolicLinkValue", 6, &target);
+    let (followed, through, _) = key("NkLink", top, false);
+    let (current, _, _) = query(through, "Current", 2, 32);
+    // `OBJ_OPENLINK` opens the link itself, whose value names the target;
+    // asking again for a link where one is, without it, is a collision.
+    const OPEN_LINK: u32 = 0x240 | 0x100;
+    let (as_link, itself, _) = key_as("NkLink", top, false, 0, OPEN_LINK);
+    let (aim, _, _) = query(itself, "SymbolicLinkValue", 2, 32);
+    let (reopened, again, disposition) =
+        key_as("NkLink", top, true, VOLATILE | CREATE_LINK, OPEN_LINK);
+    let (collided, _, _) = key_with("NkLink", top, true, VOLATILE | CREATE_LINK);
+    let gone = ZwDeleteKey(nk_ntabi::ob::Handle::from_raw(itself));
+    // A create through a chain of links to nothing makes the last name.
+    let aim_at = |handle: *mut c_void, path: &str| {
+        let bytes: Vec<u8> = path.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        set(handle, "SymbolicLinkValue", 6, &bytes)
+    };
+    let (_, first, _) = key_with("NkFirst", top, true, VOLATILE | CREATE_LINK);
+    let (_, second, _) = key_with("NkSecond", top, true, VOLATILE | CREATE_LINK);
+    let aimed_chain = (
+        aim_at(first, "\\Registry\\Machine\\System\\NkVolatile\\NkSecond"),
+        aim_at(second, "\\Registry\\Machine\\System\\NkVolatile\\NkEnd"),
+    );
+    let (chained, end, chain_disposition) = key_with("NkFirst", top, true, VOLATILE);
+    let (found_end, by_name, _) = key("NkEnd", top, false);
+    for handle in [end, by_name] {
+        if !handle.is_null() {
+            ZwDeleteKey(nk_ntabi::ob::Handle::from_raw(handle));
+            ZwClose(nk_ntabi::ob::Handle::from_raw(handle));
+        }
+    }
+    for handle in [first, second] {
+        if !handle.is_null() {
+            ZwDeleteKey(nk_ntabi::ob::Handle::from_raw(handle));
+            ZwClose(nk_ntabi::ob::Handle::from_raw(handle));
+        }
+    }
+    let (select, kept, _) = key("\\Registry\\Machine\\System\\Select", null, false);
+    for handle in [stray, through, itself, again, kept] {
+        if !handle.is_null() {
+            ZwClose(nk_ntabi::ob::Handle::from_raw(handle));
+        }
+    }
+    for handle in [link, top] {
+        if !handle.is_null() {
+            ZwDeleteKey(nk_ntabi::ob::Handle::from_raw(handle));
+            ZwClose(nk_ntabi::ob::Handle::from_raw(handle));
+        }
+    }
+    if stable != CHILD_MUST_BE_VOLATILE {
+        return Err("a volatile key took a subkey that is not volatile");
+    }
+    if (linked, aimed, followed, current) != (0, 0, 0, 0) {
+        return Err("a key made as a link did not lead to its target");
+    }
+    // Too little room for the value still reports it is there.
+    if as_link != 0 || !matches!(aim, 0 | 0x8000_0005) || (reopened, disposition) != (0, 2) {
+        return Err("OBJ_OPENLINK did not open the link key itself");
+    }
+    if collided != 0xC000_0035 {
+        return Err("a link asked for where one is was not a name collision");
+    }
+    if (gone, select) != (0, 0) {
+        return Err("deleting a link opened as itself did not leave its target");
+    }
+    if aimed_chain != (0, 0) || (chained, chain_disposition, found_end) != (0, 1, 0) {
+        return Err("a create through links to nothing did not make the last name");
+    }
+    Ok(())
+}
+
 fn control_set() -> Result<(), &'static str> {
     let null = core::ptr::null_mut();
     let Ok((4, current)) = value_of(&alloc::format!("{SYSTEM}\\Select"), "Current") else {
@@ -2374,6 +2486,7 @@ fn run(r: &mut Report, _: &BootInfo) {
     r.check("cm.table.raise", || both(table_raise));
     r.check("cm.namespace", namespace);
     r.check("cm.control-set", control_set);
+    r.check("cm.volatile-link", volatile_link);
     let Some(hive) = crate::loader::boot_file(nk_bootinfo::HIVE_MODULE) else {
         return r.skip_rest(format_args!("no SYSTEM hive provided"));
     };

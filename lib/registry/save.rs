@@ -444,6 +444,10 @@ pub fn save(hive: &Hive, root: KeyId, sequence: u32) -> Result<Vec<u8>, SaveErro
             let Some(child_key) = hive.subkey(parent_key, idx as usize)? else {
                 continue;
             };
+            // A volatile key, and so all below it, lives in memory only.
+            if hive.is_volatile(child_key)? {
+                continue;
+            }
             if stack.len() >= MAX_DEPTH {
                 return Err(SaveError::TooLarge);
             }
@@ -666,5 +670,27 @@ mod tests {
             cur = next;
         }
         assert_eq!(save(&deep, top, 1), Err(SaveError::TooLarge));
+    }
+
+    #[test]
+    fn volatile_keys_are_not_saved() {
+        let mut hive = Hive::new();
+        let root = hive.root().unwrap();
+        let (top, _) = hive.create(root, &w("Top")).unwrap();
+        hive.create(top, &w("Kept")).unwrap();
+        let (gone, _) = hive.create_with(top, &w("Gone"), true).unwrap();
+        hive.create_with(gone, &w("Below"), true).unwrap();
+        let (only, _) = hive.create(top, &w("OnlyVolatile")).unwrap();
+        hive.create_with(only, &w("Gone"), true).unwrap();
+
+        let saved = save(&hive, top, 1).unwrap();
+        let mut back = Hive::new();
+        let back_root = back.root().unwrap();
+        let (into, _) = back.create(back_root, &w("Top")).unwrap();
+        import(&mut back, into, &Regf::parse(&saved).unwrap()).unwrap();
+        assert!(back.open(into, &w("Kept")).is_ok());
+        assert_eq!(back.open(into, &w("Gone")), Err(Error::NotFound));
+        let only_back = back.open(into, &w("OnlyVolatile")).unwrap();
+        assert_eq!(back.info(only_back).unwrap().subkeys, 0);
     }
 }

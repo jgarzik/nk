@@ -24,6 +24,9 @@
 //! due times are `nk_kcore::wait`'s.
 
 //!
+//! [`license`] reads the product policy, the licence values of the
+//! installed edition.
+//!
 //! [`em`] is the errata manager's database. [`firmware`] is who
 //! provides firmware tables. [`headless`] is the headless
 //! terminal's answers when there is no terminal.
@@ -34,6 +37,7 @@
 pub mod em;
 pub mod firmware;
 pub mod headless;
+pub mod license;
 pub mod lookaside;
 pub mod pushlock;
 pub mod resource;

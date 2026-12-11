@@ -8,7 +8,9 @@
 //!   volume attribute info (`NTFS`).
 //! - `ntfs.write`: create subdirectory + child file, write/extend/overwrite/truncate
 //!   `NKWRITE.BIN`, create hard link `HARDLINK.BIN` (`FileLinkInformation`),
-//!   rename `EMPTY.TXT` -> `RENAMED.TXT`, delete `HELLO.TXT`, set & query EAs,
+//!   rename `EMPTY.TXT` -> `RENAMED.TXT`, make and delete a new `EMPTY.TXT`
+//!   that inherits the renamed file's creation time through the tunnel
+//!   cache, delete `HELLO.TXT`, set & query EAs,
 //!   flush & dismount cleanly; host `ntfsfix -n` + `fls` + `ntfscat` verifies.
 //! - `ntfs.recovery`: write + flush `COMMITTED.TXT` alongside live `clfs.sys`,
 //!   verify `FSCTL_LOCK_VOLUME` + `FSCTL_DISMOUNT_VOLUME`, force and verify a
@@ -90,6 +92,8 @@ const FILE_DIRECTORY_FILE: u32 = 0x0000_0001;
 const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x0000_0020;
 const FILE_NON_DIRECTORY_FILE: u32 = 0x0000_0040;
 
+const FILE_READ_ATTRIBUTES: u32 = 0x0000_0080;
+const FILE_BASIC_INFORMATION: u32 = 4;
 const FILE_RENAME_INFORMATION: u32 = 10;
 const FILE_LINK_INFORMATION: u32 = 11;
 const FILE_DISPOSITION_INFORMATION: u32 = 13;
@@ -324,6 +328,7 @@ fn write_proof() -> Result<(), &'static str> {
         "failed to create SUBDIR on NTFS"
     })?;
     file::close(dh);
+    let watch = SubdirWatch::start()?;
 
     let child_req = OpenRequest {
         desired_access: GENERIC_READ | GENERIC_WRITE | SYNCHRONIZE,
@@ -341,6 +346,7 @@ fn write_proof() -> Result<(), &'static str> {
     }
     file::flush(ch).ok();
     file::close(ch);
+    watch.expect_added("CHILD.TXT")?;
 
     // 2. Create NKWRITE.BIN, write hole + pattern + overwrite + truncate,
     //    set & query Extended Attribute, and create hard link HARDLINK.BIN.
@@ -452,6 +458,18 @@ fn write_proof() -> Result<(), &'static str> {
         return Err("rename EMPTY.TXT returned error");
     }
 
+    // 3b. A file made under the name just renamed away gets the renamed
+    // file's creation time back from the tunnel cache (ntfs.sys's
+    // FsRtlAddToTunnelCacheEx / FsRtlFindInTunnelCacheEx). Delete it again.
+    let renamed = creation_time("\\??\\C:\\RENAMED.TXT", FILE_OPEN)?;
+    let tunnelled = creation_time("\\??\\C:\\EMPTY.TXT", FILE_CREATE)?;
+    if tunnelled != renamed {
+        kprintln!("ntfs: tunnelled creation time {tunnelled:#x}, renamed file's {renamed:#x}");
+        return Err(
+            "a new EMPTY.TXT did not get RENAMED.TXT's creation time from the tunnel cache",
+        );
+    }
+
     // 4. Delete HELLO.TXT.
     let del_req = OpenRequest {
         desired_access: DELETE_ACCESS | SYNCHRONIZE,
@@ -471,6 +489,161 @@ fn write_proof() -> Result<(), &'static str> {
     // Flush & cleanly dismount volume C: so host ntfsfix -n sees a clean volume.
     lock_and_dismount_c()?;
     Ok(())
+}
+
+/// A directory-change watch on `C:\\SUBDIR`: `ntfs.sys` keeps it with
+/// `FsRtlNotifyFilterChangeDirectoryLite` and reports to it with
+/// `FsRtlNotifyFilterReportChangeLiteEx`.
+struct SubdirWatch {
+    dir: u64,
+    event: nk_ntabi::ob::Handle,
+    iosb: alloc::boxed::Box<nk_ntabi::io::IO_STATUS_BLOCK>,
+    records: Vec<u8>,
+}
+
+impl SubdirWatch {
+    fn start() -> Result<Self, &'static str> {
+        use crate::syscall::zw;
+        use nk_ntabi::ob::{Handle, OBJECT_ATTRIBUTES};
+        const FILE_LIST_DIRECTORY: u32 = 0x0001;
+        const FILE_NOTIFY_CHANGE_FILE_NAME: u32 = 0x0001;
+        const OBJ_KERNEL_HANDLE: u32 = 0x0200;
+        const EVENT_ALL_ACCESS: u32 = 0x001F_0003;
+        const NOTIFICATION_EVENT: u32 = 0;
+
+        let req = OpenRequest {
+            desired_access: FILE_LIST_DIRECTORY,
+            share_access: SHARE_ALL,
+            disposition: FILE_OPEN,
+            create_options: FILE_DIRECTORY_FILE,
+            ..OpenRequest::new("\\??\\C:\\SUBDIR")
+        };
+        let (dir, _) = file::open(&req).map_err(|_| "open SUBDIR to watch failed")?;
+        let oa = OBJECT_ATTRIBUTES {
+            Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+            RootDirectory: core::ptr::null_mut(),
+            ObjectName: core::ptr::null_mut(),
+            Attributes: OBJ_KERNEL_HANDLE,
+            SecurityDescriptor: core::ptr::null_mut(),
+            SecurityQualityOfService: core::ptr::null_mut(),
+        };
+        let mut event = Handle::NULL;
+        // SAFETY: kernel-mode arguments: a local handle slot and attributes.
+        let st = unsafe {
+            zw::ZwCreateEvent(
+                &raw mut event,
+                EVENT_ALL_ACCESS,
+                &raw const oa,
+                NOTIFICATION_EVENT,
+                0,
+            )
+        };
+        if st != STATUS_SUCCESS {
+            file::close(dir);
+            return Err("ZwCreateEvent for the SUBDIR watch failed");
+        }
+        let mut watch = Self {
+            dir,
+            event,
+            iosb: alloc::boxed::Box::new(nk_ntabi::io::IO_STATUS_BLOCK {
+                Status: STATUS_PENDING,
+                Information: 0,
+            }),
+            records: vec![0u8; 512],
+        };
+        // SAFETY: an asynchronous directory handle, an event, and an IOSB
+        // and buffer that `watch` keeps alive until the IRP completes (drop
+        // closes the handle first, which completes it).
+        let st = unsafe {
+            zw::ZwNotifyChangeDirectoryFile(
+                Handle::from_u64(watch.dir),
+                watch.event,
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                &raw mut *watch.iosb,
+                watch.records.as_mut_ptr().cast(),
+                watch.records.len() as u32,
+                FILE_NOTIFY_CHANGE_FILE_NAME,
+                0,
+            )
+        };
+        if st != STATUS_PENDING {
+            kprintln!("ntfs: SUBDIR watch: {st:#x}");
+            return Err("ZwNotifyChangeDirectoryFile did not pend on ntfs.sys");
+        }
+        Ok(watch)
+    }
+
+    /// The watch completed with one `FILE_ACTION_ADDED` record for `name`.
+    fn expect_added(self, name: &str) -> Result<(), &'static str> {
+        use crate::syscall::zw;
+        const FILE_ACTION_ADDED: u32 = 1;
+        let timeout: i64 = -50_000_000; // 5 s
+        // SAFETY: the watch's event handle and a local timeout.
+        let st = unsafe { zw::ZwWaitForSingleObject(self.event, 0, &raw const timeout) };
+        if st != STATUS_SUCCESS {
+            return Err("SUBDIR watch did not complete when CHILD.TXT was made");
+        }
+        let (status, len) = (self.iosb.Status, self.iosb.Information);
+        let r = &self.records;
+        let word = |at: usize| u32::from_le_bytes([r[at], r[at + 1], r[at + 2], r[at + 3]]);
+        let want: Vec<u16> = name.encode_utf16().collect();
+        let name_len = word(8) as usize;
+        let got: Vec<u16> = r[12..12 + name_len.min(r.len() - 12)]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
+            .collect();
+        if status != STATUS_SUCCESS || len < 12 + name_len || word(0) != 0 {
+            kprintln!("ntfs: SUBDIR watch: {status:#x} information {len}");
+            return Err("SUBDIR watch completed without one record");
+        }
+        if word(4) != FILE_ACTION_ADDED || got != want {
+            return Err("SUBDIR watch record is not FILE_ACTION_ADDED CHILD.TXT");
+        }
+        Ok(())
+    }
+}
+
+impl Drop for SubdirWatch {
+    fn drop(&mut self) {
+        file::close(self.dir);
+        let _ = crate::syscall::zw::ZwClose(self.event);
+    }
+}
+
+/// The creation time of `path`, opened with `disposition`; a file this
+/// makes is deleted again when the handle closes.
+fn creation_time(path: &str, disposition: u32) -> Result<u64, &'static str> {
+    let req = OpenRequest {
+        desired_access: FILE_READ_ATTRIBUTES | DELETE_ACCESS | SYNCHRONIZE,
+        share_access: SHARE_ALL,
+        disposition,
+        create_options: FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
+        ..OpenRequest::new(path)
+    };
+    let (h, _) = file::open(&req).map_err(|st| {
+        kprintln!("ntfs: open {path} failed: {st:#x}");
+        "open for the creation time failed"
+    })?;
+    let mut basic = [0u8; 40];
+    let res = file::query_information(h, FILE_BASIC_INFORMATION, &mut basic);
+    let deleted = disposition != FILE_CREATE
+        || file::set_information(h, FILE_DISPOSITION_INFORMATION, &[1u8])
+            .is_ok_and(|r| r.status == STATUS_SUCCESS);
+    file::close(h);
+    if !deleted {
+        return Err("deleting the file made for the creation time failed");
+    }
+    match res {
+        Ok(r) if r.status == STATUS_SUCCESS => Ok(u64::from_le_bytes(
+            *basic
+                .first_chunk::<8>()
+                .ok_or("short FileBasicInformation")?,
+        )),
+        _ => Err("FileBasicInformation query failed"),
+    }
 }
 
 fn recovery_proof() -> Result<(), &'static str> {

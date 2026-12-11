@@ -31,6 +31,12 @@ unsafe extern "C" fn count(_: *mut KDPC, context: *mut c_void, _: *mut c_void, _
 
 fn small_routines() -> Result<(), &'static str> {
     let level = irql::current();
+    // A bugcheck callback sweeps the caches at HIGH_LEVEL (`fvevol.sys`
+    // after wiping key material): the sweep is this processor's alone.
+    irql::at(irql::HIGH_LEVEL, || crate::kcore::KeSweepLocalCaches());
+    if irql::current() != level {
+        return Err("KeSweepLocalCaches changed the IRQL");
+    }
     // SAFETY: every object is a local, zeroed and then initialised by
     // its own routine, and done with before the frame goes.
     unsafe {

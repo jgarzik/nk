@@ -2,6 +2,7 @@ ps.system ok
 ps.identity ok
 ps.attach ok
 ps.thread-information ok
+ps.next-process ok
 ps.quota ok
 ps.token ok
 ps.silo ok

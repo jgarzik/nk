@@ -238,6 +238,7 @@ static WORLD: Sid = sid(1, &[0]);
 static AUTHENTICATED: Sid = sid(5, &[11]);
 static ANONYMOUS: Sid = sid(5, &[7]);
 static OWNER_RIGHTS: Sid = sid(3, &[4]);
+static NULL_SID: Sid = sid(0, &[0]);
 
 impl Sid {
     fn bytes(&self) -> &[u8] {
@@ -2190,6 +2191,12 @@ static KEY_DACL: [Ace; 2] = [
     (ALLOW, 0, GENERIC_ALL, &SYSTEM),
     (ALLOW, 0, 0x0002_0019, &TEST_USER),
 ];
+/// Key DACL granting SYSTEM all and TEST_USER read plus
+/// `KEY_CREATE_SUB_KEY`, but not `KEY_CREATE_LINK`.
+static LINK_PARENT_DACL: [Ace; 2] = [
+    (ALLOW, 0, GENERIC_ALL, &SYSTEM),
+    (ALLOW, 0, 0x0002_001D, &TEST_USER),
+];
 /// Restrictive DACL granting SYSTEM all and TEST_USER nothing.
 static SYSTEM_ONLY_DACL: [Ace; 1] = [(ALLOW, 0, 0x001F_01FF, &SYSTEM)];
 /// Secure device DACL: SYSTEM gets FILE_ALL; TEST_USER gets FILE_READ_DATA | SYNCHRONIZE.
@@ -2750,6 +2757,142 @@ fn acl_enforcement_on_thread() -> Result<(), &'static str> {
         }
         if st_reused_open_u != STATUS_SUCCESS {
             return Err("se.acl: recreated key inherited stale DACL from deleted slot");
+        }
+
+        // Creating a key below another, with the access check forced. A link
+        // needs `KEY_CREATE_LINK` on the parent as well as `KEY_CREATE_SUB_KEY`
+        // (Windows' `CmpCheckCreateAccess`).
+        let create_as = |path: &str, options: u32, force: bool, dacl: &'static [Ace]| {
+            let name_w: Vec<u16> = path.encode_utf16().collect();
+            let us = UNICODE_STRING {
+                Length: (name_w.len() * 2) as u16,
+                MaximumLength: (name_w.len() * 2) as u16,
+                Buffer: name_w.as_ptr().cast_mut(),
+            };
+            let mut sd = Absolute::new(Some(&SYSTEM), Some(&SYSTEM), Dacl::List(dacl));
+            let oa = OBJECT_ATTRIBUTES {
+                Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+                RootDirectory: core::ptr::null_mut(),
+                ObjectName: &raw const us,
+                Attributes: OBJ_CASE_INSENSITIVE
+                    | OBJ_KERNEL_HANDLE
+                    | if force { OBJ_FORCE_ACCESS_CHECK } else { 0 },
+                SecurityDescriptor: if force {
+                    core::ptr::null_mut()
+                } else {
+                    sd.pointer()
+                },
+                SecurityQualityOfService: core::ptr::null_mut(),
+            };
+            let mut h = nk_ntabi::ob::Handle::NULL;
+            // SAFETY: valid kernel pointers.
+            let st = unsafe {
+                ZwCreateKey(
+                    &raw mut h,
+                    if force {
+                        KEY_QUERY_VALUE
+                    } else {
+                        KEY_ALL_ACCESS
+                    },
+                    &raw const oa,
+                    0,
+                    core::ptr::null(),
+                    options,
+                    core::ptr::null_mut(),
+                )
+            };
+            (st, h)
+        };
+        // `(st_plain, st_link)` for a user creating a plain subkey and a link
+        // below a key whose DACL is `dacl`, with the check forced.
+        let user_creates_below = |dacl: &'static [Ace]| {
+            let parent_path = "\\Registry\\Machine\\Software\\NkSeAclLinkParent";
+            let (st_parent, parent_h) = create_as(parent_path, 0, false, dacl);
+            if st_parent != STATUS_SUCCESS {
+                return Err("se.acl: failed to create the create test's parent key");
+            }
+            let plain = alloc::format!("{parent_path}\\Plain");
+            let link = alloc::format!("{parent_path}\\Link");
+            impersonate_user();
+            let made = [
+                create_as(&plain, 0, true, dacl),
+                create_as(&link, 2, true, dacl),
+            ];
+            revert_system();
+            for (st, h) in made {
+                if st == STATUS_SUCCESS {
+                    ZwClose(h);
+                }
+            }
+            for child in [&plain, &link] {
+                let (st, h) = create_as(child, 0, false, dacl);
+                if st == STATUS_SUCCESS {
+                    let _ = ZwDeleteKey(h);
+                    ZwClose(h);
+                }
+            }
+            let _ = ZwDeleteKey(parent_h);
+            ZwClose(parent_h);
+            Ok((made[0].0, made[1].0))
+        };
+        // A forced check parses as `UserMode`, so creating below a key
+        // the user may not add to is refused.
+        let (st_no_right, _) = user_creates_below(&KEY_DACL)?;
+        if st_no_right != STATUS_ACCESS_DENIED {
+            return Err("se.acl: a forced-check create skipped the parent's KEY_CREATE_SUB_KEY");
+        }
+        let (st_plain, st_link) = user_creates_below(&LINK_PARENT_DACL)?;
+        if st_plain != STATUS_SUCCESS {
+            return Err("se.acl: KEY_CREATE_SUB_KEY did not let a user create a subkey");
+        }
+        if st_link != STATUS_ACCESS_DENIED {
+            return Err("se.acl: a user made a link key without KEY_CREATE_LINK");
+        }
+        // The new key's owner is still checked against the thread's previous
+        // mode, as Windows' `RtlpNewSecurityObject` does: a kernel caller
+        // may name the null SID under a forced check, as `NETIO.SYS` does
+        // for `Control\Nsi`.
+        let st_null_owner = {
+            let name_w: Vec<u16> = "\\Registry\\Machine\\Software\\NkSeAclNullOwner"
+                .encode_utf16()
+                .collect();
+            let us = UNICODE_STRING {
+                Length: (name_w.len() * 2) as u16,
+                MaximumLength: (name_w.len() * 2) as u16,
+                Buffer: name_w.as_ptr().cast_mut(),
+            };
+            let mut sd = Absolute::new(Some(&NULL_SID), Some(&NULL_SID), Dacl::List(&KEY_DACL));
+            let oa = OBJECT_ATTRIBUTES {
+                Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+                RootDirectory: core::ptr::null_mut(),
+                ObjectName: &raw const us,
+                Attributes: OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE | OBJ_FORCE_ACCESS_CHECK,
+                SecurityDescriptor: sd.pointer(),
+                SecurityQualityOfService: core::ptr::null_mut(),
+            };
+            let mut h = nk_ntabi::ob::Handle::NULL;
+            // SAFETY: valid kernel pointers.
+            let st = unsafe {
+                ZwCreateKey(
+                    &raw mut h,
+                    KEY_ALL_ACCESS,
+                    &raw const oa,
+                    0,
+                    core::ptr::null(),
+                    0,
+                    core::ptr::null_mut(),
+                )
+            };
+            if st == STATUS_SUCCESS {
+                let _ = ZwDeleteKey(h);
+                ZwClose(h);
+            }
+            st
+        };
+        if st_null_owner != STATUS_SUCCESS {
+            return Err(
+                "se.acl: a kernel forced-check create could not name the null SID as owner",
+            );
         }
 
         if crate::syscall::nt::NtShutdownSystem(99) != STATUS_INVALID_PARAMETER {

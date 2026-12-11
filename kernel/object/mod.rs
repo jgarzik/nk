@@ -269,15 +269,24 @@ pub(crate) fn init() -> Result<(), &'static str> {
         // SAFETY: `body` is a named directory object just inserted under `\FileSystem`.
         unsafe { object::entered(body, parent_dir) };
     }
-    // Standard Windows memory-condition notification events in `\KernelObjects`
-    // (created by `MmInitSystem`; opened by `tcpip.sys` and other kernel drivers).
+    let memory_sd = nk_security::sddl::parse(MEMORY_EVENT_SDDL).map_err(|_| NO_MEMORY)?;
+    // The memory manager's notification events in `\KernelObjects`, all of
+    // `MiMemoryEventNames` (`MiInitializeMemoryEvents`), opened by name by
+    // `tcpip.sys`, services and `CreateMemoryResourceNotification`. They
+    // stand in the state of a machine with memory and commit to spare, and
+    // no memory errors or hot-added memory.
     for (path, signaled) in [
-        ("\\KernelObjects\\LowMemoryCondition", 0u8),
-        ("\\KernelObjects\\HighMemoryCondition", 1u8),
         ("\\KernelObjects\\LowPagedPoolCondition", 0u8),
         ("\\KernelObjects\\HighPagedPoolCondition", 1u8),
         ("\\KernelObjects\\LowNonPagedPoolCondition", 0u8),
         ("\\KernelObjects\\HighNonPagedPoolCondition", 1u8),
+        ("\\KernelObjects\\LowMemoryCondition", 0u8),
+        ("\\KernelObjects\\HighMemoryCondition", 1u8),
+        ("\\KernelObjects\\LowCommitCondition", 1u8),
+        ("\\KernelObjects\\HighCommitCondition", 0u8),
+        ("\\KernelObjects\\MaximumCommitCondition", 0u8),
+        ("\\KernelObjects\\MemoryErrors", 0u8),
+        ("\\KernelObjects\\PhysicalMemoryChange", 0u8),
     ] {
         let _ = create_event_with_sd_inner(
             None,
@@ -287,15 +296,55 @@ pub(crate) fn init() -> Result<(), &'static str> {
             false,
             0,
             signaled,
-            None,
+            Some(&memory_sd),
             crate::syscall::capture::PreviousMode::Kernel,
         )
         .map_err(|_| NO_MEMORY)?;
     }
+    // The event the debugger subsystem signals once an error port (WER's)
+    // is registered (`DbgkpInitializePhase1SiloState`): permanent, not
+    // signalled, with `DbgkpCreateNotificationEvent`'s access list.
+    let error_port_sd =
+        nk_security::sddl::parse(&error_port_ready_sddl()).map_err(|_| NO_MEMORY)?;
+    create_event_with_sd_inner(
+        None,
+        &wide("\\KernelObjects\\SystemErrorPortReady"),
+        true,
+        false,
+        false,
+        0,
+        0,
+        Some(&error_port_sd),
+        crate::syscall::capture::PreviousMode::Kernel,
+    )
+    .map_err(|_| NO_MEMORY)?;
     match insert_link(&wide("\\DosDevices"), &wide("\\??")) {
         STATUS_SUCCESS => Ok(()),
         _ => Err(NO_MEMORY),
     }
+}
+
+/// The access list Windows gives the memory manager's notification events
+/// (`MiCreateMemoryEventSD`): anyone, app containers included, may wait
+/// on and query them; only SYSTEM and administrators may set them.
+pub(crate) const MEMORY_EVENT_SDDL: &str = "D:(A;;0x120001;;;WD)(A;;0x1F0003;;;BA)(A;;0x1F0003;;;SY)\
+     (A;;0x120001;;;AC)(A;;0x120001;;;S-1-15-2-2)";
+
+/// The access list Windows gives `\\KernelObjects\\SystemErrorPortReady`
+/// (`DbgkpCreateNotificationEvent`), in its order: LOCAL, app containers,
+/// the `lpacInstrumentation` capability and everyone may wait on and query
+/// it; only SYSTEM may set it.
+pub(crate) fn error_port_ready_sddl() -> alloc::string::String {
+    let name: Vec<u16> = "lpacInstrumentation"
+        .encode_utf16()
+        .map(nk_rtl::upcase::upcase_char)
+        .collect();
+    let (_, capability) = nk_security::capability::derive(&name);
+    let capability = nk_security::sddl::sid_string(&capability).unwrap_or_default();
+    alloc::format!(
+        "D:(A;;0x120001;;;S-1-2-0)(A;;0x120001;;;AC)(A;;0x120001;;;{capability})\
+         (A;;0x1F0003;;;SY)(A;;0x120001;;;WD)"
+    )
 }
 
 /// Give `body` the name `path`. Fails if the path is malformed, leads
@@ -1025,7 +1074,8 @@ pub(crate) unsafe fn open_by_name_with_state(
             Err(st) => {
                 if crate::debug::trace_miss() && prev_mode.is_kernel() {
                     kprintln!(
-                        "ob-miss: open_by_name({:?}) -> {:#x}",
+                        "ob-miss: pid={} open_by_name({:?}) -> {:#x}",
+                        crate::process::process::current_pid(),
                         alloc::string::String::from_utf16_lossy(path),
                         st.cast_unsigned()
                     );
@@ -1077,7 +1127,14 @@ pub(crate) unsafe fn open_by_name_with_state(
         {
             return Err(STATUS_OBJECT_TYPE_MISMATCH);
         }
-        let (parsed, extra_prev, rem) = parser.parse(found, &rest, desired_access, prev_mode)?;
+        // As Windows' `ObpLookupObjectName`: a forced access check parses
+        // as `UserMode`, so the parser checks what it creates as well.
+        let parse_mode = if force_access_check {
+            crate::syscall::capture::PreviousMode::User
+        } else {
+            prev_mode
+        };
+        let (parsed, extra_prev, rem) = parser.parse(found, &rest, desired_access, parse_mode)?;
         if let Some(expected) = expected_type
             && !core::ptr::eq(parsed.object_type(), expected)
         {
@@ -1373,6 +1430,26 @@ pub(crate) fn create_directory_with_sd_ref(
     rq: &crate::syscall::capture::Requestor<'_>,
 ) -> Result<(ObRef<object::DirectoryBody>, bool), NTSTATUS> {
     create_directory_with_sd_inner(start, path, permanent, open_if, sd, rq.mode())
+}
+
+/// Make the permanent directory `path` as the kernel itself would with
+/// `NtCreateDirectoryObject` in kernel mode: `explicit` is the descriptor
+/// asked for, completed by `SeAssignSecurity` from the current token.
+pub(crate) fn create_kernel_directory(
+    path: &[u16],
+    explicit: &crate::security::Copies,
+) -> Result<(), NTSTATUS> {
+    let mapping = object::DIRECTORY_TYPE.generic_mapping_copy();
+    let sd = crate::security::assign_created_sd_for_kernel(Some(explicit), true, &mapping)?;
+    create_directory_with_sd_inner(
+        None,
+        path,
+        true,
+        false,
+        sd.as_deref(),
+        crate::syscall::capture::PreviousMode::Kernel,
+    )
+    .map(drop)
 }
 
 fn create_directory_with_sd_inner(
@@ -1705,6 +1782,25 @@ pub(crate) fn create_event_with_sd_ref(
         sd,
         rq.mode(),
     )
+}
+
+/// Create the permanent notification event `path`, not signalled, with the
+/// kernel's default security (or open it, if it is there), as a kernel
+/// component makes an event for user mode to signal. Returns the event with
+/// a reference for the caller.
+pub(crate) fn create_permanent_event(path: &str) -> Result<ObRef<KEVENT>, NTSTATUS> {
+    create_event_with_sd_inner(
+        None,
+        &wide(path),
+        true,
+        false,
+        true,
+        0,
+        0,
+        None,
+        crate::syscall::capture::PreviousMode::Kernel,
+    )
+    .map(|(event, _)| event)
 }
 
 /// Create an unnamed kernel `NotificationEvent` (initially unsignaled) owned
@@ -2275,11 +2371,14 @@ pub(crate) unsafe fn query_name(body: *mut u8) -> Option<Vec<u16>> {
             .cast::<UNICODE_STRING>();
         // SAFETY: `info` is valid for named objects.
         let comp = unsafe { crate::rtl::copy_unicode(name_ptr) };
-        if comp.is_empty() || dir.is_null() {
+        if comp.is_empty() {
             break;
         }
         crate::rt::try_push(&mut parts, comp).ok()?;
-        if dir == ns.root.0 {
+        // As Windows' `ObQueryNameString`, the walk ends at the root or at
+        // an object in no directory (a desktop, named by its window
+        // station's parse procedure), which is then named below the root.
+        if dir.is_null() || dir == ns.root.0 {
             break;
         }
         cur = dir;
@@ -2804,6 +2903,12 @@ mod embedded_tests {
             // SAFETY: `named` is a live named object held by this test.
             if unsafe { read_name(named) } != Some((core::ptr::null_mut(), "NkNamed".into(), 1)) {
                 return Err("a named object not yet in a directory does not say so");
+            }
+            // As Windows' `ObQueryNameString`: the name of an object in no
+            // directory is its own, below the root (a desktop's is `\Default`).
+            // SAFETY: `named` is a live named object held by this test.
+            if unsafe { query_name(named) } != Some(wide("\\NkNamed")) {
+                return Err("a named object in no directory has no name to query");
             }
             // SAFETY: `named` is a live named object held by this test.
             if unsafe { insert(&wide(AT), named) } != STATUS_SUCCESS {

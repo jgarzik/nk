@@ -89,6 +89,9 @@ pub enum Error {
     /// The write would exceed `MAX_VALUE_BYTES` or the hive's live byte quota
     /// (`STATUS_REGISTRY_QUOTA_LIMIT`); nothing was changed.
     QuotaExceeded,
+    /// A key that is not volatile cannot be made under a volatile one
+    /// (`STATUS_CHILD_MUST_BE_VOLATILE`).
+    ChildMustBeVolatile,
 }
 
 struct Value {
@@ -116,6 +119,9 @@ struct Key {
     last_write: u64,
     /// It is a symbolic link to another key.
     link: bool,
+    /// Volatile (`REG_OPTION_VOLATILE`): kept in memory only, never
+    /// written to its hive's file. Its subkeys are volatile too.
+    volatile: bool,
     /// How many handles are open to it.
     open: u32,
     /// Deleted: gone from its parent, empty, and refusing every
@@ -379,6 +385,7 @@ impl Hive {
             security: Vec::new(),
             last_write: 0,
             link: false,
+            volatile: false,
             open: 0,
             deleted: false,
         };
@@ -672,6 +679,14 @@ impl Hive {
         if !self.keys[key].link {
             return Ok(key);
         }
+        let path = self.link_path(key, links)?;
+        self.walk(0, components(&path), links)
+    }
+
+    /// The path, below the root, that the link `key` names, a use of
+    /// `links` spent on it. A link with no usable target, or a look-up
+    /// that has used up its `links`, leads nowhere (`NotFound`).
+    fn link_path(&self, key: usize, links: &mut u32) -> Result<Vec<u16>, Error> {
         *links = links.checked_sub(1).ok_or(Error::NotFound)?;
         let (_, kind, data) = self.value(KeyId(key), LINK_VALUE)?;
         if kind != REG_LINK {
@@ -686,11 +701,19 @@ impl Hive {
                 .iter()
                 .map(|c| u16::from_le_bytes(*c)),
         );
-        let mut parts = components(&path);
-        if !parts.next().is_some_and(|root| same(root, ROOT)) {
+        let backslash = u16::from(b'\\');
+        let first = path
+            .iter()
+            .position(|&c| c != backslash)
+            .unwrap_or(path.len());
+        let end = path[first..]
+            .iter()
+            .position(|&c| c == backslash)
+            .map_or(path.len(), |at| first + at);
+        if !same(&path[first..end], ROOT) {
             return Err(Error::NotFound);
         }
-        self.walk(0, parts, links)
+        Ok(path.split_off(end))
     }
 
     /// The key the names `parts` lead to from `key`, one below
@@ -716,12 +739,44 @@ impl Hive {
             .map(KeyId)
     }
 
+    /// [`Hive::open`] for `OBJ_OPENLINK`: a symbolic link at the end of
+    /// `path` is the key opened, not followed. Links before the end are
+    /// followed.
+    pub fn open_link(&self, start: KeyId, path: &[u16]) -> Result<KeyId, Error> {
+        let mut links = MAX_LINKS;
+        let mut parts = components(path).peekable();
+        let mut key = self.live(start)?;
+        while let Some(name) = parts.next() {
+            let child = self.child(key, name).ok_or(Error::NotFound)?;
+            key = if parts.peek().is_some() {
+                self.target(child, &mut links)?
+            } else {
+                child
+            };
+        }
+        Ok(KeyId(key))
+    }
+
     /// Open the key `path` names, creating it if it is not there. Only
     /// the last part of the path is created: the keys above it must
     /// exist. Says whether the key is new. Symbolic links are followed
     /// as [`Hive::open`] follows them, so a key made below a link is
     /// made below the link's target.
     pub fn create(&mut self, start: KeyId, path: &[u16]) -> Result<(KeyId, bool), Error> {
+        self.create_with(start, path, false)
+    }
+
+    /// [`Hive::create`], making a new key volatile if `volatile` says so
+    /// (`REG_OPTION_VOLATILE`). A key that exists is opened as it is. As on
+    /// Windows, a key that is not volatile cannot be made under one that
+    /// is: [`Error::ChildMustBeVolatile`]. A path that ends at a link whose
+    /// target is not there is not gone through ([`Hive::reparse`]).
+    pub fn create_with(
+        &mut self,
+        start: KeyId,
+        path: &[u16],
+        volatile: bool,
+    ) -> Result<(KeyId, bool), Error> {
         let mut links = MAX_LINKS;
         let mut key = self.live(start)?;
         let mut parts = components(path).peekable();
@@ -729,10 +784,37 @@ impl Hive {
             key = match self.child(key, name) {
                 Some(child) => self.target(child, &mut links)?,
                 None if parts.peek().is_some() => return Err(Error::NotFound),
-                None => return Ok((KeyId(self.add_child(key, name)?), true)),
+                None if self.keys[key].volatile && !volatile => {
+                    return Err(Error::ChildMustBeVolatile);
+                }
+                None => {
+                    let new = self.add_child(key, name)?;
+                    self.keys[new].volatile = volatile;
+                    return Ok((KeyId(new), true));
+                }
             };
         }
         Ok((KeyId(key), false))
+    }
+
+    /// Where a create of `path` from `start` is reparsed to: for a path that
+    /// ends at a symbolic link whose target is not there, the path below the
+    /// root (`\\Registry`) that the link names; otherwise `None`. As Windows
+    /// answers such a create with `STATUS_REPARSE`, the caller creates that
+    /// path instead, asking again for each link of a chain, so that each
+    /// step is checked where it is.
+    pub fn reparse(&self, start: KeyId, path: &[u16]) -> Result<Option<Vec<u16>>, Error> {
+        let last = match self.open_link(start, path) {
+            Ok(last) => last.0,
+            Err(Error::NotFound) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let mut links = MAX_LINKS;
+        if !self.keys[last].link || self.target(last, &mut links).is_ok() {
+            return Ok(None);
+        }
+        let mut links = MAX_LINKS;
+        self.link_path(last, &mut links).map(Some)
     }
 
     /// Make the subkey `name` of `key`, which has none of that name.
@@ -1564,5 +1646,81 @@ mod tests {
         assert_eq!(dst.live_bytes(), before_bytes);
         assert_eq!(dst.open(target, &w("A")), Err(Error::NotFound));
         assert_eq!(dst.open(target, &w("B")), Err(Error::NotFound));
+    }
+
+    #[test]
+    fn a_volatile_key_takes_only_volatile_children() {
+        let mut hive = Hive::new();
+        let root = hive.root().unwrap();
+        let (stable, _) = hive.create(root, &w("Stable")).unwrap();
+        let (fleeting, new) = hive.create_with(stable, &w("Fleeting"), true).unwrap();
+        assert!(new);
+        assert_eq!(hive.is_volatile(stable), Ok(false));
+        assert_eq!(hive.is_volatile(fleeting), Ok(true));
+        assert_eq!(
+            hive.create(fleeting, &w("Stays")),
+            Err(Error::ChildMustBeVolatile)
+        );
+        assert_eq!(hive.open(fleeting, &w("Stays")), Err(Error::NotFound));
+        let (child, _) = hive.create_with(fleeting, &w("Also"), true).unwrap();
+        assert_eq!(hive.is_volatile(child), Ok(true));
+        // An existing key is opened as it is, whatever is asked.
+        assert_eq!(
+            hive.create_with(root, &w("Stable"), true),
+            Ok((stable, false))
+        );
+        assert_eq!(hive.create(stable, &w("Fleeting")), Ok((fleeting, false)));
+        assert_eq!(hive.is_volatile(stable), Ok(false));
+    }
+
+    #[test]
+    fn open_link_stops_at_a_final_link() {
+        let mut hive = Hive::new();
+        let root = hive.root().unwrap();
+        let (target, _) = hive.create(root, &w("Target")).unwrap();
+        let (via, _) = hive.create(root, &w("Via")).unwrap();
+        hive.link_to(via, &w("\\Registry\\Target")).unwrap();
+        let (link, _) = hive.create(target, &w("Link")).unwrap();
+        hive.link_to(link, &w("\\Registry\\Target")).unwrap();
+        assert_eq!(hive.open(root, &w("Target\\Link")), Ok(target));
+        assert_eq!(hive.open_link(root, &w("Target\\Link")), Ok(link));
+        // A link before the end is followed.
+        assert_eq!(hive.open_link(root, &w("Via\\Link")), Ok(link));
+        // A key that is not a link opens as it is.
+        assert_eq!(hive.open_link(root, &w("Target")), Ok(target));
+        assert_eq!(hive.open_link(root, &w("")), Ok(root));
+        assert_eq!(hive.open_link(root, &w("None")), Err(Error::NotFound));
+    }
+
+    #[test]
+    fn a_create_ending_at_a_link_to_nothing_is_reparsed_not_made() {
+        let mut hive = Hive::new();
+        let root = hive.root().unwrap();
+        let (sam, _) = hive.create(root, &w("SAM")).unwrap();
+        let (security, _) = hive.create(root, &w("Security")).unwrap();
+        let (link, _) = hive.create_with(security, &w("SAM"), true).unwrap();
+        hive.link_to(link, &w("\\Registry\\SAM\\SAM")).unwrap();
+        // The hive makes nothing through the link: whoever creates
+        // reparses, and checks and makes the target where it is.
+        assert_eq!(hive.create(root, &w("Security\\SAM")), Err(Error::NotFound));
+        assert_eq!(hive.open(sam, &w("SAM")), Err(Error::NotFound));
+        assert_eq!(
+            hive.reparse(root, &w("Security\\SAM")),
+            Ok(Some(w("\\SAM\\SAM")))
+        );
+        // A chain is reparsed one link at a time.
+        let (first, _) = hive.create_with(security, &w("First"), true).unwrap();
+        hive.link_to(first, &w("\\Registry\\Security\\SAM"))
+            .unwrap();
+        assert_eq!(
+            hive.reparse(root, &w("Security\\First")),
+            Ok(Some(w("\\Security\\SAM")))
+        );
+        let (made, new) = hive.create(root, &w("SAM\\SAM")).unwrap();
+        assert!(new);
+        assert_eq!(hive.open(root, &w("Security\\First")), Ok(made));
+        assert_eq!(hive.reparse(root, &w("Security\\First")), Ok(None));
+        assert_eq!(hive.reparse(root, &w("SAM")), Ok(None));
+        assert_eq!(hive.reparse(root, &w("None")), Ok(None));
     }
 }

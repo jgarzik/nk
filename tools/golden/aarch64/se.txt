@@ -3,6 +3,7 @@ se.descriptor ok
 se.capture ok
 se.device ok
 se.token ok
+se.capture-user-address ok
 se.subject-context ok
 se.access-state ok
 se.access-check ok

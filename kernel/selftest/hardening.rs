@@ -5752,7 +5752,7 @@ nk_harden_ss_end:
             //     records when the client times out and the server's reply fails.
             {
                 use nk_ntabi::alpc::{
-                    ALPC_MSGFLG_REPLY_MESSAGE, ALPC_MSGFLG_SYNC_REQUEST, ALPC_PORT_ATTRIBUTES,
+                    ALPC_MSGFLG_RELEASE_MESSAGE, ALPC_MSGFLG_SYNC_REQUEST, ALPC_PORT_ATTRIBUTES,
                     PORT_MESSAGE,
                 };
                 let before_senders = crate::alpc::delivered_sender_count();
@@ -6082,14 +6082,17 @@ nk_harden_ss_end:
                         &raw const short_to,
                     )
                 };
+                let mut st_reply = STATUS_SUCCESS;
                 if st_recv == STATUS_SUCCESS {
-                    // Server attempts to reply to the abandoned message -> fails,
-                    // and MUST remove the `DELIVERED_SENDERS` entry.
+                    // Server replies to the abandoned message as RPC does
+                    // (a release of it on the connection port). The client's
+                    // port is still connected, so the reply succeeds and is
+                    // dropped, and the `DELIVERED_SENDERS` entry goes.
                     // SAFETY: kernel pointers.
-                    let _ = unsafe {
+                    st_reply = unsafe {
                         crate::syscall::nt::NtAlpcSendWaitReceivePort(
-                            comm_port,
-                            ALPC_MSGFLG_REPLY_MESSAGE,
+                            srv_port,
+                            ALPC_MSGFLG_RELEASE_MESSAGE,
                             &raw mut srv_msg,
                             core::ptr::null_mut(),
                             core::ptr::null_mut(),
@@ -6129,9 +6132,66 @@ nk_harden_ss_end:
                         core::ptr::null(),
                     )
                 };
+                // A request whose client port then closes: the reply fails
+                // with `STATUS_PORT_DISCONNECTED`, as in Windows.
+                // SAFETY: kernel pointers.
+                let st_req2 = unsafe {
+                    crate::syscall::nt::NtAlpcSendWaitReceivePort(
+                        cli_port,
+                        ALPC_MSGFLG_SYNC_REQUEST,
+                        &raw mut req,
+                        core::ptr::null_mut(),
+                        &raw mut reply_buf,
+                        &raw mut reply_len,
+                        core::ptr::null_mut(),
+                        &raw const short_to,
+                    )
+                };
+                srv_len = size_of::<PORT_MESSAGE>();
+                // SAFETY: kernel pointers.
+                let st_recv2 = unsafe {
+                    crate::syscall::nt::NtAlpcSendWaitReceivePort(
+                        srv_port,
+                        0,
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        &raw mut srv_msg,
+                        &raw mut srv_len,
+                        core::ptr::null_mut(),
+                        &raw const short_to,
+                    )
+                };
                 let _ = crate::syscall::nt::NtClose(cli_port);
+                // SAFETY: kernel pointers.
+                let st_reply2 = unsafe {
+                    crate::syscall::nt::NtAlpcSendWaitReceivePort(
+                        srv_port,
+                        ALPC_MSGFLG_RELEASE_MESSAGE,
+                        &raw mut srv_msg,
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        core::ptr::null(),
+                    )
+                };
                 let _ = crate::syscall::nt::NtClose(comm_port);
                 let _ = crate::syscall::nt::NtClose(srv_port);
+                if st_reply != STATUS_SUCCESS {
+                    kprintln!("selftest: ALPC reply to a timed-out request: {st_reply:#x}");
+                    return Err("ALPC release-reply to a timed-out request did not succeed");
+                }
+                if st_req2 != STATUS_TIMEOUT
+                    || st_recv2 != STATUS_SUCCESS
+                    || st_reply2 != nk_ntabi::status::STATUS_PORT_DISCONNECTED
+                {
+                    kprintln!(
+                        "selftest: ALPC reply after client close: {st_req2:#x} {st_recv2:#x} {st_reply2:#x}"
+                    );
+                    return Err(
+                        "ALPC reply to a closed client did not fail with STATUS_PORT_DISCONNECTED",
+                    );
+                }
                 if st_big != nk_ntabi::status::STATUS_PORT_MESSAGE_TOO_LONG {
                     return Err(
                         "ALPC accepted TotalLength > MaxMessageLength (double-counted header)",

@@ -728,4 +728,58 @@ fn broken_list(r: &mut Report, _: &BootInfo) {
 }
 
 /// This file's test groups, in the order they run.
-pub(super) static GROUPS: &[&Group] = &[&REQUESTOR, &STREAM_CONTEXTS, &DRIVER_PAGING, &BROKEN_LIST];
+/// `\Device\VolumesSafeForWriteAccess`, the event smss signals once its
+/// start-up programs (`autochk`) have run on the volumes: there before
+/// smss, not signalled, and until then the volume start-up programs are
+/// not complete.
+pub(super) static SMSS_EVENT: Group = Group {
+    names: &["fsrtl.volumes-safe-event"],
+    run: |r, _| r.check(SMSS_EVENT.names[0], volumes_safe_event),
+    manual: false,
+};
+
+fn volumes_safe_event() -> Result<(), &'static str> {
+    use crate::syscall::zw::{ZwOpenEvent, ZwWaitForSingleObject};
+    use nk_ntabi::io::UNICODE_STRING;
+    use nk_ntabi::ob::{Handle, OBJ_KERNEL_HANDLE, OBJECT_ATTRIBUTES};
+    use nk_ntabi::status::{STATUS_SUCCESS, STATUS_TIMEOUT};
+    const SYNCHRONIZE_QUERY: u32 = 0x0010_0001;
+    let path: alloc::vec::Vec<u16> = "\\Device\\VolumesSafeForWriteAccess"
+        .encode_utf16()
+        .collect();
+    let bytes = u16::try_from(path.len() * 2).map_err(|_| "name too long")?;
+    let text = UNICODE_STRING {
+        Length: bytes,
+        MaximumLength: bytes,
+        Buffer: path.as_ptr().cast_mut(),
+    };
+    let oa = OBJECT_ATTRIBUTES {
+        Length: u32::try_from(size_of::<OBJECT_ATTRIBUTES>()).unwrap_or(u32::MAX),
+        RootDirectory: core::ptr::null_mut(),
+        ObjectName: &raw const text,
+        Attributes: OBJ_KERNEL_HANDLE,
+        SecurityDescriptor: core::ptr::null_mut(),
+        SecurityQualityOfService: core::ptr::null_mut(),
+    };
+    let mut event = Handle::NULL;
+    // SAFETY: the attributes, the name and the output are locals.
+    if unsafe { ZwOpenEvent(&raw mut event, SYNCHRONIZE_QUERY, &raw const oa) } != STATUS_SUCCESS {
+        return Err("there is no \\Device\\VolumesSafeForWriteAccess for smss to signal");
+    }
+    let now = 0i64;
+    // SAFETY: a handle just opened; the timeout is a local.
+    let waited = unsafe { ZwWaitForSingleObject(event, 0, &raw const now) };
+    let _ = crate::object::handle::close(event.as_u64());
+    if waited != STATUS_TIMEOUT || fsrtl::device::FsRtlAreVolumeStartupApplicationsComplete() != 0 {
+        return Err("volume start-up programs were reported complete before smss ran them");
+    }
+    Ok(())
+}
+
+pub(super) static GROUPS: &[&Group] = &[
+    &REQUESTOR,
+    &STREAM_CONTEXTS,
+    &DRIVER_PAGING,
+    &BROKEN_LIST,
+    &SMSS_EVENT,
+];

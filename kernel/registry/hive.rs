@@ -943,10 +943,59 @@ pub(crate) fn initialize_registry(rq: &Requestor<'_>, _boot_condition: u16) -> N
                 }
             }
             load_drivers_hive();
+            // The links the pinned kernel's `CmpFinishSystemHivesLoad`
+            // makes once the SECURITY and DEFAULT hives are loaded
+            // (`CmpLinkKeyToHive`); `lsass.exe` opens SAM by the first.
+            link_key_to_hive("Machine\\Security\\SAM", "\\Registry\\Machine\\SAM\\SAM");
+            link_key_to_hive("User\\S-1-5-18", "\\Registry\\User\\.Default");
         });
     }
 
     Ok(NtSuccess::SUCCESS)
+}
+
+/// `CmpLinkKeyToHive`: make `link` (below `\Registry`) a volatile symbolic
+/// link to the key `target` names. As on Windows, this is a kernel-mode
+/// `ZwCreateKey` with `REG_OPTION_VOLATILE | REG_OPTION_CREATE_LINK` and
+/// no explicit descriptor, so the link inherits its parent's, then a
+/// `SymbolicLinkValue`. Nothing is made if the key above `link` is not
+/// there; a key already there is left as it is.
+fn link_key_to_hive(link: &str, target: &str) {
+    let Ok(root) = HIVE.lock().root() else {
+        return;
+    };
+    let system = nk_security::token::Token::system();
+    let made = super::create_below_id(
+        root,
+        &wide(link),
+        false,
+        super::REG_OPTION_VOLATILE | super::REG_OPTION_CREATE_LINK,
+        &[],
+        Ok(None),
+        Some(&system),
+        crate::syscall::capture::PreviousMode::Kernel,
+    );
+    let st = match made {
+        Ok((key, true)) => {
+            let bytes: Vec<u8> = wide(target)
+                .iter()
+                .flat_map(|unit| unit.to_le_bytes())
+                .collect();
+            super::set_value(
+                key.id(),
+                &wide("SymbolicLinkValue"),
+                nk_registry::REG_LINK,
+                &bytes,
+            )
+        }
+        Ok((_, false)) | Err(STATUS_OBJECT_NAME_NOT_FOUND | STATUS_OBJECT_NAME_COLLISION) => {
+            STATUS_SUCCESS
+        }
+        Err(st) => st,
+    };
+    if st != STATUS_SUCCESS {
+        kprintln!("cm: could not link {link} to {target}: {st:#x}");
+    }
 }
 
 /// [`NtFlushKey`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-zwflushkey):

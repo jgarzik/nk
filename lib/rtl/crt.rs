@@ -161,6 +161,19 @@ pub fn isspace(c: i32) -> i32 {
     if matches!(c, 9..=13 | 32) { 8 } else { 0 }
 }
 
+/// [`iswspace`](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/isspace-iswspace-isspace-l-iswspace-l):
+/// the space flag (8) of the kernel's wide character table, which
+/// classifies only the first 256 characters: the C-locale spaces and the
+/// no-break space (U+00A0) are spaces; every character from U+0100 up is
+/// not, as in the pinned kernel's `iswctype`.
+pub fn iswspace(c: u16) -> i32 {
+    if matches!(c, 9..=13 | 0x20 | 0xA0) {
+        8
+    } else {
+        0
+    }
+}
+
 /// `_strupr` in the C locale: the upper case of one character, `a` to
 /// `z` only.
 pub fn upper(c: u8) -> u8 {
@@ -532,6 +545,10 @@ mod tests {
         for c in -1..=255 {
             let space = [9, 10, 11, 12, 13, 32].contains(&c);
             assert_eq!(isspace(c), if space { 8 } else { 0 }, "{c}");
+        }
+        for c in 0..=u16::MAX {
+            let space = [9, 10, 11, 12, 13, 0x20, 0xA0].contains(&c);
+            assert_eq!(iswspace(c), if space { 8 } else { 0 }, "{c:#x}");
         }
         for c in 0..=u8::MAX {
             let expected = if c.is_ascii_lowercase() { c - 0x20 } else { c };

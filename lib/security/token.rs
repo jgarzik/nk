@@ -533,6 +533,16 @@ impl Token {
         self.restricted || !self.restricted_sids.is_empty()
     }
 
+    /// [`RtlIsSandboxedToken`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtlissandboxedtoken)'s
+    /// answer: the token could not read the control of an object labelled
+    /// medium integrity, because it runs below medium integrity (a low
+    /// box or AppContainer token among them) or its restricting SIDs
+    /// limit reads. Write-restricted SIDs do not limit `READ_CONTROL`.
+    pub fn is_sandboxed(&self) -> bool {
+        self.effective_integrity_level() < SECURITY_MANDATORY_MEDIUM_RID
+            || (self.is_restricted() && !self.write_restricted)
+    }
+
     /// Apply a new set of restricting SIDs from `NtFilterToken` / `SeFilterToken`.
     /// When the token is already restricted, the resulting restricting SID list
     /// is the intersection of the existing and new sets while preserving
@@ -973,5 +983,21 @@ mod tests {
             token.effective_integrity_level(),
             SECURITY_MANDATORY_LOW_RID
         );
+    }
+
+    #[test]
+    fn sandboxed_means_below_medium_or_restricted_for_reads() {
+        let mut token = Token::system();
+        assert!(!token.is_sandboxed());
+        token.set_integrity_level(SECURITY_MANDATORY_MEDIUM_RID);
+        assert!(!token.is_sandboxed());
+        token.set_integrity_level(SECURITY_MANDATORY_LOW_RID);
+        assert!(token.is_sandboxed());
+        token.set_integrity_level(SECURITY_MANDATORY_MEDIUM_RID);
+        token.restricted = true;
+        assert!(token.is_sandboxed());
+        // Write-restricted SIDs do not restrict READ_CONTROL.
+        token.write_restricted = true;
+        assert!(!token.is_sandboxed());
     }
 }

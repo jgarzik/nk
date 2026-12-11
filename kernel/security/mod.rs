@@ -298,10 +298,20 @@ impl Copies {
     /// Copy and validate the parts of `sd` selected by `info_mask`
     /// (`OWNER | GROUP | DACL | SACL` `SECURITY_INFORMATION` bits).
     ///
+    /// A descriptor at a user-range address (a driver may pass one it has
+    /// probed) is copied fault-safely, as [`capture_sd`] copies it.
+    ///
     /// # Safety
     /// `sd` points to a security descriptor whose selected parts are readable
     /// where the header says.
     pub(crate) unsafe fn try_of_selected(sd: *const u8, info_mask: u32) -> Result<Self, NTSTATUS> {
+        if (sd.addr() as u64) < crate::memory::user::USER_PROBE_ADDRESS {
+            // SAFETY: `Requestor::kernel` names the kernel-mode caller this is.
+            let rq = unsafe { crate::syscall::capture::Requestor::kernel() };
+            // SAFETY: `capture_sd` copies a user-range descriptor fault-safely.
+            let all = unsafe { capture_sd(sd.cast(), &rq) }?;
+            return Ok(all.selected(info_mask));
+        }
         const PART_BITS: [u32; 4] = [
             nk_security::OWNER_SECURITY_INFORMATION,
             nk_security::GROUP_SECURITY_INFORMATION,
@@ -355,6 +365,27 @@ impl Copies {
             sacl,
             dacl,
         })
+    }
+
+    /// These copies with only the parts `info_mask` selects.
+    fn selected(self, info_mask: u32) -> Self {
+        let has = |bits: u32| info_mask & bits != 0;
+        Self {
+            control: self.control,
+            owner: self
+                .owner
+                .filter(|_| has(nk_security::OWNER_SECURITY_INFORMATION)),
+            group: self
+                .group
+                .filter(|_| has(nk_security::GROUP_SECURITY_INFORMATION)),
+            sacl: self.sacl.filter(|_| {
+                has(nk_security::SACL_SECURITY_INFORMATION
+                    | nk_security::LABEL_SECURITY_INFORMATION)
+            }),
+            dacl: self
+                .dacl
+                .filter(|_| has(nk_security::DACL_SECURITY_INFORMATION)),
+        }
     }
 
     /// All four `SECURITY_INFORMATION` component bits (`OWNER | GROUP | SACL | DACL`).
@@ -881,10 +912,7 @@ unsafe fn add_access_allowed_ace_raw(
             unsafe { core::ptr::copy_nonoverlapping(list.as_ptr(), acl, list.len()) };
             STATUS_SUCCESS
         }
-        Err(AclError::InvalidSid) => STATUS_INVALID_SID,
-        Err(AclError::RevisionMismatch) => STATUS_REVISION_MISMATCH,
-        Err(AclError::InvalidAcl) => STATUS_INVALID_ACL,
-        Err(AclError::NoRoom) => STATUS_ALLOTTED_SPACE_EXCEEDED,
+        Err(e) => acl_status(e),
     }
 }
 
@@ -919,22 +947,41 @@ pub(crate) unsafe extern "C" fn RtlAddAccessAllowedAceEx(
     unsafe { add_access_allowed_ace_raw(acl, revision, flags, mask, sid) }
 }
 
+/// The status an ACL edit's refusal is reported as.
+fn acl_status(e: AclError) -> NTSTATUS {
+    match e {
+        AclError::InvalidSid => STATUS_INVALID_SID,
+        AclError::RevisionMismatch => STATUS_REVISION_MISMATCH,
+        AclError::InvalidAcl => STATUS_INVALID_ACL,
+        AclError::NoRoom => STATUS_ALLOTTED_SPACE_EXCEEDED,
+        AclError::InvalidParameter => STATUS_INVALID_PARAMETER,
+    }
+}
+
 /// [`RtlAddProcessTrustLabelAce`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtladdprocesstrustlabelace):
 /// append a `SYSTEM_PROCESS_TRUST_LABEL_ACE` entry to `acl` (`partmgr.sys`,
-/// `volmgr.sys`).
+/// `volmgr.sys`), with the pinned kernel's checks
+/// (`nk_security::add_process_trust_label_ace`).
 ///
 /// # Safety
-/// `acl` points to an initialized `ACL`; `sid` points to a valid `SID`.
+/// `acl` is null or points to an `ACL`; `sid` is null or points to a `SID`.
 #[allow(non_snake_case)]
 pub(crate) unsafe extern "C" fn RtlAddProcessTrustLabelAce(
     acl: *mut u8,
     revision: u32,
     flags: u32,
     sid: PSID,
+    ace_type: u8,
     mask: u32,
 ) -> NTSTATUS {
-    if acl.is_null() || sid.is_null() {
+    if acl.is_null() {
+        return STATUS_INVALID_ACL;
+    }
+    if ace_type != nk_security::SYSTEM_PROCESS_TRUST_LABEL_ACE {
         return STATUS_INVALID_PARAMETER;
+    }
+    if sid.is_null() {
+        return STATUS_INVALID_SID;
     }
     // SAFETY: caller guarantees `acl` points to a readable ACL header.
     let room = unsafe { acl_length(acl) }.max(nk_security::ACL_HEADER);
@@ -948,21 +995,14 @@ pub(crate) unsafe extern "C" fn RtlAddProcessTrustLabelAce(
     let Some(who) = (unsafe { copied(sid, sid_len) }) else {
         return STATUS_INSUFFICIENT_RESOURCES;
     };
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "ACE_HEADER::AceFlags is 8-bit; NT DDI passes AceFlags in a ULONG"
-    )]
-    let ace_flags = flags as u8;
-    match nk_security::add_process_trust_label_ace(&mut list, revision, ace_flags, &who, mask) {
+    match nk_security::add_process_trust_label_ace(&mut list, revision, flags, &who, ace_type, mask)
+    {
         Ok(()) => {
             // SAFETY: caller guarantees `acl` is writable for `list.len() == room` bytes.
             unsafe { core::ptr::copy_nonoverlapping(list.as_ptr(), acl, list.len()) };
             STATUS_SUCCESS
         }
-        Err(AclError::InvalidSid) => STATUS_INVALID_SID,
-        Err(AclError::RevisionMismatch) => STATUS_REVISION_MISMATCH,
-        Err(AclError::InvalidAcl) => STATUS_INVALID_ACL,
-        Err(AclError::NoRoom) => STATUS_ALLOTTED_SPACE_EXCEEDED,
+        Err(e) => acl_status(e),
     }
 }
 
@@ -1100,6 +1140,16 @@ pub(crate) unsafe extern "C" fn RtlAddAce(
     STATUS_SUCCESS
 }
 
+/// Whether `sid` is an enabled SID of `token` and, for a restricted
+/// token that is not write-restricted, also an enabled restricting SID
+/// (`RtlCheckTokenMembership`'s answer).
+pub(crate) fn token_is_member(token: &nk_security::token::Token, sid: &[u8]) -> bool {
+    token.has_sid(sid, false)
+        && (!token.is_restricted()
+            || token.write_restricted
+            || token.has_restricted_sid(sid, false))
+}
+
 /// [`RtlCheckTokenMembership`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/):
 /// check whether `sid` is enabled in `token_handle` (or the current effective
 /// token when null). NK's SYSTEM token is a member of SYSTEM, Administrators,
@@ -1142,19 +1192,12 @@ pub(crate) unsafe extern "C" fn RtlCheckTokenMembership(
             Ok(r) => r,
             Err(st) => return st,
         };
-        let snap = tok_ref.snapshot();
-        snap.has_sid(sid_slice, false)
-            && (!snap.is_restricted()
-                || snap.write_restricted
-                || snap.has_restricted_sid(sid_slice, false))
+        token_is_member(&tok_ref.snapshot(), sid_slice)
     } else {
         let Some(snap) = token::snapshot_current_effective() else {
             return STATUS_NO_TOKEN;
         };
-        snap.has_sid(sid_slice, false)
-            && (!snap.is_restricted()
-                || snap.write_restricted
-                || snap.has_restricted_sid(sid_slice, false))
+        token_is_member(&snap, sid_slice)
     };
     // SAFETY: per the contract.
     unsafe { is_member.write(u8::from(member)) };
@@ -2012,8 +2055,9 @@ pub(crate) unsafe fn capture_acl(
 /// validating its revision, SIDs, and ACLs.
 ///
 /// # Safety
-/// For `KernelMode`, `descriptor` must point to a valid security descriptor.
-/// For `UserMode`, every pointer is probed and copied fault-safely.
+/// For `KernelMode`, `descriptor` must point to a valid security descriptor;
+/// one at a user-mode address is copied fault-safely without a probe. For
+/// `UserMode`, every pointer is probed and copied fault-safely.
 pub(crate) unsafe fn capture_sd(
     descriptor: *const c_void,
     rq: &crate::syscall::capture::Requestor<'_>,
@@ -2022,7 +2066,11 @@ pub(crate) unsafe fn capture_sd(
     if descriptor.is_null() {
         return Err(STATUS_INVALID_PARAMETER);
     }
-    if !rq.is_user() {
+    // A kernel-mode caller may still pass a descriptor at a user-mode address
+    // (win32k does, after probing it): that one is copied fault-safely, below,
+    // where only the probe depends on `rq`.
+    let in_user_range = (descriptor.addr() as u64) < crate::memory::user::USER_PROBE_ADDRESS;
+    if !rq.is_user() && !in_user_range {
         // SAFETY: kernel-mode contract guarantees `descriptor` points to a readable SD header.
         if !unsafe { known_revision(descriptor.cast()) } {
             return Err(STATUS_UNKNOWN_REVISION);
@@ -2417,6 +2465,16 @@ pub(crate) unsafe fn assign_created_sd_with_parent(
         mapping_ref,
         mode.is_kernel(),
     )
+}
+
+/// `SeAssignSecurity` for an object the kernel itself creates, with no
+/// parent descriptor to inherit from.
+pub(crate) fn assign_created_sd_for_kernel(
+    explicit: Option<&Copies>,
+    is_directory: bool,
+    mapping: &nk_ntabi::ob::GENERIC_MAPPING,
+) -> Result<Option<Vec<u8>>, NTSTATUS> {
+    assign_created_sd_inner(None, explicit, is_directory, mapping, true)
 }
 
 fn assign_created_sd_inner(

@@ -333,6 +333,14 @@ impl PinnedKey {
         Self(key)
     }
 
+    /// [`PinnedKey::open`] for `OBJ_OPENLINK`: a link at the end of `path`
+    /// is the key pinned, not followed.
+    pub(super) fn open_link(start: KeyId, path: &[u16]) -> Result<Self, NTSTATUS> {
+        let mut hive = HIVE.lock();
+        let key = hive.open_link(start, path).map_err(status)?;
+        Ok(Self::pin(&mut hive, key))
+    }
+
     /// Open `path` below `start` and pin the resulting key under `HIVE.lock()`.
     pub(super) fn open(start: KeyId, path: &[u16]) -> Result<Self, NTSTATUS> {
         let mut hive = HIVE.lock();
@@ -706,7 +714,12 @@ fn build(
             .map_err(|_| NO_MEMORY)?;
         }
     }
-    let link = make(hive, system, "CurrentControlSet").map_err(|_| NO_MEMORY)?;
+    // Volatile, as Windows makes it at every boot: never written to the
+    // SYSTEM hive's file.
+    let (link, _) = hive
+        .create_with(system, &wide("CurrentControlSet"), true)
+        .map_err(|_| NO_MEMORY)?;
+    stamp_new(hive, link, now).map_err(|_| NO_MEMORY)?;
     hive.link_to(
         link,
         &wide(&alloc::format!("\\Registry\\Machine\\System\\{set}")),
@@ -888,6 +901,7 @@ fn status(error: Error) -> NTSTATUS {
         Error::Deleted => STATUS_KEY_DELETED,
         Error::HasSubkeys => STATUS_CANNOT_DELETE,
         Error::QuotaExceeded => STATUS_REGISTRY_QUOTA_LIMIT,
+        Error::ChildMustBeVolatile => STATUS_CHILD_MUST_BE_VOLATILE,
     }
 }
 
@@ -968,6 +982,7 @@ impl Held {
 const KEY_QUERY_VALUE: u32 = 0x0001;
 const KEY_SET_VALUE: u32 = 0x0002;
 const KEY_CREATE_SUB_KEY: u32 = 0x0004;
+const KEY_CREATE_LINK: u32 = 0x0020;
 const KEY_ENUMERATE_SUB_KEYS: u32 = 0x0008;
 const KEY_NOTIFY: u32 = 0x0010;
 const DELETE: u32 = 0x0001_0000;
@@ -1011,11 +1026,22 @@ fn absolute(path: &[u16]) -> Result<(Held, Vec<u16>), NTSTATUS> {
 /// `REG_OPTION_BACKUP_RESTORE` (`winnt.h`): bypass DACL checks for rights
 /// covered by enabled `SeBackupPrivilege` / `SeRestorePrivilege`.
 const REG_OPTION_BACKUP_RESTORE: u32 = 0x0000_0004;
+/// How many links one key create is reparsed through before it is given
+/// up as leading nowhere.
+const MAX_REPARSE: usize = 16;
+/// `REG_OPTION_VOLATILE` (`winnt.h`): a new key lives in memory only.
+const REG_OPTION_VOLATILE: u32 = 0x0000_0001;
+/// `REG_OPTION_CREATE_LINK` (`winnt.h`): a new key is a symbolic link,
+/// whose `SymbolicLinkValue` names its target.
+const REG_OPTION_CREATE_LINK: u32 = 0x0000_0002;
 
 /// Parse context passed through [`crate::object::ParseContext::Typed`] into
 /// [`parse_key_typed`].
 struct KeyParseContext<'a> {
     create: bool,
+    /// `OBJ_OPENLINK`: a symbolic link at the end of the path is opened
+    /// as itself, not followed.
+    open_link: bool,
     options: u32,
     class: &'a [u8],
     explicit_sd: Result<Option<&'a crate::security::Copies>, NTSTATUS>,
@@ -1117,6 +1143,7 @@ fn parse_key_typed(
         let (pin, is_new) = create_below_id(
             start_key,
             remaining,
+            ctx.open_link,
             ctx.options,
             ctx.class,
             ctx.explicit_sd,
@@ -1125,6 +1152,8 @@ fn parse_key_typed(
         )?;
         ctx.is_new = is_new;
         pin
+    } else if ctx.open_link {
+        PinnedKey::open_link(start_key, remaining)?
     } else {
         PinnedKey::open(start_key, remaining)?
     };
@@ -1171,7 +1200,7 @@ unsafe extern "C" fn parse_key(
     object_type: *mut c_void,
     access_state: *mut c_void,
     access_mode: i8,
-    _attributes: u32,
+    attributes: u32,
     _complete_name: *mut UNICODE_STRING,
     remaining_name: *mut UNICODE_STRING,
     context: *mut c_void,
@@ -1216,6 +1245,7 @@ unsafe extern "C" fn parse_key(
     };
     let mut ctx = KeyParseContext {
         create: false,
+        open_link: attributes & nk_ntabi::ob::OBJ_OPENLINK != 0,
         options: 0,
         class: &[],
         explicit_sd: Ok(None),
@@ -1787,6 +1817,7 @@ fn open_key_core(
     let mut asked = Vec::new();
     let mut ctx = KeyParseContext {
         create: false,
+        open_link: oa_attrs & nk_ntabi::ob::OBJ_OPENLINK != 0,
         options: open_options,
         class: &[],
         explicit_sd: Ok(None),
@@ -1856,7 +1887,8 @@ fn open_key_core(
         } else {
             let lossy = alloc::string::String::from_utf16_lossy(p);
             crate::debug::print(format_args!(
-                "cm-miss: open \"{lossy}\" desired={desired_access:#x} ({:#x})\n",
+                "cm-miss: pid={} open \"{lossy}\" desired={desired_access:#x} ({:#x})\n",
+                crate::process::process::current_pid(),
                 status.cast_unsigned()
             ));
         }
@@ -1886,9 +1918,11 @@ fn class_of(class: UserIn<'_, UNICODE_STRING>) -> Result<Vec<u8>, NTSTATUS> {
 /// `KEY_CREATE_SUB_KEY` and validates/assigns security **before** mutating
 /// [`HIVE`] so denied callers cannot touch parent metadata, and fails closed
 /// if a `UserMode` caller has no effective token.
+#[allow(clippy::too_many_arguments)]
 fn create_below_id(
     start: KeyId,
     path: &[u16],
+    open_link: bool,
     options: u32,
     class: &[u8],
     explicit_sd: Result<Option<&crate::security::Copies>, NTSTATUS>,
@@ -1901,10 +1935,40 @@ fn create_below_id(
     let now = now();
     let mut hive = HIVE.lock();
     // Fast path: if the target key already exists, open it without touching
-    // creation SDs or parent metadata.
+    // creation SDs or parent metadata. As in Windows' `CmpDoParseKey`, a
+    // link at the end of the path is opened as itself under `OBJ_OPENLINK`;
+    // without it, asking for a link where one is collides with it.
+    if let Ok(last) = hive.open_link(start, path) {
+        if open_link {
+            return Ok((PinnedKey::pin(&mut hive, last), false));
+        }
+        if options & REG_OPTION_CREATE_LINK != 0 && hive.is_link(last).unwrap_or(false) {
+            return Err(STATUS_OBJECT_NAME_COLLISION);
+        }
+    }
     if let Ok(existing) = hive.open(start, path) {
         return Ok((PinnedKey::pin(&mut hive, existing), false));
     }
+    // A path that ends at a link to nothing is reparsed to the name the
+    // link holds, and that is made instead: checked, and its descriptor
+    // inherited, below its own parent. Each link of a chain is a reparse
+    // of its own, as on Windows, to at most `MAX_REPARSE` of them.
+    let mut start = start;
+    let mut reparsed: Option<Vec<u16>> = None;
+    for hop in 0..=MAX_REPARSE {
+        let Some(target) = hive
+            .reparse(start, reparsed.as_deref().unwrap_or(path))
+            .map_err(status)?
+        else {
+            break;
+        };
+        if hop == MAX_REPARSE {
+            return Err(STATUS_OBJECT_NAME_NOT_FOUND);
+        }
+        start = hive.root().map_err(status)?;
+        reparsed = Some(target);
+    }
+    let path = reparsed.as_deref().unwrap_or(path);
     let explicit = explicit_sd?;
     // Split `path` into `(parent_path, leaf)` so we can authorize
     // `KEY_CREATE_SUB_KEY` on the parent and compute the assigned SD BEFORE
@@ -1921,6 +1985,13 @@ fn create_below_id(
         None => (&[][..], trimmed),
     };
     let parent_key = hive.open(start, parent_path).map_err(status)?;
+    // As Windows' `CmpCheckCreateAccess`: the rights asked of the parent,
+    // and no link made by a sandboxed user-mode caller.
+    let link = options & REG_OPTION_CREATE_LINK != 0;
+    let create_rights = KEY_CREATE_SUB_KEY | if link { KEY_CREATE_LINK } else { 0 };
+    if link && mode.is_user() && caller_token.is_some_and(nk_security::token::Token::is_sandboxed) {
+        return Err(STATUS_ACCESS_DENIED);
+    }
     let assigned_bytes = if let Some(tok) = caller_token {
         // Walk up ancestors from `parent_key` to inherit the nearest persisted
         // key SD, as Windows' `CmpAssignSecurityToKcb` does via `SeAssignSecurity`.
@@ -1947,9 +2018,9 @@ fn create_below_id(
                     // closed for UserMode callers (unless SeRestorePrivilege
                     // backup/restore bypass applies).
                     if mode.is_user()
-                        && (backup_restore_rights(options, KEY_CREATE_SUB_KEY, mode, Some(tok))
-                            & KEY_CREATE_SUB_KEY)
-                            == 0
+                        && (backup_restore_rights(options, create_rights, mode, Some(tok))
+                            & create_rights)
+                            != create_rights
                     {
                         return Err(STATUS_ACCESS_DENIED);
                     }
@@ -1964,14 +2035,13 @@ fn create_below_id(
             execute: gm.GenericExecute,
             all: gm.GenericAll,
         };
-        // User-mode subkey creation requires `KEY_CREATE_SUB_KEY` on the
-        // parent key's SD (unless bypassed by `REG_OPTION_BACKUP_RESTORE`
-        // with `SeRestorePrivilege`).
+        // User-mode subkey creation requires `KEY_CREATE_SUB_KEY`, and for a
+        // link also `KEY_CREATE_LINK`, on the parent key's SD (unless
+        // bypassed by `REG_OPTION_BACKUP_RESTORE` with `SeRestorePrivilege`).
         if mode.is_user()
             && let Some(ref pparts) = parent_parts
-            && (backup_restore_rights(options, KEY_CREATE_SUB_KEY, mode, Some(tok))
-                & KEY_CREATE_SUB_KEY)
-                == 0
+            && (backup_restore_rights(options, create_rights, mode, Some(tok)) & create_rights)
+                != create_rights
         {
             let imp_level = (tok.token_type == nk_security::token::TokenType::Impersonation)
                 .then_some(tok.impersonation_level);
@@ -1979,7 +2049,7 @@ fn create_below_id(
                 token: tok,
                 impersonation_level: imp_level,
                 descriptor: pparts,
-                desired: KEY_CREATE_SUB_KEY,
+                desired: create_rights,
                 previously_granted: 0,
                 mapping,
                 kernel_mode: false,
@@ -2001,7 +2071,10 @@ fn create_below_id(
             token: tok,
             is_directory: true,
             mapping,
-            kernel_mode: mode.is_kernel(),
+            // As Windows' `RtlpNewSecurityObject`: the owner and SACL are
+            // checked by the thread's previous mode, not by `mode`, which
+            // a forced access check makes `UserMode` for a kernel caller.
+            kernel_mode: crate::kcore::thread::previous_mode().is_kernel(),
         }) {
             Ok(bytes) => Some(bytes),
             Err(assign_err) => {
@@ -2016,9 +2089,16 @@ fn create_below_id(
         None
     };
 
-    let (key, new) = hive.create(parent_key, leaf).map_err(status)?;
+    let (key, new) = hive
+        .create_with(parent_key, leaf, options & REG_OPTION_VOLATILE != 0)
+        .map_err(status)?;
     if new {
-        let classed = hive.set_class(key, class);
+        let linked = if link {
+            hive.set_link(key, true)
+        } else {
+            Ok(())
+        };
+        let classed = linked.and_then(|()| hive.set_class(key, class));
         let secured = classed.and_then(|()| match assigned_bytes.as_deref() {
             Some(bytes) => hive.set_security(key, bytes),
             None => Ok(()),
@@ -2115,6 +2195,7 @@ fn create_key_core(
     // Windows' rule that `NtCreateKey` ignores creation SDs on existing keys.
     let mut ctx = KeyParseContext {
         create: true,
+        open_link: oa_attrs & nk_ntabi::ob::OBJ_OPENLINK != 0,
         options: create_options,
         class,
         explicit_sd: oa.security_descriptor(),
@@ -2644,6 +2725,7 @@ mod embedded_tests {
         let create_err = match create_below_id(
             parent_id,
             &wide("Child"),
+            false,
             0,
             &[],
             Ok(None),

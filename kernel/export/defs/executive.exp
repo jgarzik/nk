@@ -140,6 +140,7 @@ impl unsafe ExInterlockedAddLargeInteger(*mut i64, i64, *mut nk_ntabi::ke::KSPIN
 impl unsafe ExAcquireSpinLockExclusive(*mut nk_ntabi::ex::EX_SPIN_LOCK) -> nk_ntabi::ke::KIRQL => executive::spinlock::ExAcquireSpinLockExclusive
 impl unsafe ExAcquireSpinLockShared(*mut nk_ntabi::ex::EX_SPIN_LOCK) -> nk_ntabi::ke::KIRQL => executive::spinlock::ExAcquireSpinLockShared
 impl unsafe ExAcquireSpinLockExclusiveAtDpcLevel(*mut nk_ntabi::ex::EX_SPIN_LOCK) => executive::spinlock::ExAcquireSpinLockExclusiveAtDpcLevel
+impl <=DISPATCH unsafe ExTryAcquireSpinLockExclusiveAtDpcLevel(*mut nk_ntabi::ex::EX_SPIN_LOCK) -> u32 => executive::spinlock::ExTryAcquireSpinLockExclusiveAtDpcLevel
 impl unsafe ExAcquireSpinLockSharedAtDpcLevel(*mut nk_ntabi::ex::EX_SPIN_LOCK) => executive::spinlock::ExAcquireSpinLockSharedAtDpcLevel
 impl unsafe ExReleaseSpinLockExclusive(*mut nk_ntabi::ex::EX_SPIN_LOCK, nk_ntabi::ke::KIRQL) => executive::spinlock::ExReleaseSpinLockExclusive
 impl unsafe ExReleaseSpinLockShared(*mut nk_ntabi::ex::EX_SPIN_LOCK, nk_ntabi::ke::KIRQL) => executive::spinlock::ExReleaseSpinLockShared

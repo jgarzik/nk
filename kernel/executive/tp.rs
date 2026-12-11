@@ -566,14 +566,81 @@ pub(crate) fn cancel_timer2(
     Ok(NtSuccess::SUCCESS)
 }
 
-/// `NtCreateIRTimer`: create an interrupt-relative notification timer
-/// (imported by `winlogon.exe`).
+/// `NtCreateIRTimer(TimerHandle, Reserved, DesiredAccess)`: create an
+/// interrupt-relative notification timer (imported by `winlogon.exe` and
+/// the thread pool). As in Windows, which forwards it to `NtCreateTimer2`,
+/// `Reserved` points to the timer's identifier (a null one is identifier 0,
+/// which names no kind), and the caller must be allowed that kind.
 pub(crate) fn create_ir_timer<'s>(
     rq: &'s Requestor<'s>,
     timer_handle: UserOut<'s, Handle>,
+    reserved: UserIn<'s, u32>,
     desired_access: u32,
 ) -> NtResult {
+    let id = reserved.read_opt()?.unwrap_or(0);
+    check_ir_timer_access(id, rq.is_kernel())?;
     create_timer(rq, timer_handle, desired_access, UserIn::null(rq), 0)
+}
+
+/// Windows' `ExpCheckIRTimerAccess`: whether the caller may make an IR
+/// timer of identifier `id`. A user-mode caller needs the kind's service
+/// SID in its token, or, for a kind without one, wake-timer access and an
+/// instance the kind has. A kernel-mode caller naming a kind with a service
+/// SID, or an instance the kind does not have, is a fast fail.
+fn check_ir_timer_access(id: u32, kernel_mode: bool) -> Result<(), nk_ntabi::status::NtError> {
+    let (kind, instance_ok) = nk_executive::timer::ir_timer(id)
+        .map_err(|_| nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER))?;
+    if kernel_mode {
+        if kind.service_sid.is_some() || !instance_ok {
+            crate::debug::bugcheck(format_args!(
+                "0x00000139 KERNEL_SECURITY_CHECK_FAILURE: a kernel-mode IR timer {id:#x} ({}) \
+                 it may not have (parameter 1 0x0000000000000005)",
+                kind.name
+            ));
+        }
+        return Ok(());
+    }
+    let Some(token) = crate::security::token::snapshot_current_effective() else {
+        return Err(nk_ntabi::nt_err!(STATUS_ACCESS_DENIED));
+    };
+    let allowed = match kind.service_sid {
+        Some(text) => nk_security::sddl::parse_sid(text)
+            .is_ok_and(|sid| crate::security::token_is_member(&token, &sid)),
+        None => instance_ok && may_set_wake_timers(&token),
+    };
+    if allowed {
+        Ok(())
+    } else {
+        Err(nk_ntabi::nt_err!(STATUS_ACCESS_DENIED))
+    }
+}
+
+/// Windows' `ExpCheckWakeTimerAccess` for a user-mode caller: access 1
+/// against [`nk_executive::timer::WAKE_TIMER_SDDL`].
+fn may_set_wake_timers(token: &nk_security::token::Token) -> bool {
+    let Ok(bytes) = nk_security::sddl::parse(nk_executive::timer::WAKE_TIMER_SDDL) else {
+        return false;
+    };
+    let Some(descriptor) = nk_security::parse_relative(&bytes) else {
+        return false;
+    };
+    let gm = object::TIMER_TYPE.generic_mapping_copy();
+    let outcome = nk_security::access::access_check(&nk_security::access::Request {
+        token,
+        impersonation_level: (token.token_type == nk_security::token::TokenType::Impersonation)
+            .then_some(token.impersonation_level),
+        descriptor: &descriptor,
+        desired: 1,
+        previously_granted: 0,
+        mapping: nk_security::access::GenericMapping {
+            read: gm.GenericRead,
+            write: gm.GenericWrite,
+            execute: gm.GenericExecute,
+            all: gm.GenericAll,
+        },
+        kernel_mode: false,
+    });
+    outcome.status == nk_security::access::Status::Success
 }
 
 /// `NtSetIRTimer`: arm or cancel an interrupt-relative timer (imported by

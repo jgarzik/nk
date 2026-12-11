@@ -842,6 +842,12 @@ unsafe extern "C" {
     pub(crate) fn nk_sqrtf();
 }
 
+/// `iswspace`: the space flag (8) for a wide character the kernel's
+/// table calls a space (`iorate.sys`); see [`nk_rtl::crt::iswspace`].
+pub(crate) extern "C" fn iswspace(c: u16) -> i32 {
+    nk_rtl::crt::iswspace(c)
+}
+
 /// `iswdigit`: nonzero if `c` is an ASCII decimal digit `'0'..='9'`.
 pub(crate) extern "C" fn iswdigit(c: u16) -> i32 {
     i32::from((u16::from(b'0')..=u16::from(b'9')).contains(&c))

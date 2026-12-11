@@ -17,8 +17,8 @@ use crate::kcore::time;
 use crate::memory::pool;
 use crate::rtl::string::Wide;
 use alloc::vec::Vec;
-use nk_fsrtl::tunnel::{Entry, Tunnel};
-use nk_ntabi::fsrtl::TUNNEL;
+use nk_fsrtl::tunnel::{Case, Entry, Tunnel};
+use nk_ntabi::fsrtl::{TUNNEL, TUNNEL_FLAG_KEY_SHORT, TUNNEL_FLAG_MATCH_CASE};
 use nk_ntabi::io::UNICODE_STRING;
 use nk_ntabi::ke::LIST_ENTRY;
 
@@ -179,7 +179,7 @@ unsafe fn add_to_tunnel_cache(
     directory: u64,
     short: *const UNICODE_STRING,
     long: *const UNICODE_STRING,
-    key_by_short: bool,
+    flags: u32,
     data_length: u32,
     data: *const u8,
 ) {
@@ -206,14 +206,14 @@ unsafe fn add_to_tunnel_cache(
     };
     let entry = Entry {
         directory,
-        by_short: key_by_short,
+        by_short: flags & TUNNEL_FLAG_KEY_SHORT != 0,
         short,
         long,
         data,
         time: 0,
     };
     // SAFETY: `cache` is an initialized `TUNNEL` and caller is at or below `APC_LEVEL`.
-    unsafe { locked(cache, |t| t.add(entry, now(), limits)) };
+    unsafe { locked(cache, |t| t.add(entry, now(), limits, case_of(flags))) };
 }
 
 /// Core implementation shared by `FsRtlFindInTunnelCache` and `FsRtlFindInTunnelCacheEx`.
@@ -222,12 +222,14 @@ unsafe fn add_to_tunnel_cache(
 /// `cache` is an initialised tunnel cache; `name` is a counted string;
 /// the outputs are writable counted strings and a data buffer large enough
 /// for what the file system stored.
+#[allow(clippy::too_many_arguments)] // `FsRtlFindInTunnelCacheEx`'s own eight
 unsafe fn find_in_tunnel_cache(
     cache: *mut TUNNEL,
     directory: u64,
     name: *const UNICODE_STRING,
     short: *mut UNICODE_STRING,
     long: *mut UNICODE_STRING,
+    flags: u32,
     data_length: *mut u32,
     data: *mut u8,
 ) -> bool {
@@ -240,9 +242,12 @@ unsafe fn find_in_tunnel_cache(
         return false;
     };
     // SAFETY: `cache` is an initialized `TUNNEL` and caller is at or below `APC_LEVEL`.
-    let Some(Some(found)) =
-        (unsafe { locked(cache, |t| t.find(directory, &key, now(), limits).cloned()) })
-    else {
+    let Some(Some(found)) = (unsafe {
+        locked(cache, |t| {
+            t.find(directory, &key, now(), limits, case_of(flags))
+                .cloned()
+        })
+    }) else {
         return false;
     };
     // SAFETY: `short` is readable/writable per caller contract.
@@ -307,7 +312,11 @@ pub(crate) unsafe extern "C" fn FsRtlAddToTunnelCache(
             directory,
             short,
             long,
-            key_by_short != 0,
+            if key_by_short != 0 {
+                TUNNEL_FLAG_KEY_SHORT
+            } else {
+                0
+            },
             data_length,
             data,
         );
@@ -336,7 +345,7 @@ pub(crate) unsafe extern "C" fn FsRtlFindInTunnelCache(
 ) -> u8 {
     // SAFETY: `cache`, `name`, and outputs satisfy the DDI contract.
     u8::from(unsafe {
-        find_in_tunnel_cache(cache, directory, name, short, long, data_length, data)
+        find_in_tunnel_cache(cache, directory, name, short, long, 0, data_length, data)
     })
 }
 
@@ -354,36 +363,43 @@ pub(crate) unsafe extern "C" fn FsRtlDeleteKeyFromTunnelCache(cache: *mut TUNNEL
     unsafe { locked(cache, |t| t.delete_key(directory, limits)) };
 }
 
-/// `FsRtlAddToTunnelCacheEx` (Win10 extended tunnel cache insert with `flags`).
+/// How the `Ex` routines' flags compare names.
+fn case_of(flags: u32) -> Case {
+    if flags & TUNNEL_FLAG_MATCH_CASE != 0 {
+        Case::Match
+    } else {
+        Case::Ignore
+    }
+}
+
+/// `FsRtlAddToTunnelCacheEx` (exported, not documented in the DDI
+/// reference; `ntfs.sys`): [`FsRtlAddToTunnelCache`] with flags in place
+/// of the key choice, read as the pinned kernel reads them:
+/// [`TUNNEL_FLAG_KEY_SHORT`] keys the entry by its short name, and
+/// [`TUNNEL_FLAG_MATCH_CASE`] replaces only an entry whose key matches in
+/// case too.
 ///
 /// # Safety
 /// As [`FsRtlAddToTunnelCache`].
-#[allow(clippy::too_many_arguments)]
 pub(crate) unsafe extern "C" fn FsRtlAddToTunnelCacheEx(
     cache: *mut TUNNEL,
     directory: u64,
     short: *const UNICODE_STRING,
     long: *const UNICODE_STRING,
-    key_by_short: u8,
+    flags: u32,
     data_length: u32,
     data: *const u8,
-    _flags: u32,
 ) {
     // SAFETY: `cache`, `short`, `long`, and `data` satisfy the DDI contract.
     unsafe {
-        add_to_tunnel_cache(
-            cache,
-            directory,
-            short,
-            long,
-            key_by_short != 0,
-            data_length,
-            data,
-        );
+        add_to_tunnel_cache(cache, directory, short, long, flags, data_length, data);
     }
 }
 
-/// `FsRtlFindInTunnelCacheEx` (Win10 extended tunnel cache lookup with `flags`).
+/// `FsRtlFindInTunnelCacheEx` (exported, not documented in the DDI
+/// reference; `ntfs.sys`): [`FsRtlFindInTunnelCache`] with flags before
+/// the data, as the pinned kernel takes them: [`TUNNEL_FLAG_MATCH_CASE`]
+/// finds only an entry whose key matches `name` in case too.
 ///
 /// # Safety
 /// As [`FsRtlFindInTunnelCache`].
@@ -394,12 +410,21 @@ pub(crate) unsafe extern "C" fn FsRtlFindInTunnelCacheEx(
     name: *const UNICODE_STRING,
     short: *mut UNICODE_STRING,
     long: *mut UNICODE_STRING,
+    flags: u32,
     data_length: *mut u32,
     data: *mut u8,
-    _flags: u32,
 ) -> u8 {
     // SAFETY: `cache`, `name`, and outputs satisfy the DDI contract.
     u8::from(unsafe {
-        find_in_tunnel_cache(cache, directory, name, short, long, data_length, data)
+        find_in_tunnel_cache(
+            cache,
+            directory,
+            name,
+            short,
+            long,
+            flags,
+            data_length,
+            data,
+        )
     })
 }

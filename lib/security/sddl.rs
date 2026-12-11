@@ -106,6 +106,19 @@ fn sid(authority: u8, subs: &[u32]) -> Vec<u8> {
     out
 }
 
+/// `sid` in string form (`S-1-15-3-1024-…`), as [`parse_sid`] reads it,
+/// if it is a well-formed SID.
+pub fn sid_string(sid: &[u8]) -> Option<alloc::string::String> {
+    use core::fmt::Write;
+    let len = crate::valid_sid(sid)?;
+    let authority = sid[2..8].iter().fold(0u64, |a, &b| (a << 8) | u64::from(b));
+    let mut out = alloc::format!("S-{}-{authority}", sid[0]);
+    for sub in sid[8..len].as_chunks::<4>().0 {
+        write!(out, "-{}", u32::from_le_bytes(*sub)).ok()?;
+    }
+    Some(out)
+}
+
 /// The SID `text` names.
 pub fn parse_sid(text: &str) -> Result<Vec<u8>, SddlError<'_>> {
     if let Some(rest) = text.strip_prefix("S-1-") {
@@ -328,6 +341,19 @@ pub fn parse(text: &str) -> Result<Vec<u8>, SddlError<'_>> {
 mod tests {
     use super::*;
     use crate::parse_relative;
+
+    #[test]
+    fn sid_strings_read_back() {
+        for text in [
+            "S-1-5-18",
+            "S-1-2-0",
+            "S-1-15-3-1024-1065365936-1281604716-3511738428-1654721687-432734479-3232135806-4053264122-3456934681",
+        ] {
+            let sid = parse_sid(text).unwrap();
+            assert_eq!(sid_string(&sid).as_deref(), Some(text));
+        }
+        assert_eq!(sid_string(&[1, 2, 0]), None);
+    }
 
     #[test]
     fn pcw_device_descriptor() {
