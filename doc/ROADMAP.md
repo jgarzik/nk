@@ -61,9 +61,11 @@ The local `x86_64-win10-ntfs` scenario boots a disposable overlay of the
 licensed Windows 10 install. It checks that `smss.exe` starts, `wininit.exe`
 launches Services and LSASS, and the DWM process launched by Winlogon opens
 its own primary token with `TOKEN_QUERY` from user mode.
-The remaining milestone is interactive logon. In an extended run, DWM
-exited with `0xc0000602` after the token open, and the boot later hit
-`CACHE_MANAGER` bugcheck `0x34` during private cache-map teardown.
+DWM also needs `SystemRecommendedSharedDataAlignment` during startup.
+The Windows 10 oracle returns the alignment in a four-byte value. With
+the query implemented, DWM stayed running through a three-minute NTFS
+boot. A longer interactive probe stopped in `win32kfull.sys` with
+`BAD_POOL_CALLER` before `LogonUI.exe` or `userinit.exe` launched.
 
 ---
 

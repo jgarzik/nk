@@ -2562,12 +2562,14 @@ usb = "xhci"
 usb_kbd = true
 paths = [
     "boot/",
+    "kernel/executive/sysinfo.rs",
     "kernel/process/create.rs",
     "kernel/process/user.rs",
     "kernel/security/zwtoken.rs",
     "kernel/security/token.rs",
     "kernel/security/mod.rs",
     "lib/security/assign.rs",
+    "lib/ntabi/sysinfo.rs",
     "tools/win10.py",
     "tools/boot_test.py",
     "tools/judge.py",
