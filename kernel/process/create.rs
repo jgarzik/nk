@@ -696,10 +696,7 @@ pub(crate) fn create_user_process<'s>(
     let inherit_handles = (process_flags & PROCESS_CREATE_FLAGS_INHERIT_HANDLES) != 0;
     let bulk_inherit = inherit_handles && !has_handle_list;
     let explicit_token = if let Some(tr) = token_ref {
-        let dup = tr
-            .duplicate(nk_security::token::TokenType::Primary, 0, false)
-            .ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
-        Some(dup)
+        Some(crate::security::token::duplicate_for_sub_process(&tr)?)
     } else {
         None
     };

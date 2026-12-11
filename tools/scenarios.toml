@@ -2554,7 +2554,7 @@ kernel = "os"
 tcg_no_smap = true
 expect = "win10-ntfs"
 allow_skip = "win10"
-cmdline = "trace=miss"
+cmdline = "trace=miss,token"
 smp = 4
 memory = "2560M"
 vga = "std"

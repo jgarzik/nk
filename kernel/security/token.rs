@@ -999,6 +999,23 @@ impl TokenBody {
     }
 }
 
+/// Duplicate a primary token for a newly created process (`SeSubProcessToken`),
+/// preserving the source token's security descriptor rather than replacing it
+/// with the creating thread's default security descriptor.
+pub(crate) fn duplicate_for_sub_process(
+    source: &object::ObRef<TokenBody>,
+) -> Result<object::ObRef<TokenBody>, NTSTATUS> {
+    let dup = source
+        .duplicate(TokenType::Primary, 0, false)
+        .ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
+    if let Some(sd) = source.security_descriptor()
+        && !crate::object::security::set_typed(&dup, sd.bytes())
+    {
+        return Err(STATUS_INSUFFICIENT_RESOURCES);
+    }
+    Ok(dup)
+}
+
 /// Snapshot the current thread's effective token (client impersonation token if
 /// impersonating, else current process's primary token). Returns `None` only
 /// during early boot before `PsInitialSystemProcess` exists.

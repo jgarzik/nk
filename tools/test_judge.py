@@ -439,12 +439,13 @@ class Win10NtfsJudge(unittest.TestCase):
         r'ps-new: pid=420 caller=312 image="\??\C:\Windows\system32\services.exe"',
         r'ps-new: pid=452 caller=312 image="\??\C:\Windows\system32\lsass.exe"',
         r'ps-new: pid=760 caller=400 image="\??\C:\Windows\system32\dwm.exe"',
+        r"se-token-open: pid=760 target=760 desired=0x8 granted=0x8",
     ]) + "\n"
 
     def test_valid_checkpoint_passes(self):
         self.assertEqual(judge_module.judge_win10_ntfs(self.GOOD_LOG), [])
 
-    def test_wrong_pid_dwm_and_services_fail(self):
+    def test_wrong_pid_dwm_services_and_token_open_fail(self):
         wrong_dwm = self.GOOD_LOG.replace(
             'caller=400 image="\\??\\C:\\Windows\\system32\\dwm.exe"',
             'caller=420 image="\\??\\C:\\Windows\\system32\\dwm.exe"',
@@ -458,6 +459,23 @@ class Win10NtfsJudge(unittest.TestCase):
         )
         problems = judge_module.judge_win10_ntfs(wrong_svc)
         self.assertTrue(any("services.exe did not launch from wininit.exe" in p for p in problems), problems)
+
+        for bad_tok in (
+            "se-token-open: pid=400 target=760 desired=0x8 granted=0x8",
+            "se-token-open: pid=760 target=400 desired=0x8 granted=0x8",
+            "se-token-open: pid=760 target=760 desired=0x2 granted=0x2",
+            "",
+        ):
+            with self.subTest(bad_tok=bad_tok):
+                altered = self.GOOD_LOG.replace(
+                    "se-token-open: pid=760 target=760 desired=0x8 granted=0x8",
+                    bad_tok,
+                )
+                problems = judge_module.judge_win10_ntfs(altered)
+                self.assertTrue(
+                    any("dwm.exe did not open its own primary token" in p for p in problems),
+                    problems,
+                )
 
     def test_missing_milestones_fail(self):
         for needle, expected in (

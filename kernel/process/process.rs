@@ -903,9 +903,7 @@ pub(crate) fn create_minimal_unpublished(
             let parent_token = parent
                 .primary_token()
                 .ok_or(nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES)?;
-            parent_token
-                .duplicate(nk_security::token::TokenType::Primary, 0, false)
-                .ok_or(nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES)?
+            crate::security::token::duplicate_for_sub_process(&parent_token)?
         }
     };
     let parent_pid = parent.pid();

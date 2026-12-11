@@ -3770,6 +3770,157 @@ fn acl_enforcement_on_thread() -> Result<(), &'static str> {
             ZwClose(h_sys);
             ac_verdict?;
         }
+
+        // 11. Sub-process primary token propagation (`SeSubProcessToken`):
+        //     when SYSTEM spawns a process inheriting or assigned a non-SYSTEM
+        //     primary token (such as Winlogon launching `dwm.exe` with
+        //     `S-1-5-90-0-1`), the child's duplicated primary token must retain
+        //     the source token's security descriptor rather than replacing it
+        //     with SYSTEM's default descriptor, while still denying ungranted
+        //     rights and unrelated subjects.
+        {
+            use crate::security::token;
+            use nk_security::token::{
+                SECURITY_MANDATORY_SYSTEM_RID, SidAndAttributes, Token, TokenType,
+            };
+            const TOKEN_ADJUST_SESSIONID: u32 = 0x0000_0100;
+            let dwm_sid = nk_security::Sid::new(5, &[90, 0, 1]).ok_or("se.acl: invalid DWM SID")?;
+            let il_sid = nk_security::Sid::new(16, &[SECURITY_MANDATORY_SYSTEM_RID])
+                .ok_or("se.acl: invalid integrity SID")?;
+            let dwm_raw = Token {
+                user: SidAndAttributes {
+                    sid: dwm_sid.clone(),
+                    attributes: 0,
+                },
+                groups: alloc::vec![SidAndAttributes {
+                    sid: il_sid,
+                    attributes: nk_security::token::SE_GROUP_INTEGRITY
+                        | nk_security::token::SE_GROUP_INTEGRITY_ENABLED,
+                }],
+                restricted_sids: alloc::vec::Vec::new(),
+                restricted: false,
+                write_restricted: false,
+                origin: 0,
+                mandatory_policy: nk_security::token::TOKEN_MANDATORY_POLICY_NO_WRITE_UP,
+                ui_access: 0,
+                virtualization_allowed: 0,
+                virtualization_enabled: 0,
+                is_appcontainer: false,
+                appcontainer_number: 0,
+                package_sid: None,
+                capabilities: alloc::vec::Vec::new(),
+                privileges: alloc::vec::Vec::new(),
+                owner: dwm_sid.clone(),
+                primary_group: dwm_sid,
+                default_dacl: None,
+                token_type: TokenType::Primary,
+                impersonation_level: 0,
+                token_id: token::allocate_luid(),
+                authentication_id: 0x3e7,
+                modified_id: token::allocate_luid(),
+                expiration_time: i64::MAX,
+                session_id: 1,
+                dynamic_charged: nk_security::token::DYNAMIC_CHARGE,
+                dynamic_available: 0,
+            };
+            let dwm_tok = token::create(dwm_raw).ok_or("se.acl: failed to create DWM token")?;
+            let dwm_sd = nk_security::sddl::parse(
+                "O:S-1-5-90-0-1G:S-1-5-90-0-1D:(A;;0x0000000A;;;S-1-5-90-0-1)(A;;0x000F01FF;;;SY)S:(ML;;NW;;;SI)",
+            )
+            .map_err(|_| "se.acl: failed to parse DWM token SDDL")?;
+            if !crate::object::security::set_typed(&dwm_tok, &dwm_sd) {
+                return Err("se.acl: failed to attach explicit SD to DWM token");
+            }
+
+            let explicit_dup = token::duplicate_for_sub_process(&dwm_tok)
+                .map_err(|_| "se.acl: duplicate_for_sub_process failed")?;
+            if explicit_dup.token_id() == dwm_tok.token_id() {
+                return Err("se.acl: sub-process token did not receive a distinct TokenId");
+            }
+            let sys_proc = crate::process::process::CurrentProcess::get()
+                .ok_or("se.acl: missing current System process")?
+                .reference();
+            let p1 = crate::process::process::create_minimal_unpublished(
+                b"dwm-parent",
+                &sys_proc,
+                false,
+                Some(explicit_dup),
+                None,
+            )
+            .map_err(|_| "se.acl: create_minimal_unpublished(p1) failed")?;
+            let p1_tok = p1
+                .primary_token()
+                .ok_or("se.acl: parent process missing primary token")?;
+            let p2 = crate::process::process::create_minimal_unpublished(
+                b"dwm-child",
+                &p1,
+                false,
+                None,
+                None,
+            )
+            .map_err(|_| "se.acl: create_minimal_unpublished(p2) failed")?;
+            let child_tok = p2
+                .primary_token()
+                .ok_or("se.acl: child process missing primary token")?;
+            if child_tok.token_id() == p1_tok.token_id() {
+                return Err("se.acl: inherited process token did not receive a distinct TokenId");
+            }
+
+            let try_open_tok = |target: &object::ObRef<TokenBody>,
+                                access: u32|
+             -> nk_ntabi::status::NTSTATUS {
+                let rq = crate::syscall::capture::Requestor::user();
+                match crate::object::handle::PendingHandle::reserve_by_ref(target, 0, access, &rq) {
+                    Ok(pending) => {
+                        drop(pending);
+                        STATUS_SUCCESS
+                    }
+                    Err(st) => st,
+                }
+            };
+
+            let cur_thr = crate::kcore::thread::CurrentThread::current();
+            let sub_verdict: Result<(), &'static str> = (|| {
+                // Impersonate DWM (`S-1-5-90-0-1`) and verify authorized self-open succeeds
+                // while ungranted `TOKEN_ADJUST_SESSIONID` is still denied.
+                crate::security::impersonate::set(
+                    &cur_thr,
+                    Some(crate::security::impersonate::Worn {
+                        token: dwm_tok.clone(),
+                        level: SECURITY_IMPERSONATION,
+                        effective_only: false,
+                        copy_on_open: false,
+                    }),
+                );
+                let st_query = try_open_tok(&child_tok, TOKEN_QUERY);
+                let st_adjust_sess = try_open_tok(&child_tok, TOKEN_ADJUST_SESSIONID);
+                revert_system();
+
+                if st_query != STATUS_SUCCESS {
+                    return Err("se.acl: sub-process token denied owner TOKEN_QUERY");
+                }
+                if st_adjust_sess != STATUS_ACCESS_DENIED {
+                    return Err(
+                        "se.acl: sub-process token granted unallowed TOKEN_ADJUST_SESSIONID",
+                    );
+                }
+
+                // Unrelated non-SYSTEM user must still be denied `TOKEN_QUERY`.
+                impersonate_user();
+                let st_other = try_open_tok(&child_tok, TOKEN_QUERY);
+                revert_system();
+                if st_other != STATUS_ACCESS_DENIED {
+                    return Err("se.acl: unrelated user opened sub-process token");
+                }
+                Ok(())
+            })();
+            drop(child_tok);
+            drop(p1_tok);
+            drop(p2);
+            drop(p1);
+            drop(dwm_tok);
+            sub_verdict?;
+        }
         Ok(())
     })();
 

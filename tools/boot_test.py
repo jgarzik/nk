@@ -2238,9 +2238,10 @@ def run_win10_ntfs_scenario(name, sc, directory, interactive=False):
             lsass_pids = set()
             winlogon_pids = set()
             dwm_pids = set()
+            dwm_token_opened = False
 
             def observe(raw_line):
-                nonlocal smss_started
+                nonlocal smss_started, dwm_token_opened
                 line = raw_line.decode("utf-8", errors="replace").strip()
                 if "BUGCHECK" in line or "NK-VERIFY" in line or "KERNEL PANIC" in line:
                     fatal_seen.set()
@@ -2260,7 +2261,17 @@ def run_win10_ntfs_scenario(name, sc, directory, interactive=False):
                         winlogon_pids.add(pid)
                     elif leaf == "dwm.exe" and caller in winlogon_pids:
                         dwm_pids.add(pid)
-                if smss_started and services_pids and lsass_pids and dwm_pids:
+                else:
+                    tm = judge.SE_TOKEN_OPEN.match(line)
+                    if tm:
+                        pid, target, _desired, granted = tm.groups()
+                        if (
+                            pid in dwm_pids
+                            and target == pid
+                            and (int(granted, 16) & judge.TOKEN_QUERY) != 0
+                        ):
+                            dwm_token_opened = True
+                if smss_started and services_pids and lsass_pids and dwm_pids and dwm_token_opened:
                     checkpoint_ready.set()
 
             pending = b""
@@ -2342,7 +2353,7 @@ def run_win10_ntfs_scenario(name, sc, directory, interactive=False):
 
         print(
             f"boot test {name}: PASSED "
-            "(installed Windows 10 NTFS: smss -> wininit -> services/lsass -> winlogon -> dwm)"
+            "(installed Windows 10 NTFS: smss -> wininit -> services/lsass -> winlogon -> dwm + primary token open)"
         )
         passed = True
         return 0

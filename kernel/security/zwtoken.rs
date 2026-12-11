@@ -66,6 +66,22 @@ pub(super) fn open_created(
 
 /// A handle to `token` with `access` and the attributes given, written
 /// to `opened`. Enforces `SeAccessCheck` for `UserMode` callers via
+/// `ObOpenObjectByPointer`, returning the granted access mask once published.
+pub(super) fn open_granted(
+    rq: &Requestor<'_>,
+    token: &ObRef<token::TokenBody>,
+    access: u32,
+    attributes: u32,
+    opened: UserOut<'_, Handle>,
+) -> Result<u32, NTSTATUS> {
+    let pending = handle::PendingHandle::reserve_by_ref(token, attributes, access, rq)?;
+    let granted = pending.granted_access();
+    pending.publish_to(opened)?;
+    Ok(granted)
+}
+
+/// A handle to `token` with `access` and the attributes given, written
+/// to `opened`. Enforces `SeAccessCheck` for `UserMode` callers via
 /// `ObOpenObjectByPointer`.
 pub(super) fn open(
     rq: &Requestor<'_>,
@@ -74,8 +90,7 @@ pub(super) fn open(
     attributes: u32,
     opened: UserOut<'_, Handle>,
 ) -> NtResult {
-    let pending = handle::PendingHandle::reserve_by_ref(token, attributes, access, rq)?;
-    pending.publish_to(opened)?;
+    let _ = open_granted(rq, token, access, attributes, opened)?;
     Ok(NtSuccess::SUCCESS)
 }
 
@@ -93,13 +108,21 @@ pub(crate) fn open_process_token_ex(
         crate::process::process::ProcessQueryAny,
     >(process_handle, rq)?;
     let primary = crate::process::process::primary_token_of(&process).ok_or(STATUS_NO_TOKEN)?;
-    open(
+    let granted = open_granted(
         rq,
         &primary,
         desired_access,
         handle_attributes,
         token_handle,
-    )
+    )?;
+    if crate::debug::trace_token() {
+        let caller_pid = crate::process::process::current_pid();
+        let target_pid = process.pid();
+        kprintln!(
+            "se-token-open: pid={caller_pid} target={target_pid} desired={desired_access:#x} granted={granted:#x}"
+        );
+    }
+    Ok(NtSuccess::SUCCESS)
 }
 
 /// [`ZwDuplicateToken`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-zwduplicatetoken):

@@ -20,6 +20,10 @@ COMPLETE = re.compile(r"^NK-TEST-COMPLETE pass=(\d+) fail=(\d+) skip=(\d+)$")
 ARMED = re.compile(r"^NK-NEG-ARMED (\S+)$")
 FATAL = re.compile(r"BUGCHECK|KERNEL PANIC")
 PS_NEW = re.compile(r'^ps-new: pid=(\d+) caller=(\d+) image="([^"]+)"$')
+SE_TOKEN_OPEN = re.compile(
+    r"^se-token-open: pid=(\d+) target=(\d+) desired=(0x[0-9a-fA-F]+) granted=(0x[0-9a-fA-F]+)$"
+)
+TOKEN_QUERY = 0x8
 
 
 class Log:
@@ -362,25 +366,31 @@ def judge_win10_ntfs(
     winlogon_pids = set()
     dwm_pids = set()
     dwm_wrong_parent = []
+    dwm_token_opened = False
     for line in log.lines:
         m = PS_NEW.match(line)
-        if not m:
+        if m:
+            pid, caller, image = m.groups()
+            leaf = image.replace("/", "\\").rsplit("\\", 1)[-1].lower()
+            if leaf == "wininit.exe":
+                wininit_pids.add(pid)
+            elif leaf == "services.exe" and caller in wininit_pids:
+                services_pids.add(pid)
+            elif leaf == "lsass.exe" and caller in wininit_pids:
+                lsass_pids.add(pid)
+            elif leaf == "winlogon.exe":
+                winlogon_pids.add(pid)
+            elif leaf == "dwm.exe":
+                if caller in winlogon_pids:
+                    dwm_pids.add(pid)
+                else:
+                    dwm_wrong_parent.append((pid, caller))
             continue
-        pid, caller, image = m.groups()
-        leaf = image.replace("/", "\\").rsplit("\\", 1)[-1].lower()
-        if leaf == "wininit.exe":
-            wininit_pids.add(pid)
-        elif leaf == "services.exe" and caller in wininit_pids:
-            services_pids.add(pid)
-        elif leaf == "lsass.exe" and caller in wininit_pids:
-            lsass_pids.add(pid)
-        elif leaf == "winlogon.exe":
-            winlogon_pids.add(pid)
-        elif leaf == "dwm.exe":
-            if caller in winlogon_pids:
-                dwm_pids.add(pid)
-            else:
-                dwm_wrong_parent.append((pid, caller))
+        tm = SE_TOKEN_OPEN.match(line)
+        if tm:
+            pid, target, _desired, granted = tm.groups()
+            if pid in dwm_pids and target == pid and (int(granted, 16) & TOKEN_QUERY) != 0:
+                dwm_token_opened = True
 
     if not wininit_pids:
         problems.append("wininit.exe did not launch")
@@ -396,6 +406,8 @@ def judge_win10_ntfs(
             problems.append(f"dwm.exe did not launch from winlogon.exe (observed {detail})")
         else:
             problems.append("winlogon.exe did not launch dwm.exe")
+    elif not dwm_token_opened:
+        problems.append("Winlogon-launched dwm.exe did not open its own primary token with TOKEN_QUERY")
     return problems
 
 
