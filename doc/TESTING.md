@@ -78,6 +78,8 @@ The untouched WinPE WIM scenario supports Windows Setup media. If
 prompt and runs the WIM's stock `startnet.cmd`. On media that starts the
 script itself, the harness waits for the NIC. It verifies the installed
 driver, DHCP and ICMP, a RAM-disk write, and guest power-off.
+Keep `miss` in any `trace=` override so the harness can observe Setup and
+its command prompt.
 [Windows Setup command-line options](https://learn.microsoft.com/windows-hardware/manufacture/desktop/windows-setup-command-line-options?view=windows-10)
 
 ### Hang Detection & Diagnostics

@@ -2050,6 +2050,8 @@ def run_winpe_wim_scenario(name, sc, directory, interactive=False):
                         f"echo NK-WIM-OK-{nonce} > X:\\nk-witness.txt\n",
                     )
                     if sleep_while_alive(1.5):
+                        _qmp_type_ascii(session, "echo SystemDrive=%SystemDrive%>>X:\\nk-witness.txt\n")
+                    if sleep_while_alive(1.5):
                         _qmp_type_ascii(
                             session, "type X:\\nk-witness.txt > C:\\nk-witness.txt\n"
                         )

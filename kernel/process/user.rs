@@ -374,11 +374,10 @@ unsafe fn create_peb_in_attached(
 
 /// Create a user-mode process backed by the PE32+ image at `image_path`
 /// (e.g. `\SystemRoot\System32\nkt.exe`).
-pub(crate) fn create_process(
+fn create_process(
     image_path: &str,
     cmd_line: &str,
-    parent: &super::process::Process,
-    inherit_handles: bool,
+    environment: Vec<u16>,
 ) -> Result<ObRef<super::process::Process>, NTSTATUS> {
     let params = super::create::CapturedParams {
         image_path: wide_nul(image_path),
@@ -389,7 +388,7 @@ pub(crate) fn create_process(
         desktop_info: Vec::new(),
         shell_info: Vec::new(),
         runtime_data: Vec::new(),
-        environment: Vec::new(),
+        environment,
         std_input: core::ptr::null_mut(),
         std_output: core::ptr::null_mut(),
         std_error: core::ptr::null_mut(),
@@ -398,8 +397,13 @@ pub(crate) fn create_process(
         window_flags: 0,
         show_window_flags: 0,
     };
-    let (proc_ref, _) =
-        create_process_with_params(image_path, Some(&params), parent, inherit_handles, 0)?;
+    let (proc_ref, _) = create_process_with_params(
+        image_path,
+        Some(&params),
+        super::process::system_ref(),
+        false,
+        0,
+    )?;
     Ok(proc_ref)
 }
 
@@ -1147,7 +1151,7 @@ pub(crate) fn create_suspended_process(
     cmd_line: &str,
 ) -> Result<ObRef<super::process::Process>, NTSTATUS> {
     sysdll::ensure_system_root(info)?;
-    create_process(image_path, cmd_line, super::process::system_ref(), false)
+    create_process(image_path, cmd_line, Vec::new())
 }
 
 /// Bootstrap the first user-mode process (`image_path`, `cmd_line`) after
@@ -1159,7 +1163,13 @@ pub(crate) fn start_first(
     cmd_line: &str,
 ) -> Result<(ObRef<super::process::Process>, ObRef<thread::Thread>), NTSTATUS> {
     sysdll::ensure_system_root(info)?;
-    let proc_ref = create_process(image_path, cmd_line, super::process::system_ref(), false)?;
+    let drive = if crate::registry::is_winpe() {
+        'X'
+    } else {
+        'C'
+    };
+    let environment = nk_process::params::first_process_environment(drive);
+    let proc_ref = create_process(image_path, cmd_line, environment)?;
     let s = proc_ref.user_state().ok_or(STATUS_UNSUCCESSFUL)?;
     let (entry, peb_va, stack_reserve, stack_commit) = (
         s.entry_va,

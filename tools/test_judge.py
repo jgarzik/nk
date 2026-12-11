@@ -381,7 +381,7 @@ class WinpeFlat(unittest.TestCase):
             "Reply from 10.0.2.2: bytes=32 time<1ms TTL=255\n"
             "Packets: Sent = 2, Received = 2, Lost = 0 (0% loss)\n"
         )
-        witness = "NK-WIM-OK-BEEF5678\r\n"
+        witness = "NK-WIM-OK-BEEF5678\r\nSystemDrive=X:\r\n"
         frame = bytes([200, 200, 200] * 32)
         self.assertEqual(
             judge_winpe_wim(serial, net_text=net, witness_text=witness, nonce="BEEF5678", frame_rgb=frame),
@@ -419,6 +419,16 @@ class WinpeFlat(unittest.TestCase):
                     forced_exit, net_text=net, witness_text=witness, nonce="BEEF5678", frame_rgb=frame,
                 )
                 self.assertTrue(any("guest power-off marker" in problem for problem in problems))
+        for value in ("", "SystemDrive=%SystemDrive%\r\n", "SystemDrive=C:\r\n"):
+            with self.subTest(value=value):
+                problems = judge_winpe_wim(
+                    serial,
+                    net_text=net,
+                    witness_text=f"NK-WIM-OK-BEEF5678\r\n{value}",
+                    nonce="BEEF5678",
+                    frame_rgb=frame,
+                )
+                self.assertEqual(problems, ["WinPE WIM cmd.exe did not expand SystemDrive to X:"])
 
 
 if __name__ == "__main__":

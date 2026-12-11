@@ -317,6 +317,8 @@ def judge_winpe_wim(
     expected_witness = f"NK-WIM-OK-{nonce}" if nonce else "NK-WIM-OK"
     if expected_witness not in witness_text:
         problems.append(f"fbwf.sys RAM-disk witness X:\\nk-witness.txt missing {expected_witness!r}")
+    if "SystemDrive=X:" not in witness_text.splitlines():
+        problems.append("WinPE WIM cmd.exe did not expand SystemDrive to X:")
     if frame_rgb is None:
         if not timed_out and not log.fatal:
             problems.append("missing WinPE WIM UEFI GOP framebuffer screendump")

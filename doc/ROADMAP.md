@@ -52,12 +52,11 @@ NK will not write a native INF parser or package manager:
 
 ### Phase 13 — First-process environment
 
-The Windows session manager needs `SystemDrive` in its initial environment so
-services can expand drive-relative configuration such as
-`%SystemDrive%\ProgramData`. Use the installed Windows 10 NTFS boot to verify
-`C:` and the untouched WinPE WIM boot to verify `X:`. The latter must still
-bring up the stock E1G60 driver, obtain a DHCP lease, and pass ICMP after the
-environment change. Interactive logon remains the Phase 13 milestone.
+NK seeds `SystemDrive` in the first process environment so services can
+expand paths such as `%SystemDrive%\ProgramData`. The Windows 10 NTFS probe
+shows expansion to `C:`. The untouched WinPE WIM scenario verifies `X:` in
+stock `cmd.exe` and checks the E1G60 driver, DHCP, and ICMP. Interactive
+logon remains the Phase 13 milestone.
 
 ---
 
