@@ -19,6 +19,7 @@ PLAN = re.compile(r"^NK-TEST-PLAN (\d+)$")
 COMPLETE = re.compile(r"^NK-TEST-COMPLETE pass=(\d+) fail=(\d+) skip=(\d+)$")
 ARMED = re.compile(r"^NK-NEG-ARMED (\S+)$")
 FATAL = re.compile(r"BUGCHECK|KERNEL PANIC")
+PS_NEW = re.compile(r'^ps-new: pid=(\d+) caller=(\d+) image="([^"]+)"$')
 
 
 class Log:
@@ -327,6 +328,74 @@ def judge_winpe_wim(
 
         if screendump.non_black_pixels(frame_rgb) < 16:
             problems.append("WinPE WIM UEFI GOP framebuffer is blank or near-black")
+    return problems
+
+
+def judge_win10_ntfs(
+    text,
+    *,
+    timed_out=0,
+    premature_exit=None,
+):
+    """Judge a Phase 13 installed Windows 10 NTFS boot (`expect = "win10-ntfs"`)."""
+    log = Log(text)
+    problems = [f"malformed test line: {l}" for l in log.malformed]
+    problems += log.verify
+    problems += [l for _, l in log.fatal]
+    if timed_out:
+        problems.append(f"timeout after {timed_out}s waiting for Windows 10 NTFS boot checkpoint")
+    if premature_exit is not None:
+        problems.append(
+            f"QEMU exited prematurely (status {premature_exit}) before Windows 10 NTFS boot checkpoint"
+        )
+    if log.plans or log.tests or log.completes:
+        problems.append("self-test lines emitted during a self-test-free Windows 10 NTFS boot")
+    if not any(
+        l.startswith("NK-OS-BOOT started ") and l.lower().endswith("smss.exe")
+        for l in log.lines
+    ):
+        problems.append("missing NK-OS-BOOT started smss.exe line")
+
+    wininit_pids = set()
+    services_pids = set()
+    lsass_pids = set()
+    winlogon_pids = set()
+    dwm_pids = set()
+    dwm_wrong_parent = []
+    for line in log.lines:
+        m = PS_NEW.match(line)
+        if not m:
+            continue
+        pid, caller, image = m.groups()
+        leaf = image.replace("/", "\\").rsplit("\\", 1)[-1].lower()
+        if leaf == "wininit.exe":
+            wininit_pids.add(pid)
+        elif leaf == "services.exe" and caller in wininit_pids:
+            services_pids.add(pid)
+        elif leaf == "lsass.exe" and caller in wininit_pids:
+            lsass_pids.add(pid)
+        elif leaf == "winlogon.exe":
+            winlogon_pids.add(pid)
+        elif leaf == "dwm.exe":
+            if caller in winlogon_pids:
+                dwm_pids.add(pid)
+            else:
+                dwm_wrong_parent.append((pid, caller))
+
+    if not wininit_pids:
+        problems.append("wininit.exe did not launch")
+    if not services_pids:
+        problems.append("services.exe did not launch from wininit.exe")
+    if not lsass_pids:
+        problems.append("lsass.exe did not launch from wininit.exe")
+    if not winlogon_pids:
+        problems.append("winlogon.exe did not launch")
+    if not dwm_pids:
+        if dwm_wrong_parent:
+            detail = ", ".join(f"pid={p} caller={c}" for p, c in dwm_wrong_parent)
+            problems.append(f"dwm.exe did not launch from winlogon.exe (observed {detail})")
+        else:
+            problems.append("winlogon.exe did not launch dwm.exe")
     return problems
 
 

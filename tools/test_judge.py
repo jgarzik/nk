@@ -431,5 +431,62 @@ class WinpeFlat(unittest.TestCase):
                 self.assertEqual(problems, ["WinPE WIM cmd.exe did not expand SystemDrive to X:"])
 
 
+class Win10NtfsJudge(unittest.TestCase):
+    GOOD_LOG = "\n".join([
+        r"NK-OS-BOOT started \SystemRoot\System32\smss.exe",
+        r'ps-new: pid=312 caller=228 image="\??\C:\Windows\system32\wininit.exe"',
+        r'ps-new: pid=400 caller=304 image="\??\C:\Windows\system32\winlogon.exe"',
+        r'ps-new: pid=420 caller=312 image="\??\C:\Windows\system32\services.exe"',
+        r'ps-new: pid=452 caller=312 image="\??\C:\Windows\system32\lsass.exe"',
+        r'ps-new: pid=760 caller=400 image="\??\C:\Windows\system32\dwm.exe"',
+    ]) + "\n"
+
+    def test_valid_checkpoint_passes(self):
+        self.assertEqual(judge_module.judge_win10_ntfs(self.GOOD_LOG), [])
+
+    def test_wrong_pid_dwm_and_services_fail(self):
+        wrong_dwm = self.GOOD_LOG.replace(
+            'caller=400 image="\\??\\C:\\Windows\\system32\\dwm.exe"',
+            'caller=420 image="\\??\\C:\\Windows\\system32\\dwm.exe"',
+        )
+        problems = judge_module.judge_win10_ntfs(wrong_dwm)
+        self.assertTrue(any("dwm.exe did not launch from winlogon.exe" in p for p in problems), problems)
+
+        wrong_svc = self.GOOD_LOG.replace(
+            'caller=312 image="\\??\\C:\\Windows\\system32\\services.exe"',
+            'caller=999 image="\\??\\C:\\Windows\\system32\\services.exe"',
+        )
+        problems = judge_module.judge_win10_ntfs(wrong_svc)
+        self.assertTrue(any("services.exe did not launch from wininit.exe" in p for p in problems), problems)
+
+    def test_missing_milestones_fail(self):
+        for needle, expected in (
+            ("NK-OS-BOOT started", "smss.exe"),
+            ("services.exe", "services.exe"),
+            ("lsass.exe", "lsass.exe"),
+            ("winlogon.exe", "winlogon.exe"),
+            ("dwm.exe", "dwm.exe"),
+        ):
+            with self.subTest(missing=needle):
+                trimmed = "\n".join(
+                    l for l in self.GOOD_LOG.splitlines() if needle not in l
+                ) + "\n"
+                problems = judge_module.judge_win10_ntfs(trimmed)
+                self.assertTrue(any(expected in p for p in problems), problems)
+
+    def test_fatal_timeout_and_premature_exit_fail(self):
+        fatal_log = self.GOOD_LOG + "BUGCHECK: 0x0000001E KMODE_EXCEPTION_NOT_HANDLED\n"
+        self.assertTrue(any("BUGCHECK" in p for p in judge_module.judge_win10_ntfs(fatal_log)))
+        self.assertTrue(
+            any("timeout after 240s" in p for p in judge_module.judge_win10_ntfs(self.GOOD_LOG, timed_out=240))
+        )
+        self.assertTrue(
+            any(
+                "QEMU exited prematurely (status 1)" in p
+                for p in judge_module.judge_win10_ntfs(self.GOOD_LOG, premature_exit=1)
+            )
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
