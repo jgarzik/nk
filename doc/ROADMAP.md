@@ -50,6 +50,15 @@ NK will not write a native INF parser or package manager:
 2. **Multiple PCs (`H2`):** driver-database records harvested from reference Windows installations.
 3. **General hardware (Phase 13):** Microsoft's own userspace PnP installation and Driver Store running on NK.
 
+### Phase 13 — First-process environment
+
+The Windows session manager needs `SystemDrive` in its initial environment so
+services can expand drive-relative configuration such as
+`%SystemDrive%\ProgramData`. Use the installed Windows 10 NTFS boot to verify
+`C:` and the untouched WinPE WIM boot to verify `X:`. The latter must still
+bring up the stock E1G60 driver, obtain a DHCP lease, and pass ICMP after the
+environment change. Interactive logon remains the Phase 13 milestone.
+
 ---
 
 ## Corpus Tracking & Measurements

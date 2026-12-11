@@ -2310,6 +2310,8 @@ usb_kbd = true
 nic = "e1000"
 paths = [
     "boot/",
+    "kernel/process/user.rs",
+    "lib/process/params.rs",
     "kernel/pnp/devapi.rs",
     "kernel/pnp/devquery.rs",
     "kernel/tracing/trace.rs",
@@ -2342,6 +2344,8 @@ usb_kbd = true
 nic = "e1000"
 paths = [
     "boot/",
+    "kernel/process/user.rs",
+    "lib/process/params.rs",
     "lib/wim/",
     "lib/bootinfo/lib.rs",
     "kernel/registry/mod.rs",
