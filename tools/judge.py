@@ -19,6 +19,11 @@ PLAN = re.compile(r"^NK-TEST-PLAN (\d+)$")
 COMPLETE = re.compile(r"^NK-TEST-COMPLETE pass=(\d+) fail=(\d+) skip=(\d+)$")
 ARMED = re.compile(r"^NK-NEG-ARMED (\S+)$")
 FATAL = re.compile(r"BUGCHECK|KERNEL PANIC")
+PS_NEW = re.compile(r'^ps-new: pid=(\d+) caller=(\d+) image="([^"]+)"$')
+SE_TOKEN_OPEN = re.compile(
+    r"^se-token-open: pid=(\d+) target=(\d+) mode=user desired=(0x[0-9a-fA-F]+) granted=(0x[0-9a-fA-F]+)$"
+)
+TOKEN_QUERY = 0x8
 
 
 class Log:
@@ -328,6 +333,99 @@ def judge_winpe_wim(
         if screendump.non_black_pixels(frame_rgb) < 16:
             problems.append("WinPE WIM UEFI GOP framebuffer is blank or near-black")
     return problems
+
+
+class Win10NtfsCheckpoint:
+    """Track PID-correlated milestones as the installed system boots."""
+
+    def __init__(self):
+        self.smss_started = False
+        self.wininit_pids = set()
+        self.services_started = False
+        self.lsass_started = False
+        self.winlogon_pids = set()
+        self.dwm_pids = set()
+        self.dwm_wrong_parent = []
+        self.dwm_token_opened = False
+
+    def observe(self, line):
+        if line.startswith("NK-OS-BOOT started ") and line.lower().endswith("smss.exe"):
+            self.smss_started = True
+
+        match = PS_NEW.match(line)
+        if match:
+            pid, caller, image = match.groups()
+            leaf = image.replace("/", "\\").rsplit("\\", 1)[-1].lower()
+            if leaf == "wininit.exe":
+                self.wininit_pids.add(pid)
+            elif leaf == "services.exe" and caller in self.wininit_pids:
+                self.services_started = True
+            elif leaf == "lsass.exe" and caller in self.wininit_pids:
+                self.lsass_started = True
+            elif leaf == "winlogon.exe":
+                self.winlogon_pids.add(pid)
+            elif leaf == "dwm.exe":
+                if caller in self.winlogon_pids:
+                    self.dwm_pids.add(pid)
+                else:
+                    self.dwm_wrong_parent.append((pid, caller))
+            return
+
+        match = SE_TOKEN_OPEN.match(line)
+        if match:
+            pid, target, _desired, granted = match.groups()
+            if pid in self.dwm_pids and target == pid and int(granted, 16) & TOKEN_QUERY:
+                self.dwm_token_opened = True
+
+    def ready(self):
+        return self.smss_started and self.services_started and self.lsass_started and self.dwm_token_opened
+
+    def problems(self):
+        problems = []
+        if not self.smss_started:
+            problems.append("missing NK-OS-BOOT started smss.exe line")
+        if not self.wininit_pids:
+            problems.append("wininit.exe did not launch")
+        if not self.services_started:
+            problems.append("services.exe did not launch from wininit.exe")
+        if not self.lsass_started:
+            problems.append("lsass.exe did not launch from wininit.exe")
+        if not self.winlogon_pids:
+            problems.append("winlogon.exe did not launch")
+        if not self.dwm_pids:
+            if self.dwm_wrong_parent:
+                detail = ", ".join(f"pid={p} caller={c}" for p, c in self.dwm_wrong_parent)
+                problems.append(f"dwm.exe did not launch from winlogon.exe (observed {detail})")
+            else:
+                problems.append("winlogon.exe did not launch dwm.exe")
+        elif not self.dwm_token_opened:
+            problems.append("Winlogon-launched dwm.exe did not open its own primary token with TOKEN_QUERY")
+        return problems
+
+
+def judge_win10_ntfs(
+    text,
+    *,
+    timed_out=0,
+    premature_exit=None,
+):
+    """Judge a Phase 13 installed Windows 10 NTFS boot (`expect = "win10-ntfs"`)."""
+    log = Log(text)
+    problems = [f"malformed test line: {l}" for l in log.malformed]
+    problems += log.verify
+    problems += [l for _, l in log.fatal]
+    if timed_out:
+        problems.append(f"timeout after {timed_out}s waiting for Windows 10 NTFS boot checkpoint")
+    if premature_exit is not None:
+        problems.append(
+            f"QEMU exited prematurely (status {premature_exit}) before Windows 10 NTFS boot checkpoint"
+        )
+    if log.plans or log.tests or log.completes:
+        problems.append("self-test lines emitted during a self-test-free Windows 10 NTFS boot")
+    checkpoint = Win10NtfsCheckpoint()
+    for line in log.lines:
+        checkpoint.observe(line)
+    return problems + checkpoint.problems()
 
 
 def judge(text, expect="ok", *, golden=None, degraded=False, allow_skip=False,

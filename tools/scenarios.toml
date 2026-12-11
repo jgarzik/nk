@@ -2542,3 +2542,35 @@ paths = [
 arch = "aarch64"
 tier = "gate"
 cmdline = "test=pnp.rebalance.self"
+
+# Phase 13: installed Windows 10 NTFS system-volume boot checkpoint via a
+# disposable qcow2 overlay of the licensed image (`tools/win10.py`). Skips
+# cleanly when the image is absent unless `NK_REQUIRE_WIN10=1`.
+
+[x86_64-win10-ntfs]
+arch = "x86_64"
+tier = "gate"
+kernel = "os"
+tcg_no_smap = true
+expect = "win10-ntfs"
+allow_skip = "win10"
+cmdline = "trace=miss,token"
+smp = 4
+memory = "2560M"
+vga = "std"
+usb = "xhci"
+usb_kbd = true
+paths = [
+    "boot/",
+    "kernel/executive/sysinfo.rs",
+    "kernel/process/create.rs",
+    "kernel/process/user.rs",
+    "kernel/security/zwtoken.rs",
+    "kernel/security/token.rs",
+    "kernel/security/mod.rs",
+    "lib/security/assign.rs",
+    "lib/ntabi/sysinfo.rs",
+    "tools/win10.py",
+    "tools/boot_test.py",
+    "tools/judge.py",
+]

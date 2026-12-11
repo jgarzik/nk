@@ -83,6 +83,7 @@ import ntfsdisk  # noqa: E402
 import judge  # noqa: E402
 import mkesp  # noqa: E402
 import screendump  # noqa: E402
+import win10  # noqa: E402
 import winpe  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -2151,6 +2152,190 @@ def run_winpe_wim_scenario(name, sc, directory, interactive=False):
             shutil.rmtree(directory, ignore_errors=True)
 
 
+def _win10_ntfs_qemu_command(sc, interactive):
+    """Build QEMU q35 command for an installed Windows 10 NTFS boot on AHCI."""
+    code, _ = FIRMWARE["x86_64"]
+    cmd = ["qemu-system-x86_64", "-machine", "q35"] + _x86_cpu_args(
+        bool(sc.get("tcg_no_smap", False))
+    )
+    cmd += [
+        "-m", sc.get("memory", "2560M"),
+        "-smp", str(smp_of(sc)),
+        "-drive", f"if=pflash,format=raw,readonly=on,file={code}",
+        "-drive", "if=pflash,format=raw,file=vars.fd",
+        "-drive", "if=none,id=win10,format=qcow2,file=win10.qcow2",
+        "-device", "ide-hd,drive=win10,bus=ide.0,bootindex=0",
+        "-vga", sc.get("vga", "std"),
+        "-display", "none",
+        "-no-reboot",
+        "-device", "qemu-xhci,id=xhci",
+        "-device", "usb-kbd,bus=xhci.0,port=1,id=kbd0",
+        "-nic", "none",
+    ]
+    if interactive:
+        return cmd + ["-serial", "mon:stdio"]
+    return cmd + [
+        "-monitor", "none", "-serial", "stdio", "-pidfile", "qemu.pid",
+        "-qmp", "unix:qmp.sock,server=on,wait=off",
+    ]
+
+
+def run_win10_ntfs_scenario(name, sc, directory, interactive=False):
+    """Run Phase 13 installed Windows 10 NTFS boot scenario over a disposable
+    qcow2 overlay created by `tools/win10.py`."""
+    require = bool(os.environ.get("NK_REQUIRE_WIN10"))
+    install = win10.find_install(os.environ.get("NK_WIN10_IMAGE"))
+    if install is None:
+        if not KEEP:
+            shutil.rmtree(directory, ignore_errors=True)
+        if require:
+            print(f"boot test {name}: FAILED")
+            print(
+                "  NK_REQUIRE_WIN10=1 requires installed Windows 10 image "
+                "(none found; set NK_WIN10_IMAGE or run tools/oracle.py build)"
+            )
+            return 1
+        print(f"boot test {name}: SKIPPED (no installed Windows 10 image available)")
+        return 0
+
+    win10_img = directory / "win10.qcow2"
+    passed = False
+    proc = None
+    try:
+        win10.build_image(
+            win10_img,
+            install=install,
+            kernel_variant=sc.get("kernel", "os"),
+            cmdline=kernel_cmdline(sc),
+        )
+        shutil.copyfile(FIRMWARE["x86_64"][1], directory / "vars.fd")
+        cmd = _win10_ntfs_qemu_command(sc, interactive)
+        if interactive:
+            subprocess.run(cmd, cwd=directory)
+            passed = True
+            return 0
+
+        serial_path = directory / "serial.log"
+        checkpoint_ready = threading.Event()
+        fatal_seen = threading.Event()
+        stop_event = threading.Event()
+
+        with open(directory / "qemu.err", "wb") as err_file:
+            proc = subprocess.Popen(
+                cmd,
+                cwd=directory,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=err_file,
+                start_new_session=True,
+                preexec_fn=die_with_parent,
+            )
+
+        def reader_fn():
+            checkpoint = judge.Win10NtfsCheckpoint()
+
+            def observe(raw_line):
+                line = raw_line.decode("utf-8", errors="replace").strip()
+                if "BUGCHECK" in line or "NK-VERIFY" in line or "KERNEL PANIC" in line:
+                    fatal_seen.set()
+                checkpoint.observe(line)
+                if checkpoint.ready():
+                    checkpoint_ready.set()
+
+            pending = b""
+            with open(serial_path, "wb") as sink:
+                while True:
+                    chunk = proc.stdout.read1(4096)
+                    if not chunk:
+                        break
+                    sink.write(chunk)
+                    sink.flush()
+                    pending += chunk
+                    while b"\n" in pending:
+                        raw_line, pending = pending.split(b"\n", 1)
+                        observe(raw_line)
+                if pending:
+                    observe(pending)
+
+        reader = threading.Thread(target=reader_fn, daemon=True)
+        reader.start()
+
+        tcg_scale = 1.0 if kvm_usable("x86_64") else 3.0
+        boot_timeout = int(max(TIMEOUT, 240) * tcg_scale)
+        deadline = time.monotonic() + boot_timeout
+        timed_out = 0
+        premature_exit = None
+
+        while not checkpoint_ready.is_set() and not fatal_seen.is_set():
+            rc = proc.poll()
+            if rc is not None:
+                premature_exit = rc
+                break
+            if time.monotonic() >= deadline:
+                timed_out = boot_timeout
+                break
+            time.sleep(0.25)
+
+        if timed_out and proc.poll() is None:
+            try:
+                hang_evidence("x86_64", directory)
+            except Exception:
+                pass
+        elif checkpoint_ready.is_set() and proc.poll() is None:
+            try:
+                session = QmpSession(directory, stop_event=stop_event)
+                try:
+                    session.execute("quit")
+                finally:
+                    session.close()
+                proc.wait(timeout=5)
+            except Exception:
+                pass
+
+        stop_event.set()
+        if proc.poll() is None:
+            kill(proc)
+        else:
+            proc.wait()
+        reader.join(timeout=5)
+        if proc.stdout is not None:
+            proc.stdout.close()
+
+        text = serial_path.read_text(errors="replace") if serial_path.exists() else ""
+        if checkpoint_ready.is_set():
+            premature_exit = None
+        problems = judge.judge_win10_ntfs(
+            text,
+            timed_out=timed_out,
+            premature_exit=premature_exit,
+        )
+
+        if problems:
+            print(f"boot test {name}: FAILED")
+            for p in problems:
+                print(f"  {p}")
+            print(f"  last serial lines ({serial_path}):")
+            for line in judge.Log(text).tail():
+                print(f"    {line}")
+            return 1
+
+        print(
+            f"boot test {name}: PASSED "
+            "(installed Windows 10 NTFS: smss -> wininit -> services/lsass -> winlogon -> dwm + primary token open)"
+        )
+        passed = True
+        return 0
+    finally:
+        if proc is not None and proc.poll() is None:
+            kill(proc)
+        if proc is not None and proc.stdout is not None:
+            proc.stdout.close()
+        for scratch in ("win10.qcow2", "vars.fd", "qmp.sock", "qemu.pid"):
+            (directory / scratch).unlink(missing_ok=True)
+        if passed and not KEEP:
+            shutil.rmtree(directory, ignore_errors=True)
+
+
 def run_scenario(name, sc, image=None, interactive=False, bless=False, instance=None):
     arch = sc["arch"]
     for f in FIRMWARE[arch]:
@@ -2174,6 +2359,10 @@ def run_scenario(name, sc, image=None, interactive=False, bless=False, instance=
         if image is not None:
             sys.exit("boot_test: --image is not supported for winpe-wim scenarios")
         return run_winpe_wim_scenario(name, sc, directory, interactive=interactive)
+    if sc.get("expect") == "win10-ntfs":
+        if image is not None:
+            sys.exit("boot_test: --image is not supported for win10-ntfs scenarios")
+        return run_win10_ntfs_scenario(name, sc, directory, interactive=interactive)
     esp = directory / "esp.img"
     disk, data = sc.get("disk"), directory / "data.img"
     passed, disk_wrong = False, False
@@ -2431,7 +2620,10 @@ def select(scenarios, gate, changed):
             run = sc["arch"] == "x86_64" and (name == "x86_64" or selected)
         elif gate == "batch":
             run = sc["arch"] == "x86_64" and (
-                sc.get("expect", "ok") in ("ok", "os-boot", "winpe-flat", "winpe-wim") or changed is None or selected)
+                sc.get("expect", "ok") in ("ok", "os-boot", "winpe-flat", "winpe-wim", "win10-ntfs")
+                or changed is None
+                or selected
+            )
         elif gate == "arm":
             run = sc["arch"] == "aarch64"
         else:

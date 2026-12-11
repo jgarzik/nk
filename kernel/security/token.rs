@@ -241,7 +241,14 @@ pub(crate) fn allocate_appcontainer_number() -> u32 {
 
 /// A token object holding `token`, with one reference: the caller's.
 /// The token is given its own id and modification id.
-pub(crate) fn create(mut token: Token) -> Option<object::ObRef<TokenBody>> {
+pub(crate) fn create(token: Token) -> Option<object::ObRef<TokenBody>> {
+    create_with_descriptor(token, None)
+}
+
+fn create_with_descriptor(
+    mut token: Token,
+    descriptor: Option<&[u8]>,
+) -> Option<object::ObRef<TokenBody>> {
     token.token_id = allocate_luid();
     token.modified_id = allocate_luid();
     let initial_session = token.session_id;
@@ -290,15 +297,21 @@ pub(crate) fn create(mut token: Token) -> Option<object::ObRef<TokenBody>> {
         ),
         token,
     }))?;
+    if let Some(descriptor) = descriptor {
+        if !crate::object::security::set_typed(&held, descriptor) {
+            return None;
+        }
+    } else {
+        // SAFETY: `held` owns a live freshly created `TOKEN_TYPE` object.
+        unsafe {
+            let _ = crate::security::assign_default_sd(held.as_ptr().cast(), false);
+        }
+    }
     let tid = held.token.token_id;
     if tid != 0 {
         let mut reg = TOKEN_REGISTRY.lock();
         let (table, witness) = reg.split_mut();
         table.0.insert(tid, object::Weak::new(&held, witness));
-    }
-    // SAFETY: `held` owns a live freshly created `TOKEN_TYPE` object.
-    unsafe {
-        let _ = crate::security::assign_default_sd(held.as_ptr().cast(), false);
     }
     Some(held)
 }
@@ -997,6 +1010,24 @@ impl TokenBody {
         created.set_parent(parent_id, orig);
         Some(created)
     }
+}
+
+/// Duplicate a primary token for a newly created process (`SeSubProcessToken`),
+/// deriving the child token's security descriptor from the child token's own
+/// `Owner`, `PrimaryGroup`, `DefaultDacl`, and mandatory integrity label rather
+/// than from the creating thread's default security descriptor.
+pub(crate) fn duplicate_for_sub_process(
+    source: &object::ObRef<TokenBody>,
+) -> Result<object::ObRef<TokenBody>, NTSTATUS> {
+    let snap = source.snapshot();
+    let child = snap.duplicate(TokenType::Primary, 0, false);
+    let mapping = super::access::mapping_of_ref(&object::TOKEN_TYPE.generic_mapping_copy());
+    let sd_bytes = nk_security::assign::assign_sub_process_token_security(&child, mapping)
+        .map_err(|_| STATUS_INVALID_ACL)?;
+    let dup =
+        create_with_descriptor(child, Some(&sd_bytes)).ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
+    dup.set_parent(snap.token_id, snap.origin);
+    Ok(dup)
 }
 
 /// Snapshot the current thread's effective token (client impersonation token if

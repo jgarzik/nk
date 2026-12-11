@@ -65,7 +65,14 @@ pub(crate) fn console_init(info: &BootInfo) {
     TRACE_MOUNT.store(traced("mount"), Ordering::Relaxed);
     TRACE_CC.store(traced("cc"), Ordering::Relaxed);
     TRACE_SVC.store(traced("svc"), Ordering::Relaxed);
-    TRACE_MISS.store(traced("miss"), Ordering::Relaxed);
+    let mut mask = 0u32;
+    if traced("miss") {
+        mask |= TRACE_FLAG_MISS;
+    }
+    if traced("token") {
+        mask |= TRACE_FLAG_TOKEN;
+    }
+    TRACE_MASK.store(mask, Ordering::Relaxed);
     if info.option("dbgprint") == Some("1") || traced("dbgprint") {
         crate::rtl::print::enable_debug_print_all();
     }
@@ -82,15 +89,23 @@ pub(crate) fn dbgprint_user() -> bool {
     DBGPRINT_USER.load(Ordering::Relaxed)
 }
 
-/// The command line asked (`trace=miss`) for a line in the log when an open
-/// or query misses (missing file, key, port, or unhandled info class).
-// ATOMIC(stat): boot command-line miss-tracing diagnostic toggle
-static TRACE_MISS: AtomicBool = AtomicBool::new(false);
+const TRACE_FLAG_MISS: u32 = 1 << 0;
+const TRACE_FLAG_TOKEN: u32 = 1 << 1;
 
-/// Whether missing files/keys/ports/info-classes are logged.
+/// Opt-in trace bitmask (`trace=miss`, `trace=token`).
+// ATOMIC(stat): boot command-line trace diagnostic bitmask
+static TRACE_MASK: AtomicU32 = AtomicU32::new(0);
+
+/// Whether missing files/keys/ports/info-classes are logged (`trace=miss`).
 #[allow(dead_code)]
 pub(crate) fn trace_miss() -> bool {
-    TRACE_MISS.load(Ordering::Relaxed)
+    (TRACE_MASK.load(Ordering::Relaxed) & TRACE_FLAG_MISS) != 0
+}
+
+/// Whether successful process primary-token opens are logged (`trace=token`).
+#[allow(dead_code)]
+pub(crate) fn trace_token() -> bool {
+    (TRACE_MASK.load(Ordering::Relaxed) & TRACE_FLAG_TOKEN) != 0
 }
 
 /// The command line asked (`trace=svc`) for a line in the log for every

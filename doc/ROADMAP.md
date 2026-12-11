@@ -50,13 +50,22 @@ NK will not write a native INF parser or package manager:
 2. **Multiple PCs (`H2`):** driver-database records harvested from reference Windows installations.
 3. **General hardware (Phase 13):** Microsoft's own userspace PnP installation and Driver Store running on NK.
 
-### Phase 13 — First-process environment
+### Phase 13 — Installed NTFS boot
 
 NK seeds `SystemDrive` in the first process environment so services can
 expand paths such as `%SystemDrive%\ProgramData`. The Windows 10 NTFS probe
 shows expansion to `C:`. The untouched WinPE WIM scenario verifies `X:` in
-stock `cmd.exe` and checks the E1G60 driver, DHCP, and ICMP. Interactive
-logon remains the Phase 13 milestone.
+stock `cmd.exe` and checks the E1G60 driver, DHCP, and ICMP.
+
+The local `x86_64-win10-ntfs` scenario boots a disposable overlay of the
+licensed Windows 10 install. It checks that `smss.exe` starts, `wininit.exe`
+launches Services and LSASS, and the DWM process launched by Winlogon opens
+its own primary token with `TOKEN_QUERY` from user mode.
+DWM also needs `SystemRecommendedSharedDataAlignment` during startup.
+The Windows 10 oracle returns the alignment in a four-byte value. With
+the query implemented, DWM stayed running through a three-minute NTFS
+boot. A longer interactive probe stopped in `win32kfull.sys` with
+`BAD_POOL_CALLER` before `LogonUI.exe` or `userinit.exe` launched.
 
 ---
 

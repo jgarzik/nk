@@ -12,6 +12,9 @@ pub const SYSTEM_MODULE_INFORMATION_CLASS: u32 = 11;
 /// `SystemPageFileInformation`: linked list of active paging files.
 pub const SYSTEM_PAGEFILE_INFORMATION_CLASS: u32 = 18;
 pub const SYSTEM_KERNEL_DEBUGGER_INFORMATION_CLASS: u32 = 35;
+/// `SystemRecommendedSharedDataAlignment`: a ULONG giving the preferred
+/// byte alignment for data shared by processors.
+pub const SYSTEM_RECOMMENDED_SHARED_DATA_ALIGNMENT_CLASS: u32 = 58;
 
 /// `SYSTEM_PAGEFILE_INFORMATION` (`SystemPageFileInformation`, class 18).
 ///

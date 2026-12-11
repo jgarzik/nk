@@ -599,6 +599,12 @@ pub(crate) fn query_system_information(
             Fixed::Exactly(const { size_u32(size_of::<SYSTEM_BASIC_INFORMATION>()) }),
             &basic,
         ),
+        // Windows 10 19045.2006 accepts any buffer of at least one ULONG.
+        SYSTEM_RECOMMENDED_SHARED_DATA_ALIGNMENT_CLASS => {
+            fixed(&mut staged, Fixed::AtLeast(4), &|out| {
+                put_u32(out, 0, super::rundown::CACHE_LINE);
+            })
+        }
         SYSTEM_KERNEL_DEBUGGER_INFORMATION_CLASS => fixed(
             &mut staged,
             Fixed::AtLeast(const { size_u32(size_of::<SYSTEM_KERNEL_DEBUGGER_INFORMATION>()) }),

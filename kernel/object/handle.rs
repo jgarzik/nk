@@ -953,6 +953,12 @@ impl PendingHandle {
         })
     }
 
+    /// The resolved access rights that will be recorded in the handle entry.
+    #[inline]
+    pub(crate) fn granted_access(&self) -> u32 {
+        self.granted
+    }
+
     /// Atomically publish the reserved slot so it becomes visible in the handle
     /// table, invoking `before_commit` under the handle-table lock right before
     /// the slot transitions to live (and only if the table has not closed).

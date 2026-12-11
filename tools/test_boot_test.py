@@ -404,6 +404,22 @@ class WinpeFlatHarness(unittest.TestCase):
                 with mock.patch.dict(os.environ, {"NK_REQUIRE_WINPE": "1"}, clear=False):
                     self.assertEqual(boot_test.run_winpe_wim_scenario("x86_64-winpe-wim", sc, d), 1)
 
+    def test_missing_win10_image_skips_unless_required(self):
+        import os
+        import tempfile
+        from pathlib import Path
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            sc = {"arch": "x86_64", "expect": "win10-ntfs", "allow_skip": "win10"}
+            with mock.patch.object(boot_test.win10, "find_install", return_value=None):
+                with mock.patch.dict(os.environ, {}, clear=False):
+                    os.environ.pop("NK_REQUIRE_WIN10", None)
+                    self.assertEqual(boot_test.run_win10_ntfs_scenario("x86_64-win10-ntfs", sc, d), 0)
+                with mock.patch.dict(os.environ, {"NK_REQUIRE_WIN10": "1"}, clear=False):
+                    self.assertEqual(boot_test.run_win10_ntfs_scenario("x86_64-win10-ntfs", sc, d), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

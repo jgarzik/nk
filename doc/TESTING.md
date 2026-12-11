@@ -44,6 +44,7 @@ flowchart LR
 - `NK_REQUIRE_FIXTURES=1` — fail closed instead of skipping if any required symbol-server fixture, WDK ABI probe table (`lib/ntabi/probe.rs`), PDB (`lib/ntabi/pdb.rs`), or syscall-table DLL (`tools/svctable.py`) is missing. `make test-arm` sets `NK_FIXTURES_ARCH=aarch64` so arm64-only CI runs require arm64 fixtures while skipping x64-only PDB/DLL checks; `tools/mkesp.py` scopes missing-fixture detection (`degraded`) strictly to the target architecture's boot files.
 - `NK_REQUIRE_WINVM=1` — fail instead of skipping if locally extracted Windows data files (`~/.cache/nk/extracted/`, produced by `python3 tools/extract_winvm_data.py`) are absent (required for full Win32/GUI/console milestone proof).
 - `NK_REQUIRE_WINPE=1` — fail instead of skipping if no licensed WinPE/WinRE WIM (`NK_WINPE_WIM` or `~/.cache/nk/winpe/Winre.wim`) is available for `x86_64-winpe-flat` (flat-boot WinPE end-to-end DHCP/ICMP/FAT32 proof).
+- `NK_REQUIRE_WIN10=1` — fail instead of skipping if no installed Windows 10 image (`NK_WIN10_IMAGE` or `~/.cache/nk/winvm/base.qcow2`) is available for `x86_64-win10-ntfs` (installed NTFS boot checkpoint).
 
 ---
 
