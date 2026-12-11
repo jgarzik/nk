@@ -29,6 +29,15 @@ pub enum ParamsError {
     NoMemory,
 }
 
+/// Encode the boot process's initial environment for a Windows system drive.
+pub fn first_process_environment(drive: char) -> Vec<u16> {
+    alloc::format!(
+        "Path={drive}:\\Windows\\System32\0SystemDrive={drive}:\0SystemRoot={drive}:\\Windows\0\0"
+    )
+    .encode_utf16()
+    .collect()
+}
+
 /// Validate a `UNICODE_STRING.Length` byte count for a process-parameter string
 /// and return `(utf16_units, even_byte_len)`.
 pub const fn validated_string_len(byte_len: u16) -> Result<(usize, usize), ParamsError> {
@@ -139,6 +148,26 @@ pub fn ensure_double_nul(env: &mut Vec<u16>) -> Result<(), ParamsError> {
 mod tests {
     use super::*;
     use alloc::vec;
+
+    #[test]
+    fn first_process_environment_is_sorted_and_double_nul_terminated() {
+        for (drive, expected) in [
+            (
+                'C',
+                "Path=C:\\Windows\\System32\0SystemDrive=C:\0SystemRoot=C:\\Windows\0\0",
+            ),
+            (
+                'X',
+                "Path=X:\\Windows\\System32\0SystemDrive=X:\0SystemRoot=X:\\Windows\0\0",
+            ),
+        ] {
+            assert!(
+                first_process_environment(drive)
+                    .into_iter()
+                    .eq(expected.encode_utf16())
+            );
+        }
+    }
 
     fn utf16_bytes(s: &str) -> Vec<u8> {
         s.encode_utf16().flat_map(u16::to_le_bytes).collect()

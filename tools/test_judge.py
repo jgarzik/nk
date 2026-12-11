@@ -373,6 +373,7 @@ class WinpeFlat(unittest.TestCase):
             "io: boot ramdisk created (base_page=0x73940, part_off=0x2000, part_len=0x303c00)\n"
             "NK-OS-BOOT started \\SystemRoot\\System32\\smss.exe\n"
             "pnp: PCI\\VEN_8086&DEV_100E\\3&11583659&0&20: started (E1G60)\n"
+            "NK-OS-BOOT shutdown=2\n"
         )
         net = (
             "IPv4 Address. . . . . . . . . . . : 10.0.2.15\n"
@@ -380,7 +381,7 @@ class WinpeFlat(unittest.TestCase):
             "Reply from 10.0.2.2: bytes=32 time<1ms TTL=255\n"
             "Packets: Sent = 2, Received = 2, Lost = 0 (0% loss)\n"
         )
-        witness = "NK-WIM-OK-BEEF5678\r\n"
+        witness = "NK-WIM-OK-BEEF5678\r\nSystemDrive=X:\r\n"
         frame = bytes([200, 200, 200] * 32)
         self.assertEqual(
             judge_winpe_wim(serial, net_text=net, witness_text=witness, nonce="BEEF5678", frame_rgb=frame),
@@ -411,6 +412,23 @@ class WinpeFlat(unittest.TestCase):
             judge_winpe_wim(serial, net_text=net, witness_text="wrong", nonce="BEEF5678", frame_rgb=frame),
             [],
         )
+        for shutdown in ("", "NK-OS-BOOT shutdown=1\n"):
+            with self.subTest(shutdown=shutdown):
+                forced_exit = serial.replace("NK-OS-BOOT shutdown=2\n", shutdown)
+                problems = judge_winpe_wim(
+                    forced_exit, net_text=net, witness_text=witness, nonce="BEEF5678", frame_rgb=frame,
+                )
+                self.assertTrue(any("guest power-off marker" in problem for problem in problems))
+        for value in ("", "SystemDrive=%SystemDrive%\r\n", "SystemDrive=C:\r\n"):
+            with self.subTest(value=value):
+                problems = judge_winpe_wim(
+                    serial,
+                    net_text=net,
+                    witness_text=f"NK-WIM-OK-BEEF5678\r\n{value}",
+                    nonce="BEEF5678",
+                    frame_rgb=frame,
+                )
+                self.assertEqual(problems, ["WinPE WIM cmd.exe did not expand SystemDrive to X:"])
 
 
 if __name__ == "__main__":
