@@ -21,7 +21,7 @@ ARMED = re.compile(r"^NK-NEG-ARMED (\S+)$")
 FATAL = re.compile(r"BUGCHECK|KERNEL PANIC")
 PS_NEW = re.compile(r'^ps-new: pid=(\d+) caller=(\d+) image="([^"]+)"$')
 SE_TOKEN_OPEN = re.compile(
-    r"^se-token-open: pid=(\d+) target=(\d+) desired=(0x[0-9a-fA-F]+) granted=(0x[0-9a-fA-F]+)$"
+    r"^se-token-open: pid=(\d+) target=(\d+) mode=user desired=(0x[0-9a-fA-F]+) granted=(0x[0-9a-fA-F]+)$"
 )
 TOKEN_QUERY = 0x8
 
@@ -335,6 +335,74 @@ def judge_winpe_wim(
     return problems
 
 
+class Win10NtfsCheckpoint:
+    """Track PID-correlated milestones as the installed system boots."""
+
+    def __init__(self):
+        self.smss_started = False
+        self.wininit_pids = set()
+        self.services_started = False
+        self.lsass_started = False
+        self.winlogon_pids = set()
+        self.dwm_pids = set()
+        self.dwm_wrong_parent = []
+        self.dwm_token_opened = False
+
+    def observe(self, line):
+        if line.startswith("NK-OS-BOOT started ") and line.lower().endswith("smss.exe"):
+            self.smss_started = True
+
+        match = PS_NEW.match(line)
+        if match:
+            pid, caller, image = match.groups()
+            leaf = image.replace("/", "\\").rsplit("\\", 1)[-1].lower()
+            if leaf == "wininit.exe":
+                self.wininit_pids.add(pid)
+            elif leaf == "services.exe" and caller in self.wininit_pids:
+                self.services_started = True
+            elif leaf == "lsass.exe" and caller in self.wininit_pids:
+                self.lsass_started = True
+            elif leaf == "winlogon.exe":
+                self.winlogon_pids.add(pid)
+            elif leaf == "dwm.exe":
+                if caller in self.winlogon_pids:
+                    self.dwm_pids.add(pid)
+                else:
+                    self.dwm_wrong_parent.append((pid, caller))
+            return
+
+        match = SE_TOKEN_OPEN.match(line)
+        if match:
+            pid, target, _desired, granted = match.groups()
+            if pid in self.dwm_pids and target == pid and int(granted, 16) & TOKEN_QUERY:
+                self.dwm_token_opened = True
+
+    def ready(self):
+        return self.smss_started and self.services_started and self.lsass_started and self.dwm_token_opened
+
+    def problems(self):
+        problems = []
+        if not self.smss_started:
+            problems.append("missing NK-OS-BOOT started smss.exe line")
+        if not self.wininit_pids:
+            problems.append("wininit.exe did not launch")
+        if not self.services_started:
+            problems.append("services.exe did not launch from wininit.exe")
+        if not self.lsass_started:
+            problems.append("lsass.exe did not launch from wininit.exe")
+        if not self.winlogon_pids:
+            problems.append("winlogon.exe did not launch")
+        if not self.dwm_pids:
+            if self.dwm_wrong_parent:
+                detail = ", ".join(f"pid={p} caller={c}" for p, c in self.dwm_wrong_parent)
+                problems.append(f"dwm.exe did not launch from winlogon.exe (observed {detail})")
+            else:
+                problems.append("winlogon.exe did not launch dwm.exe")
+        elif not self.dwm_token_opened:
+            problems.append("Winlogon-launched dwm.exe did not open its own primary token with TOKEN_QUERY")
+        return problems
+
+
 def judge_win10_ntfs(
     text,
     *,
@@ -354,61 +422,10 @@ def judge_win10_ntfs(
         )
     if log.plans or log.tests or log.completes:
         problems.append("self-test lines emitted during a self-test-free Windows 10 NTFS boot")
-    if not any(
-        l.startswith("NK-OS-BOOT started ") and l.lower().endswith("smss.exe")
-        for l in log.lines
-    ):
-        problems.append("missing NK-OS-BOOT started smss.exe line")
-
-    wininit_pids = set()
-    services_pids = set()
-    lsass_pids = set()
-    winlogon_pids = set()
-    dwm_pids = set()
-    dwm_wrong_parent = []
-    dwm_token_opened = False
+    checkpoint = Win10NtfsCheckpoint()
     for line in log.lines:
-        m = PS_NEW.match(line)
-        if m:
-            pid, caller, image = m.groups()
-            leaf = image.replace("/", "\\").rsplit("\\", 1)[-1].lower()
-            if leaf == "wininit.exe":
-                wininit_pids.add(pid)
-            elif leaf == "services.exe" and caller in wininit_pids:
-                services_pids.add(pid)
-            elif leaf == "lsass.exe" and caller in wininit_pids:
-                lsass_pids.add(pid)
-            elif leaf == "winlogon.exe":
-                winlogon_pids.add(pid)
-            elif leaf == "dwm.exe":
-                if caller in winlogon_pids:
-                    dwm_pids.add(pid)
-                else:
-                    dwm_wrong_parent.append((pid, caller))
-            continue
-        tm = SE_TOKEN_OPEN.match(line)
-        if tm:
-            pid, target, _desired, granted = tm.groups()
-            if pid in dwm_pids and target == pid and (int(granted, 16) & TOKEN_QUERY) != 0:
-                dwm_token_opened = True
-
-    if not wininit_pids:
-        problems.append("wininit.exe did not launch")
-    if not services_pids:
-        problems.append("services.exe did not launch from wininit.exe")
-    if not lsass_pids:
-        problems.append("lsass.exe did not launch from wininit.exe")
-    if not winlogon_pids:
-        problems.append("winlogon.exe did not launch")
-    if not dwm_pids:
-        if dwm_wrong_parent:
-            detail = ", ".join(f"pid={p} caller={c}" for p, c in dwm_wrong_parent)
-            problems.append(f"dwm.exe did not launch from winlogon.exe (observed {detail})")
-        else:
-            problems.append("winlogon.exe did not launch dwm.exe")
-    elif not dwm_token_opened:
-        problems.append("Winlogon-launched dwm.exe did not open its own primary token with TOKEN_QUERY")
-    return problems
+        checkpoint.observe(line)
+    return problems + checkpoint.problems()
 
 
 def judge(text, expect="ok", *, golden=None, degraded=False, allow_skip=False,

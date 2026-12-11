@@ -3774,10 +3774,8 @@ fn acl_enforcement_on_thread() -> Result<(), &'static str> {
         // 11. Sub-process primary token propagation (`SeSubProcessToken`):
         //     when SYSTEM spawns a process inheriting or assigned a non-SYSTEM
         //     primary token (such as Winlogon launching `dwm.exe` with
-        //     `S-1-5-90-0-1`), the child's duplicated primary token must retain
-        //     the source token's security descriptor rather than replacing it
-        //     with SYSTEM's default descriptor, while still denying ungranted
-        //     rights and unrelated subjects.
+        //     `S-1-5-90-0-1`), the child token's descriptor comes from the
+        //     token defaults. The source object's DACL is independent.
         {
             use crate::security::token;
             use nk_security::token::{
@@ -3787,6 +3785,13 @@ fn acl_enforcement_on_thread() -> Result<(), &'static str> {
             let dwm_sid = nk_security::Sid::new(5, &[90, 0, 1]).ok_or("se.acl: invalid DWM SID")?;
             let il_sid = nk_security::Sid::new(16, &[SECURITY_MANDATORY_SYSTEM_RID])
                 .ok_or("se.acl: invalid integrity SID")?;
+            let defaults =
+                nk_security::sddl::parse("D:(A;;0x0000000A;;;S-1-5-90-0-1)(A;;0x000F01FF;;;SY)")
+                    .map_err(|_| "se.acl: failed to parse DWM token default DACL")?;
+            let default_dacl = nk_security::parse_relative(&defaults)
+                .and_then(|parts| parts.present().dacl())
+                .and_then(nk_security::Acl::from_slice)
+                .ok_or("se.acl: missing DWM token default DACL")?;
             let dwm_raw = Token {
                 user: SidAndAttributes {
                     sid: dwm_sid.clone(),
@@ -3812,7 +3817,7 @@ fn acl_enforcement_on_thread() -> Result<(), &'static str> {
                 privileges: alloc::vec::Vec::new(),
                 owner: dwm_sid.clone(),
                 primary_group: dwm_sid,
-                default_dacl: None,
+                default_dacl: Some(default_dacl),
                 token_type: TokenType::Primary,
                 impersonation_level: 0,
                 token_id: token::allocate_luid(),
@@ -3824,10 +3829,8 @@ fn acl_enforcement_on_thread() -> Result<(), &'static str> {
                 dynamic_available: 0,
             };
             let dwm_tok = token::create(dwm_raw).ok_or("se.acl: failed to create DWM token")?;
-            let dwm_sd = nk_security::sddl::parse(
-                "O:S-1-5-90-0-1G:S-1-5-90-0-1D:(A;;0x0000000A;;;S-1-5-90-0-1)(A;;0x000F01FF;;;SY)S:(ML;;NW;;;SI)",
-            )
-            .map_err(|_| "se.acl: failed to parse DWM token SDDL")?;
+            let dwm_sd = nk_security::sddl::parse("O:SYG:SYD:(A;;0x000F01FF;;;SY)S:(ML;;NW;;;SI)")
+                .map_err(|_| "se.acl: failed to parse DWM token SDDL")?;
             if !crate::object::security::set_typed(&dwm_tok, &dwm_sd) {
                 return Err("se.acl: failed to attach explicit SD to DWM token");
             }

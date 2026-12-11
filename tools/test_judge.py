@@ -439,7 +439,7 @@ class Win10NtfsJudge(unittest.TestCase):
         r'ps-new: pid=420 caller=312 image="\??\C:\Windows\system32\services.exe"',
         r'ps-new: pid=452 caller=312 image="\??\C:\Windows\system32\lsass.exe"',
         r'ps-new: pid=760 caller=400 image="\??\C:\Windows\system32\dwm.exe"',
-        r"se-token-open: pid=760 target=760 desired=0x8 granted=0x8",
+        r"se-token-open: pid=760 target=760 mode=user desired=0x8 granted=0x8",
     ]) + "\n"
 
     def test_valid_checkpoint_passes(self):
@@ -461,14 +461,15 @@ class Win10NtfsJudge(unittest.TestCase):
         self.assertTrue(any("services.exe did not launch from wininit.exe" in p for p in problems), problems)
 
         for bad_tok in (
-            "se-token-open: pid=400 target=760 desired=0x8 granted=0x8",
-            "se-token-open: pid=760 target=400 desired=0x8 granted=0x8",
-            "se-token-open: pid=760 target=760 desired=0x2 granted=0x2",
+            "se-token-open: pid=400 target=760 mode=user desired=0x8 granted=0x8",
+            "se-token-open: pid=760 target=400 mode=user desired=0x8 granted=0x8",
+            "se-token-open: pid=760 target=760 mode=user desired=0x2 granted=0x2",
+            "se-token-open: pid=760 target=760 mode=kernel desired=0x8 granted=0x8",
             "",
         ):
             with self.subTest(bad_tok=bad_tok):
                 altered = self.GOOD_LOG.replace(
-                    "se-token-open: pid=760 target=760 desired=0x8 granted=0x8",
+                    "se-token-open: pid=760 target=760 mode=user desired=0x8 granted=0x8",
                     bad_tok,
                 )
                 problems = judge_module.judge_win10_ntfs(altered)

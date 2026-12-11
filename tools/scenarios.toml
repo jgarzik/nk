@@ -2567,6 +2567,7 @@ paths = [
     "kernel/security/zwtoken.rs",
     "kernel/security/token.rs",
     "kernel/security/mod.rs",
+    "lib/security/assign.rs",
     "tools/win10.py",
     "tools/boot_test.py",
     "tools/judge.py",

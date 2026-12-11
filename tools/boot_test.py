@@ -2232,46 +2232,14 @@ def run_win10_ntfs_scenario(name, sc, directory, interactive=False):
             )
 
         def reader_fn():
-            smss_started = False
-            wininit_pids = set()
-            services_pids = set()
-            lsass_pids = set()
-            winlogon_pids = set()
-            dwm_pids = set()
-            dwm_token_opened = False
+            checkpoint = judge.Win10NtfsCheckpoint()
 
             def observe(raw_line):
-                nonlocal smss_started, dwm_token_opened
                 line = raw_line.decode("utf-8", errors="replace").strip()
                 if "BUGCHECK" in line or "NK-VERIFY" in line or "KERNEL PANIC" in line:
                     fatal_seen.set()
-                if line.startswith("NK-OS-BOOT started ") and line.lower().endswith("smss.exe"):
-                    smss_started = True
-                m = judge.PS_NEW.match(line)
-                if m:
-                    pid, caller, image = m.groups()
-                    leaf = image.replace("/", "\\").rsplit("\\", 1)[-1].lower()
-                    if leaf == "wininit.exe":
-                        wininit_pids.add(pid)
-                    elif leaf == "services.exe" and caller in wininit_pids:
-                        services_pids.add(pid)
-                    elif leaf == "lsass.exe" and caller in wininit_pids:
-                        lsass_pids.add(pid)
-                    elif leaf == "winlogon.exe":
-                        winlogon_pids.add(pid)
-                    elif leaf == "dwm.exe" and caller in winlogon_pids:
-                        dwm_pids.add(pid)
-                else:
-                    tm = judge.SE_TOKEN_OPEN.match(line)
-                    if tm:
-                        pid, target, _desired, granted = tm.groups()
-                        if (
-                            pid in dwm_pids
-                            and target == pid
-                            and (int(granted, 16) & judge.TOKEN_QUERY) != 0
-                        ):
-                            dwm_token_opened = True
-                if smss_started and services_pids and lsass_pids and dwm_pids and dwm_token_opened:
+                checkpoint.observe(line)
+                if checkpoint.ready():
                     checkpoint_ready.set()
 
             pending = b""

@@ -118,8 +118,9 @@ pub(crate) fn open_process_token_ex(
     if crate::debug::trace_token() {
         let caller_pid = crate::process::process::current_pid();
         let target_pid = process.pid();
+        let mode = if rq.is_user() { "user" } else { "kernel" };
         kprintln!(
-            "se-token-open: pid={caller_pid} target={target_pid} desired={desired_access:#x} granted={granted:#x}"
+            "se-token-open: pid={caller_pid} target={target_pid} mode={mode} desired={desired_access:#x} granted={granted:#x}"
         );
     }
     Ok(NtSuccess::SUCCESS)

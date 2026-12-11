@@ -67,7 +67,8 @@ use crate::acl::{
 };
 use crate::token::{SE_RELABEL_PRIVILEGE, SE_SECURITY_PRIVILEGE, SE_TCB_PRIVILEGE, Token};
 use crate::{
-    Parts, SE_DACL_DEFAULTED, SE_DACL_PRESENT, SE_SACL_DEFAULTED, SE_SACL_PRESENT, acl_used,
+    Parts, SE_DACL_DEFAULTED, SE_DACL_PRESENT, SE_SACL_AUTO_INHERITED, SE_SACL_DEFAULTED,
+    SE_SACL_PRESENT, acl_used,
 };
 use alloc::vec;
 use alloc::vec::Vec;
@@ -186,6 +187,70 @@ pub fn assign_security(creation: &Creation<'_>) -> Result<Vec<u8>, AssignError> 
         group: Some(object.group),
         sacl: sacl.as_ref().and_then(|acl| acl.as_deref()),
         dacl: dacl.as_ref().and_then(|acl| acl.as_deref()),
+    };
+    let mut block = vec![0; parts.relative_length()];
+    let written = parts.write_relative(&mut block);
+    debug_assert_eq!(written, Ok(block.len()));
+    Ok(block)
+}
+
+/// Build the self-relative security descriptor Windows assigns to a child
+/// process's primary token in `SeSubProcessToken`.
+///
+/// Oracle-verified with `CreateProcessAsUser` on Windows 10 19045.2006.
+/// - `Owner` = `token.owner`, `Group` = `token.primary_group`
+/// - `DACL` = `token.default_dacl` with generic rights mapped via `mapping`,
+///   plus `(A;;TOKEN_QUERY;;;BA)` when `Administrators` is not already present
+/// - `SACL` = auto-inherited `SYSTEM_MANDATORY_LABEL_ACE(NO_WRITE_UP)`
+///   at `token.effective_integrity_level()`
+pub fn assign_sub_process_token_security(
+    token: &Token,
+    mapping: GenericMapping,
+) -> Result<Vec<u8>, AssignError> {
+    const TOKEN_QUERY: u32 = 0x0000_0008;
+    const ACCESS_ALLOWED_ACE: u8 = 0;
+
+    let dacl = if let Some(default_dacl) = token.default_dacl.as_deref() {
+        let mapped = applied(default_dacl, &mapping).ok_or(AssignError::InvalidAcl)?;
+        if aces(&mapped).any(|ace| {
+            ace.basic()
+                .is_some_and(|(_, sid)| sid == crate::token::ADMINISTRATORS)
+        }) {
+            Some(mapped)
+        } else {
+            let ba = &crate::token::ADMINISTRATORS;
+            let mut ace = vec![0; 8 + ba.len()];
+            let ace_size = ace.len() as u16;
+            ace[0] = ACCESS_ALLOWED_ACE;
+            ace[2..4].copy_from_slice(&ace_size.to_le_bytes());
+            ace[4..8].copy_from_slice(&TOKEN_QUERY.to_le_bytes());
+            ace[8..].copy_from_slice(ba);
+            let mut entries: Vec<_> = aces(&mapped).map(|ace| ace.bytes.to_vec()).collect();
+            entries.push(ace);
+            Some(build(mapped[0], &entries).ok_or(AssignError::InvalidAcl)?)
+        }
+    } else {
+        None
+    };
+
+    let il_sid = crate::Sid::new(16, &[token.effective_integrity_level()])
+        .expect("an integrity SID has one sub-authority");
+    let mut label_ace = vec![0; 8 + il_sid.len()];
+    let ace_size = label_ace.len() as u16;
+    label_ace[0] = crate::acl::SYSTEM_MANDATORY_LABEL_ACE;
+    label_ace[2..4].copy_from_slice(&ace_size.to_le_bytes());
+    label_ace[4..8].copy_from_slice(&crate::acl::SYSTEM_MANDATORY_LABEL_NO_WRITE_UP.to_le_bytes());
+    label_ace[8..].copy_from_slice(il_sid.as_slice());
+    let sacl = build(2, &[label_ace]).ok_or(AssignError::InvalidAcl)?;
+
+    let parts = Parts {
+        control: (if dacl.is_some() { SE_DACL_PRESENT } else { 0 })
+            | SE_SACL_PRESENT
+            | SE_SACL_AUTO_INHERITED,
+        owner: Some(&token.owner),
+        group: Some(&token.primary_group),
+        sacl: Some(&sacl),
+        dacl: dacl.as_deref(),
     };
     let mut block = vec![0; parts.relative_length()];
     let written = parts.write_relative(&mut block);
@@ -950,5 +1015,70 @@ mod tests {
             assign(None, Some(&bad_explicit), &token, false, false),
             Err(AssignError::PrivilegeNotHeld)
         );
+    }
+
+    #[test]
+    fn sub_process_token_security_derives_from_token_defaults_and_integrity() {
+        const TOKEN_MAPPING: GenericMapping = GenericMapping {
+            read: 0x0002_001A,
+            write: 0x0002_01E0,
+            execute: 0x0002_0005,
+            all: 0x000F_01FF,
+        };
+        let dwm_sid = crate::Sid::new(5, &[90, 0, 1]).unwrap();
+        let il_sid = crate::Sid::new(16, &[crate::token::SECURITY_MANDATORY_SYSTEM_RID]).unwrap();
+        let default_dacl = list(&[
+            entry(0, 0, GENERIC_ALL, dwm_sid.as_slice()),
+            entry(0, 0, GENERIC_READ, &WORLD),
+        ]);
+        let mut tok = Token::system();
+        tok.user.sid = dwm_sid.clone();
+        tok.owner = dwm_sid.clone();
+        tok.primary_group = dwm_sid.clone();
+        tok.default_dacl = Some(crate::Acl::from_slice(&default_dacl).unwrap());
+        tok.groups = vec![crate::token::SidAndAttributes {
+            sid: il_sid,
+            attributes: crate::token::SE_GROUP_INTEGRITY | crate::token::SE_GROUP_INTEGRITY_ENABLED,
+        }];
+
+        let sd = assign_sub_process_token_security(&tok, TOKEN_MAPPING).unwrap();
+        let parsed = parse_relative(&sd).unwrap();
+        let pres = parsed.present();
+        assert_eq!(pres.owner(), Some(dwm_sid.as_slice()));
+        assert_eq!(pres.group(), Some(dwm_sid.as_slice()));
+        assert_ne!(pres.control() & SE_SACL_AUTO_INHERITED, 0);
+        let dacl = pres.dacl().expect("dacl present");
+        let got: Vec<(u8, u32, &[u8])> = aces(dacl)
+            .map(|a| {
+                let (m, s) = a.basic().unwrap();
+                (a.kind, m, s)
+            })
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (0, 0x000F_01FF, dwm_sid.as_slice()),
+                (0, 0x0002_001A, &WORLD[..]),
+                (0, 0x0000_0008, &ADMINISTRATORS[..]),
+            ]
+        );
+        assert_eq!(
+            crate::access::mandatory_label(&pres),
+            (crate::token::SECURITY_MANDATORY_SYSTEM_RID, 1)
+        );
+
+        // When Administrators is already in default_dacl, do not duplicate it.
+        let sys_sd = assign_sub_process_token_security(&Token::system(), TOKEN_MAPPING).unwrap();
+        let sys_parsed = parse_relative(&sys_sd).unwrap();
+        let ba_count = aces(sys_parsed.present().dacl().unwrap())
+            .filter(|a| a.basic().is_some_and(|(_, s)| s == ADMINISTRATORS))
+            .count();
+        assert_eq!(ba_count, 1);
+
+        tok.default_dacl = None;
+        let sd = assign_sub_process_token_security(&tok, TOKEN_MAPPING).unwrap();
+        let parsed = parse_relative(&sd).unwrap().present();
+        assert_eq!(parsed.control() & SE_DACL_PRESENT, 0);
+        assert!(parsed.dacl().is_none());
     }
 }
