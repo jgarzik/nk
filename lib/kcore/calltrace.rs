@@ -22,6 +22,8 @@ pub struct Call {
     pub tid: usize,
     pub number: u32,
     pub arguments: [u64; 4],
+    /// The caller's stack pointer.
+    pub sp: u64,
     /// The interrupt time it entered at.
     pub entered: u64,
     /// Whether it has been handed out as a long call.
@@ -39,6 +41,7 @@ impl Call {
         tid: 0,
         number: 0,
         arguments: [0; 4],
+        sp: 0,
         entered: 0,
         written: false,
         words: [(0, 0); DEPTH],

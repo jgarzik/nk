@@ -5,7 +5,9 @@
 //! first four arguments, and every word of the caller's user-mode stack
 //! that points into a mapped image. A call that is still the thread's
 //! after [`LONG`] writes one `sys-wait:` line with all of that, the stack
-//! words as `image+offset`. The table of calls is `nk_kcore::calltrace`.
+//! words as `image+offset`, and a `sys-wait-text:` line for each string of
+//! text that its stack points to then: what a thread that waits in a
+//! message box is saying. The table of calls is `nk_kcore::calltrace`.
 //!
 //! So a process that stops making progress shows what each of its threads
 //! waits in and which of its code asked, which the misses of `trace=miss`
@@ -32,6 +34,13 @@ static IMAGE: nk_kcore::BootOnce<[u8; 32]> = nk_kcore::BootOnce::new();
 
 /// Stack words read for a call.
 const WORDS: usize = 512;
+/// Strings of text written for a long call.
+const TEXTS: usize = 8;
+/// The most characters of each, and the fewest that make one.
+const TEXT: usize = 120;
+const LEAST: usize = 6;
+/// How far below a stack pointer a stack's guard page is looked for.
+const GUARD: u64 = 1 << 20;
 
 static CALLS: SpinLock<Calls> = SpinLock::new(Rank::TableLeaf, Calls::new());
 
@@ -83,6 +92,7 @@ fn current_call(number: u32, arguments: [u64; 4], sp: u64, now: u64) -> Call {
         tid: process::current_tid(),
         number,
         arguments,
+        sp,
         entered: now,
         ..Call::NONE
     };
@@ -130,6 +140,81 @@ pub(crate) fn enter(number: u32, arguments: [u64; 4], sp: u64) {
     };
     for call in &long[..count] {
         write(call, now);
+    }
+}
+
+/// The UTF-16 text at `at` in the current address space, as ASCII in
+/// `to`: [`LEAST`] printable characters or more, up to a NUL or [`TEXT`]
+/// of them. The count of characters, zero if that is not text.
+fn text_at(at: u64, to: &mut [u8; TEXT]) -> usize {
+    let mut units = [0u8; TEXT * 2];
+    // To the end of its page if all of it cannot be read: the next page
+    // need not be there.
+    let in_page = (0x1000 - (at & 0xFFF)).min(TEXT as u64 * 2) & !1;
+    let mut have = 0;
+    for length in [units.len(), usize::try_from(in_page).unwrap_or(0)] {
+        let read = usize::try_from(at)
+            .ok()
+            .and_then(|at| UserRange::new(at, length))
+            .is_some_and(|range| user::copy_from_user(&mut units[..length], range).is_ok());
+        if read {
+            have = length;
+            break;
+        }
+    }
+    let mut count = 0;
+    for unit in units[..have].as_chunks::<2>().0 {
+        let byte = match u16::from_le_bytes(*unit) {
+            0 => break,
+            0x09 | 0x0A | 0x0D => b' ',
+            printable @ 0x20..=0x7E => u8::try_from(printable).unwrap_or(b'?'),
+            _ => return 0,
+        };
+        to[count] = byte;
+        count += 1;
+    }
+    if count >= LEAST { count } else { 0 }
+}
+
+/// The `sys-wait-text:` lines of a long call: the text that the words of
+/// its thread's stack point to now, read in `owner`'s address space.
+fn write_texts(call: &Call, owner: &process::Process) {
+    let mut texts = [[0u8; TEXT]; TEXTS];
+    let mut lengths = [0usize; TEXTS];
+    let mut count = 0;
+    process::with_attached_process(owner, |_| {
+        let mut bytes = [0u8; WORDS * 8];
+        let have = stack(call.sp, &mut bytes);
+        for word in bytes[..have].as_chunks::<8>().0 {
+            if count == TEXTS {
+                break;
+            }
+            let at = u64::from_le_bytes(*word);
+            // Nothing just below a stack pointer is read: a stack's guard
+            // page is there, and a read would take it from its thread.
+            let guard = at < call.sp && call.sp - at < GUARD;
+            if at < 0x1_0000 || !at.is_multiple_of(2) || guard {
+                continue;
+            }
+            let mut text = [0u8; TEXT];
+            let length = text_at(at, &mut text);
+            let known = texts[..count]
+                .iter()
+                .zip(&lengths)
+                .any(|(known, &known_length)| known[..known_length] == text[..length]);
+            if length != 0 && !known {
+                texts[count] = text;
+                lengths[count] = length;
+                count += 1;
+            }
+        }
+    });
+    let (pid, tid) = (call.pid, call.tid);
+    for (text, &length) in texts[..count].iter().zip(&lengths) {
+        let text = core::str::from_utf8(&text[..length]).unwrap_or("?");
+        super::print(format_args!(
+            "sys-wait-text: pid={pid} tid={tid} \"{text}\"\n"
+        ));
     }
 }
 
@@ -215,4 +300,5 @@ fn write(call: &Call, now: u64) {
             "sys-wait: pid={pid} tid={tid} #{number:#x}({a:#x},{b:#x},{c:#x},{d:#x}) for {seconds}s from{stack}\n"
         )),
     }
+    write_texts(call, &owner);
 }
