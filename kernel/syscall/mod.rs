@@ -1557,6 +1557,13 @@ register_services! {
         alertable: u8,
         timeout: UserIn<'_, i64>,
     );
+    typed Implemented, NtWaitForMultipleObjects32 => crate::object::event::wait_for_multiple_objects32, ZwWaitForMultipleObjects32(
+        count: u32,
+        handles: UserInBuf<'_>[(count as usize).saturating_mul(core::mem::size_of::<i32>())],
+        wait_type: u32,
+        alertable: u8,
+        timeout: UserIn<'_, i64>,
+    );
     typed Implemented, NtCreateMutant => crate::object::event::create_mutant, ZwCreateMutant(
         mutant_handle: UserOut<'_, Handle>,
         desired_access: u32,

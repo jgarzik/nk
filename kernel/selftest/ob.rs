@@ -37,6 +37,7 @@ pub(super) static GROUP: Group = Group {
         "ob.wait-handles.any",
         "ob.wait-handles.all",
         "ob.wait-handles.abandoned",
+        "ob.wait-handles.narrow",
     ],
     run,
     manual: false,
@@ -241,6 +242,7 @@ fn run(r: &mut Report, _: &BootInfo) {
     r.check("ob.wait-handles.any", wait_handles::any);
     r.check("ob.wait-handles.all", wait_handles::all);
     r.check("ob.wait-handles.abandoned", wait_handles::abandoned);
+    r.check("ob.wait-handles.narrow", wait_handles::narrow);
 }
 
 /// Regression test, and
@@ -693,7 +695,8 @@ mod wait_handles {
     use super::{handle, object};
     use crate::syscall::nt::{
         NtClose, NtCreateEvent, NtCreateMutant, NtCreateSemaphore, NtDuplicateObject,
-        NtReleaseMutant, NtWaitForMultipleObjects, NtWaitForSingleObject,
+        NtReleaseMutant, NtWaitForMultipleObjects, NtWaitForMultipleObjects32,
+        NtWaitForSingleObject,
     };
     use alloc::vec::Vec;
     use core::ptr::{null, null_mut};
@@ -1174,5 +1177,87 @@ mod wait_handles {
         )?;
         let _ = (release(fourth), release(fourth), release(fifth));
         Ok(())
+    }
+
+    /// `NtWaitForMultipleObjects32` on `count` of `handles`, each 32 bits.
+    fn narrow_wait(count: u32, handles: *const i32, wait_type: u32) -> NTSTATUS {
+        // SAFETY: every caller passes a count the service must refuse, a
+        // null array it must refuse, or an array that long.
+        unsafe {
+            NtWaitForMultipleObjects32(count, handles.cast(), wait_type, 0, &raw const NO_WAIT)
+        }
+    }
+
+    /// The form of the wait for a caller with 32-bit handles differs in
+    /// the width of the array's entries and in nothing else.
+    pub(super) fn narrow() -> Result<(), &'static str> {
+        let mut made = Made(Vec::new());
+        let low = |handle: Handle| handle.as_u64() as i32;
+        let set = made.event(true, true);
+        let clear = made.event(true, false);
+        let (a, b, c) = (
+            made.event(false, false),
+            made.event(false, true),
+            made.event(false, true),
+        );
+        let three = [low(a), low(b), low(c)];
+        expect("[clear, set, set]", narrow_wait(3, three.as_ptr(), ANY), 1)?;
+        expect("the one reported was taken", one(b), STATUS_TIMEOUT)?;
+        expect(
+            "[set], all",
+            narrow_wait(1, [low(c)].as_ptr(), ALL),
+            STATUS_SUCCESS,
+        )?;
+        expect("it was taken", one(c), STATUS_TIMEOUT)?;
+        // Two 64-bit handles read as four 32-bit ones: the second is 0.
+        let wide = [clear, set];
+        expect(
+            "64-bit handles",
+            narrow_wait(2, wide.as_ptr().cast(), ANY),
+            STATUS_INVALID_HANDLE,
+        )?;
+        let many = [low(clear); 65];
+        let p = [low(set)].as_ptr();
+        expect(
+            "count 0",
+            narrow_wait(0, p, ANY),
+            STATUS_INVALID_PARAMETER_1,
+        )?;
+        expect(
+            "count 65",
+            narrow_wait(65, many.as_ptr(), ANY),
+            STATUS_INVALID_PARAMETER_1,
+        )?;
+        expect(
+            "count 64",
+            narrow_wait(64, many.as_ptr(), ANY),
+            STATUS_TIMEOUT,
+        )?;
+        expect("kind 2", narrow_wait(1, p, 2), STATUS_INVALID_PARAMETER_3)?;
+        expect(
+            "no array",
+            narrow_wait(1, null(), ANY),
+            STATUS_ACCESS_VIOLATION,
+        )?;
+        expect(
+            "no such handle",
+            narrow_wait(1, [low(NOTHING)].as_ptr(), ANY),
+            STATUS_INVALID_HANDLE,
+        )?;
+        expect(
+            "the process",
+            narrow_wait(1, [-1].as_ptr(), ANY),
+            STATUS_INVALID_HANDLE,
+        )?;
+        expect(
+            "the process and an event",
+            narrow_wait(2, [-1, low(set)].as_ptr(), ANY),
+            STATUS_INVALID_HANDLE,
+        )?;
+        expect(
+            "one handle twice, all",
+            narrow_wait(2, [low(set), low(set)].as_ptr(), ALL),
+            STATUS_INVALID_PARAMETER_MIX,
+        )
     }
 }

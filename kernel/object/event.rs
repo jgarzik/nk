@@ -500,6 +500,38 @@ pub(crate) fn wait_for_multiple_objects(
     )
 }
 
+/// `NtWaitForMultipleObjects32`: `NtWaitForMultipleObjects` for a caller
+/// whose handles are 32 bits wide, which is all that differs: the array
+/// holds `count` 32-bit values and everything else, the statuses
+/// included, is the same (measured on Windows 10 from a 64-bit process).
+/// Each value is widened with its sign, so the two values that stand for
+/// the caller's process and thread stay what they are, and are refused.
+pub(crate) fn wait_for_multiple_objects32(
+    rq: &Requestor<'_>,
+    count: u32,
+    handles: UserInBuf<'_>,
+    wait_type: u32,
+    alertable: u8,
+    timeout: UserIn<'_, i64>,
+) -> NtResult {
+    let (n, all) = wait_shape(count, wait_type)?;
+    let mut narrow = [0i32; MAXIMUM_WAIT_HANDLES];
+    handles.copy_to_slice(nk_pod::as_bytes_slice_mut(&mut narrow[..n]))?;
+    let timeout_val = timeout.read_opt()?;
+    let mut raw_handles = [Handle::NULL; MAXIMUM_WAIT_HANDLES];
+    for (wide, &narrow) in raw_handles.iter_mut().zip(&narrow[..n]) {
+        *wide = Handle::from_u64(i64::from(narrow).cast_unsigned());
+    }
+    wait_on_handles(
+        rq,
+        &raw_handles[..n],
+        all,
+        rq.mode(),
+        alertable != 0,
+        timeout_val,
+    )
+}
+
 /// [`NtCreateMutant`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntcreatemutant).
 pub(crate) fn create_mutant(
     rq: &Requestor<'_>,
