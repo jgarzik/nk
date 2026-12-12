@@ -20,7 +20,7 @@ use crate::arch::seh::{Context, fourth_argument, stack_argument};
 use crate::kcore::seh::{self, Guard};
 use crate::memory::cache::{self, Resident};
 use crate::memory::user;
-use nk_ntabi::cc::FO_WRITE_THROUGH;
+use nk_ntabi::cc::{CC_ASYNC_READ_CONTEXT, FO_WRITE_THROUGH};
 use nk_ntabi::fsrtl::FSRTL_COMMON_FCB_HEADER;
 use nk_ntabi::io::{FILE_OBJECT, IO_STATUS_BLOCK};
 use nk_ntabi::status::*;
@@ -88,59 +88,70 @@ unsafe extern "C" fn nk_cc_copy_read_ex(
     u8::from(done)
 }
 
-/// `PCC_ASYNC_COPY_READ_COMPLETION_CALLBACK`.
-pub(crate) type AsyncCopyReadCompletion =
-    unsafe extern "C" fn(context: *mut core::ffi::c_void, iosb: *const IO_STATUS_BLOCK);
-
-/// [`CcAsyncCopyRead`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ccasynccopyread):
-/// cached read with optional completion callback; completes synchronously and
-/// invokes `completion_routine` (if provided).
+/// [`CcAsyncCopyRead`](https://microsoft.github.io/windows-docs-rs/doc/windows/Wdk/Storage/FileSystem/fn.CcAsyncCopyRead.html)
+/// (`ntifs.h`): a cached read the file system has already pended. TRUE
+/// says the read is taken on: the caller returns `STATUS_PENDING` and
+/// touches the request no more, and the routine in `async_read_context`
+/// is called once, after `iosb` holds the result, to complete it. FALSE
+/// says it was not taken on and nothing will be called.
+///
+/// Windows hands the read to a worker and returns at once. NK reads in
+/// the calling thread, waiting for the pages, and calls the routine
+/// before it returns: the caller's buffer is addressable there, so the
+/// context's MDL is not needed, and a caller written for a completion
+/// that can run on another processor before the call returns cannot tell
+/// the two apart. `wait` therefore changes nothing, and the read is not
+/// charged to `io_issuer_thread`. A failed read is the status in `iosb`,
+/// which the routine reads; nothing is raised.
 ///
 /// # Safety
-/// Pointer parameters must be valid per WDK contract.
+/// The pointers are what the WDK contract says: a cached file object, a
+/// buffer of `length` bytes, a writable status block, and a context that
+/// is readable for this call.
 #[allow(clippy::too_many_arguments)]
 pub(crate) unsafe extern "C" fn CcAsyncCopyRead(
     file: *mut FILE_OBJECT,
     offset: *const i64,
     length: u32,
+    _wait: u8,
     buffer: *mut u8,
-    completion_routine: Option<AsyncCopyReadCompletion>,
-    context: *mut core::ffi::c_void,
     iosb: *mut IO_STATUS_BLOCK,
-) -> NTSTATUS {
-    if file.is_null() || offset.is_null() || iosb.is_null() {
-        return STATUS_INVALID_PARAMETER;
+    _io_issuer_thread: *mut core::ffi::c_void,
+    async_read_context: *const CC_ASYNC_READ_CONTEXT,
+) -> u8 {
+    if file.is_null() || offset.is_null() || iosb.is_null() || async_read_context.is_null() {
+        return 0;
     }
-    // SAFETY: per caller contract.
+    // SAFETY: readable per the caller's contract.
     let off = unsafe { offset.read_unaligned() }.cast_unsigned();
+    // SAFETY: readable per the caller's contract; copied out, so nothing of
+    // the caller's is referenced after this.
+    let context = unsafe { async_read_context.read_unaligned() };
+    let Some(routine) = context.CompletionRoutine else {
+        return 0;
+    };
     // SAFETY: per caller contract.
     let status = match unsafe { copy_read(file, off, length, true, buffer) } {
         Ok(true) => STATUS_SUCCESS,
         Ok(false) => STATUS_UNSUCCESSFUL,
         Err(st) => st,
     };
-    let info = if !nt_error(status) {
-        length as usize
-    } else {
-        0
-    };
     let out = IO_STATUS_BLOCK {
         Status: status,
-        Information: info,
+        Information: if nt_error(status) { 0 } else { length as usize },
     };
     // SAFETY: `iosb` is writable per contract.
     unsafe { iosb.write_unaligned(out) };
-    if let Some(cb) = completion_routine {
-        // SAFETY: driver-supplied completion callback routed through SEH.
-        unsafe {
-            seh::call(
-                cb as *const () as usize,
-                [context.addr(), iosb.addr(), 0, 0],
-                &Guard::Nothing,
-            );
-        }
+    // SAFETY: the file system's completion routine, called as its contract
+    // says, through SEH.
+    unsafe {
+        seh::call(
+            routine as *const () as usize,
+            [context.Context.addr(), 0, 0, 0],
+            &Guard::Nothing,
+        );
     }
-    status
+    1
 }
 
 /// [`CcCopyWriteWontFlush`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-cccopywritewontflush):

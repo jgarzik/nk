@@ -1186,6 +1186,14 @@ mod tests {
         tree
     }
 
+    /// Windows 10 opens through a chain of 63 symbolic links and
+    /// answers `STATUS_OBJECT_NAME_NOT_FOUND` for one of 64.
+    #[test]
+    fn the_limit_is_windows() {
+        check(&chain(63), ANY_CASE, &[("\\L0", ok("obj:7", ""))]);
+        check(&chain(64), ANY_CASE, &[("\\L0", Err(Error::TooManyLinks))]);
+    }
+
     #[test]
     fn links_are_followed_up_to_the_limit_and_no_further() {
         for links in [0, 1, MAX_LINK_DEPTH - 1, MAX_LINK_DEPTH] {

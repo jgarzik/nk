@@ -290,6 +290,7 @@ paths = [
 cmdline = "test=neg.panic"
 expect = "bugcheck"
 match = "KERNEL PANIC: panicked at kernel/selftest/neg\\.rs"
+then = "^THREAD: pid=4 tid=[1-9][0-9]*$"
 
 [aarch64-neg-panic]
 arch = "aarch64"
@@ -297,6 +298,33 @@ tier = "gate"
 cmdline = "test=neg.panic"
 expect = "bugcheck"
 match = "KERNEL PANIC: panicked at kernel/selftest/neg\\.rs"
+then = "^THREAD: pid=4 tid=[1-9][0-9]*$"
+
+# A stop before the boot processor has a thread is reported once: the
+# report must not itself stop on the thread that is not there yet, and
+# names no thread.
+[x86_64-neg-early-panic]
+arch = "x86_64"
+tier = "gate"
+paths = [
+    "kernel/main.rs",
+    "kernel/debug/",
+    "kernel/kcore/unwind.rs",
+    "kernel/kcore/thread.rs",
+    "kernel/selftest/neg.rs",
+]
+cmdline = "test=neg.early-panic"
+expect = "bugcheck"
+match = "KERNEL PANIC: panicked at kernel/selftest/neg\\.rs"
+then = "^THREAD: pid=0 tid=0$"
+
+[aarch64-neg-early-panic]
+arch = "aarch64"
+tier = "gate"
+cmdline = "test=neg.early-panic"
+expect = "bugcheck"
+match = "KERNEL PANIC: panicked at kernel/selftest/neg\\.rs"
+then = "^THREAD: pid=0 tid=0$"
 
 [x86_64-neg-fault]
 arch = "x86_64"
@@ -1733,7 +1761,7 @@ cmdline = "test=user.svc_trap"
 arch = "x86_64"
 tier = "gate"
 paths = ["kernel/memory/writer.rs", "kernel/memory/trim.rs", "kernel/memory/view.rs", "kernel/memory/pfn.rs", "kernel/selftest/nkfs.rs", "kernel/selftest/user.rs"]
-memory = "96M"
+memory = "100M"
 cmdline = "test=user.lowmem"
 
 # Hardening regression suite proving PreviousMode access checks, Ring 3 trap
@@ -2646,6 +2674,15 @@ paths = [
     "kernel/security/zwtoken.rs",
     "kernel/security/token.rs",
     "kernel/security/mod.rs",
+    "kernel/object/event.rs",
+    "kernel/object/object.rs",
+    "kernel/io/completion.rs",
+    "kernel/executive/misc.rs",
+    "kernel/executive/tp.rs",
+    "kernel/alpc/",
+    "lib/alpc/",
+    "kernel/security/access.rs",
+    "kernel/debug/",
     "lib/security/assign.rs",
     "lib/ntabi/sysinfo.rs",
     "tools/win10.py",

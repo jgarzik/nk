@@ -1,0 +1,7 @@
+# A wait for all that names one object twice is given a status other
+# than STATUS_INVALID_PARAMETER_MIX.
+scenario: x86_64
+fails: ob.wait-handles.all
+file: kernel/object/event.rs
+replace:         return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER_MIX));
+with:         return Err(nk_ntabi::nt_err!(STATUS_INVALID_HANDLE));

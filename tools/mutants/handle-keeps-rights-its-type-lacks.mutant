@@ -1,0 +1,7 @@
+# A new handle keeps every right it was asked for, in the type's valid
+# access mask or not: an event's handle asked for 0x1F0007 carries bit 2.
+scenario: x86_64
+fails: ob.valid-access
+file: kernel/object/object.rs
+replace:             & (self.initializer().ValidAccessMask | nk_security::access::ACCESS_SYSTEM_SECURITY)
+with:             & (u32::MAX | nk_security::access::ACCESS_SYSTEM_SECURITY)

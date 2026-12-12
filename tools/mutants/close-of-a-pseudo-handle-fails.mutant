@@ -1,0 +1,7 @@
+# A user-mode NtClose of the current-process handle is an invalid handle
+# where Windows returns success: only -2 to -6 are let through.
+scenario: x86_64
+fails: ob.close-pseudo
+file: kernel/object/handle.rs
+replace:     if rq.is_user() && (1..=6).contains(&handle.wrapping_neg()) {
+with:     if rq.is_user() && (2..=6).contains(&handle.wrapping_neg()) {

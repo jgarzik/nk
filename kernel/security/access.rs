@@ -856,8 +856,38 @@ fn nt_access_check_core<'s>(
             gen_map.execute,
             gen_map.all
         );
+        trace_refused(tok, &desc);
     }
     Ok(NtSuccess::SUCCESS)
+}
+
+/// Say who an access check refused and what refused them: the token's
+/// user and groups (each with its attributes) as an `se-access-token:`
+/// line, and an `se-access-ace:` line for each entry of the descriptor's
+/// DACL, so a refusal in the log can be read without another boot.
+fn trace_refused(tok: &nk_security::token::Token, desc: &nk_security::Parts<'_>) {
+    let text = |sid: &[u8]| nk_security::sddl::sid_string(sid).unwrap_or_default();
+    // The whole line is made before it is printed: the console is written
+    // at HIGH_LEVEL, where nothing may allocate.
+    let mut groups = alloc::string::String::new();
+    for group in &tok.groups {
+        groups += &alloc::format!(" {}/{:#x}", text(group.sid.as_bytes()), group.attributes);
+    }
+    kprintln!(
+        "se-access-token: user={} groups:{groups}",
+        text(tok.user.sid.as_bytes())
+    );
+    for ace in desc.dacl().into_iter().flat_map(nk_security::acl::aces) {
+        match ace.basic() {
+            Some((mask, sid)) => kprintln!(
+                "se-access-ace: kind={} flags={:#x} mask={mask:#x} sid={}",
+                ace.kind,
+                ace.flags,
+                text(sid)
+            ),
+            None => kprintln!("se-access-ace: kind={} flags={:#x}", ace.kind, ace.flags),
+        }
+    }
 }
 
 /// [`NtAccessCheck`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/):

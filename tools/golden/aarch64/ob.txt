@@ -1,4 +1,5 @@
 ob.types ok
+ob.type-rights ok
 ob.references ok
 ob.references-smp ok
 ob.handles ok
@@ -13,6 +14,18 @@ ob.security ok
 ob.security-store ok
 ob.security-store-smp ok
 ob.file-ext ok
+ob.wait-handles.parameters ok
+ob.wait-handles.any ok
+ob.wait-handles.all ok
+ob.wait-handles.abandoned ok
+ob.wait-handles.narrow ok
+ob.wait-handles.types ok
+ob.query-object ok
+ob.valid-access ok
+ob.private-namespace ok
+ob.private-namespace.deferred ok
+ob.close-pseudo ok
+ob.set-information ok
 ob.current-thread ok
 ob.handle.open-close-race ok
 ob.signal-wait.full-sem ok

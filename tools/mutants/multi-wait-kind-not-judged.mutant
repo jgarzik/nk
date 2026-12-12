@@ -1,0 +1,7 @@
+# A kind of wait that is neither "all" nor "any" is taken as "any"
+# instead of refused with STATUS_INVALID_PARAMETER_3.
+scenario: x86_64
+fails: ob.wait-handles.parameters
+file: kernel/object/event.rs
+replace:         _ => Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER_3)),
+with:         _ => Ok((count, false)),

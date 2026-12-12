@@ -29,7 +29,7 @@ impl safe VslGetSecurePciDeviceAlternateFunctionNumberForVtl0Dma(u32, u8, u8, u8
 impl unsafe VslQuerySecureDevice(*const nk_ntabi::io::DEVICE_OBJECT, *mut [u8; 16]) -> nk_ntabi::status::NTSTATUS => executive::vsl::VslQuerySecureDevice
 impl safe SkIsSecureKernel() -> nk_ntabi::status::NTSTATUS => executive::vsl::SkIsSecureKernel
 impl safe_key VslExchangeEntropy(*mut [u8; 64]) -> nk_ntabi::status::NTSTATUS => executive::vsl::VslExchangeEntropy
-impl unsafe VslCreateSecureSection(*mut *mut core::ffi::c_void, u64, u32, u32) -> nk_ntabi::status::NTSTATUS => executive::vsl::VslCreateSecureSection
+impl unsafe VslCreateSecureSection(*mut *mut core::ffi::c_void, *mut core::ffi::c_void, *const nk_ntabi::io::MDL, u32, u32) -> nk_ntabi::status::NTSTATUS => executive::vsl::VslCreateSecureSection
 impl safe_key VslDeleteSecureSection(*mut core::ffi::c_void) -> nk_ntabi::status::NTSTATUS => executive::vsl::VslDeleteSecureSection
 impl safe SkAcquirePushLockExclusive() -> ! => executive::vsl::secure_kernel_only
 impl safe SkAllocatePool() -> ! => executive::vsl::secure_kernel_only

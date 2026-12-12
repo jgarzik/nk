@@ -195,33 +195,43 @@ pub(crate) extern "C" fn PsGetSiloContainerId(silo: *mut c_void) -> *const [u8; 
 }
 
 /// [`PsGetJobSilo`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-psgetjobsilo):
-/// return the silo a job is, or belongs to. `STATUS_INVALID_PARAMETER` for a
-/// null job (nothing written), `STATUS_OBJECT_TYPE_MISMATCH` for a non-job
-/// object. NK implements regular job objects without container silos, so every
-/// live job belongs to the host silo (`null`).
+/// the silo a job is, or is nested in. NK's jobs are in no silo, and for
+/// such a job Windows answers `STATUS_JOB_NO_CONTAINER` and writes
+/// nothing; for no job, `STATUS_INVALID_PARAMETER`. As in Windows, the
+/// object is not asked whether it is a job.
 ///
 /// # Safety
-/// `job` is null or a live OB-managed object; `silo` is null or writable.
-pub(crate) unsafe extern "C" fn PsGetJobSilo(job: *mut c_void, silo: *mut *mut c_void) -> NTSTATUS {
+/// None of its own: neither pointer is read or written. It is unsafe as
+/// every export that takes a pointer is.
+pub(crate) unsafe extern "C" fn PsGetJobSilo(
+    job: *mut c_void,
+    _silo: *mut *mut c_void,
+) -> NTSTATUS {
     if job.is_null() {
-        return STATUS_INVALID_PARAMETER;
+        STATUS_INVALID_PARAMETER
+    } else {
+        STATUS_JOB_NO_CONTAINER
     }
-    // SAFETY: per the contract, `job` is a live OB-managed object.
-    let ty = unsafe { object::type_of(job.cast()) };
-    if !core::ptr::eq(ty, &raw const object::JOB_TYPE) {
-        return STATUS_OBJECT_TYPE_MISMATCH;
-    }
-    if !silo.is_null() {
-        // SAFETY: per the contract; regular jobs live in the host silo (null).
-        unsafe { silo.write_unaligned(core::ptr::null_mut()) };
-    }
-    STATUS_SUCCESS
 }
 
-/// `PsGetJobServerSilo`: the server silo a job belongs to (always null = host
-/// silo).
-pub(crate) extern "C" fn PsGetJobServerSilo(_job: *mut c_void) -> *mut c_void {
-    core::ptr::null_mut()
+/// [`PsGetJobServerSilo`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-psgetjobserversilo):
+/// the server silo a job runs in. With no silos that is the host's, which
+/// a null pointer stands for. For no job Windows writes the same null
+/// and answers `STATUS_INVALID_PARAMETER`; so does this.
+///
+/// # Safety
+/// `silo` is writable.
+pub(crate) unsafe extern "C" fn PsGetJobServerSilo(
+    job: *mut c_void,
+    silo: *mut *mut c_void,
+) -> NTSTATUS {
+    // SAFETY: per the contract.
+    unsafe { silo.write_unaligned(core::ptr::null_mut()) };
+    if job.is_null() {
+        STATUS_INVALID_PARAMETER
+    } else {
+        STATUS_SUCCESS
+    }
 }
 
 /// Per-object key/value property store backing `Ps{Get,Set}{Thread,Job}Property`.
@@ -909,15 +919,7 @@ mod embedded_tests {
         {
             return Err("no job was taken for a job, or the caller's pointer was written");
         }
-        // Non-job object must fail with STATUS_OBJECT_TYPE_MISMATCH, not bugcheck.
-        // SAFETY: System process is a live OB-managed object (not a job).
-        if unsafe { PsGetJobSilo(crate::process::process::system().cast(), &raw mut silo) }
-            != STATUS_OBJECT_TYPE_MISMATCH
-            || silo != core::ptr::dangling_mut()
-        {
-            return Err("PsGetJobSilo did not reject a non-job object cleanly");
-        }
-        // Live job object must succeed and report the host silo (null).
+        // A job in no silo, the only kind there is, has none to report.
         let mut job_h = nk_ntabi::ob::Handle::NULL;
         // SAFETY: kernel-mode job creation and cleanup.
         let jst = unsafe {
@@ -933,10 +935,10 @@ mod embedded_tests {
             .downcast::<crate::process::job::Job>()
             .map_err(|_| "PsGetJobSilo test job ref wrong type")?;
         // SAFETY: `job_ob` keeps the live `JOB_TYPE` object alive.
-        if unsafe { PsGetJobSilo(job_ob.as_ptr().cast(), &raw mut silo) } != STATUS_SUCCESS
-            || !silo.is_null()
+        if unsafe { PsGetJobSilo(job_ob.as_ptr().cast(), &raw mut silo) } != STATUS_JOB_NO_CONTAINER
+            || silo != core::ptr::dangling_mut()
         {
-            return Err("PsGetJobSilo did not return host silo (null) for a live job");
+            return Err("PsGetJobSilo gave a job in no silo a silo");
         }
         drop(job_ob);
 

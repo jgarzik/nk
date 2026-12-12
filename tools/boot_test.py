@@ -2326,7 +2326,8 @@ def run_win10_ntfs_scenario(name, sc, directory, interactive=False):
 
         print(
             f"boot test {name}: PASSED "
-            "(installed Windows 10 NTFS: smss -> wininit -> services/lsass -> winlogon -> dwm + primary token open)"
+            "(installed Windows 10 NTFS: smss -> wininit -> services/lsass -> winlogon -> dwm + primary token open"
+            " -> LogonUI stays up)"
         )
         passed = True
         return 0

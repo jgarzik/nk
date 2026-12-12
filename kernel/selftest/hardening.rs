@@ -66,6 +66,10 @@ fn run(r: &mut Report, _info: &BootInfo) {
             x64::check_ring3_security_boundary,
         ),
         (
+            "private-namespace-boundary",
+            x64::check_private_namespace_boundary,
+        ),
+        (
             "system-view-and-decommit",
             x64::check_system_view_and_decommit,
         ),
@@ -4471,8 +4475,11 @@ nk_harden_ss_end:
                 return Err("NtDuplicateObject allowed UserMode access escalation");
             }
 
-            // 2. `NtWaitForSingleObject` on a non-waitable handle (directory) returns
-            //    `STATUS_INVALID_HANDLE` instead of bugchecking.
+            // 2. `NtWaitForSingleObject` on a handle to an object that cannot be
+            //    waited on (a directory) is refused instead of bugchecking. A
+            //    directory's handle never carries `SYNCHRONIZE`, which its type
+            //    does not have, so the refusal is `STATUS_ACCESS_DENIED`, as on
+            //    Windows.
             let dir_slot = ubuf.wrapping_add(16).cast::<nk_ntabi::ob::Handle>();
             let st = as_user_mode(|| {
                 // SAFETY: `dir_slot` is writable user memory.
@@ -4494,9 +4501,9 @@ nk_harden_ss_end:
                 unsafe { crate::syscall::nt::NtWaitForSingleObject(dir_h, 0, core::ptr::null()) }
             });
             let _ = as_user_mode(|| crate::syscall::nt::NtClose(dir_h));
-            if st_wait != STATUS_INVALID_HANDLE {
+            if st_wait != STATUS_ACCESS_DENIED {
                 return Err(
-                    "NtWaitForSingleObject on directory did not return STATUS_INVALID_HANDLE",
+                    "NtWaitForSingleObject on directory did not return STATUS_ACCESS_DENIED",
                 );
             }
 
@@ -6606,6 +6613,133 @@ nk_harden_ss_end:
             return Err("owner process could not thaw its own freeze hold");
         }
         Ok(())
+    }
+
+    /// A user-mode caller makes a private namespace only by a boundary it
+    /// is entitled to, as Windows 10 was measured to rule: it holds every
+    /// SID in the boundary, and the boundary's integrity label, a SID of
+    /// the label authority judged by its last sub-authority, is no higher
+    /// than the caller's own.
+    pub(super) fn check_private_namespace_boundary() -> Result<(), &'static str> {
+        use nk_ntabi::ob::Handle;
+        with_attached_proc(b"h-pns.exe", |_| -> Result<(), &'static str> {
+            let ubuf = alloc_user_buf(memory::PAGE_SIZE)?;
+            let slot = ubuf.cast::<Handle>();
+            let descriptor = ubuf.wrapping_add(64);
+            // The name `Nk?`, its last letter set for each boundary, and
+            // one more item: a type, a size, a SID of up to 16 bytes.
+            let mut bytes = [0u8; 56];
+            for (at, word) in [1u32, 2, 56, 0, 1, 14].into_iter().enumerate() {
+                bytes[at * 4..at * 4 + 4].copy_from_slice(&word.to_le_bytes());
+            }
+            bytes[24..28].copy_from_slice(&[b'N', 0, b'k', 0]);
+            bytes[36] = 24;
+            let mut create = |letter: u8, kind: u8, sid: &[u8]| -> NTSTATUS {
+                bytes[28] = letter;
+                bytes[32] = kind;
+                bytes[40..56].fill(0);
+                bytes[40..40 + sid.len()].copy_from_slice(sid);
+                // SAFETY: `descriptor` is 56 writable bytes of the page
+                // allocated above in the attached process.
+                unsafe { descriptor.copy_from_nonoverlapping(bytes.as_ptr(), bytes.len()) };
+                let status = as_user_mode(|| {
+                    // SAFETY: the handle slot and the descriptor are user
+                    // memory of the attached process.
+                    unsafe {
+                        crate::syscall::nt::NtCreatePrivateNamespace(
+                            slot,
+                            0x000F_000F,
+                            core::ptr::null(),
+                            descriptor.cast(),
+                        )
+                    }
+                });
+                if status == STATUS_SUCCESS {
+                    // SAFETY: the service wrote the handle to the slot.
+                    let made = unsafe { slot.read() };
+                    let _ = as_user_mode(|| crate::syscall::nt::NtClose(made));
+                }
+                status
+            };
+
+            // The caller: SYSTEM's token at the medium integrity level.
+            let mut medium = nk_security::token::Token::system();
+            medium.set_integrity_level(nk_security::token::SECURITY_MANDATORY_MEDIUM_RID);
+            let token = crate::security::token::create(medium)
+                .ok_or("failed to create a medium-integrity token")?;
+            let thread = crate::kcore::thread::CurrentThread::current();
+            crate::security::impersonate::set(
+                &thread,
+                Some(crate::security::impersonate::Worn {
+                    token: token.clone(),
+                    level: nk_security::token::SECURITY_IMPERSONATION,
+                    effective_only: false,
+                    copy_on_open: false,
+                }),
+            );
+            const LABEL: u8 = 3;
+            const SID: u8 = 2;
+            let label = |numbers: &[u32]| {
+                let mut sid = [0u8; 16];
+                sid[..2].copy_from_slice(&[1, numbers.len() as u8]);
+                sid[7] = 16;
+                for (at, number) in numbers.iter().enumerate() {
+                    sid[8 + at * 4..12 + at * 4].copy_from_slice(&number.to_le_bytes());
+                }
+                sid
+            };
+            let got = [
+                // Its own level and a lower one.
+                create(b'a', LABEL, &label(&[0x2000])[..12]),
+                create(b'b', LABEL, &label(&[0x1000])[..12]),
+                // One above its own, and the high level.
+                create(b'c', LABEL, &label(&[0x2001])[..12]),
+                create(b'd', LABEL, &label(&[0x3000])[..12]),
+                // The last sub-authority is the level.
+                create(b'e', LABEL, &label(&[0x1000, 20000])),
+                create(b'f', LABEL, &label(&[20000, 0x1000])),
+                // S-1-5-20000 as a label is of another authority, and
+                // is not judged.
+                create(b'g', LABEL, &[1, 1, 0, 0, 0, 0, 0, 5, 0x20, 0x4E, 0, 0]),
+                // A SID it holds (S-1-5-18, its user), one it does not
+                // (S-1-5-21-1-2), and its own label, which is no SID
+                // of its.
+                create(b'h', SID, &[1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0]),
+                create(
+                    b'i',
+                    SID,
+                    &[1, 2, 0, 0, 0, 0, 0, 5, 21, 0, 0, 0, 1, 0, 0, 0],
+                ),
+                create(b'j', SID, &label(&[0x2000])[..12]),
+            ];
+            crate::security::impersonate::set(&thread, None);
+            drop(token);
+            let want = [
+                STATUS_SUCCESS,
+                STATUS_SUCCESS,
+                STATUS_ACCESS_DENIED,
+                STATUS_ACCESS_DENIED,
+                STATUS_ACCESS_DENIED,
+                STATUS_SUCCESS,
+                STATUS_SUCCESS,
+                STATUS_SUCCESS,
+                STATUS_ACCESS_DENIED,
+                STATUS_ACCESS_DENIED,
+            ];
+            if got[..2] != want[..2] {
+                return Err("a boundary labelled at or below the caller's level was refused");
+            }
+            if got[2..4] != want[2..4] {
+                return Err("a boundary labelled above the caller's level was taken");
+            }
+            if got[4..7] != want[4..7] {
+                return Err("a label is not judged by the last number of an S-1-16 SID alone");
+            }
+            if got[7..] != want[7..] {
+                return Err("a boundary's SIDs are not the ones the caller holds");
+            }
+            Ok(())
+        })?
     }
 
     /// Regression checks for system-space demand-fault idempotency, >64-page

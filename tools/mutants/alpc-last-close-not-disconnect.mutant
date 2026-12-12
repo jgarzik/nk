@@ -1,0 +1,7 @@
+# The close of a port's last handle does not disconnect the port: a client
+# waiting for the server to answer its connection waits on.
+scenario: x86_64
+fails: alpc.close.pending-connect
+file: kernel/alpc/mod.rs
+replace:     if system_handle_count != 1 {
+with:     if system_handle_count == 1 {

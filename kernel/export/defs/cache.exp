@@ -15,7 +15,7 @@ impl unsafe CcUnpinRepinnedBcb(*mut core::ffi::c_void, u8, *mut nk_ntabi::io::IO
 impl unsafe CcGetFileObjectFromBcb(*mut core::ffi::c_void) -> *mut nk_ntabi::io::FILE_OBJECT => cache::pin::CcGetFileObjectFromBcb
 impl entry CcCopyRead => arch::seh::nk_entry_CcCopyRead
 impl entry CcCopyReadEx => arch::seh::nk_entry_CcCopyReadEx
-impl unsafe CcAsyncCopyRead(*mut nk_ntabi::io::FILE_OBJECT, *const i64, u32, *mut u8, Option<crate::cache::copy::AsyncCopyReadCompletion>, *mut core::ffi::c_void, *mut nk_ntabi::io::IO_STATUS_BLOCK) -> nk_ntabi::status::NTSTATUS => cache::copy::CcAsyncCopyRead
+impl unsafe CcAsyncCopyRead(*mut nk_ntabi::io::FILE_OBJECT, *const i64, u32, u8, *mut u8, *mut nk_ntabi::io::IO_STATUS_BLOCK, *mut core::ffi::c_void, *const nk_ntabi::cc::CC_ASYNC_READ_CONTEXT) -> u8 => cache::copy::CcAsyncCopyRead
 impl entry CcCopyWrite => arch::seh::nk_entry_CcCopyWrite
 impl entry CcCopyWriteEx => arch::seh::nk_entry_CcCopyWriteEx
 impl unsafe CcCopyWriteWontFlush(*mut nk_ntabi::io::FILE_OBJECT, *const i64, u32) -> u8 => cache::copy::CcCopyWriteWontFlush

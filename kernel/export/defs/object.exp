@@ -68,7 +68,7 @@ impl unsafe ObQueryNameInfo(*mut core::ffi::c_void) -> *mut nk_ntabi::ob::OBJECT
 impl unsafe ObSetHandleAttributes(nk_ntabi::ob::Handle, *const u8, i8) -> nk_ntabi::status::NTSTATUS => object::object::ObSetHandleAttributes
 impl unsafe ObSetSecurityDescriptorInfo(*mut core::ffi::c_void, *const u32, *mut core::ffi::c_void, *mut *mut core::ffi::c_void, u32, *const nk_ntabi::ob::GENERIC_MAPPING) -> nk_ntabi::status::NTSTATUS => object::object::ObSetSecurityDescriptorInfo
 partial unsafe ObWaitForSingleObject(nk_ntabi::ob::Handle, u8, *const i64) -> nk_ntabi::status::NTSTATUS => object::object::ObWaitForSingleObject
-impl unsafe ObWaitForMultipleObjects(u32, *const nk_ntabi::ob::Handle, u32, i8, u8, *const i64) -> nk_ntabi::status::NTSTATUS => object::object::ObWaitForMultipleObjects
+impl unsafe ObWaitForMultipleObjects(u32, *const nk_ntabi::ob::Handle, i8, u32, i8, u8, *const i64) -> nk_ntabi::status::NTSTATUS => object::object::ObWaitForMultipleObjects
 impl svc ZwOpenDirectoryObject => syscall::zw_export::ZwOpenDirectoryObject
 partial svc ZwQueryObject => syscall::zw_export::ZwQueryObject
 impl svc ZwResetEvent => syscall::zw_export::ZwResetEvent

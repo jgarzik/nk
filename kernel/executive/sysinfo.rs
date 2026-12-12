@@ -1692,9 +1692,12 @@ pub(crate) fn set_system_information(
             _ => Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH)),
         };
     }
-    // `SystemSuperfetchInformation` (79 / `0x4F`): Superfetch/ReadyBoost is
-    // not active on NK.
-    if class == 79 {
+    // `SystemPrefetcherInformation` (56 / `0x38`) and
+    // `SystemSuperfetchInformation` (79 / `0x4F`): NK has no prefetcher and
+    // no Superfetch, so there is nothing to set. `rdyboost.sys` sets the
+    // prefetcher's boot phase from a worker when its boot plan times out,
+    // and does not read the answer.
+    if class == 56 || class == 79 {
         return Err(nk_ntabi::nt_err!(STATUS_NOT_SUPPORTED));
     }
     if class == SYSTEM_REGISTER_FIRMWARE_TABLE_INFORMATION_HANDLER_CLASS {

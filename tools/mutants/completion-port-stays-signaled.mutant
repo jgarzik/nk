@@ -1,0 +1,6 @@
+# A completion port whose last packet was removed stays signaled: a
+# wait on its handle is satisfied with nothing queued.
+scenario: x86_64
+fails: io.completion.wait
+file: kernel/io/completion.rs
+remove:                 unsafe { wait::clear_event_raw(self.ready.as_ptr()) };

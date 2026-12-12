@@ -33,11 +33,45 @@ fn bind_port_body(port_id: PortId, obj: &ObRef<AlpcPort>) {
         let mut st = STATE.lock();
         let (state, witness) = st.split_mut();
         let weak = crate::object::object::Weak::new(obj, witness);
-        state.set_port_body(port_id, weak);
+        state.set_port_body(port_id, weak, obj.addr());
         state.engine.has_messages(port_id) || state.engine.is_disconnected(port_id)
     };
     if should_signal {
-        obj.signal_ready();
+        obj.arrived();
+    }
+}
+
+/// Under `trace=miss`, name the port whose server did not pass a client's
+/// check of it, the server, and what the client required: the SID, or
+/// each entry of the descriptor's DACL as type, mask and SID.
+fn trace_server_mismatch(name: &[u16], server: &AlpcPort, required: &ServerIdentityCheck) {
+    if !crate::debug::trace_miss() {
+        return;
+    }
+    let sid = |sid: &[u8]| nk_security::sddl::sid_string(sid).unwrap_or_default();
+    kprintln!(
+        "alpc-miss: pid={} connect(\"{}\") -> server pid {} user {} is not the server required:",
+        crate::process::process::current_pid(),
+        alloc::string::String::from_utf16_lossy(name),
+        server.owner_pid,
+        sid(server.owner_sid()),
+    );
+    match required {
+        ServerIdentityCheck::None => {}
+        ServerIdentityCheck::Sid(wanted) => kprintln!("alpc-miss:   sid {}", sid(wanted)),
+        ServerIdentityCheck::SecurityDescriptor(sd) => match sd.parts().present().dacl() {
+            None => kprintln!("alpc-miss:   no dacl"),
+            Some(dacl) => {
+                for ace in nk_security::acl::aces(dacl) {
+                    let (mask, who) = ace.basic().unwrap_or((0, &[]));
+                    kprintln!(
+                        "alpc-miss:   ace type {} mask {mask:#x} {}",
+                        ace.kind,
+                        sid(who)
+                    );
+                }
+            }
+        },
     }
 }
 
@@ -98,6 +132,7 @@ pub(crate) fn connect_kernel_port(
             view_tx: None,
             client_section: None,
             server_check: ServerIdentityCheck::None,
+            from_driver: false,
         },
     )?;
     if let Some(outcome) = connected.outcome
@@ -208,7 +243,8 @@ fn create_port_core(
     };
 
     let leaf = (!name.is_empty()).then(|| crate::object::leaf(&name));
-    let obj = match alloc_port_object(port_id, leaf) {
+    let waitable = flags & ALPC_PORFLG_WAITABLE_PORT != 0;
+    let obj = match alloc_port_object(port_id, leaf, waitable) {
         Ok(o) => o,
         Err(st) => {
             rollback_port(port_id, None);
@@ -305,6 +341,9 @@ pub(super) struct ConnectRequest<'a> {
     pub(super) client_section: Option<(ObRef<crate::memory::section::Section>, u64, usize)>,
     /// Optional server identity check (`RequiredServerSid` or `ServerSecurityRequirements`).
     pub(super) server_check: ServerIdentityCheck,
+    /// A driver asks through an ALPC service: the server sees
+    /// `LPC_KERNELMODE_MESSAGE` in the request's type.
+    pub(super) from_driver: bool,
 }
 
 /// Result of [`connect_core`] once the client port is created (and waited on
@@ -345,6 +384,7 @@ pub(super) fn connect_core(
         mut view_tx,
         client_section,
         server_check,
+        from_driver,
     } = req;
     if name.is_empty() {
         return Err(STATUS_OBJECT_NAME_INVALID);
@@ -370,11 +410,13 @@ pub(super) fn connect_core(
         ServerIdentityCheck::None => {}
         ServerIdentityCheck::Sid(req_sid) => {
             if conn_obj.owner_sid() != req_sid.as_slice() {
+                trace_server_mismatch(name, &conn_obj, &server_check);
                 return Err(nk_ntabi::status::STATUS_SERVER_SID_MISMATCH);
             }
         }
         ServerIdentityCheck::SecurityDescriptor(sd) => {
             if !conn_obj.satisfies_security_requirements(sd) {
+                trace_server_mismatch(name, &conn_obj, &server_check);
                 return Err(nk_ntabi::status::STATUS_SERVER_SID_MISMATCH);
             }
         }
@@ -416,6 +458,9 @@ pub(super) fn connect_core(
             &mut sender_slot,
         ) {
             Ok((cid, mid, wake)) => {
+                if from_driver {
+                    st.engine.mark_kernel_mode(conn_id, mid);
+                }
                 if let Some(sec_id) = pre_sec_id
                     && pending_client_sec.is_some()
                     && let Some(meta) = st.engine.port_meta_mut(cid)
@@ -453,7 +498,8 @@ pub(super) fn connect_core(
 
     // Create the client-side `AlpcPort` object now so it is registered before
     // the server accepts and sends messages back.
-    let client_obj = match alloc_port_object(client_id, None) {
+    let waitable = port_flags & ALPC_PORFLG_WAITABLE_PORT != 0;
+    let client_obj = match alloc_port_object(client_id, None, waitable) {
         Ok(o) => o,
         Err(st) => {
             rollback_port(client_id, Some(msg_id));
@@ -592,6 +638,7 @@ fn connect_port_common<'s>(
             view_tx,
             client_section: None,
             server_check,
+            from_driver: !rq.is_user(),
         },
     )?;
 
@@ -683,7 +730,8 @@ fn connect_port_common<'s>(
             Err(nk_ntabi::nt_err!(STATUS_PORT_CONNECTION_REFUSED))
         }
         Some(KernelReplyOutcome::Canceled) => Err(nk_ntabi::nt_err!(STATUS_CANCELLED)),
-        _ => Err(nk_ntabi::nt_err!(STATUS_PORT_DISCONNECTED)),
+        // The server closed the port with the request unanswered.
+        _ => Err(nk_ntabi::nt_err!(STATUS_MESSAGE_LOST)),
     }
 }
 
@@ -800,7 +848,7 @@ fn finish_accept_server_port_handle(
 ) -> Result<Option<handle::PendingHandle>, NTSTATUS> {
     let mut out = None;
     if let Some(srv_id) = srv_id_opt {
-        let srv_obj = match alloc_port_object(srv_id, None) {
+        let srv_obj = match alloc_port_object(srv_id, None, false) {
             Ok(o) => o,
             Err(st) => {
                 ready_wake.fire();
@@ -884,16 +932,7 @@ pub(crate) fn alpc_disconnect_port(
     _flags: u32,
 ) -> NtResult {
     let (_obj, port_id) = ref_port(rq, port_handle)?;
-    let wakes = {
-        let mut st = STATE.lock();
-        let ws = st.engine.disconnect(port_id);
-        ws.into_iter()
-            .map(|w| ReadyWake::prepare(&st, w))
-            .collect::<Vec<_>>()
-    };
-    for rw in wakes {
-        rw.fire();
-    }
+    super::disconnect_port(port_id);
     Ok(NtSuccess::SUCCESS)
 }
 
@@ -909,31 +948,33 @@ pub(crate) fn alpc_set_information(
     let (_port_obj, port_id) = ref_port(rq, port_handle)?;
     match port_information_class {
         ALPC_ASSOCIATE_COMPLETION_PORT_INFORMATION => {
-            if (length as usize) < size_of::<ALPC_PORT_ASSOCIATE_COMPLETION_PORT>()
-                || port_information.is_null()
-            {
+            // The statuses are Windows 10's as measured: no buffer, or a
+            // buffer that names no completion port, is a bad parameter;
+            // any length but the association's is a mismatch; and a port
+            // that has a completion port keeps it.
+            if port_information.is_null() {
+                return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
+            }
+            if length as usize != size_of::<ALPC_PORT_ASSOCIATE_COMPLETION_PORT>() {
                 return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
             }
             let info = port_information.read::<ALPC_PORT_ASSOCIATE_COMPLETION_PORT>()?;
-            let mut new_iocp = if info.CompletionPort.is_null() {
-                None
-            } else {
-                // Associating an IOCP posts completions into it.
-                let iocp_ref = handle::lookup::<
-                    completion::IoCompletion,
-                    completion::IoCompletionModifyState,
-                >(
-                    nk_ntabi::ob::Handle::from_raw(info.CompletionPort), rq
-                )?
-                .into_inner();
-                Some((iocp_ref, info.CompletionKey.addr()))
-            };
+            if info.CompletionPort.is_null() {
+                return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
+            }
+            // Associating an IOCP posts completions into it.
+            let iocp_ref = handle::lookup::<
+                completion::IoCompletion,
+                completion::IoCompletionModifyState,
+            >(nk_ntabi::ob::Handle::from_raw(info.CompletionPort), rq)?
+            .into_inner();
+            let mut new_iocp = Some((iocp_ref, info.CompletionKey.addr()));
 
-            let (assoc_res, old_iocp, post_iocp) = {
+            let (assoc_res, post_iocp) = {
                 let mut st = STATE.lock();
                 match st.engine.associate_iocp(port_id, &mut new_iocp) {
-                    Err(e) => (Err(alpc_err(e)), None, None),
-                    Ok(old) => {
+                    Err(e) => (Err(alpc_err(e)), None),
+                    Ok(()) => {
                         let pending_msgs = st.engine.inbox_len(port_id);
                         let post = if pending_msgs > 0 {
                             st.engine
@@ -942,12 +983,12 @@ pub(crate) fn alpc_set_information(
                         } else {
                             None
                         };
-                        (Ok(()), old, post)
+                        (Ok(()), post)
                     }
                 }
             };
+            // A completion port the port refused goes outside the lock.
             drop(new_iocp);
-            drop(old_iocp);
             assoc_res?;
             if let Some((iocp_held, key, count)) = post_iocp {
                 for _ in 0..count {

@@ -9,6 +9,7 @@
 
 mod absent;
 mod ahcibus;
+mod alpc;
 mod apc;
 mod base;
 mod bitmap;
@@ -49,6 +50,7 @@ mod mslib;
 pub(crate) mod mup;
 mod mutex;
 mod neg;
+pub(crate) use neg::early_panic;
 mod net_ndis;
 mod net_tcpip;
 mod nkfs;
@@ -219,6 +221,7 @@ pub(crate) static GROUPS: &[&[&Group]] = &[
     resource::GROUPS,
     se::GROUPS,
     setoken::GROUPS,
+    alpc::GROUPS,
     cm::GROUPS,
     cmnotify::GROUPS,
     hal::GROUPS,

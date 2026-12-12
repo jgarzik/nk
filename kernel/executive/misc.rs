@@ -45,12 +45,38 @@ pub(crate) fn set_default_ui_language(_rq: &Requestor<'_>, _language_id: u16) ->
     Ok(NtSuccess::SUCCESS)
 }
 
+/// The UI language Windows was installed in, as NK answers it: en-US.
+const INSTALL_UI_LANGUAGE: u16 = 0x0409;
+
 /// `NtQueryInstallUILanguage`: return en-US (`0x0409`).
 pub(crate) fn query_install_ui_language(
     _rq: &Requestor<'_>,
     language_id: UserOut<'_, u16>,
 ) -> NtResult {
-    language_id.write(0x0409u16)?;
+    language_id.write(INSTALL_UI_LANGUAGE)?;
+    Ok(NtSuccess::SUCCESS)
+}
+
+/// `NtFlushInstallUILanguage`: `winlogon.exe` confirms the install UI
+/// language when it starts, and gives up its start if it cannot.
+///
+/// As Windows 10 answers it: a user-mode caller without `SeTcbPrivilege`
+/// is refused with `STATUS_ACCESS_DENIED`; the install UI language
+/// succeeds, with the committed flag or without, and
+/// `NtQueryInstallUILanguage` answers as before; a language that is not
+/// installed fails with `STATUS_UNSUCCESSFUL`. NK's install UI language is
+/// fixed, so there is nothing to store.
+pub(crate) fn flush_install_ui_language(
+    rq: &Requestor<'_>,
+    install_ui_language: u16,
+    _set_comitted_flag: u32,
+) -> NtResult {
+    if !rq.has_privilege(nk_security::token::SE_TCB_PRIVILEGE) {
+        return Err(nk_ntabi::nt_err!(STATUS_ACCESS_DENIED));
+    }
+    if install_ui_language != INSTALL_UI_LANGUAGE {
+        return Err(nk_ntabi::nt_err!(STATUS_UNSUCCESSFUL));
+    }
     Ok(NtSuccess::SUCCESS)
 }
 

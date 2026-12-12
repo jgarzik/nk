@@ -1,0 +1,7 @@
+# PsGetJobSilo answers success for a job that is in no silo: the driver
+# takes whatever its pointer held for the job's silo.
+scenario: x86_64
+fails: ps.job-server-silo
+file: kernel/process/silo.rs
+replace:         STATUS_JOB_NO_CONTAINER
+with:         STATUS_SUCCESS

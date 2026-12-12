@@ -2711,6 +2711,20 @@ impl CountedSpec for PrivilegeSetSpec {
     }
 }
 
+/// A boundary descriptor (`nk_object::boundary`): four 32-bit words, the
+/// third of them the size of the whole descriptor, then its items.
+pub(crate) struct BoundarySpec;
+impl CountedSpec for BoundarySpec {
+    type Header = [u32; 4];
+    const TAIL_OFFSET: usize = nk_object::boundary::HEADER;
+    #[inline]
+    fn tail_len(header: &[u32; 4]) -> Result<usize, NTSTATUS> {
+        (header[2] as usize)
+            .checked_sub(Self::TAIL_OFFSET)
+            .ok_or(STATUS_INVALID_PARAMETER)
+    }
+}
+
 /// `PS_ATTRIBUTE_LIST`: `TotalLength: usize`, trailing `PS_ATTRIBUTE` entries.
 pub(crate) struct PsAttrListSpec;
 impl CountedSpec for PsAttrListSpec {
@@ -3004,6 +3018,29 @@ impl<'s> UserCounted<'s, PsAttrListSpec> {
             }
         }
         Ok(Some(out))
+    }
+}
+
+impl UserCounted<'_, BoundarySpec> {
+    /// The whole descriptor, read once: the header the thunk read and the
+    /// items after it. `None` if the caller gave none. A descriptor
+    /// larger than Windows takes is refused unread.
+    pub(crate) fn capture_descriptor(self) -> Result<Option<Vec<u8>>, NTSTATUS> {
+        let Some((header, items)) =
+            self.capture_tail_capped(nk_object::boundary::MOST_ITEMS, STATUS_INVALID_PARAMETER)?
+        else {
+            return Ok(None);
+        };
+        let Ok(mut all) = crate::rt::try_vec_with_capacity::<u8>(
+            BoundarySpec::TAIL_OFFSET.saturating_add(items.len()),
+        ) else {
+            return Err(STATUS_INSUFFICIENT_RESOURCES);
+        };
+        for word in header {
+            all.extend_from_slice(&word.to_le_bytes());
+        }
+        all.extend_from_slice(&items);
+        Ok(Some(all))
     }
 }
 

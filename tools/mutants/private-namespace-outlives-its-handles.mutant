@@ -1,0 +1,7 @@
+# A private namespace stays on the list when its directory's last handle
+# closes: its boundary goes on finding a directory nobody holds.
+scenario: x86_64
+fails: ob.private-namespace
+file: kernel/object/mod.rs
+replace:         let private = forget_private(&mut ns, body.addr());
+with:         let private = forget_private(&mut ns, 0);

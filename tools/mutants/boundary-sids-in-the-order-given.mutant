@@ -1,0 +1,8 @@
+# The SIDs of a boundary descriptor stay in the order the descriptor has
+# them, so the same SIDs in another order name another private
+# namespace.
+scenario: x86_64
+fails: ob.private-namespace
+file: lib/object/boundary.rs
+replace:     boundary.sids.sort_unstable();
+with:     let _ = &boundary.sids;

@@ -1,0 +1,7 @@
+# NtQueryObject gives the basic information to a buffer longer than the
+# structure, where Windows refuses any length but its size.
+scenario: x86_64
+fails: ob.query-object
+file: kernel/object/directory.rs
+replace:             if length != query::Basic::SIZE {
+with:             if length < query::Basic::SIZE {

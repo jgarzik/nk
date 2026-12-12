@@ -38,6 +38,10 @@ use nk_ntabi::ob::{
 pub(crate) use nk_ntabi::ob::{
     OB_OKAYTOCLOSE_METHOD, OB_OPEN_METHOD, OB_PARSE_METHOD, OB_QUERYNAME_METHOD, OB_SECURITY_METHOD,
 };
+use nk_ntabi::ob::{
+    OB_TYPE_MAINTAIN_HANDLE_COUNT as MAINTAIN_HANDLE_COUNT,
+    OB_TYPE_SECURITY_REQUIRED as SECURITY_REQUIRED,
+};
 use nk_ntabi::status::*;
 use nk_object::header::{FIRST_TYPE_INDEX, type_index};
 
@@ -211,12 +215,49 @@ impl ObjectType {
     }
 
     /// The same type, for which the generic rights mean what `mapping`
-    /// says. A type without one has no meaning for them: a handle asked
-    /// for generic rights alone is granted nothing.
-    const fn rights(mut self, mapping: GENERIC_MAPPING) -> Self {
-        self.0.get_mut().TypeInfo.ValidAccessMask = mapping.GenericAll;
+    /// says and the rights in `valid` are the ones a handle may carry.
+    /// Both are Windows 10's for the type of the same name
+    /// (`type_rights_test` holds the table); the valid mask is not the
+    /// mapping's "all", which for many types leaves `SYNCHRONIZE` out.
+    const fn rights(mut self, mapping: GENERIC_MAPPING, valid: u32) -> Self {
+        self.0.get_mut().TypeInfo.ValidAccessMask = valid;
         self.0.get_mut().TypeInfo.GenericMapping = mapping;
         self
+    }
+
+    /// The same type, with the rest of what Windows 10 makes the type of
+    /// the same name from (`type_rights_test` holds the table): the
+    /// attributes a handle to one of its objects may not have, the flags
+    /// that say whether one always has a security descriptor and whether
+    /// the handles each process has are counted, the pool one comes
+    /// from, and what one is charged (paged, nonpaged).
+    const fn built(
+        mut self,
+        invalid_attributes: u32,
+        flags: u16,
+        pool: i32,
+        charges: [u32; 2],
+    ) -> Self {
+        let info = &mut self.0.get_mut().TypeInfo;
+        info.InvalidAttributes = invalid_attributes;
+        info.ObjectTypeFlags = flags;
+        info.PoolType = pool;
+        info.DefaultPagedPoolCharge = charges[0];
+        info.DefaultNonPagedPoolCharge = charges[1];
+        self
+    }
+
+    /// A copy of what the type is made from. A driver may write to the
+    /// initializer of a type it made, so it is read through the pointer
+    /// and never borrowed.
+    pub(crate) fn initializer(&self) -> OBJECT_TYPE_INITIALIZER {
+        let info = self
+            .raw_ptr()
+            .wrapping_byte_add(core::mem::offset_of!(OBJECT_TYPE, TypeInfo))
+            .cast::<OBJECT_TYPE_INITIALIZER>();
+        // SAFETY: `self` is a live `OBJECT_TYPE`; its initializer is plain
+        // numbers and procedure addresses.
+        unsafe { info.read() }
     }
 
     /// Where the type keeps what the generic rights stand for.
@@ -229,15 +270,7 @@ impl ObjectType {
     /// `&'static GENERIC_MAPPING` references into driver-writable `OBJECT_TYPE`
     /// storage.
     pub(crate) fn generic_mapping_copy(&self) -> GENERIC_MAPPING {
-        let ptr = self
-            .raw_ptr()
-            .wrapping_byte_add(
-                core::mem::offset_of!(OBJECT_TYPE, TypeInfo)
-                    + core::mem::offset_of!(OBJECT_TYPE_INITIALIZER, GenericMapping),
-            )
-            .cast::<GENERIC_MAPPING>();
-        // SAFETY: `self` points to a live `OBJECT_TYPE`; `GENERIC_MAPPING` is POD.
-        unsafe { ptr.read_unaligned() }
+        self.initializer().GenericMapping
     }
 
     /// What the type does when a handle to one of its objects opens.
@@ -279,8 +312,7 @@ impl ObjectType {
     /// `access` with its generic rights replaced by the rights they
     /// stand for in this type.
     pub(crate) fn map_generic(&self, access: u32) -> u32 {
-        // SAFETY: `self` points to a live `OBJECT_TYPE`; copy POD `GENERIC_MAPPING`.
-        let mapping = unsafe { (*self.raw_ptr()).TypeInfo.GenericMapping };
+        let mapping = self.generic_mapping_copy();
         nk_security::access::map_generic(
             access,
             &nk_security::access::GenericMapping {
@@ -304,10 +336,20 @@ impl ObjectType {
         }
     }
 
+    /// The access a new handle to an object of this type carries when
+    /// it was asked for, and has been allowed, `access`: the generic
+    /// rights as what they stand for ([`Self::resolve_access`]), and of
+    /// those only the rights the type has (its `ValidAccessMask`) and
+    /// `ACCESS_SYSTEM_SECURITY`, which a handle of any type may carry.
+    /// Windows makes the handle without the rest and says nothing.
+    pub(crate) fn handle_access(&self, access: u32) -> u32 {
+        self.resolve_access(access)
+            & (self.initializer().ValidAccessMask | nk_security::access::ACCESS_SYSTEM_SECURITY)
+    }
+
     /// This type's `GenericAll` access mask.
     pub(crate) fn generic_all(&self) -> u32 {
-        // SAFETY: `self` points to a live `OBJECT_TYPE`; read POD field.
-        unsafe { (*self.raw_ptr()).TypeInfo.GenericMapping.GenericAll }
+        self.generic_mapping_copy().GenericAll
     }
 }
 
@@ -548,54 +590,74 @@ static ETW_CONSUMER_NAME: [u16; 11] = wide(b"EtwConsumer");
 /// last handle closes. The generic rights are Windows'
 /// `ExpEventMapping`.
 pub(crate) static EVENT_TYPE: ObjectType = ObjectType::new(FIRST_TYPE_INDEX, &EVENT_NAME, None)
-    .rights(GENERIC_MAPPING {
-        GenericRead: 0x0002_0001,
-        GenericWrite: 0x0002_0002,
-        GenericExecute: 0x0012_0000,
-        GenericAll: 0x001F_0003,
-    });
+    .rights(
+        GENERIC_MAPPING {
+            GenericRead: 0x0002_0001,
+            GenericWrite: 0x0002_0002,
+            GenericExecute: 0x0012_0000,
+            GenericAll: 0x001F_0003,
+        },
+        0x001F_0003,
+    )
+    .built(0x100, 0, 512, [0, 112]);
 /// Threads (`ETHREAD`). Generic rights from `PspThreadMapping`.
 pub(crate) static THREAD_TYPE: ObjectType =
-    ObjectType::new(FIRST_TYPE_INDEX + 1, &THREAD_NAME, None).rights(GENERIC_MAPPING {
-        GenericRead: 0x0002_0048,
-        GenericWrite: 0x0002_0437,
-        GenericExecute: 0x0012_1800,
-        GenericAll: 0x001F_FFFF,
-    });
+    ObjectType::new(FIRST_TYPE_INDEX + 1, &THREAD_NAME, None)
+        .rights(
+            GENERIC_MAPPING {
+                GenericRead: 0x0002_0048,
+                GenericWrite: 0x0002_0437,
+                GenericExecute: 0x0012_1800,
+                GenericAll: 0x001F_FFFF,
+            },
+            0x001F_FFFF,
+        )
+        .built(0x0B0, SECURITY_REQUIRED, 512, [0, 2288]);
 /// Devices (`DEVICE_OBJECT`).
 pub(crate) static DEVICE_TYPE: ObjectType =
     ObjectType::new(FIRST_TYPE_INDEX + 2, &DEVICE_NAME, None)
-        .rights(nk_ntabi::io::FILE_GENERIC_MAPPING);
+        .rights(nk_ntabi::io::FILE_GENERIC_MAPPING, 0x001F_01FF)
+        .built(0x100, 0, 512, [0, 424]);
 /// Registry keys: an open key's object names the key (`cm`).
 pub(crate) static KEY_TYPE: ObjectType = ObjectType::new(FIRST_TYPE_INDEX + 3, &KEY_NAME, None)
     .rights(
-        // `KEY_READ`, `KEY_WRITE`, `KEY_EXECUTE`, `KEY_ALL_ACCESS`.
         GENERIC_MAPPING {
             GenericRead: 0x0002_0019,
             GenericWrite: 0x0002_0006,
-            GenericExecute: 0x0002_0019,
+            GenericExecute: 0x0002_0039,
             GenericAll: 0x000F_003F,
         },
-    );
+        0x001F_003F,
+    )
+    .built(0x030, SECURITY_REQUIRED, 1, [192, 0]);
 
 /// Processes (`EPROCESS`). Generic rights from `PspProcessMapping`.
 pub(crate) static PROCESS_TYPE: ObjectType =
-    ObjectType::new(FIRST_TYPE_INDEX + 4, &PROCESS_NAME, None).rights(GENERIC_MAPPING {
-        GenericRead: 0x0002_0410,
-        GenericWrite: 0x0002_0BEA,
-        GenericExecute: 0x0012_1001,
-        GenericAll: 0x001F_FFFF,
-    });
+    ObjectType::new(FIRST_TYPE_INDEX + 4, &PROCESS_NAME, None)
+        .rights(
+            GENERIC_MAPPING {
+                GenericRead: 0x0002_0410,
+                GenericWrite: 0x0002_0BEA,
+                GenericExecute: 0x0012_1001,
+                GenericAll: 0x001F_FFFF,
+            },
+            0x001F_FFFF,
+        )
+        .built(0x0B0, SECURITY_REQUIRED, 512, [4096, 2712]);
 
 /// Access tokens: the body is NK's own (`se::token`). Generic rights from
 /// `SepTokenMapping`.
 pub(crate) static TOKEN_TYPE: ObjectType = ObjectType::new(FIRST_TYPE_INDEX + 5, &TOKEN_NAME, None)
-    .rights(GENERIC_MAPPING {
-        GenericRead: 0x0002_001A,
-        GenericWrite: 0x0002_01E0,
-        GenericExecute: 0x0002_0005,
-        GenericAll: 0x000F_01FF,
-    });
+    .rights(
+        GENERIC_MAPPING {
+            GenericRead: 0x0002_001A,
+            GenericWrite: 0x0002_01E0,
+            GenericExecute: 0x0002_0005,
+            GenericAll: 0x000F_01FF,
+        },
+        0x001F_01FF,
+    )
+    .built(0x100, SECURITY_REQUIRED, 1, [88, 0]);
 
 /// Directories of the namespace (`OBJECT_DIRECTORY`): what is in one
 /// is the namespace's to know (`ob`), which hears of a handle closing
@@ -607,30 +669,42 @@ pub(crate) static DIRECTORY_TYPE: ObjectType = ObjectType::new(
     &DIRECTORY_NAME,
     Some(super::directory_deleted),
 )
-.rights(GENERIC_MAPPING {
-    GenericRead: 0x0002_0003,
-    GenericWrite: 0x0002_000C,
-    GenericExecute: 0x0002_0003,
-    GenericAll: 0x000F_000F,
-});
+.rights(
+    GENERIC_MAPPING {
+        GenericRead: 0x0002_0003,
+        GenericWrite: 0x0002_000C,
+        GenericExecute: 0x0002_0003,
+        GenericAll: 0x000F_000F,
+    },
+    0x000F_000F,
+)
+.built(0x100, SECURITY_REQUIRED, 1, [88, 344]);
 /// Symbolic links (`OBJECT_SYMBOLIC_LINK`). Generic rights from
 /// `ObpSymbolicLinkMapping`.
 pub(crate) static SYMBOLIC_LINK_TYPE: ObjectType =
-    ObjectType::new(FIRST_TYPE_INDEX + 7, &SYMBOLIC_LINK_NAME, None).rights(GENERIC_MAPPING {
-        GenericRead: 0x0002_0001,
-        GenericWrite: 0x0002_0000,
-        GenericExecute: 0x0002_0001,
-        GenericAll: 0x000F_0001,
-    });
+    ObjectType::new(FIRST_TYPE_INDEX + 7, &SYMBOLIC_LINK_NAME, None)
+        .rights(
+            GENERIC_MAPPING {
+                GenericRead: 0x0002_0001,
+                GenericWrite: 0x0002_0000,
+                GenericExecute: 0x0002_0001,
+                GenericAll: 0x000F_0001,
+            },
+            0x000F_FFFF,
+        )
+        .built(0x100, 0, 1, [88, 40]);
 /// Drivers (`DRIVER_OBJECT`).
 pub(crate) static DRIVER_TYPE: ObjectType =
-    ObjectType::new(FIRST_TYPE_INDEX + 8, &DRIVER_NAME, None);
+    ObjectType::new(FIRST_TYPE_INDEX + 8, &DRIVER_NAME, None)
+        .rights(nk_ntabi::io::FILE_GENERIC_MAPPING, 0x001F_01FF)
+        .built(0x100, 0, 512, [0, 424]);
 
 /// Open files (`FILE_OBJECT`): the last handle closing sends the
 /// driver a cleanup request, the last reference going a close request
 /// (`io::file`).
 pub(crate) static FILE_TYPE: ObjectType = ObjectType::new(FIRST_TYPE_INDEX + 9, &FILE_NAME, None)
-    .rights(nk_ntabi::io::FILE_GENERIC_MAPPING);
+    .rights(nk_ntabi::io::FILE_GENERIC_MAPPING, 0x001F_01FF)
+    .built(0x130, MAINTAIN_HANDLE_COUNT, 512, [1024, 384]);
 
 /// Body of a `DIRECTORY_TYPE` object (`OBJECT_DIRECTORY_SIZE` bytes).
 #[repr(C)]
@@ -654,6 +728,8 @@ unsafe impl SafeBody for DirectoryBody {}
 
 crate::define_right!(DirectoryBody =>
     pub(crate) struct DirectoryQuery = 0x0001;
+    /// `DELETE`, which ends a private namespace.
+    pub(crate) struct DirectoryDelete = 0x0001_0000;
 );
 
 // SAFETY: `SYMBOLIC_LINK_TYPE` bodies are `nk_ntabi::ob::OBJECT_SYMBOLIC_LINK` (F-kind: never `SafeBody`).
@@ -718,74 +794,131 @@ pub(crate) extern "C" fn IoGetFileObjectGenericMapping() -> *const GENERIC_MAPPI
 /// has one type for contexts made from paged pool and one for the
 /// rest; a context's routine is called when its last reference goes.
 pub(crate) static SILO_CONTEXT_PAGED_TYPE: ObjectType =
-    ObjectType::new(FIRST_TYPE_INDEX + 10, &SILO_CONTEXT_PAGED_NAME, None);
+    ObjectType::new(FIRST_TYPE_INDEX + 10, &SILO_CONTEXT_PAGED_NAME, None)
+        .rights(
+            GENERIC_MAPPING {
+                GenericRead: 0x0002_0000,
+                GenericWrite: 0x0002_0000,
+                GenericExecute: 0x0002_0000,
+                GenericAll: 0x000F_0000,
+            },
+            0x001F_0000,
+        )
+        .built(0x000, 0, 1, [88, 0]);
 pub(crate) static SILO_CONTEXT_NONPAGED_TYPE: ObjectType =
-    ObjectType::new(FIRST_TYPE_INDEX + 11, &SILO_CONTEXT_NONPAGED_NAME, None);
+    ObjectType::new(FIRST_TYPE_INDEX + 11, &SILO_CONTEXT_NONPAGED_NAME, None)
+        .rights(
+            GENERIC_MAPPING {
+                GenericRead: 0x0002_0000,
+                GenericWrite: 0x0002_0000,
+                GenericExecute: 0x0002_0000,
+                GenericAll: 0x000F_0000,
+            },
+            0x001F_0000,
+        )
+        .built(0x000, 0, 512, [0, 88]);
 
 /// Jobs (`EJOB`, `kernel/ps/job.rs`): generic rights matching Windows'
 /// `PspJobMapping`.
 pub(crate) static JOB_TYPE: ObjectType = ObjectType::new(FIRST_TYPE_INDEX + 12, &JOB_NAME, None)
-    .rights(GENERIC_MAPPING {
-        GenericRead: 0x0002_0004,
-        GenericWrite: 0x0002_000B,
-        GenericExecute: 0x0012_0000,
-        GenericAll: 0x001F_001F,
-    });
+    .rights(
+        GENERIC_MAPPING {
+            GenericRead: 0x0002_0004,
+            GenericWrite: 0x0002_000B,
+            GenericExecute: 0x0012_0000,
+            GenericAll: 0x001F_003F,
+        },
+        0x001F_003F,
+    )
+    .built(0x000, SECURITY_REQUIRED, 512, [0, 1688]);
 
 /// Callback objects (`ex::callback`): a list of the routines drivers
 /// registered. A registration holds a reference, so an object that is
 /// deleted has none left.
 pub(crate) static CALLBACK_TYPE: ObjectType =
-    ObjectType::new(FIRST_TYPE_INDEX + 13, &CALLBACK_NAME, None);
+    ObjectType::new(FIRST_TYPE_INDEX + 13, &CALLBACK_NAME, None)
+        .rights(
+            GENERIC_MAPPING {
+                GenericRead: 0x0002_0000,
+                GenericWrite: 0x0002_0001,
+                GenericExecute: 0x0012_0000,
+                GenericAll: 0x001F_0001,
+            },
+            0x001F_0001,
+        )
+        .built(0x100, 0, 512, [0, 88]);
 
 /// Sections (`mm::section`): a file's data as the memory manager maps
 /// it. The last reference going drops the control area's count of
 /// sections. Generic rights from `MiSectionMapping`.
 pub(crate) static SECTION_TYPE: ObjectType =
-    ObjectType::new(FIRST_TYPE_INDEX + 14, &SECTION_NAME, None).rights(GENERIC_MAPPING {
-        GenericRead: 0x0002_0005,
-        GenericWrite: 0x0002_0002,
-        GenericExecute: 0x0002_0008,
-        GenericAll: 0x000F_001F,
-    });
+    ObjectType::new(FIRST_TYPE_INDEX + 14, &SECTION_NAME, None)
+        .rights(
+            GENERIC_MAPPING {
+                GenericRead: 0x0002_0005,
+                GenericWrite: 0x0002_0002,
+                GenericExecute: 0x0002_0008,
+                GenericAll: 0x000F_001F,
+            },
+            0x001F_001F,
+        )
+        .built(0x100, 0, 1, [152, 0]);
 
 /// I/O completion ports (`io::completion`).
 pub(crate) static IO_COMPLETION_TYPE: ObjectType =
-    ObjectType::new(FIRST_TYPE_INDEX + 15, &IO_COMPLETION_NAME, None).rights(GENERIC_MAPPING {
-        GenericRead: 0x0002_0001,
-        GenericWrite: 0x0002_0002,
-        GenericExecute: 0x0012_0000,
-        GenericAll: 0x001F_0003,
-    });
+    ObjectType::new(FIRST_TYPE_INDEX + 15, &IO_COMPLETION_NAME, None)
+        .rights(
+            GENERIC_MAPPING {
+                GenericRead: 0x0002_0001,
+                GenericWrite: 0x0002_0002,
+                GenericExecute: 0x0012_0000,
+                GenericAll: 0x001F_0003,
+            },
+            0x001F_0003,
+        )
+        .built(0x110, 0, 512, [0, 168]);
 
 /// Wait completion packets (`ex::tp`).
 pub(crate) static WAIT_COMPLETION_PACKET_TYPE: ObjectType =
-    ObjectType::new(FIRST_TYPE_INDEX + 16, &WAIT_COMPLETION_PACKET_NAME, None).rights(
-        GENERIC_MAPPING {
-            GenericRead: 0x0002_0001,
-            GenericWrite: 0x0002_0001,
-            GenericExecute: 0x0002_0000,
-            GenericAll: 0x001F_0001,
-        },
-    );
+    ObjectType::new(FIRST_TYPE_INDEX + 16, &WAIT_COMPLETION_PACKET_NAME, None)
+        .rights(
+            GENERIC_MAPPING {
+                GenericRead: 0x0002_0001,
+                GenericWrite: 0x0002_0001,
+                GenericExecute: 0x0002_0001,
+                GenericAll: 0x000F_0001,
+            },
+            0x001F_0001,
+        )
+        .built(0x110, 0, 512, [0, 200]);
 
 /// User-mode Timer2 objects (`ex::tp` over `KTIMER2`).
 pub(crate) static TIMER_TYPE: ObjectType =
-    ObjectType::new(FIRST_TYPE_INDEX + 17, &TIMER_NAME, None).rights(GENERIC_MAPPING {
-        GenericRead: 0x0002_0001,
-        GenericWrite: 0x0002_0002,
-        GenericExecute: 0x0012_0000,
-        GenericAll: 0x001F_0003,
-    });
+    ObjectType::new(FIRST_TYPE_INDEX + 17, &TIMER_NAME, None)
+        .rights(
+            GENERIC_MAPPING {
+                GenericRead: 0x0002_0001,
+                GenericWrite: 0x0002_0002,
+                GenericExecute: 0x0012_0000,
+                GenericAll: 0x001F_0003,
+            },
+            0x001F_0003,
+        )
+        .built(0x100, 0, 512, [0, 256]);
 
 /// Threadpool worker factories (`ex::tp`).
 pub(crate) static WORKER_FACTORY_TYPE: ObjectType =
-    ObjectType::new(FIRST_TYPE_INDEX + 18, &WORKER_FACTORY_NAME, None).rights(GENERIC_MAPPING {
-        GenericRead: 0x0002_0008,
-        GenericWrite: 0x0002_0037,
-        GenericExecute: 0x0002_0000,
-        GenericAll: 0x000F_00FF,
-    });
+    ObjectType::new(FIRST_TYPE_INDEX + 18, &WORKER_FACTORY_NAME, None)
+        .rights(
+            GENERIC_MAPPING {
+                GenericRead: 0x0002_0008,
+                GenericWrite: 0x0002_0004,
+                GenericExecute: 0x0002_0003,
+                GenericAll: 0x000F_00FF,
+            },
+            0x000F_00FF,
+        )
+        .built(0x100, 0, 512, [0, 664]);
 
 /// Mutants (`KMUTANT`): `ExpMutantMapping` generic rights.
 pub(crate) static MUTANT_TYPE: ObjectType = ObjectType::new(
@@ -793,21 +926,30 @@ pub(crate) static MUTANT_TYPE: ObjectType = ObjectType::new(
     &MUTANT_NAME,
     Some(crate::kcore::mutex::delete_mutant),
 )
-.rights(GENERIC_MAPPING {
-    GenericRead: 0x0002_0001,
-    GenericWrite: 0x0002_0000,
-    GenericExecute: 0x0012_0001,
-    GenericAll: 0x001F_0001,
-});
+.rights(
+    GENERIC_MAPPING {
+        GenericRead: 0x0002_0001,
+        GenericWrite: 0x0002_0000,
+        GenericExecute: 0x0012_0000,
+        GenericAll: 0x001F_0001,
+    },
+    0x001F_0001,
+)
+.built(0x100, 0, 512, [0, 144]);
 
 /// Semaphores (`KSEMAPHORE`): `ExpSemaphoreMapping` generic rights.
 pub(crate) static SEMAPHORE_TYPE: ObjectType =
-    ObjectType::new(FIRST_TYPE_INDEX + 20, &SEMAPHORE_NAME, None).rights(GENERIC_MAPPING {
-        GenericRead: 0x0002_0001,
-        GenericWrite: 0x0002_0002,
-        GenericExecute: 0x0012_0000,
-        GenericAll: 0x001F_0003,
-    });
+    ObjectType::new(FIRST_TYPE_INDEX + 20, &SEMAPHORE_NAME, None)
+        .rights(
+            GENERIC_MAPPING {
+                GenericRead: 0x0002_0001,
+                GenericWrite: 0x0002_0002,
+                GenericExecute: 0x0012_0000,
+                GenericAll: 0x001F_0003,
+            },
+            0x001F_0003,
+        )
+        .built(0x100, 0, 512, [0, 120]);
 
 // SAFETY: `EVENT_TYPE` bodies are `nk_ntabi::ke::KEVENT` (F-kind: driver-visible, never `SafeBody`).
 unsafe impl TypedBody for nk_ntabi::ke::KEVENT {
@@ -839,153 +981,279 @@ crate::define_right!(nk_ntabi::ke::KSEMAPHORE =>
 
 /// ALPC ports (`kernel/alpc`): `AlpcPortObjectType` generic rights.
 pub(crate) static ALPC_PORT_TYPE: ObjectType =
-    ObjectType::new(FIRST_TYPE_INDEX + 21, &ALPC_PORT_NAME, None).rights(GENERIC_MAPPING {
-        GenericRead: 0x0002_0001,
-        GenericWrite: 0x0001_0001,
-        GenericExecute: 0x0000_0000,
-        GenericAll: 0x001F_0001,
-    });
+    ObjectType::new(FIRST_TYPE_INDEX + 21, &ALPC_PORT_NAME, None)
+        .rights(
+            GENERIC_MAPPING {
+                GenericRead: 0x0002_0001,
+                GenericWrite: 0x0001_0001,
+                GenericExecute: 0x0000_0000,
+                GenericAll: 0x001F_0001,
+            },
+            0x001F_0001,
+        )
+        .built(0x080, MAINTAIN_HANDLE_COUNT, 512, [0, 608]);
 
 /// Session objects (`kernel/ps/session.rs`): `MmSessionObjectType` generic rights.
 pub(crate) static SESSION_TYPE: ObjectType =
-    ObjectType::new(FIRST_TYPE_INDEX + 22, &SESSION_NAME, None).rights(GENERIC_MAPPING {
-        GenericRead: 0x0002_0001,
-        GenericWrite: 0x0002_0002,
-        GenericExecute: 0x0012_0000,
-        GenericAll: 0x001F_0003,
-    });
+    ObjectType::new(FIRST_TYPE_INDEX + 22, &SESSION_NAME, None)
+        .rights(
+            GENERIC_MAPPING {
+                GenericRead: 0x0002_0001,
+                GenericWrite: 0x0002_0002,
+                GenericExecute: 0x0012_0001,
+                GenericAll: 0x000F_0003,
+            },
+            0x001F_0003,
+        )
+        .built(0x000, SECURITY_REQUIRED, 512, [0, 128]);
 
 /// Win32k WindowStation objects (`ExWindowStationObjectType`).
 pub(crate) static WINDOW_STATION_TYPE: ObjectType =
-    ObjectType::new(FIRST_TYPE_INDEX + 23, &WINDOW_STATION_NAME, None).rights(GENERIC_MAPPING {
-        GenericRead: 0x0002_0303,
-        GenericWrite: 0x0002_001C,
-        GenericExecute: 0x0002_0060,
-        GenericAll: 0x000F_037F,
-    });
+    ObjectType::new(FIRST_TYPE_INDEX + 23, &WINDOW_STATION_NAME, None)
+        .rights(
+            GENERIC_MAPPING {
+                GenericRead: 0x0002_0303,
+                GenericWrite: 0x0002_001C,
+                GenericExecute: 0x0002_0060,
+                GenericAll: 0x000F_037F,
+            },
+            0x000F_037F,
+        )
+        .built(
+            0x130,
+            SECURITY_REQUIRED | MAINTAIN_HANDLE_COUNT,
+            512,
+            [0, 240],
+        );
 
 /// Win32k Desktop objects (`ExDesktopObjectType`).
 pub(crate) static DESKTOP_TYPE: ObjectType =
-    ObjectType::new(FIRST_TYPE_INDEX + 24, &DESKTOP_NAME, None).rights(GENERIC_MAPPING {
-        GenericRead: 0x0002_0041,
-        GenericWrite: 0x0002_00BE,
-        GenericExecute: 0x0002_0100,
-        GenericAll: 0x000F_01FF,
-    });
+    ObjectType::new(FIRST_TYPE_INDEX + 24, &DESKTOP_NAME, None)
+        .rights(
+            GENERIC_MAPPING {
+                GenericRead: 0x0002_0041,
+                GenericWrite: 0x0002_00BE,
+                GenericExecute: 0x0002_0100,
+                GenericAll: 0x000F_01FF,
+            },
+            0x000F_01FF,
+        )
+        .built(
+            0x130,
+            SECURITY_REQUIRED | MAINTAIN_HANDLE_COUNT,
+            512,
+            [0, 344],
+        );
 
 /// Win32k Composition objects (`ExCompositionObjectType`).
 pub(crate) static COMPOSITION_TYPE: ObjectType =
-    ObjectType::new(FIRST_TYPE_INDEX + 25, &COMPOSITION_NAME, None).rights(GENERIC_MAPPING {
-        GenericRead: 0x0002_0001,
-        GenericWrite: 0x0002_0002,
-        GenericExecute: 0x0002_0000,
-        GenericAll: 0x000F_0003,
-    });
+    ObjectType::new(FIRST_TYPE_INDEX + 25, &COMPOSITION_NAME, None)
+        .rights(
+            GENERIC_MAPPING {
+                GenericRead: 0x0002_0001,
+                GenericWrite: 0x0002_0002,
+                GenericExecute: 0x0002_0000,
+                GenericAll: 0x000F_0003,
+            },
+            0x000F_0003,
+        )
+        .built(
+            0x130,
+            SECURITY_REQUIRED | MAINTAIN_HANDLE_COUNT,
+            512,
+            [0, 24],
+        );
 
 /// Win32k RawInputManager objects (`ExRawInputManagerObjectType`).
 pub(crate) static RAW_INPUT_MANAGER_TYPE: ObjectType =
-    ObjectType::new(FIRST_TYPE_INDEX + 26, &RAW_INPUT_MANAGER_NAME, None).rights(GENERIC_MAPPING {
-        GenericRead: 0x0002_0001,
-        GenericWrite: 0x0002_0002,
-        GenericExecute: 0x0002_0000,
-        GenericAll: 0x000F_0003,
-    });
+    ObjectType::new(FIRST_TYPE_INDEX + 26, &RAW_INPUT_MANAGER_NAME, None)
+        .rights(
+            GENERIC_MAPPING {
+                GenericRead: 0x0002_0001,
+                GenericWrite: 0x0002_0002,
+                GenericExecute: 0x0002_0000,
+                GenericAll: 0x000F_0003,
+            },
+            0x000F_0003,
+        )
+        .built(
+            0x130,
+            SECURITY_REQUIRED | MAINTAIN_HANDLE_COUNT,
+            512,
+            [0, 904],
+        );
 
 /// Win32k CoreMessaging objects (`ExCoreMessagingObjectType`).
 pub(crate) static CORE_MESSAGING_TYPE: ObjectType =
-    ObjectType::new(FIRST_TYPE_INDEX + 27, &CORE_MESSAGING_NAME, None).rights(GENERIC_MAPPING {
-        GenericRead: 0x0002_0001,
-        GenericWrite: 0x0002_0002,
-        GenericExecute: 0x0002_0000,
-        GenericAll: 0x000F_0003,
-    });
+    ObjectType::new(FIRST_TYPE_INDEX + 27, &CORE_MESSAGING_NAME, None)
+        .rights(
+            GENERIC_MAPPING {
+                GenericRead: 0x0002_0000,
+                GenericWrite: 0x0002_0000,
+                GenericExecute: 0x0002_0000,
+                GenericAll: 0x000F_0000,
+            },
+            0x000F_0000,
+        )
+        .built(
+            0x130,
+            SECURITY_REQUIRED | MAINTAIN_HANDLE_COUNT,
+            512,
+            [0, 104],
+        );
 
 /// Win32k ActivationObject objects (`ExActivationObjectType`).
 pub(crate) static ACTIVATION_TYPE: ObjectType =
-    ObjectType::new(FIRST_TYPE_INDEX + 28, &ACTIVATION_NAME, None).rights(GENERIC_MAPPING {
-        GenericRead: 0x0002_0001,
-        GenericWrite: 0x0002_0002,
-        GenericExecute: 0x0002_0000,
-        GenericAll: 0x000F_0003,
-    });
+    ObjectType::new(FIRST_TYPE_INDEX + 28, &ACTIVATION_NAME, None)
+        .rights(
+            GENERIC_MAPPING {
+                GenericRead: 0x0002_0001,
+                GenericWrite: 0x0002_0002,
+                GenericExecute: 0x0002_0000,
+                GenericAll: 0x000F_0003,
+            },
+            0x000F_0003,
+        )
+        .built(
+            0x130,
+            SECURITY_REQUIRED | MAINTAIN_HANDLE_COUNT,
+            545,
+            [96, 0],
+        );
 
 /// Reserve objects (`NtAllocateReserveObject`: UserApcReserve / IoCompletionReserve).
 pub(crate) static RESERVE_OBJECT_TYPE: ObjectType =
-    ObjectType::new(FIRST_TYPE_INDEX + 29, &RESERVE_OBJECT_NAME, None).rights(GENERIC_MAPPING {
-        GenericRead: 0x0002_0000,
-        GenericWrite: 0x0002_0000,
-        GenericExecute: 0x0002_0000,
-        GenericAll: 0x001F_0003,
-    });
+    ObjectType::new(FIRST_TYPE_INDEX + 29, &RESERVE_OBJECT_NAME, None)
+        .rights(
+            GENERIC_MAPPING {
+                GenericRead: 0x0002_0001,
+                GenericWrite: 0x0002_0002,
+                GenericExecute: 0x0002_0000,
+                GenericAll: 0x000F_0003,
+            },
+            0x000F_0003,
+        )
+        .built(0x0B0, 0, 512, [0, 184]);
 
 /// Memory partition objects (`PsPartitionType`, imported by `dxgmms2.sys`).
 pub(crate) static PARTITION_TYPE: ObjectType =
-    ObjectType::new(FIRST_TYPE_INDEX + 30, &PARTITION_NAME, None).rights(GENERIC_MAPPING {
-        GenericRead: 0x0002_0001,
-        GenericWrite: 0x0002_0002,
-        GenericExecute: 0x0002_0000,
-        GenericAll: 0x001F_0003,
-    });
+    ObjectType::new(FIRST_TYPE_INDEX + 30, &PARTITION_NAME, None)
+        .rights(
+            GENERIC_MAPPING {
+                GenericRead: 0x0002_0001,
+                GenericWrite: 0x0002_0002,
+                GenericExecute: 0x0012_0001,
+                GenericAll: 0x001F_0003,
+            },
+            0x001F_0003,
+        )
+        .built(0x010, SECURITY_REQUIRED, 512, [0, 216]);
 
 /// WMI data block objects returned by `IoWMIOpenBlock`.
 pub(crate) static WMI_GUID_TYPE: ObjectType =
-    ObjectType::new(FIRST_TYPE_INDEX + 31, &WMI_GUID_NAME, None).rights(GENERIC_MAPPING {
-        GenericRead: 0x0002_0001,
-        GenericWrite: 0x0002_0002,
-        GenericExecute: 0x0002_0010,
-        GenericAll: 0x001F_0FFF,
-    });
+    ObjectType::new(FIRST_TYPE_INDEX + 31, &WMI_GUID_NAME, None)
+        .rights(
+            GENERIC_MAPPING {
+                GenericRead: 0x0000_0001,
+                GenericWrite: 0x0000_0002,
+                GenericExecute: 0x0000_0010,
+                GenericAll: 0x0012_1FFF,
+            },
+            0x001F_1FFF,
+        )
+        .built(0x100, SECURITY_REQUIRED, 512, [0, 256]);
 
 /// Kernel Transaction Manager (KTM) object types (`TmTm`, `TmRm`, `TmEn`, `TmTx`).
 pub(crate) static TM_TYPE: ObjectType = ObjectType::new(FIRST_TYPE_INDEX + 32, &TM_NAME, None)
-    .rights(GENERIC_MAPPING {
-        GenericRead: 0x0012_0001,
-        GenericWrite: 0x0012_001E,
-        GenericExecute: 0x0012_0000,
-        GenericAll: 0x001F_003F,
-    });
+    .rights(
+        GENERIC_MAPPING {
+            GenericRead: 0x0002_0001,
+            GenericWrite: 0x0002_001E,
+            GenericExecute: 0x0002_0000,
+            GenericAll: 0x000F_003F,
+        },
+        0x000F_003F,
+    )
+    .built(0x100, SECURITY_REQUIRED, 512, [0, 1048]);
 
 pub(crate) static RM_TYPE: ObjectType = ObjectType::new(FIRST_TYPE_INDEX + 33, &RM_NAME, None)
-    .rights(GENERIC_MAPPING {
-        GenericRead: 0x0012_0001,
-        GenericWrite: 0x0012_007E,
-        GenericExecute: 0x0012_0000,
-        GenericAll: 0x001F_007F,
-    });
+    .rights(
+        GENERIC_MAPPING {
+            GenericRead: 0x0012_0001,
+            GenericWrite: 0x0012_007E,
+            GenericExecute: 0x0012_005C,
+            GenericAll: 0x001F_007F,
+        },
+        0x001F_007F,
+    )
+    .built(
+        0x100,
+        SECURITY_REQUIRED | MAINTAIN_HANDLE_COUNT,
+        512,
+        [0, 128],
+    );
 
 pub(crate) static EN_TYPE: ObjectType = ObjectType::new(FIRST_TYPE_INDEX + 34, &EN_NAME, None)
-    .rights(GENERIC_MAPPING {
-        GenericRead: 0x0012_0001,
-        GenericWrite: 0x0012_001E,
-        GenericExecute: 0x0012_0000,
-        GenericAll: 0x001F_001F,
-    });
+    .rights(
+        GENERIC_MAPPING {
+            GenericRead: 0x0002_0001,
+            GenericWrite: 0x0002_001E,
+            GenericExecute: 0x0002_001C,
+            GenericAll: 0x000F_001F,
+        },
+        0x000F_001F,
+    )
+    .built(0x100, SECURITY_REQUIRED, 512, [0, 112]);
 
 pub(crate) static TX_TYPE: ObjectType = ObjectType::new(FIRST_TYPE_INDEX + 35, &TX_NAME, None)
-    .rights(GENERIC_MAPPING {
-        GenericRead: 0x0012_0001,
-        GenericWrite: 0x0012_003E,
-        GenericExecute: 0x0012_0000,
-        GenericAll: 0x001F_003F,
-    });
+    .rights(
+        GENERIC_MAPPING {
+            GenericRead: 0x0012_0001,
+            GenericWrite: 0x0012_003E,
+            GenericExecute: 0x0012_0018,
+            GenericAll: 0x001F_007F,
+        },
+        0x001F_007F,
+    )
+    .built(0x100, SECURITY_REQUIRED, 512, [0, 816]);
 
 /// User-mode ETW provider registrations (`\ObjectTypes\EtwRegistration`).
 pub(crate) static ETW_REG_TYPE: ObjectType =
-    ObjectType::new(FIRST_TYPE_INDEX + 36, &ETW_REG_NAME, None).rights(GENERIC_MAPPING {
-        GenericRead: 0x0002_0001,
-        GenericWrite: 0x0002_0002,
-        GenericExecute: 0x0002_0000,
-        GenericAll: 0x001F_0003,
-    });
+    ObjectType::new(FIRST_TYPE_INDEX + 36, &ETW_REG_NAME, None)
+        .rights(
+            GENERIC_MAPPING {
+                GenericRead: 0x0002_000D,
+                GenericWrite: 0x0002_0062,
+                GenericExecute: 0x0002_1E90,
+                GenericAll: 0x0002_1EFF,
+            },
+            0x0000_0804,
+        )
+        .built(
+            0x100,
+            SECURITY_REQUIRED | MAINTAIN_HANDLE_COUNT,
+            512,
+            [0, 216],
+        );
 
 /// Real-time ETW consumer connections (`\ObjectTypes\EtwConsumer`).
 pub(crate) static ETW_CONSUMER_TYPE: ObjectType =
-    ObjectType::new(FIRST_TYPE_INDEX + 37, &ETW_CONSUMER_NAME, None).rights(GENERIC_MAPPING {
-        GenericRead: 0x0002_0001,
-        GenericWrite: 0x0002_0002,
-        GenericExecute: 0x0002_0000,
-        GenericAll: 0x001F_0003,
-    });
+    ObjectType::new(FIRST_TYPE_INDEX + 37, &ETW_CONSUMER_NAME, None)
+        .rights(
+            GENERIC_MAPPING {
+                GenericRead: 0x0002_000D,
+                GenericWrite: 0x0002_0062,
+                GenericExecute: 0x0002_1E90,
+                GenericAll: 0x0002_1EFF,
+            },
+            0x0000_0400,
+        )
+        .built(
+            0x100,
+            SECURITY_REQUIRED | MAINTAIN_HANDLE_COUNT,
+            512,
+            [0, 264],
+        );
 
 /// Every type, by index from `FIRST_TYPE_INDEX`.
 static TYPES: [&ObjectType; 38] = [
@@ -1049,6 +1317,15 @@ fn type_at_ptr(slot: &AtomicPtr<ObjectType>) -> Option<&'static ObjectType> {
     let ty = slot.load(Ordering::Acquire);
     // SAFETY: a type, once made, lives for ever.
     (!ty.is_null()).then(|| unsafe { &*ty })
+}
+
+/// Every type there is: NK's own, then those drivers have made, in the
+/// order of their indices.
+pub(crate) fn types() -> impl Iterator<Item = &'static ObjectType> {
+    TYPES
+        .iter()
+        .copied()
+        .chain(MADE.iter().map_while(type_at_ptr))
 }
 
 /// The type with index `index`, if there is one.
@@ -1787,72 +2064,59 @@ pub(crate) unsafe extern "C" fn ObWaitForSingleObject(
 
 /// `ObWaitForMultipleObjects`: wait on an array of object handles.
 ///
-/// Windows 8+ exports this 6-argument Object Manager wait helper with an
-/// explicit `wait_mode` (`KernelMode = 0`, `UserMode = 1`) before `alertable`
-/// and `timeout`.
+/// Microsoft publishes no prototype. `win32kfull.sys` calls it for
+/// `MsgWaitForMultipleObjectsEx` with seven arguments, and the pinned
+/// kernel uses them so: `access_mode` (one byte) is the mode the handles
+/// are looked up in, where user mode needs `SYNCHRONIZE` on each and takes
+/// no kernel handle; `wait_type`, `wait_mode` (one byte), `alertable` (one
+/// byte) and `timeout` are what `KeWaitForMultipleObjects` is given. The
+/// handle array is the caller's own, in kernel memory, whatever the mode.
+/// The count, the kind of wait and the handles are judged as
+/// `NtWaitForMultipleObjects` judges them
+/// (`object::event::wait_on_handles`).
 ///
 /// # Safety
 /// `handles` points to `count` handles; `timeout` is null or readable.
 pub(crate) unsafe extern "C" fn ObWaitForMultipleObjects(
     count: u32,
     handles: *const nk_ntabi::ob::Handle,
+    access_mode: i8,
     wait_type: u32,
     wait_mode: i8,
     alertable: u8,
     timeout: *const i64,
 ) -> NTSTATUS {
-    const MAX_WAIT: usize = 64;
-    const SYNCHRONIZE: u32 = 0x0010_0000;
-    let n = count as usize;
-    if n == 0 || n > MAX_WAIT || wait_type > 1 || handles.is_null() {
-        return STATUS_INVALID_PARAMETER;
-    }
-    let Ok(mut held) = crate::rt::try_vec_with_capacity::<ObRef>(n) else {
-        return STATUS_INSUFFICIENT_RESOURCES;
+    let (n, all) = match super::event::wait_shape(count, wait_type) {
+        Ok(shape) => shape,
+        Err(refused) => return refused.as_raw(),
     };
-    let Ok(mut ptrs) = crate::rt::try_vec_with_capacity::<*mut nk_ntabi::ke::DISPATCHER_HEADER>(n)
-    else {
-        return STATUS_INSUFFICIENT_RESOURCES;
-    };
-    // SAFETY: `ObWaitForMultipleObjects` is a kernel-mode export, matching
-    // `ObWaitForSingleObject` (`Requestor::kernel()`).
-    let rq = unsafe { crate::syscall::capture::Requestor::kernel() };
-    for i in 0..n {
-        // SAFETY: `handles` points to `count` kernel-accessible handle values (`i < count`).
-        let h = unsafe { handles.wrapping_add(i).read_unaligned() };
-        let (obj, _) = match super::handle::reference_for(h.as_u64(), None, SYNCHRONIZE, &rq) {
-            Ok(found) => found,
-            Err(st) => return st,
-        };
-        let Some(disp) = obj.waitable_dispatcher() else {
-            return STATUS_INVALID_HANDLE;
-        };
-        let disp = disp.cast::<nk_ntabi::ke::DISPATCHER_HEADER>();
-        if wait_type == 0 && ptrs.contains(&disp) {
-            return STATUS_INVALID_PARAMETER_2;
-        }
-        ptrs.push(disp);
-        held.push(obj);
+    let mut named = [nk_ntabi::ob::Handle::NULL; super::event::MAXIMUM_WAIT_HANDLES];
+    for (index, handle) in named.iter_mut().enumerate().take(n) {
+        // SAFETY: `handles` points to `count` handles, and `index < count`.
+        *handle = unsafe { handles.wrapping_add(index).read_unaligned() };
     }
-    let mut blocks =
-        [const { core::mem::MaybeUninit::<nk_ntabi::ke::KWAIT_BLOCK>::zeroed() }; MAX_WAIT];
-    let timeout_val = (!timeout.is_null()).then(|| {
+    let timeout = (!timeout.is_null()).then(|| {
         // SAFETY: caller guarantees non-null `timeout` points to a readable `LARGE_INTEGER`.
         unsafe { timeout.read_unaligned() }
     });
-    // SAFETY: `ptrs[..n]` are live dispatcher headers pinned by `held`; `blocks` is zero-initialized.
-    let st = unsafe {
-        crate::kcore::wait::wait_objects_as(
-            &ptrs,
-            wait_type == 0,
-            timeout_val,
-            blocks.as_mut_ptr().cast(),
-            crate::syscall::capture::PreviousMode::from_raw(wait_mode),
-            alertable != 0,
-        ) as i32
+    // SAFETY: the mode the caller, a driver, asks the handles to be looked
+    // up in; nothing is read through the requestor but the handles.
+    let rq = unsafe {
+        crate::syscall::capture::Requestor::from_mode(
+            crate::syscall::capture::PreviousMode::from_raw(access_mode),
+        )
     };
-    drop(held);
-    st
+    match super::event::wait_on_handles(
+        &rq,
+        &named[..n],
+        all,
+        crate::syscall::capture::PreviousMode::from_raw(wait_mode),
+        alertable != 0,
+        timeout,
+    ) {
+        Ok(ended) => ended.as_raw(),
+        Err(refused) => refused.as_raw(),
+    }
 }
 
 /// `ObDeleteCapturedInsertInfo`: free captured object-creation info (no-op).
@@ -3440,6 +3704,13 @@ impl ObRef {
         unsafe { has_name(self.body) }
     }
 
+    /// The object's header flags (`OB_FLAG_*`), as they are now.
+    pub(in crate::object) fn flags(&self) -> u8 {
+        // SAFETY: `self` owns a live OB reference to `self.body`, whose
+        // header's flags are read and written atomically.
+        unsafe { (*header!(self.body)).Flags.load(Ordering::Acquire) }
+    }
+
     /// Set or clear the object's `OB_FLAG_PERMANENT` bit.
     pub(in crate::object) fn set_permanent(&self, permanent: bool) {
         // SAFETY: `self` owns a live OB reference to `self.body`.
@@ -3615,8 +3886,10 @@ impl<T> ObRef<T> {
         let prev = unsafe { handle_count(self.body) }.fetch_sub(1, Ordering::AcqRel);
         let was = usize::try_from(prev).unwrap_or(0);
         // SAFETY: `self` owns a live OB reference to `self.body`.
-        let needs_check = was == 1 && unsafe { has_name_info(self.body) };
-        (was, needs_check)
+        // True of a directory made with no name too, which may be a
+        // private namespace's and ends with its last handle.
+        let named = unsafe { has_name_info(self.body) };
+        (was, was == 1 && named)
     }
 
     /// Run deferred temporary-object namespace cleanup on this live referenced object.
@@ -4536,6 +4809,130 @@ mod embedded_tests {
             (*TEST_TYPE.0.get()).TypeInfo.ParseProcedure = DriverFn::NULL;
         }
         out
+    }
+
+    /// Every type's initializer, against what Windows 10 19045 reports
+    /// for the type of that name (`NtQueryObject`,
+    /// `ObjectTypesInformation`, on the test oracle): the generic mapping
+    /// (read, write, execute, all), the valid access mask, the attributes
+    /// a handle to one may not have, whether one always has a security
+    /// descriptor and whether its type counts the handles a process has,
+    /// the pool, and what one is charged (paged, nonpaged). Access checks
+    /// map generic rights through the mapping, a handle carries no right
+    /// outside the mask, and drivers and `NtQueryObject` see all of it.
+    pub(crate) fn type_rights_test() -> Result<(), &'static str> {
+        /// A type's name, generic mapping, valid access, invalid
+        /// attributes, flags, pool and charges.
+        type Row = (&'static str, [u32; 4], u32, u32, u16, i32, [u32; 2]);
+        #[rustfmt::skip]
+        const WINDOWS: [Row; 67] = [
+            ("Type", [0x0002_0000, 0x0002_0000, 0x0002_0000, 0x000F_0001], 0x001F_0001, 0x100, 0, 512, [0, 304]),
+            ("Directory", [0x0002_0003, 0x0002_000C, 0x0002_0003, 0x000F_000F], 0x000F_000F, 0x100, SECURITY_REQUIRED, 1, [88, 344]),
+            ("SymbolicLink", [0x0002_0001, 0x0002_0000, 0x0002_0001, 0x000F_0001], 0x000F_FFFF, 0x100, 0, 1, [88, 40]),
+            ("Token", [0x0002_001A, 0x0002_01E0, 0x0002_0005, 0x000F_01FF], 0x001F_01FF, 0x100, SECURITY_REQUIRED, 1, [88, 0]),
+            ("Job", [0x0002_0004, 0x0002_000B, 0x0012_0000, 0x001F_003F], 0x001F_003F, 0x000, SECURITY_REQUIRED, 512, [0, 1688]),
+            ("Process", [0x0002_0410, 0x0002_0BEA, 0x0012_1001, 0x001F_FFFF], 0x001F_FFFF, 0x0B0, SECURITY_REQUIRED, 512, [4096, 2712]),
+            ("Thread", [0x0002_0048, 0x0002_0437, 0x0012_1800, 0x001F_FFFF], 0x001F_FFFF, 0x0B0, SECURITY_REQUIRED, 512, [0, 2288]),
+            ("Partition", [0x0002_0001, 0x0002_0002, 0x0012_0001, 0x001F_0003], 0x001F_0003, 0x010, SECURITY_REQUIRED, 512, [0, 216]),
+            ("UserApcReserve", [0x0002_0001, 0x0002_0002, 0x0002_0000, 0x000F_0003], 0x000F_0003, 0x0B0, 0, 512, [0, 184]),
+            ("IoCompletionReserve", [0x0002_0001, 0x0002_0002, 0x0002_0000, 0x000F_0003], 0x000F_0003, 0x0B0, 0, 512, [0, 176]),
+            ("ActivityReference", [0x0002_0000, 0x0002_0000, 0x0002_0000, 0x001F_0000], 0x001F_0000, 0x192, 0, 1, [96, 0]),
+            ("PsSiloContextPaged", [0x0002_0000, 0x0002_0000, 0x0002_0000, 0x000F_0000], 0x001F_0000, 0x000, 0, 1, [88, 0]),
+            ("PsSiloContextNonPaged", [0x0002_0000, 0x0002_0000, 0x0002_0000, 0x000F_0000], 0x001F_0000, 0x000, 0, 512, [0, 88]),
+            ("DebugObject", [0x0002_0001, 0x0002_0002, 0x0012_0000, 0x001F_000F], 0x001F_000F, 0x000, SECURITY_REQUIRED, 512, [0, 88]),
+            ("Event", [0x0002_0001, 0x0002_0002, 0x0012_0000, 0x001F_0003], 0x001F_0003, 0x100, 0, 512, [0, 112]),
+            ("Mutant", [0x0002_0001, 0x0002_0000, 0x0012_0000, 0x001F_0001], 0x001F_0001, 0x100, 0, 512, [0, 144]),
+            ("Callback", [0x0002_0000, 0x0002_0001, 0x0012_0000, 0x001F_0001], 0x001F_0001, 0x100, 0, 512, [0, 88]),
+            ("Semaphore", [0x0002_0001, 0x0002_0002, 0x0012_0000, 0x001F_0003], 0x001F_0003, 0x100, 0, 512, [0, 120]),
+            ("Timer", [0x0002_0001, 0x0002_0002, 0x0012_0000, 0x001F_0003], 0x001F_0003, 0x100, 0, 512, [0, 416]),
+            ("IRTimer", [0x0002_0001, 0x0002_0002, 0x0012_0000, 0x001F_0003], 0x001F_0003, 0x100, 0, 512, [0, 256]),
+            ("Profile", [0x0002_0001, 0x0002_0001, 0x0002_0001, 0x000F_0001], 0x000F_0001, 0x100, 0, 512, [0, 328]),
+            ("KeyedEvent", [0x0002_0001, 0x0002_0002, 0x0002_0000, 0x000F_0003], 0x001F_0003, 0x000, 0, 1, [88, 0]),
+            ("WindowStation", [0x0002_0303, 0x0002_001C, 0x0002_0060, 0x000F_037F], 0x000F_037F, 0x130, SECURITY_REQUIRED | MAINTAIN_HANDLE_COUNT, 512, [0, 240]),
+            ("Desktop", [0x0002_0041, 0x0002_00BE, 0x0002_0100, 0x000F_01FF], 0x000F_01FF, 0x130, SECURITY_REQUIRED | MAINTAIN_HANDLE_COUNT, 512, [0, 344]),
+            ("Composition", [0x0002_0001, 0x0002_0002, 0x0002_0000, 0x000F_0003], 0x000F_0003, 0x130, SECURITY_REQUIRED | MAINTAIN_HANDLE_COUNT, 512, [0, 24]),
+            ("RawInputManager", [0x0002_0001, 0x0002_0002, 0x0002_0000, 0x000F_0003], 0x000F_0003, 0x130, SECURITY_REQUIRED | MAINTAIN_HANDLE_COUNT, 512, [0, 904]),
+            ("CoreMessaging", [0x0002_0000, 0x0002_0000, 0x0002_0000, 0x000F_0000], 0x000F_0000, 0x130, SECURITY_REQUIRED | MAINTAIN_HANDLE_COUNT, 512, [0, 104]),
+            ("ActivationObject", [0x0002_0001, 0x0002_0002, 0x0002_0000, 0x000F_0003], 0x000F_0003, 0x130, SECURITY_REQUIRED | MAINTAIN_HANDLE_COUNT, 545, [96, 0]),
+            ("TpWorkerFactory", [0x0002_0008, 0x0002_0004, 0x0002_0003, 0x000F_00FF], 0x000F_00FF, 0x100, 0, 512, [0, 664]),
+            ("Adapter", [0x0012_0089, 0x0012_0116, 0x0012_00A0, 0x001F_01FF], 0x001F_01FF, 0x100, 0, 512, [0, 88]),
+            ("Controller", [0x0012_0089, 0x0012_0116, 0x0012_00A0, 0x001F_01FF], 0x001F_01FF, 0x100, 0, 512, [0, 160]),
+            ("Device", [0x0012_0089, 0x0012_0116, 0x0012_00A0, 0x001F_01FF], 0x001F_01FF, 0x100, 0, 512, [0, 424]),
+            ("Driver", [0x0012_0089, 0x0012_0116, 0x0012_00A0, 0x001F_01FF], 0x001F_01FF, 0x100, 0, 512, [0, 424]),
+            ("IoCompletion", [0x0002_0001, 0x0002_0002, 0x0012_0000, 0x001F_0003], 0x001F_0003, 0x110, 0, 512, [0, 168]),
+            ("WaitCompletionPacket", [0x0002_0001, 0x0002_0001, 0x0002_0001, 0x000F_0001], 0x001F_0001, 0x110, 0, 512, [0, 200]),
+            ("File", [0x0012_0089, 0x0012_0116, 0x0012_00A0, 0x001F_01FF], 0x001F_01FF, 0x130, MAINTAIN_HANDLE_COUNT, 512, [1024, 384]),
+            ("TmTm", [0x0002_0001, 0x0002_001E, 0x0002_0000, 0x000F_003F], 0x000F_003F, 0x100, SECURITY_REQUIRED, 512, [0, 1048]),
+            ("TmTx", [0x0012_0001, 0x0012_003E, 0x0012_0018, 0x001F_007F], 0x001F_007F, 0x100, SECURITY_REQUIRED, 512, [0, 816]),
+            ("TmRm", [0x0012_0001, 0x0012_007E, 0x0012_005C, 0x001F_007F], 0x001F_007F, 0x100, SECURITY_REQUIRED | MAINTAIN_HANDLE_COUNT, 512, [0, 128]),
+            ("TmEn", [0x0002_0001, 0x0002_001E, 0x0002_001C, 0x000F_001F], 0x000F_001F, 0x100, SECURITY_REQUIRED, 512, [0, 112]),
+            ("Section", [0x0002_0005, 0x0002_0002, 0x0002_0008, 0x000F_001F], 0x001F_001F, 0x100, 0, 1, [152, 0]),
+            ("Session", [0x0002_0001, 0x0002_0002, 0x0012_0001, 0x000F_0003], 0x001F_0003, 0x000, SECURITY_REQUIRED, 512, [0, 128]),
+            ("Key", [0x0002_0019, 0x0002_0006, 0x0002_0039, 0x000F_003F], 0x001F_003F, 0x030, SECURITY_REQUIRED, 1, [192, 0]),
+            ("RegistryTransaction", [0x0012_0001, 0x0012_003E, 0x0012_0018, 0x001F_003F], 0x001F_003F, 0x030, SECURITY_REQUIRED, 1, [112, 0]),
+            ("ALPC Port", [0x0002_0001, 0x0001_0001, 0x0000_0000, 0x001F_0001], 0x001F_0001, 0x080, MAINTAIN_HANDLE_COUNT, 512, [0, 608]),
+            ("EnergyTracker", [0x0000_0000, 0x0000_0000, 0x0000_0000, 0x0000_0000], 0x001F_0001, 0x192, 0, 1, [728, 0]),
+            ("PowerRequest", [0x0002_0000, 0x0002_0000, 0x0002_0000, 0x001F_0000], 0x001F_0000, 0x192, MAINTAIN_HANDLE_COUNT, 512, [0, 256]),
+            ("WmiGuid", [0x0000_0001, 0x0000_0002, 0x0000_0010, 0x0012_1FFF], 0x001F_1FFF, 0x100, SECURITY_REQUIRED, 512, [0, 256]),
+            ("EtwRegistration", [0x0002_000D, 0x0002_0062, 0x0002_1E90, 0x0002_1EFF], 0x0000_0804, 0x100, SECURITY_REQUIRED | MAINTAIN_HANDLE_COUNT, 512, [0, 216]),
+            ("EtwSessionDemuxEntry", [0x0002_000D, 0x0002_0062, 0x0002_1E90, 0x0002_1EFF], 0x0010_0000, 0x100, MAINTAIN_HANDLE_COUNT, 1, [136, 0]),
+            ("EtwConsumer", [0x0002_000D, 0x0002_0062, 0x0002_1E90, 0x0002_1EFF], 0x0000_0400, 0x100, SECURITY_REQUIRED | MAINTAIN_HANDLE_COUNT, 512, [0, 264]),
+            ("CoverageSampler", [0x0000_0000, 0x0000_0000, 0x0000_0000, 0x0000_0000], 0x001F_0001, 0x192, 0, 1, [1312, 0]),
+            ("DmaAdapter", [0x0002_0000, 0x0002_0000, 0x0002_0000, 0x001F_0000], 0x001F_0000, 0x100, 0, 512, [0, 88]),
+            ("PcwObject", [0x0000_0001, 0x0000_0002, 0x0000_0000, 0x000F_0003], 0x001F_0003, 0x132, 0, 1, [144, 0]),
+            ("FilterConnectionPort", [0x0002_0001, 0x0001_0001, 0x0000_0000, 0x001F_0001], 0x001F_0001, 0x100, SECURITY_REQUIRED, 512, [0, 432]),
+            ("FilterCommunicationPort", [0x0002_0001, 0x0001_0001, 0x0000_0000, 0x001F_0001], 0x001F_0001, 0x100, 0, 512, [0, 432]),
+            ("NdisCmState", [0x0000_0000, 0x0000_0000, 0x0000_0000, 0x0000_0000], 0x001F_003F, 0x000, SECURITY_REQUIRED, 512, [16, 88]),
+            ("DxgkSharedResource", [0x0002_0000, 0x0002_0001, 0x0002_0000, 0x000F_0001], 0x001F_0001, 0x100, SECURITY_REQUIRED | MAINTAIN_HANDLE_COUNT, 1, [104, 0]),
+            ("DxgkSharedKeyedMutexObject", [0x0002_0000, 0x0002_0000, 0x0002_0000, 0x001F_0000], 0x001F_0000, 0x100, SECURITY_REQUIRED | MAINTAIN_HANDLE_COUNT, 1, [104, 0]),
+            ("DxgkSharedSyncObject", [0x0002_0001, 0x0002_0002, 0x0012_0000, 0x001F_0003], 0x001F_0003, 0x100, SECURITY_REQUIRED | MAINTAIN_HANDLE_COUNT, 1, [104, 0]),
+            ("DxgkSharedSwapChainObject", [0x0002_0000, 0x0002_0000, 0x0002_0000, 0x001F_0000], 0x001F_0000, 0x100, SECURITY_REQUIRED | MAINTAIN_HANDLE_COUNT, 1, [104, 0]),
+            ("DxgkDisplayManagerObject", [0x0002_0000, 0x0002_0000, 0x0002_0000, 0x001F_0000], 0x001F_0000, 0x100, SECURITY_REQUIRED | MAINTAIN_HANDLE_COUNT, 1, [104, 0]),
+            ("DxgkCurrentDxgThreadObject", [0x0002_0000, 0x0002_0001, 0x0002_0000, 0x000F_0001], 0x001F_0001, 0x100, SECURITY_REQUIRED, 512, [0, 88]),
+            ("DxgkSharedProtectedSessionObject", [0x0002_0000, 0x0002_0000, 0x0002_0000, 0x001F_0000], 0x001F_0000, 0x100, SECURITY_REQUIRED | MAINTAIN_HANDLE_COUNT, 1, [104, 0]),
+            ("DxgkSharedBundleObject", [0x0002_0001, 0x0002_0003, 0x0012_0000, 0x001F_0003], 0x001F_0003, 0x100, SECURITY_REQUIRED | MAINTAIN_HANDLE_COUNT, 1, [104, 0]),
+            ("DxgkCompositionObject", [0x0002_0001, 0x0002_0002, 0x0002_0000, 0x000F_0003], 0x001F_0003, 0x100, SECURITY_REQUIRED | MAINTAIN_HANDLE_COUNT, 1, [104, 0]),
+            ("VRegConfigurationContext", [0x0002_0000, 0x0002_0000, 0x0002_0000, 0x000F_0000], 0x001F_0000, 0x100, 0, 1, [184, 0]),
+        ];
+        let mut verdict = Ok(());
+        for ty in TYPES {
+            let Some((name, mapping, valid, invalid, flags, pool, charges)) = WINDOWS
+                .iter()
+                .find(|(name, ..)| ty.name().iter().copied().eq(name.encode_utf16()))
+            else {
+                return Err("a type has a name Windows has no type for");
+            };
+            let ours = ty.generic_mapping_copy();
+            let ours = [
+                ours.GenericRead,
+                ours.GenericWrite,
+                ours.GenericExecute,
+                ours.GenericAll,
+            ];
+            // SAFETY: a static type's own initializer, a plain number.
+            let our_valid = unsafe { (*ty.raw_ptr()).TypeInfo.ValidAccessMask };
+            if ours != *mapping || our_valid != *valid {
+                kprintln!(
+                    "ob.type-rights: {name}: {ours:x?} valid {our_valid:x}, Windows {mapping:x?} valid {valid:x}"
+                );
+                verdict = Err("a type's generic rights or valid access are not Windows'");
+            }
+            let info = ty.initializer();
+            let ours = (
+                info.InvalidAttributes,
+                info.ObjectTypeFlags & (SECURITY_REQUIRED | MAINTAIN_HANDLE_COUNT),
+                info.PoolType,
+                [info.DefaultPagedPoolCharge, info.DefaultNonPagedPoolCharge],
+            );
+            if ours != (*invalid, *flags, *pool, *charges) {
+                kprintln!(
+                    "ob.type-rights: {name}: {ours:x?}, Windows {:x?}",
+                    (invalid, flags, pool, charges)
+                );
+                verdict = Err("a type's attributes, flags, pool or charges are not Windows'");
+            }
+        }
+        verdict
     }
 
     pub(crate) fn type_test() -> Result<(), &'static str> {

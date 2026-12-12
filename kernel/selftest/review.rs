@@ -48,10 +48,15 @@ pub(super) static GROUP: Group = Group {
         "io.fast-ioctl.user-probe",
         "io.thread-irp.cancel-pin",
         "io.wmi.query-block",
+        "io.completion.timeout",
+        "io.completion.wait",
+        "io.alpc.receive-timeout",
+        "io.alpc.driver-connect",
         "tm.reg-tx.lifecycle",
         "po.info.capabilities",
         "etw.trace.control",
         "ke.sync.audit",
+        "ke.wait-packet.targets",
         "se.hardening.audit",
         "ob.audit",
         "io.audit",
@@ -848,10 +853,15 @@ fn run(r: &mut Report, _: &BootInfo) {
     r.check("io.fast-ioctl.user-probe", io_fast_ioctl_user_probe);
     r.check("io.thread-irp.cancel-pin", io_thread_irp_cancel_pin);
     r.check("io.wmi.query-block", io_wmi_query_block);
+    r.check("io.completion.timeout", io_completion_timeout);
+    r.check("io.completion.wait", io_completion_wait);
+    r.check("io.alpc.receive-timeout", alpc_receive_timeout);
+    r.check("io.alpc.driver-connect", alpc_driver_connect);
     r.check("tm.reg-tx.lifecycle", tm_reg_tx_lifecycle);
     r.check("po.info.capabilities", po_info_capabilities);
     r.check("etw.trace.control", etw_trace_control);
     r.check("ke.sync.audit", ke_sync_audit);
+    r.check("ke.wait-packet.targets", wait_packet_targets);
     r.check("se.hardening.audit", se_hardening_audit);
     r.check("ob.audit", ob_audit);
     r.check("io.audit", io_audit);
@@ -2138,86 +2148,101 @@ fn ob_partition_type() -> Result<(), &'static str> {
     Ok(())
 }
 
-/// `ObWaitForMultipleObjects` must accept the Windows 8+ 6-argument ABI
-/// `(count, handles, wait_type, wait_mode, alertable, timeout)` without
-/// misinterpreting `alertable = 1` as `timeout = 0x1`.
+/// `ObWaitForMultipleObjects` as `win32kfull.sys` calls it for
+/// `MsgWaitForMultipleObjectsEx`: seven parameters `(Count, Handles,
+/// AccessMode, WaitType, WaitMode, Alertable, Timeout)`, the two modes and
+/// `Alertable` one byte each in registers and stack slots whose other bits
+/// are whatever the caller left there.
+///
+/// `AccessMode` is the mode the handles are looked up in: user mode needs
+/// `SYNCHRONIZE` on each and takes no kernel handle, kernel mode takes
+/// either, whatever the thread's previous mode.
 fn ob_wait_multiple_abi() -> Result<(), &'static str> {
-    use crate::object::object::{EVENT_TYPE, ObWaitForMultipleObjects};
-    use nk_ntabi::io::USER_MODE;
-    use nk_ntabi::status::STATUS_SUCCESS;
+    use crate::object::object::EVENT_TYPE;
+    use nk_ntabi::ob::Handle;
+    use nk_ntabi::status::{NTSTATUS, STATUS_ACCESS_DENIED, STATUS_SUCCESS, STATUS_TIMEOUT};
+    type Wait =
+        unsafe extern "C" fn(u32, *const Handle, u64, u32, u64, u64, *const i64) -> NTSTATUS;
+    /// What a caller leaves above a byte it passes.
+    const LEFT: u64 = 0xFFFF_8000_994B_1000;
+    const KERNEL: u64 = LEFT;
+    const USER: u64 = LEFT | 1;
+    const WAIT_ANY: u32 = 1;
+    let export = crate::export::resolve(b"ntoskrnl.exe", b"ObWaitForMultipleObjects")
+        .ok_or("ObWaitForMultipleObjects is not exported")?;
+    // SAFETY: the export's address, with the parameters `win32kfull.sys` passes.
+    let wait = unsafe { core::mem::transmute::<u64, Wait>(export) };
 
-    let ev = crate::object::object::create(&EVENT_TYPE, size_of::<KEVENT>())
-        .ok_or("create event failed")?;
-    // SAFETY: `ev` is a newly created `KEVENT`; initialize it signaled.
-    unsafe { wait::init_event_raw(ev.cast(), crate::kcore::EventKind::Notification, true) };
-    // SAFETY: `ev` is a live `KEVENT` object.
-    let h = unsafe { handle::open(ev, 0x001F_0003) }.map_err(|_| {
-        // SAFETY: release creator reference on error.
+    // An event with handles to it: `kernel` chooses the kernel handle
+    // table, `access` is what the handle grants.
+    let event = |signaled: bool, access: u32, kernel: bool| -> Result<u64, &'static str> {
+        let ev = crate::object::object::create(&EVENT_TYPE, size_of::<KEVENT>())
+            .ok_or("create event failed")?;
+        // SAFETY: `ev` is a newly created `KEVENT`.
+        unsafe { wait::init_event_raw(ev.cast(), crate::kcore::EventKind::Notification, signaled) };
+        // SAFETY: `ev` is a live `KEVENT` object.
+        let opened = unsafe {
+            handle::open_with(
+                ev,
+                access,
+                nk_object::handles::Attributes::default(),
+                kernel,
+            )
+        };
+        // SAFETY: the handle owns its own reference; this drops the creator's.
         unsafe { crate::object::object::dereference(ev) };
-        "open handle failed"
-    })?;
-    // SAFETY: handle now owns the reference.
-    unsafe { crate::object::object::dereference(ev) };
-
-    let handles = [nk_ntabi::ob::Handle::from_u64(h)];
-    let zero_timeout: i64 = 0;
-    // SAFETY: `handles` has 1 valid handle; `zero_timeout` is readable.
-    let st = unsafe {
-        ObWaitForMultipleObjects(
-            1,
-            handles.as_ptr(),
-            1,         // WaitAny
-            USER_MODE, // wait_mode = 1
-            1,         // alertable = TRUE (1)
-            &raw const zero_timeout,
-        )
+        opened.map_err(|_| "open handle failed")
     };
-    let _ = handle::close(h);
-    if st != STATUS_SUCCESS {
-        return Err("ObWaitForMultipleObjects(6-arg ABI) failed on signaled event");
-    }
-
-    // Kernel handle passed to `ObWaitForMultipleObjects` while `PreviousMode == USER_MODE`
-    // must succeed, matching `ObWaitForSingleObject` (`Requestor::kernel()`).
-    let ev2 = crate::object::object::create(&EVENT_TYPE, size_of::<KEVENT>())
-        .ok_or("create event2 failed")?;
-    // SAFETY: `ev2` is a newly created `KEVENT`; initialize it signaled.
-    unsafe { wait::init_event_raw(ev2.cast(), crate::kcore::EventKind::Notification, true) };
-    // SAFETY: `ev2` is a live `KEVENT` object.
-    let kh = unsafe {
-        handle::open_with(
-            ev2,
-            0x001F_0003,
-            nk_object::handles::Attributes::default(),
-            true,
-        )
-    }
-    .map_err(|_| {
-        // SAFETY: release creator reference on error.
-        unsafe { crate::object::object::dereference(ev2) };
-        "open kernel handle failed"
-    })?;
-    // SAFETY: handle now owns the reference.
-    unsafe { crate::object::object::dereference(ev2) };
-    let khandles = [nk_ntabi::ob::Handle::from_u64(kh)];
-    // SAFETY: temporarily flip `PreviousMode` to `USER_MODE` and restore unconditionally.
-    let st_kern_in_user = unsafe {
-        let prev =
-            crate::kcore::thread::set_previous_mode(crate::syscall::capture::PreviousMode::User);
-        let r = ObWaitForMultipleObjects(
-            1,
-            khandles.as_ptr(),
-            1,
-            USER_MODE,
-            0,
-            &raw const zero_timeout,
-        );
-        crate::kcore::thread::set_previous_mode(prev);
-        r
+    let all = 0x001F_0003;
+    let set = event(true, all, false)?;
+    let clear = event(false, all, false)?;
+    let no_synchronize = event(true, 0x0002, false)?;
+    let kernel_handle = event(true, all, true)?;
+    let soon: i64 = -10_000;
+    let one = |handle: u64, access: u64, alertable: u64, timeout: *const i64| {
+        let handles = [Handle::from_u64(handle)];
+        // SAFETY: one handle on this stack; the timeout is null or on the caller's.
+        unsafe {
+            wait(
+                1,
+                handles.as_ptr(),
+                access,
+                WAIT_ANY,
+                USER,
+                alertable,
+                timeout,
+            )
+        }
     };
-    let _ = handle::close(kh);
-    if st_kern_in_user != STATUS_SUCCESS {
-        return Err("ObWaitForMultipleObjects rejected kernel handle under UserMode");
+    // SAFETY: restored below, whatever the waits answer.
+    let previous = unsafe {
+        crate::kcore::thread::set_previous_mode(crate::syscall::capture::PreviousMode::User)
+    };
+    let results = [
+        one(set, USER, LEFT, core::ptr::null()),
+        one(set, USER, LEFT | 1, core::ptr::null()),
+        one(clear, USER, LEFT, &raw const soon),
+        one(no_synchronize, USER, LEFT, core::ptr::null()),
+        one(no_synchronize, KERNEL, LEFT, core::ptr::null()),
+        one(kernel_handle, KERNEL, LEFT, core::ptr::null()),
+        one(kernel_handle, USER, LEFT, &raw const soon),
+    ];
+    // SAFETY: the mode this test was entered in.
+    unsafe { crate::kcore::thread::set_previous_mode(previous) };
+    for made in [set, clear, no_synchronize, kernel_handle] {
+        let _ = handle::close(made);
+    }
+    if results[..2] != [STATUS_SUCCESS; 2] {
+        return Err("a signaled event did not end the wait, alertable or not");
+    }
+    if results[2] != STATUS_TIMEOUT {
+        return Err("the seventh parameter was not taken for the time limit");
+    }
+    if results[3] != STATUS_ACCESS_DENIED || results[4] != STATUS_SUCCESS {
+        return Err("SYNCHRONIZE was not asked of a user-mode handle, and only of one");
+    }
+    if results[5] != STATUS_SUCCESS || results[6] >= 0 {
+        return Err("a kernel handle was not taken in kernel mode, and only there");
     }
     Ok(())
 }
@@ -3089,6 +3114,421 @@ fn etw_trace_control() -> Result<(), &'static str> {
     Ok(())
 }
 
+/// A handle to a completion port can be waited on, as `win32kfull.sys`
+/// does with a thread's input port in `MsgWaitForMultipleObjectsEx`. As
+/// Windows 10 answers: the wait is satisfied while a packet is queued and
+/// takes none, a wait for any of several handles names the port's place,
+/// and a wait for all of them refuses a port with `STATUS_INVALID_HANDLE`,
+/// alone or not, with a packet or without.
+fn io_completion_wait() -> Result<(), &'static str> {
+    use crate::syscall::nt::{
+        NtCreateEvent, NtCreateIoCompletion, NtRemoveIoCompletion, NtSetIoCompletion,
+        NtWaitForMultipleObjects, NtWaitForSingleObject,
+    };
+    use nk_ntabi::io::IO_STATUS_BLOCK;
+    use nk_ntabi::ob::Handle;
+    use nk_ntabi::status::{STATUS_INVALID_HANDLE, STATUS_SUCCESS, STATUS_TIMEOUT};
+    const WAIT_ALL: u32 = 0;
+    const WAIT_ANY: u32 = 1;
+    let (mut port, mut event) = (Handle::NULL, Handle::NULL);
+    // SAFETY: the handles are written to this stack.
+    let made = unsafe {
+        [
+            NtCreateIoCompletion(&raw mut port, 0x001F_0003, core::ptr::null(), 0),
+            NtCreateEvent(&raw mut event, 0x001F_0003, core::ptr::null(), 0, 0),
+        ]
+    };
+    if made != [STATUS_SUCCESS; 2] {
+        return Err("no completion port or event");
+    }
+    let no_wait = 0i64;
+    let both = [event, port];
+    // SAFETY: the port made above; the time limit is on this stack.
+    let wait = || unsafe { NtWaitForSingleObject(port, 0, &raw const no_wait) };
+    let several = |handles: &[Handle], wait_type: u32| {
+        // SAFETY: the handles and the time limit are on the caller's stack.
+        unsafe {
+            NtWaitForMultipleObjects(
+                handles.len() as u32,
+                handles.as_ptr().cast(),
+                wait_type,
+                0,
+                &raw const no_wait,
+            )
+        }
+    };
+    let post = || {
+        // SAFETY: the port made above; a packet of plain numbers.
+        unsafe {
+            NtSetIoCompletion(
+                port,
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                STATUS_SUCCESS,
+                5,
+            )
+        }
+    };
+    let remove = || {
+        let (mut key, mut context) = (core::ptr::null_mut(), core::ptr::null_mut());
+        // SAFETY: an all-zero `IO_STATUS_BLOCK` is valid.
+        let mut iosb: IO_STATUS_BLOCK = unsafe { core::mem::zeroed() };
+        // SAFETY: every pointer is to this stack; the port is the one made above.
+        unsafe {
+            NtRemoveIoCompletion(
+                port,
+                &raw mut key,
+                &raw mut context,
+                &raw mut iosb,
+                &raw const no_wait,
+            )
+        }
+    };
+    let empty = [
+        wait(),
+        several(&both, WAIT_ANY),
+        several(&[port], WAIT_ALL),
+        several(&both, WAIT_ALL),
+    ];
+    let posted = [
+        post(),
+        post(),
+        wait(),
+        wait(),
+        several(&both, WAIT_ANY),
+        several(&[port], WAIT_ALL),
+        remove(),
+        wait(),
+        remove(),
+        wait(),
+        remove(),
+    ];
+    let _ = handle::close(port.as_u64());
+    let _ = handle::close(event.as_u64());
+    if empty[..2] != [STATUS_TIMEOUT; 2] {
+        return Err("an empty port did not leave a wait unsatisfied");
+    }
+    if empty[2..] != [STATUS_INVALID_HANDLE; 2] || posted[5] != STATUS_INVALID_HANDLE {
+        return Err("a wait for all of its handles took a completion port");
+    }
+    if posted[..4] != [STATUS_SUCCESS; 4] || posted[4] != 1 {
+        return Err("a queued packet did not satisfy every wait on the port, at its place");
+    }
+    if posted[6..]
+        != [
+            STATUS_SUCCESS,
+            STATUS_SUCCESS,
+            STATUS_SUCCESS,
+            STATUS_TIMEOUT,
+            STATUS_TIMEOUT,
+        ]
+    {
+        return Err("the waits took a packet, or the port stayed signaled once empty");
+    }
+    Ok(())
+}
+
+/// A completion port with nothing queued ends `NtRemoveIoCompletion` and
+/// `NtRemoveIoCompletionEx` with `STATUS_TIMEOUT`, which is not an error
+/// status, and the batched one then counts one entry: what Windows 10
+/// answers (`GetQueuedCompletionStatusEx` tells a timeout from a failure
+/// by it). A queued packet is still removed with `STATUS_SUCCESS`.
+fn io_completion_timeout() -> Result<(), &'static str> {
+    use crate::io::completion::FileIoCompletionInformation;
+    use crate::syscall::nt::{
+        NtCreateIoCompletion, NtRemoveIoCompletion, NtRemoveIoCompletionEx, NtSetIoCompletion,
+    };
+    use nk_ntabi::UserVa;
+    use nk_ntabi::io::IO_STATUS_BLOCK;
+    use nk_ntabi::status::{STATUS_PENDING, STATUS_SUCCESS, STATUS_TIMEOUT};
+    let mut port = nk_ntabi::ob::Handle::NULL;
+    // SAFETY: the handle is written to this stack.
+    if unsafe { NtCreateIoCompletion(&raw mut port, 0x001F_0003, core::ptr::null(), 0) }
+        != STATUS_SUCCESS
+    {
+        return Err("no completion port");
+    }
+    let no_wait = 0i64;
+    let mut entries = [FileIoCompletionInformation::ZERO; 4];
+    let (mut key, mut context) = (core::ptr::null_mut(), core::ptr::null_mut());
+    // SAFETY: an all-zero `IO_STATUS_BLOCK` is valid.
+    let mut iosb: IO_STATUS_BLOCK = unsafe { core::mem::zeroed() };
+    let mut counts = [0xAAAAu32; 2];
+    // SAFETY: every pointer is to this stack; the port is the one made above.
+    let statuses = unsafe {
+        [
+            NtRemoveIoCompletionEx(
+                port,
+                entries.as_mut_ptr().cast(),
+                4,
+                &raw mut counts[0],
+                &raw const no_wait,
+                0,
+            ),
+            NtRemoveIoCompletion(
+                port,
+                &raw mut key,
+                &raw mut context,
+                &raw mut iosb,
+                &raw const no_wait,
+            ),
+            NtSetIoCompletion(
+                port,
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                STATUS_PENDING,
+                5,
+            ),
+            NtRemoveIoCompletionEx(
+                port,
+                entries.as_mut_ptr().cast(),
+                4,
+                &raw mut counts[1],
+                &raw const no_wait,
+                0,
+            ),
+        ]
+    };
+    let _ = handle::close(port.as_u64());
+    if statuses[0] != STATUS_TIMEOUT || counts[0] != 1 {
+        return Err("NtRemoveIoCompletionEx on an empty port: not STATUS_TIMEOUT with one entry");
+    }
+    if statuses[1] != STATUS_TIMEOUT {
+        return Err("NtRemoveIoCompletion on an empty port: not STATUS_TIMEOUT");
+    }
+    if statuses[2..] != [STATUS_SUCCESS; 2]
+        || counts[1] != 1
+        || entries[0].key_context != UserVa::NULL
+        || entries[0].apc_context != UserVa::NULL
+        || entries[0].status != STATUS_PENDING
+        || entries[0].information != 5
+    {
+        return Err("a queued packet was not removed as it was set");
+    }
+    Ok(())
+}
+
+/// A receive on an ALPC port with nothing queued and no time to wait ends
+/// with `STATUS_TIMEOUT`, which is not an error status, as on Windows 10.
+fn alpc_receive_timeout() -> Result<(), &'static str> {
+    use crate::syscall::nt::{NtAlpcCreatePort, NtAlpcSendWaitReceivePort};
+    use nk_ntabi::status::{STATUS_SUCCESS, STATUS_TIMEOUT};
+    let mut port = nk_ntabi::ob::Handle::NULL;
+    // SAFETY: the handle is written to this stack; no name, no attributes.
+    if unsafe { NtAlpcCreatePort(&raw mut port, core::ptr::null(), core::ptr::null()) }
+        != STATUS_SUCCESS
+    {
+        return Err("no port");
+    }
+    let no_wait = 0i64;
+    let mut message = [0u64; 64];
+    let mut length = size_of_val(&message);
+    // SAFETY: the buffer, its length and the timeout are on this stack.
+    let received = unsafe {
+        NtAlpcSendWaitReceivePort(
+            port,
+            0,
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+            message.as_mut_ptr().cast(),
+            &raw mut length,
+            core::ptr::null_mut(),
+            &raw const no_wait,
+        )
+    };
+    let _ = handle::close(port.as_u64());
+    if received != STATUS_TIMEOUT {
+        return Err("a receive on an empty port with no wait: not STATUS_TIMEOUT");
+    }
+    Ok(())
+}
+
+/// A connection that a driver asks for through `ZwAlpcConnectPort`
+/// reaches the server as a connection request with
+/// `LPC_KERNELMODE_MESSAGE` in its type: how a Windows server knows the
+/// kernel from a process and lets it by without the checks it makes of a
+/// process's token (`CoreMessaging.dll`'s registrar, asked by
+/// `win32kbase.sys`). A server that listens the older way, with
+/// `NtListenPort`, still takes it for a connection request.
+fn alpc_driver_connect() -> Result<(), &'static str> {
+    use crate::syscall::nt::{
+        NtAlpcConnectPort, NtAlpcCreatePort, NtAlpcSendWaitReceivePort, NtListenPort,
+    };
+    use nk_ntabi::alpc::{LPC_CONNECTION_REQUEST, LPC_KERNELMODE_MESSAGE, PORT_MESSAGE};
+    use nk_ntabi::io::UNICODE_STRING;
+    use nk_ntabi::ob::{Handle, OBJ_CASE_INSENSITIVE, OBJ_KERNEL_HANDLE, OBJECT_ATTRIBUTES};
+    use nk_ntabi::status::STATUS_SUCCESS;
+    let name: alloc::vec::Vec<u16> = "\\BaseNamedObjects\\NkDriverConnect"
+        .encode_utf16()
+        .collect();
+    let name = UNICODE_STRING {
+        Length: (name.len() * 2) as u16,
+        MaximumLength: (name.len() * 2) as u16,
+        Buffer: name.as_ptr().cast_mut(),
+    };
+    let attributes = OBJECT_ATTRIBUTES {
+        Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+        RootDirectory: core::ptr::null_mut(),
+        ObjectName: &raw const name,
+        Attributes: OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE,
+        SecurityDescriptor: core::ptr::null_mut(),
+        SecurityQualityOfService: core::ptr::null_mut(),
+    };
+    let mut server = Handle::NULL;
+    // SAFETY: the handle, the name and the attributes are on this stack.
+    if unsafe { NtAlpcCreatePort(&raw mut server, &raw const attributes, core::ptr::null()) }
+        != STATUS_SUCCESS
+    {
+        return Err("no port");
+    }
+    // Ask without waiting for the answer: the request stays on the
+    // server's port for this thread to receive.
+    let ask = || {
+        let mut client = Handle::NULL;
+        // SAFETY: the handle and the name are on this stack; nothing else is given.
+        let status = unsafe {
+            NtAlpcConnectPort(
+                &raw mut client,
+                &raw const name,
+                core::ptr::null(),
+                core::ptr::null(),
+                0,
+                core::ptr::null(),
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                core::ptr::null(),
+            )
+        };
+        (status, client)
+    };
+    let no_wait = 0i64;
+    let mut message = [0u64; 64];
+    let mut length = size_of_val(&message);
+    let (asked, first) = ask();
+    // SAFETY: the buffer, its length and the timeout are on this stack.
+    let received = unsafe {
+        NtAlpcSendWaitReceivePort(
+            server,
+            0,
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+            message.as_mut_ptr().cast(),
+            &raw mut length,
+            core::ptr::null_mut(),
+            &raw const no_wait,
+        )
+    };
+    // SAFETY: the buffer is larger than a header and aligned for one.
+    let by_receive = unsafe { message.as_ptr().cast::<PORT_MESSAGE>().read() }.Type;
+    let (asked_again, second) = ask();
+    message = [0u64; 64];
+    // SAFETY: the buffer holds the largest message of a port made with no attributes.
+    let listened = unsafe { NtListenPort(server, message.as_mut_ptr().cast()) };
+    // SAFETY: as above.
+    let by_listen = unsafe { message.as_ptr().cast::<PORT_MESSAGE>().read() }.Type;
+    for made in [first, second, server] {
+        if !made.is_null() {
+            let _ = handle::close(made.as_u64());
+        }
+    }
+    if [asked, received, asked_again, listened] != [STATUS_SUCCESS; 4] {
+        return Err("a driver's connection request was not made or not received");
+    }
+    for seen in [by_receive, by_listen] {
+        if seen & 0xFF != LPC_CONNECTION_REQUEST {
+            return Err("what the server received is not a connection request");
+        }
+        if seen & LPC_KERNELMODE_MESSAGE == 0 {
+            return Err("a driver's connection request is not marked as the kernel's");
+        }
+    }
+    Ok(())
+}
+
+/// What a wait completion packet may wait on, as Windows 10 answers it: a
+/// waitable ALPC port and a job, as the thread pool of a server that waits
+/// for its ports does (`CoreMessaging.dll`'s registrar), with nothing
+/// signaled the packet is left waiting and can be cancelled; a mutant and
+/// a completion port are refused as a bad third parameter, with the
+/// caller's byte untouched.
+fn wait_packet_targets() -> Result<(), &'static str> {
+    use crate::syscall::nt::{
+        NtAlpcCreatePort, NtAssociateWaitCompletionPacket, NtCancelWaitCompletionPacket,
+        NtCreateIoCompletion, NtCreateJobObject, NtCreateMutant, NtCreateWaitCompletionPacket,
+    };
+    use nk_ntabi::alpc::{ALPC_PORFLG_WAITABLE_PORT, ALPC_PORT_ATTRIBUTES};
+    use nk_ntabi::ob::Handle;
+    use nk_ntabi::status::{STATUS_INVALID_PARAMETER_3, STATUS_SUCCESS};
+    // SAFETY: all-zero port attributes are valid.
+    let mut waitable: ALPC_PORT_ATTRIBUTES = unsafe { core::mem::zeroed() };
+    waitable.Flags = ALPC_PORFLG_WAITABLE_PORT;
+    waitable.MaxMessageLength = 0x200;
+    let (mut port, mut job, mut mutant, mut completion) =
+        (Handle::NULL, Handle::NULL, Handle::NULL, Handle::NULL);
+    // SAFETY: handles written to this stack; no names.
+    let created = unsafe {
+        [
+            NtAlpcCreatePort(&raw mut port, core::ptr::null(), &raw const waitable),
+            NtCreateJobObject(&raw mut job, 0x001F_001F, core::ptr::null()),
+            NtCreateMutant(&raw mut mutant, 0x001F_0001, core::ptr::null(), 0),
+            NtCreateIoCompletion(&raw mut completion, 0x001F_0003, core::ptr::null(), 0),
+        ]
+    };
+    // The packet's association with `target`: its status, the caller's
+    // byte, and the status of the cancel that follows.
+    let associate = |target: Handle| {
+        let mut packet = Handle::NULL;
+        let mut already = 0xEEu8;
+        // SAFETY: the handle and the byte are on this stack.
+        let statuses = unsafe {
+            let made =
+                NtCreateWaitCompletionPacket(&raw mut packet, 0x001F_0001, core::ptr::null());
+            let associated = NtAssociateWaitCompletionPacket(
+                packet,
+                completion,
+                target,
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                STATUS_SUCCESS,
+                0,
+                &raw mut already,
+            );
+            (made, associated, NtCancelWaitCompletionPacket(packet, 0))
+        };
+        if !packet.is_null() {
+            let _ = handle::close(packet.as_u64());
+        }
+        (statuses, already)
+    };
+    let results = [port, job, mutant, completion].map(associate);
+    for made in [port, job, mutant, completion] {
+        if !made.is_null() {
+            let _ = handle::close(made.as_u64());
+        }
+    }
+    if created != [STATUS_SUCCESS; 4] {
+        return Err("a port, a job, a mutant or a completion port could not be made");
+    }
+    let waiting = ((STATUS_SUCCESS, STATUS_SUCCESS, STATUS_SUCCESS), 0u8);
+    if results[0] != waiting {
+        return Err("a wait packet was not left waiting on a waitable ALPC port");
+    }
+    if results[1] != waiting {
+        return Err("a wait packet was not left waiting on a job");
+    }
+    for refused in &results[2..] {
+        if refused.0.0 != STATUS_SUCCESS
+            || refused.0.1 != STATUS_INVALID_PARAMETER_3
+            || refused.1 != 0xEE
+        {
+            return Err("a mutant or a completion port was not refused as the third parameter");
+        }
+    }
+    Ok(())
+}
+
 /// Regression tests for Commit 1:
 /// - `NtAssociateWaitCompletionPacket` must reject `MUTANT_TYPE`;
 /// - `KeGenericCallDpc` at `DISPATCH_LEVEL` must run callbacks at `DISPATCH_LEVEL`
@@ -3104,7 +3544,7 @@ fn ke_sync_audit() -> Result<(), &'static str> {
         NtCreateWaitCompletionPacket,
     };
     use nk_ntabi::ke::{KDPC, KQUEUE, KTIMER, LIST_ENTRY};
-    use nk_ntabi::status::{STATUS_OBJECT_TYPE_MISMATCH, STATUS_SUCCESS};
+    use nk_ntabi::status::{STATUS_INVALID_PARAMETER_3, STATUS_SUCCESS};
 
     // 1. signaled Mutant must be rejected by NtAssociateWaitCompletionPacket.
     let mut h_mutant = nk_ntabi::ob::Handle::NULL;
@@ -3146,7 +3586,7 @@ fn ke_sync_audit() -> Result<(), &'static str> {
     let _ = handle::close(h_wcp.as_u64());
     let _ = handle::close(h_iocp.as_u64());
     let _ = handle::close(h_mutant.as_u64());
-    if st_assoc != STATUS_OBJECT_TYPE_MISMATCH {
+    if st_assoc != STATUS_INVALID_PARAMETER_3 {
         return Err("NtAssociateWaitCompletionPacket did not reject MUTANT_TYPE");
     }
 

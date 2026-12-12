@@ -135,6 +135,7 @@ fn connect_port_inner(
                 Some(sid) => super::port::ServerIdentityCheck::Sid(sid),
                 None => super::port::ServerIdentityCheck::None,
             },
+            from_driver: false,
         },
     )?;
 
@@ -194,11 +195,30 @@ pub(crate) fn create_port(
     max_message_length: u32,
     _max_pool_usage: u32,
 ) -> NtResult {
+    create_lpc_port(
+        rq,
+        port_handle,
+        object_attributes,
+        max_connection_info_length,
+        max_message_length,
+        0,
+    )
+}
+
+/// A port made the older way, with the port flags `flags`.
+fn create_lpc_port(
+    rq: &Requestor<'_>,
+    port_handle: UserOut<'_, Handle>,
+    object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
+    max_connection_info_length: u32,
+    max_message_length: u32,
+    flags: u32,
+) -> NtResult {
     let max_len = (usize::try_from(max_message_length).unwrap_or(256))
         .max(usize::try_from(max_connection_info_length).unwrap_or(0) + size_of::<PORT_MESSAGE>())
         .clamp(size_of::<PORT_MESSAGE>(), MAX_INLINE_MSG);
     let oa = object_attributes.capture_oa()?;
-    create_port_with_params(rq, port_handle, oa, 0, max_len)
+    create_port_with_params(rq, port_handle, oa, flags, max_len)
 }
 
 /// `NtRequestWaitReplyPort` (3 args): legacy synchronous LPC request/reply.
@@ -284,10 +304,15 @@ pub(crate) fn listen_port<'s>(
     }
     let (port_obj, port_id) = ref_port(rq, port_handle)?;
     loop {
-        let mut msg = wait_for_inbox_message(rq, &port_obj, port_id, None, false)?;
+        let mut msg = match wait_for_inbox_message(rq, &port_obj, port_id, None, false)? {
+            Ok(message) => message,
+            Err(ended) => return Ok(ended),
+        };
         drop(msg.handle.take());
         drop(core::mem::take(&mut msg.extra_handles));
-        if msg.msg_type == nk_ntabi::alpc::LPC_CONNECTION_REQUEST {
+        // The low byte is the kind; a driver's request carries
+        // `LPC_KERNELMODE_MESSAGE` above it.
+        if msg.msg_type & 0xFF == nk_ntabi::alpc::LPC_CONNECTION_REQUEST {
             let port_max_total = port_max_message_total(port_id);
             write_port_message(
                 connection_request,
@@ -487,23 +512,24 @@ pub(crate) unsafe extern "C" fn LpcSendWaitReceivePort(
     }
 }
 
-/// `NtCreateWaitablePort`: create a waitable LPC/ALPC connection port
-/// (imported by `dwmredir.dll`; delegates to [`create_port`]).
+/// `NtCreateWaitablePort`: a port made the older way whose handle can be
+/// waited on, the semaphore of a port made with
+/// `ALPC_PORFLG_WAITABLE_PORT` (imported by `dwmredir.dll`).
 pub(crate) fn create_waitable_port(
     rq: &Requestor<'_>,
     port_handle: UserOut<'_, Handle>,
     object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
     max_connection_info_length: u32,
     max_message_length: u32,
-    max_pool_usage: u32,
+    _max_pool_usage: u32,
 ) -> NtResult {
-    create_port(
+    create_lpc_port(
         rq,
         port_handle,
         object_attributes,
         max_connection_info_length,
         max_message_length,
-        max_pool_usage,
+        nk_ntabi::alpc::ALPC_PORFLG_WAITABLE_PORT,
     )
 }
 

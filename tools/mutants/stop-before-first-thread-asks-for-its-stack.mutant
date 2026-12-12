@@ -1,0 +1,7 @@
+# A stop before the processor has a thread asks for the current thread's
+# stack: the report stops a second time and is cut short.
+scenario: x86_64-neg-early-panic
+fails: scenario
+file: kernel/kcore/unwind.rs
+replace:     if super::thread::current().is_null() {
+with:     if false {

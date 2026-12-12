@@ -1,0 +1,7 @@
+# A token is no longer waited on through the object all types without a
+# wait state share: a wait on a token's handle is an invalid handle.
+scenario: x86_64
+fails: ob.wait-handles.types
+file: kernel/object/event.rs
+replace:         &raw const object::TOKEN_TYPE,
+with:         &raw const object::DIRECTORY_TYPE,

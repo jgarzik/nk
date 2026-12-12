@@ -215,6 +215,12 @@ class ExpectBugcheck(unittest.TestCase):
                     "NK-NEG-ARMED neg.panic\nNK-VERIFY IRQL raised from 2 down to 1\n")
         self.assertIn("NK-VERIFY IRQL raised from 2 down to 1", self.problems(text))
 
+    def test_a_second_error_while_stopping_fails_an_expected_bugcheck(self):
+        again = ("a second error while stopping: KERNEL PANIC: panicked at "
+                 "kernel/kcore/thread.rs:1351:9:")
+        problems = self.problems(ARMED + again + "\n")
+        self.assertIn(again, problems)
+
     def test_bugcheck_before_the_test_armed(self):
         text = "BUGCHECK: KERNEL PANIC: panicked at kernel/selftest/neg.rs:1:1:\n" \
                "NK-NEG-ARMED neg.panic\n"
@@ -440,10 +446,56 @@ class Win10NtfsJudge(unittest.TestCase):
         r'ps-new: pid=452 caller=312 image="\??\C:\Windows\system32\lsass.exe"',
         r'ps-new: pid=760 caller=400 image="\??\C:\Windows\system32\dwm.exe"',
         r"se-token-open: pid=760 target=760 mode=user desired=0x8 granted=0x8",
+        r'ps-new: pid=772 caller=400 image="\??\C:\Windows\system32\LogonUI.exe"',
+    ] + [
+        rf'ps-new: pid={800 + 4 * n} caller=420 image="\??\C:\Windows\system32\svchost.exe"'
+        for n in range(judge_module.LOGONUI_OUTLIVES)
     ]) + "\n"
 
     def test_valid_checkpoint_passes(self):
         self.assertEqual(judge_module.judge_win10_ntfs(self.GOOD_LOG), [])
+
+    def test_logonui_must_come_from_winlogon_and_stay_up(self):
+        logonui = 'caller=400 image="\\??\\C:\\Windows\\system32\\LogonUI.exe"'
+        self.assertIn(logonui, self.GOOD_LOG)
+        wrong_parent = self.GOOD_LOG.replace(logonui, logonui.replace("caller=400", "caller=420"))
+        problems = judge_module.judge_win10_ntfs(wrong_parent)
+        self.assertTrue(any("LogonUI.exe did not launch from winlogon.exe" in p for p in problems), problems)
+
+        lines = self.GOOD_LOG.splitlines()
+        too_soon = "\n".join(lines[:-1]) + "\n"
+        problems = judge_module.judge_win10_ntfs(too_soon)
+        self.assertTrue(any("LogonUI.exe was not seen to stay up" in p for p in problems), problems)
+
+        exit_line = 'ps-exit: pid=772 image="LogonUI.exe" status=0xc0000028'
+        for where in (len(lines) - 2, len(lines)):
+            with self.subTest(exit_at=where):
+                ended = "\n".join(lines[:where] + [exit_line] + lines[where:]) + "\n"
+                problems = judge_module.judge_win10_ntfs(ended)
+                self.assertTrue(
+                    any("LogonUI.exe (pid 772) exited with status 0xc0000028" in p for p in problems),
+                    problems,
+                )
+
+        other_exit = self.GOOD_LOG + 'ps-exit: pid=800 image="svchost.exe" status=0xc0000005\n'
+        self.assertEqual(judge_module.judge_win10_ntfs(other_exit), [])
+
+    def test_checkpoint_is_ready_only_when_logonui_has_stayed_or_gone(self):
+        checkpoint = judge_module.Win10NtfsCheckpoint()
+        lines = self.GOOD_LOG.splitlines()
+        for line in lines[:-1]:
+            checkpoint.observe(line)
+            self.assertFalse(checkpoint.ready(), line)
+        checkpoint.observe(lines[-1])
+        self.assertTrue(checkpoint.ready())
+
+        gone = judge_module.Win10NtfsCheckpoint()
+        for line in lines[:-3]:
+            gone.observe(line)
+        self.assertFalse(gone.ready())
+        gone.observe('ps-exit: pid=772 image="LogonUI.exe" status=0xc0000005')
+        self.assertTrue(gone.ready())
+        self.assertTrue(any("exited with status" in p for p in gone.problems()))
 
     def test_wrong_pid_dwm_services_and_token_open_fail(self):
         wrong_dwm = self.GOOD_LOG.replace(
@@ -485,6 +537,7 @@ class Win10NtfsJudge(unittest.TestCase):
             ("lsass.exe", "lsass.exe"),
             ("winlogon.exe", "winlogon.exe"),
             ("dwm.exe", "dwm.exe"),
+            ("LogonUI.exe", "LogonUI.exe"),
         ):
             with self.subTest(missing=needle):
                 trimmed = "\n".join(

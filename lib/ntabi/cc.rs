@@ -43,6 +43,27 @@ pub struct CACHE_MANAGER_CALLBACKS {
     pub ReleaseFromReadAhead: DriverFn<RELEASE_FROM_CC>,
 }
 
+/// `PASYNC_READ_COMPLETION_CALLBACK` (`ntifs.h`): what `CcAsyncCopyRead`
+/// calls, with [`CC_ASYNC_READ_CONTEXT::Context`], once the read is done
+/// and the caller's status block holds its result.
+pub type ASYNC_READ_COMPLETION_CALLBACK = unsafe extern "C" fn(context: *mut c_void) -> u8;
+
+/// [`CC_ASYNC_READ_CONTEXT`](https://microsoft.github.io/windows-docs-rs/doc/windows/Wdk/Storage/FileSystem/struct.CC_ASYNC_READ_CONTEXT.html)
+/// (`ntifs.h`): how a file system asks `CcAsyncCopyRead` to tell it the
+/// read is done. It is the file system's memory: NK copies it out and
+/// keeps no pointer to it.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct CC_ASYNC_READ_CONTEXT {
+    pub CompletionRoutine: Option<ASYNC_READ_COMPLETION_CALLBACK>,
+    pub Context: *mut c_void,
+    /// The caller's buffer, locked, for a read finished in another
+    /// address space.
+    pub Mdl: *mut crate::io::MDL,
+    pub RequestorMode: i8,
+    pub NestingLevel: u32,
+}
+
 /// `CACHE_UNINITIALIZE_EVENT`: what `CcUninitializeCacheMap` signals once
 /// the file's shared cache map is deleted.
 #[repr(C)]
@@ -90,6 +111,11 @@ const _: () = {
     assert!(size_of::<CC_FILE_SIZES>() == 0x18);
     assert!(offset_of!(CC_FILE_SIZES, FileSize) == 0x08);
     assert!(offset_of!(CC_FILE_SIZES, ValidDataLength) == 0x10);
+    assert!(size_of::<CC_ASYNC_READ_CONTEXT>() == 0x20);
+    assert!(offset_of!(CC_ASYNC_READ_CONTEXT, Context) == 0x08);
+    assert!(offset_of!(CC_ASYNC_READ_CONTEXT, Mdl) == 0x10);
+    assert!(offset_of!(CC_ASYNC_READ_CONTEXT, RequestorMode) == 0x18);
+    assert!(offset_of!(CC_ASYNC_READ_CONTEXT, NestingLevel) == 0x1C);
     assert!(size_of::<CACHE_MANAGER_CALLBACKS>() == 0x20);
     assert!(offset_of!(CACHE_MANAGER_CALLBACKS, ReleaseFromLazyWrite) == 0x08);
     assert!(offset_of!(CACHE_MANAGER_CALLBACKS, AcquireForReadAhead) == 0x10);

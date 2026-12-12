@@ -1,0 +1,7 @@
+# The object that stands in for a section or a wait completion packet
+# in a wait is not signaled: the wait times out where Windows succeeds.
+scenario: x86_64
+fails: ob.wait-handles.types
+file: kernel/object/event.rs
+replace:         let event = DEFAULT_OBJECT.get_or_init(crate::kcore::EventKind::Notification, true);
+with:         let event = DEFAULT_OBJECT.get_or_init(crate::kcore::EventKind::Notification, false);

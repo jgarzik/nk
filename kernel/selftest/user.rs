@@ -5172,7 +5172,7 @@ fn run_lowmem(r: &mut Report, _info: &BootInfo) {
         }
     };
 
-    // Map 72 MiB (18,432 pages) in a 96 MiB VM — strictly larger than usable RAM!
+    // Map 72 MiB (18,432 pages) in a 100 MiB VM — strictly larger than usable RAM!
     const VIEW_PAGES: usize = 18 * 1024;
     const VIEW_BYTES: usize = VIEW_PAGES * memory::PAGE_SIZE;
 

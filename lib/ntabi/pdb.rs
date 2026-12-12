@@ -1384,6 +1384,22 @@ fn object_types_match_the_kernel() {
         WaitObjectFlagOffset,
         WaitObjectPointerOffset
     );
+    for (name, flag) in [
+        ("SecurityRequired", OB_TYPE_SECURITY_REQUIRED),
+        ("MaintainHandleCount", OB_TYPE_MAINTAIN_HANDLE_COUNT),
+    ] {
+        let member = init.member(name).expect(name);
+        assert_eq!(
+            member.offset as usize,
+            offset_of!(OBJECT_TYPE_INITIALIZER, ObjectTypeFlags),
+            "{name}"
+        );
+        assert_eq!(
+            member.bits,
+            Some((flag.trailing_zeros() as u8, 1)),
+            "{name}"
+        );
+    }
     assert_eq!(
         size_of::<GENERIC_MAPPING>(),
         types

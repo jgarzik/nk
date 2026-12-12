@@ -31,6 +31,12 @@ use nk_object::handles::{Attributes, HandleError, Handles, Mode};
 /// table, they name whichever thread uses them and its process.
 const CURRENT_THREAD: u64 = (-2i64).cast_unsigned();
 const CURRENT_PROCESS: u64 = (-1i64).cast_unsigned();
+
+/// Whether `handle` is one of the two values that stand for the caller's
+/// own process and thread instead of naming an entry in a handle table.
+pub(super) fn stands_for_caller(handle: u64) -> bool {
+    matches!(handle, CURRENT_PROCESS | CURRENT_THREAD)
+}
 /// What they are good for: everything (`THREAD_ALL_ACCESS`,
 /// `PROCESS_ALL_ACCESS`).
 const ALL_ACCESS: u32 = 0x001F_FFFF;
@@ -817,7 +823,7 @@ impl PendingHandle {
         let target = if kernel { None } else { target };
         let handle_table = Self::resolve_table(&target, kernel).ok_or(STATUS_INVALID_HANDLE)?;
         let ty = obj.object_type();
-        let mut granted = ty.resolve_access(access);
+        let mut granted = ty.handle_access(access);
         if handle_table.0.read().closed {
             return Err(STATUS_PROCESS_IS_TERMINATING);
         }
@@ -1147,7 +1153,7 @@ pub(in crate::object) unsafe fn open_in_at(
     // SAFETY: `target` keeps `process` and its `ObjectTable` alive.
     let handle_table = unsafe { process_table(target.as_ptr()) }.ok_or(STATUS_INVALID_HANDLE)?;
     let ty = owned_obj.object_type();
-    let mut granted = ty.resolve_access(access);
+    let mut granted = ty.handle_access(access);
     if handle_table.0.read().closed {
         return Err(STATUS_PROCESS_IS_TERMINATING);
     }
@@ -1558,6 +1564,12 @@ pub(crate) unsafe fn close_in(
     handle: u64,
     rq: &Requestor<'_>,
 ) -> NTSTATUS {
+    // The handles that stand for the caller's own process, thread and
+    // tokens (-1 to -6) are in no table. Windows tells a user-mode
+    // caller that closes one that it has succeeded.
+    if rq.is_user() && (1..=6).contains(&handle.wrapping_neg()) {
+        return STATUS_SUCCESS;
+    }
     let (handle_table, owner_proc) = if handle & nk_ntabi::ob::KERNEL_HANDLE
         == nk_ntabi::ob::KERNEL_HANDLE
         || process.is_null()

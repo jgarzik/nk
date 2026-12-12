@@ -132,11 +132,15 @@ unsafe impl object::WeakGuarded<QueueState> for crate::executive::tp::WorkerFact
 /// Body of an `IO_COMPLETION_TYPE` object.
 #[repr(C)]
 pub(crate) struct IoCompletion {
-    /// Signaled whenever `queue` is non-empty (`NotificationEvent`).
+    /// Signaled whenever `queue` is non-empty (`NotificationEvent`). First
+    /// in the body: it is what a wait on a handle to the port waits on
+    /// (`object::event::waitable_dispatcher`).
     ready: object::Opaque<KEVENT>,
     queue: SpinLock<QueueState>,
     concurrency: u32,
 }
+
+const _: () = assert!(core::mem::offset_of!(IoCompletion, ready) == 0);
 
 // SAFETY: `IO_COMPLETION_TYPE` bodies are `IoCompletion` initialized before publication.
 unsafe impl object::TypedBody for IoCompletion {
@@ -268,13 +272,39 @@ impl IoCompletion {
             unsafe { wf.upgrade(q.witness()) }
         });
         drop(q);
-        // Signal waiters outside `queue` lock (ObjectLock is taken outside ranked locks).
-        // SAFETY: `self.ready` is an initialized `KEVENT` inside `self`.
-        unsafe { wait::set_event_raw(self.ready.as_ptr(), 0) };
+        self.sync_ready();
         if let Some(wf) = wf_ref {
             crate::executive::tp::on_iocp_packet(wf);
         }
         STATUS_SUCCESS
+    }
+
+    /// Make `ready` say whether a packet is queued. Called after every
+    /// change to `queue`, outside its lock: the dispatcher lock the event
+    /// takes is outside the ranked locks, so the event cannot be written
+    /// while `queue` is held.
+    ///
+    /// The event is written from one reading of the queue, and the queue
+    /// read again. If it changed in between, the event is written again.
+    /// Whichever caller writes the event last has then seen the queue
+    /// agree with what it wrote, and a later change brings its own call:
+    /// the event is not left signaled over an empty queue, where a wait on
+    /// the port's handle would be satisfied for ever, nor clear over a
+    /// packet.
+    fn sync_ready(&self) {
+        loop {
+            let queued = !self.queue.lock().packets.is_empty();
+            if queued {
+                // SAFETY: `self.ready` is an initialized `KEVENT` inside `self`.
+                unsafe { wait::set_event_raw(self.ready.as_ptr(), 0) };
+            } else {
+                // SAFETY: as above.
+                unsafe { wait::clear_event_raw(self.ready.as_ptr()) };
+            }
+            if self.queue.lock().packets.is_empty() != queued {
+                break;
+            }
+        }
     }
 
     /// Current queue depth of `self`.
@@ -314,13 +344,7 @@ impl IoCompletion {
         let became_empty = q.packets.is_empty();
         drop(q);
         if became_empty {
-            // Clear `ready` only if still empty to avoid lost wakeups.
-            // SAFETY: `self.ready` is a live `KEVENT`.
-            unsafe { wait::clear_event_raw(self.ready.as_ptr()) };
-            if !self.queue.lock().packets.is_empty() {
-                // SAFETY: `self.ready` is a live `KEVENT`.
-                unsafe { wait::set_event_raw(self.ready.as_ptr(), 0) };
-            }
+            self.sync_ready();
         }
         seh::for_each_drop_on_unwind(minis.into_iter(), |mp| {
             // SAFETY: `mp` came from `post_with_mini` and is finished outside the queue lock.
@@ -338,9 +362,9 @@ impl IoCompletion {
         timeout: Option<i64>,
         alertable: bool,
         mode: crate::syscall::capture::PreviousMode,
-    ) -> Result<usize, NTSTATUS> {
+    ) -> Result<Removed, NtError> {
         if out.is_empty() {
-            return Err(STATUS_INVALID_PARAMETER);
+            return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
         }
         let deadline = timeout.map(|due| {
             if due == 0 {
@@ -352,20 +376,31 @@ impl IoCompletion {
         loop {
             let popped = self.try_pop(out);
             if popped > 0 {
-                return Ok(popped);
+                return Ok(Removed::Packets(popped));
             }
             if deadline == Some(0) {
-                return Err(STATUS_TIMEOUT);
+                return Ok(Removed::Unsatisfied(NtSuccess::TIMEOUT));
             }
             // SAFETY: `self.ready` is a live `KEVENT`.
             let st = unsafe {
                 wait::wait_as(Some(self.ready_event()), deadline, mode, alertable) as NTSTATUS
             };
-            if st != STATUS_SUCCESS {
-                return Err(st);
+            match NtSuccess::from_status(st)? {
+                NtSuccess::SUCCESS => {}
+                ended => return Ok(Removed::Unsatisfied(ended)),
             }
         }
     }
+}
+
+/// How [`IoCompletion::remove_ex`] ended.
+pub(crate) enum Removed {
+    /// With this many packets.
+    Packets(usize),
+    /// Without one: the time ran out, or an alert or a user APC ended the
+    /// wait. The service returns this status, which is not an error:
+    /// `GetQueuedCompletionStatusEx` tells a time-out from a failure by it.
+    Unsatisfied(NtSuccess),
 }
 
 /// [`NtCreateIoCompletion`](https://learn.microsoft.com/en-us/windows/win32/devnotes/ntcreateiocompletion).
@@ -543,7 +578,11 @@ pub(crate) fn remove_io_completion(
     let timeout_val = timeout.read_opt()?;
     let held = handle::lookup::<IoCompletion, IoCompletionModifyState>(io_completion_handle, rq)?;
     let mut entry = [FileIoCompletionInformation::ZERO];
-    held.remove_ex(&mut entry, timeout_val, false, rq.mode())?;
+    if let Removed::Unsatisfied(ended) =
+        held.remove_ex(&mut entry, timeout_val, false, rq.mode())?
+    {
+        return Ok(ended);
+    }
     key_context.write(entry[0].key_context)?;
     apc_context.write(entry[0].apc_context)?;
     io_status_block.write_iosb(IO_STATUS_BLOCK {
@@ -570,12 +609,19 @@ pub(crate) fn remove_io_completion_ex(
     let timeout_val = timeout.read_opt()?;
     let held = handle::lookup::<IoCompletion, IoCompletionModifyState>(io_completion_handle, rq)?;
     let mut entries = [FileIoCompletionInformation::ZERO; 64];
-    let n = held.remove_ex(
+    let n = match held.remove_ex(
         &mut entries[..capped],
         timeout_val,
         alertable != 0,
         rq.mode(),
-    )?;
+    )? {
+        Removed::Packets(n) => n,
+        Removed::Unsatisfied(ended) => {
+            // Windows 10 counts one entry when the wait ends without one.
+            num_entries_removed.write(1)?;
+            return Ok(ended);
+        }
+    };
     let src = FileIoCompletionInformation::as_bytes_slice(&entries[..n]);
     io_completion_information.copy_from_slice(src)?;
     #[expect(

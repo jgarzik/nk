@@ -17,6 +17,7 @@ pub(super) static GROUP: Group = Group {
         "se.device",
         "se.token",
         "se.capture-user-address",
+        "se.capture-user-mode",
     ],
     run,
     manual: false,
@@ -33,27 +34,53 @@ fn empty_acl(room: usize) -> Vec<u8> {
     acl
 }
 
+/// A descriptor written to a page mapped at a user-mode address. Dropping
+/// it unmaps the page, then frees its frame.
+struct UserDescriptor {
+    /// The descriptor's bytes.
+    want: Vec<u8>,
+    /// Where they are.
+    ptr: *mut c_void,
+    _mapping: crate::memory::map::KernelMapping,
+    _frame: crate::memory::OwnedFrame,
+}
+
+impl UserDescriptor {
+    fn new() -> Result<Self, &'static str> {
+        const VA: u64 =
+            crate::memory::user::USER_PROBE_ADDRESS - 6 * crate::memory::PAGE_SIZE as u64;
+        let want = nk_security::sddl::parse("O:SYD:(A;;GA;;;WD)").map_err(|_| "SDDL")?;
+        let frame = crate::memory::OwnedFrame::alloc().ok_or("no frame")?;
+        let mapping = crate::memory::map::KernelMapping::map_fixed_at(
+            VA,
+            frame.pa(),
+            1,
+            nk_memory::pt::Prot::USER_RW,
+        )
+        .map_err(|_| "cannot map a user page")?;
+        let range =
+            crate::memory::user::UserRange::from_allocation(VA, want.len()).ok_or("range")?;
+        crate::memory::user::copy_to_user(range, &want).map_err(|_| "cannot write the page")?;
+        Ok(Self {
+            want,
+            ptr: core::ptr::with_exposed_provenance_mut::<c_void>(VA as usize),
+            _mapping: mapping,
+            _frame: frame,
+        })
+    }
+}
+
 /// A kernel-mode caller may hand over a descriptor at a user-mode address
 /// (win32k creates window stations with the descriptor its caller passed,
 /// already probed, and `KernelMode` as the probe mode). Windows reads it
 /// in place; NK copies it with the fault-safe user copy, and the copy is
 /// the descriptor written there.
 fn capture_user_address() -> Result<(), &'static str> {
-    const VA: u64 = crate::memory::user::USER_PROBE_ADDRESS - 6 * crate::memory::PAGE_SIZE as u64;
-    let want = nk_security::sddl::parse("O:SYD:(A;;GA;;;WD)").map_err(|_| "SDDL")?;
-    let frame = crate::memory::OwnedFrame::alloc().ok_or("no frame")?;
-    let mapping = crate::memory::map::KernelMapping::map_fixed_at(
-        VA,
-        frame.pa(),
-        1,
-        nk_memory::pt::Prot::USER_RW,
-    )
-    .map_err(|_| "cannot map a user page")?;
-    let range = crate::memory::user::UserRange::from_allocation(VA, want.len()).ok_or("range")?;
-    crate::memory::user::copy_to_user(range, &want).map_err(|_| "cannot write the page")?;
+    let user = UserDescriptor::new()?;
+    let (want, ptr) = (user.want.clone(), user.ptr);
     // SAFETY: `Requestor::kernel` names a kernel-mode caller.
     let rq = unsafe { crate::syscall::capture::Requestor::kernel() };
-    let ptr = core::ptr::with_exposed_provenance::<core::ffi::c_void>(VA as usize);
+    let ptr = ptr.cast_const();
     // SAFETY: `ptr` is a mapped, readable user page holding a descriptor.
     let captured = unsafe { crate::security::capture_sd(ptr, &rq) };
     // The exports that take a driver's descriptor copy it the same way;
@@ -65,8 +92,7 @@ fn capture_user_address() -> Result<(), &'static str> {
             nk_security::OWNER_SECURITY_INFORMATION,
         )
     };
-    drop(mapping);
-    drop(frame);
+    drop(user);
     let owner_only = owner_only.map_err(|_| "the owner was refused")?;
     if owner_only.parts().owner().is_none() || owner_only.parts().dacl().is_some() {
         return Err("selecting the owner did not give the owner alone");
@@ -79,6 +105,86 @@ fn capture_user_address() -> Result<(), &'static str> {
         .map_err(|_| "cannot rebuild")?;
     if got != want {
         return Err("the captured descriptor differs");
+    }
+    Ok(())
+}
+
+/// A user-mode requestor's descriptor is always captured, forced or not:
+/// what `SeCaptureSecurityDescriptor` gives back is the kernel's own copy
+/// in the pool, and `SeReleaseSecurityDescriptor` with the same mode frees
+/// it. (win32k's window station path captures for `UserMode` without
+/// forcing and releases the same way; handed its caller's pointer back, the
+/// release frees a user address.)
+fn capture_user_mode() -> Result<(), &'static str> {
+    use nk_ntabi::io::USER_MODE;
+    let user = UserDescriptor::new()?;
+    let ptr = user.ptr;
+
+    let before = pool::usage().blocks;
+    let mut captured: *mut c_void = core::ptr::null_mut();
+    // SAFETY: `ptr` is a mapped user page holding a descriptor; `captured` is writable.
+    let status = unsafe { SeCaptureSecurityDescriptor(ptr, USER_MODE, 1, 0, &raw mut captured) };
+    let copied = if status != 0 {
+        Err("a user-mode requestor's descriptor was refused")
+    } else if captured.is_null() || captured == ptr {
+        Err("a user-mode requestor's descriptor was handed back uncaptured")
+    } else if pool::usage().blocks != before + 1 {
+        Err("the capture is not one pool block")
+    } else {
+        // SAFETY: a successful capture is a self-relative copy at least as
+        // long as the descriptor it copied.
+        let copy = unsafe { core::slice::from_raw_parts(captured.cast::<u8>(), user.want.len()) };
+        if copy == &user.want[..] {
+            Ok(())
+        } else {
+            Err("the captured descriptor differs")
+        }
+    };
+    if copied.is_ok() {
+        // SAFETY: `captured` came from the capture above, with this mode and no force.
+        unsafe { SeReleaseSecurityDescriptor(captured, USER_MODE, 0) };
+    }
+    let left = pool::usage().blocks;
+    drop(user);
+    copied?;
+    if left != before {
+        return Err("releasing the capture left its block behind");
+    }
+    let before = pool::usage().blocks;
+
+    // Nothing is mapped there now: the read faults, and the fault is the
+    // status. A kernel address fails the probe.
+    let mut none = core::ptr::dangling_mut::<c_void>();
+    // SAFETY: a user-mode requestor's pointer is probed and read fault-safely.
+    let unmapped = unsafe { SeCaptureSecurityDescriptor(ptr, USER_MODE, 1, 0, &raw mut none) };
+    if unmapped as u32 != 0xC000_0005 {
+        return Err("an unmapped user descriptor did not give STATUS_ACCESS_VIOLATION");
+    }
+    let mut kernel_sd = [0u8; 20];
+    kernel_sd[0] = 1;
+    // SAFETY: as above; the address is the kernel's and must be refused unread.
+    let probed = unsafe {
+        SeCaptureSecurityDescriptor(
+            kernel_sd.as_mut_ptr().cast(),
+            USER_MODE,
+            1,
+            0,
+            &raw mut none,
+        )
+    };
+    if probed as u32 != 0xC000_0005 {
+        return Err("a user-mode requestor's kernel address was not refused");
+    }
+    if pool::usage().blocks != before {
+        return Err("a refused capture left a block behind");
+    }
+    // No descriptor is not an error for either mode.
+    // SAFETY: `none` is writable.
+    if unsafe { SeCaptureSecurityDescriptor(core::ptr::null_mut(), USER_MODE, 1, 0, &raw mut none) }
+        != 0
+        || !none.is_null()
+    {
+        return Err("capturing no descriptor did not give none");
     }
     Ok(())
 }
@@ -155,7 +261,7 @@ fn well_known() -> Result<(), &'static str> {
         {
             return Err("SeReportSecurityEventWithSubCategory validation failed");
         }
-        audit::SeAuditFipsCryptoSelftests(1);
+        audit::SeAuditFipsCryptoSelftests(1, 0);
         let mut gen_close = 1u8;
         audit::SeOpenObjectAuditAlarm(
             core::ptr::null(),
@@ -688,6 +794,7 @@ fn run(r: &mut Report, _: &BootInfo) {
     r.check("se.device", device);
     r.check("se.token", token::token_test);
     r.check("se.capture-user-address", capture_user_address);
+    r.check("se.capture-user-mode", capture_user_mode);
 }
 
 /// This file's test groups, in the order they run.

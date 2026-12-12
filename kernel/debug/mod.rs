@@ -1,5 +1,6 @@
 //! Diagnostics: the multi-sink console hub (UART + GOP framebuffer) and the panic path.
 
+pub(crate) mod calltrace;
 pub(crate) mod console;
 pub(crate) mod debugger;
 pub(crate) mod fbcon;
@@ -72,11 +73,18 @@ pub(crate) fn console_init(info: &BootInfo) {
     if traced("token") {
         mask |= TRACE_FLAG_TOKEN;
     }
+    if traced("zw") {
+        mask |= TRACE_FLAG_ZW;
+    }
+    if traced("lock") {
+        mask |= TRACE_FLAG_LOCK;
+    }
     TRACE_MASK.store(mask, Ordering::Relaxed);
     if info.option("dbgprint") == Some("1") || traced("dbgprint") {
         crate::rtl::print::enable_debug_print_all();
     }
     DBGPRINT_USER.store(info.option("dbgprint") == Some("user"), Ordering::Relaxed);
+    calltrace::init(info);
 }
 
 /// Enable user-mode `DbgPrintEx` (`NtQueryDebugFilterState` + `INT 2Dh`)
@@ -91,8 +99,11 @@ pub(crate) fn dbgprint_user() -> bool {
 
 const TRACE_FLAG_MISS: u32 = 1 << 0;
 const TRACE_FLAG_TOKEN: u32 = 1 << 1;
+const TRACE_FLAG_ZW: u32 = 1 << 2;
+const TRACE_FLAG_LOCK: u32 = 1 << 3;
 
-/// Opt-in trace bitmask (`trace=miss`, `trace=token`).
+/// Opt-in trace bitmask (`trace=miss`, `trace=token`, `trace=zw`,
+/// `trace=lock`).
 // ATOMIC(stat): boot command-line trace diagnostic bitmask
 static TRACE_MASK: AtomicU32 = AtomicU32::new(0);
 
@@ -106,6 +117,20 @@ pub(crate) fn trace_miss() -> bool {
 #[allow(dead_code)]
 pub(crate) fn trace_token() -> bool {
     (TRACE_MASK.load(Ordering::Relaxed) & TRACE_FLAG_TOKEN) != 0
+}
+
+/// Whether a `Zw*` service that a driver called and that failed is logged
+/// (`trace=zw`): a driver that stops the system over a failed call names
+/// neither the call nor its status.
+pub(crate) fn trace_zw() -> bool {
+    (TRACE_MASK.load(Ordering::Relaxed) & TRACE_FLAG_ZW) != 0
+}
+
+/// Whether a thread that waits long for an executive resource says who
+/// owns it (`trace=lock`): a thread stuck in a driver behind a lock names
+/// the thread to look at next.
+pub(crate) fn trace_lock() -> bool {
+    (TRACE_MASK.load(Ordering::Relaxed) & TRACE_FLAG_LOCK) != 0
 }
 
 /// The command line asked (`trace=svc`) for a line in the log for every
@@ -336,6 +361,20 @@ fn print_panic_uart(args: fmt::Arguments<'_>) {
     }
 }
 
+/// The line of a stop's report that says whose thread stopped the system:
+/// the log's `ps-new:` lines name the process. Zeros before the processor
+/// has a thread. The ids are read as the line is written, so the line
+/// that says why is out before the thread is looked at.
+struct StoppingThread;
+
+impl fmt::Display for StoppingThread {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let pid = crate::process::process::current_pid();
+        let tid = crate::process::process::current_tid();
+        writeln!(f, "THREAD: pid={pid} tid={tid}")
+    }
+}
+
 /// Print on the way to stopping the system: the error may have struck
 /// while printing, so the console is taken anyway.
 ///
@@ -476,7 +515,7 @@ fn stop(data: Option<[usize; 5]>, why: fmt::Arguments<'_>) -> ! {
         // `STOPPED_MASK` (Acquire-synchronized with `note_stopped`).
         unsafe { CONSOLE.force_lock() }.on_bugcheck_forced();
         // SAFETY: peer CPUs settled; forced console output is exclusive to this CPU.
-        unsafe { print_forced(format_args!("\nBUGCHECK: {why}\n")) };
+        unsafe { print_forced(format_args!("\nBUGCHECK: {why}\n{StoppingThread}")) };
         // SAFETY: peer CPUs settled; dumping fatal stack on stopping CPU.
         unsafe { dump_fatal_stack() };
         // SAFETY: peer CPUs settled; invoking registered bugcheck callbacks.
@@ -531,22 +570,35 @@ pub(crate) fn dump_stack_trace(prefix: &str) {
     }
 }
 
-/// Print up to 10 resolved return addresses (`image+0xRVA`) scanned from the
-/// stopping processor's current stack page. Never faults and avoids printing
-/// the word "BUGCHECK" so negative test judges match only the stop line.
+/// Print the words on the stopping processor's stack that point into a
+/// loaded image (`image+0xRVA`), from where it is now to the top of the
+/// stack it is on: the return addresses of the stop, of the fault that
+/// led to it, and of everything that was running beneath, among words
+/// that are older calls' leftovers. Whoever reads the line tells the two
+/// apart with the images' symbols. On a stack that is
+/// not the running thread's (an interrupt stack) it reads the current
+/// page only. Never faults and avoids printing the word "BUGCHECK" so
+/// negative test judges match only the stop line.
 ///
 /// # Safety
 /// Caller must be the sole stopping processor in [`stop`].
 unsafe fn dump_fatal_stack() {
+    /// What a deep stack holds: the fault that matters can be at the far
+    /// end of it, under every frame of reporting it.
+    const MOST: usize = 512;
     let sp = arch::stack_pointer();
     let start = (sp + 7) & !7;
-    // Stay strictly within the current 4 KiB page so we cannot trigger a
-    // secondary fault on an unmapped guard page.
-    let end = (start & !0xFFF).saturating_add(0x1000);
+    // A thread's stack is mapped from its base to its top. Off one, stay
+    // within the current 4 KiB page so the scan cannot fault on an
+    // unmapped guard page.
+    let end = match crate::kcore::unwind::stack_holding(start as u64) {
+        Some(stack) => crate::rt::usize_from_u64(stack.top),
+        None => (start & !0xFFF).saturating_add(0x1000),
+    };
     let mut printed = 0usize;
     let mut p = start;
-    while p + 8 <= end && printed < 10 {
-        // SAFETY: `p` is 8-byte aligned within the live current stack page, and
+    while p + 8 <= end && printed < MOST {
+        // SAFETY: `p` is 8-byte aligned within the live stack, below its top, and
         // per caller contract all other CPUs are stopped.
         let word = unsafe { (p as *const u64).read_volatile() };
         if word >= 0xFFFF_8000_0000_0000

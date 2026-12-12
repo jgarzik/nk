@@ -313,6 +313,14 @@ pub struct OBJECT_TYPE_INITIALIZER {
     pub WaitObjectPointerOffset: u16,
 }
 
+/// `OBJECT_TYPE_INITIALIZER.ObjectTypeFlags` (the kernel's public symbols
+/// name each bit): an object of the type always has a security
+/// descriptor, named or not.
+pub const OB_TYPE_SECURITY_REQUIRED: u16 = 0x0008;
+/// `ObjectTypeFlags`: the type counts the handles each process has to
+/// one of its objects.
+pub const OB_TYPE_MAINTAIN_HANDLE_COUNT: u16 = 0x0010;
+
 /// `OBJECT_TYPE`: a kind of object. A driver holds its address (the
 /// value of `*ExEventObjectType`).
 #[repr(C)]

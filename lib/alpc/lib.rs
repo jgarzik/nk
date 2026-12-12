@@ -28,8 +28,8 @@ extern crate alloc;
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 use nk_ntabi::alpc::{
-    LPC_CANCELED, LPC_CONNECTION_REPLY, LPC_CONNECTION_REQUEST, LPC_DATAGRAM, LPC_PORT_CLOSED,
-    LPC_REPLY, LPC_REQUEST,
+    LPC_CANCELED, LPC_CONNECTION_REPLY, LPC_CONNECTION_REQUEST, LPC_CONTINUATION_REQUIRED,
+    LPC_DATAGRAM, LPC_KERNELMODE_MESSAGE, LPC_PORT_CLOSED, LPC_REPLY, LPC_REQUEST,
 };
 
 /// Unique non-zero identifier for an ALPC port inside the [`Engine`].
@@ -141,6 +141,8 @@ pub enum AlpcError {
     NotFound,
     NoMemory,
     QuotaExceeded,
+    /// The port has a completion port already.
+    AlreadySet,
 }
 
 /// Per-port state inside [`Engine`].
@@ -378,6 +380,17 @@ impl<P: Default, S: Default, W, H, I: Clone, C: Clone> Engine<P, S, W, H, I, C> 
         }
     }
 
+    /// Mark a queued message as sent by a kernel-mode caller: its receiver
+    /// sees `LPC_KERNELMODE_MESSAGE` in the message's type, which is how a
+    /// Windows server tells a driver's request from a process's.
+    pub fn mark_kernel_mode(&mut self, port_id: PortId, id: MessageId) {
+        if let Some(p) = self.port_mut(port_id)
+            && let Some(m) = p.inbox.iter_mut().rev().find(|m| m.id == id)
+        {
+            m.msg_type |= LPC_KERNELMODE_MESSAGE;
+        }
+    }
+
     /// Whether `port_id` has been marked disconnected.
     pub fn is_disconnected(&self, port_id: PortId) -> bool {
         self.port(port_id).is_none_or(|p| p.disconnected)
@@ -437,16 +450,22 @@ impl<P: Default, S: Default, W, H, I: Clone, C: Clone> Engine<P, S, W, H, I, C> 
     }
 
     /// Associate an I/O completion port with `port_id`
-    /// (`AlpcAssociateCompletionPortInformation`), returning any previous
-    /// association so the caller can drop it outside the engine lock.
-    /// `iocp` is only consumed on `Ok`.
+    /// (`AlpcAssociateCompletionPortInformation`). A port has one for
+    /// life: a port that has one refuses another with
+    /// [`AlpcError::AlreadySet`]. `iocp` is only consumed on `Ok`, so the
+    /// caller drops a refused one outside the engine lock.
     pub fn associate_iocp(
         &mut self,
         port_id: PortId,
         iocp: &mut Option<I>,
-    ) -> Result<Option<I>, AlpcError> {
+    ) -> Result<(), AlpcError> {
         let p = self.port_mut(port_id).ok_or(AlpcError::InvalidPort)?;
-        Ok(core::mem::replace(&mut p.iocp, iocp.take()))
+        let has_one = p.iocp.is_some();
+        if has_one {
+            return Err(AlpcError::AlreadySet);
+        }
+        p.iocp = iocp.take();
+        Ok(())
     }
 
     /// Borrow the IOCP target currently associated with `port_id`.
@@ -490,6 +509,14 @@ impl<P: Default, S: Default, W, H, I: Clone, C: Clone> Engine<P, S, W, H, I, C> 
     /// Number of queued messages currently sitting in `port_id`'s inbox.
     pub fn inbox_len(&self, port_id: PortId) -> usize {
         self.port(port_id).map_or(0, |p| p.inbox.len())
+    }
+
+    /// How many messages have ever been queued to `port_id`, modulo 2^32.
+    /// A message put back by [`Engine::requeue_front`] is not counted again.
+    /// The kernel releases a waitable port's semaphore by the difference
+    /// between two readings.
+    pub fn arrivals(&self, port_id: PortId) -> u32 {
+        self.port(port_id).map_or(0, |p| p.sequence_no)
     }
 
     /// Initiate a client connection to `conn_port` (`NtAlpcConnectPort(Ex)` /
@@ -1054,8 +1081,14 @@ impl<P: Default, S: Default, W, H, I: Clone, C: Clone> Engine<P, S, W, H, I, C> 
         }
     }
 
-    /// Send a new request or datagram from `sender_port` to its peer (or to the
-    /// listening connection port if sent from a `ClientComm`).
+    /// Send a new request or datagram from `sender_port`: a client's port
+    /// sends to the connection port it is connected to, a server's
+    /// communication port to its client, and a connection port to itself.
+    /// The last is what Windows 10 does for a port made by
+    /// `NtAlpcCreatePort`, with clients or without, from user mode and
+    /// from kernel mode: the owner finds the message in its own queue
+    /// (CoreMessaging wakes its receive loop so, and `win32kfull` asks
+    /// `csrss.exe` for threads through `CsrApiPort`).
     ///
     /// When `expects_reply` is true, registers a pending reply slot with
     /// `waiter` and returns its assigned [`MessageId`]. `handle`, `waiter`, and
@@ -1077,81 +1110,6 @@ impl<P: Default, S: Default, W, H, I: Clone, C: Clone> Engine<P, S, W, H, I, C> 
         max_impersonation: u32,
         sender: &mut S,
     ) -> Result<(MessageId, Wake<W, I, C>), AlpcError> {
-        self.send_message_inner(
-            sender_port,
-            msg_type,
-            data_info_offset,
-            client_pid,
-            client_tid,
-            message_context,
-            payload,
-            view,
-            handle,
-            expects_reply,
-            waiter,
-            max_impersonation,
-            sender,
-            false,
-        )
-    }
-
-    /// Kernel-mode `send_message`: also permits sending directly to a
-    /// [`PortRole::Connection`] port (as `win32kfull` does via
-    /// `LpcSendWaitReceivePort(CsrApiPort, ...)` to request system threads
-    /// from `csrss.exe`).
-    #[allow(clippy::too_many_arguments)]
-    pub fn send_message_kernel(
-        &mut self,
-        sender_port: PortId,
-        msg_type: u16,
-        data_info_offset: u16,
-        client_pid: usize,
-        client_tid: usize,
-        message_context: usize,
-        payload: Vec<u8>,
-        view: Option<ViewTransfer>,
-        handle: &mut Option<H>,
-        expects_reply: bool,
-        waiter: &mut Option<W>,
-        max_impersonation: u32,
-        sender: &mut S,
-    ) -> Result<(MessageId, Wake<W, I, C>), AlpcError> {
-        self.send_message_inner(
-            sender_port,
-            msg_type,
-            data_info_offset,
-            client_pid,
-            client_tid,
-            message_context,
-            payload,
-            view,
-            handle,
-            expects_reply,
-            waiter,
-            max_impersonation,
-            sender,
-            true,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn send_message_inner(
-        &mut self,
-        sender_port: PortId,
-        msg_type: u16,
-        data_info_offset: u16,
-        client_pid: usize,
-        client_tid: usize,
-        message_context: usize,
-        payload: Vec<u8>,
-        view: Option<ViewTransfer>,
-        handle: &mut Option<H>,
-        expects_reply: bool,
-        waiter: &mut Option<W>,
-        max_impersonation: u32,
-        sender: &mut S,
-        allow_connection_send: bool,
-    ) -> Result<(MessageId, Wake<W, I, C>), AlpcError> {
         let (dest_port, port_context, max_len, sender_imp) = {
             let p = self.port(sender_port).ok_or(AlpcError::InvalidPort)?;
             if p.disconnected {
@@ -1171,10 +1129,7 @@ impl<P: Default, S: Default, W, H, I: Clone, C: Clone> Engine<P, S, W, H, I, C> 
                 PortRole::ServerComm { peer, .. } => {
                     (peer, 0, p.max_message_len, p.impersonation_level)
                 }
-                PortRole::Connection if allow_connection_send => {
-                    (sender_port, 0, p.max_message_len, p.impersonation_level)
-                }
-                PortRole::Connection => return Err(AlpcError::InvalidPort),
+                PortRole::Connection => (sender_port, 0, p.max_message_len, p.impersonation_level),
             }
         };
 
@@ -1769,6 +1724,30 @@ impl<P: Default, S: Default, W, H, I: Clone, C: Clone> Engine<P, S, W, H, I, C> 
     }
 }
 
+/// The bits of a message's `Type` that are its user-mode sender's to set,
+/// as Windows 10 was measured to hand them on: `LPC_NO_IMPERSONATE` and
+/// the low four bits of the high byte.
+const SENDER_TYPE_BITS: u16 = 0x4F00;
+
+/// The `Type` a receiver is handed for a message a user-mode caller sent,
+/// which wrote `written` there: a request when the send `expects_reply`,
+/// a datagram otherwise, with the bits that are the sender's to set.
+///
+/// The kinds other than these two are the kernel's to send (a port
+/// closed, a client died, a connection request), and
+/// `LPC_KERNELMODE_MESSAGE` says a driver sent the message; servers act
+/// on both without looking further, so neither is taken from the sender.
+/// Windows sets `LPC_CONTINUATION_REQUIRED` on a request itself; here a
+/// request has it when its sender wrote it.
+pub const fn user_message_type(written: u16, expects_reply: bool) -> u16 {
+    let senders = written & SENDER_TYPE_BITS;
+    if expects_reply {
+        LPC_REQUEST | senders | (written & LPC_CONTINUATION_REQUIRED)
+    } else {
+        LPC_DATAGRAM | senders
+    }
+}
+
 /// Keep `LPC_CANCELED` and `LPC_CONNECTION_REPLY` referenced for completeness.
 pub const _USED_CONSTS: (u16, u16) = (LPC_CANCELED, LPC_CONNECTION_REPLY);
 
@@ -1778,6 +1757,96 @@ mod tests {
     use alloc::vec;
 
     type TestEngine = Engine<(), (), usize>;
+
+    #[test]
+    fn a_marked_connection_request_reaches_the_server_as_the_kernels() {
+        let mut eng = TestEngine::new();
+        let conn = eng.create_connection_port(0, 4096).unwrap();
+        let ask = |eng: &mut TestEngine, pid| {
+            eng.begin_connect(
+                conn,
+                pid,
+                pid + 4,
+                Vec::new(),
+                None,
+                &mut None,
+                0,
+                4096,
+                SECURITY_IMPERSONATION,
+                &mut (),
+            )
+            .unwrap()
+        };
+        let (_, from_process, _) = ask(&mut eng, 100);
+        let (_, from_driver, _) = ask(&mut eng, 4);
+        eng.mark_kernel_mode(conn, from_driver);
+        // A message that is not on the port marks nothing.
+        eng.mark_kernel_mode(conn, MessageId(0xFFFF));
+
+        let first = eng.try_receive(conn).unwrap().unwrap();
+        assert_eq!(first.id, from_process);
+        assert_eq!(first.msg_type, LPC_CONNECTION_REQUEST);
+        let second = eng.try_receive(conn).unwrap().unwrap();
+        assert_eq!(second.id, from_driver);
+        assert_eq!(
+            second.msg_type,
+            LPC_CONNECTION_REQUEST | LPC_KERNELMODE_MESSAGE
+        );
+        // The mark does not hide the request from the accept that names it.
+        let (server, _) = eng
+            .accept_connect(conn, from_driver, true, 0, Vec::new(), None, 0, 4096)
+            .unwrap();
+        assert!(server.is_some());
+    }
+
+    #[test]
+    fn a_user_mode_sender_does_not_type_its_message() {
+        use nk_ntabi::alpc::{LPC_CLIENT_DIED, LPC_KERNELMODE_MESSAGE, LPC_NO_IMPERSONATE};
+        // Whatever kind the sender wrote, the receiver is handed a
+        // request or a datagram, as the send was.
+        for written in [
+            0,
+            LPC_REQUEST,
+            LPC_REPLY,
+            LPC_DATAGRAM,
+            LPC_PORT_CLOSED,
+            LPC_CLIENT_DIED,
+            LPC_CONNECTION_REQUEST,
+            LPC_CONNECTION_REPLY,
+            LPC_CANCELED,
+            0x00FF,
+        ] {
+            assert_eq!(user_message_type(written, true), LPC_REQUEST);
+            assert_eq!(user_message_type(written, false), LPC_DATAGRAM);
+        }
+        // A message is not marked a driver's by its sender.
+        for written in [
+            LPC_KERNELMODE_MESSAGE,
+            LPC_KERNELMODE_MESSAGE | LPC_REQUEST,
+            LPC_KERNELMODE_MESSAGE | LPC_PORT_CLOSED,
+            0x1000,
+        ] {
+            assert_eq!(user_message_type(written, true), LPC_REQUEST);
+            assert_eq!(user_message_type(written, false), LPC_DATAGRAM);
+        }
+        // The bits Windows hands on from the sender are handed on.
+        assert_eq!(
+            user_message_type(LPC_NO_IMPERSONATE, false),
+            LPC_NO_IMPERSONATE | LPC_DATAGRAM
+        );
+        assert_eq!(user_message_type(0x0100, true), 0x0100 | LPC_REQUEST);
+        assert_eq!(user_message_type(0xFFFF, false), 0x4F00 | LPC_DATAGRAM);
+        // "Continuation required" stays on a request and comes off a
+        // datagram.
+        assert_eq!(
+            user_message_type(0xFFFF, true),
+            0x4F00 | LPC_CONTINUATION_REQUIRED | LPC_REQUEST
+        );
+        assert_eq!(
+            user_message_type(LPC_CONTINUATION_REQUIRED | LPC_DATAGRAM, false),
+            LPC_DATAGRAM
+        );
+    }
 
     #[test]
     fn connect_accept_request_reply_and_disconnect_lifecycle() {
@@ -2232,41 +2301,64 @@ mod tests {
         assert!(!eng.can_use_section(client_a, conn_b));
     }
 
+    /// As Windows 10 answers `NtAlpcSendWaitReceivePort` on a port made
+    /// by `NtAlpcCreatePort`, from user mode: the message is queued on
+    /// that port, whether or not a client is connected to it, and no
+    /// client receives it.
     #[test]
-    fn kernel_send_reaches_connection_port_while_user_send_rejects_it() {
+    fn send_on_a_connection_port_reaches_its_own_queue() {
         let mut eng = TestEngine::new();
         let conn = eng.create_connection_port(0, 1024).unwrap();
-        // User-mode send directly to a Connection port is rejected; waiter stays untouched.
-        let mut w_user = Some(10);
-        assert_eq!(
-            eng.send_message(
+        let (msg_id, wake) = eng
+            .send_message(
                 conn,
-                LPC_REQUEST,
+                0,
                 0,
                 1,
                 2,
                 0,
-                b"user".to_vec(),
+                b"alone".to_vec(),
                 None,
                 &mut None,
-                true,
-                &mut w_user,
+                false,
+                &mut None,
                 SECURITY_IMPERSONATION,
                 &mut (),
-            ),
-            Err(AlpcError::InvalidPort)
-        );
-        assert_eq!(w_user, Some(10));
-        // Kernel-mode send directly to a Connection port delivers to its inbox.
+            )
+            .unwrap();
+        assert_eq!(wake.port, Some(conn));
+        let received = eng.try_receive(conn).unwrap().unwrap();
+        assert_eq!(received.id, msg_id);
+        assert_eq!(received.msg_type, LPC_DATAGRAM);
+        assert_eq!(received.payload, b"alone");
+        assert!(eng.try_receive(conn).unwrap().is_none());
+
+        let (client, request, _) = eng
+            .begin_connect(
+                conn,
+                100,
+                104,
+                Vec::new(),
+                None,
+                &mut Some(7),
+                0,
+                1024,
+                SECURITY_IMPERSONATION,
+                &mut (),
+            )
+            .unwrap();
+        assert_eq!(eng.try_receive(conn).unwrap().unwrap().id, request);
+        eng.accept_connect(conn, request, true, 0, Vec::new(), None, 0, 1024)
+            .unwrap();
         let (msg_id, wake) = eng
-            .send_message_kernel(
+            .send_message(
                 conn,
                 LPC_REQUEST,
                 0,
                 1,
                 2,
                 0,
-                b"kmode".to_vec(),
+                b"with a client".to_vec(),
                 None,
                 &mut None,
                 true,
@@ -2276,9 +2368,10 @@ mod tests {
             )
             .unwrap();
         assert_eq!(wake.port, Some(conn));
+        assert!(eng.try_receive(client).unwrap().is_none());
         let received = eng.try_receive(conn).unwrap().unwrap();
         assert_eq!(received.id, msg_id);
-        assert_eq!(received.payload, b"kmode");
+        assert_eq!(received.payload, b"with a client");
     }
 
     #[test]
@@ -3099,6 +3192,49 @@ mod tests {
     }
 
     #[test]
+    fn arrivals_count_each_queued_message_once() {
+        let mut eng: Engine<(), (), u64> = Engine::new();
+        let conn = eng.create_connection_port(0, 256).unwrap();
+        assert_eq!(eng.arrivals(conn), 0);
+        let mut cw = Some(1u64);
+        let (client, cmid, _) = eng
+            .begin_connect(conn, 1, 2, vec![], None, &mut cw, 0, 256, 2, &mut ())
+            .unwrap();
+        assert_eq!(eng.arrivals(conn), 1);
+        // Receiving takes nothing back, and a message put back because the
+        // receiver's buffer was too small is the same arrival.
+        let request = eng.try_receive(conn).unwrap().unwrap();
+        assert_eq!(eng.arrivals(conn), 1);
+        assert!(eng.requeue_front(conn, request).is_none());
+        assert_eq!(eng.arrivals(conn), 1);
+        let _ = eng.try_receive(conn).unwrap().unwrap();
+        eng.accept_connect(conn, cmid, true, 0, vec![], None, 0, 256)
+            .unwrap();
+        eng.take_reply(cmid);
+        for sent in 1..=3u32 {
+            eng.send_message(
+                client,
+                0,
+                0,
+                1,
+                2,
+                0,
+                vec![sent as u8],
+                None,
+                &mut None,
+                false,
+                &mut None,
+                3,
+                &mut (),
+            )
+            .unwrap();
+            assert_eq!(eng.arrivals(conn), 1 + sent);
+        }
+        assert_eq!(eng.arrivals(client), 0);
+        assert_eq!(eng.arrivals(PortId(0xdead)), 0);
+    }
+
+    #[test]
     fn inbox_len_tracks_queued_messages() {
         let mut eng: Engine<(), (), u64> = Engine::new();
         let conn = eng.create_connection_port(0, 256).unwrap();
@@ -3363,16 +3499,20 @@ mod tests {
         let mut eng = CustomEngine::new();
         let conn = eng.create_connection_port(0, 64).unwrap();
 
-        // Associate IOCP and callback, then replace IOCP and verify old target
-        // is returned (not dropped inside `associate_iocp`).
+        // Associate IOCP and callback. A port keeps its first completion
+        // port: a second is refused and left with the caller (not dropped
+        // inside `associate_iocp`).
         let mut iocp1 = Some(DropToken::new(&target_drops));
-        assert!(eng.associate_iocp(conn, &mut iocp1).unwrap().is_none());
+        assert!(eng.associate_iocp(conn, &mut iocp1).is_ok());
         assert!(iocp1.is_none());
         let mut iocp2 = Some(DropToken::new(&target_drops));
-        let prev_iocp = eng.associate_iocp(conn, &mut iocp2).unwrap();
-        assert!(prev_iocp.is_some());
+        assert_eq!(
+            eng.associate_iocp(conn, &mut iocp2).err(),
+            Some(AlpcError::AlreadySet)
+        );
+        assert!(iocp2.is_some());
         assert_eq!(target_drops.get(), 0);
-        drop(prev_iocp);
+        drop(iocp2);
         assert_eq!(target_drops.get(), 1);
 
         let mut cb1 = Some(DropToken::new(&target_drops));

@@ -776,9 +776,59 @@ fn volumes_safe_event() -> Result<(), &'static str> {
     Ok(())
 }
 
+/// `FsRtlOplockBreakToNone` takes the request's stack location and then
+/// the request: the location is not read, the request is.
+pub(super) static BREAK_TO_NONE: Group = Group {
+    names: &["fsrtl.oplock-break-to-none"],
+    run: |r, _| r.check(BREAK_TO_NONE.names[0], break_to_none),
+    manual: false,
+};
+
+fn break_to_none() -> Result<(), &'static str> {
+    use crate::fsrtl::oplock::{
+        FsRtlInitializeOplock, FsRtlOplockBreakToNone, FsRtlUninitializeOplock,
+    };
+    let request = irp::IoAllocateIrp(1, 0);
+    if request.is_null() {
+        return Err("no IRP for the test");
+    }
+    let mut file = core::mem::MaybeUninit::<FILE_OBJECT>::zeroed();
+    let mut oplock: *mut c_void = core::ptr::null_mut();
+    // SAFETY: the fresh IRP's one stack location becomes its current one,
+    // a read through the zeroed file object above.
+    unsafe {
+        (*request).CurrentLocation = 1;
+        (*request).CurrentStackLocation = request.add(1).cast();
+        (*(*request).CurrentStackLocation).MajorFunction = IRP_MJ_READ;
+        (*(*request).CurrentStackLocation).FileObject = file.as_mut_ptr();
+    }
+    // SAFETY: a local oplock, with no oplock on it, so there is nothing to
+    // break and nothing is kept; the stack location given is one that
+    // cannot be read.
+    let status = unsafe {
+        FsRtlInitializeOplock(&raw mut oplock);
+        let status = FsRtlOplockBreakToNone(
+            &raw mut oplock,
+            core::ptr::dangling_mut(),
+            request,
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+        );
+        FsRtlUninitializeOplock(&raw mut oplock);
+        irp::IoFreeIrp(request);
+        status
+    };
+    if status != STATUS_SUCCESS {
+        return Err("breaking to none with no oplock held did not succeed at once");
+    }
+    Ok(())
+}
+
 pub(super) static GROUPS: &[&Group] = &[
     &REQUESTOR,
     &STREAM_CONTEXTS,
+    &BREAK_TO_NONE,
     &DRIVER_PAGING,
     &BROKEN_LIST,
     &SMSS_EVENT,

@@ -185,13 +185,19 @@ pub(super) fn write_port_message(
 }
 
 /// Wait until a message arrives in `port_obj`'s inbox (or `timeout` expires).
+/// A waitable port, or one with a completion port, is not waited on: with
+/// nothing queued the receive fails with `STATUS_UNSUCCESSFUL`.
+///
+/// The inner `Err` is a wait that ended without a message: the time ran
+/// out, or an alert or a user APC ended it. The service returns that
+/// status, which is not an error.
 pub(super) fn wait_for_inbox_message(
     rq: &Requestor<'_>,
     port_obj: &ObRef<AlpcPort>,
     port_id: PortId,
     timeout: Option<i64>,
     alertable: bool,
-) -> Result<KernelMessage, NTSTATUS> {
+) -> Result<Result<KernelMessage, NtSuccess>, NtError> {
     let deadline = timeout.map(|due| {
         if due == 0 {
             0
@@ -216,12 +222,21 @@ pub(super) fn wait_for_inbox_message(
                             port_obj.signal_ready();
                         }
                     }
-                    return Ok(msg);
+                    return Ok(Ok(msg));
                 }
                 Ok(None) => {
+                    // A port whose messages are announced, by a completion
+                    // packet or by its own handle, is received from when
+                    // the announcement comes: Windows 10 was measured to
+                    // fail a receive that finds such a port empty, whatever
+                    // its time limit, where any other port waits.
+                    let announced = port_obj.waitable || st.engine.port_iocp(port_id).is_some();
                     drop(st);
+                    if announced {
+                        return Err(nk_ntabi::nt_err!(STATUS_UNSUCCESSFUL));
+                    }
                     if timeout == Some(0) {
-                        return Err(STATUS_TIMEOUT);
+                        return Ok(Err(NtSuccess::TIMEOUT));
                     }
                     // Clear `ready` before blocking so a stale signal (left by a
                     // concurrent receiver draining the inbox or a peer disconnect
@@ -235,12 +250,12 @@ pub(super) fn wait_for_inbox_message(
                         continue;
                     }
                 }
-                Err(e) => return Err(alpc_err(e)),
+                Err(e) => return Err(alpc_err(e).into()),
             }
         }
-        let wst = port_obj.wait_ready(deadline, alertable, rq.mode());
-        if wst != STATUS_SUCCESS {
-            return Err(wst);
+        match NtSuccess::from_status(port_obj.wait_ready(deadline, alertable, rq.mode()))? {
+            NtSuccess::SUCCESS => {}
+            ended => return Ok(Err(ended)),
         }
     }
 }
@@ -418,6 +433,17 @@ pub(super) fn send_wait_receive_core<'s>(
                             || (hdr.Type & 0x2000) != 0
                             || port_has_iocp)));
             let expects_reply = is_sync || is_async_req;
+            // What a user-mode caller wrote in `Type` chose the kind of
+            // send above and goes no further: the receiver is handed the
+            // kernel's word for what it was sent.
+            let hdr = if rq.is_user() {
+                PORT_MESSAGE {
+                    Type: nk_alpc::user_message_type(hdr.Type, expects_reply),
+                    ..hdr
+                }
+            } else {
+                hdr
+            };
             let waiter = is_sync.then(WaiterEvent::new);
             let mut waiter_slot = waiter.clone();
             let mut sender_snap = capture_current_sender();
@@ -444,39 +470,21 @@ pub(super) fn send_wait_receive_core<'s>(
 
             let send_res = {
                 let mut st = STATE.lock();
-                let res = if !rq.is_user() {
-                    st.engine.send_message_kernel(
-                        port_id,
-                        hdr.Type,
-                        hdr.DataInfoOffset,
-                        pid,
-                        tid,
-                        msg_ctx,
-                        payload,
-                        view_tx,
-                        &mut handle_tx,
-                        expects_reply,
-                        &mut waiter_slot,
-                        max_imp,
-                        &mut sender_slot,
-                    )
-                } else {
-                    st.engine.send_message(
-                        port_id,
-                        hdr.Type,
-                        hdr.DataInfoOffset,
-                        pid,
-                        tid,
-                        msg_ctx,
-                        payload,
-                        view_tx,
-                        &mut handle_tx,
-                        expects_reply,
-                        &mut waiter_slot,
-                        max_imp,
-                        &mut sender_slot,
-                    )
-                };
+                let res = st.engine.send_message(
+                    port_id,
+                    hdr.Type,
+                    hdr.DataInfoOffset,
+                    pid,
+                    tid,
+                    msg_ctx,
+                    payload,
+                    view_tx,
+                    &mut handle_tx,
+                    expects_reply,
+                    &mut waiter_slot,
+                    max_imp,
+                    &mut sender_slot,
+                );
                 match res {
                     Ok((mid, wake)) => {
                         st.engine
@@ -544,8 +552,9 @@ pub(super) fn send_wait_receive_core<'s>(
         match outcome {
             Some(KernelReplyOutcome::Replied(msg)) => (msg, false),
             Some(KernelReplyOutcome::Canceled) => return Err(nk_ntabi::nt_err!(STATUS_CANCELLED)),
+            // The server closed its end with the request unanswered.
             Some(KernelReplyOutcome::Disconnected) | Some(_) => {
-                return Err(nk_ntabi::nt_err!(STATUS_PORT_DISCONNECTED));
+                return Err(nk_ntabi::nt_err!(STATUS_MESSAGE_LOST));
             }
             None => {
                 return NtSuccess::from_status(if wst != STATUS_SUCCESS {
@@ -556,10 +565,10 @@ pub(super) fn send_wait_receive_core<'s>(
             }
         }
     } else {
-        (
-            wait_for_inbox_message(rq, port_obj, port_id, timeout_val, alertable)?,
-            true,
-        )
+        match wait_for_inbox_message(rq, port_obj, port_id, timeout_val, alertable)? {
+            Ok(message) => (message, true),
+            Err(ended) => return Ok(ended),
+        }
     };
 
     let port_max_total = port_max_message_total(port_id);

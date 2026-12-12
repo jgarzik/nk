@@ -29,6 +29,17 @@ fn panic(_: &mut Report, _: &BootInfo) {
     panic!("neg.panic: deliberate panic");
 }
 
+/// A stop before the boot processor has a thread must be reported like
+/// any other, with the words of its stack. No group can run that early:
+/// `main` calls this before it makes the first thread, and the test is
+/// asked for by its whole name.
+pub(crate) fn early_panic(info: &BootInfo) {
+    if info.option("test") == Some("neg.early-panic") {
+        kprintln!("NK-NEG-ARMED neg.early-panic");
+        panic!("neg.early-panic: deliberate panic before the first thread");
+    }
+}
+
 /// A stray memory access in kernel mode must become a bugcheck.
 pub(super) static FAULT: Group = Group {
     names: &["neg.fault"],

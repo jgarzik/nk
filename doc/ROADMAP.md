@@ -59,13 +59,17 @@ stock `cmd.exe` and checks the E1G60 driver, DHCP, and ICMP.
 
 The local `x86_64-win10-ntfs` scenario boots a disposable overlay of the
 licensed Windows 10 install. It checks that `smss.exe` starts, `wininit.exe`
-launches Services and LSASS, and the DWM process launched by Winlogon opens
-its own primary token with `TOKEN_QUERY` from user mode.
-DWM also needs `SystemRecommendedSharedDataAlignment` during startup.
-The Windows 10 oracle returns the alignment in a four-byte value. With
-the query implemented, DWM stayed running through a three-minute NTFS
-boot. A longer interactive probe stopped in `win32kfull.sys` with
-`BAD_POOL_CALLER` before `LogonUI.exe` or `userinit.exe` launched.
+launches Services and LSASS, the DWM process launched by Winlogon opens
+its own primary token with `TOKEN_QUERY` from user mode, and Winlogon
+launches `LogonUI.exe`, which stays up while the services after it start.
+DWM needs `SystemRecommendedSharedDataAlignment` during startup; the
+Windows 10 oracle returns the alignment in a four-byte value. LogonUI
+needs `MsgWaitForMultipleObjectsEx` to wait: `win32kfull.sys` implements it
+with `ObWaitForMultipleObjects` on the caller's handles and the thread's
+input completion port.
+
+The logon itself is not made: `userinit.exe` does not start
+([doc/BUGS.md](BUGS.md)).
 
 ---
 

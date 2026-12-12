@@ -1,0 +1,7 @@
+# A 32-bit handle given to NtWaitForMultipleObjects32 is widened with
+# zeros, so a kernel handle no longer names its object.
+scenario: x86_64
+fails: ob.wait-handles.narrow
+file: kernel/object/event.rs
+replace:         *wide = Handle::from_u64(i64::from(narrow).cast_unsigned());
+with:         *wide = Handle::from_u64(u64::from(narrow.cast_unsigned()));

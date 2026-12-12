@@ -246,7 +246,18 @@ pub(crate) fn make_permanent_object(rq: &Requestor<'_>, handle: Handle) -> NtRes
 }
 
 /// [`NtSetInformationObject`](https://learn.microsoft.com/en-us/windows/win32/devnotes/ntsetinformationobject):
-/// update handle flags (`ObjectHandleFlagInformation` = class 4).
+/// set a handle's inherit and protect-from-close flags
+/// (`ObjectHandleFlagInformation`), or mark a directory as a session's
+/// (`ObjectSessionInformation`, `ObjectSessionObjectInformation`).
+/// Statuses and their order are Windows 10's as measured
+/// (`ob.set-information`): the class and, for the flags, the length are
+/// judged before the handle; the flags are two bytes exactly, of which
+/// any that is not zero is a yes; a handle that is none is
+/// `STATUS_ACCESS_DENIED` for the flags. The session classes ask for
+/// `SeTcbPrivilege` before anything else and for a directory after it.
+///
+/// NK keeps nothing per session in a directory, so the session classes
+/// change nothing once the caller and the handle have passed.
 pub(crate) fn set_information_object(
     rq: &Requestor<'_>,
     handle: Handle,
@@ -259,7 +270,7 @@ pub(crate) fn set_information_object(
     const OBJECT_SESSION_OBJECT_INFORMATION: u32 = 6;
     match object_information_class {
         OBJECT_HANDLE_FLAG_INFORMATION => {
-            if object_information_length < 2 || object_information.is_null() {
+            if object_information_length != 2 {
                 return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
             }
             let mut flags = [0u8; 2];
@@ -272,10 +283,20 @@ pub(crate) fn set_information_object(
                 },
                 rq,
             );
+            if st == STATUS_INVALID_HANDLE {
+                return Err(nk_ntabi::nt_err!(STATUS_ACCESS_DENIED));
+            }
             NtSuccess::from_status(st)
         }
         OBJECT_SESSION_INFORMATION | OBJECT_SESSION_OBJECT_INFORMATION => {
-            handle::reference_for(handle.as_u64(), None, 0, rq)?;
+            let tcb = nk_ntabi::se::LUID {
+                LowPart: u32::try_from(nk_security::token::SE_TCB_PRIVILEGE).unwrap_or(u32::MAX),
+                HighPart: 0,
+            };
+            if !crate::security::access::single_privilege_check(tcb, rq.mode()) {
+                return Err(nk_ntabi::nt_err!(STATUS_PRIVILEGE_NOT_HELD));
+            }
+            handle::lookup::<object::DirectoryBody, handle::NoAccess>(handle, rq)?;
             Ok(NtSuccess::SUCCESS)
         }
         _ => Err(nk_ntabi::nt_err!(STATUS_INVALID_INFO_CLASS)),
@@ -764,7 +785,90 @@ pub(crate) fn duplicate_object(
     }
 }
 
-/// [`NtQueryObject`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntqueryobject).
+/// What `NtQueryObject` says of the type `ty`. NK keeps no count of a
+/// type's objects and handles, so those are zero.
+fn type_information(ty: &'static object::ObjectType) -> nk_object::query::TypeInformation<'static> {
+    let made = ty.initializer();
+    nk_object::query::TypeInformation {
+        name: ty.name(),
+        objects: 0,
+        handles: 0,
+        most_objects: 0,
+        most_handles: 0,
+        invalid_attributes: made.InvalidAttributes,
+        generic_mapping: [
+            made.GenericMapping.GenericRead,
+            made.GenericMapping.GenericWrite,
+            made.GenericMapping.GenericExecute,
+            made.GenericMapping.GenericAll,
+        ],
+        valid_access: made.ValidAccessMask,
+        security_required: made.ObjectTypeFlags & nk_ntabi::ob::OB_TYPE_SECURITY_REQUIRED != 0,
+        maintain_handle_count: made.ObjectTypeFlags & nk_ntabi::ob::OB_TYPE_MAINTAIN_HANDLE_COUNT
+            != 0,
+        index: ty.index(),
+        pool_type: made.PoolType.cast_unsigned(),
+        paged_pool_charge: made.DefaultPagedPoolCharge,
+        non_paged_pool_charge: made.DefaultNonPagedPoolCharge,
+    }
+}
+
+/// The status for a structure `nk_object::query` would not write. A
+/// buffer whose address leaves no room for the structure below the end
+/// of the address space is one that cannot be addressed: Windows refuses
+/// a user-mode caller's with `STATUS_ACCESS_VIOLATION` when it probes it.
+fn refused(why: nk_object::query::Refused) -> NTSTATUS {
+    match why {
+        nk_object::query::Refused::NameTooLong => STATUS_NAME_TOO_LONG,
+        nk_object::query::Refused::Address => STATUS_ACCESS_VIOLATION,
+    }
+}
+
+/// `ObjectTypesInformation`: every type there is. A buffer too short for
+/// all of them is given the count and the types that fit whole, and is
+/// told how much all of them take; one too short for the count is told
+/// to bring eight bytes, as Windows tells it.
+fn query_types(
+    mut information: UserOutBuf<'_>,
+    length: u32,
+    return_length: UserOut<'_, u32>,
+) -> NtResult {
+    let mut all = alloc::vec::Vec::new();
+    for ty in object::types() {
+        all.try_reserve(1)
+            .map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
+        all.push(type_information(ty));
+    }
+    let length = length as usize;
+    if length < size_of::<u32>() {
+        return_length.write_opt(nk_object::query::TYPES_HEADER)?;
+        return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
+    }
+    let mut out = crate::rt::try_zeroed_bytes(nk_object::query::types_size(&all))?;
+    nk_object::query::write_types(&mut out, &all, information.addr() as u64).map_err(refused)?;
+    let needed = u32::try_from(out.len()).map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
+    if length < out.len() {
+        let fits = nk_object::query::types_prefix(&all, length);
+        information.copy_from_slice(&out[..fits])?;
+        return_length.write_opt(needed)?;
+        return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
+    }
+    information.copy_from_slice(&out)?;
+    return_length.write_opt(needed)?;
+    Ok(NtSuccess::SUCCESS)
+}
+
+/// [`NtQueryObject`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntqueryobject):
+/// what a handle is, and the name and type of what it names. Each
+/// length rule, status and field is what Windows 10 19045 was measured
+/// to answer (`ob.query-object`): the handle is looked up before the
+/// class is judged, except that the list of every type is asked of no
+/// object and takes any handle value; the basic information is given to
+/// a buffer of exactly its size; the others say how much they need.
+///
+/// What is not Windows': a type's counts of objects and handles are zero,
+/// its index is NK's own, and an object's charges are its type's default
+/// ones whoever made it.
 pub(crate) fn query_object(
     rq: &Requestor<'_>,
     object_handle: Handle,
@@ -773,112 +877,128 @@ pub(crate) fn query_object(
     length: u32,
     return_length: UserOut<'_, u32>,
 ) -> NtResult {
+    use nk_object::query;
     const OBJECT_BASIC_INFORMATION: u32 = 0;
     const OBJECT_NAME_INFORMATION: u32 = 1;
     const OBJECT_TYPE_INFORMATION: u32 = 2;
+    const OBJECT_TYPES_INFORMATION: u32 = 3;
     const OBJECT_HANDLE_FLAG_INFORMATION: u32 = 4;
+    const READ_CONTROL: u32 = 0x0002_0000;
+    if class == OBJECT_TYPES_INFORMATION {
+        return query_types(information, length, return_length);
+    }
     let (held, info) = handle::reference_for(object_handle.as_u64(), None, 0, rq)?;
+    let ty = held.object_type();
     match class {
         OBJECT_BASIC_INFORMATION => {
-            // `PUBLIC_OBJECT_BASIC_INFORMATION`: 56 bytes.
-            let mut buf = [0u8; 56];
-            let handles = u32::try_from(held.handle_count().max(0)).unwrap_or(u32::MAX);
-            let pointers = u32::try_from(held.pointer_count().max(0)).unwrap_or(u32::MAX);
-            buf[4..8].copy_from_slice(&info.granted.to_le_bytes());
-            buf[8..12].copy_from_slice(&handles.to_le_bytes());
-            buf[12..16].copy_from_slice(&pointers.to_le_bytes());
-            return_length.write_opt(56u32)?;
-            if length < 56 {
+            if length != query::Basic::SIZE {
                 return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
             }
-            information.copy_from_slice(&buf)?;
+            let size = |bytes: usize| u32::try_from(bytes).unwrap_or(u32::MAX);
+            let made = ty.initializer();
+            let flags = held.flags();
+            let name = if held.has_name() {
+                held.query_name()
+            } else {
+                None
+            };
+            let descriptor = if info.granted & READ_CONTROL != 0 {
+                held.security_descriptor()
+            } else {
+                None
+            };
+            let creation_time = if held.is(&object::SYMBOLIC_LINK_TYPE) {
+                let link = held.cast::<nk_ntabi::ob::OBJECT_SYMBOLIC_LINK>();
+                // SAFETY: a symbolic link's body begins with its
+                // `OBJECT_SYMBOLIC_LINK`, whose creation time is written
+                // once, before the link has a name or a handle.
+                unsafe { (*link).CreationTime }
+            } else {
+                0
+            };
+            let mut attributes = 0;
+            for (set, attribute) in [
+                (
+                    info.attributes.protect_from_close,
+                    query::ATTRIBUTE_PROTECT_CLOSE,
+                ),
+                (info.attributes.inherit, query::ATTRIBUTE_INHERIT),
+                (
+                    flags & nk_ntabi::ob::OB_FLAG_PERMANENT_OBJECT != 0,
+                    query::ATTRIBUTE_PERMANENT,
+                ),
+                (
+                    flags & nk_ntabi::ob::OB_FLAG_EXCLUSIVE_OBJECT != 0,
+                    query::ATTRIBUTE_EXCLUSIVE,
+                ),
+            ] {
+                if set {
+                    attributes |= attribute;
+                }
+            }
+            let basic = query::Basic {
+                attributes,
+                granted_access: info.granted,
+                handle_count: u32::try_from(held.handle_count().max(0)).unwrap_or(u32::MAX),
+                pointer_count: u32::try_from(held.pointer_count().max(0)).unwrap_or(u32::MAX),
+                paged_pool_charge: made.DefaultPagedPoolCharge,
+                non_paged_pool_charge: made.DefaultNonPagedPoolCharge,
+                name_info_size: name.map_or(0, |name| size(query::name_size(Some(name.len() * 2)))),
+                type_info_size: size(type_information(ty).plain_size()),
+                security_descriptor_size: descriptor.map_or(0, |sd| size(sd.bytes().len())),
+                creation_time,
+            };
+            information.copy_from_slice(&basic.bytes())?;
+            return_length.write_opt(query::Basic::SIZE)?;
             Ok(NtSuccess::SUCCESS)
         }
         OBJECT_NAME_INFORMATION => {
             let name = super::query_name_for_info(&held)?;
-            let hdr_size = size_of::<UNICODE_STRING>();
-            let (needed, out) = match name {
-                None => {
-                    let needed = u32::try_from(hdr_size + 2).map_err(|_| STATUS_NAME_TOO_LONG)?;
-                    let str_va = information
-                        .addr()
-                        .checked_add(hdr_size)
-                        .ok_or(STATUS_ACCESS_VIOLATION)?;
-                    let mut buf = crate::rt::try_zeroed_bytes(needed as usize)
-                        .map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
-                    write_unicode_header(&mut buf[..hdr_size], 0, 2, str_va);
-                    (needed, buf)
-                }
-                Some(units) => {
-                    let byte_len = units.len().saturating_mul(2);
-                    let us_len = u16::try_from(byte_len).map_err(|_| STATUS_NAME_TOO_LONG)?;
-                    let us_max = u16::try_from(byte_len + 2).map_err(|_| STATUS_NAME_TOO_LONG)?;
-                    let needed =
-                        u32::try_from(hdr_size + byte_len + 2).map_err(|_| STATUS_NAME_TOO_LONG)?;
-                    let str_va = information
-                        .addr()
-                        .checked_add(hdr_size)
-                        .ok_or(STATUS_ACCESS_VIOLATION)?;
-                    let mut buf = crate::rt::try_zeroed_bytes(needed as usize)
-                        .map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
-                    write_unicode_header(&mut buf[..hdr_size], us_len, us_max, str_va);
-                    for (i, &u) in units.iter().enumerate() {
-                        buf[hdr_size + i * 2..hdr_size + i * 2 + 2]
-                            .copy_from_slice(&u.to_le_bytes());
-                    }
-                    (needed, buf)
-                }
-            };
+            let size = query::name_size(name.as_ref().map(|name| name.len() * 2));
+            let mut out = crate::rt::try_zeroed_bytes(size)?;
+            let written = query::write_name(&mut out, name.as_deref(), information.addr() as u64);
+            if written == Err(query::Refused::NameTooLong) {
+                return Err(nk_ntabi::nt_err!(STATUS_NAME_TOO_LONG));
+            }
+            let needed = u32::try_from(size).map_err(|_| STATUS_NAME_TOO_LONG)?;
             return_length.write_opt(needed)?;
-            let is_file = held.is(&object::FILE_TYPE);
-            if length < needed {
-                if is_file && (length as usize) >= hdr_size {
-                    // `IopQueryName` returns `STATUS_BUFFER_OVERFLOW` when the
-                    // caller's buffer fits `OBJECT_NAME_INFORMATION` but is too
-                    // small for the full device + file path.
-                    let avail = ((length as usize) - hdr_size) & !1usize;
-                    let avail_u16 = u16::try_from(avail).map_err(|_| STATUS_NAME_TOO_LONG)?;
-                    let mut trunc = out;
-                    let str_va = information
-                        .addr()
-                        .checked_add(hdr_size)
-                        .ok_or(STATUS_ACCESS_VIOLATION)?;
-                    write_unicode_header(&mut trunc[..hdr_size], avail_u16, avail_u16, str_va);
-                    information.copy_from_slice(&trunc[..hdr_size + avail])?;
-                    return Err(nk_ntabi::nt_err!(STATUS_BUFFER_OVERFLOW));
-                }
+            let hdr_size = query::STRING_HEADER;
+            // `IopQueryName` returns `STATUS_BUFFER_OVERFLOW` when the
+            // caller's buffer fits `OBJECT_NAME_INFORMATION` but is too
+            // small for the full device + file path.
+            let truncated =
+                length < needed && held.is(&object::FILE_TYPE) && (length as usize) >= hdr_size;
+            if length < needed && !truncated {
                 return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
+            }
+            // From here on the buffer is written to, so its address must
+            // be one the answer can be at.
+            written.map_err(refused)?;
+            if truncated {
+                let avail = ((length as usize) - hdr_size) & !1usize;
+                let avail_u16 = u16::try_from(avail).map_err(|_| STATUS_NAME_TOO_LONG)?;
+                let str_va = information
+                    .addr()
+                    .checked_add(hdr_size)
+                    .ok_or(STATUS_ACCESS_VIOLATION)?;
+                write_unicode_header(&mut out[..hdr_size], avail_u16, avail_u16, str_va);
+                information.copy_from_slice(&out[..hdr_size + avail])?;
+                return Err(nk_ntabi::nt_err!(STATUS_BUFFER_OVERFLOW));
             }
             information.copy_from_slice(&out)?;
             Ok(NtSuccess::SUCCESS)
         }
         OBJECT_TYPE_INFORMATION => {
-            // `PUBLIC_OBJECT_TYPE_INFORMATION`: 104 bytes header (`UNICODE_STRING` + 22 u32s) + UTF-16 name + NUL.
-            let name = held.object_type().name();
-            let name_bytes = name.len() * 2;
-            let name_len = u16::try_from(name_bytes).map_err(|_| STATUS_NAME_TOO_LONG)?;
-            let name_max = u16::try_from(name_bytes + 2).map_err(|_| STATUS_NAME_TOO_LONG)?;
-            let hdr_size = 104usize;
-            let total = hdr_size + name_bytes + 2;
-            let total_u32 = u32::try_from(total).map_err(|_| STATUS_NAME_TOO_LONG)?;
-            return_length.write_opt(total_u32)?;
-            if (length as usize) < total {
+            let described = type_information(ty);
+            let needed = described.size();
+            return_length.write_opt(u32::try_from(needed).map_err(|_| STATUS_NAME_TOO_LONG)?)?;
+            if (length as usize) < needed {
                 return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
             }
-            let str_va = information
-                .addr()
-                .checked_add(hdr_size)
-                .ok_or(STATUS_ACCESS_VIOLATION)?;
-            let mut out = crate::rt::try_zeroed_bytes(total)?;
-            write_unicode_header(
-                &mut out[..size_of::<UNICODE_STRING>()],
-                name_len,
-                name_max,
-                str_va,
-            );
-            for (i, &unit) in name.iter().enumerate() {
-                out[hdr_size + i * 2..hdr_size + i * 2 + 2].copy_from_slice(&unit.to_le_bytes());
-            }
+            let mut out = crate::rt::try_zeroed_bytes(needed)?;
+            described
+                .write(&mut out, 0, information.addr() as u64)
+                .map_err(refused)?;
             information.copy_from_slice(&out)?;
             Ok(NtSuccess::SUCCESS)
         }
