@@ -202,7 +202,6 @@ extern "C" fn on_kernel_stack(info: &'static BootInfo) -> ! {
     if let Err(why) = arch::interrupts_init() {
         test::abort("hal.interrupts", format_args!("{why}"));
     }
-    hal::iommu::init(info);
     // Threads are objects: the object manager comes first, followed by
     // subsystem-owned ObjectType procedure registrations.
     object::object::init(executive::entropy::random_u64());
@@ -230,6 +229,9 @@ extern "C" fn on_kernel_stack(info: &'static BootInfo) -> ! {
     if let Err(why) = kcore::time::init(info) {
         test::abort("ke.time", format_args!("{why}"));
     }
+    // After the clock: a unit is given a measured time to answer. Before
+    // any driver: no device has a DMA adapter or a routed interrupt yet.
+    hal::iommu::init(info);
     kcore::ipi::init();
     if let Err(why) = kcore::dpc::init(info) {
         test::abort("ke.dpc", format_args!("{why}"));

@@ -64,8 +64,11 @@ where the host can unit-test it.
 - Releases: version in the workspace `Cargo.toml`, tag `vX.Y.Z`, images
   from `make dist` (no Windows binaries in them).
 
+- A bug found, in new code or old, in NK or in its tests, is fixed or
+  written into `doc/BUGS.md` in the same piece of work; the commit that
+  fixes one deletes its entry.
 - Locks: `doc/LOCKING.md` states the rank bands and cross-subsystem rules
   (`kernel/kcore/spinlock.rs` is the authoritative rank list); update
   `doc/LOCKING.md` whenever rank bands or cross-subsystem ordering rules change.
 
-Design: `doc/DESIGN.md`, per part `doc/design/`. Phases: `doc/ROADMAP.md`. Tests: `doc/TESTING.md`.
+Design: `doc/DESIGN.md`, per part `doc/design/`. Phases: `doc/ROADMAP.md`. Tests: `doc/TESTING.md`. Known bugs: `doc/BUGS.md`.

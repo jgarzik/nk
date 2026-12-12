@@ -233,6 +233,14 @@ unsafe fn serve(interrupt: *mut KINTERRUPT) -> bool {
     claimed
 }
 
+/// [`service`] for a vector whose line's controller NK tells of the end of
+/// each interrupt itself (`hal::interrupt::ended_at_controller`), once
+/// every routine on the line has had its turn.
+fn service_ending_line(vector: u32) {
+    service(vector);
+    crate::arch::line_interrupt_ended(vector);
+}
+
 /// The interrupt on `vector` arrived: call the service routines
 /// connected to it. Runs at the vector's IRQL.
 fn service(vector: u32) {
@@ -553,7 +561,12 @@ pub(crate) unsafe fn activate(interrupt: *mut KINTERRUPT) -> bool {
             .cast::<KIRQL>();
         // SAFETY: `interrupt` is live under `CONNECT`.
         let irql = unsafe { irql_slot.read() };
-        interrupt::register(vector, irql, service);
+        let routine: interrupt::Handler = if hal::interrupt::ended_at_controller(vector) {
+            service_ending_line
+        } else {
+            service
+        };
+        interrupt::register(vector, irql, routine);
         hal::interrupt::enable(vector, true);
     }
     true

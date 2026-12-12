@@ -60,6 +60,38 @@ pub struct Line {
     pub polarity: Polarity,
 }
 
+/// What interrupt remapping asks of the entry a line's controller holds
+/// for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LineRemapping {
+    /// The line is not remapped.
+    None,
+    /// The entry carries this remapping handle, in a format of its own.
+    Handle(u16),
+    /// The entry is the one an unremapped line has, and the interrupt
+    /// reaches the processor edge-triggered whatever the line is: the end
+    /// of a level-triggered one is told to the controller itself.
+    EdgeDelivered,
+}
+
+impl LineRemapping {
+    /// What a line asks for whose remapping handle is `handle`, where
+    /// `in_entry` says whether controller entries carry handles.
+    pub const fn of(handle: Option<u16>, in_entry: bool) -> Self {
+        match handle {
+            None => Self::None,
+            Some(handle) if in_entry => Self::Handle(handle),
+            Some(_) => Self::EdgeDelivered,
+        }
+    }
+
+    /// Whether the end of an interrupt on a line that signals as `trigger`
+    /// is told to the line's controller itself.
+    pub const fn ends_at_controller(self, trigger: Trigger) -> bool {
+        matches!((self, trigger), (Self::EdgeDelivered, Trigger::Level))
+    }
+}
+
 impl Polarity {
     /// The polarity a `KINTERRUPT_POLARITY` value names, of the two NK
     /// routes.
@@ -150,6 +182,21 @@ pub const fn apic_version(lines: Option<u32>) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_remapped_line_is_written_as_its_remapping_asks() {
+        assert_eq!(LineRemapping::of(None, true), LineRemapping::None);
+        assert_eq!(LineRemapping::of(None, false), LineRemapping::None);
+        assert_eq!(LineRemapping::of(Some(7), true), LineRemapping::Handle(7));
+        assert_eq!(
+            LineRemapping::of(Some(7), false),
+            LineRemapping::EdgeDelivered
+        );
+        assert!(LineRemapping::EdgeDelivered.ends_at_controller(Trigger::Level));
+        assert!(!LineRemapping::EdgeDelivered.ends_at_controller(Trigger::Edge));
+        assert!(!LineRemapping::Handle(7).ends_at_controller(Trigger::Level));
+        assert!(!LineRemapping::None.ends_at_controller(Trigger::Level));
+    }
 
     #[test]
     fn vector_data_names_a_line() {

@@ -23,6 +23,7 @@
 
 use crate::arch::{self, InterruptVectors};
 use crate::kcore::{self, Rank, SpinLock};
+use nk_hal::interrupt::LineRemapping;
 pub(crate) use nk_hal::interrupt::{Line, Polarity, Trigger};
 use nk_hal::iommu::PciBdf;
 use nk_kcore::topology::{CpuSet, GroupAffinity};
@@ -79,12 +80,16 @@ struct Entry {
     users: u32,
     /// Whether the line is unmasked: an interrupt object is connected.
     enabled: bool,
-    /// Allocated Intel VT-d IRTE handle for this vector when interrupt
-    /// remapping is active.
+    /// Interrupt remapping handle for this vector when interrupt remapping
+    /// is active.
     irte_handle: Option<u16>,
-    /// Pre-composed VT-d remappable MSI/MSI-X `(address, data)` when interrupt
-    /// remapping is active for a message vector.
+    /// Pre-composed remappable-format MSI/MSI-X `(address, data)` when
+    /// interrupt remapping is active for a message vector and the message
+    /// carries the handle (VT-d). Otherwise the message is the ordinary one.
     msi_message: Option<Message>,
+    /// The end of an interrupt on this vector is told to its line's
+    /// controller by NK itself ([`ended_at_controller`]).
+    ended_at_controller: bool,
 }
 
 const VECTORS: usize = 1024;
@@ -157,8 +162,8 @@ pub(crate) fn translate(raw: Raw, affinity: u64) -> Result<Translated, NTSTATUS>
 }
 
 /// Like [`translate`], associating the allocated interrupt(s) with PCI device
-/// `device` so VT-d Interrupt Remapping enforces strict Requester-ID (`SVT=1`)
-/// validation on MSI/MSI-X delivery.
+/// `device` so interrupt remapping lets only that device raise them (VT-d
+/// Requester-ID verification, `SVT=1`; the device's own table on AMD-Vi).
 pub(crate) fn translate_for_device(
     raw: Raw,
     affinity: u64,
@@ -195,6 +200,14 @@ pub(crate) fn translate_group_for_device(
     let allowed = topo.expand_group_affinity(clamped);
     // Lock order: `Rank::Iommu` (56) strictly outer to `Rank::InterruptRouting` (219).
     crate::hal::iommu::with_ir(|mut ir| {
+        // Whether a remapped interrupt's message or redirection entry carries
+        // its handle, or is the one an unremapped interrupt would use.
+        let handle_in_message = ir
+            .as_deref()
+            .is_some_and(|handle| handle.uses_remappable_format());
+        if let (Some(handle), Some(device)) = (ir.as_deref_mut(), device) {
+            handle.prepare(device);
+        }
         let mut state = STATE.lock();
         let translated = |vector: u32, info: Info| {
             let in_group = topo
@@ -256,13 +269,14 @@ pub(crate) fn translate_group_for_device(
                 } else {
                     None
                 };
+                let remapping = LineRemapping::of(irte_handle, handle_in_message);
                 if !arch::line_controller_route(
                     &mut state.controller,
                     line,
                     vector,
                     level,
                     usize::from(processor),
-                    irte_handle,
+                    remapping,
                 ) {
                     if let (Some(handle), Some(ir_handle)) = (irte_handle, ir.as_deref_mut()) {
                         ir_handle.free(handle);
@@ -283,6 +297,7 @@ pub(crate) fn translate_group_for_device(
                     enabled: false,
                     irte_handle,
                     msi_message: None,
+                    ended_at_controller: remapping.ends_at_controller(line.trigger),
                 });
                 Ok(translated(vector, info))
             }
@@ -298,7 +313,7 @@ pub(crate) fn translate_group_for_device(
                     return Err(STATUS_INVALID_PARAMETER);
                 };
                 // Whether a message can be composed at all, for any vector.
-                let msg_supported = if ir.is_some() {
+                let msg_supported = if handle_in_message {
                     arch::interrupt_message_remappable(0, false, 0).is_some()
                         && arch::processor_apic_id(usize::from(processor)).is_some()
                 } else {
@@ -345,7 +360,9 @@ pub(crate) fn translate_group_for_device(
                         let shv = count > 1;
                         let msg_handle = if shv { base } else { handle };
                         let subhandle = if shv { i_u16 } else { 0 };
-                        let msg = arch::interrupt_message_remappable(msg_handle, shv, subhandle)
+                        let msg = handle_in_message
+                            .then(|| arch::interrupt_message_remappable(msg_handle, shv, subhandle))
+                            .flatten()
                             .map(|(address, data)| Message { address, data });
                         (Some(handle), msg)
                     } else {
@@ -359,6 +376,7 @@ pub(crate) fn translate_group_for_device(
                         enabled: false,
                         irte_handle,
                         msi_message,
+                        ended_at_controller: false,
                     });
                 }
                 Ok(translated(first, info))
@@ -370,7 +388,7 @@ pub(crate) fn translate_group_for_device(
                 let Some(fallback) = target_in_set(&allowed, 0) else {
                     return Err(STATUS_INVALID_PARAMETER);
                 };
-                let msg_supported = if ir.is_some() {
+                let msg_supported = if handle_in_message {
                     arch::interrupt_message_remappable(0, false, 0).is_some()
                         && arch::processor_apic_id(usize::from(fallback)).is_some()
                 } else {
@@ -420,8 +438,12 @@ pub(crate) fn translate_group_for_device(
                                 ir_handle.alloc_msi(device, vec_u8, apic_id)
                             })
                             .and_then(|handle| {
-                                arch::interrupt_message_remappable(handle, false, 0)
-                                    .map(|(address, data)| (handle, Message { address, data }))
+                                if !handle_in_message {
+                                    return Some((handle, None));
+                                }
+                                arch::interrupt_message_remappable(handle, false, 0).map(
+                                    |(address, data)| (handle, Some(Message { address, data })),
+                                )
                             });
                         let Some((handle, msg)) = allocated else {
                             for prev in first..vector {
@@ -435,7 +457,7 @@ pub(crate) fn translate_group_for_device(
                             state.vectors.release(first, count);
                             return Err(STATUS_INSUFFICIENT_RESOURCES);
                         };
-                        (Some(handle), Some(msg))
+                        (Some(handle), msg)
                     } else {
                         (None, None)
                     };
@@ -447,6 +469,7 @@ pub(crate) fn translate_group_for_device(
                         enabled: false,
                         irte_handle,
                         msi_message,
+                        ended_at_controller: false,
                     });
                 }
                 Ok(translated(first, first_info))
@@ -541,6 +564,11 @@ pub(crate) fn assign_line(
         return Err(STATUS_INVALID_PARAMETER);
     };
     crate::hal::iommu::with_ir(|mut ir| {
+        // Whether a remapped interrupt's message or redirection entry carries
+        // its handle, or is the one an unremapped interrupt would use.
+        let handle_in_message = ir
+            .as_deref()
+            .is_some_and(|handle| handle.uses_remappable_format());
         let mut state = STATE.lock();
         let existing = state.entries.iter().enumerate().find_map(|(v, e)| {
             let entry = e
@@ -596,13 +624,14 @@ pub(crate) fn assign_line(
         } else {
             None
         };
+        let remapping = LineRemapping::of(irte_handle, handle_in_message);
         if !arch::line_controller_route(
             &mut state.controller,
             line,
             vector,
             level,
             usize::from(processor),
-            irte_handle,
+            remapping,
         ) {
             if let (Some(handle), Some(ir_handle)) = (irte_handle, ir.as_deref_mut()) {
                 ir_handle.free(handle);
@@ -631,6 +660,7 @@ pub(crate) fn assign_line(
             enabled: false,
             irte_handle,
             msi_message: None,
+            ended_at_controller: remapping.ends_at_controller(line.trigger),
         });
         Ok(())
     })
@@ -689,6 +719,19 @@ pub(crate) unsafe extern "C" fn HalAddInterruptRemapping(
         }
     }
     STATUS_SUCCESS
+}
+
+/// Whether NK itself tells the controller of `vector`'s line that an
+/// interrupt on it has ended: a level-triggered line whose interrupt
+/// remapping delivers it to the processor edge-triggered, so that the
+/// processor's own end of interrupt reaches no controller.
+pub(crate) fn ended_at_controller(vector: u32) -> bool {
+    let state = STATE.lock();
+    state
+        .entries
+        .get(vector as usize)
+        .and_then(|e| e.as_ref())
+        .is_some_and(|e| e.ended_at_controller)
 }
 
 /// What is known of `vector`, if a translation gave it out.

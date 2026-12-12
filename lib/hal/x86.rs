@@ -218,6 +218,13 @@ pub const fn io_apic_inputs(version: u32) -> u32 {
     (version >> 16 & 0xFF) + 1
 }
 
+/// Whether an I/O APIC has an EOI register, from its version register:
+/// those of version 20h and later do. Writing a vector to it ends the
+/// level-triggered interrupts the I/O APIC raised on that vector.
+pub const fn io_apic_has_eoi_register(version: u32) -> bool {
+    version & 0xFF >= 0x20
+}
+
 /// The message a device sends to interrupt the processor with APIC id
 /// `apic_id` on `vector`: the address it writes to and the data it
 /// writes (Intel SDM volume 3, "Message Signalled Interrupts"): fixed
@@ -707,6 +714,9 @@ mod tests {
         // QEMU's I/O APIC: version 0x20, 24 inputs.
         assert_eq!(io_apic_inputs(0x0017_0020), 24);
         assert_eq!(io_apic_inputs(0), 1);
+        assert!(io_apic_has_eoi_register(0x0017_0020));
+        assert!(io_apic_has_eoi_register(0x0017_0021));
+        assert!(!io_apic_has_eoi_register(0x0017_0011));
     }
 
     #[test]

@@ -1,20 +1,28 @@
-//! Live hardware IOMMU proofs on QEMU Intel VT-d (x86-64 `DMAR`) and ARM
-//! SMMUv3 Stage-1 (arm64 `IORT`).
+//! Live hardware IOMMU proofs on QEMU Intel VT-d (x86-64 `DMAR`), AMD-Vi
+//! (x86-64 `IVRS`) and ARM SMMUv3 Stage-1 (arm64 `IORT`).
 //!
 //! Three manual test groups:
 //! - `iommu.hw.*`: exercises `IoGetIommuInterface` v1, `DMA_OPERATIONS` domain
 //!   lifecycle, `HalQuerySystemInformation(IOMMU_RESERVED_REGIONS)`, direct
 //!   AHCI hardware DMA through strictly non-identity IOVAs (`>= 0x8000_0000`),
 //!   and live hardware DMA fault blocking (`FRCD` / Event Queue) on both
-//!   raw-PA bypass and unmapped stale IOVA attempts.
+//!   raw-PA bypass and unmapped stale IOVA attempts. On x86-64 also the
+//!   interrupts a device may not raise: refused, and recorded.
 //! - `iommu.fat.*`: boots the unmodified Microsoft storage + FAT32 stack
 //!   (`acpi.sys`, `pci.sys`, `storport.sys`, `storahci.sys`, `disk.sys`,
-//!   `partmgr.sys`, `volmgr.sys`, `mountmgr.sys`, `fastfat.sys`) with Intel
-//!   VT-d active, verifies FAT32 read+write+rename+delete DMA with zero VT-d
+//!   `partmgr.sys`, `volmgr.sys`, `mountmgr.sys`, `fastfat.sys`) with the
+//!   IOMMU active, verifies FAT32 read+write+rename+delete DMA with zero
 //!   faults, and checks `IoGetIommuInterface` / `QueryInputMappings` /
 //!   `HalQuerySystemInformation` against the live AHCI PDO.
 //! - `iommu.off`: verifies the `iommu=off` kill-switch disables hardware
-//!   IOMMU activation even when firmware advertises `DMAR`/`IORT`.
+//!   IOMMU activation even when firmware advertises `DMAR`/`IVRS`/`IORT`.
+//!
+//! QEMU's `amd-iommu` differs from the hardware AMD's specification
+//! describes in one way these proofs meet: it writes nothing to the event
+//! log. A transfer to an address with no translation and an interrupt with
+//! no remapping entry are refused (its `amdvi_translation_result` and
+//! `amdvi_ir_target_abort` trace points report it) and the log's tail stays
+//! where it was. On AMD-Vi the refusal alone is checked.
 
 use super::dma::Adapter;
 use crate::hal::dma::IoGetIommuInterface;
@@ -37,6 +45,8 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use nk_bootinfo::BootInfo;
 use nk_disk::pattern::{self, ORIGINAL, SECTOR};
 use nk_hal::iommu::PciBdf;
+#[cfg(target_arch = "x86_64")]
+use nk_hal::iommu::amdvi;
 #[cfg(target_arch = "x86_64")]
 use nk_hal::iommu::vtd::{
     FAULT_IR_INDEX_OUT_OF_RANGE, FAULT_IR_NOT_PRESENT, FAULT_IR_SID_MISMATCH, IRT_ENTRIES,
@@ -153,29 +163,42 @@ fn msi_ir_isr(_vector: u32) {
 }
 
 #[cfg(target_arch = "x86_64")]
+fn ioapic_ir_isr_ending_line(vector: u32) {
+    ioapic_ir_isr(vector);
+    crate::arch::line_interrupt_ended(vector);
+}
+
+#[cfg(target_arch = "x86_64")]
 fn verify_live_ioapic_ir() -> Result<(), &'static str> {
     if !iommu::ir_active() {
-        return Err("VT-d Interrupt Remapping is not active");
+        return Err("interrupt remapping is not active");
     }
     let st = iommu::ir_status().ok_or("iommu::ir_status returned None")?;
     if !st.ires || !st.qies || st.cfis || st.total_irtes == 0 || st.ioapic_count == 0 {
         kprintln!("iommu.hw: unexpected IR status: {st:?}");
-        return Err("VT-d IR hardware status invalid (want IRES=1, QIES=1, CFIS=0)");
+        return Err("interrupt remapping hardware status invalid (want IRES=1, QIES=1, CFIS=0)");
     }
     let src = crate::arch::InterruptTestSource::find()
         .ok_or("no HPET InterruptTestSource for IOAPIC IRTE proof")?;
     let line = src.line();
     let tr = hal_int::translate(Raw::Line(line), u64::MAX)
-        .map_err(|_| "failed to translate IOAPIC line under VT-d IR")?;
+        .map_err(|_| "failed to translate IOAPIC line under interrupt remapping")?;
     let _ = iommu::drain_faults();
     IOAPIC_IR_HITS.store(0, Ordering::Release);
     *TEST_HPET.lock() = Some(src);
-    kint::register(tr.vector, tr.level, ioapic_ir_isr);
+    // As an interrupt object's service routine would be chosen.
+    let isr: kint::Handler = if hal_int::ended_at_controller(tr.vector) {
+        ioapic_ir_isr_ending_line
+    } else {
+        ioapic_ir_isr
+    };
+    kint::register(tr.vector, tr.level, isr);
     hal_int::enable(tr.vector, true);
 
-    // Fire twice in a row: first proves IOAPIC remappable RTE + VT-d IRTE +
-    // IOAPIC SID verification; second proves level-triggered EOI broadcast
-    // cleared Remote IRR cleanly.
+    // Fire twice in a row: first proves the IOAPIC's entry, the remapping
+    // table entry and that the IOAPIC is the source allowed to use it;
+    // second proves the end of a level-triggered interrupt reached the
+    // IOAPIC and cleared Remote IRR.
     let mut delivered = true;
     for want in 1u32..=2 {
         if let Some(s) = TEST_HPET.lock().as_ref() {
@@ -203,11 +226,11 @@ fn verify_live_ioapic_ir() -> Result<(), &'static str> {
 
     let faults = iommu::drain_faults();
     if !delivered {
-        return Err("live IOAPIC level interrupt did not arrive twice via VT-d IRTE");
+        return Err("live IOAPIC level interrupt did not arrive twice through its remapping entry");
     }
     if !faults.is_empty() {
         kprintln!("iommu.hw: unexpected faults during IOAPIC IRTE delivery: {faults:?}");
-        return Err("unexpected VT-d fault during live IOAPIC IRTE delivery");
+        return Err("unexpected fault during live remapped IOAPIC delivery");
     }
     Ok(())
 }
@@ -754,10 +777,13 @@ fn verify_ahci_msi_ir_and_faults(harness: &mut AhciHarness) -> Result<(), &'stat
         let _ = iommu::unmap_range(harness.domain, valid_iova, 1, false);
         return Err("hal::interrupt::message returned None for remapped AHCI MSI");
     };
-    if (msg.address & (1 << 4)) == 0 {
+    // VT-d's remappable format sets address bit 4; AMD-Vi remaps the
+    // message an unremapped interrupt uses.
+    let remappable = iommu::ir_uses_remappable_format();
+    if ((msg.address & (1 << 4)) != 0) != remappable {
         hal_int::release(tr.vector);
         let _ = iommu::unmap_range(harness.domain, valid_iova, 1, false);
-        return Err("AHCI MSI message address missing VT-d remappable format bit 4");
+        return Err("AHCI MSI message is not in the format interrupt remapping uses");
     }
 
     let Some(info) = hal_int::info(tr.vector) else {
@@ -769,7 +795,8 @@ fn verify_ahci_msi_ir_and_faults(harness: &mut AhciHarness) -> Result<(), &'stat
 
     kint::register(tr.vector, tr.level, msi_ir_isr);
     let result = (|| {
-        // 1. Live valid remapped MSI delivery (SVT=AllBits with AHCI BDF SID).
+        // 1. Live valid remapped MSI delivery (VT-d: SVT=AllBits with AHCI
+        //    BDF SID; AMD-Vi: the entry of the AHCI controller's own table).
         let _ = iommu::drain_faults();
         MSI_IR_HITS.store(0, Ordering::Release);
         harness.program_msi(cap, msg.address, msg.data);
@@ -786,11 +813,14 @@ fn verify_ahci_msi_ir_and_faults(harness: &mut AhciHarness) -> Result<(), &'stat
         }
         let ok_faults = iommu::drain_faults();
         if !arrived {
-            return Err("valid remapped AHCI MSI was not delivered through VT-d IRTE");
+            return Err("valid remapped AHCI MSI was not delivered");
         }
         if !ok_faults.is_empty() {
             kprintln!("iommu.hw: unexpected faults during valid remapped MSI: {ok_faults:?}");
-            return Err("unexpected VT-d fault during valid remapped AHCI MSI");
+            return Err("unexpected fault during valid remapped AHCI MSI");
+        }
+        if !remappable {
+            return verify_amdvi_refused_messages(harness, cap, tr.vector, valid_iova);
         }
 
         // 2. Non-present IRTE (P=0) must be blocked and logged with reason 0x22.
@@ -873,6 +903,74 @@ fn verify_ahci_msi_ir_and_faults(harness: &mut AhciHarness) -> Result<(), &'stat
     hal_int::release(tr.vector);
     let _ = iommu::unmap_range(harness.domain, valid_iova, 1, false);
     result
+}
+
+/// Have the AHCI controller send the message `(address, data)`, one
+/// interrupt remapping must refuse: whether an interrupt arrived all the
+/// same, on a vector with [`msi_ir_isr`] or on one with nothing.
+#[cfg(target_arch = "x86_64")]
+fn refused_message_delivered(
+    harness: &mut AhciHarness,
+    cap: u32,
+    valid_iova: u64,
+    address: u64,
+    data: u32,
+) -> bool {
+    let strays = kint::strays();
+    MSI_IR_HITS.store(0, Ordering::Release);
+    harness.program_msi(cap, address, data);
+    let _ = harness.read_sector_with_irq(valid_iova);
+    stall(2000);
+    MSI_IR_HITS.load(Ordering::Acquire) != 0 || kint::strays() != strays
+}
+
+/// What AMD-Vi refuses of the AHCI controller, whose interrupt remapping
+/// table has an entry for `vector` and no other: a vector another device's
+/// table has, a vector no table has, and an entry beyond the table's end.
+/// QEMU's `amd-iommu` logs no event for an interrupt it refuses (see the
+/// module's notes), so the refusal is what is checked.
+#[cfg(target_arch = "x86_64")]
+fn verify_amdvi_refused_messages(
+    harness: &mut AhciHarness,
+    cap: u32,
+    vector: u32,
+    valid_iova: u64,
+) -> Result<(), &'static str> {
+    // 2. A vector the function next to the controller may raise: only the
+    //    table of the device that sends a message is consulted.
+    let other = PciBdf::from_requester_id(harness.bdf.segment, harness.bdf.requester_id() ^ 0x0001);
+    let spare = hal_int::translate_for_device(Raw::Messages(1), u64::MAX, Some(other))
+        .map_err(|_| "failed to translate an MSI for the function next to the AHCI controller")?;
+    let Some(theirs) = hal_int::message(spare.vector) else {
+        hal_int::release(spare.vector);
+        return Err("hal::interrupt::message returned None for the other function's MSI");
+    };
+    kint::register(spare.vector, spare.level, msi_ir_isr);
+    let delivered =
+        refused_message_delivered(harness, cap, valid_iova, theirs.address, theirs.data);
+    kint::unregister(spare.vector);
+    hal_int::release(spare.vector);
+    if delivered {
+        return Err("MSI on a vector of another device's table unexpectedly delivered");
+    }
+
+    // 3. The same vector, which no table has an entry for any more.
+    let delivered =
+        refused_message_delivered(harness, cap, valid_iova, theirs.address, theirs.data);
+    if delivered {
+        return Err("MSI on a vector with no remapping entry unexpectedly delivered");
+    }
+
+    // 4. An entry beyond the table's end. The entry a message names is
+    //    bits 10:0 of its data: this one is the controller's own vector
+    //    with the next bit set.
+    let own = hal_int::message(vector).ok_or("no message for the AHCI controller's own MSI")?;
+    let beyond = own.data | amdvi::IRT_ENTRIES as u32;
+    let delivered = refused_message_delivered(harness, cap, valid_iova, own.address, beyond);
+    if delivered {
+        return Err("MSI naming an entry beyond the remapping table unexpectedly delivered");
+    }
+    Ok(())
 }
 
 impl Drop for AhciHarness {
@@ -958,12 +1056,17 @@ fn run_hw(r: &mut Report, _: &BootInfo) {
 
     let raw_blocked = after_raw.iter().all(|&b| b == 0xA5);
     let stale_blocked = after_stale.iter().all(|&b| b == 0xC3);
-    let raw_fault_ok = raw_faults
-        .iter()
-        .any(|f| f.source_id == want_rid && (f.address & !0xFFF) == (raw_pa & !0xFFF));
-    let stale_fault_ok = stale_faults
-        .iter()
-        .any(|f| f.source_id == want_rid && (f.address & !0xFFF) == (data_iova & !0xFFF));
+    // QEMU's `amd-iommu` refuses these transfers and logs nothing (see
+    // the module's notes).
+    let logged = iommu::backend_name() != Some("AMD-Vi");
+    let raw_fault_ok = !logged
+        || raw_faults
+            .iter()
+            .any(|f| f.source_id == want_rid && (f.address & !0xFFF) == (raw_pa & !0xFFF));
+    let stale_fault_ok = !logged
+        || stale_faults
+            .iter()
+            .any(|f| f.source_id == want_rid && (f.address & !0xFFF) == (data_iova & !0xFFF));
 
     if !unmapped {
         r.fail(
@@ -1019,18 +1122,18 @@ fn run_hw(r: &mut Report, _: &BootInfo) {
 
 fn check_fat_active() -> Result<(), &'static str> {
     if !iommu::is_active() {
-        return Err("Intel VT-d IOMMU is not active");
+        return Err("hardware IOMMU is not active");
     }
     #[cfg(target_arch = "x86_64")]
     {
         if !iommu::ir_active() {
-            return Err("Intel VT-d Interrupt Remapping is not active in FAT32 boot");
+            return Err("interrupt remapping is not active in FAT32 boot");
         }
         let st = iommu::ir_status().ok_or("iommu::ir_status returned None")?;
         if !st.ires || !st.qies || st.cfis || st.active_irtes == 0 {
             kprintln!("iommu.fat: unexpected IR status: {st:?}");
             return Err(
-                "VT-d IR status invalid in FAT32 boot (want IRES=1, QIES=1, CFIS=0, IRTEs>0)",
+                "interrupt remapping status invalid in FAT32 boot (want IRES=1, QIES=1, CFIS=0, IRTEs>0)",
             );
         }
     }
@@ -1047,8 +1150,8 @@ fn check_fat_io() -> Result<(), &'static str> {
     super::fat::write()?;
     let faults = iommu::drain_faults();
     if !faults.is_empty() {
-        kprintln!("iommu.fat: unexpected VT-d faults during Windows storage I/O: {faults:?}");
-        return Err("unexpected VT-d hardware faults during FAT32 I/O");
+        kprintln!("iommu.fat: unexpected faults during Windows storage I/O: {faults:?}");
+        return Err("unexpected hardware IOMMU faults during FAT32 I/O");
     }
     Ok(())
 }
@@ -1105,9 +1208,14 @@ fn check_fat_domains() -> Result<(), &'static str> {
         };
         if let Some(cap) = find_pci_msi_cap(func) {
             let (msi_enabled, msi_addr) = read_pci_msi_addr(func, cap);
-            if msi_enabled && (msi_addr & (1 << 4)) == 0 {
-                kprintln!("iommu.fat: AHCI MSI addr {msi_addr:#x} missing VT-d remappable bit");
-                return Err("pci.sys did not program VT-d remappable MSI format into AHCI");
+            // VT-d's remappable format sets address bit 4; AMD-Vi remaps
+            // the message an unremapped interrupt uses.
+            let remappable = iommu::ir_uses_remappable_format();
+            if msi_enabled && ((msi_addr & (1 << 4)) != 0) != remappable {
+                kprintln!(
+                    "iommu.fat: AHCI MSI addr {msi_addr:#x} is not in the format interrupt remapping uses"
+                );
+                return Err("pci.sys did not program the remapped MSI format into AHCI");
             }
         }
     }
@@ -1131,7 +1239,7 @@ fn run_off(r: &mut Report, _: &BootInfo) {
             return Err("iommu=off did not disable hardware IOMMU");
         }
         if iommu::ir_active() || iommu::ir_status().is_some() {
-            return Err("iommu=off did not disable VT-d Interrupt Remapping");
+            return Err("iommu=off did not disable interrupt remapping");
         }
         let mut iface: MaybeUninit<DMA_IOMMU_INTERFACE> = MaybeUninit::zeroed();
         // SAFETY: verifying `STATUS_NOT_SUPPORTED` when IOMMU is disabled.

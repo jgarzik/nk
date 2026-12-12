@@ -178,7 +178,7 @@ points to the design document that holds the mechanism.
      the workspace, live registry value and hive byte quotas in `lib/registry`,
      compiler totality lints (`clippy::unwrap_used`,
      `expect_used`, `panic`, `indexing_slicing`, `arithmetic_side_effects`)
-     denied on untrusted-input parsers (`lib/pe`, `lib/acpi/{dmar,iort}.rs`,
+     denied on untrusted-input parsers (`lib/pe`, `lib/acpi/{dmar,ivrs,iort}.rs`,
      `lib/registry/regf.rs`, `lib/security/ci.rs`, `lib/memory/{probe,vad,reloc,image}.rs`,
      `lib/rtl/{format,scan,message,version}.rs`, `kernel/syscall/capture.rs`),
      deterministic host corruption sweeps in `make test`, hostile Ring 3

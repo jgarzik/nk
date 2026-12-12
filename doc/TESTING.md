@@ -87,7 +87,7 @@ its command prompt.
 
 QEMU runs in its own session and is killed on every exit path. Passing runs delete their temporary directory (keep with `KEEP=1`); failing runs preserve `target/qemu/<scenario>/serial.log` and, on timeout, dump every CPU's registers (`hang-registers.txt`) and inject an x86-64 NMI so the kernel prints its live state. If emulated UEFI firmware hangs before `nkload` prints its first line, the harness archives `firmware-hang.*` and retries once; any hang after `nkload` starts is an immediate failure.
 
-Harness knobs: `BOOT_TEST_TIMEOUT`, `QEMU_SMP`, `QEMU_MEM`, `NO_KVM=1`, `JOBS`, `KEEP=1`. Run a single scenario with `python3 tools/boot_test.py <scenario>`.
+Harness knobs: `BOOT_TEST_TIMEOUT`, `QEMU_SMP`, `QEMU_MEM`, `NO_KVM=1`, `JOBS`, `KEEP=1`. Without `JOBS`, a tier's boots share the host's processors by the widest guest that fits the host, and a guest with more processors than the host has runs alone after the rest (`tier_passes` in `tools/boot_test.py`). Run a single scenario with `python3 tools/boot_test.py <scenario>`.
 
 ---
 

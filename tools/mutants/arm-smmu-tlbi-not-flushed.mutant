@@ -3,4 +3,4 @@
 scenario: aarch64-iommu
 fails: iommu.hw.fault_block
 file: kernel/arch/aarch64/smmu.rs
-remove:                 self.units[unit_idx].push_cmd(smmu::cmd_tlbi_nh_asid(asid));
+remove:                 self.units[unit_idx].forget(&[smmu::cmd_tlbi_nh_asid(asid)]);
