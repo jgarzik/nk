@@ -154,9 +154,16 @@ pub(crate) fn stall(micros: u64) {
 /// Spin until `done` says so, for `micros` microseconds at most: whether it
 /// did. For a device that answers in its own time, where a count of spins
 /// measures nothing.
+///
+/// Only once the clock is calibrated ([`init`]): before that there is no
+/// measure of time, and a wait that silently lasted no time at all would
+/// report a working device as dead.
 pub(crate) fn spin_until(micros: u64, mut done: impl FnMut() -> bool) -> bool {
+    let Some(clock) = CLOCK.try_get() else {
+        crate::debug::bugcheck(format_args!("a timed wait before the clock is calibrated"));
+    };
     let start = arch::counter();
-    let wanted = micros_to_counter(micros, frequency());
+    let wanted = micros_to_counter(micros, clock.frequency);
     loop {
         if done() {
             return true;
