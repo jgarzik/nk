@@ -1065,8 +1065,14 @@ impl<P: Default, S: Default, W, H, I: Clone, C: Clone> Engine<P, S, W, H, I, C> 
         }
     }
 
-    /// Send a new request or datagram from `sender_port` to its peer (or to the
-    /// listening connection port if sent from a `ClientComm`).
+    /// Send a new request or datagram from `sender_port`: a client's port
+    /// sends to the connection port it is connected to, a server's
+    /// communication port to its client, and a connection port to itself.
+    /// The last is what Windows 10 does for a port made by
+    /// `NtAlpcCreatePort`, with clients or without, from user mode and
+    /// from kernel mode: the owner finds the message in its own queue
+    /// (CoreMessaging wakes its receive loop so, and `win32kfull` asks
+    /// `csrss.exe` for threads through `CsrApiPort`).
     ///
     /// When `expects_reply` is true, registers a pending reply slot with
     /// `waiter` and returns its assigned [`MessageId`]. `handle`, `waiter`, and
@@ -1088,81 +1094,6 @@ impl<P: Default, S: Default, W, H, I: Clone, C: Clone> Engine<P, S, W, H, I, C> 
         max_impersonation: u32,
         sender: &mut S,
     ) -> Result<(MessageId, Wake<W, I, C>), AlpcError> {
-        self.send_message_inner(
-            sender_port,
-            msg_type,
-            data_info_offset,
-            client_pid,
-            client_tid,
-            message_context,
-            payload,
-            view,
-            handle,
-            expects_reply,
-            waiter,
-            max_impersonation,
-            sender,
-            false,
-        )
-    }
-
-    /// Kernel-mode `send_message`: also permits sending directly to a
-    /// [`PortRole::Connection`] port (as `win32kfull` does via
-    /// `LpcSendWaitReceivePort(CsrApiPort, ...)` to request system threads
-    /// from `csrss.exe`).
-    #[allow(clippy::too_many_arguments)]
-    pub fn send_message_kernel(
-        &mut self,
-        sender_port: PortId,
-        msg_type: u16,
-        data_info_offset: u16,
-        client_pid: usize,
-        client_tid: usize,
-        message_context: usize,
-        payload: Vec<u8>,
-        view: Option<ViewTransfer>,
-        handle: &mut Option<H>,
-        expects_reply: bool,
-        waiter: &mut Option<W>,
-        max_impersonation: u32,
-        sender: &mut S,
-    ) -> Result<(MessageId, Wake<W, I, C>), AlpcError> {
-        self.send_message_inner(
-            sender_port,
-            msg_type,
-            data_info_offset,
-            client_pid,
-            client_tid,
-            message_context,
-            payload,
-            view,
-            handle,
-            expects_reply,
-            waiter,
-            max_impersonation,
-            sender,
-            true,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn send_message_inner(
-        &mut self,
-        sender_port: PortId,
-        msg_type: u16,
-        data_info_offset: u16,
-        client_pid: usize,
-        client_tid: usize,
-        message_context: usize,
-        payload: Vec<u8>,
-        view: Option<ViewTransfer>,
-        handle: &mut Option<H>,
-        expects_reply: bool,
-        waiter: &mut Option<W>,
-        max_impersonation: u32,
-        sender: &mut S,
-        allow_connection_send: bool,
-    ) -> Result<(MessageId, Wake<W, I, C>), AlpcError> {
         let (dest_port, port_context, max_len, sender_imp) = {
             let p = self.port(sender_port).ok_or(AlpcError::InvalidPort)?;
             if p.disconnected {
@@ -1182,10 +1113,7 @@ impl<P: Default, S: Default, W, H, I: Clone, C: Clone> Engine<P, S, W, H, I, C> 
                 PortRole::ServerComm { peer, .. } => {
                     (peer, 0, p.max_message_len, p.impersonation_level)
                 }
-                PortRole::Connection if allow_connection_send => {
-                    (sender_port, 0, p.max_message_len, p.impersonation_level)
-                }
-                PortRole::Connection => return Err(AlpcError::InvalidPort),
+                PortRole::Connection => (sender_port, 0, p.max_message_len, p.impersonation_level),
             }
         };
 
@@ -2284,41 +2212,64 @@ mod tests {
         assert!(!eng.can_use_section(client_a, conn_b));
     }
 
+    /// As Windows 10 answers `NtAlpcSendWaitReceivePort` on a port made
+    /// by `NtAlpcCreatePort`, from user mode: the message is queued on
+    /// that port, whether or not a client is connected to it, and no
+    /// client receives it.
     #[test]
-    fn kernel_send_reaches_connection_port_while_user_send_rejects_it() {
+    fn send_on_a_connection_port_reaches_its_own_queue() {
         let mut eng = TestEngine::new();
         let conn = eng.create_connection_port(0, 1024).unwrap();
-        // User-mode send directly to a Connection port is rejected; waiter stays untouched.
-        let mut w_user = Some(10);
-        assert_eq!(
-            eng.send_message(
+        let (msg_id, wake) = eng
+            .send_message(
                 conn,
-                LPC_REQUEST,
+                0,
                 0,
                 1,
                 2,
                 0,
-                b"user".to_vec(),
+                b"alone".to_vec(),
                 None,
                 &mut None,
-                true,
-                &mut w_user,
+                false,
+                &mut None,
                 SECURITY_IMPERSONATION,
                 &mut (),
-            ),
-            Err(AlpcError::InvalidPort)
-        );
-        assert_eq!(w_user, Some(10));
-        // Kernel-mode send directly to a Connection port delivers to its inbox.
+            )
+            .unwrap();
+        assert_eq!(wake.port, Some(conn));
+        let received = eng.try_receive(conn).unwrap().unwrap();
+        assert_eq!(received.id, msg_id);
+        assert_eq!(received.msg_type, LPC_DATAGRAM);
+        assert_eq!(received.payload, b"alone");
+        assert!(eng.try_receive(conn).unwrap().is_none());
+
+        let (client, request, _) = eng
+            .begin_connect(
+                conn,
+                100,
+                104,
+                Vec::new(),
+                None,
+                &mut Some(7),
+                0,
+                1024,
+                SECURITY_IMPERSONATION,
+                &mut (),
+            )
+            .unwrap();
+        assert_eq!(eng.try_receive(conn).unwrap().unwrap().id, request);
+        eng.accept_connect(conn, request, true, 0, Vec::new(), None, 0, 1024)
+            .unwrap();
         let (msg_id, wake) = eng
-            .send_message_kernel(
+            .send_message(
                 conn,
                 LPC_REQUEST,
                 0,
                 1,
                 2,
                 0,
-                b"kmode".to_vec(),
+                b"with a client".to_vec(),
                 None,
                 &mut None,
                 true,
@@ -2328,9 +2279,10 @@ mod tests {
             )
             .unwrap();
         assert_eq!(wake.port, Some(conn));
+        assert!(eng.try_receive(client).unwrap().is_none());
         let received = eng.try_receive(conn).unwrap().unwrap();
         assert_eq!(received.id, msg_id);
-        assert_eq!(received.payload, b"kmode");
+        assert_eq!(received.payload, b"with a client");
     }
 
     #[test]

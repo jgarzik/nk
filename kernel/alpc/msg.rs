@@ -448,39 +448,21 @@ pub(super) fn send_wait_receive_core<'s>(
 
             let send_res = {
                 let mut st = STATE.lock();
-                let res = if !rq.is_user() {
-                    st.engine.send_message_kernel(
-                        port_id,
-                        hdr.Type,
-                        hdr.DataInfoOffset,
-                        pid,
-                        tid,
-                        msg_ctx,
-                        payload,
-                        view_tx,
-                        &mut handle_tx,
-                        expects_reply,
-                        &mut waiter_slot,
-                        max_imp,
-                        &mut sender_slot,
-                    )
-                } else {
-                    st.engine.send_message(
-                        port_id,
-                        hdr.Type,
-                        hdr.DataInfoOffset,
-                        pid,
-                        tid,
-                        msg_ctx,
-                        payload,
-                        view_tx,
-                        &mut handle_tx,
-                        expects_reply,
-                        &mut waiter_slot,
-                        max_imp,
-                        &mut sender_slot,
-                    )
-                };
+                let res = st.engine.send_message(
+                    port_id,
+                    hdr.Type,
+                    hdr.DataInfoOffset,
+                    pid,
+                    tid,
+                    msg_ctx,
+                    payload,
+                    view_tx,
+                    &mut handle_tx,
+                    expects_reply,
+                    &mut waiter_slot,
+                    max_imp,
+                    &mut sender_slot,
+                );
                 match res {
                     Ok((mid, wake)) => {
                         st.engine

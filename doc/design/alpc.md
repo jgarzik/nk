@@ -38,7 +38,7 @@ sequenceDiagram
 ## Key Design Decisions & Invariants
 
 - **Three port roles (`lib/alpc/lib.rs`):**
-  1. `Connection` port — named or unnamed listener that receives both `LPC_CONNECTION_REQUEST` and subsequent requests from all accepted `ClientComm` peers.
+  1. `Connection` port — named or unnamed listener that receives both `LPC_CONNECTION_REQUEST` and subsequent requests from all accepted `ClientComm` peers. A message sent on the connection port's own handle is queued on that same port, from user mode and kernel mode alike, as Windows 10 was measured to do: a server posts to its own port to hand work to the threads that receive on it.
   2. `ServerComm` port — created by `NtAlpcAcceptConnectPort`, paired 1:1 with a `ClientComm` port and carrying the server's opaque `port_context`.
   3. `ClientComm` port — created by `NtAlpcConnectPort{,Ex}` / `NtConnectPort`; closing either end enqueues `LPC_PORT_CLOSED` and wakes any blocked synchronous waiter.
 - **What counts as a reply:** NK types a message the way the pinned kernel does. Outside LPC mode, a message that carries a `MessageId` and `ALPC_MSGFLG_RELEASE_MESSAGE` is the reply to that message. RPC servers reply this way, on their connection port. If the requester has stopped waiting because it timed out, the reply succeeds and NK drops it. Windows would queue it to the requester's port. If the requester's port is disconnected, the reply fails with `STATUS_PORT_DISCONNECTED`.

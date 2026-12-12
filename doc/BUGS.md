@@ -128,12 +128,11 @@ power-dependency callbacks it registers through are routines in
 
 ### Services off the logon path end abnormally
 
-`svchost.exe` instances exit with `0xc0000005`, `0xc0000409`,
-`0xc0000034` and `0xe0464645`; `MsMpEng.exe` with `0x80000003`,
-`Upfc.exe` with `0x80070005`, `MpCmdRun.exe` with `0xc0000142`. One of the
-access violations is in `ntdll.dll` under the network location service's
-`IntranetTerminateAuthStateCache`; the `0xe0464645` is the host of the
-service registrar. None is reduced to a cause.
+`svchost.exe` instances exit with `0xc0000005`, `0xc0000409` and
+`0xc0000034`; `MsMpEng.exe` with `0x80000003`, `Upfc.exe` with
+`0x80070005`, `MpCmdRun.exe` with `0xc0000142`. One of the access
+violations is in `ntdll.dll` under the network location service's
+`IntranetTerminateAuthStateCache`. None is reduced to a cause.
 
 ### A registry value that is not found is not named in the trace
 
