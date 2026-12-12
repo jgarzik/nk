@@ -228,7 +228,10 @@ pub(crate) fn reserved_physical_ranges() -> ReservedPhysicalRanges {
         && let Some(ivrs) = nk_acpi::ivrs::parse_ivrs(&ivrs_bytes)
     {
         for unit in ivrs.units() {
-            mmio.push((unit.base_address, nk_hal::iommu::amdvi::MMIO_SIZE as u64));
+            mmio.push((
+                unit.base_address,
+                unit.register_block_bytes(ivrs.efr_supported()),
+            ));
         }
     }
     if let Some(iort_bytes) = acpi_table(b"IORT", None, None)

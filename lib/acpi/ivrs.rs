@@ -317,10 +317,32 @@ pub struct Ivhd<'a> {
     /// Physical address of the unit's registers.
     pub base_address: u64,
     pub pci_segment_group: u16,
+    /// Type `10h`: the feature reporting field. Types `11h` and `40h`: the
+    /// image of the unit's Extended Feature Register.
+    features: u64,
     devices: &'a [u8],
 }
 
+/// The feature reporting field's counts of performance counter banks and
+/// of counters in a bank (`PNBanks`, `PNCounters`).
+const FEATURES_COUNTERS: u64 = 0x3FF << 13;
+/// `PCSup` of the Extended Feature Register: performance counters.
+const EFR_PC_SUP: u64 = 1 << 9;
+
 impl<'a> Ivhd<'a> {
+    /// How much physical address space the unit's registers take: 512 KiB
+    /// for a unit with performance counters, 16 KiB for one without. A
+    /// type `10h` block says so by its counts, which mean something only
+    /// when the table has `efr_supported`; the other types by the register
+    /// image they carry.
+    pub const fn register_block_bytes(&self, efr_supported: bool) -> u64 {
+        let counters = match self.kind {
+            TYPE_IVHD_10 => efr_supported && (self.features & FEATURES_COUNTERS) != 0,
+            _ => (self.features & EFR_PC_SUP) != 0,
+        };
+        if counters { 0x8_0000 } else { 0x4000 }
+    }
+
     /// Which of two blocks for one unit to believe: the specification has
     /// type `11h` supersede `10h`, and `40h` is `11h` with more device
     /// entry types.
@@ -418,6 +440,10 @@ fn decode_ivhd(kind: u8, block: &[u8]) -> Option<Ivhd<'_>> {
         capability_offset: u16_at(block, 6)?,
         base_address: u64_at(block, 8)?,
         pci_segment_group: u16_at(block, 16)?,
+        features: match kind {
+            TYPE_IVHD_10 => u64::from(u32_at(block, 20)?),
+            _ => u64_at(block, 24)?,
+        },
         devices: block.get(header..)?,
     })
 }
@@ -635,6 +661,37 @@ mod tests {
         0x00, 0x00, 0x02, 0xfa, 0x00, 0x00, 0x02, 0xfb, 0x00, 0x00, 0x48, 0x00, 0x00, 0x00, 0x00,
         0xa0, 0x00, 0x01,
     ];
+
+    #[test]
+    fn a_unit_with_performance_counters_has_the_larger_register_block() {
+        let unit = |iv_info: u32, mut block: Vec<u8>, at: usize, field: &[u8]| {
+            block[at..at + field.len()].copy_from_slice(field);
+            let raw = build_ivrs(iv_info, &[block]);
+            let ivrs = parse_ivrs(&raw).expect("valid IVRS");
+            let ivhd = ivrs.units().next().expect("one unit");
+            ivhd.register_block_bytes(ivrs.efr_supported())
+        };
+        let legacy = || ivhd(TYPE_IVHD_10, 0, 0x0002, 0xFEB8_0000, 0, &[]);
+        let full = || ivhd(TYPE_IVHD_11, 0, 0x0002, 0xFEB8_0000, 0, &[]);
+        // Type 10h says it by its counts of counter banks and counters.
+        let banks = (2u32 << 17).to_le_bytes();
+        let counters = (4u32 << 13).to_le_bytes();
+        assert_eq!(unit(IVINFO_EFR_SUP, legacy(), 20, &[0; 4]), 0x4000);
+        assert_eq!(unit(IVINFO_EFR_SUP, legacy(), 20, &banks), 0x8_0000);
+        assert_eq!(unit(IVINFO_EFR_SUP, legacy(), 20, &counters), 0x8_0000);
+        // Without the extended feature register the field is reserved.
+        assert_eq!(unit(0, legacy(), 20, &banks), 0x4000);
+        // Type 11h carries the register itself: PCSup is bit 9.
+        assert_eq!(unit(IVINFO_EFR_SUP, full(), 24, &[0; 8]), 0x4000);
+        assert_eq!(
+            unit(IVINFO_EFR_SUP, full(), 24, &(1u64 << 9).to_le_bytes()),
+            0x8_0000
+        );
+        // QEMU's unit has no counters.
+        let ivrs = parse_ivrs(&QEMU_Q35).expect("valid IVRS");
+        let qemu = ivrs.units().next().expect("one unit");
+        assert_eq!(qemu.register_block_bytes(ivrs.efr_supported()), 0x4000);
+    }
 
     #[test]
     fn says_which_io_apics_the_table_names() {
