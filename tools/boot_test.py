@@ -258,6 +258,10 @@ def qemu_command(arch, smp, interactive, disk=None, usb=None, usb_kbd=False, ser
     """The command line. Paths are relative to the scenario directory, where
     QEMU is started, so the QMP socket path stays short."""
     code, _ = FIRMWARE[arch]
+    # `iommu`: True for the architecture's usual one (Intel VT-d, SMMUv3),
+    # or "amd" for AMD-Vi on x86-64.
+    if iommu not in (False, True) and (arch, iommu) != ("x86_64", "amd"):
+        raise ValueError(f"no {iommu!r} IOMMU for {arch}")
     if arch == "x86_64":
         machine_opts = ["q35"]
         if no_i8042:
@@ -266,7 +270,8 @@ def qemu_command(arch, smp, interactive, disk=None, usb=None, usb_kbd=False, ser
             machine_opts.append("kernel-irqchip=split")
         cmd = ["qemu-system-x86_64", "-machine", ",".join(machine_opts)] + _x86_cpu_args(tcg_no_smap)
         if iommu:
-            cmd += ["-device", "intel-iommu,intremap=on"]
+            device = "amd-iommu" if iommu == "amd" else "intel-iommu"
+            cmd += ["-device", f"{device},intremap=on"]
     else:
         if no_i8042:
             raise ValueError("no_i8042 is supported on x86_64 only")
@@ -2388,7 +2393,7 @@ def run_scenario(name, sc, image=None, interactive=False, bless=False, instance=
         no_i8042 = bool(sc.get("no_i8042", False))
         vga = sc.get("vga")
         tcg_no_smap = bool(sc.get("tcg_no_smap", False))
-        iommu = bool(sc.get("iommu", False))
+        iommu = sc.get("iommu", False)
         console_nonce = secrets.token_hex(3).upper() if sc.get("disk_expect") == "win32-console" else None
         timed_out, marks, host_errors = boot(
             arch, smp_of(sc), directory, interactive, disk=disk,

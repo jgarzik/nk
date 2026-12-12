@@ -176,6 +176,16 @@ class Devices(unittest.TestCase):
             self.assertIn("intel-iommu,intremap=on", x64_tcg)
         arm = boot_test.qemu_command("aarch64", 2, False, iommu=True)
         self.assertIn("virt,gic-version=3,iommu=smmuv3", arm)
+        # AMD-Vi is asked for by name, and only x86-64 has it.
+        with mock.patch.object(boot_test, "kvm_usable", return_value=True):
+            amd = boot_test.qemu_command("x86_64", 2, False, iommu="amd")
+        self.assertIn("q35,kernel-irqchip=split", amd)
+        self.assertIn("amd-iommu,intremap=on", amd)
+        self.assertNotIn("intel-iommu,intremap=on", amd)
+        with self.assertRaises(ValueError):
+            boot_test.qemu_command("aarch64", 2, False, iommu="amd")
+        with self.assertRaises(ValueError):
+            boot_test.qemu_command("x86_64", 2, False, iommu="intel")
         with self.assertRaises(ValueError):
             boot_test.extra_devices("aarch64", nic="e1000")
 
