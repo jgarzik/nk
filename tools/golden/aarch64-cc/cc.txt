@@ -8,6 +8,7 @@ cc.prepare-pin-write ok
 cc.uninitialize ok
 cc.initialize-extend-fails ok
 cc.copy-read ok
+cc.async-copy-read ok
 cc.copy-write ok
 cc.copy-write-beyond-valid ok
 cc.mdl ok

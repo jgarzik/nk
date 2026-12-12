@@ -32,6 +32,7 @@ static CC: Group = Group {
         "cc.uninitialize",
         "cc.initialize-extend-fails",
         "cc.copy-read",
+        "cc.async-copy-read",
         "cc.copy-write",
         "cc.copy-write-beyond-valid",
         "cc.mdl",
@@ -854,6 +855,71 @@ fn copies(volume: &Volume, verdicts: &mut Verdicts) -> Result<(), &'static str> 
     })();
     nkfs::take_log();
     verdicts.push(("cc.copy-read", read));
+
+    // The read a file system pends: taken on with TRUE, the status block
+    // filled and the routine called once with its context, for pages that
+    // were not in memory and with no waiting asked for. Without a routine
+    // nothing is taken on.
+    let async_read = (|| {
+        /// `PASYNC_READ_COMPLETION_CALLBACK`: count the call.
+        ///
+        /// # Safety
+        /// `context` points to a `u32` nothing else is using.
+        unsafe extern "C" fn done(context: *mut c_void) -> u8 {
+            // SAFETY: the context below is this counter.
+            unsafe { *context.cast::<u32>() += 1 };
+            1
+        }
+        let mut calls = 0u32;
+        let mut buffer = [0u8; 0x1800];
+        let offset: i64 = 0x2A0080;
+        let mut context = CC_ASYNC_READ_CONTEXT {
+            CompletionRoutine: Some(done),
+            Context: (&raw mut calls).cast(),
+            Mdl: core::ptr::null_mut(),
+            RequestorMode: 0,
+            NestingLevel: 0,
+        };
+        let read = |context: &CC_ASYNC_READ_CONTEXT, buffer: &mut [u8]| {
+            let mut iosb = IO_STATUS_BLOCK {
+                Status: STATUS_PENDING,
+                Information: 0,
+            };
+            // SAFETY: a cached nkfs file; the buffer, block and context on
+            // this stack.
+            let taken = unsafe {
+                cache::copy::CcAsyncCopyRead(
+                    file,
+                    &raw const offset,
+                    buffer.len() as u32,
+                    0,
+                    buffer.as_mut_ptr(),
+                    &raw mut iosb,
+                    core::ptr::null_mut(),
+                    context,
+                )
+            };
+            (taken, iosb)
+        };
+        let (taken, iosb) = read(&context, &mut buffer);
+        if taken != 1 || iosb.Status != STATUS_SUCCESS || iosb.Information != 0x1800 {
+            return Err("CcAsyncCopyRead did not take the read on and fill the status block");
+        }
+        if calls != 1 {
+            return Err("CcAsyncCopyRead did not call the completion routine once");
+        }
+        if (0..buffer.len()).any(|i| buffer[i] != nkfs::pattern(0x2A0080 + i)) {
+            return Err("CcAsyncCopyRead did not copy the file's bytes");
+        }
+        context.CompletionRoutine = None;
+        let (taken, iosb) = read(&context, &mut buffer);
+        if taken != 0 || iosb.Status != STATUS_PENDING || calls != 1 {
+            return Err("CcAsyncCopyRead with no routine to call did not refuse the read");
+        }
+        Ok(())
+    })();
+    nkfs::take_log();
+    verdicts.push(("cc.async-copy-read", async_read));
 
     // A write into part of a valid page reads it; the flush writes it and
     // leaves the file clean; the volume has no dirty data after.

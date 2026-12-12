@@ -756,10 +756,10 @@ fn log_lost_delayed_write(scm: &Scm, status: NTSTATUS, remaining_dirty: u64, att
         // SAFETY: `file` is referenced by `scm` until deletion and the caller holds `scm`.
         let vpb = unsafe { (*file).Vpb };
         // SAFETY: `file` is referenced by `scm` until deletion and the caller holds `scm`.
-        let name_len = usize::from(unsafe { (*file).FileName.Length } / 2);
-        // SAFETY: `file` is referenced by `scm` until deletion and the caller holds `scm`.
-        let name_buf = unsafe { (*file).FileName.Buffer };
-        (device, vpb, name_len, name_buf)
+        // The length and the buffer are read together: the file system can
+        // change the name, and the two must be one name's.
+        let name = unsafe { (*file).FileName };
+        (device, vpb, usize::from(name.Length / 2), name.Buffer)
     } else {
         (
             core::ptr::null_mut(),
