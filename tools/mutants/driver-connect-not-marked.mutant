@@ -1,0 +1,6 @@
+# A driver's connection request reaches the server looking like a
+# process's: a server that lets the kernel by on the mark refuses it.
+scenario: x86_64
+fails: io.alpc.driver-connect
+file: kernel/alpc/port.rs
+remove:                     st.engine.mark_kernel_mode(conn_id, mid);
