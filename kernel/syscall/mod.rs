@@ -672,18 +672,19 @@ macro_rules! define_nt_fn {
     };
 }
 
-/// Generate a `Zw*` thunk for a `safe` or `typed` `Nt*` implementation.
-/// Uses `with_kernel_previous_mode` (`ke::seh::drop_on_unwind`) so an SEH unwind
-/// across a `Zw*` call always restores `KTHREAD.PreviousMode`.
 /// Under `trace=zw`, write a `zw-miss:` line for the `Zw*` service `name`
-/// that a kernel-mode caller got the failure `status` from.
+/// that a kernel-mode caller got `status` from, if `NT_SUCCESS` refuses
+/// it: an error or a warning, which is what a driver takes for failure.
 pub(crate) fn zw_failed(name: &str, status: NTSTATUS) {
-    if status < 0 && debug::trace_zw() {
+    if !nk_ntabi::status::nt_success(status) && debug::trace_zw() {
         let pid = crate::process::process::current_pid();
         kprintln!("zw-miss: pid={pid} {name} -> {status:#x}");
     }
 }
 
+/// Generate a `Zw*` thunk for a `safe` or `typed` `Nt*` implementation.
+/// Uses `with_kernel_previous_mode` (`ke::seh::drop_on_unwind`) so an SEH unwind
+/// across a `Zw*` call always restores `KTHREAD.PreviousMode`.
 macro_rules! define_zw_fn {
     (usermode_only, $nt:ident, $zw:ident, $impl_path:path, ($($arg:ident : $ty:ty $([$len:expr])?),* $(,)?)) => {};
     (safe, $nt:ident, $zw:ident, $impl_path:path, ($($arg:ident : $ty:ty),* $(,)?)) => {
