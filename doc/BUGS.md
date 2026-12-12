@@ -385,13 +385,17 @@ nothing queued.
 
 `object::event::waitable_dispatcher` answers for the types Windows was
 measured to wait on. Windows also waits on debug objects, keyed events
-and registry transactions, for which NK has no object type, and may wait
-through the shared default object on other types whose valid access
-includes `SYNCHRONIZE` (Token, Key, Session, Partition, WmiGuid and
-more), which was not measured: NK refuses those with
-`STATUS_INVALID_HANDLE`. No test calls `NtWaitForMultipleObjects` from
-user mode with pointers it cannot read, or with an alert or a user APC
-pending; the dispatcher's own tests hold the latter.
+and registry transactions, for which NK has no object type. A handle to
+a directory, a symbolic link, a reserve object or a session can never
+carry `SYNCHRONIZE` on Windows (the type's valid access lacks it, or no
+caller is granted it), so what a wait on one would do cannot be seen
+from user mode; NK answers a kernel-mode wait on one with
+`STATUS_INVALID_HANDLE`. The other types whose valid access includes
+`SYNCHRONIZE` (WmiGuid, the Etw and Tm types, FilterConnectionPort and
+more) were not measured and are refused the same way. No test calls
+`NtWaitForMultipleObjects` from user mode with pointers it cannot read,
+or with an alert or a user APC pending; the dispatcher's own tests hold
+the latter.
 
 ### UI-language services answer for one fixed language
 

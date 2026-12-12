@@ -249,8 +249,9 @@ static DEFAULT_OBJECT: crate::kcore::StaticEvent = crate::kcore::StaticEvent::ne
 /// its embedded `FILE_OBJECT.Event` (matching Windows `IoFileObjectType.DefaultObject`).
 /// A completion port begins with the event that is signaled while a packet
 /// is queued: a wait on its handle is satisfied then and takes no packet.
-/// A transaction begins with the event its outcome sets. A section and a
-/// wait completion packet, which have no wait state, are waited on by
+/// A transaction begins with the event its outcome sets. A section, a
+/// wait completion packet, a token, a registry key and a memory
+/// partition, which have no wait state, are waited on by
 /// [`DEFAULT_OBJECT`], as measured on Windows 10; a type Windows was not
 /// seen to wait on has no answer here.
 ///
@@ -266,6 +267,9 @@ pub(super) unsafe fn waitable_dispatcher(body: *mut u8, ty: &ObjectType) -> Opti
     if [
         &raw const object::SECTION_TYPE,
         &raw const object::WAIT_COMPLETION_PACKET_TYPE,
+        &raw const object::TOKEN_TYPE,
+        &raw const object::KEY_TYPE,
+        &raw const object::PARTITION_TYPE,
     ]
     .iter()
     .any(|&shared| core::ptr::eq(ty, shared))

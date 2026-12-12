@@ -1372,6 +1372,62 @@ mod wait_handles {
             several(&[first, packet, set], ALL),
             mix,
         )?;
+        // A token, a registry key and a memory partition have no wait
+        // state either, and Windows waits on them the same way.
+        let mut token = Handle::NULL;
+        // SAFETY: the handle is written to this stack.
+        let _ = unsafe {
+            crate::syscall::nt::NtOpenProcessToken(
+                Handle::from_u64(u64::MAX),
+                0x0010_0008,
+                &raw mut token,
+            )
+        };
+        let token = made.keep(token);
+        let machine: Vec<u16> = "\\Registry\\Machine".encode_utf16().collect();
+        let name = nk_ntabi::io::UNICODE_STRING {
+            Length: (machine.len() * 2) as u16,
+            MaximumLength: (machine.len() * 2) as u16,
+            Buffer: machine.as_ptr().cast_mut(),
+        };
+        let attributes = nk_ntabi::ob::OBJECT_ATTRIBUTES {
+            Length: size_of::<nk_ntabi::ob::OBJECT_ATTRIBUTES>() as u32,
+            RootDirectory: core::ptr::null_mut(),
+            ObjectName: &raw const name,
+            Attributes: 0x40,
+            SecurityDescriptor: core::ptr::null_mut(),
+            SecurityQualityOfService: core::ptr::null_mut(),
+        };
+        let mut key = Handle::NULL;
+        // SAFETY: the handle is written to this stack; the attributes and
+        // the name they point to live until the call returns.
+        let _ = unsafe {
+            crate::syscall::nt::NtOpenKey(&raw mut key, 0x0012_0019, &raw const attributes)
+        };
+        let key = made.keep(key);
+        let mut partition = Handle::NULL;
+        // SAFETY: the handle is written to this stack.
+        let _ =
+            unsafe { crate::syscall::nt::NtOpenPartition(&raw mut partition, 0x001F_0003, null()) };
+        let partition = made.keep(partition);
+        for other in [token, key, partition] {
+            expect("a token, a key or a partition", one(other), STATUS_SUCCESS)?;
+            expect(
+                "[clear, token/key/partition], any",
+                several(&[clear, other], ANY),
+                1,
+            )?;
+            expect(
+                "[token/key/partition, set], all",
+                several(&[other, set], ALL),
+                STATUS_SUCCESS,
+            )?;
+            expect(
+                "[token/key/partition, section], all",
+                several(&[other, first], ALL),
+                mix,
+            )?;
+        }
         let mut transaction = || {
             let mut handle = Handle::NULL;
             // SAFETY: the handle is written to this stack; nothing else is given.
