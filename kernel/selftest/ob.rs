@@ -43,6 +43,8 @@ pub(super) static GROUP: Group = Group {
         "ob.query-object",
         "ob.valid-access",
         "ob.private-namespace",
+        "ob.close-pseudo",
+        "ob.set-information",
     ],
     run,
     manual: false,
@@ -253,6 +255,8 @@ fn run(r: &mut Report, _: &BootInfo) {
     r.check("ob.query-object", query::object);
     r.check("ob.valid-access", valid_access::handles);
     r.check("ob.private-namespace", private_namespace::services);
+    r.check("ob.close-pseudo", handle_services::close_pseudo);
+    r.check("ob.set-information", handle_services::set_information);
 }
 
 /// Regression test, and
@@ -2270,6 +2274,143 @@ mod private_namespace {
             )
         })();
         let _ = NtClose(first);
+        verdict
+    }
+}
+
+/// `NtClose` of a pseudo-handle and `NtSetInformationObject`, against
+/// Windows 10 19045 (measured from user mode on the test oracle).
+mod handle_services {
+    use crate::object::handle::ObCloseHandle;
+    use crate::syscall::nt::{
+        NtClose, NtCreateDirectoryObject, NtCreateEvent, NtQueryObject, NtSetInformationObject,
+    };
+    use core::ptr::null;
+    use nk_ntabi::ob::Handle;
+    use nk_ntabi::status::{
+        NTSTATUS, STATUS_ACCESS_DENIED, STATUS_INFO_LENGTH_MISMATCH, STATUS_INVALID_HANDLE,
+        STATUS_INVALID_INFO_CLASS, STATUS_OBJECT_TYPE_MISMATCH, STATUS_SUCCESS,
+    };
+
+    const USER_MODE: i8 = 1;
+    const FLAGS: u32 = 4;
+
+    fn expect(what: &'static str, got: NTSTATUS, want: NTSTATUS) -> Result<(), &'static str> {
+        if got == want { Ok(()) } else { Err(what) }
+    }
+
+    /// A user-mode caller's `NtClose` of the handles that name the
+    /// caller itself, its thread and its tokens succeeds and closes
+    /// nothing; the value below them is no handle.
+    pub(super) fn close_pseudo() -> Result<(), &'static str> {
+        for pseudo in 1..=6u64 {
+            expect(
+                "close of a pseudo-handle",
+                ObCloseHandle(Handle::from_u64(0u64.wrapping_sub(pseudo)), USER_MODE),
+                STATUS_SUCCESS,
+            )?;
+        }
+        for none in [0u64.wrapping_sub(7), 0, 1, 3, 0x7_7774] {
+            expect(
+                "close of no handle",
+                ObCloseHandle(Handle::from_u64(none), USER_MODE),
+                STATUS_INVALID_HANDLE,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn set(handle: Handle, class: u32, bytes: &[u8], length: u32) -> NTSTATUS {
+        // SAFETY: `bytes` is at least `length` bytes wherever the service
+        // is to read them.
+        unsafe { NtSetInformationObject(handle, class, bytes.as_ptr().cast(), length) }
+    }
+
+    /// The handle's inherit and protect flags, as `NtQueryObject` reads them.
+    fn flags(handle: Handle) -> [u8; 2] {
+        let mut flags = [0xEEu8; 2];
+        // SAFETY: two bytes on this stack.
+        let _ = unsafe {
+            NtQueryObject(
+                handle,
+                FLAGS,
+                flags.as_mut_ptr().cast(),
+                2,
+                core::ptr::null_mut(),
+            )
+        };
+        flags
+    }
+
+    pub(super) fn set_information() -> Result<(), &'static str> {
+        let (mut event, mut directory) = (Handle::NULL, Handle::NULL);
+        // SAFETY: each handle is written to this stack.
+        let made = unsafe {
+            NtCreateEvent(&raw mut event, 0x001F_0003, null(), 0, 0) == STATUS_SUCCESS
+                && NtCreateDirectoryObject(&raw mut directory, 0x000F_000F, null())
+                    == STATUS_SUCCESS
+        };
+        let verdict = (|| {
+            if !made {
+                return Err("no event or no directory");
+            }
+            // The flags are two bytes and no other length will do; any
+            // byte that is not zero is a yes.
+            for length in [0, 1, 3, 4] {
+                expect(
+                    "flags of another length",
+                    set(event, FLAGS, &[1, 1, 1, 1], length),
+                    STATUS_INFO_LENGTH_MISMATCH,
+                )?;
+            }
+            if flags(event) != [0, 0] {
+                return Err("flags of another length were set");
+            }
+            expect("flags", set(event, FLAGS, &[7, 0x80], 2), STATUS_SUCCESS)?;
+            if flags(event) != [1, 1] {
+                return Err("a byte that is not zero was not a yes");
+            }
+            expect("flags off", set(event, FLAGS, &[0, 0], 2), STATUS_SUCCESS)?;
+            // A handle that is none is access denied, as Windows has it.
+            for none in [Handle::NULL, Handle::from_u64(0x7_7774)] {
+                expect(
+                    "flags of no handle",
+                    set(none, FLAGS, &[0, 0], 2),
+                    STATUS_ACCESS_DENIED,
+                )?;
+            }
+            // The classes that are only queried, and those that are not,
+            // are refused before the handle is looked at.
+            for class in [0, 1, 2, 3, 7, 8, 100] {
+                expect(
+                    "a class that is not set",
+                    set(Handle::from_u64(0x7_7774), class, &[0, 0], 2),
+                    STATUS_INVALID_INFO_CLASS,
+                )?;
+            }
+            // The two session classes are a directory's.
+            for class in [5, 6] {
+                expect(
+                    "a session class on an event",
+                    set(event, class, &[], 0),
+                    STATUS_OBJECT_TYPE_MISMATCH,
+                )?;
+                expect(
+                    "a session class on no handle",
+                    set(Handle::NULL, class, &[], 0),
+                    STATUS_INVALID_HANDLE,
+                )?;
+                expect(
+                    "a session class on a directory",
+                    set(directory, class, &[], 0),
+                    STATUS_SUCCESS,
+                )?;
+            }
+            Ok(())
+        })();
+        let _ = set(event, FLAGS, &[0, 0], 2);
+        let _ = NtClose(event);
+        let _ = NtClose(directory);
         verdict
     }
 }

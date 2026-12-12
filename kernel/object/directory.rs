@@ -246,7 +246,18 @@ pub(crate) fn make_permanent_object(rq: &Requestor<'_>, handle: Handle) -> NtRes
 }
 
 /// [`NtSetInformationObject`](https://learn.microsoft.com/en-us/windows/win32/devnotes/ntsetinformationobject):
-/// update handle flags (`ObjectHandleFlagInformation` = class 4).
+/// set a handle's inherit and protect-from-close flags
+/// (`ObjectHandleFlagInformation`), or mark a directory as a session's
+/// (`ObjectSessionInformation`, `ObjectSessionObjectInformation`).
+/// Statuses and their order are Windows 10's as measured
+/// (`ob.set-information`): the class and, for the flags, the length are
+/// judged before the handle; the flags are two bytes exactly, of which
+/// any that is not zero is a yes; a handle that is none is
+/// `STATUS_ACCESS_DENIED` for the flags. The session classes ask for
+/// `SeTcbPrivilege` before anything else and for a directory after it.
+///
+/// NK keeps nothing per session in a directory, so the session classes
+/// change nothing once the caller and the handle have passed.
 pub(crate) fn set_information_object(
     rq: &Requestor<'_>,
     handle: Handle,
@@ -259,7 +270,7 @@ pub(crate) fn set_information_object(
     const OBJECT_SESSION_OBJECT_INFORMATION: u32 = 6;
     match object_information_class {
         OBJECT_HANDLE_FLAG_INFORMATION => {
-            if object_information_length < 2 || object_information.is_null() {
+            if object_information_length != 2 {
                 return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
             }
             let mut flags = [0u8; 2];
@@ -272,10 +283,20 @@ pub(crate) fn set_information_object(
                 },
                 rq,
             );
+            if st == STATUS_INVALID_HANDLE {
+                return Err(nk_ntabi::nt_err!(STATUS_ACCESS_DENIED));
+            }
             NtSuccess::from_status(st)
         }
         OBJECT_SESSION_INFORMATION | OBJECT_SESSION_OBJECT_INFORMATION => {
-            handle::reference_for(handle.as_u64(), None, 0, rq)?;
+            let tcb = nk_ntabi::se::LUID {
+                LowPart: u32::try_from(nk_security::token::SE_TCB_PRIVILEGE).unwrap_or(u32::MAX),
+                HighPart: 0,
+            };
+            if !crate::security::access::single_privilege_check(tcb, rq.mode()) {
+                return Err(nk_ntabi::nt_err!(STATUS_PRIVILEGE_NOT_HELD));
+            }
+            handle::lookup::<object::DirectoryBody, handle::NoAccess>(handle, rq)?;
             Ok(NtSuccess::SUCCESS)
         }
         _ => Err(nk_ntabi::nt_err!(STATUS_INVALID_INFO_CLASS)),

@@ -396,6 +396,17 @@ more) were not measured and are refused the same way. No test calls
 or with an alert or a user APC pending; the dispatcher's own tests hold
 the latter.
 
+### `NtSetInformationObject`'s session classes change nothing
+
+`ObjectSessionInformation` (5) and `ObjectSessionObjectInformation` (6)
+check the caller's `SeTcbPrivilege` and that the handle names a
+directory, and then do nothing: NK keeps nothing per session in a
+directory. Windows refuses class 6 a second time on the same directory
+with `STATUS_ACCESS_DENIED`; NK succeeds again. No test makes the call
+from user mode, so the privilege check and `STATUS_ACCESS_VIOLATION`
+for a flags buffer that is not there are untested. Start at
+`object::directory::set_information_object`.
+
 ### Private namespaces: what is not Windows' or not tested
 
 `NtCreatePrivateNamespace` refuses `OBJ_EXCLUSIVE` with

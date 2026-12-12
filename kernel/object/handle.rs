@@ -1564,6 +1564,12 @@ pub(crate) unsafe fn close_in(
     handle: u64,
     rq: &Requestor<'_>,
 ) -> NTSTATUS {
+    // The handles that stand for the caller's own process, thread and
+    // tokens (-1 to -6) are in no table. Windows tells a user-mode
+    // caller that closes one that it has succeeded.
+    if rq.is_user() && (1..=6).contains(&handle.wrapping_neg()) {
+        return STATUS_SUCCESS;
+    }
     let (handle_table, owner_proc) = if handle & nk_ntabi::ob::KERNEL_HANDLE
         == nk_ntabi::ob::KERNEL_HANDLE
         || process.is_null()

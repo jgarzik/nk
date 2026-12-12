@@ -1,0 +1,7 @@
+# NtSetInformationObject takes the handle flags from a buffer longer than
+# two bytes, where Windows takes two bytes and no other length.
+scenario: x86_64
+fails: ob.set-information
+file: kernel/object/directory.rs
+replace:             if object_information_length != 2 {
+with:             if object_information_length < 2 {

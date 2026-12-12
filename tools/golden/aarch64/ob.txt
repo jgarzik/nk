@@ -23,6 +23,8 @@ ob.wait-handles.types ok
 ob.query-object ok
 ob.valid-access ok
 ob.private-namespace ok
+ob.close-pseudo ok
+ob.set-information ok
 ob.current-thread ok
 ob.handle.open-close-race ok
 ob.signal-wait.full-sem ok
