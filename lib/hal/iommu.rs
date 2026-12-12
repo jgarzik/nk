@@ -1383,6 +1383,9 @@ pub mod amdvi {
     pub const REG_CMD_BUF_BASE: usize = 0x0008;
     pub const REG_EVT_LOG_BASE: usize = 0x0010;
     pub const REG_CONTROL: usize = 0x0018;
+    /// Exclusion range base, with its enable and allow-all bits, and limit.
+    pub const REG_EXCLUSION_BASE: usize = 0x0020;
+    pub const REG_EXCLUSION_LIMIT: usize = 0x0028;
     pub const REG_EXT_FEATURES: usize = 0x0030;
     pub const REG_CMD_BUF_HEAD: usize = 0x2000;
     pub const REG_CMD_BUF_TAIL: usize = 0x2008;

@@ -21,6 +21,8 @@
 //!   command, each source's entry and interrupt table and the blocked
 //!   domain's translations then, and each other domain's translations
 //!   before the first entry names the domain.
+//! - No exclusion range: both registers are cleared when a unit starts,
+//!   whatever firmware left in them.
 //! - A source's `DTE setting` is what every `IVHD` entry naming it lets
 //!   through (`nk_acpi::ivrs::dte_setting_for`).
 //! - `Coherent` is always set: NK writes tables through the processor's
@@ -58,9 +60,9 @@ use nk_hal::iommu::{
         CTRL_HT_TUN_EN, CTRL_IOMMU_EN, CTRL_ISOC, CTRL_PASS_PW, CTRL_RES_PASS_PW, DTE_WORDS, Dte,
         DteInterrupts, EFR_IA_SUP, Event, IRT_ENTRIES, IRTE_ABSENT, REG_CMD_BUF_BASE,
         REG_CMD_BUF_HEAD, REG_CMD_BUF_TAIL, REG_CONTROL, REG_DEV_TAB_BASE, REG_EVT_LOG_BASE,
-        REG_EVT_LOG_HEAD, REG_EVT_LOG_TAIL, REG_EXT_FEATURES, REG_STATUS, RING_ENTRIES,
-        RING_ENTRY_WORDS, STATUS_CMD_BUF_RUN, STATUS_EVENT_LOG_INT, STATUS_EVENT_LOG_RUN,
-        STATUS_EVENT_OVERFLOW,
+        REG_EVT_LOG_HEAD, REG_EVT_LOG_TAIL, REG_EXCLUSION_BASE, REG_EXCLUSION_LIMIT,
+        REG_EXT_FEATURES, REG_STATUS, RING_ENTRIES, RING_ENTRY_WORDS, STATUS_CMD_BUF_RUN,
+        STATUS_EVENT_LOG_INT, STATUS_EVENT_LOG_RUN, STATUS_EVENT_OVERFLOW,
     },
     vtd::IrteAllocator,
 };
@@ -339,6 +341,11 @@ impl Unit {
         ) else {
             return false;
         };
+        // No exclusion range: one firmware left on would let devices reach
+        // it untranslated, blocked or not. Memory firmware needs a device
+        // to keep reaching (`IVMD`) is mapped in the device's domain.
+        mmio.write64(REG_EXCLUSION_BASE, 0);
+        mmio.write64(REG_EXCLUSION_LIMIT, 0);
         mmio.write64(REG_DEV_TAB_BASE, device_table);
         mmio.write64(REG_CMD_BUF_BASE, commands);
         mmio.write64(REG_CMD_BUF_HEAD, 0);
