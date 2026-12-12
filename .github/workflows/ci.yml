@@ -34,6 +34,9 @@ jobs:
 
       - name: Install host disk tools
         run: |
+          # NK's packages are Ubuntu's own. The runner image also lists
+          # Microsoft's package repository, and an outage there fails the update.
+          sudo find /etc/apt/sources.list.d -name 'microsoft*' -delete
           sudo apt-get update
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends mtools dosfstools ntfs-3g sleuthkit fdisk
 
@@ -93,6 +96,9 @@ jobs:
 
       - name: Install QEMU and disk tools
         run: |
+          # NK's packages are Ubuntu's own. The runner image also lists
+          # Microsoft's package repository, and an outage there fails the update.
+          sudo find /etc/apt/sources.list.d -name 'microsoft*' -delete
           sudo apt-get update
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends qemu-system-x86 ovmf mtools dosfstools ntfs-3g sleuthkit fdisk
 
@@ -143,6 +149,9 @@ jobs:
 
       - name: Install packages
         run: |
+          # NK's packages are Ubuntu's own. The runner image also lists
+          # Microsoft's package repository, and an outage there fails the update.
+          sudo find /etc/apt/sources.list.d -name 'microsoft*' -delete
           sudo apt-get update
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends qemu-system-arm qemu-efi-aarch64 ipxe-qemu mtools dosfstools ntfs-3g sleuthkit fdisk
 
