@@ -12,7 +12,10 @@
 //!   source past the table is refused by the unit itself.
 //! - The unit raises no interrupt. A command is followed by a
 //!   `COMPLETION_WAIT` whose store is polled, and the event log is read
-//!   when the HAL asks for faults.
+//!   when the HAL asks for faults. A unit that does not complete its
+//!   commands while starting is not used; one that stops completing them
+//!   later stops the machine, since NK frees and reuses what it told the
+//!   unit to forget.
 //! - `Coherent` is always set: NK writes tables through the processor's
 //!   cache. The other transport settings are firmware's, from the `IVHD`.
 //! - Page tables have 4 levels, which every unit has.
@@ -73,6 +76,8 @@ struct Source {
 /// One AMD-Vi unit (an `IVHD`).
 struct Unit {
     segment: u16,
+    /// Where its registers are, to name it by.
+    base_address: u64,
     ranges: Vec<DeviceRange>,
     specials: Vec<SpecialDevice>,
     mmio: IoMapping,
@@ -152,6 +157,7 @@ impl Unit {
         }
         Some(Self {
             segment: ivhd.pci_segment_group,
+            base_address: ivhd.base_address,
             ranges,
             specials,
             mmio,
@@ -273,16 +279,29 @@ impl Unit {
         false
     }
 
+    /// [`Self::submit`] on a running unit, for commands that make it forget
+    /// what NK has just taken away. The caller goes on to free a table or
+    /// hand an address to someone else, so a unit that does not answer
+    /// stops the machine: it may still be translating with what it cached.
+    fn forget(&mut self, commands: &[Command]) {
+        if !self.submit(commands) {
+            crate::debug::bugcheck(format_args!(
+                "AMD-Vi unit @{:#x} stopped taking commands",
+                self.base_address
+            ));
+        }
+    }
+
     /// Write `source`'s device table entry and have the unit forget the
     /// old one, with whatever `also` forgets.
     fn update_entry(&mut self, source: u16, also: Command) {
         self.write_entry(source);
-        let _ = self.submit(&[amdvi::cmd_invalidate_devtab_entry(source), also]);
+        self.forget(&[amdvi::cmd_invalidate_devtab_entry(source), also]);
     }
 
     /// Have the unit forget every cached translation of `domain_id`.
     fn invalidate_domain(&mut self, domain_id: u16) {
-        let _ = self.submit(&[amdvi::cmd_invalidate_domain_pages(domain_id)]);
+        self.forget(&[amdvi::cmd_invalidate_domain_pages(domain_id)]);
     }
 
     fn wait_status(&self, bit: u64, set: bool) -> bool {
@@ -423,7 +442,7 @@ impl Unit {
         };
         let word = amdvi::irte_word(index);
         table.write_u64(word, amdvi::irte_store(table.read_u64(word), index, entry));
-        let _ = self.submit(&[amdvi::cmd_invalidate_interrupt_table(source)]);
+        self.forget(&[amdvi::cmd_invalidate_interrupt_table(source)]);
     }
 }
 

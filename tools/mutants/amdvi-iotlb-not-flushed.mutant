@@ -3,4 +3,4 @@
 scenario: x86_64-amdvi-hw
 fails: iommu.hw.fault_block
 file: kernel/arch/x86_64/amdvi.rs
-remove:         let _ = self.submit(&[amdvi::cmd_invalidate_domain_pages(domain_id)]);
+remove:         self.forget(&[amdvi::cmd_invalidate_domain_pages(domain_id)]);
