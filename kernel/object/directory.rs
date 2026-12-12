@@ -792,6 +792,17 @@ fn type_information(ty: &'static object::ObjectType) -> nk_object::query::TypeIn
     }
 }
 
+/// The status for a structure `nk_object::query` would not write. A
+/// buffer whose address leaves no room for the structure below the end
+/// of the address space is one that cannot be addressed: Windows refuses
+/// a user-mode caller's with `STATUS_ACCESS_VIOLATION` when it probes it.
+fn refused(why: nk_object::query::Refused) -> NTSTATUS {
+    match why {
+        nk_object::query::Refused::NameTooLong => STATUS_NAME_TOO_LONG,
+        nk_object::query::Refused::Address => STATUS_ACCESS_VIOLATION,
+    }
+}
+
 /// `ObjectTypesInformation`: every type there is. A buffer too short for
 /// all of them is given the count and the types that fit whole, and is
 /// told how much all of them take; one too short for the count is told
@@ -813,8 +824,7 @@ fn query_types(
         return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
     }
     let mut out = crate::rt::try_zeroed_bytes(nk_object::query::types_size(&all))?;
-    nk_object::query::write_types(&mut out, &all, information.addr() as u64)
-        .ok_or(STATUS_NAME_TOO_LONG)?;
+    nk_object::query::write_types(&mut out, &all, information.addr() as u64).map_err(refused)?;
     let needed = u32::try_from(out.len()).map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
     if length < out.len() {
         let fits = nk_object::query::types_prefix(&all, length);
@@ -925,28 +935,34 @@ pub(crate) fn query_object(
             let name = super::query_name_for_info(&held)?;
             let size = query::name_size(name.as_ref().map(|name| name.len() * 2));
             let mut out = crate::rt::try_zeroed_bytes(size)?;
-            query::write_name(&mut out, name.as_deref(), information.addr() as u64)
-                .ok_or(STATUS_NAME_TOO_LONG)?;
-            let needed = u32::try_from(out.len()).map_err(|_| STATUS_NAME_TOO_LONG)?;
+            let written = query::write_name(&mut out, name.as_deref(), information.addr() as u64);
+            if written == Err(query::Refused::NameTooLong) {
+                return Err(nk_ntabi::nt_err!(STATUS_NAME_TOO_LONG));
+            }
+            let needed = u32::try_from(size).map_err(|_| STATUS_NAME_TOO_LONG)?;
             return_length.write_opt(needed)?;
-            if length < needed {
-                let hdr_size = query::STRING_HEADER;
-                if held.is(&object::FILE_TYPE) && (length as usize) >= hdr_size {
-                    // `IopQueryName` returns `STATUS_BUFFER_OVERFLOW` when the
-                    // caller's buffer fits `OBJECT_NAME_INFORMATION` but is too
-                    // small for the full device + file path.
-                    let avail = ((length as usize) - hdr_size) & !1usize;
-                    let avail_u16 = u16::try_from(avail).map_err(|_| STATUS_NAME_TOO_LONG)?;
-                    let mut trunc = out;
-                    let str_va = information
-                        .addr()
-                        .checked_add(hdr_size)
-                        .ok_or(STATUS_ACCESS_VIOLATION)?;
-                    write_unicode_header(&mut trunc[..hdr_size], avail_u16, avail_u16, str_va);
-                    information.copy_from_slice(&trunc[..hdr_size + avail])?;
-                    return Err(nk_ntabi::nt_err!(STATUS_BUFFER_OVERFLOW));
-                }
+            let hdr_size = query::STRING_HEADER;
+            // `IopQueryName` returns `STATUS_BUFFER_OVERFLOW` when the
+            // caller's buffer fits `OBJECT_NAME_INFORMATION` but is too
+            // small for the full device + file path.
+            let truncated =
+                length < needed && held.is(&object::FILE_TYPE) && (length as usize) >= hdr_size;
+            if length < needed && !truncated {
                 return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
+            }
+            // From here on the buffer is written to, so its address must
+            // be one the answer can be at.
+            written.map_err(refused)?;
+            if truncated {
+                let avail = ((length as usize) - hdr_size) & !1usize;
+                let avail_u16 = u16::try_from(avail).map_err(|_| STATUS_NAME_TOO_LONG)?;
+                let str_va = information
+                    .addr()
+                    .checked_add(hdr_size)
+                    .ok_or(STATUS_ACCESS_VIOLATION)?;
+                write_unicode_header(&mut out[..hdr_size], avail_u16, avail_u16, str_va);
+                information.copy_from_slice(&out[..hdr_size + avail])?;
+                return Err(nk_ntabi::nt_err!(STATUS_BUFFER_OVERFLOW));
             }
             information.copy_from_slice(&out)?;
             Ok(NtSuccess::SUCCESS)
@@ -961,7 +977,7 @@ pub(crate) fn query_object(
             let mut out = crate::rt::try_zeroed_bytes(needed)?;
             described
                 .write(&mut out, 0, information.addr() as u64)
-                .ok_or(STATUS_NAME_TOO_LONG)?;
+                .map_err(refused)?;
             information.copy_from_slice(&out)?;
             Ok(NtSuccess::SUCCESS)
         }

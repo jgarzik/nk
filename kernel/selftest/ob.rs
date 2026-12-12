@@ -1430,8 +1430,8 @@ mod query {
     use core::ptr::null;
     use nk_ntabi::ob::{Handle, OBJECT_ATTRIBUTES};
     use nk_ntabi::status::{
-        NTSTATUS, STATUS_INFO_LENGTH_MISMATCH, STATUS_INVALID_HANDLE, STATUS_INVALID_INFO_CLASS,
-        STATUS_SUCCESS,
+        NTSTATUS, STATUS_ACCESS_VIOLATION, STATUS_INFO_LENGTH_MISMATCH, STATUS_INVALID_HANDLE,
+        STATUS_INVALID_INFO_CLASS, STATUS_SUCCESS,
     };
 
     const BASIC: u32 = 0;
@@ -1464,6 +1464,16 @@ mod query {
             )
         };
         (status, returned)
+    }
+
+    /// A query into `length` bytes at the very top of the address
+    /// space, where no buffer is: only for a query that must be refused
+    /// before anything is written.
+    fn query_at_the_top(handle: Handle, class: u32, length: u32) -> NTSTATUS {
+        let nowhere = core::ptr::null_mut::<c_void>().wrapping_byte_sub(8);
+        // SAFETY: the service is to refuse the address without writing
+        // to it, which is what is tested; the return length is absent.
+        unsafe { NtQueryObject(handle, class, nowhere, length, core::ptr::null_mut()) }
     }
 
     fn word(buffer: &Buffer, at: usize) -> u32 {
@@ -1710,6 +1720,13 @@ mod query {
                     query(unnamed, class, buffer, 4096),
                     (STATUS_INVALID_INFO_CLASS, UNTOUCHED),
                 )?;
+            }
+            // A buffer at the top of the address space is refused, and
+            // no address beyond the end is computed for it.
+            for (class, length) in [(NAME, 4096), (TYPE, 4096), (TYPES, 16384)] {
+                if query_at_the_top(named, class, length) != STATUS_ACCESS_VIOLATION {
+                    return Err("a buffer at the top of the address space is not refused");
+                }
             }
             for class in [BASIC, NAME, TYPE, FLAGS, 99] {
                 expect(

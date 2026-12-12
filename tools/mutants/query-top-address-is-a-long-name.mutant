@@ -1,0 +1,8 @@
+# A buffer whose address leaves no room for the answer below the end of
+# the address space is reported as a name too long, where Windows
+# refuses the address.
+scenario: x86_64
+fails: ob.query-object
+file: kernel/object/directory.rs
+replace:         nk_object::query::Refused::Address => STATUS_ACCESS_VIOLATION,
+with:         nk_object::query::Refused::Address => STATUS_NAME_TOO_LONG,

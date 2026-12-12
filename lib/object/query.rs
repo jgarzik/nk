@@ -23,6 +23,18 @@ pub const ATTRIBUTE_EXCLUSIVE: u32 = 0x20;
 /// (`UNICODE_STRING`, 64-bit).
 pub const STRING_HEADER: usize = 16;
 
+/// Why a structure was not written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refused {
+    /// A name is longer than a counted string holds.
+    NameTooLong,
+    /// The caller's buffer is at an address so high that the structure
+    /// would run off the end of the address space: no such buffer can be
+    /// addressed, and the address of the name's characters, which is the
+    /// buffer's address plus an offset, cannot be computed.
+    Address,
+}
+
 /// `OBJECT_BASIC_INFORMATION`: what a handle is and what it names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Basic {
@@ -85,31 +97,47 @@ pub const fn name_size(name_bytes: Option<usize>) -> usize {
 /// Write `OBJECT_NAME_INFORMATION` for the name `name` to `out`, which
 /// is [`name_size`] bytes the caller has at address `at`: the header, the
 /// name, a terminator. With no name: an empty string with no buffer.
-/// `None` if the name is longer than a counted string holds.
-pub fn write_name(out: &mut [u8], name: Option<&[u16]>, at: u64) -> Option<()> {
+/// `at` is whatever address the caller of the service gave and is not
+/// trusted to be one a buffer can have: see [`Refused`].
+pub fn write_name(out: &mut [u8], name: Option<&[u16]>, at: u64) -> Result<(), Refused> {
     out.fill(0);
     match name {
         Some(name) => write_string(out, 0, name, STRING_HEADER, at),
-        None => Some(()),
+        None => Ok(()),
     }
 }
 
 /// A counted string's header at `header` in `out`, and its characters and
 /// a terminator at `text`; `at` is the address the caller has `out[0]` at.
-/// `None` if the name is longer than a counted string holds.
-fn write_string(out: &mut [u8], header: usize, name: &[u16], text: usize, at: u64) -> Option<()> {
+/// Nothing is written if the string is refused.
+fn write_string(
+    out: &mut [u8],
+    header: usize,
+    name: &[u16],
+    text: usize,
+    at: u64,
+) -> Result<(), Refused> {
     let bytes = name.len() * 2;
-    let length = u16::try_from(bytes).ok()?;
-    let maximum = u16::try_from(bytes + 2).ok()?;
+    let length = u16::try_from(bytes).map_err(|_| Refused::NameTooLong)?;
+    let maximum = u16::try_from(bytes + 2).map_err(|_| Refused::NameTooLong)?;
+    // `at` is the caller's to choose. The characters are at `at + text`
+    // and end `maximum` bytes later, and both must be addresses.
+    let characters = u64::try_from(text)
+        .ok()
+        .and_then(|text| at.checked_add(text))
+        .ok_or(Refused::Address)?;
+    characters
+        .checked_add(u64::from(maximum))
+        .ok_or(Refused::Address)?;
     out[header..header + 2].copy_from_slice(&length.to_le_bytes());
     out[header + 2..header + 4].copy_from_slice(&maximum.to_le_bytes());
     out[header + 4..header + 8].fill(0);
-    out[header + 8..header + 16].copy_from_slice(&(at + text as u64).to_le_bytes());
+    out[header + 8..header + 16].copy_from_slice(&characters.to_le_bytes());
     for (index, unit) in name.iter().enumerate() {
         out[text + index * 2..text + index * 2 + 2].copy_from_slice(&unit.to_le_bytes());
     }
     out[text + bytes..text + bytes + 2].fill(0);
-    Some(())
+    Ok(())
 }
 
 /// `OBJECT_TYPE_INFORMATION`: a type's name, how many objects and handles
@@ -152,9 +180,9 @@ impl TypeInformation<'_> {
 
     /// Write the structure at `offset` in `out`, which the caller has at
     /// address `at`. The words Windows leaves alone (two runs of four
-    /// after the counts) are written as zero. `None` if the name is
-    /// longer than a counted string holds.
-    pub fn write(&self, out: &mut [u8], offset: usize, at: u64) -> Option<()> {
+    /// after the counts) are written as zero. `at` is the caller's to
+    /// choose: see [`Refused`].
+    pub fn write(&self, out: &mut [u8], offset: usize, at: u64) -> Result<(), Refused> {
         let end = offset + self.size();
         out[offset..end].fill(0);
         write_string(out, offset, self.name, offset + Self::HEADER, at)?;
@@ -176,7 +204,7 @@ impl TypeInformation<'_> {
         out[offset + 88] = u8::from(self.security_required);
         out[offset + 89] = u8::from(self.maintain_handle_count);
         out[offset + 90] = self.index;
-        Some(())
+        Ok(())
     }
 }
 
@@ -191,10 +219,11 @@ pub fn types_size(types: &[TypeInformation<'_>]) -> usize {
 
 /// Write `OBJECT_TYPES_INFORMATION` for `types` to `out`, which is
 /// [`types_size`] bytes the caller has at address `at`: how many there
-/// are, then each in turn. `None` if a name is longer than a counted
-/// string holds.
-pub fn write_types(out: &mut [u8], types: &[TypeInformation<'_>], at: u64) -> Option<()> {
-    let count = u32::try_from(types.len()).ok()?;
+/// are, then each in turn. `at` is the caller's to choose: see
+/// [`Refused`].
+pub fn write_types(out: &mut [u8], types: &[TypeInformation<'_>], at: u64) -> Result<(), Refused> {
+    // A type's index is a byte: no table of types has more than a `u32` counts.
+    let count = u32::try_from(types.len()).unwrap_or(u32::MAX);
     out[..TYPES_HEADER as usize].fill(0);
     out[..4].copy_from_slice(&count.to_le_bytes());
     let mut offset = TYPES_HEADER as usize;
@@ -202,7 +231,7 @@ pub fn write_types(out: &mut [u8], types: &[TypeInformation<'_>], at: u64) -> Op
         ty.write(out, offset, at)?;
         offset += ty.size();
     }
-    Some(())
+    Ok(())
 }
 
 /// How much of the list of `types` a buffer of `length` bytes is given
@@ -305,7 +334,55 @@ mod tests {
     fn a_name_too_long_for_a_counted_string_is_refused() {
         let name = alloc::vec![u16::from(b'a'); 0x8000];
         let mut out = alloc::vec![0u8; name_size(Some(name.len() * 2))];
-        assert!(write_name(&mut out, Some(&name), 0).is_none());
+        assert_eq!(
+            write_name(&mut out, Some(&name), 0),
+            Err(Refused::NameTooLong)
+        );
+    }
+
+    /// The address of the characters is the caller's buffer address plus
+    /// an offset, and the caller chooses the address: one so high that
+    /// the structure would run off the end of the address space is
+    /// refused, never added past.
+    #[test]
+    fn a_buffer_at_the_top_of_the_address_space_is_refused() {
+        let name = wide("\\BaseNamedObjects\\NkOb\\q_event");
+        let size = name_size(Some(name.len() * 2));
+        let mut out = alloc::vec![0u8; size];
+        for at in [
+            u64::MAX,
+            u64::MAX - 8,
+            u64::MAX - 16,
+            u64::MAX - size as u64 + 1,
+        ] {
+            assert_eq!(write_name(&mut out, Some(&name), at), Err(Refused::Address));
+        }
+        // The highest address at which all of it can be addressed.
+        let last = u64::MAX - size as u64;
+        assert_eq!(write_name(&mut out, Some(&name), last), Ok(()));
+        assert_eq!(
+            u64::from_le_bytes(out[8..16].try_into().unwrap()),
+            last + 16
+        );
+        // A name that is not there has no address to compute.
+        assert_eq!(write_name(&mut out[..16], None, u64::MAX), Ok(()));
+
+        let type_name = wide("Event");
+        let ty = event(&type_name);
+        let mut out = alloc::vec![0u8; ty.size()];
+        assert_eq!(ty.write(&mut out, 0, u64::MAX - 100), Err(Refused::Address));
+        assert_eq!(ty.write(&mut out, 0, u64::MAX - 104), Err(Refused::Address));
+        assert_eq!(ty.write(&mut out, 0, u64::MAX - 116), Ok(()));
+
+        // In a list, the type that would run off the end is the one refused.
+        let names = [wide("Type"), wide("Directory"), wide("SymbolicLink")];
+        let list: Vec<TypeInformation<'_>> = names.iter().map(|name| event(name)).collect();
+        let mut out = alloc::vec![0u8; types_size(&list)];
+        assert_eq!(
+            write_types(&mut out, &list, u64::MAX - 300),
+            Err(Refused::Address)
+        );
+        assert_eq!(write_types(&mut out, &list, u64::MAX - 392), Ok(()));
     }
 
     #[test]
