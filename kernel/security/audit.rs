@@ -161,9 +161,10 @@ pub(crate) extern "C" fn SeAuditingHardLinkEventsWithContext(
     0
 }
 
-/// `SeAuditFipsCryptoSelftests`: audit a FIPS cryptographic self-test outcome
-/// (`cng.sys`). No-op while auditing is off.
-pub(crate) extern "C" fn SeAuditFipsCryptoSelftests(_success: u8) {}
+/// [`SeAuditFipsCryptoSelftests`](https://microsoft.github.io/windows-docs-rs/doc/windows/Wdk/Storage/FileSystem/fn.SeAuditFipsCryptoSelftests.html)
+/// (`ntifs.h`): audit the outcome of FIPS cryptographic self-test
+/// `_self_test_code` (`cng.sys`). No-op while auditing is off.
+pub(crate) extern "C" fn SeAuditFipsCryptoSelftests(_success: u8, _self_test_code: u32) {}
 
 /// [`SeSetAuditParameter`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-sesetauditparameter):
 /// populate slot `index` of a caller-allocated [`SE_ADT_PARAMETER_ARRAY`] with

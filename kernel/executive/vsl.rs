@@ -47,17 +47,19 @@ pub(crate) extern "C" fn VslExchangeEntropy(_entropy: *mut [u8; 64]) -> nk_ntabi
     nk_ntabi::status::STATUS_DEVICE_NOT_CONNECTED
 }
 
-/// `VslCreateSecureSection` (undocumented): create a VTL1-protected memory
-/// section. With virtual secure mode disabled, writes null and fails with
-/// `STATUS_DEVICE_NOT_CONNECTED`.
+/// [`VslCreateSecureSection`](https://microsoft.github.io/windows-docs-rs/doc/windows/Wdk/System/SystemServices/fn.VslCreateSecureSection.html)
+/// (`ntddk.h`): create a VTL1-protected memory section over `_mdl`'s pages
+/// for `_target_process`. With virtual secure mode disabled, writes a null
+/// handle and fails with `STATUS_DEVICE_NOT_CONNECTED`.
 ///
 /// # Safety
 /// `section_handle` is null or writable.
 pub(crate) unsafe extern "C" fn VslCreateSecureSection(
     section_handle: *mut *mut core::ffi::c_void,
-    _size: u64,
+    _target_process: *mut core::ffi::c_void,
+    _mdl: *const nk_ntabi::io::MDL,
+    _device_page_protection: u32,
     _attributes: u32,
-    _flags: u32,
 ) -> nk_ntabi::status::NTSTATUS {
     if !section_handle.is_null() {
         // SAFETY: checked non-null; per the contract.

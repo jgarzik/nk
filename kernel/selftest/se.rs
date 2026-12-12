@@ -261,7 +261,7 @@ fn well_known() -> Result<(), &'static str> {
         {
             return Err("SeReportSecurityEventWithSubCategory validation failed");
         }
-        audit::SeAuditFipsCryptoSelftests(1);
+        audit::SeAuditFipsCryptoSelftests(1, 0);
         let mut gen_close = 1u8;
         audit::SeOpenObjectAuditAlarm(
             core::ptr::null(),
