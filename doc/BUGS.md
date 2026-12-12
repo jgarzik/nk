@@ -45,8 +45,9 @@ guest virtual APIC mode fields and `XTSup`) is what lifts this.
 
 ### No test stalls an IOMMU
 
-All three backends stop the machine when a running unit no longer completes
-an invalidation, and abandon the IOMMU when it stalls while starting. No
+All three backends stop the machine when a running unit has not completed
+an invalidation after a second, and abandon the IOMMU when it stalls while
+starting. No
 scenario exercises either path: QEMU's units always answer and NK has no
 fault injection for device registers.
 

@@ -12,10 +12,10 @@
 //!   source past the table is refused by the unit itself.
 //! - The unit raises no interrupt. A command is followed by a
 //!   `COMPLETION_WAIT` whose store is polled, and the event log is read
-//!   when the HAL asks for faults. A unit that does not complete its
-//!   commands while starting is not used; one that stops completing them
-//!   later stops the machine, since NK frees and reuses what it told the
-//!   unit to forget.
+//!   when the HAL asks for faults. A unit has a second to complete its
+//!   commands. One that does not while starting is not used; one that
+//!   does not later stops the machine, since NK frees and reuses what it
+//!   told the unit to forget.
 //! - Nothing a unit cached under firmware's tables outlives them: it is
 //!   told to forget everything when it starts, or, where it lacks that
 //!   command, each source's entry and interrupt table and the blocked
@@ -44,6 +44,7 @@
 use crate::hal::iommu::{FrameTablePool, HwDomainId, HwFault, IrStatus, ReservedRegion};
 use crate::hal::pci;
 use crate::hal::platform;
+use crate::kcore::time::spin_until;
 use crate::memory::{OwnedFrame, OwnedFrames, PAGE_SIZE, Pa, io::IoMapping};
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
@@ -63,7 +64,9 @@ use nk_hal::iommu::{
 };
 
 /// Bounded poll iterations for a command to complete or a status bit to change.
-const POLL_LIMIT: u32 = 1_000_000;
+/// How long a unit has to answer a command or a register write. A stalled
+/// unit stops the machine, so this is far more than a working one takes.
+const ANSWER_MICROS: u64 = 1_000_000;
 
 /// The domain number a blocked device table entry carries
 /// ([`amdvi::Dte::encode`] with no translation); no domain is given it.
@@ -268,11 +271,9 @@ impl Unit {
         crate::arch::store_barrier();
         let mmio = self.mmio.mmio();
         mmio.write64(REG_CMD_BUF_TAIL, amdvi::ring_pointer(self.command_tail));
-        for _ in 0..POLL_LIMIT {
-            if self.wait.read_u64(0) == self.wait_value {
-                return true;
-            }
-            core::hint::spin_loop();
+        let (wait, wanted) = (&self.wait, self.wait_value);
+        if spin_until(ANSWER_MICROS, || wait.read_u64(0) == wanted) {
+            return true;
         }
         kprintln!(
             "iommu: AMD-Vi command wait timed out (status={:#x})",
@@ -308,13 +309,9 @@ impl Unit {
 
     fn wait_status(&self, bit: u64, set: bool) -> bool {
         let mmio = self.mmio.mmio();
-        for _ in 0..POLL_LIMIT {
-            if ((mmio.read64(REG_STATUS) & bit) != 0) == set {
-                return true;
-            }
-            core::hint::spin_loop();
-        }
-        false
+        spin_until(ANSWER_MICROS, || {
+            ((mmio.read64(REG_STATUS) & bit) != 0) == set
+        })
     }
 
     /// Start the unit: every source blocked, then the unit, its event log

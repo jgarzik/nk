@@ -9,6 +9,7 @@
 use crate::hal::iommu::{FrameTablePool, HwDomainId, HwFault, IrStatus, ReservedRegion};
 use crate::hal::pci;
 use crate::hal::platform;
+use crate::kcore::time::spin_until;
 use crate::memory::{OwnedFrame, PAGE_SIZE, Pa, io::IoMapping};
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
@@ -25,7 +26,9 @@ use nk_hal::iommu::{
 };
 
 /// Bounded poll iterations for VT-d command completion (MMIO status bits).
-const POLL_LIMIT: u32 = 1_000_000;
+/// How long a unit has to answer a command or a register write. A stalled
+/// unit stops the machine, so this is far more than a working one takes.
+const ANSWER_MICROS: u64 = 1_000_000;
 
 /// Flush one 4 KiB page-table/root/context frame to DRAM for non-coherent
 /// VT-d hardware (`ECAP.C == 0`).
@@ -150,26 +153,14 @@ impl VtdUnit {
         // Preserve sticky status bits per Intel VT-d spec (mask out one-shot command bits).
         let base = mmio.read32(REG_GSTS) & 0x96FF_FFFF;
         mmio.write32(REG_GCMD, base | set_bit);
-        for _ in 0..POLL_LIMIT {
-            if (mmio.read32(REG_GSTS) & wait_bit) != 0 {
-                return true;
-            }
-            core::hint::spin_loop();
-        }
-        false
+        spin_until(ANSWER_MICROS, || (mmio.read32(REG_GSTS) & wait_bit) != 0)
     }
 
     fn clear_gcmd(&self, clear_bit: u32, wait_bit: u32) -> bool {
         let mmio = self.mmio.mmio();
         let base = mmio.read32(REG_GSTS) & 0x96FF_FFFF;
         mmio.write32(REG_GCMD, base & !clear_bit);
-        for _ in 0..POLL_LIMIT {
-            if (mmio.read32(REG_GSTS) & wait_bit) == 0 {
-                return true;
-            }
-            core::hint::spin_loop();
-        }
-        false
+        spin_until(ANSWER_MICROS, || (mmio.read32(REG_GSTS) & wait_bit) == 0)
     }
 
     fn enable_qi(&mut self) -> bool {
@@ -236,16 +227,14 @@ impl VtdUnit {
         self.mmio.mmio().write64(REG_IQT, new_tail);
 
         let target = u64::from(seq);
-        for _ in 0..POLL_LIMIT {
+        let qi = self.qi.as_ref();
+        if spin_until(ANSWER_MICROS, || {
             if !coherent {
                 flush_vtd_page(status_pa);
             }
-            if let Some(qi_ref) = self.qi.as_ref()
-                && (qi_ref.status.read_u64(0) & 0xFFFF_FFFF) == target
-            {
-                return true;
-            }
-            core::hint::spin_loop();
+            qi.is_some_and(|qi| (qi.status.read_u64(0) & 0xFFFF_FFFF) == target)
+        }) {
+            return true;
         }
         let fsts = self.mmio.mmio().read32(REG_FSTS);
         kprintln!("iommu: VT-d QI wait timeout (seq={seq}, fsts={fsts:#x})");
@@ -344,13 +333,7 @@ impl VtdUnit {
             None => vtd::ccmd_invalidate_global(),
         };
         mmio.write64(REG_CCMD, cmd);
-        for _ in 0..POLL_LIMIT {
-            if (mmio.read64(REG_CCMD) & CCMD_ICC) == 0 {
-                return true;
-            }
-            core::hint::spin_loop();
-        }
-        false
+        spin_until(ANSWER_MICROS, || (mmio.read64(REG_CCMD) & CCMD_ICC) == 0)
     }
 
     /// Have the unit forget its cached translations. `false` if it did not
@@ -374,13 +357,7 @@ impl VtdUnit {
             None => vtd::iotlb_invalidate_global(),
         };
         mmio.write64(reg, cmd);
-        for _ in 0..POLL_LIMIT {
-            if (mmio.read64(reg) & IOTLB_IVT) == 0 {
-                return true;
-            }
-            core::hint::spin_loop();
-        }
-        false
+        spin_until(ANSWER_MICROS, || (mmio.read64(reg) & IOTLB_IVT) == 0)
     }
 
     fn sync_table_frame(&self, pa: Pa) {

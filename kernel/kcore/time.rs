@@ -151,6 +151,24 @@ pub(crate) fn stall(micros: u64) {
     }
 }
 
+/// Spin until `done` says so, for `micros` microseconds at most: whether it
+/// did. For a device that answers in its own time, where a count of spins
+/// measures nothing.
+pub(crate) fn spin_until(micros: u64, mut done: impl FnMut() -> bool) -> bool {
+    let start = arch::counter();
+    let wanted = micros_to_counter(micros, frequency());
+    loop {
+        if done() {
+            return true;
+        }
+        if arch::counter().wrapping_sub(start) >= wanted {
+            // Once more: the time may have run out between the two reads.
+            return done();
+        }
+        core::hint::spin_loop();
+    }
+}
+
 /// Write a `KSYSTEM_TIME` into `KUSER_SHARED_DATA` using Windows' seqlock
 /// publication order (`High2Time` -> `LowPart` -> `High1Time`) with atomic
 /// `Release` stores so readers on weakly ordered architectures (arm64) never
