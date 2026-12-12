@@ -471,6 +471,9 @@ pub(crate) fn handle_user_exception(frame: &mut Frame, code: u32, params: &[u64]
     for (slot, &val) in exc.ExceptionInformation.iter_mut().zip(params) {
         *slot = val;
     }
+    if crate::debug::trace_miss() {
+        crate::debug::calltrace::exception(frame.elr, frame.sp);
+    }
     let Some(new_sp) = push_exception_frame(frame.sp, &ctx, &exc) else {
         return terminate_user_trap(frame, code as NTSTATUS);
     };
