@@ -185,6 +185,8 @@ pub(super) fn write_port_message(
 }
 
 /// Wait until a message arrives in `port_obj`'s inbox (or `timeout` expires).
+/// A waitable port, or one with a completion port, is not waited on: with
+/// nothing queued the receive fails with `STATUS_UNSUCCESSFUL`.
 ///
 /// The inner `Err` is a wait that ended without a message: the time ran
 /// out, or an alert or a user APC ended it. The service returns that
@@ -223,7 +225,16 @@ pub(super) fn wait_for_inbox_message(
                     return Ok(Ok(msg));
                 }
                 Ok(None) => {
+                    // A port whose messages are announced, by a completion
+                    // packet or by its own handle, is received from when
+                    // the announcement comes: Windows 10 was measured to
+                    // fail a receive that finds such a port empty, whatever
+                    // its time limit, where any other port waits.
+                    let announced = port_obj.waitable || st.engine.port_iocp(port_id).is_some();
                     drop(st);
+                    if announced {
+                        return Err(nk_ntabi::nt_err!(STATUS_UNSUCCESSFUL));
+                    }
                     if timeout == Some(0) {
                         return Ok(Err(NtSuccess::TIMEOUT));
                     }

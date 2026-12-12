@@ -1,0 +1,8 @@
+# A receive on an empty port that has a completion port, or is waitable,
+# waits for a message instead of failing: a pool thread that receives
+# until the port is empty never returns to its pool.
+scenario: x86_64
+fails: alpc.receive.empty
+file: kernel/alpc/msg.rs
+replace:                     if announced {
+with:                     if !announced {

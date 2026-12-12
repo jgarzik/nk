@@ -6,7 +6,7 @@
 
 use crate::syscall::nt::{
     NtAlpcAcceptConnectPort, NtAlpcConnectPort, NtAlpcCreatePort, NtAlpcSendWaitReceivePort,
-    NtClose, NtWaitForSingleObject,
+    NtAlpcSetInformation, NtClose, NtCreateIoCompletion, NtWaitForSingleObject,
 };
 use crate::test::{Group, Report};
 use alloc::boxed::Box;
@@ -15,7 +15,8 @@ use core::ffi::c_void;
 use core::ptr::{null, null_mut};
 use nk_bootinfo::BootInfo;
 use nk_ntabi::alpc::{
-    ALPC_MSGFLG_RELEASE_MESSAGE, ALPC_MSGFLG_SYNC_REQUEST, ALPC_PORFLG_WAITABLE_PORT,
+    ALPC_ASSOCIATE_COMPLETION_PORT_INFORMATION, ALPC_MSGFLG_RELEASE_MESSAGE,
+    ALPC_MSGFLG_SYNC_REQUEST, ALPC_PORFLG_WAITABLE_PORT, ALPC_PORT_ASSOCIATE_COMPLETION_PORT,
     ALPC_PORT_ATTRIBUTES, LPC_CONNECTION_REQUEST, LPC_REQUEST, PORT_MESSAGE,
 };
 use nk_ntabi::io::UNICODE_STRING;
@@ -23,7 +24,7 @@ use nk_ntabi::ob::{Handle, OBJ_CASE_INSENSITIVE, OBJ_KERNEL_HANDLE, OBJECT_ATTRI
 use nk_ntabi::se::SECURITY_QUALITY_OF_SERVICE;
 use nk_ntabi::status::{
     NTSTATUS, STATUS_MESSAGE_LOST, STATUS_OBJECT_NAME_NOT_FOUND, STATUS_PORT_DISCONNECTED,
-    STATUS_SUCCESS, STATUS_TIMEOUT,
+    STATUS_SUCCESS, STATUS_TIMEOUT, STATUS_UNSUCCESSFUL,
 };
 use nk_ntabi::user::CLIENT_ID;
 
@@ -31,6 +32,7 @@ static GROUP: Group = Group {
     names: &[
         "alpc.wait.plain",
         "alpc.wait.waitable",
+        "alpc.receive.empty",
         "alpc.close.pending-connect",
         "alpc.close.pending-request",
         "alpc.connect.requirements",
@@ -42,6 +44,7 @@ static GROUP: Group = Group {
 fn run(r: &mut Report, _: &BootInfo) {
     r.check("alpc.wait.plain", wait_plain);
     r.check("alpc.wait.waitable", wait_waitable);
+    r.check("alpc.receive.empty", receive_empty);
     r.check("alpc.close.pending-connect", pending_connect);
     r.check("alpc.close.pending-request", pending_request);
     r.check("alpc.connect.requirements", requirements);
@@ -470,6 +473,71 @@ fn wait_waitable() -> Result<(), &'static str> {
     expect("a third count for two messages", wait(port), STATUS_TIMEOUT)?;
     let (status, _) = receive(port, &NOW);
     expect("the second message is not received", status, STATUS_SUCCESS)
+}
+
+/// A receive that finds the queue empty waits, unless the port announces
+/// its messages some other way: one that is waitable, or has a completion
+/// port, fails the receive at once.
+fn receive_empty() -> Result<(), &'static str> {
+    /// Too short to matter, long enough to be a wait.
+    static BRIEFLY: i64 = -200_000;
+    let mut made = Made(Vec::new());
+    let plain = create_unnamed(&mut made, 0)?;
+    let (status, _) = receive(plain, &BRIEFLY);
+    expect("an empty port does not wait", status, STATUS_TIMEOUT)?;
+
+    let waitable = create_unnamed(&mut made, ALPC_PORFLG_WAITABLE_PORT)?;
+    let (status, _) = receive(waitable, &BRIEFLY);
+    expect("an empty waitable port", status, STATUS_UNSUCCESSFUL)?;
+    let sent = send(
+        waitable,
+        ALPC_MSGFLG_RELEASE_MESSAGE,
+        &mut Packet::new(DATA),
+    );
+    expect("no message to the port itself", sent, STATUS_SUCCESS)?;
+    let (status, _) = receive(waitable, &BRIEFLY);
+    expect("a waitable port's message", status, STATUS_SUCCESS)?;
+    let (status, _) = receive(waitable, &NOW);
+    expect("a waitable port emptied", status, STATUS_UNSUCCESSFUL)?;
+
+    let completed = create_unnamed(&mut made, 0)?;
+    let mut completion = Handle::NULL;
+    // SAFETY: the handle is written to this stack.
+    let status = unsafe { NtCreateIoCompletion(&raw mut completion, 0x001F_0003, null(), 0) };
+    expect("no completion port", status, STATUS_SUCCESS)?;
+    made.keep(completion);
+    let association = ALPC_PORT_ASSOCIATE_COMPLETION_PORT {
+        CompletionKey: null_mut(),
+        CompletionPort: completion.as_raw(),
+    };
+    // SAFETY: the association is on this stack and of the length given.
+    let status = unsafe {
+        NtAlpcSetInformation(
+            completed,
+            ALPC_ASSOCIATE_COMPLETION_PORT_INFORMATION,
+            (&raw const association).cast(),
+            size_of::<ALPC_PORT_ASSOCIATE_COMPLETION_PORT>() as u32,
+        )
+    };
+    expect(
+        "the completion port is not associated",
+        status,
+        STATUS_SUCCESS,
+    )?;
+    let (status, _) = receive(completed, &BRIEFLY);
+    expect(
+        "an empty port with a completion port",
+        status,
+        STATUS_UNSUCCESSFUL,
+    )?;
+    let sent = send(
+        completed,
+        ALPC_MSGFLG_RELEASE_MESSAGE,
+        &mut Packet::new(DATA),
+    );
+    expect("no message to the port itself", sent, STATUS_SUCCESS)?;
+    let (status, _) = receive(completed, &BRIEFLY);
+    expect("a message with a completion port", status, STATUS_SUCCESS)
 }
 
 /// A client waiting for its connection to be answered is let go when the
