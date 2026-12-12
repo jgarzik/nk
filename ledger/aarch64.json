@@ -3351,10 +3351,10 @@
  "services": {
   "note": "NT system service dispatch table (SSDT) entries registered in kernel/syscall/mod.rs",
   "total": 471,
-  "implemented": 255,
-  "partial": 89,
+  "implemented": 259,
+  "partial": 90,
   "traps": 0,
-  "missing": 127,
+  "missing": 122,
   "registered": [
    {
     "number": 0,
@@ -3480,6 +3480,11 @@
     "number": 25,
     "name": "NtQueryInformationProcess",
     "state": "partial"
+   },
+   {
+    "number": 26,
+    "name": "NtWaitForMultipleObjects32",
+    "state": "implemented"
    },
    {
     "number": 27,
@@ -4112,6 +4117,11 @@
     "state": "implemented"
    },
    {
+    "number": 184,
+    "name": "NtCreatePrivateNamespace",
+    "state": "partial"
+   },
+   {
     "number": 188,
     "name": "NtCreateRegistryTransaction",
     "state": "partial"
@@ -4217,6 +4227,11 @@
     "state": "partial"
    },
    {
+    "number": 213,
+    "name": "NtDeletePrivateNamespace",
+    "state": "implemented"
+   },
+   {
     "number": 214,
     "name": "NtDeleteValueKey",
     "state": "implemented"
@@ -4260,6 +4275,11 @@
     "number": 230,
     "name": "NtFlushBuffersFileEx",
     "state": "partial"
+   },
+   {
+    "number": 231,
+    "name": "NtFlushInstallUILanguage",
+    "state": "implemented"
    },
    {
     "number": 232,
@@ -4470,6 +4490,11 @@
     "number": 294,
     "name": "NtOpenPartition",
     "state": "partial"
+   },
+   {
+    "number": 295,
+    "name": "NtOpenPrivateNamespace",
+    "state": "implemented"
    },
    {
     "number": 296,
