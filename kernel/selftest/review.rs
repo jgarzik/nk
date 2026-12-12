@@ -2144,86 +2144,101 @@ fn ob_partition_type() -> Result<(), &'static str> {
     Ok(())
 }
 
-/// `ObWaitForMultipleObjects` must accept the Windows 8+ 6-argument ABI
-/// `(count, handles, wait_type, wait_mode, alertable, timeout)` without
-/// misinterpreting `alertable = 1` as `timeout = 0x1`.
+/// `ObWaitForMultipleObjects` as `win32kfull.sys` calls it for
+/// `MsgWaitForMultipleObjectsEx`: seven parameters `(Count, Handles,
+/// AccessMode, WaitType, WaitMode, Alertable, Timeout)`, the two modes and
+/// `Alertable` one byte each in registers and stack slots whose other bits
+/// are whatever the caller left there.
+///
+/// `AccessMode` is the mode the handles are looked up in: user mode needs
+/// `SYNCHRONIZE` on each and takes no kernel handle, kernel mode takes
+/// either, whatever the thread's previous mode.
 fn ob_wait_multiple_abi() -> Result<(), &'static str> {
-    use crate::object::object::{EVENT_TYPE, ObWaitForMultipleObjects};
-    use nk_ntabi::io::USER_MODE;
-    use nk_ntabi::status::STATUS_SUCCESS;
+    use crate::object::object::EVENT_TYPE;
+    use nk_ntabi::ob::Handle;
+    use nk_ntabi::status::{NTSTATUS, STATUS_ACCESS_DENIED, STATUS_SUCCESS, STATUS_TIMEOUT};
+    type Wait =
+        unsafe extern "C" fn(u32, *const Handle, u64, u32, u64, u64, *const i64) -> NTSTATUS;
+    /// What a caller leaves above a byte it passes.
+    const LEFT: u64 = 0xFFFF_8000_994B_1000;
+    const KERNEL: u64 = LEFT;
+    const USER: u64 = LEFT | 1;
+    const WAIT_ANY: u32 = 1;
+    let export = crate::export::resolve(b"ntoskrnl.exe", b"ObWaitForMultipleObjects")
+        .ok_or("ObWaitForMultipleObjects is not exported")?;
+    // SAFETY: the export's address, with the parameters `win32kfull.sys` passes.
+    let wait = unsafe { core::mem::transmute::<u64, Wait>(export) };
 
-    let ev = crate::object::object::create(&EVENT_TYPE, size_of::<KEVENT>())
-        .ok_or("create event failed")?;
-    // SAFETY: `ev` is a newly created `KEVENT`; initialize it signaled.
-    unsafe { wait::init_event_raw(ev.cast(), crate::kcore::EventKind::Notification, true) };
-    // SAFETY: `ev` is a live `KEVENT` object.
-    let h = unsafe { handle::open(ev, 0x001F_0003) }.map_err(|_| {
-        // SAFETY: release creator reference on error.
+    // An event with handles to it: `kernel` chooses the kernel handle
+    // table, `access` is what the handle grants.
+    let event = |signaled: bool, access: u32, kernel: bool| -> Result<u64, &'static str> {
+        let ev = crate::object::object::create(&EVENT_TYPE, size_of::<KEVENT>())
+            .ok_or("create event failed")?;
+        // SAFETY: `ev` is a newly created `KEVENT`.
+        unsafe { wait::init_event_raw(ev.cast(), crate::kcore::EventKind::Notification, signaled) };
+        // SAFETY: `ev` is a live `KEVENT` object.
+        let opened = unsafe {
+            handle::open_with(
+                ev,
+                access,
+                nk_object::handles::Attributes::default(),
+                kernel,
+            )
+        };
+        // SAFETY: the handle owns its own reference; this drops the creator's.
         unsafe { crate::object::object::dereference(ev) };
-        "open handle failed"
-    })?;
-    // SAFETY: handle now owns the reference.
-    unsafe { crate::object::object::dereference(ev) };
-
-    let handles = [nk_ntabi::ob::Handle::from_u64(h)];
-    let zero_timeout: i64 = 0;
-    // SAFETY: `handles` has 1 valid handle; `zero_timeout` is readable.
-    let st = unsafe {
-        ObWaitForMultipleObjects(
-            1,
-            handles.as_ptr(),
-            1,         // WaitAny
-            USER_MODE, // wait_mode = 1
-            1,         // alertable = TRUE (1)
-            &raw const zero_timeout,
-        )
+        opened.map_err(|_| "open handle failed")
     };
-    let _ = handle::close(h);
-    if st != STATUS_SUCCESS {
-        return Err("ObWaitForMultipleObjects(6-arg ABI) failed on signaled event");
-    }
-
-    // Kernel handle passed to `ObWaitForMultipleObjects` while `PreviousMode == USER_MODE`
-    // must succeed, matching `ObWaitForSingleObject` (`Requestor::kernel()`).
-    let ev2 = crate::object::object::create(&EVENT_TYPE, size_of::<KEVENT>())
-        .ok_or("create event2 failed")?;
-    // SAFETY: `ev2` is a newly created `KEVENT`; initialize it signaled.
-    unsafe { wait::init_event_raw(ev2.cast(), crate::kcore::EventKind::Notification, true) };
-    // SAFETY: `ev2` is a live `KEVENT` object.
-    let kh = unsafe {
-        handle::open_with(
-            ev2,
-            0x001F_0003,
-            nk_object::handles::Attributes::default(),
-            true,
-        )
-    }
-    .map_err(|_| {
-        // SAFETY: release creator reference on error.
-        unsafe { crate::object::object::dereference(ev2) };
-        "open kernel handle failed"
-    })?;
-    // SAFETY: handle now owns the reference.
-    unsafe { crate::object::object::dereference(ev2) };
-    let khandles = [nk_ntabi::ob::Handle::from_u64(kh)];
-    // SAFETY: temporarily flip `PreviousMode` to `USER_MODE` and restore unconditionally.
-    let st_kern_in_user = unsafe {
-        let prev =
-            crate::kcore::thread::set_previous_mode(crate::syscall::capture::PreviousMode::User);
-        let r = ObWaitForMultipleObjects(
-            1,
-            khandles.as_ptr(),
-            1,
-            USER_MODE,
-            0,
-            &raw const zero_timeout,
-        );
-        crate::kcore::thread::set_previous_mode(prev);
-        r
+    let all = 0x001F_0003;
+    let set = event(true, all, false)?;
+    let clear = event(false, all, false)?;
+    let no_synchronize = event(true, 0x0002, false)?;
+    let kernel_handle = event(true, all, true)?;
+    let soon: i64 = -10_000;
+    let one = |handle: u64, access: u64, alertable: u64, timeout: *const i64| {
+        let handles = [Handle::from_u64(handle)];
+        // SAFETY: one handle on this stack; the timeout is null or on the caller's.
+        unsafe {
+            wait(
+                1,
+                handles.as_ptr(),
+                access,
+                WAIT_ANY,
+                USER,
+                alertable,
+                timeout,
+            )
+        }
     };
-    let _ = handle::close(kh);
-    if st_kern_in_user != STATUS_SUCCESS {
-        return Err("ObWaitForMultipleObjects rejected kernel handle under UserMode");
+    // SAFETY: restored below, whatever the waits answer.
+    let previous = unsafe {
+        crate::kcore::thread::set_previous_mode(crate::syscall::capture::PreviousMode::User)
+    };
+    let results = [
+        one(set, USER, LEFT, core::ptr::null()),
+        one(set, USER, LEFT | 1, core::ptr::null()),
+        one(clear, USER, LEFT, &raw const soon),
+        one(no_synchronize, USER, LEFT, core::ptr::null()),
+        one(no_synchronize, KERNEL, LEFT, core::ptr::null()),
+        one(kernel_handle, KERNEL, LEFT, core::ptr::null()),
+        one(kernel_handle, USER, LEFT, &raw const soon),
+    ];
+    // SAFETY: the mode this test was entered in.
+    unsafe { crate::kcore::thread::set_previous_mode(previous) };
+    for made in [set, clear, no_synchronize, kernel_handle] {
+        let _ = handle::close(made);
+    }
+    if results[..2] != [STATUS_SUCCESS; 2] {
+        return Err("a signaled event did not end the wait, alertable or not");
+    }
+    if results[2] != STATUS_TIMEOUT {
+        return Err("the seventh parameter was not taken for the time limit");
+    }
+    if results[3] != STATUS_ACCESS_DENIED || results[4] != STATUS_SUCCESS {
+        return Err("SYNCHRONIZE was not asked of a user-mode handle, and only of one");
+    }
+    if results[5] != STATUS_SUCCESS || results[6] >= 0 {
+        return Err("a kernel handle was not taken in kernel mode, and only there");
     }
     Ok(())
 }

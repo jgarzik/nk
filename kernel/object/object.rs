@@ -1787,15 +1787,20 @@ pub(crate) unsafe extern "C" fn ObWaitForSingleObject(
 
 /// `ObWaitForMultipleObjects`: wait on an array of object handles.
 ///
-/// Windows 8+ exports this 6-argument Object Manager wait helper with an
-/// explicit `wait_mode` (`KernelMode = 0`, `UserMode = 1`) before `alertable`
-/// and `timeout`.
+/// Microsoft publishes no prototype. `win32kfull.sys` calls it for
+/// `MsgWaitForMultipleObjectsEx` with seven arguments, and the pinned
+/// kernel uses them so: `access_mode` (one byte) is the mode the handles
+/// are looked up in, where user mode needs `SYNCHRONIZE` on each and takes
+/// no kernel handle; `wait_type`, `wait_mode` (one byte), `alertable` (one
+/// byte) and `timeout` are what `KeWaitForMultipleObjects` is given. The
+/// handle array is the caller's own, in kernel memory, whatever the mode.
 ///
 /// # Safety
 /// `handles` points to `count` handles; `timeout` is null or readable.
 pub(crate) unsafe extern "C" fn ObWaitForMultipleObjects(
     count: u32,
     handles: *const nk_ntabi::ob::Handle,
+    access_mode: i8,
     wait_type: u32,
     wait_mode: i8,
     alertable: u8,
@@ -1814,9 +1819,13 @@ pub(crate) unsafe extern "C" fn ObWaitForMultipleObjects(
     else {
         return STATUS_INSUFFICIENT_RESOURCES;
     };
-    // SAFETY: `ObWaitForMultipleObjects` is a kernel-mode export, matching
-    // `ObWaitForSingleObject` (`Requestor::kernel()`).
-    let rq = unsafe { crate::syscall::capture::Requestor::kernel() };
+    // SAFETY: the mode the caller, a driver, asks the handles to be looked
+    // up in; nothing is read through the requestor but the handles.
+    let rq = unsafe {
+        crate::syscall::capture::Requestor::from_mode(
+            crate::syscall::capture::PreviousMode::from_raw(access_mode),
+        )
+    };
     for i in 0..n {
         // SAFETY: `handles` points to `count` kernel-accessible handle values (`i < count`).
         let h = unsafe { handles.wrapping_add(i).read_unaligned() };
