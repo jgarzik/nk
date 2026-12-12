@@ -28,8 +28,8 @@ extern crate alloc;
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 use nk_ntabi::alpc::{
-    LPC_CANCELED, LPC_CONNECTION_REPLY, LPC_CONNECTION_REQUEST, LPC_DATAGRAM,
-    LPC_KERNELMODE_MESSAGE, LPC_PORT_CLOSED, LPC_REPLY, LPC_REQUEST,
+    LPC_CANCELED, LPC_CONNECTION_REPLY, LPC_CONNECTION_REQUEST, LPC_CONTINUATION_REQUIRED,
+    LPC_DATAGRAM, LPC_KERNELMODE_MESSAGE, LPC_PORT_CLOSED, LPC_REPLY, LPC_REQUEST,
 };
 
 /// Unique non-zero identifier for an ALPC port inside the [`Engine`].
@@ -1724,6 +1724,30 @@ impl<P: Default, S: Default, W, H, I: Clone, C: Clone> Engine<P, S, W, H, I, C> 
     }
 }
 
+/// The bits of a message's `Type` that are its user-mode sender's to set,
+/// as Windows 10 was measured to hand them on: `LPC_NO_IMPERSONATE` and
+/// the low four bits of the high byte.
+const SENDER_TYPE_BITS: u16 = 0x4F00;
+
+/// The `Type` a receiver is handed for a message a user-mode caller sent,
+/// which wrote `written` there: a request when the send `expects_reply`,
+/// a datagram otherwise, with the bits that are the sender's to set.
+///
+/// The kinds other than these two are the kernel's to send (a port
+/// closed, a client died, a connection request), and
+/// `LPC_KERNELMODE_MESSAGE` says a driver sent the message; servers act
+/// on both without looking further, so neither is taken from the sender.
+/// Windows sets `LPC_CONTINUATION_REQUIRED` on a request itself; here a
+/// request has it when its sender wrote it.
+pub const fn user_message_type(written: u16, expects_reply: bool) -> u16 {
+    let senders = written & SENDER_TYPE_BITS;
+    if expects_reply {
+        LPC_REQUEST | senders | (written & LPC_CONTINUATION_REQUIRED)
+    } else {
+        LPC_DATAGRAM | senders
+    }
+}
+
 /// Keep `LPC_CANCELED` and `LPC_CONNECTION_REPLY` referenced for completeness.
 pub const _USED_CONSTS: (u16, u16) = (LPC_CANCELED, LPC_CONNECTION_REPLY);
 
@@ -1773,6 +1797,55 @@ mod tests {
             .accept_connect(conn, from_driver, true, 0, Vec::new(), None, 0, 4096)
             .unwrap();
         assert!(server.is_some());
+    }
+
+    #[test]
+    fn a_user_mode_sender_does_not_type_its_message() {
+        use nk_ntabi::alpc::{LPC_CLIENT_DIED, LPC_KERNELMODE_MESSAGE, LPC_NO_IMPERSONATE};
+        // Whatever kind the sender wrote, the receiver is handed a
+        // request or a datagram, as the send was.
+        for written in [
+            0,
+            LPC_REQUEST,
+            LPC_REPLY,
+            LPC_DATAGRAM,
+            LPC_PORT_CLOSED,
+            LPC_CLIENT_DIED,
+            LPC_CONNECTION_REQUEST,
+            LPC_CONNECTION_REPLY,
+            LPC_CANCELED,
+            0x00FF,
+        ] {
+            assert_eq!(user_message_type(written, true), LPC_REQUEST);
+            assert_eq!(user_message_type(written, false), LPC_DATAGRAM);
+        }
+        // A message is not marked a driver's by its sender.
+        for written in [
+            LPC_KERNELMODE_MESSAGE,
+            LPC_KERNELMODE_MESSAGE | LPC_REQUEST,
+            LPC_KERNELMODE_MESSAGE | LPC_PORT_CLOSED,
+            0x1000,
+        ] {
+            assert_eq!(user_message_type(written, true), LPC_REQUEST);
+            assert_eq!(user_message_type(written, false), LPC_DATAGRAM);
+        }
+        // The bits Windows hands on from the sender are handed on.
+        assert_eq!(
+            user_message_type(LPC_NO_IMPERSONATE, false),
+            LPC_NO_IMPERSONATE | LPC_DATAGRAM
+        );
+        assert_eq!(user_message_type(0x0100, true), 0x0100 | LPC_REQUEST);
+        assert_eq!(user_message_type(0xFFFF, false), 0x4F00 | LPC_DATAGRAM);
+        // "Continuation required" stays on a request and comes off a
+        // datagram.
+        assert_eq!(
+            user_message_type(0xFFFF, true),
+            0x4F00 | LPC_CONTINUATION_REQUIRED | LPC_REQUEST
+        );
+        assert_eq!(
+            user_message_type(LPC_CONTINUATION_REQUIRED | LPC_DATAGRAM, false),
+            LPC_DATAGRAM
+        );
     }
 
     #[test]

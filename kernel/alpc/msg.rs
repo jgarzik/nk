@@ -433,6 +433,17 @@ pub(super) fn send_wait_receive_core<'s>(
                             || (hdr.Type & 0x2000) != 0
                             || port_has_iocp)));
             let expects_reply = is_sync || is_async_req;
+            // What a user-mode caller wrote in `Type` chose the kind of
+            // send above and goes no further: the receiver is handed the
+            // kernel's word for what it was sent.
+            let hdr = if rq.is_user() {
+                PORT_MESSAGE {
+                    Type: nk_alpc::user_message_type(hdr.Type, expects_reply),
+                    ..hdr
+                }
+            } else {
+                hdr
+            };
             let waiter = is_sync.then(WaiterEvent::new);
             let mut waiter_slot = waiter.clone();
             let mut sender_snap = capture_current_sender();
