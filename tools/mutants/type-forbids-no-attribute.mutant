@@ -1,0 +1,6 @@
+# The key type forbids a handle none of the attributes Windows forbids it.
+scenario: x86_64
+fails: ob.type-rights
+file: kernel/object/object.rs
+replace:     .built(0x030, SECURITY_REQUIRED, 1, [192, 0]);
+with:     .built(0x000, SECURITY_REQUIRED, 1, [192, 0]);
