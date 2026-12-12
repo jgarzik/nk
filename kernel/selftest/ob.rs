@@ -661,32 +661,64 @@ fn next_process_test() -> Result<(), &'static str> {
     Ok(())
 }
 
-/// `PsGetJobServerSilo`, called through the export as a driver calls it:
-/// it takes the job and where to put the silo, and answers with a status.
-/// No job is refused, with nothing written; so is an object that is not
-/// a job.
+/// `PsGetJobServerSilo` and `PsGetJobSilo`, called through the exports as
+/// a driver calls them, against what the pinned Windows kernel answers
+/// for a job that is in no silo, the only kind NK has: its server silo
+/// is the host's (null, success), and it has no silo of its own
+/// (`STATUS_JOB_NO_CONTAINER`, nothing written). No job is refused by
+/// both; `PsGetJobServerSilo` clears the caller's pointer as it does.
 fn job_server_silo() -> Result<(), &'static str> {
-    use nk_ntabi::status::{STATUS_INVALID_PARAMETER, STATUS_OBJECT_TYPE_MISMATCH};
-    type GetJobServerSilo = unsafe extern "C" fn(
-        *mut core::ffi::c_void,
-        *mut *mut core::ffi::c_void,
-    ) -> nk_ntabi::status::NTSTATUS;
-    let export = crate::export::resolve(b"ntoskrnl.exe", b"PsGetJobServerSilo")
-        .ok_or("PsGetJobServerSilo is not exported")?;
-    // SAFETY: the export's address, with the parameters ntddk.h gives it.
-    let get = unsafe { core::mem::transmute::<u64, GetJobServerSilo>(export) };
+    use nk_ntabi::status::{
+        NTSTATUS, STATUS_INVALID_PARAMETER, STATUS_JOB_NO_CONTAINER, STATUS_SUCCESS,
+    };
+    type GetSilo =
+        unsafe extern "C" fn(*mut core::ffi::c_void, *mut *mut core::ffi::c_void) -> NTSTATUS;
+    let export = |name: &[u8]| -> Result<GetSilo, &'static str> {
+        let address = crate::export::resolve(b"ntoskrnl.exe", name)
+            .ok_or("a silo routine is not exported")?;
+        // SAFETY: the export's address, with the parameters ntddk.h gives it.
+        Ok(unsafe { core::mem::transmute::<u64, GetSilo>(address) })
+    };
+    let server_silo = export(b"PsGetJobServerSilo")?;
+    let own_silo = export(b"PsGetJobSilo")?;
     let untouched = core::ptr::dangling_mut::<core::ffi::c_void>();
+
     let mut silo = untouched;
     // SAFETY: no job, and a pointer to this stack.
-    if unsafe { get(core::ptr::null_mut(), &raw mut silo) } != STATUS_INVALID_PARAMETER
+    if unsafe { server_silo(core::ptr::null_mut(), &raw mut silo) } != STATUS_INVALID_PARAMETER
+        || !silo.is_null()
+    {
+        return Err("PsGetJobServerSilo: no job was taken for a job, or the pointer was left");
+    }
+    silo = untouched;
+    // SAFETY: as above.
+    if unsafe { own_silo(core::ptr::null_mut(), &raw mut silo) } != STATUS_INVALID_PARAMETER
         || silo != untouched
     {
-        return Err("no job was taken for a job, or the caller's pointer was written");
+        return Err("PsGetJobSilo: no job was taken for a job, or the pointer was written");
     }
-    let process = crate::process::process::system().cast();
-    // SAFETY: the System process, a live object that is not a job.
-    if unsafe { get(process, &raw mut silo) } != STATUS_OBJECT_TYPE_MISMATCH || silo != untouched {
-        return Err("a process was taken for a job");
+
+    let mut handle = nk_ntabi::ob::Handle::NULL;
+    // SAFETY: the handle goes to this stack; a job with no name.
+    if unsafe {
+        crate::syscall::nt::NtCreateJobObject(&raw mut handle, 0x1F_001F, core::ptr::null())
+    } != STATUS_SUCCESS
+    {
+        return Err("NtCreateJobObject failed");
+    }
+    let job = handle::reference(handle.as_u64(), Some(&object::JOB_TYPE));
+    handle::close(handle.as_u64());
+    let job = job.map_err(|_| "the job's handle does not name it")?;
+    let job_body = core::ptr::without_provenance_mut::<core::ffi::c_void>(job.addr());
+    // SAFETY: a live job, held by `job`, and a pointer to this stack.
+    if unsafe { server_silo(job_body, &raw mut silo) } != STATUS_SUCCESS || !silo.is_null() {
+        return Err("PsGetJobServerSilo: a job in no silo is not in the host's server silo");
+    }
+    silo = untouched;
+    // SAFETY: as above.
+    if unsafe { own_silo(job_body, &raw mut silo) } != STATUS_JOB_NO_CONTAINER || silo != untouched
+    {
+        return Err("PsGetJobSilo: a job in no silo was given one");
     }
     Ok(())
 }
