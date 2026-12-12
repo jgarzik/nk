@@ -13,15 +13,25 @@
 //! words, and its data. A name is UTF-16 with no terminator; a SID item
 //! may be longer than its SID.
 //!
-//! A descriptor holds at most one name and one label, and no SID twice.
+//! A descriptor holds at most one name and one label, and no SID twice,
+//! and is less than 32768 bytes.
 //!
 //! Two descriptors name the same namespace when their items are the
 //! same, in whatever order: the same name to the letter and its case,
 //! the same SIDs, the same label. The flags and anything after the last
 //! item take no part.
 
+use alloc::vec::Vec;
+
 /// The size of the header before the first item.
 pub const HEADER: usize = 16;
+
+/// The most bytes a descriptor may be: Windows takes one of 32760 bytes
+/// and refuses one of 32768, whatever is in it.
+pub const MOST: usize = 0x7FFF;
+
+/// The most bytes of items after the header.
+pub const MOST_ITEMS: usize = MOST - HEADER;
 
 /// The size of the two words each item begins with.
 const ITEM_HEADER: usize = 8;
@@ -35,6 +45,8 @@ pub enum Error {
     DuplicateName,
     /// It has two integrity labels: `STATUS_DUPLICATE_OBJECTID`.
     DuplicateLabel,
+    /// No memory to list its SIDs: `STATUS_INSUFFICIENT_RESOURCES`.
+    NoMemory,
 }
 
 /// What an item is.
@@ -56,13 +68,15 @@ pub struct Item<'a> {
     pub data: &'a [u8],
 }
 
-/// A descriptor whose every item has been checked.
-#[derive(Debug, Clone, Copy)]
+/// A descriptor whose every item has been checked. Each item is read
+/// once, however many there are: the descriptor is a user-mode
+/// caller's, and its cost must not grow faster than its length.
+#[derive(Debug)]
 pub struct Boundary<'a> {
-    /// The items, from the first one's type to the end of the last one's
-    /// data.
-    items: &'a [u8],
-    count: u32,
+    name: Option<&'a [u8]>,
+    /// The SIDs from the least up, as bytes; none is there twice.
+    sids: Vec<&'a [u8]>,
+    label: Option<&'a [u8]>,
 }
 
 fn word(bytes: &[u8], at: usize) -> Option<u32> {
@@ -78,9 +92,18 @@ fn sid_length(data: &[u8]) -> Option<usize> {
     (revision == 1 && count <= 15 && length <= data.len()).then_some(length)
 }
 
+#[cfg(test)]
+std::thread_local! {
+    /// How many items this thread has read, for the test that a
+    /// descriptor's cost grows with its length and no faster.
+    static ITEMS_READ: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
+
 /// The item at the start of `bytes`, and how many bytes it takes up to
 /// the next one (which starts at a multiple of eight) or to the end.
 fn read_item(bytes: &[u8]) -> Option<(Item<'_>, usize)> {
+    #[cfg(test)]
+    ITEMS_READ.with(|read| read.set(read.get() + 1));
     let size = usize::try_from(word(bytes, 4)?).ok()?;
     let data = bytes.get(ITEM_HEADER..size)?;
     let item = match word(bytes, 0)? {
@@ -108,26 +131,28 @@ pub fn parse(bytes: &[u8]) -> Result<Boundary<'_>, Error> {
         return Err(Error::Invalid);
     }
     let mut rest = &bytes[HEADER..];
-    let (mut named, mut labelled) = (false, false);
-    for index in 0..count {
+    let mut boundary = Boundary {
+        name: None,
+        sids: Vec::new(),
+        label: None,
+    };
+    for _ in 0..count {
         let (item, step) = read_item(rest).ok_or(Error::Invalid)?;
         match item.kind {
-            Kind::Name if core::mem::replace(&mut named, true) => {
-                return Err(Error::DuplicateName);
-            }
-            Kind::Label if core::mem::replace(&mut labelled, true) => {
-                return Err(Error::DuplicateLabel);
-            }
-            Kind::Sid => {
-                let earlier = Boundary {
-                    items: &bytes[HEADER..],
-                    count: index,
-                };
-                if earlier.items().any(|other| other == item) {
-                    return Err(Error::Invalid);
+            Kind::Name => {
+                if boundary.name.replace(item.data).is_some() {
+                    return Err(Error::DuplicateName);
                 }
             }
-            Kind::Name | Kind::Label => {}
+            Kind::Label => {
+                if boundary.label.replace(item.data).is_some() {
+                    return Err(Error::DuplicateLabel);
+                }
+            }
+            Kind::Sid => {
+                boundary.sids.try_reserve(1).map_err(|_| Error::NoMemory)?;
+                boundary.sids.push(item.data);
+            }
         }
         rest = &rest[step..];
     }
@@ -136,10 +161,17 @@ pub fn parse(bytes: &[u8]) -> Result<Boundary<'_>, Error> {
     if rest.len() > ITEM_HEADER {
         return Err(Error::Invalid);
     }
-    Ok(Boundary {
-        items: &bytes[HEADER..bytes.len() - rest.len()],
-        count,
-    })
+    // Windows refuses a name of no characters that is all the
+    // descriptor holds, and takes one beside a SID.
+    if boundary.name == Some(&[]) && boundary.sids.is_empty() && boundary.label.is_none() {
+        return Err(Error::Invalid);
+    }
+    // Sorted, a SID that is there twice is next to itself.
+    boundary.sids.sort_unstable();
+    if boundary.sids.windows(2).any(|pair| pair[0] == pair[1]) {
+        return Err(Error::Invalid);
+    }
+    Ok(boundary)
 }
 
 /// The size a descriptor says it has, from its header: how many bytes of
@@ -147,18 +179,19 @@ pub fn parse(bytes: &[u8]) -> Result<Boundary<'_>, Error> {
 /// the size does not hold one.
 pub fn total_size(header: &[u8]) -> Option<usize> {
     let total = usize::try_from(word(header, 8)?).ok()?;
-    (total >= HEADER).then_some(total)
+    (HEADER..=MOST).contains(&total).then_some(total)
 }
 
 impl<'a> Boundary<'a> {
-    /// The items in the order the descriptor has them.
-    pub fn items(&self) -> impl Iterator<Item = Item<'a>> + use<'a> {
-        let mut rest = self.items;
-        (0..self.count).map_while(move |_| {
-            let (item, step) = read_item(rest)?;
-            rest = &rest[step..];
-            Some(item)
-        })
+    /// The items in the order the key has them, which is the same for
+    /// every order a descriptor may have them in: the name, the SIDs
+    /// from the least up, the label.
+    pub fn items(&self) -> impl Iterator<Item = Item<'a>> + use<'a, '_> {
+        let item = |kind| move |data| Item { kind, data };
+        let sids = self.sids.iter().copied().map(item(Kind::Sid));
+        (self.name.map(item(Kind::Name)).into_iter())
+            .chain(sids)
+            .chain(self.label.map(item(Kind::Label)))
     }
 
     /// The integrity level the descriptor's label asks of whoever makes
@@ -168,7 +201,7 @@ impl<'a> Boundary<'a> {
     /// which Windows does not judge.
     pub fn label_level(&self) -> Option<u32> {
         const LABEL_AUTHORITY: [u8; 6] = [0, 0, 0, 0, 0, 16];
-        let label = self.items().find(|item| item.kind == Kind::Label)?.data;
+        let label = self.label?;
         if label.get(2..8)? != LABEL_AUTHORITY {
             return None;
         }
@@ -177,23 +210,6 @@ impl<'a> Boundary<'a> {
             return Some(0);
         }
         word(label, label.len().checked_sub(4)?)
-    }
-
-    /// The items in the order the key has them, which is the same for
-    /// every order the descriptor may have them in: the name, the SIDs
-    /// from the least up as bytes, the label.
-    fn in_key_order(self) -> impl Iterator<Item = Item<'a>> + use<'a> {
-        let of = move |kind| self.items().filter(move |item| item.kind == kind);
-        let mut last: Option<&[u8]> = None;
-        // No SID is there twice, so each is found once.
-        let sids = core::iter::from_fn(move || {
-            let next = of(Kind::Sid)
-                .filter(|item| last.is_none_or(|last| item.data > last))
-                .min_by_key(|item| item.data)?;
-            last = Some(next.data);
-            Some(next)
-        });
-        of(Kind::Name).chain(sids).chain(of(Kind::Label))
     }
 
     /// The size of the descriptor's key ([`Self::write_key`]).
@@ -209,7 +225,7 @@ impl<'a> Boundary<'a> {
     /// and the data, filled with zero to a multiple of eight.
     pub fn write_key(&self, out: &mut [u8]) {
         let mut at = 0;
-        for item in self.in_key_order() {
+        for item in self.items() {
             let length = u32::try_from(item.data.len()).unwrap_or(u32::MAX);
             out[at..at + 4].copy_from_slice(&(item.kind as u32).to_le_bytes());
             out[at + 4..at + 8].copy_from_slice(&length.to_le_bytes());
@@ -489,6 +505,66 @@ mod tests {
             refused(&[(3, &low), (2, &EVERYONE), (3, &low)]),
             Err(Error::DuplicateLabel)
         );
+    }
+
+    /// A descriptor comes from user mode: reading it and writing its
+    /// key look at each item a fixed number of times, however many
+    /// there are.
+    #[test]
+    fn a_long_descriptor_is_read_once() {
+        // About as many as fit below the size limit.
+        const SIDS: u32 = 1300;
+        let sids: Vec<[u8; 16]> = (0..SIDS)
+            .map(|at| {
+                // S-1-5-21-n, the later ones first.
+                let mut sid = [1, 2, 0, 0, 0, 0, 0, 5, 21, 0, 0, 0, 0, 0, 0, 0];
+                sid[12..].copy_from_slice(&(SIDS - at).to_le_bytes());
+                sid
+            })
+            .collect();
+        let items: Vec<(u32, &[u8])> = sids.iter().map(|sid| (2, &sid[..])).collect();
+        let bytes = made("Nk", &items);
+        ITEMS_READ.with(|read| read.set(0));
+        let first = key(&bytes);
+        let read = ITEMS_READ.with(core::cell::Cell::get);
+        assert!(read <= 2 * (SIDS as usize + 1), "{read} items read");
+        // The key has them from the least up as bytes, whatever the
+        // order: after the name's 16 bytes and the item's two words.
+        let mut other_way = items.clone();
+        other_way.reverse();
+        assert_eq!(key(&made("Nk", &other_way)), first);
+        assert_eq!(first[24..40], *sids.iter().min().unwrap());
+        // The same SID at both ends is found.
+        let mut twice = items.clone();
+        twice.push(items[0]);
+        assert_eq!(parse(&made("Nk", &twice)).map(|_| ()), Err(Error::Invalid));
+    }
+
+    #[test]
+    fn a_descriptor_is_less_than_32768_bytes() {
+        // Windows: a name of 16368 characters alone, 32760 bytes, is a
+        // descriptor, and with one more item it is 32768 bytes and none.
+        let name: alloc::string::String = core::iter::repeat_n('n', 16368).collect();
+        let longest = made(&name, &[]);
+        assert_eq!(longest.len(), 32760);
+        assert_eq!(parse(&longest).map(|_| ()), Ok(()));
+        let longer = made(&name, &[(2, &[1, 0, 0, 0, 0, 0, 0, 5])]);
+        assert_eq!(longer.len(), 32776);
+        assert_eq!(total_size(&longer), None);
+        assert_eq!(parse(&longer).map(|_| ()), Err(Error::Invalid));
+        let mut header = longest[..16].to_vec();
+        set(&mut header, 8, 32768);
+        assert_eq!(total_size(&header), None);
+        set(&mut header, 8, 32767);
+        assert_eq!(total_size(&header), Some(32767));
+    }
+
+    #[test]
+    fn a_name_of_no_characters_is_not_a_descriptor_alone() {
+        // Windows refuses it alone and takes it beside Everyone.
+        assert_eq!(parse(&made("", &[])).map(|_| ()), Err(Error::Invalid));
+        assert_eq!(parse(&made("", &[(2, &EVERYONE)])).map(|_| ()), Ok(()));
+        assert_eq!(parse(&made("", &[(3, &EVERYONE)])).map(|_| ()), Ok(()));
     }
 
     #[test]

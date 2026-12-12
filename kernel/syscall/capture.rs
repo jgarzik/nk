@@ -3024,10 +3024,10 @@ impl<'s> UserCounted<'s, PsAttrListSpec> {
 impl UserCounted<'_, BoundarySpec> {
     /// The whole descriptor, read once: the header the thunk read and the
     /// items after it. `None` if the caller gave none. A descriptor
-    /// larger than any that names a namespace is refused unread.
+    /// larger than Windows takes is refused unread.
     pub(crate) fn capture_descriptor(self) -> Result<Option<Vec<u8>>, NTSTATUS> {
-        const MOST: usize = 64 * 1024;
-        let Some((header, items)) = self.capture_tail_capped(MOST, STATUS_INVALID_PARAMETER)?
+        let Some((header, items)) =
+            self.capture_tail_capped(nk_object::boundary::MOST_ITEMS, STATUS_INVALID_PARAMETER)?
         else {
             return Ok(None);
         };

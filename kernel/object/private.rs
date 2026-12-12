@@ -41,6 +41,7 @@ fn key(descriptor: UserCounted<'_, BoundarySpec>, holder: bool) -> Result<Vec<u8
         boundary::Error::Invalid => STATUS_INVALID_PARAMETER,
         boundary::Error::DuplicateName => STATUS_DUPLICATE_NAME,
         boundary::Error::DuplicateLabel => STATUS_DUPLICATE_OBJECTID,
+        boundary::Error::NoMemory => STATUS_INSUFFICIENT_RESOURCES,
     })?;
     if holder {
         let token =

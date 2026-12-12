@@ -416,9 +416,8 @@ boundary descriptor's flags are not acted on: Windows refuses flags 2
 with `STATUS_ACCESS_VIOLATION`, for a reason not found, and NK makes
 the namespace. Where a descriptor is wrong in two ways at once (a SID
 twice and two names, say), NK reports the first in the order of the
-items; which Windows reports was not measured. A descriptor may be
-64 KiB, a limit of NK's own, and one that long made of small SIDs
-costs a comparison for every pair of them. `ob.private-namespace`
+items, and a SID twice after everything else; which Windows reports
+was not measured. `ob.private-namespace`
 calls the services from kernel mode and `user.hardening` creates from
 user mode, so nothing tests that a user-mode caller needs `DELETE` on
 the handle it deletes by. Start at `kernel/object/private.rs`.

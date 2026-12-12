@@ -2158,6 +2158,16 @@ mod private_namespace {
             let mut bad = named.clone();
             bad[8] = 8;
             expect("a size of 8", creates(&bad), STATUS_INVALID_PARAMETER)?;
+            // Windows' limit, refused before anything past the header
+            // is read.
+            let mut bad = named.clone();
+            bad[8..12].copy_from_slice(&0x8000u32.to_le_bytes());
+            expect("a size of 32768", creates(&bad), STATUS_INVALID_PARAMETER)?;
+            expect(
+                "a size of 32768, open",
+                opens(&bad),
+                STATUS_INVALID_PARAMETER,
+            )?;
             let mut bad = named.clone();
             bad[16] = 9;
             expect("an unknown item", creates(&bad), STATUS_INVALID_PARAMETER)?;
