@@ -54,6 +54,7 @@ pub(super) static GROUP: Group = Group {
         "po.info.capabilities",
         "etw.trace.control",
         "ke.sync.audit",
+        "ke.wait-packet.targets",
         "se.hardening.audit",
         "ob.audit",
         "io.audit",
@@ -856,6 +857,7 @@ fn run(r: &mut Report, _: &BootInfo) {
     r.check("po.info.capabilities", po_info_capabilities);
     r.check("etw.trace.control", etw_trace_control);
     r.check("ke.sync.audit", ke_sync_audit);
+    r.check("ke.wait-packet.targets", wait_packet_targets);
     r.check("se.hardening.audit", se_hardening_audit);
     r.check("ob.audit", ob_audit);
     r.check("io.audit", io_audit);
@@ -3208,6 +3210,88 @@ fn alpc_receive_timeout() -> Result<(), &'static str> {
     Ok(())
 }
 
+/// What a wait completion packet may wait on, as Windows 10 answers it: a
+/// waitable ALPC port and a job, as the thread pool of a server that waits
+/// for its ports does (`CoreMessaging.dll`'s registrar), with nothing
+/// signaled the packet is left waiting and can be cancelled; a mutant and
+/// a completion port are refused as a bad third parameter, with the
+/// caller's byte untouched.
+fn wait_packet_targets() -> Result<(), &'static str> {
+    use crate::syscall::nt::{
+        NtAlpcCreatePort, NtAssociateWaitCompletionPacket, NtCancelWaitCompletionPacket,
+        NtCreateIoCompletion, NtCreateJobObject, NtCreateMutant, NtCreateWaitCompletionPacket,
+    };
+    use nk_ntabi::alpc::{ALPC_PORFLG_WAITABLE_PORT, ALPC_PORT_ATTRIBUTES};
+    use nk_ntabi::ob::Handle;
+    use nk_ntabi::status::{STATUS_INVALID_PARAMETER_3, STATUS_SUCCESS};
+    // SAFETY: all-zero port attributes are valid.
+    let mut waitable: ALPC_PORT_ATTRIBUTES = unsafe { core::mem::zeroed() };
+    waitable.Flags = ALPC_PORFLG_WAITABLE_PORT;
+    waitable.MaxMessageLength = 0x200;
+    let (mut port, mut job, mut mutant, mut completion) =
+        (Handle::NULL, Handle::NULL, Handle::NULL, Handle::NULL);
+    // SAFETY: handles written to this stack; no names.
+    let created = unsafe {
+        [
+            NtAlpcCreatePort(&raw mut port, core::ptr::null(), &raw const waitable),
+            NtCreateJobObject(&raw mut job, 0x001F_001F, core::ptr::null()),
+            NtCreateMutant(&raw mut mutant, 0x001F_0001, core::ptr::null(), 0),
+            NtCreateIoCompletion(&raw mut completion, 0x001F_0003, core::ptr::null(), 0),
+        ]
+    };
+    // The packet's association with `target`: its status, the caller's
+    // byte, and the status of the cancel that follows.
+    let associate = |target: Handle| {
+        let mut packet = Handle::NULL;
+        let mut already = 0xEEu8;
+        // SAFETY: the handle and the byte are on this stack.
+        let statuses = unsafe {
+            let made =
+                NtCreateWaitCompletionPacket(&raw mut packet, 0x001F_0001, core::ptr::null());
+            let associated = NtAssociateWaitCompletionPacket(
+                packet,
+                completion,
+                target,
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                STATUS_SUCCESS,
+                0,
+                &raw mut already,
+            );
+            (made, associated, NtCancelWaitCompletionPacket(packet, 0))
+        };
+        if !packet.is_null() {
+            let _ = handle::close(packet.as_u64());
+        }
+        (statuses, already)
+    };
+    let results = [port, job, mutant, completion].map(associate);
+    for made in [port, job, mutant, completion] {
+        if !made.is_null() {
+            let _ = handle::close(made.as_u64());
+        }
+    }
+    if created != [STATUS_SUCCESS; 4] {
+        return Err("a port, a job, a mutant or a completion port could not be made");
+    }
+    let waiting = ((STATUS_SUCCESS, STATUS_SUCCESS, STATUS_SUCCESS), 0u8);
+    if results[0] != waiting {
+        return Err("a wait packet was not left waiting on a waitable ALPC port");
+    }
+    if results[1] != waiting {
+        return Err("a wait packet was not left waiting on a job");
+    }
+    for refused in &results[2..] {
+        if refused.0.0 != STATUS_SUCCESS
+            || refused.0.1 != STATUS_INVALID_PARAMETER_3
+            || refused.1 != 0xEE
+        {
+            return Err("a mutant or a completion port was not refused as the third parameter");
+        }
+    }
+    Ok(())
+}
+
 /// Regression tests for Commit 1:
 /// - `NtAssociateWaitCompletionPacket` must reject `MUTANT_TYPE`;
 /// - `KeGenericCallDpc` at `DISPATCH_LEVEL` must run callbacks at `DISPATCH_LEVEL`
@@ -3223,7 +3307,7 @@ fn ke_sync_audit() -> Result<(), &'static str> {
         NtCreateWaitCompletionPacket,
     };
     use nk_ntabi::ke::{KDPC, KQUEUE, KTIMER, LIST_ENTRY};
-    use nk_ntabi::status::{STATUS_OBJECT_TYPE_MISMATCH, STATUS_SUCCESS};
+    use nk_ntabi::status::{STATUS_INVALID_PARAMETER_3, STATUS_SUCCESS};
 
     // 1. signaled Mutant must be rejected by NtAssociateWaitCompletionPacket.
     let mut h_mutant = nk_ntabi::ob::Handle::NULL;
@@ -3265,7 +3349,7 @@ fn ke_sync_audit() -> Result<(), &'static str> {
     let _ = handle::close(h_wcp.as_u64());
     let _ = handle::close(h_iocp.as_u64());
     let _ = handle::close(h_mutant.as_u64());
-    if st_assoc != STATUS_OBJECT_TYPE_MISMATCH {
+    if st_assoc != STATUS_INVALID_PARAMETER_3 {
         return Err("NtAssociateWaitCompletionPacket did not reject MUTANT_TYPE");
     }
 

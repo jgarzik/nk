@@ -183,18 +183,16 @@ pub(crate) unsafe extern "C" fn wcp_deleted(body: *mut c_void) {
     }
 }
 
-fn is_dispatcher_object(ty: &object::ObjectType) -> bool {
-    // Windows forbids associating a Mutant (`KMUTANT`) with a Wait Completion
-    // Packet because acquiring a mutant requires an owning thread.
-    [
-        &raw const object::EVENT_TYPE,
-        &raw const object::THREAD_TYPE,
-        &raw const object::PROCESS_TYPE,
-        &raw const object::TIMER_TYPE,
-        &raw const object::SEMAPHORE_TYPE,
-    ]
-    .iter()
-    .any(|&known| core::ptr::eq(ty, known))
+/// What a wait completion packet waits on for `target`: what a wait on
+/// its handle waits on (the object itself, a port's readiness, a file
+/// object's event). Nothing for an object that cannot be waited on, and
+/// nothing for a mutant: taking a mutant needs a thread to own it, and
+/// Windows refuses one.
+fn waited_header(target: &object::ObRef) -> Option<*mut DISPATCHER_HEADER> {
+    if core::ptr::eq(target.object_type(), &raw const object::MUTANT_TYPE) {
+        return None;
+    }
+    target.waitable_dispatcher().map(|header| header.cast())
 }
 
 /// `NtCreateWaitCompletionPacket`: create a `WAIT_COMPLETION_PACKET_TYPE` object.
@@ -275,12 +273,17 @@ pub(crate) fn associate_wait_completion_packet(
     )?
     .into_inner();
     let (target_ref, _) = handle::reference_for(target_handle.as_u64(), None, SYNCHRONIZE, rq)?;
-    let target_ty = target_ref.object_type();
-    if !is_dispatcher_object(target_ty) {
-        return Err(nk_ntabi::nt_err!(STATUS_OBJECT_TYPE_MISMATCH));
-    }
-
-    let target_hdr = target_ref.cast::<DISPATCHER_HEADER>();
+    let Some(target_hdr) = waited_header(&target_ref) else {
+        if crate::debug::trace_miss() {
+            let pid = crate::process::process::current_pid();
+            let name = alloc::string::String::from_utf16_lossy(target_ref.object_type().name());
+            kprintln!(
+                "wait-miss: pid={pid} NtAssociateWaitCompletionPacket on a {name} object -> \
+                 0xc00000f1"
+            );
+        }
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER_3));
+    };
 
     // Serialize associate/cancel on `op_lock` (released before dropping any
     // `ObRef` or posting to IOCP) so `wait_block` is never mutated concurrently
@@ -388,7 +391,9 @@ pub(crate) fn cancel_wait_completion_packet(
         let Some(target_ref) = target_ref else {
             return Ok(NtSuccess::PENDING);
         };
-        let target_hdr = target_ref.cast::<DISPATCHER_HEADER>();
+        let Some(target_hdr) = waited_header(&target_ref) else {
+            return Ok(NtSuccess::PENDING);
+        };
         let unlinked = {
             // SAFETY: `target_hdr` is a live dispatcher object held by `target_ref`.
             let lock = unsafe { ObjectLock::take(target_hdr) };
