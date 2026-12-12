@@ -2444,6 +2444,7 @@ paths = [
     "lib/hal/x86.rs",
     "lib/ntabi/dma.rs",
     "kernel/arch/x86_64/vtd.rs",
+    "kernel/arch/x86_64/iommu.rs",
     "kernel/arch/x86_64/ioapic.rs",
     "kernel/arch/x86_64/apic.rs",
     "kernel/hal/iommu.rs",
@@ -2470,6 +2471,7 @@ paths = [
     "lib/hal/x86.rs",
     "lib/ntabi/dma.rs",
     "kernel/arch/x86_64/vtd.rs",
+    "kernel/arch/x86_64/iommu.rs",
     "kernel/arch/x86_64/ioapic.rs",
     "kernel/arch/x86_64/apic.rs",
     "kernel/hal/iommu.rs",
@@ -2489,6 +2491,7 @@ iommu = true
 cmdline = "test=iommu.off iommu=off"
 paths = [
     "kernel/arch/x86_64/vtd.rs",
+    "kernel/arch/x86_64/iommu.rs",
     "kernel/hal/iommu.rs",
     "kernel/hal/dma.rs",
     "kernel/selftest/iommu.rs",

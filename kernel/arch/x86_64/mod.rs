@@ -7,6 +7,7 @@ mod chkstk;
 mod clock;
 mod cpu;
 mod ioapic;
+pub(crate) mod iommu;
 mod pci;
 pub(crate) mod platform;
 pub(crate) mod seh;
@@ -18,10 +19,8 @@ mod trap;
 pub(crate) mod unwind;
 pub(crate) mod user;
 mod variadic;
-pub(crate) mod vtd;
+mod vtd;
 pub(crate) mod xstate;
-
-pub(crate) use vtd as iommu;
 
 #[cfg(feature = "selftest")]
 pub(crate) use xstate::self_test as xstate_self_test;
