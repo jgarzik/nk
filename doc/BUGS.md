@@ -396,6 +396,108 @@ more) were not measured and are refused the same way. No test calls
 or with an alert or a user APC pending; the dispatcher's own tests hold
 the latter.
 
+### `NtDuplicateObject` answers differently from Windows
+
+Measured on Windows 10 from user mode (`tools/oracle.py run`) and read
+against `object::directory::duplicate_object_in`; no NK test holds any
+of these:
+
+- `HandleAttributes`: Windows protects the duplicate from close for
+  `OBJ_PROTECT_CLOSE` (1) and refuses `OBJ_EXCLUSIVE` (`0x20`) with
+  `STATUS_INVALID_PARAMETER`. NK acts on `OBJ_INHERIT` alone.
+- `DUPLICATE_CLOSE_SOURCE`: Windows closes the source handle even when
+  the duplicate is refused. NK closes it only after a duplicate is
+  made.
+- No target process and no `DUPLICATE_CLOSE_SOURCE`: Windows
+  `STATUS_INVALID_PARAMETER`, NK `STATUS_SUCCESS`.
+- `MAXIMUM_ALLOWED` as the access: Windows grants the duplicate no
+  access at all. NK grants what the source has, and for a user-mode
+  caller what the object's descriptor allows besides.
+- More access than the source has: Windows grants it when the object
+  has no security descriptor (an unnamed event, a section, a job, a
+  process) and refuses it for a file and for a registry key whatever
+  their descriptors say. NK refuses it for an object with no
+  descriptor, which `user.hardening` and `review` hold it to as its own
+  decision, and judges a key by its descriptor.
+- Access bits `0x00E00000`: Windows `STATUS_ACCESS_DENIED`; NK's
+  answer is not tested.
+
+Start at `duplicate_object_in`; the first three are plain changes, the
+access rules need a decision on the tests that hold NK's own.
+
+### Symbolic link services refuse what Windows takes
+
+Measured the same way, against
+`object::directory::create_symbolic_link_object` and
+`query_symbolic_link_object`:
+
+- No object attributes: Windows `STATUS_ACCESS_VIOLATION`, NK
+  `STATUS_INVALID_PARAMETER`.
+- A link with no name, and a target of no characters whose
+  `MaximumLength` is not zero: Windows makes both, NK answers
+  `STATUS_OBJECT_NAME_INVALID`. Windows judges the target by its
+  counts (`Length` even and no more than `MaximumLength`, a buffer
+  that is there: `STATUS_INVALID_PARAMETER` otherwise).
+- `OBJ_OPENIF` on a link that exists: Windows `STATUS_SUCCESS`, NK
+  `STATUS_OBJECT_NAME_EXISTS`.
+- A query's lengths: Windows keeps the target's `MaximumLength` bytes,
+  asks for a buffer that long (`STATUS_BUFFER_TOO_SMALL` and that
+  length returned otherwise) and returns it on success. NK counts the
+  target's characters and a terminator.
+- An open through a link whose target is not a full path: Windows
+  `STATUS_OBJECT_NAME_INVALID`, NK `STATUS_OBJECT_NAME_NOT_FOUND`.
+
+`NtSetInformationSymbolicLink` is not there. A device map of the
+caller's logon session is not either: `\??` is `\GLOBAL??` for
+everybody, where Windows looks in
+`\Sessions\0\DosDevices\<logon id>` first, and
+`ObIsDosDeviceLocallyMapped` says no for every drive.
+
+### Object attributes: checks Windows makes and NK does not
+
+Measured the same way. Each type's `InvalidAttributes` is recorded and
+reported, and no create or open consults it: Windows refuses an
+attribute its type forbids with `STATUS_INVALID_PARAMETER`. No test
+holds NK to Windows' answer for `OBJ_INHERIT` with `OBJ_EXCLUSIVE`
+(`STATUS_INVALID_PARAMETER`), for an open by name that asks for no
+access (`STATUS_ACCESS_DENIED`), or for access bits `0x00E00000`
+(`STATUS_ACCESS_DENIED`). `NtQueryDirectoryObject` on Windows refuses a
+buffer it cannot write before it looks at the handle
+(`STATUS_ACCESS_VIOLATION` for a bad buffer and a bad handle); NK
+probes a pointer when it writes through it, and names the handle first.
+
+Directories: `OBJ_EXCLUSIVE` is `STATUS_NOT_IMPLEMENTED` where Windows
+makes an exclusive directory; `NtCreateDirectoryObjectEx` ignores its
+shadow directory, which Windows falls through to for a name the
+directory lacks, and its flags; `NtQueryDirectoryObject` answers
+`STATUS_BUFFER_TOO_SMALL` for a buffer too small for one entry when
+asked for many, where Windows answers `STATUS_MORE_ENTRIES` with no
+entry; names are compared without regard to case whatever
+`OBJ_CASE_INSENSITIVE` says. An exclusive object opens a second time in
+its owner's process without `OBJ_EXCLUSIVE`
+(`object::object::check_exclusive`), which Windows refuses.
+
+Start at `syscall::capture` (`capture_oa`) for the attributes and
+`object::directory` for the directory services.
+
+### Two object types answer for four
+
+NK has one timer type, named `IRTimer`, and one reserve type, named
+`UserApcReserve`. Windows makes a `Timer` for `NtCreateTimer` and an
+`IoCompletionReserve` for `NtAllocateReserveObject(1)`, each with its
+own index and pool charge; on NK `NtQueryObject` names the other type
+for those handles. Start at `object::object::TIMER_TYPE`,
+`RESERVE_OBJECT_TYPE` and `executive::tp::create_timer`.
+
+### Object-manager exports that do less than their contract
+
+`ObQueryObjectAuditingByHandle` reports no auditing for every handle,
+NK keeping no audit-on-close flag in a handle. `ObFindHandleForObject`
+does not read its `HandleInformation`, by which Windows finds only a
+handle of that access and those attributes. No Microsoft binary in a
+boot scenario is known to depend on either. Start at
+`kernel/object/handle.rs`.
+
 ### `NtSetInformationObject`'s session classes change nothing
 
 `ObjectSessionInformation` (5) and `ObjectSessionObjectInformation` (6)
