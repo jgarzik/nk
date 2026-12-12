@@ -10,6 +10,7 @@
 
 pub mod dmar;
 pub mod iort;
+pub mod ivrs;
 
 /// Read access to physical memory without forming Rust slice references over
 /// firmware-owned memory.

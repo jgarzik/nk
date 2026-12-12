@@ -1,5 +1,6 @@
 //! x86-64.
 
+mod amdvi;
 mod apic;
 mod atomic;
 pub(crate) mod bytes;
@@ -7,6 +8,7 @@ mod chkstk;
 mod clock;
 mod cpu;
 mod ioapic;
+pub(crate) mod iommu;
 mod pci;
 pub(crate) mod platform;
 pub(crate) mod seh;
@@ -18,10 +20,8 @@ mod trap;
 pub(crate) mod unwind;
 pub(crate) mod user;
 mod variadic;
-pub(crate) mod vtd;
+mod vtd;
 pub(crate) mod xstate;
-
-pub(crate) use vtd as iommu;
 
 #[cfg(feature = "selftest")]
 pub(crate) use xstate::self_test as xstate_self_test;
@@ -53,13 +53,27 @@ pub(crate) fn line_controller_route(
     vector: u32,
     level: u8,
     processor: usize,
-    irte_handle: Option<u16>,
+    remapping: nk_hal::interrupt::LineRemapping,
 ) -> bool {
-    ctrl.line_route_with_irte(line, vector, level, processor, irte_handle)
+    ctrl.line_route(line, vector, level, processor, remapping)
+}
+
+/// Tell the controller of the line that raised `vector` that its
+/// interrupt has been served (`hal::interrupt::ended_at_controller`).
+pub(crate) fn line_interrupt_ended(vector: u32) {
+    ioapic::line_interrupt_ended(vector);
 }
 
 pub(crate) fn iommu_ir_active(hw: &iommu::HwIommu) -> bool {
     hw.ir_active()
+}
+
+pub(crate) fn iommu_ir_uses_remappable_format(hw: &iommu::HwIommu) -> bool {
+    hw.ir_uses_remappable_format()
+}
+
+pub(crate) fn iommu_ir_prepare(hw: &mut iommu::HwIommu, bdf: nk_hal::iommu::PciBdf) {
+    hw.ir_prepare(bdf);
 }
 
 pub(crate) fn iommu_ir_status(hw: &iommu::HwIommu) -> Option<crate::hal::iommu::IrStatus> {

@@ -9,6 +9,7 @@
 use crate::hal::iommu::{FrameTablePool, HwDomainId, HwFault, IrStatus, ReservedRegion};
 use crate::hal::pci;
 use crate::hal::platform;
+use crate::kcore::time::spin_until;
 use crate::memory::{OwnedFrame, PAGE_SIZE, Pa, io::IoMapping};
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
@@ -25,7 +26,9 @@ use nk_hal::iommu::{
 };
 
 /// Bounded poll iterations for VT-d command completion (MMIO status bits).
-const POLL_LIMIT: u32 = 1_000_000;
+/// How long a unit has to answer a command or a register write. A stalled
+/// unit stops the machine, so this is far more than a working one takes.
+const ANSWER_MICROS: u64 = 1_000_000;
 
 /// Flush one 4 KiB page-table/root/context frame to DRAM for non-coherent
 /// VT-d hardware (`ECAP.C == 0`).
@@ -88,6 +91,8 @@ struct QiRing {
 /// One Intel VT-d DMA Remapping Hardware Unit (`DRHD`).
 struct VtdUnit {
     segment: u16,
+    /// Where its registers are, to name it by.
+    register_base: u64,
     include_pci_all: bool,
     explicit_bdfs: Vec<(u8, u8, u8)>,
     bus_ranges: Vec<(u8, u8)>,
@@ -148,26 +153,14 @@ impl VtdUnit {
         // Preserve sticky status bits per Intel VT-d spec (mask out one-shot command bits).
         let base = mmio.read32(REG_GSTS) & 0x96FF_FFFF;
         mmio.write32(REG_GCMD, base | set_bit);
-        for _ in 0..POLL_LIMIT {
-            if (mmio.read32(REG_GSTS) & wait_bit) != 0 {
-                return true;
-            }
-            core::hint::spin_loop();
-        }
-        false
+        spin_until(ANSWER_MICROS, || (mmio.read32(REG_GSTS) & wait_bit) != 0)
     }
 
     fn clear_gcmd(&self, clear_bit: u32, wait_bit: u32) -> bool {
         let mmio = self.mmio.mmio();
         let base = mmio.read32(REG_GSTS) & 0x96FF_FFFF;
         mmio.write32(REG_GCMD, base & !clear_bit);
-        for _ in 0..POLL_LIMIT {
-            if (mmio.read32(REG_GSTS) & wait_bit) == 0 {
-                return true;
-            }
-            core::hint::spin_loop();
-        }
-        false
+        spin_until(ANSWER_MICROS, || (mmio.read32(REG_GSTS) & wait_bit) == 0)
     }
 
     fn enable_qi(&mut self) -> bool {
@@ -234,16 +227,14 @@ impl VtdUnit {
         self.mmio.mmio().write64(REG_IQT, new_tail);
 
         let target = u64::from(seq);
-        for _ in 0..POLL_LIMIT {
+        let qi = self.qi.as_ref();
+        if spin_until(ANSWER_MICROS, || {
             if !coherent {
                 flush_vtd_page(status_pa);
             }
-            if let Some(qi_ref) = self.qi.as_ref()
-                && (qi_ref.status.read_u64(0) & 0xFFFF_FFFF) == target
-            {
-                return true;
-            }
-            core::hint::spin_loop();
+            qi.is_some_and(|qi| (qi.status.read_u64(0) & 0xFFFF_FFFF) == target)
+        }) {
+            return true;
         }
         let fsts = self.mmio.mmio().read32(REG_FSTS);
         kprintln!("iommu: VT-d QI wait timeout (seq={seq}, fsts={fsts:#x})");
@@ -291,7 +282,41 @@ impl VtdUnit {
         self.submit_qi(vtd::qi_iec_invalidate_index(index, index_mask))
     }
 
-    fn invalidate_context(&mut self, domain_id: Option<u16>) {
+    /// Stop the machine unless a running unit `forgot` what it was told to.
+    /// The caller goes on to free a table, or to hand an address or a vector
+    /// to someone else, and a unit that did not finish the invalidation may
+    /// still be translating with what it cached.
+    fn must_have(&self, forgot: bool) {
+        if !forgot {
+            crate::debug::bugcheck(format_args!(
+                "VT-d unit @{:#x} stopped completing invalidations",
+                self.register_base
+            ));
+        }
+    }
+
+    /// [`Self::invalidate_context`] on a running unit.
+    fn forget_context(&mut self, domain_id: Option<u16>) {
+        let forgot = self.invalidate_context(domain_id);
+        self.must_have(forgot);
+    }
+
+    /// [`Self::invalidate_iotlb`] on a running unit.
+    fn forget_iotlb(&mut self, domain_id: Option<u16>) {
+        let forgot = self.invalidate_iotlb(domain_id);
+        self.must_have(forgot);
+    }
+
+    /// [`Self::invalidate_iec_index`] on a running unit.
+    fn forget_iec_index(&mut self, index: u16, index_mask: u8) {
+        let forgot = self.invalidate_iec_index(index, index_mask);
+        self.must_have(forgot);
+    }
+
+    /// Have the unit forget its cached context entries. `false` if it did
+    /// not finish.
+    #[must_use]
+    fn invalidate_context(&mut self, domain_id: Option<u16>) -> bool {
         // Per Intel VT-d Spec §6.5.2, once QI is enabled, all invalidations
         // must go through the Invalidation Queue rather than CCMD_REG.
         if self.qi_enabled {
@@ -299,8 +324,8 @@ impl VtdUnit {
                 Some(did) => vtd::qi_context_invalidate_domain(did),
                 None => vtd::qi_context_invalidate_global(),
             };
-            let _ = self.submit_qi(desc);
-            return;
+            let forgot = self.submit_qi(desc);
+            return forgot;
         }
         let mmio = self.mmio.mmio();
         let cmd = match domain_id {
@@ -308,15 +333,13 @@ impl VtdUnit {
             None => vtd::ccmd_invalidate_global(),
         };
         mmio.write64(REG_CCMD, cmd);
-        for _ in 0..POLL_LIMIT {
-            if (mmio.read64(REG_CCMD) & CCMD_ICC) == 0 {
-                break;
-            }
-            core::hint::spin_loop();
-        }
+        spin_until(ANSWER_MICROS, || (mmio.read64(REG_CCMD) & CCMD_ICC) == 0)
     }
 
-    fn invalidate_iotlb(&mut self, domain_id: Option<u16>) {
+    /// Have the unit forget its cached translations. `false` if it did not
+    /// finish.
+    #[must_use]
+    fn invalidate_iotlb(&mut self, domain_id: Option<u16>) -> bool {
         // Per Intel VT-d Spec §6.5.2, once QI is enabled, all invalidations
         // must go through the Invalidation Queue rather than IOTLB_REG.
         if self.qi_enabled {
@@ -324,8 +347,8 @@ impl VtdUnit {
                 Some(did) => vtd::qi_iotlb_invalidate_domain(did),
                 None => vtd::qi_iotlb_invalidate_global(),
             };
-            let _ = self.submit_qi(desc);
-            return;
+            let forgot = self.submit_qi(desc);
+            return forgot;
         }
         let mmio = self.mmio.mmio();
         let reg = self.caps.iro_offset + 8;
@@ -334,12 +357,7 @@ impl VtdUnit {
             None => vtd::iotlb_invalidate_global(),
         };
         mmio.write64(reg, cmd);
-        for _ in 0..POLL_LIMIT {
-            if (mmio.read64(reg) & IOTLB_IVT) == 0 {
-                break;
-            }
-            core::hint::spin_loop();
-        }
+        spin_until(ANSWER_MICROS, || (mmio.read64(reg) & IOTLB_IVT) == 0)
     }
 
     fn sync_table_frame(&self, pa: Pa) {
@@ -509,6 +527,7 @@ impl HwIommu {
 
             let unit = VtdUnit {
                 segment: drhd.segment,
+                register_base: drhd.register_base,
                 include_pci_all: drhd.include_pci_all(),
                 explicit_bdfs,
                 bus_ranges,
@@ -570,8 +589,10 @@ impl HwIommu {
                 kprintln!("iommu: VT-d unit {idx} timed out on SRTP");
                 return None;
             }
-            unit.invalidate_context(None);
-            unit.invalidate_iotlb(None);
+            if !(unit.invalidate_context(None) && unit.invalidate_iotlb(None)) {
+                kprintln!("iommu: VT-d unit {idx} did not finish its first invalidations");
+                return None;
+            }
             if !unit.write_gcmd(GCMD_TE, GSTS_TES) {
                 kprintln!("iommu: VT-d unit {idx} timed out on TE");
                 return None;
@@ -582,7 +603,21 @@ impl HwIommu {
         // Enable Interrupt Remapping (with CFI=0) when firmware advertises
         // DMAR.INTR_REMAP and every DRHD unit supports QI + IR (+ EIM under x2APIC).
         let x2apic = super::apic::is_x2apic();
-        let can_ir = dmar.interrupt_remapping_supported()
+        // An I/O APIC no unit's device scope names has no source to verify
+        // its interrupts by: remapping would leave its lines unroutable.
+        let unnamed = platform::get().controllers.io_apics().iter().find(|io| {
+            !units
+                .iter()
+                .any(|u| u.ioapic_sids.iter().any(|&(id, _)| id == io.id))
+        });
+        if let Some(io) = unnamed {
+            kprintln!(
+                "iommu: the DMAR names no source for I/O APIC {}; interrupts are not remapped",
+                io.id
+            );
+        }
+        let can_ir = unnamed.is_none()
+            && dmar.interrupt_remapping_supported()
             && units
                 .iter()
                 .all(|u| u.qi_enabled && u.caps.ir && (!x2apic || u.caps.eim));
@@ -765,8 +800,8 @@ impl HwIommu {
         ctx_frame.write_u64(cslot, c_lo);
         let ctx_pa = ctx_frame.pa();
         unit.sync_table_frame(ctx_pa);
-        unit.invalidate_context(None);
-        unit.invalidate_iotlb(Some(did));
+        unit.forget_context(None);
+        unit.forget_iotlb(Some(did));
         if let Some(dom) = self.domains.get_mut(&domain.0) {
             dom.attached.push((unit_idx, bdf));
         }
@@ -793,8 +828,8 @@ impl HwIommu {
             ctx_frame.write_u64(cslot + 1, c_hi);
             let ctx_pa = ctx_frame.pa();
             unit.sync_table_frame(ctx_pa);
-            unit.invalidate_context(prev_did);
-            unit.invalidate_iotlb(prev_did);
+            unit.forget_context(prev_did);
+            unit.forget_iotlb(prev_did);
         }
     }
 
@@ -831,7 +866,7 @@ impl HwIommu {
         if needs_cm_flush {
             for unit in &mut self.units {
                 if unit.caps.caching_mode {
-                    unit.invalidate_iotlb(Some(did));
+                    unit.forget_iotlb(Some(did));
                 }
             }
         }
@@ -850,11 +885,11 @@ impl HwIommu {
         let did = dom.did;
         if dom.attached.is_empty() {
             for unit in &mut self.units {
-                unit.invalidate_iotlb(Some(did));
+                unit.forget_iotlb(Some(did));
             }
         } else {
             for &(unit_idx, _) in &dom.attached {
-                self.units[unit_idx].invalidate_iotlb(Some(did));
+                self.units[unit_idx].forget_iotlb(Some(did));
             }
         }
     }
@@ -914,7 +949,7 @@ impl HwIommu {
         crate::arch::store_barrier();
         for u in &mut self.units {
             if u.ir_enabled {
-                let _ = u.invalidate_iec_index(base, index_mask);
+                u.forget_iec_index(base, index_mask);
             }
         }
     }

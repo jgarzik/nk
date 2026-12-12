@@ -1,11 +1,12 @@
 //! Pure `#![no_std]` IOMMU core: PCI BDF identity, per-domain non-identity IOVA
-//! allocation, Intel VT-d Second-Level Page Table (SLPT) & fault decoding, and
-//! ARM SMMUv3 Stage-1 Stream Table / Context Descriptor / Page Table / Command
-//! & Event Queue encoding.
+//! allocation, Intel VT-d Second-Level Page Table (SLPT) & fault decoding,
+//! AMD-Vi Device Table / I/O Page Table / Command Buffer / Event Log / IRTE
+//! logic, and ARM SMMUv3 Stage-1 Stream Table / Context Descriptor / Page Table
+//! / Command & Event Queue encoding.
 //!
 //! Host unit-tested on every architecture; MMIO register access and physical
-//! frame allocation stay in `kernel/arch/{x86_64/vtd.rs, aarch64/smmu.rs}` and
-//! `kernel/hal/iommu.rs`.
+//! frame allocation stay in `kernel/arch/{x86_64/{vtd,amdvi}.rs, aarch64/smmu.rs}`
+//! and `kernel/hal/iommu.rs`.
 
 use alloc::vec::Vec;
 
@@ -65,6 +66,17 @@ impl PciBdf {
             device: dev as u8,
             function: func as u8,
         })
+    }
+
+    /// The function a 16-bit PCI Requester ID names on `segment`: the
+    /// inverse of [`Self::requester_id`].
+    pub const fn from_requester_id(segment: u16, requester_id: u16) -> Self {
+        Self {
+            segment,
+            bus: (requester_id >> 8) as u8,
+            device: ((requester_id >> 3) & 0x1F) as u8,
+            function: (requester_id & 0x7) as u8,
+        }
     }
 
     /// PCI 16-bit Requester ID (`(bus << 8) | (device << 3) | function`).
@@ -1354,6 +1366,369 @@ pub mod smmu {
     }
 }
 
+/// AMD-Vi (AMD I/O Virtualization Technology): a unit's registers, device
+/// table entries, the 4-level I/O page table, command buffer and event log
+/// entries, and interrupt remapping table entries.
+///
+/// Layouts are those of the AMD I/O Virtualization Technology (IOMMU)
+/// Specification (publication 48882), sections 2 and 3.
+pub mod amdvi {
+    use super::{IommuMapError, IommuTableMem, PAGE_SIZE};
+
+    /// How much of a unit's register block NK maps: the control registers
+    /// at its start through the pointer and status registers at `2000h`.
+    pub const MMIO_SIZE: usize = 0x4000;
+
+    pub const REG_DEV_TAB_BASE: usize = 0x0000;
+    pub const REG_CMD_BUF_BASE: usize = 0x0008;
+    pub const REG_EVT_LOG_BASE: usize = 0x0010;
+    pub const REG_CONTROL: usize = 0x0018;
+    /// Exclusion range base, with its enable and allow-all bits, and limit.
+    pub const REG_EXCLUSION_BASE: usize = 0x0020;
+    pub const REG_EXCLUSION_LIMIT: usize = 0x0028;
+    pub const REG_EXT_FEATURES: usize = 0x0030;
+    pub const REG_CMD_BUF_HEAD: usize = 0x2000;
+    pub const REG_CMD_BUF_TAIL: usize = 0x2008;
+    pub const REG_EVT_LOG_HEAD: usize = 0x2010;
+    pub const REG_EVT_LOG_TAIL: usize = 0x2018;
+    pub const REG_STATUS: usize = 0x2020;
+
+    /// Control register bits. The interrupt enables stay clear: NK polls.
+    pub const CTRL_IOMMU_EN: u64 = 1 << 0;
+    pub const CTRL_HT_TUN_EN: u64 = 1 << 1;
+    pub const CTRL_EVENT_LOG_EN: u64 = 1 << 2;
+    pub const CTRL_PASS_PW: u64 = 1 << 8;
+    pub const CTRL_RES_PASS_PW: u64 = 1 << 9;
+    pub const CTRL_COHERENT: u64 = 1 << 10;
+    pub const CTRL_ISOC: u64 = 1 << 11;
+    pub const CTRL_CMD_BUF_EN: u64 = 1 << 12;
+
+    /// Status register bits. The overflow and interrupt bits clear when
+    /// written 1; the two `RUN` bits are read-only.
+    pub const STATUS_EVENT_OVERFLOW: u64 = 1 << 0;
+    pub const STATUS_EVENT_LOG_INT: u64 = 1 << 1;
+    pub const STATUS_EVENT_LOG_RUN: u64 = 1 << 3;
+    pub const STATUS_CMD_BUF_RUN: u64 = 1 << 4;
+
+    /// Extended Feature Register: `INVALIDATE_IOMMU_ALL` is a command.
+    pub const EFR_IA_SUP: u64 = 1 << 6;
+
+    /// Capability header, the first register of the capability block in
+    /// the unit's own PCI function: the Extended Feature Register exists,
+    /// and the unit caches page table entries that are not present.
+    pub const CAP_EFR_SUP: u32 = 1 << 27;
+    pub const CAP_NP_CACHE: u32 = 1 << 26;
+
+    /// True if `header` is the capability header of an IOMMU capability
+    /// block: capability id `0Fh`, capability type `011b`.
+    pub const fn cap_header_valid(header: u32) -> bool {
+        (header & 0x0007_00FF) == 0x0003_000F
+    }
+
+    /// Bits `51:12` of a physical address, as table and ring pointers hold them.
+    pub const PA_MASK: u64 = 0x000F_FFFF_FFFF_F000;
+
+    /// 64-bit words in a device table entry.
+    pub const DTE_WORDS: usize = 4;
+    /// 64-bit words in a command or an event.
+    pub const RING_ENTRY_WORDS: usize = 2;
+    /// Entries in NK's command buffer and event log: one page, the
+    /// shortest the base registers can name.
+    pub const RING_ENTRIES: usize = 256;
+    /// Entries in an interrupt remapping table NK builds: one for each
+    /// vector a message can name with fixed delivery.
+    pub const IRT_ENTRIES: usize = 256;
+
+    /// The pages of a device table that reaches `max_source_id`.
+    pub const fn dev_tab_pages(max_source_id: u16) -> usize {
+        ((max_source_id as usize + 1) * DTE_WORDS * 8).div_ceil(PAGE_SIZE as usize)
+    }
+
+    /// The Device Table Base Address Register for a table of `pages` pages
+    /// (1 to 512) at the page-aligned `pa`.
+    pub const fn dev_tab_base(pa: u64, pages: usize) -> Option<u64> {
+        if (pa & !PA_MASK) != 0 || pages == 0 || pages > 512 {
+            return None;
+        }
+        Some(pa | (pages as u64 - 1))
+    }
+
+    /// The Command Buffer or Event Log Base Address Register for a ring of
+    /// [`RING_ENTRIES`] at the page-aligned `pa`.
+    pub const fn ring_base(pa: u64) -> Option<u64> {
+        if (pa & !PA_MASK) != 0 {
+            return None;
+        }
+        Some(pa | ((RING_ENTRIES.trailing_zeros() as u64) << 56))
+    }
+
+    /// What a head or tail pointer register holds for ring entry `index`.
+    pub const fn ring_pointer(index: usize) -> u64 {
+        ((index % RING_ENTRIES) as u64) << 4
+    }
+
+    /// The ring entry a head or tail pointer register names.
+    pub const fn ring_index(pointer: u64) -> usize {
+        ((pointer >> 4) as usize) % RING_ENTRIES
+    }
+
+    /// What a device table entry has the unit do with a device's fixed and
+    /// arbitrated interrupt messages.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum DteInterrupts {
+        /// Forward every interrupt as sent (`IV = 0`): what a unit NK does
+        /// not remap interrupts on does.
+        Forward,
+        /// Abort them (`IV = 1`, `IntCtl = 00b`).
+        Abort,
+        /// Remap them through the table of [`IRT_ENTRIES`] at `table_pa`
+        /// (`IV = 1`, `IntCtl = 10b`).
+        Remap { table_pa: u64 },
+    }
+
+    /// A device table entry, as NK writes one.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct Dte {
+        /// The device's 4-level I/O page table and the domain it is cached
+        /// under. `None`: every memory access the device makes is aborted.
+        pub translation: Option<(u64, u16)>,
+        pub interrupts: DteInterrupts,
+        /// The `DTE setting` byte of the device's `IVHD` entry: the
+        /// interrupt kinds firmware says the device raises, which are let
+        /// through, and its `SysMgt` field.
+        pub setting: u8,
+    }
+
+    impl Dte {
+        /// The entry's four words. `V` and `TV` are always set: a clear
+        /// `V` would forward the device's memory accesses untranslated.
+        pub const fn encode(self) -> [u64; DTE_WORDS] {
+            let mut q0 = (1 << 0) | (1 << 1);
+            let mut q1 = (((self.setting >> 4) & 0x3) as u64) << 40;
+            if let Some((root_pa, domain_id)) = self.translation {
+                q0 |= (4 << 9) | (root_pa & PA_MASK) | PTE_IR | PTE_IW;
+                q1 |= domain_id as u64;
+            }
+            let mut q2 = match self.interrupts {
+                DteInterrupts::Forward => return [q0, q1, 0, 0],
+                DteInterrupts::Abort => 1 << 0,
+                DteInterrupts::Remap { table_pa } => {
+                    (1 << 0)
+                        | ((IRT_ENTRIES.trailing_zeros() as u64) << 1)
+                        | (table_pa & 0x000F_FFFF_FFFF_FFC0)
+                        | (0b10 << 60)
+                }
+            };
+            // INITPass, EIntPass, NMIPass, then Lint0Pass and Lint1Pass.
+            q2 |= ((self.setting & 0x07) as u64) << 56;
+            q2 |= ((self.setting >> 6) as u64) << 62;
+            [q0, q1, q2, 0]
+        }
+    }
+
+    /// I/O page table entry bits: present, and the read and write
+    /// permissions, which are the AND of those at every level.
+    pub const PTE_PR: u64 = 1 << 0;
+    pub const PTE_IR: u64 = 1 << 61;
+    pub const PTE_IW: u64 = 1 << 62;
+    /// The first address a 4-level table does not reach.
+    pub const MAX_IOVA: u64 = 1 << 48;
+
+    /// An entry that points at the level `next_level` table at `next_pa`.
+    const fn pt_pointer(next_pa: u64, next_level: u8) -> u64 {
+        (next_pa & PA_MASK) | PTE_PR | ((next_level as u64) << 9) | PTE_IR | PTE_IW
+    }
+
+    const fn pt_index(iova: u64, level: u8) -> usize {
+        ((iova >> (12 + level as usize * 9)) & 0x1FF) as usize
+    }
+
+    /// The table of 4 KiB page entries that covers `iova`, if the tables
+    /// above it exist.
+    fn pt_leaf_table(mem: &impl IommuTableMem, root_pa: u64, iova: u64) -> Option<u64> {
+        if (iova & (PAGE_SIZE - 1)) != 0 || iova >= MAX_IOVA {
+            return None;
+        }
+        let mut table = root_pa;
+        for level in (1..4u8).rev() {
+            let entry = mem.read_u64(table, pt_index(iova, level));
+            if (entry & PTE_PR) == 0 {
+                return None;
+            }
+            table = entry & PA_MASK;
+        }
+        Some(table)
+    }
+
+    /// Map the 4 KiB page at `iova` to `pa` in the 4-level table at `root_pa`.
+    pub fn pt_map_4k(
+        mem: &mut impl IommuTableMem,
+        root_pa: u64,
+        iova: u64,
+        pa: u64,
+        read: bool,
+        write: bool,
+    ) -> Result<(), IommuMapError> {
+        if (iova & (PAGE_SIZE - 1)) != 0 || (pa & (PAGE_SIZE - 1)) != 0 {
+            return Err(IommuMapError::Unaligned);
+        }
+        if iova >= MAX_IOVA || (!read && !write) {
+            return Err(IommuMapError::OutOfRange);
+        }
+        let mut table = root_pa;
+        for level in (1..4u8).rev() {
+            let index = pt_index(iova, level);
+            let entry = mem.read_u64(table, index);
+            table = if (entry & PTE_PR) != 0 {
+                entry & PA_MASK
+            } else {
+                let next = mem.alloc_table().ok_or(IommuMapError::OutOfMemory)?;
+                mem.write_u64(table, index, pt_pointer(next, level));
+                next
+            };
+        }
+        let index = pt_index(iova, 0);
+        if (mem.read_u64(table, index) & PTE_PR) != 0 {
+            return Err(IommuMapError::AlreadyMapped);
+        }
+        let mut pte = (pa & PA_MASK) | PTE_PR;
+        if read {
+            pte |= PTE_IR;
+        }
+        if write {
+            pte |= PTE_IW;
+        }
+        mem.write_u64(table, index, pte);
+        Ok(())
+    }
+
+    /// The physical page mapped at `iova`.
+    pub fn pt_lookup_4k(mem: &impl IommuTableMem, root_pa: u64, iova: u64) -> Option<u64> {
+        let table = pt_leaf_table(mem, root_pa, iova)?;
+        let entry = mem.read_u64(table, pt_index(iova, 0));
+        ((entry & PTE_PR) != 0).then_some(entry & PA_MASK)
+    }
+
+    /// Unmap the page at `iova`, giving the physical page it was mapped to.
+    pub fn pt_unmap_4k(mem: &mut impl IommuTableMem, root_pa: u64, iova: u64) -> Option<u64> {
+        let table = pt_leaf_table(mem, root_pa, iova)?;
+        let entry = mem.read_u64(table, pt_index(iova, 0));
+        if (entry & PTE_PR) == 0 {
+            return None;
+        }
+        mem.write_u64(table, pt_index(iova, 0), 0);
+        Some(entry & PA_MASK)
+    }
+
+    /// Free every table of the 4-level page table at `root_pa`.
+    pub fn pt_free_all(mem: &mut impl IommuTableMem, root_pa: u64) {
+        fn free_level(mem: &mut impl IommuTableMem, table_pa: u64, level: u8) {
+            if level > 1 {
+                for index in 0..512 {
+                    let entry = mem.read_u64(table_pa, index);
+                    if (entry & PTE_PR) != 0 {
+                        free_level(mem, entry & PA_MASK, level - 1);
+                    }
+                }
+            }
+            mem.free_table(table_pa);
+        }
+        free_level(mem, root_pa, 4);
+    }
+
+    const fn command(opcode: u64, operand: u64, second: u64) -> [u64; RING_ENTRY_WORDS] {
+        [(opcode << 60) | operand, second]
+    }
+
+    /// `COMPLETION_WAIT`: once every command before it has finished, store
+    /// `value` at the 8-byte-aligned `store_pa`. Commands after it wait too.
+    pub const fn cmd_completion_wait(store_pa: u64, value: u64) -> [u64; RING_ENTRY_WORDS] {
+        command(
+            0x1,
+            (store_pa & 0x000F_FFFF_FFFF_FFF8) | (1 << 0) | (1 << 2),
+            value,
+        )
+    }
+
+    /// `INVALIDATE_DEVTAB_ENTRY`: forget the cached device table entry of `device_id`.
+    pub const fn cmd_invalidate_devtab_entry(device_id: u16) -> [u64; RING_ENTRY_WORDS] {
+        command(0x2, device_id as u64, 0)
+    }
+
+    /// `INVALIDATE_IOMMU_PAGES` for a whole domain: forget every cached
+    /// translation and page directory entry under `domain_id`.
+    pub const fn cmd_invalidate_domain_pages(domain_id: u16) -> [u64; RING_ENTRY_WORDS] {
+        command(
+            0x3,
+            (domain_id as u64) << 32,
+            0x7FFF_FFFF_FFFF_F000 | (1 << 0) | (1 << 1),
+        )
+    }
+
+    /// `INVALIDATE_INTERRUPT_TABLE`: forget the cached interrupt remapping
+    /// entries of `device_id`.
+    pub const fn cmd_invalidate_interrupt_table(device_id: u16) -> [u64; RING_ENTRY_WORDS] {
+        command(0x5, device_id as u64, 0)
+    }
+
+    /// `INVALIDATE_IOMMU_ALL`: forget everything cached. A command only
+    /// where [`EFR_IA_SUP`] is set.
+    pub const fn cmd_invalidate_all() -> [u64; RING_ENTRY_WORDS] {
+        command(0x8, 0, 0)
+    }
+
+    /// Event code: a device's memory access or interrupt message was refused.
+    pub const EVENT_IO_PAGE_FAULT: u8 = 0x2;
+
+    /// An event log entry.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct Event {
+        pub code: u8,
+        /// The source of the request, for the events that have one.
+        pub device_id: u16,
+        /// `RW` of an `IO_PAGE_FAULT`: the access was a write.
+        pub write: bool,
+        /// `I` of an `IO_PAGE_FAULT`: the request was an interrupt message.
+        pub interrupt: bool,
+        pub address: u64,
+    }
+
+    impl Event {
+        pub const fn decode(raw: [u64; RING_ENTRY_WORDS]) -> Self {
+            Self {
+                code: (raw[0] >> 60) as u8,
+                device_id: raw[0] as u16,
+                write: (raw[0] & (1 << 53)) != 0,
+                interrupt: (raw[0] & (1 << 51)) != 0,
+                address: raw[1],
+            }
+        }
+    }
+
+    /// An interrupt remapping table entry that aborts the interrupt.
+    pub const IRTE_ABSENT: u32 = 0;
+
+    /// An interrupt remapping table entry (the 32-bit format) that
+    /// delivers `vector`, fixed, to the processor whose APIC id is
+    /// `destination`. `RqEoi` is clear: no EOI cycle is asked for, and
+    /// the source of a level-triggered interrupt is told of its end by
+    /// other means.
+    pub const fn irte(vector: u8, destination: u8) -> u32 {
+        (1 << 0) | ((destination as u32) << 8) | ((vector as u32) << 16)
+    }
+
+    /// Which 64-bit word of an interrupt remapping table holds entry `index`.
+    pub const fn irte_word(index: u8) -> usize {
+        index as usize / 2
+    }
+
+    /// `word` with entry `index`, one of the two it holds, replaced by `entry`.
+    pub const fn irte_store(word: u64, index: u8, entry: u32) -> u64 {
+        let shift = (index as u32 % 2) * 32;
+        (word & !(0xFFFF_FFFF << shift)) | ((entry as u64) << shift)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1401,6 +1776,8 @@ mod tests {
         assert_eq!(bdf.device, 0x1F);
         assert_eq!(bdf.function, 2);
         assert_eq!(bdf.requester_id(), 0x01FA);
+        assert_eq!(PciBdf::from_requester_id(0, 0x01FA), bdf);
+        assert_eq!(PciBdf::from_requester_id(7, 0xFFFF).requester_id(), 0xFFFF);
         assert_eq!(bdf.devfn(), 0xFA);
         assert!(PciBdf::from_pnp(0, 0, u32::MAX).is_none());
         assert!(PciBdf::from_pnp(0, 0, 32 << 16).is_none());
@@ -1670,5 +2047,215 @@ mod tests {
         assert_eq!(ev.stream_id, 0x00FA);
         assert!(ev.rnw);
         assert_eq!(ev.input_addr, 0x8000_9000);
+    }
+
+    #[test]
+    fn amdvi_registers() {
+        assert_eq!(amdvi::dev_tab_pages(0), 1);
+        assert_eq!(amdvi::dev_tab_pages(127), 1);
+        assert_eq!(amdvi::dev_tab_pages(128), 2);
+        assert_eq!(amdvi::dev_tab_pages(0x00FB), 2);
+        assert_eq!(amdvi::dev_tab_pages(u16::MAX), 512);
+        assert_eq!(amdvi::dev_tab_base(0x0020_0000, 512), Some(0x0020_01FF));
+        assert_eq!(amdvi::dev_tab_base(0x0020_0000, 1), Some(0x0020_0000));
+        assert_eq!(amdvi::dev_tab_base(0x0020_0800, 1), None);
+        assert_eq!(amdvi::dev_tab_base(0x0020_0000, 0), None);
+        assert_eq!(amdvi::dev_tab_base(0x0020_0000, 513), None);
+
+        // 256 entries is length code 1000b, in bits 59:56.
+        assert_eq!(amdvi::ring_base(0x0030_0000), Some(0x0800_0000_0030_0000));
+        assert_eq!(amdvi::ring_base(0x0030_0100), None);
+        assert_eq!(amdvi::ring_pointer(0), 0);
+        assert_eq!(amdvi::ring_pointer(255), 0xFF0);
+        assert_eq!(amdvi::ring_pointer(256), 0);
+        assert_eq!(amdvi::ring_index(0xFF0), 255);
+        assert_eq!(amdvi::ring_index(0x20), 2);
+
+        assert!(amdvi::cap_header_valid(0x190B_640F));
+        assert!(!amdvi::cap_header_valid(0x190B_6405));
+        assert!(!amdvi::cap_header_valid(0x1909_640F));
+    }
+
+    #[test]
+    fn amdvi_device_table_entries() {
+        use amdvi::{Dte, DteInterrupts};
+
+        // A device with nothing: valid, so its accesses are checked, with
+        // no permission and no page table, and its interrupts aborted.
+        let blocked = Dte {
+            translation: None,
+            interrupts: DteInterrupts::Abort,
+            setting: 0,
+        };
+        assert_eq!(blocked.encode(), [0x3, 0, 0x1, 0]);
+
+        // Where interrupts are not remapped only memory access is refused.
+        let forward = Dte {
+            interrupts: DteInterrupts::Forward,
+            ..blocked
+        };
+        assert_eq!(forward.encode(), [0x3, 0, 0, 0]);
+
+        // Attached: 4 levels, readable and writable, domain in the second word.
+        let attached = Dte {
+            translation: Some((0x0045_6000, 0x1234)),
+            interrupts: DteInterrupts::Remap {
+                table_pa: 0x0078_9000,
+            },
+            setting: 0,
+        };
+        assert_eq!(
+            attached.encode(),
+            [
+                0x3 | (4 << 9) | 0x0045_6000 | (1 << 61) | (1 << 62),
+                0x1234,
+                0x1 | (8 << 1) | 0x0078_9000 | (0b10 << 60),
+                0,
+            ]
+        );
+
+        // Firmware's setting byte: INITPass, EIntPass, NMIPass, SysMgt,
+        // Lint0Pass, Lint1Pass, each to its own field.
+        let word = |setting: u8| Dte { setting, ..blocked }.encode();
+        assert_eq!(word(1 << 0)[2], 0x1 | (1 << 56));
+        assert_eq!(word(1 << 1)[2], 0x1 | (1 << 57));
+        assert_eq!(word(1 << 2)[2], 0x1 | (1 << 58));
+        assert_eq!(word(1 << 6)[2], 0x1 | (1 << 62));
+        assert_eq!(word(1 << 7)[2], 0x1 | (1 << 63));
+        assert_eq!(word(0b10 << 4), [0x3, 0b10 << 40, 0x1, 0]);
+        // The reserved bit of the setting byte goes nowhere.
+        assert_eq!(word(1 << 3), blocked.encode());
+        // With interrupts forwarded the pass fields mean nothing and stay clear.
+        let all = Dte {
+            setting: 0xC7,
+            ..forward
+        };
+        assert_eq!(all.encode()[2], 0);
+    }
+
+    #[test]
+    fn amdvi_page_table_map_lookup_unmap_and_free() {
+        let mut mem = MockTables::new();
+        let root = mem.alloc_table().unwrap();
+
+        amdvi::pt_map_4k(&mut mem, root, 0x8000_1000, 0x0045_6000, true, true).unwrap();
+        amdvi::pt_map_4k(&mut mem, root, 0x8000_2000, 0x0045_7000, true, false).unwrap();
+        assert_eq!(
+            amdvi::pt_map_4k(&mut mem, root, 0x8000_1000, 0x0045_6000, true, true),
+            Err(IommuMapError::AlreadyMapped)
+        );
+        assert_eq!(
+            amdvi::pt_map_4k(&mut mem, root, 0x8000_3001, 0x0045_8000, true, true),
+            Err(IommuMapError::Unaligned)
+        );
+        assert_eq!(
+            amdvi::pt_map_4k(&mut mem, root, 1 << 48, 0x0045_8000, true, true),
+            Err(IommuMapError::OutOfRange)
+        );
+        assert_eq!(
+            amdvi::pt_map_4k(&mut mem, root, 0x8000_3000, 0x0045_8000, false, false),
+            Err(IommuMapError::OutOfRange)
+        );
+
+        // Each level names the one below it and grants both permissions,
+        // so the page entry alone decides; the page entry names level 0.
+        let next_level = |entry: u64| (entry >> 9) & 0x7;
+        let top = mem.read_u64(root, 0);
+        assert_eq!(next_level(top), 3);
+        assert_eq!(
+            top & !amdvi::PA_MASK,
+            amdvi::PTE_PR | (3 << 9) | amdvi::PTE_IR | amdvi::PTE_IW
+        );
+        let third = mem.read_u64(top & amdvi::PA_MASK, 2);
+        assert_eq!(next_level(third), 2);
+        let second = mem.read_u64(third & amdvi::PA_MASK, 0);
+        assert_eq!(next_level(second), 1);
+        let pages = second & amdvi::PA_MASK;
+        assert_eq!(
+            mem.read_u64(pages, 1),
+            0x0045_6000 | amdvi::PTE_PR | amdvi::PTE_IR | amdvi::PTE_IW
+        );
+        assert_eq!(
+            mem.read_u64(pages, 2),
+            0x0045_7000 | amdvi::PTE_PR | amdvi::PTE_IR
+        );
+
+        assert_eq!(
+            amdvi::pt_lookup_4k(&mem, root, 0x8000_1000),
+            Some(0x0045_6000)
+        );
+        assert_eq!(amdvi::pt_lookup_4k(&mem, root, 0x8000_3000), None);
+        assert_eq!(amdvi::pt_lookup_4k(&mem, root, 0x4000_0000_0000), None);
+        assert_eq!(
+            amdvi::pt_unmap_4k(&mut mem, root, 0x8000_1000),
+            Some(0x0045_6000)
+        );
+        assert_eq!(amdvi::pt_unmap_4k(&mut mem, root, 0x8000_1000), None);
+        assert_eq!(amdvi::pt_lookup_4k(&mem, root, 0x8000_1000), None);
+        assert_eq!(
+            amdvi::pt_lookup_4k(&mem, root, 0x8000_2000),
+            Some(0x0045_7000)
+        );
+
+        amdvi::pt_free_all(&mut mem, root);
+        assert!(mem.tables.is_empty());
+    }
+
+    #[test]
+    fn amdvi_commands_events_and_interrupt_entries() {
+        assert_eq!(
+            amdvi::cmd_completion_wait(0x0012_3458, 0xCAFE_BABE_1234_5678),
+            [(0x1 << 60) | 0x0012_3458 | 0x5, 0xCAFE_BABE_1234_5678]
+        );
+        assert_eq!(
+            amdvi::cmd_invalidate_devtab_entry(0x0020),
+            [(0x2 << 60) | 0x0020, 0]
+        );
+        assert_eq!(
+            amdvi::cmd_invalidate_domain_pages(0x0007),
+            [(0x3 << 60) | (0x0007 << 32), 0x7FFF_FFFF_FFFF_F003]
+        );
+        assert_eq!(
+            amdvi::cmd_invalidate_interrupt_table(0x00A0),
+            [(0x5 << 60) | 0x00A0, 0]
+        );
+        assert_eq!(amdvi::cmd_invalidate_all(), [0x8 << 60, 0]);
+
+        // A write by 00:03.0 to a page it has no mapping for.
+        let fault = amdvi::Event::decode([
+            (0x2 << 60) | (1 << 53) | (0x0007 << 32) | 0x0018,
+            0x8000_1000,
+        ]);
+        assert_eq!(
+            fault,
+            amdvi::Event {
+                code: amdvi::EVENT_IO_PAGE_FAULT,
+                device_id: 0x0018,
+                write: true,
+                interrupt: false,
+                address: 0x8000_1000,
+            }
+        );
+        // An interrupt message refused.
+        let refused = amdvi::Event::decode([(0x2 << 60) | (1 << 51) | 0x00A0, 0xFEE0_0000]);
+        assert!(refused.interrupt && !refused.write);
+        assert_eq!(refused.device_id, 0x00A0);
+
+        // RemapEn, RqEoi for a level line, destination, vector.
+        assert_eq!(amdvi::irte(0x61, 0x02), 0x0061_0201);
+        assert_eq!(amdvi::irte(0x94, 0x03), 0x0094_0301);
+        assert_eq!(amdvi::IRTE_ABSENT & 1, 0);
+
+        // Two entries to a word, the even one low.
+        assert_eq!(amdvi::irte_word(0), 0);
+        assert_eq!(amdvi::irte_word(1), 0);
+        assert_eq!(amdvi::irte_word(0x61), 0x30);
+        let word = amdvi::irte_store(0, 0x60, 0x1111_1111);
+        let word = amdvi::irte_store(word, 0x61, 0x2222_2222);
+        assert_eq!(word, 0x2222_2222_1111_1111);
+        assert_eq!(
+            amdvi::irte_store(word, 0x60, amdvi::IRTE_ABSENT),
+            0x2222_2222_0000_0000
+        );
     }
 }
