@@ -35,6 +35,7 @@ pub(super) static GROUP: Group = Group {
         "ex.uuid.unique",
         "ex.licence-values",
         "ex.wer-start-callout",
+        "ex.prefetcher-absent",
     ],
     run,
     manual: false,
@@ -181,6 +182,40 @@ fn run(r: &mut Report, _: &BootInfo) {
     counted(r, "ex.uuid.unique", "UUIDs:", uuid::unique_test());
     r.check("ex.licence-values", licence_values);
     r.check("ex.wer-start-callout", wer_start_callout);
+    r.check("ex.prefetcher-absent", prefetcher_absent);
+}
+
+/// `SystemPrefetcherInformation` (56) set from kernel mode, as
+/// `rdyboost.sys` sets the boot phase when its boot plan times out: NK
+/// has no prefetcher, and says so with a status instead of stopping.
+fn prefetcher_absent() -> Result<(), &'static str> {
+    use crate::syscall::zw::ZwSetSystemInformation;
+    /// `PREFETCHER_INFORMATION`: version 1, the magic, the boot-phase
+    /// class, and a four-byte value.
+    #[repr(C)]
+    struct Request {
+        version: u32,
+        magic: u32,
+        class: u32,
+        value: *mut u32,
+        length: u32,
+    }
+    let mut phase = 1u32;
+    let mut request = Request {
+        version: 1,
+        magic: u32::from_le_bytes(*b"Chuk"),
+        class: 3,
+        value: &raw mut phase,
+        length: 4,
+    };
+    // SAFETY: the request and its value are on this stack.
+    let status = unsafe {
+        ZwSetSystemInformation(56, (&raw mut request).cast(), size_of::<Request>() as u32)
+    };
+    if status != nk_ntabi::status::STATUS_NOT_SUPPORTED {
+        return Err("the prefetcher's absence was not reported as STATUS_NOT_SUPPORTED");
+    }
+    Ok(())
 }
 
 /// `SystemWin32WerStartCallout` (177), as the pinned kernel takes it: no
