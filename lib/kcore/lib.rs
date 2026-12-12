@@ -15,6 +15,8 @@ pub mod apc;
 #[deny(unsafe_code)]
 pub mod bugcheck;
 #[deny(unsafe_code)]
+pub mod calltrace;
+#[deny(unsafe_code)]
 pub mod kdpower;
 pub mod sched;
 #[deny(unsafe_code)]

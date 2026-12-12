@@ -1,5 +1,6 @@
 //! Diagnostics: the multi-sink console hub (UART + GOP framebuffer) and the panic path.
 
+pub(crate) mod calltrace;
 pub(crate) mod console;
 pub(crate) mod debugger;
 pub(crate) mod fbcon;
@@ -77,6 +78,7 @@ pub(crate) fn console_init(info: &BootInfo) {
         crate::rtl::print::enable_debug_print_all();
     }
     DBGPRINT_USER.store(info.option("dbgprint") == Some("user"), Ordering::Relaxed);
+    calltrace::init(info);
 }
 
 /// Enable user-mode `DbgPrintEx` (`NtQueryDebugFilterState` + `INT 2Dh`)

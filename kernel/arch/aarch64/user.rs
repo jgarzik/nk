@@ -961,6 +961,16 @@ pub(crate) unsafe fn syscall_dispatch(frame: *mut Frame) -> u8 {
     unsafe { arg0_slot.write(reg_args[0] as u64) };
     // SAFETY: entering an EL0 syscall; set `PreviousMode` to `User` and save prior value.
     let old_mode = unsafe { thread::set_previous_mode(capture::PreviousMode::User) };
+    crate::debug::calltrace::enter(
+        nr,
+        [
+            frame_ref.x[0],
+            frame_ref.x[1],
+            frame_ref.x[2],
+            frame_ref.x[3],
+        ],
+        user_sp,
+    );
 
     let mut args = [0usize; MAX_SYSCALL_ARGS];
     args[..8].copy_from_slice(&reg_args);

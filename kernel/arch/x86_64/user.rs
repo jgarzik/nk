@@ -1271,6 +1271,7 @@ unsafe extern "C" fn syscall_dispatch(tf: *mut KTRAP_FRAME, ef: *mut KEXCEPTION_
     unsafe { arg0_slot.write(arg0) };
     // SAFETY: entering a Ring 3 syscall; set `PreviousMode` to `User` and save prior value.
     let old_mode = unsafe { thread::set_previous_mode(capture::PreviousMode::User) };
+    crate::debug::calltrace::enter(nr, [arg0, arg1, arg2, arg3], user_rsp);
 
     let table_id = (nr >> 12) & 0x3;
     let ret_rax: u64 = if table_id == 0 {
