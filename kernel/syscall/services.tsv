@@ -232,7 +232,7 @@
 228	NtFilterToken	2	yes	6
 229	NtFilterTokenEx	10	yes	14
 230	NtFlushBuffersFileEx	1	yes	5
-231	NtFlushInstallUILanguage	0	yes	-
+231	NtFlushInstallUILanguage	0	yes	2
 232	NtFlushInstructionCache	0	yes	3
 233	NtFlushKey	0	yes	1
 234	NtFlushProcessWriteBuffers	0	yes	0

@@ -36,6 +36,7 @@ pub(super) static GROUP: Group = Group {
         "ex.licence-values",
         "ex.wer-start-callout",
         "ex.prefetcher-absent",
+        "ex.install-ui-language",
     ],
     run,
     manual: false,
@@ -183,6 +184,38 @@ fn run(r: &mut Report, _: &BootInfo) {
     r.check("ex.licence-values", licence_values);
     r.check("ex.wer-start-callout", wer_start_callout);
     r.check("ex.prefetcher-absent", prefetcher_absent);
+    r.check("ex.install-ui-language", install_ui_language);
+}
+
+/// `NtFlushInstallUILanguage`, as `winlogon.exe` calls it when it starts:
+/// the install UI language is confirmed with either flag and stays what it
+/// was; a language that is not installed is refused with
+/// `STATUS_UNSUCCESSFUL`, as on Windows 10.
+fn install_ui_language() -> Result<(), &'static str> {
+    use crate::syscall::nt::{NtFlushInstallUILanguage, NtQueryInstallUILanguage};
+    use nk_ntabi::status::{STATUS_SUCCESS, STATUS_UNSUCCESSFUL};
+    let mut installed = 0u16;
+    // SAFETY: the language is written to this stack.
+    if unsafe { NtQueryInstallUILanguage(&raw mut installed) } != STATUS_SUCCESS {
+        return Err("no install UI language");
+    }
+    if NtFlushInstallUILanguage(installed, 0) != STATUS_SUCCESS
+        || NtFlushInstallUILanguage(installed, 1) != STATUS_SUCCESS
+    {
+        return Err("the install UI language was not confirmed");
+    }
+    let other = if installed == 0x0407 { 0x0409 } else { 0x0407 };
+    if NtFlushInstallUILanguage(other, 0) != STATUS_UNSUCCESSFUL
+        || NtFlushInstallUILanguage(0, 0) != STATUS_UNSUCCESSFUL
+    {
+        return Err("a language that is not installed was not refused");
+    }
+    let mut after = 0u16;
+    // SAFETY: the language is written to this stack.
+    if unsafe { NtQueryInstallUILanguage(&raw mut after) } != STATUS_SUCCESS || after != installed {
+        return Err("the install UI language changed");
+    }
+    Ok(())
 }
 
 /// `SystemPrefetcherInformation` (56) set from kernel mode, as

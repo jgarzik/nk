@@ -1817,6 +1817,10 @@ register_services! {
     safe Implemented, NtSetDefaultUILanguage => crate::executive::misc::set_default_ui_language, ZwSetDefaultUILanguage(
         language_id: u16,
     );
+    safe Implemented, NtFlushInstallUILanguage => crate::executive::misc::flush_install_ui_language, ZwFlushInstallUILanguage(
+        install_ui_language: u16,
+        set_comitted_flag: u32,
+    );
     typed Implemented, NtAllocateReserveObject => crate::object::directory::allocate_reserve_object, ZwAllocateReserveObject(
         memory_reserve_handle: UserOut<'_, Handle>,
         object_attributes: UserIn<'_, nk_ntabi::ob::OBJECT_ATTRIBUTES>,
