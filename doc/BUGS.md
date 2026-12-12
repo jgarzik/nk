@@ -43,6 +43,18 @@ On a machine with a larger APIC id the backend remaps DMA and leaves
 interrupts as they are. The 128-bit entry format (the specification's
 guest virtual APIC mode fields and `XTSup`) is what lifts this.
 
+### AMD-Vi: a second device behind an alias cannot get a DMA adapter
+
+Devices whose requests arrive under one source (an `IVHD` alias entry, as
+for functions behind a PCIe-to-PCI bridge) share a device table entry and
+so must share a domain. `acquire_default_domain` (`kernel/hal/iommu.rs`)
+makes a new domain for every device, and the backend's `attach_bdf` refuses
+to put a source in two domains: the first device works, and
+`IoGetDmaAdapter` fails for each later one, whose driver then cannot start.
+The coordinator should give devices with the same `input_mapping_id` the
+same default domain. QEMU's `IVRS` has no alias entry, so a scenario for
+this needs a topology that produces one.
+
 ### No test stalls an IOMMU
 
 All three backends stop the machine when a running unit has not completed
