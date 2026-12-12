@@ -338,6 +338,20 @@ fn print_panic_uart(args: fmt::Arguments<'_>) {
     }
 }
 
+/// The line of a stop's report that says whose thread stopped the system:
+/// the log's `ps-new:` lines name the process. Zeros before the processor
+/// has a thread. The ids are read as the line is written, so the line
+/// that says why is out before the thread is looked at.
+struct StoppingThread;
+
+impl fmt::Display for StoppingThread {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let pid = crate::process::process::current_pid();
+        let tid = crate::process::process::current_tid();
+        writeln!(f, "THREAD: pid={pid} tid={tid}")
+    }
+}
+
 /// Print on the way to stopping the system: the error may have struck
 /// while printing, so the console is taken anyway.
 ///
@@ -478,7 +492,7 @@ fn stop(data: Option<[usize; 5]>, why: fmt::Arguments<'_>) -> ! {
         // `STOPPED_MASK` (Acquire-synchronized with `note_stopped`).
         unsafe { CONSOLE.force_lock() }.on_bugcheck_forced();
         // SAFETY: peer CPUs settled; forced console output is exclusive to this CPU.
-        unsafe { print_forced(format_args!("\nBUGCHECK: {why}\n")) };
+        unsafe { print_forced(format_args!("\nBUGCHECK: {why}\n{StoppingThread}")) };
         // SAFETY: peer CPUs settled; dumping fatal stack on stopping CPU.
         unsafe { dump_fatal_stack() };
         // SAFETY: peer CPUs settled; invoking registered bugcheck callbacks.

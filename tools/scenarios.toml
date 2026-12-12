@@ -290,6 +290,7 @@ paths = [
 cmdline = "test=neg.panic"
 expect = "bugcheck"
 match = "KERNEL PANIC: panicked at kernel/selftest/neg\\.rs"
+then = "^THREAD: pid=4 tid=[1-9][0-9]*$"
 
 [aarch64-neg-panic]
 arch = "aarch64"
@@ -297,9 +298,11 @@ tier = "gate"
 cmdline = "test=neg.panic"
 expect = "bugcheck"
 match = "KERNEL PANIC: panicked at kernel/selftest/neg\\.rs"
+then = "^THREAD: pid=4 tid=[1-9][0-9]*$"
 
 # A stop before the boot processor has a thread is reported once: the
-# report must not itself stop on the thread that is not there yet.
+# report must not itself stop on the thread that is not there yet, and
+# names no thread.
 [x86_64-neg-early-panic]
 arch = "x86_64"
 tier = "gate"
@@ -313,6 +316,7 @@ paths = [
 cmdline = "test=neg.early-panic"
 expect = "bugcheck"
 match = "KERNEL PANIC: panicked at kernel/selftest/neg\\.rs"
+then = "^THREAD: pid=0 tid=0$"
 
 [aarch64-neg-early-panic]
 arch = "aarch64"
@@ -320,6 +324,7 @@ tier = "gate"
 cmdline = "test=neg.early-panic"
 expect = "bugcheck"
 match = "KERNEL PANIC: panicked at kernel/selftest/neg\\.rs"
+then = "^THREAD: pid=0 tid=0$"
 
 [x86_64-neg-fault]
 arch = "x86_64"
