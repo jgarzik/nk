@@ -25,6 +25,32 @@ Start: `tools/boot_test.py` (`run_winpe_wim_scenario`), repeat the scenario with
 `KEEP=1` and compare `target/qemu/x86_64-winpe-wim/serial.log` of a slow
 boot with a fast one.
 
+### `x86_64-clfs-ktm` fails when a deleted transaction manager's log is reopened at once
+
+The self-test (`fat.clfs_ktm` in `kernel/selftest/fat.rs`) closes a
+transaction manager whose commit failed on a dismounted volume and at once
+creates another on the same log. About one boot in three fails there when a
+dozen copies of the scenario boot together, and now and then one fails in
+a gate: `ZwCreateTransactionManager` returns `0xC01A002B`
+(`STATUS_LOG_STATE_INVALID`) from `clfs.sys`. Creating it again 50 ms later
+succeeds.
+
+The first manager's log is still open. Its `ClfsLog` is closed when the
+`TransactionManager` object is deleted (`tm_deleted` in
+`kernel/transaction/mod.rs`), and that deletion can run later, on the
+object manager's deferred-delete worker (`delete_deferred` in
+`kernel/object/object.rs`), when the last reference goes somewhere that
+cannot delete in place. Until it runs, `clfs.sys` still has the log, in the
+state the failed write left it.
+
+Not settled: whether Windows closes the log before the handle close
+returns (then NK must too, and a driver or service could see this), or
+whether the self-test assumes more than Windows gives. Find which
+reference is dropped late, and check the pinned kernel's behaviour.
+
+Reproduce: boot twelve at once,
+`for i in $(seq 12); do tools/boot_test.py x86_64-clfs-ktm --instance $i & done; wait`.
+
 ## IOMMU
 
 ### AMD-Vi fault records are not proved on a running unit
