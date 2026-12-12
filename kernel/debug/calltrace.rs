@@ -56,6 +56,9 @@ const TOLD: [&str; 4] = [
     "NtRaiseHardError",
     "NtRaiseException",
 ];
+/// One more such service, named on the command line (`trace-call=`): its
+/// length and name.
+static ASKED: nk_kcore::BootOnce<(usize, [u8; 48])> = nk_kcore::BootOnce::new();
 /// Strings of text written for a long call.
 const TEXTS: usize = 8;
 /// The most characters of each, and the fewest that make one.
@@ -76,6 +79,20 @@ pub(super) fn init(info: &BootInfo) {
         *to = from.to_ascii_lowercase();
     }
     IMAGE.init(image);
+    if let Some(service) = info.option("trace-call") {
+        let mut name = [0u8; 48];
+        let length = service.len().min(name.len());
+        name[..length].copy_from_slice(&service.as_bytes()[..length]);
+        ASKED.init((length, name));
+    }
+}
+
+/// Whether every call of the service `name` by the traced image is written.
+fn told(name: &str) -> bool {
+    TOLD.contains(&name)
+        || ASKED
+            .try_get()
+            .is_some_and(|(length, asked)| name.as_bytes() == &asked[..*length])
 }
 
 /// Whether the current process runs the traced image.
@@ -151,7 +168,7 @@ pub(crate) fn enter(number: u32, arguments: [u64; 4], sp: u64) {
     };
     let now = crate::kcore::time::interrupt_time();
     let mut call = traced(image).then(|| current_call(number, arguments, sp, now));
-    let told = crate::syscall::meta(number).is_some_and(|meta| TOLD.contains(&meta.name));
+    let told = crate::syscall::meta(number).is_some_and(|meta| told(meta.name));
     if let Some(call) = &mut call
         && told
     {
