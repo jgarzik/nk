@@ -1031,6 +1031,21 @@ pub(crate) fn mark_process_terminated(proc: &super::process::Process, exit_statu
     if !first_to_terminate {
         return;
     }
+    // Said here, where every way a process ends comes through once:
+    // its own exit, another process's `NtTerminateProcess`, its job's end.
+    if crate::debug::trace_miss() {
+        let pid = proc.pid();
+        let name_buf = proc.image_file_name();
+        let end = name_buf
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(name_buf.len());
+        let img = core::str::from_utf8(&name_buf[..end]).unwrap_or("?");
+        kprintln!(
+            "ps-exit: pid={pid} image=\"{img}\" status={:#x}",
+            exit_status.cast_unsigned()
+        );
+    }
     // Terminate sibling threads and wait for them to finish exiting. When
     // `proc` has live threads, the last exiting thread runs
     // `finalize_process_exit` in `proc`'s own context inside
@@ -1066,19 +1081,6 @@ pub(crate) fn request_terminate_current_process(exit_status: NTSTATUS) {
     }
     // SAFETY: `proc_ptr` is kept alive by `me`; `Process` is a `SafeBody`.
     let proc = unsafe { &*proc_ptr };
-    if crate::debug::trace_miss() {
-        let pid = proc.pid();
-        let name_buf = proc.image_file_name();
-        let end = name_buf
-            .iter()
-            .position(|&b| b == 0)
-            .unwrap_or(name_buf.len());
-        let img = core::str::from_utf8(&name_buf[..end]).unwrap_or("?");
-        kprintln!(
-            "ps-exit: pid={pid} image=\"{img}\" status={:#x}",
-            exit_status.cast_unsigned()
-        );
-    }
     mark_process_terminated(proc, exit_status);
 }
 
