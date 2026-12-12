@@ -1,5 +1,6 @@
 ob.memory-events ok
 ob.types ok
+ob.type-rights ok
 ob.references ok
 ob.references-smp ok
 ob.handles ok

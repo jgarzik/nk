@@ -8,6 +8,7 @@ pub(super) static GROUP: Group = Group {
     names: &[
         "ob.memory-events",
         "ob.types",
+        "ob.type-rights",
         "ob.references",
         "ob.references-smp",
         "ob.handles",
@@ -149,6 +150,7 @@ fn memory_events() -> Result<(), &'static str> {
 fn run(r: &mut Report, _: &BootInfo) {
     r.check("ob.memory-events", memory_events);
     r.check("ob.types", object::type_test);
+    r.check("ob.type-rights", object::type_rights_test);
     counted(
         r,
         "ob.references",
