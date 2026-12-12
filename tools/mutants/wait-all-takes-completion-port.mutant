@@ -1,0 +1,7 @@
+# A wait for all takes a completion port, which Windows refuses with
+# STATUS_INVALID_HANDLE wherever the port stands among the handles.
+scenario: x86_64
+fails: io.completion.wait
+file: kernel/object/event.rs
+replace:     if all && core::ptr::eq(held.object_type(), &raw const object::IO_COMPLETION_TYPE) {
+with:     if all && core::ptr::eq(held.object_type(), &raw const object::DIRECTORY_TYPE) {

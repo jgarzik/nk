@@ -1,0 +1,6 @@
+# The section type carries a valid access mask that is not Windows'.
+scenario: x86_64
+fails: ob.type-rights
+file: kernel/object/object.rs
+replace:         0x001F_001F,
+with:         0x001F_003F,

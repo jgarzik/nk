@@ -1,0 +1,8 @@
+# ObWaitForMultipleObjects looks its handles up as a kernel-mode caller
+# whatever AccessMode says: a user-mode handle without SYNCHRONIZE is
+# waited on.
+scenario: x86_64
+fails: ob.wait-handles.parameters
+file: kernel/object/object.rs
+replace:             crate::syscall::capture::PreviousMode::from_raw(access_mode),
+with:             crate::syscall::capture::PreviousMode::from_raw(0),

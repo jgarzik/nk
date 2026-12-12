@@ -1,0 +1,7 @@
+# A wait on several handles takes the values that stand for the
+# caller's own process and thread, which Windows refuses there.
+scenario: x86_64
+fails: ob.wait-handles.parameters
+file: kernel/object/event.rs
+replace:         if handle::stands_for_caller(h.as_u64()) {
+with:         if handle::stands_for_caller(h.as_u64()) && n == 0 {
