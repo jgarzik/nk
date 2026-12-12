@@ -157,9 +157,64 @@ impl Calls {
     }
 }
 
+/// Whether a process whose `EPROCESS.ImageFileName` is `held` runs the
+/// image `asked` for, a name in lower case padded with NULs. The field
+/// keeps one byte less than its size of a name and ends it with a NUL, so
+/// a longer name is known by that many characters.
+pub fn same_image<const N: usize>(held: &[u8; N], asked: &[u8]) -> bool {
+    held[..N.saturating_sub(1)]
+        .iter()
+        .zip(asked)
+        .all(|(have, want)| have.to_ascii_lowercase() == *want)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What `EPROCESS.ImageFileName` holds of `name`.
+    fn held(name: &str) -> [u8; 15] {
+        let mut field = [0u8; 15];
+        for (to, from) in field.iter_mut().zip(name.bytes().take(14)) {
+            *to = from;
+        }
+        field
+    }
+
+    /// The option as the kernel keeps it.
+    fn asked(name: &str) -> [u8; 32] {
+        let mut option = [0u8; 32];
+        for (to, from) in option.iter_mut().zip(name.bytes()) {
+            *to = from.to_ascii_lowercase();
+        }
+        option
+    }
+
+    #[test]
+    fn an_image_is_known_by_what_the_process_keeps_of_its_name() {
+        assert!(same_image(&held("LogonUI.exe"), &asked("logonui.exe")));
+        assert!(same_image(&held("svchost.exe"), &asked("SVCHOST.EXE")));
+        assert!(!same_image(&held("svchost.exe"), &asked("svchost")));
+        assert!(!same_image(&held("svchost.exe"), &asked("svchost.exe2")));
+        assert!(!same_image(&held("dwm.exe"), &asked("adwm.exe")));
+        // Fourteen characters fill the field; longer names are cut there.
+        assert!(same_image(
+            &held("fontdrvhost.ex"),
+            &asked("fontdrvhost.ex")
+        ));
+        assert!(same_image(
+            &held("fontdrvhost.exe"),
+            &asked("fontdrvhost.exe")
+        ));
+        assert!(same_image(
+            &held("SearchIndexer.exe"),
+            &asked("searchindexer.exe")
+        ));
+        assert!(!same_image(
+            &held("SearchIndexer.exe"),
+            &asked("searchindexes.exe")
+        ));
+    }
 
     fn call(tid: usize, number: u32, entered: u64) -> Call {
         Call {

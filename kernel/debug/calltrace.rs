@@ -39,11 +39,12 @@ use crate::kcore::spinlock::{Rank, SpinLock};
 use crate::memory::user::{self, UserRange};
 use crate::process::process::{self, CurrentProcess};
 use nk_bootinfo::BootInfo;
-use nk_kcore::calltrace::{Call, Calls, DEPTH, FOLLOW, LONG};
+use nk_kcore::calltrace::{Call, Calls, DEPTH, FOLLOW, LONG, same_image};
 use nk_memory::vad::VadKind;
 
 /// The image name asked for, in lower case and NUL-padded: what
-/// `EPROCESS.ImageFileName` holds of it is compared.
+/// `EPROCESS.ImageFileName` holds of it is compared (`same_image`), so a
+/// name longer than the field is known by the characters the field keeps.
 static IMAGE: nk_kcore::BootOnce<[u8; 32]> = nk_kcore::BootOnce::new();
 
 /// Stack words read for a call.
@@ -81,9 +82,7 @@ pub(super) fn init(info: &BootInfo) {
 fn traced(image: &[u8; 32]) -> bool {
     CurrentProcess::get().is_some_and(|current| {
         let name = current.with(|process| process.image_file_name());
-        name.iter()
-            .zip(image)
-            .all(|(have, want)| have.to_ascii_lowercase() == *want)
+        same_image(&name, image)
     })
 }
 
