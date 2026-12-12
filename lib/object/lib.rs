@@ -31,5 +31,6 @@ pub mod header;
 pub mod query;
 pub mod tree;
 
-/// How many symbolic links a lookup follows before giving up.
-pub const MAX_LINK_DEPTH: usize = 8;
+/// How many symbolic links a lookup follows before giving up: as many
+/// as Windows 10 was measured to.
+pub const MAX_LINK_DEPTH: usize = 63;

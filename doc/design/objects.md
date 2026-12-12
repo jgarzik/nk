@@ -24,7 +24,7 @@ flowchart LR
 
 ```mermaid
 flowchart TD
-    PATH["object::open_by_name(path, root_handle, access, mode)"] --> WALK["Walk object::NAMESPACE (case-insensitive)<br/>Follow up to 8 symbolic links"]
+    PATH["object::open_by_name(path, root_handle, access, mode)"] --> WALK["Walk object::NAMESPACE (case-insensitive)<br/>Follow up to 63 symbolic links"]
     WALK -->|"Missing dir / leaf"| ERR["STATUS_OBJECT_PATH_NOT_FOUND /<br/>STATUS_OBJECT_NAME_NOT_FOUND"]
     WALK -->|"Hits DEVICE_OBJECT or FILE_OBJECT"| P_IO["Parse procedure -> io::file::parse_device / parse_file<br/>(remaining path becomes FILE_OBJECT.FileName)"]
     WALK -->|"Hits \Registry Key"| P_CM["Parse procedure -> registry::open (registry hive)"]
@@ -59,7 +59,6 @@ flowchart TD
 | Type statistics & object lists | `OBJECT_TYPE` counts and global object lists are zeroed, so `NtQueryObject` reports no objects and no handles for a type; `OBJECT_TYPE` instances live forever once created. |
 | Type indices | A type's index is its place in NK's own table, not the index Windows gives the type of that name. |
 | Charges | `NtQueryObject` reports an object's charges as its type's default ones; Windows reports what the creator was charged, which is nothing for an object the kernel made. |
-| Symbolic link depth | Capped at 8 hops per lookup. |
 
 ---
 
