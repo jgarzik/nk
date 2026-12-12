@@ -4,3 +4,4 @@ alpc.wait.plain ok
 alpc.wait.waitable ok
 alpc.connect.requirements ok
 alpc.receive.empty ok
+alpc.completion.associate ok

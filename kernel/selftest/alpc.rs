@@ -23,7 +23,8 @@ use nk_ntabi::io::UNICODE_STRING;
 use nk_ntabi::ob::{Handle, OBJ_CASE_INSENSITIVE, OBJ_KERNEL_HANDLE, OBJECT_ATTRIBUTES};
 use nk_ntabi::se::SECURITY_QUALITY_OF_SERVICE;
 use nk_ntabi::status::{
-    NTSTATUS, STATUS_MESSAGE_LOST, STATUS_OBJECT_NAME_NOT_FOUND, STATUS_PORT_DISCONNECTED,
+    NTSTATUS, STATUS_INFO_LENGTH_MISMATCH, STATUS_INVALID_PARAMETER, STATUS_MESSAGE_LOST,
+    STATUS_OBJECT_NAME_NOT_FOUND, STATUS_PORT_ALREADY_SET, STATUS_PORT_DISCONNECTED,
     STATUS_SUCCESS, STATUS_TIMEOUT, STATUS_UNSUCCESSFUL,
 };
 use nk_ntabi::user::CLIENT_ID;
@@ -33,6 +34,7 @@ static GROUP: Group = Group {
         "alpc.wait.plain",
         "alpc.wait.waitable",
         "alpc.receive.empty",
+        "alpc.completion.associate",
         "alpc.close.pending-connect",
         "alpc.close.pending-request",
         "alpc.connect.requirements",
@@ -45,6 +47,7 @@ fn run(r: &mut Report, _: &BootInfo) {
     r.check("alpc.wait.plain", wait_plain);
     r.check("alpc.wait.waitable", wait_waitable);
     r.check("alpc.receive.empty", receive_empty);
+    r.check("alpc.completion.associate", associate);
     r.check("alpc.close.pending-connect", pending_connect);
     r.check("alpc.close.pending-request", pending_request);
     r.check("alpc.connect.requirements", requirements);
@@ -501,24 +504,8 @@ fn receive_empty() -> Result<(), &'static str> {
     expect("a waitable port emptied", status, STATUS_UNSUCCESSFUL)?;
 
     let completed = create_unnamed(&mut made, 0)?;
-    let mut completion = Handle::NULL;
-    // SAFETY: the handle is written to this stack.
-    let status = unsafe { NtCreateIoCompletion(&raw mut completion, 0x001F_0003, null(), 0) };
-    expect("no completion port", status, STATUS_SUCCESS)?;
-    made.keep(completion);
-    let association = ALPC_PORT_ASSOCIATE_COMPLETION_PORT {
-        CompletionKey: null_mut(),
-        CompletionPort: completion.as_raw(),
-    };
-    // SAFETY: the association is on this stack and of the length given.
-    let status = unsafe {
-        NtAlpcSetInformation(
-            completed,
-            ALPC_ASSOCIATE_COMPLETION_PORT_INFORMATION,
-            (&raw const association).cast(),
-            size_of::<ALPC_PORT_ASSOCIATE_COMPLETION_PORT>() as u32,
-        )
-    };
+    let completion = completion_port(&mut made)?;
+    let status = associate_with(completed, &[to(completion)], ASSOCIATION);
     expect(
         "the completion port is not associated",
         status,
@@ -538,6 +525,81 @@ fn receive_empty() -> Result<(), &'static str> {
     expect("no message to the port itself", sent, STATUS_SUCCESS)?;
     let (status, _) = receive(completed, &BRIEFLY);
     expect("a message with a completion port", status, STATUS_SUCCESS)
+}
+
+/// The length of a completion port's association with a port.
+const ASSOCIATION: u32 = size_of::<ALPC_PORT_ASSOCIATE_COMPLETION_PORT>() as u32;
+
+fn completion_port(made: &mut Made) -> Result<Handle, &'static str> {
+    let mut completion = Handle::NULL;
+    // SAFETY: the handle is written to this stack.
+    let status = unsafe { NtCreateIoCompletion(&raw mut completion, 0x001F_0003, null(), 0) };
+    expect("no completion port", status, STATUS_SUCCESS)?;
+    Ok(made.keep(completion))
+}
+
+/// The association of a port with the completion port `completion`.
+fn to(completion: Handle) -> ALPC_PORT_ASSOCIATE_COMPLETION_PORT {
+    ALPC_PORT_ASSOCIATE_COMPLETION_PORT {
+        CompletionKey: null_mut(),
+        CompletionPort: completion.as_raw(),
+    }
+}
+
+/// Give `port` the association that begins `buffer`, saying it is `length`
+/// bytes long.
+fn associate_with(
+    port: Handle,
+    buffer: &[ALPC_PORT_ASSOCIATE_COMPLETION_PORT],
+    length: u32,
+) -> NTSTATUS {
+    assert!(length as usize <= size_of_val(buffer));
+    // SAFETY: the buffer is at least as long as the length given.
+    unsafe {
+        NtAlpcSetInformation(
+            port,
+            ALPC_ASSOCIATE_COMPLETION_PORT_INFORMATION,
+            buffer.as_ptr().cast(),
+            length,
+        )
+    }
+}
+
+/// A port takes one completion port, in an association of exactly its
+/// size, and keeps it: Windows 10 was measured to refuse a second.
+fn associate() -> Result<(), &'static str> {
+    let mut made = Made(Vec::new());
+    let port = create_unnamed(&mut made, 0)?;
+    let completion = completion_port(&mut made)?;
+    let other = completion_port(&mut made)?;
+    let named = [to(completion), to(completion)];
+
+    let status = associate_with(port, &[to(Handle::NULL)], ASSOCIATION);
+    expect("no completion port named", status, STATUS_INVALID_PARAMETER)?;
+    let status = associate_with(port, &named, ASSOCIATION / 2);
+    expect("half an association", status, STATUS_INFO_LENGTH_MISMATCH)?;
+    let status = associate_with(port, &named, ASSOCIATION + 8);
+    expect(
+        "more than an association",
+        status,
+        STATUS_INFO_LENGTH_MISMATCH,
+    )?;
+    let status = associate_with(port, &named, ASSOCIATION);
+    expect("the first completion port", status, STATUS_SUCCESS)?;
+    let status = associate_with(port, &named, ASSOCIATION);
+    expect(
+        "the same completion port again",
+        status,
+        STATUS_PORT_ALREADY_SET,
+    )?;
+    let status = associate_with(port, &[to(other)], ASSOCIATION);
+    expect("a second completion port", status, STATUS_PORT_ALREADY_SET)?;
+
+    // The port still has the first: a message is announced there.
+    let sent = send(port, ALPC_MSGFLG_RELEASE_MESSAGE, &mut Packet::new(DATA));
+    expect("no message to the port itself", sent, STATUS_SUCCESS)?;
+    expect("no packet at the first", wait(completion), STATUS_SUCCESS)?;
+    expect("a packet at the second", wait(other), STATUS_TIMEOUT)
 }
 
 /// A client waiting for its connection to be answered is let go when the

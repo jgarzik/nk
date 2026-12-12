@@ -948,31 +948,33 @@ pub(crate) fn alpc_set_information(
     let (_port_obj, port_id) = ref_port(rq, port_handle)?;
     match port_information_class {
         ALPC_ASSOCIATE_COMPLETION_PORT_INFORMATION => {
-            if (length as usize) < size_of::<ALPC_PORT_ASSOCIATE_COMPLETION_PORT>()
-                || port_information.is_null()
-            {
+            // The statuses are Windows 10's as measured: no buffer, or a
+            // buffer that names no completion port, is a bad parameter;
+            // any length but the association's is a mismatch; and a port
+            // that has a completion port keeps it.
+            if port_information.is_null() {
+                return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
+            }
+            if length as usize != size_of::<ALPC_PORT_ASSOCIATE_COMPLETION_PORT>() {
                 return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
             }
             let info = port_information.read::<ALPC_PORT_ASSOCIATE_COMPLETION_PORT>()?;
-            let mut new_iocp = if info.CompletionPort.is_null() {
-                None
-            } else {
-                // Associating an IOCP posts completions into it.
-                let iocp_ref = handle::lookup::<
-                    completion::IoCompletion,
-                    completion::IoCompletionModifyState,
-                >(
-                    nk_ntabi::ob::Handle::from_raw(info.CompletionPort), rq
-                )?
-                .into_inner();
-                Some((iocp_ref, info.CompletionKey.addr()))
-            };
+            if info.CompletionPort.is_null() {
+                return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
+            }
+            // Associating an IOCP posts completions into it.
+            let iocp_ref = handle::lookup::<
+                completion::IoCompletion,
+                completion::IoCompletionModifyState,
+            >(nk_ntabi::ob::Handle::from_raw(info.CompletionPort), rq)?
+            .into_inner();
+            let mut new_iocp = Some((iocp_ref, info.CompletionKey.addr()));
 
-            let (assoc_res, old_iocp, post_iocp) = {
+            let (assoc_res, post_iocp) = {
                 let mut st = STATE.lock();
                 match st.engine.associate_iocp(port_id, &mut new_iocp) {
-                    Err(e) => (Err(alpc_err(e)), None, None),
-                    Ok(old) => {
+                    Err(e) => (Err(alpc_err(e)), None),
+                    Ok(()) => {
                         let pending_msgs = st.engine.inbox_len(port_id);
                         let post = if pending_msgs > 0 {
                             st.engine
@@ -981,12 +983,12 @@ pub(crate) fn alpc_set_information(
                         } else {
                             None
                         };
-                        (Ok(()), old, post)
+                        (Ok(()), post)
                     }
                 }
             };
+            // A completion port the port refused goes outside the lock.
             drop(new_iocp);
-            drop(old_iocp);
             assoc_res?;
             if let Some((iocp_held, key, count)) = post_iocp {
                 for _ in 0..count {

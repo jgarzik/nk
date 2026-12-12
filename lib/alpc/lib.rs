@@ -141,6 +141,8 @@ pub enum AlpcError {
     NotFound,
     NoMemory,
     QuotaExceeded,
+    /// The port has a completion port already.
+    AlreadySet,
 }
 
 /// Per-port state inside [`Engine`].
@@ -448,16 +450,22 @@ impl<P: Default, S: Default, W, H, I: Clone, C: Clone> Engine<P, S, W, H, I, C> 
     }
 
     /// Associate an I/O completion port with `port_id`
-    /// (`AlpcAssociateCompletionPortInformation`), returning any previous
-    /// association so the caller can drop it outside the engine lock.
-    /// `iocp` is only consumed on `Ok`.
+    /// (`AlpcAssociateCompletionPortInformation`). A port has one for
+    /// life: a port that has one refuses another with
+    /// [`AlpcError::AlreadySet`]. `iocp` is only consumed on `Ok`, so the
+    /// caller drops a refused one outside the engine lock.
     pub fn associate_iocp(
         &mut self,
         port_id: PortId,
         iocp: &mut Option<I>,
-    ) -> Result<Option<I>, AlpcError> {
+    ) -> Result<(), AlpcError> {
         let p = self.port_mut(port_id).ok_or(AlpcError::InvalidPort)?;
-        Ok(core::mem::replace(&mut p.iocp, iocp.take()))
+        let has_one = p.iocp.is_some();
+        if has_one {
+            return Err(AlpcError::AlreadySet);
+        }
+        p.iocp = iocp.take();
+        Ok(())
     }
 
     /// Borrow the IOCP target currently associated with `port_id`.
@@ -3418,16 +3426,20 @@ mod tests {
         let mut eng = CustomEngine::new();
         let conn = eng.create_connection_port(0, 64).unwrap();
 
-        // Associate IOCP and callback, then replace IOCP and verify old target
-        // is returned (not dropped inside `associate_iocp`).
+        // Associate IOCP and callback. A port keeps its first completion
+        // port: a second is refused and left with the caller (not dropped
+        // inside `associate_iocp`).
         let mut iocp1 = Some(DropToken::new(&target_drops));
-        assert!(eng.associate_iocp(conn, &mut iocp1).unwrap().is_none());
+        assert!(eng.associate_iocp(conn, &mut iocp1).is_ok());
         assert!(iocp1.is_none());
         let mut iocp2 = Some(DropToken::new(&target_drops));
-        let prev_iocp = eng.associate_iocp(conn, &mut iocp2).unwrap();
-        assert!(prev_iocp.is_some());
+        assert_eq!(
+            eng.associate_iocp(conn, &mut iocp2).err(),
+            Some(AlpcError::AlreadySet)
+        );
+        assert!(iocp2.is_some());
         assert_eq!(target_drops.get(), 0);
-        drop(prev_iocp);
+        drop(iocp2);
         assert_eq!(target_drops.get(), 1);
 
         let mut cb1 = Some(DropToken::new(&target_drops));

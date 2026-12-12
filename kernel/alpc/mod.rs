@@ -882,6 +882,7 @@ pub(super) fn alpc_err(e: AlpcError) -> NTSTATUS {
         AlpcError::ReplyMismatch => STATUS_REPLY_MESSAGE_MISMATCH,
         AlpcError::NotFound => STATUS_NOT_FOUND,
         AlpcError::NoMemory | AlpcError::QuotaExceeded => STATUS_INSUFFICIENT_RESOURCES,
+        AlpcError::AlreadySet => STATUS_PORT_ALREADY_SET,
     }
 }
 
