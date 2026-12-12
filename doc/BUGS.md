@@ -147,6 +147,202 @@ the boot's most frequent miss cannot be read off the log.
 levels 12 and 16. Each returns its not-implemented status and is named in
 the boot's `trace=miss` output.
 
+## ALPC and LPC
+
+What Windows does below was measured on Windows 10 19045 from user mode
+with `tools/oracle.py`. NK's ALPC self-tests (`kernel/selftest/alpc.rs`)
+call the services with kernel previous mode, so no test here checks an
+access right or a user-mode buffer.
+
+### What a send is, and who owns the message, is decided by guesses
+
+`send_wait_receive_core` (`kernel/alpc/msg.rs`) decides what a send is
+from `is_sync`, `is_async_req`, `is_release_delivered` and
+`explicit_reply`, which read the flags, the receive buffer, the context
+attribute and the `Type` and `CallbackId` the sender wrote. Windows
+decides by two things only. A send with a `MessageId` continues a message
+its caller received: with `ALPC_MSGFLG_RELEASE_MESSAGE` it is the reply
+(`LPC_REPLY`, 0x0002, to a waiting thread or to the requester's queue)
+and the message is done; without it the other side receives it typed
+0x2001 and owns it, and the first side's later release fails with
+`STATUS_ACCESS_DENIED`. An id that names nothing its caller holds fails
+with `STATUS_INVALID_MESSAGE` (0xC0000702), a datagram's id included; an
+id of a connection request already accepted, or of a message held by
+another port, with `STATUS_ACCESS_DENIED`; one that was cancelled, or
+whose requester stopped waiting or closed, with
+`STATUS_REQUEST_CANCELED` (0xC0000703). A send without an id is a
+datagram (0x0003) with the release flag and a request otherwise: every
+send without the flag is a request its receiver has to release, where NK
+makes a datagram of one that neither waits nor looks like it wants an
+answer. The `CallbackId` a sender writes is ignored: the kernel assigns
+it, and a reply carries the request's.
+
+A request is typed 0x2001 and a connection request 0x200a on a port made
+by `NtAlpcCreatePort`, and 0x0001 and 0x000a on one made by
+`NtCreatePort`. NK does not record how a port was made: it delivers
+0x000a, and sets `LPC_CONTINUATION_REQUIRED` (0x2000) on a request only
+when the sender wrote it (`nk_alpc::user_message_type`). A reply carries
+the bits 0x4F00 its sender wrote on Windows and none in NK.
+
+That a user-mode sender's `Type` is replaced is tested on the host only:
+the self-tests send with kernel previous mode, whose `Type` is kept, and
+their handles cannot be used by a user-mode requestor.
+
+A send through a server's communication port needs
+`ALPC_PORFLG_ALLOW_LPC_REQUESTS` (0x20000) in the attributes the client
+connected with, else `STATUS_LPC_REQUESTS_NOT_ALLOWED` (0xC0000707); the
+client's release of such a request arrives at the server's connection
+port. Windows writes nothing back to the header of an asynchronous send;
+it fills the send's context attribute, when there is one, with the port
+context, message id and callback id. NK writes the message id into the
+header and nothing into the attribute.
+
+### A receive on a disconnected or closing port does not do what Windows does
+
+On a disconnected port Windows waits as on any other plain port (a time
+limit ends it with `STATUS_TIMEOUT`); NK returns
+`STATUS_PORT_DISCONNECTED` once the queue is empty
+(`Engine::try_receive`). A thread blocked in a receive when the port's
+last handle closes returns `STATUS_PORT_CLOSED` (0xC0000700) on Windows;
+NK's code reads as returning `STATUS_PORT_DISCONNECTED`, and no test
+closes a port under a receive. NK also posts a completion
+packet when a port with a completion port is disconnected with
+asynchronous requests pending, without queueing a message; Windows was
+not seen to post a packet without a message. A receive through a
+server's communication port whose connection port has the completion
+port waits when nothing is queued; Windows is not measured for it.
+
+### `NtAlpcDisconnectPort` does at once what Windows leaves to the last close
+
+On Windows the service only marks the port: sends through it fail with
+`STATUS_PORT_DISCONNECTED`, a second call does too, pending connections
+and requests keep waiting, and a server learns nothing of a client that
+disconnected until the client's handle closes. NK fails the pending
+requests and queues `LPC_PORT_CLOSED` at the call, and returns success
+for a second call.
+
+### The notices a port receives are not Windows'
+
+`LPC_PORT_CLOSED` on Windows carries eight data bytes, the creation time
+of the client's process, a zero `ClientId` and the communication port's
+context; NK sends it with no data. When a client closes, or a
+synchronous requester's time runs out, with a request the server has not
+received, Windows turns the queued request into `LPC_CANCELED` (0x000c);
+NK removes it. `NtRegisterThreadTerminatePort` succeeds and nothing is
+sent when the thread ends (`notify_thread_terminated`); Windows queues
+`LPC_CLIENT_DIED` (0x0006), with the thread's creation time as its eight
+data bytes, to the server of the registered port. A server that closes
+its communication port first hears nothing when the client closes.
+
+### An asynchronous connection is answered through the wrong door
+
+On Windows a client that connected without `ALPC_MSGFLG_SYNC_REQUEST`
+finds `LPC_CONNECTION_REPLY` (0x000b) in its queue when the server
+accepts; before the answer a send fails with
+`STATUS_LPC_REQUESTS_NOT_ALLOWED`; after a refusal both a receive and a
+send fail with `STATUS_PORT_CONNECTION_REFUSED` and nothing is queued. NK
+queues `LPC_PORT_CLOSED` for a refusal (`accept_connect_slot`). A
+synchronous connection whose time ran out is refused acceptance with
+`STATUS_REPLY_MESSAGE_MISMATCH` on Windows.
+
+### `NtAlpcCancelMessage` reports and delivers less than Windows
+
+Windows returns `STATUS_PENDING` when a receiver cancels a request it
+holds, queues `LPC_CANCELED` to the requester, and fails a second cancel
+and a reply with `STATUS_REQUEST_CANCELED`; a zero id fails with
+`STATUS_MESSAGE_NOT_FOUND` and an unknown one with
+`STATUS_INVALID_MESSAGE`. NK removes the message and returns success or
+`STATUS_NOT_FOUND`.
+
+### Set-information classes succeed without doing anything
+
+`NtAlpcSetInformation` classes 0, 1, 6, 8, 10 and 11 return success in
+NK and do nothing. On Windows class 1 sets the port's attributes (length
+72), class 6 registers a completion list, and 0, 8, 10 and 11 fail with
+`STATUS_INVALID_PARAMETER` for the buffers tried. Class 5 with sixteen
+zero bytes and class 7 with no buffer succeed on Windows and are refused
+by NK. Which of these the boot's binaries call is not known; class 6
+cannot be honoured without completion lists.
+
+### `NtAlpcQueryInformation` answers a class Windows does not have and misses one it has
+
+Class 11 returns the port's largest message in NK; Windows fails it with
+`STATUS_INVALID_PARAMETER`. Class 12 on Windows returns eight bytes, a
+session id and a process id (the server's, it is believed: client and
+server were one process when measured); NK refuses it. Windows reports
+`Flags` 0x20000 for every connection port and a client's attributes for
+its port. Class 4 was only measured with a zeroed buffer, which Windows
+refuses.
+
+### What a receiver learns about a message's sender
+
+Windows marks the token attribute valid on a received request and fills
+it (token, authentication and modified ids); NK never writes it.
+`NtAlpcQueryInformationMessage` class 1 returns the constant 1 instead
+of the token's modified id, and a message that is not there fails with
+`STATUS_INVALID_PARAMETER` where Windows says `STATUS_INVALID_MESSAGE`,
+or `STATUS_ACCESS_DENIED` for one another port holds.
+`NtAlpcImpersonateClientOfPort` succeeds on Windows only when the
+server's connection port was made with `ALPC_PORFLG_ALLOW_IMPERSONATION`;
+NK does not look. `NtAlpcOpenSenderProcess` and `NtAlpcOpenSenderThread`
+ignore their object attributes.
+
+### Ids that name nothing are deleted successfully
+
+`NtAlpcDeleteResourceReserve` and `NtAlpcDeleteSecurityContext` return
+success for an id the port does not have; Windows returns
+`STATUS_INVALID_HANDLE` (and `STATUS_INVALID_PARAMETER` for a reserve id
+that never was one), as it does for `NtAlpcRevokeSecurityContext` and
+`NtAlpcDeletePortSection`, where NK says `STATUS_NOT_FOUND`.
+`NtAlpcDeleteSectionView` of a null or unknown base fails with
+`STATUS_INVALID_ADDRESS` on Windows and succeeds for null in NK.
+
+### Port attributes and message lengths are checked less than on Windows
+
+Windows refuses a port whose `MaxMessageLength` is under 0x28 or over
+0xFFFF, or whose flags have unknown bits, and a message whose
+`TotalLength` is not `DataLength` plus the header, each with
+`STATUS_INVALID_PARAMETER`. NK takes a zero length as the largest and
+does not compare the two lengths. Of a port's attributes NK uses the
+flags, the largest message and the impersonation level; the flags
+argument of the accept, disconnect, section, reserve and security
+context services is ignored.
+
+### Legacy LPC is thinner than the services' names
+
+`NtRequestPort`, `NtReplyWaitReplyPort`, `NtImpersonateClientOfPort`,
+`NtQueryInformationPort` and `NtQueryPortInformationProcess` are not
+implemented. `NtCreateWaitablePort` makes a port that is not waitable; on
+Windows it is the semaphore a port with `ALPC_PORFLG_WAITABLE_PORT` is.
+`NtConnectPort` returns `STATUS_PORT_DISCONNECTED` when the server closes
+its port with the connection unanswered, where Windows returns
+`STATUS_PORT_CONNECTION_REFUSED`. `NtCompleteConnectPort` does nothing,
+the views of `NtConnectPort` and `NtAcceptConnectPort` are ignored, and
+the port `NtSetDefaultHardErrorPort` names is never sent a hard error.
+
+### Which servers meet a client's requirements is measured for one kind of server
+
+`alpc::server_meets` follows Windows for a server that is an ordinary
+process at high integrity, asked from user mode. What Windows decides
+for a server in an AppContainer, or at low integrity, and for a
+connection a driver makes, is not measured; NK applies its ordinary
+access check, AppContainer and integrity rules included. It is not
+checked that the `ZwAlpcConnectPortEx` calls of the installed boot's
+drivers succeed: a boot with `trace=miss` names the port, the server and
+the entries required of any that fails with
+`STATUS_SERVER_SID_MISMATCH`. The self-test `alpc.connect.requirements`
+judges descriptors against a token; no test makes the connection.
+
+### Only a driver's connection request is marked as the kernel's
+
+`LPC_KERNELMODE_MESSAGE` is set in the type of a connection request made
+from kernel mode through `ZwAlpcConnectPort{,Ex}`. The messages a driver
+sends afterwards are not marked, and neither are the connections NK
+itself makes (`alpc::port::connect_kernel_port`) or a kernel-mode
+`ZwConnectPort`. Marking every kernel-mode connection request stops the
+installed Windows 10 boot just after `lsass.exe` starts; which server
+takes the mark badly is not known.
+
 ## Executive and object manager
 
 ### A non-error status carried as an error becomes `STATUS_UNSUCCESSFUL`
@@ -177,16 +373,6 @@ declared count for `ExInitializeFastResource`, `FsRtlHeatLogIo`,
 `HvlUnregisterInterruptCallback`, `TtmNotifyDeviceArrival` and
 `TtmNotifyDeviceInput`. None is confirmed against a caller. A wrong count
 shifts every later argument, as it did for `ObWaitForMultipleObjects`.
-
-### Only a driver's connection request is marked as the kernel's
-
-`LPC_KERNELMODE_MESSAGE` is set in the type of a connection request made
-from kernel mode through `ZwAlpcConnectPort{,Ex}`. The messages a driver
-sends afterwards are not marked, and neither are the connections NK
-itself makes (`alpc::port::connect_kernel_port`) or a kernel-mode
-`ZwConnectPort`. Marking every kernel-mode connection request stops the
-installed Windows 10 boot just after `lsass.exe` starts; which server
-takes the mark badly is not known.
 
 ### A wait on a completion port's handle can be satisfied by a packet another thread took
 
