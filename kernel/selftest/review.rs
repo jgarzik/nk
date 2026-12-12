@@ -48,6 +48,8 @@ pub(super) static GROUP: Group = Group {
         "io.fast-ioctl.user-probe",
         "io.thread-irp.cancel-pin",
         "io.wmi.query-block",
+        "io.completion.timeout",
+        "io.alpc.receive-timeout",
         "tm.reg-tx.lifecycle",
         "po.info.capabilities",
         "etw.trace.control",
@@ -848,6 +850,8 @@ fn run(r: &mut Report, _: &BootInfo) {
     r.check("io.fast-ioctl.user-probe", io_fast_ioctl_user_probe);
     r.check("io.thread-irp.cancel-pin", io_thread_irp_cancel_pin);
     r.check("io.wmi.query-block", io_wmi_query_block);
+    r.check("io.completion.timeout", io_completion_timeout);
+    r.check("io.alpc.receive-timeout", alpc_receive_timeout);
     r.check("tm.reg-tx.lifecycle", tm_reg_tx_lifecycle);
     r.check("po.info.capabilities", po_info_capabilities);
     r.check("etw.trace.control", etw_trace_control);
@@ -3085,6 +3089,121 @@ fn etw_trace_control() -> Result<(), &'static str> {
     }
     if st_after_stop != STATUS_WMI_INSTANCE_NOT_FOUND {
         return Err("NtTraceControl(QueryLogger) still found stopped session");
+    }
+    Ok(())
+}
+
+/// A completion port with nothing queued ends `NtRemoveIoCompletion` and
+/// `NtRemoveIoCompletionEx` with `STATUS_TIMEOUT`, which is not an error
+/// status, and the batched one then counts one entry: what Windows 10
+/// answers (`GetQueuedCompletionStatusEx` tells a timeout from a failure
+/// by it). A queued packet is still removed with `STATUS_SUCCESS`.
+fn io_completion_timeout() -> Result<(), &'static str> {
+    use crate::io::completion::FileIoCompletionInformation;
+    use crate::syscall::nt::{
+        NtCreateIoCompletion, NtRemoveIoCompletion, NtRemoveIoCompletionEx, NtSetIoCompletion,
+    };
+    use nk_ntabi::UserVa;
+    use nk_ntabi::io::IO_STATUS_BLOCK;
+    use nk_ntabi::status::{STATUS_PENDING, STATUS_SUCCESS, STATUS_TIMEOUT};
+    let mut port = nk_ntabi::ob::Handle::NULL;
+    // SAFETY: the handle is written to this stack.
+    if unsafe { NtCreateIoCompletion(&raw mut port, 0x001F_0003, core::ptr::null(), 0) }
+        != STATUS_SUCCESS
+    {
+        return Err("no completion port");
+    }
+    let no_wait = 0i64;
+    let mut entries = [FileIoCompletionInformation::ZERO; 4];
+    let (mut key, mut context) = (core::ptr::null_mut(), core::ptr::null_mut());
+    // SAFETY: an all-zero `IO_STATUS_BLOCK` is valid.
+    let mut iosb: IO_STATUS_BLOCK = unsafe { core::mem::zeroed() };
+    let mut counts = [0xAAAAu32; 2];
+    // SAFETY: every pointer is to this stack; the port is the one made above.
+    let statuses = unsafe {
+        [
+            NtRemoveIoCompletionEx(
+                port,
+                entries.as_mut_ptr().cast(),
+                4,
+                &raw mut counts[0],
+                &raw const no_wait,
+                0,
+            ),
+            NtRemoveIoCompletion(
+                port,
+                &raw mut key,
+                &raw mut context,
+                &raw mut iosb,
+                &raw const no_wait,
+            ),
+            NtSetIoCompletion(
+                port,
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                STATUS_PENDING,
+                5,
+            ),
+            NtRemoveIoCompletionEx(
+                port,
+                entries.as_mut_ptr().cast(),
+                4,
+                &raw mut counts[1],
+                &raw const no_wait,
+                0,
+            ),
+        ]
+    };
+    let _ = handle::close(port.as_u64());
+    if statuses[0] != STATUS_TIMEOUT || counts[0] != 1 {
+        return Err("NtRemoveIoCompletionEx on an empty port: not STATUS_TIMEOUT with one entry");
+    }
+    if statuses[1] != STATUS_TIMEOUT {
+        return Err("NtRemoveIoCompletion on an empty port: not STATUS_TIMEOUT");
+    }
+    if statuses[2..] != [STATUS_SUCCESS; 2]
+        || counts[1] != 1
+        || entries[0].key_context != UserVa::NULL
+        || entries[0].apc_context != UserVa::NULL
+        || entries[0].status != STATUS_PENDING
+        || entries[0].information != 5
+    {
+        return Err("a queued packet was not removed as it was set");
+    }
+    Ok(())
+}
+
+/// A receive on an ALPC port with nothing queued and no time to wait ends
+/// with `STATUS_TIMEOUT`, which is not an error status, as on Windows 10.
+fn alpc_receive_timeout() -> Result<(), &'static str> {
+    use crate::syscall::nt::{NtAlpcCreatePort, NtAlpcSendWaitReceivePort};
+    use nk_ntabi::status::{STATUS_SUCCESS, STATUS_TIMEOUT};
+    let mut port = nk_ntabi::ob::Handle::NULL;
+    // SAFETY: the handle is written to this stack; no name, no attributes.
+    if unsafe { NtAlpcCreatePort(&raw mut port, core::ptr::null(), core::ptr::null()) }
+        != STATUS_SUCCESS
+    {
+        return Err("no port");
+    }
+    let no_wait = 0i64;
+    let mut message = [0u64; 64];
+    let mut length = size_of_val(&message);
+    // SAFETY: the buffer, its length and the timeout are on this stack.
+    let received = unsafe {
+        NtAlpcSendWaitReceivePort(
+            port,
+            0,
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+            message.as_mut_ptr().cast(),
+            &raw mut length,
+            core::ptr::null_mut(),
+            &raw const no_wait,
+        )
+    };
+    let _ = handle::close(port.as_u64());
+    if received != STATUS_TIMEOUT {
+        return Err("a receive on an empty port with no wait: not STATUS_TIMEOUT");
     }
     Ok(())
 }

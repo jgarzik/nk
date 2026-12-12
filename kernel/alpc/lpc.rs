@@ -284,7 +284,10 @@ pub(crate) fn listen_port<'s>(
     }
     let (port_obj, port_id) = ref_port(rq, port_handle)?;
     loop {
-        let mut msg = wait_for_inbox_message(rq, &port_obj, port_id, None, false)?;
+        let mut msg = match wait_for_inbox_message(rq, &port_obj, port_id, None, false)? {
+            Ok(message) => message,
+            Err(ended) => return Ok(ended),
+        };
         drop(msg.handle.take());
         drop(core::mem::take(&mut msg.extra_handles));
         if msg.msg_type == nk_ntabi::alpc::LPC_CONNECTION_REQUEST {

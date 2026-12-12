@@ -338,9 +338,9 @@ impl IoCompletion {
         timeout: Option<i64>,
         alertable: bool,
         mode: crate::syscall::capture::PreviousMode,
-    ) -> Result<usize, NTSTATUS> {
+    ) -> Result<Removed, NtError> {
         if out.is_empty() {
-            return Err(STATUS_INVALID_PARAMETER);
+            return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
         }
         let deadline = timeout.map(|due| {
             if due == 0 {
@@ -352,20 +352,31 @@ impl IoCompletion {
         loop {
             let popped = self.try_pop(out);
             if popped > 0 {
-                return Ok(popped);
+                return Ok(Removed::Packets(popped));
             }
             if deadline == Some(0) {
-                return Err(STATUS_TIMEOUT);
+                return Ok(Removed::Unsatisfied(NtSuccess::TIMEOUT));
             }
             // SAFETY: `self.ready` is a live `KEVENT`.
             let st = unsafe {
                 wait::wait_as(Some(self.ready_event()), deadline, mode, alertable) as NTSTATUS
             };
-            if st != STATUS_SUCCESS {
-                return Err(st);
+            match NtSuccess::from_status(st)? {
+                NtSuccess::SUCCESS => {}
+                ended => return Ok(Removed::Unsatisfied(ended)),
             }
         }
     }
+}
+
+/// How [`IoCompletion::remove_ex`] ended.
+pub(crate) enum Removed {
+    /// With this many packets.
+    Packets(usize),
+    /// Without one: the time ran out, or an alert or a user APC ended the
+    /// wait. The service returns this status, which is not an error:
+    /// `GetQueuedCompletionStatusEx` tells a time-out from a failure by it.
+    Unsatisfied(NtSuccess),
 }
 
 /// [`NtCreateIoCompletion`](https://learn.microsoft.com/en-us/windows/win32/devnotes/ntcreateiocompletion).
@@ -543,7 +554,11 @@ pub(crate) fn remove_io_completion(
     let timeout_val = timeout.read_opt()?;
     let held = handle::lookup::<IoCompletion, IoCompletionModifyState>(io_completion_handle, rq)?;
     let mut entry = [FileIoCompletionInformation::ZERO];
-    held.remove_ex(&mut entry, timeout_val, false, rq.mode())?;
+    if let Removed::Unsatisfied(ended) =
+        held.remove_ex(&mut entry, timeout_val, false, rq.mode())?
+    {
+        return Ok(ended);
+    }
     key_context.write(entry[0].key_context)?;
     apc_context.write(entry[0].apc_context)?;
     io_status_block.write_iosb(IO_STATUS_BLOCK {
@@ -570,12 +585,19 @@ pub(crate) fn remove_io_completion_ex(
     let timeout_val = timeout.read_opt()?;
     let held = handle::lookup::<IoCompletion, IoCompletionModifyState>(io_completion_handle, rq)?;
     let mut entries = [FileIoCompletionInformation::ZERO; 64];
-    let n = held.remove_ex(
+    let n = match held.remove_ex(
         &mut entries[..capped],
         timeout_val,
         alertable != 0,
         rq.mode(),
-    )?;
+    )? {
+        Removed::Packets(n) => n,
+        Removed::Unsatisfied(ended) => {
+            // Windows 10 counts one entry when the wait ends without one.
+            num_entries_removed.write(1)?;
+            return Ok(ended);
+        }
+    };
     let src = FileIoCompletionInformation::as_bytes_slice(&entries[..n]);
     io_completion_information.copy_from_slice(src)?;
     #[expect(

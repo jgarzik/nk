@@ -185,13 +185,17 @@ pub(super) fn write_port_message(
 }
 
 /// Wait until a message arrives in `port_obj`'s inbox (or `timeout` expires).
+///
+/// The inner `Err` is a wait that ended without a message: the time ran
+/// out, or an alert or a user APC ended it. The service returns that
+/// status, which is not an error.
 pub(super) fn wait_for_inbox_message(
     rq: &Requestor<'_>,
     port_obj: &ObRef<AlpcPort>,
     port_id: PortId,
     timeout: Option<i64>,
     alertable: bool,
-) -> Result<KernelMessage, NTSTATUS> {
+) -> Result<Result<KernelMessage, NtSuccess>, NtError> {
     let deadline = timeout.map(|due| {
         if due == 0 {
             0
@@ -216,12 +220,12 @@ pub(super) fn wait_for_inbox_message(
                             port_obj.signal_ready();
                         }
                     }
-                    return Ok(msg);
+                    return Ok(Ok(msg));
                 }
                 Ok(None) => {
                     drop(st);
                     if timeout == Some(0) {
-                        return Err(STATUS_TIMEOUT);
+                        return Ok(Err(NtSuccess::TIMEOUT));
                     }
                     // Clear `ready` before blocking so a stale signal (left by a
                     // concurrent receiver draining the inbox or a peer disconnect
@@ -235,12 +239,12 @@ pub(super) fn wait_for_inbox_message(
                         continue;
                     }
                 }
-                Err(e) => return Err(alpc_err(e)),
+                Err(e) => return Err(alpc_err(e).into()),
             }
         }
-        let wst = port_obj.wait_ready(deadline, alertable, rq.mode());
-        if wst != STATUS_SUCCESS {
-            return Err(wst);
+        match NtSuccess::from_status(port_obj.wait_ready(deadline, alertable, rq.mode()))? {
+            NtSuccess::SUCCESS => {}
+            ended => return Ok(Err(ended)),
         }
     }
 }
@@ -556,10 +560,10 @@ pub(super) fn send_wait_receive_core<'s>(
             }
         }
     } else {
-        (
-            wait_for_inbox_message(rq, port_obj, port_id, timeout_val, alertable)?,
-            true,
-        )
+        match wait_for_inbox_message(rq, port_obj, port_id, timeout_val, alertable)? {
+            Ok(message) => (message, true),
+            Err(ended) => return Ok(ended),
+        }
     };
 
     let port_max_total = port_max_message_total(port_id);
