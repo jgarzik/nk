@@ -381,6 +381,47 @@ class Sharding(unittest.TestCase):
         self.assertEqual(set(flat), set(names))
 
 
+class Passes(unittest.TestCase):
+    """How a tier's boots share the host's processors."""
+
+    SCENARIOS = {
+        "one": {"smp": 1},
+        "two": {"smp": 2},
+        "four": {"smp": 4},
+        "huge": {"smp": 68},
+    }
+
+    def passes(self, names, cpus=24, repeat=1, all_tcg=False, jobs=None):
+        return boot_test.tier_passes(names, self.SCENARIOS, cpus, repeat, all_tcg, jobs)
+
+    def test_boots_that_fit_the_host_share_it_by_the_widest_of_them(self):
+        self.assertEqual(self.passes(["one", "two", "four"]), [(6, ["one", "two", "four"])])
+        self.assertEqual(self.passes(["one", "two"]), [(12, ["one", "two"])])
+
+    def test_a_boot_wider_than_the_host_runs_alone_after_the_rest(self):
+        # One 68-processor guest must not make every other boot wait its turn.
+        self.assertEqual(
+            self.passes(["one", "huge", "four"]),
+            [(6, ["one", "four"]), (1, ["huge"])],
+        )
+        self.assertEqual(self.passes(["huge"]), [(1, ["huge"])])
+
+    def test_a_small_host_still_runs_one_boot_at_a_time(self):
+        self.assertEqual(self.passes(["two", "four"], cpus=4), [(1, ["two", "four"])])
+        self.assertEqual(self.passes(["four"], cpus=2), [(1, ["four"])])
+
+    def test_a_soak_asks_for_twice_the_host(self):
+        self.assertEqual(self.passes(["two", "four"], repeat=3), [(12, ["two", "four"])])
+
+    def test_software_emulation_runs_half_the_host_whatever_the_widths(self):
+        self.assertEqual(
+            self.passes(["one", "huge"], cpus=4, all_tcg=True), [(2, ["one", "huge"])]
+        )
+
+    def test_a_job_count_from_the_environment_is_taken_as_given(self):
+        self.assertEqual(self.passes(["one", "huge"], jobs="2"), [(2, ["one", "huge"])])
+
+
 class WinpeFlatHarness(unittest.TestCase):
     def test_missing_wim_skips_unless_required(self):
         import os

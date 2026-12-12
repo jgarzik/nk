@@ -2728,28 +2728,47 @@ def run_gate(gate, scenarios, shard=None):
     return run_tier("gate", scenarios, label=label, names=names)
 
 
+def tier_passes(names, scenarios, cpus, repeat, all_tcg, jobs=None):
+    """The passes a tier's boots are run in, each `(jobs, names)`: that
+    many of those scenarios at a time.
+
+    `jobs`, from the environment, is taken as given. Otherwise, under KVM
+    each guest can pin as many host processors as it has, so the boots that
+    fit the host share it by the widest of them, and a guest with more
+    processors than the host has runs alone, after the rest: counted with
+    the others it would make every boot of the tier wait its turn. A
+    repeated soak run asks for twice the host on purpose, to shake out
+    races. Under software emulation guests spend most of their time in
+    firmware and I/O and rarely keep every guest processor busy, so half
+    the host's count of boots run at once whatever their widths."""
+    if jobs is not None:
+        return [(int(jobs), list(names))]
+    if all_tcg and repeat == 1:
+        return [(max(1, cpus // 2), list(names))]
+    fitting = [n for n in names if smp_of(scenarios[n]) <= cpus]
+    wider = [n for n in names if smp_of(scenarios[n]) > cpus]
+    passes = []
+    if fitting:
+        widest = max(smp_of(scenarios[n]) for n in fitting)
+        share = cpus if repeat == 1 else 2 * cpus
+        passes.append((max(1, share // widest), fitting))
+    if wider:
+        passes.append((1, wider))
+    return passes
+
+
 def run_tier(tier, scenarios, repeat=1, label=None, names=None):
     """Run every scenario of `tier` (or those of it in `names`), `repeat`
-    times each, several at a time, each in its own process so that one
-    cannot disturb another."""
+    times each, several at a time ([`tier_passes`]), each in its own
+    process so that one cannot disturb another."""
     label = label or f"tier {tier}"
     if names is None:
         names = [n for n, sc in scenarios.items() if sc.get("tier") == tier]
     if not names:
         sys.exit(f"boot_test: no scenario in tier {tier!r}")
-    # Under KVM each guest can pin `widest` host cores; under software TCG
-    # emulation guests spend substantial wall time in firmware/I/O and rarely
-    # saturate all guest cores, so run `cpus // 2` boots concurrently instead
-    # of serializing to 1 on 4-vCPU runners. A repeated soak run asks for
-    # twice the KVM count on purpose to shake out races.
-    widest = max(smp_of(scenarios[n]) for n in names)
-    cpus = os.cpu_count() or 1
     all_tcg = all(not kvm_usable(scenarios[n].get("arch", "x86_64")) for n in names)
-    if repeat == 1:
-        default_jobs = (cpus // 2) if all_tcg else (cpus // widest)
-    else:
-        default_jobs = 2 * cpus // widest
-    jobs = int(os.environ.get("JOBS", max(1, default_jobs)))
+    passes = tier_passes(
+        names, scenarios, os.cpu_count() or 1, repeat, all_tcg, os.environ.get("JOBS"))
     runs = [(n, i) for i in range(repeat) for n in names]
     children, lock = [], threading.Lock()
 
@@ -2769,35 +2788,37 @@ def run_tier(tier, scenarios, repeat=1, label=None, names=None):
 
     failed = []
     degraded_boots = 0
-    pool = concurrent.futures.ThreadPoolExecutor(max_workers=jobs)
-    try:
-        for name, status, out in pool.map(one, runs):
-            if status == 0:
-                # A long run says only what went wrong, and what was
-                # retried.
-                last_line = out.strip().splitlines()[-1]
-                if ", degraded)" in last_line:
-                    degraded_boots += 1
-                if repeat == 1:
-                    print(last_line)
-                for line in out.splitlines():
-                    if repeat > 1 and "once more" in line:
-                        print(line)
-            else:
-                failed.append(name)
-                print(out.rstrip())
-                # A boot that died without a verdict still gets the line
-                # `failures` finds it by.
-                if not any(is_failed_line(line) for line in out.splitlines()):
-                    print(f"boot test {name}: FAILED (exit status {status}, no verdict)")
-    finally:
-        # Reached on Ctrl-C or SIGTERM too: each child then cleans up its
-        # own QEMU and files.
-        with lock:
-            for proc in children:
-                if proc.poll() is None:
-                    proc.terminate()
-        pool.shutdown(wait=True, cancel_futures=True)
+    for jobs, pass_names in passes:
+        pass_runs = [(n, i) for i in range(repeat) for n in pass_names]
+        pool = concurrent.futures.ThreadPoolExecutor(max_workers=jobs)
+        try:
+            for name, status, out in pool.map(one, pass_runs):
+                if status == 0:
+                    # A long run says only what went wrong, and what was
+                    # retried.
+                    last_line = out.strip().splitlines()[-1]
+                    if ", degraded)" in last_line:
+                        degraded_boots += 1
+                    if repeat == 1:
+                        print(last_line)
+                    for line in out.splitlines():
+                        if repeat > 1 and "once more" in line:
+                            print(line)
+                else:
+                    failed.append(name)
+                    print(out.rstrip())
+                    # A boot that died without a verdict still gets the line
+                    # `failures` finds it by.
+                    if not any(is_failed_line(line) for line in out.splitlines()):
+                        print(f"boot test {name}: FAILED (exit status {status}, no verdict)")
+        finally:
+            # Reached on Ctrl-C or SIGTERM too: each child then cleans up
+            # its own QEMU and files.
+            with lock:
+                for proc in children:
+                    if proc.poll() is None:
+                        proc.terminate()
+            pool.shutdown(wait=True, cancel_futures=True)
     if failed:
         print(f"{label}: FAILED {len(failed)} of {len(runs)} boots ({', '.join(failed)})")
         return 1
@@ -2821,8 +2842,9 @@ def failures(text):
     it. Empty if no boot is reported as failed: the output is then of
     something else that went wrong (a build, say).
 
-    The boots of a tier are printed in the order they were listed, so the
-    one that failed can be far from the end of a long output."""
+    The boots of a tier are printed in the order they were listed (those
+    with more processors than the host has, after the rest), so the one
+    that failed can be far from the end of a long output."""
     kept, showing, any_failed = [], False, False
     for line in text.splitlines():
         if line.startswith("boot test "):
