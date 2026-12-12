@@ -76,6 +76,8 @@ impl StreamTable {
 }
 
 struct SmmuUnit {
+    /// Where its registers are, to name it by.
+    base_address: u64,
     mmio: IoMapping,
     caps: SmmuCaps,
     strtab: StreamTable,
@@ -129,7 +131,10 @@ impl SmmuUnit {
         false
     }
 
-    fn push_cmd(&mut self, cmd: [u64; 2]) {
+    /// Queue `cmd`. `false`, with nothing queued, if the queue stayed full:
+    /// the unit has stopped running commands.
+    #[must_use]
+    fn push_cmd(&mut self, cmd: [u64; 2]) -> bool {
         let entries = 1u32 << self.cmdq_log2;
         let idx_mask = entries - 1;
         let wrap_bit = entries;
@@ -138,14 +143,18 @@ impl SmmuUnit {
         // Wait for free space in the Command Queue (full when idx matches and
         // wrap bits differ per ARM IHI 0070E §3.5.1).
         let mmio = self.mmio.mmio();
+        let mut full = true;
         for _ in 0..POLL_LIMIT {
             let cons = mmio.read32(REG_CMDQ_CONS) & wrap_mask;
-            let full = (self.cmdq_prod & idx_mask) == (cons & idx_mask)
+            full = (self.cmdq_prod & idx_mask) == (cons & idx_mask)
                 && (self.cmdq_prod & wrap_bit) != (cons & wrap_bit);
             if !full {
                 break;
             }
             core::hint::spin_loop();
+        }
+        if full {
+            return false;
         }
 
         let idx = (self.cmdq_prod & idx_mask) as usize;
@@ -154,18 +163,38 @@ impl SmmuUnit {
         self.sync_mem(self.cmdq.pa(), PAGE_SIZE, true);
         self.cmdq_prod = (self.cmdq_prod + 1) & wrap_mask;
         self.mmio.mmio().write32(REG_CMDQ_PROD, self.cmdq_prod);
+        true
     }
 
-    fn sync_cmdq(&mut self) {
-        self.push_cmd(smmu::cmd_sync());
+    /// Queue `commands` and a `CMD_SYNC` after them, and wait until the unit
+    /// has run them all. `false` if it did not.
+    #[must_use]
+    fn submit(&mut self, commands: &[[u64; 2]]) -> bool {
+        if !(commands.iter().all(|&cmd| self.push_cmd(cmd)) && self.push_cmd(smmu::cmd_sync())) {
+            return false;
+        }
         let mmio = self.mmio.mmio();
         let target = self.cmdq_prod;
         let wrap_mask = ((1u32 << self.cmdq_log2) << 1) - 1;
         for _ in 0..POLL_LIMIT {
             if (mmio.read32(REG_CMDQ_CONS) & wrap_mask) == target {
-                break;
+                return true;
             }
             core::hint::spin_loop();
+        }
+        false
+    }
+
+    /// [`Self::submit`] on a running unit, for commands that make it forget
+    /// what NK has just taken away. The caller goes on to free a table or
+    /// hand an address to someone else, so a unit that does not run them
+    /// stops the machine: it may still be translating with what it cached.
+    fn forget(&mut self, commands: &[[u64; 2]]) {
+        if !self.submit(commands) {
+            crate::debug::bugcheck(format_args!(
+                "SMMUv3 unit @{:#x} stopped running commands",
+                self.base_address
+            ));
         }
     }
 
@@ -267,11 +296,11 @@ impl SmmuUnit {
         if !coherent {
             crate::arch::dma_cache_sync_ram(ste_pa, 64, true);
         }
-        self.push_cmd(smmu::cmd_cfgi_ste(stream_id, true));
-        if let Some(asid) = prev_asid {
-            self.push_cmd(smmu::cmd_tlbi_nh_asid(asid));
+        let reread = smmu::cmd_cfgi_ste(stream_id, true);
+        match prev_asid {
+            Some(asid) => self.forget(&[reread, smmu::cmd_tlbi_nh_asid(asid)]),
+            None => self.forget(&[reread]),
         }
-        self.sync_cmdq();
 
         if let Some((frame, base_word, ste_pa)) = self.ste_slot_mut(stream_id) {
             for i in 1..8 {
@@ -429,6 +458,7 @@ impl HwIommu {
             let eventq_log2 = caps.eventq_log2.min(7);
 
             let unit = SmmuUnit {
+                base_address: node.base_address,
                 mmio,
                 caps,
                 strtab,
@@ -490,9 +520,10 @@ impl HwIommu {
                 return None;
             }
             unit.enabled = true;
-            unit.push_cmd(smmu::cmd_cfgi_all());
-            unit.push_cmd(smmu::cmd_tlbi_nsnh_all());
-            unit.sync_cmdq();
+            if !unit.submit(&[smmu::cmd_cfgi_all(), smmu::cmd_tlbi_nsnh_all()]) {
+                kprintln!("iommu: SMMUv3 unit {idx} did not run its first commands");
+                return None;
+            }
             if !unit.set_cr0(CR0_SMMUEN | CR0_CMDQEN | CR0_EVENTQEN) {
                 kprintln!("iommu: SMMUv3 unit {idx} timed out enabling SMMUEN");
                 return None;
@@ -646,10 +677,11 @@ impl HwIommu {
         let unit = &mut self.units[unit_idx];
         let ste = smmu::ste_stage1(cd_pa);
         unit.install_ste_stage1(stream_id, ste);
-        unit.push_cmd(smmu::cmd_cfgi_ste(stream_id, true));
-        unit.push_cmd(smmu::cmd_cfgi_cd(stream_id));
-        unit.push_cmd(smmu::cmd_tlbi_nh_asid(asid));
-        unit.sync_cmdq();
+        unit.forget(&[
+            smmu::cmd_cfgi_ste(stream_id, true),
+            smmu::cmd_cfgi_cd(stream_id),
+            smmu::cmd_tlbi_nh_asid(asid),
+        ]);
         if let Some(dom) = self.domains.get_mut(&domain.0) {
             dom.attached.push((unit_idx, bdf, stream_id));
         }
@@ -708,13 +740,11 @@ impl HwIommu {
         let asid = dom.asid;
         if dom.attached.is_empty() {
             for unit in &mut self.units {
-                unit.push_cmd(smmu::cmd_tlbi_nh_asid(asid));
-                unit.sync_cmdq();
+                unit.forget(&[smmu::cmd_tlbi_nh_asid(asid)]);
             }
         } else {
             for &(unit_idx, _, _) in &dom.attached {
-                self.units[unit_idx].push_cmd(smmu::cmd_tlbi_nh_asid(asid));
-                self.units[unit_idx].sync_cmdq();
+                self.units[unit_idx].forget(&[smmu::cmd_tlbi_nh_asid(asid)]);
             }
         }
     }
