@@ -123,6 +123,9 @@ fn stack(sp: u64, bytes: &mut [u8; WORDS * 8]) -> usize {
 }
 
 /// The current thread's call, with the image words of its stack.
+// Never inlined, for the same reason as [`exception`]: the system call
+// path of an image that is not traced stays shallow.
+#[inline(never)]
 fn current_call(number: u32, arguments: [u64; 4], sp: u64, now: u64) -> Call {
     let mut call = Call {
         pid: process::current_pid(),
@@ -163,9 +166,16 @@ fn current_call(number: u32, arguments: [u64; 4], sp: u64, now: u64) -> Call {
 /// A system call enters from user mode: service `number`, its first
 /// arguments, the caller's stack pointer.
 pub(crate) fn enter(number: u32, arguments: [u64; 4], sp: u64) {
-    let Some(image) = IMAGE.try_get() else {
-        return;
-    };
+    if let Some(image) = IMAGE.try_get() {
+        enter_traced(image, number, arguments, sp);
+    }
+}
+
+/// [`enter`] with the option given. Never inlined: the calls it holds
+/// make a frame of kilobytes, which the system call path of a boot that
+/// traces nothing must not carry on every call.
+#[inline(never)]
+fn enter_traced(image: &[u8; 32], number: u32, arguments: [u64; 4], sp: u64) {
     let now = crate::kcore::time::interrupt_time();
     let mut call = traced(image).then(|| current_call(number, arguments, sp, now));
     let told = crate::syscall::meta(number).is_some_and(|meta| told(meta.name));
@@ -214,6 +224,9 @@ pub(crate) fn leave(result: u64) {
 /// An exception was raised in the current user thread at `pc`, with the
 /// stack pointer `sp`: write the stack as a `user-exc-stack:` line, and
 /// the process's images if `pc` is in none of them.
+// Never inlined: the stack words read here are a frame of several
+// kilobytes, which an exception handler that does not trace must not carry.
+#[inline(never)]
 pub(crate) fn exception(pc: u64, sp: u64) {
     let now = crate::kcore::time::interrupt_time();
     write(&current_call(0, [0; 4], sp, now), Line::Exception);
