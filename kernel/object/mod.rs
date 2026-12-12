@@ -27,6 +27,7 @@ pub(crate) mod handle;
     reason = "inner module retains pre-rename filename"
 )]
 pub(crate) mod object;
+pub(crate) mod private;
 pub(crate) mod security;
 
 use crate::executive::pushlock::PushLock;
@@ -65,6 +66,10 @@ struct Namespace {
     root: Entry,
     /// Every other directory's object.
     directories: Vec<(DirId, Entry)>,
+    /// The private namespaces: the key of the boundary descriptor each
+    /// is known by (`nk_object::boundary`), and its directory, on which
+    /// the list holds a reference.
+    private: Vec<(Vec<u8>, ObRef<object::DirectoryBody>)>,
 }
 
 static NAMESPACE: PushLock<Namespace> = PushLock::ranked(
@@ -73,6 +78,7 @@ static NAMESPACE: PushLock<Namespace> = PushLock::ranked(
         tree: Tree::new(),
         root: Entry(core::ptr::null_mut(), false),
         directories: Vec::new(),
+        private: Vec::new(),
     },
 );
 
@@ -178,6 +184,56 @@ fn record(ns: &mut Namespace, dir: DirId, entry: Entry) -> bool {
     }
     ns.directories.push((dir, entry));
     true
+}
+
+/// Make `directory` the private namespace that the boundary descriptor
+/// with the key `key` names. The list takes a reference on it, which it
+/// gives up when the namespace is deleted or its last handle closes; the
+/// caller holds a handle to it already, so that the second will happen.
+/// `STATUS_OBJECT_NAME_COLLISION` if the key names one already.
+pub(super) fn register_private(
+    key: Vec<u8>,
+    directory: &ObRef<object::DirectoryBody>,
+) -> Result<(), NTSTATUS> {
+    let mut ns = NAMESPACE.lock();
+    if ns.private.iter().any(|(taken, _)| *taken == key) {
+        return Err(STATUS_OBJECT_NAME_COLLISION);
+    }
+    if ns.private.try_reserve_exact(1).is_err() {
+        return Err(STATUS_INSUFFICIENT_RESOURCES);
+    }
+    ns.private.push((key, directory.clone()));
+    Ok(())
+}
+
+/// The directory of the private namespace that `key` names.
+pub(super) fn find_private(key: &[u8]) -> Option<ObRef<object::DirectoryBody>> {
+    let ns = NAMESPACE.read();
+    let (_, directory) = ns.private.iter().find(|(taken, _)| taken == key)?;
+    Some(directory.clone())
+}
+
+/// Take the directory at `object_addr` off the list of private
+/// namespaces, if it is on it. What is returned is the list's reference,
+/// for the caller to drop once the namespace's lock is released: a
+/// directory's last reference going takes that lock.
+#[must_use]
+fn forget_private(ns: &mut Namespace, object_addr: usize) -> Option<ObRef<object::DirectoryBody>> {
+    let at = ns
+        .private
+        .iter()
+        .position(|(_, directory)| directory.as_ptr().addr() == object_addr)?;
+    let (_, directory) = ns.private.swap_remove(at);
+    ns.private.shrink_to_fit();
+    Some(directory)
+}
+
+/// End the private namespace whose directory is `directory`: no boundary
+/// descriptor finds it any more. What is in it stays, and its handles go
+/// on working. `false` if the directory is no private namespace's.
+pub(super) fn unregister_private(directory: &ObRef<object::DirectoryBody>) -> bool {
+    let listed = forget_private(&mut NAMESPACE.lock(), directory.as_ptr().addr());
+    listed.is_some()
 }
 
 /// Make the root directory, the directories in it, and `\DosDevices`,
@@ -1918,7 +1974,7 @@ fn create_event_with_sd_inner(
 /// # Safety
 /// `body` is a directory object the caller holds a reference to.
 unsafe fn delete_name_check(body: *mut u8) {
-    let parent = {
+    let (private, parent) = {
         let mut ns = NAMESPACE.lock();
         // SAFETY: `body` is a live named object checked under `NAMESPACE.lock()`.
         let is_perm = unsafe { object::permanent(body) };
@@ -1936,15 +1992,21 @@ unsafe fn delete_name_check(body: *mut u8) {
         if keeps {
             return;
         }
-        let Some(dir) = dir_of(&ns, body.addr()) else {
-            return;
-        };
-        if !ns.tree.detach(dir) {
-            // It has no name: never had one, or lost it already.
-            return;
-        }
+        // A private namespace ends when its directory's last handle
+        // closes, as on Windows.
+        let private = forget_private(&mut ns, body.addr());
+        let detached = dir_of(&ns, body.addr()).is_some_and(|dir| ns.tree.detach(dir));
         // SAFETY: `body` is a live directory object; `left` handles absent name info.
-        unsafe { object::left(body) }
+        let parent = detached.then(|| unsafe { object::left(body) });
+        (private, parent)
+    };
+    // The reference the list of private namespaces held goes outside the
+    // lock; the caller's keeps `body` alive.
+    drop(private);
+    // Without a parent to leave it has no name: never had one, or lost
+    // it already.
+    let Some(parent) = parent else {
+        return;
     };
     if let Some(parent) = parent {
         // SAFETY: releases the reference the directory held on its parent outside the lock.
@@ -2349,11 +2411,15 @@ pub(crate) unsafe fn query_name(body: *mut u8) -> Option<Vec<u16>> {
     let mut parts: Vec<Vec<u16>> = Vec::new();
     let mut cur = body;
     let mut depth = 0usize;
+    // Whether the walk ended at a directory with no name: one never
+    // given a name (a private namespace's) or one that has lost it.
+    let mut nowhere = false;
     while depth < 64 {
         depth += 1;
         // SAFETY: `cur` is live (initially caller's ref, then directory refs held under namespace lock).
         let info = unsafe { object::name_info(cur) };
         if info.is_null() {
+            nowhere = cur != body;
             break;
         }
         // SAFETY: `info` is valid for named objects.
@@ -2372,6 +2438,7 @@ pub(crate) unsafe fn query_name(body: *mut u8) -> Option<Vec<u16>> {
         // SAFETY: `info` is valid for named objects.
         let comp = unsafe { crate::rtl::copy_unicode(name_ptr) };
         if comp.is_empty() {
+            nowhere = cur != body;
             break;
         }
         crate::rt::try_push(&mut parts, comp).ok()?;
@@ -2386,8 +2453,14 @@ pub(crate) unsafe fn query_name(body: *mut u8) -> Option<Vec<u16>> {
     if parts.is_empty() {
         return None;
     }
-    let total: usize = parts.iter().map(|c| 1 + c.len()).sum();
+    // Windows names what is in a directory no path leads to as if the
+    // directory were called `...` and stood in the root.
+    const NOWHERE: [u16; 4] = [b'\\' as u16, b'.' as u16, b'.' as u16, b'.' as u16];
+    let total: usize = parts.iter().map(|c| 1 + c.len()).sum::<usize>() + NOWHERE.len();
     let mut full = crate::rt::try_vec_with_capacity::<u16>(total).ok()?;
+    if nowhere {
+        full.extend_from_slice(&NOWHERE);
+    }
     for comp in parts.iter().rev() {
         full.push(u16::from(b'\\'));
         full.extend_from_slice(comp);

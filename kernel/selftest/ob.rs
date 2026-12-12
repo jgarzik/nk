@@ -42,6 +42,7 @@ pub(super) static GROUP: Group = Group {
         "ob.wait-handles.types",
         "ob.query-object",
         "ob.valid-access",
+        "ob.private-namespace",
     ],
     run,
     manual: false,
@@ -251,6 +252,7 @@ fn run(r: &mut Report, _: &BootInfo) {
     r.check("ob.wait-handles.types", wait_handles::types);
     r.check("ob.query-object", query::object);
     r.check("ob.valid-access", valid_access::handles);
+    r.check("ob.private-namespace", private_namespace::services);
 }
 
 /// Regression test, and
@@ -1925,5 +1927,349 @@ mod valid_access {
             }
         }
         Ok(())
+    }
+}
+
+/// Private namespaces, against Windows 10 19045 (measured from user
+/// mode on the test oracle): a directory with no name, found by the
+/// boundary descriptor it was made with and by nothing else. The calls
+/// here are kernel mode's, which skips what Windows asks of a user-mode
+/// caller: that it hold every SID of the descriptor, and `DELETE` on the
+/// handle it deletes by.
+mod private_namespace {
+    use crate::syscall::nt::{
+        NtClose, NtCompareObjects, NtCreateDirectoryObject, NtCreateEvent,
+        NtCreatePrivateNamespace, NtDeletePrivateNamespace, NtOpenEvent, NtOpenPrivateNamespace,
+        NtQueryObject,
+    };
+    use alloc::vec::Vec;
+    use core::ffi::c_void;
+    use core::ptr::null;
+    use nk_ntabi::io::UNICODE_STRING;
+    use nk_ntabi::ob::{Handle, OBJECT_ATTRIBUTES};
+    use nk_ntabi::status::{
+        NTSTATUS, STATUS_ACCESS_VIOLATION, STATUS_DUPLICATE_NAME, STATUS_INVALID_HANDLE,
+        STATUS_INVALID_PARAMETER, STATUS_OBJECT_NAME_COLLISION, STATUS_OBJECT_NAME_INVALID,
+        STATUS_OBJECT_PATH_NOT_FOUND, STATUS_OBJECT_TYPE_MISMATCH, STATUS_SUCCESS,
+    };
+
+    const ALL: u32 = 0x000F_000F;
+    /// S-1-1-0, which every token holds.
+    const EVERYONE: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0];
+
+    /// A boundary descriptor as `RtlCreateBoundaryDescriptor` and
+    /// `RtlAddSIDToBoundaryDescriptor` build one: `name`, then each SID.
+    fn boundary(name: &str, flags: u32, sids: &[&[u8]]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut item = |kind: u32, data: &[u8], size: usize| {
+            out.extend_from_slice(&kind.to_le_bytes());
+            out.extend_from_slice(&((8 + size) as u32).to_le_bytes());
+            out.extend_from_slice(data);
+            out.resize(out.len().next_multiple_of(8), 0);
+        };
+        let text: Vec<u8> = name.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        item(1, &text, text.len());
+        for sid in sids {
+            // Windows rounds a SID item's size up to eight bytes.
+            item(2, sid, sid.len().next_multiple_of(8));
+        }
+        let mut all = Vec::new();
+        for word in [1, 1 + sids.len() as u32, (16 + out.len()) as u32, flags] {
+            all.extend_from_slice(&word.to_le_bytes());
+        }
+        all.extend_from_slice(&out);
+        all
+    }
+
+    fn attributes(root: Handle, name: Option<&UNICODE_STRING>) -> OBJECT_ATTRIBUTES {
+        OBJECT_ATTRIBUTES {
+            Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+            RootDirectory: root.as_raw(),
+            ObjectName: name.map_or(null(), core::ptr::from_ref),
+            Attributes: 0,
+            SecurityDescriptor: core::ptr::null_mut(),
+            SecurityQualityOfService: core::ptr::null_mut(),
+        }
+    }
+
+    fn create(boundary: &[u8]) -> (NTSTATUS, Handle) {
+        let mut handle = Handle::NULL;
+        // SAFETY: the handle is written to this stack; the descriptor is
+        // as long as its header says or is refused by its header.
+        let status = unsafe {
+            NtCreatePrivateNamespace(&raw mut handle, ALL, null(), boundary.as_ptr().cast())
+        };
+        (status, handle)
+    }
+
+    fn open(boundary: &[u8]) -> (NTSTATUS, Handle) {
+        let mut handle = Handle::NULL;
+        // SAFETY: as in `create`.
+        let status = unsafe {
+            NtOpenPrivateNamespace(&raw mut handle, ALL, null(), boundary.as_ptr().cast())
+        };
+        (status, handle)
+    }
+
+    /// The status of an open, whose handle, if there is one, is closed.
+    fn opens(boundary: &[u8]) -> NTSTATUS {
+        let (status, handle) = open(boundary);
+        if status == STATUS_SUCCESS {
+            let _ = NtClose(handle);
+        }
+        status
+    }
+
+    /// The status of a create, whose namespace, if made, is closed.
+    fn creates(boundary: &[u8]) -> NTSTATUS {
+        let (status, handle) = create(boundary);
+        if status == STATUS_SUCCESS {
+            let _ = NtClose(handle);
+        }
+        status
+    }
+
+    /// An event called `name` in the directory `root`: made, or opened.
+    fn event(root: Handle, name: &str, make: bool) -> (NTSTATUS, Handle) {
+        let text: Vec<u16> = name.encode_utf16().collect();
+        let string = UNICODE_STRING {
+            Length: (text.len() * 2) as u16,
+            MaximumLength: (text.len() * 2) as u16,
+            Buffer: text.as_ptr().cast_mut(),
+        };
+        let attributes = attributes(root, Some(&string));
+        let mut handle = Handle::NULL;
+        // SAFETY: the handle is written to this stack; the attributes
+        // and the name they point to live until the call returns.
+        let status = unsafe {
+            if make {
+                NtCreateEvent(&raw mut handle, 0x001F_0003, &raw const attributes, 0, 0)
+            } else {
+                NtOpenEvent(&raw mut handle, 0x001F_0003, &raw const attributes)
+            }
+        };
+        (status, handle)
+    }
+
+    /// The name `NtQueryObject` gives for `handle`: `None` for no name.
+    fn name_of(handle: Handle) -> Option<alloc::string::String> {
+        #[repr(C, align(8))]
+        struct Buffer([u8; 512]);
+        let mut buffer = Buffer([0; 512]);
+        // SAFETY: the buffer is 512 bytes of this stack.
+        let status = unsafe {
+            NtQueryObject(
+                handle,
+                1,
+                buffer.0.as_mut_ptr().cast::<c_void>(),
+                512,
+                core::ptr::null_mut(),
+            )
+        };
+        let length = usize::from(u16::from_le_bytes([buffer.0[0], buffer.0[1]]));
+        if status != STATUS_SUCCESS || length == 0 {
+            return None;
+        }
+        let text: Vec<u16> = (0..length / 2)
+            .map(|at| u16::from_le_bytes([buffer.0[16 + at * 2], buffer.0[17 + at * 2]]))
+            .collect();
+        Some(alloc::string::String::from_utf16_lossy(&text))
+    }
+
+    fn expect(what: &'static str, got: NTSTATUS, want: NTSTATUS) -> Result<(), &'static str> {
+        if got == want { Ok(()) } else { Err(what) }
+    }
+
+    pub(super) fn services() -> Result<(), &'static str> {
+        let named = boundary("NkBoundary", 0, &[&EVERYONE]);
+        expect(
+            "open before it exists",
+            opens(&named),
+            STATUS_OBJECT_PATH_NOT_FOUND,
+        )?;
+        let (status, first) = create(&named);
+        expect("create", status, STATUS_SUCCESS)?;
+        let verdict = (|| {
+            if name_of(first).is_some() {
+                return Err("a private namespace's directory has a name");
+            }
+            expect(
+                "create again",
+                creates(&named),
+                STATUS_OBJECT_NAME_COLLISION,
+            )?;
+            // It is found by the same items and by nothing else: not
+            // the name alone, another name, the name in another case,
+            // or one SID more. The flags take no part.
+            let (status, second) = open(&named);
+            expect("open", status, STATUS_SUCCESS)?;
+            let same = NtCompareObjects(first, second);
+            let _ = NtClose(second);
+            expect("the opened one is the made one", same, STATUS_SUCCESS)?;
+            expect(
+                "open by flags 1",
+                opens(&boundary("NkBoundary", 1, &[&EVERYONE])),
+                STATUS_SUCCESS,
+            )?;
+            for other in [
+                boundary("NkBoundary", 0, &[]),
+                boundary("NkOther", 0, &[&EVERYONE]),
+                boundary("nkboundary", 0, &[&EVERYONE]),
+                boundary("NkBoundary", 0, &[&EVERYONE, &EVERYONE]),
+            ] {
+                expect(
+                    "open by another boundary",
+                    opens(&other),
+                    STATUS_OBJECT_PATH_NOT_FOUND,
+                )?;
+            }
+
+            // What is not a descriptor is refused, each in its way.
+            let mut bad = named.clone();
+            bad[0] = 2;
+            expect("version 2", creates(&bad), STATUS_INVALID_PARAMETER)?;
+            expect("version 2, open", opens(&bad), STATUS_INVALID_PARAMETER)?;
+            let mut bad = named.clone();
+            bad[4] = 1;
+            expect("one item of two", creates(&bad), STATUS_INVALID_PARAMETER)?;
+            let mut bad = named.clone();
+            bad[8] = 8;
+            expect("a size of 8", creates(&bad), STATUS_INVALID_PARAMETER)?;
+            let mut bad = named.clone();
+            bad[16] = 9;
+            expect("an unknown item", creates(&bad), STATUS_INVALID_PARAMETER)?;
+            let one = boundary("NkTwoNames", 0, &[]);
+            let mut two = one.clone();
+            two.extend_from_slice(&one[16..]);
+            two[4] = 2;
+            two[8] = two.len() as u8;
+            expect("two names", creates(&two), STATUS_DUPLICATE_NAME)?;
+            let mut handle = Handle::NULL;
+            // SAFETY: the handle is written to this stack.
+            let none = unsafe { NtCreatePrivateNamespace(&raw mut handle, ALL, null(), null()) };
+            expect("no descriptor", none, STATUS_ACCESS_VIOLATION)?;
+            // SAFETY: as above.
+            let none = unsafe { NtOpenPrivateNamespace(&raw mut handle, ALL, null(), null()) };
+            expect("no descriptor, open", none, STATUS_ACCESS_VIOLATION)?;
+
+            // The directory is made with no name, and one cannot be
+            // given: not a name, not a directory to make it in.
+            let text: Vec<u16> = "\\BaseNamedObjects\\nk-private".encode_utf16().collect();
+            let string = UNICODE_STRING {
+                Length: (text.len() * 2) as u16,
+                MaximumLength: (text.len() * 2) as u16,
+                Buffer: text.as_ptr().cast_mut(),
+            };
+            let fresh = boundary("NkFresh", 0, &[]);
+            for attributes in [
+                attributes(Handle::NULL, Some(&string)),
+                attributes(first, None),
+            ] {
+                // SAFETY: the handle is written to this stack; the
+                // attributes and the descriptor live until the return.
+                let status = unsafe {
+                    NtCreatePrivateNamespace(
+                        &raw mut handle,
+                        ALL,
+                        &raw const attributes,
+                        fresh.as_ptr().cast(),
+                    )
+                };
+                expect("a name or a root", status, STATUS_OBJECT_NAME_INVALID)?;
+            }
+
+            // What is made in it is named below `\...`, where Windows
+            // puts whatever is in a directory no path leads to.
+            let (status, inside) = event(first, "evt", true);
+            expect("an event in it", status, STATUS_SUCCESS)?;
+            let name = name_of(inside);
+            let (again, _) = event(first, "evt", true);
+            let (other_case, opened) = event(first, "EVT", false);
+            let _ = NtClose(opened);
+            let _ = NtClose(inside);
+            if name.as_deref() != Some("\\...\\evt") {
+                return Err("an event in a private namespace is not named \\...\\evt");
+            }
+            expect("the event again", again, STATUS_OBJECT_NAME_COLLISION)?;
+            expect("the event in another case", other_case, STATUS_SUCCESS)?;
+
+            // The same goes for what is in a directory that has lost
+            // its name.
+            let text: Vec<u16> = "\\BaseNamedObjects\\nk-private-d".encode_utf16().collect();
+            let string = UNICODE_STRING {
+                Length: (text.len() * 2) as u16,
+                MaximumLength: (text.len() * 2) as u16,
+                Buffer: text.as_ptr().cast_mut(),
+            };
+            let attributes = attributes(Handle::NULL, Some(&string));
+            let mut lost = Handle::NULL;
+            // SAFETY: the handle is written to this stack; the attributes
+            // and the name they point to live until the call returns.
+            let _ = unsafe { NtCreateDirectoryObject(&raw mut lost, ALL, &raw const attributes) };
+            let (status, inside) = event(lost, "in", true);
+            let _ = NtClose(lost);
+            let name = name_of(inside);
+            let _ = NtClose(inside);
+            expect("an event in a named directory", status, STATUS_SUCCESS)?;
+            if name.as_deref() != Some("\\...\\in") {
+                return Err("an event in a directory that lost its name is not named \\...\\in");
+            }
+
+            // Only a private namespace's directory deletes one.
+            let (_, an_event) = event(Handle::NULL, "\\BaseNamedObjects\\nk-private-e", true);
+            let by_event = NtDeletePrivateNamespace(an_event);
+            let _ = NtClose(an_event);
+            expect("delete by an event", by_event, STATUS_OBJECT_TYPE_MISMATCH)?;
+            let mut plain = Handle::NULL;
+            // SAFETY: the handle is written to this stack.
+            let _ = unsafe { NtCreateDirectoryObject(&raw mut plain, ALL, null()) };
+            let by_plain = NtDeletePrivateNamespace(plain);
+            let _ = NtClose(plain);
+            expect("delete by a directory", by_plain, STATUS_INVALID_HANDLE)?;
+            expect(
+                "delete by no handle",
+                NtDeletePrivateNamespace(Handle::from_u64(0x7_7774)),
+                STATUS_INVALID_HANDLE,
+            )?;
+
+            // Deleted, it is found no more; its handles go on working,
+            // and its boundary is free to name another.
+            expect("delete", NtDeletePrivateNamespace(first), STATUS_SUCCESS)?;
+            expect(
+                "open after delete",
+                opens(&named),
+                STATUS_OBJECT_PATH_NOT_FOUND,
+            )?;
+            expect(
+                "delete again",
+                NtDeletePrivateNamespace(first),
+                STATUS_INVALID_HANDLE,
+            )?;
+            let (status, inside) = event(first, "later", true);
+            let _ = NtClose(inside);
+            expect("an event in it after delete", status, STATUS_SUCCESS)?;
+            let (status, next) = create(&named);
+            expect("create by the same boundary", status, STATUS_SUCCESS)?;
+
+            // The last handle closing ends it too, whatever of its
+            // contents is still open.
+            let (_, kept) = event(next, "kept", true);
+            let _ = NtClose(next);
+            let after = opens(&named);
+            let _ = NtClose(kept);
+            expect(
+                "open after the last handle closed",
+                after,
+                STATUS_OBJECT_PATH_NOT_FOUND,
+            )?;
+            expect("create a third time", creates(&named), STATUS_SUCCESS)?;
+            expect(
+                "open after that one closed",
+                opens(&named),
+                STATUS_OBJECT_PATH_NOT_FOUND,
+            )
+        })();
+        let _ = NtClose(first);
+        verdict
     }
 }

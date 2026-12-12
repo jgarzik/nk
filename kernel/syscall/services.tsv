@@ -185,7 +185,7 @@
 181	NtCreatePagingFile	0	yes	4
 182	NtCreatePartition	0	yes	-
 183	NtCreatePort	1	yes	5
-184	NtCreatePrivateNamespace	0	yes	-
+184	NtCreatePrivateNamespace	0	yes	4
 185	NtCreateProcess	4	yes	8
 186	NtCreateProfile	5	yes	9
 187	NtCreateProfileEx	6	yes	10
@@ -214,7 +214,7 @@
 210	NtDeleteFile	0	yes	1
 211	NtDeleteKey	0	yes	1
 212	NtDeleteObjectAuditAlarm	0	yes	3
-213	NtDeletePrivateNamespace	0	yes	-
+213	NtDeletePrivateNamespace	0	yes	1
 214	NtDeleteValueKey	0	yes	2
 215	NtDeleteWnfStateData	0	yes	2
 216	NtDeleteWnfStateName	0	yes	1
@@ -296,7 +296,7 @@
 292	NtOpenMutant	0	yes	3
 293	NtOpenObjectAuditAlarm	8	yes	12
 294	NtOpenPartition	0	yes	3
-295	NtOpenPrivateNamespace	0	yes	-
+295	NtOpenPrivateNamespace	0	yes	4
 296	NtOpenProcessToken	0	yes	3
 297	NtOpenRegistryTransaction	0	yes	3
 298	NtOpenResourceManager	1	yes	5

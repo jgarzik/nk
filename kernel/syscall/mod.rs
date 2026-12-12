@@ -27,8 +27,8 @@ use crate::debug;
 use crate::export::State;
 use crate::kcore::thread::with_kernel_previous_mode;
 use capture::{
-    CountedSpec, KernelOnlyPtr, PrivilegeSetSpec, ProcessParamsSpec, PsAttrListSpec, Requestor,
-    TokenGroupsSpec, TokenPrivilegesSpec, Unsupported, UserContinueArg, UserCounted,
+    BoundarySpec, CountedSpec, KernelOnlyPtr, PrivilegeSetSpec, ProcessParamsSpec, PsAttrListSpec,
+    Requestor, TokenGroupsSpec, TokenPrivilegesSpec, Unsupported, UserContinueArg, UserCounted,
     UserCountedInOut, UserIn, UserInBuf, UserInOut, UserInOutBuf, UserMsgOut, UserOut, UserOutBuf,
     UserSelfDelimited, UserVa,
 };
@@ -1626,6 +1626,21 @@ register_services! {
         restart_scan: u8,
         context: UserInOut<'_, u32>,
         return_length: UserOut<'_, u32>,
+    );
+    typed Partial, NtCreatePrivateNamespace => crate::object::private::create_private_namespace, ZwCreatePrivateNamespace(
+        namespace_handle: UserOut<'_, Handle>,
+        desired_access: u32,
+        object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
+        boundary_descriptor: UserCounted<'_, BoundarySpec>,
+    );
+    typed Implemented, NtOpenPrivateNamespace => crate::object::private::open_private_namespace, ZwOpenPrivateNamespace(
+        namespace_handle: UserOut<'_, Handle>,
+        desired_access: u32,
+        object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
+        boundary_descriptor: UserCounted<'_, BoundarySpec>,
+    );
+    safe Implemented, NtDeletePrivateNamespace => crate::object::private::delete_private_namespace, ZwDeletePrivateNamespace(
+        namespace_handle: Handle,
     );
     typed Implemented, NtCreateSymbolicLinkObject => crate::object::directory::create_symbolic_link_object, ZwCreateSymbolicLinkObject(
         link_handle: UserOut<'_, Handle>,

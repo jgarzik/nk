@@ -1,0 +1,7 @@
+# What is in a directory no path leads to is named as if the directory
+# were the root: \evt where Windows says \...\evt.
+scenario: x86_64
+fails: ob.private-namespace
+file: kernel/object/mod.rs
+replace:     if nowhere {
+with:     if nowhere && false {

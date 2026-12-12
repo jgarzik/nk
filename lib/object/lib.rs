@@ -13,6 +13,7 @@
 //! [`descriptors`] is the store of security descriptors: one counted
 //! copy of each.
 //! [`query`] is what `NtQueryObject` writes, as bytes.
+//! [`boundary`] reads the descriptor a private namespace is known by.
 //!
 //! [`descriptors`] uses `unsafe`: it links and counts blocks the kernel
 //! allocated, reached by raw pointer. Nothing else in the crate does.
@@ -22,6 +23,7 @@
 
 extern crate alloc;
 
+pub mod boundary;
 #[allow(unsafe_code)]
 pub mod descriptors;
 pub mod handles;

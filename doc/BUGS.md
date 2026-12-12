@@ -143,8 +143,7 @@ the boot's most frequent miss cannot be read off the log.
 ### System calls the boot asks for and NK does not answer
 
 `NtQuerySystemInformation` classes 134, 21, 185, 221, 158 and 113;
-`NtCreatePrivateNamespace`; `NtGetContextThread`; `NtPowerInformation`
-levels 12 and 16. Each returns its not-implemented status and is named in
+`NtGetContextThread`; `NtPowerInformation` levels 12 and 16. Each returns its not-implemented status and is named in
 the boot's `trace=miss` output.
 
 ## ALPC and LPC
@@ -396,6 +395,22 @@ more) were not measured and are refused the same way. No test calls
 `NtWaitForMultipleObjects` from user mode with pointers it cannot read,
 or with an alert or a user APC pending; the dispatcher's own tests hold
 the latter.
+
+### Private namespaces: what is not Windows' or not tested
+
+`NtCreatePrivateNamespace` refuses `OBJ_EXCLUSIVE` with
+`STATUS_NOT_IMPLEMENTED` where Windows makes the directory exclusive to
+the caller's process (`NtCreateDirectoryObject` does the same). A
+boundary descriptor's flags are not acted on: Windows refuses flags 2
+with `STATUS_ACCESS_VIOLATION`, for a reason not found, and NK makes
+the namespace. An integrity label in a descriptor is kept and compared
+and not judged against the caller's; only a low label made by a
+medium-integrity caller was measured. Whether Windows tells two
+descriptors apart by the order of their SIDs was not measured; NK does.
+The self-test calls the services from kernel mode, so nothing tests
+that a user-mode caller must hold every SID of the boundary it creates
+by (`STATUS_ACCESS_DENIED`) or `DELETE` on the handle it deletes by.
+Start at `kernel/object/private.rs`.
 
 ### UI-language services answer for one fixed language
 

@@ -62151,10 +62151,10 @@
  "services": {
   "note": "NT system service dispatch table (SSDT) entries registered in kernel/syscall/mod.rs",
   "total": 471,
-  "implemented": 257,
-  "partial": 89,
+  "implemented": 259,
+  "partial": 90,
   "traps": 0,
-  "missing": 125,
+  "missing": 122,
   "registered": [
    {
     "number": 0,
@@ -62917,6 +62917,11 @@
     "state": "implemented"
    },
    {
+    "number": 184,
+    "name": "NtCreatePrivateNamespace",
+    "state": "partial"
+   },
+   {
     "number": 188,
     "name": "NtCreateRegistryTransaction",
     "state": "partial"
@@ -63020,6 +63025,11 @@
     "number": 212,
     "name": "NtDeleteObjectAuditAlarm",
     "state": "partial"
+   },
+   {
+    "number": 213,
+    "name": "NtDeletePrivateNamespace",
+    "state": "implemented"
    },
    {
     "number": 214,
@@ -63280,6 +63290,11 @@
     "number": 294,
     "name": "NtOpenPartition",
     "state": "partial"
+   },
+   {
+    "number": 295,
+    "name": "NtOpenPrivateNamespace",
+    "state": "implemented"
    },
    {
     "number": 296,

@@ -728,6 +728,8 @@ unsafe impl SafeBody for DirectoryBody {}
 
 crate::define_right!(DirectoryBody =>
     pub(crate) struct DirectoryQuery = 0x0001;
+    /// `DELETE`, which ends a private namespace.
+    pub(crate) struct DirectoryDelete = 0x0001_0000;
 );
 
 // SAFETY: `SYMBOLIC_LINK_TYPE` bodies are `nk_ntabi::ob::OBJECT_SYMBOLIC_LINK` (F-kind: never `SafeBody`).
@@ -3884,7 +3886,10 @@ impl<T> ObRef<T> {
         let prev = unsafe { handle_count(self.body) }.fetch_sub(1, Ordering::AcqRel);
         let was = usize::try_from(prev).unwrap_or(0);
         // SAFETY: `self` owns a live OB reference to `self.body`.
-        let needs_check = was == 1 && unsafe { has_name_info(self.body) };
+        let named = unsafe { has_name_info(self.body) };
+        // A directory with no name may be a private namespace's, which
+        // ends with its last handle: the namespace is asked.
+        let needs_check = was == 1 && (named || self.is(&DIRECTORY_TYPE));
         (was, needs_check)
     }
 
