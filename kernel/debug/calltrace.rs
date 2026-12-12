@@ -15,8 +15,22 @@
 //! unwind. Whoever reads the line tells return addresses from the rest
 //! with the images' symbols.
 //!
-//! Nothing is written for calls that return soon, so the boot keeps its
-//! pace. The check for long calls rides on the system calls of every
+//! A few services say what a process is about to do and are called
+//! seldom ([`TOLD`]: a thread created, the process ended, a hard error or
+//! an exception raised): each call of one by the image writes a
+//! `sys-call:` line of the same shape as it enters, and the thread's next
+//! few calls write `sys-next:` lines: what it did about it. Each of those
+//! lines is followed by a `sys-ret:` line when the call returns, with what
+//! it returned. With
+//! `trace=miss`, an
+//! exception raised in any user thread writes the stack it was raised on
+//! as a `user-exc-stack:` line ([`exception`]), and, if it was raised at
+//! an address in no image, where the process's images are mapped as
+//! `user-exc-images:` lines: a stray pointer shows by its offset which
+//! image it was meant for.
+//!
+//! Nothing else is written for calls that return soon, so the boot keeps
+//! its pace. The check for long calls rides on the system calls of every
 //! process, the traced ones or not, at most once a second.
 
 #![deny(unsafe_code)]
@@ -25,7 +39,7 @@ use crate::kcore::spinlock::{Rank, SpinLock};
 use crate::memory::user::{self, UserRange};
 use crate::process::process::{self, CurrentProcess};
 use nk_bootinfo::BootInfo;
-use nk_kcore::calltrace::{Call, Calls, DEPTH, LONG};
+use nk_kcore::calltrace::{Call, Calls, DEPTH, FOLLOW, LONG};
 use nk_memory::vad::VadKind;
 
 /// The image name asked for, in lower case and NUL-padded: what
@@ -34,6 +48,13 @@ static IMAGE: nk_kcore::BootOnce<[u8; 32]> = nk_kcore::BootOnce::new();
 
 /// Stack words read for a call.
 const WORDS: usize = 512;
+/// The services whose every call by the traced image is written.
+const TOLD: [&str; 4] = [
+    "NtCreateThreadEx",
+    "NtTerminateProcess",
+    "NtRaiseHardError",
+    "NtRaiseException",
+];
 /// Strings of text written for a long call.
 const TEXTS: usize = 8;
 /// The most characters of each, and the fewest that make one.
@@ -130,17 +151,147 @@ pub(crate) fn enter(number: u32, arguments: [u64; 4], sp: u64) {
         return;
     };
     let now = crate::kcore::time::interrupt_time();
-    let call = traced(image).then(|| current_call(number, arguments, sp, now));
-    let (long, count) = {
-        let mut calls = CALLS.lock();
-        if let Some(call) = call {
-            calls.keep(call);
-        }
-        calls.long(now)
-    };
-    for call in &long[..count] {
-        write(call, now);
+    let mut call = traced(image).then(|| current_call(number, arguments, sp, now));
+    let told = crate::syscall::meta(number).is_some_and(|meta| TOLD.contains(&meta.name));
+    if let Some(call) = &mut call
+        && told
+    {
+        call.follow = FOLLOW;
     }
+    let (following, (long, count)) = {
+        let mut calls = CALLS.lock();
+        let following = call.is_some_and(|call| calls.keep(call));
+        (following, calls.long(now))
+    };
+    if let Some(call) = &call {
+        if told {
+            write(call, Line::Call);
+        } else if following {
+            write(call, Line::Next);
+        }
+    }
+    for call in &long[..count] {
+        write(
+            call,
+            Line::Wait(now.wrapping_sub(call.entered) / (LONG / 5)),
+        );
+    }
+}
+
+/// A system call returns `result` to user mode: write it as a `sys-ret:`
+/// line if the call's entry was written.
+pub(crate) fn leave(result: u64) {
+    let Some(image) = IMAGE.try_get() else {
+        return;
+    };
+    if !traced(image) {
+        return;
+    }
+    let (pid, tid) = (process::current_pid(), process::current_tid());
+    if CALLS.lock().shown(tid) {
+        super::print(format_args!(
+            "sys-ret: pid={pid} tid={tid} -> {result:#x}\n"
+        ));
+    }
+}
+
+/// An exception was raised in the current user thread at `pc`, with the
+/// stack pointer `sp`: write the stack as a `user-exc-stack:` line, and
+/// the process's images if `pc` is in none of them.
+pub(crate) fn exception(pc: u64, sp: u64) {
+    let now = crate::kcore::time::interrupt_time();
+    write(&current_call(0, [0; 4], sp, now), Line::Exception);
+    write_images(pc);
+}
+
+/// Images of a process written for an exception, and how many a line.
+const IMAGES: usize = 128;
+const IMAGE_LINE: usize = 6;
+
+/// An image as a `user-exc-images:` line names it: its file name, cut to
+/// fit, and where it is mapped.
+#[derive(Clone, Copy)]
+struct Image {
+    name: Word,
+    base: u64,
+}
+
+impl core::fmt::Display for Image {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let name = core::str::from_utf8(&self.name.image[..self.name.length]).unwrap_or("?");
+        write!(f, " {name}@{:#x}", self.base)
+    }
+}
+
+/// The `user-exc-images:` lines of the current process, unless `pc` is in
+/// one of its images.
+fn write_images(pc: u64) {
+    let mut images = [Image {
+        name: Word::UNNAMED,
+        base: 0,
+    }; IMAGES];
+    let mut count = 0;
+    let Some(current) = CurrentProcess::get() else {
+        return;
+    };
+    let stray = current.with(|process| {
+        let Some(space) = process.space() else {
+            return false;
+        };
+        // Held across `mapped_filename`, as in `write`.
+        let inner = space.read();
+        let is_image =
+            |vad: &nk_memory::vad::Vad| matches!(vad.kind, VadKind::Mapped { is_image: true, .. });
+        if inner.vad_containing(pc).is_some_and(is_image) {
+            return false;
+        }
+        let mut next = 0;
+        while count < IMAGES
+            && let Some(&vad) = inner.vad_next(next)
+        {
+            next = vad.end;
+            if is_image(&vad) {
+                images[count].base = vad.start;
+                if let Some(path) = crate::memory::view::mapped_filename(&inner, vad) {
+                    images[count].name.name(&path);
+                }
+                count += 1;
+            }
+        }
+        true
+    });
+    if !stray {
+        return;
+    }
+    let (pid, tid) = (process::current_pid(), process::current_tid());
+    for line in images[..count].chunks(IMAGE_LINE) {
+        super::print(format_args!(
+            "user-exc-images: pid={pid} tid={tid}{}\n",
+            Images(line)
+        ));
+    }
+}
+
+/// Some images of a `user-exc-images:` line, written as one piece of the
+/// log.
+struct Images<'a>(&'a [Image]);
+
+impl core::fmt::Display for Images<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        self.0.iter().try_for_each(|image| image.fmt(f))
+    }
+}
+
+/// What a line says of its call.
+enum Line {
+    /// `sys-wait:`: it has lasted this many seconds.
+    Wait(u64),
+    /// `sys-call:`: it enters one of the [`TOLD`] services.
+    Call,
+    /// `sys-next:`: it is one of the thread's next calls after that.
+    Next,
+    /// `user-exc-stack:`: no call, the stack an exception was raised on.
+    Exception,
 }
 
 /// The UTF-16 text at `at` in the current address space, as ASCII in
@@ -227,6 +378,31 @@ struct Word {
     offset: u64,
 }
 
+impl Word {
+    /// In an image whose file name is not known.
+    const UNNAMED: Self = Self {
+        image: [b'?'; 24],
+        length: 1,
+        offset: 0,
+    };
+
+    /// Take the image's name from the path of its file.
+    fn name(&mut self, path: &[u16]) {
+        let leaf = path
+            .iter()
+            .rposition(|&unit| unit == u16::from(b'\\'))
+            .map_or(0, |at| at + 1);
+        self.length = 0;
+        for (byte, &unit) in self.image.iter_mut().zip(&path[leaf..]) {
+            *byte = u8::try_from(unit)
+                .ok()
+                .filter(u8::is_ascii_graphic)
+                .unwrap_or(b'?');
+            self.length += 1;
+        }
+    }
+}
+
 /// The stack words of a `sys-wait:` line, written as one piece of the log.
 struct Stack {
     words: [Word; DEPTH],
@@ -243,9 +419,9 @@ impl core::fmt::Display for Stack {
     }
 }
 
-/// The `sys-wait:` line of a call that has lasted [`LONG`], unless its
-/// thread or process is gone.
-fn write(call: &Call, now: u64) {
+/// The line of a call, unless its thread or process is gone; for a call
+/// that has lasted [`LONG`], the text its stack points to as well.
+fn write(call: &Call, line: Line) {
     let gone = crate::process::cid::lookup_thread(call.tid as u64).is_err();
     let Some(owner) = crate::process::cid::lookup_process(call.pid as u64)
         .ok()
@@ -255,11 +431,7 @@ fn write(call: &Call, now: u64) {
         return;
     };
     let mut stack = Stack {
-        words: [Word {
-            image: [b'?'; 24],
-            length: 1,
-            offset: 0,
-        }; DEPTH],
+        words: [Word::UNNAMED; DEPTH],
         depth: call.depth,
     };
     if let Some(space) = owner.space() {
@@ -273,32 +445,47 @@ fn write(call: &Call, now: u64) {
                 .filter(|vad| vad.start == start)
                 .and_then(|&vad| crate::memory::view::mapped_filename(&inner, vad));
             if let Some(path) = path {
-                let leaf = path
-                    .iter()
-                    .rposition(|&unit| unit == u16::from(b'\\'))
-                    .map_or(0, |at| at + 1);
-                to.length = 0;
-                for (byte, &unit) in to.image.iter_mut().zip(&path[leaf..]) {
-                    *byte = u8::try_from(unit)
-                        .ok()
-                        .filter(u8::is_ascii_graphic)
-                        .unwrap_or(b'?');
-                    to.length += 1;
-                }
+                to.name(&path);
             }
         }
     }
     let (pid, tid, number) = (call.pid, call.tid, call.number);
     let [a, b, c, d] = call.arguments;
-    let seconds = now.wrapping_sub(call.entered) / (LONG / 5);
-    match crate::syscall::meta(number) {
-        Some(meta) if number < 0x1000 => super::print(format_args!(
-            "sys-wait: pid={pid} tid={tid} {}({a:#x},{b:#x},{c:#x},{d:#x}) for {seconds}s from{stack}\n",
-            meta.name
-        )),
-        _ => super::print(format_args!(
-            "sys-wait: pid={pid} tid={tid} #{number:#x}({a:#x},{b:#x},{c:#x},{d:#x}) for {seconds}s from{stack}\n"
+    let service = Service(number);
+    match line {
+        Line::Wait(seconds) => {
+            super::print(format_args!(
+                "sys-wait: pid={pid} tid={tid} {service}({a:#x},{b:#x},{c:#x},{d:#x}) for \
+                 {seconds}s from{stack}\n"
+            ));
+            write_texts(call, &owner);
+        }
+        Line::Call | Line::Next => {
+            let kind = if matches!(line, Line::Call) {
+                "call"
+            } else {
+                "next"
+            };
+            super::print(format_args!(
+                "sys-{kind}: pid={pid} tid={tid} {service}({a:#x},{b:#x},{c:#x},{d:#x}) \
+                 from{stack}\n"
+            ));
+        }
+        Line::Exception => super::print(format_args!(
+            "user-exc-stack: pid={pid} tid={tid} from{stack}\n"
         )),
     }
-    write_texts(call, &owner);
+}
+
+/// A service as a line names it: by name, or by number if it is one of
+/// win32k's.
+struct Service(u32);
+
+impl core::fmt::Display for Service {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match crate::syscall::meta(self.0) {
+            Some(meta) if self.0 < 0x1000 => f.write_str(meta.name),
+            _ => write!(f, "#{:#x}", self.0),
+        }
+    }
 }

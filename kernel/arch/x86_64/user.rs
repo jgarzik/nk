@@ -1403,6 +1403,7 @@ unsafe extern "C" fn syscall_dispatch(tf: *mut KTRAP_FRAME, ef: *mut KEXCEPTION_
     } else {
         u64::from(STATUS_INVALID_SYSTEM_SERVICE.cast_unsigned())
     };
+    crate::debug::calltrace::leave(ret_rax);
 
     // `NtCallbackReturn` path: all inner Rust frames (`svc::dispatch`,
     // `seh::system_service`) have returned cleanly. Unlink the `CallbackFrame`
@@ -1603,6 +1604,7 @@ pub(crate) fn handle_user_exception(frame: &mut Frame, code: u32, parameters: &[
             frame.rcx,
             frame.rdx
         );
+        crate::debug::calltrace::exception(frame.rip, frame.rsp);
     }
     let Some(new_rsp) = push_exception_frame(frame.rsp, &ctx, &exc) else {
         kprintln!(

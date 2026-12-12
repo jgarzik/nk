@@ -13,6 +13,9 @@ pub const LONG: u64 = 5 * 10_000_000;
 pub const CHECK: u64 = 10_000_000;
 /// Long calls handed out by one check.
 pub const BATCH: usize = 4;
+/// Calls of a thread that are written after one that is always written:
+/// what the thread did next.
+pub const FOLLOW: u8 = 12;
 
 /// The call a thread is in, or the last it made.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -28,6 +31,12 @@ pub struct Call {
     pub entered: u64,
     /// Whether it has been handed out as a long call.
     pub written: bool,
+    /// How many of the thread's calls after this one are still to be
+    /// written.
+    pub follow: u8,
+    /// Whether a line was written as it entered, so one is written for
+    /// what it returns.
+    pub shown: bool,
     /// The stack words that point into images, and where each image
     /// starts.
     pub words: [(u64, u64); DEPTH],
@@ -44,6 +53,8 @@ impl Call {
         sp: 0,
         entered: 0,
         written: false,
+        follow: 0,
+        shown: false,
         words: [(0, 0); DEPTH],
         depth: 0,
     };
@@ -72,7 +83,21 @@ impl Calls {
 
     /// Keep `call` as its thread's: in the thread's slot, else a free one,
     /// else that of the call entered longest ago.
-    pub fn keep(&mut self, call: Call) {
+    ///
+    /// A call with [`Call::follow`] set has the thread's next calls
+    /// written, that many: `true` if `call` is one of those. It then
+    /// carries what is left of the count.
+    pub fn keep(&mut self, mut call: Call) -> bool {
+        let mut following = false;
+        call.shown = call.follow > 0;
+        if let Some(last) = self.calls.iter().find(|kept| kept.tid == call.tid)
+            && call.follow == 0
+            && last.follow > 0
+        {
+            call.follow = last.follow - 1;
+            call.shown = true;
+            following = true;
+        }
         let slot = self
             .calls
             .iter()
@@ -88,6 +113,7 @@ impl Calls {
         if let Some(at) = slot {
             self.calls[at] = call;
         }
+        following
     }
 
     /// Up to [`BATCH`] calls that have lasted [`LONG`] at `now` and were
@@ -110,6 +136,15 @@ impl Calls {
             }
         }
         out
+    }
+
+    /// Whether the call the thread is in had a line written as it
+    /// entered. Asked once, as the call returns.
+    pub fn shown(&mut self, tid: usize) -> bool {
+        self.calls
+            .iter_mut()
+            .find(|kept| kept.tid == tid)
+            .is_some_and(|kept| core::mem::take(&mut kept.shown))
     }
 
     /// Forget the call of a thread that is gone.
@@ -206,6 +241,47 @@ mod tests {
         assert_eq!(count, THREADS);
         assert!(!seen[..count].contains(&4));
         assert!(seen[..count].contains(&(4 * (THREADS + 1))));
+    }
+
+    #[test]
+    fn the_calls_after_a_followed_one_are_marked_and_no_more() {
+        let mut calls = Calls::new();
+        assert!(!calls.keep(call(8, 1, 0)));
+        let told = Call {
+            follow: 2,
+            ..call(8, 2, 1)
+        };
+        assert!(!calls.keep(told));
+        // Another thread's calls are not this thread's next ones.
+        assert!(!calls.keep(call(12, 3, 2)));
+        assert!(calls.keep(call(8, 4, 3)));
+        assert!(calls.keep(call(8, 5, 4)));
+        assert!(!calls.keep(call(8, 6, 5)));
+        // A followed call among the next ones starts the count again.
+        assert!(!calls.keep(Call {
+            follow: 1,
+            ..call(8, 7, 6)
+        }));
+        assert!(calls.keep(call(8, 8, 7)));
+        assert!(!calls.keep(call(8, 9, 8)));
+    }
+
+    #[test]
+    fn a_followed_call_and_the_next_ones_are_shown_once() {
+        let mut calls = Calls::new();
+        calls.keep(call(8, 1, 0));
+        assert!(!calls.shown(8));
+        calls.keep(Call {
+            follow: 1,
+            ..call(8, 2, 1)
+        });
+        assert!(calls.shown(8));
+        assert!(!calls.shown(8));
+        calls.keep(call(8, 3, 2));
+        assert!(calls.shown(8));
+        calls.keep(call(8, 4, 3));
+        assert!(!calls.shown(8));
+        assert!(!calls.shown(12));
     }
 
     #[test]

@@ -1056,6 +1056,7 @@ pub(crate) unsafe fn syscall_dispatch(frame: *mut Frame) -> u8 {
     } else {
         u64::from(STATUS_INVALID_SYSTEM_SERVICE.cast_unsigned())
     };
+    crate::debug::calltrace::leave(ret_x0);
 
     // `NtCallbackReturn` path: all inner Rust frames (`svc::dispatch`,
     // `seh::system_service`) have returned cleanly. Unlink the `CallbackFrame`
