@@ -510,6 +510,17 @@ impl<'a> Ivrs<'a> {
         Blocks { rest: self.blocks }.filter_map(|(kind, block)| decode_ivhd(kind, block))
     }
 
+    /// Whether a unit's special-device entry names the I/O APIC with `id`,
+    /// and so the source its interrupts carry. Remapping the interrupts of
+    /// an I/O APIC the table does not name is not possible: there is no
+    /// device table entry to hang its interrupt table on.
+    pub fn names_io_apic(&self, id: u8) -> bool {
+        self.units().any(|ivhd| {
+            ivhd.special_devices()
+                .any(|special| special.variety == SPECIAL_IOAPIC && special.handle == id)
+        })
+    }
+
     /// The units, one `IVHD` each. Firmware may describe a unit by several
     /// blocks of different types; the one of highest precedence is given,
     /// the first of them if there are equals.
@@ -624,6 +635,14 @@ mod tests {
         0x00, 0x00, 0x02, 0xfa, 0x00, 0x00, 0x02, 0xfb, 0x00, 0x00, 0x48, 0x00, 0x00, 0x00, 0x00,
         0xa0, 0x00, 0x01,
     ];
+
+    #[test]
+    fn says_which_io_apics_the_table_names() {
+        // QEMU names its one I/O APIC, id 0, as a special device.
+        let ivrs = parse_ivrs(&QEMU_Q35).expect("valid IVRS");
+        assert!(ivrs.names_io_apic(0));
+        assert!(!ivrs.names_io_apic(1));
+    }
 
     #[test]
     fn reads_the_table_qemu_gives() {

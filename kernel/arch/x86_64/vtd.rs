@@ -603,7 +603,21 @@ impl HwIommu {
         // Enable Interrupt Remapping (with CFI=0) when firmware advertises
         // DMAR.INTR_REMAP and every DRHD unit supports QI + IR (+ EIM under x2APIC).
         let x2apic = super::apic::is_x2apic();
-        let can_ir = dmar.interrupt_remapping_supported()
+        // An I/O APIC no unit's device scope names has no source to verify
+        // its interrupts by: remapping would leave its lines unroutable.
+        let unnamed = platform::get().controllers.io_apics().iter().find(|io| {
+            !units
+                .iter()
+                .any(|u| u.ioapic_sids.iter().any(|&(id, _)| id == io.id))
+        });
+        if let Some(io) = unnamed {
+            kprintln!(
+                "iommu: the DMAR names no source for I/O APIC {}; interrupts are not remapped",
+                io.id
+            );
+        }
+        let can_ir = unnamed.is_none()
+            && dmar.interrupt_remapping_supported()
             && units
                 .iter()
                 .all(|u| u.qi_enabled && u.caps.ir && (!x2apic || u.caps.eim));

@@ -31,7 +31,9 @@
 //!   therefore sends the message it would send unremapped, and the table
 //!   decides whether that source may raise that vector and where. Entries
 //!   are the 32-bit format, whose destination is 8 bits, so interrupts are
-//!   left unremapped on a machine with an APIC id that needs more.
+//!   left unremapped on a machine with an APIC id that needs more. They
+//!   are also left unremapped when the `IVRS` names no source for one of
+//!   the machine's I/O APICs, whose lines could not otherwise be routed.
 //! - No entry asks for an EOI cycle (`RqEoi`): a remapped interrupt reaches
 //!   its processor edge-triggered, and NK tells the I/O APIC of the end of a
 //!   level-triggered one itself (`arch::x86_64::ioapic`), the procedure the
@@ -532,7 +534,21 @@ impl HwIommu {
         }
 
         // An entry's destination is 8 bits, 255 of them every processor.
-        let remap_interrupts = platform::get().cpus().iter().all(|cpu| cpu.hw_id < 255);
+        // And an I/O APIC the table does not name has no source to give an
+        // interrupt table to: remapping would leave its lines unroutable.
+        let unnamed = platform::get()
+            .controllers
+            .io_apics()
+            .iter()
+            .find(|io| !ivrs.names_io_apic(io.id));
+        if let Some(io) = unnamed {
+            kprintln!(
+                "iommu: the IVRS names no source for I/O APIC {}; interrupts are not remapped",
+                io.id
+            );
+        }
+        let remap_interrupts =
+            unnamed.is_none() && platform::get().cpus().iter().all(|cpu| cpu.hw_id < 255);
         let mut units = Vec::new();
         for ivhd in ivrs.units() {
             let Some(unit) = Unit::new(&ivhd, ivrs.efr_supported(), remap_interrupts) else {
