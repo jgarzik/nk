@@ -1,0 +1,8 @@
+# A type's information is sized without rounding up to eight bytes, so
+# NtQueryObject asks for 116 bytes for the event type where Windows asks
+# for 120, and the types of a list overlap.
+scenario: x86_64
+fails: ob.query-object
+file: lib/object/query.rs
+replace:         self.plain_size().next_multiple_of(8)
+with:         self.plain_size()

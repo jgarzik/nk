@@ -247,6 +247,19 @@ impl ObjectType {
         self
     }
 
+    /// A copy of what the type is made from. A driver may write to the
+    /// initializer of a type it made, so it is read through the pointer
+    /// and never borrowed.
+    pub(crate) fn initializer(&self) -> OBJECT_TYPE_INITIALIZER {
+        let info = self
+            .raw_ptr()
+            .wrapping_byte_add(core::mem::offset_of!(OBJECT_TYPE, TypeInfo))
+            .cast::<OBJECT_TYPE_INITIALIZER>();
+        // SAFETY: `self` is a live `OBJECT_TYPE`; its initializer is plain
+        // numbers and procedure addresses.
+        unsafe { info.read() }
+    }
+
     /// Where the type keeps what the generic rights stand for.
     pub(crate) const fn generic_mapping(&'static self) -> *const GENERIC_MAPPING {
         // SAFETY: `self` is a `'static` `ObjectType` whose `GenericMapping` is at a fixed offset.
@@ -257,15 +270,7 @@ impl ObjectType {
     /// `&'static GENERIC_MAPPING` references into driver-writable `OBJECT_TYPE`
     /// storage.
     pub(crate) fn generic_mapping_copy(&self) -> GENERIC_MAPPING {
-        let ptr = self
-            .raw_ptr()
-            .wrapping_byte_add(
-                core::mem::offset_of!(OBJECT_TYPE, TypeInfo)
-                    + core::mem::offset_of!(OBJECT_TYPE_INITIALIZER, GenericMapping),
-            )
-            .cast::<GENERIC_MAPPING>();
-        // SAFETY: `self` points to a live `OBJECT_TYPE`; `GENERIC_MAPPING` is POD.
-        unsafe { ptr.read_unaligned() }
+        self.initializer().GenericMapping
     }
 
     /// What the type does when a handle to one of its objects opens.
@@ -307,8 +312,7 @@ impl ObjectType {
     /// `access` with its generic rights replaced by the rights they
     /// stand for in this type.
     pub(crate) fn map_generic(&self, access: u32) -> u32 {
-        // SAFETY: `self` points to a live `OBJECT_TYPE`; copy POD `GENERIC_MAPPING`.
-        let mapping = unsafe { (*self.raw_ptr()).TypeInfo.GenericMapping };
+        let mapping = self.generic_mapping_copy();
         nk_security::access::map_generic(
             access,
             &nk_security::access::GenericMapping {
@@ -334,8 +338,7 @@ impl ObjectType {
 
     /// This type's `GenericAll` access mask.
     pub(crate) fn generic_all(&self) -> u32 {
-        // SAFETY: `self` points to a live `OBJECT_TYPE`; read POD field.
-        unsafe { (*self.raw_ptr()).TypeInfo.GenericMapping.GenericAll }
+        self.generic_mapping_copy().GenericAll
     }
 }
 
@@ -1301,6 +1304,15 @@ fn type_at_ptr(slot: &AtomicPtr<ObjectType>) -> Option<&'static ObjectType> {
     let ty = slot.load(Ordering::Acquire);
     // SAFETY: a type, once made, lives for ever.
     (!ty.is_null()).then(|| unsafe { &*ty })
+}
+
+/// Every type there is: NK's own, then those drivers have made, in the
+/// order of their indices.
+pub(crate) fn types() -> impl Iterator<Item = &'static ObjectType> {
+    TYPES
+        .iter()
+        .copied()
+        .chain(MADE.iter().map_while(type_at_ptr))
 }
 
 /// The type with index `index`, if there is one.
@@ -3679,6 +3691,13 @@ impl ObRef {
         unsafe { has_name(self.body) }
     }
 
+    /// The object's header flags (`OB_FLAG_*`), as they are now.
+    pub(in crate::object) fn flags(&self) -> u8 {
+        // SAFETY: `self` owns a live OB reference to `self.body`, whose
+        // header's flags are read and written atomically.
+        unsafe { (*header!(self.body)).Flags.load(Ordering::Acquire) }
+    }
+
     /// Set or clear the object's `OB_FLAG_PERMANENT` bit.
     pub(in crate::object) fn set_permanent(&self, permanent: bool) {
         // SAFETY: `self` owns a live OB reference to `self.body`.
@@ -4883,13 +4902,7 @@ mod embedded_tests {
                 );
                 verdict = Err("a type's generic rights or valid access are not Windows'");
             }
-            let info = ty
-                .raw_ptr()
-                .wrapping_byte_add(core::mem::offset_of!(OBJECT_TYPE, TypeInfo))
-                .cast::<OBJECT_TYPE_INITIALIZER>();
-            // SAFETY: a static type's own initializer, plain numbers and
-            // procedure addresses.
-            let info = unsafe { info.read() };
+            let info = ty.initializer();
             let ours = (
                 info.InvalidAttributes,
                 info.ObjectTypeFlags & (SECURITY_REQUIRED | MAINTAIN_HANDLE_COUNT),

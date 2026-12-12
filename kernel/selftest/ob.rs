@@ -40,6 +40,7 @@ pub(super) static GROUP: Group = Group {
         "ob.wait-handles.abandoned",
         "ob.wait-handles.narrow",
         "ob.wait-handles.types",
+        "ob.query-object",
     ],
     run,
     manual: false,
@@ -247,6 +248,7 @@ fn run(r: &mut Report, _: &BootInfo) {
     r.check("ob.wait-handles.abandoned", wait_handles::abandoned);
     r.check("ob.wait-handles.narrow", wait_handles::narrow);
     r.check("ob.wait-handles.types", wait_handles::types);
+    r.check("ob.query-object", query::object);
 }
 
 /// Regression test, and
@@ -1411,5 +1413,313 @@ mod wait_handles {
             several(&[committed, rolled_back], ALL),
             STATUS_SUCCESS,
         )
+    }
+}
+
+/// `NtQueryObject` against what Windows 10 19045 answers, each length,
+/// status and field measured on the test oracle from user mode. The
+/// handles here are kernel handles, which the service looks up the same
+/// way; the bytes it writes are `nk_object::query`'s, whose host tests
+/// hold the layout.
+mod query {
+    use super::object;
+    use crate::syscall::nt::{NtClose, NtCreateEvent, NtQueryObject, NtSetInformationObject};
+    use core::ffi::c_void;
+    use core::ptr::null;
+    use nk_ntabi::ob::{Handle, OBJECT_ATTRIBUTES};
+    use nk_ntabi::status::{
+        NTSTATUS, STATUS_INFO_LENGTH_MISMATCH, STATUS_INVALID_HANDLE, STATUS_INVALID_INFO_CLASS,
+        STATUS_SUCCESS,
+    };
+
+    const BASIC: u32 = 0;
+    const NAME: u32 = 1;
+    const TYPE: u32 = 2;
+    const TYPES: u32 = 3;
+    const FLAGS: u32 = 4;
+    /// What a return length holds when the service did not write one.
+    const UNTOUCHED: u32 = 0xEEEE_EEEE;
+    const NOTHING: Handle = Handle::from_u64(0x7_7774);
+
+    /// A buffer the size of the largest answer here, aligned as the
+    /// structures are.
+    #[repr(C, align(8))]
+    struct Buffer([u8; 16384]);
+
+    /// A query of `length` bytes into `buffer`: the status, and the
+    /// return length.
+    fn query(handle: Handle, class: u32, buffer: &mut Buffer, length: u32) -> (NTSTATUS, u32) {
+        let mut returned = UNTOUCHED;
+        // SAFETY: `length` is never more than the buffer holds, and the
+        // return length is on this stack.
+        let status = unsafe {
+            NtQueryObject(
+                handle,
+                class,
+                buffer.0.as_mut_ptr().cast::<c_void>(),
+                length,
+                &raw mut returned,
+            )
+        };
+        (status, returned)
+    }
+
+    fn word(buffer: &Buffer, at: usize) -> u32 {
+        u32::from_le_bytes([
+            buffer.0[at],
+            buffer.0[at + 1],
+            buffer.0[at + 2],
+            buffer.0[at + 3],
+        ])
+    }
+
+    fn half(buffer: &Buffer, at: usize) -> u16 {
+        u16::from_le_bytes([buffer.0[at], buffer.0[at + 1]])
+    }
+
+    /// Where the counted string at `at` says its characters are, as an
+    /// offset into the buffer.
+    fn text(buffer: &Buffer, at: usize) -> usize {
+        let mut address = [0u8; 8];
+        address.copy_from_slice(&buffer.0[at + 8..at + 16]);
+        (u64::from_le_bytes(address) as usize).wrapping_sub(buffer.0.as_ptr().addr())
+    }
+
+    fn expect(
+        what: &'static str,
+        got: (NTSTATUS, u32),
+        want: (NTSTATUS, u32),
+    ) -> Result<(), &'static str> {
+        if got == want { Ok(()) } else { Err(what) }
+    }
+
+    fn event(name: Option<&[u16]>) -> Result<Handle, &'static str> {
+        let string = name.map(|name| nk_ntabi::io::UNICODE_STRING {
+            Length: (name.len() * 2) as u16,
+            MaximumLength: (name.len() * 2) as u16,
+            Buffer: name.as_ptr().cast_mut(),
+        });
+        let attributes = string.as_ref().map(|string| OBJECT_ATTRIBUTES {
+            Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+            RootDirectory: core::ptr::null_mut(),
+            ObjectName: core::ptr::from_ref(string),
+            Attributes: 0,
+            SecurityDescriptor: core::ptr::null_mut(),
+            SecurityQualityOfService: core::ptr::null_mut(),
+        });
+        let mut handle = Handle::NULL;
+        // SAFETY: the handle is written to this stack; the attributes and
+        // the name they point to live until the call returns.
+        let status = unsafe {
+            NtCreateEvent(
+                &raw mut handle,
+                0x001F_0003,
+                attributes.as_ref().map_or(null(), core::ptr::from_ref),
+                0,
+                0,
+            )
+        };
+        if status == STATUS_SUCCESS {
+            Ok(handle)
+        } else {
+            Err("no event")
+        }
+    }
+
+    fn set_flags(handle: Handle, inherit: bool, protect: bool) -> NTSTATUS {
+        let flags = [u8::from(inherit), u8::from(protect)];
+        // SAFETY: two bytes on this stack.
+        unsafe { NtSetInformationObject(handle, FLAGS, flags.as_ptr().cast(), 2) }
+    }
+
+    pub(super) fn object() -> Result<(), &'static str> {
+        let mut buffer = alloc::boxed::Box::new(Buffer([0; 16384]));
+        let buffer = &mut *buffer;
+        let unnamed = event(None)?;
+        let name: alloc::vec::Vec<u16> = "\\KernelObjects\\nk-ob-query".encode_utf16().collect();
+        let named = event(Some(&name))?;
+        let verdict = (|| {
+            // The basic information is given to a buffer of its own size
+            // and to no other, and a refusal writes no return length.
+            for length in [0, 55, 57, 64] {
+                expect(
+                    "basic information, wrong length",
+                    query(unnamed, BASIC, buffer, length),
+                    (STATUS_INFO_LENGTH_MISMATCH, UNTOUCHED),
+                )?;
+            }
+            expect(
+                "basic information",
+                query(unnamed, BASIC, buffer, 56),
+                (STATUS_SUCCESS, 56),
+            )?;
+            // No attributes, the access asked for, one handle, the event
+            // type's charge (0 paged, 112 nonpaged), no name, the type's
+            // name in 116 bytes.
+            if (word(buffer, 0), word(buffer, 4), word(buffer, 8)) != (0, 0x001F_0003, 1)
+                || (word(buffer, 16), word(buffer, 20)) != (0, 112)
+                || (word(buffer, 36), word(buffer, 40)) != (0, 116)
+            {
+                return Err("an unnamed event's basic information is not Windows'");
+            }
+            if set_flags(unnamed, true, true) != STATUS_SUCCESS {
+                return Err("handle flags not set");
+            }
+            let _ = query(unnamed, BASIC, buffer, 56);
+            let both = word(buffer, 0);
+            if set_flags(unnamed, false, false) != STATUS_SUCCESS || both != 3 {
+                return Err("the basic information does not report the handle's attributes");
+            }
+            let _ = query(named, BASIC, buffer, 56);
+            if word(buffer, 36) != 16 + name.len() as u32 * 2 + 2 {
+                return Err("the basic information does not size the name");
+            }
+
+            // An object with no name: an empty string with no buffer, in
+            // the sixteen bytes of the string's header.
+            expect(
+                "no name, short",
+                query(unnamed, NAME, buffer, 15),
+                (STATUS_INFO_LENGTH_MISMATCH, 16),
+            )?;
+            buffer.0[..18].fill(0xEE);
+            expect(
+                "no name",
+                query(unnamed, NAME, buffer, 4096),
+                (STATUS_SUCCESS, 16),
+            )?;
+            if buffer.0[..16] != [0; 16] || buffer.0[16..18] != [0xEE; 2] {
+                return Err("an object with no name is not given an empty string");
+            }
+            // A name: header, characters, terminator; a buffer a byte
+            // short of that is a length mismatch that says how much.
+            let needed = 16 + name.len() as u32 * 2 + 2;
+            for length in [0, 16, needed - 1] {
+                expect(
+                    "name, short",
+                    query(named, NAME, buffer, length),
+                    (STATUS_INFO_LENGTH_MISMATCH, needed),
+                )?;
+            }
+            expect(
+                "name",
+                query(named, NAME, buffer, needed),
+                (STATUS_SUCCESS, needed),
+            )?;
+            let characters = (0..name.len()).map(|at| half(buffer, 16 + at * 2));
+            if usize::from(half(buffer, 0)) != name.len() * 2
+                || half(buffer, 2) != half(buffer, 0) + 2
+                || text(buffer, 0) != 16
+                || !characters.eq(name.iter().copied())
+            {
+                return Err("an object's name is not written as Windows writes it");
+            }
+
+            // The type: 104 bytes, then the name and its terminator,
+            // rounded up to eight.
+            for length in [0, 104, 116, 119] {
+                expect(
+                    "type, short",
+                    query(unnamed, TYPE, buffer, length),
+                    (STATUS_INFO_LENGTH_MISMATCH, 120),
+                )?;
+            }
+            expect(
+                "type",
+                query(unnamed, TYPE, buffer, 120),
+                (STATUS_SUCCESS, 120),
+            )?;
+            let index = u32::from(object::EVENT_TYPE.index());
+            if (half(buffer, 0), half(buffer, 2), text(buffer, 0)) != (10, 12, 104)
+                || buffer.0[104..116] != *b"E\0v\0e\0n\0t\0\0\0"
+                || word(buffer, 64) != 0x100
+                || [68, 72, 76, 80, 84].map(|at| word(buffer, at))
+                    != [
+                        0x0002_0001,
+                        0x0002_0002,
+                        0x0012_0000,
+                        0x001F_0003,
+                        0x001F_0003,
+                    ]
+                || word(buffer, 88) != index << 16
+                || [92, 96, 100].map(|at| word(buffer, at)) != [512, 0, 112]
+            {
+                return Err("the event type is not described as Windows describes it");
+            }
+            let mut described = [0u8; 120];
+            described.copy_from_slice(&buffer.0[..120]);
+
+            // Every type: asked of no object, so any handle value does.
+            // Four bytes get the count; fewer are told to bring eight.
+            expect(
+                "types, no room",
+                query(Handle::NULL, TYPES, buffer, 0),
+                (STATUS_INFO_LENGTH_MISMATCH, 8),
+            )?;
+            let (status, needed) = query(NOTHING, TYPES, buffer, 4);
+            let count = word(buffer, 0) as usize;
+            if status != STATUS_INFO_LENGTH_MISMATCH || count < 38 || needed as usize > 16384 {
+                return Err("the count of types is not given to four bytes");
+            }
+            expect(
+                "types, a byte short",
+                query(Handle::NULL, TYPES, buffer, needed - 1),
+                (STATUS_INFO_LENGTH_MISMATCH, needed),
+            )?;
+            expect(
+                "types",
+                query(unnamed, TYPES, buffer, needed),
+                (STATUS_SUCCESS, needed),
+            )?;
+            let (mut at, mut found) = (8, false);
+            for _ in 0..count {
+                if at + 104 > needed as usize || text(buffer, at) != at + 104 {
+                    return Err("a type in the list does not carry its name behind it");
+                }
+                if word(buffer, at + 88) >> 16 == index {
+                    // The same bytes as the type alone, but for where the
+                    // name's characters are.
+                    found = buffer.0[at..at + 8] == described[..8]
+                        && buffer.0[at + 16..at + 120] == described[16..];
+                }
+                at += 104 + usize::from(half(buffer, at + 2)).next_multiple_of(8);
+            }
+            if at != needed as usize || !found {
+                return Err(
+                    "the list of types does not end where it says, or lacks the event type",
+                );
+            }
+
+            // The handle's flags take two bytes or more; the handle is
+            // judged before the class, and an unknown class is refused.
+            expect(
+                "flags, short",
+                query(unnamed, FLAGS, buffer, 1),
+                (STATUS_INFO_LENGTH_MISMATCH, 2),
+            )?;
+            expect(
+                "flags",
+                query(unnamed, FLAGS, buffer, 3),
+                (STATUS_SUCCESS, 2),
+            )?;
+            for class in [5, 6, 7, 8, 100, u32::MAX] {
+                expect(
+                    "unknown class",
+                    query(unnamed, class, buffer, 4096),
+                    (STATUS_INVALID_INFO_CLASS, UNTOUCHED),
+                )?;
+            }
+            for class in [BASIC, NAME, TYPE, FLAGS, 99] {
+                expect(
+                    "no such handle",
+                    query(NOTHING, class, buffer, 0),
+                    (STATUS_INVALID_HANDLE, UNTOUCHED),
+                )?;
+            }
+            Ok(())
+        })();
+        let _ = NtClose(unnamed);
+        let _ = NtClose(named);
+        verdict
     }
 }

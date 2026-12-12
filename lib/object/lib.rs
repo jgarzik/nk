@@ -12,6 +12,7 @@
 //! [`header`] is how an object's header names its type.
 //! [`descriptors`] is the store of security descriptors: one counted
 //! copy of each.
+//! [`query`] is what `NtQueryObject` writes, as bytes.
 //!
 //! [`descriptors`] uses `unsafe`: it links and counts blocks the kernel
 //! allocated, reached by raw pointer. Nothing else in the crate does.
@@ -25,6 +26,7 @@ extern crate alloc;
 pub mod descriptors;
 pub mod handles;
 pub mod header;
+pub mod query;
 pub mod tree;
 
 /// How many symbolic links a lookup follows before giving up.
