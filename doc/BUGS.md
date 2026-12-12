@@ -414,14 +414,14 @@ for a flags buffer that is not there are untested. Start at
 the caller's process (`NtCreateDirectoryObject` does the same). A
 boundary descriptor's flags are not acted on: Windows refuses flags 2
 with `STATUS_ACCESS_VIOLATION`, for a reason not found, and NK makes
-the namespace. An integrity label in a descriptor is kept and compared
-and not judged against the caller's; only a low label made by a
-medium-integrity caller was measured. Whether Windows tells two
-descriptors apart by the order of their SIDs was not measured; NK does.
-The self-test calls the services from kernel mode, so nothing tests
-that a user-mode caller must hold every SID of the boundary it creates
-by (`STATUS_ACCESS_DENIED`) or `DELETE` on the handle it deletes by.
-Start at `kernel/object/private.rs`.
+the namespace. Where a descriptor is wrong in two ways at once (a SID
+twice and two names, say), NK reports the first in the order of the
+items; which Windows reports was not measured. A descriptor may be
+64 KiB, a limit of NK's own, and one that long made of small SIDs
+costs a comparison for every pair of them. `ob.private-namespace`
+calls the services from kernel mode and `user.hardening` creates from
+user mode, so nothing tests that a user-mode caller needs `DELETE` on
+the handle it deletes by. Start at `kernel/object/private.rs`.
 
 ### UI-language services answer for one fixed language
 

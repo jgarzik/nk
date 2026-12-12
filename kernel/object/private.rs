@@ -12,9 +12,7 @@
 //! What is not Windows': a descriptor's flags are not acted on (bit 0
 //! asks for the caller's app-container SID to be added, and NK runs no
 //! app containers; Windows refuses bit 1 with an access violation, for a
-//! reason not found), and an integrity label in a descriptor is kept and
-//! compared but not judged against the caller's. `OBJ_EXCLUSIVE` is
-//! refused, as for any directory.
+//! reason not found). `OBJ_EXCLUSIVE` is refused, as for any directory.
 
 #![deny(unsafe_code)]
 
@@ -32,8 +30,9 @@ use nk_object::handles::Attributes;
 
 /// The caller's boundary descriptor, read once and checked: its key,
 /// which is what names the namespace. With `holder`, the caller must
-/// also hold every SID in it, as Windows asks of whoever makes a
-/// namespace: `STATUS_ACCESS_DENIED` otherwise.
+/// also hold every SID in it and stand no lower than its integrity
+/// label, as Windows asks of whoever makes a namespace and of nobody
+/// who opens one: `STATUS_ACCESS_DENIED` otherwise.
 fn key(descriptor: UserCounted<'_, BoundarySpec>, holder: bool) -> Result<Vec<u8>, NTSTATUS> {
     let bytes = descriptor
         .capture_descriptor()?
@@ -41,6 +40,7 @@ fn key(descriptor: UserCounted<'_, BoundarySpec>, holder: bool) -> Result<Vec<u8
     let parsed = boundary::parse(&bytes).map_err(|error| match error {
         boundary::Error::Invalid => STATUS_INVALID_PARAMETER,
         boundary::Error::DuplicateName => STATUS_DUPLICATE_NAME,
+        boundary::Error::DuplicateLabel => STATUS_DUPLICATE_OBJECTID,
     })?;
     if holder {
         let token =
@@ -49,7 +49,11 @@ fn key(descriptor: UserCounted<'_, BoundarySpec>, holder: bool) -> Result<Vec<u8
             .items()
             .filter(|item| item.kind == Kind::Sid)
             .all(|item| crate::security::token_is_member(&token, item.data));
-        if !holds_all {
+        // A token with no label stands at the lowest level.
+        let above = parsed
+            .label_level()
+            .is_some_and(|level| level > token.integrity_level());
+        if !holds_all || above {
             return Err(STATUS_ACCESS_DENIED);
         }
     }

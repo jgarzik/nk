@@ -1,0 +1,8 @@
+# The key of a boundary descriptor keeps its items in the order the
+# descriptor has them, so the same SIDs in another order name another
+# private namespace.
+scenario: x86_64
+fails: ob.private-namespace
+file: lib/object/boundary.rs
+replace:         for item in self.in_key_order() {
+with:         for item in self.items() {

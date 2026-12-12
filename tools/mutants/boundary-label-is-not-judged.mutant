@@ -1,0 +1,8 @@
+# A caller makes a private namespace by a boundary whose integrity
+# label is above its own level: a low caller takes the place a higher
+# one would be found at.
+scenario: x86_64-user-hardening
+fails: scenario
+file: kernel/object/private.rs
+replace:             .is_some_and(|level| level > token.integrity_level());
+with:             .is_some_and(|level| level > u32::MAX);

@@ -13,8 +13,10 @@
 //! words, and its data. A name is UTF-16 with no terminator; a SID item
 //! may be longer than its SID.
 //!
+//! A descriptor holds at most one name and one label, and no SID twice.
+//!
 //! Two descriptors name the same namespace when their items are the
-//! same, in the same order: the same name to the letter and its case,
+//! same, in whatever order: the same name to the letter and its case,
 //! the same SIDs, the same label. The flags and anything after the last
 //! item take no part.
 
@@ -31,6 +33,8 @@ pub enum Error {
     Invalid,
     /// It has two names: `STATUS_DUPLICATE_NAME`.
     DuplicateName,
+    /// It has two integrity labels: `STATUS_DUPLICATE_OBJECTID`.
+    DuplicateLabel,
 }
 
 /// What an item is.
@@ -104,11 +108,26 @@ pub fn parse(bytes: &[u8]) -> Result<Boundary<'_>, Error> {
         return Err(Error::Invalid);
     }
     let mut rest = &bytes[HEADER..];
-    let mut named = false;
-    for _ in 0..count {
+    let (mut named, mut labelled) = (false, false);
+    for index in 0..count {
         let (item, step) = read_item(rest).ok_or(Error::Invalid)?;
-        if item.kind == Kind::Name && core::mem::replace(&mut named, true) {
-            return Err(Error::DuplicateName);
+        match item.kind {
+            Kind::Name if core::mem::replace(&mut named, true) => {
+                return Err(Error::DuplicateName);
+            }
+            Kind::Label if core::mem::replace(&mut labelled, true) => {
+                return Err(Error::DuplicateLabel);
+            }
+            Kind::Sid => {
+                let earlier = Boundary {
+                    items: &bytes[HEADER..],
+                    count: index,
+                };
+                if earlier.items().any(|other| other == item) {
+                    return Err(Error::Invalid);
+                }
+            }
+            Kind::Name | Kind::Label => {}
         }
         rest = &rest[step..];
     }
@@ -142,6 +161,41 @@ impl<'a> Boundary<'a> {
         })
     }
 
+    /// The integrity level the descriptor's label asks of whoever makes
+    /// the namespace: the last sub-authority of a SID of the mandatory
+    /// label authority (`S-1-16-...`), zero if it has none. `None` with
+    /// no label, or with a label whose SID is of another authority,
+    /// which Windows does not judge.
+    pub fn label_level(&self) -> Option<u32> {
+        const LABEL_AUTHORITY: [u8; 6] = [0, 0, 0, 0, 0, 16];
+        let label = self.items().find(|item| item.kind == Kind::Label)?.data;
+        if label.get(2..8)? != LABEL_AUTHORITY {
+            return None;
+        }
+        // A SID with no sub-authority ends in its authority.
+        if label.len() == 8 {
+            return Some(0);
+        }
+        word(label, label.len().checked_sub(4)?)
+    }
+
+    /// The items in the order the key has them, which is the same for
+    /// every order the descriptor may have them in: the name, the SIDs
+    /// from the least up as bytes, the label.
+    fn in_key_order(self) -> impl Iterator<Item = Item<'a>> + use<'a> {
+        let of = move |kind| self.items().filter(move |item| item.kind == kind);
+        let mut last: Option<&[u8]> = None;
+        // No SID is there twice, so each is found once.
+        let sids = core::iter::from_fn(move || {
+            let next = of(Kind::Sid)
+                .filter(|item| last.is_none_or(|last| item.data > last))
+                .min_by_key(|item| item.data)?;
+            last = Some(next.data);
+            Some(next)
+        });
+        of(Kind::Name).chain(sids).chain(of(Kind::Label))
+    }
+
     /// The size of the descriptor's key ([`Self::write_key`]).
     pub fn key_size(&self) -> usize {
         self.items()
@@ -155,7 +209,7 @@ impl<'a> Boundary<'a> {
     /// and the data, filled with zero to a multiple of eight.
     pub fn write_key(&self, out: &mut [u8]) {
         let mut at = 0;
-        for item in self.items() {
+        for item in self.in_key_order() {
             let length = u32::try_from(item.data.len()).unwrap_or(u32::MAX);
             out[at..at + 4].copy_from_slice(&(item.kind as u32).to_le_bytes());
             out[at + 4..at + 8].copy_from_slice(&length.to_le_bytes());
@@ -347,5 +401,126 @@ mod tests {
         let mut shorter = windows(NAME_ONLY);
         set(&mut shorter, 20, 0x1A);
         assert_ne!(key(&shorter), key(&windows(NAME_ONLY)));
+    }
+
+    /// The name, `S-1-1-0` and `S-1-16-4096` as a label, which Windows
+    /// built in this order and with the last two the other way round.
+    const SID_THEN_LABEL: &str = "0100000003000000580000000000000001000000        180000004e006b004f0072006400650072003200020000001800000001010000        0000000100000000000000000300000018000000010100000000001000100000        00000000";
+    const LABEL_THEN_SID: &str = "0100000003000000580000000000000001000000        180000004e006b004f0072006400650072003200030000001800000001010000        0000001000100000000000000200000018000000010100000000000100000000        00000000";
+    /// `S-1-5-32-544`.
+    const ADMINISTRATORS: [u8; 16] = [1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 0x20, 2, 0, 0];
+
+    /// A descriptor of `name` and then `items`, each a type and a SID.
+    fn made(name: &str, items: &[(u32, &[u8])]) -> Vec<u8> {
+        let mut bytes = alloc::vec![0u8; 16];
+        let mut item = |kind: u32, data: &[u8]| {
+            bytes.extend_from_slice(&kind.to_le_bytes());
+            bytes.extend_from_slice(&((8 + data.len().next_multiple_of(8)) as u32).to_le_bytes());
+            bytes.extend_from_slice(data);
+            bytes.resize(bytes.len().next_multiple_of(8), 0);
+        };
+        let text: Vec<u8> = name.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        item(1, &text);
+        for &(kind, sid) in items {
+            item(kind, sid);
+        }
+        let total = bytes.len() as u32;
+        set(&mut bytes, 0, 1);
+        set(&mut bytes, 4, 1 + items.len() as u32);
+        set(&mut bytes, 8, total);
+        bytes
+    }
+
+    #[test]
+    fn the_order_of_the_items_takes_no_part_in_the_key() {
+        // Windows opens by either what was made by the other.
+        assert_eq!(key(&windows(SID_THEN_LABEL)), key(&windows(LABEL_THEN_SID)));
+        let sids: [&[u8]; 3] = [
+            &EVERYONE,
+            &ADMINISTRATORS,
+            &[1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0],
+        ];
+        let one = made("Nk", &[(2, sids[0]), (2, sids[1]), (2, sids[2])]);
+        for other in [[2, 0, 1], [1, 2, 0], [2, 1, 0], [0, 2, 1]] {
+            let other = made("Nk", &other.map(|at| (2, sids[at])));
+            assert_eq!(key(&other), key(&one));
+        }
+        // One SID fewer, or another in its place, is another namespace.
+        assert_ne!(key(&made("Nk", &[(2, sids[0]), (2, sids[1])])), key(&one));
+        assert_ne!(
+            key(&made(
+                "Nk",
+                &[(2, sids[0]), (2, sids[1]), (2, &[1, 0, 0, 0, 0, 0, 0, 5])]
+            )),
+            key(&one)
+        );
+        // A SID is not the label of the same bytes.
+        assert_ne!(
+            key(&made("Nk", &[(2, sids[0]), (3, sids[1])])),
+            key(&made("Nk", &[(3, sids[0]), (2, sids[1])]))
+        );
+    }
+
+    #[test]
+    fn a_sid_twice_or_a_second_label_is_refused() {
+        let refused = |items: &[(u32, &[u8])]| parse(&made("Nk", items)).map(|_| ());
+        assert_eq!(refused(&[(2, &EVERYONE), (2, &ADMINISTRATORS)]), Ok(()));
+        // Windows: STATUS_INVALID_PARAMETER, next to each other or not.
+        assert_eq!(
+            refused(&[(2, &EVERYONE), (2, &EVERYONE)]),
+            Err(Error::Invalid)
+        );
+        assert_eq!(
+            refused(&[(2, &EVERYONE), (2, &ADMINISTRATORS), (2, &EVERYONE)]),
+            Err(Error::Invalid)
+        );
+        // A label may hold the SID a SID item holds.
+        assert_eq!(refused(&[(2, &EVERYONE), (3, &EVERYONE)]), Ok(()));
+        // Windows: STATUS_DUPLICATE_OBJECTID, whatever the two levels.
+        let (low, high) = (
+            [1, 1, 0, 0, 0, 0, 0, 16, 0, 16, 0, 0],
+            [1, 1, 0, 0, 0, 0, 0, 16, 0, 48, 0, 0],
+        );
+        assert_eq!(
+            refused(&[(3, &low), (3, &high)]),
+            Err(Error::DuplicateLabel)
+        );
+        assert_eq!(
+            refused(&[(3, &low), (2, &EVERYONE), (3, &low)]),
+            Err(Error::DuplicateLabel)
+        );
+    }
+
+    #[test]
+    fn the_level_of_a_label_is_its_last_number_under_authority_16() {
+        let level = |sid: &[u8]| parse(&made("Nk", &[(3, sid)])).unwrap().label_level();
+        // No label item at all.
+        assert_eq!(
+            parse(&windows(NAME_AND_EVERYONE)).unwrap().label_level(),
+            None
+        );
+        assert_eq!(
+            parse(&windows(NAME_AND_LOW_LABEL)).unwrap().label_level(),
+            Some(0x1000)
+        );
+        assert_eq!(level(&[1, 1, 0, 0, 0, 0, 0, 16, 1, 48, 0, 0]), Some(0x3001));
+        // S-1-16-4096-20000 is level 20000 and S-1-16-20000-4096 level
+        // 4096: Windows refuses the first to a caller at 12288 and
+        // takes the second.
+        assert_eq!(
+            level(&[1, 2, 0, 0, 0, 0, 0, 16, 0, 16, 0, 0, 0x20, 0x4E, 0, 0]),
+            Some(20000)
+        );
+        assert_eq!(
+            level(&[1, 2, 0, 0, 0, 0, 0, 16, 0x20, 0x4E, 0, 0, 0, 16, 0, 0]),
+            Some(4096)
+        );
+        // S-1-16 with no number is taken by Windows from any caller.
+        assert_eq!(level(&[1, 0, 0, 0, 0, 0, 0, 16]), Some(0));
+        // A SID of another authority in a label item is not judged:
+        // Windows takes S-1-5-20000 and S-1-1-20000 from a caller at
+        // 12288.
+        assert_eq!(level(&[1, 1, 0, 0, 0, 0, 0, 5, 0x20, 0x4E, 0, 0]), None);
+        assert_eq!(level(&[1, 1, 0, 0, 0, 0, 0, 1, 0x20, 0x4E, 0, 0]), None);
     }
 }

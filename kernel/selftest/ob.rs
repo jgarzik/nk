@@ -1958,14 +1958,17 @@ mod private_namespace {
     use nk_ntabi::io::UNICODE_STRING;
     use nk_ntabi::ob::{Handle, OBJECT_ATTRIBUTES};
     use nk_ntabi::status::{
-        NTSTATUS, STATUS_ACCESS_VIOLATION, STATUS_DUPLICATE_NAME, STATUS_INVALID_HANDLE,
-        STATUS_INVALID_PARAMETER, STATUS_OBJECT_NAME_COLLISION, STATUS_OBJECT_NAME_INVALID,
-        STATUS_OBJECT_PATH_NOT_FOUND, STATUS_OBJECT_TYPE_MISMATCH, STATUS_SUCCESS,
+        NTSTATUS, STATUS_ACCESS_VIOLATION, STATUS_DUPLICATE_NAME, STATUS_DUPLICATE_OBJECTID,
+        STATUS_INVALID_HANDLE, STATUS_INVALID_PARAMETER, STATUS_OBJECT_NAME_COLLISION,
+        STATUS_OBJECT_NAME_INVALID, STATUS_OBJECT_PATH_NOT_FOUND, STATUS_OBJECT_TYPE_MISMATCH,
+        STATUS_SUCCESS,
     };
 
     const ALL: u32 = 0x000F_000F;
     /// S-1-1-0, which every token holds.
     const EVERYONE: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0];
+    /// S-1-5-32-544.
+    const ADMINISTRATORS: [u8; 16] = [1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 0x20, 2, 0, 0];
 
     /// A boundary descriptor as `RtlCreateBoundaryDescriptor` and
     /// `RtlAddSIDToBoundaryDescriptor` build one: `name`, then each SID.
@@ -2125,7 +2128,7 @@ mod private_namespace {
                 boundary("NkBoundary", 0, &[]),
                 boundary("NkOther", 0, &[&EVERYONE]),
                 boundary("nkboundary", 0, &[&EVERYONE]),
-                boundary("NkBoundary", 0, &[&EVERYONE, &EVERYONE]),
+                boundary("NkBoundary", 0, &[&EVERYONE, &ADMINISTRATORS]),
             ] {
                 expect(
                     "open by another boundary",
@@ -2133,6 +2136,16 @@ mod private_namespace {
                     STATUS_OBJECT_PATH_NOT_FOUND,
                 )?;
             }
+            // The SIDs name it in whatever order they come.
+            let (status, ordered) = create(&boundary("NkOrder", 0, &[&EVERYONE, &ADMINISTRATORS]));
+            let other_way = opens(&boundary("NkOrder", 0, &[&ADMINISTRATORS, &EVERYONE]));
+            let _ = NtClose(ordered);
+            expect("create by two SIDs", status, STATUS_SUCCESS)?;
+            expect(
+                "open by the SIDs the other way round",
+                other_way,
+                STATUS_SUCCESS,
+            )?;
 
             // What is not a descriptor is refused, each in its way.
             let mut bad = named.clone();
@@ -2154,6 +2167,15 @@ mod private_namespace {
             two[4] = 2;
             two[8] = two.len() as u8;
             expect("two names", creates(&two), STATUS_DUPLICATE_NAME)?;
+            // No SID twice, and one integrity label at most: the two
+            // SID items, each 24 bytes after the 24 of the name's,
+            // become labels.
+            let mut twice = boundary("NkTwice!", 0, &[&EVERYONE, &EVERYONE]);
+            expect("a SID twice", creates(&twice), STATUS_INVALID_PARAMETER)?;
+            expect("a SID twice, open", opens(&twice), STATUS_INVALID_PARAMETER)?;
+            twice[40] = 3;
+            twice[64] = 3;
+            expect("two labels", creates(&twice), STATUS_DUPLICATE_OBJECTID)?;
             let mut handle = Handle::NULL;
             // SAFETY: the handle is written to this stack.
             let none = unsafe { NtCreatePrivateNamespace(&raw mut handle, ALL, null(), null()) };
