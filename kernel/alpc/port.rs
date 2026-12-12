@@ -98,6 +98,7 @@ pub(crate) fn connect_kernel_port(
             view_tx: None,
             client_section: None,
             server_check: ServerIdentityCheck::None,
+            from_driver: false,
         },
     )?;
     if let Some(outcome) = connected.outcome
@@ -305,6 +306,9 @@ pub(super) struct ConnectRequest<'a> {
     pub(super) client_section: Option<(ObRef<crate::memory::section::Section>, u64, usize)>,
     /// Optional server identity check (`RequiredServerSid` or `ServerSecurityRequirements`).
     pub(super) server_check: ServerIdentityCheck,
+    /// A driver asks through an ALPC service: the server sees
+    /// `LPC_KERNELMODE_MESSAGE` in the request's type.
+    pub(super) from_driver: bool,
 }
 
 /// Result of [`connect_core`] once the client port is created (and waited on
@@ -345,6 +349,7 @@ pub(super) fn connect_core(
         mut view_tx,
         client_section,
         server_check,
+        from_driver,
     } = req;
     if name.is_empty() {
         return Err(STATUS_OBJECT_NAME_INVALID);
@@ -416,6 +421,9 @@ pub(super) fn connect_core(
             &mut sender_slot,
         ) {
             Ok((cid, mid, wake)) => {
+                if from_driver {
+                    st.engine.mark_kernel_mode(conn_id, mid);
+                }
                 if let Some(sec_id) = pre_sec_id
                     && pending_client_sec.is_some()
                     && let Some(meta) = st.engine.port_meta_mut(cid)
@@ -592,6 +600,7 @@ fn connect_port_common<'s>(
             view_tx,
             client_section: None,
             server_check,
+            from_driver: !rq.is_user(),
         },
     )?;
 

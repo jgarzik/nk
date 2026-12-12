@@ -28,8 +28,8 @@ extern crate alloc;
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 use nk_ntabi::alpc::{
-    LPC_CANCELED, LPC_CONNECTION_REPLY, LPC_CONNECTION_REQUEST, LPC_DATAGRAM, LPC_PORT_CLOSED,
-    LPC_REPLY, LPC_REQUEST,
+    LPC_CANCELED, LPC_CONNECTION_REPLY, LPC_CONNECTION_REQUEST, LPC_DATAGRAM,
+    LPC_KERNELMODE_MESSAGE, LPC_PORT_CLOSED, LPC_REPLY, LPC_REQUEST,
 };
 
 /// Unique non-zero identifier for an ALPC port inside the [`Engine`].
@@ -375,6 +375,17 @@ impl<P: Default, S: Default, W, H, I: Clone, C: Clone> Engine<P, S, W, H, I, C> 
             && let Some(m) = p.inbox.iter_mut().rev().find(|m| m.id == id)
         {
             m.impersonation_level = level.min(3);
+        }
+    }
+
+    /// Mark a queued message as sent by a kernel-mode caller: its receiver
+    /// sees `LPC_KERNELMODE_MESSAGE` in the message's type, which is how a
+    /// Windows server tells a driver's request from a process's.
+    pub fn mark_kernel_mode(&mut self, port_id: PortId, id: MessageId) {
+        if let Some(p) = self.port_mut(port_id)
+            && let Some(m) = p.inbox.iter_mut().rev().find(|m| m.id == id)
+        {
+            m.msg_type |= LPC_KERNELMODE_MESSAGE;
         }
     }
 
@@ -1778,6 +1789,47 @@ mod tests {
     use alloc::vec;
 
     type TestEngine = Engine<(), (), usize>;
+
+    #[test]
+    fn a_marked_connection_request_reaches_the_server_as_the_kernels() {
+        let mut eng = TestEngine::new();
+        let conn = eng.create_connection_port(0, 4096).unwrap();
+        let ask = |eng: &mut TestEngine, pid| {
+            eng.begin_connect(
+                conn,
+                pid,
+                pid + 4,
+                Vec::new(),
+                None,
+                &mut None,
+                0,
+                4096,
+                SECURITY_IMPERSONATION,
+                &mut (),
+            )
+            .unwrap()
+        };
+        let (_, from_process, _) = ask(&mut eng, 100);
+        let (_, from_driver, _) = ask(&mut eng, 4);
+        eng.mark_kernel_mode(conn, from_driver);
+        // A message that is not on the port marks nothing.
+        eng.mark_kernel_mode(conn, MessageId(0xFFFF));
+
+        let first = eng.try_receive(conn).unwrap().unwrap();
+        assert_eq!(first.id, from_process);
+        assert_eq!(first.msg_type, LPC_CONNECTION_REQUEST);
+        let second = eng.try_receive(conn).unwrap().unwrap();
+        assert_eq!(second.id, from_driver);
+        assert_eq!(
+            second.msg_type,
+            LPC_CONNECTION_REQUEST | LPC_KERNELMODE_MESSAGE
+        );
+        // The mark does not hide the request from the accept that names it.
+        let (server, _) = eng
+            .accept_connect(conn, from_driver, true, 0, Vec::new(), None, 0, 4096)
+            .unwrap();
+        assert!(server.is_some());
+    }
 
     #[test]
     fn connect_accept_request_reply_and_disconnect_lifecycle() {

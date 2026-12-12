@@ -51,6 +51,7 @@ pub(super) static GROUP: Group = Group {
         "io.completion.timeout",
         "io.completion.wait",
         "io.alpc.receive-timeout",
+        "io.alpc.driver-connect",
         "tm.reg-tx.lifecycle",
         "po.info.capabilities",
         "etw.trace.control",
@@ -855,6 +856,7 @@ fn run(r: &mut Report, _: &BootInfo) {
     r.check("io.completion.timeout", io_completion_timeout);
     r.check("io.completion.wait", io_completion_wait);
     r.check("io.alpc.receive-timeout", alpc_receive_timeout);
+    r.check("io.alpc.driver-connect", alpc_driver_connect);
     r.check("tm.reg-tx.lifecycle", tm_reg_tx_lifecycle);
     r.check("po.info.capabilities", po_info_capabilities);
     r.check("etw.trace.control", etw_trace_control);
@@ -3337,6 +3339,110 @@ fn alpc_receive_timeout() -> Result<(), &'static str> {
     let _ = handle::close(port.as_u64());
     if received != STATUS_TIMEOUT {
         return Err("a receive on an empty port with no wait: not STATUS_TIMEOUT");
+    }
+    Ok(())
+}
+
+/// A connection that a driver asks for through `ZwAlpcConnectPort`
+/// reaches the server as a connection request with
+/// `LPC_KERNELMODE_MESSAGE` in its type: how a Windows server knows the
+/// kernel from a process and lets it by without the checks it makes of a
+/// process's token (`CoreMessaging.dll`'s registrar, asked by
+/// `win32kbase.sys`). A server that listens the older way, with
+/// `NtListenPort`, still takes it for a connection request.
+fn alpc_driver_connect() -> Result<(), &'static str> {
+    use crate::syscall::nt::{
+        NtAlpcConnectPort, NtAlpcCreatePort, NtAlpcSendWaitReceivePort, NtListenPort,
+    };
+    use nk_ntabi::alpc::{LPC_CONNECTION_REQUEST, LPC_KERNELMODE_MESSAGE, PORT_MESSAGE};
+    use nk_ntabi::io::UNICODE_STRING;
+    use nk_ntabi::ob::{Handle, OBJ_CASE_INSENSITIVE, OBJ_KERNEL_HANDLE, OBJECT_ATTRIBUTES};
+    use nk_ntabi::status::STATUS_SUCCESS;
+    let name: alloc::vec::Vec<u16> = "\\BaseNamedObjects\\NkDriverConnect"
+        .encode_utf16()
+        .collect();
+    let name = UNICODE_STRING {
+        Length: (name.len() * 2) as u16,
+        MaximumLength: (name.len() * 2) as u16,
+        Buffer: name.as_ptr().cast_mut(),
+    };
+    let attributes = OBJECT_ATTRIBUTES {
+        Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+        RootDirectory: core::ptr::null_mut(),
+        ObjectName: &raw const name,
+        Attributes: OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE,
+        SecurityDescriptor: core::ptr::null_mut(),
+        SecurityQualityOfService: core::ptr::null_mut(),
+    };
+    let mut server = Handle::NULL;
+    // SAFETY: the handle, the name and the attributes are on this stack.
+    if unsafe { NtAlpcCreatePort(&raw mut server, &raw const attributes, core::ptr::null()) }
+        != STATUS_SUCCESS
+    {
+        return Err("no port");
+    }
+    // Ask without waiting for the answer: the request stays on the
+    // server's port for this thread to receive.
+    let ask = || {
+        let mut client = Handle::NULL;
+        // SAFETY: the handle and the name are on this stack; nothing else is given.
+        let status = unsafe {
+            NtAlpcConnectPort(
+                &raw mut client,
+                &raw const name,
+                core::ptr::null(),
+                core::ptr::null(),
+                0,
+                core::ptr::null(),
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                core::ptr::null(),
+            )
+        };
+        (status, client)
+    };
+    let no_wait = 0i64;
+    let mut message = [0u64; 64];
+    let mut length = size_of_val(&message);
+    let (asked, first) = ask();
+    // SAFETY: the buffer, its length and the timeout are on this stack.
+    let received = unsafe {
+        NtAlpcSendWaitReceivePort(
+            server,
+            0,
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+            message.as_mut_ptr().cast(),
+            &raw mut length,
+            core::ptr::null_mut(),
+            &raw const no_wait,
+        )
+    };
+    // SAFETY: the buffer is larger than a header and aligned for one.
+    let by_receive = unsafe { message.as_ptr().cast::<PORT_MESSAGE>().read() }.Type;
+    let (asked_again, second) = ask();
+    message = [0u64; 64];
+    // SAFETY: the buffer holds the largest message of a port made with no attributes.
+    let listened = unsafe { NtListenPort(server, message.as_mut_ptr().cast()) };
+    // SAFETY: as above.
+    let by_listen = unsafe { message.as_ptr().cast::<PORT_MESSAGE>().read() }.Type;
+    for made in [first, second, server] {
+        if !made.is_null() {
+            let _ = handle::close(made.as_u64());
+        }
+    }
+    if [asked, received, asked_again, listened] != [STATUS_SUCCESS; 4] {
+        return Err("a driver's connection request was not made or not received");
+    }
+    for seen in [by_receive, by_listen] {
+        if seen & 0xFF != LPC_CONNECTION_REQUEST {
+            return Err("what the server received is not a connection request");
+        }
+        if seen & LPC_KERNELMODE_MESSAGE == 0 {
+            return Err("a driver's connection request is not marked as the kernel's");
+        }
     }
     Ok(())
 }

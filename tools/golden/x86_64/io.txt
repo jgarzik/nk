@@ -21,6 +21,7 @@ io.wmi.query-block ok
 io.completion.timeout ok
 io.completion.wait ok
 io.alpc.receive-timeout ok
+io.alpc.driver-connect ok
 io.pend-dpc ok
 io.pend-timer ok
 io.pend-work ok

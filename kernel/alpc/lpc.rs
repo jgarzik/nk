@@ -135,6 +135,7 @@ fn connect_port_inner(
                 Some(sid) => super::port::ServerIdentityCheck::Sid(sid),
                 None => super::port::ServerIdentityCheck::None,
             },
+            from_driver: false,
         },
     )?;
 
@@ -290,7 +291,9 @@ pub(crate) fn listen_port<'s>(
         };
         drop(msg.handle.take());
         drop(core::mem::take(&mut msg.extra_handles));
-        if msg.msg_type == nk_ntabi::alpc::LPC_CONNECTION_REQUEST {
+        // The low byte is the kind; a driver's request carries
+        // `LPC_KERNELMODE_MESSAGE` above it.
+        if msg.msg_type & 0xFF == nk_ntabi::alpc::LPC_CONNECTION_REQUEST {
             let port_max_total = port_max_message_total(port_id);
             write_port_message(
                 connection_request,

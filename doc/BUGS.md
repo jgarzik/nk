@@ -179,6 +179,16 @@ declared count for `ExInitializeFastResource`, `FsRtlHeatLogIo`,
 `TtmNotifyDeviceInput`. None is confirmed against a caller. A wrong count
 shifts every later argument, as it did for `ObWaitForMultipleObjects`.
 
+### Only a driver's connection request is marked as the kernel's
+
+`LPC_KERNELMODE_MESSAGE` is set in the type of a connection request made
+from kernel mode through `ZwAlpcConnectPort{,Ex}`. The messages a driver
+sends afterwards are not marked, and neither are the connections NK
+itself makes (`alpc::port::connect_kernel_port`) or a kernel-mode
+`ZwConnectPort`. Marking every kernel-mode connection request stops the
+installed Windows 10 boot just after `lsass.exe` starts; which server
+takes the mark badly is not known.
+
 ### An ALPC port's wait state is not Windows'
 
 On Windows a port made without `ALPC_PORFLG_WAITABLE_PORT` is always
