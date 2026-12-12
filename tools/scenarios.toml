@@ -2497,6 +2497,75 @@ paths = [
     "kernel/selftest/iommu.rs",
 ]
 
+# AMD-Vi (`IVRS`) on x86-64 q35 (`-device amd-iommu,intremap=on`): the same
+# three proofs as the Intel VT-d scenarios above, check for check.
+
+[x86_64-amdvi-hw]
+arch = "x86_64"
+tier = "gate"
+iommu = "amd"
+disk = "ahci"
+disk_expect = "unchanged"
+cmdline = "test=iommu.hw.active"
+paths = [
+    "lib/acpi/ivrs.rs",
+    "lib/hal/iommu.rs",
+    "lib/hal/x86.rs",
+    "lib/ntabi/dma.rs",
+    "kernel/arch/x86_64/amdvi.rs",
+    "kernel/arch/x86_64/iommu.rs",
+    "kernel/arch/x86_64/ioapic.rs",
+    "kernel/arch/x86_64/apic.rs",
+    "kernel/hal/iommu.rs",
+    "kernel/hal/interrupt.rs",
+    "kernel/hal/dma.rs",
+    "kernel/hal/sysinfo.rs",
+    "kernel/hal/platform.rs",
+    "kernel/selftest/iommu.rs",
+    "tools/boot_test.py",
+]
+
+[x86_64-amdvi]
+arch = "x86_64"
+tier = "gate"
+iommu = "amd"
+disk = "ahci"
+disk_image = "fat32-gpt"
+disk_expect = "fat-written"
+registry = ["storage", "volumes", "mount", "fat"]
+cmdline = "test=iommu.fat.active"
+paths = [
+    "lib/acpi/ivrs.rs",
+    "lib/hal/iommu.rs",
+    "lib/hal/x86.rs",
+    "lib/ntabi/dma.rs",
+    "kernel/arch/x86_64/amdvi.rs",
+    "kernel/arch/x86_64/iommu.rs",
+    "kernel/arch/x86_64/ioapic.rs",
+    "kernel/arch/x86_64/apic.rs",
+    "kernel/hal/iommu.rs",
+    "kernel/hal/interrupt.rs",
+    "kernel/hal/dma.rs",
+    "kernel/hal/sysinfo.rs",
+    "kernel/pnp/engine.rs",
+    "kernel/pnp/export.rs",
+    "kernel/pnp/node.rs",
+    "kernel/selftest/iommu.rs",
+]
+
+[x86_64-amdvi-off]
+arch = "x86_64"
+tier = "gate"
+iommu = "amd"
+cmdline = "test=iommu.off iommu=off"
+paths = [
+    "kernel/arch/x86_64/amdvi.rs",
+    "kernel/arch/x86_64/iommu.rs",
+    "kernel/hal/iommu.rs",
+    "kernel/hal/dma.rs",
+    "kernel/selftest/iommu.rs",
+]
+
 [aarch64-iommu]
 arch = "aarch64"
 tier = "gate"

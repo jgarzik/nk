@@ -1,14 +1,15 @@
 //! Architecture-independent Hardware IOMMU coordinator (`kernel/hal/iommu.rs`).
 //!
 //! 100% safe Rust (`#![forbid(unsafe_code)]`). Auto-enables strict per-device
-//! IOVA isolation whenever ACPI advertises `DMAR` (x86-64 Intel VT-d) or
-//! `IORT` (arm64 ARM SMMUv3), unless disabled with `iommu=off` on the kernel
-//! command line.
+//! IOVA isolation whenever ACPI advertises `DMAR` (x86-64 Intel VT-d), `IVRS`
+//! (x86-64 AMD-Vi) or `IORT` (arm64 ARM SMMUv3), unless disabled with
+//! `iommu=off` on the kernel command line.
 //!
 //! - Unattached PCI devices stay in hardware deny-all / abort state.
 //! - Each PCI BDF receives a refcounted default domain with a non-identity
 //!   IOVA window (`[2 GiB, 3.75 GiB)` for 32-bit+ devices) and any applicable
-//!   ACPI `DMAR` RMRR ranges identity-mapped and carved out of dynamic IOVAs.
+//!   firmware-reserved ranges (ACPI `DMAR` RMRR, `IVRS` IVMD) identity-mapped
+//!   and carved out of dynamic IOVAs.
 //! - Unmapping any buffer or scatter/gather transfer clears IOMMU PTEs and
 //!   performs a synchronous IOTLB invalidation before returning.
 
@@ -50,7 +51,8 @@ impl DomainId {
 }
 
 /// Hardware-recorded DMA or Interrupt Remapping fault event drained from VT-d
-/// `FRCD` or SMMUv3 EventQ.
+/// `FRCD`, the AMD-Vi event log or SMMUv3 EventQ. `reason` is the backend's
+/// own code: a VT-d fault reason, an AMD-Vi event code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct HwFault {
     pub unit: usize,
@@ -61,7 +63,7 @@ pub(crate) struct HwFault {
 }
 
 /// Live hardware Interrupt Remapping status snapshot (Intel VT-d `GSTS` + IRT
-/// accounting).
+/// accounting; AMD-Vi answers the same questions of its own registers).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(dead_code)]
 pub(crate) struct IrStatus {
@@ -74,7 +76,7 @@ pub(crate) struct IrStatus {
     pub ioapic_count: usize,
 }
 
-/// Firmware-declared reserved DMA memory region (ACPI `DMAR` RMRR).
+/// Firmware-declared reserved DMA memory region (ACPI `DMAR` RMRR, `IVRS` IVMD).
 #[derive(Debug, Clone)]
 pub(crate) struct ReservedRegion {
     pub segment: u16,
@@ -173,7 +175,7 @@ struct IommuState {
 /// `Rank::TableLeaf = 40` and strictly outer to `Rank::Pool = 100` / `Pfn = 120`).
 static IOMMU: SpinLock<Option<IommuState>> = SpinLock::new(Rank::Iommu, None);
 
-/// Probe firmware ACPI (`DMAR` / `IORT`) and initialize hardware IOMMU
+/// Probe firmware ACPI (`DMAR` / `IVRS` / `IORT`) and initialize hardware IOMMU
 /// translation unless `iommu=off` is set on the kernel command line.
 pub(crate) fn init(info: &BootInfo) {
     if info.option("iommu") == Some("off") {
@@ -195,7 +197,7 @@ pub(crate) fn init(info: &BootInfo) {
     });
     if ir_on {
         kprintln!(
-            "iommu: {backend} active ({units} unit(s), {rmrrs} reserved region(s); strict IOVA, IRTE active, CFI=0)"
+            "iommu: {backend} active ({units} unit(s), {rmrrs} reserved region(s); strict IOVA, interrupts remapped)"
         );
     } else {
         kprintln!(
@@ -849,6 +851,12 @@ pub(crate) fn ir_active() -> bool {
         .lock()
         .as_ref()
         .is_some_and(|s| crate::arch::iommu_ir_active(&s.hw))
+}
+
+/// The name of the hardware IOMMU in use, if one is.
+#[allow(dead_code)]
+pub(crate) fn backend_name() -> Option<&'static str> {
+    IOMMU.lock().as_ref().map(|s| s.hw.backend_name())
 }
 
 /// True if a remapped interrupt's message carries its handle

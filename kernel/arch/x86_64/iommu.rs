@@ -1,10 +1,10 @@
 //! The hardware IOMMU of an x86-64 machine: Intel VT-d where firmware
-//! gives an ACPI `DMAR`. The HAL's coordinator sees one [`HwIommu`],
-//! whichever backend it is.
+//! gives an ACPI `DMAR`, AMD-Vi where it gives an `IVRS`. The HAL's
+//! coordinator sees one [`HwIommu`], whichever it is.
 
 #![forbid(unsafe_code)]
 
-use super::vtd;
+use super::{amdvi, vtd};
 use crate::hal::iommu::{HwDomainId, HwFault, IrStatus, ReservedRegion};
 use crate::memory::Pa;
 use alloc::vec::Vec;
@@ -12,6 +12,7 @@ use nk_hal::iommu::{IommuMapError, PciBdf, vtd::SidVerify};
 
 pub(crate) enum HwIommu {
     Vtd(vtd::HwIommu),
+    AmdVi(amdvi::HwIommu),
 }
 
 /// Call the same method on whichever backend `$self` holds.
@@ -19,6 +20,7 @@ macro_rules! backend {
     ($self:expr, $hw:ident => $call:expr) => {
         match $self {
             HwIommu::Vtd($hw) => $call,
+            HwIommu::AmdVi($hw) => $call,
         }
     };
 }
@@ -26,7 +28,9 @@ macro_rules! backend {
 impl HwIommu {
     /// Start the IOMMU firmware describes, if it describes one.
     pub(crate) fn init() -> Option<Self> {
-        vtd::HwIommu::init().map(Self::Vtd)
+        vtd::HwIommu::init()
+            .map(Self::Vtd)
+            .or_else(|| amdvi::HwIommu::init().map(Self::AmdVi))
     }
 
     pub(crate) fn backend_name(&self) -> &'static str {
@@ -102,19 +106,21 @@ impl HwIommu {
 
     /// True if a remapped interrupt is requested by a message in a format
     /// of its own that carries the handle (VT-d's remappable format);
-    /// false if by the message an unremapped one would use.
+    /// false if by the message an unremapped one would use (AMD-Vi).
     pub(crate) fn ir_uses_remappable_format(&self) -> bool {
         match self {
             Self::Vtd(_) => true,
+            Self::AmdVi(hw) => hw.ir_uses_remappable_format(),
         }
     }
 
     /// Do whatever remapping an interrupt of `bdf` will need that takes
-    /// memory, ahead of the interrupt routing lock. VT-d has one table,
-    /// made when it started.
-    pub(crate) fn ir_prepare(&mut self, _bdf: PciBdf) {
+    /// memory, ahead of the interrupt routing lock. AMD-Vi gives the
+    /// device its table; VT-d has one table, made when it started.
+    pub(crate) fn ir_prepare(&mut self, bdf: PciBdf) {
         match self {
             Self::Vtd(_) => {}
+            Self::AmdVi(hw) => hw.ir_prepare(bdf),
         }
     }
 
@@ -151,6 +157,9 @@ impl HwIommu {
         backend!(self, hw => hw.ir_alloc_msi_block(bdf, first_vector, count, dest_apic_id))
     }
 
+    /// An entry with VT-d's choice of how the source is verified, for the
+    /// self-test of that verification. AMD-Vi has a table for each source
+    /// and nothing to choose: `None`.
     pub(crate) fn ir_alloc_raw_sid(
         &mut self,
         sid: u16,
@@ -158,14 +167,22 @@ impl HwIommu {
         vector: u8,
         dest_apic_id: u32,
     ) -> Option<u16> {
-        backend!(self, hw => hw.ir_alloc_raw_sid(sid, svt, vector, dest_apic_id))
+        match self {
+            Self::Vtd(hw) => hw.ir_alloc_raw_sid(sid, svt, vector, dest_apic_id),
+            Self::AmdVi(_) => None,
+        }
     }
 
     pub(crate) fn ir_free(&mut self, handle: u16) {
         backend!(self, hw => hw.ir_free(handle))
     }
 
+    /// A handle of VT-d's one table that names no entry, for the self-test
+    /// of that refusal. An AMD-Vi handle names no entry a message can: `None`.
     pub(crate) fn ir_find_unused_handle(&self) -> Option<u16> {
-        backend!(self, hw => hw.ir_find_unused_handle())
+        match self {
+            Self::Vtd(hw) => hw.ir_find_unused_handle(),
+            Self::AmdVi(_) => None,
+        }
     }
 }

@@ -1,0 +1,6 @@
+# Skipping AMD-Vi INVALIDATE_IOMMU_PAGES leaves stale translations cached in
+# the unit after unmap; the live stale-IOVA blocking proof must catch it.
+scenario: x86_64-amdvi-hw
+fails: iommu.hw.fault_block
+file: kernel/arch/x86_64/amdvi.rs
+remove:         let _ = self.submit(&[amdvi::cmd_invalidate_domain_pages(domain_id)]);

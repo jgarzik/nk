@@ -224,6 +224,13 @@ pub(crate) fn reserved_physical_ranges() -> ReservedPhysicalRanges {
             mmio.push((drhd.register_base, memory::PAGE_SIZE as u64));
         }
     }
+    if let Some(ivrs_bytes) = acpi_table(b"IVRS", None, None)
+        && let Some(ivrs) = nk_acpi::ivrs::parse_ivrs(&ivrs_bytes)
+    {
+        for unit in ivrs.units() {
+            mmio.push((unit.base_address, nk_hal::iommu::amdvi::MMIO_SIZE as u64));
+        }
+    }
     if let Some(iort_bytes) = acpi_table(b"IORT", None, None)
         && let Some(iort) = nk_acpi::iort::parse_iort(&iort_bytes)
     {

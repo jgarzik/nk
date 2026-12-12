@@ -1,5 +1,6 @@
 //! x86-64.
 
+mod amdvi;
 mod apic;
 mod atomic;
 pub(crate) mod bytes;
