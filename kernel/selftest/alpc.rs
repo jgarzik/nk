@@ -5,22 +5,35 @@
 //! made and the handles are the system process's.
 
 use crate::syscall::nt::{
-    NtAlpcCreatePort, NtAlpcSendWaitReceivePort, NtClose, NtWaitForSingleObject,
+    NtAlpcAcceptConnectPort, NtAlpcConnectPort, NtAlpcCreatePort, NtAlpcSendWaitReceivePort,
+    NtClose, NtWaitForSingleObject,
 };
 use crate::test::{Group, Report};
+use alloc::boxed::Box;
 use alloc::vec::Vec;
+use core::ffi::c_void;
 use core::ptr::{null, null_mut};
 use nk_bootinfo::BootInfo;
 use nk_ntabi::alpc::{
-    ALPC_MSGFLG_RELEASE_MESSAGE, ALPC_PORFLG_WAITABLE_PORT, ALPC_PORT_ATTRIBUTES, PORT_MESSAGE,
+    ALPC_MSGFLG_RELEASE_MESSAGE, ALPC_MSGFLG_SYNC_REQUEST, ALPC_PORFLG_WAITABLE_PORT,
+    ALPC_PORT_ATTRIBUTES, LPC_CONNECTION_REQUEST, LPC_REQUEST, PORT_MESSAGE,
 };
-use nk_ntabi::ob::Handle;
+use nk_ntabi::io::UNICODE_STRING;
+use nk_ntabi::ob::{Handle, OBJ_CASE_INSENSITIVE, OBJ_KERNEL_HANDLE, OBJECT_ATTRIBUTES};
 use nk_ntabi::se::SECURITY_QUALITY_OF_SERVICE;
-use nk_ntabi::status::{NTSTATUS, STATUS_SUCCESS, STATUS_TIMEOUT};
+use nk_ntabi::status::{
+    NTSTATUS, STATUS_MESSAGE_LOST, STATUS_OBJECT_NAME_NOT_FOUND, STATUS_PORT_DISCONNECTED,
+    STATUS_SUCCESS, STATUS_TIMEOUT,
+};
 use nk_ntabi::user::CLIENT_ID;
 
 static GROUP: Group = Group {
-    names: &["alpc.wait.plain", "alpc.wait.waitable"],
+    names: &[
+        "alpc.wait.plain",
+        "alpc.wait.waitable",
+        "alpc.close.pending-connect",
+        "alpc.close.pending-request",
+    ],
     run,
     manual: false,
 };
@@ -28,6 +41,8 @@ static GROUP: Group = Group {
 fn run(r: &mut Report, _: &BootInfo) {
     r.check("alpc.wait.plain", wait_plain);
     r.check("alpc.wait.waitable", wait_waitable);
+    r.check("alpc.close.pending-connect", pending_connect);
+    r.check("alpc.close.pending-request", pending_request);
 }
 
 /// This file's test groups, in the order they run.
@@ -35,6 +50,9 @@ pub(super) static GROUPS: &[&Group] = &[&GROUP];
 
 /// Bytes of data a test message carries.
 const DATA: usize = 8;
+/// Long enough for another thread to get to where it blocks, and for a
+/// thread that was let go to end; a test that needs it all has failed.
+static PATIENCE: i64 = -30_000_000;
 /// No wait at all.
 static NOW: i64 = 0;
 
@@ -64,6 +82,11 @@ impl Packet {
             data: [0x5a; 64],
         }
     }
+
+    /// The kind of message, without the flags beside it.
+    fn kind(&self) -> u16 {
+        self.head.Type & 0xff
+    }
 }
 
 fn expect(what: &'static str, got: NTSTATUS, want: NTSTATUS) -> Result<(), &'static str> {
@@ -86,6 +109,54 @@ impl Made {
         self.0.push(handle);
         handle
     }
+
+    /// Close one of the handles now.
+    fn close(&mut self, handle: Handle) -> NTSTATUS {
+        self.0.retain(|&kept| kept != handle);
+        NtClose(handle)
+    }
+}
+
+/// A port's name, as the services take it.
+struct Name {
+    text: Vec<u16>,
+}
+
+impl Name {
+    fn new(leaf: &str) -> Self {
+        let text = "\\BaseNamedObjects\\"
+            .encode_utf16()
+            .chain(leaf.encode_utf16())
+            .collect();
+        Self { text }
+    }
+
+    fn string(&self) -> UNICODE_STRING {
+        UNICODE_STRING {
+            Length: (self.text.len() * 2) as u16,
+            MaximumLength: (self.text.len() * 2) as u16,
+            Buffer: self.text.as_ptr().cast_mut(),
+        }
+    }
+}
+
+/// A connection port of that name.
+fn create(made: &mut Made, name: &Name) -> Result<Handle, &'static str> {
+    let string = name.string();
+    let attributes = OBJECT_ATTRIBUTES {
+        Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+        RootDirectory: null_mut(),
+        ObjectName: &raw const string,
+        Attributes: OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE,
+        SecurityDescriptor: null_mut(),
+        SecurityQualityOfService: null_mut(),
+    };
+    let mut port = Handle::NULL;
+    // SAFETY: the handle, the attributes and the name they point at are
+    // on this stack.
+    let status = unsafe { NtAlpcCreatePort(&raw mut port, &raw const attributes, null()) };
+    expect("no connection port", status, STATUS_SUCCESS)?;
+    Ok(made.keep(port))
 }
 
 /// A connection port without a name, with those port flags.
@@ -118,6 +189,30 @@ fn create_unnamed(made: &mut Made, flags: u32) -> Result<Handle, &'static str> {
 fn wait(port: Handle) -> NTSTATUS {
     // SAFETY: the time limit outlives the call.
     unsafe { NtWaitForSingleObject(port, 0, &raw const NOW) }
+}
+
+/// Connect to the port of that name and wait for the answer, no longer
+/// than `timeout`.
+fn connect(name: &Name, timeout: &i64) -> (NTSTATUS, Handle) {
+    let string = name.string();
+    let mut port = Handle::NULL;
+    // SAFETY: the handle, the name and the time limit outlive the call.
+    let status = unsafe {
+        NtAlpcConnectPort(
+            &raw mut port,
+            &raw const string,
+            null(),
+            null(),
+            ALPC_MSGFLG_SYNC_REQUEST,
+            null(),
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            timeout,
+        )
+    };
+    (status, port)
 }
 
 /// Send `packet` through `port`.
@@ -159,6 +254,183 @@ fn receive(port: Handle, timeout: &i64) -> (NTSTATUS, Packet) {
     (status, packet)
 }
 
+/// Accept the connection `request` asks `server` for.
+fn accept(made: &mut Made, server: Handle, request: &Packet) -> Result<Handle, &'static str> {
+    let mut port = Handle::NULL;
+    // SAFETY: the handle and the request outlive the call.
+    let status = unsafe {
+        NtAlpcAcceptConnectPort(
+            &raw mut port,
+            server,
+            0,
+            null(),
+            null(),
+            null_mut(),
+            &raw const request.head,
+            null_mut(),
+            1,
+        )
+    };
+    expect("the connection was not accepted", status, STATUS_SUCCESS)?;
+    Ok(made.keep(port))
+}
+
+/// What came of a thread's errand.
+#[derive(Clone, Copy)]
+struct Outcome {
+    status: NTSTATUS,
+    port: Handle,
+}
+
+/// What a thread of a test is to do, and what came of it.
+struct Errand {
+    /// The port to connect to.
+    name: Name,
+    /// The port a request goes through.
+    through: Handle,
+    outcome: Outcome,
+}
+
+impl Errand {
+    fn connect(leaf: &str) -> Self {
+        Self {
+            name: Name::new(leaf),
+            through: Handle::NULL,
+            outcome: Outcome {
+                status: STATUS_SUCCESS,
+                port: Handle::NULL,
+            },
+        }
+    }
+
+    fn request(through: Handle) -> Self {
+        Self {
+            through,
+            ..Self::connect("")
+        }
+    }
+}
+
+/// # Safety
+/// A system thread's start routine; `context` is the `Errand` of the
+/// thread's `Runner`, which nothing else touches until the thread has ended.
+unsafe extern "C" fn connects(context: *mut c_void) {
+    // SAFETY: `context` is this thread's `Errand`, and its alone for now.
+    let errand = unsafe { &mut *context.cast::<Errand>() };
+    let (status, port) = connect(&errand.name, &PATIENCE);
+    errand.outcome = Outcome { status, port };
+}
+
+/// # Safety
+/// As [`connects`].
+unsafe extern "C" fn requests(context: *mut c_void) {
+    // SAFETY: `context` is this thread's `Errand`, and its alone for now.
+    let errand = unsafe { &mut *context.cast::<Errand>() };
+    let mut request = Packet::new(DATA);
+    let mut reply = Packet::new(0);
+    let mut length = size_of::<Packet>();
+    // SAFETY: both messages, the length and the time limit outlive the call.
+    errand.outcome.status = unsafe {
+        NtAlpcSendWaitReceivePort(
+            errand.through,
+            ALPC_MSGFLG_SYNC_REQUEST,
+            &raw mut request.head,
+            null_mut(),
+            &raw mut reply.head,
+            &raw mut length,
+            null_mut(),
+            &raw const PATIENCE,
+        )
+    };
+}
+
+/// A thread on an errand. The errand is the thread's until the thread
+/// has ended; dropping the `Runner` waits for that and frees the errand.
+struct Runner {
+    thread: Handle,
+    errand: *mut Errand,
+}
+
+impl Runner {
+    fn start(
+        errand: Errand,
+        routine: unsafe extern "C" fn(*mut c_void),
+    ) -> Result<Self, &'static str> {
+        let errand = Box::into_raw(Box::new(errand));
+        let mut thread = null_mut();
+        // SAFETY: the handle is written to this stack; the routine takes an
+        // `Errand`, which stays allocated until the thread has ended.
+        let status = unsafe {
+            crate::process::PsCreateSystemThread(
+                &raw mut thread,
+                0x001F_FFFF,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                Some(routine),
+                errand.cast(),
+            )
+        };
+        if status != STATUS_SUCCESS {
+            // SAFETY: no thread was made, so the errand is still this
+            // function's alone.
+            drop(unsafe { Box::from_raw(errand) });
+            return Err("no thread for the errand");
+        }
+        Ok(Self {
+            thread: Handle::from_raw(thread),
+            errand,
+        })
+    }
+
+    /// What the thread's service returned, once the thread has ended.
+    fn end(self) -> (NTSTATUS, Handle) {
+        self.join();
+        // SAFETY: the thread has ended, so nothing writes the errand, which
+        // stays allocated until this `Runner` drops.
+        let outcome = unsafe { (*self.errand).outcome };
+        (outcome.status, outcome.port)
+    }
+
+    fn join(&self) {
+        // SAFETY: no time limit is given.
+        let _ = unsafe { NtWaitForSingleObject(self.thread, 0, null()) };
+    }
+}
+
+impl Drop for Runner {
+    fn drop(&mut self) {
+        self.join();
+        let _ = NtClose(self.thread);
+        // SAFETY: `start` allocated the errand, and the thread that used it
+        // has ended.
+        drop(unsafe { Box::from_raw(self.errand) });
+    }
+}
+
+/// A server's connection port, a client connected to it and the server's
+/// communication port for that client.
+struct Pair {
+    server: Handle,
+    client: Handle,
+    link: Handle,
+}
+
+fn pair(made: &mut Made, leaf: &str) -> Result<Pair, &'static str> {
+    let server = create(made, &Name::new(leaf))?;
+    let runner = Runner::start(Errand::connect(leaf), connects)?;
+    let (status, request) = receive(server, &PATIENCE);
+    expect("no connection request arrived", status, STATUS_SUCCESS)?;
+    let link = accept(made, server, &request)?;
+    let (status, client) = runner.end();
+    expect("the client was not connected", status, STATUS_SUCCESS)?;
+    Ok(Pair {
+        server,
+        client: made.keep(client),
+        link,
+    })
+}
+
 /// A port made without `ALPC_PORFLG_WAITABLE_PORT` is always signaled,
 /// with nothing queued and with a message queued.
 fn wait_plain() -> Result<(), &'static str> {
@@ -196,4 +468,73 @@ fn wait_waitable() -> Result<(), &'static str> {
     expect("a third count for two messages", wait(port), STATUS_TIMEOUT)?;
     let (status, _) = receive(port, &NOW);
     expect("the second message is not received", status, STATUS_SUCCESS)
+}
+
+/// A client waiting for its connection to be answered is let go when the
+/// server closes the port, told that its request is lost; the port's
+/// name went with the last handle.
+fn pending_connect() -> Result<(), &'static str> {
+    const LEAF: &str = "NkAlpcPendingConnect";
+    let mut made = Made(Vec::new());
+    let name = Name::new(LEAF);
+    let server = create(&mut made, &name)?;
+    let runner = Runner::start(Errand::connect(LEAF), connects)?;
+    let (status, request) = receive(server, &PATIENCE);
+    expect("no connection request arrived", status, STATUS_SUCCESS)?;
+    if request.kind() != LPC_CONNECTION_REQUEST {
+        return Err("what arrived is not a connection request");
+    }
+    expect("the port did not close", made.close(server), STATUS_SUCCESS)?;
+    let (status, port) = runner.end();
+    if status == STATUS_SUCCESS {
+        made.keep(port);
+    }
+    expect(
+        "the client waiting to connect was not told its request is lost",
+        status,
+        STATUS_MESSAGE_LOST,
+    )?;
+    let (status, port) = connect(&name, &NOW);
+    if status == STATUS_SUCCESS {
+        made.keep(port);
+    }
+    expect(
+        "the closed port still has its name",
+        status,
+        STATUS_OBJECT_NAME_NOT_FOUND,
+    )
+}
+
+/// A client waiting for a reply is let go when the server closes its end
+/// of the connection, told that its request is lost; what it sends
+/// afterwards finds the port disconnected.
+fn pending_request() -> Result<(), &'static str> {
+    let mut made = Made(Vec::new());
+    let pair = pair(&mut made, "NkAlpcPendingRequest")?;
+    let runner = Runner::start(Errand::request(pair.client), requests)?;
+    let (status, request) = receive(pair.server, &PATIENCE);
+    expect("no request arrived", status, STATUS_SUCCESS)?;
+    if request.kind() != LPC_REQUEST {
+        return Err("what arrived is not a request");
+    }
+    expect(
+        "the server's end did not close",
+        made.close(pair.link),
+        STATUS_SUCCESS,
+    )?;
+    let (status, _) = runner.end();
+    expect(
+        "the client waiting for a reply was not told its request is lost",
+        status,
+        STATUS_MESSAGE_LOST,
+    )?;
+    expect(
+        "a send to a server that has gone",
+        send(
+            pair.client,
+            ALPC_MSGFLG_RELEASE_MESSAGE,
+            &mut Packet::new(DATA),
+        ),
+        STATUS_PORT_DISCONNECTED,
+    )
 }

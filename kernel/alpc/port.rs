@@ -33,7 +33,7 @@ fn bind_port_body(port_id: PortId, obj: &ObRef<AlpcPort>) {
         let mut st = STATE.lock();
         let (state, witness) = st.split_mut();
         let weak = crate::object::object::Weak::new(obj, witness);
-        state.set_port_body(port_id, weak);
+        state.set_port_body(port_id, weak, obj.addr());
         state.engine.has_messages(port_id) || state.engine.is_disconnected(port_id)
     };
     if should_signal {
@@ -694,7 +694,8 @@ fn connect_port_common<'s>(
             Err(nk_ntabi::nt_err!(STATUS_PORT_CONNECTION_REFUSED))
         }
         Some(KernelReplyOutcome::Canceled) => Err(nk_ntabi::nt_err!(STATUS_CANCELLED)),
-        _ => Err(nk_ntabi::nt_err!(STATUS_PORT_DISCONNECTED)),
+        // The server closed the port with the request unanswered.
+        _ => Err(nk_ntabi::nt_err!(STATUS_MESSAGE_LOST)),
     }
 }
 
@@ -895,16 +896,7 @@ pub(crate) fn alpc_disconnect_port(
     _flags: u32,
 ) -> NtResult {
     let (_obj, port_id) = ref_port(rq, port_handle)?;
-    let wakes = {
-        let mut st = STATE.lock();
-        let ws = st.engine.disconnect(port_id);
-        ws.into_iter()
-            .map(|w| ReadyWake::prepare(&st, w))
-            .collect::<Vec<_>>()
-    };
-    for rw in wakes {
-        rw.fire();
-    }
+    super::disconnect_port(port_id);
     Ok(NtSuccess::SUCCESS)
 }
 

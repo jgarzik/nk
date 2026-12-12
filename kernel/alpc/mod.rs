@@ -294,6 +294,9 @@ pub(super) struct PortMeta {
     /// Lock-witnessed weak reference to the live `AlpcPort` body (`None` until
     /// `bind_port_body` attaches it, dropped when removed in `deleted`).
     pub(super) body: Option<object::Weak<AlpcPort, AlpcState>>,
+    /// Where that body is, for the close procedure, which is given the
+    /// address and nothing it may read; zero until the body is attached.
+    body_addr: usize,
     /// The engine's count of messages queued to the port, as it stood when
     /// a waitable port's semaphore was last released ([`AlpcPort::arrived`]).
     released: u32,
@@ -785,10 +788,24 @@ impl AlpcState {
         self.engine.port_meta(id)?.body.as_ref()
     }
 
-    pub(super) fn set_port_body(&mut self, id: PortId, body: object::Weak<AlpcPort, AlpcState>) {
+    pub(super) fn set_port_body(
+        &mut self,
+        id: PortId,
+        body: object::Weak<AlpcPort, AlpcState>,
+        addr: usize,
+    ) {
         if let Some(meta) = self.engine.port_meta_mut(id) {
             meta.body = Some(body);
+            meta.body_addr = addr;
         }
+    }
+
+    /// The port whose body is at `addr`.
+    fn port_at(&self, addr: usize) -> Option<PortId> {
+        self.engine
+            .ports_meta()
+            .find(|(_, meta)| meta.body_addr == addr)
+            .map(|(id, _)| id)
     }
 }
 
@@ -968,14 +985,55 @@ pub(super) fn alloc_port_object(
     Ok(held)
 }
 
-/// Register `ALPC_PORT_TYPE`'s delete procedure with the object manager.
+/// Register `ALPC_PORT_TYPE`'s close and delete procedures with the object
+/// manager.
 pub(crate) fn register_object_types() {
     // SAFETY: called once during single-threaded early boot before concurrent ALPC port creation.
     unsafe {
         object::Kind::<AlpcPort>::new().register(object::TypeProcedures {
+            close: Some(closing),
             delete: Some(deleted),
             ..Default::default()
         });
+    }
+}
+
+/// Disconnect port `port_id` and wake what that lets go, outside `STATE`.
+pub(super) fn disconnect_port(port_id: PortId) {
+    let wakes = {
+        let mut st = STATE.lock();
+        let ws = st.engine.disconnect(port_id);
+        ws.into_iter()
+            .map(|w| ReadyWake::prepare(&st, w))
+            .collect::<Vec<_>>()
+    };
+    for rw in wakes {
+        rw.fire();
+    }
+}
+
+/// `ALPC_PORT_TYPE` close procedure: a port is disconnected when its last
+/// handle closes, as on Windows, not when its last reference goes. A
+/// client waiting for the port to answer a connection or a request holds
+/// a reference to it, and so would keep a port whose server has exited
+/// alive, and wait for it for ever.
+///
+/// # Safety
+/// The object manager's call for a handle of an `AlpcPort` that is closing.
+/// `object` is only compared, never read: the port is the one `STATE`
+/// knows at that address.
+pub(crate) unsafe extern "C" fn closing(
+    _process: *mut c_void,
+    object: *mut c_void,
+    _process_handle_count: usize,
+    system_handle_count: usize,
+) {
+    if system_handle_count != 1 {
+        return;
+    }
+    let port = STATE.read().port_at(object.addr());
+    if let Some(port_id) = port {
+        disconnect_port(port_id);
     }
 }
 

@@ -530,8 +530,9 @@ pub(super) fn send_wait_receive_core<'s>(
         match outcome {
             Some(KernelReplyOutcome::Replied(msg)) => (msg, false),
             Some(KernelReplyOutcome::Canceled) => return Err(nk_ntabi::nt_err!(STATUS_CANCELLED)),
+            // The server closed its end with the request unanswered.
             Some(KernelReplyOutcome::Disconnected) | Some(_) => {
-                return Err(nk_ntabi::nt_err!(STATUS_PORT_DISCONNECTED));
+                return Err(nk_ntabi::nt_err!(STATUS_MESSAGE_LOST));
             }
             None => {
                 return NtSuccess::from_status(if wst != STATUS_SUCCESS {
