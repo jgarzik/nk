@@ -2689,35 +2689,44 @@ pub(crate) unsafe fn capture(sd: *const u8) -> Option<*mut u8> {
     unsafe { Copies::block(&Copies::of(sd)?.parts()).map(pool::PoolBlock::into_raw) }
 }
 
-/// `SeCaptureSecurityDescriptor`: give the caller a descriptor it can
-/// rely on. A kernel-mode caller's own descriptor already is one,
-/// unless a copy is insisted on (`force`); a copy is self-relative, in
-/// the pool, and the caller's to free.
+/// [`SeCaptureSecurityDescriptor`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-secapturesecuritydescriptor):
+/// give the caller a descriptor it can rely on. A user-mode requestor's is
+/// always copied, probed and read fault-safely; a kernel-mode caller's own
+/// descriptor already is one it can rely on, unless a copy is insisted on
+/// (`force`). A copy is self-relative, in the pool, and released with
+/// [`SeReleaseSecurityDescriptor`] under the same mode and `force`, which
+/// frees exactly what this routine copied.
 ///
 /// # Safety
-/// `sd` is null or points to a security descriptor; `captured` is
-/// writable.
+/// `sd` is null, or for a kernel-mode requestor points to a security
+/// descriptor; `captured` is writable.
 pub(crate) unsafe extern "C" fn SeCaptureSecurityDescriptor(
     sd: *mut c_void,
-    _requestor_mode: i8,
+    requestor_mode: i8,
     _pool_type: u32,
     force: u8,
     captured: *mut *mut c_void,
 ) -> NTSTATUS {
-    if sd.is_null() || force == 0 {
+    use crate::syscall::capture::{PreviousMode, Requestor};
+    let mode = PreviousMode::from_raw(requestor_mode);
+    if sd.is_null() || (matches!(mode, PreviousMode::Kernel) && force == 0) {
         // SAFETY: caller guarantees `captured` is writable.
         unsafe { captured.write_unaligned(sd) };
         return STATUS_SUCCESS;
     }
-    // SAFETY: caller guarantees non-null `sd` points to a readable security descriptor.
-    if !unsafe { known_revision(sd.cast()) } {
-        return STATUS_UNKNOWN_REVISION;
-    }
-    // SAFETY: caller guarantees non-null `sd` is a valid security descriptor.
-    match unsafe { capture(sd.cast()) } {
-        Some(copy) => {
+    // SAFETY: the mode is the caller's own statement of whose pointer `sd`
+    // is, which is what decides how far it is trusted.
+    let rq = unsafe { Requestor::from_mode(mode) };
+    // SAFETY: per the contract for a kernel-mode requestor; a user-mode
+    // requestor's pointer is probed and copied fault-safely.
+    let copies = match unsafe { capture_sd(sd, &rq) } {
+        Ok(copies) => copies,
+        Err(status) => return status,
+    };
+    match Copies::block(&copies.parts()) {
+        Some(block) => {
             // SAFETY: caller guarantees `captured` is writable.
-            unsafe { captured.write_unaligned(copy.cast()) };
+            unsafe { captured.write_unaligned(block.into_raw().cast()) };
             STATUS_SUCCESS
         }
         None => STATUS_INSUFFICIENT_RESOURCES,

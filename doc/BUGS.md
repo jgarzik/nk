@@ -94,16 +94,6 @@ fault injection for device registers.
 Seen while booting the installed image towards logon (ROADMAP phase 13).
 The scenario's judge does not reach these yet.
 
-### `SeCaptureSecurityDescriptor` hands a user-mode caller's pointer back
-
-With `ForceCapture` false the routine returns the caller's descriptor
-uncopied whatever `RequestorMode` is (`kernel/security/mod.rs`).
-`SeReleaseSecurityDescriptor` then frees it for a `UserMode` requestor, as
-it should, and the pool is asked to free a user address: `BAD_POOL_CALLER`
-from `win32kfull`'s window-station path (`NtUserCreateWindowStation`,
-reached from `SearchIndexer.exe`). A user-mode requestor's descriptor must
-always be captured.
-
 ### `CACHE_MANAGER` bugcheck 0x34: a private cache map that is not its file's
 
 Raised during the boot's service start-up. Not yet reduced to a cause.
