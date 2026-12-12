@@ -2,3 +2,4 @@ alpc.close.pending-connect ok
 alpc.close.pending-request ok
 alpc.wait.plain ok
 alpc.wait.waitable ok
+alpc.connect.requirements ok

@@ -41,6 +41,40 @@ fn bind_port_body(port_id: PortId, obj: &ObRef<AlpcPort>) {
     }
 }
 
+/// Under `trace=miss`, name the port whose server did not pass a client's
+/// check of it, the server, and what the client required: the SID, or
+/// each entry of the descriptor's DACL as type, mask and SID.
+fn trace_server_mismatch(name: &[u16], server: &AlpcPort, required: &ServerIdentityCheck) {
+    if !crate::debug::trace_miss() {
+        return;
+    }
+    let sid = |sid: &[u8]| nk_security::sddl::sid_string(sid).unwrap_or_default();
+    kprintln!(
+        "alpc-miss: pid={} connect(\"{}\") -> server pid {} user {} is not the server required:",
+        crate::process::process::current_pid(),
+        alloc::string::String::from_utf16_lossy(name),
+        server.owner_pid,
+        sid(server.owner_sid()),
+    );
+    match required {
+        ServerIdentityCheck::None => {}
+        ServerIdentityCheck::Sid(wanted) => kprintln!("alpc-miss:   sid {}", sid(wanted)),
+        ServerIdentityCheck::SecurityDescriptor(sd) => match sd.parts().present().dacl() {
+            None => kprintln!("alpc-miss:   no dacl"),
+            Some(dacl) => {
+                for ace in nk_security::acl::aces(dacl) {
+                    let (mask, who) = ace.basic().unwrap_or((0, &[]));
+                    kprintln!(
+                        "alpc-miss:   ace type {} mask {mask:#x} {}",
+                        ace.kind,
+                        sid(who)
+                    );
+                }
+            }
+        },
+    }
+}
+
 /// Common port creation path for `NtAlpcCreatePort` and legacy `NtCreatePort`.
 pub(super) fn create_port_with_params(
     rq: &Requestor<'_>,
@@ -376,11 +410,13 @@ pub(super) fn connect_core(
         ServerIdentityCheck::None => {}
         ServerIdentityCheck::Sid(req_sid) => {
             if conn_obj.owner_sid() != req_sid.as_slice() {
+                trace_server_mismatch(name, &conn_obj, &server_check);
                 return Err(nk_ntabi::status::STATUS_SERVER_SID_MISMATCH);
             }
         }
         ServerIdentityCheck::SecurityDescriptor(sd) => {
             if !conn_obj.satisfies_security_requirements(sd) {
+                trace_server_mismatch(name, &conn_obj, &server_check);
                 return Err(nk_ntabi::status::STATUS_SERVER_SID_MISMATCH);
             }
         }

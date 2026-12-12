@@ -33,6 +33,7 @@ static GROUP: Group = Group {
         "alpc.wait.waitable",
         "alpc.close.pending-connect",
         "alpc.close.pending-request",
+        "alpc.connect.requirements",
     ],
     run,
     manual: false,
@@ -43,6 +44,7 @@ fn run(r: &mut Report, _: &BootInfo) {
     r.check("alpc.wait.waitable", wait_waitable);
     r.check("alpc.close.pending-connect", pending_connect);
     r.check("alpc.close.pending-request", pending_request);
+    r.check("alpc.connect.requirements", requirements);
 }
 
 /// This file's test groups, in the order they run.
@@ -537,4 +539,66 @@ fn pending_request() -> Result<(), &'static str> {
         ),
         STATUS_PORT_DISCONNECTED,
     )
+}
+
+/// What a client's `ServerSecurityRequirements` ask of a server, as
+/// Windows 10 was measured to judge them: the descriptor's DACL has to
+/// grant the server's token the right to connect, whatever generic or
+/// specific right names it. The server here is the system's token at
+/// high integrity, as the measured server was.
+fn requirements() -> Result<(), &'static str> {
+    use nk_security::token::{SECURITY_MANDATORY_HIGH_RID, Token};
+    const MET: &[&str] = &[
+        "D:(A;;0x1;;;SY)",
+        "D:(A;;0x1;;;WD)",
+        "D:(A;;0x1;;;BA)",
+        "D:(A;;0x20001;;;SY)",
+        "D:(A;;0x1f0001;;;SY)",
+        "D:(A;;GA;;;SY)",
+        "D:(A;;GR;;;SY)",
+        "D:(A;;GW;;;SY)",
+        "D:(A;;0xffff;;;SY)",
+        "O:LSG:LSD:(A;;0x1;;;SY)",
+        "O:LSG:LS",
+        "O:SYG:LSD:(A;;0x1;;;S-1-3-4)",
+        "D:(A;;0x1;;;SY)S:(ML;;NW;;;LW)",
+        "D:(A;;0x1;;;SY)S:(ML;;NW;;;SI)",
+    ];
+    const UNMET: &[&str] = &[
+        "D:(A;;0x1;;;LS)",
+        "D:(A;;0x2;;;SY)",
+        "D:(A;;0x10000;;;SY)",
+        "D:(A;;0x20000;;;SY)",
+        "D:(A;;0x1f0000;;;SY)",
+        "D:(A;;GX;;;SY)",
+        "D:(A;;0xfffe;;;SY)",
+        "O:SYG:LSD:(A;;0x1;;;LS)",
+        "D:",
+        "O:LSG:LSD:",
+        "D:(D;;0x1;;;WD)(A;;0x1;;;SY)",
+        "D:(D;;0x1;;;BA)(A;;0x1;;;SY)",
+    ];
+    let judge = |sddl: &str| -> Result<bool, &'static str> {
+        let block = nk_security::sddl::parse(sddl).map_err(|_| {
+            kprintln!("alpc.connect.requirements: {sddl} does not parse");
+            "the SDDL does not parse"
+        })?;
+        let parts = nk_security::parse_relative(&block).ok_or("no descriptor")?;
+        let mut server = Token::system();
+        server.set_integrity_level(SECURITY_MANDATORY_HIGH_RID);
+        Ok(crate::alpc::server_meets(server, &parts))
+    };
+    for sddl in MET {
+        if !judge(sddl)? {
+            kprintln!("alpc.connect.requirements: {sddl} is not met");
+            return Err("requirements the server meets are refused");
+        }
+    }
+    for sddl in UNMET {
+        if judge(sddl)? {
+            kprintln!("alpc.connect.requirements: {sddl} is met");
+            return Err("requirements the server does not meet are accepted");
+        }
+    }
+    Ok(())
 }

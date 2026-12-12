@@ -1,0 +1,7 @@
+# A generic right in a client's ServerSecurityRequirements is not read as
+# an ALPC port's: a descriptor granting GENERIC_ALL is met by no server.
+scenario: x86_64
+fails: alpc.connect.requirements
+file: kernel/alpc/mod.rs
+replace:             let mapped = nk_security::access::map_generic(mask, mapping);
+with:             let mapped = mask;

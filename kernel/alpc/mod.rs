@@ -190,22 +190,79 @@ impl AlpcPort {
             .as_ref()
             .map(|t| t.snapshot())
             .unwrap_or_else(nk_security::token::Token::system);
-        let outcome = nk_security::access::access_check(&nk_security::access::Request {
-            token: &snap,
-            impersonation_level: None,
-            descriptor: &sd.parts(),
-            desired: PORT_CONNECT,
-            previously_granted: 0,
-            mapping: nk_security::access::GenericMapping {
-                read: 0x0002_0001,
-                write: 0x0001_0001,
-                execute: 0x0002_0000,
-                all: PORT_ALL_ACCESS,
-            },
-            kernel_mode: false,
-        });
-        outcome.status == nk_security::access::Status::Success
+        server_meets(snap, &sd.parts())
     }
+}
+
+/// Whether a server whose token is `server` meets a client's
+/// `ServerSecurityRequirements` (`NtAlpcConnectPortEx`): the descriptor's
+/// DACL has to grant the token `PORT_CONNECT`.
+///
+/// The descriptor is the client's own, not one an object was given, so its
+/// entries may still name generic rights; Windows 10 was measured to read
+/// them as an ALPC port's: an entry granting `GENERIC_READ`,
+/// `GENERIC_WRITE` or `GENERIC_ALL` is enough, one granting
+/// `GENERIC_EXECUTE` is not.
+pub(crate) fn server_meets(
+    server: nk_security::token::Token,
+    requirements: &nk_security::Parts<'_>,
+) -> bool {
+    const MAPPING: nk_security::access::GenericMapping = nk_security::access::GenericMapping {
+        read: 0x0002_0001,
+        write: 0x0001_0001,
+        execute: 0x0002_0000,
+        all: PORT_ALL_ACCESS,
+    };
+    let Ok(dacl) = requirements
+        .dacl()
+        .map(|dacl| mapped_acl(dacl, &MAPPING))
+        .transpose()
+    else {
+        return false;
+    };
+    let Ok(judged) = nk_security::Parts::try_from_slices(
+        requirements.control(),
+        requirements.owner(),
+        requirements.group(),
+        requirements.sacl(),
+        dacl.as_deref(),
+    ) else {
+        return false;
+    };
+    let outcome = nk_security::access::access_check(&nk_security::access::Request {
+        token: &server,
+        impersonation_level: None,
+        descriptor: &judged,
+        desired: PORT_CONNECT,
+        previously_granted: 0,
+        mapping: MAPPING,
+        kernel_mode: false,
+    });
+    outcome.status == nk_security::access::Status::Success
+}
+
+/// A copy of the access control list `acl` in which no allow or deny entry
+/// names a generic right: each is replaced by what `mapping` says it
+/// stands for.
+fn mapped_acl(
+    acl: &[u8],
+    mapping: &nk_security::access::GenericMapping,
+) -> Result<Vec<u8>, NTSTATUS> {
+    /// The mask's place in an entry, after the entry's four-byte header.
+    const MASK: core::ops::Range<usize> = 4..8;
+    let mut copy = crate::rt::try_clone_slice(acl)?;
+    // The entries follow the list's eight-byte header.
+    let mut at = size_of::<u64>();
+    for ace in nk_security::acl::aces(acl) {
+        if let Some((mask, _)) = ace.basic()
+            && let Some(slot) = copy.get_mut(at + MASK.start..at + MASK.end)
+        {
+            let mapped = nk_security::access::map_generic(mask, mapping);
+            slot.copy_from_slice(&mapped.to_le_bytes());
+        }
+        at += ace.bytes.len();
+    }
+    Ok(copy)
 }
 
 // `waited` is where a dispatcher object has to be, and aligned as one.
