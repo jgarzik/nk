@@ -43,6 +43,7 @@ pub(super) static GROUP: Group = Group {
         "ob.query-object",
         "ob.valid-access",
         "ob.private-namespace",
+        "ob.private-namespace.deferred",
         "ob.close-pseudo",
         "ob.set-information",
     ],
@@ -255,6 +256,10 @@ fn run(r: &mut Report, _: &BootInfo) {
     r.check("ob.query-object", query::object);
     r.check("ob.valid-access", valid_access::handles);
     r.check("ob.private-namespace", private_namespace::services);
+    r.check(
+        "ob.private-namespace.deferred",
+        private_namespace::closed_under_a_lock,
+    );
     r.check("ob.close-pseudo", handle_services::close_pseudo);
     r.check("ob.set-information", handle_services::set_information);
 }
@@ -1941,6 +1946,7 @@ mod valid_access {
 /// caller: that it hold every SID of the descriptor, and `DELETE` on the
 /// handle it deletes by.
 mod private_namespace {
+    use crate::executive::pushlock::{PassiveRank, PushLock};
     use crate::syscall::nt::{
         NtClose, NtCompareObjects, NtCreateDirectoryObject, NtCreateEvent,
         NtCreatePrivateNamespace, NtDeletePrivateNamespace, NtOpenEvent, NtOpenPrivateNamespace,
@@ -2275,6 +2281,39 @@ mod private_namespace {
         })();
         let _ = NtClose(first);
         verdict
+    }
+
+    /// A lock ranked above the namespace's. A close under it cannot
+    /// take the namespace's lock, and leaves the check of the object's
+    /// place in the namespace to a worker.
+    static ABOVE_THE_NAMESPACE: PushLock<()> = PushLock::ranked(PassiveRank::AlpcState, ());
+
+    /// The last handle of a private namespace closes where the
+    /// namespace's lock cannot be taken: the namespace still ends, and
+    /// its boundary is free again.
+    pub(super) fn closed_under_a_lock() -> Result<(), &'static str> {
+        let named = boundary("NkDeferred", 0, &[&EVERYONE]);
+        let (status, handle) = create(&named);
+        expect("create", status, STATUS_SUCCESS)?;
+        {
+            let _held = ABOVE_THE_NAMESPACE.lock();
+            let _ = NtClose(handle);
+        }
+        // A create that collides makes no handle, so it is the worker
+        // and nothing here that ends the namespace.
+        let pause: i64 = -20_000;
+        for _ in 0..500 {
+            if creates(&named) == STATUS_SUCCESS {
+                return Ok(());
+            }
+            // SAFETY: the interval is on this stack; the thread is at
+            // PASSIVE_LEVEL and holds no lock.
+            let _ = unsafe { crate::kcore::wait::KeDelayExecutionThread(0, 0, &raw const pause) };
+        }
+        // Left as it is, it would fail every later run of this test.
+        let (_, stuck) = open(&named);
+        let _ = NtClose(stuck);
+        Err("a private namespace whose last handle closed under a lock is still there")
     }
 }
 

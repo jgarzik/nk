@@ -1517,15 +1517,15 @@ fn create_directory_with_sd_inner(
     mode: crate::syscall::capture::PreviousMode,
 ) -> Result<(ObRef<object::DirectoryBody>, bool), NTSTATUS> {
     check_namespace_create(start, path, true, permanent, open_if, mode)?;
-    let created = if path.is_empty() {
-        object::create_in_place(object::InitValue(object::DirectoryBody::zeroed()))
-    } else {
-        object::create_named_in_place(
-            leaf(path),
-            object::InitValue(object::DirectoryBody::zeroed()),
-        )
-    }
-    .ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
+    // A directory made with no name has the room for one all the same,
+    // with no name in it. The check its last handle's close asks for,
+    // which ends a private namespace, waits in that room for a worker
+    // when the close cannot take the namespace's lock
+    // (`object::defer_name_check`).
+    let name = if path.is_empty() { &[] } else { leaf(path) };
+    let created =
+        object::create_named_in_place(name, object::InitValue(object::DirectoryBody::zeroed()))
+            .ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
     let body = created.as_ptr().cast::<u8>();
     if let Some(bytes) = sd {
         // SAFETY: `created` is a freshly created directory object not yet visible

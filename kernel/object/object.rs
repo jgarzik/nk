@@ -3886,11 +3886,10 @@ impl<T> ObRef<T> {
         let prev = unsafe { handle_count(self.body) }.fetch_sub(1, Ordering::AcqRel);
         let was = usize::try_from(prev).unwrap_or(0);
         // SAFETY: `self` owns a live OB reference to `self.body`.
+        // True of a directory made with no name too, which may be a
+        // private namespace's and ends with its last handle.
         let named = unsafe { has_name_info(self.body) };
-        // A directory with no name may be a private namespace's, which
-        // ends with its last handle: the namespace is asked.
-        let needs_check = was == 1 && (named || self.is(&DIRECTORY_TYPE));
-        (was, needs_check)
+        (was, was == 1 && named)
     }
 
     /// Run deferred temporary-object namespace cleanup on this live referenced object.
