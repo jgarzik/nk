@@ -21,6 +21,7 @@ pub(super) static GROUP: Group = Group {
         "ps.token",
         "ob.namespace.paths",
         "ps.silo",
+        "ps.job-server-silo",
         "ps.silo-monitor",
         "ps.silo-smp",
         "ob.namespace.links",
@@ -179,6 +180,7 @@ fn run(r: &mut Report, _: &BootInfo) {
         crate::process::process::token_test(),
     );
     counted(r, "ps.silo", "calls:", crate::process::silo::self_test());
+    r.check("ps.job-server-silo", job_server_silo);
     counted(
         r,
         "ps.silo-monitor",
@@ -641,6 +643,36 @@ fn next_process_test() -> Result<(), &'static str> {
     }
     if first_pid != Some(4) {
         return Err("the first process is not System");
+    }
+    Ok(())
+}
+
+/// `PsGetJobServerSilo`, called through the export as a driver calls it:
+/// it takes the job and where to put the silo, and answers with a status.
+/// No job is refused, with nothing written; so is an object that is not
+/// a job.
+fn job_server_silo() -> Result<(), &'static str> {
+    use nk_ntabi::status::{STATUS_INVALID_PARAMETER, STATUS_OBJECT_TYPE_MISMATCH};
+    type GetJobServerSilo = unsafe extern "C" fn(
+        *mut core::ffi::c_void,
+        *mut *mut core::ffi::c_void,
+    ) -> nk_ntabi::status::NTSTATUS;
+    let export = crate::export::resolve(b"ntoskrnl.exe", b"PsGetJobServerSilo")
+        .ok_or("PsGetJobServerSilo is not exported")?;
+    // SAFETY: the export's address, with the parameters ntddk.h gives it.
+    let get = unsafe { core::mem::transmute::<u64, GetJobServerSilo>(export) };
+    let untouched = core::ptr::dangling_mut::<core::ffi::c_void>();
+    let mut silo = untouched;
+    // SAFETY: no job, and a pointer to this stack.
+    if unsafe { get(core::ptr::null_mut(), &raw mut silo) } != STATUS_INVALID_PARAMETER
+        || silo != untouched
+    {
+        return Err("no job was taken for a job, or the caller's pointer was written");
+    }
+    let process = crate::process::process::system().cast();
+    // SAFETY: the System process, a live object that is not a job.
+    if unsafe { get(process, &raw mut silo) } != STATUS_OBJECT_TYPE_MISMATCH || silo != untouched {
+        return Err("a process was taken for a job");
     }
     Ok(())
 }

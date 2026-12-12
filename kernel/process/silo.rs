@@ -200,6 +200,11 @@ pub(crate) extern "C" fn PsGetSiloContainerId(silo: *mut c_void) -> *const [u8; 
 /// object. NK implements regular job objects without container silos, so every
 /// live job belongs to the host silo (`null`).
 ///
+/// It is also the export
+/// [`PsGetJobServerSilo`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-psgetjobserversilo),
+/// which has the same parameters and statuses: with no silos, a job's
+/// server silo is the host's too.
+///
 /// # Safety
 /// `job` is null or a live OB-managed object; `silo` is null or writable.
 pub(crate) unsafe extern "C" fn PsGetJobSilo(job: *mut c_void, silo: *mut *mut c_void) -> NTSTATUS {
@@ -216,12 +221,6 @@ pub(crate) unsafe extern "C" fn PsGetJobSilo(job: *mut c_void, silo: *mut *mut c
         unsafe { silo.write_unaligned(core::ptr::null_mut()) };
     }
     STATUS_SUCCESS
-}
-
-/// `PsGetJobServerSilo`: the server silo a job belongs to (always null = host
-/// silo).
-pub(crate) extern "C" fn PsGetJobServerSilo(_job: *mut c_void) -> *mut c_void {
-    core::ptr::null_mut()
 }
 
 /// Per-object key/value property store backing `Ps{Get,Set}{Thread,Job}Property`.
