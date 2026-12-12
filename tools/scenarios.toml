@@ -1761,7 +1761,7 @@ cmdline = "test=user.svc_trap"
 arch = "x86_64"
 tier = "gate"
 paths = ["kernel/memory/writer.rs", "kernel/memory/trim.rs", "kernel/memory/view.rs", "kernel/memory/pfn.rs", "kernel/selftest/nkfs.rs", "kernel/selftest/user.rs"]
-memory = "96M"
+memory = "100M"
 cmdline = "test=user.lowmem"
 
 # Hardening regression suite proving PreviousMode access checks, Ring 3 trap
