@@ -475,7 +475,22 @@ fn wait_waitable() -> Result<(), &'static str> {
     )?;
     expect("a third count for two messages", wait(port), STATUS_TIMEOUT)?;
     let (status, _) = receive(port, &NOW);
-    expect("the second message is not received", status, STATUS_SUCCESS)
+    expect("the second message is not received", status, STATUS_SUCCESS)?;
+
+    // A port made by `NtCreateWaitablePort` is such a port: with nothing
+    // queued a wait on it does not end at once.
+    let mut older = Handle::NULL;
+    // SAFETY: the handle is written to this stack; no name.
+    let created = unsafe {
+        crate::syscall::nt::NtCreateWaitablePort(&raw mut older, core::ptr::null(), 0, 0x100, 0)
+    };
+    expect("NtCreateWaitablePort", created, STATUS_SUCCESS)?;
+    made.0.push(older);
+    expect(
+        "an empty port of NtCreateWaitablePort is signaled",
+        wait(older),
+        STATUS_TIMEOUT,
+    )
 }
 
 /// A receive that finds the queue empty waits, unless the port announces

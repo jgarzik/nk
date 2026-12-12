@@ -195,11 +195,30 @@ pub(crate) fn create_port(
     max_message_length: u32,
     _max_pool_usage: u32,
 ) -> NtResult {
+    create_lpc_port(
+        rq,
+        port_handle,
+        object_attributes,
+        max_connection_info_length,
+        max_message_length,
+        0,
+    )
+}
+
+/// A port made the older way, with the port flags `flags`.
+fn create_lpc_port(
+    rq: &Requestor<'_>,
+    port_handle: UserOut<'_, Handle>,
+    object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
+    max_connection_info_length: u32,
+    max_message_length: u32,
+    flags: u32,
+) -> NtResult {
     let max_len = (usize::try_from(max_message_length).unwrap_or(256))
         .max(usize::try_from(max_connection_info_length).unwrap_or(0) + size_of::<PORT_MESSAGE>())
         .clamp(size_of::<PORT_MESSAGE>(), MAX_INLINE_MSG);
     let oa = object_attributes.capture_oa()?;
-    create_port_with_params(rq, port_handle, oa, 0, max_len)
+    create_port_with_params(rq, port_handle, oa, flags, max_len)
 }
 
 /// `NtRequestWaitReplyPort` (3 args): legacy synchronous LPC request/reply.
@@ -493,23 +512,24 @@ pub(crate) unsafe extern "C" fn LpcSendWaitReceivePort(
     }
 }
 
-/// `NtCreateWaitablePort`: create a waitable LPC/ALPC connection port
-/// (imported by `dwmredir.dll`; delegates to [`create_port`]).
+/// `NtCreateWaitablePort`: a port made the older way whose handle can be
+/// waited on, the semaphore of a port made with
+/// `ALPC_PORFLG_WAITABLE_PORT` (imported by `dwmredir.dll`).
 pub(crate) fn create_waitable_port(
     rq: &Requestor<'_>,
     port_handle: UserOut<'_, Handle>,
     object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
     max_connection_info_length: u32,
     max_message_length: u32,
-    max_pool_usage: u32,
+    _max_pool_usage: u32,
 ) -> NtResult {
-    create_port(
+    create_lpc_port(
         rq,
         port_handle,
         object_attributes,
         max_connection_info_length,
         max_message_length,
-        max_pool_usage,
+        nk_ntabi::alpc::ALPC_PORFLG_WAITABLE_PORT,
     )
 }
 

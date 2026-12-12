@@ -151,6 +151,16 @@ the boot's most frequent miss cannot be read off the log.
 `NtGetContextThread`; `NtPowerInformation` levels 12 and 16. Each returns its not-implemented status and is named in
 the boot's `trace=miss` output.
 
+## Cache manager
+
+### `CcAsyncCopyRead` completes on the caller's thread
+
+NK's `CcAsyncCopyRead` (`kernel/cache/copy.rs`) reads, calls the file
+system's completion routine on the calling thread and returns TRUE. On
+Windows the routine runs later, on a worker. Whether `ntfs.sys` holds
+anything across the call that its routine takes or frees has not been
+checked; if it does, the inline call deadlocks or uses freed context.
+
 ## ALPC and LPC
 
 What Windows does below was measured on Windows 10 19045 from user mode
@@ -316,8 +326,7 @@ context services is ignored.
 
 `NtRequestPort`, `NtReplyWaitReplyPort`, `NtImpersonateClientOfPort`,
 `NtQueryInformationPort` and `NtQueryPortInformationProcess` are not
-implemented. `NtCreateWaitablePort` makes a port that is not waitable; on
-Windows it is the semaphore a port with `ALPC_PORFLG_WAITABLE_PORT` is.
+implemented.
 `NtConnectPort` returns `STATUS_PORT_DISCONNECTED` when the server closes
 its port with the connection unanswered, where Windows returns
 `STATUS_PORT_CONNECTION_REFUSED`. `NtCompleteConnectPort` does nothing,
