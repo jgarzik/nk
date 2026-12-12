@@ -237,11 +237,22 @@ pub(crate) fn open_event(
     Ok(NtSuccess::SUCCESS)
 }
 
+/// What a wait on a handle to an object with no wait state of its own
+/// waits on. Windows gives every such type one event in common (the
+/// type's `DefaultObject`), which is always signaled: the wait is
+/// satisfied at once and takes nothing, and a wait for all that holds
+/// two such handles, of one type or two, holds one object twice.
+static DEFAULT_OBJECT: crate::kcore::StaticEvent = crate::kcore::StaticEvent::new();
+
 /// Return the dispatcher header pointer to wait on for an object of type `ty`:
 /// most waitable objects begin with `DISPATCHER_HEADER`; `FILE_OBJECT` waits on
 /// its embedded `FILE_OBJECT.Event` (matching Windows `IoFileObjectType.DefaultObject`).
 /// A completion port begins with the event that is signaled while a packet
 /// is queued: a wait on its handle is satisfied then and takes no packet.
+/// A transaction begins with the event its outcome sets. A section and a
+/// wait completion packet, which have no wait state, are waited on by
+/// [`DEFAULT_OBJECT`], as measured on Windows 10; a type Windows was not
+/// seen to wait on has no answer here.
 ///
 /// # Safety
 /// `body` must point to a live object of type `ty`.
@@ -251,6 +262,16 @@ pub(super) unsafe fn waitable_dispatcher(body: *mut u8, ty: &ObjectType) -> Opti
         return Some(unsafe {
             (&raw mut (*body.cast::<nk_ntabi::io::FILE_OBJECT>()).Event).cast()
         });
+    }
+    if [
+        &raw const object::SECTION_TYPE,
+        &raw const object::WAIT_COMPLETION_PACKET_TYPE,
+    ]
+    .iter()
+    .any(|&shared| core::ptr::eq(ty, shared))
+    {
+        let event = DEFAULT_OBJECT.get_or_init(crate::kcore::EventKind::Notification, true);
+        return Some(event.as_header_ptr().cast());
     }
     [
         &raw const object::EVENT_TYPE,
@@ -262,6 +283,7 @@ pub(super) unsafe fn waitable_dispatcher(body: *mut u8, ty: &ObjectType) -> Opti
         &raw const object::ALPC_PORT_TYPE,
         &raw const object::JOB_TYPE,
         &raw const object::IO_COMPLETION_TYPE,
+        &raw const object::TX_TYPE,
     ]
     .iter()
     .any(|&known| core::ptr::eq(ty, known))

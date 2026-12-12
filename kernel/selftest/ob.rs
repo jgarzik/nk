@@ -38,6 +38,7 @@ pub(super) static GROUP: Group = Group {
         "ob.wait-handles.all",
         "ob.wait-handles.abandoned",
         "ob.wait-handles.narrow",
+        "ob.wait-handles.types",
     ],
     run,
     manual: false,
@@ -243,6 +244,7 @@ fn run(r: &mut Report, _: &BootInfo) {
     r.check("ob.wait-handles.all", wait_handles::all);
     r.check("ob.wait-handles.abandoned", wait_handles::abandoned);
     r.check("ob.wait-handles.narrow", wait_handles::narrow);
+    r.check("ob.wait-handles.types", wait_handles::types);
 }
 
 /// Regression test, and
@@ -1258,6 +1260,122 @@ mod wait_handles {
             "one handle twice, all",
             narrow_wait(2, [low(set), low(set)].as_ptr(), ALL),
             STATUS_INVALID_PARAMETER_MIX,
+        )
+    }
+
+    /// Objects with no wait state of their own (a section, a wait
+    /// completion packet) are waited on through one event all such types
+    /// share, which is always signaled: the wait is satisfied at once, and
+    /// two of them in a wait for all are one object twice. A transaction
+    /// is signaled from its outcome on, and stays so.
+    pub(super) fn types() -> Result<(), &'static str> {
+        use crate::syscall::nt::{
+            NtCommitTransaction, NtCreateSection, NtCreateTransaction,
+            NtCreateWaitCompletionPacket, NtRollbackTransaction,
+        };
+        let mut made = Made(Vec::new());
+        let set = made.event(true, true);
+        let clear = made.event(true, false);
+        let mut section = || {
+            const PAGE_READWRITE: u32 = 4;
+            const SEC_COMMIT: u32 = 0x0800_0000;
+            let (mut handle, size) = (Handle::NULL, 4096i64);
+            // SAFETY: the handle and the size are on this stack.
+            let _ = unsafe {
+                NtCreateSection(
+                    &raw mut handle,
+                    0x001F_001F,
+                    null(),
+                    &raw const size,
+                    PAGE_READWRITE,
+                    SEC_COMMIT,
+                    Handle::NULL,
+                )
+            };
+            made.keep(handle)
+        };
+        let (first, second) = (section(), section());
+        let mut packet = Handle::NULL;
+        // SAFETY: the handle is written to this stack.
+        let _ = unsafe { NtCreateWaitCompletionPacket(&raw mut packet, 0x001F_0001, null()) };
+        let packet = made.keep(packet);
+        let mix = STATUS_INVALID_PARAMETER_MIX;
+        expect("a section", one(first), STATUS_SUCCESS)?;
+        expect("a section, again", one(first), STATUS_SUCCESS)?;
+        expect("a wait packet", one(packet), STATUS_SUCCESS)?;
+        expect(
+            "[clear, section, section], any",
+            several(&[clear, first, second], ANY),
+            1,
+        )?;
+        expect("[section, set], any", several(&[first, set], ANY), 0)?;
+        expect(
+            "[set, section], all",
+            several(&[set, first], ALL),
+            STATUS_SUCCESS,
+        )?;
+        expect(
+            "[section, clear], all",
+            several(&[first, clear], ALL),
+            STATUS_TIMEOUT,
+        )?;
+        expect(
+            "[section, section], all",
+            several(&[first, second], ALL),
+            mix,
+        )?;
+        expect(
+            "[section, packet], all",
+            several(&[first, packet], ALL),
+            mix,
+        )?;
+        expect(
+            "[section, packet, set], all",
+            several(&[first, packet, set], ALL),
+            mix,
+        )?;
+        let mut transaction = || {
+            let mut handle = Handle::NULL;
+            // SAFETY: the handle is written to this stack; nothing else is given.
+            let _ = unsafe {
+                NtCreateTransaction(
+                    &raw mut handle,
+                    0x001F_003F,
+                    null(),
+                    null(),
+                    Handle::NULL,
+                    0,
+                    0,
+                    0,
+                    null(),
+                    null(),
+                )
+            };
+            made.keep(handle)
+        };
+        let (committed, rolled_back) = (transaction(), transaction());
+        expect("a new transaction", one(committed), STATUS_TIMEOUT)?;
+        expect("commit", NtCommitTransaction(committed, 1), STATUS_SUCCESS)?;
+        expect("a committed transaction", one(committed), STATUS_SUCCESS)?;
+        expect(
+            "a committed transaction, again",
+            one(committed),
+            STATUS_SUCCESS,
+        )?;
+        expect(
+            "roll back",
+            NtRollbackTransaction(rolled_back, 1),
+            STATUS_SUCCESS,
+        )?;
+        expect(
+            "a transaction rolled back",
+            one(rolled_back),
+            STATUS_SUCCESS,
+        )?;
+        expect(
+            "[committed, rolled back], all",
+            several(&[committed, rolled_back], ALL),
+            STATUS_SUCCESS,
         )
     }
 }

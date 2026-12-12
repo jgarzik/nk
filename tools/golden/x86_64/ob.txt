@@ -19,6 +19,7 @@ ob.wait-handles.any ok
 ob.wait-handles.all ok
 ob.wait-handles.abandoned ok
 ob.wait-handles.narrow ok
+ob.wait-handles.types ok
 ob.current-thread ok
 ob.handle.open-close-race ok
 ob.signal-wait.full-sem ok

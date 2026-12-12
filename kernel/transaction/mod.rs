@@ -350,13 +350,19 @@ pub(super) struct RmInner {
 /// Body of a `TX_TYPE` (`\ObjectTypes\TmTx`) object.
 #[repr(C)]
 pub(crate) struct Transaction {
+    /// Set when the transaction reaches its outcome, committed or rolled
+    /// back, and stays set. First in the body: it is what a wait on a
+    /// handle to the transaction waits on
+    /// (`object::event::waitable_dispatcher`).
+    pub(super) done_event: object::Opaque<KEVENT>,
     pub(super) guid: GUID,
     tm: Option<object::ObRef<TransactionManager>>,
     pub(super) isolation_level: u32,
     pub(super) isolation_flags: u32,
-    pub(super) done_event: object::Opaque<KEVENT>,
     pub(super) state: SpinLock<TxInner>,
 }
+
+const _: () = assert!(core::mem::offset_of!(Transaction, done_event) == 0);
 
 // SAFETY: `TX_TYPE` bodies are `Transaction` initialized before publication.
 unsafe impl object::TypedBody for Transaction {
