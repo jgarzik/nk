@@ -114,11 +114,16 @@ another.
 ### `userinit.exe` never starts
 
 `LogonUI.exe` starts and stays up, and the logon sequence goes no further:
-no logon is made, so `userinit.exe` is never created. Start with
-`trace-image=logonui.exe` and `trace-image=lsass.exe`, and read the long
-waits. In `winlogon.exe` the state machine has passed
-`WLGeneric_DwmControl_Enter`, and a worker spends seconds in a local RPC
-call whose arguments name `GPClient`.
+no logon is made, so `userinit.exe` is never created. `winlogon.exe` is in
+`WLGeneric_DwmControl_Enter`, behind a lock held by its thread that waits
+in `WaitForInputIdle` for `dwm.exe`. `dwm.exe` never goes idle: its main
+thread and threads of `csrss.exe` and `winlogon.exe` wait for win32k's
+user lock, which a thread of `dwm.exe` owns and does not give up
+(`trace=lock`). That thread is in `ISM.dll`'s
+`OneCoreUAPInputHost::Initialize`; the last it did in user mode was
+return from a user-mode callback (`NtCallbackReturn`), so it is inside
+the win32k call that made the callback. What it waits for there is not
+known: start with the kernel side of that call.
 
 ### `PDC_WATCHDOG_TIMEOUT` (0x14F) some seven minutes into the boot
 

@@ -459,12 +459,46 @@ pub(in crate::executive) unsafe fn acquire(
                     owner_ref.boost_to_floor(my_prio);
                 }
                 // The releaser that sets the event has made this
-                // thread an owner first.
+                // thread an owner first. Under `trace=lock` the wait is
+                // taken five seconds at a time, and each five seconds
+                // that pass say who owns the resource then.
+                let patience = crate::debug::trace_lock().then_some(-LONG_WAIT);
                 // SAFETY: `event` was initialized above and stays on this frame until signaled.
-                unsafe { wait::wait(Some(event.cast()), None) };
+                while unsafe { wait::wait(Some(event.cast()), patience) } != STATUS_SUCCESS as u32 {
+                    // SAFETY: caller guarantees `resource` is an initialized `ERESOURCE`.
+                    let owner = unsafe { Locked::take(resource) }.read().owner.thread;
+                    long_wait(resource.addr(), how.is_none(), owner);
+                }
                 return true;
             }
         }
+    }
+}
+
+/// How long a thread waits for a resource before `trace=lock` says so:
+/// five seconds, in 100 ns units.
+const LONG_WAIT: i64 = 5 * 10_000_000;
+
+/// Write an `ex-wait:` line: the running thread has waited [`LONG_WAIT`]
+/// more for the resource at `resource`, and `owner` is the thread in the
+/// resource's first owner entry now, its exclusive owner if it has one.
+fn long_wait(resource: usize, exclusive: bool, owner: usize) {
+    let (pid, tid) = (
+        crate::process::process::current_pid(),
+        crate::process::process::current_tid(),
+    );
+    let access = if exclusive { "exclusive" } else { "shared" };
+    match crate::process::cid::try_reference_thread_by_body(owner) {
+        Some(thread) => {
+            let [owner_pid, owner_tid] = thread.cid();
+            kprintln!(
+                "ex-wait: pid={pid} tid={tid} resource={resource:#x} {access} owner pid={owner_pid} tid={owner_tid}"
+            );
+        }
+        // No thread: an owner pointer a driver set, or none in that entry.
+        None => kprintln!(
+            "ex-wait: pid={pid} tid={tid} resource={resource:#x} {access} owner={owner:#x}"
+        ),
     }
 }
 

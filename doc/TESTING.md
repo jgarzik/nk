@@ -91,6 +91,8 @@ A user-mode process that stops making progress fails nothing, so no miss names i
 
 A driver that stops the system over a service that failed names neither the service nor its status. `trace=zw` (`kernel/syscall/mod.rs`) writes a `zw-miss:` line for each `Zw*` service that a driver called and that returned a status `NT_SUCCESS` refuses (an error or a warning): the process it was called in, the service, the status.
 
+A thread stuck in a driver behind a lock names nobody. `trace=lock` (`kernel/executive/resource.rs`) writes an `ex-wait:` line for every five seconds a thread has waited for an executive resource: the waiter, the resource, the access it wants, and the process and thread that own the resource then.
+
 With `trace=miss`, an `NtAccessCheck` that does not succeed writes an `se-access:` line (`kernel/security/access.rs`), then who was refused and by what: `se-access-token:` with the client token's user and its groups with their attributes, and an `se-access-ace:` line for each entry of the DACL it was checked against.
 
 Harness knobs: `BOOT_TEST_TIMEOUT`, `QEMU_SMP`, `QEMU_MEM`, `NO_KVM=1`, `JOBS`, `KEEP=1`. Without `JOBS`, a tier's boots share the host's processors by the widest guest that fits the host, and a guest with more processors than the host has runs alone after the rest (`tier_passes` in `tools/boot_test.py`). Run a single scenario with `python3 tools/boot_test.py <scenario>`.

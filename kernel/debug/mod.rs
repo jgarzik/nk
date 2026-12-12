@@ -76,6 +76,9 @@ pub(crate) fn console_init(info: &BootInfo) {
     if traced("zw") {
         mask |= TRACE_FLAG_ZW;
     }
+    if traced("lock") {
+        mask |= TRACE_FLAG_LOCK;
+    }
     TRACE_MASK.store(mask, Ordering::Relaxed);
     if info.option("dbgprint") == Some("1") || traced("dbgprint") {
         crate::rtl::print::enable_debug_print_all();
@@ -97,8 +100,10 @@ pub(crate) fn dbgprint_user() -> bool {
 const TRACE_FLAG_MISS: u32 = 1 << 0;
 const TRACE_FLAG_TOKEN: u32 = 1 << 1;
 const TRACE_FLAG_ZW: u32 = 1 << 2;
+const TRACE_FLAG_LOCK: u32 = 1 << 3;
 
-/// Opt-in trace bitmask (`trace=miss`, `trace=token`, `trace=zw`).
+/// Opt-in trace bitmask (`trace=miss`, `trace=token`, `trace=zw`,
+/// `trace=lock`).
 // ATOMIC(stat): boot command-line trace diagnostic bitmask
 static TRACE_MASK: AtomicU32 = AtomicU32::new(0);
 
@@ -119,6 +124,13 @@ pub(crate) fn trace_token() -> bool {
 /// neither the call nor its status.
 pub(crate) fn trace_zw() -> bool {
     (TRACE_MASK.load(Ordering::Relaxed) & TRACE_FLAG_ZW) != 0
+}
+
+/// Whether a thread that waits long for an executive resource says who
+/// owns it (`trace=lock`): a thread stuck in a driver behind a lock names
+/// the thread to look at next.
+pub(crate) fn trace_lock() -> bool {
+    (TRACE_MASK.load(Ordering::Relaxed) & TRACE_FLAG_LOCK) != 0
 }
 
 /// The command line asked (`trace=svc`) for a line in the log for every
