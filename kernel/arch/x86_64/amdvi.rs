@@ -16,6 +16,11 @@
 //!   commands while starting is not used; one that stops completing them
 //!   later stops the machine, since NK frees and reuses what it told the
 //!   unit to forget.
+//! - Nothing a unit cached under firmware's tables outlives them: it is
+//!   told to forget everything when it starts, or, where it lacks that
+//!   command, each source's entry and interrupt table and the blocked
+//!   domain's translations then, and each other domain's translations
+//!   before the first entry names the domain.
 //! - A source's `DTE setting` is what every `IVHD` entry naming it lets
 //!   through (`nk_acpi::ivrs::dte_setting_for`).
 //! - `Coherent` is always set: NK writes tables through the processor's
@@ -59,6 +64,10 @@ use nk_hal::iommu::{
 
 /// Bounded poll iterations for a command to complete or a status bit to change.
 const POLL_LIMIT: u32 = 1_000_000;
+
+/// The domain number a blocked device table entry carries
+/// ([`amdvi::Dte::encode`] with no translation); no domain is given it.
+const BLOCKED_DOMAIN: u16 = 0;
 
 /// Commands sent ahead of one `COMPLETION_WAIT`: fewer than the command
 /// buffer holds, so the tail never reaches the head.
@@ -352,22 +361,34 @@ impl Unit {
         if self.invalidate_all {
             return self.submit(&[amdvi::cmd_invalidate_all()]);
         }
+        // Without that command: each source's entry and interrupt table,
+        // and the translations of the domain a blocked entry names. Those of
+        // any other domain go when a device is first put in it.
         let mut batch: Vec<Command> = Vec::new();
         if batch.try_reserve_exact(BATCH).is_err() {
             return false;
         }
-        for source in 0..self.device_entries {
-            if let Ok(source) = u16::try_from(source) {
-                batch.push(amdvi::cmd_invalidate_devtab_entry(source));
-            }
-            if batch.len() == BATCH || source + 1 == self.device_entries {
+        let stale = (0..self.device_entries)
+            .filter_map(|source| u16::try_from(source).ok())
+            .flat_map(|source| {
+                [
+                    amdvi::cmd_invalidate_devtab_entry(source),
+                    amdvi::cmd_invalidate_interrupt_table(source),
+                ]
+            })
+            .chain(core::iter::once(amdvi::cmd_invalidate_domain_pages(
+                BLOCKED_DOMAIN,
+            )));
+        for command in stale {
+            if batch.len() == BATCH {
                 if !self.submit(&batch) {
                     return false;
                 }
                 batch.clear();
             }
+            batch.push(command);
         }
-        true
+        self.submit(&batch)
     }
 
     /// Start the event log again after it overflowed, which stops it.
@@ -681,6 +702,10 @@ impl HwIommu {
         }
         self.detach_bdf(bdf);
         let unit = &mut self.units[unit_index];
+        // Before the entry names the domain: nothing this unit cached under
+        // the domain's number, under firmware's tables or an earlier
+        // domain's, may be there for the device to use.
+        unit.invalidate_domain(translation.1);
         unit.sources.entry(source).or_default().translation = Some(translation);
         unit.update_entry(source, amdvi::cmd_invalidate_domain_pages(translation.1));
         if let Some(dom) = self.domains.get_mut(&domain.0) {
