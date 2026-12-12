@@ -31,6 +31,12 @@ use nk_object::handles::{Attributes, HandleError, Handles, Mode};
 /// table, they name whichever thread uses them and its process.
 const CURRENT_THREAD: u64 = (-2i64).cast_unsigned();
 const CURRENT_PROCESS: u64 = (-1i64).cast_unsigned();
+
+/// Whether `handle` is one of the two values that stand for the caller's
+/// own process and thread instead of naming an entry in a handle table.
+pub(super) fn stands_for_caller(handle: u64) -> bool {
+    matches!(handle, CURRENT_PROCESS | CURRENT_THREAD)
+}
 /// What they are good for: everything (`THREAD_ALL_ACCESS`,
 /// `PROCESS_ALL_ACCESS`).
 const ALL_ACCESS: u32 = 0x001F_FFFF;

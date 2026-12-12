@@ -13,6 +13,10 @@ ob.security ok
 ob.security-store ok
 ob.security-store-smp ok
 ob.file-ext ok
+ob.wait-handles.parameters ok
+ob.wait-handles.any ok
+ob.wait-handles.all ok
+ob.wait-handles.abandoned ok
 ob.current-thread ok
 ob.handle.open-close-race ok
 ob.signal-wait.full-sem ok

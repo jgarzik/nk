@@ -1794,6 +1794,9 @@ pub(crate) unsafe extern "C" fn ObWaitForSingleObject(
 /// no kernel handle; `wait_type`, `wait_mode` (one byte), `alertable` (one
 /// byte) and `timeout` are what `KeWaitForMultipleObjects` is given. The
 /// handle array is the caller's own, in kernel memory, whatever the mode.
+/// The count, the kind of wait and the handles are judged as
+/// `NtWaitForMultipleObjects` judges them
+/// (`object::event::wait_on_handles`).
 ///
 /// # Safety
 /// `handles` points to `count` handles; `timeout` is null or readable.
@@ -1806,19 +1809,19 @@ pub(crate) unsafe extern "C" fn ObWaitForMultipleObjects(
     alertable: u8,
     timeout: *const i64,
 ) -> NTSTATUS {
-    const MAX_WAIT: usize = 64;
-    const SYNCHRONIZE: u32 = 0x0010_0000;
-    let n = count as usize;
-    if n == 0 || n > MAX_WAIT || wait_type > 1 || handles.is_null() {
-        return STATUS_INVALID_PARAMETER;
+    let (n, all) = match super::event::wait_shape(count, wait_type) {
+        Ok(shape) => shape,
+        Err(refused) => return refused.as_raw(),
+    };
+    let mut named = [nk_ntabi::ob::Handle::NULL; super::event::MAXIMUM_WAIT_HANDLES];
+    for (index, handle) in named.iter_mut().enumerate().take(n) {
+        // SAFETY: `handles` points to `count` handles, and `index < count`.
+        *handle = unsafe { handles.wrapping_add(index).read_unaligned() };
     }
-    let Ok(mut held) = crate::rt::try_vec_with_capacity::<ObRef>(n) else {
-        return STATUS_INSUFFICIENT_RESOURCES;
-    };
-    let Ok(mut ptrs) = crate::rt::try_vec_with_capacity::<*mut nk_ntabi::ke::DISPATCHER_HEADER>(n)
-    else {
-        return STATUS_INSUFFICIENT_RESOURCES;
-    };
+    let timeout = (!timeout.is_null()).then(|| {
+        // SAFETY: caller guarantees non-null `timeout` points to a readable `LARGE_INTEGER`.
+        unsafe { timeout.read_unaligned() }
+    });
     // SAFETY: the mode the caller, a driver, asks the handles to be looked
     // up in; nothing is read through the requestor but the handles.
     let rq = unsafe {
@@ -1826,41 +1829,17 @@ pub(crate) unsafe extern "C" fn ObWaitForMultipleObjects(
             crate::syscall::capture::PreviousMode::from_raw(access_mode),
         )
     };
-    for i in 0..n {
-        // SAFETY: `handles` points to `count` kernel-accessible handle values (`i < count`).
-        let h = unsafe { handles.wrapping_add(i).read_unaligned() };
-        let (obj, _) = match super::handle::reference_for(h.as_u64(), None, SYNCHRONIZE, &rq) {
-            Ok(found) => found,
-            Err(st) => return st,
-        };
-        let Some(disp) = super::event::waited_among(&obj, wait_type == 0) else {
-            return STATUS_INVALID_HANDLE;
-        };
-        if wait_type == 0 && ptrs.contains(&disp) {
-            return STATUS_INVALID_PARAMETER_2;
-        }
-        ptrs.push(disp);
-        held.push(obj);
+    match super::event::wait_on_handles(
+        &rq,
+        &named[..n],
+        all,
+        crate::syscall::capture::PreviousMode::from_raw(wait_mode),
+        alertable != 0,
+        timeout,
+    ) {
+        Ok(ended) => ended.as_raw(),
+        Err(refused) => refused.as_raw(),
     }
-    let mut blocks =
-        [const { core::mem::MaybeUninit::<nk_ntabi::ke::KWAIT_BLOCK>::zeroed() }; MAX_WAIT];
-    let timeout_val = (!timeout.is_null()).then(|| {
-        // SAFETY: caller guarantees non-null `timeout` points to a readable `LARGE_INTEGER`.
-        unsafe { timeout.read_unaligned() }
-    });
-    // SAFETY: `ptrs[..n]` are live dispatcher headers pinned by `held`; `blocks` is zero-initialized.
-    let st = unsafe {
-        crate::kcore::wait::wait_objects_as(
-            &ptrs,
-            wait_type == 0,
-            timeout_val,
-            blocks.as_mut_ptr().cast(),
-            crate::syscall::capture::PreviousMode::from_raw(wait_mode),
-            alertable != 0,
-        ) as i32
-    };
-    drop(held);
-    st
 }
 
 /// `ObDeleteCapturedInsertInfo`: free captured object-creation info (no-op).

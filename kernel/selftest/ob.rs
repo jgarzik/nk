@@ -33,6 +33,10 @@ pub(super) static GROUP: Group = Group {
         "ob.security-store",
         "ob.security-store-smp",
         "ob.file-ext",
+        "ob.wait-handles.parameters",
+        "ob.wait-handles.any",
+        "ob.wait-handles.all",
+        "ob.wait-handles.abandoned",
     ],
     run,
     manual: false,
@@ -233,6 +237,10 @@ fn run(r: &mut Report, _: &BootInfo) {
         crate::object::security::store_smp_test(),
     );
     r.check("ob.file-ext", file_ext_test);
+    r.check("ob.wait-handles.parameters", wait_handles::parameters);
+    r.check("ob.wait-handles.any", wait_handles::any);
+    r.check("ob.wait-handles.all", wait_handles::all);
+    r.check("ob.wait-handles.abandoned", wait_handles::abandoned);
 }
 
 /// Regression test, and
@@ -675,4 +683,496 @@ fn job_server_silo() -> Result<(), &'static str> {
         return Err("a process was taken for a job");
     }
     Ok(())
+}
+
+/// `NtWaitForMultipleObjects` against what Windows 10 19045 answers, each
+/// status measured from user mode on the test oracle. The dispatcher
+/// under it is proved by the `wait.*` tests and by `oracle.nkc-waitn`;
+/// this is the layer that turns handles into objects.
+mod wait_handles {
+    use super::{handle, object};
+    use crate::syscall::nt::{
+        NtClose, NtCreateEvent, NtCreateMutant, NtCreateSemaphore, NtDuplicateObject,
+        NtReleaseMutant, NtWaitForMultipleObjects, NtWaitForSingleObject,
+    };
+    use alloc::vec::Vec;
+    use core::ptr::{null, null_mut};
+    use nk_ntabi::ob::Handle;
+    use nk_ntabi::status::{
+        NTSTATUS, STATUS_ABANDONED_WAIT_0, STATUS_ACCESS_DENIED, STATUS_ACCESS_VIOLATION,
+        STATUS_INVALID_HANDLE, STATUS_INVALID_PARAMETER_1, STATUS_INVALID_PARAMETER_3,
+        STATUS_INVALID_PARAMETER_MIX, STATUS_MUTANT_NOT_OWNED, STATUS_SUCCESS, STATUS_TIMEOUT,
+    };
+
+    const ALL: u32 = 0;
+    const ANY: u32 = 1;
+    static NO_WAIT: i64 = 0;
+    /// Two seconds: long enough for a thread that has ended to be gone.
+    const SOON: i64 = -20_000_000;
+    /// A handle value that names nothing.
+    const NOTHING: Handle = Handle::from_u64(0x7_7774);
+    const CURRENT_PROCESS: Handle = Handle::from_u64(u64::MAX);
+    const CURRENT_THREAD: Handle = Handle::from_u64(u64::MAX - 1);
+
+    /// The handles a test made, closed when it ends.
+    struct Made(Vec<Handle>);
+
+    impl Drop for Made {
+        fn drop(&mut self) {
+            for &handle in &self.0 {
+                let _ = NtClose(handle);
+            }
+        }
+    }
+
+    impl Made {
+        fn keep(&mut self, handle: Handle) -> Handle {
+            self.0.push(handle);
+            handle
+        }
+
+        fn event(&mut self, manual: bool, set: bool) -> Handle {
+            let mut handle = Handle::NULL;
+            // SAFETY: the handle is written to this stack.
+            let _ = unsafe {
+                NtCreateEvent(
+                    &raw mut handle,
+                    0x001F_0003,
+                    null(),
+                    u32::from(!manual),
+                    u8::from(set),
+                )
+            };
+            self.keep(handle)
+        }
+
+        fn semaphore(&mut self, count: i32) -> Handle {
+            let mut handle = Handle::NULL;
+            // SAFETY: the handle is written to this stack.
+            let _ = unsafe { NtCreateSemaphore(&raw mut handle, 0x001F_0003, null(), count, 10) };
+            self.keep(handle)
+        }
+
+        fn mutant(&mut self, owned: bool) -> Handle {
+            let mut handle = Handle::NULL;
+            // SAFETY: the handle is written to this stack.
+            let _ =
+                unsafe { NtCreateMutant(&raw mut handle, 0x001F_0001, null(), u8::from(owned)) };
+            self.keep(handle)
+        }
+
+        /// A second handle to `handle`'s object, with the same access.
+        fn duplicate(&mut self, handle: Handle) -> Handle {
+            const DUPLICATE_SAME_ACCESS: u32 = 2;
+            let mut second = Handle::NULL;
+            // SAFETY: the handle is written to this stack.
+            let _ = unsafe {
+                NtDuplicateObject(
+                    CURRENT_PROCESS,
+                    handle,
+                    CURRENT_PROCESS,
+                    &raw mut second,
+                    0,
+                    0,
+                    DUPLICATE_SAME_ACCESS,
+                )
+            };
+            self.keep(second)
+        }
+
+        /// A notification event behind a handle that user mode may use
+        /// and that grants `access`.
+        fn user_event(&mut self, set: bool, access: u32) -> Result<Handle, &'static str> {
+            let event = object::create(&object::EVENT_TYPE, size_of::<nk_ntabi::ke::KEVENT>())
+                .ok_or("no event")?;
+            // SAFETY: `event` is a newly created `KEVENT`.
+            unsafe {
+                crate::kcore::wait::init_event_raw(
+                    event.cast(),
+                    crate::kcore::EventKind::Notification,
+                    set,
+                );
+            }
+            // SAFETY: `event` is a live `KEVENT` object.
+            let opened = unsafe {
+                handle::open_with(
+                    event,
+                    access,
+                    nk_object::handles::Attributes::default(),
+                    false,
+                )
+            };
+            // SAFETY: the handle has its own reference; this drops the creator's.
+            unsafe { object::dereference(event) };
+            let opened = opened.map_err(|_| "no handle to an event")?;
+            Ok(self.keep(Handle::from_u64(opened)))
+        }
+    }
+
+    fn one(handle: Handle) -> NTSTATUS {
+        // SAFETY: the time limit is a constant.
+        unsafe { NtWaitForSingleObject(handle, 0, &raw const NO_WAIT) }
+    }
+
+    fn several_until(handles: &[Handle], wait_type: u32, limit: &i64) -> NTSTATUS {
+        // SAFETY: the handles and the time limit are the caller's.
+        unsafe {
+            NtWaitForMultipleObjects(
+                handles.len() as u32,
+                handles.as_ptr().cast(),
+                wait_type,
+                0,
+                core::ptr::from_ref(limit),
+            )
+        }
+    }
+
+    fn several(handles: &[Handle], wait_type: u32) -> NTSTATUS {
+        several_until(handles, wait_type, &NO_WAIT)
+    }
+
+    /// `count` of `handles`, which may be more or fewer than there are.
+    fn counted(count: u32, handles: *const Handle, wait_type: u32) -> NTSTATUS {
+        // SAFETY: every caller passes a count the service must refuse, a
+        // null array it must refuse, or an array that long.
+        unsafe { NtWaitForMultipleObjects(count, handles.cast(), wait_type, 0, &raw const NO_WAIT) }
+    }
+
+    /// The wait `ObWaitForMultipleObjects` makes for a driver that
+    /// passes a user-mode caller's handles on.
+    fn for_user_mode(handles: &[Handle], wait_type: u32) -> NTSTATUS {
+        const USER_MODE: i8 = 1;
+        // SAFETY: the handles are the caller's; the time limit is a constant.
+        unsafe {
+            crate::object::object::ObWaitForMultipleObjects(
+                handles.len() as u32,
+                handles.as_ptr(),
+                USER_MODE,
+                wait_type,
+                USER_MODE,
+                0,
+                &raw const NO_WAIT,
+            )
+        }
+    }
+
+    fn release(mutant: Handle) -> NTSTATUS {
+        // SAFETY: the previous count is not asked for.
+        unsafe { NtReleaseMutant(mutant, null_mut()) }
+    }
+
+    fn expect(what: &'static str, got: NTSTATUS, want: NTSTATUS) -> Result<(), &'static str> {
+        if got == want { Ok(()) } else { Err(what) }
+    }
+
+    /// The count, the kind of wait and the handles are judged in that
+    /// order, each with its own status; the handles in the order given.
+    pub(super) fn parameters() -> Result<(), &'static str> {
+        let mut made = Made(Vec::new());
+        let set = made.event(true, true);
+        let many: Vec<Handle> = (0..65).map(|_| made.event(true, false)).collect();
+        let p = [set].as_ptr();
+        expect("count 0", counted(0, p, ANY), STATUS_INVALID_PARAMETER_1)?;
+        expect(
+            "count 0, no array",
+            counted(0, null(), ANY),
+            STATUS_INVALID_PARAMETER_1,
+        )?;
+        expect(
+            "count 65, any",
+            counted(65, many.as_ptr(), ANY),
+            STATUS_INVALID_PARAMETER_1,
+        )?;
+        expect(
+            "count 65, all",
+            counted(65, many.as_ptr(), ALL),
+            STATUS_INVALID_PARAMETER_1,
+        )?;
+        expect("count 64, any", several(&many[..64], ANY), STATUS_TIMEOUT)?;
+        expect("count 64, all", several(&many[..64], ALL), STATUS_TIMEOUT)?;
+        expect("kind 2", counted(1, p, 2), STATUS_INVALID_PARAMETER_3)?;
+        expect("kind 3", counted(1, p, 3), STATUS_INVALID_PARAMETER_3)?;
+        expect(
+            "kind -1",
+            counted(1, p, u32::MAX),
+            STATUS_INVALID_PARAMETER_3,
+        )?;
+        expect(
+            "kind 2, count 0",
+            counted(0, p, 2),
+            STATUS_INVALID_PARAMETER_1,
+        )?;
+        expect(
+            "kind 2, count 65",
+            counted(65, many.as_ptr(), 2),
+            STATUS_INVALID_PARAMETER_1,
+        )?;
+        expect(
+            "kind 2, no such handle",
+            several(&[NOTHING], 2),
+            STATUS_INVALID_PARAMETER_3,
+        )?;
+        expect("no array", counted(1, null(), ANY), STATUS_ACCESS_VIOLATION)?;
+        expect(
+            "no such handle, any",
+            several(&[set, NOTHING], ANY),
+            STATUS_INVALID_HANDLE,
+        )?;
+        expect(
+            "no such handle, all",
+            several(&[set, NOTHING], ALL),
+            STATUS_INVALID_HANDLE,
+        )?;
+        expect(
+            "null handle",
+            several(&[set, Handle::NULL], ANY),
+            STATUS_INVALID_HANDLE,
+        )?;
+        // What a handle grants is asked of user mode only, so these go
+        // the way a driver waits on a user-mode caller's handles, with
+        // handles user mode may use.
+        let set = made.user_event(true, 0x001F_0003)?;
+        let clear = made.user_event(false, 0x001F_0003)?;
+        let without_synchronize = made.user_event(true, 0x0002)?;
+        expect(
+            "no SYNCHRONIZE, any",
+            for_user_mode(&[set, without_synchronize], ANY),
+            STATUS_ACCESS_DENIED,
+        )?;
+        expect(
+            "no SYNCHRONIZE, all",
+            for_user_mode(&[set, without_synchronize], ALL),
+            STATUS_ACCESS_DENIED,
+        )?;
+        expect(
+            "no SYNCHRONIZE, then no such handle",
+            for_user_mode(&[without_synchronize, NOTHING], ANY),
+            STATUS_ACCESS_DENIED,
+        )?;
+        expect(
+            "no such handle, then no SYNCHRONIZE",
+            for_user_mode(&[NOTHING, without_synchronize], ANY),
+            STATUS_INVALID_HANDLE,
+        )?;
+        expect(
+            "user mode, with SYNCHRONIZE",
+            for_user_mode(&[clear, set], ANY),
+            1,
+        )?;
+        // The handles that stand for the caller's own process and thread
+        // are taken by a wait on one handle and by no wait on several.
+        expect("the process, alone", one(CURRENT_PROCESS), STATUS_TIMEOUT)?;
+        expect("the thread, alone", one(CURRENT_THREAD), STATUS_TIMEOUT)?;
+        expect(
+            "the process",
+            several(&[CURRENT_PROCESS], ANY),
+            STATUS_INVALID_HANDLE,
+        )?;
+        expect(
+            "the thread",
+            several(&[CURRENT_THREAD], ANY),
+            STATUS_INVALID_HANDLE,
+        )?;
+        expect(
+            "the process and an event, any",
+            several(&[CURRENT_PROCESS, set], ANY),
+            STATUS_INVALID_HANDLE,
+        )?;
+        expect(
+            "the process and an event, all",
+            several(&[CURRENT_PROCESS, set], ALL),
+            STATUS_INVALID_HANDLE,
+        )?;
+        // Time limits: a system time long past, and none.
+        expect(
+            "a time long past",
+            several_until(&[clear], ANY, &1),
+            STATUS_TIMEOUT,
+        )?;
+        expect(
+            "a time long past, set",
+            several_until(&[set], ANY, &1),
+            STATUS_SUCCESS,
+        )?;
+        // SAFETY: one handle on this stack and no time limit; the event is set.
+        let unlimited =
+            unsafe { NtWaitForMultipleObjects(1, [set].as_ptr().cast(), ANY, 0, null()) };
+        expect("no time limit, set", unlimited, STATUS_SUCCESS)
+    }
+
+    /// A wait for any reports the first handle whose object is signaled
+    /// and takes that object only.
+    pub(super) fn any() -> Result<(), &'static str> {
+        let mut made = Made(Vec::new());
+        let set = made.event(true, true);
+        let clear = made.event(true, false);
+        let many: Vec<Handle> = (0..64).map(|i| made.event(true, i == 63)).collect();
+        expect("the last of 64", several(&many, ANY), 63)?;
+        let (a, b, c) = (
+            made.event(false, false),
+            made.event(false, true),
+            made.event(false, true),
+        );
+        expect("[clear, set, set]", several(&[a, b, c], ANY), 1)?;
+        expect("the one reported was taken", one(b), STATUS_TIMEOUT)?;
+        expect("the later one was not", one(c), STATUS_SUCCESS)?;
+        let twice = made.event(false, true);
+        expect("one handle twice", several(&[twice, twice], ANY), 0)?;
+        expect("taken once", one(twice), STATUS_TIMEOUT)?;
+        let second = made.duplicate(set);
+        expect("two handles, one object", several(&[set, second], ANY), 0)?;
+        let left = made.event(false, true);
+        expect("[manual, auto]", several(&[set, left], ANY), 0)?;
+        expect("the auto one left", one(left), STATUS_SUCCESS)?;
+        let two = made.semaphore(2);
+        expect("a semaphore of two, once", several(&[clear, two], ANY), 1)?;
+        expect("a semaphore of two, twice", several(&[clear, two], ANY), 1)?;
+        expect(
+            "a semaphore of two, no more",
+            several(&[clear, two], ANY),
+            STATUS_TIMEOUT,
+        )?;
+        let mine = made.mutant(true);
+        expect("a mutant the caller owns", several(&[clear, mine], ANY), 1)?;
+        expect("released once", release(mine), STATUS_SUCCESS)?;
+        expect("released twice", release(mine), STATUS_SUCCESS)?;
+        expect("released no more", release(mine), STATUS_MUTANT_NOT_OWNED)
+    }
+
+    /// A wait for all takes every object or none, and refuses to be given
+    /// one object twice, by one handle or two, once every handle has been
+    /// found to name an object.
+    pub(super) fn all() -> Result<(), &'static str> {
+        let mut made = Made(Vec::new());
+        let set = made.event(true, true);
+        let clear = made.event(true, false);
+        let (f, g) = (made.event(false, true), made.event(false, false));
+        expect("[set, clear]", several(&[f, g], ALL), STATUS_TIMEOUT)?;
+        expect("the set one was left", one(f), STATUS_SUCCESS)?;
+        let (h, i) = (made.event(false, true), made.event(false, true));
+        expect("[set, set]", several(&[h, i], ALL), STATUS_SUCCESS)?;
+        expect("the first was taken", one(h), STATUS_TIMEOUT)?;
+        expect("the second was taken", one(i), STATUS_TIMEOUT)?;
+        expect("[set]", several(&[set], ALL), STATUS_SUCCESS)?;
+        expect("[clear]", several(&[clear], ALL), STATUS_TIMEOUT)?;
+        let second = made.duplicate(set);
+        let mix = STATUS_INVALID_PARAMETER_MIX;
+        expect("one handle twice", several(&[set, set], ALL), mix)?;
+        expect("one clear handle twice", several(&[clear, clear], ALL), mix)?;
+        expect("two handles, one object", several(&[set, second], ALL), mix)?;
+        expect("the same, apart", several(&[set, clear, second], ALL), mix)?;
+        expect(
+            "one handle twice, then no such handle",
+            several(&[set, set, NOTHING], ALL),
+            STATUS_INVALID_HANDLE,
+        )?;
+        expect(
+            "no such handle, then one handle twice",
+            several(&[NOTHING, set, set], ALL),
+            STATUS_INVALID_HANDLE,
+        )?;
+        let (unit, with_unit) = (made.semaphore(1), made.event(false, true));
+        expect(
+            "[semaphore of one, set]",
+            several(&[unit, with_unit], ALL),
+            STATUS_SUCCESS,
+        )?;
+        expect("the semaphore's unit was taken", one(unit), STATUS_TIMEOUT)?;
+        let (empty, with_empty) = (made.semaphore(0), made.event(false, true));
+        expect(
+            "[empty semaphore, set]",
+            several(&[empty, with_empty], ALL),
+            STATUS_TIMEOUT,
+        )?;
+        expect("the event was left", one(with_empty), STATUS_SUCCESS)
+    }
+
+    /// # Safety
+    /// A system thread's start routine; `context` is a mutant's handle.
+    unsafe extern "C" fn take_and_end(context: *mut core::ffi::c_void) {
+        // SAFETY: no time limit is given.
+        let _ = unsafe { NtWaitForSingleObject(Handle::from_raw(context), 0, null()) };
+    }
+
+    /// A mutant whose owner, a thread, has ended holding it.
+    fn left_behind(made: &mut Made) -> Result<Handle, &'static str> {
+        let mutant = made.mutant(false);
+        let mut thread = null_mut();
+        // SAFETY: the handle is written to this stack; the routine takes
+        // a mutant's handle, which stays open until the test ends.
+        let status = unsafe {
+            crate::process::PsCreateSystemThread(
+                &raw mut thread,
+                0x001F_FFFF,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                Some(take_and_end),
+                mutant.as_raw(),
+            )
+        };
+        if status != STATUS_SUCCESS {
+            return Err("no thread to abandon a mutant");
+        }
+        let thread = Handle::from_raw(thread);
+        // SAFETY: no time limit is given.
+        let ended = unsafe { NtWaitForSingleObject(thread, 0, null()) };
+        let _ = NtClose(thread);
+        expect("the owner did not end", ended, STATUS_SUCCESS)?;
+        Ok(mutant)
+    }
+
+    /// An abandoned mutant is taken like a free one and says so: at its
+    /// place in a wait for any, as the whole status of a wait for all.
+    pub(super) fn abandoned() -> Result<(), &'static str> {
+        let abandoned = STATUS_ABANDONED_WAIT_0;
+        let mut made = Made(Vec::new());
+        let set = made.event(true, true);
+        let clear = made.event(true, false);
+        let first = left_behind(&mut made)?;
+        expect(
+            "[clear, abandoned], any",
+            several_until(&[clear, first], ANY, &SOON),
+            abandoned + 1,
+        )?;
+        expect("it is the caller's now", release(first), STATUS_SUCCESS)?;
+        expect(
+            "taken again, it is not abandoned",
+            several(&[clear, first], ANY),
+            1,
+        )?;
+        let _ = release(first);
+        let second = left_behind(&mut made)?;
+        expect(
+            "[set, abandoned], all",
+            several_until(&[set, second], ALL, &SOON),
+            abandoned,
+        )?;
+        expect("released", release(second), STATUS_SUCCESS)?;
+        let third = left_behind(&mut made)?;
+        expect(
+            "[abandoned, clear], all",
+            several_until(&[third, clear], ALL, &-1_000_000),
+            STATUS_TIMEOUT,
+        )?;
+        expect(
+            "still abandoned for the next",
+            several_until(&[third], ANY, &SOON),
+            abandoned,
+        )?;
+        let _ = release(third);
+        let (fourth, fifth) = (left_behind(&mut made)?, left_behind(&mut made)?);
+        expect(
+            "[abandoned, abandoned], any",
+            several_until(&[fourth, fifth], ANY, &SOON),
+            abandoned,
+        )?;
+        expect(
+            "[owned, abandoned], all",
+            several_until(&[fourth, fifth], ALL, &SOON),
+            abandoned,
+        )?;
+        let _ = (release(fourth), release(fourth), release(fifth));
+        Ok(())
+    }
 }

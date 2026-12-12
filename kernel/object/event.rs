@@ -390,7 +390,94 @@ pub(crate) fn clear_event(rq: &Requestor<'_>, event_handle: Handle) -> NtResult 
     Ok(NtSuccess::SUCCESS)
 }
 
+/// The most handles one wait takes (`MAXIMUM_WAIT_OBJECTS`).
+pub(super) const MAXIMUM_WAIT_HANDLES: usize = 64;
+
+/// Judge how many handles a wait on several is given and which kind of
+/// wait it is, in Windows' order and with its statuses: the count first
+/// (`STATUS_INVALID_PARAMETER_1`), then the kind
+/// (`STATUS_INVALID_PARAMETER_3`), both before any handle or pointer is
+/// looked at. Returns the count and whether the wait is for all.
+pub(super) fn wait_shape(count: u32, wait_type: u32) -> Result<(usize, bool), NtError> {
+    let count = count as usize;
+    if count == 0 || count > MAXIMUM_WAIT_HANDLES {
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER_1));
+    }
+    match wait_type {
+        0 => Ok((count, true)),
+        1 => Ok((count, false)),
+        _ => Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER_3)),
+    }
+}
+
+/// Wait on the objects `handles` name, for `all` of them or any: what
+/// `NtWaitForMultipleObjects`, `NtWaitForMultipleObjects32` and
+/// `ObWaitForMultipleObjects` do once they have the handles. As Windows
+/// 10 answers, measured from user mode:
+///
+/// - The handles are looked up in the order given, and the first that
+///   fails gives the status: `STATUS_INVALID_HANDLE` for one that names
+///   nothing or names an object that cannot be waited on,
+///   `STATUS_ACCESS_DENIED` for one without `SYNCHRONIZE`.
+/// - The two values that stand for the caller's own process and thread
+///   name nothing here, though a wait on one handle takes them.
+/// - Only when every handle has given its object is a wait for all
+///   refused for holding one object twice, by one handle or by two:
+///   `STATUS_INVALID_PARAMETER_MIX`. A wait for any may hold it twice.
+///
+/// `handles` holds at most [`MAXIMUM_WAIT_HANDLES`].
+pub(super) fn wait_on_handles(
+    rq: &Requestor<'_>,
+    handles: &[Handle],
+    all: bool,
+    wait_mode: crate::syscall::capture::PreviousMode,
+    alertable: bool,
+    timeout: Option<i64>,
+) -> NtResult {
+    let n = handles.len();
+    let Ok(mut refs) = crate::rt::try_vec_with_capacity::<ObRef>(n) else {
+        return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
+    };
+    let Ok(mut ptrs) = crate::rt::try_vec_with_capacity::<*mut nk_ntabi::ke::DISPATCHER_HEADER>(n)
+    else {
+        return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
+    };
+    for &h in handles {
+        if handle::stands_for_caller(h.as_u64()) {
+            return Err(nk_ntabi::nt_err!(STATUS_INVALID_HANDLE));
+        }
+        let (held, _) = handle::reference_for(h.as_u64(), None, SYNCHRONIZE, rq)?;
+        let Some(p) = waited_among(&held, all) else {
+            return Err(nk_ntabi::nt_err!(STATUS_INVALID_HANDLE));
+        };
+        ptrs.push(p);
+        refs.push(held);
+    }
+    if all && nk_kcore::wait::repeated(&ptrs) {
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER_MIX));
+    }
+    let mut blocks = [const { core::mem::MaybeUninit::<nk_ntabi::ke::KWAIT_BLOCK>::zeroed() };
+        MAXIMUM_WAIT_HANDLES];
+    // SAFETY: `refs` keeps every object alive for the wait; no object is
+    // there twice in a wait for all; `blocks` is zeroed and has room for
+    // `MAXIMUM_WAIT_HANDLES >= n` wait blocks.
+    let status = unsafe {
+        wait::wait_objects_as(
+            &ptrs,
+            all,
+            timeout,
+            blocks.as_mut_ptr().cast(),
+            wait_mode,
+            alertable,
+        ) as i32
+    };
+    drop(refs);
+    NtSuccess::from_status(status)
+}
+
 /// [`NtWaitForMultipleObjects`](https://learn.microsoft.com/en-us/windows/win32/devnotes/ntwaitformultipleobjects).
+/// The count and the kind of wait are judged before the caller's memory
+/// is read, and the caller's memory before any handle is looked up.
 pub(crate) fn wait_for_multiple_objects(
     rq: &Requestor<'_>,
     count: u32,
@@ -399,48 +486,18 @@ pub(crate) fn wait_for_multiple_objects(
     alertable: u8,
     timeout: UserIn<'_, i64>,
 ) -> NtResult {
-    const MAX_WAIT: usize = 64;
-    let n = count as usize;
-    if n == 0 || n > MAX_WAIT || wait_type > 1 || handles.is_null() {
-        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
-    }
-    let timeout_val = timeout.read_opt()?;
-    let mut raw_handles = [Handle::NULL; MAX_WAIT];
+    let (n, all) = wait_shape(count, wait_type)?;
+    let mut raw_handles = [Handle::NULL; MAXIMUM_WAIT_HANDLES];
     handles.copy_to_slice(nk_pod::as_bytes_slice_mut(&mut raw_handles[..n]))?;
-    let Ok(mut refs) = crate::rt::try_vec_with_capacity::<ObRef>(n) else {
-        return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
-    };
-    let Ok(mut ptrs) = crate::rt::try_vec_with_capacity::<*mut nk_ntabi::ke::DISPATCHER_HEADER>(n)
-    else {
-        return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
-    };
-    for &h in &raw_handles[..n] {
-        let (held, _) = handle::reference_for(h.as_u64(), None, SYNCHRONIZE, rq)?;
-        let Some(p) = waited_among(&held, wait_type == 0) else {
-            return Err(nk_ntabi::nt_err!(STATUS_INVALID_HANDLE));
-        };
-        if wait_type == 0 && ptrs.contains(&p) {
-            return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER_2));
-        }
-        ptrs.push(p);
-        refs.push(held);
-    }
-    let mut blocks =
-        [const { core::mem::MaybeUninit::<nk_ntabi::ke::KWAIT_BLOCK>::zeroed() }; MAX_WAIT];
-    // SAFETY: `refs` keeps all dispatcher objects alive for the duration of the wait;
-    // `blocks` is zero-initialized and has `MAX_WAIT >= n` entries.
-    let status = unsafe {
-        wait::wait_objects_as(
-            &ptrs,
-            wait_type == 0,
-            timeout_val,
-            blocks.as_mut_ptr().cast(),
-            rq.mode(),
-            alertable != 0,
-        ) as i32
-    };
-    drop(refs);
-    NtSuccess::from_status(status)
+    let timeout_val = timeout.read_opt()?;
+    wait_on_handles(
+        rq,
+        &raw_handles[..n],
+        all,
+        rq.mode(),
+        alertable != 0,
+        timeout_val,
+    )
 }
 
 /// [`NtCreateMutant`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntcreatemutant).
