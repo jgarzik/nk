@@ -1,6 +1,10 @@
 # Skipping Intel VT-d IOTLB invalidation leaves stale translations cached in
 # hardware after unmap; the live stale-IOVA fault-blocking proof must catch it.
+# With queued invalidation on, as it is whenever interrupts are remapped, the
+# invalidation is the second descriptor NK queues: the first is the context
+# cache's.
 scenario: x86_64-iommu-hw
 fails: iommu.hw.fault_block
 file: kernel/arch/x86_64/vtd.rs
-remove:         mmio.write64(reg, cmd);
+remove:             let _ = self.submit_qi(desc);
+occurrence: 2
