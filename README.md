@@ -135,6 +135,7 @@ The first run fetches pinned test fixtures from Microsoft's symbol server and ve
 | [doc/LOCKING.md](doc/LOCKING.md) | IRQL model, lock rank bands, cross-subsystem ordering invariants, and SMP protocols |
 | [doc/ABI.md](doc/ABI.md) | UEFI-target calling conventions, XMM/SEH ABI, and PDB/WDK layout verification |
 | [doc/TESTING.md](doc/TESTING.md) | Test philosophy, 3-tier gates, harness mechanics, oracle, and mutation/unwind checks |
+| [doc/BUGS.md](doc/BUGS.md) | Known defects and proof gaps not yet fixed |
 | [doc/ROADMAP.md](doc/ROADMAP.md) | Remaining phases to bare-metal bring-up, full Windows boot, and production hardening |
 | [doc/UNSAFE.md](doc/UNSAFE.md) | Rules for `unsafe` code and foreign driver memory |
 | [ledger/README.md](ledger/README.md) | Compatibility ledger format and high-priority driver corpus tracking |
