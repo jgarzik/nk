@@ -866,22 +866,16 @@ fn nt_access_check_core<'s>(
 /// line, and an `se-access-ace:` line for each entry of the descriptor's
 /// DACL, so a refusal in the log can be read without another boot.
 fn trace_refused(tok: &nk_security::token::Token, desc: &nk_security::Parts<'_>) {
-    /// A token's groups, each as ` <sid>/<attributes>`.
-    struct Groups<'a>(&'a nk_security::token::Token);
-    impl core::fmt::Display for Groups<'_> {
-        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-            for group in &self.0.groups {
-                let sid = nk_security::sddl::sid_string(group.sid.as_bytes()).unwrap_or_default();
-                write!(f, " {sid}/{:#x}", group.attributes)?;
-            }
-            Ok(())
-        }
-    }
     let text = |sid: &[u8]| nk_security::sddl::sid_string(sid).unwrap_or_default();
+    // The whole line is made before it is printed: the console is written
+    // at HIGH_LEVEL, where nothing may allocate.
+    let mut groups = alloc::string::String::new();
+    for group in &tok.groups {
+        groups += &alloc::format!(" {}/{:#x}", text(group.sid.as_bytes()), group.attributes);
+    }
     kprintln!(
-        "se-access-token: user={} groups:{}",
-        text(tok.user.sid.as_bytes()),
-        Groups(tok)
+        "se-access-token: user={} groups:{groups}",
+        text(tok.user.sid.as_bytes())
     );
     for ace in desc.dacl().into_iter().flat_map(nk_security::acl::aces) {
         match ace.basic() {
