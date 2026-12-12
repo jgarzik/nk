@@ -73,6 +73,9 @@ pub(crate) fn console_init(info: &BootInfo) {
     if traced("token") {
         mask |= TRACE_FLAG_TOKEN;
     }
+    if traced("zw") {
+        mask |= TRACE_FLAG_ZW;
+    }
     TRACE_MASK.store(mask, Ordering::Relaxed);
     if info.option("dbgprint") == Some("1") || traced("dbgprint") {
         crate::rtl::print::enable_debug_print_all();
@@ -93,8 +96,9 @@ pub(crate) fn dbgprint_user() -> bool {
 
 const TRACE_FLAG_MISS: u32 = 1 << 0;
 const TRACE_FLAG_TOKEN: u32 = 1 << 1;
+const TRACE_FLAG_ZW: u32 = 1 << 2;
 
-/// Opt-in trace bitmask (`trace=miss`, `trace=token`).
+/// Opt-in trace bitmask (`trace=miss`, `trace=token`, `trace=zw`).
 // ATOMIC(stat): boot command-line trace diagnostic bitmask
 static TRACE_MASK: AtomicU32 = AtomicU32::new(0);
 
@@ -108,6 +112,13 @@ pub(crate) fn trace_miss() -> bool {
 #[allow(dead_code)]
 pub(crate) fn trace_token() -> bool {
     (TRACE_MASK.load(Ordering::Relaxed) & TRACE_FLAG_TOKEN) != 0
+}
+
+/// Whether a `Zw*` service that a driver called and that failed is logged
+/// (`trace=zw`): a driver that stops the system over a failed call names
+/// neither the call nor its status.
+pub(crate) fn trace_zw() -> bool {
+    (TRACE_MASK.load(Ordering::Relaxed) & TRACE_FLAG_ZW) != 0
 }
 
 /// The command line asked (`trace=svc`) for a line in the log for every

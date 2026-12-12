@@ -675,6 +675,15 @@ macro_rules! define_nt_fn {
 /// Generate a `Zw*` thunk for a `safe` or `typed` `Nt*` implementation.
 /// Uses `with_kernel_previous_mode` (`ke::seh::drop_on_unwind`) so an SEH unwind
 /// across a `Zw*` call always restores `KTHREAD.PreviousMode`.
+/// Under `trace=zw`, write a `zw-miss:` line for the `Zw*` service `name`
+/// that a kernel-mode caller got the failure `status` from.
+pub(crate) fn zw_failed(name: &str, status: NTSTATUS) {
+    if status < 0 && debug::trace_zw() {
+        let pid = crate::process::process::current_pid();
+        kprintln!("zw-miss: pid={pid} {name} -> {status:#x}");
+    }
+}
+
 macro_rules! define_zw_fn {
     (usermode_only, $nt:ident, $zw:ident, $impl_path:path, ($($arg:ident : $ty:ty $([$len:expr])?),* $(,)?)) => {};
     (safe, $nt:ident, $zw:ident, $impl_path:path, ($($arg:ident : $ty:ty),* $(,)?)) => {
@@ -685,6 +694,7 @@ macro_rules! define_zw_fn {
             // SAFETY: `Zw*` thunks are exported to drivers via PE EAT (or selftest harnesses).
             let st = unsafe { with_kernel_previous_mode(|| super::nt_raw::$nt($($arg),*)) };
             crate::arch::smap_exit(smap);
+            super::zw_failed(stringify!($zw), st);
             st
         }
     };
@@ -696,6 +706,7 @@ macro_rules! define_zw_fn {
             // SAFETY: caller satisfies the NT service contract; `PreviousMode` is `KernelMode`.
             let st = unsafe { with_kernel_previous_mode(|| super::nt_raw::$nt($($arg),*)) };
             crate::arch::smap_exit(smap);
+            super::zw_failed(stringify!($zw), st);
             st
         }
     };
