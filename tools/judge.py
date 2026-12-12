@@ -20,6 +20,8 @@ COMPLETE = re.compile(r"^NK-TEST-COMPLETE pass=(\d+) fail=(\d+) skip=(\d+)$")
 ARMED = re.compile(r"^NK-NEG-ARMED (\S+)$")
 FATAL = re.compile(r"BUGCHECK|KERNEL PANIC")
 PS_NEW = re.compile(r'^ps-new: pid=(\d+) caller=(\d+) image="([^"]+)"$')
+# What the kernel prints when reporting a stop stops again.
+SECOND_ERROR = "a second error while stopping"
 PS_EXIT = re.compile(r'^ps-exit: pid=(\d+) image="[^"]*" status=(0x[0-9a-fA-F]+)$')
 # How many processes must start after LogonUI.exe while it is still there
 # before an installed Windows 10 boot counts it as staying up: its start-up
@@ -201,6 +203,9 @@ def _bugcheck_problems(log, match, then, timed_out):
         problems.append(f"timeout after {timed_out}s: the kernel did not power off")
     if log.completes:
         problems.append("the tests ran to completion; a bugcheck was expected")
+    # The stop itself went wrong: its report is cut short and the drivers'
+    # bugcheck callbacks are not called.
+    problems += [l for l in log.lines if SECOND_ERROR in l]
     bugchecks = [(n, l) for n, l in log.fatal if "BUGCHECK" in l]
     if len(log.armed) != 1:
         problems.append(f"expected one NK-NEG-ARMED line, found {len(log.armed)}")

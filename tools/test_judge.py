@@ -215,6 +215,12 @@ class ExpectBugcheck(unittest.TestCase):
                     "NK-NEG-ARMED neg.panic\nNK-VERIFY IRQL raised from 2 down to 1\n")
         self.assertIn("NK-VERIFY IRQL raised from 2 down to 1", self.problems(text))
 
+    def test_a_second_error_while_stopping_fails_an_expected_bugcheck(self):
+        again = ("a second error while stopping: KERNEL PANIC: panicked at "
+                 "kernel/kcore/thread.rs:1351:9:")
+        problems = self.problems(ARMED + again + "\n")
+        self.assertIn(again, problems)
+
     def test_bugcheck_before_the_test_armed(self):
         text = "BUGCHECK: KERNEL PANIC: panicked at kernel/selftest/neg.rs:1:1:\n" \
                "NK-NEG-ARMED neg.panic\n"

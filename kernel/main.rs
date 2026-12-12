@@ -218,6 +218,8 @@ extern "C" fn on_kernel_stack(info: &'static BootInfo) -> ! {
     if let Err(why) = process::process::init(info.boot_time, info.is_winpe()) {
         test::abort("ps.process", format_args!("{why}"));
     }
+    #[cfg(feature = "selftest")]
+    selftest::early_panic(info);
     // What this processor is running becomes its idle thread.
     if let Err(why) = kcore::thread::init_cpu(kcore::smp::take_stack(0)) {
         test::abort("ke.thread", format_args!("{why}"));

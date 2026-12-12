@@ -49,6 +49,7 @@ mod mslib;
 pub(crate) mod mup;
 mod mutex;
 mod neg;
+pub(crate) use neg::early_panic;
 mod net_ndis;
 mod net_tcpip;
 mod nkfs;

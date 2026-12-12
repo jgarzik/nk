@@ -298,6 +298,29 @@ cmdline = "test=neg.panic"
 expect = "bugcheck"
 match = "KERNEL PANIC: panicked at kernel/selftest/neg\\.rs"
 
+# A stop before the boot processor has a thread is reported once: the
+# report must not itself stop on the thread that is not there yet.
+[x86_64-neg-early-panic]
+arch = "x86_64"
+tier = "gate"
+paths = [
+    "kernel/main.rs",
+    "kernel/debug/",
+    "kernel/kcore/unwind.rs",
+    "kernel/kcore/thread.rs",
+    "kernel/selftest/neg.rs",
+]
+cmdline = "test=neg.early-panic"
+expect = "bugcheck"
+match = "KERNEL PANIC: panicked at kernel/selftest/neg\\.rs"
+
+[aarch64-neg-early-panic]
+arch = "aarch64"
+tier = "gate"
+cmdline = "test=neg.early-panic"
+expect = "bugcheck"
+match = "KERNEL PANIC: panicked at kernel/selftest/neg\\.rs"
+
 [x86_64-neg-fault]
 arch = "x86_64"
 tier = "gate"

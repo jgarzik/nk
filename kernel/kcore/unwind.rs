@@ -114,8 +114,12 @@ pub(super) fn stacks() -> Stacks {
 }
 
 /// The stack `address` is on, if code on this processor can be
-/// running on it right now.
+/// running on it right now. None before the processor has a thread: the
+/// boot stack's bounds are recorded nowhere a stop could read them.
 pub(crate) fn stack_holding(address: u64) -> Option<StackBounds> {
+    if super::thread::current().is_null() {
+        return None;
+    }
     stacks()
         .into_iter()
         .flatten()
