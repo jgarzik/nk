@@ -227,6 +227,31 @@ pub struct SpecialDevice {
     pub dte_setting: u8,
 }
 
+/// Firmware's `DTE setting` for the device table entry of `source`: what
+/// every entry of the `IVHD` that names that source lets through it. That
+/// is the narrowest range describing `source` as a device with its own
+/// identifier, the alias entries whose devices arrive under it, and the
+/// special devices that use it. An I/O APIC is normally a special device
+/// inside a range that covers every device, and its setting is the one
+/// that says which interrupt kinds the entry must pass.
+#[must_use]
+pub fn dte_setting_for(ranges: &[DeviceRange], specials: &[SpecialDevice], source: u16) -> u8 {
+    let own = ranges
+        .iter()
+        .filter(|range| range.alias.is_none() && range.contains(source))
+        .min_by_key(|range| range.last.abs_diff(range.first))
+        .map_or(0, |range| range.dte_setting);
+    let aliased = ranges
+        .iter()
+        .filter(|range| range.alias == Some(source))
+        .fold(0, |setting, range| setting | range.dte_setting);
+    let special = specials
+        .iter()
+        .filter(|special| special.device_id == source)
+        .fold(0, |setting, special| setting | special.dte_setting);
+    own | aliased | special
+}
+
 /// Iterator over the device ranges of an `IVHD`.
 #[derive(Clone, Copy)]
 pub struct DeviceRanges<'a> {
@@ -638,6 +663,43 @@ mod tests {
         );
         assert_eq!(unit.max_source_id(), Some(0x00FB));
         assert_eq!(ivrs.ivmds().count(), 0);
+    }
+
+    #[test]
+    fn a_source_s_setting_is_what_every_entry_naming_it_lets_through() {
+        let range = |first, last, alias, dte_setting| DeviceRange {
+            first,
+            last,
+            alias,
+            dte_setting,
+        };
+        let ioapic = SpecialDevice {
+            handle: 0x21,
+            device_id: 0x00A0,
+            variety: SPECIAL_IOAPIC,
+            dte_setting: 0xD7,
+        };
+        // The layout the specification's example gives: one range over
+        // every device, and the I/O APIC as a special device inside it.
+        let ranges = [range(0x0008, 0xFFFE, None, 0x00)];
+        assert_eq!(dte_setting_for(&ranges, &[ioapic], 0x00A0), 0xD7);
+        assert_eq!(dte_setting_for(&ranges, &[ioapic], 0x00A1), 0x00);
+        // As a device, the narrowest range that describes the source decides.
+        let ranges = [
+            range(0x0000, 0xFFFF, None, 0xC0),
+            range(0x0010, 0x0010, None, 0x01),
+        ];
+        assert_eq!(dte_setting_for(&ranges, &[], 0x0010), 0x01);
+        assert_eq!(dte_setting_for(&ranges, &[], 0x0011), 0xC0);
+        // Devices that arrive under another source bring their setting to
+        // its entry, and leave their own unused entry alone.
+        let ranges = [
+            range(0x0000, 0x00FF, None, 0x00),
+            range(0x0100, 0x01FF, Some(0x00A4), 0x02),
+        ];
+        assert_eq!(dte_setting_for(&ranges, &[], 0x00A4), 0x02);
+        assert_eq!(dte_setting_for(&ranges, &[], 0x0100), 0x00);
+        assert_eq!(dte_setting_for(&[], &[], 0x0001), 0x00);
     }
 
     #[test]

@@ -16,6 +16,8 @@
 //!   commands while starting is not used; one that stops completing them
 //!   later stops the machine, since NK frees and reuses what it told the
 //!   unit to forget.
+//! - A source's `DTE setting` is what every `IVHD` entry naming it lets
+//!   through (`nk_acpi::ivrs::dte_setting_for`).
 //! - `Coherent` is always set: NK writes tables through the processor's
 //!   cache. The other transport settings are firmware's, from the `IVHD`.
 //! - Page tables have 4 levels, which every unit has.
@@ -195,18 +197,9 @@ impl Unit {
         (usize::from(source) < self.device_entries).then_some(source)
     }
 
-    /// Firmware's `DTE setting` for `source`: its own entry's as a device,
-    /// or as a special device.
+    /// Firmware's `DTE setting` for `source`, from every entry naming it.
     fn setting_of(&self, source: u16) -> u8 {
-        self.range_of(source)
-            .map(|range| range.dte_setting)
-            .or_else(|| {
-                self.specials
-                    .iter()
-                    .find(|special| special.device_id == source)
-                    .map(|special| special.dte_setting)
-            })
-            .unwrap_or(0)
+        ivrs::dte_setting_for(&self.ranges, &self.specials, source)
     }
 
     fn io_apic_source(&self, io_apic_id: u8) -> Option<u16> {
