@@ -102,23 +102,44 @@ Raised during the boot's service start-up. Not yet reduced to a cause.
 
 After the Desktop Window Manager leaves and `Default_Monitor` is removed,
 `dxgkrnl.sys` faults. `IoInvalidateDeviceState` is reported missing on the
-same path.
+same path. When `dwm.exe` exits again and again the fault is a bugcheck
+0x7E at `dxgkrnl.sys+0x2fea39`, reached from `cdd.dll`'s
+`PresentWorkerThread`.
 
 ### `dwm.exe` exits with `0xc0000602`
 
 The first Desktop Window Manager process fails fast; winlogon starts
 another.
 
-### `LogonUI.exe` and `userinit.exe` never start
+### `userinit.exe` never starts
 
-`winlogon.exe` and the Desktop Window Manager stay up and the logon
-sequence goes no further.
+`LogonUI.exe` starts and stays up, and the logon sequence goes no further:
+no logon is made, so `userinit.exe` is never created. Start with
+`trace-image=logonui.exe` and `trace-image=lsass.exe`, and read the long
+waits. In `winlogon.exe` the state machine has passed
+`WLGeneric_DwmControl_Enter`, and a worker spends seconds in a local RPC
+call whose arguments name `GPClient`.
+
+### `PDC_WATCHDOG_TIMEOUT` (0x14F) some seven minutes into the boot
+
+`pdc.sys` stops the system when its resiliency watchdog is not fed. The
+power-dependency callbacks it registers through are routines in
+`kernel/power/mod.rs` that do nothing.
 
 ### Services off the logon path end abnormally
 
-`svchost.exe` instances exit with `0xc0000005` and `0xc0000409`,
-`MsMpEng.exe` with `0x80000003`, `Upfc.exe` with `0x80070005`. None is
-reduced to a cause.
+`svchost.exe` instances exit with `0xc0000005`, `0xc0000409`,
+`0xc0000034` and `0xe0464645`; `MsMpEng.exe` with `0x80000003`,
+`Upfc.exe` with `0x80070005`, `MpCmdRun.exe` with `0xc0000142`. One of the
+access violations is in `ntdll.dll` under the network location service's
+`IntranetTerminateAuthStateCache`; the `0xe0464645` is the host of the
+service registrar. None is reduced to a cause.
+
+### A registry value that is not found is not named in the trace
+
+Under `trace=miss`, `NtQueryValueKey` returning
+`STATUS_OBJECT_NAME_NOT_FOUND` is written without the value's name, so
+the boot's most frequent miss cannot be read off the log.
 
 ### System calls the boot asks for and NK does not answer
 
@@ -126,3 +147,79 @@ reduced to a cause.
 `NtCreatePrivateNamespace`; `NtGetContextThread`; `NtPowerInformation`
 levels 12 and 16. Each returns its not-implemented status and is named in
 the boot's `trace=miss` output.
+
+## Executive and object manager
+
+### A non-error status carried as an error becomes `STATUS_UNSUCCESSFUL`
+
+`From<NTSTATUS> for NtError` (`lib/ntabi/status.rs`) turns any status
+that is not negative into `STATUS_UNSUCCESSFUL`. A routine that returns
+`Err(status)` with `STATUS_TIMEOUT`, `STATUS_ALERTED` or `STATUS_USER_APC`
+therefore reports a failure where Windows reports how the wait ended. The
+wait for a synchronous file object's lock in `kernel/io/file/mod.rs`
+does; other sites have not been looked for. `NtSuccess::from_status` is
+the conversion that keeps the two apart.
+
+### Kernel-mode callers of system-information classes NK stops on
+
+A driver that calls `ZwQuerySystemInformation` with class 8, 28, 56, 75,
+89, 93, 119 or 151, or `ZwSetSystemInformation` with class 24, 75, 94 or
+107, stops the system: those classes are answered for user mode only.
+Found by classifying the pinned drivers' calls; no driver in a scenario
+makes one yet.
+
+### Exports whose argument count may not be Windows'
+
+A scan of how the pinned kernel reads its parameters disagrees with NK's
+declared count for `ExInitializeFastResource`, `FsRtlHeatLogIo`,
+`IoBoostThreadIo`, `IoCheckRedirectionTrustLevel`,
+`KeStartDynamicProcessor`, `SeGetLinkedToken`,
+`SeOpenObjectAuditAlarmForNonObObject`,
+`HvlUnregisterInterruptCallback`, `TtmNotifyDeviceArrival` and
+`TtmNotifyDeviceInput`. None is confirmed against a caller. A wrong count
+shifts every later argument, as it did for `ObWaitForMultipleObjects`.
+
+### An ALPC port's wait state is not Windows'
+
+On Windows a port made without `ALPC_PORFLG_WAITABLE_PORT` is always
+signaled, and a waitable port behaves as a semaphore released once per
+queued message: a satisfied wait on its handle, or a wait completion
+packet firing, takes one count, and receiving takes none. NK signals
+every port while a message is queued and does not record the flag.
+
+### A wait on a completion port's handle can be satisfied by a packet another thread took
+
+On Windows a packet that arrives while a thread is blocked removing
+from the port goes to that thread, and a wait on the port's handle is
+not satisfied. NK wakes both: the handle's waiter is satisfied once with
+nothing queued.
+
+### Waits on handles: what is not measured or not there
+
+`object::event::waitable_dispatcher` answers for the types Windows was
+measured to wait on. Windows also waits on debug objects, keyed events
+and registry transactions, for which NK has no object type, and may wait
+through the shared default object on other types whose valid access
+includes `SYNCHRONIZE` (Token, Key, Session, Partition, WmiGuid and
+more), which was not measured: NK refuses those with
+`STATUS_INVALID_HANDLE`. No test calls `NtWaitForMultipleObjects` from
+user mode with pointers it cannot read, or with an alert or a user APC
+pending; the dispatcher's own tests hold the latter.
+
+### A type's valid access mask is not consulted
+
+Each object type carries Windows' valid access mask, and nothing in NK
+reads it when a handle is made. On Windows a handle duplicated with a
+right outside the mask is made without that right (a window station's
+handle asked for `SYNCHRONIZE` is made and cannot be waited on:
+`STATUS_ACCESS_DENIED`); what an open or a create does with such a right
+is not measured.
+
+### UI-language services answer for one fixed language
+
+`NtQueryDefaultUILanguage`, `NtQueryInstallUILanguage` and
+`NtFlushInstallUILanguage` answer en-US whatever the registry holds;
+`NtSetDefaultUILanguage` and `NtSetDefaultLocale` accept and change
+nothing; `NtGetMUIRegistryInfo` returns `STATUS_OBJECT_NAME_NOT_FOUND`
+where Windows succeeds with the size of its data. No test covers
+`NtFlushInstallUILanguage` refusing a caller without `SeTcbPrivilege`.
