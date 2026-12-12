@@ -1,0 +1,2 @@
+alpc.wait.plain ok
+alpc.wait.waitable ok

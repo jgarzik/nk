@@ -503,6 +503,14 @@ impl<P: Default, S: Default, W, H, I: Clone, C: Clone> Engine<P, S, W, H, I, C> 
         self.port(port_id).map_or(0, |p| p.inbox.len())
     }
 
+    /// How many messages have ever been queued to `port_id`, modulo 2^32.
+    /// A message put back by [`Engine::requeue_front`] is not counted again.
+    /// The kernel releases a waitable port's semaphore by the difference
+    /// between two readings.
+    pub fn arrivals(&self, port_id: PortId) -> u32 {
+        self.port(port_id).map_or(0, |p| p.sequence_no)
+    }
+
     /// Initiate a client connection to `conn_port` (`NtAlpcConnectPort(Ex)` /
     /// `NtConnectPort`). Creates the `ClientComm` port, enqueues an
     /// `LPC_CONNECTION_REQUEST` onto `conn_port`, and registers a pending
@@ -3100,6 +3108,49 @@ mod tests {
             eng.take_reply(mid),
             Some(ReplyOutcome::Disconnected)
         ));
+    }
+
+    #[test]
+    fn arrivals_count_each_queued_message_once() {
+        let mut eng: Engine<(), (), u64> = Engine::new();
+        let conn = eng.create_connection_port(0, 256).unwrap();
+        assert_eq!(eng.arrivals(conn), 0);
+        let mut cw = Some(1u64);
+        let (client, cmid, _) = eng
+            .begin_connect(conn, 1, 2, vec![], None, &mut cw, 0, 256, 2, &mut ())
+            .unwrap();
+        assert_eq!(eng.arrivals(conn), 1);
+        // Receiving takes nothing back, and a message put back because the
+        // receiver's buffer was too small is the same arrival.
+        let request = eng.try_receive(conn).unwrap().unwrap();
+        assert_eq!(eng.arrivals(conn), 1);
+        assert!(eng.requeue_front(conn, request).is_none());
+        assert_eq!(eng.arrivals(conn), 1);
+        let _ = eng.try_receive(conn).unwrap().unwrap();
+        eng.accept_connect(conn, cmid, true, 0, vec![], None, 0, 256)
+            .unwrap();
+        eng.take_reply(cmid);
+        for sent in 1..=3u32 {
+            eng.send_message(
+                client,
+                0,
+                0,
+                1,
+                2,
+                0,
+                vec![sent as u8],
+                None,
+                &mut None,
+                false,
+                &mut None,
+                3,
+                &mut (),
+            )
+            .unwrap();
+            assert_eq!(eng.arrivals(conn), 1 + sent);
+        }
+        assert_eq!(eng.arrivals(client), 0);
+        assert_eq!(eng.arrivals(PortId(0xdead)), 0);
     }
 
     #[test]

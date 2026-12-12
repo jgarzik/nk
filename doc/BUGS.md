@@ -188,14 +188,6 @@ itself makes (`alpc::port::connect_kernel_port`) or a kernel-mode
 installed Windows 10 boot just after `lsass.exe` starts; which server
 takes the mark badly is not known.
 
-### An ALPC port's wait state is not Windows'
-
-On Windows a port made without `ALPC_PORFLG_WAITABLE_PORT` is always
-signaled, and a waitable port behaves as a semaphore released once per
-queued message: a satisfied wait on its handle, or a wait completion
-packet firing, takes one count, and receiving takes none. NK signals
-every port while a message is queued and does not record the flag.
-
 ### A wait on a completion port's handle can be satisfied by a packet another thread took
 
 On Windows a packet that arrives while a thread is blocked removing

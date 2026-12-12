@@ -1,0 +1,7 @@
+# A waitable port's semaphore is never released: a wait on its handle
+# sleeps with messages queued.
+scenario: x86_64
+fails: alpc.wait.waitable
+file: kernel/alpc/mod.rs
+replace:         let new = total.wrapping_sub(meta.released);
+with:         let new = 0;

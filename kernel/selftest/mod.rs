@@ -9,6 +9,7 @@
 
 mod absent;
 mod ahcibus;
+mod alpc;
 mod apc;
 mod base;
 mod bitmap;
@@ -220,6 +221,7 @@ pub(crate) static GROUPS: &[&[&Group]] = &[
     resource::GROUPS,
     se::GROUPS,
     setoken::GROUPS,
+    alpc::GROUPS,
     cm::GROUPS,
     cmnotify::GROUPS,
     hal::GROUPS,

@@ -1,0 +1,7 @@
+# A port made without ALPC_PORFLG_WAITABLE_PORT starts unsignaled: a wait
+# on its handle sleeps, where Windows satisfies it at once.
+scenario: x86_64
+fails: alpc.wait.plain
+file: kernel/alpc/mod.rs
+replace:                 unsafe { wait::init_event_raw(waited.cast(), always, true) };
+with:                 unsafe { wait::init_event_raw(waited.cast(), always, false) };

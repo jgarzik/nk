@@ -57,7 +57,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ffi::c_void;
 use nk_alpc::{AlpcError, Engine, PortId, RemovedPort, Wake};
-use nk_ntabi::ke::{DISPATCHER_HEADER, KEVENT};
+use nk_ntabi::ke::KSEMAPHORE;
 use nk_ntabi::ob::{Handle, OBJ_INHERIT};
 use nk_ntabi::status::*;
 use nk_object::handles::Attributes;
@@ -153,9 +153,19 @@ impl WaiterEvent {
 /// Body of an `ALPC_PORT_TYPE` ("ALPC Port") object.
 #[repr(C)]
 pub(crate) struct AlpcPort {
-    /// Signaled whenever the port's inbox is non-empty (`NotificationEvent`).
-    /// Must remain the first field so `NtWaitForSingleObject` can wait on it.
-    pub(super) ready: object::Opaque<KEVENT>,
+    /// What a wait on a handle of the port waits on; the first field, where
+    /// `object::event::waitable_dispatcher` looks for it. A waitable port
+    /// has a semaphore here, released once for each message queued to it: a
+    /// satisfied wait takes one count and a receive takes none. Any other
+    /// port has a notification event that is always set. An event is a
+    /// semaphore's header without the limit, so the bytes of a semaphore
+    /// hold either.
+    waited: object::Opaque<[u8; size_of::<KSEMAPHORE>()]>,
+    /// Set while the queue holds a message or the port is disconnected:
+    /// what a receive waits on.
+    ready: core::pin::Pin<alloc::boxed::Box<crate::kcore::Event>>,
+    /// Whether the port was made with `ALPC_PORFLG_WAITABLE_PORT`.
+    waitable: bool,
     pub(super) id: PortId,
     pub(super) owner_pid: usize,
     owner_sid_len: u8,
@@ -198,6 +208,12 @@ impl AlpcPort {
     }
 }
 
+// `waited` is where a dispatcher object has to be, and aligned as one.
+const _: () = {
+    assert!(core::mem::offset_of!(AlpcPort, waited) == 0);
+    assert!(align_of::<AlpcPort>() >= align_of::<KSEMAPHORE>());
+};
+
 // SAFETY: `ALPC_PORT_TYPE` bodies are `AlpcPort` initialized before publication.
 unsafe impl object::TypedBody for AlpcPort {
     const TYPE: &'static object::ObjectType = &object::ALPC_PORT_TYPE;
@@ -207,9 +223,9 @@ crate::define_right!(AlpcPort =>
     struct AlpcPortConnect = PORT_CONNECT;
 );
 
-// SAFETY: `AlpcPort` is NK-private; `ready` is wrapped in `Opaque<KEVENT>`
-// (mutated exclusively via dispatcher raw pointers), and `id`/`owner_pid` are
-// immutable after initialization.
+// SAFETY: `AlpcPort` is NK-private; `waited` is wrapped in `Opaque`
+// (mutated exclusively via dispatcher raw pointers), `ready` is a pinned
+// event of its own, and the other fields are immutable after initialization.
 unsafe impl object::SafeBody for AlpcPort {}
 
 // SAFETY: `AlpcPort::deleted` acquires `STATE` and removes `port_id` (dropping
@@ -219,14 +235,28 @@ unsafe impl object::WeakGuarded<AlpcState> for AlpcPort {}
 impl AlpcPort {
     /// Signal this port's readiness event.
     pub(super) fn signal_ready(&self) {
-        // SAFETY: `self.ready` is an initialized `KEVENT` inside `self`.
-        unsafe { wait::set_event_raw(self.ready.as_ptr(), 0) };
+        self.ready.as_ref().set();
     }
 
     /// Clear this port's readiness event.
     pub(super) fn clear_ready(&self) {
-        // SAFETY: `self.ready` is an initialized `KEVENT` inside `self`.
-        unsafe { wait::clear_event_raw(self.ready.as_ptr()) };
+        self.ready.as_ref().clear();
+    }
+
+    /// Wake what waits for the port: a receive, and for a waitable port
+    /// the waits on its handles, once for each message queued since this
+    /// was last called. Takes `STATE` for a waitable port.
+    pub(super) fn arrived(&self) {
+        self.signal_ready();
+        if !self.waitable {
+            return;
+        }
+        let count = STATE.lock().take_arrivals(self.id);
+        if let Ok(count @ 1..) = i32::try_from(count) {
+            // SAFETY: a waitable port's `waited` is the semaphore
+            // `alloc_port_object` initialised. One at its limit stays there.
+            unsafe { wait::try_release_semaphore(self.waited.as_ptr().cast(), count) }.ok();
+        }
     }
 
     /// Wait on this port's readiness event with optional deadline and alertability.
@@ -236,15 +266,7 @@ impl AlpcPort {
         alertable: bool,
         mode: crate::syscall::capture::PreviousMode,
     ) -> NTSTATUS {
-        // SAFETY: `self.ready` is an initialized `KEVENT` inside `self`.
-        unsafe {
-            wait::wait_as(
-                Some(self.ready.as_ptr().cast::<DISPATCHER_HEADER>()),
-                deadline,
-                mode,
-                alertable,
-            ) as NTSTATUS
-        }
+        self.ready.as_ref().wait_as(deadline, mode, alertable) as NTSTATUS
     }
 }
 
@@ -272,6 +294,9 @@ pub(super) struct PortMeta {
     /// Lock-witnessed weak reference to the live `AlpcPort` body (`None` until
     /// `bind_port_body` attaches it, dropped when removed in `deleted`).
     pub(super) body: Option<object::Weak<AlpcPort, AlpcState>>,
+    /// The engine's count of messages queued to the port, as it stood when
+    /// a waitable port's semaphore was last released ([`AlpcPort::arrived`]).
+    released: u32,
     /// Port sections created on this port (`NtAlpcCreatePortSection`).
     pub(super) sections: Vec<AlpcSection>,
     /// Resource reserves created on this port (`(reserve_id, message_size)`).
@@ -745,6 +770,17 @@ impl AlpcState {
         }
     }
 
+    /// How many messages were queued to port `id` since this was last asked.
+    fn take_arrivals(&mut self, id: PortId) -> u32 {
+        let total = self.engine.arrivals(id);
+        let Some(meta) = self.engine.port_meta_mut(id) else {
+            return 0;
+        };
+        let new = total.wrapping_sub(meta.released);
+        meta.released = total;
+        new
+    }
+
     pub(super) fn port_body(&self, id: PortId) -> Option<&object::Weak<AlpcPort, AlpcState>> {
         self.engine.port_meta(id)?.body.as_ref()
     }
@@ -815,7 +851,7 @@ impl ReadyWake {
             ev.signal();
         }
         if let Some(port) = self.port.take() {
-            port.signal_ready();
+            port.arrived();
         }
         if let Some((iocp, key)) = self.iocp.take() {
             let _ = iocp.post(key, 0, STATUS_SUCCESS, 0);
@@ -872,9 +908,13 @@ pub(super) fn rollback_port(port_id: PortId, pending_msg_id: Option<nk_alpc::Mes
 }
 
 /// Allocate and initialize an `ALPC_PORT_TYPE` object body bound to `port_id`.
+/// `waitable` is whether the port's attributes carry
+/// `ALPC_PORFLG_WAITABLE_PORT`, which Windows honours on a connection port
+/// and on a client's port, and not on a server's communication port.
 pub(super) fn alloc_port_object(
     port_id: PortId,
     leaf_name: Option<&[u16]>,
+    waitable: bool,
 ) -> Result<ObRef<AlpcPort>, NTSTATUS> {
     let pid = process::process::current_pid();
     let mut owner_sid = [0u8; nk_security::SID_MAX_SIZE];
@@ -888,9 +928,12 @@ pub(super) fn alloc_port_object(
         .unwrap_or_else(|| nk_security::token::Token::system().user.sid);
     let sid_len = sid_src.len().min(nk_security::SID_MAX_SIZE);
     owner_sid[..sid_len].copy_from_slice(&sid_src[..sid_len]);
+    let ready = crate::kcore::Event::try_boxed(crate::kcore::EventKind::Notification, false)?;
     let init = object::InitPinned::infallible(
         AlpcPort {
-            ready: object::Opaque::zeroed(),
+            waited: object::Opaque::zeroed(),
+            ready,
+            waitable,
             id: port_id,
             owner_pid: pid,
             owner_sid_len: u8::try_from(sid_len).unwrap_or(0),
@@ -898,7 +941,17 @@ pub(super) fn alloc_port_object(
             creator_token,
         },
         |placed| {
-            placed.init_event(|p| &p.ready, 0 /* NotificationEvent */, 0);
+            let waited = placed.get().waited.as_ptr();
+            if waitable {
+                // SAFETY: `waited` is aligned storage for a semaphore in
+                // the body, which is at its final address and not yet
+                // published, so nothing else points at it.
+                wait::init_semaphore(unsafe { &mut *waited.cast() }, 0, i32::MAX);
+            } else {
+                let always = crate::kcore::EventKind::Notification;
+                // SAFETY: as above; an event fits in a semaphore's bytes.
+                unsafe { wait::init_event_raw(waited.cast(), always, true) };
+            }
             Ok(())
         },
     );
@@ -933,11 +986,15 @@ pub(crate) fn register_object_types() {
 /// # Safety
 /// `body` is a live `AlpcPort` with zero remaining references.
 pub(crate) unsafe extern "C" fn deleted(body: *mut c_void) {
-    let p = body.cast::<AlpcPort>();
-    // SAFETY: exclusive access during object deletion.
-    let port = unsafe { &mut *p };
-    let id = port.id;
-    let creator_token = port.creator_token.take();
+    // SAFETY: the object manager gives up the body here and frees its bytes
+    // without dropping them, so what the body owns is moved out to be
+    // dropped; nothing waits on a port without a reference to it.
+    let AlpcPort {
+        id,
+        ready,
+        creator_token,
+        ..
+    } = unsafe { body.cast::<AlpcPort>().read() };
 
     let (removed, ready_wakes) = {
         let mut st = STATE.lock();
@@ -969,6 +1026,7 @@ pub(crate) unsafe extern "C" fn deleted(body: *mut c_void) {
     purge_port_delivered_senders(id);
     finish_removed_port(removed, ready_wakes);
     drop(creator_token);
+    drop(ready);
 }
 
 pub(super) fn current_ids() -> (usize, usize) {

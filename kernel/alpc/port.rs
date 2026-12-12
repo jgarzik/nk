@@ -37,7 +37,7 @@ fn bind_port_body(port_id: PortId, obj: &ObRef<AlpcPort>) {
         state.engine.has_messages(port_id) || state.engine.is_disconnected(port_id)
     };
     if should_signal {
-        obj.signal_ready();
+        obj.arrived();
     }
 }
 
@@ -209,7 +209,8 @@ fn create_port_core(
     };
 
     let leaf = (!name.is_empty()).then(|| crate::object::leaf(&name));
-    let obj = match alloc_port_object(port_id, leaf) {
+    let waitable = flags & ALPC_PORFLG_WAITABLE_PORT != 0;
+    let obj = match alloc_port_object(port_id, leaf, waitable) {
         Ok(o) => o,
         Err(st) => {
             rollback_port(port_id, None);
@@ -461,7 +462,8 @@ pub(super) fn connect_core(
 
     // Create the client-side `AlpcPort` object now so it is registered before
     // the server accepts and sends messages back.
-    let client_obj = match alloc_port_object(client_id, None) {
+    let waitable = port_flags & ALPC_PORFLG_WAITABLE_PORT != 0;
+    let client_obj = match alloc_port_object(client_id, None, waitable) {
         Ok(o) => o,
         Err(st) => {
             rollback_port(client_id, Some(msg_id));
@@ -809,7 +811,7 @@ fn finish_accept_server_port_handle(
 ) -> Result<Option<handle::PendingHandle>, NTSTATUS> {
     let mut out = None;
     if let Some(srv_id) = srv_id_opt {
-        let srv_obj = match alloc_port_object(srv_id, None) {
+        let srv_obj = match alloc_port_object(srv_id, None, false) {
             Ok(o) => o,
             Err(st) => {
                 ready_wake.fire();
