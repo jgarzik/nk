@@ -20,6 +20,12 @@ COMPLETE = re.compile(r"^NK-TEST-COMPLETE pass=(\d+) fail=(\d+) skip=(\d+)$")
 ARMED = re.compile(r"^NK-NEG-ARMED (\S+)$")
 FATAL = re.compile(r"BUGCHECK|KERNEL PANIC")
 PS_NEW = re.compile(r'^ps-new: pid=(\d+) caller=(\d+) image="([^"]+)"$')
+PS_EXIT = re.compile(r'^ps-exit: pid=(\d+) image="[^"]*" status=(0x[0-9a-fA-F]+)$')
+# How many processes must start after LogonUI.exe while it is still there
+# before an installed Windows 10 boot counts it as staying up: its start-up
+# has then run for as long as several services take to start, which a
+# LogonUI that fails while starting does not survive.
+LOGONUI_OUTLIVES = 6
 SE_TOKEN_OPEN = re.compile(
     r"^se-token-open: pid=(\d+) target=(\d+) mode=user desired=(0x[0-9a-fA-F]+) granted=(0x[0-9a-fA-F]+)$"
 )
@@ -347,6 +353,10 @@ class Win10NtfsCheckpoint:
         self.dwm_pids = set()
         self.dwm_wrong_parent = []
         self.dwm_token_opened = False
+        self.logonui_pids = set()
+        self.logonui_wrong_parent = []
+        self.logonui_exits = []
+        self.started_after_logonui = 0
 
     def observe(self, line):
         if line.startswith("NK-OS-BOOT started ") and line.lower().endswith("smss.exe"):
@@ -369,6 +379,20 @@ class Win10NtfsCheckpoint:
                     self.dwm_pids.add(pid)
                 else:
                     self.dwm_wrong_parent.append((pid, caller))
+            if leaf == "logonui.exe":
+                if caller in self.winlogon_pids:
+                    self.logonui_pids.add(pid)
+                else:
+                    self.logonui_wrong_parent.append((pid, caller))
+            elif self.logonui_pids and not self.logonui_exits:
+                self.started_after_logonui += 1
+            return
+
+        match = PS_EXIT.match(line)
+        if match:
+            pid, status = match.groups()
+            if pid in self.logonui_pids:
+                self.logonui_exits.append((pid, status))
             return
 
         match = SE_TOKEN_OPEN.match(line)
@@ -377,8 +401,24 @@ class Win10NtfsCheckpoint:
             if pid in self.dwm_pids and target == pid and int(granted, 16) & TOKEN_QUERY:
                 self.dwm_token_opened = True
 
+    def logonui_stayed(self):
+        """LogonUI.exe outlived the processes started after it."""
+        return (
+            bool(self.logonui_pids)
+            and not self.logonui_exits
+            and self.started_after_logonui >= LOGONUI_OUTLIVES
+        )
+
     def ready(self):
-        return self.smss_started and self.services_started and self.lsass_started and self.dwm_token_opened
+        """Nothing more to wait for: every milestone is there, or LogonUI.exe
+        has gone, which no later line can mend."""
+        return (
+            self.smss_started
+            and self.services_started
+            and self.lsass_started
+            and self.dwm_token_opened
+            and (self.logonui_stayed() or bool(self.logonui_exits))
+        )
 
     def problems(self):
         problems = []
@@ -400,6 +440,22 @@ class Win10NtfsCheckpoint:
                 problems.append("winlogon.exe did not launch dwm.exe")
         elif not self.dwm_token_opened:
             problems.append("Winlogon-launched dwm.exe did not open its own primary token with TOKEN_QUERY")
+        if not self.logonui_pids:
+            if self.logonui_wrong_parent:
+                detail = ", ".join(f"pid={p} caller={c}" for p, c in self.logonui_wrong_parent)
+                problems.append(f"LogonUI.exe did not launch from winlogon.exe (observed {detail})")
+            else:
+                problems.append("winlogon.exe did not launch LogonUI.exe")
+        elif self.logonui_exits:
+            problems += [
+                f"LogonUI.exe (pid {pid}) exited with status {status}"
+                for pid, status in self.logonui_exits
+            ]
+        elif not self.logonui_stayed():
+            problems.append(
+                "LogonUI.exe was not seen to stay up: "
+                f"{self.started_after_logonui} of {LOGONUI_OUTLIVES} later process starts seen"
+            )
         return problems
 
 
