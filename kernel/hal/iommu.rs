@@ -779,6 +779,20 @@ pub(crate) fn query_input_mapping(bdf: PciBdf) -> Option<u32> {
 pub(crate) struct IrHandle<'a>(&'a mut HwIommu);
 
 impl IrHandle<'_> {
+    /// Have the backend take whatever memory remapping an interrupt of
+    /// `bdf` will need. Called before `Rank::InterruptRouting` is held:
+    /// the allocations below, made under it, must take none.
+    pub(crate) fn prepare(&mut self, bdf: PciBdf) {
+        crate::arch::iommu_ir_prepare(self.0, bdf);
+    }
+
+    /// True if a remapped interrupt is requested by a message in a format
+    /// of its own that carries the handle; false if by the message an
+    /// unremapped one would use.
+    pub(crate) fn uses_remappable_format(&self) -> bool {
+        crate::arch::iommu_ir_uses_remappable_format(self.0)
+    }
+
     pub(crate) fn alloc_ioapic(
         &mut self,
         ioapic_id: u8,
@@ -835,6 +849,16 @@ pub(crate) fn ir_active() -> bool {
         .lock()
         .as_ref()
         .is_some_and(|s| crate::arch::iommu_ir_active(&s.hw))
+}
+
+/// True if a remapped interrupt's message carries its handle
+/// ([`IrHandle::uses_remappable_format`]).
+#[allow(dead_code)]
+pub(crate) fn ir_uses_remappable_format() -> bool {
+    IOMMU
+        .lock()
+        .as_ref()
+        .is_some_and(|s| crate::arch::iommu_ir_uses_remappable_format(&s.hw))
 }
 
 /// Read live hardware Interrupt Remapping status (`GSTS.IRES/QIES/CFIS` and

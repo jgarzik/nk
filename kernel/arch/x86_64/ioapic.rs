@@ -9,27 +9,49 @@
 //! holds the lock of `hal::interrupt`.
 //!
 //! A level-triggered interrupt needs no acknowledgement here beyond the
-//! local APIC's end-of-interrupt, which the local APIC passes on.
+//! local APIC's end-of-interrupt, which the local APIC passes on. The
+//! exception is a line whose interrupt remapping delivers it to the
+//! processor edge-triggered ([`LineRemapping::EdgeDelivered`]): the local
+//! APIC passes on nothing for it, and NK writes the vector to the I/O
+//! APIC's EOI register itself ([`line_interrupt_ended`]).
 
 use super::smp;
 use crate::hal::platform;
 #[cfg(feature = "selftest")]
 use crate::memory::io::IoMapping;
 use crate::memory::{self, io::Mmio};
-use nk_hal::interrupt::Line;
+use nk_hal::interrupt::{Line, LineRemapping};
 #[cfg(feature = "selftest")]
 use nk_hal::interrupt::{Polarity, Trigger};
 use nk_hal::x86::{
     DEVICE_VECTORS, MAX_IO_APICS, REDIRECTION_MASKED, VectorMap, device_irql_of_vector,
-    io_apic_inputs, irql_of_vector, message, message_remappable, redirection,
-    redirection_remappable, redirection_target,
+    io_apic_has_eoi_register, io_apic_inputs, irql_of_vector, message, message_remappable,
+    redirection, redirection_remappable, redirection_target,
 };
+use nk_kcore::BootOnce;
 
 const INDEX: usize = 0x00;
 const DATA: usize = 0x10;
-const IOAPIC_MMIO_LEN: usize = 0x20;
+/// The EOI register, a register of its own outside the index register's
+/// reach: no lock orders a write to it.
+const EOI: usize = 0x40;
+const IOAPIC_MMIO_LEN: usize = 0x44;
 const REG_VERSION: u32 = 1;
 const REG_REDIRECTION: u32 = 0x10;
+
+/// The EOI register of each I/O APIC that has one, in [`LineController`]
+/// order.
+static EOI_REGISTERS: BootOnce<[Option<Mmio<'static>>; MAX_IO_APICS]> = BootOnce::new();
+
+/// The interrupt a level-triggered line raised on `vector` has been served,
+/// and the local APIC will pass nothing on, having received it
+/// edge-triggered ([`LineRemapping::EdgeDelivered`]): tell the I/O APICs,
+/// of which the one that raised it lets the line's next interrupt through.
+pub(super) fn line_interrupt_ended(vector: u32) {
+    for mmio in EOI_REGISTERS.try_get().into_iter().flatten().flatten() {
+        mmio.write32(EOI, vector);
+    }
+}
 
 #[derive(Clone, Copy)]
 struct IoApicEntry {
@@ -37,6 +59,8 @@ struct IoApicEntry {
     mmio: Mmio<'static>,
     gsi_base: u32,
     inputs: u32,
+    /// It has an EOI register.
+    has_eoi: bool,
 }
 
 impl IoApicEntry {
@@ -71,6 +95,7 @@ impl LineController {
     /// every input (firmware may have left its timer or other lines routed).
     pub(crate) fn init(&mut self) {
         self.len = 0;
+        let mut eoi_registers = [None; MAX_IO_APICS];
         for io in platform::get().controllers.io_apics() {
             if self.len >= MAX_IO_APICS {
                 break;
@@ -91,9 +116,15 @@ impl LineController {
                 mmio,
                 gsi_base: io.gsi_base,
                 inputs: 0,
+                has_eoi: false,
             };
-            let inputs = io_apic_inputs(entry.read(REG_VERSION));
+            let version = entry.read(REG_VERSION);
+            let inputs = io_apic_inputs(version);
             entry.inputs = inputs;
+            if io_apic_has_eoi_register(version) {
+                eoi_registers[self.len] = Some(mmio);
+                entry.has_eoi = true;
+            }
             for input in 0..inputs {
                 let register = REG_REDIRECTION + 2 * input;
                 let cur = entry.read(register);
@@ -102,6 +133,7 @@ impl LineController {
             self.entries[self.len] = Some(entry);
             self.len += 1;
         }
+        EOI_REGISTERS.init(eoi_registers);
     }
 
     /// The I/O APIC that global system interrupt `gsi` is an input of, and
@@ -127,20 +159,25 @@ impl LineController {
     }
 
     /// Have `line` raise `vector` on processor `processor`, masked for now.
-    /// When `irte_handle` is `Some(handle)`, programs the RTE in Intel VT-d
+    /// With [`LineRemapping::Handle`] the entry is written in Intel VT-d
     /// Remappable Format (`bit 48 = 1`, `vector` in `[7:0]` for level EOI).
-    pub(crate) fn line_route_with_irte(
+    /// With [`LineRemapping::EdgeDelivered`] a level-triggered line needs
+    /// an I/O APIC with an EOI register: `false` if it has none.
+    pub(crate) fn line_route(
         &mut self,
         line: Line,
         vector: u32,
         _level: u8,
         processor: usize,
-        irte_handle: Option<u16>,
+        remapping: LineRemapping,
     ) -> bool {
         let Some((io, register)) = self.input(line.gsi) else {
             return false;
         };
-        if let Some(handle) = irte_handle {
+        if remapping.ends_at_controller(line.trigger) && !io.has_eoi {
+            return false;
+        }
+        if let LineRemapping::Handle(handle) = remapping {
             let (lo, hi) =
                 redirection_remappable(vector, handle, line.trigger, line.polarity, true);
             // Masked first, so the input never fires half written.

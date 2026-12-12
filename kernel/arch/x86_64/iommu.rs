@@ -100,6 +100,24 @@ impl HwIommu {
         backend!(self, hw => hw.ir_active())
     }
 
+    /// True if a remapped interrupt is requested by a message in a format
+    /// of its own that carries the handle (VT-d's remappable format);
+    /// false if by the message an unremapped one would use.
+    pub(crate) fn ir_uses_remappable_format(&self) -> bool {
+        match self {
+            Self::Vtd(_) => true,
+        }
+    }
+
+    /// Do whatever remapping an interrupt of `bdf` will need that takes
+    /// memory, ahead of the interrupt routing lock. VT-d has one table,
+    /// made when it started.
+    pub(crate) fn ir_prepare(&mut self, _bdf: PciBdf) {
+        match self {
+            Self::Vtd(_) => {}
+        }
+    }
+
     pub(crate) fn ir_status(&self) -> Option<IrStatus> {
         backend!(self, hw => hw.ir_status())
     }

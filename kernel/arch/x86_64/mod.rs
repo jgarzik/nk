@@ -52,13 +52,27 @@ pub(crate) fn line_controller_route(
     vector: u32,
     level: u8,
     processor: usize,
-    irte_handle: Option<u16>,
+    remapping: nk_hal::interrupt::LineRemapping,
 ) -> bool {
-    ctrl.line_route_with_irte(line, vector, level, processor, irte_handle)
+    ctrl.line_route(line, vector, level, processor, remapping)
+}
+
+/// Tell the controller of the line that raised `vector` that its
+/// interrupt has been served (`hal::interrupt::ended_at_controller`).
+pub(crate) fn line_interrupt_ended(vector: u32) {
+    ioapic::line_interrupt_ended(vector);
 }
 
 pub(crate) fn iommu_ir_active(hw: &iommu::HwIommu) -> bool {
     hw.ir_active()
+}
+
+pub(crate) fn iommu_ir_uses_remappable_format(hw: &iommu::HwIommu) -> bool {
+    hw.ir_uses_remappable_format()
+}
+
+pub(crate) fn iommu_ir_prepare(hw: &mut iommu::HwIommu, bdf: nk_hal::iommu::PciBdf) {
+    hw.ir_prepare(bdf);
 }
 
 pub(crate) fn iommu_ir_status(hw: &iommu::HwIommu) -> Option<crate::hal::iommu::IrStatus> {

@@ -55,14 +55,24 @@ pub(crate) fn line_controller_route(
     vector: u32,
     level: u8,
     processor: usize,
-    _irte_handle: Option<u16>,
+    _remapping: nk_hal::interrupt::LineRemapping,
 ) -> bool {
     ctrl.line_route(line, vector, level, processor)
 }
 
+/// Nothing to do: no line is routed so that its interrupt's end has to be
+/// told to the GIC apart from the end of interrupt itself.
+pub(crate) fn line_interrupt_ended(_vector: u32) {}
+
 pub(crate) fn iommu_ir_active(_hw: &iommu::HwIommu) -> bool {
     false
 }
+
+pub(crate) fn iommu_ir_uses_remappable_format(_hw: &iommu::HwIommu) -> bool {
+    false
+}
+
+pub(crate) fn iommu_ir_prepare(_hw: &mut iommu::HwIommu, _bdf: nk_hal::iommu::PciBdf) {}
 
 pub(crate) fn iommu_ir_status(_hw: &iommu::HwIommu) -> Option<crate::hal::iommu::IrStatus> {
     None
