@@ -1609,12 +1609,16 @@ pub(crate) unsafe extern "C" fn FsRtlOplockBreakH(
     }
 }
 
-/// [`FsRtlOplockBreakToNone`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtloplockbreaktonone).
+/// [`FsRtlOplockBreakToNone`](https://microsoft.github.io/windows-docs-rs/doc/windows/Wdk/Storage/FileSystem/fn.FsRtlOplockBreakToNone.html)
+/// (`ntifs.h`). `IrpSp` is not read: the request's stack location is the
+/// IRP's current one, as for `FsRtlOplockBreakToNoneEx`, which has no
+/// such parameter.
 ///
 /// # Safety
 /// `oplock` points to the FCB's `OPLOCK` field; `irp` is null or a live IRP.
 pub(crate) unsafe extern "C" fn FsRtlOplockBreakToNone(
     oplock: *mut *mut c_void,
+    _irp_sp: *mut IO_STACK_LOCATION,
     irp_ptr: *mut IRP,
     context: *mut c_void,
     completion: *mut c_void,
