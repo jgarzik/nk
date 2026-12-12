@@ -1833,10 +1833,9 @@ pub(crate) unsafe extern "C" fn ObWaitForMultipleObjects(
             Ok(found) => found,
             Err(st) => return st,
         };
-        let Some(disp) = obj.waitable_dispatcher() else {
+        let Some(disp) = super::event::waited_among(&obj, wait_type == 0) else {
             return STATUS_INVALID_HANDLE;
         };
-        let disp = disp.cast::<nk_ntabi::ke::DISPATCHER_HEADER>();
         if wait_type == 0 && ptrs.contains(&disp) {
             return STATUS_INVALID_PARAMETER_2;
         }

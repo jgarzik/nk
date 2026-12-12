@@ -186,10 +186,18 @@ pub(crate) unsafe extern "C" fn wcp_deleted(body: *mut c_void) {
 /// What a wait completion packet waits on for `target`: what a wait on
 /// its handle waits on (the object itself, a port's readiness, a file
 /// object's event). Nothing for an object that cannot be waited on, and
-/// nothing for a mutant: taking a mutant needs a thread to own it, and
-/// Windows refuses one.
+/// nothing for a mutant or a completion port, which Windows refuses:
+/// taking a mutant needs a thread to own it, and a completion port is
+/// where packets go, not what one waits for.
 fn waited_header(target: &object::ObRef) -> Option<*mut DISPATCHER_HEADER> {
-    if core::ptr::eq(target.object_type(), &raw const object::MUTANT_TYPE) {
+    let refused = [
+        &raw const object::MUTANT_TYPE,
+        &raw const object::IO_COMPLETION_TYPE,
+    ];
+    if refused
+        .iter()
+        .any(|&ty| core::ptr::eq(target.object_type(), ty))
+    {
         return None;
     }
     target.waitable_dispatcher().map(|header| header.cast())

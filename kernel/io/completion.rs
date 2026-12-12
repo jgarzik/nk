@@ -132,11 +132,15 @@ unsafe impl object::WeakGuarded<QueueState> for crate::executive::tp::WorkerFact
 /// Body of an `IO_COMPLETION_TYPE` object.
 #[repr(C)]
 pub(crate) struct IoCompletion {
-    /// Signaled whenever `queue` is non-empty (`NotificationEvent`).
+    /// Signaled whenever `queue` is non-empty (`NotificationEvent`). First
+    /// in the body: it is what a wait on a handle to the port waits on
+    /// (`object::event::waitable_dispatcher`).
     ready: object::Opaque<KEVENT>,
     queue: SpinLock<QueueState>,
     concurrency: u32,
 }
+
+const _: () = assert!(core::mem::offset_of!(IoCompletion, ready) == 0);
 
 // SAFETY: `IO_COMPLETION_TYPE` bodies are `IoCompletion` initialized before publication.
 unsafe impl object::TypedBody for IoCompletion {
@@ -268,13 +272,39 @@ impl IoCompletion {
             unsafe { wf.upgrade(q.witness()) }
         });
         drop(q);
-        // Signal waiters outside `queue` lock (ObjectLock is taken outside ranked locks).
-        // SAFETY: `self.ready` is an initialized `KEVENT` inside `self`.
-        unsafe { wait::set_event_raw(self.ready.as_ptr(), 0) };
+        self.sync_ready();
         if let Some(wf) = wf_ref {
             crate::executive::tp::on_iocp_packet(wf);
         }
         STATUS_SUCCESS
+    }
+
+    /// Make `ready` say whether a packet is queued. Called after every
+    /// change to `queue`, outside its lock: the dispatcher lock the event
+    /// takes is outside the ranked locks, so the event cannot be written
+    /// while `queue` is held.
+    ///
+    /// The event is written from one reading of the queue, and the queue
+    /// read again. If it changed in between, the event is written again.
+    /// Whichever caller writes the event last has then seen the queue
+    /// agree with what it wrote, and a later change brings its own call:
+    /// the event is not left signaled over an empty queue, where a wait on
+    /// the port's handle would be satisfied for ever, nor clear over a
+    /// packet.
+    fn sync_ready(&self) {
+        loop {
+            let queued = !self.queue.lock().packets.is_empty();
+            if queued {
+                // SAFETY: `self.ready` is an initialized `KEVENT` inside `self`.
+                unsafe { wait::set_event_raw(self.ready.as_ptr(), 0) };
+            } else {
+                // SAFETY: as above.
+                unsafe { wait::clear_event_raw(self.ready.as_ptr()) };
+            }
+            if self.queue.lock().packets.is_empty() != queued {
+                break;
+            }
+        }
     }
 
     /// Current queue depth of `self`.
@@ -314,13 +344,7 @@ impl IoCompletion {
         let became_empty = q.packets.is_empty();
         drop(q);
         if became_empty {
-            // Clear `ready` only if still empty to avoid lost wakeups.
-            // SAFETY: `self.ready` is a live `KEVENT`.
-            unsafe { wait::clear_event_raw(self.ready.as_ptr()) };
-            if !self.queue.lock().packets.is_empty() {
-                // SAFETY: `self.ready` is a live `KEVENT`.
-                unsafe { wait::set_event_raw(self.ready.as_ptr(), 0) };
-            }
+            self.sync_ready();
         }
         seh::for_each_drop_on_unwind(minis.into_iter(), |mp| {
             // SAFETY: `mp` came from `post_with_mini` and is finished outside the queue lock.

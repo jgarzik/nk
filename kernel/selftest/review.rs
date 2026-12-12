@@ -49,6 +49,7 @@ pub(super) static GROUP: Group = Group {
         "io.thread-irp.cancel-pin",
         "io.wmi.query-block",
         "io.completion.timeout",
+        "io.completion.wait",
         "io.alpc.receive-timeout",
         "tm.reg-tx.lifecycle",
         "po.info.capabilities",
@@ -852,6 +853,7 @@ fn run(r: &mut Report, _: &BootInfo) {
     r.check("io.thread-irp.cancel-pin", io_thread_irp_cancel_pin);
     r.check("io.wmi.query-block", io_wmi_query_block);
     r.check("io.completion.timeout", io_completion_timeout);
+    r.check("io.completion.wait", io_completion_wait);
     r.check("io.alpc.receive-timeout", alpc_receive_timeout);
     r.check("tm.reg-tx.lifecycle", tm_reg_tx_lifecycle);
     r.check("po.info.capabilities", po_info_capabilities);
@@ -3106,6 +3108,120 @@ fn etw_trace_control() -> Result<(), &'static str> {
     }
     if st_after_stop != STATUS_WMI_INSTANCE_NOT_FOUND {
         return Err("NtTraceControl(QueryLogger) still found stopped session");
+    }
+    Ok(())
+}
+
+/// A handle to a completion port can be waited on, as `win32kfull.sys`
+/// does with a thread's input port in `MsgWaitForMultipleObjectsEx`. As
+/// Windows 10 answers: the wait is satisfied while a packet is queued and
+/// takes none, a wait for any of several handles names the port's place,
+/// and a wait for all of them refuses a port with `STATUS_INVALID_HANDLE`,
+/// alone or not, with a packet or without.
+fn io_completion_wait() -> Result<(), &'static str> {
+    use crate::syscall::nt::{
+        NtCreateEvent, NtCreateIoCompletion, NtRemoveIoCompletion, NtSetIoCompletion,
+        NtWaitForMultipleObjects, NtWaitForSingleObject,
+    };
+    use nk_ntabi::io::IO_STATUS_BLOCK;
+    use nk_ntabi::ob::Handle;
+    use nk_ntabi::status::{STATUS_INVALID_HANDLE, STATUS_SUCCESS, STATUS_TIMEOUT};
+    const WAIT_ALL: u32 = 0;
+    const WAIT_ANY: u32 = 1;
+    let (mut port, mut event) = (Handle::NULL, Handle::NULL);
+    // SAFETY: the handles are written to this stack.
+    let made = unsafe {
+        [
+            NtCreateIoCompletion(&raw mut port, 0x001F_0003, core::ptr::null(), 0),
+            NtCreateEvent(&raw mut event, 0x001F_0003, core::ptr::null(), 0, 0),
+        ]
+    };
+    if made != [STATUS_SUCCESS; 2] {
+        return Err("no completion port or event");
+    }
+    let no_wait = 0i64;
+    let both = [event, port];
+    // SAFETY: the port made above; the time limit is on this stack.
+    let wait = || unsafe { NtWaitForSingleObject(port, 0, &raw const no_wait) };
+    let several = |handles: &[Handle], wait_type: u32| {
+        // SAFETY: the handles and the time limit are on the caller's stack.
+        unsafe {
+            NtWaitForMultipleObjects(
+                handles.len() as u32,
+                handles.as_ptr().cast(),
+                wait_type,
+                0,
+                &raw const no_wait,
+            )
+        }
+    };
+    let post = || {
+        // SAFETY: the port made above; a packet of plain numbers.
+        unsafe {
+            NtSetIoCompletion(
+                port,
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                STATUS_SUCCESS,
+                5,
+            )
+        }
+    };
+    let remove = || {
+        let (mut key, mut context) = (core::ptr::null_mut(), core::ptr::null_mut());
+        // SAFETY: an all-zero `IO_STATUS_BLOCK` is valid.
+        let mut iosb: IO_STATUS_BLOCK = unsafe { core::mem::zeroed() };
+        // SAFETY: every pointer is to this stack; the port is the one made above.
+        unsafe {
+            NtRemoveIoCompletion(
+                port,
+                &raw mut key,
+                &raw mut context,
+                &raw mut iosb,
+                &raw const no_wait,
+            )
+        }
+    };
+    let empty = [
+        wait(),
+        several(&both, WAIT_ANY),
+        several(&[port], WAIT_ALL),
+        several(&both, WAIT_ALL),
+    ];
+    let posted = [
+        post(),
+        post(),
+        wait(),
+        wait(),
+        several(&both, WAIT_ANY),
+        several(&[port], WAIT_ALL),
+        remove(),
+        wait(),
+        remove(),
+        wait(),
+        remove(),
+    ];
+    let _ = handle::close(port.as_u64());
+    let _ = handle::close(event.as_u64());
+    if empty[..2] != [STATUS_TIMEOUT; 2] {
+        return Err("an empty port did not leave a wait unsatisfied");
+    }
+    if empty[2..] != [STATUS_INVALID_HANDLE; 2] || posted[5] != STATUS_INVALID_HANDLE {
+        return Err("a wait for all of its handles took a completion port");
+    }
+    if posted[..4] != [STATUS_SUCCESS; 4] || posted[4] != 1 {
+        return Err("a queued packet did not satisfy every wait on the port, at its place");
+    }
+    if posted[6..]
+        != [
+            STATUS_SUCCESS,
+            STATUS_SUCCESS,
+            STATUS_SUCCESS,
+            STATUS_TIMEOUT,
+            STATUS_TIMEOUT,
+        ]
+    {
+        return Err("the waits took a packet, or the port stayed signaled once empty");
     }
     Ok(())
 }

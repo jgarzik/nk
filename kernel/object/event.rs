@@ -240,6 +240,8 @@ pub(crate) fn open_event(
 /// Return the dispatcher header pointer to wait on for an object of type `ty`:
 /// most waitable objects begin with `DISPATCHER_HEADER`; `FILE_OBJECT` waits on
 /// its embedded `FILE_OBJECT.Event` (matching Windows `IoFileObjectType.DefaultObject`).
+/// A completion port begins with the event that is signaled while a packet
+/// is queued: a wait on its handle is satisfied then and takes no packet.
 ///
 /// # Safety
 /// `body` must point to a live object of type `ty`.
@@ -259,10 +261,26 @@ pub(super) unsafe fn waitable_dispatcher(body: *mut u8, ty: &ObjectType) -> Opti
         &raw const object::SEMAPHORE_TYPE,
         &raw const object::ALPC_PORT_TYPE,
         &raw const object::JOB_TYPE,
+        &raw const object::IO_COMPLETION_TYPE,
     ]
     .iter()
     .any(|&known| core::ptr::eq(ty, known))
     .then(|| body.cast())
+}
+
+/// What a wait on several handles waits on for `held`, one of them: what a
+/// wait on its handle alone does, except that a wait for all of the
+/// handles (`all`) takes no completion port. Windows refuses one there,
+/// alone or among others, as it refuses an object that cannot be waited
+/// on.
+pub(super) fn waited_among(
+    held: &ObRef,
+    all: bool,
+) -> Option<*mut nk_ntabi::ke::DISPATCHER_HEADER> {
+    if all && core::ptr::eq(held.object_type(), &raw const object::IO_COMPLETION_TYPE) {
+        return None;
+    }
+    held.waitable_dispatcher().map(|header| header.cast())
 }
 
 /// [`ZwWaitForSingleObject`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-zwwaitforsingleobject):
@@ -398,10 +416,9 @@ pub(crate) fn wait_for_multiple_objects(
     };
     for &h in &raw_handles[..n] {
         let (held, _) = handle::reference_for(h.as_u64(), None, SYNCHRONIZE, rq)?;
-        let Some(p) = held.waitable_dispatcher() else {
+        let Some(p) = waited_among(&held, wait_type == 0) else {
             return Err(nk_ntabi::nt_err!(STATUS_INVALID_HANDLE));
         };
-        let p = p.cast::<nk_ntabi::ke::DISPATCHER_HEADER>();
         if wait_type == 0 && ptrs.contains(&p) {
             return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER_2));
         }

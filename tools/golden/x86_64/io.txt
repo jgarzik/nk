@@ -19,6 +19,7 @@ io.fast-ioctl.user-probe ok
 io.thread-irp.cancel-pin ok
 io.wmi.query-block ok
 io.completion.timeout ok
+io.completion.wait ok
 io.alpc.receive-timeout ok
 io.pend-dpc ok
 io.pend-timer ok
