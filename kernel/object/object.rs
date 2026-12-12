@@ -336,6 +336,17 @@ impl ObjectType {
         }
     }
 
+    /// The access a new handle to an object of this type carries when
+    /// it was asked for, and has been allowed, `access`: the generic
+    /// rights as what they stand for ([`Self::resolve_access`]), and of
+    /// those only the rights the type has (its `ValidAccessMask`) and
+    /// `ACCESS_SYSTEM_SECURITY`, which a handle of any type may carry.
+    /// Windows makes the handle without the rest and says nothing.
+    pub(crate) fn handle_access(&self, access: u32) -> u32 {
+        self.resolve_access(access)
+            & (self.initializer().ValidAccessMask | nk_security::access::ACCESS_SYSTEM_SECURITY)
+    }
+
     /// This type's `GenericAll` access mask.
     pub(crate) fn generic_all(&self) -> u32 {
         self.generic_mapping_copy().GenericAll

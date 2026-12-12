@@ -41,6 +41,7 @@ pub(super) static GROUP: Group = Group {
         "ob.wait-handles.narrow",
         "ob.wait-handles.types",
         "ob.query-object",
+        "ob.valid-access",
     ],
     run,
     manual: false,
@@ -249,6 +250,7 @@ fn run(r: &mut Report, _: &BootInfo) {
     r.check("ob.wait-handles.narrow", wait_handles::narrow);
     r.check("ob.wait-handles.types", wait_handles::types);
     r.check("ob.query-object", query::object);
+    r.check("ob.valid-access", valid_access::handles);
 }
 
 /// Regression test, and
@@ -1721,5 +1723,134 @@ mod query {
         let _ = NtClose(unnamed);
         let _ = NtClose(named);
         verdict
+    }
+}
+
+/// What access a handle carries when it is made, against Windows 10 19045
+/// (measured from user mode on the test oracle): no right outside its
+/// type's valid access mask, whatever was asked for and whoever granted
+/// it, except `ACCESS_SYSTEM_SECURITY`, which every type's handles may
+/// carry. The handles here are made by kernel mode, for which NK applies
+/// the same mask; what Windows does for a kernel handle was not measured.
+mod valid_access {
+    use crate::syscall::nt::{
+        NtClose, NtCreateDirectoryObject, NtCreateEvent, NtCreateMutant, NtDuplicateObject,
+        NtQueryObject,
+    };
+    use core::ptr::null;
+    use nk_ntabi::ob::Handle;
+    use nk_ntabi::status::STATUS_SUCCESS;
+
+    const CURRENT_PROCESS: Handle = Handle::from_u64(u64::MAX);
+    const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
+    const GENERIC_ALL: u32 = 0x1000_0000;
+    const ACCESS_SYSTEM_SECURITY: u32 = 0x0100_0000;
+
+    /// The access `handle` carries, and the handle closed.
+    fn granted(handle: Handle) -> Option<u32> {
+        let mut basic = [0u32; 14];
+        // SAFETY: the buffer is 56 bytes of this stack.
+        let status = unsafe {
+            NtQueryObject(
+                handle,
+                0,
+                basic.as_mut_ptr().cast(),
+                56,
+                core::ptr::null_mut(),
+            )
+        };
+        let _ = NtClose(handle);
+        (status == STATUS_SUCCESS).then_some(basic[1])
+    }
+
+    fn event(access: u32) -> Option<u32> {
+        let mut handle = Handle::NULL;
+        // SAFETY: the handle is written to this stack.
+        let status = unsafe { NtCreateEvent(&raw mut handle, access, null(), 0, 0) };
+        (status == STATUS_SUCCESS).then(|| granted(handle))?
+    }
+
+    fn mutant(access: u32) -> Option<u32> {
+        let mut handle = Handle::NULL;
+        // SAFETY: the handle is written to this stack.
+        let status = unsafe { NtCreateMutant(&raw mut handle, access, null(), 0) };
+        (status == STATUS_SUCCESS).then(|| granted(handle))?
+    }
+
+    fn directory(access: u32) -> Option<u32> {
+        let mut handle = Handle::NULL;
+        // SAFETY: the handle is written to this stack.
+        let status = unsafe { NtCreateDirectoryObject(&raw mut handle, access, null()) };
+        (status == STATUS_SUCCESS).then(|| granted(handle))?
+    }
+
+    /// A duplicate of a full-access event's handle asked for `access`.
+    fn duplicate(access: u32) -> Option<u32> {
+        let mut source = Handle::NULL;
+        // SAFETY: the handle is written to this stack.
+        let status = unsafe { NtCreateEvent(&raw mut source, 0x001F_0003, null(), 0, 0) };
+        if status != STATUS_SUCCESS {
+            return None;
+        }
+        let mut second = Handle::NULL;
+        // SAFETY: the handle is written to this stack.
+        let status = unsafe {
+            NtDuplicateObject(
+                CURRENT_PROCESS,
+                source,
+                CURRENT_PROCESS,
+                &raw mut second,
+                access,
+                0,
+                0,
+            )
+        };
+        let _ = NtClose(source);
+        (status == STATUS_SUCCESS).then(|| granted(second))?
+    }
+
+    pub(super) fn handles() -> Result<(), &'static str> {
+        // An event's valid access is 0x1F0003.
+        for (asked, carried) in [
+            (0, 0),
+            (1, 1),
+            (4, 0),
+            (0xFFFF, 3),
+            (0x001F_0007, 0x001F_0003),
+            (0x001F_FFFF, 0x001F_0003),
+            (0x00E0_0000, 0),
+            (MAXIMUM_ALLOWED, 0x001F_0003),
+            (GENERIC_ALL, 0x001F_0003),
+            (ACCESS_SYSTEM_SECURITY, ACCESS_SYSTEM_SECURITY),
+            (0xFFFF_FFFF, 0x011F_0003),
+            (0xFEFF_FFFF, 0x001F_0003),
+        ] {
+            if event(asked) != Some(carried) {
+                return Err("a new event's handle carries access Windows' would not");
+            }
+        }
+        // A mutant's is 0x1F0001, a directory's 0xF000F: no SYNCHRONIZE.
+        if mutant(0x001F_FFFF) != Some(0x001F_0001) || mutant(0xFFFF) != Some(1) {
+            return Err("a new mutant's handle carries access Windows' would not");
+        }
+        if directory(0x001F_FFFF) != Some(0x000F_000F)
+            || directory(0x0010_0000) != Some(0)
+            || directory(MAXIMUM_ALLOWED) != Some(0x000F_000F)
+        {
+            return Err("a new directory's handle carries access Windows' would not");
+        }
+        // A duplicate asked for more than the type has gets what it has.
+        for (asked, carried) in [
+            (4, 0),
+            (0xFFFF, 3),
+            (0x001F_0007, 0x001F_0003),
+            (0x001F_FFFF, 0x001F_0003),
+            (GENERIC_ALL, 0x001F_0003),
+        ] {
+            if duplicate(asked) != Some(carried) {
+                return Err("a duplicate carries access Windows' would not");
+            }
+        }
+        Ok(())
     }
 }

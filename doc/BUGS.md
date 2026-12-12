@@ -393,15 +393,6 @@ more), which was not measured: NK refuses those with
 user mode with pointers it cannot read, or with an alert or a user APC
 pending; the dispatcher's own tests hold the latter.
 
-### A type's valid access mask is not consulted
-
-Each object type carries Windows' valid access mask, and nothing in NK
-reads it when a handle is made. On Windows a handle duplicated with a
-right outside the mask is made without that right (a window station's
-handle asked for `SYNCHRONIZE` is made and cannot be waited on:
-`STATUS_ACCESS_DENIED`); what an open or a create does with such a right
-is not measured.
-
 ### UI-language services answer for one fixed language
 
 `NtQueryDefaultUILanguage`, `NtQueryInstallUILanguage` and

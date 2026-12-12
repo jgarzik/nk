@@ -823,7 +823,7 @@ impl PendingHandle {
         let target = if kernel { None } else { target };
         let handle_table = Self::resolve_table(&target, kernel).ok_or(STATUS_INVALID_HANDLE)?;
         let ty = obj.object_type();
-        let mut granted = ty.resolve_access(access);
+        let mut granted = ty.handle_access(access);
         if handle_table.0.read().closed {
             return Err(STATUS_PROCESS_IS_TERMINATING);
         }
@@ -1153,7 +1153,7 @@ pub(in crate::object) unsafe fn open_in_at(
     // SAFETY: `target` keeps `process` and its `ObjectTable` alive.
     let handle_table = unsafe { process_table(target.as_ptr()) }.ok_or(STATUS_INVALID_HANDLE)?;
     let ty = owned_obj.object_type();
-    let mut granted = ty.resolve_access(access);
+    let mut granted = ty.handle_access(access);
     if handle_table.0.read().closed {
         return Err(STATUS_PROCESS_IS_TERMINATING);
     }

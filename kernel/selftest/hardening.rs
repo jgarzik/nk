@@ -4471,8 +4471,11 @@ nk_harden_ss_end:
                 return Err("NtDuplicateObject allowed UserMode access escalation");
             }
 
-            // 2. `NtWaitForSingleObject` on a non-waitable handle (directory) returns
-            //    `STATUS_INVALID_HANDLE` instead of bugchecking.
+            // 2. `NtWaitForSingleObject` on a handle to an object that cannot be
+            //    waited on (a directory) is refused instead of bugchecking. A
+            //    directory's handle never carries `SYNCHRONIZE`, which its type
+            //    does not have, so the refusal is `STATUS_ACCESS_DENIED`, as on
+            //    Windows.
             let dir_slot = ubuf.wrapping_add(16).cast::<nk_ntabi::ob::Handle>();
             let st = as_user_mode(|| {
                 // SAFETY: `dir_slot` is writable user memory.
@@ -4494,9 +4497,9 @@ nk_harden_ss_end:
                 unsafe { crate::syscall::nt::NtWaitForSingleObject(dir_h, 0, core::ptr::null()) }
             });
             let _ = as_user_mode(|| crate::syscall::nt::NtClose(dir_h));
-            if st_wait != STATUS_INVALID_HANDLE {
+            if st_wait != STATUS_ACCESS_DENIED {
                 return Err(
-                    "NtWaitForSingleObject on directory did not return STATUS_INVALID_HANDLE",
+                    "NtWaitForSingleObject on directory did not return STATUS_ACCESS_DENIED",
                 );
             }
 
