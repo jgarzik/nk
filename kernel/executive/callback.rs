@@ -41,8 +41,6 @@ pub(super) use crate::object::object;
 use core::ffi::c_void;
 use core::mem::MaybeUninit;
 pub(super) use nk_ntabi::ke::{KEVENT, LIST_ENTRY};
-#[cfg(feature = "selftest")]
-pub(super) use nk_ntabi::ob::OBJECT_ATTRIBUTES;
 pub(super) use nk_ntabi::status::*;
 
 /// Pool tag of registrations.
@@ -192,10 +190,9 @@ pub(super) fn create_permanent(
 /// Register `CALLBACK_TYPE`'s `Kind<Callback>` metadata and delete procedure
 /// during early boot.
 pub(crate) fn register_object_types() {
-    object::Kind::<Callback>::new().register_plain();
     // SAFETY: called once during single-threaded early boot before concurrent callback creation.
     unsafe {
-        object::CALLBACK_TYPE.register_procedures(object::TypeProcedures {
+        object::Kind::<Callback>::new().register(object::TypeProcedures {
             delete: Some(callback_deleted),
             delete_at_dispatch: true,
             ..Default::default()
@@ -452,6 +449,7 @@ static TALLY: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize:
 pub(crate) fn self_test() -> Result<u32, &'static str> {
     use core::sync::atomic::Ordering;
     use nk_ntabi::io::UNICODE_STRING;
+    use nk_ntabi::ob::OBJECT_ATTRIBUTES;
     let none = core::ptr::null_mut::<c_void>();
     let number = |n: usize| core::ptr::without_provenance_mut::<c_void>(n);
     #[expect(

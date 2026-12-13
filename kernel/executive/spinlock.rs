@@ -19,11 +19,7 @@
 pub(super) use crate::kcore::{irql, kspin};
 pub(super) use core::sync::atomic::{AtomicU32, Ordering};
 use nk_executive::spinlock;
-#[cfg(feature = "selftest")]
-use nk_ntabi::ex::EX_SPIN_LOCK;
 use nk_ntabi::ke::KSPIN_LOCK;
-#[cfg(feature = "selftest")]
-use nk_ntabi::ke::{LIST_ENTRY, SINGLE_LIST_ENTRY};
 
 /// Shared raw `LIST_ENTRY` circular doubly-linked list primitives.
 ///
@@ -209,7 +205,8 @@ pub(super) unsafe fn interlocked<R>(lock: *mut KSPIN_LOCK, change: impl FnOnce()
 /// and go, with the IRQL the routines leave; and the lists guarded by a
 /// spin lock, the sequenced list's first entry among them.
 pub(crate) fn self_test() -> Result<(), &'static str> {
-    use nk_ntabi::ex::{SLIST_ENTRY, SLIST_HEADER};
+    use nk_ntabi::ex::{EX_SPIN_LOCK, SLIST_ENTRY, SLIST_HEADER};
+    use nk_ntabi::ke::{LIST_ENTRY, SINGLE_LIST_ENTRY};
     let lock: EX_SPIN_LOCK = EX_SPIN_LOCK::new(0);
     let word = core::ptr::from_ref(&lock).cast_mut();
     let level = irql::current();

@@ -10,12 +10,6 @@
 #![allow(non_snake_case)]
 
 pub(super) use crate::kcore::{Rank, SpinLock};
-#[cfg(feature = "selftest")]
-use core::sync::atomic::Ordering;
-#[cfg(feature = "selftest")]
-use nk_ntabi::io::DRIVER_OBJECT;
-#[cfg(feature = "selftest")]
-use nk_ntabi::status::{STATUS_ALREADY_REGISTERED, STATUS_SUCCESS};
 
 /// The driver-object flag Windows sets on a driver that has a routine
 /// registered.
@@ -37,7 +31,9 @@ pub(super) const TAG_SFIO: u32 = u32::from_le_bytes(*b"SfIo");
 ///
 /// # Safety
 /// `driver` is a live driver object nothing else is registering.
-pub(crate) unsafe fn test(driver: *mut DRIVER_OBJECT) -> Result<(), &'static str> {
+pub(crate) unsafe fn test(driver: *mut nk_ntabi::io::DRIVER_OBJECT) -> Result<(), &'static str> {
+    use core::sync::atomic::Ordering;
+    use nk_ntabi::status::{STATUS_ALREADY_REGISTERED, STATUS_SUCCESS};
     // SAFETY: `driver` is a live test `DRIVER_OBJECT` not concurrently registered.
     let reg1 =
         unsafe { super::exports::IoRegisterPriorityCallback(driver, test as *const () as usize) };

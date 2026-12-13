@@ -17,8 +17,6 @@
 #![allow(non_snake_case)]
 
 pub(super) use crate::kcore::{pcr, smp, wait};
-#[cfg(feature = "selftest")]
-pub(super) use crate::memory::pool;
 pub(super) use core::ffi::c_void;
 pub(super) use core::mem::MaybeUninit;
 pub(super) use core::sync::atomic::{AtomicUsize, Ordering};
@@ -479,6 +477,7 @@ fn run_down(cache_aware: bool, closed: impl Fn() -> bool) -> Result<(), &'static
 /// buffer of the caller's. Returns the words of the cache-aware block.
 pub(crate) fn self_test() -> Result<u32, &'static str> {
     use super::stress;
+    use crate::memory::pool;
     let before = crate::kcore::thread::count();
     let reference = core::ptr::from_ref(&SHARED).cast_mut();
     RUN_DOWN.store(0, Ordering::Release);

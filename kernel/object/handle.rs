@@ -22,8 +22,6 @@ pub(super) use crate::executive::pushlock::PushLock;
 pub(super) use crate::kcore::seh::{DriverCall, Guard};
 pub(super) use crate::memory::pool;
 pub(super) use crate::syscall::capture::Requestor;
-#[cfg(feature = "selftest")]
-use core::ffi::c_void;
 pub(super) use nk_ntabi::ob::{handle_index, kernel_handle, process_handle};
 pub(super) use nk_ntabi::status::*;
 use nk_object::handles::{Attributes, HandleError, Handles, Mode};
@@ -1725,6 +1723,7 @@ pub(crate) fn open_kernel_handle<T: object::SafeBody>(
 #[cfg(feature = "selftest")]
 mod embedded_tests {
     use super::*;
+    use core::ffi::c_void;
 
     use crate::kcore::{thread, time, wait};
     use crate::memory::pool;

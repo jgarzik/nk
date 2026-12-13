@@ -19,8 +19,6 @@
 pub(super) use crate::io::device;
 pub(super) use crate::kcore::seh::{self, DriverCall, DriverFn, Guard, Unhandled};
 pub(super) use crate::kcore::{Rank, SpinLock, irql, mutex, thread, wait};
-#[cfg(feature = "selftest")]
-pub(super) use crate::memory::pool;
 pub(super) use core::cell::UnsafeCell;
 pub(super) use core::ffi::c_void;
 pub(super) use core::mem::MaybeUninit;
@@ -403,6 +401,7 @@ pub(crate) type IoWorkRoutineEx = unsafe extern "C" fn(*mut c_void, *mut c_void,
 #[allow(deprecated)]
 mod embedded_tests {
     use super::*;
+    use crate::memory::pool;
 
     use crate::kcore::time;
     use crate::test::Slot;

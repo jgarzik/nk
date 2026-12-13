@@ -6,14 +6,6 @@
 #![cfg_attr(not(feature = "selftest"), deny(unsafe_code))]
 #![allow(non_snake_case)]
 
-#[cfg(feature = "selftest")]
-use crate::loader;
-#[cfg(feature = "selftest")]
-use core::ffi::c_void;
-#[cfg(feature = "selftest")]
-use nk_ntabi::io::UNICODE_STRING;
-#[cfg(feature = "selftest")]
-use nk_ntabi::status::*;
 pub(super) use nk_pe::resources::LANG_EN_US;
 
 /// The machine's UI language, the language Windows was installed in
@@ -30,7 +22,10 @@ pub(super) const MAX_PE_HEADER_BYTES: usize = 1024 * 1024;
 
 #[cfg(feature = "selftest")]
 mod embedded_tests {
-    use super::*;
+    use crate::loader;
+    use core::ffi::c_void;
+    use nk_ntabi::io::UNICODE_STRING;
+    use nk_ntabi::status::*;
 
     /// A PE32+ image of two pages laid out in memory: headers that name a
     /// resource directory at the second page, holding a message table

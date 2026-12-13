@@ -12,8 +12,6 @@
 pub(super) use core::ffi::c_void;
 pub(super) use core::sync::atomic::{AtomicUsize, Ordering};
 use nk_ntabi::rtl::RTL_RUN_ONCE;
-#[cfg(feature = "selftest")]
-use nk_ntabi::status::*;
 use nk_rtl::once::{self};
 
 /// The word of a driver's `RTL_RUN_ONCE`.
@@ -70,6 +68,7 @@ pub(super) unsafe extern "C" fn initialise(
 /// The routine runs until it succeeds and never again, and every caller
 /// gets the context it left. Returns the times it ran.
 pub(crate) fn self_test() -> Result<u32, &'static str> {
+    use nk_ntabi::status::*;
     RUNS.store(0, Ordering::Release);
     let storage = RTL_RUN_ONCE::new(0);
     let once = (&raw const storage).cast_mut();

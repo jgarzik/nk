@@ -32,8 +32,6 @@ pub(super) use crate::kcore::seh::{self, Guard};
 pub(super) use crate::kcore::{Rank, SpinLock, thread};
 pub(super) use crate::object::object;
 pub(super) use core::ffi::c_void;
-#[cfg(feature = "selftest")]
-use nk_ntabi::silo::SILO_MONITOR_REGISTRATION;
 pub(super) use nk_ntabi::silo::THREAD_NOT_ATTACHED;
 pub(super) use nk_ntabi::status::*;
 pub(super) use nk_ntabi::thread as thread_layout;
@@ -278,6 +276,7 @@ pub(super) unsafe fn call_monitor(routine: usize) -> NTSTATUS {
 mod embedded_tests {
     use super::*;
     use crate::kcore::{mutex, wait};
+    use nk_ntabi::silo::SILO_MONITOR_REGISTRATION;
 
     use core::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
 

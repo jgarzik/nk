@@ -18,8 +18,6 @@ pub(super) use core::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering}
 pub(super) use nk_ntabi::ke::{KAPC_STATE, KAPC_STATE_NOT_ATTACHED, LIST_ENTRY};
 pub(super) use nk_ntabi::process as layout;
 pub(super) use nk_ntabi::status::NTSTATUS;
-#[cfg(feature = "selftest")]
-use nk_ntabi::status::STATUS_SUCCESS;
 pub(super) use nk_ntabi::thread as thread_layout;
 
 /// `PsInitialSystemProcess` (`ntddk.h`):
@@ -1562,6 +1560,7 @@ pub(crate) fn new_thread_id() -> u64 {
 #[allow(deprecated)]
 mod embedded_tests {
     use super::*;
+    use nk_ntabi::status::STATUS_SUCCESS;
 
     /// The System process as a binary reading it would find it, and the
     /// calling thread's place in it.

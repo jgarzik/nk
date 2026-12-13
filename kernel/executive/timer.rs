@@ -38,8 +38,6 @@
 #![allow(non_snake_case)]
 
 use super::work;
-#[cfg(feature = "selftest")]
-use crate::kcore::irql;
 pub(super) use crate::kcore::seh::{DriverCall, DriverFn, Guard, Unhandled};
 pub(super) use crate::kcore::{dpc, timer};
 pub(super) use crate::memory::pool;
@@ -47,8 +45,6 @@ pub(super) use core::ffi::c_void;
 pub(super) use core::mem::offset_of;
 pub(super) use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 pub(super) use nk_executive::timer::{BadAttributes, Kind};
-#[cfg(feature = "selftest")]
-use nk_ntabi::ex::EXT_DELETE_PARAMETERS;
 use nk_ntabi::ex::{DELAYED_WORK_QUEUE, EXT_DELETE_CALLBACK, WORK_QUEUE_ITEM};
 use nk_ntabi::ke::{KDPC, KTIMER};
 
@@ -292,6 +288,8 @@ pub(crate) fn internal_test() -> Result<(), &'static str> {
 #[allow(deprecated)]
 mod embedded_tests {
     use super::*;
+    use crate::kcore::irql;
+    use nk_ntabi::ex::EXT_DELETE_PARAMETERS;
 
     use super::super::stress;
     use crate::kcore::{time, wait};

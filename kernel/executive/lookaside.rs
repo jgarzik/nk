@@ -19,17 +19,11 @@
 #![allow(non_snake_case)]
 
 use super::slist;
-#[cfg(feature = "selftest")]
-use crate::kcore::seh;
 pub(super) use crate::kcore::seh::{DriverCall, DriverFn, Guard};
-#[cfg(feature = "selftest")]
-pub(super) use crate::memory::pool;
 pub(super) use nk_executive::lookaside::Fields;
 pub(super) use nk_ntabi::ex::{
     ALLOCATE_FUNCTION, FREE_FUNCTION, GENERAL_LOOKASIDE, GENERAL_LOOKASIDE_POOL,
 };
-#[cfg(feature = "selftest")]
-use nk_ntabi::ex::{NPAGED_LOOKASIDE_LIST, PAGED_LOOKASIDE_LIST};
 pub(super) use nk_ntabi::ke::LIST_ENTRY;
 
 /// Fill in a lookaside pool block (`0x60` bytes) that keeps nothing yet.
@@ -172,6 +166,9 @@ pub(crate) unsafe fn delete(list: *mut GENERAL_LOOKASIDE) {
 #[cfg(feature = "selftest")]
 mod embedded_tests {
     use super::*;
+    use crate::kcore::seh;
+    use crate::memory::pool;
+    use nk_ntabi::ex::{NPAGED_LOOKASIDE_LIST, PAGED_LOOKASIDE_LIST};
 
     use crate::test::Slot;
     use core::ffi::c_void;

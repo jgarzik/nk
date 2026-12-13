@@ -35,13 +35,9 @@ pub(super) use core::mem::{MaybeUninit, offset_of};
 pub(super) use core::sync::atomic::{AtomicPtr, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use nk_bootinfo::BootInfo;
 use nk_kcore::{DPC_TIME_LIMIT_TICKS, Fifo, Link, TIME_INCREMENT, topology};
-#[cfg(feature = "selftest")]
-use nk_ntabi::ke::PROCESSOR_NUMBER;
 pub(super) use nk_ntabi::ke::{
     DPC_OBJECT, HIGH_IMPORTANCE, KDEFERRED_ROUTINE, KDPC, MEDIUM_IMPORTANCE,
 };
-#[cfg(feature = "selftest")]
-use nk_ntabi::status::{NTSTATUS, STATUS_INVALID_PARAMETER, STATUS_SUCCESS};
 
 /// One processor's queue of DPCs. Queued from any IRQL, so its lock is
 /// held at `HIGH_LEVEL`.
@@ -557,6 +553,8 @@ mod embedded_tests {
     use super::*;
     use crate::hal::platform::MAX_CPUS;
     use core::cell::UnsafeCell;
+    use nk_ntabi::ke::PROCESSOR_NUMBER;
+    use nk_ntabi::status::{NTSTATUS, STATUS_INVALID_PARAMETER, STATUS_SUCCESS};
 
     /// One slow DPC per processor, for the test of `flush`.
     struct Slow([UnsafeCell<MaybeUninit<KDPC>>; MAX_CPUS]);

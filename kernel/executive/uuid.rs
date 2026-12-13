@@ -22,8 +22,6 @@
 pub(super) use crate::arch;
 pub(super) use crate::kcore::{Rank, SpinLock, time};
 pub(super) use crate::syscall::capture::Requestor;
-#[cfg(feature = "selftest")]
-use nk_executive::uuid::RPC_NT_UUID_LOCAL_ONLY;
 use nk_executive::uuid::{self, Sequencer};
 use nk_ntabi::ex::GUID;
 use nk_ntabi::status::{NTSTATUS, NtResult, NtSuccess, STATUS_ACCESS_DENIED};
@@ -114,6 +112,7 @@ pub(super) fn set_uuid_seed_core(node: [u8; 6]) -> NtResult {
 #[allow(deprecated)]
 mod embedded_tests {
     use super::*;
+    use nk_executive::uuid::RPC_NT_UUID_LOCAL_ONLY;
 
     use super::super::stress;
     use core::sync::atomic::{AtomicU64, Ordering};

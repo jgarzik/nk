@@ -28,8 +28,6 @@
 #![allow(non_snake_case)]
 
 pub(super) use crate::arch;
-#[cfg(feature = "selftest")]
-use core::sync::atomic::AtomicU64;
 pub(super) use core::sync::atomic::Ordering;
 use nk_executive::slist::{self, Header};
 use nk_ntabi::ex::{SLIST_ENTRY, SLIST_HEADER};
@@ -80,6 +78,7 @@ pub(crate) fn flush(header: &SLIST_HEADER) -> *mut SLIST_ENTRY {
 #[allow(deprecated)]
 mod embedded_tests {
     use super::*;
+    use core::sync::atomic::AtomicU64;
 
     use super::super::stress;
     use crate::test::Slot;

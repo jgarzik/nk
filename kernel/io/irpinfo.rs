@@ -4,14 +4,10 @@
 
 #![allow(non_snake_case)]
 
-#[cfg(feature = "selftest")]
-use super::irp;
 pub(super) use super::irp::DrvIrp;
 pub(super) use core::ffi::c_void;
 pub(super) use nk_ntabi::io::*;
 pub(super) use nk_ntabi::status::*;
-#[cfg(feature = "selftest")]
-use nk_ntabi::thread::DEVICE_TO_VERIFY;
 pub(super) use nk_ntabi::thread::{IO_BOOST_COUNT, IO_QOS_BOOST_COUNT};
 
 /// [`IoGetIoPriorityHint`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iogetiopriorityhint):
@@ -150,7 +146,9 @@ pub(super) fn set_thread_io_priority_hint(
 
 #[cfg(feature = "selftest")]
 mod embedded_tests {
+    use super::super::irp;
     use super::*;
+    use nk_ntabi::thread::DEVICE_TO_VERIFY;
 
     /// What drivers ask about a request, of IRPs the test makes: the
     /// priority in the flags, the requestor's process id, the stack, the

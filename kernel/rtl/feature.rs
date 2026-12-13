@@ -9,17 +9,14 @@
 #![cfg_attr(not(feature = "selftest"), deny(unsafe_code))]
 #![allow(non_snake_case)]
 
-#[cfg(feature = "selftest")]
-use core::ffi::c_void;
-#[cfg(feature = "selftest")]
-use nk_ntabi::status::{STATUS_NOT_FOUND, STATUS_SUCCESS};
-
 /// Pool tag of a change registration.
 pub(super) const TAG: u32 = u32::from_le_bytes(*b"NkFc");
 
 #[cfg(feature = "selftest")]
 /// For the self-tests.
 pub(crate) fn test() -> Result<(), &'static str> {
+    use core::ffi::c_void;
+    use nk_ntabi::status::{STATUS_NOT_FOUND, STATUS_SUCCESS};
     let mut stamp = 7u64;
     // SAFETY: a local for the stamp; no configuration is written.
     let status = unsafe {
