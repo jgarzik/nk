@@ -124,8 +124,8 @@ pub(crate) fn iommu_ir_find_unused_handle(_hw: &iommu::HwIommu) -> Option<u16> {
 }
 pub(crate) use pci::{AML_FORBIDDEN_PORTS, PciPorts, port_read, port_write};
 pub(crate) use user::{
-    KeUserModeCallback, NtCallbackReturn, continue_ex, continue_thread, enter_user_mode,
-    raise_exception,
+    KeUserModeCallback, NtCallbackReturn, continue_with_context, enter_user_mode,
+    raise_exception_captured,
 };
 
 #[cfg(feature = "selftest")]

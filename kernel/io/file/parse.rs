@@ -941,6 +941,21 @@ pub(crate) struct KernelFile {
 }
 
 impl KernelFile {
+    /// Open `request` under `KernelMode` into NK's private kernel handle table
+    /// (for kernel-internal system/hive/driver/device opens).
+    pub(crate) fn open_kernel(request: &OpenRequest<'_>) -> Result<(Self, usize), NTSTATUS> {
+        super::with_kernel_rq(|rq| Self::open(request, rq))
+    }
+
+    /// As [`KernelFile::open_kernel`], using explicit UTF-16 `name` and `extra`.
+    pub(crate) fn open_kernel_wide(
+        request: &OpenRequest<'_>,
+        name: &[u16],
+        extra: &Extra,
+    ) -> Result<(Self, IoResult), NTSTATUS> {
+        super::with_kernel_rq(|rq| Self::open_wide(request, name, extra, rq))
+    }
+
     /// Open `request` under `rq` (enforcing `rq`'s mode for access checks) and
     /// install the resulting `FILE_OBJECT` in the private kernel handle table.
     pub(crate) fn open(
@@ -1035,13 +1050,13 @@ impl KernelFile {
 
     /// Take an owned [`ObRef<FILE_OBJECT>`] to this kernel-owned file.
     pub(crate) fn reference_file_object(&self) -> Result<ObRef<FILE_OBJECT>, NTSTATUS> {
-        // SAFETY: `self.handle` is a private kernel handle owned by `KernelFile`.
-        let rq = unsafe { Requestor::kernel() };
-        handle::lookup::<FILE_OBJECT, handle::NoAccess>(
-            nk_ntabi::ob::Handle::from_u64(self.handle),
-            &rq,
-        )
-        .map(handle::Granted::into_inner)
+        super::with_kernel_rq(|rq| {
+            handle::lookup::<FILE_OBJECT, handle::NoAccess>(
+                nk_ntabi::ob::Handle::from_u64(self.handle),
+                rq,
+            )
+            .map(handle::Granted::into_inner)
+        })
     }
 
     /// Wrap an already-validated [`handle::Granted<FILE_OBJECT, R>`] in a
@@ -1339,9 +1354,7 @@ fn open_as_inner(
 
 /// Close a handle owned in NK's private kernel handle table.
 pub(super) fn close_kernel_handle(handle: u64) -> NTSTATUS {
-    // SAFETY: closes a handle in NK's private kernel handle table.
-    let rq = unsafe { Requestor::kernel() };
-    handle::close_for(handle, &rq)
+    super::with_kernel_rq(|rq| handle::close_for(handle, rq))
 }
 
 /// Allocate an IRP for `IRP_MJ_CLEANUP` or `IRP_MJ_CLOSE`, which must not be
@@ -1658,9 +1671,7 @@ pub(crate) fn get_device_object_pointer(
         disposition: FILE_OPEN,
         kind: Kind::File,
     };
-    // SAFETY: kernel-mode open.
-    let rq = unsafe { Requestor::kernel() };
-    let kf = match KernelFile::open(&request, &rq) {
+    let kf = match KernelFile::open_kernel(&request) {
         Ok((kf, _)) => kf,
         Err(status) => {
             if crate::debug::trace_miss() {

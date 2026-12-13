@@ -548,102 +548,21 @@ fn global_atom_table_ref() -> &'static AtomTable {
     &GLOBAL_ATOMS
 }
 
-fn capture_atom_name(
-    atom_name: crate::syscall::capture::UserInBuf<'_>,
-    length: u32,
-) -> Result<Vec<u16>, NTSTATUS> {
-    if atom_name.is_null() || length == 0 {
-        return Ok(Vec::new());
-    }
-    if length > 512 || (length & 1) != 0 {
-        return Err(STATUS_INVALID_PARAMETER);
-    }
-    let bytes = length as usize;
-    let mut raw = crate::rt::try_zeroed_bytes(bytes)?;
-    atom_name.copy_to_slice(&mut raw)?;
-    let mut out = crate::rt::try_vec_with_capacity::<u16>(bytes / 2)?;
-    for chunk in raw.as_chunks::<2>().0 {
-        let u = u16::from_le_bytes([chunk[0], chunk[1]]);
-        if u == 0 {
-            break;
-        }
-        out.push(u);
-    }
-    Ok(out)
+pub(super) fn add_global_atom(wide: Vec<u16>, flags: u32) -> Result<u16, NTSTATUS> {
+    global_atom_table_ref().add_name(wide, flags)
 }
 
-/// `NtAddAtomEx`: add a string or integer atom to the global atom table.
-pub(crate) fn add_atom_ex(
-    _rq: &crate::syscall::capture::Requestor<'_>,
-    atom_name: crate::syscall::capture::UserInBuf<'_>,
-    length: u32,
-    atom: crate::syscall::capture::UserOut<'_, u16>,
-    flags: u32,
-) -> NtResult {
-    if atom_name.is_null() || length == 0 {
-        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
-    }
-    let wide = capture_atom_name(atom_name, length)?;
-    let val = global_atom_table_ref().add_name(wide, flags)?;
-    atom.write_opt(val)?;
-    Ok(NtSuccess::SUCCESS)
+pub(super) fn find_global_atom(wide: &[u16]) -> Result<u16, NTSTATUS> {
+    global_atom_table_ref().lookup_name(wide)
 }
 
-/// `NtFindAtom`: look up a string or integer atom in the global atom table.
-pub(crate) fn find_atom(
-    _rq: &crate::syscall::capture::Requestor<'_>,
-    atom_name: crate::syscall::capture::UserInBuf<'_>,
-    length: u32,
-    atom: crate::syscall::capture::UserOut<'_, u16>,
-) -> NtResult {
-    if atom_name.is_null() || length == 0 {
-        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
-    }
-    let wide = capture_atom_name(atom_name, length)?;
-    let val = global_atom_table_ref().lookup_name(&wide)?;
-    atom.write_opt(val)?;
-    Ok(NtSuccess::SUCCESS)
+pub(super) fn delete_global_atom(atom: u16) -> NTSTATUS {
+    global_atom_table_ref().delete_atom(atom)
 }
 
-/// `NtDeleteAtom`: decrement the reference count of an atom in the global table.
-pub(crate) fn delete_atom(_rq: &crate::syscall::capture::Requestor<'_>, atom: u16) -> NtResult {
-    NtSuccess::from_status(global_atom_table_ref().delete_atom(atom))
-}
-
-/// `NtQueryInformationAtom`: query `AtomBasicInformation` (class 0).
-pub(crate) fn query_information_atom(
-    _rq: &crate::syscall::capture::Requestor<'_>,
+pub(super) fn query_global_atom(
     atom: u16,
-    info_class: u32,
-    mut info: crate::syscall::capture::UserOutBuf<'_>,
-    info_len: u32,
-    return_len: crate::syscall::capture::UserOut<'_, u32>,
-) -> NtResult {
-    if info_class != 0 {
-        return Err(nk_ntabi::nt_err!(STATUS_INVALID_INFO_CLASS));
-    }
-    let mut name_buf = [0u16; 256];
-    let (usage, flags, name_len) = global_atom_table_ref().query_atom(atom, &mut name_buf)?;
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "name_buf is 256 UTF-16 units (512 bytes)"
-    )]
-    let name_bytes = (name_len * 2) as u32;
-    // `ATOM_BASIC_INFORMATION`: UsageCount(u16), Flags(u16), NameLength(u16), Name[1](u16)
-    let needed = 6 + name_bytes + 2;
-    return_len.write_opt(needed)?;
-    if info.is_null() || info_len < needed {
-        return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
-    }
-    let mut out = crate::rt::try_vec_with_capacity::<u8>(needed as usize)?;
-    out.extend_from_slice(&u16::try_from(usage).unwrap_or(u16::MAX).to_le_bytes());
-    out.extend_from_slice(&u16::try_from(flags).unwrap_or(u16::MAX).to_le_bytes());
-    out.extend_from_slice(&u16::try_from(name_bytes).unwrap_or(u16::MAX).to_le_bytes());
-    let chars = (name_bytes as usize) / 2;
-    for &ch in &name_buf[..chars] {
-        out.extend_from_slice(&ch.to_le_bytes());
-    }
-    out.extend_from_slice(&[0u8, 0u8]);
-    info.copy_from_slice(&out)?;
-    Ok(NtSuccess::SUCCESS)
+    name_buf: &mut [u16; 256],
+) -> Result<(u32, u32, usize), NTSTATUS> {
+    global_atom_table_ref().query_atom(atom, name_buf)
 }

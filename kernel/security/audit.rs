@@ -11,7 +11,7 @@ use nk_ntabi::io::{KERNEL_MODE, UNICODE_STRING};
 use nk_ntabi::se::{
     ACCESS_STATE, AUX_ACCESS_DATA, SE_ADT_PARAMETER_ARRAY, SE_MAX_AUDIT_PARAMETERS,
 };
-use nk_ntabi::status::{NTSTATUS, NtResult, NtSuccess, STATUS_INVALID_PARAMETER, STATUS_SUCCESS};
+use nk_ntabi::status::{NTSTATUS, STATUS_INVALID_PARAMETER, STATUS_SUCCESS};
 
 /// [`SeOpenObjectAuditAlarm`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-seopenobjectauditalarm):
 /// audit the opening of an object, if that is to be audited. It is
@@ -358,69 +358,4 @@ pub(super) fn check_audit_privilege(
         }
     }
     Ok(())
-}
-
-/// `NtCloseObjectAuditAlarm`: emit a close-object audit alarm if auditing is
-/// active. Checks `SeAuditPrivilege` in user mode; succeeds as a no-op while
-/// auditing is off.
-pub(crate) fn close_object_audit_alarm(
-    rq: &crate::syscall::capture::Requestor<'_>,
-    subsystem_name: crate::syscall::capture::Unsupported,
-    handle_id: crate::syscall::capture::UserVa,
-    _generate_on_close: u8,
-) -> NtResult {
-    subsystem_name.ignore("audit logging is disabled; close-object alarm is a no-op");
-    handle_id.ignore("audit logging is disabled; close-object alarm is a no-op");
-    check_audit_privilege(rq)?;
-    Ok(NtSuccess::SUCCESS)
-}
-
-/// `NtDeleteObjectAuditAlarm`: emit a delete-object audit alarm if auditing is
-/// active. Checks `SeAuditPrivilege` in user mode; succeeds as a no-op while
-/// auditing is off.
-pub(crate) fn delete_object_audit_alarm(
-    rq: &crate::syscall::capture::Requestor<'_>,
-    subsystem_name: crate::syscall::capture::Unsupported,
-    handle_id: crate::syscall::capture::UserVa,
-    _generate_on_close: u8,
-) -> NtResult {
-    subsystem_name.ignore("audit logging is disabled; delete-object alarm is a no-op");
-    handle_id.ignore("audit logging is disabled; delete-object alarm is a no-op");
-    check_audit_privilege(rq)?;
-    Ok(NtSuccess::SUCCESS)
-}
-
-/// `NtPrivilegeObjectAuditAlarm`: emit a privilege-use-on-object audit alarm.
-/// Checks `SeAuditPrivilege` in user mode; succeeds as a no-op while auditing is off.
-pub(crate) fn privilege_object_audit_alarm(
-    rq: &crate::syscall::capture::Requestor<'_>,
-    subsystem_name: crate::syscall::capture::Unsupported,
-    handle_id: crate::syscall::capture::UserVa,
-    _client_token: nk_ntabi::ob::Handle,
-    _desired_access: u32,
-    privileges: crate::syscall::capture::Unsupported,
-    _access_granted: u8,
-) -> NtResult {
-    subsystem_name.ignore("audit logging is disabled; privilege-object alarm is a no-op");
-    handle_id.ignore("audit logging is disabled; privilege-object alarm is a no-op");
-    privileges.ignore("audit logging is disabled; privilege-object alarm is a no-op");
-    check_audit_privilege(rq)?;
-    Ok(NtSuccess::SUCCESS)
-}
-
-/// `NtPrivilegedServiceAuditAlarm`: emit a privileged-service audit alarm.
-/// Checks `SeAuditPrivilege` in user mode; succeeds as a no-op while auditing is off.
-pub(crate) fn privileged_service_audit_alarm(
-    rq: &crate::syscall::capture::Requestor<'_>,
-    subsystem_name: crate::syscall::capture::Unsupported,
-    service_name: crate::syscall::capture::Unsupported,
-    _client_token: nk_ntabi::ob::Handle,
-    privileges: crate::syscall::capture::Unsupported,
-    _access_granted: u8,
-) -> NtResult {
-    subsystem_name.ignore("audit logging is disabled; privileged-service alarm is a no-op");
-    service_name.ignore("audit logging is disabled; privileged-service alarm is a no-op");
-    privileges.ignore("audit logging is disabled; privileged-service alarm is a no-op");
-    check_audit_privilege(rq)?;
-    Ok(NtSuccess::SUCCESS)
 }

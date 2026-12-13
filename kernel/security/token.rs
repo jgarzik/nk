@@ -326,73 +326,6 @@ pub(super) const FILTER_VALID_FLAGS: u32 = FILTER_DISABLE_MAX_PRIVILEGE
     | FILTER_LUA_TOKEN
     | FILTER_WRITE_RESTRICTED;
 
-/// [`SeFilterToken`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-sefiltertoken):
-/// create a restricted copy of `existing_token` (disabling requested SIDs when
-/// `sids_to_disable` is provided) and return a referenced pointer in `*new_token`.
-pub(super) fn filter_token_core(
-    existing_token: &TokenBody,
-    flags: u32,
-    sids_to_disable: crate::syscall::capture::UserCounted<
-        '_,
-        crate::syscall::capture::TokenGroupsSpec,
-    >,
-    privileges_to_delete: crate::syscall::capture::UserCounted<
-        '_,
-        crate::syscall::capture::TokenPrivilegesSpec,
-    >,
-    restricted_sids: crate::syscall::capture::UserCounted<
-        '_,
-        crate::syscall::capture::TokenGroupsSpec,
-    >,
-) -> Result<object::ObRef<TokenBody>, NTSTATUS> {
-    if (flags & !FILTER_VALID_FLAGS) != 0 {
-        return Err(STATUS_INVALID_PARAMETER);
-    }
-    let mut restricted_list: alloc::vec::Vec<nk_security::Sid> = alloc::vec::Vec::new();
-    if let Some(entries) = restricted_sids.capture_entries(1024)? {
-        for entry in entries {
-            let sid = entry
-                .nested_user_self_delimited(crate::syscall::capture::fields::SID_AND_ATTRIBUTES_SID)
-                .capture_sid()?;
-            if restricted_list.try_reserve(1).is_err() {
-                return Err(STATUS_INSUFFICIENT_RESOURCES);
-            }
-            restricted_list.push(sid);
-        }
-    }
-    if (flags & FILTER_WRITE_RESTRICTED) != 0 && restricted_list.is_empty() {
-        return Err(STATUS_INVALID_PARAMETER);
-    }
-    let mut disable_list: alloc::vec::Vec<nk_security::Sid> = alloc::vec::Vec::new();
-    if let Some(entries) = sids_to_disable.capture_entries(1024)? {
-        for entry in entries {
-            let sid_sd = entry.nested_user_self_delimited(
-                crate::syscall::capture::fields::SID_AND_ATTRIBUTES_SID,
-            );
-            if sid_sd.is_null() {
-                continue;
-            }
-            let sid = sid_sd.capture_sid()?;
-            if disable_list.try_reserve(1).is_err() {
-                return Err(STATUS_INSUFFICIENT_RESOURCES);
-            }
-            disable_list.push(sid);
-        }
-    }
-    let mut delete_privs: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
-    if let Some(entries) = privileges_to_delete.capture_entries(1024)? {
-        for entry in entries {
-            let luid = u64::from(entry.Luid.LowPart)
-                | (u64::from(entry.Luid.HighPart.cast_unsigned()) << 32);
-            if delete_privs.try_reserve(1).is_err() {
-                return Err(STATUS_INSUFFICIENT_RESOURCES);
-            }
-            delete_privs.push(luid);
-        }
-    }
-    existing_token.filter(flags, &disable_list, &delete_privs, &restricted_list)
-}
-
 /// # Safety
 /// `existing_token` is a live referenced token object (or pseudo-token, which is
 /// rejected with `STATUS_INVALID_PARAMETER`); `new_token` is writable.
@@ -412,18 +345,82 @@ pub(crate) unsafe extern "C" fn SeFilterToken(
     let Some(TokenKind::Real(existing)) = (unsafe { DriverToken::classify(existing_token) }) else {
         return STATUS_INVALID_PARAMETER;
     };
-    // SAFETY: `SeFilterToken` is a kernel-mode DDI.
-    let rq = unsafe { crate::syscall::capture::Requestor::kernel() };
-    // SAFETY: optional `sids_to_disable` list pointer satisfies `KernelMode` contract.
-    let sids_disable =
-        unsafe { crate::syscall::capture::UserCounted::from_raw(sids_to_disable.cast(), &rq) };
-    // SAFETY: optional `privileges_to_delete` list pointer satisfies `KernelMode` contract.
-    let privs_delete =
-        unsafe { crate::syscall::capture::UserCounted::from_raw(privileges_to_delete.cast(), &rq) };
-    // SAFETY: optional `restricted_sids` list pointer satisfies `KernelMode` contract.
-    let restricted =
-        unsafe { crate::syscall::capture::UserCounted::from_raw(restricted_sids.cast(), &rq) };
-    let body = match filter_token_core(existing, flags, sids_disable, privs_delete, restricted) {
+    if (flags & !FILTER_VALID_FLAGS) != 0 {
+        return STATUS_INVALID_PARAMETER;
+    }
+    // SAFETY: caller contract guarantees non-null `TOKEN_GROUPS`/`TOKEN_PRIVILEGES` pointers start with a readable `u32` count.
+    let read_u32 = |p: *const c_void| unsafe { p.cast::<u32>().read_unaligned() };
+    let read_kernel_groups = |raw: *const c_void,
+                              skip_null: bool|
+     -> Result<alloc::vec::Vec<nk_security::Sid>, NTSTATUS> {
+        if raw.is_null() {
+            return Ok(alloc::vec::Vec::new());
+        }
+        let count = read_u32(raw) as usize;
+        if count > 1024 {
+            return Err(STATUS_INVALID_PARAMETER);
+        }
+        let mut out = crate::rt::try_vec_with_capacity(count)?;
+        let entries_base = raw
+            .cast::<u8>()
+            .wrapping_add(8)
+            .cast::<nk_ntabi::se::SID_AND_ATTRIBUTES>();
+        for i in 0..count {
+            let entry_ptr = entries_base.wrapping_add(i);
+            // SAFETY: `raw` holds `count` `SID_AND_ATTRIBUTES` entries per kernel DDI contract.
+            let entry = unsafe { entry_ptr.read_unaligned() };
+            let sid_ptr = entry.Sid;
+            if sid_ptr.is_null() {
+                if skip_null {
+                    continue;
+                }
+                return Err(STATUS_INVALID_SID);
+            }
+            // SAFETY: kernel DDI contract guarantees non-null `entry.Sid` is a readable kernel SID.
+            let Some((buf, len)) = (unsafe { super::sid::copy(sid_ptr.cast()) }) else {
+                return Err(STATUS_INVALID_SID);
+            };
+            let mut v = crate::rt::try_vec_with_capacity(len)?;
+            v.extend_from_slice(&buf[..len]);
+            let sid = nk_security::Sid::from_vec(v).ok_or(STATUS_INVALID_SID)?;
+            out.push(sid);
+        }
+        Ok(out)
+    };
+    let restricted_list = match read_kernel_groups(restricted_sids, false) {
+        Ok(v) => v,
+        Err(st) => return st,
+    };
+    if (flags & FILTER_WRITE_RESTRICTED) != 0 && restricted_list.is_empty() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let disable_list = match read_kernel_groups(sids_to_disable, true) {
+        Ok(v) => v,
+        Err(st) => return st,
+    };
+    let mut delete_privs: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
+    if !privileges_to_delete.is_null() {
+        let count = read_u32(privileges_to_delete) as usize;
+        if count > 1024 {
+            return STATUS_INVALID_PARAMETER;
+        }
+        if delete_privs.try_reserve(count).is_err() {
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+        let entries_base = privileges_to_delete
+            .cast::<u8>()
+            .wrapping_add(4)
+            .cast::<nk_ntabi::se::LUID_AND_ATTRIBUTES>();
+        for i in 0..count {
+            let entry_ptr = entries_base.wrapping_add(i);
+            // SAFETY: `privileges_to_delete` holds `count` `LUID_AND_ATTRIBUTES` entries per contract.
+            let entry = unsafe { entry_ptr.read_unaligned() };
+            let luid = u64::from(entry.Luid.LowPart)
+                | (u64::from(entry.Luid.HighPart.cast_unsigned()) << 32);
+            delete_privs.push(luid);
+        }
+    }
+    let body = match existing.filter(flags, &disable_list, &delete_privs, &restricted_list) {
         Ok(b) => b,
         Err(st) => return st,
     };

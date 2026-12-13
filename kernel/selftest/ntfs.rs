@@ -399,8 +399,9 @@ fn write_proof() -> Result<(), &'static str> {
     }
     let mut ea_out = vec![0u8; 128];
     let ea_get = file::query_ea_as(
+        &krq,
         wh,
-        crate::syscall::capture::UserOutBuf::from_mut_slice(&mut ea_out, &krq),
+        crate::syscall::capture::IoBuffer::of_mut(&mut ea_out),
         true,
         None,
         None,

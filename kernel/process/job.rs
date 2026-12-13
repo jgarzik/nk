@@ -8,13 +8,12 @@ use crate::io::completion;
 use crate::kcore::wait;
 use crate::object::object::ObRef;
 use crate::object::{handle, object};
-use crate::syscall::capture::{Requestor, UserIn, UserInBuf, UserOut, UserOutBuf};
-use crate::syscall::pod::IntoBytes;
+use crate::syscall::capture::{CapturedObjectAttributes, Requestor};
 use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::mem::size_of;
 use nk_ntabi::ke::KEVENT;
-use nk_ntabi::ob::{OBJ_INHERIT, OBJ_OPENIF, OBJ_PERMANENT, OBJECT_ATTRIBUTES};
+use nk_ntabi::ob::{OBJ_INHERIT, OBJ_OPENIF, OBJ_PERMANENT};
 use nk_ntabi::status::*;
 use nk_object::handles::Attributes;
 
@@ -26,17 +25,17 @@ const JOB_OBJECT_ALL_ACCESS: u32 = 0x001F_001F;
 const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
 
 // `JOBOBJECTINFOCLASS` values (`winnt.h`).
-const JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION: u32 = 1;
-const JOB_OBJECT_BASIC_LIMIT_INFORMATION: u32 = 2;
-const JOB_OBJECT_BASIC_PROCESS_ID_LIST: u32 = 3;
-const JOB_OBJECT_BASIC_UI_RESTRICTIONS: u32 = 4;
-const JOB_OBJECT_SECURITY_LIMIT_INFORMATION: u32 = 5;
-const JOB_OBJECT_END_OF_JOB_TIME_INFORMATION: u32 = 6;
-const JOB_OBJECT_ASSOCIATE_COMPLETION_PORT_INFORMATION: u32 = 7;
-const JOB_OBJECT_BASIC_AND_IO_ACCOUNTING_INFORMATION: u32 = 8;
-const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION: u32 = 9;
-const JOB_OBJECT_GROUP_INFORMATION: u32 = 11;
-const JOB_OBJECT_CPU_RATE_CONTROL_INFORMATION: u32 = 15;
+pub(super) const JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION: u32 = 1;
+pub(super) const JOB_OBJECT_BASIC_LIMIT_INFORMATION: u32 = 2;
+pub(super) const JOB_OBJECT_BASIC_PROCESS_ID_LIST: u32 = 3;
+pub(super) const JOB_OBJECT_BASIC_UI_RESTRICTIONS: u32 = 4;
+pub(super) const JOB_OBJECT_SECURITY_LIMIT_INFORMATION: u32 = 5;
+pub(super) const JOB_OBJECT_END_OF_JOB_TIME_INFORMATION: u32 = 6;
+pub(super) const JOB_OBJECT_ASSOCIATE_COMPLETION_PORT_INFORMATION: u32 = 7;
+pub(super) const JOB_OBJECT_BASIC_AND_IO_ACCOUNTING_INFORMATION: u32 = 8;
+pub(super) const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION: u32 = 9;
+pub(super) const JOB_OBJECT_GROUP_INFORMATION: u32 = 11;
+pub(super) const JOB_OBJECT_CPU_RATE_CONTROL_INFORMATION: u32 = 15;
 
 // Job IOCP notification message IDs (`winnt.h`).
 const JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO: NTSTATUS = 4;
@@ -46,7 +45,7 @@ const JOB_OBJECT_MSG_EXIT_PROCESS: NTSTATUS = 7;
 /// `JOBOBJECT_BASIC_ACCOUNTING_INFORMATION` (48 bytes on 64-bit).
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
-struct JobBasicAccounting {
+pub(super) struct JobBasicAccounting {
     total_user_time: i64,
     total_kernel_time: i64,
     this_period_total_user_time: i64,
@@ -60,7 +59,7 @@ struct JobBasicAccounting {
 /// `JOBOBJECT_BASIC_LIMIT_INFORMATION` (64 bytes on 64-bit).
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
-struct JobBasicLimits {
+pub(super) struct JobBasicLimits {
     per_process_user_time_limit: i64,
     per_job_user_time_limit: i64,
     limit_flags: u32,
@@ -77,7 +76,7 @@ struct JobBasicLimits {
 /// `IO_COUNTERS` (48 bytes).
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
-struct IoCounters {
+pub(super) struct IoCounters {
     read_op: u64,
     write_op: u64,
     other_op: u64,
@@ -89,7 +88,7 @@ struct IoCounters {
 /// `JOBOBJECT_BASIC_AND_IO_ACCOUNTING_INFORMATION` (96 bytes).
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
-struct JobBasicAndIoAccounting {
+pub(super) struct JobBasicAndIoAccounting {
     basic: JobBasicAccounting,
     io: IoCounters,
 }
@@ -97,7 +96,7 @@ struct JobBasicAndIoAccounting {
 /// `JOBOBJECT_EXTENDED_LIMIT_INFORMATION` (144 bytes on 64-bit).
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
-struct JobExtendedLimits {
+pub(super) struct JobExtendedLimits {
     basic: JobBasicLimits,
     io: IoCounters,
     process_memory_limit: usize,
@@ -109,7 +108,7 @@ struct JobExtendedLimits {
 /// `JOBOBJECT_ASSOCIATE_COMPLETION_PORT` (16 bytes on 64-bit).
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct JobAssociateCompletionPort {
+pub(super) struct JobAssociateCompletionPort {
     completion_key: *mut c_void,
     completion_port: *mut c_void,
 }
@@ -516,14 +515,12 @@ pub(crate) fn on_process_exit(proc: &super::process::Process) {
 // 6 Nt*JobObject system services
 // ============================================================================
 
-/// `NtCreateJobObject`: create a named or unnamed `JOB_TYPE` object.
-pub(crate) fn create_job_object(
+/// Core implementation of `NtCreateJobObject` after capturing `ObjectAttributes`.
+pub(super) fn create_job_object_core(
     rq: &Requestor<'_>,
-    job_handle: UserOut<'_, nk_ntabi::ob::Handle>,
     desired_access: u32,
-    object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
-) -> NtResult {
-    let oa = object_attributes.capture_oa()?;
+    oa: Option<CapturedObjectAttributes>,
+) -> Result<(handle::PendingHandle, crate::object::PendingName<Job>, bool), NTSTATUS> {
     let (root, name, attrs) = match oa.as_ref() {
         Some(o) => (
             o.root(),
@@ -549,7 +546,7 @@ pub(crate) fn create_job_object(
     if let Some(ref sd_bytes) = sd
         && !crate::object::security::set_typed(&held, sd_bytes)
     {
-        return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
+        return Err(STATUS_INSUFFICIENT_RESOURCES);
     }
 
     let inserted = if !name.is_empty() {
@@ -585,30 +582,20 @@ pub(crate) fn create_job_object(
         },
         kernel_handle,
     )?;
-    pending.publish_to(job_handle)?;
-    target_ref.commit();
-    Ok(if existed {
-        NtSuccess::OBJECT_NAME_EXISTS
-    } else {
-        NtSuccess::SUCCESS
-    })
+    Ok((pending, target_ref, existed))
 }
 
-/// `NtOpenJobObject`: open an existing named `JOB_TYPE` object.
-pub(crate) fn open_job_object(
+/// Core implementation of `NtOpenJobObject` after capturing `ObjectAttributes`.
+pub(super) fn open_job_object_core(
     rq: &Requestor<'_>,
-    job_handle: UserOut<'_, nk_ntabi::ob::Handle>,
     desired_access: u32,
-    object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
-) -> NtResult {
-    let oa = object_attributes
-        .capture_oa()?
-        .ok_or(STATUS_INVALID_PARAMETER)?;
+    oa: CapturedObjectAttributes,
+) -> Result<handle::PendingHandle, NTSTATUS> {
     let root = oa.root();
     let oa_attrs = oa.attributes();
     let name = oa.into_name().unwrap_or_default();
     if name.is_empty() {
-        return Err(nk_ntabi::nt_err!(STATUS_OBJECT_NAME_INVALID));
+        return Err(STATUS_OBJECT_NAME_INVALID);
     }
     let (found, granted) = crate::object::open_by_name_typed::<Job>(
         nk_ntabi::ob::Handle::from_raw(root),
@@ -618,7 +605,7 @@ pub(crate) fn open_job_object(
         rq,
     )?;
     let kernel_handle = handle::is_kernel_handle_open(rq, oa_attrs);
-    let pending = handle::PendingHandle::reserve_typed(
+    handle::PendingHandle::reserve_typed(
         &found,
         granted,
         Attributes {
@@ -626,9 +613,7 @@ pub(crate) fn open_job_object(
             protect_from_close: false,
         },
         kernel_handle,
-    )?;
-    pending.publish_to(job_handle)?;
-    Ok(NtSuccess::SUCCESS)
+    )
 }
 
 /// `NtAssignProcessToJobObject`: assign `process_handle` to `job_handle`.
@@ -645,15 +630,28 @@ pub(crate) fn assign_process_to_job_object(
     NtSuccess::from_status(assign_process(&job_ref, &proc_ref))
 }
 
-/// `NtQueryInformationJobObject` (5 args, 1 stack).
-pub(crate) fn query_information_job_object(
+/// Payload produced by [`query_information_job_object_core`].
+pub(super) enum JobQueryPayload {
+    BasicAccounting(JobBasicAccounting),
+    BasicAndIo(JobBasicAndIoAccounting),
+    BasicLimits(JobBasicLimits),
+    ExtendedLimits(JobExtendedLimits),
+    UiRestrictions(u32),
+    Group(u16),
+    CpuRate([u8; 16]),
+    ProcessIdList {
+        needed: u32,
+        out: Result<(Vec<u8>, NtSuccess), NTSTATUS>,
+    },
+}
+
+/// Core implementation of `NtQueryInformationJobObject`.
+pub(super) fn query_information_job_object_core(
     rq: &Requestor<'_>,
     job_handle: nk_ntabi::ob::Handle,
     info_class: u32,
-    mut info: UserOutBuf<'_>,
     length: u32,
-    return_length: UserOut<'_, u32>,
-) -> NtResult {
+) -> Result<JobQueryPayload, NTSTATUS> {
     let job_ref = if job_handle.is_null() {
         super::process::CurrentProcess::get()
             .and_then(|cp| cp.with(super::process::Process::reference_job))
@@ -662,150 +660,105 @@ pub(crate) fn query_information_job_object(
         handle::lookup::<Job, JobQuery>(job_handle, rq)?.into_inner()
     };
 
-    fn write_pod<T: IntoBytes>(
-        value: T,
-        length: u32,
-        mut info: UserOutBuf<'_>,
-        return_length: UserOut<'_, u32>,
-    ) -> NtResult {
-        const { assert!(size_of::<T>() <= u32::MAX as usize) };
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "size_of::<T>() is compile-time asserted to fit in u32"
-        )]
-        let needed = size_of::<T>() as u32;
-        return_length.write_opt(needed).ok();
-        if length < needed {
-            return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
-        }
-        info.write(value)?;
-        Ok(NtSuccess::SUCCESS)
-    }
-
     match info_class {
         JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION => {
-            let acct = {
-                let inner = job_ref.inner.read();
-                JobBasicAccounting {
+            let inner = job_ref.inner.read();
+            Ok(JobQueryPayload::BasicAccounting(JobBasicAccounting {
+                total_processes: inner.total_processes,
+                active_processes: u32::try_from(inner.members.len()).unwrap_or(u32::MAX),
+                total_terminated_processes: inner.terminated_processes,
+                ..JobBasicAccounting::default()
+            }))
+        }
+        JOB_OBJECT_BASIC_AND_IO_ACCOUNTING_INFORMATION => {
+            let inner = job_ref.inner.read();
+            Ok(JobQueryPayload::BasicAndIo(JobBasicAndIoAccounting {
+                basic: JobBasicAccounting {
                     total_processes: inner.total_processes,
                     active_processes: u32::try_from(inner.members.len()).unwrap_or(u32::MAX),
                     total_terminated_processes: inner.terminated_processes,
                     ..JobBasicAccounting::default()
-                }
-            };
-            write_pod(acct, length, info, return_length)
+                },
+                io: IoCounters::default(),
+            }))
         }
-        JOB_OBJECT_BASIC_AND_IO_ACCOUNTING_INFORMATION => {
-            let acct = {
-                let inner = job_ref.inner.read();
-                JobBasicAndIoAccounting {
-                    basic: JobBasicAccounting {
-                        total_processes: inner.total_processes,
-                        active_processes: u32::try_from(inner.members.len()).unwrap_or(u32::MAX),
-                        total_terminated_processes: inner.terminated_processes,
-                        ..JobBasicAccounting::default()
-                    },
-                    io: IoCounters::default(),
-                }
-            };
-            write_pod(acct, length, info, return_length)
-        }
-        JOB_OBJECT_BASIC_LIMIT_INFORMATION => {
-            let lim = job_ref.inner.read().extended_limits.basic;
-            write_pod(lim, length, info, return_length)
-        }
-        JOB_OBJECT_EXTENDED_LIMIT_INFORMATION => {
-            let lim = job_ref.inner.read().extended_limits;
-            write_pod(lim, length, info, return_length)
-        }
-        JOB_OBJECT_BASIC_UI_RESTRICTIONS => {
-            let ui = job_ref.inner.read().ui_restrictions;
-            write_pod(ui, length, info, return_length)
-        }
+        JOB_OBJECT_BASIC_LIMIT_INFORMATION => Ok(JobQueryPayload::BasicLimits(
+            job_ref.inner.read().extended_limits.basic,
+        )),
+        JOB_OBJECT_EXTENDED_LIMIT_INFORMATION => Ok(JobQueryPayload::ExtendedLimits(
+            job_ref.inner.read().extended_limits,
+        )),
+        JOB_OBJECT_BASIC_UI_RESTRICTIONS => Ok(JobQueryPayload::UiRestrictions(
+            job_ref.inner.read().ui_restrictions,
+        )),
         JOB_OBJECT_BASIC_PROCESS_ID_LIST => {
-            let (count, needed, out_res) = {
-                let inner = job_ref.inner.read();
-                let count = inner.member_pids.len();
-                let needed =
-                    u32::try_from(8usize.saturating_add(count.saturating_mul(size_of::<usize>())))
-                        .unwrap_or(u32::MAX);
-                let out_res = if length < 8 {
-                    Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH))
-                } else {
-                    let max_fit = ((length as usize) - 8) / size_of::<usize>();
-                    let fit = count.min(max_fit);
-                    match crate::rt::try_vec_with_capacity::<u8>(8 + fit * size_of::<usize>()) {
-                        Ok(mut out) => {
-                            let count_u32 = u32::try_from(count).unwrap_or(u32::MAX);
-                            let fit_u32 = u32::try_from(fit).unwrap_or(u32::MAX);
-                            out.extend_from_slice(&count_u32.to_le_bytes());
-                            out.extend_from_slice(&fit_u32.to_le_bytes());
-                            for &pid in inner.member_pids.iter().take(fit) {
-                                out.extend_from_slice(&pid.to_le_bytes());
-                            }
-                            Ok((out, fit))
-                        }
-                        Err(_) => Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES)),
-                    }
-                };
-                (count, needed, out_res)
-            };
-            return_length.write_opt(needed).ok();
-            let (out, fit) = out_res?;
-            info.copy_from_slice(&out)?;
-            Ok(if fit < count {
-                NtSuccess::MORE_ENTRIES
+            let inner = job_ref.inner.read();
+            let count = inner.member_pids.len();
+            let needed =
+                u32::try_from(8usize.saturating_add(count.saturating_mul(size_of::<usize>())))
+                    .unwrap_or(u32::MAX);
+            let out = if length < 8 {
+                Err(STATUS_INFO_LENGTH_MISMATCH)
             } else {
-                NtSuccess::SUCCESS
-            })
+                let max_fit = ((length as usize) - 8) / size_of::<usize>();
+                let fit = count.min(max_fit);
+                match crate::rt::try_vec_with_capacity::<u8>(8 + fit * size_of::<usize>()) {
+                    Ok(mut buf) => {
+                        let count_u32 = u32::try_from(count).unwrap_or(u32::MAX);
+                        let fit_u32 = u32::try_from(fit).unwrap_or(u32::MAX);
+                        buf.extend_from_slice(&count_u32.to_le_bytes());
+                        buf.extend_from_slice(&fit_u32.to_le_bytes());
+                        for &pid in inner.member_pids.iter().take(fit) {
+                            buf.extend_from_slice(&pid.to_le_bytes());
+                        }
+                        let st = if fit < count {
+                            NtSuccess::MORE_ENTRIES
+                        } else {
+                            NtSuccess::SUCCESS
+                        };
+                        Ok((buf, st))
+                    }
+                    Err(_) => Err(STATUS_INSUFFICIENT_RESOURCES),
+                }
+            };
+            Ok(JobQueryPayload::ProcessIdList { needed, out })
         }
-        JOB_OBJECT_GROUP_INFORMATION => write_pod(0u16, length, info, return_length),
-        JOB_OBJECT_CPU_RATE_CONTROL_INFORMATION => {
-            write_pod([0u8; 16], length, info, return_length)
-        }
-        _ => Err(nk_ntabi::nt_err!(STATUS_INVALID_INFO_CLASS)),
+        JOB_OBJECT_GROUP_INFORMATION => Ok(JobQueryPayload::Group(0u16)),
+        JOB_OBJECT_CPU_RATE_CONTROL_INFORMATION => Ok(JobQueryPayload::CpuRate([0u8; 16])),
+        _ => Err(STATUS_INVALID_INFO_CLASS),
     }
 }
 
-/// `NtSetInformationJobObject` (4 args).
-pub(crate) fn set_information_job_object(
+/// Captured input for [`set_information_job_object_core`].
+pub(super) enum JobSetInput {
+    BasicLimits(JobBasicLimits),
+    ExtendedLimits(JobExtendedLimits),
+    UiRestrictions(u32),
+    AssociateCompletionPort(JobAssociateCompletionPort),
+    NoOp,
+}
+
+/// Core implementation of `NtSetInformationJobObject`.
+pub(super) fn set_information_job_object_core(
     rq: &Requestor<'_>,
     job_handle: nk_ntabi::ob::Handle,
-    info_class: u32,
-    info: UserInBuf<'_>,
-    length: u32,
+    read_input: impl FnOnce() -> Result<JobSetInput, NTSTATUS>,
 ) -> NtResult {
     let job_ref = handle::lookup::<Job, JobSetAttributes>(job_handle, rq)?;
-    match info_class {
-        JOB_OBJECT_BASIC_LIMIT_INFORMATION => {
-            if length as usize != size_of::<JobBasicLimits>() {
-                return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
-            }
-            let lim = info.read::<JobBasicLimits>()?;
+    match read_input()? {
+        JobSetInput::BasicLimits(lim) => {
             job_ref.inner.lock().extended_limits.basic = lim;
             Ok(NtSuccess::SUCCESS)
         }
-        JOB_OBJECT_EXTENDED_LIMIT_INFORMATION => {
-            if length as usize != size_of::<JobExtendedLimits>() {
-                return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
-            }
-            let lim = info.read::<JobExtendedLimits>()?;
+        JobSetInput::ExtendedLimits(lim) => {
             job_ref.inner.lock().extended_limits = lim;
             Ok(NtSuccess::SUCCESS)
         }
-        JOB_OBJECT_BASIC_UI_RESTRICTIONS => {
-            if length != 4 {
-                return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
-            }
-            let val = info.read::<u32>()?;
+        JobSetInput::UiRestrictions(val) => {
             job_ref.inner.lock().ui_restrictions = val;
             Ok(NtSuccess::SUCCESS)
         }
-        JOB_OBJECT_ASSOCIATE_COMPLETION_PORT_INFORMATION => {
-            if length as usize != size_of::<JobAssociateCompletionPort>() {
-                return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
-            }
-            let assoc = info.read::<JobAssociateCompletionPort>()?;
+        JobSetInput::AssociateCompletionPort(assoc) => {
             let binding = if assoc.completion_port.is_null() {
                 None
             } else {
@@ -825,10 +778,7 @@ pub(crate) fn set_information_job_object(
             drop(old);
             Ok(NtSuccess::SUCCESS)
         }
-        JOB_OBJECT_END_OF_JOB_TIME_INFORMATION
-        | JOB_OBJECT_SECURITY_LIMIT_INFORMATION
-        | JOB_OBJECT_CPU_RATE_CONTROL_INFORMATION => Ok(NtSuccess::SUCCESS),
-        _ => Err(nk_ntabi::nt_err!(STATUS_INVALID_INFO_CLASS)),
+        JobSetInput::NoOp => Ok(NtSuccess::SUCCESS),
     }
 }
 

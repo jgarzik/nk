@@ -9,6 +9,7 @@
 
 #![allow(non_snake_case)]
 
+pub(crate) mod syscalls;
 pub(crate) mod trace;
 
 use crate::kcore::bugcheck;

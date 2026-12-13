@@ -7,6 +7,7 @@
 //! previous clean sequence or a dirty primary hive recoverable by
 //! [`nk_registry::log::replay`].
 
+#![deny(unsafe_code)]
 #![allow(non_snake_case)]
 
 use super::{HIVE, key_of, now, status, try_wide, wide};
@@ -15,18 +16,18 @@ use crate::io::file::{IoError, KernelFile, OpenRequest};
 use crate::kcore::seh;
 use crate::memory::pool::PoolArc;
 use crate::object::{handle, object};
-use crate::syscall::capture::{CapturedObjectAttributes, Requestor, Unsupported, UserIn, UserOut};
+use crate::syscall::capture::{CapturedObjectAttributes, Requestor};
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::cell::{Cell, RefCell};
 use core::sync::atomic::{AtomicU64, Ordering};
-use nk_ntabi::ob::{Handle, OBJECT_ATTRIBUTES};
+use nk_ntabi::ob::Handle;
 use nk_ntabi::status::*;
 use nk_registry::log::{self, LogError, LogSlot};
 use nk_registry::regf::{BASE_BLOCK, Regf, checksum};
 use nk_registry::save::{self, SaveError};
 use nk_registry::{ImportError, KeyId};
-use nk_security::token::{SE_BACKUP_PRIVILEGE, SE_RESTORE_PRIVILEGE, SE_TCB_PRIVILEGE};
+use nk_security::token::{SE_BACKUP_PRIVILEGE, SE_TCB_PRIVILEGE};
 
 const TAG_HIVE_IMAGE: u32 = u32::from_le_bytes(*b"CmHv");
 
@@ -123,13 +124,6 @@ fn with_flush_lock<R>(f: impl FnOnce() -> R) -> R {
     seh::drop_on_unwind(FLUSH_LOCK.lock(), |_| f())
 }
 
-/// Run `f` with a kernel-mode [`Requestor`] for internal system/mounted hive I/O.
-fn with_kernel_rq<R>(f: impl FnOnce(&Requestor<'_>) -> R) -> R {
-    // SAFETY: kernel-internal hive filesystem I/O on mounted/system hive paths.
-    let rq = unsafe { Requestor::kernel() };
-    f(&rq)
-}
-
 /// Mounted disk-backed hives. Always acquired outside [`super::HIVE`] and never
 /// held across filesystem I/O or hive serialization (see `doc/LOCKING.md`).
 static MOUNTS: PushLock<Vec<MountedHive>> = PushLock::ranked(
@@ -166,16 +160,20 @@ fn next_seq(cur: u32) -> u32 {
 
 /// Read an entire NT file path into memory using `rq` for access
 /// validation on the open.
-fn read_nt_file_as(path: &str, rq: &Requestor<'_>) -> Result<Vec<u8>, NTSTATUS> {
+fn read_nt_file_as(path: &str, rq: Option<&Requestor<'_>>) -> Result<Vec<u8>, NTSTATUS> {
     let req = OpenRequest {
         desired_access: GENERIC_READ_SYNC,
         share_access: SHARE_RWD,
         disposition: FILE_OPEN,
         ..OpenRequest::new(path)
     };
-    // Open under `rq` into a private kernel handle so no transient handle ever
-    // appears in the caller's user handle table.
-    let (kf, _) = KernelFile::open(&req, rq)?;
+    // Open under `rq` (or `KernelMode` for internal system/mounted hive I/O)
+    // into a private kernel handle so no transient handle ever appears in the
+    // caller's user handle table.
+    let (kf, _) = match rq {
+        Some(rq) => KernelFile::open(&req, rq)?,
+        None => KernelFile::open_kernel(&req)?,
+    };
     seh::drop_on_unwind((kf, RefCell::new(Vec::<u8>::new())), |(kf, buf_cell)| {
         let mut std_info = [0u8; 24];
         kf.query_information(FILE_STANDARD_INFORMATION, &mut std_info)
@@ -256,7 +254,7 @@ fn write_new_file(path: &str, data: &[u8]) -> Result<(), NTSTATUS> {
         disposition: FILE_OVERWRITE_IF,
         ..OpenRequest::new(path)
     };
-    let (kf, _) = with_kernel_rq(|rq| KernelFile::open(&req, rq))?;
+    let (kf, _) = KernelFile::open_kernel(&req)?;
     seh::drop_on_unwind(kf, |kf| {
         write_chunks(kf, 0, data).and_then(|()| flush_checked(kf))
     })
@@ -305,7 +303,7 @@ fn atomic_flush_hive(
             disposition: FILE_OPEN_IF,
             ..OpenRequest::new(file_path)
         };
-        let (kf, _) = with_kernel_rq(|rq| KernelFile::open(&req, rq))?;
+        let (kf, _) = KernelFile::open_kernel(&req)?;
 
         seh::drop_on_unwind(kf, |kf| {
             // Step 2: Mark primary dirty (`PrimarySequence = new_seq`, `SecondarySequence = prev_seq`).
@@ -439,16 +437,6 @@ fn resolve_captured_oa_path(
     }
 }
 
-/// Resolve an `OBJECT_ATTRIBUTES` into a full NT path string (supporting
-/// `RootDirectory` via `ob::query_name`).
-fn resolve_oa_path(
-    rq: &Requestor<'_>,
-    oa_in: UserIn<'_, OBJECT_ATTRIBUTES>,
-) -> Result<String, NTSTATUS> {
-    let oa = oa_in.capture_oa()?.ok_or(STATUS_INVALID_PARAMETER)?;
-    resolve_captured_oa_path(rq, &oa)
-}
-
 /// Strip `\REGISTRY\` (case-insensitive) prefix from an NT registry key path to
 /// obtain the path relative to `Hive::root()`.
 fn strip_registry_root(path: &str) -> Result<&str, NTSTATUS> {
@@ -470,7 +458,7 @@ fn strip_registry_root(path: &str) -> Result<&str, NTSTATUS> {
 /// Returns `(image, sequence, replayed_count, active_log_slot)`.
 fn read_and_recover_hive(
     file_path: &str,
-    rq: &Requestor<'_>,
+    rq: Option<&Requestor<'_>>,
 ) -> Result<(Vec<u8>, u32, usize, Option<LogSlot>), NTSTATUS> {
     let log1_path = try_concat_str(file_path, ".LOG1")?;
     let log2_path = try_concat_str(file_path, ".LOG2")?;
@@ -539,7 +527,7 @@ fn stage_regf_image(primary: &[u8]) -> Result<(nk_registry::Hive, KeyId), NTSTAT
 fn load_hive_internal(
     reg_full: &str,
     file_path: &str,
-    rq: &Requestor<'_>,
+    rq: Option<&Requestor<'_>>,
 ) -> Result<KeyId, NTSTATUS> {
     let rel = strip_registry_root(reg_full)?;
     with_flush_lock(|| {
@@ -808,17 +796,15 @@ pub(crate) fn load_drivers_hive() {
     if DRIVERS_HIVE_LOADED.try_init(()).is_err() {
         return;
     }
-    with_kernel_rq(|rq| {
-        match load_hive_internal(
-            "\\Registry\\Machine\\DRIVERS",
-            "\\SystemRoot\\System32\\Config\\DRIVERS",
-            rq,
-        ) {
-            Ok(_) => kprintln!("cm: loaded \\SystemRoot\\System32\\Config\\DRIVERS"),
-            Err(STATUS_OBJECT_NAME_NOT_FOUND | STATUS_OBJECT_PATH_NOT_FOUND) => {}
-            Err(st) => kprintln!("cm: could not load DRIVERS hive: {st:#x}"),
-        }
-    });
+    match load_hive_internal(
+        "\\Registry\\Machine\\DRIVERS",
+        "\\SystemRoot\\System32\\Config\\DRIVERS",
+        None,
+    ) {
+        Ok(_) => kprintln!("cm: loaded \\SystemRoot\\System32\\Config\\DRIVERS"),
+        Err(STATUS_OBJECT_NAME_NOT_FOUND | STATUS_OBJECT_PATH_NOT_FOUND) => {}
+        Err(st) => kprintln!("cm: could not load DRIVERS hive: {st:#x}"),
+    }
 }
 
 /// `NtInitializeRegistry`: bind boot-loaded `SYSTEM` hive to disk
@@ -836,119 +822,114 @@ pub(crate) fn initialize_registry(rq: &Requestor<'_>, _boot_condition: u16) -> N
     // mode Windows keeps `SYSTEM` in-memory only (not backed in `hivelist`).
     let has_sysroot = crate::object::lookup(None, &wide("\\SystemRoot")).is_ok();
     if has_sysroot {
-        with_kernel_rq(|krq| {
-            update_hivelist("\\REGISTRY\\MACHINE\\HARDWARE", Some(""));
-            if !super::is_winpe() {
-                let sys_path = "\\SystemRoot\\System32\\Config\\SYSTEM";
-                with_flush_lock(|| {
-                    let sys_key = {
-                        let hive = HIVE.read();
-                        hive.root_id()
-                            .and_then(|r| hive.open(r, &wide("MACHINE\\SYSTEM")).ok())
-                    };
-                    if let Some(root) = sys_key {
-                        let (seq, next_log, last_flushed) = match read_and_recover_hive(
-                            sys_path, krq,
-                        ) {
-                            Ok((img, seq, replayed, active_slot)) => {
-                                if replayed > 0 {
-                                    // Crash recovery replayed `.LOG1`/`.LOG2` onto the
-                                    // on-disk SYSTEM hive: stage-validate and import the
-                                    // recovered state into the live SYSTEM key.
-                                    match stage_regf_image(&img) {
-                                        Ok((staged, staged_root)) => {
-                                            let mut hive = HIVE.lock();
-                                            if let Err(e) = hive.graft(root, &staged, staged_root) {
-                                                kprintln!(
-                                                    "cm: failed to graft recovered SYSTEM hive: {e:?}"
-                                                );
-                                            } else {
-                                                hive.bump_write_seq();
-                                            }
-                                        }
-                                        Err(st) => {
+        update_hivelist("\\REGISTRY\\MACHINE\\HARDWARE", Some(""));
+        if !super::is_winpe() {
+            let sys_path = "\\SystemRoot\\System32\\Config\\SYSTEM";
+            with_flush_lock(|| {
+                let sys_key = {
+                    let hive = HIVE.read();
+                    hive.root_id()
+                        .and_then(|r| hive.open(r, &wide("MACHINE\\SYSTEM")).ok())
+                };
+                if let Some(root) = sys_key {
+                    let (seq, next_log, last_flushed) = match read_and_recover_hive(sys_path, None)
+                    {
+                        Ok((img, seq, replayed, active_slot)) => {
+                            if replayed > 0 {
+                                // Crash recovery replayed `.LOG1`/`.LOG2` onto the
+                                // on-disk SYSTEM hive: stage-validate and import the
+                                // recovered state into the live SYSTEM key.
+                                match stage_regf_image(&img) {
+                                    Ok((staged, staged_root)) => {
+                                        let mut hive = HIVE.lock();
+                                        if let Err(e) = hive.graft(root, &staged, staged_root) {
                                             kprintln!(
-                                                "cm: failed to stage recovered SYSTEM hive: {st:#x}"
+                                                "cm: failed to graft recovered SYSTEM hive: {e:?}"
                                             );
+                                        } else {
+                                            hive.bump_write_seq();
                                         }
                                     }
+                                    Err(st) => {
+                                        kprintln!(
+                                            "cm: failed to stage recovered SYSTEM hive: {st:#x}"
+                                        );
+                                    }
                                 }
-                                let nl = active_slot.map_or(LogSlot::Log1, LogSlot::other);
-                                let lf = if replayed > 0 {
-                                    None
-                                } else {
-                                    PoolArc::try_new(TAG_HIVE_IMAGE, img).ok()
-                                };
-                                (seq, nl, lf)
                             }
-                            Err(_) => (1, LogSlot::Log1, None),
-                        };
-                        if let (Ok(reg_path_owned), Ok(file_path_owned)) = (
-                            try_string("\\REGISTRY\\MACHINE\\SYSTEM"),
-                            try_string(sys_path),
-                        ) {
-                            let mut mounts = MOUNTS.lock();
-                            if !mounts.iter().any(|m| m.root == root)
-                                && mounts.try_reserve(1).is_ok()
-                            {
-                                // Pin mounted root in `HIVE` (lock order `MOUNTS` -> `HIVE`).
-                                HIVE.lock().opened(root);
-                                mounts.push(MountedHive {
-                                    mount_id: next_mount_id(),
-                                    root,
-                                    reg_path: reg_path_owned,
-                                    file_path: file_path_owned,
-                                    sequence: seq,
-                                    next_log,
-                                    // Mark dirty so the first NtFlushKey persists boot/overlay state.
-                                    dirty: true,
-                                    generation: 1,
-                                    flushed_write_seq: 0,
-                                    last_flushed,
-                                });
-                            }
+                            let nl = active_slot.map_or(LogSlot::Log1, LogSlot::other);
+                            let lf = if replayed > 0 {
+                                None
+                            } else {
+                                PoolArc::try_new(TAG_HIVE_IMAGE, img).ok()
+                            };
+                            (seq, nl, lf)
                         }
-                        update_hivelist("\\REGISTRY\\MACHINE\\SYSTEM", Some(sys_path));
-                        // Flush SYSTEM immediately once writable so boot/BootExecute
-                        // mutations and `hivelist` updates reach disk + `.LOG1`.
-                        flush_mount_locked(root).ok();
+                        Err(_) => (1, LogSlot::Log1, None),
+                    };
+                    if let (Ok(reg_path_owned), Ok(file_path_owned)) = (
+                        try_string("\\REGISTRY\\MACHINE\\SYSTEM"),
+                        try_string(sys_path),
+                    ) {
+                        let mut mounts = MOUNTS.lock();
+                        if !mounts.iter().any(|m| m.root == root) && mounts.try_reserve(1).is_ok() {
+                            // Pin mounted root in `HIVE` (lock order `MOUNTS` -> `HIVE`).
+                            HIVE.lock().opened(root);
+                            mounts.push(MountedHive {
+                                mount_id: next_mount_id(),
+                                root,
+                                reg_path: reg_path_owned,
+                                file_path: file_path_owned,
+                                sequence: seq,
+                                next_log,
+                                // Mark dirty so the first NtFlushKey persists boot/overlay state.
+                                dirty: true,
+                                generation: 1,
+                                flushed_write_seq: 0,
+                                last_flushed,
+                            });
+                        }
                     }
-                });
-            }
+                    update_hivelist("\\REGISTRY\\MACHINE\\SYSTEM", Some(sys_path));
+                    // Flush SYSTEM immediately once writable so boot/BootExecute
+                    // mutations and `hivelist` updates reach disk + `.LOG1`.
+                    flush_mount_locked(root).ok();
+                }
+            });
+        }
 
-            // Load additional standard hives if present on the boot volume.
-            for (reg, file) in [
-                (
-                    "\\Registry\\Machine\\SOFTWARE",
-                    "\\SystemRoot\\System32\\Config\\SOFTWARE",
-                ),
-                (
-                    "\\Registry\\User\\.DEFAULT",
-                    "\\SystemRoot\\System32\\Config\\DEFAULT",
-                ),
-                (
-                    "\\Registry\\Machine\\SAM",
-                    "\\SystemRoot\\System32\\Config\\SAM",
-                ),
-                (
-                    "\\Registry\\Machine\\SECURITY",
-                    "\\SystemRoot\\System32\\Config\\SECURITY",
-                ),
-            ] {
-                if let Err(st) = load_hive_internal(reg, file, krq) {
-                    // Missing optional hives are normal in minimal images.
-                    if st != STATUS_OBJECT_NAME_NOT_FOUND && st != STATUS_OBJECT_PATH_NOT_FOUND {
-                        kprintln!("cm: NtInitializeRegistry could not load {file}: {st:#x}");
-                    }
+        // Load additional standard hives if present on the boot volume.
+        for (reg, file) in [
+            (
+                "\\Registry\\Machine\\SOFTWARE",
+                "\\SystemRoot\\System32\\Config\\SOFTWARE",
+            ),
+            (
+                "\\Registry\\User\\.DEFAULT",
+                "\\SystemRoot\\System32\\Config\\DEFAULT",
+            ),
+            (
+                "\\Registry\\Machine\\SAM",
+                "\\SystemRoot\\System32\\Config\\SAM",
+            ),
+            (
+                "\\Registry\\Machine\\SECURITY",
+                "\\SystemRoot\\System32\\Config\\SECURITY",
+            ),
+        ] {
+            if let Err(st) = load_hive_internal(reg, file, None) {
+                // Missing optional hives are normal in minimal images.
+                if st != STATUS_OBJECT_NAME_NOT_FOUND && st != STATUS_OBJECT_PATH_NOT_FOUND {
+                    kprintln!("cm: NtInitializeRegistry could not load {file}: {st:#x}");
                 }
             }
-            load_drivers_hive();
-            // The links the pinned kernel's `CmpFinishSystemHivesLoad`
-            // makes once the SECURITY and DEFAULT hives are loaded
-            // (`CmpLinkKeyToHive`); `lsass.exe` opens SAM by the first.
-            link_key_to_hive("Machine\\Security\\SAM", "\\Registry\\Machine\\SAM\\SAM");
-            link_key_to_hive("User\\S-1-5-18", "\\Registry\\User\\.Default");
-        });
+        }
+        load_drivers_hive();
+        // The links the pinned kernel's `CmpFinishSystemHivesLoad`
+        // makes once the SECURITY and DEFAULT hives are loaded
+        // (`CmpLinkKeyToHive`); `lsass.exe` opens SAM by the first.
+        link_key_to_hive("Machine\\Security\\SAM", "\\Registry\\Machine\\SAM\\SAM");
+        link_key_to_hive("User\\S-1-5-18", "\\Registry\\User\\.Default");
     }
 
     Ok(NtSuccess::SUCCESS)
@@ -1053,111 +1034,53 @@ pub(crate) fn save_key_ex(
     Ok(NtSuccess::SUCCESS)
 }
 
-/// `NtLoadKey`: load a REGF hive from `source_file` onto `target_key`.
-pub(crate) fn load_key(
+/// Core of `NtLoadKey` / `NtLoadKey2` on already-captured object attributes.
+pub(super) fn load_key2_captured(
     rq: &Requestor<'_>,
-    target_key: UserIn<'_, OBJECT_ATTRIBUTES>,
-    source_file: UserIn<'_, OBJECT_ATTRIBUTES>,
+    target_oa: &CapturedObjectAttributes,
+    source_oa: &CapturedObjectAttributes,
 ) -> NtResult {
-    load_key2(rq, target_key, source_file, 0)
-}
-
-/// `NtLoadKey2`: load a REGF hive from `source_file` onto `target_key`.
-pub(crate) fn load_key2(
-    rq: &Requestor<'_>,
-    target_key: UserIn<'_, OBJECT_ATTRIBUTES>,
-    source_file: UserIn<'_, OBJECT_ATTRIBUTES>,
-    _flags: u32,
-) -> NtResult {
-    rq.require_privilege(SE_RESTORE_PRIVILEGE)?;
-    let reg_path = resolve_oa_path(rq, target_key)?;
-    let file_path = resolve_oa_path(rq, source_file)?;
+    let reg_path = resolve_captured_oa_path(rq, target_oa)?;
+    let file_path = resolve_captured_oa_path(rq, source_oa)?;
     seh::drop_on_unwind((reg_path, file_path), |(reg_path, file_path)| {
-        load_hive_internal(reg_path, file_path, rq)
+        load_hive_internal(reg_path, file_path, Some(rq))
     })?;
     Ok(NtSuccess::SUCCESS)
 }
 
-/// `NtLoadKeyEx`: load a REGF hive and optionally return a root handle.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn load_key_ex(
+/// Core of `NtLoadKeyEx` / `NtLoadKey3` on already-captured object attributes.
+/// Returns `Some(PendingHandle)` when `open_root` is true so the caller can
+/// publish it to `root_handle`.
+pub(super) fn load_key_ex_captured(
     rq: &Requestor<'_>,
-    target_key: UserIn<'_, OBJECT_ATTRIBUTES>,
-    source_file: UserIn<'_, OBJECT_ATTRIBUTES>,
-    _flags: u32,
-    _trust_class_key: Handle,
-    _event: Handle,
+    target_oa: CapturedObjectAttributes,
+    source_oa: &CapturedObjectAttributes,
     desired_access: u32,
-    root_handle: UserOut<'_, Handle>,
-    io_status: Unsupported,
-) -> NtResult {
-    io_status.reject_if_present()?;
-    rq.require_privilege(SE_RESTORE_PRIVILEGE)?;
-    // Capture `target_key` once and reuse the snapshot for both mount resolution
-    // and optional root handle opening (avoiding double-fetch).
-    let target_oa = target_key.capture_oa()?.ok_or(STATUS_INVALID_PARAMETER)?;
+    open_root: bool,
+) -> Result<Option<handle::PendingHandle>, NtError> {
     let reg_path = resolve_captured_oa_path(rq, &target_oa)?;
-    let file_path = resolve_oa_path(rq, source_file)?;
+    let file_path = resolve_captured_oa_path(rq, source_oa)?;
     let target_oa = seh::drop_on_unwind(
         (Cell::new(Some(target_oa)), reg_path, file_path),
         |(oa_cell, reg_path, file_path)| {
-            load_hive_internal(reg_path, file_path, rq)?;
+            load_hive_internal(reg_path, file_path, Some(rq))?;
             oa_cell.take().ok_or(STATUS_INVALID_PARAMETER)
         },
     )?;
-    if !root_handle.is_null() {
-        return super::open_key_captured(rq, root_handle, desired_access, target_oa, 0);
+    if open_root {
+        let pending = super::open_key_core(rq, target_oa, desired_access, 0)?;
+        return Ok(Some(pending));
     }
-    Ok(NtSuccess::SUCCESS)
+    Ok(None)
 }
 
-/// `NtLoadKey3`: extended `NtLoadKeyEx`.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn load_key3(
+/// Core of `NtUnloadKey` / `NtUnloadKey2` on already-captured `target_key`.
+pub(super) fn unload_key2_captured(
     rq: &Requestor<'_>,
-    target_key: UserIn<'_, OBJECT_ATTRIBUTES>,
-    source_file: UserIn<'_, OBJECT_ATTRIBUTES>,
-    flags: u32,
-    load_parameters: Unsupported,
-    load_parameter_count: u32,
-    desired_access: u32,
-    root_handle: UserOut<'_, Handle>,
-    _reserved: u32,
-) -> NtResult {
-    if load_parameter_count != 0 {
-        load_parameters.reject_if_present()?;
-        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
-    }
-    load_key_ex(
-        rq,
-        target_key,
-        source_file,
-        flags,
-        Handle::NULL,
-        Handle::NULL,
-        desired_access,
-        root_handle,
-        Unsupported::absent(),
-    )
-}
-
-/// `NtUnloadKey`: flush and unload a mounted hive subtree.
-pub(crate) fn unload_key(
-    rq: &Requestor<'_>,
-    target_key: UserIn<'_, OBJECT_ATTRIBUTES>,
-) -> NtResult {
-    unload_key2(rq, target_key, 0)
-}
-
-/// `NtUnloadKey2`: flush and unload a mounted hive subtree (`REG_FORCE_UNLOAD`
-/// forces unload even with open handles).
-pub(crate) fn unload_key2(
-    rq: &Requestor<'_>,
-    target_key: UserIn<'_, OBJECT_ATTRIBUTES>,
+    target_oa: &CapturedObjectAttributes,
     flags: u32,
 ) -> NtResult {
-    rq.require_privilege(SE_RESTORE_PRIVILEGE)?;
-    let reg_path = resolve_oa_path(rq, target_key)?;
+    let reg_path = resolve_captured_oa_path(rq, target_oa)?;
     let rel_wide = try_wide(strip_registry_root(&reg_path)?)?;
     drop(reg_path);
 
@@ -1226,22 +1149,29 @@ pub(crate) fn unload_key2(
     })
 }
 
-/// `NtUnloadKeyEx`: unload a mounted hive subtree and optionally signal `event`.
-pub(crate) fn unload_key_ex(
+/// Look up the optional event handle for `NtUnloadKeyEx`.
+pub(super) fn lookup_unload_event(
     rq: &Requestor<'_>,
-    target_key: UserIn<'_, OBJECT_ATTRIBUTES>,
     event: Handle,
-) -> NtResult {
-    let ev = if event.is_null() {
-        None
+) -> Result<Option<object::ObRef<nk_ntabi::ke::KEVENT>>, NtError> {
+    if event.is_null() {
+        Ok(None)
     } else {
-        Some(
+        Ok(Some(
             handle::lookup::<nk_ntabi::ke::KEVENT, object::EventModifyState>(event, rq)?
                 .into_inner(),
-        )
-    };
+        ))
+    }
+}
+
+/// Core of `NtUnloadKeyEx` on an already-looked-up event and captured `target_key`.
+pub(super) fn unload_key_ex_captured(
+    rq: &Requestor<'_>,
+    target_oa: &CapturedObjectAttributes,
+    ev: Option<object::ObRef<nk_ntabi::ke::KEVENT>>,
+) -> NtResult {
     seh::drop_on_unwind(ev, |ev| {
-        let st = unload_key2(rq, target_key, 0)?;
+        let st = unload_key2_captured(rq, target_oa, 0)?;
         if let Some(ev) = ev {
             crate::object::event::signal_event_ref(ev);
         }

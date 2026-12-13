@@ -4,5 +4,5 @@ scenario: x86_64
 fails: mm.answers
 file: kernel/syscall/capture.rs
 occurrence: 1
-replace:     if !mode.is_user() && (ptr.addr() as u64) >= USER_PROBE_ADDRESS {
-with:     if (ptr.addr() as u64) >= USER_PROBE_ADDRESS {
+replace:         if !mode.is_user() && (ptr.addr() as u64) >= USER_PROBE_ADDRESS {
+with:         if (ptr.addr() as u64) >= USER_PROBE_ADDRESS {

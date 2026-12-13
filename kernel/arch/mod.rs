@@ -10,6 +10,7 @@ mod imp;
 mod imp;
 
 pub(crate) use imp::*;
+pub(crate) mod syscalls;
 
 #[cfg(target_arch = "x86_64")]
 type IrqState = bool;

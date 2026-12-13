@@ -14,9 +14,7 @@ use crate::executive::pushlock::PushLock;
 use crate::memory::pool;
 use crate::object::object::ObRef;
 use crate::registry;
-use crate::syscall::capture::{
-    Requestor, UserIn, UserInBuf, UserOut, UserOutBuf, UserSelfDelimited, UserVa,
-};
+use crate::syscall::capture::Requestor;
 use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::mem::size_of;
@@ -31,7 +29,7 @@ use nk_ntabi::status::{
 };
 
 /// Hard maximum WNF state payload size (matches Windows WNF 4 KiB ceiling).
-const MAX_WNF_DATA_SIZE: usize = 4096;
+pub(super) const MAX_WNF_DATA_SIZE: usize = 4096;
 /// Aggregate cap on dynamically created WNF states to bound kernel memory.
 const MAX_DYN_WNF_STATES: usize = 1024;
 /// Aggregate cap on user-mode WNF subscriptions.
@@ -39,7 +37,7 @@ const MAX_USER_WNF_SUBS: usize = 2048;
 /// `WNF_DATA_SCOPE`: `WnfDataScopeProcess` (process-private scope).
 const WNF_DATA_SCOPE_PROCESS: u32 = 3;
 /// `WNF_STATE_NAME_LIFETIME`: `WnfTemporaryStateName` (auto-deleted on creator exit).
-const WNF_LIFETIME_TEMPORARY: u32 = 3;
+pub(super) const WNF_LIFETIME_TEMPORARY: u32 = 3;
 /// `WNF_EVENT_DATA_CHANGED`: state data was updated.
 const WNF_EVENT_DATA_CHANGED: u32 = 0x01;
 /// `WNF_EVENT_DESTROYED`: state name was deleted.
@@ -48,14 +46,14 @@ const WNF_EVENT_DESTROYED: u32 = 0x10;
 /// `_WNF_DELIVERY_DESCRIPTOR` (48 bytes on x64/arm64, verified against `ntkrnlmp.pdb`).
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
-struct WnfDeliveryDescriptor {
-    subscription_id: u64,
-    state_name: u64,
-    change_stamp: u32,
-    state_data_size: u32,
-    event_mask: u32,
-    type_id: [u8; 16],
-    state_data_offset: u32,
+pub(super) struct WnfDeliveryDescriptor {
+    pub(super) subscription_id: u64,
+    pub(super) state_name: u64,
+    pub(super) change_stamp: u32,
+    pub(super) state_data_size: u32,
+    pub(super) event_mask: u32,
+    pub(super) type_id: [u8; 16],
+    pub(super) state_data_offset: u32,
 }
 
 const _: () = {
@@ -424,43 +422,22 @@ fn is_listed(state_name: u64) -> bool {
     registry::read(LISTED, digits).is_ok()
 }
 
-/// `ZwQueryWnfStateData` (undocumented; `NtQueryWnfStateData`): read
-/// the data and change stamp of a state. Listed well-known/permanent states
-/// answer with change stamp 0 and 0 bytes until updated; unlisted states answer
-/// `STATUS_OBJECT_NAME_NOT_FOUND` without touching output buffers.
-pub(crate) fn query_wnf_state_data(
+/// Result of [`query_wnf_state_data_core`].
+pub(super) enum WnfQueryDataResult {
+    /// Dynamic state found with `(stamp, data)`.
+    Dynamic(u32, Vec<u8>),
+    /// Well-known/listed quiescent state (stamp 0, 0 bytes).
+    ListedEmpty,
+}
+
+/// Core implementation of `NtQueryWnfStateData`.
+pub(super) fn query_wnf_state_data_core(
     rq: &Requestor<'_>,
-    state_name: UserIn<'_, u64>,
-    type_id: UserInBuf<'_>,
-    explicit_scope: UserVa,
-    change_stamp: UserOut<'_, u32>,
-    mut buffer: UserOutBuf<'_>,
-    buffer_size: UserOut<'_, u32>,
-) -> NtResult {
-    type_id.ignore("WNF query matches by state name without type-ID filtering");
-    explicit_scope.ignore("WNF query scopes by caller process");
-    if state_name.is_null() {
-        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
-    }
-    let name = state_name.read()?;
+    name: u64,
+) -> Result<WnfQueryDataResult, NTSTATUS> {
     let is_kernel = rq.is_kernel();
     if let Some((stamp, data)) = find_dyn(name, caller_pid(), is_kernel)? {
-        change_stamp.write_opt(stamp)?;
-        if !buffer_size.is_null() {
-            let cap = buffer.len_checked()?;
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "WNF payload is capped at MAX_WNF_DATA_SIZE (4 KiB)"
-            )]
-            buffer_size.write(data.len() as u32)?;
-            if cap < data.len() {
-                return Err(nk_ntabi::nt_err!(STATUS_BUFFER_TOO_SMALL));
-            }
-            if !data.is_empty() && !buffer.is_null() {
-                buffer.copy_from_slice(&data)?;
-            }
-        }
-        return Ok(NtSuccess::SUCCESS);
+        return Ok(WnfQueryDataResult::Dynamic(stamp, data));
     }
     if !is_listed(name) {
         if crate::debug::trace_miss() {
@@ -468,13 +445,9 @@ pub(crate) fn query_wnf_state_data(
             let digits = core::str::from_utf8(&digits).unwrap_or("?");
             kprintln!("wnf: state {digits} asked for by ZwQueryWnfStateData: NK has no such state");
         }
-        return Err(nk_ntabi::nt_err!(STATUS_OBJECT_NAME_NOT_FOUND));
+        return Err(STATUS_OBJECT_NAME_NOT_FOUND);
     }
-    change_stamp.write_opt(0)?;
-    if !buffer_size.is_null() {
-        buffer_size.write(0)?;
-    }
-    Ok(NtSuccess::SUCCESS)
+    Ok(WnfQueryDataResult::ListedEmpty)
 }
 
 /// `ExSubscribeWnfStateChange` (undocumented): subscribe to notifications for
@@ -578,74 +551,33 @@ pub(crate) unsafe extern "C" fn ExQueryWnfStateData(
     STATUS_SUCCESS
 }
 
-/// `ZwQueryWnfStateNameInformation` (undocumented): query metadata about a
-/// WNF state name (existence, subscribers present, quiescence).
-pub(crate) fn query_wnf_state_name_information(
+/// Core implementation of `NtQueryWnfStateNameInformation`.
+pub(super) fn query_wnf_state_name_information_core(
     rq: &Requestor<'_>,
-    state_name: UserIn<'_, u64>,
+    name: u64,
     name_info_class: u32,
-    explicit_scope: UserVa,
-    mut info_buffer: UserOutBuf<'_>,
-    info_buffer_size: u32,
-) -> NtResult {
-    explicit_scope.ignore("WNF name-info query scopes by caller process");
-    if state_name.is_null() || info_buffer.is_null() {
-        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
-    }
-    if info_buffer_size < 4 {
-        return Err(nk_ntabi::nt_err!(STATUS_BUFFER_TOO_SMALL));
-    }
-    let name = state_name.read()?;
+) -> Result<u32, NTSTATUS> {
     let dyn_exists = matches!(find_dyn(name, caller_pid(), rq.is_kernel()), Ok(Some(_)));
     let exists = is_listed(name) || dyn_exists;
     let has_subs = WNF_TABLE.read().subs.iter().any(|s| s.state_name == name);
-    let answer = match name_info_class {
-        0 => u32::from(exists),   // WnfInfoStateNameExist
-        1 => u32::from(has_subs), // WnfInfoSubscribersPresent
-        2 => 1u32,                // WnfInfoIsQuiescent
-        _ => return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER)),
-    };
-    info_buffer.write::<u32>(answer)?;
-    Ok(NtSuccess::SUCCESS)
+    match name_info_class {
+        0 => Ok(u32::from(exists)),
+        1 => Ok(u32::from(has_subs)),
+        2 => Ok(1u32),
+        _ => Err(STATUS_INVALID_PARAMETER),
+    }
 }
 
-/// `NtCreateWnfStateName` (7 args / 3 stack): allocate a temporary/volatile
-/// WNF state name in NK's in-memory WNF table, bounded by creator scope,
-/// maximum payload size, and aggregate state quota.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn create_wnf_state_name(
-    _rq: &Requestor<'_>,
-    state_name: UserOut<'_, u64>,
+/// Core implementation of `NtCreateWnfStateName` with rollback if `write_name` fails.
+pub(super) fn create_wnf_state_name_core(
     name_lifetime: u32,
     data_scope: u32,
-    _persist_data: u8,
-    type_id: UserInBuf<'_>,
-    maximum_state_size: u32,
-    security_descriptor: UserSelfDelimited<'_>,
+    max_size: usize,
+    tid: [u8; 16],
+    sd: Option<crate::security::Copies>,
+    write_name: impl FnOnce(u64) -> Result<(), NTSTATUS>,
 ) -> NtResult {
-    let sd = if security_descriptor.is_null() {
-        None
-    } else {
-        Some(security_descriptor.capture_sd()?)
-    };
-    if state_name.is_null() || name_lifetime > WNF_LIFETIME_TEMPORARY || data_scope > 6 {
-        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
-    }
-    let max_size = if maximum_state_size == 0 {
-        MAX_WNF_DATA_SIZE
-    } else if (maximum_state_size as usize) > MAX_WNF_DATA_SIZE {
-        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
-    } else {
-        maximum_state_size as usize
-    };
-    let tid = if type_id.is_null() {
-        [0u8; 16]
-    } else {
-        type_id.read::<[u8; 16]>()?
-    };
     let seq = NEXT_WNF_SEQ.fetch_add(1, Ordering::Relaxed);
-    // Encode version=1 (bits 0..4), lifetime (bits 4..6), scope (bits 6..10),
-    // sequence (bits 12..64), XORed with Windows' standard WNF key `0x41C64E6DA3BC0074`.
     let lifetime = name_lifetime & 3;
     let raw = 1u64 | (u64::from(lifetime) << 4) | (u64::from(data_scope & 0xF) << 6) | (seq << 12);
     let encoded = raw ^ 0x41C6_4E6D_A3BC_0074;
@@ -671,7 +603,7 @@ pub(crate) fn create_wnf_state_name(
             },
         )?;
     }
-    if let Err(st) = state_name.write(encoded) {
+    if let Err(st) = write_name(encoded) {
         let mut g = WNF_TABLE.lock();
         g.states.retain(|s| s.name != encoded);
         g.shrink_if_empty();
@@ -680,13 +612,8 @@ pub(crate) fn create_wnf_state_name(
     Ok(NtSuccess::SUCCESS)
 }
 
-/// `NtDeleteWnfStateName`: remove a dynamically created WNF state name owned by
-/// the calling process (or kernel mode) and notify subscribers of destruction.
-pub(crate) fn delete_wnf_state_name(rq: &Requestor<'_>, state_name: UserIn<'_, u64>) -> NtResult {
-    if state_name.is_null() {
-        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
-    }
-    let name = state_name.read()?;
+/// Core implementation of `NtDeleteWnfStateName`.
+pub(super) fn delete_wnf_state_name_core(rq: &Requestor<'_>, name: u64) -> NtResult {
     let pid = caller_pid();
     let privileged = caller_is_privileged(rq.is_kernel());
     let caller_tok = (!privileged)
@@ -723,38 +650,15 @@ pub(crate) fn delete_wnf_state_name(rq: &Requestor<'_>, state_name: UserIn<'_, u
     Ok(NtSuccess::SUCCESS)
 }
 
-/// `NtUpdateWnfStateData`: update an existing dynamically created WNF state
-/// (or materialize a registry-listed state), and wake any subscribed user-mode
-/// processes via their WNF notification events.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn update_wnf_state_data(
+/// Core implementation of `NtUpdateWnfStateData`.
+pub(super) fn update_wnf_state_data_core(
     rq: &Requestor<'_>,
-    state_name: UserIn<'_, u64>,
-    buffer: UserInBuf<'_>,
-    length: u32,
-    type_id: UserInBuf<'_>,
-    explicit_scope: UserVa,
+    name: u64,
+    payload: Vec<u8>,
+    tid: Option<[u8; 16]>,
     matching_change_stamp: u32,
     check_stamp: u32,
 ) -> NtResult {
-    explicit_scope.ignore("WNF update scopes by caller process");
-    if state_name.is_null()
-        || (length as usize) > MAX_WNF_DATA_SIZE
-        || (length > 0 && buffer.is_null())
-    {
-        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
-    }
-    let name = state_name.read()?;
-    let payload = if length == 0 {
-        Vec::new()
-    } else {
-        buffer.capture_bytes(length as usize)?
-    };
-    let tid = if type_id.is_null() {
-        None
-    } else {
-        Some(type_id.read::<[u8; 16]>()?)
-    };
     let pid = caller_pid();
     let privileged = caller_is_privileged(rq.is_kernel());
     let caller_tok = (!privileged)
@@ -837,26 +741,13 @@ pub(crate) fn update_wnf_state_data(
     Ok(NtSuccess::SUCCESS)
 }
 
-/// `NtDeleteWnfStateData`: clear the data stored for a dynamic WNF state (or
-/// succeed quietly for a registry-listed quiescent state). Uncreated names
-/// return `STATUS_OBJECT_NAME_NOT_FOUND`.
-pub(crate) fn delete_wnf_state_data(
-    rq: &Requestor<'_>,
-    state_name: UserIn<'_, u64>,
-    explicit_scope: UserVa,
-) -> NtResult {
-    explicit_scope.ignore("WNF delete scopes by caller process");
-    if state_name.is_null() {
-        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
-    }
-    let name = state_name.read()?;
+/// Core implementation of `NtDeleteWnfStateData`.
+pub(super) fn delete_wnf_state_data_core(rq: &Requestor<'_>, name: u64) -> NtResult {
     let pid = caller_pid();
     let privileged = caller_is_privileged(rq.is_kernel());
     let caller_tok = (!privileged)
         .then(crate::security::token::snapshot_current_effective)
         .flatten();
-    // Probe the registry outside `WNF_TABLE` so `HIVE` is never acquired while
-    // holding `WNF_TABLE`.
     let listed_sd = read_listed_sd(name);
     let listed_write_ok = sd_grants_write(listed_sd.as_deref(), privileged, caller_tok.as_ref());
     let wakes = {
@@ -896,21 +787,14 @@ pub(crate) fn delete_wnf_state_data(
     Ok(NtSuccess::SUCCESS)
 }
 
-/// `NtSubscribeWnfStateChange`: subscribe the calling process to a WNF state
-/// name. If the state already has a newer change stamp than `change_stamp`,
-/// immediately queues a delivery and signals the process's WNF notification
-/// event.
-pub(crate) fn subscribe_wnf_state_change(
+/// Core implementation of `NtSubscribeWnfStateChange` with rollback if `write_sub_id` fails.
+pub(super) fn subscribe_wnf_state_change_core(
     rq: &Requestor<'_>,
-    state_name: UserIn<'_, u64>,
+    name: u64,
     change_stamp: u32,
     event_mask: u32,
-    subscription_id: UserOut<'_, u64>,
+    write_sub_id: impl FnOnce(u64) -> Result<(), NTSTATUS>,
 ) -> NtResult {
-    if state_name.is_null() {
-        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
-    }
-    let name = state_name.read()?;
     let pid = caller_pid();
     let is_kernel = rq.is_kernel();
     let sub_id = NEXT_WNF_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -950,7 +834,7 @@ pub(crate) fn subscribe_wnf_state_change(
                 None
             };
             drop(g);
-            subscription_id.write_opt(existing_id)?;
+            write_sub_id(existing_id)?;
             if let Some(ev) = wake {
                 signal_events(&[ev]);
             }
@@ -976,7 +860,7 @@ pub(crate) fn subscribe_wnf_state_change(
             None
         }
     };
-    if let Err(st) = subscription_id.write_opt(sub_id) {
+    if let Err(st) = write_sub_id(sub_id) {
         let mut g = WNF_TABLE.lock();
         g.subs
             .retain(|s| !(s.pid == pid && s.subscription_id == sub_id));
@@ -989,16 +873,8 @@ pub(crate) fn subscribe_wnf_state_change(
     Ok(NtSuccess::SUCCESS)
 }
 
-/// `NtUnsubscribeWnfStateChange`: cancel a user-mode WNF subscription for the
-/// calling process.
-pub(crate) fn unsubscribe_wnf_state_change(
-    _rq: &Requestor<'_>,
-    state_name: UserIn<'_, u64>,
-) -> NtResult {
-    if state_name.is_null() {
-        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
-    }
-    let name = state_name.read()?;
+/// Core implementation of `NtUnsubscribeWnfStateChange`.
+pub(super) fn unsubscribe_wnf_state_change_core(name: u64) -> NtResult {
     let pid = caller_pid();
     let mut g = WNF_TABLE.lock();
     g.subs.retain(|s| !(s.pid == pid && s.state_name == name));
@@ -1006,27 +882,12 @@ pub(crate) fn unsubscribe_wnf_state_change(
     Ok(NtSuccess::SUCCESS)
 }
 
-/// `NtGetCompleteWnfStateSubscription`: acknowledge a prior delivery (if any)
-/// and dequeue the next pending user-mode WNF notification into
-/// `new_delivery_descriptor`.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn get_complete_wnf_state_subscription(
-    _rq: &Requestor<'_>,
-    old_descriptor_state_name: UserIn<'_, u64>,
-    old_subscription_id: UserIn<'_, u64>,
-    _old_descriptor_event_mask: u32,
-    _old_descriptor_status: u32,
-    mut new_delivery_descriptor: UserOutBuf<'_>,
+/// Core implementation of `NtGetCompleteWnfStateSubscription` with pending-mask
+/// rollback if `write_delivery` fails.
+pub(super) fn get_complete_wnf_state_subscription_core(
     descriptor_size: u32,
+    write_delivery: impl FnOnce(WnfDeliveryDescriptor, &[u8], bool) -> Result<(), NTSTATUS>,
 ) -> NtResult {
-    old_descriptor_state_name.ignore("WNF delivery ack clears pending bits on dequeue");
-    old_subscription_id.ignore("WNF delivery ack clears pending bits on dequeue");
-    if new_delivery_descriptor.is_null() {
-        return Err(nk_ntabi::nt_err!(STATUS_NO_MORE_ENTRIES));
-    }
-    if (descriptor_size as usize) < size_of::<WnfDeliveryDescriptor>() {
-        return Err(nk_ntabi::nt_err!(STATUS_BUFFER_TOO_SMALL));
-    }
     let pid = caller_pid();
     let delivery = {
         let mut g = WNF_TABLE.lock();
@@ -1101,19 +962,12 @@ pub(crate) fn get_complete_wnf_state_subscription(
             0
         },
     };
-    if let Err(st) = new_delivery_descriptor.write(desc) {
+    if let Err(st) = write_delivery(desc, &data, fits) {
         restore_pending();
         return Err(st.into());
     }
     if !fits {
         return Err(nk_ntabi::nt_err!(STATUS_BUFFER_TOO_SMALL));
-    }
-    if !data.is_empty()
-        && let Err(st) =
-            new_delivery_descriptor.write_slice_at(size_of::<WnfDeliveryDescriptor>(), &data)
-    {
-        restore_pending();
-        return Err(st.into());
     }
     Ok(NtSuccess::SUCCESS)
 }

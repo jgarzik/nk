@@ -21,6 +21,7 @@ pub(crate) mod section;
 pub(crate) mod session;
 pub(crate) mod space;
 pub(crate) mod stack;
+pub(crate) mod syscalls;
 pub(crate) mod trim;
 pub(crate) mod user;
 pub(crate) mod view;
@@ -666,7 +667,7 @@ pub(crate) fn load_system_image(
             return (STATUS_IMAGE_ALREADY_LOADED, core::ptr::null_mut(), base);
         }
         let section = if want_section {
-            alloc::boxed::Box::into_raw(alloc::boxed::Box::new(image)).cast()
+            register_system_image_section(image)
         } else {
             image.keep_resident();
             core::ptr::null_mut()
@@ -690,12 +691,50 @@ pub(crate) fn load_system_image(
     };
     let base = core::ptr::with_exposed_provenance_mut(crate::rt::usize_from_u64(image.base));
     let section = if want_section {
-        alloc::boxed::Box::into_raw(alloc::boxed::Box::new(image)).cast()
+        register_system_image_section(image)
     } else {
         image.keep_resident();
         core::ptr::null_mut()
     };
     (STATUS_SUCCESS, section, base)
+}
+
+/// Live system-image sections allocated by [`load_system_image`] and indexed by
+/// their opaque heap address so unloading validates ownership and prevents
+/// bogus-pointer or double-unload frees.
+#[expect(
+    clippy::vec_box,
+    reason = "Box provides a stable non-null kernel address as the opaque section handle"
+)]
+static LOADED_SYSTEM_IMAGES: crate::kcore::SpinLock<
+    alloc::vec::Vec<alloc::boxed::Box<crate::loader::Image>>,
+> = crate::kcore::SpinLock::new(crate::kcore::Rank::TableLeaf, alloc::vec::Vec::new());
+
+fn register_system_image_section(image: crate::loader::Image) -> *mut core::ffi::c_void {
+    let boxed = alloc::boxed::Box::new(image);
+    let handle = (&raw const *boxed).cast_mut().cast::<core::ffi::c_void>();
+    LOADED_SYSTEM_IMAGES.lock().push(boxed);
+    handle
+}
+
+/// Unload a system image previously registered by [`load_system_image`],
+/// identified by its opaque section handle address.
+pub(crate) fn unload_system_image(section_addr: usize) {
+    if section_addr == 0 {
+        return;
+    }
+    let image = {
+        let mut table = LOADED_SYSTEM_IMAGES.lock();
+        table
+            .iter()
+            .position(|b| (&raw const **b).addr() == section_addr)
+            .map(|idx| table.swap_remove(idx))
+    };
+    if let Some(image) = image {
+        // SAFETY: `image` was removed uniquely from `LOADED_SYSTEM_IMAGES`; caller
+        // contract guarantees no code or pointers into the image remain live.
+        unsafe { crate::loader::unload(*image) };
+    }
 }
 
 /// `MmLoadSystemImage`: load a kernel-mode PE image (`win32kbase.sys`,
@@ -749,13 +788,7 @@ pub(crate) unsafe extern "C" fn MmLoadSystemImage(
 pub(crate) unsafe extern "C" fn MmUnloadSystemImage(
     section_object: *mut core::ffi::c_void,
 ) -> nk_ntabi::status::NTSTATUS {
-    if !section_object.is_null() {
-        // SAFETY: allocated with `Box::into_raw` in `MmLoadSystemImage`.
-        let image =
-            unsafe { alloc::boxed::Box::from_raw(section_object.cast::<crate::loader::Image>()) };
-        // SAFETY: caller contract guarantees no code or pointers into the image remain live.
-        unsafe { crate::loader::unload(*image) };
-    }
+    unload_system_image(section_object.addr());
     nk_ntabi::status::STATUS_SUCCESS
 }
 

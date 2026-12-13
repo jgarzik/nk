@@ -12,20 +12,15 @@
 #![allow(non_snake_case)]
 #![deny(unsafe_code)]
 
-use crate::syscall::capture::{Requestor, UserIn, UserOut, UserOutBuf};
 use alloc::vec::Vec;
 use nk_executive::license::ProductPolicy;
 use nk_kcore::BootOnce;
-use nk_ntabi::io::UNICODE_STRING;
-use nk_ntabi::status::{
-    NtResult, NtSuccess, STATUS_BUFFER_TOO_SMALL, STATUS_INSUFFICIENT_RESOURCES,
-    STATUS_INVALID_PARAMETER, STATUS_OBJECT_NAME_NOT_FOUND,
-};
+use nk_ntabi::status::{NTSTATUS, STATUS_OBJECT_NAME_NOT_FOUND};
 
 const REG_BINARY: u32 = 3;
 
 /// The most data a caller may ask for, as in Windows.
-const MAX_DATA: u32 = 0x80_0000;
+pub(super) const MAX_DATA: u32 = 0x80_0000;
 
 /// The boot's product policy: a blob [`ProductPolicy::parse`] accepted,
 /// or empty.
@@ -53,52 +48,22 @@ pub(crate) fn init() {
     POLICY.init(blob);
 }
 
-/// `ZwQueryLicenseValue` (undocumented; `NtQueryLicenseValue` of
-/// `ntdll`): the type and data of the licence value `name`. The rules
-/// are the pinned kernel's: `name` and `result_size` are required, a
-/// data length needs a buffer and is at most 8 MiB; the size (and type)
-/// of a value is returned even when its data does not fit.
-pub(crate) fn query_license_value(
-    _rq: &Requestor<'_>,
-    name: UserIn<'_, UNICODE_STRING>,
-    kind: UserOut<'_, u32>,
-    mut data: UserOutBuf<'_>,
-    data_size: u32,
-    result_size: UserOut<'_, u32>,
-) -> NtResult {
-    if name.is_null() || result_size.is_null() || (data.is_null() && data_size != 0) {
-        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
-    }
-    if data_size > MAX_DATA {
-        return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
-    }
-    let name = name.capture_unicode_string()?;
-    if name.is_empty() {
-        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
-    }
+/// Look up a product-policy license value by its UTF-16 name.
+pub(super) fn lookup_license_value(name: &[u16]) -> Result<(u32, &'static [u8]), NTSTATUS> {
     let blob = POLICY.try_get().map_or(&[][..], Vec::as_slice);
     let value = ProductPolicy::parse(blob)
         .ok()
-        .and_then(|policy| policy.lookup(&name));
+        .and_then(|policy| policy.lookup(name));
     let Some(value) = value else {
         if crate::debug::trace_miss() {
             kprintln!(
                 "ex: licence value {} is not in the product policy",
-                alloc::string::String::from_utf16_lossy(&name)
+                alloc::string::String::from_utf16_lossy(name)
             );
         }
-        return Err(nk_ntabi::nt_err!(STATUS_OBJECT_NAME_NOT_FOUND));
+        return Err(STATUS_OBJECT_NAME_NOT_FOUND);
     };
-    let len = u32::try_from(value.data.len()).unwrap_or(u32::MAX);
-    kind.write_opt(value.kind)?;
-    result_size.write(len)?;
-    if len > data_size {
-        return Err(nk_ntabi::nt_err!(STATUS_BUFFER_TOO_SMALL));
-    }
-    if !data.is_null() {
-        data.copy_from_slice(value.data)?;
-    }
-    Ok(NtSuccess::SUCCESS)
+    Ok((value.kind, value.data))
 }
 
 /// `ExQueryFastCacheDevLicense`: whether a developer-mode sideload license is

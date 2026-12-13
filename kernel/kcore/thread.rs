@@ -2566,15 +2566,9 @@ pub(crate) fn swap_execution_state(new_flags: u32) -> u32 {
         .replace(&irq, new_flags)
 }
 
-/// `NtWaitForAlertByThreadId`: wait on the calling thread's per-thread alert
+/// `NtWaitForAlertByThreadId` core: wait on the calling thread's per-thread alert
 /// latch (used by `ntdll` SRW locks, condition variables, and `RtlWaitOnAddress`).
-pub(crate) fn wait_for_alert_by_thread_id(
-    _rq: &crate::syscall::capture::Requestor<'_>,
-    address: crate::syscall::capture::UserVa,
-    timeout: crate::syscall::capture::UserIn<'_, i64>,
-) -> NtResult {
-    address.ignore("alert-by-thread-id waits on the thread latch; address is diagnostic only");
-    let due = timeout.read_opt()?;
+pub(super) fn wait_for_alert_by_thread_id_captured(due: Option<i64>) -> NtResult {
     let me = CurrentThread::get().expect("wait_for_alert_by_thread_id before thread init");
     // Always use `USER_MODE` so process termination (`request_terminate`) wakes
     // a thread sleeping here even when invoked from kernel selftest threads.

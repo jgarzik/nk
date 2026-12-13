@@ -32,7 +32,9 @@ impl Buffer {
     /// # Safety
     /// For `KernelMode`, `ptr` must be null or valid for `len` bytes.
     pub(crate) unsafe fn from_raw(ptr: *mut u8, len: usize) -> Self {
-        Self { ptr, len }
+        // SAFETY: per caller contract; selftest negative-probe helper.
+        let inner = unsafe { crate::syscall::capture::IoBuffer::from_raw(ptr, len) };
+        Self { inner, len }
     }
 }
 
@@ -315,6 +317,17 @@ unsafe fn send_async_referenced_ex(
         }
         None => None,
     };
+    // Allocate optional kernel-side completion status slot before taking raw
+    // ownership of `file_ref`, `event_ref`, or `fresh_irp` so OOM leaks nothing.
+    let sync_status = if sync_wait {
+        Some(crate::memory::pool::PoolArc::try_new(
+            u32::from_le_bytes(*b"IoSs"),
+            kcore::spinlock::SpinLock::new(kcore::spinlock::Rank::TableLeaf, STATUS_SUCCESS),
+        )?)
+    } else {
+        None
+    };
+    let sync_status_waiter = sync_status.clone();
     // SAFETY: `file` is live and referenced by `file_ref`.
     let fresh_irp = unsafe { request(file, major, parameters(file)) }.map_err(|e| e.status())?;
     build(file, &fresh_irp, granted).map_err(|e| e.status())?;
@@ -374,40 +387,43 @@ unsafe fn send_async_referenced_ex(
             async_comp.apc_routine,
             async_comp.apc_context,
             event_raw,
+            sync_status,
         );
     }
     let device_object = next.device_object();
-    let status = kcore::seh::drop_on_unwind(sync_pin, |_sync_pin| {
-        let status = kcore::seh::drop_on_unwind(kcore::mutex::CriticalRegionGuard::enter(), |_| {
-            // SAFETY: `device_object` and `irp` are live and fully initialized for async dispatch.
-            unsafe { irp::call_driver(device_object, irp, &Guard::Nothing) }
-        });
-        if sync_wait && status == STATUS_PENDING {
-            let ev_ptr = if !held_event.is_null() {
-                held_event.cast()
-            } else {
-                file.wrapping_byte_add(core::mem::offset_of!(FILE_OBJECT, Event))
-                    .cast()
-            };
-            // SAFETY: `ev_ptr` is pinned by `_sync_pin`.
-            let wait_st = unsafe { kcore::wait::wait_as(Some(ev_ptr), None, mode, false) };
-            if wait_st != 0 {
-                // SAFETY: `file` is pinned by `_sync_pin` or the live handle.
-                let _ = unsafe {
-                    irp::cancel_async_irps(file, Some(cur_thread.addr()), Some(iosb_raw.addr()))
+    let final_status = kcore::seh::drop_on_unwind(
+        (sync_pin, sync_status_waiter),
+        |(_sync_pin, sync_status_waiter)| {
+            let status =
+                kcore::seh::drop_on_unwind(kcore::mutex::CriticalRegionGuard::enter(), |_| {
+                    // SAFETY: `device_object` and `irp` are live and fully initialized for async dispatch.
+                    unsafe { irp::call_driver(device_object, irp, &Guard::Nothing) }
+                });
+            if sync_wait && status == STATUS_PENDING {
+                let ev_ptr = if !held_event.is_null() {
+                    held_event.cast()
+                } else {
+                    file.wrapping_byte_add(core::mem::offset_of!(FILE_OBJECT, Event))
+                        .cast()
                 };
-                // SAFETY: wait non-alertably for cancelled IRP to signal `ev_ptr`.
-                unsafe { kcore::wait::wait(Some(ev_ptr), None) };
+                // SAFETY: `ev_ptr` is pinned by `_sync_pin`.
+                let wait_st = unsafe { kcore::wait::wait_as(Some(ev_ptr), None, mode, false) };
+                if wait_st != 0 {
+                    // SAFETY: `file` is pinned by `_sync_pin` or the live handle.
+                    let _ = unsafe {
+                        irp::cancel_async_irps(file, Some(cur_thread.addr()), Some(iosb_raw.addr()))
+                    };
+                    // SAFETY: wait non-alertably for cancelled IRP to signal `ev_ptr`.
+                    unsafe { kcore::wait::wait(Some(ev_ptr), None) };
+                }
+                return sync_status_waiter
+                    .as_ref()
+                    .map_or(STATUS_SUCCESS, |slot| *slot.lock());
             }
-        }
-        status
-    });
-    if sync_wait && status == STATUS_PENDING {
-        // SAFETY: `iosb_raw` is validated/probed according to `rq`.
-        let iosb_in = unsafe { crate::syscall::capture::UserIn::new(iosb_raw, rq) };
-        return NtSuccess::from_status(iosb_in.read()?.Status);
-    }
-    NtSuccess::from_status(status)
+            status
+        },
+    );
+    NtSuccess::from_status(final_status)
 }
 
 /// What a request the I/O manager refused before any driver saw it
@@ -608,11 +624,12 @@ pub(super) fn read_at_kernel(
     buffer: &mut [u8],
 ) -> Result<IoResult, IoError> {
     let buffer = Buffer::of_mut(buffer);
-    // SAFETY: kernel-owned file helper uses kernel requestor mode.
-    let rq = unsafe { Requestor::kernel() };
-    // SAFETY: a valid writable slice, borrowed until the request has
-    // been waited for, here.
-    unsafe { transfer(handle, IRP_MJ_READ, buffer, Some(offset), &rq) }?.wait()
+    super::with_kernel_rq(|rq| {
+        // SAFETY: a valid writable slice, borrowed until the request has
+        // been waited for, here.
+        unsafe { transfer(handle, IRP_MJ_READ, buffer, Some(offset), rq) }
+    })?
+    .wait()
 }
 
 /// Write `buffer` at byte `offset` of a kernel-owned file.
@@ -622,18 +639,17 @@ pub(super) fn write_at_kernel(
     buffer: &[u8],
 ) -> Result<IoResult, IoError> {
     let buffer = Buffer::of(buffer);
-    // SAFETY: kernel-owned file helper uses kernel requestor mode.
-    let rq = unsafe { Requestor::kernel() };
-    // SAFETY: a write only reads the buffer, which is borrowed until
-    // the request has been waited for, here.
-    unsafe { transfer(handle, IRP_MJ_WRITE, buffer, Some(offset), &rq) }?.wait()
+    super::with_kernel_rq(|rq| {
+        // SAFETY: a write only reads the buffer, which is borrowed until
+        // the request has been waited for, here.
+        unsafe { transfer(handle, IRP_MJ_WRITE, buffer, Some(offset), rq) }
+    })?
+    .wait()
 }
 
 /// Flush buffered writes on a kernel-owned file (`IRP_MJ_FLUSH_BUFFERS`).
 pub(super) fn flush_kernel(handle: u64) -> Result<IoResult, IoError> {
-    // SAFETY: kernel-internal flush on a kernel handle.
-    let rq = unsafe { Requestor::kernel() };
-    flush_as(handle, &rq)
+    super::with_kernel_rq(|rq| flush_as(handle, rq))
 }
 
 /// Mode-aware `IRP_MJ_FLUSH_BUFFERS` on behalf of `rq`.
@@ -1417,20 +1433,21 @@ pub(super) unsafe fn setup_device_buffer(
 /// `buffer` must stay valid and unused until the returned request has
 /// been waited for.
 pub(crate) unsafe fn read_start(handle: u64, buffer: &mut [u8]) -> Result<Pending, IoError> {
-    // SAFETY: selftest kernel-mode read helper.
-    let rq = unsafe { Requestor::kernel() };
-    // SAFETY: `buffer` is a valid writable slice that stays valid until waited.
-    unsafe { transfer(handle, IRP_MJ_READ, Buffer::of_mut(buffer), None, &rq) }
+    super::with_kernel_rq(|rq| {
+        // SAFETY: `buffer` is a valid writable slice that stays valid until waited.
+        unsafe { transfer(handle, IRP_MJ_READ, Buffer::of_mut(buffer), None, rq) }
+    })
 }
 
 #[cfg(feature = "selftest")]
 /// Write `buffer`.
 pub(crate) fn write(handle: u64, buffer: &[u8]) -> Result<IoResult, IoError> {
-    // SAFETY: selftest kernel-mode write helper.
-    let rq = unsafe { Requestor::kernel() };
-    // SAFETY: a write only reads the buffer, which is borrowed until
-    // the request has been waited for, here.
-    unsafe { transfer(handle, IRP_MJ_WRITE, Buffer::of(buffer), None, &rq) }?.wait()
+    super::with_kernel_rq(|rq| {
+        // SAFETY: a write only reads the buffer, which is borrowed until
+        // the request has been waited for, here.
+        unsafe { transfer(handle, IRP_MJ_WRITE, Buffer::of(buffer), None, rq) }
+    })?
+    .wait()
 }
 
 #[cfg(feature = "selftest")]
@@ -1469,10 +1486,10 @@ unsafe fn device_control_start_kernel(
     output: &mut [u8],
 ) -> Result<Pending, IoError> {
     let (input, output) = (Buffer::of(input), Buffer::of_mut(output));
-    // SAFETY: kernel-owned file helper uses kernel requestor mode.
-    let rq = unsafe { Requestor::kernel() };
-    // SAFETY: the slices are valid for their lengths until the returned request is waited.
-    unsafe { control(handle, IRP_MJ_DEVICE_CONTROL, code, input, output, &rq) }
+    super::with_kernel_rq(|rq| {
+        // SAFETY: the slices are valid for their lengths until the returned request is waited.
+        unsafe { control(handle, IRP_MJ_DEVICE_CONTROL, code, input, output, rq) }
+    })
 }
 
 /// Attempt `DRIVER_OBJECT.FastIoDispatch->FastIoDeviceControl` for an
@@ -1679,13 +1696,11 @@ unsafe fn control(
 #[cfg(feature = "selftest")]
 mod selftest_ops {
     use super::*;
-    use crate::syscall::capture::UserOutBuf;
+    use crate::syscall::capture::IoBuffer;
 
     /// Open `request` under `KernelMode` for selftests.
     pub(crate) fn open(request: &super::super::OpenRequest<'_>) -> Result<(u64, usize), NTSTATUS> {
-        // SAFETY: selftest kernel-mode open helper.
-        let rq = unsafe { Requestor::kernel() };
-        open_for(request, &rq)
+        super::super::with_kernel_rq(|rq| open_for(request, rq))
     }
 
     /// Open `request` under explicit `rq` for selftests.
@@ -1754,13 +1769,9 @@ mod selftest_ops {
         class: u32,
         output: &mut [u8],
     ) -> Result<IoResult, IoError> {
-        // SAFETY: selftest kernel-mode query into a live mutable kernel slice.
-        let rq = unsafe { Requestor::kernel() };
-        super::super::query_volume_information_as(
-            handle,
-            class,
-            UserOutBuf::from_mut_slice(output, &rq),
-        )
+        super::super::with_kernel_rq(|rq| {
+            super::super::query_volume_information_as(rq, handle, class, IoBuffer::of_mut(output))
+        })
     }
 
     /// Query directory entries into `output` (selftest helper).
@@ -1772,20 +1783,20 @@ mod selftest_ops {
         file_index: u32,
         output: &mut [u8],
     ) -> Result<IoResult, IoError> {
-        // SAFETY: selftest kernel-mode query-directory helper.
-        let rq = unsafe { Requestor::kernel() };
-        // SAFETY: `output` is a valid kernel slice borrowed until return.
-        unsafe {
-            super::super::query_directory_as(
-                handle,
-                class,
-                file_name,
-                flags,
-                file_index,
-                Buffer::of_mut(output),
-                &rq,
-            )
-        }
+        super::super::with_kernel_rq(|rq| {
+            // SAFETY: `output` is a valid kernel slice borrowed until return.
+            unsafe {
+                super::super::query_directory_as(
+                    handle,
+                    class,
+                    file_name,
+                    flags,
+                    file_index,
+                    Buffer::of_mut(output),
+                    rq,
+                )
+            }
+        })
     }
 
     /// Send a device control request and wait for it (selftest helper).
@@ -1821,10 +1832,11 @@ mod selftest_ops {
         output: &mut [u8],
     ) -> Result<IoResult, IoError> {
         let (input, output) = (Buffer::of(input), Buffer::of_mut(output));
-        // SAFETY: selftest kernel-mode FSCTL helper.
-        let rq = unsafe { Requestor::kernel() };
-        // SAFETY: the slices are borrowed until the request has been waited for, here.
-        unsafe { control(handle, IRP_MJ_FILE_SYSTEM_CONTROL, code, input, output, &rq) }?.wait()
+        super::super::with_kernel_rq(|rq| {
+            // SAFETY: the slices are borrowed until the request has been waited for, here.
+            unsafe { control(handle, IRP_MJ_FILE_SYSTEM_CONTROL, code, input, output, rq) }
+        })?
+        .wait()
     }
 
     /// Send a control request on behalf of user mode and wait for it (selftest helper).

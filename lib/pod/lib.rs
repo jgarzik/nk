@@ -749,6 +749,19 @@ impl_from_bytes_struct!(
     }
 );
 
+impl_from_bytes_struct!(nk_ntabi::sysinfo::SYSTEM_ENTROPY_TIMING_INFORMATION {
+    EntropyRoutine: *mut c_void,
+    InitializationRoutine: *mut c_void,
+    InitializationContext: *mut c_void,
+});
+
+impl_from_bytes_struct!(nk_ntabi::sysinfo::SYSTEM_FIRMWARE_TABLE_HANDLER {
+    ProviderSignature: u32,
+    Register: u8,
+    FirmwareTableHandler: *mut c_void,
+    DriverObject: *mut c_void,
+});
+
 impl_from_bytes_struct!(nk_ntabi::user::CURDIR {
     DosPath: nk_ntabi::io::UNICODE_STRING,
     Handle: *mut c_void,

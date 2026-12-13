@@ -484,7 +484,11 @@ pub(crate) fn handle_user_exception(frame: &mut Frame, code: u32, params: &[u64]
     0
 }
 
-fn continue_with_context(rq: &capture::Requestor<'_>, ctx: &CONTEXT, test_alert: bool) -> NtResult {
+pub(crate) fn continue_with_context(
+    rq: &capture::Requestor<'_>,
+    ctx: &CONTEXT,
+    test_alert: bool,
+) -> NtResult {
     if (ctx.ContextFlags & (CONTEXT_CONTROL & 0xFF)) != 0
         && (!is_valid_user_va(ctx.Pc) || !is_valid_user_va(ctx.Sp))
     {
@@ -510,48 +514,13 @@ fn continue_with_context(rq: &capture::Requestor<'_>, ctx: &CONTEXT, test_alert:
     Ok(NtSuccess::SUCCESS)
 }
 
-/// [`NtContinue`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-zwcontinue):
-/// restore the calling thread's user-mode ARM64 `CONTEXT` and optionally test for alerts/user APCs.
-pub(crate) fn continue_thread(
-    rq: &capture::Requestor<'_>,
-    context_record: capture::UserIn<'_, CONTEXT>,
-    test_alert: u8,
-) -> NtResult {
-    if context_record.is_null() {
-        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
-    }
-    let ctx = context_record.read()?;
-    continue_with_context(rq, &ctx, test_alert != 0)
-}
-
-/// `NtContinueEx`: Windows 10 extended `NtContinue` accepting either a boolean
-/// (`0`/`1`) or a pointer to `KCONTINUE_ARGUMENT` as `continue_argument`.
-pub(crate) fn continue_ex(
-    rq: &capture::Requestor<'_>,
-    context_record: capture::UserIn<'_, CONTEXT>,
-    continue_argument: capture::UserContinueArg<'_>,
-) -> NtResult {
-    if context_record.is_null() {
-        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
-    }
-    let ctx = context_record.read()?;
-    let test_alert = continue_argument.test_alert()?;
-    continue_with_context(rq, &ctx, test_alert)
-}
-
-/// `NtRaiseException`: raise a user-mode exception (`first_chance != 0` dispatches
-/// to `KiUserExceptionDispatcher`; `first_chance == 0` terminates the process).
-pub(crate) fn raise_exception(
-    _rq: &capture::Requestor<'_>,
-    exception_record: capture::UserIn<'_, EXCEPTION_RECORD>,
-    context_record: capture::UserIn<'_, CONTEXT>,
+/// Dispatch an already-captured `NtRaiseException` (`first_chance != 0`
+/// redirects to `KiUserExceptionDispatcher`; `first_chance == 0` terminates).
+pub(crate) fn raise_exception_captured(
+    exc: &EXCEPTION_RECORD,
+    ctx: &CONTEXT,
     first_chance: u8,
 ) -> NtResult {
-    if exception_record.is_null() || context_record.is_null() {
-        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
-    }
-    let exc = exception_record.read()?;
-    let ctx = context_record.read()?;
     if first_chance == 0 {
         let pid = crate::process::process::current_pid();
         kprintln!(
@@ -581,7 +550,7 @@ pub(crate) fn raise_exception(
         __unusedAlignment: 0,
         ExceptionInformation: exc.ExceptionInformation,
     };
-    let Some(new_sp) = push_exception_frame(ctx.Sp, &ctx, &user_exc) else {
+    let Some(new_sp) = push_exception_frame(ctx.Sp, ctx, &user_exc) else {
         crate::process::user::request_terminate_current_process(exc.ExceptionCode as NTSTATUS);
         return Ok(NtSuccess::SUCCESS);
     };
@@ -591,7 +560,7 @@ pub(crate) fn raise_exception(
             crate::rt::usize_from_u64(tf_ptr),
         );
         let mut uf = UserFrame::new(frame);
-        uf.apply_context(&ctx);
+        uf.apply_context(ctx);
         uf.redirect_to(sysdll.ki_user_exception_dispatcher, new_sp);
         uf.0.x[0] = new_sp + USER_FRAME_EXTRA_OFFSET;
         uf.0.x[1] = new_sp;

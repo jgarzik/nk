@@ -15,9 +15,7 @@ use super::{OwnedFrame, PAGE_SIZE, Pa, Pfn, ProtoPte, free_frames, phys_to_virt}
 use crate::arch;
 use crate::io::file;
 use crate::object::{handle, object};
-use crate::syscall::capture::{
-    Requestor, UserIn, UserInBuf, UserInOut, UserOut, UserOutBuf, UserVa,
-};
+use crate::syscall::capture::{CapturedObjectAttributes, Requestor, UserVa};
 use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::sync::atomic::Ordering;
@@ -2424,26 +2422,60 @@ pub(crate) fn fault_mapped_page(
     }
 }
 
-/// [`NtCreateSection`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-zwcreatesection).
+/// Core of `NtCreateSection` / `NtCreateSectionEx` on already-captured
+/// object attributes and optional maximum size.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn create_section(
+pub(super) fn create_section_core(
     rq: &Requestor<'_>,
-    section_handle: UserOut<'_, nk_ntabi::ob::Handle>,
     desired_access: u32,
-    object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
-    maximum_size: UserIn<'_, i64>,
+    oa: Option<CapturedObjectAttributes>,
+    max_size_opt: Option<u64>,
     section_page_protection: u32,
     allocation_attributes: u32,
     file_handle: nk_ntabi::ob::Handle,
-) -> NtResult {
-    let max_size_opt = match maximum_size.read_opt()? {
-        Some(v) => {
-            Some(u64::try_from(v).map_err(|_| nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER_4))?)
-        }
-        None => None,
-    };
-    let oa = object_attributes.capture_oa()?;
+) -> Result<
+    (
+        handle::PendingHandle,
+        crate::object::PendingName<section::Section>,
+        bool,
+    ),
+    NtError,
+> {
+    let attrs = oa.as_ref().map_or(0, |o| o.attributes());
+    let (final_ob, granted_access, existed) = create_section_object(
+        rq,
+        oa,
+        max_size_opt,
+        desired_access,
+        section_page_protection,
+        allocation_attributes,
+        file_handle,
+    )?;
+    let kernel_handle = handle::is_kernel_handle_open(rq, attrs);
+    let pending = handle::PendingHandle::reserve_typed(
+        &final_ob,
+        granted_access,
+        Attributes {
+            inherit: attrs & OBJ_INHERIT != 0,
+            protect_from_close: false,
+        },
+        kernel_handle,
+    )?;
+    Ok((pending, final_ob, existed))
+}
 
+/// Core section creation returning the authorized (uncommitted) section object,
+/// granted access mask, and whether an existing named object was opened.
+#[allow(clippy::too_many_arguments)]
+fn create_section_object(
+    rq: &Requestor<'_>,
+    oa: Option<crate::syscall::capture::CapturedObjectAttributes>,
+    max_size_opt: Option<u64>,
+    desired_access: u32,
+    section_page_protection: u32,
+    allocation_attributes: u32,
+    file_handle: nk_ntabi::ob::Handle,
+) -> Result<(crate::object::PendingName<section::Section>, u32, bool), NtError> {
     const SEC_PARTITION_OWNER_HANDLE: u32 = 0x0004_0000;
     const SEC_64K_PAGES: u32 = 0x0008_0000;
     let valid_alloc = SEC_BASED
@@ -2489,18 +2521,7 @@ pub(crate) fn create_section(
                 rq,
             ) {
                 Ok((found, granted)) => {
-                    let kernel_handle = handle::is_kernel_handle_open(rq, attrs);
-                    let pending = handle::PendingHandle::reserve_typed(
-                        &found,
-                        granted,
-                        Attributes {
-                            inherit: attrs & OBJ_INHERIT != 0,
-                            protect_from_close: false,
-                        },
-                        kernel_handle,
-                    )?;
-                    pending.publish_to(section_handle)?;
-                    return Ok(NtSuccess::OBJECT_NAME_EXISTS);
+                    return Ok((crate::object::PendingName::untracked(found), granted, true));
                 }
                 Err(STATUS_OBJECT_NAME_NOT_FOUND | STATUS_OBJECT_PATH_NOT_FOUND) => {
                     return Err(sd_err.into());
@@ -2602,37 +2623,17 @@ pub(crate) fn create_section(
     };
     drop(ns_root);
 
-    let (final_ob, granted_access, existed) =
-        inserted.authorize_or_resolve(desired_access, rq, attrs & OBJ_FORCE_ACCESS_CHECK != 0)?;
-    let kernel_handle = handle::is_kernel_handle_open(rq, attrs);
-    let pending = handle::PendingHandle::reserve_typed(
-        &final_ob,
-        granted_access,
-        Attributes {
-            inherit: attrs & OBJ_INHERIT != 0,
-            protect_from_close: false,
-        },
-        kernel_handle,
-    )?;
-    pending.publish_to(section_handle)?;
-    final_ob.commit();
-    Ok(if existed {
-        NtSuccess::OBJECT_NAME_EXISTS
-    } else {
-        NtSuccess::SUCCESS
-    })
+    inserted
+        .authorize_or_resolve(desired_access, rq, attrs & OBJ_FORCE_ACCESS_CHECK != 0)
+        .map_err(NtError::from)
 }
 
-/// [`NtOpenSection`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-zwopensection).
-pub(crate) fn open_section(
+/// Core of `NtOpenSection` on already-captured object attributes.
+pub(super) fn open_section_core(
     rq: &Requestor<'_>,
-    section_handle: UserOut<'_, nk_ntabi::ob::Handle>,
     desired_access: u32,
-    object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
-) -> NtResult {
-    let Some(oa) = object_attributes.capture_oa()? else {
-        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
-    };
+    oa: CapturedObjectAttributes,
+) -> Result<handle::PendingHandle, NtError> {
     let root = oa.root();
     let oa_attrs = oa.attributes();
     let name = oa.into_name().unwrap_or_default();
@@ -2656,19 +2657,21 @@ pub(crate) fn open_section(
         },
         kernel_handle,
     )?;
-    pending.publish_to(section_handle)?;
-    Ok(NtSuccess::SUCCESS)
+    Ok(pending)
 }
 
-/// [`NtQuerySection`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntquerysection).
-pub(crate) fn query_section(
+/// Result of querying a section object for `NtQuerySection`.
+pub(super) enum SectionQueryResult {
+    Basic(SECTION_BASIC_INFORMATION),
+    Image(SECTION_IMAGE_INFORMATION),
+}
+
+/// Core of `NtQuerySection`: look up the section and return the requested struct.
+pub(super) fn query_section_core(
     rq: &Requestor<'_>,
     section_handle: nk_ntabi::ob::Handle,
     section_information_class: u32,
-    mut section_information: UserOutBuf<'_>,
-    section_information_length: usize,
-    return_length: UserOut<'_, usize>,
-) -> NtResult {
+) -> Result<SectionQueryResult, NtError> {
     let sec_ob = handle::lookup::<section::Section, section::SectionQuery>(section_handle, rq)?;
     let Some(user_sec) = sec_ob.user_section() else {
         return Err(nk_ntabi::nt_err!(STATUS_INVALID_HANDLE));
@@ -2676,13 +2679,8 @@ pub(crate) fn query_section(
 
     match section_information_class {
         SECTION_BASIC_INFORMATION_CLASS => {
-            let needed = size_of::<SECTION_BASIC_INFORMATION>();
-            if section_information_length < needed {
-                return_length.write_opt(needed).ok();
-                return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
-            }
             let size = sec_ob.size();
-            let info = SECTION_BASIC_INFORMATION {
+            Ok(SectionQueryResult::Basic(SECTION_BASIC_INFORMATION {
                 BaseAddress: match user_sec {
                     UserSection::Image(img, _) => img.preferred_base,
                     _ => 0,
@@ -2690,113 +2688,53 @@ pub(crate) fn query_section(
                 AllocationAttributes: user_sec.alloc_attrs(),
                 _pad0: 0,
                 MaximumSize: size as i64,
-            };
-            section_information.write::<SECTION_BASIC_INFORMATION>(info)?;
-            return_length.write_opt(needed)?;
-            Ok(NtSuccess::SUCCESS)
+            }))
         }
         SECTION_IMAGE_INFORMATION_CLASS => {
             let UserSection::Image(img, _) = user_sec else {
                 return Err(nk_ntabi::nt_err!(STATUS_SECTION_NOT_IMAGE));
             };
-            let needed = size_of::<SECTION_IMAGE_INFORMATION>();
-            if section_information_length < needed {
-                return_length.write_opt(needed).ok();
-                return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
-            }
-            section_information.write::<SECTION_IMAGE_INFORMATION>(img.info)?;
-            return_length.write_opt(needed)?;
-            Ok(NtSuccess::SUCCESS)
+            Ok(SectionQueryResult::Image(img.info))
         }
         _ => Err(nk_ntabi::nt_err!(STATUS_INVALID_INFO_CLASS)),
     }
 }
 
-/// Caller I/O parameters for [`map_view_objects`].
-struct MapViewIo<'s> {
-    base_address: UserInOut<'s, UserVa>,
-    section_offset: UserInOut<'s, i64>,
-    view_size: UserInOut<'s, usize>,
-}
-
-/// Shared view mapping core used by both [`map_view_of_section`] (after handle
-/// resolution) and [`MmMapViewOfSection`] (directly on live `SECTION_TYPE` /
-/// `PROCESS_TYPE` object bodies without temporary handles).
-#[allow(clippy::too_many_arguments)]
-fn map_view_objects(
+/// Notify registered image-load callbacks after a mapped section view commits.
+fn notify_mapped_image(
     section: &object::ObRef<section::Section>,
-    space: &AddressSpace,
     target_pid: u64,
-    io: MapViewIo<'_>,
-    zero_bits: usize,
-    commit_size: usize,
-    inherit_disposition: u32,
-    allocation_type: u32,
-    win32_protect: u32,
-) -> NtResult {
-    if inherit_disposition != VIEW_SHARE && inherit_disposition != VIEW_UNMAP {
-        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER_8));
-    }
-    let (req_base_ptr, base_out) = io.base_address.read_for_write()?;
-    let req_base = req_base_ptr.addr() as u64;
-    let (req_view_size, size_out) = io.view_size.read_for_write()?;
-    let req_view_size = req_view_size as u64;
-    let (req_offset_opt, offset_out) = io.section_offset.read_opt_for_write()?;
-    let req_offset = match req_offset_opt {
-        None => 0u64,
-        Some(v) => u64::try_from(v).map_err(|_| nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER_6))?,
-    };
-    let max_va = super::vm::zero_bits_ceiling(zero_bits)?;
-
-    let (pending, status) = map_view_in_space_pending(
-        section,
-        space,
-        req_base,
-        req_offset,
-        req_view_size,
-        commit_size as u64,
-        allocation_type,
-        win32_protect,
-        max_va,
-    )?;
-    let out_base = pending.base();
-    let out_size = pending.size();
-    base_out.write(UserVa::from_u64(out_base))?;
-    size_out.write(crate::rt::usize_from_u64(out_size))?;
-    if req_offset_opt.is_some() {
-        let aligned_off = req_offset & !(ALLOC_GRANULARITY - 1);
-        offset_out.write(aligned_off as i64)?;
-    }
-    let _ = pending.commit();
+    base: u64,
+    size: u64,
+) {
     if crate::process::notify::has_image_callbacks()
         && let Some(UserSection::Image(img, _)) = section.user_section()
     {
         crate::process::notify::notify_image_load(crate::process::notify::ImageLoadInfo {
             name_utf16: &img.file_name,
             pid: target_pid,
-            base: out_base,
-            size: crate::rt::usize_from_u64(out_size),
+            base,
+            size: crate::rt::usize_from_u64(size),
             system_mode: false,
         });
     }
-    NtSuccess::from_status(status)
 }
 
-/// [`NtMapViewOfSection`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-zwmapviewofsection):
-/// map a view of `section_handle` into `process_handle`.
+/// Core of `NtMapViewOfSection` / `NtMapViewOfSectionEx`: validate section and
+/// target process handles, invoke `read_inputs` to capture caller in/out args,
+/// map the view, invoke `write_outputs`, and commit + notify on success.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn map_view_of_section(
+pub(super) fn map_view_of_section_core<W>(
     rq: &Requestor<'_>,
     section_handle: nk_ntabi::ob::Handle,
     process_handle: nk_ntabi::ob::Handle,
-    base_address: UserInOut<'_, UserVa>,
     zero_bits: usize,
     commit_size: usize,
-    section_offset: UserInOut<'_, i64>,
-    view_size: UserInOut<'_, usize>,
     inherit_disposition: u32,
     allocation_type: u32,
     win32_protect: u32,
+    read_inputs: impl FnOnce() -> Result<(u64, u64, Option<i64>, W), NTSTATUS>,
+    write_outputs: impl FnOnce(W, u64, u64, Option<i64>) -> Result<(), NTSTATUS>,
 ) -> NtResult {
     if inherit_disposition != VIEW_SHARE && inherit_disposition != VIEW_UNMAP {
         return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER_8));
@@ -2817,21 +2755,31 @@ pub(crate) fn map_view_of_section(
         resolve_target_process::<crate::process::process::ProcessVmOperation>(rq, process_handle)?;
     let space = target.space()?;
     let target_pid = target.pid();
-    map_view_objects(
+    let (req_base, req_view_size, req_offset_opt, wb) = read_inputs()?;
+    let req_offset = match req_offset_opt {
+        None => 0u64,
+        Some(v) => u64::try_from(v).map_err(|_| nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER_6))?,
+    };
+    let max_va = super::vm::zero_bits_ceiling(zero_bits)?;
+
+    let (pending, status) = map_view_in_space_pending(
         &sec_ob,
         space,
-        target_pid,
-        MapViewIo {
-            base_address,
-            section_offset,
-            view_size,
-        },
-        zero_bits,
-        commit_size,
-        inherit_disposition,
+        req_base,
+        req_offset,
+        req_view_size,
+        commit_size as u64,
         allocation_type,
         win32_protect,
-    )
+        max_va,
+    )?;
+    let out_base = pending.base();
+    let out_size = pending.size();
+    let aligned_off = req_offset_opt.map(|_| (req_offset & !(ALLOC_GRANULARITY - 1)) as i64);
+    write_outputs(wb, out_base, out_size, aligned_off)?;
+    let _ = pending.commit();
+    notify_mapped_image(&sec_ob, target_pid, out_base, out_size);
+    NtSuccess::from_status(status)
 }
 
 /// Unmap the mapped view containing `base_va` from `space`.
@@ -2982,20 +2930,14 @@ pub(crate) fn are_mapped_files_the_same(
     }
 }
 
-/// [`NtFlushVirtualMemory`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-zwflushvirtualmemory):
-/// propagate hardware dirty bits from user PTEs into the PFN database and flush
-/// mapped file ranges through `mm::flush`.
-pub(crate) fn flush_virtual_memory(
+/// Core of `NtFlushVirtualMemory`: flush dirty pages in `[req_base, req_base + req_size)`
+/// and return `(flush_start, flush_len, iosb)`.
+pub(super) fn flush_virtual_memory_core(
     rq: &Requestor<'_>,
     process_handle: nk_ntabi::ob::Handle,
-    base_address: UserInOut<'_, UserVa>,
-    region_size: UserInOut<'_, usize>,
-    io_status: UserOut<'_, IO_STATUS_BLOCK>,
-) -> NtResult {
-    let (req_base_ptr, base_out) = base_address.read_for_write()?;
-    let req_base = req_base_ptr.addr() as u64;
-    let (req_size, size_out) = region_size.read_for_write()?;
-    let req_size = req_size as u64;
+    req_base: u64,
+    req_size: u64,
+) -> Result<(u64, u64, IO_STATUS_BLOCK), NtError> {
     let target =
         resolve_target_process::<crate::process::process::ProcessVmOperation>(rq, process_handle)?;
     let space = target.space()?;
@@ -3095,26 +3037,16 @@ pub(crate) fn flush_virtual_memory(
         }
     };
 
-    base_out.write(UserVa::from_u64(flush_start)).ok();
-    size_out.write(crate::rt::usize_from_u64(flush_len)).ok();
-    if !io_status.is_null() {
-        io_status.write_iosb(iosb).ok();
-    }
-    if nt_error(iosb.Status) {
-        Err(iosb.Status.into())
-    } else {
-        NtSuccess::from_status(iosb.Status)
-    }
+    Ok((flush_start, flush_len, iosb))
 }
 
-/// [`NtExtendSection`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntextendsection).
-pub(crate) fn extend_section(
+/// Core of `NtExtendSection`: extend `section_handle` to at least `req` bytes
+/// and return the resulting section size.
+pub(super) fn extend_section_core(
     rq: &Requestor<'_>,
     section_handle: nk_ntabi::ob::Handle,
-    new_section_size: UserInOut<'_, i64>,
-) -> NtResult {
-    let (req_raw, size_out) = new_section_size.read_for_write()?;
-    let req = u64::try_from(req_raw).map_err(|_| nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER_2))?;
+    req: u64,
+) -> Result<u64, NtError> {
     let sec_ob =
         handle::lookup::<section::Section, section::SectionExtendSize>(section_handle, rq)?;
     let Some(user_sec) = sec_ob.user_section() else {
@@ -3189,8 +3121,7 @@ pub(crate) fn extend_section(
             return Err(nk_ntabi::nt_err!(STATUS_SECTION_NOT_EXTENDED));
         }
     };
-    size_out.write(final_size as i64)?;
-    Ok(NtSuccess::SUCCESS)
+    Ok(final_size)
 }
 
 /// Create the permanent `\Device\PhysicalMemory` section object (opened by
@@ -3403,48 +3334,56 @@ pub(crate) unsafe extern "C" fn MmCreateSection(
             Err(st) => return st,
         }
     } else {
-        let mut handle_out = nk_ntabi::ob::Handle::NULL;
+        let max_size_opt = if maximum_size.is_null() {
+            None
+        } else {
+            // SAFETY: `maximum_size` is a valid kernel pointer per caller contract.
+            let v = unsafe { maximum_size.read_unaligned() };
+            match u64::try_from(v) {
+                Ok(n) => Some(n),
+                Err(_) => return STATUS_INVALID_PARAMETER_4,
+            }
+        };
         // SAFETY: kernel-mode export with valid pointers per caller contract.
         let rq = unsafe { Requestor::kernel() };
-        // SAFETY: `handle_out` is writable stack storage for the duration of `create_section`.
-        let h_out = unsafe { UserOut::new(&raw mut handle_out, &rq) };
         // SAFETY: `object_attributes` is null or valid kernel storage per caller contract.
-        let oa_in = unsafe { UserIn::new(object_attributes, &rq) };
-        // SAFETY: `maximum_size` is null or valid kernel storage per caller contract.
-        let max_in = unsafe { UserIn::new(maximum_size, &rq) };
+        let oa = match unsafe {
+            crate::syscall::capture::ddi::capture_object_attributes(object_attributes, &rq)
+        } {
+            Ok(oa) => oa,
+            Err(st) => return st,
+        };
         // SAFETY: `MmCreateSection` is a kernel-mode export; switch
-        // `PreviousMode` to `KernelMode` around `create_section` so
+        // `PreviousMode` to `KernelMode` around `create_section_object` so
         // filesystem/filter acquire callbacks and `SeAssignSecurity` observe
         // `KernelMode`, matching Windows `Zw` semantics.
-        let st = match unsafe {
+        match unsafe {
             crate::kcore::thread::with_kernel_previous_mode(|| {
-                create_section(
+                create_section_object(
                     &rq,
-                    h_out,
+                    oa,
+                    max_size_opt,
                     desired_access,
-                    oa_in,
-                    max_in,
                     section_page_protection,
                     allocation_attributes,
                     file_handle,
                 )
             })
         } {
-            Ok(s) => s.as_raw(),
-            Err(e) => e.as_raw(),
-        };
-        if !nt_success(st) {
-            if crate::debug::trace_miss() {
-                kprintln!(
-                    "mm-miss: MmCreateSection(prot={section_page_protection:#x} attr={allocation_attributes:#x}) -> {st:#x}"
-                );
+            Ok((final_ob, _granted, _existed)) => {
+                let r = final_ob.clone_ref();
+                final_ob.commit();
+                r
             }
-            return st;
-        }
-        let _owned_handle = handle::KernelHandle::adopt(handle_out);
-        match handle::lookup::<section::Section, handle::NoAccess>(handle_out, &rq) {
-            Ok(r) => r.into_inner(),
-            Err(e) => return e,
+            Err(e) => {
+                let st = e.as_raw();
+                if crate::debug::trace_miss() {
+                    kprintln!(
+                        "mm-miss: MmCreateSection(prot={section_page_protection:#x} attr={allocation_attributes:#x}) -> {st:#x}"
+                    );
+                }
+                return st;
+            }
         }
     };
     // Transfer the single ObRef ownership to the caller (released via ObDereferenceObject).
@@ -3498,31 +3437,58 @@ pub(crate) unsafe extern "C" fn MmMapViewOfSection(
     let target_pid = proc.pid();
     // SAFETY: `section_object` is a verified live `SECTION_TYPE` object.
     let sec_ref = unsafe { object::ObRef::new_typed(section_object) };
-    // SAFETY: kernel-mode `MmMapViewOfSection` caller passes kernel pointers.
-    let rq = unsafe { Requestor::kernel() };
-    // SAFETY: `base_address` is a live writable kernel pointer per caller contract.
-    let base_io = unsafe { UserInOut::new(base_address.cast::<UserVa>(), &rq) };
-    // SAFETY: `section_offset` is null or a live writable kernel pointer per caller contract.
-    let off_io = unsafe { UserInOut::new(section_offset, &rq) };
-    // SAFETY: `view_size` is a live writable kernel pointer per caller contract.
-    let size_io = unsafe { UserInOut::new(view_size, &rq) };
-    let st = match map_view_objects(
+    if inherit_disposition != VIEW_SHARE && inherit_disposition != VIEW_UNMAP {
+        return STATUS_INVALID_PARAMETER_8;
+    }
+    // SAFETY: `base_address` and `view_size` are live writable kernel pointers per caller contract.
+    let read_usize = |p: *const usize| unsafe { p.read_unaligned() };
+    // SAFETY: `base_address` and `view_size` are live writable kernel pointers per caller contract.
+    let write_usize = |p: *mut usize, v: usize| unsafe { p.write_unaligned(v) };
+    let req_base = read_usize(base_address.cast()) as u64;
+    let req_view_size = read_usize(view_size) as u64;
+    let req_offset_opt = if section_offset.is_null() {
+        None
+    } else {
+        // SAFETY: `section_offset` is a live writable kernel pointer per caller contract.
+        Some(unsafe { section_offset.read_unaligned() })
+    };
+    let req_offset = match req_offset_opt {
+        None => 0u64,
+        Some(v) => match u64::try_from(v) {
+            Ok(n) => n,
+            Err(_) => return STATUS_INVALID_PARAMETER_6,
+        },
+    };
+    let max_va = match super::vm::zero_bits_ceiling(zero_bits) {
+        Ok(m) => m,
+        Err(e) => return e,
+    };
+    let st = match map_view_in_space_pending(
         &sec_ref,
         space,
-        target_pid,
-        MapViewIo {
-            base_address: base_io,
-            section_offset: off_io,
-            view_size: size_io,
-        },
-        zero_bits,
-        commit_size,
-        inherit_disposition,
+        req_base,
+        req_offset,
+        req_view_size,
+        commit_size as u64,
         allocation_type,
         win32_protect,
+        max_va,
     ) {
-        Ok(s) => s.as_raw(),
-        Err(e) => e.as_raw(),
+        Ok((pending, status)) => {
+            let out_base = pending.base();
+            let out_size = pending.size();
+            write_usize(base_address.cast(), crate::rt::usize_from_u64(out_base));
+            write_usize(view_size, crate::rt::usize_from_u64(out_size));
+            if !section_offset.is_null() {
+                let aligned_off = req_offset & !(ALLOC_GRANULARITY - 1);
+                // SAFETY: `section_offset` is writable kernel memory per caller contract.
+                unsafe { section_offset.write_unaligned(aligned_off as i64) };
+            }
+            let _ = pending.commit();
+            notify_mapped_image(&sec_ref, target_pid, out_base, out_size);
+            status
+        }
+        Err(e) => e,
     };
     if !nt_success(st) && crate::debug::trace_miss() {
         let is_sys = proc.is_system();
@@ -3555,61 +3521,4 @@ pub(crate) unsafe extern "C" fn MmUnmapViewOfSection(
         return STATUS_INVALID_HANDLE;
     };
     unmap_view_in_space(space, base_address.addr() as u64)
-}
-
-/// `NtCreateSectionEx`: extended section creation (delegates to [`create_section`]).
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn create_section_ex(
-    rq: &Requestor<'_>,
-    section_handle: UserOut<'_, nk_ntabi::ob::Handle>,
-    desired_access: u32,
-    object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
-    maximum_size: UserIn<'_, i64>,
-    section_page_protection: u32,
-    allocation_attributes: u32,
-    file_handle: nk_ntabi::ob::Handle,
-    extended_parameters: UserInBuf<'_>,
-    _extended_parameter_count: u32,
-) -> NtResult {
-    extended_parameters.ignore("NtCreateSectionEx extended parameters are not yet processed");
-    create_section(
-        rq,
-        section_handle,
-        desired_access,
-        object_attributes,
-        maximum_size,
-        section_page_protection,
-        allocation_attributes,
-        file_handle,
-    )
-}
-
-/// `NtMapViewOfSectionEx`: extended view mapping (delegates to [`map_view_of_section`]).
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn map_view_of_section_ex(
-    rq: &Requestor<'_>,
-    section_handle: nk_ntabi::ob::Handle,
-    process_handle: nk_ntabi::ob::Handle,
-    base_address: UserInOut<'_, UserVa>,
-    section_offset: UserInOut<'_, i64>,
-    view_size: UserInOut<'_, usize>,
-    allocation_type: u32,
-    page_protection: u32,
-    extended_parameters: UserInBuf<'_>,
-    _extended_parameter_count: u32,
-) -> NtResult {
-    extended_parameters.ignore("NtMapViewOfSectionEx extended parameters are not yet processed");
-    map_view_of_section(
-        rq,
-        section_handle,
-        process_handle,
-        base_address,
-        0,
-        0,
-        section_offset,
-        view_size,
-        VIEW_SHARE,
-        allocation_type,
-        page_protection,
-    )
 }

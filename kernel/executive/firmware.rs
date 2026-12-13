@@ -19,19 +19,13 @@ static PROVIDERS: SpinLock<Providers> = SpinLock::new(Rank::TableLeaf, Providers
 
 /// Register or unregister a kernel firmware table provider
 /// (`SYSTEM_REGISTER_FIRMWARE_TABLE_INFORMATION_HANDLER_CLASS`).
-///
-/// # Safety
-/// `information` is null or readable for `length` bytes in `KernelMode`.
-pub(crate) unsafe fn register_provider(information: *mut c_void, length: u32) -> NTSTATUS {
-    if information.is_null() || (length as usize) < size_of::<SYSTEM_FIRMWARE_TABLE_HANDLER>() {
-        return STATUS_INFO_LENGTH_MISMATCH;
+pub(crate) fn register_provider(
+    rq: &crate::syscall::capture::Requestor<'_>,
+    request: SYSTEM_FIRMWARE_TABLE_HANDLER,
+) -> NTSTATUS {
+    if rq.is_user() {
+        return STATUS_ACCESS_DENIED;
     }
-    // SAFETY: kernel-mode buffer, long enough.
-    let request = unsafe {
-        information
-            .cast::<SYSTEM_FIRMWARE_TABLE_HANDLER>()
-            .read_unaligned()
-    };
     let provider = Provider {
         signature: request.ProviderSignature,
         handler: request.FirmwareTableHandler.addr(),
@@ -43,7 +37,7 @@ pub(crate) unsafe fn register_provider(information: *mut c_void, length: u32) ->
         if changed == Ok(Changed::Registered) {
             // Under the lock: the provider is never listed without
             // its reference.
-            // SAFETY: per the contract, a live driver object.
+            // SAFETY: `rq` is `KernelMode`; kernel caller supplies a live driver object.
             let _ = unsafe { ObRef::new(request.DriverObject.cast()) }.into_raw();
         }
         changed

@@ -29,6 +29,7 @@ pub(crate) mod handle;
 pub(crate) mod object;
 pub(crate) mod private;
 pub(crate) mod security;
+pub(crate) mod syscalls;
 
 use crate::executive::pushlock::PushLock;
 use alloc::vec::Vec;
@@ -2277,10 +2278,10 @@ pub(crate) unsafe extern "C" fn ObOpenObjectByName(
             crate::syscall::capture::PreviousMode::from_raw(access_mode),
         )
     };
-    // SAFETY: `object_attributes` is a caller-supplied pointer validated by `UserIn::capture_oa`.
-    let oa = match unsafe { crate::syscall::capture::UserIn::new(object_attributes, &rq) }
-        .capture_oa()
-    {
+    // SAFETY: `object_attributes` is a caller-supplied pointer validated by `capture_object_attributes`.
+    let oa = match unsafe {
+        crate::syscall::capture::ddi::capture_object_attributes(object_attributes, &rq)
+    } {
         Ok(Some(oa)) => oa,
         Ok(None) => return STATUS_INVALID_PARAMETER,
         Err(st) => return st,

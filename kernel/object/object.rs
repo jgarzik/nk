@@ -2175,7 +2175,7 @@ pub(crate) unsafe extern "C" fn ObDuplicateObject(
             source_process,
             source_handle,
             target_process,
-            None,
+            |pending| pending.publish().map(Some),
             desired_access,
             handle_attributes,
             options,
@@ -2839,10 +2839,10 @@ pub(crate) unsafe extern "C" fn ObCreateObject(
     let probe_mode = crate::syscall::capture::PreviousMode::from_raw(probe_mode);
     // SAFETY: `probe_mode` is the caller-supplied `KPROCESSOR_MODE`.
     let rq = unsafe { crate::syscall::capture::Requestor::from_mode(probe_mode) };
-    // SAFETY: `object_attributes` is null or validated by `UserIn::capture_oa`.
-    let oa = match unsafe { crate::syscall::capture::UserIn::new(object_attributes, &rq) }
-        .capture_oa()
-    {
+    // SAFETY: `object_attributes` is null or validated by `capture_object_attributes`.
+    let oa = match unsafe {
+        crate::syscall::capture::ddi::capture_object_attributes(object_attributes, &rq)
+    } {
         Ok(oa) => oa,
         Err(st) => return st,
     };

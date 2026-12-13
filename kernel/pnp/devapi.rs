@@ -140,12 +140,26 @@ fn valid_driver_subkey(drv: &str) -> bool {
 /// IOCTL callers are copied with the right `PreviousMode`.
 struct Caller<'s> {
     in_buf: &'s [u8],
-    out: capture::UserOutBuf<'s>,
+    out_ptr: *mut u8,
     out_len: u32,
     rq: &'s capture::Requestor<'s>,
 }
 
 impl<'s> Caller<'s> {
+    fn write_out(&self, offset: usize, bytes: &[u8]) -> Result<(), NTSTATUS> {
+        let Some(end) = offset.checked_add(bytes.len()) else {
+            return Err(STATUS_INVALID_PARAMETER);
+        };
+        if self.out_ptr.is_null() || end > self.out_len as usize {
+            return Err(STATUS_BUFFER_TOO_SMALL);
+        }
+        // SAFETY: `self.out_ptr` / `self.out_len` are the IOCTL `METHOD_NEITHER`
+        // output buffer under `self.rq.mode()`; `ddi::copy_to_caller` probes and
+        // fault-copies for `UserMode`.
+        unsafe {
+            capture::ddi::copy_to_caller(self.out_ptr.wrapping_add(offset), bytes, self.rq.mode())
+        }
+    }
     fn copy_wide_field(&self, ptr_off: usize, len_off: usize) -> Result<Option<String>, NTSTATUS> {
         let ptr = u64_at(self.in_buf, ptr_off);
         let byte_len = u32_at(self.in_buf, len_off);
@@ -159,7 +173,7 @@ impl<'s> Caller<'s> {
         let src = capture::nested_va_ptr(capture::UserVa::from_u64(ptr));
         // SAFETY: `ptr` and `byte_len` come exclusively from `self.in_buf`,
         // single-fetched from the IOCTL input block under `self.rq`.
-        let raw = unsafe { self.rq.nested_in_buf(src, len) }.capture_all()?;
+        let raw = unsafe { capture::ddi::capture_bytes(src, len, self.rq.mode()) }?;
         let mut units: Vec<u16> = raw
             .as_chunks::<2>()
             .0
@@ -175,55 +189,55 @@ impl<'s> Caller<'s> {
         Ok(Some(String::from_utf16_lossy(&units)))
     }
 
-    fn write_basic(mut self, status: NTSTATUS) -> (NTSTATUS, usize) {
-        if self.out.is_null() || self.out_len < 8 {
+    fn write_basic(self, status: NTSTATUS) -> (NTSTATUS, usize) {
+        if self.out_ptr.is_null() || self.out_len < 8 {
             return (STATUS_BUFFER_TOO_SMALL, 0);
         }
         let mut hdr = [0u8; 8];
         hdr[0..4].copy_from_slice(&8u32.to_le_bytes());
         hdr[4..8].copy_from_slice(&status.cast_unsigned().to_le_bytes());
-        if self.out.copy_from_slice(&hdr).is_err() {
+        if self.write_out(0, &hdr).is_err() {
             return (STATUS_INVALID_PARAMETER, 0);
         }
         (STATUS_SUCCESS, 8)
     }
 
-    fn write_depth(mut self, status: NTSTATUS, depth: u32) -> (NTSTATUS, usize) {
-        if self.out.is_null() || self.out_len < 12 {
+    fn write_depth(self, status: NTSTATUS, depth: u32) -> (NTSTATUS, usize) {
+        if self.out_ptr.is_null() || self.out_len < 12 {
             return (STATUS_BUFFER_TOO_SMALL, 0);
         }
         let mut hdr = [0u8; 12];
         hdr[0..4].copy_from_slice(&12u32.to_le_bytes());
         hdr[4..8].copy_from_slice(&status.cast_unsigned().to_le_bytes());
         hdr[8..12].copy_from_slice(&depth.to_le_bytes());
-        if self.out.copy_from_slice(&hdr).is_err() {
+        if self.write_out(0, &hdr).is_err() {
             return (STATUS_INVALID_PARAMETER, 0);
         }
         (STATUS_SUCCESS, 12)
     }
 
-    fn write_handle(mut self, status: NTSTATUS, handle: u64) -> (NTSTATUS, usize) {
-        if self.out.is_null() || self.out_len < 16 {
+    fn write_handle(self, status: NTSTATUS, handle: u64) -> (NTSTATUS, usize) {
+        if self.out_ptr.is_null() || self.out_len < 16 {
             return (STATUS_BUFFER_TOO_SMALL, 0);
         }
         let mut hdr = [0u8; 16];
         hdr[0..4].copy_from_slice(&16u32.to_le_bytes());
         hdr[4..8].copy_from_slice(&status.cast_unsigned().to_le_bytes());
         hdr[8..16].copy_from_slice(&handle.to_le_bytes());
-        if self.out.copy_from_slice(&hdr).is_err() {
+        if self.write_out(0, &hdr).is_err() {
             return (STATUS_INVALID_PARAMETER, 0);
         }
         (STATUS_SUCCESS, 16)
     }
 
     fn write_status(
-        mut self,
+        self,
         status: NTSTATUS,
         dev_status: u32,
         problem: u32,
         problem_status: NTSTATUS,
     ) -> (NTSTATUS, usize) {
-        if self.out.is_null() || self.out_len < 20 {
+        if self.out_ptr.is_null() || self.out_len < 20 {
             return (STATUS_BUFFER_TOO_SMALL, 0);
         }
         let mut hdr = [0u8; 20];
@@ -232,14 +246,14 @@ impl<'s> Caller<'s> {
         hdr[8..12].copy_from_slice(&dev_status.to_le_bytes());
         hdr[12..16].copy_from_slice(&problem.to_le_bytes());
         hdr[16..20].copy_from_slice(&problem_status.cast_unsigned().to_le_bytes());
-        if self.out.copy_from_slice(&hdr).is_err() {
+        if self.write_out(0, &hdr).is_err() {
             return (STATUS_INVALID_PARAMETER, 0);
         }
         (STATUS_SUCCESS, 20)
     }
 
-    fn write_buffer(mut self, status: NTSTATUS, kind: u32, data: &[u8]) -> (NTSTATUS, usize) {
-        if self.out.is_null() || self.out_len < 20 {
+    fn write_buffer(self, status: NTSTATUS, kind: u32, data: &[u8]) -> (NTSTATUS, usize) {
+        if self.out_ptr.is_null() || self.out_len < 20 {
             return (STATUS_BUFFER_TOO_SMALL, 0);
         }
         let data_len = u32::try_from(data.len()).unwrap_or(u32::MAX);
@@ -249,7 +263,7 @@ impl<'s> Caller<'s> {
             hdr[4..8].copy_from_slice(&status.cast_unsigned().to_le_bytes());
             hdr[8..12].copy_from_slice(&data_len.to_le_bytes());
             hdr[12..16].copy_from_slice(&kind.to_le_bytes());
-            if self.out.copy_from_slice(&hdr).is_err() {
+            if self.write_out(0, &hdr).is_err() {
                 return (STATUS_INVALID_PARAMETER, 0);
             }
             return (STATUS_SUCCESS, 20);
@@ -261,7 +275,7 @@ impl<'s> Caller<'s> {
             hdr[4..8].copy_from_slice(&STATUS_BUFFER_TOO_SMALL.cast_unsigned().to_le_bytes());
             hdr[8..12].copy_from_slice(&data_len.to_le_bytes());
             hdr[12..16].copy_from_slice(&kind.to_le_bytes());
-            if self.out.copy_from_slice(&hdr).is_err() {
+            if self.write_out(0, &hdr).is_err() {
                 return (STATUS_INVALID_PARAMETER, 0);
             }
             return (STATUS_SUCCESS, 20);
@@ -271,24 +285,24 @@ impl<'s> Caller<'s> {
         hdr[4..8].copy_from_slice(&STATUS_SUCCESS.cast_unsigned().to_le_bytes());
         hdr[8..12].copy_from_slice(&data_len.to_le_bytes());
         hdr[12..16].copy_from_slice(&kind.to_le_bytes());
-        if self.out.copy_from_slice(&hdr).is_err() {
+        if self.write_out(0, &hdr).is_err() {
             return (STATUS_INVALID_PARAMETER, 0);
         }
-        if !data.is_empty() && self.out.write_slice_at(16, data).is_err() {
+        if !data.is_empty() && self.write_out(16, data).is_err() {
             return (STATUS_INVALID_PARAMETER, 0);
         }
         (STATUS_SUCCESS, 20 + data.len())
     }
 
-    fn write_query_remove(mut self, status: NTSTATUS, veto_type: u32) -> (NTSTATUS, usize) {
-        if self.out.is_null() || self.out_len < 20 {
+    fn write_query_remove(self, status: NTSTATUS, veto_type: u32) -> (NTSTATUS, usize) {
+        if self.out_ptr.is_null() || self.out_len < 20 {
             return (STATUS_BUFFER_TOO_SMALL, 0);
         }
         let mut hdr = [0u8; 20];
         hdr[0..4].copy_from_slice(&20u32.to_le_bytes());
         hdr[4..8].copy_from_slice(&status.cast_unsigned().to_le_bytes());
         hdr[8..12].copy_from_slice(&veto_type.to_le_bytes());
-        if self.out.copy_from_slice(&hdr).is_err() {
+        if self.write_out(0, &hdr).is_err() {
             return (STATUS_INVALID_PARAMETER, 0);
         }
         (STATUS_SUCCESS, 20)
@@ -301,7 +315,7 @@ fn open_and_write_handle(
     create: bool,
     caller: Caller<'_>,
 ) -> (NTSTATUS, usize) {
-    if caller.out.is_null() || caller.out_len < 16 {
+    if caller.out_ptr.is_null() || caller.out_len < 16 {
         return (STATUS_BUFFER_TOO_SMALL, 0);
     }
     let rq = caller.rq;
@@ -1050,13 +1064,12 @@ fn handle_set_object_property(caller: Caller<'_>) -> (NTSTATUS, usize) {
         // SAFETY: nested property value buffer extracted from the single-fetched
         // IOCTL input block; probed/fault-copied for `UserMode`.
         match unsafe {
-            caller.rq.nested_in_buf(
+            capture::ddi::capture_bytes(
                 capture::nested_va_ptr(capture::UserVa::from_u64(data_ptr)),
                 data_len as usize,
+                caller.rq.mode(),
             )
-        }
-        .capture_all()
-        {
+        } {
             Ok(b) => b,
             Err(st) => return (st, 0),
         }
@@ -1423,23 +1436,18 @@ unsafe extern "C" fn ioctl(_dev: *mut DEVICE_OBJECT, req: *mut IRP) -> NTSTATUS 
         | IOCTL_CM_GET_OBJECT_LIST => {
             // SAFETY: `mode` is the IRP's authoritative requestor mode.
             let rq = unsafe { capture::Requestor::from_mode(mode) };
-            // SAFETY: `user_out` / `out_len` satisfy the IOCTL `METHOD_NEITHER`
-            // output buffer contract for `rq`.
-            let out_buf =
-                unsafe { capture::UserOutBuf::new_result(user_out, Ok(out_len as usize), &rq) };
             let in_res = if type3_in.is_null() || in_len == 0 || (in_len as usize) > 256 {
                 Err(STATUS_INVALID_PARAMETER)
             } else {
-                // SAFETY: `type3_in` / `in_len` satisfy the IOCTL contract for `rq`.
-                unsafe { capture::UserInBuf::new_result(type3_in, Ok(in_len as usize), &rq) }
-                    .capture_all()
+                // SAFETY: `type3_in` / `in_len` satisfy the IOCTL contract for `mode`.
+                unsafe { capture::ddi::capture_bytes(type3_in, in_len as usize, mode) }
             };
             match in_res {
                 Err(st) => (st, 0),
                 Ok(in_buf) => {
                     let caller = Caller {
                         in_buf: &in_buf,
-                        out: out_buf,
+                        out_ptr: user_out,
                         out_len,
                         rq: &rq,
                     };

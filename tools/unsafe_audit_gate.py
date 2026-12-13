@@ -33,6 +33,23 @@ Enforces mechanical invariants in `make gate-fast`:
      `DEVOBJ_EXTENSION` fields inside `kernel/io/` are confined to the view
      modules (`kernel/io/irp.rs`, `kernel/io/device.rs`) and the shrinking
      `io_raw_deref_allowlist`.
+ 10. Syscall adapter boundary & totality: every non-`usermode_only` service in
+     `register_services!` (`kernel/syscall/mod.rs`) routes to
+     `crate::<subsys>::syscalls::<fn>`, and every `kernel/<subsys>/syscalls.rs`
+     denies `unsafe_code` and all 5 totality lints (`unwrap_used`,
+     `expect_used`, `panic`, `indexing_slicing`, `arithmetic_side_effects`)
+     without overriding them with `allow`/`expect`.
+ 11. `User*` syscall-wrapper confinement: production code outside
+     `kernel/syscall/` and `kernel/<subsys>/syscalls.rs` may not name any
+     `UserIn*`/`UserOut*`/`UserMsgOut`/`UserSelfDelimited`/`UserCounted*`/
+     `UserContinueArg`/`KernelOnlyPtr`/`capture::Unsupported` wrapper type.
+ 12. `capture::ddi` confinement: raw DDI / `METHOD_NEITHER` capture helpers in
+     `syscall::capture::ddi` are confined to the explicit allowlist of
+     irreducible non-SSDT DDI / IRP boundary files.
+ 13. `memory::user` confinement: direct `memory::user::*` usage in production
+     `kernel/` is confined to `kernel/memory/user.rs`, `kernel/syscall/`, and
+     the explicit allowlist of irreducible arch/trap/cache/fsrtl/irp/seh/
+     process-bootstrap/debugger/DDI files.
 """
 
 from __future__ import annotations
@@ -113,6 +130,76 @@ CFG_TARGET_ARCH_RE = re.compile(
 )
 ARCH_SET_IRQL_RE = re.compile(r"\bset_irql\s*\(")
 ARCH_SET_IRQL_ALLOWED_FILES = frozenset({"kernel/debug/mod.rs"})
+
+REGISTER_SERVICE_RE = re.compile(
+    r"\b(?P<kind>typed|safe|usermode_only)\s+\w+\s*,\s*(?P<nt>Nt[A-Za-z0-9_]+)\s*=>\s*(?P<target>[A-Za-z0-9_:]+)"
+)
+SYSCALL_ADAPTER_TARGET_RE = re.compile(
+    r"^crate::(?P<subsys>[a-z0-9_]+)::syscalls::[a-z0-9_]+$"
+)
+INNER_DENY_ATTR_RE = re.compile(r"#!\[(?:deny|forbid)\(([^]]*)\)\]", re.DOTALL)
+ALLOW_OR_EXPECT_ATTR_RE = re.compile(r"#!?\[(?:allow|expect)\(([^]]*)\)\]", re.DOTALL)
+SYSCALL_REQUIRED_LINTS = (
+    "unsafe_code",
+    "clippy::unwrap_used",
+    "clippy::expect_used",
+    "clippy::panic",
+    "clippy::indexing_slicing",
+    "clippy::arithmetic_side_effects",
+)
+USER_WRAPPER_RE = re.compile(
+    r"\b(?:UserIn|UserOut|UserInOut|UserInBuf|UserOutBuf|UserInOutBuf|"
+    r"UserMsgOut|UserSelfDelimited|UserCounted|UserCountedInOut|"
+    r"UserContinueArg|KernelOnlyPtr)\b"
+    r"|(?:syscall::)?capture::Unsupported\b"
+    r"|\buse\s+[^;]*\bcapture::\{[^}]*\bUnsupported\b"
+)
+DDI_CAPTURE_RE = re.compile(
+    r"(?:\bcapture::ddi\b"
+    r"|\bcapture::\{(?:\{[^{}]*\}|[^{}])*\bddi\b)"
+)
+DDI_CAPTURE_ALLOWED_FILES = frozenset(
+    {
+        "kernel/alpc/lpc.rs",
+        "kernel/io/mdl.rs",
+        "kernel/io/zwfile.rs",
+        "kernel/memory/view.rs",
+        "kernel/object/event.rs",
+        "kernel/object/mod.rs",
+        "kernel/object/object.rs",
+        "kernel/pnp/devapi.rs",
+        "kernel/pnp/devquery.rs",
+        "kernel/process/create.rs",
+        "kernel/security/mod.rs",
+    }
+)
+MEMORY_USER_RE = re.compile(
+    r"(?:\bmemory::user(?:::|\b)"
+    r"|\bmemory::\{(?:\{[^{}]*\}|[^{}])*\buser\b)"
+)
+MEMORY_USER_LOCAL_RE = re.compile(r"\b(?:super|self)::user(?:::|\b)")
+MEMORY_USER_ALLOWED_FILES = frozenset(
+    {
+        "kernel/arch/aarch64/trap.rs",
+        "kernel/arch/aarch64/user.rs",
+        "kernel/arch/x86_64/trap.rs",
+        "kernel/arch/x86_64/user.rs",
+        "kernel/cache/copy.rs",
+        "kernel/debug/calltrace.rs",
+        "kernel/executive/sysinfo.rs",
+        "kernel/fsrtl/mod.rs",
+        "kernel/io/irp.rs",
+        "kernel/io/mdl.rs",
+        "kernel/kcore/seh.rs",
+        "kernel/memory/cache.rs",
+        "kernel/memory/fault.rs",
+        "kernel/memory/user.rs",
+        "kernel/memory/vm.rs",
+        "kernel/process/sysdll.rs",
+        "kernel/process/user.rs",
+        "kernel/security/mod.rs",
+    }
+)
 RAW_REGION_CALL_RE = re.compile(r"\b(?:enter|leave)_(?:critical|guarded)_region\s*\(")
 RAW_REGION_ALLOWED_FILES = frozenset(
     {
@@ -1160,6 +1247,159 @@ def check_review_id_tags(repo: pathlib.Path) -> list[str]:
     return errors
 
 
+def check_syscall_adapter_boundary(repo: pathlib.Path) -> list[str]:
+    """Enforce that every non-`usermode_only` service in `register_services!`
+    targets `crate::<subsys>::syscalls::<fn>`, and that every
+    `kernel/<subsys>/syscalls.rs` denies `unsafe_code` and all 5 totality lints
+    without overriding them via `allow`/`expect`."""
+    errors: list[str] = []
+    syscall_mod = repo / "kernel" / "syscall" / "mod.rs"
+    adapter_files: set[pathlib.Path] = set()
+    if syscall_mod.exists():
+        code = strip_comments_and_strings(syscall_mod.read_text(encoding="utf-8"))
+        for m in REGISTER_SERVICE_RE.finditer(code):
+            kind = m.group("kind")
+            nt_name = m.group("nt")
+            target = m.group("target")
+            if kind == "usermode_only":
+                continue
+            tm = SYSCALL_ADAPTER_TARGET_RE.match(target)
+            if not tm:
+                lineno = code[: m.start()].count("\n") + 1
+                errors.append(
+                    f"syscall-adapter-boundary: `kernel/syscall/mod.rs:{lineno}` routes "
+                    f"`{nt_name}` to `{target}` instead of `crate::<subsys>::syscalls::<fn>`"
+                )
+                continue
+            subsys = tm.group("subsys")
+            adapter_path = repo / "kernel" / subsys / "syscalls.rs"
+            if not adapter_path.exists():
+                errors.append(
+                    f"syscall-adapter-boundary: missing adapter file "
+                    f"`kernel/{subsys}/syscalls.rs` referenced by `{nt_name}`"
+                )
+            else:
+                adapter_files.add(adapter_path)
+
+    kernel_dir = repo / "kernel"
+    if kernel_dir.exists():
+        for p in sorted(kernel_dir.glob("*/syscalls.rs")):
+            adapter_files.add(p)
+
+    for path in sorted(adapter_files):
+        rel_str = path.relative_to(repo).as_posix()
+        code = strip_comments_and_strings(path.read_text(encoding="utf-8"))
+        denied: set[str] = set()
+        for m in INNER_DENY_ATTR_RE.finditer(code):
+            for tok in m.group(1).split(","):
+                tok = tok.strip()
+                if tok:
+                    denied.add(tok)
+        for lint in SYSCALL_REQUIRED_LINTS:
+            if lint not in denied:
+                errors.append(
+                    f"syscall-adapter-lints: `{rel_str}` must deny `{lint}` at module level"
+                )
+        for m in ALLOW_OR_EXPECT_ATTR_RE.finditer(code):
+            body = m.group(1)
+            for lint in SYSCALL_REQUIRED_LINTS:
+                if re.search(rf"(?:^|[\s,(]){re.escape(lint)}(?:$|[\s,)=])", body):
+                    lineno = code[: m.start()].count("\n") + 1
+                    errors.append(
+                        f"syscall-adapter-lints: `{rel_str}:{lineno}` must not override "
+                        f"`{lint}` with allow/expect"
+                    )
+    return errors
+
+
+def check_user_wrapper_confinement(repo: pathlib.Path) -> list[str]:
+    """Confine `User*` / `KernelOnlyPtr` / `capture::Unsupported` syscall wrapper
+    types to `kernel/syscall/` and `kernel/<subsys>/syscalls.rs` (excluding selftest)."""
+    errors: list[str] = []
+    kernel_dir = repo / "kernel"
+    if not kernel_dir.exists():
+        return errors
+    for path in sorted(kernel_dir.rglob("*.rs")):
+        rel = path.relative_to(repo)
+        rel_str = rel.as_posix()
+        if is_selftest_file(rel_str):
+            continue
+        if len(rel.parts) >= 2 and rel.parts[1] == "syscall":
+            continue
+        if len(rel.parts) == 3 and rel.parts[2] == "syscalls.rs":
+            continue
+        raw = path.read_text(encoding="utf-8")
+        code = mask_cfg_test_items(raw, strip_comments_and_strings(raw))
+        for m in USER_WRAPPER_RE.finditer(code):
+            lineno = code[: m.start()].count("\n") + 1
+            errors.append(
+                f"user-wrapper-confinement: `{rel_str}:{lineno}` references `{m.group(0).strip()}` "
+                "outside `kernel/syscall/` and `kernel/<subsys>/syscalls.rs`"
+            )
+    return errors
+
+
+def check_ddi_capture_confinement(repo: pathlib.Path) -> list[str]:
+    """Confine `syscall::capture::ddi` usage in production `kernel/` to the
+    explicit allowlist of irreducible DDI / `METHOD_NEITHER` files."""
+    errors: list[str] = []
+    kernel_dir = repo / "kernel"
+    if not kernel_dir.exists():
+        return errors
+    for path in sorted(kernel_dir.rglob("*.rs")):
+        rel = path.relative_to(repo)
+        rel_str = rel.as_posix()
+        if is_selftest_file(rel_str):
+            continue
+        if len(rel.parts) >= 2 and rel.parts[1] == "syscall":
+            continue
+        if rel_str in DDI_CAPTURE_ALLOWED_FILES:
+            continue
+        raw = path.read_text(encoding="utf-8")
+        code = mask_cfg_test_items(raw, strip_comments_and_strings(raw))
+        for m in DDI_CAPTURE_RE.finditer(code):
+            lineno = code[: m.start()].count("\n") + 1
+            errors.append(
+                f"ddi-capture-confinement: `{rel_str}:{lineno}` references `capture::ddi` "
+                "outside the irreducible DDI allowlist"
+            )
+    return errors
+
+
+def check_memory_user_confinement(repo: pathlib.Path) -> list[str]:
+    """Confine direct `memory::user` usage in production `kernel/` to
+    `kernel/syscall/` and the explicit allowlist of low-level user-memory files."""
+    errors: list[str] = []
+    kernel_dir = repo / "kernel"
+    if not kernel_dir.exists():
+        return errors
+    for path in sorted(kernel_dir.rglob("*.rs")):
+        rel = path.relative_to(repo)
+        rel_str = rel.as_posix()
+        if is_selftest_file(rel_str):
+            continue
+        if len(rel.parts) >= 2 and rel.parts[1] == "syscall":
+            continue
+        if rel_str in MEMORY_USER_ALLOWED_FILES:
+            continue
+        raw = path.read_text(encoding="utf-8")
+        code = mask_cfg_test_items(raw, strip_comments_and_strings(raw))
+        for m in MEMORY_USER_RE.finditer(code):
+            lineno = code[: m.start()].count("\n") + 1
+            errors.append(
+                f"memory-user-confinement: `{rel_str}:{lineno}` references `memory::user` "
+                "outside `kernel/syscall/` and the low-level user-memory allowlist"
+            )
+        if len(rel.parts) >= 2 and rel.parts[1] == "memory":
+            for m in MEMORY_USER_LOCAL_RE.finditer(code):
+                lineno = code[: m.start()].count("\n") + 1
+                errors.append(
+                    f"memory-user-confinement: `{rel_str}:{lineno}` references `{m.group(0)}` "
+                    "outside `kernel/syscall/` and the low-level user-memory allowlist"
+                )
+    return errors
+
+
 def check_no_interior_svc_thunks(repo: pathlib.Path) -> list[str]:
     """Forbid production kernel code outside `kernel/syscall/` and `kernel/export/`
     from referencing `syscall::zw::`, `syscall::nt::`, `syscall::zw_export::`, or `syscall::nt_export::`."""
@@ -1957,6 +2197,10 @@ def run_all_checks(
     errors.extend(check_handle_open_confinement(repo))
     errors.extend(check_resource_pushlock_confinement(repo))
     errors.extend(check_ob_ref_confinement(repo))
+    errors.extend(check_syscall_adapter_boundary(repo))
+    errors.extend(check_user_wrapper_confinement(repo))
+    errors.extend(check_ddi_capture_confinement(repo))
+    errors.extend(check_memory_user_confinement(repo))
     errors.extend(check_no_interior_svc_thunks(repo))
     errors.extend(check_no_mode_escape_hatches(repo))
     errors.extend(check_review_id_tags(repo))

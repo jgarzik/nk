@@ -4,9 +4,16 @@
 //! Every raw caller pointer is wrapped into a scoped, non-`Copy` `User*<'_>`
 //! handle at the `svc::nt` boundary thunk (`register_services!`), and all four
 //! KTM object bodies are `SafeBody`, so this entire module is enforced 100%
-//! safe Rust via `#![deny(unsafe_code)]`.
+//! safe Rust via `#![deny(unsafe_code)]` and totality lints.
 
 #![deny(unsafe_code)]
+#![deny(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects
+)]
 
 use super::{
     EnQueryInfo, EnRecover, EnSetInfo, EnSubordinateRights, EnSuperiorRights, Enlistment,
@@ -193,7 +200,7 @@ pub(crate) fn query_information_transaction_manager(
         }
         TM_LOGPATH_INFO => {
             // `TRANSACTIONMANAGER_LOGPATH_INFORMATION`: LogPathLength(4) + UTF-16 chars.
-            let byte_len = u32::try_from(tm.log_file_name.len() * 2)
+            let byte_len = u32::try_from(tm.log_file_name.len().saturating_mul(2))
                 .map_err(|_| nk_ntabi::nt_err!(STATUS_BUFFER_OVERFLOW))?;
             payload.extend_from_slice(&byte_len.to_le_bytes());
             for &ch in &tm.log_file_name {
@@ -325,7 +332,7 @@ pub(crate) fn query_information_resource_manager(
         RM_BASIC_INFO => {
             // `RESOURCEMANAGER_BASIC_INFORMATION`: GUID(16) + DescLen(4) + Desc UTF-16.
             payload.extend_from_slice(&guid_key(&rm.guid));
-            let blen = u32::try_from(rm.description.len() * 2)
+            let blen = u32::try_from(rm.description.len().saturating_mul(2))
                 .map_err(|_| nk_ntabi::nt_err!(STATUS_BUFFER_OVERFLOW))?;
             payload.extend_from_slice(&blen.to_le_bytes());
             for &ch in &rm.description {
@@ -420,7 +427,12 @@ pub(crate) fn get_notification_resource_manager(
                 if now >= due {
                     return Ok(NtSuccess::TIMEOUT);
                 }
-                Some(-((due - now) as i64))
+                Some(
+                    due.saturating_sub(now)
+                        .min(i64::MAX as u64)
+                        .cast_signed()
+                        .wrapping_neg(),
+                )
             }
         };
         let wst = rm.wait_notify(step_to, rq.mode());
@@ -435,7 +447,7 @@ pub(crate) fn get_notification_resource_manager(
         rm.state.lock().notifications.push_front(n);
         rm.signal_notify();
     };
-    let total = HDR_SIZE + n.argument.len();
+    let total = HDR_SIZE.saturating_add(n.argument.len());
     let total_u32 = u32::try_from(total).unwrap_or(u32::MAX);
     if let Err(st) = return_length.write_opt(total_u32) {
         requeue(n);
@@ -685,7 +697,7 @@ pub(crate) fn query_information_transaction(
                 payload.extend_from_slice(&tx.isolation_flags.to_le_bytes());
                 payload.extend_from_slice(&s.timeout.to_le_bytes());
                 payload.extend_from_slice(&outcome_val.to_le_bytes());
-                let dlen = u32::try_from(s.description.len() * 2)
+                let dlen = u32::try_from(s.description.len().saturating_mul(2))
                     .map_err(|_| nk_ntabi::nt_err!(STATUS_BUFFER_OVERFLOW))?;
                 payload.extend_from_slice(&dlen.to_le_bytes());
                 for &ch in &s.description {
@@ -720,12 +732,26 @@ pub(crate) fn set_information_transaction(
                 return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
             }
             let bytes = info_buf.capture_bytes(info_len as usize)?;
-            let new_timeout = i64::from_le_bytes(bytes[8..16].try_into().unwrap_or([0; 8]));
-            let desc_len = u32::from_le_bytes(bytes[20..24].try_into().unwrap_or([0; 4])) as usize;
-            if (desc_len & 1) != 0 || TX_PROPS_HEADER + desc_len > bytes.len() {
+            let Some(to_b) = bytes.get(8..16) else {
+                return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
+            };
+            let Some(dl_b) = bytes.get(20..24) else {
+                return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
+            };
+            let new_timeout =
+                i64::from_le_bytes(to_b.try_into().map_err(|_| STATUS_INVALID_PARAMETER)?);
+            let desc_len =
+                u32::from_le_bytes(dl_b.try_into().map_err(|_| STATUS_INVALID_PARAMETER)?) as usize;
+            let Some(end) = TX_PROPS_HEADER.checked_add(desc_len) else {
+                return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
+            };
+            if (desc_len & 1) != 0 {
                 return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
             }
-            let new_desc: Vec<u16> = bytes[TX_PROPS_HEADER..TX_PROPS_HEADER + desc_len]
+            let Some(desc_slice) = bytes.get(TX_PROPS_HEADER..end) else {
+                return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
+            };
+            let new_desc: Vec<u16> = desc_slice
                 .as_chunks::<2>()
                 .0
                 .iter()
@@ -795,16 +821,18 @@ pub(crate) fn enumerate_transaction_object(
         }
         _ => return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER)),
     };
-    let needed = 20 + guids.len() * 16;
+    let needed = 20usize.saturating_add(guids.len().saturating_mul(16));
     let needed_u32 =
         u32::try_from(needed).map_err(|_| nk_ntabi::nt_err!(STATUS_BUFFER_OVERFLOW))?;
     return_length.write_opt(needed_u32)?;
     if (cursor_length as usize) < 20 {
         return Err(nk_ntabi::nt_err!(STATUS_BUFFER_TOO_SMALL));
     }
-    let max_fit = ((cursor_length as usize) - 20) / 16;
+    let max_fit = (cursor_length as usize).saturating_sub(20) >> 4;
     let emit = guids.len().min(max_fit);
-    let Ok(mut out) = crate::rt::try_vec_with_capacity::<u8>(20 + emit * 16) else {
+    let Ok(mut out) =
+        crate::rt::try_vec_with_capacity::<u8>(20usize.saturating_add(emit.saturating_mul(16)))
+    else {
         return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
     };
     out.extend_from_slice(&[0u8; 16]);

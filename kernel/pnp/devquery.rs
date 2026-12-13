@@ -544,11 +544,12 @@ pub(crate) unsafe fn ioctl(
                     serialize_event(ev, &mut out);
                 }
             }
-            // SAFETY: `mode` is the IRP's authoritative requestor mode.
-            let rq = unsafe { capture::Requestor::from_mode(mode) };
-            // SAFETY: fault-protected copy to caller `UserBuffer` under authoritative IRP mode.
-            let copy_res = unsafe { capture::UserOutBuf::new_result(user_out, Ok(max_out), &rq) }
-                .copy_from_slice(&out);
+            let copy_res = if user_out.is_null() || out.len() > max_out {
+                Err(nk_ntabi::status::STATUS_ACCESS_VIOLATION)
+            } else {
+                // SAFETY: fault-protected copy to caller `UserBuffer` under authoritative IRP mode.
+                unsafe { capture::ddi::copy_to_caller(user_out, &out, mode) }
+            };
             if copy_res.is_err() {
                 // Restore dequeued events on copy-out fault so none are lost.
                 if !batch.is_empty() {
