@@ -5,8 +5,6 @@
 //! The drivers are the test's own, made as `stack` makes them.
 
 use super::stack;
-use crate::executive::work;
-use crate::io::driver;
 use crate::kcore::wait;
 use crate::memory::pool;
 use crate::test::{Group, Report, Slot};
@@ -59,15 +57,23 @@ fn driver_extension() -> Result<u32, &'static str> {
     // out pointers are the test's own.
     let result = unsafe {
         (|| {
-            if !driver::IoGetDriverObjectExtension(object, first).is_null() {
+            if !crate::io::exports::IoGetDriverObjectExtension(object, first).is_null() {
                 return Err("an extension was found before any was allocated");
             }
             let mut small = core::ptr::null_mut();
             let mut large = core::ptr::null_mut();
-            if driver::IoAllocateDriverObjectExtension(object, first, 24, &raw mut small)
-                != STATUS_SUCCESS
-                || driver::IoAllocateDriverObjectExtension(object, second, 0x3000, &raw mut large)
-                    != STATUS_SUCCESS
+            if crate::io::exports::IoAllocateDriverObjectExtension(
+                object,
+                first,
+                24,
+                &raw mut small,
+            ) != STATUS_SUCCESS
+                || crate::io::exports::IoAllocateDriverObjectExtension(
+                    object,
+                    second,
+                    0x3000,
+                    &raw mut large,
+                ) != STATUS_SUCCESS
             {
                 return Err("a driver-object extension could not be allocated");
             }
@@ -84,8 +90,8 @@ fn driver_extension() -> Result<u32, &'static str> {
             }
             small.cast::<u8>().write_bytes(0x11, 24);
             large.cast::<u8>().write_bytes(0x22, 0x3000);
-            if driver::IoGetDriverObjectExtension(object, first) != small
-                || driver::IoGetDriverObjectExtension(object, second) != large
+            if crate::io::exports::IoGetDriverObjectExtension(object, first) != small
+                || crate::io::exports::IoGetDriverObjectExtension(object, second) != large
             {
                 return Err("an extension was not found again by its address");
             }
@@ -100,7 +106,7 @@ fn driver_extension() -> Result<u32, &'static str> {
             }
             // One to an address, and the out pointer says so.
             let mut again = small;
-            if driver::IoAllocateDriverObjectExtension(object, first, 8, &raw mut again)
+            if crate::io::exports::IoAllocateDriverObjectExtension(object, first, 8, &raw mut again)
                 != STATUS_OBJECT_NAME_COLLISION
                 || !again.is_null()
             {
@@ -108,7 +114,7 @@ fn driver_extension() -> Result<u32, &'static str> {
             }
             // More than a 32-bit size can describe with its header.
             let mut huge = small;
-            if driver::IoAllocateDriverObjectExtension(
+            if crate::io::exports::IoAllocateDriverObjectExtension(
                 object,
                 (&raw const huge).cast_mut().cast(),
                 MAXIMUM_DRIVER_OBJECT_EXTENSION + 1,
@@ -118,7 +124,9 @@ fn driver_extension() -> Result<u32, &'static str> {
             {
                 return Err("an extension too large to describe was not refused");
             }
-            if driver::IoGetDriverObjectExtension(object, (&raw mut again).cast()).is_null() {
+            if crate::io::exports::IoGetDriverObjectExtension(object, (&raw mut again).cast())
+                .is_null()
+            {
                 Ok(9)
             } else {
                 Err("an extension was found under an address none was allocated by")
@@ -178,7 +186,12 @@ unsafe fn run_ex(object: *mut c_void, context: usize) -> bool {
     // SAFETY: per the contract; static storage for the event.
     unsafe {
         wait::init_event_raw(RAN.ptr(), crate::kcore::EventKind::Notification, false);
-        work::IoQueueWorkItemEx(ITEM.ptr(), Some(work_ex), 1, context as *mut c_void);
+        crate::executive::exports::IoQueueWorkItemEx(
+            ITEM.ptr(),
+            Some(work_ex),
+            1,
+            context as *mut c_void,
+        );
         wait::wait(Some(RAN.ptr().cast()), None);
     }
     [object.addr(), context, ITEM.ptr().addr()]
@@ -206,8 +219,8 @@ unsafe fn settle(device: *mut DEVICE_OBJECT) {
 /// queued again; its routine is handed the item, and a device is
 /// counted while it runs. Returns the facts checked.
 fn caller_memory_work_item() -> Result<u32, &'static str> {
-    if work::IoSizeofWorkItem() as usize != size_of::<IO_WORKITEM>()
-        || work::IoSizeofWorkItem() != 0x58
+    if crate::executive::exports::IoSizeofWorkItem() as usize != size_of::<IO_WORKITEM>()
+        || crate::executive::exports::IoSizeofWorkItem() != 0x58
     {
         return Err("IoSizeofWorkItem is not the size of Windows' work item");
     }
@@ -221,7 +234,7 @@ fn caller_memory_work_item() -> Result<u32, &'static str> {
             ITEM.ptr()
                 .cast::<u8>()
                 .write_bytes(0xA5, size_of::<IO_WORKITEM>());
-            work::IoInitializeWorkItem(device.cast(), ITEM.ptr());
+            crate::executive::exports::IoInitializeWorkItem(device.cast(), ITEM.ptr());
             let item = ITEM.ptr();
             let result = (|| {
                 if !(*item).WorkItem.List.Flink.is_null()
@@ -243,7 +256,12 @@ fn caller_memory_work_item() -> Result<u32, &'static str> {
                 // The older call, on the same item: nothing is handed
                 // in the item's place.
                 wait::init_event_raw(RAN.ptr(), crate::kcore::EventKind::Notification, false);
-                work::IoQueueWorkItem(item, Some(work_plain), 1, 0x2000 as *mut c_void);
+                crate::executive::exports::IoQueueWorkItem(
+                    item,
+                    Some(work_plain),
+                    1,
+                    0x2000 as *mut c_void,
+                );
                 wait::wait(Some(RAN.ptr().cast()), None);
                 if HANDED[1].load(Ordering::Acquire) != 0x2000
                     || HANDED[2].load(Ordering::Acquire) != 0
@@ -252,16 +270,16 @@ fn caller_memory_work_item() -> Result<u32, &'static str> {
                     return Err("IoQueueWorkItem did not run the item as one of the older kind");
                 }
                 settle(device);
-                work::IoUninitializeWorkItem(item);
+                crate::executive::exports::IoUninitializeWorkItem(item);
                 // For a driver object, which is not counted.
-                work::IoInitializeWorkItem(object.cast(), item);
+                crate::executive::exports::IoInitializeWorkItem(object.cast(), item);
                 if !run_ex(object.cast(), 0x3000) {
                     return Err("the routine was not handed its driver object");
                 }
-                work::IoUninitializeWorkItem(item);
+                crate::executive::exports::IoUninitializeWorkItem(item);
                 Ok(9)
             })();
-            crate::io::device::IoDeleteDevice(device);
+            crate::io::exports::IoDeleteDevice(device);
             result
         };
         if result.is_ok() && RUNS.load(Ordering::Acquire) != 5 {
@@ -278,7 +296,6 @@ fn caller_memory_work_item() -> Result<u32, &'static str> {
 /// a device or a driver object, which it holds until it is written;
 /// writing it frees it. Returns the facts checked.
 fn error_log() -> Result<u32, &'static str> {
-    use crate::io::errlog;
     use crate::object::object;
     let driver_object = stack::make_driver(refuse)?;
     let result = (|| {
@@ -304,12 +321,12 @@ fn error_log() -> Result<u32, &'static str> {
                     (core::ptr::null_mut(), 0x40),
                     ((&raw const not_an_object).cast_mut().cast(), 0x40),
                 ] {
-                    if !errlog::IoAllocateErrorLogEntry(object, size).is_null() {
+                    if !crate::io::exports::IoAllocateErrorLogEntry(object, size).is_null() {
                         return Err("an error-log packet Windows refuses was allocated");
                     }
                 }
                 for size in [0x30, 0x41, ERROR_LOG_MAXIMUM_SIZE] {
-                    let packet = errlog::IoAllocateErrorLogEntry(device.cast(), size)
+                    let packet = crate::io::exports::IoAllocateErrorLogEntry(device.cast(), size)
                         .cast::<IO_ERROR_LOG_PACKET>();
                     if packet.is_null() {
                         return Err("an error-log packet could not be allocated");
@@ -331,7 +348,7 @@ fn error_log() -> Result<u32, &'static str> {
                     (*packet).UniqueErrorValue = u32::from(size);
                     (*packet).MajorFunctionCode = IRP_MJ_READ;
                     packet.cast::<u8>().add(usize::from(size) - 1).write(0xEE);
-                    errlog::IoWriteErrorLogEntry(packet.cast());
+                    crate::io::exports::IoWriteErrorLogEntry(packet.cast());
                     if !zeroed || !held || !described {
                         return Err(
                             "an error-log packet is not zeroed, or does not hold its device",
@@ -342,7 +359,8 @@ fn error_log() -> Result<u32, &'static str> {
                     }
                 }
                 // For a driver object: no device is named.
-                let packet = errlog::IoAllocateErrorLogEntry(driver_object.cast(), 0x30);
+                let packet =
+                    crate::io::exports::IoAllocateErrorLogEntry(driver_object.cast(), 0x30);
                 if packet.is_null() {
                     return Err("an error-log packet could not be allocated for a driver object");
                 }
@@ -350,7 +368,7 @@ fn error_log() -> Result<u32, &'static str> {
                 let named = (*header).DeviceObject.is_null()
                     && (*header).DriverObject == driver_object
                     && counts() == (before.0, before.1 + 1);
-                errlog::IoWriteErrorLogEntry(packet);
+                crate::io::exports::IoWriteErrorLogEntry(packet);
                 if !named || counts() != before || pool::usage().blocks != blocks {
                     return Err("a driver object's error-log packet does not hold it alone");
                 }
@@ -358,7 +376,7 @@ fn error_log() -> Result<u32, &'static str> {
             })()
         };
         // SAFETY: nothing holds the device any more.
-        unsafe { crate::io::device::IoDeleteDevice(device) };
+        unsafe { crate::io::exports::IoDeleteDevice(device) };
         result
     })();
     // SAFETY: its device is gone.

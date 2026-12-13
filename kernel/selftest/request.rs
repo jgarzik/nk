@@ -10,7 +10,7 @@
 //! the test as a driver above it would send them.
 
 use super::stack::{self, ECHO, HOLD, PDO, PEND, PENDED_OFFSET, Stack};
-use crate::io::{build, device, irp, mdl};
+use crate::io::{irp, mdl};
 use crate::kcore::{irql, wait};
 use crate::memory::pool;
 use crate::object::object::{self, ObRef};
@@ -92,7 +92,7 @@ impl Sender {
     ) -> Result<(NTSTATUS, usize, bool), &'static str> {
         // SAFETY: per the contract.
         unsafe {
-            let status = irp::IofCallDriver(top, request);
+            let status = crate::io::exports::IofCallDriver(top, request);
             let pended = status == STATUS_PENDING;
             if pended {
                 wait::wait(Some((&raw mut self.event).cast()), None);
@@ -132,7 +132,10 @@ impl Top {
         // SAFETY: a live device of the test's; the reference is the
         // caller's.
         Self(unsafe {
-            ObRef::adopt(device::IoGetAttachedDeviceReference(stack.devices[PDO as usize]).cast())
+            ObRef::adopt(
+                crate::io::exports::IoGetAttachedDeviceReference(stack.devices[PDO as usize])
+                    .cast(),
+            )
         })
     }
 
@@ -169,7 +172,7 @@ fn synchronous_fsd() -> Result<u32, &'static str> {
             // SAFETY: the buffer, the offset, the event and the status
             // block outlive the request, which is waited for here.
             unsafe {
-                let request = build::IoBuildSynchronousFsdRequest(
+                let request = crate::io::exports::IoBuildSynchronousFsdRequest(
                     u32::from(IRP_MJ_READ),
                     top.device(),
                     data.as_mut_ptr().cast(),
@@ -205,7 +208,7 @@ fn synchronous_fsd() -> Result<u32, &'static str> {
                 }
                 // The same bytes, written.
                 let (event, block) = sender.arm();
-                let request = build::IoBuildSynchronousFsdRequest(
+                let request = crate::io::exports::IoBuildSynchronousFsdRequest(
                     u32::from(IRP_MJ_WRITE),
                     top.device(),
                     data.as_mut_ptr().cast(),
@@ -241,7 +244,7 @@ fn synchronous_fsd() -> Result<u32, &'static str> {
     let (event, block) = sender.arm();
     // SAFETY: as above.
     unsafe {
-        let request = build::IoBuildSynchronousFsdRequest(
+        let request = crate::io::exports::IoBuildSynchronousFsdRequest(
             u32::from(IRP_MJ_PNP),
             top.device(),
             unused.as_mut_ptr().cast(),
@@ -300,7 +303,7 @@ fn device_control() -> Result<u32, &'static str> {
                 // SAFETY: the buffers, the event and the status block
                 // outlive the request, which is waited for here.
                 unsafe {
-                    let request = build::IoBuildDeviceIoControlRequest(
+                    let request = crate::io::exports::IoBuildDeviceIoControlRequest(
                         ctl_code(0x22, function, method, 0),
                         top.device(),
                         input.as_mut_ptr().cast(),
@@ -338,7 +341,7 @@ fn device_control() -> Result<u32, &'static str> {
     let (event, block) = sender.arm();
     // SAFETY: as above.
     unsafe {
-        let request = build::IoBuildDeviceIoControlRequest(
+        let request = crate::io::exports::IoBuildDeviceIoControlRequest(
             ctl_code(0x22, ECHO, METHOD_BUFFERED, 0),
             top.device(),
             core::ptr::null_mut(),
@@ -416,14 +419,14 @@ fn synchronous_call() -> Result<u32, &'static str> {
     // SAFETY: the test's own IRPs, sent to a stack of the test's and
     // freed when they have come back.
     unsafe {
-        let request = irp::IoAllocateIrp((*top.device()).StackSize, 0);
+        let request = crate::io::exports::IoAllocateIrp((*top.device()).StackSize, 0);
         if request.is_null() {
             return Err("no memory for an IRP");
         }
         let result = (|| {
             for function in [PEND, ECHO, PEND] {
                 own_control(request, function, &mut buffer);
-                let status = build::IoSynchronousCallDriver(top.device(), request);
+                let status = crate::io::exports::IoSynchronousCallDriver(top.device(), request);
                 if status != STATUS_SUCCESS || !came_back(request, &buffer) {
                     return Err("an IRP sent synchronously did not come back to its sender");
                 }
@@ -452,7 +455,7 @@ fn synchronous_call() -> Result<u32, &'static str> {
                 sent += 1;
                 // Used again: as new, but for the status given.
                 (*request).Cancel.store(1, Ordering::Release);
-                irp::IoReuseIrp(request, STATUS_NOT_SUPPORTED);
+                crate::io::exports::IoReuseIrp(request, STATUS_NOT_SUPPORTED);
                 if (*request).IoStatus.Status != STATUS_NOT_SUPPORTED
                     || (*request).IoStatus.Information != 0
                     || (*request).Cancel.load(Ordering::Acquire) != 0
@@ -473,7 +476,7 @@ fn synchronous_call() -> Result<u32, &'static str> {
             }
             Ok(())
         })();
-        irp::IoFreeIrp(request);
+        crate::io::exports::IoFreeIrp(request);
         result?;
 
         // An IRP in the driver's own memory, which held something else.
@@ -483,7 +486,7 @@ fn synchronous_call() -> Result<u32, &'static str> {
             return Err("no memory for an IRP of the driver's own");
         }
         core::ptr::write_bytes(own.cast::<u8>(), 0xA5, size);
-        irp::IoInitializeIrp(own, size as u16, 3);
+        crate::io::exports::IoInitializeIrp(own, size as u16, 3);
         let laid_out = (*own).Type == IO_TYPE_IRP
             && usize::from((*own).Size) == size
             && (*own).StackCount == 3
@@ -496,7 +499,7 @@ fn synchronous_call() -> Result<u32, &'static str> {
                 .all(|byte| *byte == 0);
         let result = if laid_out {
             own_control(own, PEND, &mut buffer);
-            let status = build::IoSynchronousCallDriver(top.device(), own);
+            let status = crate::io::exports::IoSynchronousCallDriver(top.device(), own);
             if status == STATUS_SUCCESS && came_back(own, &buffer) {
                 Ok(sent + 1)
             } else {
@@ -516,11 +519,11 @@ fn synchronous_call() -> Result<u32, &'static str> {
             return Err("no memory for NK IRP shrink test");
         }
         let (_, small_size) = irp_size(3);
-        irp::IoInitializeIrp(nk_irp, small_size as u16, 3);
+        crate::io::exports::IoInitializeIrp(nk_irp, small_size as u16, 3);
         own_control(nk_irp, PEND, &mut buffer);
-        let status = build::IoSynchronousCallDriver(top.device(), nk_irp);
+        let status = crate::io::exports::IoSynchronousCallDriver(top.device(), nk_irp);
         let ok_shrink = status == STATUS_SUCCESS && came_back(nk_irp, &buffer);
-        irp::IoFreeIrp(nk_irp);
+        crate::io::exports::IoFreeIrp(nk_irp);
         if !ok_shrink {
             return Err("shrunk NK IRP via IoInitializeIrp did not complete cleanly");
         }
@@ -542,9 +545,9 @@ fn cancel_built() -> Result<u32, &'static str> {
     let mut old = 0xFF;
     // SAFETY: room for the IRQL; released at once.
     let held_at = unsafe {
-        irp::IoAcquireCancelSpinLock(&raw mut old);
+        crate::io::exports::IoAcquireCancelSpinLock(&raw mut old);
         let held_at = irql::current();
-        irp::IoReleaseCancelSpinLock(old);
+        crate::io::exports::IoReleaseCancelSpinLock(old);
         held_at
     };
     if old != irql::PASSIVE_LEVEL
@@ -558,7 +561,7 @@ fn cancel_built() -> Result<u32, &'static str> {
     // request, which is waited for here; it is cancelled while the bus
     // driver holds it.
     unsafe {
-        let request = build::IoBuildDeviceIoControlRequest(
+        let request = crate::io::exports::IoBuildDeviceIoControlRequest(
             ctl_code(0x22, HOLD, METHOD_BUFFERED, 0),
             top.device(),
             data.as_mut_ptr().cast(),
@@ -572,13 +575,13 @@ fn cancel_built() -> Result<u32, &'static str> {
         if request.is_null() {
             return Err("a control request could not be built");
         }
-        if irp::IofCallDriver(top.device(), request) != STATUS_PENDING {
+        if crate::io::exports::IofCallDriver(top.device(), request) != STATUS_PENDING {
             return Err("the bus driver did not hold the request");
         }
         if wait::read_state_event_raw(event) != 0 {
             return Err("a held request's event is set");
         }
-        if irp::IoCancelIrp(request) == 0 {
+        if crate::io::exports::IoCancelIrp(request) == 0 {
             return Err("IoCancelIrp found no cancel routine on a held request");
         }
         wait::wait(Some(event.cast()), None);
@@ -599,7 +602,7 @@ fn cancel_built() -> Result<u32, &'static str> {
 /// `IoSetMasterIrpStatus` folds the parts' statuses into the master
 /// request's. Returns the steps checked.
 fn master_status() -> Result<u32, &'static str> {
-    let master = irp::IoAllocateIrp(1, 0);
+    let master = crate::io::exports::IoAllocateIrp(1, 0);
     if master.is_null() {
         return Err("no memory for an IRP");
     }
@@ -615,10 +618,10 @@ fn master_status() -> Result<u32, &'static str> {
     // SAFETY: the test's own IRP.
     unsafe {
         let wrong = steps.iter().any(|(part, then)| {
-            build::IoSetMasterIrpStatus(master, *part);
+            crate::io::exports::IoSetMasterIrpStatus(master, *part);
             (*master).IoStatus.Status != *then
         });
-        irp::IoFreeIrp(master);
+        crate::io::exports::IoFreeIrp(master);
         if wrong {
             return Err("a part's status was not folded into the master's as Windows folds it");
         }
@@ -651,7 +654,7 @@ fn power() -> Result<u32, &'static str> {
     // SAFETY: the test's own IRP, sent to a stack of the test's and
     // kept by its completion routine.
     unsafe {
-        let request = irp::IoAllocateIrp((*top.device()).StackSize, 0);
+        let request = crate::io::exports::IoAllocateIrp((*top.device()).StackSize, 0);
         if request.is_null() {
             return Err("no memory for an IRP");
         }
@@ -666,13 +669,13 @@ fn power() -> Result<u32, &'static str> {
         (*location).CompletionRoutine = crate::kcore::seh::DriverFn::some(keep);
         (*location).Control = SL_INVOKE_ON_SUCCESS | SL_INVOKE_ON_ERROR | SL_INVOKE_ON_CANCEL;
         stack::clear_log();
-        let status = irp::PoCallDriver(top.device(), request);
+        let status = crate::io::exports::PoCallDriver(top.device(), request);
         let before = core::slice::from_raw_parts(request.cast::<u8>(), size_of::<IRP>()).to_vec();
-        irp::PoStartNextPowerIrp(request);
+        crate::io::exports::PoStartNextPowerIrp(request);
         let after = core::slice::from_raw_parts(request.cast::<u8>(), size_of::<IRP>());
         let unchanged = before == after;
         let completed = (*request).IoStatus.Status;
-        irp::IoFreeIrp(request);
+        crate::io::exports::IoFreeIrp(request);
         if status != STATUS_SUCCESS || completed != STATUS_SUCCESS {
             return Err("a power request did not go down the stack and come back");
         }
@@ -702,8 +705,10 @@ fn partial_mdl_test() -> Result<u32, &'static str> {
     let result = unsafe {
         let va = block.add(0x123);
         core::ptr::write_bytes(va, 0, LEN);
-        let source = mdl::IoAllocateMdl(va.cast(), LEN as u32, 0, 0, core::ptr::null_mut());
-        let part = mdl::IoAllocateMdl(va.cast(), LEN as u32, 0, 0, core::ptr::null_mut());
+        let source =
+            crate::io::exports::IoAllocateMdl(va.cast(), LEN as u32, 0, 0, core::ptr::null_mut());
+        let part =
+            crate::io::exports::IoAllocateMdl(va.cast(), LEN as u32, 0, 0, core::ptr::null_mut());
         let result = (|| {
             if source.is_null() || part.is_null() {
                 return Err("no memory for an MDL");
@@ -716,7 +721,7 @@ fn partial_mdl_test() -> Result<u32, &'static str> {
             .map_err(|_| "a pool buffer could not be locked")?;
             // A part in the middle, mapped on its own.
             let at = va.add(0x1010);
-            mdl::IoBuildPartialMdl(source, part, at.cast(), 0x900);
+            crate::io::exports::IoBuildPartialMdl(source, part, at.cast(), 0x900);
             let flags = (*part).MdlFlags;
             if flags & MDL_PARTIAL == 0
                 || flags & (MDL_PAGES_LOCKED | MDL_MAPPED_TO_SYSTEM_VA) != 0
@@ -746,13 +751,13 @@ fn partial_mdl_test() -> Result<u32, &'static str> {
             // pieces of a transfer: the part's own mapping is taken
             // down, and the MDL is as it was before it was mapped; it
             // then describes another part, mapped again.
-            mdl::MmUnmapLockedPages(view.cast(), part);
+            crate::io::exports::MmUnmapLockedPages(view.cast(), part);
             if (*part).MdlFlags & (MDL_MAPPED_TO_SYSTEM_VA | MDL_PARTIAL_HAS_BEEN_MAPPED) != 0
                 || !(*part).MappedSystemVa.is_null()
             {
                 return Err("an unmapped partial MDL still says it has a mapping of its own");
             }
-            mdl::IoBuildPartialMdl(source, part, va.add(0x400).cast(), 0x1000);
+            crate::io::exports::IoBuildPartialMdl(source, part, va.add(0x400).cast(), 0x1000);
             let second = stack::mapped(part);
             if second.is_null() || second.read() != va.add(0x400).read() {
                 return Err("a partial MDL could not be used for a second part");
@@ -761,27 +766,39 @@ fn partial_mdl_test() -> Result<u32, &'static str> {
             if second.read() != 0x33 {
                 return Err("a reused partial MDL does not map the part it names");
             }
-            mdl::MmUnmapLockedPages(second.cast(), part);
+            crate::io::exports::MmUnmapLockedPages(second.cast(), part);
             // `IoFreeMdl` prepares the MDL for reuse too: freed mapped
             // or unmapped, and made again, it has no mapping left.
-            mdl::IoFreeMdl(part);
-            let part = mdl::IoAllocateMdl(va.cast(), LEN as u32, 0, 0, core::ptr::null_mut());
+            crate::io::exports::IoFreeMdl(part);
+            let part = crate::io::exports::IoAllocateMdl(
+                va.cast(),
+                LEN as u32,
+                0,
+                0,
+                core::ptr::null_mut(),
+            );
             if part.is_null() {
                 return Err("no memory for an MDL");
             }
-            mdl::IoBuildPartialMdl(source, part, at.cast(), 0x900);
+            crate::io::exports::IoBuildPartialMdl(source, part, at.cast(), 0x900);
             if stack::mapped(part).is_null() {
                 return Err("a partial MDL was not mapped");
             }
-            mdl::IoFreeMdl(part);
-            let part = mdl::IoAllocateMdl(va.cast(), LEN as u32, 0, 0, core::ptr::null_mut());
+            crate::io::exports::IoFreeMdl(part);
+            let part = crate::io::exports::IoAllocateMdl(
+                va.cast(),
+                LEN as u32,
+                0,
+                0,
+                core::ptr::null_mut(),
+            );
             if part.is_null() {
                 return Err("no memory for an MDL");
             }
             // A part of a mapped buffer, to its end: it shares the
             // source's mapping.
             let whole = stack::mapped(source);
-            mdl::IoBuildPartialMdl(source, part, va.add(0x2000).cast(), 0);
+            crate::io::exports::IoBuildPartialMdl(source, part, va.add(0x2000).cast(), 0);
             let shares = (*part).MdlFlags & MDL_MAPPED_TO_SYSTEM_VA != 0
                 && (*part).MdlFlags & MDL_PARTIAL_HAS_BEEN_MAPPED == 0
                 && (*part).MappedSystemVa.cast::<u8>() == whole.add(0x2000)
@@ -789,7 +806,7 @@ fn partial_mdl_test() -> Result<u32, &'static str> {
                 && (*part).ByteCount as usize == LEN - 0x2000;
             va.add(0x2001).write(0x77);
             let same = whole.add(0x2001).read() == 0x77;
-            mdl::IoFreeMdl(part);
+            crate::io::exports::IoFreeMdl(part);
             if !shares || !same {
                 return Err("a part of a mapped buffer does not share its mapping");
             }
@@ -797,14 +814,20 @@ fn partial_mdl_test() -> Result<u32, &'static str> {
             // boundary: it maps no page, and taking that mapping down
             // gives back what mapping it took.
             let end = (va.addr() + 0x1000) & !0xFFF;
-            let short = mdl::IoAllocateMdl(
+            let short = crate::io::exports::IoAllocateMdl(
                 va.cast(),
                 (end - va.addr()) as u32,
                 0,
                 0,
                 core::ptr::null_mut(),
             );
-            let part = mdl::IoAllocateMdl(va.cast(), LEN as u32, 0, 0, core::ptr::null_mut());
+            let part = crate::io::exports::IoAllocateMdl(
+                va.cast(),
+                LEN as u32,
+                0,
+                0,
+                core::ptr::null_mut(),
+            );
             if short.is_null() || part.is_null() {
                 return Err("no memory for an MDL");
             }
@@ -815,7 +838,7 @@ fn partial_mdl_test() -> Result<u32, &'static str> {
                     IO_WRITE_ACCESS,
                 )
                 .map_err(|_| "a pool buffer could not be locked")?;
-                mdl::IoBuildPartialMdl(
+                crate::io::exports::IoBuildPartialMdl(
                     short,
                     part,
                     core::ptr::with_exposed_provenance_mut::<c_void>(end),
@@ -828,22 +851,22 @@ fn partial_mdl_test() -> Result<u32, &'static str> {
                 if view.is_null() {
                     return Err("an empty partial MDL was not mapped");
                 }
-                mdl::MmUnmapLockedPages(view.cast(), part);
+                crate::io::exports::MmUnmapLockedPages(view.cast(), part);
                 Ok(())
             })();
-            mdl::IoFreeMdl(part);
+            crate::io::exports::IoFreeMdl(part);
             if (*short).MdlFlags & MDL_PAGES_LOCKED != 0 {
-                mdl::MmUnlockPages(short);
+                crate::io::exports::MmUnlockPages(short);
             }
-            mdl::IoFreeMdl(short);
+            crate::io::exports::IoFreeMdl(short);
             empty?;
             Ok(10)
         })();
         if !source.is_null() {
             if (*source).MdlFlags & MDL_PAGES_LOCKED != 0 {
-                mdl::MmUnlockPages(source);
+                crate::io::exports::MmUnlockPages(source);
             }
-            mdl::IoFreeMdl(source);
+            crate::io::exports::IoFreeMdl(source);
         }
         result
     };
@@ -876,7 +899,8 @@ fn reference_by_pointer() -> Result<u32, &'static str> {
         // given back.
         unsafe {
             let before = object::reference(object.cast());
-            let status = object::ObReferenceObjectByPointer(object, 0, wanted, mode);
+            let status =
+                crate::object::exports::ObReferenceObjectByPointer(object, 0, wanted, mode);
             let after = object::dereference(object.cast());
             let taken = after - (before - 1);
             if status == STATUS_SUCCESS {

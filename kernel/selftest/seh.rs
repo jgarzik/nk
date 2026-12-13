@@ -6,7 +6,7 @@
 //! a DPC routine), and end at the base of the thread's stack.
 
 use crate::arch;
-use crate::kcore::dpc::{KeInitializeDpc, KeInsertQueueDpc};
+use crate::kcore::exports::{KeInitializeDpc, KeInsertQueueDpc};
 use crate::kcore::unwind::{Frame, WalkError, walk};
 use crate::kcore::{interrupt, irql, thread};
 use crate::memory::stack::StackBounds;

@@ -2,7 +2,7 @@
 //! remove locks, the version report, looking a routine up by name, and
 //! pool with quota.
 
-use crate::io::remlock::*;
+use crate::io::exports::*;
 use crate::kcore::{thread, time, wait};
 use crate::memory::pool;
 use crate::test::{Group, Report, Slot};
@@ -104,7 +104,7 @@ fn version() -> Result<(), &'static str> {
         // SAFETY: a local buffer of the larger structure's size.
         let (status, version) = unsafe {
             (&raw mut (*info).dwOSVersionInfoSize).write_unaligned(size as u32);
-            let status = crate::rtl::RtlGetVersion(info);
+            let status = crate::rtl::exports::RtlGetVersion(info);
             (
                 status,
                 [
@@ -136,7 +136,7 @@ fn version() -> Result<(), &'static str> {
 /// is smaller than the driver's device count, Windows copies and references as
 /// many entries as fit before returning `STATUS_BUFFER_TOO_SMALL`.
 fn enumerate_device_object_list_partial() -> Result<(), &'static str> {
-    use crate::io::{device, driver};
+    use crate::io::driver;
     use nk_ntabi::io::DEVICE_OBJECT;
     use nk_ntabi::status::STATUS_BUFFER_TOO_SMALL;
 
@@ -147,14 +147,16 @@ fn enumerate_device_object_list_partial() -> Result<(), &'static str> {
     let mut d2: *mut DEVICE_OBJECT = core::ptr::null_mut();
     // SAFETY: live builtin driver object, output pointers writable.
     let res = unsafe {
-        let s1 = device::IoCreateDevice(drv, 0, core::ptr::null(), 0x22, 0, 0, &raw mut d1);
-        let s2 = device::IoCreateDevice(drv, 0, core::ptr::null(), 0x22, 0, 0, &raw mut d2);
+        let s1 =
+            crate::io::exports::IoCreateDevice(drv, 0, core::ptr::null(), 0x22, 0, 0, &raw mut d1);
+        let s2 =
+            crate::io::exports::IoCreateDevice(drv, 0, core::ptr::null(), 0x22, 0, 0, &raw mut d2);
         let check = if s1 != STATUS_SUCCESS || s2 != STATUS_SUCCESS {
             Err("could not create devices for IoEnumerateDeviceObjectList test")
         } else {
             let mut slot = [core::ptr::null_mut::<DEVICE_OBJECT>(); 1];
             let mut actual = 0u32;
-            let st = device::IoEnumerateDeviceObjectList(
+            let st = crate::io::exports::IoEnumerateDeviceObjectList(
                 drv,
                 slot.as_mut_ptr(),
                 size_of::<*mut DEVICE_OBJECT>() as u32,
@@ -173,10 +175,10 @@ fn enumerate_device_object_list_partial() -> Result<(), &'static str> {
             }
         };
         if !d1.is_null() {
-            device::IoDeleteDevice(d1);
+            crate::io::exports::IoDeleteDevice(d1);
         }
         if !d2.is_null() {
-            device::IoDeleteDevice(d2);
+            crate::io::exports::IoDeleteDevice(d2);
         }
         check
     };
@@ -192,7 +194,7 @@ fn enumerate_device_object_list_partial() -> Result<(), &'static str> {
 /// bypassed when `VER_MAJORVERSION` is strictly greater, while hierarchical
 /// short-circuiting still applies to minor and service-pack numbers.
 fn verify_version_info() -> Result<(), &'static str> {
-    use crate::rtl::{RtlVerifyVersionInfo, VerSetConditionMask};
+    use crate::rtl::exports::{RtlVerifyVersionInfo, VerSetConditionMask};
     use nk_ntabi::status::STATUS_REVISION_MISMATCH;
     const VER_MINORVERSION: u32 = 0x01;
     const VER_MAJORVERSION: u32 = 0x02;
@@ -366,14 +368,16 @@ fn routine_address() -> Result<(), &'static str> {
 /// Pool with quota is pool: allocated, usable, freed.
 fn pool_quota() -> Result<(), &'static str> {
     let before = pool::usage().blocks;
-    let block = pool::ExAllocatePoolWithQuotaTag(8, 100, u32::from_le_bytes(*b"Test")).cast::<u8>();
+    let block =
+        crate::memory::exports::ExAllocatePoolWithQuotaTag(8, 100, u32::from_le_bytes(*b"Test"))
+            .cast::<u8>();
     if block.is_null() || pool::usage().blocks != before + 1 {
         return Err("a quota allocation did not allocate one block");
     }
     // SAFETY: a fresh block of 100 bytes, freed once.
     unsafe {
         block.write_bytes(0xA5, 100);
-        pool::ExFreePoolWithTag(block.cast(), 0);
+        crate::memory::exports::ExFreePoolWithTag(block.cast(), 0);
     }
     if pool::usage().blocks != before {
         return Err("a quota allocation was not freed");
@@ -389,7 +393,7 @@ fn wide(text: &str) -> alloc::vec::Vec<u16> {
 /// Formatted output through the entry points drivers call, with enough
 /// arguments that some travel in registers and some on the stack.
 fn printf() -> Result<(), &'static str> {
-    use crate::rtl::print::{nk_variadic__snwprintf, nk_variadic_DbgPrint};
+    use crate::rtl::exports::{nk_variadic__snwprintf, nk_variadic_DbgPrint};
     let guid = wide("{%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}");
     let expected = wide("{4D36E96C-E325-11CE-BFC1-08002BE10318}");
     let mut buffer = [0xEEEEu16; 48];
@@ -468,7 +472,7 @@ fn printf() -> Result<(), &'static str> {
 
 /// The C-runtime string routines, and freeing a counted string.
 fn strings() -> Result<(), &'static str> {
-    use crate::rtl::print::{_wcsnicmp, RtlFreeUnicodeString, wcschr};
+    use crate::rtl::exports::{_wcsnicmp, RtlFreeUnicodeString, wcschr};
     let text = wide("Class\\{GUID}");
     // SAFETY: NUL-terminated locals throughout.
     unsafe {
@@ -489,7 +493,8 @@ fn strings() -> Result<(), &'static str> {
             return Err("_wcsnicmp compared wrongly");
         }
         let before = pool::usage().blocks;
-        let buffer = pool::ExAllocatePoolWithTag(0, 32, u32::from_le_bytes(*b"Test"));
+        let buffer =
+            crate::memory::exports::ExAllocatePoolWithTag(0, 32, u32::from_le_bytes(*b"Test"));
         let mut counted = UNICODE_STRING {
             Length: 8,
             MaximumLength: 32,

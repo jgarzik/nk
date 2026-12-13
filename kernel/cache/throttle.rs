@@ -12,21 +12,19 @@
 //! memory for the write are not built: a writer over the threshold waits
 //! for the lazy writer.
 
-use super::DIRTY;
-use super::lazy::{schedule_scan, threshold};
-use crate::kcore::seh::{self, Guard};
-use crate::kcore::wait;
-use crate::memory::PAGE_SIZE;
-use core::ffi::c_void;
-use core::mem::MaybeUninit;
-use nk_ntabi::io::FILE_OBJECT;
+pub(super) use super::DIRTY;
+pub(super) use super::lazy::{schedule_scan, threshold};
+pub(super) use crate::kcore::seh::{self, Guard};
+pub(super) use crate::kcore::wait;
+pub(super) use crate::memory::PAGE_SIZE;
+pub(super) use core::mem::MaybeUninit;
 use nk_ntabi::ke::KEVENT;
 
-const TAG_DEFERRED: u32 = u32::from_le_bytes(*b"CcDw");
+pub(super) const TAG_DEFERRED: u32 = u32::from_le_bytes(*b"CcDw");
 
 /// What a deferred write is waiting to do.
 #[derive(Clone, Copy)]
-enum Then {
+pub(super) enum Then {
     Signal(*mut KEVENT),
     Post {
         routine: usize,
@@ -37,11 +35,11 @@ enum Then {
 
 /// A deferred write (`_DEFERRED_WRITE`).
 pub(crate) struct Deferred {
-    next: *mut Deferred,
-    pages: u64,
-    then: Then,
+    pub(super) next: *mut Deferred,
+    pub(super) pages: u64,
+    pub(super) then: Then,
     /// From the pool (else on a waiter's stack).
-    pooled: bool,
+    pub(super) pooled: bool,
 }
 
 /// The queue of deferred writes, under [`DIRTY`].
@@ -62,7 +60,7 @@ impl Queue {
     /// `d` points to a live `Deferred` (either stack-pinned until unlinked/signalled
     /// or uniquely owned pool memory) that stays valid until popped by
     /// [`post_deferred`] or removed by [`Self::remove`].
-    unsafe fn insert(&mut self, d: *mut Deferred, first: bool) {
+    pub(super) unsafe fn insert(&mut self, d: *mut Deferred, first: bool) {
         if first || self.head.is_null() {
             // SAFETY: `d` is a live caller-owned `Deferred` being linked at head under `DIRTY`.
             unsafe { (*d).next = self.head };
@@ -110,7 +108,7 @@ impl Queue {
 unsafe impl Send for Queue {}
 
 /// The pages of a write of `bytes`.
-fn pages(bytes: u32) -> u64 {
+pub(super) fn pages(bytes: u32) -> u64 {
     u64::from(bytes).div_ceil(PAGE_SIZE as u64)
 }
 
@@ -258,62 +256,4 @@ pub(crate) fn can_i_write(bytes: u32, wait_for_it: bool, retrying: bool) -> bool
         },
     );
     true
-}
-
-/// # Safety
-/// `file` is a live file object. With `wait`, at `PASSIVE_LEVEL`.
-#[deprecated(note = "NT export shim; interior code must call `cache::throttle::can_i_write`")]
-pub(crate) unsafe extern "C" fn CcCanIWrite(
-    _file: *mut FILE_OBJECT,
-    bytes: u32,
-    wait_for_it: u8,
-    retrying: u8,
-) -> u8 {
-    u8::from(can_i_write(bytes, wait_for_it != 0, retrying != 0))
-}
-
-/// [`CcDeferWrite`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ccdeferwrite):
-/// have `post(context1, context2)` called once a write of `bytes` may go
-/// ahead: at once if it may now, or if the queue's entry cannot be had.
-///
-/// # Safety
-/// `post` is the file system's routine, callable at `PASSIVE_LEVEL` with
-/// the contexts.
-pub(crate) unsafe extern "C" fn CcDeferWrite(
-    _file: *mut FILE_OBJECT,
-    post: usize,
-    context1: *mut c_void,
-    context2: *mut c_void,
-    bytes: u32,
-    retrying: u8,
-) {
-    let then = Then::Post {
-        routine: post,
-        context1: context1.addr(),
-        context2: context2.addr(),
-    };
-    let e = super::alloc_in_pool(
-        Deferred {
-            next: core::ptr::null_mut(),
-            pages: pages(bytes),
-            then,
-            pooled: true,
-        },
-        TAG_DEFERRED,
-    );
-    if e.is_null() {
-        // SAFETY: per the contract.
-        unsafe {
-            seh::call(
-                post,
-                [context1.addr(), context2.addr(), 0, 0],
-                &Guard::Nothing,
-            )
-        };
-        return;
-    }
-    // SAFETY: `e` is a uniquely owned pool-allocated `Deferred` handed to the queue.
-    unsafe { DIRTY.lock().deferred.insert(e, retrying != 0) };
-    post_deferred();
-    schedule_scan();
 }

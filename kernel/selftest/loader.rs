@@ -381,7 +381,7 @@ fn unload_with_open_file() -> Result<(), &'static str> {
     STALE_REINIT_CALLED.store(0, Ordering::Release);
     // SAFETY: `drv` is a live loaded `DRIVER_OBJECT`.
     unsafe {
-        driver::IoRegisterDriverReinitialization(
+        crate::io::exports::IoRegisterDriverReinitialization(
             drv,
             stale_reinit_routine as *const () as usize,
             0,

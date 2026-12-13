@@ -370,7 +370,7 @@ impl Runner {
         // SAFETY: the handle is written to this stack; the routine takes an
         // `Errand`, which stays allocated until the thread has ended.
         let status = unsafe {
-            crate::process::PsCreateSystemThread(
+            crate::process::exports::PsCreateSystemThread(
                 &raw mut thread,
                 0x001F_FFFF,
                 null_mut(),
@@ -560,7 +560,7 @@ fn receive_empty() -> Result<(), &'static str> {
     };
     // SAFETY: `cb_obj` and `cb_oa` live on this stack.
     let st = unsafe {
-        crate::executive::callback::ExCreateCallback(&raw mut cb_obj, &raw const cb_oa, 1, 1)
+        crate::executive::exports::ExCreateCallback(&raw mut cb_obj, &raw const cb_oa, 1, 1)
     };
     expect("ExCreateCallback", st, STATUS_SUCCESS)?;
     let reg = ALPC_REGISTER_CALLBACK {
@@ -577,7 +577,7 @@ fn receive_empty() -> Result<(), &'static str> {
         )
     };
     // SAFETY: `cb_obj` holds the creation reference from `ExCreateCallback`.
-    let _ = unsafe { crate::object::object::ObfDereferenceObject(cb_obj.cast()) };
+    let _ = unsafe { crate::object::exports::ObfDereferenceObject(cb_obj.cast()) };
     expect("AlpcRegisterCallbackInformation", st, STATUS_SUCCESS)?;
 
     let t0 = crate::kcore::time::interrupt_time();

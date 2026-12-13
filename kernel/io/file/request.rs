@@ -58,7 +58,7 @@ impl Pending {
     /// Wait for the request to complete, returning `Err(IoError::NotCompleted)`
     /// ONLY to [`super::parse`] so it can immediately bugcheck with the create
     /// routine's name (never returning to a caller with borrowed buffers).
-    pub(super) fn wait_for_create(self) -> Result<IoResult, IoError> {
+    pub(in crate::io) fn wait_for_create(self) -> Result<IoResult, IoError> {
         self.wait_inner(true)
     }
 
@@ -121,7 +121,7 @@ impl Pending {
 /// `file` must be a live `FILE_OBJECT`; `irp` must be a fresh IRP from
 /// [`request`] whose next stack location is set up. Whatever buffers it names
 /// stay valid until the returned request has been waited for.
-pub(super) unsafe fn start(
+pub(in crate::io) unsafe fn start(
     file: *mut FILE_OBJECT,
     irp: irp::FreshIrp,
     mode: PreviousMode,
@@ -173,7 +173,7 @@ unsafe fn start_with_iosb(
 ///
 /// # Safety
 /// As [`start`].
-pub(super) unsafe fn submit(
+pub(in crate::io) unsafe fn submit(
     file: *mut FILE_OBJECT,
     irp: irp::FreshIrp,
 ) -> Result<IoResult, IoError> {
@@ -189,7 +189,7 @@ pub(super) unsafe fn submit(
 ///
 /// # Safety
 /// `file` must be a live file object.
-pub(super) unsafe fn request(
+pub(in crate::io) unsafe fn request(
     file: *mut FILE_OBJECT,
     major: u8,
     parameters: [u64; 4],
@@ -220,7 +220,7 @@ pub(super) unsafe fn request(
 /// `build` sets up the fresh IRP it is given for the file's device;
 /// whatever buffers it names stay valid until the returned request has
 /// been waited for.
-pub(super) unsafe fn send(
+pub(in crate::io) unsafe fn send(
     handle: u64,
     major: u8,
     parameters: impl FnOnce(*mut FILE_OBJECT) -> [u64; 4],
@@ -237,7 +237,7 @@ pub(super) unsafe fn send(
 ///
 /// # Safety
 /// `file` is a live `FILE_OBJECT` with one caller-owned reference consumed here.
-pub(super) unsafe fn send_referenced(
+pub(in crate::io) unsafe fn send_referenced(
     file: *mut FILE_OBJECT,
     granted: u32,
     major: u8,
@@ -430,7 +430,7 @@ unsafe fn send_async_referenced_ex(
 /// comes back as: its status, as a system service returns it. So does
 /// one made through a handle that names no file or was not granted the
 /// access the request needs.
-pub(super) fn refused(result: Result<IoResult, IoError>) -> Result<IoResult, IoError> {
+pub(in crate::io) fn refused(result: Result<IoResult, IoError>) -> Result<IoResult, IoError> {
     match result {
         Err(IoError::Refused(status) | IoError::Handle(status)) => Ok(IoResult {
             status,
@@ -618,7 +618,7 @@ pub(crate) unsafe fn transfer_referenced_async(
 }
 
 /// Read up to `buffer.len()` bytes at byte `offset` of a kernel-owned file.
-pub(super) fn read_at_kernel(
+pub(in crate::io) fn read_at_kernel(
     handle: u64,
     offset: i64,
     buffer: &mut [u8],
@@ -633,7 +633,7 @@ pub(super) fn read_at_kernel(
 }
 
 /// Write `buffer` at byte `offset` of a kernel-owned file.
-pub(super) fn write_at_kernel(
+pub(in crate::io) fn write_at_kernel(
     handle: u64,
     offset: i64,
     buffer: &[u8],
@@ -648,7 +648,7 @@ pub(super) fn write_at_kernel(
 }
 
 /// Flush buffered writes on a kernel-owned file (`IRP_MJ_FLUSH_BUFFERS`).
-pub(super) fn flush_kernel(handle: u64) -> Result<IoResult, IoError> {
+pub(in crate::io) fn flush_kernel(handle: u64) -> Result<IoResult, IoError> {
     super::with_kernel_rq(|rq| flush_as(handle, rq))
 }
 
@@ -1333,7 +1333,7 @@ pub(crate) fn lock_control_as(
 ///
 /// # Safety
 /// `irp` is fresh; for `KERNEL_MODE`, `input` is valid kernel memory.
-pub(super) unsafe fn system_buffer_as(
+pub(in crate::io) unsafe fn system_buffer_as(
     irp: &irp::FreshIrp,
     input: Buffer,
     room: usize,
@@ -1369,7 +1369,7 @@ pub(super) unsafe fn system_buffer_as(
 /// # Safety
 /// `irp` is a fresh unsent IRP; for `KERNEL_MODE`, `buf` is valid kernel memory
 /// until the request completes.
-pub(super) unsafe fn setup_device_buffer(
+pub(in crate::io) unsafe fn setup_device_buffer(
     irp: &irp::FreshIrp,
     dev_flags: u32,
     buf: Buffer,
@@ -1461,7 +1461,7 @@ pub(crate) fn user_transfer(handle: u64, major: u8, buffer: Buffer) -> Result<Io
 }
 
 /// Send a synchronous `IRP_MJ_DEVICE_CONTROL` request to a kernel-owned file.
-pub(super) fn device_control_kernel(
+pub(in crate::io) fn device_control_kernel(
     handle: u64,
     code: u32,
     input: &[u8],

@@ -14,7 +14,7 @@
 
 #![allow(non_snake_case)]
 
-use crate::io::{irp, mdl, service};
+use crate::io::{irp, service};
 use crate::kcore::wait::{init_event_raw, reset_event_raw, set_event_raw, wait};
 use crate::loader;
 use crate::memory::pool;
@@ -277,7 +277,7 @@ impl WskIrp {
         let ev_ptr = (&raw mut *self.event).cast::<c_void>();
         // SAFETY: `self.irp` is owned by us and idle; `self.event` outlives the IRP.
         unsafe {
-            irp::IoReuseIrp(self.irp, STATUS_SUCCESS);
+            crate::io::exports::IoReuseIrp(self.irp, STATUS_SUCCESS);
             reset_event_raw(&raw mut *self.event);
             let loc = irp::DrvIrp::from_driver(self.irp)
                 .next_location()
@@ -301,7 +301,7 @@ impl WskIrp {
                 // the IRP is not freed while still owned by `tcpip.sys`.
                 // SAFETY: `self.irp` is still live.
                 unsafe {
-                    let _ = irp::IoCancelIrp(self.irp);
+                    let _ = crate::io::exports::IoCancelIrp(self.irp);
                     let drain = -(2_000 * 10_000i64);
                     let _ = wait(Some((&raw mut *self.event).cast()), Some(drain));
                 }
@@ -323,7 +323,7 @@ impl Drop for WskIrp {
     fn drop(&mut self) {
         if !self.irp.is_null() {
             // SAFETY: IRP was allocated with `irp::alloc(1)` and is idle.
-            unsafe { irp::IoFreeIrp(self.irp) };
+            unsafe { crate::io::exports::IoFreeIrp(self.irp) };
         }
     }
 }
@@ -342,14 +342,16 @@ impl WskBuffer {
             return None;
         }
         // SAFETY: `ptr` is a live nonpaged allocation of `len` bytes.
-        let m = unsafe { mdl::IoAllocateMdl(ptr.cast(), len as u32, 0, 0, core::ptr::null_mut()) };
+        let m = unsafe {
+            crate::io::exports::IoAllocateMdl(ptr.cast(), len as u32, 0, 0, core::ptr::null_mut())
+        };
         if m.is_null() {
             // SAFETY: pool block is uniquely owned and no longer referenced.
             unsafe { pool::free(ptr) }.ok();
             return None;
         }
         // SAFETY: `m` describes the nonpaged pool block `ptr`.
-        unsafe { mdl::MmBuildMdlForNonPagedPool(m) };
+        unsafe { crate::io::exports::MmBuildMdlForNonPagedPool(m) };
         Some(Self { ptr, len, mdl: m })
     }
 
@@ -376,7 +378,7 @@ impl WskBuffer {
 impl Drop for WskBuffer {
     fn drop(&mut self) {
         // SAFETY: `self.mdl` was allocated by `IoAllocateMdl`; free before pool block.
-        unsafe { mdl::IoFreeMdl(self.mdl) };
+        unsafe { crate::io::exports::IoFreeMdl(self.mdl) };
         // SAFETY: pool block is uniquely owned and no longer referenced.
         unsafe { pool::free(self.ptr) }.ok();
     }
@@ -625,8 +627,9 @@ fn test_external(provider: &WskProviderNpi) -> Result<String, String> {
                     last_bind_err = s;
                     let mut delay = -(200 * 10_000i64);
                     // SAFETY: sleep 200ms at PASSIVE_LEVEL before retrying WskBind.
-                    let _ =
-                        unsafe { crate::kcore::wait::KeDelayExecutionThread(0, 0, &raw mut delay) };
+                    let _ = unsafe {
+                        crate::kcore::exports::KeDelayExecutionThread(0, 0, &raw mut delay)
+                    };
                 }
             }
         }

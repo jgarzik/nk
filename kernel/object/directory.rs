@@ -6,7 +6,7 @@
 
 use super::handle::{self, OBJ_KERNEL_HANDLE};
 use super::object::{self, ObRef};
-use crate::syscall::capture::{CapturedObjectAttributes, Requestor};
+pub(super) use crate::syscall::capture::{CapturedObjectAttributes, Requestor};
 #[cfg(feature = "selftest")]
 use core::ffi::c_void;
 use nk_ntabi::io::UNICODE_STRING;
@@ -938,28 +938,6 @@ pub(super) fn query_object_core(
     }
 }
 
-/// [`ObIsDosDeviceLocallyMapped`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-obisdosdevicelocallymapped):
-/// report whether drive index `index` (`1..=26`, `'A'..='Z'`) is mapped in the
-/// caller's local (per-LUID) DOS device map rather than `\GLOBAL??`.
-///
-/// NK currently uses a single global `\??` -> `\GLOBAL??` DOS device map, so
-/// valid drive indices honestly report `FALSE` (`0`).
-///
-/// # Safety
-/// `is_locally_mapped` is null or writable.
-#[allow(non_snake_case)]
-pub(crate) unsafe extern "C" fn ObIsDosDeviceLocallyMapped(
-    index: u32,
-    is_locally_mapped: *mut u8,
-) -> NTSTATUS {
-    if is_locally_mapped.is_null() || index == 0 || index > 26 {
-        return STATUS_INVALID_PARAMETER;
-    }
-    // SAFETY: checked non-null; per the contract.
-    unsafe { is_locally_mapped.write_unaligned(0) };
-    STATUS_SUCCESS
-}
-
 /// Core of `NtAllocateReserveObject` on already-captured object attributes.
 pub(super) fn allocate_reserve_object_core(
     rq: &Requestor<'_>,
@@ -1045,11 +1023,14 @@ mod embedded_tests {
         // A temporary directory: its name goes with its last handle.
         let mut local = 1u8;
         // SAFETY: local stack boolean.
-        let dos_bad = unsafe { ObIsDosDeviceLocallyMapped(0, &raw mut local) };
+        let dos_bad =
+            unsafe { crate::object::exports::ObIsDosDeviceLocallyMapped(0, &raw mut local) };
         // SAFETY: local stack boolean.
-        let dos_bad2 = unsafe { ObIsDosDeviceLocallyMapped(27, &raw mut local) };
+        let dos_bad2 =
+            unsafe { crate::object::exports::ObIsDosDeviceLocallyMapped(27, &raw mut local) };
         // SAFETY: local stack boolean.
-        let dos_ok = unsafe { ObIsDosDeviceLocallyMapped(3, &raw mut local) };
+        let dos_ok =
+            unsafe { crate::object::exports::ObIsDosDeviceLocallyMapped(3, &raw mut local) };
         if dos_bad != STATUS_INVALID_PARAMETER
             || dos_bad2 != STATUS_INVALID_PARAMETER
             || dos_ok != STATUS_SUCCESS

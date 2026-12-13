@@ -338,6 +338,7 @@ pub mod x64 {
         pub AlignedFeatures: u64,
         pub AllFeatureSize: u32,
         pub AllFeatures: [u32; 64],
+        pub _pad_user_visible: u32,
         pub EnabledUserVisibleSupervisorFeatures: u64,
     }
 

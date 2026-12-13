@@ -31,7 +31,7 @@ flowchart LR
 | Target | Purpose | Gated? |
 | --- | --- | --- |
 | `make test` | Host unit tests for `lib/` (including WDK/PDB layout checks) and `tools/` | All gates |
-| `make unsafe-check` | Enforce `doc/UNSAFE.md` and `doc/LOCKING.md` structural invariants, TCB manifest, and exact-equality ratchets | All gates |
+| `make unsafe-check` | Enforce `doc/BOUNDARIES.md` and `doc/LOCKING.md` structural invariants, TCB manifest, and boundary allowlists | All gates |
 | `make check` / `make check-arm` | Boot the canonical scenario on x86-64 / arm64 | `check` in all; `check-arm` in full |
 | `make unwind-check` / `unwind-check-arm` | Verify every kernel code symbol has `.pdata` or an allow-list entry (`unwind-check` checks both default and `--os` x86-64 builds) | x64 in all; arm64 in full |
 | `make ledger-check` | Verify `ledger/` matches the last canonical boot's export list (`ledger-check-x86` / `ledger-check-arm` per arch) | `batch`, `arm`, `full` |

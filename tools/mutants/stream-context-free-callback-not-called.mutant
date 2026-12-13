@@ -3,6 +3,6 @@
 # closed is lost, and nothing says so.
 scenario: x86_64
 fails: fsrtl.teardown-stream-contexts
-file: kernel/fsrtl/mod.rs
+file: kernel/fsrtl/exports/core.rs
 replace:             seh::call(free, [context.addr(), 0, 0, 0], &Guard::Nothing);
 with:             if false { seh::call(free, [context.addr(), 0, 0, 0], &Guard::Nothing); }

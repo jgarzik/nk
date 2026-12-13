@@ -4,7 +4,7 @@
 //! service by its key (`ZwLoadDriver`).
 
 use super::resources;
-use crate::io::{device, driver, irp, service};
+use crate::io::{driver, service};
 use crate::kcore::{thread, time};
 use crate::test::{Group, Report};
 use crate::{loader, registry};
@@ -162,7 +162,13 @@ fn zw_load_starts() -> Result<(), &'static str> {
             let mut key_handle = nk_ntabi::ob::Handle::NULL;
             // SAFETY: `drv` is a live initializing driver object; `key_handle` is writable.
             let st = unsafe {
-                driver::IoOpenDriverRegistryKey(drv, 0, 0x000F_003F, 0, &raw mut key_handle)
+                crate::io::exports::IoOpenDriverRegistryKey(
+                    drv,
+                    0,
+                    0x000F_003F,
+                    0,
+                    &raw mut key_handle,
+                )
             };
             if st == STATUS_SUCCESS && !key_handle.is_null() {
                 let _ = crate::object::handle::close(key_handle.as_u64());
@@ -359,31 +365,32 @@ fn zw_load_starts() -> Result<(), &'static str> {
 
         let mut dev: *mut DEVICE_OBJECT = core::ptr::null_mut();
         // SAFETY: live driver object, output pointer writable.
-        if unsafe { device::IoCreateDevice(drv, 0, core::ptr::null(), 0x22, 0, 0, &raw mut dev) }
-            != STATUS_SUCCESS
+        if unsafe {
+            crate::io::exports::IoCreateDevice(drv, 0, core::ptr::null(), 0x22, 0, 0, &raw mut dev)
+        } != STATUS_SUCCESS
         {
             service::stop(PLAIN).ok();
             return Err("could not create temporary device for completion-pin test");
         }
-        let irp_a = irp::IoAllocateIrp(2, 0);
-        let irp_b = irp::IoAllocateIrp(2, 0);
+        let irp_a = crate::io::exports::IoAllocateIrp(2, 0);
+        let irp_b = crate::io::exports::IoAllocateIrp(2, 0);
         if irp_a.is_null() || irp_b.is_null() {
             if !irp_a.is_null() {
                 // SAFETY: fresh IRP.
-                unsafe { irp::IoFreeIrp(irp_a) };
+                unsafe { crate::io::exports::IoFreeIrp(irp_a) };
             }
             if !irp_b.is_null() {
                 // SAFETY: fresh IRP.
-                unsafe { irp::IoFreeIrp(irp_b) };
+                unsafe { crate::io::exports::IoFreeIrp(irp_b) };
             }
             // SAFETY: temporary device.
-            unsafe { device::IoDeleteDevice(dev) };
+            unsafe { crate::io::exports::IoDeleteDevice(dev) };
             service::stop(PLAIN).ok();
             return Err("could not allocate IRPs for completion-pin test");
         }
         // SAFETY: `dev` and IRPs are live with 2 stack locations.
         let (sa, sb) = unsafe {
-            let sa = irp::IoSetCompletionRoutineEx(
+            let sa = crate::io::exports::IoSetCompletionRoutineEx(
                 dev,
                 irp_a,
                 Some(cb_invoked),
@@ -392,7 +399,7 @@ fn zw_load_starts() -> Result<(), &'static str> {
                 0,
                 0,
             );
-            let sb = irp::IoSetCompletionRoutineEx(
+            let sb = crate::io::exports::IoSetCompletionRoutineEx(
                 dev,
                 irp_b,
                 Some(cb_suppressed),
@@ -405,10 +412,10 @@ fn zw_load_starts() -> Result<(), &'static str> {
             // IoSetCompletionRoutineEx installed releases its wrapper, device
             // reference, and driver unload pin so ZwUnloadDriver never hangs.
             let mut cleanup_ok = true;
-            let irp_free = irp::IoAllocateIrp(2, 0);
-            let irp_reuse = irp::IoAllocateIrp(2, 0);
+            let irp_free = crate::io::exports::IoAllocateIrp(2, 0);
+            let irp_reuse = crate::io::exports::IoAllocateIrp(2, 0);
             if !irp_free.is_null() && !irp_reuse.is_null() {
-                let sf = irp::IoSetCompletionRoutineEx(
+                let sf = crate::io::exports::IoSetCompletionRoutineEx(
                     dev,
                     irp_free,
                     Some(cb_suppressed),
@@ -417,7 +424,7 @@ fn zw_load_starts() -> Result<(), &'static str> {
                     1,
                     1,
                 );
-                let sr = irp::IoSetCompletionRoutineEx(
+                let sr = crate::io::exports::IoSetCompletionRoutineEx(
                     dev,
                     irp_reuse,
                     Some(cb_suppressed),
@@ -426,14 +433,14 @@ fn zw_load_starts() -> Result<(), &'static str> {
                     1,
                     1,
                 );
-                irp::IoReuseIrp(irp_reuse, STATUS_SUCCESS);
-                irp::IoFreeIrp(irp_reuse);
-                irp::IoFreeIrp(irp_free);
+                crate::io::exports::IoReuseIrp(irp_reuse, STATUS_SUCCESS);
+                crate::io::exports::IoFreeIrp(irp_reuse);
+                crate::io::exports::IoFreeIrp(irp_free);
                 cleanup_ok = sf == STATUS_SUCCESS && sr == STATUS_SUCCESS;
             }
             // Delete the device immediately so `(*drv).DeviceObject` is NULL
             // before unload runs; only the completion pins keep the image live.
-            device::IoDeleteDevice(dev);
+            crate::io::exports::IoDeleteDevice(dev);
             if cleanup_ok {
                 (sa, sb)
             } else {
@@ -460,7 +467,7 @@ fn zw_load_starts() -> Result<(), &'static str> {
             (*irp_a).CurrentLocation -= 1;
             (*irp_a).CurrentStackLocation = (*irp_a).CurrentStackLocation.sub(1);
             (*irp_a).IoStatus.Status = STATUS_SUCCESS;
-            irp::IofCompleteRequest(irp_a, 0);
+            crate::io::exports::IofCompleteRequest(irp_a, 0);
         }
         time::stall(10_000);
         let still_pinned_by_suppressed =
@@ -472,7 +479,7 @@ fn zw_load_starts() -> Result<(), &'static str> {
             (*irp_b).CurrentLocation -= 1;
             (*irp_b).CurrentStackLocation = (*irp_b).CurrentStackLocation.sub(1);
             (*irp_b).IoStatus.Status = STATUS_SUCCESS;
-            irp::IofCompleteRequest(irp_b, 0);
+            crate::io::exports::IofCompleteRequest(irp_b, 0);
         }
         while !EX_STOP_DONE.load(Ordering::Acquire) {
             thread::yield_now();

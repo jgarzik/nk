@@ -21,7 +21,7 @@ help:
 	@echo "  clippy     lint x86-64 + host, warnings are errors (clippy-arm: arm64)"
 	@echo "  fmt        format the tree"
 	@echo "  fmt-check  fail if the tree is not formatted"
-	@echo "  unsafe-check  enforce doc/UNSAFE.md and doc/LOCKING.md structural invariants"
+	@echo "  unsafe-check  enforce doc/BOUNDARIES.md and doc/LOCKING.md structural invariants"
 	@echo "  fixtures   download and verify the driver fixtures (target/fixtures/)"
 	@echo "  ledger     regenerate the compatibility ledger (ledger/)"
 	@echo "  ledger-check  the committed ledger is what the last boots printed"

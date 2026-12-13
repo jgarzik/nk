@@ -1,13 +1,15 @@
 //! Tests for faults found by reading the code rather than by running
 //! it: each failed before its fix.
 
-use crate::io::device::{IoCreateDevice, IoDeleteDevice};
-use crate::io::mdl::{IoAllocateMdl, IoFreeMdl, MmUnlockPages};
+use crate::io::exports::{IoAllocateMdl, IoFreeMdl, MmUnlockPages};
+use crate::io::exports::{IoCreateDevice, IoDeleteDevice};
 use crate::kcore::seh::STATUS_ACCESS_VIOLATION;
 use crate::kcore::{irql, smp, thread, time, wait};
 use crate::memory::pool;
-use crate::object::handle::{self, ObReferenceObjectByHandle};
-use crate::object::object::{ExEventObjectType, ObfDereferenceObject, PsThreadType};
+use crate::object::exports::ObReferenceObjectByHandle;
+use crate::object::exports::ObfDereferenceObject;
+use crate::object::handle::{self};
+use crate::object::object::{ExEventObjectType, PsThreadType};
 use crate::test::{Group, Report, Slot};
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
@@ -213,7 +215,7 @@ fn device_vpb() -> Result<(), &'static str> {
 /// a shorter one (`MmInitializeMdl` again, then
 /// `MmBuildMdlForNonPagedPool`). Returns the pages described.
 fn mdl_fixed_size() -> Result<usize, &'static str> {
-    use crate::io::mdl::MmBuildMdlForNonPagedPool;
+    use crate::io::exports::MmBuildMdlForNonPagedPool;
     use nk_ntabi::io::MDL_ALLOCATED_FIXED_SIZE;
     const PAGE: usize = crate::memory::PAGE_SIZE;
     const PAGES: usize = 17;
@@ -496,7 +498,7 @@ fn queue_types() -> Result<(), &'static str> {
             (&raw mut (*item).WorkerRoutine).write(crate::kcore::seh::DriverFn::some(count_run));
             (&raw mut (*item).Parameter).write(core::ptr::null_mut());
             (&raw mut (*item).List.Flink).write(core::ptr::null_mut());
-            crate::executive::work::ExQueueWorkItem(item, queue_type);
+            crate::executive::exports::ExQueueWorkItem(item, queue_type);
         }
         if !ran(queue_type + 1) {
             return Err("a work item sent to one of Windows' queue types did not run");
@@ -527,11 +529,11 @@ fn driver_object() -> Result<(), &'static str> {
     // outlives the item's run.
     let result = unsafe {
         (*driver).Type = nk_ntabi::io::IO_TYPE_DRIVER;
-        let item = crate::executive::work::IoAllocateWorkItem(driver.cast());
+        let item = crate::executive::exports::IoAllocateWorkItem(driver.cast());
         if item.is_null() {
             Err("no memory for a work item")
         } else {
-            crate::executive::work::IoQueueWorkItem(
+            crate::executive::exports::IoQueueWorkItem(
                 item,
                 Some(io_routine),
                 1,
@@ -546,7 +548,7 @@ fn driver_object() -> Result<(), &'static str> {
             };
             // The worker is out of the routine a moment after it counts.
             time::stall(2_000);
-            crate::executive::work::IoFreeWorkItem(item);
+            crate::executive::exports::IoFreeWorkItem(item);
             result
         }
     };
@@ -603,7 +605,7 @@ fn thread_without_handle() -> Result<(), &'static str> {
     // SAFETY: `HANDLE` is room for a handle; the routine takes any
     // context.
     let status = unsafe {
-        crate::process::PsCreateSystemThread(
+        crate::process::exports::PsCreateSystemThread(
             HANDLE.as_ptr(),
             0x001F_FFFF,
             core::ptr::null_mut(),
@@ -876,7 +878,7 @@ fn run(r: &mut Report, _: &BootInfo) {
 /// honor `Buffer` on an initial `NextFlag == 0` call, and re-examine
 /// `RestartKey` when `NextFlag == 0` on a valid key.
 fn avl_directory_enum() -> Result<(), &'static str> {
-    use crate::rtl::avl::{
+    use crate::rtl::exports::{
         RtlEnumerateGenericTableLikeADirectory, RtlInitializeGenericTableAvl,
         RtlInsertElementGenericTableAvl,
     };
@@ -1016,7 +1018,7 @@ fn avl_directory_enum() -> Result<(), &'static str> {
     unsafe {
         let t = table.as_mut_ptr();
         for mut v in 1u32..=8 {
-            crate::rtl::avl::RtlDeleteElementGenericTableAvl(t, (&raw mut v).cast());
+            crate::rtl::exports::RtlDeleteElementGenericTableAvl(t, (&raw mut v).cast());
         }
     }
     res
@@ -1027,7 +1029,7 @@ fn avl_directory_enum() -> Result<(), &'static str> {
 /// that ignore the return value can still safely `RtlRemoveEntryHashTable`,
 /// while `RtlLookupEntryHashTable(..., 0, &ctx)` still initializes `ctx`.
 fn hashtable_sig_zero() -> Result<(), &'static str> {
-    use crate::rtl::hashtable::{
+    use crate::rtl::exports::{
         RtlCreateHashTable, RtlDeleteHashTable, RtlEndWeakEnumerationHashTable,
         RtlInitWeakEnumerationHashTable, RtlInsertEntryHashTable, RtlLookupEntryHashTable,
         RtlRemoveEntryHashTable, RtlWeaklyEnumerateEntryHashTable,
@@ -1095,7 +1097,7 @@ fn hashtable_sig_zero() -> Result<(), &'static str> {
 /// page must succeed, re-map the remaining page cleanly, and preserve
 /// `MDL.Process` until the final `MmUnlockPages`.
 fn mdl_advance_mapped() -> Result<(), &'static str> {
-    use crate::io::mdl::{MmAdvanceMdl, MmMapLockedPagesSpecifyCache};
+    use crate::io::exports::{MmAdvanceMdl, MmMapLockedPagesSpecifyCache};
     use crate::memory::{self, map};
     use nk_memory::pt::Prot;
     use nk_ntabi::io::{MDL_MAPPED_TO_SYSTEM_VA, MDL_PAGES_LOCKED};
@@ -1133,7 +1135,7 @@ fn mdl_advance_mapped() -> Result<(), &'static str> {
             return Err("IoAllocateMdl failed");
         }
         // Lock pages via kernel-mode probe and map into system VA.
-        crate::io::mdl::MmProbeAndLockProcessPages(
+        crate::io::exports::MmProbeAndLockProcessPages(
             mdl,
             crate::process::process::CurrentProcess::get()
                 .ok_or("no current process")?
@@ -1222,7 +1224,7 @@ fn mdl_advance_mapped() -> Result<(), &'static str> {
 /// and `IoUnregisterFileSystem` must notify registered callbacks with
 /// `FsActive == 0`.
 fn fs_filter_notify() -> Result<(), &'static str> {
-    use crate::io::fs::{
+    use crate::io::exports::{
         IoEnumerateRegisteredFiltersList, IoRegisterFileSystem,
         IoRegisterFsRegistrationChangeMountAware, IoUnregisterFileSystem,
         IoUnregisterFsRegistrationChange,
@@ -1336,7 +1338,7 @@ fn fs_filter_notify() -> Result<(), &'static str> {
 /// `FsRtlAllocateExtraCreateParameter` bit `0x1` is `CHARGE_QUOTA`, not
 /// user-mode origin.
 fn ecp_quota_flag() -> Result<(), &'static str> {
-    use crate::fsrtl::ecp::{
+    use crate::fsrtl::exports::{
         FsRtlAllocateExtraCreateParameter, FsRtlFreeExtraCreateParameter, FsRtlIsEcpFromUserMode,
     };
     use nk_ntabi::ex::GUID;
@@ -1376,9 +1378,9 @@ fn ecp_quota_flag() -> Result<(), &'static str> {
 /// (never re-entering an attached upper filter) and set
 /// `FO_FILE_OPEN_CANCELLED` rather than `FO_HANDLE_CREATED`.
 fn cancel_file_open() -> Result<(), &'static str> {
-    use crate::io::device::{IoAttachDeviceToDeviceStack, IoDetachDevice};
-    use crate::io::file::IoCancelFileOpen;
-    use crate::io::irp::IofCompleteRequest;
+    use crate::io::exports::IoCancelFileOpen;
+    use crate::io::exports::IofCompleteRequest;
+    use crate::io::exports::{IoAttachDeviceToDeviceStack, IoDetachDevice};
     use nk_ntabi::io::{
         FILE_OBJECT, FO_FILE_OPEN_CANCELLED, FO_HANDLE_CREATED, IRP, IRP_MJ_CLEANUP, IRP_MJ_CLOSE,
     };
@@ -1530,9 +1532,9 @@ fn cancel_file_open() -> Result<(), &'static str> {
 /// `TOKEN_ACCESS_INFORMATION.SidHash` is null/empty, and must enforce
 /// `RestrictedSidHash` when present.
 fn access_from_state_empty_sid() -> Result<(), &'static str> {
-    use crate::security::access::SeAccessCheckFromState;
-    use crate::security::sid::RtlCreateAcl;
-    use crate::security::{
+    use crate::security::exports::RtlCreateAcl;
+    use crate::security::exports::SeAccessCheckFromState;
+    use crate::security::exports::{
         RtlAddAccessAllowedAce, RtlCreateSecurityDescriptor, RtlSetDaclSecurityDescriptor,
         RtlSetOwnerSecurityDescriptor,
     };
@@ -1672,11 +1674,12 @@ fn signal_wait_full_sem() -> Result<(), &'static str> {
 /// must enforce real security descriptors (including parent inheritance)
 /// instead of unconditionally succeeding.
 fn ob_auth_access_and_assign() -> Result<(), &'static str> {
-    use crate::object::object::{
-        EVENT_TYPE, ObAssignSecurity, ObCheckCreateObjectAccess, ObCheckObjectAccess,
+    use crate::object::exports::{
+        ObAssignSecurity, ObCheckCreateObjectAccess, ObCheckObjectAccess,
     };
-    use crate::security::sid::RtlCreateAcl;
-    use crate::security::{
+    use crate::object::object::EVENT_TYPE;
+    use crate::security::exports::RtlCreateAcl;
+    use crate::security::exports::{
         RtlAddAccessAllowedAce, RtlCreateSecurityDescriptor, RtlSetDaclSecurityDescriptor,
         RtlSetOwnerSecurityDescriptor,
     };
@@ -1773,7 +1776,7 @@ fn ob_auth_access_and_assign() -> Result<(), &'static str> {
             // 1. `ObAssignSecurity` with explicit SD stores a descriptor on `obj`.
             let mut state = core::mem::zeroed::<ACCESS_STATE>();
             let mut aux = core::mem::zeroed::<AUX_ACCESS_DATA>();
-            if crate::security::token::SeCreateAccessState(
+            if crate::security::exports::SeCreateAccessState(
                 &raw mut state,
                 &raw mut aux,
                 READ_RIGHT,
@@ -1808,7 +1811,7 @@ fn ob_auth_access_and_assign() -> Result<(), &'static str> {
                 || assign_st2 != STATUS_SUCCESS
                 || inherit_st != STATUS_SUCCESS
             {
-                crate::security::token::SeDeleteAccessState(&raw mut state);
+                crate::security::exports::SeDeleteAccessState(&raw mut state);
                 return Err("ObAssignSecurity failed");
             }
             let obj_sd = crate::object::security::reference(obj);
@@ -1821,7 +1824,7 @@ fn ob_auth_access_and_assign() -> Result<(), &'static str> {
                 crate::object::security::release(child_sd);
             }
             if !has_both {
-                crate::security::token::SeDeleteAccessState(&raw mut state);
+                crate::security::exports::SeDeleteAccessState(&raw mut state);
                 return Err("ObAssignSecurity did not store/inherit descriptor");
             }
 
@@ -1844,7 +1847,7 @@ fn ob_auth_access_and_assign() -> Result<(), &'static str> {
                 &raw mut status,
             );
             if sys_ok == 0 || sys_create == 0 {
-                crate::security::token::SeDeleteAccessState(&raw mut state);
+                crate::security::exports::SeDeleteAccessState(&raw mut state);
                 return Err("SYSTEM subject was denied by ObCheck*ObjectAccess");
             }
 
@@ -1874,7 +1877,7 @@ fn ob_auth_access_and_assign() -> Result<(), &'static str> {
             );
             let anon_create_st = status;
             state.SubjectSecurityContext.PrimaryToken = orig_tok;
-            crate::security::token::SeDeleteAccessState(&raw mut state);
+            crate::security::exports::SeDeleteAccessState(&raw mut state);
 
             if anon_ok != 0 || anon_st != STATUS_ACCESS_DENIED {
                 return Err("ObCheckObjectAccess allowed ANONYMOUS on SYSTEM-only object");
@@ -2025,7 +2028,7 @@ fn mm_session_arch_capability() -> Result<(), &'static str> {
         let mut size: usize = 0x1000;
         // SAFETY: probing arch-capability rejection before any dereference.
         let st = unsafe {
-            crate::memory::session::MmMapViewInSessionSpace(
+            crate::memory::exports::MmMapViewInSessionSpace(
                 core::ptr::null_mut(),
                 &raw mut base,
                 &raw mut size,
@@ -2064,7 +2067,7 @@ unsafe extern "C" fn test_atom_callout(
 /// (`CALLOUT_GLOBAL_ATOM_TABLE`) when registered, isolating atoms from the
 /// fallback global table.
 fn rtl_atom_win32_callout() -> Result<(), &'static str> {
-    use crate::rtl::atom::{RtlCreateAtomTable, RtlDestroyAtomTable, RtlLookupAtomInAtomTable};
+    use crate::rtl::exports::{RtlCreateAtomTable, RtlDestroyAtomTable, RtlLookupAtomInAtomTable};
     use crate::syscall::nt::{NtAddAtomEx, NtDeleteAtom, NtFindAtom};
     use nk_ntabi::status::{STATUS_OBJECT_NAME_NOT_FOUND, STATUS_SUCCESS};
 
@@ -2088,7 +2091,7 @@ fn rtl_atom_win32_callout() -> Result<(), &'static str> {
             return Err("RtlCreateAtomTable failed");
         }
         TEST_ATOM_TABLE.store(table, Ordering::Release);
-        crate::process::win32::PsEstablishWin32Callouts(test_atom_callout as *const c_void);
+        crate::process::exports::PsEstablishWin32Callouts(test_atom_callout as *const c_void);
 
         let mut atom: u16 = 0;
         let add_st = NtAddAtomEx(name.as_ptr().cast(), byte_len, &raw mut atom, 0);
@@ -2102,7 +2105,7 @@ fn rtl_atom_win32_callout() -> Result<(), &'static str> {
         let fb_st = NtFindAtom(name.as_ptr().cast(), byte_len, &raw mut fallback_atom);
 
         // Clean up atom inside `table` and destroy `table`.
-        let _ = crate::rtl::atom::RtlDeleteAtomFromAtomTable(table, atom);
+        let _ = crate::rtl::exports::RtlDeleteAtomFromAtomTable(table, atom);
         let _ = NtDeleteAtom(0);
         let _ = RtlDestroyAtomTable(table);
 
@@ -2264,7 +2267,7 @@ unsafe extern "C" fn review_query_info_mode(
     unsafe {
         (*irp).IoStatus.Status = nk_ntabi::status::STATUS_ACCESS_DENIED;
         (*irp).IoStatus.Information = 0;
-        crate::io::irp::IofCompleteRequest(irp, 0);
+        crate::io::exports::IofCompleteRequest(irp, 0);
     }
     nk_ntabi::status::STATUS_ACCESS_DENIED
 }
@@ -2303,7 +2306,7 @@ unsafe extern "C" fn review_create_close(
     unsafe {
         (*irp).IoStatus.Status = nk_ntabi::status::STATUS_SUCCESS;
         (*irp).IoStatus.Information = 0;
-        crate::io::irp::IofCompleteRequest(irp, 0);
+        crate::io::exports::IofCompleteRequest(irp, 0);
     }
     nk_ntabi::status::STATUS_SUCCESS
 }
@@ -2422,7 +2425,7 @@ fn io_fast_ioctl_user_probe() -> Result<(), &'static str> {
                     let prev = crate::kcore::thread::set_previous_mode(
                         crate::syscall::capture::PreviousMode::User,
                     );
-                    let _ = crate::memory::view::MmCreateSection(
+                    let _ = crate::memory::exports::MmCreateSection(
                         &raw mut sec_obj,
                         0x000F_001F,
                         core::ptr::null(),
@@ -2489,9 +2492,9 @@ unsafe extern "C" fn review_thread_irp_cancel(
     // SAFETY: `irp` is pinned by `cancel_thread_irps`'s `live_refs` pin; freeing
     // it inside the cancel routine exercises the UAF window fixed by `live_refs`.
     unsafe {
-        crate::io::irp::IoReleaseCancelSpinLock((*irp).CancelIrql);
+        crate::io::exports::IoReleaseCancelSpinLock((*irp).CancelIrql);
         THREAD_IRP_CANCELLED.store(true, Ordering::Release);
-        crate::io::irp::IoFreeIrp(irp);
+        crate::io::exports::IoFreeIrp(irp);
     }
 }
 
@@ -2503,7 +2506,7 @@ fn io_thread_irp_cancel_pin() -> Result<(), &'static str> {
     THREAD_IRP_CANCELLED.store(false, Ordering::Release);
     // SAFETY: allocate a single-stack IRP, enroll it on the current thread, and cancel it.
     unsafe {
-        let irp = crate::io::irp::IoAllocateIrp(1, 0);
+        let irp = crate::io::exports::IoAllocateIrp(1, 0);
         if irp.is_null() {
             return Err("IoAllocateIrp failed");
         }
@@ -2511,7 +2514,7 @@ fn io_thread_irp_cancel_pin() -> Result<(), &'static str> {
         (*irp)
             .CancelRoutine
             .store(review_thread_irp_cancel as *mut c_void, Ordering::Release);
-        crate::io::irp::IoQueueThreadIrp(irp);
+        crate::io::exports::IoQueueThreadIrp(irp);
         crate::io::irp::cancel_thread_irps(thread::CurrentThread::current().ptr().cast());
     }
     if !THREAD_IRP_CANCELLED.load(Ordering::Acquire) {
@@ -2607,7 +2610,7 @@ unsafe extern "C" fn review_wmi_sysctrl(
         };
         (*irp).IoStatus.Status = st;
         (*irp).IoStatus.Information = info;
-        crate::io::irp::IofCompleteRequest(irp, 0);
+        crate::io::exports::IofCompleteRequest(irp, 0);
         st
     }
 }
@@ -2616,7 +2619,7 @@ unsafe extern "C" fn review_wmi_sysctrl(
 /// dispatch `IRP_MN_QUERY_ALL_DATA` / `IRP_MN_QUERY_SINGLE_INSTANCE` to the
 /// registered WMI provider and return its payload without leaking pool blocks.
 fn io_wmi_query_block() -> Result<(), &'static str> {
-    use crate::io::wmi::{
+    use crate::io::exports::{
         IoWMIOpenBlock, IoWMIQueryAllData, IoWMIQuerySingleInstance, IoWMIRegistrationControl,
     };
     use nk_ntabi::io::{DO_DEVICE_INITIALIZING, IRP_MJ_SYSTEM_CONTROL, UNICODE_STRING};
@@ -3536,9 +3539,9 @@ fn wait_packet_targets() -> Result<(), &'static str> {
 /// - `KeRemoveQueue` with `i64::MIN` timeout must not overflow;
 /// - Rapid `KeSetTimerEx` + `KeCancelTimer` re-arming settles cleanly.
 fn ke_sync_audit() -> Result<(), &'static str> {
-    use crate::kcore::dpc::{KeGenericCallDpc, KeSignalCallDpcDone};
-    use crate::kcore::queue::{KeInitializeQueue, KeInsertQueue, KeRemoveQueue};
-    use crate::kcore::timer::{KeCancelTimer, KeInitializeTimer, KeSetTimerEx};
+    use crate::kcore::exports::{KeCancelTimer, KeInitializeTimer, KeSetTimerEx};
+    use crate::kcore::exports::{KeGenericCallDpc, KeSignalCallDpcDone};
+    use crate::kcore::exports::{KeInitializeQueue, KeInsertQueue, KeRemoveQueue};
     use crate::syscall::nt::{
         NtAssociateWaitCompletionPacket, NtCreateIoCompletion, NtCreateMutant,
         NtCreateWaitCompletionPacket,
@@ -3630,10 +3633,10 @@ fn ke_sync_audit() -> Result<(), &'static str> {
             false,
         )
     };
-    let old = crate::kcore::kspin::KfRaiseIrql(irql::DISPATCH_LEVEL);
+    let old = crate::kcore::exports::KfRaiseIrql(irql::DISPATCH_LEVEL);
     // SAFETY: valid DPC callback and pinned context.
     unsafe { KeGenericCallDpc(Some(check_generic_dpc), (&raw mut ctx).cast()) };
-    crate::kcore::kspin::KeLowerIrql(old);
+    crate::kcore::exports::KeLowerIrql(old);
     if ctx.bad_irql.load(Ordering::Acquire) {
         return Err("KeGenericCallDpc at DISPATCH_LEVEL did not run callback at DISPATCH_LEVEL");
     }
@@ -3677,7 +3680,7 @@ fn ke_sync_audit() -> Result<(), &'static str> {
     unsafe {
         wait::wait(Some(pusher.cast()), None);
         ObfDereferenceObject(pusher.cast());
-        let _ = crate::kcore::queue::KeRundownQueue(q.as_mut_ptr());
+        let _ = crate::kcore::exports::KeRundownQueue(q.as_mut_ptr());
     }
     if got != &raw mut item {
         return Err("KeRemoveQueue(i64::MIN) did not return queued item");
@@ -3966,8 +3969,8 @@ fn se_hardening_audit() -> Result<(), &'static str> {
 ///   `SecurityProcedure` on `KEY_TYPE` and `DEVICE_TYPE`;
 /// - `NtDuplicateObject` denies `UserMode` access expansion on null-SD objects.
 fn ob_audit() -> Result<(), &'static str> {
-    use crate::object::{object, security};
-    use crate::security::impersonate::{PsImpersonateClient, PsRevertToSelf};
+    use crate::object::object;
+    use crate::security::exports::{PsImpersonateClient, PsRevertToSelf};
     use crate::testhooks::with_user_previous_mode;
     use nk_ntabi::io::{FILE_OBJECT, USER_MODE};
     use nk_ntabi::status::{STATUS_ACCESS_DENIED, STATUS_PRIVILEGE_NOT_HELD, STATUS_SUCCESS};
@@ -4119,7 +4122,7 @@ fn ob_audit() -> Result<(), &'static str> {
         let mut obj: *mut c_void = core::ptr::null_mut();
         // SAFETY: creating a new event via ObCreateObject with kernel-stack `oa`.
         let st_cr = unsafe {
-            object::ObCreateObject(
+            crate::object::exports::ObCreateObject(
                 KERNEL_MODE,
                 object::ExEventObjectType.value(),
                 &raw const oa,
@@ -4138,7 +4141,7 @@ fn ob_audit() -> Result<(), &'static str> {
         let st_ins = with_user_previous_mode(|| {
             // SAFETY: `obj` is a freshly created event from `ObCreateObject`; `ObInsertObject` consumes its reference.
             unsafe {
-                object::ObInsertObject(
+                crate::object::exports::ObInsertObject(
                     obj,
                     core::ptr::null_mut(),
                     0x001F_0003,
@@ -4184,15 +4187,16 @@ fn ob_audit() -> Result<(), &'static str> {
     }
     let st_dev_sd =
         // SAFETY: `dev` is a live DEVICE_OBJECT; `sys_only_sd` is a valid self-relative SD.
-        unsafe { crate::security::ObSetSecurityObjectByPointer(dev.cast(), 0x0000_0004, sys_only_sd.as_ptr().cast()) };
+        unsafe { crate::security::exports::ObSetSecurityObjectByPointer(dev.cast(), 0x0000_0004, sys_only_sd.as_ptr().cast()) };
     let mut got_sd: *mut c_void = core::ptr::null_mut();
     let mut got_alloc = 0u8;
     // SAFETY: `dev` is a live DEVICE_OBJECT.
-    let st_dev_get =
-        unsafe { security::ObGetObjectSecurity(dev.cast(), &raw mut got_sd, &raw mut got_alloc) };
+    let st_dev_get = unsafe {
+        crate::object::exports::ObGetObjectSecurity(dev.cast(), &raw mut got_sd, &raw mut got_alloc)
+    };
     if st_dev_get == STATUS_SUCCESS && !got_sd.is_null() {
         // SAFETY: matches `ObGetObjectSecurity`.
-        unsafe { security::ObReleaseObjectSecurity(got_sd, got_alloc) };
+        unsafe { crate::object::exports::ObReleaseObjectSecurity(got_sd, got_alloc) };
     }
     // SAFETY: deleting temporary device created above.
     unsafe { IoDeleteDevice(dev) };
@@ -4259,23 +4263,24 @@ fn ob_audit() -> Result<(), &'static str> {
 ///   `query_information_as(FileBasicInformation)`, and `lock_control_as`;
 /// - `set_volume_information_as` probes/fault-protects user buffers.
 fn io_audit() -> Result<(), &'static str> {
-    use crate::io::{file, irp, mdl};
+    use crate::io::{file, mdl};
     use crate::object::object;
     use nk_ntabi::io::{FILE_OBJECT, FILE_WRITE_DATA, MDL_MAPPED_TO_SYSTEM_VA};
     use nk_ntabi::status::{STATUS_ACCESS_DENIED, STATUS_SUCCESS};
 
     // 1. IoAllocateIrp(i8::MAX, 0) must return null rather than overflowing CurrentLocation.
-    if !irp::IoAllocateIrp(i8::MAX, 0).is_null() {
+    if !crate::io::exports::IoAllocateIrp(i8::MAX, 0).is_null() {
         return Err("IoAllocateIrp(127) did not return null");
     }
     // 1b. IoAllocateIrpEx accepts the Windows 10 `(PDEVICE_OBJECT)-1` extension sentinel.
     // SAFETY: `(PDEVICE_OBJECT)-1` is the documented sentinel requesting an IRP extension.
-    let ext_irp = unsafe { irp::IoAllocateIrpEx(usize::MAX as *mut DEVICE_OBJECT, 2, 0) };
+    let ext_irp =
+        unsafe { crate::io::exports::IoAllocateIrpEx(usize::MAX as *mut DEVICE_OBJECT, 2, 0) };
     if ext_irp.is_null() {
         return Err("IoAllocateIrpEx(-1 sentinel) returned null");
     }
     // SAFETY: `ext_irp` was just allocated by `IoAllocateIrpEx`.
-    unsafe { irp::IoFreeIrp(ext_irp) };
+    unsafe { crate::io::exports::IoFreeIrp(ext_irp) };
 
     // 2. MmMapMdl private mapping + MmAdvanceMdl full-range tail unlock/unmap.
     let buf = pool::alloc_zeroed(6000, u32::from_le_bytes(*b"IoAu"));
@@ -4309,7 +4314,7 @@ fn io_audit() -> Result<(), &'static str> {
                 }
             }
         }
-        let st_map = mdl::MmMapMdl(
+        let st_map = crate::io::exports::MmMapMdl(
             m,
             0x04, /* PAGE_READWRITE */
             Some(map_cb),
@@ -4324,12 +4329,19 @@ fn io_audit() -> Result<(), &'static str> {
             return Err("MmMapMdl mutated shared MDL_MAPPED_TO_SYSTEM_VA flag");
         }
         // Map `m` dynamically, then advance the entire 6000 bytes (`old_pages == 2`, `skip_pages == 1`).
-        let va = mdl::MmMapLockedPagesSpecifyCache(m, KERNEL_MODE, 1, core::ptr::null_mut(), 0, 0);
+        let va = crate::io::exports::MmMapLockedPagesSpecifyCache(
+            m,
+            KERNEL_MODE,
+            1,
+            core::ptr::null_mut(),
+            0,
+            0,
+        );
         if va.is_null() {
             MmUnlockPages(m);
             return Err("MmMapLockedPagesSpecifyCache failed in io.audit");
         }
-        let st_adv = mdl::MmAdvanceMdl(m, 6000);
+        let st_adv = crate::io::exports::MmAdvanceMdl(m, 6000);
         if st_adv != STATUS_SUCCESS {
             return Err("MmAdvanceMdl(6000) failed");
         }
@@ -4359,7 +4371,7 @@ fn io_audit() -> Result<(), &'static str> {
         unsafe {
             (*req).IoStatus.Status = STATUS_SUCCESS;
             (*req).IoStatus.Information = 0;
-            irp::IofCompleteRequest(req, 0);
+            crate::io::exports::IofCompleteRequest(req, 0);
         }
         STATUS_SUCCESS
     }
@@ -4516,14 +4528,14 @@ fn io_audit() -> Result<(), &'static str> {
         _dev: *mut DEVICE_OBJECT,
         req: *mut nk_ntabi::io::IRP,
     ) -> nk_ntabi::status::NTSTATUS {
-        let old_irql = crate::kcore::kspin::KfRaiseIrql(crate::kcore::irql::DISPATCH_LEVEL);
+        let old_irql = crate::kcore::exports::KfRaiseIrql(crate::kcore::irql::DISPATCH_LEVEL);
         // SAFETY: `req` is live and owned by this dispatch routine.
         unsafe {
             (*req).IoStatus.Status = STATUS_SUCCESS;
             (*req).IoStatus.Information = 0x42;
-            irp::IofCompleteRequest(req, 0);
+            crate::io::exports::IofCompleteRequest(req, 0);
         }
-        crate::kcore::kspin::KeLowerIrql(old_irql);
+        crate::kcore::exports::KeLowerIrql(old_irql);
         STATUS_SUCCESS
     }
     // SAFETY: `drv` and `dev` are still live here.
@@ -4544,7 +4556,7 @@ fn io_audit() -> Result<(), &'static str> {
             false,
         );
         crate::kcore::apc::enter_guarded_region();
-        let req = crate::io::build::IoBuildDeviceIoControlRequest(
+        let req = crate::io::exports::IoBuildDeviceIoControlRequest(
             0x0022_0000,
             dev,
             core::ptr::null_mut(),
@@ -4558,7 +4570,7 @@ fn io_audit() -> Result<(), &'static str> {
         let res = if req.is_null() {
             (nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES, 0)
         } else {
-            let st = irp::IofCallDriver(dev, req);
+            let st = crate::io::exports::IofCallDriver(dev, req);
             let ev_st = crate::kcore::wait::read_state_event_raw(sync_ev.as_mut_ptr());
             (st, ev_st)
         };
@@ -4590,10 +4602,10 @@ fn io_audit() -> Result<(), &'static str> {
 /// - Cancelling an async oplock waiter after `PostIrpRoutine` invokes
 ///   `OplockWaitCompleteRoutine(context, irp)` with `STATUS_CANCELLED`.
 fn mm_audit() -> Result<(), &'static str> {
-    use crate::fsrtl::oplock::{
+    use crate::fsrtl::exports::{
         FsRtlCheckOplock, FsRtlInitializeOplock, FsRtlOplockFsctrl, FsRtlUninitializeOplock,
     };
-    use crate::io::irp;
+
     use crate::syscall::nt::NtCreateSection;
     use nk_ntabi::io::{FILE_OBJECT, IRP_MJ_FILE_SYSTEM_CONTROL};
     use nk_ntabi::status::{STATUS_CANCELLED, STATUS_INVALID_PAGE_PROTECTION, STATUS_PENDING};
@@ -4629,16 +4641,16 @@ fn mm_audit() -> Result<(), &'static str> {
     unsafe { FsRtlInitializeOplock(&raw mut oplock) };
     let mut fo_holder = core::mem::MaybeUninit::<FILE_OBJECT>::zeroed();
     let mut fo_waiter = core::mem::MaybeUninit::<FILE_OBJECT>::zeroed();
-    let req_irp = irp::IoAllocateIrp(1, 0);
-    let wait_irp = irp::IoAllocateIrp(1, 0);
+    let req_irp = crate::io::exports::IoAllocateIrp(1, 0);
+    let wait_irp = crate::io::exports::IoAllocateIrp(1, 0);
     if req_irp.is_null() || wait_irp.is_null() {
         if !req_irp.is_null() {
             // SAFETY: allocated above.
-            unsafe { irp::IoFreeIrp(req_irp) };
+            unsafe { crate::io::exports::IoFreeIrp(req_irp) };
         }
         if !wait_irp.is_null() {
             // SAFETY: allocated above.
-            unsafe { irp::IoFreeIrp(wait_irp) };
+            unsafe { crate::io::exports::IoFreeIrp(wait_irp) };
         }
         // SAFETY: initialized above.
         unsafe { FsRtlUninitializeOplock(&raw mut oplock) };
@@ -4696,7 +4708,7 @@ fn mm_audit() -> Result<(), &'static str> {
             return Err("FsRtlCheckOplock did not pend async waiter");
         }
         // Cancel `wait_irp`: must invoke `test_comp` with STATUS_CANCELLED!
-        let _ = irp::IoCancelIrp(wait_irp);
+        let _ = crate::io::exports::IoCancelIrp(wait_irp);
         if !WAIT_COMP_CALLED.load(Ordering::SeqCst)
             || WAIT_COMP_STATUS.load(Ordering::SeqCst) != STATUS_CANCELLED as u32
         {
@@ -4708,9 +4720,9 @@ fn mm_audit() -> Result<(), &'static str> {
     unsafe {
         FsRtlUninitializeOplock(&raw mut oplock);
         if !req_completed {
-            irp::IoFreeIrp(req_irp);
+            crate::io::exports::IoFreeIrp(req_irp);
         }
-        irp::IoFreeIrp(wait_irp);
+        crate::io::exports::IoFreeIrp(wait_irp);
     }
     fsrtl_res
 }
@@ -4719,7 +4731,7 @@ fn mm_audit() -> Result<(), &'static str> {
 fn ps_audit() -> Result<(), &'static str> {
     use crate::kcore::thread;
     use crate::object::{handle, object};
-    use crate::process::{cid, process};
+    use crate::process::process;
     use core::ffi::c_void;
     use core::sync::atomic::{AtomicBool, Ordering};
     use nk_ntabi::io::KERNEL_MODE;
@@ -4734,7 +4746,7 @@ fn ps_audit() -> Result<(), &'static str> {
     let mut looked_up: *mut thread::Thread = core::ptr::null_mut();
     // SAFETY: local output pointer.
     let lookup_st = unsafe {
-        cid::PsLookupThreadByThreadId(
+        crate::process::exports::PsLookupThreadByThreadId(
             core::ptr::with_exposed_provenance_mut(tid as usize),
             &raw mut looked_up,
         )
@@ -4754,11 +4766,11 @@ fn ps_audit() -> Result<(), &'static str> {
         .map_err(|_| "create_minimal failed in ps.audit")?;
     // SAFETY: `test_proc` is a live `PROCESS_TYPE` object.
     unsafe {
-        if process::PsGetProcessPriorityClass(test_proc.as_ptr()) != 2 {
+        if crate::process::exports::PsGetProcessPriorityClass(test_proc.as_ptr()) != 2 {
             return Err("default PsGetProcessPriorityClass != 2");
         }
-        process::PsSetProcessPriorityClass(test_proc.as_ptr(), 3);
-        if process::PsGetProcessPriorityClass(test_proc.as_ptr()) != 3 {
+        crate::process::exports::PsSetProcessPriorityClass(test_proc.as_ptr(), 3);
+        if crate::process::exports::PsGetProcessPriorityClass(test_proc.as_ptr()) != 3 {
             return Err("PsSetProcessPriorityClass did not persist value");
         }
     }
@@ -4773,7 +4785,8 @@ fn ps_audit() -> Result<(), &'static str> {
         RUNDOWN_DONE.store(true, Ordering::Release);
     }
     // SAFETY: `test_proc` is live.
-    if unsafe { process::PsAcquireProcessExitSynchronization(test_proc.as_ptr()) } != STATUS_SUCCESS
+    if unsafe { crate::process::exports::PsAcquireProcessExitSynchronization(test_proc.as_ptr()) }
+        != STATUS_SUCCESS
     {
         return Err("PsAcquireProcessExitSynchronization failed on live process");
     }
@@ -4790,14 +4803,14 @@ fn ps_audit() -> Result<(), &'static str> {
     if RUNDOWN_DONE.load(Ordering::Acquire) {
         // SAFETY: balance acquire and waiter ref before returning error.
         unsafe {
-            process::PsReleaseProcessExitSynchronization(test_proc.as_ptr());
+            crate::process::exports::PsReleaseProcessExitSynchronization(test_proc.as_ptr());
             object::dereference(waiter.cast());
         }
         return Err("wait_exit_rundown completed while exit sync was held");
     }
     // SAFETY: release our hold so `rundown_waiter` unblocks, then wait for `waiter`.
     unsafe {
-        process::PsReleaseProcessExitSynchronization(test_proc.as_ptr());
+        crate::process::exports::PsReleaseProcessExitSynchronization(test_proc.as_ptr());
         let _ = crate::kcore::wait::wait(Some(waiter.cast()), None);
         object::dereference(waiter.cast());
     }
@@ -4806,11 +4819,14 @@ fn ps_audit() -> Result<(), &'static str> {
     }
     // Subsequent acquire on a drained process must return STATUS_PROCESS_IS_TERMINATING.
     // SAFETY: `test_proc` is still live via `ObRef`.
-    let late_st = unsafe { process::PsAcquireProcessExitSynchronization(test_proc.as_ptr()) };
+    let late_st =
+        unsafe { crate::process::exports::PsAcquireProcessExitSynchronization(test_proc.as_ptr()) };
     if late_st != STATUS_PROCESS_IS_TERMINATING {
         if late_st == STATUS_SUCCESS {
             // SAFETY: balance unexpected acquire.
-            unsafe { process::PsReleaseProcessExitSynchronization(test_proc.as_ptr()) };
+            unsafe {
+                crate::process::exports::PsReleaseProcessExitSynchronization(test_proc.as_ptr())
+            };
         }
         return Err("PsAcquireProcessExitSynchronization succeeded after rundown");
     }
@@ -4861,7 +4877,7 @@ fn ps_audit() -> Result<(), &'static str> {
     let sec10_res: Result<(), &'static str> = crate::testhooks::with_user_previous_mode(|| {
         // SAFETY: `cur_thread` and `unpriv_tok` are live.
         let imp_st = unsafe {
-            crate::security::impersonate::PsImpersonateClient(
+            crate::security::exports::PsImpersonateClient(
                 cur_thread.cast(),
                 unpriv_tok.as_ptr(),
                 0,
@@ -4892,7 +4908,7 @@ fn ps_audit() -> Result<(), &'static str> {
         }
         Ok(())
     });
-    crate::security::impersonate::PsRevertToSelf();
+    crate::security::exports::PsRevertToSelf();
     sec10_res?;
 
     // 5. `ProcessTlsInformation` rejects foreign process and OOB `OP_REPLACE_INDEX`.
@@ -5073,7 +5089,7 @@ fn tm_audit() -> Result<(), &'static str> {
         // Impersonate anonymous token so send-time sender snapshot captures S-1-5-7.
         // SAFETY: live thread and token.
         let st_imp = unsafe {
-            crate::security::impersonate::PsImpersonateClient(
+            crate::security::exports::PsImpersonateClient(
                 cur_thread.cast(),
                 anon_tok.as_ptr(),
                 0,
@@ -5102,7 +5118,7 @@ fn tm_audit() -> Result<(), &'static str> {
                 core::ptr::null(),
             )
         };
-        crate::security::impersonate::PsRevertToSelf();
+        crate::security::exports::PsRevertToSelf();
         if st_send != STATUS_SUCCESS {
             return Err("NtAlpcSendWaitReceivePort(send) failed in tm.audit");
         }
@@ -5148,7 +5164,7 @@ fn tm_audit() -> Result<(), &'static str> {
         }
         Ok(())
     })();
-    crate::security::impersonate::PsRevertToSelf();
+    crate::security::exports::PsRevertToSelf();
     handle::close(port_h.as_u64());
     alpc_sid_res?;
 

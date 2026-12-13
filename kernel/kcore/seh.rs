@@ -22,20 +22,20 @@
 
 use super::unwind::{self, WalkError};
 pub(crate) use crate::arch::seh::Context;
-use crate::arch::seh::{self as cpu, DispatcherContext, Handler};
-use crate::arch::unwind as frames;
-use crate::{debug, loader};
-use core::ffi::c_void;
-use core::fmt;
+pub(super) use crate::arch::seh::{self as cpu, DispatcherContext, Handler};
+pub(super) use crate::arch::unwind as frames;
+pub(super) use crate::{debug, loader};
+pub(super) use core::ffi::c_void;
+pub(super) use core::fmt;
 use nk_ntabi::seh::{EXCEPTION_MAXIMUM_PARAMETERS, EXCEPTION_POINTERS, EXCEPTION_RECORD};
 pub(crate) use nk_unwind::dispatch::EXCEPTION_NONCONTINUABLE;
-use nk_unwind::dispatch::{
+pub(super) use nk_unwind::dispatch::{
     EXCEPTION_COLLIDED_UNWIND, EXCEPTION_COLLIDED_UNWIND_DISPOSITION, EXCEPTION_CONTINUE_EXECUTION,
     EXCEPTION_CONTINUE_SEARCH, EXCEPTION_NESTED_CALL, EXCEPTION_NESTED_EXCEPTION,
     EXCEPTION_TARGET_UNWIND, EXCEPTION_UNWIND, FilterResult, MemoryFault, Next, STATUS_UNWIND,
     after_filter, after_search_handler, after_unwind_handler, unwind_flags,
 };
-use nk_unwind::scope::{self, Action, Phase};
+pub(super) use nk_unwind::scope::{self, Action, Phase};
 
 pub(crate) const STATUS_DATATYPE_MISALIGNMENT: u32 = 0x8000_0002;
 pub(crate) const STATUS_BREAKPOINT: u32 = 0x8000_0003;
@@ -1270,24 +1270,12 @@ pub(crate) unsafe fn unwind(
     unsafe { cpu::restore_context(&current) }
 }
 
-/// `_local_unwind`: what compiled code calls to leave a `__try` early,
-/// by `goto` or `return`. Unwinds to `target` in the frame `frame`,
-/// the caller's own, which runs the `__finally` blocks of the scopes
-/// being left.
-///
-/// # Safety
-/// As [`unwind`], with no exception.
-pub(crate) unsafe extern "C" fn _local_unwind(frame: u64, target: u64) -> ! {
-    // SAFETY: per the contract.
-    unsafe { unwind(frame, target, core::ptr::null_mut(), 0) }
-}
-
 /// Pin the loaded image covering `address` and read the next scope-table entry
 /// starting at `address`, releasing the view pin before returning so no
 /// `ModuleView` lives across filter, `__finally`, or `RtlUnwindEx` jumps.
 /// Also returns the pinned image's byte length so callers can bounds-check
 /// target RVAs before jumping.
-fn next_scope_entry(
+pub(super) fn next_scope_entry(
     address: u64,
     pc: u32,
     phase: Phase,
@@ -1306,7 +1294,7 @@ fn next_scope_entry(
 
 /// Validate that `rva` lies within `image_len` bytes of `base` before forming
 /// a code address for a `__C_specific_handler` filter, `__finally`, or target.
-fn checked_scope_addr(base: u64, rva: u32, image_len: usize, what: &str) -> u64 {
+pub(super) fn checked_scope_addr(base: u64, rva: u32, image_len: usize, what: &str) -> u64 {
     if (rva as usize) >= image_len {
         debug::bugcheck(format_args!(
             "__C_specific_handler {what} RVA {rva:#x} out of bounds for image at {base:#x} (len {image_len:#x})"
@@ -1320,17 +1308,14 @@ type Filter = unsafe extern "C" fn(*mut EXCEPTION_POINTERS, u64) -> i32;
 /// `TERMINATION_HANDLER`: a `__finally` block.
 type Termination = unsafe extern "C" fn(u8, u64);
 
-/// `__C_specific_handler`: the language handler of C functions with
-/// `__try`. Searching, it asks the filters of the `__except` scopes
-/// around the frame's program counter, innermost first, and unwinds to
-/// the block of the first that accepts. Unwinding, it runs the
-/// `__finally` blocks of the scopes being left. The scope table and its
-/// search are `nk_unwind::scope`.
+/// Internal body of `__C_specific_handler`; keeps scope-table function-pointer
+/// casts confined to `kernel/kcore/seh.rs` while `exports/seh.rs` provides the
+/// WDK `extern "C"` ABI entry point.
 ///
 /// # Safety
-/// Called by the dispatcher, or by a driver's own handler passing on
-/// what the dispatcher gave it.
-pub(crate) unsafe extern "C" fn __C_specific_handler(
+/// Called by the dispatcher, or by a driver's own handler passing on what the
+/// dispatcher gave it.
+pub(super) unsafe fn __C_specific_handler(
     record: *mut EXCEPTION_RECORD,
     frame: u64,
     context: *mut Context,

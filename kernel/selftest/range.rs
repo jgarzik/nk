@@ -2,7 +2,7 @@
 //! callback as a driver has one. The rules themselves are tested on the
 //! host (`nk_rtl::range`).
 
-use crate::rtl::range::*;
+use crate::rtl::exports::*;
 use crate::test::{Group, Report};
 use alloc::vec::Vec;
 use core::ffi::c_void;

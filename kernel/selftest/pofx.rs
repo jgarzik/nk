@@ -5,7 +5,7 @@
 use super::po::Pair;
 use crate::kcore::{self, Rank, SpinLock, irql, wait};
 use crate::memory::pool;
-use crate::power::fx;
+use crate::power::{exports as po_exp, fx};
 use crate::test::{Group, Report, Slot};
 use alloc::vec::Vec;
 use core::ffi::c_void;
@@ -123,7 +123,7 @@ unsafe extern "C" fn active_condition(context: *mut c_void, component: u32) {
 extern "C" fn activate_component_0(_: usize) {
     let handle = UNWIND_HANDLE.load(Ordering::Acquire);
     // SAFETY: `UNWIND_HANDLE` holds the live test registration during `raises`.
-    unsafe { fx::PoFxActivateComponent(handle, 0, 0) };
+    unsafe { po_exp::PoFxActivateComponent(handle, 0, 0) };
 }
 
 /// The driver's `ComponentIdleConditionCallback`.
@@ -136,7 +136,7 @@ unsafe extern "C" fn idle_condition(context: *mut c_void, component: u32) {
     unsafe {
         if COMPLETES.load(Ordering::Acquire) != 0 {
             let handle = core::ptr::without_provenance_mut(HANDLE.load(Ordering::Acquire));
-            fx::PoFxCompleteIdleCondition(handle, component);
+            po_exp::PoFxCompleteIdleCondition(handle, component);
         }
         wait::set_event_raw(TOLD.ptr(), 0);
     }
@@ -270,7 +270,7 @@ unsafe fn try_register<T>(pair: &Pair, described: &T) -> (NTSTATUS, *mut c_void)
     let mut handle = core::ptr::null_mut();
     // SAFETY: per the contract; a device of the test's.
     let status = unsafe {
-        fx::PoFxRegisterDevice(
+        po_exp::PoFxRegisterDevice(
             pair.fdo,
             core::ptr::from_ref(described).cast(),
             &raw mut handle,
@@ -303,7 +303,7 @@ fn register() -> Result<u32, &'static str> {
         // SAFETY: descriptions in locals, laid out as their versions.
         unsafe {
             let mut handle = core::ptr::null_mut();
-            if fx::PoFxRegisterDevice(
+            if po_exp::PoFxRegisterDevice(
                 core::ptr::null_mut(),
                 (&raw const good).cast(),
                 &raw mut handle,
@@ -370,7 +370,7 @@ fn register() -> Result<u32, &'static str> {
             {
                 return Err("a version 1 device was not registered as it was described");
             }
-            fx::PoFxUnregisterDevice(handle);
+            po_exp::PoFxUnregisterDevice(handle);
 
             // Version 3, as `storport.sys` registers.
             let (status, handle) = try_register(&pair, &device_v3(0x1000, 0x2000));
@@ -446,7 +446,7 @@ impl Drop for Registered {
     fn drop(&mut self) {
         // SAFETY: the registration made above, which no thread uses.
         unsafe {
-            fx::PoFxUnregisterDevice(self.handle);
+            po_exp::PoFxUnregisterDevice(self.handle);
             fx::abandon_device(self.pair.pdo);
         }
     }
@@ -471,18 +471,18 @@ fn active_idle() -> Result<u32, &'static str> {
         // each: 0 stays active, untold, and 1 becomes idle.
         let activate = |c, f| {
             // SAFETY: `handle` is this test's live PoFx registration.
-            unsafe { fx::PoFxActivateComponent(handle, c, f) };
+            unsafe { po_exp::PoFxActivateComponent(handle, c, f) };
         };
         let idle = |c, f| {
             // SAFETY: `handle` is this test's live PoFx registration.
-            unsafe { fx::PoFxIdleComponent(handle, c, f) };
+            unsafe { po_exp::PoFxIdleComponent(handle, c, f) };
         };
         activate(0, 0);
         if !logged().is_empty() || device.parts() != [(2, true), (1, true)] {
             return Err("activating an active component told the driver something");
         }
         // SAFETY: `handle` is live.
-        unsafe { fx::PoFxStartDevicePowerManagement(handle) };
+        unsafe { po_exp::PoFxStartDevicePowerManagement(handle) };
         if logged() != [event(IDLE, 1, dispatch)] {
             return Err("starting power management did not idle the unused component alone");
         }
@@ -518,7 +518,7 @@ fn active_idle() -> Result<u32, &'static str> {
         // The driver completes: a worker tells it the component is
         // active again.
         // SAFETY: `handle` is live.
-        unsafe { fx::PoFxCompleteIdleCondition(handle, 1) };
+        unsafe { po_exp::PoFxCompleteIdleCondition(handle, 1) };
         await_logged(1);
         if logged() != [event(ACTIVE, 1, passive) | ELSEWHERE] {
             return Err("completing the idle condition did not activate the component");
@@ -594,8 +594,9 @@ fn active_idle() -> Result<u32, &'static str> {
                     break;
                 }
                 // SAFETY: `delay` is a valid relative 100 ns interval.
-                let _ =
-                    unsafe { crate::kcore::wait::KeDelayExecutionThread(0, 0, &raw const delay) };
+                let _ = unsafe {
+                    crate::kcore::exports::KeDelayExecutionThread(0, 0, &raw const delay)
+                };
             }
         }
         // Raising out of `ComponentActiveConditionCallback` must still drop
@@ -635,19 +636,19 @@ fn no_extension() -> Result<u32, &'static str> {
     let handle = device.handle;
     // SAFETY: the test's registration; locals for what is written.
     unsafe {
-        fx::PoFxSetComponentLatency(handle, 1, 5_000);
-        fx::PoFxSetComponentResidency(handle, 0, 9_000);
-        fx::PoFxSetDeviceIdleTimeout(handle, u64::MAX);
-        fx::PoFxReportDevicePoweredOn(handle);
-        fx::PoFxRegisterDripsWatchdogCallback(
+        po_exp::PoFxSetComponentLatency(handle, 1, 5_000);
+        po_exp::PoFxSetComponentResidency(handle, 0, 9_000);
+        po_exp::PoFxSetDeviceIdleTimeout(handle, u64::MAX);
+        po_exp::PoFxReportDevicePoweredOn(handle);
+        po_exp::PoFxRegisterDripsWatchdogCallback(
             handle,
             core::ptr::without_provenance_mut(0x3000),
             1,
             core::ptr::without_provenance_mut(0x4000),
         );
-        fx::PoFxCompleteIdleState(handle, 1);
-        fx::PoFxNotifySurprisePowerOn(device.pair.pdo);
-        fx::PoFxNotifySurprisePowerOn(core::ptr::null_mut());
+        po_exp::PoFxCompleteIdleState(handle, 1);
+        po_exp::PoFxNotifySurprisePowerOn(device.pair.pdo);
+        po_exp::PoFxNotifySurprisePowerOn(core::ptr::null_mut());
     }
     let state = fx::test_state(handle);
     if state.parts != [(1, true, 0, 9_000), (1, true, 5_000, 0)] {
@@ -663,7 +664,7 @@ fn no_extension() -> Result<u32, &'static str> {
     let mut returned = 0xAAAAusize;
     // SAFETY: `handle` is live and `returned` is a writable local.
     let status = unsafe {
-        fx::PoFxPowerControl(
+        po_exp::PoFxPowerControl(
             handle,
             &ID,
             core::ptr::null_mut(),
@@ -678,10 +679,12 @@ fn no_extension() -> Result<u32, &'static str> {
     }
     // SAFETY: `handle` is live; null checks test documented invalid arguments.
     let crash_bad = unsafe {
-        fx::PoFxRegisterCrashdumpDevice(handle) != STATUS_NOT_SUPPORTED
-            || fx::PoFxRegisterCrashdumpDevice(core::ptr::null_mut()) != STATUS_INVALID_PARAMETER
-            || fx::PoFxPowerOnCrashdumpDevice(handle, core::ptr::null_mut()) != STATUS_UNSUCCESSFUL
-            || fx::PoFxPowerOnCrashdumpDevice(core::ptr::null_mut(), core::ptr::null_mut())
+        po_exp::PoFxRegisterCrashdumpDevice(handle) != STATUS_NOT_SUPPORTED
+            || po_exp::PoFxRegisterCrashdumpDevice(core::ptr::null_mut())
+                != STATUS_INVALID_PARAMETER
+            || po_exp::PoFxPowerOnCrashdumpDevice(handle, core::ptr::null_mut())
+                != STATUS_UNSUCCESSFUL
+            || po_exp::PoFxPowerOnCrashdumpDevice(core::ptr::null_mut(), core::ptr::null_mut())
                 != STATUS_INVALID_PARAMETER
     };
     if crash_bad {
@@ -695,7 +698,7 @@ fn no_extension() -> Result<u32, &'static str> {
     let perf = |flags, input: *const [u32; 4], output| {
         // SAFETY: `handle` is live; `input`/`output` are null or valid locals.
         unsafe {
-            fx::PoFxRegisterComponentPerfStates(
+            po_exp::PoFxRegisterComponentPerfStates(
                 handle,
                 0,
                 flags,
@@ -732,7 +735,7 @@ fn no_extension() -> Result<u32, &'static str> {
     PERF_SEEN.store(0, Ordering::Release);
     // SAFETY: `handle` is live and `two`/`perf_cb` are valid.
     let reg_st = unsafe {
-        fx::PoFxRegisterComponentPerfStates(
+        po_exp::PoFxRegisterComponentPerfStates(
             handle,
             1,
             1,
@@ -751,7 +754,7 @@ fn no_extension() -> Result<u32, &'static str> {
     };
     // SAFETY: `handle` is live and `req_ok` is a valid local descriptor.
     unsafe {
-        fx::PoFxIssueComponentPerfStateChange(
+        po_exp::PoFxIssueComponentPerfStateChange(
             handle,
             0,
             1,
@@ -772,7 +775,7 @@ fn no_extension() -> Result<u32, &'static str> {
     };
     // SAFETY: `handle` is live and `req_bad` is a valid local descriptor.
     unsafe {
-        fx::PoFxIssueComponentPerfStateChange(
+        po_exp::PoFxIssueComponentPerfStateChange(
             handle,
             0,
             1,
@@ -793,7 +796,7 @@ fn no_extension() -> Result<u32, &'static str> {
     let mut treq = core::ptr::null_mut();
     // SAFETY: `device.pair.pdo` is live and `treq` is writable.
     let therm_st = unsafe {
-        crate::power::thermal::PoCreateThermalRequest(
+        crate::power::exports::PoCreateThermalRequest(
             &raw mut treq,
             device.pair.pdo,
             core::ptr::null_mut(),
@@ -806,11 +809,11 @@ fn no_extension() -> Result<u32, &'static str> {
     }
     // SAFETY: `treq` is the live thermal request created above.
     let (supported, active_st, passive_st) = unsafe {
-        let s = crate::power::thermal::PoGetThermalRequestSupport(treq, 0)
-            | crate::power::thermal::PoGetThermalRequestSupport(treq, 1);
-        let a = crate::power::thermal::PoSetThermalActiveCooling(treq, 1);
-        let p = crate::power::thermal::PoSetThermalPassiveCooling(treq, 50);
-        crate::power::thermal::PoDeleteThermalRequest(treq);
+        let s = crate::power::exports::PoGetThermalRequestSupport(treq, 0)
+            | crate::power::exports::PoGetThermalRequestSupport(treq, 1);
+        let a = crate::power::exports::PoSetThermalActiveCooling(treq, 1);
+        let p = crate::power::exports::PoSetThermalPassiveCooling(treq, 50);
+        crate::power::exports::PoDeleteThermalRequest(treq);
         (s, a, p)
     };
     if supported != 0 || active_st != STATUS_NOT_SUPPORTED || passive_st != STATUS_NOT_SUPPORTED {
@@ -820,19 +823,19 @@ fn no_extension() -> Result<u32, &'static str> {
     // and IoReadPartitionTableEx/IoWMIExecuteMethod.
     // SAFETY: null pointers test documented invalid-parameter paths.
     let null_bad = unsafe {
-        crate::pnp::export::IoRequestDeviceEjectEx(
+        crate::pnp::exports::IoRequestDeviceEjectEx(
             core::ptr::null_mut(),
             core::ptr::null_mut(),
             core::ptr::null_mut(),
             core::ptr::null_mut(),
         ) != STATUS_INVALID_PARAMETER
-            || crate::pnp::export::IoRequestDeviceRemovalForReset(core::ptr::null_mut(), 0)
+            || crate::pnp::exports::IoRequestDeviceRemovalForReset(core::ptr::null_mut(), 0)
                 != STATUS_INVALID_PARAMETER
-            || crate::io::partition::IoReadPartitionTableEx(
+            || crate::io::exports::IoReadPartitionTableEx(
                 core::ptr::null_mut(),
                 core::ptr::null_mut(),
             ) != STATUS_INVALID_PARAMETER
-            || crate::io::wmi::IoWMIExecuteMethod(
+            || crate::io::exports::IoWMIExecuteMethod(
                 core::ptr::null_mut(),
                 core::ptr::null(),
                 0,
@@ -883,7 +886,7 @@ fn verify_eject_sequence() -> Result<(), &'static str> {
             };
             (*irp).IoStatus.Status = status;
             (*irp).IoStatus.Information = 0;
-            crate::io::irp::IofCompleteRequest(irp, 0);
+            crate::io::exports::IofCompleteRequest(irp, 0);
             status
         }
     }
@@ -924,7 +927,7 @@ fn verify_eject_sequence() -> Result<(), &'static str> {
 
         // SAFETY: `pdo` is live and `eject_cb` matches `PIO_DEVICE_EJECT_CALLBACK`.
         let st = unsafe {
-            crate::pnp::export::IoRequestDeviceEjectEx(
+            crate::pnp::exports::IoRequestDeviceEjectEx(
                 pdo,
                 eject_cb as *const () as *mut c_void,
                 core::ptr::without_provenance_mut(ctx_val),
@@ -970,6 +973,6 @@ fn verify_eject_sequence() -> Result<(), &'static str> {
 
     let res = run_case(true, 0x1111_2222).and_then(|()| run_case(false, 0x3333_4444));
     // SAFETY: `pdo` is our temporary test device; `_drv_ref` releases `drv`.
-    unsafe { crate::io::device::IoDeleteDevice(pdo) };
+    unsafe { crate::io::exports::IoDeleteDevice(pdo) };
     res
 }

@@ -9,8 +9,8 @@
 
 #![allow(non_snake_case)]
 
-use crate::kcore::seh::{self, Guard};
-use crate::kcore::{Rank, SpinLock, thread};
+pub(super) use crate::kcore::seh::{self, Guard};
+pub(super) use crate::kcore::{Rank, SpinLock, thread};
 use alloc::collections::VecDeque;
 use core::ffi::c_void;
 use nk_ntabi::ke::KEVENT;
@@ -19,17 +19,17 @@ use nk_ntabi::ke::KEVENT;
 pub(crate) type StackOverflowRoutine =
     unsafe extern "C" fn(context: *mut c_void, event: *mut KEVENT);
 
-struct OverflowItem {
-    context: *mut c_void,
-    event: *mut KEVENT,
-    routine: StackOverflowRoutine,
+pub(super) struct OverflowItem {
+    pub(super) context: *mut c_void,
+    pub(super) event: *mut KEVENT,
+    pub(super) routine: StackOverflowRoutine,
 }
 
 // SAFETY: `context` and `event` are caller-managed cross-thread work parameters
 // per the `FsRtlPostStackOverflow` DDI contract.
 unsafe impl Send for OverflowItem {}
 
-struct OverflowQueue {
+pub(super) struct OverflowQueue {
     items: SpinLock<VecDeque<OverflowItem>>,
     event: crate::kcore::StaticEvent,
 }
@@ -48,7 +48,7 @@ impl OverflowQueue {
             .init(crate::kcore::EventKind::Synchronization, false);
     }
 
-    fn post(&'static self, item: OverflowItem) {
+    pub(super) fn post(&'static self, item: OverflowItem) {
         self.items.lock().push_back(item);
         self.event.get().set_with_boost(1);
     }
@@ -58,8 +58,8 @@ impl OverflowQueue {
     }
 }
 
-static NORMAL_QUEUE: OverflowQueue = OverflowQueue::new();
-static PAGING_QUEUE: OverflowQueue = OverflowQueue::new();
+pub(super) static NORMAL_QUEUE: OverflowQueue = OverflowQueue::new();
+pub(super) static PAGING_QUEUE: OverflowQueue = OverflowQueue::new();
 static STARTED: nk_kcore::BootOnce<()> = nk_kcore::BootOnce::new();
 
 fn worker_loop(queue_idx: usize) {
@@ -96,38 +96,4 @@ pub(crate) fn init() -> Result<(), &'static str> {
     thread::create(worker_loop, 1, 16, thread::ANYWHERE)
         .map_err(|_| "cannot spawn FsRtl paging-file stack-overflow thread")?;
     Ok(())
-}
-
-/// [`FsRtlPostStackOverflow`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtlpoststackoverflow):
-/// queue a normal file-system stack-overflow routine onto the dedicated overflow thread.
-///
-/// # Safety
-/// `routine` may be invoked on the worker thread with `(context, event)`.
-pub(crate) unsafe extern "C" fn FsRtlPostStackOverflow(
-    context: *mut c_void,
-    event: *mut KEVENT,
-    stack_overflow_routine: StackOverflowRoutine,
-) {
-    NORMAL_QUEUE.post(OverflowItem {
-        context,
-        event,
-        routine: stack_overflow_routine,
-    });
-}
-
-/// [`FsRtlPostPagingFileStackOverflow`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtlpostpagingfilestackoverflow):
-/// queue a paging-file stack-overflow routine onto the dedicated paging-file overflow thread.
-///
-/// # Safety
-/// `routine` may be invoked on the worker thread with `(context, event)`.
-pub(crate) unsafe extern "C" fn FsRtlPostPagingFileStackOverflow(
-    context: *mut c_void,
-    event: *mut KEVENT,
-    stack_overflow_routine: StackOverflowRoutine,
-) {
-    PAGING_QUEUE.post(OverflowItem {
-        context,
-        event,
-        routine: stack_overflow_routine,
-    });
 }

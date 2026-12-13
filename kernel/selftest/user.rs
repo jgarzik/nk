@@ -1287,7 +1287,10 @@ nk_user_stub_cb_end:
                 let mut apc_state = core::mem::MaybeUninit::<nk_ntabi::ke::KAPC_STATE>::zeroed();
                 // SAFETY: attaching to our live `proc` and detaching before leaving scope.
                 unsafe {
-                    process::KeStackAttachProcess(proc.cast(), apc_state.as_mut_ptr());
+                    crate::process::exports::KeStackAttachProcess(
+                        proc.cast(),
+                        apc_state.as_mut_ptr(),
+                    );
                 }
                 let mut guard_base: *mut core::ffi::c_void = core::ptr::null_mut();
                 let mut guard_size: usize = memory::PAGE_SIZE;
@@ -1312,7 +1315,7 @@ nk_user_stub_cb_end:
                 };
                 // SAFETY: detaching from `proc`.
                 unsafe {
-                    process::KeUnstackDetachProcess(apc_state.as_mut_ptr());
+                    crate::process::exports::KeUnstackDetachProcess(apc_state.as_mut_ptr());
                 }
                 if st_alloc != STATUS_SUCCESS || guard_base.is_null() {
                     return Err("failed to allocate PAGE_GUARD user page");
@@ -1405,7 +1408,7 @@ nk_user_stub_cb_end:
                             break;
                         }
                         let mut delay = -10_000i64;
-                        let _ = wait::KeDelayExecutionThread(0, 0, &raw mut delay);
+                        let _ = crate::kcore::exports::KeDelayExecutionThread(0, 0, &raw mut delay);
                     }
                     t.request_terminate(nk_ntabi::status::STATUS_SUCCESS);
                     let timeout: i64 = -20_000_000; // 2 s
@@ -1432,7 +1435,8 @@ nk_user_stub_cb_end:
     }
 
     pub(super) fn run_vm() -> Result<(), &'static str> {
-        use crate::io::mdl::{IoAllocateMdl, IoFreeMdl, MmUnlockPages, probe_and_lock};
+        use crate::io::exports::{IoAllocateMdl, IoFreeMdl, MmUnlockPages};
+        use crate::io::mdl::probe_and_lock;
         use crate::syscall::zw;
         use core::ffi::c_void;
         use nk_memory::protect::*;
@@ -1455,7 +1459,7 @@ nk_user_stub_cb_end:
         // SAFETY: attaching to our live `proc` and detaching before returning.
         unsafe {
             let mut apc_state = core::mem::zeroed::<KAPC_STATE>();
-            process::KeStackAttachProcess(proc.cast(), &raw mut apc_state);
+            crate::process::exports::KeStackAttachProcess(proc.cast(), &raw mut apc_state);
 
             let res = (|| -> Result<(), &'static str> {
                 let cur = (-1isize) as *mut c_void;
@@ -1713,7 +1717,7 @@ nk_user_stub_cb_end:
 
                 // 8b. MmCopyVirtualMemory round-trip across user pages.
                 let mut copied = 0usize;
-                let st_cpy = memory::vm::MmCopyVirtualMemory(
+                let st_cpy = memory::exports::MmCopyVirtualMemory(
                     proc.cast(),
                     ebase.cast_const(),
                     proc.cast(),
@@ -1736,8 +1740,11 @@ nk_user_stub_cb_end:
                 }
 
                 // 8c. MmSecureVirtualMemory blocks free and incompatible protect until released.
-                let sec_h =
-                    memory::vm::MmSecureVirtualMemory(ebase, memory::PAGE_SIZE, PAGE_READWRITE);
+                let sec_h = memory::exports::MmSecureVirtualMemory(
+                    ebase,
+                    memory::PAGE_SIZE,
+                    PAGE_READWRITE,
+                );
                 if sec_h.is_null() {
                     return Err("MmSecureVirtualMemory returned null");
                 }
@@ -1759,7 +1766,7 @@ nk_user_stub_cb_end:
                     PAGE_READONLY,
                     &raw mut old_p,
                 );
-                memory::vm::MmUnsecureVirtualMemory(sec_h);
+                memory::exports::MmUnsecureVirtualMemory(sec_h);
                 if free_blocked != nk_ntabi::status::STATUS_UNABLE_TO_FREE_VM
                     || prot_blocked != nk_ntabi::status::STATUS_CONFLICTING_ADDRESSES
                 {
@@ -2031,7 +2038,7 @@ nk_user_stub_cb_end:
                 if zbuf.is_null() {
                     return Err("pool alloc for MmMdlPagesAreZero failed");
                 }
-                let zmdl = crate::io::mdl::IoAllocateMdl(
+                let zmdl = crate::io::exports::IoAllocateMdl(
                     zbuf.cast(),
                     memory::PAGE_SIZE as u32,
                     0,
@@ -2042,11 +2049,11 @@ nk_user_stub_cb_end:
                     memory::pool::free(zbuf).ok();
                     return Err("IoAllocateMdl for MmMdlPagesAreZero failed");
                 }
-                crate::io::mdl::MmBuildMdlForNonPagedPool(zmdl);
-                let all_zero = crate::io::mdl::MmMdlPagesAreZero(zmdl);
+                crate::io::exports::MmBuildMdlForNonPagedPool(zmdl);
+                let all_zero = crate::io::exports::MmMdlPagesAreZero(zmdl);
                 zbuf.add(123).write(0x5A);
-                let not_zero = crate::io::mdl::MmMdlPagesAreZero(zmdl);
-                crate::io::mdl::IoFreeMdl(zmdl);
+                let not_zero = crate::io::exports::MmMdlPagesAreZero(zmdl);
+                crate::io::exports::IoFreeMdl(zmdl);
                 memory::pool::free(zbuf).ok();
                 if all_zero != 1 || not_zero != 0 {
                     return Err("MmMdlPagesAreZero returned wrong result");
@@ -2087,7 +2094,7 @@ nk_user_stub_cb_end:
                 Ok(())
             })();
 
-            process::KeUnstackDetachProcess(&raw mut apc_state);
+            crate::process::exports::KeUnstackDetachProcess(&raw mut apc_state);
             drop(proc_ref);
             res
         }
@@ -2194,7 +2201,7 @@ nk_user_stub_cb_end:
         // SAFETY: attach to `proc` and detach before dropping `proc_ref`.
         unsafe {
             let mut apc_state = core::mem::zeroed::<KAPC_STATE>();
-            process::KeStackAttachProcess(proc, &raw mut apc_state);
+            crate::process::exports::KeStackAttachProcess(proc, &raw mut apc_state);
 
             let res = (|| -> Result<(), &'static str> {
                 let cur = (-1isize) as *mut c_void;
@@ -2428,7 +2435,7 @@ nk_user_stub_cb_end:
                 Ok(())
             })();
 
-            process::KeUnstackDetachProcess(&raw mut apc_state);
+            crate::process::exports::KeUnstackDetachProcess(&raw mut apc_state);
             drop(proc_ref);
             res
         }?;
@@ -2523,14 +2530,14 @@ nk_user_stub_cb_end:
 
     #[cfg(target_arch = "x86_64")]
     pub(super) fn run_session() -> Result<(), &'static str> {
-        use crate::memory::session::{
+        use crate::memory::exports::MmCreateSection;
+        use crate::memory::exports::{
             MmCommitSessionMappedView, MmMapViewInSessionSpace, MmUnmapViewInSessionSpace,
-            SESSION_VIEW_BASE,
         };
-        use crate::memory::view::MmCreateSection;
+        use crate::memory::session::SESSION_VIEW_BASE;
         use crate::object::object;
         use crate::process::session as ps_session;
-        use crate::rtl::{RtlGetActiveConsoleId, RtlSetActiveConsoleId};
+        use crate::rtl::exports::{RtlGetActiveConsoleId, RtlSetActiveConsoleId};
         use core::ffi::c_void;
         use nk_memory::protect::PAGE_READWRITE;
         use nk_ntabi::ke::KAPC_STATE;
@@ -2566,20 +2573,26 @@ nk_user_stub_cb_end:
         }
         // SAFETY: all three processes are live via their ObRefs.
         unsafe {
-            if process::PsGetProcessSessionIdEx(p1a.cast()) != 1
-                || process::PsGetProcessSessionIdEx(p1b.cast()) != 1
-                || process::PsGetProcessSessionIdEx(p2.cast()) != 2
+            if crate::process::exports::PsGetProcessSessionIdEx(p1a.cast()) != 1
+                || crate::process::exports::PsGetProcessSessionIdEx(p1b.cast()) != 1
+                || crate::process::exports::PsGetProcessSessionIdEx(p2.cast()) != 2
             {
                 return Err("PsGetProcessSessionIdEx mismatch");
             }
             // Exercise Win32Process setter/getter on p1a and clear before exit.
             let dummy = 0x1234_5678usize as *mut c_void;
-            if process::PsSetProcessWin32Process(p1a.cast(), dummy, core::ptr::null_mut())
-                != STATUS_SUCCESS
-                || process::PsGetProcessWin32Process(p1a.cast()) != dummy
-                || process::PsSetProcessWin32Process(p1a.cast(), core::ptr::null_mut(), dummy)
-                    != STATUS_SUCCESS
-                || !process::PsGetProcessWin32Process(p1a.cast()).is_null()
+            if crate::process::exports::PsSetProcessWin32Process(
+                p1a.cast(),
+                dummy,
+                core::ptr::null_mut(),
+            ) != STATUS_SUCCESS
+                || crate::process::exports::PsGetProcessWin32Process(p1a.cast()) != dummy
+                || crate::process::exports::PsSetProcessWin32Process(
+                    p1a.cast(),
+                    core::ptr::null_mut(),
+                    dummy,
+                ) != STATUS_SUCCESS
+                || !crate::process::exports::PsGetProcessWin32Process(p1a.cast()).is_null()
             {
                 return Err("PsSetProcessWin32Process round-trip failed");
             }
@@ -2636,7 +2649,7 @@ nk_user_stub_cb_end:
 
             // 1. Attach to p1a (Session 1): map SEC_RESERVE section, commit page 0, write sentinel.
             // SAFETY: `p1a` is live; detached before returning.
-            unsafe { process::KeStackAttachProcess(p1a.cast(), &raw mut apc) };
+            unsafe { crate::process::exports::KeStackAttachProcess(p1a.cast(), &raw mut apc) };
             let mut vs1: usize = 0;
             // SAFETY: `sec1` is a live section; pointers are valid.
             let st = unsafe { MmMapViewInSessionSpace(sec1, &raw mut base1, &raw mut vs1) };
@@ -2650,12 +2663,12 @@ nk_user_stub_cb_end:
                 Ok(())
             };
             // SAFETY: matching attach above.
-            unsafe { process::KeUnstackDetachProcess(&raw mut apc) };
+            unsafe { crate::process::exports::KeUnstackDetachProcess(&raw mut apc) };
             step1?;
 
             // 2. Attach to p1b (same Session 1): verify same VA sees p1a's write and update it.
             // SAFETY: `p1b` is live.
-            unsafe { process::KeStackAttachProcess(p1b.cast(), &raw mut apc) };
+            unsafe { crate::process::exports::KeStackAttachProcess(p1b.cast(), &raw mut apc) };
             // SAFETY: Session 1 has page 0 committed at `base1`.
             let seen = unsafe { base1.cast::<u64>().read_volatile() };
             let step2 = if seen != 0x5345_5353_0001_1111 {
@@ -2666,12 +2679,12 @@ nk_user_stub_cb_end:
                 Ok(())
             };
             // SAFETY: matching attach above.
-            unsafe { process::KeUnstackDetachProcess(&raw mut apc) };
+            unsafe { crate::process::exports::KeUnstackDetachProcess(&raw mut apc) };
             step2?;
 
             // 3. Attach to p2 (Session 2): map sec2 at the SAME VA and write a distinct value.
             // SAFETY: `p2` is live.
-            unsafe { process::KeStackAttachProcess(p2.cast(), &raw mut apc) };
+            unsafe { crate::process::exports::KeStackAttachProcess(p2.cast(), &raw mut apc) };
             let mut vs2: usize = 0;
             // SAFETY: `sec2` is a live section; pointers are valid.
             let st = unsafe { MmMapViewInSessionSpace(sec2, &raw mut base2, &raw mut vs2) };
@@ -2683,16 +2696,16 @@ nk_user_stub_cb_end:
                 Ok(())
             };
             // SAFETY: matching attach above.
-            unsafe { process::KeUnstackDetachProcess(&raw mut apc) };
+            unsafe { crate::process::exports::KeUnstackDetachProcess(&raw mut apc) };
             step3?;
 
             // 4. Re-attach to p1a (Session 1): confirm Session 2 write did not alias Session 1.
             // SAFETY: `p1a` is live.
-            unsafe { process::KeStackAttachProcess(p1a.cast(), &raw mut apc) };
+            unsafe { crate::process::exports::KeStackAttachProcess(p1a.cast(), &raw mut apc) };
             // SAFETY: Session 1 page 0 still committed at `base1`.
             let s1_after = unsafe { base1.cast::<u64>().read_volatile() };
             // SAFETY: matching attach above.
-            unsafe { process::KeUnstackDetachProcess(&raw mut apc) };
+            unsafe { crate::process::exports::KeUnstackDetachProcess(&raw mut apc) };
             if s1_after != 0x5345_5353_0001_BEEF {
                 return Err("Session 1 view corrupted by Session 2 mapping at same VA");
             }
@@ -2701,11 +2714,11 @@ nk_user_stub_cb_end:
             // coalescing and leave the heap + view for Session 2 teardown to
             // reclaim automatically.
             // SAFETY: `p2` is live.
-            unsafe { process::KeStackAttachProcess(p2.cast(), &raw mut apc) };
+            unsafe { crate::process::exports::KeStackAttachProcess(p2.cast(), &raw mut apc) };
             let step5 = (|| -> Result<(), &'static str> {
                 // SAFETY: `base2` is a committed 2-page Session 2 mapping.
                 let heap = unsafe {
-                    crate::rtl::heap::RtlCreateHeap(
+                    crate::rtl::exports::RtlCreateHeap(
                         0,
                         base2,
                         2 * memory::PAGE_SIZE,
@@ -2719,7 +2732,7 @@ nk_user_stub_cb_end:
                 }
                 let alloc = |sz: usize| {
                     // SAFETY: `heap` is live for the duration of this scope.
-                    unsafe { crate::rtl::heap::RtlAllocateHeap(heap, 0, sz) }
+                    unsafe { crate::rtl::exports::RtlAllocateHeap(heap, 0, sz) }
                 };
                 let a = alloc(64);
                 let b = alloc(64);
@@ -2727,9 +2740,9 @@ nk_user_stub_cb_end:
                     return Err("Session 2 RtlAllocateHeap failed");
                 }
                 // SAFETY: `a` and `b` came from `heap`.
-                let freed_a = unsafe { crate::rtl::heap::RtlFreeHeap(heap, 0, a) };
+                let freed_a = unsafe { crate::rtl::exports::RtlFreeHeap(heap, 0, a) };
                 // SAFETY: as above.
-                let freed_b = unsafe { crate::rtl::heap::RtlFreeHeap(heap, 0, b) };
+                let freed_b = unsafe { crate::rtl::exports::RtlFreeHeap(heap, 0, b) };
                 if freed_a == 0 || freed_b == 0 {
                     return Err("Session 2 RtlFreeHeap failed");
                 }
@@ -2745,7 +2758,7 @@ nk_user_stub_cb_end:
                 Ok(())
             })();
             // SAFETY: matching attach above.
-            unsafe { process::KeUnstackDetachProcess(&raw mut apc) };
+            unsafe { crate::process::exports::KeUnstackDetachProcess(&raw mut apc) };
             step5?;
 
             // 6. Pin Session 2 with a `SessionRef`, detach its last process
@@ -2756,7 +2769,7 @@ nk_user_stub_cb_end:
                 .ok_or("session_ref(2) missing while p2 is still attached")?;
             ps_session::detach_process_session(&p2_ref);
             // SAFETY: `p2` is live.
-            if unsafe { process::PsGetProcessSessionIdEx(p2.cast()) } != u32::MAX {
+            if unsafe { crate::process::exports::PsGetProcessSessionIdEx(p2.cast()) } != u32::MAX {
                 return Err("detach_process_session did not clear Process session ID");
             }
             if ps_session::session_ref(2).is_some() {
@@ -2775,17 +2788,17 @@ nk_user_stub_cb_end:
         let mut apc = unsafe { core::mem::zeroed::<KAPC_STATE>() };
         if !base1.is_null() {
             // SAFETY: `p1a` is live.
-            unsafe { process::KeStackAttachProcess(p1a.cast(), &raw mut apc) };
+            unsafe { crate::process::exports::KeStackAttachProcess(p1a.cast(), &raw mut apc) };
             let _ = MmUnmapViewInSessionSpace(base1);
             // SAFETY: matching attach.
-            unsafe { process::KeUnstackDetachProcess(&raw mut apc) };
+            unsafe { crate::process::exports::KeUnstackDetachProcess(&raw mut apc) };
         }
         if !base2.is_null() {
             // SAFETY: `p2` is live.
-            unsafe { process::KeStackAttachProcess(p2.cast(), &raw mut apc) };
+            unsafe { crate::process::exports::KeStackAttachProcess(p2.cast(), &raw mut apc) };
             let _ = MmUnmapViewInSessionSpace(base2);
             // SAFETY: matching attach.
-            unsafe { process::KeUnstackDetachProcess(&raw mut apc) };
+            unsafe { crate::process::exports::KeUnstackDetachProcess(&raw mut apc) };
         }
         // SAFETY: owned section references from `MmCreateSection`.
         unsafe {
@@ -2799,9 +2812,10 @@ nk_user_stub_cb_end:
     }
 
     pub(super) fn run_callback() -> Result<(), &'static str> {
+        use crate::process::exports::PsEstablishWin32Callouts;
         use crate::process::win32::{
-            self, CALLOUT_PROCESS, CALLOUT_THREAD, PsEstablishWin32Callouts,
-            Win32ProcessCalloutParams, Win32ThreadCalloutParams,
+            self, CALLOUT_PROCESS, CALLOUT_THREAD, Win32ProcessCalloutParams,
+            Win32ThreadCalloutParams,
         };
         use crate::syscall::shadow::{KeAddSystemServiceTable, KeRemoveSystemServiceTable};
         use core::ffi::c_void;
@@ -2838,14 +2852,16 @@ nk_user_stub_cb_end:
                     let p = unsafe { &*params.cast::<Win32ProcessCalloutParams>() };
                     if p.initialize != 0 {
                         // SAFETY: `p.process` is a live `EPROCESS`.
-                        let cur = unsafe { process::PsGetProcessWin32Process(p.process.cast()) };
+                        let cur = unsafe {
+                            crate::process::exports::PsGetProcessWin32Process(p.process.cast())
+                        };
                         if !cur.is_null() {
                             return STATUS_ALREADY_WIN32;
                         }
                         PROC_INIT.fetch_add(1, Ordering::SeqCst);
                         // SAFETY: `p.process` is live.
                         unsafe {
-                            process::PsSetProcessWin32Process(
+                            crate::process::exports::PsSetProcessWin32Process(
                                 p.process.cast(),
                                 0x1001usize as *mut c_void,
                                 core::ptr::null_mut(),
@@ -2855,8 +2871,9 @@ nk_user_stub_cb_end:
                         PROC_EXIT.fetch_add(1, Ordering::SeqCst);
                         // SAFETY: `p.process` is live.
                         unsafe {
-                            let cur = process::PsGetProcessWin32Process(p.process.cast());
-                            process::PsSetProcessWin32Process(
+                            let cur =
+                                crate::process::exports::PsGetProcessWin32Process(p.process.cast());
+                            crate::process::exports::PsSetProcessWin32Process(
                                 p.process.cast(),
                                 core::ptr::null_mut(),
                                 cur,
@@ -2871,7 +2888,7 @@ nk_user_stub_cb_end:
                         THREAD_INIT.fetch_add(1, Ordering::SeqCst);
                         // SAFETY: `t.thread` is live.
                         unsafe {
-                            process::PsSetThreadWin32Thread(
+                            crate::process::exports::PsSetThreadWin32Thread(
                                 t.thread.cast(),
                                 0x2002usize as *mut c_void,
                                 core::ptr::null_mut(),
@@ -2881,8 +2898,9 @@ nk_user_stub_cb_end:
                         THREAD_EXIT.fetch_add(1, Ordering::SeqCst);
                         // SAFETY: `t.thread` is live.
                         unsafe {
-                            let cur = process::PsGetThreadWin32Thread(t.thread.cast());
-                            process::PsSetThreadWin32Thread(
+                            let cur =
+                                crate::process::exports::PsGetThreadWin32Thread(t.thread.cast());
+                            crate::process::exports::PsSetThreadWin32Thread(
                                 t.thread.cast(),
                                 core::ptr::null_mut(),
                                 cur,
@@ -3215,7 +3233,7 @@ nk_user_stub_cb_end:
     ///   and `NtProtectVirtualMemory` enforces section max protection;
     /// - `MmIsIoSpaceActive` tracks real `MmMapIoSpaceEx`/`MmUnmapIoSpace` state.
     pub(super) fn run_mm_hardening() -> Result<(), &'static str> {
-        use crate::memory::view::MmCreateSection;
+        use crate::memory::exports::MmCreateSection;
         use crate::syscall::zw;
         use core::ffi::c_void;
         use core::mem::MaybeUninit;
@@ -3232,25 +3250,31 @@ nk_user_stub_cb_end:
         };
 
         // 1. M-16: `MmIsIoSpaceActive` tracks real active I/O space mappings.
-        if memory::MmIsIoSpaceActive(-1, 4096) != 0 || memory::MmIsIoSpaceActive(0x1000, 0) != 0 {
+        if memory::exports::MmIsIoSpaceActive(-1, 4096) != 0
+            || memory::exports::MmIsIoSpaceActive(0x1000, 0) != 0
+        {
             return Err("MmIsIoSpaceActive accepted invalid range");
         }
         let test_frame =
             memory::OwnedFrame::alloc().ok_or("no frame for MmIsIoSpaceActive test")?;
         let test_pa = test_frame.pa();
-        if memory::MmIsIoSpaceActive(test_pa.raw() as i64, memory::PAGE_SIZE) != 0 {
+        if memory::exports::MmIsIoSpaceActive(test_pa.raw() as i64, memory::PAGE_SIZE) != 0 {
             return Err("MmIsIoSpaceActive reported unmapped PA as active");
         }
-        let mapped_io =
-            memory::io::MmMapIoSpaceEx(test_pa.raw() as i64, memory::PAGE_SIZE, PAGE_READWRITE);
+        let mapped_io = memory::exports::MmMapIoSpaceEx(
+            test_pa.raw() as i64,
+            memory::PAGE_SIZE,
+            PAGE_READWRITE,
+        );
         if mapped_io.is_null() {
             return Err("MmMapIoSpaceEx failed");
         }
         let active_while_mapped =
-            memory::MmIsIoSpaceActive(test_pa.raw() as i64, memory::PAGE_SIZE);
+            memory::exports::MmIsIoSpaceActive(test_pa.raw() as i64, memory::PAGE_SIZE);
         // SAFETY: `mapped_io` came from `MmMapIoSpaceEx` for `PAGE_SIZE` bytes.
-        unsafe { memory::io::MmUnmapIoSpace(mapped_io, memory::PAGE_SIZE) };
-        let active_after_unmap = memory::MmIsIoSpaceActive(test_pa.raw() as i64, memory::PAGE_SIZE);
+        unsafe { memory::exports::MmUnmapIoSpace(mapped_io, memory::PAGE_SIZE) };
+        let active_after_unmap =
+            memory::exports::MmIsIoSpaceActive(test_pa.raw() as i64, memory::PAGE_SIZE);
         drop(test_frame);
         if active_while_mapped != 1 || active_after_unmap != 0 {
             return Err("MmIsIoSpaceActive did not reflect MmMapIoSpaceEx/MmUnmapIoSpace state");
@@ -3262,7 +3286,7 @@ nk_user_stub_cb_end:
         let proc = proc_ref.as_ptr();
         let mut apc = MaybeUninit::<KAPC_STATE>::zeroed();
         // SAFETY: `proc` is live; detached before dropping `proc_ref`.
-        unsafe { process::KeStackAttachProcess(proc, apc.as_mut_ptr()) };
+        unsafe { crate::process::exports::KeStackAttachProcess(proc, apc.as_mut_ptr()) };
 
         let cur = (-1isize) as *mut c_void;
         let vm_res = (|| -> Result<(), &'static str> {
@@ -3625,7 +3649,7 @@ nk_user_stub_cb_end:
                 let mut df_vsz: usize = memory::PAGE_SIZE;
                 // SAFETY: mapping data-file view via `MmMapViewOfSection`.
                 if unsafe {
-                    memory::view::MmMapViewOfSection(
+                    memory::exports::MmMapViewOfSection(
                         df_sec,
                         proc.cast(),
                         &raw mut df_view,
@@ -3730,7 +3754,7 @@ nk_user_stub_cb_end:
         })();
 
         // SAFETY: matching attach above.
-        unsafe { process::KeUnstackDetachProcess(apc.as_mut_ptr()) };
+        unsafe { crate::process::exports::KeUnstackDetachProcess(apc.as_mut_ptr()) };
         vm_res?;
 
         // Process still holds 64 private pages + intermediate page tables.
@@ -3757,7 +3781,9 @@ nk_user_stub_cb_end:
             let p_space = p_ref.space().ok_or("mmproto has no address space")?;
             let mut p_apc = MaybeUninit::<KAPC_STATE>::zeroed();
             // SAFETY: `p_body` is live; balanced with detach below.
-            unsafe { process::KeStackAttachProcess(p_body.cast(), p_apc.as_mut_ptr()) };
+            unsafe {
+                crate::process::exports::KeStackAttachProcess(p_body.cast(), p_apc.as_mut_ptr())
+            };
 
             let proto_res: Result<(), &'static str> = (|| {
                 let cur = (-1isize) as *mut c_void;
@@ -3936,7 +3962,7 @@ nk_user_stub_cb_end:
             })();
 
             // SAFETY: matching attach above.
-            unsafe { process::KeUnstackDetachProcess(p_apc.as_mut_ptr()) };
+            unsafe { crate::process::exports::KeUnstackDetachProcess(p_apc.as_mut_ptr()) };
             drop(p_ref);
             proto_res?;
             memory::pfn::check()?;
@@ -3945,7 +3971,7 @@ nk_user_stub_cb_end:
         // Further VM allocation against the terminated process must fail with
         // `STATUS_PROCESS_IS_TERMINATING`.
         // SAFETY: `proc` is live while `proc_ref` is held.
-        unsafe { process::KeStackAttachProcess(proc.cast(), apc.as_mut_ptr()) };
+        unsafe { crate::process::exports::KeStackAttachProcess(proc.cast(), apc.as_mut_ptr()) };
         let mut after_base: *mut c_void = core::ptr::null_mut();
         let mut after_sz: usize = memory::PAGE_SIZE;
         // SAFETY: kernel-mode ZwAllocateVirtualMemory against torn-down address space.
@@ -3960,7 +3986,7 @@ nk_user_stub_cb_end:
             )
         };
         // SAFETY: matching attach above.
-        unsafe { process::KeUnstackDetachProcess(apc.as_mut_ptr()) };
+        unsafe { crate::process::exports::KeUnstackDetachProcess(apc.as_mut_ptr()) };
         drop(proc_ref);
         if st_after != STATUS_PROCESS_IS_TERMINATING {
             return Err(
@@ -5188,7 +5214,7 @@ fn run_lowmem(r: &mut Report, _info: &BootInfo) {
         let mut apc_state = core::mem::MaybeUninit::<KAPC_STATE>::zeroed();
         // SAFETY: `proc` is live; attach for user-view mapping and streaming, then detach.
         unsafe {
-            process::KeStackAttachProcess(proc.cast(), apc_state.as_mut_ptr());
+            crate::process::exports::KeStackAttachProcess(proc.cast(), apc_state.as_mut_ptr());
         }
 
         let inner_res = (|| -> Result<(), &'static str> {
@@ -5391,7 +5417,7 @@ fn run_lowmem(r: &mut Report, _info: &BootInfo) {
         })();
 
         // SAFETY: detaching from `proc`.
-        unsafe { process::KeUnstackDetachProcess(apc_state.as_mut_ptr()) };
+        unsafe { crate::process::exports::KeUnstackDetachProcess(apc_state.as_mut_ptr()) };
         drop(proc_ref);
         inner_res
     })();

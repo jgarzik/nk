@@ -12,7 +12,7 @@
 //! system stops.
 
 use super::{Rank, SpinLock, irql, pcr, seh, smp, time};
-use crate::arch;
+pub(super) use crate::arch;
 use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use nk_kcore::topology::CpuSet;
 use nk_ntabi::ke::{KIPI_BROADCAST_WORKER, MAXIMUM_GROUPS};
@@ -153,24 +153,24 @@ pub(crate) fn call_on(number: usize, routine: Routine, argument: usize) {
 
 /// One `KeIpiGenericCall`: the driver's function and where the
 /// processors stand.
-struct Broadcast {
-    function: KIPI_BROADCAST_WORKER,
-    context: usize,
+pub(super) struct Broadcast {
+    pub(super) function: KIPI_BROADCAST_WORKER,
+    pub(super) context: usize,
     /// The processor that made the call.
-    caller: u32,
+    pub(super) caller: u32,
     /// The processors that have yet to arrive, the caller among them;
     /// the caller, the last one left, sets it to zero, which lets all
     /// of them go.
     // ATOMIC(protocol(IPI and Cross-CPU Barriers)): synchronous IPI barrier countdown across target CPUs
-    waiting: AtomicU32,
+    pub(super) waiting: AtomicU32,
     /// What the function returned on the caller's processor.
     // ATOMIC(protocol(IPI and Cross-CPU Barriers)): KeIpiGenericCall return value from caller CPU
-    result: AtomicUsize,
+    pub(super) result: AtomicUsize,
 }
 
 /// A processor's part in a `KeIpiGenericCall`: wait until every
 /// processor is here, then run the driver's function.
-fn broadcast(packet: &Broadcast) {
+pub(super) fn broadcast(packet: &Broadcast) {
     let caller = pcr::current_processor() == packet.caller;
     if caller {
         let deadline = time::interrupt_time() + TIMEOUT;
@@ -205,44 +205,6 @@ fn broadcast(packet: &Broadcast) {
     if caller {
         packet.result.store(result, Ordering::Release);
     }
-}
-
-/// [`KeIpiGenericCall`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-keipigenericcall):
-/// run `function(context)` on every processor at once, at the
-/// interprocessor IRQL, and return what it returned on this one. As on
-/// Windows no processor begins the function before every processor has
-/// been interrupted and waits to begin it: while the function runs
-/// anywhere, nothing else runs anywhere.
-///
-/// For callers at or below `DISPATCH_LEVEL`.
-///
-/// # Safety
-/// `function` may be called with `context` on every processor.
-#[allow(non_snake_case)]
-pub(crate) unsafe extern "C" fn KeIpiGenericCall(
-    function: KIPI_BROADCAST_WORKER,
-    context: usize,
-) -> usize {
-    let old = irql::current();
-    if old > irql::DISPATCH_LEVEL {
-        crate::debug::bugcheck(format_args!(
-            "0x0000000A IRQL_NOT_LESS_OR_EQUAL: KeIpiGenericCall at IRQL {old}"
-        ));
-    }
-    // On one processor from here to the end of the call. Snapshot the online
-    // set once so `waiting` and `call_ref`'s target set agree.
-    irql::at(irql::DISPATCH_LEVEL, || {
-        let online = smp::online_set();
-        let packet = Broadcast {
-            function,
-            context,
-            caller: pcr::current_processor(),
-            waiting: AtomicU32::new(online.count()),
-            result: AtomicUsize::new(0),
-        };
-        call_ref(online, &packet, broadcast);
-        packet.result.load(Ordering::Acquire)
-    })
 }
 
 // ---- tests --------------------------------------------------------------
@@ -455,7 +417,7 @@ mod embedded_tests {
         let old = irql::raise(irql::DISPATCH_LEVEL);
         let here = me();
         // SAFETY: the function takes any context.
-        let returned = unsafe { KeIpiGenericCall(together, 0x5151) };
+        let returned = unsafe { crate::kcore::exports::KeIpiGenericCall(together, 0x5151) };
         irql::lower(old);
         if returned != here + 100 {
             return Err("KeIpiGenericCall did not return what the function returned here");
@@ -476,7 +438,7 @@ mod embedded_tests {
                 thread::yield_now();
             }
             // SAFETY: as above.
-            unsafe { KeIpiGenericCall(together, 0) };
+            unsafe { crate::kcore::exports::KeIpiGenericCall(together, 0) };
             thread::settle(threads);
             if EARLY.load(Ordering::Relaxed) != 0 {
                 return Err("the function began before every processor had been interrupted");

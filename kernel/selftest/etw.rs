@@ -8,16 +8,17 @@
 //! Each test calls the exports as a driver does, through their
 //! `extern "C"` signatures, with records and buffers of its own.
 
-use crate::executive::sysinfo::{
+use crate::executive::exports::{
     DbgkWerCaptureLiveKernelDump, MmIsDriverVerifying, PsGetVersion, RtlQueryModuleInformation,
 };
-use crate::io::wmi::{IoWMIDeviceObjectToProviderId, IoWMIRegistrationControl, IoWMIWriteEvent};
-use crate::kcore::bugcheck::{
-    self, KeDeregisterBugCheckReasonCallback, KeRegisterBugCheckReasonCallback, KiBugCheckData,
+use crate::io::exports::{
+    IoWMIDeviceObjectToProviderId, IoWMIRegistrationControl, IoWMIWriteEvent,
 };
+use crate::kcore::bugcheck::{self, KiBugCheckData};
+use crate::kcore::exports::{KeDeregisterBugCheckReasonCallback, KeRegisterBugCheckReasonCallback};
 use crate::syscall::nt::NtQuerySystemInformation;
 use crate::test::{Group, Report, Slot};
-use crate::tracing::{
+use crate::tracing::exports::{
     EtwRegister, EtwRegisterClassicProvider, EtwSetInformation, EtwUnregister, EtwWriteTransfer,
     WmiQueryTraceInformation, WmiTraceMessage,
 };
@@ -1087,7 +1088,7 @@ fn registration_refused() -> Result<(), &'static str> {
                 core::ptr::null_mut(),
                 core::ptr::null_mut(),
             ),
-            crate::tracing::EtwActivityIdControl(3, core::ptr::null_mut()),
+            crate::tracing::exports::EtwActivityIdControl(3, core::ptr::null_mut()),
         )
     };
     if st_null_prov != STATUS_INVALID_PARAMETER
@@ -1575,7 +1576,7 @@ fn wmi(r: &mut Report, _: &BootInfo) {
 /// it goes to the one above, the top of the stack, and names the
 /// device that registered.
 fn wmi_stack(device: *mut DEVICE_OBJECT) -> Result<(), &'static str> {
-    use crate::io::device::{
+    use crate::io::exports::{
         IoAttachDeviceToDeviceStack, IoCreateDevice, IoDeleteDevice, IoDetachDevice,
     };
     let mut upper = core::ptr::null_mut();
@@ -1642,7 +1643,8 @@ fn wmi_open_block() -> Result<(), &'static str> {
     let mut object = core::ptr::without_provenance_mut::<crate::io::wmi::WmiGuidBlock>(0x5A5A);
     // WMIGUID_QUERY | WMIGUID_EXECUTE, as acpi.sys asks.
     // SAFETY: locals that outlive the call.
-    let status = unsafe { crate::io::wmi::IoWMIOpenBlock(&raw const guid, 0x11, &raw mut object) };
+    let status =
+        unsafe { crate::io::exports::IoWMIOpenBlock(&raw const guid, 0x11, &raw mut object) };
     if status != STATUS_WMI_GUID_NOT_FOUND || object.addr() != 0x5A5A {
         return Err("a WMI data block nobody registered was opened, or not reported as unknown");
     }
@@ -1730,7 +1732,7 @@ unsafe fn complete(irp: *mut IRP, status: NTSTATUS, information: usize) -> NTSTA
     unsafe {
         (*irp).IoStatus.Status = status;
         (*irp).IoStatus.Information = information;
-        crate::io::irp::IofCompleteRequest(irp, 0);
+        crate::io::exports::IofCompleteRequest(irp, 0);
     }
     status
 }
@@ -1827,7 +1829,15 @@ fn with_wmi_device(
     let status = unsafe {
         (*driver).MajorFunction[usize::from(IRP_MJ_SYSTEM_CONTROL)] =
             crate::kcore::seh::DriverFn::some(system_control);
-        crate::io::device::IoCreateDevice(driver, 0, core::ptr::null(), 0x22, 0, 0, &raw mut device)
+        crate::io::exports::IoCreateDevice(
+            driver,
+            0,
+            core::ptr::null(),
+            0x22,
+            0,
+            0,
+            &raw mut device,
+        )
     };
     let result = if status == STATUS_SUCCESS {
         SEEN_COUNT.store(0, Ordering::Release);
@@ -1840,7 +1850,7 @@ fn with_wmi_device(
         // Whatever the test left registered.
         wmi_control(device, 2);
         // SAFETY: created just above, with nothing referring to it.
-        unsafe { crate::io::device::IoDeleteDevice(device) };
+        unsafe { crate::io::exports::IoDeleteDevice(device) };
         result
     } else {
         Err("could not create a device object")

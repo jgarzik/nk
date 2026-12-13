@@ -3,7 +3,7 @@
 
 #![deny(unsafe_code)]
 
-use crate::executive::shim;
+use crate::executive::exports as shim;
 use crate::test::{Group, Report};
 use nk_bootinfo::BootInfo;
 use nk_ntabi::status::{STATUS_INVALID_PARAMETER, STATUS_UNSUCCESSFUL};
@@ -28,7 +28,7 @@ fn shim_engine() -> Result<(), &'static str> {
 fn run(r: &mut Report, _: &BootInfo) {
     r.check("ex.shim-engine", shim_engine);
     r.check("ex.secure-kernel", || {
-        if crate::executive::vsl::VslGetSecurePciEnabled() != 0 {
+        if crate::executive::exports::VslGetSecurePciEnabled() != 0 {
             return Err("PCI devices were reported as guarded by a secure kernel");
         }
         Ok(())

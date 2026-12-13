@@ -3,7 +3,7 @@
 //! These routines operate directly on raw pointers without forming Rust
 //! references (`&[u8]` / `&mut [u8]`), avoiding compiler aliasing assumptions
 //! over memory that a Windows driver, firmware, or another CPU may mutate
-//! concurrently (`doc/UNSAFE.md`, Rule 5).
+//! concurrently (`doc/BOUNDARIES.md`, Rule 4).
 //!
 //! Each leaf preserves `RFLAGS.AC` (never executes `stac` or `clac`), so
 //! hardware SMAP remains armed in NK code and `arch::seh::fault_copy` stays

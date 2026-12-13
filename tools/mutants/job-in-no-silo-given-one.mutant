@@ -2,6 +2,6 @@
 # takes whatever its pointer held for the job's silo.
 scenario: x86_64
 fails: ps.job-server-silo
-file: kernel/process/silo.rs
+file: kernel/process/exports/silo.rs
 replace:         STATUS_JOB_NO_CONTAINER
 with:         STATUS_SUCCESS

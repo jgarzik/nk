@@ -9,8 +9,8 @@
 
 use super::USER_OUTPUT;
 use crate::io::file::{self, IoError, IoResult, OpenRequest};
-use crate::io::{device, irp};
-use crate::kcore::{dpc, thread, time, timer};
+use crate::io::irp;
+use crate::kcore::{thread, time};
 use crate::memory::{self, pool, user};
 use crate::test::{Group, Report, Slot};
 use alloc::vec::Vec;
@@ -52,7 +52,7 @@ unsafe fn complete_with(irp: *mut IRP, status: NTSTATUS, information: usize) {
             Status: status,
             Information: information,
         };
-        irp::IofCompleteRequest(irp, 0);
+        crate::io::exports::IofCompleteRequest(irp, 0);
     }
 }
 
@@ -162,7 +162,7 @@ unsafe extern "C" fn open_or_close(_: *mut DEVICE_OBJECT, irp: *mut IRP) -> NTST
             // SAFETY: `location` is live; pend the IRP and arm the static timer.
             unsafe {
                 (*location).Control |= SL_PENDING_RETURNED;
-                timer::KeSetTimer(TIMER.ptr(), -20 * 10_000, DPC.ptr());
+                crate::kcore::exports::KeSetTimer(TIMER.ptr(), -20 * 10_000, DPC.ptr());
             }
             return STATUS_PENDING;
         }
@@ -297,9 +297,13 @@ fn with_driver(test: impl FnOnce() -> Result<u32, &'static str>) -> Result<u32, 
     // SAFETY: the test's own driver object, set up as `driver::load` sets one up.
     let created = unsafe {
         (*driver).MajorFunction = majors;
-        dpc::KeInitializeDpc(DPC.ptr(), Some(complete_held), core::ptr::null_mut());
-        timer::KeInitializeTimer(TIMER.ptr());
-        device::IoCreateDevice(
+        crate::kcore::exports::KeInitializeDpc(
+            DPC.ptr(),
+            Some(complete_held),
+            core::ptr::null_mut(),
+        );
+        crate::kcore::exports::KeInitializeTimer(TIMER.ptr());
+        crate::io::exports::IoCreateDevice(
             driver,
             0,
             &raw const name,
@@ -322,7 +326,7 @@ fn with_driver(test: impl FnOnce() -> Result<u32, &'static str>) -> Result<u32, 
     // SAFETY: `device_object` is live until `IoDeleteDevice` below.
     let open = unsafe { (*device_object).ReferenceCount };
     // SAFETY: `device_object` is live and ready for teardown.
-    unsafe { device::IoDeleteDevice(device_object) };
+    unsafe { crate::io::exports::IoDeleteDevice(device_object) };
     drop(driver_block);
     result.and_then(|n| match open {
         0 => Ok(n),
@@ -774,9 +778,9 @@ fn copy_out_fault() -> Result<u32, &'static str> {
             // SAFETY: `t_irp` was just completed and kept for reuse/reinit.
             unsafe {
                 if direct_init {
-                    irp::IoInitializeIrp(t_irp, (*t_irp).Size, (*t_irp).StackCount)
+                    crate::io::exports::IoInitializeIrp(t_irp, (*t_irp).Size, (*t_irp).StackCount)
                 } else {
-                    irp::IoReuseIrp(t_irp, STATUS_SUCCESS)
+                    crate::io::exports::IoReuseIrp(t_irp, STATUS_SUCCESS)
                 }
             }
             run_once(out_ptr.wrapping_add(0x1000).cast(), 8, false);

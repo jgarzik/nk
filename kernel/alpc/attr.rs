@@ -1,5 +1,7 @@
 //! ALPC message attributes, port sections, section views, resource reserves,
-//! and security contexts (`NtAlpcCreate*` / `NtAlpcDelete*` / `Alpc*MessageAttribute`).
+//! and security contexts (`NtAlpcCreate*` / `NtAlpcDelete*`).
+
+#![deny(unsafe_code)]
 
 use super::{
     AlpcSection, MAX_ALPC_RESERVES, MAX_ALPC_SECTION_SIZE, MAX_PORT_SEC_CTXS, MAX_PORT_SECTIONS,
@@ -11,7 +13,6 @@ use crate::object::handle;
 use crate::object::object::ObRef;
 use crate::syscall::capture::{Requestor, UserVa};
 use alloc::vec::Vec;
-use core::ffi::c_void;
 use nk_alpc::{PortId, ViewTransfer};
 use nk_ntabi::alpc::*;
 use nk_ntabi::ob::Handle;
@@ -416,56 +417,4 @@ pub(super) fn delete_security_context_core(
     let (_obj, port_id) = ref_port(rq, port_handle)?;
     remove_security_context(port_id, context_handle.addr());
     Ok(NtSuccess::SUCCESS)
-}
-
-/// `AlpcInitializeMessageAttribute`: initialize an `ALPC_MESSAGE_ATTRIBUTES`
-/// header and report the required buffer size.
-///
-/// # Safety
-/// `buffer` is null or writable for `buffer_size` bytes; `required_size` is
-/// writable when non-null.
-pub(crate) unsafe extern "C" fn AlpcInitializeMessageAttribute(
-    attribute_flags: u32,
-    buffer: *mut ALPC_MESSAGE_ATTRIBUTES,
-    buffer_size: usize,
-    required_size: *mut usize,
-) -> NTSTATUS {
-    let needed = nk_ntabi::alpc::alpc_header_size(attribute_flags);
-    if !required_size.is_null() {
-        // SAFETY: per the contract.
-        unsafe { required_size.write_unaligned(needed) };
-    }
-    if needed > buffer_size {
-        return STATUS_BUFFER_TOO_SMALL;
-    }
-    if !buffer.is_null() {
-        // SAFETY: `buffer` is valid for at least `needed` bytes.
-        unsafe {
-            buffer.write_unaligned(ALPC_MESSAGE_ATTRIBUTES {
-                AllocatedAttributes: attribute_flags,
-                ValidAttributes: 0,
-            });
-        }
-    }
-    STATUS_SUCCESS
-}
-
-/// `AlpcGetMessageAttribute`: return a pointer to the requested single
-/// attribute inside `buffer`, or null if not allocated or invalid.
-///
-/// # Safety
-/// `buffer` is null or points to a valid `ALPC_MESSAGE_ATTRIBUTES` header.
-pub(crate) unsafe extern "C" fn AlpcGetMessageAttribute(
-    buffer: *mut ALPC_MESSAGE_ATTRIBUTES,
-    attribute_flag: u32,
-) -> *mut c_void {
-    if buffer.is_null() || attribute_flag == 0 || !attribute_flag.is_power_of_two() {
-        return core::ptr::null_mut();
-    }
-    // SAFETY: per the contract.
-    let allocated = unsafe { (*buffer).AllocatedAttributes };
-    match nk_ntabi::alpc::alpc_attr_offset(allocated, attribute_flag) {
-        Some(off) => buffer.cast::<u8>().wrapping_add(off).cast(),
-        None => core::ptr::null_mut(),
-    }
 }

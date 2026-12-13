@@ -16,17 +16,16 @@
 
 #![allow(non_snake_case)]
 
-use crate::kcore::{irql, kspin};
-use core::sync::atomic::{AtomicU32, Ordering};
+pub(super) use crate::kcore::{irql, kspin};
+pub(super) use core::sync::atomic::{AtomicU32, Ordering};
 use nk_executive::spinlock;
-use nk_ntabi::ex::EX_SPIN_LOCK;
-use nk_ntabi::ke::{KIRQL, KSPIN_LOCK, LIST_ENTRY, SINGLE_LIST_ENTRY};
+use nk_ntabi::ke::KSPIN_LOCK;
 
 /// Shared raw `LIST_ENTRY` circular doubly-linked list primitives.
 ///
 /// All reads and writes go through raw pointers (`&raw const` / `&raw mut`)
 /// without forming Rust references over intrusive foreign nodes
-/// (`doc/UNSAFE.md` Rule 3b).
+/// (`doc/BOUNDARIES.md` Rule 4).
 pub(crate) mod list {
     use nk_ntabi::ke::LIST_ENTRY;
 
@@ -145,7 +144,7 @@ fn spin(word: &AtomicU32, seen: u32) {
     core::hint::spin_loop();
 }
 
-fn enter_shared(word: &AtomicU32) {
+pub(super) fn enter_shared(word: &AtomicU32) {
     loop {
         let old = word.load(Ordering::Relaxed);
         match spinlock::enter_shared(old) {
@@ -162,7 +161,7 @@ fn enter_shared(word: &AtomicU32) {
     }
 }
 
-fn enter_exclusive(word: &AtomicU32) {
+pub(super) fn enter_exclusive(word: &AtomicU32) {
     // Claim the word against other writers, then wait out the readers.
     loop {
         let old = word.fetch_or(spinlock::EXCLUSIVE, Ordering::Acquire);
@@ -180,147 +179,9 @@ fn enter_exclusive(word: &AtomicU32) {
     }
 }
 
-fn leave_shared(word: &AtomicU32) {
+pub(super) fn leave_shared(word: &AtomicU32) {
     word.fetch_and(!spinlock::CONTENDED, Ordering::Relaxed);
     word.fetch_sub(1, Ordering::Release);
-}
-
-/// [`ExAcquireSpinLockSharedAtDpcLevel`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exacquirespinlockshareddpclevel).
-///
-/// # Safety
-/// `lock` points to an initialised `EX_SPIN_LOCK`; the caller is at
-/// `DISPATCH_LEVEL` or above.
-pub(crate) unsafe extern "C" fn ExAcquireSpinLockSharedAtDpcLevel(lock: *mut EX_SPIN_LOCK) {
-    // SAFETY: per the contract.
-    enter_shared(unsafe { &*lock });
-}
-
-/// [`ExReleaseSpinLockSharedFromDpcLevel`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exreleasespinlocksharedfromdpclevel).
-///
-/// # Safety
-/// The caller holds `lock` shared.
-pub(crate) unsafe extern "C" fn ExReleaseSpinLockSharedFromDpcLevel(lock: *mut EX_SPIN_LOCK) {
-    // SAFETY: per the contract.
-    leave_shared(unsafe { &*lock });
-}
-
-/// [`ExAcquireSpinLockExclusiveAtDpcLevel`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exacquirespinlockexclusiveatdpclevel).
-///
-/// # Safety
-/// As [`ExAcquireSpinLockSharedAtDpcLevel`].
-pub(crate) unsafe extern "C" fn ExAcquireSpinLockExclusiveAtDpcLevel(lock: *mut EX_SPIN_LOCK) {
-    // SAFETY: per the contract.
-    enter_exclusive(unsafe { &*lock });
-}
-
-/// `ExTryAcquireSpinLockExclusiveAtDpcLevel` (declared in the WDK's
-/// `wdm.h`): take `lock` exclusive only if it is wholly free, without
-/// waiting (`iorate.sys`, `rdyboost.sys`). Returns nonzero if taken. The
-/// pinned kernel claims the word with one compare-exchange from zero, so a
-/// reader, a writer or a waiting writer's contention mark all make it fail.
-///
-/// # Safety
-/// `lock` points to a live `EX_SPIN_LOCK`; the caller is at
-/// `DISPATCH_LEVEL`.
-pub(crate) unsafe extern "C" fn ExTryAcquireSpinLockExclusiveAtDpcLevel(
-    lock: *mut EX_SPIN_LOCK,
-) -> u32 {
-    // SAFETY: per the contract.
-    let word = unsafe { &*lock };
-    u32::from(
-        word.compare_exchange(0, spinlock::EXCLUSIVE, Ordering::Acquire, Ordering::Relaxed)
-            .is_ok(),
-    )
-}
-
-/// [`ExReleaseSpinLockExclusiveFromDpcLevel`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exreleasespinlockexclusivefromdpclevel).
-///
-/// # Safety
-/// The caller holds `lock` exclusive.
-pub(crate) unsafe extern "C" fn ExReleaseSpinLockExclusiveFromDpcLevel(lock: *mut EX_SPIN_LOCK) {
-    // SAFETY: per the contract.
-    unsafe { &*lock }.store(0, Ordering::Release);
-}
-
-/// [`ExTryConvertSharedSpinLockExclusive`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-extryconvertsharedspinlockexclusive):
-/// atomically upgrade the caller's sole shared hold to exclusive without
-/// dropping the lock (`storufs.sys`). Returns nonzero (`1`) if upgraded, `0`
-/// if other readers or a waiting writer are present.
-///
-/// # Safety
-/// `lock` points to a live `EX_SPIN_LOCK` held shared by the caller.
-pub(crate) unsafe extern "C" fn ExTryConvertSharedSpinLockExclusive(
-    lock: *mut EX_SPIN_LOCK,
-) -> u32 {
-    if lock.is_null() {
-        return 0;
-    }
-    // SAFETY: per the contract.
-    let w = unsafe { &*lock };
-    let mut cur = w.load(Ordering::Relaxed);
-    loop {
-        if cur & !spinlock::CONTENDED != 1 {
-            return 0;
-        }
-        match w.compare_exchange_weak(
-            cur,
-            spinlock::EXCLUSIVE,
-            Ordering::AcqRel,
-            Ordering::Relaxed,
-        ) {
-            Ok(_) => return 1,
-            Err(actual) => cur = actual,
-        }
-    }
-}
-
-/// [`ExAcquireSpinLockShared`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exacquirespinlockshared):
-/// raise to `DISPATCH_LEVEL` and take the lock shared. Returns the
-/// previous IRQL.
-///
-/// # Safety
-/// `lock` points to an initialised `EX_SPIN_LOCK`.
-pub(crate) unsafe extern "C" fn ExAcquireSpinLockShared(lock: *mut EX_SPIN_LOCK) -> KIRQL {
-    let old = kspin::raise_driver_irql(irql::DISPATCH_LEVEL);
-    // SAFETY: per the contract.
-    enter_shared(unsafe { &*lock });
-    old
-}
-
-/// [`ExReleaseSpinLockShared`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exreleasespinlockshared).
-///
-/// # Safety
-/// The caller holds `lock` shared, taken with the routine above.
-pub(crate) unsafe extern "C" fn ExReleaseSpinLockShared(lock: *mut EX_SPIN_LOCK, old_irql: KIRQL) {
-    // SAFETY: per the contract.
-    leave_shared(unsafe { &*lock });
-    kspin::lower_driver_irql(old_irql);
-}
-
-/// [`ExAcquireSpinLockExclusive`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exacquirespinlockexclusive):
-/// raise to `DISPATCH_LEVEL` and take the lock for the caller alone.
-/// Returns the previous IRQL.
-///
-/// # Safety
-/// `lock` points to an initialised `EX_SPIN_LOCK`.
-pub(crate) unsafe extern "C" fn ExAcquireSpinLockExclusive(lock: *mut EX_SPIN_LOCK) -> KIRQL {
-    let old = kspin::raise_driver_irql(irql::DISPATCH_LEVEL);
-    // SAFETY: per the contract.
-    enter_exclusive(unsafe { &*lock });
-    old
-}
-
-/// [`ExReleaseSpinLockExclusive`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exreleasespinlockexclusive).
-///
-/// # Safety
-/// The caller holds `lock` exclusive, taken with the routine above.
-pub(crate) unsafe extern "C" fn ExReleaseSpinLockExclusive(
-    lock: *mut EX_SPIN_LOCK,
-    old_irql: KIRQL,
-) {
-    // SAFETY: per the contract.
-    unsafe { &*lock }.store(0, Ordering::Release);
-    kspin::lower_driver_irql(old_irql);
 }
 
 /// Run `change` with the driver's lock held and nothing able to
@@ -328,7 +189,7 @@ pub(crate) unsafe extern "C" fn ExReleaseSpinLockExclusive(
 ///
 /// # Safety
 /// `lock` points to an initialised `KSPIN_LOCK`.
-unsafe fn interlocked<R>(lock: *mut KSPIN_LOCK, change: impl FnOnce() -> R) -> R {
+pub(super) unsafe fn interlocked<R>(lock: *mut KSPIN_LOCK, change: impl FnOnce() -> R) -> R {
     irql::at(irql::HIGH_LEVEL, || {
         // SAFETY: per the contract.
         unsafe { kspin::acquire(lock) };
@@ -339,189 +200,26 @@ unsafe fn interlocked<R>(lock: *mut KSPIN_LOCK, change: impl FnOnce() -> R) -> R
     })
 }
 
-/// [`ExInterlockedInsertHeadList`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exinterlockedinsertheadlist):
-/// put `entry` first. Returns the entry that was first, or null if the
-/// list was empty.
-///
-/// # Safety
-/// `head` is an initialised list guarded by `lock`, and `entry` is
-/// writable and on no list.
-pub(crate) unsafe extern "C" fn ExInterlockedInsertHeadList(
-    head: *mut LIST_ENTRY,
-    entry: *mut LIST_ENTRY,
-    lock: *mut KSPIN_LOCK,
-) -> *mut LIST_ENTRY {
-    let op = || {
-        // SAFETY: `head` is an initialized circular `LIST_ENTRY` guarded by `lock`.
-        let first = unsafe { (*head).Flink };
-        // SAFETY: `head` is guarded by `lock` and `entry` is writable and unlinked.
-        unsafe { super::list::insert_after(head, entry) };
-        if first == head {
-            core::ptr::null_mut()
-        } else {
-            first
-        }
-    };
-    // SAFETY: caller guarantees `lock` points to an initialized `KSPIN_LOCK`.
-    unsafe { interlocked(lock, op) }
-}
-
-/// [`ExInterlockedInsertTailList`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exinterlockedinserttaillist):
-/// put `entry` last. Returns the entry that was last, or null if the
-/// list was empty.
-///
-/// # Safety
-/// As [`ExInterlockedInsertHeadList`].
-pub(crate) unsafe extern "C" fn ExInterlockedInsertTailList(
-    head: *mut LIST_ENTRY,
-    entry: *mut LIST_ENTRY,
-    lock: *mut KSPIN_LOCK,
-) -> *mut LIST_ENTRY {
-    let op = || {
-        // SAFETY: `head` is an initialized circular `LIST_ENTRY` guarded by `lock`.
-        let last = unsafe { (*head).Blink };
-        // SAFETY: `head` is guarded by `lock` and `entry` is writable and unlinked.
-        unsafe { super::list::insert_tail(head, entry) };
-        if last == head {
-            core::ptr::null_mut()
-        } else {
-            last
-        }
-    };
-    // SAFETY: caller guarantees `lock` points to an initialized `KSPIN_LOCK`.
-    unsafe { interlocked(lock, op) }
-}
-
-/// [`ExInterlockedRemoveHeadList`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exinterlockedremoveheadlist):
-/// take the first entry off the list. Null if the list is empty.
-///
-/// # Safety
-/// `head` is an initialised list guarded by `lock`.
-pub(crate) unsafe extern "C" fn ExInterlockedRemoveHeadList(
-    head: *mut LIST_ENTRY,
-    lock: *mut KSPIN_LOCK,
-) -> *mut LIST_ENTRY {
-    let op = || {
-        // SAFETY: `head` is an initialized circular `LIST_ENTRY` guarded by `lock`.
-        unsafe { super::list::remove_head(head) }.unwrap_or(core::ptr::null_mut())
-    };
-    // SAFETY: caller guarantees `lock` points to an initialized `KSPIN_LOCK`.
-    unsafe { interlocked(lock, op) }
-}
-
-/// [`ExInterlockedPushEntryList`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exinterlockedpushentrylist):
-/// put `entry` first on a singly linked list. Returns the entry that
-/// was first, or null.
-///
-/// # Safety
-/// `head` is a singly linked list guarded by `lock`, and `entry` is
-/// writable and on no list.
-pub(crate) unsafe extern "C" fn ExInterlockedPushEntryList(
-    head: *mut SINGLE_LIST_ENTRY,
-    entry: *mut SINGLE_LIST_ENTRY,
-    lock: *mut KSPIN_LOCK,
-) -> *mut SINGLE_LIST_ENTRY {
-    let op = || {
-        // SAFETY: `head` is a valid singly linked list guarded by `lock`.
-        let first = unsafe { (*head).Next };
-        let entry_next = entry
-            .wrapping_byte_add(core::mem::offset_of!(SINGLE_LIST_ENTRY, Next))
-            .cast::<*mut SINGLE_LIST_ENTRY>();
-        // SAFETY: caller guarantees `entry` is writable and unlinked.
-        unsafe { entry_next.write(first) };
-        // SAFETY: `head` is writable and guarded by `lock`.
-        unsafe { (*head).Next = entry };
-        first
-    };
-    // SAFETY: caller guarantees `lock` points to an initialized `KSPIN_LOCK`.
-    unsafe { interlocked(lock, op) }
-}
-
-/// [`ExInterlockedPopEntryList`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exinterlockedpopentrylist):
-/// take the first entry off a singly linked list. Null if it is empty.
-///
-/// # Safety
-/// `head` is a singly linked list guarded by `lock`.
-pub(crate) unsafe extern "C" fn ExInterlockedPopEntryList(
-    head: *mut SINGLE_LIST_ENTRY,
-    lock: *mut KSPIN_LOCK,
-) -> *mut SINGLE_LIST_ENTRY {
-    let op = || {
-        // SAFETY: `head` is a valid singly linked list guarded by `lock`.
-        let first = unsafe { (*head).Next };
-        if !first.is_null() {
-            // SAFETY: `first` is a live `SINGLE_LIST_ENTRY` on `head`'s list under `lock`.
-            let next = unsafe { (*first).Next };
-            // SAFETY: `head` is writable and guarded by `lock`.
-            unsafe { (*head).Next = next };
-        }
-        first
-    };
-    // SAFETY: caller guarantees `lock` points to an initialized `KSPIN_LOCK`.
-    unsafe { interlocked(lock, op) }
-}
-
-/// [`ExInterlockedAddUlong`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exinterlockedaddulong):
-/// add `increment` to `*addend` under `lock` and return the prior value.
-///
-/// # Safety
-/// `addend` is readable/writable and guarded by `lock`.
-pub(crate) unsafe extern "C" fn ExInterlockedAddUlong(
-    addend: *mut u32,
-    increment: u32,
-    lock: *mut KSPIN_LOCK,
-) -> u32 {
-    let op = || {
-        // SAFETY: `addend` is readable under `lock` per caller contract.
-        let prev = unsafe { addend.read_unaligned() };
-        // SAFETY: `addend` is writable under `lock` per caller contract.
-        unsafe { addend.write_unaligned(prev.wrapping_add(increment)) };
-        prev
-    };
-    // SAFETY: caller guarantees `lock` points to an initialized `KSPIN_LOCK`.
-    unsafe { interlocked(lock, op) }
-}
-
-/// [`ExInterlockedAddLargeInteger`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exinterlockedaddlargeinteger):
-/// add `increment` to `*addend` under `lock` and return the prior 64-bit value.
-///
-/// # Safety
-/// `addend` is readable/writable and guarded by `lock`.
-pub(crate) unsafe extern "C" fn ExInterlockedAddLargeInteger(
-    addend: *mut i64,
-    increment: i64,
-    lock: *mut KSPIN_LOCK,
-) -> i64 {
-    let op = || {
-        // SAFETY: `addend` is readable under `lock` per caller contract.
-        let prev = unsafe { addend.read_unaligned() };
-        // SAFETY: `addend` is writable under `lock` per caller contract.
-        unsafe { addend.write_unaligned(prev.wrapping_add(increment)) };
-        prev
-    };
-    // SAFETY: caller guarantees `lock` points to an initialized `KSPIN_LOCK`.
-    unsafe { interlocked(lock, op) }
-}
-
 #[cfg(feature = "selftest")]
 /// The word of a reader/writer spin lock as readers and a writer come
 /// and go, with the IRQL the routines leave; and the lists guarded by a
 /// spin lock, the sequenced list's first entry among them.
 pub(crate) fn self_test() -> Result<(), &'static str> {
-    use nk_ntabi::ex::{SLIST_ENTRY, SLIST_HEADER};
+    use nk_ntabi::ex::{EX_SPIN_LOCK, SLIST_ENTRY, SLIST_HEADER};
+    use nk_ntabi::ke::{LIST_ENTRY, SINGLE_LIST_ENTRY};
     let lock: EX_SPIN_LOCK = EX_SPIN_LOCK::new(0);
     let word = core::ptr::from_ref(&lock).cast_mut();
     let level = irql::current();
     // SAFETY: `lock` is a stack-local initialized `EX_SPIN_LOCK`.
-    let old = unsafe { ExAcquireSpinLockShared(word) };
+    let old = unsafe { super::exports::ExAcquireSpinLockShared(word) };
     // SAFETY: `lock` is initialized and we are at `DISPATCH_LEVEL`.
-    unsafe { ExAcquireSpinLockSharedAtDpcLevel(word) };
+    unsafe { super::exports::ExAcquireSpinLockSharedAtDpcLevel(word) };
     let inside = (old, irql::current(), lock.load(Ordering::Relaxed));
     // SAFETY: releases one shared hold acquired above at `DISPATCH_LEVEL`.
-    unsafe { ExReleaseSpinLockSharedFromDpcLevel(word) };
+    unsafe { super::exports::ExReleaseSpinLockSharedFromDpcLevel(word) };
     let one = lock.load(Ordering::Relaxed);
     // SAFETY: releases the remaining shared hold and restores `old` IRQL.
-    unsafe { ExReleaseSpinLockShared(word, old) };
+    unsafe { super::exports::ExReleaseSpinLockShared(word, old) };
     if inside != (level, irql::DISPATCH_LEVEL, 2) || one != 1 || lock.load(Ordering::Relaxed) != 0 {
         return Err("two readers are not a count of two at DISPATCH_LEVEL");
     }
@@ -529,20 +227,20 @@ pub(crate) fn self_test() -> Result<(), &'static str> {
         return Err("releasing a reader/writer spin lock did not restore the IRQL");
     }
     // SAFETY: `lock` is a stack-local initialized `EX_SPIN_LOCK`.
-    let old = unsafe { ExAcquireSpinLockExclusive(word) };
+    let old = unsafe { super::exports::ExAcquireSpinLockExclusive(word) };
     let inside = (old, irql::current(), lock.load(Ordering::Relaxed));
     // SAFETY: releases the exclusive hold acquired above and restores `old` IRQL.
-    unsafe { ExReleaseSpinLockExclusive(word, old) };
+    unsafe { super::exports::ExReleaseSpinLockExclusive(word, old) };
     if inside != (level, irql::DISPATCH_LEVEL, spinlock::EXCLUSIVE)
         || lock.load(Ordering::Relaxed) != 0
     {
         return Err("a writer is not bit 31 of the word at DISPATCH_LEVEL");
     }
     // SAFETY: `lock` is a stack-local initialized `EX_SPIN_LOCK`.
-    unsafe { ExAcquireSpinLockExclusiveAtDpcLevel(word) };
+    unsafe { super::exports::ExAcquireSpinLockExclusiveAtDpcLevel(word) };
     let held = lock.load(Ordering::Relaxed);
     // SAFETY: releases the exclusive hold acquired immediately above.
-    unsafe { ExReleaseSpinLockExclusiveFromDpcLevel(word) };
+    unsafe { super::exports::ExReleaseSpinLockExclusiveFromDpcLevel(word) };
     if held != spinlock::EXCLUSIVE || lock.load(Ordering::Relaxed) != 0 || irql::current() != level
     {
         return Err("the routines for DISPATCH_LEVEL moved the IRQL or miskept the word");
@@ -570,21 +268,21 @@ pub(crate) fn self_test() -> Result<(), &'static str> {
     let none = core::ptr::null_mut();
     let was = [
         // SAFETY: `head`, `a`, and `guard` are stack locals exclusively owned by this test.
-        unsafe { ExInterlockedInsertHeadList(head, a, guard) },
+        unsafe { super::exports::ExInterlockedInsertHeadList(head, a, guard) },
         // SAFETY: `head`, `b`, and `guard` are stack locals exclusively owned by this test.
-        unsafe { ExInterlockedInsertTailList(head, b, guard) },
+        unsafe { super::exports::ExInterlockedInsertTailList(head, b, guard) },
         // SAFETY: `head`, `c`, and `guard` are stack locals exclusively owned by this test.
-        unsafe { ExInterlockedInsertHeadList(head, c, guard) },
+        unsafe { super::exports::ExInterlockedInsertHeadList(head, c, guard) },
     ];
     let taken = [
         // SAFETY: `head` and `guard` are live stack locals.
-        unsafe { ExInterlockedRemoveHeadList(head, guard) },
+        unsafe { super::exports::ExInterlockedRemoveHeadList(head, guard) },
         // SAFETY: `head` and `guard` are live stack locals.
-        unsafe { ExInterlockedRemoveHeadList(head, guard) },
+        unsafe { super::exports::ExInterlockedRemoveHeadList(head, guard) },
         // SAFETY: `head` and `guard` are live stack locals.
-        unsafe { ExInterlockedRemoveHeadList(head, guard) },
+        unsafe { super::exports::ExInterlockedRemoveHeadList(head, guard) },
         // SAFETY: `head` and `guard` are live stack locals.
-        unsafe { ExInterlockedRemoveHeadList(head, guard) },
+        unsafe { super::exports::ExInterlockedRemoveHeadList(head, guard) },
     ];
     // SAFETY: `head` is an initialized stack-local `LIST_ENTRY`.
     let head_flink = unsafe { (*head).Flink };
@@ -592,9 +290,9 @@ pub(crate) fn self_test() -> Result<(), &'static str> {
         return Err("the interlocked list routines linked or returned the wrong entries");
     }
     // SAFETY: `head`, `a`, and `guard` are stack locals and `a` was removed above.
-    let empty = unsafe { ExInterlockedInsertTailList(head, a, guard) };
+    let empty = unsafe { super::exports::ExInterlockedInsertTailList(head, a, guard) };
     // SAFETY: `head` and `guard` are live stack locals.
-    let removed = unsafe { ExInterlockedRemoveHeadList(head, guard) };
+    let removed = unsafe { super::exports::ExInterlockedRemoveHeadList(head, guard) };
     if !empty.is_null() || removed != a {
         return Err("an insert at the tail of an empty list did not return null");
     }
@@ -620,17 +318,17 @@ pub(crate) fn self_test() -> Result<(), &'static str> {
     let none = core::ptr::null_mut();
     let was = [
         // SAFETY: `stack`, `x`, and `guard` are stack locals exclusively owned by this test.
-        unsafe { ExInterlockedPushEntryList(stack, x, guard) },
+        unsafe { super::exports::ExInterlockedPushEntryList(stack, x, guard) },
         // SAFETY: `stack`, `y`, and `guard` are stack locals exclusively owned by this test.
-        unsafe { ExInterlockedPushEntryList(stack, y, guard) },
+        unsafe { super::exports::ExInterlockedPushEntryList(stack, y, guard) },
     ];
     let taken = [
         // SAFETY: `stack` and `guard` are live stack locals.
-        unsafe { ExInterlockedPopEntryList(stack, guard) },
+        unsafe { super::exports::ExInterlockedPopEntryList(stack, guard) },
         // SAFETY: `stack` and `guard` are live stack locals.
-        unsafe { ExInterlockedPopEntryList(stack, guard) },
+        unsafe { super::exports::ExInterlockedPopEntryList(stack, guard) },
         // SAFETY: `stack` and `guard` are live stack locals.
-        unsafe { ExInterlockedPopEntryList(stack, guard) },
+        unsafe { super::exports::ExInterlockedPopEntryList(stack, guard) },
     ];
     if was != [none, x] || taken != [y, x, none] {
         return Err("the interlocked push and pop are not last in, first out");
@@ -646,21 +344,21 @@ pub(crate) fn self_test() -> Result<(), &'static str> {
     };
     let (header, entry) = (&raw mut header, &raw mut entry);
     // SAFETY: `header` is a 16-byte aligned stack-local `SLIST_HEADER`.
-    unsafe { super::slist::InitializeSListHead(header) };
+    unsafe { crate::executive::exports::InitializeSListHead(header) };
     // SAFETY: `header` was just initialized above.
-    let first = unsafe { super::slist::FirstEntrySList(header) };
+    let first = unsafe { crate::executive::exports::FirstEntrySList(header) };
     // SAFETY: `header` and `entry` are aligned stack locals exclusively owned by this test.
-    unsafe { super::slist::ExpInterlockedPushEntrySList(header, entry) };
+    unsafe { crate::executive::exports::ExpInterlockedPushEntrySList(header, entry) };
     // SAFETY: `header` is a live stack-local `SLIST_HEADER`.
-    let then = unsafe { super::slist::FirstEntrySList(header) };
+    let then = unsafe { crate::executive::exports::FirstEntrySList(header) };
     // SAFETY: `header` is a live stack-local `SLIST_HEADER`.
-    let depth = unsafe { super::slist::ExQueryDepthSList(header) };
+    let depth = unsafe { crate::executive::exports::ExQueryDepthSList(header) };
     if !first.is_null() || then != entry || depth != 1 {
         return Err("FirstEntrySList is not the entry a pop would give");
     }
 
     // `ExAllocatePool` is the pool under the tag `None`.
-    let block = crate::memory::pool::ExAllocatePool(0, 40);
+    let block = crate::memory::exports::ExAllocatePool(0, 40);
     let labelled = crate::memory::pool::info(block.addr());
     // SAFETY: `block` was just allocated by `ExAllocatePool` above.
     drop(unsafe { crate::memory::pool::PoolBlock::adopt(block.cast()) });
@@ -670,7 +368,7 @@ pub(crate) fn self_test() -> Result<(), &'static str> {
     let (mut longest, mut shortest, mut current) = (0u32, 0u32, 0u32);
     // SAFETY: three locals.
     unsafe {
-        crate::kcore::time::ExQueryTimerResolution(
+        crate::kcore::exports::ExQueryTimerResolution(
             &raw mut longest,
             &raw mut shortest,
             &raw mut current,

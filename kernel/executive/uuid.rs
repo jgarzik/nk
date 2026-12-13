@@ -16,12 +16,13 @@
 //! counter and the time since boot. That is little entropy, and none of
 //! it secret; a locally unique UUID promises neither.
 
+#![cfg_attr(not(feature = "selftest"), deny(unsafe_code))]
 #![allow(non_snake_case)]
 
-use crate::arch;
-use crate::kcore::{Rank, SpinLock, time};
-use crate::syscall::capture::Requestor;
-use nk_executive::uuid::{self, RPC_NT_UUID_LOCAL_ONLY, Sequencer};
+pub(super) use crate::arch;
+pub(super) use crate::kcore::{Rank, SpinLock, time};
+pub(super) use crate::syscall::capture::Requestor;
+use nk_executive::uuid::{self, Sequencer};
 use nk_ntabi::ex::GUID;
 use nk_ntabi::status::{NTSTATUS, NtResult, NtSuccess, STATUS_ACCESS_DENIED};
 
@@ -58,22 +59,6 @@ pub(crate) fn create() -> GUID {
             bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15],
         ],
     }
-}
-
-/// [`ExUuidCreate`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-exuuidcreate):
-/// a new version-1 UUID, later in time than every one before it.
-/// Always `RPC_NT_UUID_LOCAL_ONLY`: see the top of the file. Windows'
-/// `STATUS_RETRY`, for a caller faster than its clock, is never
-/// returned.
-///
-/// # Safety
-/// `uuid` points to writable storage for a `GUID`.
-#[deprecated(note = "NT export shim; interior code must call `executive::uuid::create`")]
-pub(crate) unsafe extern "C" fn ExUuidCreate(uuid: *mut GUID) -> NTSTATUS {
-    let g = create();
-    // SAFETY: per the contract.
-    unsafe { uuid.write_unaligned(g) };
-    RPC_NT_UUID_LOCAL_ONLY as NTSTATUS
 }
 
 /// Allocate a monotonic `(timestamp, sequence, node)` tuple for `NtAllocateUuids`.
@@ -127,6 +112,7 @@ pub(super) fn set_uuid_seed_core(node: [u8; 6]) -> NtResult {
 #[allow(deprecated)]
 mod embedded_tests {
     use super::*;
+    use nk_executive::uuid::RPC_NT_UUID_LOCAL_ONLY;
 
     use super::super::stress;
     use core::sync::atomic::{AtomicU64, Ordering};
@@ -140,7 +126,7 @@ mod embedded_tests {
             Data4: [0; 8],
         };
         // SAFETY: storage for one `GUID`.
-        let status = unsafe { ExUuidCreate(&raw mut uuid) };
+        let status = unsafe { crate::executive::exports::ExUuidCreate(&raw mut uuid) };
         (status, uuid)
     }
 

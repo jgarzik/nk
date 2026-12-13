@@ -92,7 +92,9 @@ fn multigroup_test() -> Result<u16, &'static str> {
     let topo = smp::topology();
     let groups = topo.group_count();
     let online_total = smp::online_count_u32();
-    if smp::KeQueryActiveGroupCount() != groups || smp::KeQueryMaximumGroupCount() != groups {
+    if crate::kcore::exports::KeQueryActiveGroupCount() != groups
+        || crate::kcore::exports::KeQueryMaximumGroupCount() != groups
+    {
         return Err("active/maximum group count mismatch");
     }
     if smp::active_processor_count(nk_kcore::topology::ALL_GROUPS) != online_total {
@@ -100,7 +102,7 @@ fn multigroup_test() -> Result<u16, &'static str> {
     }
     let g0_mask = smp::online_group(0);
     let g0_count = smp::active_processor_count(0);
-    if smp::KeQueryActiveProcessors() as u64 != g0_mask
+    if crate::kcore::exports::KeQueryActiveProcessors() as u64 != g0_mask
         || u32::from(smp::KeNumberProcessors.0.load(Ordering::Acquire)) != g0_count
     {
         return Err("legacy Group 0 APIs disagree with Group 0 topology");
@@ -140,7 +142,7 @@ fn multigroup_test() -> Result<u16, &'static str> {
 
     if groups > 1 {
         let g1_mask = smp::online_group(1);
-        if g1_mask == 0 || smp::KeQueryGroupAffinity(1) as u64 != g1_mask {
+        if g1_mask == 0 || crate::kcore::exports::KeQueryGroupAffinity(1) as u64 != g1_mask {
             return Err("Group 1 has empty or inconsistent affinity mask");
         }
         // Migrate the current thread into Group 1 via `set_system_group_affinity`,
@@ -153,7 +155,7 @@ fn multigroup_test() -> Result<u16, &'static str> {
         let (effective, prev) = thread::set_system_group_affinity(target_g1);
         let info_g1 = pcr::current_group_info();
         let cpu_g1 = pcr::current_processor();
-        let node_g1 = smp::KeGetCurrentNodeNumber();
+        let node_g1 = crate::kcore::exports::KeGetCurrentNodeNumber();
         let _ = thread::revert_to_user_group_affinity(prev);
         let info_back = pcr::current_group_info();
         if effective != Some(1)

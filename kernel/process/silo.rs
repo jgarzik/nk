@@ -27,69 +27,43 @@
 
 #![allow(non_snake_case)]
 
-use crate::executive::pushlock::{PassiveRank, RankedMutex};
-use crate::kcore::seh::{self, Guard};
-use crate::kcore::{Rank, SpinLock, thread};
-use crate::memory::pool;
-use crate::object::object;
-use core::ffi::c_void;
-use nk_ntabi::silo::{SILO_MONITOR_REGISTRATION, THREAD_NOT_ATTACHED};
-use nk_ntabi::status::*;
-use nk_ntabi::thread as thread_layout;
+pub(super) use crate::executive::pushlock::{PassiveRank, RankedMutex};
+pub(super) use crate::kcore::seh::{self, Guard};
+pub(super) use crate::kcore::{Rank, SpinLock, thread};
+pub(super) use crate::object::object;
+pub(super) use core::ffi::c_void;
+pub(super) use nk_ntabi::silo::THREAD_NOT_ATTACHED;
+pub(super) use nk_ntabi::status::*;
+pub(super) use nk_ntabi::thread as thread_layout;
 use nk_process::silo::{SLOTS, Slots};
 
 /// Pool tag of silo monitors, Windows' own for them.
-const MONITOR_TAG: u32 = u32::from_le_bytes(*b"SilM");
+pub(super) const MONITOR_TAG: u32 = u32::from_le_bytes(*b"SilM");
 
 /// `PagedPool` and `NonPagedPoolNx`: the pools a context may ask for.
-const PAGED_POOL: u32 = 1;
-const NON_PAGED_POOL_NX: u32 = 0x200;
+pub(super) const PAGED_POOL: u32 = 1;
+pub(super) const NON_PAGED_POOL_NX: u32 = 0x200;
 
 /// Stop: `silo` is not null, and there is no silo but the host.
-fn no_such_silo(routine: &str, silo: usize) -> ! {
+pub(super) fn no_such_silo(routine: &str, silo: usize) -> ! {
     crate::debug::bugcheck(format_args!(
         "{routine}: {silo:#x} is not a silo: there is none but the host silo, which is null"
     ))
 }
 
 /// The calling thread's `ETHREAD.Silo` (only in thread context).
-fn attached_for(cur: &thread::CurrentThread) -> *mut *mut c_void {
+pub(super) fn attached_for(cur: &thread::CurrentThread) -> *mut *mut c_void {
     thread::object_field!(cur.ptr(), thread_layout::SILO)
 }
 
 /// The calling thread's `ETHREAD.Silo`.
-fn attached() -> *mut *mut c_void {
+pub(super) fn attached() -> *mut *mut c_void {
     attached_for(&thread::CurrentThread::current())
-}
-
-/// [`PsAttachSiloToCurrentThread`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-psattachsilotocurrentthread):
-/// attach the calling thread to `silo` and return what it was attached
-/// to, for [`PsDetachSiloFromCurrentThread`] to put back. A thread
-/// attached to nothing, which is how a thread starts, returns Windows'
-/// mark for that (-3), not a silo.
-///
-/// # Safety
-/// `silo` is null (host silo) or a valid silo pointer per the WDK contract.
-pub(crate) unsafe extern "C" fn PsAttachSiloToCurrentThread(silo: *mut c_void) -> *mut c_void {
-    // SAFETY: a pointer-aligned field of the running thread's block,
-    // which only the thread itself reads and writes.
-    unsafe { attached().replace(silo) }
-}
-
-/// [`PsDetachSiloFromCurrentThread`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-psdetachsilofromcurrentthread):
-/// put back what [`PsAttachSiloToCurrentThread`] returned.
-///
-/// # Safety
-/// `previous` is the exact token returned by the matching
-/// [`PsAttachSiloToCurrentThread`] call on this thread.
-pub(crate) unsafe extern "C" fn PsDetachSiloFromCurrentThread(previous: *mut c_void) {
-    // SAFETY: as in `PsAttachSiloToCurrentThread`.
-    unsafe { attached().write(previous) };
 }
 
 /// The calling thread's owning process's `EPROCESS.ServerSilo` (always null on
 /// NK). Anything else there is not NK's doing.
-fn process_server_silo(cur: &thread::CurrentThread, routine: &str) -> *mut c_void {
+pub(super) fn process_server_silo(cur: &thread::CurrentThread, routine: &str) -> *mut c_void {
     let proc_slot = thread::object_field!(
         cur.ptr(),
         thread_layout::PROCESS,
@@ -124,115 +98,8 @@ pub(crate) fn current_silo() -> *mut c_void {
     core::ptr::null_mut()
 }
 
-/// `PsGetCurrentSilo`: return the current thread's active silo (null for host).
-#[deprecated(note = "NT export shim; interior code must call `process::silo::current_silo`")]
-pub(crate) extern "C" fn PsGetCurrentSilo() -> *mut c_void {
-    current_silo()
-}
-
-/// [`PsGetCurrentServerSilo`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-psgetcurrentserversilo):
-/// the server silo the calling thread is in, or null in none: the
-/// process's (`EPROCESS.ServerSilo`) for a thread attached to nothing,
-/// none for a thread attached to the host silo. Windows also answers
-/// null from an interrupt or a DPC routine, where the thread is
-/// anybody's; that is the answer here in any case.
-pub(crate) extern "C" fn PsGetCurrentServerSilo() -> *mut c_void {
-    let Some(cur) = thread::CurrentThread::get() else {
-        return core::ptr::null_mut();
-    };
-    // SAFETY: `cur` is the running thread; its `Silo` slot is thread-local.
-    let silo = unsafe { attached_for(&cur).read() };
-    if silo.addr() == THREAD_NOT_ATTACHED {
-        return process_server_silo(&cur, "PsGetCurrentServerSilo");
-    }
-    if !silo.is_null() {
-        no_such_silo("PsGetCurrentServerSilo", silo.addr());
-    }
-    silo
-}
-
-/// [`PsIsHostSilo`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-psishostsilo):
-/// the host silo is the null one.
-pub(crate) extern "C" fn PsIsHostSilo(silo: *mut c_void) -> u8 {
-    u8::from(silo.is_null())
-}
-
-/// `PsGetSiloIdentifier`: numeric identifier of `silo` (0 for the host silo).
-pub(crate) extern "C" fn PsGetSiloIdentifier(silo: *mut c_void) -> u32 {
-    if !silo.is_null() {
-        no_such_silo("PsGetSiloIdentifier", silo.addr());
-    }
-    0
-}
-
-/// `PsGetEffectiveServerSilo`: return the server silo governing `silo`
-/// (`rdbss.sys`). NK has only the host silo (`null`).
-pub(crate) extern "C" fn PsGetEffectiveServerSilo(silo: *mut c_void) -> *mut c_void {
-    if !silo.is_null() {
-        no_such_silo("PsGetEffectiveServerSilo", silo.addr());
-    }
-    core::ptr::null_mut()
-}
-
-/// `PsGetThreadServerSilo`: return the server silo of `_thread` (`hvsocket.sys`).
-/// `_thread` is unused because NK has only the host silo (`null`).
-pub(crate) extern "C" fn PsGetThreadServerSilo(
-    _thread: *mut crate::kcore::thread::Thread,
-) -> *mut c_void {
-    core::ptr::null_mut()
-}
-
 /// Zero container GUID for the host silo (`PsGetSiloContainerId`).
-static HOST_CONTAINER_ID: [u8; 16] = [0; 16];
-
-/// `PsGetSiloContainerId`: return the container GUID of `silo` (`hvsocket.sys`;
-/// the host silo's container GUID is all zeros).
-pub(crate) extern "C" fn PsGetSiloContainerId(silo: *mut c_void) -> *const [u8; 16] {
-    if !silo.is_null() {
-        no_such_silo("PsGetSiloContainerId", silo.addr());
-    }
-    &raw const HOST_CONTAINER_ID
-}
-
-/// [`PsGetJobSilo`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-psgetjobsilo):
-/// the silo a job is, or is nested in. NK's jobs are in no silo, and for
-/// such a job Windows answers `STATUS_JOB_NO_CONTAINER` and writes
-/// nothing; for no job, `STATUS_INVALID_PARAMETER`. As in Windows, the
-/// object is not asked whether it is a job.
-///
-/// # Safety
-/// None of its own: neither pointer is read or written. It is unsafe as
-/// every export that takes a pointer is.
-pub(crate) unsafe extern "C" fn PsGetJobSilo(
-    job: *mut c_void,
-    _silo: *mut *mut c_void,
-) -> NTSTATUS {
-    if job.is_null() {
-        STATUS_INVALID_PARAMETER
-    } else {
-        STATUS_JOB_NO_CONTAINER
-    }
-}
-
-/// [`PsGetJobServerSilo`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-psgetjobserversilo):
-/// the server silo a job runs in. With no silos that is the host's, which
-/// a null pointer stands for. For no job Windows writes the same null
-/// and answers `STATUS_INVALID_PARAMETER`; so does this.
-///
-/// # Safety
-/// `silo` is writable.
-pub(crate) unsafe extern "C" fn PsGetJobServerSilo(
-    job: *mut c_void,
-    silo: *mut *mut c_void,
-) -> NTSTATUS {
-    // SAFETY: per the contract.
-    unsafe { silo.write_unaligned(core::ptr::null_mut()) };
-    if job.is_null() {
-        STATUS_INVALID_PARAMETER
-    } else {
-        STATUS_SUCCESS
-    }
-}
+pub(super) static HOST_CONTAINER_ID: [u8; 16] = [0; 16];
 
 /// Per-object key/value property store backing `Ps{Get,Set}{Thread,Job}Property`.
 static PROPERTIES: SpinLock<alloc::vec::Vec<(usize, usize, object::ObRef<object::Untyped>)>> =
@@ -254,7 +121,7 @@ pub(crate) fn clear_properties(object_addr: usize) {
     }
 }
 
-fn get_property(obj: usize, key_id: usize) -> *mut c_void {
+pub(super) fn get_property(obj: usize, key_id: usize) -> *mut c_void {
     if obj == 0 {
         return core::ptr::null_mut();
     }
@@ -271,7 +138,11 @@ fn get_property(obj: usize, key_id: usize) -> *mut c_void {
 
 /// # Safety
 /// `value` is null or a live OB-managed object that the caller holds a reference to.
-unsafe fn set_property(object: *mut c_void, key: *const c_void, value: *mut c_void) -> NTSTATUS {
+pub(super) unsafe fn set_property(
+    object: *mut c_void,
+    key: *const c_void,
+    value: *mut c_void,
+) -> NTSTATUS {
     if object.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
@@ -301,61 +172,15 @@ unsafe fn set_property(object: *mut c_void, key: *const c_void, value: *mut c_vo
     STATUS_SUCCESS
 }
 
-/// `PsGetJobProperty`: retrieve a property previously attached to `job` under
-/// `key`, or null if absent.
-pub(crate) extern "C" fn PsGetJobProperty(job: *mut c_void, key: *const c_void) -> *mut c_void {
-    get_property(job.addr(), key.addr())
-}
-
-/// `PsSetJobProperty`: attach or remove (`value == null`) a property on `job`.
-///
-/// # Safety
-/// `value` is null or a live OB-managed object that the caller holds a reference to.
-pub(crate) unsafe extern "C" fn PsSetJobProperty(
-    job: *mut c_void,
-    key: *const c_void,
-    value: *mut c_void,
-) -> NTSTATUS {
-    // SAFETY: per the contract.
-    unsafe { set_property(job, key, value) }
-}
-
-/// `PsGetThreadProperty`: retrieve a property previously attached to `thread`
-/// under `key`, or null if absent.
-pub(crate) extern "C" fn PsGetThreadProperty(
-    thread: *mut crate::kcore::thread::Thread,
-    key: *const c_void,
-    flags: u32,
-) -> *mut c_void {
-    if flags & !1 != 0 {
-        return core::ptr::null_mut();
-    }
-    get_property(thread.addr(), key.addr())
-}
-
-/// `PsSetThreadProperty`: attach or remove (`value == null`) a property on
-/// `thread`.
-///
-/// # Safety
-/// `value` is null or a live OB-managed object that the caller holds a reference to.
-pub(crate) unsafe extern "C" fn PsSetThreadProperty(
-    thread: *mut crate::kcore::thread::Thread,
-    key: *const c_void,
-    value: *mut c_void,
-) -> NTSTATUS {
-    // SAFETY: per the contract.
-    unsafe { set_property(thread.cast(), key, value) }
-}
-
 // ---- contexts and slots -------------------------------------------------
 
 /// What NK keeps about a silo context, in front of the object
 /// (`ob::object::own_record`): the silo it was made for and the
 /// driver's routine to call when it goes.
 #[repr(C)]
-struct ContextRecord {
-    silo: *mut c_void,
-    cleanup: usize,
+pub(super) struct ContextRecord {
+    pub(super) silo: *mut c_void,
+    pub(super) cleanup: usize,
 }
 
 /// How much room that takes.
@@ -365,7 +190,7 @@ pub(crate) const CONTEXT_RECORD: usize = size_of::<ContextRecord>();
 ///
 /// # Safety
 /// `body` is an object-manager object.
-unsafe fn is_context(body: *mut u8) -> bool {
+pub(super) unsafe fn is_context(body: *mut u8) -> bool {
     // SAFETY: per the contract.
     let ty = unsafe { object::type_of(body) };
     core::ptr::eq(ty, &raw const object::SILO_CONTEXT_PAGED_TYPE)
@@ -389,74 +214,14 @@ pub(crate) unsafe extern "C" fn context_deleted(body: *mut c_void) {
     }
 }
 
-/// [`PsCreateSiloContext`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-pscreatesilocontext):
-/// a context of `size` bytes for `silo`, an object with one reference,
-/// the caller's ([`PsDereferenceSiloContext`]). `cleanup`, if any, is
-/// called with the context when the last reference goes. The pool is
-/// `PagedPool` or `NonPagedPoolNx` and decides the object's type, as
-/// on Windows; any other is `STATUS_INVALID_PARAMETER`. NK's pool does
-/// not page either kind out.
-///
-/// # Safety
-/// `context` points to room for a pointer; `cleanup` is null or a
-/// routine that may be called with the context.
-pub(crate) unsafe extern "C" fn PsCreateSiloContext(
-    silo: *mut c_void,
-    size: u32,
-    pool_type: u32,
-    cleanup: *mut c_void,
-    context: *mut *mut c_void,
-) -> NTSTATUS {
-    let ty = match pool_type {
-        PAGED_POOL => &object::SILO_CONTEXT_PAGED_TYPE,
-        NON_PAGED_POOL_NX => &object::SILO_CONTEXT_NONPAGED_TYPE,
-        _ => return STATUS_INVALID_PARAMETER,
-    };
-    let Some(body) = object::create(ty, size as usize) else {
-        return STATUS_INSUFFICIENT_RESOURCES;
-    };
-    // SAFETY: `body` is a fresh silo context object with `CONTEXT_RECORD` front space.
-    let rec_ptr = unsafe { object::own_record(body) }.cast::<ContextRecord>();
-    // SAFETY: `rec_ptr` points to the exclusive, uninitialized `ContextRecord` of `body`.
-    unsafe {
-        rec_ptr.write(ContextRecord {
-            silo,
-            cleanup: cleanup.addr(),
-        });
-    }
-    // SAFETY: caller guarantees `context` points to writable room for a pointer.
-    unsafe { context.write_unaligned(body.cast()) };
-    STATUS_SUCCESS
-}
-
-/// [`PsDereferenceSiloContext`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-psdereferencesilocontext):
-/// give up a reference to a context.
-///
-/// # Safety
-/// `context` is a silo context the caller holds a reference to.
-pub(crate) unsafe extern "C" fn PsDereferenceSiloContext(context: *mut c_void) {
-    // SAFETY: per the contract, adopts and drops the caller's silo context reference.
-    drop(unsafe { object::ObRef::adopt(context.cast()) });
-}
-
-/// [`PsReferenceSiloContext`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-psreferencesilocontext):
-/// take another reference to a context.
-///
-/// # Safety
-/// `context` is a silo context the caller holds a reference to.
-pub(crate) unsafe extern "C" fn PsReferenceSiloContext(context: *mut c_void) {
-    // SAFETY: per the contract, takes a new counted reference for the caller.
-    let _ = unsafe { object::ObRef::new(context.cast()) }.into_raw();
-}
-
 /// The slots, and what the host silo keeps in each: a context it holds
 /// a reference to, or `None`.
-struct Host {
-    slots: Slots,
-    contexts: [Option<object::ObRef>; SLOTS],
+pub(super) struct Host {
+    pub(super) slots: Slots,
+    pub(super) contexts: [Option<object::ObRef>; SLOTS],
 }
 
-static HOST: SpinLock<Host> = SpinLock::new(
+pub(super) static HOST: SpinLock<Host> = SpinLock::new(
     Rank::Silo,
     Host {
         slots: Slots::new(),
@@ -464,154 +229,23 @@ static HOST: SpinLock<Host> = SpinLock::new(
     },
 );
 
-/// [`PsAllocSiloContextSlot`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-psallocsilocontextslot):
-/// a slot number, the lowest free one. Without one left,
-/// `STATUS_INSUFFICIENT_RESOURCES`, and nothing is written.
-///
-/// # Safety
-/// `slot` points to room for a 32-bit number.
-pub(crate) unsafe extern "C" fn PsAllocSiloContextSlot(
-    _reserved: usize,
-    slot: *mut u32,
-) -> NTSTATUS {
-    let allocated = HOST.lock().slots.allocate();
-    match allocated {
-        Some(number) => {
-            // SAFETY: per the contract.
-            unsafe { slot.write_unaligned(number) };
-            STATUS_SUCCESS
-        }
-        None => STATUS_INSUFFICIENT_RESOURCES,
-    }
-}
-
-/// [`PsFreeSiloContextSlot`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-psfreesilocontextslot):
-/// give a slot number back. `STATUS_INVALID_PARAMETER` for a number
-/// that is not an allocated slot. What the host silo holds in the slot
-/// stays there, as on Windows, where only silos that are jobs are
-/// looked at: a driver empties its slots first.
-pub(crate) extern "C" fn PsFreeSiloContextSlot(slot: u32) -> NTSTATUS {
-    if HOST.lock().slots.free(slot) {
-        STATUS_SUCCESS
-    } else {
-        STATUS_INVALID_PARAMETER
-    }
-}
-
-/// [`PsInsertPermanentSiloContext`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-psinsertpermanentsilocontext):
-/// put a context in a slot of the host silo, to stay. The storage
-/// takes a reference of its own.
-///
-/// | Refusal | Status |
-/// | --- | --- |
-/// | the context was made for another silo | `STATUS_INVALID_PARAMETER` |
-/// | no such slot number | `STATUS_INVALID_PARAMETER` |
-/// | the slot holds a context already | `STATUS_NOT_SUPPORTED` |
-///
-/// A slot number that was never allocated stops the system, as
-/// Windows' fast fail does (`0x139`).
-///
-/// # Safety
-/// `context` is an object the caller holds a reference to.
-pub(crate) unsafe extern "C" fn PsInsertPermanentSiloContext(
-    silo: *mut c_void,
-    slot: u32,
-    context: *mut c_void,
-) -> NTSTATUS {
-    if !silo.is_null() {
-        no_such_silo("PsInsertPermanentSiloContext", silo.addr());
-    }
-    let body = context.cast::<u8>();
-    // SAFETY: caller guarantees `context` is a live OB-managed object.
-    if unsafe { is_context(body) } {
-        // SAFETY: `body` is a silo context with a `ContextRecord` prefix.
-        let rec_ptr = unsafe { object::own_record(body) }.cast::<ContextRecord>();
-        // SAFETY: `PsCreateSiloContext` initialized this `ContextRecord`.
-        let rec_silo = unsafe { (*rec_ptr).silo };
-        if !rec_silo.is_null() {
-            return STATUS_INVALID_PARAMETER;
-        }
-    }
-    if !Slots::exists(slot) {
-        return STATUS_INVALID_PARAMETER;
-    }
-    // The storage's reference, taken before the context can be found
-    // there and dropped outside `HOST` if the slot is already occupied.
-    // SAFETY: per the contract.
-    let owned = unsafe { object::ObRef::new(body) };
-    let rejected = {
-        let mut host = HOST.lock();
-        if !host.slots.allocated(slot) {
-            crate::debug::bugcheck(format_args!(
-                "0x00000139 KERNEL_SECURITY_CHECK_FAILURE: a silo context for slot {slot}, \
-                 which is not allocated (parameters 0x5, 0, 0, 0)"
-            ));
-        }
-        let held = &mut host.contexts[slot as usize];
-        if held.is_none() {
-            *held = Some(owned);
-            None
-        } else {
-            Some(owned)
-        }
-    };
-    if let Some(unused) = rejected {
-        drop(unused);
-        STATUS_NOT_SUPPORTED
-    } else {
-        STATUS_SUCCESS
-    }
-}
-
-/// [`PsGetPermanentSiloContext`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-psgetpermanentsilocontext):
-/// the context in a slot of the host silo. No reference is taken: the
-/// context is there to stay. The caller's pointer is set to null
-/// first, whatever follows: `STATUS_INVALID_PARAMETER` for no such
-/// slot number, `STATUS_NOT_FOUND` for an empty slot.
-///
-/// # Safety
-/// `context` points to room for a pointer.
-pub(crate) unsafe extern "C" fn PsGetPermanentSiloContext(
-    silo: *mut c_void,
-    slot: u32,
-    context: *mut *mut c_void,
-) -> NTSTATUS {
-    if !silo.is_null() {
-        no_such_silo("PsGetPermanentSiloContext", silo.addr());
-    }
-    // SAFETY: per the contract.
-    unsafe { context.write_unaligned(core::ptr::null_mut()) };
-    if !Slots::exists(slot) {
-        return STATUS_INVALID_PARAMETER;
-    }
-    let Some(held) = HOST.lock().contexts[slot as usize]
-        .as_ref()
-        .map(object::ObRef::cast::<c_void>)
-    else {
-        return STATUS_NOT_FOUND;
-    };
-    // SAFETY: per the contract.
-    unsafe { context.write_unaligned(held) };
-    STATUS_SUCCESS
-}
-
 // ---- monitors -----------------------------------------------------------
 
 /// A silo monitor: what `PsRegisterSiloMonitor` hands back, opaque to
 /// the driver.
-struct Monitor {
+pub(super) struct Monitor {
     /// Its create callback has run for the silos there are.
-    started: bool,
+    pub(super) started: bool,
     /// It watches the host silo.
-    monitor_host: bool,
+    pub(super) monitor_host: bool,
     /// The slot allocated for it.
-    slot: u32,
-    create: usize,
-    terminate: usize,
+    pub(super) slot: u32,
+    pub(super) create: usize,
+    pub(super) terminate: usize,
 }
 
 /// The mutex that serialises starting and unregistering monitors.
-static MONITORS: RankedMutex = RankedMutex::new_uninit(PassiveRank::SiloMonitors);
+pub(super) static MONITORS: RankedMutex = RankedMutex::new_uninit(PassiveRank::SiloMonitors);
 
 /// Make the monitors' mutex. Once, before the first driver.
 pub(crate) fn init() {
@@ -623,7 +257,7 @@ pub(crate) fn init() {
 ///
 /// # Safety
 /// `routine` is the driver's callback; `MONITORS` is held and SEH-covered.
-unsafe fn call_monitor(routine: usize) -> NTSTATUS {
+pub(super) unsafe fn call_monitor(routine: usize) -> NTSTATUS {
     // SAFETY: per the contract; the host silo is the null argument, and
     // `MONITORS` is covered by the enclosing `seh::drop_on_unwind`.
     let raw = unsafe { seh::call(routine, [0, 0, 0, 0], &Guard::Nothing) };
@@ -635,181 +269,6 @@ unsafe fn call_monitor(routine: usize) -> NTSTATUS {
     status
 }
 
-/// [`PsRegisterSiloMonitor`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-psregistersilomonitor):
-/// make a monitor from a registration and give it a slot of its own.
-/// Nothing is called until the monitor is started.
-///
-/// | Refusal | Status |
-/// | --- | --- |
-/// | version 0; no component name, or an empty one; neither callback | `STATUS_INVALID_PARAMETER` |
-/// | the calling thread is not in the host silo | `STATUS_PRIVILEGE_NOT_HELD` |
-/// | no memory, or no slot left | `STATUS_INSUFFICIENT_RESOURCES` |
-///
-/// # Safety
-/// `registration` points to a `SILO_MONITOR_REGISTRATION`; `monitor`
-/// points to room for a pointer.
-pub(crate) unsafe extern "C" fn PsRegisterSiloMonitor(
-    registration: *const SILO_MONITOR_REGISTRATION,
-    monitor: *mut *mut c_void,
-) -> NTSTATUS {
-    // SAFETY: caller guarantees `registration` points to a readable `SILO_MONITOR_REGISTRATION`.
-    let reg = unsafe { registration.read_unaligned() };
-    let version = reg.Version;
-    let monitor_host = reg.MonitorHost != 0;
-    let name = reg.ComponentName;
-    let create = reg.CreateCallback.addr();
-    let terminate = reg.TerminateCallback.addr();
-    let named = if !name.is_null() {
-        let len_slot = name
-            .wrapping_byte_add(core::mem::offset_of!(nk_ntabi::io::UNICODE_STRING, Length))
-            .cast::<u16>();
-        // SAFETY: non-null `ComponentName` points to a readable `UNICODE_STRING`.
-        unsafe { len_slot.read_unaligned() != 0 }
-    } else {
-        false
-    };
-    if version == 0 || !named || (create == 0 && terminate == 0) {
-        return STATUS_INVALID_PARAMETER;
-    }
-    if !current_silo().is_null() {
-        return STATUS_PRIVILEGE_NOT_HELD;
-    }
-    let Some(slot) = HOST.lock().slots.allocate() else {
-        return STATUS_INSUFFICIENT_RESOURCES;
-    };
-    let Ok(new) = pool::PoolBox::try_new(
-        MONITOR_TAG,
-        Monitor {
-            started: false,
-            monitor_host,
-            slot,
-            create,
-            terminate,
-        },
-    ) else {
-        let _ = HOST.lock().slots.free(slot);
-        return STATUS_INSUFFICIENT_RESOURCES;
-    };
-    // SAFETY: caller guarantees `monitor` points to writable room for a pointer.
-    unsafe { monitor.write_unaligned(new.into_raw().cast()) };
-    STATUS_SUCCESS
-}
-
-/// [`PsGetSiloMonitorContextSlot`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-psgetsilomonitorcontextslot):
-/// the slot a monitor was given.
-///
-/// # Safety
-/// `monitor` came from [`PsRegisterSiloMonitor`].
-pub(crate) unsafe extern "C" fn PsGetSiloMonitorContextSlot(monitor: *mut c_void) -> u32 {
-    let slot_ptr = monitor
-        .cast::<Monitor>()
-        .wrapping_byte_add(core::mem::offset_of!(Monitor, slot))
-        .cast::<u32>();
-    // SAFETY: caller guarantees `monitor` came from `PsRegisterSiloMonitor`; `slot` is immutable.
-    unsafe { slot_ptr.read() }
-}
-
-/// [`PsStartSiloMonitor`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-psstartsilomonitor):
-/// tell a monitor of the silos there are. A monitor that watches the
-/// host has its create callback called for the host silo, then and
-/// there, on the calling thread; no other silo exists to tell it of.
-///
-/// As Windows 10 does it: a monitor already started, or one without a
-/// create callback, is left as it is, with success; and if the create
-/// callback fails, the terminate callback, if there is one, is called
-/// to undo it, the monitor is not started, and the callback's status
-/// is returned.
-///
-/// # Safety
-/// `monitor` came from [`PsRegisterSiloMonitor`]; the caller is at
-/// `PASSIVE_LEVEL`.
-pub(crate) unsafe extern "C" fn PsStartSiloMonitor(monitor: *mut c_void) -> NTSTATUS {
-    let monitor = monitor.cast::<Monitor>();
-    seh::drop_on_unwind(MONITORS.lock(), |_guard| {
-        // SAFETY: `monitor` came from `PsRegisterSiloMonitor` and is serialized by `MONITORS`.
-        let Monitor {
-            started,
-            monitor_host,
-            create,
-            terminate,
-            ..
-        } = unsafe { monitor.read() };
-        if started || create == 0 {
-            STATUS_SUCCESS
-        } else {
-            let created = if monitor_host {
-                // SAFETY: `create` is the driver's callback; `MONITORS` is held under `drop_on_unwind`.
-                unsafe { call_monitor(create) }
-            } else {
-                STATUS_SUCCESS
-            };
-            if created >= 0 {
-                // SAFETY: `MONITORS` serializes writes to `monitor.started`; nothing borrows `monitor`.
-                unsafe { (*monitor).started = true };
-                STATUS_SUCCESS
-            } else {
-                if terminate != 0 {
-                    // SAFETY: `terminate` is the driver's undo callback; `MONITORS` is held under `drop_on_unwind`.
-                    unsafe { call_monitor(terminate) };
-                }
-                created
-            }
-        }
-    })
-}
-
-/// [`PsUnregisterSiloMonitor`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-psunregistersilomonitor):
-/// end a monitor. One that was started and watches the host has its
-/// terminate callback called for the host silo. Then, the lock let go,
-/// the host silo gives up what it holds in the monitor's slot, the
-/// slot is freed, and the monitor is gone.
-///
-/// # Safety
-/// `monitor` came from [`PsRegisterSiloMonitor`] and is not used
-/// again; the caller is at `PASSIVE_LEVEL`.
-pub(crate) unsafe extern "C" fn PsUnregisterSiloMonitor(monitor: *mut c_void) {
-    let monitor = monitor.cast::<Monitor>();
-    let (monitor_host, slot) = seh::drop_on_unwind(MONITORS.lock(), |_guard| {
-        // SAFETY: `monitor` came from `PsRegisterSiloMonitor` and is serialized by `MONITORS`.
-        let Monitor {
-            started,
-            monitor_host,
-            slot,
-            terminate,
-            ..
-        } = unsafe { monitor.read() };
-        if started {
-            // SAFETY: `MONITORS` serializes writes to `monitor.started`; nothing borrows `monitor`.
-            unsafe { (*monitor).started = false };
-            if terminate != 0 && monitor_host {
-                // SAFETY: `terminate` is the driver's callback; `MONITORS` is held under `drop_on_unwind`.
-                unsafe { call_monitor(terminate) };
-            }
-        }
-        (monitor_host, slot)
-    });
-    if monitor_host {
-        let held = HOST.lock().contexts[slot as usize].take();
-        // Drop the storage's reference outside `HOST` because the context's
-        // cleanup routine may run.
-        drop(held);
-    }
-    let was_allocated = HOST.lock().slots.free(slot);
-    debug_assert!(was_allocated);
-    // SAFETY: pool block is uniquely owned and no longer referenced.
-    drop(unsafe { pool::PoolBox::<Monitor>::from_raw(monitor.cast()) });
-}
-
-/// [`IoGetSiloParameters`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-iogetsiloparameters):
-/// return the `IO_DRIVER_CREATE_CONTEXT` silo parameters attached to
-/// `file_object` (`mup.sys`). In NK's host silo, no server-silo override is
-/// attached, so this returns null.
-pub(crate) extern "C" fn IoGetSiloParameters(
-    _file_object: *mut nk_ntabi::io::FILE_OBJECT,
-) -> *mut core::ffi::c_void {
-    core::ptr::null_mut()
-}
-
 // ---- tests --------------------------------------------------------------
 
 #[cfg(feature = "selftest")]
@@ -817,6 +276,7 @@ pub(crate) extern "C" fn IoGetSiloParameters(
 mod embedded_tests {
     use super::*;
     use crate::kcore::{mutex, wait};
+    use nk_ntabi::silo::SILO_MONITOR_REGISTRATION;
 
     use core::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
 
@@ -840,7 +300,7 @@ mod embedded_tests {
             || crate::kcore::irql::current() != crate::kcore::irql::PASSIVE_LEVEL
             || (!starter.is_null() && starter.addr() != thread::current_id())
             || !mutex::apcs_disabled()
-            || PsGetCurrentSilo() != silo
+            || crate::process::exports::PsGetCurrentSilo() != silo
         {
             WRONG.fetch_add(1, Ordering::Relaxed);
         }
@@ -879,15 +339,28 @@ mod embedded_tests {
             core::ptr::null_mut()
         };
         // SAFETY: the result is a local; the routine takes a context.
-        let status = unsafe { PsCreateSiloContext(silo, 64, pool_type, routine, &raw mut context) };
+        let status = unsafe {
+            crate::process::exports::PsCreateSiloContext(
+                silo,
+                64,
+                pool_type,
+                routine,
+                &raw mut context,
+            )
+        };
         (status, context)
     }
 
     fn permanent(slot: u32) -> (NTSTATUS, *mut c_void) {
         let mut found = core::ptr::dangling_mut::<c_void>();
         // SAFETY: the result is a local.
-        let status =
-            unsafe { PsGetPermanentSiloContext(core::ptr::null_mut(), slot, &raw mut found) };
+        let status = unsafe {
+            crate::process::exports::PsGetPermanentSiloContext(
+                core::ptr::null_mut(),
+                slot,
+                &raw mut found,
+            )
+        };
         (status, found)
     }
 
@@ -899,22 +372,29 @@ mod embedded_tests {
         static PEER_STARTED_WITH: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
         fn peer(_: usize) {
             // SAFETY: null attaches this thread to the host silo.
-            let previous = unsafe { PsAttachSiloToCurrentThread(core::ptr::null_mut()) };
+            let previous = unsafe {
+                crate::process::exports::PsAttachSiloToCurrentThread(core::ptr::null_mut())
+            };
             PEER_STARTED_WITH.store(previous, Ordering::Release);
             // SAFETY: `previous` is the exact token returned by `PsAttachSiloToCurrentThread` above.
-            unsafe { PsDetachSiloFromCurrentThread(previous) };
+            unsafe { crate::process::exports::PsDetachSiloFromCurrentThread(previous) };
         }
         let host = core::ptr::null_mut::<c_void>();
         let mark = core::ptr::without_provenance_mut::<c_void>(THREAD_NOT_ATTACHED);
-        if !PsGetCurrentSilo().is_null() || !PsGetCurrentServerSilo().is_null() {
+        if !crate::process::exports::PsGetCurrentSilo().is_null()
+            || !crate::process::exports::PsGetCurrentServerSilo().is_null()
+        {
             return Err("a system thread is not in the host silo, in no server silo");
         }
-        if PsIsHostSilo(host) != 1 || PsIsHostSilo(core::ptr::dangling_mut()) != 0 {
+        if crate::process::exports::PsIsHostSilo(host) != 1
+            || crate::process::exports::PsIsHostSilo(core::ptr::dangling_mut()) != 0
+        {
             return Err("the host silo is not the null one");
         }
         let mut silo = core::ptr::dangling_mut::<c_void>();
         // SAFETY: null job is rejected without writing `silo`.
-        if unsafe { PsGetJobSilo(host, &raw mut silo) } != STATUS_INVALID_PARAMETER
+        if unsafe { crate::process::exports::PsGetJobSilo(host, &raw mut silo) }
+            != STATUS_INVALID_PARAMETER
             || silo != core::ptr::dangling_mut()
         {
             return Err("no job was taken for a job, or the caller's pointer was written");
@@ -935,7 +415,8 @@ mod embedded_tests {
             .downcast::<crate::process::job::Job>()
             .map_err(|_| "PsGetJobSilo test job ref wrong type")?;
         // SAFETY: `job_ob` keeps the live `JOB_TYPE` object alive.
-        if unsafe { PsGetJobSilo(job_ob.as_ptr().cast(), &raw mut silo) } != STATUS_JOB_NO_CONTAINER
+        if unsafe { crate::process::exports::PsGetJobSilo(job_ob.as_ptr().cast(), &raw mut silo) }
+            != STATUS_JOB_NO_CONTAINER
             || silo != core::ptr::dangling_mut()
         {
             return Err("PsGetJobSilo gave a job in no silo a silo");
@@ -944,22 +425,25 @@ mod embedded_tests {
 
         // Attaching: what comes back is what to put back.
         // SAFETY: attaching to the host silo (`null`).
-        let previous = unsafe { PsAttachSiloToCurrentThread(host) };
-        let attached_to = (PsGetCurrentSilo(), PsGetCurrentServerSilo());
+        let previous = unsafe { crate::process::exports::PsAttachSiloToCurrentThread(host) };
+        let attached_to = (
+            crate::process::exports::PsGetCurrentSilo(),
+            crate::process::exports::PsGetCurrentServerSilo(),
+        );
         // SAFETY: nested attach to the host silo (`null`).
-        let inner = unsafe { PsAttachSiloToCurrentThread(host) };
+        let inner = unsafe { crate::process::exports::PsAttachSiloToCurrentThread(host) };
         // SAFETY: `inner` is the exact token returned by the inner attach.
-        unsafe { PsDetachSiloFromCurrentThread(inner) };
+        unsafe { crate::process::exports::PsDetachSiloFromCurrentThread(inner) };
         // SAFETY: `previous` is the exact token returned by the outer attach.
-        unsafe { PsDetachSiloFromCurrentThread(previous) };
+        unsafe { crate::process::exports::PsDetachSiloFromCurrentThread(previous) };
         // SAFETY: re-attaching to the host silo (`null`).
-        let again = unsafe { PsAttachSiloToCurrentThread(host) };
+        let again = unsafe { crate::process::exports::PsAttachSiloToCurrentThread(host) };
         // SAFETY: `again` is the exact token returned by the attach above.
-        unsafe { PsDetachSiloFromCurrentThread(again) };
+        unsafe { crate::process::exports::PsDetachSiloFromCurrentThread(again) };
         if previous != mark || again != mark || !inner.is_null() {
             return Err("attaching did not return what the thread was attached to before");
         }
-        if attached_to != (host, host) || !PsGetCurrentSilo().is_null() {
+        if attached_to != (host, host) || !crate::process::exports::PsGetCurrentSilo().is_null() {
             return Err("a thread attached to the host silo is not in the host silo");
         }
         // Every thread starts attached to nothing.
@@ -999,12 +483,12 @@ mod embedded_tests {
             // SAFETY: `context` is a live OB-managed silo context object.
             let its_type = core::ptr::eq(unsafe { object::type_of(context.cast()) }, ty);
             // SAFETY: `context` is a live OB-managed object; take a second reference.
-            unsafe { object::ObfReferenceObject(context) };
+            unsafe { crate::object::exports::ObfReferenceObject(context) };
             // SAFETY: release one of the two references held by this test.
-            unsafe { PsDereferenceSiloContext(context) };
+            unsafe { crate::process::exports::PsDereferenceSiloContext(context) };
             let kept = CLEANED.load(Ordering::Acquire) == cleaned;
             // SAFETY: release the remaining reference held by this test.
-            unsafe { PsDereferenceSiloContext(context) };
+            unsafe { crate::process::exports::PsDereferenceSiloContext(context) };
             if !zeroed || !its_type {
                 return Err("a silo context is not a zeroed object of its pool's type");
             }
@@ -1023,7 +507,7 @@ mod embedded_tests {
             return Err("no memory for a silo context");
         }
         // SAFETY: the creating reference.
-        unsafe { PsDereferenceSiloContext(context) };
+        unsafe { crate::process::exports::PsDereferenceSiloContext(context) };
         if counts() != [before[0], before[1], before[2] + 2] {
             return Err("a callback ran that should not have");
         }
@@ -1031,19 +515,19 @@ mod embedded_tests {
         // Slots.
         let (mut first, mut second) = (u32::MAX, u32::MAX);
         // SAFETY: `first` is a writable local `u32`.
-        let st1 = unsafe { PsAllocSiloContextSlot(0, &raw mut first) };
+        let st1 = unsafe { crate::process::exports::PsAllocSiloContextSlot(0, &raw mut first) };
         // SAFETY: `second` is a writable local `u32`.
-        let st2 = unsafe { PsAllocSiloContextSlot(0, &raw mut second) };
+        let st2 = unsafe { crate::process::exports::PsAllocSiloContextSlot(0, &raw mut second) };
         let allocated = [st1, st2];
         if allocated != [STATUS_SUCCESS; 2] || first == second || !Slots::exists(first) {
             return Err("two slots could not be allocated");
         }
         let looked = [permanent(first), permanent(0xFFFF)];
         let freed = [
-            PsFreeSiloContextSlot(second),
-            PsFreeSiloContextSlot(first),
-            PsFreeSiloContextSlot(first),
-            PsFreeSiloContextSlot(0xFFFF),
+            crate::process::exports::PsFreeSiloContextSlot(second),
+            crate::process::exports::PsFreeSiloContextSlot(first),
+            crate::process::exports::PsFreeSiloContextSlot(first),
+            crate::process::exports::PsFreeSiloContextSlot(0xFFFF),
         ];
         if looked != [(STATUS_NOT_FOUND, host), (STATUS_INVALID_PARAMETER, host)] {
             return Err("an empty slot, or a slot there is not, was not reported as such");
@@ -1083,7 +567,9 @@ mod embedded_tests {
     fn register(registration: &SILO_MONITOR_REGISTRATION) -> (NTSTATUS, *mut c_void) {
         let mut monitor = core::ptr::dangling_mut::<c_void>();
         // SAFETY: locals that outlive the call.
-        let status = unsafe { PsRegisterSiloMonitor(registration, &raw mut monitor) };
+        let status = unsafe {
+            crate::process::exports::PsRegisterSiloMonitor(registration, &raw mut monitor)
+        };
         (status, monitor)
     }
 
@@ -1125,10 +611,12 @@ mod embedded_tests {
         }
         // A thread attached to something that is not the host silo.
         // SAFETY: test exercises non-host sentinel before restoring `previous`.
-        let previous = unsafe { PsAttachSiloToCurrentThread(core::ptr::dangling_mut()) };
+        let previous = unsafe {
+            crate::process::exports::PsAttachSiloToCurrentThread(core::ptr::dangling_mut())
+        };
         let elsewhere = register(&registration(true, &raw const name, true, true));
         // SAFETY: `previous` is the exact token returned by `PsAttachSiloToCurrentThread` above.
-        unsafe { PsDetachSiloFromCurrentThread(previous) };
+        unsafe { crate::process::exports::PsDetachSiloFromCurrentThread(previous) };
         if elsewhere != (STATUS_PRIVILEGE_NOT_HELD, untouched) {
             return Err("a monitor was registered from outside the host silo");
         }
@@ -1140,17 +628,21 @@ mod embedded_tests {
         }
         let verdict = (|| {
             // SAFETY: `monitor` was just returned by `PsRegisterSiloMonitor`.
-            let slot = unsafe { PsGetSiloMonitorContextSlot(monitor) };
+            let slot = unsafe { crate::process::exports::PsGetSiloMonitorContextSlot(monitor) };
             if !Slots::exists(slot) || permanent(slot) != (STATUS_NOT_FOUND, host) {
                 return Err("a monitor's slot is not an empty slot of its own");
             }
             // Started: the host silo is announced, once.
             // SAFETY: `monitor` is registered and this test runs at PASSIVE_LEVEL.
-            if unsafe { PsStartSiloMonitor(monitor) } != STATUS_SUCCESS || since() != [1, 0, 0] {
+            if unsafe { crate::process::exports::PsStartSiloMonitor(monitor) } != STATUS_SUCCESS
+                || since() != [1, 0, 0]
+            {
                 return Err("starting a monitor of the host did not call its create callback once");
             }
             // SAFETY: `monitor` is registered and already started; re-starting is a no-op.
-            if unsafe { PsStartSiloMonitor(monitor) } != STATUS_SUCCESS || since() != [1, 0, 0] {
+            if unsafe { crate::process::exports::PsStartSiloMonitor(monitor) } != STATUS_SUCCESS
+                || since() != [1, 0, 0]
+            {
                 return Err("starting a started monitor did something");
             }
             // A context in the monitor's slot, to stay.
@@ -1162,24 +654,32 @@ mod embedded_tests {
                 return Err("no memory for a silo context");
             }
             // SAFETY: `stranger` is a live referenced silo context.
-            let ins0 = unsafe { PsInsertPermanentSiloContext(host, slot, stranger) };
+            let ins0 = unsafe {
+                crate::process::exports::PsInsertPermanentSiloContext(host, slot, stranger)
+            };
             // SAFETY: `context` is a live referenced silo context.
-            let ins1 = unsafe { PsInsertPermanentSiloContext(host, 0xFFFF, context) };
+            let ins1 = unsafe {
+                crate::process::exports::PsInsertPermanentSiloContext(host, 0xFFFF, context)
+            };
             // SAFETY: `context` is a live referenced silo context.
-            let ins2 = unsafe { PsInsertPermanentSiloContext(host, slot, context) };
+            let ins2 = unsafe {
+                crate::process::exports::PsInsertPermanentSiloContext(host, slot, context)
+            };
             // SAFETY: `second` is a live referenced silo context.
-            let ins3 = unsafe { PsInsertPermanentSiloContext(host, slot, second) };
+            let ins3 = unsafe {
+                crate::process::exports::PsInsertPermanentSiloContext(host, slot, second)
+            };
             let inserted = [ins0, ins1, ins2, ins3];
             // SAFETY: release this test's creating reference on `stranger`.
-            unsafe { PsDereferenceSiloContext(stranger) };
+            unsafe { crate::process::exports::PsDereferenceSiloContext(stranger) };
             // SAFETY: release this test's creating reference on `second`.
-            unsafe { PsDereferenceSiloContext(second) };
+            unsafe { crate::process::exports::PsDereferenceSiloContext(second) };
             let second_gone =
                 since() == [1, 0, 1] && LAST_CLEANED.load(Ordering::Acquire) == second;
             let found = permanent(slot);
             // The maker lets go: the slot holds the context.
             // SAFETY: release this test's creating reference on `context`.
-            unsafe { PsDereferenceSiloContext(context) };
+            unsafe { crate::process::exports::PsDereferenceSiloContext(context) };
             let held = since() == [1, 0, 1] && permanent(slot) == (STATUS_SUCCESS, context);
             let invalid = STATUS_INVALID_PARAMETER;
             if inserted != [invalid, invalid, STATUS_SUCCESS, STATUS_NOT_SUPPORTED] {
@@ -1196,7 +696,7 @@ mod embedded_tests {
         // Unregistered: the host silo's end is announced, the context in
         // the slot is cleaned up, and the slot is free again.
         // SAFETY: the monitor registered above, not used again.
-        unsafe { PsUnregisterSiloMonitor(monitor) };
+        unsafe { crate::process::exports::PsUnregisterSiloMonitor(monitor) };
         let (slot, context) = verdict?;
         if since() != [1, 1, 2] || LAST_CLEANED.load(Ordering::Acquire) != context {
             return Err(
@@ -1204,7 +704,7 @@ mod embedded_tests {
             );
         }
         if permanent(slot) != (STATUS_NOT_FOUND, host)
-            || PsFreeSiloContextSlot(slot) != STATUS_INVALID_PARAMETER
+            || crate::process::exports::PsFreeSiloContextSlot(slot) != STATUS_INVALID_PARAMETER
         {
             return Err("an unregistered monitor's slot was not emptied and freed");
         }
@@ -1221,9 +721,9 @@ mod embedded_tests {
                 return Err("a monitor could not be registered");
             }
             // SAFETY: `monitor` was just registered and this test runs at PASSIVE_LEVEL.
-            let started = unsafe { PsStartSiloMonitor(monitor) };
+            let started = unsafe { crate::process::exports::PsStartSiloMonitor(monitor) };
             // SAFETY: `monitor` was registered above and is not used again.
-            unsafe { PsUnregisterSiloMonitor(monitor) };
+            unsafe { crate::process::exports::PsUnregisterSiloMonitor(monitor) };
             if started != STATUS_SUCCESS || since() != [1, 1, 2] {
                 return Err("a monitor with nothing to be told of was told something");
             }
@@ -1237,10 +737,10 @@ mod embedded_tests {
         }
         CREATE_STATUS.store(STATUS_UNSUCCESSFUL.cast_unsigned(), Ordering::Release);
         // SAFETY: `monitor` was just registered and this test runs at PASSIVE_LEVEL.
-        let failed_st = unsafe { PsStartSiloMonitor(monitor) };
+        let failed_st = unsafe { crate::process::exports::PsStartSiloMonitor(monitor) };
         let after_start = since();
         // SAFETY: `monitor` was registered above and is not used again.
-        unsafe { PsUnregisterSiloMonitor(monitor) };
+        unsafe { crate::process::exports::PsUnregisterSiloMonitor(monitor) };
         let failed = (failed_st, after_start);
         CREATE_STATUS.store(0, Ordering::Release);
         STARTER.store(core::ptr::null_mut(), Ordering::Release);
@@ -1277,22 +777,23 @@ mod embedded_tests {
                     return;
                 }
                 // SAFETY: `monitor` was just registered by this thread.
-                let slot = unsafe { PsGetSiloMonitorContextSlot(monitor) };
+                let slot = unsafe { crate::process::exports::PsGetSiloMonitorContextSlot(monitor) };
                 // SAFETY: attaching this thread to the host silo (`null`).
-                let previous = unsafe { PsAttachSiloToCurrentThread(host) };
+                let previous =
+                    unsafe { crate::process::exports::PsAttachSiloToCurrentThread(host) };
                 // SAFETY: `monitor` was registered by this thread at PASSIVE_LEVEL.
-                let ok = unsafe { PsStartSiloMonitor(monitor) } == STATUS_SUCCESS
+                let ok = unsafe { crate::process::exports::PsStartSiloMonitor(monitor) } == STATUS_SUCCESS
                     // SAFETY: `context` is a live referenced silo context.
-                    && unsafe { PsInsertPermanentSiloContext(host, slot, context) }
+                    && unsafe { crate::process::exports::PsInsertPermanentSiloContext(host, slot, context) }
                         == STATUS_SUCCESS
                     && permanent(slot) == (STATUS_SUCCESS, context)
-                    && PsGetCurrentSilo().is_null();
+                    && crate::process::exports::PsGetCurrentSilo().is_null();
                 // SAFETY: `previous` is the exact token returned by `PsAttachSiloToCurrentThread` above.
-                unsafe { PsDetachSiloFromCurrentThread(previous) };
+                unsafe { crate::process::exports::PsDetachSiloFromCurrentThread(previous) };
                 // SAFETY: release this thread's creating reference on `context`.
-                unsafe { PsDereferenceSiloContext(context) };
+                unsafe { crate::process::exports::PsDereferenceSiloContext(context) };
                 // SAFETY: `monitor` was registered by this thread and is not used again.
-                unsafe { PsUnregisterSiloMonitor(monitor) };
+                unsafe { crate::process::exports::PsUnregisterSiloMonitor(monitor) };
                 if !ok || previous.addr() != THREAD_NOT_ATTACHED {
                     FAILED.fetch_add(1, Ordering::Relaxed);
                 }

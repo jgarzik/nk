@@ -28,11 +28,11 @@
 use super::irql;
 use super::object::{self, ObjectLock};
 use super::{Rank, SpinLock, dpc, pcr, time};
-use crate::arch;
-use core::cell::UnsafeCell;
-use core::ffi::c_void;
-use core::mem::offset_of;
-use core::sync::atomic::{AtomicI32, AtomicU8, AtomicU64, Ordering};
+pub(super) use crate::arch;
+pub(super) use core::cell::UnsafeCell;
+pub(super) use core::ffi::c_void;
+pub(super) use core::mem::offset_of;
+pub(super) use core::sync::atomic::{AtomicI32, AtomicU8, AtomicU64, Ordering};
 use nk_kcore::{ListEntry, TIMER_BUCKETS, TimerBuckets, hands_to_check, ticks_in, timer_hand};
 use nk_ntabi::ke::{
     DISPATCHER_HEADER, KDPC, KTIMER, LIST_ENTRY, TIMER_EXPIRED, TIMER_INSERTED,
@@ -264,7 +264,7 @@ unsafe fn insert(table: &Table, buckets: &mut TimerBuckets, timer: *mut KTIMER, 
 ///
 /// # Safety
 /// `timer_dpc` is null or a live, initialised `KDPC`.
-unsafe fn fire(timer_dpc: *mut KDPC) {
+pub(super) unsafe fn fire(timer_dpc: *mut KDPC) {
     if !timer_dpc.is_null() {
         let now = time::system_time();
         // SAFETY: per the contract.
@@ -302,7 +302,12 @@ pub(crate) fn tick(now: u64) {
 ///
 /// # Safety
 /// Called as a DPC routine; it dereferences none of its arguments.
-unsafe extern "C" fn expire(_: *mut KDPC, _: *mut c_void, _: *mut c_void, _: *mut c_void) {
+pub(super) unsafe extern "C" fn expire(
+    _: *mut KDPC,
+    _: *mut c_void,
+    _: *mut c_void,
+    _: *mut c_void,
+) {
     let table = arch::percpu().timers();
     let now = time::interrupt_time();
     let now_tick = ticks_in(now);
@@ -450,34 +455,6 @@ pub(crate) fn initialize(timer: &mut core::mem::MaybeUninit<KTIMER>, timer_type:
     dst.Header.WaitListHead.Blink = waiters;
 }
 
-/// [`KeInitializeTimerEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-keinitializetimerex):
-/// initialise `timer` as a notification (`timer_type == 0`) or
-/// synchronization (`timer_type != 0`) timer.
-///
-/// # Safety
-/// `timer` points to writable storage for a `KTIMER`.
-#[deprecated(note = "NT export shim; interior code must call `kcore::timer::initialize`")]
-pub(crate) unsafe extern "C" fn KeInitializeTimerEx(timer: *mut KTIMER, timer_type: u32) {
-    // SAFETY: per the contract.
-    initialize(
-        unsafe { &mut *timer.cast::<core::mem::MaybeUninit<KTIMER>>() },
-        timer_type,
-    );
-}
-
-/// [`KeInitializeTimer`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-keinitializetimer).
-///
-/// # Safety
-/// `timer` points to writable storage for a `KTIMER`.
-#[deprecated(note = "NT export shim; interior code must call `kcore::timer::initialize`")]
-pub(crate) unsafe extern "C" fn KeInitializeTimer(timer: *mut KTIMER) {
-    // SAFETY: per the contract.
-    initialize(
-        unsafe { &mut *timer.cast::<core::mem::MaybeUninit<KTIMER>>() },
-        0,
-    );
-}
-
 /// Arm `timer` for `due_time` (with optional `period` ms and `timer_dpc`),
 /// returning whether it was already pending.
 ///
@@ -551,24 +528,6 @@ pub(crate) unsafe fn set(
     was_pending
 }
 
-/// [`KeSetTimerEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kesettimerex).
-/// Returns whether the timer was already pending.
-///
-/// # Safety
-/// `timer` was set up by `KeInitializeTimer` and stays valid while it is
-/// pending; `timer_dpc` is null or an initialised `KDPC` that stays valid
-/// as long as the timer can fire.
-#[deprecated(note = "NT export shim; interior code must call `kcore::timer::set`")]
-pub(crate) unsafe extern "C" fn KeSetTimerEx(
-    timer: *mut KTIMER,
-    due_time: i64,
-    period: i32,
-    timer_dpc: *mut KDPC,
-) -> u8 {
-    // SAFETY: per the contract.
-    u8::from(unsafe { set(timer, due_time, period, timer_dpc) })
-}
-
 /// Check whether any active timer on any online processor has a DPC routine
 /// pointing into `[base, end)` (driver-unload sweep).
 pub(crate) fn check_range_unused(base: u64, end: u64) -> usize {
@@ -605,38 +564,6 @@ pub(crate) fn check_range_unused(base: u64, end: u64) -> usize {
     hits
 }
 
-/// [`KeSetCoalescableTimer`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kesetcoalescabletimer):
-/// `KeSetTimerEx` for a timer that may expire up to `tolerable_delay`
-/// milliseconds late so that Windows can expire several together. NK
-/// never delays one, which every tolerance allows.
-///
-/// # Safety
-/// As `KeSetTimerEx`.
-pub(crate) unsafe extern "C" fn KeSetCoalescableTimer(
-    timer: *mut KTIMER,
-    due_time: i64,
-    period: u32,
-    _tolerable_delay: u32,
-    timer_dpc: *mut KDPC,
-) -> u8 {
-    // SAFETY: per the contract.
-    u8::from(unsafe { set(timer, due_time, period as i32, timer_dpc) })
-}
-
-/// [`KeSetTimer`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kesettimer).
-///
-/// # Safety
-/// As `KeSetTimerEx`.
-#[deprecated(note = "NT export shim; interior code must call `kcore::timer::set`")]
-pub(crate) unsafe extern "C" fn KeSetTimer(
-    timer: *mut KTIMER,
-    due_time: i64,
-    timer_dpc: *mut KDPC,
-) -> u8 {
-    // SAFETY: per the contract.
-    u8::from(unsafe { set(timer, due_time, 0, timer_dpc) })
-}
-
 /// Cancel `timer`, returning whether it was pending, and wait out any in-flight
 /// expiry on another processor.
 ///
@@ -667,32 +594,6 @@ pub(crate) unsafe fn cancel(timer: *mut KTIMER) -> bool {
         drop(unsafe { lock(timer) });
     }
     was_pending
-}
-
-/// [`KeCancelTimer`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kecanceltimer).
-/// Returns whether the timer was pending. Waits out any in-flight expiry on
-/// another processor that already popped the timer from its bucket so a
-/// DPC-less timer's memory can be freed immediately upon return. Its
-/// DPC, if queued, may still be queued or running.
-///
-/// # Safety
-/// `timer` is a live `KTIMER` set up by `KeInitializeTimer`.
-#[deprecated(note = "NT export shim; interior code must call `kcore::timer::cancel`")]
-pub(crate) unsafe extern "C" fn KeCancelTimer(timer: *mut KTIMER) -> u8 {
-    // SAFETY: per the contract.
-    u8::from(unsafe { cancel(timer) })
-}
-
-/// [`KeReadStateTimer`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kereadstatetimer).
-///
-/// # Safety
-/// `timer` is a live `KTIMER`.
-pub(crate) unsafe extern "C" fn KeReadStateTimer(timer: *mut KTIMER) -> u8 {
-    let header = timer
-        .wrapping_byte_add(offset_of!(KTIMER, Header))
-        .cast::<DISPATCHER_HEADER>();
-    // SAFETY: caller guarantees `timer` is a live `KTIMER`.
-    u8::from(unsafe { object::read_signal(header) } != 0)
 }
 
 // ---- tests --------------------------------------------------------------
@@ -744,7 +645,7 @@ mod embedded_tests {
             .is_ok()
         {
             // SAFETY: the test timer and DPC are static and initialised.
-            unsafe { KeSetTimer(test_timer(), in_ms(1), test_dpc()) };
+            unsafe { crate::kcore::exports::KeSetTimer(test_timer(), in_ms(1), test_dpc()) };
         }
         FIRED.fetch_add(1, Ordering::Release);
     }
@@ -752,26 +653,28 @@ mod embedded_tests {
     fn prepare() {
         // SAFETY: static storage; the timer is pending in no table (every
         // test cancels before it returns).
-        unsafe { KeInitializeTimer(test_timer()) };
+        unsafe { crate::kcore::exports::KeInitializeTimer(test_timer()) };
         // SAFETY: static storage; the test DPC is not queued.
-        unsafe { dpc::KeInitializeDpc(test_dpc(), Some(fired), core::ptr::null_mut()) };
+        unsafe {
+            crate::kcore::exports::KeInitializeDpc(test_dpc(), Some(fired), core::ptr::null_mut())
+        };
         FIRED.store(0, Ordering::Relaxed);
         CHAIN.store(0, Ordering::Relaxed);
     }
 
     fn set(due: i64, period: i32) -> bool {
         // SAFETY: the test timer and DPC are static and initialised.
-        unsafe { KeSetTimerEx(test_timer(), due, period, test_dpc()) != 0 }
+        unsafe { crate::kcore::exports::KeSetTimerEx(test_timer(), due, period, test_dpc()) != 0 }
     }
 
     fn cancel() -> bool {
         // SAFETY: as above.
-        unsafe { KeCancelTimer(test_timer()) != 0 }
+        unsafe { crate::kcore::exports::KeCancelTimer(test_timer()) != 0 }
     }
 
     fn signalled() -> bool {
         // SAFETY: as above.
-        unsafe { KeReadStateTimer(test_timer()) != 0 }
+        unsafe { crate::kcore::exports::KeReadStateTimer(test_timer()) != 0 }
     }
 
     /// Wait up to `ms` milliseconds for `wanted` firings; returns the count.
@@ -846,18 +749,24 @@ mod embedded_tests {
         // same bucket.
         let old = irql::raise(irql::DISPATCH_LEVEL);
         // SAFETY: static storage; `second` is not pending.
-        unsafe { KeInitializeTimer(second) };
+        unsafe { crate::kcore::exports::KeInitializeTimer(second) };
         // SAFETY: static storage; `second_dpc` is not queued.
-        unsafe { dpc::KeInitializeDpc(second_dpc, Some(second_fired), core::ptr::null_mut()) };
+        unsafe {
+            crate::kcore::exports::KeInitializeDpc(
+                second_dpc,
+                Some(second_fired),
+                core::ptr::null_mut(),
+            )
+        };
         // SAFETY: `second` and `second_dpc` were just initialized above.
-        unsafe { KeSetTimer(second, in_ms(20) - turn, second_dpc) };
+        unsafe { crate::kcore::exports::KeSetTimer(second, in_ms(20) - turn, second_dpc) };
         set(in_ms(20), 0);
         irql::lower(old);
         let first_fired = await_fired(1, 500);
         time::stall(100_000);
         let early = SECOND_FIRED.load(Ordering::Acquire);
         // SAFETY: as above.
-        let still_pending = unsafe { KeCancelTimer(second) } != 0;
+        let still_pending = unsafe { crate::kcore::exports::KeCancelTimer(second) } != 0;
         if first_fired != 1 {
             return Err("the timer that was due did not fire");
         }
@@ -979,13 +888,21 @@ mod embedded_tests {
             // SAFETY: static storage for a `KDPC`, not queued.
             unsafe {
                 let setter = SETTER.0.get().cast::<KDPC>();
-                dpc::KeInsertQueueDpc(setter, core::ptr::null_mut(), core::ptr::null_mut());
+                crate::kcore::exports::KeInsertQueueDpc(
+                    setter,
+                    core::ptr::null_mut(),
+                    core::ptr::null_mut(),
+                );
             }
         }
         let before = SET_DONE.load(Ordering::Acquire);
         // SAFETY: as above; the context carries the delay.
         unsafe {
-            dpc::KeInitializeDpc(SETTER.0.get().cast(), Some(set_here), ms as *mut c_void);
+            crate::kcore::exports::KeInitializeDpc(
+                SETTER.0.get().cast(),
+                Some(set_here),
+                ms as *mut c_void,
+            );
         }
         super::super::ipi::call_on(target, queue, 0);
         for _ in 0..1000 {
@@ -1037,7 +954,12 @@ mod embedded_tests {
         ) {
             // SAFETY: caller keeps the `KTIMER` live until `KeCancelTimer` returns.
             unsafe {
-                let _ = KeSetTimerEx(arg.cast::<KTIMER>(), -10_000, 0, core::ptr::null_mut());
+                let _ = crate::kcore::exports::KeSetTimerEx(
+                    arg.cast::<KTIMER>(),
+                    -10_000,
+                    0,
+                    core::ptr::null_mut(),
+                );
             }
             RACE_ARMED.fetch_add(1, Ordering::Release);
         }
@@ -1045,16 +967,24 @@ mod embedded_tests {
         fn queue_on_target(ptr: usize) {
             let dpc_ptr = RACE_DPC.0.get().cast::<KDPC>();
             // SAFETY: `RACE_DPC` is static storage for a `KDPC`, not currently queued.
-            unsafe { dpc::KeInitializeDpc(dpc_ptr, Some(arm_dpc), ptr as *mut c_void) };
+            unsafe {
+                crate::kcore::exports::KeInitializeDpc(dpc_ptr, Some(arm_dpc), ptr as *mut c_void)
+            };
             // SAFETY: `dpc_ptr` was just initialized above.
-            unsafe { dpc::KeInsertQueueDpc(dpc_ptr, core::ptr::null_mut(), core::ptr::null_mut()) };
+            unsafe {
+                crate::kcore::exports::KeInsertQueueDpc(
+                    dpc_ptr,
+                    core::ptr::null_mut(),
+                    core::ptr::null_mut(),
+                )
+            };
         }
 
         for round in 0..ROUNDS {
             let mut kt = core::mem::MaybeUninit::<KTIMER>::uninit();
             let kt_ptr = kt.as_mut_ptr();
             // SAFETY: `kt_ptr` is valid aligned storage for `KTIMER`.
-            unsafe { KeInitializeTimerEx(kt_ptr, 0) };
+            unsafe { crate::kcore::exports::KeInitializeTimerEx(kt_ptr, 0) };
             let before = RACE_ARMED.load(Ordering::Acquire);
             super::super::ipi::call_on(target, queue_on_target, kt_ptr as usize);
             while RACE_ARMED.load(Ordering::Acquire) == before {
@@ -1065,7 +995,7 @@ mod embedded_tests {
                 time::stall(1_000);
             }
             // SAFETY: `kt_ptr` is initialized and live.
-            let _ = unsafe { KeCancelTimer(kt_ptr) };
+            let _ = unsafe { crate::kcore::exports::KeCancelTimer(kt_ptr) };
             // Immediately poison the entire `KTIMER` struct as a driver freeing
             // pool/stack memory would, then stall and verify zero late writes.
             let bytes = kt_ptr.cast::<u8>();

@@ -6,15 +6,17 @@
 
 use crate::arch::{self, InterruptTestSource};
 use crate::hal::interrupt::{self as routing, Line, Polarity, Raw, Translated, Trigger};
-use crate::io::interrupt::{
-    self as device, IoConnectInterruptEx, IoDisconnectInterruptEx, IoReportInterruptActive,
-    IoReportInterruptInactive, Resource,
+use crate::io::exports::{
+    IoConnectInterruptEx, IoDisconnectInterruptEx, IoReportInterruptActive,
+    IoReportInterruptInactive,
 };
-use crate::kcore::irql::current as KeGetCurrentIrql;
-use crate::kcore::kinterrupt::{
-    self, IoGetAffinityInterrupt, KeAcquireInterruptSpinLock, KeReleaseInterruptSpinLock,
+use crate::io::interrupt::{self as device, Resource};
+use crate::kcore::exports::{
+    IoGetAffinityInterrupt, KeAcquireInterruptSpinLock, KeReleaseInterruptSpinLock,
     KeSynchronizeExecution,
 };
+use crate::kcore::irql::current as KeGetCurrentIrql;
+use crate::kcore::kinterrupt::{self};
 use crate::kcore::{self, irql};
 use crate::test::{Group, Report};
 use core::ffi::c_void;
@@ -255,7 +257,7 @@ fn translate(line: Line) -> Result<(u32, u8), &'static str> {
         if info.line != Some(line) || info.level != first.level {
             return Err("the vector is not known as the line's");
         }
-        if crate::hal::query::HalConvertDeviceIdtToIrql(first.vector) != first.level {
+        if crate::hal::exports::HalConvertDeviceIdtToIrql(first.vector) != first.level {
             return Err("HalConvertDeviceIdtToIrql is not the IRQL of the vector's translation");
         }
         if routing::message(first.vector).is_some() {
@@ -826,7 +828,7 @@ fn refused_levels(source: &InterruptTestSource) -> Result<(), &'static str> {
     let mut legacy: *mut KINTERRUPT = core::ptr::null_mut();
     // SAFETY: local pointers and valid translated vector.
     let bad_mask = unsafe {
-        device::IoConnectInterrupt(
+        crate::io::exports::IoConnectInterrupt(
             &raw mut legacy,
             Some(serve),
             served.context(),
@@ -842,7 +844,7 @@ fn refused_levels(source: &InterruptTestSource) -> Result<(), &'static str> {
     };
     // SAFETY: local pointers and valid translated vector.
     let ok_legacy = unsafe {
-        device::IoConnectInterrupt(
+        crate::io::exports::IoConnectInterrupt(
             &raw mut legacy,
             Some(serve),
             served.context(),
@@ -858,7 +860,7 @@ fn refused_levels(source: &InterruptTestSource) -> Result<(), &'static str> {
     };
     if ok_legacy == STATUS_SUCCESS && !legacy.is_null() {
         // SAFETY: just connected by IoConnectInterrupt.
-        unsafe { device::IoDisconnectInterrupt(legacy) };
+        unsafe { crate::io::exports::IoDisconnectInterrupt(legacy) };
     }
     routing::release(translated.vector);
     if results != [Err(STATUS_INVALID_PARAMETER); 2] {

@@ -1,21 +1,21 @@
 //! Tests of device memory, contiguous memory and the MDL routines over
 //! system memory, made as a driver makes them: through the exports.
 
-use crate::hal::pci::{HalGetBusDataByOffset, HalSetBusDataByOffset};
+use crate::hal::exports::{HalGetBusDataByOffset, HalSetBusDataByOffset};
 use crate::hal::platform;
-use crate::io::mdl::{
+use crate::io::exports::{
     IoAllocateMdl, IoFreeMdl, MmAllocatePagesForMdlEx, MmBuildMdlForNonPagedPool,
     MmFreePagesFromMdl, MmMapLockedPagesSpecifyCache, MmProtectMdlSystemAddress,
     MmUnmapLockedPages,
 };
-use crate::memory::contig::{
+use crate::memory::exports::{ExAllocatePoolWithTag, ExFreePool};
+use crate::memory::exports::{
     MmAllocateContiguousMemorySpecifyCache, MmAllocateContiguousNodeMemory, MmFreeContiguousMemory,
     MmFreeContiguousMemorySpecifyCache,
 };
-use crate::memory::io::{
+use crate::memory::exports::{
     MmGetPhysicalAddress, MmGetVirtualForPhysical, MmMapIoSpaceEx, MmUnmapIoSpace,
 };
-use crate::memory::pool::{ExAllocatePoolWithTag, ExFreePool};
 use crate::memory::{PAGE_SIZE, map};
 use crate::test::{Group, Report};
 use core::ffi::c_void;

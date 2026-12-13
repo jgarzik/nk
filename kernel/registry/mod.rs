@@ -19,16 +19,12 @@
 
 #![allow(non_snake_case)]
 
+pub(crate) mod exports;
 mod helper;
 pub(crate) mod hive;
 pub(crate) mod notify;
 pub(crate) mod syscalls;
 mod table;
-
-pub(crate) use helper::{
-    RtlCheckRegistryKey, RtlCreateRegistryKey, RtlDeleteRegistryValue, RtlWriteRegistryValue,
-};
-pub(crate) use table::{RtlQueryRegistryValues, RtlQueryRegistryValuesEx};
 
 use crate::executive::pushlock::PushLock;
 use crate::object::object::ObRef;

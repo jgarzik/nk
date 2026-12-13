@@ -3,6 +3,6 @@
 # waited on.
 scenario: x86_64
 fails: ob.wait-handles.parameters
-file: kernel/object/object.rs
+file: kernel/object/exports/object.rs
 replace:             crate::syscall::capture::PreviousMode::from_raw(access_mode),
 with:             crate::syscall::capture::PreviousMode::from_raw(0),

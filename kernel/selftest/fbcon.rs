@@ -68,13 +68,15 @@ fn run(r: &mut Report, _info: &BootInfo) {
     //    ownership and cleanly clears stale driver pixels on resume.
     let sentinel: u32 = 0x00A5_5A3C;
     let (w0, s0) = debug::fb_stats().unwrap_or((0, 0));
-    let st_claim = bootgfx::InbvNotifyDisplayOwnershipChange(1, core::ptr::null_mut());
+    let st_claim =
+        crate::executive::exports::InbvNotifyDisplayOwnershipChange(1, core::ptr::null_mut());
     let sentinel_written = testhooks::fbcon_write_corner_sentinel(sentinel);
     kprintln!("fbcon: probe while display owned by driver");
     let corner_during = testhooks::fbcon_read_corner_pixel();
     let (w1, s1) = debug::fb_stats().unwrap_or((0, 0));
     let owned_during = bootgfx::is_owned_by_driver();
-    let st_release = bootgfx::InbvNotifyDisplayOwnershipChange(0, core::ptr::null_mut());
+    let st_release =
+        crate::executive::exports::InbvNotifyDisplayOwnershipChange(0, core::ptr::null_mut());
     kprintln!("fbcon: probe after display ownership released");
     let corner_after = testhooks::fbcon_read_corner_pixel();
     let (w2, _s2) = debug::fb_stats().unwrap_or((0, 0));

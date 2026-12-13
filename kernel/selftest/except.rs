@@ -18,7 +18,7 @@ use crate::arch::seh_test::{
     nk_seh_finally, nk_seh_local, nk_seh_no_unwind, nk_seh_read, nk_seh_resume, nk_seh_try,
     nk_seh_write,
 };
-use crate::kcore::dpc::{KeInitializeDpc, KeInsertQueueDpc};
+use crate::kcore::exports::{KeInitializeDpc, KeInsertQueueDpc};
 use crate::kcore::seh::{self, Guard, system_service};
 use crate::kcore::{irql, mutex};
 use crate::test::{Group, Report, Slot};
@@ -433,7 +433,7 @@ fn restored() -> Result<(), &'static str> {
     }
     if irql::current() != irql::PASSIVE_LEVEL {
         // Not left raised for the tests after this one.
-        crate::kcore::kspin::KeLowerIrql(irql::PASSIVE_LEVEL);
+        crate::kcore::exports::KeLowerIrql(irql::PASSIVE_LEVEL);
         return Err("the IRQL the kernel frame raised was not put back");
     }
     if REFERENCES.swap(0, Ordering::Relaxed) != 0 {
@@ -494,7 +494,7 @@ fn cross_test(kind: usize) -> Result<(), &'static str> {
                 crate::kcore::percpu::PerCpu::spin_guard_leave_masked(&irq);
             }
         }
-        let old = crate::kcore::kspin::KfRaiseIrql(irql::DISPATCH_LEVEL);
+        let old = crate::kcore::exports::KfRaiseIrql(irql::DISPATCH_LEVEL);
         {
             let irq = crate::arch::InterruptsOff::new();
             crate::kcore::percpu::PerCpu::spin_guard_enter_masked(&irq);
@@ -509,7 +509,7 @@ fn cross_test(kind: usize) -> Result<(), &'static str> {
             seh::drop_on_unwind(inner, |_| {});
             crate::kcore::percpu::PerCpu::spin_guard_covered()
         });
-        crate::kcore::kspin::KeLowerIrql(old);
+        crate::kcore::exports::KeLowerIrql(old);
         if covered_after > 1 {
             return Err(
                 "seh::drop_on_unwind restored unclamped nk_spin_covered > spin_guard_depth",
@@ -824,12 +824,12 @@ fn smap_context_switch_test() -> Result<(), &'static str> {
         let after_export_open = !has_smap_or_pan() || user_access_enabled();
 
         let saved_raise = crate::arch::smap_enter();
-        let prev_irql = crate::kcore::kspin::KfRaiseIrql(irql::DISPATCH_LEVEL);
+        let prev_irql = crate::kcore::exports::KfRaiseIrql(irql::DISPATCH_LEVEL);
         crate::arch::smap_exit(saved_raise);
         let at_dispatch_armed = !user_access_enabled();
 
         let saved_lower = crate::arch::smap_enter();
-        crate::kcore::kspin::KeLowerIrql(prev_irql);
+        crate::kcore::exports::KeLowerIrql(prev_irql);
         crate::arch::smap_exit(saved_lower);
         let after_lower_open = !has_smap_or_pan() || user_access_enabled();
 
@@ -972,7 +972,7 @@ extern "C" fn mdl_nonpaged_user_map(_: usize) {
     };
     // SAFETY: `mdl` is a live stack MDL; `UserMode` must raise `STATUS_NOT_SUPPORTED`.
     let _ = unsafe {
-        crate::io::mdl::MmMapLockedPagesSpecifyCache(
+        crate::io::exports::MmMapLockedPagesSpecifyCache(
             &raw mut mdl,
             nk_ntabi::io::USER_MODE,
             1,
@@ -1075,7 +1075,8 @@ fn driver_fn_and_edge_test() -> Result<(), &'static str> {
         let mdl_ptr = &raw mut mdl;
         let null_ctx = core::ptr::null_mut();
         // SAFETY: `mdl` is a live stack MDL; `raising_mdl_cb` raises `CODE`.
-        let _ = unsafe { crate::io::mdl::MmMapMdl(mdl_ptr, 0x04, Some(raising_mdl_cb), null_ctx) };
+        let _ =
+            unsafe { crate::io::exports::MmMapMdl(mdl_ptr, 0x04, Some(raising_mdl_cb), null_ctx) };
     }
     raises(run_mm_map_mdl, 0, CODE)
         .map_err(|_| "MmMapMdl callback exception did not unwind through SEH")?;
@@ -1153,7 +1154,7 @@ fn driver_fn_and_edge_test() -> Result<(), &'static str> {
     extern "C" fn run_io_create_driver(_: usize) {
         // SAFETY: null name + valid test init function.
         let _ = unsafe {
-            crate::io::driver::IoCreateDriver(core::ptr::null(), Some(raising_driver_init))
+            crate::io::exports::IoCreateDriver(core::ptr::null(), Some(raising_driver_init))
         };
     }
     raises(run_io_create_driver, 0, CODE)
@@ -1189,14 +1190,14 @@ fn driver_fn_and_edge_test() -> Result<(), &'static str> {
         // SAFETY: completing our test IRP synchronously.
         unsafe {
             (*irp).IoStatus.Status = status;
-            crate::io::irp::IofCompleteRequest(irp, 0);
+            crate::io::exports::IofCompleteRequest(irp, 0);
         }
         status
     }
     extern "C" fn run_delete_thermal(_: usize) {
         let treq = THERMAL_REQ.swap(core::ptr::null_mut(), Ordering::AcqRel);
         // SAFETY: `treq` came from `PoCreateThermalRequest` above.
-        unsafe { crate::power::thermal::PoDeleteThermalRequest(treq) };
+        unsafe { crate::power::exports::PoDeleteThermalRequest(treq) };
     }
     let tdrv = super::stack::make_driver(thermal_pnp_dispatch)?;
     // SAFETY: balances `make_driver` via `ObRef` RAII.
@@ -1207,7 +1208,7 @@ fn driver_fn_and_edge_test() -> Result<(), &'static str> {
         (core::ptr::null_mut(), core::ptr::null_mut(), &raw mut treq);
     // SAFETY: `tdev` is live; `treq` is writable.
     let tr_st = unsafe {
-        crate::power::thermal::PoCreateThermalRequest(req_out, tdev, null_dev, null_ctx, 0)
+        crate::power::exports::PoCreateThermalRequest(req_out, tdev, null_dev, null_ctx, 0)
     };
     let unwind_res = if nk_ntabi::status::nt_success(tr_st) && !treq.is_null() {
         THERMAL_REQ.store(treq, Ordering::Release);
@@ -1216,7 +1217,7 @@ fn driver_fn_and_edge_test() -> Result<(), &'static str> {
         Err("PoCreateThermalRequest failed")
     };
     // SAFETY: tear down the temporary test device (`_tdrv_ref` releases `tdrv`).
-    unsafe { crate::io::device::IoDeleteDevice(tdev) };
+    unsafe { crate::io::exports::IoDeleteDevice(tdev) };
     unwind_res.map_err(|_| "PoDeleteThermalRequest did not unwind cleanly to caller __try")?;
 
     // Dropping one of multiple covered thread RAII guards inside `drop_on_unwind`
@@ -1242,16 +1243,17 @@ fn driver_fn_and_edge_test() -> Result<(), &'static str> {
     let _ = crate::security::rm::create_logon_session(luid);
     // SAFETY: `rm_noop` is a valid callback; unregistered immediately below.
     let reg_ok = unsafe {
-        crate::security::rm::SeRegisterLogonSessionTerminatedRoutineEx(cb_ptr, ctx1)
+        crate::security::exports::SeRegisterLogonSessionTerminatedRoutineEx(cb_ptr, ctx1)
             == STATUS_SUCCESS
-            && crate::security::rm::SeRegisterLogonSessionTerminatedRoutineEx(cb_ptr, ctx2)
+            && crate::security::exports::SeRegisterLogonSessionTerminatedRoutineEx(cb_ptr, ctx2)
                 == STATUS_SUCCESS
-            && crate::security::rm::SeMarkLogonSessionForTerminationNotification(&raw const luid)
-                == STATUS_SUCCESS
+            && crate::security::exports::SeMarkLogonSessionForTerminationNotification(
+                &raw const luid,
+            ) == STATUS_SUCCESS
     };
     let del_st = crate::security::rm::delete_logon_session(luid);
-    let _ = crate::security::rm::SeUnregisterLogonSessionTerminatedRoutineEx(cb_ptr, ctx1);
-    let _ = crate::security::rm::SeUnregisterLogonSessionTerminatedRoutineEx(cb_ptr, ctx2);
+    let _ = crate::security::exports::SeUnregisterLogonSessionTerminatedRoutineEx(cb_ptr, ctx1);
+    let _ = crate::security::exports::SeUnregisterLogonSessionTerminatedRoutineEx(cb_ptr, ctx2);
     if !reg_ok || del_st != STATUS_SUCCESS || RM_HITS.load(Ordering::Relaxed) != 2 {
         return Err("delete_logon_session with 2 callbacks did not invoke both cleanly");
     }

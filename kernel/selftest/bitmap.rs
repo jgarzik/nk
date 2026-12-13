@@ -2,7 +2,7 @@
 //! has one. The rules themselves are tested on the host
 //! (`nk_rtl::bitmap`).
 
-use crate::rtl::bitmap::*;
+use crate::rtl::exports::*;
 use crate::test::{Group, Report};
 use nk_bootinfo::BootInfo;
 use nk_ntabi::rtl::RTL_BITMAP;

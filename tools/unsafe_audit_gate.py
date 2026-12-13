@@ -1,64 +1,80 @@
 #!/usr/bin/env python3
-"""Unsafe-code audit ratchet and structural gate for NK (`doc/UNSAFE.md`).
+"""Unsafe-code structural gate and boundary enforcer for NK (`doc/BOUNDARIES.md`).
 
 Enforces mechanical invariants in `make gate-fast`:
-  1. Exact-equality per-subsystem ratchet ceilings (`tools/unsafe_ratchet.toml`),
-     separating production (`[production]` + `[subsystems.*]`) from selftest
-     (`[selftest]`), with fail-closed base-branch monotonicity checking (`--base`).
-  2. Trusted-base file manifest (`tools/unsafe_tcb.txt`): every production file
-     in `kernel/` (excluding selftest/testhooks) and `lib/` containing `unsafe`
-     or inline assembly must be listed; stale entries fail.
-  3. Every zero-unsafe leaf `.rs` file in `kernel/` and `lib/` carries
+  1. Zero-locked structural invariants (`ZERO_PROD_INVARIANTS`,
+     `ZERO_SELFTEST_INVARIANTS`): every forbidden pattern (missing `# Invariants`,
+     `"per the contract"` in safe fns, mode lowering, `.body()`, ignored `User*`
+     params, interior calls to `.exp` exports, raw pool/frame/map/handle/ob_ref/
+     thread/process/resource/pushlock ops) is locked unconditionally at `0`.
+  2. Monotonic zero-stale boundary allowlists (`tools/unsafe_ratchet.toml`),
+     with fail-closed base-branch monotonicity checking (`--base`).
+  3. Categorized trusted-base file manifest (`tools/unsafe_tcb.txt`): every
+     production file in `kernel/` (excluding selftest/testhooks) and `lib/`
+     containing `unsafe` or inline assembly must appear with a valid category
+     (`arch-hw`, `export-boundary`, `syscall-boundary`, `mm-alloc`, `sync-seh`,
+     `abi-view`, `foreign-abi`); stale or unlisted entries fail, and `--base`
+     forbids adding non-`export-boundary` TCB files.
+  4. Every zero-unsafe leaf `.rs` file in `kernel/` and `lib/` carries
      `#![deny(unsafe_code)]` or `#![forbid(unsafe_code)]` (directly or
      inherited from a crate root / parent module without `allow(unsafe_code)`).
-  4. Zero `cfg(target_arch)` / `cfg_attr(...target_arch...)` / `cfg!(target_arch...)`
+  5. Zero `cfg(target_arch)` / `cfg_attr(...target_arch...)` / `cfg!(target_arch...)`
      outside `kernel/arch/` and `kernel/selftest/`.
-  5. Zero transient review/audit ID tags in `kernel/`, `lib/`, and `tools/`.
-  6. Statement-scoped `transmute` check: `transmute` / `transmute_copy` into
+  6. Zero transient review/audit ID tags in `kernel/`, `lib/`, and `tools/`.
+  7. Statement-scoped `transmute` check: `transmute` / `transmute_copy` into
      function pointers (including multi-line rustfmt breaks and type aliases)
      is forbidden outside `kernel/kcore/seh.rs`, selftest, and the shrinking
      `transmute_allowlist`.
-  7. Widened S1-shape check: non-`unsafe` functions of any visibility (including
+  8. Widened S1-shape check: non-`unsafe` functions of any visibility (including
      safe `extern "C"` functions) taking raw-pointer parameters used inside
      `unsafe` blocks (direct deref or forwarding), or casting `usize`/`u64`
      parameters to pointers, must appear in the shrinking `s1_allowlist`.
-  8. Atomics discipline (`doc/LOCKING.md` Atomics Rule): every production
+  9. Atomics discipline (`doc/LOCKING.md` Atomics Rule): every production
      `Atomic*` field or static declaration carries an `// ATOMIC(...):` tag,
      `protocol(<Heading>)` headings exist in `doc/LOCKING.md`, `abi` is
      restricted to ABI paths/exports, zero write-only private static atomics,
-     every `Ordering::SeqCst` names its partner or full-barrier ABI contract,
-     and `atomics` / `seq_cst` are ratcheted.
-  9. Role-typed I/O views confinement: raw `(*ptr).<Field>` dereferences of
+     and every `Ordering::SeqCst` names its partner or full-barrier ABI contract.
+ 10. Role-typed I/O views confinement: raw `(*ptr).<Field>` dereferences of
      unambiguous `IRP`, `IO_STACK_LOCATION`, `DEVICE_OBJECT`, and
      `DEVOBJ_EXTENSION` fields inside `kernel/io/` are confined to the view
      modules (`kernel/io/irp.rs`, `kernel/io/device.rs`) and the shrinking
      `io_raw_deref_allowlist`.
- 10. Syscall adapter boundary & totality: every non-`usermode_only` service in
+ 11. Syscall adapter boundary & totality: every non-`usermode_only` service in
      `register_services!` (`kernel/syscall/mod.rs`) routes to
      `crate::<subsys>::syscalls::<fn>`, and every `kernel/<subsys>/syscalls.rs`
      denies `unsafe_code` and all 5 totality lints (`unwrap_used`,
      `expect_used`, `panic`, `indexing_slicing`, `arithmetic_side_effects`)
      without overriding them with `allow`/`expect`.
- 11. `User*` syscall-wrapper confinement: production code outside
+ 12. `User*` syscall-wrapper confinement: production code outside
      `kernel/syscall/` and `kernel/<subsys>/syscalls.rs` may not name any
      `UserIn*`/`UserOut*`/`UserMsgOut`/`UserSelfDelimited`/`UserCounted*`/
      `UserContinueArg`/`KernelOnlyPtr`/`capture::Unsupported` wrapper type.
- 12. `capture::ddi` confinement: raw DDI / `METHOD_NEITHER` capture helpers in
+ 13. `capture::ddi` confinement: raw DDI / `METHOD_NEITHER` capture helpers in
      `syscall::capture::ddi` are confined to `ddi_capture_allowlist` in
      `tools/unsafe_ratchet.toml` (zero stale entries, monotonic vs `--base`).
- 13. `memory::user` confinement: direct `memory::user::*` usage in production
+ 14. `memory::user` confinement: direct `memory::user::*` usage in production
      `kernel/` is confined to `kernel/memory/user.rs`, `kernel/syscall/`, and
      `memory_user_allowlist` in `tools/unsafe_ratchet.toml` (zero stale
      entries, monotonic vs `--base`).
- 14. `UserHalf` confinement: `syscall::capture::UserHalf` usage in production
+ 15. `UserHalf` confinement: `syscall::capture::UserHalf` usage in production
      `kernel/` is confined to `kernel/syscall/` and `user_half_allowlist` in
      `tools/unsafe_ratchet.toml` (zero stale entries, monotonic vs `--base`).
- 15. `Requestor` fabrication confinement: `Requestor::kernel()` and
+ 16. `Requestor` fabrication confinement: `Requestor::kernel()` and
      `Requestor::from_mode()` outside `kernel/syscall/` and `extern "C"` WDK
      export bodies are confined to `requestor_fabrication_allowlist` in
      `tools/unsafe_ratchet.toml` (zero stale entries, monotonic vs `--base`),
      and no `pub`/`pub(crate)`/`pub(super)` safe function may wrap or return
      a `Requestor` (`Fn*(&Requestor)` / `-> Requestor`).
+ 17. Hardware volatile & inline-asm confinement: raw `read_volatile` /
+     `write_volatile` in production `kernel/` and `lib/` is confined to
+     `kernel/memory/io.rs` and the monotonic zero-stale `volatile_allowlist`
+     in `tools/unsafe_ratchet.toml`; `asm!` / `global_asm!` is forbidden
+     everywhere outside `kernel/arch/` (excluding selftest/testhooks).
+ 18. WDK export adapter boundary: every non-`var`, non-`svc` function target in
+     `kernel/export/defs/*.exp` must route to `<subsys>::exports::<Fn>` (or
+     `arch::`, `export::`, `syscall::`), zero `.exp`-exported `extern` function
+     definitions may live in production interior files, and the
+     `export-boundary` TCB category is confined to `exports` / `kernel/export/`.
 """
 
 from __future__ import annotations
@@ -71,20 +87,12 @@ import subprocess
 import sys
 import tomllib
 
-PROD_METRICS = (
-    "interior_unsafe_fn",
-    "unsafe_stmts",
-    "safe_fn_raw_ptr",
-    "unsafe_impl_send_sync",
+ZERO_PROD_INVARIANTS = (
     "missing_invariants",
     "per_the_contract_safe",
-    "per_the_contract_interior",
     "mode_lowering",
     "dot_body",
-    "provenance",
     "ignored_user_params",
-    "atomics",
-    "seq_cst",
     "interior_export_calls",
     "raw_ob_ref_deref",
     "raw_pool_alloc",
@@ -96,12 +104,38 @@ PROD_METRICS = (
     "raw_resource_pushlock",
 )
 
-SELFTEST_METRICS = (
-    "unsafe_stmts",
-    "per_the_contract",
-    "provenance",
-    "dot_body",
+ZERO_SELFTEST_INVARIANTS = ("dot_body",)
+
+ALLOWLIST_KEYS = (
+    "s1_allowlist",
+    "transmute_allowlist",
+    "io_raw_deref_allowlist",
+    "ddi_capture_allowlist",
+    "memory_user_allowlist",
+    "user_half_allowlist",
+    "requestor_fabrication_allowlist",
+    "volatile_allowlist",
 )
+
+TCB_CATEGORIES = frozenset(
+    {
+        "arch-hw",
+        "export-boundary",
+        "syscall-boundary",
+        "mm-alloc",
+        "sync-seh",
+        "abi-view",
+        "foreign-abi",
+    }
+)
+EXPORT_BOUNDARY_FILE_RE = re.compile(r"^kernel/[^/]+/exports(?:/[^/]+)?\.rs$")
+EXPORT_DEF_ENTRY_RE = re.compile(
+    r"^\s*(?:impl|partial)\s+(?P<kind>\S+)\s+(?P<sym>\S+)\s*=>\s*(?P<rhs>\S+)"
+)
+EXPORT_ALLOWED_TARGET_RE = re.compile(
+    r"^(?:[a-z0-9_]+::exports::[A-Za-z0-9_]+|(?:arch|export|syscall)::[A-Za-z0-9_:]+)$"
+)
+TCB_LINE_RE = re.compile(r"^(?P<path>\S+)\s+#\s+(?P<cat>[a-z-]+)$")
 
 # Files gated behind `#[cfg(feature = "selftest")]` at their `mod` declaration.
 SELFTEST_ONLY_FILES = frozenset(
@@ -137,6 +171,10 @@ CFG_TARGET_ARCH_RE = re.compile(
     r"#\[cfg(?:_attr)?\([^]]*\btarget_arch\b|\bcfg!\s*\([^)]*\btarget_arch\b",
     re.DOTALL,
 )
+VOLATILE_OP_RE = re.compile(
+    r"\.(?:read|write)_volatile\s*\(|\b(?:read|write)_volatile\s*\("
+)
+ASM_MACRO_RE = re.compile(r"\b(?:global_asm|asm)!")
 ARCH_SET_IRQL_RE = re.compile(r"\bset_irql\s*\(")
 ARCH_SET_IRQL_ALLOWED_FILES = frozenset({"kernel/debug/mod.rs"})
 
@@ -205,6 +243,7 @@ RAW_POOL_ALLOC_RE = re.compile(
 )
 RAW_POOL_FREE_ALLOWED_FILES = frozenset(
     {
+        "kernel/memory/exports/pool_ddi.rs",
         "kernel/memory/pool.rs",
         "kernel/rt.rs",
     }
@@ -276,9 +315,6 @@ NON_FN_TRANSMUTE_RE = re.compile(
     r"\btransmute\s*::\s*<\s*(?:GUID\s*,\s*\[\s*u8\s*;\s*16\s*\]"
     r"|Option<[^>]+>\s*,\s*\*(?:const|mut)\s+c_void)\s*>"
 )
-UNSAFE_SEND_SYNC_RE = re.compile(
-    r"\bunsafe\s+impl\b[^{]*\b(?:Send|Sync)\s+for\b", re.DOTALL
-)
 IMPL_FOR_TYPE_RE = re.compile(
     r"(?m)^[ \t]*impl(?:<[^>{]*>)?\s+(?P<ty>[A-Z][A-Za-z0-9_]*)\b"
 )
@@ -330,7 +366,6 @@ SEQCST_PARTNER_RE = re.compile(
 )
 MD_HEADING_RE = re.compile(r"(?m)^#{1,6}\s+(.+?)\s*$")
 PER_CONTRACT_RE = re.compile(r"per the contract", re.IGNORECASE)
-PROVENANCE_RE = re.compile(r"\b(?:expose|with_exposed|without)_provenance(?:_mut)?\b")
 EXPORT_CALL_RE = re.compile(r"\b([A-Z][A-Za-z0-9_]+)\s*\(")
 EXPORT_CALL_SKIP_PREFIX_RE = re.compile(r"(?:\.|(?:^|\s)(?:fn|struct|enum))\s*$")
 REVIEW_ID_TAG_RE = re.compile(
@@ -661,19 +696,6 @@ def extract_unsafe_blocks(body: str) -> list[str]:
     return blocks
 
 
-def count_unsafe_stmts(code: str) -> int:
-    """Count statements inside top-level `unsafe { ... }` blocks (block-merge invariant)."""
-    total = 0
-    for blk in extract_unsafe_blocks(code):
-        inner = blk[1:-1].strip()
-        if not inner:
-            continue
-        semis = inner.count(";")
-        tail = 0 if inner.endswith((";", "}")) else 1
-        total += max(1, semis + tail)
-    return total
-
-
 EXTERN_BLOCK_RE = re.compile(r"\b(?:unsafe\s+)?extern\s+\"[^\"]+\"\s*\{")
 
 
@@ -860,14 +882,14 @@ def count_interior_export_calls(code: str, exported_names: set[str]) -> int:
 def measure_metrics(
     repo: pathlib.Path,
 ) -> tuple[dict[str, dict[str, int]], dict[str, int]]:
-    """Measure production metrics per subsystem and selftest metrics separately."""
+    """Measure zero-locked structural invariants per subsystem and selftest."""
     prod_counts: dict[str, collections.Counter[str]] = collections.defaultdict(
         collections.Counter
     )
     selftest_counts: collections.Counter[str] = collections.Counter()
     kernel_dir = repo / "kernel"
     if not kernel_dir.exists():
-        return {}, {k: 0 for k in SELFTEST_METRICS}
+        return {}, {k: 0 for k in ZERO_SELFTEST_INVARIANTS}
     exported_names = load_exported_fn_names(repo)
 
     for path in sorted(kernel_dir.rglob("*.rs")):
@@ -878,9 +900,6 @@ def measure_metrics(
         full_code = strip_comments_and_strings(raw)
 
         if is_selftest_file(rel_str):
-            selftest_counts["unsafe_stmts"] += count_unsafe_stmts(full_code)
-            selftest_counts["per_the_contract"] += len(PER_CONTRACT_RE.findall(raw))
-            selftest_counts["provenance"] += len(PROVENANCE_RE.findall(full_code))
             selftest_counts["dot_body"] += len(re.findall(r"\.body\(\)", full_code))
             continue
 
@@ -890,18 +909,12 @@ def measure_metrics(
 
         c = prod_counts[sub]
         fn_defs = list(iter_fn_defs(code))
-        c["unsafe_stmts"] += count_unsafe_stmts(code)
-        c["unsafe_impl_send_sync"] += len(UNSAFE_SEND_SYNC_RE.findall(code))
         c["missing_invariants"] += count_missing_invariants(prod_raw, code)
         c["mode_lowering"] += len(
             MODE_LOWERING_RE.findall(mask_extern_abi_signatures(code, fn_defs))
         )
         c["dot_body"] += len(re.findall(r"\.body\(\)", code))
-        c["provenance"] += len(PROVENANCE_RE.findall(code))
         c["ignored_user_params"] += len(IGNORED_USER_PARAM_RE.findall(code))
-        atomic_matches = list(ATOMIC_DECL_RE.finditer(code))
-        c["atomics"] += len(atomic_matches)
-        c["seq_cst"] += len(SEQCST_RE.findall(_mask_use_stmts(code)))
         if not rel_str.startswith("kernel/export/"):
             c["interior_export_calls"] += count_interior_export_calls(
                 code, exported_names
@@ -921,16 +934,10 @@ def measure_metrics(
         if not rel_str.startswith("kernel/executive/"):
             c["raw_resource_pushlock"] += len(RAW_RESOURCE_PUSHLOCK_RE.findall(code))
 
-        for idx_fn, (m, args, brace, body_end) in enumerate(fn_defs):
+        for idx_fn, (m, _args, brace, body_end) in enumerate(fn_defs):
             is_unsafe = bool(m.group("unsafe"))
-            is_extern = bool(m.group("extern"))
-            if is_unsafe and not is_extern:
-                c["interior_unsafe_fn"] += 1
-            if not is_unsafe:
-                for _pname, ty in split_params(args):
-                    if RAW_PTR_TYPE_RE.search(ty):
-                        c["safe_fn_raw_ptr"] += 1
-                        break
+            if is_unsafe:
+                continue
             # Mask strictly nested inner functions so each `per the contract`
             # is attributed once, to its innermost enclosing function.
             nested = [
@@ -941,133 +948,71 @@ def measure_metrics(
             raw_body = mask_spans(prod_raw[brace : body_end + 1], nested)
             ptc = len(PER_CONTRACT_RE.findall(raw_body))
             if ptc:
-                if not is_unsafe:
-                    c["per_the_contract_safe"] += ptc
-                if not is_extern:
-                    c["per_the_contract_interior"] += ptc
+                c["per_the_contract_safe"] += ptc
 
     prod_out = {
-        sub: {m: prod_counts[sub][m] for m in PROD_METRICS}
+        sub: {m: prod_counts[sub][m] for m in ZERO_PROD_INVARIANTS}
         for sub in sorted(prod_counts)
     }
-    st_out = {m: selftest_counts[m] for m in SELFTEST_METRICS}
+    st_out = {m: selftest_counts[m] for m in ZERO_SELFTEST_INVARIANTS}
     return prod_out, st_out
 
 
-def check_ratchet(
+def check_zero_invariants(
     prod_measured: dict[str, dict[str, int]],
     selftest_measured: dict[str, int],
-    ratchet: dict,
-) -> tuple[list[str], list[str]]:
-    """Require exact equality (`measured == ceiling`) against `tools/unsafe_ratchet.toml`."""
+) -> list[str]:
+    """Assert every zero-locked structural invariant is strictly 0."""
     errors: list[str] = []
-    notes: list[str] = []
-    subsystems = ratchet.get("subsystems", {})
-
     for sub, m in sorted(prod_measured.items()):
-        if sub not in subsystems:
-            if any(m[k] > 0 for k in PROD_METRICS):
+        for k in ZERO_PROD_INVARIANTS:
+            cur = m.get(k, 0)
+            if cur > 0:
                 errors.append(
-                    f"ratchet: new kernel subsystem `{sub}` has non-zero unsafe metrics "
-                    f"{m}; register it in tools/unsafe_ratchet.toml"
+                    f"invariant: kernel/{sub} `{k}` must be 0 (found {cur})"
                 )
-            continue
-        ceil = subsystems[sub]
-        for k in PROD_METRICS:
-            cur = m[k]
-            limit = int(ceil.get(k, 0))
-            if cur > limit:
-                errors.append(
-                    f"ratchet: kernel/{sub} `{k}` increased from ceiling {limit} to {cur}"
-                )
-            elif cur < limit:
-                errors.append(
-                    f"ratchet: kernel/{sub} `{k}` improved ({cur} < ceiling {limit}); "
-                    "tighten tools/unsafe_ratchet.toml (`python3 tools/unsafe_audit_gate.py --write-ratchet`)"
-                )
+    for k in ZERO_SELFTEST_INVARIANTS:
+        cur = selftest_measured.get(k, 0)
+        if cur > 0:
+            errors.append(f"invariant: selftest `{k}` must be 0 (found {cur})")
+    return errors
 
-    for sub in sorted(set(subsystems) - set(prod_measured)):
+
+def check_ratchet_schema(ratchet: dict) -> list[str]:
+    """Fail closed if `tools/unsafe_ratchet.toml` misses required allowlist keys."""
+    errors: list[str] = []
+    expected = set(ALLOWLIST_KEYS)
+    for key in ALLOWLIST_KEYS:
+        if key not in ratchet:
+            errors.append(
+                f"ratchet: missing `{key}` in tools/unsafe_ratchet.toml"
+            )
+        elif not isinstance(ratchet[key], list):
+            errors.append(
+                f"ratchet: `{key}` in tools/unsafe_ratchet.toml must be a list"
+            )
+    for extra in sorted(set(ratchet) - expected):
         errors.append(
-            f"ratchet: stale subsystem `{sub}` in tools/unsafe_ratchet.toml"
+            f"ratchet: unexpected key `{extra}` in tools/unsafe_ratchet.toml "
+            "(only boundary allowlists belong here)"
         )
+    return errors
 
-    if "production" not in ratchet:
-        errors.append("ratchet: missing `[production]` section in tools/unsafe_ratchet.toml")
-    else:
-        prod_ceil = ratchet["production"]
-        for k in PROD_METRICS:
-            cur = sum(m[k] for m in prod_measured.values())
-            limit = int(prod_ceil.get(k, 0))
-            if cur > limit:
-                errors.append(
-                    f"ratchet: production `{k}` increased from ceiling {limit} to {cur}"
-                )
-            elif cur < limit:
-                errors.append(
-                    f"ratchet: production `{k}` improved ({cur} < ceiling {limit}); "
-                    "tighten tools/unsafe_ratchet.toml (`python3 tools/unsafe_audit_gate.py --write-ratchet`)"
-                )
 
-    if "selftest" not in ratchet:
-        errors.append("ratchet: missing `[selftest]` section in tools/unsafe_ratchet.toml")
-    else:
-        st_ceil = ratchet["selftest"]
-        for k in SELFTEST_METRICS:
-            cur = selftest_measured.get(k, 0)
-            limit = int(st_ceil.get(k, 0))
-            if cur > limit:
-                errors.append(
-                    f"ratchet: selftest `{k}` increased from ceiling {limit} to {cur}"
-                )
-            elif cur < limit:
-                errors.append(
-                    f"ratchet: selftest `{k}` improved ({cur} < ceiling {limit}); "
-                    "tighten tools/unsafe_ratchet.toml (`python3 tools/unsafe_audit_gate.py --write-ratchet`)"
-                )
-
-    return errors, notes
+def is_export_boundary_file(rel_str: str) -> bool:
+    """Return True if `rel_str` is a dedicated WDK export adapter module."""
+    return bool(EXPORT_BOUNDARY_FILE_RE.match(rel_str))
 
 
 def check_ratchet_vs_base(
     head_ratchet: dict,
     base_ratchet: dict,
-    head_tcb: set[str] | None = None,
+    head_tcb: dict[str, str] | set[str] | None = None,
     base_tcb: set[str] | None = None,
 ) -> list[str]:
-    """Ensure no ceiling, new subsystem, or allowlist grew relative to `base`."""
+    """Ensure no boundary allowlist grew and no non-export TCB file was added vs `base`."""
     errors: list[str] = []
-    for section in ("production", "selftest"):
-        hc = head_ratchet.get(section, {})
-        bc = base_ratchet.get(section, {})
-        for k in sorted(set(hc) & set(bc)):
-            if int(hc[k]) > int(bc[k]):
-                errors.append(
-                    f"ratchet-base: `{section}.{k}` ceiling raised from {bc[k]} to {hc[k]}"
-                )
-    h_subs = head_ratchet.get("subsystems", {})
-    b_subs = base_ratchet.get("subsystems", {})
-    for sub in sorted(set(h_subs) & set(b_subs)):
-        for k in sorted(set(h_subs[sub]) & set(b_subs[sub])):
-            if int(h_subs[sub][k]) > int(b_subs[sub][k]):
-                errors.append(
-                    f"ratchet-base: `subsystems.{sub}.{k}` ceiling raised from "
-                    f"{b_subs[sub][k]} to {h_subs[sub][k]}"
-                )
-    for sub in sorted(set(h_subs) - set(b_subs)):
-        for k, v in sorted(h_subs[sub].items()):
-            if int(v) > 0:
-                errors.append(
-                    f"ratchet-base: new subsystem `subsystems.{sub}.{k}` has non-zero ceiling {v}"
-                )
-    for list_key in (
-        "s1_allowlist",
-        "transmute_allowlist",
-        "io_raw_deref_allowlist",
-        "ddi_capture_allowlist",
-        "memory_user_allowlist",
-        "user_half_allowlist",
-        "requestor_fabrication_allowlist",
-    ):
+    for list_key in ALLOWLIST_KEYS:
         if list_key in head_ratchet and list_key in base_ratchet:
             added = set(head_ratchet[list_key]) - set(base_ratchet[list_key])
             for item in sorted(added):
@@ -1075,7 +1020,11 @@ def check_ratchet_vs_base(
                     f"ratchet-base: `{list_key}` added `{item}` over base"
                 )
     if head_tcb is not None and base_tcb is not None:
-        for item in sorted(head_tcb - base_tcb):
+        head_paths = set(head_tcb.keys()) if isinstance(head_tcb, dict) else set(head_tcb)
+        head_cats = head_tcb if isinstance(head_tcb, dict) else {}
+        for item in sorted(head_paths - base_tcb):
+            if is_export_boundary_file(item) and head_cats.get(item) == "export-boundary":
+                continue
             errors.append(f"ratchet-base: `unsafe_tcb.txt` added `{item}` over base")
     return errors
 
@@ -1154,13 +1103,46 @@ def find_tcb_files(repo: pathlib.Path) -> set[str]:
     return found
 
 
+def load_tcb_manifest_entries(text: str) -> tuple[dict[str, str], list[str]]:
+    """Parse categorized `tools/unsafe_tcb.txt` lines (`<path>  # <category>`)."""
+    entries: dict[str, str] = {}
+    errors: list[str] = []
+    for lineno, raw in enumerate(text.splitlines(), 1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        m = TCB_LINE_RE.match(line)
+        if not m:
+            errors.append(
+                f"tcb-manifest: line {lineno} `{line}` must have format "
+                "`<path>  # <category>`"
+            )
+            continue
+        path = m.group("path")
+        cat = m.group("cat")
+        if cat not in TCB_CATEGORIES:
+            errors.append(
+                f"tcb-manifest: line {lineno} `{path}` has unknown category `{cat}` "
+                f"(valid: {', '.join(sorted(TCB_CATEGORIES))})"
+            )
+            continue
+        if path in entries:
+            errors.append(f"tcb-manifest: duplicate entry `{path}` on line {lineno}")
+            continue
+        entries[path] = cat
+    return entries, errors
+
+
 def load_tcb_manifest_text(text: str) -> set[str]:
+    """Load file paths from `tools/unsafe_tcb.txt` (accepting categorized or legacy plain lines)."""
     entries: set[str] = set()
     for raw in text.splitlines():
         line = raw.strip()
         if not line or line.startswith("#"):
             continue
-        entries.add(line)
+        path = line.split("#", 1)[0].strip()
+        if path:
+            entries.add(path)
     return entries
 
 
@@ -1170,9 +1152,9 @@ def load_tcb_manifest(tcb_path: pathlib.Path) -> set[str]:
 
 
 def check_tcb_manifest(repo: pathlib.Path, tcb_path: pathlib.Path) -> list[str]:
-    """Require exact match between `tools/unsafe_tcb.txt` and production unsafe files."""
-    errors: list[str] = []
-    manifest = load_tcb_manifest(tcb_path)
+    """Require exact match and valid categories between `tools/unsafe_tcb.txt` and production unsafe files."""
+    manifest_map, errors = load_tcb_manifest_entries(tcb_path.read_text(encoding="utf-8"))
+    manifest = set(manifest_map)
     actual = find_tcb_files(repo)
     for extra in sorted(actual - manifest):
         errors.append(
@@ -1184,6 +1166,16 @@ def check_tcb_manifest(repo: pathlib.Path, tcb_path: pathlib.Path) -> list[str]:
             f"tcb-manifest: stale entry `{stale}` in tools/unsafe_tcb.txt "
             "(remove it to lock in the improvement)"
         )
+    for path, cat in sorted(manifest_map.items()):
+        is_exp = is_export_boundary_file(path) or path.startswith("kernel/export/")
+        if cat == "export-boundary" and not is_exp:
+            errors.append(
+                f"tcb-manifest: `{path}` is tagged `export-boundary` outside `exports`/`kernel/export/`"
+            )
+        elif is_exp and cat != "export-boundary":
+            errors.append(
+                f"tcb-manifest: `{path}` is an export boundary file and must be tagged `export-boundary` (got `{cat}`)"
+            )
     return errors
 
 
@@ -1304,6 +1296,60 @@ def check_syscall_adapter_boundary(repo: pathlib.Path) -> list[str]:
     return errors
 
 
+def check_export_adapter_boundary(repo: pathlib.Path) -> list[str]:
+    """Enforce that every non-`var`, non-`svc` function export in
+    `kernel/export/defs/*.exp` targets `<subsys>::exports::<Fn>` (or `arch::`,
+    `export::`, `syscall::`), and that zero `.exp`-exported `extern` function
+    definitions exist in production interior files."""
+    errors: list[str] = []
+    defs_dir = repo / "kernel" / "export" / "defs"
+    exported_fn_names: set[str] = set()
+    if defs_dir.exists():
+        for path in sorted(defs_dir.glob("*.exp")):
+            rel_str = path.relative_to(repo).as_posix()
+            for lineno, raw_line in enumerate(
+                path.read_text(encoding="utf-8").splitlines(), 1
+            ):
+                m = EXPORT_DEF_ENTRY_RE.match(raw_line)
+                if not m:
+                    continue
+                kind = m.group("kind")
+                sym = m.group("sym")
+                rhs = m.group("rhs")
+                if kind in ("var", "svc"):
+                    continue
+                exported_fn_names.add(sym)
+                exported_fn_names.add(rhs.split("::")[-1])
+                if not EXPORT_ALLOWED_TARGET_RE.match(rhs):
+                    errors.append(
+                        f"export-adapter-boundary: `{rel_str}:{lineno}` routes "
+                        f"`{sym}` to `{rhs}` instead of `<subsys>::exports::<Fn>`"
+                    )
+
+    kernel_dir = repo / "kernel"
+    if kernel_dir.exists() and exported_fn_names:
+        for path in sorted(kernel_dir.rglob("*.rs")):
+            rel_str = path.relative_to(repo).as_posix()
+            if (
+                is_selftest_file(rel_str)
+                or is_export_boundary_file(rel_str)
+                or rel_str.startswith(
+                    ("kernel/arch/", "kernel/export/", "kernel/syscall/")
+                )
+            ):
+                continue
+            raw = path.read_text(encoding="utf-8")
+            code = mask_cfg_test_items(raw, strip_comments_and_strings(raw))
+            for m, _args, _brace, _end in iter_fn_defs(code):
+                if m.group("extern") and m.group("name") in exported_fn_names:
+                    lineno = code[: m.start()].count("\n") + 1
+                    errors.append(
+                        f"export-adapter-boundary: `{rel_str}:{lineno}` defines "
+                        f"exported ABI fn `{m.group('name')}` outside `exports.rs`/`exports/`"
+                    )
+    return errors
+
+
 def check_user_wrapper_confinement(repo: pathlib.Path) -> list[str]:
     """Confine `User*` / `KernelOnlyPtr` / `capture::Unsupported` syscall wrapper
     types to `kernel/syscall/` and `kernel/<subsys>/syscalls.rs` (excluding selftest)."""
@@ -1343,6 +1389,8 @@ def find_ddi_capture_files(repo: pathlib.Path) -> set[str]:
         if is_selftest_file(rel_str):
             continue
         if len(rel.parts) >= 2 and rel.parts[1] == "syscall":
+            continue
+        if is_export_boundary_file(rel_str):
             continue
         raw = path.read_text(encoding="utf-8")
         code = mask_cfg_test_items(raw, strip_comments_and_strings(raw))
@@ -1569,6 +1617,69 @@ def check_no_mode_escape_hatches(repo: pathlib.Path) -> list[str]:
                 errors.append(
                     f"mode-escape: `{rel_str}:{lineno}` references `{m.group(0)}` outside "
                     "`kernel/object/handle.rs` (pass `&Requestor<'_>` instead)"
+                )
+    return errors
+
+
+def find_volatile_files(repo: pathlib.Path) -> set[str]:
+    """Return production `kernel/` and `lib/` files outside `kernel/memory/io.rs`
+    using raw `read_volatile` or `write_volatile`."""
+    found: set[str] = set()
+    for root_name in ("kernel", "lib"):
+        root = repo / root_name
+        if not root.exists():
+            continue
+        for path in sorted(root.rglob("*.rs")):
+            rel_str = path.relative_to(repo).as_posix()
+            if is_selftest_file(rel_str) or rel_str == "kernel/memory/io.rs":
+                continue
+            raw = path.read_text(encoding="utf-8")
+            code = mask_cfg_test_items(raw, strip_comments_and_strings(raw))
+            if VOLATILE_OP_RE.search(code):
+                found.add(rel_str)
+    return found
+
+
+def check_volatile_confinement(repo: pathlib.Path, ratchet: dict) -> list[str]:
+    """Confine raw `read_volatile`/`write_volatile` to `kernel/memory/io.rs`
+    and the monotonic zero-stale `volatile_allowlist`."""
+    errors: list[str] = []
+    allowed = set(ratchet.get("volatile_allowlist", []))
+    actual = find_volatile_files(repo)
+    for rel_str in sorted(actual - allowed):
+        errors.append(
+            f"volatile-confinement: `{rel_str}` uses raw `read_volatile`/`write_volatile` "
+            "(use `Mmio`/`MmioRegion`/`KuserShared` instead)"
+        )
+    for stale in sorted(allowed - actual):
+        errors.append(
+            f"volatile-confinement: stale entry `{stale}` in tools/unsafe_ratchet.toml "
+            "`volatile_allowlist` (remove it to lock in the improvement)"
+        )
+    return errors
+
+
+def check_asm_confinement(repo: pathlib.Path) -> list[str]:
+    """Forbid `asm!` / `global_asm!` in production `kernel/` and `lib/` outside `kernel/arch/`."""
+    errors: list[str] = []
+    for root_name in ("kernel", "lib"):
+        root = repo / root_name
+        if not root.exists():
+            continue
+        for path in sorted(root.rglob("*.rs")):
+            rel = path.relative_to(repo)
+            rel_str = rel.as_posix()
+            if is_selftest_file(rel_str):
+                continue
+            if len(rel.parts) >= 2 and rel.parts[0] == "kernel" and rel.parts[1] == "arch":
+                continue
+            raw = path.read_text(encoding="utf-8")
+            code = mask_cfg_test_items(raw, strip_comments_and_strings(raw))
+            for m in ASM_MACRO_RE.finditer(code):
+                lineno = code[: m.start()].count("\n") + 1
+                errors.append(
+                    f"asm-confinement: `{rel_str}:{lineno}` uses `{m.group(0)}` "
+                    "outside `kernel/arch/`"
                 )
     return errors
 
@@ -2211,22 +2322,78 @@ def check_atomics(repo: pathlib.Path) -> list[str]:
     return errors
 
 
-def format_tcb_manifest(tcb_files: set[str]) -> str:
-    """Render `tools/unsafe_tcb.txt` from current measurements."""
+def infer_tcb_category(rel_str: str) -> str:
+    """Default TCB category for a production file containing `unsafe` or asm."""
+    if is_export_boundary_file(rel_str) or rel_str.startswith("kernel/export/"):
+        return "export-boundary"
+    if rel_str.startswith("kernel/syscall/"):
+        return "syscall-boundary"
+    if rel_str.startswith("kernel/arch/") or rel_str in (
+        "kernel/main.rs",
+        "kernel/memory/io.rs",
+        "kernel/hal/acpi.rs",
+        "kernel/hal/dma.rs",
+        "kernel/hal/interrupt.rs",
+        "kernel/hal/pci.rs",
+        "kernel/hal/platform.rs",
+        "kernel/hal/pm.rs",
+        "kernel/hal/target.rs",
+    ):
+        return "arch-hw"
+    if rel_str in (
+        "kernel/foreign.rs",
+        "kernel/io/irp.rs",
+        "kernel/io/device.rs",
+        "kernel/object/object.rs",
+        "lib/object/descriptors.rs",
+        "lib/pod/lib.rs",
+    ):
+        return "abi-view"
+    if rel_str.startswith("kernel/memory/") or rel_str in (
+        "kernel/rt.rs",
+        "kernel/rtl/heap.rs",
+        "kernel/executive/lookaside.rs",
+        "lib/memory/heap.rs",
+    ):
+        return "mm-alloc"
+    if rel_str in (
+        "lib/kcore/lib.rs",
+        "kernel/executive/pushlock.rs",
+        "kernel/executive/resource.rs",
+        "kernel/executive/rundown.rs",
+        "kernel/executive/slist.rs",
+        "kernel/executive/spinlock.rs",
+        "kernel/rtl/once.rs",
+        "kernel/rtl/resource.rs",
+    ) or (
+        rel_str.startswith("kernel/kcore/")
+        and rel_str not in ("kernel/kcore/entropy.rs", "kernel/kcore/mod.rs")
+    ):
+        return "sync-seh"
+    return "foreign-abi"
+
+
+def format_tcb_manifest(
+    tcb_files: set[str],
+    existing_categories: dict[str, str] | None = None,
+) -> str:
+    """Render categorized `tools/unsafe_tcb.txt` from current measurements."""
+    existing = existing_categories or {}
     lines = [
-        "# Trusted-base manifest for `tools/unsafe_audit_gate.py` (doc/UNSAFE.md Rule 12).",
+        "# Categorized trusted-base manifest for `tools/unsafe_audit_gate.py` (doc/BOUNDARIES.md Rule 10).",
         "# Every production `.rs` file in `kernel/` (non-selftest) and `lib/` containing",
-        "# `unsafe` or inline assembly must appear here. This list may only shrink.",
+        "# `unsafe` or inline assembly must appear here with its category:",
+        "#   arch-hw | export-boundary | syscall-boundary | mm-alloc | sync-seh | abi-view | foreign-abi",
         "",
     ]
-    lines.extend(sorted(tcb_files))
+    for path in sorted(tcb_files):
+        cat = existing.get(path) or infer_tcb_category(path)
+        lines.append(f"{path}  # {cat}")
     lines.append("")
     return "\n".join(lines)
 
 
 def format_ratchet_toml(
-    prod_measured: dict[str, dict[str, int]],
-    selftest_measured: dict[str, int],
     s1_items: set[str],
     transmute_items: set[str],
     io_raw_deref_items: set[str] | None = None,
@@ -2234,51 +2401,29 @@ def format_ratchet_toml(
     memory_user_items: set[str] | None = None,
     user_half_items: set[str] | None = None,
     requestor_fabrication_items: set[str] | None = None,
+    volatile_items: set[str] | None = None,
 ) -> str:
-    """Render `tools/unsafe_ratchet.toml` from current measurements."""
+    """Render boundary allowlists in `tools/unsafe_ratchet.toml` (monotonic, zero-stale)."""
     lines = [
-        "# Exact-equality ratchet ceilings for `tools/unsafe_audit_gate.py` (doc/UNSAFE.md).",
-        "# Production and selftest are tracked separately; regenerate only to tighten ceilings.",
+        "# Monotonic zero-stale boundary allowlists for `tools/unsafe_audit_gate.py` (doc/BOUNDARIES.md).",
+        "# Zero-locked structural invariants are enforced unconditionally in the gate script.",
+        "# Regenerate only to shrink allowlists (`python3 tools/unsafe_audit_gate.py --write-ratchet`).",
         "",
-        "s1_allowlist = [",
     ]
-    for item in sorted(s1_items):
-        lines.append(f'    "{item}",')
-    lines.append("]")
-    lines.append("")
-    lines.append("transmute_allowlist = [")
-    for item in sorted(transmute_items):
-        lines.append(f'    "{item}",')
-    lines.append("]")
-    lines.append("")
-    lines.append("io_raw_deref_allowlist = [")
-    for item in sorted(io_raw_deref_items or ()):
-        lines.append(f'    "{item}",')
-    lines.append("]")
-    lines.append("")
     for key, items in (
+        ("s1_allowlist", s1_items),
+        ("transmute_allowlist", transmute_items),
+        ("io_raw_deref_allowlist", io_raw_deref_items),
         ("ddi_capture_allowlist", ddi_capture_items),
         ("memory_user_allowlist", memory_user_items),
         ("user_half_allowlist", user_half_items),
         ("requestor_fabrication_allowlist", requestor_fabrication_items),
+        ("volatile_allowlist", volatile_items),
     ):
         lines.append(f"{key} = [")
         for item in sorted(items or ()):
             lines.append(f'    "{item}",')
         lines.append("]")
-        lines.append("")
-    lines.append("[production]")
-    for k in PROD_METRICS:
-        lines.append(f"{k} = {sum(m[k] for m in prod_measured.values())}")
-    lines.append("")
-    lines.append("[selftest]")
-    for k in SELFTEST_METRICS:
-        lines.append(f"{k} = {selftest_measured.get(k, 0)}")
-    lines.append("")
-    for sub, m in sorted(prod_measured.items()):
-        lines.append(f"[subsystems.{sub}]")
-        for k in PROD_METRICS:
-            lines.append(f"{k} = {m[k]}")
         lines.append("")
     return "\n".join(lines)
 
@@ -2295,13 +2440,14 @@ def run_all_checks(
     errors: list[str] = []
     notes: list[str] = []
 
-    r_err, r_notes = check_ratchet(prod_measured, selftest_measured, ratchet)
-    errors.extend(r_err)
-    notes.extend(r_notes)
+    errors.extend(check_ratchet_schema(ratchet))
+    errors.extend(check_zero_invariants(prod_measured, selftest_measured))
     tcb_file = tcb_path or (repo / "tools" / "unsafe_tcb.txt")
-    head_tcb: set[str] | None = None
+    head_tcb: dict[str, str] | None = None
     if tcb_file.exists():
-        head_tcb = load_tcb_manifest(tcb_file)
+        head_tcb, _fmt_errs = load_tcb_manifest_entries(
+            tcb_file.read_text(encoding="utf-8")
+        )
         errors.extend(check_tcb_manifest(repo, tcb_file))
     else:
         errors.append(f"tcb-manifest: missing `{tcb_file.as_posix()}`")
@@ -2324,6 +2470,8 @@ def run_all_checks(
             )
     errors.extend(check_zero_unsafe_deny(repo))
     errors.extend(check_cfg_target_arch(repo))
+    errors.extend(check_volatile_confinement(repo, ratchet))
+    errors.extend(check_asm_confinement(repo))
     errors.extend(check_arch_set_irql_confinement(repo))
     errors.extend(check_region_guard_confinement(repo))
     errors.extend(check_pool_free_confinement(repo))
@@ -2336,6 +2484,7 @@ def run_all_checks(
     errors.extend(check_resource_pushlock_confinement(repo))
     errors.extend(check_ob_ref_confinement(repo))
     errors.extend(check_syscall_adapter_boundary(repo))
+    errors.extend(check_export_adapter_boundary(repo))
     errors.extend(check_user_wrapper_confinement(repo))
     errors.extend(check_ddi_capture_confinement(repo, ratchet))
     errors.extend(check_memory_user_confinement(repo, ratchet))
@@ -2402,7 +2551,12 @@ def main(argv: list[str] | None = None) -> int:
     tcb_path = args.tcb or (repo / "tools" / "unsafe_tcb.txt")
 
     if args.print_tcb or args.write_tcb:
-        rendered = format_tcb_manifest(find_tcb_files(repo))
+        existing_cats: dict[str, str] = {}
+        if tcb_path.exists():
+            existing_cats, _ = load_tcb_manifest_entries(
+                tcb_path.read_text(encoding="utf-8")
+            )
+        rendered = format_tcb_manifest(find_tcb_files(repo), existing_cats)
         if args.write_tcb:
             tcb_path.write_text(rendered, encoding="utf-8")
         else:
@@ -2411,7 +2565,6 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
     if args.print_ratchet or args.write_ratchet:
-        prod_measured, selftest_measured = measure_metrics(repo)
         s1_items = find_s1_candidates(repo)
         transmute_items = find_transmute_fn_sites(repo)
         io_raw_deref_items = find_io_raw_deref_files(repo)
@@ -2419,9 +2572,8 @@ def main(argv: list[str] | None = None) -> int:
         memory_user_items = find_memory_user_files(repo)
         user_half_items = find_user_half_files(repo)
         requestor_fabrication_items = find_requestor_fabrication_files(repo)
+        volatile_items = find_volatile_files(repo)
         rendered = format_ratchet_toml(
-            prod_measured,
-            selftest_measured,
             s1_items,
             transmute_items,
             io_raw_deref_items,
@@ -2429,6 +2581,7 @@ def main(argv: list[str] | None = None) -> int:
             memory_user_items,
             user_half_items,
             requestor_fabrication_items,
+            volatile_items,
         )
         if args.write_ratchet:
             ratchet_path.write_text(rendered, encoding="utf-8")

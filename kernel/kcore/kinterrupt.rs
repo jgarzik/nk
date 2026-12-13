@@ -26,21 +26,20 @@
 
 #![allow(non_snake_case)]
 
-use super::seh::{self, DriverCall, DriverFn};
-use super::{Rank, SpinLock, interrupt, irql, kspin};
-use crate::arch;
-use crate::hal;
-use crate::memory::pool;
-use core::ffi::c_void;
-use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering};
+pub(super) use super::seh::{self, DriverCall, DriverFn};
+pub(super) use super::{Rank, SpinLock, interrupt, irql, kspin};
+pub(super) use crate::arch;
+pub(super) use crate::hal;
+pub(super) use crate::memory::pool;
+pub(super) use core::ffi::c_void;
+pub(super) use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering};
 use nk_hal::interrupt::{Polarity, Trigger};
 use nk_ntabi::interrupt::{
-    GROUP_AFFINITY, INTERRUPT_OBJECT, KINTERRUPT, KMESSAGE_SERVICE_ROUTINE, KSERVICE_ROUTINE,
-    KSYNCHRONIZE_ROUTINE,
+    INTERRUPT_OBJECT, KINTERRUPT, KMESSAGE_SERVICE_ROUTINE, KSERVICE_ROUTINE,
 };
 use nk_ntabi::io::DEVICE_OBJECT;
 use nk_ntabi::ke::{KIRQL, KSPIN_LOCK, LIST_ENTRY};
-use nk_ntabi::status::{NTSTATUS, STATUS_INVALID_PARAMETER, STATUS_SUCCESS};
+use nk_ntabi::status::{NTSTATUS, STATUS_INVALID_PARAMETER};
 
 const TAG: u32 = u32::from_le_bytes(*b"Int ");
 const VECTORS: usize = 1024;
@@ -243,7 +242,7 @@ fn service_ending_line(vector: u32) {
 
 /// The interrupt on `vector` arrived: call the service routines
 /// connected to it. Runs at the vector's IRQL.
-fn service(vector: u32) {
+pub(super) fn service(vector: u32) {
     super::entropy::record();
     let chain = &CHAINS[vector as usize];
     let cpu = super::pcr::current_processor() as usize;
@@ -647,7 +646,7 @@ pub(crate) unsafe fn disconnect(interrupt: *mut KINTERRUPT) {
 ///
 /// # Safety
 /// `interrupt` is a connected interrupt object.
-unsafe fn acquire_spin_lock(interrupt: *mut KINTERRUPT) -> KIRQL {
+pub(super) unsafe fn acquire_spin_lock(interrupt: *mut KINTERRUPT) -> KIRQL {
     let sync_slot = interrupt
         .wrapping_byte_add(core::mem::offset_of!(KINTERRUPT, SynchronizeIrql))
         .cast::<KIRQL>();
@@ -668,7 +667,7 @@ unsafe fn acquire_spin_lock(interrupt: *mut KINTERRUPT) -> KIRQL {
 ///
 /// # Safety
 /// Caller holds `interrupt`'s lock from [`acquire_spin_lock`].
-unsafe fn release_spin_lock(interrupt: *mut KINTERRUPT, old_irql: KIRQL) {
+pub(super) unsafe fn release_spin_lock(interrupt: *mut KINTERRUPT, old_irql: KIRQL) {
     let lock_slot = interrupt
         .wrapping_byte_add(core::mem::offset_of!(KINTERRUPT, ActualLock))
         .cast::<*mut KSPIN_LOCK>();
@@ -680,43 +679,17 @@ unsafe fn release_spin_lock(interrupt: *mut KINTERRUPT, old_irql: KIRQL) {
     kspin::lower_driver_irql(old_irql);
 }
 
-/// [`KeAcquireInterruptSpinLock`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-keacquireinterruptspinlock):
-/// raise to the interrupt's `SynchronizeIrql` and take its lock, which
-/// keeps its service routine out on every processor. Returns the IRQL
-/// to go back to.
-///
-/// # Safety
-/// `interrupt` is a connected interrupt object.
-#[deprecated(note = "NT export shim; interior code must call `kinterrupt::acquire_spin_lock`")]
-pub(crate) unsafe extern "C" fn KeAcquireInterruptSpinLock(interrupt: *mut KINTERRUPT) -> KIRQL {
-    // SAFETY: per the contract.
-    unsafe { acquire_spin_lock(interrupt) }
-}
-
-/// [`KeReleaseInterruptSpinLock`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kereleaseinterruptspinlock).
-///
-/// # Safety
-/// The caller holds the interrupt's lock, taken with the routine above.
-#[deprecated(note = "NT export shim; interior code must call `kinterrupt::release_spin_lock`")]
-pub(crate) unsafe extern "C" fn KeReleaseInterruptSpinLock(
-    interrupt: *mut KINTERRUPT,
-    old_irql: KIRQL,
-) {
-    // SAFETY: per the contract.
-    unsafe { release_spin_lock(interrupt, old_irql) }
-}
-
 /// What `KeSynchronizeExecution` holds while the driver's routine runs.
-struct Held {
-    interrupt: *mut KINTERRUPT,
-    old_irql: KIRQL,
+pub(super) struct Held {
+    pub(super) interrupt: *mut KINTERRUPT,
+    pub(super) old_irql: KIRQL,
 }
 
 /// Give up what [`Held`] names: the routine did not return.
 ///
 /// # Safety
 /// `held` points to the `Held` of a call in progress.
-unsafe fn let_go(held: *mut c_void) {
+pub(super) unsafe fn let_go(held: *mut c_void) {
     let held_ptr = held.cast::<Held>();
     // SAFETY: `held` points to the live `Held` on `KeSynchronizeExecution`'s stack frame.
     let Held {
@@ -725,81 +698,4 @@ unsafe fn let_go(held: *mut c_void) {
     } = unsafe { held_ptr.read() };
     // SAFETY: `KeSynchronizeExecution` holds `interrupt`'s spin lock and is unwinding.
     unsafe { release_spin_lock(interrupt, old_irql) };
-}
-
-/// [`KeSynchronizeExecution`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kesynchronizeexecution):
-/// run the driver's routine as the interrupt's service routine runs, at
-/// its `SynchronizeIrql` with its lock held, so the two never run at
-/// once. Returns what the routine returns.
-///
-/// # Safety
-/// `interrupt` is a connected interrupt object; the routine may be
-/// called with `context`.
-pub(crate) unsafe extern "C" fn KeSynchronizeExecution(
-    interrupt: *mut KINTERRUPT,
-    routine: Option<KSYNCHRONIZE_ROUTINE>,
-    context: *mut c_void,
-) -> u8 {
-    let Some(routine) = routine else {
-        return 0;
-    };
-    // SAFETY: caller guarantees `interrupt` is a connected interrupt object.
-    let old_irql = unsafe { acquire_spin_lock(interrupt) };
-    let mut held = Held {
-        interrupt,
-        old_irql,
-    };
-    let guard = seh::Guard::Undo {
-        undo: let_go,
-        context: (&raw mut held).cast(),
-    };
-    // SAFETY: caller guarantees `routine` may be called with `context`; `guard` releases lock on unwind.
-    let raw = unsafe {
-        seh::call(
-            routine as *const () as usize,
-            [context as usize, 0, 0, 0],
-            &guard,
-        )
-    };
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "KSYNCHRONIZE_ROUTINE returns BOOLEAN in the low byte of the ABI return register"
-    )]
-    let result = raw as u8;
-    // SAFETY: `acquire_spin_lock` succeeded above and `routine` returned normally.
-    unsafe { release_spin_lock(interrupt, held.old_irql) };
-    result
-}
-
-/// [`IoGetAffinityInterrupt`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iogetaffinityinterrupt):
-/// the processors the interrupt may arrive on: the one it is sent to,
-/// of group 0.
-///
-/// # Safety
-/// `interrupt` is a connected interrupt object, or null; `affinity` is
-/// valid for writes, or null.
-pub(crate) unsafe extern "C" fn IoGetAffinityInterrupt(
-    interrupt: *mut KINTERRUPT,
-    affinity: *mut GROUP_AFFINITY,
-) -> NTSTATUS {
-    if interrupt.is_null() || affinity.is_null() {
-        return STATUS_INVALID_PARAMETER;
-    }
-    let number_slot = interrupt
-        .wrapping_byte_add(core::mem::offset_of!(KINTERRUPT, Number))
-        .cast::<u32>();
-    // SAFETY: caller guarantees non-null `interrupt` is a connected interrupt object.
-    let number = unsafe { number_slot.read() };
-    let Some((group, in_group)) = super::smp::topology().number_from_index(number) else {
-        return STATUS_INVALID_PARAMETER;
-    };
-    // SAFETY: caller guarantees non-null `affinity` is valid for writes.
-    unsafe {
-        affinity.write(GROUP_AFFINITY {
-            Mask: 1usize << in_group,
-            Group: group,
-            Reserved: [0; 3],
-        });
-    }
-    STATUS_SUCCESS
 }

@@ -3,7 +3,7 @@
 //! `ExUnblockOnAddressPushLockEx`, `FsRtlRegisterMupCalls`, and
 //! `RtlUnicodeStringToInt64`.
 
-use crate::executive::pushlock::{ExBlockOnAddressPushLock, ExUnblockOnAddressPushLockEx};
+use crate::executive::exports::{ExBlockOnAddressPushLock, ExUnblockOnAddressPushLockEx};
 use crate::io::file::{self, OpenRequest};
 use crate::kcore::thread;
 use crate::loader;
@@ -129,7 +129,7 @@ pub(crate) fn address_wait_unit_test() -> Result<(), &'static str> {
     let mut end = core::ptr::null();
     // SAFETY: valid `UNICODE_STRING` and stack outputs.
     let st_i64 = unsafe {
-        crate::rtl::RtlUnicodeStringToInt64(&raw const us, 0, &raw mut out, &raw mut end)
+        crate::rtl::exports::RtlUnicodeStringToInt64(&raw const us, 0, &raw mut out, &raw mut end)
     };
     if st_i64 != STATUS_SUCCESS || out != 0x1234_ABCD || end.is_null() {
         return Err("RtlUnicodeStringToInt64 returned wrong result");

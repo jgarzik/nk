@@ -16,7 +16,7 @@
 //! `stordirect.rs` brings Microsoft's storage stack up on it.
 
 use crate::hal::pci::{self, Function};
-use crate::io::{device, driver, irp};
+use crate::io::driver;
 use crate::pnp::root::{complete, complete_unchanged, pool_string, relations_of_raw};
 use crate::pnp::{self, registry};
 use alloc::format;
@@ -531,7 +531,7 @@ unsafe extern "C" fn translate_bus_address(
 ) -> u8 {
     // SAFETY: the caller's pointers, per the routine's contract.
     unsafe {
-        crate::hal::dma::HalTranslateBusAddress(
+        crate::hal::exports::HalTranslateBusAddress(
             PCI_BUS,
             u32::from(place().bus),
             bus_address,
@@ -557,7 +557,7 @@ unsafe extern "C" fn get_dma_adapter(
         if (&raw const (*description).InterfaceType).read() == PCI_BUS {
             (&raw mut (*description).BusNumber).write(u32::from(place().bus));
         }
-        crate::hal::dma::IoGetDmaAdapter(
+        crate::hal::exports::IoGetDmaAdapter(
             REPORTED.load(Ordering::Acquire),
             description,
             number_of_map_registers,
@@ -859,7 +859,7 @@ unsafe fn child_pnp(device: *mut DEVICE_OBJECT, request: *mut IRP) -> NTSTATUS {
                 let status = complete(request, STATUS_SUCCESS, 0);
                 if gone {
                     CHILD.store(core::ptr::null_mut(), Ordering::Release);
-                    device::IoDeleteDevice(device);
+                    crate::io::exports::IoDeleteDevice(device);
                 }
                 status
             }
@@ -921,7 +921,7 @@ unsafe extern "C" fn dispatch_pnp(device: *mut DEVICE_OBJECT, request: *mut IRP)
         }
         (*request).CurrentLocation += 1;
         (*request).CurrentStackLocation = (*request).CurrentStackLocation.add(1);
-        irp::IofCallDriver(REPORTED.load(Ordering::Acquire), request)
+        crate::io::exports::IofCallDriver(REPORTED.load(Ordering::Acquire), request)
     }
 }
 
@@ -932,7 +932,7 @@ unsafe extern "C" fn dispatch_pnp(device: *mut DEVICE_OBJECT, request: *mut IRP)
 /// # Safety
 /// Called as a dispatch routine.
 unsafe extern "C" fn dispatch_power(device: *mut DEVICE_OBJECT, request: *mut IRP) -> NTSTATUS {
-    irp::PoStartNextPowerIrp(request);
+    crate::io::exports::PoStartNextPowerIrp(request);
     // SAFETY: a live request at the location of a device of the bus's.
     unsafe {
         if device == CHILD.load(Ordering::Acquire) {
@@ -944,7 +944,7 @@ unsafe extern "C" fn dispatch_power(device: *mut DEVICE_OBJECT, request: *mut IR
         }
         (*request).CurrentLocation += 1;
         (*request).CurrentStackLocation = (*request).CurrentStackLocation.add(1);
-        irp::PoCallDriver(REPORTED.load(Ordering::Acquire), request)
+        crate::io::exports::PoCallDriver(REPORTED.load(Ordering::Acquire), request)
     }
 }
 
@@ -965,7 +965,7 @@ fn make(driver: *mut DRIVER_OBJECT, name: Option<&str>) -> Option<*mut DEVICE_OB
     // SAFETY: a driver object of the test's; the name is a counted
     // string or null; `made` is writable.
     let status = unsafe {
-        device::IoCreateDevice(
+        crate::io::exports::IoCreateDevice(
             driver,
             0,
             if name.is_some() {
@@ -1010,7 +1010,7 @@ impl Bus {
         // SAFETY: devices just made: the bus driver attaches to the
         // device it reported, as a driver's `AddDevice` would.
         unsafe {
-            if device::IoAttachDeviceToDeviceStack(own, reported).is_null() {
+            if crate::io::exports::IoAttachDeviceToDeviceStack(own, reported).is_null() {
                 return Err("the bus's device could not be attached");
             }
             (*own)
@@ -1060,7 +1060,7 @@ impl Bus {
     fn changed(&self) {
         // SAFETY: the device the bus reported.
         unsafe {
-            pnp::export::IoInvalidateDeviceRelations(
+            pnp::exports::IoInvalidateDeviceRelations(
                 REPORTED.load(Ordering::Acquire),
                 BUS_RELATIONS,
             );
@@ -1093,16 +1093,16 @@ impl Drop for Bus {
             let reported = REPORTED.swap(core::ptr::null_mut(), Ordering::AcqRel);
             if !own.is_null() {
                 if !reported.is_null() {
-                    device::IoDetachDevice(reported);
+                    crate::io::exports::IoDetachDevice(reported);
                 }
-                device::IoDeleteDevice(own);
+                crate::io::exports::IoDeleteDevice(own);
             }
             if !reported.is_null() {
                 pnp::remove_reported_device(reported);
             }
             let child = CHILD.swap(core::ptr::null_mut(), Ordering::AcqRel);
             if !child.is_null() {
-                device::IoDeleteDevice(child);
+                crate::io::exports::IoDeleteDevice(child);
             }
         }
         let made = DRIVER.swap(core::ptr::null_mut(), Ordering::AcqRel);

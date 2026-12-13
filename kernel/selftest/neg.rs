@@ -10,7 +10,7 @@
 //! judge accepts a bugcheck only after that line, so a crash on the way
 //! to the test is not mistaken for the one the test meant to cause.
 
-use crate::kcore::{Rank, SpinLock, dpc, irql};
+use crate::kcore::{Rank, SpinLock, irql};
 use crate::memory;
 use crate::test::{Group, Report, Slot};
 use core::ffi::c_void;
@@ -162,8 +162,12 @@ fn dpc_stack_overflow(r: &mut Report, _: &BootInfo) {
     kprintln!("NK-NEG-ARMED neg.dpc-stack-overflow");
     // SAFETY: static storage for a `KDPC`, not queued.
     unsafe {
-        dpc::KeInitializeDpc(DPC.ptr(), Some(routine), core::ptr::null_mut());
-        dpc::KeInsertQueueDpc(DPC.ptr(), core::ptr::null_mut(), core::ptr::null_mut());
+        crate::kcore::exports::KeInitializeDpc(DPC.ptr(), Some(routine), core::ptr::null_mut());
+        crate::kcore::exports::KeInsertQueueDpc(
+            DPC.ptr(),
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+        );
     }
     r.fail(
         "neg.dpc-stack-overflow",
@@ -368,7 +372,7 @@ pub(super) static UNMAP_IO_SPACE: Group = Group {
 fn unmap_io_space(r: &mut Report, _: &BootInfo) {
     // A page of RAM, mapped for one page and unmapped for two: the
     // second page was never the mapping's.
-    let va = crate::memory::io::MmMapIoSpaceEx(0x10_0000, 4096, 0x04);
+    let va = crate::memory::exports::MmMapIoSpaceEx(0x10_0000, 4096, 0x04);
     if va.is_null() {
         return r.fail(
             "neg.unmap-io-space",
@@ -377,7 +381,7 @@ fn unmap_io_space(r: &mut Report, _: &BootInfo) {
     }
     kprintln!("NK-NEG-ARMED neg.unmap-io-space");
     // SAFETY: negative test intentionally exercising bugcheck on oversized unmap.
-    unsafe { crate::memory::io::MmUnmapIoSpace(va, 2 * 4096) };
+    unsafe { crate::memory::exports::MmUnmapIoSpace(va, 2 * 4096) };
     r.fail(
         "neg.unmap-io-space",
         format_args!("an unmapping of pages never mapped returned"),
@@ -524,7 +528,7 @@ pub(super) static NULL_FREE: Group = Group {
 fn null_free(r: &mut Report, _: &BootInfo) {
     kprintln!("NK-NEG-ARMED neg.null-free");
     // SAFETY: deliberately invalid null free; must bugcheck `BAD_POOL_CALLER`.
-    unsafe { memory::contig::MmFreeContiguousMemory(core::ptr::null_mut()) };
+    unsafe { memory::exports::MmFreeContiguousMemory(core::ptr::null_mut()) };
     r.fail(
         "neg.null-free",
         format_args!("MmFreeContiguousMemory(NULL) returned instead of bugchecking"),

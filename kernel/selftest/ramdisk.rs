@@ -3,7 +3,7 @@
 
 use crate::io::file::{self, OpenRequest};
 use crate::object::handle;
-use crate::rtl::crt::_wcsupr;
+use crate::rtl::exports::_wcsupr;
 use crate::test::{Group, Report};
 use alloc::vec::Vec;
 use nk_bootinfo::BootInfo;

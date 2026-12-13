@@ -33,15 +33,15 @@
 #![allow(non_snake_case)]
 
 use super::object;
-use crate::kcore::{Rank, Ranked, SpinLock};
-use crate::memory::pool;
+pub(super) use crate::kcore::{Rank, Ranked, SpinLock};
+pub(super) use crate::memory::pool;
 use core::ffi::c_void;
 use core::sync::atomic::Ordering;
 use nk_ntabi::status::*;
 use nk_object::descriptors::{Entry, Released, Store, hash_iter};
 
 /// Pool tag of stored security descriptors, Windows' own for them.
-const TAG: u32 = u32::from_le_bytes(*b"ObSc");
+pub(super) const TAG: u32 = u32::from_le_bytes(*b"ObSc");
 
 static STORE: SpinLock<Store> = SpinLock::new(Rank::Descriptors, Store::new());
 
@@ -59,7 +59,7 @@ pub(crate) fn stored() -> usize {
 ///
 /// # Safety
 /// `descriptor` points to `length` readable bytes.
-unsafe fn log(descriptor: *const u8, length: usize, bias: usize) -> Option<*mut u8> {
+pub(super) unsafe fn log(descriptor: *const u8, length: usize, bias: usize) -> Option<*mut u8> {
     if length == 0 || bias == 0 || bias > isize::MAX as usize {
         return None;
     }
@@ -85,7 +85,7 @@ unsafe fn log(descriptor: *const u8, length: usize, bias: usize) -> Option<*mut 
 
 /// A descriptor's count was not what its holder's reference implies.
 /// Windows stops here too (a fast fail, bugcheck `0x139`).
-fn corrupt() -> ! {
+pub(super) fn corrupt() -> ! {
     crate::debug::bugcheck(format_args!(
         "0x00000139 KERNEL_SECURITY_CHECK_FAILURE: a security descriptor's reference count \
          went wrong (parameters 0xe, 0, 0, 0)"
@@ -121,75 +121,6 @@ pub(super) unsafe fn release_many(descriptor: *mut u8, count: usize) {
 pub(crate) unsafe fn release(descriptor: *mut u8) {
     // SAFETY: per the contract.
     unsafe { release_many(descriptor, 1) };
-}
-
-/// `ObLogSecurityDescriptor` (`ntoskrnl.exe` exports it; the kit's
-/// headers do not declare it): the stored copy of a self-relative
-/// security descriptor, the same copy for the same bytes, with
-/// `ref_bias` references the caller gives up through
-/// [`ObDereferenceSecurityDescriptor`]. The descriptor's length is what
-/// [`RtlLengthSecurityDescriptor`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-rtllengthsecuritydescriptor)
-/// says. Nothing is written without memory
-/// (`STATUS_INSUFFICIENT_RESOURCES`).
-///
-/// # Safety
-/// `input` points to a self-relative security descriptor; `output`
-/// points to room for a pointer.
-pub(crate) unsafe extern "C" fn ObLogSecurityDescriptor(
-    input: *const c_void,
-    output: *mut *mut c_void,
-    ref_bias: u32,
-) -> NTSTATUS {
-    if input.is_null() || output.is_null() || ref_bias == 0 {
-        return STATUS_INVALID_PARAMETER;
-    }
-    // SAFETY: caller guarantees `input` points to a self-relative security descriptor.
-    let length = unsafe { crate::security::sd_length_raw(input) } as usize;
-    if length == 0 {
-        return STATUS_INVALID_PARAMETER;
-    }
-    // SAFETY: `input` is readable for `length` bytes returned by `RtlLengthSecurityDescriptor`.
-    match unsafe { log(input.cast(), length, ref_bias as usize) } {
-        Some(stored) => {
-            // SAFETY: caller guarantees `output` is writable.
-            unsafe { output.write_unaligned(stored.cast()) };
-            STATUS_SUCCESS
-        }
-        None => STATUS_INSUFFICIENT_RESOURCES,
-    }
-}
-
-/// `ObReferenceSecurityDescriptor`: `count` more references to a stored
-/// descriptor the caller already holds one to.
-///
-/// # Safety
-/// `descriptor` is a stored descriptor the caller holds a reference
-/// to.
-pub(crate) unsafe extern "C" fn ObReferenceSecurityDescriptor(descriptor: *mut c_void, count: u32) {
-    if descriptor.is_null() || count == 0 {
-        return;
-    }
-    // SAFETY: per the contract.
-    if !unsafe { Entry::add(Entry::of(descriptor.cast()), count as usize) } {
-        corrupt();
-    }
-}
-
-/// `ObDereferenceSecurityDescriptor`: give up `count` references to a
-/// stored descriptor; with the last it leaves the store and is freed.
-///
-/// # Safety
-/// `descriptor` is a stored descriptor and the caller owns `count` of
-/// its references.
-pub(crate) unsafe extern "C" fn ObDereferenceSecurityDescriptor(
-    descriptor: *mut c_void,
-    count: u32,
-) {
-    if descriptor.is_null() || count == 0 {
-        return;
-    }
-    // SAFETY: per the contract.
-    unsafe { release_many(descriptor.cast(), count as usize) };
 }
 
 /// Run `f` on the object's descriptor field with the object's lock
@@ -505,93 +436,6 @@ pub(crate) unsafe fn with_object_sd<R>(
     Ok(f(sd.as_ref().map(SdRef::bytes)))
 }
 
-/// [`ObGetObjectSecurity`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-obgetobjectsecurity):
-/// retrieve the security descriptor of `object`. Objects with a custom
-/// `ObjectType::security_procedure` copy into a pool block
-/// (`*memory_allocated = 1`); other objects take a reference in the
-/// deduplicated descriptor store (`*memory_allocated = 0`).
-///
-/// # Safety
-/// `object` is a live referenced object; `security_descriptor` and
-/// `memory_allocated` are writable.
-pub(crate) unsafe extern "C" fn ObGetObjectSecurity(
-    object: *mut c_void,
-    security_descriptor: *mut *mut c_void,
-    memory_allocated: *mut u8,
-) -> NTSTATUS {
-    if object.is_null() || security_descriptor.is_null() || memory_allocated.is_null() {
-        return STATUS_INVALID_PARAMETER;
-    }
-    let body = object.cast::<u8>();
-    // SAFETY: caller guarantees `object` is a live referenced object.
-    let proc = unsafe { object::type_of(body) }.security_procedure();
-    if proc.is_some() {
-        // SAFETY: `body` is a live referenced object compatible with `proc`.
-        match unsafe { query_via_procedure(body, proc, ALL_SECURITY_INFORMATION) } {
-            Ok(Some(copy)) => {
-                let Ok(mut block) = pool::PoolBlock::try_alloc(copy.len(), TAG) else {
-                    return STATUS_INSUFFICIENT_RESOURCES;
-                };
-                // SAFETY: `block` is a fresh allocation of `copy.len()` bytes.
-                unsafe {
-                    block
-                        .as_mut_ptr()
-                        .copy_from_nonoverlapping(copy.as_ptr(), copy.len())
-                };
-                // SAFETY: caller guarantees `security_descriptor` is writable.
-                unsafe { security_descriptor.write_unaligned(block.into_raw().cast()) };
-                // SAFETY: caller guarantees `memory_allocated` is writable.
-                unsafe { memory_allocated.write(1) };
-                return STATUS_SUCCESS;
-            }
-            Ok(None) => {}
-            Err(st) => return st,
-        }
-    } else {
-        // SAFETY: `body` is a live referenced object at IRQL <= `DISPATCH_LEVEL`.
-        let sd = unsafe { reference(body) };
-        if !sd.is_null() {
-            // SAFETY: caller guarantees `security_descriptor` is writable.
-            unsafe { security_descriptor.write_unaligned(sd.cast()) };
-            // SAFETY: caller guarantees `memory_allocated` is writable.
-            unsafe { memory_allocated.write(0) };
-            return STATUS_SUCCESS;
-        }
-    }
-    // Objects created without an explicit descriptor still carry Windows'
-    // default self-relative security descriptor rather than a null pointer.
-    let Some(default_sd) = crate::security::default_device_sd() else {
-        return STATUS_INSUFFICIENT_RESOURCES;
-    };
-    // SAFETY: caller guarantees `security_descriptor` is writable.
-    unsafe { security_descriptor.write_unaligned(default_sd.into_raw().cast()) };
-    // SAFETY: caller guarantees `memory_allocated` is writable.
-    unsafe { memory_allocated.write(1) };
-    STATUS_SUCCESS
-}
-
-/// [`ObReleaseObjectSecurity`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-obreleaseobjectsecurity):
-/// release a descriptor obtained from [`ObGetObjectSecurity`].
-///
-/// # Safety
-/// `security_descriptor` and `memory_allocated` came from a matching
-/// `ObGetObjectSecurity` call.
-pub(crate) unsafe extern "C" fn ObReleaseObjectSecurity(
-    security_descriptor: *mut c_void,
-    memory_allocated: u8,
-) {
-    if security_descriptor.is_null() {
-        return;
-    }
-    if memory_allocated != 0 {
-        // SAFETY: pool block is uniquely owned and no longer referenced.
-        drop(unsafe { pool::PoolBlock::adopt(security_descriptor.cast()) });
-    } else {
-        // SAFETY: per the contract, a reference from `reference`.
-        unsafe { release(security_descriptor.cast()) };
-    }
-}
-
 // ---- tests --------------------------------------------------------------
 
 #[cfg(feature = "selftest")]
@@ -627,8 +471,13 @@ mod embedded_tests {
     fn logged(descriptor: &[u8], bias: u32) -> *mut u8 {
         let mut stored = core::ptr::dangling_mut::<c_void>();
         // SAFETY: a self-relative descriptor and a local for the result.
-        let status =
-            unsafe { ObLogSecurityDescriptor(descriptor.as_ptr().cast(), &raw mut stored, bias) };
+        let status = unsafe {
+            crate::object::exports::ObLogSecurityDescriptor(
+                descriptor.as_ptr().cast(),
+                &raw mut stored,
+                bias,
+            )
+        };
         if status == STATUS_SUCCESS {
             stored.cast()
         } else {
@@ -675,7 +524,12 @@ mod embedded_tests {
             for (stored, count) in [(one, 1), (again, 3), (other, 1)] {
                 if !stored.is_null() {
                     // SAFETY: releases `count` references owned by this test.
-                    unsafe { ObDereferenceSecurityDescriptor(stored.cast(), count) };
+                    unsafe {
+                        crate::object::exports::ObDereferenceSecurityDescriptor(
+                            stored.cast(),
+                            count,
+                        )
+                    };
                 }
             }
             return Err("the same bytes did not give the same stored copy, or other bytes did");
@@ -684,24 +538,24 @@ mod embedded_tests {
         // Five references to the first now: two more taken, six given
         // up, and it is still there for the seventh.
         // SAFETY: this test holds references to `one`.
-        unsafe { ObReferenceSecurityDescriptor(one.cast(), 2) };
+        unsafe { crate::object::exports::ObReferenceSecurityDescriptor(one.cast(), 2) };
         // SAFETY: releases 2 references to `one` owned by this test.
-        unsafe { ObDereferenceSecurityDescriptor(one.cast(), 2) };
+        unsafe { crate::object::exports::ObDereferenceSecurityDescriptor(one.cast(), 2) };
         // SAFETY: releases 3 references to `one` owned by this test.
-        unsafe { ObDereferenceSecurityDescriptor(one.cast(), 3) };
+        unsafe { crate::object::exports::ObDereferenceSecurityDescriptor(one.cast(), 3) };
         let kept = stored() == entries + 2 && bytes(one, first.len()) == &first[..];
         // SAFETY: releases the final reference to `one`.
-        unsafe { ObDereferenceSecurityDescriptor(one.cast(), 1) };
+        unsafe { crate::object::exports::ObDereferenceSecurityDescriptor(one.cast(), 1) };
         let gone = stored() == entries + 1;
         // Stored afresh once it has gone.
         let anew = logged(&first, 1);
         let fresh = stored() == entries + 2;
         if !anew.is_null() {
             // SAFETY: releases the reference acquired by `logged(&first, 1)`.
-            unsafe { ObDereferenceSecurityDescriptor(anew.cast(), 1) };
+            unsafe { crate::object::exports::ObDereferenceSecurityDescriptor(anew.cast(), 1) };
         }
         // SAFETY: releases the reference acquired by `logged(&second, 1)`.
-        unsafe { ObDereferenceSecurityDescriptor(other.cast(), 1) };
+        unsafe { crate::object::exports::ObDereferenceSecurityDescriptor(other.cast(), 1) };
         if counted != (true, true) {
             return Err("two distinct descriptors are not two entries in two blocks");
         }
@@ -747,9 +601,13 @@ mod embedded_tests {
                     LOG_WRONG.fetch_add(1, Ordering::Relaxed);
                 }
                 // SAFETY: releases the first of two references held by this thread.
-                unsafe { ObDereferenceSecurityDescriptor(stored.cast(), 1) };
+                unsafe {
+                    crate::object::exports::ObDereferenceSecurityDescriptor(stored.cast(), 1)
+                };
                 // SAFETY: releases the second reference held by this thread.
-                unsafe { ObDereferenceSecurityDescriptor(stored.cast(), 1) };
+                unsafe {
+                    crate::object::exports::ObDereferenceSecurityDescriptor(stored.cast(), 1)
+                };
             }
         }
         let mut bytes = owned_by(&nk_security::token::LOCAL_SYSTEM)?;

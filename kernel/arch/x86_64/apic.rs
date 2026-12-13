@@ -13,7 +13,7 @@
 use super::{inb, outb};
 use crate::hal::platform;
 use crate::kcore::interrupt;
-use crate::memory::{self, io::Mmio};
+use crate::memory::{self, io::MmioRegion};
 use nk_hal::x86::{irql_of_vector, timer_counts, x2apic_msr};
 use nk_kcore::BootOnce;
 
@@ -28,23 +28,23 @@ const ERROR_VECTOR: u32 = 0xFE;
 
 // Register offsets in the memory-mapped page; the x2APIC register number
 // is the offset divided by 16.
-const REG_EOI: u32 = 0x0B0;
-const REG_SPURIOUS: u32 = 0x0F0;
-const REG_ERROR_STATUS: u32 = 0x280;
-const REG_ICR_LOW: u32 = 0x300;
-const REG_LVT_TIMER: u32 = 0x320;
-const REG_TIMER_INITIAL: u32 = 0x380;
-const REG_TIMER_CURRENT: u32 = 0x390;
-const REG_TIMER_DIVIDE: u32 = 0x3E0;
+const REG_EOI: usize = 0x0B0;
+const REG_SPURIOUS: usize = 0x0F0;
+const REG_ERROR_STATUS: usize = 0x280;
+const REG_ICR_LOW: usize = 0x300;
+const REG_LVT_TIMER: usize = 0x320;
+const REG_TIMER_INITIAL: usize = 0x380;
+const REG_TIMER_CURRENT: usize = 0x390;
+const REG_TIMER_DIVIDE: usize = 0x3E0;
 const LVT_PERIODIC: u32 = 1 << 17;
 /// Divide the timer's input clock by 16.
 const DIVIDE_BY_16: u32 = 0b0011;
-const REG_LVT_LINT0: u32 = 0x350;
-const REG_LVT_LINT1: u32 = 0x360;
-const REG_LVT_ERROR: u32 = 0x370;
+const REG_LVT_LINT0: usize = 0x350;
+const REG_LVT_LINT1: usize = 0x360;
+const REG_LVT_ERROR: usize = 0x370;
 const LVT_MASKED: u32 = 1 << 16;
 const ICR_SELF: u32 = 1 << 18;
-const REG_ICR_HIGH: u32 = 0x310;
+const REG_ICR_HIGH: usize = 0x310;
 /// Delivery mode NMI.
 const ICR_NMI: u32 = 0x400;
 /// Destination shorthand: every processor but the sender.
@@ -64,7 +64,7 @@ const MSR_X2APIC_SELF_IPI: u32 = 0x83F;
 #[derive(Clone, Copy)]
 enum Mode {
     X2Apic,
-    XApic(Mmio<'static>),
+    XApic(MmioRegion<'static, { memory::PAGE_SIZE }>),
 }
 
 static MODE: BootOnce<Mode> = BootOnce::new();
@@ -127,21 +127,26 @@ fn wrmsr_ordered(msr: u32, value: u64) {
     }
 }
 
-fn read(reg: u32) -> u32 {
+#[inline(always)]
+fn read<const REG: usize>() -> u32 {
+    const { assert!(REG <= u32::MAX as usize) };
     match *MODE.get() {
         #[expect(
             clippy::cast_possible_truncation,
-            reason = "x2APIC general registers are 32-bit values in the low half of the 64-bit MSR"
+            reason = "x2APIC general registers are 32-bit values in the low half of the 64-bit MSR; REG asserted <= u32::MAX"
         )]
-        Mode::X2Apic => rdmsr(x2apic_msr(reg)) as u32,
-        Mode::XApic(mmio) => mmio.read32(reg as usize),
+        Mode::X2Apic => rdmsr(x2apic_msr(REG as u32)) as u32,
+        Mode::XApic(mmio) => mmio.read_u32::<REG>(),
     }
 }
 
-fn write(reg: u32, value: u32) {
+#[inline(always)]
+fn write<const REG: usize>(value: u32) {
+    const { assert!(REG <= u32::MAX as usize) };
     match *MODE.get() {
-        Mode::X2Apic => wrmsr(x2apic_msr(reg), u64::from(value)),
-        Mode::XApic(mmio) => mmio.write32(reg as usize, value),
+        #[expect(clippy::cast_possible_truncation, reason = "REG asserted <= u32::MAX")]
+        Mode::X2Apic => wrmsr(x2apic_msr(REG as u32), u64::from(value)),
+        Mode::XApic(mmio) => mmio.write_u32::<REG>(value),
     }
 }
 
@@ -169,7 +174,7 @@ pub(crate) fn init() -> Result<(), &'static str> {
     } else {
         // SAFETY: `local_apic` is the MADT local APIC 4 KiB MMIO page in the
         // permanent direct map.
-        let mmio = unsafe { Mmio::new(lapic_va, memory::PAGE_SIZE) }
+        let mmio = unsafe { MmioRegion::<{ memory::PAGE_SIZE }>::new(lapic_va) }
             .ok_or("invalid local APIC MMIO address")?;
         Mode::XApic(mmio)
     });
@@ -197,15 +202,15 @@ pub(super) fn init_cpu() {
         base |= APIC_BASE_X2APIC;
     }
     wrmsr(MSR_APIC_BASE, base);
-    write(REG_LVT_TIMER, LVT_MASKED);
-    write(REG_LVT_LINT0, LVT_MASKED);
-    write(REG_LVT_LINT1, LVT_MASKED);
-    write(REG_LVT_ERROR, ERROR_VECTOR);
-    write(REG_ERROR_STATUS, 0);
+    write::<REG_LVT_TIMER>(LVT_MASKED);
+    write::<REG_LVT_LINT0>(LVT_MASKED);
+    write::<REG_LVT_LINT1>(LVT_MASKED);
+    write::<REG_LVT_ERROR>(ERROR_VECTOR);
+    write::<REG_ERROR_STATUS>(0);
     // Software-enable the APIC and name the spurious vector.
-    write(REG_SPURIOUS, 1 << 8 | SPURIOUS_VECTOR);
+    write::<REG_SPURIOUS>(1 << 8 | SPURIOUS_VECTOR);
     // Acknowledge anything firmware left in service.
-    write(REG_EOI, 0);
+    write::<REG_EOI>(0);
 }
 
 /// Send an interprocessor interrupt command to the processor with local
@@ -219,19 +224,23 @@ pub(super) fn init_cpu() {
 /// `REG_ICR_HIGH`.
 fn command(target: u32, command: u32) {
     if matches!(*MODE.get(), Mode::X2Apic) {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "REG_ICR_LOW (0x300) fits in u32"
+        )]
         wrmsr_ordered(
-            x2apic_msr(REG_ICR_LOW),
+            x2apic_msr(REG_ICR_LOW as u32),
             u64::from(target) << 32 | u64::from(command),
         );
     } else {
         let _irq = crate::arch::InterruptsOff::new();
         // Bit 12: the previous command is still being sent.
-        while read(REG_ICR_LOW) & 1 << 12 != 0 {
+        while read::<REG_ICR_LOW>() & 1 << 12 != 0 {
             core::hint::spin_loop();
         }
-        write(REG_ICR_HIGH, target << 24);
-        write(REG_ICR_LOW, command);
-        while read(REG_ICR_LOW) & 1 << 12 != 0 {
+        write::<REG_ICR_HIGH>(target << 24);
+        write::<REG_ICR_LOW>(command);
+        while read::<REG_ICR_LOW>() & 1 << 12 != 0 {
             core::hint::spin_loop();
         }
     }
@@ -272,11 +281,11 @@ pub(crate) fn self_interrupt(vector: u32) {
         wrmsr_ordered(MSR_X2APIC_SELF_IPI, u64::from(vector));
     } else {
         let _irq = crate::arch::InterruptsOff::new();
-        while read(REG_ICR_LOW) & 1 << 12 != 0 {
+        while read::<REG_ICR_LOW>() & 1 << 12 != 0 {
             core::hint::spin_loop();
         }
-        write(REG_ICR_LOW, ICR_SELF | vector);
-        while read(REG_ICR_LOW) & 1 << 12 != 0 {
+        write::<REG_ICR_LOW>(ICR_SELF | vector);
+        while read::<REG_ICR_LOW>() & 1 << 12 != 0 {
             core::hint::spin_loop();
         }
     }
@@ -290,15 +299,15 @@ pub(super) fn interrupt(vector: u32) {
         return;
     }
     if vector == ERROR_VECTOR {
-        write(REG_ERROR_STATUS, 0);
+        write::<REG_ERROR_STATUS>(0);
         kprintln!(
             "hal: local APIC error, status {:#x}",
-            read(REG_ERROR_STATUS)
+            read::<REG_ERROR_STATUS>()
         );
-        write(REG_EOI, 0);
+        write::<REG_EOI>(0);
         return;
     }
-    interrupt::dispatch(vector, irql_of_vector(vector), || write(REG_EOI, 0));
+    interrupt::dispatch(vector, irql_of_vector(vector), || write::<REG_EOI>(0));
 }
 
 /// Unmask local processor interrupts (`sti`).
@@ -348,14 +357,14 @@ pub(in crate::arch) fn interrupts_restore_raw(were_on: bool) {
 /// Start the timer counting down from its maximum, with its interrupt
 /// masked: the first half of measuring its rate.
 pub(super) fn timer_count_down() {
-    write(REG_TIMER_DIVIDE, DIVIDE_BY_16);
-    write(REG_LVT_TIMER, LVT_MASKED);
-    write(REG_TIMER_INITIAL, u32::MAX);
+    write::<REG_TIMER_DIVIDE>(DIVIDE_BY_16);
+    write::<REG_LVT_TIMER>(LVT_MASKED);
+    write::<REG_TIMER_INITIAL>(u32::MAX);
 }
 
 /// How far the timer has counted since `timer_count_down`.
 pub(super) fn timer_elapsed() -> u32 {
-    u32::MAX - read(REG_TIMER_CURRENT)
+    u32::MAX - read::<REG_TIMER_CURRENT>()
 }
 
 /// Record the timer's measured rate, in counts per second.
@@ -367,7 +376,7 @@ pub(super) fn set_timer_rate(hz: u64) {
 /// `frequency` ticks per second.
 pub(super) fn timer_periodic(vector: u32, period: u64, frequency: u64) {
     let counts = timer_counts(period, *TIMER_HZ.get(), frequency);
-    write(REG_TIMER_DIVIDE, DIVIDE_BY_16);
-    write(REG_LVT_TIMER, LVT_PERIODIC | vector);
-    write(REG_TIMER_INITIAL, counts);
+    write::<REG_TIMER_DIVIDE>(DIVIDE_BY_16);
+    write::<REG_LVT_TIMER>(LVT_PERIODIC | vector);
+    write::<REG_TIMER_INITIAL>(counts);
 }

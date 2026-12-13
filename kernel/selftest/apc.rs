@@ -83,7 +83,7 @@ fn pushlock_apc_rank_test() -> Result<(), &'static str> {
     // SAFETY: `apc_obj` stays live on the stack until the APC executes inside
     // `drop(guard)` below; `me` is the live current thread.
     unsafe {
-        apc::KeInitializeApc(
+        crate::kcore::exports::KeInitializeApc(
             apc_obj.as_mut_ptr(),
             me,
             0,
@@ -98,7 +98,7 @@ fn pushlock_apc_rank_test() -> Result<(), &'static str> {
         let _guard = RANK_APC_LOCK.lock();
         // SAFETY: `apc_obj` was initialized above and stays live through `_guard` drop.
         let queued = unsafe {
-            apc::KeInsertQueueApc(
+            crate::kcore::exports::KeInsertQueueApc(
                 apc_obj.as_mut_ptr(),
                 core::ptr::null_mut(),
                 core::ptr::null_mut(),
@@ -123,7 +123,7 @@ fn pushlock_apc_rank_test() -> Result<(), &'static str> {
     let mut special_apc = core::mem::MaybeUninit::<KAPC>::zeroed();
     // SAFETY: `special_apc` stays live on the stack until delivered on `_guard` drop.
     unsafe {
-        apc::KeInitializeApc(
+        crate::kcore::exports::KeInitializeApc(
             special_apc.as_mut_ptr(),
             me,
             0,
@@ -138,7 +138,7 @@ fn pushlock_apc_rank_test() -> Result<(), &'static str> {
         let _guard = RANK_APC_LOCK.lock();
         // SAFETY: `special_apc` was initialized above and stays live through `_guard` drop.
         let queued = unsafe {
-            apc::KeInsertQueueApc(
+            crate::kcore::exports::KeInsertQueueApc(
                 special_apc.as_mut_ptr(),
                 core::ptr::null_mut(),
                 core::ptr::null_mut(),

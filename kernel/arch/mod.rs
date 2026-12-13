@@ -87,7 +87,7 @@ impl Drop for InterruptsOff {
 /// state across an armed driver-to-NK export boundary.
 ///
 /// Deliberately non-`Drop` so generated export thunks own zero Rust destructors
-/// across potential SEH unwinds (`doc/UNSAFE.md` Rule 7): if a driver unwinds
+/// across potential SEH unwinds (`doc/BOUNDARIES.md` Rule 5): if a driver unwinds
 /// out of an export, `nk_restore_context` restores the driver frame's `AC`/`PAN`
 /// bit directly from its captured `CONTEXT`.
 #[derive(Clone, Copy)]

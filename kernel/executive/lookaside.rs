@@ -19,22 +19,19 @@
 #![allow(non_snake_case)]
 
 use super::slist;
-use crate::kcore::seh::{self, DriverCall, DriverFn, Guard};
-use crate::memory::pool;
-use core::ffi::c_void;
-use nk_executive::lookaside::{self, Fields};
-use nk_ntabi::ex::{
-    ALLOCATE_FUNCTION, FREE_FUNCTION, GENERAL_LOOKASIDE, GENERAL_LOOKASIDE_POOL, LOOKASIDE_LIST_EX,
-    NPAGED_LOOKASIDE_LIST, PAGED_LOOKASIDE_LIST,
+pub(super) use crate::kcore::seh::{DriverCall, DriverFn, Guard};
+pub(super) use nk_executive::lookaside::Fields;
+pub(super) use nk_ntabi::ex::{
+    ALLOCATE_FUNCTION, FREE_FUNCTION, GENERAL_LOOKASIDE, GENERAL_LOOKASIDE_POOL,
 };
-use nk_ntabi::ke::LIST_ENTRY;
+pub(super) use nk_ntabi::ke::LIST_ENTRY;
 
 /// Fill in a lookaside pool block (`0x60` bytes) that keeps nothing yet.
 ///
 /// # Safety
 /// `list` points to writable storage for a `GENERAL_LOOKASIDE_POOL` nothing
 /// else is using; the routines, where given, are callable as their types say.
-unsafe fn initialize_pool(
+pub(super) unsafe fn initialize_pool(
     list: *mut GENERAL_LOOKASIDE_POOL,
     allocate: Option<ALLOCATE_FUNCTION>,
     free: Option<FREE_FUNCTION>,
@@ -76,14 +73,15 @@ unsafe fn initialize_pool(
         .wrapping_byte_add(core::mem::offset_of!(GENERAL_LOOKASIDE_POOL, Allocate))
         .cast::<DriverFn<ALLOCATE_FUNCTION>>();
     #[allow(deprecated)]
-    let alloc_fn = DriverFn::some(allocate.unwrap_or(pool::ExAllocatePoolWithTag));
+    let alloc_fn =
+        DriverFn::some(allocate.unwrap_or(crate::memory::exports::ExAllocatePoolWithTag));
     // SAFETY: `list` is exclusively owned writable `GENERAL_LOOKASIDE_POOL` storage.
     unsafe { alloc_slot.write(alloc_fn) };
     let free_slot = list
         .wrapping_byte_add(core::mem::offset_of!(GENERAL_LOOKASIDE_POOL, Free))
         .cast::<DriverFn<FREE_FUNCTION>>();
     #[allow(deprecated)]
-    let free_fn = DriverFn::some(free.unwrap_or(pool::ExFreePool));
+    let free_fn = DriverFn::some(free.unwrap_or(crate::memory::exports::ExFreePool));
     // SAFETY: `list` is exclusively owned writable `GENERAL_LOOKASIDE_POOL` storage.
     unsafe { free_slot.write(free_fn) };
     let entry = list
@@ -163,171 +161,14 @@ pub(crate) unsafe fn delete(list: *mut GENERAL_LOOKASIDE) {
     }
 }
 
-/// [`ExInitializePagedLookasideList`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exinitializepagedlookasidelist).
-/// `flags` are pool flag bits, which join the pool type; `depth` is
-/// reserved and ignored.
-///
-/// # Safety
-/// `list` points to writable storage for the list; `allocate` and
-/// `free`, where given, are callable as their types say.
-pub(crate) unsafe extern "C" fn ExInitializePagedLookasideList(
-    list: *mut PAGED_LOOKASIDE_LIST,
-    allocate: Option<ALLOCATE_FUNCTION>,
-    free: Option<FREE_FUNCTION>,
-    flags: u32,
-    size: usize,
-    tag: u32,
-    _depth: u16,
-) {
-    let inner = list
-        .wrapping_byte_add(core::mem::offset_of!(PAGED_LOOKASIDE_LIST, L))
-        .cast::<GENERAL_LOOKASIDE>();
-    // SAFETY: caller guarantees `list` points to writable `PAGED_LOOKASIDE_LIST` storage.
-    unsafe {
-        initialize(inner, allocate, free, lookaside::paged(flags, size, tag));
-    }
-}
-
-/// [`ExInitializeNPagedLookasideList`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exinitializenpagedlookasidelist).
-///
-/// # Safety
-/// As `ExInitializePagedLookasideList`.
-pub(crate) unsafe extern "C" fn ExInitializeNPagedLookasideList(
-    list: *mut NPAGED_LOOKASIDE_LIST,
-    allocate: Option<ALLOCATE_FUNCTION>,
-    free: Option<FREE_FUNCTION>,
-    flags: u32,
-    size: usize,
-    tag: u32,
-    _depth: u16,
-) {
-    let inner = list
-        .wrapping_byte_add(core::mem::offset_of!(NPAGED_LOOKASIDE_LIST, L))
-        .cast::<GENERAL_LOOKASIDE>();
-    // SAFETY: caller guarantees `list` points to writable `NPAGED_LOOKASIDE_LIST` storage.
-    unsafe {
-        initialize(inner, allocate, free, lookaside::npaged(flags, size, tag));
-    }
-}
-
-/// [`ExDeletePagedLookasideList`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exdeletepagedlookasidelist).
-///
-/// # Safety
-/// `list` was initialised by `ExInitializePagedLookasideList` and no
-/// thread uses it any more.
-pub(crate) unsafe extern "C" fn ExDeletePagedLookasideList(list: *mut PAGED_LOOKASIDE_LIST) {
-    let inner = list
-        .wrapping_byte_add(core::mem::offset_of!(PAGED_LOOKASIDE_LIST, L))
-        .cast::<GENERAL_LOOKASIDE>();
-    // SAFETY: caller guarantees `list` is an initialized `PAGED_LOOKASIDE_LIST` with no concurrent users.
-    unsafe { delete(inner) }
-}
-
-/// [`ExDeleteNPagedLookasideList`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exdeletenpagedlookasidelist).
-///
-/// # Safety
-/// `list` was initialised by `ExInitializeNPagedLookasideList` and no
-/// thread uses it any more.
-pub(crate) unsafe extern "C" fn ExDeleteNPagedLookasideList(list: *mut NPAGED_LOOKASIDE_LIST) {
-    let inner = list
-        .wrapping_byte_add(core::mem::offset_of!(NPAGED_LOOKASIDE_LIST, L))
-        .cast::<GENERAL_LOOKASIDE>();
-    // SAFETY: caller guarantees `list` is an initialized `NPAGED_LOOKASIDE_LIST` with no concurrent users.
-    unsafe { delete(inner) }
-}
-
-/// [`ExInitializeLookasideListEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exinitializelookasidelistex):
-/// as the paged and non-paged forms, with the pool type given, flags
-/// that join it, an optional maximum depth, and routines that take the
-/// list too. Arguments are checked as the pinned kernel checks them
-/// (`nk_executive::lookaside::ex`): `STATUS_INVALID_PARAMETER_4`, `_5` or `_8`
-/// for the one that is wrong. The default routines are the pool's,
-/// which ignore the list.
-///
-/// # Safety
-/// As `ExInitializePagedLookasideList`; the routines, where given, take
-/// the arguments above.
-pub(crate) unsafe extern "C" fn ExInitializeLookasideListEx(
-    list: *mut LOOKASIDE_LIST_EX,
-    allocate: *const c_void,
-    free: *const c_void,
-    pool_type: u32,
-    flags: u32,
-    size: usize,
-    tag: u32,
-    depth: u16,
-) -> nk_ntabi::status::NTSTATUS {
-    use nk_ntabi::status::*;
-    let fields = match lookaside::ex(pool_type, flags, size, tag, depth) {
-        Ok(fields) => fields,
-        Err(lookaside::BadParameter(4)) => return STATUS_INVALID_PARAMETER_4,
-        Err(lookaside::BadParameter(5)) => return STATUS_INVALID_PARAMETER_5,
-        Err(_) => return STATUS_INVALID_PARAMETER_8,
-    };
-    let pool_list = list
-        .wrapping_byte_add(core::mem::offset_of!(LOOKASIDE_LIST_EX, L))
-        .cast::<GENERAL_LOOKASIDE_POOL>();
-    // SAFETY: caller guarantees `list` points to writable `LOOKASIDE_LIST_EX` storage;
-    // only the 0x60-byte `L` member is written.
-    unsafe { initialize_pool(pool_list, None, None, fields) };
-    if !allocate.is_null() {
-        let alloc_slot = pool_list
-            .wrapping_byte_add(core::mem::offset_of!(GENERAL_LOOKASIDE_POOL, Allocate))
-            .cast::<*const c_void>();
-        // SAFETY: `pool_list` is writable and caller guarantees `allocate` is a valid `ALLOCATE_FUNCTION_EX`.
-        unsafe { alloc_slot.write(allocate) };
-    }
-    if !free.is_null() {
-        let free_slot = pool_list
-            .wrapping_byte_add(core::mem::offset_of!(GENERAL_LOOKASIDE_POOL, Free))
-            .cast::<*const c_void>();
-        // SAFETY: `pool_list` is writable and caller guarantees `free` is a valid `FREE_FUNCTION_EX`.
-        unsafe { free_slot.write(free) };
-    }
-    STATUS_SUCCESS
-}
-
-/// [`ExDeleteLookasideListEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exdeletelookasidelistex):
-/// hand every block the list keeps to its `FreeEx` routine.
-///
-/// # Safety
-/// `list` was initialised by `ExInitializeLookasideListEx` and no thread
-/// uses it any more.
-pub(crate) unsafe extern "C" fn ExDeleteLookasideListEx(list: *mut LOOKASIDE_LIST_EX) {
-    use seh::DriverCall;
-    type FreeEx = unsafe extern "C" fn(*mut c_void, *mut LOOKASIDE_LIST_EX);
-    let free_slot = list
-        .wrapping_byte_add(
-            core::mem::offset_of!(LOOKASIDE_LIST_EX, L)
-                + core::mem::offset_of!(GENERAL_LOOKASIDE_POOL, Free),
-        )
-        .cast::<DriverFn<FREE_FUNCTION>>();
-    // SAFETY: caller guarantees `list` was initialized by `ExInitializeLookasideListEx`.
-    let free_addr = unsafe { free_slot.read() }.addr().unwrap_or(0);
-    // SAFETY: `LOOKASIDE_LIST_EX::L.Free` holds a 2-argument `FREE_FUNCTION_EX`.
-    let free = unsafe { seh::driver_fn_from_addr::<FreeEx>(free_addr) };
-    let head_ptr = list
-        .wrapping_byte_add(
-            core::mem::offset_of!(LOOKASIDE_LIST_EX, L)
-                + core::mem::offset_of!(GENERAL_LOOKASIDE_POOL, ListHead),
-        )
-        .cast::<nk_ntabi::ex::SLIST_HEADER>();
-    // SAFETY: caller guarantees `list` is an initialized `LOOKASIDE_LIST_EX` with no concurrent users.
-    let mut entry = slist::flush(unsafe { &*head_ptr });
-    while !entry.is_null() {
-        // SAFETY: `entry` was popped exclusively from `list`'s flushed SList.
-        let next = unsafe { (*entry).Next.load(core::sync::atomic::Ordering::Relaxed) };
-        // SAFETY: `free` is the list's registered `FREE_FUNCTION_EX`.
-        let _ = unsafe { free.call((entry.cast(), list), &Guard::Nothing) };
-        entry = next;
-    }
-}
-
 // ---- tests --------------------------------------------------------------
 
 #[cfg(feature = "selftest")]
 mod embedded_tests {
     use super::*;
+    use crate::kcore::seh;
+    use crate::memory::pool;
+    use nk_ntabi::ex::{NPAGED_LOOKASIDE_LIST, PAGED_LOOKASIDE_LIST};
 
     use crate::test::Slot;
     use core::ffi::c_void;
@@ -349,7 +190,7 @@ mod embedded_tests {
             .wrapping_byte_add(core::mem::offset_of!(GENERAL_LOOKASIDE, ListHead))
             .cast();
         // SAFETY: `head` is the initialized `SLIST_HEADER` inside `list`.
-        let entry = unsafe { slist::ExpInterlockedPopEntrySList(head) };
+        let entry = unsafe { crate::executive::exports::ExpInterlockedPopEntrySList(head) };
         if !entry.is_null() {
             return entry.cast();
         }
@@ -380,7 +221,7 @@ mod embedded_tests {
             .wrapping_byte_add(core::mem::offset_of!(GENERAL_LOOKASIDE, ListHead))
             .cast();
         // SAFETY: `head` is the initialized `SLIST_HEADER` inside `list`.
-        let cur_depth = unsafe { slist::ExQueryDepthSList(head) };
+        let cur_depth = unsafe { crate::executive::exports::ExQueryDepthSList(head) };
         // SAFETY: caller guarantees `list` is an initialized `GENERAL_LOOKASIDE`.
         let max_depth = unsafe { (*list).Depth };
         if cur_depth >= max_depth {
@@ -393,7 +234,7 @@ mod embedded_tests {
             let _ = unsafe { free.call((block,), &Guard::Nothing) };
         } else {
             // SAFETY: `head` is a live `SLIST_HEADER` and `block` is a 16-byte aligned unlinked block.
-            unsafe { slist::ExpInterlockedPushEntrySList(head, block.cast()) };
+            unsafe { crate::executive::exports::ExpInterlockedPushEntrySList(head, block.cast()) };
         }
     }
 
@@ -433,7 +274,7 @@ mod embedded_tests {
             .wrapping_byte_add(core::mem::offset_of!(GENERAL_LOOKASIDE, ListHead))
             .cast();
         // SAFETY: `head` is the initialized `SLIST_HEADER` inside `list`.
-        let depth = unsafe { slist::ExQueryDepthSList(head) };
+        let depth = unsafe { crate::executive::exports::ExQueryDepthSList(head) };
         (total_allocs, alloc_misses, total_frees, free_misses, depth)
     }
 
@@ -450,7 +291,11 @@ mod embedded_tests {
     pub(crate) fn fields_test() -> Result<(), &'static str> {
         let paged = dirty(&PAGED);
         // SAFETY: `PAGED` is static test storage exclusively used by this thread.
-        unsafe { ExInitializePagedLookasideList(paged, None, None, 0, 64, TAG, 0) };
+        unsafe {
+            crate::executive::exports::ExInitializePagedLookasideList(
+                paged, None, None, 0, 64, TAG, 0,
+            )
+        };
         let list = paged
             .wrapping_byte_add(core::mem::offset_of!(PAGED_LOOKASIDE_LIST, L))
             .cast::<GENERAL_LOOKASIDE>();
@@ -470,13 +315,17 @@ mod embedded_tests {
             return Err("a list initialised without routines has none to call");
         }
         // SAFETY: `paged` was initialized above and has no concurrent users.
-        unsafe { ExDeletePagedLookasideList(paged) };
+        unsafe { crate::executive::exports::ExDeletePagedLookasideList(paged) };
 
         // A pool flag joins the type; the size is kept as given; the
         // depth argument is ignored.
         let paged = dirty(&PAGED);
         // SAFETY: `PAGED` is static test storage exclusively used by this thread.
-        unsafe { ExInitializePagedLookasideList(paged, None, None, 16, 24, TAG, 100) };
+        unsafe {
+            crate::executive::exports::ExInitializePagedLookasideList(
+                paged, None, None, 16, 24, TAG, 100,
+            )
+        };
         let paged_l = paged
             .wrapping_byte_add(core::mem::offset_of!(PAGED_LOOKASIDE_LIST, L))
             .cast::<GENERAL_LOOKASIDE>();
@@ -485,11 +334,15 @@ mod embedded_tests {
             return Err("a pool flag, an odd size or a depth argument was not handled");
         }
         // SAFETY: `paged` was initialized above and has no concurrent users.
-        unsafe { ExDeletePagedLookasideList(paged) };
+        unsafe { crate::executive::exports::ExDeletePagedLookasideList(paged) };
 
         let npaged = dirty(&NPAGED);
         // SAFETY: `NPAGED` is static test storage exclusively used by this thread.
-        unsafe { ExInitializeNPagedLookasideList(npaged, None, None, 0x200, 48, TAG, 0) };
+        unsafe {
+            crate::executive::exports::ExInitializeNPagedLookasideList(
+                npaged, None, None, 0x200, 48, TAG, 0,
+            )
+        };
         let npaged_l = npaged
             .wrapping_byte_add(core::mem::offset_of!(NPAGED_LOOKASIDE_LIST, L))
             .cast::<GENERAL_LOOKASIDE>();
@@ -498,7 +351,7 @@ mod embedded_tests {
             return Err("a non-paged list's fields are not as initialised");
         }
         // SAFETY: `npaged` was initialized above and has no concurrent users.
-        unsafe { ExDeleteNPagedLookasideList(npaged) };
+        unsafe { crate::executive::exports::ExDeleteNPagedLookasideList(npaged) };
         Ok(())
     }
 
@@ -511,7 +364,11 @@ mod embedded_tests {
         let kept = {
             let paged = dirty(&PAGED);
             // SAFETY: `PAGED` is static test storage exclusively used by this thread.
-            unsafe { ExInitializePagedLookasideList(paged, None, None, 0, 64, TAG, 0) };
+            unsafe {
+                crate::executive::exports::ExInitializePagedLookasideList(
+                    paged, None, None, 0, 64, TAG, 0,
+                )
+            };
             let list = paged
                 .wrapping_byte_add(core::mem::offset_of!(PAGED_LOOKASIDE_LIST, L))
                 .cast::<GENERAL_LOOKASIDE>();
@@ -555,12 +412,12 @@ mod embedded_tests {
                 return Err("six blocks in and out did not leave four kept and two freed");
             }
             // SAFETY: `paged` was initialized above and has no concurrent users.
-            unsafe { ExDeletePagedLookasideList(paged) };
+            unsafe { crate::executive::exports::ExDeletePagedLookasideList(paged) };
             let head = list
                 .wrapping_byte_add(core::mem::offset_of!(GENERAL_LOOKASIDE, ListHead))
                 .cast();
             // SAFETY: `head` is the `SLIST_HEADER` of `list`.
-            if unsafe { slist::ExQueryDepthSList(head) } != 0 {
+            if unsafe { crate::executive::exports::ExQueryDepthSList(head) } != 0 {
                 return Err("a deleted list still keeps blocks");
             }
             counts.4
@@ -607,7 +464,7 @@ mod embedded_tests {
         let npaged = dirty(&NPAGED);
         // SAFETY: `NPAGED` is static test storage and `own_allocate`/`own_free` match the ABI.
         unsafe {
-            ExInitializeNPagedLookasideList(
+            crate::executive::exports::ExInitializeNPagedLookasideList(
                 npaged,
                 Some(own_allocate),
                 Some(own_free),
@@ -638,7 +495,7 @@ mod embedded_tests {
             return Err("a block the list had room for went to the free routine");
         }
         // SAFETY: `npaged` was initialized above and has no concurrent users.
-        unsafe { ExDeleteNPagedLookasideList(npaged) };
+        unsafe { crate::executive::exports::ExDeleteNPagedLookasideList(npaged) };
         if FREED.load(Ordering::Acquire) != 1 {
             return Err("deleting the list did not call its free routine for the block kept");
         }

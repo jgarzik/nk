@@ -13,19 +13,20 @@
 #![allow(non_snake_case)]
 
 use super::irql;
-use core::sync::atomic::{AtomicUsize, Ordering};
+pub(super) use core::sync::atomic::{AtomicUsize, Ordering};
 use nk_ntabi::ke::{KIRQL, KLOCK_QUEUE_HANDLE, KSPIN_LOCK, KSPIN_LOCK_QUEUE};
 
 /// Maximum `KSPIN_LOCK_QUEUE_NUMBER` (`LockQueueMaximumLock` = 17 on Win10).
-const LOCK_QUEUE_MAX: usize = 17;
+pub(super) const LOCK_QUEUE_MAX: usize = 17;
 /// `LockQueueIoCancelLock`: shares the system cancel spin lock (`io::irp`).
-const LOCK_QUEUE_IO_CANCEL_LOCK: usize = 7;
+pub(super) const LOCK_QUEUE_IO_CANCEL_LOCK: usize = 7;
 
 /// Pre-allocated system queued spin locks indexed by `KSPIN_LOCK_QUEUE_NUMBER`.
 /// Driver-kind locks (acquired here, released there, like `io::irp::CANCEL_LOCK`),
 /// backed by the same [`KSPIN_LOCK`] acquire/release helpers as every other
 /// driver spin lock.
-static QUEUED_LOCKS: [KSPIN_LOCK; LOCK_QUEUE_MAX] = [const { KSPIN_LOCK::new(0) }; LOCK_QUEUE_MAX];
+pub(super) static QUEUED_LOCKS: [KSPIN_LOCK; LOCK_QUEUE_MAX] =
+    [const { KSPIN_LOCK::new(0) }; LOCK_QUEUE_MAX];
 
 /// The word of a driver's lock.
 ///
@@ -37,7 +38,7 @@ pub(crate) unsafe fn word<'a>(lock: *mut KSPIN_LOCK) -> &'a AtomicUsize {
 }
 
 /// Spin until `lock` is acquired.
-fn acquire_ref(lock: &KSPIN_LOCK) {
+pub(super) fn acquire_ref(lock: &KSPIN_LOCK) {
     while lock
         .compare_exchange_weak(0, 1, Ordering::Acquire, Ordering::Relaxed)
         .is_err()
@@ -47,7 +48,7 @@ fn acquire_ref(lock: &KSPIN_LOCK) {
 }
 
 /// Release `lock`, reporting via `kd::verify` if it was not held.
-fn release_ref(lock: &KSPIN_LOCK, name: &'static str) {
+pub(super) fn release_ref(lock: &KSPIN_LOCK, name: &'static str) {
     if lock.swap(0, Ordering::Release) == 0 {
         crate::debug::verify(format_args!("{name} released while not held"));
     }
@@ -64,7 +65,7 @@ pub(crate) unsafe fn acquire(lock: *mut KSPIN_LOCK) {
 
 /// Set the IRQL for a driver. A driver asking for a move in the wrong
 /// direction gets it, as on Windows, and a report.
-fn set_irql(new: KIRQL, raising: bool) -> KIRQL {
+pub(super) fn set_irql(new: KIRQL, raising: bool) -> KIRQL {
     let old = irql::current();
     if raising && new < old {
         crate::debug::verify(format_args!("IRQL raised from {old} down to {new}"));
@@ -86,22 +87,6 @@ pub(crate) fn lower_driver_irql(old: KIRQL) {
     set_irql(old, false);
 }
 
-/// [`KfRaiseIrql`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-keraiseirql):
-/// what `KeRaiseIrql` compiles to. Returns the previous level.
-pub(crate) extern "C" fn KfRaiseIrql(new_irql: KIRQL) -> KIRQL {
-    set_irql(new_irql, true)
-}
-
-/// [`KeLowerIrql`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kelowerirql).
-pub(crate) extern "C" fn KeLowerIrql(new_irql: KIRQL) {
-    set_irql(new_irql, false);
-}
-
-/// `KfLowerIrql`: the name arm64 drivers import `KeLowerIrql` under.
-pub(crate) extern "C" fn KfLowerIrql(new_irql: KIRQL) {
-    set_irql(new_irql, false);
-}
-
 /// Acquire a kernel-owned `KSPIN_LOCK` (such as the global IRP cancel lock),
 /// raising IRQL to at least `DISPATCH_LEVEL` and returning the prior IRQL.
 pub(crate) fn acquire_global(lock: &KSPIN_LOCK) -> KIRQL {
@@ -118,37 +103,6 @@ pub(crate) fn acquire_global(lock: &KSPIN_LOCK) -> KIRQL {
 pub(crate) fn release_global(lock: &KSPIN_LOCK, new_irql: KIRQL, name: &'static str) {
     release_ref(lock, name);
     irql::lower(new_irql);
-}
-
-/// [`KeInitializeSpinLock`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-keinitializespinlock).
-///
-/// # Safety
-/// `lock` points to a `KSPIN_LOCK` the caller owns.
-pub(crate) unsafe extern "C" fn KeInitializeSpinLock(lock: *mut KSPIN_LOCK) {
-    // SAFETY: per the contract.
-    unsafe { word(lock) }.store(0, Ordering::Release);
-}
-
-/// [`KeAcquireSpinLockRaiseToDpc`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-keacquirespinlockraisetodpc):
-/// what `KeAcquireSpinLock` compiles to. Returns the previous IRQL.
-///
-/// # Safety
-/// `lock` points to an initialised `KSPIN_LOCK`.
-pub(crate) unsafe extern "C" fn KeAcquireSpinLockRaiseToDpc(lock: *mut KSPIN_LOCK) -> KIRQL {
-    let old = set_irql(irql::DISPATCH_LEVEL, true);
-    // SAFETY: per the contract.
-    unsafe { acquire(lock) };
-    old
-}
-
-/// [`KeReleaseSpinLock`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kereleasespinlock).
-///
-/// # Safety
-/// `lock` is held by the caller, taken with the routine above.
-pub(crate) unsafe extern "C" fn KeReleaseSpinLock(lock: *mut KSPIN_LOCK, new_irql: KIRQL) {
-    // SAFETY: per the contract.
-    unsafe { word(lock) }.store(0, Ordering::Release);
-    set_irql(new_irql, false);
 }
 
 /// RAII guard for a Windows [`KSPIN_LOCK`] backed by a LIFO-checked
@@ -187,49 +141,6 @@ impl Drop for KSpinLockGuard {
     }
 }
 
-/// [`KeAcquireSpinLockAtDpcLevel`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-keacquirespinlockatdpclevel).
-///
-/// # Safety
-/// `lock` points to an initialised `KSPIN_LOCK`; the caller is at
-/// DISPATCH_LEVEL or above.
-pub(crate) unsafe extern "C" fn KeAcquireSpinLockAtDpcLevel(lock: *mut KSPIN_LOCK) {
-    // SAFETY: per the contract.
-    unsafe { acquire(lock) };
-}
-
-/// [`KeReleaseSpinLockFromDpcLevel`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kereleasespinlockfromdpclevel).
-///
-/// # Safety
-/// `lock` is held by the caller.
-pub(crate) unsafe extern "C" fn KeReleaseSpinLockFromDpcLevel(lock: *mut KSPIN_LOCK) {
-    // SAFETY: per the contract.
-    unsafe { word(lock) }.store(0, Ordering::Release);
-}
-
-/// [`KeTryToAcquireSpinLockAtDpcLevel`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-ketrytoacquirespinlockatdpclevel):
-/// take the lock if it is free; nonzero if taken.
-///
-/// # Safety
-/// As `KeAcquireSpinLockAtDpcLevel`.
-pub(crate) unsafe extern "C" fn KeTryToAcquireSpinLockAtDpcLevel(lock: *mut KSPIN_LOCK) -> u8 {
-    // SAFETY: per the contract.
-    let taken = unsafe { word(lock) }
-        .compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed)
-        .is_ok();
-    u8::from(taken)
-}
-
-/// [`KeTestSpinLock`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-ketestspinlock):
-/// return `TRUE` if `lock` is currently unowned, `FALSE` if held, without
-/// acquiring the lock or changing IRQL.
-///
-/// # Safety
-/// `lock` points to an initialised `KSPIN_LOCK`.
-pub(crate) unsafe extern "C" fn KeTestSpinLock(lock: *mut KSPIN_LOCK) -> u8 {
-    // SAFETY: per the contract.
-    u8::from(unsafe { word(lock) }.load(Ordering::Relaxed) == 0)
-}
-
 /// Bit 0 of a waiter's `LockQueue.Lock`: it is still waiting. The
 /// holder before it clears the bit to hand the lock on.
 const QUEUE_WAIT: usize = 1;
@@ -251,7 +162,7 @@ unsafe fn queue_field<'a, T>(field: *mut *mut T) -> &'a AtomicUsize {
 /// `lock` points to an initialised `KSPIN_LOCK` used only through the
 /// queued routines, and `handle` to storage the caller keeps until the
 /// matching release; the caller is at `DISPATCH_LEVEL` or above.
-unsafe fn acquire_queued(lock: *mut KSPIN_LOCK, handle: *mut KLOCK_QUEUE_HANDLE) {
+pub(super) unsafe fn acquire_queued(lock: *mut KSPIN_LOCK, handle: *mut KLOCK_QUEUE_HANDLE) {
     let queue = handle
         .wrapping_byte_add(core::mem::offset_of!(KLOCK_QUEUE_HANDLE, LockQueue))
         .cast::<KSPIN_LOCK_QUEUE>();
@@ -290,7 +201,7 @@ unsafe fn acquire_queued(lock: *mut KSPIN_LOCK, handle: *mut KLOCK_QUEUE_HANDLE)
 ///
 /// # Safety
 /// `handle` was filled by the matching acquire and the lock is held.
-unsafe fn release_queued(handle: *mut KLOCK_QUEUE_HANDLE) {
+pub(super) unsafe fn release_queued(handle: *mut KLOCK_QUEUE_HANDLE) {
     let queue = handle
         .wrapping_byte_add(core::mem::offset_of!(KLOCK_QUEUE_HANDLE, LockQueue))
         .cast::<KSPIN_LOCK_QUEUE>();
@@ -335,165 +246,6 @@ unsafe fn release_queued(handle: *mut KLOCK_QUEUE_HANDLE) {
     behind_lock.fetch_and(!QUEUE_WAIT, Ordering::Release);
 }
 
-/// [`KeAcquireInStackQueuedSpinLock`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-keacquireinstackqueuedspinlock):
-/// raise to `DISPATCH_LEVEL` and take the lock, waiting in line: the
-/// lock goes to its waiters in the order they came.
-///
-/// # Safety
-/// `lock` points to an initialised `KSPIN_LOCK` used only through the
-/// queued routines, and `handle` to storage the caller keeps until the
-/// matching release.
-pub(crate) unsafe extern "C" fn KeAcquireInStackQueuedSpinLock(
-    lock: *mut KSPIN_LOCK,
-    handle: *mut KLOCK_QUEUE_HANDLE,
-) {
-    let old = set_irql(irql::DISPATCH_LEVEL, true);
-    let old_irql_slot = handle
-        .wrapping_byte_add(core::mem::offset_of!(KLOCK_QUEUE_HANDLE, OldIrql))
-        .cast::<KIRQL>();
-    // SAFETY: caller guarantees `handle` is writable storage kept until release.
-    unsafe { old_irql_slot.write(old) };
-    // SAFETY: caller guarantees `lock` is initialized and `handle` stays live until release.
-    unsafe { acquire_queued(lock, handle) };
-}
-
-/// [`KeReleaseInStackQueuedSpinLock`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kereleaseinstackqueuedspinlock).
-///
-/// # Safety
-/// `handle` was filled by the matching acquire and the lock is held.
-pub(crate) unsafe extern "C" fn KeReleaseInStackQueuedSpinLock(handle: *mut KLOCK_QUEUE_HANDLE) {
-    // The level is read first: the handle is the caller's again once the lock is passed on.
-    let old_irql_slot = handle
-        .wrapping_byte_add(core::mem::offset_of!(KLOCK_QUEUE_HANDLE, OldIrql))
-        .cast::<KIRQL>();
-    // SAFETY: `handle` was filled by the matching acquire and is live while held.
-    let old = unsafe { old_irql_slot.read() };
-    // SAFETY: `handle` was filled by the matching acquire and the lock is held.
-    unsafe { release_queued(handle) };
-    set_irql(old, false);
-}
-
-/// [`KeAcquireInStackQueuedSpinLockAtDpcLevel`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-keacquireinstackqueuedspinlockatdpclevel):
-/// take the lock without touching the IRQL.
-///
-/// # Safety
-/// As [`KeAcquireInStackQueuedSpinLock`]; the caller is at
-/// `DISPATCH_LEVEL` or above.
-pub(crate) unsafe extern "C" fn KeAcquireInStackQueuedSpinLockAtDpcLevel(
-    lock: *mut KSPIN_LOCK,
-    handle: *mut KLOCK_QUEUE_HANDLE,
-) {
-    // SAFETY: per the contract.
-    unsafe { acquire_queued(lock, handle) };
-}
-
-/// [`KeReleaseInStackQueuedSpinLockFromDpcLevel`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kereleaseinstackqueuedspinlockfromdpclevel).
-///
-/// # Safety
-/// `handle` was filled by the matching acquire and the lock is held.
-pub(crate) unsafe extern "C" fn KeReleaseInStackQueuedSpinLockFromDpcLevel(
-    handle: *mut KLOCK_QUEUE_HANDLE,
-) {
-    // SAFETY: per the contract.
-    unsafe { release_queued(handle) };
-}
-
-/// [`KeAcquireInStackQueuedSpinLockForDpc`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-keacquireinstackqueuedspinlockfordpc):
-/// take the lock from a routine that may run as an ordinary DPC or, on
-/// Windows, as a threaded one below `DISPATCH_LEVEL`: the IRQL is
-/// raised if it is lower, and the handle remembers what it was.
-///
-/// # Safety
-/// As [`KeAcquireInStackQueuedSpinLock`].
-pub(crate) unsafe extern "C" fn KeAcquireInStackQueuedSpinLockForDpc(
-    lock: *mut KSPIN_LOCK,
-    handle: *mut KLOCK_QUEUE_HANDLE,
-) {
-    let old = irql::current();
-    if old < irql::DISPATCH_LEVEL {
-        let _ = irql::raise(irql::DISPATCH_LEVEL);
-    }
-    let old_irql_slot = handle
-        .wrapping_byte_add(core::mem::offset_of!(KLOCK_QUEUE_HANDLE, OldIrql))
-        .cast::<KIRQL>();
-    // SAFETY: caller guarantees `handle` is writable storage kept until release.
-    unsafe { old_irql_slot.write(old) };
-    // SAFETY: caller guarantees `lock` is initialized and `handle` stays live until release.
-    unsafe { acquire_queued(lock, handle) };
-}
-
-/// [`KeReleaseInStackQueuedSpinLockForDpc`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kereleaseinstackqueuedspinlockfordpc).
-///
-/// # Safety
-/// `handle` was filled by the matching acquire and the lock is held.
-pub(crate) unsafe extern "C" fn KeReleaseInStackQueuedSpinLockForDpc(
-    handle: *mut KLOCK_QUEUE_HANDLE,
-) {
-    let old_irql_slot = handle
-        .wrapping_byte_add(core::mem::offset_of!(KLOCK_QUEUE_HANDLE, OldIrql))
-        .cast::<KIRQL>();
-    // SAFETY: `handle` was filled by the matching acquire and is live while held.
-    let old = unsafe { old_irql_slot.read() };
-    // SAFETY: `handle` was filled by the matching acquire and the lock is held.
-    unsafe { release_queued(handle) };
-    if old < irql::DISPATCH_LEVEL {
-        irql::lower(old);
-    }
-}
-
-/// [`KeAcquireQueuedSpinLock`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-keacquirequeuedspinlock):
-/// raise to `DISPATCH_LEVEL` and acquire the system queued spin lock numbered
-/// `number` (`KSPIN_LOCK_QUEUE_NUMBER`), returning the previous IRQL.
-pub(crate) extern "C" fn KeAcquireQueuedSpinLock(number: u32) -> KIRQL {
-    const LOCK_QUEUE_IO_VPB_LOCK: usize = 9;
-    let idx = number as usize;
-    if idx == LOCK_QUEUE_IO_CANCEL_LOCK {
-        return crate::io::irp::acquire_cancel_lock();
-    }
-    if idx == LOCK_QUEUE_IO_VPB_LOCK {
-        return crate::io::mount::vpb_lock().acquire_split();
-    }
-    if idx >= LOCK_QUEUE_MAX {
-        crate::debug::bugcheck(format_args!(
-            "KeAcquireQueuedSpinLock: invalid lock queue number {idx}"
-        ));
-    }
-    let old = set_irql(irql::DISPATCH_LEVEL, true);
-    acquire_ref(&QUEUED_LOCKS[idx]);
-    old
-}
-
-/// [`KeReleaseQueuedSpinLock`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kereleasequeuedspinlock):
-/// release system queued spin lock `number` and lower IRQL to `old_irql`.
-pub(crate) extern "C" fn KeReleaseQueuedSpinLock(number: u32, old_irql: KIRQL) {
-    const LOCK_QUEUE_IO_VPB_LOCK: usize = 9;
-    let idx = number as usize;
-    if idx == LOCK_QUEUE_IO_CANCEL_LOCK {
-        crate::io::irp::release_cancel_lock(old_irql);
-        return;
-    }
-    if idx == LOCK_QUEUE_IO_VPB_LOCK {
-        // SAFETY: caller acquired `LockQueueIoVpbLock` via `KeAcquireQueuedSpinLock` or `IoAcquireVpbSpinLock`.
-        unsafe { crate::io::mount::vpb_lock().release_split(old_irql) };
-        return;
-    }
-    if idx >= LOCK_QUEUE_MAX {
-        crate::debug::bugcheck(format_args!(
-            "KeReleaseQueuedSpinLock: invalid lock queue number {idx}"
-        ));
-    }
-    release_ref(&QUEUED_LOCKS[idx], "KeReleaseQueuedSpinLock");
-    set_irql(old_irql, false);
-}
-
-/// [`KeGetEffectiveIrql`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kegeteffectiveirql):
-/// the IRQL. Windows answers `HIGH_LEVEL` instead while the processor
-/// has interrupts turned off below that level; NK turns them off only
-/// by raising the IRQL, so the level is the answer.
-pub(crate) extern "C" fn KeGetEffectiveIrql() -> KIRQL {
-    irql::current()
-}
-
 #[cfg(feature = "selftest")]
 /// A queued spin lock's word names its holder's handle while held and
 /// is zero when free; the routines move the IRQL as they say; and a
@@ -512,7 +264,7 @@ pub(crate) fn queued_test() -> Result<u32, &'static str> {
     let first = (&raw mut handles).cast::<KLOCK_QUEUE_HANDLE>();
     let second = first.wrapping_add(1);
     // SAFETY: `lock_ptr` and `first` point to live stack storage owned by this test.
-    unsafe { KeAcquireInStackQueuedSpinLock(lock_ptr, first) };
+    unsafe { super::exports::KeAcquireInStackQueuedSpinLock(lock_ptr, first) };
     let first_old_irql_slot = first
         .wrapping_byte_add(core::mem::offset_of!(KLOCK_QUEUE_HANDLE, OldIrql))
         .cast::<KIRQL>();
@@ -524,7 +276,7 @@ pub(crate) fn queued_test() -> Result<u32, &'static str> {
         first_old_irql,
     );
     // SAFETY: `first` holds `lock_ptr`.
-    unsafe { KeReleaseInStackQueuedSpinLock(first) };
+    unsafe { super::exports::KeReleaseInStackQueuedSpinLock(first) };
     if held != (first.addr(), irql::DISPATCH_LEVEL, level)
         || lock.load(Ordering::Relaxed) != 0
         || irql::current() != level
@@ -532,10 +284,10 @@ pub(crate) fn queued_test() -> Result<u32, &'static str> {
         return Err("a queued spin lock held alone is not its handle at DISPATCH_LEVEL");
     }
     // SAFETY: `lock_ptr` and `first` point to live stack storage owned by this test.
-    unsafe { KeAcquireInStackQueuedSpinLockForDpc(lock_ptr, first) };
+    unsafe { super::exports::KeAcquireInStackQueuedSpinLockForDpc(lock_ptr, first) };
     let raised = irql::current();
     // SAFETY: `first` holds `lock_ptr`.
-    unsafe { KeReleaseInStackQueuedSpinLockForDpc(first) };
+    unsafe { super::exports::KeReleaseInStackQueuedSpinLockForDpc(first) };
     if raised != irql::DISPATCH_LEVEL
         || irql::current() != level
         || lock.load(Ordering::Relaxed) != 0
@@ -545,7 +297,7 @@ pub(crate) fn queued_test() -> Result<u32, &'static str> {
     // A waiter, as another processor would leave it: at the tail,
     // marked waiting, and linked behind the holder.
     // SAFETY: `lock_ptr` and `first` point to live stack storage owned by this test.
-    unsafe { KeAcquireInStackQueuedSpinLockAtDpcLevel(lock_ptr, first) };
+    unsafe { super::exports::KeAcquireInStackQueuedSpinLockAtDpcLevel(lock_ptr, first) };
     let queue = second
         .wrapping_byte_add(core::mem::offset_of!(KLOCK_QUEUE_HANDLE, LockQueue))
         .cast::<KSPIN_LOCK_QUEUE>();
@@ -569,18 +321,18 @@ pub(crate) fn queued_test() -> Result<u32, &'static str> {
     // SAFETY: `first` is live stack storage owned by this test.
     unsafe { first_next_slot.write(queue) };
     // SAFETY: `first` holds `lock_ptr` and has `second` linked behind it.
-    unsafe { KeReleaseInStackQueuedSpinLockFromDpcLevel(first) };
+    unsafe { super::exports::KeReleaseInStackQueuedSpinLockFromDpcLevel(first) };
     // SAFETY: `second` is live stack storage; `first`'s release cleared `QUEUE_WAIT`.
     let handed_lock = unsafe { queue_lock_slot.read() };
     if handed_lock != lock_ptr || lock.load(Ordering::Relaxed) != queue.addr() {
         return Err("releasing a queued spin lock did not hand it to the waiter behind");
     }
     // SAFETY: `second` now holds `lock_ptr`.
-    unsafe { KeReleaseInStackQueuedSpinLockFromDpcLevel(second) };
+    unsafe { super::exports::KeReleaseInStackQueuedSpinLockFromDpcLevel(second) };
     if lock.load(Ordering::Relaxed) != 0 || irql::current() != level {
         return Err("the last holder's release did not free a queued spin lock");
     }
-    if KeGetEffectiveIrql() != level {
+    if super::exports::KeGetEffectiveIrql() != level {
         return Err("KeGetEffectiveIrql is not the IRQL");
     }
     Ok(2)

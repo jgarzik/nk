@@ -231,7 +231,7 @@ unsafe fn send(
             .next_location()
             .unwrap()
             .or_flags(SL_OVERRIDE_VERIFY_VOLUME);
-        if crate::io::irp::IofCallDriver(top, request) == STATUS_PENDING {
+        if crate::io::exports::IofCallDriver(top, request) == STATUS_PENDING {
             crate::kcore::wait::wait(Some(done.cast()), None);
         }
         (
@@ -262,7 +262,7 @@ unsafe fn partition_info(
             Status: STATUS_PENDING,
             Information: 0,
         };
-        let request = crate::io::build::IoBuildDeviceIoControlRequest(
+        let request = crate::io::exports::IoBuildDeviceIoControlRequest(
             IOCTL_DISK_GET_PARTITION_INFO_EX,
             top,
             core::ptr::null_mut(),
@@ -321,7 +321,7 @@ fn with_volume(
     // SAFETY: the look-up's reference keeps the device; the top of its
     // stack is referenced for the requests and given back after.
     unsafe {
-        let top = crate::io::device::IoGetAttachedDeviceReference(body.cast());
+        let top = crate::io::exports::IoGetAttachedDeviceReference(body.cast());
         let top = crate::object::object::ObRef::adopt(top.cast());
         f(top.cast())
     }

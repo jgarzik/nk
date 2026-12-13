@@ -132,7 +132,7 @@ pub fn as_bytes_slice_mut<T: Pod>(slice: &mut [T]) -> &mut [u8] {
 /// Pure parsers and validators in `lib/` accept `&impl ByteSource` so host
 /// unit tests pass plain `&[u8]` while kernel shims pass `ForeignSlice<'_, u8>`
 /// over driver-, user-, or firmware-visible memory without ever forming `&[u8]`
-/// references into foreign buffers (`doc/UNSAFE.md`, Rule 5). Under fat LTO
+/// references into foreign buffers (`doc/BOUNDARIES.md`, Rule 4). Under fat LTO
 /// this monomorphizes with zero allocation and zero virtual dispatch overhead.
 pub trait ByteSource {
     /// Total length in bytes.
@@ -878,6 +878,25 @@ impl_pod_struct!(nk_ntabi::seh::x64::CONTEXT {
     LastBranchFromRip: u64,
     LastExceptionToRip: u64,
     LastExceptionFromRip: u64,
+});
+
+impl_pod_struct!(nk_ntabi::seh::x64::XSTATE_FEATURE {
+    Offset: u32,
+    Size: u32,
+});
+
+impl_pod_struct!(nk_ntabi::seh::x64::XSTATE_CONFIGURATION {
+    EnabledFeatures: u64,
+    EnabledVolatileFeatures: u64,
+    Size: u32,
+    ControlFlags: u32,
+    Features: [nk_ntabi::seh::x64::XSTATE_FEATURE; 64],
+    EnabledSupervisorFeatures: u64,
+    AlignedFeatures: u64,
+    AllFeatureSize: u32,
+    AllFeatures: [u32; 64],
+    _pad_user_visible: u32,
+    EnabledUserVisibleSupervisorFeatures: u64,
 });
 
 impl_pod_struct!(nk_ntabi::seh::arm64::NEON128 {

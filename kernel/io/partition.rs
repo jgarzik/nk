@@ -7,30 +7,28 @@
 use super::device::{DevPtr, IoMethod};
 use super::irp::{FreshIrp, SyncSendOpts};
 use super::mdl::IoLockedMdl;
-use crate::memory::pool;
-use crate::syscall::capture::PreviousMode;
+pub(super) use crate::syscall::capture::PreviousMode;
 use alloc::boxed::Box;
-use alloc::vec;
-use core::ffi::c_void;
-use nk_disk::partition::{
-    build_gpt_layout_ex, build_mbr_layout_ex_with_reader, is_protective_mbr, parse_gpt_header,
-};
+pub(super) use core::ffi::c_void;
 use nk_ntabi::io::{
-    DEVICE_OBJECT, IO_WRITE_ACCESS, IRP_BUFFERED_IO, IRP_DEALLOCATE_BUFFER, IRP_INPUT_OPERATION,
-    IRP_MJ_READ, IRP_PRIORITY_HINT_NORMAL, rw_parameters,
+    IO_WRITE_ACCESS, IRP_BUFFERED_IO, IRP_DEALLOCATE_BUFFER, IRP_INPUT_OPERATION, IRP_MJ_READ,
+    IRP_PRIORITY_HINT_NORMAL, rw_parameters,
 };
 use nk_ntabi::status::{
-    NTSTATUS, STATUS_INSUFFICIENT_RESOURCES, STATUS_INVALID_PARAMETER, STATUS_PENDING,
-    STATUS_SUCCESS, STATUS_UNSUCCESSFUL, nt_success,
+    NTSTATUS, STATUS_INSUFFICIENT_RESOURCES, STATUS_INVALID_PARAMETER, STATUS_PENDING, nt_success,
 };
 
 const IOCTL_DISK_GET_DRIVE_GEOMETRY: u32 = 0x0007_0000;
-const TAG_PARTITION: u32 = u32::from_le_bytes(*b"IoPt");
+pub(super) const TAG_PARTITION: u32 = u32::from_le_bytes(*b"IoPt");
 
 /// Read `buf.len()` bytes at `byte_offset` from `dev` via a synchronous
 /// `IRP_MJ_READ` request backed by pool/heap buffers (zero stack-pinned wait
 /// state or I/O buffers across `call_driver`).
-fn read_sectors(dev: &DevPtr<'_>, byte_offset: u64, buf: &mut [u8]) -> Result<(), NTSTATUS> {
+pub(super) fn read_sectors(
+    dev: &DevPtr<'_>,
+    byte_offset: u64,
+    buf: &mut [u8],
+) -> Result<(), NTSTATUS> {
     let Ok(len32) = u32::try_from(buf.len()) else {
         return Err(STATUS_INVALID_PARAMETER);
     };
@@ -132,7 +130,7 @@ fn read_sectors(dev: &DevPtr<'_>, byte_offset: u64, buf: &mut [u8]) -> Result<()
 
 /// Query the disk's sector size via `IOCTL_DISK_GET_DRIVE_GEOMETRY`, falling
 /// back to 512 bytes if the device does not answer.
-fn query_sector_size(dev: &DevPtr<'_>) -> u64 {
+pub(super) fn query_sector_size(dev: &DevPtr<'_>) -> u64 {
     let (status, info, geom) =
         super::stack::ioctl_to_device(dev, false, IOCTL_DISK_GET_DRIVE_GEOMETRY, &[], 24);
     if nt_success(status) && info >= 24 && geom.len() >= 24 {
@@ -142,82 +140,4 @@ fn query_sector_size(dev: &DevPtr<'_>) -> u64 {
         }
     }
     512
-}
-
-/// [`IoReadPartitionTableEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-ioreadpartitiontableex):
-/// read the MBR or GPT partition table of `device_object` and allocate a
-/// `DRIVE_LAYOUT_INFORMATION_EX` structure in pool (`ExFreePool`-freed by the
-/// caller).
-///
-/// # Safety
-/// `device_object` is null or a live `DEVICE_OBJECT`; `partition_buffer` is
-/// null or writable.
-pub(crate) unsafe extern "C" fn IoReadPartitionTableEx(
-    device_object: *mut DEVICE_OBJECT,
-    partition_buffer: *mut *mut c_void,
-) -> NTSTATUS {
-    if device_object.is_null() || partition_buffer.is_null() {
-        return STATUS_INVALID_PARAMETER;
-    }
-    // SAFETY: checked non-null.
-    unsafe { partition_buffer.write_unaligned(core::ptr::null_mut()) };
-    // SAFETY: `device_object` is a live `DEVICE_OBJECT` per contract.
-    let dev = unsafe { DevPtr::from_raw(device_object) };
-
-    let bps = query_sector_size(&dev);
-    let bps_usize = crate::rt::usize_from_u64(bps);
-    let mut mbr = vec![0u8; bps_usize];
-    if let Err(st) = read_sectors(&dev, 0, &mut mbr) {
-        return st;
-    }
-
-    let read_mbr = || {
-        build_mbr_layout_ex_with_reader(&mbr, bps, |lba| {
-            let off = lba.checked_mul(bps)?;
-            let mut sec = vec![0u8; bps_usize];
-            read_sectors(&dev, off, &mut sec).ok()?;
-            Some(sec)
-        })
-    };
-
-    let layout = if is_protective_mbr(&mbr) {
-        let mut gpt_hdr = vec![0u8; bps_usize];
-        if let Err(st) = read_sectors(&dev, bps, &mut gpt_hdr) {
-            return st;
-        }
-        if let Some((entry_lba, num_entries, entry_size)) = parse_gpt_header(&gpt_hdr) {
-            let Some(table_off) = entry_lba.checked_mul(bps) else {
-                return STATUS_UNSUCCESSFUL;
-            };
-            let raw_len = (num_entries as usize)
-                .saturating_mul(entry_size as usize)
-                .min(256 * 1024);
-            let read_len = raw_len.next_multiple_of(bps_usize);
-            let mut table = vec![0u8; read_len];
-            let res = read_sectors(&dev, table_off, &mut table);
-            if let Err(st) = res {
-                return st;
-            }
-            match build_gpt_layout_ex(&gpt_hdr, &table, bps) {
-                Some(v) => v,
-                None => return STATUS_UNSUCCESSFUL,
-            }
-        } else {
-            read_mbr()
-        }
-    } else {
-        read_mbr()
-    };
-
-    // Pool allocation freed by the caller with `ExFreePool`.
-    let Ok(mut block) =
-        pool::PoolBlock::try_alloc_with_tag(0 /* NonPagedPool */, layout.len(), TAG_PARTITION)
-    else {
-        return STATUS_INSUFFICIENT_RESOURCES;
-    };
-    // SAFETY: `block` is freshly allocated for `layout.len()` bytes and does not overlap `layout`.
-    unsafe { core::ptr::copy_nonoverlapping(layout.as_ptr(), block.as_mut_ptr(), layout.len()) };
-    // SAFETY: `partition_buffer` is validated non-null and writable per the caller's contract.
-    unsafe { partition_buffer.write_unaligned(block.into_raw().cast()) };
-    STATUS_SUCCESS
 }

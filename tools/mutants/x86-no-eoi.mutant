@@ -4,5 +4,5 @@ scenario: x86_64
 # Without EOI, APIC interrupts stall during SMP boot and trigger an IPI timeout bugcheck.
 fails: scenario
 file: kernel/arch/x86_64/apic.rs
-replace:     interrupt::dispatch(vector, irql_of_vector(vector), || write(REG_EOI, 0));
+replace:     interrupt::dispatch(vector, irql_of_vector(vector), || write::<REG_EOI>(0));
 with:     interrupt::dispatch(vector, irql_of_vector(vector), || ());

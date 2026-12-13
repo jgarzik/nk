@@ -94,7 +94,7 @@ fn run(r: &mut Report, _info: &BootInfo) {
 mod x64 {
     use super::super::nkfs;
     use crate::arch;
-    use crate::io::{device, irp, mdl};
+    use crate::io::{irp, mdl};
     use crate::kcore::{thread, wait};
     use crate::memory;
     use crate::object::{handle, object};
@@ -384,7 +384,7 @@ mod x64 {
         unsafe {
             (*irp_ptr).IoStatus.Status = STATUS_SUCCESS;
             (*irp_ptr).IoStatus.Information = 0;
-            irp::IofCompleteRequest(irp_ptr, 0);
+            crate::io::exports::IofCompleteRequest(irp_ptr, 0);
         }
         STATUS_SUCCESS
     }
@@ -405,7 +405,7 @@ mod x64 {
             }
             (*irp_ptr).IoStatus.Status = STATUS_SUCCESS;
             (*irp_ptr).IoStatus.Information = len as usize;
-            irp::IofCompleteRequest(irp_ptr, 0);
+            crate::io::exports::IofCompleteRequest(irp_ptr, 0);
         }
         STATUS_SUCCESS
     }
@@ -426,13 +426,13 @@ mod x64 {
             // SAFETY: freeing whichever IRPs succeeded.
             unsafe {
                 if !i1.is_null() {
-                    irp::IoFreeIrp(i1);
+                    crate::io::exports::IoFreeIrp(i1);
                 }
                 if !i2.is_null() {
-                    irp::IoFreeIrp(i2);
+                    crate::io::exports::IoFreeIrp(i2);
                 }
                 if !i3.is_null() {
-                    irp::IoFreeIrp(i3);
+                    crate::io::exports::IoFreeIrp(i3);
                 }
             }
             return Err("irp::alloc failed");
@@ -465,9 +465,9 @@ mod x64 {
             if !b3.is_null() {
                 memory::pool::free(b3).ok();
             }
-            irp::IoFreeIrp(i1);
-            irp::IoFreeIrp(i2);
-            irp::IoFreeIrp(i3);
+            crate::io::exports::IoFreeIrp(i1);
+            crate::io::exports::IoFreeIrp(i2);
+            crate::io::exports::IoFreeIrp(i3);
         }
         if !ok_budget || irp::system_buffer_bytes_in_flight() != 0 {
             return Err("aggregate system buffer budget cap or release accounting failed");
@@ -502,8 +502,15 @@ mod x64 {
             }
             (*drv).MajorFunction[IRP_MJ_READ as usize] = crate::kcore::seh::DriverFn::some(msg_rw);
             (*drv).MajorFunction[IRP_MJ_WRITE as usize] = crate::kcore::seh::DriverFn::some(msg_rw);
-            if device::IoCreateDevice(drv, 0, &raw const dev_name_us, 0x22, 0, 0, &raw mut dev)
-                != STATUS_SUCCESS
+            if crate::io::exports::IoCreateDevice(
+                drv,
+                0,
+                &raw const dev_name_us,
+                0x22,
+                0,
+                0,
+                &raw mut dev,
+            ) != STATUS_SUCCESS
             {
                 memory::pool::free(drv.cast()).ok();
                 return Err("failed to create test device");
@@ -910,7 +917,7 @@ mod x64 {
                 let mut obj_out = core::ptr::null_mut();
                 // SAFETY: valid kernel pointers.
                 let st = unsafe {
-                    crate::object::ObReferenceObjectByName(
+                    crate::object::exports::ObReferenceObjectByName(
                         &raw const dev_us,
                         0x40,
                         core::ptr::null_mut(),
@@ -947,7 +954,7 @@ mod x64 {
                 let mut h_out = core::ptr::null_mut();
                 // SAFETY: valid kernel pointers.
                 let st = unsafe {
-                    crate::object::ObOpenObjectByName(
+                    crate::object::exports::ObOpenObjectByName(
                         &raw const oa_k,
                         &raw const crate::object::object::FILE_TYPE,
                         KERNEL_MODE,
@@ -989,7 +996,7 @@ mod x64 {
                     st_ioc_user,
                     st_ioc_nocheck,
                 ) = unsafe {
-                    let st_sd = crate::object::object::ObCreateObject(
+                    let st_sd = crate::object::exports::ObCreateObject(
                         USER_MODE,
                         &raw const crate::object::object::EVENT_TYPE,
                         bad_sd_oa,
@@ -1009,21 +1016,21 @@ mod x64 {
                     let prev = crate::kcore::thread::set_previous_mode(
                         crate::syscall::capture::PreviousMode::User,
                     );
-                    let st_u = crate::process::create::PsCaptureUserProcessParameters(
+                    let st_u = crate::process::exports::PsCaptureUserProcessParameters(
                         &raw mut out_u,
                         (&raw const kparams).cast(),
                     );
                     crate::kcore::thread::set_previous_mode(prev);
                     if !out_u.is_null() {
-                        crate::memory::pool::ExFreePoolWithTag(out_u, 0);
+                        crate::memory::exports::ExFreePoolWithTag(out_u, 0);
                     }
                     let mut out_k: *mut c_void = core::ptr::null_mut();
-                    let st_k = crate::process::create::PsCaptureUserProcessParameters(
+                    let st_k = crate::process::exports::PsCaptureUserProcessParameters(
                         &raw mut out_k,
                         (&raw const kparams).cast(),
                     );
                     if !out_k.is_null() {
-                        crate::memory::pool::ExFreePoolWithTag(out_k, 0);
+                        crate::memory::exports::ExFreePoolWithTag(out_k, 0);
                     }
                     let null_utf16: [u16; 12] = [
                         u16::from(b'\\'),
@@ -1061,7 +1068,7 @@ mod x64 {
                     let prev2 = crate::kcore::thread::set_previous_mode(
                         crate::syscall::capture::PreviousMode::User,
                     );
-                    let st_ioc_u = crate::io::zwfile::IoCreateFile(
+                    let st_ioc_u = crate::io::exports::IoCreateFile(
                         &raw mut h_u,
                         0x0010_0000, // SYNCHRONIZE
                         &raw const null_oa,
@@ -1085,7 +1092,7 @@ mod x64 {
                         Status: 0,
                         Information: 0,
                     };
-                    let st_ioc_nc = crate::io::zwfile::IoCreateFile(
+                    let st_ioc_nc = crate::io::exports::IoCreateFile(
                         &raw mut h_nc,
                         0x0010_0000, // SYNCHRONIZE
                         &raw const null_oa,
@@ -1112,7 +1119,7 @@ mod x64 {
                         Status: 0,
                         Information: 0,
                     };
-                    let st_ioc_ex = crate::io::zwfile::IoCreateFileEx(
+                    let st_ioc_ex = crate::io::exports::IoCreateFileEx(
                         &raw mut h_ex,
                         0x0010_0000, // SYNCHRONIZE
                         &raw const null_oa,
@@ -1187,7 +1194,7 @@ mod x64 {
                         crate::kcore::EventKind::Notification,
                         false,
                     );
-                    crate::io::build::IoBuildDeviceIoControlRequest(
+                    crate::io::exports::IoBuildDeviceIoControlRequest(
                         0x0022_2000, // METHOD_BUFFERED
                         dev,
                         core::ptr::null_mut(),
@@ -1247,20 +1254,20 @@ mod x64 {
                                 u16::from(b'l'),
                                 u16::from(b'l'),
                             ];
-                            let _ = crate::io::file::IoReplaceFileObjectName(
+                            let _ = crate::io::exports::IoReplaceFileObjectName(
                                 (*loc).FileObject,
                                 target.as_ptr(),
                                 (target.len() * 2) as u16,
                             );
                             (*req).IoStatus.Status = STATUS_REPARSE;
                             (*req).IoStatus.Information = 0;
-                            irp::IofCompleteRequest(req, 0);
+                            crate::io::exports::IofCompleteRequest(req, 0);
                             return STATUS_REPARSE;
                         }
                         REPARSE_CLEANUP_OR_CLOSE.fetch_add(1, Ordering::AcqRel);
                         (*req).IoStatus.Status = STATUS_SUCCESS;
                         (*req).IoStatus.Information = 0;
-                        irp::IofCompleteRequest(req, 0);
+                        crate::io::exports::IofCompleteRequest(req, 0);
                         STATUS_SUCCESS
                     }
                 }
@@ -1288,7 +1295,15 @@ mod x64 {
                 let mut rdev = core::ptr::null_mut();
                 // SAFETY: live driver object and name.
                 let st_rdev = unsafe {
-                    device::IoCreateDevice(rdrv, 0, &raw const rus, 0x22, 0, 0, &raw mut rdev)
+                    crate::io::exports::IoCreateDevice(
+                        rdrv,
+                        0,
+                        &raw const rus,
+                        0x22,
+                        0,
+                        0,
+                        &raw mut rdev,
+                    )
                 };
                 if st_rdev != STATUS_SUCCESS || rdev.is_null() {
                     // SAFETY: pool block is uniquely owned and no longer referenced.
@@ -1312,7 +1327,7 @@ mod x64 {
                     Err(_) => false,
                 };
                 // SAFETY: no handles remain on `rdev`.
-                unsafe { device::IoDeleteDevice(rdev) };
+                unsafe { crate::io::exports::IoDeleteDevice(rdev) };
                 // SAFETY: pool block is uniquely owned and no longer referenced.
                 unsafe { memory::pool::free(rdrv.cast()) }.ok();
                 if !reparse_ok {
@@ -1455,7 +1470,7 @@ mod x64 {
             {
                 // SAFETY: testing null rejection and non-System process pointer.
                 unsafe {
-                    if crate::process::process::PsChargeProcessPagedPoolQuota(
+                    if crate::process::exports::PsChargeProcessPagedPoolQuota(
                         core::ptr::null_mut(),
                         4096,
                     ) != STATUS_INVALID_PARAMETER
@@ -1465,12 +1480,12 @@ mod x64 {
                     let fake_non_sys = core::ptr::without_provenance_mut::<
                         crate::process::process::Process,
                     >(0x1000);
-                    if crate::process::process::PsChargeProcessPagedPoolQuota(fake_non_sys, 4096)
+                    if crate::process::exports::PsChargeProcessPagedPoolQuota(fake_non_sys, 4096)
                         != STATUS_SUCCESS
                     {
                         return Err("PsChargeProcessPagedPoolQuota failed for non-System process");
                     }
-                    crate::process::process::PsReturnProcessPagedPoolQuota(fake_non_sys, 4096);
+                    crate::process::exports::PsReturnProcessPagedPoolQuota(fake_non_sys, 4096);
                 }
             }
             // (b) `NtSetThreadExecutionState` is per-thread, not process/system global.
@@ -1523,7 +1538,7 @@ mod x64 {
                 let mut vsz = 0usize;
                 // SAFETY: System process is a live `PROCESS_TYPE` object, not a `SECTION_TYPE`.
                 let st_bad_sec = unsafe {
-                    crate::memory::view::MmMapViewOfSection(
+                    crate::memory::exports::MmMapViewOfSection(
                         crate::process::process::system().cast(),
                         crate::process::process::system().cast(),
                         &raw mut base,
@@ -1549,7 +1564,7 @@ mod x64 {
 
         // SAFETY: all handles on `dev` are closed; tear down device & driver.
         unsafe {
-            device::IoDeleteDevice(dev);
+            crate::io::exports::IoDeleteDevice(dev);
         }
         // SAFETY: pool block is uniquely owned and no longer referenced.
         unsafe { memory::pool::free(drv.cast()) }.ok();
@@ -2243,7 +2258,7 @@ nk_harden_ss_end:
 
             // SAFETY: valid user VA and length.
             let m = unsafe {
-                mdl::IoAllocateMdl(
+                crate::io::exports::IoAllocateMdl(
                     va.cast(),
                     memory::PAGE_SIZE as u32,
                     0,
@@ -2265,7 +2280,7 @@ nk_harden_ss_end:
             .is_err()
             {
                 // SAFETY: `m` is unlocked.
-                unsafe { mdl::IoFreeMdl(m) };
+                unsafe { crate::io::exports::IoFreeMdl(m) };
                 return Err("probe_and_lock(user page) failed");
             }
             // SAFETY: `m` is locked; first PFN follows the MDL header.
@@ -2287,8 +2302,8 @@ nk_harden_ss_end:
             if st_free != STATUS_SUCCESS {
                 // SAFETY: unlocking & freeing MDL on error.
                 unsafe {
-                    mdl::MmUnlockPages(m);
-                    mdl::IoFreeMdl(m);
+                    crate::io::exports::MmUnlockPages(m);
+                    crate::io::exports::IoFreeMdl(m);
                 }
                 return Err("ZwFreeVirtualMemory(MEM_RELEASE) failed");
             }
@@ -2301,8 +2316,8 @@ nk_harden_ss_end:
 
             // SAFETY: unlocking & freeing MDL drops final ref and frees frame.
             unsafe {
-                mdl::MmUnlockPages(m);
-                mdl::IoFreeMdl(m);
+                crate::io::exports::MmUnlockPages(m);
+                crate::io::exports::IoFreeMdl(m);
             }
             let (loc_after_unlock, _, _) = memory::pfn::state(pa);
 
@@ -2494,7 +2509,7 @@ nk_harden_ss_end:
             let p = core::ptr::with_exposed_provenance_mut::<u8>(RACE_PROC.load(Ordering::Acquire));
             let mut apc = MaybeUninit::<KAPC_STATE>::zeroed();
             // SAFETY: `p` is kept alive by parent until we exit.
-            unsafe { process::KeStackAttachProcess(p.cast(), apc.as_mut_ptr()) };
+            unsafe { crate::process::exports::KeStackAttachProcess(p.cast(), apc.as_mut_ptr()) };
             let mut byte = [0u8; 1];
             while !RACE_DONE.load(Ordering::Acquire) {
                 let b = RACE_BASE.load(Ordering::Acquire);
@@ -2509,7 +2524,7 @@ nk_harden_ss_end:
                 thread::yield_now();
             }
             // SAFETY: matches `KeStackAttachProcess`.
-            unsafe { process::KeUnstackDetachProcess(apc.as_mut_ptr()) };
+            unsafe { crate::process::exports::KeUnstackDetachProcess(apc.as_mut_ptr()) };
         }
 
         let worker =
@@ -2517,7 +2532,7 @@ nk_harden_ss_end:
 
         let mut apc = MaybeUninit::<KAPC_STATE>::zeroed();
         // SAFETY: `proc` is kept alive by `proc_ref`.
-        unsafe { process::KeStackAttachProcess(proc.cast(), apc.as_mut_ptr()) };
+        unsafe { crate::process::exports::KeStackAttachProcess(proc.cast(), apc.as_mut_ptr()) };
         let race_res = (|| -> Result<(), &'static str> {
             let mut fh = nk_ntabi::ob::Handle::NULL;
             let mut iosb = IO_STATUS_BLOCK {
@@ -2604,7 +2619,7 @@ nk_harden_ss_end:
             Ok(())
         })();
         // SAFETY: matches `KeStackAttachProcess`.
-        unsafe { process::KeUnstackDetachProcess(apc.as_mut_ptr()) };
+        unsafe { crate::process::exports::KeUnstackDetachProcess(apc.as_mut_ptr()) };
 
         RACE_DONE.store(true, Ordering::Release);
         // SAFETY: waiting for `worker` to finish before dropping `proc_ref` and `vol`.
@@ -2762,7 +2777,7 @@ nk_harden_ss_end:
         let mut h_inh3 = 0u64;
         let mut apc = MaybeUninit::<KAPC_STATE>::zeroed();
         // SAFETY: attaching to `parent`.
-        unsafe { process::KeStackAttachProcess(parent.cast(), apc.as_mut_ptr()) };
+        unsafe { crate::process::exports::KeStackAttachProcess(parent.cast(), apc.as_mut_ptr()) };
         let open_ev = |inherit: bool| -> Result<u64, &'static str> {
             let body = object::create(&object::EVENT_TYPE, size_of::<nk_ntabi::ke::KEVENT>())
                 .ok_or("OOM event")?;
@@ -2793,14 +2808,14 @@ nk_harden_ss_end:
             Ok(())
         })();
         // SAFETY: detaching from `parent`.
-        unsafe { process::KeUnstackDetachProcess(apc.as_mut_ptr()) };
+        unsafe { crate::process::exports::KeUnstackDetachProcess(apc.as_mut_ptr()) };
         setup_parent?;
 
         let child_ref = process::create_minimal(b"h-chd.exe", &parent_ref, true)
             .map_err(|_| "failed to create inheriting child process")?;
         let child = child_ref.as_ptr();
         // SAFETY: attaching to `child` to verify exact slot values!
-        unsafe { process::KeStackAttachProcess(child, apc.as_mut_ptr()) };
+        unsafe { crate::process::exports::KeStackAttachProcess(child, apc.as_mut_ptr()) };
         let child_ok = (|| -> Result<(), &'static str> {
             if handle::reference(h_non0, Some(&object::EVENT_TYPE)).is_ok()
                 || handle::reference(h_non2, Some(&object::EVENT_TYPE)).is_ok()
@@ -2815,7 +2830,7 @@ nk_harden_ss_end:
             Ok(())
         })();
         // SAFETY: detaching from `child`.
-        unsafe { process::KeUnstackDetachProcess(apc.as_mut_ptr()) };
+        unsafe { crate::process::exports::KeUnstackDetachProcess(apc.as_mut_ptr()) };
         child_ok?;
 
         // 10b. Cut #4: multi-thread `NtTerminateProcess(NULL)` wakes & exits
@@ -2859,10 +2874,10 @@ nk_harden_ss_end:
 
         // Call `NtTerminateProcess(NULL, 0x1234)` while attached to `child`.
         // SAFETY: attaching to `child`.
-        unsafe { process::KeStackAttachProcess(child.cast(), apc.as_mut_ptr()) };
+        unsafe { crate::process::exports::KeStackAttachProcess(child.cast(), apc.as_mut_ptr()) };
         let st_null = crate::syscall::nt::NtTerminateProcess(nk_ntabi::ob::Handle::NULL, 0x1234);
         // SAFETY: detaching from `child`.
-        unsafe { process::KeUnstackDetachProcess(apc.as_mut_ptr()) };
+        unsafe { crate::process::exports::KeUnstackDetachProcess(apc.as_mut_ptr()) };
 
         // Sibling MUST already be terminated with exit status 0x1234!
         let zero_timeout: i64 = 0;
@@ -2938,7 +2953,7 @@ nk_harden_ss_end:
             EXIT_WATCH_PID.store(c2_pid, Ordering::Release);
             EXIT_CALLER_PROC.store(0, Ordering::Release);
             EXIT_THREAD_READY.store(false, Ordering::Release);
-            let reg_st = crate::process::notify::PsSetCreateProcessNotifyRoutine(
+            let reg_st = crate::process::exports::PsSetCreateProcessNotifyRoutine(
                 exit_ctx_notify as *const () as *mut c_void,
                 0,
             );
@@ -2948,7 +2963,7 @@ nk_harden_ss_end:
             }
             let _ = wait::wait(None, Some(-100_000));
             ps_user::mark_process_terminated(&child2_ref, 0x9999);
-            let _ = crate::process::notify::PsSetCreateProcessNotifyRoutine(
+            let _ = crate::process::exports::PsSetCreateProcessNotifyRoutine(
                 exit_ctx_notify as *const () as *mut c_void,
                 1,
             );
@@ -3490,10 +3505,10 @@ nk_harden_ss_end:
                 let cur_thr = crate::kcore::thread::CurrentThread::current().ptr();
                 // SAFETY: `cur_thr` and System primary token are live.
                 let st_imp_set = unsafe {
-                    let sys_tok = crate::process::process::PsReferencePrimaryToken(
+                    let sys_tok = crate::process::exports::PsReferencePrimaryToken(
                         crate::process::process::system().cast(),
                     );
-                    let st = crate::security::impersonate::PsImpersonateClient(
+                    let st = crate::security::exports::PsImpersonateClient(
                         cur_thr, sys_tok, 0, 0, 1, // SecurityIdentification
                     );
                     object::dereference(sys_tok.cast());
@@ -3529,7 +3544,7 @@ nk_harden_ss_end:
                         core::ptr::null(),
                     )
                 };
-                crate::security::impersonate::PsRevertToSelf();
+                crate::security::exports::PsRevertToSelf();
                 let mut imp_ok = false;
                 if st_conn == STATUS_SUCCESS {
                     let mut req_msg: PORT_MESSAGE =
@@ -3567,7 +3582,7 @@ nk_harden_ss_end:
                             ) {
                                 imp_ok = worn.level <= 1;
                             }
-                            crate::security::impersonate::PsRevertToSelf();
+                            crate::security::exports::PsRevertToSelf();
                         }
                     }
                     let _ = zw::ZwClose(cli_port);
@@ -4232,8 +4247,10 @@ nk_harden_ss_end:
             // SAFETY: `child_body` and `parent_proc` are live.
             let (child_tok, parent_tok) = unsafe {
                 (
-                    process::PsReferencePrimaryToken(child_body.cast()).cast::<u8>(),
-                    process::PsReferencePrimaryToken(parent_proc.cast()).cast::<u8>(),
+                    crate::process::exports::PsReferencePrimaryToken(child_body.cast())
+                        .cast::<u8>(),
+                    crate::process::exports::PsReferencePrimaryToken(parent_proc.cast())
+                        .cast::<u8>(),
                 )
             };
             // SAFETY: `child_tok` is live.
@@ -4639,7 +4656,7 @@ nk_harden_ss_end:
             let refs_before = unsafe { object::pointer_count(anon.cast()).load(Ordering::Acquire) };
             // SAFETY: current thread and `anon` are live.
             let st_imp = unsafe {
-                crate::security::impersonate::PsImpersonateClient(
+                crate::security::exports::PsImpersonateClient(
                     thread::CurrentThread::current().ptr().cast(),
                     anon.cast(),
                     0,
@@ -4681,7 +4698,7 @@ nk_harden_ss_end:
                     )
                 }
             });
-            crate::security::impersonate::PsRevertToSelf();
+            crate::security::exports::PsRevertToSelf();
             // SAFETY: `anon` is live.
             let refs_after = unsafe { object::pointer_count(anon.cast()).load(Ordering::Acquire) };
             if st_pm != STATUS_ACCESS_DENIED {
@@ -4850,7 +4867,7 @@ nk_harden_ss_end:
                     nk_ntabi::ob::Handle::CURRENT_PROCESS,
                 )
             });
-            let silo = crate::process::silo::PsGetCurrentSilo();
+            let silo = crate::process::exports::PsGetCurrentSilo();
             let _ = as_user_mode(|| crate::syscall::nt::NtClose(job_h));
             let _ = proc;
             if st_assign != STATUS_SUCCESS || !silo.is_null() {
@@ -5728,7 +5745,7 @@ nk_harden_ss_end:
                     // SAFETY: kernel pointers would fault if probed as user; must fail with
                     // `STATUS_PRIVILEGE_NOT_HELD` before touching pointers.
                     unsafe {
-                        crate::hal::variables::NtQueryEnvironmentVariableInfoEx(
+                        crate::hal::exports::NtQueryEnvironmentVariableInfoEx(
                             1,
                             &raw mut total,
                             &raw mut left,
@@ -5739,7 +5756,7 @@ nk_harden_ss_end:
                 let st_genv = as_user_mode(|| {
                     // SAFETY: same as above.
                     unsafe {
-                        crate::hal::variables::NtGetEnvironmentVariableEx(
+                        crate::hal::exports::NtGetEnvironmentVariableEx(
                             name_u16.as_ptr(),
                             &raw const guid,
                             core::ptr::null_mut(),
@@ -5942,7 +5959,7 @@ nk_harden_ss_end:
                         // Creating a port while impersonating at `SecurityIdentification`
                         // must NOT adopt the impersonation token as the server port's
                         // identity for `RequiredServerSid` or `ServerSecurityRequirements`.
-                        let _ = crate::security::impersonate::PsImpersonateClient(
+                        let _ = crate::security::exports::PsImpersonateClient(
                             cur_thr,
                             anon_tok.as_ptr(),
                             0,
@@ -5954,7 +5971,7 @@ nk_harden_ss_end:
                             &raw const spoof_oa,
                             &raw const pattr,
                         );
-                        crate::security::impersonate::PsRevertToSelf();
+                        crate::security::exports::PsRevertToSelf();
                         let s4 = crate::syscall::nt::NtAlpcConnectPort(
                             &raw mut spoof_cli1,
                             &raw const spoof_us,
@@ -6775,7 +6792,7 @@ nk_harden_ss_end:
         let mut view_sz: usize = 0;
         // SAFETY: `sec_obj` pins the section object; kernel out-pointers.
         let st = unsafe {
-            memory::session::MmMapViewInSystemSpace(
+            memory::exports::MmMapViewInSystemSpace(
                 sec_obj.as_ptr().cast(),
                 &raw mut view_base,
                 &raw mut view_sz,
@@ -6802,7 +6819,7 @@ nk_harden_ss_end:
         let mdl_ok = {
             // SAFETY: valid mapped kernel address for one 4 KiB page.
             let mdl = unsafe {
-                crate::io::mdl::IoAllocateMdl(
+                crate::io::exports::IoAllocateMdl(
                     view_base,
                     memory::PAGE_SIZE as u32,
                     0,
@@ -6824,14 +6841,14 @@ nk_harden_ss_end:
                 };
                 if ok {
                     // SAFETY: `mdl` was just locked above.
-                    unsafe { crate::io::mdl::MmUnlockPages(mdl) };
+                    unsafe { crate::io::exports::MmUnlockPages(mdl) };
                 }
                 // SAFETY: `mdl` is unlocked and owned by us.
-                unsafe { crate::io::mdl::IoFreeMdl(mdl) };
+                unsafe { crate::io::exports::IoFreeMdl(mdl) };
                 ok
             }
         };
-        let unmap_st = memory::session::MmUnmapViewInSystemSpace(view_base);
+        let unmap_st = memory::exports::MmUnmapViewInSystemSpace(view_base);
         drop(sec_obj);
         let _ = crate::syscall::nt::NtClose(sec_h);
         if !matches!(f1, Some(Ok(()))) || !matches!(f2, Some(Ok(()))) {
@@ -7210,7 +7227,7 @@ nk_harden_ss_end:
                         let mut th: *mut crate::kcore::thread::Thread = core::ptr::null_mut();
                         // SAFETY: `tid` was just published into PspCidTable.
                         let ok = unsafe {
-                            if crate::process::cid::PsLookupThreadByThreadId(
+                            if crate::process::exports::PsLookupThreadByThreadId(
                                 core::ptr::without_provenance_mut(tid),
                                 &raw mut th,
                             ) != STATUS_SUCCESS
@@ -7235,11 +7252,13 @@ nk_harden_ss_end:
 
                     let empty_dacl_sd = nk_security::sddl::parse("O:SYG:SYD:P")
                         .map_err(|_| "SDDL parse failed for empty DACL")?;
-                    SD_NOTIFY_TARGET_PID
-                        .store(process::PsGetProcessId(proc).addr(), Ordering::Release);
+                    SD_NOTIFY_TARGET_PID.store(
+                        crate::process::exports::PsGetProcessId(proc).addr(),
+                        Ordering::Release,
+                    );
                     SD_NOTIFY_OBSERVED.store(0, Ordering::Release);
                     let cb_ptr = sd_check_thread_notify as *const () as *mut c_void;
-                    if crate::process::notify::PsSetCreateThreadNotifyRoutine(cb_ptr)
+                    if crate::process::exports::PsSetCreateThreadNotifyRoutine(cb_ptr)
                         != STATUS_SUCCESS
                     {
                         return Err("PsSetCreateThreadNotifyRoutine failed");
@@ -7266,7 +7285,7 @@ nk_harden_ss_end:
                         0,
                         core::ptr::null_mut(),
                     );
-                    let _ = crate::process::notify::PsRemoveCreateThreadNotifyRoutine(cb_ptr);
+                    let _ = crate::process::exports::PsRemoveCreateThreadNotifyRoutine(cb_ptr);
                     if !th_h.is_null() {
                         let _ = zw::ZwTerminateThread(th_h, STATUS_SUCCESS);
                         let _ = zw::ZwClose(th_h);

@@ -1,8 +1,9 @@
 //! Parts of Windows NK runs without, the debug message filter and the
 //! stack probe, through the routines drivers import.
 
-use crate::executive::{absent, vsl};
-use crate::rtl::print;
+use crate::executive::exports as absent;
+use crate::executive::exports as vsl;
+use crate::rtl::{exports as rtl_exports, print};
 use crate::test::{Group, Report};
 use core::sync::atomic::{AtomicU32, Ordering};
 use nk_bootinfo::BootInfo;
@@ -109,7 +110,7 @@ fn no_paging_file() -> Result<(), &'static str> {
     // SAFETY: `FILE_OBJECT` is a plain C ABI struct valid when zero-initialized.
     let file: nk_ntabi::io::FILE_OBJECT = unsafe { core::mem::zeroed() };
     // SAFETY: `file` is a valid `FILE_OBJECT`.
-    if unsafe { crate::fsrtl::FsRtlIsSystemPagingFile(&raw const file) } != 0 {
+    if unsafe { crate::fsrtl::exports::FsRtlIsSystemPagingFile(&raw const file) } != 0 {
         return Err("a file was taken for a paging file");
     }
     Ok(())
@@ -125,7 +126,7 @@ fn debug_filter() -> Result<(), &'static str> {
     {
         return Err("at boot the filter does not pass errors alone");
     }
-    if print::DbgSetDebugFilterState(COMPONENT, INFO, 1) != STATUS_SUCCESS
+    if rtl_exports::DbgSetDebugFilterState(COMPONENT, INFO, 1) != STATUS_SUCCESS
         || !print::debug_filter_passes(COMPONENT, INFO)
         || print::debug_filter_passes(COMPONENT + 1, INFO)
     {
@@ -134,13 +135,13 @@ fn debug_filter() -> Result<(), &'static str> {
     let arguments = [7u64];
     // SAFETY: formats that name one integer, which is passed.
     unsafe {
-        print::nk_variadic_DbgPrintEx(
+        rtl_exports::nk_variadic_DbgPrintEx(
             COMPONENT,
             INFO,
             c"filtered message %d\n".as_ptr().cast(),
             7u32,
         );
-        print::vDbgPrintExWithPrefix(
+        rtl_exports::vDbgPrintExWithPrefix(
             c"prefix: ".as_ptr().cast(),
             COMPONENT,
             INFO,
@@ -148,20 +149,20 @@ fn debug_filter() -> Result<(), &'static str> {
             arguments.as_ptr(),
         );
     }
-    if print::DbgSetDebugFilterState(COMPONENT, INFO, 0) != STATUS_SUCCESS
+    if rtl_exports::DbgSetDebugFilterState(COMPONENT, INFO, 0) != STATUS_SUCCESS
         || print::debug_filter_passes(COMPONENT, INFO)
     {
         return Err("a level turned off still passes");
     }
     // The mask of every component.
-    print::DbgSetDebugFilterState(u32::MAX, INFO, 1);
+    rtl_exports::DbgSetDebugFilterState(u32::MAX, INFO, 1);
     let all = print::debug_filter_passes(COMPONENT + 1, INFO);
-    print::DbgSetDebugFilterState(u32::MAX, INFO, 0);
+    rtl_exports::DbgSetDebugFilterState(u32::MAX, INFO, 0);
     if !all || print::debug_filter_passes(COMPONENT + 1, INFO) {
         return Err("the mask of every component was not turned on and off");
     }
     // No debugger takes a command: nothing happens.
-    print::DbgCommandString(c"name".as_ptr().cast(), c"command".as_ptr().cast());
+    rtl_exports::DbgCommandString(c"name".as_ptr().cast(), c"command".as_ptr().cast());
     Ok(())
 }
 
@@ -172,7 +173,7 @@ extern "C" fn power_handler() {
 static POWER_HANDLER_CALLS: AtomicU32 = AtomicU32::new(0);
 
 fn no_debugger() -> Result<(), &'static str> {
-    use crate::debug::debugger;
+    use crate::debug::exports as debugger;
     use crate::kcore::irql;
     // The debugger's lock is a real one.
     let before = irql::current();
@@ -386,7 +387,7 @@ fn sysinfo_with_input() -> Result<(), &'static str> {
 }
 
 fn etw_nobody_listens() -> Result<(), &'static str> {
-    use crate::tracing;
+    use crate::tracing::exports as tracing;
     use nk_ntabi::etw::{EVENT_DESCRIPTOR, GUID};
     use nk_ntabi::status::{STATUS_INVALID_HANDLE, STATUS_NOT_SUPPORTED};
     let provider = GUID {
@@ -466,7 +467,6 @@ fn etw_nobody_listens() -> Result<(), &'static str> {
 }
 
 fn no_notification_states() -> Result<(), &'static str> {
-    use crate::executive::wnf;
     use nk_ntabi::status::STATUS_OBJECT_NAME_NOT_FOUND;
     // A well-known name NK's registry does not list, and a temporary
     // one, which no registry lists.
@@ -487,7 +487,7 @@ fn no_notification_states() -> Result<(), &'static str> {
                 data.as_mut_ptr().cast(),
                 &raw mut size,
             ) != STATUS_OBJECT_NAME_NOT_FOUND
-                || wnf::ExSubscribeWnfStateChange(
+                || crate::executive::exports::ExSubscribeWnfStateChange(
                     &raw mut subscription,
                     &raw const name,
                     1,
@@ -504,7 +504,7 @@ fn no_notification_states() -> Result<(), &'static str> {
         return Err("something was written for a state that does not exist");
     }
     // SAFETY: null subscription is a documented no-op.
-    unsafe { wnf::ExUnsubscribeWnfStateChange(core::ptr::null_mut()) };
+    unsafe { crate::executive::exports::ExUnsubscribeWnfStateChange(core::ptr::null_mut()) };
     Ok(())
 }
 

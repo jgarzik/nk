@@ -1,7 +1,8 @@
 //! Tests of PCI configuration access, made as a driver makes it: through
 //! the bus-data exports.
 
-use crate::hal::pci::{self, Function, HalGetBusDataByOffset, HalSetBusDataByOffset};
+use crate::hal::exports::{HalGetBusDataByOffset, HalSetBusDataByOffset};
+use crate::hal::pci::{self, Function};
 use crate::test::{Group, Report};
 use nk_bootinfo::BootInfo;
 use nk_hal::pci::{PCI_CONFIGURATION, slot_number};

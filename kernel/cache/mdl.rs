@@ -11,15 +11,15 @@
 use super::flush::{flush_scm, set_dirty_in_mask};
 use super::vacb;
 use super::{MASTER, Scm, cached, io_status, or_raise, pcm_of};
-use crate::arch::seh::{Context, fourth_argument, stack_argument};
-use crate::io::mdl::{allocate_mdl, free_mdl, probe_and_lock, unlock_pages};
-use crate::kcore::seh::{self, Guard};
-use crate::memory::cache::{self, Resident};
+pub(super) use crate::arch::seh::{Context, fourth_argument, stack_argument};
+pub(super) use crate::io::mdl::{allocate_mdl, free_mdl, probe_and_lock, unlock_pages};
+pub(super) use crate::kcore::seh::{self, Guard};
+pub(super) use crate::memory::cache::{self, Resident};
 use core::cell::Cell;
 use nk_ntabi::cc::FO_WRITE_THROUGH;
 use nk_ntabi::io::{
-    FAST_IO_DISPATCH, FAST_IO_MDL_READ_COMPLETE, FAST_IO_MDL_WRITE_COMPLETE, FILE_OBJECT,
-    IO_READ_ACCESS, IO_STATUS_BLOCK, IO_WRITE_ACCESS, MDL, fast_io_offset,
+    FAST_IO_DISPATCH, FAST_IO_MDL_WRITE_COMPLETE, FILE_OBJECT, IO_READ_ACCESS, IO_STATUS_BLOCK,
+    IO_WRITE_ACCESS, MDL, fast_io_offset,
 };
 use nk_ntabi::status::*;
 
@@ -143,7 +143,7 @@ fn lock_range(
 ///
 /// # Safety
 /// `chain` is a chain of locked MDLs this module made.
-unsafe fn release_chain(mut chain: *mut MDL) {
+pub(super) unsafe fn release_chain(mut chain: *mut MDL) {
     while !chain.is_null() {
         // SAFETY: `chain` is a live locked MDL from this module; read `Next` before freeing.
         let next = unsafe { (*chain).Next };
@@ -245,7 +245,7 @@ pub(crate) unsafe fn mdl_read(
 ///
 /// # Safety
 /// `file` is an open file object.
-unsafe fn fast_io(file: *mut FILE_OBJECT, offset: usize) -> Option<(usize, usize)> {
+pub(super) unsafe fn fast_io(file: *mut FILE_OBJECT, offset: usize) -> Option<(usize, usize)> {
     // SAFETY: `file` is a live `FILE_OBJECT` from the caller.
     let device = unsafe { crate::io::file::related_device(file) };
     // SAFETY: `device` is the live `DEVICE_OBJECT` returned by `related_device`.
@@ -278,32 +278,6 @@ unsafe fn fast_io(file: *mut FILE_OBJECT, offset: usize) -> Option<(usize, usize
 pub(crate) unsafe fn mdl_read_complete2(chain: *mut MDL) {
     // SAFETY: `chain` came from `CcMdlRead`.
     unsafe { release_chain(chain) };
-}
-
-/// [`CcMdlReadComplete`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ccmdlreadcomplete):
-/// the caller is done with a read's pages: through the file system's
-/// `MdlReadComplete` if it has one, else directly.
-///
-/// # Safety
-/// `file` is the file object `chain` was read through.
-pub(crate) unsafe extern "C" fn CcMdlReadComplete(file: *mut FILE_OBJECT, chain: *mut MDL) {
-    // SAFETY: `file` is a live `FILE_OBJECT` from `CcMdlReadComplete`.
-    let fast = unsafe { fast_io(file, fast_io_offset(FAST_IO_MDL_READ_COMPLETE)) };
-    if let Some((routine, device)) = fast {
-        // SAFETY: `routine` is the file system's `MdlReadComplete` fast-I/O entry.
-        let handled = unsafe {
-            seh::call(
-                routine,
-                [file.addr(), chain.addr(), device, 0],
-                &Guard::Nothing,
-            )
-        };
-        if (handled & 0xff) != 0 {
-            return;
-        }
-    }
-    // SAFETY: `chain` came from `CcMdlRead`.
-    unsafe { mdl_read_complete2(chain) };
 }
 
 /// What `CcPrepareMdlWrite` is entered as: as `CcMdlRead`.
@@ -387,7 +361,7 @@ fn mark_modified(scm: &Scm, offset: u64, length: u32) {
 }
 
 /// One open count fewer, for a write completed or aborted.
-fn close_write(scm: &Scm) {
+pub(super) fn close_write(scm: &Scm) {
     let mut m = MASTER.lock();
     scm.open_count.update(&mut m, |c| c - 1);
 }
@@ -478,18 +452,4 @@ unsafe extern "C" fn nk_cc_mdl_write_complete(
     let r = unsafe { mdl_write_complete2(file, off, chain) };
     // SAFETY: `context` is the live caller frame from `nk_with_caller_context`.
     unsafe { or_raise(context, r) };
-}
-
-/// [`CcMdlWriteAbort`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ccmdlwriteabort):
-/// the caller gives a prepared write up: its pages are let go and
-/// nothing is marked dirty.
-///
-/// # Safety
-/// `chain` came from `CcPrepareMdlWrite` on `file`.
-pub(crate) unsafe extern "C" fn CcMdlWriteAbort(file: *mut FILE_OBJECT, chain: *mut MDL) {
-    // SAFETY: `file` is a live cached `FILE_OBJECT` from `CcMdlWriteAbort`.
-    let scm = unsafe { cached(file, "CcMdlWriteAbort") };
-    // SAFETY: `chain` came from `CcPrepareMdlWrite` on `file`.
-    unsafe { release_chain(chain) };
-    close_write(scm);
 }

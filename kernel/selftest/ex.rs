@@ -2,7 +2,6 @@
 //! driver calls them: through the exports, on memory of the caller's.
 
 use crate::executive::{lookaside, pushlock, resource, slist, timer, uuid};
-use crate::memory::pool;
 use crate::test::{Group, Report};
 use core::fmt::Display;
 use nk_bootinfo::BootInfo;
@@ -291,13 +290,13 @@ const RAISE_IF_ALLOCATION_FAILURE: u32 = 16;
 /// # Safety
 /// None: a body for `except::raises`.
 unsafe extern "C" fn with_quota(pool_type: usize) {
-    pool::ExAllocatePoolWithQuotaTag(pool_type as u32, TOO_MUCH, TAG);
+    crate::memory::exports::ExAllocatePoolWithQuotaTag(pool_type as u32, TOO_MUCH, TAG);
 }
 
 /// # Safety
 /// None: a body for `except::raises`.
 unsafe extern "C" fn with_tag(pool_type: usize) {
-    pool::ExAllocatePoolWithTag(pool_type as u32, TOO_MUCH, TAG);
+    crate::memory::exports::ExAllocatePoolWithTag(pool_type as u32, TOO_MUCH, TAG);
 }
 
 /// An allocation that cannot be made raises
@@ -311,9 +310,13 @@ fn pool_raise() -> Result<(), &'static str> {
         (PAGED | RAISE_IF_ALLOCATION_FAILURE) as usize,
         no_memory,
     )?;
-    if !pool::ExAllocatePoolWithQuotaTag(PAGED | QUOTA_FAIL_INSTEAD_OF_RAISE, TOO_MUCH, TAG)
-        .is_null()
-        || !pool::ExAllocatePoolWithTag(PAGED, TOO_MUCH, TAG).is_null()
+    if !crate::memory::exports::ExAllocatePoolWithQuotaTag(
+        PAGED | QUOTA_FAIL_INSTEAD_OF_RAISE,
+        TOO_MUCH,
+        TAG,
+    )
+    .is_null()
+        || !crate::memory::exports::ExAllocatePoolWithTag(PAGED, TOO_MUCH, TAG).is_null()
     {
         return Err("more memory than there is was allocated");
     }

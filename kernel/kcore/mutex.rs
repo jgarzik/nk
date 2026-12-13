@@ -21,10 +21,10 @@
 use super::object::{self, ObjectLock};
 use super::spinlock::{Rank, SpinLock};
 use super::{irql, thread, wait};
-use crate::arch;
-use crate::object::object::ObRef;
-use core::ffi::c_void;
-use core::sync::atomic::{AtomicI16, Ordering};
+pub(super) use crate::arch;
+pub(super) use crate::object::object::ObRef;
+pub(super) use core::ffi::c_void;
+pub(super) use core::sync::atomic::{AtomicI16, Ordering};
 use nk_ntabi::ke::{DISPATCHER_HEADER, FAST_MUTEX, KMUTANT, LIST_ENTRY, MUTANT_OBJECT};
 use nk_ntabi::pcr::APC_LEVEL;
 use nk_ntabi::thread::{KERNEL_APC_DISABLE, MUTANT_LIST_HEAD};
@@ -339,35 +339,6 @@ pub(crate) fn init_kernel_mutex(mutex: &mut core::mem::MaybeUninit<KMUTANT>) {
     unsafe { apc_disable_slot.write(1) };
 }
 
-/// [`KeInitializeMutex`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-keinitializemutex).
-///
-/// # Safety
-/// `mutex` points to writable storage for a `KMUTANT`.
-#[deprecated(note = "NT export shim; interior code must call `kcore::mutex::init_kernel_mutex`")]
-pub(crate) unsafe extern "C" fn KeInitializeMutex(mutex: *mut KMUTANT, _level: u32) {
-    // SAFETY: per the contract.
-    init_kernel_mutex(unsafe { &mut *mutex.cast::<core::mem::MaybeUninit<KMUTANT>>() });
-}
-
-/// [`KeReleaseMutex`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kereleasemutex).
-/// Returns the signal state before. A release by a thread that does not
-/// own the mutex raises `STATUS_MUTANT_NOT_OWNED` on Windows; NK has no
-/// exceptions to raise yet, and an unhandled one stops Windows too.
-///
-/// # Safety
-/// `mutex` is a live, initialised `KMUTANT`.
-#[deprecated(note = "NT export shim; interior code must call `kcore::mutex::try_release_mutant`")]
-pub(crate) unsafe extern "C" fn KeReleaseMutex(mutex: *mut KMUTANT, _wait: u8) -> i32 {
-    // SAFETY: per the contract.
-    match unsafe { try_release_mutant(mutex) } {
-        Ok(previous) => previous,
-        Err(_) => crate::debug::bugcheck(format_args!(
-            "0x0000001E KMODE_EXCEPTION_NOT_HANDLED: STATUS_MUTANT_NOT_OWNED \
-             (a mutex released by a thread that does not own it)"
-        )),
-    }
-}
-
 /// Initialize a user-mode `KMUTANT` (`KeInitializeMutant`: `ApcDisable = 0`),
 /// optionally acquiring it immediately for the current thread if `initial_owner`
 /// is true.
@@ -444,15 +415,6 @@ pub(crate) unsafe fn try_release_mutant(
         super::apc::kernel_disable_raised(released);
     }
     Ok(previous)
-}
-
-/// [`KeReadStateMutex`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kereadstatemutex).
-///
-/// # Safety
-/// `mutex` is a live, initialised `KMUTANT`.
-pub(crate) unsafe extern "C" fn KeReadStateMutex(mutex: *mut KMUTANT) -> i32 {
-    // SAFETY: per the contract.
-    unsafe { object::read_signal(mutex.cast()) }
 }
 
 /// Enter a kernel critical region, disabling normal kernel APCs on the
@@ -708,108 +670,6 @@ pub(crate) fn init_fast_mutex(mutex: &mut core::mem::MaybeUninit<FAST_MUTEX>) {
     unsafe { old_irql_slot.write(0) };
 }
 
-/// [`ExAcquireFastMutexUnsafe`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exacquirefastmutexunsafe):
-/// take the mutex without touching the IRQL. The caller is at
-/// `APC_LEVEL` or in a critical region.
-///
-/// # Safety
-/// `mutex` is a live `FAST_MUTEX` initialised by `ExInitializeFastMutex`.
-#[deprecated(
-    note = "NT export shim; interior code must call `FastMutexUnsafeGuard::acquire` or `acquire_fast_mutex`"
-)]
-pub(crate) unsafe extern "C" fn ExAcquireFastMutexUnsafe(mutex: *mut FAST_MUTEX) {
-    // SAFETY: per the contract.
-    unsafe { acquire_fast_mutex(mutex, FastMutexMode::Unsafe) };
-}
-
-/// [`ExReleaseFastMutexUnsafe`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exreleasefastmutexunsafe).
-///
-/// # Safety
-/// `mutex` is a live `FAST_MUTEX` the calling thread holds.
-#[deprecated(
-    note = "NT export shim; interior code must call `FastMutexUnsafeGuard` or `release_fast_mutex`"
-)]
-pub(crate) unsafe extern "C" fn ExReleaseFastMutexUnsafe(mutex: *mut FAST_MUTEX) {
-    // SAFETY: per the contract.
-    unsafe { release_fast_mutex(mutex, false) };
-}
-
-/// `ExEnterCriticalRegionAndAcquireFastMutexUnsafe`: enter a kernel critical
-/// region and acquire `mutex` without raising IRQL.
-///
-/// # Safety
-/// `mutex` points to an initialized `FAST_MUTEX`; caller is at or below `APC_LEVEL`.
-pub(crate) unsafe extern "C" fn ExEnterCriticalRegionAndAcquireFastMutexUnsafe(
-    mutex: *mut FAST_MUTEX,
-) {
-    enter_critical_region();
-    // SAFETY: per the contract.
-    unsafe { acquire_fast_mutex(mutex, FastMutexMode::Unsafe) };
-}
-
-/// `ExReleaseFastMutexUnsafeAndLeaveCriticalRegion`: release `mutex` and leave
-/// the kernel critical region.
-///
-/// # Safety
-/// `mutex` is held by the current thread inside a critical region.
-pub(crate) unsafe extern "C" fn ExReleaseFastMutexUnsafeAndLeaveCriticalRegion(
-    mutex: *mut FAST_MUTEX,
-) {
-    // SAFETY: per the contract.
-    unsafe { release_fast_mutex(mutex, false) };
-    leave_critical_region();
-}
-
-/// [`ExAcquireFastMutex`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exacquirefastmutex):
-/// take the mutex and raise the IRQL to `APC_LEVEL`.
-///
-/// # Safety
-/// As `ExAcquireFastMutexUnsafe`; the caller is at or below `APC_LEVEL`.
-#[deprecated(
-    note = "NT export shim; interior code must call `FastMutexGuard::acquire` or `acquire_fast_mutex`"
-)]
-pub(crate) unsafe extern "C" fn ExAcquireFastMutex(mutex: *mut FAST_MUTEX) {
-    // SAFETY: per the contract.
-    unsafe { acquire_fast_mutex(mutex, FastMutexMode::RaiseIrql) };
-}
-
-/// [`ExTryToAcquireFastMutex`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-extrytoacquirefastmutex):
-/// take the mutex if it is free, without waiting.
-///
-/// # Safety
-/// As `ExAcquireFastMutex`.
-#[deprecated(note = "NT export shim; interior code must call `acquire_fast_mutex`")]
-pub(crate) unsafe extern "C" fn ExTryToAcquireFastMutex(mutex: *mut FAST_MUTEX) -> u8 {
-    // SAFETY: per the contract.
-    u8::from(unsafe { acquire_fast_mutex(mutex, FastMutexMode::TryRaiseIrql) })
-}
-
-/// [`ExReleaseFastMutex`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exreleasefastmutex):
-/// release the mutex and restore the IRQL it was taken at.
-///
-/// # Safety
-/// `mutex` is a live `FAST_MUTEX` the calling thread holds, taken with
-/// `ExAcquireFastMutex` or `ExTryToAcquireFastMutex`.
-#[deprecated(
-    note = "NT export shim; interior code must call `FastMutexGuard` or `release_fast_mutex`"
-)]
-pub(crate) unsafe extern "C" fn ExReleaseFastMutex(mutex: *mut FAST_MUTEX) {
-    // SAFETY: per the contract.
-    unsafe { release_fast_mutex(mutex, true) };
-}
-
-/// [`KeInitializeGuardedMutex`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-keinitializeguardedmutex).
-/// A guarded mutex is a fast mutex in this Windows, structure and all:
-/// free, unowned, with an event for its waiters.
-///
-/// # Safety
-/// `mutex` points to writable storage for a `KGUARDED_MUTEX`.
-#[deprecated(note = "NT export shim; interior code must call `kcore::mutex::init_fast_mutex`")]
-pub(crate) unsafe extern "C" fn KeInitializeGuardedMutex(mutex: *mut FAST_MUTEX) {
-    // SAFETY: per the contract.
-    init_fast_mutex(unsafe { &mut *mutex.cast::<core::mem::MaybeUninit<FAST_MUTEX>>() });
-}
-
 // ---- tests --------------------------------------------------------------
 
 #[cfg(feature = "selftest")]
@@ -835,12 +695,12 @@ mod embedded_tests {
 
     fn release_mutex() -> i32 {
         // SAFETY: a static, initialised mutex the caller holds.
-        unsafe { KeReleaseMutex(MUTEX.ptr(), 0) }
+        unsafe { crate::kcore::exports::KeReleaseMutex(MUTEX.ptr(), 0) }
     }
 
     fn read_mutex() -> i32 {
         // SAFETY: a static, initialised mutex.
-        unsafe { KeReadStateMutex(MUTEX.ptr()) }
+        unsafe { crate::kcore::exports::KeReadStateMutex(MUTEX.ptr()) }
     }
 
     fn init_fast() {
@@ -889,7 +749,7 @@ mod embedded_tests {
             GOT.store(status, Ordering::Release);
         }
         // SAFETY: static storage for a mutex nobody holds.
-        unsafe { KeInitializeMutex(MUTEX.ptr(), 0) };
+        unsafe { crate::kcore::exports::KeInitializeMutex(MUTEX.ptr(), 0) };
         if read_mutex() != 1 || apcs_disabled() {
             return Err("a new mutex is not free, or APCs are off for no reason");
         }
@@ -978,7 +838,7 @@ mod embedded_tests {
     /// Four threads contend for a mutex. Returns the times it was taken.
     pub(crate) fn mutex_exclusion_test() -> Result<u64, &'static str> {
         // SAFETY: static storage for a mutex nobody holds.
-        unsafe { KeInitializeMutex(MUTEX.ptr(), 0) };
+        unsafe { crate::kcore::exports::KeInitializeMutex(MUTEX.ptr(), 0) };
         let taken = exclusion(
             || {
                 take_mutex(false);
@@ -1007,15 +867,15 @@ mod embedded_tests {
         let st1 = unsafe { wait::wait(Some(m.cast()), None) };
         if st1 != nk_ntabi::status::STATUS_ABANDONED_WAIT_0 as u32 {
             // SAFETY: this thread acquired `MUTEX` above.
-            let _ = unsafe { KeReleaseMutex(m, 0) };
+            let _ = unsafe { crate::kcore::exports::KeReleaseMutex(m, 0) };
             return Err("abandoned mutant did not return STATUS_ABANDONED_WAIT_0");
         }
         // SAFETY: this thread holds `MUTEX` from `st1`.
-        let _ = unsafe { KeReleaseMutex(m, 0) };
+        let _ = unsafe { crate::kcore::exports::KeReleaseMutex(m, 0) };
         // SAFETY: `MUTEX` is initialized and live.
         let st2 = unsafe { wait::wait(Some(m.cast()), None) };
         // SAFETY: this thread holds `MUTEX` from `st2`.
-        let _ = unsafe { KeReleaseMutex(m, 0) };
+        let _ = unsafe { crate::kcore::exports::KeReleaseMutex(m, 0) };
         if st2 != 0 {
             return Err("abandoned flag was not cleared after first acquisition");
         }
@@ -1028,33 +888,33 @@ mod embedded_tests {
     pub(crate) fn fast_mutex_test() -> Result<u64, &'static str> {
         fn try_it(_: usize) {
             // SAFETY: a static, initialised fast mutex.
-            let got = unsafe { ExTryToAcquireFastMutex(FAST.ptr()) };
+            let got = unsafe { crate::kcore::exports::ExTryToAcquireFastMutex(FAST.ptr()) };
             if got != 0 {
                 if irql::current() != APC_LEVEL {
                     WRONG.fetch_add(1, Ordering::Relaxed);
                 }
                 // SAFETY: just taken.
-                unsafe { ExReleaseFastMutex(FAST.ptr()) };
+                unsafe { crate::kcore::exports::ExReleaseFastMutex(FAST.ptr()) };
             }
             GOT.store(u32::from(got), Ordering::Release);
         }
         fn contended_waiter(_: usize) {
             // SAFETY: `FAST` is a static, initialized fast mutex.
-            unsafe { ExAcquireFastMutex(FAST.ptr()) };
+            unsafe { crate::kcore::exports::ExAcquireFastMutex(FAST.ptr()) };
             if irql::current() != APC_LEVEL {
                 WRONG.fetch_add(1, Ordering::Relaxed);
             }
             GOT.store(1, Ordering::Release);
             // SAFETY: just acquired above.
-            unsafe { ExReleaseFastMutex(FAST.ptr()) };
+            unsafe { crate::kcore::exports::ExReleaseFastMutex(FAST.ptr()) };
         }
         let acquire = || {
             // SAFETY: `FAST` is a static, initialized fast mutex; each caller releases what it took.
-            unsafe { ExAcquireFastMutex(FAST.ptr()) };
+            unsafe { crate::kcore::exports::ExAcquireFastMutex(FAST.ptr()) };
         };
         let release = || {
             // SAFETY: `FAST` is held by this thread.
-            unsafe { ExReleaseFastMutex(FAST.ptr()) };
+            unsafe { crate::kcore::exports::ExReleaseFastMutex(FAST.ptr()) };
         };
         init_fast();
         WRONG.store(0, Ordering::Relaxed);
@@ -1104,10 +964,10 @@ mod embedded_tests {
         // The unsafe pair leaves the IRQL alone.
         enter_critical_region();
         // SAFETY: `FAST` is initialized and we are inside a critical region.
-        unsafe { ExAcquireFastMutexUnsafe(FAST.ptr()) };
+        unsafe { crate::kcore::exports::ExAcquireFastMutexUnsafe(FAST.ptr()) };
         let level = irql::current();
         // SAFETY: `FAST` is held by this thread inside a critical region.
-        unsafe { ExReleaseFastMutexUnsafe(FAST.ptr()) };
+        unsafe { crate::kcore::exports::ExReleaseFastMutexUnsafe(FAST.ptr()) };
         leave_critical_region();
         if level != irql::PASSIVE_LEVEL {
             return Err("the unsafe fast-mutex routines changed the IRQL");
@@ -1148,7 +1008,7 @@ mod embedded_tests {
             take_mutex(false);
         }
         // SAFETY: static storage for a mutex nobody holds.
-        unsafe { KeInitializeMutex(MUTEX.ptr(), 0) };
+        unsafe { crate::kcore::exports::KeInitializeMutex(MUTEX.ptr(), 0) };
         in_another_thread(body)
     }
 }

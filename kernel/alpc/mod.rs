@@ -16,13 +16,12 @@
 #![allow(non_snake_case)]
 
 mod attr;
+pub(crate) mod exports;
 mod lpc;
 mod msg;
 mod port;
 pub(crate) mod syscalls;
 
-pub(crate) use attr::{AlpcGetMessageAttribute, AlpcInitializeMessageAttribute};
-pub(crate) use lpc::{LpcRequestPort, LpcSendWaitReceivePort};
 pub(crate) use msg::send_wait_receive_kernel;
 pub(crate) use port::{
     accept_kernel_connect, connect_kernel_port, create_kernel_port, notify_thread_terminated,

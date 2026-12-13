@@ -136,7 +136,7 @@ fn verify_bridge_and_msix() -> Result<(), &'static str> {
     use crate::hal::interrupt::{self as hal_int, Raw};
     use crate::hal::pci::{self as hal_pci, Function};
     use crate::io::interrupt as io_int;
-    use crate::kcore::{kinterrupt, smp, thread};
+    use crate::kcore::{kinterrupt, smp};
     use crate::pnp::engine;
     use nk_hal::pci::BridgeWindows;
     use nk_pnp::assign::Space;
@@ -314,11 +314,11 @@ fn verify_bridge_and_msix() -> Result<(), &'static str> {
     // per-CPU queues, then perform the standard host-verified FAT32 writeback.
     for cpu in 0..64u32 {
         if (target_cpus & (1u64 << cpu)) != 0 {
-            thread::KeSetSystemAffinityThread((1u64 << cpu) as usize);
+            crate::kcore::exports::KeSetSystemAffinityThread((1u64 << cpu) as usize);
             super::fat::read()?;
         }
     }
-    thread::KeSetSystemAffinityThread(online as usize);
+    crate::kcore::exports::KeSetSystemAffinityThread(online as usize);
     super::fat::write()?;
 
     let mut delivered_cpus = 0u64;

@@ -2,7 +2,7 @@
 
 What NK is, the principles that govern it, its high-level architecture, memory map, boot flow, and index of subsystem designs. NT itself is not restated here — link directly to Microsoft's [kernel driver documentation](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/_kernel/) and the [PE format](https://learn.microsoft.com/en-us/windows/win32/debug/pe-format).
 
-Related guides: [BOOT.md](BOOT.md) (UEFI handoff), [LOCKING.md](LOCKING.md) (IRQL, lock bands, SMP protocols), [ABI.md](ABI.md) (calling conventions, SEH, PDB layout verification), [TESTING.md](TESTING.md) (gates, harness, Windows oracle), [ROADMAP.md](ROADMAP.md) (remaining milestones), [UNSAFE.md](UNSAFE.md).
+Related guides: [BOOT.md](BOOT.md) (UEFI handoff), [LOCKING.md](LOCKING.md) (IRQL, lock bands, SMP protocols), [ABI.md](ABI.md) (calling conventions, SEH, PDB layout verification), [TESTING.md](TESTING.md) (gates, harness, Windows oracle), [ROADMAP.md](ROADMAP.md) (remaining milestones), [BOUNDARIES.md](BOUNDARIES.md).
 
 ---
 
@@ -34,7 +34,7 @@ NK replaces two binaries of Windows 10 — `ntoskrnl.exe` and `hal.dll` — plus
 8. **Clean-room provenance:** built from Microsoft docs, WDK headers/samples, public PDB symbols, and observed binary behavior. Never copy, translate, or consult leaked Windows source, WRK, ReactOS, Wine, or proprietary disassembly.
 9. **Zero external crates:** written fresh in stable `no_std` Rust.
 10. **x86-64 first, arm64 kept portable:** CPU-specific code lives exclusively in `kernel/arch/{x86_64,aarch64}/`. arm64 compiles cleanly on every merged batch (`make clippy-arm`) and boots in `make gate-full`.
-11. **Driver memory is foreign:** drivers are trusted to run at Ring 0, but NK never holds a Rust `&T`/`&mut T` into memory a driver can concurrently mutate ([UNSAFE.md](UNSAFE.md)).
+11. **Driver memory is foreign:** drivers are trusted to run at Ring 0, but NK never holds a Rust `&T`/`&mut T` into memory a driver can concurrently mutate ([BOUNDARIES.md](BOUNDARIES.md)).
 
 ---
 

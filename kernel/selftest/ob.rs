@@ -272,8 +272,8 @@ fn run(r: &mut Report, _: &BootInfo) {
 ///    device, bypassing an attached upper filter, and rejects a device
 ///    not on the target stack with `STATUS_INVALID_DEVICE_OBJECT_PARAMETER`.
 fn file_ext_test() -> Result<(), &'static str> {
-    use crate::fsrtl::context::{FsRtlInsertPerFileObjectContext, FsRtlRemovePerFileObjectContext};
-    use crate::io::{device, file, irp};
+    use crate::fsrtl::exports::{FsRtlInsertPerFileObjectContext, FsRtlRemovePerFileObjectContext};
+    use crate::io::file;
     use core::ffi::c_void;
     use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use nk_ntabi::fsrtl::FSRTL_PER_FILEOBJECT_CONTEXT;
@@ -321,7 +321,7 @@ fn file_ext_test() -> Result<(), &'static str> {
             }
             (*req).IoStatus.Status = STATUS_SUCCESS;
             (*req).IoStatus.Information = 0;
-            irp::IofCompleteRequest(req, 0);
+            crate::io::exports::IofCompleteRequest(req, 0);
         }
         STATUS_SUCCESS
     }
@@ -338,7 +338,7 @@ fn file_ext_test() -> Result<(), &'static str> {
             let lower = (*dev).DeviceExtension.cast::<*mut DEVICE_OBJECT>().read();
             (*req).CurrentStackLocation = (*req).CurrentStackLocation.add(1);
             (*req).CurrentLocation += 1;
-            irp::IofCallDriver(lower, req)
+            crate::io::exports::IofCallDriver(lower, req)
         }
     }
 
@@ -382,7 +382,7 @@ fn file_ext_test() -> Result<(), &'static str> {
                 crate::kcore::seh::DriverFn::some(upper_dispatch);
         }
 
-        if device::IoCreateDevice(
+        if crate::io::exports::IoCreateDevice(
             lower_drv,
             0,
             &raw mut name_us,
@@ -398,7 +398,7 @@ fn file_ext_test() -> Result<(), &'static str> {
             .Flags
             .fetch_and(!DO_DEVICE_INITIALIZING, Ordering::AcqRel);
 
-        if device::IoCreateDevice(
+        if crate::io::exports::IoCreateDevice(
             upper_drv,
             size_of::<*mut DEVICE_OBJECT>() as u32,
             core::ptr::null_mut(),
@@ -408,10 +408,10 @@ fn file_ext_test() -> Result<(), &'static str> {
             &raw mut upper_dev,
         ) != STATUS_SUCCESS
         {
-            device::IoDeleteDevice(lower_dev);
+            crate::io::exports::IoDeleteDevice(lower_dev);
             return Err("IoCreateDevice(upper) failed");
         }
-        let attached = device::IoAttachDeviceToDeviceStack(upper_dev, lower_dev);
+        let attached = crate::io::exports::IoAttachDeviceToDeviceStack(upper_dev, lower_dev);
         (*upper_dev)
             .DeviceExtension
             .cast::<*mut DEVICE_OBJECT>()
@@ -420,7 +420,7 @@ fn file_ext_test() -> Result<(), &'static str> {
             .Flags
             .fetch_and(!DO_DEVICE_INITIALIZING, Ordering::AcqRel);
 
-        if device::IoCreateDevice(
+        if crate::io::exports::IoCreateDevice(
             lower_drv,
             0,
             core::ptr::null_mut(),
@@ -430,9 +430,9 @@ fn file_ext_test() -> Result<(), &'static str> {
             &raw mut stray_dev,
         ) != STATUS_SUCCESS
         {
-            device::IoDetachDevice(lower_dev);
-            device::IoDeleteDevice(upper_dev);
-            device::IoDeleteDevice(lower_dev);
+            crate::io::exports::IoDetachDevice(lower_dev);
+            crate::io::exports::IoDeleteDevice(upper_dev);
+            crate::io::exports::IoDeleteDevice(lower_dev);
             return Err("IoCreateDevice(stray) failed");
         }
         (*stray_dev)
@@ -472,10 +472,10 @@ fn file_ext_test() -> Result<(), &'static str> {
 
         // SAFETY: devices created above have no open files remaining.
         unsafe {
-            device::IoDetachDevice(lower_dev);
-            device::IoDeleteDevice(upper_dev);
-            device::IoDeleteDevice(stray_dev);
-            device::IoDeleteDevice(lower_dev);
+            crate::io::exports::IoDetachDevice(lower_dev);
+            crate::io::exports::IoDeleteDevice(upper_dev);
+            crate::io::exports::IoDeleteDevice(stray_dev);
+            crate::io::exports::IoDeleteDevice(lower_dev);
         }
 
         if bad != Err(STATUS_INVALID_DEVICE_OBJECT_PARAMETER) {
@@ -540,7 +540,7 @@ fn open_proc_failure_does_not_call_close() -> Result<(), &'static str> {
     // SAFETY: `raw` is a newly created `WINDOW_STATION_TYPE` object with 1 ref
     // and `test_win32_callout` is a static `Win32CalloutFn` cleared below.
     let obj = unsafe {
-        crate::process::win32::PsEstablishWin32Callouts(test_win32_callout as *const c_void);
+        crate::process::exports::PsEstablishWin32Callouts(test_win32_callout as *const c_void);
         object::ObRef::adopt(raw)
     };
     let res = handle::PendingHandle::reserve_untyped(
@@ -574,7 +574,7 @@ fn token_pseudo_handle_type_gating() -> Result<(), &'static str> {
             let mut obj: *mut c_void = core::ptr::null_mut();
             // SAFETY: kernel-mode lookup with valid output pointer; release any returned ref.
             unsafe {
-                let st = handle::ObReferenceObjectByHandle(
+                let st = crate::object::exports::ObReferenceObjectByHandle(
                     h,
                     access,
                     ty,
@@ -898,7 +898,7 @@ mod wait_handles {
         const USER_MODE: i8 = 1;
         // SAFETY: the handles are the caller's; the time limit is a constant.
         unsafe {
-            crate::object::object::ObWaitForMultipleObjects(
+            crate::object::exports::ObWaitForMultipleObjects(
                 handles.len() as u32,
                 handles.as_ptr(),
                 USER_MODE,
@@ -1155,7 +1155,7 @@ mod wait_handles {
         // SAFETY: the handle is written to this stack; the routine takes
         // a mutant's handle, which stays open until the test ends.
         let status = unsafe {
-            crate::process::PsCreateSystemThread(
+            crate::process::exports::PsCreateSystemThread(
                 &raw mut thread,
                 0x001F_FFFF,
                 null_mut(),
@@ -1943,7 +1943,7 @@ mod valid_access {
     }
 
     fn duplicate_user_mode_kernel_target() -> Result<(), &'static str> {
-        use crate::object::object::ObDuplicateObject;
+        use crate::object::exports::ObDuplicateObject;
         use crate::process::process;
         use nk_ntabi::io::USER_MODE;
 
@@ -2391,7 +2391,8 @@ mod private_namespace {
             }
             // SAFETY: the interval is on this stack; the thread is at
             // PASSIVE_LEVEL and holds no lock.
-            let _ = unsafe { crate::kcore::wait::KeDelayExecutionThread(0, 0, &raw const pause) };
+            let _ =
+                unsafe { crate::kcore::exports::KeDelayExecutionThread(0, 0, &raw const pause) };
         }
         // Left as it is, it would fail every later run of this test.
         let (_, stuck) = open(&named);
@@ -2403,7 +2404,7 @@ mod private_namespace {
 /// `NtClose` of a pseudo-handle and `NtSetInformationObject`, against
 /// Windows 10 19045 (measured from user mode on the test oracle).
 mod handle_services {
-    use crate::object::handle::ObCloseHandle;
+    use crate::object::exports::ObCloseHandle;
     use crate::syscall::nt::{
         NtClose, NtCreateDirectoryObject, NtCreateEvent, NtQueryObject, NtSetInformationObject,
     };

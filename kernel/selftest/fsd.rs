@@ -4,12 +4,10 @@
 //! passes (read from the binaries), and the driver, where one is
 //! needed, is here in Rust.
 
-use crate::executive::pushlock;
 use crate::fsrtl;
 use crate::io::file::{self, OpenRequest};
-use crate::io::{device, irp};
+use crate::io::irp;
 use crate::memory::pool;
-use crate::object::object;
 use crate::process::process;
 use crate::test::{Group, Report};
 use alloc::vec::Vec;
@@ -58,13 +56,16 @@ unsafe extern "C" fn dispatch(_: *mut DEVICE_OBJECT, irp: *mut IRP) -> NTSTATUS 
     unsafe {
         let location = (*irp).CurrentStackLocation;
         if (*location).MajorFunction == IRP_MJ_CREATE {
-            CREATE_REQUESTOR.store(irp::IoGetRequestorProcess(irp).addr(), Ordering::Release);
+            CREATE_REQUESTOR.store(
+                crate::io::exports::IoGetRequestorProcess(irp).addr(),
+                Ordering::Release,
+            );
             let context = (*location).Parameters[0] as *const IO_SECURITY_CONTEXT;
             CREATE_ACCESS.store((*context).DesiredAccess, Ordering::Release);
         }
         (*irp).IoStatus.Status = STATUS_SUCCESS;
         (*irp).IoStatus.Information = 0;
-        irp::IofCompleteRequest(irp, 0);
+        crate::io::exports::IofCompleteRequest(irp, 0);
     }
     STATUS_SUCCESS
 }
@@ -92,7 +93,7 @@ fn with_driver<T>(test: impl FnOnce() -> Result<T, &'static str>) -> Result<T, &
             (*driver).MajorFunction[usize::from(major)] =
                 crate::kcore::seh::DriverFn::some(dispatch);
         }
-        if device::IoCreateDevice(
+        if crate::io::exports::IoCreateDevice(
             driver,
             0,
             &raw const name,
@@ -109,7 +110,7 @@ fn with_driver<T>(test: impl FnOnce() -> Result<T, &'static str>) -> Result<T, &
             .Flags
             .fetch_and(!DO_DEVICE_INITIALIZING, Ordering::AcqRel);
         let result = test();
-        device::IoDeleteDevice(device_object);
+        crate::io::exports::IoDeleteDevice(device_object);
         result
     };
     // SAFETY: pool block is uniquely owned and no longer referenced.
@@ -145,7 +146,7 @@ fn requestor_process() -> Result<u32, &'static str> {
     const OWN: usize = 0x4E4B_1000;
     const ATTACHED: usize = 0x4E4B_2000;
     let thread = pool::alloc_zeroed(thread_layout::ETHREAD_SIZE, TAG);
-    let request = irp::IoAllocateIrp(1, 0);
+    let request = crate::io::exports::IoAllocateIrp(1, 0);
     if thread.is_null() || request.is_null() {
         if !thread.is_null() {
             // SAFETY: pool block is uniquely owned and no longer referenced.
@@ -153,7 +154,7 @@ fn requestor_process() -> Result<u32, &'static str> {
         }
         if !request.is_null() {
             // SAFETY: the IRP just allocated.
-            unsafe { irp::IoFreeIrp(request) };
+            unsafe { crate::io::exports::IoFreeIrp(request) };
         }
         return Err("no memory for an IRP and a thread block");
     }
@@ -168,7 +169,7 @@ fn requestor_process() -> Result<u32, &'static str> {
             .add(thread_layout::APC_STATE_PROCESS)
             .cast::<usize>()
             .write(ATTACHED);
-        let ask = move || irp::IoGetRequestorProcess(request).addr();
+        let ask = move || crate::io::exports::IoGetRequestorProcess(request).addr();
         // As allocated: no thread made the request.
         let no_thread = ask();
         (*request).Thread = thread.cast();
@@ -190,7 +191,7 @@ fn requestor_process() -> Result<u32, &'static str> {
         (*request).ApcEnvironment = ORIGINAL_APC_ENVIRONMENT;
         (*request).Thread = crate::kcore::thread::CurrentThread::current().ptr().cast();
         let mine = ask();
-        irp::IoFreeIrp(request);
+        crate::io::exports::IoFreeIrp(request);
         [
             no_thread,
             original,
@@ -241,8 +242,8 @@ fn requestor_process() -> Result<u32, &'static str> {
 /// the same every time, and it is the mapping an open's desired access
 /// is mapped with before the driver sees it.
 fn file_generic_mapping() -> Result<(), &'static str> {
-    let mapping = object::IoGetFileObjectGenericMapping();
-    if mapping.is_null() || mapping != object::IoGetFileObjectGenericMapping() {
+    let mapping = crate::object::exports::IoGetFileObjectGenericMapping();
+    if mapping.is_null() || mapping != crate::object::exports::IoGetFileObjectGenericMapping() {
         return Err("the mapping is not one place");
     }
     // SAFETY: the file type's mapping, which is never written.
@@ -390,18 +391,22 @@ unsafe extern "C" fn free_context(context: *mut FSRTL_PER_STREAM_CONTEXT) {
                 wrong |= IN_CRITICAL_REGION;
             }
             crate::kcore::mutex::enter_critical_region();
-            if pushlock::ExTryAcquirePushLockExclusiveEx(&raw mut (*stream).PushLock, 0) == 0 {
+            if crate::executive::exports::ExTryAcquirePushLockExclusiveEx(
+                &raw mut (*stream).PushLock,
+                0,
+            ) == 0
+            {
                 wrong |= LOCK_HELD;
             } else {
                 wrong |= inspect();
-                pushlock::ExReleasePushLockEx(&raw mut (*stream).PushLock, 0);
+                crate::executive::exports::ExReleasePushLockEx(&raw mut (*stream).PushLock, 0);
             }
             crate::kcore::mutex::leave_critical_region();
-        } else if crate::kcore::mutex::ExTryToAcquireFastMutex((*stream).FastMutex) == 0 {
+        } else if crate::kcore::exports::ExTryToAcquireFastMutex((*stream).FastMutex) == 0 {
             wrong |= LOCK_HELD;
         } else {
             wrong |= inspect();
-            crate::kcore::mutex::ExReleaseFastMutex((*stream).FastMutex);
+            crate::kcore::exports::ExReleaseFastMutex((*stream).FastMutex);
         }
         WRONG.fetch_or(wrong, Ordering::AcqRel);
         // One thread tears a stream down: nothing else updates these.
@@ -466,16 +471,19 @@ impl Stream {
             let pushed = has_push_lock(self.header);
             if pushed {
                 crate::kcore::mutex::enter_critical_region();
-                pushlock::ExAcquirePushLockExclusiveEx(&raw mut (*self.header).PushLock, 0);
+                crate::executive::exports::ExAcquirePushLockExclusiveEx(
+                    &raw mut (*self.header).PushLock,
+                    0,
+                );
             } else {
-                crate::kcore::mutex::ExAcquireFastMutex((*self.header).FastMutex);
+                crate::kcore::exports::ExAcquireFastMutex((*self.header).FastMutex);
             }
             let result = ids.iter().try_for_each(|&id| attach(self.header, id));
             if pushed {
-                pushlock::ExReleasePushLockEx(&raw mut (*self.header).PushLock, 0);
+                crate::executive::exports::ExReleasePushLockEx(&raw mut (*self.header).PushLock, 0);
                 crate::kcore::mutex::leave_critical_region();
             } else {
-                crate::kcore::mutex::ExReleaseFastMutex((*self.header).FastMutex);
+                crate::kcore::exports::ExReleaseFastMutex((*self.header).FastMutex);
             }
             result
         }
@@ -488,7 +496,7 @@ impl Stream {
         FREED.store(0, Ordering::Release);
         ORDER.store(0, Ordering::Release);
         // SAFETY: the stream's header, which nothing else uses.
-        unsafe { fsrtl::FsRtlTeardownPerStreamContexts(self.header) };
+        unsafe { fsrtl::exports::FsRtlTeardownPerStreamContexts(self.header) };
         (FREED.load(Ordering::Acquire), ORDER.load(Ordering::Acquire))
     }
 
@@ -638,7 +646,7 @@ extern "C" fn paged_routine(value: u32) -> u32 {
 /// an address in no image is taken by both, the first answering null,
 /// with the table of images unchanged.
 fn driver_paging() -> Result<(), &'static str> {
-    use crate::kcore::{irql, kspin};
+    use crate::kcore::irql;
     use crate::loader;
     let routine = paged_routine as *const () as *mut c_void;
     let image = loader::module_containing(routine as u64).ok_or("the routine is in no image")?;
@@ -646,7 +654,7 @@ fn driver_paging() -> Result<(), &'static str> {
     // What the routine's code is, and what it computes, read at
     // `DISPATCH_LEVEL`.
     let at_dispatch = || {
-        let old = kspin::KfRaiseIrql(irql::DISPATCH_LEVEL);
+        let old = crate::kcore::exports::KfRaiseIrql(irql::DISPATCH_LEVEL);
         // SAFETY: sixteen bytes of this image's code, and the start of
         // its headers.
         let facts = unsafe {
@@ -656,18 +664,18 @@ fn driver_paging() -> Result<(), &'static str> {
                 paged_routine(0x1234_5678),
             )
         };
-        kspin::KeLowerIrql(old);
+        crate::kcore::exports::KeLowerIrql(old);
         facts
     };
     let before = at_dispatch();
     for _ in 0..3 {
         // SAFETY: both take any address.
-        let base = unsafe { loader::MmPageEntireDriver(routine) };
+        let base = unsafe { loader::exports::MmPageEntireDriver(routine) };
         if base as u64 != image.base {
             return Err("MmPageEntireDriver did not answer the image's base");
         }
         // SAFETY: as above.
-        unsafe { loader::MmResetDriverPaging(routine) };
+        unsafe { loader::exports::MmResetDriverPaging(routine) };
         if at_dispatch() != before {
             return Err("after MmResetDriverPaging the image's code is not what it was");
         }
@@ -680,11 +688,11 @@ fn driver_paging() -> Result<(), &'static str> {
     for nowhere in [block.cast::<c_void>(), core::ptr::null_mut()] {
         // SAFETY: both take any address.
         unsafe {
-            if !loader::MmPageEntireDriver(nowhere).is_null() {
+            if !loader::exports::MmPageEntireDriver(nowhere).is_null() {
                 pool::free(block).ok();
                 return Err("an address in no image has an image's base");
             }
-            loader::MmResetDriverPaging(nowhere);
+            loader::exports::MmResetDriverPaging(nowhere);
         }
     }
     // SAFETY: pool block is uniquely owned and no longer referenced.
@@ -770,7 +778,8 @@ fn volumes_safe_event() -> Result<(), &'static str> {
     // SAFETY: a handle just opened; the timeout is a local.
     let waited = unsafe { ZwWaitForSingleObject(event, 0, &raw const now) };
     let _ = crate::object::handle::close(event.as_u64());
-    if waited != STATUS_TIMEOUT || fsrtl::device::FsRtlAreVolumeStartupApplicationsComplete() != 0 {
+    if waited != STATUS_TIMEOUT || fsrtl::exports::FsRtlAreVolumeStartupApplicationsComplete() != 0
+    {
         return Err("volume start-up programs were reported complete before smss ran them");
     }
     Ok(())
@@ -785,10 +794,10 @@ pub(super) static BREAK_TO_NONE: Group = Group {
 };
 
 fn break_to_none() -> Result<(), &'static str> {
-    use crate::fsrtl::oplock::{
+    use crate::fsrtl::exports::{
         FsRtlInitializeOplock, FsRtlOplockBreakToNone, FsRtlUninitializeOplock,
     };
-    let request = irp::IoAllocateIrp(1, 0);
+    let request = crate::io::exports::IoAllocateIrp(1, 0);
     if request.is_null() {
         return Err("no IRP for the test");
     }
@@ -816,7 +825,7 @@ fn break_to_none() -> Result<(), &'static str> {
             core::ptr::null_mut(),
         );
         FsRtlUninitializeOplock(&raw mut oplock);
-        irp::IoFreeIrp(request);
+        crate::io::exports::IoFreeIrp(request);
         status
     };
     if status != STATUS_SUCCESS {

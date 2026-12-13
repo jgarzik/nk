@@ -51,7 +51,7 @@ fn at<T>(found: *mut T, base: *const T) -> Option<usize> {
 
 /// The C runtime's comparisons and searches.
 fn crt() -> Result<(), &'static str> {
-    use crate::rtl::crt::{_stricmp, _wcsicmp, strncmp, strrchr, wcsstr};
+    use crate::rtl::exports::{_stricmp, _wcsicmp, strncmp, strrchr, wcsstr};
     // SAFETY: every string is a NUL-terminated constant or local.
     unsafe {
         // Letters A to Z are made small, so `[` sorts before `a`; bytes
@@ -133,7 +133,7 @@ fn crt() -> Result<(), &'static str> {
         // `wcsncpy_s`: exact-fit NUL-terminated source with `count >= size`
         // must succeed, while an overflowing source fails with ERANGE and
         // clears `dst[0]`.
-        use crate::rtl::crt::wcsncpy_s;
+        use crate::rtl::exports::wcsncpy_s;
         const ERANGE: i32 = 34;
         const STRUNCATE: i32 = 80;
         let mut dst = [0xEEEEu16; 4];
@@ -184,7 +184,7 @@ fn print(count: usize, format: &str, arguments: &[u64]) -> (i32, [u16; TEXT + 1]
     // `TEXT`), the format is NUL-terminated, and each caller passes the
     // arguments its format names.
     let result = unsafe {
-        crate::rtl::print::_vsnwprintf(
+        crate::rtl::exports::_vsnwprintf(
             text.as_mut_ptr(),
             count,
             format.as_ptr(),
@@ -345,7 +345,7 @@ fn counted(text: &mut [u16]) -> UNICODE_STRING {
 
 /// `RtlCompareMemory` and `RtlPrefixUnicodeString`.
 fn compare() -> Result<(), &'static str> {
-    use crate::rtl::string::{RtlCompareMemory, RtlPrefixUnicodeString};
+    use crate::rtl::exports::{RtlCompareMemory, RtlPrefixUnicodeString};
     let (one, two) = ([1u8, 2, 3, 4, 5, 6, 7, 8], [1u8, 2, 3, 9, 5, 6, 7, 8]);
     let (a, b) = (
         one.as_ptr().cast(),
@@ -393,8 +393,8 @@ fn compare() -> Result<(), &'static str> {
 
 /// `RtlUpcaseUnicodeChar` and `RtlUpcaseUnicodeString`.
 fn upcase() -> Result<(), &'static str> {
-    use crate::rtl::print::RtlFreeUnicodeString;
-    use crate::rtl::string::{RtlUpcaseUnicodeChar, RtlUpcaseUnicodeString};
+    use crate::rtl::exports::RtlFreeUnicodeString;
+    use crate::rtl::exports::{RtlUpcaseUnicodeChar, RtlUpcaseUnicodeString};
     // By Windows' table, which leaves the micro sign and the dotless i
     // as they are.
     let capitals = [
@@ -465,7 +465,7 @@ fn upcase() -> Result<(), &'static str> {
 /// `RtlMultiByteToUnicodeN` and `RtlUnicodeToMultiByteN`: the ANSI code
 /// page, Windows-1252.
 fn multibyte() -> Result<(), &'static str> {
-    use crate::rtl::string::{RtlMultiByteToUnicodeN, RtlUnicodeToMultiByteN};
+    use crate::rtl::exports::{RtlMultiByteToUnicodeN, RtlUnicodeToMultiByteN};
     let mut room = [0xEEEEu16; 16];
     let to_wide = |room: &mut [u16; 16], max_bytes: u32, bytes: u32| {
         let mut converted = 0xEEEE_EEEEu32;
@@ -575,7 +575,7 @@ fn multibyte() -> Result<(), &'static str> {
 /// `RtlUnicodeStringToAnsiString` and `RtlFreeAnsiString`.
 fn ansi_string() -> Result<(), &'static str> {
     use crate::memory::pool;
-    use crate::rtl::string::{RtlFreeAnsiString, RtlUnicodeStringToAnsiString};
+    use crate::rtl::exports::{RtlFreeAnsiString, RtlUnicodeStringToAnsiString};
     let (mut abc, mut han, mut nothing) = ([0x61u16, 0x62, 0x63], [0x61u16, 0x4E00, 0x62], []);
     let (abc, han, nothing) = (counted(&mut abc), counted(&mut han), counted(&mut nothing));
     let blocks = pool::usage().blocks;
@@ -646,7 +646,7 @@ fn ansi_string() -> Result<(), &'static str> {
 
 /// `RtlStringFromGUID`.
 fn guid() -> Result<(), &'static str> {
-    use crate::rtl::print::RtlFreeUnicodeString;
+    use crate::rtl::exports::RtlFreeUnicodeString;
     let guid = nk_ntabi::rtl::GUID {
         Data1: 0x1234_5678,
         Data2: 0x9ABC,
@@ -662,7 +662,7 @@ fn guid() -> Result<(), &'static str> {
     // SAFETY: both name locals; the string made is read within its
     // `MaximumLength` and freed.
     unsafe {
-        if crate::rtl::string::RtlStringFromGUID(&raw const guid, &raw mut text) != 0 {
+        if crate::rtl::exports::RtlStringFromGUID(&raw const guid, &raw mut text) != 0 {
             return Err("RtlStringFromGUID could not allocate a string");
         }
         let right = (text.Length, text.MaximumLength) == (76, 78)
@@ -682,7 +682,7 @@ struct SidRoom([u8; nk_security::SID_MAX_SIZE]);
 impl SidRoom {
     /// S-1-`authority`-`subs`, built the way a driver builds one.
     fn new(authority: u8, subs: &[u32]) -> Self {
-        use crate::security::sid::{RtlInitializeSid, RtlSubAuthoritySid};
+        use crate::security::exports::{RtlInitializeSid, RtlSubAuthoritySid};
         let mut room = Self([0xEE; nk_security::SID_MAX_SIZE]);
         let value = [0, 0, 0, 0, 0, authority];
         // SAFETY: the room holds the largest SID; no caller passes more
@@ -703,8 +703,10 @@ impl SidRoom {
 
 /// SIDs built, measured, compared, judged and copied.
 fn sid() -> Result<(), &'static str> {
-    use crate::security::sid::*;
-    use crate::security::{RtlLengthSid, SeExports};
+    use crate::security::exports::*;
+
+    use crate::security::SeExports;
+    use crate::security::exports::RtlLengthSid;
     // SAFETY: every SID is in room for the largest one, or is one of
     // the kernel's own.
     unsafe {
@@ -772,8 +774,8 @@ fn sid() -> Result<(), &'static str> {
 
 /// `RtlConvertSidToUnicodeString`.
 fn sid_text() -> Result<(), &'static str> {
-    use crate::rtl::print::RtlFreeUnicodeString;
-    use crate::security::sid::RtlConvertSidToUnicodeString;
+    use crate::rtl::exports::RtlFreeUnicodeString;
+    use crate::security::exports::RtlConvertSidToUnicodeString;
     /// The status, and whether the allocated string is `expected` with
     /// room for its terminator.
     fn text(sid: &SidRoom, expected: &str) -> (u32, bool) {
@@ -851,8 +853,9 @@ fn sid_text() -> Result<(), &'static str> {
 
 /// `RtlGetAppContainerSidType` and `RtlGetAppContainerParent`.
 fn app_container() -> Result<(), &'static str> {
-    use crate::memory::pool;
-    use crate::security::sid::{RtlEqualSid, RtlGetAppContainerParent, RtlGetAppContainerSidType};
+    use crate::security::exports::{
+        RtlEqualSid, RtlGetAppContainerParent, RtlGetAppContainerSidType,
+    };
     const PACKAGE: [u32; 12] = [2, 11, 22, 33, 44, 55, 66, 77, 1001, 1002, 1003, 1004];
     /// The first routine's status and the type it stored; the second's
     /// status and whether it gave the SID's first eight sub-authorities.
@@ -867,7 +870,7 @@ fn app_container() -> Result<(), &'static str> {
             let mut right = false;
             if !parent.is_null() {
                 right = RtlEqualSid(parent, SidRoom::new(15, &PACKAGE[..8]).at()) == 1;
-                pool::ExFreePoolWithTag(parent.cast_mut().cast(), 0);
+                crate::memory::exports::ExFreePoolWithTag(parent.cast_mut().cast(), 0);
             }
             (first, kind, second, right)
         }
@@ -897,7 +900,7 @@ fn app_container() -> Result<(), &'static str> {
 
 /// `RtlCreateAcl`.
 fn acl() -> Result<(), &'static str> {
-    use crate::security::sid::RtlCreateAcl;
+    use crate::security::exports::RtlCreateAcl;
     let mut room = [0xEEEE_EEEEu32; 32];
     let acl = room.as_mut_ptr().cast::<core::ffi::c_void>();
     let create = |length: u32, revision: u32| {
@@ -929,8 +932,9 @@ fn acl() -> Result<(), &'static str> {
 
 /// Owner and group of a descriptor, and `RtlValidSecurityDescriptor`.
 fn owner_group() -> Result<(), &'static str> {
-    use crate::security::sid::RtlCreateAcl;
-    use crate::security::*;
+    use crate::security::exports::RtlCreateAcl;
+    use crate::security::exports::*;
+
     use nk_ntabi::se::SECURITY_DESCRIPTOR;
     let admins = SidRoom::new(5, &[32, 544]);
     let mut revised = SidRoom::new(5, &[32, 544]);
@@ -1028,8 +1032,7 @@ struct Prefixes {
 /// The prefix table over driver-style memory: the calls of `nkc-rtl`.
 fn prefix_table() -> Result<(), &'static str> {
     use crate::memory::pool;
-    use crate::rtl::RtlInitUnicodeString;
-    use crate::rtl::prefix::*;
+    use crate::rtl::exports::*;
     let block = pool::alloc(size_of::<Prefixes>(), u32::from_le_bytes(*b"Test")).cast::<Prefixes>();
     if block.is_null() {
         return Err("no memory for a prefix table");
@@ -1161,7 +1164,7 @@ fn prefix_table() -> Result<(), &'static str> {
         }
     };
     // SAFETY: the block came from the pool and nothing points to it.
-    unsafe { pool::ExFreePoolWithTag(block.cast(), 0) };
+    unsafe { crate::memory::exports::ExFreePoolWithTag(block.cast(), 0) };
     result
 }
 
@@ -1169,8 +1172,8 @@ fn prefix_table() -> Result<(), &'static str> {
 /// with the caller's.
 fn wildcards() -> Result<(), &'static str> {
     use crate::memory::pool;
-    use crate::rtl::name::FsRtlIsNameInExpression;
-    use crate::rtl::string::RtlUpcaseUnicodeChar;
+    use crate::rtl::exports::FsRtlIsNameInExpression;
+    use crate::rtl::exports::RtlUpcaseUnicodeChar;
     let matches = |expression: &str, name: &str, ignore_case: u8, table: *const u16| {
         let (mut expression, mut name): (Vec<u16>, Vec<u16>) = (
             expression.encode_utf16().collect(),
@@ -1253,7 +1256,7 @@ fn wildcards() -> Result<(), &'static str> {
     fill(&|_| 0x58);
     let all_x = matches("X?X", "abc", 1, table);
     // SAFETY: the block came from the pool and nothing points to it.
-    unsafe { pool::ExFreePoolWithTag(table.cast(), 0) };
+    unsafe { crate::memory::exports::ExFreePoolWithTag(table.cast(), 0) };
     if same != [0, 1] || system != [1, 1, 0] || all_x != 1 {
         return Err("the caller's table of capitals was not used for the name");
     }

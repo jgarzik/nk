@@ -280,15 +280,17 @@ pub(crate) extern "C" fn HalAcpiGetFacsMapping() -> *mut c_void {
         return core::ptr::null_mut();
     };
     // SAFETY: FACS is a mutable firmware table; validate the 4-byte signature
-    // with volatile reads rather than creating `&[u8]` over mutable memory.
+    // through `Mmio` rather than creating `&[u8]` over mutable firmware memory.
     let Some(ptr) = (unsafe { platform::firmware_memory_ptr(at, 64) }) else {
+        return core::ptr::null_mut();
+    };
+    // SAFETY: `firmware_memory_ptr` verified 64 mapped bytes at `ptr`.
+    let Some(mmio) = (unsafe { crate::memory::io::Mmio::new(ptr, 64) }) else {
         return core::ptr::null_mut();
     };
     let mut sig = [0u8; 4];
     for (i, slot) in sig.iter_mut().enumerate() {
-        let byte_ptr = ptr.wrapping_add(i);
-        // SAFETY: `firmware_memory_ptr` verified 64 mapped bytes at `ptr`, and `i < 4`.
-        *slot = unsafe { byte_ptr.read_volatile() };
+        *slot = mmio.read8(i);
     }
     if &sig == b"FACS" {
         ptr.cast()

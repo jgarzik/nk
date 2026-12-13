@@ -65,9 +65,3 @@ pub(super) fn lookup_license_value(name: &[u16]) -> Result<(u32, &'static [u8]),
     };
     Ok((value.kind, value.data))
 }
-
-/// `ExQueryFastCacheDevLicense`: whether a developer-mode sideload license is
-/// cached (`FALSE` on NK).
-pub(crate) extern "C" fn ExQueryFastCacheDevLicense() -> u8 {
-    0
-}

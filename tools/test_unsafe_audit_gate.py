@@ -32,7 +32,9 @@ class UnsafeAuditGateTests(unittest.TestCase):
         errors, _ = gate.run_all_checks(repo, repo / "tools" / "unsafe_ratchet.toml")
         self.assertEqual(errors, [])
 
-    def test_ratchet_enforces_exact_equality_and_separates_selftest(self) -> None:
+    def test_zero_invariants_enforced_unconditionally_and_selftest_separated(
+        self,
+    ) -> None:
         with scratch_dir() as tmp:
             repo = make_repo(
                 pathlib.Path(tmp),
@@ -40,98 +42,55 @@ class UnsafeAuditGateTests(unittest.TestCase):
                     "kernel/foo/bar.rs": (
                         "pub struct Bad { pub x: usize }\n"
                         "impl Bad { pub unsafe fn new(x: usize) -> Self { Self { x } } }\n"
-                        "pub unsafe fn inner() {\n"
-                        "    // SAFETY: per the contract.\n"
-                        "    unsafe { let _ = 1; let _ = 2; }\n"
-                        "}\n"
                         "pub fn safe_ptc(_u: UserIn) {\n"
                         "    // SAFETY: per the contract.\n"
                         "    unsafe { let _ = 3; }\n"
                         "}\n"
-                        "static CNT: AtomicU32 = AtomicU32::new(0);\n"
-                        "unsafe impl Send for Bad {}\n"
                     ),
-                    "kernel/selftest/t.rs": "pub fn t() { unsafe { let _ = 1; } }\n",
+                    "kernel/selftest/t.rs": "pub fn t() { let _ = x.body(); }\n",
                 },
             )
             prod, st = gate.measure_metrics(repo)
-            self.assertEqual(prod["foo"]["interior_unsafe_fn"], 1)
-            self.assertEqual(prod["foo"]["unsafe_stmts"], 3)
-            self.assertEqual(prod["foo"]["unsafe_impl_send_sync"], 1)
             self.assertEqual(prod["foo"]["missing_invariants"], 1)
             self.assertEqual(prod["foo"]["per_the_contract_safe"], 1)
-            self.assertEqual(prod["foo"]["per_the_contract_interior"], 2)
             self.assertEqual(prod["foo"]["ignored_user_params"], 1)
-            self.assertEqual(prod["foo"]["atomics"], 1)
-            self.assertEqual(st["unsafe_stmts"], 1)
+            self.assertEqual(st["dot_body"], 1)
 
-            exact = {
-                "subsystems": {"foo": dict(prod["foo"])},
-                "production": dict(prod["foo"]),
-                "selftest": dict(st),
-            }
-            errors, _ = gate.check_ratchet(prod, st, exact)
-            self.assertEqual(errors, [])
+            errors = gate.check_zero_invariants(prod, st)
+            self.assertEqual(len(errors), 4, errors)
+            self.assertTrue(any("missing_invariants" in e for e in errors))
+            self.assertTrue(any("per_the_contract_safe" in e for e in errors))
+            self.assertTrue(any("ignored_user_params" in e for e in errors))
+            self.assertTrue(any("selftest `dot_body`" in e for e in errors))
 
-            # Increase fails.
-            lower = {
-                "subsystems": {"foo": {**prod["foo"], "unsafe_stmts": 2}},
-                "production": {**prod["foo"], "unsafe_stmts": 2},
-                "selftest": dict(st),
-            }
-            errors, _ = gate.check_ratchet(prod, st, lower)
-            self.assertEqual(len(errors), 2)
-            self.assertTrue(all("increased" in e for e in errors))
-
-            # Slack (measured < ceiling) also fails so ceilings stay tight.
-            higher = {
-                "subsystems": {"foo": {**prod["foo"], "unsafe_stmts": 4}},
-                "production": {**prod["foo"], "unsafe_stmts": 4},
-                "selftest": dict(st),
-            }
-            errors, _ = gate.check_ratchet(prod, st, higher)
-            self.assertEqual(len(errors), 2)
-            self.assertTrue(all("improved" in e for e in errors))
-
-    def test_ratchet_vs_base_blocks_ceiling_raise_and_allowlist_growth(self) -> None:
-        base = {
-            "production": {"unsafe_stmts": 10},
-            "selftest": {"unsafe_stmts": 5},
-            "subsystems": {"foo": {"unsafe_stmts": 10}},
-            "s1_allowlist": ["kernel/foo/a.rs::f"],
-            "transmute_allowlist": [],
-        }
-        head = {
-            "production": {"unsafe_stmts": 11},
-            "selftest": {"unsafe_stmts": 5},
-            "subsystems": {"foo": {"unsafe_stmts": 11}},
-            "s1_allowlist": ["kernel/foo/a.rs::f", "kernel/foo/b.rs::g"],
-            "transmute_allowlist": [],
-        }
+    def test_ratchet_schema_and_base_monotonicity(self) -> None:
+        base = {k: [] for k in gate.ALLOWLIST_KEYS}
+        base["s1_allowlist"] = ["kernel/foo/a.rs::f"]
+        head = {**base, "s1_allowlist": ["kernel/foo/a.rs::f", "kernel/foo/b.rs::g"]}
         errors = gate.check_ratchet_vs_base(
             head,
             base,
-            head_tcb={"kernel/foo/a.rs", "kernel/foo/new.rs"},
+            head_tcb={
+                "kernel/foo/a.rs": "foreign-abi",
+                "kernel/foo/new.rs": "foreign-abi",
+                "kernel/foo/exports.rs": "export-boundary",
+                "kernel/foo/exports/part.rs": "export-boundary",
+                "kernel/foo/bad_exports.rs": "export-boundary",
+            },
             base_tcb={"kernel/foo/a.rs"},
         )
-        self.assertEqual(len(errors), 4)
-        self.assertTrue(any("production.unsafe_stmts" in e for e in errors))
-        self.assertTrue(any("subsystems.foo.unsafe_stmts" in e for e in errors))
+        self.assertEqual(len(errors), 3, errors)
         self.assertTrue(any("kernel/foo/b.rs::g" in e for e in errors))
         self.assertTrue(any("kernel/foo/new.rs" in e for e in errors))
+        self.assertTrue(any("kernel/foo/bad_exports.rs" in e for e in errors))
+        # Dedicated `exports.rs` / `exports/*.rs` tagged `export-boundary` are allowed.
+        self.assertFalse(any("kernel/foo/exports.rs" in e for e in errors))
+        self.assertFalse(any("kernel/foo/exports/part.rs" in e for e in errors))
 
-        # New subsystem with non-zero ceiling over base must also fail.
-        head_new_sub = {
-            **base,
-            "subsystems": {**base["subsystems"], "bar": {"unsafe_stmts": 1}},
-        }
-        errors_new = gate.check_ratchet_vs_base(head_new_sub, base)
-        self.assertTrue(any("subsystems.bar.unsafe_stmts" in e for e in errors_new))
-
-        # Missing `[production]` or `[selftest]` sections fail closed.
-        missing_sec_errs, _ = gate.check_ratchet({}, {}, {"subsystems": {}})
-        self.assertTrue(any("[production]" in e for e in missing_sec_errs))
-        self.assertTrue(any("[selftest]" in e for e in missing_sec_errs))
+        # Missing or unexpected allowlist keys in TOML fail closed.
+        schema_errs = gate.check_ratchet_schema({"extra_key": []})
+        self.assertTrue(any("missing `s1_allowlist`" in e for e in schema_errs))
+        self.assertTrue(any("unexpected key `extra_key`" in e for e in schema_errs))
 
         # Unresolvable `--base` ref fails closed instead of silently passing.
         with scratch_dir() as tmp:
@@ -139,12 +98,8 @@ class UnsafeAuditGateTests(unittest.TestCase):
                 pathlib.Path(tmp),
                 {
                     "tools/unsafe_tcb.txt": "",
-                    "tools/unsafe_ratchet.toml": (
-                        "s1_allowlist = []\ntransmute_allowlist = []\n"
-                        "[production]\n"
-                        + "".join(f"{k} = 0\n" for k in gate.PROD_METRICS)
-                        + "[selftest]\n"
-                        + "".join(f"{k} = 0\n" for k in gate.SELFTEST_METRICS)
+                    "tools/unsafe_ratchet.toml": "".join(
+                        f"{k} = []\n" for k in gate.ALLOWLIST_KEYS
                     ),
                 },
             )
@@ -227,9 +182,7 @@ class UnsafeAuditGateTests(unittest.TestCase):
             )
             prod, _ = gate.measure_metrics(repo)
             m = prod["foo"]
-            self.assertEqual(m["interior_unsafe_fn"], 1)
-            self.assertEqual(m["per_the_contract_interior"], 0)
-            self.assertEqual(m["atomics"], 1)
+            self.assertEqual(m["per_the_contract_safe"], 0)
             self.assertEqual(m["missing_invariants"], 1)
             s1 = gate.find_s1_candidates(repo)
             self.assertIn("kernel/foo/edge.rs::with_arrow", s1)
@@ -300,13 +253,20 @@ class UnsafeAuditGateTests(unittest.TestCase):
                     "kernel/selftest/st.rs": "pub fn d() { unsafe {} }\n",
                     "lib/ntabi/lib.rs": "#![forbid(unsafe_code)]\npub mod x;\n",
                     "lib/ntabi/x.rs": 'pub type Cb = unsafe extern "C" fn();\n',
-                    "tools/unsafe_tcb.txt": "kernel/foo/listed.rs\nkernel/foo/stale.rs\n",
+                    "tools/unsafe_tcb.txt": (
+                        "kernel/foo/listed.rs  # foreign-abi\n"
+                        "kernel/foo/stale.rs  # foreign-abi\n"
+                        "kernel/foo/badcat.rs  # bogus\n"
+                        "kernel/foo/nocat.rs\n"
+                    ),
                 },
             )
             errors = gate.check_tcb_manifest(repo, repo / "tools" / "unsafe_tcb.txt")
-            self.assertEqual(len(errors), 2)
+            self.assertEqual(len(errors), 4, errors)
             self.assertTrue(any("kernel/foo/unlisted.rs" in e for e in errors))
             self.assertTrue(any("kernel/foo/stale.rs" in e for e in errors))
+            self.assertTrue(any("unknown category `bogus`" in e for e in errors))
+            self.assertTrue(any("kernel/foo/nocat.rs" in e for e in errors))
 
     def test_transmute_extern_fn_forbidden_outside_seh_and_selftest(self) -> None:
         with scratch_dir() as tmp:
@@ -468,11 +428,6 @@ class UnsafeAuditGateTests(unittest.TestCase):
             self.assertTrue(any("atomic-write-only:" in e and "WO" in e for e in errors))
             self.assertTrue(any("atomic-seqcst:" in e and "kernel/foo/bad.rs:22" in e for e in errors))
 
-            prod, _ = gate.measure_metrics(repo)
-            self.assertEqual(prod["foo"]["atomics"], 8)
-            self.assertNotIn("atomics_debt", prod["foo"])
-            self.assertEqual(prod["foo"]["seq_cst"], 2)
-
     def test_atomics_gate_bypasses_and_edge_cases(self) -> None:
         with scratch_dir() as tmp:
             repo = make_repo(
@@ -535,9 +490,6 @@ class UnsafeAuditGateTests(unittest.TestCase):
             self.assertTrue(
                 any("atomic-seqcst:" in e for e in errors), errors
             )
-            prod, _ = gate.measure_metrics(repo)
-            self.assertEqual(prod["foo"]["seq_cst"], 1)
-            self.assertEqual(prod["foo"]["atomics"], 7)
 
     def test_io_raw_deref_confinement(self) -> None:
         with scratch_dir() as tmp:
@@ -1089,6 +1041,65 @@ class UnsafeAuditGateTests(unittest.TestCase):
             }
             base_errs = gate.check_ratchet_vs_base(head_ratchet, base_ratchet)
             self.assertEqual(len(base_errs), 4, base_errs)
+
+    def test_volatile_and_asm_confinement(self) -> None:
+        with scratch_dir() as tmp:
+            repo = make_repo(
+                pathlib.Path(tmp),
+                {
+                    "kernel/memory/io.rs": "fn ok(p: *const u32) -> u32 { unsafe { p.read_volatile() } }\n",
+                    "kernel/arch/x86_64/cpu.rs": 'fn ok() { unsafe { core::arch::asm!("nop"); } }\n',
+                    "kernel/selftest/t.rs": 'fn st(p: *mut u8) { unsafe { p.write_volatile(1); core::arch::asm!("nop"); } }\n',
+                    "kernel/kcore/ok_st.rs": '#[cfg(feature = "selftest")]\nfn st(p: *mut u8) { unsafe { p.write_volatile(1); } }\n',
+                    "kernel/kcore/bad_vol.rs": "fn bad(p: *const u8) -> u8 { unsafe { p.read_volatile() } }\n",
+                    "kernel/kcore/bad_asm.rs": 'fn bad() { unsafe { core::arch::asm!("nop"); } }\n',
+                },
+            )
+            vol_errs = gate.check_volatile_confinement(
+                repo, {"volatile_allowlist": ["kernel/kcore/stale.rs"]}
+            )
+            self.assertEqual(len(vol_errs), 2, vol_errs)
+            self.assertTrue(any("bad_vol.rs" in e for e in vol_errs))
+            self.assertTrue(any("stale.rs" in e for e in vol_errs))
+
+            asm_errs = gate.check_asm_confinement(repo)
+            self.assertEqual(len(asm_errs), 1, asm_errs)
+            self.assertTrue(any("bad_asm.rs:1" in e for e in asm_errs))
+
+    def test_export_adapter_boundary_and_tcb_category(self) -> None:
+        with scratch_dir() as tmp:
+            repo = make_repo(
+                pathlib.Path(tmp),
+                {
+                    "kernel/export/defs/foo.exp": (
+                        "impl fn FooOk => foo::exports::FooOk\n"
+                        "impl var FooVar => foo::core::FooVar\n"
+                        "impl svc ZwFoo => syscall::zw_export::ZwFoo\n"
+                        "impl fn FooArch => arch::FooArch\n"
+                        "impl fn FooBad => foo::core::FooBad\n"
+                    ),
+                    "kernel/foo/exports.rs": (
+                        'pub(crate) extern "C" fn FooOk() { unsafe {} }\n'
+                    ),
+                    "kernel/foo/core.rs": (
+                        'pub(crate) extern "C" fn FooBad() { unsafe {} }\n'
+                        'pub(crate) extern "C" fn InternalCallback() {}\n'
+                    ),
+                    "tools/unsafe_tcb.txt": (
+                        "kernel/foo/core.rs  # export-boundary\n"
+                        "kernel/foo/exports.rs  # foreign-abi\n"
+                    ),
+                },
+            )
+            exp_errs = gate.check_export_adapter_boundary(repo)
+            self.assertEqual(len(exp_errs), 2, exp_errs)
+            self.assertTrue(any("routes `FooBad` to `foo::core::FooBad`" in e for e in exp_errs))
+            self.assertTrue(any("defines exported ABI fn `FooBad` outside" in e for e in exp_errs))
+
+            tcb_errs = gate.check_tcb_manifest(repo, repo / "tools/unsafe_tcb.txt")
+            self.assertEqual(len(tcb_errs), 2, tcb_errs)
+            self.assertTrue(any("kernel/foo/core.rs` is tagged `export-boundary`" in e for e in tcb_errs))
+            self.assertTrue(any("kernel/foo/exports.rs` is an export boundary file" in e for e in tcb_errs))
 
 
 if __name__ == "__main__":

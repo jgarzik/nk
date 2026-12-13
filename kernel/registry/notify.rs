@@ -15,13 +15,11 @@
 
 use super::{HIVE, key_of};
 use crate::executive::work;
-use crate::kcore::seh::{DriverCall, DriverFn, Guard};
 use crate::kcore::{Rank, SpinLock};
-use crate::memory::pool::{self, PoolArc};
+use crate::memory::pool::PoolArc;
 use crate::object::{handle, object};
 use crate::syscall::capture::{DeferredUserOut, Requestor, UserVa};
 use alloc::vec::Vec;
-use core::ffi::c_void;
 use core::sync::atomic::{AtomicI32, Ordering};
 use nk_ntabi::io::IO_STATUS_BLOCK;
 use nk_ntabi::ke::KEVENT;
@@ -34,7 +32,7 @@ use nk_ntabi::status::{
 use nk_registry::notify::{self, Watch, Watches};
 use nk_registry::{Hive, KeyId};
 
-const TAG_HIVE_NOTIFY: u32 = u32::from_le_bytes(*b"CmHn");
+pub(super) const TAG_HIVE_NOTIFY: u32 = u32::from_le_bytes(*b"CmHn");
 const TAG_SYNC_NOTIFY: u32 = u32::from_le_bytes(*b"CmSn");
 
 /// Heap-allocated synchronous watch state shared between `WATCHES` and the
@@ -206,74 +204,6 @@ fn register_watch(key: KeyId, watch: Watch<Telling>) -> Result<(), NTSTATUS> {
             Err(st)
         }
     }
-}
-
-/// `CmRegisterMachineHiveLoadedNotification`: register for notification when a
-/// machine hive (e.g. `SYSTEM`, `SOFTWARE`) is loaded. Currently invokes the
-/// driver callback immediately through SEH (`DriverCall`).
-///
-/// # Safety
-/// `callback` is a valid callable routine; `hive_name` is a readable
-/// `UNICODE_STRING`; `handle_out` is writable.
-pub(crate) unsafe extern "C" fn CmRegisterMachineHiveLoadedNotification(
-    callback: Option<unsafe extern "C" fn(*mut c_void)>,
-    context: *mut c_void,
-    hive_name: *const nk_ntabi::io::UNICODE_STRING,
-    handle_out: *mut *mut c_void,
-) -> NTSTATUS {
-    let Some(callback) = callback else {
-        return STATUS_INVALID_PARAMETER;
-    };
-    if hive_name.is_null() || handle_out.is_null() {
-        return STATUS_INVALID_PARAMETER;
-    }
-    let Ok(cookie) = pool::PoolBlock::try_alloc_zeroed(size_of::<u64>(), TAG_HIVE_NOTIFY) else {
-        return STATUS_INSUFFICIENT_RESOURCES;
-    };
-    struct UnwindCookie {
-        cookie: core::cell::Cell<Option<pool::PoolBlock>>,
-        handle_out: *mut *mut c_void,
-    }
-    impl Drop for UnwindCookie {
-        fn drop(&mut self) {
-            if let Some(block) = self.cookie.take() {
-                // SAFETY: callback unwound before returning; clear caller output handle.
-                unsafe { self.handle_out.write_unaligned(core::ptr::null_mut()) };
-                drop(block);
-            }
-        }
-    }
-    let cb: DriverFn<unsafe extern "C" fn(*mut c_void)> = DriverFn::some(callback);
-    // SAFETY: per the contract; `handle_out` is writable before invoking `cb`.
-    unsafe { handle_out.write_unaligned(cookie.as_ptr().cast_mut().cast()) };
-    crate::kcore::seh::drop_on_unwind(
-        UnwindCookie {
-            cookie: core::cell::Cell::new(Some(cookie)),
-            handle_out,
-        },
-        |guard| {
-            // SAFETY: `cb` is a valid caller callback invoked through SEH;
-            // `guard` frees `cookie` and clears `*handle_out` on unwind.
-            unsafe {
-                let _ = cb.call((context,), &Guard::Nothing);
-            }
-            if let Some(block) = guard.cookie.take() {
-                let _ = block.into_raw();
-            }
-        },
-    );
-    nk_ntabi::status::STATUS_SUCCESS
-}
-
-/// `CmUnregisterMachineHiveLoadedNotification`: release a registration handle
-/// returned by [`CmRegisterMachineHiveLoadedNotification`].
-///
-/// # Safety
-/// `handle` is null or was returned by
-/// `CmRegisterMachineHiveLoadedNotification` and has not been unregistered.
-pub(crate) unsafe extern "C" fn CmUnregisterMachineHiveLoadedNotification(handle: *mut c_void) {
-    // SAFETY: per the contract.
-    drop(unsafe { pool::PoolBlock::adopt(handle.cast()) });
 }
 
 /// [`ZwNotifyChangeKey`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-zwnotifychangekey):

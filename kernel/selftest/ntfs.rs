@@ -281,7 +281,7 @@ fn lock_and_dismount_c() -> Result<(), &'static str> {
                 let retry_delay = LOCK_RETRY_DELAY_100NS;
                 // SAFETY: relative delay at PASSIVE_LEVEL with no dispatcher object.
                 unsafe {
-                    crate::kcore::wait::KeDelayExecutionThread(0, 0, &raw const retry_delay);
+                    crate::kcore::exports::KeDelayExecutionThread(0, 0, &raw const retry_delay);
                 }
             }
         }
@@ -716,7 +716,7 @@ fn recovery_proof() -> Result<(), &'static str> {
         let ctx = unsafe { &mut *param.cast::<CloseCtx>() };
         let delay: i64 = -(40 * 10_000);
         // SAFETY: passive-level relative delay with no dispatcher object.
-        unsafe { crate::kcore::wait::KeDelayExecutionThread(0, 0, &raw const delay) };
+        unsafe { crate::kcore::exports::KeDelayExecutionThread(0, 0, &raw const delay) };
         file::close(ctx.handle);
         // SAFETY: `done` is an initialized notification event owned by caller.
         unsafe { crate::kcore::wait::set_event_raw(&raw mut ctx.done, 0) };
@@ -740,7 +740,7 @@ fn recovery_proof() -> Result<(), &'static str> {
     ctx.item.Parameter = (&raw mut ctx).cast();
     // SAFETY: `ctx` remains pinned on stack until `ctx.done` is signaled.
     unsafe {
-        crate::executive::work::ExQueueWorkItem(
+        crate::executive::exports::ExQueueWorkItem(
             &raw mut ctx.item,
             nk_ntabi::ex::DELAYED_WORK_QUEUE,
         );
@@ -788,7 +788,7 @@ fn pagefile_proof() -> Result<(), &'static str> {
     let proc = proc_ref.as_ptr();
     let mut apc_state = core::mem::MaybeUninit::<nk_ntabi::ke::KAPC_STATE>::zeroed();
     // SAFETY: `proc` is kept alive by `proc_ref`.
-    unsafe { process::KeStackAttachProcess(proc, apc_state.as_mut_ptr()) };
+    unsafe { crate::process::exports::KeStackAttachProcess(proc, apc_state.as_mut_ptr()) };
 
     let res = (|| -> Result<(), &'static str> {
         let cur = (-1isize) as usize as *mut c_void;
@@ -877,7 +877,7 @@ fn pagefile_proof() -> Result<(), &'static str> {
     })();
 
     // SAFETY: paired with `KeStackAttachProcess`.
-    unsafe { process::KeUnstackDetachProcess(apc_state.as_mut_ptr()) };
+    unsafe { crate::process::exports::KeUnstackDetachProcess(apc_state.as_mut_ptr()) };
     drop(proc_ref);
     res?;
     crate::memory::pagefile::close_idle_pagefiles();

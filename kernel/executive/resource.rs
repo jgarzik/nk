@@ -31,9 +31,9 @@
 
 #![allow(non_snake_case)]
 
-use crate::kcore::{kspin, thread, wait};
-use crate::memory::pool;
-use core::mem::MaybeUninit;
+pub(super) use crate::kcore::{kspin, thread, wait};
+pub(super) use crate::memory::pool;
+pub(super) use core::mem::MaybeUninit;
 pub(crate) use nk_executive::resource::Shared;
 use nk_executive::resource::{Acquire, OwnerEntry, Release, Resource};
 use nk_ntabi::ex::{ERESOURCE, OWNER_ENTRY};
@@ -56,7 +56,7 @@ const FIRST_TABLE: u32 = 4;
 /// A thread waiting for a resource. It lives on that thread's stack,
 /// which stays put while the thread sleeps: until its event is set.
 #[repr(C)]
-struct Waiter {
+pub(super) struct Waiter {
     /// What the thread sleeps on. First, so that the resource's waiter
     /// fields point at a dispatcher object, as on Windows.
     event: KEVENT,
@@ -71,7 +71,7 @@ struct Waiter {
 /// # Invariants
 /// `resource` points to a live, initialized `ERESOURCE` whose `SpinLock` is
 /// held by `_guard` for the entire lifetime of `self`.
-struct Locked {
+pub(super) struct Locked {
     resource: *mut ERESOURCE,
     _guard: kspin::KSpinLockGuard,
 }
@@ -80,7 +80,7 @@ impl Locked {
     /// # Safety
     /// `resource` points to an initialised `ERESOURCE` that stays valid
     /// while the lock is held.
-    unsafe fn take(resource: *mut ERESOURCE) -> Self {
+    pub(super) unsafe fn take(resource: *mut ERESOURCE) -> Self {
         let spin_lock = resource
             .wrapping_byte_add(core::mem::offset_of!(ERESOURCE, SpinLock))
             .cast();
@@ -90,7 +90,7 @@ impl Locked {
     }
 
     /// The resource's state as the logic sees it.
-    fn read(&self) -> Resource {
+    pub(super) fn read(&self) -> Resource {
         let resource = self.resource;
         // SAFETY: `self` holds `resource`'s spin lock and `resource` is live.
         let flag = unsafe { (*resource).Flag };
@@ -118,7 +118,7 @@ impl Locked {
     }
 
     /// Store the state the logic left.
-    fn write(&mut self, state: &Resource) {
+    pub(super) fn write(&mut self, state: &Resource) {
         let resource = self.resource;
         // SAFETY: `self` holds `resource`'s spin lock exclusively and `resource` is live.
         unsafe { (*resource).Flag = state.flag };
@@ -154,7 +154,7 @@ impl Locked {
     }
 
     /// The owners in the table.
-    fn owners(&mut self) -> &mut [OwnerEntry] {
+    pub(super) fn owners(&mut self) -> &mut [OwnerEntry] {
         let size = self.table_size();
         if size == 0 {
             return &mut [];
@@ -186,7 +186,7 @@ impl Locked {
 
     /// Let in the waiters a release or a conversion made room for. Returns
     /// them, linked through `next`, to be woken once the spin lock is dropped.
-    fn grant(&mut self, state: &mut Resource, then: Release) -> *mut Waiter {
+    pub(super) fn grant(&mut self, state: &mut Resource, then: Release) -> *mut Waiter {
         match then {
             Release::Done => core::ptr::null_mut(),
             Release::WakeExclusive => {
@@ -515,7 +515,7 @@ fn long_wait(resource: usize, exclusive: bool, owner: usize) {
 /// # Safety
 /// `waiters` came from `grant` and the resource's spin lock has been
 /// dropped since.
-unsafe fn wake(mut waiters: *mut Waiter) {
+pub(super) unsafe fn wake(mut waiters: *mut Waiter) {
     while !waiters.is_null() {
         // SAFETY: a waiter taken off its queue stays live until its event is set;
         // read `next` before signaling `event`.
@@ -529,7 +529,7 @@ unsafe fn wake(mut waiters: *mut Waiter) {
     }
 }
 
-fn not_owned(resource_addr: usize, thread: usize) -> ! {
+pub(super) fn not_owned(resource_addr: usize, thread: usize) -> ! {
     crate::debug::bugcheck(format_args!(
         "0x000000E3 RESOURCE_NOT_OWNED: the resource at {resource_addr:#x} is not owned by \
          thread {thread:#x} in the way it gives it up"
@@ -548,32 +548,6 @@ pub(crate) fn init(resource: &mut MaybeUninit<ERESOURCE>) -> NTSTATUS {
     let entry = &raw mut res.SystemResourcesList;
     res.SystemResourcesList.Flink = entry;
     res.SystemResourcesList.Blink = entry;
-    STATUS_SUCCESS
-}
-
-/// [`ExInitializeResourceLite`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exinitializeresourcelite).
-///
-/// # Safety
-/// `resource` points to writable storage for an `ERESOURCE` that nothing
-/// else is using.
-#[deprecated(note = "NT export shim; interior code must call `executive::resource::init`")]
-pub(crate) unsafe extern "C" fn ExInitializeResourceLite(resource: *mut ERESOURCE) -> NTSTATUS {
-    // SAFETY: per the contract.
-    init(unsafe { &mut *resource.cast::<MaybeUninit<ERESOURCE>>() })
-}
-
-/// [`ExReinitializeResourceLite`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exreinitializeresourcelite):
-/// back to a resource nobody owns, keeping its owner table.
-///
-/// # Safety
-/// `resource` points to an initialised `ERESOURCE` that no thread owns
-/// or waits for.
-pub(crate) unsafe extern "C" fn ExReinitializeResourceLite(resource: *mut ERESOURCE) -> NTSTATUS {
-    // SAFETY: per the contract.
-    let mut lock = unsafe { Locked::take(resource) };
-    let mut state = lock.read();
-    state.reinitialize(lock.owners());
-    lock.write(&state);
     STATUS_SUCCESS
 }
 
@@ -596,142 +570,11 @@ pub(crate) unsafe fn delete(resource: *mut ERESOURCE) -> NTSTATUS {
     STATUS_SUCCESS
 }
 
-/// [`ExDeleteResourceLite`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exdeleteresourcelite):
-/// free what the kernel allocated for the resource.
-///
-/// # Safety
-/// `resource` points to an initialised `ERESOURCE` that no thread owns,
-/// waits for or will use again.
-#[deprecated(note = "NT export shim; interior code must call `executive::resource::delete`")]
-pub(crate) unsafe extern "C" fn ExDeleteResourceLite(resource: *mut ERESOURCE) -> NTSTATUS {
-    // SAFETY: per the contract.
-    unsafe { delete(resource) }
-}
-
-/// [`ExAcquireResourceExclusiveLite`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exacquireresourceexclusivelite).
-///
-/// # Safety
-/// `resource` points to an initialised `ERESOURCE` that stays valid
-/// until this returns; with `wait` the caller is below `DISPATCH_LEVEL`.
-pub(crate) unsafe extern "C" fn ExAcquireResourceExclusiveLite(
-    resource: *mut ERESOURCE,
-    wait: u8,
-) -> u8 {
-    // SAFETY: per the contract.
-    u8::from(unsafe { acquire(resource, wait != 0, None) })
-}
-
-/// [`ExAcquireResourceSharedLite`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exacquireresourcesharedlite).
-///
-/// # Safety
-/// As `ExAcquireResourceExclusiveLite`.
-pub(crate) unsafe extern "C" fn ExAcquireResourceSharedLite(
-    resource: *mut ERESOURCE,
-    wait: u8,
-) -> u8 {
-    // SAFETY: per the contract.
-    u8::from(unsafe { acquire(resource, wait != 0, Some(Shared::Plain)) })
-}
-
-/// [`ExEnterCriticalRegionAndAcquireResourceExclusive`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exentercriticalregionandacquireresourceexclusive):
-/// enter a critical region, acquire `resource` exclusively (waiting), and
-/// return the calling thread's Win32 thread pointer (`KTHREAD.Win32Thread`).
-///
-/// # Safety
-/// As `ExAcquireResourceExclusiveLite`.
-pub(crate) unsafe extern "C" fn ExEnterCriticalRegionAndAcquireResourceExclusive(
-    resource: *mut ERESOURCE,
-) -> *mut core::ffi::c_void {
-    crate::kcore::mutex::enter_critical_region();
-    // SAFETY: per the contract.
-    unsafe { acquire(resource, true, None) };
-    crate::process::process::current_win32_thread()
-}
-
-/// [`ExEnterCriticalRegionAndAcquireResourceShared`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exentercriticalregionandacquireresourceshared):
-/// enter a critical region, acquire `resource` shared (waiting), and return
-/// the calling thread's Win32 thread pointer (`KTHREAD.Win32Thread`).
-///
-/// # Safety
-/// As `ExAcquireResourceExclusiveLite`.
-pub(crate) unsafe extern "C" fn ExEnterCriticalRegionAndAcquireResourceShared(
-    resource: *mut ERESOURCE,
-) -> *mut core::ffi::c_void {
-    crate::kcore::mutex::enter_critical_region();
-    // SAFETY: per the contract.
-    unsafe { acquire(resource, true, Some(Shared::Plain)) };
-    crate::process::process::current_win32_thread()
-}
-
-/// `ExEnterPriorityRegionAndAcquireResourceShared`: enter a priority/critical
-/// region, acquire `resource` shared (waiting), and return `KTHREAD.Win32Thread`.
-///
-/// # Safety
-/// As `ExAcquireResourceExclusiveLite`.
-pub(crate) unsafe extern "C" fn ExEnterPriorityRegionAndAcquireResourceShared(
-    resource: *mut ERESOURCE,
-) -> *mut core::ffi::c_void {
-    crate::kcore::mutex::enter_critical_region();
-    // SAFETY: per the contract.
-    unsafe { acquire(resource, true, Some(Shared::Plain)) };
-    crate::process::process::current_win32_thread()
-}
-
-/// [`ExReleaseResourceAndLeaveCriticalRegion`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exreleaseresourceandleavecriticalregion):
-/// release `resource` and leave the critical region entered with it.
-///
-/// # Safety
-/// `resource` points to an initialised `ERESOURCE` owned by the caller.
-pub(crate) unsafe extern "C" fn ExReleaseResourceAndLeaveCriticalRegion(resource: *mut ERESOURCE) {
-    // SAFETY: per the contract.
-    drop(unsafe { ResourceGuard::from_raw_for_thread(resource, thread::current_id()) });
-    crate::kcore::mutex::leave_critical_region();
-}
-
-/// [`ExAcquireSharedStarveExclusive`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exacquiresharedstarveexclusive).
-///
-/// # Safety
-/// As `ExAcquireResourceExclusiveLite`.
-pub(crate) unsafe extern "C" fn ExAcquireSharedStarveExclusive(
-    resource: *mut ERESOURCE,
-    wait: u8,
-) -> u8 {
-    // SAFETY: per the contract.
-    u8::from(unsafe { acquire(resource, wait != 0, Some(Shared::StarveExclusive)) })
-}
-
-/// [`ExAcquireSharedWaitForExclusive`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exacquiresharedwaitforexclusive).
-///
-/// # Safety
-/// As `ExAcquireResourceExclusiveLite`.
-pub(crate) unsafe extern "C" fn ExAcquireSharedWaitForExclusive(
-    resource: *mut ERESOURCE,
-    wait: u8,
-) -> u8 {
-    // SAFETY: per the contract.
-    u8::from(unsafe { acquire(resource, wait != 0, Some(Shared::WaitForExclusive)) })
-}
-
-/// [`ExReleaseResourceForThreadLite`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exreleaseresourceforthreadlite):
-/// give up one acquisition by `thread`, which is what
-/// `ExGetCurrentResourceThread` returned to the thread that acquired.
-///
-/// # Safety
-/// `resource` points to an initialised `ERESOURCE`.
-#[deprecated(note = "NT export shim; interior code must use `ResourceGuard`")]
-pub(crate) unsafe extern "C" fn ExReleaseResourceForThreadLite(
-    resource: *mut ERESOURCE,
-    thread: usize,
-) {
-    // SAFETY: per the contract.
-    drop(unsafe { ResourceGuard::from_raw_for_thread(resource, thread) });
-}
-
 /// Transfer the calling thread's ownership of `resource` to `owner`.
 ///
 /// # Safety
 /// `resource` points to an initialized non-fast `ERESOURCE` owned by the caller.
-unsafe fn set_owner_pointer(resource: *mut ERESOURCE, owner: usize) {
+pub(super) unsafe fn set_owner_pointer(resource: *mut ERESOURCE, owner: usize) {
     let me = thread::current_id();
     // SAFETY: caller guarantees `resource` is an initialized `ERESOURCE` owned by this thread.
     let mut lock = unsafe { Locked::take(resource) };
@@ -749,78 +592,6 @@ unsafe fn set_owner_pointer(resource: *mut ERESOURCE, owner: usize) {
     lock.write(&state);
 }
 
-/// [`ExSetResourceOwnerPointer`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exsetresourceownerpointer):
-/// the calling thread's ownership passes to `owner`, which another
-/// thread later names to `ExReleaseResourceForThreadLite`. A resource
-/// not owned by the caller is `RESOURCE_NOT_OWNED`; one with the "fast"
-/// flag (bit 0 of `Flag`) is Windows' bugcheck 0x1C6.
-///
-/// # Safety
-/// `resource` points to an initialised `ERESOURCE`.
-#[deprecated(
-    note = "NT export shim; interior code must call `executive::resource::set_owner_pointer`"
-)]
-pub(crate) unsafe extern "C" fn ExSetResourceOwnerPointer(resource: *mut ERESOURCE, owner: usize) {
-    // SAFETY: per the contract.
-    unsafe { set_owner_pointer(resource, owner) };
-}
-
-/// [`ExSetResourceOwnerPointerEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exsetresourceownerpointerex):
-/// transfer the calling thread's ownership of `resource` to `owner`.
-///
-/// # Safety
-/// `resource` points to an initialised `ERESOURCE`.
-pub(crate) unsafe extern "C" fn ExSetResourceOwnerPointerEx(
-    resource: *mut ERESOURCE,
-    owner: usize,
-    _flags: u32,
-) {
-    // SAFETY: per the contract.
-    unsafe { set_owner_pointer(resource, owner) };
-}
-
-/// [`ExReleaseResourceLite`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exreleaseresourcelite).
-///
-/// # Safety
-/// `resource` points to an initialised `ERESOURCE`.
-pub(crate) unsafe extern "C" fn ExReleaseResourceLite(resource: *mut ERESOURCE) {
-    // SAFETY: per the contract.
-    drop(unsafe { ResourceGuard::from_raw_for_thread(resource, thread::current_id()) });
-}
-
-/// [`ExConvertExclusiveToSharedLite`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exconvertexclusivetosharedlite):
-/// the caller's exclusive access becomes shared, and the threads
-/// waiting for shared access join it.
-///
-/// # Safety
-/// `resource` points to an initialised `ERESOURCE`.
-pub(crate) unsafe extern "C" fn ExConvertExclusiveToSharedLite(resource: *mut ERESOURCE) {
-    let me = thread::current_id();
-    let waiters = {
-        // SAFETY: caller guarantees `resource` is an initialized `ERESOURCE`.
-        let mut lock = unsafe { Locked::take(resource) };
-        let mut state = lock.read();
-        let Ok(then) = state.convert_exclusive_to_shared(me) else {
-            not_owned(resource.addr(), me);
-        };
-        let waiters = lock.grant(&mut state, then);
-        lock.write(&state);
-        waiters
-    };
-    // SAFETY: `waiters` came from `grant` and `lock` has been dropped.
-    unsafe { wake(waiters) };
-}
-
-/// [`ExIsResourceAcquiredExclusiveLite`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exisresourceacquiredexclusivelite).
-///
-/// # Safety
-/// `resource` points to an initialised `ERESOURCE`.
-pub(crate) unsafe extern "C" fn ExIsResourceAcquiredExclusiveLite(resource: *mut ERESOURCE) -> u8 {
-    // SAFETY: per the contract.
-    let lock = unsafe { Locked::take(resource) };
-    u8::from(lock.read().is_acquired_exclusive(thread::current_id()))
-}
-
 /// Return how many times the current thread holds `resource` (shared or exclusive).
 ///
 /// # Safety
@@ -830,104 +601,6 @@ pub(crate) unsafe fn is_acquired_shared(resource: *mut ERESOURCE) -> u32 {
     let mut lock = unsafe { Locked::take(resource) };
     lock.read()
         .is_acquired_shared(lock.owners(), thread::current_id())
-}
-
-/// [`ExIsResourceAcquiredSharedLite`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exisresourceacquiredsharedlite):
-/// how many times the caller has acquired the resource, either way.
-///
-/// # Safety
-/// `resource` points to an initialised `ERESOURCE`.
-pub(crate) unsafe extern "C" fn ExIsResourceAcquiredSharedLite(resource: *mut ERESOURCE) -> u32 {
-    // SAFETY: per the contract.
-    unsafe { is_acquired_shared(resource) }
-}
-
-/// [`ExGetExclusiveWaiterCount`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exgetexclusivewaitercount).
-///
-/// # Safety
-/// `resource` points to an initialised `ERESOURCE`.
-pub(crate) unsafe extern "C" fn ExGetExclusiveWaiterCount(resource: *mut ERESOURCE) -> u32 {
-    // SAFETY: caller guarantees `resource` is an initialized `ERESOURCE`.
-    let _lock = unsafe { Locked::take(resource) };
-    // SAFETY: `_lock` holds `resource`'s spin lock.
-    unsafe { (*resource).NumberOfExclusiveWaiters }
-}
-
-/// [`ExGetSharedWaiterCount`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exgetsharedwaitercount).
-///
-/// # Safety
-/// `resource` points to an initialised `ERESOURCE`.
-pub(crate) unsafe extern "C" fn ExGetSharedWaiterCount(resource: *mut ERESOURCE) -> u32 {
-    // SAFETY: caller guarantees `resource` is an initialized `ERESOURCE`.
-    let _lock = unsafe { Locked::take(resource) };
-    // SAFETY: `_lock` holds `resource`'s spin lock.
-    unsafe { (*resource).NumberOfSharedWaiters }
-}
-
-/// `ExInitializeFastResource`: initialize an `ERESOURCE` as a fast executive
-/// resource (`Flag |= 1`).
-///
-/// # Safety
-/// `resource` points to uninitialized or deleted `ERESOURCE` storage.
-pub(crate) unsafe extern "C" fn ExInitializeFastResource(resource: *mut ERESOURCE) -> NTSTATUS {
-    // SAFETY: per the contract.
-    let st = init(unsafe { &mut *resource.cast::<MaybeUninit<ERESOURCE>>() });
-    if st == STATUS_SUCCESS {
-        // SAFETY: `resource` was just initialized above and is exclusively owned.
-        unsafe { (*resource).Flag |= 1 };
-    }
-    st
-}
-
-/// `ExInitializeFastOwnerEntry`: initialize a 72-byte `_FAST_OWNER_ENTRY`.
-///
-/// # Safety
-/// `owner_entry` points to 72 writable bytes.
-pub(crate) unsafe extern "C" fn ExInitializeFastOwnerEntry(owner_entry: *mut u8) {
-    if !owner_entry.is_null() {
-        // SAFETY: per the contract (`sizeof(_FAST_OWNER_ENTRY) == 72`).
-        unsafe { core::ptr::write_bytes(owner_entry, 0, 72) };
-    }
-}
-
-/// `ExAcquireFastResourceExclusive`: acquire a fast executive resource exclusively.
-///
-/// # Safety
-/// `resource` points to an initialized fast `ERESOURCE`; `owner_entry` points
-/// to a caller-supplied `_FAST_OWNER_ENTRY`.
-pub(crate) unsafe extern "C" fn ExAcquireFastResourceExclusive(
-    resource: *mut ERESOURCE,
-    _owner_entry: *mut u8,
-    wait: u8,
-) -> u8 {
-    // SAFETY: per the contract.
-    u8::from(unsafe { acquire(resource, wait != 0, None) })
-}
-
-/// `ExAcquireFastResourceShared`: acquire a fast executive resource shared.
-///
-/// # Safety
-/// `resource` points to an initialized fast `ERESOURCE`; `owner_entry` points
-/// to a caller-supplied `_FAST_OWNER_ENTRY`.
-pub(crate) unsafe extern "C" fn ExAcquireFastResourceShared(
-    resource: *mut ERESOURCE,
-    _owner_entry: *mut u8,
-    wait: u8,
-) -> u8 {
-    // SAFETY: per the contract.
-    u8::from(unsafe { acquire(resource, wait != 0, Some(Shared::Plain)) })
-}
-
-/// `ExReleaseFastResource`: release a fast executive resource.
-///
-/// # Safety
-/// `resource` points to an initialized fast `ERESOURCE` held by the caller.
-pub(crate) unsafe extern "C" fn ExReleaseFastResource(
-    resource: *mut ERESOURCE,
-    _owner_entry: *mut u8,
-) {
-    // SAFETY: per the contract.
-    drop(unsafe { ResourceGuard::from_raw_for_thread(resource, thread::current_id()) });
 }
 
 // ---- tests --------------------------------------------------------------
@@ -963,22 +636,30 @@ mod embedded_tests {
 
     fn exclusive(wait: bool) -> bool {
         // SAFETY: see above.
-        unsafe { ExAcquireResourceExclusiveLite(res(), u8::from(wait)) != 0 }
+        unsafe {
+            crate::executive::exports::ExAcquireResourceExclusiveLite(res(), u8::from(wait)) != 0
+        }
     }
 
     fn shared(wait: bool) -> bool {
         // SAFETY: see above.
-        unsafe { ExAcquireResourceSharedLite(res(), u8::from(wait)) != 0 }
+        unsafe {
+            crate::executive::exports::ExAcquireResourceSharedLite(res(), u8::from(wait)) != 0
+        }
     }
 
     fn starving(wait: bool) -> bool {
         // SAFETY: see above.
-        unsafe { ExAcquireSharedStarveExclusive(res(), u8::from(wait)) != 0 }
+        unsafe {
+            crate::executive::exports::ExAcquireSharedStarveExclusive(res(), u8::from(wait)) != 0
+        }
     }
 
     fn yielding(wait: bool) -> bool {
         // SAFETY: see above.
-        unsafe { ExAcquireSharedWaitForExclusive(res(), u8::from(wait)) != 0 }
+        unsafe {
+            crate::executive::exports::ExAcquireSharedWaitForExclusive(res(), u8::from(wait)) != 0
+        }
     }
 
     fn try_exclusive() -> bool {
@@ -987,16 +668,18 @@ mod embedded_tests {
 
     fn let_go() {
         // SAFETY: see above; the caller owns the resource.
-        unsafe { ExReleaseResourceLite(res()) }
+        unsafe { crate::executive::exports::ExReleaseResourceLite(res()) }
     }
 
     /// Whether the caller owns it exclusively, how often it has acquired
     /// it, and the "owned exclusively" flag.
     fn held() -> (bool, u32, u16) {
         // SAFETY: `RESOURCE` is a static initialized `ERESOURCE`.
-        let excl = unsafe { ExIsResourceAcquiredExclusiveLite(res()) } != 0;
+        let excl =
+            unsafe { crate::executive::exports::ExIsResourceAcquiredExclusiveLite(res()) } != 0;
         // SAFETY: `RESOURCE` is a static initialized `ERESOURCE`.
-        let shared_cnt = unsafe { ExIsResourceAcquiredSharedLite(res()) };
+        let shared_cnt =
+            unsafe { crate::executive::exports::ExIsResourceAcquiredSharedLite(res()) };
         // SAFETY: `RESOURCE` is a static initialized `ERESOURCE`.
         let flag = unsafe { (*res()).Flag } & RESOURCE_OWNED_EXCLUSIVE;
         (excl, shared_cnt, flag)
@@ -1005,9 +688,9 @@ mod embedded_tests {
     /// How many threads wait for it exclusively, and shared.
     fn waiters() -> (u32, u32) {
         // SAFETY: `RESOURCE` is a static initialized `ERESOURCE`.
-        let excl = unsafe { ExGetExclusiveWaiterCount(res()) };
+        let excl = unsafe { crate::executive::exports::ExGetExclusiveWaiterCount(res()) };
         // SAFETY: `RESOURCE` is a static initialized `ERESOURCE`.
-        let shared_cnt = unsafe { ExGetSharedWaiterCount(res()) };
+        let shared_cnt = unsafe { crate::executive::exports::ExGetSharedWaiterCount(res()) };
         (excl, shared_cnt)
     }
 
@@ -1023,13 +706,13 @@ mod embedded_tests {
         // SAFETY: `GO` is static test storage not waited on during setup.
         unsafe { wait::init_event_raw(GO.ptr(), crate::kcore::EventKind::Notification, false) };
         // SAFETY: `RESOURCE` is writable static storage exclusively owned during setup.
-        unsafe { ExInitializeResourceLite(res()) }
+        unsafe { crate::executive::exports::ExInitializeResourceLite(res()) }
     }
 
     /// Free what the resource holds; the pool must be as it was `before`.
     fn delete(before: nk_memory::heap::Usage) -> Result<(), &'static str> {
         // SAFETY: the static resource, which no thread uses any more.
-        if unsafe { ExDeleteResourceLite(res()) } != STATUS_SUCCESS {
+        if unsafe { crate::executive::exports::ExDeleteResourceLite(res()) } != STATUS_SUCCESS {
             return Err("deleting a resource failed");
         }
         if pool::usage_excluding_workers() != before {
@@ -1055,7 +738,12 @@ mod embedded_tests {
         if release_by_name {
             // SAFETY: the static resource, owned by this thread, named as
             // `ExGetCurrentResourceThread` names it.
-            unsafe { ExReleaseResourceForThreadLite(res(), thread::current_id()) };
+            unsafe {
+                crate::executive::exports::ExReleaseResourceForThreadLite(
+                    res(),
+                    thread::current_id(),
+                )
+            };
         } else {
             let_go();
         }
@@ -1173,7 +861,7 @@ mod embedded_tests {
 
             exclusive(true);
             // SAFETY: the static resource, owned exclusively by this thread.
-            unsafe { ExConvertExclusiveToSharedLite(res()) };
+            unsafe { crate::executive::exports::ExConvertExclusiveToSharedLite(res()) };
             if held() != (false, 1, 0) {
                 return Err("exclusive access was not converted to shared");
             }
@@ -1181,7 +869,12 @@ mod embedded_tests {
             for take in [exclusive, shared] {
                 take(true);
                 // SAFETY: the static resource, owned by this thread.
-                unsafe { ExReleaseResourceForThreadLite(res(), thread::current_id()) };
+                unsafe {
+                    crate::executive::exports::ExReleaseResourceForThreadLite(
+                        res(),
+                        thread::current_id(),
+                    )
+                };
                 if held() != (false, 0, 0) {
                     return Err("a release that names the thread did not release");
                 }
@@ -1192,7 +885,8 @@ mod embedded_tests {
         leave_critical_region();
         result?;
         // SAFETY: the static resource, which nobody owns.
-        if unsafe { ExReinitializeResourceLite(res()) } != STATUS_SUCCESS || held() != (false, 0, 0)
+        if unsafe { crate::executive::exports::ExReinitializeResourceLite(res()) } != STATUS_SUCCESS
+            || held() != (false, 0, 0)
         {
             return Err("a reinitialised resource is not as new");
         }
@@ -1400,7 +1094,7 @@ mod embedded_tests {
                     write_inside(round);
                     let_go();
                     // SAFETY: the static resource, owned exclusively here.
-                    unsafe { ExConvertExclusiveToSharedLite(res()) };
+                    unsafe { crate::executive::exports::ExConvertExclusiveToSharedLite(res()) };
                     read_inside(round);
                     let_go();
                 }
@@ -1426,7 +1120,12 @@ mod embedded_tests {
                     yielding(true);
                     read_inside(round);
                     // SAFETY: the static resource, owned by this thread.
-                    unsafe { ExReleaseResourceForThreadLite(res(), thread::current_id()) };
+                    unsafe {
+                        crate::executive::exports::ExReleaseResourceForThreadLite(
+                            res(),
+                            thread::current_id(),
+                        )
+                    };
                 }
             }
             leave_critical_region();

@@ -5,11 +5,13 @@ pub(crate) mod bugcheck;
 pub(crate) mod dpc;
 pub(crate) mod entropy;
 pub(crate) mod expand;
+pub(crate) mod exports;
 pub(crate) mod interrupt;
 pub(crate) mod ipi;
 pub(crate) mod irql;
 pub(crate) mod kinterrupt;
 pub(crate) mod kspin;
+pub(crate) mod kuser;
 pub(crate) mod mutex;
 pub(crate) mod object;
 pub(crate) mod pcr;
@@ -50,22 +52,6 @@ pub(crate) fn trap_self_test() -> Result<(), &'static str> {
     Ok(())
 }
 
-/// `KeInvalidateRangeAllCaches`: flush and invalidate CPU caches covering
-/// `[base, base + length)` (imported by `cdd.dll`).
-///
-/// # Safety
-/// `base` is null or readable for `length` bytes.
-#[allow(non_snake_case)]
-pub(crate) unsafe extern "C" fn KeInvalidateRangeAllCaches(
-    base: *const core::ffi::c_void,
-    length: u32,
-) {
-    if base.is_null() || length == 0 {
-        return;
-    }
-    crate::arch::invalidate_cache_range(base.addr(), length as usize);
-}
-
 /// `NtFlushProcessWriteBuffers`: execute a full memory barrier on every online
 /// processor (imported by `d3d11.dll`).
 pub(crate) fn flush_process_write_buffers(
@@ -84,21 +70,4 @@ pub(crate) fn flush_process_write_buffers(
         core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
     }
     Ok(NtSuccess::SUCCESS)
-}
-
-/// `KeInvalidateAllCaches`: invalidate CPU caches across every online processor
-/// (imported by `dxgmms1.sys` and `dxgmms2.sys`). Returns `TRUE` (`1`).
-#[allow(non_snake_case)]
-pub(crate) extern "C" fn KeInvalidateAllCaches() -> u8 {
-    crate::arch::invalidate_all_caches();
-    1
-}
-
-/// `KeSweepLocalCaches`: write back and invalidate the current processor's
-/// caches (`ehstortcgdrv.sys`, `fvevol.sys`). The pinned kernel's routine
-/// is `wbinvd`: this processor only, at any IRQL. `fvevol.sys` calls it at
-/// `HIGH_LEVEL` from its bugcheck callback, with the other processors stopped.
-#[allow(non_snake_case)]
-pub(crate) extern "C" fn KeSweepLocalCaches() {
-    crate::arch::sweep_local_caches();
 }

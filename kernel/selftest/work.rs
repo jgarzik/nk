@@ -1,7 +1,6 @@
 //! Tests of work items and the worker threads.
 
 use crate::executive::work;
-use crate::io::device;
 use crate::memory::pool;
 use crate::test::{Group, Report};
 use nk_bootinfo::BootInfo;
@@ -39,7 +38,7 @@ fn with_device(
     // SAFETY: a zeroed driver object is enough to hang a nameless device
     // on; both are freed below.
     let status = unsafe {
-        device::IoCreateDevice(
+        crate::io::exports::IoCreateDevice(
             driver,
             0,
             core::ptr::null(),
@@ -52,7 +51,7 @@ fn with_device(
     let result = if status == 0 {
         let result = test(device_object);
         // SAFETY: created just above, with nothing referring to it.
-        unsafe { device::IoDeleteDevice(device_object) };
+        unsafe { crate::io::exports::IoDeleteDevice(device_object) };
         result
     } else {
         Err("could not create a device object")
@@ -80,7 +79,7 @@ fn delete_race() -> Result<u64, &'static str> {
         let mut device_object = core::ptr::null_mut();
         // SAFETY: the test's own zeroed driver object.
         let status = unsafe {
-            device::IoCreateDevice(
+            crate::io::exports::IoCreateDevice(
                 driver,
                 0,
                 core::ptr::null(),

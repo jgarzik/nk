@@ -7,7 +7,7 @@
 //! in the kernel and in host unit tests against fake memory. Every module
 //! except `heap` is safe Rust; `heap::Arena` accesses block headers and guard
 //! bytes through raw pointers so live allocations never alias a Rust slice
-//! over the whole arena (`doc/UNSAFE.md`).
+//! over the whole arena (`doc/BOUNDARIES.md`).
 
 #![cfg_attr(not(test), no_std)]
 #![deny(unsafe_code)]

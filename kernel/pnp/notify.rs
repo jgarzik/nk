@@ -23,21 +23,21 @@
 
 #![allow(non_snake_case)]
 
-use crate::kcore::seh::{self, Guard};
-use crate::kcore::{Rank, SpinLock};
-use crate::memory::pool;
-use crate::object::object;
+pub(super) use crate::kcore::seh::{self, Guard};
+pub(super) use crate::kcore::{Rank, SpinLock};
+pub(super) use crate::memory::pool;
+pub(super) use crate::object::object;
 use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::ffi::c_void;
-use nk_ntabi::io::{DRIVER_OBJECT, UNICODE_STRING};
-use nk_ntabi::ke::KEVENT;
-use nk_ntabi::pnp::*;
-use nk_ntabi::status::*;
-use nk_pnp::notify::{Finished, Registrations, ReleasedRefs, Spec, Unregistered};
+pub(super) use nk_ntabi::io::UNICODE_STRING;
+pub(super) use nk_ntabi::ke::KEVENT;
+pub(super) use nk_ntabi::pnp::*;
+pub(super) use nk_ntabi::status::*;
+use nk_pnp::notify::{Finished, Registrations, ReleasedRefs};
 
-static REGISTRATIONS: SpinLock<Registrations<object::ObRef<KEVENT>>> =
+pub(super) static REGISTRATIONS: SpinLock<Registrations<object::ObRef<KEVENT>>> =
     SpinLock::new(Rank::PnpNotifyRegistrations, Registrations::new());
 
 /// Release the object references held by a removed registration, outside
@@ -46,7 +46,7 @@ static REGISTRATIONS: SpinLock<Registrations<object::ObRef<KEVENT>>> =
 /// # Safety
 /// `refs.driver` and (when nonzero) `refs.target` are the registration's own
 /// references.
-unsafe fn release_refs(refs: ReleasedRefs) {
+pub(super) unsafe fn release_refs(refs: ReleasedRefs) {
     if refs.target != 0 {
         // SAFETY: registration owns one live OB reference to `refs.target`.
         drop(unsafe { object::ObRef::adopt(refs.target as *mut u8) });
@@ -86,7 +86,7 @@ unsafe fn undo_call(context: *mut c_void) {
 /// Call `callback(structure, context)` for the registration `id` of `category`,
 /// if it is still registered, returning the callback's `NTSTATUS` (or
 /// `STATUS_SUCCESS` if the registration was removed before invocation).
-fn call(id: u64, category: u32, structure_addr: usize) -> NTSTATUS {
+pub(super) fn call(id: u64, category: u32, structure_addr: usize) -> NTSTATUS {
     let me = crate::kcore::pcr::current_thread() as usize;
     let Some(active) = REGISTRATIONS.lock().begin_call(id, category, me) else {
         return STATUS_SUCCESS;
@@ -118,7 +118,7 @@ fn call(id: u64, category: u32, structure_addr: usize) -> NTSTATUS {
 }
 
 /// Tell `ids` that the interface `link` of `class` arrived or went.
-fn tell(ids: &[u64], class: &[u8; 16], link: &str, arrived: bool) {
+pub(super) fn tell(ids: &[u64], class: &[u8; 16], link: &str, arrived: bool) {
     if ids.is_empty() {
         return;
     }
@@ -457,153 +457,6 @@ pub(crate) fn interface_changed(class: &[u8; 16], link: &str, arrived: bool) {
     });
 }
 
-/// [`IoRegisterPlugPlayNotification`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-ioregisterplugplaynotification):
-/// have `callback` called with `context` for events of `category`. The
-/// registration holds a reference to `driver` until it is taken back.
-///
-/// For interface changes, `data` is the class's GUID, and with
-/// `PNPNOTIFY_DEVICE_INTERFACE_INCLUDE_EXISTING_INTERFACES` the
-/// callback is called, before this returns, for each interface of the
-/// class that is enabled now. Target-device registrations receive custom
-/// events (`IoReportTargetDeviceChangeAsynchronous`) and removal
-/// notifications (`GUID_TARGET_DEVICE_REMOVE_COMPLETE`); hardware-profile
-/// registrations are kept and never called.
-///
-/// # Safety
-/// `driver` is a live driver object; `callback` is a notification
-/// callback of that driver; for interface changes `data` points to a
-/// GUID; `handle` is writable.
-pub(crate) unsafe extern "C" fn IoRegisterPlugPlayNotification(
-    category: u32,
-    flags: u32,
-    data: *const c_void,
-    driver: *mut DRIVER_OBJECT,
-    callback: usize,
-    context: usize,
-    handle: *mut *mut c_void,
-) -> NTSTATUS {
-    crate::kcore::irql::expect_passive("IoRegisterPlugPlayNotification");
-    let class = match category {
-        EVENT_CATEGORY_DEVICE_INTERFACE_CHANGE => {
-            if data.is_null() {
-                return STATUS_INVALID_PARAMETER;
-            }
-            // SAFETY: per the contract.
-            unsafe { data.cast::<[u8; 16]>().read_unaligned() }
-        }
-        EVENT_CATEGORY_HARDWARE_PROFILE_CHANGE | EVENT_CATEGORY_TARGET_DEVICE_CHANGE => [0; 16],
-        _ => return STATUS_INVALID_DEVICE_REQUEST,
-    };
-    if driver.is_null() || callback == 0 || handle.is_null() {
-        return STATUS_INVALID_PARAMETER;
-    }
-    // A device's changes are those of the device the file's stack says
-    // it is (`TargetDeviceRelation`), as Windows asks.
-    let (target_ref, file) = if category == EVENT_CATEGORY_TARGET_DEVICE_CHANGE {
-        // SAFETY: per the contract, `data` is an open file object.
-        match unsafe { related_target(data.cast_mut().cast()) } {
-            Ok(target) => (Some(target), data as usize),
-            Err(status) => return status,
-        }
-    } else {
-        (None, 0)
-    };
-    // Reference `driver` BEFORE publishing the entry into `REGISTRATIONS`
-    // so a concurrent callback/unregistration can never dereference `driver`
-    // before the registration's reference is taken.
-    // SAFETY: per the contract, `driver` is a live `DRIVER_OBJECT`.
-    let driver_ref = unsafe { object::ObRef::<DRIVER_OBJECT>::new_typed(driver) };
-    let spec = Spec {
-        category,
-        class,
-        target: target_ref.as_ref().map_or(0, |t| t.as_ptr().addr()),
-        file,
-        driver: driver_ref.as_ptr().addr(),
-        callback,
-        context,
-    };
-    let Some(id) = REGISTRATIONS.lock().register(spec) else {
-        return STATUS_INSUFFICIENT_RESOURCES;
-    };
-    let _ = driver_ref.into_typed_raw();
-    if let Some(t) = target_ref {
-        let _ = t.into_raw();
-    }
-    // SAFETY: per the contract: caller's place for the opaque handle value.
-    unsafe {
-        handle
-            .cast::<usize>()
-            .write_unaligned(crate::rt::usize_from_u64(id));
-    }
-    if category == EVENT_CATEGORY_DEVICE_INTERFACE_CHANGE
-        && flags & PNPNOTIFY_DEVICE_INTERFACE_INCLUDE_EXISTING_INTERFACES != 0
-    {
-        for link in super::interface::enabled_of(&class) {
-            tell(&[id], &class, &link, true);
-        }
-    }
-    STATUS_SUCCESS
-}
-
-/// [`IoUnregisterPlugPlayNotificationEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iounregisterplugplaynotificationex):
-/// take a registration back. No callback begins after this is called;
-/// one in progress on another thread is waited for via a kernel event.
-/// Called from inside the registration's own callback, it does not wait for
-/// itself.
-///
-/// # Safety
-/// `handle` came from `IoRegisterPlugPlayNotification` and has not
-/// been taken back.
-pub(crate) unsafe extern "C" fn IoUnregisterPlugPlayNotificationEx(
-    handle: *mut c_void,
-) -> NTSTATUS {
-    let id = handle.addr() as u64;
-    let me = crate::kcore::pcr::current_thread() as usize;
-    // Pre-allocate the notification event outside `REGISTRATIONS` (a spinlock
-    // at DISPATCH) only when we can wait at `PASSIVE_LEVEL`. Keep `waiter_ev`
-    // in an outer binding so it drops strictly after `REGISTRATIONS` unlocks.
-    let mut waiter_ev = (crate::kcore::irql::current() == crate::kcore::irql::PASSIVE_LEVEL)
-        .then(crate::object::create_notification_event_ref)
-        .flatten();
-    let mut parked_ev: Option<object::ObRef<KEVENT>> = None;
-    let outcome = {
-        let mut registrations = REGISTRATIONS.lock();
-        registrations.unregister(id, me, || {
-            let ev = waiter_ev.take()?;
-            parked_ev = Some(ev.clone());
-            Some(ev)
-        })
-    };
-    drop(waiter_ev);
-    let release = match outcome {
-        Unregistered::Invalid => return STATUS_INVALID_PARAMETER,
-        Unregistered::WhenItReturns => None,
-        Unregistered::Gone(refs) => Some(refs),
-        Unregistered::Wait => {
-            crate::kcore::irql::expect_passive("IoUnregisterPlugPlayNotificationEx");
-            if let Some(ev) = parked_ev {
-                crate::object::event::wait_event_ref(&ev);
-            }
-            None
-        }
-        Unregistered::WaitFallback => {
-            crate::kcore::irql::expect_passive("IoUnregisterPlugPlayNotificationEx");
-            loop {
-                if let Some(refs) = REGISTRATIONS.lock().try_finalize_fallback(id) {
-                    break Some(refs);
-                }
-                // SAFETY: relative fallback delay if event allocation failed.
-                unsafe { crate::kcore::wait::wait(None, Some(-10_000)) };
-            }
-        }
-    };
-    if let Some(refs) = release {
-        // SAFETY: `refs` are the removed registration's own OB references.
-        unsafe { release_refs(refs) };
-    }
-    STATUS_SUCCESS
-}
-
 /// A custom event on its way to a worker: the work item, the device,
 /// the reporter's callback and its context, then the event's copy.
 #[repr(C)]
@@ -768,33 +621,6 @@ pub(crate) unsafe fn report_target_change(
     }
 }
 
-/// # Safety
-/// `device` is a physical device object; `notification` is readable for
-/// its `Size`; `callback` is null or a routine of the caller's.
-#[deprecated(note = "NT export shim; interior code must call `pnp::notify::report_target_change`")]
-pub(crate) unsafe extern "C" fn IoReportTargetDeviceChangeAsynchronous(
-    device: *mut nk_ntabi::io::DEVICE_OBJECT,
-    notification: *const TARGET_DEVICE_CUSTOM_NOTIFICATION,
-    callback: usize,
-    context: usize,
-) -> NTSTATUS {
-    // SAFETY: per the contract.
-    unsafe { report_target_change(device, notification, false, callback, context) }
-}
-
-/// [`IoReportTargetDeviceChange`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-ioreporttargetdevicechange):
-/// synchronously deliver a custom target-device PnP notification (`fvevol.sys`).
-///
-/// # Safety
-/// Same as [`IoReportTargetDeviceChangeAsynchronous`], called at `PASSIVE_LEVEL`.
-pub(crate) unsafe extern "C" fn IoReportTargetDeviceChange(
-    physical_device_object: *mut nk_ntabi::io::DEVICE_OBJECT,
-    notification_structure: *const TARGET_DEVICE_CUSTOM_NOTIFICATION,
-) -> NTSTATUS {
-    // SAFETY: per caller contract.
-    unsafe { report_target_change(physical_device_object, notification_structure, true, 0, 0) }
-}
-
 /// RAII owner for a `Report` pool block and its referenced PDO across
 /// target-device notification delivery and reporter completion callbacks.
 struct ReportGuard {
@@ -806,7 +632,7 @@ struct ReportGuard {
 ///
 /// # Safety
 /// `parameter` is the report's block.
-unsafe extern "C" fn deliver(parameter: *mut c_void) {
+pub(super) unsafe extern "C" fn deliver(parameter: *mut c_void) {
     let block = parameter.cast::<u8>();
     // SAFETY: `block` is the uniquely owned `Report` pool allocation from `report`.
     let block_owner = unsafe { pool::PoolBlock::adopt(block) };

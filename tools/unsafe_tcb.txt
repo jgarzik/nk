@@ -1,274 +1,406 @@
-# Trusted-base manifest for `tools/unsafe_audit_gate.py` (doc/UNSAFE.md Rule 12).
+# Categorized trusted-base manifest for `tools/unsafe_audit_gate.py` (doc/BOUNDARIES.md Rule 10).
 # Every production `.rs` file in `kernel/` (non-selftest) and `lib/` containing
-# `unsafe` or inline assembly must appear here. This list may only shrink.
+# `unsafe` or inline assembly must appear here with its category:
+#   arch-hw | export-boundary | syscall-boundary | mm-alloc | sync-seh | abi-view | foreign-abi
 
-kernel/alpc/attr.rs
-kernel/alpc/lpc.rs
-kernel/alpc/mod.rs
-kernel/alpc/port.rs
-kernel/arch/aarch64/atomic.rs
-kernel/arch/aarch64/bytes.rs
-kernel/arch/aarch64/chkstk.rs
-kernel/arch/aarch64/clock.rs
-kernel/arch/aarch64/cpu.rs
-kernel/arch/aarch64/device.rs
-kernel/arch/aarch64/gic.rs
-kernel/arch/aarch64/mod.rs
-kernel/arch/aarch64/pci.rs
-kernel/arch/aarch64/platform.rs
-kernel/arch/aarch64/seh.rs
-kernel/arch/aarch64/smp.rs
-kernel/arch/aarch64/switch.rs
-kernel/arch/aarch64/trap.rs
-kernel/arch/aarch64/unwind.rs
-kernel/arch/aarch64/user.rs
-kernel/arch/aarch64/variadic.rs
-kernel/arch/x86_64/apic.rs
-kernel/arch/x86_64/atomic.rs
-kernel/arch/x86_64/bytes.rs
-kernel/arch/x86_64/chkstk.rs
-kernel/arch/x86_64/clock.rs
-kernel/arch/x86_64/cpu.rs
-kernel/arch/x86_64/ioapic.rs
-kernel/arch/x86_64/mod.rs
-kernel/arch/x86_64/pci.rs
-kernel/arch/x86_64/seh.rs
-kernel/arch/x86_64/smp.rs
-kernel/arch/x86_64/switch.rs
-kernel/arch/x86_64/trap.rs
-kernel/arch/x86_64/unwind.rs
-kernel/arch/x86_64/user.rs
-kernel/arch/x86_64/variadic.rs
-kernel/arch/x86_64/xstate.rs
-kernel/cache/copy.rs
-kernel/cache/flush.rs
-kernel/cache/lazy.rs
-kernel/cache/map.rs
-kernel/cache/mdl.rs
-kernel/cache/mod.rs
-kernel/cache/pin.rs
-kernel/cache/size.rs
-kernel/cache/throttle.rs
-kernel/cache/vacb.rs
-kernel/debug/debugger.rs
-kernel/debug/mod.rs
-kernel/executive/absent.rs
-kernel/executive/bootgfx.rs
-kernel/executive/callback.rs
-kernel/executive/em.rs
-kernel/executive/entropy.rs
-kernel/executive/extension.rs
-kernel/executive/firmware.rs
-kernel/executive/lookaside.rs
-kernel/executive/pcw.rs
-kernel/executive/pushlock.rs
-kernel/executive/resource.rs
-kernel/executive/rundown.rs
-kernel/executive/shim.rs
-kernel/executive/slist.rs
-kernel/executive/spinlock.rs
-kernel/executive/stress.rs
-kernel/executive/sysinfo.rs
-kernel/executive/timer.rs
-kernel/executive/timezone.rs
-kernel/executive/tp.rs
-kernel/executive/uuid.rs
-kernel/executive/vsl.rs
-kernel/executive/wnf.rs
-kernel/executive/work.rs
-kernel/export/mod.rs
-kernel/foreign.rs
-kernel/fsrtl/acquire.rs
-kernel/fsrtl/context.rs
-kernel/fsrtl/device.rs
-kernel/fsrtl/ecp.rs
-kernel/fsrtl/eof.rs
-kernel/fsrtl/fastio.rs
-kernel/fsrtl/filter.rs
-kernel/fsrtl/lock.rs
-kernel/fsrtl/mcb.rs
-kernel/fsrtl/mod.rs
-kernel/fsrtl/name.rs
-kernel/fsrtl/notify.rs
-kernel/fsrtl/oplock.rs
-kernel/fsrtl/overflow.rs
-kernel/fsrtl/tunnel.rs
-kernel/fsrtl/volume.rs
-kernel/hal/acpi.rs
-kernel/hal/bus.rs
-kernel/hal/description.rs
-kernel/hal/dma.rs
-kernel/hal/fatal.rs
-kernel/hal/interrupt.rs
-kernel/hal/mod.rs
-kernel/hal/pci.rs
-kernel/hal/platform.rs
-kernel/hal/pm.rs
-kernel/hal/query.rs
-kernel/hal/sysinfo.rs
-kernel/hal/target.rs
-kernel/hal/variables.rs
-kernel/hwerror/mod.rs
-kernel/io/build.rs
-kernel/io/completion.rs
-kernel/io/controller.rs
-kernel/io/csq.rs
-kernel/io/device.rs
-kernel/io/driver.rs
-kernel/io/errlog.rs
-kernel/io/file/info.rs
-kernel/io/file/mod.rs
-kernel/io/file/parse.rs
-kernel/io/file/request.rs
-kernel/io/fs.rs
-kernel/io/guid.rs
-kernel/io/interrupt.rs
-kernel/io/irp.rs
-kernel/io/irpext.rs
-kernel/io/irpinfo.rs
-kernel/io/mdl.rs
-kernel/io/mod.rs
-kernel/io/mount.rs
-kernel/io/paging.rs
-kernel/io/partition.rs
-kernel/io/priority.rs
-kernel/io/raw.rs
-kernel/io/remlock.rs
-kernel/io/secure.rs
-kernel/io/service.rs
-kernel/io/share.rs
-kernel/io/shutdown.rs
-kernel/io/stack.rs
-kernel/io/startio.rs
-kernel/io/symlink.rs
-kernel/io/wmi.rs
-kernel/io/zwfile.rs
-kernel/kcore/apc.rs
-kernel/kcore/bugcheck.rs
-kernel/kcore/dpc.rs
-kernel/kcore/entropy.rs
-kernel/kcore/expand.rs
-kernel/kcore/interrupt.rs
-kernel/kcore/ipi.rs
-kernel/kcore/irql.rs
-kernel/kcore/kinterrupt.rs
-kernel/kcore/kspin.rs
-kernel/kcore/mod.rs
-kernel/kcore/mutex.rs
-kernel/kcore/object.rs
-kernel/kcore/pcr.rs
-kernel/kcore/percpu.rs
-kernel/kcore/queue.rs
-kernel/kcore/seh.rs
-kernel/kcore/smp.rs
-kernel/kcore/spinlock.rs
-kernel/kcore/thread.rs
-kernel/kcore/time.rs
-kernel/kcore/timer.rs
-kernel/kcore/timer2.rs
-kernel/kcore/unwind.rs
-kernel/kcore/wait.rs
-kernel/loader/mod.rs
-kernel/main.rs
-kernel/memory/cache.rs
-kernel/memory/contig.rs
-kernel/memory/fault.rs
-kernel/memory/flush.rs
-kernel/memory/io.rs
-kernel/memory/map.rs
-kernel/memory/mod.rs
-kernel/memory/pagefile.rs
-kernel/memory/pfn.rs
-kernel/memory/pool.rs
-kernel/memory/section.rs
-kernel/memory/session.rs
-kernel/memory/space.rs
-kernel/memory/stack.rs
-kernel/memory/trim.rs
-kernel/memory/user.rs
-kernel/memory/view.rs
-kernel/memory/vm.rs
-kernel/memory/writer.rs
-kernel/object/directory.rs
-kernel/object/event.rs
-kernel/object/handle.rs
-kernel/object/mod.rs
-kernel/object/object.rs
-kernel/object/security.rs
-kernel/pnp/depend.rs
-kernel/pnp/devapi.rs
-kernel/pnp/devquery.rs
-kernel/pnp/engine.rs
-kernel/pnp/export.rs
-kernel/pnp/interface.rs
-kernel/pnp/node.rs
-kernel/pnp/notify.rs
-kernel/pnp/query.rs
-kernel/pnp/root.rs
-kernel/power/absent.rs
-kernel/power/fx.rs
-kernel/power/mod.rs
-kernel/power/request.rs
-kernel/power/setting.rs
-kernel/power/thermal.rs
-kernel/power/umpo.rs
-kernel/process/cid.rs
-kernel/process/create.rs
-kernel/process/info.rs
-kernel/process/job.rs
-kernel/process/mod.rs
-kernel/process/notify.rs
-kernel/process/process.rs
-kernel/process/session.rs
-kernel/process/silo.rs
-kernel/process/sysdll.rs
-kernel/process/user.rs
-kernel/process/win32.rs
-kernel/registry/helper.rs
-kernel/registry/mod.rs
-kernel/registry/notify.rs
-kernel/registry/table.rs
-kernel/rt.rs
-kernel/rtl/atom.rs
-kernel/rtl/avl.rs
-kernel/rtl/bitmap.rs
-kernel/rtl/compress.rs
-kernel/rtl/counted.rs
-kernel/rtl/crt.rs
-kernel/rtl/feature.rs
-kernel/rtl/gen83.rs
-kernel/rtl/generic_table.rs
-kernel/rtl/hashtable.rs
-kernel/rtl/heap.rs
-kernel/rtl/image.rs
-kernel/rtl/ip.rs
-kernel/rtl/mod.rs
-kernel/rtl/name.rs
-kernel/rtl/nls.rs
-kernel/rtl/oem.rs
-kernel/rtl/once.rs
-kernel/rtl/persist.rs
-kernel/rtl/prefix.rs
-kernel/rtl/print.rs
-kernel/rtl/range.rs
-kernel/rtl/resource.rs
-kernel/rtl/splay.rs
-kernel/rtl/string.rs
-kernel/security/access.rs
-kernel/security/audit.rs
-kernel/security/descriptor.rs
-kernel/security/impersonate.rs
-kernel/security/mod.rs
-kernel/security/rm.rs
-kernel/security/sid.rs
-kernel/security/token.rs
-kernel/syscall/capture.rs
-kernel/syscall/mod.rs
-kernel/syscall/shadow.rs
-kernel/tracing/mod.rs
-kernel/tracing/trace.rs
-kernel/transaction/mod.rs
-lib/kcore/lib.rs
-lib/memory/heap.rs
-lib/object/descriptors.rs
-lib/pod/lib.rs
+kernel/alpc/exports.rs  # export-boundary
+kernel/alpc/mod.rs  # foreign-abi
+kernel/arch/aarch64/atomic.rs  # arch-hw
+kernel/arch/aarch64/bytes.rs  # arch-hw
+kernel/arch/aarch64/chkstk.rs  # arch-hw
+kernel/arch/aarch64/clock.rs  # arch-hw
+kernel/arch/aarch64/cpu.rs  # arch-hw
+kernel/arch/aarch64/device.rs  # arch-hw
+kernel/arch/aarch64/gic.rs  # arch-hw
+kernel/arch/aarch64/mod.rs  # arch-hw
+kernel/arch/aarch64/pci.rs  # arch-hw
+kernel/arch/aarch64/platform.rs  # arch-hw
+kernel/arch/aarch64/seh.rs  # arch-hw
+kernel/arch/aarch64/smp.rs  # arch-hw
+kernel/arch/aarch64/switch.rs  # arch-hw
+kernel/arch/aarch64/trap.rs  # arch-hw
+kernel/arch/aarch64/unwind.rs  # arch-hw
+kernel/arch/aarch64/user.rs  # arch-hw
+kernel/arch/aarch64/variadic.rs  # arch-hw
+kernel/arch/x86_64/apic.rs  # arch-hw
+kernel/arch/x86_64/atomic.rs  # arch-hw
+kernel/arch/x86_64/bytes.rs  # arch-hw
+kernel/arch/x86_64/chkstk.rs  # arch-hw
+kernel/arch/x86_64/clock.rs  # arch-hw
+kernel/arch/x86_64/cpu.rs  # arch-hw
+kernel/arch/x86_64/ioapic.rs  # arch-hw
+kernel/arch/x86_64/mod.rs  # arch-hw
+kernel/arch/x86_64/pci.rs  # arch-hw
+kernel/arch/x86_64/seh.rs  # arch-hw
+kernel/arch/x86_64/smp.rs  # arch-hw
+kernel/arch/x86_64/switch.rs  # arch-hw
+kernel/arch/x86_64/trap.rs  # arch-hw
+kernel/arch/x86_64/unwind.rs  # arch-hw
+kernel/arch/x86_64/user.rs  # arch-hw
+kernel/arch/x86_64/variadic.rs  # arch-hw
+kernel/arch/x86_64/xstate.rs  # arch-hw
+kernel/cache/copy.rs  # foreign-abi
+kernel/cache/exports/copy.rs  # export-boundary
+kernel/cache/exports/core.rs  # export-boundary
+kernel/cache/exports/flush.rs  # export-boundary
+kernel/cache/exports/lazy.rs  # export-boundary
+kernel/cache/exports/map.rs  # export-boundary
+kernel/cache/exports/mdl.rs  # export-boundary
+kernel/cache/exports/pin.rs  # export-boundary
+kernel/cache/exports/size.rs  # export-boundary
+kernel/cache/exports/throttle.rs  # export-boundary
+kernel/cache/flush.rs  # foreign-abi
+kernel/cache/lazy.rs  # foreign-abi
+kernel/cache/map.rs  # foreign-abi
+kernel/cache/mdl.rs  # foreign-abi
+kernel/cache/mod.rs  # foreign-abi
+kernel/cache/pin.rs  # foreign-abi
+kernel/cache/size.rs  # foreign-abi
+kernel/cache/throttle.rs  # foreign-abi
+kernel/cache/vacb.rs  # foreign-abi
+kernel/debug/exports.rs  # export-boundary
+kernel/debug/mod.rs  # foreign-abi
+kernel/executive/callback.rs  # foreign-abi
+kernel/executive/entropy.rs  # foreign-abi
+kernel/executive/exports/absent.rs  # export-boundary
+kernel/executive/exports/bootgfx.rs  # export-boundary
+kernel/executive/exports/callback.rs  # export-boundary
+kernel/executive/exports/em.rs  # export-boundary
+kernel/executive/exports/extension.rs  # export-boundary
+kernel/executive/exports/firmware.rs  # export-boundary
+kernel/executive/exports/lookaside.rs  # export-boundary
+kernel/executive/exports/pcw.rs  # export-boundary
+kernel/executive/exports/pushlock.rs  # export-boundary
+kernel/executive/exports/resource.rs  # export-boundary
+kernel/executive/exports/rundown.rs  # export-boundary
+kernel/executive/exports/shim.rs  # export-boundary
+kernel/executive/exports/slist.rs  # export-boundary
+kernel/executive/exports/spinlock.rs  # export-boundary
+kernel/executive/exports/sysinfo.rs  # export-boundary
+kernel/executive/exports/timer.rs  # export-boundary
+kernel/executive/exports/timezone.rs  # export-boundary
+kernel/executive/exports/uuid.rs  # export-boundary
+kernel/executive/exports/vsl.rs  # export-boundary
+kernel/executive/exports/wnf.rs  # export-boundary
+kernel/executive/exports/work.rs  # export-boundary
+kernel/executive/extension.rs  # foreign-abi
+kernel/executive/firmware.rs  # foreign-abi
+kernel/executive/lookaside.rs  # mm-alloc
+kernel/executive/pcw.rs  # foreign-abi
+kernel/executive/pushlock.rs  # sync-seh
+kernel/executive/resource.rs  # sync-seh
+kernel/executive/rundown.rs  # sync-seh
+kernel/executive/slist.rs  # sync-seh
+kernel/executive/spinlock.rs  # sync-seh
+kernel/executive/sysinfo.rs  # foreign-abi
+kernel/executive/timer.rs  # foreign-abi
+kernel/executive/tp.rs  # foreign-abi
+kernel/executive/work.rs  # foreign-abi
+kernel/export/mod.rs  # export-boundary
+kernel/foreign.rs  # abi-view
+kernel/fsrtl/acquire.rs  # foreign-abi
+kernel/fsrtl/context.rs  # foreign-abi
+kernel/fsrtl/device.rs  # foreign-abi
+kernel/fsrtl/ecp.rs  # foreign-abi
+kernel/fsrtl/eof.rs  # foreign-abi
+kernel/fsrtl/exports/context.rs  # export-boundary
+kernel/fsrtl/exports/core.rs  # export-boundary
+kernel/fsrtl/exports/device.rs  # export-boundary
+kernel/fsrtl/exports/ecp.rs  # export-boundary
+kernel/fsrtl/exports/eof.rs  # export-boundary
+kernel/fsrtl/exports/fastio.rs  # export-boundary
+kernel/fsrtl/exports/filter.rs  # export-boundary
+kernel/fsrtl/exports/lock.rs  # export-boundary
+kernel/fsrtl/exports/mcb.rs  # export-boundary
+kernel/fsrtl/exports/name.rs  # export-boundary
+kernel/fsrtl/exports/notify.rs  # export-boundary
+kernel/fsrtl/exports/oplock.rs  # export-boundary
+kernel/fsrtl/exports/overflow.rs  # export-boundary
+kernel/fsrtl/exports/tunnel.rs  # export-boundary
+kernel/fsrtl/exports/volume.rs  # export-boundary
+kernel/fsrtl/fastio.rs  # foreign-abi
+kernel/fsrtl/lock.rs  # foreign-abi
+kernel/fsrtl/mcb.rs  # foreign-abi
+kernel/fsrtl/mod.rs  # foreign-abi
+kernel/fsrtl/notify.rs  # foreign-abi
+kernel/fsrtl/oplock.rs  # foreign-abi
+kernel/fsrtl/overflow.rs  # foreign-abi
+kernel/fsrtl/tunnel.rs  # foreign-abi
+kernel/fsrtl/volume.rs  # foreign-abi
+kernel/hal/acpi.rs  # arch-hw
+kernel/hal/bus.rs  # foreign-abi
+kernel/hal/description.rs  # foreign-abi
+kernel/hal/dma.rs  # arch-hw
+kernel/hal/exports/description.rs  # export-boundary
+kernel/hal/exports/dma.rs  # export-boundary
+kernel/hal/exports/fatal.rs  # export-boundary
+kernel/hal/exports/pci.rs  # export-boundary
+kernel/hal/exports/query.rs  # export-boundary
+kernel/hal/exports/target.rs  # export-boundary
+kernel/hal/exports/variables.rs  # export-boundary
+kernel/hal/interrupt.rs  # arch-hw
+kernel/hal/mod.rs  # foreign-abi
+kernel/hal/pci.rs  # arch-hw
+kernel/hal/platform.rs  # arch-hw
+kernel/hal/pm.rs  # arch-hw
+kernel/hal/sysinfo.rs  # foreign-abi
+kernel/hal/variables.rs  # foreign-abi
+kernel/hwerror/exports.rs  # export-boundary
+kernel/hwerror/mod.rs  # foreign-abi
+kernel/io/build.rs  # foreign-abi
+kernel/io/completion.rs  # foreign-abi
+kernel/io/controller.rs  # foreign-abi
+kernel/io/csq.rs  # foreign-abi
+kernel/io/device.rs  # abi-view
+kernel/io/driver.rs  # foreign-abi
+kernel/io/exports/build.rs  # export-boundary
+kernel/io/exports/completion.rs  # export-boundary
+kernel/io/exports/controller.rs  # export-boundary
+kernel/io/exports/csq.rs  # export-boundary
+kernel/io/exports/device.rs  # export-boundary
+kernel/io/exports/driver.rs  # export-boundary
+kernel/io/exports/errlog.rs  # export-boundary
+kernel/io/exports/file_info.rs  # export-boundary
+kernel/io/exports/file_mod.rs  # export-boundary
+kernel/io/exports/file_parse.rs  # export-boundary
+kernel/io/exports/fs.rs  # export-boundary
+kernel/io/exports/guid.rs  # export-boundary
+kernel/io/exports/interrupt.rs  # export-boundary
+kernel/io/exports/irp.rs  # export-boundary
+kernel/io/exports/irpext.rs  # export-boundary
+kernel/io/exports/irpinfo.rs  # export-boundary
+kernel/io/exports/mdl.rs  # export-boundary
+kernel/io/exports/mount.rs  # export-boundary
+kernel/io/exports/paging.rs  # export-boundary
+kernel/io/exports/partition.rs  # export-boundary
+kernel/io/exports/priority.rs  # export-boundary
+kernel/io/exports/remlock.rs  # export-boundary
+kernel/io/exports/secure.rs  # export-boundary
+kernel/io/exports/service.rs  # export-boundary
+kernel/io/exports/share.rs  # export-boundary
+kernel/io/exports/shutdown.rs  # export-boundary
+kernel/io/exports/startio.rs  # export-boundary
+kernel/io/exports/symlink.rs  # export-boundary
+kernel/io/exports/wmi.rs  # export-boundary
+kernel/io/exports/zwfile.rs  # export-boundary
+kernel/io/file/info.rs  # foreign-abi
+kernel/io/file/mod.rs  # foreign-abi
+kernel/io/file/parse.rs  # foreign-abi
+kernel/io/file/request.rs  # foreign-abi
+kernel/io/fs.rs  # foreign-abi
+kernel/io/interrupt.rs  # foreign-abi
+kernel/io/irp.rs  # abi-view
+kernel/io/irpext.rs  # foreign-abi
+kernel/io/irpinfo.rs  # foreign-abi
+kernel/io/mdl.rs  # foreign-abi
+kernel/io/mod.rs  # foreign-abi
+kernel/io/mount.rs  # foreign-abi
+kernel/io/paging.rs  # foreign-abi
+kernel/io/partition.rs  # foreign-abi
+kernel/io/raw.rs  # foreign-abi
+kernel/io/share.rs  # foreign-abi
+kernel/io/shutdown.rs  # foreign-abi
+kernel/io/stack.rs  # foreign-abi
+kernel/io/startio.rs  # foreign-abi
+kernel/io/wmi.rs  # foreign-abi
+kernel/io/zwfile.rs  # foreign-abi
+kernel/kcore/apc.rs  # sync-seh
+kernel/kcore/bugcheck.rs  # sync-seh
+kernel/kcore/dpc.rs  # sync-seh
+kernel/kcore/entropy.rs  # foreign-abi
+kernel/kcore/expand.rs  # sync-seh
+kernel/kcore/exports/apc.rs  # export-boundary
+kernel/kcore/exports/bugcheck.rs  # export-boundary
+kernel/kcore/exports/core.rs  # export-boundary
+kernel/kcore/exports/dpc.rs  # export-boundary
+kernel/kcore/exports/expand.rs  # export-boundary
+kernel/kcore/exports/ipi.rs  # export-boundary
+kernel/kcore/exports/kinterrupt.rs  # export-boundary
+kernel/kcore/exports/kspin.rs  # export-boundary
+kernel/kcore/exports/mutex.rs  # export-boundary
+kernel/kcore/exports/queue.rs  # export-boundary
+kernel/kcore/exports/seh.rs  # export-boundary
+kernel/kcore/exports/smp.rs  # export-boundary
+kernel/kcore/exports/thread.rs  # export-boundary
+kernel/kcore/exports/time.rs  # export-boundary
+kernel/kcore/exports/timer.rs  # export-boundary
+kernel/kcore/exports/timer2.rs  # export-boundary
+kernel/kcore/exports/unwind.rs  # export-boundary
+kernel/kcore/exports/wait.rs  # export-boundary
+kernel/kcore/interrupt.rs  # sync-seh
+kernel/kcore/ipi.rs  # sync-seh
+kernel/kcore/irql.rs  # sync-seh
+kernel/kcore/kinterrupt.rs  # sync-seh
+kernel/kcore/kspin.rs  # sync-seh
+kernel/kcore/mutex.rs  # sync-seh
+kernel/kcore/object.rs  # sync-seh
+kernel/kcore/pcr.rs  # sync-seh
+kernel/kcore/percpu.rs  # sync-seh
+kernel/kcore/queue.rs  # sync-seh
+kernel/kcore/seh.rs  # sync-seh
+kernel/kcore/smp.rs  # sync-seh
+kernel/kcore/spinlock.rs  # sync-seh
+kernel/kcore/thread.rs  # sync-seh
+kernel/kcore/time.rs  # sync-seh
+kernel/kcore/timer.rs  # sync-seh
+kernel/kcore/timer2.rs  # sync-seh
+kernel/kcore/unwind.rs  # sync-seh
+kernel/kcore/wait.rs  # sync-seh
+kernel/loader/exports.rs  # export-boundary
+kernel/loader/mod.rs  # foreign-abi
+kernel/main.rs  # arch-hw
+kernel/memory/cache.rs  # mm-alloc
+kernel/memory/contig.rs  # mm-alloc
+kernel/memory/exports/cache.rs  # export-boundary
+kernel/memory/exports/contig.rs  # export-boundary
+kernel/memory/exports/core.rs  # export-boundary
+kernel/memory/exports/flush.rs  # export-boundary
+kernel/memory/exports/io.rs  # export-boundary
+kernel/memory/exports/pool_ddi.rs  # export-boundary
+kernel/memory/exports/session.rs  # export-boundary
+kernel/memory/exports/view.rs  # export-boundary
+kernel/memory/exports/vm.rs  # export-boundary
+kernel/memory/fault.rs  # mm-alloc
+kernel/memory/flush.rs  # mm-alloc
+kernel/memory/io.rs  # arch-hw
+kernel/memory/map.rs  # mm-alloc
+kernel/memory/mod.rs  # mm-alloc
+kernel/memory/pagefile.rs  # mm-alloc
+kernel/memory/pfn.rs  # mm-alloc
+kernel/memory/pool.rs  # mm-alloc
+kernel/memory/section.rs  # mm-alloc
+kernel/memory/session.rs  # mm-alloc
+kernel/memory/space.rs  # mm-alloc
+kernel/memory/stack.rs  # mm-alloc
+kernel/memory/trim.rs  # mm-alloc
+kernel/memory/user.rs  # mm-alloc
+kernel/memory/view.rs  # mm-alloc
+kernel/memory/vm.rs  # mm-alloc
+kernel/memory/writer.rs  # mm-alloc
+kernel/object/directory.rs  # foreign-abi
+kernel/object/event.rs  # foreign-abi
+kernel/object/exports/core.rs  # export-boundary
+kernel/object/exports/directory.rs  # export-boundary
+kernel/object/exports/event.rs  # export-boundary
+kernel/object/exports/handle.rs  # export-boundary
+kernel/object/exports/object.rs  # export-boundary
+kernel/object/exports/security.rs  # export-boundary
+kernel/object/handle.rs  # foreign-abi
+kernel/object/mod.rs  # foreign-abi
+kernel/object/object.rs  # abi-view
+kernel/object/security.rs  # foreign-abi
+kernel/pnp/devapi.rs  # foreign-abi
+kernel/pnp/devquery.rs  # foreign-abi
+kernel/pnp/engine.rs  # foreign-abi
+kernel/pnp/export.rs  # foreign-abi
+kernel/pnp/exports/depend.rs  # export-boundary
+kernel/pnp/exports/export.rs  # export-boundary
+kernel/pnp/exports/interface.rs  # export-boundary
+kernel/pnp/exports/notify.rs  # export-boundary
+kernel/pnp/exports/root.rs  # export-boundary
+kernel/pnp/node.rs  # foreign-abi
+kernel/pnp/notify.rs  # foreign-abi
+kernel/pnp/query.rs  # foreign-abi
+kernel/pnp/root.rs  # foreign-abi
+kernel/power/exports/absent.rs  # export-boundary
+kernel/power/exports/fx.rs  # export-boundary
+kernel/power/exports/request.rs  # export-boundary
+kernel/power/exports/setting.rs  # export-boundary
+kernel/power/exports/thermal.rs  # export-boundary
+kernel/power/fx.rs  # foreign-abi
+kernel/power/mod.rs  # foreign-abi
+kernel/power/request.rs  # foreign-abi
+kernel/power/setting.rs  # foreign-abi
+kernel/power/umpo.rs  # foreign-abi
+kernel/process/cid.rs  # foreign-abi
+kernel/process/exports/cid.rs  # export-boundary
+kernel/process/exports/core.rs  # export-boundary
+kernel/process/exports/create.rs  # export-boundary
+kernel/process/exports/job.rs  # export-boundary
+kernel/process/exports/notify.rs  # export-boundary
+kernel/process/exports/process.rs  # export-boundary
+kernel/process/exports/silo.rs  # export-boundary
+kernel/process/exports/win32.rs  # export-boundary
+kernel/process/info.rs  # foreign-abi
+kernel/process/job.rs  # foreign-abi
+kernel/process/mod.rs  # foreign-abi
+kernel/process/notify.rs  # foreign-abi
+kernel/process/process.rs  # foreign-abi
+kernel/process/session.rs  # foreign-abi
+kernel/process/silo.rs  # foreign-abi
+kernel/process/sysdll.rs  # foreign-abi
+kernel/process/user.rs  # foreign-abi
+kernel/process/win32.rs  # foreign-abi
+kernel/registry/exports.rs  # export-boundary
+kernel/registry/mod.rs  # foreign-abi
+kernel/registry/notify.rs  # foreign-abi
+kernel/registry/table.rs  # foreign-abi
+kernel/rt.rs  # mm-alloc
+kernel/rtl/atom.rs  # foreign-abi
+kernel/rtl/avl.rs  # foreign-abi
+kernel/rtl/bitmap.rs  # foreign-abi
+kernel/rtl/counted.rs  # foreign-abi
+kernel/rtl/crt.rs  # foreign-abi
+kernel/rtl/exports/atom.rs  # export-boundary
+kernel/rtl/exports/avl.rs  # export-boundary
+kernel/rtl/exports/bitmap.rs  # export-boundary
+kernel/rtl/exports/compress.rs  # export-boundary
+kernel/rtl/exports/core.rs  # export-boundary
+kernel/rtl/exports/counted.rs  # export-boundary
+kernel/rtl/exports/crt.rs  # export-boundary
+kernel/rtl/exports/feature.rs  # export-boundary
+kernel/rtl/exports/gen83.rs  # export-boundary
+kernel/rtl/exports/generic_table.rs  # export-boundary
+kernel/rtl/exports/hashtable.rs  # export-boundary
+kernel/rtl/exports/heap.rs  # export-boundary
+kernel/rtl/exports/image.rs  # export-boundary
+kernel/rtl/exports/ip.rs  # export-boundary
+kernel/rtl/exports/name.rs  # export-boundary
+kernel/rtl/exports/nls.rs  # export-boundary
+kernel/rtl/exports/oem.rs  # export-boundary
+kernel/rtl/exports/once.rs  # export-boundary
+kernel/rtl/exports/persist.rs  # export-boundary
+kernel/rtl/exports/prefix.rs  # export-boundary
+kernel/rtl/exports/print.rs  # export-boundary
+kernel/rtl/exports/range.rs  # export-boundary
+kernel/rtl/exports/resource.rs  # export-boundary
+kernel/rtl/exports/splay.rs  # export-boundary
+kernel/rtl/exports/string.rs  # export-boundary
+kernel/rtl/generic_table.rs  # foreign-abi
+kernel/rtl/hashtable.rs  # foreign-abi
+kernel/rtl/heap.rs  # mm-alloc
+kernel/rtl/mod.rs  # foreign-abi
+kernel/rtl/oem.rs  # foreign-abi
+kernel/rtl/once.rs  # sync-seh
+kernel/rtl/persist.rs  # foreign-abi
+kernel/rtl/prefix.rs  # foreign-abi
+kernel/rtl/print.rs  # foreign-abi
+kernel/rtl/range.rs  # foreign-abi
+kernel/rtl/splay.rs  # foreign-abi
+kernel/rtl/string.rs  # foreign-abi
+kernel/security/access.rs  # foreign-abi
+kernel/security/descriptor.rs  # foreign-abi
+kernel/security/exports/access.rs  # export-boundary
+kernel/security/exports/audit.rs  # export-boundary
+kernel/security/exports/core.rs  # export-boundary
+kernel/security/exports/descriptor.rs  # export-boundary
+kernel/security/exports/impersonate.rs  # export-boundary
+kernel/security/exports/rm.rs  # export-boundary
+kernel/security/exports/sid.rs  # export-boundary
+kernel/security/exports/token.rs  # export-boundary
+kernel/security/impersonate.rs  # foreign-abi
+kernel/security/mod.rs  # foreign-abi
+kernel/security/rm.rs  # foreign-abi
+kernel/security/sid.rs  # foreign-abi
+kernel/security/token.rs  # foreign-abi
+kernel/syscall/capture.rs  # syscall-boundary
+kernel/syscall/mod.rs  # syscall-boundary
+kernel/syscall/shadow.rs  # syscall-boundary
+kernel/tracing/exports.rs  # export-boundary
+kernel/tracing/trace.rs  # foreign-abi
+kernel/transaction/exports.rs  # export-boundary
+kernel/transaction/mod.rs  # foreign-abi
+lib/kcore/lib.rs  # sync-seh
+lib/memory/heap.rs  # mm-alloc
+lib/object/descriptors.rs  # abi-view
+lib/pod/lib.rs  # abi-view

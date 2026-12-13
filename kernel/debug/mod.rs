@@ -2,7 +2,7 @@
 
 pub(crate) mod calltrace;
 pub(crate) mod console;
-pub(crate) mod debugger;
+pub(crate) mod exports;
 pub(crate) mod fbcon;
 pub(crate) mod syscalls;
 pub(crate) mod variables;

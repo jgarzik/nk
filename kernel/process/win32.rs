@@ -49,7 +49,7 @@ pub(crate) struct Win32ThreadCalloutParams {
 /// callers outside any session; session-scoped callouts live directly on
 /// `ps::session::Session::win32_callout`.
 // ATOMIC(protocol(Lock-Free Publication and Claims)): fallback Win32k callout table published atomically
-static GLOBAL_WIN32_CALLOUT: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
+pub(super) static GLOBAL_WIN32_CALLOUT: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
 
 /// Look up the Win32k callout dispatcher for the current session (falling back
 /// to a non-session global registration or Session 0's `win32k.sys` callout,
@@ -78,23 +78,6 @@ fn current_callout_ptr() -> *mut c_void {
         return g;
     }
     super::session::session_ref(0).map_or(core::ptr::null_mut(), |s0| s0.win32_callout())
-}
-
-/// [`PsEstablishWin32Callouts`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/):
-/// register `win32k.sys`'s unified callout dispatcher for the calling session.
-///
-/// # Safety
-/// `routine` must be null (to clear in tests) or a valid Win32k callout
-/// (`unsafe extern "C" fn(*mut c_void, u32, *mut c_void) -> NTSTATUS`)
-/// code pointer that remains live for as long as it is registered.
-pub(crate) unsafe extern "C" fn PsEstablishWin32Callouts(routine: *const c_void) {
-    let ptr = routine.cast_mut();
-    if let Some(sess) = super::session::current_session_ref() {
-        // SAFETY: per `PsEstablishWin32Callouts`'s contract.
-        unsafe { sess.set_win32_callout(ptr) };
-    } else {
-        GLOBAL_WIN32_CALLOUT.store(ptr, Ordering::Release);
-    }
 }
 
 #[cfg(feature = "selftest")]

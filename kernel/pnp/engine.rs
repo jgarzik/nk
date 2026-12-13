@@ -2672,7 +2672,7 @@ pub(crate) unsafe fn remove_reported_now(pdo: *mut DEVICE_OBJECT) {
     });
     if delete_now {
         // SAFETY: per the contract; the node is out of the tree.
-        unsafe { device::IoDeleteDevice(pdo) };
+        unsafe { crate::io::exports::IoDeleteDevice(pdo) };
     }
 }
 
@@ -2686,7 +2686,7 @@ pub(crate) unsafe fn stack_drivers(pdo: *mut DEVICE_OBJECT) -> Vec<String> {
     let mut names = Vec::new();
     // SAFETY: `pdo` is a live `DEVICE_OBJECT`; `IoGetAttachedDeviceReference`
     // returns an owned +1 OB reference to the top of its stack.
-    let top_raw = unsafe { device::IoGetAttachedDeviceReference(pdo) };
+    let top_raw = unsafe { crate::io::exports::IoGetAttachedDeviceReference(pdo) };
     // SAFETY: `top_raw` carries the +1 reference returned above.
     let top = unsafe { ObRef::adopt(top_raw.cast()) };
     let mut at = top.cast::<DEVICE_OBJECT>();

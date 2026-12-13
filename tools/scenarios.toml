@@ -2007,7 +2007,7 @@ paths = [
     "boot/",
     "lib/bootinfo/",
     "kernel/executive/bootgfx.rs",
-    "kernel/hal/x86bios.rs",
+    "kernel/hal/exports/x86bios.rs",
     "kernel/memory/session.rs",
     "kernel/pnp/",
     "kernel/selftest/display.rs",
@@ -2239,7 +2239,7 @@ arch = "x86_64"
 tier = "gate"
 paths = [
     "kernel/io/controller.rs",
-    "kernel/debug/debugger.rs",
+    "kernel/debug/exports.rs",
     "kernel/selftest/ps2_kbd.rs",
     "fixtures/registry-i8042.txt",
     "fixtures/manifest.toml",
@@ -2258,7 +2258,7 @@ paths = [
     "kernel/executive/pushlock.rs",
     "kernel/fsrtl/mod.rs",
     "kernel/process/silo.rs",
-    "kernel/rtl/ip.rs",
+    "kernel/rtl/exports/ip.rs",
     "kernel/rtl/prefix.rs",
     "kernel/rtl/mod.rs",
     "kernel/selftest/mup.rs",

@@ -10,11 +10,11 @@
 
 #![allow(non_snake_case)]
 
-use super::{PAGE_SIZE, Pa, PageCount, map, phys_to_virt};
-use crate::arch;
-use crate::kcore::{Rank, SpinLock};
+pub(super) use super::{PAGE_SIZE, Pa, PageCount, map, phys_to_virt};
+pub(super) use crate::arch;
+pub(super) use crate::kcore::{Rank, SpinLock};
 use alloc::vec::Vec;
-use core::ffi::c_void;
+pub(super) use core::ffi::c_void;
 use nk_memory::protect::{self, Protection};
 use nk_memory::pt::{Cache, CacheOverrides, Prot};
 
@@ -434,6 +434,181 @@ impl<'a> Mmio<'a> {
     pub(crate) fn write64(self, offset: usize, value: u64) {
         self.write::<u64>(offset, value)
     }
+
+    /// Narrow this dynamic capability into a compile-time-bounded
+    /// [`MmioRegion<SIZE>`] if `SIZE > 0`, `SIZE <= self.len`, and `base` is
+    /// 8-byte aligned.
+    #[inline]
+    #[allow(dead_code)]
+    pub(crate) const fn into_region<const SIZE: usize>(self) -> Option<MmioRegion<'a, SIZE>> {
+        if SIZE == 0 || SIZE > self.len || !self.base.is_multiple_of(8) {
+            return None;
+        }
+        Some(MmioRegion {
+            base: self.base,
+            _lifetime: core::marker::PhantomData,
+        })
+    }
+}
+
+/// Fixed-size, compile-time-bounded capability for volatile MMIO or shared-page
+/// register accesses over `[base, base + SIZE)` valid for lifetime `'a`.
+///
+/// Modeled on Linux's `kernel::io::Mmio<const SIZE: usize>`: `read_u*<OFFSET>`
+/// and `write_u*<OFFSET>` assert bounds and alignment at compile time via
+/// `const { assert!(...) }`, emitting zero runtime bounds checks on hot paths.
+///
+/// # Invariants
+/// - `base != 0`, `SIZE > 0`, `base.is_multiple_of(8)`, and
+///   `base.checked_add(SIZE).is_some()`.
+/// - `[base, base + SIZE)` remains mapped for the entire lifetime `'a`, and
+///   aligned volatile accesses within `[0, SIZE)` do not violate Rust memory
+///   safety.
+#[derive(Clone, Copy)]
+pub(crate) struct MmioRegion<'a, const SIZE: usize> {
+    base: usize,
+    _lifetime: core::marker::PhantomData<&'a ()>,
+}
+
+impl<'a, const SIZE: usize> MmioRegion<'a, SIZE> {
+    /// Mint an [`MmioRegion<SIZE>`] capability over `[base, base + SIZE)` valid
+    /// for `'a`.
+    ///
+    /// Returns `None` if `SIZE == 0`, `base` is null, `base` is not 8-byte
+    /// aligned, or `base + SIZE` overflows.
+    ///
+    /// # Safety
+    /// `[base, base + SIZE)` must remain mapped for the entire lifetime `'a`,
+    /// and aligned volatile accesses within `[0, SIZE)` must not alias Rust
+    /// memory or cause memory corruption.
+    pub(crate) unsafe fn new(base: *mut u8) -> Option<Self> {
+        if SIZE == 0 || base.is_null() {
+            return None;
+        }
+        let addr = base.addr();
+        if !addr.is_multiple_of(8) || addr.checked_add(SIZE).is_none() {
+            return None;
+        }
+        Some(Self {
+            base: addr,
+            _lifetime: core::marker::PhantomData,
+        })
+    }
+
+    /// Widen this fixed-size region to a dynamically checked [`Mmio<'a>`].
+    #[inline(always)]
+    pub(crate) const fn as_mmio(self) -> Mmio<'a> {
+        Mmio {
+            base: self.base,
+            len: SIZE,
+            _lifetime: core::marker::PhantomData,
+        }
+    }
+
+    #[inline(always)]
+    fn read_const<const OFFSET: usize, T: Copy>(self) -> T {
+        const {
+            assert!(
+                size_of::<T>() <= SIZE && OFFSET <= SIZE - size_of::<T>(),
+                "mmio_region: compile-time offset out of bounds",
+            );
+            assert!(
+                align_of::<T>() <= 8 && OFFSET.is_multiple_of(align_of::<T>()),
+                "mmio_region: compile-time offset misaligned",
+            );
+        }
+        let ptr = (self.base + OFFSET) as *const T;
+        // SAFETY: per `MmioRegion` invariants (`base` 8-byte aligned, `[base, base + SIZE)`
+        // mapped for `'a`) and compile-time bounds/alignment assertions above.
+        unsafe { ptr.read_volatile() }
+    }
+
+    #[inline(always)]
+    fn write_const<const OFFSET: usize, T: Copy>(self, value: T) {
+        const {
+            assert!(
+                size_of::<T>() <= SIZE && OFFSET <= SIZE - size_of::<T>(),
+                "mmio_region: compile-time offset out of bounds",
+            );
+            assert!(
+                align_of::<T>() <= 8 && OFFSET.is_multiple_of(align_of::<T>()),
+                "mmio_region: compile-time offset misaligned",
+            );
+        }
+        let ptr = (self.base + OFFSET) as *mut T;
+        // SAFETY: per `MmioRegion` invariants (`base` 8-byte aligned, `[base, base + SIZE)`
+        // mapped for `'a`) and compile-time bounds/alignment assertions above.
+        unsafe { ptr.write_volatile(value) }
+    }
+
+    #[inline(always)]
+    #[allow(dead_code)]
+    pub(crate) fn read_u8<const OFFSET: usize>(self) -> u8 {
+        self.read_const::<OFFSET, u8>()
+    }
+
+    #[inline(always)]
+    pub(crate) fn write_u8<const OFFSET: usize>(self, value: u8) {
+        self.write_const::<OFFSET, u8>(value)
+    }
+
+    #[inline(always)]
+    #[allow(dead_code)]
+    pub(crate) fn read_u16<const OFFSET: usize>(self) -> u16 {
+        self.read_const::<OFFSET, u16>()
+    }
+
+    #[inline(always)]
+    pub(crate) fn write_u16<const OFFSET: usize>(self, value: u16) {
+        self.write_const::<OFFSET, u16>(value)
+    }
+
+    #[inline(always)]
+    #[allow(dead_code)]
+    pub(crate) fn read_u32<const OFFSET: usize>(self) -> u32 {
+        self.read_const::<OFFSET, u32>()
+    }
+
+    #[inline(always)]
+    pub(crate) fn write_u32<const OFFSET: usize>(self, value: u32) {
+        self.write_const::<OFFSET, u32>(value)
+    }
+
+    #[inline(always)]
+    pub(crate) fn read_u64<const OFFSET: usize>(self) -> u64 {
+        self.read_const::<OFFSET, u64>()
+    }
+
+    #[inline(always)]
+    pub(crate) fn write_u64<const OFFSET: usize>(self, value: u64) {
+        self.write_const::<OFFSET, u64>(value)
+    }
+
+    /// Write a padding-free [`nk_pod::IntoBytes`] ABI record at
+    /// compile-time-verified `OFFSET`.
+    #[inline]
+    #[allow(dead_code)]
+    pub(crate) fn write_val<const OFFSET: usize, T: nk_pod::IntoBytes>(self, value: T) {
+        self.write_const::<OFFSET, T>(value)
+    }
+
+    /// Dynamic-offset bounds-checked 8-bit read (for register arrays).
+    #[inline]
+    pub(crate) fn read8(self, offset: usize) -> u8 {
+        self.as_mmio().read8(offset)
+    }
+
+    /// Dynamic-offset bounds-checked 8-bit write (for register arrays).
+    #[inline]
+    pub(crate) fn write8(self, offset: usize, value: u8) {
+        self.as_mmio().write8(offset, value)
+    }
+
+    /// Dynamic-offset bounds-checked 16-bit write (for UTF-16 buffers / arrays).
+    #[inline]
+    pub(crate) fn write16(self, offset: usize, value: u16) {
+        self.as_mmio().write16(offset, value)
+    }
 }
 
 /// Owned device-memory mapping created via [`map_physical`] and unmapped
@@ -485,6 +660,14 @@ impl IoMapping {
             _lifetime: core::marker::PhantomData,
         }
     }
+
+    /// Borrow a compile-time-bounded [`MmioRegion<SIZE>`] if `SIZE > 0`,
+    /// `SIZE <= self.len`, and `self.base` is 8-byte aligned.
+    #[inline]
+    #[allow(dead_code)]
+    pub(crate) const fn mmio_region<const SIZE: usize>(&self) -> Option<MmioRegion<'_, SIZE>> {
+        self.mmio().into_region::<SIZE>()
+    }
 }
 
 impl Drop for IoMapping {
@@ -495,7 +678,11 @@ impl Drop for IoMapping {
     }
 }
 
-fn map_io_space(physical_address: i64, number_of_bytes: usize, protect: u32) -> *mut c_void {
+pub(super) fn map_io_space(
+    physical_address: i64,
+    number_of_bytes: usize,
+    protect: u32,
+) -> *mut c_void {
     protect::protection(protect)
         .and_then(|p| {
             map_physical(
@@ -505,87 +692,4 @@ fn map_io_space(physical_address: i64, number_of_bytes: usize, protect: u32) -> 
             )
         })
         .map_or(core::ptr::null_mut(), |va| va.cast())
-}
-
-/// [`MmMapIoSpaceEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-mmmapiospaceex):
-/// map a range of physical addresses into system space with the given
-/// page protection. Null if the protection is not one a system mapping
-/// can have, the range is empty, or there is no memory for the mapping.
-pub(crate) extern "C" fn MmMapIoSpaceEx(
-    physical_address: i64,
-    number_of_bytes: usize,
-    protect: u32,
-) -> *mut c_void {
-    map_io_space(physical_address, number_of_bytes, protect)
-}
-
-/// [`MmMapIoSpace`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-mmmapiospace):
-/// map a physical range into system space with `MEMORY_CACHING_TYPE`
-/// (`0` = NonCached, `1` = Cached, `2` = WriteCombined).
-pub(crate) extern "C" fn MmMapIoSpace(
-    physical_address: i64,
-    number_of_bytes: usize,
-    cache_type: u32,
-) -> *mut c_void {
-    const PAGE_READWRITE: u32 = 0x04;
-    const PAGE_NOCACHE: u32 = 0x200;
-    const PAGE_WRITECOMBINE: u32 = 0x400;
-    let protect = match cache_type {
-        0 => PAGE_READWRITE | PAGE_NOCACHE,
-        1 => PAGE_READWRITE,
-        2 => PAGE_READWRITE | PAGE_WRITECOMBINE,
-        _ => return core::ptr::null_mut(),
-    };
-    map_io_space(physical_address, number_of_bytes, protect)
-}
-
-/// `MmSetPermanentCacheAttribute`: set a permanent caching attribute on a
-/// physical range (`scmbus.sys`). NK manages cache attributes through page
-/// table mappings; `_physical_address` and `_cache_type` are ignored for valid
-/// non-zero ranges.
-pub(crate) extern "C" fn MmSetPermanentCacheAttribute(
-    _physical_address: i64,
-    number_of_bytes: usize,
-    _cache_type: u32,
-) -> nk_ntabi::status::NTSTATUS {
-    if number_of_bytes == 0 {
-        return nk_ntabi::status::STATUS_INVALID_PARAMETER;
-    }
-    nk_ntabi::status::STATUS_SUCCESS
-}
-
-/// [`MmUnmapIoSpace`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-mmunmapiospace):
-/// remove a mapping `MmMapIoSpaceEx` made, named by the address and
-/// length it was made with.
-///
-/// # Safety
-/// `base_address` must have come from `MmMapIoSpace`/`MmMapIoSpaceEx` for
-/// `number_of_bytes` and must not be dereferenced afterwards.
-pub(crate) unsafe extern "C" fn MmUnmapIoSpace(base_address: *mut c_void, number_of_bytes: usize) {
-    // SAFETY: per caller contract.
-    unsafe { unmap_physical(base_address.cast(), number_of_bytes) };
-}
-
-/// [`MmGetPhysicalAddress`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-mmgetphysicaladdress):
-/// the physical address `base_address` is mapped to; zero if it is not
-/// mapped. Callable at any IRQL: it takes no lock.
-pub(crate) extern "C" fn MmGetPhysicalAddress(base_address: *mut c_void) -> i64 {
-    map::physical(base_address as u64).map_or(0, Pa::raw) as i64
-}
-
-/// [`MmGetVirtualForPhysical`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-mmgetvirtualforphysical):
-/// a system address mapped to `physical_address`.
-///
-/// NK answers with the address in its map of all RAM. For memory from
-/// the pool or the contiguous-memory routines that is the address the
-/// memory was handed out at. An address that is not RAM has no such
-/// mapping: asking for one stops the system.
-pub(crate) extern "C" fn MmGetVirtualForPhysical(physical_address: i64) -> *mut c_void {
-    let pa = Pa::new(physical_address.cast_unsigned());
-    if !super::is_ram(pa, 1) {
-        crate::debug::bugcheck(format_args!(
-            "MmGetVirtualForPhysical: {pa:#x} is not memory"
-        ));
-    }
-    super::phys_to_virt(pa).cast()
 }

@@ -16,6 +16,8 @@
 
 #![allow(non_snake_case)]
 
+pub(crate) mod exports;
+
 use crate::executive::pushlock::{PassiveRank, PushLock, RankedMutex};
 use crate::kcore::seh::{self, Guard, Unhandled};
 use crate::kcore::{Rank, SpinLock};
@@ -23,7 +25,6 @@ use crate::memory::{self, PAGE_SIZE, map};
 use crate::{arch, export};
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::ffi::c_void;
 use nk_bootinfo::BootInfo;
 use nk_kcore::BootOnce;
 use nk_memory::pt::Prot;
@@ -2156,70 +2157,6 @@ impl core::fmt::Display for Located {
         }
     }
 }
-
-/// `MmPageEntireDriver`: make a driver's whole image pageable and return
-/// its base address, or null if the address is in no driver.
-///
-/// NK never pages kernel memory out, so only the lookup has an effect.
-/// That is within the contract: pageable memory may always stay resident.
-///
-/// # Safety
-/// Callable with any pointer value; it is only compared.
-pub(crate) unsafe extern "C" fn MmPageEntireDriver(
-    address_within_section: *mut c_void,
-) -> *mut c_void {
-    module_containing(address_within_section as u64)
-        .map_or(core::ptr::null_mut(), |module| module.base as *mut c_void)
-}
-
-/// [`MmResetDriverPaging`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-mmresetdriverpaging):
-/// undo `MmPageEntireDriver` for the image the address is in: its
-/// sections are again pageable or not as the image was built, and what
-/// is not pageable is resident when this returns. It returns nothing.
-///
-/// NK never pages kernel memory out, and `MmPageEntireDriver` changed
-/// nothing, so every section of every image is resident already: what
-/// the routine promises holds without anything being done. Windows
-/// looks the address up and does nothing either for one that is in no
-/// driver; so no address has anything to be looked up for.
-///
-/// # Safety
-/// Callable with any pointer value; it is not used.
-pub(crate) unsafe extern "C" fn MmResetDriverPaging(_address_within_section: *mut c_void) {}
-
-/// [`MmLockPagableDataSection`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-mmlockpagabledatasection):
-/// lock the image section holding `address_within_section` into memory and
-/// return an opaque handle to it. NK keeps every kernel and driver image
-/// resident for its entire lifetime, so returning the containing image's
-/// base address (or null if the address belongs to no loaded image) fulfills
-/// the contract honestly.
-///
-/// # Safety
-/// Callable with any pointer value; it is only compared against loaded
-/// image ranges.
-pub(crate) unsafe extern "C" fn MmLockPagableDataSection(
-    address_within_section: *mut c_void,
-) -> *mut c_void {
-    module_containing(address_within_section as u64)
-        .map_or(core::ptr::null_mut(), |module| module.base as *mut c_void)
-}
-
-/// [`MmLockPagableSectionByHandle`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-mmlockpagablesectionbyhandle):
-/// increment the lock count on a section previously locked with
-/// [`MmLockPagableDataSection`]. NK never pages kernel images out, so every
-/// section is already resident.
-///
-/// # Safety
-/// `image_section_handle` came from `MmLockPagableDataSection`.
-pub(crate) unsafe extern "C" fn MmLockPagableSectionByHandle(_image_section_handle: *mut c_void) {}
-
-/// [`MmUnlockPagableImageSection`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-mmunlockpagableimagesection):
-/// release a lock obtained from [`MmLockPagableDataSection`] or
-/// [`MmLockPagableSectionByHandle`]. NK keeps kernel images resident.
-///
-/// # Safety
-/// `image_section_handle` came from `MmLockPagableDataSection`.
-pub(crate) unsafe extern "C" fn MmUnlockPagableImageSection(_image_section_handle: *mut c_void) {}
 
 // ---- tests --------------------------------------------------------------
 

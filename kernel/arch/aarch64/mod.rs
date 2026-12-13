@@ -897,24 +897,15 @@ pub(crate) unsafe fn xstate_save(_area: *mut u8) {}
 /// No-op on arm64.
 pub(crate) unsafe fn xstate_restore(_area: *mut u8) {}
 
-/// # Safety
-/// `page` points to the mapped `KUSER_SHARED_DATA` page.
-pub(crate) unsafe fn write_kusd_features(page: *mut u8) {
-    use nk_ntabi::ke::{SHARED_PROCESSOR_FEATURES, pf};
-    let base = page.wrapping_add(SHARED_PROCESSOR_FEATURES);
-    let nx_slot = base.wrapping_add(pf::NX_ENABLED);
-    // SAFETY: caller guarantees `page` is the mapped 4 KiB `KUSER_SHARED_DATA` page
-    // and `SHARED_PROCESSOR_FEATURES + pf::NX_ENABLED < 4096`.
-    unsafe { nx_slot.write_volatile(1) };
-    let ff_slot = base.wrapping_add(pf::FASTFAIL_AVAILABLE);
-    // SAFETY: caller guarantees `page` is the mapped 4 KiB `KUSER_SHARED_DATA` page
-    // and `SHARED_PROCESSOR_FEATURES + pf::FASTFAIL_AVAILABLE < 4096`.
-    unsafe { ff_slot.write_volatile(1) };
+/// Populate `KUSER_SHARED_DATA.ProcessorFeatures` for arm64.
+pub(crate) fn write_kusd_features(kusd: crate::kcore::kuser::KuserShared) {
+    use nk_ntabi::ke::pf;
+    kusd.write_processor_feature(pf::NX_ENABLED, true);
+    kusd.write_processor_feature(pf::FASTFAIL_AVAILABLE, true);
 }
 
-/// # Safety
-/// `page` points to the mapped `KUSER_SHARED_DATA` page.
-pub(crate) unsafe fn write_kusd_xstate(_page: *mut u8) {}
+/// Populate `KUSER_SHARED_DATA.XState` (no-op on arm64).
+pub(crate) fn write_kusd_xstate(_kusd: crate::kcore::kuser::KuserShared) {}
 
 #[cfg(feature = "selftest")]
 pub(crate) fn xstate_self_test() -> Result<(), &'static str> {

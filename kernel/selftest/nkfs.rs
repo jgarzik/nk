@@ -12,9 +12,9 @@
 //! FAT driver runs over NK's cache manager.
 
 use crate::io::file::{self, OpenRequest};
-use crate::io::{device, irp, mdl};
+use crate::io::irp;
 use crate::memory::pool;
-use crate::object::{handle, object};
+use crate::object::object;
 use core::cell::UnsafeCell;
 use core::ffi::c_void;
 use core::mem::MaybeUninit;
@@ -272,8 +272,8 @@ impl Drop for ExtraFile {
             // SAFETY: `self.fcb` and its data buffer belong exclusively to
             // this `ExtraFile` once closed and uninitialized.
             unsafe {
-                crate::executive::resource::ExDeleteResourceLite(&raw mut (*self.fcb).fcb.resource);
-                crate::executive::resource::ExDeleteResourceLite(
+                crate::executive::exports::ExDeleteResourceLite(&raw mut (*self.fcb).fcb.resource);
+                crate::executive::exports::ExDeleteResourceLite(
                     &raw mut (*self.fcb).fcb.paging_io_resource,
                 );
                 let data = (*self.fcb).data;
@@ -335,7 +335,7 @@ unsafe extern "C" fn dispatch(_: *mut DEVICE_OBJECT, irp: *mut IRP) -> NTSTATUS 
         };
         (*irp).IoStatus.Status = status;
         (*irp).IoStatus.Information = information;
-        irp::IofCompleteRequest(irp, 0);
+        crate::io::exports::IofCompleteRequest(irp, 0);
         status
     }
 }
@@ -386,11 +386,11 @@ unsafe fn transfer(irp: *mut IRP, location: *mut IO_STACK_LOCATION) -> (NTSTATUS
         if major == IRP_MJ_WRITE && flags & IRP_PAGING_IO != 0 {
             let fcb = FCB.load(Ordering::Acquire);
             let held = u32::from(
-                crate::executive::resource::ExIsResourceAcquiredExclusiveLite(
+                crate::executive::exports::ExIsResourceAcquiredExclusiveLite(
                     &raw mut (*fcb).resource,
                 ) != 0,
             ) | u32::from(
-                crate::executive::resource::ExIsResourceAcquiredSharedLite(
+                crate::executive::exports::ExIsResourceAcquiredSharedLite(
                     &raw mut (*fcb).paging_io_resource,
                 ) != 0,
             ) << 1;
@@ -417,7 +417,7 @@ unsafe fn transfer(irp: *mut IRP, location: *mut IO_STACK_LOCATION) -> (NTSTATUS
             return (STATUS_INVALID_DEVICE_REQUEST, 0);
         }
         let count = (length as usize).min(FILE_BYTES - offset as usize);
-        let system = mdl::MmMapLockedPagesSpecifyCache(
+        let system = crate::io::exports::MmMapLockedPagesSpecifyCache(
             (*irp).MdlAddress,
             KERNEL_MODE,
             1,
@@ -490,7 +490,7 @@ unsafe fn transfer_extra(
             return (STATUS_INVALID_DEVICE_REQUEST, 0);
         }
         let count = (length as usize).min(len - offset as usize);
-        let system = mdl::MmMapLockedPagesSpecifyCache(
+        let system = crate::io::exports::MmMapLockedPagesSpecifyCache(
             (*irp).MdlAddress,
             KERNEL_MODE,
             1,
@@ -551,10 +551,8 @@ impl Volume {
             (*header).AllocationSize = FILE_BYTES as i64;
             (*header).FileSize = FILE_BYTES as i64;
             (*header).ValidDataLength = FILE_BYTES as i64;
-            crate::executive::resource::ExInitializeResourceLite(&raw mut (*fcb).resource);
-            crate::executive::resource::ExInitializeResourceLite(
-                &raw mut (*fcb).paging_io_resource,
-            );
+            crate::executive::exports::ExInitializeResourceLite(&raw mut (*fcb).resource);
+            crate::executive::exports::ExInitializeResourceLite(&raw mut (*fcb).paging_io_resource);
             (*header).Resource = &raw mut (*fcb).resource;
             (*header).PagingIoResource = &raw mut (*fcb).paging_io_resource;
         }
@@ -586,7 +584,7 @@ impl Volume {
                 (*driver).MajorFunction[usize::from(major)] =
                     crate::kcore::seh::DriverFn::some(dispatch);
             }
-            if device::IoCreateDevice(
+            if crate::io::exports::IoCreateDevice(
                 driver,
                 0,
                 &raw const name,
@@ -617,7 +615,7 @@ impl Volume {
         // SAFETY: a kernel handle just opened; the reference taken is
         // adopted into `volume.file_ref` until `Volume` is dropped.
         let status = unsafe {
-            handle::ObReferenceObjectByHandle(
+            crate::object::exports::ObReferenceObjectByHandle(
                 nk_ntabi::ob::Handle::from_u64(volume.handle),
                 0,
                 core::ptr::null(),
@@ -647,7 +645,7 @@ impl Volume {
         let mut object: *mut c_void = core::ptr::null_mut();
         // SAFETY: a kernel handle just opened.
         let status = unsafe {
-            handle::ObReferenceObjectByHandle(
+            crate::object::exports::ObReferenceObjectByHandle(
                 nk_ntabi::ob::Handle::from_u64(handle),
                 0,
                 core::ptr::null(),
@@ -686,8 +684,8 @@ impl Volume {
             (*header).AllocationSize = size as i64;
             (*header).FileSize = size as i64;
             (*header).ValidDataLength = size as i64;
-            crate::executive::resource::ExInitializeResourceLite(&raw mut (*extra).fcb.resource);
-            crate::executive::resource::ExInitializeResourceLite(
+            crate::executive::exports::ExInitializeResourceLite(&raw mut (*extra).fcb.resource);
+            crate::executive::exports::ExInitializeResourceLite(
                 &raw mut (*extra).fcb.paging_io_resource,
             );
             (*header).Resource = &raw mut (*extra).fcb.resource;
@@ -702,10 +700,8 @@ impl Volume {
             if !leftover.is_null() {
                 // SAFETY: never attached to any file object.
                 unsafe {
-                    crate::executive::resource::ExDeleteResourceLite(
-                        &raw mut (*extra).fcb.resource,
-                    );
-                    crate::executive::resource::ExDeleteResourceLite(
+                    crate::executive::exports::ExDeleteResourceLite(&raw mut (*extra).fcb.resource);
+                    crate::executive::exports::ExDeleteResourceLite(
                         &raw mut (*extra).fcb.paging_io_resource,
                     );
                 }
@@ -719,7 +715,7 @@ impl Volume {
         let mut object: *mut c_void = core::ptr::null_mut();
         // SAFETY: kernel handle just opened.
         let status = unsafe {
-            handle::ObReferenceObjectByHandle(
+            crate::object::exports::ObReferenceObjectByHandle(
                 nk_ntabi::ob::Handle::from_u64(handle),
                 0,
                 core::ptr::null(),
@@ -732,8 +728,8 @@ impl Volume {
             file::close(handle);
             // SAFETY: handle closed; nothing else references `extra`.
             unsafe {
-                crate::executive::resource::ExDeleteResourceLite(&raw mut (*extra).fcb.resource);
-                crate::executive::resource::ExDeleteResourceLite(
+                crate::executive::exports::ExDeleteResourceLite(&raw mut (*extra).fcb.resource);
+                crate::executive::exports::ExDeleteResourceLite(
                     &raw mut (*extra).fcb.paging_io_resource,
                 );
             }
@@ -792,13 +788,13 @@ impl Drop for Volume {
         // SAFETY: the device and driver `new` made; no file is open on
         // the device any more (a section's reference to the file was
         // dropped by the test, which checks it).
-        unsafe { device::IoDeleteDevice(self.device) };
+        unsafe { crate::io::exports::IoDeleteDevice(self.device) };
         let fcb = FCB.load(Ordering::Acquire);
         // SAFETY: the FCB's resources, initialised by `new`, held by
         // nobody now.
         unsafe {
-            crate::executive::resource::ExDeleteResourceLite(&raw mut (*fcb).resource);
-            crate::executive::resource::ExDeleteResourceLite(&raw mut (*fcb).paging_io_resource);
+            crate::executive::exports::ExDeleteResourceLite(&raw mut (*fcb).resource);
+            crate::executive::exports::ExDeleteResourceLite(&raw mut (*fcb).paging_io_resource);
         }
         for block in [
             self.driver.cast(),
@@ -892,7 +888,7 @@ unsafe extern "C" fn large_dispatch(_: *mut DEVICE_OBJECT, irp: *mut IRP) -> NTS
                         (STATUS_INVALID_DEVICE_REQUEST, 0)
                     } else {
                         let count = length.min(LARGE_BYTES - offset);
-                        let system = mdl::MmMapLockedPagesSpecifyCache(
+                        let system = crate::io::exports::MmMapLockedPagesSpecifyCache(
                             (*irp).MdlAddress,
                             KERNEL_MODE,
                             1,
@@ -953,7 +949,7 @@ unsafe extern "C" fn large_dispatch(_: *mut DEVICE_OBJECT, irp: *mut IRP) -> NTS
         };
         (*irp).IoStatus.Status = status;
         (*irp).IoStatus.Information = information;
-        irp::IofCompleteRequest(irp, 0);
+        crate::io::exports::IofCompleteRequest(irp, 0);
         status
     }
 }
@@ -1004,8 +1000,8 @@ impl LargeVolume {
             (*header).AllocationSize = LARGE_BYTES as i64;
             (*header).FileSize = LARGE_BYTES as i64;
             (*header).ValidDataLength = LARGE_BYTES as i64;
-            crate::executive::resource::ExInitializeResourceLite(&raw mut state.fcb.resource);
-            crate::executive::resource::ExInitializeResourceLite(
+            crate::executive::exports::ExInitializeResourceLite(&raw mut state.fcb.resource);
+            crate::executive::exports::ExInitializeResourceLite(
                 &raw mut state.fcb.paging_io_resource,
             );
             (*header).Resource = &raw mut state.fcb.resource;
@@ -1022,16 +1018,15 @@ impl LargeVolume {
         };
         let mut dev: *mut DEVICE_OBJECT = core::ptr::null_mut();
         // SAFETY: valid driver object and counted name.
-        let st =
-            unsafe { device::IoCreateDevice(driver, 0, &raw mut name_us, 8, 0, 0, &raw mut dev) };
+        let st = unsafe {
+            crate::io::exports::IoCreateDevice(driver, 0, &raw mut name_us, 8, 0, 0, &raw mut dev)
+        };
         if st != STATUS_SUCCESS || dev.is_null() {
             LARGE_STATE.store(core::ptr::null_mut(), Ordering::Release);
             // SAFETY: reclaiming `state_ptr` on failure.
             unsafe {
-                crate::executive::resource::ExDeleteResourceLite(
-                    &raw mut (*state_ptr).fcb.resource,
-                );
-                crate::executive::resource::ExDeleteResourceLite(
+                crate::executive::exports::ExDeleteResourceLite(&raw mut (*state_ptr).fcb.resource);
+                crate::executive::exports::ExDeleteResourceLite(
                     &raw mut (*state_ptr).fcb.paging_io_resource,
                 );
                 drop(alloc::boxed::Box::from_raw(state_ptr));
@@ -1081,11 +1076,11 @@ impl Drop for LargeVolume {
     fn drop(&mut self) {
         LARGE_STATE.store(core::ptr::null_mut(), Ordering::Release);
         // SAFETY: device created by `mount`.
-        unsafe { device::IoDeleteDevice(self.device) };
+        unsafe { crate::io::exports::IoDeleteDevice(self.device) };
         // SAFETY: `self.state` belongs exclusively to this `LargeVolume`.
         unsafe {
-            crate::executive::resource::ExDeleteResourceLite(&raw mut (*self.state).fcb.resource);
-            crate::executive::resource::ExDeleteResourceLite(
+            crate::executive::exports::ExDeleteResourceLite(&raw mut (*self.state).fcb.resource);
+            crate::executive::exports::ExDeleteResourceLite(
                 &raw mut (*self.state).fcb.paging_io_resource,
             );
             drop(alloc::boxed::Box::from_raw(self.state));

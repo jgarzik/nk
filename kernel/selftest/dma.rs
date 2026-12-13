@@ -3,15 +3,15 @@
 //! device played by the test reading and writing memory at the bus
 //! addresses it is given.
 
-use crate::hal::dma::{HalTranslateBusAddress, IoGetDmaAdapter};
-use crate::io::mdl::{
+use crate::hal::exports::{HalTranslateBusAddress, IoGetDmaAdapter};
+use crate::io::exports::{
     IoFreeMdl, MmAllocatePagesForMdlEx, MmFreePagesFromMdl, MmMapLockedPagesSpecifyCache,
     MmUnmapLockedPages,
 };
+use crate::kcore::exports::{KeLowerIrql, KfRaiseIrql};
 use crate::kcore::irql::current as KeGetCurrentIrql;
-use crate::kcore::kspin::{KeLowerIrql, KfRaiseIrql};
-use crate::memory::io::{MmGetPhysicalAddress, MmGetVirtualForPhysical};
-use crate::memory::pool::{ExAllocatePoolWithTag, ExFreePool};
+use crate::memory::exports::{ExAllocatePoolWithTag, ExFreePool};
+use crate::memory::exports::{MmGetPhysicalAddress, MmGetVirtualForPhysical};
 use crate::memory::{self, PAGE_SIZE};
 use crate::test::{Group, Report};
 use core::ffi::c_void;

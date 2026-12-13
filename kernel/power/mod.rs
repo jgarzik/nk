@@ -10,13 +10,12 @@
 
 #![allow(non_snake_case)]
 
-pub(crate) mod absent;
 pub(crate) mod action;
+pub(crate) mod exports;
 pub(crate) mod fx;
 pub(crate) mod request;
 pub(crate) mod setting;
 pub(crate) mod syscalls;
-pub(crate) mod thermal;
 pub(crate) mod umpo;
 
 use crate::kcore::spinlock::{Rank, SpinLock};
@@ -398,7 +397,7 @@ pub(crate) fn test() -> Result<(), &'static str> {
     if crate::export::resolve(b"ntoskrnl.exe", b"PoSetSystemState").is_none() {
         return Err("PoSetSystemState is not exported by ntoskrnl.exe");
     }
-    absent::PoSetSystemState(0x3);
+    exports::PoSetSystemState(0x3);
     Ok(())
 }
 
