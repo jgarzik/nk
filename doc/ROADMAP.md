@@ -59,16 +59,13 @@ stock `cmd.exe` and checks the E1G60 driver, DHCP, and ICMP.
 
 The local `x86_64-win10-ntfs` scenario boots a disposable overlay of the
 licensed Windows 10 install. It checks that `smss.exe` starts, `wininit.exe`
-launches Services and LSASS, the DWM process launched by Winlogon opens
-its own primary token with `TOKEN_QUERY` from user mode, and Winlogon
-launches `LogonUI.exe`, which stays up while the services after it start.
-DWM needs `SystemRecommendedSharedDataAlignment` during startup; the
-Windows 10 oracle returns the alignment in a four-byte value. LogonUI
-needs `MsgWaitForMultipleObjectsEx` to wait: `win32kfull.sys` implements it
-with `ObWaitForMultipleObjects` on the caller's handles and the thread's
-input completion port.
+launches Services and LSASS, Winlogon launches `dwm.exe` (which opens its
+own primary token with `TOKEN_QUERY` from user mode and stays up without
+exiting) and `LogonUI.exe` (which also stays up while later services start),
+and `lsass.exe` completes AutoAdminLogon authentication by creating a
+primary logon token for `Administrator` (`S-1-5-21-*-500`).
 
-The logon itself is not made: `userinit.exe` does not start
+Session arbitration does not yet finish, so `userinit.exe` does not start
 ([doc/BUGS.md](BUGS.md)).
 
 ---
