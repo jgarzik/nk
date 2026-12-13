@@ -1171,7 +1171,7 @@ impl<P: Default, S: Default, W, H, I: Clone, C: Clone> Engine<P, S, W, H, I, C> 
         } else if expects_reply {
             LPC_REQUEST | (msg_type & 0xFF00)
         } else {
-            LPC_DATAGRAM
+            LPC_DATAGRAM | (msg_type & 0xFF00)
         };
         let eff_imp = sender_imp.min(max_impersonation.min(3));
         let taken_handle = handle.take();
@@ -1797,6 +1797,35 @@ mod tests {
             .accept_connect(conn, from_driver, true, 0, Vec::new(), None, 0, 4096)
             .unwrap();
         assert!(server.is_some());
+    }
+
+    #[test]
+    fn a_kernel_mode_datagram_preserves_its_flag() {
+        let mut eng = TestEngine::new();
+        let conn = eng.create_connection_port(0, 4096).unwrap();
+        let mut no_handle = None;
+        let mut no_waiter = None;
+        let mut no_sender = ();
+        let (mid, _) = eng
+            .send_message(
+                conn,
+                LPC_KERNELMODE_MESSAGE,
+                0,
+                4,
+                8,
+                0,
+                vec![1, 2, 3, 4],
+                None,
+                &mut no_handle,
+                false,
+                &mut no_waiter,
+                SECURITY_IMPERSONATION,
+                &mut no_sender,
+            )
+            .unwrap();
+        let rx = eng.try_receive(conn).unwrap().unwrap();
+        assert_eq!(rx.id, mid);
+        assert_eq!(rx.msg_type, LPC_DATAGRAM | LPC_KERNELMODE_MESSAGE);
     }
 
     #[test]

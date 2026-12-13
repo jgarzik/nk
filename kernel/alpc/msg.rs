@@ -451,7 +451,10 @@ pub(super) fn send_wait_receive_core<'s>(
                     ..hdr
                 }
             } else {
-                hdr
+                PORT_MESSAGE {
+                    Type: hdr.Type | LPC_KERNELMODE_MESSAGE,
+                    ..hdr
+                }
             };
             let waiter = is_sync.then(WaiterEvent::new);
             let mut waiter_slot = waiter.clone();

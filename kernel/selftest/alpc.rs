@@ -18,7 +18,7 @@ use nk_ntabi::alpc::{
     ALPC_ASSOCIATE_COMPLETION_PORT_INFORMATION, ALPC_MSGFLG_RELEASE_MESSAGE,
     ALPC_MSGFLG_SYNC_REQUEST, ALPC_PORFLG_WAITABLE_PORT, ALPC_PORT_ASSOCIATE_COMPLETION_PORT,
     ALPC_PORT_ATTRIBUTES, ALPC_REGISTER_CALLBACK, ALPC_REGISTER_CALLBACK_INFORMATION,
-    LPC_CONNECTION_REQUEST, LPC_REQUEST, PORT_MESSAGE,
+    LPC_CONNECTION_REQUEST, LPC_DATAGRAM, LPC_KERNELMODE_MESSAGE, LPC_REQUEST, PORT_MESSAGE,
 };
 use nk_ntabi::io::UNICODE_STRING;
 use nk_ntabi::ob::{Handle, OBJ_CASE_INSENSITIVE, OBJ_KERNEL_HANDLE, OBJECT_ATTRIBUTES};
@@ -466,8 +466,11 @@ fn wait_waitable() -> Result<(), &'static str> {
         let sent = send(port, ALPC_MSGFLG_RELEASE_MESSAGE, &mut Packet::new(DATA));
         expect("no message to the port itself", sent, STATUS_SUCCESS)?;
     }
-    let (status, _) = receive(port, &NOW);
+    let (status, first_msg) = receive(port, &NOW);
     expect("the first message is not received", status, STATUS_SUCCESS)?;
+    if first_msg.head.Type != (LPC_DATAGRAM | LPC_KERNELMODE_MESSAGE) {
+        return Err("kernel-mode datagram did not carry LPC_KERNELMODE_MESSAGE");
+    }
     expect("the first message's count", wait(port), STATUS_SUCCESS)?;
     expect(
         "the receive took the second message's count",
@@ -727,6 +730,9 @@ fn pending_request() -> Result<(), &'static str> {
     expect("no request arrived", status, STATUS_SUCCESS)?;
     if request.kind() != LPC_REQUEST {
         return Err("what arrived is not a request");
+    }
+    if (request.head.Type & LPC_KERNELMODE_MESSAGE) == 0 {
+        return Err("kernel-mode request did not carry LPC_KERNELMODE_MESSAGE");
     }
     expect(
         "the server's end did not close",
