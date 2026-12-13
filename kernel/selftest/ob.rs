@@ -540,7 +540,7 @@ fn open_proc_failure_does_not_call_close() -> Result<(), &'static str> {
     // SAFETY: `raw` is a newly created `WINDOW_STATION_TYPE` object with 1 ref
     // and `test_win32_callout` is a static `Win32CalloutFn` cleared below.
     let obj = unsafe {
-        crate::process::win32::PsEstablishWin32Callouts(test_win32_callout as *const c_void);
+        crate::process::exports::PsEstablishWin32Callouts(test_win32_callout as *const c_void);
         object::ObRef::adopt(raw)
     };
     let res = handle::PendingHandle::reserve_untyped(
@@ -1155,7 +1155,7 @@ mod wait_handles {
         // SAFETY: the handle is written to this stack; the routine takes
         // a mutant's handle, which stays open until the test ends.
         let status = unsafe {
-            crate::process::PsCreateSystemThread(
+            crate::process::exports::PsCreateSystemThread(
                 &raw mut thread,
                 0x001F_FFFF,
                 null_mut(),

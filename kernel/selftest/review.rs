@@ -605,7 +605,7 @@ fn thread_without_handle() -> Result<(), &'static str> {
     // SAFETY: `HANDLE` is room for a handle; the routine takes any
     // context.
     let status = unsafe {
-        crate::process::PsCreateSystemThread(
+        crate::process::exports::PsCreateSystemThread(
             HANDLE.as_ptr(),
             0x001F_FFFF,
             core::ptr::null_mut(),
@@ -1532,9 +1532,9 @@ fn cancel_file_open() -> Result<(), &'static str> {
 /// `TOKEN_ACCESS_INFORMATION.SidHash` is null/empty, and must enforce
 /// `RestrictedSidHash` when present.
 fn access_from_state_empty_sid() -> Result<(), &'static str> {
-    use crate::security::access::SeAccessCheckFromState;
-    use crate::security::sid::RtlCreateAcl;
-    use crate::security::{
+    use crate::security::exports::RtlCreateAcl;
+    use crate::security::exports::SeAccessCheckFromState;
+    use crate::security::exports::{
         RtlAddAccessAllowedAce, RtlCreateSecurityDescriptor, RtlSetDaclSecurityDescriptor,
         RtlSetOwnerSecurityDescriptor,
     };
@@ -1678,8 +1678,8 @@ fn ob_auth_access_and_assign() -> Result<(), &'static str> {
         ObAssignSecurity, ObCheckCreateObjectAccess, ObCheckObjectAccess,
     };
     use crate::object::object::EVENT_TYPE;
-    use crate::security::sid::RtlCreateAcl;
-    use crate::security::{
+    use crate::security::exports::RtlCreateAcl;
+    use crate::security::exports::{
         RtlAddAccessAllowedAce, RtlCreateSecurityDescriptor, RtlSetDaclSecurityDescriptor,
         RtlSetOwnerSecurityDescriptor,
     };
@@ -1776,7 +1776,7 @@ fn ob_auth_access_and_assign() -> Result<(), &'static str> {
             // 1. `ObAssignSecurity` with explicit SD stores a descriptor on `obj`.
             let mut state = core::mem::zeroed::<ACCESS_STATE>();
             let mut aux = core::mem::zeroed::<AUX_ACCESS_DATA>();
-            if crate::security::token::SeCreateAccessState(
+            if crate::security::exports::SeCreateAccessState(
                 &raw mut state,
                 &raw mut aux,
                 READ_RIGHT,
@@ -1811,7 +1811,7 @@ fn ob_auth_access_and_assign() -> Result<(), &'static str> {
                 || assign_st2 != STATUS_SUCCESS
                 || inherit_st != STATUS_SUCCESS
             {
-                crate::security::token::SeDeleteAccessState(&raw mut state);
+                crate::security::exports::SeDeleteAccessState(&raw mut state);
                 return Err("ObAssignSecurity failed");
             }
             let obj_sd = crate::object::security::reference(obj);
@@ -1824,7 +1824,7 @@ fn ob_auth_access_and_assign() -> Result<(), &'static str> {
                 crate::object::security::release(child_sd);
             }
             if !has_both {
-                crate::security::token::SeDeleteAccessState(&raw mut state);
+                crate::security::exports::SeDeleteAccessState(&raw mut state);
                 return Err("ObAssignSecurity did not store/inherit descriptor");
             }
 
@@ -1847,7 +1847,7 @@ fn ob_auth_access_and_assign() -> Result<(), &'static str> {
                 &raw mut status,
             );
             if sys_ok == 0 || sys_create == 0 {
-                crate::security::token::SeDeleteAccessState(&raw mut state);
+                crate::security::exports::SeDeleteAccessState(&raw mut state);
                 return Err("SYSTEM subject was denied by ObCheck*ObjectAccess");
             }
 
@@ -1877,7 +1877,7 @@ fn ob_auth_access_and_assign() -> Result<(), &'static str> {
             );
             let anon_create_st = status;
             state.SubjectSecurityContext.PrimaryToken = orig_tok;
-            crate::security::token::SeDeleteAccessState(&raw mut state);
+            crate::security::exports::SeDeleteAccessState(&raw mut state);
 
             if anon_ok != 0 || anon_st != STATUS_ACCESS_DENIED {
                 return Err("ObCheckObjectAccess allowed ANONYMOUS on SYSTEM-only object");
@@ -2091,7 +2091,7 @@ fn rtl_atom_win32_callout() -> Result<(), &'static str> {
             return Err("RtlCreateAtomTable failed");
         }
         TEST_ATOM_TABLE.store(table, Ordering::Release);
-        crate::process::win32::PsEstablishWin32Callouts(test_atom_callout as *const c_void);
+        crate::process::exports::PsEstablishWin32Callouts(test_atom_callout as *const c_void);
 
         let mut atom: u16 = 0;
         let add_st = NtAddAtomEx(name.as_ptr().cast(), byte_len, &raw mut atom, 0);
@@ -3970,7 +3970,7 @@ fn se_hardening_audit() -> Result<(), &'static str> {
 /// - `NtDuplicateObject` denies `UserMode` access expansion on null-SD objects.
 fn ob_audit() -> Result<(), &'static str> {
     use crate::object::object;
-    use crate::security::impersonate::{PsImpersonateClient, PsRevertToSelf};
+    use crate::security::exports::{PsImpersonateClient, PsRevertToSelf};
     use crate::testhooks::with_user_previous_mode;
     use nk_ntabi::io::{FILE_OBJECT, USER_MODE};
     use nk_ntabi::status::{STATUS_ACCESS_DENIED, STATUS_PRIVILEGE_NOT_HELD, STATUS_SUCCESS};
@@ -4187,7 +4187,7 @@ fn ob_audit() -> Result<(), &'static str> {
     }
     let st_dev_sd =
         // SAFETY: `dev` is a live DEVICE_OBJECT; `sys_only_sd` is a valid self-relative SD.
-        unsafe { crate::security::ObSetSecurityObjectByPointer(dev.cast(), 0x0000_0004, sys_only_sd.as_ptr().cast()) };
+        unsafe { crate::security::exports::ObSetSecurityObjectByPointer(dev.cast(), 0x0000_0004, sys_only_sd.as_ptr().cast()) };
     let mut got_sd: *mut c_void = core::ptr::null_mut();
     let mut got_alloc = 0u8;
     // SAFETY: `dev` is a live DEVICE_OBJECT.
@@ -4723,7 +4723,7 @@ fn mm_audit() -> Result<(), &'static str> {
 fn ps_audit() -> Result<(), &'static str> {
     use crate::kcore::thread;
     use crate::object::{handle, object};
-    use crate::process::{cid, process};
+    use crate::process::process;
     use core::ffi::c_void;
     use core::sync::atomic::{AtomicBool, Ordering};
     use nk_ntabi::io::KERNEL_MODE;
@@ -4738,7 +4738,7 @@ fn ps_audit() -> Result<(), &'static str> {
     let mut looked_up: *mut thread::Thread = core::ptr::null_mut();
     // SAFETY: local output pointer.
     let lookup_st = unsafe {
-        cid::PsLookupThreadByThreadId(
+        crate::process::exports::PsLookupThreadByThreadId(
             core::ptr::with_exposed_provenance_mut(tid as usize),
             &raw mut looked_up,
         )
@@ -4758,11 +4758,11 @@ fn ps_audit() -> Result<(), &'static str> {
         .map_err(|_| "create_minimal failed in ps.audit")?;
     // SAFETY: `test_proc` is a live `PROCESS_TYPE` object.
     unsafe {
-        if process::PsGetProcessPriorityClass(test_proc.as_ptr()) != 2 {
+        if crate::process::exports::PsGetProcessPriorityClass(test_proc.as_ptr()) != 2 {
             return Err("default PsGetProcessPriorityClass != 2");
         }
-        process::PsSetProcessPriorityClass(test_proc.as_ptr(), 3);
-        if process::PsGetProcessPriorityClass(test_proc.as_ptr()) != 3 {
+        crate::process::exports::PsSetProcessPriorityClass(test_proc.as_ptr(), 3);
+        if crate::process::exports::PsGetProcessPriorityClass(test_proc.as_ptr()) != 3 {
             return Err("PsSetProcessPriorityClass did not persist value");
         }
     }
@@ -4777,7 +4777,8 @@ fn ps_audit() -> Result<(), &'static str> {
         RUNDOWN_DONE.store(true, Ordering::Release);
     }
     // SAFETY: `test_proc` is live.
-    if unsafe { process::PsAcquireProcessExitSynchronization(test_proc.as_ptr()) } != STATUS_SUCCESS
+    if unsafe { crate::process::exports::PsAcquireProcessExitSynchronization(test_proc.as_ptr()) }
+        != STATUS_SUCCESS
     {
         return Err("PsAcquireProcessExitSynchronization failed on live process");
     }
@@ -4794,14 +4795,14 @@ fn ps_audit() -> Result<(), &'static str> {
     if RUNDOWN_DONE.load(Ordering::Acquire) {
         // SAFETY: balance acquire and waiter ref before returning error.
         unsafe {
-            process::PsReleaseProcessExitSynchronization(test_proc.as_ptr());
+            crate::process::exports::PsReleaseProcessExitSynchronization(test_proc.as_ptr());
             object::dereference(waiter.cast());
         }
         return Err("wait_exit_rundown completed while exit sync was held");
     }
     // SAFETY: release our hold so `rundown_waiter` unblocks, then wait for `waiter`.
     unsafe {
-        process::PsReleaseProcessExitSynchronization(test_proc.as_ptr());
+        crate::process::exports::PsReleaseProcessExitSynchronization(test_proc.as_ptr());
         let _ = crate::kcore::wait::wait(Some(waiter.cast()), None);
         object::dereference(waiter.cast());
     }
@@ -4810,11 +4811,14 @@ fn ps_audit() -> Result<(), &'static str> {
     }
     // Subsequent acquire on a drained process must return STATUS_PROCESS_IS_TERMINATING.
     // SAFETY: `test_proc` is still live via `ObRef`.
-    let late_st = unsafe { process::PsAcquireProcessExitSynchronization(test_proc.as_ptr()) };
+    let late_st =
+        unsafe { crate::process::exports::PsAcquireProcessExitSynchronization(test_proc.as_ptr()) };
     if late_st != STATUS_PROCESS_IS_TERMINATING {
         if late_st == STATUS_SUCCESS {
             // SAFETY: balance unexpected acquire.
-            unsafe { process::PsReleaseProcessExitSynchronization(test_proc.as_ptr()) };
+            unsafe {
+                crate::process::exports::PsReleaseProcessExitSynchronization(test_proc.as_ptr())
+            };
         }
         return Err("PsAcquireProcessExitSynchronization succeeded after rundown");
     }
@@ -4865,7 +4869,7 @@ fn ps_audit() -> Result<(), &'static str> {
     let sec10_res: Result<(), &'static str> = crate::testhooks::with_user_previous_mode(|| {
         // SAFETY: `cur_thread` and `unpriv_tok` are live.
         let imp_st = unsafe {
-            crate::security::impersonate::PsImpersonateClient(
+            crate::security::exports::PsImpersonateClient(
                 cur_thread.cast(),
                 unpriv_tok.as_ptr(),
                 0,
@@ -4896,7 +4900,7 @@ fn ps_audit() -> Result<(), &'static str> {
         }
         Ok(())
     });
-    crate::security::impersonate::PsRevertToSelf();
+    crate::security::exports::PsRevertToSelf();
     sec10_res?;
 
     // 5. `ProcessTlsInformation` rejects foreign process and OOB `OP_REPLACE_INDEX`.
@@ -5077,7 +5081,7 @@ fn tm_audit() -> Result<(), &'static str> {
         // Impersonate anonymous token so send-time sender snapshot captures S-1-5-7.
         // SAFETY: live thread and token.
         let st_imp = unsafe {
-            crate::security::impersonate::PsImpersonateClient(
+            crate::security::exports::PsImpersonateClient(
                 cur_thread.cast(),
                 anon_tok.as_ptr(),
                 0,
@@ -5106,7 +5110,7 @@ fn tm_audit() -> Result<(), &'static str> {
                 core::ptr::null(),
             )
         };
-        crate::security::impersonate::PsRevertToSelf();
+        crate::security::exports::PsRevertToSelf();
         if st_send != STATUS_SUCCESS {
             return Err("NtAlpcSendWaitReceivePort(send) failed in tm.audit");
         }
@@ -5152,7 +5156,7 @@ fn tm_audit() -> Result<(), &'static str> {
         }
         Ok(())
     })();
-    crate::security::impersonate::PsRevertToSelf();
+    crate::security::exports::PsRevertToSelf();
     handle::close(port_h.as_u64());
     alpc_sid_res?;
 

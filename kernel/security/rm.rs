@@ -9,15 +9,15 @@
 //! connects to `\SeRmCommandPort`, creates `\SeLsaCommandPort`, and exchanges
 //! RM<->LSA initialization and logon-session commands over the paired ports.
 
-use crate::alpc;
-use crate::executive::rundown;
-use crate::kcore::seh::{self, Guard};
-use crate::kcore::{Rank, SpinLock};
-use crate::object::{handle, object};
+pub(super) use crate::alpc;
+pub(super) use crate::executive::rundown;
+pub(super) use crate::kcore::seh::{self, Guard};
+pub(super) use crate::kcore::{Rank, SpinLock};
+pub(super) use crate::object::{handle, object};
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::ffi::c_void;
+pub(super) use core::ffi::c_void;
 use nk_kcore::BootOnce;
 use nk_ntabi::alpc::PORT_MESSAGE;
 use nk_ntabi::ob::{OBJ_CASE_INSENSITIVE, OBJ_KERNEL_HANDLE, OBJ_PERMANENT};
@@ -66,7 +66,7 @@ impl RmMessage {
 
 /// Packed 64-bit logon-session [`LUID`] key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct LuidKey(u64);
+pub(super) struct LuidKey(pub(super) u64);
 
 /// Active logon session tracked by the Security Reference Monitor.
 #[derive(Debug, Clone)]
@@ -78,14 +78,14 @@ pub(crate) struct LogonSession {
 /// One registered logon-session termination callback guarded by per-slot
 /// rundown protection so callbacks execute with zero kernel locks held while
 /// `SeUnregisterLogonSessionTerminatedRoutineEx` drains in-flight callers.
-struct RmCallbackSlot {
-    callback: usize,
-    context: usize,
+pub(super) struct RmCallbackSlot {
+    pub(super) callback: usize,
+    pub(super) context: usize,
     rundown: rundown::Rundown,
 }
 
 impl RmCallbackSlot {
-    fn new(callback: usize, context: usize) -> Arc<Self> {
+    pub(super) fn new(callback: usize, context: usize) -> Arc<Self> {
         Arc::new(Self {
             callback,
             context,
@@ -93,19 +93,19 @@ impl RmCallbackSlot {
         })
     }
 
-    fn wait_for_release(&self) {
+    pub(super) fn wait_for_release(&self) {
         self.rundown.drain_exclusive();
     }
 }
 
 /// Logon-session state and termination callbacks guarded by `LOGON_SESSIONS`.
-struct LogonTable {
-    sessions: BTreeMap<LuidKey, LogonSession>,
-    callbacks: Vec<Arc<RmCallbackSlot>>,
+pub(super) struct LogonTable {
+    pub(super) sessions: BTreeMap<LuidKey, LogonSession>,
+    pub(super) callbacks: Vec<Arc<RmCallbackSlot>>,
 }
 
 /// Kernel logon-session table (`SeCreateLogonSession` / `SeDeleteLogonSession`).
-static LOGON_SESSIONS: SpinLock<LogonTable> = SpinLock::new(
+pub(super) static LOGON_SESSIONS: SpinLock<LogonTable> = SpinLock::new(
     Rank::TableLeaf,
     LogonTable {
         sessions: BTreeMap::new(),
@@ -201,79 +201,6 @@ pub(crate) fn delete_logon_session(mut luid: LUID) -> NTSTATUS {
             }
         });
     }
-    STATUS_SUCCESS
-}
-
-/// [`SeMarkLogonSessionForTerminationNotification`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-semarklogonsessionforterminationnotification):
-/// mark the logon session identified by `logon_id` so termination callbacks run
-/// when it is deleted (`mrxsmb.sys`).
-///
-/// # Safety
-/// `logon_id` must be null or point to a readable `LUID`.
-#[allow(non_snake_case)]
-pub(crate) unsafe extern "C" fn SeMarkLogonSessionForTerminationNotification(
-    logon_id: *const LUID,
-) -> NTSTATUS {
-    if logon_id.is_null() {
-        return STATUS_INVALID_PARAMETER;
-    }
-    // SAFETY: per caller contract.
-    let luid = unsafe { logon_id.read_unaligned() };
-    let key = LuidKey(luid_key(luid));
-    let mut table = LOGON_SESSIONS.lock();
-    if let Some(sess) = table.sessions.get_mut(&key) {
-        sess.notify_on_terminate = true;
-        STATUS_SUCCESS
-    } else {
-        STATUS_NO_SUCH_LOGON_SESSION
-    }
-}
-
-/// [`SeRegisterLogonSessionTerminatedRoutineEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-seregisterlogonsessionterminatedroutineex):
-/// register a callback invoked when a marked logon session terminates (`mrxsmb.sys`).
-///
-/// # Safety
-/// `callback` must be a valid `PSE_LOGON_SESSION_TERMINATED_ROUTINE_EX`
-/// function pointer valid for `context` until unregistered.
-#[allow(non_snake_case)]
-pub(crate) unsafe extern "C" fn SeRegisterLogonSessionTerminatedRoutineEx(
-    callback: *mut core::ffi::c_void,
-    context: *mut core::ffi::c_void,
-) -> NTSTATUS {
-    if callback.is_null() {
-        return STATUS_INVALID_PARAMETER;
-    }
-    let slot = RmCallbackSlot::new(callback.addr(), context.addr());
-    let mut table = LOGON_SESSIONS.lock();
-    table.callbacks.push(slot);
-    STATUS_SUCCESS
-}
-
-/// [`SeUnregisterLogonSessionTerminatedRoutineEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-seunregisterlogonsessionterminatedroutineex):
-/// unregister a previously registered logon-session termination callback (`mrxsmb.sys`).
-#[allow(non_snake_case)]
-pub(crate) extern "C" fn SeUnregisterLogonSessionTerminatedRoutineEx(
-    callback: *mut core::ffi::c_void,
-    context: *mut core::ffi::c_void,
-) -> NTSTATUS {
-    let removed = {
-        let mut table = LOGON_SESSIONS.lock();
-        let out = table
-            .callbacks
-            .iter()
-            .position(|s| s.callback == callback.addr() && s.context == context.addr())
-            .map(|pos| table.callbacks.remove(pos));
-        if table.callbacks.is_empty() {
-            table.callbacks.shrink_to_fit();
-        }
-        out
-    };
-    let Some(slot) = removed else {
-        return STATUS_NOT_FOUND;
-    };
-    // Wait outside all locks for any in-flight `delete_logon_session` callbacks
-    // on this registration to finish before returning so the driver can unload.
-    slot.wait_for_release();
     STATUS_SUCCESS
 }
 

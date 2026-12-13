@@ -2,6 +2,7 @@
 //! through the routines drivers call.
 
 use crate::memory::pool;
+use crate::security::exports::*;
 use crate::security::*;
 use crate::test::{Group, Report};
 use alloc::vec::Vec;
@@ -219,7 +220,12 @@ fn well_known() -> Result<(), &'static str> {
         // SeSetSessionIdTokenWithLinked.
         let mut params = core::mem::zeroed::<nk_ntabi::se::SE_ADT_PARAMETER_ARRAY>();
         let mut val = 0x1234_5678u32;
-        if audit::SeSetAuditParameter(&raw mut params, 3, 0, (&raw mut val).cast()) != 0
+        if crate::security::exports::SeSetAuditParameter(
+            &raw mut params,
+            3,
+            0,
+            (&raw mut val).cast(),
+        ) != 0
             || params.ParameterCount != 1
             || params.Parameters[0].Type != 3
             || params.Parameters[0].Length != 4
@@ -228,14 +234,29 @@ fn well_known() -> Result<(), &'static str> {
             return Err("SeSetAuditParameter did not populate ULONG slot");
         }
         let sys_sid = (*table).SeLocalSystemSid;
-        if audit::SeSetAuditParameter(&raw mut params, 4, 2, sys_sid.cast_mut().cast()) != 0
+        if crate::security::exports::SeSetAuditParameter(
+            &raw mut params,
+            4,
+            2,
+            sys_sid.cast_mut().cast(),
+        ) != 0
             || params.ParameterCount != 3
             || params.Parameters[2].Length != RtlLengthSid(sys_sid)
         {
             return Err("SeSetAuditParameter did not populate SID slot");
         }
-        if audit::SeSetAuditParameter(&raw mut params, 3, 32, (&raw mut val).cast()) == 0
-            || audit::SeSetAuditParameter(core::ptr::null_mut(), 3, 0, (&raw mut val).cast()) == 0
+        if crate::security::exports::SeSetAuditParameter(
+            &raw mut params,
+            3,
+            32,
+            (&raw mut val).cast(),
+        ) == 0
+            || crate::security::exports::SeSetAuditParameter(
+                core::ptr::null_mut(),
+                3,
+                0,
+                (&raw mut val).cast(),
+            ) == 0
         {
             return Err("SeSetAuditParameter accepted invalid index or null array");
         }
@@ -244,14 +265,14 @@ fn well_known() -> Result<(), &'static str> {
             MaximumLength: 0,
             Buffer: core::ptr::null_mut(),
         };
-        if audit::SeReportSecurityEventWithSubCategory(
+        if crate::security::exports::SeReportSecurityEventWithSubCategory(
             0,
             core::ptr::null(),
             core::ptr::null(),
             &raw const params,
             1,
         ) == 0
-            || audit::SeReportSecurityEventWithSubCategory(
+            || crate::security::exports::SeReportSecurityEventWithSubCategory(
                 0,
                 &raw const src,
                 core::ptr::null(),
@@ -261,9 +282,9 @@ fn well_known() -> Result<(), &'static str> {
         {
             return Err("SeReportSecurityEventWithSubCategory validation failed");
         }
-        audit::SeAuditFipsCryptoSelftests(1, 0);
+        crate::security::exports::SeAuditFipsCryptoSelftests(1, 0);
         let mut gen_close = 1u8;
-        audit::SeOpenObjectAuditAlarm(
+        crate::security::exports::SeOpenObjectAuditAlarm(
             core::ptr::null(),
             core::ptr::null_mut(),
             core::ptr::null(),
@@ -274,13 +295,13 @@ fn well_known() -> Result<(), &'static str> {
             0, // KernelMode
             &raw mut gen_close,
         );
-        if access::SeSrpAccessCheck(
+        if crate::security::exports::SeSrpAccessCheck(
             core::ptr::null_mut(),
             0,
             core::ptr::null(),
             core::ptr::null_mut(),
         ) == 0
-            || access::SeSrpAccessCheck(
+            || crate::security::exports::SeSrpAccessCheck(
                 core::ptr::without_provenance_mut(1),
                 0,
                 core::ptr::null(),
@@ -289,7 +310,7 @@ fn well_known() -> Result<(), &'static str> {
         {
             return Err("SeSrpAccessCheck validation failed");
         }
-        if token::SeSetSessionIdTokenWithLinked(core::ptr::null_mut(), 1) == 0 {
+        if crate::security::exports::SeSetSessionIdTokenWithLinked(core::ptr::null_mut(), 1) == 0 {
             return Err("SeSetSessionIdTokenWithLinked accepted null token");
         }
         // As partmgr.sys and volmgr.sys call it: the trust label type and
@@ -321,7 +342,7 @@ fn well_known() -> Result<(), &'static str> {
         {
             return Err("RtlCreateSystemVolumeInformationFolder accepted null path");
         }
-        if !crate::process::process::PsGetProcessSecurityPort(
+        if !crate::process::exports::PsGetProcessSecurityPort(
             crate::process::process::system().cast(),
         )
         .is_null()

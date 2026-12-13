@@ -370,7 +370,7 @@ impl Runner {
         // SAFETY: the handle is written to this stack; the routine takes an
         // `Errand`, which stays allocated until the thread has ended.
         let status = unsafe {
-            crate::process::PsCreateSystemThread(
+            crate::process::exports::PsCreateSystemThread(
                 &raw mut thread,
                 0x001F_FFFF,
                 null_mut(),

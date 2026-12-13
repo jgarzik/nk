@@ -4,11 +4,10 @@
 
 #![allow(non_snake_case)]
 
-use crate::executive::rundown;
-use crate::kcore::seh::{self, Guard};
-use crate::kcore::spinlock::{Rank, SpinLock};
+pub(super) use crate::executive::rundown;
+pub(super) use crate::kcore::seh::{self, Guard};
+pub(super) use crate::kcore::spinlock::{Rank, SpinLock};
 use alloc::sync::Arc;
-use core::ffi::c_void;
 use nk_ntabi::io::UNICODE_STRING;
 use nk_ntabi::status::*;
 use nk_ntabi::user::{IMAGE_INFO, PS_CREATE_NOTIFY_INFO};
@@ -17,9 +16,9 @@ use nk_ntabi::user::{IMAGE_INFO, PS_CREATE_NOTIFY_INFO};
 const SLOTS: usize = 64;
 
 /// Process-notify registration flags.
-const REMOVE: u32 = 1;
-const EX: u32 = 2;
-const SUBSYSTEMS: u32 = 4;
+pub(super) const REMOVE: u32 = 1;
+pub(super) const EX: u32 = 2;
+pub(super) const SUBSYSTEMS: u32 = 4;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Entry {
@@ -30,20 +29,20 @@ struct Entry {
 /// One registered notify routine protected by an `EX_RUNDOWN_REF` so
 /// unregistration waits for every in-flight callback to finish before the
 /// caller's driver can unload.
-struct NotifySlot<T: Copy + PartialEq> {
-    item: T,
+pub(super) struct NotifySlot<T: Copy + PartialEq> {
+    pub(super) item: T,
     rundown: rundown::Rundown,
 }
 
 impl<T: Copy + PartialEq> NotifySlot<T> {
-    fn new(item: T) -> Arc<Self> {
+    pub(super) fn new(item: T) -> Arc<Self> {
         Arc::new(Self {
             item,
             rundown: rundown::Rundown::new(),
         })
     }
 
-    fn wait_for_release(&self) {
+    pub(super) fn wait_for_release(&self) {
         self.rundown.drain_exclusive();
     }
 }
@@ -71,13 +70,13 @@ impl<T: Copy + PartialEq> AcquiredSnapshot<T> {
     }
 }
 
-struct NotifyTables {
+pub(super) struct NotifyTables {
     process: [Option<Arc<NotifySlot<Entry>>>; SLOTS],
-    thread: [Option<Arc<NotifySlot<usize>>>; SLOTS],
-    image: [Option<Arc<NotifySlot<usize>>>; SLOTS],
+    pub(super) thread: [Option<Arc<NotifySlot<usize>>>; SLOTS],
+    pub(super) image: [Option<Arc<NotifySlot<usize>>>; SLOTS],
 }
 
-static TABLES: SpinLock<NotifyTables> = SpinLock::new(
+pub(super) static TABLES: SpinLock<NotifyTables> = SpinLock::new(
     Rank::TableLeaf,
     NotifyTables {
         process: [const { None }; SLOTS],
@@ -99,7 +98,7 @@ fn verify(routine: usize, flags: u32) -> bool {
     .unwrap_or(false)
 }
 
-fn set_process(routine: usize, flags: u32) -> NTSTATUS {
+pub(super) fn set_process(routine: usize, flags: u32) -> NTSTATUS {
     if flags & REMOVE != 0 {
         let wanted = Entry {
             routine,
@@ -140,146 +139,17 @@ fn set_process(routine: usize, flags: u32) -> NTSTATUS {
     }
 }
 
-/// [`PsSetCreateProcessNotifyRoutine`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-pssetcreateprocessnotifyroutine).
-///
-/// # Safety
-/// `routine` is a valid `PCREATE_PROCESS_NOTIFY_ROUTINE` function pointer that
-/// remains mapped until unregistered with `remove != 0`.
-pub(crate) unsafe extern "C" fn PsSetCreateProcessNotifyRoutine(
-    routine: *mut c_void,
-    remove: u8,
-) -> NTSTATUS {
-    set_process(routine.addr(), if remove != 0 { REMOVE } else { 0 })
-}
-
-/// [`PsSetCreateProcessNotifyRoutineEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-pssetcreateprocessnotifyroutineex).
-///
-/// # Safety
-/// `routine` is a valid `PCREATE_PROCESS_NOTIFY_ROUTINE_EX` function pointer
-/// that remains mapped until unregistered with `remove != 0`.
-pub(crate) unsafe extern "C" fn PsSetCreateProcessNotifyRoutineEx(
-    routine: *mut c_void,
-    remove: u8,
-) -> NTSTATUS {
-    set_process(routine.addr(), EX | if remove != 0 { REMOVE } else { 0 })
-}
-
-const NOTIFY_SUBSYSTEMS: u32 = 0;
-
-/// [`PsSetCreateProcessNotifyRoutineEx2`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-pssetcreateprocessnotifyroutineex2).
-///
-/// # Safety
-/// `routine` is a valid `PCREATE_PROCESS_NOTIFY_ROUTINE_EX` function pointer
-/// that remains mapped until unregistered with `remove != 0`.
-pub(crate) unsafe extern "C" fn PsSetCreateProcessNotifyRoutineEx2(
-    notify_type: u32,
-    routine: *mut c_void,
-    remove: u8,
-) -> NTSTATUS {
-    if notify_type != NOTIFY_SUBSYSTEMS {
-        return STATUS_INVALID_PARAMETER;
-    }
-    let remove = if remove != 0 { REMOVE } else { 0 };
-    set_process(routine.addr(), EX | SUBSYSTEMS | remove)
-}
-
-/// [`PsSetCreateThreadNotifyRoutine`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-pssetcreatethreadnotifyroutine).
-///
-/// # Safety
-/// `routine` must be a valid `PCREATE_THREAD_NOTIFY_ROUTINE` function pointer
-/// that remains mapped until removed via [`PsRemoveCreateThreadNotifyRoutine`].
-pub(crate) unsafe extern "C" fn PsSetCreateThreadNotifyRoutine(routine: *mut c_void) -> NTSTATUS {
-    let fresh = NotifySlot::new(routine.addr());
-    let mut tables = TABLES.lock();
-    match tables.thread.iter_mut().find(|slot| slot.is_none()) {
-        Some(slot) => {
-            *slot = Some(fresh);
-            STATUS_SUCCESS
-        }
-        None => {
-            drop(tables);
-            drop(fresh);
-            STATUS_INSUFFICIENT_RESOURCES
-        }
-    }
-}
-
-/// [`PsRemoveCreateThreadNotifyRoutine`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-psremovecreatethreadnotifyroutine).
-pub(crate) extern "C" fn PsRemoveCreateThreadNotifyRoutine(routine: *mut c_void) -> NTSTATUS {
-    let wanted = routine.addr();
-    let removed = {
-        let mut tables = TABLES.lock();
-        tables
-            .thread
-            .iter_mut()
-            .find(|slot| slot.as_ref().is_some_and(|s| s.item == wanted))
-            .and_then(Option::take)
-    };
-    match removed {
-        Some(slot) => {
-            slot.wait_for_release();
-            drop(slot);
-            STATUS_SUCCESS
-        }
-        None => STATUS_PROCEDURE_NOT_FOUND,
-    }
-}
+pub(super) const NOTIFY_SUBSYSTEMS: u32 = 0;
 
 // ATOMIC(stat): count of registered image-load notification callbacks
-static IMAGE_COUNT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+pub(super) static IMAGE_COUNT: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
 
 /// Fast lock-free check for whether any `PsSetLoadImageNotifyRoutine` callback
 /// is currently registered.
 #[inline]
 pub(crate) fn has_image_callbacks() -> bool {
     IMAGE_COUNT.load(core::sync::atomic::Ordering::Acquire) != 0
-}
-
-/// [`PsSetLoadImageNotifyRoutine`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-pssetloadimagenotifyroutine).
-///
-/// # Safety
-/// `routine` must be a valid `PLOAD_IMAGE_NOTIFY_ROUTINE` function pointer
-/// that remains mapped until removed via [`PsRemoveLoadImageNotifyRoutine`].
-pub(crate) unsafe extern "C" fn PsSetLoadImageNotifyRoutine(routine: *mut c_void) -> NTSTATUS {
-    let fresh = NotifySlot::new(routine.addr());
-    let mut tables = TABLES.lock();
-    match tables.image.iter_mut().find(|slot| slot.is_none()) {
-        Some(slot) => {
-            *slot = Some(fresh);
-            IMAGE_COUNT.fetch_add(1, core::sync::atomic::Ordering::Release);
-            STATUS_SUCCESS
-        }
-        None => {
-            drop(tables);
-            drop(fresh);
-            STATUS_INSUFFICIENT_RESOURCES
-        }
-    }
-}
-
-/// [`PsRemoveLoadImageNotifyRoutine`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-psremoveloadimagenotifyroutine).
-pub(crate) extern "C" fn PsRemoveLoadImageNotifyRoutine(routine: *mut c_void) -> NTSTATUS {
-    let wanted = routine.addr();
-    let removed = {
-        let mut tables = TABLES.lock();
-        let found = tables
-            .image
-            .iter_mut()
-            .find(|slot| slot.as_ref().is_some_and(|s| s.item == wanted))
-            .and_then(Option::take);
-        if found.is_some() {
-            IMAGE_COUNT.fetch_sub(1, core::sync::atomic::Ordering::Release);
-        }
-        found
-    };
-    match removed {
-        Some(slot) => {
-            slot.wait_for_release();
-            drop(slot);
-            STATUS_SUCCESS
-        }
-        None => STATUS_PROCEDURE_NOT_FOUND,
-    }
 }
 
 /// Snapshot all currently active slots in `table`, acquiring rundown protection

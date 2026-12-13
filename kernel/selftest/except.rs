@@ -1242,16 +1242,17 @@ fn driver_fn_and_edge_test() -> Result<(), &'static str> {
     let _ = crate::security::rm::create_logon_session(luid);
     // SAFETY: `rm_noop` is a valid callback; unregistered immediately below.
     let reg_ok = unsafe {
-        crate::security::rm::SeRegisterLogonSessionTerminatedRoutineEx(cb_ptr, ctx1)
+        crate::security::exports::SeRegisterLogonSessionTerminatedRoutineEx(cb_ptr, ctx1)
             == STATUS_SUCCESS
-            && crate::security::rm::SeRegisterLogonSessionTerminatedRoutineEx(cb_ptr, ctx2)
+            && crate::security::exports::SeRegisterLogonSessionTerminatedRoutineEx(cb_ptr, ctx2)
                 == STATUS_SUCCESS
-            && crate::security::rm::SeMarkLogonSessionForTerminationNotification(&raw const luid)
-                == STATUS_SUCCESS
+            && crate::security::exports::SeMarkLogonSessionForTerminationNotification(
+                &raw const luid,
+            ) == STATUS_SUCCESS
     };
     let del_st = crate::security::rm::delete_logon_session(luid);
-    let _ = crate::security::rm::SeUnregisterLogonSessionTerminatedRoutineEx(cb_ptr, ctx1);
-    let _ = crate::security::rm::SeUnregisterLogonSessionTerminatedRoutineEx(cb_ptr, ctx2);
+    let _ = crate::security::exports::SeUnregisterLogonSessionTerminatedRoutineEx(cb_ptr, ctx1);
+    let _ = crate::security::exports::SeUnregisterLogonSessionTerminatedRoutineEx(cb_ptr, ctx2);
     if !reg_ok || del_st != STATUS_SUCCESS || RM_HITS.load(Ordering::Relaxed) != 2 {
         return Err("delete_logon_session with 2 callbacks did not invoke both cleanly");
     }

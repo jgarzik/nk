@@ -19,7 +19,6 @@ ddi_capture_allowlist = [
     "kernel/io/zwfile.rs",
     "kernel/pnp/devapi.rs",
     "kernel/pnp/devquery.rs",
-    "kernel/process/create.rs",
     "kernel/security/mod.rs",
 ]
 

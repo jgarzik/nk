@@ -1009,7 +1009,7 @@ mod x64 {
                     let prev = crate::kcore::thread::set_previous_mode(
                         crate::syscall::capture::PreviousMode::User,
                     );
-                    let st_u = crate::process::create::PsCaptureUserProcessParameters(
+                    let st_u = crate::process::exports::PsCaptureUserProcessParameters(
                         &raw mut out_u,
                         (&raw const kparams).cast(),
                     );
@@ -1018,7 +1018,7 @@ mod x64 {
                         crate::memory::exports::ExFreePoolWithTag(out_u, 0);
                     }
                     let mut out_k: *mut c_void = core::ptr::null_mut();
-                    let st_k = crate::process::create::PsCaptureUserProcessParameters(
+                    let st_k = crate::process::exports::PsCaptureUserProcessParameters(
                         &raw mut out_k,
                         (&raw const kparams).cast(),
                     );
@@ -1455,7 +1455,7 @@ mod x64 {
             {
                 // SAFETY: testing null rejection and non-System process pointer.
                 unsafe {
-                    if crate::process::process::PsChargeProcessPagedPoolQuota(
+                    if crate::process::exports::PsChargeProcessPagedPoolQuota(
                         core::ptr::null_mut(),
                         4096,
                     ) != STATUS_INVALID_PARAMETER
@@ -1465,12 +1465,12 @@ mod x64 {
                     let fake_non_sys = core::ptr::without_provenance_mut::<
                         crate::process::process::Process,
                     >(0x1000);
-                    if crate::process::process::PsChargeProcessPagedPoolQuota(fake_non_sys, 4096)
+                    if crate::process::exports::PsChargeProcessPagedPoolQuota(fake_non_sys, 4096)
                         != STATUS_SUCCESS
                     {
                         return Err("PsChargeProcessPagedPoolQuota failed for non-System process");
                     }
-                    crate::process::process::PsReturnProcessPagedPoolQuota(fake_non_sys, 4096);
+                    crate::process::exports::PsReturnProcessPagedPoolQuota(fake_non_sys, 4096);
                 }
             }
             // (b) `NtSetThreadExecutionState` is per-thread, not process/system global.
@@ -2494,7 +2494,7 @@ nk_harden_ss_end:
             let p = core::ptr::with_exposed_provenance_mut::<u8>(RACE_PROC.load(Ordering::Acquire));
             let mut apc = MaybeUninit::<KAPC_STATE>::zeroed();
             // SAFETY: `p` is kept alive by parent until we exit.
-            unsafe { process::KeStackAttachProcess(p.cast(), apc.as_mut_ptr()) };
+            unsafe { crate::process::exports::KeStackAttachProcess(p.cast(), apc.as_mut_ptr()) };
             let mut byte = [0u8; 1];
             while !RACE_DONE.load(Ordering::Acquire) {
                 let b = RACE_BASE.load(Ordering::Acquire);
@@ -2509,7 +2509,7 @@ nk_harden_ss_end:
                 thread::yield_now();
             }
             // SAFETY: matches `KeStackAttachProcess`.
-            unsafe { process::KeUnstackDetachProcess(apc.as_mut_ptr()) };
+            unsafe { crate::process::exports::KeUnstackDetachProcess(apc.as_mut_ptr()) };
         }
 
         let worker =
@@ -2517,7 +2517,7 @@ nk_harden_ss_end:
 
         let mut apc = MaybeUninit::<KAPC_STATE>::zeroed();
         // SAFETY: `proc` is kept alive by `proc_ref`.
-        unsafe { process::KeStackAttachProcess(proc.cast(), apc.as_mut_ptr()) };
+        unsafe { crate::process::exports::KeStackAttachProcess(proc.cast(), apc.as_mut_ptr()) };
         let race_res = (|| -> Result<(), &'static str> {
             let mut fh = nk_ntabi::ob::Handle::NULL;
             let mut iosb = IO_STATUS_BLOCK {
@@ -2604,7 +2604,7 @@ nk_harden_ss_end:
             Ok(())
         })();
         // SAFETY: matches `KeStackAttachProcess`.
-        unsafe { process::KeUnstackDetachProcess(apc.as_mut_ptr()) };
+        unsafe { crate::process::exports::KeUnstackDetachProcess(apc.as_mut_ptr()) };
 
         RACE_DONE.store(true, Ordering::Release);
         // SAFETY: waiting for `worker` to finish before dropping `proc_ref` and `vol`.
@@ -2762,7 +2762,7 @@ nk_harden_ss_end:
         let mut h_inh3 = 0u64;
         let mut apc = MaybeUninit::<KAPC_STATE>::zeroed();
         // SAFETY: attaching to `parent`.
-        unsafe { process::KeStackAttachProcess(parent.cast(), apc.as_mut_ptr()) };
+        unsafe { crate::process::exports::KeStackAttachProcess(parent.cast(), apc.as_mut_ptr()) };
         let open_ev = |inherit: bool| -> Result<u64, &'static str> {
             let body = object::create(&object::EVENT_TYPE, size_of::<nk_ntabi::ke::KEVENT>())
                 .ok_or("OOM event")?;
@@ -2793,14 +2793,14 @@ nk_harden_ss_end:
             Ok(())
         })();
         // SAFETY: detaching from `parent`.
-        unsafe { process::KeUnstackDetachProcess(apc.as_mut_ptr()) };
+        unsafe { crate::process::exports::KeUnstackDetachProcess(apc.as_mut_ptr()) };
         setup_parent?;
 
         let child_ref = process::create_minimal(b"h-chd.exe", &parent_ref, true)
             .map_err(|_| "failed to create inheriting child process")?;
         let child = child_ref.as_ptr();
         // SAFETY: attaching to `child` to verify exact slot values!
-        unsafe { process::KeStackAttachProcess(child, apc.as_mut_ptr()) };
+        unsafe { crate::process::exports::KeStackAttachProcess(child, apc.as_mut_ptr()) };
         let child_ok = (|| -> Result<(), &'static str> {
             if handle::reference(h_non0, Some(&object::EVENT_TYPE)).is_ok()
                 || handle::reference(h_non2, Some(&object::EVENT_TYPE)).is_ok()
@@ -2815,7 +2815,7 @@ nk_harden_ss_end:
             Ok(())
         })();
         // SAFETY: detaching from `child`.
-        unsafe { process::KeUnstackDetachProcess(apc.as_mut_ptr()) };
+        unsafe { crate::process::exports::KeUnstackDetachProcess(apc.as_mut_ptr()) };
         child_ok?;
 
         // 10b. Cut #4: multi-thread `NtTerminateProcess(NULL)` wakes & exits
@@ -2859,10 +2859,10 @@ nk_harden_ss_end:
 
         // Call `NtTerminateProcess(NULL, 0x1234)` while attached to `child`.
         // SAFETY: attaching to `child`.
-        unsafe { process::KeStackAttachProcess(child.cast(), apc.as_mut_ptr()) };
+        unsafe { crate::process::exports::KeStackAttachProcess(child.cast(), apc.as_mut_ptr()) };
         let st_null = crate::syscall::nt::NtTerminateProcess(nk_ntabi::ob::Handle::NULL, 0x1234);
         // SAFETY: detaching from `child`.
-        unsafe { process::KeUnstackDetachProcess(apc.as_mut_ptr()) };
+        unsafe { crate::process::exports::KeUnstackDetachProcess(apc.as_mut_ptr()) };
 
         // Sibling MUST already be terminated with exit status 0x1234!
         let zero_timeout: i64 = 0;
@@ -2938,7 +2938,7 @@ nk_harden_ss_end:
             EXIT_WATCH_PID.store(c2_pid, Ordering::Release);
             EXIT_CALLER_PROC.store(0, Ordering::Release);
             EXIT_THREAD_READY.store(false, Ordering::Release);
-            let reg_st = crate::process::notify::PsSetCreateProcessNotifyRoutine(
+            let reg_st = crate::process::exports::PsSetCreateProcessNotifyRoutine(
                 exit_ctx_notify as *const () as *mut c_void,
                 0,
             );
@@ -2948,7 +2948,7 @@ nk_harden_ss_end:
             }
             let _ = wait::wait(None, Some(-100_000));
             ps_user::mark_process_terminated(&child2_ref, 0x9999);
-            let _ = crate::process::notify::PsSetCreateProcessNotifyRoutine(
+            let _ = crate::process::exports::PsSetCreateProcessNotifyRoutine(
                 exit_ctx_notify as *const () as *mut c_void,
                 1,
             );
@@ -3490,10 +3490,10 @@ nk_harden_ss_end:
                 let cur_thr = crate::kcore::thread::CurrentThread::current().ptr();
                 // SAFETY: `cur_thr` and System primary token are live.
                 let st_imp_set = unsafe {
-                    let sys_tok = crate::process::process::PsReferencePrimaryToken(
+                    let sys_tok = crate::process::exports::PsReferencePrimaryToken(
                         crate::process::process::system().cast(),
                     );
-                    let st = crate::security::impersonate::PsImpersonateClient(
+                    let st = crate::security::exports::PsImpersonateClient(
                         cur_thr, sys_tok, 0, 0, 1, // SecurityIdentification
                     );
                     object::dereference(sys_tok.cast());
@@ -3529,7 +3529,7 @@ nk_harden_ss_end:
                         core::ptr::null(),
                     )
                 };
-                crate::security::impersonate::PsRevertToSelf();
+                crate::security::exports::PsRevertToSelf();
                 let mut imp_ok = false;
                 if st_conn == STATUS_SUCCESS {
                     let mut req_msg: PORT_MESSAGE =
@@ -3567,7 +3567,7 @@ nk_harden_ss_end:
                             ) {
                                 imp_ok = worn.level <= 1;
                             }
-                            crate::security::impersonate::PsRevertToSelf();
+                            crate::security::exports::PsRevertToSelf();
                         }
                     }
                     let _ = zw::ZwClose(cli_port);
@@ -4232,8 +4232,10 @@ nk_harden_ss_end:
             // SAFETY: `child_body` and `parent_proc` are live.
             let (child_tok, parent_tok) = unsafe {
                 (
-                    process::PsReferencePrimaryToken(child_body.cast()).cast::<u8>(),
-                    process::PsReferencePrimaryToken(parent_proc.cast()).cast::<u8>(),
+                    crate::process::exports::PsReferencePrimaryToken(child_body.cast())
+                        .cast::<u8>(),
+                    crate::process::exports::PsReferencePrimaryToken(parent_proc.cast())
+                        .cast::<u8>(),
                 )
             };
             // SAFETY: `child_tok` is live.
@@ -4639,7 +4641,7 @@ nk_harden_ss_end:
             let refs_before = unsafe { object::pointer_count(anon.cast()).load(Ordering::Acquire) };
             // SAFETY: current thread and `anon` are live.
             let st_imp = unsafe {
-                crate::security::impersonate::PsImpersonateClient(
+                crate::security::exports::PsImpersonateClient(
                     thread::CurrentThread::current().ptr().cast(),
                     anon.cast(),
                     0,
@@ -4681,7 +4683,7 @@ nk_harden_ss_end:
                     )
                 }
             });
-            crate::security::impersonate::PsRevertToSelf();
+            crate::security::exports::PsRevertToSelf();
             // SAFETY: `anon` is live.
             let refs_after = unsafe { object::pointer_count(anon.cast()).load(Ordering::Acquire) };
             if st_pm != STATUS_ACCESS_DENIED {
@@ -4850,7 +4852,7 @@ nk_harden_ss_end:
                     nk_ntabi::ob::Handle::CURRENT_PROCESS,
                 )
             });
-            let silo = crate::process::silo::PsGetCurrentSilo();
+            let silo = crate::process::exports::PsGetCurrentSilo();
             let _ = as_user_mode(|| crate::syscall::nt::NtClose(job_h));
             let _ = proc;
             if st_assign != STATUS_SUCCESS || !silo.is_null() {
@@ -5942,7 +5944,7 @@ nk_harden_ss_end:
                         // Creating a port while impersonating at `SecurityIdentification`
                         // must NOT adopt the impersonation token as the server port's
                         // identity for `RequiredServerSid` or `ServerSecurityRequirements`.
-                        let _ = crate::security::impersonate::PsImpersonateClient(
+                        let _ = crate::security::exports::PsImpersonateClient(
                             cur_thr,
                             anon_tok.as_ptr(),
                             0,
@@ -5954,7 +5956,7 @@ nk_harden_ss_end:
                             &raw const spoof_oa,
                             &raw const pattr,
                         );
-                        crate::security::impersonate::PsRevertToSelf();
+                        crate::security::exports::PsRevertToSelf();
                         let s4 = crate::syscall::nt::NtAlpcConnectPort(
                             &raw mut spoof_cli1,
                             &raw const spoof_us,
@@ -7210,7 +7212,7 @@ nk_harden_ss_end:
                         let mut th: *mut crate::kcore::thread::Thread = core::ptr::null_mut();
                         // SAFETY: `tid` was just published into PspCidTable.
                         let ok = unsafe {
-                            if crate::process::cid::PsLookupThreadByThreadId(
+                            if crate::process::exports::PsLookupThreadByThreadId(
                                 core::ptr::without_provenance_mut(tid),
                                 &raw mut th,
                             ) != STATUS_SUCCESS
@@ -7235,11 +7237,13 @@ nk_harden_ss_end:
 
                     let empty_dacl_sd = nk_security::sddl::parse("O:SYG:SYD:P")
                         .map_err(|_| "SDDL parse failed for empty DACL")?;
-                    SD_NOTIFY_TARGET_PID
-                        .store(process::PsGetProcessId(proc).addr(), Ordering::Release);
+                    SD_NOTIFY_TARGET_PID.store(
+                        crate::process::exports::PsGetProcessId(proc).addr(),
+                        Ordering::Release,
+                    );
                     SD_NOTIFY_OBSERVED.store(0, Ordering::Release);
                     let cb_ptr = sd_check_thread_notify as *const () as *mut c_void;
-                    if crate::process::notify::PsSetCreateThreadNotifyRoutine(cb_ptr)
+                    if crate::process::exports::PsSetCreateThreadNotifyRoutine(cb_ptr)
                         != STATUS_SUCCESS
                     {
                         return Err("PsSetCreateThreadNotifyRoutine failed");
@@ -7266,7 +7270,7 @@ nk_harden_ss_end:
                         0,
                         core::ptr::null_mut(),
                     );
-                    let _ = crate::process::notify::PsRemoveCreateThreadNotifyRoutine(cb_ptr);
+                    let _ = crate::process::exports::PsRemoveCreateThreadNotifyRoutine(cb_ptr);
                     if !th_h.is_null() {
                         let _ = zw::ZwTerminateThread(th_h, STATUS_SUCCESS);
                         let _ = zw::ZwClose(th_h);

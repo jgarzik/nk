@@ -3,18 +3,18 @@
 
 #![allow(non_snake_case)]
 
-use crate::executive::pushlock::PushLock;
-use crate::io::completion;
-use crate::kcore::wait;
-use crate::object::object::ObRef;
-use crate::object::{handle, object};
-use crate::syscall::capture::{CapturedObjectAttributes, Requestor};
+pub(super) use crate::executive::pushlock::PushLock;
+pub(super) use crate::io::completion;
+pub(super) use crate::kcore::wait;
+pub(super) use crate::object::object::ObRef;
+pub(super) use crate::object::{handle, object};
+pub(super) use crate::syscall::capture::{CapturedObjectAttributes, Requestor};
 use alloc::vec::Vec;
-use core::ffi::c_void;
-use core::mem::size_of;
-use nk_ntabi::ke::KEVENT;
-use nk_ntabi::ob::{OBJ_INHERIT, OBJ_OPENIF, OBJ_PERMANENT};
-use nk_ntabi::status::*;
+pub(super) use core::ffi::c_void;
+pub(super) use core::mem::size_of;
+pub(super) use nk_ntabi::ke::KEVENT;
+pub(super) use nk_ntabi::ob::{OBJ_INHERIT, OBJ_OPENIF, OBJ_PERMANENT};
+pub(super) use nk_ntabi::status::*;
 use nk_object::handles::Attributes;
 
 const JOB_OBJECT_ASSIGN_PROCESS: u32 = 0x0001;
@@ -184,7 +184,7 @@ struct IocpBinding {
 // acquires `job.inner` and removes the member weak reference before returning.
 unsafe impl object::WeakGuarded<JobInner> for super::process::Process {}
 
-struct JobInner {
+pub(super) struct JobInner {
     /// Lock-witnessed weak references to live member processes (cleaned up by
     /// [`on_process_exit`] before process teardown).
     members: Vec<object::Weak<super::process::Process, JobInner>>,
@@ -193,7 +193,7 @@ struct JobInner {
     total_processes: u32,
     terminated_processes: u32,
     extended_limits: JobExtendedLimits,
-    ui_restrictions: u32,
+    pub(super) ui_restrictions: u32,
     iocp: Option<IocpBinding>,
 }
 
@@ -204,10 +204,10 @@ pub(crate) struct Job {
     /// so `NtWaitForSingleObject` can wait on a job handle.
     ready: object::Opaque<KEVENT>,
     /// `EJOB.JobLock` (`ERESOURCE`) exposed via `PsGetJobLock`.
-    job_lock: object::Opaque<nk_ntabi::ex::ERESOURCE>,
+    pub(super) job_lock: object::Opaque<nk_ntabi::ex::ERESOURCE>,
     /// Session ID associated with this job (`EJOB.SessionId`), immutable after creation.
-    session_id: u32,
-    inner: PushLock<JobInner>,
+    pub(super) session_id: u32,
+    pub(super) inner: PushLock<JobInner>,
 }
 
 // SAFETY: `JOB_TYPE` bodies are `Job` initialized before publication.
@@ -358,63 +358,6 @@ pub(crate) unsafe extern "C" fn deleted(body: *mut c_void) {
     let _ = unsafe { crate::executive::resource::delete(lock_ptr) };
     // SAFETY: `job` has zero remaining references and is ready for in-place drop.
     unsafe { core::ptr::drop_in_place(job) };
-}
-
-/// `PsGetJobLock`: return the `ERESOURCE*` lock of `job`.
-///
-/// # Safety
-/// `job` is a live `Job` (`EJOB`).
-pub(crate) unsafe extern "C" fn PsGetJobLock(job: *mut Job) -> *mut nk_ntabi::ex::ERESOURCE {
-    if job.is_null() {
-        return core::ptr::null_mut();
-    }
-    // SAFETY: per the contract.
-    unsafe { (*job).job_lock.as_ptr() }
-}
-
-/// `PsGetJobUIRestrictionsClass`: return the job's `UIRestrictionsClass` mask.
-///
-/// # Safety
-/// `job` is a live `Job` (`EJOB`).
-pub(crate) unsafe extern "C" fn PsGetJobUIRestrictionsClass(job: *mut Job) -> u32 {
-    if job.is_null() {
-        return 0;
-    }
-    // SAFETY: per the contract.
-    unsafe { (*job).inner.lock().ui_restrictions }
-}
-
-/// `PsGetJobSessionId`: return the session ID of `job` (`u32::MAX` if null).
-///
-/// # Safety
-/// `job` is null or a live `Job` (`EJOB`).
-pub(crate) unsafe extern "C" fn PsGetJobSessionId(job: *mut Job) -> u32 {
-    if job.is_null() {
-        return u32::MAX;
-    }
-    // SAFETY: per the contract.
-    unsafe { (*job).session_id }
-}
-
-/// `PsGetProcessCommonJob`: return the common job shared by two processes, or null.
-///
-/// # Safety
-/// `process1` and `process2` are null or live `EPROCESS` pointers.
-pub(crate) unsafe extern "C" fn PsGetProcessCommonJob(
-    process1: *mut super::process::Process,
-    process2: *mut super::process::Process,
-) -> *mut Job {
-    if process1.is_null() || process2.is_null() {
-        return core::ptr::null_mut();
-    }
-    // SAFETY: per the contract; `Process` is a `SafeBody`.
-    let j1 = unsafe { &*process1 }.reference_job();
-    // SAFETY: per the contract; `Process` is a `SafeBody`.
-    let j2 = unsafe { &*process2 }.reference_job();
-    match (j1, j2) {
-        (Some(a), Some(b)) if a.as_ptr() == b.as_ptr() => a.as_ptr(),
-        _ => core::ptr::null_mut(),
-    }
 }
 
 fn post_job_msg(iocp: Option<(ObRef<completion::IoCompletion>, usize)>, msg: NTSTATUS, pid: usize) {

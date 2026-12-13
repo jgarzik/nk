@@ -788,7 +788,7 @@ fn pagefile_proof() -> Result<(), &'static str> {
     let proc = proc_ref.as_ptr();
     let mut apc_state = core::mem::MaybeUninit::<nk_ntabi::ke::KAPC_STATE>::zeroed();
     // SAFETY: `proc` is kept alive by `proc_ref`.
-    unsafe { process::KeStackAttachProcess(proc, apc_state.as_mut_ptr()) };
+    unsafe { crate::process::exports::KeStackAttachProcess(proc, apc_state.as_mut_ptr()) };
 
     let res = (|| -> Result<(), &'static str> {
         let cur = (-1isize) as usize as *mut c_void;
@@ -877,7 +877,7 @@ fn pagefile_proof() -> Result<(), &'static str> {
     })();
 
     // SAFETY: paired with `KeStackAttachProcess`.
-    unsafe { process::KeUnstackDetachProcess(apc_state.as_mut_ptr()) };
+    unsafe { crate::process::exports::KeUnstackDetachProcess(apc_state.as_mut_ptr()) };
     drop(proc_ref);
     res?;
     crate::memory::pagefile::close_idle_pagefiles();

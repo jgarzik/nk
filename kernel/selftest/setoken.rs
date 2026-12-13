@@ -7,9 +7,7 @@ use crate::memory::pool;
 use crate::object::object;
 use crate::process::process;
 use crate::security::access::*;
-use crate::security::audit::*;
-use crate::security::descriptor::*;
-use crate::security::impersonate::*;
+use crate::security::exports::*;
 use crate::security::token::*;
 use crate::syscall::zw::{
     ZwDuplicateToken, ZwImpersonateAnonymousToken, ZwOpenProcessTokenEx, ZwOpenThreadTokenEx,
@@ -1015,7 +1013,7 @@ type Dump = (u16, Vec<u8>, Vec<u8>, Option<Vec<(u8, u8, u32, Vec<u8>)>>);
 unsafe fn dump(descriptor: *mut c_void) -> Option<Dump> {
     // SAFETY: per the contract; its length is what its parts say.
     let block = unsafe {
-        let length = crate::security::RtlLengthSecurityDescriptor(descriptor) as usize;
+        let length = crate::security::exports::RtlLengthSecurityDescriptor(descriptor) as usize;
         core::slice::from_raw_parts(descriptor.cast::<u8>(), length)
     };
     let parts = nk_security::parse_relative(block)?;
@@ -1356,7 +1354,8 @@ unsafe fn sid_at(address: u64) -> Vec<u8> {
     // SAFETY: per the contract.
     unsafe {
         let sid = address as *const u8;
-        core::slice::from_raw_parts(sid, crate::security::RtlLengthSid(sid) as usize).to_vec()
+        core::slice::from_raw_parts(sid, crate::security::exports::RtlLengthSid(sid) as usize)
+            .to_vec()
     }
 }
 
@@ -1898,7 +1897,7 @@ fn delete_client(context: &SECURITY_CLIENT_CONTEXT) {
     // SAFETY: a context that holds a reference to its token.
     unsafe {
         if SeTokenType(context.ClientToken.cast()) == 1 {
-            process::PsDereferencePrimaryToken(context.ClientToken.cast());
+            crate::process::exports::PsDereferencePrimaryToken(context.ClientToken.cast());
         } else {
             PsDereferenceImpersonationToken(context.ClientToken.cast());
         }
@@ -2276,7 +2275,7 @@ unsafe extern "C" fn acl_dev_ok(
 fn acl_enforcement_on_thread() -> Result<(), &'static str> {
     use crate::io::{device, irp};
     use crate::kcore::thread;
-    use crate::security::ObSetSecurityObjectByPointer;
+    use crate::security::exports::ObSetSecurityObjectByPointer;
     use crate::syscall::nt::{NtCreateSection, NtOpenSection};
     use crate::syscall::zw::ZwClose;
     use crate::syscall::zw::ZwSetSecurityObject;
@@ -3145,7 +3144,7 @@ fn acl_enforcement_on_thread() -> Result<(), &'static str> {
             }
             // SAFETY: `sys_proc` is live; open its primary token directly with `OBJ_FORCE_ACCESS_CHECK`.
             let sys_tok =
-                unsafe { crate::process::process::PsReferencePrimaryToken(sys_proc.cast()) };
+                unsafe { crate::process::exports::PsReferencePrimaryToken(sys_proc.cast()) };
             // SAFETY: `sys_tok` is referenced above.
             let st_tok = unsafe {
                 crate::object::exports::ObOpenObjectByPointer(
@@ -3544,28 +3543,31 @@ fn acl_enforcement_on_thread() -> Result<(), &'static str> {
             let is_parent_ac = |p: &[u8], c: &[u8]| -> u8 {
                 // SAFETY: valid SID buffers.
                 unsafe {
-                    crate::security::SeIsParentOfChildAppContainer(
+                    crate::security::exports::SeIsParentOfChildAppContainer(
                         p.as_ptr().cast(),
                         c.as_ptr().cast(),
                     )
                 }
             };
-            let cap_check = |tok_h: nk_ntabi::ob::Handle,
-                             name: &str|
-             -> (nk_ntabi::status::NTSTATUS, u8) {
-                let w: Vec<u16> = name.encode_utf16().collect();
-                let us = UNICODE_STRING {
-                    Length: (w.len() * 2) as u16,
-                    MaximumLength: (w.len() * 2) as u16,
-                    Buffer: w.as_ptr().cast_mut(),
+            let cap_check =
+                |tok_h: nk_ntabi::ob::Handle, name: &str| -> (nk_ntabi::status::NTSTATUS, u8) {
+                    let w: Vec<u16> = name.encode_utf16().collect();
+                    let us = UNICODE_STRING {
+                        Length: (w.len() * 2) as u16,
+                        MaximumLength: (w.len() * 2) as u16,
+                        Buffer: w.as_ptr().cast_mut(),
+                    };
+                    let mut has = 0xA5u8;
+                    // SAFETY: valid token handle and stack buffers.
+                    let st = unsafe {
+                        crate::security::exports::RtlCapabilityCheck(
+                            tok_h.as_raw(),
+                            &raw const us,
+                            &raw mut has,
+                        )
+                    };
+                    (st, has)
                 };
-                let mut has = 0xA5u8;
-                // SAFETY: valid token handle and stack buffers.
-                let st = unsafe {
-                    crate::security::RtlCapabilityCheck(tok_h.as_raw(), &raw const us, &raw mut has)
-                };
-                (st, has)
-            };
             let check_from_state =
                 |sd_bytes: &[u8], tai_buf: &[u8], access: u32| -> (u8, u32, i32) {
                     let ev_gm = object::EVENT_TYPE.generic_mapping_copy();

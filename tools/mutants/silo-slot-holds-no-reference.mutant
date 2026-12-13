@@ -3,6 +3,6 @@
 # points at freed memory, which the next use of the slot stops on.
 scenario: x86_64
 fails: scenario
-file: kernel/process/silo.rs
+file: kernel/process/exports/silo.rs
 replace:     let owned = unsafe { object::ObRef::new(body) };
 with:     let owned = unsafe { object::ObRef::adopt(body) };

@@ -682,7 +682,7 @@ struct SidRoom([u8; nk_security::SID_MAX_SIZE]);
 impl SidRoom {
     /// S-1-`authority`-`subs`, built the way a driver builds one.
     fn new(authority: u8, subs: &[u32]) -> Self {
-        use crate::security::sid::{RtlInitializeSid, RtlSubAuthoritySid};
+        use crate::security::exports::{RtlInitializeSid, RtlSubAuthoritySid};
         let mut room = Self([0xEE; nk_security::SID_MAX_SIZE]);
         let value = [0, 0, 0, 0, 0, authority];
         // SAFETY: the room holds the largest SID; no caller passes more
@@ -703,8 +703,10 @@ impl SidRoom {
 
 /// SIDs built, measured, compared, judged and copied.
 fn sid() -> Result<(), &'static str> {
-    use crate::security::sid::*;
-    use crate::security::{RtlLengthSid, SeExports};
+    use crate::security::exports::*;
+
+    use crate::security::SeExports;
+    use crate::security::exports::RtlLengthSid;
     // SAFETY: every SID is in room for the largest one, or is one of
     // the kernel's own.
     unsafe {
@@ -773,7 +775,7 @@ fn sid() -> Result<(), &'static str> {
 /// `RtlConvertSidToUnicodeString`.
 fn sid_text() -> Result<(), &'static str> {
     use crate::rtl::print::RtlFreeUnicodeString;
-    use crate::security::sid::RtlConvertSidToUnicodeString;
+    use crate::security::exports::RtlConvertSidToUnicodeString;
     /// The status, and whether the allocated string is `expected` with
     /// room for its terminator.
     fn text(sid: &SidRoom, expected: &str) -> (u32, bool) {
@@ -851,7 +853,9 @@ fn sid_text() -> Result<(), &'static str> {
 
 /// `RtlGetAppContainerSidType` and `RtlGetAppContainerParent`.
 fn app_container() -> Result<(), &'static str> {
-    use crate::security::sid::{RtlEqualSid, RtlGetAppContainerParent, RtlGetAppContainerSidType};
+    use crate::security::exports::{
+        RtlEqualSid, RtlGetAppContainerParent, RtlGetAppContainerSidType,
+    };
     const PACKAGE: [u32; 12] = [2, 11, 22, 33, 44, 55, 66, 77, 1001, 1002, 1003, 1004];
     /// The first routine's status and the type it stored; the second's
     /// status and whether it gave the SID's first eight sub-authorities.
@@ -896,7 +900,7 @@ fn app_container() -> Result<(), &'static str> {
 
 /// `RtlCreateAcl`.
 fn acl() -> Result<(), &'static str> {
-    use crate::security::sid::RtlCreateAcl;
+    use crate::security::exports::RtlCreateAcl;
     let mut room = [0xEEEE_EEEEu32; 32];
     let acl = room.as_mut_ptr().cast::<core::ffi::c_void>();
     let create = |length: u32, revision: u32| {
@@ -928,8 +932,9 @@ fn acl() -> Result<(), &'static str> {
 
 /// Owner and group of a descriptor, and `RtlValidSecurityDescriptor`.
 fn owner_group() -> Result<(), &'static str> {
-    use crate::security::sid::RtlCreateAcl;
-    use crate::security::*;
+    use crate::security::exports::RtlCreateAcl;
+    use crate::security::exports::*;
+
     use nk_ntabi::se::SECURITY_DESCRIPTOR;
     let admins = SidRoom::new(5, &[32, 544]);
     let mut revised = SidRoom::new(5, &[32, 544]);
