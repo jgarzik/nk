@@ -68,7 +68,7 @@ The `User*` wrapper family (`kernel/syscall/capture.rs`) enforces POD-only, sing
 | Area | NK Behavior vs. Windows 10 |
 | --- | --- |
 | Build revision | Pinned strictly to 10.0.19045.2006 (471 NT services; later Windows builds added 472/473). |
-| arm64 syscall entry | `Nt*`/`Zw*` kernel thunks exist on both architectures; Ring 3 `SVC` dispatch is not wired on arm64 (no arm64 Windows user-mode binaries). |
+| arm64 syscall entry | Both `Nt*`/`Zw*` kernel thunks and EL0 `SVC` dispatch (`kernel/arch/aarch64/user.rs`) are wired for NT and shadow service tables. |
 | Non-canonical `SYSRETQ` safety | User return `RIP` is validated canonical before `SYSRETQ` (falling back to `IRETQ` if needed) to prevent Intel `#GP` in Ring 0. |
 
 ---

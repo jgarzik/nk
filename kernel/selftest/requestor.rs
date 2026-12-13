@@ -100,13 +100,20 @@ unsafe extern "C" fn complete_held(_: *mut KDPC, _: *mut c_void, _: *mut c_void,
     // SAFETY: the driver's own pended create request: what it points to
     // is the I/O manager's and stays until the request is completed.
     let (desired, orig_desired, last) = unsafe {
-        let location = (*irp).CurrentStackLocation;
-        let context = (*location).Parameters[0] as *const IO_SECURITY_CONTEXT;
-        let name = (*(*location).FileObject).FileName;
         (
-            (*context).DesiredAccess,
-            (*(*context).AccessState).OriginalDesiredAccess,
-            name.Buffer.add(usize::from(name.Length) / 2 - 1).read(),
+            (*((*(*irp).CurrentStackLocation).Parameters[0] as *const IO_SECURITY_CONTEXT))
+                .DesiredAccess,
+            (*(*((*(*irp).CurrentStackLocation).Parameters[0] as *const IO_SECURITY_CONTEXT))
+                .AccessState)
+                .OriginalDesiredAccess,
+            (*(*(*irp).CurrentStackLocation).FileObject)
+                .FileName
+                .Buffer
+                .add(
+                    usize::from((*(*(*irp).CurrentStackLocation).FileObject).FileName.Length) / 2
+                        - 1,
+                )
+                .read(),
         )
     };
     ASKED_AT_COMPLETION[0].store(desired, Ordering::Release);
@@ -151,10 +158,10 @@ unsafe extern "C" fn open_or_close(_: *mut DEVICE_OBJECT, irp: *mut IRP) -> NTST
             return STATUS_SUCCESS;
         }
         if last == LATER || last == LATER_REFUSED {
+            HELD.store(irp, Ordering::Release);
             // SAFETY: `location` is live; pend the IRP and arm the static timer.
             unsafe {
                 (*location).Control |= SL_PENDING_RETURNED;
-                HELD.store(irp, Ordering::Release);
                 timer::KeSetTimer(TIMER.ptr(), -20 * 10_000, DPC.ptr());
             }
             return STATUS_PENDING;
@@ -170,6 +177,8 @@ unsafe extern "C" fn open_or_close(_: *mut DEVICE_OBJECT, irp: *mut IRP) -> NTST
 const GONE: u32 = ctl_code(0x22, 0x810, METHOD_BUFFERED, 0);
 const GONE_PENDED: u32 = ctl_code(0x22, 0x811, METHOD_BUFFERED, 0);
 const REWRITE_TARGET: u32 = ctl_code(0x22, 0x812, METHOD_BUFFERED, 0);
+const ECHO_BUFFERED: u32 = ctl_code(0x22, 0x813, METHOD_BUFFERED, 0);
+const SCATTER_PEND_OFFSET: i64 = 0x7000;
 static DECOY_BASE: AtomicPtr<u8> = AtomicPtr::new(core::ptr::null_mut());
 
 /// # Safety
@@ -178,16 +187,39 @@ unsafe extern "C" fn serve(_: *mut DEVICE_OBJECT, irp: *mut IRP) -> NTSTATUS {
     SERVED.fetch_add(1, Ordering::AcqRel);
     // SAFETY: a live IRP being dispatched; a buffered request's system
     // buffer is as long as the output asked for.
-    let (location, code, wanted) = unsafe {
+    let (location, major, code, wanted, rw_offset, sys_buf) = unsafe {
         (
             (*irp).CurrentStackLocation,
+            (*(*irp).CurrentStackLocation).MajorFunction,
             match (*(*irp).CurrentStackLocation).MajorFunction {
                 IRP_MJ_DEVICE_CONTROL => (*(*irp).CurrentStackLocation).Parameters[2] as u32,
                 _ => 0,
             },
             (*(*irp).CurrentStackLocation).Parameters[0] as usize,
+            (*(*irp).CurrentStackLocation).Parameters[2] as i64,
+            (*irp).SystemBuffer.cast::<u8>(),
         )
     };
+    if major == IRP_MJ_READ && rw_offset == SCATTER_PEND_OFFSET {
+        // SAFETY: `location` is live; pend and complete cleanly with `STATUS_SUCCESS`.
+        unsafe {
+            (*location).Control |= SL_PENDING_RETURNED;
+            complete_with(irp, STATUS_SUCCESS, wanted);
+        }
+        return STATUS_PENDING;
+    }
+    if code == ECHO_BUFFERED {
+        if !sys_buf.is_null() {
+            for i in 0..wanted {
+                let p = sys_buf.wrapping_add(i);
+                // SAFETY: `sys_buf` is a live buffered `SystemBuffer` of `wanted` bytes.
+                unsafe { p.write(p.read() ^ 0xFF) };
+            }
+        }
+        // SAFETY: `irp` is live.
+        unsafe { complete_with(irp, STATUS_SUCCESS, wanted) };
+        return STATUS_SUCCESS;
+    }
     if code == REWRITE_TARGET {
         let n = if wanted > 0 { wanted } else { 8 };
         let decoy = DECOY_BASE.load(Ordering::Acquire);
@@ -235,10 +267,12 @@ unsafe extern "C" fn serve(_: *mut DEVICE_OBJECT, irp: *mut IRP) -> NTSTATUS {
 /// Make the driver and its device, run `test`, and take both down.
 fn with_driver(test: impl FnOnce() -> Result<u32, &'static str>) -> Result<u32, &'static str> {
     let size = size_of::<DRIVER_OBJECT>() + size_of::<DRIVER_EXTENSION>();
-    let driver = pool::alloc_zeroed(size, u32::from_le_bytes(*b"Test")).cast::<DRIVER_OBJECT>();
-    if driver.is_null() {
+    let Ok(mut driver_block) =
+        pool::PoolBlock::try_alloc_zeroed(size, u32::from_le_bytes(*b"Test"))
+    else {
         return Err("no memory for a driver object");
-    }
+    };
+    let driver = driver_block.as_mut_ptr().cast::<DRIVER_OBJECT>();
     let mut name: Vec<u16> = DEVICE.encode_utf16().collect();
     let name = UNICODE_STRING {
         Length: (name.len() * 2) as u16,
@@ -276,8 +310,6 @@ fn with_driver(test: impl FnOnce() -> Result<u32, &'static str>) -> Result<u32, 
         )
     };
     if created != 0 {
-        // SAFETY: pool block is uniquely owned and no longer referenced.
-        unsafe { pool::free(driver.cast()) }.ok();
         return Err("could not create the test device");
     }
     // SAFETY: `device_object` was just created above.
@@ -288,13 +320,10 @@ fn with_driver(test: impl FnOnce() -> Result<u32, &'static str>) -> Result<u32, 
     }
     let result = test();
     // SAFETY: `device_object` is live until `IoDeleteDevice` below.
-    let open = unsafe {
-        let count = (*device_object).ReferenceCount;
-        device::IoDeleteDevice(device_object);
-        count
-    };
-    // SAFETY: pool block is uniquely owned and no longer referenced.
-    unsafe { pool::free(driver.cast()) }.ok();
+    let open = unsafe { (*device_object).ReferenceCount };
+    // SAFETY: `device_object` is live and ready for teardown.
+    unsafe { device::IoDeleteDevice(device_object) };
+    drop(driver_block);
     result.and_then(|n| match open {
         0 => Ok(n),
         _ => Err("a file closed for good still holds its device"),
@@ -760,6 +789,133 @@ fn copy_out_fault() -> Result<u32, &'static str> {
         if !reuse_ok {
             return Err("IoReuseIrp/IoInitializeIrp retained stale private user targets");
         }
+
+        // 5. KernelMode I/O (`ZwDeviceIoControlFile` / async `KernelMode` IRP)
+        // with driver-probed `Prot::USER_RW` user-range input/output/IOSB
+        // buffers must route through fault-safe user copy (never SMAP/PAN-faulting
+        // on `copy_nonoverlapping` or `raw_iosb.write`).
+        {
+            const SMAP_USER_VA: u64 = USER_OUTPUT + 0x4000;
+            let smap_frame = memory::OwnedFrame::alloc().ok_or("cannot alloc USER_RW frame")?;
+            let smap_map = memory::map::KernelMapping::map_fixed_at(
+                SMAP_USER_VA,
+                smap_frame.pa(),
+                1,
+                nk_memory::pt::Prot::USER_RW,
+            )
+            .map_err(|_| "cannot map Prot::USER_RW page for KernelMode IO test")?;
+            let smap_ptr: *mut u8 = out_ptr.wrapping_add(0x4000);
+            let kh_sync = open_for(0x1F_01FF, false)?;
+            let async_req = OpenRequest {
+                desired_access: 0x1F_01FF,
+                create_options: 0,
+                ..OpenRequest::new(DEVICE)
+            };
+            let (kh_async, _) = file::open(&async_req).map_err(|_| {
+                file::close(kh_sync);
+                "open async handle for KernelMode USER_RW test failed"
+            })?;
+            let in_r = user::UserRange::from_allocation(SMAP_USER_VA, 8).ok_or("in_r invalid")?;
+            let kout_r = user::UserRange::from_allocation(SMAP_USER_VA + 0x100, 8)
+                .ok_or("kout_r invalid")?;
+            let kiosb_r = user::UserRange::from_allocation(
+                SMAP_USER_VA + 0x200,
+                size_of::<IO_STATUS_BLOCK>(),
+            )
+            .ok_or("kiosb_r invalid")?;
+            let pat = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+            let expected = [0xEE, 0xDD, 0xCC, 0xBB, 0xAA, 0x99, 0x88, 0x77];
+            user::copy_to_user(in_r, &pat).ok();
+            let mut kernel_io_ok = true;
+            for h_k in [kh_sync, kh_async] {
+                user::copy_to_user(kout_r, &[0u8; 8]).ok();
+                user::copy_to_user(kiosb_r, &[0xFFu8; size_of::<IO_STATUS_BLOCK>()]).ok();
+                // SAFETY: `h_k` is a live handle; `Prot::USER_RW` page is mapped for this call.
+                let st = unsafe {
+                    crate::syscall::zw::ZwDeviceIoControlFile(
+                        nk_ntabi::ob::Handle::from_u64(h_k),
+                        nk_ntabi::ob::Handle::NULL,
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        smap_ptr.wrapping_add(0x200).cast(),
+                        ECHO_BUFFERED,
+                        smap_ptr.cast(),
+                        8,
+                        smap_ptr.wrapping_add(0x100).cast(),
+                        8,
+                    )
+                };
+                let mut got = [0u8; 8];
+                let mut got_kiosb = [0u8; size_of::<IO_STATUS_BLOCK>()];
+                user::copy_from_user(&mut got, kout_r).ok();
+                user::copy_from_user(&mut got_kiosb, kiosb_r).ok();
+                kernel_io_ok &= st == STATUS_SUCCESS
+                    && got == expected
+                    && got_kiosb[..4] == STATUS_SUCCESS.to_le_bytes();
+            }
+            file::close(kh_sync);
+            file::close(kh_async);
+            drop(smap_map);
+            drop(smap_frame);
+            if !kernel_io_ok {
+                return Err("KernelMode ZwDeviceIoControlFile with USER_RW buffers failed");
+            }
+        }
+
+        // 6. Synchronous scatter read (`send_async_referenced_ex` with `sync_wait`)
+        // must return the kernel completion status rather than re-reading
+        // `UserIosb.Status` back from Ring 3 memory.
+        {
+            let sh = open_for(0x1F_01FF, false)?;
+            let cp = crate::process::process::CurrentProcess::get()
+                .ok_or("no CurrentProcess in scatter sync_wait check")?;
+            let unmapped_iosb: *mut IO_STATUS_BLOCK = out_ptr.wrapping_add(0x2000).cast();
+            let segs = [USER_OUTPUT as usize];
+            // SAFETY: `segs[0]` is a mapped user page; `unmapped_iosb` intentionally
+            // tests that `sync_wait` does not read its return status back from Ring 3.
+            let st_scatter = unsafe {
+                file::transfer_scatter_gather_async(
+                    sh,
+                    IRP_MJ_READ,
+                    None,
+                    0,
+                    0,
+                    crate::syscall::capture::DeferredIosb::from_user_raw(unmapped_iosb, &cp),
+                    &segs,
+                    crate::memory::PAGE_SIZE,
+                    Some(SCATTER_PEND_OFFSET),
+                    &user_rq,
+                )
+            };
+            file::close(sh);
+            if st_scatter.map(nk_ntabi::status::NtSuccess::as_raw) != Ok(STATUS_SUCCESS) {
+                return Err("scatter sync_wait read completion status back from user IOSB");
+            }
+        }
+
+        // 7. `FsRtlGetCurrentProcessLoaderList` (`loader_list_from_peb`) must
+        // refuse kernel-range or wrapping `PEB->Ldr` pointers.
+        {
+            let peb_ldr_r =
+                user::UserRange::from_allocation(USER_OUTPUT + 0x18, size_of::<usize>())
+                    .ok_or("peb_ldr_r invalid")?;
+            let kernel_ldr: usize = 0xFFFF_8000_0000_0000;
+            user::copy_to_user(peb_ldr_r, &kernel_ldr.to_ne_bytes()).ok();
+            if !crate::fsrtl::loader_list_from_peb(USER_OUTPUT as usize).is_null() {
+                return Err("loader_list_from_peb accepted kernel-range PEB->Ldr");
+            }
+            let edge_ldr: usize = (user::USER_PROBE_ADDRESS - 8) as usize;
+            user::copy_to_user(peb_ldr_r, &edge_ldr.to_ne_bytes()).ok();
+            if !crate::fsrtl::loader_list_from_peb(USER_OUTPUT as usize).is_null() {
+                return Err("loader_list_from_peb accepted boundary-straddling PEB->Ldr");
+            }
+            let ok_ldr: usize = 0x20000;
+            user::copy_to_user(peb_ldr_r, &ok_ldr.to_ne_bytes()).ok();
+            if crate::fsrtl::loader_list_from_peb(USER_OUTPUT as usize).addr() != 0x20010 {
+                return Err("loader_list_from_peb rejected valid user PEB->Ldr");
+            }
+        }
+
         Ok(())
     })();
     user::unmap_pages(USER_OUTPUT, 2);

@@ -537,7 +537,10 @@ pub(super) unsafe fn copy_in(
     buffer: Buffer,
     mode: PreviousMode,
 ) -> Result<(), IoError> {
-    if mode.is_kernel() {
+    if buffer.len == 0 {
+        return Ok(());
+    }
+    if mode.is_kernel() && (buffer.addr() as u64) >= user::USER_PROBE_ADDRESS {
         // SAFETY: `system` and kernel `buffer` are valid for `buffer.len` bytes.
         unsafe { core::ptr::copy_nonoverlapping(buffer.ptr(), system, buffer.len) };
         Ok(())

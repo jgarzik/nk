@@ -315,6 +315,17 @@ unsafe fn send_async_referenced_ex(
         }
         None => None,
     };
+    // Allocate optional kernel-side completion status slot before taking raw
+    // ownership of `file_ref`, `event_ref`, or `fresh_irp` so OOM leaks nothing.
+    let sync_status = if sync_wait {
+        Some(crate::memory::pool::PoolArc::try_new(
+            u32::from_le_bytes(*b"IoSs"),
+            kcore::spinlock::SpinLock::new(kcore::spinlock::Rank::TableLeaf, STATUS_SUCCESS),
+        )?)
+    } else {
+        None
+    };
+    let sync_status_waiter = sync_status.clone();
     // SAFETY: `file` is live and referenced by `file_ref`.
     let fresh_irp = unsafe { request(file, major, parameters(file)) }.map_err(|e| e.status())?;
     build(file, &fresh_irp, granted).map_err(|e| e.status())?;
@@ -374,40 +385,43 @@ unsafe fn send_async_referenced_ex(
             async_comp.apc_routine,
             async_comp.apc_context,
             event_raw,
+            sync_status,
         );
     }
     let device_object = next.device_object();
-    let status = kcore::seh::drop_on_unwind(sync_pin, |_sync_pin| {
-        let status = kcore::seh::drop_on_unwind(kcore::mutex::CriticalRegionGuard::enter(), |_| {
-            // SAFETY: `device_object` and `irp` are live and fully initialized for async dispatch.
-            unsafe { irp::call_driver(device_object, irp, &Guard::Nothing) }
-        });
-        if sync_wait && status == STATUS_PENDING {
-            let ev_ptr = if !held_event.is_null() {
-                held_event.cast()
-            } else {
-                file.wrapping_byte_add(core::mem::offset_of!(FILE_OBJECT, Event))
-                    .cast()
-            };
-            // SAFETY: `ev_ptr` is pinned by `_sync_pin`.
-            let wait_st = unsafe { kcore::wait::wait_as(Some(ev_ptr), None, mode, false) };
-            if wait_st != 0 {
-                // SAFETY: `file` is pinned by `_sync_pin` or the live handle.
-                let _ = unsafe {
-                    irp::cancel_async_irps(file, Some(cur_thread.addr()), Some(iosb_raw.addr()))
+    let final_status = kcore::seh::drop_on_unwind(
+        (sync_pin, sync_status_waiter),
+        |(_sync_pin, sync_status_waiter)| {
+            let status =
+                kcore::seh::drop_on_unwind(kcore::mutex::CriticalRegionGuard::enter(), |_| {
+                    // SAFETY: `device_object` and `irp` are live and fully initialized for async dispatch.
+                    unsafe { irp::call_driver(device_object, irp, &Guard::Nothing) }
+                });
+            if sync_wait && status == STATUS_PENDING {
+                let ev_ptr = if !held_event.is_null() {
+                    held_event.cast()
+                } else {
+                    file.wrapping_byte_add(core::mem::offset_of!(FILE_OBJECT, Event))
+                        .cast()
                 };
-                // SAFETY: wait non-alertably for cancelled IRP to signal `ev_ptr`.
-                unsafe { kcore::wait::wait(Some(ev_ptr), None) };
+                // SAFETY: `ev_ptr` is pinned by `_sync_pin`.
+                let wait_st = unsafe { kcore::wait::wait_as(Some(ev_ptr), None, mode, false) };
+                if wait_st != 0 {
+                    // SAFETY: `file` is pinned by `_sync_pin` or the live handle.
+                    let _ = unsafe {
+                        irp::cancel_async_irps(file, Some(cur_thread.addr()), Some(iosb_raw.addr()))
+                    };
+                    // SAFETY: wait non-alertably for cancelled IRP to signal `ev_ptr`.
+                    unsafe { kcore::wait::wait(Some(ev_ptr), None) };
+                }
+                return sync_status_waiter
+                    .as_ref()
+                    .map_or(STATUS_SUCCESS, |slot| *slot.lock());
             }
-        }
-        status
-    });
-    if sync_wait && status == STATUS_PENDING {
-        // SAFETY: `iosb_raw` is validated/probed according to `rq`.
-        let iosb_in = unsafe { crate::syscall::capture::UserIn::new(iosb_raw, rq) };
-        return NtSuccess::from_status(iosb_in.read()?.Status);
-    }
-    NtSuccess::from_status(status)
+            status
+        },
+    );
+    NtSuccess::from_status(final_status)
 }
 
 /// What a request the I/O manager refused before any driver saw it

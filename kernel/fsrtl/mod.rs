@@ -778,18 +778,16 @@ pub(crate) extern "C" fn FsRtlIsExtentDangling(
     0
 }
 
-/// `FsRtlGetCurrentProcessLoaderList`: return `&PEB->Ldr->InLoadOrderModuleList`
-/// (or null for kernel/system processes without a user PEB).
-pub(crate) extern "C" fn FsRtlGetCurrentProcessLoaderList() -> *mut nk_ntabi::ke::LIST_ENTRY {
-    let Some(cp) = crate::process::process::CurrentProcess::get() else {
-        return core::ptr::null_mut();
-    };
-    let peb = crate::rt::usize_from_u64(cp.with(crate::process::process::Process::peb));
+/// Read `PEB->Ldr->InLoadOrderModuleList` from a user-mode PEB address `peb`.
+pub(crate) fn loader_list_from_peb(peb: usize) -> *mut nk_ntabi::ke::LIST_ENTRY {
     if peb == 0 {
         return core::ptr::null_mut();
     }
     // `PEB.Ldr` is at offset +0x18; `PEB_LDR_DATA.InLoadOrderModuleList` is at +0x10.
-    let Some(ldr_ptr) = crate::memory::user::UserPtr::<usize>::new(peb.wrapping_add(0x18)) else {
+    let Some(ldr_ptr) = peb
+        .checked_add(0x18)
+        .and_then(crate::memory::user::UserPtr::<usize>::new)
+    else {
         return core::ptr::null_mut();
     };
     let Ok(ldr) = crate::memory::user::read_pod_user(ldr_ptr) else {
@@ -798,7 +796,28 @@ pub(crate) extern "C" fn FsRtlGetCurrentProcessLoaderList() -> *mut nk_ntabi::ke
     if ldr == 0 {
         return core::ptr::null_mut();
     }
-    core::ptr::with_exposed_provenance_mut::<nk_ntabi::ke::LIST_ENTRY>(ldr.wrapping_add(0x10))
+    let Some(list_va) = ldr.checked_add(0x10) else {
+        return core::ptr::null_mut();
+    };
+    if crate::memory::user::UserRange::new(
+        list_va,
+        core::mem::size_of::<nk_ntabi::ke::LIST_ENTRY>(),
+    )
+    .is_none()
+    {
+        return core::ptr::null_mut();
+    }
+    core::ptr::with_exposed_provenance_mut::<nk_ntabi::ke::LIST_ENTRY>(list_va)
+}
+
+/// `FsRtlGetCurrentProcessLoaderList`: return `&PEB->Ldr->InLoadOrderModuleList`
+/// (or null for kernel/system processes without a user PEB).
+pub(crate) extern "C" fn FsRtlGetCurrentProcessLoaderList() -> *mut nk_ntabi::ke::LIST_ENTRY {
+    let Some(cp) = crate::process::process::CurrentProcess::get() else {
+        return core::ptr::null_mut();
+    };
+    let peb = crate::rt::usize_from_u64(cp.with(crate::process::process::Process::peb));
+    loader_list_from_peb(peb)
 }
 
 /// `FsRtlIs32BitProcess`: true (`1`) if `process` is a WoW64 32-bit process, `0` on native 64-bit.

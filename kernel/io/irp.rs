@@ -1394,6 +1394,10 @@ struct Private {
     /// NK-owned direct-I/O MDL paired with NK-private pin records, released in
     /// `mdl::release_chain` without trusting driver-writable MDL fields.
     owned_mdl: Option<super::mdl::IoLockedMdl>,
+    /// Optional kernel-side completion status slot populated before the
+    /// completion event is signaled, so synchronous waiters on async IRPs
+    /// (`sync_wait`) never read `IO_STATUS_BLOCK.Status` back from Ring 3.
+    sync_status: Option<pool::PoolArc<kcore::spinlock::SpinLock<NTSTATUS>>>,
 }
 
 /// `Private.flags`: `room` has been set.
@@ -1608,37 +1612,48 @@ pub(crate) fn alloc(stack_size: i8) -> *mut IRP {
     // SAFETY: `irp` is a fresh zeroed block large enough for `size` bytes of IRP + stack locations.
     unsafe { init(irp, size_u16, loc_i8, false) };
     let priv_block = irp.wrapping_byte_add(size).cast::<Private>();
-    // SAFETY: `priv_block` is the fresh exclusively owned `Private` tail of `irp`.
-    unsafe { (*priv_block).irp_self = irp };
     let fl = priv_block
         .wrapping_byte_add(core::mem::offset_of!(Private, file_link))
         .cast::<LIST_ENTRY>();
-    // SAFETY: `fl` points to `file_link` inside the fresh `Private` tail.
-    unsafe { (*fl).Flink = fl };
-    // SAFETY: `fl` points to `file_link` inside the fresh `Private` tail.
-    unsafe { (*fl).Blink = fl };
-    // SAFETY: `live_refs` is an atomic field inside the fresh `Private` tail.
-    unsafe { (*priv_block).live_refs.store(1, Ordering::Relaxed) };
-    let user_buf_slot = priv_block
-        .wrapping_byte_add(core::mem::offset_of!(Private, user_buffer))
-        .cast::<Option<crate::memory::user::UserRange>>();
-    // SAFETY: initializing `Option` field inside the fresh `Private` tail.
-    unsafe { user_buf_slot.write(None) };
-    let user_iosb_slot = priv_block
-        .wrapping_byte_add(core::mem::offset_of!(Private, user_iosb))
-        .cast::<Option<crate::syscall::capture::DeferredUserOut<IO_STATUS_BLOCK>>>();
-    // SAFETY: initializing `Option` field inside the fresh `Private` tail.
-    unsafe { user_iosb_slot.write(None) };
-    let target_proc_slot = priv_block
-        .wrapping_byte_add(core::mem::offset_of!(Private, target_process))
-        .cast::<Option<crate::object::object::ObRef<crate::process::process::Process>>>();
-    // SAFETY: initializing `Option` field inside the fresh `Private` tail.
-    unsafe { target_proc_slot.write(None) };
-    let owned_mdl_slot = priv_block
-        .wrapping_byte_add(core::mem::offset_of!(Private, owned_mdl))
-        .cast::<Option<super::mdl::IoLockedMdl>>();
-    // SAFETY: initializing `Option` field inside the fresh `Private` tail.
-    unsafe { owned_mdl_slot.write(None) };
+    let init_priv = Private {
+        irp_self: irp,
+        file_link: LIST_ENTRY {
+            Flink: fl,
+            Blink: fl,
+        },
+        tracked_thread: AtomicPtr::new(core::ptr::null_mut()),
+        tracked_file: AtomicPtr::new(core::ptr::null_mut()),
+        caller_iosb: 0,
+        room: 0,
+        flags: 0,
+        system_buffer_charge: 0,
+        deferred: DeferredSlot {
+            work_item: ManuallyDrop::new(nk_ntabi::ex::WORK_QUEUE_ITEM {
+                List: LIST_ENTRY {
+                    Flink: core::ptr::null_mut(),
+                    Blink: core::ptr::null_mut(),
+                },
+                WorkerRoutine: nk_ntabi::DriverFn::NULL,
+                Parameter: core::ptr::null_mut(),
+            }),
+        },
+        held_file: core::ptr::null_mut(),
+        held_event: core::ptr::null_mut(),
+        held_thread: core::ptr::null_mut(),
+        apc_routine: 0,
+        apc_context: 0,
+        user_event_raw: 0,
+        live_refs: AtomicU32::new(1),
+        priority_boost: 0,
+        user_buffer: None,
+        user_iosb: None,
+        user_iosb_raw: core::ptr::null_mut(),
+        target_process: None,
+        owned_mdl: None,
+        sync_status: None,
+    };
+    // SAFETY: `priv_block` is the fresh, unshared `Private` tail of `irp`.
+    unsafe { priv_block.write(init_priv) };
     block.into_raw().cast::<IRP>()
 }
 
@@ -1810,6 +1825,7 @@ impl Private {
         self.user_iosb_raw = core::ptr::null_mut();
         drop(self.target_process.take());
         drop(self.owned_mdl.take());
+        drop(self.sync_status.take());
     }
 }
 
@@ -1995,11 +2011,14 @@ pub(crate) unsafe fn set_async_completion(
     apc_routine: usize,
     apc_context: usize,
     user_event_raw: usize,
+    sync_status: Option<pool::PoolArc<kcore::spinlock::SpinLock<NTSTATUS>>>,
 ) {
     // SAFETY: `irp` came from `alloc` and is exclusively owned before send.
     let Some(private) = (unsafe { private(irp) }) else {
         debug::bugcheck(format_args!("IRP {irp:p} is not one NK allocated"));
     };
+    // SAFETY: `private` is NK's trailing `Private` block, exclusively owned before send.
+    unsafe { (*private).sync_status = sync_status };
     // SAFETY: `private` is NK's trailing `Private` block, exclusively owned before send.
     unsafe { (*private).held_file = held_file };
     // SAFETY: `private` is NK's trailing `Private` block, exclusively owned before send.
@@ -2941,6 +2960,7 @@ fn complete_request(completing: CompletingIrp) {
         user_iosb_captured,
         target_proc,
         boost,
+        sync_status,
     ) = match priv_opt {
         Some(p) => {
             // SAFETY: `p` is NK's trailing `Private` block for this completing IRP.
@@ -2969,6 +2989,8 @@ fn complete_request(completing: CompletingIrp) {
             let p_target_proc = unsafe { (*p).target_process.take() };
             // SAFETY: `p` is NK's trailing `Private` block for this completing IRP.
             let p_boost = i32::from(unsafe { (*p).priority_boost });
+            // SAFETY: `sync_status` is exclusively owned by final completion.
+            let p_sync_status = unsafe { (*p).sync_status.take() };
             (
                 (p_flags & ROOM_KNOWN != 0).then_some(p_room),
                 p_flags & REQUESTOR_KEEPS != 0,
@@ -2988,6 +3010,7 @@ fn complete_request(completing: CompletingIrp) {
                 p_flags & USER_IOSB_CAPTURED != 0,
                 p_target_proc,
                 p_boost,
+                p_sync_status,
             )
         }
         None => (
@@ -3009,6 +3032,7 @@ fn complete_request(completing: CompletingIrp) {
             false,
             None,
             0,
+            None,
         ),
     };
     // Keep any tracked thread reference alive until after user copy-out
@@ -3025,18 +3049,26 @@ fn complete_request(completing: CompletingIrp) {
     };
     let same_process = !req_proc.is_null()
         && req_proc.addr() == crate::process::process::active_address_space_id();
+    let raw_user_buf = view.user_buffer().cast::<u8>();
+    let buf_in_user_range = !req_is_user
+        && !raw_user_buf.is_null()
+        && (raw_user_buf.addr() as u64) < crate::memory::user::USER_PROBE_ADDRESS;
     let needs_user_buf_copy = (flags & IRP_BUFFERED_IO != 0)
         && (flags & IRP_INPUT_OPERATION != 0)
         && !nt_error(status)
         && !sys_buf.is_null()
-        && req_is_user;
+        && (req_is_user || buf_in_user_range);
     let sync_error_async_pre = async_completion && nt_error(result.Status) && !pending_returned;
     let has_iosb_target = if user_iosb_captured {
         priv_user_iosb.is_some()
     } else {
         !raw_iosb.is_null()
     };
-    let needs_user_iosb = has_iosb_target && !sync_error_async_pre && user_iosb;
+    let iosb_in_user_range = !user_iosb
+        && !raw_iosb.is_null()
+        && (raw_iosb.addr() as u64) < crate::memory::user::USER_PROBE_ADDRESS;
+    let needs_user_iosb =
+        has_iosb_target && !sync_error_async_pre && (user_iosb || iosb_in_user_range);
     let mut priv_user_iosb = priv_user_iosb;
     let mut do_copy_and_iosb =
         |can_copy_user: bool, att: Option<&crate::process::process::Attached<'_>>| {
@@ -3075,8 +3107,20 @@ fn complete_request(completing: CompletingIrp) {
                     if !req_is_user {
                         if count > 0 {
                             let dst = view.user_buffer().cast::<u8>();
-                            // SAFETY: kernel-mode caller buffer is valid for `count` bytes.
-                            unsafe { core::ptr::copy_nonoverlapping(buffer, dst, count) };
+                            if (dst.addr() as u64) >= crate::memory::user::USER_PROBE_ADDRESS {
+                                // SAFETY: kernel-mode caller buffer is valid for `count` bytes.
+                                unsafe { core::ptr::copy_nonoverlapping(buffer, dst, count) };
+                            } else if can_copy_user
+                                && crate::memory::user::UserRange::new(dst.addr(), count)
+                                    .and_then(|r| {
+                                        // SAFETY: `buffer` holds `count` readable kernel bytes.
+                                        unsafe { crate::memory::user::copy_to_user_raw(r, buffer) }
+                                            .ok()
+                                    })
+                                    .is_none()
+                            {
+                                result.Status = STATUS_ACCESS_VIOLATION;
+                            }
                         }
                     } else if can_copy_user && count > 0 {
                         let dst_range = if user_buf_captured {
@@ -3137,8 +3181,17 @@ fn complete_request(completing: CompletingIrp) {
                         }
                     }
                 } else if !raw_iosb.is_null() {
-                    // SAFETY: kernel-mode `UserIosb` is valid and writable per contract.
-                    unsafe { raw_iosb.write(result) };
+                    if (raw_iosb.addr() as u64) >= crate::memory::user::USER_PROBE_ADDRESS {
+                        // SAFETY: kernel-mode `UserIosb` is valid and writable per contract.
+                        unsafe { raw_iosb.write(result) };
+                    } else if can_copy_user
+                        && let Some(dst) = crate::memory::user::UserRange::new(
+                            raw_iosb.addr(),
+                            size_of::<IO_STATUS_BLOCK>(),
+                        )
+                    {
+                        write_user_iosb(dst, result);
+                    }
                 }
             }
         };
@@ -3157,6 +3210,9 @@ fn complete_request(completing: CompletingIrp) {
         do_copy_and_iosb(false, None);
     }
     drop(priv_user_iosb);
+    if let Some(slot) = sync_status {
+        *slot.lock() = result.Status;
+    }
     let sync_error_async = async_completion && nt_error(result.Status) && !pending_returned;
     let user_iosb_ptr = if user_iosb_captured {
         priv_user_iosb_raw
@@ -3437,13 +3493,8 @@ unsafe fn free_now(irp: *mut IRP) {
     let view = unsafe { DrvIrp::from_driver(irp) };
     // SAFETY: `irp` is exclusively owned by `free_now`.
     if let Some(p) = unsafe { private(irp) } {
-        // SAFETY: `p` is uniquely owned by `free_now`.
-        let user_iosb = unsafe { (*p).user_iosb.take() };
-        // SAFETY: `p` is uniquely owned by `free_now`.
-        let target_proc = unsafe { (*p).target_process.take() };
-        // SAFETY: `p` is uniquely owned by `free_now`.
-        let owned_mdl = unsafe { (*p).owned_mdl.take() };
-        drop((user_iosb, target_proc, owned_mdl));
+        // SAFETY: `p` is uniquely owned by `free_now` (no remaining references or cancellers).
+        unsafe { (*p).clear_targets() };
     }
     release_all_completion_ex(&view);
     super::irpext::freed(&view);
