@@ -166,9 +166,29 @@ fn current_call(number: u32, arguments: [u64; 4], sp: u64, now: u64) -> Call {
 /// A system call enters from user mode: service `number`, its first
 /// arguments, the caller's stack pointer.
 pub(crate) fn enter(number: u32, arguments: [u64; 4], sp: u64) {
+    if super::trace_miss() {
+        enter_fatal_miss(number, arguments, sp);
+    }
     if let Some(image) = IMAGE.try_get() {
         enter_traced(image, number, arguments, sp);
     }
+}
+
+/// Under `trace=miss`, record the user stack of any process that calls
+/// `NtRaiseHardError` or terminates with an error status so fail-fast and
+/// stowed-exception exits name their caller without a dedicated `trace-image=`
+/// rerun. Never inlined so the fast syscall path stays shallow.
+#[inline(never)]
+fn enter_fatal_miss(number: u32, arguments: [u64; 4], sp: u64) {
+    let Some(meta) = crate::syscall::meta(number) else {
+        return;
+    };
+    let interesting = meta.name == "NtRaiseHardError"
+        || (meta.name == "NtTerminateProcess" && (arguments[1] & 0x8000_0000) != 0);
+    if !interesting {
+        return;
+    }
+    write(&current_call(number, arguments, sp, 0), Line::Call);
 }
 
 /// [`enter`] with the option given. Never inlined: the calls it holds

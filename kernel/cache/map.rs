@@ -545,9 +545,12 @@ unsafe fn uninitialize_cache_map(
                 // SAFETY: a private map the field names is live.
                 if let Some(p) = unsafe { pcm.as_ref() } {
                     if !core::ptr::eq(p.scm.read(&m), scm) || p.file_object.read(&m) != file {
+                        let p_scm = p.scm.read(&m);
+                        let p_file = p.file_object.read(&m);
+                        let sop_raw = sop.map_or(core::ptr::null_mut(), |s| s.as_ptr());
                         drop(m);
                         cache_manager_bugcheck(format_args!(
-                            "the private cache map of {file:p} is not its file's (0x994)"
+                            "the private cache map of {file:p} is not its file's (0x994: pcm={pcm:p} p.scm={p_scm:p} scm={scm:p} p.file={p_file:p} sop={sop_raw:p})"
                         ));
                     }
                     unlink_pcm(&mut m, scm, pcm.addr());

@@ -570,6 +570,53 @@ pub(crate) fn dump_stack_trace(prefix: &str) {
     }
 }
 
+/// Print resolved return addresses (`image+0xRVA`) scanned from a waiting
+/// thread's kernel stack, emitted as a single line so concurrent CPUs do not
+/// interleave it. Includes up to 6 `ntoskrnl.exe` frames plus up to
+/// `max_frames` driver frames so deep kernel frames never hide the calling
+/// driver (`win32k*.sys`, `dxgkrnl.sys`, etc.).
+pub(crate) fn dump_thread_stack(
+    prefix: &str,
+    thread: &crate::kcore::thread::Thread,
+    max_frames: usize,
+) {
+    let (sp, limit, base, _) = thread.wait_snapshot();
+    if limit == 0 || base <= limit || sp < limit || sp >= base {
+        return;
+    }
+    let start = crate::rt::usize_from_u64((sp + 7) & !7);
+    let end = crate::rt::usize_from_u64(base).min(start.saturating_add(32768));
+    let mut line = alloc::string::String::new();
+    let mut ntos_printed = 0usize;
+    let mut drv_printed = 0usize;
+    let mut p = start;
+    while p + 8 <= end && drv_printed < max_frames {
+        // SAFETY: `thread` is a live `Thread` reference whose kernel stack
+        // `[limit..base)` remains mapped; `p` is 8-byte aligned within it.
+        let word = unsafe { (p as *const u64).read_volatile() };
+        if word >= 0xFFFF_8000_0000_0000
+            && let Some(m) = crate::loader::module_containing(word)
+        {
+            let name = core::str::from_utf8(m.name()).unwrap_or("?");
+            if name == "ntoskrnl.exe" {
+                if ntos_printed >= 6 {
+                    p += 8;
+                    continue;
+                }
+                ntos_printed += 1;
+            } else {
+                drv_printed += 1;
+            }
+            let rva = word - m.base;
+            let _ = core::fmt::write(&mut line, format_args!(" {name}+{rva:#x}")).ok();
+        }
+        p += 8;
+    }
+    if ntos_printed + drv_printed > 0 {
+        print(format_args!("{prefix}:{line}\n"));
+    }
+}
+
 /// Print the words on the stopping processor's stack that point into a
 /// loaded image (`image+0xRVA`), from where it is now to the top of the
 /// stack it is on: the return addresses of the stop, of the fault that
