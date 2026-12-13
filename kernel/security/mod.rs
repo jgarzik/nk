@@ -1951,7 +1951,15 @@ pub(crate) fn query_security_object(
             .and_then(|c| encode_filtered(&c))
             .unwrap_or_default()
     } else {
-        Vec::new()
+        // Unnamed objects without `OB_TYPE_SECURITY_REQUIRED` have a null
+        // `OBJECT_HEADER.SecurityDescriptor`; Windows `NtQuerySecurityObject`
+        // returns an empty 20-byte self-relative `SECURITY_DESCRIPTOR_RELATIVE`
+        // (`Revision = 1`, `Control = SE_SELF_RELATIVE`, all offsets zero).
+        let mut empty = crate::rt::try_vec_with_capacity::<u8>(20)?;
+        empty.extend_from_slice(&[
+            1, 0, 0, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ]);
+        empty
     };
     let filtered: Vec<u8> = if !filtered.is_empty() {
         filtered
@@ -2373,6 +2381,43 @@ pub(crate) unsafe fn capture_self_relative_bytes(
         return Err(STATUS_INSUFFICIENT_RESOURCES);
     }
     Ok(buf)
+}
+
+/// Safe wrapper around [`assign_created_sd_from_copies`] for an object of type
+/// `ty`, honoring Windows' `OB_TYPE_SECURITY_REQUIRED` rule: unnamed objects
+/// with no explicit `SecurityDescriptor` receive `Ok(None)` (null
+/// `OBJECT_HEADER.SecurityDescriptor`) when `ty` does not set
+/// `OB_TYPE_SECURITY_REQUIRED` (such as `Section`, `Event`, `Mutant`,
+/// `Semaphore`, `Timer`, `IoCompletion`).
+pub(crate) fn assign_created_sd_for_type(
+    oa: Option<&crate::syscall::capture::CapturedObjectAttributes>,
+    ty: &crate::object::object::ObjectType,
+    is_directory: bool,
+    rq: &crate::syscall::capture::Requestor<'_>,
+) -> Result<Option<Vec<u8>>, NTSTATUS> {
+    let explicit = match oa {
+        Some(o) => o.security_descriptor()?,
+        None => None,
+    };
+    let named = oa.and_then(|o| o.name()).is_some_and(|n| !n.is_empty());
+    let sec_required =
+        (ty.initializer().ObjectTypeFlags & nk_ntabi::ob::OB_TYPE_SECURITY_REQUIRED) != 0;
+    if !named && explicit.is_none() && !sec_required {
+        return Ok(None);
+    }
+    let user_rq = crate::syscall::capture::Requestor::user();
+    let eff_rq = if oa.is_some_and(|o| o.mode().is_user()) {
+        &user_rq
+    } else {
+        rq
+    };
+    assign_created_sd_from_copies(
+        None,
+        explicit,
+        is_directory,
+        &ty.generic_mapping_copy(),
+        eff_rq,
+    )
 }
 
 /// Safe wrapper around [`assign_created_sd_from_copies`] for a

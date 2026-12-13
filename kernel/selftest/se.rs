@@ -785,7 +785,8 @@ fn device() -> Result<(), &'static str> {
     // SAFETY: pool block is uniquely owned and no longer referenced.
     unsafe { pool::free(driver.cast()) }.ok();
     result?;
-    ob_insert_maps_generic_explicit_sd()
+    ob_insert_maps_generic_explicit_sd()?;
+    unnamed_section_has_null_sd()
 }
 
 /// `ObCreateObject` + `ObInsertObject` with an explicit SD granting
@@ -863,6 +864,108 @@ fn ob_insert_maps_generic_explicit_sd() -> Result<(), &'static str> {
     ZwClose(comp_h);
     if st_open != 0 {
         return Err("ObInsertObject did not map GENERIC_ALL in explicit SD for UserMode open");
+    }
+    Ok(())
+}
+
+/// Unnamed objects whose type does not set `OB_TYPE_SECURITY_REQUIRED` (such
+/// as `Section`, `Event`, `Mutant`, `Semaphore`, `Timer`, `IoCompletion`) have
+/// a null security descriptor when created without an explicit SD (verified on
+/// Windows 10 19045.2006 via `tools/oracle.py`). This lets `win32kbase.sys`
+/// create an unnamed DComp `CSharedSection` in a client process and open it
+/// for `dwm.exe` via `ObOpenObjectByPointer(..., UserMode, ...)` while attached
+/// to `dwm.exe`.
+fn unnamed_section_has_null_sd() -> Result<(), &'static str> {
+    use crate::object::handle::{ObOpenObjectByPointer, ObReferenceObjectByHandle};
+    use crate::object::object::{MmSectionObjectType, ObfDereferenceObject};
+    use crate::syscall::nt::NtQuerySecurityObject;
+    use crate::syscall::zw::{ZwClose, ZwCreateSection};
+
+    let mut h_sec = nk_ntabi::ob::Handle::NULL;
+    let max_sz: i64 = 0x4000;
+    // SAFETY: stack pointers for `h_sec` and `max_sz` in KernelMode.
+    let st_create = unsafe {
+        ZwCreateSection(
+            &raw mut h_sec,
+            0x000F_001F,
+            core::ptr::null(),
+            &raw const max_sz,
+            0x04,       /* PAGE_READWRITE */
+            0x08000000, /* SEC_COMMIT */
+            nk_ntabi::ob::Handle::NULL,
+        )
+    };
+    if st_create != 0 || h_sec.is_null() {
+        return Err("ZwCreateSection(unnamed) failed");
+    }
+    let mut sd_buf = [0u8; 64];
+    let mut needed = 0u32;
+    // SAFETY: valid kernel stack buffers for `NtQuerySecurityObject`.
+    let st_q = unsafe {
+        NtQuerySecurityObject(
+            h_sec,
+            0x0000_0007, /* OWNER|GROUP|DACL */
+            sd_buf.as_mut_ptr().cast(),
+            sd_buf.len() as u32,
+            &raw mut needed,
+        )
+    };
+    let mut sec_ptr = core::ptr::null_mut();
+    // SAFETY: `h_sec` is a live `Section` handle; `sec_ptr` is writable.
+    let st_ref = unsafe {
+        ObReferenceObjectByHandle(
+            h_sec,
+            0,
+            MmSectionObjectType.value(),
+            0, /* KernelMode */
+            &raw mut sec_ptr,
+            core::ptr::null_mut(),
+        )
+    };
+    ZwClose(h_sec);
+    if st_q != 0 || needed != 20 {
+        if st_ref == 0 && !sec_ptr.is_null() {
+            // SAFETY: balances `ObReferenceObjectByHandle`.
+            unsafe { ObfDereferenceObject(sec_ptr) };
+        }
+        return Err("unnamed Section did not report empty 20-byte SD");
+    }
+    if st_ref != 0 || sec_ptr.is_null() {
+        return Err("ObReferenceObjectByHandle failed for unnamed Section");
+    }
+    let anon = crate::security::token::create(nk_security::token::Token::anonymous())
+        .ok_or("failed to create anonymous token for unnamed Section open test")?;
+    let cur_thr = crate::kcore::thread::CurrentThread::current();
+    crate::security::impersonate::set(
+        &cur_thr,
+        Some(crate::security::impersonate::Worn {
+            token: anon,
+            level: nk_security::token::SECURITY_IMPERSONATION,
+            effective_only: false,
+            copy_on_open: false,
+        }),
+    );
+    let mut h_user = nk_ntabi::ob::Handle::NULL;
+    // SAFETY: `sec_ptr` is pinned by `ObReferenceObjectByHandle`; `h_user` is writable.
+    let st_open = unsafe {
+        ObOpenObjectByPointer(
+            sec_ptr,
+            0,
+            core::ptr::null_mut(),
+            0x6, /* SECTION_MAP_WRITE | SECTION_MAP_READ */
+            MmSectionObjectType.value(),
+            1, /* UserMode */
+            &raw mut h_user,
+        )
+    };
+    crate::security::impersonate::set(&cur_thr, None);
+    // SAFETY: balances `ObReferenceObjectByHandle`.
+    unsafe { ObfDereferenceObject(sec_ptr) };
+    if !h_user.is_null() {
+        ZwClose(h_user);
+    }
+    if st_open != 0 || h_user.is_null() {
+        return Err("ObOpenObjectByPointer(UserMode) denied non-admin open of unnamed Section");
     }
     Ok(())
 }

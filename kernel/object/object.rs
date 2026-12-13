@@ -2968,33 +2968,38 @@ pub(crate) unsafe extern "C" fn ObInsertObject(
         super::resolve_parent_dir_ref(start.as_ref(), &path)
     };
     let mapping = ty.generic_mapping_copy();
+    let sec_required = (ty.initializer().ObjectTypeFlags & SECURITY_REQUIRED) != 0;
     // SAFETY: `probe_mode` was validated when `ObCreateObject` captured `OBJECT_ATTRIBUTES`.
     let rq = unsafe { crate::syscall::capture::Requestor::from_mode(probe_mode) };
-    let assigned_bytes = match crate::security::assign_created_sd_from_copies(
-        parent.as_ref(),
-        sd.as_ref(),
-        is_dir,
-        &mapping,
-        &rq,
-    ) {
-        Ok(Some(bytes)) => Some(bytes),
-        Ok(None) => {
-            if let Some(ref copies) = sd {
-                let parts = copies.parts();
-                let len = parts.relative_length();
-                let Ok(mut rel) = crate::rt::try_vec_with_capacity::<u8>(len) else {
-                    return STATUS_INSUFFICIENT_RESOURCES;
-                };
-                rel.resize(len, 0);
-                if parts.write_relative(&mut rel).is_err() {
-                    return STATUS_INVALID_SECURITY_DESCR;
+    let assigned_bytes = if path.is_empty() && sd.is_none() && !sec_required {
+        None
+    } else {
+        match crate::security::assign_created_sd_from_copies(
+            parent.as_ref(),
+            sd.as_ref(),
+            is_dir,
+            &mapping,
+            &rq,
+        ) {
+            Ok(Some(bytes)) => Some(bytes),
+            Ok(None) => {
+                if let Some(ref copies) = sd {
+                    let parts = copies.parts();
+                    let len = parts.relative_length();
+                    let Ok(mut rel) = crate::rt::try_vec_with_capacity::<u8>(len) else {
+                        return STATUS_INSUFFICIENT_RESOURCES;
+                    };
+                    rel.resize(len, 0);
+                    if parts.write_relative(&mut rel).is_err() {
+                        return STATUS_INVALID_SECURITY_DESCR;
+                    }
+                    Some(rel)
+                } else {
+                    None
                 }
-                Some(rel)
-            } else {
-                None
             }
+            Err(st) => return st,
         }
-        Err(st) => return st,
     };
     drop(parent);
     if let Some(ref bytes) = assigned_bytes

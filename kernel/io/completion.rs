@@ -420,10 +420,10 @@ pub(crate) fn create_io_completion(
         ),
         None => (core::ptr::null_mut(), alloc::vec::Vec::new(), 0),
     };
-    let sd = crate::security::assign_created_sd_from_oa(
+    let sd = crate::security::assign_created_sd_for_type(
         oa.as_ref(),
+        &object::IO_COMPLETION_TYPE,
         false,
-        &object::IO_COMPLETION_TYPE.generic_mapping_copy(),
         rq,
     )?;
     let held = IoCompletion::create(&name, number_of_concurrent_threads)

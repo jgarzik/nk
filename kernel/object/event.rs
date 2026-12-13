@@ -104,12 +104,8 @@ fn create_event_core(
         }
         None => (core::ptr::null_mut(), alloc::vec::Vec::new(), 0),
     };
-    let assigned_sd = crate::security::assign_created_sd_from_oa(
-        oa.as_ref(),
-        false,
-        &object::EVENT_TYPE.generic_mapping_copy(),
-        rq,
-    );
+    let assigned_sd =
+        crate::security::assign_created_sd_for_type(oa.as_ref(), &object::EVENT_TYPE, false, rq);
     let (held, existed, granted) = match assigned_sd {
         Ok(sd_bytes) => {
             let start = super::resolve_namespace_root(
@@ -583,10 +579,10 @@ pub(crate) fn create_mutant(
         }
         None => (core::ptr::null_mut(), alloc::vec::Vec::new(), 0),
     };
-    let assigned_sd = match crate::security::assign_created_sd_from_oa(
+    let assigned_sd = match crate::security::assign_created_sd_for_type(
         oa.as_ref(),
+        &object::MUTANT_TYPE,
         false,
-        &object::MUTANT_TYPE.generic_mapping_copy(),
         rq,
     ) {
         Ok(sd) => sd,
@@ -833,10 +829,10 @@ pub(crate) fn create_semaphore(
         }
         None => (core::ptr::null_mut(), alloc::vec::Vec::new(), 0),
     };
-    let assigned_sd = match crate::security::assign_created_sd_from_oa(
+    let assigned_sd = match crate::security::assign_created_sd_for_type(
         oa.as_ref(),
+        &object::SEMAPHORE_TYPE,
         false,
-        &object::SEMAPHORE_TYPE.generic_mapping_copy(),
         rq,
     ) {
         Ok(sd) => sd,
