@@ -1,6 +1,26 @@
-//! What file systems hand the cache manager (`ntifs.h`). The cache
-//! manager's own maps, views and buffer control blocks are opaque to
-//! them and are NK's.
+//! What file systems hand the cache manager (`ntifs.h`), plus the
+//! driver-visible header offsets of `_SHARED_CACHE_MAP` (e.g. WDK
+//! `CcGetFileSizePointer(FO)` at `+0x08` and `ValidDataLength` at `+0x28`)
+//! and `_PRIVATE_CACHE_MAP` (`FileObject` at `+0x08`), verified against
+//! `ntkrnlmp.pdb`.
+
+/// Node type codes of `_SHARED_CACHE_MAP` and `_PRIVATE_CACHE_MAP`.
+pub const CACHE_NTC_SHARED_CACHE_MAP: u16 = 0x02FD;
+pub const CACHE_NTC_PRIVATE_CACHE_MAP: u16 = 0x02FE;
+
+/// Driver-visible header offsets of Windows `_SHARED_CACHE_MAP` (verified
+/// against `ntkrnlmp.pdb`).
+pub const SHARED_CACHE_MAP_OPEN_COUNT_OFFSET: usize = 0x04;
+pub const SHARED_CACHE_MAP_FILE_SIZE_OFFSET: usize = 0x08;
+pub const SHARED_CACHE_MAP_SECTION_SIZE_OFFSET: usize = 0x20;
+pub const SHARED_CACHE_MAP_VALID_DATA_LENGTH_OFFSET: usize = 0x28;
+pub const SHARED_CACHE_MAP_VALID_DATA_GOAL_OFFSET: usize = 0x30;
+
+/// Driver-visible header offsets and size of Windows `_PRIVATE_CACHE_MAP`
+/// (verified against `ntkrnlmp.pdb`).
+pub const PRIVATE_CACHE_MAP_READ_AHEAD_MASK_OFFSET: usize = 0x04;
+pub const PRIVATE_CACHE_MAP_FILE_OBJECT_OFFSET: usize = 0x08;
+pub const PRIVATE_CACHE_MAP_ABI_SIZE: usize = 0x78;
 
 use crate::DriverFn;
 use crate::ke::KEVENT;

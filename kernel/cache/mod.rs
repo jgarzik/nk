@@ -91,15 +91,24 @@ unsafe impl LockRead<CcDirtyLock> for SpinGuard<'_, Dirty> {}
 unsafe impl LockWrite<CcDirtyLock> for SpinGuard<'_, Dirty> {}
 
 /// A private cache map: one per file object caching a file.
+///
+/// The leading header (`0x00..0x78`) matches Windows `_PRIVATE_CACHE_MAP`
+/// (`ntkrnlmp.pdb`), keeping NK's internal `scm` and `next` links beyond the
+/// 120-byte Windows struct so no driver accessing private cache map fields can
+/// overwrite them.
+#[repr(C)]
 pub(crate) struct Pcm {
+    pub node_type_code: u16,
+    pub flags: u16,
+    /// The read-ahead granularity minus one, under [`MASTER`].
+    pub read_ahead_mask: LockedCell<u32, CcMasterLock>,
     pub file_object: LockedCell<*mut FILE_OBJECT, CcMasterLock>,
+    /// The last two reads, under [`MASTER`].
+    pub history: LockedCell<nk_cache::readahead::History, CcMasterLock>,
+    _abi_pad: [u8; 72],
     pub scm: LockedCell<*mut Scm, CcMasterLock>,
     /// The next on the shared cache map's list, under [`MASTER`].
     next: LockedCell<*mut Pcm, CcMasterLock>,
-    /// The last two reads, under [`MASTER`].
-    pub history: LockedCell<nk_cache::readahead::History, CcMasterLock>,
-    /// The read-ahead granularity minus one, under [`MASTER`].
-    pub read_ahead_mask: LockedCell<u32, CcMasterLock>,
 }
 
 /// `PFLUSH_TO_LSN` callback registered via [`CcSetLogHandleForFileEx`].
@@ -129,18 +138,27 @@ impl BcbSlot {
 }
 
 /// A shared cache map: one per cached file.
+///
+/// The leading header (`0x00..0x38`) matches Windows `_SHARED_CACHE_MAP`
+/// (`ntkrnlmp.pdb`), so WDK `CcGetFileSizePointer(FO)` (`+0x08`) reads
+/// `file_size` and `ntfs.sys` accesses to `ValidDataLength` (`+0x28`) hit
+/// `valid_data_length` instead of NK-internal fields.
+#[repr(C)]
 pub(crate) struct Scm {
+    pub node_type_code: u16,
+    pub node_byte_size: u16,
     pub open_count: LockedCell<u32, CcMasterLock>,
+    pub file_size: PeekI64<CcMasterLock>,
+    _bcb_list_abi: [usize; 2],
+    pub section_size: PeekU64<CcMasterLock>,
+    pub valid_data_length: PeekI64<CcMasterLock>,
+    pub valid_data_goal: PeekI64<CcMasterLock>,
     /// References the cache manager's own work holds: a flush, a
     /// creation or deletion in progress. The map is not deleted while
     /// one is held.
     pub refs: LockedCell<u32, CcMasterLock>,
     /// Written under [`MASTER`]; lock-free peekable for pin/read-ahead/copy paths.
     pub flags: PeekU32<CcMasterLock>,
-    pub file_size: PeekI64<CcMasterLock>,
-    pub valid_data_length: LockedCell<i64, CcMasterLock>,
-    pub valid_data_goal: LockedCell<i64, CcMasterLock>,
-    pub section_size: PeekU64<CcMasterLock>,
     next: LockedCell<*mut Scm, CcMasterLock>,
     prev: LockedCell<*mut Scm, CcMasterLock>,
     privates: LockedCell<*mut Pcm, CcMasterLock>,
@@ -176,10 +194,29 @@ pub(crate) struct Scm {
     bcb_lock: crate::executive::pushlock::RankedGuardedMutex,
     bcbs: UnsafeCell<alloc::vec::Vec<BcbSlot>>,
     mbcb: UnsafeCell<Mbcb>,
-    /// The first file object's private map lives here.
+    /// The first file object's private map lives here (past the shared header).
     pcm: Pcm,
     pcm_used: LockedCell<bool, CcMasterLock>,
 }
+
+const _: () = {
+    use core::mem::offset_of;
+    use nk_ntabi::cc::{
+        PRIVATE_CACHE_MAP_ABI_SIZE, PRIVATE_CACHE_MAP_FILE_OBJECT_OFFSET,
+        PRIVATE_CACHE_MAP_READ_AHEAD_MASK_OFFSET, SHARED_CACHE_MAP_FILE_SIZE_OFFSET,
+        SHARED_CACHE_MAP_OPEN_COUNT_OFFSET, SHARED_CACHE_MAP_SECTION_SIZE_OFFSET,
+        SHARED_CACHE_MAP_VALID_DATA_GOAL_OFFSET, SHARED_CACHE_MAP_VALID_DATA_LENGTH_OFFSET,
+    };
+    assert!(offset_of!(Pcm, read_ahead_mask) == PRIVATE_CACHE_MAP_READ_AHEAD_MASK_OFFSET);
+    assert!(offset_of!(Pcm, file_object) == PRIVATE_CACHE_MAP_FILE_OBJECT_OFFSET);
+    assert!(offset_of!(Pcm, scm) >= PRIVATE_CACHE_MAP_ABI_SIZE);
+    assert!(offset_of!(Scm, open_count) == SHARED_CACHE_MAP_OPEN_COUNT_OFFSET);
+    assert!(offset_of!(Scm, file_size) == SHARED_CACHE_MAP_FILE_SIZE_OFFSET);
+    assert!(offset_of!(Scm, section_size) == SHARED_CACHE_MAP_SECTION_SIZE_OFFSET);
+    assert!(offset_of!(Scm, valid_data_length) == SHARED_CACHE_MAP_VALID_DATA_LENGTH_OFFSET);
+    assert!(offset_of!(Scm, valid_data_goal) == SHARED_CACHE_MAP_VALID_DATA_GOAL_OFFSET);
+    assert!(offset_of!(Scm, pcm) >= 0x100);
+};
 
 /// A thread waiting for a shared cache map's creation or deletion on
 /// `sop` to finish, living on the sleeper's stack until signalled.

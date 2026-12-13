@@ -38,11 +38,14 @@ struct PcmInit {
 
 fn new_pcm(init: PcmInit) -> Pcm {
     Pcm {
+        node_type_code: CACHE_NTC_PRIVATE_CACHE_MAP,
+        flags: 0,
+        read_ahead_mask: LockedCell::new(READ_AHEAD_MASK),
         file_object: LockedCell::new(init.file),
+        history: LockedCell::new(nk_cache::readahead::History::default()),
+        _abi_pad: [0; 72],
         scm: LockedCell::new(init.scm),
         next: LockedCell::new(core::ptr::null_mut()),
-        history: LockedCell::new(nk_cache::readahead::History::default()),
-        read_ahead_mask: LockedCell::new(READ_AHEAD_MASK),
     }
 }
 
@@ -62,13 +65,16 @@ fn new_scm(init: ScmInit) -> Result<PoolBox<Scm>, NTSTATUS> {
     let mut scm = PoolBox::try_new(
         TAG_SCM,
         Scm {
+            node_type_code: CACHE_NTC_SHARED_CACHE_MAP,
+            node_byte_size: u16::try_from(core::mem::size_of::<Scm>()).unwrap_or(u16::MAX),
             open_count: LockedCell::new(0),
+            file_size: PeekI64::new(0),
+            _bcb_list_abi: [0; 2],
+            section_size: PeekU64::new(0),
+            valid_data_length: PeekI64::new(0),
+            valid_data_goal: PeekI64::new(0),
             refs: LockedCell::new(1),
             flags: PeekU32::new(flag::BEING_CREATED),
-            file_size: PeekI64::new(0),
-            valid_data_length: LockedCell::new(0),
-            valid_data_goal: LockedCell::new(0),
-            section_size: PeekU64::new(0),
             next: LockedCell::new(core::ptr::null_mut()),
             prev: LockedCell::new(core::ptr::null_mut()),
             privates: LockedCell::new(core::ptr::null_mut()),
@@ -422,8 +428,10 @@ fn create(
         scm.file_object.set_release(&mut m, raw_file);
         scm.section_size.set_release(&mut m, size);
         scm.file_size.set_release(&mut m, sizes.FileSize);
-        scm.valid_data_length.set(&mut m, sizes.ValidDataLength);
-        scm.valid_data_goal.set(&mut m, sizes.ValidDataLength);
+        scm.valid_data_length
+            .set_release(&mut m, sizes.ValidDataLength);
+        scm.valid_data_goal
+            .set_release(&mut m, sizes.ValidDataLength);
         let next_flags = (scm.flags.get(&m) | flags) & !flag::BEING_CREATED;
         scm.set_flags(&mut m, next_flags);
         // SAFETY: queued waiters are live under `MASTER`.
