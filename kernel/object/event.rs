@@ -14,12 +14,12 @@ use super::handle;
 use super::handle::OBJ_KERNEL_HANDLE;
 use super::object::{self, ObRef, ObjectType};
 use crate::kcore::wait;
-use crate::syscall::capture::{Requestor, UserIn, UserInBuf, UserOut, UserOutBuf};
+use crate::syscall::capture::{CapturedObjectAttributes, Requestor};
 use alloc::vec::Vec;
 use core::ffi::c_void;
 #[cfg(feature = "selftest")]
 use nk_ntabi::io::KERNEL_MODE;
-use nk_ntabi::ob::{Handle, OBJECT_ATTRIBUTES};
+use nk_ntabi::ob::Handle;
 use nk_ntabi::status::*;
 use nk_object::handles::Attributes;
 
@@ -29,36 +29,20 @@ use nk_ntabi::ob::{
     OBJ_EXCLUSIVE, OBJ_FORCE_ACCESS_CHECK, OBJ_INHERIT, OBJ_OPENIF, OBJ_OPENLINK, OBJ_PERMANENT,
 };
 
-/// [`ZwCreateEvent`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-zwcreateevent):
-/// a new event (`event_type` 0 for a notification event, 1 for a
-/// synchronization event) and a handle to it, granted the access asked
-/// for: a kernel handle with `OBJ_KERNEL_HANDLE` or without, as every
-/// handle made in the System process is on Windows.
-///
-/// With a name in the attributes, the event is entered in the
-/// namespace at that path (from the root or from `RootDirectory`): a
-/// temporary event loses its name when its last handle closes, a
-/// permanent one (`OBJ_PERMANENT`) keeps it until made temporary; a
-/// collision fails with `STATUS_OBJECT_NAME_COLLISION`, or with
-/// `OBJ_OPENIF` opens an existing event and returns
-/// `STATUS_OBJECT_NAME_EXISTS`. `OBJ_EXCLUSIVE` records the owning process,
-/// and an explicit or inherited security descriptor is attached via
-/// `se::assign_created_sd_for_type`.
-pub(crate) fn create_event(
+/// Core of `NtCreateEvent` on already-captured object attributes.
+/// Calls `publish` to hand out the reserved handle; rolls back any newly
+/// inserted namespace entry if publishing fails.
+pub(super) fn create_event_with_publish(
     rq: &Requestor<'_>,
-    event_handle: UserOut<'_, Handle>,
+    oa: Option<CapturedObjectAttributes>,
     desired_access: u32,
-    object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
     event_type: u32,
     initial_state: u8,
+    publish: impl FnOnce(handle::PendingHandle) -> Result<(), NTSTATUS>,
 ) -> NtResult {
-    if event_type > 1 {
-        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
-    }
-    let oa = object_attributes.capture_oa()?;
     let (pending, held, existed, named) =
         create_event_core(rq, oa, desired_access, event_type, initial_state)?;
-    if let Err(st) = pending.publish_to(event_handle) {
+    if let Err(st) = publish(pending) {
         if !existed && named {
             // No handle was ever published: undo the namespace entry
             // (including `OBJ_PERMANENT`) so no orphan name leaks.
@@ -75,7 +59,7 @@ pub(crate) fn create_event(
 
 fn create_event_core(
     rq: &Requestor<'_>,
-    oa: Option<crate::syscall::capture::CapturedObjectAttributes>,
+    oa: Option<CapturedObjectAttributes>,
     desired_access: u32,
     event_type: u32,
     initial_state: u8,
@@ -173,23 +157,12 @@ fn create_event_core(
     Ok((pending?, held, existed, !name.is_empty()))
 }
 
-/// [`ZwOpenEvent`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-zwopenevent):
-/// a handle, granted the access asked for, to the event the attributes
-/// name (absolute, or relative to `RootDirectory`). A name that leads
-/// to nothing is what the namespace says of it
-/// (`STATUS_OBJECT_NAME_NOT_FOUND`, `STATUS_OBJECT_PATH_NOT_FOUND`); to
-/// an object that is not an event, `STATUS_OBJECT_TYPE_MISMATCH`.
-/// `mountmgr.sys` asks for an event the session manager makes on
-/// Windows, which no one makes on NK: it is not found.
-pub(crate) fn open_event(
+/// Core of `NtOpenEvent` on already-captured object attributes.
+pub(super) fn open_event_core(
     rq: &Requestor<'_>,
-    event_handle: UserOut<'_, Handle>,
     desired_access: u32,
-    object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
-) -> NtResult {
-    let oa = object_attributes
-        .capture_oa()?
-        .ok_or(STATUS_INVALID_PARAMETER)?;
+    oa: CapturedObjectAttributes,
+) -> Result<handle::PendingHandle, NtError> {
     if oa.attributes() & OBJ_OPENLINK != 0 {
         return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
@@ -227,10 +200,9 @@ pub(crate) fn open_event(
             protect_from_close: false,
         },
         kernel_handle,
-    );
+    )?;
     drop(held);
-    pending?.publish_to(event_handle)?;
-    Ok(NtSuccess::SUCCESS)
+    Ok(pending)
 }
 
 /// What a wait on a handle to an object with no wait state of its own
@@ -305,27 +277,7 @@ pub(super) fn waited_among(
     held.waitable_dispatcher().map(|header| header.cast())
 }
 
-/// [`ZwWaitForSingleObject`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-zwwaitforsingleobject):
-/// wait, in kernel mode, on the object a handle names, which stays
-/// referenced for the wait. Returns what the wait returns
-/// (`STATUS_SUCCESS`, `STATUS_TIMEOUT`, `STATUS_ALERTED` if alertable),
-/// or why the handle gave no object.
-///
-/// Events, threads and the process can be waited on. A handle to an
-/// object of another type, which Windows would wait on through the
-/// type's default object, stops the system by name: the ledger's
-/// "partial".
-pub(crate) fn wait_for_single_object(
-    rq: &Requestor<'_>,
-    handle: Handle,
-    alertable: u8,
-    timeout: UserIn<'_, i64>,
-) -> NtResult {
-    let timeout_val = timeout.read_opt()?;
-    wait_for_single_object_inner(rq, handle, alertable, timeout_val)
-}
-
-/// Interior implementation of `wait_for_single_object` / `ObWaitForSingleObject`
+/// Interior implementation of `NtWaitForSingleObject` / `ObWaitForSingleObject`
 /// taking an already-captured timeout value.
 pub(super) fn wait_for_single_object_inner(
     rq: &Requestor<'_>,
@@ -372,40 +324,21 @@ pub(crate) fn wait_event_ref(ev: &ObRef<nk_ntabi::ke::KEVENT>) {
     unsafe { wait::wait(Some(ev.as_ptr().cast()), None) };
 }
 
-/// [`NtSetEvent`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-zwsetevent).
-pub(crate) fn set_event(
-    rq: &Requestor<'_>,
-    event_handle: Handle,
-    previous_state: UserOut<'_, i32>,
-) -> NtResult {
+/// Core of `NtSetEvent` / `NtSetEventBoostPriority`: signal the event and
+/// return its previous state.
+pub(super) fn set_event_core(rq: &Requestor<'_>, event_handle: Handle) -> Result<i32, NtError> {
     let held = handle::lookup::<nk_ntabi::ke::KEVENT, object::EventModifyState>(event_handle, rq)?;
-    let prev = signal_event_ref(&held);
-    previous_state.write_opt(prev)?;
-    Ok(NtSuccess::SUCCESS)
+    Ok(signal_event_ref(&held))
 }
 
-/// [`NtResetEvent`](https://learn.microsoft.com/en-us/windows/win32/devnotes/ntresetevent).
-pub(crate) fn reset_event(
-    rq: &Requestor<'_>,
-    event_handle: Handle,
-    previous_state: UserOut<'_, i32>,
-) -> NtResult {
+/// Core of `NtResetEvent`: reset the event and return its previous state.
+pub(super) fn reset_event_core(rq: &Requestor<'_>, event_handle: Handle) -> Result<i32, NtError> {
     let held = handle::lookup::<nk_ntabi::ke::KEVENT, object::EventModifyState>(event_handle, rq)?;
-    let prev = reset_event_ref(&held);
-    previous_state.write_opt(prev)?;
-    Ok(NtSuccess::SUCCESS)
-}
-
-/// `NtSetEventBoostPriority`: set event with priority boost (NK does not apply boosts).
-pub(crate) fn set_event_boost_priority<'s>(
-    rq: &'s Requestor<'s>,
-    event_handle: Handle,
-) -> NtResult {
-    set_event(rq, event_handle, UserOut::null(rq))
+    Ok(reset_event_ref(&held))
 }
 
 /// `NtClearEvent`: reset an event without returning its previous state.
-pub(crate) fn clear_event(rq: &Requestor<'_>, event_handle: Handle) -> NtResult {
+pub(super) fn clear_event(rq: &Requestor<'_>, event_handle: Handle) -> NtResult {
     let held = handle::lookup::<nk_ntabi::ke::KEVENT, object::EventModifyState>(event_handle, rq)?;
     // SAFETY: `held` keeps the `KEVENT` alive.
     unsafe { wait::clear_event_raw(held.as_ptr()) };
@@ -497,72 +430,14 @@ pub(super) fn wait_on_handles(
     NtSuccess::from_status(status)
 }
 
-/// [`NtWaitForMultipleObjects`](https://learn.microsoft.com/en-us/windows/win32/devnotes/ntwaitformultipleobjects).
-/// The count and the kind of wait are judged before the caller's memory
-/// is read, and the caller's memory before any handle is looked up.
-pub(crate) fn wait_for_multiple_objects(
+/// Core of `NtCreateMutant` on already-captured object attributes.
+pub(super) fn create_mutant_core(
     rq: &Requestor<'_>,
-    count: u32,
-    handles: UserInBuf<'_>,
-    wait_type: u32,
-    alertable: u8,
-    timeout: UserIn<'_, i64>,
-) -> NtResult {
-    let (n, all) = wait_shape(count, wait_type)?;
-    let mut raw_handles = [Handle::NULL; MAXIMUM_WAIT_HANDLES];
-    handles.copy_to_slice(nk_pod::as_bytes_slice_mut(&mut raw_handles[..n]))?;
-    let timeout_val = timeout.read_opt()?;
-    wait_on_handles(
-        rq,
-        &raw_handles[..n],
-        all,
-        rq.mode(),
-        alertable != 0,
-        timeout_val,
-    )
-}
-
-/// `NtWaitForMultipleObjects32`: `NtWaitForMultipleObjects` for a caller
-/// whose handles are 32 bits wide, which is all that differs: the array
-/// holds `count` 32-bit values and everything else, the statuses
-/// included, is the same (measured on Windows 10 from a 64-bit process).
-/// Each value is widened with its sign, so the two values that stand for
-/// the caller's process and thread stay what they are, and are refused.
-pub(crate) fn wait_for_multiple_objects32(
-    rq: &Requestor<'_>,
-    count: u32,
-    handles: UserInBuf<'_>,
-    wait_type: u32,
-    alertable: u8,
-    timeout: UserIn<'_, i64>,
-) -> NtResult {
-    let (n, all) = wait_shape(count, wait_type)?;
-    let mut narrow = [0i32; MAXIMUM_WAIT_HANDLES];
-    handles.copy_to_slice(nk_pod::as_bytes_slice_mut(&mut narrow[..n]))?;
-    let timeout_val = timeout.read_opt()?;
-    let mut raw_handles = [Handle::NULL; MAXIMUM_WAIT_HANDLES];
-    for (wide, &narrow) in raw_handles.iter_mut().zip(&narrow[..n]) {
-        *wide = Handle::from_u64(i64::from(narrow).cast_unsigned());
-    }
-    wait_on_handles(
-        rq,
-        &raw_handles[..n],
-        all,
-        rq.mode(),
-        alertable != 0,
-        timeout_val,
-    )
-}
-
-/// [`NtCreateMutant`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntcreatemutant).
-pub(crate) fn create_mutant(
-    rq: &Requestor<'_>,
-    mutant_handle: UserOut<'_, Handle>,
     desired_access: u32,
-    object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
+    oa: Option<CapturedObjectAttributes>,
     initial_owner: u8,
+    publish: impl FnOnce(handle::PendingHandle) -> Result<(), NTSTATUS>,
 ) -> NtResult {
-    let oa = object_attributes.capture_oa()?;
     let (root, name, attributes) = match oa.as_ref() {
         Some(oa) => {
             if oa.attributes() & OBJ_OPENLINK != 0 {
@@ -607,7 +482,7 @@ pub(crate) fn create_mutant(
                         },
                         kernel_handle,
                     )?;
-                    pending.publish_to(mutant_handle)?;
+                    publish(pending)?;
                     return Ok(NtSuccess::OBJECT_NAME_EXISTS);
                 }
                 Err(STATUS_OBJECT_NAME_NOT_FOUND | STATUS_OBJECT_PATH_NOT_FOUND) => {
@@ -715,7 +590,7 @@ pub(crate) fn create_mutant(
         kernel_handle,
     );
     let publish_res = match pending {
-        Ok(pending) => pending.publish_to(mutant_handle),
+        Ok(pending) => publish(pending),
         Err(st) => Err(st),
     };
     if let Err(st) = publish_res {
@@ -738,16 +613,12 @@ pub(crate) fn create_mutant(
     })
 }
 
-/// `NtOpenMutant`: open an existing named `MUTANT_TYPE` object.
-pub(crate) fn open_mutant(
+/// Core of `NtOpenMutant` on already-captured object attributes.
+pub(super) fn open_mutant_core(
     rq: &Requestor<'_>,
-    mutant_handle: UserOut<'_, Handle>,
     desired_access: u32,
-    object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
-) -> NtResult {
-    let oa = object_attributes
-        .capture_oa()?
-        .ok_or(STATUS_INVALID_PARAMETER)?;
+    oa: CapturedObjectAttributes,
+) -> Result<handle::PendingHandle, NtError> {
     let root = oa.root();
     let oa_attrs = oa.attributes();
     let wide = oa.into_name().ok_or(STATUS_OBJECT_NAME_INVALID)?;
@@ -783,36 +654,30 @@ pub(crate) fn open_mutant(
         },
         kernel_handle,
     )?;
-    pending.publish_to(mutant_handle)?;
-    Ok(NtSuccess::SUCCESS)
+    Ok(pending)
 }
 
-/// `NtReleaseMutant`: release a `MUTANT_TYPE` object owned by the calling thread.
-pub(crate) fn release_mutant(
+/// Core of `NtReleaseMutant`: release a `MUTANT_TYPE` object owned by the
+/// calling thread, returning its previous count.
+pub(super) fn release_mutant_core(
     rq: &Requestor<'_>,
     mutant_handle: Handle,
-    previous_count: UserOut<'_, i32>,
-) -> NtResult {
+) -> Result<i32, NtError> {
     let held = handle::lookup::<nk_ntabi::ke::KMUTANT, handle::NoAccess>(mutant_handle, rq)?;
     // SAFETY: `held` is a live `KMUTANT`.
     let prev = unsafe { crate::kcore::mutex::try_release_mutant(held.as_ptr()) }?;
-    previous_count.write_opt(prev)?;
-    Ok(NtSuccess::SUCCESS)
+    Ok(prev)
 }
 
-/// `NtCreateSemaphore`: create a `SEMAPHORE_TYPE` (`KSEMAPHORE`) object.
-pub(crate) fn create_semaphore(
+/// Core of `NtCreateSemaphore` on already-captured object attributes.
+pub(super) fn create_semaphore_core(
     rq: &Requestor<'_>,
-    semaphore_handle: UserOut<'_, Handle>,
     desired_access: u32,
-    object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
+    oa: Option<CapturedObjectAttributes>,
     initial_count: i32,
     maximum_count: i32,
+    publish: impl FnOnce(handle::PendingHandle) -> Result<(), NTSTATUS>,
 ) -> NtResult {
-    if maximum_count <= 0 || initial_count < 0 || initial_count > maximum_count {
-        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
-    }
-    let oa = object_attributes.capture_oa()?;
     let (root, name, attributes) = match oa.as_ref() {
         Some(oa) => {
             if oa.attributes() & OBJ_OPENLINK != 0 {
@@ -857,7 +722,7 @@ pub(crate) fn create_semaphore(
                         },
                         kernel_handle,
                     )?;
-                    pending.publish_to(semaphore_handle)?;
+                    publish(pending)?;
                     return Ok(NtSuccess::OBJECT_NAME_EXISTS);
                 }
                 Err(STATUS_OBJECT_NAME_NOT_FOUND | STATUS_OBJECT_PATH_NOT_FOUND) => {
@@ -935,7 +800,7 @@ pub(crate) fn create_semaphore(
         },
         kernel_handle,
     )?;
-    pending.publish_to(semaphore_handle)?;
+    publish(pending)?;
     final_ob.commit();
     Ok(if existed {
         NtSuccess::OBJECT_NAME_EXISTS
@@ -944,16 +809,12 @@ pub(crate) fn create_semaphore(
     })
 }
 
-/// `NtOpenSemaphore`: open an existing named `SEMAPHORE_TYPE` object.
-pub(crate) fn open_semaphore(
+/// Core of `NtOpenSemaphore` on already-captured object attributes.
+pub(super) fn open_semaphore_core(
     rq: &Requestor<'_>,
-    semaphore_handle: UserOut<'_, Handle>,
     desired_access: u32,
-    object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
-) -> NtResult {
-    let oa = object_attributes
-        .capture_oa()?
-        .ok_or(STATUS_INVALID_PARAMETER)?;
+    oa: CapturedObjectAttributes,
+) -> Result<handle::PendingHandle, NtError> {
     let root = oa.root();
     let oa_attrs = oa.attributes();
     let wide = oa.into_name().ok_or(STATUS_OBJECT_NAME_INVALID)?;
@@ -989,52 +850,43 @@ pub(crate) fn open_semaphore(
         },
         kernel_handle,
     )?;
-    pending.publish_to(semaphore_handle)?;
-    Ok(NtSuccess::SUCCESS)
+    Ok(pending)
 }
 
-/// `NtReleaseSemaphore`: increment a `SEMAPHORE_TYPE` object's count.
-pub(crate) fn release_semaphore(
+/// Core of `NtReleaseSemaphore`: increment a `SEMAPHORE_TYPE` object's count,
+/// returning its previous count.
+pub(super) fn release_semaphore_core(
     rq: &Requestor<'_>,
     semaphore_handle: Handle,
     release_count: i32,
-    previous_count: UserOut<'_, i32>,
-) -> NtResult {
+) -> Result<i32, NtError> {
     let held = handle::lookup::<nk_ntabi::ke::KSEMAPHORE, object::SemaphoreModifyState>(
         semaphore_handle,
         rq,
     )?;
     // SAFETY: `held` is a live `KSEMAPHORE`.
     let prev = unsafe { wait::try_release_semaphore(held.as_ptr(), release_count) }?;
-    previous_count.write_opt(prev)?;
-    Ok(NtSuccess::SUCCESS)
+    Ok(prev)
 }
 
-/// `NtPulseEvent`: signal an event to release waiting threads and immediately
-/// reset it to non-signaled.
-pub(crate) fn pulse_event(
-    rq: &Requestor<'_>,
-    event_handle: Handle,
-    previous_state: UserOut<'_, i32>,
-) -> NtResult {
+/// Core of `NtPulseEvent`: signal and immediately reset an event, returning its
+/// previous state.
+pub(super) fn pulse_event_core(rq: &Requestor<'_>, event_handle: Handle) -> Result<i32, NtError> {
     let held = handle::lookup::<nk_ntabi::ke::KEVENT, object::EventModifyState>(event_handle, rq)?;
     let prev = signal_event_ref(&held);
     reset_event_ref(&held);
-    previous_state.write_opt(prev)?;
-    Ok(NtSuccess::SUCCESS)
+    Ok(prev)
 }
 
-/// `NtSignalAndWaitForSingleObject`: signal `signal_handle` (event, semaphore,
-/// or mutant) and wait on `wait_handle`.
-pub(crate) fn signal_and_wait_for_single_object(
+/// Core of `NtSignalAndWaitForSingleObject` on an already-captured timeout.
+pub(super) fn signal_and_wait_for_single_object_core(
     rq: &Requestor<'_>,
     signal_handle: Handle,
     wait_handle: Handle,
     alertable: u8,
-    timeout: UserIn<'_, i64>,
+    timeout_val: Option<i64>,
 ) -> NtResult {
     const SEMAPHORE_MODIFY_STATE: u32 = 0x0002;
-    let timeout_val = timeout.read_opt()?;
     let (sig, info) = handle::reference_for(signal_handle.as_u64(), None, 0, rq)?;
     enum SignalKind {
         Event,
@@ -1088,37 +940,27 @@ pub(crate) fn signal_and_wait_for_single_object(
     })
 }
 
-/// `NtQueryMutant`: query `MutantBasicInformation` (class 0).
-pub(crate) fn query_mutant(
+/// Wire layout of `MUTANT_BASIC_INFORMATION`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(super) struct MutantBasicInformation {
+    pub(super) current_count: i32,
+    pub(super) owned_by_caller: u8,
+    pub(super) abandoned_state: u8,
+    pub(super) _pad: [u8; 2],
+}
+crate::impl_pod_struct!(MutantBasicInformation {
+    current_count: i32,
+    owned_by_caller: u8,
+    abandoned_state: u8,
+    _pad: [u8; 2],
+});
+
+/// Core of `NtQueryMutant`: snapshot `MutantBasicInformation` for `mutant_handle`.
+pub(super) fn query_mutant_core(
     rq: &Requestor<'_>,
     mutant_handle: Handle,
-    info_class: u32,
-    mut info: UserOutBuf<'_>,
-    info_len: u32,
-    return_len: UserOut<'_, u32>,
-) -> NtResult {
-    if info_class != 0 {
-        return Err(nk_ntabi::nt_err!(STATUS_INVALID_INFO_CLASS));
-    }
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct MutantBasicInformation {
-        current_count: i32,
-        owned_by_caller: u8,
-        abandoned_state: u8,
-        _pad: [u8; 2],
-    }
-    crate::impl_pod_struct!(MutantBasicInformation {
-        current_count: i32,
-        owned_by_caller: u8,
-        abandoned_state: u8,
-        _pad: [u8; 2],
-    });
-    let needed = u32::try_from(size_of::<MutantBasicInformation>()).unwrap_or(u32::MAX);
-    if info_len < needed {
-        return_len.write_opt(needed).ok();
-        return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
-    }
+) -> Result<MutantBasicInformation, NtError> {
     let held =
         handle::lookup::<nk_ntabi::ke::KMUTANT, object::MutantQueryState>(mutant_handle, rq)?;
     let cur = crate::kcore::thread::CurrentThread::current()
@@ -1138,35 +980,20 @@ pub(crate) fn query_mutant(
     // SAFETY: `held` is a live `KMUTANT` and `ObjectLock` is held.
     let abandoned = unsafe { (*m).MutantFlags } & 1;
     drop(lock);
-    let out = MutantBasicInformation {
+    Ok(MutantBasicInformation {
         current_count: count,
         owned_by_caller: owned,
         abandoned_state: abandoned,
         _pad: [0; 2],
-    };
-    info.write(out)?;
-    return_len.write_opt(needed)?;
-    Ok(NtSuccess::SUCCESS)
+    })
 }
 
-/// `NtQueryEvent` (slot 86, 5 args / 1 stack): return `EVENT_BASIC_INFORMATION`
-/// (`EventType: u32`, `EventState: i32`).
-pub(crate) fn query_event(
+/// Core of `NtQueryEvent`: read `EVENT_BASIC_INFORMATION` (`EventType`, `EventState`).
+pub(super) fn query_event_core(
     rq: &Requestor<'_>,
     event_handle: Handle,
-    event_information_class: u32,
-    mut event_information: UserOutBuf<'_>,
-    event_information_length: u32,
-    return_length: UserOut<'_, u32>,
-) -> NtResult {
-    if event_information_class != 0 {
-        return Err(nk_ntabi::nt_err!(STATUS_INVALID_INFO_CLASS));
-    }
+) -> Result<[u8; 8], NtError> {
     let held = handle::lookup::<nk_ntabi::ke::KEVENT, object::EventQueryState>(event_handle, rq)?;
-    return_length.write_opt(8u32).ok();
-    if event_information_length < 8 {
-        return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
-    }
     let hdr = held.as_ptr().cast::<nk_ntabi::ke::DISPATCHER_HEADER>();
     // SAFETY: `held` is a live `KEVENT` whose first field is `DISPATCHER_HEADER`.
     let hdr_type = unsafe { (*hdr).Type.load(core::sync::atomic::Ordering::Relaxed) };
@@ -1176,8 +1003,7 @@ pub(crate) fn query_event(
     let mut out = [0u8; 8];
     out[0..4].copy_from_slice(&ev_type.to_le_bytes());
     out[4..8].copy_from_slice(&ev_state.to_le_bytes());
-    event_information.copy_from_slice(&out)?;
-    Ok(NtSuccess::SUCCESS)
+    Ok(out)
 }
 
 /// Shared safe implementation of [`IoCreateNotificationEvent`] (`event_type == 0`)
@@ -1292,6 +1118,7 @@ pub(crate) unsafe extern "C" fn IoCreateSynchronizationEvent(
 mod embedded_tests {
     use super::*;
     use crate::syscall::zw::{ZwCreateEvent, ZwOpenEvent, ZwWaitForSingleObject};
+    use nk_ntabi::ob::OBJECT_ATTRIBUTES;
 
     /// Events made and waited on through handles, as a driver does it, and
     /// the other things a handle can be waited on for. Returns the waits

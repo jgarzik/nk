@@ -18,26 +18,21 @@
 
 use super::handle;
 use super::object;
-use crate::syscall::capture::{BoundarySpec, Requestor, UserCounted, UserIn, UserOut};
+use crate::syscall::capture::{CapturedObjectAttributes, Requestor};
 use alloc::vec::Vec;
 use nk_ntabi::ob::{
     Handle, OBJ_EXCLUSIVE, OBJ_FORCE_ACCESS_CHECK, OBJ_INHERIT, OBJ_OPENLINK, OBJ_PERMANENT,
-    OBJECT_ATTRIBUTES,
 };
 use nk_ntabi::status::*;
 use nk_object::boundary::{self, Kind};
 use nk_object::handles::Attributes;
 
-/// The caller's boundary descriptor, read once and checked: its key,
-/// which is what names the namespace. With `holder`, the caller must
-/// also hold every SID in it and stand no lower than its integrity
-/// label, as Windows asks of whoever makes a namespace and of nobody
-/// who opens one: `STATUS_ACCESS_DENIED` otherwise.
-fn key(descriptor: UserCounted<'_, BoundarySpec>, holder: bool) -> Result<Vec<u8>, NTSTATUS> {
-    let bytes = descriptor
-        .capture_descriptor()?
-        .ok_or(STATUS_ACCESS_VIOLATION)?;
-    let parsed = boundary::parse(&bytes).map_err(|error| match error {
+/// Parse a captured boundary descriptor into its canonical namespace key.
+/// With `holder`, the caller must also hold every SID in it and stand no
+/// lower than its integrity label, as Windows asks of whoever makes a
+/// namespace and of nobody who opens one: `STATUS_ACCESS_DENIED` otherwise.
+fn key(bytes: &[u8], holder: bool) -> Result<Vec<u8>, NTSTATUS> {
+    let parsed = boundary::parse(bytes).map_err(|error| match error {
         boundary::Error::Invalid => STATUS_INVALID_PARAMETER,
         boundary::Error::DuplicateName => STATUS_DUPLICATE_NAME,
         boundary::Error::DuplicateLabel => STATUS_DUPLICATE_OBJECTID,
@@ -63,23 +58,15 @@ fn key(descriptor: UserCounted<'_, BoundarySpec>, holder: bool) -> Result<Vec<u8
     Ok(key)
 }
 
-/// `NtCreatePrivateNamespace`
-/// ([`CreatePrivateNamespaceW`](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-createprivatenamespacew)
-/// is its caller): make a directory with no name and make
-/// `boundary_descriptor` its boundary. The attributes may give the
-/// directory a security descriptor and the handle its attributes; a name
-/// or a root directory in them is `STATUS_OBJECT_NAME_INVALID`. A
-/// boundary that names a namespace already is
-/// `STATUS_OBJECT_NAME_COLLISION`, whatever `OBJ_OPENIF` says.
-pub(crate) fn create_private_namespace(
+/// Core of `NtCreatePrivateNamespace` on already-captured object attributes
+/// and boundary descriptor bytes.
+pub(super) fn create_private_namespace_core(
     rq: &Requestor<'_>,
-    namespace_handle: UserOut<'_, Handle>,
     desired_access: u32,
-    object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
-    boundary_descriptor: UserCounted<'_, BoundarySpec>,
-) -> NtResult {
-    let oa = object_attributes.capture_oa()?;
-    let key = key(boundary_descriptor, rq.is_user())?;
+    oa: Option<CapturedObjectAttributes>,
+    descriptor_bytes: &[u8],
+) -> Result<handle::PendingHandle, NtError> {
+    let key = key(descriptor_bytes, rq.is_user())?;
     let attributes = oa.as_ref().map_or(0, |oa| oa.attributes());
     if let Some(oa) = oa.as_ref() {
         if oa.name().is_some_and(|name| !name.is_empty()) || !oa.root().is_null() {
@@ -121,26 +108,18 @@ pub(crate) fn create_private_namespace(
         handle::is_kernel_handle_open(rq, attributes),
     )?;
     super::register_private(key, &directory)?;
-    pending.publish_to(namespace_handle)?;
-    Ok(NtSuccess::SUCCESS)
+    Ok(pending)
 }
 
-/// `NtOpenPrivateNamespace`
-/// ([`OpenPrivateNamespaceW`](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-openprivatenamespacew)
-/// is its caller): a handle to the directory of the namespace that
-/// `boundary_descriptor` names, with the access the directory's security
-/// descriptor allows the caller. `STATUS_OBJECT_PATH_NOT_FOUND` if it
-/// names none. Of the attributes only the handle's matter: a name in
-/// them is ignored, as Windows ignores it.
-pub(crate) fn open_private_namespace(
+/// Core of `NtOpenPrivateNamespace` on already-captured object attributes
+/// and boundary descriptor bytes.
+pub(super) fn open_private_namespace_core(
     rq: &Requestor<'_>,
-    namespace_handle: UserOut<'_, Handle>,
     desired_access: u32,
-    object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
-    boundary_descriptor: UserCounted<'_, BoundarySpec>,
-) -> NtResult {
-    let oa = object_attributes.capture_oa()?;
-    let key = key(boundary_descriptor, false)?;
+    oa: Option<CapturedObjectAttributes>,
+    descriptor_bytes: &[u8],
+) -> Result<handle::PendingHandle, NtError> {
+    let key = key(descriptor_bytes, false)?;
     let attributes = oa.as_ref().map_or(0, |oa| oa.attributes());
     let directory = super::find_private(&key).ok_or(STATUS_OBJECT_PATH_NOT_FOUND)?;
     let granted = super::check_access_typed(
@@ -158,8 +137,7 @@ pub(crate) fn open_private_namespace(
         },
         handle::is_kernel_handle_open(rq, attributes),
     )?;
-    pending.publish_to(namespace_handle)?;
-    Ok(NtSuccess::SUCCESS)
+    Ok(pending)
 }
 
 /// `NtDeletePrivateNamespace`

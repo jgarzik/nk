@@ -29,6 +29,7 @@ pub(crate) mod handle;
 pub(crate) mod object;
 pub(crate) mod private;
 pub(crate) mod security;
+pub(crate) mod syscalls;
 
 use crate::executive::pushlock::PushLock;
 use alloc::vec::Vec;

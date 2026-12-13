@@ -1418,6 +1418,28 @@ impl<'s, T: IntoBytes> UserOut<'s, T> {
     }
 }
 
+impl crate::object::handle::PendingHandle {
+    /// Copy the reserved handle value out to `out` FIRST, and only publish the
+    /// handle into the table after copy-out succeeds. If `out.write` fails,
+    /// `self` drops and cancels the reservation without ever publishing a handle.
+    #[inline]
+    pub(crate) fn publish_to(self, out: UserOut<'_, nk_ntabi::ob::Handle>) -> Result<(), NTSTATUS> {
+        let handle = self.handle();
+        out.write(handle).and_then(|()| self.publish().map(|_| ()))
+    }
+
+    /// As [`Self::publish_to`], allowing a null optional `out` pointer.
+    #[inline]
+    pub(crate) fn publish_to_opt(
+        self,
+        out: UserOut<'_, nk_ntabi::ob::Handle>,
+    ) -> Result<(), NTSTATUS> {
+        let handle = self.handle();
+        out.write_opt(handle)
+            .and_then(|()| self.publish().map(|_| ()))
+    }
+}
+
 impl<'s> UserOut<'s, IO_STATUS_BLOCK> {
     /// Fault-protected write of `IO_STATUS_BLOCK`, zeroing its 4-byte inter-field padding.
     #[inline]

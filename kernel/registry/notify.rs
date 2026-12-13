@@ -19,9 +19,7 @@ use crate::kcore::seh::{DriverCall, DriverFn, Guard};
 use crate::kcore::{Rank, SpinLock};
 use crate::memory::pool::{self, PoolArc};
 use crate::object::{handle, object};
-use crate::syscall::capture::{
-    DeferredUserOut, KernelOnlyPtr, Requestor, UserOut, UserOutBuf, UserVa,
-};
+use crate::syscall::capture::{DeferredUserOut, Requestor, UserVa};
 use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicI32, Ordering};
@@ -29,7 +27,7 @@ use nk_ntabi::io::IO_STATUS_BLOCK;
 use nk_ntabi::ke::KEVENT;
 use nk_ntabi::ob::Handle;
 use nk_ntabi::status::{
-    NTSTATUS, NtResult, NtSuccess, STATUS_ACCESS_VIOLATION, STATUS_INSUFFICIENT_RESOURCES,
+    NTSTATUS, NtError, NtResult, NtSuccess, STATUS_INSUFFICIENT_RESOURCES,
     STATUS_INVALID_PARAMETER, STATUS_KEY_DELETED, STATUS_NOTIFY_CLEANUP, STATUS_NOTIFY_ENUM_DIR,
     STATUS_PENDING,
 };
@@ -292,30 +290,21 @@ pub(crate) unsafe extern "C" fn CmUnregisterMachineHiveLoadedNotification(handle
 ///
 /// The changes seen are those made through `ZwSetValueKey`,
 /// `ZwDeleteValueKey` (last set), `ZwCreateKey` and `ZwDeleteKey` (a
-/// name, at the key above) and by NK itself. No buffer of changes is
-/// filled, as Windows fills none.
-///
-/// | Refusal | Status |
-/// | --- | --- |
-/// | a filter of no change, or of unknown ones | `STATUS_INVALID_PARAMETER` |
-/// | a handle that is not a key's, or an event handle that is not an event's | what the handle look-up says |
-/// | no memory | `STATUS_INSUFFICIENT_RESOURCES` |
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn notify_change_key(
+/// Validated handle/filter inputs for `NtNotifyChangeKey`.
+pub(super) struct PreparedNotify {
+    held: super::Held,
+    event: Option<object::ObRef<KEVENT>>,
+    filter: u32,
+}
+
+/// Validate `key_handle`, `filter`, and optional `event` before preparing the
+/// caller's `IO_STATUS_BLOCK`.
+pub(super) fn prepare_notify(
     rq: &Requestor<'_>,
     key_handle: Handle,
     event: Handle,
-    work_item: KernelOnlyPtr<nk_ntabi::ex::WORK_QUEUE_ITEM>,
-    queue: UserVa,
-    status_block: UserOut<'_, IO_STATUS_BLOCK>,
     filter: u32,
-    watch_tree: u8,
-    buffer: UserOutBuf<'_>,
-    _buffer_size: u32,
-    asynchronous: u8,
-) -> NtResult {
-    buffer.ignore("NtNotifyChangeKey ignores the legacy buffer parameter per WDK");
-    // Held to the end of the call: longer than any lock.
+) -> Result<PreparedNotify, NtError> {
     let held = key_of::<super::KeyNotify>(rq, key_handle)?;
     if !notify::filter_is_legal(filter) {
         return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
@@ -329,87 +318,83 @@ pub(crate) fn notify_change_key(
             .into_inner();
         Some(ev)
     };
-    // Validate UserMode `IoStatusBlock` up front so invalid/null pointers fail
-    // with `STATUS_ACCESS_VIOLATION` before blocking or registering a watch.
-    enum NotifyIosb<'a> {
-        User(DeferredUserOut<IO_STATUS_BLOCK>),
-        Kernel(UserOut<'a, IO_STATUS_BLOCK>),
+    Ok(PreparedNotify {
+        held,
+        event,
+        filter,
+    })
+}
+
+/// Run a synchronous `NtNotifyChangeKey` wait, returning the completed
+/// `IO_STATUS_BLOCK` for the syscall adapter to write back.
+pub(super) fn run_notify_sync(
+    rq: &Requestor<'_>,
+    prepared: PreparedNotify,
+    watch_tree: bool,
+) -> Result<IO_STATUS_BLOCK, NtError> {
+    let PreparedNotify {
+        held,
+        event,
+        filter,
+    } = prepared;
+    let sync = SyncNotify::try_new()?;
+    if let Some(ref ev) = event {
+        crate::object::event::reset_event_ref(ev);
     }
-    let iosb_target = if rq.is_user() {
-        if status_block.is_null() {
-            return Err(nk_ntabi::nt_err!(STATUS_ACCESS_VIOLATION));
-        }
-        let deferred = crate::process::process::CurrentProcess::get()
-            .and_then(|cp| status_block.defer(&cp))
-            .ok_or(STATUS_ACCESS_VIOLATION)?;
-        NotifyIosb::User(deferred)
-    } else {
-        NotifyIosb::Kernel(status_block)
+    let watch = Watch {
+        key: held.key().index(),
+        owner: held.owner_id(),
+        filter,
+        subtree: watch_tree,
+        what: Telling {
+            status_block: None,
+            event,
+            work_item: 0,
+            queue: 0,
+            sync: Some(sync.clone()),
+        },
     };
-    if asynchronous == 0 {
-        let sync = SyncNotify::try_new()?;
-        if let Some(ref ev) = event {
-            crate::object::event::reset_event_ref(ev);
-        }
-        let watch = Watch {
-            key: held.key().index(),
-            owner: held.owner_id(),
-            filter,
-            subtree: watch_tree != 0,
-            what: Telling {
-                status_block: None,
-                event,
-                work_item: 0,
-                queue: 0,
-                sync: Some(sync.clone()),
-            },
-        };
-        register_watch(held.key(), watch)?;
-        let wait_st = sync.ev.as_ref().wait_as(None, rq.mode(), false);
-        let final_status = sync.status.load(Ordering::Acquire);
-        let final_status = if final_status == STATUS_PENDING {
-            // Early wakeup (e.g. thread termination): unlink our watch so it
-            // does not leak in `WATCHES` holding `ObRef<KEVENT>`.
-            let orphaned = WATCHES.lock().remove_first(|w| {
-                w.what
-                    .sync
-                    .as_ref()
-                    .is_some_and(|s| PoolArc::ptr_eq(s, &sync))
-            });
-            drop(orphaned);
-            let after = sync.status.load(Ordering::Acquire);
-            if after == STATUS_PENDING && wait_st != 0 {
-                wait_st as NTSTATUS
-            } else {
-                after
-            }
+    register_watch(held.key(), watch)?;
+    let wait_st = sync.ev.as_ref().wait_as(None, rq.mode(), false);
+    let final_status = sync.status.load(Ordering::Acquire);
+    let final_status = if final_status == STATUS_PENDING {
+        // Early wakeup (e.g. thread termination): unlink our watch so it
+        // does not leak in `WATCHES` holding `ObRef<KEVENT>`.
+        let orphaned = WATCHES.lock().remove_first(|w| {
+            w.what
+                .sync
+                .as_ref()
+                .is_some_and(|s| PoolArc::ptr_eq(s, &sync))
+        });
+        drop(orphaned);
+        let after = sync.status.load(Ordering::Acquire);
+        if after == STATUS_PENDING && wait_st != 0 {
+            wait_st as NTSTATUS
         } else {
-            final_status
-        };
-        let iosb = IO_STATUS_BLOCK {
-            Status: final_status,
-            Information: 0,
-        };
-        match iosb_target {
-            NotifyIosb::User(deferred) => deferred.complete_iosb(iosb)?,
-            NotifyIosb::Kernel(sb) if !sb.is_null() => sb.write_iosb(iosb)?,
-            NotifyIosb::Kernel(_) => {}
+            after
         }
-        return NtSuccess::from_status(final_status);
-    }
-    let user_iosb = match iosb_target {
-        NotifyIosb::User(deferred) => Some(deferred),
-        NotifyIosb::Kernel(_) => None,
+    } else {
+        final_status
     };
-    // On Windows (`CM_ASYNC_KERNEL_POST_BLOCK` / `PostAsyncKernel`),
-    // asynchronous kernel-mode `ZwNotifyChangeKey` never stores or
-    // asynchronously writes `IoStatusBlock` — callers such as `ntfs.sys`
-    // pass a stack-local `IO_STATUS_BLOCK` and return on `STATUS_PENDING`.
-    // Conversely, user-mode async callers pass an APC routine rather than a
-    // kernel `WORK_QUEUE_ITEM`.
-    let async_work_item = work_item
-        .as_kernel_ptr()
-        .map_or(0, |p| p.expose_provenance());
+    Ok(IO_STATUS_BLOCK {
+        Status: final_status,
+        Information: 0,
+    })
+}
+
+/// Register an asynchronous `NtNotifyChangeKey` watch.
+pub(super) fn run_notify_async(
+    prepared: PreparedNotify,
+    watch_tree: bool,
+    async_work_item: usize,
+    queue: UserVa,
+    user_iosb: Option<DeferredUserOut<IO_STATUS_BLOCK>>,
+) -> NtResult {
+    let PreparedNotify {
+        held,
+        event,
+        filter,
+    } = prepared;
     let queue_u32 = if async_work_item != 0 {
         // Validate `WORK_QUEUE_TYPE` up front so an invalid queue fails cleanly
         // here rather than bugchecking later on an unrelated mutating thread.
@@ -427,7 +412,7 @@ pub(crate) fn notify_change_key(
         key: held.key().index(),
         owner: held.owner_id(),
         filter,
-        subtree: watch_tree != 0,
+        subtree: watch_tree,
         what: Telling {
             status_block: user_iosb,
             event,

@@ -1006,27 +1006,6 @@ impl PendingHandle {
         self.publish_after(|| {})
     }
 
-    /// Copy the reserved handle value out to `out` FIRST, and only publish the
-    /// handle into the table after copy-out succeeds. If `out.write` fails,
-    /// `self` drops and cancels the reservation without ever publishing a handle.
-    pub(crate) fn publish_to(
-        self,
-        out: crate::syscall::capture::UserOut<'_, nk_ntabi::ob::Handle>,
-    ) -> Result<(), NTSTATUS> {
-        let handle = self.handle();
-        out.write(handle).and_then(|()| self.publish().map(|_| ()))
-    }
-
-    /// As [`Self::publish_to`], allowing a null optional `out` pointer.
-    pub(crate) fn publish_to_opt(
-        self,
-        out: crate::syscall::capture::UserOut<'_, nk_ntabi::ob::Handle>,
-    ) -> Result<(), NTSTATUS> {
-        let handle = self.handle();
-        out.write_opt(handle)
-            .and_then(|()| self.publish().map(|_| ()))
-    }
-
     /// Atomically publish a pair of reserved handles belonging to the current
     /// process and/or the kernel table so either both become live or neither
     /// does (dropping both cancels any unpublished slots cleanly).

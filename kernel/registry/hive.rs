@@ -16,18 +16,18 @@ use crate::io::file::{IoError, KernelFile, OpenRequest};
 use crate::kcore::seh;
 use crate::memory::pool::PoolArc;
 use crate::object::{handle, object};
-use crate::syscall::capture::{CapturedObjectAttributes, Requestor, Unsupported, UserIn, UserOut};
+use crate::syscall::capture::{CapturedObjectAttributes, Requestor};
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::cell::{Cell, RefCell};
 use core::sync::atomic::{AtomicU64, Ordering};
-use nk_ntabi::ob::{Handle, OBJECT_ATTRIBUTES};
+use nk_ntabi::ob::Handle;
 use nk_ntabi::status::*;
 use nk_registry::log::{self, LogError, LogSlot};
 use nk_registry::regf::{BASE_BLOCK, Regf, checksum};
 use nk_registry::save::{self, SaveError};
 use nk_registry::{ImportError, KeyId};
-use nk_security::token::{SE_BACKUP_PRIVILEGE, SE_RESTORE_PRIVILEGE, SE_TCB_PRIVILEGE};
+use nk_security::token::{SE_BACKUP_PRIVILEGE, SE_TCB_PRIVILEGE};
 
 const TAG_HIVE_IMAGE: u32 = u32::from_le_bytes(*b"CmHv");
 
@@ -435,16 +435,6 @@ fn resolve_captured_oa_path(
         let with_sep = try_concat_str(&prefix, "\\")?;
         try_concat_str(&with_sep, &rel_str)
     }
-}
-
-/// Resolve an `OBJECT_ATTRIBUTES` into a full NT path string (supporting
-/// `RootDirectory` via `ob::query_name`).
-fn resolve_oa_path(
-    rq: &Requestor<'_>,
-    oa_in: UserIn<'_, OBJECT_ATTRIBUTES>,
-) -> Result<String, NTSTATUS> {
-    let oa = oa_in.capture_oa()?.ok_or(STATUS_INVALID_PARAMETER)?;
-    resolve_captured_oa_path(rq, &oa)
 }
 
 /// Strip `\REGISTRY\` (case-insensitive) prefix from an NT registry key path to
@@ -1044,51 +1034,32 @@ pub(crate) fn save_key_ex(
     Ok(NtSuccess::SUCCESS)
 }
 
-/// `NtLoadKey`: load a REGF hive from `source_file` onto `target_key`.
-pub(crate) fn load_key(
+/// Core of `NtLoadKey` / `NtLoadKey2` on already-captured object attributes.
+pub(super) fn load_key2_captured(
     rq: &Requestor<'_>,
-    target_key: UserIn<'_, OBJECT_ATTRIBUTES>,
-    source_file: UserIn<'_, OBJECT_ATTRIBUTES>,
+    target_oa: &CapturedObjectAttributes,
+    source_oa: &CapturedObjectAttributes,
 ) -> NtResult {
-    load_key2(rq, target_key, source_file, 0)
-}
-
-/// `NtLoadKey2`: load a REGF hive from `source_file` onto `target_key`.
-pub(crate) fn load_key2(
-    rq: &Requestor<'_>,
-    target_key: UserIn<'_, OBJECT_ATTRIBUTES>,
-    source_file: UserIn<'_, OBJECT_ATTRIBUTES>,
-    _flags: u32,
-) -> NtResult {
-    rq.require_privilege(SE_RESTORE_PRIVILEGE)?;
-    let reg_path = resolve_oa_path(rq, target_key)?;
-    let file_path = resolve_oa_path(rq, source_file)?;
+    let reg_path = resolve_captured_oa_path(rq, target_oa)?;
+    let file_path = resolve_captured_oa_path(rq, source_oa)?;
     seh::drop_on_unwind((reg_path, file_path), |(reg_path, file_path)| {
         load_hive_internal(reg_path, file_path, Some(rq))
     })?;
     Ok(NtSuccess::SUCCESS)
 }
 
-/// `NtLoadKeyEx`: load a REGF hive and optionally return a root handle.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn load_key_ex(
+/// Core of `NtLoadKeyEx` / `NtLoadKey3` on already-captured object attributes.
+/// Returns `Some(PendingHandle)` when `open_root` is true so the caller can
+/// publish it to `root_handle`.
+pub(super) fn load_key_ex_captured(
     rq: &Requestor<'_>,
-    target_key: UserIn<'_, OBJECT_ATTRIBUTES>,
-    source_file: UserIn<'_, OBJECT_ATTRIBUTES>,
-    _flags: u32,
-    _trust_class_key: Handle,
-    _event: Handle,
+    target_oa: CapturedObjectAttributes,
+    source_oa: &CapturedObjectAttributes,
     desired_access: u32,
-    root_handle: UserOut<'_, Handle>,
-    io_status: Unsupported,
-) -> NtResult {
-    io_status.reject_if_present()?;
-    rq.require_privilege(SE_RESTORE_PRIVILEGE)?;
-    // Capture `target_key` once and reuse the snapshot for both mount resolution
-    // and optional root handle opening (avoiding double-fetch).
-    let target_oa = target_key.capture_oa()?.ok_or(STATUS_INVALID_PARAMETER)?;
+    open_root: bool,
+) -> Result<Option<handle::PendingHandle>, NtError> {
     let reg_path = resolve_captured_oa_path(rq, &target_oa)?;
-    let file_path = resolve_oa_path(rq, source_file)?;
+    let file_path = resolve_captured_oa_path(rq, source_oa)?;
     let target_oa = seh::drop_on_unwind(
         (Cell::new(Some(target_oa)), reg_path, file_path),
         |(oa_cell, reg_path, file_path)| {
@@ -1096,59 +1067,20 @@ pub(crate) fn load_key_ex(
             oa_cell.take().ok_or(STATUS_INVALID_PARAMETER)
         },
     )?;
-    if !root_handle.is_null() {
-        return super::open_key_captured(rq, root_handle, desired_access, target_oa, 0);
+    if open_root {
+        let pending = super::open_key_core(rq, target_oa, desired_access, 0)?;
+        return Ok(Some(pending));
     }
-    Ok(NtSuccess::SUCCESS)
+    Ok(None)
 }
 
-/// `NtLoadKey3`: extended `NtLoadKeyEx`.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn load_key3(
+/// Core of `NtUnloadKey` / `NtUnloadKey2` on already-captured `target_key`.
+pub(super) fn unload_key2_captured(
     rq: &Requestor<'_>,
-    target_key: UserIn<'_, OBJECT_ATTRIBUTES>,
-    source_file: UserIn<'_, OBJECT_ATTRIBUTES>,
-    flags: u32,
-    load_parameters: Unsupported,
-    load_parameter_count: u32,
-    desired_access: u32,
-    root_handle: UserOut<'_, Handle>,
-    _reserved: u32,
-) -> NtResult {
-    if load_parameter_count != 0 {
-        load_parameters.reject_if_present()?;
-        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
-    }
-    load_key_ex(
-        rq,
-        target_key,
-        source_file,
-        flags,
-        Handle::NULL,
-        Handle::NULL,
-        desired_access,
-        root_handle,
-        Unsupported::absent(),
-    )
-}
-
-/// `NtUnloadKey`: flush and unload a mounted hive subtree.
-pub(crate) fn unload_key(
-    rq: &Requestor<'_>,
-    target_key: UserIn<'_, OBJECT_ATTRIBUTES>,
-) -> NtResult {
-    unload_key2(rq, target_key, 0)
-}
-
-/// `NtUnloadKey2`: flush and unload a mounted hive subtree (`REG_FORCE_UNLOAD`
-/// forces unload even with open handles).
-pub(crate) fn unload_key2(
-    rq: &Requestor<'_>,
-    target_key: UserIn<'_, OBJECT_ATTRIBUTES>,
+    target_oa: &CapturedObjectAttributes,
     flags: u32,
 ) -> NtResult {
-    rq.require_privilege(SE_RESTORE_PRIVILEGE)?;
-    let reg_path = resolve_oa_path(rq, target_key)?;
+    let reg_path = resolve_captured_oa_path(rq, target_oa)?;
     let rel_wide = try_wide(strip_registry_root(&reg_path)?)?;
     drop(reg_path);
 
@@ -1217,22 +1149,29 @@ pub(crate) fn unload_key2(
     })
 }
 
-/// `NtUnloadKeyEx`: unload a mounted hive subtree and optionally signal `event`.
-pub(crate) fn unload_key_ex(
+/// Look up the optional event handle for `NtUnloadKeyEx`.
+pub(super) fn lookup_unload_event(
     rq: &Requestor<'_>,
-    target_key: UserIn<'_, OBJECT_ATTRIBUTES>,
     event: Handle,
-) -> NtResult {
-    let ev = if event.is_null() {
-        None
+) -> Result<Option<object::ObRef<nk_ntabi::ke::KEVENT>>, NtError> {
+    if event.is_null() {
+        Ok(None)
     } else {
-        Some(
+        Ok(Some(
             handle::lookup::<nk_ntabi::ke::KEVENT, object::EventModifyState>(event, rq)?
                 .into_inner(),
-        )
-    };
+        ))
+    }
+}
+
+/// Core of `NtUnloadKeyEx` on an already-looked-up event and captured `target_key`.
+pub(super) fn unload_key_ex_captured(
+    rq: &Requestor<'_>,
+    target_oa: &CapturedObjectAttributes,
+    ev: Option<object::ObRef<nk_ntabi::ke::KEVENT>>,
+) -> NtResult {
     seh::drop_on_unwind(ev, |ev| {
-        let st = unload_key2(rq, target_key, 0)?;
+        let st = unload_key2_captured(rq, target_oa, 0)?;
         if let Some(ev) = ev {
             crate::object::event::signal_event_ref(ev);
         }

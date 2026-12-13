@@ -2175,7 +2175,7 @@ pub(crate) unsafe extern "C" fn ObDuplicateObject(
             source_process,
             source_handle,
             target_process,
-            None,
+            |pending| pending.publish().map(Some),
             desired_access,
             handle_attributes,
             options,

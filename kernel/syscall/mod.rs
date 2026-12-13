@@ -808,7 +808,7 @@ macro_rules! register_services {
 
 register_services! {
     // Registry (`kernel/cm`)
-    typed Implemented, NtCreateKey => crate::registry::create_key, ZwCreateKey(
+    typed Implemented, NtCreateKey => crate::registry::syscalls::create_key, ZwCreateKey(
         key_handle: UserOut<'_, Handle>,
         desired_access: u32,
         attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
@@ -817,25 +817,25 @@ register_services! {
         create_options: u32,
         disposition: UserOut<'_, u32>,
     );
-    safe Implemented, NtDeleteKey => crate::registry::delete_key, ZwDeleteKey(
+    safe Implemented, NtDeleteKey => crate::registry::syscalls::delete_key, ZwDeleteKey(
         key_handle: Handle,
     );
-    safe Implemented, NtFlushKey => crate::registry::hive::flush_key, ZwFlushKey(
+    safe Implemented, NtFlushKey => crate::registry::syscalls::flush_key, ZwFlushKey(
         key_handle: Handle,
     );
-    safe Implemented, NtInitializeRegistry => crate::registry::hive::initialize_registry, ZwInitializeRegistry(
+    safe Implemented, NtInitializeRegistry => crate::registry::syscalls::initialize_registry, ZwInitializeRegistry(
         boot_condition: u16,
     );
-    typed Implemented, NtLoadKey => crate::registry::hive::load_key, ZwLoadKey(
+    typed Implemented, NtLoadKey => crate::registry::syscalls::load_key, ZwLoadKey(
         target_key: UserIn<'_, OBJECT_ATTRIBUTES>,
         source_file: UserIn<'_, OBJECT_ATTRIBUTES>,
     );
-    typed Implemented, NtLoadKey2 => crate::registry::hive::load_key2, ZwLoadKey2(
+    typed Implemented, NtLoadKey2 => crate::registry::syscalls::load_key2, ZwLoadKey2(
         target_key: UserIn<'_, OBJECT_ATTRIBUTES>,
         source_file: UserIn<'_, OBJECT_ATTRIBUTES>,
         flags: u32,
     );
-    typed Implemented, NtLoadKeyEx => crate::registry::hive::load_key_ex, ZwLoadKeyEx(
+    typed Implemented, NtLoadKeyEx => crate::registry::syscalls::load_key_ex, ZwLoadKeyEx(
         target_key: UserIn<'_, OBJECT_ATTRIBUTES>,
         source_file: UserIn<'_, OBJECT_ATTRIBUTES>,
         flags: u32,
@@ -845,7 +845,7 @@ register_services! {
         root_handle: UserOut<'_, Handle>,
         io_status: Unsupported,
     );
-    typed Implemented, NtLoadKey3 => crate::registry::hive::load_key3, ZwLoadKey3(
+    typed Implemented, NtLoadKey3 => crate::registry::syscalls::load_key3, ZwLoadKey3(
         target_key: UserIn<'_, OBJECT_ATTRIBUTES>,
         source_file: UserIn<'_, OBJECT_ATTRIBUTES>,
         flags: u32,
@@ -855,31 +855,31 @@ register_services! {
         root_handle: UserOut<'_, Handle>,
         reserved: u32,
     );
-    safe Implemented, NtSaveKey => crate::registry::hive::save_key, ZwSaveKey(
+    safe Implemented, NtSaveKey => crate::registry::syscalls::save_key, ZwSaveKey(
         key_handle: Handle,
         file_handle: Handle,
     );
-    safe Implemented, NtSaveKeyEx => crate::registry::hive::save_key_ex, ZwSaveKeyEx(
+    safe Implemented, NtSaveKeyEx => crate::registry::syscalls::save_key_ex, ZwSaveKeyEx(
         key_handle: Handle,
         file_handle: Handle,
         format: u32,
     );
-    typed Implemented, NtUnloadKey => crate::registry::hive::unload_key, ZwUnloadKey(
+    typed Implemented, NtUnloadKey => crate::registry::syscalls::unload_key, ZwUnloadKey(
         target_key: UserIn<'_, OBJECT_ATTRIBUTES>,
     );
-    typed Implemented, NtUnloadKey2 => crate::registry::hive::unload_key2, ZwUnloadKey2(
+    typed Implemented, NtUnloadKey2 => crate::registry::syscalls::unload_key2, ZwUnloadKey2(
         target_key: UserIn<'_, OBJECT_ATTRIBUTES>,
         flags: u32,
     );
-    typed Implemented, NtUnloadKeyEx => crate::registry::hive::unload_key_ex, ZwUnloadKeyEx(
+    typed Implemented, NtUnloadKeyEx => crate::registry::syscalls::unload_key_ex, ZwUnloadKeyEx(
         target_key: UserIn<'_, OBJECT_ATTRIBUTES>,
         event: Handle,
     );
-    typed Implemented, NtDeleteValueKey => crate::registry::delete_value_key, ZwDeleteValueKey(
+    typed Implemented, NtDeleteValueKey => crate::registry::syscalls::delete_value_key, ZwDeleteValueKey(
         key_handle: Handle,
         value_name: UserIn<'_, UNICODE_STRING>,
     );
-    typed Partial, NtNotifyChangeKey => crate::registry::notify::notify_change_key, ZwNotifyChangeKey(
+    typed Partial, NtNotifyChangeKey => crate::registry::syscalls::notify_change_key, ZwNotifyChangeKey(
         key_handle: Handle,
         event: Handle,
         work_item: KernelOnlyPtr<nk_ntabi::ex::WORK_QUEUE_ITEM>,
@@ -891,7 +891,7 @@ register_services! {
         buffer_size: u32,
         asynchronous: u8,
     );
-    typed Implemented, NtEnumerateKey => crate::registry::enumerate_key, ZwEnumerateKey(
+    typed Implemented, NtEnumerateKey => crate::registry::syscalls::enumerate_key, ZwEnumerateKey(
         key_handle: Handle,
         index: u32,
         class: u32,
@@ -899,7 +899,7 @@ register_services! {
         length: u32,
         result_length: UserOut<'_, u32>,
     );
-    typed Implemented, NtEnumerateValueKey => crate::registry::enumerate_value_key, ZwEnumerateValueKey(
+    typed Implemented, NtEnumerateValueKey => crate::registry::syscalls::enumerate_value_key, ZwEnumerateValueKey(
         key_handle: Handle,
         index: u32,
         class: u32,
@@ -907,31 +907,31 @@ register_services! {
         length: u32,
         result_length: UserOut<'_, u32>,
     );
-    typed Implemented, NtOpenKey => crate::registry::open_key, ZwOpenKey(
+    typed Implemented, NtOpenKey => crate::registry::syscalls::open_key, ZwOpenKey(
         key_handle: UserOut<'_, Handle>,
         desired_access: u32,
         attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
     );
-    typed Implemented, NtOpenKeyEx => crate::registry::open_key_ex, ZwOpenKeyEx(
+    typed Implemented, NtOpenKeyEx => crate::registry::syscalls::open_key_ex, ZwOpenKeyEx(
         key_handle: UserOut<'_, Handle>,
         desired_access: u32,
         attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
         open_options: u32,
     );
-    typed Partial, NtOpenKeyTransacted => crate::registry::open_key_transacted, ZwOpenKeyTransacted(
+    typed Partial, NtOpenKeyTransacted => crate::registry::syscalls::open_key_transacted, ZwOpenKeyTransacted(
         key_handle: UserOut<'_, Handle>,
         desired_access: u32,
         attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
         transaction_handle: Handle,
     );
-    typed Partial, NtOpenKeyTransactedEx => crate::registry::open_key_transacted_ex, ZwOpenKeyTransactedEx(
+    typed Partial, NtOpenKeyTransactedEx => crate::registry::syscalls::open_key_transacted_ex, ZwOpenKeyTransactedEx(
         key_handle: UserOut<'_, Handle>,
         desired_access: u32,
         attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
         open_options: u32,
         transaction_handle: Handle,
     );
-    typed Partial, NtCreateKeyTransacted => crate::registry::create_key_transacted, ZwCreateKeyTransacted(
+    typed Partial, NtCreateKeyTransacted => crate::registry::syscalls::create_key_transacted, ZwCreateKeyTransacted(
         key_handle: UserOut<'_, Handle>,
         desired_access: u32,
         attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
@@ -941,14 +941,14 @@ register_services! {
         transaction_handle: Handle,
         disposition: UserOut<'_, u32>,
     );
-    typed Implemented, NtQueryKey => crate::registry::query_key, ZwQueryKey(
+    typed Implemented, NtQueryKey => crate::registry::syscalls::query_key, ZwQueryKey(
         key_handle: Handle,
         class: u32,
         information: UserInOutBuf<'_>[length as usize],
         length: u32,
         result_length: UserOut<'_, u32>,
     );
-    typed Implemented, NtQueryValueKey => crate::registry::query_value_key, ZwQueryValueKey(
+    typed Implemented, NtQueryValueKey => crate::registry::syscalls::query_value_key, ZwQueryValueKey(
         key_handle: Handle,
         value_name: UserIn<'_, UNICODE_STRING>,
         class: u32,
@@ -956,7 +956,7 @@ register_services! {
         length: u32,
         result_length: UserOut<'_, u32>,
     );
-    typed Implemented, NtSetValueKey => crate::registry::set_value_key, ZwSetValueKey(
+    typed Implemented, NtSetValueKey => crate::registry::syscalls::set_value_key, ZwSetValueKey(
         key_handle: Handle,
         value_name: UserIn<'_, UNICODE_STRING>,
         title_index: u32,
@@ -1531,94 +1531,94 @@ register_services! {
     );
 
     // Object manager (`kernel/ob`)
-    typed Partial, NtCreateEvent => crate::object::event::create_event, ZwCreateEvent(
+    typed Partial, NtCreateEvent => crate::object::syscalls::create_event, ZwCreateEvent(
         event_handle: UserOut<'_, Handle>,
         desired_access: u32,
         object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
         event_type: u32,
         initial_state: u8,
     );
-    typed Implemented, NtOpenEvent => crate::object::event::open_event, ZwOpenEvent(
+    typed Implemented, NtOpenEvent => crate::object::syscalls::open_event, ZwOpenEvent(
         event_handle: UserOut<'_, Handle>,
         desired_access: u32,
         object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
     );
-    typed Implemented, NtSetEvent => crate::object::event::set_event, ZwSetEvent(
+    typed Implemented, NtSetEvent => crate::object::syscalls::set_event, ZwSetEvent(
         event_handle: Handle,
         previous_state: UserOut<'_, i32>,
     );
-    safe Implemented, NtSetEventBoostPriority => crate::object::event::set_event_boost_priority, ZwSetEventBoostPriority(
+    safe Implemented, NtSetEventBoostPriority => crate::object::syscalls::set_event_boost_priority, ZwSetEventBoostPriority(
         event_handle: Handle,
     );
-    typed Implemented, NtResetEvent => crate::object::event::reset_event, ZwResetEvent(
+    typed Implemented, NtResetEvent => crate::object::syscalls::reset_event, ZwResetEvent(
         event_handle: Handle,
         previous_state: UserOut<'_, i32>,
     );
-    safe Implemented, NtClearEvent => crate::object::event::clear_event, ZwClearEvent(
+    safe Implemented, NtClearEvent => crate::object::syscalls::clear_event, ZwClearEvent(
         event_handle: Handle,
     );
-    typed Partial, NtWaitForSingleObject => crate::object::event::wait_for_single_object, ZwWaitForSingleObject(
+    typed Partial, NtWaitForSingleObject => crate::object::syscalls::wait_for_single_object, ZwWaitForSingleObject(
         handle: Handle,
         alertable: u8,
         timeout: UserIn<'_, i64>,
     );
-    typed Implemented, NtWaitForMultipleObjects => crate::object::event::wait_for_multiple_objects, ZwWaitForMultipleObjects(
+    typed Implemented, NtWaitForMultipleObjects => crate::object::syscalls::wait_for_multiple_objects, ZwWaitForMultipleObjects(
         count: u32,
         handles: UserInBuf<'_>[(count as usize).saturating_mul(core::mem::size_of::<Handle>())],
         wait_type: u32,
         alertable: u8,
         timeout: UserIn<'_, i64>,
     );
-    typed Implemented, NtWaitForMultipleObjects32 => crate::object::event::wait_for_multiple_objects32, ZwWaitForMultipleObjects32(
+    typed Implemented, NtWaitForMultipleObjects32 => crate::object::syscalls::wait_for_multiple_objects32, ZwWaitForMultipleObjects32(
         count: u32,
         handles: UserInBuf<'_>[(count as usize).saturating_mul(core::mem::size_of::<i32>())],
         wait_type: u32,
         alertable: u8,
         timeout: UserIn<'_, i64>,
     );
-    typed Implemented, NtCreateMutant => crate::object::event::create_mutant, ZwCreateMutant(
+    typed Implemented, NtCreateMutant => crate::object::syscalls::create_mutant, ZwCreateMutant(
         mutant_handle: UserOut<'_, Handle>,
         desired_access: u32,
         object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
         initial_owner: u8,
     );
-    typed Implemented, NtOpenMutant => crate::object::event::open_mutant, ZwOpenMutant(
+    typed Implemented, NtOpenMutant => crate::object::syscalls::open_mutant, ZwOpenMutant(
         mutant_handle: UserOut<'_, Handle>,
         desired_access: u32,
         object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
     );
-    typed Implemented, NtReleaseMutant => crate::object::event::release_mutant, ZwReleaseMutant(
+    typed Implemented, NtReleaseMutant => crate::object::syscalls::release_mutant, ZwReleaseMutant(
         mutant_handle: Handle,
         previous_count: UserOut<'_, i32>,
     );
-    typed Implemented, NtCreateSemaphore => crate::object::event::create_semaphore, ZwCreateSemaphore(
+    typed Implemented, NtCreateSemaphore => crate::object::syscalls::create_semaphore, ZwCreateSemaphore(
         semaphore_handle: UserOut<'_, Handle>,
         desired_access: u32,
         object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
         initial_count: i32,
         maximum_count: i32,
     );
-    typed Implemented, NtOpenSemaphore => crate::object::event::open_semaphore, ZwOpenSemaphore(
+    typed Implemented, NtOpenSemaphore => crate::object::syscalls::open_semaphore, ZwOpenSemaphore(
         semaphore_handle: UserOut<'_, Handle>,
         desired_access: u32,
         object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
     );
-    typed Implemented, NtReleaseSemaphore => crate::object::event::release_semaphore, ZwReleaseSemaphore(
+    typed Implemented, NtReleaseSemaphore => crate::object::syscalls::release_semaphore, ZwReleaseSemaphore(
         semaphore_handle: Handle,
         release_count: i32,
         previous_count: UserOut<'_, i32>,
     );
-    typed Partial, NtCreateDirectoryObject => crate::object::directory::create_directory_object, ZwCreateDirectoryObject(
+    typed Partial, NtCreateDirectoryObject => crate::object::syscalls::create_directory_object, ZwCreateDirectoryObject(
         directory_handle: UserOut<'_, Handle>,
         desired_access: u32,
         object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
     );
-    typed Implemented, NtOpenDirectoryObject => crate::object::directory::open_directory_object, ZwOpenDirectoryObject(
+    typed Implemented, NtOpenDirectoryObject => crate::object::syscalls::open_directory_object, ZwOpenDirectoryObject(
         directory_handle: UserOut<'_, Handle>,
         desired_access: u32,
         object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
     );
-    typed Implemented, NtQueryDirectoryObject => crate::object::directory::query_directory_object, ZwQueryDirectoryObject(
+    typed Implemented, NtQueryDirectoryObject => crate::object::syscalls::query_directory_object, ZwQueryDirectoryObject(
         directory_handle: Handle,
         buffer: UserOutBuf<'_>[length as usize],
         length: u32,
@@ -1627,38 +1627,38 @@ register_services! {
         context: UserInOut<'_, u32>,
         return_length: UserOut<'_, u32>,
     );
-    typed Partial, NtCreatePrivateNamespace => crate::object::private::create_private_namespace, ZwCreatePrivateNamespace(
+    typed Partial, NtCreatePrivateNamespace => crate::object::syscalls::create_private_namespace, ZwCreatePrivateNamespace(
         namespace_handle: UserOut<'_, Handle>,
         desired_access: u32,
         object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
         boundary_descriptor: UserCounted<'_, BoundarySpec>,
     );
-    typed Implemented, NtOpenPrivateNamespace => crate::object::private::open_private_namespace, ZwOpenPrivateNamespace(
+    typed Implemented, NtOpenPrivateNamespace => crate::object::syscalls::open_private_namespace, ZwOpenPrivateNamespace(
         namespace_handle: UserOut<'_, Handle>,
         desired_access: u32,
         object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
         boundary_descriptor: UserCounted<'_, BoundarySpec>,
     );
-    safe Implemented, NtDeletePrivateNamespace => crate::object::private::delete_private_namespace, ZwDeletePrivateNamespace(
+    safe Implemented, NtDeletePrivateNamespace => crate::object::syscalls::delete_private_namespace, ZwDeletePrivateNamespace(
         namespace_handle: Handle,
     );
-    typed Implemented, NtCreateSymbolicLinkObject => crate::object::directory::create_symbolic_link_object, ZwCreateSymbolicLinkObject(
+    typed Implemented, NtCreateSymbolicLinkObject => crate::object::syscalls::create_symbolic_link_object, ZwCreateSymbolicLinkObject(
         link_handle: UserOut<'_, Handle>,
         desired_access: u32,
         object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
         link_target: UserIn<'_, UNICODE_STRING>,
     );
-    typed Implemented, NtOpenSymbolicLinkObject => crate::object::directory::open_symbolic_link_object, ZwOpenSymbolicLinkObject(
+    typed Implemented, NtOpenSymbolicLinkObject => crate::object::syscalls::open_symbolic_link_object, ZwOpenSymbolicLinkObject(
         link_handle: UserOut<'_, Handle>,
         desired_access: u32,
         object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
     );
-    typed Implemented, NtQuerySymbolicLinkObject => crate::object::directory::query_symbolic_link_object, ZwQuerySymbolicLinkObject(
+    typed Implemented, NtQuerySymbolicLinkObject => crate::object::syscalls::query_symbolic_link_object, ZwQuerySymbolicLinkObject(
         link_handle: Handle,
         link_target: UserInOut<'_, UNICODE_STRING>,
         returned_length: UserOut<'_, u32>,
     );
-    typed Partial, NtDuplicateObject => crate::object::directory::duplicate_object, ZwDuplicateObject(
+    typed Partial, NtDuplicateObject => crate::object::syscalls::duplicate_object, ZwDuplicateObject(
         source_process_handle: Handle,
         source_handle: Handle,
         target_process_handle: Handle,
@@ -1667,14 +1667,14 @@ register_services! {
         handle_attributes: u32,
         options: u32,
     );
-    typed Partial, NtQueryObject => crate::object::directory::query_object, ZwQueryObject(
+    typed Partial, NtQueryObject => crate::object::syscalls::query_object, ZwQueryObject(
         object_handle: Handle,
         class: u32,
         information: UserOutBuf<'_>[length as usize],
         length: u32,
         return_length: UserOut<'_, u32>,
     );
-    safe Partial, NtMakeTemporaryObject => crate::object::directory::make_temporary_object, ZwMakeTemporaryObject(
+    safe Partial, NtMakeTemporaryObject => crate::object::syscalls::make_temporary_object, ZwMakeTemporaryObject(
         handle: Handle,
     );
 
@@ -1697,10 +1697,10 @@ register_services! {
     safe Implemented, NtAlertThread => crate::process::alert_thread, ZwAlertThread(
         thread_handle: nk_ntabi::ob::Handle,
     );
-    typed Implemented, NtAlertThreadByThreadId => crate::kcore::thread::alert_thread_by_thread_id, ZwAlertThreadByThreadId(
+    typed Implemented, NtAlertThreadByThreadId => crate::kcore::syscalls::alert_thread_by_thread_id, ZwAlertThreadByThreadId(
         thread_id: UserVa,
     );
-    typed Implemented, NtWaitForAlertByThreadId => crate::kcore::thread::wait_for_alert_by_thread_id, ZwWaitForAlertByThreadId(
+    typed Implemented, NtWaitForAlertByThreadId => crate::kcore::syscalls::wait_for_alert_by_thread_id, ZwWaitForAlertByThreadId(
         address: UserVa,
         timeout: UserIn<'_, i64>,
     );
@@ -1728,7 +1728,7 @@ register_services! {
         maximum_stack_size: usize,
         attribute_list: UserCounted<'_, PsAttrListSpec>,
     );
-    typed Implemented, NtDelayExecution => crate::kcore::wait::delay_execution, ZwDelayExecution(
+    typed Implemented, NtDelayExecution => crate::kcore::syscalls::delay_execution, ZwDelayExecution(
         alertable: u8,
         delay_interval: UserIn<'_, i64>,
     );
@@ -1771,14 +1771,14 @@ register_services! {
         length: u32,
         return_length: UserOut<'_, u32>,
     );
-    typed Implemented, NtQueueApcThread => crate::kcore::apc::queue_apc_thread, ZwQueueApcThread(
+    typed Implemented, NtQueueApcThread => crate::kcore::syscalls::queue_apc_thread, ZwQueueApcThread(
         thread_handle: nk_ntabi::ob::Handle,
         apc_routine: UserVa,
         apc_arg1: UserVa,
         apc_arg2: UserVa,
         apc_arg3: UserVa,
     );
-    typed Partial, NtQueueApcThreadEx => crate::kcore::apc::queue_apc_thread_ex, ZwQueueApcThreadEx(
+    typed Partial, NtQueueApcThreadEx => crate::kcore::syscalls::queue_apc_thread_ex, ZwQueueApcThreadEx(
         thread_handle: nk_ntabi::ob::Handle,
         reserve_handle: nk_ntabi::ob::Handle,
         apc_routine: UserVa,
@@ -1824,16 +1824,16 @@ register_services! {
         thread_handle: nk_ntabi::ob::Handle,
         exit_status: NTSTATUS,
     );
-    safe Implemented, NtTestAlert => crate::kcore::apc::test_alert, ZwTestAlert();
-    safe Implemented, NtYieldExecution => crate::kcore::wait::yield_execution, ZwYieldExecution();
-    typed Implemented, NtQueryPerformanceCounter => crate::kcore::time::query_performance_counter, ZwQueryPerformanceCounter(
+    safe Implemented, NtTestAlert => crate::kcore::syscalls::test_alert, ZwTestAlert();
+    safe Implemented, NtYieldExecution => crate::kcore::syscalls::yield_execution, ZwYieldExecution();
+    typed Implemented, NtQueryPerformanceCounter => crate::kcore::syscalls::query_performance_counter, ZwQueryPerformanceCounter(
         counter: UserOut<'_, i64>,
         frequency: UserOut<'_, i64>,
     );
-    typed Implemented, NtQuerySystemTime => crate::kcore::time::query_system_time, ZwQuerySystemTime(
+    typed Implemented, NtQuerySystemTime => crate::kcore::syscalls::query_system_time, ZwQuerySystemTime(
         current_time: UserOut<'_, i64>,
     );
-    typed Implemented, NtSetSystemTime => crate::kcore::time::set_system_time, ZwSetSystemTime(
+    typed Implemented, NtSetSystemTime => crate::kcore::syscalls::set_system_time, ZwSetSystemTime(
         system_time: UserIn<'_, i64>,
         previous_time: UserOut<'_, i64>,
     );
@@ -1855,7 +1855,7 @@ register_services! {
         install_ui_language: u16,
         set_comitted_flag: u32,
     );
-    typed Implemented, NtAllocateReserveObject => crate::object::directory::allocate_reserve_object, ZwAllocateReserveObject(
+    typed Implemented, NtAllocateReserveObject => crate::object::syscalls::allocate_reserve_object, ZwAllocateReserveObject(
         memory_reserve_handle: UserOut<'_, Handle>,
         object_attributes: UserIn<'_, nk_ntabi::ob::OBJECT_ATTRIBUTES>,
         reserve_type: u32,
@@ -2168,7 +2168,7 @@ register_services! {
         create_info: UserOut<'_, crate::process::create::PsCreateInfo>,
         attribute_list: UserCounted<'_, PsAttrListSpec>,
     );
-    typed Implemented, NtQueryEvent => crate::object::event::query_event, ZwQueryEvent(
+    typed Implemented, NtQueryEvent => crate::object::syscalls::query_event, ZwQueryEvent(
         event_handle: Handle,
         event_information_class: u32,
         event_information: UserOutBuf<'_>[event_information_length as usize],
@@ -2247,10 +2247,10 @@ register_services! {
     );
 
     // Phase 9 Win32 / CSRSS subsystem syscalls
-    safe Implemented, NtMakePermanentObject => crate::object::directory::make_permanent_object, ZwMakePermanentObject(
+    safe Implemented, NtMakePermanentObject => crate::object::syscalls::make_permanent_object, ZwMakePermanentObject(
         handle: Handle,
     );
-    typed Implemented, NtSetInformationObject => crate::object::directory::set_information_object, ZwSetInformationObject(
+    typed Implemented, NtSetInformationObject => crate::object::syscalls::set_information_object, ZwSetInformationObject(
         handle: Handle,
         object_information_class: u32,
         object_information: UserInBuf<'_>[object_information_length as usize],
@@ -2303,13 +2303,13 @@ register_services! {
         timer_set_information: UserInBuf<'_>[timer_set_information_length as usize],
         timer_set_information_length: u32,
     );
-    typed Partial, NtSetInformationKey => crate::registry::set_information_key, ZwSetInformationKey(
+    typed Partial, NtSetInformationKey => crate::registry::syscalls::set_information_key, ZwSetInformationKey(
         key_handle: Handle,
         key_set_information_class: u32,
         key_set_information: UserInBuf<'_>[key_set_information_length as usize],
         key_set_information_length: u32,
     );
-    typed Implemented, NtQueryMultipleValueKey => crate::registry::query_multiple_value_key, ZwQueryMultipleValueKey(
+    typed Implemented, NtQueryMultipleValueKey => crate::registry::syscalls::query_multiple_value_key, ZwQueryMultipleValueKey(
         key_handle: Handle,
         value_entries: UserInOutBuf<'_>[(entry_count as usize).saturating_mul(24)],
         entry_count: u32,
@@ -2533,13 +2533,13 @@ register_services! {
         client_thread_handle: Handle,
         security_qos: UserIn<'_, SECURITY_QUALITY_OF_SERVICE>,
     );
-    safe Implemented, NtFlushProcessWriteBuffers => crate::kcore::flush_process_write_buffers, ZwFlushProcessWriteBuffers();
-    typed Implemented, NtQueryTimerResolution => crate::kcore::time::query_timer_resolution, ZwQueryTimerResolution(
+    safe Implemented, NtFlushProcessWriteBuffers => crate::kcore::syscalls::flush_process_write_buffers, ZwFlushProcessWriteBuffers();
+    typed Implemented, NtQueryTimerResolution => crate::kcore::syscalls::query_timer_resolution, ZwQueryTimerResolution(
         maximum_time: UserOut<'_, u32>,
         minimum_time: UserOut<'_, u32>,
         current_time: UserOut<'_, u32>,
     );
-    typed Implemented, NtSetTimerResolution => crate::kcore::time::set_timer_resolution, ZwSetTimerResolution(
+    typed Implemented, NtSetTimerResolution => crate::kcore::syscalls::set_timer_resolution, ZwSetTimerResolution(
         desired_time: u32,
         set_resolution: u8,
         current_time: UserOut<'_, u32>,
@@ -2566,31 +2566,31 @@ register_services! {
         process_handle: nk_ntabi::ob::Handle,
         job_handle: nk_ntabi::ob::Handle,
     );
-    typed Implemented, NtCreateDirectoryObjectEx => crate::object::directory::create_directory_object_ex, ZwCreateDirectoryObjectEx(
+    typed Implemented, NtCreateDirectoryObjectEx => crate::object::syscalls::create_directory_object_ex, ZwCreateDirectoryObjectEx(
         directory_handle: UserOut<'_, Handle>,
         desired_access: u32,
         object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
         shadow_directory_handle: Handle,
         flags: u32,
     );
-    typed Implemented, NtPulseEvent => crate::object::event::pulse_event, ZwPulseEvent(
+    typed Implemented, NtPulseEvent => crate::object::syscalls::pulse_event, ZwPulseEvent(
         event_handle: Handle,
         previous_state: UserOut<'_, i32>,
     );
-    typed Implemented, NtSignalAndWaitForSingleObject => crate::object::event::signal_and_wait_for_single_object, ZwSignalAndWaitForSingleObject(
+    typed Implemented, NtSignalAndWaitForSingleObject => crate::object::syscalls::signal_and_wait_for_single_object, ZwSignalAndWaitForSingleObject(
         signal_handle: Handle,
         wait_handle: Handle,
         alertable: u8,
         timeout: UserIn<'_, i64>,
     );
-    typed Implemented, NtQueryMutant => crate::object::event::query_mutant, ZwQueryMutant(
+    typed Implemented, NtQueryMutant => crate::object::syscalls::query_mutant, ZwQueryMutant(
         mutant_handle: Handle,
         info_class: u32,
         info: UserOutBuf<'_>[info_len as usize],
         info_len: u32,
         return_len: UserOut<'_, u32>,
     );
-    safe Implemented, NtCompareObjects => crate::object::object::compare_objects, ZwCompareObjects(
+    safe Implemented, NtCompareObjects => crate::object::syscalls::compare_objects, ZwCompareObjects(
         first_handle: Handle,
         second_handle: Handle,
     );

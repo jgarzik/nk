@@ -37,8 +37,8 @@ use nk_ntabi::ke::{
 };
 use nk_ntabi::seh::x64::{XSTATE_CONTEXT, XSTATE_SAVE};
 use nk_ntabi::status::{
-    NTSTATUS, NtResult, NtSuccess, STATUS_INSUFFICIENT_RESOURCES, STATUS_INVALID_PARAMETER,
-    STATUS_NOT_SUPPORTED, STATUS_SUCCESS,
+    NTSTATUS, STATUS_INSUFFICIENT_RESOURCES, STATUS_INVALID_PARAMETER, STATUS_NOT_SUPPORTED,
+    STATUS_SUCCESS,
 };
 
 /// Immutable boot-calibrated clock and `KUSER_SHARED_DATA` configuration,
@@ -437,33 +437,6 @@ pub(crate) extern "C" fn ExSetTimerResolution(_desired_time: u32, _set_resolutio
     time_increment()
 }
 
-/// `NtQueryTimerResolution`: return maximum, minimum, and current timer
-/// resolution in 100 ns units (imported by `combase.dll`, `kernel32.dll`).
-pub(crate) fn query_timer_resolution(
-    _rq: &crate::syscall::capture::Requestor<'_>,
-    maximum_time: crate::syscall::capture::UserOut<'_, u32>,
-    minimum_time: crate::syscall::capture::UserOut<'_, u32>,
-    current_time: crate::syscall::capture::UserOut<'_, u32>,
-) -> NtResult {
-    let res = time_increment();
-    for out in [maximum_time, minimum_time, current_time] {
-        out.write(res)?;
-    }
-    Ok(NtSuccess::SUCCESS)
-}
-
-/// `NtSetTimerResolution`: request a timer resolution and report the active
-/// resolution in 100 ns units (imported by `kernel32.dll`).
-pub(crate) fn set_timer_resolution(
-    _rq: &crate::syscall::capture::Requestor<'_>,
-    _desired_time: u32,
-    _set_resolution: u8,
-    current_time: crate::syscall::capture::UserOut<'_, u32>,
-) -> NtResult {
-    current_time.write(time_increment())?;
-    Ok(NtSuccess::SUCCESS)
-}
-
 /// `ExGetCurrentProcessorCounts` (exported, undocumented): report idle ticks,
 /// kernel+user ticks, and processor index for the current CPU.
 ///
@@ -536,54 +509,17 @@ pub(crate) fn performance_counter() -> i64 {
     arch::counter().wrapping_sub(CLOCK.try_get().map_or(0, |c| c.epoch)) as i64
 }
 
-/// [`NtQueryPerformanceCounter`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-kequeryperformancecounter):
-/// return the monotonic performance counter and optionally its frequency.
-pub(crate) fn query_performance_counter(
-    _rq: &crate::syscall::capture::Requestor<'_>,
-    counter: crate::syscall::capture::UserOut<'_, i64>,
-    frequency_out: crate::syscall::capture::UserOut<'_, i64>,
-) -> NtResult {
-    let count = performance_counter();
-    counter.write(count)?;
-    frequency_out.write_opt(frequency() as i64)?;
-    Ok(NtSuccess::SUCCESS)
-}
-
-/// `NtQuerySystemTime`: return current UTC system time (100ns since 1601-01-01).
-pub(crate) fn query_system_time(
-    _rq: &crate::syscall::capture::Requestor<'_>,
-    current_time: crate::syscall::capture::UserOut<'_, i64>,
-) -> NtResult {
-    let now = system_time() as i64;
-    current_time.write(now)?;
-    Ok(NtSuccess::SUCCESS)
-}
-
-/// [`NtSetSystemTime`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-zwsetsystemtime):
-/// set the current UTC system wall clock (100 ns since 1601-01-01) and
-/// optionally return the prior wall-clock time in `previous_time`.
-pub(crate) fn set_system_time(
-    _rq: &crate::syscall::capture::Requestor<'_>,
-    new_time: crate::syscall::capture::UserIn<'_, i64>,
-    previous_time: crate::syscall::capture::UserOut<'_, i64>,
-) -> NtResult {
-    let requested = new_time.read_opt()?.ok_or(STATUS_INVALID_PARAMETER)?;
-    if requested < 0 {
-        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
-    }
-    let old = system_time() as i64;
-    previous_time.write_opt(old)?;
+/// Update the UTC system wall clock on CPU 0 at `IPI_LEVEL` (core of `NtSetSystemTime`).
+pub(super) fn set_system_time_captured(target: u64) {
     // Serialize `BOOT_TIME` + `SHARED_SYSTEM_TIME` update on CPU 0 at
     // `IPI_LEVEL` (> `CLOCK_LEVEL`) so it never races CPU 0's `tick()`
     // `update()` or concurrent `NtSetSystemTime` callers.
-    let target = requested.cast_unsigned();
     super::ipi::call_ref(nk_kcore::topology::CpuSet::single(0), &target, |&wanted| {
         let elapsed = interrupt_time();
         let mut clock = CLOCK_LOCK.lock();
         BOOT_TIME.set(&mut clock, wanted.saturating_sub(elapsed));
         publish(SHARED_SYSTEM_TIME, wanted);
     });
-    Ok(NtSuccess::SUCCESS)
 }
 
 /// [`KeQuerySystemTimePrecise`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kequerysystemtimeprecise):

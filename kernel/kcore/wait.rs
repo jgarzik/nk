@@ -609,24 +609,23 @@ pub(crate) fn init_thread(th: &thread::Thread) {
     timer::initialize(timer_uninit, 0);
 }
 
-/// [`NtDelayExecution`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kedelayexecutionthread):
-/// sleep for `delay_interval` (negative = relative 100ns, positive = absolute).
-pub(crate) fn delay_execution(
+/// [`NtDelayExecution`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kedelayexecutionthread)
+/// core: sleep for `interval` (negative = relative 100ns, positive = absolute).
+pub(super) fn delay_execution_captured(
     rq: &crate::syscall::capture::Requestor<'_>,
-    alertable: u8,
-    delay_interval: crate::syscall::capture::UserIn<'_, i64>,
+    alertable: bool,
+    interval: i64,
 ) -> nk_ntabi::status::NtResult {
     use nk_ntabi::status::NtSuccess;
-    let interval = delay_interval.read()?;
     if interval == 0 {
-        if alertable != 0 && rq.is_user() && !super::apc::user_queue_empty() {
+        if alertable && rq.is_user() && !super::apc::user_queue_empty() {
             super::apc::set_user_pending();
             return Ok(NtSuccess::USER_APC);
         }
         thread::yield_now();
         return Ok(NtSuccess::SUCCESS);
     }
-    let status = delay_as(rq.mode(), alertable != 0, interval);
+    let status = delay_as(rq.mode(), alertable, interval);
     nk_ntabi::status::NtSuccess::from_status(status)
 }
 
