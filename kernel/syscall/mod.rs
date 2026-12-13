@@ -1679,13 +1679,13 @@ register_services! {
     );
 
     // Power (`kernel/po`)
-    safe Partial, NtInitiatePowerAction => crate::power::action::initiate_power_action, ZwInitiatePowerAction(
+    safe Partial, NtInitiatePowerAction => crate::power::syscalls::initiate_power_action, ZwInitiatePowerAction(
         action: i32,
         lightest_state: i32,
         flags: u32,
         asynchronous: u8,
     );
-    typed Partial, NtPowerInformation => crate::power::power_information, ZwPowerInformation(
+    typed Partial, NtPowerInformation => crate::power::syscalls::power_information, ZwPowerInformation(
         level: i32,
         input: UserInBuf<'_>[input_length as usize],
         input_length: u32,
@@ -1707,11 +1707,11 @@ register_services! {
     safe Implemented, NtClose => crate::process::close, ZwClose(
         handle: nk_ntabi::ob::Handle,
     );
-    typed Implemented, NtContinue => crate::arch::continue_thread, ZwContinue(
+    typed Implemented, NtContinue => crate::arch::syscalls::continue_thread, ZwContinue(
         context_record: UserIn<'_, crate::arch::seh::Context>,
         test_alert: u8,
     );
-    typed Implemented, NtContinueEx => crate::arch::continue_ex, ZwContinueEx(
+    typed Implemented, NtContinueEx => crate::arch::syscalls::continue_ex, ZwContinueEx(
         context_record: UserIn<'_, crate::arch::seh::Context>,
         continue_argument: UserContinueArg<'_>,
     );
@@ -1732,13 +1732,13 @@ register_services! {
         alertable: u8,
         delay_interval: UserIn<'_, i64>,
     );
-    typed Implemented, NtDisplayString => crate::debug::display_string, ZwDisplayString(
+    typed Implemented, NtDisplayString => crate::debug::syscalls::display_string, ZwDisplayString(
         string: UserIn<'_, UNICODE_STRING>,
     );
-    typed Implemented, NtDrawText => crate::debug::draw_text, ZwDrawText(
+    typed Implemented, NtDrawText => crate::debug::syscalls::draw_text, ZwDrawText(
         text: UserIn<'_, UNICODE_STRING>,
     );
-    typed Implemented, NtSetThreadExecutionState => crate::power::set_thread_execution_state, ZwSetThreadExecutionState(
+    typed Implemented, NtSetThreadExecutionState => crate::power::syscalls::set_thread_execution_state, ZwSetThreadExecutionState(
         new_flags: u32,
         previous_flags: UserOut<'_, u32>,
     );
@@ -1786,7 +1786,7 @@ register_services! {
         apc_arg2: UserVa,
         apc_arg3: UserVa,
     );
-    typed Implemented, NtRaiseException => crate::arch::raise_exception, ZwRaiseException(
+    typed Implemented, NtRaiseException => crate::arch::syscalls::raise_exception, ZwRaiseException(
         exception_record: UserIn<'_, nk_ntabi::seh::EXCEPTION_RECORD>,
         context_record: UserIn<'_, crate::arch::seh::Context>,
         first_chance: u8,
@@ -1897,7 +1897,7 @@ register_services! {
         base_address: UserVa,
         length: usize,
     );
-    typed Partial, NtTraceControl => crate::tracing::trace::trace_control, ZwTraceControl(
+    typed Partial, NtTraceControl => crate::tracing::syscalls::trace_control, ZwTraceControl(
         operation: u32,
         in_buf: UserInBuf<'_>[in_len as usize],
         in_len: u32,
@@ -1909,7 +1909,7 @@ register_services! {
         command: u32,
         data: Unsupported,
     );
-    typed Partial, NtTraceEvent => crate::tracing::trace::trace_event, ZwTraceEvent(
+    typed Partial, NtTraceEvent => crate::tracing::syscalls::trace_event, ZwTraceEvent(
         trace_handle: Handle,
         flags: u32,
         field_size: u32,
@@ -2181,7 +2181,7 @@ register_services! {
         maximum_size: UserIn<'_, i64>,
         priority: u32,
     );
-    typed Implemented, NtSystemDebugControl => crate::debug::system_debug_control, ZwSystemDebugControl(
+    typed Implemented, NtSystemDebugControl => crate::debug::syscalls::system_debug_control, ZwSystemDebugControl(
         command: u32,
         input_buffer: Unsupported,
         input_buffer_length: u32,
@@ -2347,11 +2347,11 @@ register_services! {
         flags: u32,
         new_thread_handle: UserOut<'_, nk_ntabi::ob::Handle>,
     );
-    safe Implemented, NtQueryDebugFilterState => crate::debug::query_debug_filter_state, ZwQueryDebugFilterState(
+    safe Implemented, NtQueryDebugFilterState => crate::debug::syscalls::query_debug_filter_state, ZwQueryDebugFilterState(
         component_id: u32,
         level: u32,
     );
-    safe Implemented, NtSetDebugFilterState => crate::debug::set_debug_filter_state, ZwSetDebugFilterState(
+    safe Implemented, NtSetDebugFilterState => crate::debug::syscalls::set_debug_filter_state, ZwSetDebugFilterState(
         component_id: u32,
         level: u32,
         state: u8,
@@ -2363,7 +2363,7 @@ register_services! {
         partition_information: UserOutBuf<'_>[partition_information_length as usize],
         partition_information_length: u32,
     );
-    typed Partial, NtPlugPlayControl => crate::pnp::plug_play_control, ZwPlugPlayControl(
+    typed Partial, NtPlugPlayControl => crate::pnp::syscalls::plug_play_control, ZwPlugPlayControl(
         pnp_control_class: u32,
         pnp_control_data: UserInOutBuf<'_>[pnp_control_data_length as usize],
         pnp_control_data_length: u32,
@@ -2605,21 +2605,21 @@ register_services! {
         port_handle: Handle,
         reply_message: UserIn<'_, PORT_MESSAGE>,
     );
-    typed Implemented, NtAddAtomEx => crate::rtl::atom::add_atom_ex, ZwAddAtomEx(
+    typed Implemented, NtAddAtomEx => crate::rtl::syscalls::add_atom_ex, ZwAddAtomEx(
         atom_name: UserInBuf<'_>[length as usize],
         length: u32,
         atom: UserOut<'_, u16>,
         flags: u32,
     );
-    typed Implemented, NtFindAtom => crate::rtl::atom::find_atom, ZwFindAtom(
+    typed Implemented, NtFindAtom => crate::rtl::syscalls::find_atom, ZwFindAtom(
         atom_name: UserInBuf<'_>[length as usize],
         length: u32,
         atom: UserOut<'_, u16>,
     );
-    safe Implemented, NtDeleteAtom => crate::rtl::atom::delete_atom, ZwDeleteAtom(
+    safe Implemented, NtDeleteAtom => crate::rtl::syscalls::delete_atom, ZwDeleteAtom(
         atom: u16,
     );
-    typed Implemented, NtQueryInformationAtom => crate::rtl::atom::query_information_atom, ZwQueryInformationAtom(
+    typed Implemented, NtQueryInformationAtom => crate::rtl::syscalls::query_information_atom, ZwQueryInformationAtom(
         atom: u16,
         info_class: u32,
         info: UserOutBuf<'_>[info_len as usize],
@@ -2714,14 +2714,14 @@ register_services! {
         previous_state: UserOutBuf<'_>[buffer_length as usize],
         return_length: UserOut<'_, u32>,
     );
-    typed Implemented, NtQuerySystemEnvironmentValueEx => crate::hal::variables::query_system_environment_value_ex, ZwQuerySystemEnvironmentValueEx(
+    typed Implemented, NtQuerySystemEnvironmentValueEx => crate::hal::syscalls::query_system_environment_value_ex, ZwQuerySystemEnvironmentValueEx(
         variable_name: UserIn<'_, UNICODE_STRING>,
         vendor_guid: UserIn<'_, [u8; 16]>,
         value: UserOutBuf<'_>[DynLen::U32(value_length)],
         value_length: UserOut<'_, u32>,
         attributes: UserOut<'_, u32>,
     );
-    typed Partial, NtSetSystemEnvironmentValue => crate::hal::variables::set_system_environment_value, ZwSetSystemEnvironmentValue(
+    typed Partial, NtSetSystemEnvironmentValue => crate::hal::syscalls::set_system_environment_value, ZwSetSystemEnvironmentValue(
         variable_name: Unsupported,
         variable_value: Unsupported,
     );

@@ -8,7 +8,7 @@ use crate::memory::pool::PoolArc;
 use crate::object::event::signal_event_ref;
 use crate::object::handle;
 use crate::object::object::{self, ObRef, TypeProcedures};
-use crate::syscall::capture::{Requestor, UserInBuf, UserOut, UserOutBuf, UserVa};
+use crate::syscall::capture::{Requestor, UserVa};
 use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -33,7 +33,7 @@ use nk_pod::{FromBytes, IntoBytes};
 /// Pool tag for per-consumer real-time ETW delivery locks (`'EtwD'`).
 const TAG_ETW_DELIVERY: u32 = u32::from_le_bytes(*b"EtwD");
 /// Maximum concurrent ETW trace sessions (Windows default: 64, IDs `1..=63`).
-const MAX_SESSIONS: usize = 64;
+pub(super) const MAX_SESSIONS: usize = 64;
 /// Maximum concurrent real-time ETW consumers.
 const MAX_CONSUMERS: usize = 64;
 /// Maximum tracked provider enablement entries.
@@ -45,25 +45,25 @@ const MAX_PROCS: usize = 512;
 /// Maximum queued notification packets per process.
 const MAX_PROC_NOTIF_QUEUE: usize = 256;
 /// Maximum byte length of a logger or log-file string captured from `WMI_LOGGER_INFORMATION`.
-const MAX_LOGGER_STRING_BYTES: usize = 2048;
+pub(super) const MAX_LOGGER_STRING_BYTES: usize = 2048;
 /// Maximum consumer `ReserveBufferSpace` size (64 MiB).
 const MAX_RESERVE_SIZE: u32 = 64 * 1024 * 1024;
 /// Maximum ETW session buffer size in KiB (16 MiB).
 const MAX_BUFFER_SIZE_KB: u32 = 16 * 1024;
 /// Maximum user data descriptors gathered per `NtTraceEvent` call.
-const MAX_EVENT_USER_DATA_COUNT: usize = 128;
+pub(super) const MAX_EVENT_USER_DATA_COUNT: usize = 128;
 /// Maximum gathered user payload bytes per `NtTraceEvent` call.
-const MAX_EVENT_PAYLOAD: usize = 32 * 1024;
+pub(super) const MAX_EVENT_PAYLOAD: usize = 32 * 1024;
 /// Fixed header size of `WMI_LOGGER_INFORMATION` on x64/arm64.
-const WMI_LOGGER_INFO_SIZE: usize = size_of::<WMI_LOGGER_INFORMATION>();
+pub(super) const WMI_LOGGER_INFO_SIZE: usize = size_of::<WMI_LOGGER_INFORMATION>();
 /// Fixed size of `ETW_REALTIME_CONNECT_CONTEXT` on Windows 10 x64/arm64.
-const REALTIME_CONNECT_SIZE: usize = size_of::<ETW_REALTIME_CONNECT_CONTEXT>();
+pub(super) const REALTIME_CONNECT_SIZE: usize = size_of::<ETW_REALTIME_CONNECT_CONTEXT>();
 /// Fixed size of `ETW_REGISTER_GUID_INPUT` (`op = 15` input header).
-const REGISTER_GUID_INPUT_SIZE: usize = size_of::<ETW_REGISTER_GUID_INPUT>();
+pub(super) const REGISTER_GUID_INPUT_SIZE: usize = size_of::<ETW_REGISTER_GUID_INPUT>();
 /// Fixed size of `ETW_REGISTER_GUID` (`op = 15`) on Windows 10 x64/arm64.
-const REGISTER_GUID_SIZE: usize = size_of::<ETW_REGISTER_GUID>();
+pub(super) const REGISTER_GUID_SIZE: usize = size_of::<ETW_REGISTER_GUID>();
 /// Fixed size of `ETW_NOTIFICATION_HEADER`.
-const NOTIFICATION_HEADER_SIZE: usize = size_of::<ETW_NOTIFICATION_HEADER>();
+pub(super) const NOTIFICATION_HEADER_SIZE: usize = size_of::<ETW_NOTIFICATION_HEADER>();
 /// Minimum size of an `EtwNotificationTypeEnable` packet (`0x48 + 0x30`).
 const ENABLE_PACKET_MIN_SIZE: usize = size_of::<ETW_ENABLE_NOTIFICATION_PACKET>();
 /// `WMI_BUFFER_HEADER` size (72 bytes).
@@ -72,23 +72,23 @@ const WMI_BUFFER_HEADER_SIZE: usize = size_of::<WMI_BUFFER_HEADER>();
 const EVENT_HEADER_SIZE: usize = size_of::<ETW_EVENT_HEADER>();
 
 /// `NtTraceControl` function codes (`ETWTRACECONTROLCODE`).
-const ETW_START_LOGGER: u32 = 1;
-const ETW_STOP_LOGGER: u32 = 2;
-const ETW_QUERY_LOGGER: u32 = 3;
-const ETW_UPDATE_LOGGER: u32 = 4;
-const ETW_FLUSH_LOGGER: u32 = 5;
-const ETW_REALTIME_CONNECT: u32 = 11;
-const ETW_REALTIME_DISCONNECT_BY_HANDLE: u32 = 14;
-const ETW_REGISTER_UM_GUID: u32 = 15;
-const ETW_RECEIVE_NOTIFICATION: u32 = 16;
-const ETW_SEND_NOTIFICATION: u32 = 17;
-const ETW_REGISTER_PROC_EVENT: u32 = 27;
-const ETW_GET_MAX_LOGGERS: u32 = 42;
+pub(super) const ETW_START_LOGGER: u32 = 1;
+pub(super) const ETW_STOP_LOGGER: u32 = 2;
+pub(super) const ETW_QUERY_LOGGER: u32 = 3;
+pub(super) const ETW_UPDATE_LOGGER: u32 = 4;
+pub(super) const ETW_FLUSH_LOGGER: u32 = 5;
+pub(super) const ETW_REALTIME_CONNECT: u32 = 11;
+pub(super) const ETW_REALTIME_DISCONNECT_BY_HANDLE: u32 = 14;
+pub(super) const ETW_REGISTER_UM_GUID: u32 = 15;
+pub(super) const ETW_RECEIVE_NOTIFICATION: u32 = 16;
+pub(super) const ETW_SEND_NOTIFICATION: u32 = 17;
+pub(super) const ETW_REGISTER_PROC_EVENT: u32 = 27;
+pub(super) const ETW_GET_MAX_LOGGERS: u32 = 42;
 
 /// `ETW_NOTIFICATION_TYPE`: provider enable/disable notification.
 const ETW_NOTIFICATION_TYPE_ENABLE: u32 = 3;
 /// `NtTraceEvent` flag mask for full `ETW_TRACE_EVENT_INPUT` descriptors.
-const ETW_NT_FLAGS_TRACE_EVENT: u32 = 0x300;
+pub(super) const ETW_NT_FLAGS_TRACE_EVENT: u32 = 0x300;
 /// `ETW_EVENT_HEADER.HeaderType` for full 64-bit ETW event headers.
 const ETW_EVENT_HEADER_TYPE_FULL: u8 = 0x13;
 /// `ETW_EVENT_HEADER.MarkerFlags` for full ETW events (`EVENT_HEADER_MARKER_64`).
@@ -507,7 +507,7 @@ fn fill_logger_info(session: &TraceSession, out_bytes: &mut [u8], out_base_addr:
 /// Verify whether the calling thread is authorized to administer ETW trace
 /// sessions: `KernelMode`, `SeSystemProfilePrivilege`, `SeTcbPrivilege`,
 /// `SYSTEM`, or `Administrators` membership.
-fn caller_can_control_etw(rq: &Requestor<'_>) -> bool {
+pub(super) fn caller_can_control_etw(rq: &Requestor<'_>) -> bool {
     if !rq.is_user() {
         return true;
     }
@@ -530,40 +530,33 @@ fn caller_can_control_etw(rq: &Requestor<'_>) -> bool {
 }
 
 /// Handle `NtTraceControl` operations `1..=5` (`WMI_LOGGER_INFORMATION`).
-fn handle_logger_control<'s>(
-    rq: &'s Requestor<'s>,
+#[allow(clippy::too_many_arguments)]
+pub(super) fn handle_logger_control_captured(
+    rq: &Requestor<'_>,
     operation: u32,
-    in_buf: UserInBuf<'s>,
-    in_len: u32,
-    mut out_buf: UserOutBuf<'s>,
-    out_len: u32,
-    return_length: UserOut<'s, u32>,
-) -> NtResult {
-    if in_buf.is_null() || (in_len as usize) < WMI_LOGGER_INFO_SIZE {
-        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
-    }
-    let cap_in = (in_len as usize).min(16 * 1024);
-    let in_cap = in_buf.capture_buf_bytes(cap_in)?;
-    let in_bytes = in_cap.as_slice();
-    let in_info = WMI_LOGGER_INFORMATION::read_from_prefix(in_bytes)
-        .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER))?;
+    in_bytes: &[u8],
+    in_info: WMI_LOGGER_INFORMATION,
+    name_u16: Vec<u16>,
+    log_file_u16: Vec<u16>,
+    out_spec: Option<(usize, u32)>,
+    write_out: impl FnOnce(&[u8]) -> Result<(), NTSTATUS>,
+) -> Result<(NTSTATUS, u32), nk_ntabi::status::NtError> {
     let req_logger_id = u16::try_from(in_info.Wnode.HistoricalContext & 0xFFFF).unwrap_or(0);
     let mut guid = [0u8; 16];
     guid.copy_from_slice(in_info.Wnode.Guid.as_bytes());
-    let name_u16 = in_cap.capture_logger_unicode(in_info.LoggerName, MAX_LOGGER_STRING_BYTES)?;
     let mut name_lower = crate::rt::try_utf16_lossy(&name_u16)?;
     name_lower.make_ascii_lowercase();
-    let log_file_u16 =
-        in_cap.capture_logger_unicode(in_info.LogFileName, MAX_LOGGER_STRING_BYTES)?;
 
-    let mut out_bytes = if !out_buf.is_null() && (out_len as usize) >= WMI_LOGGER_INFO_SIZE {
+    let (out_base_addr, mut out_bytes) = if let Some((addr, out_len)) = out_spec
+        && (out_len as usize) >= WMI_LOGGER_INFO_SIZE
+    {
         let cap_out = (out_len as usize).min(16 * 1024);
         let mut v = crate::rt::try_zeroed_bytes(cap_out)?;
         let copy_n = in_bytes.len().min(cap_out);
         v[..copy_n].copy_from_slice(&in_bytes[..copy_n]);
-        Some(v)
+        (addr, Some(v))
     } else {
-        None
+        (0, None)
     };
 
     let caller_pid = crate::process::process::current_pid() as u64;
@@ -580,7 +573,7 @@ fn handle_logger_control<'s>(
                 (STATUS_ACCESS_DENIED, 0)
             } else {
                 let n = if let Some(ref mut ob) = out_bytes {
-                    fill_logger_info(&g.sessions[idx], ob, out_buf.addr())
+                    fill_logger_info(&g.sessions[idx], ob, out_base_addr)
                 } else {
                     0
                 };
@@ -628,7 +621,7 @@ fn handle_logger_control<'s>(
                             events_lost: 0,
                         };
                         let n = if let Some(ref mut ob) = out_bytes {
-                            fill_logger_info(&session, ob, out_buf.addr())
+                            fill_logger_info(&session, ob, out_base_addr)
                         } else {
                             0
                         };
@@ -647,7 +640,7 @@ fn handle_logger_control<'s>(
                     } else {
                         let removed = g.sessions.swap_remove(idx);
                         let n = if let Some(ref mut ob) = out_bytes {
-                            fill_logger_info(&removed, ob, out_buf.addr())
+                            fill_logger_info(&removed, ob, out_base_addr)
                         } else {
                             0
                         };
@@ -678,7 +671,7 @@ fn handle_logger_control<'s>(
                         s.flush_timer = in_info.FlushTimer;
                         s.enable_flags = in_info.EnableFlags;
                         let n = if let Some(ref mut ob) = out_bytes {
-                            fill_logger_info(s, ob, out_buf.addr())
+                            fill_logger_info(s, ob, out_base_addr)
                         } else {
                             0
                         };
@@ -699,9 +692,9 @@ fn handle_logger_control<'s>(
     }
     if status == STATUS_SUCCESS
         && let Some(ob) = out_bytes
-        && !out_buf.is_null()
+        && out_spec.is_some()
         && ret_len > 0
-        && let Err(st) = out_buf.copy_from_slice(&ob[..ret_len])
+        && let Err(st) = write_out(&ob[..ret_len])
     {
         if let Some((id, sid)) = started_session {
             {
@@ -721,28 +714,15 @@ fn handle_logger_control<'s>(
         }
         return Err(st.into());
     }
-    return_length
-        .write_opt(u32::try_from(ret_len).unwrap_or(u32::MAX))
-        .ok();
-    NtSuccess::from_status(status)
+    Ok((status, u32::try_from(ret_len).unwrap_or(u32::MAX)))
 }
 
 /// Handle `NtTraceControl(EtwRealtimeConnectCode = 11)`.
-fn handle_realtime_connect(
+pub(super) fn handle_realtime_connect_captured(
     rq: &Requestor<'_>,
-    in_buf: UserInBuf<'_>,
-    in_len: u32,
-    mut out_buf: UserOutBuf<'_>,
-    out_len: u32,
-    return_length: UserOut<'_, u32>,
-) -> NtResult {
-    if in_buf.is_null() || (in_len as usize) < REALTIME_CONNECT_SIZE {
-        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
-    }
-    if out_buf.is_null() || (out_len as usize) < REALTIME_CONNECT_SIZE {
-        return Err(nk_ntabi::nt_err!(STATUS_BUFFER_TOO_SMALL));
-    }
-    let mut ctx: ETW_REALTIME_CONNECT_CONTEXT = in_buf.read()?;
+    mut ctx: ETW_REALTIME_CONNECT_CONTEXT,
+    write_out: impl FnOnce(&[u8]) -> Result<(), NTSTATUS>,
+) -> Result<u32, nk_ntabi::status::NtError> {
     let logger_id = u16::try_from(ctx.LoggerId & 0xFFFF).unwrap_or(0);
     let reserve_size = ctx.ReserveBufferSpaceSize;
     let reserve_ptr = UserVa::from_u64(ctx.ReserveBufferSpace);
@@ -865,7 +845,7 @@ fn handle_realtime_connect(
     // Copy the connection context out to the caller BEFORE inserting the
     // consumer or publishing the reserved handle so a copy-out fault leaves
     // neither a live handle nor a consumer entry.
-    if let Err(st) = out_buf.copy_from_slice(ctx.as_bytes()) {
+    if let Err(st) = write_out(ctx.as_bytes()) {
         drop((pending, obj_ref, disconnect_event, data_available_event));
         return Err(st.into());
     }
@@ -928,23 +908,14 @@ fn handle_realtime_connect(
         return Err(st.into());
     }
     drop(obj_ref);
-    return_length
-        .write_opt(u32::try_from(REALTIME_CONNECT_SIZE).unwrap_or(u32::MAX))
-        .ok();
-    Ok(NtSuccess::SUCCESS)
+    Ok(u32::try_from(REALTIME_CONNECT_SIZE).unwrap_or(u32::MAX))
 }
 
 /// Handle `NtTraceControl(EtwRealtimeDisconnectConsumerByHandle = 14)`.
-fn handle_realtime_disconnect(
+pub(super) fn handle_realtime_disconnect_captured(
     rq: &Requestor<'_>,
-    in_buf: UserInBuf<'_>,
-    in_len: u32,
-    return_length: UserOut<'_, u32>,
-) -> NtResult {
-    if in_buf.is_null() || in_len < 8 {
-        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
-    }
-    let ch = in_buf.read::<u64>()?;
+    ch: u64,
+) -> Result<(), nk_ntabi::status::NtError> {
     let obj = handle::lookup::<EtwConsumerObject, handle::NoAccess>(
         nk_ntabi::ob::Handle::from_u64(ch),
         rq,
@@ -993,26 +964,15 @@ fn handle_realtime_disconnect(
         let mut disconnected = delivery.lock();
         *disconnected = true;
     }
-    return_length.write_opt(0u32).ok();
-    Ok(NtSuccess::SUCCESS)
+    Ok(())
 }
 
 /// Handle `NtTraceControl(op = 27)`: bind the calling process's ETW
 /// notification `KEVENT` handle.
-fn handle_register_proc_event(
+pub(super) fn handle_register_proc_event_captured(
     rq: &Requestor<'_>,
-    in_buf: UserInBuf<'_>,
-    in_len: u32,
-    return_length: UserOut<'_, u32>,
-) -> NtResult {
-    if in_buf.is_null() || in_len < 4 {
-        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
-    }
-    let ev_h = if in_len >= 8 {
-        in_buf.read::<u64>()?
-    } else {
-        u64::from(in_buf.read::<u32>()?)
-    };
+    ev_h: u64,
+) -> Result<(), nk_ntabi::status::NtError> {
     let ev_obj = handle::lookup::<KEVENT, object::EventModifyState>(
         nk_ntabi::ob::Handle::from_u64(ev_h),
         rq,
@@ -1044,29 +1004,16 @@ fn handle_register_proc_event(
     if let Some(ev) = wake {
         signal_event_ref(&ev);
     }
-    return_length.write_opt(0u32).ok();
-    Ok(NtSuccess::SUCCESS)
+    Ok(())
 }
 
 /// Handle `NtTraceControl(op = 15)`: register a user-mode ETW provider GUID.
-fn handle_register_um_guid(
+pub(super) fn handle_register_um_guid_captured(
     rq: &Requestor<'_>,
-    in_buf: UserInBuf<'_>,
-    in_len: u32,
-    mut out_buf: UserOutBuf<'_>,
-    out_len: u32,
-    return_length: UserOut<'_, u32>,
-) -> NtResult {
-    if in_buf.is_null()
-        || out_buf.is_null()
-        || (in_len as usize) < REGISTER_GUID_INPUT_SIZE
-        || (out_len as usize) < REGISTER_GUID_SIZE
-    {
-        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
-    }
-    let copy_in = (in_len as usize).min(REGISTER_GUID_SIZE);
-    let in_bytes = in_buf.capture_bytes(copy_in)?;
-    let in_hdr = ETW_REGISTER_GUID_INPUT::read_from_prefix(&in_bytes)
+    in_bytes: &[u8],
+    write_out: impl FnOnce(&[u8]) -> Result<(), NTSTATUS>,
+) -> Result<u32, nk_ntabi::status::NtError> {
+    let in_hdr = ETW_REGISTER_GUID_INPUT::read_from_prefix(in_bytes)
         .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER))?;
     let guid = in_hdr.Guid;
     let reg_index = in_hdr.RegIndex;
@@ -1105,7 +1052,7 @@ fn handle_register_um_guid(
     let h = pending.handle().as_u64();
 
     let mut out_raw = [0u8; REGISTER_GUID_SIZE];
-    out_raw[..copy_in].copy_from_slice(&in_bytes);
+    out_raw[..in_bytes.len()].copy_from_slice(in_bytes);
     let mut out = ETW_REGISTER_GUID::read_from(&out_raw).unwrap_or_else(nk_pod::zeroed);
     out.RegHandle = h;
     out.Size = u32::try_from(REGISTER_GUID_SIZE).unwrap_or(u32::MAX);
@@ -1133,7 +1080,7 @@ fn handle_register_um_guid(
     // Copy registration output BEFORE publishing to `g.regs` or committing the
     // reserved handle, so a fault never leaves queued packets, a registration
     // entry, or a live handle behind.
-    out_buf.copy_from_slice(out.as_bytes())?;
+    write_out(out.as_bytes())?;
 
     {
         let mut g = TRACE_STATE.lock();
@@ -1205,19 +1152,15 @@ fn handle_register_um_guid(
     if let Some(ev) = wake_ev {
         signal_event_ref(&ev);
     }
-    return_length
-        .write_opt(u32::try_from(REGISTER_GUID_SIZE).unwrap_or(u32::MAX))
-        .ok();
-    Ok(NtSuccess::SUCCESS)
+    Ok(u32::try_from(REGISTER_GUID_SIZE).unwrap_or(u32::MAX))
 }
 
 /// Handle `NtTraceControl(op = 16)`: dequeue the next pending ETW notification
 /// for the calling process.
-fn handle_receive_notification(
-    mut out_buf: UserOutBuf<'_>,
-    out_len: u32,
-    return_length: UserOut<'_, u32>,
-) -> NtResult {
+pub(super) fn handle_receive_notification_captured(
+    out_cap: usize,
+    write_out: impl FnOnce(&[u8]) -> Result<(), NTSTATUS>,
+) -> Result<(bool, u32), (NTSTATUS, Option<u32>)> {
     let pid = crate::process::process::current_pid() as u64;
     enum Dequeue {
         Empty,
@@ -1229,7 +1172,7 @@ fn handle_receive_notification(
         if let Some(pos) = g.procs.iter().position(|p| p.pid == pid) {
             if let Some(front) = g.procs[pos].queue.front() {
                 let need = front.len();
-                if out_buf.is_null() || (out_len as usize) < need {
+                if out_cap < need {
                     Dequeue::TooSmall(u32::try_from(need).unwrap_or(u32::MAX))
                 } else if let Some(pkt) = g.procs[pos].queue.pop_front() {
                     let more = !g.procs[pos].queue.is_empty();
@@ -1251,17 +1194,11 @@ fn handle_receive_notification(
         }
     };
     let (pkt, more) = match res {
-        Dequeue::Empty => {
-            return_length.write_opt(0u32).ok();
-            return Err(nk_ntabi::nt_err!(STATUS_NO_MORE_ENTRIES));
-        }
-        Dequeue::TooSmall(need) => {
-            return_length.write_opt(need).ok();
-            return Err(nk_ntabi::nt_err!(STATUS_BUFFER_TOO_SMALL));
-        }
+        Dequeue::Empty => return Err((STATUS_NO_MORE_ENTRIES, Some(0))),
+        Dequeue::TooSmall(need) => return Err((STATUS_BUFFER_TOO_SMALL, Some(need))),
         Dequeue::Packet(p, m) => (p, m),
     };
-    if let Err(st) = out_buf.copy_from_slice(&pkt) {
+    if let Err(st) = write_out(&pkt) {
         let wake = {
             let mut g = TRACE_STATE.lock();
             if let Some(pe) = g.try_proc_entry_mut(pid)
@@ -1276,42 +1213,25 @@ fn handle_receive_notification(
         if let Some(ev) = wake {
             signal_event_ref(&ev);
         }
-        return Err(st.into());
+        return Err((st, None));
     }
-    return_length
-        .write_opt(u32::try_from(pkt.len()).unwrap_or(u32::MAX))
-        .ok();
-    Ok(if more {
-        NtSuccess::MORE_ENTRIES
-    } else {
-        NtSuccess::SUCCESS
-    })
+    Ok((more, u32::try_from(pkt.len()).unwrap_or(u32::MAX)))
 }
 
 /// Handle `NtTraceControl(op = 17)`: send an ETW notification (primarily
 /// `EtwNotificationTypeEnable = 3` from `EnableTraceEx2`).
-///
-/// Caller authorization (`caller_can_control_etw`) is enforced by
-/// [`trace_control`] before dispatching here.
-fn handle_send_notification(
-    in_buf: UserInBuf<'_>,
-    in_len: u32,
-    mut out_buf: UserOutBuf<'_>,
-    out_len: u32,
-    return_length: UserOut<'_, u32>,
-) -> NtResult {
-    if in_buf.is_null() || (in_len as usize) < NOTIFICATION_HEADER_SIZE {
-        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
-    }
-    let cap_in = (in_len as usize).min(16 * 1024);
-    let in_bytes = in_buf.capture_bytes(cap_in)?;
-    let in_hdr = ETW_NOTIFICATION_HEADER::read_from_prefix(&in_bytes)
+pub(super) fn handle_send_notification_captured(
+    in_bytes: &[u8],
+    out_cap: usize,
+    write_out: impl FnOnce(&[u8]) -> Result<(), NTSTATUS>,
+) -> Result<u32, nk_ntabi::status::NtError> {
+    let in_hdr = ETW_NOTIFICATION_HEADER::read_from_prefix(in_bytes)
         .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER))?;
     let ntype = in_hdr.NotificationType;
     let dest_guid = in_hdr.DestinationGuid;
 
     let (notify_count, wakes) = if ntype == ETW_NOTIFICATION_TYPE_ENABLE
-        && let Some(in_pkt) = ETW_ENABLE_NOTIFICATION_PACKET::read_from_prefix(&in_bytes)
+        && let Some(in_pkt) = ETW_ENABLE_NOTIFICATION_PACKET::read_from_prefix(in_bytes)
     {
         let is_enabled = in_pkt.EnableInfo.IsEnabled;
         let raw_level = in_pkt.EnableInfo.Level;
@@ -1421,16 +1341,15 @@ fn handle_send_notification(
         signal_event_ref(ev);
     }
 
-    let copy_out = if !out_buf.is_null() && (out_len as usize) >= NOTIFICATION_HEADER_SIZE {
+    let copy_out = if out_cap >= NOTIFICATION_HEADER_SIZE {
         let mut hdr = in_hdr;
         hdr.ReplyObjectOrCount = notify_count;
-        out_buf.copy_from_slice(hdr.as_bytes())?;
+        write_out(hdr.as_bytes())?;
         u32::try_from(NOTIFICATION_HEADER_SIZE).unwrap_or(u32::MAX)
     } else {
         0u32
     };
-    return_length.write_opt(copy_out).ok();
-    Ok(NtSuccess::SUCCESS)
+    Ok(copy_out)
 }
 
 /// Snapshot of a real-time consumer target for per-consumer locked delivery.
@@ -1660,75 +1579,16 @@ pub(crate) fn on_process_exit(pid: u64) {
     }
 }
 
-/// `NtTraceControl`: user-mode ETW session management, real-time consumer
-/// connection, and provider registration/notification control.
-pub(crate) fn trace_control<'s>(
-    rq: &'s Requestor<'s>,
-    operation: u32,
-    in_buf: UserInBuf<'s>,
-    in_len: u32,
-    mut out_buf: UserOutBuf<'s>,
-    out_len: u32,
-    return_length: UserOut<'s, u32>,
-) -> NtResult {
-    match operation {
-        ETW_START_LOGGER | ETW_STOP_LOGGER | ETW_QUERY_LOGGER | ETW_UPDATE_LOGGER
-        | ETW_FLUSH_LOGGER => handle_logger_control(
-            rq,
-            operation,
-            in_buf,
-            in_len,
-            out_buf,
-            out_len,
-            return_length,
-        ),
-        ETW_REALTIME_CONNECT => {
-            handle_realtime_connect(rq, in_buf, in_len, out_buf, out_len, return_length)
-        }
-        ETW_REALTIME_DISCONNECT_BY_HANDLE => {
-            handle_realtime_disconnect(rq, in_buf, in_len, return_length)
-        }
-        ETW_REGISTER_UM_GUID => {
-            handle_register_um_guid(rq, in_buf, in_len, out_buf, out_len, return_length)
-        }
-        ETW_RECEIVE_NOTIFICATION => handle_receive_notification(out_buf, out_len, return_length),
-        ETW_SEND_NOTIFICATION => {
-            if !caller_can_control_etw(rq) {
-                return Err(nk_ntabi::nt_err!(STATUS_ACCESS_DENIED));
-            }
-            handle_send_notification(in_buf, in_len, out_buf, out_len, return_length)
-        }
-        ETW_REGISTER_PROC_EVENT => handle_register_proc_event(rq, in_buf, in_len, return_length),
-        ETW_GET_MAX_LOGGERS => {
-            if out_buf.is_null() || out_len < 4 {
-                return_length.write_opt(4u32).ok();
-                return Err(nk_ntabi::nt_err!(STATUS_BUFFER_TOO_SMALL));
-            }
-            out_buf.write::<u32>(u32::try_from(MAX_SESSIONS).unwrap_or(u32::MAX))?;
-            return_length.write_opt(4u32).ok();
-            Ok(NtSuccess::SUCCESS)
-        }
-        _ => {
-            return_length.write_opt(0u32).ok();
-            Ok(NtSuccess::SUCCESS)
-        }
-    }
-}
-
-/// `NtTraceEvent`: emit a user-mode ETW event and deliver it to any real-time
+/// Emit an already-captured user-mode ETW event and deliver it to any real-time
 /// consumer attached to a session that has enabled the provider.
-pub(crate) fn trace_event<'s>(
-    rq: &'s Requestor<'s>,
+pub(super) fn deliver_trace_event_captured(
+    rq: &Requestor<'_>,
     trace_handle: Handle,
-    flags: u32,
-    field_size: u32,
-    fields: UserInBuf<'s>,
+    captured: Option<(ETW_TRACE_EVENT_INPUT, Vec<u8>)>,
 ) -> NtResult {
-    if fields.is_null() || field_size == 0 || field_size > 65536 {
-        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
-    }
-    let raw_cap = fields.capture_buf()?;
-    let raw = raw_cap.as_slice();
+    let Some((ev_in, payload)) = captured else {
+        return Ok(NtSuccess::SUCCESS);
+    };
 
     // Resolve provider GUID from `ETW_REG_TYPE` handle.
     let mut guid_from_reg = None;
@@ -1742,23 +1602,10 @@ pub(crate) fn trace_event<'s>(
         }
     }
 
-    // `ETW_NT_FLAGS_TRACE_EVENT` (`0x300`): `fields` is a 120-byte (`0x78`) block
-    // whose leading `ETW_TRACE_EVENT_INPUT` carries `EventDescriptor`,
-    // `ActivityId`, `UserDataCount`, and `UserData`. Gather the user data
-    // descriptors and pack into `ETW_EVENT_HEADER` (80 bytes) followed by the
-    // concatenated user payload.
-    let (provider_guid, event_record, qpc) = if (flags & ETW_NT_FLAGS_TRACE_EVENT)
-        == ETW_NT_FLAGS_TRACE_EVENT
-        && let Some(ev_in) = ETW_TRACE_EVENT_INPUT::read_from_prefix(raw)
-    {
+    let (provider_guid, event_record, qpc) = {
         let Some(guid) = guid_from_reg else {
             return Ok(NtSuccess::SUCCESS);
         };
-        let payload = raw_cap.capture_etw_event_payload(
-            &ev_in,
-            MAX_EVENT_USER_DATA_COUNT,
-            MAX_EVENT_PAYLOAD,
-        )?;
         let unaligned = EVENT_HEADER_SIZE + payload.len();
         let aligned = (unaligned + 7) & !7;
         let mut rec = crate::rt::try_zeroed_bytes(aligned)?;
@@ -1782,8 +1629,6 @@ pub(crate) fn trace_event<'s>(
         rec[..EVENT_HEADER_SIZE].copy_from_slice(ev_hdr.as_bytes());
         rec[EVENT_HEADER_SIZE..EVENT_HEADER_SIZE + payload.len()].copy_from_slice(&payload);
         (guid, rec, qpc)
-    } else {
-        return Ok(NtSuccess::SUCCESS);
     };
 
     let targets: Vec<DeliveryTarget> = {

@@ -26,6 +26,7 @@ pub(crate) mod range;
 pub(crate) mod resource;
 pub(crate) mod splay;
 pub(crate) mod string;
+pub(crate) mod syscalls;
 
 use core::mem::offset_of;
 use nk_ntabi::io::{RTL_OSVERSIONINFOEXW, UNICODE_STRING};

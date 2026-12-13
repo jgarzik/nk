@@ -13,6 +13,7 @@ pub(crate) mod pci;
 pub(crate) mod platform;
 pub(crate) mod pm;
 pub(crate) mod query;
+pub(crate) mod syscalls;
 pub(crate) mod sysinfo;
 pub(crate) mod target;
 pub(crate) mod variables;

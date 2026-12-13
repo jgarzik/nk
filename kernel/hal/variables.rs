@@ -20,10 +20,10 @@
 
 use super::{EFI_RUNTIME, EfiGuid as Guid, GetNextVariableName, firmware_call, runtime_services};
 use crate::executive::pushlock::PushLock;
-use crate::syscall::capture;
 use alloc::vec::Vec;
 use core::ffi::c_void;
-use nk_hal::variables::{self as rules, NAME_UNITS, Variables};
+pub(super) use nk_hal::variables::NAME_UNITS;
+use nk_hal::variables::{self as rules, Variables};
 use nk_ntabi::interrupt::GROUP_AFFINITY;
 use nk_ntabi::status::*;
 
@@ -36,7 +36,7 @@ static FIRMWARE: PushLock<()> =
 /// Whether the machine has UEFI runtime services at all: without,
 /// every routine here is `STATUS_NOT_IMPLEMENTED`, as on a machine
 /// Windows did not start from UEFI.
-fn has_firmware() -> bool {
+pub(super) fn has_firmware() -> bool {
     EFI_RUNTIME.try_get().copied().unwrap_or(0) != 0
 }
 
@@ -228,85 +228,19 @@ pub(crate) unsafe extern "C" fn NtGetEnvironmentVariableEx(
     rules::nt_status(status)
 }
 
-/// `NtQuerySystemEnvironmentValueEx`: query a UEFI runtime firmware variable
-/// (`wininit.exe`, `lsass.exe`, `svchost.exe`). Requires
-/// `SeSystemEnvironmentPrivilege` for user-mode callers.
-pub(crate) fn query_system_environment_value_ex(
-    rq: &capture::Requestor<'_>,
-    variable_name: capture::UserIn<'_, nk_ntabi::io::UNICODE_STRING>,
-    vendor_guid: capture::UserIn<'_, Guid>,
-    mut value: capture::UserOutBuf<'_>,
-    value_length: capture::UserOut<'_, u32>,
-    attributes: capture::UserOut<'_, u32>,
-) -> NtResult {
-    if rq.is_user()
-        && !crate::security::access::has_privilege_id(
-            nk_security::token::SE_SYSTEM_ENVIRONMENT_PRIVILEGE,
-            rq,
-        )
-    {
-        return Err(nk_ntabi::nt_err!(STATUS_PRIVILEGE_NOT_HELD));
-    }
-    if variable_name.is_null() || vendor_guid.is_null() || value_length.is_null() {
-        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
-    }
-    if !has_firmware() {
-        return Err(nk_ntabi::nt_err!(STATUS_NOT_IMPLEMENTED));
-    }
-    let name_units = variable_name.capture_unicode_string()?;
-    if name_units.is_empty() || name_units.len() >= NAME_UNITS {
-        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
-    }
-    let mut name = [0u16; NAME_UNITS];
-    name[..name_units.len()].copy_from_slice(&name_units);
-    let guid = vendor_guid.read()?;
-    // Single-fetch initial length already captured by the thunk.
-    let req_len = value.len_checked()?;
-    if req_len > 65536 {
-        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
-    }
-    let mut kbuf = crate::rt::try_zeroed_bytes(req_len)?;
-    let dst = if value.is_null() || req_len == 0 {
-        core::ptr::null_mut()
-    } else {
-        kbuf.as_mut_ptr().cast()
+/// Safe firmware-variable lookup into an optional kernel buffer (used by
+/// `hal::syscalls::query_system_environment_value_ex`).
+pub(super) fn query_variable_into(
+    name: &[u16; NAME_UNITS],
+    guid: &Guid,
+    dst: Option<&mut [u8]>,
+) -> (u64, usize, Option<u32>) {
+    let (ptr, len) = match dst {
+        Some(buf) if !buf.is_empty() => (buf.as_mut_ptr().cast(), buf.len()),
+        _ => (core::ptr::null_mut(), 0),
     };
-    // SAFETY: `kbuf` is writable for `req_len` bytes in kernel memory.
-    let (efi_status, size, found_attrs) = unsafe { get(&name, &guid, dst, req_len) };
-    if efi_status == u64::MAX {
-        return Err(nk_ntabi::nt_err!(STATUS_NOT_IMPLEMENTED));
-    }
-    let nt = rules::nt_status(efi_status);
-    value_length.write(u32::try_from(size).unwrap_or(u32::MAX))?;
-    if let Some(a) = found_attrs {
-        attributes.write_opt(a)?;
-    }
-    if efi_status == 0 && size != 0 && !value.is_null() {
-        let to_copy = size.min(req_len);
-        value.copy_from_slice(&kbuf[..to_copy])?;
-    }
-    NtSuccess::from_status(nt)
-}
-
-/// `NtSetSystemEnvironmentValue`: legacy ARC firmware environment write
-/// (`services.exe`). Requires `SeSystemEnvironmentPrivilege`; returns
-/// `STATUS_NOT_SUPPORTED` on UEFI platforms.
-pub(crate) fn set_system_environment_value(
-    rq: &capture::Requestor<'_>,
-    variable_name: capture::Unsupported,
-    variable_value: capture::Unsupported,
-) -> NtResult {
-    variable_name.ignore("legacy ARC environment write is unsupported on UEFI");
-    variable_value.ignore("legacy ARC environment write is unsupported on UEFI");
-    if rq.is_user()
-        && !crate::security::access::has_privilege_id(
-            nk_security::token::SE_SYSTEM_ENVIRONMENT_PRIVILEGE,
-            rq,
-        )
-    {
-        return Err(nk_ntabi::nt_err!(STATUS_PRIVILEGE_NOT_HELD));
-    }
-    Err(nk_ntabi::nt_err!(STATUS_NOT_SUPPORTED))
+    // SAFETY: `ptr` is either null or points to a live mutable kernel slice of `len` bytes.
+    unsafe { get(name, guid, ptr, len) }
 }
 
 /// `NtQueryEnvironmentVariableInfoEx`: how much room the firmware has

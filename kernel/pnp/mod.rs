@@ -22,6 +22,7 @@ pub(crate) mod notify;
 pub(crate) mod query;
 pub(crate) mod registry;
 pub(crate) mod root;
+pub(crate) mod syscalls;
 
 pub(crate) use engine::{boot_drivers_loaded, driver_failed, settle};
 #[cfg(feature = "selftest")]
@@ -37,45 +38,4 @@ pub(crate) fn init() -> Result<(), &'static str> {
     engine::init()?;
     root::init()?;
     devapi::init()
-}
-
-/// `NtPlugPlayControl`: user-mode Plug and Play control interface (`ARCH-C4`).
-///
-/// Validates `pnp_control_class` against the Windows 10 `PLUGPLAY_CONTROL_CLASS`
-/// range (`0..=0x1C`), probes user-mode in/out buffers, and returns
-/// `STATUS_NOT_IMPLEMENTED` because PnP control classes are not yet implemented
-/// (never faking `STATUS_SUCCESS`).
-pub(crate) fn plug_play_control(
-    rq: &crate::syscall::capture::Requestor<'_>,
-    pnp_control_class: u32,
-    pnp_control_data: crate::syscall::capture::UserInOutBuf<'_>,
-    pnp_control_data_length: u32,
-) -> nk_ntabi::status::NtResult {
-    const MAX_PLUGPLAY_CONTROL_CLASS: u32 = 0x1C;
-    if pnp_control_class > MAX_PLUGPLAY_CONTROL_CLASS {
-        return Err(nk_ntabi::nt_err!(
-            nk_ntabi::status::STATUS_INVALID_PARAMETER
-        ));
-    }
-    if pnp_control_data_length > 0 && pnp_control_data.is_null() {
-        return Err(nk_ntabi::nt_err!(
-            nk_ntabi::status::STATUS_INVALID_PARAMETER
-        ));
-    }
-    if !pnp_control_data.is_null() && pnp_control_data_length > 0 && rq.is_user() {
-        if crate::memory::user::UserRange::new(
-            pnp_control_data.addr(),
-            pnp_control_data_length as usize,
-        )
-        .is_none()
-        {
-            return Err(nk_ntabi::nt_err!(nk_ntabi::status::STATUS_ACCESS_VIOLATION));
-        }
-        // Fault-probe first byte so unmapped user pointers fail cleanly.
-        let mut probe = [0u8; 1];
-        pnp_control_data
-            .copy_to_slice_for_write(&mut probe)?
-            .ignore("NtPlugPlayControl read-only fault probe; output buffer unused");
-    }
-    Err(nk_ntabi::nt_err!(nk_ntabi::status::STATUS_NOT_IMPLEMENTED))
 }

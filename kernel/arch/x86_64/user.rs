@@ -764,7 +764,11 @@ fn deliver_user_apc(tf: &mut KTRAP_FRAME, ef: &mut KEXCEPTION_FRAME) -> bool {
     true
 }
 
-fn continue_with_context(rq: &capture::Requestor<'_>, ctx: &CONTEXT, test_alert: bool) -> NtResult {
+pub(crate) fn continue_with_context(
+    rq: &capture::Requestor<'_>,
+    ctx: &CONTEXT,
+    test_alert: bool,
+) -> NtResult {
     // Reject non-canonical or kernel-space Rip/Rsp before mutating the trap
     // frame so Ring 0 `iretq` can never `#GP` with user GS active.
     if (ctx.ContextFlags & (CONTEXT_CONTROL & 0xFF)) != 0
@@ -800,47 +804,13 @@ fn continue_with_context(rq: &capture::Requestor<'_>, ctx: &CONTEXT, test_alert:
     Ok(NtSuccess::SUCCESS)
 }
 
-/// [`NtContinue`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-zwcontinue):
-/// restore the calling thread's user-mode `CONTEXT` and optionally test for alerts/user APCs.
-pub(crate) fn continue_thread(
-    rq: &capture::Requestor<'_>,
-    context_record: capture::UserIn<'_, CONTEXT>,
-    test_alert: u8,
-) -> NtResult {
-    if context_record.is_null() {
-        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
-    }
-    let ctx = context_record.read()?;
-    continue_with_context(rq, &ctx, test_alert != 0)
-}
-
-/// `NtContinueEx`: Windows 10 extended `NtContinue` accepting either a boolean
-/// (`0`/`1`) or a pointer to `KCONTINUE_ARGUMENT` as `continue_argument`.
-pub(crate) fn continue_ex(
-    rq: &capture::Requestor<'_>,
-    context_record: capture::UserIn<'_, CONTEXT>,
-    continue_argument: capture::UserContinueArg<'_>,
-) -> NtResult {
-    if context_record.is_null() {
-        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
-    }
-    let ctx = context_record.read()?;
-    let test_alert = continue_argument.test_alert()?;
-    continue_with_context(rq, &ctx, test_alert)
-}
-
-/// `NtRaiseException`: raise a user-mode exception (`first_chance != 0` dispatches
-/// to `KiUserExceptionDispatcher`; `first_chance == 0` terminates the process).
-pub(crate) fn raise_exception(
-    _rq: &capture::Requestor<'_>,
-    exception_record: capture::UserIn<'_, EXCEPTION_RECORD>,
-    context_record: capture::UserIn<'_, CONTEXT>,
+/// Dispatch an already-captured `NtRaiseException` (`first_chance != 0`
+/// redirects to `KiUserExceptionDispatcher`; `first_chance == 0` terminates).
+pub(crate) fn raise_exception_captured(
+    exc: &EXCEPTION_RECORD,
+    ctx: &CONTEXT,
     first_chance: u8,
 ) -> NtResult {
-    if exception_record.is_null() || context_record.is_null() {
-        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
-    }
-    let exc = exception_record.read()?;
     if crate::debug::trace_miss() {
         let pid = crate::process::process::current_pid();
         let tid = crate::process::process::current_tid();
@@ -850,7 +820,6 @@ pub(crate) fn raise_exception(
             exc.ExceptionAddress.addr()
         );
     }
-    let ctx = context_record.read()?;
     if first_chance == 0 {
         let pid = crate::process::process::current_pid();
         kprintln!(
@@ -885,7 +854,7 @@ pub(crate) fn raise_exception(
         __unusedAlignment: 0,
         ExceptionInformation: exc.ExceptionInformation,
     };
-    let Some(new_rsp) = push_exception_frame(ctx.Rsp, &ctx, &user_exc) else {
+    let Some(new_rsp) = push_exception_frame(ctx.Rsp, ctx, &user_exc) else {
         crate::process::user::request_terminate_current_process(exc.ExceptionCode as NTSTATUS);
         return Ok(NtSuccess::SUCCESS);
     };
@@ -899,7 +868,7 @@ pub(crate) fn raise_exception(
     // SAFETY: `ef_ptr` is the live mutable exception frame belonging to this syscall.
     let ef = unsafe { &mut *ef_raw };
     let mut frame = UserFrame::from_syscall(tf, ef);
-    frame.apply_context(&ctx);
+    frame.apply_context(ctx);
     frame.redirect_to(sysdll.ki_user_exception_dispatcher, new_rsp);
     thread::set_force_iret(true);
     Ok(NtSuccess::SUCCESS)
