@@ -34,34 +34,45 @@ points to the design document that holds the mechanism.
 
 3. **Three boundaries, three dispositions.**
    - **Ring 3 (`CHECKED`):** validated once at `register_services!` or trap
-     entry; carried inward as `Requestor<'s>` (bound to entry address space),
-     scoped `User*<'s>` handles, owned captures, `Granted<T, R>`, and typed
-     `NtResult` (`Result<NtSuccess, NtError>`). Mode is a `Requestor` or
+     entry; carried into a dedicated safe, total `<subsys>/syscalls.rs` adapter
+     as `Requestor<'s>` (bound to entry address space) and scoped `User*<'s>`
+     handles, then converted into owned captures, `IoBuffer`, `Granted<T, R>`,
+     and typed `NtResult` (`Result<NtSuccess, NtError>`) before crossing into
+     subsystem interior code. All raw-pointer `User*` constructors are
+     compiler-sealed to `pub(in crate::syscall)`. Mode is a `Requestor` or
      `PreviousMode`, never a raw integer (`mode_lowering == 0` across every
      production subsystem).
    - **Drivers (`ASSUMED`):** discharged at the `extern "C"` export by naming
      the WDK contract clause; carried inward as typed raw handles or `ObRef<T>`,
-     never `&T` over driver-writable memory. Generated export thunks arm
-     SMAP/PAN on entry (`arch::smap_enter` / `arch::smap_exit`, SMAP Stage 2)
-     except for explicit `leaf` CRT/RTL routines, and assert declared WDK IRQL
-     ceilings under `selftest`. A driver may hand a `KernelMode` request a
-     pointer into user space that it has already probed, as Windows allows,
-     so captures copy any user-range address with the fault-safe user copy
-     whatever the mode (`copy_from_caller_raw`, `security::capture_sd`,
-     `security::Copies::try_of_selected`);
-     the mode decides only whether to probe.
+     never `&T` over driver-writable memory. Irreducible non-SSDT DDI /
+     `METHOD_NEITHER` caller-memory reads/writes route through
+     `syscall::capture::ddi` (confined to an explicit allowlist). Generated
+     export thunks arm SMAP/PAN on entry (`arch::smap_enter` / `arch::smap_exit`,
+     SMAP Stage 2) except for explicit `leaf` CRT/RTL routines, and assert
+     declared WDK IRQL ceilings under `selftest`. A driver may hand a
+     `KernelMode` request a pointer into user space that it has already probed,
+     as Windows allows, so captures copy any user-range address with the
+     fault-safe user copy whatever the mode (`copy_from_caller_raw`,
+     `copy_to_caller_raw`, `security::capture_sd`,
+     `security::Copies::try_of_selected`); the mode decides only whether to
+     probe.
    - **Interior (`CONSTRUCTED`):** invariants hold by type construction;
-     ordinary safe Rust. Interior code calls interior functions, never
-     `syscall::nt::*` / `syscall::zw::*` or separated export shims.
-   - *Enforcer:* type visibility (`Requestor` constructors private to `syscall`,
-     private `kernel/export/shims.rs`, `#![deny(deprecated)]` on separated
-     export shims with `#[allow(deprecated)]` restricted to generated thunks,
-     non-lowering APIs), single-source `SyscallArg` service table with exact
-     `argc` verification against `kernel/syscall/services.tsv`,
-     `tools/unsafe_audit_gate.py` (`mode_lowering`, `ignored_user_params`,
-     and `interior_export_calls` all locked at `0` across every production
-     subsystem), linear `#[must_use]` `User*` / `Unsupported`
-     handles, `doc/design/image.md`, and `doc/design/syscalls.md`.
+     ordinary safe Rust. Interior code never names `User*` / `KernelOnlyPtr` /
+     `capture::Unsupported` wrapper types, never calls `syscall::nt::*` /
+     `syscall::zw::*` or separated export shims, and uses typed kernel-only
+     helpers instead of fabricating `Requestor::kernel()` on pure-kernel paths.
+   - *Enforcer:* type visibility (`Requestor` and raw-pointer `User*`
+     constructors private to `syscall`, private `kernel/export/shims.rs`,
+     `#![deny(deprecated)]` on separated export shims with `#[allow(deprecated)]`
+     restricted to generated thunks, non-lowering APIs), single-source
+     `SyscallArg` service table with exact `argc` verification against
+     `kernel/syscall/services.tsv`, `tools/unsafe_audit_gate.py`
+     (`syscall-adapter-boundary`, `syscall-adapter-lints`,
+     `user-wrapper-confinement`, `ddi-capture-confinement`,
+     `memory-user-confinement`, `mode_lowering`, `ignored_user_params`, and
+     `interior_export_calls` all enforced mechanically), linear `#[must_use]`
+     `User*` / `Unsupported` handles, `doc/design/image.md`, and
+     `doc/design/syscalls.md`.
 
 4. **Crossing values are plain data.** Values read from Ring 3 implement
    `FromBytes`; values written to Ring 3 implement `IntoBytes` (all bit patterns
@@ -180,7 +191,10 @@ points to the design document that holds the mechanism.
      `expect_used`, `panic`, `indexing_slicing`, `arithmetic_side_effects`)
      denied on untrusted-input parsers (`lib/pe`, `lib/acpi/{dmar,ivrs,iort}.rs`,
      `lib/registry/regf.rs`, `lib/security/ci.rs`, `lib/memory/{probe,vad,reloc,image}.rs`,
-     `lib/rtl/{format,scan,message,version}.rs`, `kernel/syscall/capture.rs`),
+     `lib/rtl/{format,scan,message,version}.rs`, `kernel/syscall/capture.rs`)
+     and every subsystem syscall boundary adapter (`kernel/*/syscalls.rs`,
+     enforced mechanically by `syscall-adapter-lints` in
+     `tools/unsafe_audit_gate.py`),
      deterministic host corruption sweeps in `make test`, hostile Ring 3
      syscall storm in `make gate-full`, and boundary mutants in
      `tools/mutants/`; `doc/TESTING.md`.

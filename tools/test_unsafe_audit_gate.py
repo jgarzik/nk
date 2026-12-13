@@ -925,6 +925,104 @@ class UnsafeAuditGateTests(unittest.TestCase):
             self.assertEqual(len(errs), 4, errs)
             self.assertTrue(all("resource-pushlock-confinement" in e for e in errs))
 
+    def test_syscall_adapter_boundary_and_totality_lints(self) -> None:
+        good_adapter = (
+            "#![deny(unsafe_code)]\n"
+            "#![deny(\n"
+            "    clippy::unwrap_used,\n"
+            "    clippy::expect_used,\n"
+            "    clippy::panic,\n"
+            "    clippy::indexing_slicing,\n"
+            "    clippy::arithmetic_side_effects\n"
+            ")]\n"
+            "pub(crate) fn foo() {}\n"
+        )
+        with scratch_dir() as tmp:
+            repo = make_repo(
+                pathlib.Path(tmp),
+                {
+                    "kernel/syscall/mod.rs": (
+                        "register_services! {\n"
+                        "    typed Implemented, NtFoo => crate::good::syscalls::foo, ZwFoo();\n"
+                        "    typed Implemented, NtBar => crate::bad::core::bar, ZwBar();\n"
+                        "    usermode_only Implemented, NtCallbackReturn => crate::arch::NtCallbackReturn, ZwCallbackReturn();\n"
+                        "}\n"
+                    ),
+                    "kernel/good/syscalls.rs": good_adapter,
+                    "kernel/weak/syscalls.rs": (
+                        "#![deny(unsafe_code)]\n"
+                        "#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing, clippy::arithmetic_side_effects)]\n"
+                        "#[allow(clippy::unwrap_used)]\n"
+                        "pub(crate) fn oops() {}\n"
+                    ),
+                    "kernel/missing/syscalls.rs": (
+                        "#![deny(unsafe_code)]\n"
+                        "pub(crate) fn incomplete() {}\n"
+                    ),
+                },
+            )
+            errs = gate.check_syscall_adapter_boundary(repo)
+            self.assertTrue(
+                any("NtBar" in e and "syscall-adapter-boundary" in e for e in errs),
+                errs,
+            )
+            self.assertFalse(any("NtCallbackReturn" in e for e in errs), errs)
+            self.assertFalse(any("kernel/good/syscalls.rs" in e for e in errs), errs)
+            self.assertTrue(
+                any("kernel/weak/syscalls.rs" in e and "clippy::unwrap_used" in e for e in errs),
+                errs,
+            )
+            self.assertTrue(
+                any("kernel/missing/syscalls.rs" in e and "clippy::arithmetic_side_effects" in e for e in errs),
+                errs,
+            )
+
+    def test_user_wrapper_confinement_blocks_non_adapter_production_files(self) -> None:
+        with scratch_dir() as tmp:
+            repo = make_repo(
+                pathlib.Path(tmp),
+                {
+                    "kernel/syscall/capture.rs": "pub struct UserOut<T>(T);\n",
+                    "kernel/foo/syscalls.rs": "fn ok(_x: UserOut<u32>, _y: KernelOnlyPtr<u8>) {}\n",
+                    "kernel/foo/core.rs": (
+                        "fn bad(_x: UserOut<u32>, _y: capture::Unsupported) {}\n"
+                        "#[cfg(feature = \"selftest\")]\n"
+                        "mod embedded_tests { fn test_ok(_z: UserIn<u32>) {} }\n"
+                    ),
+                    "kernel/io/secure.rs": "enum SddlError { Unsupported }\n",
+                },
+            )
+            errs = gate.check_user_wrapper_confinement(repo)
+            self.assertEqual(len(errs), 2, errs)
+            self.assertTrue(all("kernel/foo/core.rs" in e for e in errs), errs)
+
+    def test_ddi_capture_and_memory_user_confinement(self) -> None:
+        with scratch_dir() as tmp:
+            repo = make_repo(
+                pathlib.Path(tmp),
+                {
+                    "kernel/object/mod.rs": "fn ok() { let _ = crate::syscall::capture::ddi::read; }\n",
+                    "kernel/foo/bad_ddi.rs": (
+                        "use crate::syscall::capture::{ddi};\n"
+                        "fn bad() { let _ = crate::syscall::capture::ddi::read; }\n"
+                    ),
+                    "kernel/kcore/seh.rs": "fn ok() { let _ = crate::memory::user::UserRange::new; }\n",
+                    "kernel/memory/bad_local.rs": "fn bad() { let _ = super::user::UserRange::new(0, 1); }\n",
+                    "kernel/foo/bad_mu.rs": (
+                        "fn bad() { let _ = crate::memory::user::UserRange::new(0, 1); }\n"
+                        "#[cfg(feature = \"selftest\")]\n"
+                        "mod t { fn ok() { let _ = crate::memory::user::UserRange::new(0, 1); } }\n"
+                    ),
+                },
+            )
+            ddi_errs = gate.check_ddi_capture_confinement(repo)
+            self.assertEqual(len(ddi_errs), 2, ddi_errs)
+            self.assertTrue(all("kernel/foo/bad_ddi.rs" in e for e in ddi_errs), ddi_errs)
+            mu_errs = gate.check_memory_user_confinement(repo)
+            self.assertEqual(len(mu_errs), 2, mu_errs)
+            self.assertTrue(any("kernel/foo/bad_mu.rs" in e for e in mu_errs), mu_errs)
+            self.assertTrue(any("kernel/memory/bad_local.rs" in e for e in mu_errs), mu_errs)
+
 
 if __name__ == "__main__":
     unittest.main()
