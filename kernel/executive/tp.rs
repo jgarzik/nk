@@ -1603,7 +1603,7 @@ pub(crate) fn wait_for_work_via_worker_factory(
     if !deferred_work.is_null() {
         let cap = deferred_work.capture_buf()?;
         if let Some((port_handle, send_flags, send_msg)) = cap.capture_worker_deferred_alpc() {
-            crate::alpc::alpc_send_wait_receive_port(
+            crate::alpc::syscalls::alpc_send_wait_receive_port(
                 rq,
                 port_handle,
                 send_flags,

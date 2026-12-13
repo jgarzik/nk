@@ -723,23 +723,14 @@ impl Drop for SuspendedImpersonation {
     }
 }
 
-/// [`ZwOpenThreadTokenEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-zwopenthreadtokenex):
-/// a handle to the token the thread a handle names impersonates.
-/// `STATUS_NO_TOKEN` if it impersonates nobody, and
-/// `STATUS_CANT_OPEN_ANONYMOUS` if at the anonymous level; neither
-/// writes the caller's handle. A thread whose token is copied on open
-/// gets a handle to a new impersonation token at the thread's level.
-///
-/// `OpenAsSelf` chooses whose security the access check of the open is
-/// made with. An open by kernel mode is not checked, so it changes
-/// nothing here.
-pub(crate) fn open_thread_token_ex(
+/// Core of `NtOpenThreadToken` / `NtOpenThreadTokenEx`.
+pub(super) fn open_thread_token_ex_core(
     rq: &crate::syscall::capture::Requestor<'_>,
     thread_handle: nk_ntabi::ob::Handle,
     desired_access: u32,
     open_as_self: u8,
     handle_attributes: u32,
-    token_handle: crate::syscall::capture::UserOut<'_, nk_ntabi::ob::Handle>,
+    publish: impl FnOnce(handle::PendingHandle) -> Result<(), NTSTATUS>,
 ) -> NtResult {
     let me = thread::CurrentThread::current().ptr();
     let suspended = (open_as_self != 0).then(SuspendedImpersonation::suspend_current);
@@ -766,15 +757,10 @@ pub(crate) fn open_thread_token_ex(
                 ) {
                     None => Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES)),
                     Some(copy) => {
-                        let res = zwtoken::open_created(
-                            rq,
-                            &copy,
-                            desired_access,
-                            handle_attributes,
-                            token_handle,
-                        );
-                        if res == Ok(NtSuccess::SUCCESS)
-                            && worn.copy_on_open
+                        let pending =
+                            zwtoken::reserve_created(rq, &copy, desired_access, handle_attributes)?;
+                        publish(pending)?;
+                        if worn.copy_on_open
                             && !(open_as_self != 0 && core::ptr::eq(thread.as_ptr(), me))
                         {
                             set(
@@ -787,36 +773,26 @@ pub(crate) fn open_thread_token_ex(
                                 }),
                             );
                         }
-                        res
+                        Ok(NtSuccess::SUCCESS)
                     }
                 }
             } else {
-                zwtoken::open(
-                    rq,
-                    &worn.token,
-                    desired_access,
-                    handle_attributes,
-                    token_handle,
-                )
+                let pending =
+                    zwtoken::reserve_open(rq, &worn.token, desired_access, handle_attributes)?;
+                publish(pending)?;
+                Ok(NtSuccess::SUCCESS)
             }
         }
     }
 }
 
-/// [`NtImpersonateThread`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/):
-/// make `server_thread_handle` impersonate `client_thread_handle`'s security
-/// context (effective impersonation token or owning process primary token)
-/// at the level requested in `security_qos`.
-pub(crate) fn impersonate_thread(
+/// Core of `NtImpersonateThread` on an already-captured `SECURITY_QUALITY_OF_SERVICE`.
+pub(super) fn impersonate_thread_core(
     rq: &crate::syscall::capture::Requestor<'_>,
     server_thread_handle: nk_ntabi::ob::Handle,
     client_thread_handle: nk_ntabi::ob::Handle,
-    security_qos: crate::syscall::capture::UserIn<'_, SECURITY_QUALITY_OF_SERVICE>,
+    qos: SECURITY_QUALITY_OF_SERVICE,
 ) -> NtResult {
-    if security_qos.is_null() {
-        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
-    }
-    let qos = security_qos.read()?;
     if qos.ImpersonationLevel > SECURITY_DELEGATION {
         return Err(nk_ntabi::nt_err!(STATUS_BAD_IMPERSONATION_LEVEL));
     }

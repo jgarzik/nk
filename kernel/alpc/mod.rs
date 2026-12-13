@@ -19,30 +19,13 @@ mod attr;
 mod lpc;
 mod msg;
 mod port;
+pub(crate) mod syscalls;
 
 pub(crate) use attr::{AlpcGetMessageAttribute, AlpcInitializeMessageAttribute};
-pub(crate) use attr::{
-    alpc_create_port_section, alpc_create_resource_reserve, alpc_create_section_view,
-    alpc_create_security_context, alpc_delete_port_section, alpc_delete_resource_reserve,
-    alpc_delete_section_view, alpc_delete_security_context, alpc_revoke_security_context,
-};
-pub(crate) use lpc::{LpcRequestPort, LpcSendWaitReceivePort};
-pub(crate) use lpc::{
-    accept_connect_port, complete_connect_port, complete_kernel_connect_port, connect_port,
-    create_port, create_waitable_port, listen_port, reply_port, reply_wait_receive_port,
-    reply_wait_receive_port_ex, request_wait_reply_port, secure_connect_port,
-};
-pub(crate) use msg::{
-    alpc_cancel_message, alpc_impersonate_client_container_of_port,
-    alpc_impersonate_client_of_port, alpc_open_sender_process, alpc_open_sender_thread,
-    alpc_query_information_message, alpc_send_wait_receive_port, send_wait_receive_kernel,
-};
-pub(crate) use port::notify_thread_terminated;
+pub(crate) use lpc::{LpcRequestPort, LpcSendWaitReceivePort, complete_kernel_connect_port};
+pub(crate) use msg::send_wait_receive_kernel;
 pub(crate) use port::{
-    accept_kernel_connect, alpc_accept_connect_port, alpc_connect_port, alpc_connect_port_ex,
-    alpc_create_port, alpc_disconnect_port, alpc_query_information, alpc_set_information,
-    connect_kernel_port, create_kernel_port, register_thread_terminate_port,
-    set_default_hard_error_port,
+    accept_kernel_connect, connect_kernel_port, create_kernel_port, notify_thread_terminated,
 };
 
 use crate::executive::pushlock::PushLock;

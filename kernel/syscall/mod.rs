@@ -1860,7 +1860,7 @@ register_services! {
         object_attributes: UserIn<'_, nk_ntabi::ob::OBJECT_ATTRIBUTES>,
         reserve_type: u32,
     );
-    typed Implemented, NtSecureConnectPort => crate::alpc::secure_connect_port, ZwSecureConnectPort(
+    typed Implemented, NtSecureConnectPort => crate::alpc::syscalls::secure_connect_port, ZwSecureConnectPort(
         port_handle: UserOut<'_, Handle>,
         port_name: UserIn<'_, UNICODE_STRING>,
         security_qos: UserIn<'_, nk_ntabi::se::SECURITY_QUALITY_OF_SERVICE>,
@@ -1918,12 +1918,12 @@ register_services! {
     safe Implemented, NtSerializeBoot => crate::executive::misc::serialize_boot, ZwSerializeBoot();
 
     // ALPC and legacy LPC (`kernel/alpc`)
-    typed Implemented, NtAlpcCreatePort => crate::alpc::alpc_create_port, ZwAlpcCreatePort(
+    typed Implemented, NtAlpcCreatePort => crate::alpc::syscalls::alpc_create_port, ZwAlpcCreatePort(
         port_handle: UserOut<'_, Handle>,
         object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
         port_attributes: UserIn<'_, ALPC_PORT_ATTRIBUTES>,
     );
-    typed Implemented, NtAlpcConnectPort => crate::alpc::alpc_connect_port, ZwAlpcConnectPort(
+    typed Implemented, NtAlpcConnectPort => crate::alpc::syscalls::alpc_connect_port, ZwAlpcConnectPort(
         port_handle: UserOut<'_, Handle>,
         port_name: UserIn<'_, UNICODE_STRING>,
         object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
@@ -1936,7 +1936,7 @@ register_services! {
         in_message_attributes: UserInOut<'_, ALPC_MESSAGE_ATTRIBUTES>,
         timeout: UserIn<'_, i64>,
     );
-    typed Implemented, NtAlpcConnectPortEx => crate::alpc::alpc_connect_port_ex, ZwAlpcConnectPortEx(
+    typed Implemented, NtAlpcConnectPortEx => crate::alpc::syscalls::alpc_connect_port_ex, ZwAlpcConnectPortEx(
         port_handle: UserOut<'_, Handle>,
         connection_port_oa: UserIn<'_, OBJECT_ATTRIBUTES>,
         client_port_oa: UserIn<'_, OBJECT_ATTRIBUTES>,
@@ -1949,7 +1949,7 @@ register_services! {
         in_message_attributes: UserInOut<'_, ALPC_MESSAGE_ATTRIBUTES>,
         timeout: UserIn<'_, i64>,
     );
-    typed Implemented, NtAlpcAcceptConnectPort => crate::alpc::alpc_accept_connect_port, ZwAlpcAcceptConnectPort(
+    typed Implemented, NtAlpcAcceptConnectPort => crate::alpc::syscalls::alpc_accept_connect_port, ZwAlpcAcceptConnectPort(
         port_handle: UserOut<'_, Handle>,
         connection_port_handle: Handle,
         flags: u32,
@@ -1960,7 +1960,7 @@ register_services! {
         connection_message_attributes: UserInOut<'_, ALPC_MESSAGE_ATTRIBUTES>,
         accept_connection: u8,
     );
-    typed Implemented, NtAlpcSendWaitReceivePort => crate::alpc::alpc_send_wait_receive_port, ZwAlpcSendWaitReceivePort(
+    typed Implemented, NtAlpcSendWaitReceivePort => crate::alpc::syscalls::alpc_send_wait_receive_port, ZwAlpcSendWaitReceivePort(
         port_handle: Handle,
         flags: u32,
         send_message: UserInOut<'_, PORT_MESSAGE>,
@@ -1970,29 +1970,29 @@ register_services! {
         receive_message_attributes: UserInOut<'_, ALPC_MESSAGE_ATTRIBUTES>,
         timeout: UserIn<'_, i64>,
     );
-    safe Implemented, NtAlpcDisconnectPort => crate::alpc::alpc_disconnect_port, ZwAlpcDisconnectPort(
+    safe Implemented, NtAlpcDisconnectPort => crate::alpc::syscalls::alpc_disconnect_port, ZwAlpcDisconnectPort(
         port_handle: Handle,
         flags: u32,
     );
-    typed Implemented, NtAlpcCancelMessage => crate::alpc::alpc_cancel_message, ZwAlpcCancelMessage(
+    typed Implemented, NtAlpcCancelMessage => crate::alpc::syscalls::alpc_cancel_message, ZwAlpcCancelMessage(
         port_handle: Handle,
         flags: u32,
         message_context: UserInOut<'_, ALPC_CONTEXT_ATTR>,
     );
-    typed Implemented, NtAlpcSetInformation => crate::alpc::alpc_set_information, ZwAlpcSetInformation(
+    typed Implemented, NtAlpcSetInformation => crate::alpc::syscalls::alpc_set_information, ZwAlpcSetInformation(
         port_handle: Handle,
         port_information_class: u32,
         port_information: UserInBuf<'_>[length as usize],
         length: u32,
     );
-    typed Implemented, NtAlpcQueryInformation => crate::alpc::alpc_query_information, ZwAlpcQueryInformation(
+    typed Implemented, NtAlpcQueryInformation => crate::alpc::syscalls::alpc_query_information, ZwAlpcQueryInformation(
         port_handle: Handle,
         port_information_class: u32,
         port_information: UserOutBuf<'_>[length as usize],
         length: u32,
         return_length: UserOut<'_, u32>,
     );
-    typed Implemented, NtAlpcQueryInformationMessage => crate::alpc::alpc_query_information_message, ZwAlpcQueryInformationMessage(
+    typed Implemented, NtAlpcQueryInformationMessage => crate::alpc::syscalls::alpc_query_information_message, ZwAlpcQueryInformationMessage(
         port_handle: Handle,
         port_message: UserIn<'_, PORT_MESSAGE>,
         message_information_class: u32,
@@ -2000,7 +2000,7 @@ register_services! {
         length: u32,
         return_length: UserOut<'_, u32>,
     );
-    typed Implemented, NtAlpcCreatePortSection => crate::alpc::alpc_create_port_section, ZwAlpcCreatePortSection(
+    typed Implemented, NtAlpcCreatePortSection => crate::alpc::syscalls::alpc_create_port_section, ZwAlpcCreatePortSection(
         port_handle: Handle,
         flags: u32,
         section_handle: Handle,
@@ -2008,58 +2008,58 @@ register_services! {
         alpc_section_handle: UserOut<'_, UserVa>,
         actual_section_size: UserOut<'_, usize>,
     );
-    typed Implemented, NtAlpcDeletePortSection => crate::alpc::alpc_delete_port_section, ZwAlpcDeletePortSection(
+    typed Implemented, NtAlpcDeletePortSection => crate::alpc::syscalls::alpc_delete_port_section, ZwAlpcDeletePortSection(
         port_handle: Handle,
         flags: u32,
         section_handle: UserVa,
     );
-    typed Implemented, NtAlpcCreateSectionView => crate::alpc::alpc_create_section_view, ZwAlpcCreateSectionView(
+    typed Implemented, NtAlpcCreateSectionView => crate::alpc::syscalls::alpc_create_section_view, ZwAlpcCreateSectionView(
         port_handle: Handle,
         flags: u32,
         view_attributes: UserInOut<'_, ALPC_DATA_VIEW_ATTR>,
     );
-    typed Implemented, NtAlpcDeleteSectionView => crate::alpc::alpc_delete_section_view, ZwAlpcDeleteSectionView(
+    typed Implemented, NtAlpcDeleteSectionView => crate::alpc::syscalls::alpc_delete_section_view, ZwAlpcDeleteSectionView(
         port_handle: Handle,
         flags: u32,
         view_base: UserVa,
     );
-    typed Implemented, NtAlpcCreateResourceReserve => crate::alpc::alpc_create_resource_reserve, ZwAlpcCreateResourceReserve(
+    typed Implemented, NtAlpcCreateResourceReserve => crate::alpc::syscalls::alpc_create_resource_reserve, ZwAlpcCreateResourceReserve(
         port_handle: Handle,
         flags: u32,
         message_size: usize,
         resource_id: UserOut<'_, UserVa>,
     );
-    typed Implemented, NtAlpcDeleteResourceReserve => crate::alpc::alpc_delete_resource_reserve, ZwAlpcDeleteResourceReserve(
+    typed Implemented, NtAlpcDeleteResourceReserve => crate::alpc::syscalls::alpc_delete_resource_reserve, ZwAlpcDeleteResourceReserve(
         port_handle: Handle,
         flags: u32,
         resource_id: UserVa,
     );
-    typed Implemented, NtAlpcCreateSecurityContext => crate::alpc::alpc_create_security_context, ZwAlpcCreateSecurityContext(
+    typed Implemented, NtAlpcCreateSecurityContext => crate::alpc::syscalls::alpc_create_security_context, ZwAlpcCreateSecurityContext(
         port_handle: Handle,
         flags: u32,
         security_attribute: UserInOut<'_, ALPC_SECURITY_ATTR>,
     );
-    typed Implemented, NtAlpcDeleteSecurityContext => crate::alpc::alpc_delete_security_context, ZwAlpcDeleteSecurityContext(
+    typed Implemented, NtAlpcDeleteSecurityContext => crate::alpc::syscalls::alpc_delete_security_context, ZwAlpcDeleteSecurityContext(
         port_handle: Handle,
         flags: u32,
         context_handle: UserVa,
     );
-    typed Implemented, NtAlpcRevokeSecurityContext => crate::alpc::alpc_revoke_security_context, ZwAlpcRevokeSecurityContext(
+    typed Implemented, NtAlpcRevokeSecurityContext => crate::alpc::syscalls::alpc_revoke_security_context, ZwAlpcRevokeSecurityContext(
         port_handle: Handle,
         flags: u32,
         context_handle: UserVa,
     );
-    typed Implemented, NtAlpcImpersonateClientOfPort => crate::alpc::alpc_impersonate_client_of_port, ZwAlpcImpersonateClientOfPort(
+    typed Implemented, NtAlpcImpersonateClientOfPort => crate::alpc::syscalls::alpc_impersonate_client_of_port, ZwAlpcImpersonateClientOfPort(
         port_handle: Handle,
         message: UserIn<'_, PORT_MESSAGE>,
         flags: u32,
     );
-    typed Implemented, NtAlpcImpersonateClientContainerOfPort => crate::alpc::alpc_impersonate_client_container_of_port, ZwAlpcImpersonateClientContainerOfPort(
+    typed Implemented, NtAlpcImpersonateClientContainerOfPort => crate::alpc::syscalls::alpc_impersonate_client_container_of_port, ZwAlpcImpersonateClientContainerOfPort(
         port_handle: Handle,
         message: UserIn<'_, PORT_MESSAGE>,
         flags: u32,
     );
-    typed Implemented, NtAlpcOpenSenderProcess => crate::alpc::alpc_open_sender_process, ZwAlpcOpenSenderProcess(
+    typed Implemented, NtAlpcOpenSenderProcess => crate::alpc::syscalls::alpc_open_sender_process, ZwAlpcOpenSenderProcess(
         process_handle: UserOut<'_, Handle>,
         port_handle: Handle,
         port_message: UserIn<'_, PORT_MESSAGE>,
@@ -2067,7 +2067,7 @@ register_services! {
         desired_access: u32,
         object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
     );
-    typed Implemented, NtAlpcOpenSenderThread => crate::alpc::alpc_open_sender_thread, ZwAlpcOpenSenderThread(
+    typed Implemented, NtAlpcOpenSenderThread => crate::alpc::syscalls::alpc_open_sender_thread, ZwAlpcOpenSenderThread(
         thread_handle: UserOut<'_, Handle>,
         port_handle: Handle,
         port_message: UserIn<'_, PORT_MESSAGE>,
@@ -2075,7 +2075,7 @@ register_services! {
         desired_access: u32,
         object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
     );
-    typed Implemented, NtConnectPort => crate::alpc::connect_port, ZwConnectPort(
+    typed Implemented, NtConnectPort => crate::alpc::syscalls::connect_port, ZwConnectPort(
         port_handle: UserOut<'_, Handle>,
         port_name: UserIn<'_, UNICODE_STRING>,
         security_qos: UserIn<'_, SECURITY_QUALITY_OF_SERVICE>,
@@ -2085,25 +2085,25 @@ register_services! {
         connection_information: UserInOutBuf<'_>[DynLen::U32(connection_information_length)],
         connection_information_length: UserOut<'_, u32>,
     );
-    typed Implemented, NtRequestWaitReplyPort => crate::alpc::request_wait_reply_port, ZwRequestWaitReplyPort(
+    typed Implemented, NtRequestWaitReplyPort => crate::alpc::syscalls::request_wait_reply_port, ZwRequestWaitReplyPort(
         port_handle: Handle,
         request_message: UserIn<'_, PORT_MESSAGE>,
         reply_message: UserMsgOut<'_>,
     );
-    typed Implemented, NtReplyWaitReceivePort => crate::alpc::reply_wait_receive_port, ZwReplyWaitReceivePort(
+    typed Implemented, NtReplyWaitReceivePort => crate::alpc::syscalls::reply_wait_receive_port, ZwReplyWaitReceivePort(
         port_handle: Handle,
         port_context: UserOut<'_, UserVa>,
         reply_message: UserIn<'_, PORT_MESSAGE>,
         receive_message: UserMsgOut<'_>,
     );
-    typed Implemented, NtReplyWaitReceivePortEx => crate::alpc::reply_wait_receive_port_ex, ZwReplyWaitReceivePortEx(
+    typed Implemented, NtReplyWaitReceivePortEx => crate::alpc::syscalls::reply_wait_receive_port_ex, ZwReplyWaitReceivePortEx(
         port_handle: Handle,
         port_context: UserOut<'_, UserVa>,
         reply_message: UserIn<'_, PORT_MESSAGE>,
         receive_message: UserMsgOut<'_>,
         timeout: UserIn<'_, i64>,
     );
-    typed Implemented, NtAcceptConnectPort => crate::alpc::accept_connect_port, ZwAcceptConnectPort(
+    typed Implemented, NtAcceptConnectPort => crate::alpc::syscalls::accept_connect_port, ZwAcceptConnectPort(
         port_handle: UserOut<'_, Handle>,
         port_context: UserVa,
         connection_request: UserIn<'_, PORT_MESSAGE>,
@@ -2111,7 +2111,7 @@ register_services! {
         server_view: UserInOut<'_, PORT_VIEW>,
         client_view: UserOut<'_, REMOTE_PORT_VIEW>,
     );
-    safe Implemented, NtCompleteConnectPort => crate::alpc::complete_connect_port, ZwCompleteConnectPort(
+    safe Implemented, NtCompleteConnectPort => crate::alpc::syscalls::complete_connect_port, ZwCompleteConnectPort(
         port_handle: Handle,
     );
 
@@ -2147,7 +2147,7 @@ register_services! {
         job_handle: nk_ntabi::ob::Handle,
         exit_status: NTSTATUS,
     );
-    typed Partial, NtSetInformationToken => crate::security::zwtoken::set_information_token, ZwSetInformationToken(
+    typed Partial, NtSetInformationToken => crate::security::syscalls::set_information_token, ZwSetInformationToken(
         token_handle: Handle,
         token_information_class: u32,
         token_information: UserInBuf<'_>[token_information_length as usize],
@@ -2256,21 +2256,21 @@ register_services! {
         object_information: UserInBuf<'_>[object_information_length as usize],
         object_information_length: u32,
     );
-    typed Implemented, NtCreatePort => crate::alpc::create_port, ZwCreatePort(
+    typed Implemented, NtCreatePort => crate::alpc::syscalls::create_port, ZwCreatePort(
         port_handle: UserOut<'_, Handle>,
         object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
         max_connection_info_length: u32,
         max_message_length: u32,
         max_pool_usage: u32,
     );
-    typed Implemented, NtListenPort => crate::alpc::listen_port, ZwListenPort(
+    typed Implemented, NtListenPort => crate::alpc::syscalls::listen_port, ZwListenPort(
         port_handle: Handle,
         connection_request: UserMsgOut<'_>,
     );
-    safe Partial, NtRegisterThreadTerminatePort => crate::alpc::register_thread_terminate_port, ZwRegisterThreadTerminatePort(
+    safe Partial, NtRegisterThreadTerminatePort => crate::alpc::syscalls::register_thread_terminate_port, ZwRegisterThreadTerminatePort(
         port_handle: Handle,
     );
-    safe Partial, NtSetDefaultHardErrorPort => crate::alpc::set_default_hard_error_port, ZwSetDefaultHardErrorPort(
+    safe Partial, NtSetDefaultHardErrorPort => crate::alpc::syscalls::set_default_hard_error_port, ZwSetDefaultHardErrorPort(
         default_hard_error_port: Handle,
     );
     typed Implemented, NtCreateTimer => crate::executive::tp::create_timer, ZwCreateTimer(
@@ -2374,7 +2374,7 @@ register_services! {
     );
 
     // Security (`kernel/se`)
-    typed Partial, NtQuerySecurityAttributesToken => crate::security::zwtoken::query_security_attributes_token, ZwQuerySecurityAttributesToken(
+    typed Partial, NtQuerySecurityAttributesToken => crate::security::syscalls::query_security_attributes_token, ZwQuerySecurityAttributesToken(
         token_handle: Handle,
         attributes: UserInBuf<'_>[(number_of_attributes as usize).saturating_mul(core::mem::size_of::<UNICODE_STRING>())],
         number_of_attributes: u32,
@@ -2382,7 +2382,7 @@ register_services! {
         length: u32,
         return_length: UserOut<'_, u32>,
     );
-    typed Implemented, NtDuplicateToken => crate::security::zwtoken::duplicate_token, ZwDuplicateToken(
+    typed Implemented, NtDuplicateToken => crate::security::syscalls::duplicate_token, ZwDuplicateToken(
         existing_handle: Handle,
         desired_access: u32,
         object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
@@ -2390,34 +2390,34 @@ register_services! {
         token_type: u32,
         new_handle: UserOut<'_, Handle>,
     );
-    safe Implemented, NtImpersonateAnonymousToken => crate::security::impersonate::impersonate_anonymous_token, ZwImpersonateAnonymousToken(
+    safe Implemented, NtImpersonateAnonymousToken => crate::security::syscalls::impersonate_anonymous_token, ZwImpersonateAnonymousToken(
         thread_handle: Handle,
     );
-    typed Implemented, NtOpenProcessToken => crate::security::zwtoken::open_process_token, ZwOpenProcessToken(
+    typed Implemented, NtOpenProcessToken => crate::security::syscalls::open_process_token, ZwOpenProcessToken(
         process_handle: Handle,
         desired_access: u32,
         token_handle: UserOut<'_, Handle>,
     );
-    typed Implemented, NtOpenProcessTokenEx => crate::security::zwtoken::open_process_token_ex, ZwOpenProcessTokenEx(
+    typed Implemented, NtOpenProcessTokenEx => crate::security::syscalls::open_process_token_ex, ZwOpenProcessTokenEx(
         process_handle: Handle,
         desired_access: u32,
         handle_attributes: u32,
         token_handle: UserOut<'_, Handle>,
     );
-    typed Implemented, NtOpenThreadToken => crate::security::zwtoken::open_thread_token, ZwOpenThreadToken(
+    typed Implemented, NtOpenThreadToken => crate::security::syscalls::open_thread_token, ZwOpenThreadToken(
         thread_handle: Handle,
         desired_access: u32,
         open_as_self: u8,
         token_handle: UserOut<'_, Handle>,
     );
-    typed Implemented, NtOpenThreadTokenEx => crate::security::impersonate::open_thread_token_ex, ZwOpenThreadTokenEx(
+    typed Implemented, NtOpenThreadTokenEx => crate::security::syscalls::open_thread_token_ex, ZwOpenThreadTokenEx(
         thread_handle: Handle,
         desired_access: u32,
         open_as_self: u8,
         handle_attributes: u32,
         token_handle: UserOut<'_, Handle>,
     );
-    typed Partial, NtAdjustPrivilegesToken => crate::security::zwtoken::adjust_privileges_token, ZwAdjustPrivilegesToken(
+    typed Partial, NtAdjustPrivilegesToken => crate::security::syscalls::adjust_privileges_token, ZwAdjustPrivilegesToken(
         token_handle: Handle,
         disable_all_privileges: u8,
         new_state: UserCounted<'_, TokenPrivilegesSpec>,
@@ -2425,26 +2425,26 @@ register_services! {
         previous_state: UserOutBuf<'_>[buffer_length as usize],
         return_length: UserOut<'_, u32>,
     );
-    typed Implemented, NtQueryInformationToken => crate::security::zwtoken::query_information_token, ZwQueryInformationToken(
+    typed Implemented, NtQueryInformationToken => crate::security::syscalls::query_information_token, ZwQueryInformationToken(
         token_handle: Handle,
         class: u32,
         buffer: UserOutBuf<'_>[length as usize],
         length: u32,
         return_length: UserOut<'_, u32>,
     );
-    typed Implemented, NtQuerySecurityObject => crate::security::query_security_object, ZwQuerySecurityObject(
+    typed Implemented, NtQuerySecurityObject => crate::security::syscalls::query_security_object, ZwQuerySecurityObject(
         handle: Handle,
         security_information: u32,
         security_descriptor: UserOutBuf<'_>[length as usize],
         length: u32,
         length_needed: UserOut<'_, u32>,
     );
-    typed Implemented, NtSetSecurityObject => crate::security::set_security_object, ZwSetSecurityObject(
+    typed Implemented, NtSetSecurityObject => crate::security::syscalls::set_security_object, ZwSetSecurityObject(
         handle: Handle,
         information: u32,
         descriptor: UserSelfDelimited<'_>,
     );
-    typed Implemented, NtAccessCheck => crate::security::access::nt_access_check, ZwAccessCheck(
+    typed Implemented, NtAccessCheck => crate::security::syscalls::nt_access_check, ZwAccessCheck(
         security_descriptor: UserSelfDelimited<'_>,
         client_token: Handle,
         desired_access: u32,
@@ -2454,7 +2454,7 @@ register_services! {
         granted_access: UserOut<'_, u32>,
         access_status: UserOut<'_, NTSTATUS>,
     );
-    typed Partial, NtAccessCheckByType => crate::security::access::nt_access_check_by_type, ZwAccessCheckByType(
+    typed Partial, NtAccessCheckByType => crate::security::syscalls::nt_access_check_by_type, ZwAccessCheckByType(
         security_descriptor: UserSelfDelimited<'_>,
         principal_self_sid: UserSelfDelimited<'_>,
         client_token: Handle,
@@ -2467,7 +2467,7 @@ register_services! {
         granted_access: UserOut<'_, u32>,
         access_status: UserOut<'_, NTSTATUS>,
     );
-    typed Partial, NtAccessCheckAndAuditAlarm => crate::security::access::nt_access_check_and_audit_alarm, ZwAccessCheckAndAuditAlarm(
+    typed Partial, NtAccessCheckAndAuditAlarm => crate::security::syscalls::nt_access_check_and_audit_alarm, ZwAccessCheckAndAuditAlarm(
         subsystem_name: UserIn<'_, UNICODE_STRING>,
         handle_id: UserVa,
         object_type_name: UserIn<'_, UNICODE_STRING>,
@@ -2480,7 +2480,7 @@ register_services! {
         access_status: UserOut<'_, NTSTATUS>,
         generate_on_close: UserOut<'_, u8>,
     );
-    typed Partial, NtAccessCheckByTypeAndAuditAlarm => crate::security::access::nt_access_check_by_type_and_audit_alarm, ZwAccessCheckByTypeAndAuditAlarm(
+    typed Partial, NtAccessCheckByTypeAndAuditAlarm => crate::security::syscalls::nt_access_check_by_type_and_audit_alarm, ZwAccessCheckByTypeAndAuditAlarm(
         subsystem_name: UserIn<'_, UNICODE_STRING>,
         handle_id: UserVa,
         object_type_name: UserIn<'_, UNICODE_STRING>,
@@ -2498,17 +2498,17 @@ register_services! {
         access_status: UserOut<'_, NTSTATUS>,
         generate_on_close: UserOut<'_, u8>,
     );
-    typed Partial, NtCloseObjectAuditAlarm => crate::security::audit::close_object_audit_alarm, ZwCloseObjectAuditAlarm(
+    typed Partial, NtCloseObjectAuditAlarm => crate::security::syscalls::close_object_audit_alarm, ZwCloseObjectAuditAlarm(
         subsystem_name: Unsupported,
         handle_id: UserVa,
         generate_on_close: u8,
     );
-    typed Partial, NtDeleteObjectAuditAlarm => crate::security::audit::delete_object_audit_alarm, ZwDeleteObjectAuditAlarm(
+    typed Partial, NtDeleteObjectAuditAlarm => crate::security::syscalls::delete_object_audit_alarm, ZwDeleteObjectAuditAlarm(
         subsystem_name: Unsupported,
         handle_id: UserVa,
         generate_on_close: u8,
     );
-    typed Partial, NtPrivilegeObjectAuditAlarm => crate::security::audit::privilege_object_audit_alarm, ZwPrivilegeObjectAuditAlarm(
+    typed Partial, NtPrivilegeObjectAuditAlarm => crate::security::syscalls::privilege_object_audit_alarm, ZwPrivilegeObjectAuditAlarm(
         subsystem_name: Unsupported,
         handle_id: UserVa,
         client_token: nk_ntabi::ob::Handle,
@@ -2516,19 +2516,19 @@ register_services! {
         privileges: Unsupported,
         access_granted: u8,
     );
-    typed Partial, NtPrivilegedServiceAuditAlarm => crate::security::audit::privileged_service_audit_alarm, ZwPrivilegedServiceAuditAlarm(
+    typed Partial, NtPrivilegedServiceAuditAlarm => crate::security::syscalls::privileged_service_audit_alarm, ZwPrivilegedServiceAuditAlarm(
         subsystem_name: Unsupported,
         service_name: Unsupported,
         client_token: nk_ntabi::ob::Handle,
         privileges: Unsupported,
         access_granted: u8,
     );
-    typed Implemented, NtCompareTokens => crate::security::zwtoken::compare_tokens, ZwCompareTokens(
+    typed Implemented, NtCompareTokens => crate::security::syscalls::compare_tokens, ZwCompareTokens(
         first_token_handle: Handle,
         second_token_handle: Handle,
         equal: UserOut<'_, u8>,
     );
-    typed Implemented, NtImpersonateThread => crate::security::impersonate::impersonate_thread, ZwImpersonateThread(
+    typed Implemented, NtImpersonateThread => crate::security::syscalls::impersonate_thread, ZwImpersonateThread(
         server_thread_handle: Handle,
         client_thread_handle: Handle,
         security_qos: UserIn<'_, SECURITY_QUALITY_OF_SERVICE>,
@@ -2594,14 +2594,14 @@ register_services! {
         first_handle: Handle,
         second_handle: Handle,
     );
-    typed Implemented, NtCreateWaitablePort => crate::alpc::create_waitable_port, ZwCreateWaitablePort(
+    typed Implemented, NtCreateWaitablePort => crate::alpc::syscalls::create_waitable_port, ZwCreateWaitablePort(
         port_handle: UserOut<'_, Handle>,
         object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
         max_connection_info_length: u32,
         max_message_length: u32,
         max_pool_usage: u32,
     );
-    typed Implemented, NtReplyPort => crate::alpc::reply_port, ZwReplyPort(
+    typed Implemented, NtReplyPort => crate::alpc::syscalls::reply_port, ZwReplyPort(
         port_handle: Handle,
         reply_message: UserIn<'_, PORT_MESSAGE>,
     );
@@ -2648,12 +2648,12 @@ register_services! {
         extended_parameters: UserInBuf<'_>[(extended_parameter_count as usize).saturating_mul(core::mem::size_of::<nk_ntabi::mm::MEM_EXTENDED_PARAMETER>())],
         extended_parameter_count: u32,
     );
-    typed Implemented, NtPrivilegeCheck => crate::security::zwtoken::privilege_check, ZwPrivilegeCheck(
+    typed Implemented, NtPrivilegeCheck => crate::security::syscalls::privilege_check, ZwPrivilegeCheck(
         client_token: Handle,
         required_privileges: UserCountedInOut<'_, PrivilegeSetSpec>,
         result: UserOut<'_, u8>,
     );
-    typed Partial, NtFilterToken => crate::security::zwtoken::filter_token, ZwFilterToken(
+    typed Partial, NtFilterToken => crate::security::syscalls::filter_token, ZwFilterToken(
         existing_token_handle: Handle,
         flags: u32,
         sids_to_disable: UserCounted<'_, TokenGroupsSpec>,
@@ -2661,7 +2661,7 @@ register_services! {
         restricted_sids: UserCounted<'_, TokenGroupsSpec>,
         new_token_handle: UserOut<'_, Handle>,
     );
-    typed Partial, NtCreateToken => crate::security::zwtoken::create_token, ZwCreateToken(
+    typed Partial, NtCreateToken => crate::security::syscalls::create_token, ZwCreateToken(
         token_handle: UserOut<'_, Handle>,
         desired_access: u32,
         object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
@@ -2676,7 +2676,7 @@ register_services! {
         default_dacl: UserInBuf<'_>[8],
         source: UserInBuf<'_>[16],
     );
-    typed Partial, NtCreateTokenEx => crate::security::zwtoken::create_token_ex, ZwCreateTokenEx(
+    typed Partial, NtCreateTokenEx => crate::security::syscalls::create_token_ex, ZwCreateTokenEx(
         token_handle: UserOut<'_, Handle>,
         desired_access: u32,
         object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
@@ -2695,7 +2695,7 @@ register_services! {
         default_dacl: UserInBuf<'_>[8],
         source: UserInBuf<'_>[16],
     );
-    typed Partial, NtCreateLowBoxToken => crate::security::zwtoken::create_low_box_token, ZwCreateLowBoxToken(
+    typed Partial, NtCreateLowBoxToken => crate::security::syscalls::create_low_box_token, ZwCreateLowBoxToken(
         token_handle: UserOut<'_, Handle>,
         existing_token_handle: Handle,
         desired_access: u32,
@@ -2706,7 +2706,7 @@ register_services! {
         handle_count: u32,
         handles: UserIn<'_, Handle>,
     );
-    typed Partial, NtAdjustGroupsToken => crate::security::zwtoken::adjust_groups_token, ZwAdjustGroupsToken(
+    typed Partial, NtAdjustGroupsToken => crate::security::syscalls::adjust_groups_token, ZwAdjustGroupsToken(
         token_handle: Handle,
         reset_to_default: u8,
         new_state: UserCounted<'_, TokenGroupsSpec>,
@@ -2725,7 +2725,7 @@ register_services! {
         variable_name: Unsupported,
         variable_value: Unsupported,
     );
-    typed Partial, NtGetCachedSigningLevel => crate::security::zwtoken::get_cached_signing_level, ZwGetCachedSigningLevel(
+    typed Partial, NtGetCachedSigningLevel => crate::security::syscalls::get_cached_signing_level, ZwGetCachedSigningLevel(
         file: Handle,
         flags: UserOut<'_, u32>,
         signing_level: UserOut<'_, u8>,
@@ -2733,14 +2733,14 @@ register_services! {
         thumbprint_size: UserOut<'_, u32>,
         thumbprint_algorithm: UserOut<'_, u32>,
     );
-    typed Partial, NtSetCachedSigningLevel => crate::security::zwtoken::set_cached_signing_level, ZwSetCachedSigningLevel(
+    typed Partial, NtSetCachedSigningLevel => crate::security::syscalls::set_cached_signing_level, ZwSetCachedSigningLevel(
         flags: u32,
         input_signing_level: u8,
         source_files: Unsupported,
         source_file_count: u32,
         target_file: Handle,
     );
-    safe Implemented, NtCompareSigningLevels => crate::security::zwtoken::compare_signing_levels, ZwCompareSigningLevels(
+    safe Implemented, NtCompareSigningLevels => crate::security::syscalls::compare_signing_levels, ZwCompareSigningLevels(
         first: u8,
         second: u8,
     );

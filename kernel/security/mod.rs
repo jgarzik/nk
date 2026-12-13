@@ -17,6 +17,7 @@ pub(crate) mod descriptor;
 pub(crate) mod impersonate;
 pub(crate) mod rm;
 pub(crate) mod sid;
+pub(crate) mod syscalls;
 pub(crate) mod token;
 pub(crate) mod zwtoken;
 
@@ -1915,15 +1916,13 @@ impl Copies {
     }
 }
 
-/// [`NtQuerySecurityObject`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-zwquerysecurityobject).
-pub(crate) fn query_security_object(
+/// Core of `NtQuerySecurityObject`: fetch the filtered self-relative security
+/// descriptor bytes for `handle` and `security_information`.
+pub(super) fn query_security_object_bytes(
     rq: &crate::syscall::capture::Requestor<'_>,
     handle: nk_ntabi::ob::Handle,
     security_information: u32,
-    mut security_descriptor: crate::syscall::capture::UserOutBuf<'_>,
-    length: u32,
-    length_needed: crate::syscall::capture::UserOut<'_, u32>,
-) -> NtResult {
+) -> Result<Vec<u8>, NtError> {
     const READ_CONTROL: u32 = 0x0002_0000;
     const ACCESS_SYSTEM_SECURITY: u32 = 0x0100_0000;
     const SACL_SECURITY_INFORMATION: u32 = 0x0000_0008;
@@ -1971,27 +1970,15 @@ pub(crate) fn query_security_object(
     } else {
         return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
     };
-    let needed = u32::try_from(filtered.len())
-        .map_err(|_| nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES))?;
-    length_needed.write_opt(needed)?;
-    if length < needed {
-        return Err(nk_ntabi::nt_err!(STATUS_BUFFER_TOO_SMALL));
-    }
-    if !filtered.is_empty() {
-        security_descriptor.copy_from_slice(&filtered)?;
-    }
-    Ok(NtSuccess::SUCCESS)
+    Ok(filtered)
 }
 
-/// [`NtSetSecurityObject`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-zwsetsecurityobject):
-/// replace the parts of the object's security descriptor that `information`
-/// names with those of `descriptor`, checking the handle's granted access and
-/// capturing `descriptor` according to `PreviousMode`.
-pub(crate) fn set_security_object(
+/// Core of `NtSetSecurityObject` on an already-captured security descriptor.
+pub(super) fn set_security_object_captured(
     rq: &crate::syscall::capture::Requestor<'_>,
     handle: nk_ntabi::ob::Handle,
     information: u32,
-    descriptor: crate::syscall::capture::UserSelfDelimited<'_>,
+    captured: Copies,
 ) -> NtResult {
     use crate::object::handle;
     const OWNER_SECURITY_INFORMATION: u32 = 0x0000_0001;
@@ -2016,7 +2003,6 @@ pub(crate) fn set_security_object(
     if (information & SACL_SECURITY_INFORMATION) != 0 {
         req_access |= ACCESS_SYSTEM_SECURITY;
     }
-    let captured = descriptor.capture_sd()?;
     if rq.is_user()
         && (information & OWNER_SECURITY_INFORMATION) != 0
         && let Some(owner) = captured.parts().owner()
