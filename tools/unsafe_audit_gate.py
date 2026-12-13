@@ -124,6 +124,12 @@ TCB_CATEGORIES = frozenset(
     }
 )
 EXPORT_BOUNDARY_FILE_RE = re.compile(r"^kernel/[^/]+/exports(?:/[^/]+)?\.rs$")
+EXPORT_DEF_ENTRY_RE = re.compile(
+    r"^\s*(?:impl|partial)\s+(?P<kind>\S+)\s+(?P<sym>\S+)\s*=>\s*(?P<rhs>\S+)"
+)
+EXPORT_ALLOWED_TARGET_RE = re.compile(
+    r"^(?:[a-z0-9_]+::exports::[A-Za-z0-9_]+|(?:arch|export|syscall)::[A-Za-z0-9_:]+)$"
+)
 TCB_LINE_RE = re.compile(r"^(?P<path>\S+)\s+#\s+(?P<cat>[a-z-]+)$")
 
 # Files gated behind `#[cfg(feature = "selftest")]` at their `mod` declaration.
@@ -1155,6 +1161,16 @@ def check_tcb_manifest(repo: pathlib.Path, tcb_path: pathlib.Path) -> list[str]:
             f"tcb-manifest: stale entry `{stale}` in tools/unsafe_tcb.txt "
             "(remove it to lock in the improvement)"
         )
+    for path, cat in sorted(manifest_map.items()):
+        is_exp = is_export_boundary_file(path) or path.startswith("kernel/export/")
+        if cat == "export-boundary" and not is_exp:
+            errors.append(
+                f"tcb-manifest: `{path}` is tagged `export-boundary` outside `exports`/`kernel/export/`"
+            )
+        elif is_exp and cat != "export-boundary":
+            errors.append(
+                f"tcb-manifest: `{path}` is an export boundary file and must be tagged `export-boundary` (got `{cat}`)"
+            )
     return errors
 
 
@@ -1271,6 +1287,60 @@ def check_syscall_adapter_boundary(repo: pathlib.Path) -> list[str]:
                     errors.append(
                         f"syscall-adapter-lints: `{rel_str}:{lineno}` must not override "
                         f"`{lint}` with allow/expect"
+                    )
+    return errors
+
+
+def check_export_adapter_boundary(repo: pathlib.Path) -> list[str]:
+    """Enforce that every non-`var`, non-`svc` function export in
+    `kernel/export/defs/*.exp` targets `<subsys>::exports::<Fn>` (or `arch::`,
+    `export::`, `syscall::`), and that zero `.exp`-exported `extern` function
+    definitions exist in production interior files."""
+    errors: list[str] = []
+    defs_dir = repo / "kernel" / "export" / "defs"
+    exported_fn_names: set[str] = set()
+    if defs_dir.exists():
+        for path in sorted(defs_dir.glob("*.exp")):
+            rel_str = path.relative_to(repo).as_posix()
+            for lineno, raw_line in enumerate(
+                path.read_text(encoding="utf-8").splitlines(), 1
+            ):
+                m = EXPORT_DEF_ENTRY_RE.match(raw_line)
+                if not m:
+                    continue
+                kind = m.group("kind")
+                sym = m.group("sym")
+                rhs = m.group("rhs")
+                if kind in ("var", "svc"):
+                    continue
+                exported_fn_names.add(sym)
+                exported_fn_names.add(rhs.split("::")[-1])
+                if not EXPORT_ALLOWED_TARGET_RE.match(rhs):
+                    errors.append(
+                        f"export-adapter-boundary: `{rel_str}:{lineno}` routes "
+                        f"`{sym}` to `{rhs}` instead of `<subsys>::exports::<Fn>`"
+                    )
+
+    kernel_dir = repo / "kernel"
+    if kernel_dir.exists() and exported_fn_names:
+        for path in sorted(kernel_dir.rglob("*.rs")):
+            rel_str = path.relative_to(repo).as_posix()
+            if (
+                is_selftest_file(rel_str)
+                or is_export_boundary_file(rel_str)
+                or rel_str.startswith(
+                    ("kernel/arch/", "kernel/export/", "kernel/syscall/")
+                )
+            ):
+                continue
+            raw = path.read_text(encoding="utf-8")
+            code = mask_cfg_test_items(raw, strip_comments_and_strings(raw))
+            for m, _args, _brace, _end in iter_fn_defs(code):
+                if m.group("extern") and m.group("name") in exported_fn_names:
+                    lineno = code[: m.start()].count("\n") + 1
+                    errors.append(
+                        f"export-adapter-boundary: `{rel_str}:{lineno}` defines "
+                        f"exported ABI fn `{m.group('name')}` outside `exports.rs`/`exports/`"
                     )
     return errors
 
@@ -2409,6 +2479,7 @@ def run_all_checks(
     errors.extend(check_resource_pushlock_confinement(repo))
     errors.extend(check_ob_ref_confinement(repo))
     errors.extend(check_syscall_adapter_boundary(repo))
+    errors.extend(check_export_adapter_boundary(repo))
     errors.extend(check_user_wrapper_confinement(repo))
     errors.extend(check_ddi_capture_confinement(repo, ratchet))
     errors.extend(check_memory_user_confinement(repo, ratchet))

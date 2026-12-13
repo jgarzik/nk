@@ -1066,6 +1066,41 @@ class UnsafeAuditGateTests(unittest.TestCase):
             self.assertEqual(len(asm_errs), 1, asm_errs)
             self.assertTrue(any("bad_asm.rs:1" in e for e in asm_errs))
 
+    def test_export_adapter_boundary_and_tcb_category(self) -> None:
+        with scratch_dir() as tmp:
+            repo = make_repo(
+                pathlib.Path(tmp),
+                {
+                    "kernel/export/defs/foo.exp": (
+                        "impl fn FooOk => foo::exports::FooOk\n"
+                        "impl var FooVar => foo::core::FooVar\n"
+                        "impl svc ZwFoo => syscall::zw_export::ZwFoo\n"
+                        "impl fn FooArch => arch::FooArch\n"
+                        "impl fn FooBad => foo::core::FooBad\n"
+                    ),
+                    "kernel/foo/exports.rs": (
+                        'pub(crate) extern "C" fn FooOk() { unsafe {} }\n'
+                    ),
+                    "kernel/foo/core.rs": (
+                        'pub(crate) extern "C" fn FooBad() { unsafe {} }\n'
+                        'pub(crate) extern "C" fn InternalCallback() {}\n'
+                    ),
+                    "tools/unsafe_tcb.txt": (
+                        "kernel/foo/core.rs  # export-boundary\n"
+                        "kernel/foo/exports.rs  # foreign-abi\n"
+                    ),
+                },
+            )
+            exp_errs = gate.check_export_adapter_boundary(repo)
+            self.assertEqual(len(exp_errs), 2, exp_errs)
+            self.assertTrue(any("routes `FooBad` to `foo::core::FooBad`" in e for e in exp_errs))
+            self.assertTrue(any("defines exported ABI fn `FooBad` outside" in e for e in exp_errs))
+
+            tcb_errs = gate.check_tcb_manifest(repo, repo / "tools/unsafe_tcb.txt")
+            self.assertEqual(len(tcb_errs), 2, tcb_errs)
+            self.assertTrue(any("kernel/foo/core.rs` is tagged `export-boundary`" in e for e in tcb_errs))
+            self.assertTrue(any("kernel/foo/exports.rs` is an export boundary file" in e for e in tcb_errs))
+
 
 if __name__ == "__main__":
     unittest.main()
