@@ -29,11 +29,11 @@ Where Windows itself has a defined answer for a service that is absent, disabled
 | **Feature configuration** | Every feature reports unconfigured; change notifications register and never fire. | `kernel/rtl/feature.rs` |
 | **Application shim engine** | Registration fails as when Windows' shim engine is stopped. | `kernel/executive/exports/shim.rs` |
 | **Errata manager (`errata.inf`)** | Accepts provider registrations (`pci.sys`), logs each queried rule once, and answers `STATUS_SUCCESS` / rule-does-not-apply (`false`); callbacks never run. | `kernel/executive/em.rs` |
-| **Driver Verifier** | Reports nothing verifying (`MmIsDriverVerifying = false`); verifier reports are no-ops. | `kernel/executive/exports/absent.rs` |
+| **Driver Verifier** | Reports nothing verifying (`MmIsDriverVerifying = false`); verifier reports are no-ops. | `kernel/executive/exports/{absent,sysinfo}.rs` |
 | **Headless terminal** | Cannot be enabled; queries return zeros; output succeeds silently. | `kernel/executive/exports/absent.rs` |
 | **Secure Kernel / VSL** | `SkIsSecureKernel` returns `STATUS_NOT_IMPLEMENTED`; other `Sk*` bugcheck `0x123`; `VslExchangeEntropy` returns `STATUS_DEVICE_NOT_CONNECTED`. | `kernel/executive/exports/vsl.rs` |
 | **Kernel-owned PCW counter sets** | `pcw.sys` hosts driver counter sets; NK registers none of the kernel's own counter sets with it. | `kernel/executive/pcw.rs` |
-| **Hypervisor** | Reports only what CPUID advertises (`HviIsAnyHypervisorPresent`; always none on arm64). | `kernel/executive/sysinfo.rs` |
+| **Hypervisor** | Reports only what CPUID advertises (`HviIsAnyHypervisorPresent`; always none on arm64). | `kernel/executive/exports/absent.rs` |
 | **Quiescent WNF states** | Permanent states listed in `Control\Notifications` exist as empty quiescent states (`sleepstudyhelper.sys`); unlisted states return `STATUS_OBJECT_NAME_NOT_FOUND`. | `kernel/executive/wnf.rs` |
 | **HSTI results** | The boot loader hands over none, so `SystemHardwareSecurityTestInterfaceResultsInformation` (166) answers `STATUS_NOT_FOUND` with length 0, as Windows does without them. | `kernel/executive/sysinfo.rs` |
 | **TPM & arm64 HW RNG** | Reported absent/unsupported in `BootInfo::entropy` per `winload` status codes. | [BOOT.md](../BOOT.md) |

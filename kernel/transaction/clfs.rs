@@ -264,12 +264,13 @@ fn check_user_log_access(
 
 impl ClfsLog {
     /// Perform one open + container-provisioning + marshalling-area setup pass
-    /// while the caller keeps `clfs.sys` pinned.
+    /// while the caller keeps `clfs.sys` pinned in `pin_cell`.
     fn open_once(
         api: ClfsApi,
+        pin_cell: &RefCell<Option<crate::loader::ModuleView>>,
         stream_name: &[u16],
         default_container_bytes: u64,
-    ) -> Result<(usize, usize, u64, u64, u64), NTSTATUS> {
+    ) -> Result<(Self, u64, u64), NTSTATUS> {
         let guard = OpenGuard {
             api,
             log_file: Cell::new(0),
@@ -388,9 +389,22 @@ impl ClfsLog {
                 cont_size
             };
 
+            // Claim the `clfs.sys` module pin *before* disarming `OpenGuard` so
+            // any early error still closes `marshal` and `log_file`.
+            let owned_pin = pin_cell.borrow_mut().take().ok_or(STATUS_UNSUCCESSFUL)?;
             let owned_log = guard.log_file.replace(0);
             let owned_marshal = guard.marshal.replace(0);
-            Ok((owned_log, owned_marshal, container_size, base_lsn, last_lsn))
+            Ok((
+                Self {
+                    api,
+                    log_file: owned_log,
+                    marshal: owned_marshal,
+                    container_size,
+                    _module_pin: owned_pin,
+                },
+                base_lsn,
+                last_lsn,
+            ))
         })
     }
 
@@ -431,21 +445,8 @@ impl ClfsLog {
             const REOPEN_RETRIES: u32 = 40;
             const REOPEN_DELAY_100NS: i64 = -50_000; // 5 ms
             for attempt in 0..=REOPEN_RETRIES {
-                match Self::open_once(api, stream_name, default_container_bytes) {
-                    Ok((owned_log, owned_marshal, container_size, base_lsn, last_lsn)) => {
-                        let owned_pin = pin_cell.borrow_mut().take().ok_or(STATUS_UNSUCCESSFUL)?;
-                        return Ok((
-                            Self {
-                                api,
-                                log_file: owned_log,
-                                marshal: owned_marshal,
-                                container_size,
-                                _module_pin: owned_pin,
-                            },
-                            base_lsn,
-                            last_lsn,
-                        ));
-                    }
+                match Self::open_once(api, pin_cell, stream_name, default_container_bytes) {
+                    Ok(opened) => return Ok(opened),
                     Err(STATUS_LOG_STATE_INVALID) if attempt < REOPEN_RETRIES => {
                         kcore::wait::delay(REOPEN_DELAY_100NS);
                     }

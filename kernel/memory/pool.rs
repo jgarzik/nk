@@ -371,8 +371,8 @@ pub(crate) fn usage_excluding_workers() -> Usage {
         let (gen_after, in_flight_after) = crate::kcore::thread::uncounted_state();
         if in_flight_after == 0 && gen_after == gen_before {
             return Usage {
-                blocks: total.blocks - worker_blocks,
-                bytes: total.bytes - worker_bytes,
+                blocks: total.blocks.saturating_sub(worker_blocks),
+                bytes: total.bytes.saturating_sub(worker_bytes),
             };
         }
     }

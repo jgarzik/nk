@@ -2628,32 +2628,13 @@ fn io_wmi_query_block() -> Result<(), &'static str> {
     const WMIREG_ACTION_REGISTER: u32 = 1;
     const WMIREG_ACTION_DEREGISTER: u32 = 2;
 
-    /// Snapshot live pool blocks excluding dynamic executive worker threads
-    /// (which may spawn or retire asynchronously on SMP/TCG runs).
-    fn stable_pool_blocks() -> usize {
-        loop {
-            let (gen_before, in_flight_before) = thread::uncounted_state();
-            if in_flight_before != 0 {
-                thread::yield_now();
-                continue;
-            }
-            let blocks = pool::usage()
-                .blocks
-                .saturating_sub(thread::uncounted_storage().0);
-            let (gen_after, in_flight_after) = thread::uncounted_state();
-            if in_flight_after == 0 && gen_after == gen_before {
-                return blocks;
-            }
-        }
-    }
-
-    let before = stable_pool_blocks();
+    let before = pool::usage_excluding_workers().blocks;
     let drv_size = size_of::<DRIVER_OBJECT>() + size_of::<DRIVER_EXTENSION>();
     let driver = pool::alloc_zeroed(drv_size, u32::from_le_bytes(*b"Test")).cast::<DRIVER_OBJECT>();
     if driver.is_null() {
         return Err("no memory for wmi test driver");
     }
-    let after_driver = stable_pool_blocks();
+    let after_driver = pool::usage_excluding_workers().blocks;
     // SAFETY: `driver` lives until cleanup below.
     unsafe {
         (*driver).MajorFunction[IRP_MJ_SYSTEM_CONTROL as usize] =
@@ -2732,7 +2713,11 @@ fn io_wmi_query_block() -> Result<(), &'static str> {
                 };
 
                 ObfDereferenceObject(block.cast());
-                let _ = IoWMIRegistrationControl(device.cast(), WMIREG_ACTION_DEREGISTER);
+                if IoWMIRegistrationControl(device.cast(), WMIREG_ACTION_DEREGISTER)
+                    != STATUS_SUCCESS
+                {
+                    return Err("IoWMIRegistrationControl(DEREGISTER) failed");
+                }
                 // Once `DEREGISTER` returns `STATUS_SUCCESS`, WMI (including
                 // its registration worker) must hold no remaining OB reference
                 // on `device`.
@@ -2771,14 +2756,14 @@ fn io_wmi_query_block() -> Result<(), &'static str> {
             verdict = Err(e);
             break;
         }
-        if stable_pool_blocks() != after_driver {
+        if pool::usage_excluding_workers().blocks != after_driver {
             verdict = Err("io.wmi.query-block leaked pool blocks");
             break;
         }
     }
     // SAFETY: pool block is uniquely owned and no longer referenced.
     unsafe { pool::free(driver.cast()) }.ok();
-    if verdict.is_ok() && stable_pool_blocks() != before {
+    if verdict.is_ok() && pool::usage_excluding_workers().blocks != before {
         return Err("io.wmi.query-block leaked pool blocks");
     }
     verdict
