@@ -17,6 +17,7 @@ pub(crate) mod notify;
 pub(crate) mod process;
 pub(crate) mod session;
 pub(crate) mod silo;
+pub(crate) mod syscalls;
 pub(crate) mod sysdll;
 pub(crate) mod user;
 pub(crate) mod win32;
@@ -437,34 +438,21 @@ pub(crate) fn check_process_or_thread_access<T>(
     }
 }
 
-/// [`NtOpenProcess`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-zwopenprocess):
-/// open a handle to an existing process identified by `client_id`.
-pub(crate) fn open_process(
+/// Core implementation of `NtOpenProcess` after parameter capture.
+fn open_process_core(
     rq: &capture::Requestor<'_>,
-    process_handle: capture::UserOut<'_, nk_ntabi::ob::Handle>,
     desired_access: u32,
-    object_attributes: capture::UserIn<'_, OBJECT_ATTRIBUTES>,
-    client_id: capture::UserIn<'_, CLIENT_ID>,
-) -> NtResult {
+    oa_attrs: u32,
+    cid: CLIENT_ID,
+) -> Result<handle::PendingHandle, NTSTATUS> {
     use nk_ntabi::ob::OBJ_INHERIT;
-    let oa = object_attributes
-        .capture_oa()?
-        .ok_or(STATUS_INVALID_PARAMETER)?;
-    let has_name = oa.name().is_some_and(|n| !n.is_empty());
-    if has_name && !client_id.is_null() {
-        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER_MIX));
-    }
-    if has_name || client_id.is_null() {
-        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
-    }
-    let cid = client_id.read()?;
     let pid = cid.UniqueProcess.as_u64();
     let tid = cid.UniqueThread.as_u64();
     let target = if tid != 0 {
         let th = cid::lookup_thread(tid)?;
         let th_pid = process::thread_pid(&th) as u64;
         if pid != 0 && th_pid != pid {
-            return Err(nk_ntabi::nt_err!(STATUS_INVALID_CID));
+            return Err(STATUS_INVALID_CID);
         }
         let p = process::thread_process(&th);
         // SAFETY: `th` holds a reference to a live `ETHREAD`, whose process stays
@@ -474,63 +462,46 @@ pub(crate) fn open_process(
         cid::lookup_process(pid)?
     };
     let granted = check_process_or_thread_access(&target, desired_access, rq)?;
-    let kernel_handle = handle::is_kernel_handle_open(rq, oa.attributes());
-    let pending = handle::PendingHandle::reserve_typed(
+    let kernel_handle = handle::is_kernel_handle_open(rq, oa_attrs);
+    handle::PendingHandle::reserve_typed(
         &target,
         granted,
         Attributes {
-            inherit: (oa.attributes() & OBJ_INHERIT) != 0,
+            inherit: (oa_attrs & OBJ_INHERIT) != 0,
             protect_from_close: false,
         },
         kernel_handle,
-    )?;
-    pending.publish_to(process_handle)?;
-    Ok(NtSuccess::SUCCESS)
+    )
 }
 
-/// [`NtOpenThread`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-zwopenthread):
-/// open a handle to an existing thread identified by `client_id`.
-pub(crate) fn open_thread(
+/// Core implementation of `NtOpenThread` after parameter capture.
+fn open_thread_core(
     rq: &capture::Requestor<'_>,
-    thread_handle: capture::UserOut<'_, nk_ntabi::ob::Handle>,
     desired_access: u32,
-    object_attributes: capture::UserIn<'_, OBJECT_ATTRIBUTES>,
-    client_id: capture::UserIn<'_, CLIENT_ID>,
-) -> NtResult {
+    oa_attrs: u32,
+    cid: CLIENT_ID,
+) -> Result<handle::PendingHandle, NTSTATUS> {
     use nk_ntabi::ob::OBJ_INHERIT;
-    let oa = object_attributes
-        .capture_oa()?
-        .ok_or(STATUS_INVALID_PARAMETER)?;
-    let has_name = oa.name().is_some_and(|n| !n.is_empty());
-    if has_name && !client_id.is_null() {
-        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER_MIX));
-    }
-    if has_name || client_id.is_null() {
-        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
-    }
-    let cid = client_id.read()?;
     let pid = cid.UniqueProcess.as_u64();
     let tid = cid.UniqueThread.as_u64();
     let target = cid::lookup_thread(tid)?;
     if pid != 0 {
         let th_pid = process::thread_pid(&target) as u64;
         if th_pid != pid {
-            return Err(nk_ntabi::nt_err!(STATUS_INVALID_CID));
+            return Err(STATUS_INVALID_CID);
         }
     }
     let granted = check_process_or_thread_access(&target, desired_access, rq)?;
-    let kernel_handle = handle::is_kernel_handle_open(rq, oa.attributes());
-    let pending = handle::PendingHandle::reserve_typed(
+    let kernel_handle = handle::is_kernel_handle_open(rq, oa_attrs);
+    handle::PendingHandle::reserve_typed(
         &target,
         granted,
         Attributes {
-            inherit: (oa.attributes() & OBJ_INHERIT) != 0,
+            inherit: (oa_attrs & OBJ_INHERIT) != 0,
             protect_from_close: false,
         },
         kernel_handle,
-    )?;
-    pending.publish_to(thread_handle)?;
-    Ok(NtSuccess::SUCCESS)
+    )
 }
 
 /// [`ZwClose`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-zwclose).
@@ -561,27 +532,27 @@ fn with_thread<R: handle::Right<thread::Thread>>(
     NtSuccess::from_status(set(&body))
 }
 
-pub(crate) fn set_information_thread(
+/// Owned input captured for `NtSetInformationThread`.
+enum ThreadSetInput {
+    Priority(i32),
+    BasePriority(i32),
+    ImpersonationToken(nk_ntabi::ob::Handle),
+    HideFromDebugger,
+    ZeroTlsCell(u32),
+    IdealProcessor(u32),
+    GroupInformation(nk_ntabi::interrupt::GROUP_AFFINITY),
+    IdealProcessorEx([u8; 4]),
+    NameInformation(alloc::vec::Vec<u16>),
+}
+
+fn set_information_thread_core(
     rq: &capture::Requestor<'_>,
     thread_handle: nk_ntabi::ob::Handle,
-    class: u32,
-    information: capture::UserInBuf<'_>,
-    length: u32,
+    input: ThreadSetInput,
 ) -> NtResult {
-    use nk_process::info::{self, ThreadSet};
-    let Some(tset) = ThreadSet::from_raw(class) else {
-        return if !info::can_be_set(class) {
-            Err(nk_ntabi::nt_err!(STATUS_INVALID_INFO_CLASS))
-        } else {
-            Err(nk_ntabi::nt_err!(STATUS_NOT_IMPLEMENTED))
-        };
-    };
-    match tset {
-        ThreadSet::Priority => {
-            if length != 4 {
-                return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
-            }
-            let priority = information.read::<i32>()?;
+    use nk_process::info;
+    match input {
+        ThreadSetInput::Priority(priority) => {
             if !info::priority_allowed(priority) {
                 return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
             }
@@ -595,11 +566,7 @@ pub(crate) fn set_information_thread(
                 STATUS_SUCCESS
             })
         }
-        ThreadSet::BasePriority => {
-            if length != 4 {
-                return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
-            }
-            let increment = information.read::<i32>()?;
+        ThreadSetInput::BasePriority(increment) => {
             with_thread::<thread::ThreadSetLimitedInformation>(rq, thread_handle, |thread| {
                 if !info::base_increment_allowed(increment) {
                     return STATUS_INVALID_PARAMETER;
@@ -608,29 +575,18 @@ pub(crate) fn set_information_thread(
                 STATUS_SUCCESS
             })
         }
-        ThreadSet::ImpersonationToken => {
-            if length as usize != size_of::<*mut c_void>() {
-                return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
-            }
-            let token = information.read::<nk_ntabi::ob::Handle>()?;
+        ThreadSetInput::ImpersonationToken(token) => {
             with_thread::<thread::ThreadSetThreadToken>(rq, thread_handle, |thread| {
                 crate::security::impersonate::set_thread_impersonation_token(rq, thread, token)
             })
         }
-        ThreadSet::HideFromDebugger => {
-            if length != 0 {
-                return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
-            }
+        ThreadSetInput::HideFromDebugger => {
             with_thread::<thread::ThreadSetInformation>(rq, thread_handle, |thread| {
                 thread.set_hide_from_debugger(true);
                 STATUS_SUCCESS
             })
         }
-        ThreadSet::ZeroTlsCell => {
-            if length != 4 {
-                return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
-            }
-            let slot = information.read::<u32>()?;
+        ThreadSetInput::ZeroTlsCell(slot) => {
             if !nk_process::tls::valid_zero_tls_slot(slot) {
                 return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
             }
@@ -678,11 +634,7 @@ pub(crate) fn set_information_thread(
                 STATUS_SUCCESS
             })
         }
-        ThreadSet::IdealProcessor => {
-            if length != 4 {
-                return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
-            }
-            let cpu = information.read::<u32>()?;
+        ThreadSetInput::IdealProcessor(cpu) => {
             with_thread::<thread::ThreadSetInformation>(rq, thread_handle, |thread| {
                 let topo = crate::kcore::smp::topology();
                 let ga = thread.affinity();
@@ -706,11 +658,7 @@ pub(crate) fn set_information_thread(
                 STATUS_SUCCESS
             })
         }
-        ThreadSet::GroupInformation => {
-            if length as usize != size_of::<nk_ntabi::interrupt::GROUP_AFFINITY>() {
-                return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
-            }
-            let ga = information.read::<nk_ntabi::interrupt::GROUP_AFFINITY>()?;
+        ThreadSetInput::GroupInformation(ga) => {
             with_thread::<thread::ThreadSetInformation>(rq, thread_handle, |thread| {
                 match thread.set_group_affinity(ga) {
                     Ok(()) => STATUS_SUCCESS,
@@ -718,11 +666,7 @@ pub(crate) fn set_information_thread(
                 }
             })
         }
-        ThreadSet::IdealProcessorEx => {
-            if length != 4 {
-                return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
-            }
-            let raw = information.read::<[u8; 4]>()?;
+        ThreadSetInput::IdealProcessorEx(raw) => {
             let group = u16::from_le_bytes([raw[0], raw[1]]);
             let cpu = raw[2];
             let reserved = raw[3];
@@ -741,11 +685,7 @@ pub(crate) fn set_information_thread(
                 STATUS_SUCCESS
             })
         }
-        ThreadSet::NameInformation => {
-            if length as usize != size_of::<nk_ntabi::io::UNICODE_STRING>() {
-                return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
-            }
-            let name = information.capture_unicode_string()?;
+        ThreadSetInput::NameInformation(name) => {
             if name.len() > 4096 {
                 return Err(nk_ntabi::nt_err!(STATUS_NAME_TOO_LONG));
             }

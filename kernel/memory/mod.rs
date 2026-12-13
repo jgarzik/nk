@@ -21,6 +21,7 @@ pub(crate) mod section;
 pub(crate) mod session;
 pub(crate) mod space;
 pub(crate) mod stack;
+pub(crate) mod syscalls;
 pub(crate) mod trim;
 pub(crate) mod user;
 pub(crate) mod view;

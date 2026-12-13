@@ -13,9 +13,9 @@ use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::mem::size_of;
 use nk_ntabi::io::UNICODE_STRING;
-use nk_ntabi::ob::{OBJ_INHERIT, OBJECT_ATTRIBUTES};
+use nk_ntabi::ob::OBJ_INHERIT;
 use nk_ntabi::status::*;
-use nk_ntabi::user::{CLIENT_ID, RTL_USER_PROCESS_PARAMETERS};
+use nk_ntabi::user::RTL_USER_PROCESS_PARAMETERS;
 use nk_object::handles::Attributes;
 
 const PROCESS_CREATE_FLAGS_INHERIT_HANDLES: u32 = 0x0000_0004;
@@ -31,7 +31,7 @@ const THREAD_ALL_ACCESS: u32 = 0x001F_FFFF;
 const STATUS_BAD_TOKEN_TYPE: NTSTATUS = 0xC000_00A8u32 as i32;
 
 // `PS_CREATE_STATE`.
-const PS_CREATE_SUCCESS: u32 = 6;
+pub(super) const PS_CREATE_SUCCESS: u32 = 6;
 
 /// `PS_CREATE_INFO` (88 bytes on 64-bit).
 #[repr(C)]
@@ -218,24 +218,58 @@ pub(crate) unsafe extern "C" fn PsCaptureUserProcessParameters(
     STATUS_SUCCESS
 }
 
-/// `NtCreateUserProcess` (slot 200, 11 args / 7 stack).
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn create_user_process<'s>(
-    rq: &'s capture::Requestor<'s>,
-    process_handle: capture::UserOut<'s, nk_ntabi::ob::Handle>,
-    thread_handle: capture::UserOut<'s, nk_ntabi::ob::Handle>,
-    process_desired_access: u32,
-    thread_desired_access: u32,
-    process_object_attributes: capture::UserIn<'s, OBJECT_ATTRIBUTES>,
-    thread_object_attributes: capture::UserIn<'s, OBJECT_ATTRIBUTES>,
-    process_flags: u32,
-    thread_flags: u32,
-    process_parameters: capture::UserCounted<'s, capture::ProcessParamsSpec>,
-    create_info: capture::UserOut<'s, PsCreateInfo>,
-    attribute_list: capture::UserCounted<'s, capture::PsAttrListSpec>,
+/// Owned input captured for `NtCreateUserProcess`.
+pub(super) struct CreateUserProcessInput {
+    pub(super) process_desired_access: u32,
+    pub(super) thread_desired_access: u32,
+    pub(super) proc_oa: Option<capture::CapturedObjectAttributes>,
+    pub(super) thr_oa: Option<capture::CapturedObjectAttributes>,
+    pub(super) process_flags: u32,
+    pub(super) thread_flags: u32,
+    pub(super) captured_params: Option<capture::CapturedProcessParams>,
+    pub(super) image_name_nt: Option<String>,
+    pub(super) parent_handle: Option<u64>,
+    pub(super) token_handle: Option<u64>,
+    pub(super) job_handles: Vec<u64>,
+    pub(super) explicit_handles: Vec<u64>,
+    pub(super) has_handle_list: bool,
+}
+
+/// Output values produced by [`create_user_process_core`] for writeback to
+/// caller buffers before the handle pair is published.
+pub(super) struct CreateUserProcessOutputs {
+    pub(super) child_pid: u64,
+    pub(super) child_tid: usize,
+    pub(super) teb_va: nk_ntabi::UserVa,
+    pub(super) image_info: nk_ntabi::mm::SECTION_IMAGE_INFORMATION,
+    pub(super) params_va: u64,
+    pub(super) peb_va: u64,
+    pub(super) process_handle: nk_ntabi::ob::Handle,
+    pub(super) thread_handle: nk_ntabi::ob::Handle,
+}
+
+/// Core implementation of `NtCreateUserProcess` after parameter capture.
+pub(super) fn create_user_process_core(
+    rq: &capture::Requestor<'_>,
+    input: CreateUserProcessInput,
+    write_outputs: impl FnOnce(CreateUserProcessOutputs) -> Result<(), NTSTATUS>,
 ) -> NtResult {
-    let proc_oa = process_object_attributes.capture_oa()?;
-    let thr_oa = thread_object_attributes.capture_oa()?;
+    let CreateUserProcessInput {
+        process_desired_access,
+        thread_desired_access,
+        proc_oa,
+        thr_oa,
+        process_flags,
+        thread_flags,
+        captured_params,
+        image_name_nt,
+        parent_handle,
+        token_handle,
+        job_handles,
+        explicit_handles,
+        has_handle_list,
+    } = input;
+
     let proc_oa_attrs = proc_oa.as_ref().map_or(0, |o| o.attributes());
     let thr_oa_attrs = thr_oa.as_ref().map_or(0, |o| o.attributes());
     let proc_assigned_sd = match proc_oa.as_ref() {
@@ -256,62 +290,6 @@ pub(crate) fn create_user_process<'s>(
         )?,
         _ => None,
     };
-
-    let captured_params = process_parameters
-        .capture_process_params(1024 * 1024)?
-        .map(|(_, cap)| cap);
-
-    let mut image_name_nt: Option<String> = None;
-    let mut parent_handle: Option<u64> = None;
-    let mut token_handle: Option<u64> = None;
-    let mut job_handles: Vec<u64> = Vec::new();
-    let mut explicit_handles: Vec<u64> = Vec::new();
-    let mut has_handle_list = false;
-    let mut out_client_id: Option<(
-        capture::UserOut<'s, CLIENT_ID>,
-        usize,
-        capture::UserOut<'s, usize>,
-    )> = None;
-    let mut out_teb_addr: Option<(
-        capture::UserOut<'s, nk_ntabi::UserVa>,
-        usize,
-        capture::UserOut<'s, usize>,
-    )> = None;
-    let mut out_image_info: Option<(
-        capture::UserOut<'s, nk_ntabi::mm::SECTION_IMAGE_INFORMATION>,
-        usize,
-        capture::UserOut<'s, usize>,
-    )> = None;
-
-    if let Some(attrs) = attribute_list.capture_ps_attributes(64 * 1024)? {
-        for attr in attrs {
-            match attr {
-                capture::CapturedPsAttr::ImageName(s) => image_name_nt = Some(s),
-                capture::CapturedPsAttr::ParentProcess(h) => parent_handle = Some(h),
-                capture::CapturedPsAttr::Token(h) => token_handle = Some(h),
-                capture::CapturedPsAttr::HandleList(hs) => {
-                    has_handle_list = true;
-                    explicit_handles.extend(hs);
-                }
-                capture::CapturedPsAttr::JobList(js) => job_handles.extend(js),
-                capture::CapturedPsAttr::ClientId {
-                    dst,
-                    size,
-                    return_length,
-                } => out_client_id = Some((dst, size, return_length)),
-                capture::CapturedPsAttr::TebAddress {
-                    dst,
-                    size,
-                    return_length,
-                } => out_teb_addr = Some((dst, size, return_length)),
-                capture::CapturedPsAttr::ImageInfo {
-                    dst,
-                    size,
-                    return_length,
-                } => out_image_info = Some((dst, size, return_length)),
-            }
-        }
-    }
 
     let image_path = match image_name_nt {
         Some(p) if !p.is_empty() => p,
@@ -502,54 +480,6 @@ pub(crate) fn create_user_process<'s>(
             ));
         }
 
-        if let Some((dst, size, ret_len)) = out_client_id
-            && !dst.is_null()
-            && size >= size_of::<CLIENT_ID>()
-        {
-            let cid = CLIENT_ID {
-                UniqueProcess: nk_ntabi::ob::Handle::from_u64(child_pid),
-                UniqueThread: nk_ntabi::ob::Handle::from_usize(child_tid),
-            };
-            dst.write(cid)?;
-            ret_len.write_opt(size_of::<CLIENT_ID>())?;
-        }
-        if let Some((dst, size, ret_len)) = out_teb_addr
-            && !dst.is_null()
-            && size >= size_of::<nk_ntabi::UserVa>()
-        {
-            dst.write(nk_ntabi::UserVa::from_usize(teb_va.addr()))?;
-            ret_len.write_opt(size_of::<nk_ntabi::UserVa>())?;
-        }
-        if let Some((dst, size, ret_len)) = out_image_info
-            && !dst.is_null()
-            && size >= size_of::<nk_ntabi::mm::SECTION_IMAGE_INFORMATION>()
-        {
-            dst.write(image_info)?;
-            ret_len.write_opt(size_of::<nk_ntabi::mm::SECTION_IMAGE_INFORMATION>())?;
-        }
-
-        if !create_info.is_null() {
-            let out_ci = PsCreateInfo {
-                size: size_of::<PsCreateInfo>(),
-                state: PS_CREATE_SUCCESS,
-                _pad0: 0,
-                output_flags: 0,
-                additional_file_access: 0,
-                file_handle: nk_ntabi::ob::Handle::NULL,
-                section_handle: nk_ntabi::ob::Handle::NULL,
-                user_process_parameters_native: params_va,
-                user_process_parameters_wow64: 0,
-                current_parameter_flags: 0,
-                peb_address_native: peb_va,
-                peb_address_wow64: 0,
-                _pad1: 0,
-                manifest_address: 0,
-                manifest_size: 0,
-                _pad2: 0,
-            };
-            create_info.write(out_ci)?;
-        }
-
         let p_kh = handle::is_kernel_handle_open(rq, proc_oa_attrs);
         let t_kh = handle::is_kernel_handle_open(rq, thr_oa_attrs);
         let p_acc = if process_desired_access == 0 {
@@ -580,9 +510,16 @@ pub(crate) fn create_user_process<'s>(
             },
             t_kh,
         )?;
-        process_handle
-            .write(ph.handle())
-            .and_then(|()| thread_handle.write(th.handle()))?;
+        write_outputs(CreateUserProcessOutputs {
+            child_pid,
+            child_tid,
+            teb_va: nk_ntabi::UserVa::from_usize(teb_va.addr()),
+            image_info,
+            params_va,
+            peb_va,
+            process_handle: ph.handle(),
+            thread_handle: th.handle(),
+        })?;
         handle::PendingHandle::publish_pair(ph, th)?;
 
         Ok(th_ref)

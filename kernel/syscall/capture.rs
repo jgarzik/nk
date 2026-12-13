@@ -1918,6 +1918,17 @@ impl<'s> UserInBuf<'s> {
         self.rq
     }
 
+    /// Verify that `[self, self + len)` lies strictly in user address space when
+    /// called from `UserMode`.
+    #[inline]
+    pub(crate) fn check_user_range(&self, len: usize) -> Result<(), NTSTATUS> {
+        if self.rq.is_user() && crate::memory::user::UserRange::new(self.ptr.addr(), len).is_none()
+        {
+            return Err(STATUS_ACCESS_VIOLATION);
+        }
+        Ok(())
+    }
+
     /// Probe `[self, self + len)` for reading with alignment `align`.
     #[inline]
     pub(crate) fn probe_read(&self, len: usize, align: usize) -> Result<(), NTSTATUS> {
@@ -2027,21 +2038,16 @@ impl<'s> UserInBuf<'s> {
         unsafe { capture_unicode_string(self.ptr.cast(), mode) }
     }
 
-    /// Fault-protected copy of `len` bytes from `byte_offset` into raw kernel
-    /// destination `dst` without forming a Rust slice over `dst` (e.g. a pinned
-    /// foreign user frame).
-    ///
-    /// # Safety
-    /// `dst` must be valid for writing `len` bytes for the duration of the copy.
+    /// Fault-protected copy of `dst.len()` bytes from `byte_offset` into `dst`.
     #[inline]
-    pub(crate) unsafe fn copy_to_raw_at(
+    pub(crate) fn copy_to_slice_at(
         &self,
         byte_offset: usize,
-        dst: *mut u8,
-        len: usize,
+        dst: &mut [u8],
     ) -> Result<(), NTSTATUS> {
         let mode = self.rq.access_mode()?;
         let avail = self.len?;
+        let len = dst.len();
         if len == 0 {
             return Ok(());
         }
@@ -2052,8 +2058,15 @@ impl<'s> UserInBuf<'s> {
             return Err(STATUS_ACCESS_VIOLATION);
         }
         // SAFETY: `[byte_offset, end)` is within `[0, avail)` and `ptr` is non-null;
-        // `dst` is valid for `len` bytes per caller contract.
-        unsafe { copy_from_caller_raw(dst, self.ptr.wrapping_add(byte_offset), len, mode) }
+        // `dst` is a live mutable kernel slice of `len` bytes.
+        unsafe {
+            copy_from_caller_raw(
+                dst.as_mut_ptr(),
+                self.ptr.wrapping_add(byte_offset),
+                len,
+                mode,
+            )
+        }
     }
 
     /// Consuming single-shot copy of `len` bytes into a [`CapturedBuf<'s>`]
@@ -2651,6 +2664,17 @@ impl<'s> UserOutBuf<'s> {
         self.len
     }
 
+    /// Verify that `[self, self + len)` lies strictly in user address space when
+    /// called from `UserMode`.
+    #[inline]
+    pub(crate) fn check_user_range(&self, len: usize) -> Result<(), NTSTATUS> {
+        if self.rq.is_user() && crate::memory::user::UserRange::new(self.ptr.addr(), len).is_none()
+        {
+            return Err(STATUS_ACCESS_VIOLATION);
+        }
+        Ok(())
+    }
+
     /// Probe `[self, self + len)` for reading with alignment `align`.
     #[inline]
     pub(crate) fn probe_read(&self, len: usize, align: usize) -> Result<(), NTSTATUS> {
@@ -2700,21 +2724,16 @@ impl<'s> UserOutBuf<'s> {
         self.write_slice_at(0, src)
     }
 
-    /// Fault-protected copy of `len` bytes from raw kernel source `src` at
-    /// `byte_offset` bytes (bounds-checked) without forming a Rust slice over
-    /// `src` (e.g. a pinned foreign user frame).
-    ///
-    /// # Safety
-    /// `src` must be valid for reading `len` bytes for the duration of the copy.
+    /// Fault-protected copy of `src` at `byte_offset` bytes (bounds-checked).
     #[inline]
-    pub(crate) unsafe fn write_raw_at(
+    pub(crate) fn write_slice_at(
         &mut self,
         byte_offset: usize,
-        src: *const u8,
-        len: usize,
+        src: &[u8],
     ) -> Result<(), NTSTATUS> {
         let mode = self.rq.access_mode()?;
         let avail = self.len?;
+        let len = src.len();
         if len == 0 {
             return Ok(());
         }
@@ -2725,19 +2744,8 @@ impl<'s> UserOutBuf<'s> {
             return Err(STATUS_ACCESS_VIOLATION);
         }
         // SAFETY: `[byte_offset, end)` is within `[0, avail)` and `ptr` is non-null;
-        // `src` is valid for `len` bytes per caller contract.
-        unsafe { copy_to_caller_raw(self.ptr.wrapping_add(byte_offset), src, len, mode) }
-    }
-
-    /// Fault-protected copy of `src` at `byte_offset` bytes (bounds-checked).
-    #[inline]
-    pub(crate) fn write_slice_at(
-        &mut self,
-        byte_offset: usize,
-        src: &[u8],
-    ) -> Result<(), NTSTATUS> {
-        // SAFETY: `src` is a live kernel slice of `src.len()` bytes.
-        unsafe { self.write_raw_at(byte_offset, src.as_ptr(), src.len()) }
+        // `src` is a live kernel slice of `len` bytes.
+        unsafe { copy_to_caller_raw(self.ptr.wrapping_add(byte_offset), src.as_ptr(), len, mode) }
     }
 
     /// Fault-protected write of a padding-free header struct `T` at offset 0
@@ -2822,6 +2830,17 @@ impl<'s> UserInOutBuf<'s> {
     #[inline(always)]
     pub(crate) fn addr(&self) -> usize {
         self.ptr.addr()
+    }
+
+    /// Verify that `[self, self + len)` lies strictly in user address space when
+    /// called from `UserMode`.
+    #[inline]
+    pub(crate) fn check_user_range(&self, len: usize) -> Result<(), NTSTATUS> {
+        if self.rq.is_user() && crate::memory::user::UserRange::new(self.ptr.addr(), len).is_none()
+        {
+            return Err(STATUS_ACCESS_VIOLATION);
+        }
+        Ok(())
     }
 
     /// Probe `[self, self + len)` for reading with alignment `align`.

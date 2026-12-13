@@ -1413,7 +1413,7 @@ register_services! {
     );
 
     // Memory (`kernel/mm`)
-    typed Implemented, NtAllocateVirtualMemory => crate::memory::vm::allocate_virtual_memory, ZwAllocateVirtualMemory(
+    typed Implemented, NtAllocateVirtualMemory => crate::memory::syscalls::allocate_virtual_memory, ZwAllocateVirtualMemory(
         process_handle: nk_ntabi::ob::Handle,
         base_address: UserInOut<'_, UserVa>,
         zero_bits: usize,
@@ -1421,7 +1421,7 @@ register_services! {
         allocation_type: u32,
         protect: u32,
     );
-    typed Partial, NtAllocateVirtualMemoryEx => crate::memory::vm::allocate_virtual_memory_ex, ZwAllocateVirtualMemoryEx(
+    typed Partial, NtAllocateVirtualMemoryEx => crate::memory::syscalls::allocate_virtual_memory_ex, ZwAllocateVirtualMemoryEx(
         process_handle: nk_ntabi::ob::Handle,
         base_address: UserInOut<'_, UserVa>,
         region_size: UserInOut<'_, usize>,
@@ -1430,20 +1430,20 @@ register_services! {
         extended_parameters: UserInBuf<'_>[(extended_parameter_count as usize).saturating_mul(core::mem::size_of::<nk_ntabi::mm::MEM_EXTENDED_PARAMETER>())],
         extended_parameter_count: u32,
     );
-    typed Implemented, NtFreeVirtualMemory => crate::memory::vm::free_virtual_memory, ZwFreeVirtualMemory(
+    typed Implemented, NtFreeVirtualMemory => crate::memory::syscalls::free_virtual_memory, ZwFreeVirtualMemory(
         process_handle: nk_ntabi::ob::Handle,
         base_address: UserInOut<'_, UserVa>,
         region_size: UserInOut<'_, usize>,
         free_type: u32,
     );
-    typed Implemented, NtProtectVirtualMemory => crate::memory::vm::protect_virtual_memory, ZwProtectVirtualMemory(
+    typed Implemented, NtProtectVirtualMemory => crate::memory::syscalls::protect_virtual_memory, ZwProtectVirtualMemory(
         process_handle: nk_ntabi::ob::Handle,
         base_address: UserInOut<'_, UserVa>,
         region_size: UserInOut<'_, usize>,
         new_protect: u32,
         old_protect: UserOut<'_, u32>,
     );
-    typed Partial, NtQueryVirtualMemory => crate::memory::vm::query_virtual_memory, ZwQueryVirtualMemory(
+    typed Partial, NtQueryVirtualMemory => crate::memory::syscalls::query_virtual_memory, ZwQueryVirtualMemory(
         process_handle: nk_ntabi::ob::Handle,
         base_address: UserVa,
         memory_information_class: u32,
@@ -1451,7 +1451,7 @@ register_services! {
         memory_information_length: usize,
         return_length: UserOut<'_, usize>,
     );
-    typed Partial, NtSetInformationVirtualMemory => crate::memory::vm::set_information_virtual_memory, ZwSetInformationVirtualMemory(
+    typed Partial, NtSetInformationVirtualMemory => crate::memory::syscalls::set_information_virtual_memory, ZwSetInformationVirtualMemory(
         process_handle: nk_ntabi::ob::Handle,
         vm_information_class: u32,
         number_of_entries: usize,
@@ -1459,21 +1459,21 @@ register_services! {
         vm_information: UserInBuf<'_>[vm_information_length],
         vm_information_length: usize,
     );
-    typed Implemented, NtReadVirtualMemory => crate::memory::vm::read_virtual_memory, ZwReadVirtualMemory(
+    typed Implemented, NtReadVirtualMemory => crate::memory::syscalls::read_virtual_memory, ZwReadVirtualMemory(
         process_handle: nk_ntabi::ob::Handle,
         base_address: UserVa,
         buffer: UserOutBuf<'_>[number_of_bytes_to_read],
         number_of_bytes_to_read: usize,
         number_of_bytes_read: UserOut<'_, usize>,
     );
-    typed Implemented, NtWriteVirtualMemory => crate::memory::vm::write_virtual_memory, ZwWriteVirtualMemory(
+    typed Implemented, NtWriteVirtualMemory => crate::memory::syscalls::write_virtual_memory, ZwWriteVirtualMemory(
         process_handle: nk_ntabi::ob::Handle,
         base_address: UserVa,
         buffer: UserInBuf<'_>[number_of_bytes_to_write],
         number_of_bytes_to_write: usize,
         number_of_bytes_written: UserOut<'_, usize>,
     );
-    typed Partial, NtCreateSection => crate::memory::view::create_section, ZwCreateSection(
+    typed Partial, NtCreateSection => crate::memory::syscalls::create_section, ZwCreateSection(
         section_handle: UserOut<'_, Handle>,
         desired_access: u32,
         object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
@@ -1482,19 +1482,19 @@ register_services! {
         allocation_attributes: u32,
         file_handle: nk_ntabi::ob::Handle,
     );
-    typed Implemented, NtOpenSection => crate::memory::view::open_section, ZwOpenSection(
+    typed Implemented, NtOpenSection => crate::memory::syscalls::open_section, ZwOpenSection(
         section_handle: UserOut<'_, Handle>,
         desired_access: u32,
         object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
     );
-    typed Implemented, NtQuerySection => crate::memory::view::query_section, ZwQuerySection(
+    typed Implemented, NtQuerySection => crate::memory::syscalls::query_section, ZwQuerySection(
         section_handle: nk_ntabi::ob::Handle,
         section_information_class: u32,
         section_information: UserOutBuf<'_>[section_information_length],
         section_information_length: usize,
         return_length: UserOut<'_, usize>,
     );
-    typed Partial, NtMapViewOfSection => crate::memory::view::map_view_of_section, ZwMapViewOfSection(
+    typed Partial, NtMapViewOfSection => crate::memory::syscalls::map_view_of_section, ZwMapViewOfSection(
         section_handle: nk_ntabi::ob::Handle,
         process_handle: nk_ntabi::ob::Handle,
         base_address: UserInOut<'_, UserVa>,
@@ -1506,26 +1506,26 @@ register_services! {
         allocation_type: u32,
         win32_protect: u32,
     );
-    typed Implemented, NtUnmapViewOfSection => crate::memory::view::unmap_view_of_section, ZwUnmapViewOfSection(
+    typed Implemented, NtUnmapViewOfSection => crate::memory::syscalls::unmap_view_of_section, ZwUnmapViewOfSection(
         process_handle: nk_ntabi::ob::Handle,
         base_address: UserVa,
     );
-    typed Implemented, NtUnmapViewOfSectionEx => crate::memory::view::unmap_view_of_section_ex, ZwUnmapViewOfSectionEx(
+    typed Implemented, NtUnmapViewOfSectionEx => crate::memory::syscalls::unmap_view_of_section_ex, ZwUnmapViewOfSectionEx(
         process_handle: nk_ntabi::ob::Handle,
         base_address: UserVa,
         flags: u32,
     );
-    typed Implemented, NtFlushVirtualMemory => crate::memory::view::flush_virtual_memory, ZwFlushVirtualMemory(
+    typed Implemented, NtFlushVirtualMemory => crate::memory::syscalls::flush_virtual_memory, ZwFlushVirtualMemory(
         process_handle: nk_ntabi::ob::Handle,
         base_address: UserInOut<'_, UserVa>,
         region_size: UserInOut<'_, usize>,
         io_status: UserOut<'_, IO_STATUS_BLOCK>,
     );
-    typed Implemented, NtAreMappedFilesTheSame => crate::memory::view::are_mapped_files_the_same, ZwAreMappedFilesTheSame(
+    typed Implemented, NtAreMappedFilesTheSame => crate::memory::syscalls::are_mapped_files_the_same, ZwAreMappedFilesTheSame(
         file1_mapped_as_an_image: UserVa,
         file2_mapped_as_file: UserVa,
     );
-    typed Implemented, NtExtendSection => crate::memory::view::extend_section, ZwExtendSection(
+    typed Implemented, NtExtendSection => crate::memory::syscalls::extend_section, ZwExtendSection(
         section_handle: nk_ntabi::ob::Handle,
         new_section_size: UserInOut<'_, i64>,
     );
@@ -1694,7 +1694,7 @@ register_services! {
     );
 
     // Process, thread, APC, exception & delay (`kernel/ps`, `kernel/ke`, `kernel/arch`)
-    safe Implemented, NtAlertThread => crate::process::alert_thread, ZwAlertThread(
+    safe Implemented, NtAlertThread => crate::process::syscalls::alert_thread, ZwAlertThread(
         thread_handle: nk_ntabi::ob::Handle,
     );
     typed Implemented, NtAlertThreadByThreadId => crate::kcore::syscalls::alert_thread_by_thread_id, ZwAlertThreadByThreadId(
@@ -1704,7 +1704,7 @@ register_services! {
         address: UserVa,
         timeout: UserIn<'_, i64>,
     );
-    safe Implemented, NtClose => crate::process::close, ZwClose(
+    safe Implemented, NtClose => crate::process::syscalls::close, ZwClose(
         handle: nk_ntabi::ob::Handle,
     );
     typed Implemented, NtContinue => crate::arch::syscalls::continue_thread, ZwContinue(
@@ -1715,7 +1715,7 @@ register_services! {
         context_record: UserIn<'_, crate::arch::seh::Context>,
         continue_argument: UserContinueArg<'_>,
     );
-    typed Partial, NtCreateThreadEx => crate::process::info::create_thread_ex, ZwCreateThreadEx(
+    typed Partial, NtCreateThreadEx => crate::process::syscalls::create_thread_ex, ZwCreateThreadEx(
         thread_handle: UserOut<'_, nk_ntabi::ob::Handle>,
         desired_access: u32,
         object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
@@ -1745,26 +1745,26 @@ register_services! {
     safe Partial, NtShutdownSystem => crate::executive::misc::shutdown_system, ZwShutdownSystem(
         action: u32,
     );
-    typed Implemented, NtOpenProcess => crate::process::open_process, ZwOpenProcess(
+    typed Implemented, NtOpenProcess => crate::process::syscalls::open_process, ZwOpenProcess(
         process_handle: UserOut<'_, nk_ntabi::ob::Handle>,
         desired_access: u32,
         object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
         client_id: UserIn<'_, nk_ntabi::user::CLIENT_ID>,
     );
-    typed Implemented, NtOpenThread => crate::process::open_thread, ZwOpenThread(
+    typed Implemented, NtOpenThread => crate::process::syscalls::open_thread, ZwOpenThread(
         thread_handle: UserOut<'_, nk_ntabi::ob::Handle>,
         desired_access: u32,
         object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
         client_id: UserIn<'_, nk_ntabi::user::CLIENT_ID>,
     );
-    typed Partial, NtQueryInformationProcess => crate::process::info::query_information_process, ZwQueryInformationProcess(
+    typed Partial, NtQueryInformationProcess => crate::process::syscalls::query_information_process, ZwQueryInformationProcess(
         process_handle: nk_ntabi::ob::Handle,
         class: u32,
         information: UserInOutBuf<'_>[length as usize],
         length: u32,
         return_length: UserOut<'_, u32>,
     );
-    typed Partial, NtQueryInformationThread => crate::process::info::query_information_thread, ZwQueryInformationThread(
+    typed Partial, NtQueryInformationThread => crate::process::syscalls::query_information_thread, ZwQueryInformationThread(
         thread_handle: nk_ntabi::ob::Handle,
         class: u32,
         information: UserOutBuf<'_>[length as usize],
@@ -1796,31 +1796,31 @@ register_services! {
         output_length: u32,
         status: NTSTATUS,
     );
-    typed Implemented, NtResumeThread => crate::process::info::resume_thread, ZwResumeThread(
+    typed Implemented, NtResumeThread => crate::process::syscalls::resume_thread, ZwResumeThread(
         thread_handle: nk_ntabi::ob::Handle,
         previous_suspend_count: UserOut<'_, u32>,
     );
-    typed Partial, NtSetInformationProcess => crate::process::info::set_information_process, ZwSetInformationProcess(
+    typed Partial, NtSetInformationProcess => crate::process::syscalls::set_information_process, ZwSetInformationProcess(
         process_handle: nk_ntabi::ob::Handle,
         class: u32,
         information: UserInOutBuf<'_>[length as usize],
         length: u32,
     );
-    typed Partial, NtSetInformationThread => crate::process::set_information_thread, ZwSetInformationThread(
+    typed Partial, NtSetInformationThread => crate::process::syscalls::set_information_thread, ZwSetInformationThread(
         thread_handle: nk_ntabi::ob::Handle,
         class: u32,
         information: UserInBuf<'_>[length as usize],
         length: u32,
     );
-    typed Partial, NtSuspendThread => crate::process::info::suspend_thread, ZwSuspendThread(
+    typed Partial, NtSuspendThread => crate::process::syscalls::suspend_thread, ZwSuspendThread(
         thread_handle: nk_ntabi::ob::Handle,
         previous_suspend_count: UserOut<'_, u32>,
     );
-    safe Partial, NtTerminateProcess => crate::process::info::terminate_process, ZwTerminateProcess(
+    safe Partial, NtTerminateProcess => crate::process::syscalls::terminate_process, ZwTerminateProcess(
         process_handle: nk_ntabi::ob::Handle,
         exit_status: NTSTATUS,
     );
-    safe Partial, NtTerminateThread => crate::process::terminate_thread, ZwTerminateThread(
+    safe Partial, NtTerminateThread => crate::process::syscalls::terminate_thread, ZwTerminateThread(
         thread_handle: nk_ntabi::ob::Handle,
         exit_status: NTSTATUS,
     );
@@ -1892,7 +1892,7 @@ register_services! {
         section_pointer: UserOut<'_, UserVa>,
         section_size: UserOut<'_, u32>,
     );
-    typed Implemented, NtFlushInstructionCache => crate::memory::vm::flush_instruction_cache, ZwFlushInstructionCache(
+    typed Implemented, NtFlushInstructionCache => crate::memory::syscalls::flush_instruction_cache, ZwFlushInstructionCache(
         process_handle: nk_ntabi::ob::Handle,
         base_address: UserVa,
         length: usize,
@@ -2116,34 +2116,34 @@ register_services! {
     );
 
     // Job objects (`kernel/ps/job.rs`) and token setters (`kernel/se/zwtoken.rs`)
-    typed Implemented, NtCreateJobObject => crate::process::job::create_job_object, ZwCreateJobObject(
+    typed Implemented, NtCreateJobObject => crate::process::syscalls::create_job_object, ZwCreateJobObject(
         job_handle: UserOut<'_, nk_ntabi::ob::Handle>,
         desired_access: u32,
         object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
     );
-    typed Implemented, NtOpenJobObject => crate::process::job::open_job_object, ZwOpenJobObject(
+    typed Implemented, NtOpenJobObject => crate::process::syscalls::open_job_object, ZwOpenJobObject(
         job_handle: UserOut<'_, nk_ntabi::ob::Handle>,
         desired_access: u32,
         object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
     );
-    safe Implemented, NtAssignProcessToJobObject => crate::process::job::assign_process_to_job_object, ZwAssignProcessToJobObject(
+    safe Implemented, NtAssignProcessToJobObject => crate::process::syscalls::assign_process_to_job_object, ZwAssignProcessToJobObject(
         job_handle: nk_ntabi::ob::Handle,
         process_handle: nk_ntabi::ob::Handle,
     );
-    typed Implemented, NtQueryInformationJobObject => crate::process::job::query_information_job_object, ZwQueryInformationJobObject(
+    typed Implemented, NtQueryInformationJobObject => crate::process::syscalls::query_information_job_object, ZwQueryInformationJobObject(
         job_handle: nk_ntabi::ob::Handle,
         info_class: u32,
         info: UserOutBuf<'_>[length as usize],
         length: u32,
         return_length: UserOut<'_, u32>,
     );
-    typed Implemented, NtSetInformationJobObject => crate::process::job::set_information_job_object, ZwSetInformationJobObject(
+    typed Implemented, NtSetInformationJobObject => crate::process::syscalls::set_information_job_object, ZwSetInformationJobObject(
         job_handle: nk_ntabi::ob::Handle,
         info_class: u32,
         info: UserInBuf<'_>[length as usize],
         length: u32,
     );
-    safe Implemented, NtTerminateJobObject => crate::process::job::terminate_job_object, ZwTerminateJobObject(
+    safe Implemented, NtTerminateJobObject => crate::process::syscalls::terminate_job_object, ZwTerminateJobObject(
         job_handle: nk_ntabi::ob::Handle,
         exit_status: NTSTATUS,
     );
@@ -2155,7 +2155,7 @@ register_services! {
     );
 
     // User process creation and session-manager support syscalls
-    typed Implemented, NtCreateUserProcess => crate::process::create::create_user_process, ZwCreateUserProcess(
+    typed Implemented, NtCreateUserProcess => crate::process::syscalls::create_user_process, ZwCreateUserProcess(
         process_handle: UserOut<'_, nk_ntabi::ob::Handle>,
         thread_handle: UserOut<'_, nk_ntabi::ob::Handle>,
         process_desired_access: u32,
@@ -2175,7 +2175,7 @@ register_services! {
         event_information_length: u32,
         return_length: UserOut<'_, u32>,
     );
-    typed Implemented, NtCreatePagingFile => crate::memory::vm::create_paging_file, ZwCreatePagingFile(
+    typed Implemented, NtCreatePagingFile => crate::memory::syscalls::create_paging_file, ZwCreatePagingFile(
         page_file_name: UserIn<'_, UNICODE_STRING>,
         minimum_size: UserIn<'_, i64>,
         maximum_size: UserIn<'_, i64>,
@@ -2317,12 +2317,12 @@ register_services! {
         buffer_length: UserOut<'_, u32>,
         required_buffer_length: UserOut<'_, u32>,
     );
-    typed Implemented, NtOpenSession => crate::process::session::open_session, ZwOpenSession(
+    typed Implemented, NtOpenSession => crate::process::syscalls::open_session, ZwOpenSession(
         session_handle: UserOut<'_, nk_ntabi::ob::Handle>,
         desired_access: u32,
         object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
     );
-    typed Implemented, NtNotifyChangeSession => crate::process::session::notify_change_session, ZwNotifyChangeSession(
+    typed Implemented, NtNotifyChangeSession => crate::process::syscalls::notify_change_session, ZwNotifyChangeSession(
         session_handle: nk_ntabi::ob::Handle,
         change_sequence_number: u32,
         change_time_stamp: UserIn<'_, i64>,
@@ -2332,14 +2332,14 @@ register_services! {
         payload: UserInBuf<'_>[payload_size as usize],
         payload_size: u32,
     );
-    typed Implemented, NtGetNextProcess => crate::process::info::get_next_process, ZwGetNextProcess(
+    typed Implemented, NtGetNextProcess => crate::process::syscalls::get_next_process, ZwGetNextProcess(
         process_handle: nk_ntabi::ob::Handle,
         desired_access: u32,
         handle_attributes: u32,
         flags: u32,
         new_process_handle: UserOut<'_, nk_ntabi::ob::Handle>,
     );
-    typed Implemented, NtGetNextThread => crate::process::info::get_next_thread, ZwGetNextThread(
+    typed Implemented, NtGetNextThread => crate::process::syscalls::get_next_thread, ZwGetNextThread(
         process_handle: nk_ntabi::ob::Handle,
         thread_handle: nk_ntabi::ob::Handle,
         desired_access: u32,
@@ -2356,7 +2356,7 @@ register_services! {
         level: u32,
         state: u8,
     );
-    typed Partial, NtManagePartition => crate::memory::vm::manage_partition, ZwManagePartition(
+    typed Partial, NtManagePartition => crate::memory::syscalls::manage_partition, ZwManagePartition(
         target_handle: nk_ntabi::ob::Handle,
         source_handle: nk_ntabi::ob::Handle,
         partition_information_class: u32,
@@ -2562,7 +2562,7 @@ register_services! {
         timer_handle: Handle,
         due_time: UserIn<'_, i64>,
     );
-    safe Implemented, NtIsProcessInJob => crate::process::job::is_process_in_job, ZwIsProcessInJob(
+    safe Implemented, NtIsProcessInJob => crate::process::syscalls::is_process_in_job, ZwIsProcessInJob(
         process_handle: nk_ntabi::ob::Handle,
         job_handle: nk_ntabi::ob::Handle,
     );
@@ -2626,7 +2626,7 @@ register_services! {
         info_len: u32,
         return_len: UserOut<'_, u32>,
     );
-    typed Partial, NtCreateSectionEx => crate::memory::view::create_section_ex, ZwCreateSectionEx(
+    typed Partial, NtCreateSectionEx => crate::memory::syscalls::create_section_ex, ZwCreateSectionEx(
         section_handle: UserOut<'_, Handle>,
         desired_access: u32,
         object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,
@@ -2637,7 +2637,7 @@ register_services! {
         extended_parameters: UserInBuf<'_>[(extended_parameter_count as usize).saturating_mul(core::mem::size_of::<nk_ntabi::mm::MEM_EXTENDED_PARAMETER>())],
         extended_parameter_count: u32,
     );
-    typed Partial, NtMapViewOfSectionEx => crate::memory::view::map_view_of_section_ex, ZwMapViewOfSectionEx(
+    typed Partial, NtMapViewOfSectionEx => crate::memory::syscalls::map_view_of_section_ex, ZwMapViewOfSectionEx(
         section_handle: nk_ntabi::ob::Handle,
         process_handle: nk_ntabi::ob::Handle,
         base_address: UserInOut<'_, UserVa>,
@@ -2744,19 +2744,19 @@ register_services! {
         first: u8,
         second: u8,
     );
-    typed Implemented, NtLockVirtualMemory => crate::memory::vm::lock_virtual_memory, ZwLockVirtualMemory(
+    typed Implemented, NtLockVirtualMemory => crate::memory::syscalls::lock_virtual_memory, ZwLockVirtualMemory(
         process_handle: nk_ntabi::ob::Handle,
         base_address: UserInOut<'_, UserVa>,
         region_size: UserInOut<'_, usize>,
         map_type: u32,
     );
-    typed Implemented, NtUnlockVirtualMemory => crate::memory::vm::unlock_virtual_memory, ZwUnlockVirtualMemory(
+    typed Implemented, NtUnlockVirtualMemory => crate::memory::syscalls::unlock_virtual_memory, ZwUnlockVirtualMemory(
         process_handle: nk_ntabi::ob::Handle,
         base_address: UserInOut<'_, UserVa>,
         region_size: UserInOut<'_, usize>,
         map_type: u32,
     );
-    typed Implemented, NtGetWriteWatch => crate::memory::vm::get_write_watch, ZwGetWriteWatch(
+    typed Implemented, NtGetWriteWatch => crate::memory::syscalls::get_write_watch, ZwGetWriteWatch(
         process_handle: nk_ntabi::ob::Handle,
         flags: u32,
         base_address: UserVa,
@@ -2765,12 +2765,12 @@ register_services! {
         entries_in_user_address_array: UserOut<'_, usize>,
         granularity: UserOut<'_, u32>,
     );
-    typed Implemented, NtResetWriteWatch => crate::memory::vm::reset_write_watch, ZwResetWriteWatch(
+    typed Implemented, NtResetWriteWatch => crate::memory::syscalls::reset_write_watch, ZwResetWriteWatch(
         process_handle: nk_ntabi::ob::Handle,
         base_address: UserVa,
         region_size: usize,
     );
-    typed Partial, NtOpenPartition => crate::memory::vm::open_partition, ZwOpenPartition(
+    typed Partial, NtOpenPartition => crate::memory::syscalls::open_partition, ZwOpenPartition(
         partition_handle: UserOut<'_, Handle>,
         desired_access: u32,
         object_attributes: UserIn<'_, OBJECT_ATTRIBUTES>,

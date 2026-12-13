@@ -539,20 +539,20 @@ fn parse_session_id_from_name(wide: &[u16]) -> Option<u32> {
     rest.parse::<u32>().ok()
 }
 
-/// `NtOpenSession`: open a named `SESSION_TYPE` kernel object (e.g.
-/// `\KernelObjects\Session0`), lazily publishing the permanent session object
-/// if it matches a valid session name.
-pub(crate) fn open_session(
+/// Core implementation of `NtOpenSession` after capturing `ObjectAttributes`.
+pub(super) fn open_session_core(
     rq: &crate::syscall::capture::Requestor<'_>,
-    session_handle: crate::syscall::capture::UserOut<'_, nk_ntabi::ob::Handle>,
     desired_access: u32,
-    object_attributes: crate::syscall::capture::UserIn<'_, nk_ntabi::ob::OBJECT_ATTRIBUTES>,
-) -> NtResult {
+    oa: crate::syscall::capture::CapturedObjectAttributes,
+) -> Result<
+    (
+        crate::object::handle::PendingHandle,
+        crate::object::PendingName<SessionObject>,
+    ),
+    NTSTATUS,
+> {
     use nk_ntabi::ob::OBJ_INHERIT;
 
-    let oa = object_attributes
-        .capture_oa()?
-        .ok_or(STATUS_INVALID_PARAMETER)?;
     let root = oa.root();
     let oa_attrs = oa.attributes();
     let wide = oa.into_name().ok_or(STATUS_OBJECT_NAME_INVALID)?;
@@ -568,7 +568,7 @@ pub(crate) fn open_session(
         Ok((obj, granted)) => (crate::object::PendingName::untracked(obj), granted),
         Err(STATUS_OBJECT_NAME_NOT_FOUND) => {
             if !rq.has_privilege(nk_security::token::SE_CREATE_PERMANENT_PRIVILEGE) {
-                return Err(nk_ntabi::nt_err!(STATUS_OBJECT_NAME_NOT_FOUND));
+                return Err(STATUS_OBJECT_NAME_NOT_FOUND);
             }
             const KERNEL_OBJECTS_PREFIX: &str = "\\KernelObjects\\";
             let prefix: Vec<u16> = KERNEL_OBJECTS_PREFIX.encode_utf16().collect();
@@ -577,7 +577,7 @@ pub(crate) fn open_session(
                     .get(..prefix.len())
                     .is_some_and(|head| nk_rtl::names_equal(head, &prefix));
             if !under_kernel_objects {
-                return Err(nk_ntabi::nt_err!(STATUS_OBJECT_NAME_NOT_FOUND));
+                return Err(STATUS_OBJECT_NAME_NOT_FOUND);
             }
             let sid = parse_session_id_from_name(&wide).ok_or(STATUS_OBJECT_NAME_NOT_FOUND)?;
             let start = crate::object::resolve_namespace_root(
@@ -610,7 +610,7 @@ pub(crate) fn open_session(
             )?;
             (held, granted)
         }
-        Err(st) => return Err(st.into()),
+        Err(st) => return Err(st),
     };
 
     let kernel_handle = crate::object::handle::is_kernel_handle_open(rq, oa_attrs);
@@ -623,38 +623,20 @@ pub(crate) fn open_session(
         },
         kernel_handle,
     )?;
-    pending.publish_to(session_handle)?;
-    held.commit();
-    Ok(NtSuccess::SUCCESS)
+    Ok((pending, held))
 }
 
-/// `NtNotifyChangeSession`: validate `LSM` (`lsm.dll`) session lifecycle
-/// notifications and update `active_console_id` on `IO_SESSION_EVENT_CONNECTED`
-/// (session state/sequence numbers are not queried by NK; see `doc/design/absent.md`).
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn notify_change_session(
+/// Core implementation of `NtNotifyChangeSession` after privilege check and
+/// caller buffer validation.
+pub(super) fn notify_change_session_core(
     rq: &crate::syscall::capture::Requestor<'_>,
     session_handle: nk_ntabi::ob::Handle,
     change_sequence_number: u32,
-    change_time_stamp: crate::syscall::capture::UserIn<'_, i64>,
     event: u32,
     new_state: u32,
-    _previous_state: u32,
-    payload: crate::syscall::capture::UserInBuf<'_>,
-    payload_size: u32,
 ) -> NtResult {
     const IO_SESSION_EVENT_CONNECTED: u32 = 3;
 
-    rq.require_privilege(nk_security::token::SE_TCB_PRIVILEGE)?;
-    let _ = change_time_stamp.read_opt()?;
-    if payload_size > 0 {
-        if payload.is_null() || payload_size > 65536 {
-            return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
-        }
-        if rq.is_user() {
-            payload.probe_read(payload_size as usize, 1)?;
-        }
-    }
     let held =
         crate::object::handle::lookup::<SessionObject, SessionModifyAccess>(session_handle, rq)?;
     let _ = (new_state, change_sequence_number);

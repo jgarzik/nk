@@ -12,9 +12,7 @@ use crate::arch;
 use crate::kcore::thread;
 use crate::object::{handle, object};
 use crate::process::process;
-use crate::syscall::capture::{
-    Requestor, UserIn, UserInBuf, UserInOut, UserInOutBuf, UserOut, UserOutBuf, UserVa,
-};
+use crate::syscall::capture::{Requestor, UserVa};
 use core::ffi::c_void;
 use nk_memory::protect::{
     self, MEM_COMMIT, MEM_DECOMMIT, MEM_FREE, MEM_LARGE_PAGES, MEM_RELEASE, MEM_RESERVE, MEM_RESET,
@@ -28,11 +26,7 @@ use nk_memory::pte::{Access, UserSwPte};
 use nk_memory::vad::{
     ALLOC_GRANULARITY, KUSD_WINDOW_END, KUSD_WINDOW_START, MIN_USER_VA, USER_PROBE_VA, Vad, VadKind,
 };
-use nk_ntabi::mm::{
-    MEMORY_BASIC_INFORMATION, MEMORY_BASIC_INFORMATION_CLASS, MEMORY_IMAGE_INFORMATION_CLASS,
-    MEMORY_MAPPED_FILENAME_INFORMATION_CLASS, MEMORY_RANGE_ENTRY, MEMORY_REGION_INFORMATION,
-    MEMORY_REGION_INFORMATION_CLASS, VM_CFG_CALL_TARGET_INFORMATION, VM_PREFETCH_INFORMATION,
-};
+use nk_ntabi::mm::{MEMORY_BASIC_INFORMATION, MEMORY_REGION_INFORMATION};
 use nk_ntabi::status::*;
 use nk_ntabi::thread as thread_layout;
 
@@ -854,110 +848,42 @@ pub(crate) fn allocate_in_current_process(
     )
 }
 
-/// [`NtAllocateVirtualMemory`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntallocatevirtualmemory).
-pub(crate) fn allocate_virtual_memory(
+/// Core of `NtAllocateVirtualMemory` / `NtAllocateVirtualMemoryEx` operating on
+/// already-captured parameters.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn allocate_virtual_memory_core(
     rq: &Requestor<'_>,
     process_handle: nk_ntabi::ob::Handle,
-    base_address: UserInOut<'_, UserVa>,
-    zero_bits: usize,
-    region_size: UserInOut<'_, usize>,
+    req_base: u64,
+    req_size: u64,
     allocation_type: u32,
     protect: u32,
-) -> NtResult {
-    let (req_base_ptr, base_out) = base_address.read_for_write()?;
-    let req_base = req_base_ptr.addr() as u64;
-    let (req_size, size_out) = region_size.read_for_write()?;
-    let req_size = req_size as u64;
-    let max_va = zero_bits_ceiling(zero_bits)?;
+    min_va: u64,
+    max_va: u64,
+    align: u64,
+    name_tag: &'static str,
+) -> Result<(u64, u64), NtError> {
     let target = TargetProcess::resolve::<process::ProcessVmOperation>(rq, process_handle)?;
-    let (out_base, out_size) = match allocate_vm(
+    match allocate_vm(
         &target,
         req_base,
         req_size,
         allocation_type,
         protect,
-        MIN_USER_VA,
-        max_va,
-        ALLOC_GRANULARITY,
-    ) {
-        Ok(res) => res,
-        Err(st) => {
-            if crate::debug::trace_miss() && !rq.is_user() {
-                kprintln!(
-                    "mm-miss: NtAllocateVirtualMemory(base={req_base:#x} sz={req_size:#x} type={allocation_type:#x} prot={protect:#x}) -> {st:#x}"
-                );
-            }
-            return Err(st.into());
-        }
-    };
-    base_out.write(UserVa::from_u64(out_base))?;
-    size_out.write(crate::rt::usize_from_u64(out_size))?;
-    Ok(NtSuccess::SUCCESS)
-}
-
-/// [`NtAllocateVirtualMemoryEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntallocatevirtualmemoryex).
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn allocate_virtual_memory_ex<'s>(
-    rq: &'s Requestor<'s>,
-    process_handle: nk_ntabi::ob::Handle,
-    base_address: UserInOut<'s, UserVa>,
-    region_size: UserInOut<'s, usize>,
-    allocation_type: u32,
-    page_protection: u32,
-    extended_parameters: UserInBuf<'s>,
-    extended_parameter_count: u32,
-) -> NtResult {
-    let (req_base_ptr, base_out) = base_address.read_for_write()?;
-    let req_base = req_base_ptr.addr() as u64;
-    let (req_size, size_out) = region_size.read_for_write()?;
-    let req_size = req_size as u64;
-
-    let mut min_va = MIN_USER_VA;
-    let mut max_va = USER_PROBE_VA;
-    let mut align = ALLOC_GRANULARITY;
-
-    if let Some(req) =
-        extended_parameters.capture_mem_address_requirements(extended_parameter_count)?
-    {
-        if req.LowestStartingAddress != 0 {
-            min_va = req.LowestStartingAddress.max(MIN_USER_VA);
-        }
-        if req.HighestEndingAddress != 0 {
-            let hi = req
-                .HighestEndingAddress
-                .saturating_add(1)
-                .min(USER_PROBE_VA);
-            max_va = hi;
-        }
-        if req.Alignment != 0 {
-            align = req.Alignment;
-        }
-    }
-
-    let target = TargetProcess::resolve::<process::ProcessVmOperation>(rq, process_handle)?;
-    let (out_base, out_size) = match allocate_vm(
-        &target,
-        req_base,
-        req_size,
-        allocation_type,
-        page_protection,
         min_va,
         max_va,
         align,
     ) {
-        Ok(res) => res,
+        Ok(res) => Ok(res),
         Err(st) => {
             if crate::debug::trace_miss() && !rq.is_user() {
                 kprintln!(
-                    "mm-miss: NtAllocateVirtualMemoryEx(base={req_base:#x} sz={req_size:#x} type={allocation_type:#x} prot={page_protection:#x}) -> {st:#x}"
+                    "mm-miss: {name_tag}(base={req_base:#x} sz={req_size:#x} type={allocation_type:#x} prot={protect:#x}) -> {st:#x}"
                 );
             }
-            return Err(st.into());
+            Err(st.into())
         }
-    };
-    base_out.write(UserVa::from_u64(out_base))?;
-    size_out.write(crate::rt::usize_from_u64(out_size))?;
-    Ok(NtSuccess::SUCCESS)
+    }
 }
 
 /// Zero PTEs across `[start, end)` of a private VAD using the subtree-skipping
@@ -1082,26 +1008,19 @@ pub(crate) fn free_in_current_process(
     free_vm(&target, req_base, req_size, free_type)
 }
 
-/// [`NtFreeVirtualMemory`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntfreevirtualmemory).
-pub(crate) fn free_virtual_memory(
+/// Core of `NtFreeVirtualMemory` on already-captured parameters.
+pub(super) fn free_virtual_memory_core(
     rq: &Requestor<'_>,
     process_handle: nk_ntabi::ob::Handle,
-    base_address: UserInOut<'_, UserVa>,
-    region_size: UserInOut<'_, usize>,
+    req_base: u64,
+    req_size: u64,
     free_type: u32,
-) -> NtResult {
-    let (req_base_ptr, base_out) = base_address.read_for_write()?;
-    let req_base = req_base_ptr.addr() as u64;
-    let (req_size, size_out) = region_size.read_for_write()?;
-    let req_size = req_size as u64;
+) -> Result<(u64, u64), NtError> {
     if free_type != MEM_DECOMMIT && free_type != MEM_RELEASE {
         return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER_4));
     }
     let target = TargetProcess::resolve::<process::ProcessVmOperation>(rq, process_handle)?;
-    let (out_base, out_size) = free_vm(&target, req_base, req_size, free_type)?;
-    base_out.write(UserVa::from_u64(out_base))?;
-    size_out.write(crate::rt::usize_from_u64(out_size))?;
-    Ok(NtSuccess::SUCCESS)
+    Ok(free_vm(&target, req_base, req_size, free_type)?)
 }
 
 fn free_vm(
@@ -1238,19 +1157,15 @@ fn free_vm(
     Ok((out_base, out_size))
 }
 
-/// [`NtProtectVirtualMemory`](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-virtualprotectex).
-pub(crate) fn protect_virtual_memory(
+/// Core of `NtProtectVirtualMemory`: update protections and return
+/// `(aligned_base, aligned_size, old_protect)`.
+pub(super) fn protect_virtual_memory_core(
     rq: &Requestor<'_>,
     process_handle: nk_ntabi::ob::Handle,
-    base_address: UserInOut<'_, UserVa>,
-    region_size: UserInOut<'_, usize>,
+    req_base: u64,
+    req_size: u64,
     new_protect: u32,
-    old_protect: UserOut<'_, u32>,
-) -> NtResult {
-    let (req_base_ptr, base_out) = base_address.read_for_write()?;
-    let req_base = req_base_ptr.addr() as u64;
-    let (req_size, size_out) = region_size.read_for_write()?;
-    let req_size = req_size as u64;
+) -> Result<(u64, u64, u32), NtError> {
     if req_size == 0 {
         return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER_3));
     }
@@ -1338,337 +1253,194 @@ pub(crate) fn protect_virtual_memory(
     }
     drop(inner);
 
-    base_out.write(UserVa::from_u64(start))?;
-    size_out.write(crate::rt::usize_from_u64(end - start))?;
-    old_protect.write(first_old)?;
-    Ok(NtSuccess::SUCCESS)
+    Ok((start, end - start, first_old))
 }
 
-/// [`NtQueryVirtualMemory`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntqueryvirtualmemory).
-pub(crate) fn query_virtual_memory(
-    rq: &Requestor<'_>,
-    process_handle: nk_ntabi::ob::Handle,
-    base_address: UserVa,
-    memory_information_class: u32,
-    memory_information: UserInOutBuf<'_>,
-    memory_information_length: usize,
-    return_length: UserOut<'_, usize>,
-) -> NtResult {
-    let va = page_down(base_address.addr() as u64);
-    if va >= USER_PROBE_VA {
-        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER_2));
-    }
-    let target = TargetProcess::resolve::<process::ProcessQueryInformation>(rq, process_handle)?;
-    let space = target.space()?;
-
-    match memory_information_class {
-        MEMORY_BASIC_INFORMATION_CLASS => {
-            let needed = size_of::<MEMORY_BASIC_INFORMATION>();
-            if memory_information_length < needed {
-                return_length.write_opt(needed).ok();
-                return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
-            }
-            let inner = space.read();
-            let info = if (KUSD_WINDOW_START..KUSD_PAGE_END).contains(&va) {
-                // Only the first 4 KiB page of the 64 KiB KUSD window is mapped
-                // read-only; the remaining 60 KiB stay reserved/inaccessible (`M-07`).
-                MEMORY_BASIC_INFORMATION {
-                    BaseAddress: va,
-                    AllocationBase: KUSD_WINDOW_START,
-                    AllocationProtect: protect::PAGE_READONLY,
-                    PartitionId: 0,
-                    _pad0: 0,
-                    RegionSize: KUSD_PAGE_END - va,
-                    State: MEM_COMMIT,
-                    Protect: protect::PAGE_READONLY,
-                    Type: protect::MEM_PRIVATE,
-                    _pad1: 0,
-                }
-            } else if (KUSD_PAGE_END..KUSD_WINDOW_END).contains(&va) {
-                MEMORY_BASIC_INFORMATION {
-                    BaseAddress: va,
-                    AllocationBase: KUSD_WINDOW_START,
-                    AllocationProtect: PAGE_NOACCESS,
-                    PartitionId: 0,
-                    _pad0: 0,
-                    RegionSize: KUSD_WINDOW_END - va,
-                    State: MEM_RESERVE,
-                    Protect: 0,
-                    Type: protect::MEM_PRIVATE,
-                    _pad1: 0,
-                }
-            } else if let Some(&vad) = inner.vad_containing(va) {
-                let (state, prot) = pte_state_and_protect(&inner, vad, va, inner.read_pte(va));
-                let uniform_zero = !matches!(vad.kind, VadKind::Mapped { is_image: true, .. });
-                let default_zero = uniform_zero.then(|| pte_state_and_protect(&inner, vad, va, 0));
-                let mut end = va + PAGE_SIZE as u64;
-                while end < vad.end {
-                    if default_zero == Some((state, prot)) {
-                        // Skip empty page-table subtrees in O(1) (`M-02`).
-                        match inner.find_first_nonzero_pte(end, vad.end) {
-                            Some(next_nz) => {
-                                let (s2, p2) = pte_state_and_protect(
-                                    &inner,
-                                    vad,
-                                    next_nz,
-                                    inner.read_pte(next_nz),
-                                );
-                                if s2 != state || p2 != prot {
-                                    end = next_nz;
-                                    break;
-                                }
-                                end = next_nz + PAGE_SIZE as u64;
-                                continue;
-                            }
-                            None => {
-                                end = vad.end;
-                                break;
-                            }
+/// Query `MEMORY_BASIC_INFORMATION` at page-aligned `va` in `space`.
+pub(super) fn query_basic_info(space: &AddressSpace, va: u64) -> MEMORY_BASIC_INFORMATION {
+    let inner = space.read();
+    if (KUSD_WINDOW_START..KUSD_PAGE_END).contains(&va) {
+        // Only the first 4 KiB page of the 64 KiB KUSD window is mapped
+        // read-only; the remaining 60 KiB stay reserved/inaccessible (`M-07`).
+        MEMORY_BASIC_INFORMATION {
+            BaseAddress: va,
+            AllocationBase: KUSD_WINDOW_START,
+            AllocationProtect: protect::PAGE_READONLY,
+            PartitionId: 0,
+            _pad0: 0,
+            RegionSize: KUSD_PAGE_END - va,
+            State: MEM_COMMIT,
+            Protect: protect::PAGE_READONLY,
+            Type: protect::MEM_PRIVATE,
+            _pad1: 0,
+        }
+    } else if (KUSD_PAGE_END..KUSD_WINDOW_END).contains(&va) {
+        MEMORY_BASIC_INFORMATION {
+            BaseAddress: va,
+            AllocationBase: KUSD_WINDOW_START,
+            AllocationProtect: PAGE_NOACCESS,
+            PartitionId: 0,
+            _pad0: 0,
+            RegionSize: KUSD_WINDOW_END - va,
+            State: MEM_RESERVE,
+            Protect: 0,
+            Type: protect::MEM_PRIVATE,
+            _pad1: 0,
+        }
+    } else if let Some(&vad) = inner.vad_containing(va) {
+        let (state, prot) = pte_state_and_protect(&inner, vad, va, inner.read_pte(va));
+        let uniform_zero = !matches!(vad.kind, VadKind::Mapped { is_image: true, .. });
+        let default_zero = uniform_zero.then(|| pte_state_and_protect(&inner, vad, va, 0));
+        let mut end = va + PAGE_SIZE as u64;
+        while end < vad.end {
+            if default_zero == Some((state, prot)) {
+                // Skip empty page-table subtrees in O(1) (`M-02`).
+                match inner.find_first_nonzero_pte(end, vad.end) {
+                    Some(next_nz) => {
+                        let (s2, p2) =
+                            pte_state_and_protect(&inner, vad, next_nz, inner.read_pte(next_nz));
+                        if s2 != state || p2 != prot {
+                            end = next_nz;
+                            break;
                         }
+                        end = next_nz + PAGE_SIZE as u64;
+                        continue;
                     }
-                    let (s2, p2) = pte_state_and_protect(&inner, vad, end, inner.read_pte(end));
-                    if s2 != state || p2 != prot {
+                    None => {
+                        end = vad.end;
                         break;
                     }
-                    end += PAGE_SIZE as u64;
-                }
-                MEMORY_BASIC_INFORMATION {
-                    BaseAddress: va,
-                    AllocationBase: vad.start,
-                    AllocationProtect: vad.protect,
-                    PartitionId: 0,
-                    _pad0: 0,
-                    RegionSize: end - va,
-                    State: state,
-                    Protect: prot,
-                    Type: vad.kind.mem_type(),
-                    _pad1: 0,
-                }
-            } else {
-                // Free region up to the next VAD, KUSD window, or USER_PROBE_VA.
-                let mut end = inner.vad_next(va).map_or(USER_PROBE_VA, |next| next.start);
-                if va < KUSD_WINDOW_START && KUSD_WINDOW_START < end {
-                    end = KUSD_WINDOW_START;
-                }
-                MEMORY_BASIC_INFORMATION {
-                    BaseAddress: va,
-                    AllocationBase: 0,
-                    AllocationProtect: 0,
-                    PartitionId: 0,
-                    _pad0: 0,
-                    RegionSize: end - va,
-                    State: MEM_FREE,
-                    Protect: PAGE_NOACCESS,
-                    Type: 0,
-                    _pad1: 0,
-                }
-            };
-            drop(inner);
-            memory_information
-                .into_out()
-                .write::<MEMORY_BASIC_INFORMATION>(info)?;
-            return_length.write_opt(needed)?;
-            Ok(NtSuccess::SUCCESS)
-        }
-        MEMORY_REGION_INFORMATION_CLASS => {
-            let needed = size_of::<MEMORY_REGION_INFORMATION>();
-            if memory_information_length < needed {
-                return_length.write_opt(needed).ok();
-                return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
-            }
-            let inner = space.read();
-            let Some(vad) = inner.vad_containing(va) else {
-                return Err(nk_ntabi::nt_err!(STATUS_INVALID_ADDRESS));
-            };
-            let info = MEMORY_REGION_INFORMATION {
-                AllocationBase: vad.start,
-                AllocationProtect: vad.protect,
-                RegionType: if matches!(vad.kind, VadKind::Private) {
-                    1 // Private
-                } else {
-                    2 // MappedDataFile
-                },
-                RegionSize: vad.len(),
-                CommitSize: vad.committed_pages * PAGE_SIZE as u64,
-                PartitionId: 0,
-                NodePreference: 0,
-            };
-            drop(inner);
-            memory_information
-                .into_out()
-                .write::<MEMORY_REGION_INFORMATION>(info)?;
-            return_length.write_opt(needed)?;
-            Ok(NtSuccess::SUCCESS)
-        }
-        4 => {
-            // `MemoryWorkingSetExInformation` (class 4): array of
-            // `MEMORY_WORKING_SET_EX_INFORMATION { VirtualAddress: u64, VirtualAttributes: u64 }`.
-            const ENTRY_SZ: usize = 16;
-            if memory_information_length < ENTRY_SZ
-                || !memory_information_length.is_multiple_of(ENTRY_SZ)
-            {
-                return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
-            }
-            let count = (memory_information_length / ENTRY_SZ).min(4096);
-            let total_bytes = count * ENTRY_SZ;
-            let (mut raw, mut out) = memory_information.capture_for_write(total_bytes)?;
-            let arch_pt = arch::pt_arch();
-            {
-                let guard = space.read();
-                for chunk in raw.as_chunks_mut::<ENTRY_SZ>().0 {
-                    let entry_va = u64::from_le_bytes([
-                        chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6],
-                        chunk[7],
-                    ]);
-                    let pva = page_down(entry_va);
-                    let attrs = if pva < USER_PROBE_VA {
-                        let pte = guard.read_pte(pva);
-                        u64::from(arch_pt.present(pte))
-                    } else {
-                        0
-                    };
-                    chunk[8..16].copy_from_slice(&attrs.to_le_bytes());
                 }
             }
-            out.copy_from_slice(&raw)?;
-            return_length.write_opt(total_bytes)?;
-            Ok(NtSuccess::SUCCESS)
+            let (s2, p2) = pte_state_and_protect(&inner, vad, end, inner.read_pte(end));
+            if s2 != state || p2 != prot {
+                break;
+            }
+            end += PAGE_SIZE as u64;
         }
-        MEMORY_IMAGE_INFORMATION_CLASS => {
-            let needed = size_of::<nk_ntabi::mm::MEMORY_IMAGE_INFORMATION>();
-            if memory_information_length < needed {
-                return_length.write_opt(needed).ok();
-                return Err(nk_ntabi::nt_err!(STATUS_INFO_LENGTH_MISMATCH));
-            }
-            let inner = space.read();
-            let Some(vad) = inner.vad_containing(va).copied() else {
-                return Err(nk_ntabi::nt_err!(STATUS_INVALID_ADDRESS));
-            };
-            drop(inner);
-            if !matches!(vad.kind, VadKind::Mapped { is_image: true, .. }) {
-                return Err(nk_ntabi::nt_err!(STATUS_INVALID_ADDRESS));
-            }
-            let info = nk_ntabi::mm::MEMORY_IMAGE_INFORMATION {
-                ImageBase: vad.start,
-                SizeOfImage: vad.len(),
-                ImageFlags: 0,
-                _pad0: 0,
-            };
-            memory_information
-                .into_out()
-                .write::<nk_ntabi::mm::MEMORY_IMAGE_INFORMATION>(info)?;
-            return_length.write_opt(needed)?;
-            Ok(NtSuccess::SUCCESS)
+        MEMORY_BASIC_INFORMATION {
+            BaseAddress: va,
+            AllocationBase: vad.start,
+            AllocationProtect: vad.protect,
+            PartitionId: 0,
+            _pad0: 0,
+            RegionSize: end - va,
+            State: state,
+            Protect: prot,
+            Type: vad.kind.mem_type(),
+            _pad1: 0,
         }
-        MEMORY_MAPPED_FILENAME_INFORMATION_CLASS => {
-            let name_opt = {
-                let inner = space.read();
-                inner
-                    .vad_containing(va)
-                    .copied()
-                    .and_then(|vad| super::view::mapped_filename(&inner, vad))
-            };
-            let Some(name) = name_opt else {
-                return Err(nk_ntabi::nt_err!(STATUS_INVALID_ADDRESS));
-            };
-            let byte_len = name.len() * 2;
-            let needed = size_of::<nk_ntabi::io::UNICODE_STRING>() + byte_len + 2;
-            return_length.write_opt(needed).ok();
-            if memory_information_length < needed {
-                return Err(nk_ntabi::nt_err!(STATUS_BUFFER_OVERFLOW));
-            }
-            if rq.is_user()
-                && crate::memory::user::UserRange::new(memory_information.addr(), needed).is_none()
-            {
-                return Err(nk_ntabi::nt_err!(STATUS_ACCESS_VIOLATION));
-            }
-            let Some(buf_va) = memory_information
-                .addr()
-                .checked_add(size_of::<nk_ntabi::io::UNICODE_STRING>())
-            else {
-                return Err(nk_ntabi::nt_err!(STATUS_ACCESS_VIOLATION));
-            };
-            let (Ok(us_len), Ok(us_max_len)) =
-                (u16::try_from(byte_len), u16::try_from(byte_len + 2))
-            else {
-                return Err(nk_ntabi::nt_err!(STATUS_BUFFER_OVERFLOW));
-            };
-            let hdr = nk_ntabi::io::UNICODE_STRING {
-                Length: us_len,
-                MaximumLength: us_max_len,
-                Buffer: crate::syscall::capture::nested_va_ptr_mut(
-                    crate::syscall::capture::UserVa::from_usize(buf_va),
-                ),
-            };
-            let mut out = memory_information.into_out();
-            out.write_unicode_string(hdr)?;
-            let mut wide = name;
-            if wide.try_reserve(1).is_err() {
-                return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
-            }
-            wide.push(0);
-            let wide_bytes = nk_pod::as_bytes_slice(&wide);
-            if out
-                .write_slice_at(size_of::<nk_ntabi::io::UNICODE_STRING>(), wide_bytes)
-                .is_err()
-            {
-                return Err(nk_ntabi::nt_err!(STATUS_ACCESS_VIOLATION));
-            }
-            Ok(NtSuccess::SUCCESS)
+    } else {
+        // Free region up to the next VAD, KUSD window, or USER_PROBE_VA.
+        let mut end = inner.vad_next(va).map_or(USER_PROBE_VA, |next| next.start);
+        if va < KUSD_WINDOW_START && KUSD_WINDOW_START < end {
+            end = KUSD_WINDOW_START;
         }
-        _ => Err(nk_ntabi::nt_err!(STATUS_INVALID_INFO_CLASS)),
+        MEMORY_BASIC_INFORMATION {
+            BaseAddress: va,
+            AllocationBase: 0,
+            AllocationProtect: 0,
+            PartitionId: 0,
+            _pad0: 0,
+            RegionSize: end - va,
+            State: MEM_FREE,
+            Protect: PAGE_NOACCESS,
+            Type: 0,
+            _pad1: 0,
+        }
     }
 }
 
-/// [`NtSetInformationVirtualMemory`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntsetinformationvirtualmemory).
-pub(crate) fn set_information_virtual_memory(
-    rq: &Requestor<'_>,
-    process_handle: nk_ntabi::ob::Handle,
-    vm_information_class: u32,
-    number_of_entries: usize,
-    virtual_addresses: UserIn<'_, MEMORY_RANGE_ENTRY>,
-    vm_information: UserInBuf<'_>,
-    _vm_information_length: usize,
-) -> NtResult {
-    vm_information.ignore("prefetch/CFG information classes do not consume VmInformation");
-    let _target = TargetProcess::resolve::<process::ProcessVmOperation>(rq, process_handle)?;
-    if number_of_entries > 0 && !virtual_addresses.is_null() {
-        let _ = virtual_addresses.read()?;
+/// Query `MEMORY_REGION_INFORMATION` at page-aligned `va` in `space`.
+pub(super) fn query_region_info(
+    space: &AddressSpace,
+    va: u64,
+) -> Result<MEMORY_REGION_INFORMATION, NtError> {
+    let inner = space.read();
+    let Some(vad) = inner.vad_containing(va) else {
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_ADDRESS));
+    };
+    Ok(MEMORY_REGION_INFORMATION {
+        AllocationBase: vad.start,
+        AllocationProtect: vad.protect,
+        RegionType: if matches!(vad.kind, VadKind::Private) {
+            1 // Private
+        } else {
+            2 // MappedDataFile
+        },
+        RegionSize: vad.len(),
+        CommitSize: vad.committed_pages * PAGE_SIZE as u64,
+        PartitionId: 0,
+        NodePreference: 0,
+    })
+}
+
+/// Fill `MemoryWorkingSetExInformation` entries in-place on `raw`.
+pub(super) fn fill_working_set_ex(space: &AddressSpace, raw: &mut [u8]) {
+    const ENTRY_SZ: usize = 16;
+    let arch_pt = arch::pt_arch();
+    let guard = space.read();
+    for chunk in raw.as_chunks_mut::<ENTRY_SZ>().0 {
+        let entry_va = u64::from_le_bytes([
+            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+        ]);
+        let pva = page_down(entry_va);
+        let attrs = if pva < USER_PROBE_VA {
+            let pte = guard.read_pte(pva);
+            u64::from(arch_pt.present(pte))
+        } else {
+            0
+        };
+        chunk[8..16].copy_from_slice(&attrs.to_le_bytes());
     }
-    match vm_information_class {
-        VM_PREFETCH_INFORMATION | VM_CFG_CALL_TARGET_INFORMATION => Ok(NtSuccess::SUCCESS),
-        4 => Err(nk_ntabi::nt_err!(STATUS_NOT_SUPPORTED)),
-        _ => Err(nk_ntabi::nt_err!(STATUS_INVALID_INFO_CLASS)),
+}
+
+/// Query `MEMORY_IMAGE_INFORMATION` at page-aligned `va` in `space`.
+pub(super) fn query_image_info(
+    space: &AddressSpace,
+    va: u64,
+) -> Result<nk_ntabi::mm::MEMORY_IMAGE_INFORMATION, NtError> {
+    let inner = space.read();
+    let Some(vad) = inner.vad_containing(va).copied() else {
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_ADDRESS));
+    };
+    drop(inner);
+    if !matches!(vad.kind, VadKind::Mapped { is_image: true, .. }) {
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_ADDRESS));
     }
+    Ok(nk_ntabi::mm::MEMORY_IMAGE_INFORMATION {
+        ImageBase: vad.start,
+        SizeOfImage: vad.len(),
+        ImageFlags: 0,
+        _pad0: 0,
+    })
+}
+
+/// Query the mapped filename UTF-16 units at page-aligned `va` in `space`.
+pub(super) fn query_mapped_filename(
+    space: &AddressSpace,
+    va: u64,
+) -> Result<alloc::vec::Vec<u16>, NtError> {
+    let inner = space.read();
+    inner
+        .vad_containing(va)
+        .copied()
+        .and_then(|vad| super::view::mapped_filename(&inner, vad))
+        .ok_or(nk_ntabi::nt_err!(STATUS_INVALID_ADDRESS))
 }
 
 /// Lock (`lock == true`) or unlock (`lock == false`) a committed user virtual
-/// range in the process's working set, writing back page-aligned `[base, size)`.
-fn lock_or_unlock_range(
-    rq: &Requestor<'_>,
-    process_handle: nk_ntabi::ob::Handle,
-    base_address: UserInOut<'_, UserVa>,
-    region_size: UserInOut<'_, usize>,
+/// range in `target`'s working set, returning `(aligned_base, aligned_size)`.
+pub(super) fn lock_or_unlock_range_core(
+    target: &TargetProcess<'_>,
+    raw_base: u64,
+    raw_size: u64,
     map_type: u32,
     lock: bool,
-) -> NtResult {
+) -> Result<(u64, u64), NtError> {
     const MAP_PROCESS: u32 = 1;
     const MAP_SYSTEM: u32 = 2;
 
-    if map_type == 0 || (map_type & !(MAP_PROCESS | MAP_SYSTEM)) != 0 {
-        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
-    }
-    if base_address.is_null() || region_size.is_null() {
-        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
-    }
-    if (map_type & MAP_SYSTEM) != 0 && !crate::security::access::has_privilege_id(4, rq) {
-        return Err(nk_ntabi::nt_err!(STATUS_PRIVILEGE_NOT_HELD));
-    }
-    let target = TargetProcess::resolve::<process::ProcessVmOperation>(rq, process_handle)?;
-    let (raw_base_ptr, base_out) = base_address.read_for_write()?;
-    let raw_base = raw_base_ptr.addr() as u64;
-    let (raw_size, size_out) = region_size.read_for_write()?;
-    let raw_size = raw_size as u64;
     if raw_size == 0 {
         return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
@@ -1829,48 +1601,7 @@ fn lock_or_unlock_range(
         }
     }
 
-    base_out.write(UserVa::from_u64(start))?;
-    size_out.write(crate::rt::usize_from_u64(end - start))?;
-    Ok(NtSuccess::SUCCESS)
-}
-
-/// [`NtLockVirtualMemory`](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-virtuallock):
-/// lock committed virtual pages in the working set so the trimmer keeps them
-/// resident until [`NtUnlockVirtualMemory`].
-pub(crate) fn lock_virtual_memory(
-    rq: &Requestor<'_>,
-    process_handle: nk_ntabi::ob::Handle,
-    base_address: UserInOut<'_, UserVa>,
-    region_size: UserInOut<'_, usize>,
-    map_type: u32,
-) -> NtResult {
-    lock_or_unlock_range(
-        rq,
-        process_handle,
-        base_address,
-        region_size,
-        map_type,
-        true,
-    )
-}
-
-/// [`NtUnlockVirtualMemory`](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-virtualunlock):
-/// unlock committed virtual pages previously locked by [`NtLockVirtualMemory`].
-pub(crate) fn unlock_virtual_memory(
-    rq: &Requestor<'_>,
-    process_handle: nk_ntabi::ob::Handle,
-    base_address: UserInOut<'_, UserVa>,
-    region_size: UserInOut<'_, usize>,
-    map_type: u32,
-) -> NtResult {
-    lock_or_unlock_range(
-        rq,
-        process_handle,
-        base_address,
-        region_size,
-        map_type,
-        false,
-    )
+    Ok((start, end - start))
 }
 
 /// Arm write-watch tracking directly on one present leaf PTE `slot` (clears
@@ -1903,34 +1634,17 @@ fn arm_write_watch_slot(slot: &core::sync::atomic::AtomicU64, va: u64, pte: u64)
     }
 }
 
-/// [`NtGetWriteWatch`](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-getwritewatch):
-/// retrieve the addresses of pages written in a `MEM_WRITE_WATCH` private region
-/// since allocation or last reset, optionally resetting the watch state.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn get_write_watch(
+/// Core of `NtGetWriteWatch`: harvest dirty pages (optionally re-arming) up to
+/// `capacity` entries and return their base addresses.
+pub(super) fn get_write_watch_core(
     rq: &Requestor<'_>,
     process_handle: nk_ntabi::ob::Handle,
-    flags: u32,
+    reset: bool,
     base_address: UserVa,
     region_size: usize,
-    mut user_address_array: UserOutBuf<'_>,
-    entries_in_user_address_array: UserOut<'_, usize>,
-    granularity: UserOut<'_, u32>,
-) -> NtResult {
-    const WRITE_WATCH_FLAG_RESET: u32 = 1;
-    if (flags & !WRITE_WATCH_FLAG_RESET) != 0 {
-        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER_2));
-    }
-    if user_address_array.is_null()
-        || entries_in_user_address_array.is_null()
-        || granularity.is_null()
-        || region_size == 0
-    {
-        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
-    }
+    capacity: usize,
+) -> Result<alloc::vec::Vec<u64>, NtError> {
     let target = TargetProcess::resolve::<process::ProcessVmOperation>(rq, process_handle)?;
-    // Single-fetch initial entry capacity already captured by the thunk.
-    let capacity = user_address_array.len_checked()? / size_of::<*mut c_void>();
     let req_base = base_address.addr() as u64;
     let start = page_down(req_base);
     let Some(end) = req_base.checked_add(region_size as u64).and_then(page_up) else {
@@ -1940,67 +1654,51 @@ pub(crate) fn get_write_watch(
         return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     }
     let space = target.space()?;
-    let reset = (flags & WRITE_WATCH_FLAG_RESET) != 0;
     let arch_pt = arch::pt_arch();
-    let collected: alloc::vec::Vec<u64> = {
-        let mut inner = space.lock();
-        if inner.torn_down {
-            return Err(nk_ntabi::nt_err!(STATUS_PROCESS_IS_TERMINATING));
-        }
-        let Some(&vad) = inner.vad_containing(start) else {
-            return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
-        };
-        if end > vad.end || !vad.write_watch {
-            return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
-        }
-        // Harvest dirty pages and, when resetting, re-arm write-watch tracking
-        // across `[start, end)` using the subtree-skipping range walker (`M-02`, `M-12`).
-        let mut tlb = super::TlbBatch::new();
-        let vad_start = vad.start;
-        inner.walk_ptes_with_write_watch(vad_start, start, end, |va, slot, bm| {
-            let pte = slot.load(core::sync::atomic::Ordering::Relaxed);
-            if arch_pt.present(pte) {
-                if reset {
-                    let (was_dirty, need_flush) = arm_write_watch_slot(slot, va, pte);
-                    if was_dirty && let Some(b) = bm {
-                        b.mark(va);
-                    }
-                    if need_flush {
-                        tlb.note_page(va);
-                    }
-                } else if arch_pt.dirty(pte)
-                    && let Some(b) = bm
-                {
+    let mut inner = space.lock();
+    if inner.torn_down {
+        return Err(nk_ntabi::nt_err!(STATUS_PROCESS_IS_TERMINATING));
+    }
+    let Some(&vad) = inner.vad_containing(start) else {
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
+    };
+    if end > vad.end || !vad.write_watch {
+        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
+    }
+    // Harvest dirty pages and, when resetting, re-arm write-watch tracking
+    // across `[start, end)` using the subtree-skipping range walker (`M-02`, `M-12`).
+    let mut tlb = super::TlbBatch::new();
+    let vad_start = vad.start;
+    inner.walk_ptes_with_write_watch(vad_start, start, end, |va, slot, bm| {
+        let pte = slot.load(core::sync::atomic::Ordering::Relaxed);
+        if arch_pt.present(pte) {
+            if reset {
+                let (was_dirty, need_flush) = arm_write_watch_slot(slot, va, pte);
+                if was_dirty && let Some(b) = bm {
                     b.mark(va);
                 }
+                if need_flush {
+                    tlb.note_page(va);
+                }
+            } else if arch_pt.dirty(pte)
+                && let Some(b) = bm
+            {
+                b.mark(va);
             }
-            true
-        });
-        drop(tlb);
-        if let Some(bm) = inner.write_watch.get_mut(&vad.start) {
-            bm.collect(start, end, capacity, reset)?
-        } else {
-            alloc::vec::Vec::new()
         }
-    };
-
-    for (i, &addr) in collected.iter().enumerate() {
-        user_address_array.write_at::<UserVa>(i * size_of::<UserVa>(), UserVa::from_u64(addr))?;
+        true
+    });
+    drop(tlb);
+    if let Some(bm) = inner.write_watch.get_mut(&vad.start) {
+        Ok(bm.collect(start, end, capacity, reset)?)
+    } else {
+        Ok(alloc::vec::Vec::new())
     }
-    entries_in_user_address_array.write(collected.len())?;
-    const { assert!(PAGE_SIZE <= u32::MAX as usize) };
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "PAGE_SIZE (4096) fits in u32 (compile-time asserted)"
-    )]
-    let page_size = PAGE_SIZE as u32;
-    granularity.write(page_size)?;
-    Ok(NtSuccess::SUCCESS)
 }
 
 /// [`NtResetWriteWatch`](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-resetwritewatch):
 /// reset the write-tracking state for pages in `[base_address, base_address + region_size)`.
-pub(crate) fn reset_write_watch(
+pub(super) fn reset_write_watch(
     rq: &Requestor<'_>,
     process_handle: nk_ntabi::ob::Handle,
     base_address: UserVa,
@@ -2048,27 +1746,18 @@ pub(crate) fn reset_write_watch(
     Ok(NtSuccess::SUCCESS)
 }
 
-/// `NtOpenPartition`: open a memory partition object (imported by `dxgmms2.sys`).
-/// Creates a handle to a minimal `PARTITION_TYPE` object representing the
-/// system memory partition.
-pub(crate) fn open_partition(
+/// Core of `NtOpenPartition`: create a `PARTITION_TYPE` object and reserve a handle.
+pub(super) fn open_partition_core(
     rq: &Requestor<'_>,
-    partition_handle: UserOut<'_, nk_ntabi::ob::Handle>,
     desired_access: u32,
-    object_attributes: UserIn<'_, nk_ntabi::ob::OBJECT_ATTRIBUTES>,
-) -> NtResult {
-    if partition_handle.is_null() {
-        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
-    }
-    let kernel_h = object_attributes
-        .capture_oa()?
-        .is_some_and(|oa| oa.attributes() & 0x200 != 0);
+    kernel_h: bool,
+) -> Result<handle::PendingHandle, NtError> {
     let Some(part) = crate::object::object::create_in_place(crate::object::object::InitValue(
         crate::object::object::PartitionBody::zeroed(),
     )) else {
         return Err(nk_ntabi::nt_err!(STATUS_INSUFFICIENT_RESOURCES));
     };
-    let pending = crate::object::handle::PendingHandle::reserve_typed(
+    Ok(crate::object::handle::PendingHandle::reserve_typed(
         &part,
         desired_access,
         nk_object::handles::Attributes {
@@ -2083,40 +1772,23 @@ pub(crate) fn open_partition(
                 0
             },
         ),
-    )?;
-    pending.publish_to(partition_handle)?;
-    Ok(NtSuccess::SUCCESS)
+    )?)
 }
 
-/// [`NtReadVirtualMemory`](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-readprocessmemory).
-pub(crate) fn read_virtual_memory(
-    rq: &Requestor<'_>,
-    process_handle: nk_ntabi::ob::Handle,
-    base_address: UserVa,
-    mut buffer: UserOutBuf<'_>,
-    number_of_bytes_to_read: usize,
-    number_of_bytes_read: UserOut<'_, usize>,
-) -> NtResult {
-    let target = TargetProcess::resolve::<process::ProcessVmRead>(rq, process_handle)?;
-    let src_va = base_address.addr() as u64;
-    if src_va
-        .checked_add(number_of_bytes_to_read as u64)
-        .is_none_or(|end| end > USER_PROBE_VA)
-    {
-        return Err(nk_ntabi::nt_err!(STATUS_ACCESS_VIOLATION));
-    }
-    if rq.is_user()
-        && crate::memory::user::UserRange::new(buffer.addr(), number_of_bytes_to_read).is_none()
-    {
-        return Err(nk_ntabi::nt_err!(STATUS_ACCESS_VIOLATION));
-    }
-
+/// Core of `NtReadVirtualMemory`: copy pages from `target` via a bounce buffer
+/// into `write_dst`, returning `(status, bytes_copied)`.
+pub(super) fn read_virtual_memory_core(
+    target: &TargetProcess<'_>,
+    src_va: u64,
+    total_len: usize,
+    mut write_dst: impl FnMut(usize, &[u8]) -> Result<(), NTSTATUS>,
+) -> Result<(NTSTATUS, usize), NtError> {
+    let space = target.space()?;
+    let mut bounce = crate::rt::try_zeroed_bytes(total_len.min(PAGE_SIZE))?;
     let mut copied = 0usize;
     let mut status = STATUS_SUCCESS;
-    let mut rem = number_of_bytes_to_read;
+    let mut rem = total_len;
     let mut cur_src = src_va;
-
-    let space = target.space()?;
 
     while rem > 0 {
         let off = (cur_src & PAGE_MASK) as usize;
@@ -2125,11 +1797,11 @@ pub(crate) fn read_virtual_memory(
             status = STATUS_PARTIAL_COPY;
             break;
         };
-        // SAFETY: `_pin` pins `pa` in the PFN database for the duration of this copy;
-        // raw pointer copy avoids forming `&[u8]` over a foreign user-writable frame.
-        let copy_res = unsafe { buffer.write_raw_at(copied, phys_to_virt(pa).cast_const(), chunk) };
+        // SAFETY: `_pin` pins `pa` in the PFN database for this copy; `chunk`
+        // fits within both the page and `bounce`.
+        unsafe { core::ptr::copy_nonoverlapping(phys_to_virt(pa), bounce.as_mut_ptr(), chunk) };
         drop(_pin);
-        if copy_res.is_err() {
+        if write_dst(copied, &bounce[..chunk]).is_err() {
             status = STATUS_ACCESS_VIOLATION;
             break;
         }
@@ -2138,43 +1810,24 @@ pub(crate) fn read_virtual_memory(
         rem -= chunk;
     }
 
-    number_of_bytes_read.write_opt(copied).ok();
-    if nt_error(status) {
-        Err(status.into())
-    } else {
-        NtSuccess::from_status(status)
-    }
+    Ok((status, copied))
 }
 
-/// [`NtWriteVirtualMemory`](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-writeprocessmemory).
-pub(crate) fn write_virtual_memory(
-    rq: &Requestor<'_>,
-    process_handle: nk_ntabi::ob::Handle,
-    base_address: UserVa,
-    buffer: UserInBuf<'_>,
-    number_of_bytes_to_write: usize,
-    number_of_bytes_written: UserOut<'_, usize>,
-) -> NtResult {
-    let target = TargetProcess::resolve::<process::ProcessVmWrite>(rq, process_handle)?;
-    let dst_va = base_address.addr() as u64;
-    if dst_va
-        .checked_add(number_of_bytes_to_write as u64)
-        .is_none_or(|end| end > USER_PROBE_VA)
-    {
-        return Err(nk_ntabi::nt_err!(STATUS_ACCESS_VIOLATION));
-    }
-    if rq.is_user()
-        && crate::memory::user::UserRange::new(buffer.addr(), number_of_bytes_to_write).is_none()
-    {
-        return Err(nk_ntabi::nt_err!(STATUS_ACCESS_VIOLATION));
-    }
-
+/// Core of `NtWriteVirtualMemory`: read chunks via `read_src` into a bounce
+/// buffer and write them into pinned pages of `target`, returning
+/// `(status, bytes_copied)`.
+pub(super) fn write_virtual_memory_core(
+    target: &TargetProcess<'_>,
+    dst_va: u64,
+    total_len: usize,
+    mut read_src: impl FnMut(usize, &mut [u8]) -> Result<(), NTSTATUS>,
+) -> Result<(NTSTATUS, usize), NtError> {
+    let space = target.space()?;
+    let mut bounce = crate::rt::try_zeroed_bytes(total_len.min(PAGE_SIZE))?;
     let mut copied = 0usize;
     let mut status = STATUS_SUCCESS;
-    let mut rem = number_of_bytes_to_write;
+    let mut rem = total_len;
     let mut cur_dst = dst_va;
-
-    let space = target.space()?;
 
     while rem > 0 {
         let off = (cur_dst & PAGE_MASK) as usize;
@@ -2183,25 +1836,21 @@ pub(crate) fn write_virtual_memory(
             status = STATUS_PARTIAL_COPY;
             break;
         };
-        // SAFETY: `_pin` pins `pa` in the PFN database for the duration of this copy;
-        // raw pointer copy avoids forming `&mut [u8]` over a foreign user-mapped frame.
-        let copy_res = unsafe { buffer.copy_to_raw_at(copied, phys_to_virt(pa), chunk) };
-        drop(_pin);
-        if copy_res.is_err() {
+        if read_src(copied, &mut bounce[..chunk]).is_err() {
+            drop(_pin);
             status = STATUS_ACCESS_VIOLATION;
             break;
         }
+        // SAFETY: `_pin` pins `pa` in the PFN database for this copy; `chunk`
+        // fits within both `bounce` and the page.
+        unsafe { core::ptr::copy_nonoverlapping(bounce.as_ptr(), phys_to_virt(pa), chunk) };
+        drop(_pin);
         copied += chunk;
         cur_dst += chunk as u64;
         rem -= chunk;
     }
 
-    number_of_bytes_written.write_opt(copied).ok();
-    if nt_error(status) {
-        Err(status.into())
-    } else {
-        NtSuccess::from_status(status)
-    }
+    Ok((status, copied))
 }
 
 /// [`MmCopyVirtualMemory`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/):
@@ -2878,37 +2527,6 @@ pub(crate) fn handle_fault(va: u64, access: Access, _user_mode: bool) -> UserFau
     .unwrap_or(UserFault::NotUser)
 }
 
-/// [`NtCreatePagingFile`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/)
-/// (slot 181, 4 args): create and activate a disk-backed OS paging file.
-pub(crate) fn create_paging_file(
-    rq: &Requestor<'_>,
-    page_file_name: UserIn<'_, nk_ntabi::io::UNICODE_STRING>,
-    minimum_size: UserIn<'_, i64>,
-    maximum_size: UserIn<'_, i64>,
-    priority: u32,
-) -> NtResult {
-    if page_file_name.is_null() || minimum_size.is_null() || maximum_size.is_null() {
-        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
-    }
-    // SeCreatePagefilePrivilege (15)
-    if !crate::security::access::has_privilege_id(15, rq) {
-        return Err(nk_ntabi::nt_err!(STATUS_PRIVILEGE_NOT_HELD));
-    }
-    let name = page_file_name.capture_unicode_string()?;
-    let min_raw = minimum_size.read()?;
-    if min_raw <= 0 {
-        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER_2));
-    }
-    let max_raw = maximum_size.read()?;
-    if max_raw < min_raw {
-        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER_3));
-    }
-    let min_val = min_raw.cast_unsigned();
-    let max_val = max_raw.cast_unsigned();
-    let st = super::pagefile::create_paging_file(&name, min_val, max_val, priority);
-    NtSuccess::from_status(st)
-}
-
 /// Heap-owned handle returned by [`MmSecureVirtualMemory`] and freed by
 /// [`MmUnsecureVirtualMemory`].
 struct SecureHandle {
@@ -3254,21 +2872,14 @@ pub(crate) fn flush_instruction_cache(
     Ok(NtSuccess::SUCCESS)
 }
 
-/// `NtManagePartition`: memory partition query/management service (`ARCH-C4`).
-///
-/// Validates non-null partition handles against `PARTITION_TYPE` and enforces
-/// the Windows `MEMORY_PARTITION_INFORMATION_CLASS` range (`0..=13`).
-pub(crate) fn manage_partition(
+/// Validate partition handles for `NtManagePartition`.
+pub(super) fn validate_manage_partition(
     rq: &Requestor<'_>,
     target_handle: nk_ntabi::ob::Handle,
     source_handle: nk_ntabi::ob::Handle,
     partition_information_class: u32,
-    mut partition_information: UserOutBuf<'_>,
-    partition_information_length: u32,
 ) -> NtResult {
     const MAX_PARTITION_INFO_CLASS: u32 = 13;
-    // Windows memory-partition pseudo-handles: `-1` (current partition) and
-    // `-2` (system partition).
     let is_partition_pseudo = |h: nk_ntabi::ob::Handle| {
         let raw = h.as_usize();
         raw == usize::MAX || raw == usize::MAX - 1
@@ -3295,17 +2906,6 @@ pub(crate) fn manage_partition(
             crate::object::object::PartitionBody,
             crate::object::object::PartitionQueryAccess,
         >(source_handle, rq)?;
-    }
-    if partition_information_length > 0 && partition_information.is_null() {
-        return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
-    }
-    if partition_information_class == 0
-        && !partition_information.is_null()
-        && partition_information_length > 0
-    {
-        let n = (partition_information_length as usize).min(256);
-        let zeros = [0u8; 256];
-        partition_information.copy_from_slice(&zeros[..n])?;
     }
     Ok(NtSuccess::SUCCESS)
 }
