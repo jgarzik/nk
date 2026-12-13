@@ -114,7 +114,7 @@ pub(crate) fn page_fault(
             return outcome;
         }
     }
-    if va < super::user::USER_PROBE_ADDRESS {
+    if va < super::USER_PROBE_ADDRESS {
         let mut outcome = None;
         with_interrupts(&mut || {
             outcome = match super::vm::handle_fault(va, access, user_mode) {

@@ -2545,8 +2545,7 @@ pub(crate) extern "C" fn MmSecureVirtualMemory(
     size: usize,
     probe_mode: u32,
 ) -> *mut c_void {
-    if address.is_null() || size == 0 || super::user::UserRange::new(address.addr(), size).is_none()
-    {
+    if address.is_null() || size == 0 || !super::is_user_range(address.addr(), size) {
         return core::ptr::null_mut();
     }
     let start = page_down(address.addr() as u64);
@@ -2847,7 +2846,7 @@ pub(crate) fn flush_instruction_cache(
     let Some(end) = start.checked_add(length as u64) else {
         return Err(nk_ntabi::nt_err!(STATUS_INVALID_PARAMETER));
     };
-    if crate::memory::user::UserRange::new(base_address.addr(), length).is_none() {
+    if !super::is_user_range(base_address.addr(), length) {
         return Err(nk_ntabi::nt_err!(STATUS_ACCESS_VIOLATION));
     }
     if let Ok(space) = target.space() {

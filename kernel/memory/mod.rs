@@ -35,6 +35,15 @@ use nk_memory::frames::{Layout, LayoutError, Within};
 pub(crate) use nk_memory::{DecodedPte, Pa, PageCount, Pfn, ProtoPte};
 
 pub(crate) const PAGE_SIZE: usize = 4096;
+pub(crate) use user::{LOWEST_USER_ADDRESS, USER_PROBE_ADDRESS};
+
+/// Return `true` if `[addr, addr + len)` lies entirely within the valid user
+/// virtual address range (below [`USER_PROBE_ADDRESS`] and disjoint from
+/// firmware runtime regions).
+#[inline]
+pub(crate) fn is_user_range(addr: usize, len: usize) -> bool {
+    user::UserRange::new(addr, len).is_some()
+}
 
 /// Direct-map base offset and firmware memory map descriptor published once at
 /// `mm::init`.

@@ -307,7 +307,7 @@ impl Copies {
     /// `sd` points to a security descriptor whose selected parts are readable
     /// where the header says.
     pub(crate) unsafe fn try_of_selected(sd: *const u8, info_mask: u32) -> Result<Self, NTSTATUS> {
-        if (sd.addr() as u64) < crate::memory::user::USER_PROBE_ADDRESS {
+        if (sd.addr() as u64) < crate::memory::USER_PROBE_ADDRESS {
             // SAFETY: `ddi::capture_sd` copies a user-range descriptor fault-safely.
             let all = unsafe {
                 crate::syscall::capture::ddi::capture_sd(
