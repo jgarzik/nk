@@ -65,7 +65,7 @@ pub(super) fn wait_for_connection_request(
     port_id: PortId,
 ) -> Result<Result<KernelMessage, NtSuccess>, NtError> {
     loop {
-        let mut msg = match wait_for_inbox_message(rq, port_obj, port_id, None, false)? {
+        let mut msg = match wait_for_inbox_message(rq.mode(), port_obj, port_id, None, false)? {
             Ok(message) => message,
             Err(ended) => return Ok(Err(ended)),
         };
@@ -127,11 +127,6 @@ pub(super) fn complete_connect_port(rq: &Requestor<'_>, port_handle: Handle) -> 
     Ok(NtSuccess::SUCCESS)
 }
 
-/// Kernel-internal counterpart of [`complete_connect_port`].
-pub(crate) fn complete_kernel_connect_port(port_handle: Handle) -> NtResult {
-    super::with_kernel_rq(|rq| complete_connect_port(rq, port_handle))
-}
-
 /// Safe kernel-owned LPC send/receive helper shared by [`LpcRequestPort`] and
 /// [`LpcSendWaitReceivePort`].
 fn lpc_send_wait_receive_owned(
@@ -153,49 +148,47 @@ fn lpc_send_wait_receive_owned(
         }
         None => None,
     };
-    super::with_kernel_rq(|rq| {
-        let mut recv_out = (
-            PORT_MESSAGE {
-                DataLength: 0,
-                TotalLength: 0,
-                Type: 0,
-                DataInfoOffset: 0,
-                ClientId: nk_ntabi::user::CLIENT_ID {
-                    UniqueProcess: Handle::NULL,
-                    UniqueThread: Handle::NULL,
-                },
-                MessageId: 0,
-                _pad: 0,
-                ClientViewSizeOrCallbackId: 0,
+    let mut recv_out = (
+        PORT_MESSAGE {
+            DataLength: 0,
+            TotalLength: 0,
+            Type: 0,
+            DataInfoOffset: 0,
+            ClientId: nk_ntabi::user::CLIENT_ID {
+                UniqueProcess: Handle::NULL,
+                UniqueThread: Handle::NULL,
             },
-            alloc::vec::Vec::new(),
-        );
-        let st = send_wait_receive_core(
-            rq,
-            port_obj,
-            port_id,
-            flags | ALPC_MSGFLG_LPC_MODE,
-            send_in,
-            |_| {},
-            recv_max_total.is_some(),
-            |port_max_total, msg| match recv_max_total {
-                Some(max_total) => {
-                    copy_message_to_kernel(&mut recv_out, max_total, port_max_total, msg)
-                }
-                None => Ok(()),
-            },
-            |_| Ok(()),
-            timeout_val,
-        )
-        .map_err(|e| e.as_raw())?;
-        if recv_max_total.is_some() && st.as_raw() == STATUS_SUCCESS {
-            Ok(Some(recv_out))
-        } else if st.as_raw() == STATUS_SUCCESS {
-            Ok(None)
-        } else {
-            Err(st.as_raw())
-        }
-    })
+            MessageId: 0,
+            _pad: 0,
+            ClientViewSizeOrCallbackId: 0,
+        },
+        alloc::vec::Vec::new(),
+    );
+    let st = send_wait_receive_core(
+        crate::syscall::capture::PreviousMode::Kernel,
+        port_obj,
+        port_id,
+        flags | ALPC_MSGFLG_LPC_MODE,
+        send_in,
+        |_| {},
+        recv_max_total.is_some(),
+        |port_max_total, msg| match recv_max_total {
+            Some(max_total) => {
+                copy_message_to_kernel(&mut recv_out, max_total, port_max_total, msg)
+            }
+            None => Ok(()),
+        },
+        |_| Ok(()),
+        timeout_val,
+    )
+    .map_err(|e| e.as_raw())?;
+    if recv_max_total.is_some() && st.as_raw() == STATUS_SUCCESS {
+        Ok(Some(recv_out))
+    } else if st.as_raw() == STATUS_SUCCESS {
+        Ok(None)
+    } else {
+        Err(st.as_raw())
+    }
 }
 
 /// `LpcRequestPort`: send an asynchronous LPC datagram directly on a live port

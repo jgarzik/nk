@@ -591,17 +591,10 @@ pub(super) fn open_session_core(
                 crate::object::object::InitValue(SessionObject { session_id: sid }),
             )
             .ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
-            // SAFETY: caller passed `SeCreatePermanentPrivilege` above; kernel
-            // creates the `\KernelObjects\Session*` entry on demand.
-            let kern_rq = unsafe { crate::syscall::capture::Requestor::kernel() };
-            let inserted = crate::object::insert_named_typed(
-                start.as_ref(),
-                &wide,
-                obj,
-                true,
-                true,
-                &kern_rq,
-            )?;
+            // Caller passed `SeCreatePermanentPrivilege` above; kernel creates
+            // the `\KernelObjects\Session*` entry on demand.
+            let inserted =
+                crate::object::insert_kernel_named_typed(start.as_ref(), &wide, obj, true, true)?;
             drop(start);
             let (held, granted, _) = inserted.authorize_or_resolve(
                 desired_access,

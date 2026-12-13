@@ -1703,16 +1703,14 @@ pub(crate) extern "C" fn ObIsKernelHandle(handle: nk_ntabi::ob::Handle) -> u8 {
     )
 }
 
-/// Look up `handle` in the current process and validate access for `mode`.
+/// Look up `handle` in the current process and validate access for `rq`.
 fn reference_by_handle_inner(
     handle: nk_ntabi::ob::Handle,
     desired_access: u32,
     wanted: Option<&ObjectType>,
-    mode: crate::syscall::capture::PreviousMode,
+    rq: &Requestor<'_>,
 ) -> Result<(ObRef, [u32; 2]), NTSTATUS> {
     let wanted_ptr = wanted.map(core::ptr::from_ref);
-    // SAFETY: `mode` is the caller-supplied `PreviousMode`.
-    let rq = unsafe { Requestor::from_mode(mode) };
     // SAFETY: current process is live for the duration of the call.
     let (body, information) = unsafe {
         reference_in(
@@ -1720,7 +1718,7 @@ fn reference_by_handle_inner(
             handle.as_u64(),
             wanted_ptr,
             desired_access,
-            &rq,
+            rq,
         )
     }?;
     let mut attributes = 0;
@@ -1754,8 +1752,9 @@ pub(crate) unsafe extern "C" fn ObReferenceObjectByHandle(
     // SAFETY: per the contract, `object_type` is null or a valid `ObjectType`.
     let wanted = (!object_type.is_null()).then(|| unsafe { &*object_type });
     let mode = crate::syscall::capture::PreviousMode::from_raw(access_mode);
-    let (ptr, info, status) = match reference_by_handle_inner(handle, desired_access, wanted, mode)
-    {
+    // SAFETY: `access_mode` is the caller-supplied `KPROCESSOR_MODE`.
+    let rq = unsafe { Requestor::from_mode(mode) };
+    let (ptr, info, status) = match reference_by_handle_inner(handle, desired_access, wanted, &rq) {
         Ok((body, info)) => (body.into_raw().cast(), Some(info), STATUS_SUCCESS),
         Err(status) => (core::ptr::null_mut(), None, status),
     };
@@ -1791,8 +1790,9 @@ pub(crate) unsafe extern "C" fn ObReferenceObjectByHandleWithTag(
     // SAFETY: per the contract, `object_type` is null or a valid `ObjectType`.
     let wanted = (!object_type.is_null()).then(|| unsafe { &*object_type });
     let mode = crate::syscall::capture::PreviousMode::from_raw(access_mode);
-    let (ptr, info, status) = match reference_by_handle_inner(handle, desired_access, wanted, mode)
-    {
+    // SAFETY: `access_mode` is the caller-supplied `KPROCESSOR_MODE`.
+    let rq = unsafe { Requestor::from_mode(mode) };
+    let (ptr, info, status) = match reference_by_handle_inner(handle, desired_access, wanted, &rq) {
         Ok((body, info)) => (body.into_raw().cast(), Some(info), STATUS_SUCCESS),
         Err(status) => (core::ptr::null_mut(), None, status),
     };

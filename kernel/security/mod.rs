@@ -2271,6 +2271,17 @@ pub(crate) fn assign_created_sd_from_copies(
     assign_created_sd_inner(parent_sd, explicit, is_directory, mapping, rq.is_kernel())
 }
 
+/// Kernel-internal counterpart of [`assign_created_sd_from_copies`] for
+/// kernel-owned objects without an explicit caller SD.
+pub(crate) fn assign_created_sd_kernel(
+    parent_body: Option<&crate::object::object::ObRef>,
+    is_directory: bool,
+    mapping: &nk_ntabi::ob::GENERIC_MAPPING,
+) -> Result<Option<Vec<u8>>, NTSTATUS> {
+    let parent_sd = parent_body.and_then(crate::object::object::ObRef::security_descriptor);
+    assign_created_sd_inner(parent_sd, None, is_directory, mapping, true)
+}
+
 /// Capture an optional `OBJECT_ATTRIBUTES.SecurityDescriptor` for a newly
 /// created object, run `SeAssignSecurity` rules (defaulting owner, group, and
 /// DACL from the creator's effective token when `explicit` is null, and

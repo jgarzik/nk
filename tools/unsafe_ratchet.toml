@@ -15,7 +15,7 @@ io_raw_deref_allowlist = [
 
 [production]
 interior_unsafe_fn = 921
-unsafe_stmts = 9529
+unsafe_stmts = 9523
 safe_fn_raw_ptr = 129
 unsafe_impl_send_sync = 58
 missing_invariants = 0
@@ -45,7 +45,7 @@ dot_body = 0
 
 [subsystems.alpc]
 interior_unsafe_fn = 0
-unsafe_stmts = 20
+unsafe_stmts = 19
 safe_fn_raw_ptr = 0
 unsafe_impl_send_sync = 0
 missing_invariants = 0
@@ -141,7 +141,7 @@ raw_resource_pushlock = 0
 
 [subsystems.executive]
 interior_unsafe_fn = 41
-unsafe_stmts = 531
+unsafe_stmts = 529
 safe_fn_raw_ptr = 18
 unsafe_impl_send_sync = 9
 missing_invariants = 0
@@ -357,7 +357,7 @@ raw_resource_pushlock = 0
 
 [subsystems.object]
 interior_unsafe_fn = 76
-unsafe_stmts = 530
+unsafe_stmts = 529
 safe_fn_raw_ptr = 1
 unsafe_impl_send_sync = 13
 missing_invariants = 0
@@ -429,7 +429,7 @@ raw_resource_pushlock = 0
 
 [subsystems.process]
 interior_unsafe_fn = 23
-unsafe_stmts = 358
+unsafe_stmts = 357
 safe_fn_raw_ptr = 31
 unsafe_impl_send_sync = 2
 missing_invariants = 0
@@ -525,7 +525,7 @@ raw_resource_pushlock = 0
 
 [subsystems.security]
 interior_unsafe_fn = 38
-unsafe_stmts = 498
+unsafe_stmts = 497
 safe_fn_raw_ptr = 11
 unsafe_impl_send_sync = 1
 missing_invariants = 0

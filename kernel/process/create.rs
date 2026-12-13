@@ -401,7 +401,7 @@ pub(super) fn create_user_process_core(
         &parent_ref,
         bulk_inherit,
         initial_session_id,
-        rq,
+        Some(rq),
         explicit_token,
         proc_assigned_sd.as_deref(),
     )?;

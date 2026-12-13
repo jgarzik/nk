@@ -4,5 +4,5 @@
 scenario: x86_64
 fails: io.open.user-root
 file: kernel/object/mod.rs
-replace:         let rq = unsafe { crate::syscall::capture::Requestor::from_mode(prev_mode) };
-with:         let rq = unsafe { crate::syscall::capture::Requestor::kernel() };
+replace:         let (root_ref, _) = handle::reference_for(root as u64, None, 0, rq)?;
+with:         let (root_ref, _) = handle::reference_for(root as u64, None, 0, &unsafe { crate::syscall::capture::Requestor::kernel() })?;

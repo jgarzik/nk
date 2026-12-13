@@ -797,9 +797,10 @@ pub(crate) unsafe extern "C" fn IoCreateStreamFileObjectLite(
 }
 
 /// Run `f` with a kernel-mode [`Requestor`] for internal `KernelFile` /
-/// kernel-object file operations.
+/// kernel-object file operations (strictly private to `crate::io::file`, never
+/// reachable from `kernel/io/syscalls.rs`).
 #[inline]
-pub(super) fn with_kernel_rq<R>(f: impl FnOnce(&Requestor<'_>) -> R) -> R {
+pub(in crate::io::file) fn with_kernel_rq<R>(f: impl FnOnce(&Requestor<'_>) -> R) -> R {
     // SAFETY: kernel-internal file operations run under `KernelMode` on
     // kernel-owned handles / system paths.
     let rq = unsafe { Requestor::kernel() };

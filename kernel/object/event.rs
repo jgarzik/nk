@@ -1008,14 +1008,39 @@ pub(super) fn query_event_core(
 
 /// Shared safe implementation of [`IoCreateNotificationEvent`] (`event_type == 0`)
 /// and [`IoCreateSynchronizationEvent`] (`event_type == 1`).
-fn create_io_event(
-    oa: Option<crate::syscall::capture::CapturedObjectAttributes>,
-    event_type: u32,
-) -> Option<(Handle, *mut nk_ntabi::ke::KEVENT)> {
-    // SAFETY: kernel-mode export creating a kernel-handle event.
-    let rq = unsafe { Requestor::kernel() };
-    let (pending, obj_ref, existed, named) =
-        create_event_core(&rq, oa, 0x001F_0003, event_type, 1).ok()?;
+fn create_io_event(name: &[u16], event_type: u32) -> Option<(Handle, *mut nk_ntabi::ke::KEVENT)> {
+    let parent_dir = super::resolve_parent_dir_ref(None, name);
+    let sd_bytes = crate::security::assign_created_sd_kernel(
+        parent_dir.as_ref(),
+        false,
+        &object::EVENT_TYPE.generic_mapping_copy(),
+    )
+    .ok()?;
+    let (obj_ref, existed) = super::create_event_with_sd_inner(
+        None,
+        name,
+        false,
+        false,
+        true,
+        event_type,
+        1,
+        sd_bytes.as_deref(),
+        crate::syscall::capture::PreviousMode::Kernel,
+    )
+    .ok()?;
+    let named = !name.is_empty();
+    let granted = object::EVENT_TYPE.resolve_access(0x001F_0003);
+    let Ok(pending) = handle::PendingHandle::reserve_typed(
+        &obj_ref,
+        granted,
+        nk_object::handles::Attributes::default(),
+        true,
+    ) else {
+        if !existed && named {
+            super::make_temporary_ref(&obj_ref);
+        }
+        return None;
+    };
     let ptr = obj_ref.as_ptr();
     let h = pending.handle();
     if pending.publish().is_err() {
@@ -1044,8 +1069,8 @@ pub(crate) unsafe extern "C" fn IoCreateNotificationEvent(
     if event_handle.is_null() {
         return core::ptr::null_mut();
     }
-    let oa = if event_name.is_null() {
-        None
+    let name = if event_name.is_null() {
+        Vec::new()
     } else {
         // SAFETY: per caller contract, `event_name` is a readable kernel `UNICODE_STRING`.
         let Ok(name) = (unsafe {
@@ -1056,14 +1081,9 @@ pub(crate) unsafe extern "C" fn IoCreateNotificationEvent(
         }) else {
             return core::ptr::null_mut();
         };
-        Some(
-            crate::syscall::capture::CapturedObjectAttributes::for_kernel_name(
-                name,
-                0x40 | 0x80 | handle::OBJ_KERNEL_HANDLE,
-            ),
-        )
+        name
     };
-    let Some((h, ptr)) = create_io_event(oa, 0) else {
+    let Some((h, ptr)) = create_io_event(&name, 0) else {
         return core::ptr::null_mut();
     };
     // SAFETY: per caller contract, `event_handle` is a writable kernel pointer.
@@ -1085,8 +1105,8 @@ pub(crate) unsafe extern "C" fn IoCreateSynchronizationEvent(
     if event_handle.is_null() {
         return core::ptr::null_mut();
     }
-    let oa = if event_name.is_null() {
-        None
+    let name = if event_name.is_null() {
+        Vec::new()
     } else {
         // SAFETY: per caller contract, `event_name` is a readable kernel `UNICODE_STRING`.
         let Ok(name) = (unsafe {
@@ -1097,14 +1117,9 @@ pub(crate) unsafe extern "C" fn IoCreateSynchronizationEvent(
         }) else {
             return core::ptr::null_mut();
         };
-        Some(
-            crate::syscall::capture::CapturedObjectAttributes::for_kernel_name(
-                name,
-                0x40 | 0x80 | handle::OBJ_KERNEL_HANDLE,
-            ),
-        )
+        name
     };
-    let Some((h, ptr)) = create_io_event(oa, 1) else {
+    let Some((h, ptr)) = create_io_event(&name, 1) else {
         return core::ptr::null_mut();
     };
     // SAFETY: per caller contract, `event_handle` is a writable kernel pointer.

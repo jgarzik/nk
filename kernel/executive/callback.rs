@@ -253,19 +253,10 @@ pub(crate) unsafe extern "C" fn ExCreateCallback(
 
 /// Open an existing named [`Callback`] object in the object namespace (kernel mode).
 pub(crate) fn open_by_name(path: &[u16]) -> Result<object::ObRef<Callback>, NTSTATUS> {
-    // SAFETY: kernel-mode interior open.
-    let rq = unsafe { crate::syscall::capture::Requestor::kernel() };
-    let (body, _) = crate::object::open_by_name(
-        nk_ntabi::ob::Handle::NULL,
+    crate::object::open_kernel_by_name_typed::<Callback>(
         path,
         nk_ntabi::ob::OBJ_CASE_INSENSITIVE | nk_ntabi::ob::OBJ_KERNEL_HANDLE,
-        Some(&object::CALLBACK_TYPE),
-        0,
-        &rq,
-        crate::object::ParseContext::None,
-    )?;
-    // SAFETY: `open_by_name` enforced `CALLBACK_TYPE`.
-    Ok(unsafe { object::ObRef::adopt_typed(body.into_raw().cast()) })
+    )
 }
 
 /// Register `function(context, arg1, arg2)` on `callback`.

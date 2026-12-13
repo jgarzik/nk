@@ -7,7 +7,7 @@ use super::attr::CapturedSendAttrs;
 use super::{
     AlpcPort, KernelMessage, KernelReplyOutcome, MAX_INLINE_MSG, ReadyWake, STATE, WaiterEvent,
     alpc_err, capture_current_sender, current_ids, lookup_delivered_sender, port_max_message_total,
-    record_delivered_sender, ref_port, release_delivered_reply, remove_delivered_sender,
+    record_delivered_sender, release_delivered_reply, remove_delivered_sender,
     remove_delivered_sender_if_owned,
 };
 use crate::object::handle;
@@ -96,7 +96,7 @@ pub(super) fn copy_message_to_kernel(
 /// out, or an alert or a user APC ended it. The service returns that
 /// status, which is not an error.
 pub(super) fn wait_for_inbox_message(
-    rq: &Requestor<'_>,
+    mode: crate::syscall::capture::PreviousMode,
     port_obj: &ObRef<AlpcPort>,
     port_id: PortId,
     timeout: Option<i64>,
@@ -166,7 +166,7 @@ pub(super) fn wait_for_inbox_message(
                 Err(e) => return Err(alpc_err(e).into()),
             }
         }
-        match NtSuccess::from_status(port_obj.wait_ready(deadline, alertable, rq.mode()))? {
+        match NtSuccess::from_status(port_obj.wait_ready(deadline, alertable, mode))? {
             NtSuccess::SUCCESS => {}
             ended => return Ok(Err(ended)),
         }
@@ -176,56 +176,53 @@ pub(super) fn wait_for_inbox_message(
 /// Kernel-internal send/reply + receive on a kernel-owned ALPC/LPC server port
 /// (used by `\PowerPort` and `\SeRmCommandPort`).
 pub(crate) fn send_wait_receive_kernel(
-    port_handle: Handle,
+    port: &super::KernelPort,
     flags: u32,
     send: Option<(PORT_MESSAGE, Vec<u8>)>,
     max_recv_total: usize,
 ) -> Result<(PORT_MESSAGE, Vec<u8>), NTSTATUS> {
-    super::with_kernel_rq(|rq| {
-        let (port_obj, port_id) = ref_port(rq, port_handle)?;
-        let send_in = match send {
-            Some((hdr, payload)) => {
-                validate_port_message_header(&hdr)?;
-                Some(SendInput {
-                    hdr,
-                    payload,
-                    attrs: CapturedSendAttrs::empty(),
-                })
-            }
-            None => None,
-        };
-        let mut recv_out = (
-            PORT_MESSAGE {
-                DataLength: 0,
-                TotalLength: 0,
-                Type: 0,
-                DataInfoOffset: 0,
-                ClientId: CLIENT_ID {
-                    UniqueProcess: Handle::NULL,
-                    UniqueThread: Handle::NULL,
-                },
-                MessageId: 0,
-                _pad: 0,
-                ClientViewSizeOrCallbackId: 0,
+    let send_in = match send {
+        Some((hdr, payload)) => {
+            validate_port_message_header(&hdr)?;
+            Some(SendInput {
+                hdr,
+                payload,
+                attrs: CapturedSendAttrs::empty(),
+            })
+        }
+        None => None,
+    };
+    let mut recv_out = (
+        PORT_MESSAGE {
+            DataLength: 0,
+            TotalLength: 0,
+            Type: 0,
+            DataInfoOffset: 0,
+            ClientId: CLIENT_ID {
+                UniqueProcess: Handle::NULL,
+                UniqueThread: Handle::NULL,
             },
-            Vec::new(),
-        );
-        let _ = send_wait_receive_core(
-            rq,
-            &port_obj,
-            port_id,
-            flags,
-            send_in,
-            |_| {},
-            true,
-            |port_max_total, msg| {
-                copy_message_to_kernel(&mut recv_out, max_recv_total, port_max_total, msg)
-            },
-            |_| Ok(()),
-            None,
-        )?;
-        Ok(recv_out)
-    })
+            MessageId: 0,
+            _pad: 0,
+            ClientViewSizeOrCallbackId: 0,
+        },
+        Vec::new(),
+    );
+    let _ = send_wait_receive_core(
+        crate::syscall::capture::PreviousMode::Kernel,
+        port.object(),
+        port.id(),
+        flags,
+        send_in,
+        |_| {},
+        true,
+        |port_max_total, msg| {
+            copy_message_to_kernel(&mut recv_out, max_recv_total, port_max_total, msg)
+        },
+        |_| Ok(()),
+        None,
+    )?;
+    Ok(recv_out)
 }
 
 /// Shared send/wait/receive core operating directly on a live referenced port
@@ -233,7 +230,7 @@ pub(crate) fn send_wait_receive_kernel(
 /// copy-out callbacks.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn send_wait_receive_core(
-    rq: &Requestor<'_>,
+    mode: crate::syscall::capture::PreviousMode,
     port_obj: &ObRef<AlpcPort>,
     port_id: PortId,
     flags: u32,
@@ -361,7 +358,7 @@ pub(super) fn send_wait_receive_core(
             // What a user-mode caller wrote in `Type` chose the kind of
             // send above and goes no further: the receiver is handed the
             // kernel's word for what it was sent.
-            let hdr = if rq.is_user() {
+            let hdr = if mode.is_user() {
                 PORT_MESSAGE {
                     Type: nk_alpc::user_message_type(hdr.Type, expects_reply),
                     ..hdr
@@ -457,7 +454,7 @@ pub(super) fn send_wait_receive_core(
     // Receive path: either wait for our synchronous reply, or dequeue the next
     // message from `port_id`'s inbox.
     let (mut delivered, from_inbox) = if let Some((msg_id, waiter)) = sync_wait {
-        let wst = waiter.wait_until(timeout_val, alertable, rq.mode());
+        let wst = waiter.wait_until(timeout_val, alertable, mode);
         let (outcome, abandoned, abandoned_waiter) = {
             let mut st = STATE.lock();
             if wst == STATUS_SUCCESS {
@@ -493,7 +490,7 @@ pub(super) fn send_wait_receive_core(
             }
         }
     } else {
-        match wait_for_inbox_message(rq, port_obj, port_id, timeout_val, alertable)? {
+        match wait_for_inbox_message(mode, port_obj, port_id, timeout_val, alertable)? {
             Ok(message) => (message, true),
             Err(ended) => return Ok(ended),
         }

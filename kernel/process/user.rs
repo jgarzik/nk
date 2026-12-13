@@ -417,15 +417,13 @@ pub(crate) fn create_process_with_params(
     inherit_handles: bool,
     session_id: u32,
 ) -> Result<(ObRef<super::process::Process>, u64), NTSTATUS> {
-    // SAFETY: internal kernel-mode process creation path.
-    let rq = unsafe { crate::syscall::capture::Requestor::kernel() };
     create_process_with_params_as(
         image_path,
         caller_params,
         parent,
         inherit_handles,
         session_id,
-        &rq,
+        None,
         None,
         None,
     )
@@ -443,12 +441,15 @@ pub(crate) fn create_process_with_params_as(
     parent: &super::process::Process,
     inherit_handles: bool,
     session_id: u32,
-    rq: &crate::syscall::capture::Requestor<'_>,
+    rq: Option<&crate::syscall::capture::Requestor<'_>>,
     explicit_token: Option<ObRef<crate::security::token::TokenBody>>,
     explicit_sd: Option<&[u8]>,
 ) -> Result<(ObRef<super::process::Process>, u64), NTSTATUS> {
     sysdll::ensure_loaded()?;
-    let exe_bytes = crate::io::file::read_file_bytes_as(image_path, rq)?;
+    let exe_bytes = match rq {
+        Some(rq) => crate::io::file::read_file_bytes_as(image_path, rq)?,
+        None => crate::io::file::read_kernel_file_bytes(image_path)?,
+    };
     let entry_rva = nk_pe::Pe::parse(&exe_bytes)
         .map_err(|_| STATUS_INVALID_IMAGE_FORMAT)?
         .headers()

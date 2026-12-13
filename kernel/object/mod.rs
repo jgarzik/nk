@@ -1071,11 +1071,34 @@ pub(crate) fn open_by_name(
             expected_type,
             desired_access,
             rq.mode(),
+            Some(rq),
             core::ptr::null_mut(),
             parse_context,
         )
     }?;
     Ok((obj, granted))
+}
+
+/// Kernel-internal namespace lookup by absolute path (no root handle, no
+/// custom parse context, `PreviousMode::Kernel`).
+pub(crate) fn open_kernel_by_name_typed<T: object::TypedBody>(
+    path: &[u16],
+    attributes: u32,
+) -> Result<ObRef<T>, NTSTATUS> {
+    let open_link = attributes & OBJ_OPENLINK != 0;
+    let (found, rest) = lookup_with_access(
+        None,
+        path,
+        open_link,
+        crate::syscall::capture::PreviousMode::Kernel,
+        false,
+    )?;
+    if !rest.is_empty() {
+        return Err(STATUS_OBJECT_NAME_NOT_FOUND);
+    }
+    found
+        .downcast::<T>()
+        .map_err(|_| STATUS_OBJECT_TYPE_MISMATCH)
 }
 
 /// Safe typed wrapper around [`open_by_name`] for objects without a custom
@@ -1119,6 +1142,7 @@ pub(crate) unsafe fn open_by_name_with_state(
     expected_type: Option<&'static object::ObjectType>,
     desired_access: u32,
     prev_mode: crate::syscall::capture::PreviousMode,
+    rq: Option<&crate::syscall::capture::Requestor<'_>>,
     access_state: *mut core::ffi::c_void,
     parse_context: ParseContext<'_, '_>,
 ) -> Result<(ObRef, u32, NTSTATUS, bool), NTSTATUS> {
@@ -1141,9 +1165,10 @@ pub(crate) unsafe fn open_by_name_with_state(
             }
         }
     } else {
-        // SAFETY: `prev_mode` is the caller's validated `PreviousMode`.
-        let rq = unsafe { crate::syscall::capture::Requestor::from_mode(prev_mode) };
-        let (root_ref, _) = handle::reference_for(root as u64, None, 0, &rq)?;
+        let Some(rq) = rq else {
+            return Err(STATUS_INVALID_HANDLE);
+        };
+        let (root_ref, _) = handle::reference_for(root as u64, None, 0, rq)?;
         match root_ref.downcast::<object::DirectoryBody>() {
             Ok(dir_ref) => lookup_with_access(
                 Some(&dir_ref),
@@ -1489,6 +1514,25 @@ pub(crate) fn create_directory_with_sd_ref(
     create_directory_with_sd_inner(start, path, permanent, open_if, sd, rq.mode())
 }
 
+/// Kernel-internal counterpart of [`create_directory_with_sd_ref`] for boot/system
+/// directory creation (`PreviousMode::Kernel`, no caller handle).
+pub(crate) fn create_kernel_directory_with_sd_ref(
+    start: Option<&ObRef<object::DirectoryBody>>,
+    path: &[u16],
+    permanent: bool,
+    open_if: bool,
+    sd: Option<&[u8]>,
+) -> Result<(ObRef<object::DirectoryBody>, bool), NTSTATUS> {
+    create_directory_with_sd_inner(
+        start,
+        path,
+        permanent,
+        open_if,
+        sd,
+        crate::syscall::capture::PreviousMode::Kernel,
+    )
+}
+
 /// Make the permanent directory `path` as the kernel itself would with
 /// `NtCreateDirectoryObject` in kernel mode: `explicit` is the descriptor
 /// asked for, completed by `SeAssignSecurity` from the current token.
@@ -1723,6 +1767,36 @@ pub(crate) fn insert_named_typed<T: object::TypedBody>(
     open_if: bool,
     rq: &crate::syscall::capture::Requestor<'_>,
 ) -> Result<Inserted<T>, NTSTATUS> {
+    insert_named_typed_mode(start, path, obj, permanent, open_if, rq.mode())
+}
+
+/// Kernel-internal counterpart of [`insert_named_typed`] (`PreviousMode::Kernel`,
+/// no caller handle).
+pub(crate) fn insert_kernel_named_typed<T: object::TypedBody>(
+    start: Option<&ObRef<object::DirectoryBody>>,
+    path: &[u16],
+    obj: ObRef<T>,
+    permanent: bool,
+    open_if: bool,
+) -> Result<Inserted<T>, NTSTATUS> {
+    insert_named_typed_mode(
+        start,
+        path,
+        obj,
+        permanent,
+        open_if,
+        crate::syscall::capture::PreviousMode::Kernel,
+    )
+}
+
+fn insert_named_typed_mode<T: object::TypedBody>(
+    start: Option<&ObRef<object::DirectoryBody>>,
+    path: &[u16],
+    obj: ObRef<T>,
+    permanent: bool,
+    open_if: bool,
+    mode: crate::syscall::capture::PreviousMode,
+) -> Result<Inserted<T>, NTSTATUS> {
     // SAFETY: `obj` is a live `T::TYPE` object; `insert_named_ref` enforces `T::TYPE`
     // and pins existing entries.
     match unsafe {
@@ -1733,7 +1807,7 @@ pub(crate) fn insert_named_typed<T: object::TypedBody>(
             T::TYPE,
             permanent,
             open_if,
-            rq.mode(),
+            mode,
         )
     } {
         Ok(Some(found)) => match found.downcast::<T>() {
@@ -2224,7 +2298,7 @@ pub(crate) unsafe extern "C" fn ObReferenceObjectByName(
         ParseContext::Driver(unsafe { DriverParseContext::new(parse_context) })
     };
     let mode = crate::syscall::capture::PreviousMode::from_raw(access_mode);
-    // SAFETY: `access_state` is null or valid per the contract.
+    // SAFETY: `access_state` is null or valid per the contract; `root` is null.
     let (found, granted, _, _) = match unsafe {
         open_by_name_with_state(
             core::ptr::null_mut(),
@@ -2233,6 +2307,7 @@ pub(crate) unsafe extern "C" fn ObReferenceObjectByName(
             expected,
             eff_desired,
             mode,
+            None,
             access_state,
             ctx,
         )
@@ -2320,7 +2395,8 @@ pub(crate) unsafe extern "C" fn ObOpenObjectByName(
             oa_attrs,
             expected,
             eff_desired,
-            crate::syscall::capture::PreviousMode::from_raw(access_mode),
+            rq.mode(),
+            Some(&rq),
             access_state,
             ctx,
         )

@@ -207,10 +207,15 @@ pub(crate) fn terminate_thread(
 
 /// Create a system thread and optionally write its handle and `CLIENT_ID`.
 ///
+/// Internal helper shared by [`PsCreateSystemThread`], [`PsCreateSystemThreadEx`],
+/// and kernel-internal system-thread creation (`rq: None` requires null `process_handle`).
+///
 /// # Safety
 /// `thread_handle`, `object_attributes`, `client_id` are null or valid kernel
 /// pointers; `start_routine` may be called with `start_context` in a new thread.
+#[allow(clippy::too_many_arguments)]
 pub(crate) unsafe fn create_system_thread_raw(
+    rq: Option<&capture::Requestor<'_>>,
     thread_handle: *mut *mut c_void,
     desired_access: u32,
     object_attributes: *mut c_void,
@@ -222,8 +227,6 @@ pub(crate) unsafe fn create_system_thread_raw(
     let Some(routine) = start_routine else {
         return STATUS_INVALID_PARAMETER;
     };
-    // SAFETY: `create_system_thread_raw` is kernel-mode.
-    let rq = unsafe { capture::Requestor::kernel() };
     let oa_attrs = if !object_attributes.is_null() {
         // SAFETY: caller guarantees non-null `object_attributes` points to a kernel `OBJECT_ATTRIBUTES`.
         unsafe { (*object_attributes.cast::<OBJECT_ATTRIBUTES>()).Attributes }
@@ -231,9 +234,12 @@ pub(crate) unsafe fn create_system_thread_raw(
         0
     };
     let target_proc = if !process_handle.is_null() {
+        let Some(rq) = rq else {
+            return STATUS_INVALID_PARAMETER;
+        };
         match handle::lookup::<process::Process, handle::NoAccess>(
             nk_ntabi::ob::Handle::from_raw(process_handle),
-            &rq,
+            rq,
         ) {
             Ok(p) => Some(p.into_inner()),
             Err(st) => return st,
@@ -244,7 +250,7 @@ pub(crate) unsafe fn create_system_thread_raw(
     let kernel_handle = if target_proc.is_none() {
         true
     } else {
-        handle::is_kernel_handle_open(&rq, oa_attrs)
+        rq.is_none_or(|r| handle::is_kernel_handle_open(r, oa_attrs))
     };
     let setup = |th: &object::ObRef<thread::Thread>| {
         let proc_pid = if let Some(ref p) = target_proc {
@@ -315,9 +321,12 @@ pub(crate) unsafe extern "C" fn PsCreateSystemThread(
     start_routine: Option<StartRoutine>,
     start_context: *mut c_void,
 ) -> NTSTATUS {
+    // SAFETY: `PsCreateSystemThread` is a kernel-mode WDK export.
+    let rq = unsafe { capture::Requestor::kernel() };
     // SAFETY: caller upholds `thread_handle`, `object_attributes`, and `start_routine` contracts.
     unsafe {
         create_system_thread_raw(
+            Some(&rq),
             thread_handle,
             desired_access,
             object_attributes,
@@ -348,9 +357,12 @@ pub(crate) unsafe extern "C" fn PsCreateSystemThreadEx(
     _create_flags: u32,
     _silo: *mut c_void,
 ) -> NTSTATUS {
+    // SAFETY: `PsCreateSystemThreadEx` is a kernel-mode WDK export.
+    let rq = unsafe { capture::Requestor::kernel() };
     // SAFETY: per caller contract.
     unsafe {
         create_system_thread_raw(
+            Some(&rq),
             thread_handle,
             desired_access,
             object_attributes,
