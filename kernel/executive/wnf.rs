@@ -222,9 +222,12 @@ fn read_listed_sd(state_name: u64) -> Option<Vec<u8>> {
     registry::read(LISTED, digits).ok().map(|(_, data)| data)
 }
 
-fn parts_grants_write(
+const WNF_DELETE_ACCESS: u32 = 0x0001_0000;
+
+fn parts_grants_access(
     parts: &nk_security::Parts<'_>,
     caller_tok: Option<&nk_security::token::Token>,
+    desired: u32,
 ) -> bool {
     let Some(tok) = caller_tok else {
         return false;
@@ -233,7 +236,7 @@ fn parts_grants_write(
         token: tok,
         impersonation_level: None,
         descriptor: parts,
-        desired: WNF_WRITE_ACCESS,
+        desired,
         previously_granted: 0,
         mapping: WNF_GENERIC_MAPPING,
         kernel_mode: false,
@@ -261,7 +264,7 @@ fn sd_grants_write(
     else {
         return false;
     };
-    parts_grants_write(&parts, caller_tok)
+    parts_grants_access(&parts, caller_tok, WNF_WRITE_ACCESS)
 }
 
 fn can_read_state(s: &DynWnfState, pid: u64, kernel: bool) -> bool {
@@ -282,7 +285,24 @@ fn can_modify_state(
             || s.owner_pid == pid
             || s.sd
                 .as_ref()
-                .is_some_and(|sd| parts_grants_write(&sd.parts(), caller_tok))
+                .is_some_and(|sd| parts_grants_access(&sd.parts(), caller_tok, WNF_WRITE_ACCESS))
+    }
+}
+
+fn can_delete_state(
+    s: &DynWnfState,
+    pid: u64,
+    privileged: bool,
+    caller_tok: Option<&nk_security::token::Token>,
+) -> bool {
+    if s.owner_pid == 0 {
+        privileged
+    } else {
+        privileged
+            || s.owner_pid == pid
+            || s.sd
+                .as_ref()
+                .is_some_and(|sd| parts_grants_access(&sd.parts(), caller_tok, WNF_DELETE_ACCESS))
     }
 }
 
@@ -677,7 +697,7 @@ pub(crate) fn delete_wnf_state_name(rq: &Requestor<'_>, state_name: UserIn<'_, u
         let Some(pos) = g.states.iter().position(|s| s.name == name) else {
             return Err(nk_ntabi::nt_err!(STATUS_OBJECT_NAME_NOT_FOUND));
         };
-        if !can_modify_state(&g.states[pos], pid, privileged, false, caller_tok.as_ref()) {
+        if !can_delete_state(&g.states[pos], pid, privileged, caller_tok.as_ref()) {
             return Err(nk_ntabi::nt_err!(STATUS_ACCESS_DENIED));
         }
         g.states.swap_remove(pos);

@@ -43,7 +43,7 @@ use nk_ntabi::ob::{
 /// `OBJ_OPENIF` opens an existing event and returns
 /// `STATUS_OBJECT_NAME_EXISTS`. `OBJ_EXCLUSIVE` records the owning process,
 /// and an explicit or inherited security descriptor is attached via
-/// `se::assign_created_sd_from_oa`.
+/// `se::assign_created_sd_for_type`.
 pub(crate) fn create_event(
     rq: &Requestor<'_>,
     event_handle: UserOut<'_, Handle>,

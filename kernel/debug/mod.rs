@@ -580,20 +580,51 @@ pub(crate) fn dump_thread_stack(
     thread: &crate::kcore::thread::Thread,
     max_frames: usize,
 ) {
+    struct LineBuf {
+        buf: [u8; 1024],
+        len: usize,
+    }
+    impl core::fmt::Write for LineBuf {
+        fn write_str(&mut self, s: &str) -> core::fmt::Result {
+            let bytes = s.as_bytes();
+            let avail = self.buf.len().saturating_sub(self.len);
+            let n = bytes.len().min(avail);
+            self.buf[self.len..self.len + n].copy_from_slice(&bytes[..n]);
+            self.len += n;
+            Ok(())
+        }
+    }
+
+    if !matches!(
+        thread.state(),
+        nk_ntabi::thread::state::WAITING | nk_ntabi::thread::state::READY
+    ) {
+        return;
+    }
     let (sp, limit, base, _) = thread.wait_snapshot();
     if limit == 0 || base <= limit || sp < limit || sp >= base {
         return;
     }
     let start = crate::rt::usize_from_u64((sp + 7) & !7);
     let end = crate::rt::usize_from_u64(base).min(start.saturating_add(32768));
-    let mut line = alloc::string::String::new();
+    let mut line = LineBuf {
+        buf: [0; 1024],
+        len: 0,
+    };
     let mut ntos_printed = 0usize;
     let mut drv_printed = 0usize;
     let mut p = start;
     while p + 8 <= end && drv_printed < max_frames {
-        // SAFETY: `thread` is a live `Thread` reference whose kernel stack
-        // `[limit..base)` remains mapped; `p` is 8-byte aligned within it.
-        let word = unsafe { (p as *const u64).read_volatile() };
+        let mut raw = [0u8; 8];
+        // SAFETY: `fault_copy` handles unmapped pages cleanly if another CPU
+        // concurrently exits and frees `thread`'s kernel stack between the
+        // state check above and this read; `raw` is a valid 8-byte local buffer.
+        if unsafe { crate::arch::seh::fault_copy(raw.as_mut_ptr(), p as *const u8, raw.len()) }
+            .is_err()
+        {
+            break;
+        }
+        let word = u64::from_le_bytes(raw);
         if word >= 0xFFFF_8000_0000_0000
             && let Some(m) = crate::loader::module_containing(word)
         {
@@ -613,7 +644,8 @@ pub(crate) fn dump_thread_stack(
         p += 8;
     }
     if ntos_printed + drv_printed > 0 {
-        print(format_args!("{prefix}:{line}\n"));
+        let text = core::str::from_utf8(&line.buf[..line.len]).unwrap_or("");
+        print(format_args!("{prefix}:{text}\n"));
     }
 }
 

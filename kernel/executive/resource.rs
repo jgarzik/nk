@@ -496,7 +496,10 @@ fn long_wait(resource: usize, exclusive: bool, owner: usize) {
             kprintln!(
                 "ex-wait: pid={pid} tid={tid} resource={resource:#x} {access} owner pid={owner_pid} tid={owner_tid} state={state} wait_obj={wait_obj:#x}"
             );
-            if state != nk_ntabi::thread::state::RUNNING {
+            if matches!(
+                state,
+                nk_ntabi::thread::state::WAITING | nk_ntabi::thread::state::READY
+            ) {
                 crate::debug::dump_thread_stack("ex-owner-stack", &thread, 32);
             }
         }

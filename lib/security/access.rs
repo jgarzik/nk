@@ -1964,5 +1964,30 @@ mod tests {
         assert_eq!(check_mask(WNF_WRITE, true), OK);
         // GENERIC_READ alone still does not grant WNF_WRITE.
         assert_eq!(check_mask(GENERIC_READ, true), NO);
+
+        // `DELETE` (0x0001_0000) is granted by GENERIC_ALL / explicit DELETE,
+        // never by GENERIC_WRITE alone (so writers cannot delete a WNF state name).
+        let check_delete = |ace_mask: u32| {
+            let acl = dacl(&[(0, 0, ace_mask, ALICE)]);
+            let parts = Parts {
+                control: SE_DACL_PRESENT,
+                dacl: Some(&acl),
+                ..Parts::default()
+            };
+            access_check_mapped(&Request {
+                token: &tok,
+                impersonation_level: None,
+                descriptor: &parts,
+                desired: 0x0001_0000,
+                previously_granted: 0,
+                mapping: WNF_MAP,
+                kernel_mode: false,
+            })
+            .status
+        };
+        assert_eq!(check_delete(GENERIC_WRITE), NO);
+        assert_eq!(check_delete(GENERIC_READ | GENERIC_WRITE), NO);
+        assert_eq!(check_delete(GENERIC_ALL), OK);
+        assert_eq!(check_delete(0x0001_0000), OK);
     }
 }
